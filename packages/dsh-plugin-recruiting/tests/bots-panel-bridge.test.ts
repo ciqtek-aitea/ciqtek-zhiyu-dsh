@@ -1,11 +1,16 @@
 import { describe, expect, it } from 'vitest'
 import {
+  applyCollapsibleBotsNavLayout,
+  BOTS_FOLDED_NATIVE_ATTRS,
   BOTS_NAV_SELECTOR,
   BOTS_PANEL_SELECTOR,
+  BOTS_PRIMARY_NATIVE_ATTRS,
   BOTS_RAIL_SELECTOR,
   countUncalibratedCandidates,
   findBotsPanelMountTargets,
-  findPrimaryBotRow
+  findPrimaryBotRow,
+  resolvePlatformDotTone,
+  restoreCollapsibleBotsNavLayout
 } from '../src/client/lib/bots-panel-bridge.js'
 import type { CaptureBatchView, ReviewCandidate } from '../src/shared/types.js'
 
@@ -124,5 +129,60 @@ describe('BotsPanel non-invasive Calibration Studio bridge (Plan A)', () => {
     } as unknown as ParentNode
 
     expect(findPrimaryBotRow(mockRail)).toBe(zpBtn)
+  })
+
+  it('folds low-frequency native nav tiles cleanly via CSS without detaching DOM nodes and restores on teardown', () => {
+    const mockNodes = new Map<
+      string,
+      { style: { order: string; display: string }; getAttribute: (k: string) => string | null; active: boolean }
+    >()
+    for (const attr of [...BOTS_PRIMARY_NATIVE_ATTRS, ...BOTS_FOLDED_NATIVE_ATTRS]) {
+      mockNodes.set(`[${attr}]`, {
+        style: { order: '', display: '' },
+        active: false,
+        getAttribute(k: string) {
+          return k === 'data-active' ? (this.active ? 'true' : 'false') : null
+        }
+      })
+    }
+    const mockNav = {
+      querySelector: (sel: string) => (mockNodes.get(sel) as unknown as HTMLElement) ?? null
+    } as unknown as ParentNode
+
+    // Default collapsed: 需求/任务 ordered 1..2; 5 admin tiles ordered 10..14 and hidden
+    expect(applyCollapsibleBotsNavLayout(mockNav, false)).toBe(5)
+    expect(mockNodes.get('[data-dsh-bots-needs-entry]')?.style.order).toBe('1')
+    expect(mockNodes.get('[data-dsh-bots-tasks-entry]')?.style.order).toBe('2')
+    expect(mockNodes.get('[data-dsh-bots-activity]')?.style.display).toBe('none')
+    expect(mockNodes.get('[data-dsh-bots-usage-entry]')?.style.display).toBe('none')
+    expect(mockNodes.get('[data-dsh-bots-memory-entry]')?.style.display).toBe('none')
+    expect(mockNodes.get('[data-dsh-bots-apps-entry]')?.style.display).toBe('none')
+    expect(mockNodes.get('[data-dsh-bots-teams-entry]')?.style.display).toBe('none')
+
+    // If an admin tile is currently active, keep it visible even while collapsed
+    mockNodes.get('[data-dsh-bots-usage-entry]')!.active = true
+    applyCollapsibleBotsNavLayout(mockNav, false)
+    expect(mockNodes.get('[data-dsh-bots-usage-entry]')?.style.display).toBe('')
+    expect(mockNodes.get('[data-dsh-bots-activity]')?.style.display).toBe('none')
+
+    // Expanded: all 5 admin tiles visible in order 10..14
+    applyCollapsibleBotsNavLayout(mockNav, true)
+    expect(mockNodes.get('[data-dsh-bots-activity]')?.style.display).toBe('')
+    expect(mockNodes.get('[data-dsh-bots-teams-entry]')?.style.order).toBe('14')
+
+    // Teardown restores all inline styles cleanly
+    restoreCollapsibleBotsNavLayout(mockNav)
+    for (const node of mockNodes.values()) {
+      expect(node.style.order).toBe('')
+      expect(node.style.display).toBe('')
+    }
+  })
+
+  it('maps channel statuses to compact platform dot tones accurately', () => {
+    expect(resolvePlatformDotTone(null)).toBe('idle')
+    expect(resolvePlatformDotTone({ state: 'ai_running', lastSyncedAt: '2026-12-08T00:00:00Z', protocolAllowed: true })).toBe('running')
+    expect(resolvePlatformDotTone({ state: 'intervention_required', lastSyncedAt: null, protocolAllowed: false })).toBe('warn')
+    expect(resolvePlatformDotTone({ state: 'human_gui', lastSyncedAt: '2026-12-08T00:00:00Z', protocolAllowed: true })).toBe('online')
+    expect(resolvePlatformDotTone({ state: 'logged_out', lastSyncedAt: null, protocolAllowed: false })).toBe('idle')
   })
 })

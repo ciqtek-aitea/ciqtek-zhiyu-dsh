@@ -1,14 +1,105 @@
-import { createElement } from 'react'
+import { createElement, useEffect, useState } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
-import type { CaptureBatchView } from '../../shared/types.js'
+import type { CaptureBatchView, ChannelSessionStatus, PlatformId } from '../../shared/types.js'
+import { ChannelBrowserTab } from '../components/ChannelBrowserTab.js'
 import { RecruitingReviewTab } from '../components/RecruitingReviewTab.js'
-import type { RecruitingApiClient } from '../types.js'
+import { ZhiyuPlatformTab } from '../components/ZhiyuPlatformTab.js'
+import type { DesktopBrowserBridge, RecruitingApiClient } from '../types.js'
 
 export const BOTS_PANEL_SELECTOR = '[data-dsh-bots-panel]'
 export const BOTS_RAIL_SELECTOR = '[data-dsh-bots-rail]'
 export const BOTS_NAV_SELECTOR = '[data-dsh-bots-nav]'
 export const BOTS_CALIBRATION_TILE_ATTR = 'data-dsh-bots-recruiting-calibration-entry'
 export const BOTS_CALIBRATION_PANE_ATTR = 'data-dsh-bots-recruiting-calibration-pane'
+export const BOTS_SUITE_TILE_ATTR = 'data-dsh-bots-recruiting-entry'
+export const BOTS_MORE_TOGGLE_ATTR = 'data-dsh-bots-recruiting-more-toggle'
+
+const MORE_STORAGE_KEY = 'dsh.recruiting.botsNavMoreOpen'
+
+/**
+ * Native `@kadaliao/dsh-bots` bottom-left tiles folded under「更多管理」by default
+ * so the primary 2×4 grid stays cleanly focused on HR's daily recruiting suite.
+ * Kept in-place in React's DOM tree (CSS order + display only; NEVER re-parented).
+ */
+export const BOTS_FOLDED_NATIVE_ATTRS = [
+  'data-dsh-bots-activity',
+  'data-dsh-bots-usage-entry',
+  'data-dsh-bots-memory-entry',
+  'data-dsh-bots-apps-entry',
+  'data-dsh-bots-teams-entry'
+] as const
+
+export const BOTS_PRIMARY_NATIVE_ATTRS = [
+  'data-dsh-bots-needs-entry',
+  'data-dsh-bots-tasks-entry'
+] as const
+
+export type EmbeddedRecruitingView =
+  | 'none'
+  | 'calibration'
+  | 'zhiyu'
+  | 'liepin'
+  | 'boss'
+  | 'zhilian'
+  | '51job'
+
+export type PlatformDotTone = 'online' | 'running' | 'warn' | 'idle'
+
+interface SuiteTileSpec {
+  readonly view: Exclude<EmbeddedRecruitingView, 'none'>
+  readonly label: string
+  readonly title: string
+  readonly order: number
+  readonly badgeText?: string
+  readonly badgeFontSize?: number
+}
+
+const SUITE_TILE_SPECS: readonly SuiteTileSpec[] = [
+  {
+    view: 'calibration',
+    label: '校准台',
+    title: '画像校准台 · 冷启动试抓纠偏与主 JD 画像 Diff 修订',
+    order: 3
+  },
+  {
+    view: 'zhiyu',
+    label: '知遇',
+    title: '知遇平台 · 直连知遇筛选平台与设备码授权',
+    order: 4
+  },
+  {
+    view: 'liepin',
+    label: '猎聘',
+    title: '猎聘 · 猎聘常驻浏览器与单向登录态同步',
+    order: 5,
+    badgeText: '猎',
+    badgeFontSize: 10.5
+  },
+  {
+    view: 'boss',
+    label: 'BOSS',
+    title: 'BOSS直聘 · BOSS直聘常驻浏览器与单向登录态同步',
+    order: 6,
+    badgeText: 'B',
+    badgeFontSize: 11.5
+  },
+  {
+    view: 'zhilian',
+    label: '智联',
+    title: '智联招聘 · 智联招聘常驻浏览器与单向登录态同步',
+    order: 7,
+    badgeText: '智',
+    badgeFontSize: 10.5
+  },
+  {
+    view: '51job',
+    label: '51job',
+    title: '前程无忧 · 前程无忧常驻浏览器与单向登录态同步',
+    order: 8,
+    badgeText: '51',
+    badgeFontSize: 9.8
+  }
+]
 
 export type BotsPanelMountLookup =
   | { status: 'absent' }
@@ -55,7 +146,9 @@ export function findPrimaryBotRow(rail: ParentNode | null | undefined): HTMLButt
   if (buttons.length === 0) return null
   const zp = buttons.find((b) => (b.textContent ?? '').includes('@zp'))
   if (zp) return zp
-  const dispatcher = buttons.find((b) => Boolean(b.querySelector('[title*="调度"], [title*="Dispatcher"], [title*="总控"]')))
+  const dispatcher = buttons.find((b) =>
+    Boolean(b.querySelector('[title*="调度"], [title*="Dispatcher"], [title*="总控"]'))
+  )
   return dispatcher ?? buttons[0] ?? null
 }
 
@@ -81,6 +174,67 @@ export function countUncalibratedCandidates(
 }
 
 /**
+ * Maps a recruiting channel session status to a compact status-dot tone on its Bots nav tile.
+ */
+export function resolvePlatformDotTone(
+  status: Pick<ChannelSessionStatus, 'state' | 'lastSyncedAt' | 'protocolAllowed'> | null | undefined
+): PlatformDotTone {
+  if (!status) return 'idle'
+  if (status.state === 'ai_running' || status.state === 'syncing_to_ai' || status.state === 'pausing_ai') {
+    return 'running'
+  }
+  if (status.state === 'intervention_required') return 'warn'
+  if (status.state === 'human_gui' || status.protocolAllowed || Boolean(status.lastSyncedAt)) {
+    return 'online'
+  }
+  return 'idle'
+}
+
+/**
+ * Applies CSS-only grid ordering & folding to native `@kadaliao/dsh-bots` tiles inside `nav`
+ * WITHOUT detaching or re-parenting any React-owned DOM node.
+ * Returns count of folded native tiles currently found.
+ */
+export function applyCollapsibleBotsNavLayout(
+  nav: ParentNode | null | undefined,
+  moreExpanded: boolean
+): number {
+  if (!nav || typeof nav.querySelector !== 'function') return 0
+
+  BOTS_PRIMARY_NATIVE_ATTRS.forEach((attr, idx) => {
+    const el = nav.querySelector<HTMLElement>(`[${attr}]`)
+    if (el) {
+      el.style.order = String(idx + 1)
+    }
+  })
+
+  let foldedCount = 0
+  BOTS_FOLDED_NATIVE_ATTRS.forEach((attr, idx) => {
+    const el = nav.querySelector<HTMLElement>(`[${attr}]`)
+    if (!el) return
+    foldedCount += 1
+    el.style.order = String(10 + idx)
+    const isActive = el.getAttribute('data-active') === 'true'
+    el.style.display = moreExpanded || isActive ? '' : 'none'
+  })
+  return foldedCount
+}
+
+/**
+ * Restores all modified native `@kadaliao/dsh-bots` tile styles back to default on teardown.
+ */
+export function restoreCollapsibleBotsNavLayout(nav: ParentNode | null | undefined): void {
+  if (!nav || typeof nav.querySelector !== 'function') return
+  for (const attr of [...BOTS_PRIMARY_NATIVE_ATTRS, ...BOTS_FOLDED_NATIVE_ATTRS]) {
+    const el = nav.querySelector<HTMLElement>(`[${attr}]`)
+    if (el) {
+      el.style.order = ''
+      el.style.display = ''
+    }
+  }
+}
+
+/**
  * React-controlled-input-safe textarea prefill inside BotsPanel's ChatTab composer.
  */
 export function prefillBotsComposer(
@@ -103,6 +257,22 @@ export function prefillBotsComposer(
   }
   textarea.focus()
   return true
+}
+
+function readStoredMoreOpen(): boolean {
+  try {
+    return window.localStorage?.getItem(MORE_STORAGE_KEY) === '1'
+  } catch {
+    return false
+  }
+}
+
+function writeStoredMoreOpen(open: boolean): void {
+  try {
+    window.localStorage?.setItem(MORE_STORAGE_KEY, open ? '1' : '0')
+  } catch {
+    // Ignore storage errors
+  }
 }
 
 function buildCalibrationTileSvg(): SVGSVGElement {
@@ -132,8 +302,171 @@ function buildCalibrationTileSvg(): SVGSVGElement {
   return svg
 }
 
+function buildZhiyuTileSvg(): SVGSVGElement {
+  const ns = 'http://www.w3.org/2000/svg'
+  const svg = document.createElementNS(ns, 'svg')
+  svg.setAttribute('width', '15')
+  svg.setAttribute('height', '15')
+  svg.setAttribute('viewBox', '0 0 24 24')
+  svg.setAttribute('fill', 'none')
+  svg.setAttribute('stroke', 'currentColor')
+  svg.setAttribute('stroke-width', '1.8')
+  svg.setAttribute('stroke-linecap', 'round')
+  svg.setAttribute('stroke-linejoin', 'round')
+  svg.setAttribute('aria-hidden', 'true')
+
+  const rect = document.createElementNS(ns, 'rect')
+  rect.setAttribute('x', '3')
+  rect.setAttribute('y', '7')
+  rect.setAttribute('width', '18')
+  rect.setAttribute('height', '13')
+  rect.setAttribute('rx', '2.5')
+  const p1 = document.createElementNS(ns, 'path')
+  p1.setAttribute('d', 'M8 7V5a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2')
+  const p2 = document.createElementNS(ns, 'path')
+  p2.setAttribute('d', 'M3 12.5h18')
+  svg.append(rect, p1, p2)
+  return svg
+}
+
+function buildPlatformBadgeSvg(badgeText: string, fontSize: number): SVGSVGElement {
+  const ns = 'http://www.w3.org/2000/svg'
+  const svg = document.createElementNS(ns, 'svg')
+  svg.setAttribute('width', '15')
+  svg.setAttribute('height', '15')
+  svg.setAttribute('viewBox', '0 0 24 24')
+  svg.setAttribute('fill', 'none')
+  svg.setAttribute('aria-hidden', 'true')
+
+  const rect = document.createElementNS(ns, 'rect')
+  rect.setAttribute('x', '3')
+  rect.setAttribute('y', '3')
+  rect.setAttribute('width', '18')
+  rect.setAttribute('height', '18')
+  rect.setAttribute('rx', '4.5')
+  rect.setAttribute('stroke', 'currentColor')
+  rect.setAttribute('stroke-width', '1.7')
+
+  const text = document.createElementNS(ns, 'text')
+  text.setAttribute('x', '12')
+  text.setAttribute('y', '12.6')
+  text.setAttribute('text-anchor', 'middle')
+  text.setAttribute('dominant-baseline', 'central')
+  text.setAttribute('fill', 'currentColor')
+  text.setAttribute('font-size', String(fontSize))
+  text.setAttribute('font-weight', '650')
+  text.setAttribute('font-family', 'system-ui, -apple-system, BlinkMacSystemFont, sans-serif')
+  text.textContent = badgeText
+  svg.append(rect, text)
+  return svg
+}
+
+function buildTileIcon(spec: SuiteTileSpec): SVGSVGElement {
+  if (spec.view === 'calibration') return buildCalibrationTileSvg()
+  if (spec.view === 'zhiyu') return buildZhiyuTileSvg()
+  return buildPlatformBadgeSvg(spec.badgeText ?? spec.label.slice(0, 1), spec.badgeFontSize ?? 10.5)
+}
+
+function buildChevronSvg(expanded: boolean): SVGSVGElement {
+  const ns = 'http://www.w3.org/2000/svg'
+  const svg = document.createElementNS(ns, 'svg')
+  svg.setAttribute('width', '12')
+  svg.setAttribute('height', '12')
+  svg.setAttribute('viewBox', '0 0 24 24')
+  svg.setAttribute('fill', 'none')
+  svg.setAttribute('stroke', 'currentColor')
+  svg.setAttribute('stroke-width', '2')
+  svg.setAttribute('stroke-linecap', 'round')
+  svg.setAttribute('stroke-linejoin', 'round')
+  svg.setAttribute('aria-hidden', 'true')
+  const path = document.createElementNS(ns, 'path')
+  path.setAttribute('d', expanded ? 'm18 15-6-6-6 6' : 'm6 9 6 6 6-6')
+  svg.append(path)
+  return svg
+}
+
+interface OverlayViewState {
+  activeView: EmbeddedRecruitingView
+  zhiyuBatchId: string | null
+}
+
+function EmbeddedRecruitingSuiteOverlay({
+  apiClient,
+  browserBridge,
+  subscribe,
+  onOpenZhiyuBatch,
+  onFocusAiChat,
+  onZhiyuAuthChanged
+}: {
+  apiClient: RecruitingApiClient
+  browserBridge: DesktopBrowserBridge | null
+  subscribe: (listener: (state: OverlayViewState) => void) => () => void
+  onOpenZhiyuBatch: (batchId: string) => void
+  onFocusAiChat: (prefillText?: string) => void
+  onZhiyuAuthChanged: (authenticated: boolean) => void
+}) {
+  const [state, setState] = useState<OverlayViewState>({
+    activeView: 'none',
+    zhiyuBatchId: null
+  })
+  const [calibrationEverOpened, setCalibrationEverOpened] = useState(false)
+
+  useEffect(() => {
+    return subscribe((next) => {
+      setState(next)
+      if (next.activeView === 'calibration') {
+        setCalibrationEverOpened(true)
+      }
+    })
+  }, [subscribe])
+
+  const active = state.activeView
+  const isPlatformView =
+    active === 'liepin' || active === 'boss' || active === 'zhilian' || active === '51job'
+
+  return createElement(
+    'div',
+    { className: 'h-full w-full overflow-hidden' },
+    calibrationEverOpened
+      ? createElement(
+          'div',
+          {
+            style: {
+              display: active === 'calibration' ? 'flex' : 'none',
+              width: '100%',
+              height: '100%',
+              overflow: 'hidden'
+            }
+          },
+          createElement(RecruitingReviewTab, {
+            apiClient,
+            onOpenZhiyuBatch,
+            onFocusAiChat
+          })
+        )
+      : null,
+    active === 'zhiyu'
+      ? createElement(ZhiyuPlatformTab, {
+          apiClient,
+          browserBridge,
+          targetBatchId: state.zhiyuBatchId,
+          onAuthStatusChanged: (st) => onZhiyuAuthChanged(st.authenticated)
+        })
+      : null,
+    isPlatformView
+      ? createElement(ChannelBrowserTab, {
+          key: active,
+          apiClient,
+          browserBridge,
+          singlePlatform: active as PlatformId
+        })
+      : null
+  )
+}
+
 export interface BotsPanelCalibrationBridgeOptions {
   apiClient: RecruitingApiClient
+  getBrowserBridge?: () => DesktopBrowserBridge | null
   onOpenZhiyuBatch: (batchId: string) => void
   onEmbeddedAvailabilityChange: (embeddedAvailable: boolean) => void
   fetchImpl?: typeof globalThis.fetch
@@ -141,10 +474,15 @@ export interface BotsPanelCalibrationBridgeOptions {
 }
 
 /**
- * Non-invasive bridge (Plan A): embeds JD Calibration Studio directly inside `@kadaliao/dsh-bots`'s
- * `BotsPanel` (bottom-left `data-dsh-bots-nav` tile + full right-pane overlay) with ZERO forks or
- * patches to `@kadaliao/dsh-bots`. Automatically falls back to restoring the standalone left-sidebar
- * entry if `@kadaliao/dsh-bots` is absent or changes DOM structure.
+ * Non-invasive bridge (Plan A): embeds the entire Recruiting Suite (Calibration Studio + Zhiyu +
+ * 4 channel browsers) directly inside `@kadaliao/dsh-bots`'s `BotsPanel` with ZERO forks or
+ * patches to `@kadaliao/dsh-bots`.
+ *
+ * - Primary bottom-left 2×4 grid: `需求`, `任务`, `校准台`, `知遇`, `猎聘`, `BOSS`, `智联`, `51job`.
+ * - Low-frequency native tiles (`动态`, `用量`, `团队记忆`, `应用`, `团队模板`) fold neatly under a
+ *   collapsible「更多管理」toggle in-place (CSS only; zero React DOM mutations).
+ * - Automatically collapses all 6 standalone outer left-sidebar recruiting icons while active, and
+ *   restores them immediately if `@kadaliao/dsh-bots` is absent or changes DOM structure.
  */
 export function installBotsPanelCalibrationBridge(
   options: BotsPanelCalibrationBridgeOptions
@@ -166,72 +504,191 @@ export function installBotsPanelCalibrationBridge(
     options.onEmbeddedAvailabilityChange(available)
   }
 
-  // Active mounted state for the current BotsPanel DOM instance
   let mountedPanel: HTMLElement | null = null
   let mountedRail: HTMLElement | null = null
+  let mountedNav: HTMLElement | null = null
   let mountedContentPane: HTMLElement | null = null
-  let tileButton: HTMLButtonElement | null = null
-  let badgeSpan: HTMLSpanElement | null = null
+  const tileButtons = new Map<Exclude<EmbeddedRecruitingView, 'none'>, HTMLButtonElement>()
+  const dotSpans = new Map<Exclude<EmbeddedRecruitingView, 'none' | 'calibration'>, HTMLSpanElement>()
+  let calibrationBadgeSpan: HTMLSpanElement | null = null
+  let moreToggleButton: HTMLButtonElement | null = null
+  let moreExpanded = readStoredMoreOpen()
   let overlayDiv: HTMLDivElement | null = null
   let reactRoot: Root | null = null
   let railClickListener: ((ev: Event) => void) | null = null
-  let isOverlayOpen = false
+
+  let overlayState: OverlayViewState = { activeView: 'none', zhiyuBatchId: null }
+  const overlayListeners = new Set<(state: OverlayViewState) => void>()
+
   let uncalibratedCount = 0
   let totalCandidateCount = 0
+  let zhiyuAuthenticated: boolean | null = null
+  const channelTones = new Map<PlatformId, PlatformDotTone>()
   let pollTimer: ReturnType<typeof setInterval> | null = null
   let sseSource: EventSource | null = null
 
-  const renderBadge = () => {
-    if (!badgeSpan || !tileButton) return
-    if (uncalibratedCount > 0) {
-      badgeSpan.textContent = uncalibratedCount > 99 ? '99+' : String(uncalibratedCount)
-      badgeSpan.style.display = 'inline-flex'
-      tileButton.title = `画像校准台 · ${uncalibratedCount} 位试抓人选待校准（共 ${totalCandidateCount} 人）`
-    } else if (totalCandidateCount > 0) {
-      badgeSpan.textContent = String(totalCandidateCount)
-      badgeSpan.style.display = 'inline-flex'
-      badgeSpan.style.background = 'transparent'
-      badgeSpan.style.color = 'var(--dshb-muted, #8a909b)'
-      tileButton.title = `画像校准台 · 已全部校准（共 ${totalCandidateCount} 人）`
-    } else {
-      badgeSpan.style.display = 'none'
-      tileButton.title = '画像校准台 · 冷启动试抓纠偏与主 JD 画像 Diff 修订'
-    }
-    if (uncalibratedCount > 0) {
-      badgeSpan.style.background = '#e5484d'
-      badgeSpan.style.color = '#ffffff'
+  const emitOverlayState = () => {
+    for (const listener of overlayListeners) {
+      listener(overlayState)
     }
   }
 
-  const refreshBadgeCounts = async () => {
-    if (disposed || !options.apiClient.listBatches) return
-    try {
-      const res = await options.apiClient.listBatches()
-      if (disposed) return
-      const counts = countUncalibratedCandidates(res.batches ?? [])
-      uncalibratedCount = counts.uncalibrated
-      totalCandidateCount = counts.total
-      renderBadge()
-    } catch {
-      // Non-blocking badge refresh
+  const updateMoreToggleUi = () => {
+    if (!moreToggleButton || !mountedNav) return
+    const foldedCount = applyCollapsibleBotsNavLayout(mountedNav, moreExpanded)
+    moreToggleButton.style.display = foldedCount > 0 ? 'flex' : 'none'
+    moreToggleButton.setAttribute('aria-expanded', moreExpanded ? 'true' : 'false')
+    moreToggleButton.replaceChildren()
+
+    const label = document.createElement('span')
+    label.textContent = moreExpanded ? '收起管理入口' : '更多管理（动态 · 用量 · 记忆 · 应用 · 模板）'
+    label.style.flex = '1'
+    label.style.minWidth = '0'
+    label.style.overflow = 'hidden'
+    label.style.textOverflow = 'ellipsis'
+    label.style.whiteSpace = 'nowrap'
+    label.style.textAlign = 'left'
+
+    const chev = document.createElement('span')
+    chev.style.display = 'inline-flex'
+    chev.style.flex = 'none'
+    chev.style.opacity = '0.75'
+    chev.append(buildChevronSvg(moreExpanded))
+
+    moreToggleButton.append(label, chev)
+  }
+
+  const renderBadgeAndDots = () => {
+    const calBtn = tileButtons.get('calibration')
+    if (calibrationBadgeSpan && calBtn) {
+      if (uncalibratedCount > 0) {
+        calibrationBadgeSpan.textContent =
+          uncalibratedCount > 99 ? '99+' : String(uncalibratedCount)
+        calibrationBadgeSpan.style.display = 'inline-flex'
+        calibrationBadgeSpan.style.background = '#e5484d'
+        calibrationBadgeSpan.style.color = '#ffffff'
+        calBtn.title = `画像校准台 · ${uncalibratedCount} 位试抓人选待校准（共 ${totalCandidateCount} 人）`
+      } else if (totalCandidateCount > 0) {
+        calibrationBadgeSpan.textContent = String(totalCandidateCount)
+        calibrationBadgeSpan.style.display = 'inline-flex'
+        calibrationBadgeSpan.style.background = 'transparent'
+        calibrationBadgeSpan.style.color = 'var(--dshb-muted, #8a909b)'
+        calBtn.title = `画像校准台 · 已全部校准（共 ${totalCandidateCount} 人）`
+      } else {
+        calibrationBadgeSpan.style.display = 'none'
+        calBtn.title = '画像校准台 · 冷启动试抓纠偏与主 JD 画像 Diff 修订'
+      }
+    }
+
+    const setDot = (
+      view: Exclude<EmbeddedRecruitingView, 'none' | 'calibration'>,
+      tone: PlatformDotTone,
+      titleSuffix?: string
+    ) => {
+      const dot = dotSpans.get(view)
+      const btn = tileButtons.get(view)
+      if (!dot) return
+      if (tone === 'online') {
+        dot.style.background = '#30a46c'
+        dot.style.opacity = '0.95'
+      } else if (tone === 'running') {
+        dot.style.background = '#3b82f6'
+        dot.style.opacity = '1'
+      } else if (tone === 'warn') {
+        dot.style.background = '#e59500'
+        dot.style.opacity = '0.95'
+      } else {
+        dot.style.background = 'var(--dshb-muted, #6f7682)'
+        dot.style.opacity = '0.4'
+      }
+      if (btn && titleSuffix) {
+        const spec = SUITE_TILE_SPECS.find((s) => s.view === view)
+        if (spec) btn.title = `${spec.title}（${titleSuffix}）`
+      }
+    }
+
+    if (zhiyuAuthenticated !== null) {
+      setDot('zhiyu', zhiyuAuthenticated ? 'online' : 'idle', zhiyuAuthenticated ? '已授权' : '待授权')
+    }
+    for (const p of ['liepin', 'boss', 'zhilian', '51job'] as const) {
+      const tone = channelTones.get(p) ?? 'idle'
+      const suffix =
+        tone === 'running'
+          ? 'AI 运行中'
+          : tone === 'online'
+            ? '已登录同步'
+            : tone === 'warn'
+              ? '登录态需重登'
+              : '未同步登录态'
+      setDot(p, tone, suffix)
     }
   }
 
-  const setOverlayOpen = (nextOpen: boolean) => {
-    isOverlayOpen = nextOpen
+  const refreshLiveStatuses = async () => {
+    if (disposed) return
+    const tasks: Array<Promise<void>> = []
+
+    if (options.apiClient.listBatches) {
+      tasks.push(
+        options.apiClient
+          .listBatches()
+          .then((res) => {
+            if (disposed) return
+            const counts = countUncalibratedCandidates(res.batches ?? [])
+            uncalibratedCount = counts.uncalibrated
+            totalCandidateCount = counts.total
+          })
+          .catch(() => undefined)
+      )
+    }
+
+    if (options.apiClient.getZhiyuAuth) {
+      tasks.push(
+        options.apiClient
+          .getZhiyuAuth(false)
+          .then((st) => {
+            if (disposed) return
+            zhiyuAuthenticated = Boolean(st?.authenticated)
+          })
+          .catch(() => undefined)
+      )
+    }
+
+    if (options.apiClient.getChannels) {
+      tasks.push(
+        options.apiClient
+          .getChannels()
+          .then((res) => {
+            if (disposed) return
+            for (const st of res.statuses ?? []) {
+              channelTones.set(st.platform, resolvePlatformDotTone(st))
+            }
+          })
+          .catch(() => undefined)
+      )
+    }
+
+    await Promise.all(tasks)
+    if (!disposed) renderBadgeAndDots()
+  }
+
+  const setActiveView = (nextView: EmbeddedRecruitingView, zhiyuBatchId: string | null = null) => {
+    overlayState = { activeView: nextView, zhiyuBatchId }
+    const isOpen = nextView !== 'none'
     if (overlayDiv) {
-      overlayDiv.style.display = nextOpen ? 'flex' : 'none'
+      overlayDiv.style.display = isOpen ? 'flex' : 'none'
     }
-    if (tileButton) {
-      tileButton.setAttribute('data-active', nextOpen ? 'true' : 'false')
+    for (const [view, btn] of tileButtons.entries()) {
+      btn.setAttribute('data-active', view === nextView ? 'true' : 'false')
     }
-    if (nextOpen) {
-      void refreshBadgeCounts()
+    emitOverlayState()
+    if (isOpen) {
+      void refreshLiveStatuses()
     }
   }
 
   const handleReturnToBotChat = (prefillText?: string) => {
-    setOverlayOpen(false)
+    setActiveView('none')
     const primaryBtn = findPrimaryBotRow(mountedRail)
     if (primaryBtn) {
       primaryBtn.click()
@@ -248,6 +705,9 @@ export function installBotsPanelCalibrationBridge(
       mountedRail.removeEventListener('click', railClickListener, true)
     }
     railClickListener = null
+    if (mountedNav) {
+      restoreCollapsibleBotsNavLayout(mountedNav)
+    }
     if (reactRoot) {
       try {
         reactRoot.unmount()
@@ -256,15 +716,21 @@ export function installBotsPanelCalibrationBridge(
       }
       reactRoot = null
     }
-    tileButton?.remove()
+    for (const btn of tileButtons.values()) {
+      btn.remove()
+    }
+    tileButtons.clear()
+    dotSpans.clear()
+    moreToggleButton?.remove()
+    moreToggleButton = null
+    calibrationBadgeSpan = null
     overlayDiv?.remove()
-    tileButton = null
-    badgeSpan = null
     overlayDiv = null
     mountedPanel = null
     mountedRail = null
+    mountedNav = null
     mountedContentPane = null
-    isOverlayOpen = false
+    overlayState = { activeView: 'none', zhiyuBatchId: null }
   }
 
   const mountIntoPanel = (
@@ -273,62 +739,114 @@ export function installBotsPanelCalibrationBridge(
     nav: HTMLElement,
     contentPane: HTMLElement
   ) => {
-    if (mountedPanel === panel && tileButton?.isConnected && overlayDiv?.isConnected) {
+    const calBtn = tileButtons.get('calibration')
+    if (mountedPanel === panel && calBtn?.isConnected && overlayDiv?.isConnected) {
+      // Keep native tile folding/order synced across React re-renders of `@kadaliao/dsh-bots`
+      updateMoreToggleUi()
       return
     }
     unmountFromPanel()
     mountedPanel = panel
     mountedRail = rail
+    mountedNav = nav
     mountedContentPane = contentPane
 
-    // 1. Native-styled NavTile in `data-dsh-bots-nav` (8th tile completes 2x4 grid symmetrically)
-    const btn = document.createElement('button')
-    btn.type = 'button'
-    btn.className = 'dshb-row dshb-navtile'
-    btn.setAttribute(BOTS_CALIBRATION_TILE_ATTR, 'true')
-    btn.setAttribute('data-active', 'false')
-    btn.setAttribute('aria-label', '画像校准台')
-    btn.title = '画像校准台 · 冷启动试抓纠偏与主 JD 画像 Diff 修订'
+    // 1. Inject 6 recruiting tiles (`校准台`, `知遇`, `猎聘`, `BOSS`, `智联`, `51job`) into the 2×4 grid
+    for (const spec of SUITE_TILE_SPECS) {
+      const btn = document.createElement('button')
+      btn.type = 'button'
+      btn.className = 'dshb-row dshb-navtile'
+      btn.setAttribute(BOTS_SUITE_TILE_ATTR, spec.view)
+      if (spec.view === 'calibration') {
+        btn.setAttribute(BOTS_CALIBRATION_TILE_ATTR, 'true')
+      }
+      btn.setAttribute('data-active', 'false')
+      btn.setAttribute('aria-label', spec.label)
+      btn.title = spec.title
+      btn.style.order = String(spec.order)
 
-    const iconWrap = document.createElement('span')
-    iconWrap.style.display = 'inline-flex'
-    iconWrap.style.flex = 'none'
-    iconWrap.style.color = 'currentColor'
-    iconWrap.append(buildCalibrationTileSvg())
+      const iconWrap = document.createElement('span')
+      iconWrap.style.display = 'inline-flex'
+      iconWrap.style.flex = 'none'
+      iconWrap.style.color = 'currentColor'
+      iconWrap.append(buildTileIcon(spec))
 
-    const labelSpan = document.createElement('span')
-    labelSpan.textContent = '校准台'
-    labelSpan.style.flex = '1'
-    labelSpan.style.minWidth = '0'
-    labelSpan.style.fontWeight = '600'
-    labelSpan.style.overflow = 'hidden'
-    labelSpan.style.textOverflow = 'ellipsis'
-    labelSpan.style.whiteSpace = 'nowrap'
+      const labelSpan = document.createElement('span')
+      labelSpan.textContent = spec.label
+      labelSpan.style.flex = '1'
+      labelSpan.style.minWidth = '0'
+      labelSpan.style.fontWeight = '600'
+      labelSpan.style.overflow = 'hidden'
+      labelSpan.style.textOverflow = 'ellipsis'
+      labelSpan.style.whiteSpace = 'nowrap'
 
-    const badge = document.createElement('span')
-    badge.setAttribute('data-dsh-bots-calibration-badge', 'true')
-    badge.style.display = 'none'
-    badge.style.flex = 'none'
-    badge.style.minWidth = '18px'
-    badge.style.height = '18px'
-    badge.style.padding = '0 5px'
-    badge.style.borderRadius = '999px'
-    badge.style.alignItems = 'center'
-    badge.style.justifyContent = 'center'
-    badge.style.fontSize = '11px'
-    badge.style.fontWeight = '700'
-    badge.style.fontVariantNumeric = 'tabular-nums'
+      btn.append(iconWrap, labelSpan)
 
-    btn.append(iconWrap, labelSpan, badge)
-    btn.addEventListener('click', (ev) => {
+      if (spec.view === 'calibration') {
+        const badge = document.createElement('span')
+        badge.setAttribute('data-dsh-bots-calibration-badge', 'true')
+        badge.style.display = 'none'
+        badge.style.flex = 'none'
+        badge.style.minWidth = '18px'
+        badge.style.height = '18px'
+        badge.style.padding = '0 5px'
+        badge.style.borderRadius = '999px'
+        badge.style.alignItems = 'center'
+        badge.style.justifyContent = 'center'
+        badge.style.fontSize = '11px'
+        badge.style.fontWeight = '700'
+        badge.style.fontVariantNumeric = 'tabular-nums'
+        btn.append(badge)
+        calibrationBadgeSpan = badge
+      } else {
+        const dot = document.createElement('span')
+        dot.setAttribute('data-dsh-bots-platform-dot', spec.view)
+        dot.style.display = 'inline-block'
+        dot.style.flex = 'none'
+        dot.style.width = '6px'
+        dot.style.height = '6px'
+        dot.style.borderRadius = '999px'
+        dot.style.background = 'var(--dshb-muted, #6f7682)'
+        dot.style.opacity = '0.4'
+        btn.append(dot)
+        dotSpans.set(spec.view, dot)
+      }
+
+      btn.addEventListener('click', (ev) => {
+        ev.stopPropagation()
+        setActiveView(overlayState.activeView === spec.view ? 'none' : spec.view)
+      })
+      nav.append(btn)
+      tileButtons.set(spec.view, btn)
+    }
+
+    // 2. Slim collapsible「更多管理」toggle for low-frequency native `@kadaliao/dsh-bots` tiles
+    const moreBtn = document.createElement('button')
+    moreBtn.type = 'button'
+    moreBtn.className = 'dshb-row'
+    moreBtn.setAttribute(BOTS_MORE_TOGGLE_ATTR, 'true')
+    moreBtn.style.gridColumn = '1 / -1'
+    moreBtn.style.order = '9'
+    moreBtn.style.padding = '4px 8px'
+    moreBtn.style.minHeight = '26px'
+    moreBtn.style.marginTop = '2px'
+    moreBtn.style.fontSize = '11px'
+    moreBtn.style.color = 'var(--dshb-muted, #8a909b)'
+    moreBtn.style.display = 'flex'
+    moreBtn.style.alignItems = 'center'
+    moreBtn.style.gap = '6px'
+    moreBtn.title = '展开或收起 Bots 面板原生管理入口（动态 / 用量 / 团队记忆 / 应用 / 团队模板）'
+    moreBtn.addEventListener('click', (ev) => {
       ev.stopPropagation()
-      setOverlayOpen(!isOverlayOpen)
+      moreExpanded = !moreExpanded
+      writeStoredMoreOpen(moreExpanded)
+      updateMoreToggleUi()
     })
-    nav.append(btn)
-    tileButton = btn
-    badgeSpan = badge
+    nav.append(moreBtn)
+    moreToggleButton = moreBtn
+    updateMoreToggleUi()
 
-    // 2. Right-pane embedded Calibration Studio overlay (zero React conflict with BotsPanel)
+    // 3. Right-pane embedded Recruiting Suite overlay (zero React conflict with BotsPanel)
     const computedPos = window.getComputedStyle?.(contentPane)?.position
     if (!computedPos || computedPos === 'static') {
       contentPane.style.position = 'relative'
@@ -346,32 +864,55 @@ export function installBotsPanelCalibrationBridge(
     contentPane.append(overlay)
     overlayDiv = overlay
 
+    const subscribeOverlay = (listener: (state: OverlayViewState) => void) => {
+      overlayListeners.add(listener)
+      listener(overlayState)
+      return () => {
+        overlayListeners.delete(listener)
+      }
+    }
+
     reactRoot = createRoot(overlay)
     reactRoot.render(
-      createElement(RecruitingReviewTab, {
+      createElement(EmbeddedRecruitingSuiteOverlay, {
         apiClient: options.apiClient,
-        onOpenZhiyuBatch: options.onOpenZhiyuBatch,
-        onFocusAiChat: handleReturnToBotChat
+        browserBridge: options.getBrowserBridge?.() ?? null,
+        subscribe: subscribeOverlay,
+        onOpenZhiyuBatch: (batchId) => {
+          setActiveView('zhiyu', batchId)
+          options.onOpenZhiyuBatch(batchId)
+        },
+        onFocusAiChat: handleReturnToBotChat,
+        onZhiyuAuthChanged: (authenticated) => {
+          zhiyuAuthenticated = authenticated
+          renderBadgeAndDots()
+        }
       })
     )
 
-    // 3. Clicking any Bot row or other native NavTile in rail seamlessly switches back from Calibration Studio
+    // 4. Clicking any Bot row or native NavTile seamlessly closes our overlay (and releases any webview lease)
     railClickListener = (ev: Event) => {
-      if (!isOverlayOpen) return
       const target = ev.target as Element | null
       if (!target) return
-      if (tileButton && (target === tileButton || tileButton.contains(target))) return
-      const clickedNavOrBot = target.closest('button.dshb-row')
-      if (clickedNavOrBot) {
-        setOverlayOpen(false)
+      if (moreToggleButton && (target === moreToggleButton || moreToggleButton.contains(target))) {
+        return
+      }
+      for (const btn of tileButtons.values()) {
+        if (target === btn || btn.contains(target)) return
+      }
+      if (overlayState.activeView !== 'none') {
+        const clickedNavOrBot = target.closest('button.dshb-row')
+        if (clickedNavOrBot) {
+          setActiveView('none')
+        }
       }
     }
     rail.addEventListener('click', railClickListener, true)
 
     incompatibleDetected = false
     notifyAvailability(true)
-    renderBadge()
-    void refreshBadgeCounts()
+    renderBadgeAndDots()
+    void refreshLiveStatuses()
   }
 
   let scanScheduled = false
@@ -396,7 +937,7 @@ export function installBotsPanelCalibrationBridge(
     window.requestAnimationFrame(scanDom)
   }
 
-  // Probe whether `@kadaliao/dsh-bots` host routes are live on startup so standalone sidebar entry hides cleanly
+  // Probe whether `@kadaliao/dsh-bots` host routes are live on startup so standalone sidebar entries hide cleanly
   if (fetchFn) {
     void fetchFn('/__dsh_bots/state', { headers: { Accept: 'application/json' } })
       .then((res) => {
@@ -419,24 +960,26 @@ export function installBotsPanelCalibrationBridge(
     observer.observe(rootNode, { childList: true, subtree: true })
   }
 
-  // Live SSE badge updates when Bot finishes grabbing a trial batch
+  // Live SSE updates when Bot grabs candidates or channel login status changes
   const eventsUrl = options.apiClient.getChannelEventsUrl?.()
   if (eventsUrl && typeof EventSource !== 'undefined') {
     try {
       const es = new EventSource(eventsUrl)
       es.addEventListener('batch_update', () => {
-        void refreshBadgeCounts()
+        void refreshLiveStatuses()
+      })
+      es.addEventListener('channel_status', () => {
+        void refreshLiveStatuses()
       })
       sseSource = es
     } catch {
-      // Non-fatal; fallback interval still refreshes badge
+      // Non-fatal; fallback interval still refreshes badges/dots
     }
   }
   pollTimer = setInterval(() => {
-    if (mountedPanel) void refreshBadgeCounts()
+    if (mountedPanel) void refreshLiveStatuses()
   }, 25_000)
 
-  // Initial scan in case BotsPanel is already mounted
   scanDom()
 
   return () => {

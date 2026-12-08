@@ -675,9 +675,17 @@ export function apply(ctx: DshClientContext): void {
         ),
       `recruiting.main.${entry.id}`
     )
-    if (entry.id !== RECRUITING_REVIEW_PANEL_ID) {
-      ctx.effect(
-        () =>
+  }
+
+  // Register all 6 standalone outer left-sidebar entries by default (SSR/tests/fallback), and
+  // automatically collapse ALL 6 when `@kadaliao/dsh-bots` is active so HR works inside ONE
+  // unified Bot workspace (`校准台` + `知遇` + 4 platforms all live inside BotsPanel);
+  // auto-restores all 6 immediately if `@kadaliao/dsh-bots` is absent or changes DOM structure.
+  ctx.effect(() => {
+    let sidebarDisposers: Array<() => void> = []
+    const ensureStandaloneSidebars = (show: boolean) => {
+      if (show && sidebarDisposers.length === 0) {
+        sidebarDisposers = leftEntries.map((entry) =>
           ctx.slots.inject('sidebar.panellist', () =>
             ctx.slots.register(
               {
@@ -688,57 +696,34 @@ export function apply(ctx: DshClientContext): void {
               },
               entry.icon
             )
-          ),
-        `recruiting.sidebar.${entry.id}`
-      )
-    }
-  }
-
-  // Register standalone left-sidebar「招聘审阅台」by default (SSR/fallback), and automatically
-  // collapse it when `@kadaliao/dsh-bots` is active so users stay inside one unified Bot entry;
-  // auto-restores immediately if `@kadaliao/dsh-bots` is missing or changes DOM structure.
-  const reviewEntry = leftEntries.find((e) => e.id === RECRUITING_REVIEW_PANEL_ID)!
-  ctx.effect(() => {
-    let disposeSidebarReview: (() => void) | null = null
-    const ensureStandaloneSidebar = (show: boolean) => {
-      if (show && !disposeSidebarReview) {
-        disposeSidebarReview = ctx.slots.inject('sidebar.panellist', () =>
-          ctx.slots.register(
-            {
-              name: 'sidebar.panellist',
-              id: reviewEntry.id,
-              order: reviewEntry.order,
-              label: reviewEntry.label
-            },
-            reviewEntry.icon
           )
         )
-      } else if (!show && disposeSidebarReview) {
-        const prev = disposeSidebarReview
-        disposeSidebarReview = null
-        prev()
+      } else if (!show && sidebarDisposers.length > 0) {
+        const prev = sidebarDisposers
+        sidebarDisposers = []
+        for (const dispose of prev) dispose()
       }
     }
 
     // Always start visible until embedded bridge confirms `@kadaliao/dsh-bots` is live & compatible
-    ensureStandaloneSidebar(true)
+    ensureStandaloneSidebars(true)
 
     const disposeBridge = installBotsPanelCalibrationBridge({
       apiClient,
+      getBrowserBridge: getDshDesktopBrowserBridge,
       onOpenZhiyuBatch: (batchId) => {
         navState.pendingZhiyuBatchId = batchId
-        navState.layout?.selectPanel(RECRUITING_ZHIYU_PANEL_ID)
       },
       onEmbeddedAvailabilityChange: (embeddedReady) => {
-        ensureStandaloneSidebar(!embeddedReady)
+        ensureStandaloneSidebars(!embeddedReady)
       }
     })
 
     return () => {
       disposeBridge()
-      ensureStandaloneSidebar(false)
+      ensureStandaloneSidebars(false)
     }
-  }, `recruiting.sidebar.${RECRUITING_REVIEW_PANEL_ID}`)
+  }, 'recruiting.sidebar.unified-bridge')
 
   // Keep legacy `recruiting-channels` registered on `main` slot ONLY (not in `sidebar.panellist`)
   // for backward compatibility if any saved reference calls `layout.selectPanel('recruiting-channels')`.
