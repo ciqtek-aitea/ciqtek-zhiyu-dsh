@@ -7,6 +7,7 @@ import '../l10n/app_localizations.dart';
 import '../push/push_state.dart';
 import '../state/providers.dart';
 import 'home.dart';
+import 'oneid_gate_page.dart';
 import 'theme.dart';
 
 class DshBotsApp extends StatelessWidget {
@@ -27,7 +28,7 @@ class DshBotsApp extends StatelessWidget {
         GlobalCupertinoLocalizations.delegate,
       ],
       supportedLocales: AppLocalizations.supportedLocales,
-      home: const LifecycleGate(child: HomeShell()),
+      home: const OneIdAuthGate(child: LifecycleGate(child: HomeShell())),
     );
   }
 }

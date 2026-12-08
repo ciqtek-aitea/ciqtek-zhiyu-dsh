@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { createServer } from 'node:http';
 import { WebSocketServer } from 'ws';
+import { createOneIdBff } from './oneid.mjs';
 import { clientIp, parseAgentAuth, sanitizeRequestHeaders, sanitizeResponseHeaders } from './protocol.mjs';
 import { HOST_ID_RE, HostStore } from './store.mjs';
 
@@ -41,6 +42,7 @@ function sendJson(res, status, body) {
 export function createGateway({
   dbPath = ':memory:',
   store: externalStore = null,
+  oneid: oneidConfig = null,
   maxBodyBytes = DEFAULT_MAX_BODY,
   rateLimitPerMin = DEFAULT_RATE_LIMIT,
   maxStreamsPerHost = DEFAULT_MAX_STREAMS,
@@ -50,6 +52,9 @@ export function createGateway({
   const store = externalStore ?? new HostStore(dbPath);
   const ownsStore = !externalStore;
   const allowRate = createRateLimiter(rateLimitPerMin);
+  const oneidBff = oneidConfig?.issuer && oneidConfig?.clientId && oneidConfig?.clientSecret
+    ? createOneIdBff({ db: store.db, ...oneidConfig, logger })
+    : null;
 
   /** @type {Map<string, { ws: import('ws').WebSocket, alive: boolean, inflight: Map<string, { res: import('node:http').ServerResponse, started: boolean }> }>} */
   const sessions = new Map();
@@ -182,7 +187,24 @@ export function createGateway({
     const pathname = url.pathname;
 
     if (pathname === '/healthz' && req.method === 'GET') {
-      return sendJson(res, 200, { ok: true, onlineHosts: sessions.size });
+      return sendJson(res, 200, { ok: true, onlineHosts: sessions.size, oneidEnabled: Boolean(oneidBff) });
+    }
+
+    if (pathname.startsWith('/auth/')) {
+      if (!oneidBff) {
+        return sendJson(res, 503, { ok: false, reason: 'oneid_not_configured' });
+      }
+      Promise.resolve(oneidBff.handle(req, res, pathname, url))
+        .then((handled) => {
+          if (handled === false && !res.headersSent) {
+            sendJson(res, 404, { ok: false, reason: 'not_found' });
+          }
+        })
+        .catch((err) => {
+          logger?.error?.(`[oneid] unhandled error: ${err?.message || err}`);
+          if (!res.headersSent) sendJson(res, 500, { ok: false, reason: 'internal_error' });
+        });
+      return;
     }
 
     // Route: /h/<hostId>/__dsh_bots/...

@@ -14,6 +14,7 @@ import 'computers_page.dart';
 import 'connect_error.dart';
 import 'manage_widgets.dart';
 import 'memory_page.dart';
+import 'oneid_gate_page.dart';
 import 'schedules_page.dart';
 import 'settings_page.dart';
 import 'task_page.dart';
@@ -222,6 +223,7 @@ class MoreTab extends StatelessWidget {
           MoreRow(icon: Icons.tune_rounded, color: const Color(0xFF64748B), title: l.settingsTitle, onTap: () => unawaited(push<void>(context, const SettingsPage()))),
           MoreRow(icon: Icons.computer_rounded, color: const Color(0xFF5B6B85), title: l.computers, onTap: () => openComputers(context)),
         ]),
+        const OneIdAccountSection(),
         Padding(
           padding: const EdgeInsets.all(24),
           child: Text(l.appVersion(kAppVersion), textAlign: TextAlign.center, style: Theme.of(context).textTheme.bodySmall?.copyWith(color: Theme.of(context).colorScheme.outline)),
@@ -276,6 +278,8 @@ class WelcomePage extends StatelessWidget {
           Text(l.noComputers, style: Theme.of(context).textTheme.bodyLarge),
           const SizedBox(height: 16),
           ...addComputerChoices(context),
+          const SizedBox(height: 12),
+          const OneIdAccountSection(),
         ],
       ),
     );

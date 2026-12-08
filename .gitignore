@@ -5,6 +5,7 @@ Thumbs.db
 .vscode/
 
 # Secrets & credentials (NEVER commit)
+.secrets/
 .env
 .env.*
 !.env.example

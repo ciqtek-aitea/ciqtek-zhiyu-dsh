@@ -1,0 +1,755 @@
+import {
+  createCipheriv,
+  createDecipheriv,
+  createHash,
+  createPublicKey,
+  hkdfSync,
+  randomBytes,
+  randomUUID,
+  timingSafeEqual,
+  verify as cryptoVerify,
+} from 'node:crypto';
+
+const TX_TTL_MS = 5 * 60_000;
+const ACCESS_TTL_MS = 15 * 60_000;
+const CLOCK_SKEW_SEC = 30;
+const DEEP_LINK_BASE = 'dshbots://oneid';
+
+const sha256Hex = (s) => createHash('sha256').update(String(s ?? '')).digest('hex');
+const b64u = (buf) => Buffer.from(buf).toString('base64url');
+const pkceChallenge = (verifier) => createHash('sha256').update(verifier).digest('base64url');
+
+function safeEqualHex(a, b) {
+  if (typeof a !== 'string' || typeof b !== 'string' || a.length !== b.length) return false;
+  return timingSafeEqual(Buffer.from(a, 'utf8'), Buffer.from(b, 'utf8'));
+}
+
+function deriveAesKey(secret) {
+  return Buffer.from(hkdfSync('sha256', Buffer.from(String(secret), 'utf8'), Buffer.from('ciqtek-dshbots-oneid-v1'), Buffer.from('aes-256-gcm'), 32));
+}
+
+function encryptText(plain, key) {
+  const iv = randomBytes(12);
+  const cipher = createCipheriv('aes-256-gcm', key, iv);
+  const ct = Buffer.concat([cipher.update(String(plain), 'utf8'), cipher.final()]);
+  const tag = cipher.getAuthTag();
+  return `${iv.toString('base64url')}.${tag.toString('base64url')}.${ct.toString('base64url')}`;
+}
+
+function decryptText(enc, key) {
+  if (typeof enc !== 'string' || !enc) return null;
+  const parts = enc.split('.');
+  if (parts.length !== 3) return null;
+  try {
+    const iv = Buffer.from(parts[0], 'base64url');
+    const tag = Buffer.from(parts[1], 'base64url');
+    const ct = Buffer.from(parts[2], 'base64url');
+    const decipher = createDecipheriv('aes-256-gcm', key, iv);
+    decipher.setAuthTag(tag);
+    return Buffer.concat([decipher.update(ct), decipher.final()]).toString('utf8');
+  } catch {
+    return null;
+  }
+}
+
+function parseJwtParts(token) {
+  if (typeof token !== 'string') return null;
+  const parts = token.split('.');
+  if (parts.length !== 3) return null;
+  try {
+    const header = JSON.parse(Buffer.from(parts[0], 'base64url').toString('utf8'));
+    const payload = JSON.parse(Buffer.from(parts[1], 'base64url').toString('utf8'));
+    const signature = Buffer.from(parts[2], 'base64url');
+    return { header, payload, signingInput: Buffer.from(`${parts[0]}.${parts[1]}`, 'utf8'), signature };
+  } catch {
+    return null;
+  }
+}
+
+function audMatches(aud, expected) {
+  if (typeof aud === 'string') return aud === expected;
+  if (Array.isArray(aud)) return aud.includes(expected);
+  return false;
+}
+
+function readJsonBody(req, limit = 16_384) {
+  return new Promise((resolve) => {
+    const chunks = [];
+    let size = 0;
+    req.on('data', (c) => {
+      size += c.length;
+      if (size <= limit) chunks.push(c);
+    });
+    req.on('end', () => {
+      if (size > limit) return resolve(null);
+      if (chunks.length === 0) return resolve({});
+      try {
+        resolve(JSON.parse(Buffer.concat(chunks).toString('utf8')));
+      } catch {
+        resolve(null);
+      }
+    });
+    req.on('error', () => resolve(null));
+  });
+}
+
+function sendJson(res, status, body) {
+  if (res.headersSent) return;
+  res.writeHead(status, {
+    'content-type': 'application/json; charset=utf-8',
+    'cache-control': 'no-store',
+  });
+  res.end(JSON.stringify(body));
+}
+
+function sendRedirect(res, location) {
+  if (res.headersSent) return;
+  res.writeHead(302, {
+    location,
+    'cache-control': 'no-store',
+    'referrer-policy': 'no-referrer',
+  });
+  res.end();
+}
+
+function bearerOf(req) {
+  const m = /^\s*Bearer\s+(\S+)\s*$/i.exec(String(req.headers.authorization ?? ''));
+  return m ? m[1] : '';
+}
+
+function isUserActive(userinfo) {
+  if (!userinfo || typeof userinfo !== 'object') return false;
+  if (typeof userinfo.active === 'boolean' && !userinfo.active) return false;
+  const st = String(userinfo.status ?? 'active').toLowerCase();
+  return st === 'active' || st === 'enabled' || st === '';
+}
+
+function doneHtml(status = 'ok') {
+  const safeStatus = encodeURIComponent(String(status || 'ok'));
+  const deepLink = `${DEEP_LINK_BASE}?status=${safeStatus}`;
+  return `<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>国仪 OneID 登录完成</title>
+  <style>
+    body { font-family: -apple-system, BlinkMacSystemFont, sans-serif; margin: 0; padding: 36px 20px; background: #f6f7f9; color: #111827; text-align: center; }
+    .card { max-width: 380px; margin: 48px auto; background: #fff; border-radius: 18px; padding: 28px 22px; box-shadow: 0 8px 28px rgba(0,0,0,.06); }
+    h1 { font-size: 20px; margin: 0 0 10px; }
+    p { font-size: 14px; color: #4b5563; line-height: 1.6; }
+    a.btn { display: block; margin-top: 20px; padding: 13px 18px; border-radius: 12px; background: #24473c; color: #fff; text-decoration: none; font-weight: 600; }
+  </style>
+</head>
+<body>
+  <div class="card">
+    <h1>OneID 认证已返回</h1>
+    <p>如果未自动切回 DSH Bots App，请点击下方按钮返回应用完成登录。</p>
+    <a class="btn" href="${deepLink}">返回 DSH Bots App</a>
+  </div>
+  <script>try { window.location.href = ${JSON.stringify(deepLink)}; } catch (_) {}</script>
+</body>
+</html>`;
+}
+
+export function createOneIdBff({
+  db,
+  issuer,
+  appCode,
+  clientId,
+  clientSecret,
+  redirectUri,
+  sessionSecret,
+  fetchImpl = globalThis.fetch,
+  now = () => Date.now(),
+  logger = console,
+}) {
+  const normalizedIssuer = String(issuer ?? '').replace(/\/+$/, '');
+  const aesKey = deriveAesKey(sessionSecret || randomBytes(32).toString('hex'));
+
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS oneid_transactions (
+      login_id TEXT PRIMARY KEY,
+      state_hash TEXT UNIQUE NOT NULL,
+      poll_token_hash TEXT NOT NULL,
+      nonce TEXT NOT NULL,
+      pkce_verifier_enc TEXT NOT NULL,
+      mode TEXT NOT NULL,
+      status TEXT NOT NULL,
+      error_code TEXT,
+      session_id TEXT,
+      expires_at INTEGER NOT NULL,
+      created_at INTEGER NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS mobile_sessions (
+      session_id TEXT PRIMARY KEY,
+      oneid_sub TEXT NOT NULL,
+      oneid_sid TEXT,
+      display_name TEXT NOT NULL,
+      user_status TEXT NOT NULL,
+      access_token_hash TEXT UNIQUE NOT NULL,
+      access_expires_at INTEGER NOT NULL,
+      refresh_token_hash TEXT UNIQUE NOT NULL,
+      previous_refresh_hash TEXT,
+      oneid_refresh_enc TEXT,
+      oneid_access_enc TEXT,
+      revoked INTEGER NOT NULL DEFAULT 0,
+      updated_at INTEGER NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_mobile_sessions_prev_refresh ON mobile_sessions(previous_refresh_hash);
+  `);
+
+  const q = {
+    insertTx: db.prepare(`
+      INSERT INTO oneid_transactions(login_id, state_hash, poll_token_hash, nonce, pkce_verifier_enc, mode, status, error_code, session_id, expires_at, created_at)
+      VALUES(?, ?, ?, ?, ?, ?, 'pending', NULL, NULL, ?, ?)
+    `),
+    getTxByState: db.prepare('SELECT * FROM oneid_transactions WHERE state_hash = ?'),
+    getTxByLogin: db.prepare('SELECT * FROM oneid_transactions WHERE login_id = ?'),
+    consumeTxPending: db.prepare(`
+      UPDATE oneid_transactions
+      SET status = ?, error_code = ?, session_id = ?
+      WHERE login_id = ? AND status = 'pending'
+    `),
+    markTxExchanged: db.prepare(`
+      UPDATE oneid_transactions
+      SET status = 'exchanged'
+      WHERE login_id = ? AND status = 'authorized'
+    `),
+    pruneTx: db.prepare('DELETE FROM oneid_transactions WHERE expires_at < ?'),
+
+    insertSession: db.prepare(`
+      INSERT INTO mobile_sessions(session_id, oneid_sub, oneid_sid, display_name, user_status, access_token_hash, access_expires_at, refresh_token_hash, previous_refresh_hash, oneid_refresh_enc, oneid_access_enc, revoked, updated_at)
+      VALUES(?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, 0, ?)
+    `),
+    getSessionById: db.prepare('SELECT * FROM mobile_sessions WHERE session_id = ?'),
+    getSessionByAccess: db.prepare('SELECT * FROM mobile_sessions WHERE access_token_hash = ?'),
+    getSessionByRefresh: db.prepare('SELECT * FROM mobile_sessions WHERE refresh_token_hash = ?'),
+    getSessionByPrevRefresh: db.prepare('SELECT * FROM mobile_sessions WHERE previous_refresh_hash = ?'),
+    rotateSession: db.prepare(`
+      UPDATE mobile_sessions
+      SET display_name = ?, user_status = ?, access_token_hash = ?, access_expires_at = ?,
+          previous_refresh_hash = refresh_token_hash, refresh_token_hash = ?,
+          oneid_refresh_enc = ?, oneid_access_enc = ?, updated_at = ?
+      WHERE session_id = ? AND refresh_token_hash = ? AND revoked = 0
+    `),
+    revokeSession: db.prepare('UPDATE mobile_sessions SET revoked = 1, updated_at = ? WHERE session_id = ?'),
+  };
+
+  let discoveryCache = null;
+  let jwksCache = { keys: new Map(), fetchedAt: 0 };
+
+  async function getDiscovery() {
+    if (discoveryCache && now() - discoveryCache.fetchedAt < 10 * 60_000) {
+      return discoveryCache.data;
+    }
+    const res = await fetchImpl(`${normalizedIssuer}/.well-known/openid-configuration`, { headers: { accept: 'application/json' } });
+    if (!res.ok) throw new Error(`discovery failed (${res.status})`);
+    const data = await res.json();
+    if (!data?.authorization_endpoint || !data?.token_endpoint || !data?.jwks_uri) {
+      throw new Error('incomplete openid discovery document');
+    }
+    discoveryCache = { data, fetchedAt: now() };
+    return data;
+  }
+
+  async function getJwkByKid(kid, forceRefresh = false) {
+    if (!forceRefresh && jwksCache.keys.has(kid) && now() - jwksCache.fetchedAt < 10 * 60_000) {
+      return jwksCache.keys.get(kid);
+    }
+    const disc = await getDiscovery();
+    const res = await fetchImpl(disc.jwks_uri, { headers: { accept: 'application/json' } });
+    if (!res.ok) throw new Error(`jwks fetch failed (${res.status})`);
+    const body = await res.json();
+    const map = new Map();
+    for (const k of body?.keys ?? []) {
+      if (k?.kid && k?.kty === 'RSA') {
+        map.set(k.kid, createPublicKey({ key: k, format: 'jwk' }));
+      }
+    }
+    jwksCache = { keys: map, fetchedAt: now() };
+    return map.get(kid) ?? null;
+  }
+
+  async function verifyRs256Jwt(token, { expectedAud, expectedTokenUse = null, expectedNonce = null }) {
+    const parsed = parseJwtParts(token);
+    if (!parsed) throw new Error('malformed_jwt');
+    const { header, payload, signingInput, signature } = parsed;
+    if (header.alg !== 'RS256' || typeof header.kid !== 'string' || !header.kid) {
+      throw new Error('unsupported_alg_or_kid');
+    }
+    let pubKey = await getJwkByKid(header.kid, false);
+    if (!pubKey) pubKey = await getJwkByKid(header.kid, true);
+    if (!pubKey) throw new Error('unknown_kid');
+
+    const sigOk = cryptoVerify('RSA-SHA256', signingInput, pubKey, signature);
+    if (!sigOk) throw new Error('bad_signature');
+
+    const nowSec = Math.floor(now() / 1000);
+    if (payload.iss !== normalizedIssuer) throw new Error('bad_issuer');
+    if (expectedAud && !audMatches(payload.aud, expectedAud)) throw new Error('bad_audience');
+    if (typeof payload.exp !== 'number' || nowSec > payload.exp + CLOCK_SKEW_SEC) throw new Error('token_expired');
+    if (typeof payload.nbf === 'number' && nowSec + CLOCK_SKEW_SEC < payload.nbf) throw new Error('token_not_yet_valid');
+    if (typeof payload.sub !== 'string' || !payload.sub.trim()) throw new Error('missing_sub');
+    if (expectedTokenUse && payload.token_use !== expectedTokenUse) throw new Error('bad_token_use');
+    if (expectedNonce && payload.nonce !== expectedNonce) throw new Error('bad_nonce');
+    return payload;
+  }
+
+  function tokenAuthHeader() {
+    return `Basic ${Buffer.from(`${clientId}:${clientSecret}`).toString('base64')}`;
+  }
+
+  async function fetchUserInfo(oneidAccessToken) {
+    const disc = await getDiscovery();
+    const userinfoEndpoint = disc.userinfo_endpoint || `${normalizedIssuer}/oauth2/userinfo`;
+    const res = await fetchImpl(userinfoEndpoint, {
+      headers: { Authorization: `Bearer ${oneidAccessToken}`, accept: 'application/json' },
+    });
+    if (!res.ok) throw new Error(`userinfo_failed_${res.status}`);
+    return await res.json();
+  }
+
+  async function exchangeCodeWithOneId(code, codeVerifier) {
+    const disc = await getDiscovery();
+    const form = new URLSearchParams({
+      grant_type: 'authorization_code',
+      code,
+      redirect_uri: redirectUri,
+      client_id: clientId,
+      code_verifier: codeVerifier,
+    });
+    const res = await fetchImpl(disc.token_endpoint, {
+      method: 'POST',
+      headers: {
+        Authorization: tokenAuthHeader(),
+        'content-type': 'application/x-www-form-urlencoded',
+        accept: 'application/json',
+      },
+      body: form.toString(),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok || !data.access_token) {
+      throw new Error(data.error || `token_exchange_failed_${res.status}`);
+    }
+    return data;
+  }
+
+  async function refreshWithOneId(oneidRefreshToken) {
+    const disc = await getDiscovery();
+    const form = new URLSearchParams({
+      grant_type: 'refresh_token',
+      refresh_token: oneidRefreshToken,
+      client_id: clientId,
+    });
+    const res = await fetchImpl(disc.token_endpoint, {
+      method: 'POST',
+      headers: {
+        Authorization: tokenAuthHeader(),
+        'content-type': 'application/x-www-form-urlencoded',
+        accept: 'application/json',
+      },
+      body: form.toString(),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok || !data.access_token) {
+      throw new Error(data.error || `oneid_refresh_failed_${res.status}`);
+    }
+    return data;
+  }
+
+  async function revokeOneIdToken(token, tokenTypeHint = 'refresh_token') {
+    if (!token) return;
+    try {
+      const disc = await getDiscovery();
+      const revokeUrl = disc.revocation_endpoint || `${normalizedIssuer}/oauth2/revoke`;
+      const form = new URLSearchParams({ token, token_type_hint: tokenTypeHint, client_id: clientId });
+      await fetchImpl(revokeUrl, {
+        method: 'POST',
+        headers: {
+          Authorization: tokenAuthHeader(),
+          'content-type': 'application/x-www-form-urlencoded',
+        },
+        body: form.toString(),
+      });
+    } catch (err) {
+      logger?.warn?.(`[oneid] revoke warning: ${err?.message || err}`);
+    }
+  }
+
+  async function globalLogoutOneId(oneidAccessToken) {
+    if (!oneidAccessToken) return;
+    try {
+      const disc = await getDiscovery();
+      const logoutUrl = disc.end_session_endpoint || `${normalizedIssuer}/oauth2/logout`;
+      await fetchImpl(logoutUrl, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${oneidAccessToken}`, accept: 'application/json' },
+      });
+    } catch (err) {
+      logger?.warn?.(`[oneid] global logout warning: ${err?.message || err}`);
+    }
+  }
+
+  // Serializes refresh operations per session_id to avoid concurrent rotation races.
+  const refreshLocks = new Map();
+
+  async function handle(req, res, pathname, url) {
+    if (pathname === '/auth/oneid/start' && req.method === 'POST') {
+      const body = await readJsonBody(req);
+      if (!body) return sendJson(res, 400, { ok: false, reason: 'invalid_json' });
+      const mode = body.mode === 'silent' ? 'silent' : 'interactive';
+      q.pruneTx.run(now() - 60_000);
+
+      let disc;
+      try {
+        disc = await getDiscovery();
+      } catch (err) {
+        logger?.error?.(`[oneid] discovery failed: ${err?.message || err}`);
+        return sendJson(res, 502, { ok: false, reason: 'oneid_unavailable' });
+      }
+
+      const loginId = randomUUID();
+      const state = b64u(randomBytes(24));
+      const pollToken = b64u(randomBytes(32));
+      const nonce = b64u(randomBytes(16));
+      const verifier = b64u(randomBytes(32));
+      const challenge = pkceChallenge(verifier);
+      const createdAt = now();
+      const expiresAt = createdAt + TX_TTL_MS;
+
+      q.insertTx.run(loginId, sha256Hex(state), sha256Hex(pollToken), nonce, encryptText(verifier, aesKey), mode, expiresAt, createdAt);
+
+      const authUrl = new URL(disc.authorization_endpoint);
+      authUrl.searchParams.set('response_type', 'code');
+      authUrl.searchParams.set('client_id', clientId);
+      authUrl.searchParams.set('redirect_uri', redirectUri);
+      authUrl.searchParams.set('scope', 'openid profile');
+      authUrl.searchParams.set('state', state);
+      authUrl.searchParams.set('nonce', nonce);
+      authUrl.searchParams.set('code_challenge', challenge);
+      authUrl.searchParams.set('code_challenge_method', 'S256');
+      if (mode === 'silent') authUrl.searchParams.set('prompt', 'none');
+
+      return sendJson(res, 200, {
+        ok: true,
+        loginId,
+        pollToken,
+        mode,
+        expiresAt,
+        authorizeUrl: authUrl.toString(),
+      });
+    }
+
+    if (pathname === '/auth/oneid/callback' && req.method === 'GET') {
+      const state = url.searchParams.get('state') || '';
+      const code = url.searchParams.get('code') || '';
+      const oauthError = url.searchParams.get('error') || '';
+      if (!state) return sendRedirect(res, `${DEEP_LINK_BASE}?status=error&reason=missing_state`);
+
+      const tx = q.getTxByState.get(sha256Hex(state));
+      if (!tx || tx.status !== 'pending' || now() > tx.expires_at) {
+        return sendRedirect(res, `${DEEP_LINK_BASE}?status=error&reason=invalid_or_expired_state`);
+      }
+
+      if (oauthError) {
+        const nextStatus = oauthError === 'login_required' ? 'login_required' : 'error';
+        const consumed = q.consumeTxPending.run(nextStatus, oauthError, null, tx.login_id);
+        if (consumed.changes === 0) return sendRedirect(res, `${DEEP_LINK_BASE}?status=error&reason=state_replayed`);
+        return sendRedirect(res, `${DEEP_LINK_BASE}?status=${encodeURIComponent(nextStatus)}&reason=${encodeURIComponent(oauthError)}`);
+      }
+
+      if (!code) {
+        q.consumeTxPending.run('error', 'missing_code', null, tx.login_id);
+        return sendRedirect(res, `${DEEP_LINK_BASE}?status=error&reason=missing_code`);
+      }
+
+      const verifier = decryptText(tx.pkce_verifier_enc, aesKey);
+      if (!verifier) {
+        q.consumeTxPending.run('error', 'verifier_error', null, tx.login_id);
+        return sendRedirect(res, `${DEEP_LINK_BASE}?status=error&reason=verifier_error`);
+      }
+
+      try {
+        const tokens = await exchangeCodeWithOneId(code, verifier);
+        const accessClaims = await verifyRs256Jwt(tokens.access_token, {
+          expectedAud: appCode,
+          expectedTokenUse: 'access_token',
+        });
+        if (tokens.id_token) {
+          const idClaims = await verifyRs256Jwt(tokens.id_token, {
+            expectedAud: clientId,
+            expectedNonce: tx.nonce,
+          });
+          if (idClaims.sub !== accessClaims.sub) throw new Error('sub_mismatch');
+        }
+        const userinfo = await fetchUserInfo(tokens.access_token);
+        if (userinfo.sub && userinfo.sub !== accessClaims.sub) throw new Error('userinfo_sub_mismatch');
+        if (!isUserActive(userinfo)) {
+          q.consumeTxPending.run('error', 'user_disabled', null, tx.login_id);
+          return sendRedirect(res, `${DEEP_LINK_BASE}?status=error&reason=user_disabled`);
+        }
+
+        const displayName = String(userinfo.name || userinfo.nickname || userinfo.preferred_username || accessClaims.sub).trim();
+        const sessionId = randomUUID();
+        const gwAccess = b64u(randomBytes(32));
+        const gwRefresh = b64u(randomBytes(32));
+        const ts = now();
+
+        // Store placeholder session; actual plaintext tokens are minted on single-use /exchange!
+        q.insertSession.run(
+          sessionId,
+          accessClaims.sub,
+          typeof accessClaims.sid === 'string' ? accessClaims.sid : null,
+          displayName,
+          String(userinfo.status || 'active'),
+          sha256Hex(gwAccess),
+          ts + ACCESS_TTL_MS,
+          sha256Hex(gwRefresh),
+          tokens.refresh_token ? encryptText(tokens.refresh_token, aesKey) : null,
+          encryptText(tokens.access_token, aesKey),
+          ts,
+        );
+
+        const consumed = q.consumeTxPending.run('authorized', null, sessionId, tx.login_id);
+        if (consumed.changes === 0) {
+          q.revokeSession.run(now(), sessionId);
+          return sendRedirect(res, `${DEEP_LINK_BASE}?status=error&reason=state_replayed`);
+        }
+        return sendRedirect(res, `${DEEP_LINK_BASE}?status=ok`);
+      } catch (err) {
+        logger?.warn?.(`[oneid] callback auth failed: ${err?.message || err}`);
+        q.consumeTxPending.run('error', String(err?.message || 'auth_failed').slice(0, 64), null, tx.login_id);
+        return sendRedirect(res, `${DEEP_LINK_BASE}?status=error&reason=auth_failed`);
+      }
+    }
+
+    if (pathname === '/auth/oneid/done' && (req.method === 'GET' || req.method === 'HEAD')) {
+      res.writeHead(200, {
+        'content-type': 'text/html; charset=utf-8',
+        'cache-control': 'no-store',
+      });
+      return res.end(req.method === 'HEAD' ? undefined : doneHtml(url.searchParams.get('status') || 'ok'));
+    }
+
+    if (pathname === '/auth/oneid/exchange' && req.method === 'POST') {
+      const body = await readJsonBody(req);
+      if (!body || typeof body.loginId !== 'string' || typeof body.pollToken !== 'string') {
+        return sendJson(res, 400, { ok: false, reason: 'missing_credentials' });
+      }
+      const tx = q.getTxByLogin.get(body.loginId);
+      if (!tx || !safeEqualHex(tx.poll_token_hash, sha256Hex(body.pollToken))) {
+        return sendJson(res, 401, { ok: false, reason: 'unauthorized' });
+      }
+      if (tx.status === 'pending') {
+        if (now() > tx.expires_at) {
+          q.consumeTxPending.run('error', 'expired', null, tx.login_id);
+          return sendJson(res, 410, { ok: false, status: 'expired', reason: 'expired' });
+        }
+        return sendJson(res, 200, { ok: true, status: 'pending' });
+      }
+      if (tx.status === 'login_required') {
+        return sendJson(res, 200, { ok: true, status: 'login_required' });
+      }
+      if (tx.status === 'error') {
+        return sendJson(res, 403, { ok: false, status: 'error', reason: tx.error_code || 'auth_failed' });
+      }
+      if (tx.status !== 'authorized' || !tx.session_id) {
+        return sendJson(res, 401, { ok: false, reason: 'already_exchanged' });
+      }
+
+      const claimed = q.markTxExchanged.run(tx.login_id);
+      if (claimed.changes === 0) {
+        return sendJson(res, 401, { ok: false, reason: 'already_exchanged' });
+      }
+
+      const session = q.getSessionById.get(tx.session_id);
+      if (!session || session.revoked) {
+        return sendJson(res, 401, { ok: false, reason: 'session_revoked' });
+      }
+
+      // Mint fresh plaintext gateway access + refresh pair on exchange so tokens never sit in plaintext in SQLite.
+      const accessToken = b64u(randomBytes(32));
+      const refreshToken = b64u(randomBytes(32));
+      const ts = now();
+      const accessExpiresAt = ts + ACCESS_TTL_MS;
+      db.prepare(`
+        UPDATE mobile_sessions
+        SET access_token_hash = ?, access_expires_at = ?, refresh_token_hash = ?, updated_at = ?
+        WHERE session_id = ?
+      `).run(sha256Hex(accessToken), accessExpiresAt, sha256Hex(refreshToken), ts, session.session_id);
+
+      return sendJson(res, 200, {
+        ok: true,
+        status: 'authorized',
+        accessToken,
+        refreshToken,
+        expiresAt: accessExpiresAt,
+        user: {
+          sub: session.oneid_sub,
+          name: session.display_name,
+          status: session.user_status,
+        },
+      });
+    }
+
+    if (pathname === '/auth/me' && req.method === 'GET') {
+      const token = bearerOf(req);
+      if (!token) return sendJson(res, 401, { ok: false, reason: 'unauthorized' });
+      const session = q.getSessionByAccess.get(sha256Hex(token));
+      if (!session || session.revoked || now() > session.access_expires_at) {
+        return sendJson(res, 401, { ok: false, reason: 'unauthorized' });
+      }
+      if (String(session.user_status).toLowerCase() !== 'active') {
+        q.revokeSession.run(now(), session.session_id);
+        return sendJson(res, 403, { ok: false, reason: 'user_disabled' });
+      }
+      return sendJson(res, 200, {
+        ok: true,
+        user: {
+          sub: session.oneid_sub,
+          name: session.display_name,
+          status: session.user_status,
+        },
+        expiresAt: session.access_expires_at,
+      });
+    }
+
+    if (pathname === '/auth/refresh' && req.method === 'POST') {
+      const body = await readJsonBody(req);
+      const refreshToken = typeof body?.refreshToken === 'string' ? body.refreshToken.trim() : '';
+      if (!refreshToken) return sendJson(res, 400, { ok: false, reason: 'missing_refresh_token' });
+      const refreshHash = sha256Hex(refreshToken);
+
+      // Replay detection: if an already-rotated previous refresh token is presented again, revoke entire session!
+      const replayed = q.getSessionByPrevRefresh.get(refreshHash);
+      if (replayed) {
+        q.revokeSession.run(now(), replayed.session_id);
+        const oldOneIdRefresh = decryptText(replayed.oneid_refresh_enc, aesKey);
+        await revokeOneIdToken(oldOneIdRefresh);
+        return sendJson(res, 401, { ok: false, reason: 'refresh_token_replayed' });
+      }
+
+      const session = q.getSessionByRefresh.get(refreshHash);
+      if (!session || session.revoked) {
+        return sendJson(res, 401, { ok: false, reason: 'unauthorized' });
+      }
+
+      // Serialize concurrent refreshes per session_id
+      const prevLock = refreshLocks.get(session.session_id) || Promise.resolve();
+      let release;
+      const nextLock = new Promise((r) => {
+        release = r;
+      });
+      refreshLocks.set(session.session_id, nextLock);
+      await prevLock;
+
+      try {
+        const latest = q.getSessionById.get(session.session_id);
+        if (!latest || latest.revoked || latest.refresh_token_hash !== refreshHash) {
+          if (latest && latest.previous_refresh_hash === refreshHash) {
+            q.revokeSession.run(now(), latest.session_id);
+          }
+          return sendJson(res, 401, { ok: false, reason: 'unauthorized' });
+        }
+
+        let nextOneIdRefreshEnc = latest.oneid_refresh_enc;
+        let nextOneIdAccessEnc = latest.oneid_access_enc;
+        let nextDisplayName = latest.display_name;
+        let nextUserStatus = latest.user_status;
+
+        const storedOneIdRefresh = decryptText(latest.oneid_refresh_enc, aesKey);
+        if (storedOneIdRefresh) {
+          try {
+            const refreshed = await refreshWithOneId(storedOneIdRefresh);
+            await verifyRs256Jwt(refreshed.access_token, {
+              expectedAud: appCode,
+              expectedTokenUse: 'access_token',
+            });
+            const userinfo = await fetchUserInfo(refreshed.access_token);
+            if (!isUserActive(userinfo)) {
+              q.revokeSession.run(now(), latest.session_id);
+              return sendJson(res, 403, { ok: false, reason: 'user_disabled' });
+            }
+            nextDisplayName = String(userinfo.name || userinfo.nickname || latest.display_name).trim();
+            nextUserStatus = String(userinfo.status || 'active');
+            nextOneIdAccessEnc = encryptText(refreshed.access_token, aesKey);
+            if (refreshed.refresh_token) {
+              nextOneIdRefreshEnc = encryptText(refreshed.refresh_token, aesKey);
+            }
+          } catch (err) {
+            logger?.warn?.(`[oneid] refresh failed: ${err?.message || err}`);
+            q.revokeSession.run(now(), latest.session_id);
+            return sendJson(res, 401, { ok: false, reason: 'oneid_session_expired' });
+          }
+        }
+
+        const nextAccess = b64u(randomBytes(32));
+        const nextRefresh = b64u(randomBytes(32));
+        const ts = now();
+        const nextAccessExpiresAt = ts + ACCESS_TTL_MS;
+        const rotated = q.rotateSession.run(
+          nextDisplayName,
+          nextUserStatus,
+          sha256Hex(nextAccess),
+          nextAccessExpiresAt,
+          sha256Hex(nextRefresh),
+          nextOneIdRefreshEnc,
+          nextOneIdAccessEnc,
+          ts,
+          latest.session_id,
+          refreshHash,
+        );
+        if (rotated.changes === 0) {
+          return sendJson(res, 401, { ok: false, reason: 'unauthorized' });
+        }
+
+        return sendJson(res, 200, {
+          ok: true,
+          accessToken: nextAccess,
+          refreshToken: nextRefresh,
+          expiresAt: nextAccessExpiresAt,
+          user: {
+            sub: latest.oneid_sub,
+            name: nextDisplayName,
+            status: nextUserStatus,
+          },
+        });
+      } finally {
+        release();
+        if (refreshLocks.get(session.session_id) === nextLock) refreshLocks.delete(session.session_id);
+      }
+    }
+
+    if (pathname === '/auth/logout' && req.method === 'POST') {
+      const body = (await readJsonBody(req)) || {};
+      const scope = body.scope === 'global' ? 'global' : 'local';
+      const accessToken = bearerOf(req);
+      const refreshToken = typeof body.refreshToken === 'string' ? body.refreshToken.trim() : '';
+
+      const session =
+        (accessToken ? q.getSessionByAccess.get(sha256Hex(accessToken)) : null) ||
+        (refreshToken ? q.getSessionByRefresh.get(sha256Hex(refreshToken)) : null);
+
+      if (!session || session.revoked) {
+        // Idempotent repeat logout succeeds cleanly
+        return sendJson(res, 200, { ok: true, scope, alreadyLoggedOut: true });
+      }
+
+      q.revokeSession.run(now(), session.session_id);
+      const oneidRefresh = decryptText(session.oneid_refresh_enc, aesKey);
+      const oneidAccess = decryptText(session.oneid_access_enc, aesKey);
+
+      if (scope === 'global') {
+        await globalLogoutOneId(oneidAccess);
+      }
+      await revokeOneIdToken(oneidRefresh);
+
+      return sendJson(res, 200, { ok: true, scope });
+    }
+
+    return false;
+  }
+
+  return { handle };
+}

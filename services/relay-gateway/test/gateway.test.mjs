@@ -93,9 +93,9 @@ test('G01-G05: multi-tenant routing, SSE streaming+abort, 2MB upload, isolation/
     agentB.start();
     await Promise.all([agentA.waitConnected(), agentB.waitConnected()]);
 
-    // Healthz shows count only (no hostId leakage)
+    // Healthz shows count + OneID toggle only (no hostId leakage)
     const hz = await (await fetch(`${gwHttp}/healthz`)).json();
-    assert.deepEqual(hz, { ok: true, onlineHosts: 2 });
+    assert.deepEqual(hz, { ok: true, onlineHosts: 2, oneidEnabled: false });
 
     // G01: Multi-tenant concurrent routing + Cookie stripped
     const [resA, resB] = await Promise.all([

@@ -1,0 +1,673 @@
+import 'dart:async';
+import 'dart:convert';
+
+import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:http/http.dart' as http;
+import 'package:url_launcher/url_launcher.dart';
+
+import '../core/json.dart';
+import '../core/stores.dart';
+import '../state/providers.dart';
+import 'auth_link_channel.dart';
+
+/// Gateway base URL for CIQTEK OneID mobile login gate, injected at build time via:
+/// `--dart-define=AUTH_BASE_URL=https://your-gateway.example.com/dshbots-gw`.
+/// When empty (default open-source build & upstream tests), the OneID login gate is bypassed.
+const String kOneIdAuthBaseUrl = String.fromEnvironment('AUTH_BASE_URL', defaultValue: '');
+
+final oneIdAuthBaseUrlProvider = Provider<String>((ref) => kOneIdAuthBaseUrl.trim());
+final oneIdAuthLinkProvider = Provider<AuthLinkSource?>((ref) => platformAuthLink());
+
+typedef OneIdUrlLauncher = Future<bool> Function(Uri url);
+
+final oneIdUrlLauncherProvider = Provider<OneIdUrlLauncher>(
+  (ref) => (uri) => launchUrl(uri, mode: LaunchMode.externalApplication),
+);
+
+/// Authenticated CIQTEK OneID employee profile returned by the gateway BFF.
+class OneIdUser {
+  const OneIdUser({required this.sub, required this.name, this.status = 'active'});
+
+  final String sub;
+  final String name;
+  final String status;
+
+  Map<String, Object?> toJson() => {'sub': sub, 'name': name, 'status': status};
+
+  static OneIdUser? fromJson(Object? raw) {
+    final m = jMap(raw);
+    final sub = jStr(m['sub']).trim();
+    if (sub.isEmpty) return null;
+    final name = jStr(m['name']).trim();
+    final status = jStr(m['status']).trim();
+    return OneIdUser(sub: sub, name: name.isEmpty ? sub : name, status: status.isEmpty ? 'active' : status);
+  }
+}
+
+class OneIdPendingLogin {
+  const OneIdPendingLogin({
+    required this.loginId,
+    required this.pollToken,
+    required this.authorizeUrl,
+    required this.mode,
+    required this.expiresAt,
+  });
+
+  final String loginId;
+  final String pollToken;
+  final String authorizeUrl;
+  final String mode;
+  final int expiresAt;
+}
+
+class OneIdExchangeResult {
+  const OneIdExchangeResult({
+    required this.status,
+    this.accessToken,
+    this.refreshToken,
+    this.user,
+    this.reason = '',
+  });
+
+  /// One of: `pending`, `authorized`, `login_required`, `expired`, `error`.
+  final String status;
+  final String? accessToken;
+  final String? refreshToken;
+  final OneIdUser? user;
+  final String reason;
+}
+
+class OneIdMeResult {
+  const OneIdMeResult({required this.ok, required this.statusCode, this.user, this.reason = ''});
+
+  final bool ok;
+  final int statusCode;
+  final OneIdUser? user;
+  final String reason;
+}
+
+class OneIdRefreshResult {
+  const OneIdRefreshResult({
+    required this.ok,
+    required this.statusCode,
+    this.accessToken,
+    this.refreshToken,
+    this.user,
+    this.reason = '',
+  });
+
+  final bool ok;
+  final int statusCode;
+  final String? accessToken;
+  final String? refreshToken;
+  final OneIdUser? user;
+  final String reason;
+}
+
+/// BFF HTTP contract for `services/relay-gateway/src/oneid.mjs`. Overridden in tests.
+abstract class OneIdAuthApi {
+  Future<OneIdPendingLogin> start({required String mode});
+  Future<OneIdExchangeResult> exchange({required String loginId, required String pollToken});
+  Future<OneIdMeResult> me(String accessToken);
+  Future<OneIdRefreshResult> refresh(String refreshToken);
+  Future<void> logout({required String scope, String? accessToken, String? refreshToken});
+}
+
+class OneIdApiException implements Exception {
+  const OneIdApiException(this.reason, {this.statusCode = 0});
+
+  final String reason;
+  final int statusCode;
+
+  @override
+  String toString() => 'OneIdApiException($statusCode, $reason)';
+}
+
+class HttpOneIdAuthApi implements OneIdAuthApi {
+  HttpOneIdAuthApi(String baseUrl, {http.Client? client})
+      : _base = baseUrl.replaceAll(RegExp(r'/+$'), ''),
+        _client = client ?? http.Client();
+
+  final String _base;
+  final http.Client _client;
+  static const _timeout = Duration(seconds: 15);
+
+  Uri _uri(String path) => Uri.parse('$_base$path');
+
+  Map<String, Object?> _decode(String body) {
+    if (body.isEmpty) return const {};
+    try {
+      return jMap(jsonDecode(body));
+    } on FormatException {
+      return const {};
+    }
+  }
+
+  @override
+  Future<OneIdPendingLogin> start({required String mode}) async {
+    final res = await _client
+        .post(
+          _uri('/auth/oneid/start'),
+          headers: const {'content-type': 'application/json', 'accept': 'application/json'},
+          body: jsonEncode({'mode': mode}),
+        )
+        .timeout(_timeout);
+    final body = _decode(res.body);
+    if (res.statusCode != 200 || body['ok'] != true) {
+      throw OneIdApiException(jStr(body['reason']).isNotEmpty ? jStr(body['reason']) : 'start_failed', statusCode: res.statusCode);
+    }
+    final loginId = jStr(body['loginId']);
+    final pollToken = jStr(body['pollToken']);
+    final authorizeUrl = jStr(body['authorizeUrl']);
+    if (loginId.isEmpty || pollToken.isEmpty || authorizeUrl.isEmpty) {
+      throw const OneIdApiException('invalid_start_response');
+    }
+    return OneIdPendingLogin(
+      loginId: loginId,
+      pollToken: pollToken,
+      authorizeUrl: authorizeUrl,
+      mode: jStr(body['mode']).isEmpty ? mode : jStr(body['mode']),
+      expiresAt: jInt(body['expiresAt']),
+    );
+  }
+
+  @override
+  Future<OneIdExchangeResult> exchange({required String loginId, required String pollToken}) async {
+    final res = await _client
+        .post(
+          _uri('/auth/oneid/exchange'),
+          headers: const {'content-type': 'application/json', 'accept': 'application/json'},
+          body: jsonEncode({'loginId': loginId, 'pollToken': pollToken}),
+        )
+        .timeout(_timeout);
+    final body = _decode(res.body);
+    final status = jStr(body['status']);
+    if (res.statusCode == 200 && body['ok'] == true) {
+      if (status == 'authorized') {
+        final accessToken = jStr(body['accessToken']);
+        final refreshToken = jStr(body['refreshToken']);
+        final user = OneIdUser.fromJson(body['user']);
+        if (accessToken.isEmpty || refreshToken.isEmpty || user == null) {
+          return const OneIdExchangeResult(status: 'error', reason: 'invalid_exchange_payload');
+        }
+        return OneIdExchangeResult(
+          status: 'authorized',
+          accessToken: accessToken,
+          refreshToken: refreshToken,
+          user: user,
+        );
+      }
+      return OneIdExchangeResult(status: status.isEmpty ? 'pending' : status);
+    }
+    if (res.statusCode == 410 || status == 'expired') {
+      return OneIdExchangeResult(status: 'expired', reason: jStr(body['reason']).isNotEmpty ? jStr(body['reason']) : 'expired');
+    }
+    return OneIdExchangeResult(
+      status: 'error',
+      reason: jStr(body['reason']).isNotEmpty ? jStr(body['reason']) : 'http_${res.statusCode}',
+    );
+  }
+
+  @override
+  Future<OneIdMeResult> me(String accessToken) async {
+    final res = await _client
+        .get(
+          _uri('/auth/me'),
+          headers: {'authorization': 'Bearer $accessToken', 'accept': 'application/json'},
+        )
+        .timeout(_timeout);
+    final body = _decode(res.body);
+    if (res.statusCode == 200 && body['ok'] == true) {
+      final user = OneIdUser.fromJson(body['user']);
+      if (user != null) return OneIdMeResult(ok: true, statusCode: 200, user: user);
+    }
+    return OneIdMeResult(ok: false, statusCode: res.statusCode, reason: jStr(body['reason']));
+  }
+
+  @override
+  Future<OneIdRefreshResult> refresh(String refreshToken) async {
+    final res = await _client
+        .post(
+          _uri('/auth/refresh'),
+          headers: const {'content-type': 'application/json', 'accept': 'application/json'},
+          body: jsonEncode({'refreshToken': refreshToken}),
+        )
+        .timeout(_timeout);
+    final body = _decode(res.body);
+    if (res.statusCode == 200 && body['ok'] == true) {
+      final accessToken = jStr(body['accessToken']);
+      final nextRefresh = jStr(body['refreshToken']);
+      final user = OneIdUser.fromJson(body['user']);
+      if (accessToken.isNotEmpty && nextRefresh.isNotEmpty && user != null) {
+        return OneIdRefreshResult(
+          ok: true,
+          statusCode: 200,
+          accessToken: accessToken,
+          refreshToken: nextRefresh,
+          user: user,
+        );
+      }
+    }
+    return OneIdRefreshResult(ok: false, statusCode: res.statusCode, reason: jStr(body['reason']));
+  }
+
+  @override
+  Future<void> logout({required String scope, String? accessToken, String? refreshToken}) async {
+    final headers = <String, String>{
+      'content-type': 'application/json',
+      'accept': 'application/json',
+      if (accessToken != null && accessToken.isNotEmpty) 'authorization': 'Bearer $accessToken',
+    };
+    await _client
+        .post(
+          _uri('/auth/logout'),
+          headers: headers,
+          body: jsonEncode({
+            'scope': scope,
+            if (refreshToken != null && refreshToken.isNotEmpty) 'refreshToken': refreshToken,
+          }),
+        )
+        .timeout(_timeout);
+  }
+}
+
+final oneIdAuthApiProvider = Provider<OneIdAuthApi?>((ref) {
+  final base = ref.watch(oneIdAuthBaseUrlProvider);
+  if (base.isEmpty) return null;
+  return HttpOneIdAuthApi(base);
+});
+
+enum OneIdAuthStatus {
+  disabled,
+  checking,
+  unauthenticated,
+  awaitingBrowser,
+  authenticated,
+  error,
+}
+
+class OneIdAuthState {
+  const OneIdAuthState({
+    required this.status,
+    this.user,
+    this.message = '',
+    this.busy = false,
+    this.silentAttempted = false,
+    this.pendingAuthorizeUrl = '',
+  });
+
+  final OneIdAuthStatus status;
+  final OneIdUser? user;
+  final String message;
+  final bool busy;
+  final bool silentAttempted;
+  final String pendingAuthorizeUrl;
+
+  bool get isGateOpen => status == OneIdAuthStatus.disabled || status == OneIdAuthStatus.authenticated;
+
+  OneIdAuthState copyWith({
+    OneIdAuthStatus? status,
+    OneIdUser? user,
+    bool clearUser = false,
+    String? message,
+    bool? busy,
+    bool? silentAttempted,
+    String? pendingAuthorizeUrl,
+  }) =>
+      OneIdAuthState(
+        status: status ?? this.status,
+        user: clearUser ? null : (user ?? this.user),
+        message: message ?? this.message,
+        busy: busy ?? this.busy,
+        silentAttempted: silentAttempted ?? this.silentAttempted,
+        pendingAuthorizeUrl: pendingAuthorizeUrl ?? this.pendingAuthorizeUrl,
+      );
+}
+
+/// Manages CIQTEK OneID mobile login gate state strictly separated from paired computers.
+class OneIdAuthNotifier extends Notifier<OneIdAuthState> {
+  static const accessTokenKey = 'oneid.access_token';
+  static const refreshTokenKey = 'oneid.refresh_token';
+  static const userKey = 'oneid.user';
+
+  StreamSubscription<Uri>? _linkSub;
+  OneIdPendingLogin? _pending;
+  bool _bootstrapped = false;
+  bool _checkingPending = false;
+
+  Secrets get _secrets => ref.read(secretsProvider);
+  OneIdAuthApi? get _api => ref.read(oneIdAuthApiProvider);
+
+  @override
+  OneIdAuthState build() {
+    final base = ref.watch(oneIdAuthBaseUrlProvider);
+    ref.onDispose(() {
+      unawaited(_linkSub?.cancel());
+      _linkSub = null;
+    });
+    _pending = null;
+    _bootstrapped = false;
+    _checkingPending = false;
+    if (base.isEmpty) {
+      return const OneIdAuthState(status: OneIdAuthStatus.disabled);
+    }
+    _linkSub = ref.read(oneIdAuthLinkProvider)?.links().listen(_onDeepLink);
+    scheduleMicrotask(_bootstrap);
+    return const OneIdAuthState(status: OneIdAuthStatus.checking);
+  }
+
+  Future<void> _saveSession({
+    required String accessToken,
+    required String refreshToken,
+    required OneIdUser user,
+  }) async {
+    await _secrets.write(accessTokenKey, accessToken);
+    await _secrets.write(refreshTokenKey, refreshToken);
+    await _secrets.write(userKey, jsonEncode(user.toJson()));
+  }
+
+  /// Clears ONLY OneID auth keys. Never deletes paired computers or host device tokens.
+  Future<void> _clearOneIdSecrets() async {
+    await _secrets.write(accessTokenKey, null);
+    await _secrets.write(refreshTokenKey, null);
+    await _secrets.write(userKey, null);
+  }
+
+  String _humanReason(String reason) => switch (reason) {
+        'user_disabled' => '账号已停用或无访问权限，请联系管理员',
+        'oneid_unavailable' => '国仪 OneID 服务暂时不可用，请稍后重试',
+        'expired' => '本次登录已超时，请重新点击登录',
+        'state_replayed' => '登录凭据已失效，请重新登录',
+        'oneid_session_expired' || 'refresh_token_replayed' => '登录已过期，请重新使用国仪 OneID 登录',
+        _ => reason.isEmpty ? '登录验证未完成，请重试' : '登录失败（$reason），请重试',
+      };
+
+  Future<void> _bootstrap() async {
+    if (_bootstrapped || !ref.mounted) return;
+    _bootstrapped = true;
+    await _restoreOrSilent();
+  }
+
+  Future<void> retryBootstrap() async {
+    if (!ref.mounted || _api == null) return;
+    state = state.copyWith(status: OneIdAuthStatus.checking, message: '', busy: false);
+    await _restoreOrSilent();
+  }
+
+  Future<void> _restoreOrSilent() async {
+    final api = _api;
+    if (api == null || !ref.mounted) return;
+    final accessToken = (await _secrets.read(accessTokenKey) ?? '').trim();
+    final refreshToken = (await _secrets.read(refreshTokenKey) ?? '').trim();
+
+    if (accessToken.isNotEmpty) {
+      try {
+        final me = await api.me(accessToken);
+        if (!ref.mounted) return;
+        if (me.ok && me.user != null) {
+          await _secrets.write(userKey, jsonEncode(me.user!.toJson()));
+          state = state.copyWith(status: OneIdAuthStatus.authenticated, user: me.user, message: '', busy: false);
+          return;
+        }
+        if (me.statusCode == 403 && me.reason == 'user_disabled') {
+          await _clearOneIdSecrets();
+          state = state.copyWith(
+            status: OneIdAuthStatus.error,
+            clearUser: true,
+            message: _humanReason('user_disabled'),
+            busy: false,
+            silentAttempted: true,
+          );
+          return;
+        }
+      } catch (_) {
+        if (!ref.mounted) return;
+        state = state.copyWith(
+          status: OneIdAuthStatus.error,
+          message: '网络异常，无法校验国仪 OneID 登录状态，请检查网络后重试',
+          busy: false,
+        );
+        return;
+      }
+    }
+
+    if (refreshToken.isNotEmpty) {
+      try {
+        final refreshed = await api.refresh(refreshToken);
+        if (!ref.mounted) return;
+        if (refreshed.ok && refreshed.accessToken != null && refreshed.refreshToken != null && refreshed.user != null) {
+          await _saveSession(
+            accessToken: refreshed.accessToken!,
+            refreshToken: refreshed.refreshToken!,
+            user: refreshed.user!,
+          );
+          state = state.copyWith(status: OneIdAuthStatus.authenticated, user: refreshed.user, message: '', busy: false);
+          return;
+        }
+        await _clearOneIdSecrets();
+        if (refreshed.statusCode == 403 && refreshed.reason == 'user_disabled') {
+          state = state.copyWith(
+            status: OneIdAuthStatus.error,
+            clearUser: true,
+            message: _humanReason('user_disabled'),
+            busy: false,
+            silentAttempted: true,
+          );
+          return;
+        }
+      } catch (_) {
+        if (!ref.mounted) return;
+        state = state.copyWith(
+          status: OneIdAuthStatus.error,
+          message: '网络异常，无法刷新登录态，请检查网络后重试',
+          busy: false,
+        );
+        return;
+      }
+    }
+
+    if (!state.silentAttempted) {
+      await _startLogin(mode: 'silent');
+      return;
+    }
+
+    state = state.copyWith(status: OneIdAuthStatus.unauthenticated, clearUser: true, message: '', busy: false);
+  }
+
+  Future<void> loginInteractive() => _startLogin(mode: 'interactive');
+
+  Future<void> _startLogin({required String mode}) async {
+    final api = _api;
+    if (api == null || !ref.mounted) return;
+    final isSilent = mode == 'silent';
+    state = state.copyWith(
+      status: isSilent ? OneIdAuthStatus.checking : state.status,
+      busy: true,
+      message: '',
+      silentAttempted: isSilent ? true : state.silentAttempted,
+    );
+    try {
+      final pending = await api.start(mode: mode);
+      if (!ref.mounted) return;
+      _pending = pending;
+      final uri = Uri.tryParse(pending.authorizeUrl);
+      if (uri == null) {
+        _pending = null;
+        state = state.copyWith(status: OneIdAuthStatus.error, busy: false, message: '网关返回了无效的登录地址');
+        return;
+      }
+      final launched = await ref.read(oneIdUrlLauncherProvider)(uri);
+      if (!ref.mounted) return;
+      if (!launched) {
+        _pending = null;
+        state = state.copyWith(
+          status: isSilent ? OneIdAuthStatus.unauthenticated : OneIdAuthStatus.error,
+          busy: false,
+          message: isSilent ? '' : '无法打开系统浏览器，请重试',
+          pendingAuthorizeUrl: '',
+        );
+        return;
+      }
+      state = state.copyWith(
+        status: OneIdAuthStatus.awaitingBrowser,
+        busy: false,
+        message: '',
+        pendingAuthorizeUrl: pending.authorizeUrl,
+      );
+    } on OneIdApiException catch (e) {
+      if (!ref.mounted) return;
+      _pending = null;
+      state = state.copyWith(
+        status: isSilent ? OneIdAuthStatus.unauthenticated : OneIdAuthStatus.error,
+        busy: false,
+        message: isSilent ? '' : _humanReason(e.reason),
+        pendingAuthorizeUrl: '',
+      );
+    } catch (_) {
+      if (!ref.mounted) return;
+      _pending = null;
+      state = state.copyWith(
+        status: isSilent ? OneIdAuthStatus.unauthenticated : OneIdAuthStatus.error,
+        busy: false,
+        message: isSilent ? '' : '无法连接认证网关，请检查网络后重试',
+        pendingAuthorizeUrl: '',
+      );
+    }
+  }
+
+  Future<void> reopenPendingBrowser() async {
+    final url = _pending?.authorizeUrl ?? '';
+    final uri = Uri.tryParse(url);
+    if (uri == null) return;
+    await ref.read(oneIdUrlLauncherProvider)(uri);
+  }
+
+  void cancelPending() {
+    _pending = null;
+    if (!ref.mounted) return;
+    state = state.copyWith(
+      status: OneIdAuthStatus.unauthenticated,
+      busy: false,
+      message: '',
+      pendingAuthorizeUrl: '',
+    );
+  }
+
+  void _onDeepLink(Uri uri) {
+    if (!ref.mounted) return;
+    if (uri.scheme.toLowerCase() != 'dshbots' || uri.host.toLowerCase() != 'oneid') return;
+    final cbStatus = (uri.queryParameters['status'] ?? '').trim();
+    if (cbStatus == 'login_required') {
+      _pending = null;
+      state = state.copyWith(
+        status: OneIdAuthStatus.unauthenticated,
+        busy: false,
+        message: '',
+        silentAttempted: true,
+        pendingAuthorizeUrl: '',
+      );
+      return;
+    }
+    unawaited(checkPendingLogin());
+  }
+
+  void onAppResumed() {
+    if (!ref.mounted) return;
+    if (state.status == OneIdAuthStatus.awaitingBrowser && _pending != null) {
+      unawaited(checkPendingLogin());
+    }
+  }
+
+  Future<void> checkPendingLogin() async {
+    final api = _api;
+    final pending = _pending;
+    if (api == null || pending == null || _checkingPending || !ref.mounted) return;
+    _checkingPending = true;
+    state = state.copyWith(busy: true, message: '');
+    try {
+      final r = await api.exchange(loginId: pending.loginId, pollToken: pending.pollToken);
+      if (!ref.mounted) return;
+      switch (r.status) {
+        case 'authorized':
+          _pending = null;
+          if (r.accessToken != null && r.refreshToken != null && r.user != null) {
+            await _saveSession(accessToken: r.accessToken!, refreshToken: r.refreshToken!, user: r.user!);
+            state = state.copyWith(
+              status: OneIdAuthStatus.authenticated,
+              user: r.user,
+              busy: false,
+              message: '',
+              pendingAuthorizeUrl: '',
+            );
+          } else {
+            state = state.copyWith(
+              status: OneIdAuthStatus.error,
+              busy: false,
+              message: _humanReason('invalid_exchange_payload'),
+              pendingAuthorizeUrl: '',
+            );
+          }
+        case 'login_required':
+          _pending = null;
+          state = state.copyWith(
+            status: OneIdAuthStatus.unauthenticated,
+            busy: false,
+            message: '',
+            silentAttempted: true,
+            pendingAuthorizeUrl: '',
+          );
+        case 'pending':
+          state = state.copyWith(status: OneIdAuthStatus.awaitingBrowser, busy: false);
+        case 'expired':
+          _pending = null;
+          state = state.copyWith(
+            status: OneIdAuthStatus.error,
+            busy: false,
+            message: _humanReason('expired'),
+            pendingAuthorizeUrl: '',
+          );
+        default:
+          _pending = null;
+          state = state.copyWith(
+            status: OneIdAuthStatus.error,
+            busy: false,
+            message: _humanReason(r.reason),
+            pendingAuthorizeUrl: '',
+          );
+      }
+    } catch (_) {
+      if (!ref.mounted) return;
+      state = state.copyWith(
+        status: OneIdAuthStatus.awaitingBrowser,
+        busy: false,
+        message: '暂未获取到登录结果，请确认已在浏览器完成登录后重试',
+      );
+    } finally {
+      _checkingPending = false;
+    }
+  }
+
+  /// Signs out locally (`global: false`) or globally (`global: true`).
+  /// Strictly preserves paired computers and host device tokens.
+  Future<void> logout({required bool global}) async {
+    final api = _api;
+    if (api == null || !ref.mounted) return;
+    state = state.copyWith(busy: true, message: '');
+    final accessToken = await _secrets.read(accessTokenKey);
+    final refreshToken = await _secrets.read(refreshTokenKey);
+    try {
+      await api.logout(scope: global ? 'global' : 'local', accessToken: accessToken, refreshToken: refreshToken);
+    } catch (_) {
+      // Best-effort remote revoke; always complete local sign-out cleanly.
+    }
+    await _clearOneIdSecrets();
+    _pending = null;
+    if (!ref.mounted) return;
+    state = const OneIdAuthState(
+      status: OneIdAuthStatus.unauthenticated,
+      silentAttempted: true,
+    );
+  }
+}
+
+final oneIdAuthProvider = NotifierProvider<OneIdAuthNotifier, OneIdAuthState>(OneIdAuthNotifier.new);

@@ -27,13 +27,34 @@ class MainActivity : FlutterActivity() {
     private var launchRoute: Map<String, String>? = null
     private var dartListens = false
     private var permissionResult: MethodChannel.Result? = null
+    private var authLinkChannel: MethodChannel? = null
+    private var launchAuthLink: String? = null
+    private var dartListensAuthLink = false
 
     @Suppress("UNCHECKED_CAST", "DEPRECATION")
     private fun routeOf(intent: Intent?): Map<String, String>? = intent?.getSerializableExtra(ROUTE_EXTRA) as? HashMap<String, String>
 
+    private fun authLinkOf(intent: Intent?): String? {
+        val uri = intent?.data ?: return null
+        return if (uri.scheme.equals("dshbots", ignoreCase = true)) uri.toString() else null
+    }
+
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
         launchRoute = routeOf(intent)
+        launchAuthLink = authLinkOf(intent)
+        authLinkChannel = MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "dshbots/auth_link").apply {
+            setMethodCallHandler { call, result ->
+                when (call.method) {
+                    "takeLaunchLink" -> {
+                        dartListensAuthLink = true
+                        result.success(launchAuthLink)
+                        launchAuthLink = null
+                    }
+                    else -> result.notImplemented()
+                }
+            }
+        }
         val store = PushStore(this)
         channel = MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "dshbots/push").apply {
             setMethodCallHandler { call, result ->
@@ -119,6 +140,9 @@ class MainActivity : FlutterActivity() {
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
+        authLinkOf(intent)?.let { link ->
+            if (dartListensAuthLink) authLinkChannel?.invokeMethod("link", link) else launchAuthLink = link
+        }
         val route = routeOf(intent) ?: return
         if (dartListens) channel?.invokeMethod("tap", route) else launchRoute = route
     }

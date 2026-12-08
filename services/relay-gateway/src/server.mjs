@@ -8,9 +8,20 @@ const maxBodyBytes = Number(process.env.GATEWAY_MAX_BODY_BYTES || 25 * 1024 * 10
 const rateLimitPerMin = Number(process.env.GATEWAY_RATE_LIMIT_PER_MIN || 300);
 const maxStreamsPerHost = Number(process.env.GATEWAY_MAX_STREAMS_PER_HOST || 32);
 
-const gw = createGateway({ dbPath, maxBodyBytes, rateLimitPerMin, maxStreamsPerHost });
+const oneid = process.env.ONEID_CLIENT_SECRET
+  ? {
+      issuer: process.env.ONEID_ISSUER || 'https://oneid.ciqtek.com',
+      appCode: process.env.ONEID_APP_CODE || 'ciqtek-zhiyu-dsh',
+      clientId: process.env.ONEID_CLIENT_ID || 'ciqtek-zhiyu-dsh-mobile',
+      clientSecret: process.env.ONEID_CLIENT_SECRET,
+      redirectUri: process.env.ONEID_REDIRECT_URI || 'https://zhiyu.ciqtek.com/dshbots-gw/auth/oneid/callback',
+      sessionSecret: process.env.ONEID_SESSION_SECRET || process.env.ONEID_CLIENT_SECRET,
+    }
+  : null;
+
+const gw = createGateway({ dbPath, oneid, maxBodyBytes, rateLimitPerMin, maxStreamsPerHost });
 await gw.listen(port, host);
-console.log(`[gateway] listening on http://${host}:${port} (db=${dbPath})`);
+console.log(`[gateway] listening on http://${host}:${port} (db=${dbPath}, oneid=${Boolean(oneid)})`);
 
 const shutdown = async () => {
   console.log('[gateway] shutting down...');

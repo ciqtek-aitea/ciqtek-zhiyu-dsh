@@ -2,6 +2,46 @@ import Flutter
 import UIKit
 import UserNotifications
 
+/// Bridges `dshbots://oneid?...` OAuth callback URLs from iOS (`AppDelegate` / `SceneDelegate`) to Dart (`dshbots/auth_link`).
+final class AuthLinkPlugin: NSObject, FlutterPlugin {
+  private static var shared: AuthLinkPlugin?
+  private static var pendingLaunchLink: String?
+  private var channel: FlutterMethodChannel?
+  private var dartListens = false
+
+  static func register(with registrar: FlutterPluginRegistrar) {
+    let plugin = AuthLinkPlugin()
+    let channel = FlutterMethodChannel(name: "dshbots/auth_link", binaryMessenger: registrar.messenger())
+    plugin.channel = channel
+    shared = plugin
+    registrar.addMethodCallDelegate(plugin, channel: channel)
+  }
+
+  static func deliver(url: URL) {
+    guard url.scheme?.lowercased() == "dshbots" else { return }
+    let raw = url.absoluteString
+    DispatchQueue.main.async {
+      if let plugin = shared, plugin.dartListens, let channel = plugin.channel {
+        channel.invokeMethod("link", arguments: raw)
+      } else {
+        pendingLaunchLink = raw
+      }
+    }
+  }
+
+  func handle(_ call: FlutterMethodCall, result: @escaping FlutterResult) {
+    switch call.method {
+    case "takeLaunchLink":
+      dartListens = true
+      let value = AuthLinkPlugin.pendingLaunchLink
+      AuthLinkPlugin.pendingLaunchLink = nil
+      result(value)
+    default:
+      result(FlutterMethodNotImplemented)
+    }
+  }
+}
+
 @main
 @objc class AppDelegate: FlutterAppDelegate, FlutterImplicitEngineDelegate {
   override func application(
@@ -10,13 +50,31 @@ import UserNotifications
   ) -> Bool {
     // Notifications reach PushPlugin through FlutterAppDelegate, which forwards them to plugins.
     UNUserNotificationCenter.current().delegate = self
+    if let url = launchOptions?[.url] as? URL {
+      AuthLinkPlugin.deliver(url: url)
+    }
     return super.application(application, didFinishLaunchingWithOptions: launchOptions)
+  }
+
+  override func application(
+    _ app: UIApplication,
+    open url: URL,
+    options: [UIApplication.OpenURLOptionsKey: Any] = [:]
+  ) -> Bool {
+    if url.scheme?.lowercased() == "dshbots" {
+      AuthLinkPlugin.deliver(url: url)
+      return true
+    }
+    return super.application(app, open: url, options: options)
   }
 
   func didInitializeImplicitFlutterEngine(_ engineBridge: FlutterImplicitEngineBridge) {
     GeneratedPluginRegistrant.register(with: engineBridge.pluginRegistry)
     if let registrar = engineBridge.pluginRegistry.registrar(forPlugin: "PushPlugin") {
       PushPlugin.register(with: registrar)
+    }
+    if let registrar = engineBridge.pluginRegistry.registrar(forPlugin: "AuthLinkPlugin") {
+      AuthLinkPlugin.register(with: registrar)
     }
   }
 }

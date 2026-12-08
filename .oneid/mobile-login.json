@@ -1,0 +1,31 @@
+{
+  "issuer": "https://oneid.ciqtek.com",
+  "application": {
+    "appCode": "ciqtek-zhiyu-dsh",
+    "appName": "知遇 AI 招聘移动端",
+    "appType": "web",
+    "description": "国仪量子知遇 AI 招聘跨端移动 App（iOS / Android）OneID 统一登录门禁",
+    "homeUrl": "https://zhiyu.ciqtek.com/dshbots-gw/auth/oneid/done",
+    "status": "active"
+  },
+  "client": {
+    "clientId": "ciqtek-zhiyu-dsh-mobile",
+    "clientType": "confidential",
+    "requirePkce": true,
+    "redirectUris": [
+      "https://zhiyu.ciqtek.com/dshbots-gw/auth/oneid/callback"
+    ],
+    "logoutRedirectUris": [
+      "https://zhiyu.ciqtek.com/dshbots-gw/auth/oneid/done"
+    ],
+    "scopes": [
+      "openid",
+      "profile"
+    ],
+    "grantTypes": [
+      "authorization_code",
+      "refresh_token"
+    ],
+    "status": "active"
+  }
+}

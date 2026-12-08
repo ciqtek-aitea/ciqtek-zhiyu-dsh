@@ -12,6 +12,13 @@ services:
       GATEWAY_MAX_BODY_BYTES: "26214400"
       GATEWAY_RATE_LIMIT_PER_MIN: "300"
       GATEWAY_MAX_STREAMS_PER_HOST: "32"
+      # 可选：启用移动端 OneID 登录门禁时，通过宿主机 chmod 600 的独立 env 文件注入 ONEID_* 变量
+      ONEID_ISSUER: ${ONEID_ISSUER:-}
+      ONEID_APP_CODE: ${ONEID_APP_CODE:-}
+      ONEID_CLIENT_ID: ${ONEID_CLIENT_ID:-}
+      ONEID_CLIENT_SECRET: ${ONEID_CLIENT_SECRET:-}
+      ONEID_REDIRECT_URI: ${ONEID_REDIRECT_URI:-}
+      ONEID_SESSION_SECRET: ${ONEID_SESSION_SECRET:-}
     volumes:
       - ../../services/relay-gateway:/app:ro
       - /data/dshbots-gateway:/state

@@ -19,6 +19,8 @@ check_pattern() {
     --exclude-dir=node_modules \
     --exclude-dir=build \
     --exclude-dir=.dart_tool \
+    --exclude-dir=.gradle \
+    --exclude-dir=.secrets \
     --exclude-dir=dist \
     --exclude-dir=ephemeral \
     --exclude='Generated.xcconfig' \
@@ -58,6 +60,13 @@ for ext in p8 pem key mobileprovision sqlite sqlite3 db apk ipa; do
     FAIL=1
   fi
 done
+
+if [ -n "$(git ls-files .secrets 2>/dev/null || true)" ]; then
+  echo "[FAIL] .secrets/ must never be tracked by Git!"
+  FAIL=1
+else
+  echo "[PASS] .secrets/ untracked"
+fi
 
 if [ "$FAIL" -ne 0 ]; then
   echo "[security-audit] FAILED. Fix all findings before committing or pushing."
