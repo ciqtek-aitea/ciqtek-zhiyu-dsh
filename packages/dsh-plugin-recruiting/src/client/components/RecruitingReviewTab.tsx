@@ -51,7 +51,7 @@ export interface RecruitingReviewTabProps {
   apiClient: RecruitingApiClient
   accountName?: string
   onOpenZhiyuBatch?: (batchId: string) => void
-  onFocusAiChat?: () => void
+  onFocusAiChat?: (prefillText?: string) => void
   onOpenExternalAttachment?: (localPath: string) => void
   headerAction?: ReactNode
 }
@@ -1060,11 +1060,11 @@ export function RecruitingReviewTab({
     })
     try {
       await navigator.clipboard?.writeText(cmd)
-      setSyncMessage(`已定稿「${title}」并复制 @zp 常态寻聘指令，请直接在聊天框粘贴发送。`)
+      setSyncMessage(`已定稿「${title}」并切换至 @zp 聊天框（口令已预填并复制）。`)
     } catch {
       setSyncMessage(`已定稿「${title}」：${cmd}`)
     }
-    onFocusAiChat?.()
+    onFocusAiChat?.(cmd)
   }
 
   const primaryPushGroup = pushRoundGroups[0]

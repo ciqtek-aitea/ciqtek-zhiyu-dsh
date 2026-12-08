@@ -4,6 +4,7 @@ import type { PlatformId } from '../shared/types.js'
 import { ChannelBrowserTab } from './components/ChannelBrowserTab.js'
 import { RecruitingReviewTab } from './components/RecruitingReviewTab.js'
 import { ZhiyuPlatformTab } from './components/ZhiyuPlatformTab.js'
+import { installBotsPanelCalibrationBridge } from './lib/bots-panel-bridge.js'
 import {
   createFetchRecruitingApiClient,
   type DesktopBrowserBridge,
@@ -674,22 +675,70 @@ export function apply(ctx: DshClientContext): void {
         ),
       `recruiting.main.${entry.id}`
     )
-    ctx.effect(
-      () =>
-        ctx.slots.inject('sidebar.panellist', () =>
+    if (entry.id !== RECRUITING_REVIEW_PANEL_ID) {
+      ctx.effect(
+        () =>
+          ctx.slots.inject('sidebar.panellist', () =>
+            ctx.slots.register(
+              {
+                name: 'sidebar.panellist',
+                id: entry.id,
+                order: entry.order,
+                label: entry.label
+              },
+              entry.icon
+            )
+          ),
+        `recruiting.sidebar.${entry.id}`
+      )
+    }
+  }
+
+  // Register standalone left-sidebar「招聘审阅台」by default (SSR/fallback), and automatically
+  // collapse it when `@kadaliao/dsh-bots` is active so users stay inside one unified Bot entry;
+  // auto-restores immediately if `@kadaliao/dsh-bots` is missing or changes DOM structure.
+  const reviewEntry = leftEntries.find((e) => e.id === RECRUITING_REVIEW_PANEL_ID)!
+  ctx.effect(() => {
+    let disposeSidebarReview: (() => void) | null = null
+    const ensureStandaloneSidebar = (show: boolean) => {
+      if (show && !disposeSidebarReview) {
+        disposeSidebarReview = ctx.slots.inject('sidebar.panellist', () =>
           ctx.slots.register(
             {
               name: 'sidebar.panellist',
-              id: entry.id,
-              order: entry.order,
-              label: entry.label
+              id: reviewEntry.id,
+              order: reviewEntry.order,
+              label: reviewEntry.label
             },
-            entry.icon
+            reviewEntry.icon
           )
-        ),
-      `recruiting.sidebar.${entry.id}`
-    )
-  }
+        )
+      } else if (!show && disposeSidebarReview) {
+        const prev = disposeSidebarReview
+        disposeSidebarReview = null
+        prev()
+      }
+    }
+
+    // Always start visible until embedded bridge confirms `@kadaliao/dsh-bots` is live & compatible
+    ensureStandaloneSidebar(true)
+
+    const disposeBridge = installBotsPanelCalibrationBridge({
+      apiClient,
+      onOpenZhiyuBatch: (batchId) => {
+        navState.pendingZhiyuBatchId = batchId
+        navState.layout?.selectPanel(RECRUITING_ZHIYU_PANEL_ID)
+      },
+      onEmbeddedAvailabilityChange: (embeddedReady) => {
+        ensureStandaloneSidebar(!embeddedReady)
+      }
+    })
+
+    return () => {
+      disposeBridge()
+      ensureStandaloneSidebar(false)
+    }
+  }, `recruiting.sidebar.${RECRUITING_REVIEW_PANEL_ID}`)
 
   // Keep legacy `recruiting-channels` registered on `main` slot ONLY (not in `sidebar.panellist`)
   // for backward compatibility if any saved reference calls `layout.selectPanel('recruiting-channels')`.

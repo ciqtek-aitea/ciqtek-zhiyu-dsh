@@ -803,9 +803,11 @@ describe('DSH Cordis Host & Client Adapter', () => {
 
     const reactMod = await import('react')
     const jsxRuntimeMod = await import('react/jsx-runtime')
+    const reactDomClientMod = await import('react-dom/client')
     const exportsObj = capturedManifest!.factory((specifier: string) => {
       if (specifier === 'react') return reactMod
       if (specifier === 'react/jsx-runtime') return jsxRuntimeMod
+      if (specifier === 'react-dom/client') return reactDomClientMod
       throw new Error(`Unexpected external require: ${specifier}`)
     })
 
