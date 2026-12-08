@@ -5,6 +5,10 @@ import type {
   ChannelDescriptor,
   ChannelSessionStatus,
   DiagnosticReport,
+  HumanCalibrationVerdict,
+  JobCalibrationStatus,
+  JobPromptCalibrateRequest,
+  JobPromptCalibrateResponse,
   JobPromptGenerateRequest,
   JobPromptGenerateResponse,
   JobPromptListResponse,
@@ -12,6 +16,7 @@ import type {
   JobPromptRecord,
   OpenAttachmentPreview,
   PlatformId,
+  PlatformKeywordsMap,
   PushTransaction,
   ReviewRoundFile,
   RoundSummary,
@@ -93,6 +98,10 @@ export interface SaveJobPromptPayload {
   jobId?: string | null
   jobTitle: string
   prompt: string
+  platformKeywords?: PlatformKeywordsMap
+  calibrationStatus?: JobCalibrationStatus
+  revisionSummary?: string
+  feedbackCount?: number
 }
 
 export interface RecruitingApiClient {
@@ -124,7 +133,14 @@ export interface RecruitingApiClient {
   updateCandidate: (
     roundId: string,
     uid: string,
-    patch: { decision?: CandidateDecision; draftReason?: string; batchId?: string }
+    patch: {
+      decision?: CandidateDecision
+      draftReason?: string
+      aiDecision?: CandidateDecision
+      humanVerdict?: HumanCalibrationVerdict
+      calibrationNote?: string
+      batchId?: string
+    }
   ) => Promise<ReviewRoundFile>
   pushZhiyuBatch: (params: PushBatchRequest) => Promise<PushBatchResponse>
   reconcileZhiyuTransaction: (requestId: string) => Promise<ReconcileResponse>
@@ -141,6 +157,8 @@ export interface RecruitingApiClient {
   ) => Promise<{ item: JobPromptRecord }>
   deleteJobPrompt?: (jobKey: string) => Promise<{ deleted: boolean }>
   generateJobPrompt?: (payload: JobPromptGenerateRequest) => Promise<JobPromptGenerateResponse>
+  calibrateJobPrompt?: (payload: JobPromptCalibrateRequest) => Promise<JobPromptCalibrateResponse>
+  rollbackJobPrompt?: (jobKey: string, version: number) => Promise<{ item: JobPromptRecord }>
 }
 
 async function fetchJsonEnvelope<T>(
@@ -345,6 +363,24 @@ export function createFetchRecruitingApiClient(
         {
           method: 'POST',
           body: JSON.stringify(payload)
+        }
+      ),
+    calibrateJobPrompt: (payload) =>
+      fetchJsonEnvelope<JobPromptCalibrateResponse>(
+        fetchImpl,
+        `${prefix}/api/recruiting/job-prompts/calibrate`,
+        {
+          method: 'POST',
+          body: JSON.stringify(payload)
+        }
+      ),
+    rollbackJobPrompt: (jobKey, version) =>
+      fetchJsonEnvelope<{ item: JobPromptRecord }>(
+        fetchImpl,
+        `${prefix}/api/recruiting/job-prompts/${encodeURIComponent(jobKey)}/rollback`,
+        {
+          method: 'POST',
+          body: JSON.stringify({ version })
         }
       )
   }

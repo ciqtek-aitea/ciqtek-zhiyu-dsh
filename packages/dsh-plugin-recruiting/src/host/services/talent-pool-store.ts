@@ -954,6 +954,9 @@ function buildIndexEntryFromProfile(
     latestEvidence: latestEval ? latestEval.evidence.map((e) => ({ ...e })) : [],
     latestGaps: latestEval ? [...latestEval.gaps] : [],
     latestDraftReason: latestEval?.draftReason ?? profile.latestDraftReason ?? null,
+    latestAiDecision: latestEval?.aiDecision ?? null,
+    latestHumanVerdict: latestEval?.humanVerdict ?? null,
+    latestCalibrationNote: latestEval?.calibrationNote ?? null,
     latestPushState: latestEval
       ? { ...latestEval.pushState }
       : profile.latestPushState
@@ -2219,6 +2222,11 @@ export class TalentPoolStore {
         evidence: candidate.evidence.map((e) => ({ ...e })),
         gaps: [...candidate.gaps],
         draftReason: candidate.draftReason,
+        ...(candidate.aiDecision ? { aiDecision: candidate.aiDecision } : {}),
+        ...(candidate.humanVerdict ? { humanVerdict: candidate.humanVerdict } : {}),
+        ...(candidate.calibrationNote !== undefined
+          ? { calibrationNote: candidate.calibrationNote }
+          : {}),
         pushState: { ...candidate.pushState },
         evaluatedAt
       }

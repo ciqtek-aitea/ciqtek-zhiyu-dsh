@@ -12,6 +12,7 @@ import type {
   CaptureBatchMember,
   CaptureBatchRecord,
   CaptureBatchView,
+  HumanCalibrationVerdict,
   PlatformId,
   PushTransaction,
   ReviewCandidate,
@@ -65,6 +66,9 @@ export interface UpdateBatchMemberReviewInput {
   batchId?: string | null
   decision?: CandidateDecision
   draftReason?: string
+  aiDecision?: CandidateDecision
+  humanVerdict?: HumanCalibrationVerdict
+  calibrationNote?: string
 }
 
 export interface BeginSourcingActivityInput {
@@ -314,6 +318,9 @@ interface CanonicalCandidateData {
   latestEvidence: CaptureBatchMember['evidence']
   latestGaps: string[]
   latestDraftReason: string | null
+  latestAiDecision?: CandidateDecision | null
+  latestHumanVerdict?: HumanCalibrationVerdict | null
+  latestCalibrationNote?: string | null
   fallbackCapturedAt: string
 }
 
@@ -904,6 +911,9 @@ export class CaptureBatchStore {
           evidence: cand.evidence.map((e) => ({ ...e })),
           gaps: [...cand.gaps],
           draftReason: cand.draftReason,
+          ...(cand.aiDecision ? { aiDecision: cand.aiDecision } : {}),
+          ...(cand.humanVerdict ? { humanVerdict: cand.humanVerdict } : {}),
+          ...(cand.calibrationNote !== undefined ? { calibrationNote: cand.calibrationNote } : {}),
           hasArchivedOriginalResume:
             existingIdx >= 0
               ? targetBatch.members[existingIdx]!.hasArchivedOriginalResume || hasResume
@@ -964,11 +974,26 @@ export class CaptureBatchStore {
       const member = targetBatch.members.find((m) => m.uid === uid)
       if (!member) return false
 
+      if (input.aiDecision !== undefined && !member.aiDecision) {
+        member.aiDecision = input.aiDecision
+      } else if (
+        !member.aiDecision &&
+        member.decision &&
+        (input.humanVerdict !== undefined || input.decision !== undefined)
+      ) {
+        member.aiDecision = member.decision
+      }
       if (input.decision !== undefined) {
         member.decision = input.decision
       }
       if (input.draftReason !== undefined) {
         member.draftReason = input.draftReason
+      }
+      if (input.humanVerdict !== undefined) {
+        member.humanVerdict = input.humanVerdict
+      }
+      if (input.calibrationNote !== undefined) {
+        member.calibrationNote = input.calibrationNote
       }
 
       await this.writeIndex(index)
@@ -1051,6 +1076,9 @@ export class CaptureBatchStore {
         latestEvidence: entry.latestEvidence ? entry.latestEvidence.map((e) => ({ ...e })) : [],
         latestGaps: entry.latestGaps ? [...entry.latestGaps] : [],
         latestDraftReason: entry.latestDraftReason ?? null,
+        latestAiDecision: entry.latestAiDecision ?? null,
+        latestHumanVerdict: entry.latestHumanVerdict ?? null,
+        latestCalibrationNote: entry.latestCalibrationNote ?? null,
         fallbackCapturedAt: fallbackTs
       })
     }
@@ -1097,6 +1125,9 @@ export class CaptureBatchStore {
             existing.latestGaps = [...cand.gaps]
             existing.latestDraftReason = cand.draftReason
           }
+          if (cand.aiDecision) existing.latestAiDecision = cand.aiDecision
+          if (cand.humanVerdict) existing.latestHumanVerdict = cand.humanVerdict
+          if (cand.calibrationNote !== undefined) existing.latestCalibrationNote = cand.calibrationNote
         } else {
           canonicalMap.set(key, {
             uid: cand.uid,
@@ -1124,6 +1155,9 @@ export class CaptureBatchStore {
             latestEvidence: cand.evidence.map((e) => ({ ...e })),
             latestGaps: [...cand.gaps],
             latestDraftReason: cand.draftReason,
+            latestAiDecision: cand.aiDecision ?? null,
+            latestHumanVerdict: cand.humanVerdict ?? null,
+            latestCalibrationNote: cand.calibrationNote ?? null,
             fallbackCapturedAt: cand.originalResumeArchivedAt ?? round.updatedAt
           })
         }
@@ -1282,6 +1316,11 @@ export class CaptureBatchStore {
           evidence: item.latestEvidence.map((e) => ({ ...e })),
           gaps: [...item.latestGaps],
           draftReason: item.latestDraftReason,
+          ...(item.latestAiDecision ? { aiDecision: item.latestAiDecision } : {}),
+          ...(item.latestHumanVerdict ? { humanVerdict: item.latestHumanVerdict } : {}),
+          ...(item.latestCalibrationNote != null
+            ? { calibrationNote: item.latestCalibrationNote }
+            : {}),
           hasArchivedOriginalResume: item.hasArchivedOriginalResume,
           attachmentVerified: item.attachment.kind === 'original_attachment' && item.attachment.verified
         }))
@@ -1370,6 +1409,21 @@ export class CaptureBatchStore {
           evidence: member.evidence.map((e) => ({ ...e })),
           gaps: [...member.gaps],
           draftReason: member.draftReason ?? '',
+          ...((member.aiDecision ?? canonical?.latestAiDecision)
+            ? { aiDecision: (member.aiDecision ?? canonical?.latestAiDecision) ?? undefined }
+            : {}),
+          ...((member.humanVerdict ?? canonical?.latestHumanVerdict)
+            ? {
+                humanVerdict:
+                  (member.humanVerdict ?? canonical?.latestHumanVerdict) ?? undefined
+              }
+            : {}),
+          ...((member.calibrationNote ?? canonical?.latestCalibrationNote) != null
+            ? {
+                calibrationNote:
+                  (member.calibrationNote ?? canonical?.latestCalibrationNote) ?? ''
+              }
+            : {}),
           attachment,
           pushState,
           currentTitle: canonical?.currentTitle,

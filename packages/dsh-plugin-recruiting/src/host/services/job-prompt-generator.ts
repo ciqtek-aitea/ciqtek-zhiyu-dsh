@@ -1,8 +1,12 @@
 import type {
+  JobPromptCalibrateRequest,
+  JobPromptCalibrateResponse,
   JobPromptGenerateRequest,
   JobPromptGenerateResponse,
-  JobPromptPlatform
+  JobPromptPlatform,
+  PlatformKeywordsMap
 } from '../../shared/types.js'
+import { normalizePlatformKeywords } from './job-prompt-store.js'
 import type { TalentPoolStore } from './talent-pool-store.js'
 
 export interface DshLlmProviderInfoLike {
@@ -103,12 +107,24 @@ export type CustomJobPromptGeneratorFn = (
   signal: AbortSignal
 ) => Promise<{ prompt: string; provider: string; model: string }>
 
+export interface JobPromptCalibrateRuntimeContext {
+  input: JobPromptCalibrateRequest
+  systemPrompt: string
+  userPrompt: string
+}
+
+export type CustomJobPromptCalibratorFn = (
+  context: JobPromptCalibrateRuntimeContext,
+  signal: AbortSignal
+) => Promise<{ rawText: string; provider: string; model: string }>
+
 export interface JobPromptGeneratorOptions {
   talentPoolStore?: TalentPoolStore
   getLlm?: () => DshLlmServiceLike | null | undefined
   getSettings?: () => DshSettingsServiceLike | null | undefined
   getAgents?: () => DshAgentsServiceLike | null | undefined
   customGenerator?: CustomJobPromptGeneratorFn
+  customCalibrator?: CustomJobPromptCalibratorFn
   timeoutMs?: number
 }
 
@@ -445,6 +461,7 @@ export class JobPromptGenerator {
   private readonly getSettings?: () => DshSettingsServiceLike | null | undefined
   private readonly getAgents?: () => DshAgentsServiceLike | null | undefined
   private readonly customGenerator?: CustomJobPromptGeneratorFn
+  private readonly customCalibrator?: CustomJobPromptCalibratorFn
   private readonly timeoutMs: number
 
   constructor(options: JobPromptGeneratorOptions = {}) {
@@ -453,6 +470,7 @@ export class JobPromptGenerator {
     this.getSettings = options.getSettings
     this.getAgents = options.getAgents
     this.customGenerator = options.customGenerator
+    this.customCalibrator = options.customCalibrator
     this.timeoutMs = Math.max(1_000, options.timeoutMs ?? DEFAULT_TIMEOUT_MS)
   }
 
@@ -681,6 +699,252 @@ export class JobPromptGenerator {
         'LLM_REQUEST_FAILED',
         502,
         `AI 撰写岗位提示词失败：${msg}`
+      )
+    } finally {
+      clearTimeout(timer)
+    }
+  }
+
+  /**
+   * Generates a structured JD master prompt revision from HR calibration feedback (HITL preview only; NEVER writes disk).
+   */
+  async calibrateFromFeedback(
+    rawReq: JobPromptCalibrateRequest
+  ): Promise<JobPromptCalibrateResponse> {
+    const jobTitle = rawReq.jobTitle.trim()
+    const currentPrompt = (rawReq.currentPrompt ?? '').trim()
+    const extraHint = (rawReq.extraHint ?? '').trim()
+    const feedbackItems = (rawReq.feedbackItems ?? []).slice(0, 20)
+
+    const systemPrompt = [
+      '你是资深技术招聘校准专家，正在根据 HR 对本轮试抓候选人的真实纠偏反馈，修订该岗位的「通用核心 JD 画像（主提示词）」。',
+      '请严格只输出合法 JSON 对象，严禁输出任何 Markdown 代码块、解释文字或寒暄。JSON 结构必须为：',
+      '{"revisedPrompt": "修订后的完整纯文本岗位主画像", "changeSummary": ["改动要点1", "改动要点2"], "suggestedPlatformKeywords": {"liepin": [], "boss": [], "zhilian": [], "51job": []}}',
+      '严格约束：',
+      '1. 保留 HR 原有硬要求不丢失；仅基于本轮 HR 纠偏理由与补充说明收紧排除项、补充加分项或放宽误杀条件。',
+      '2. 严禁无中生有编造 HR 未提及的学历、年龄、薪资等硬性门槛。',
+      '3. 若有「AI 误报（false_positive）」样本，务必在「明确排除项」中提炼成清晰、可执行的规则；若有「AI 漏报（false_negative）」样本，务必在「可迁移背景/优先加分项」中避免再次误杀。',
+      '4. changeSummary 输出 1~6 条简短中文条目，每条明确对应本次改动点。',
+      '5. suggestedPlatformKeywords 可选；仅当有明确的平台检索词补充建议时填写简短关键词数组。'
+    ].join('\n')
+
+    const verdictLabel = (v: 'aligned' | 'false_positive' | 'false_negative') =>
+      v === 'false_positive'
+        ? 'AI误报（AI推荐但HR不要）'
+        : v === 'false_negative'
+          ? 'AI漏报（AI未推但HR觉得不错）'
+          : 'HR认同AI判定'
+
+    const feedbackLines = feedbackItems.map((item, idx) => {
+      const roleInfo = [item.currentTitle, item.company, item.experienceYears]
+        .filter((s) => typeof s === 'string' && s.trim().length > 0)
+        .map((s) => sanitizePii(s!).slice(0, 40))
+        .join(' · ')
+      const note = sanitizePii(item.calibrationNote || '').slice(0, 200)
+      const snippet = item.summarySnippet ? sanitizePii(item.summarySnippet).slice(0, 180) : ''
+      return [
+        `${idx + 1}. [${verdictLabel(item.humanVerdict)} | AI原判:${item.aiDecision}]`,
+        roleInfo ? `背景：${roleInfo}` : '',
+        note ? `HR纠偏理由：${note}` : '',
+        snippet ? `简历摘要：${snippet}` : ''
+      ]
+        .filter(Boolean)
+        .join(' | ')
+    })
+
+    const userLines: string[] = [
+      `目标岗位：${jobTitle}`,
+      '',
+      currentPrompt
+        ? `当前通用主 JD 画像：\n${currentPrompt}`
+        : '当前尚未配置主 JD 画像（请结合岗位名与本轮纠偏直接起草结构化主画像）。'
+    ]
+    if (rawReq.currentPlatformKeywords) {
+      userLines.push(
+        '',
+        `当前各平台补充检索关键词：${JSON.stringify(rawReq.currentPlatformKeywords)}`
+      )
+    }
+    if (feedbackLines.length > 0) {
+      userLines.push('', `本轮 HR 校准样本（共 ${feedbackLines.length} 条，已脱敏）：`, ...feedbackLines)
+    }
+    if (extraHint) {
+      userLines.push('', `HR 额外补充说明：${sanitizePii(extraHint)}`)
+    }
+
+    const userPrompt = userLines.join('\n')
+    const controller = new AbortController()
+    const timer = setTimeout(() => {
+      controller.abort(new Error('JOB_PROMPT_CALIBRATE_TIMEOUT'))
+    }, this.timeoutMs)
+    timer.unref?.()
+
+    try {
+      let rawText = ''
+      let provider = ''
+      let model = ''
+
+      if (this.customCalibrator) {
+        const res = await this.customCalibrator(
+          { input: rawReq, systemPrompt, userPrompt },
+          controller.signal
+        )
+        rawText = res.rawText
+        provider = res.provider
+        model = res.model
+      } else {
+        const llm = this.getLlm?.()
+        if (!llm) {
+          throw new JobPromptGeneratorError(
+            'LLM_UNAVAILABLE',
+            503,
+            '当前运行环境未挂载 DSH 模型服务（ctx.llm 不可用），无法生成 AI 纠偏修订；您仍可手动编辑并保存主画像。'
+          )
+        }
+        const candidateRoutes = await resolveCandidateLlmRoutes(
+          llm,
+          this.getSettings?.(),
+          this.getAgents?.()
+        )
+        const messages: DshLlmGenerateOptionsLike['messages'] = [
+          { role: 'user', content: [{ type: 'text', text: userPrompt }] }
+        ]
+        let lastError: unknown = null
+        let succeeded = false
+        for (let idx = 0; idx < candidateRoutes.length; idx += 1) {
+          const route = candidateRoutes[idx]
+          provider = route.provider
+          model = route.model
+          try {
+            let stream: AsyncIterable<DshLlmStreamChunkLike>
+            if (typeof llm.prepareCall === 'function') {
+              const prepared = await llm.prepareCall(
+                { provider, model, maxTokens: DEFAULT_MAX_TOKENS },
+                controller.signal,
+                (controls, modelInfo) => {
+                  const maxAllowed =
+                    typeof modelInfo?.context?.maxOutputTokens === 'number' &&
+                    modelInfo.context.maxOutputTokens > 0
+                      ? Math.min(DEFAULT_MAX_TOKENS, modelInfo.context.maxOutputTokens)
+                      : DEFAULT_MAX_TOKENS
+                  const effort = pickLightestReasoningEffort(modelInfo ?? {})
+                  return {
+                    ...controls,
+                    maxTokens: maxAllowed,
+                    ...(effort !== undefined ? { reasoningEffort: effort } : {})
+                  }
+                }
+              )
+              stream = prepared.stream({
+                ...prepared.config,
+                provider,
+                model,
+                system: systemPrompt,
+                messages,
+                signal: controller.signal
+              })
+            } else {
+              stream = llm.stream({
+                provider,
+                model,
+                maxTokens: DEFAULT_MAX_TOKENS,
+                system: systemPrompt,
+                messages,
+                signal: controller.signal
+              })
+            }
+            const collected = await collectTextFromStream(stream)
+            if (!collected.trim()) {
+              throw new JobPromptGeneratorError(
+                'LLM_EMPTY_RESPONSE',
+                502,
+                `AI 模型（${model}）返回了空内容，请重试。`
+              )
+            }
+            rawText = collected
+            succeeded = true
+            break
+          } catch (routeErr) {
+            lastError = routeErr
+            const hasMore = idx + 1 < candidateRoutes.length
+            if (hasMore && !controller.signal.aborted && isFallbackableRouteError(routeErr)) {
+              continue
+            }
+            throw routeErr
+          }
+        }
+        if (!succeeded && lastError) throw lastError
+      }
+
+      const cleaned = stripCodeFences(rawText).trim()
+      const firstBrace = cleaned.indexOf('{')
+      const lastBrace = cleaned.lastIndexOf('}')
+      const jsonCandidate =
+        firstBrace >= 0 && lastBrace > firstBrace
+          ? cleaned.slice(firstBrace, lastBrace + 1)
+          : cleaned
+
+      let parsedObj: Record<string, unknown>
+      try {
+        const parsed = JSON.parse(jsonCandidate) as unknown
+        if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+          throw new Error('not object')
+        }
+        parsedObj = parsed as Record<string, unknown>
+      } catch {
+        throw new JobPromptGeneratorError(
+          'LLM_OUTPUT_INVALID',
+          502,
+          'AI 返回的修订内容格式异常（非有效 JSON），现有画像未受影响，请重试或手动微调。'
+        )
+      }
+
+      const revisedPrompt =
+        typeof parsedObj.revisedPrompt === 'string'
+          ? stripCodeFences(parsedObj.revisedPrompt).slice(0, MAX_PROMPT_CHARS)
+          : ''
+      if (!revisedPrompt) {
+        throw new JobPromptGeneratorError(
+          'LLM_OUTPUT_INVALID',
+          502,
+          'AI 未返回有效的修订后主画像正文，现有画像未受影响，请重试。'
+        )
+      }
+
+      const changeSummary = Array.isArray(parsedObj.changeSummary)
+        ? parsedObj.changeSummary
+            .map((s) => String(s ?? '').trim())
+            .filter(Boolean)
+            .slice(0, 8)
+        : ['已结合本轮纠偏反馈优化主画像']
+
+      const suggestedPlatformKeywords = normalizePlatformKeywords(
+        parsedObj.suggestedPlatformKeywords as PlatformKeywordsMap | undefined
+      )
+
+      return {
+        revisedPrompt,
+        changeSummary: changeSummary.length > 0 ? changeSummary : ['已结合本轮纠偏反馈优化主画像'],
+        ...(suggestedPlatformKeywords ? { suggestedPlatformKeywords } : {}),
+        usedFeedbackCount: feedbackItems.length,
+        provider,
+        model
+      }
+    } catch (err) {
+      if (err instanceof JobPromptGeneratorError) throw err
+      if (controller.signal.aborted) {
+        const timeoutSec = Math.max(1, Math.round(this.timeoutMs / 1000))
+        throw new JobPromptGeneratorError(
+          'LLM_TIMEOUT',
+          504,
+          `AI 纠偏修订超时（超过 ${timeoutSec} 秒），现有画像未受影响，请稍后重试。`
+        )
+      }
+      const msg = err instanceof Error ? err.message : String(err)
+      throw new JobPromptGeneratorError(
+        'LLM_REQUEST_FAILED',
+        502,
+        `AI 纠偏修订失败：${msg}`
       )
     } finally {
       clearTimeout(timer)

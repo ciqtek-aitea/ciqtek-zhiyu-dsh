@@ -92,6 +92,24 @@ export const candidateResumeBlockSchema = z.object({
   detail: z.string()
 })
 
+export const humanCalibrationVerdictSchema = z.enum([
+  'unreviewed',
+  'aligned',
+  'false_positive',
+  'false_negative'
+])
+
+export const jobCalibrationStatusSchema = z.enum(['draft', 'calibrating', 'calibrated'])
+
+export const platformKeywordsMapSchema = z
+  .object({
+    liepin: z.array(z.string().trim().min(1).max(60)).max(30).optional(),
+    boss: z.array(z.string().trim().min(1).max(60)).max(30).optional(),
+    zhilian: z.array(z.string().trim().min(1).max(60)).max(30).optional(),
+    '51job': z.array(z.string().trim().min(1).max(60)).max(30).optional()
+  })
+  .optional()
+
 export const reviewCandidateSchema = z.object({
   uid: z.string().min(1),
   name: z.string().min(1),
@@ -101,6 +119,9 @@ export const reviewCandidateSchema = z.object({
   evidence: z.array(candidateEvidenceSchema),
   gaps: z.array(z.string()),
   draftReason: z.string(),
+  aiDecision: z.enum(['recommend', 'review', 'reject']).optional(),
+  humanVerdict: humanCalibrationVerdictSchema.optional(),
+  calibrationNote: z.string().max(1_000).optional(),
   attachment: candidateAttachmentSchema,
   pushState: candidatePushStateSchema,
   sourceEvidence: z.string().optional(),
@@ -217,6 +238,15 @@ export const archivedJobSnapshotSchema = z.object({
   lastSeenOnlineAt: z.string().min(1)
 })
 
+export const jobPromptRevisionSchema = z.object({
+  version: z.number().int().min(1),
+  prompt: z.string().max(20_000),
+  platformKeywords: platformKeywordsMapSchema,
+  summary: z.string().max(500),
+  feedbackCount: z.number().int().nonnegative().default(0),
+  createdAt: z.string().min(1)
+})
+
 export const jobPromptRecordSchema = z.object({
   jobKey: z.string().min(1).max(200),
   platform: jobPromptPlatformSchema,
@@ -225,7 +255,12 @@ export const jobPromptRecordSchema = z.object({
   prompt: z.string().max(20_000),
   updatedAt: z.string().min(1),
   jobStatus: jobPromptLifecycleStatusSchema.optional().default('unknown'),
-  lastSeenOnlineAt: z.string().nullable().optional().default(null)
+  lastSeenOnlineAt: z.string().nullable().optional().default(null),
+  platformKeywords: platformKeywordsMapSchema,
+  calibrationStatus: jobCalibrationStatusSchema.optional(),
+  version: z.number().int().min(1).optional(),
+  revisions: z.array(jobPromptRevisionSchema).max(25).optional(),
+  calibratedAt: z.string().nullable().optional()
 })
 
 export const jobPromptFileSchema = z.object({
@@ -242,7 +277,36 @@ export const upsertJobPromptInputSchema = z.object({
     .optional()
     .transform((v) => (typeof v === 'string' && v.trim() ? v.trim() : null)),
   jobTitle: z.string().trim().min(1, '岗位名称不能为空').max(200),
-  prompt: z.string().max(20_000, '岗位提示词长度不能超过 20,000 字')
+  prompt: z.string().max(20_000, '岗位提示词长度不能超过 20,000 字'),
+  platformKeywords: platformKeywordsMapSchema,
+  calibrationStatus: jobCalibrationStatusSchema.optional(),
+  revisionSummary: z.string().trim().max(500).optional(),
+  feedbackCount: z.number().int().nonnegative().optional()
+})
+
+export const rollbackJobPromptInputSchema = z.object({
+  version: z.number().int().min(1)
+})
+
+export const calibrationFeedbackItemSchema = z.object({
+  uid: z.string().min(1).max(200),
+  name: z.string().max(80).optional(),
+  currentTitle: z.string().max(120).optional(),
+  company: z.string().max(120).optional(),
+  experienceYears: z.string().max(40).optional(),
+  aiDecision: z.enum(['recommend', 'review', 'reject']),
+  humanVerdict: z.enum(['aligned', 'false_positive', 'false_negative']),
+  calibrationNote: z.string().max(600).default(''),
+  summarySnippet: z.string().max(400).optional()
+})
+
+export const calibrateJobPromptInputSchema = z.object({
+  jobKey: z.string().trim().max(200).nullable().optional(),
+  jobTitle: z.string().trim().min(1, '岗位名称不能为空').max(200),
+  currentPrompt: z.string().max(20_000, '当前提示词长度不能超过 20,000 字').default(''),
+  currentPlatformKeywords: platformKeywordsMapSchema,
+  feedbackItems: z.array(calibrationFeedbackItemSchema).max(20).default([]),
+  extraHint: z.string().max(1_000, '补充说明长度不能超过 1,000 字').optional().default('')
 })
 
 export const generateJobPromptInputSchema = z.object({

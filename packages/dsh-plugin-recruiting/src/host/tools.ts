@@ -1063,7 +1063,7 @@ export function createRecruitingToolRegistry(
   > = {
     name: 'recruit_job_prompt_get',
     description:
-      '本地零网络读取 HR 在「岗位提示词」中配置的岗位专属筛选提示词（不触发猎聘网络请求、不占用猎聘渠道互斥锁）。传入 jobId 或 jobTitle 时按精准优先级返回命中项；均不传时返回全部已配置岗位提示词。',
+      '本地零网络读取 HR 在「JD 画像校准台」中配置的岗位主画像与对应平台极简检索词（自动装配「通用核心主画像 + 目标平台补充检索词」，并携带 calibrationStatus/version；不触发招聘平台网络请求、不占用渠道互斥锁）。',
     readOnly: true,
     inputSchema: jobPromptGetInputSchema,
     execute: async (input) => {

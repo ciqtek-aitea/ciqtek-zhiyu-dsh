@@ -223,7 +223,12 @@ export class ConfigStore {
   async updateCandidate(
     roundId: string,
     uid: string,
-    patch: Partial<Pick<ReviewCandidate, 'decision' | 'draftReason' | 'pushState'>>
+    patch: Partial<
+      Pick<
+        ReviewCandidate,
+        'decision' | 'draftReason' | 'pushState' | 'aiDecision' | 'humanVerdict' | 'calibrationNote'
+      >
+    >
   ): Promise<ReviewRoundFile> {
     const round = await this.readRound(roundId)
     const index = round.candidates.findIndex((c) => c.uid === uid)
@@ -231,10 +236,19 @@ export class ConfigStore {
       throw new Error(`CANDIDATE_NOT_FOUND: ${uid}`)
     }
     const current = round.candidates[index]
+    const frozenAiDecision =
+      current.aiDecision ??
+      patch.aiDecision ??
+      (patch.humanVerdict !== undefined || patch.decision !== undefined
+        ? current.decision
+        : undefined)
     const updatedCandidate: ReviewCandidate = {
       ...current,
+      ...(frozenAiDecision !== undefined ? { aiDecision: frozenAiDecision } : {}),
       ...(patch.decision !== undefined ? { decision: patch.decision } : {}),
       ...(patch.draftReason !== undefined ? { draftReason: patch.draftReason } : {}),
+      ...(patch.humanVerdict !== undefined ? { humanVerdict: patch.humanVerdict } : {}),
+      ...(patch.calibrationNote !== undefined ? { calibrationNote: patch.calibrationNote } : {}),
       ...(patch.pushState !== undefined ? { pushState: patch.pushState } : {})
     }
     const nextRound: ReviewRoundFile = {

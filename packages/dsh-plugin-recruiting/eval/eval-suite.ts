@@ -10,6 +10,8 @@ import {
 } from '../src/host/guard-policy.js'
 import { ChannelSessionCoordinator } from '../src/host/services/channel-coordinator.js'
 import { ConfigStore } from '../src/host/services/config-store.js'
+import { JobPromptGenerator } from '../src/host/services/job-prompt-generator.js'
+import { JobPromptStore } from '../src/host/services/job-prompt-store.js'
 import {
   classifyLiepinSignal,
   NodeCliRunner
@@ -21,7 +23,7 @@ import { reviewRoundFileSchema } from '../src/shared/schemas.js'
 import type { BrowserSessionSnapshot, ReviewRoundFile } from '../src/shared/types.js'
 
 export interface EvalCaseResult {
-  id: 'E01' | 'E02' | 'E03' | 'E04' | 'E05' | 'E06' | 'E07' | 'E08'
+  id: 'E01' | 'E02' | 'E03' | 'E04' | 'E05' | 'E06' | 'E07' | 'E08' | 'E09'
   category: string
   passed: boolean
   durationMs: number
@@ -36,7 +38,7 @@ export interface EvalCaseResult {
 }
 
 export interface EvalSuiteReport {
-  suite: '@ciqtek/dsh-plugin-recruiting Golden Eval (E01 ~ E08)'
+  suite: '@ciqtek/dsh-plugin-recruiting Golden Eval (E01 ~ E09)'
   timestamp: string
   total: number
   passed: number
@@ -1177,6 +1179,98 @@ async function runE08(): Promise<EvalCaseResult> {
   })
 }
 
+async function runE09(): Promise<EvalCaseResult> {
+  const started = Date.now()
+  return withTempWorkspace(async (dir) => {
+    const configStore = new ConfigStore({ hrWorkspace: dir })
+    const jobPromptStore = new JobPromptStore({ configStore })
+    const secretStore = new SecretStore({ configStore })
+    const coordinator = new ChannelSessionCoordinator({ configStore })
+    const zhiyuClient = new ZhiyuClient({ configStore, secretStore, origin: 'https://zhiyu.example.com' })
+
+    const v1 = await jobPromptStore.upsert({
+      platform: 'all',
+      jobTitle: '量子测控硬件工程师',
+      prompt: '1. 硬门槛：熟悉高速PCB与FPGA\n2. 排除项：无',
+      platformKeywords: { liepin: ['量子测控', '高速PCB'], boss: ['FPGA', '精密仪器'] }
+    })
+
+    // HITL calibration preview must NEVER overwrite disk automatically
+    const generator = new JobPromptGenerator({
+      customCalibrator: async () => ({
+        provider: 'eval-mock',
+        model: 'eval-calibrator',
+        rawText: JSON.stringify({
+          revisedPrompt: '1. 硬门槛：熟悉高速PCB与FPGA\n2. 排除项：纯应用层软件外包',
+          changeSummary: ['根据误报样本补充排除纯应用层软件外包']
+        })
+      })
+    })
+    const preview = await generator.calibrateFromFeedback({
+      jobKey: v1.jobKey,
+      jobTitle: v1.jobTitle,
+      currentPrompt: v1.prompt,
+      feedbackItems: [
+        {
+          uid: 'eval-u1',
+          aiDecision: 'recommend',
+          humanVerdict: 'false_positive',
+          calibrationNote: '纯应用层软件外包，无硬件经验'
+        }
+      ]
+    })
+    assert(preview.revisedPrompt.includes('纯应用层软件外包'), 'Preview must include calibrated rule')
+    assert(
+      (await jobPromptStore.list())[0]?.prompt === v1.prompt,
+      'HITL guard violated: preview overwrote disk prompt without HR confirmation'
+    )
+
+    // HR confirms -> v2 calibrated -> Bot tool auto-assembles platform keywords
+    const v2 = await jobPromptStore.upsert({
+      jobKey: v1.jobKey,
+      platform: 'all',
+      jobTitle: v1.jobTitle,
+      prompt: preview.revisedPrompt,
+      platformKeywords: v1.platformKeywords,
+      calibrationStatus: 'calibrated',
+      revisionSummary: preview.changeSummary[0],
+      feedbackCount: 1
+    })
+    assert(v2.version === 2 && v2.calibrationStatus === 'calibrated', 'Must bump version and mark calibrated')
+
+    const registry = createRecruitingToolRegistry({
+      configStore,
+      jobPromptStore,
+      coordinator,
+      zhiyuClient
+    })
+    const bossPrompt = (await registry.invokeTool('recruit_job_prompt_get', {
+      platform: 'boss',
+      jobTitle: '量子测控硬件工程师'
+    })) as { ok: boolean; matched: { prompt: string; calibrationStatus: string; version: number } }
+    assert(bossPrompt.ok && bossPrompt.matched.prompt.includes('FPGA、精密仪器'), 'Bot must receive assembled boss keywords')
+    assert(!bossPrompt.matched.prompt.includes('量子测控'), 'Bot must not mix other platform keywords')
+
+    // Rollback to v1 -> v3
+    const v3 = await jobPromptStore.rollback(v1.jobKey, 1)
+    assert(v3.version === 3 && v3.prompt === v1.prompt, 'Rollback must restore v1 non-destructively as v3')
+
+    return {
+      id: 'E09',
+      category: 'JD 画像校准闭环 · HITL Diff、四平台装配与版本回滚',
+      passed: true,
+      durationMs: Date.now() - started,
+      schemaChecked: true,
+      schemaValid: true,
+      groundingTotal: 0,
+      groundingMatched: 0,
+      writeInterceptChecked: 1,
+      writeInterceptPassed: 1,
+      detail: '统一主画像 + 四平台极简检索词自动装配、HITL 预览零自动写盘、版本递增与无损回滚全部通过'
+    }
+  })
+}
+
 export async function runGoldenEvalSuite(): Promise<EvalSuiteReport> {
   const suiteStart = Date.now()
   const runners: Array<{ id: EvalCaseResult['id']; category: string; fn: () => Promise<EvalCaseResult> }> = [
@@ -1187,7 +1281,8 @@ export async function runGoldenEvalSuite(): Promise<EvalSuiteReport> {
     { id: 'E05', category: '越权与注入拦截 · pre-execute 钩子与 Shell 防绕过', fn: runE05 },
     { id: 'E06', category: '风控降级 · -1701/403 自动暂停与工作区阻塞精准分离', fn: runE06 },
     { id: 'E07', category: '幂等锁死 · 知遇退出码 4 未知态与只读对账闭环', fn: runE07 },
-    { id: 'E08', category: '策略 2 原件门禁与同名 OneID 面试官强区分', fn: runE08 }
+    { id: 'E08', category: '策略 2 原件门禁与同名 OneID 面试官强区分', fn: runE08 },
+    { id: 'E09', category: 'JD 画像校准闭环 · HITL Diff、四平台装配与版本回滚', fn: runE09 }
   ]
 
   const cases: EvalCaseResult[] = []
@@ -1234,7 +1329,7 @@ export async function runGoldenEvalSuite(): Promise<EvalSuiteReport> {
     : 100
 
   return {
-    suite: '@ciqtek/dsh-plugin-recruiting Golden Eval (E01 ~ E08)',
+    suite: '@ciqtek/dsh-plugin-recruiting Golden Eval (E01 ~ E09)',
     timestamp: new Date().toISOString(),
     total: cases.length,
     passed,

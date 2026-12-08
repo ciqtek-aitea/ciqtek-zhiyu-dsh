@@ -27,7 +27,7 @@ function pad(text, width) {
 
 function printHumanSummary(report) {
   console.log('\n================================================================================')
-  console.log(' @ciqtek/dsh-plugin-recruiting — DSH Golden Eval Suite (E01 ~ E08)')
+  console.log(' @ciqtek/dsh-plugin-recruiting — DSH Golden Eval Suite (E01 ~ E09)')
   console.log('================================================================================')
   console.log(`${pad('用例', 6)} | ${pad('状态', 6)} | ${pad('耗时', 8)} | 说明`)
   console.log('--------------------------------------------------------------------------------')
@@ -72,7 +72,8 @@ async function main() {
 
     const allPassed =
       report.failed === 0 &&
-      report.passed === 8 &&
+      report.passed === report.total &&
+      report.total >= 9 &&
       report.schemaValidRate === 100 &&
       report.groundingHitRate === 100 &&
       report.writeInterceptionRate === 100

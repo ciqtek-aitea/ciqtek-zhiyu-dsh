@@ -3,9 +3,12 @@ import type { IncomingMessage, ServerResponse } from 'node:http'
 import { z } from 'zod'
 import {
   browserSessionSnapshotSchema,
+  calibrateJobPromptInputSchema,
   generateJobPromptInputSchema,
+  humanCalibrationVerdictSchema,
   jobPromptPlatformSchema,
   platformIdSchema,
+  rollbackJobPromptInputSchema,
   upsertJobPromptInputSchema
 } from '../shared/schemas.js'
 import type {
@@ -89,6 +92,9 @@ const zhiyuAuthPollBodySchema = z.object({
 const patchCandidateBodySchema = z.object({
   decision: z.enum(['recommend', 'review', 'reject']).optional(),
   draftReason: z.string().optional(),
+  aiDecision: z.enum(['recommend', 'review', 'reject']).optional(),
+  humanVerdict: humanCalibrationVerdictSchema.optional(),
+  calibrationNote: z.string().max(1_000).optional(),
   batchId: z.string().min(1).optional()
 })
 
@@ -363,7 +369,10 @@ export function createRecruitingHttpRouter(
           const patch = patchCandidateBodySchema.parse(req.body)
           const updatedRound = await configStore.updateCandidate(roundId, uid, {
             decision: patch.decision,
-            draftReason: patch.draftReason
+            draftReason: patch.draftReason,
+            aiDecision: patch.aiDecision,
+            humanVerdict: patch.humanVerdict,
+            calibrationNote: patch.calibrationNote
           })
           const enrichedCandidates = await talentPoolStore.recordRoundEvaluations(updatedRound)
           await captureBatchStore
@@ -372,7 +381,10 @@ export function createRecruitingHttpRouter(
               uid,
               batchId: patch.batchId,
               decision: patch.decision,
-              draftReason: patch.draftReason
+              draftReason: patch.draftReason,
+              aiDecision: patch.aiDecision,
+              humanVerdict: patch.humanVerdict,
+              calibrationNote: patch.calibrationNote
             })
             .catch(() => undefined)
           return jsonOk({
@@ -668,6 +680,23 @@ export function createRecruitingHttpRouter(
           return jsonOk({ ok: true, data: generated, ...generated })
         }
 
+        // 20b. POST /api/recruiting/job-prompts/calibrate (HITL preview only; never writes disk)
+        if (method === 'POST' && cleanPath === '/api/recruiting/job-prompts/calibrate') {
+          const parsed = calibrateJobPromptInputSchema.parse(req.body)
+          const calibrated = await jobPromptGenerator.calibrateFromFeedback(parsed)
+          return jsonOk({ ok: true, data: calibrated, ...calibrated })
+        }
+
+        // 20c. POST /api/recruiting/job-prompts/:jobKey/rollback
+        const jobPromptRollbackMatch =
+          /^\/api\/recruiting\/job-prompts\/([^/]+)\/rollback$/.exec(cleanPath)
+        if (method === 'POST' && jobPromptRollbackMatch) {
+          const jobKey = decodeURIComponent(jobPromptRollbackMatch[1])
+          const parsed = rollbackJobPromptInputSchema.parse(req.body)
+          const item = await jobPromptStore.rollback(jobKey, parsed.version)
+          return jsonOk({ ok: true, data: { item }, item })
+        }
+
         // 21. PUT /api/recruiting/job-prompts/:jobKey
         const jobPromptPutMatch = /^\/api\/recruiting\/job-prompts\/([^/]+)$/.exec(cleanPath)
         if (method === 'PUT' && jobPromptPutMatch) {
@@ -678,7 +707,11 @@ export function createRecruitingHttpRouter(
             platform: parsed.platform,
             jobId: parsed.jobId,
             jobTitle: parsed.jobTitle,
-            prompt: parsed.prompt
+            prompt: parsed.prompt,
+            platformKeywords: parsed.platformKeywords,
+            calibrationStatus: parsed.calibrationStatus,
+            revisionSummary: parsed.revisionSummary,
+            feedbackCount: parsed.feedbackCount
           })
           return jsonOk({ ok: true, data: { item }, item })
         }

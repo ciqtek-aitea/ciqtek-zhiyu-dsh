@@ -4,6 +4,9 @@ import type {
   CandidateDecision,
   CaptureBatchView,
   DiagnosticReport,
+  HumanCalibrationVerdict,
+  JobPromptCalibrateRequest,
+  JobPromptCalibrateResponse,
   JobPromptGenerateRequest,
   JobPromptGenerateResponse,
   JobPromptRecord,
@@ -16,6 +19,12 @@ import type {
   TalentPoolIndexEntry,
   ZhiyuReviewer
 } from '../../shared/types.js'
+import {
+  buildBotHandoffCommand,
+  collectCalibrationFeedbackItems,
+  computeCalibrationMetrics
+} from '../lib/calibration-utils.js'
+import { CalibrationDiffDrawer } from './CalibrationDiffDrawer.js'
 import {
   createDemoBatches,
   createDemoDiagnostics,
@@ -31,7 +40,6 @@ import {
   type DeskThemeMode
 } from '../lib/review-utils.js'
 import type { RecruitingApiClient, SaveJobPromptPayload } from '../types.js'
-import { JobPromptsModal } from './JobPromptsModal.js'
 import {
   AttachmentPreviewModal,
   PushPreviewModal,
@@ -84,6 +92,11 @@ function mapTalentEntryToUnifiedCandidate(entry: TalentPoolIndexEntry): ReviewCa
     evidence: entry.latestEvidence ? entry.latestEvidence.map((e) => ({ ...e })) : [],
     gaps: entry.latestGaps ? [...entry.latestGaps] : [],
     draftReason: entry.latestDraftReason ?? '',
+    ...(entry.latestAiDecision ? { aiDecision: entry.latestAiDecision } : {}),
+    ...(entry.latestHumanVerdict ? { humanVerdict: entry.latestHumanVerdict } : {}),
+    ...(entry.latestCalibrationNote != null
+      ? { calibrationNote: entry.latestCalibrationNote }
+      : {}),
     attachment: {
       kind: entry.attachmentVerified ? 'original_attachment' : 'none',
       verified: entry.attachmentVerified,
@@ -208,8 +221,8 @@ export function RecruitingReviewTab({
   const [availablePromptJobs, setAvailablePromptJobs] = useState<AvailableJobOption[]>([])
   const [demoJobPrompts, setDemoJobPrompts] = useState<JobPromptRecord[]>([])
   const [jobPromptsModalOpen, setJobPromptsModalOpen] = useState(false)
+  const [jobPromptsInitialTab, setJobPromptsInitialTab] = useState<'master' | 'diff' | 'history'>('master')
   const [jobPromptsInitialTitle, setJobPromptsInitialTitle] = useState<string | null>(null)
-  const [jobPromptsInitialPlatform, setJobPromptsInitialPlatform] = useState<PlatformId>('liepin')
   const [jobPromptsSyncingLive, setJobPromptsSyncingLive] = useState(false)
   const [jobPromptsLiveSyncError, setJobPromptsLiveSyncError] = useState<string | null>(null)
 
@@ -567,7 +580,13 @@ export function RecruitingReviewTab({
 
   const handleUpdateCandidate = async (
     uid: string,
-    patch: { decision?: CandidateDecision; draftReason?: string },
+    patch: {
+      decision?: CandidateDecision
+      draftReason?: string
+      aiDecision?: CandidateDecision
+      humanVerdict?: HumanCalibrationVerdict
+      calibrationNote?: string
+    },
     batchId?: string | null
   ) => {
     const resolvedBatchId = batchId ?? activeCandidateBatchId
@@ -824,10 +843,10 @@ export function RecruitingReviewTab({
   }, [effectivePromptItems])
 
   const handleOpenJobPromptsModal = useCallback(
-    (jobTitle?: string | null, platform?: PlatformId) => {
+    (jobTitle?: string | null, _platform?: PlatformId, tab: 'master' | 'diff' | 'history' = 'master') => {
       captureFocusTrigger()
       setJobPromptsInitialTitle(jobTitle ?? null)
-      if (platform) setJobPromptsInitialPlatform(platform)
+      setJobPromptsInitialTab(tab)
       setJobPromptsLiveSyncError(null)
       setJobPromptsModalOpen(true)
       if (!demoRound) {
@@ -850,13 +869,30 @@ export function RecruitingReviewTab({
     payload: SaveJobPromptPayload
   ): Promise<JobPromptRecord> => {
     if (demoRound || !apiClient.saveJobPrompt) {
+      const prevExisting = demoJobPrompts.find((p) => p.jobKey === jobKey)
+      const nextVersion = (prevExisting?.version ?? 0) + 1
+      const nowIso = new Date().toISOString()
       const record: JobPromptRecord = {
         jobKey,
-        platform: payload.platform ?? 'liepin',
+        platform: payload.platform ?? 'all',
         jobId: payload.jobId ?? null,
         jobTitle: payload.jobTitle.trim(),
         prompt: payload.prompt,
-        updatedAt: new Date().toISOString()
+        updatedAt: nowIso,
+        ...(payload.platformKeywords ? { platformKeywords: payload.platformKeywords } : {}),
+        calibrationStatus: payload.calibrationStatus ?? 'calibrating',
+        version: nextVersion,
+        revisions: [
+          {
+            version: nextVersion,
+            prompt: payload.prompt,
+            ...(payload.platformKeywords ? { platformKeywords: payload.platformKeywords } : {}),
+            summary: payload.revisionSummary ?? `保存主画像 v${nextVersion}`,
+            feedbackCount: payload.feedbackCount ?? 0,
+            createdAt: nowIso
+          },
+          ...(prevExisting?.revisions ?? [])
+        ].slice(0, 15)
       }
       setDemoJobPrompts((prev) => [record, ...prev.filter((p) => p.jobKey !== jobKey)])
       return record
@@ -902,6 +938,133 @@ export function RecruitingReviewTab({
       }
     }
     return apiClient.generateJobPrompt(payload)
+  }
+
+  const handleCalibrateJobPrompt = async (
+    payload: JobPromptCalibrateRequest
+  ): Promise<JobPromptCalibrateResponse> => {
+    if (demoRound || !apiClient.calibrateJobPrompt) {
+      const fpNotes = payload.feedbackItems
+        .filter((f) => f.humanVerdict === 'false_positive' && f.calibrationNote)
+        .map((f) => f.calibrationNote)
+      const fnNotes = payload.feedbackItems
+        .filter((f) => f.humanVerdict === 'false_negative' && f.calibrationNote)
+        .map((f) => f.calibrationNote)
+      const lines = [
+        payload.currentPrompt.trim() || `【${payload.jobTitle} · 通用核心 JD 画像】\n1. 核心聚焦方向与硬门槛：聚焦核心研发与独立项目交付经历。`,
+        '',
+        '【基于本轮人工纠偏补充规则】',
+        ...(fpNotes.length > 0
+          ? [`- 明确排除反例：${fpNotes.join('；')}`]
+          : ['- 明确排除反例：排除仅做纯应用层或缺少核心交付深度的背景']),
+        ...(fnNotes.length > 0 ? [`- 避免误杀（可迁移加分）：${fnNotes.join('；')}`] : []),
+        ...(payload.extraHint?.trim() ? [`- HR 补充说明：${payload.extraHint.trim()}`] : [])
+      ]
+      return {
+        revisedPrompt: lines.join('\n'),
+        changeSummary: [
+          fpNotes.length > 0
+            ? `结合 ${fpNotes.length} 条 AI 误报反馈新增明确排除规则`
+            : '细化岗位排除反例边界',
+          ...(fnNotes.length > 0 ? [`结合 ${fnNotes.length} 条 AI 漏报反馈补充可迁移加分项`] : [])
+        ],
+        usedFeedbackCount: payload.feedbackItems.length,
+        provider: 'demo-local',
+        model: 'demo-calibration-preview'
+      }
+    }
+    return apiClient.calibrateJobPrompt(payload)
+  }
+
+  const handleRollbackJobPrompt = async (
+    jobKey: string,
+    version: number
+  ): Promise<JobPromptRecord> => {
+    if (demoRound || !apiClient.rollbackJobPrompt) {
+      const existing = demoJobPrompts.find((p) => p.jobKey === jobKey)
+      const target = existing?.revisions?.find((r) => r.version === version)
+      if (!existing || !target) throw new Error(`未找到历史版本 v${version}`)
+      const nextVer = (existing.version ?? 1) + 1
+      const nowIso = new Date().toISOString()
+      const restored: JobPromptRecord = {
+        ...existing,
+        prompt: target.prompt,
+        platformKeywords: target.platformKeywords,
+        version: nextVer,
+        updatedAt: nowIso,
+        revisions: [
+          {
+            version: nextVer,
+            prompt: target.prompt,
+            platformKeywords: target.platformKeywords,
+            summary: `回滚至 v${version}`,
+            feedbackCount: 0,
+            createdAt: nowIso
+          },
+          ...(existing.revisions ?? [])
+        ].slice(0, 15)
+      }
+      setDemoJobPrompts((prev) => [restored, ...prev.filter((p) => p.jobKey !== jobKey)])
+      return restored
+    }
+    const res = await apiClient.rollbackJobPrompt(jobKey, version)
+    await refreshJobPrompts(false)
+    return res.item
+  }
+
+  const activeCalibrationJobTitle = useMemo(
+    () => jobPromptsInitialTitle ?? displayedCandidates.find((c) => c.uid === activeCandidateUid)?.jobTitle ?? null,
+    [jobPromptsInitialTitle, displayedCandidates, activeCandidateUid]
+  )
+
+  const activeCalibrationMetrics = useMemo(() => {
+    const norm = activeCalibrationJobTitle?.trim().replace(/\s+/g, ' ').toLowerCase() ?? ''
+    const scoped = norm
+      ? displayedCandidates.filter(
+          (c) => (c.jobTitle ?? '').trim().replace(/\s+/g, ' ').toLowerCase() === norm
+        )
+      : displayedCandidates
+    return computeCalibrationMetrics(scoped)
+  }, [displayedCandidates, activeCalibrationJobTitle])
+
+  const activeFeedbackItems = useMemo(
+    () => collectCalibrationFeedbackItems(displayedCandidates, activeCalibrationJobTitle),
+    [displayedCandidates, activeCalibrationJobTitle]
+  )
+
+  const handleHandoffToBot = async (
+    jobTitle?: string | null,
+    record?: JobPromptRecord | null
+  ) => {
+    const title = (jobTitle ?? activeCalibrationJobTitle ?? '').trim() || '当前岗位'
+    let finalRecord = record ?? null
+    if (finalRecord && finalRecord.calibrationStatus !== 'calibrated') {
+      try {
+        finalRecord = await handleSaveJobPrompt(finalRecord.jobKey, {
+          platform: 'all',
+          jobId: null,
+          jobTitle: finalRecord.jobTitle,
+          prompt: finalRecord.prompt,
+          platformKeywords: finalRecord.platformKeywords,
+          calibrationStatus: 'calibrated',
+          revisionSummary: '定稿放行并移交 Bot 常态寻聘'
+        })
+      } catch {
+        // Non-blocking: still generate handoff command
+      }
+    }
+    const cmd = buildBotHandoffCommand({
+      jobTitle: title,
+      record: finalRecord,
+      metrics: activeCalibrationMetrics
+    })
+    try {
+      await navigator.clipboard?.writeText(cmd)
+      setSyncMessage(`已定稿「${title}」并复制 @zp 常态寻聘指令，请直接在聊天框粘贴发送。`)
+    } catch {
+      setSyncMessage(`已定稿「${title}」：${cmd}`)
+    }
+    onFocusAiChat?.()
   }
 
   const primaryPushGroup = pushRoundGroups[0]
@@ -975,7 +1138,10 @@ export function RecruitingReviewTab({
           activeRoundScope={activeRoundScope}
           onChangeRoundScope={(scope) => setActiveRoundScope(scope)}
           configuredPromptCount={configuredPromptCount}
-          onOpenJobPrompts={handleOpenJobPromptsModal}
+          onOpenJobPrompts={(jobTitle, platform) => handleOpenJobPromptsModal(jobTitle, platform, 'master')}
+          jobPromptItems={effectivePromptItems}
+          onOpenCalibrationDiff={(jobTitle) => handleOpenJobPromptsModal(jobTitle, undefined, 'diff')}
+          onHandoffToBot={(jobTitle, rec) => void handleHandoffToBot(jobTitle, rec)}
           syncing={syncing}
           syncMessage={syncMessage}
           onDismissSyncMessage={() => setSyncMessage(null)}
@@ -1042,19 +1208,24 @@ export function RecruitingReviewTab({
         }}
       />
 
-      <JobPromptsModal
+      <CalibrationDiffDrawer
         open={jobPromptsModalOpen}
+        initialTab={jobPromptsInitialTab}
         isDemoMode={Boolean(demoRound)}
         items={effectivePromptItems}
         availableJobs={effectiveAvailablePromptJobs}
         initialJobTitle={jobPromptsInitialTitle}
-        initialPlatform={jobPromptsInitialPlatform}
+        feedbackItems={activeFeedbackItems}
+        metrics={activeCalibrationMetrics}
         syncingLive={jobPromptsSyncingLive}
         liveSyncError={jobPromptsLiveSyncError}
         onSyncLiveJobs={handleSyncLiveJobPrompts}
         onSavePrompt={handleSaveJobPrompt}
         onDeletePrompt={handleDeleteJobPrompt}
         onGeneratePrompt={handleGenerateJobPrompt}
+        onCalibratePrompt={handleCalibrateJobPrompt}
+        onRollbackPrompt={handleRollbackJobPrompt}
+        onHandoffToBot={handleHandoffToBot}
         onClose={() => {
           setJobPromptsModalOpen(false)
           setJobPromptsInitialTitle(null)

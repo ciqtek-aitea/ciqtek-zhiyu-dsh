@@ -41,6 +41,8 @@ import type {
   CandidateEvidence,
   CaptureBatchView,
   DiagnosticReport,
+  HumanCalibrationVerdict,
+  JobPromptRecord,
   PlatformId,
   ReviewCandidate,
   ReviewRoundFile,
@@ -48,6 +50,11 @@ import type {
   TalentPoolArchivedAttachment,
   TalentPoolCandidateDetail
 } from '../../shared/types.js'
+import {
+  computeCalibrationMetrics,
+  humanVerdictLabel
+} from '../lib/calibration-utils.js'
+import { CandidateCalibrationBar, CalibrationTopStrip } from './CalibrationBar.js'
 import { isDemoRoundId } from '../lib/demo-data.js'
 import {
   buildFallbackCaptureBatches,
@@ -103,7 +110,13 @@ export interface ReviewWorkbenchProps {
   onHighlightCitation: (uid: string, index: number) => void
   onUpdateCandidate: (
     uid: string,
-    patch: { decision?: CandidateDecision; draftReason?: string },
+    patch: {
+      decision?: CandidateDecision
+      draftReason?: string
+      aiDecision?: CandidateDecision
+      humanVerdict?: HumanCalibrationVerdict
+      calibrationNote?: string
+    },
     batchId?: string | null
   ) => void
   onOpenPushPreview: (overrideUids?: string[]) => void
@@ -137,6 +150,9 @@ export interface ReviewWorkbenchProps {
   onChangeRoundScope?: (scope: string) => void
   configuredPromptCount?: number
   onOpenJobPrompts?: (jobTitle?: string | null, platform?: PlatformId) => void
+  jobPromptItems?: readonly JobPromptRecord[]
+  onOpenCalibrationDiff?: (jobTitle?: string | null) => void
+  onHandoffToBot?: (jobTitle?: string | null, record?: JobPromptRecord | null) => void
   syncing?: boolean
   syncMessage?: string | null
   onDismissSyncMessage?: () => void
@@ -266,6 +282,9 @@ export function ReviewWorkbench({
   onChangeRoundScope,
   configuredPromptCount = 0,
   onOpenJobPrompts,
+  jobPromptItems = [],
+  onOpenCalibrationDiff,
+  onHandoffToBot,
   syncing = false,
   syncMessage = null,
   onDismissSyncMessage,
@@ -1043,6 +1062,41 @@ export function ReviewWorkbench({
           </div>
         </header>
 
+        {/* Calibration Studio KPI & Diff / Bot Handoff Strip */}
+        {(onOpenCalibrationDiff || onHandoffToBot) && (() => {
+          const focusJobTitle = activeCandidate?.jobTitle ?? selectedJobFilterTitle ?? null
+          const normFocus = focusJobTitle?.trim().replace(/\s+/g, ' ').toLowerCase() ?? ''
+          const scopedForCalibration = normFocus
+            ? allUniqueCandidates.filter(
+                (c) => (c.jobTitle ?? '').trim().replace(/\s+/g, ' ').toLowerCase() === normFocus
+              )
+            : allUniqueCandidates
+          const calMetrics = computeCalibrationMetrics(scopedForCalibration)
+          const matchedRecord =
+            (normFocus
+              ? jobPromptItems.find(
+                  (p) =>
+                    p.platform === 'all' &&
+                    p.jobTitle.trim().replace(/\s+/g, ' ').toLowerCase() === normFocus
+                ) ??
+                jobPromptItems.find(
+                  (p) => p.jobTitle.trim().replace(/\s+/g, ' ').toLowerCase() === normFocus
+                )
+              : jobPromptItems.find((p) => p.platform === 'all') ?? jobPromptItems[0]) ?? null
+          return (
+            <CalibrationTopStrip
+              jobTitle={focusJobTitle}
+              activeRecord={matchedRecord}
+              metrics={calMetrics}
+              onOpenDiffStudio={() => onOpenCalibrationDiff?.(focusJobTitle)}
+              onOpenMasterPrompt={() =>
+                openJobPromptsForTarget(focusJobTitle, activeCandidate?.platform ?? fallbackPlatform)
+              }
+              onHandoffToBot={() => onHandoffToBot?.(focusJobTitle, matchedRecord)}
+            />
+          )
+        })()}
+
         {/* Demo Mode Subtle Strip */}
         {isDemo && (
           <div className="flex shrink-0 items-center justify-between gap-2 border-b border-accent-ai-border bg-accent-ai-soft px-3.5 py-1 text-[11.5px] text-accent-ai">
@@ -1660,6 +1714,20 @@ export function ReviewWorkbench({
                                     <span className="er-cand-job" title={c.jobTitle || '未归属岗位'}>
                                       {c.jobTitle || '未归属岗位'}
                                     </span>
+                                    {c.humanVerdict && c.humanVerdict !== 'unreviewed' && (
+                                      <span
+                                        data-testid="cand-verdict-chip"
+                                        className={`ml-1 shrink-0 rounded px-1 py-0.5 text-[9.5px] font-medium ${
+                                          c.humanVerdict === 'aligned'
+                                            ? 'bg-emerald-500/15 text-emerald-400'
+                                            : c.humanVerdict === 'false_positive'
+                                              ? 'bg-rose-500/15 text-rose-400'
+                                              : 'bg-amber-500/15 text-amber-400'
+                                        }`}
+                                      >
+                                        {humanVerdictLabel(c.humanVerdict)}
+                                      </span>
+                                    )}
                                     <span className="er-cand-line3-right">
                                       {captureTimeLabel && (
                                         <span className="er-cand-time tabular-nums">
@@ -2268,7 +2336,13 @@ interface AiCompanionStripProps {
   attachmentFilename: string
   onToggleExpanded: () => void
   onToggleTrace: () => void
-  onUpdateCandidate: (patch: { decision?: CandidateDecision; draftReason?: string }) => void
+  onUpdateCandidate: (patch: {
+    decision?: CandidateDecision
+    draftReason?: string
+    aiDecision?: CandidateDecision
+    humanVerdict?: HumanCalibrationVerdict
+    calibrationNote?: string
+  }) => void
   onClickCitation: (citeIndex: number) => void
   onOpenJobPrompts: () => void
 }
@@ -2349,14 +2423,21 @@ function AiCompanionStrip({
             type="button"
             onClick={onOpenJobPrompts}
             className="er-btn er-btn-sm er-btn-ghost"
-            title="调整当前岗位筛选提示词 (快捷键 P)"
+            title="打开 JD 主画像与 Diff 校准面板 (快捷键 P)"
           >
             <Sparkles className="h-3 w-3 text-accent-ai" />
-            <span>调提示词</span>
+            <span>调画像</span>
             <span className="er-kbd">P</span>
           </button>
         </div>
       </div>
+
+      {/* Inline Fast Calibration Verdict Bar (Aligned / False Positive / False Negative + 1-line note) */}
+      <CandidateCalibrationBar
+        candidate={c}
+        readOnly={readOnlyMode}
+        onCalibrate={onUpdateCandidate}
+      />
 
       {/* Expandable Evidence & Gaps Drawer */}
       {expanded && (

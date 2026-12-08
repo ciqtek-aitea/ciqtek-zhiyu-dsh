@@ -134,6 +134,16 @@ export interface CandidatePushState {
 
 export type CandidateDecision = 'recommend' | 'review' | 'reject'
 
+export type HumanCalibrationVerdict =
+  | 'unreviewed'
+  | 'aligned'
+  | 'false_positive'
+  | 'false_negative'
+
+export type JobCalibrationStatus = 'draft' | 'calibrating' | 'calibrated'
+
+export type PlatformKeywordsMap = Partial<Record<PlatformId, string[]>>
+
 export interface CandidateResumeBlock {
   period: string
   org: string
@@ -149,6 +159,9 @@ export interface ReviewCandidate {
   evidence: CandidateEvidence[]
   gaps: string[]
   draftReason: string
+  aiDecision?: CandidateDecision
+  humanVerdict?: HumanCalibrationVerdict
+  calibrationNote?: string
   attachment: CandidateAttachment
   pushState: CandidatePushState
   sourceEvidence?: string
@@ -209,6 +222,9 @@ export interface CaptureBatchMember {
   evidence: CandidateEvidence[]
   gaps: string[]
   draftReason: string | null
+  aiDecision?: CandidateDecision | null
+  humanVerdict?: HumanCalibrationVerdict | null
+  calibrationNote?: string | null
   hasArchivedOriginalResume: boolean
   attachmentVerified: boolean
 }
@@ -509,6 +525,9 @@ export interface TalentPoolEvaluationRecord {
   evidence: CandidateEvidence[]
   gaps: string[]
   draftReason: string
+  aiDecision?: CandidateDecision
+  humanVerdict?: HumanCalibrationVerdict
+  calibrationNote?: string
   pushState: CandidatePushState
   evaluatedAt: string
 }
@@ -690,6 +709,9 @@ export interface TalentPoolIndexEntry {
   latestEvidence?: CandidateEvidence[]
   latestGaps?: string[]
   latestDraftReason?: string | null
+  latestAiDecision?: CandidateDecision | null
+  latestHumanVerdict?: HumanCalibrationVerdict | null
+  latestCalibrationNote?: string | null
   latestPushState?: CandidatePushState | null
   evaluationCount: number
   hasOriginalResume: boolean
@@ -760,6 +782,15 @@ export interface ArchivedJobSnapshot {
   lastSeenOnlineAt: string
 }
 
+export interface JobPromptRevision {
+  version: number
+  prompt: string
+  platformKeywords?: PlatformKeywordsMap
+  summary: string
+  feedbackCount: number
+  createdAt: string
+}
+
 export interface JobPromptRecord {
   jobKey: string
   platform: JobPromptPlatform
@@ -769,6 +800,15 @@ export interface JobPromptRecord {
   updatedAt: string
   jobStatus?: JobPromptLifecycleStatus
   lastSeenOnlineAt?: string | null
+  platformKeywords?: PlatformKeywordsMap
+  calibrationStatus?: JobCalibrationStatus
+  version?: number
+  revisions?: JobPromptRevision[]
+  calibratedAt?: string | null
+  /** Master prompt before per-platform keyword assembly (populated on resolveForJob). */
+  masterPrompt?: string
+  /** Assembled prompt combining masterPrompt + target platform search keywords. */
+  assembledPrompt?: string
 }
 
 export type AvailableJobSource = 'saved' | 'talent_pool' | 'live_liepin' | 'live_platform' | 'archived'
@@ -783,6 +823,8 @@ export interface AvailableJobOption {
   updatedAt: string | null
   jobStatus?: JobPromptLifecycleStatus
   lastSeenOnlineAt?: string | null
+  calibrationStatus?: JobCalibrationStatus
+  version?: number
 }
 
 export interface JobPromptResolveResult {
@@ -812,4 +854,34 @@ export interface JobPromptGenerateResponse {
   provider: string
   model: string
   usedCandidateContextCount: number
+}
+
+export interface CalibrationFeedbackItem {
+  uid: string
+  name?: string
+  currentTitle?: string
+  company?: string
+  experienceYears?: string
+  aiDecision: CandidateDecision
+  humanVerdict: Exclude<HumanCalibrationVerdict, 'unreviewed'>
+  calibrationNote: string
+  summarySnippet?: string
+}
+
+export interface JobPromptCalibrateRequest {
+  jobKey?: string | null
+  jobTitle: string
+  currentPrompt: string
+  currentPlatformKeywords?: PlatformKeywordsMap
+  feedbackItems: CalibrationFeedbackItem[]
+  extraHint?: string
+}
+
+export interface JobPromptCalibrateResponse {
+  revisedPrompt: string
+  changeSummary: string[]
+  suggestedPlatformKeywords?: PlatformKeywordsMap
+  usedFeedbackCount: number
+  provider: string
+  model: string
 }

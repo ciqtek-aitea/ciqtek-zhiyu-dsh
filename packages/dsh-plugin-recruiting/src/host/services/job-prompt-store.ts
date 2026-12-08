@@ -5,10 +5,14 @@ import { jobPromptFileSchema, upsertJobPromptInputSchema } from '../../shared/sc
 import type {
   ArchivedJobSnapshot,
   AvailableJobOption,
+  JobCalibrationStatus,
   JobPromptLifecycleStatus,
   JobPromptPlatform,
   JobPromptRecord,
-  JobPromptResolveResult
+  JobPromptResolveResult,
+  JobPromptRevision,
+  PlatformId,
+  PlatformKeywordsMap
 } from '../../shared/types.js'
 import type { ConfigStore } from './config-store.js'
 import type { TalentPoolStore } from './talent-pool-store.js'
@@ -23,6 +27,83 @@ export interface UpsertJobPromptParams {
   jobId?: string | null
   jobTitle: string
   prompt: string
+  platformKeywords?: PlatformKeywordsMap
+  calibrationStatus?: JobCalibrationStatus
+  revisionSummary?: string
+  feedbackCount?: number
+}
+
+const MAX_REVISIONS_PER_JOB = 15
+
+export function normalizePlatformKeywords(
+  raw?: PlatformKeywordsMap | null
+): PlatformKeywordsMap | undefined {
+  if (!raw) return undefined
+  const platforms: readonly PlatformId[] = ['liepin', 'boss', 'zhilian', '51job']
+  const out: PlatformKeywordsMap = {}
+  let hasAny = false
+  for (const p of platforms) {
+    const list = raw[p]
+    if (!Array.isArray(list)) continue
+    const deduped: string[] = []
+    const seen = new Set<string>()
+    for (const item of list) {
+      const clean = String(item ?? '').trim()
+      if (!clean) continue
+      const key = clean.toLowerCase()
+      if (seen.has(key)) continue
+      seen.add(key)
+      deduped.push(clean.slice(0, 60))
+      if (deduped.length >= 30) break
+    }
+    if (deduped.length > 0) {
+      out[p] = deduped
+      hasAny = true
+    }
+  }
+  return hasAny ? out : undefined
+}
+
+function platformDisplayLabelCn(platform: PlatformId): string {
+  switch (platform) {
+    case 'liepin':
+      return '猎聘'
+    case 'boss':
+      return 'BOSS直聘'
+    case 'zhilian':
+      return '智联招聘'
+    case '51job':
+      return '前程无忧'
+  }
+}
+
+export function assembleJobPromptForPlatform(
+  record: JobPromptRecord,
+  targetPlatform?: JobPromptPlatform
+): JobPromptRecord {
+  const master = record.prompt
+  if (!targetPlatform || targetPlatform === 'all') {
+    return {
+      ...record,
+      masterPrompt: master,
+      assembledPrompt: master
+    }
+  }
+  const kws = record.platformKeywords?.[targetPlatform]
+  if (!kws || kws.length === 0) {
+    return {
+      ...record,
+      masterPrompt: master,
+      assembledPrompt: master
+    }
+  }
+  const assembled = `${master.trimEnd()}\n\n【${platformDisplayLabelCn(targetPlatform)}平台补充检索关键词】\n${kws.join('、')}`
+  return {
+    ...record,
+    prompt: assembled,
+    masterPrompt: master,
+    assembledPrompt: assembled
+  }
 }
 
 export interface ResolveJobPromptQuery {
@@ -291,7 +372,11 @@ export class JobPromptStore {
       platform: params.platform ?? 'liepin',
       jobId: params.jobId ?? null,
       jobTitle: params.jobTitle,
-      prompt: params.prompt
+      prompt: params.prompt,
+      ...(params.platformKeywords !== undefined ? { platformKeywords: params.platformKeywords } : {}),
+      ...(params.calibrationStatus !== undefined ? { calibrationStatus: params.calibrationStatus } : {}),
+      ...(params.revisionSummary !== undefined ? { revisionSummary: params.revisionSummary } : {}),
+      ...(params.feedbackCount !== undefined ? { feedbackCount: params.feedbackCount } : {})
     })
 
     const jobKey = params.jobKey?.trim()
@@ -318,6 +403,71 @@ export class JobPromptStore {
       const inheritedLastSeen =
         existingItem?.lastSeenOnlineAt ?? matchingArchived?.lastSeenOnlineAt ?? null
 
+      const nextKeywords =
+        params.platformKeywords !== undefined
+          ? normalizePlatformKeywords(validated.platformKeywords)
+          : existingItem?.platformKeywords
+
+      const prevVersion = existingItem?.version ?? (existingItem ? 1 : 0)
+      const promptChanged = !existingItem || existingItem.prompt !== validated.prompt
+      const keywordsChanged =
+        JSON.stringify(existingItem?.platformKeywords ?? null) !==
+        JSON.stringify(nextKeywords ?? null)
+      const contentChanged = promptChanged || keywordsChanged
+
+      const nextVersion = existingItem
+        ? contentChanged
+          ? prevVersion + 1
+          : Math.max(1, prevVersion)
+        : 1
+
+      const prevRevisions: JobPromptRevision[] = existingItem?.revisions
+        ? [...existingItem.revisions]
+        : existingItem && existingItem.prompt.trim().length > 0
+          ? [
+              {
+                version: Math.max(1, prevVersion),
+                prompt: existingItem.prompt,
+                ...(existingItem.platformKeywords
+                  ? { platformKeywords: existingItem.platformKeywords }
+                  : {}),
+                summary: '历史初始版本',
+                feedbackCount: 0,
+                createdAt: existingItem.updatedAt
+              }
+            ]
+          : []
+
+      let nextRevisions = prevRevisions
+      if (contentChanged && validated.prompt.trim().length > 0) {
+        const snapshot: JobPromptRevision = {
+          version: nextVersion,
+          prompt: validated.prompt,
+          ...(nextKeywords ? { platformKeywords: nextKeywords } : {}),
+          summary:
+            validated.revisionSummary ||
+            (existingItem ? `更新主画像 v${nextVersion}` : '初始版本 v1'),
+          feedbackCount: validated.feedbackCount ?? 0,
+          createdAt: nowIso
+        }
+        nextRevisions = [snapshot, ...prevRevisions.filter((r) => r.version !== nextVersion)].slice(
+          0,
+          MAX_REVISIONS_PER_JOB
+        )
+      }
+
+      const nextCalibrationStatus: JobCalibrationStatus =
+        validated.calibrationStatus ??
+        existingItem?.calibrationStatus ??
+        (validated.prompt.trim().length > 0 ? 'calibrating' : 'draft')
+
+      const nextCalibratedAt =
+        nextCalibrationStatus === 'calibrated'
+          ? existingItem?.calibrationStatus === 'calibrated' && existingItem.calibratedAt
+            ? existingItem.calibratedAt
+            : nowIso
+          : existingItem?.calibratedAt ?? null
+
       const record: JobPromptRecord = {
         jobKey,
         platform: validated.platform,
@@ -326,7 +476,12 @@ export class JobPromptStore {
         prompt: validated.prompt,
         updatedAt: nowIso,
         jobStatus: inheritedStatus,
-        lastSeenOnlineAt: inheritedLastSeen
+        lastSeenOnlineAt: inheritedLastSeen,
+        ...(nextKeywords ? { platformKeywords: nextKeywords } : {}),
+        calibrationStatus: nextCalibrationStatus,
+        version: nextVersion,
+        ...(nextRevisions.length > 0 ? { revisions: nextRevisions } : {}),
+        calibratedAt: nextCalibratedAt
       }
 
       const nextItems = file.items.filter((item) => item.jobKey !== jobKey)
@@ -338,6 +493,52 @@ export class JobPromptStore {
         archivedJobs: file.archivedJobs
       })
       return record
+    })
+  }
+
+  async rollback(jobKey: string, targetVersion: number): Promise<JobPromptRecord> {
+    const cleanKey = sanitizeExplicitJobKey(jobKey)
+    return this.runSerialized(async () => {
+      const file = await this.readFile()
+      const existingItem = file.items.find((item) => item.jobKey === cleanKey)
+      if (!existingItem) {
+        throw new Error(`JOB_PROMPT_NOT_FOUND: ${cleanKey}`)
+      }
+      const targetRev = (existingItem.revisions ?? []).find((r) => r.version === targetVersion)
+      if (!targetRev) {
+        throw new Error(`JOB_PROMPT_REVISION_NOT_FOUND: v${targetVersion}`)
+      }
+      const nowIso = new Date().toISOString()
+      const nextVersion = Math.max(1, existingItem.version ?? 1) + 1
+      const rollbackSnap: JobPromptRevision = {
+        version: nextVersion,
+        prompt: targetRev.prompt,
+        ...(targetRev.platformKeywords ? { platformKeywords: targetRev.platformKeywords } : {}),
+        summary: `回滚至 v${targetVersion}`,
+        feedbackCount: 0,
+        createdAt: nowIso
+      }
+      const nextRevisions = [rollbackSnap, ...(existingItem.revisions ?? [])].slice(
+        0,
+        MAX_REVISIONS_PER_JOB
+      )
+      const updated: JobPromptRecord = {
+        ...existingItem,
+        prompt: targetRev.prompt,
+        platformKeywords: targetRev.platformKeywords,
+        version: nextVersion,
+        revisions: nextRevisions,
+        updatedAt: nowIso
+      }
+      const nextItems = file.items.filter((item) => item.jobKey !== cleanKey)
+      nextItems.unshift(updated)
+      await this.writeFile({
+        version: 1,
+        updatedAt: nowIso,
+        items: nextItems,
+        archivedJobs: file.archivedJobs
+      })
+      return updated
     })
   }
 
@@ -524,7 +725,7 @@ export class JobPromptStore {
       if (candidate.prompt.trim().length === 0) {
         return { hasPrompt: false, matched: null }
       }
-      return { hasPrompt: true, matched: candidate }
+      return { hasPrompt: true, matched: assembleJobPromptForPlatform(candidate, platform) }
     }
 
     // Priority 1: jobId exact match (platform-specific first, then 'all')
@@ -662,7 +863,9 @@ export class JobPromptStore {
         source: 'saved',
         updatedAt: item.updatedAt,
         jobStatus: item.jobStatus ?? 'unknown',
-        lastSeenOnlineAt: item.lastSeenOnlineAt ?? null
+        lastSeenOnlineAt: item.lastSeenOnlineAt ?? null,
+        ...(item.calibrationStatus ? { calibrationStatus: item.calibrationStatus } : {}),
+        ...(item.version ? { version: item.version } : {})
       }
       result.push(opt)
       registerKeys(opt)
