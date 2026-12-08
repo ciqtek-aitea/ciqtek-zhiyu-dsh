@@ -145,10 +145,12 @@ export function CandidateCalibrationBar({
 }: CandidateCalibrationBarProps) {
   const [note, setNote] = useState(c.calibrationNote ?? c.draftReason ?? '')
   const [savedPulse, setSavedPulse] = useState(false)
+  const [chipsOpen, setChipsOpen] = useState(false)
 
   useEffect(() => {
     setNote(c.calibrationNote ?? c.draftReason ?? '')
     setSavedPulse(false)
+    setChipsOpen(false)
   }, [c.uid, c.calibrationNote, c.draftReason])
 
   if (readOnly) return null
@@ -205,12 +207,26 @@ export function CandidateCalibrationBar({
 
   return (
     <div
-      className="border-t border-border-subtle bg-bg-subtle/50 px-3 py-2"
+      className="shrink-0 border-t border-border-subtle bg-bg-surface px-4 py-1.5"
       data-testid="candidate-calibration-bar"
     >
-      <div className="flex flex-wrap items-center gap-2">
-        <span className="text-[11px] font-semibold text-text-muted">校准 AI 判定：</span>
-        <div className="inline-flex items-center gap-1" role="group" aria-label="AI 判定校准">
+      {chipsOpen && (
+        <div className="mb-1.5 flex flex-wrap items-center gap-1">
+          {QUICK_CALIBRATION_REASONS.map((reason) => (
+            <button
+              key={reason}
+              type="button"
+              onClick={() => handleQuickReason(reason)}
+              className="rounded-full border border-border-subtle bg-bg-canvas px-2 py-0.5 text-[10.5px] text-text-muted transition-colors hover:border-accent-ai-border hover:text-text-primary"
+            >
+              + {reason}
+            </button>
+          ))}
+        </div>
+      )}
+
+      <div className="flex items-center gap-2">
+        <div className="inline-flex shrink-0 items-center gap-1" role="group" aria-label="AI 判定校准">
           <button
             type="button"
             data-testid="verdict-aligned-btn"
@@ -235,7 +251,7 @@ export function CandidateCalibrationBar({
             }`}
           >
             <ThumbsDown className="h-3 w-3" />
-            <span>AI 误报（不要）</span>
+            <span>误报</span>
           </button>
           <button
             type="button"
@@ -248,11 +264,11 @@ export function CandidateCalibrationBar({
             }`}
           >
             <UserCheck className="h-3 w-3" />
-            <span>AI 漏报（应推）</span>
+            <span>漏报</span>
           </button>
         </div>
 
-        <div className="flex min-w-[200px] flex-1 items-center gap-1.5">
+        <div className="flex min-w-0 flex-1 items-center gap-1.5">
           <input
             type="text"
             value={note}
@@ -267,10 +283,22 @@ export function CandidateCalibrationBar({
                 handleSaveNote()
               }
             }}
-            placeholder="一句话纠偏理由（将自动反哺进主 JD 画像）…"
+            placeholder="补充一句话纠偏理由（可选，回车保存，用于反哺主画像）…"
             aria-label="一句话纠偏理由"
             className="min-w-0 flex-1 rounded-md border border-border-default bg-bg-canvas px-2.5 py-1 text-[11.5px] text-text-primary focus:border-accent-ai focus:outline-none"
           />
+          <button
+            type="button"
+            onClick={() => setChipsOpen((v) => !v)}
+            className={`shrink-0 rounded-md border px-2 py-1 text-[11px] transition-colors ${
+              chipsOpen
+                ? 'border-accent-ai-border bg-accent-ai-soft text-accent-ai'
+                : 'border-border-subtle bg-transparent text-text-muted hover:text-text-primary'
+            }`}
+            title="展开或收起常用纠偏快捷理由"
+          >
+            常用理由
+          </button>
           {savedPulse && (
             <span className="inline-flex shrink-0 items-center gap-0.5 text-[11px] text-emerald-400">
               <Check className="h-3 w-3" />
@@ -278,20 +306,6 @@ export function CandidateCalibrationBar({
             </span>
           )}
         </div>
-      </div>
-
-      {/* Quick 1-click correction reason pills */}
-      <div className="mt-1.5 flex flex-wrap items-center gap-1">
-        {QUICK_CALIBRATION_REASONS.map((reason) => (
-          <button
-            key={reason}
-            type="button"
-            onClick={() => handleQuickReason(reason)}
-            className="rounded-full border border-border-subtle bg-bg-canvas px-2 py-0.5 text-[10.5px] text-text-muted transition-colors hover:border-accent-ai-border hover:text-text-primary"
-          >
-            + {reason}
-          </button>
-        ))}
       </div>
     </div>
   )

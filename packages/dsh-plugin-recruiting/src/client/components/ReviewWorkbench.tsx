@@ -1797,88 +1797,79 @@ export function ReviewWorkbench({
               ) : (
                 <>
                   {/* 1. Candidate Identity & Primary Action Bar (~52px) */}
+                  {/* 1. Unified Compact Candidate & AI Header (Single ~42px Row) */}
                   <div className="er-stage-header">
                     <div className="er-stage-identity">
-                      <div className="er-stage-name-row">
-                        <span className="er-stage-name">{activeCandidate.name}</span>
-                        <span className="er-stage-job-chip">
-                          <span>{platformShortLabel(activePlatform)}</span>
-                          {activeCandidate.jobTitle && (
-                            <>
-                              <span className="opacity-40">·</span>
-                              <span>{activeCandidate.jobTitle}</span>
-                            </>
+                      <span className="er-stage-name">{activeCandidate.name}</span>
+                      {(activeCandidate.batchNumber ?? activeBatch?.batchNumber) && (
+                        <span
+                          className={`er-stage-batch-chip tabular-nums ${isRunningBatch(activeBatch) ? 'is-running' : ''}`}
+                          data-testid="stage-batch-provenance"
+                          title={
+                            isRunningBatch(activeBatch)
+                              ? `第 ${activeCandidate.batchNumber ?? activeBatch?.batchNumber} 批正在运行（${activeBatch?.activityLabel || '正在抓取简历'}）`
+                              : `第 ${activeCandidate.batchNumber ?? activeBatch?.batchNumber} 批 · ${platformShortLabel(activePlatform)}${activeCandidate.jobTitle ? ` · ${activeCandidate.jobTitle}` : ''}${(activeCandidate.occurrenceCount ?? 1) > 1 ? ` · 共出现在 ${activeCandidate.occurrenceCount} 个批次` : ''}`
+                          }
+                        >
+                          {isRunningBatch(activeBatch) && (
+                            <Loader2 className="er-batch-spinner h-2.5 w-2.5 animate-spin" />
                           )}
+                          <span>#{activeCandidate.batchNumber ?? activeBatch?.batchNumber}</span>
                         </span>
-                        {(activeCandidate.batchNumber ?? activeBatch?.batchNumber) && (
-                          <span
-                            className={`er-stage-batch-chip tabular-nums ${isRunningBatch(activeBatch) ? 'is-running' : ''}`}
-                            data-testid="stage-batch-provenance"
-                            title={
-                              isRunningBatch(activeBatch)
-                                ? `第 ${activeCandidate.batchNumber ?? activeBatch?.batchNumber} 批正在运行（${activeBatch?.activityLabel || '正在抓取简历'}）`
-                                : (activeCandidate.occurrenceCount ?? 1) > 1
-                                  ? `第 ${activeCandidate.batchNumber ?? activeBatch?.batchNumber} 批抓取快照（该候选人共出现在 ${activeCandidate.occurrenceCount} 个批次中，原件与推送状态跨批共享）`
-                                  : `第 ${activeCandidate.batchNumber ?? activeBatch?.batchNumber} 批抓取快照`
-                            }
-                          >
-                            {isRunningBatch(activeBatch) && (
-                              <Loader2 className="er-batch-spinner h-3 w-3 animate-spin" />
-                            )}
-                            <span>
-                              第 {activeCandidate.batchNumber ?? activeBatch?.batchNumber} 批
-                              {isRunningBatch(activeBatch)
-                                ? ` · ${activeBatch?.activityLabel || '正在抓取简历'}`
-                                : (() => {
-                                    const timeTxt = formatBatchRelativeTime(
-                                      activeCandidate.capturedAt ??
-                                        activeBatch?.updatedAt ??
-                                        activeBatch?.createdAt
-                                    )
-                                    return timeTxt ? ` · ${timeTxt} 抓取` : ''
-                                  })()}
-                            </span>
-                            {(activeCandidate.occurrenceCount ?? 1) > 1 && (
-                              <span className="er-stage-batch-repeat">
-                                · 共出现在 {activeCandidate.occurrenceCount} 个批次
-                              </span>
-                            )}
-                          </span>
+                      )}
+                      <span
+                        className={`er-ai-score-badge ${
+                          isUnratedCandidate(activeCandidate)
+                            ? 'is-unrated'
+                            : `is-${activeCandidate.decision}`
+                        }`}
+                      >
+                        {isUnratedCandidate(activeCandidate)
+                          ? '未评'
+                          : `AI ${activeCandidate.score} · ${decisionShortLabel(activeCandidate.decision)}`}
+                      </span>
+                      <div
+                        className="er-ai-takeaway"
+                        title={
+                          activeCandidate.gaps[0]
+                            ? `${activeCandidate.summary} · 待核：${activeCandidate.gaps[0]}`
+                            : activeCandidate.summary
+                        }
+                      >
+                        <strong>{activeCandidate.summary}</strong>
+                        {activeCandidate.gaps[0] && (
+                          <span className="er-ai-gap-inline">· 待核：{activeCandidate.gaps[0]}</span>
                         )}
-                        {(onOpenJobPrompts || onOpenJobPromptForJob) && (
-                          <button
-                            type="button"
-                            onClick={() =>
-                              openJobPromptsForTarget(
-                                activeCandidate.jobTitle ?? null,
-                                activePlatform
-                              )
-                            }
-                            title={`编辑「${activeCandidate.jobTitle || '当前岗位'}」的 AI 筛选提示词 (快捷键 P)`}
-                            className="er-stage-prompt-link"
-                          >
-                            <Sparkles className="h-3 w-3" />
-                            <span>编辑岗位提示词</span>
-                          </button>
-                        )}
-                      </div>
-
-                      <div className="er-stage-bio">
-                        {buildIdentityBioLine(activeCandidate, activeOriginalResume)}
                       </div>
                     </div>
 
-                    {/* Primary Action: Exit-code-4 Lock / Succeeded / Verified Push / Soft Locked Strategy 2 */}
+                    {/* Right Actions: Evidence Drawer Toggle + Primary Push Gate */}
                     <div className="er-stage-actions">
+                      <button
+                        type="button"
+                        data-testid="toggle-ai-evidence-btn"
+                        aria-expanded={aiExpanded}
+                        onClick={() => setAiExpanded((v) => !v)}
+                        className={`er-btn er-btn-sm ${aiExpanded ? 'er-btn-ai-soft' : 'er-btn-ghost'}`}
+                        title="展开或收起 AI 原文依据溯源、风险缺项与人工改判 (快捷键 E)"
+                      >
+                        <span>{aiExpanded ? '收起依据' : `依据 (${activeCandidate.evidence.length})`}</span>
+                        {aiExpanded ? (
+                          <ChevronUp className="h-3 w-3" />
+                        ) : (
+                          <ChevronDown className="h-3 w-3" />
+                        )}
+                      </button>
+
                       {activePrimaryAction === 'unknown_reconcile' ? (
                         <button
                           type="button"
                           data-testid="stage-reconcile-btn"
                           onClick={() => onOpenUnknownReconcile(activeCandidate)}
                           title={`推送结果未知（退出码 4 · ${activeCandidate.pushState.requestId ?? '已锁定'}），禁止重发，仅允许只读对账`}
-                          className="er-btn er-btn-danger-lock"
+                          className="er-btn er-btn-sm er-btn-danger-lock"
                         >
-                          <ShieldAlert className="h-3.5 w-3.5" />
+                          <ShieldAlert className="h-3 w-3" />
                           <span>状态未知 · 只读对账</span>
                         </button>
                       ) : activePrimaryAction === 'view_zhiyu_batch' ? (
@@ -1887,26 +1878,21 @@ export function ReviewWorkbench({
                             type="button"
                             data-testid="stage-zhiyu-batch-btn"
                             onClick={() => onOpenZhiyuBatch(activeCandidate.pushState.batchId!)}
-                            className="er-btn er-btn-success-ghost"
+                            className="er-btn er-btn-sm er-btn-success-ghost"
                           >
-                            <Check className="h-3.5 w-3.5" />
-                            <span>
-                              知遇查看 #
-                              {activeCandidate.pushState.batchId.length <= 12
-                                ? activeCandidate.pushState.batchId
-                                : activeCandidate.pushState.batchId.slice(-8)}
-                            </span>
+                            <Check className="h-3 w-3" />
+                            <span>已推知遇</span>
                             <ExternalLink className="h-3 w-3" />
                           </button>
                         ) : (
-                          <span className="er-btn er-btn-success-ghost">
-                            <Check className="h-3.5 w-3.5" />
+                          <span className="er-btn er-btn-sm er-btn-success-ghost">
+                            <Check className="h-3 w-3" />
                             <span>已推知遇</span>
                           </span>
                         )
                       ) : activePrimaryAction === 'pushing' ? (
-                        <button type="button" disabled className="er-btn er-btn-ai-soft">
-                          <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                        <button type="button" disabled className="er-btn er-btn-sm er-btn-ai-soft">
+                          <Loader2 className="h-3 w-3 animate-spin" />
                           <span>推送中…</span>
                         </button>
                       ) : activePrimaryAction === 'push_ready' ? (
@@ -1914,10 +1900,10 @@ export function ReviewWorkbench({
                           type="button"
                           data-testid="stage-push-btn"
                           onClick={() => onOpenPushPreview([activeCandidate.uid])}
-                          className="er-btn er-btn-primary"
+                          className="er-btn er-btn-sm er-btn-primary"
                         >
                           <Send className="h-3 w-3" />
-                          <span>推送知遇</span>
+                          <span>推知遇</span>
                         </button>
                       ) : (
                         <div className="er-policy-gate-wrap">
@@ -1925,10 +1911,10 @@ export function ReviewWorkbench({
                             type="button"
                             data-testid="stage-push-locked-btn"
                             aria-disabled="true"
-                            className="er-btn er-btn-disabled-locked"
+                            className="er-btn er-btn-sm er-btn-disabled-locked"
                           >
                             <Lock className="h-3 w-3" />
-                            <span>推送知遇</span>
+                            <span>推知遇</span>
                           </button>
                           <div className="er-policy-tooltip" role="tooltip">
                             <strong>
@@ -1945,35 +1931,35 @@ export function ReviewWorkbench({
                     </div>
                   </div>
 
-                  {/* 2. Collapsible 44px AI Companion Bar */}
-                  <AiCompanionStrip
-                    candidate={activeCandidate}
-                    platform={activePlatform}
-                    readOnlyMode={activeReadOnly}
-                    expanded={aiExpanded}
-                    traceExpanded={traceExpanded}
-                    highlightedCitation={highlightedCitation}
-                    talentDetail={activeTalentDetail}
-                    hasVerifiedAttachment={activeHasVerifiedAttachment}
-                    attachmentFilename={activeAttachmentFilename}
-                    onToggleExpanded={() => setAiExpanded((v) => !v)}
-                    onToggleTrace={() => setTraceExpanded((v) => !v)}
-                    onUpdateCandidate={(patch) =>
-                      onUpdateCandidate(
-                        activeCandidate.uid,
-                        patch,
-                        activeBatch?.batchId ?? activeCandidate.batchId ?? null
-                      )
-                    }
-                    onClickCitation={(citeIndex) =>
-                      handleClickCitation(activeCandidate.uid, citeIndex)
-                    }
-                    onOpenJobPrompts={() =>
-                      openJobPromptsForTarget(activeCandidate.jobTitle ?? null, activePlatform)
-                    }
-                  />
+                  {/* 2. On-Demand Expandable AI Evidence & Override Drawer (0px when collapsed) */}
+                  {aiExpanded && (
+                    <AiCompanionStrip
+                      candidate={activeCandidate}
+                      platform={activePlatform}
+                      readOnlyMode={activeReadOnly}
+                      traceExpanded={traceExpanded}
+                      highlightedCitation={highlightedCitation}
+                      talentDetail={activeTalentDetail}
+                      hasVerifiedAttachment={activeHasVerifiedAttachment}
+                      attachmentFilename={activeAttachmentFilename}
+                      onToggleTrace={() => setTraceExpanded((v) => !v)}
+                      onUpdateCandidate={(patch) =>
+                        onUpdateCandidate(
+                          activeCandidate.uid,
+                          patch,
+                          activeBatch?.batchId ?? activeCandidate.batchId ?? null
+                        )
+                      }
+                      onClickCitation={(citeIndex) =>
+                        handleClickCitation(activeCandidate.uid, citeIndex)
+                      }
+                      onOpenJobPrompts={() =>
+                        openJobPromptsForTarget(activeCandidate.jobTitle ?? null, activePlatform)
+                      }
+                    />
+                  )}
 
-                  {/* 3. Document Control Bar (~40px) */}
+                  {/* 3. Slim Resume Utility Strip (~32px) */}
                   <div className="er-doc-bar">
                     <div className="er-doc-bar-left">
                       <div className="er-doc-seg" role="tablist" aria-label="简历文档视角切换">
@@ -1989,10 +1975,10 @@ export function ReviewWorkbench({
                             <FileText className="h-3 w-3" />
                             <span>
                               {activeAttachmentKind === 'word'
-                                ? '原始附件 Word'
+                                ? '原件 Word'
                                 : activeAttachmentKind === 'pdf'
-                                  ? '原始附件 PDF'
-                                  : '原始附件'}
+                                  ? '原件 PDF'
+                                  : '原件'}
                             </span>
                           </button>
                         )}
@@ -2018,7 +2004,7 @@ export function ReviewWorkbench({
                         </button>
                       </div>
 
-                      {activeHasVerifiedAttachment ? (
+                      {activeHasVerifiedAttachment && (
                         <span
                           className="er-doc-caption"
                           title={
@@ -2029,10 +2015,6 @@ export function ReviewWorkbench({
                         >
                           {activeAttachmentFilename}
                           {activeAttachmentSize ? ` · ${activeAttachmentSize}` : ''}
-                        </span>
-                      ) : (
-                        <span className="er-doc-caption">
-                          当前为平台在线简历 · 获取本人附件后将自动优先展示 PDF
                         </span>
                       )}
                     </div>
@@ -2088,7 +2070,7 @@ export function ReviewWorkbench({
                             className="er-btn er-btn-sm er-btn-ghost"
                           >
                             <Maximize2 className="h-3 w-3" />
-                            <span>新窗口打开</span>
+                            <span>新窗口</span>
                           </button>
                           {attachmentDownloadUrl ? (
                             <a
@@ -2114,14 +2096,6 @@ export function ReviewWorkbench({
                         </>
                       ) : (
                         <>
-                          {activeOriginalResume && (
-                            <span
-                              className="er-archival-pill"
-                              title={`100% 原始留痕 · SHA-256: ${activeOriginalResume.responseSha256}`}
-                            >
-                              100% 原始留痕 · {activeOriginalResume.charCount.toLocaleString()} 字
-                            </span>
-                          )}
                           {themeMode !== 'light' && (
                             <button
                               type="button"
@@ -2138,15 +2112,9 @@ export function ReviewWorkbench({
                           )}
                           <button
                             type="button"
-                            onClick={() => setFitWidth((v) => !v)}
-                            className={`er-btn er-btn-sm ${fitWidth ? 'er-btn-ai-soft' : 'er-btn-ghost'}`}
-                          >
-                            适应页宽
-                          </button>
-                          <button
-                            type="button"
                             onClick={() => void handleCopyFullText()}
-                            className="er-btn er-btn-sm er-btn-outline"
+                            className="er-btn er-btn-sm er-btn-ghost"
+                            title="复制完整简历纯文本"
                           >
                             {copiedFullText ? (
                               <>
@@ -2156,7 +2124,7 @@ export function ReviewWorkbench({
                             ) : (
                               <>
                                 <Copy className="h-3 w-3" />
-                                <span>复制全文</span>
+                                <span>复制</span>
                               </>
                             )}
                           </button>
@@ -2217,6 +2185,19 @@ export function ReviewWorkbench({
                       />
                     )}
                   </div>
+
+                  {/* 5. Slim Sticky Bottom Calibration Footer (HR decides AFTER reading resume) */}
+                  <CandidateCalibrationBar
+                    candidate={activeCandidate}
+                    readOnly={activeReadOnly}
+                    onCalibrate={(patch) =>
+                      onUpdateCandidate(
+                        activeCandidate.uid,
+                        patch,
+                        activeBatch?.batchId ?? activeCandidate.batchId ?? null
+                      )
+                    }
+                  />
                 </>
               )}
             </main>
@@ -2292,26 +2273,6 @@ export function ReviewWorkbench({
   )
 }
 
-function buildIdentityBioLine(
-  c: ReviewCandidate,
-  originalResume: ArchivedOriginalResume | null
-): string {
-  const b = originalResume?.structured.baseInfo
-  const parts = [
-    b?.sex,
-    b?.age ? `${b.age}岁` : null,
-    b?.workYears || c.experienceYears,
-    c.education,
-    b?.company || c.company,
-    b?.title || c.currentTitle,
-    b?.city || c.city,
-    b?.salary || c.salary,
-    b?.workStatus
-  ].filter(Boolean)
-  if (parts.length > 0) return parts.join(' · ')
-  return c.uid
-}
-
 /* ============================================================================
    Subcomponent 1: Live RAG Citation Text Highlighter
    ============================================================================ */
@@ -2348,19 +2309,17 @@ function CitedText({
 }
 
 /* ============================================================================
-   Subcomponent 2: Collapsible 44px AI Companion Bar
+   Subcomponent 2: On-Demand Expandable AI Evidence & Override Drawer
    ============================================================================ */
 interface AiCompanionStripProps {
   candidate: ReviewCandidate
   platform: PlatformId
   readOnlyMode: boolean
-  expanded: boolean
   traceExpanded: boolean
   highlightedCitation: { uid: string; index: number } | null
   talentDetail: TalentPoolCandidateDetail | null
   hasVerifiedAttachment: boolean
   attachmentFilename: string
-  onToggleExpanded: () => void
   onToggleTrace: () => void
   onUpdateCandidate: (patch: {
     decision?: CandidateDecision
@@ -2377,13 +2336,11 @@ function AiCompanionStrip({
   candidate: c,
   platform,
   readOnlyMode,
-  expanded,
   traceExpanded,
   highlightedCitation,
   talentDetail,
   hasVerifiedAttachment,
   attachmentFilename,
-  onToggleExpanded,
   onToggleTrace,
   onUpdateCandidate,
   onClickCitation,
@@ -2391,83 +2348,10 @@ function AiCompanionStrip({
 }: AiCompanionStripProps) {
   const evaluationHistory = talentDetail?.profile.evaluations ?? []
   const originalResume = talentDetail?.originalResume ?? null
-  const unrated = isUnratedCandidate(c)
 
   return (
-    <section className="er-ai-strip" aria-label="AI 初筛伴随摘要">
-      {/* Compact 44px Collapsed Header Bar */}
-      <div className="er-ai-strip-bar">
-        <div className="er-ai-strip-left">
-          <span className={`er-ai-score-badge ${unrated ? 'is-unrated' : `is-${c.decision}`}`}>
-            {unrated ? '未评' : `AI ${c.score} · ${decisionShortLabel(c.decision)}`}
-          </span>
-          <div className="er-ai-takeaway" title={c.summary}>
-            <strong>{c.summary}</strong>
-            {c.gaps[0] && <span className="er-ai-gap-inline">· 待核：{c.gaps[0]}</span>}
-          </div>
-        </div>
-
-        <div className="er-ai-strip-right">
-          {/* Inline 3-State HR Decision Switcher (active when not read-only) */}
-          {!readOnlyMode && (
-            <div className="er-override-seg" role="group" aria-label="人工改判">
-              {(
-                [
-                  ['recommend', '推荐'],
-                  ['review', '待核'],
-                  ['reject', '排除']
-                ] as const
-              ).map(([dec, label]) => (
-                <button
-                  key={dec}
-                  type="button"
-                  onClick={() => onUpdateCandidate({ decision: dec })}
-                  className={`er-override-btn is-${dec} ${c.decision === dec ? 'is-active' : ''}`}
-                >
-                  {label}
-                </button>
-              ))}
-            </div>
-          )}
-
-          <button
-            type="button"
-            data-testid="toggle-ai-evidence-btn"
-            aria-expanded={expanded}
-            onClick={onToggleExpanded}
-            className="er-btn er-btn-sm er-btn-outline"
-            title="展开或收起 AI 原文依据溯源与人工批注 (快捷键 E)"
-          >
-            <span>
-              {expanded ? '收起依据' : `展开依据 (${c.evidence.length})`}
-            </span>
-            <span className="er-kbd">E</span>
-            {expanded ? <ChevronUp className="h-3 w-3" /> : <ChevronDown className="h-3 w-3" />}
-          </button>
-
-          <button
-            type="button"
-            onClick={onOpenJobPrompts}
-            className="er-btn er-btn-sm er-btn-ghost"
-            title="打开 JD 主画像与 Diff 校准面板 (快捷键 P)"
-          >
-            <Sparkles className="h-3 w-3 text-accent-ai" />
-            <span>调画像</span>
-            <span className="er-kbd">P</span>
-          </button>
-        </div>
-      </div>
-
-      {/* Inline Fast Calibration Verdict Bar (Aligned / False Positive / False Negative + 1-line note) */}
-      <CandidateCalibrationBar
-        candidate={c}
-        readOnly={readOnlyMode}
-        onCalibrate={onUpdateCandidate}
-      />
-
-      {/* Expandable Evidence & Gaps Drawer */}
-      {expanded && (
-        <div className="er-ai-drawer" data-testid="ai-evidence-drawer">
+    <section className="er-ai-strip" aria-label="AI 原文依据与改判详情">
+      <div className="er-ai-drawer" data-testid="ai-evidence-drawer">
           <div className="er-ai-drawer-grid">
             {/* Left Column: Verbatim Citations + Trace/History Capsule */}
             <div>
@@ -2571,10 +2455,29 @@ function AiCompanionStrip({
             {/* Right Column: Gaps + Editable Draft Reason + Prompt Tweak Link */}
             <div>
               <div className="er-ai-col-title">
-                <span>风险缺项与推荐理由</span>
-                <span className="font-normal normal-case text-status-success">
-                  {readOnlyMode ? '留痕只读' : '自动持久化'}
-                </span>
+                <span>风险缺项与改判</span>
+                {!readOnlyMode ? (
+                  <div className="er-override-seg" role="group" aria-label="人工改判">
+                    {(
+                      [
+                        ['recommend', '推荐'],
+                        ['review', '待核'],
+                        ['reject', '排除']
+                      ] as const
+                    ).map(([dec, label]) => (
+                      <button
+                        key={dec}
+                        type="button"
+                        onClick={() => onUpdateCandidate({ decision: dec })}
+                        className={`er-override-btn is-${dec} ${c.decision === dec ? 'is-active' : ''}`}
+                      >
+                        {label}
+                      </button>
+                    ))}
+                  </div>
+                ) : (
+                  <span className="font-normal normal-case text-status-success">留痕只读</span>
+                )}
               </div>
 
               <div className="er-gap-list">
@@ -2617,7 +2520,6 @@ function AiCompanionStrip({
             </div>
           </div>
         </div>
-      )}
     </section>
   )
 }

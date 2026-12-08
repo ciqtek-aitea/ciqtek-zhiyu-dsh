@@ -475,7 +475,7 @@ describe('ReviewWorkbench Editorial Reading Desk pure helpers', () => {
     )
     expect(onlineHtml).toContain('er-resume-paper')
     expect(onlineHtml).toContain('stage-push-locked-btn')
-    expect(onlineHtml).toContain('当前为平台在线简历 · 获取本人附件后将自动优先展示 PDF')
+    expect(onlineHtml).toContain('在线简历')
     expect(onlineHtml).toContain('安徽优旦科技')
     expect(onlineHtml).not.toContain('locked-no-att-badge')
 

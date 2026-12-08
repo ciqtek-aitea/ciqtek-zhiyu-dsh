@@ -892,6 +892,400 @@ const PLATFORM_BIN_ENV_VARS: Readonly<Record<PlatformId, string>> = {
   '51job': 'RECRUIT_51JOB_BIN'
 }
 
+const ZHILIAN_SEARCH_TOP_LEVEL_KEYS = new Set([
+  'jobNumber',
+  'keyword',
+  'pageNo',
+  'pageSize',
+  'filters'
+])
+
+const ZHILIAN_RECOMMEND_TOP_LEVEL_KEYS = new Set([
+  'jobNumber',
+  'pageNo',
+  'pageSize',
+  'filters',
+  'filterType',
+  'recommendType'
+])
+
+const ZHILIAN_SEARCH_SCOPE_STRIP_KEYS = new Set([
+  'jobNumber',
+  'jobNumbers',
+  'pageNo',
+  'pageSize',
+  'extraSearchFields',
+  'saveCondition',
+  'keyword',
+  'query',
+  'keywords'
+])
+
+const ZHILIAN_RECOMMEND_SCOPE_STRIP_KEYS = new Set([
+  'jobNumber',
+  'jobNumbers',
+  'pageNo',
+  'pageSize',
+  'saveCondition'
+])
+
+const ZHILIAN_EDU_PRESET_LABELS = new Set([
+  '不限',
+  '大专及以上',
+  '本科及以上',
+  '硕士及以上',
+  '博士'
+])
+
+const ZHILIAN_EDU_SINGLE_CODE: Readonly<Record<string, string>> = {
+  博士: '1',
+  博士研究生: '1',
+  硕士: '3',
+  硕士研究生: '3',
+  研究生: '3',
+  mba: '10',
+  emba: '10',
+  'mba/emba': '10',
+  本科: '4',
+  大专: '5',
+  专科: '5',
+  中专: '7',
+  高中: '9'
+}
+
+const ZHILIAN_EDU_PRESET_CODES: Readonly<Record<string, string[]>> = {
+  不限: [],
+  大专及以上: ['5', '4', '3', '10', '1'],
+  本科及以上: ['4', '3', '10', '1'],
+  硕士及以上: ['3', '10', '1'],
+  博士: ['1']
+}
+
+const ZHILIAN_SCHOOL_CODE_TO_LABEL: Readonly<Record<string, string>> = {
+  '1': '985',
+  '2': '211',
+  '12': '双一流',
+  '18': '海外院校',
+  school985: '985',
+  school211: '211',
+  double_first_class: '双一流',
+  overseas: '海外院校',
+  '985': '985',
+  '211': '211',
+  双一流: '双一流',
+  统招: '统招',
+  全日制: '统招',
+  全日制统招: '统招',
+  统招全日制: '统招',
+  海外: '海外院校',
+  海外院校: '海外院校',
+  海外留学: '海外院校',
+  留学生: '海外院校'
+}
+
+const ZHILIAN_SCHOOL_LABEL_TO_CODE: Readonly<Record<string, number>> = {
+  '1': 1,
+  '985': 1,
+  school985: 1,
+  '2': 2,
+  '211': 2,
+  school211: 2,
+  '12': 12,
+  双一流: 12,
+  double_first_class: 12,
+  '18': 18,
+  海外: 18,
+  海外院校: 18,
+  overseas: 18,
+  '-1': -1,
+  不限: -1
+}
+
+const ZHILIAN_SCHOOL_NATURE_MAP: Readonly<Record<string, string>> = {
+  '985': 'SCHOOL985',
+  '1': 'SCHOOL985',
+  school985: 'SCHOOL985',
+  '211': 'SCHOOL211',
+  '2': 'SCHOOL211',
+  school211: 'SCHOOL211',
+  双一流: 'DOUBLE_FIRST_CLASS',
+  '12': 'DOUBLE_FIRST_CLASS',
+  double_first_class: 'DOUBLE_FIRST_CLASS',
+  海外: 'OVERSEAS',
+  海外院校: 'OVERSEAS',
+  '18': 'OVERSEAS',
+  overseas: 'OVERSEAS'
+}
+
+function splitToStringTokens(value: unknown): string[] {
+  if (value === undefined || value === null) return []
+  if (Array.isArray(value)) {
+    return value.flatMap((v) => splitToStringTokens(v))
+  }
+  const s = String(value).trim()
+  if (!s) return []
+  if (/[,，、/;|]/.test(s)) {
+    return s
+      .split(/[,，、/;|]+/)
+      .map((part) => part.trim())
+      .filter(Boolean)
+  }
+  return [s]
+}
+
+function normalizeZhilianEducationPreset(raw: string): string | null {
+  const s = raw.trim()
+  if (!s) return null
+  if (ZHILIAN_EDU_PRESET_LABELS.has(s)) return s
+  if (/^(?:本科|本科学历)(?:以上|\+|及以上)$/.test(s)) return '本科及以上'
+  if (/^(?:硕士|研究生|硕博|硕士学历)(?:以上|\+|及以上)?$/.test(s) && /以上|\+|硕博/.test(s)) {
+    return '硕士及以上'
+  }
+  if (/^(?:大专|专科)(?:以上|\+|及以上)$/.test(s)) return '大专及以上'
+  if (/^博士(?:以上|\+|及以上|研究生)?$/.test(s)) return '博士'
+  return null
+}
+
+function mapZhilianEducationToCodes(value: unknown): string[] {
+  const tokens = splitToStringTokens(value)
+  const codes: string[] = []
+  for (const token of tokens) {
+    if (/^\d+$/.test(token)) {
+      codes.push(token)
+      continue
+    }
+    const preset = normalizeZhilianEducationPreset(token)
+    if (preset) {
+      codes.push(...(ZHILIAN_EDU_PRESET_CODES[preset] ?? []))
+      continue
+    }
+    const single = ZHILIAN_EDU_SINGLE_CODE[token.toLowerCase()]
+    if (single) {
+      codes.push(single)
+    }
+  }
+  return [...new Set(codes)]
+}
+
+/**
+ * Normalizes `recruit_channel_search` / `recruit_channel_recommend` payloads for
+ * `recruit-zhilian`, whose `scripts/api.mjs` strictly enforces top-level parameter
+ * keys (`jobNumber`, `keyword`, `pageNo`, `pageSize`, `filters`) and rejects any
+ * flat filter keys (e.g. `education`, `educations`, `schoolTypes`, `schoolType`)
+ * with `UNKNOWN_INPUT_FIELD`.
+ */
+export function normalizeZhilianChannelInput(
+  mode: 'search' | 'recommend',
+  rawInput: Record<string, unknown> | undefined,
+  defaults: { jobNumber: string; pageNo: number; pageSize: number; keyword?: string }
+): Record<string, unknown> {
+  const allowedTopLevel =
+    mode === 'search' ? ZHILIAN_SEARCH_TOP_LEVEL_KEYS : ZHILIAN_RECOMMEND_TOP_LEVEL_KEYS
+  const stripFromFilters =
+    mode === 'search' ? ZHILIAN_SEARCH_SCOPE_STRIP_KEYS : ZHILIAN_RECOMMEND_SCOPE_STRIP_KEYS
+
+  const inputObj = rawInput && typeof rawInput === 'object' && !Array.isArray(rawInput) ? rawInput : {}
+  const top: Record<string, unknown> = {
+    pageNo: defaults.pageNo,
+    pageSize: defaults.pageSize
+  }
+  const mergedFilters: Record<string, unknown> = {}
+
+  // 1. Seed from explicit nested `filters` first
+  if (inputObj.filters && typeof inputObj.filters === 'object' && !Array.isArray(inputObj.filters)) {
+    Object.assign(mergedFilters, inputObj.filters as Record<string, unknown>)
+  }
+
+  // 2. Partition top-level keys vs stray flat filter keys (prevents UNKNOWN_INPUT_FIELD)
+  for (const [key, val] of Object.entries(inputObj)) {
+    if (val === undefined) continue
+    if (key === 'filters') continue
+    if (allowedTopLevel.has(key)) {
+      top[key] = val
+    } else if (mode === 'search' && (key === 'query' || key === 'keywords')) {
+      if (typeof top.keyword !== 'string' || !top.keyword.trim()) {
+        top.keyword = String(val)
+      }
+    } else {
+      mergedFilters[key] = val
+    }
+  }
+
+  // 3. Enforce canonical top-level identifiers
+  if (defaults.jobNumber) {
+    top.jobNumber = defaults.jobNumber
+  }
+  if (mode === 'search') {
+    if (defaults.keyword) {
+      top.keyword = defaults.keyword
+    } else if (
+      (typeof top.keyword !== 'string' || !top.keyword.trim()) &&
+      typeof mergedFilters.keyword === 'string' &&
+      mergedFilters.keyword.trim()
+    ) {
+      top.keyword = mergedFilters.keyword.trim()
+    } else if (
+      (typeof top.keyword !== 'string' || !top.keyword.trim()) &&
+      typeof mergedFilters.query === 'string' &&
+      mergedFilters.query.trim()
+    ) {
+      top.keyword = mergedFilters.query.trim()
+    }
+  }
+
+  // 4. Strip scope-override keys from filters
+  for (const k of stripFromFilters) {
+    delete mergedFilters[k]
+  }
+
+  // 5. Normalize education aliases -> `education` / `educations`
+  const eduAliasKeys = [
+    'degree',
+    'minEducation',
+    'educationLabel',
+    'educationLabels',
+    'educationCodes',
+    'educationRequirement',
+    '学历',
+    '学历要求'
+  ]
+  for (const alias of eduAliasKeys) {
+    if (mergedFilters[alias] !== undefined) {
+      const rawVal = mergedFilters[alias]
+      delete mergedFilters[alias]
+      if (mergedFilters.educations === undefined && mergedFilters.education === undefined) {
+        if (typeof rawVal === 'string' && normalizeZhilianEducationPreset(rawVal)) {
+          mergedFilters.education = normalizeZhilianEducationPreset(rawVal)
+        } else {
+          const codes = mapZhilianEducationToCodes(rawVal)
+          if (codes.length > 0) {
+            mergedFilters.educations = codes
+          } else if (typeof rawVal === 'string' && rawVal.trim()) {
+            mergedFilters.education = rawVal.trim()
+          }
+        }
+      }
+    }
+  }
+
+  if (mergedFilters.education !== undefined) {
+    const rawEdu = mergedFilters.education
+    if (mode === 'recommend') {
+      const codes = mapZhilianEducationToCodes(rawEdu)
+      delete mergedFilters.education
+      if (codes.length > 0 && mergedFilters.educations === undefined) {
+        mergedFilters.educations = codes
+      }
+    } else if (typeof rawEdu === 'string') {
+      const preset = normalizeZhilianEducationPreset(rawEdu)
+      if (preset) {
+        mergedFilters.education = preset
+      } else {
+        const codes = mapZhilianEducationToCodes(rawEdu)
+        if (codes.length > 0) {
+          delete mergedFilters.education
+          if (mergedFilters.educations === undefined) {
+            mergedFilters.educations = codes
+          }
+        }
+      }
+    } else if (Array.isArray(rawEdu)) {
+      const codes = mapZhilianEducationToCodes(rawEdu)
+      delete mergedFilters.education
+      if (codes.length > 0 && mergedFilters.educations === undefined) {
+        mergedFilters.educations = codes
+      }
+    }
+  }
+
+  if (mergedFilters.educations !== undefined) {
+    const codes = mapZhilianEducationToCodes(mergedFilters.educations)
+    if (codes.length > 0) {
+      mergedFilters.educations = codes
+    }
+  }
+
+  // 6. Normalize school / tier aliases -> `schoolTypes` / `schoolType` / `schoolKeywords` / `schoolNatures`
+  const schoolAliasKeys = [
+    'schools',
+    'schoolLabel',
+    'schoolTags',
+    'schoolRequirement',
+    '院校',
+    '院校要求',
+    ...(mode === 'search' ? ['schoolType'] : [])
+  ]
+  for (const alias of schoolAliasKeys) {
+    if (mergedFilters[alias] !== undefined) {
+      const rawVal = mergedFilters[alias]
+      delete mergedFilters[alias]
+      const tokens = splitToStringTokens(rawVal)
+      const mappedLabels = tokens
+        .map((t) => ZHILIAN_SCHOOL_CODE_TO_LABEL[t.toLowerCase()] ?? t)
+        .filter(Boolean)
+      if (mappedLabels.length > 0 && mergedFilters.schoolTypes === undefined) {
+        mergedFilters.schoolTypes = [...new Set(mappedLabels)]
+      }
+    }
+  }
+
+  if (mergedFilters.school !== undefined) {
+    const rawSchool = mergedFilters.school
+    delete mergedFilters.school
+    const tokens = splitToStringTokens(rawSchool)
+    const tierTags: string[] = []
+    const schoolNames: string[] = []
+    for (const token of tokens) {
+      const mapped = ZHILIAN_SCHOOL_CODE_TO_LABEL[token.toLowerCase()]
+      if (mapped) tierTags.push(mapped)
+      else schoolNames.push(token)
+    }
+    if (tierTags.length > 0 && mergedFilters.schoolTypes === undefined) {
+      mergedFilters.schoolTypes = [...new Set(tierTags)]
+    }
+    if (schoolNames.length > 0 && mode === 'search' && mergedFilters.schoolKeywords === undefined) {
+      mergedFilters.schoolKeywords = schoolNames
+    }
+  }
+
+  if (mergedFilters.schoolTypes !== undefined) {
+    const tokens = splitToStringTokens(mergedFilters.schoolTypes)
+    const mapped = tokens
+      .map((t) => ZHILIAN_SCHOOL_CODE_TO_LABEL[t.toLowerCase()] ?? t)
+      .filter(Boolean)
+    if (mapped.length > 0) {
+      mergedFilters.schoolTypes = [...new Set(mapped)]
+    }
+  }
+
+  if (mergedFilters.schoolNatures !== undefined) {
+    const tokens = splitToStringTokens(mergedFilters.schoolNatures)
+    const mapped = tokens
+      .map((t) => ZHILIAN_SCHOOL_NATURE_MAP[t.toLowerCase()] ?? t)
+      .filter(Boolean)
+    if (mapped.length > 0) {
+      mergedFilters.schoolNatures = [...new Set(mapped)]
+    }
+  }
+
+  if (mode === 'recommend' && mergedFilters.schoolType !== undefined) {
+    const tokens = splitToStringTokens(mergedFilters.schoolType)
+    const codes = tokens
+      .map((t) => ZHILIAN_SCHOOL_LABEL_TO_CODE[t.toLowerCase()])
+      .filter((code): code is number => typeof code === 'number' && Number.isFinite(code))
+    if (codes.length > 0) {
+      mergedFilters.schoolType = [...new Set(codes)]
+    }
+  }
+
+  // 7. Attach `filters` only when non-empty
+  if (Object.keys(mergedFilters).length > 0) {
+    top.filters = mergedFilters
+  }
+
+  return top
+}
+
 export function classifyPlatformSignal(
   platform: PlatformId,
   combinedText: string,
@@ -1348,12 +1742,11 @@ export class NodeCliRunner {
     }
 
     if (platform === 'zhilian') {
-      const zhilianInput: Record<string, unknown> = {
+      const zhilianInput = normalizeZhilianChannelInput('recommend', params.input, {
+        jobNumber: params.jobId,
         pageNo: params.pageNo ?? 0,
-        pageSize: params.limit ?? 20,
-        ...(params.input ?? {}),
-        jobNumber: params.jobId
-      }
+        pageSize: params.limit ?? 20
+      })
       return withTempJsonInputFile('dsh-zl-recommend', zhilianInput, (filePath) =>
         this.runChannelCommand<Record<string, unknown>>(
           'zhilian',
@@ -1440,13 +1833,12 @@ export class NodeCliRunner {
     }
 
     if (platform === 'zhilian') {
-      const zhilianInput: Record<string, unknown> = {
+      const zhilianInput = normalizeZhilianChannelInput('search', params.input, {
+        jobNumber: jobId,
         pageNo: params.pageNo ?? 1,
         pageSize: params.limit ?? 20,
-        ...(params.input ?? {}),
-        jobNumber: jobId,
-        ...(params.keyword ? { keyword: params.keyword } : {})
-      }
+        keyword: params.keyword
+      })
       return withTempJsonInputFile('dsh-zl-search', zhilianInput, (filePath) =>
         this.runChannelCommand<Record<string, unknown>>(
           'zhilian',

@@ -216,16 +216,21 @@
   user-select: none;
 }
 
-.dsh-recruiting-root .er-topbar-left,
+.dsh-recruiting-root .er-topbar-left {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex: 1 1 0%;
+  min-width: 0;
+  overflow: hidden;
+  flex-wrap: nowrap;
+}
 .dsh-recruiting-root .er-topbar-right {
   display: flex;
   align-items: center;
   gap: 6px;
-  min-width: 0;
-  flex-wrap: nowrap;
-}
-.dsh-recruiting-root .er-topbar-right {
   flex-shrink: 0;
+  flex-wrap: nowrap;
 }
 
 .dsh-recruiting-root .er-brand {
@@ -280,13 +285,16 @@
   background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 24 24' fill='none' stroke='%23828998' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m6 9 6 6 6-6'/%3E%3C/svg%3E");
   background-repeat: no-repeat;
   background-position: right 7px center;
-  max-width: 176px;
+  min-width: 72px;
+  flex: 0 1 156px;
+  max-width: 156px;
   text-overflow: ellipsis;
   outline: none;
   transition: border-color 120ms ease, background-color 120ms ease;
 }
 .dsh-recruiting-root .er-select-pill-compact {
-  max-width: 164px;
+  flex: 0 1 136px;
+  max-width: 136px;
 }
 .dsh-recruiting-root .er-select-pill:hover,
 .dsh-recruiting-root .er-select-pill:focus {
@@ -1029,23 +1037,25 @@
   background: var(--bg-shell);
 }
 
-/* Candidate Identity & Primary Action Bar (~52px) */
+/* Unified Compact Candidate & AI Header (~42px) */
 .dsh-recruiting-root .er-stage-header {
-  min-height: 52px;
+  min-height: 42px;
   flex-shrink: 0;
-  padding: 8px 20px;
+  padding: 5px 16px;
   background: var(--bg-surface);
   border-bottom: 1px solid var(--border-subtle);
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 14px;
+  gap: 10px;
 }
 .dsh-recruiting-root .er-stage-identity {
+  flex: 1 1 0%;
   min-width: 0;
   display: flex;
-  flex-direction: column;
-  gap: 2px;
+  align-items: center;
+  gap: 8px;
+  overflow: hidden;
 }
 .dsh-recruiting-root .er-stage-name-row {
   display: flex;
@@ -1054,10 +1064,12 @@
   flex-wrap: wrap;
 }
 .dsh-recruiting-root .er-stage-name {
-  font-size: 16px;
+  font-size: 14.5px;
   font-weight: 650;
   letter-spacing: -0.015em;
   color: var(--text-primary);
+  white-space: nowrap;
+  flex-shrink: 0;
 }
 .dsh-recruiting-root .er-stage-job-chip {
   display: inline-flex;
@@ -1431,41 +1443,41 @@
 }
 
 /* ============================================================================
-   Document Control Bar (~40px)
+   Slim Resume Utility Strip (~32px)
    ============================================================================ */
 .dsh-recruiting-root .er-doc-bar {
-  min-height: 40px;
+  min-height: 32px;
   flex-shrink: 0;
-  padding: 4px 20px;
+  padding: 3px 16px;
   background: var(--bg-shell);
   border-bottom: 1px solid var(--border-subtle);
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 10px;
-  flex-wrap: wrap;
+  gap: 8px;
 }
 .dsh-recruiting-root .er-doc-bar-left,
 .dsh-recruiting-root .er-doc-bar-right {
   display: flex;
   align-items: center;
-  gap: 8px;
+  gap: 6px;
   min-width: 0;
-  flex-wrap: wrap;
 }
 .dsh-recruiting-root .er-doc-seg {
   display: inline-flex;
   align-items: center;
   background: var(--bg-inset);
   border: 1px solid var(--border-subtle);
-  border-radius: 7px;
+  border-radius: 6px;
   padding: 2px;
 }
 .dsh-recruiting-root .er-doc-seg-btn {
-  height: 24px;
-  padding: 0 10px;
-  border-radius: 5px;
-  font-size: 11.5px;
+  height: 22px;
+  padding: 0 9px;
+  border: none;
+  background: transparent;
+  border-radius: 4px;
+  font-size: 11px;
   font-weight: 500;
   color: var(--text-secondary);
   display: inline-flex;

@@ -473,8 +473,9 @@ describe('Calibration Studio (C01-C06)', () => {
       })
     )
     expect(barHtml).toContain('认同 AI')
-    expect(barHtml).toContain('AI 误报（不要）')
-    expect(barHtml).toContain('AI 漏报（应推）')
+    expect(barHtml).toContain('误报')
+    expect(barHtml).toContain('漏报')
+    expect(barHtml).toContain('常用理由')
 
     const drawerHtml = renderToStaticMarkup(
       createElement(CalibrationDiffDrawer, {

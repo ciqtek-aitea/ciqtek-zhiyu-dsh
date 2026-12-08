@@ -3910,7 +3910,8 @@ export function buildRecruitingDshToolSpecs(
         },
         input: {
           type: 'json',
-          description: '可选：平台搜索条件 JSON 对象。'
+          description:
+            '可选：平台搜索条件 JSON 对象。智联筛选项（如 education/educations/schoolTypes/schoolNatures/isUnified/expectedCityIds/workYears）可放 filters 内或平铺传入，宿主机均会自动规范化归入 filters。'
         },
         limit: {
           type: 'integer',
