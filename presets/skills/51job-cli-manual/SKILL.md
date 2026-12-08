@@ -1,0 +1,110 @@
+---
+name: 51job-cli-manual
+description: 前程无忧（51job）27 原生工具与 recruit-51job CLI 精确参数契约、搜索与推荐白名单字段、严格串行读简历规则、单人额度预检与风控秒停手册。执行任何 51job 寻聘、读简历、收附件或沟通任务时严格遵照本手册。
+---
+
+# 前程无忧（`51job`）精准 CLI 与原生工具手册
+
+> **总原则**：统一调用 DSH 内置 `recruit_channel_*` 原生工具（固定传 `platform: "51job"`），严禁手写 bash/node 脚本绕路、严禁翻阅 `recruiting-skills` 源码。需要核实完整白名单字段时零网络调用 `recruit_channel_search({ platform: "51job", schemaOnly: true })`。
+
+---
+
+## 一、标准确定性执行流水线（收到任务即自主跑完，不反问）
+
+1. **核验身份**：`recruit_channel_whoami({ platform: "51job" })`
+   - 若返回 `FIFTYONEJOB_SESSION_EXPIRED` / `FIFTYONEJOB_RISK_BLOCKED` → **0 重试秒停**，汇报总控引导 HR 去 **Bots 左下角「51job」** 重新扫码登录。
+2. **定位职位与主画像**：
+   - `recruit_channel_jobs({ platform: "51job" })` → 获取本账号完整在招岗位列表、真实 `jobId` 与 `jobPrompt`。
+   - `recruit_job_prompt_get({ jobTitle: "<岗位名>", platform: "51job" })` → 获取统一主画像 + 51job 极简检索词。
+3. **推荐 / 搜索宽召回（只读列表）**：
+   - 优先 `recruit_channel_recommend` 扫推荐人才，或 `recruit_channel_search` 按关键词与白名单字段搜索；
+   - 翻下一页传 `resume: true`（沿 SQLite 游标自动续翻，末页会离线返回 `exhausted: true`）。
+4. **卡片严格初滤 → 绝对串行逐人读全文（51job 最严铁律！）**：
+   - **严禁并发读取多个候选人简历，严禁调用任何批量看简历动作**（CLI `resume-batch` 已永久禁用）。
+   - 先靠卡片（学历、年限、近期公司/职位、城市）精选高匹配候选人，再**逐个串行**调用 `recruit_channel_resume({ platform: "51job", candidateRef, jobId, execute: true })`。
+5. **自动落盘入「校准台」**：
+   - 每读完 **3~5 位** 立即调用 `recruit_round_save_review({ platform: "51job", roundId, jobContext, mergeMode: "merge", candidates: [...] })`（逐字 `sourceQuote` + 缺失项进 `gaps`）。
+
+---
+
+## 二、精确工具参数契约（严格对齐 `recruit-51job`）
+
+### 1. 推荐人才：`recruit_channel_recommend`
+```json
+{
+  "platform": "51job",
+  "jobId": "<jobId>",
+  "limit": 20
+}
+```
+- 续翻下一页：`{ "platform": "51job", "jobId": "<jobId>", "resume": true }`
+- 如需附加筛选，条件必须放在 `input.filters` 内，仅允许白名单 `recommendFields`：
+  - `jobName`、`education`、`degree`、`degreeRange`、`workYearRange`、`areaCode`、`chatFlag`、`readFlag`、`newTalentFilter`、`upgradeFromJunior`、`goldPanningFlag`、`advancedCondition`（严禁传未核实字段，否则报 `FIFTYONEJOB_RECOMMEND_FILTER_UNSUPPORTED`）。
+
+### 2. 条件搜索：`recruit_channel_search`
+- **必填**：`jobId` + `keyword`。
+- **筛选条件必须放在 `input.filters` 内**（仅允许白名单 `searchFields`，严禁发明字段；布尔值 `true` 会自动转 `'1'`，数组会自动逗号拼接）：
+
+```json
+{
+  "platform": "51job",
+  "jobId": "<jobId>",
+  "keyword": "硬件工程师",
+  "input": {
+    "filters": {
+      "is985": true,
+      "is211": true,
+      "isDoubleFirst": true,
+      "isFullTime": true,
+      "chkUnreadResume": true,
+      "graduateSchool": "",
+      "major": ""
+    }
+  }
+}
+```
+
+- **常用已核白名单 `searchFields`**：
+  - 院校布尔标签：`is985`、`is211`、`isDoubleFirst`、`isFullTime`（统招全日制）、`isOverseasEdu`（海外学历）—— 传 `true` 或 `"1"`
+  - 文本筛选：`graduateSchool`（毕业院校）、`major`（专业）、`companyName`（公司名，配合 `isLastCompany: true` 仅看最近一家）、`jobName`（职位名，配合 `onlyCurJobName: true`）
+  - 学历与年限码：`degreeFrom` / `degreeTo`、`workYearFrom` / `workYearTo`（**不确定的数字编码不要盲猜**，不确定时先只传 `keyword` + `is985`/`is211`/`isFullTime` 宽召回，再读简历核验学历与年限）
+  - 城市与活跃：`area` / `expectJobArea`（需官方地区码如 `"020000"`，不确定时不硬填）、`resumeActiveDate`、`chkUnreadResume`（仅看未读）、`sortType`
+- 续翻下一页：保持相同 `jobId` 与 `keyword`，传 `resume: true`。
+
+### 3. 读取完整在线简历：`recruit_channel_resume`（**单人串行 + 必传 `execute: true`**）
+```json
+{
+  "platform": "51job",
+  "jobId": "<jobId>",
+  "candidateRef": "<列表返回的 candidateRef>",
+  "execute": true
+}
+```
+- 缺 `execute: true` 只返回离线预览，不会真正读简历；
+- 每次只读 **1 人**，拿到结果再决定是否读下 1 人。
+
+### 4. 单人权益预检：`recruit_channel_quota`
+- **51job 特殊点**：查询额度预检时需传具体候选人的 `candidateRef`：
+  ```json
+  { "platform": "51job", "candidateRef": "<candidateRef>" }
+  ```
+
+### 5. 会话跟进与本人附件原件
+- **注意**：51job CLI 的 `inbox` 命令为 `available: false`，查会话请直接用 `recruit_channel_conversations({ platform: "51job", jobId })`！
+- **查单会话原生消息历史**（不发已读回执）：`recruit_channel_history({ platform: "51job", candidateRef: "<candidateRef>" })`
+- **查并下载签名附件原件**：
+  1. `recruit_channel_attachments({ platform: "51job", candidateRef: "<candidateRef>" })`
+  2. `recruit_channel_download({ platform: "51job", candidateRef: "<candidateRef>", execute: true })` → 以 SHA-256 落盘并自动入库「校准台」。
+
+### 6. 沟通写入（仅当明确授权触达时执行）
+- 必须先已读完完整在线简历全文；
+- 开聊打招呼（CLI 会先核免费资格，已有关系不重发）：`recruit_channel_greet({ platform: "51job", execute: true, requestId: "<固定请求号>", input: { candidateRef, jobId, greetingText } })`
+- 发消息 / 官方索要附件简历：`recruit_channel_send` / `recruit_channel_request_attachment`（均需 `execute: true` 与固定 `requestId`）。
+
+---
+
+## 三、异常与红线速查
+- **`FIFTYONEJOB_RISK_BLOCKED`（验证码/访问频繁）**：**0 重试秒停**，绝不继续翻页或读简历，汇报总控。
+- **`FIFTYONEJOB_SESSION_EXPIRED`**：立刻停手，引导 HR 去 **Bots 左下角「51job」** 重新扫码。
+- **`FIFTYONEJOB_PAID_REQUIRED` / `FIFTYONEJOB_PERMISSION_REQUIRED`**：立刻停手并向总控如实说明，严禁强试。
+- **退出码 4（`FIFTYONEJOB_WRITE_UNKNOWN`）**：保留原 `requestId` 待只读对账，绝不换号重发；严禁静默推知遇。

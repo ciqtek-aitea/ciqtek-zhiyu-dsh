@@ -1,0 +1,130 @@
+---
+name: boss-cli-manual
+description: BOSS直聘（boss）27 原生工具与 recruit-boss CLI 精确参数契约、推荐池与搜索页字段差异对照、跨城开关、未读收件与风控秒停手册。执行任何 BOSS直聘寻聘、收附件或沟通任务时严格遵照本手册。
+---
+
+# BOSS直聘（`boss`）精准 CLI 与原生工具手册
+
+> **总原则**：统一调用 DSH 内置 `recruit_channel_*` 原生工具（固定传 `platform: "boss"`），严禁手写 bash/node 脚本绕路、严禁翻阅 `recruiting-skills` 源码。需要核实冷门字段时零网络调用 `recruit_channel_search({ platform: "boss", schemaOnly: true })`。
+
+---
+
+## 一、标准确定性执行流水线（收到任务即自主跑完，不反问）
+
+1. **核验身份**：`recruit_channel_whoami({ platform: "boss" })`
+   - **BOSS 风控敏感**：一旦 `whoami` 或任何接口返回掉线、验证码、滑块风控 → **0 重试立即停止**，汇报总控并指引 HR 去 **Bots 左下角「BOSS」** 重新扫码/完成验证。
+2. **定位职位与主画像**：
+   - `recruit_channel_jobs({ platform: "boss" })` → 获取真实 `jobId`（`encryptJobId`）与 `jobPrompt`。
+   - `recruit_job_prompt_get({ jobTitle: "<岗位名>", platform: "boss" })` → 获取统一主画像 + BOSS 极简检索词。
+3. **寻访与未读收件双线**：
+   - 主动寻访：先 `recruit_channel_recommend` 扫推荐牛人，按需 `recruit_channel_search` 关键词检索；续翻用 `resume: true` 或 `startPage`（从 `1` 起）。
+   - 收件跟进：调用 `recruit_channel_inbox` / `recruit_channel_conversations` 拉取未读或最新会话，优先把已发附件的牛人原件 `attachments → download` 归档入校准台。
+4. **读完整在线简历全文**：
+   - 列表卡片仅用于初筛与去重；初筛入台与打招呼前必须调 `recruit_channel_resume` 读取完整 `resumeText`。
+5. **自动落盘入「校准台」**：
+   - 每读完 **3~5 位** 立即调用 `recruit_round_save_review({ platform: "boss", roundId, jobContext, mergeMode: "merge", candidates: [...] })`（逐字 `sourceQuote` + 缺失项进 `gaps`）。
+
+---
+
+## 二、精确工具参数契约（**核心坑点：推荐池与搜索页字段不同，严禁混用！**）
+
+### 1. 推荐牛人：`recruit_channel_recommend`
+- 分页参数：`startPage`（默认 `1`，范围 `1~1000`）、`maxPages`（每次建议 `1~2` 页，避免长耗时或触发风控）、`limit`（默认 `20`）、`resume: true`（按工作区游标断点续翻）。
+- 筛选条件**必须放在 `input.filters` 内**（严禁在 `filters` 里写 `jobId`/`encryptJobId`）：
+
+```json
+{
+  "platform": "boss",
+  "jobId": "<jobId>",
+  "startPage": 1,
+  "maxPages": 1,
+  "limit": 20,
+  "input": {
+    "filters": {
+      "degree": "203",
+      "experience": "105",
+      "schoolLevel": "1104",
+      "onlyThisCityCode": "0",
+      "notSeenDays": "14"
+    }
+  }
+}
+```
+
+- **`recommend` 精确字段与编码**：
+  - `degree`：`"202"` 大专、`"203"` 本科、`"204"` 硕士、`"205"` 博士
+  - `experience`：`"109"` 在校/应届、`"110"` 25年毕业、`"111"` 26年毕业、`"112"` 26年后毕业、`"103"` 1年以内、`"104"` 1-3年、`"105"` 3-5年、`"106"` 5-10年、`"107"` 10年以上（也可直接传上述中文标签）
+  - `school` / `schoolLevel`、`"schoolOpen"`、`"underGraduateOpen"`、`"studyAbroadOpen"`
+  - **跨城筛选必看**：职位本城默认限制 `onlyThisCityCode="1"`；需要跨城看人时**必须显式传 `onlyThisCityCode: "0"`** 并核对返回城市；合肥 `cityCode` = `"101220100"`。
+  - 推荐池专属字段：`activeTime`、`recentNotView`、`notSeenDays`、`exchangeResumeWithColleague`、`geekKeywords`、`major`、`applyStatus`、`switchFreq`、`salaryLow`/`salaryHigh`。
+
+### 2. 条件搜索：`recruit_channel_search`
+- **切记与 `recommend` 的 3 处字段差异**：
+  - 活跃度：搜索用 **`activeness`**（推荐用 `activeTime`）
+  - 过滤已看：搜索用 **`viewResume: true`**（推荐用 `recentNotView`）
+  - 过滤同事交换：搜索用 **`exchangeResume: true`**（推荐用 `exchangeResumeWithColleague`）
+- 筛选条件同样放在 `input.filters` 内，支持中文标签直接自动映射：
+
+```json
+{
+  "platform": "boss",
+  "jobId": "<jobId>",
+  "keyword": "硬件工程师 模拟电路",
+  "startPage": 1,
+  "maxPages": 1,
+  "limit": 20,
+  "input": {
+    "filters": {
+      "degree": "本科及以上",
+      "schoolLevel": "985",
+      "experience": "3-5年",
+      "activeness": "近一个月活跃",
+      "viewResume": true,
+      "sortType": 2
+    }
+  }
+}
+```
+
+- **`search` 精确枚举对照**：
+  - `degree`：`"大专及以上"` (`"202,205"`) | `"本科及以上"` (`"203,205"`) | `"硕士及以上"` (`"204,205"`) | `"博士"` (`"205,205"`)
+  - `schoolLevel`：`"统招本科"` (`"1101"`) | `"双一流"` (`"1102"`) | `"211"` (`"1103"`) | `"985"` (`"1104"`) | `"留学生"` (`"1105"`) | `"QS 500"` (`"1106"`) | `"QS 100"` (`"1107"`)
+  - `experience`：`"在校/应届"` (`"-3,-3"`) | `"1年以内"` (`"0,1"`) | `"1-3年"` (`"1,3"`) | `"3-5年"` (`"3,5"`) | `"5-10年"` (`"5,10"`) | `"10年以上"` (`"11,100"`)
+  - `activeness`：`"今日活跃"` (`"1"`) | `"3天内活跃"` (`"3"`) | `"7天内活跃"` (`"7"`) | `"30天内活跃"` (`"30"`)
+  - `applyStatus`：`"离职-随时到岗"` (`"701"`) | `"在职-暂不考虑"` (`"702"`) | `"在职-考虑机会"` (`"703"`) | `"在职-月内到岗"` (`"704"`)
+  - `switchFreq`：`"5年少于3份"` (`"1"`) | `"时间>1年"` (`"2"`)
+  - `sortType`：`1` 综合排序、`2` 活跃优先、`3` 匹配度优先
+
+### 3. 读取完整在线简历：`recruit_channel_resume`
+```json
+{
+  "platform": "boss",
+  "candidateRef": "<列表返回的 securityId / candidateRef>",
+  "input": {
+    "candidate": {
+      "securityId": "<securityId>",
+      "encryptGeekId": "<可选，列表返回则透传>"
+    }
+  }
+}
+```
+- 仅传 `candidateRef` 时宿主机也会自动包装为 `{ candidate: { securityId } }`，但保留列表里的完整候选人路由字段最稳。
+
+### 4. 未读会话与本人附件原件
+- 查未读牛人：`recruit_channel_inbox({ platform: "boss", jobId })`
+- 拉会话列表：`recruit_channel_conversations({ platform: "boss", jobId, pageSize: 20 })`
+- 查消息历史：`recruit_channel_history({ platform: "boss", uid: "<uid / securityId>" })`
+- 查并下载附件原件：
+  1. `recruit_channel_attachments({ platform: "boss", uid: "<uid / candidateRef>" })`
+  2. `recruit_channel_download({ platform: "boss", uid: "<uid / candidateRef>", execute: true })` → 自动入库「校准台」解锁知遇推送。
+
+### 5. 沟通写入（仅当明确授权触达时执行）
+- 必须先读完完整在线简历全文；
+- 开聊打招呼 / 发消息 / 官方求附件：`recruit_channel_greet` / `recruit_channel_send` / `recruit_channel_request_attachment`（均需 `execute: true` 与固定 `requestId`）。
+
+---
+
+## 三、异常与红线速查
+- **验证码 / 滑块 / 登录态失效**：**0 重试秒停**，绝不反复请求加剧风控；立刻汇报总控，提示去 **Bots 左下角「BOSS」** 重新扫码。
+- **慢响应控制**：BOSS 接口耗时偏长，每次翻页保持 `maxPages: 1`，不要单次拉十页。
+- **退出码 4**：保留原 `requestId` 上报只读对账，绝不重发；严禁静默推知遇。

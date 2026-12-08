@@ -1,0 +1,111 @@
+---
+name: liepin-cli-manual
+description: 猎聘（liepin）27 原生工具与 recruit-liepin CLI 精确参数契约、扁平搜索字段白名单、游标续翻、商业额度保护与附件归档手册。执行任何猎聘寻聘、读简历、收附件或沟通任务时严格遵照本手册。
+---
+
+# 猎聘（`liepin`）精准 CLI 与原生工具手册
+
+> **总原则**：统一调用 DSH 内置 `recruit_channel_*`（`platform: "liepin"`）或 `recruit_liepin_*` 原生工具，严禁手写 bash/node 脚本绕路、严禁翻阅 `recruiting-skills` 源码。核实冷门搜索字段请零网络调用 `recruit_channel_search({ platform: "liepin", schemaOnly: true })`。
+
+---
+
+## 一、标准确定性执行流水线（收到任务即自主跑完，不反问）
+
+1. **核验身份与商业额度**：
+   - `recruit_channel_whoami({ platform: "liepin" })`（掉线/风控 0 重试秒停，指路 **Bots 左下角「猎聘」** 重新扫码）。
+   - `recruit_channel_quota({ platform: "liepin" })`（**猎聘看完整简历会消耗商业额度，每次开始前必查余额**）。
+2. **定位职位与主画像**：
+   - `recruit_channel_jobs({ platform: "liepin" })` → 获取真实 `jobId` 与 `jobPrompt`。
+   - `recruit_job_prompt_get({ jobTitle: "<岗位名>", platform: "liepin" })` → 获取统一主画像 + 猎聘极简检索词。
+3. **推荐 / 搜索宽召回（只读不扣点）**：
+   - 优先 `recruit_channel_recommend` 或 `recruit_channel_search` 拉取 1 页卡片列表；
+   - 翻下一页必须传 `resume: true`（沿本地游标续翻），绝不手动传 `curPage: 1`。
+4. **卡片严格初滤 → 精挑读全文（控点核心！）**：
+   - 先根据列表卡片摘要（公司、职位、学历、年限、活跃度）剔除明显不匹配人选；
+   - 仅对高匹配人选调用 `recruit_channel_resume({ platform: "liepin", candidateRef, jobId, execute: true })` 读取完整在线简历原文。
+5. **自动落盘入「校准台」**：
+   - 每读完 **3~5 位** 立即调用 `recruit_round_save_review({ platform: "liepin", roundId, jobContext, mergeMode: "merge", candidates: [...] })`（`sourceQuote` 必须为原文逐字子串，缺失项写 `gaps`）。
+
+---
+
+## 二、精确工具参数契约（严格对齐 `recruit-liepin`）
+
+### 1. 推荐人选：`recruit_channel_recommend`
+```json
+{
+  "platform": "liepin",
+  "jobId": "<jobId>",
+  "limit": 20
+}
+```
+- 续翻下一页：`{ "platform": "liepin", "jobId": "<jobId>", "resume": true }`
+- 查看/重置游标：`recruit_channel_cursors({ platform: "liepin", jobId: "<jobId>", channel: "recommend" })`
+
+### 2. 条件搜索：`recruit_channel_search`（**扁平对象，`additionalProperties: false`！**）
+- **关键坑点**：猎聘 `input` 是**扁平 JSON**（**不要**包一层 `filters: {}`！），且严格 `additionalProperties: false`，传任何未在 Schema 里的字段都会直接报错。
+- 首次搜索固定传 `curPage: 0`；后续续页**只能传 `resume: true`，禁止混入新条件或传 `curPage: 1`**。
+
+```json
+{
+  "platform": "liepin",
+  "jobId": "<jobId>",
+  "input": {
+    "keywords": "硬件工程师 模拟电路",
+    "curPage": 0,
+    "eduLevels": ["040", "030", "010"],
+    "eduLevelTzCode": "040",
+    "schoolKindList": ["1", "2", "9"],
+    "workyears": "3,10",
+    "activeStatus": "04",
+    "filterChat": "1",
+    "filterRead": "1"
+  }
+}
+```
+
+- **猎聘精确字段与枚举码表**：
+  - `keywords`：字符串（≤100 字）；配合 `keysRelation`：`""` 全部、`"1"` 任意、`"2"` 高级（高级时 `keywords` 留空，改传二维数组 `keywordList`）
+  - `curPage`：首次固定 `0`
+  - `eduLevels`（字符串数组）：`"040"` 本科、`"030"` 硕士、`"010"` 博士/博士后、`"050"` 大专、`"060"` 中专、`"0100"` 高中及以下
+  - `eduLevelTzCode`（统招最低阶段，不得高于 `eduLevels` 最高学历）：`""` 不限、`"040"` 本科统招、`"030"` 硕士、`"010"` 博士、`"050"` 大专
+  - `schoolKindList`（字符串数组）：`"1"` 985、`"2"` 211、`"9"` 双一流；海外留学单传 `abroadEdu: "1"`
+  - `workyears`：`"0,99"` 不限、`"-1"` 在校/应届、`"1,3"` / `"3,5"` / `"5,10"` 或自定义 `"min,max"`
+  - `dqs` / `wantDqs`（目前/期望城市，官网城市 ID 的 CSV）：合肥 = `"080020"`（**严禁猜行政区划码**，不确定的城市不要硬填，改在结果初筛）
+  - `titleKeys` + `titleSearchFilter`（`"0"` 全部 / `"1"` 目前 / `"2"` 过往）；`companyKeys` + `compSearchFilter`（同上）
+  - `school` / `special`：毕业院校 / 专业文本（各 ≤30 字）
+  - `activeStatus`：`""` 不限、`"01"` 今天、`"02"` 3天、`"03"` 7天、`"04"` 30天、`"05"` 3个月、`"06"` 半年、`"07"` 一年
+  - `userStatus`（CSV）：`"1"` 离职找工作、`"2"` 在职急寻、`"0"` 在职看机会、`"3"` 暂无打算
+  - `filterChat`：`""` 不限、`"1"` 隐藏本人已沟通、`"2"` 隐藏本人及同事已沟通
+  - `filterRead`：`"1"` 隐藏已查看；`filterDownload`：`"1"`/`"2"` 隐藏已获取联系方式；`lastWork`：`"1"` 仅匹配最近一段工作
+  - `sortflag`：`""` 智能、`"27"` 活跃、`"43"` 更新时间
+  - `yearSalarylow` / `yearSalaryhigh` / `wantYearSalaryLow` / `wantYearSalaryHigh`：年薪上下限字符串（万元，不可倒置）
+
+### 3. 读取完整在线简历：`recruit_channel_resume`
+```json
+{
+  "platform": "liepin",
+  "candidateRef": "<列表返回的 candidateRef>",
+  "jobId": "<jobId>",
+  "execute": true
+}
+```
+- **缺 `execute: true` 只做离线预览，不会真正读简历**；批量大量读前核对 `quota` 余额。
+
+### 4. 会话跟进与附件原件
+- **注意**：猎聘 CLI 的 `inbox` 命令为 `available: false`，查会话请直接用 `recruit_channel_conversations({ platform: "liepin" })`！
+- **查消息记录**：`recruit_channel_history({ platform: "liepin", candidateRef: "<candidateRef>" })`
+- **查附件元数据**：`recruit_channel_attachments({ platform: "liepin", candidateRef: "<candidateRef>" })`
+- **下载本人原件**：`recruit_channel_download({ platform: "liepin", candidateRef: "<candidateRef>", execute: true })` → 自动归档至校准台。
+
+### 5. 沟通写入（仅当明确授权触达时执行）
+- 必须先已读完并归档完整在线简历全文；
+- 开聊：`recruit_channel_greet({ platform: "liepin", execute: true, requestId: "<固定请求号>", input: { candidateRef, jobId, greetingText } })`
+- 发消息 / 索要附件 / 标已读：`recruit_channel_send` / `recruit_channel_request_attachment` / `recruit_channel_mark_read`（均需 `execute: true` 与固定 `requestId`）。
+
+---
+
+## 三、异常与红线速查
+- **`-1701` / `403` / 登录态失效**：立即停止，0 重试，引导 HR 去 **Bots 左下角「猎聘」** 重新扫码/完成验证。
+- **`ACCOUNT_ON_HOLD` / `WORKSPACE_NOT_INITIALIZED` / 授权缺失**：按工作区或授权缺项如实上报，不误报为风控。
+- **退出码 4（结果未知）**：保留原 `requestId` 上报总控只读对账，**绝不换 `requestId` 重发**。
+- **知遇推送**：严禁静默调用知遇上传接口；全部候选人归档「校准台」由 HR 核验原件后手动确认推送。

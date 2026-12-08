@@ -1,0 +1,159 @@
+---
+name: zhilian-cli-manual
+description: 智联招聘（zhilian）27 原生工具与 recruit-zhilian CLI 精确参数契约、推荐/搜索筛选字典、全量会话分栏筛选与异常自愈手册。执行任何智联寻聘、读简历、收附件或沟通任务时严格遵照本手册。
+---
+
+# 智联招聘（`zhilian`）精准 CLI 与原生工具手册
+
+> **总原则**：统一调用 DSH 内置 `recruit_channel_*` 原生工具（固定传 `platform: "zhilian"`），严禁手写 bash/node 脚本绕路、严禁翻阅 `recruiting-skills` 源码猜字段。需要核实未列出的冷门字段时，零网络调用 `recruit_channel_search({ platform: "zhilian", schemaOnly: true })` 或 `recruit_channel_conversations({ platform: "zhilian", action: "schema" })`。
+
+---
+
+## 一、标准确定性执行流水线（收到任务即自主跑完，不反问）
+
+1. **核验身份**：`recruit_channel_whoami({ platform: "zhilian" })`
+   - 若返回掉线/未登录/风控 → **0 重试立即停止**，汇报总控引导 HR 在 **Bots 左下角「智联」** 重新扫码登录。
+2. **定位职位与主画像**：
+   - `recruit_channel_jobs({ platform: "zhilian", states: "RELEASED" })` → 获取真实 `jobNumber`（即 `jobId`）与自动附带的 `jobPrompt`。
+   - 同时调用 `recruit_job_prompt_get({ jobTitle: "<岗位名>", platform: "zhilian" })` → 获取「统一主画像 + 智联极简检索关键词」，与本轮派单补充要求合并作为唯一评审口径。
+3. **查额度（涉及付费搜索或打招呼前）**：`recruit_channel_quota({ platform: "zhilian" })`
+   - **区分两个独立额度池**：推荐开聊（`talent`）与搜索开聊（`searchChat` / `freelyChat`）独立核算，不可混用。
+4. **找人（推荐 + 搜索双路）**：
+   - 优先 `recruit_channel_recommend` 扫平台推荐流（免费读列表）；
+   - 需要按核心技术词/学校/公司精准挖人时调 `recruit_channel_search`；
+   - 翻页沿游标用 `resume: true` 或递增 `pageNo`，不要原地重复抓同一页。
+5. **读完整简历全文**：
+   - 列表卡片只做宽召回初筛，凡可能达标或准备入台的候选人，必须调用 `recruit_channel_resume` 读取完整在线简历原文（`resumeText`）。
+6. **自动落盘入「校准台」**：
+   - 每读完 **3~5 位** 候选人立即调用 `recruit_round_save_review({ platform: "zhilian", roundId, jobContext, mergeMode: "merge", candidates: [...] })`。
+   - 每条 `evidence[].sourceQuote` 必须是刚刚读到的简历原文**逐字子串**；简历未写明（如缺本科院校/年限）写入 `gaps`，绝不脑补。
+
+---
+
+## 二、精确工具参数契约（严格对齐 `recruit-zhilian`）
+
+### 1. 推荐人才：`recruit_channel_recommend`
+- **页码从 `0` 开始**（`pageNo: 0, 1, 2...`，`limit` 范围 `1~50`，默认 `20`）。
+- 筛选条件放在 `input.filters` 内（宿主机也会自动把平铺字段归入 `filters`，但请主动按标准格式传入）：
+
+```json
+{
+  "platform": "zhilian",
+  "jobId": "<jobNumber>",
+  "pageNo": 0,
+  "limit": 20,
+  "input": {
+    "filters": {
+      "educations": ["4", "3", "1"],
+      "schoolType": [1, 2, 12],
+      "expectedCityIds": [664],
+      "workYears": [{ "minWorkYears": 3, "maxWorkYears": 10 }],
+      "activeTime": 7,
+      "filteringChatted": true,
+      "filteringRead": false
+    }
+  }
+}
+```
+
+- **`recommend` 精确编码表（严禁传错类型！）**：
+  - `educations`（字符串编码数组）：`"1"` 博士、`"3"` 硕士、`"10"` MBA/EMBA、`"4"` 本科、`"5"` 大专
+  - `schoolType`（**必须传数字数组！绝不可传字面 `211`/`985`！**）：
+    - `1` = 985、`2` = 211、`12` = 双一流、`18` = 海外、`-1` = 不限
+    - 注意：智联推荐接口中 `isUnified: true` 与 `schoolType: [1,2,12]` 同时传可能导致结果缩窄，优先只传 `schoolType` 或分开核验。
+  - `workYears`：必须传范围对象数组，如 `[{ "minWorkYears": 1, "maxWorkYears": 3 }]`、`[{ "minWorkYears": 3, "maxWorkYears": 5 }]`、`[{ "minWorkYears": 5, "maxWorkYears": 10 }]`，不可传中文标签。
+  - `activeTime`：数字天数（`1` 今日、`3` 3天、`7` 7天、`30` 30天、`180` 近6个月）。
+  - **严禁在 `filters` 中放**：`jobNumber`、`pageNo`、`pageSize`、`gender`、`minAge`/`maxAge`/`ageRange`（CLI 会直接拒收 `FILTER_SCOPE_OVERRIDE` / `UNRELATED_PERSONAL_FILTER`）。
+
+### 2. 条件搜索：`recruit_channel_search`
+- **页码从 `1` 开始**（`pageNo: 1, 2, 3...`，`limit` 范围 `1~50`，默认 `20`）。
+- **必填**：`jobId`（`jobNumber`）+ `keyword`（核心检索词，如 `"电镜 硬件"` 或 `"电子光学"`）。
+- 筛选条件放在 `input.filters` 内（严禁传未在白名单的字段；不确定时先调用 `recruit_channel_search({ platform: "zhilian", schemaOnly: true })`）：
+
+```json
+{
+  "platform": "zhilian",
+  "jobId": "<jobNumber>",
+  "keyword": "硬件工程师 模拟电路",
+  "pageNo": 1,
+  "limit": 20,
+  "input": {
+    "filters": {
+      "education": "本科及以上",
+      "schoolTypes": ["985", "211", "双一流"],
+      "isUnified": true,
+      "expectedCityIds": [664],
+      "activeTime": 30,
+      "filteringChatted": true
+    }
+  }
+}
+```
+
+- **`search` 精确白名单与常用取值**：
+  - 学历（二选一）：
+    - `education`：`"不限"` | `"大专及以上"` | `"本科及以上"` | `"硕士及以上"` | `"博士"`
+    - `educations`：字符串编码数组，如 `["4", "3", "1"]`（本科/硕士/博士）
+  - 院校（按需选用）：
+    - `schoolTypes`：字符串数组，仅允许 `"统招"` | `"985"` | `"211"` | `"双一流"` | `"海外院校"`
+    - `schoolNatures`：`["SCHOOL985", "SCHOOL211", "DOUBLE_FIRST_CLASS", "OVERSEAS"]`
+    - `isUnified`：`true`（统招）
+    - `schoolKeywords`：具体校名数组，如 `["中国科学技术大学", "东南大学"]`
+  - 城市/行业/专业常用种子码：
+    - `expectedCityIds` / `desiredCityIds`：`[664]` 合肥、`[0]` 全国
+    - `newMajors`：如 `[{ "code": 807, "name": "电子信息类" }]`、`[{ "code": 80301, "name": "测控技术与仪器" }]`
+    - `companyKeywords` / `majorKeywords` / `workIndustryKeywords`：关键词数组
+  - 状态与去重：`filteringChatted` / `filteringRead` / `filteringDownloaded`（布尔值）、`matchLatestWorkExperience`（布尔值）、`careerStatuses`、`desiredSalary`、`sort`。
+  - **注意区分 `search` 与 `recommend`**：`search` 用 `schoolTypes`（中文标签数组），`recommend` 用 `schoolType`（数字 `[1,2,12,18]`）。
+
+### 3. 读取完整在线简历：`recruit_channel_resume`
+```json
+{
+  "platform": "zhilian",
+  "jobId": "<jobNumber>",
+  "candidateRef": "<resumeNumber>",
+  "input": {
+    "resumeNumber": "<列表返回的 resumeNumber>",
+    "resumeLanguage": "1",
+    "context": "search"
+  }
+}
+```
+- `context` 按真实来源传 `"recommend"` / `"search"` / `"im"`（切勿混传）。
+
+### 4. 会话筛选、未读跟进与附件原件
+- **离线查会话筛选字典**：`recruit_channel_conversations({ platform: "zhilian", action: "schema" })`
+- **查账号自定义标签**：`recruit_channel_conversations({ platform: "zhilian", action: "filters" })`
+- **按分栏/未读/岗位拉会话**：
+  ```json
+  {
+    "platform": "zhilian",
+    "action": "list",
+    "tab": "沟通中",
+    "unread": true,
+    "jobId": "<jobNumber>",
+    "page": 1,
+    "pageSize": 20
+  }
+  ```
+  - 常用 `tab`：`"全部"` | `"新招呼"` | `"我发起对方未回复"` | `"沟通中"`
+  - 跨维度聊天检索：`action: "search"`, `keyword: "..."`, `dimension: "ALL" | "MESSAGE" | "USER_NAME" | "JOB" | "RESUME_COMPANY"`
+  - 新招呼快筛：`action: "quick-greetings"`, `jobId`, `days: 7`
+  - 未读快捷入口：`recruit_channel_inbox({ platform: "zhilian", jobId })`
+- **读聊天记录**：`recruit_channel_history({ platform: "zhilian", uid: "<userId>" })`
+- **查并下载本人附件原件**：
+  1. `recruit_channel_attachments({ platform: "zhilian", jobId: "<jobNumber>", candidateRef: "<resumeNumber>" })`
+  2. 发现附件后调用 `recruit_channel_download({ platform: "zhilian", candidateRef: "<resumeNumber>", execute: true })` → 自动归档至校准台，解锁知遇推送门禁。
+
+### 5. 沟通写入（仅当明确授权触达时执行）
+- **前置硬门禁**：必须已读完并归档该候选人的完整在线简历全文，否则禁止 `recruit_channel_greet`。
+- **开聊打招呼**：`recruit_channel_greet({ platform: "zhilian", execute: true, input: { jobNumber, source: "recommend" | "search", candidate: { resumeNumber, resumeLanguage, userId }, greetingText } })`（注意 `source` 必须与真实发现来源一致，严禁拿 recommend 掩盖 search）。
+- **发消息 / 索要附件 / 标已读**：分别使用 `recruit_channel_send`、`recruit_channel_request_attachment`、`recruit_channel_mark_read`（执行时传 `execute: true` 与固定 `requestId`）。
+
+---
+
+## 三、异常与红线速查
+- **掉线 / 需扫码 / 风控**：立即停止，绝不循环重试，回复引导 HR 点击 **Bots 左下角「智联」** 完成扫码后再继续。
+- **`UNKNOWN_INPUT_FIELD` / `UNSUPPORTED_FILTER_FIELD`**：立刻调用 `recruit_channel_search({ platform: "zhilian", schemaOnly: true })` 对照白名单修正，严禁继续盲试。
+- **退出码 4（写入结果未知）**：绝不换 `requestId` 重发，立刻上报总控待只读对账。
+- **知遇推送**：严禁静默调用任何知遇上传接口；所有候选人统一落盘「校准台」，由 HR 核验本人原件后一键推送。
