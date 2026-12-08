@@ -1,0 +1,351 @@
+import type {
+  BrowserSessionSnapshot,
+  CandidateDecision,
+  CaptureBatchListResponse,
+  ChannelDescriptor,
+  ChannelSessionStatus,
+  DiagnosticReport,
+  JobPromptGenerateRequest,
+  JobPromptGenerateResponse,
+  JobPromptListResponse,
+  JobPromptPlatform,
+  JobPromptRecord,
+  OpenAttachmentPreview,
+  PlatformId,
+  PushTransaction,
+  ReviewRoundFile,
+  RoundSummary,
+  TalentPoolCandidateDetail,
+  TalentPoolListResponse,
+  TalentPoolSyncResult,
+  ZhiyuAuthStatus,
+  ZhiyuBatchSummary,
+  ZhiyuDeviceAuthPollResult,
+  ZhiyuDeviceAuthStartResult,
+  ZhiyuReviewer
+} from '../shared/types.js'
+
+export type DesktopBrowserLeaseId = string
+
+/**
+ * Abstract bridge matching DSH Desktop's `window.dshDesktop.browser` API.
+ * Strictly read-only: NEVER defines or accepts any reverse cookie writer.
+ */
+export interface DesktopBrowserBridge {
+  acquire?: (workspace: string) => Promise<{
+    lease: DesktopBrowserLeaseId
+    partition: string
+  }>
+  release?: (lease: DesktopBrowserLeaseId) => Promise<void>
+  readSessionSnapshot: (
+    lease: DesktopBrowserLeaseId,
+    allowedDomains: readonly string[]
+  ) => Promise<BrowserSessionSnapshot>
+}
+
+export interface RecruitingChannelsResponse {
+  descriptors: ChannelDescriptor[]
+  statuses: ChannelSessionStatus[]
+}
+
+export interface PushBatchRequest {
+  roundId: string
+  platform: PlatformId
+  candidateUids: string[]
+  reviewerIds: string[]
+  account: string
+  title?: string
+  reportMarkdown?: string
+  confirmedByUser: boolean
+  requestId?: string
+}
+
+export interface PushBatchResponse {
+  transaction: PushTransaction
+  batchUrl: string | null
+}
+
+export interface ReconcileResponse {
+  matched: boolean
+  transaction: PushTransaction
+  batch: ZhiyuBatchSummary | null
+}
+
+export interface TalentPoolQueryParams {
+  q?: string
+  decision?: 'all' | CandidateDecision
+  platform?: 'all' | PlatformId
+  jobTitle?: string
+  onlyWithOriginalResume?: boolean
+  onlyWithAttachment?: boolean
+  sync?: boolean
+}
+
+export interface JobPromptQueryParams {
+  platform?: JobPromptPlatform
+  jobId?: string
+  jobTitle?: string
+  syncLive?: boolean
+}
+
+export interface SaveJobPromptPayload {
+  platform?: JobPromptPlatform
+  jobId?: string | null
+  jobTitle: string
+  prompt: string
+}
+
+export interface RecruitingApiClient {
+  getHealth: () => Promise<DiagnosticReport>
+  getChannels: () => Promise<RecruitingChannelsResponse>
+  syncChannelSnapshot: (
+    platform: PlatformId,
+    snapshot: BrowserSessionSnapshot
+  ) => Promise<ChannelSessionStatus>
+  switchChannelMode: (
+    platform: PlatformId,
+    mode:
+      | 'human_gui'
+      | 'ai_running'
+      | 'logged_out'
+      | 'resume_after_intervention'
+      | 'release_human_takeover',
+    reason?: string
+  ) => Promise<ChannelSessionStatus>
+  getChannelEventsUrl?: () => string
+  getZhiyuAuth: (verifyRemote?: boolean) => Promise<ZhiyuAuthStatus>
+  startZhiyuDeviceAuth: (deviceName?: string) => Promise<ZhiyuDeviceAuthStartResult>
+  pollZhiyuDeviceAuth: (deviceCode: string) => Promise<ZhiyuDeviceAuthPollResult>
+  logoutZhiyu: () => Promise<{ revoked: boolean }>
+  searchZhiyuReviewers: (query: string, page?: number) => Promise<ZhiyuReviewer[]>
+  listRounds: () => Promise<RoundSummary[]>
+  listBatches?: () => Promise<CaptureBatchListResponse>
+  getRound: (roundId: string) => Promise<ReviewRoundFile>
+  updateCandidate: (
+    roundId: string,
+    uid: string,
+    patch: { decision?: CandidateDecision; draftReason?: string; batchId?: string }
+  ) => Promise<ReviewRoundFile>
+  pushZhiyuBatch: (params: PushBatchRequest) => Promise<PushBatchResponse>
+  reconcileZhiyuTransaction: (requestId: string) => Promise<ReconcileResponse>
+  getAttachmentPreview?: (roundId: string, uid: string) => Promise<OpenAttachmentPreview | null>
+  listTalentPool?: (params?: TalentPoolQueryParams) => Promise<TalentPoolListResponse>
+  syncTalentPool?: () => Promise<TalentPoolSyncResult>
+  getTalentPoolCandidate?: (uid: string) => Promise<TalentPoolCandidateDetail>
+  getTalentPoolAttachmentUrl?: (uid: string) => string
+  listJobPrompts?: (params?: JobPromptQueryParams) => Promise<JobPromptListResponse>
+  syncJobPromptJobs?: (platform: PlatformId) => Promise<JobPromptListResponse>
+  saveJobPrompt?: (
+    jobKey: string,
+    payload: SaveJobPromptPayload
+  ) => Promise<{ item: JobPromptRecord }>
+  deleteJobPrompt?: (jobKey: string) => Promise<{ deleted: boolean }>
+  generateJobPrompt?: (payload: JobPromptGenerateRequest) => Promise<JobPromptGenerateResponse>
+}
+
+async function fetchJsonEnvelope<T>(
+  fetchImpl: typeof globalThis.fetch,
+  url: string,
+  init?: RequestInit
+): Promise<T> {
+  const res = await fetchImpl(url, {
+    ...init,
+    headers: {
+      Accept: 'application/json',
+      ...(init?.body ? { 'Content-Type': 'application/json' } : {}),
+      ...(init?.headers ?? {})
+    }
+  })
+  const payload = (await res.json()) as {
+    ok?: boolean
+    data?: T
+    error?: { code?: string; message?: string; exitCode?: number }
+  }
+  if (!res.ok || payload.ok === false) {
+    const err = new Error(payload.error?.message || `HTTP ${res.status}`) as Error & {
+      code?: string
+      status?: number
+      exitCode?: number
+    }
+    err.code = payload.error?.code || 'HTTP_ERROR'
+    err.status = res.status
+    err.exitCode = payload.error?.exitCode
+    throw err
+  }
+  return payload.data as T
+}
+
+export function createFetchRecruitingApiClient(
+  baseUrl = '',
+  fetchImpl: typeof globalThis.fetch = globalThis.fetch.bind(globalThis)
+): RecruitingApiClient {
+  const prefix = baseUrl.replace(/\/+$/, '')
+
+  return {
+    getHealth: () => fetchJsonEnvelope<DiagnosticReport>(fetchImpl, `${prefix}/api/recruiting/health`),
+    getChannels: () =>
+      fetchJsonEnvelope<RecruitingChannelsResponse>(fetchImpl, `${prefix}/api/recruiting/channels`),
+    syncChannelSnapshot: (platform, snapshot) =>
+      fetchJsonEnvelope<ChannelSessionStatus>(
+        fetchImpl,
+        `${prefix}/api/recruiting/channels/${encodeURIComponent(platform)}/sync-snapshot`,
+        {
+          method: 'POST',
+          body: JSON.stringify(snapshot)
+        }
+      ),
+    switchChannelMode: (platform, mode, reason) =>
+      fetchJsonEnvelope<ChannelSessionStatus>(
+        fetchImpl,
+        `${prefix}/api/recruiting/channels/${encodeURIComponent(platform)}/mode`,
+        {
+          method: 'POST',
+          body: JSON.stringify({ mode, ...(reason ? { reason } : {}) })
+        }
+      ),
+    getChannelEventsUrl: () => `${prefix}/api/recruiting/channels/events`,
+    getZhiyuAuth: (verifyRemote = false) =>
+      fetchJsonEnvelope<ZhiyuAuthStatus>(
+        fetchImpl,
+        `${prefix}/api/recruiting/zhiyu/auth${verifyRemote ? '?verify=1' : ''}`
+      ),
+    startZhiyuDeviceAuth: (deviceName) =>
+      fetchJsonEnvelope<ZhiyuDeviceAuthStartResult>(
+        fetchImpl,
+        `${prefix}/api/recruiting/zhiyu/auth/start`,
+        {
+          method: 'POST',
+          body: JSON.stringify(deviceName ? { deviceName } : {})
+        }
+      ),
+    pollZhiyuDeviceAuth: (deviceCode) =>
+      fetchJsonEnvelope<ZhiyuDeviceAuthPollResult>(
+        fetchImpl,
+        `${prefix}/api/recruiting/zhiyu/auth/poll`,
+        {
+          method: 'POST',
+          body: JSON.stringify({ deviceCode })
+        }
+      ),
+    logoutZhiyu: () =>
+      fetchJsonEnvelope<{ revoked: boolean }>(
+        fetchImpl,
+        `${prefix}/api/recruiting/zhiyu/auth/logout`,
+        { method: 'POST', body: '{}' }
+      ),
+    searchZhiyuReviewers: async (query, page = 1) => {
+      const data = await fetchJsonEnvelope<{ reviewers: ZhiyuReviewer[] }>(
+        fetchImpl,
+        `${prefix}/api/recruiting/zhiyu/reviewers?q=${encodeURIComponent(query)}&page=${page}`
+      )
+      return data.reviewers
+    },
+    listRounds: async () => {
+      const data = await fetchJsonEnvelope<{ rounds: RoundSummary[] }>(
+        fetchImpl,
+        `${prefix}/api/recruiting/rounds`
+      )
+      return data.rounds
+    },
+    listBatches: () =>
+      fetchJsonEnvelope<CaptureBatchListResponse>(fetchImpl, `${prefix}/api/recruiting/batches`),
+    getRound: (roundId) =>
+      fetchJsonEnvelope<ReviewRoundFile>(
+        fetchImpl,
+        `${prefix}/api/recruiting/rounds/${encodeURIComponent(roundId)}`
+      ),
+    updateCandidate: (roundId, uid, patch) =>
+      fetchJsonEnvelope<ReviewRoundFile>(
+        fetchImpl,
+        `${prefix}/api/recruiting/rounds/${encodeURIComponent(roundId)}/candidates/${encodeURIComponent(uid)}`,
+        {
+          method: 'PATCH',
+          body: JSON.stringify(patch)
+        }
+      ),
+    pushZhiyuBatch: (params) =>
+      fetchJsonEnvelope<PushBatchResponse>(fetchImpl, `${prefix}/api/recruiting/zhiyu/push`, {
+        method: 'POST',
+        body: JSON.stringify(params)
+      }),
+    reconcileZhiyuTransaction: (requestId) =>
+      fetchJsonEnvelope<ReconcileResponse>(fetchImpl, `${prefix}/api/recruiting/zhiyu/reconcile`, {
+        method: 'POST',
+        body: JSON.stringify({ requestId })
+      }),
+    listTalentPool: (params = {}) => {
+      const qs = new URLSearchParams()
+      if (params.q && params.q.trim()) qs.set('q', params.q.trim())
+      if (params.decision && params.decision !== 'all') qs.set('decision', params.decision)
+      if (params.platform && params.platform !== 'all') qs.set('platform', params.platform)
+      if (params.jobTitle && params.jobTitle !== 'all') qs.set('jobTitle', params.jobTitle)
+      if (params.onlyWithOriginalResume) qs.set('onlyWithOriginalResume', '1')
+      if (params.onlyWithAttachment) qs.set('onlyWithAttachment', '1')
+      if (params.sync) qs.set('sync', '1')
+      const suffix = qs.toString() ? `?${qs.toString()}` : ''
+      return fetchJsonEnvelope<TalentPoolListResponse>(
+        fetchImpl,
+        `${prefix}/api/recruiting/talent-pool${suffix}`
+      )
+    },
+    syncTalentPool: () =>
+      fetchJsonEnvelope<TalentPoolSyncResult>(fetchImpl, `${prefix}/api/recruiting/talent-pool/sync`, {
+        method: 'POST',
+        body: '{}'
+      }),
+    getTalentPoolCandidate: (uid) =>
+      fetchJsonEnvelope<TalentPoolCandidateDetail>(
+        fetchImpl,
+        `${prefix}/api/recruiting/talent-pool/${encodeURIComponent(uid)}`
+      ),
+    getTalentPoolAttachmentUrl: (uid) =>
+      `${prefix}/api/recruiting/talent-pool/${encodeURIComponent(uid)}/attachment`,
+    listJobPrompts: (params = {}) => {
+      const qs = new URLSearchParams()
+      if (params.platform) qs.set('platform', params.platform)
+      if (params.jobId && params.jobId.trim()) qs.set('jobId', params.jobId.trim())
+      if (params.jobTitle && params.jobTitle.trim()) qs.set('jobTitle', params.jobTitle.trim())
+      if (params.syncLive) qs.set('syncLive', '1')
+      const suffix = qs.toString() ? `?${qs.toString()}` : ''
+      return fetchJsonEnvelope<JobPromptListResponse>(
+        fetchImpl,
+        `${prefix}/api/recruiting/job-prompts${suffix}`
+      )
+    },
+    syncJobPromptJobs: (platform) =>
+      fetchJsonEnvelope<JobPromptListResponse>(
+        fetchImpl,
+        `${prefix}/api/recruiting/job-prompts/sync-jobs`,
+        {
+          method: 'POST',
+          body: JSON.stringify({ platform })
+        }
+      ),
+    saveJobPrompt: (jobKey, payload) =>
+      fetchJsonEnvelope<{ item: JobPromptRecord }>(
+        fetchImpl,
+        `${prefix}/api/recruiting/job-prompts/${encodeURIComponent(jobKey)}`,
+        {
+          method: 'PUT',
+          body: JSON.stringify(payload)
+        }
+      ),
+    deleteJobPrompt: (jobKey) =>
+      fetchJsonEnvelope<{ deleted: boolean }>(
+        fetchImpl,
+        `${prefix}/api/recruiting/job-prompts/${encodeURIComponent(jobKey)}`,
+        {
+          method: 'DELETE'
+        }
+      ),
+    generateJobPrompt: (payload) =>
+      fetchJsonEnvelope<JobPromptGenerateResponse>(
+        fetchImpl,
+        `${prefix}/api/recruiting/job-prompts/generate`,
+        {
+          method: 'POST',
+          body: JSON.stringify(payload)
+        }
+      )
+  }
+}

@@ -1,0 +1,196 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Idempotently mounts @ciqtek/dsh-plugin-recruiting into a DeepSeek Harness (DSH) profile.
+# Safety invariant: NEVER reads, prints, or modifies ~/.dsh/.credentials.yaml or any user secret.
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
+
+DSH_HOME_DIR="${DSH_HOME:-$HOME/.dsh}"
+PROFILE_NAME="desktop"
+PLUGIN_DIR="$REPO_ROOT/packages/dsh-plugin-recruiting"
+SKIP_BUILD=0
+DRY_RUN=0
+
+usage() {
+  cat <<'EOF'
+Usage: scripts/mount-plugin-into-dsh.sh [options]
+
+Options:
+  --dsh-home <dir>     Target DSH_HOME directory (default: ${DSH_HOME:-$HOME/.dsh})
+  --profile <name>     Target profile name under <dsh-home>/profiles/ (default: desktop)
+  --plugin-dir <dir>   Path to @ciqtek/dsh-plugin-recruiting package (default: packages/dsh-plugin-recruiting)
+  --skip-build         Skip running `npm run build` in the plugin package
+  --dry-run            Print actions without modifying the target profile
+  -h, --help           Show this help
+EOF
+}
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --dsh-home)
+      DSH_HOME_DIR="$2"
+      shift 2
+      ;;
+    --profile)
+      PROFILE_NAME="$2"
+      shift 2
+      ;;
+    --plugin-dir)
+      PLUGIN_DIR="$2"
+      shift 2
+      ;;
+    --skip-build)
+      SKIP_BUILD=1
+      shift
+      ;;
+    --dry-run)
+      DRY_RUN=1
+      shift
+      ;;
+    -h|--help)
+      usage
+      exit 0
+      ;;
+    *)
+      echo "Unknown option: $1" >&2
+      usage >&2
+      exit 1
+      ;;
+  esac
+done
+
+PLUGIN_DIR="$(cd "$PLUGIN_DIR" && pwd)"
+PROFILE_DIR="$DSH_HOME_DIR/profiles/$PROFILE_NAME"
+PLUGIN_NAME="@ciqtek/dsh-plugin-recruiting"
+
+# Resolve Node 24+ (prefer verified nvm v24.14.1 from docs/dsh-extension-api-notes.md)
+if [[ -x "$HOME/.nvm/versions/node/v24.14.1/bin/node" ]]; then
+  NODE_BIN="$HOME/.nvm/versions/node/v24.14.1/bin/node"
+  export PATH="$HOME/.nvm/versions/node/v24.14.1/bin:$PATH"
+else
+  NODE_BIN="$(command -v node)"
+fi
+
+# Resolve pnpm (prefer DSH bundled pnpm.cjs 11.28.5 if available)
+DSH_PNPM_CJS="$HOME/.dsh/dsh-runtimes/dsh-primary-runtime/dependencies/pnpm/bin/pnpm.cjs"
+run_pnpm() {
+  if [[ -f "$DSH_PNPM_CJS" ]]; then
+    "$NODE_BIN" "$DSH_PNPM_CJS" "$@"
+  else
+    pnpm "$@"
+  fi
+}
+
+echo "[mount-plugin] Node: $("$NODE_BIN" -v) ($NODE_BIN)"
+echo "[mount-plugin] Plugin: $PLUGIN_DIR"
+echo "[mount-plugin] Target profile: $PROFILE_DIR"
+
+# 1. Build plugin artifacts (dist/index.js + dist/client.js + cordis.patch.yml)
+if [[ "$SKIP_BUILD" -eq 0 ]]; then
+  echo "[mount-plugin] Building $PLUGIN_NAME..."
+  if [[ "$DRY_RUN" -eq 0 ]]; then
+    npm --prefix "$PLUGIN_DIR" run build
+  else
+    echo "  [dry-run] npm --prefix \"$PLUGIN_DIR\" run build"
+  fi
+fi
+
+for required_file in "dist/index.js" "dist/client.js" "cordis.patch.yml" "package.json"; do
+  if [[ ! -f "$PLUGIN_DIR/$required_file" ]]; then
+    echo "[mount-plugin] ERROR: missing built artifact $PLUGIN_DIR/$required_file" >&2
+    exit 1
+  fi
+done
+
+if [[ "$DRY_RUN" -eq 1 ]]; then
+  echo "[dry-run] Would ensure profile dir $PROFILE_DIR (without touching $DSH_HOME_DIR/.credentials.yaml)"
+  echo "[dry-run] Would install file:$PLUGIN_DIR into $PROFILE_DIR"
+  echo "[dry-run] Would add $PLUGIN_NAME to dsh.profile.bundles in $PROFILE_DIR/package.json"
+  exit 0
+fi
+
+# 2. Ensure profile directory and minimal package.json exist (preserve all existing non-recruiting config)
+mkdir -p "$PROFILE_DIR"
+if [[ ! -f "$PROFILE_DIR/package.json" ]]; then
+  if [[ "$PROFILE_NAME" == "desktop" ]]; then
+    DEFAULT_BUNDLES='["@deepseek-ai/dsh-base", "@deepseek-ai/dsh-web-app", "@deepseek-ai/dsh-desktop-host"]'
+  else
+    DEFAULT_BUNDLES='["@deepseek-ai/dsh-base", "@deepseek-ai/dsh-web-app"]'
+  fi
+  cat > "$PROFILE_DIR/package.json" <<EOF
+{
+  "name": "dsh-profile-$PROFILE_NAME",
+  "private": true,
+  "version": "0.0.0",
+  "dsh": {
+    "profile": {
+      "bundles": $DEFAULT_BUNDLES
+    }
+  }
+}
+EOF
+  echo "[mount-plugin] Initialized new profile manifest at $PROFILE_DIR/package.json"
+fi
+
+# 3. Install local plugin package into profile via pnpm (no --force: --force downloads all-platform optional binaries like @openai/codex-win32)
+echo "[mount-plugin] Installing $PLUGIN_NAME into $PROFILE_DIR..."
+(
+  cd "$PROFILE_DIR"
+  run_pnpm add "file:$PLUGIN_DIR" --ignore-scripts
+)
+
+# 3b. Refresh local package files without mutating pnpm CAFS hardlinks (unlink targets first, then copy fresh inodes)
+INSTALLED_PKG_DIR="$PROFILE_DIR/node_modules/$PLUGIN_NAME"
+if [[ ! -d "$INSTALLED_PKG_DIR" ]]; then
+  echo "[mount-plugin] ERROR: $INSTALLED_PKG_DIR not found after pnpm add" >&2
+  exit 1
+fi
+echo "[mount-plugin] Syncing freshly built files into $INSTALLED_PKG_DIR..."
+rm -rf "$INSTALLED_PKG_DIR/dist" "$INSTALLED_PKG_DIR/package.json" "$INSTALLED_PKG_DIR/cordis.patch.yml" "$INSTALLED_PKG_DIR/src"
+cp -R "$PLUGIN_DIR/dist" "$INSTALLED_PKG_DIR/dist"
+cp "$PLUGIN_DIR/package.json" "$INSTALLED_PKG_DIR/package.json"
+cp "$PLUGIN_DIR/cordis.patch.yml" "$INSTALLED_PKG_DIR/cordis.patch.yml"
+if [[ -f "$PLUGIN_DIR/src/client/styles/tokens.css" ]]; then
+  mkdir -p "$INSTALLED_PKG_DIR/src/client/styles"
+  cp "$PLUGIN_DIR/src/client/styles/tokens.css" "$INSTALLED_PKG_DIR/src/client/styles/tokens.css"
+fi
+
+# 4. Idempotently add @ciqtek/dsh-plugin-recruiting to dsh.profile.bundles
+"$NODE_BIN" -e '
+const fs = require("node:fs");
+const pkgPath = process.argv[1];
+const pluginName = process.argv[2];
+const pkg = JSON.parse(fs.readFileSync(pkgPath, "utf8"));
+pkg.dsh = pkg.dsh && typeof pkg.dsh === "object" ? pkg.dsh : {};
+pkg.dsh.profile = pkg.dsh.profile && typeof pkg.dsh.profile === "object" ? pkg.dsh.profile : {};
+const bundles = Array.isArray(pkg.dsh.profile.bundles) ? [...pkg.dsh.profile.bundles] : [];
+if (!bundles.includes(pluginName)) {
+  bundles.push(pluginName);
+  pkg.dsh.profile.bundles = bundles;
+  fs.writeFileSync(pkgPath, JSON.stringify(pkg, null, 2) + "\n", "utf8");
+  console.log("[mount-plugin] Added " + pluginName + " to dsh.profile.bundles");
+} else {
+  console.log("[mount-plugin] " + pluginName + " already present in dsh.profile.bundles (idempotent)");
+}
+' "$PROFILE_DIR/package.json" "$PLUGIN_NAME"
+
+# 5. Verify installation integrity (exact SHA-256 match prevents stale pnpm file: cache)
+for rel_file in "dist/client.js" "dist/index.js" "package.json" "cordis.patch.yml"; do
+  SRC_FILE="$PLUGIN_DIR/$rel_file"
+  DST_FILE="$INSTALLED_PKG_DIR/$rel_file"
+  if [[ ! -f "$DST_FILE" ]]; then
+    echo "[mount-plugin] ERROR: $DST_FILE not found after install" >&2
+    exit 1
+  fi
+  SRC_SHA="$(shasum -a 256 "$SRC_FILE" | awk '{print $1}')"
+  DST_SHA="$(shasum -a 256 "$DST_FILE" | awk '{print $1}')"
+  if [[ "$SRC_SHA" != "$DST_SHA" ]]; then
+    echo "[mount-plugin] ERROR: stale $rel_file detected ($DST_SHA != $SRC_SHA)" >&2
+    exit 1
+  fi
+done
+
+echo "[mount-plugin] Successfully mounted $PLUGIN_NAME into profile '$PROFILE_NAME' ($PROFILE_DIR)"
+echo "[mount-plugin] Note: $DSH_HOME_DIR/.credentials.yaml was NOT touched."

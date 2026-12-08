@@ -1,0 +1,760 @@
+import fs from 'node:fs/promises'
+import type { IncomingMessage, ServerResponse } from 'node:http'
+import { z } from 'zod'
+import {
+  browserSessionSnapshotSchema,
+  generateJobPromptInputSchema,
+  jobPromptPlatformSchema,
+  platformIdSchema,
+  upsertJobPromptInputSchema
+} from '../shared/schemas.js'
+import type {
+  CandidateDecision,
+  JobPromptListResponse,
+  JobPromptPlatform,
+  PlatformId
+} from '../shared/types.js'
+import { executeWithPreExecuteGuard } from './guard-policy.js'
+import { CaptureBatchStore } from './services/capture-batch-store.js'
+import type { ChannelSessionCoordinator } from './services/channel-coordinator.js'
+import type { ConfigStore } from './services/config-store.js'
+import { runRecruitingDiagnostics } from './services/diagnostics.js'
+import {
+  JobPromptGenerator,
+  JobPromptGeneratorError
+} from './services/job-prompt-generator.js'
+import {
+  extractLivePlatformJobs,
+  JobPromptStore,
+  type LiveJobDiscoveryItem
+} from './services/job-prompt-store.js'
+import type { CommandExecutor, NodeCliRunner } from './services/node-cli-runner.js'
+import { redactSecrets } from './services/secret-store.js'
+import { ingestDiscoveredWorkspaceCaptureDirs } from './services/shell-resume-ingestor.js'
+import { TalentPoolStore } from './services/talent-pool-store.js'
+import { ZhiyuClientError, type ZhiyuClient } from './services/zhiyu-client.js'
+
+export interface HttpRequestLike {
+  method: string
+  path: string
+  query?: Record<string, string | undefined>
+  body?: unknown
+}
+
+export interface HttpResponseLike {
+  status: number
+  headers: Record<string, string>
+  body: unknown
+  rawBody?: Buffer
+}
+
+export interface RecruitingHttpRouterDependencies {
+  configStore: ConfigStore
+  talentPoolStore?: TalentPoolStore
+  captureBatchStore?: CaptureBatchStore
+  captureDiscoveryRoots?: readonly string[]
+  jobPromptStore?: JobPromptStore
+  jobPromptGenerator?: JobPromptGenerator
+  coordinator: ChannelSessionCoordinator
+  zhiyuClient: ZhiyuClient
+  cliRunner?: NodeCliRunner
+  diagnosticsExecutor?: CommandExecutor
+}
+
+export interface RecruitingHttpRouter {
+  handleRequest: (req: HttpRequestLike) => Promise<HttpResponseLike>
+}
+
+const channelModeBodySchema = z.object({
+  mode: z.enum([
+    'human_gui',
+    'ai_running',
+    'logged_out',
+    'resume_after_intervention',
+    'release_human_takeover'
+  ]),
+  reason: z.string().optional()
+})
+
+const zhiyuAuthStartBodySchema = z
+  .object({
+    deviceName: z.string().min(1).max(100).optional()
+  })
+  .default({})
+
+const zhiyuAuthPollBodySchema = z.object({
+  deviceCode: z.string().min(1)
+})
+
+const patchCandidateBodySchema = z.object({
+  decision: z.enum(['recommend', 'review', 'reject']).optional(),
+  draftReason: z.string().optional(),
+  batchId: z.string().min(1).optional()
+})
+
+const pushBatchBodySchema = z.object({
+  roundId: z.string().min(1),
+  platform: platformIdSchema.default('liepin'),
+  candidateUids: z.array(z.string().min(1)).min(1),
+  reviewerIds: z.array(z.string().min(1)).min(1),
+  account: z.string().min(1).default('liepin-account'),
+  title: z.string().optional(),
+  reportMarkdown: z.string().optional(),
+  confirmedByUser: z.boolean(),
+  requestId: z.string().min(1).optional()
+})
+
+const reconcileBodySchema = z.object({
+  requestId: z.string().min(1)
+})
+
+function jsonOk(body: unknown, status = 200, extraHeaders: Record<string, string> = {}): HttpResponseLike {
+  return {
+    status,
+    headers: {
+      'content-type': 'application/json; charset=utf-8',
+      'cache-control': 'no-store',
+      ...extraHeaders
+    },
+    body
+  }
+}
+
+function jsonError(
+  status: number,
+  code: string,
+  message: string,
+  extra: Record<string, unknown> = {},
+  extraHeaders: Record<string, string> = {}
+): HttpResponseLike {
+  return {
+    status,
+    headers: {
+      'content-type': 'application/json; charset=utf-8',
+      'cache-control': 'no-store',
+      ...extraHeaders
+    },
+    body: {
+      ok: false,
+      error: {
+        code,
+        message: redactSecrets(message),
+        ...extra
+      }
+    }
+  }
+}
+
+function parsePlatformParam(raw: string): PlatformId {
+  return platformIdSchema.parse(decodeURIComponent(raw))
+}
+
+function mapErrorToResponse(err: unknown): HttpResponseLike {
+  if (err instanceof z.ZodError) {
+    return jsonError(400, 'VALIDATION_ERROR', err.issues.map((i) => i.message).join('；'), {
+      issues: err.issues
+    })
+  }
+  if (err instanceof ZhiyuClientError) {
+    const headers: Record<string, string> = {}
+    if (err.exitCode !== undefined) {
+      headers['x-recruiting-exit-code'] = String(err.exitCode)
+    }
+    const status =
+      err.exitCode === 4
+        ? 409
+        : err.code === 'ORIGINAL_ATTACHMENT_REQUIRED' ||
+            err.code === 'ORIGINAL_ATTACHMENT_METADATA_INCOMPLETE' ||
+            err.code === 'ATTACHMENT_SHA256_MISMATCH' ||
+            err.code === 'ATTACHMENT_SIZE_INVALID' ||
+            err.code === 'ATTACHMENT_UNREADABLE' ||
+            err.code === 'USER_CONFIRMATION_REQUIRED' ||
+            err.code === 'NO_CANDIDATES_SELECTED' ||
+            err.code === 'NO_REVIEWERS_SELECTED'
+          ? 422
+          : err.status ?? 400
+    return jsonError(
+      status,
+      err.code,
+      err.message,
+      {
+        ...(err.exitCode !== undefined ? { exitCode: err.exitCode } : {}),
+        ...(err.requestId ? { requestId: err.requestId } : {})
+      },
+      headers
+    )
+  }
+  if (err instanceof JobPromptGeneratorError) {
+    return jsonError(err.status, err.code, err.message)
+  }
+  const errorObj = err as Error & { code?: string }
+  const code = errorObj.code || 'INTERNAL_ERROR'
+  if (errorObj.message.startsWith('INVALID_JOB_KEY')) {
+    return jsonError(400, 'INVALID_JOB_KEY', errorObj.message)
+  }
+  if (code === 'ENOENT' || /NOT_FOUND/.test(errorObj.message)) {
+    return jsonError(404, code, errorObj.message)
+  }
+  if (
+    code === 'CHANNEL_NOT_ENABLED' ||
+    code === 'CHANNEL_NOT_LOGGED_IN' ||
+    code === 'CHANNEL_BUSY_AI_RUNNING' ||
+    code === 'CHANNEL_LOCKED_BY_AI_SESSION' ||
+    code === 'CHANNEL_SESSION_TURN_ACTIVE' ||
+    code === 'LOGIN_IDENTITY_MISMATCH' ||
+    code === 'LIEPIN_COOKIES_INCOMPLETE' ||
+    code === 'BOSS_COOKIES_INCOMPLETE' ||
+    code === 'ZHILIAN_COOKIES_INCOMPLETE' ||
+    code === '51JOB_COOKIES_INCOMPLETE' ||
+    code === 'FIFTYONEJOB_LOGIN_REQUIRED' ||
+    code === 'FIFTYONEJOB_LOGIN_IDENTITY_UNVERIFIED'
+  ) {
+    return jsonError(409, code, errorObj.message)
+  }
+  return jsonError(500, code, errorObj.message || '内部服务异常')
+}
+
+function buildInlineContentDisposition(filename: string): string {
+  const asciiFallback =
+    filename
+      .replace(/[^\x20-\x7e]/g, '_')
+      .replace(/["\\]/g, '_')
+      .trim() || 'attachment'
+  const encodedUtf8 = encodeURIComponent(filename)
+  return `inline; filename="${asciiFallback}"; filename*=UTF-8''${encodedUtf8}`
+}
+
+export function createRecruitingHttpRouter(
+  deps: RecruitingHttpRouterDependencies
+): RecruitingHttpRouter {
+  const { configStore, coordinator, zhiyuClient, cliRunner, diagnosticsExecutor } = deps
+  const talentPoolStore = deps.talentPoolStore ?? new TalentPoolStore({ configStore })
+  const captureBatchStore =
+    deps.captureBatchStore ?? new CaptureBatchStore({ configStore, talentPoolStore })
+  const jobPromptStore = deps.jobPromptStore ?? new JobPromptStore({ configStore })
+  const jobPromptGenerator =
+    deps.jobPromptGenerator ?? new JobPromptGenerator({ talentPoolStore })
+
+  return {
+    handleRequest: async (req: HttpRequestLike): Promise<HttpResponseLike> => {
+      const method = req.method.toUpperCase()
+      const cleanPath = req.path.replace(/\/+$/, '') || '/'
+      const query = req.query ?? {}
+
+      try {
+        // 1. GET /api/recruiting/health
+        if (method === 'GET' && cleanPath === '/api/recruiting/health') {
+          const report = await runRecruitingDiagnostics({
+            configStore,
+            zhiyuClient,
+            channelCoordinator: coordinator,
+            cliRunner,
+            executor: diagnosticsExecutor
+          })
+          return jsonOk({ ok: true, data: report })
+        }
+
+        // 2. GET /api/recruiting/channels and GET /api/recruiting/channels/status
+        if (
+          method === 'GET' &&
+          (cleanPath === '/api/recruiting/channels' || cleanPath === '/api/recruiting/channels/status')
+        ) {
+          return jsonOk({
+            ok: true,
+            data: {
+              descriptors: coordinator.listChannels(),
+              statuses: coordinator.getAllStatuses()
+            }
+          })
+        }
+
+        // 3. POST /api/recruiting/channels/:platform/sync-snapshot | sync-session (and legacy /api/recruiting/liepin/sync-session)
+        const syncMatch =
+          /^\/api\/recruiting\/channels\/([^/]+)\/(?:sync-snapshot|sync-session)$/.exec(cleanPath)
+        if (method === 'POST' && (syncMatch || cleanPath === '/api/recruiting/liepin/sync-session')) {
+          const platform: PlatformId = syncMatch ? parsePlatformParam(syncMatch[1]) : 'liepin'
+          const snapshot = browserSessionSnapshotSchema.parse(req.body)
+          const status = await coordinator.syncFromBrowserSnapshot(platform, snapshot)
+          return jsonOk({ ok: true, data: status })
+        }
+
+        // 4. POST /api/recruiting/channels/:platform/mode
+        const modeMatch = /^\/api\/recruiting\/channels\/([^/]+)\/mode$/.exec(cleanPath)
+        if (method === 'POST' && modeMatch) {
+          const platform = parsePlatformParam(modeMatch[1])
+          const parsed = channelModeBodySchema.parse(req.body)
+          const status =
+            parsed.mode === 'resume_after_intervention' || parsed.mode === 'ai_running'
+              ? await coordinator.enterAiMode(platform, { lockMode: 'manual_ai' })
+              : parsed.mode === 'human_gui'
+                ? await coordinator.takeOverToHuman(platform, {
+                    reason: parsed.reason,
+                    manualTakeover: true
+                  })
+                : parsed.mode === 'release_human_takeover'
+                  ? await coordinator.releaseHumanTakeover(platform)
+                  : await coordinator.switchMode(platform, parsed.mode)
+          return jsonOk({ ok: true, data: status })
+        }
+
+        // 5. GET /api/recruiting/zhiyu/auth
+        if (method === 'GET' && cleanPath === '/api/recruiting/zhiyu/auth') {
+          const verifyRemote = query.verify === 'true' || query.verify === '1'
+          const status = await zhiyuClient.getAuthStatus(verifyRemote)
+          return jsonOk({ ok: true, data: status })
+        }
+
+        // 6. POST /api/recruiting/zhiyu/auth/start
+        if (method === 'POST' && cleanPath === '/api/recruiting/zhiyu/auth/start') {
+          const parsed = zhiyuAuthStartBodySchema.parse(req.body ?? {})
+          const started = await zhiyuClient.startDeviceAuth(parsed.deviceName)
+          return jsonOk({ ok: true, data: started })
+        }
+
+        // 7. POST /api/recruiting/zhiyu/auth/poll
+        if (method === 'POST' && cleanPath === '/api/recruiting/zhiyu/auth/poll') {
+          const parsed = zhiyuAuthPollBodySchema.parse(req.body)
+          const polled = await zhiyuClient.pollDeviceAuth(parsed.deviceCode)
+          return jsonOk({ ok: true, data: polled })
+        }
+
+        // 8. POST /api/recruiting/zhiyu/auth/logout
+        if (method === 'POST' && cleanPath === '/api/recruiting/zhiyu/auth/logout') {
+          const res = await zhiyuClient.logout()
+          return jsonOk({ ok: true, data: res })
+        }
+
+        // 9. GET /api/recruiting/zhiyu/reviewers?q=&page=
+        if (method === 'GET' && cleanPath === '/api/recruiting/zhiyu/reviewers') {
+          const q = (query.q ?? '').trim()
+          const page = query.page ? Math.max(1, Number(query.page) || 1) : 1
+          const reviewers = await zhiyuClient.searchReviewers(q, page)
+          return jsonOk({ ok: true, data: { reviewers } })
+        }
+
+        // 10. GET /api/recruiting/rounds
+        if (method === 'GET' && cleanPath === '/api/recruiting/rounds') {
+          const rounds = await configStore.listRounds()
+          return jsonOk({ ok: true, data: { rounds } })
+        }
+
+        // 11. GET /api/recruiting/rounds/:id
+        const roundMatch = /^\/api\/recruiting\/rounds\/([^/]+)$/.exec(cleanPath)
+        if (method === 'GET' && roundMatch) {
+          const roundId = decodeURIComponent(roundMatch[1])
+          const round = await configStore.readRound(roundId)
+          const enrichedCandidates = await talentPoolStore.enrichRoundCandidates(round.candidates)
+          return jsonOk({
+            ok: true,
+            data: {
+              ...round,
+              candidates: enrichedCandidates
+            }
+          })
+        }
+
+        // 12. PATCH /api/recruiting/rounds/:id/candidates/:uid
+        const candMatch = /^\/api\/recruiting\/rounds\/([^/]+)\/candidates\/([^/]+)$/.exec(
+          cleanPath
+        )
+        if (method === 'PATCH' && candMatch) {
+          const roundId = decodeURIComponent(candMatch[1])
+          const uid = decodeURIComponent(candMatch[2])
+          const patch = patchCandidateBodySchema.parse(req.body)
+          const updatedRound = await configStore.updateCandidate(roundId, uid, {
+            decision: patch.decision,
+            draftReason: patch.draftReason
+          })
+          const enrichedCandidates = await talentPoolStore.recordRoundEvaluations(updatedRound)
+          await captureBatchStore
+            .updateMemberReview({
+              roundId,
+              uid,
+              batchId: patch.batchId,
+              decision: patch.decision,
+              draftReason: patch.draftReason
+            })
+            .catch(() => undefined)
+          return jsonOk({
+            ok: true,
+            data: {
+              ...updatedRound,
+              candidates: enrichedCandidates
+            }
+          })
+        }
+
+        // 12b. GET /api/recruiting/batches
+        if (method === 'GET' && cleanPath === '/api/recruiting/batches') {
+          const batches = await captureBatchStore.listCaptureBatches()
+          return jsonOk({ ok: true, data: batches })
+        }
+
+        // 13. GET /api/recruiting/talent-pool
+        if (method === 'GET' && cleanPath === '/api/recruiting/talent-pool') {
+          if (query.sync === '1' || query.sync === 'true') {
+            await talentPoolStore.hydrateFromLiepinLedgerAndRounds()
+          }
+          const decisionParam = query.decision
+          const decision: 'all' | CandidateDecision =
+            decisionParam === 'recommend' ||
+            decisionParam === 'review' ||
+            decisionParam === 'reject'
+              ? decisionParam
+              : 'all'
+          const platformParam = query.platform
+          const platform: 'all' | PlatformId =
+            platformParam === 'liepin' ||
+            platformParam === 'boss' ||
+            platformParam === 'zhilian' ||
+            platformParam === '51job'
+              ? platformParam
+              : 'all'
+          const list = await talentPoolStore.listTalentPool({
+            q: query.q,
+            decision,
+            platform,
+            jobTitle: query.jobTitle,
+            onlyWithOriginalResume:
+              query.onlyWithOriginalResume === '1' || query.onlyWithOriginalResume === 'true',
+            onlyWithAttachment:
+              query.onlyWithAttachment === '1' || query.onlyWithAttachment === 'true'
+          })
+          return jsonOk({ ok: true, data: list })
+        }
+
+        // 14. POST /api/recruiting/talent-pool/sync
+        if (method === 'POST' && cleanPath === '/api/recruiting/talent-pool/sync') {
+          const synced = await talentPoolStore.hydrateFromLiepinLedgerAndRounds()
+          const discovered = await ingestDiscoveredWorkspaceCaptureDirs({
+            talentPoolStore,
+            captureBatchStore,
+            roots: deps.captureDiscoveryRoots
+          }).catch(() => ({ dirsScanned: 0, totalImported: 0 }))
+          if (discovered.totalImported > 0) {
+            const refreshedPool = await talentPoolStore.listTalentPool({})
+            synced.totalInPool = refreshedPool.stats.totalCount
+          }
+          return jsonOk({ ok: true, data: synced })
+        }
+
+        // 15. GET /api/recruiting/talent-pool/:uid/attachment
+        const talentAttMatch = /^\/api\/recruiting\/talent-pool\/([^/]+)\/attachment$/.exec(
+          cleanPath
+        )
+        if (method === 'GET' && talentAttMatch) {
+          const uid = decodeURIComponent(talentAttMatch[1])
+          const resolved = await talentPoolStore.resolveArchivedAttachment(uid)
+          if (!resolved) {
+            return jsonError(
+              404,
+              'ATTACHMENT_NOT_FOUND',
+              '该候选人暂无已归档的本人附件原件（完整在线简历可在「原始简历」中查看）。'
+            )
+          }
+          const buffer = await fs.readFile(resolved.filePath)
+          return {
+            status: 200,
+            headers: {
+              'content-type': resolved.mimeType,
+              'content-disposition': buildInlineContentDisposition(resolved.filename),
+              'cache-control': 'no-store',
+              'x-content-type-options': 'nosniff',
+              ...(resolved.sha256 ? { 'x-attachment-sha256': resolved.sha256 } : {})
+            },
+            body: null,
+            rawBody: buffer
+          }
+        }
+
+        // 16. GET /api/recruiting/talent-pool/:uid
+        const talentDetailMatch = /^\/api\/recruiting\/talent-pool\/([^/]+)$/.exec(cleanPath)
+        if (method === 'GET' && talentDetailMatch) {
+          const uid = decodeURIComponent(talentDetailMatch[1])
+          const detail = await talentPoolStore.getTalentPoolCandidate(uid)
+          if (!detail) {
+            return jsonError(404, 'TALENT_NOT_FOUND', `留痕人才库中未找到候选人：${uid}`)
+          }
+          return jsonOk({ ok: true, data: detail })
+        }
+
+        // 17. POST /api/recruiting/zhiyu/push
+        if (method === 'POST' && cleanPath === '/api/recruiting/zhiyu/push') {
+          const parsed = pushBatchBodySchema.parse(req.body)
+          try {
+            const result = await zhiyuClient.pushBatch(parsed)
+            return jsonOk({ ok: true, data: result })
+          } finally {
+            const latestRound = await configStore.readRoundIfExists(parsed.roundId).catch(() => null)
+            if (latestRound) {
+              await talentPoolStore.recordRoundEvaluations(latestRound).catch(() => undefined)
+            }
+            captureBatchStore.notifyExternalChange(parsed.platform)
+          }
+        }
+
+        // 18. POST /api/recruiting/zhiyu/reconcile
+        if (method === 'POST' && cleanPath === '/api/recruiting/zhiyu/reconcile') {
+          const parsed = reconcileBodySchema.parse(req.body)
+          const result = await zhiyuClient.reconcilePushTransaction(parsed.requestId)
+          if (result.matched) {
+            const latestRound = await configStore
+              .readRoundIfExists(result.transaction.roundId)
+              .catch(() => null)
+            if (latestRound) {
+              await talentPoolStore.recordRoundEvaluations(latestRound).catch(() => undefined)
+            }
+            captureBatchStore.notifyExternalChange(result.transaction.platform)
+          }
+          return jsonOk({ ok: true, data: result })
+        }
+
+        // 19. GET /api/recruiting/job-prompts
+        if (method === 'GET' && cleanPath === '/api/recruiting/job-prompts') {
+          const platform: JobPromptPlatform | undefined = query.platform
+            ? jobPromptPlatformSchema.parse(query.platform)
+            : undefined
+          const jobId = query.jobId?.trim() || undefined
+          const jobTitle = query.jobTitle?.trim() || undefined
+          const syncLive = query.syncLive === '1' || query.syncLive === 'true'
+
+          let liveJobs: LiveJobDiscoveryItem[] = []
+          let liveSyncError: string | null | undefined = undefined
+
+          if (syncLive) {
+            const syncPlatform: PlatformId =
+              platform && platform !== 'all' ? platform : 'liepin'
+            const platformName =
+              syncPlatform === 'boss'
+                ? 'BOSS直聘'
+                : syncPlatform === 'zhilian'
+                  ? '智联招聘'
+                  : syncPlatform === '51job'
+                    ? '前程无忧'
+                    : '猎聘'
+            if (!cliRunner) {
+              liveSyncError = `当前环境未启用${platformName} CLI，无法拉取在招职位，已回退展示本地岗位列表。`
+            } else {
+              try {
+                const toolName =
+                  syncPlatform === 'liepin' ? 'recruit_liepin_jobs' : 'recruit_channel_jobs'
+                const guardArgs =
+                  syncPlatform === 'liepin' ? {} : { platform: syncPlatform }
+                const { result } = await executeWithPreExecuteGuard(
+                  toolName,
+                  guardArgs,
+                  coordinator,
+                  () =>
+                    syncPlatform === 'liepin'
+                      ? cliRunner.jobs()
+                      : cliRunner.channelJobs(syncPlatform)
+                )
+                if (result.ok) {
+                  liveJobs = extractLivePlatformJobs(syncPlatform, result.data)
+                  await jobPromptStore.reconcileLiveJobs(syncPlatform, liveJobs)
+                  liveSyncError = null
+                } else {
+                  liveSyncError =
+                    result.signal?.chineseReason ||
+                    result.errorMessage ||
+                    `拉取${platformName}在招职位失败，已回退展示本地岗位列表。`
+                }
+              } catch (syncErr) {
+                liveSyncError =
+                  syncErr instanceof Error
+                    ? syncErr.message
+                    : `拉取${platformName}在招职位失败，已回退展示本地岗位列表。`
+              }
+            }
+          }
+
+          const items = await jobPromptStore.list(platform)
+          const availableJobs = await jobPromptStore.listAvailableJobs({
+            talentPoolStore,
+            liveJobs,
+            platform
+          })
+
+          const resolved =
+            jobId || jobTitle
+              ? await jobPromptStore.resolveForJob({ platform, jobId, jobTitle })
+              : { hasPrompt: false, matched: null }
+
+          const payload: JobPromptListResponse = {
+            items,
+            availableJobs,
+            matched: resolved.matched,
+            hasPrompt: resolved.hasPrompt,
+            ...(liveSyncError !== undefined ? { liveSyncError } : {})
+          }
+          return jsonOk({ ok: true, data: payload, ...payload })
+        }
+
+        // 19b. POST /api/recruiting/job-prompts/sync-jobs
+        if (method === 'POST' && cleanPath === '/api/recruiting/job-prompts/sync-jobs') {
+          const bodyObj =
+            req.body && typeof req.body === 'object' && !Array.isArray(req.body)
+              ? (req.body as Record<string, unknown>)
+              : {}
+          const syncPlatform: PlatformId = bodyObj.platform
+            ? platformIdSchema.parse(bodyObj.platform)
+            : 'liepin'
+          const platformName =
+            syncPlatform === 'boss'
+              ? 'BOSS直聘'
+              : syncPlatform === 'zhilian'
+                ? '智联招聘'
+                : syncPlatform === '51job'
+                  ? '前程无忧'
+                  : '猎聘'
+
+          let liveJobs: LiveJobDiscoveryItem[] = []
+          let liveSyncError: string | null = null
+
+          if (!cliRunner) {
+            liveSyncError = `当前环境未启用${platformName} CLI，无法拉取在招职位，已回退展示本地岗位列表。`
+          } else {
+            try {
+              const toolName =
+                syncPlatform === 'liepin' ? 'recruit_liepin_jobs' : 'recruit_channel_jobs'
+              const guardArgs =
+                syncPlatform === 'liepin' ? {} : { platform: syncPlatform }
+              const { result } = await executeWithPreExecuteGuard(
+                toolName,
+                guardArgs,
+                coordinator,
+                () =>
+                  syncPlatform === 'liepin'
+                    ? cliRunner.jobs()
+                    : cliRunner.channelJobs(syncPlatform)
+              )
+              if (result.ok) {
+                liveJobs = extractLivePlatformJobs(syncPlatform, result.data)
+                await jobPromptStore.reconcileLiveJobs(syncPlatform, liveJobs)
+              } else {
+                liveSyncError =
+                  result.signal?.chineseReason ||
+                  result.errorMessage ||
+                  `拉取${platformName}在招职位失败，已回退展示本地岗位列表。`
+              }
+            } catch (syncErr) {
+              liveSyncError =
+                syncErr instanceof Error
+                  ? syncErr.message
+                  : `拉取${platformName}在招职位失败，已回退展示本地岗位列表。`
+            }
+          }
+
+          const items = await jobPromptStore.list(syncPlatform)
+          const availableJobs = await jobPromptStore.listAvailableJobs({
+            talentPoolStore,
+            liveJobs,
+            platform: syncPlatform
+          })
+          const payload: JobPromptListResponse = {
+            items,
+            availableJobs,
+            matched: null,
+            hasPrompt: false,
+            liveSyncError
+          }
+          return jsonOk({ ok: true, data: payload, ...payload })
+        }
+
+        // 20. POST /api/recruiting/job-prompts/generate
+        if (method === 'POST' && cleanPath === '/api/recruiting/job-prompts/generate') {
+          const parsed = generateJobPromptInputSchema.parse(req.body)
+          const generated = await jobPromptGenerator.generate(parsed)
+          return jsonOk({ ok: true, data: generated, ...generated })
+        }
+
+        // 21. PUT /api/recruiting/job-prompts/:jobKey
+        const jobPromptPutMatch = /^\/api\/recruiting\/job-prompts\/([^/]+)$/.exec(cleanPath)
+        if (method === 'PUT' && jobPromptPutMatch) {
+          const jobKey = decodeURIComponent(jobPromptPutMatch[1])
+          const parsed = upsertJobPromptInputSchema.parse(req.body)
+          const item = await jobPromptStore.upsert({
+            jobKey,
+            platform: parsed.platform,
+            jobId: parsed.jobId,
+            jobTitle: parsed.jobTitle,
+            prompt: parsed.prompt
+          })
+          return jsonOk({ ok: true, data: { item }, item })
+        }
+
+        // 21. DELETE /api/recruiting/job-prompts/:jobKey
+        const jobPromptDelMatch = /^\/api\/recruiting\/job-prompts\/([^/]+)$/.exec(cleanPath)
+        if (method === 'DELETE' && jobPromptDelMatch) {
+          const jobKey = decodeURIComponent(jobPromptDelMatch[1])
+          const result = await jobPromptStore.remove(jobKey)
+          return jsonOk({ ok: true, data: result, ...result })
+        }
+
+        return jsonError(404, 'ROUTE_NOT_FOUND', `未匹配路由：${method} ${cleanPath}`)
+      } catch (err) {
+        return mapErrorToResponse(err)
+      }
+    }
+  }
+}
+
+async function readNodeRequestJsonBody(req: IncomingMessage): Promise<unknown> {
+  const chunks: Buffer[] = []
+  for await (const chunk of req) {
+    chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk))
+  }
+  const raw = Buffer.concat(chunks).toString('utf8').trim()
+  if (!raw) return undefined
+  return JSON.parse(raw) as unknown
+}
+
+/**
+ * Node `http` middleware adapter so M2 can mount `/api/recruiting/*` onto DSH Host HTTP server in one line.
+ * Returns `true` if handled, `false` if the path does not belong to `/api/recruiting`.
+ */
+export function createNodeHttpHandler(router: RecruitingHttpRouter) {
+  return async (req: IncomingMessage, res: ServerResponse): Promise<boolean> => {
+    const rawUrl = req.url || '/'
+    const parsedUrl = new URL(rawUrl, 'http://127.0.0.1')
+    if (!parsedUrl.pathname.startsWith('/api/recruiting')) {
+      return false
+    }
+
+    const query: Record<string, string | undefined> = {}
+    for (const [key, value] of parsedUrl.searchParams.entries()) {
+      query[key] = value
+    }
+
+    let body: unknown = undefined
+    const method = (req.method || 'GET').toUpperCase()
+    if (method !== 'GET' && method !== 'HEAD') {
+      try {
+        body = await readNodeRequestJsonBody(req)
+      } catch {
+        const invalidResp = jsonError(400, 'INVALID_JSON_BODY', '请求体不是有效的 JSON')
+        res.writeHead(invalidResp.status, invalidResp.headers)
+        res.end(JSON.stringify(invalidResp.body))
+        return true
+      }
+    }
+
+    const response = await router.handleRequest({
+      method,
+      path: parsedUrl.pathname,
+      query,
+      body
+    })
+    if (response.rawBody !== undefined) {
+      res.writeHead(response.status, {
+        ...response.headers,
+        'content-length': String(response.rawBody.byteLength)
+      })
+      res.end(response.rawBody)
+      return true
+    }
+    res.writeHead(response.status, response.headers)
+    res.end(JSON.stringify(response.body))
+    return true
+  }
+}

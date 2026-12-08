@@ -1,0 +1,14 @@
+[Unit]
+Description=CIQTEK DSH Bots Tunnel Agent
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+EnvironmentFile=/etc/dshbots-agent.env
+ExecStart=/usr/bin/node --no-warnings /opt/ciqtek-zhiyu-dsh/services/relay-gateway/src/agent.mjs
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

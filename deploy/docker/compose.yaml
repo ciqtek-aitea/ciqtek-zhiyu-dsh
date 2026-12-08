@@ -1,0 +1,19 @@
+services:
+  relay-gateway:
+    image: node:24-alpine
+    container_name: dshbots-relay-gateway
+    restart: unless-stopped
+    working_dir: /app
+    command: ["node", "--no-warnings", "src/server.mjs"]
+    environment:
+      GATEWAY_HOST: 0.0.0.0
+      GATEWAY_PORT: "18788"
+      GATEWAY_DB_PATH: /state/hosts.sqlite
+      GATEWAY_MAX_BODY_BYTES: "26214400"
+      GATEWAY_RATE_LIMIT_PER_MIN: "300"
+      GATEWAY_MAX_STREAMS_PER_HOST: "32"
+    volumes:
+      - ../../services/relay-gateway:/app:ro
+      - /data/dshbots-gateway:/state
+    ports:
+      - "127.0.0.1:18788:18788"

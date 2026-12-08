@@ -1,0 +1,45 @@
+# 知遇招聘项目工作区（Zhiyu Recruiting Workspace）
+
+本工作区用于国仪量子（CIQTEK）AI 辅助四平台（**猎聘 / BOSS直聘 / 智联招聘 / 前程无忧 51job**）完整寻聘、候选人沟通/收集原件、职位管理、初筛留痕与知遇审阅台流转。
+
+## 当前权限模式：四平台完整读写已放开（2026-12-07 主人已明确授权）
+
+- **本地共享 HR 工作区路径**：`~/.local/share/zhiyu-workbench`（四平台共用工作区根目录，各自独立读写 `招聘配置/<platform>/当前配置.json` 与独立 SQLite 账本，绝不串库）
+- **本机四平台协议 CLI 入口**：
+  - 猎聘：`node ${RECRUITING_SKILLS_DIR}/packages/liepin/bin/recruit-liepin.mjs --workspace ~/.local/share/zhiyu-workbench <subcommand>`
+  - BOSS：`node ${RECRUITING_SKILLS_DIR}/packages/boss/bin/recruit-boss.mjs --workspace ~/.local/share/zhiyu-workbench <subcommand>`
+  - 智联：`node ${RECRUITING_SKILLS_DIR}/packages/zhilian/bin/recruit-zhilian.mjs --workspace ~/.local/share/zhiyu-workbench <subcommand>`
+  - 前程无忧：`node ${RECRUITING_SKILLS_DIR}/packages/51job/bin/recruit-51job.mjs --workspace ~/.local/share/zhiyu-workbench <subcommand>`
+
+### 1. 优先使用原生招聘工具（`@ciqtek/dsh-plugin-recruiting`，共 27 个）
+- **通用跨平台核心工具（16 个，均接受 `platform: "liepin" | "boss" | "zhilian" | "51job"`）**：
+  - `recruit_channel_whoami` / `recruit_channel_jobs` / `recruit_channel_quota`：核验账号、职位与商业额度（`jobs` 自动保留下线岗位并标注已配置的「岗位提示词」）
+  - `recruit_channel_recommend` / `recruit_channel_search`：**逐页深翻 + 卡片仅作宽召回**——先翻 1 页并结合岗位提示词做宽召回初滤；合适人选不足时传 `resume: true` 沿 SQLite 断点游标续翻下一页，直至满足目标或 `exhausted: true`；`search` 支持 `schemaOnly: true` 离线查筛选项字典
+  - `recruit_channel_inbox` / `recruit_channel_conversations` / `recruit_channel_history`：读取未读会话快照、按条件筛选沟通会话列表（支持职位/未读及智联全部状态分栏与标签透传）、读取单人完整聊天消息记录（均精简投影防撑爆上下文）
+  - `recruit_channel_resume`：**打招呼前必读完整在线简历全文**——读取指定候选人完整在线简历全文，后端自动 100% 无损归档入「招聘审阅台」留痕人才库并实时推进当前批次（按 `${platform}:${uid}` 隔离；猎聘与前程无忧查看简历需传 `execute: true`，前程无忧严格逐人读取，严禁批量）
+  - `recruit_channel_attachments` / `recruit_channel_download`：查询附件原件元数据，以及**下载候选人本人 PDF/Word 附件简历原件**并自动校验 SHA-256 与文件完整性、归档为 `original_attachment/verified=true` 实时推入「招聘审阅台」（审阅台自动优先直出原件 PDF 并解锁知遇推送）
+  - `recruit_channel_request_attachment` / `recruit_channel_send` / `recruit_channel_greet` / `recruit_channel_mark_read`：聊天受控写操作原生工具（默认安全预览，`execute: true` 执行；全程受通道互斥锁、固定 `requestId` 幂等与退出码 4 保护；`recruit_channel_greet` 严格执行“先读完整在线简历全文”代码级硬门禁）
+  - `recruit_channel_cursors`：本地零网络查看或重置（`reset: true`）各岗位/渠道的 SQLite 翻页游标进度
+- **猎聘兼容工具（8 个）**：`recruit_liepin_whoami` / `jobs` / `quota` / `recommend` / `search` / `resume` / `attachments` / `cursors` 与跨平台工具保持完全兼容。
+- **跨平台共享审阅与导入工具（3 个）**：
+  - `recruit_job_prompt_get`：**岗位提示词优先**——对任意平台任意岗位做推荐、搜索、简历评审或落盘前，优先读取 HR 在「招聘审阅台」保存的该岗位专属「岗位提示词」（或核对 `jobs` / `recommend` / `search` 自动挂载的 `jobPrompt`），严格以此为准。
+  - `recruit_round_save_review`：**默认按 `uid` 增量合并分批落盘（防超输出 token 上限）**——同轮次多次调用不会覆盖之前已保存的候选人；**每次调用最多落盘 5 位候选人（建议 3–5 人/批）**，严禁一次性塞入 10–20 人导致输出截断，优先只落盘已读取完整在线简历全文的候选人。
+  - `recruit_workbench_import_resumes`：**外部抓取目录离线入库**——支持导入在线简历 JSON 及已下载的 PDF/Word 附件原件与下载回执，无损归档入「招聘审阅台」归批留痕。
+
+### 1.5 审阅台强制关联红线（严禁绕开原生工具抓简历）
+- 严格遵循用户指令：用户要求收集**附件简历原件**时，调用 `recruit_channel_attachments` → `recruit_channel_download`（或按需 `recruit_channel_request_attachment`）自动校验并归档 PDF/Word 原件入台；用户要求抓**在线简历**时调用 `recruit_channel_resume`；
+- 1~20 人小批量抓取**严禁手写 bash/node 脚本绕开原生工具**，让右侧「招聘审阅台」实时出现转动圆圈「正在抓取简历 / 正在下载附件简历原件」批次并逐人入库；超大批量使用脚本抓取后必须通过 `recruit_workbench_import_resumes` 导入审阅台，绝不可只导出 `.md`/`.csv` 文件。
+
+### 2. 防上下文膨胀规范（强制执行）
+- **严禁使用 Shell / bash 去检索、grep 或读取 `recruiting-skills` 源码文件（如 `store.mjs`、`cli/*.mjs` 等）来猜测 `candidateRef` 或内部字段格式**！所有 `recommend` / `search` / `resume` / `attachments` 工具返回中均已显式给出标准 `candidateRef`、`uid` 与 `platform`，直接使用即可。
+- 若单条长会话持续多轮深挖导致上下文占用过高，优先按轮次分批落盘后新开干净会话继续（所有已读简历、翻页游标与评审结论均持久化在本地账本，新会话零丢失）。
+
+### 3. 四平台写操作与职位管理（已放开，按用户指令执行）
+- 支持通过对应平台协议 CLI 执行合法寻聘与职位管理操作（`greet`、`send`、`request-attachment`、`download`、`mark-read`、职位生命周期管理等）；
+- 严格遵守平台串行节流、固定 `requestId` 幂等与商业额度保护；涉及高影响动作（如大量扣点或下架在招正式岗位）先简短向用户确认范围再执行。
+
+### 4. 必须严守的 4 条全平台底层红线
+1. **绝不反向写浏览器 Cookie**：严禁调用 `cookies.set` / `setCookies`；登录态仅从桌面内置浏览器（`persist:dsh-recruit-{liepin,boss,zhilian,51job}`）严格单向读取。
+2. **未读完整在线简历全文禁止打招呼**：四平台所有 `greet --execute` / `contact-batch --execute` / `round contacts --execute` 均受插件代码级硬门禁拦截——必须先调用 `recruit_channel_resume`（或 `recruit_liepin_resume`）读完并归档完整在线简历全文，对照「岗位提示词」核验通过后才能打招呼。
+3. **证据逐字溯源**：写入 `recruit_round_save_review` 时，每条 `sourceQuote` 必须为简历原文逐字子串，不得编造学历/院校/年限/附件；原文未体现项写入 `gaps` 标明「简历未体现/待核实」。
+4. **知遇推送走审阅台策略 2 门禁**：`screening_upload_batch` / `screening_upload_material` 严禁静默调用，须由 HR 在「招聘审阅台」核验本人附件原件并预览确认后触发；遇风控/掉线/退出码 4 未知态立即暂停，提示 HR 在「招聘渠道」人工处理或只读对账。

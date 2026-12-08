@@ -1,0 +1,283 @@
+import 'dart:async';
+
+import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:material_ui/material_ui.dart';
+
+import '../l10n/app_localizations.dart';
+import '../push/push_state.dart';
+import '../state/providers.dart';
+import 'apps_page.dart';
+import 'board_tab.dart';
+import 'bots_page.dart';
+import 'chat_page.dart';
+import 'computers_page.dart';
+import 'connect_error.dart';
+import 'manage_widgets.dart';
+import 'memory_page.dart';
+import 'schedules_page.dart';
+import 'settings_page.dart';
+import 'task_page.dart';
+import 'teams_page.dart';
+import 'theme.dart';
+import 'usage_page.dart';
+import 'waiting_tab.dart';
+
+const String kAppVersion = '0.1.0';
+
+/// Four tabs as the plan has them: Chat (the bots, then a chat), Waiting (questions and tasks that need the person),
+/// the board (cards by project, and the tasks behind them) and More.
+class HomeShell extends ConsumerStatefulWidget {
+  const HomeShell({super.key});
+
+  @override
+  ConsumerState<HomeShell> createState() => _HomeShellState();
+}
+
+class _HomeShellState extends ConsumerState<HomeShell> {
+  int _tab = 0;
+
+  /// Tabs opened so far: the board reads its cards only once it has been looked at.
+  final Set<int> _seen = {0};
+  StreamSubscription<Map<String, String>>? _taps;
+
+  @override
+  void initState() {
+    super.initState();
+    _taps = ref.read(nativePushProvider)?.taps().listen(_opened);
+  }
+
+  @override
+  void dispose() {
+    _taps?.cancel();
+    super.dispose();
+  }
+
+  /// A tapped notification: its computer becomes the one in use, then its page opens over the tabs.
+  Future<void> _opened(Map<String, String> route) async {
+    final computers = ref.read(computersProvider.notifier);
+    final id = route['computer'] ?? '';
+    final known = (await ref.read(computersProvider.future)).list.any((c) => c.id == id);
+    if (!known || !mounted) return;
+    if (ref.read(computersProvider).value?.activeId != id) await computers.use(id);
+    final target = PushTarget.of(route);
+    if (!mounted || target == null) return;
+    Navigator.of(context).popUntil((r) => r.isFirst);
+    switch (target) {
+      case WaitingTarget():
+        setState(() => _tab = 1);
+      case TaskTarget(:final ticketId):
+        setState(() => _tab = 1);
+        unawaited(Navigator.of(context).push(MaterialPageRoute<void>(builder: (_) => TaskPage(ticketId: ticketId))));
+      case ChatTarget(:final botId):
+        setState(() => _tab = 0);
+        openChat(context, botId);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final l = AppLocalizations.of(context);
+    final computers = ref.watch(computersProvider);
+    final active = computers.value?.active;
+    if (computers.isLoading && active == null) return const Scaffold(body: Center(child: CircularProgressIndicator()));
+    if (active == null) return const WelcomePage();
+    final waiting = ref.watch(botsProvider.select((v) => v.state?.waiting ?? 0));
+    // The app icon shows what Waiting does; notifications set it while the app is closed.
+    ref.listen(botsProvider.select((v) => v.state?.waiting), (_, n) {
+      if (n != null) unawaited(ref.read(nativePushProvider)?.setBadge(n).catchError((_) {}));
+    });
+    final titles = [l.tabChat, l.tabWaiting, l.tabBoard, l.tabMore];
+    return Scaffold(
+      appBar: AppBar(
+        centerTitle: false,
+        titleSpacing: 20,
+        toolbarHeight: 58,
+        title: Text(titles[_tab], style: Theme.of(context).textTheme.headlineSmall),
+        actions: [
+          Padding(padding: const EdgeInsets.only(right: 12), child: ComputerPill(name: active.name, onTap: () => openComputers(context))),
+        ],
+      ),
+      body: IndexedStack(
+        index: _tab,
+        children: [
+          const ChatTab(),
+          const ConnectedTab(child: WaitingTab()),
+          _seen.contains(2) ? const ConnectedTab(child: BoardTab()) : const SizedBox.shrink(),
+          const MoreTab(),
+        ],
+      ),
+      bottomNavigationBar: DecoratedBox(
+        decoration: BoxDecoration(border: Border(top: BorderSide(color: Theme.of(context).colorScheme.outlineVariant, width: 0.5))),
+        child: NavigationBar(
+          selectedIndex: _tab,
+          onDestinationSelected: (i) => setState(() {
+            _tab = i;
+            _seen.add(i);
+          }),
+          destinations: [
+            NavigationDestination(icon: const Icon(Icons.chat_bubble_outline_rounded), selectedIcon: const Icon(Icons.chat_bubble_rounded), label: l.tabChat),
+            NavigationDestination(
+              icon: Badge(isLabelVisible: waiting > 0, label: Text('$waiting'), child: const Icon(Icons.inbox_outlined)),
+              selectedIcon: Badge(isLabelVisible: waiting > 0, label: Text('$waiting'), child: const Icon(Icons.inbox)),
+              label: l.tabWaiting,
+            ),
+            NavigationDestination(icon: const Icon(Icons.view_kanban_outlined), selectedIcon: const Icon(Icons.view_kanban_rounded), label: l.tabBoard),
+            NavigationDestination(icon: const Icon(Icons.more_horiz_rounded), label: l.tabMore),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+/// The computer the app is on, at the top right: a dot for how the link stands (green up, amber connecting, red
+/// down), its name; a tap switches computers.
+class ComputerPill extends ConsumerWidget {
+  const ComputerPill({super.key, required this.name, required this.onTap});
+
+  final String name;
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final cs = Theme.of(context).colorScheme;
+    final conn = ref.watch(connectionProvider);
+    final dot = conn.hasError && !conn.isLoading
+        ? cs.error
+        : (conn.isLoading || conn.value == null ? const Color(0xFFF5A524) : const Color(0xFF30B566));
+    return Material(
+      color: cs.surfaceContainerLowest,
+      shape: StadiumBorder(side: BorderSide(color: cs.outlineVariant)),
+      child: InkWell(
+        customBorder: const StadiumBorder(),
+        onTap: onTap,
+        child: Padding(
+          padding: const EdgeInsets.fromLTRB(10, 6, 6, 6),
+          child: Row(mainAxisSize: MainAxisSize.min, children: [
+            Container(width: 8, height: 8, decoration: BoxDecoration(color: dot, shape: BoxShape.circle)),
+            const SizedBox(width: 7),
+            ConstrainedBox(
+              constraints: const BoxConstraints(maxWidth: 150),
+              child: Text(name, maxLines: 1, overflow: TextOverflow.ellipsis, style: TextStyle(fontSize: 13.5, fontWeight: FontWeight.w600, color: cs.onSurface)),
+            ),
+            Icon(Icons.unfold_more_rounded, size: 18, color: cs.onSurfaceVariant),
+          ]),
+        ),
+      ),
+    );
+  }
+}
+
+/// The bot list, or where connecting stands.
+class ChatTab extends ConsumerWidget {
+  const ChatTab({super.key});
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final link = ref.watch(currentLinkProvider);
+    return ConnectedTab(child: link == null ? const SizedBox.shrink() : BotsPage(link: link));
+  }
+}
+
+/// A tab that needs the link: where connecting stands until it is up, or why it failed with a retry.
+class ConnectedTab extends ConsumerWidget {
+  const ConnectedTab({super.key, required this.child});
+
+  final Widget child;
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final l = AppLocalizations.of(context);
+    final conn = ref.watch(connectionProvider);
+    if (conn.hasError && !conn.isLoading) {
+      return ConnectErrorView(error: conn.error!, onRetry: () => ref.read(connectionProvider.notifier).reconnect());
+    }
+    if (conn.isLoading || conn.value == null) {
+      return Center(
+        child: Column(mainAxisSize: MainAxisSize.min, children: [const CircularProgressIndicator(), const SizedBox(height: 16), Text(l.connecting)]),
+      );
+    }
+    return child;
+  }
+}
+
+class MoreTab extends StatelessWidget {
+  const MoreTab({super.key});
+
+  @override
+  Widget build(BuildContext context) {
+    final l = AppLocalizations.of(context);
+    return ListView(
+      padding: const EdgeInsets.only(top: 8, bottom: 24),
+      children: [
+        Group(indent: 62, children: [
+          MoreRow(icon: Icons.groups_rounded, color: const Color(0xFF4D6BFE), title: l.teams, onTap: () => unawaited(push<void>(context, const TeamsPage()))),
+          MoreRow(icon: Icons.widgets_rounded, color: const Color(0xFF10B981), title: l.appsTitle, onTap: () => unawaited(push<void>(context, const AppsPage()))),
+          MoreRow(icon: Icons.schedule_rounded, color: const Color(0xFFF59E0B), title: l.scheduler, onTap: () => unawaited(push<void>(context, const SchedulesPage()))),
+          MoreRow(icon: Icons.psychology_alt_rounded, color: const Color(0xFFEC4899), title: l.memory, onTap: () => unawaited(push<void>(context, const MemoryHomePage()))),
+          MoreRow(icon: Icons.insights_rounded, color: const Color(0xFF7C5CFF), title: l.usage, onTap: () => unawaited(push<void>(context, const UsagePage()))),
+        ]),
+        const SizedBox(height: 20),
+        Group(indent: 62, children: [
+          MoreRow(icon: Icons.tune_rounded, color: const Color(0xFF64748B), title: l.settingsTitle, onTap: () => unawaited(push<void>(context, const SettingsPage()))),
+          MoreRow(icon: Icons.computer_rounded, color: const Color(0xFF5B6B85), title: l.computers, onTap: () => openComputers(context)),
+        ]),
+        Padding(
+          padding: const EdgeInsets.all(24),
+          child: Text(l.appVersion(kAppVersion), textAlign: TextAlign.center, style: Theme.of(context).textTheme.bodySmall?.copyWith(color: Theme.of(context).colorScheme.outline)),
+        ),
+      ],
+    );
+  }
+}
+
+/// A row of the More tab: a coloured square with its icon, as iOS Settings has, the title, a chevron.
+class MoreRow extends StatelessWidget {
+  const MoreRow({super.key, required this.icon, required this.color, required this.title, this.subtitle, this.trailing, this.onTap});
+
+  final IconData icon;
+  final Color color;
+  final String title;
+  final String? subtitle;
+  final Widget? trailing;
+  final VoidCallback? onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    final cs = Theme.of(context).colorScheme;
+    return ListTile(
+      onTap: onTap,
+      contentPadding: const EdgeInsets.only(left: 16, right: 12),
+      leading: Container(
+        width: 30,
+        height: 30,
+        decoration: BoxDecoration(color: color, borderRadius: BorderRadius.circular(8)),
+        child: Icon(icon, size: 18, color: Colors.white),
+      ),
+      title: Text(title, style: const TextStyle(fontSize: 16)),
+      subtitle: subtitle == null ? null : Text(subtitle!),
+      trailing: trailing ?? Icon(Icons.chevron_right_rounded, color: cs.outlineVariant),
+    );
+  }
+}
+
+/// First start: no computer yet.
+class WelcomePage extends StatelessWidget {
+  const WelcomePage({super.key});
+
+  @override
+  Widget build(BuildContext context) {
+    final l = AppLocalizations.of(context);
+    return Scaffold(
+      appBar: AppBar(title: Text(l.appTitle)),
+      body: ListView(
+        padding: const EdgeInsets.all(16),
+        children: [
+          Text(l.noComputers, style: Theme.of(context).textTheme.bodyLarge),
+          const SizedBox(height: 16),
+          ...addComputerChoices(context),
+        ],
+      ),
+    );
+  }
+}

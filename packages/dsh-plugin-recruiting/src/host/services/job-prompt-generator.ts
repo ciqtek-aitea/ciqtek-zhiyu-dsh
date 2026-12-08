@@ -1,0 +1,689 @@
+import type {
+  JobPromptGenerateRequest,
+  JobPromptGenerateResponse,
+  JobPromptPlatform
+} from '../../shared/types.js'
+import type { TalentPoolStore } from './talent-pool-store.js'
+
+export interface DshLlmProviderInfoLike {
+  readonly id: string
+  readonly name: string
+}
+
+export interface DshLlmModelInfoLike {
+  readonly provider: string
+  readonly id: string
+  readonly name: string
+  readonly description?: string
+}
+
+export type DshLlmStreamChunkLike =
+  | { type: 'block-start'; index: number; blockType: string }
+  | { type: 'text-delta'; index: number; text: string }
+  | { type: 'reasoning-delta'; index: number; text: string }
+  | { type: 'block-end'; index: number; block: { type: string; text?: string } }
+  | {
+      type: 'finish'
+      reason: { kind: string; failure?: { message?: string; code?: string } }
+    }
+  | { type: string; [key: string]: unknown }
+
+export interface DshLlmGenerateOptionsLike {
+  provider: string
+  model: string
+  system?: string
+  messages: Array<{
+    readonly role: 'user'
+    readonly content: Array<{ readonly type: 'text'; readonly text: string }>
+  }>
+  maxTokens?: number
+  temperature?: number
+  signal?: AbortSignal
+  [key: string]: unknown
+}
+
+export interface DshLlmPreparedCallLike {
+  readonly config: Record<string, unknown>
+  stream: (options: DshLlmGenerateOptionsLike) => AsyncIterable<DshLlmStreamChunkLike>
+}
+
+export interface DshLlmModelInfoRuntimeLike {
+  readonly defaultMaxTokens?: number
+  readonly reasoning?: {
+    readonly efforts?: ReadonlyArray<{ readonly id: string }>
+    readonly defaultEffort?: string
+  }
+  readonly context?: {
+    readonly maxOutputTokens?: number
+  }
+}
+
+export interface DshLlmServiceLike {
+  listProviders: () => readonly DshLlmProviderInfoLike[]
+  listModels: (provider: string) => Promise<readonly DshLlmModelInfoLike[]>
+  prepareCall?: (
+    config: { provider: string; model: string; maxTokens?: number; reasoningEffort?: string },
+    signal?: AbortSignal,
+    configure?: (
+      controls: { maxTokens?: number; reasoningEffort?: string },
+      modelInfo: DshLlmModelInfoRuntimeLike
+    ) => { maxTokens?: number; reasoningEffort?: string }
+  ) => Promise<DshLlmPreparedCallLike>
+  stream: (options: DshLlmGenerateOptionsLike) => AsyncIterable<DshLlmStreamChunkLike>
+}
+
+export interface DshSettingsServiceLike {
+  describe?: (options?: { redactSecrets?: boolean }) => ReadonlyArray<{
+    ns?: string
+    value?: unknown
+  }>
+}
+
+export interface DshAgentsServiceLike {
+  list?: () => Iterable<{
+    model?: { current?: () => { provider?: string; model?: string } | undefined }
+    options?: { provider?: string; model?: string }
+  }>
+}
+
+export interface JobPromptGenerateRuntimeContext {
+  input: Required<Pick<JobPromptGenerateRequest, 'jobTitle' | 'platform'>> & {
+    jobId: string | null
+    currentPrompt: string
+    extraHint: string
+  }
+  mode: 'create' | 'polish'
+  systemPrompt: string
+  userPrompt: string
+  candidateSnippets: string[]
+}
+
+export type CustomJobPromptGeneratorFn = (
+  context: JobPromptGenerateRuntimeContext,
+  signal: AbortSignal
+) => Promise<{ prompt: string; provider: string; model: string }>
+
+export interface JobPromptGeneratorOptions {
+  talentPoolStore?: TalentPoolStore
+  getLlm?: () => DshLlmServiceLike | null | undefined
+  getSettings?: () => DshSettingsServiceLike | null | undefined
+  getAgents?: () => DshAgentsServiceLike | null | undefined
+  customGenerator?: CustomJobPromptGeneratorFn
+  timeoutMs?: number
+}
+
+export class JobPromptGeneratorError extends Error {
+  readonly code: string
+  readonly status: number
+
+  constructor(code: string, status: number, message: string) {
+    super(message)
+    this.name = 'JobPromptGeneratorError'
+    this.code = code
+    this.status = status
+  }
+}
+
+const DEFAULT_TIMEOUT_MS = 90_000
+const DEFAULT_MAX_TOKENS = 8_192
+const MAX_PROMPT_CHARS = 20_000
+
+function pickLightestReasoningEffort(
+  modelInfo: DshLlmModelInfoRuntimeLike
+): string | undefined {
+  const efforts = modelInfo.reasoning?.efforts
+  if (!Array.isArray(efforts) || efforts.length === 0) return undefined
+  const preferredOrder = ['none', 'off', 'disabled', 'minimal', 'low', 'medium']
+  for (const wanted of preferredOrder) {
+    const hit = efforts.find((e) => typeof e?.id === 'string' && e.id.toLowerCase() === wanted)
+    if (hit) return hit.id
+  }
+  return modelInfo.reasoning?.defaultEffort ?? efforts[0]?.id
+}
+
+const SYSTEM_PROMPT_CREATE = [
+  '你是资深技术招聘与简历初筛专家，正在为 HR 撰写给 AI 招聘助手使用的「岗位提示词」。',
+  '请直接输出一段结构清晰、可直接粘贴保存的纯文本「岗位筛选与审阅提示词」，严禁输出开场寒暄、解释说明或 Markdown 代码块（不要用 ``` 包裹）。',
+  '必须包含以下 4 个部分（用简洁中文编号列出，条理清晰、可执行）：',
+  '1. 核心聚焦方向与硬门槛（明确核心技术/业务能力、学历或经验底线，不编造未提供的硬性条件）',
+  '2. 检索同义词 / 可迁移背景与卡片宽召回要点（给出同类岗位常见别称、上下游可迁移方向，提醒高阶或细分岗位勿仅凭卡片字面头衔误杀）',
+  '3. 优先加分项（贴合该岗位场景的行业、产品交付或项目深度特征）',
+  '4. 明确排除项与在线简历全文初筛核查重点（列出常见易误判背景、需在完整简历中重点核查的经历细节与缺项提醒）'
+].join('\n')
+
+const SYSTEM_PROMPT_POLISH = [
+  '你是资深技术招聘与简历初筛专家，正在帮 HR 润色并完善已有的「岗位提示词」。',
+  '请保留 HR 原有硬要求与业务偏好不丢失，结合补充说明对其进行结构化润色与补全。',
+  '直接输出一段可直接粘贴保存的纯文本「岗位筛选与审阅提示词」，严禁输出开场寒暄、改动说明或 Markdown 代码块（不要用 ``` 包裹）。',
+  '输出应清晰覆盖以下 4 个部分：',
+  '1. 核心聚焦方向与硬门槛',
+  '2. 检索同义词 / 可迁移背景与卡片宽召回要点（避免高阶/细分岗位仅凭字面头衔误杀）',
+  '3. 优先加分项',
+  '4. 明确排除项与在线简历全文初筛核查重点'
+].join('\n')
+
+function sanitizePii(text: string): string {
+  return text
+    .replace(/(?<!\d)1[3-9]\d{9}(?!\d)/g, '[已脱敏号码]')
+    .replace(/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g, '[已脱敏邮箱]')
+    .replace(/\s+/g, ' ')
+    .trim()
+}
+
+function stripCodeFences(raw: string): string {
+  let text = raw.trim()
+  const fenceMatch = /^```[a-zA-Z0-9_-]*\r?\n([\s\S]*?)\r?\n```$/.exec(text)
+  if (fenceMatch) {
+    text = fenceMatch[1].trim()
+  }
+  return text
+}
+
+function platformDisplayName(platform: JobPromptPlatform): string {
+  switch (platform) {
+    case 'liepin':
+      return '猎聘'
+    case 'boss':
+      return 'BOSS直聘'
+    case 'zhilian':
+      return '智联招聘'
+    case '51job':
+      return '前程无忧'
+    case 'all':
+      return '全平台'
+  }
+}
+
+function extractRoutesFromObject(
+  value: unknown,
+  registeredProviderIds: ReadonlySet<string>,
+  out: Array<{ provider: string; model: string }> = [],
+  depth = 0
+): Array<{ provider: string; model: string }> {
+  if (depth > 4 || !value || typeof value !== 'object') return out
+  if (Array.isArray(value)) {
+    for (const entry of value) {
+      extractRoutesFromObject(entry, registeredProviderIds, out, depth + 1)
+    }
+    return out
+  }
+  const obj = value as Record<string, unknown>
+  const directProvider =
+    typeof obj.provider === 'string'
+      ? obj.provider.trim()
+      : typeof obj.defaultProvider === 'string'
+        ? obj.defaultProvider.trim()
+        : ''
+  const directModel =
+    typeof obj.model === 'string'
+      ? obj.model.trim()
+      : typeof obj.defaultModel === 'string'
+        ? obj.defaultModel.trim()
+        : ''
+  if (directProvider && directModel && registeredProviderIds.has(directProvider)) {
+    out.push({ provider: directProvider, model: directModel })
+  }
+  for (const [k, v] of Object.entries(obj)) {
+    if (k === 'secrets' || k === 'schema') continue
+    extractRoutesFromObject(v, registeredProviderIds, out, depth + 1)
+  }
+  return out
+}
+
+function providerPreferenceRank(id: string): number {
+  const lower = id.toLowerCase()
+  if (lower === 'cas') return 0
+  if (lower.includes('cas')) return 1
+  if (lower === 'deepseek-account') return 2
+  if (lower === 'deepseek-official' || lower === 'deepseek') return 4
+  if (lower.includes('deepseek')) return 3
+  return 2
+}
+
+function modelPreferenceRank(id: string): number {
+  const lower = id.toLowerCase()
+  if (lower.includes('deepseek') && lower.includes('flash')) return 0
+  if (lower.includes('deepseek') && (lower.includes('chat') || lower.includes('v3') || lower.includes('v4'))) {
+    return 1
+  }
+  if (lower.includes('deepseek')) return 2
+  if (lower.includes('gpt-4') || lower.includes('gpt-5') || lower.includes('claude')) return 3
+  if (lower.includes('image') || lower.includes('embedding') || lower.includes('tts') || lower.includes('whisper')) {
+    return 9
+  }
+  return 5
+}
+
+function isFallbackableRouteError(err: unknown): boolean {
+  if (err instanceof JobPromptGeneratorError) {
+    if (err.code === 'LLM_TIMEOUT') return false
+    if (err.code === 'LLM_EMPTY_RESPONSE') return true
+  }
+  const msg = (err instanceof Error ? err.message : String(err)).toLowerCase()
+  return (
+    msg.includes('no api key') ||
+    msg.includes('api key') ||
+    msg.includes('api_key') ||
+    msg.includes('not configured') ||
+    msg.includes('unauthorized') ||
+    msg.includes('unauthenticated') ||
+    msg.includes('no_adapter') ||
+    msg.includes('no adapter') ||
+    msg.includes('model_not_found') ||
+    msg.includes('无可用渠道') ||
+    msg.includes('no channel') ||
+    msg.includes('not_found') ||
+    msg.includes('404:') ||
+    msg.includes('auth') ||
+    msg.includes('401') ||
+    msg.includes('403')
+  )
+}
+
+async function resolveCandidateLlmRoutes(
+  llm: DshLlmServiceLike,
+  settings?: DshSettingsServiceLike | null,
+  agents?: DshAgentsServiceLike | null
+): Promise<Array<{ provider: string; model: string }>> {
+  const providers = llm.listProviders()
+  if (!providers || providers.length === 0) {
+    throw new JobPromptGeneratorError(
+      'LLM_UNAVAILABLE',
+      503,
+      '当前 DSH 未注册可用的语言模型服务（ctx.llm 无可用 provider），请先在模型设置中启用后再试。'
+    )
+  }
+
+  const registeredIds = new Set(providers.map((p) => p.id))
+  const routes: Array<{ provider: string; model: string }> = []
+  const seen = new Set<string>()
+  const pushUnique = (route: { provider: string; model: string }) => {
+    const key = `${route.provider}::${route.model}`
+    if (seen.has(key)) return
+    seen.add(key)
+    routes.push(route)
+  }
+
+  // 1a. Active DSH Agent/session current model selection
+  try {
+    const activeAgents = agents?.list?.()
+    if (activeAgents) {
+      for (const agent of activeAgents) {
+        const current = agent.model?.current?.()
+        if (
+          current?.provider &&
+          current?.model &&
+          registeredIds.has(current.provider)
+        ) {
+          pushUnique({ provider: current.provider, model: current.model })
+        }
+        if (
+          agent.options?.provider &&
+          agent.options?.model &&
+          registeredIds.has(agent.options.provider)
+        ) {
+          pushUnique({ provider: agent.options.provider, model: agent.options.model })
+        }
+      }
+    }
+  } catch {
+    // Non-fatal fallback
+  }
+
+  // 1b. Redacted DSH Settings descriptors (NEVER touches credentials), preferring `cas` / configured providers
+  try {
+    const descriptors = settings?.describe?.({ redactSecrets: true })
+    if (descriptors && descriptors.length > 0) {
+      const settingsRoutes: Array<{ provider: string; model: string }> = []
+      for (const desc of descriptors) {
+        extractRoutesFromObject(desc.value, registeredIds, settingsRoutes)
+      }
+      settingsRoutes.sort(
+        (a, b) => providerPreferenceRank(a.provider) - providerPreferenceRank(b.provider)
+      )
+      for (const hit of settingsRoutes) {
+        pushUnique(hit)
+      }
+    }
+  } catch {
+    // Non-fatal fallback
+  }
+
+  // 2. Fallback to all registered providers preferring `cas` / configured providers before unauthenticated defaults
+  const sortedProviders = [...providers].sort(
+    (a, b) => providerPreferenceRank(a.id) - providerPreferenceRank(b.id)
+  )
+
+  for (const provider of sortedProviders) {
+    try {
+      const models = await llm.listModels(provider.id)
+      const validModels = models
+        .filter((m) => typeof m.id === 'string' && m.id.trim().length > 0)
+        .sort((a, b) => modelPreferenceRank(a.id) - modelPreferenceRank(b.id))
+      for (const m of validModels.slice(0, 6)) {
+        pushUnique({ provider: provider.id, model: m.id.trim() })
+      }
+    } catch {
+      // Try next registered provider
+    }
+  }
+
+  if (routes.length === 0) {
+    throw new JobPromptGeneratorError(
+      'LLM_UNAVAILABLE',
+      503,
+      '当前 DSH 已注册的模型服务均未返回可用模型列表，请检查模型配置后重试。'
+    )
+  }
+
+  return routes
+}
+
+async function collectTextFromStream(stream: AsyncIterable<DshLlmStreamChunkLike>): Promise<string> {
+  const deltaByIndex = new Map<number, string>()
+  const finalByIndex = new Map<number, string>()
+  const orderedIndices: number[] = []
+
+  const recordIndex = (idx: number) => {
+    if (!orderedIndices.includes(idx)) {
+      orderedIndices.push(idx)
+    }
+  }
+
+  let terminalFailure: { kind: string; message?: string; code?: string } | null = null
+
+  for await (const chunk of stream) {
+    if (!chunk || typeof chunk !== 'object') continue
+    if ((chunk.type === 'text-delta' || chunk.type === 'text') && typeof chunk.text === 'string') {
+      const idx = typeof chunk.index === 'number' ? chunk.index : 0
+      recordIndex(idx)
+      deltaByIndex.set(idx, (deltaByIndex.get(idx) ?? '') + chunk.text)
+    } else if (chunk.type === 'block-end') {
+      const block = chunk.block as { type?: string; text?: string } | undefined
+      if (block?.type === 'text' && typeof block.text === 'string') {
+        const idx = typeof chunk.index === 'number' ? chunk.index : 0
+        recordIndex(idx)
+        finalByIndex.set(idx, block.text)
+      }
+    } else if (chunk.type === 'finish') {
+      const reason = chunk.reason as
+        | { kind?: string; failure?: { message?: string; code?: string } }
+        | undefined
+      if (reason?.kind === 'error' || reason?.kind === 'aborted') {
+        terminalFailure = {
+          kind: reason.kind,
+          message: reason.failure?.message,
+          code: reason.failure?.code
+        }
+      }
+    }
+  }
+
+  if (terminalFailure) {
+    const isAborted =
+      terminalFailure.kind === 'aborted' || terminalFailure.code === 'ABORTED'
+    throw new JobPromptGeneratorError(
+      isAborted ? 'LLM_TIMEOUT' : 'LLM_REQUEST_FAILED',
+      isAborted ? 504 : 502,
+      isAborted
+        ? 'AI 撰写岗位提示词超时或已取消，请稍后重试。'
+        : `AI 模型调用失败：${terminalFailure.message || terminalFailure.code || '未知错误'}`
+    )
+  }
+
+  const parts: string[] = []
+  for (const idx of orderedIndices) {
+    const text = finalByIndex.get(idx) ?? deltaByIndex.get(idx) ?? ''
+    if (text) parts.push(text)
+  }
+  return parts.join('')
+}
+
+export class JobPromptGenerator {
+  private readonly talentPoolStore?: TalentPoolStore
+  private readonly getLlm?: () => DshLlmServiceLike | null | undefined
+  private readonly getSettings?: () => DshSettingsServiceLike | null | undefined
+  private readonly getAgents?: () => DshAgentsServiceLike | null | undefined
+  private readonly customGenerator?: CustomJobPromptGeneratorFn
+  private readonly timeoutMs: number
+
+  constructor(options: JobPromptGeneratorOptions = {}) {
+    this.talentPoolStore = options.talentPoolStore
+    this.getLlm = options.getLlm
+    this.getSettings = options.getSettings
+    this.getAgents = options.getAgents
+    this.customGenerator = options.customGenerator
+    this.timeoutMs = Math.max(1_000, options.timeoutMs ?? DEFAULT_TIMEOUT_MS)
+  }
+
+  private async collectCandidateContext(jobTitle: string): Promise<string[]> {
+    if (!this.talentPoolStore) return []
+    try {
+      const list = await this.talentPoolStore.listTalentPool({ jobTitle })
+      if (!list.items.length) return []
+      const snippets: string[] = []
+      for (const item of list.items.slice(0, 5)) {
+        const decisionText =
+          item.latestDecision === 'recommend'
+            ? '推荐'
+            : item.latestDecision === 'reject'
+              ? '不推荐'
+              : '待核'
+        const scorePart = typeof item.latestScore === 'number' ? `${item.latestScore}分` : ''
+        const summaryPart = item.latestSummary
+          ? sanitizePii(item.latestSummary).slice(0, 140)
+          : ''
+        const gapsPart = (item.latestGaps ?? [])
+          .slice(0, 3)
+          .map((g) => sanitizePii(g).slice(0, 60))
+          .filter(Boolean)
+          .join('；')
+        const line = [
+          `[${decisionText}${scorePart ? ` ${scorePart}` : ''}]`,
+          summaryPart ? `摘要：${summaryPart}` : '',
+          gapsPart ? `关注缺项：${gapsPart}` : ''
+        ]
+          .filter(Boolean)
+          .join(' ')
+        if (line) snippets.push(line)
+      }
+      return snippets
+    } catch {
+      return []
+    }
+  }
+
+  async generate(rawReq: JobPromptGenerateRequest): Promise<JobPromptGenerateResponse> {
+    const jobTitle = rawReq.jobTitle.trim()
+    const platform: JobPromptPlatform = rawReq.platform ?? 'liepin'
+    const jobId = rawReq.jobId?.trim() || null
+    const currentPrompt = (rawReq.currentPrompt ?? '').trim()
+    const extraHint = (rawReq.extraHint ?? '').trim()
+    const mode: 'create' | 'polish' = currentPrompt.length > 0 ? 'polish' : 'create'
+
+    const candidateSnippets = await this.collectCandidateContext(jobTitle)
+    const systemPrompt = mode === 'polish' ? SYSTEM_PROMPT_POLISH : SYSTEM_PROMPT_CREATE
+
+    const userLines: string[] = [
+      `目标岗位：${jobTitle}`,
+      `招聘平台：${platformDisplayName(platform)}${jobId ? `（职位 ID：${jobId}）` : ''}`,
+      `任务模式：${mode === 'polish' ? '在已有提示词基础上润色与结构化补全' : '从零起草该岗位专属筛选提示词'}`
+    ]
+
+    if (extraHint) {
+      userLines.push('', `HR 补充侧重点：${extraHint}`)
+    }
+
+    if (currentPrompt) {
+      userLines.push('', 'HR 当前已填写的岗位提示词（请保留其中核心硬要求）：', currentPrompt)
+    }
+
+    if (candidateSnippets.length > 0) {
+      userLines.push(
+        '',
+        '本岗位历史初筛留痕参考（已脱敏，仅用于提炼易误判点与核查重点）：',
+        ...candidateSnippets.map((s, idx) => `${idx + 1}. ${s}`)
+      )
+    }
+
+    const userPrompt = userLines.join('\n')
+
+    const controller = new AbortController()
+    const timer = setTimeout(() => {
+      controller.abort(new Error('JOB_PROMPT_GENERATE_TIMEOUT'))
+    }, this.timeoutMs)
+    timer.unref?.()
+
+    try {
+      let generatedText = ''
+      let provider = ''
+      let model = ''
+
+      if (this.customGenerator) {
+        const res = await this.customGenerator(
+          {
+            input: { jobTitle, jobId, platform, currentPrompt, extraHint },
+            mode,
+            systemPrompt,
+            userPrompt,
+            candidateSnippets
+          },
+          controller.signal
+        )
+        generatedText = res.prompt
+        provider = res.provider
+        model = res.model
+      } else {
+        const llm = this.getLlm?.()
+        if (!llm) {
+          throw new JobPromptGeneratorError(
+            'LLM_UNAVAILABLE',
+            503,
+            '当前运行环境未挂载 DSH 模型服务（ctx.llm 不可用），无法执行 AI 撰写；您仍可手动编辑并保存岗位提示词。'
+          )
+        }
+
+        const candidateRoutes = await resolveCandidateLlmRoutes(
+          llm,
+          this.getSettings?.(),
+          this.getAgents?.()
+        )
+
+        const messages: DshLlmGenerateOptionsLike['messages'] = [
+          {
+            role: 'user',
+            content: [{ type: 'text', text: userPrompt }]
+          }
+        ]
+
+        let lastError: unknown = null
+        let succeeded = false
+        for (let idx = 0; idx < candidateRoutes.length; idx += 1) {
+          const route = candidateRoutes[idx]
+          provider = route.provider
+          model = route.model
+          try {
+            let stream: AsyncIterable<DshLlmStreamChunkLike>
+            if (typeof llm.prepareCall === 'function') {
+              const prepared = await llm.prepareCall(
+                { provider, model, maxTokens: DEFAULT_MAX_TOKENS },
+                controller.signal,
+                (controls, modelInfo) => {
+                  const maxAllowed =
+                    typeof modelInfo?.context?.maxOutputTokens === 'number' &&
+                    modelInfo.context.maxOutputTokens > 0
+                      ? Math.min(DEFAULT_MAX_TOKENS, modelInfo.context.maxOutputTokens)
+                      : DEFAULT_MAX_TOKENS
+                  const effort = pickLightestReasoningEffort(modelInfo ?? {})
+                  return {
+                    ...controls,
+                    maxTokens: maxAllowed,
+                    ...(effort !== undefined ? { reasoningEffort: effort } : {})
+                  }
+                }
+              )
+              stream = prepared.stream({
+                ...prepared.config,
+                provider,
+                model,
+                system: systemPrompt,
+                messages,
+                signal: controller.signal
+              })
+            } else {
+              stream = llm.stream({
+                provider,
+                model,
+                maxTokens: DEFAULT_MAX_TOKENS,
+                system: systemPrompt,
+                messages,
+                signal: controller.signal
+              })
+            }
+
+            const candidateRaw = await collectTextFromStream(stream)
+            const candidateClean = stripCodeFences(candidateRaw).slice(0, MAX_PROMPT_CHARS)
+            if (!candidateClean) {
+              throw new JobPromptGeneratorError(
+                'LLM_EMPTY_RESPONSE',
+                502,
+                `AI 模型（${model}）返回了空内容（可能因思考 token 占满输出上限），请重试。`
+              )
+            }
+            generatedText = candidateClean
+            succeeded = true
+            break
+          } catch (routeErr) {
+            lastError = routeErr
+            const hasMore = idx + 1 < candidateRoutes.length
+            if (hasMore && !controller.signal.aborted && isFallbackableRouteError(routeErr)) {
+              continue
+            }
+            throw routeErr
+          }
+        }
+
+        if (!succeeded && lastError) {
+          throw lastError
+        }
+      }
+
+      const cleaned = stripCodeFences(generatedText).slice(0, MAX_PROMPT_CHARS)
+      if (!cleaned) {
+        throw new JobPromptGeneratorError(
+          'LLM_EMPTY_RESPONSE',
+          502,
+          'AI 模型返回了空内容，请补充一句岗位侧重点后重试。'
+        )
+      }
+
+      return {
+        prompt: cleaned,
+        mode,
+        provider,
+        model,
+        usedCandidateContextCount: candidateSnippets.length
+      }
+    } catch (err) {
+      if (err instanceof JobPromptGeneratorError) {
+        throw err
+      }
+      if (controller.signal.aborted) {
+        const timeoutSec = Math.max(1, Math.round(this.timeoutMs / 1000))
+        throw new JobPromptGeneratorError(
+          'LLM_TIMEOUT',
+          504,
+          `AI 撰写岗位提示词超时（超过 ${timeoutSec} 秒），请稍后重试。`
+        )
+      }
+      const msg = err instanceof Error ? err.message : String(err)
+      throw new JobPromptGeneratorError(
+        'LLM_REQUEST_FAILED',
+        502,
+        `AI 撰写岗位提示词失败：${msg}`
+      )
+    } finally {
+      clearTimeout(timer)
+    }
+  }
+}

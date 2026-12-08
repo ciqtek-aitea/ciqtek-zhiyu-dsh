@@ -1,0 +1,107 @@
+/* ==========================================================================
+   知遇 · AI 招聘插件套件 — Design Tokens (Gemini Visual QA Verified)
+   Compatible with DeepSeek Harness Desktop light/dark themes
+   ========================================================================== */
+
+:root,
+[data-theme="light"] {
+  --bg-rail: #f5f6f8;
+  --bg-canvas: #ffffff;
+  --bg-subtle: #f8f9fb;
+  --bg-elevated: #ffffff;
+  --bg-hover: #eef0f4;
+  --bg-active: #e6e9f0;
+  --bg-inset: #f1f3f6;
+  --bg-row-selected: #f2f5ff;
+  --bg-scrim: rgba(15, 18, 26, 0.42);
+
+  --border-subtle: #eceef2;
+  --border-default: #e1e4ea;
+  --border-strong: #cdd2dc;
+
+  --text-primary: #111318;
+  --text-secondary: #4e5564;
+  --text-muted: #828999;
+  --text-inverse: #ffffff;
+
+  --action-primary-bg: #15181f;
+  --action-primary-hover: #282d39;
+  --action-primary-text: #ffffff;
+  --accent-ai: #3b5bdb;
+  --accent-ai-soft: rgba(59, 91, 219, 0.09);
+  --accent-ai-border: rgba(59, 91, 219, 0.24);
+
+  --status-success: #15803d;
+  --status-success-bg: rgba(21, 128, 61, 0.09);
+  --status-success-border: rgba(21, 128, 61, 0.22);
+  --status-warning: #b45309;
+  --status-warning-bg: rgba(180, 83, 9, 0.1);
+  --status-warning-border: rgba(180, 83, 9, 0.26);
+  --status-danger: #c81e1e;
+  --status-danger-bg: rgba(200, 30, 30, 0.09);
+  --status-danger-border: rgba(200, 30, 30, 0.24);
+  --status-neutral: #5f6675;
+  --status-neutral-bg: rgba(95, 102, 117, 0.08);
+
+  --font-sans: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Inter", "PingFang SC", "Hiragino Sans GB", sans-serif;
+  --font-mono: "SF Mono", "JetBrains Mono", ui-monospace, Menlo, Consolas, monospace;
+  --inspector-w: 384px;
+}
+
+[data-theme="dark"],
+[data-ds-dark-theme],
+.dark {
+  --bg-rail: #0f1115;
+  --bg-canvas: #14171d;
+  --bg-subtle: #181c24;
+  --bg-elevated: #1c202a;
+  --bg-hover: #222733;
+  --bg-active: #293040;
+  --bg-inset: #101318;
+  --bg-row-selected: rgba(109, 141, 255, 0.11);
+  --bg-scrim: rgba(0, 0, 0, 0.62);
+
+  --border-subtle: #1f242f;
+  --border-default: #282e3b;
+  --border-strong: #394152;
+
+  --text-primary: #eceff4;
+  --text-secondary: #a1a9b8;
+  --text-muted: #6c7486;
+  --text-inverse: #111318;
+
+  --action-primary-bg: #eef1f6;
+  --action-primary-hover: #ffffff;
+  --action-primary-text: #111318;
+  --accent-ai: #7494ff;
+  --accent-ai-soft: rgba(116, 148, 255, 0.14);
+  --accent-ai-border: rgba(116, 148, 255, 0.3);
+
+  --status-success: #34d399;
+  --status-success-bg: rgba(52, 211, 153, 0.13);
+  --status-success-border: rgba(52, 211, 153, 0.28);
+  --status-warning: #fbbf24;
+  --status-warning-bg: rgba(251, 191, 36, 0.14);
+  --status-warning-border: rgba(251, 191, 36, 0.3);
+  --status-danger: #f87171;
+  --status-danger-bg: rgba(248, 113, 113, 0.14);
+  --status-danger-border: rgba(248, 113, 113, 0.3);
+  --status-neutral: #9ca3af;
+  --status-neutral-bg: rgba(156, 163, 175, 0.14);
+}
+
+.locked-no-att-badge {
+  background: repeating-linear-gradient(
+    -45deg,
+    var(--bg-inset),
+    var(--bg-inset) 4px,
+    var(--bg-subtle) 4px,
+    var(--bg-subtle) 8px
+  );
+  border: 1px solid var(--border-default);
+  color: var(--text-muted);
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}

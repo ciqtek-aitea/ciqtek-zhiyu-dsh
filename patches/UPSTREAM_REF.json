@@ -1,0 +1,37 @@
+{
+  "repository": "https://github.com/deepseek-ai/deepseek-harness.git",
+  "branch": "master",
+  "commitSha": "da0d9842537f4ce472691d53ad9467eaa5a0b0a8",
+  "commitDate": "2026-12-05 20:54:56 +0800",
+  "commitSubject": "Merge pull request #9900 from deepseek-harness/worktree-release-dsh-0.2.3-alpha.4",
+  "version": "0.2.3-alpha.4",
+  "localUpstreamDir": "./upstream/deepseek-harness",
+  "patchFile": "patches/dsh-desktop-recruiting-bridge.patch",
+  "patchStats": {
+    "productionFiles": 5,
+    "productionInsertions": 169,
+    "productionDeletions": 6,
+    "totalFilesWithTests": 6,
+    "totalInsertions": 485,
+    "totalDeletions": 6
+  },
+  "environment": {
+    "upstreamEnginesNode": "^24.22.3 || >=26.13.1",
+    "upstreamPackageManager": "pnpm@11.28.5",
+    "verifiedBuildNode": "v24.14.1",
+    "verifiedBuildNodePath": "~/.nvm/versions/node/v24.14.1/bin/node",
+    "verifiedPnpm": "11.28.5",
+    "verifiedPnpmCjs": "~/.dsh/dsh-runtimes/dsh-primary-runtime/dependencies/pnpm/bin/pnpm.cjs",
+    "macosKoffiLdflags": "-Wl,-undefined,dynamic_lookup",
+    "discoveredNvmNodes": [
+      "v20.20.2",
+      "v24.14.1"
+    ],
+    "discoveredDshPrimaryRuntimeNode": {
+      "version": "v24.21.0",
+      "path": "~/.dsh/dsh-runtimes/dsh-primary-runtime/dependencies/node/bin/node",
+      "caveat": "Code-signed with Hardened Runtime library validation; macOS blocks dlopen on third-party native addons such as @rolldown/binding-darwin-arm64 (different Team IDs). Use nvm v24.14.1 for vitest/tsdown/desktop builds."
+    },
+    "discoveredSystemNode": "v25.8.2"
+  }
+}

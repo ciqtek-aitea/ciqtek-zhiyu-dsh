@@ -1,0 +1,3 @@
+# Override root `lib/` ignore so source helper files under src/client/lib/ are tracked
+!src/client/lib/
+!src/client/lib/**

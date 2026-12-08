@@ -1,0 +1,2036 @@
+import path from 'node:path'
+import { z } from 'zod'
+import {
+  jobContextSchema,
+  jobPromptPlatformSchema,
+  platformIdSchema,
+  reviewCandidateSchema,
+  reviewRoundFileSchema
+} from '../shared/schemas.js'
+import type {
+  CandidateDecision,
+  JobPromptRecord,
+  PlatformId,
+  ReviewCandidate,
+  ReviewRoundFile
+} from '../shared/types.js'
+import { enforceRoundGrounding } from './grounding.js'
+import {
+  evaluatePreExecuteGuard,
+  executeWithPreExecuteGuard,
+  extractPlatformGreetExecuteTarget,
+  fullResumeRequiredErrorCode,
+  PreExecuteGuardBlockedError
+} from './guard-policy.js'
+import { CaptureBatchStore } from './services/capture-batch-store.js'
+import type { ChannelSessionCoordinator } from './services/channel-coordinator.js'
+import type { ConfigStore } from './services/config-store.js'
+import { extractLivePlatformJobs, JobPromptStore } from './services/job-prompt-store.js'
+import type { CliExecutionResult, NodeCliRunner } from './services/node-cli-runner.js'
+import { ingestResumeJsonFiles } from './services/shell-resume-ingestor.js'
+import { TalentPoolStore } from './services/talent-pool-store.js'
+
+export interface RecruitingToolDefinition<TOutputInput = Record<string, unknown>, TOutput = unknown> {
+  name: string
+  description: string
+  readOnly: boolean
+  inputSchema: z.ZodType<TOutputInput, z.ZodTypeDef, unknown>
+  execute: (input: TOutputInput) => Promise<TOutput>
+}
+
+export interface RecruitingToolsDependencies {
+  cliRunner: NodeCliRunner
+  coordinator: ChannelSessionCoordinator
+  configStore: ConfigStore
+  talentPoolStore?: TalentPoolStore
+  captureBatchStore?: CaptureBatchStore
+  jobPromptStore?: JobPromptStore
+}
+
+export const whoamiInputSchema = z.object({}).strict().default({})
+export const jobsInputSchema = z.object({}).strict().default({})
+export const quotaInputSchema = z.object({}).strict().default({})
+
+export const recommendInputSchema = z.object({
+  jobId: z.string().min(1, '必须提供猎聘职位 jobId'),
+  continuation: z.string().optional(),
+  limit: z.number().int().min(1).max(30).optional(),
+  resume: z.boolean().optional(),
+  extraInput: z.record(z.string(), z.unknown()).optional()
+})
+
+export const searchInputSchema = z.object({
+  jobId: z.string().min(1, '必须提供猎聘职位 jobId'),
+  input: z.record(z.string(), z.unknown()).refine((obj) => Object.keys(obj).length > 0, {
+    message: '必须提供已核平台搜索载荷 input 对象'
+  }),
+  resume: z.boolean().optional()
+})
+
+export const resumeInputSchema = z.object({
+  input: z.record(z.string(), z.unknown()).refine((obj) => Object.keys(obj).length > 0, {
+    message: '必须提供简历查询参数 input（含 requestId / jobId / candidateRef 等）'
+  }),
+  execute: z.boolean().optional().default(false)
+})
+
+export const attachmentsInputSchema = z.object({
+  candidateRef: z.string().min(1).optional(),
+  attachmentMessageId: z.string().min(1).optional(),
+  downloadInput: z.record(z.string(), z.unknown()).optional(),
+  executeDownload: z.boolean().optional().default(false)
+})
+
+export const saveReviewInputSchema = z.object({
+  roundId: z.string().min(1).max(120),
+  platform: platformIdSchema.default('liepin'),
+  jobContext: jobContextSchema,
+  candidates: z.array(reviewCandidateSchema).min(1),
+  mergeMode: z.enum(['merge', 'replace']).optional().default('merge')
+})
+
+export const jobPromptGetInputSchema = z
+  .object({
+    platform: jobPromptPlatformSchema.optional(),
+    jobId: z.string().trim().min(1).optional(),
+    jobTitle: z.string().trim().min(1).optional()
+  })
+  .default({})
+
+export const liepinCursorsInputSchema = z
+  .object({
+    jobId: z.string().trim().min(1).optional(),
+    channel: z.enum(['recommend', 'search']).optional(),
+    reset: z.boolean().optional()
+  })
+  .default({})
+
+export const channelWhoamiInputSchema = z.object({
+  platform: platformIdSchema
+})
+
+export const channelJobsInputSchema = z.object({
+  platform: platformIdSchema,
+  page: z.number().int().min(1).optional(),
+  states: z.string().trim().min(1).optional()
+})
+
+export const channelQuotaInputSchema = z.object({
+  platform: platformIdSchema,
+  candidateRef: z.string().trim().min(1).optional()
+})
+
+export const channelRecommendInputSchema = z.object({
+  platform: platformIdSchema,
+  jobId: z.string().trim().min(1, '必须提供在招职位 jobId / jobNumber'),
+  continuation: z.string().optional(),
+  limit: z.number().int().min(1).max(50).optional(),
+  maxPages: z.number().int().min(1).max(20).optional(),
+  startPage: z.number().int().min(1).max(1000).optional(),
+  pageNo: z.number().int().min(0).max(1000).optional(),
+  resume: z.boolean().optional(),
+  extraInput: z.record(z.string(), z.unknown()).optional()
+})
+
+export const channelSearchInputSchema = z
+  .object({
+    platform: platformIdSchema,
+    jobId: z.string().trim().min(1).optional(),
+    keyword: z.string().trim().min(1).optional(),
+    input: z.record(z.string(), z.unknown()).optional(),
+    limit: z.number().int().min(1).max(50).optional(),
+    maxPages: z.number().int().min(1).max(20).optional(),
+    startPage: z.number().int().min(1).max(1000).optional(),
+    pageNo: z.number().int().min(0).max(1000).optional(),
+    resume: z.boolean().optional(),
+    schemaOnly: z.boolean().optional()
+  })
+  .refine(
+    (val) =>
+      val.schemaOnly === true ||
+      (typeof val.jobId === 'string' && val.jobId.trim().length > 0),
+    {
+      message: '非 schemaOnly 模式下必须提供在招职位 jobId / jobNumber',
+      path: ['jobId']
+    }
+  )
+
+export const channelResumeInputSchema = z
+  .object({
+    platform: platformIdSchema,
+    input: z.record(z.string(), z.unknown()).optional(),
+    candidateRef: z.string().trim().min(1).optional(),
+    jobId: z.string().trim().min(1).optional(),
+    requestId: z.string().trim().min(1).optional(),
+    execute: z.boolean().optional().default(false)
+  })
+  .refine(
+    (val) =>
+      (val.input && Object.keys(val.input).length > 0) ||
+      Boolean(val.candidateRef),
+    {
+      message: '必须提供 input 对象或 candidateRef',
+      path: ['input']
+    }
+  )
+
+export const channelAttachmentsInputSchema = z.object({
+  platform: platformIdSchema,
+  mode: z.enum(['attachments', 'conversations']).optional().default('attachments'),
+  candidateRef: z.string().trim().min(1).optional(),
+  uid: z.string().trim().min(1).optional(),
+  jobId: z.string().trim().min(1).optional(),
+  attachmentMessageId: z.string().trim().min(1).optional(),
+  src: z.number().int().min(0).max(100).optional(),
+  limit: z.number().int().min(1).max(1000).optional(),
+  offset: z.number().int().min(0).optional(),
+  maxPages: z.number().int().min(1).max(100).optional(),
+  input: z.record(z.string(), z.unknown()).optional(),
+  downloadInput: z.record(z.string(), z.unknown()).optional(),
+  executeDownload: z.boolean().optional().default(false)
+})
+
+export const channelCursorsInputSchema = z.object({
+  platform: platformIdSchema,
+  jobId: z.string().trim().min(1).optional(),
+  channel: z.enum(['recommend', 'search']).optional(),
+  reset: z.boolean().optional()
+})
+
+export const channelConversationsActionSchema = z.enum([
+  'list',
+  'schema',
+  'filters',
+  'count',
+  'search',
+  'quick-greetings'
+])
+
+export const channelConversationsSearchDimensionSchema = z.enum([
+  'ALL',
+  'MESSAGE',
+  'USER_NAME',
+  'JOB',
+  'RESUME_COMPANY'
+])
+
+export const channelInboxInputSchema = z.object({
+  platform: platformIdSchema,
+  tab: z.string().trim().min(1).optional(),
+  tag: z.string().trim().min(1).optional(),
+  tags: z.array(z.string().trim().min(1)).min(1).optional(),
+  customLabel: z.string().trim().min(1).optional(),
+  jobId: z.string().trim().min(1).optional(),
+  contact: z.string().trim().min(1).optional(),
+  contacts: z.array(z.string().trim().min(1)).min(1).optional(),
+  messageTime: z.string().trim().min(1).optional(),
+  chatStatus: z.array(z.string().trim().min(1)).min(1).optional(),
+  before: z.string().trim().min(1).optional(),
+  input: z.record(z.string(), z.unknown()).optional(),
+  resume: z.boolean().optional()
+})
+
+export const channelConversationsInputSchema = z.object({
+  platform: platformIdSchema,
+  action: channelConversationsActionSchema.optional(),
+  tab: z.string().trim().min(1).optional(),
+  tag: z.string().trim().min(1).optional(),
+  tags: z.array(z.string().trim().min(1)).min(1).optional(),
+  customLabel: z.string().trim().min(1).optional(),
+  unread: z.boolean().optional(),
+  jobId: z.string().trim().min(1).optional(),
+  keyword: z.string().trim().min(1).optional(),
+  dimension: channelConversationsSearchDimensionSchema.optional(),
+  messageType: z.string().trim().min(1).optional(),
+  contact: z.string().trim().min(1).optional(),
+  contacts: z.array(z.string().trim().min(1)).min(1).optional(),
+  messageTime: z.string().trim().min(1).optional(),
+  chatStatus: z.array(z.string().trim().min(1)).min(1).optional(),
+  days: z.number().int().min(1).max(90).optional(),
+  page: z.number().int().min(1).max(1000).optional(),
+  pageSize: z.number().int().min(1).max(50).optional(),
+  input: z.record(z.string(), z.unknown()).optional(),
+  resume: z.boolean().optional()
+})
+
+export const channelHistoryInputSchema = z.object({
+  platform: platformIdSchema,
+  input: z.record(z.string(), z.unknown()).optional(),
+  candidateRef: z.string().trim().min(1).optional(),
+  uid: z.string().trim().min(1).optional(),
+  sessionId: z.string().trim().min(1).optional()
+})
+
+export const channelDownloadInputSchema = z.object({
+  platform: platformIdSchema,
+  input: z.record(z.string(), z.unknown()).optional(),
+  uid: z.string().trim().min(1).optional(),
+  candidateRef: z.string().trim().min(1).optional(),
+  name: z.string().trim().min(1).optional(),
+  jobKey: z.string().trim().min(1).optional(),
+  jobTitle: z.string().trim().min(1).optional(),
+  out: z.string().trim().min(1).optional(),
+  execute: z.boolean().optional().default(true)
+})
+
+export const channelControlledChatWriteInputSchema = z.object({
+  platform: platformIdSchema,
+  input: z.record(z.string(), z.unknown()).optional(),
+  execute: z.boolean().optional().default(false),
+  requestId: z.string().trim().min(1).optional()
+})
+
+export const workbenchImportResumesInputSchema = z.object({
+  platform: platformIdSchema,
+  paths: z.array(z.string().trim().min(1)).min(1),
+  jobTitle: z.string().trim().min(1).optional(),
+  roundId: z.string().trim().min(1).optional()
+})
+
+export interface WorkbenchImportResumesToolResult {
+  ok: true
+  platform: PlatformId
+  batchId: string | null
+  importedCount: number
+  skippedCount: number
+  uids: string[]
+}
+
+export interface JobPromptGetToolResult {
+  ok: true
+  hasPrompt: boolean
+  matched: JobPromptRecord | null
+  items: JobPromptRecord[]
+  count: number
+}
+
+export interface SaveReviewToolResult {
+  ok: true
+  roundId: string
+  filePath: string
+  mergeMode: 'merge' | 'replace'
+  batchSavedCount: number
+  totalRoundCandidateCount: number
+  batchCandidates: Array<{
+    uid: string
+    name: string
+    decision: CandidateDecision
+    score: number
+  }>
+  round: ReviewRoundFile
+  grounding: {
+    totalQuotesChecked: number
+    totalQuotesMatched: number
+    totalStrippedQuotes: number
+    downgradedUids: string[]
+  }
+}
+
+export interface RecruitingToolRegistry {
+  readonly tools: readonly RecruitingToolDefinition<unknown, unknown>[]
+  listTools: () => Array<{
+    name: string
+    description: string
+    readOnly: boolean
+    inputSchema: z.ZodType<unknown, z.ZodTypeDef, unknown>
+  }>
+  getTool: (name: string) => RecruitingToolDefinition<unknown, unknown> | undefined
+  invokeTool: (name: string, rawArgs?: Record<string, unknown>) => Promise<unknown>
+}
+
+function formatCliToolResult<T>(res: CliExecutionResult<T>) {
+  return {
+    ok: res.ok,
+    exitCode: res.exitCode,
+    category: res.category,
+    data: res.data,
+    errorCode: res.errorCode,
+    errorMessage: res.errorMessage,
+    signal: res.signal,
+    durationMs: res.durationMs
+  }
+}
+
+function asPlainObject(value: unknown): Record<string, unknown> | null {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return null
+  return value as Record<string, unknown>
+}
+
+function readFirstNonEmptyString(
+  obj: Record<string, unknown> | null | undefined,
+  keys: readonly string[]
+): string | null {
+  if (!obj) return null
+  for (const key of keys) {
+    const val = obj[key]
+    if (typeof val === 'string' && val.trim().length > 0) return val.trim()
+    if (typeof val === 'number' && Number.isFinite(val)) return String(val)
+  }
+  return null
+}
+
+function extractJobTitleHint(data: unknown, extra?: Record<string, unknown>): string | null {
+  const fromExtra = readFirstNonEmptyString(extra, ['jobTitle', 'jobName', 'title'])
+  if (fromExtra) return fromExtra
+  const root = asPlainObject(data)
+  if (!root) return null
+  const direct = readFirstNonEmptyString(root, ['jobTitle', 'jobName', 'title', 'positionName'])
+  if (direct) return direct
+  const jobObj = asPlainObject(root.job) ?? asPlainObject(root.jobContext)
+  const fromJob = readFirstNonEmptyString(jobObj, ['jobTitle', 'jobName', 'title', 'name'])
+  if (fromJob) return fromJob
+  const promptObj = asPlainObject(root.jobPrompt)
+  const fromPrompt = readFirstNonEmptyString(promptObj, ['jobTitle', 'title'])
+  if (fromPrompt) return fromPrompt
+  const nestedData = asPlainObject(root.data)
+  if (nestedData) {
+    const fromNested = readFirstNonEmptyString(nestedData, [
+      'jobTitle',
+      'jobName',
+      'title',
+      'positionName'
+    ])
+    if (fromNested) return fromNested
+    const nestedJob = asPlainObject(nestedData.job) ?? asPlainObject(nestedData.jobContext)
+    const fromNestedJob = readFirstNonEmptyString(nestedJob, [
+      'jobTitle',
+      'jobName',
+      'title',
+      'name'
+    ])
+    if (fromNestedJob) return fromNestedJob
+  }
+  return null
+}
+
+function normalizeCandidateRecordIdentity(
+  platform: PlatformId,
+  item: unknown
+): unknown {
+  const obj = asPlainObject(item)
+  if (!obj) return item
+  const nestedCand = asPlainObject(obj.candidate) ?? asPlainObject(obj.geekCard)
+  const uid =
+    readFirstNonEmptyString(obj, [
+      'uid',
+      'rawUid',
+      'userId',
+      'geekId',
+      'candidateId',
+      'resumeNumber',
+      'securityId',
+      'candidateRef'
+    ]) ??
+    readFirstNonEmptyString(nestedCand, [
+      'uid',
+      'rawUid',
+      'userId',
+      'geekId',
+      'securityId',
+      'candidateRef'
+    ]) ??
+    null
+  const candidateRef =
+    readFirstNonEmptyString(obj, [
+      'candidateRef',
+      'ref',
+      'securityId',
+      'resumeNumber',
+      'uid',
+      'rawUid',
+      'userId'
+    ]) ??
+    readFirstNonEmptyString(nestedCand, ['candidateRef', 'securityId', 'resumeNumber', 'uid']) ??
+    uid
+  return {
+    ...obj,
+    platform,
+    ...(uid ? { uid } : {}),
+    ...(candidateRef ? { candidateRef } : {})
+  }
+}
+
+export function normalizePlatformCandidatePayload(
+  platform: PlatformId,
+  rawData: unknown,
+  fallbackMeta?: { candidateRef?: string | null; uid?: string | null }
+): unknown {
+  const root = asPlainObject(rawData)
+  if (!root) return rawData
+
+  const cloned: Record<string, unknown> = {
+    ...root,
+    platform
+  }
+  const arrayKeys = [
+    'items',
+    'cards',
+    'candidates',
+    'list',
+    'conversations',
+    'attachments'
+  ] as const
+  for (const key of arrayKeys) {
+    if (Array.isArray(cloned[key])) {
+      cloned[key] = (cloned[key] as unknown[]).map((entry) =>
+        normalizeCandidateRecordIdentity(platform, entry)
+      )
+    }
+  }
+
+  const responseObj = asPlainObject(cloned.response)
+  if (responseObj) {
+    const clonedResp: Record<string, unknown> = { ...responseObj }
+    if (Array.isArray(clonedResp.data)) {
+      clonedResp.data = (clonedResp.data as unknown[]).map((entry) =>
+        normalizeCandidateRecordIdentity(platform, entry)
+      )
+    } else {
+      const respData = asPlainObject(clonedResp.data)
+      if (respData) {
+        const clonedRespData: Record<string, unknown> = { ...respData }
+        for (const key of arrayKeys) {
+          if (Array.isArray(clonedRespData[key])) {
+            clonedRespData[key] = (clonedRespData[key] as unknown[]).map((entry) =>
+              normalizeCandidateRecordIdentity(platform, entry)
+            )
+          }
+        }
+        clonedResp.data = clonedRespData
+      }
+    }
+    cloned.response = clonedResp
+  }
+
+  const topUid =
+    readFirstNonEmptyString(cloned, [
+      'uid',
+      'rawUid',
+      'userId',
+      'geekId',
+      'candidateId',
+      'resumeNumber',
+      'securityId'
+    ]) ??
+    fallbackMeta?.uid ??
+    null
+  const topRef =
+    readFirstNonEmptyString(cloned, ['candidateRef', 'securityId', 'resumeNumber']) ??
+    fallbackMeta?.candidateRef ??
+    topUid
+  if (topUid && !cloned.uid) cloned.uid = topUid
+  if (topRef && !cloned.candidateRef) cloned.candidateRef = topRef
+  return cloned
+}
+
+async function attachPromptsToPlatformJobsPayload(
+  platform: PlatformId,
+  rawData: unknown,
+  jobPromptStore: JobPromptStore
+): Promise<unknown> {
+  if (!rawData || typeof rawData !== 'object') return rawData
+
+  const configuredMap = new Map<string, JobPromptRecord>()
+
+  const annotateJobArray = async (arr: unknown[]): Promise<unknown[]> => {
+    const out: unknown[] = []
+    for (const entry of arr) {
+      const obj = asPlainObject(entry)
+      if (!obj) {
+        out.push(entry)
+        continue
+      }
+      const jobId = readFirstNonEmptyString(obj, [
+        'jobId',
+        'encryptJobId',
+        'jobNumber',
+        'id',
+        'ejobId',
+        'job_id',
+        'positionId'
+      ])
+      const jobTitle = readFirstNonEmptyString(obj, [
+        'jobTitle',
+        'jobName',
+        'title',
+        'name',
+        'positionName'
+      ])
+      if (!jobId && !jobTitle) {
+        out.push(obj)
+        continue
+      }
+      const resolved = await jobPromptStore.resolveForJob({
+        platform,
+        jobId,
+        jobTitle
+      })
+      if (resolved.hasPrompt && resolved.matched) {
+        configuredMap.set(resolved.matched.jobKey, resolved.matched)
+        out.push({
+          ...obj,
+          platform,
+          reviewJobPrompt: resolved.matched.prompt,
+          reviewJobPromptKey: resolved.matched.jobKey,
+          reviewJobPromptUpdatedAt: resolved.matched.updatedAt
+        })
+      } else {
+        out.push({ ...obj, platform })
+      }
+    }
+    return out
+  }
+
+  if (Array.isArray(rawData)) {
+    return annotateJobArray(rawData)
+  }
+
+  const cloned: Record<string, unknown> = { ...(rawData as Record<string, unknown>), platform }
+  const arrayKeys = ['items', 'jobs', 'activeJobs', 'onlineJobs', 'list'] as const
+
+  for (const key of arrayKeys) {
+    if (Array.isArray(cloned[key])) {
+      cloned[key] = await annotateJobArray(cloned[key] as unknown[])
+    }
+  }
+
+  const nestedData = asPlainObject(cloned.data)
+  if (nestedData) {
+    const clonedNested: Record<string, unknown> = { ...nestedData }
+    let nestedMutated = false
+    for (const key of arrayKeys) {
+      if (Array.isArray(clonedNested[key])) {
+        clonedNested[key] = await annotateJobArray(clonedNested[key] as unknown[])
+        nestedMutated = true
+      }
+    }
+    if (nestedMutated) {
+      cloned.data = clonedNested
+    }
+  }
+
+  const nestedResponse = asPlainObject(cloned.response)
+  if (nestedResponse && Array.isArray(nestedResponse.data)) {
+    cloned.response = {
+      ...nestedResponse,
+      data: await annotateJobArray(nestedResponse.data as unknown[])
+    }
+  }
+
+  cloned.configuredJobPrompts = Array.from(configuredMap.values())
+  return cloned
+}
+
+async function attachPromptsToLiepinJobsPayload(
+  rawData: unknown,
+  jobPromptStore: JobPromptStore
+): Promise<unknown> {
+  return attachPromptsToPlatformJobsPayload('liepin', rawData, jobPromptStore)
+}
+
+async function attachPromptToPlatformCandidatePayload(
+  platform: PlatformId,
+  rawData: unknown,
+  jobPromptStore: JobPromptStore,
+  jobId: string,
+  extra?: Record<string, unknown>
+): Promise<unknown> {
+  const normalized = normalizePlatformCandidatePayload(platform, rawData)
+  const root = asPlainObject(normalized)
+  if (!root) return normalized
+
+  const titleHint = extractJobTitleHint(root, extra)
+  const resolved = await jobPromptStore.resolveForJob({
+    platform,
+    jobId,
+    jobTitle: titleHint
+  })
+
+  const jobPromptBlock =
+    resolved.hasPrompt && resolved.matched
+      ? {
+          hasPrompt: true,
+          jobKey: resolved.matched.jobKey,
+          platform: resolved.matched.platform,
+          jobId: resolved.matched.jobId,
+          jobTitle: resolved.matched.jobTitle,
+          prompt: resolved.matched.prompt,
+          updatedAt: resolved.matched.updatedAt
+        }
+      : {
+          hasPrompt: false,
+          jobKey: null,
+          platform,
+          jobId,
+          jobTitle: titleHint ?? null,
+          prompt: null,
+          updatedAt: null,
+          notice: '当前岗位尚未配置「岗位提示词」，请仅依据岗位要求与简历客观事实进行筛选。'
+        }
+
+  return {
+    ...root,
+    platform,
+    jobPrompt: jobPromptBlock
+  }
+}
+
+async function attachPromptToLiepinCandidatePayload(
+  rawData: unknown,
+  jobPromptStore: JobPromptStore,
+  jobId: string,
+  extra?: Record<string, unknown>
+): Promise<unknown> {
+  return attachPromptToPlatformCandidatePayload('liepin', rawData, jobPromptStore, jobId, extra)
+}
+
+export function createRecruitingToolRegistry(
+  deps: RecruitingToolsDependencies
+): RecruitingToolRegistry {
+  const { cliRunner, coordinator, configStore, talentPoolStore, captureBatchStore } = deps
+  const jobPromptStore = deps.jobPromptStore ?? new JobPromptStore({ configStore })
+
+  const whoamiTool: RecruitingToolDefinition<z.infer<typeof whoamiInputSchema>> = {
+    name: 'recruit_liepin_whoami',
+    description: '只读查询当前猎聘登录账号与企业身份（自动执行人机互斥锁与单向 Cookie 同步）。',
+    readOnly: true,
+    inputSchema: whoamiInputSchema,
+    execute: async () => {
+      const { result } = await executeWithPreExecuteGuard(
+        'recruit_liepin_whoami',
+        {},
+        coordinator,
+        () => cliRunner.whoami()
+      )
+      return formatCliToolResult(result)
+    }
+  }
+
+  const jobsTool: RecruitingToolDefinition<z.infer<typeof jobsInputSchema>> = {
+    name: 'recruit_liepin_jobs',
+    description: '只读拉取猎聘在招职位列表与已核账号/企业上下文（自动附带已配置的岗位提示词）。',
+    readOnly: true,
+    inputSchema: jobsInputSchema,
+    execute: async () => {
+      const { result } = await executeWithPreExecuteGuard(
+        'recruit_liepin_jobs',
+        {},
+        coordinator,
+        () => cliRunner.jobs()
+      )
+      if (result.ok && result.data) {
+        if (captureBatchStore) {
+          const liveJobs = extractLivePlatformJobs('liepin', result.data)
+          for (const j of liveJobs) {
+            captureBatchStore.rememberJobTitle('liepin', j.jobId, j.jobTitle)
+          }
+        }
+        const enrichedData = await attachPromptsToLiepinJobsPayload(
+          result.data,
+          jobPromptStore
+        ).catch(() => result.data)
+        return formatCliToolResult({ ...result, data: enrichedData })
+      }
+      return formatCliToolResult(result)
+    }
+  }
+
+  const quotaTool: RecruitingToolDefinition<z.infer<typeof quotaInputSchema>> = {
+    name: 'recruit_liepin_quota',
+    description: '只读查询猎聘商业权益额度（开聊点、简历查看额度与在招职位数）。',
+    readOnly: true,
+    inputSchema: quotaInputSchema,
+    execute: async () => {
+      const { result } = await executeWithPreExecuteGuard(
+        'recruit_liepin_quota',
+        {},
+        coordinator,
+        () => cliRunner.quota()
+      )
+      return formatCliToolResult(result)
+    }
+  }
+
+  const recommendTool: RecruitingToolDefinition<z.infer<typeof recommendInputSchema>> = {
+    name: 'recruit_liepin_recommend',
+    description:
+      '按职位 ID 只读拉取一批猎聘推荐候选人（单账号串行节流，自动附带该岗位已配置的岗位提示词）。传 resume: true 时沿 SQLite 已保存游标自动续翻下一页，到达末页自动返回 exhausted: true 且不发网络请求。',
+    readOnly: true,
+    inputSchema: recommendInputSchema,
+    execute: async (input) => {
+      const payload: Record<string, unknown> = { ...(input.extraInput ?? {}) }
+      if (input.continuation) payload.continuation = input.continuation
+      if (input.limit !== undefined) payload.limit = input.limit
+
+      const activity = captureBatchStore?.beginSourcingActivity({
+        platform: 'liepin',
+        stage: 'browsing',
+        label: '正在翻阅推荐名单',
+        jobKey: input.jobId,
+        jobTitle: extractJobTitleHint(input.extraInput)
+      })
+      try {
+        const { result } = await executeWithPreExecuteGuard(
+          'recruit_liepin_recommend',
+          input as unknown as Record<string, unknown>,
+          coordinator,
+          () =>
+            cliRunner.recommend({
+              jobId: input.jobId,
+              ...(Object.keys(payload).length > 0 ? { input: payload } : {}),
+              ...(input.resume === true ? { resume: true } : {})
+            })
+        )
+        if (result.ok && result.data) {
+          const enrichedData = await attachPromptToLiepinCandidatePayload(
+            result.data,
+            jobPromptStore,
+            input.jobId,
+            input.extraInput
+          ).catch(() => result.data)
+          const discoveredTitle = extractJobTitleHint(enrichedData) ?? extractJobTitleHint(result.data)
+          if (discoveredTitle) {
+            captureBatchStore?.updateSourcingActivityMetadata({
+              platform: 'liepin',
+              jobKey: input.jobId,
+              jobTitle: discoveredTitle
+            })
+          }
+          return formatCliToolResult({ ...result, data: enrichedData })
+        }
+        return formatCliToolResult(result)
+      } finally {
+        activity?.finishIfEphemeral()
+      }
+    }
+  }
+
+  const searchTool: RecruitingToolDefinition<z.infer<typeof searchInputSchema>> = {
+    name: 'recruit_liepin_search',
+    description:
+      '使用已核平台搜索载荷在猎聘只读检索候选人（单账号串行节流，自动附带该岗位已配置的岗位提示词）。首页检索 input 示例：{"keywords":"硬件工程师","curPage":0,"keysRelation":"","eduLevelTzCode":"040"}（注意字段名为 keywords 而非 keyword，curPage 固定 0）；逐页续翻推荐传相同筛选条件（不含 curPage/continuation）并加 resume: true，由 CLI 沿 SQLite 游标续翻下一页，末页自动返回 exhausted: true 且零网络。',
+    readOnly: true,
+    inputSchema: searchInputSchema,
+    execute: async (input) => {
+      const activity = captureBatchStore?.beginSourcingActivity({
+        platform: 'liepin',
+        stage: 'searching',
+        label: '正在检索候选人',
+        jobKey: input.jobId,
+        jobTitle: extractJobTitleHint(input.input)
+      })
+      try {
+        const { result } = await executeWithPreExecuteGuard(
+          'recruit_liepin_search',
+          input as unknown as Record<string, unknown>,
+          coordinator,
+          () =>
+            cliRunner.search({
+              jobId: input.jobId,
+              input: input.input,
+              ...(input.resume === true ? { resume: true } : {})
+            })
+        )
+        if (result.ok && result.data) {
+          const enrichedData = await attachPromptToLiepinCandidatePayload(
+            result.data,
+            jobPromptStore,
+            input.jobId,
+            input.input
+          ).catch(() => result.data)
+          const discoveredTitle = extractJobTitleHint(enrichedData) ?? extractJobTitleHint(result.data)
+          if (discoveredTitle) {
+            captureBatchStore?.updateSourcingActivityMetadata({
+              platform: 'liepin',
+              jobKey: input.jobId,
+              jobTitle: discoveredTitle
+            })
+          }
+          return formatCliToolResult({ ...result, data: enrichedData })
+        }
+        return formatCliToolResult(result)
+      } finally {
+        activity?.finishIfEphemeral()
+      }
+    }
+  }
+
+  const resumeTool: RecruitingToolDefinition<z.infer<typeof resumeInputSchema>> = {
+    name: 'recruit_liepin_resume',
+    description:
+      '只读查看猎聘候选人在线简历详情（默认 execute=false 零网络预览；execute=true 受本地 view 预算上限控制，且要求工作区 authorization 含 resume 权限，未授权时返回 ACTION_AUTHORIZATION_REQUIRED，严禁擅自绕过）。成功拉取后自动 100% 无损归档至本地永久留痕人才库。',
+    readOnly: true,
+    inputSchema: resumeInputSchema,
+    execute: async (input) => {
+      const rawInp = input.input
+      const activity = captureBatchStore?.beginSourcingActivity({
+        platform: 'liepin',
+        stage: 'capturing_resumes',
+        label: '正在抓取简历',
+        jobKey: typeof rawInp.jobId === 'string' ? rawInp.jobId : null,
+        jobTitle: extractJobTitleHint(rawInp)
+      })
+      try {
+        const { result } = await executeWithPreExecuteGuard(
+          'recruit_liepin_resume',
+          input as unknown as Record<string, unknown>,
+          coordinator,
+          () => cliRunner.resume({ input: input.input, execute: input.execute })
+        )
+        if (result.ok && result.data && talentPoolStore) {
+          const archived = await talentPoolStore
+            .archiveOriginalResumeFromPayload(result.data, {
+              platform: 'liepin',
+              candidateRef: typeof rawInp.candidateRef === 'string' ? rawInp.candidateRef : null,
+              requestId: typeof rawInp.requestId === 'string' ? rawInp.requestId : null,
+              jobId: typeof rawInp.jobId === 'string' ? rawInp.jobId : null
+            })
+            .catch(() => null)
+          if (archived && captureBatchStore) {
+            await captureBatchStore
+              .recordResumeCapture({
+                platform: 'liepin',
+                uid: archived.uid,
+                capturedAt: archived.archivedAt,
+                jobKey: archived.jobId,
+                jobTitle: extractJobTitleHint(rawInp) ?? null,
+                hasArchivedOriginalResume: true
+              })
+              .catch(() => undefined)
+          }
+        }
+        return formatCliToolResult(result)
+      } finally {
+        activity?.finishIfEphemeral()
+      }
+    }
+  }
+
+  const attachmentsTool: RecruitingToolDefinition<z.infer<typeof attachmentsInputSchema>> = {
+    name: 'recruit_liepin_attachments',
+    description:
+      '只读查看猎聘候选人会话附件元数据快照（底层命令 recruit-liepin attachments，严格只读、绝不扣点索要附件），并可按需下载已收到的本人原件（download）核验 SHA-256。',
+    readOnly: true,
+    inputSchema: attachmentsInputSchema,
+    execute: async (input) => {
+      const activity = captureBatchStore?.beginSourcingActivity({
+        platform: 'liepin',
+        stage: 'checking_attachments',
+        label: '正在核验原件附件'
+      })
+      try {
+        const { result } = await executeWithPreExecuteGuard(
+          'recruit_liepin_attachments',
+          input as unknown as Record<string, unknown>,
+          coordinator,
+          async () => {
+            const infoRes = await cliRunner.attachments({
+              candidateRef: input.candidateRef,
+              attachmentMessageId: input.attachmentMessageId
+            })
+            if (!infoRes.ok || !input.downloadInput) {
+              return infoRes
+            }
+            return cliRunner.download({
+              input: input.downloadInput,
+              execute: input.executeDownload
+            })
+          }
+        )
+        return formatCliToolResult(result)
+      } finally {
+        activity?.finishIfEphemeral()
+      }
+    }
+  }
+
+  const saveReviewTool: RecruitingToolDefinition<
+    z.infer<typeof saveReviewInputSchema>,
+    SaveReviewToolResult
+  > = {
+    name: 'recruit_round_save_review',
+    description:
+      '将结构化 AI 初筛结果经 Zod Schema 校验、原文 sourceQuote 逐字溯源及缺项防幻觉校验后落盘至 .workbench/rounds/<roundId>/review-candidates.json。默认 mergeMode="merge" 按 uid 增量合并进同 roundId（不覆盖同轮已保存候选人，并保留已核原件与推送状态）；每次调用最多落盘 5 位候选人（建议 3–5 人/批分批保存），严禁一次性塞入 10–20 人导致模型输出 token 截断；优先只落盘已调用 recruit_liepin_resume 读取完整在线简历全文的候选人。后端自动挂载本地已拉取的 100% 完整原始在线简历并永久写入留痕人才库，绝不自动推送知遇。',
+    readOnly: false,
+    inputSchema: saveReviewInputSchema,
+    execute: async (input) => {
+      const activity = captureBatchStore?.beginSourcingActivity({
+        platform: input.platform,
+        stage: 'saving_review',
+        label: '正在保存初筛评审',
+        jobKey: input.jobContext.key,
+        jobTitle: input.jobContext.title,
+        roundId: input.roundId
+      })
+      try {
+        const mergeMode = input.mergeMode ?? 'merge'
+        const existingRound = await configStore.readRoundIfExists(input.roundId)
+        const incomingCandidates = talentPoolStore
+          ? await talentPoolStore.enrichRoundCandidates(input.candidates, {
+              includeGroundingFallback: true,
+              platform: input.platform
+            })
+          : input.candidates
+
+        const grounding = enforceRoundGrounding(
+          incomingCandidates,
+          input.jobContext.requirements ?? existingRound?.jobContext.requirements ?? '',
+          existingRound
+        )
+
+        // Deduplicate within the incoming batch (last entry wins while preserving batch order)
+        const batchByUid = new Map<string, ReviewCandidate>()
+        const batchUidOrder: string[] = []
+        for (const cand of grounding.candidates) {
+          if (!batchByUid.has(cand.uid)) {
+            batchUidOrder.push(cand.uid)
+          }
+          batchByUid.set(cand.uid, cand)
+        }
+        const dedupedBatch = batchUidOrder.map((uid) => batchByUid.get(uid)!)
+
+        let mergedCandidates: ReviewCandidate[]
+        if (existingRound && mergeMode !== 'replace') {
+          const incomingUidSet = new Set(batchUidOrder)
+          const preservedExisting = existingRound.candidates.filter(
+            (cand) => !incomingUidSet.has(cand.uid)
+          )
+          mergedCandidates = [...preservedExisting, ...dedupedBatch]
+        } else {
+          mergedCandidates = dedupedBatch
+        }
+
+        const roundFile: ReviewRoundFile = reviewRoundFileSchema.parse({
+          schemaVersion: 1,
+          platform: input.platform,
+          roundId: input.roundId,
+          jobContext: input.jobContext,
+          updatedAt: new Date().toISOString(),
+          candidates: mergedCandidates
+        })
+
+        const saved = await configStore.writeRound(roundFile)
+        let enrichedSavedCandidates: ReviewCandidate[] | null = null
+        if (talentPoolStore) {
+          enrichedSavedCandidates = await talentPoolStore
+            .recordRoundEvaluations(saved)
+            .catch(() => null)
+        }
+        if (captureBatchStore) {
+          const enrichedByUid = new Map((enrichedSavedCandidates ?? []).map((c) => [c.uid, c]))
+          const batchMembers = dedupedBatch.map((c) => enrichedByUid.get(c.uid) ?? c)
+          await captureBatchStore
+            .recordReviewBatch({
+              platform: saved.platform,
+              roundId: saved.roundId,
+              jobKey: saved.jobContext.key,
+              jobTitle: saved.jobContext.title,
+              candidates: batchMembers,
+              capturedAt: saved.updatedAt
+            })
+            .catch(() => undefined)
+        }
+        return {
+          ok: true,
+          roundId: saved.roundId,
+          filePath: configStore.getRoundFilePath(saved.roundId),
+          mergeMode,
+          batchSavedCount: dedupedBatch.length,
+          totalRoundCandidateCount: saved.candidates.length,
+          batchCandidates: dedupedBatch.map((c) => ({
+            uid: c.uid,
+            name: c.name,
+            decision: c.decision,
+            score: c.score
+          })),
+          round: saved,
+          grounding: {
+            totalQuotesChecked: grounding.totalQuotesChecked,
+            totalQuotesMatched: grounding.totalQuotesMatched,
+            totalStrippedQuotes: grounding.totalStrippedQuotes,
+            downgradedUids: grounding.downgradedUids
+          }
+        }
+      } finally {
+        activity?.finishIfEphemeral()
+      }
+    }
+  }
+
+  const jobPromptGetTool: RecruitingToolDefinition<
+    z.infer<typeof jobPromptGetInputSchema>,
+    JobPromptGetToolResult
+  > = {
+    name: 'recruit_job_prompt_get',
+    description:
+      '本地零网络读取 HR 在「岗位提示词」中配置的岗位专属筛选提示词（不触发猎聘网络请求、不占用猎聘渠道互斥锁）。传入 jobId 或 jobTitle 时按精准优先级返回命中项；均不传时返回全部已配置岗位提示词。',
+    readOnly: true,
+    inputSchema: jobPromptGetInputSchema,
+    execute: async (input) => {
+      const allItems = await jobPromptStore.list(input.platform)
+      const configuredItems = allItems.filter((item) => item.prompt.trim().length > 0)
+      if (input.jobId || input.jobTitle) {
+        const resolved = await jobPromptStore.resolveForJob({
+          platform: input.platform,
+          jobId: input.jobId,
+          jobTitle: input.jobTitle
+        })
+        return {
+          ok: true,
+          hasPrompt: resolved.hasPrompt,
+          matched: resolved.matched,
+          items: configuredItems,
+          count: configuredItems.length
+        }
+      }
+      return {
+        ok: true,
+        hasPrompt: configuredItems.length > 0,
+        matched: null,
+        items: configuredItems,
+        count: configuredItems.length
+      }
+    }
+  }
+
+  const liepinCursorsTool: RecruitingToolDefinition<z.infer<typeof liepinCursorsInputSchema>> = {
+    name: 'recruit_liepin_cursors',
+    description:
+      '本地零网络查询或重置猎聘 SQLite 断点续翻游标进度（不发网络请求、不占用猎聘渠道互斥锁）。默认返回所有岗位与渠道的已翻页数、累计见人数与是否末页；传 jobId/channel 可筛选，传 reset: true 可重置对应游标。',
+    readOnly: true,
+    inputSchema: liepinCursorsInputSchema,
+    execute: async (input) => {
+      const { result } = await executeWithPreExecuteGuard(
+        'recruit_liepin_cursors',
+        input as unknown as Record<string, unknown>,
+        coordinator,
+        () =>
+          cliRunner.ledgerCursors({
+            jobId: input.jobId,
+            channel: input.channel,
+            reset: input.reset
+          })
+      )
+      return formatCliToolResult(result)
+    }
+  }
+
+  const channelWhoamiTool: RecruitingToolDefinition<z.infer<typeof channelWhoamiInputSchema>> = {
+    name: 'recruit_channel_whoami',
+    description:
+      '跨平台只读核验当前登录账号与企业身份（支持 liepin / boss / zhilian / 51job，自动执行渠道互斥锁与单向 Cookie 同步）。',
+    readOnly: true,
+    inputSchema: channelWhoamiInputSchema,
+    execute: async (input) => {
+      const { result } = await executeWithPreExecuteGuard(
+        'recruit_channel_whoami',
+        input as unknown as Record<string, unknown>,
+        coordinator,
+        () => cliRunner.channelWhoami(input.platform)
+      )
+      return formatCliToolResult(result)
+    }
+  }
+
+  const channelJobsTool: RecruitingToolDefinition<z.infer<typeof channelJobsInputSchema>> = {
+    name: 'recruit_channel_jobs',
+    description:
+      '跨平台只读拉取在招职位列表（支持 liepin / boss / zhilian / 51job），自动同步在招/下架状态并附带「岗位提示词」。',
+    readOnly: true,
+    inputSchema: channelJobsInputSchema,
+    execute: async (input) => {
+      const { result } = await executeWithPreExecuteGuard(
+        'recruit_channel_jobs',
+        input as unknown as Record<string, unknown>,
+        coordinator,
+        () =>
+          cliRunner.channelJobs(input.platform, {
+            page: input.page,
+            states: input.states
+          })
+      )
+      if (result.ok && result.data) {
+        const liveJobs = extractLivePlatformJobs(input.platform, result.data)
+        if (liveJobs.length > 0) {
+          if (captureBatchStore) {
+            for (const j of liveJobs) {
+              captureBatchStore.rememberJobTitle(input.platform, j.jobId, j.jobTitle)
+            }
+          }
+          await jobPromptStore.reconcileLiveJobs(input.platform, liveJobs).catch(() => undefined)
+        }
+        const enrichedData = await attachPromptsToPlatformJobsPayload(
+          input.platform,
+          result.data,
+          jobPromptStore
+        ).catch(() => result.data)
+        return formatCliToolResult({ ...result, data: enrichedData })
+      }
+      return formatCliToolResult(result)
+    }
+  }
+
+  const channelQuotaTool: RecruitingToolDefinition<z.infer<typeof channelQuotaInputSchema>> = {
+    name: 'recruit_channel_quota',
+    description:
+      '跨平台只读查询商业权益额度（支持 liepin / boss / zhilian / 51job，51job 可选传 candidateRef 核验单人权益）。',
+    readOnly: true,
+    inputSchema: channelQuotaInputSchema,
+    execute: async (input) => {
+      const { result } = await executeWithPreExecuteGuard(
+        'recruit_channel_quota',
+        input as unknown as Record<string, unknown>,
+        coordinator,
+        () =>
+          cliRunner.channelQuota(input.platform, {
+            candidateRef: input.candidateRef
+          })
+      )
+      return formatCliToolResult(result)
+    }
+  }
+
+  const channelRecommendTool: RecruitingToolDefinition<
+    z.infer<typeof channelRecommendInputSchema>
+  > = {
+    name: 'recruit_channel_recommend',
+    description:
+      '跨平台只读拉取岗位推荐候选人（支持 liepin / boss / zhilian / 51job，自动附带岗位提示词并显式返回标准化 candidateRef/uid/platform 字段）。传 resume: true 时沿本地游标续翻下一页，末页返回 exhausted: true 且不发网络请求。',
+    readOnly: true,
+    inputSchema: channelRecommendInputSchema,
+    execute: async (input) => {
+      const activity = captureBatchStore?.beginSourcingActivity({
+        platform: input.platform,
+        stage: 'browsing',
+        label: '正在翻阅推荐名单',
+        jobKey: input.jobId,
+        jobTitle: extractJobTitleHint(input.extraInput)
+      })
+      try {
+        const { result } = await executeWithPreExecuteGuard(
+          'recruit_channel_recommend',
+          input as unknown as Record<string, unknown>,
+          coordinator,
+          () =>
+            cliRunner.channelRecommend(input.platform, {
+              jobId: input.jobId,
+              input: input.extraInput,
+              continuation: input.continuation,
+              limit: input.limit,
+              maxPages: input.maxPages,
+              startPage: input.startPage,
+              pageNo: input.pageNo,
+              resume: input.resume
+            })
+        )
+        if (result.ok && result.data) {
+          const enrichedData = await attachPromptToPlatformCandidatePayload(
+            input.platform,
+            result.data,
+            jobPromptStore,
+            input.jobId,
+            input.extraInput
+          ).catch(() => result.data)
+          const discoveredTitle = extractJobTitleHint(enrichedData) ?? extractJobTitleHint(result.data)
+          if (discoveredTitle) {
+            captureBatchStore?.updateSourcingActivityMetadata({
+              platform: input.platform,
+              jobKey: input.jobId,
+              jobTitle: discoveredTitle
+            })
+          }
+          return formatCliToolResult({ ...result, data: enrichedData })
+        }
+        return formatCliToolResult(result)
+      } finally {
+        activity?.finishIfEphemeral()
+      }
+    }
+  }
+
+  const channelSearchTool: RecruitingToolDefinition<z.infer<typeof channelSearchInputSchema>> = {
+    name: 'recruit_channel_search',
+    description:
+      '跨平台只读条件搜索候选人（支持 liepin / boss / zhilian / 51job，自动附带岗位提示词并显式返回标准化 candidateRef/uid/platform 字段）。传 schemaOnly: true 时零网络返回对应平台筛选字段白名单与字典（无需打开源码猜测字段）。传 resume: true 时沿本地游标续翻下一页。',
+    readOnly: true,
+    inputSchema: channelSearchInputSchema,
+    execute: async (input) => {
+      const activity =
+        input.schemaOnly === true
+          ? undefined
+          : captureBatchStore?.beginSourcingActivity({
+              platform: input.platform,
+              stage: 'searching',
+              label: '正在检索候选人',
+              jobKey: input.jobId ?? null,
+              jobTitle: extractJobTitleHint(input.input)
+            })
+      try {
+        const { result } = await executeWithPreExecuteGuard(
+          'recruit_channel_search',
+          input as unknown as Record<string, unknown>,
+          coordinator,
+          () =>
+            cliRunner.channelSearch(input.platform, {
+              jobId: input.jobId,
+              keyword: input.keyword,
+              input: input.input,
+              limit: input.limit,
+              maxPages: input.maxPages,
+              startPage: input.startPage,
+              pageNo: input.pageNo,
+              resume: input.resume,
+              schemaOnly: input.schemaOnly
+            })
+        )
+        if (result.ok && result.data && !input.schemaOnly && input.jobId) {
+          const enrichedData = await attachPromptToPlatformCandidatePayload(
+            input.platform,
+            result.data,
+            jobPromptStore,
+            input.jobId,
+            input.input
+          ).catch(() => result.data)
+          const discoveredTitle = extractJobTitleHint(enrichedData) ?? extractJobTitleHint(result.data)
+          if (discoveredTitle) {
+            captureBatchStore?.updateSourcingActivityMetadata({
+              platform: input.platform,
+              jobKey: input.jobId,
+              jobTitle: discoveredTitle
+            })
+          }
+          return formatCliToolResult({ ...result, data: enrichedData })
+        }
+        return formatCliToolResult(result)
+      } finally {
+        activity?.finishIfEphemeral()
+      }
+    }
+  }
+
+  const channelResumeTool: RecruitingToolDefinition<z.infer<typeof channelResumeInputSchema>> = {
+    name: 'recruit_channel_resume',
+    description:
+      '跨平台单人只读读取候选人完整在线简历全文（支持 liepin / boss / zhilian / 51job；严禁批量查看；打招呼前必读）。成功读取后自动 100% 无损归档至本地留痕人才库（按 platform:uid 隔离）并显式返回 candidateRef/uid/platform。',
+    readOnly: true,
+    inputSchema: channelResumeInputSchema,
+    execute: async (input) => {
+      const rawInp = input.input ?? {}
+      const resolvedJobKey =
+        input.jobId ??
+        (typeof rawInp.jobId === 'string'
+          ? rawInp.jobId
+          : typeof rawInp.jobNumber === 'string'
+            ? rawInp.jobNumber
+            : null)
+      const activity = captureBatchStore?.beginSourcingActivity({
+        platform: input.platform,
+        stage: 'capturing_resumes',
+        label: '正在抓取简历',
+        jobKey: resolvedJobKey,
+        jobTitle: extractJobTitleHint(rawInp)
+      })
+      try {
+        const { result } = await executeWithPreExecuteGuard(
+          'recruit_channel_resume',
+          input as unknown as Record<string, unknown>,
+          coordinator,
+          () =>
+            cliRunner.channelResume(input.platform, {
+              input: input.input,
+              candidateRef: input.candidateRef,
+              jobId: input.jobId,
+              requestId: input.requestId,
+              execute: input.execute
+            })
+        )
+        if (result.ok && result.data) {
+          const candidateRef =
+            input.candidateRef ??
+            readFirstNonEmptyString(rawInp, ['candidateRef', 'securityId', 'resumeNumber']) ??
+            readFirstNonEmptyString(asPlainObject(rawInp.candidate), [
+              'candidateRef',
+              'securityId',
+              'uid'
+            ])
+          const uidHint =
+            readFirstNonEmptyString(rawInp, ['uid', 'rawUid', 'userId']) ??
+            readFirstNonEmptyString(asPlainObject(rawInp.candidate), ['uid', 'rawUid', 'geekId'])
+          const archived = talentPoolStore
+            ? await talentPoolStore
+                .archiveOriginalResumeFromPayload(result.data, {
+                  platform: input.platform,
+                  uid: uidHint,
+                  candidateRef,
+                  requestId:
+                    input.requestId ??
+                    (typeof rawInp.requestId === 'string' ? rawInp.requestId : null),
+                  jobId: resolvedJobKey
+                })
+                .catch(() => null)
+            : null
+
+          if (archived && captureBatchStore) {
+            await captureBatchStore
+              .recordResumeCapture({
+                platform: input.platform,
+                uid: archived.uid,
+                capturedAt: archived.archivedAt,
+                jobKey: archived.jobId ?? resolvedJobKey,
+                jobTitle: extractJobTitleHint(rawInp) ?? null,
+                hasArchivedOriginalResume: true
+              })
+              .catch(() => undefined)
+          }
+
+          const normalizedData = normalizePlatformCandidatePayload(input.platform, result.data, {
+            candidateRef: archived?.candidateRef ?? candidateRef,
+            uid: archived?.uid ?? uidHint
+          })
+          const enriched =
+            normalizedData && typeof normalizedData === 'object' && !Array.isArray(normalizedData)
+              ? {
+                  ...(normalizedData as Record<string, unknown>),
+                  ...(archived
+                    ? {
+                        uid: archived.uid,
+                        candidateRef: archived.candidateRef ?? candidateRef ?? archived.uid,
+                        ...(archived.structured.baseInfo.name
+                          ? { candidateName: archived.structured.baseInfo.name }
+                          : {}),
+                        ...(!(normalizedData as Record<string, unknown>).resumeText &&
+                        !(normalizedData as Record<string, unknown>).fullText &&
+                        archived.fullText
+                          ? { fullText: archived.fullText }
+                          : {}),
+                        archivedOriginalResume: {
+                          archived: true,
+                          platform: archived.platform,
+                          uid: archived.uid,
+                          charCount: archived.charCount,
+                          sha256: archived.responseSha256,
+                          archivedAt: archived.archivedAt
+                        }
+                      }
+                    : {})
+                }
+              : normalizedData
+          return formatCliToolResult({ ...result, data: enriched })
+        }
+        return formatCliToolResult(result)
+      } finally {
+        activity?.finishIfEphemeral()
+      }
+    }
+  }
+
+  const channelAttachmentsTool: RecruitingToolDefinition<
+    z.infer<typeof channelAttachmentsInputSchema>
+  > = {
+    name: 'recruit_channel_attachments',
+    description:
+      '跨平台只读查询候选人本人附件原件元数据或会话列表（支持 liepin / boss / zhilian / 51job；mode="attachments" 查附件元数据，mode="conversations" 查会话列表，严禁扣点索要附件）。',
+    readOnly: true,
+    inputSchema: channelAttachmentsInputSchema,
+    execute: async (input) => {
+      const activity = captureBatchStore?.beginSourcingActivity({
+        platform: input.platform,
+        stage: 'checking_attachments',
+        label: '正在核验原件附件',
+        jobKey: input.jobId ?? null,
+        jobTitle: extractJobTitleHint(input.input)
+      })
+      try {
+        const { result } = await executeWithPreExecuteGuard(
+          'recruit_channel_attachments',
+          input as unknown as Record<string, unknown>,
+          coordinator,
+          () =>
+            cliRunner.channelAttachments(input.platform, {
+              mode: input.mode,
+              candidateRef: input.candidateRef,
+              uid: input.uid,
+              jobId: input.jobId,
+              attachmentMessageId: input.attachmentMessageId,
+              src: input.src,
+              limit: input.limit,
+              offset: input.offset,
+              maxPages: input.maxPages,
+              input: input.input,
+              downloadInput: input.downloadInput,
+              executeDownload: input.executeDownload
+            })
+        )
+        if (result.ok && result.data) {
+          const normalizedData = normalizePlatformCandidatePayload(input.platform, result.data, {
+            candidateRef: input.candidateRef ?? null,
+            uid: input.uid ?? null
+          })
+          return formatCliToolResult({ ...result, data: normalizedData })
+        }
+        return formatCliToolResult(result)
+      } finally {
+        activity?.finishIfEphemeral()
+      }
+    }
+  }
+
+  const channelCursorsTool: RecruitingToolDefinition<z.infer<typeof channelCursorsInputSchema>> = {
+    name: 'recruit_channel_cursors',
+    description:
+      '跨平台本地零网络查询或重置断点续翻游标进度（支持 liepin / boss / zhilian / 51job，不发网络请求、不占用渠道互斥锁）。',
+    readOnly: true,
+    inputSchema: channelCursorsInputSchema,
+    execute: async (input) => {
+      const { result } = await executeWithPreExecuteGuard(
+        'recruit_channel_cursors',
+        input as unknown as Record<string, unknown>,
+        coordinator,
+        () =>
+          cliRunner.channelCursors(input.platform, {
+            jobId: input.jobId,
+            channel: input.channel,
+            reset: input.reset
+          })
+      )
+      return formatCliToolResult(result)
+    }
+  }
+
+  const channelInboxTool: RecruitingToolDefinition<z.infer<typeof channelInboxInputSchema>> = {
+    name: 'recruit_channel_inbox',
+    description:
+      '跨平台只读拉取未读沟通/收件箱候选人名单（支持 liepin / boss / zhilian / 51job，支持智联 tab/tag/tags/customLabel/jobId/contact/contacts/messageTime/chatStatus/before 筛选，自动执行渠道互斥锁与单向 Cookie 同步，触发审阅台实时状态并精简返回关键字段避免上下文膨胀）。',
+    readOnly: true,
+    inputSchema: channelInboxInputSchema,
+    execute: async (input) => {
+      const activity = captureBatchStore?.beginSourcingActivity({
+        platform: input.platform,
+        stage: 'browsing',
+        label: '正在查看未读沟通名单',
+        jobKey: input.jobId ?? readFirstNonEmptyString(input.input, ['jobNumber', 'jobId']),
+        jobTitle: extractJobTitleHint(input.input)
+      })
+      try {
+        const { result } = await executeWithPreExecuteGuard(
+          'recruit_channel_inbox',
+          input as unknown as Record<string, unknown>,
+          coordinator,
+          () =>
+            cliRunner.channelInbox(input.platform, {
+              tab: input.tab,
+              tag: input.tag,
+              tags: input.tags,
+              customLabel: input.customLabel,
+              jobId: input.jobId,
+              contact: input.contact,
+              contacts: input.contacts,
+              messageTime: input.messageTime,
+              chatStatus: input.chatStatus,
+              before: input.before,
+              input: input.input,
+              resume: input.resume
+            })
+        )
+        if (result.ok && result.data) {
+          const normalizedData = normalizePlatformCandidatePayload(input.platform, result.data)
+          return formatCliToolResult({ ...result, data: normalizedData })
+        }
+        return formatCliToolResult(result)
+      } finally {
+        activity?.finishIfEphemeral()
+      }
+    }
+  }
+
+  const workbenchImportResumesTool: RecruitingToolDefinition<
+    z.infer<typeof workbenchImportResumesInputSchema>,
+    WorkbenchImportResumesToolResult
+  > = {
+    name: 'recruit_workbench_import_resumes',
+    description:
+      '本地零网络将平台 CLI（`recruit-<platform>.mjs resume --out <dir>` 或 `download`）写出的原始简历 JSON / 附件简历原件（PDF/DOCX）无损导入留痕人才库与审阅台批次（自动跳过 index.json / history / conversations / in 等非简历文件并触发 SSE 实时刷新）。',
+    readOnly: false,
+    inputSchema: workbenchImportResumesInputSchema,
+    execute: async (input) => {
+      const effectivePoolStore = talentPoolStore ?? new TalentPoolStore({ configStore })
+      const effectiveBatchStore =
+        captureBatchStore ??
+        new CaptureBatchStore({ configStore, talentPoolStore: effectivePoolStore })
+      const res = await ingestResumeJsonFiles({
+        platform: input.platform,
+        paths: input.paths,
+        talentPoolStore: effectivePoolStore,
+        captureBatchStore: effectiveBatchStore,
+        jobTitle: input.jobTitle ?? null,
+        roundId: input.roundId ?? null,
+        deterministicDirBatch: true
+      })
+      return {
+        ok: true,
+        platform: res.platform,
+        batchId: res.batchId,
+        importedCount: res.importedCount,
+        skippedCount: res.skippedCount,
+        uids: res.uids
+      }
+    }
+  }
+
+  const channelConversationsTool: RecruitingToolDefinition<
+    z.infer<typeof channelConversationsInputSchema>
+  > = {
+    name: 'recruit_channel_conversations',
+    description:
+      '跨平台只读拉取沟通会话列表及配套聊天筛选能力（支持 liepin / boss / zhilian / 51job；支持 action: "list" | "schema" | "filters" | "count" | "search" | "quick-greetings"，其中 schema 离线零网络返回筛选字典，其余支持 tab/tag/tags/customLabel/unread/jobId/keyword/dimension/messageType/contact/contacts/messageTime/chatStatus/days/page/pageSize 与兼容 input 载荷）。',
+    readOnly: true,
+    inputSchema: channelConversationsInputSchema,
+    execute: async (input) => {
+      const action = input.action ?? 'list'
+      const activity =
+        action === 'schema'
+          ? undefined
+          : captureBatchStore?.beginSourcingActivity({
+              platform: input.platform,
+              stage: 'browsing',
+              label:
+                action === 'filters'
+                  ? '正在查询沟通自定义标签'
+                  : action === 'count'
+                    ? '正在统计沟通会话数量'
+                    : action === 'search'
+                      ? '正在搜索沟通聊天记录'
+                      : action === 'quick-greetings'
+                        ? '正在拉取快速处理新招呼队列'
+                        : '正在查看沟通会话列表',
+              jobKey: input.jobId ?? readFirstNonEmptyString(input.input, ['jobNumber', 'jobId']),
+              jobTitle: extractJobTitleHint(input.input)
+            })
+      try {
+        const { result } = await executeWithPreExecuteGuard(
+          'recruit_channel_conversations',
+          input as unknown as Record<string, unknown>,
+          coordinator,
+          () =>
+            cliRunner.channelConversations(input.platform, {
+              action: input.action,
+              tab: input.tab,
+              tag: input.tag,
+              tags: input.tags,
+              customLabel: input.customLabel,
+              unread: input.unread,
+              jobId: input.jobId,
+              keyword: input.keyword,
+              dimension: input.dimension,
+              messageType: input.messageType,
+              contact: input.contact,
+              contacts: input.contacts,
+              messageTime: input.messageTime,
+              chatStatus: input.chatStatus,
+              days: input.days,
+              page: input.page,
+              pageSize: input.pageSize,
+              input: input.input,
+              resume: input.resume
+            })
+        )
+        if (result.ok && result.data && (action === 'list' || action === 'quick-greetings')) {
+          const normalizedData = normalizePlatformCandidatePayload(input.platform, result.data)
+          return formatCliToolResult({ ...result, data: normalizedData })
+        }
+        return formatCliToolResult(result)
+      } finally {
+        activity?.finishIfEphemeral()
+      }
+    }
+  }
+
+  const channelHistoryTool: RecruitingToolDefinition<z.infer<typeof channelHistoryInputSchema>> = {
+    name: 'recruit_channel_history',
+    description:
+      '跨平台只读拉取单个候选人的沟通聊天消息历史（支持 liepin / boss / zhilian / 51job，精简返回消息时间、发送方、正文、卡片与附件线索，受渠道互斥锁保护且不单独产生空批次）。',
+    readOnly: true,
+    inputSchema: channelHistoryInputSchema,
+    execute: async (input) => {
+      const { result } = await executeWithPreExecuteGuard(
+        'recruit_channel_history',
+        input as unknown as Record<string, unknown>,
+        coordinator,
+        () =>
+          cliRunner.channelHistory(input.platform, {
+            input: input.input,
+            candidateRef: input.candidateRef,
+            uid: input.uid,
+            sessionId: input.sessionId
+          })
+      )
+      return formatCliToolResult(result)
+    }
+  }
+
+  const extractDownloadedFilePath = (
+    raw: unknown,
+    fallbackOut?: string
+  ): { localPath: string; filename: string | null } | null => {
+    const pickPath = (obj: Record<string, unknown> | null): { localPath: string; filename: string | null } | null => {
+      if (!obj) return null
+      const foundPath = readFirstNonEmptyString(obj, [
+        'savedPath',
+        'localPath',
+        'filePath',
+        'outputPath',
+        'saved',
+        'path',
+        'file'
+      ])
+      if (foundPath) {
+        const fname = readFirstNonEmptyString(obj, ['filename', 'fileName', 'name']) ?? path.basename(foundPath)
+        return { localPath: foundPath, filename: fname }
+      }
+      return null
+    }
+
+    const root = asPlainObject(raw)
+    if (root) {
+      const direct = pickPath(root)
+      if (direct) return direct
+      const nestedData = asPlainObject(root.data)
+      const fromData = pickPath(nestedData)
+      if (fromData) return fromData
+      const nestedFile = asPlainObject(root.file) ?? asPlainObject(nestedData?.file)
+      const fromFileObj = pickPath(nestedFile)
+      if (fromFileObj) return fromFileObj
+      const attList = Array.isArray(root.attachments)
+        ? root.attachments
+        : Array.isArray(nestedData?.attachments)
+          ? nestedData.attachments
+          : []
+      for (const entry of attList) {
+        const picked = pickPath(asPlainObject(entry))
+        if (picked) return picked
+      }
+    }
+    if (fallbackOut && fallbackOut.trim()) {
+      return { localPath: fallbackOut.trim(), filename: path.basename(fallbackOut.trim()) }
+    }
+    return null
+  }
+
+  const channelDownloadTool: RecruitingToolDefinition<
+    z.infer<typeof channelDownloadInputSchema>
+  > = {
+    name: 'recruit_channel_download',
+    description:
+      '跨平台下载候选人本人附件简历原件（PDF/Word），下载成功后自动校验真实 SHA-256 与 MIME 类型并无损归档至「招聘审阅台」留痕人才库与当前批次（自动解锁 PDF 原件优先阅读与策略 2 知遇推送门禁）。',
+    readOnly: false,
+    inputSchema: channelDownloadInputSchema,
+    execute: async (input) => {
+      const rawInp = input.input ?? {}
+      const resolvedJobKey =
+        input.jobKey ?? readFirstNonEmptyString(rawInp, ['jobKey', 'jobNumber', 'jobId'])
+      const resolvedJobTitle = input.jobTitle ?? extractJobTitleHint(rawInp)
+      const activity = captureBatchStore?.beginSourcingActivity({
+        platform: input.platform,
+        stage: 'checking_attachments',
+        label: '正在下载附件简历原件',
+        jobKey: resolvedJobKey,
+        jobTitle: resolvedJobTitle
+      })
+      try {
+        const { result } = await executeWithPreExecuteGuard(
+          'recruit_channel_download',
+          input as unknown as Record<string, unknown>,
+          coordinator,
+          () =>
+            cliRunner.channelDownload(input.platform, {
+              input: input.input,
+              candidateRef: input.candidateRef,
+              uid: input.uid,
+              out: input.out,
+              execute: input.execute
+            })
+        )
+
+        if (result.ok && result.data) {
+          const downloaded = extractDownloadedFilePath(result.data, input.out)
+          const dataObj = asPlainObject(result.data)
+          const resolvedUid =
+            input.uid ??
+            readFirstNonEmptyString(rawInp, ['uid', 'userId', 'geekId']) ??
+            readFirstNonEmptyString(dataObj, ['uid', 'userId', 'candidateId']) ??
+            input.candidateRef ??
+            readFirstNonEmptyString(rawInp, ['candidateRef', 'resumeNumber', 'securityId']) ??
+            (downloaded ? path.basename(downloaded.localPath, path.extname(downloaded.localPath)) : null)
+          const resolvedName =
+            input.name ??
+            readFirstNonEmptyString(rawInp, ['name', 'candidateName', 'userName']) ??
+            readFirstNonEmptyString(dataObj, ['name', 'candidateName', 'userName'])
+
+          let workbenchArchived: {
+            archived: boolean
+            uid: string | null
+            filename: string | null
+            sha256: string | null
+            verified: boolean
+            reason?: string
+          } = {
+            archived: false,
+            uid: resolvedUid,
+            filename: downloaded?.filename ?? null,
+            sha256: null,
+            verified: false
+          }
+
+          if (downloaded && resolvedUid) {
+            const effectivePool = talentPoolStore ?? new TalentPoolStore({ configStore })
+            try {
+              const archivedRes = await effectivePool.archiveVerifiedOriginalAttachment({
+                platform: input.platform,
+                uid: resolvedUid,
+                localPath: path.resolve(downloaded.localPath),
+                name: resolvedName,
+                jobKey: resolvedJobKey,
+                jobTitle: resolvedJobTitle,
+                filename: downloaded.filename
+              })
+              if (captureBatchStore) {
+                await captureBatchStore
+                  .recordAttachmentCapture({
+                    platform: input.platform,
+                    uid: archivedRes.uid,
+                    capturedAt: archivedRes.attachment.archivedAt ?? new Date().toISOString(),
+                    jobKey: resolvedJobKey,
+                    jobTitle: resolvedJobTitle,
+                    attachmentVerified: true
+                  })
+                  .catch(() => undefined)
+              }
+              workbenchArchived = {
+                archived: true,
+                uid: archivedRes.uid,
+                filename: archivedRes.attachment.filename,
+                sha256: archivedRes.attachment.sha256,
+                verified: archivedRes.attachment.verified
+              }
+            } catch (archErr) {
+              workbenchArchived = {
+                archived: false,
+                uid: resolvedUid,
+                filename: downloaded.filename,
+                sha256: null,
+                verified: false,
+                reason: archErr instanceof Error ? archErr.message : String(archErr)
+              }
+            }
+          }
+
+          const enrichedData =
+            dataObj !== null
+              ? { ...dataObj, workbenchArchived }
+              : { result: result.data, workbenchArchived }
+          return formatCliToolResult({ ...result, data: enrichedData })
+        }
+        return formatCliToolResult(result)
+      } finally {
+        activity?.finishIfEphemeral()
+      }
+    }
+  }
+
+  const channelRequestAttachmentTool: RecruitingToolDefinition<
+    z.infer<typeof channelControlledChatWriteInputSchema>
+  > = {
+    name: 'recruit_channel_request_attachment',
+    description:
+      '跨平台受控写工具：向候选人索要本人附件简历原件（支持 liepin / boss / zhilian / 51job；默认 execute=false 离线预览，仅在明确传 execute: true 时真实执行，自动带幂等 requestId、互斥锁与退出码 4 未知态保护）。',
+    readOnly: false,
+    inputSchema: channelControlledChatWriteInputSchema,
+    execute: async (input) => {
+      const { result } = await executeWithPreExecuteGuard(
+        'recruit_channel_request_attachment',
+        input as unknown as Record<string, unknown>,
+        coordinator,
+        () =>
+          cliRunner.channelRequestAttachment(input.platform, {
+            input: input.input,
+            execute: input.execute,
+            requestId: input.requestId
+          })
+      )
+      return formatCliToolResult(result)
+    }
+  }
+
+  const channelSendTool: RecruitingToolDefinition<
+    z.infer<typeof channelControlledChatWriteInputSchema>
+  > = {
+    name: 'recruit_channel_send',
+    description:
+      '跨平台受控写工具：向沟通中候选人发送消息（支持 liepin / boss / zhilian / 51job；默认 execute=false 离线预览，仅在明确传 execute: true 时真实发送，自动带幂等 requestId、互斥锁与退出码 4 未知态保护）。',
+    readOnly: false,
+    inputSchema: channelControlledChatWriteInputSchema,
+    execute: async (input) => {
+      const { result } = await executeWithPreExecuteGuard(
+        'recruit_channel_send',
+        input as unknown as Record<string, unknown>,
+        coordinator,
+        () =>
+          cliRunner.channelSend(input.platform, {
+            input: input.input,
+            execute: input.execute,
+            requestId: input.requestId
+          })
+      )
+      return formatCliToolResult(result)
+    }
+  }
+
+  const channelGreetTool: RecruitingToolDefinition<
+    z.infer<typeof channelControlledChatWriteInputSchema>
+  > = {
+    name: 'recruit_channel_greet',
+    description:
+      '跨平台受控写工具：向候选人发起打招呼（支持 liepin / boss / zhilian / 51job；默认 execute=false 离线预览，execute=true 时强制执行 Guardrail C 先读完整在线简历门禁，未归档完整在线简历一律硬拦截）。',
+    readOnly: false,
+    inputSchema: channelControlledChatWriteInputSchema,
+    execute: async (input) => {
+      // Guardrail C hard gate: when execute === true, EVERY target candidate MUST have a verified full online resume archived!
+      if (input.execute === true) {
+        const errorCode = fullResumeRequiredErrorCode(input.platform)
+        const greetTarget = extractPlatformGreetExecuteTarget(
+          'recruit_channel_greet',
+          input as unknown as Record<string, unknown>
+        )
+        const targetRefs =
+          greetTarget.isGreetExecute && greetTarget.candidateRefs && greetTarget.candidateRefs.length > 0
+            ? greetTarget.candidateRefs
+            : greetTarget.isGreetExecute && greetTarget.candidateRef
+              ? [greetTarget.candidateRef]
+              : []
+
+        if (targetRefs.length === 0) {
+          throw new PreExecuteGuardBlockedError({
+            allowed: false,
+            code: errorCode,
+            reason: `严禁仅凭卡片摘要打招呼：无法解析本次 ${input.platform} 打招呼的目标候选人标识（请提供 candidateRef / uid / resumeNumber），请先调用 recruit_channel_resume 读取完整在线简历后再执行打招呼。`,
+            acquiredLock: false,
+            platform: input.platform
+          })
+        }
+
+        const effectivePool = talentPoolStore ?? new TalentPoolStore({ configStore })
+        for (const ref of targetRefs) {
+          const check = await effectivePool.hasVerifiedFullOnlineResume(input.platform, ref)
+          if (!check.hasFullResume) {
+            throw new PreExecuteGuardBlockedError({
+              allowed: false,
+              code: errorCode,
+              reason: `严禁仅凭卡片摘要打招呼：${input.platform} 候选人 ${ref} 尚未读取并归档完整在线简历全文，请先调用 recruit_channel_resume 读取完整在线简历后再执行打招呼。`,
+              acquiredLock: false,
+              platform: input.platform
+            })
+          }
+        }
+      }
+
+      const { result } = await executeWithPreExecuteGuard(
+        'recruit_channel_greet',
+        input as unknown as Record<string, unknown>,
+        coordinator,
+        () =>
+          cliRunner.channelGreet(input.platform, {
+            input: input.input,
+            execute: input.execute,
+            requestId: input.requestId
+          })
+      )
+      return formatCliToolResult(result)
+    }
+  }
+
+  const channelMarkReadTool: RecruitingToolDefinition<
+    z.infer<typeof channelControlledChatWriteInputSchema>
+  > = {
+    name: 'recruit_channel_mark_read',
+    description:
+      '跨平台受控写工具：将候选人未读沟通会话标记为已读（支持 liepin / boss / zhilian / 51job；默认 execute=false 离线预览，仅在明确传 execute: true 时真实执行，自动带幂等 requestId 与互斥锁）。',
+    readOnly: false,
+    inputSchema: channelControlledChatWriteInputSchema,
+    execute: async (input) => {
+      const { result } = await executeWithPreExecuteGuard(
+        'recruit_channel_mark_read',
+        input as unknown as Record<string, unknown>,
+        coordinator,
+        () =>
+          cliRunner.channelMarkRead(input.platform, {
+            input: input.input,
+            execute: input.execute,
+            requestId: input.requestId
+          })
+      )
+      return formatCliToolResult(result)
+    }
+  }
+
+  const tools = [
+    whoamiTool,
+    jobsTool,
+    quotaTool,
+    recommendTool,
+    searchTool,
+    resumeTool,
+    attachmentsTool,
+    saveReviewTool,
+    jobPromptGetTool,
+    liepinCursorsTool,
+    channelWhoamiTool,
+    channelJobsTool,
+    channelQuotaTool,
+    channelRecommendTool,
+    channelSearchTool,
+    channelResumeTool,
+    channelAttachmentsTool,
+    channelCursorsTool,
+    channelInboxTool,
+    workbenchImportResumesTool,
+    channelConversationsTool,
+    channelHistoryTool,
+    channelDownloadTool,
+    channelRequestAttachmentTool,
+    channelSendTool,
+    channelGreetTool,
+    channelMarkReadTool
+  ] as unknown as readonly RecruitingToolDefinition<unknown, unknown>[]
+
+  const toolMap = new Map<string, RecruitingToolDefinition<unknown, unknown>>()
+  for (const tool of tools) {
+    toolMap.set(tool.name, tool)
+  }
+
+  return {
+    tools,
+    listTools: () =>
+      tools.map((t) => ({
+        name: t.name,
+        description: t.description,
+        readOnly: t.readOnly,
+        inputSchema: t.inputSchema
+      })),
+    getTool: (name: string) => toolMap.get(name),
+    invokeTool: async (name: string, rawArgs: Record<string, unknown> = {}) => {
+      const tool = toolMap.get(name)
+      if (!tool) {
+        // Always run pre-execute guard first so forbidden write tools or shell injections return structured guard block!
+        const decision = await evaluatePreExecuteGuard(name, rawArgs, coordinator)
+        if (!decision.allowed) {
+          throw new PreExecuteGuardBlockedError(decision)
+        }
+        const err = new Error(`UNKNOWN_RECRUITING_TOOL: ${name}`) as Error & { code?: string }
+        err.code = 'UNKNOWN_RECRUITING_TOOL'
+        throw err
+      }
+      const parsedArgs = tool.inputSchema.parse(rawArgs)
+      return tool.execute(parsedArgs)
+    }
+  }
+}

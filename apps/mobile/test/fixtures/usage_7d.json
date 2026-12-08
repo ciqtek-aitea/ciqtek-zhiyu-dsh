@@ -1,0 +1,283 @@
+{
+ "range": {
+  "name": "7d",
+  "from": 1795910400000,
+  "to": 1796515200000,
+  "bucket": 86400000
+ },
+ "totals": {
+  "tokens": 934500,
+  "input": 266000,
+  "output": 28500,
+  "cacheRead": 640000,
+  "cacheWrite": 0,
+  "calls": 4,
+  "cost": {
+   "USD": 0.187
+  },
+  "unpriced": 55000,
+  "tasks": 2,
+  "cacheRate": 0.7064017660044151
+ },
+ "prev": {
+  "tokens": 310000,
+  "input": 300000,
+  "output": 10000,
+  "cacheRead": 0,
+  "cacheWrite": 0,
+  "calls": 1,
+  "cost": {
+   "USD": 0.17
+  },
+  "unpriced": 0,
+  "tasks": 0
+ },
+ "series": [
+  {
+   "t": 1795910400000,
+   "tokens": 0,
+   "byBot": {},
+   "cost": {}
+  },
+  {
+   "t": 1795996800000,
+   "tokens": 0,
+   "byBot": {},
+   "cost": {}
+  },
+  {
+   "t": 1796083200000,
+   "tokens": 0,
+   "byBot": {},
+   "cost": {}
+  },
+  {
+   "t": 1796169600000,
+   "tokens": 0,
+   "byBot": {},
+   "cost": {}
+  },
+  {
+   "t": 1796256000000,
+   "tokens": 59500,
+   "byBot": {
+    "b3": 55000,
+    "b2": 4500
+   },
+   "cost": {
+    "USD": 0.003
+   }
+  },
+  {
+   "t": 1796342400000,
+   "tokens": 820000,
+   "byBot": {
+    "b2": 820000
+   },
+   "cost": {
+    "USD": 0.17
+   }
+  },
+  {
+   "t": 1796428800000,
+   "tokens": 55000,
+   "byBot": {
+    "b1": 55000
+   },
+   "cost": {
+    "USD": 0.014
+   }
+  }
+ ],
+ "bots": [
+  {
+   "bot": "b2",
+   "tokens": 824500,
+   "input": 204000,
+   "output": 20500,
+   "cacheRead": 600000,
+   "cacheWrite": 0,
+   "calls": 2,
+   "cost": {
+    "USD": 0.173
+   },
+   "unpriced": 0,
+   "tasks": 1
+  },
+  {
+   "bot": "b1",
+   "tokens": 55000,
+   "input": 12000,
+   "output": 3000,
+   "cacheRead": 40000,
+   "cacheWrite": 0,
+   "calls": 1,
+   "cost": {
+    "USD": 0.014
+   },
+   "unpriced": 0,
+   "tasks": 0
+  },
+  {
+   "bot": "b3",
+   "tokens": 55000,
+   "input": 50000,
+   "output": 5000,
+   "cacheRead": 0,
+   "cacheWrite": 0,
+   "calls": 1,
+   "cost": {},
+   "unpriced": 55000,
+   "tasks": 1
+  }
+ ],
+ "models": [
+  {
+   "tokens": 879500,
+   "input": 216000,
+   "output": 23500,
+   "cacheRead": 640000,
+   "cacheWrite": 0,
+   "calls": 3,
+   "cost": {
+    "USD": 0.187
+   },
+   "unpriced": 0,
+   "provider": "deepseek",
+   "model": "deepseek-v4",
+   "priced": true,
+   "priceSource": null
+  },
+  {
+   "tokens": 55000,
+   "input": 50000,
+   "output": 5000,
+   "cacheRead": 0,
+   "cacheWrite": 0,
+   "calls": 1,
+   "cost": {},
+   "unpriced": 55000,
+   "provider": "local",
+   "model": "qwen-local",
+   "priced": false,
+   "priceSource": null
+  }
+ ],
+ "kinds": [
+  {
+   "kind": "chat",
+   "tokens": 930000,
+   "input": 262000,
+   "output": 28000,
+   "cacheRead": 640000,
+   "cacheWrite": 0,
+   "calls": 3,
+   "cost": {
+    "USD": 0.184
+   },
+   "unpriced": 55000
+  },
+  {
+   "kind": "memory",
+   "tokens": 4500,
+   "input": 4000,
+   "output": 500,
+   "cacheRead": 0,
+   "cacheWrite": 0,
+   "calls": 1,
+   "cost": {
+    "USD": 0.003
+   },
+   "unpriced": 0
+  }
+ ],
+ "schedules": [
+  {
+   "id": "sc1",
+   "title": "Morning brief",
+   "bot": "b3",
+   "runs": 1,
+   "tokens": 55000,
+   "cost": {}
+  }
+ ],
+ "tasks": [
+  {
+   "id": "r1",
+   "bot": "b2",
+   "trigger": "ticket",
+   "ticket": "tk1",
+   "title": "Deploy the site",
+   "start": 1796371200000,
+   "end": 1796374800000,
+   "status": "done",
+   "tokens": 820000,
+   "calls": 1,
+   "cost": {
+    "USD": 0.17
+   }
+  },
+  {
+   "id": "r2",
+   "bot": "b3",
+   "trigger": "schedule",
+   "sched": "sc1",
+   "title": "Morning brief",
+   "start": 1796281200000,
+   "end": 1796281260000,
+   "status": "done",
+   "tokens": 55000,
+   "calls": 1,
+   "cost": {}
+  }
+ ],
+ "topTasks": [
+  {
+   "id": "r1",
+   "bot": "b2",
+   "trigger": "ticket",
+   "ticket": "tk1",
+   "title": "Deploy the site",
+   "start": 1796371200000,
+   "end": 1796374800000,
+   "status": "done",
+   "tokens": 820000,
+   "calls": 1,
+   "cost": {
+    "USD": 0.17
+   }
+  },
+  {
+   "id": "r2",
+   "bot": "b3",
+   "trigger": "schedule",
+   "sched": "sc1",
+   "title": "Morning brief",
+   "start": 1796281200000,
+   "end": 1796281260000,
+   "status": "done",
+   "tokens": 55000,
+   "calls": 1,
+   "cost": {}
+  }
+ ],
+ "tickets": [
+  {
+   "id": "tk1",
+   "bot": "b2",
+   "title": "Deploy the site",
+   "runs": 1,
+   "tokens": 820000,
+   "input": 200000,
+   "output": 20000,
+   "cacheRead": 600000,
+   "cacheWrite": 0,
+   "calls": 1,
+   "cost": {
+    "USD": 0.17
+   },
+   "unpriced": 0
+  }
+ ],
+ "priceList": []
+}

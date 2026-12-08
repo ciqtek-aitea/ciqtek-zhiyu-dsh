@@ -1,0 +1,3 @@
+- insert:
+    - id: recruiting
+      name: '@ciqtek/dsh-plugin-recruiting'

@@ -1,0 +1,2171 @@
+import { spawn } from 'node:child_process'
+import { randomUUID } from 'node:crypto'
+import fs from 'node:fs/promises'
+import os from 'node:os'
+import path from 'node:path'
+import type { PlatformId } from '../../shared/types.js'
+import { redactSecrets } from './secret-store.js'
+
+export type CliExitCategory =
+  | 'success'
+  | 'business_error'
+  | 'auth_required'
+  | 'risk_blocked'
+  | 'workspace_or_config'
+  | 'unknown_write_state'
+
+export type LiepinErrorKind =
+  | 'none'
+  | 'risk_or_auth'
+  | 'workspace_or_config'
+  | 'unknown_write_state'
+  | 'business_error'
+
+export interface LiepinSignalClassification {
+  exitCode: number
+  category: CliExitCategory
+  kind: LiepinErrorKind
+  isRiskBlocked: boolean
+  isAuthLost: boolean
+  code: string
+  chineseReason: string
+  remediation?: string
+}
+
+export interface CliExecutionResult<T = Record<string, unknown>> {
+  ok: boolean
+  exitCode: number
+  category: CliExitCategory
+  data: T | null
+  errorCode: string | null
+  errorMessage: string | null
+  rawStdout: string
+  rawStderr: string
+  signal: LiepinSignalClassification
+  durationMs: number
+}
+
+export interface SpawnResult {
+  exitCode: number
+  stdout: string
+  stderr: string
+}
+
+export type CommandExecutor = (params: {
+  binary: string
+  args: string[]
+  cwd: string
+  env: NodeJS.ProcessEnv
+  timeoutMs: number
+  signal?: AbortSignal
+}) => Promise<SpawnResult>
+
+export interface NodeCliRunnerOptions {
+  nodeBinaryPath?: string
+  recruitingSkillsPath: string
+  hrWorkspace: string
+  sessionFilePath?: string
+  platformSessionPaths?: Partial<Record<PlatformId, string>>
+  defaultTimeoutMs?: number
+  minReadIntervalMs?: number
+  executor?: CommandExecutor
+}
+
+export interface LiepinWhoamiData {
+  accountName?: string
+  accountId?: string
+  companyName?: string
+  companyId?: string
+  userId?: string
+  name?: string
+  userName?: string
+  company?: string
+  loggedIn?: boolean
+  [key: string]: unknown
+}
+
+export interface LiepinQuotaData {
+  chatCredits?: number | null
+  resumeViewCredits?: number | null
+  activeJobCount?: number | null
+  summary?: string
+  [key: string]: unknown
+}
+
+export interface LiepinJobsData {
+  jobs?: Array<Record<string, unknown>>
+  items?: Array<Record<string, unknown>>
+  identity?: Record<string, unknown>
+  [key: string]: unknown
+}
+
+export interface LiepinDoctorIssue {
+  code: string
+  message: string
+  nextAction?: string | null
+}
+
+export interface LiepinAccountHoldInfo {
+  code: string | null
+  message?: string | null
+  reason?: string | null
+  [key: string]: unknown
+}
+
+export interface LiepinPlatformStopInfo {
+  present: boolean
+  code?: string | null
+  message?: string | null
+  file?: string | null
+  [key: string]: unknown
+}
+
+export interface LiepinDoctorData {
+  configured: boolean
+  workspaceId: string | null
+  configFile: string | null
+  sessionFile: string | null
+  sessionPresent: boolean
+  accountBound: boolean
+  expectedUserId: string | null
+  companyId: string | null
+  accountHold?: LiepinAccountHoldInfo | null
+  platformStop?: LiepinPlatformStopInfo | null
+  ready: boolean
+  issues: LiepinDoctorIssue[]
+  raw: Record<string, unknown> | null
+}
+
+export interface LiepinWorkspaceInitData {
+  workspace: string
+  configFile: string
+  existingConfigPreserved: boolean
+  configured: boolean
+  network: boolean
+}
+
+const FORBIDDEN_MVP_SUBCOMMANDS = new Set([
+  'greet',
+  'send',
+  'send-message',
+  'request-attachment',
+  'accept-attachment',
+  'contact-batch',
+  'resume-batch',
+  'job-create',
+  'job-publish',
+  'job-online',
+  'job-end',
+  'job-offline',
+  'job-delete',
+  'job-edit',
+  'job-publish-draft',
+  'job-republish',
+  'handoff-upload'
+])
+
+/**
+ * Controlled chat write subcommands explicitly permitted ONLY via dedicated native
+ * `recruit_channel_*` tools (which enforce channel mutex, idempotent requestId,
+ * preview-by-default `--execute`, and Guardrail C full-resume check for `greet`).
+ */
+const CONTROLLED_CHAT_WRITE_SUBCOMMANDS = new Set([
+  'greet',
+  'send',
+  'send-message',
+  'request-attachment',
+  'mark-read'
+])
+
+const THROTTLED_READ_SUBCOMMANDS = new Set(['recommend', 'search', 'resume', 'download'])
+
+const WORKSPACE_OR_CONFIG_PATTERNS: ReadonlyArray<{
+  code: string
+  regex: RegExp
+  fallbackMessage: string
+  remediation: string
+}> = [
+  {
+    code: 'WORKSPACE_NOT_INITIALIZED',
+    regex: /\bWORKSPACE_NOT_INITIALIZED\b|工作区尚未初始化/i,
+    fallbackMessage: '猎聘工作区尚未初始化配置文件。',
+    remediation:
+      '系统将自动执行离线 workspace init 初始化配置；如仍提示请点击「单向同步登录态」或核查工作区路径。'
+  },
+  {
+    code: 'WORKSPACE_CONFIG_INVALID',
+    regex: /\bWORKSPACE_CONFIG_INVALID\b|工作区配置无效/i,
+    fallbackMessage: '猎聘工作区配置文件格式无效。',
+    remediation: '请前往本机诊断核查工作区目录及 招聘配置/liepin/当前配置.json。'
+  },
+  {
+    code: 'WORKSPACE_UNBOUND',
+    regex: /\b(?:WORKSPACE_UNBOUND|ACCOUNT_BINDING_REQUIRED|ACCOUNT_NOT_BOUND)\b|尚未绑定.*(?:猎聘|BOSS|智联|前程无忧)?账号/i,
+    fallbackMessage: '猎聘工作区尚未绑定已核账号与企业，暂仅支持只读身份与职位核验。',
+    remediation: '请先点击「单向同步登录态」完成新空白工作区自动绑定，或在 CLI 中完成账号绑定。'
+  },
+  {
+    code: 'ACCOUNT_MISMATCH',
+    regex: /\b(?:LOGIN_IDENTITY_MISMATCH|ACCOUNT_MISMATCH|ACCOUNT_IDENTITY_MISMATCH|ACCOUNT_BINDING_MISMATCH)\b|账号.*不匹配/i,
+    fallbackMessage: '当前猎聘登录账号与工作区已绑定账号不一致。',
+    remediation: '请在猎聘内置浏览器确认登录的招聘账号，或更换/重绑对应工作区。'
+  },
+  {
+    code: 'ACCOUNT_ON_HOLD',
+    regex: /\bACCOUNT_ON_HOLD\b|账号处于暂停状态/i,
+    fallbackMessage:
+      '猎聘账号本地处于暂停保护状态（ACCOUNT_ON_HOLD），请核查上次暂停原因并通过 workspace clear-hold 解除后再继续。',
+    remediation:
+      '请核对历史暂停原因（如跨工作区遗留暂停），确认安全后运行 recruit-liepin workspace clear-hold 解除本地暂停状态。'
+  },
+  {
+    code: 'ACCOUNT_ACTION_UNRESOLVED',
+    regex: /\bACCOUNT_ACTION_UNRESOLVED\b|存在未决或结果未知的外部动作/i,
+    fallbackMessage:
+      '猎聘账号存在未决或结果未知的历史外部动作，须先按原 requestId 只读对账后才能恢复全部检查。',
+    remediation:
+      '只读职位/额度/推荐流仍可正常使用；请按 CLI 提示的原工作区与原 requestId 执行只读 reconcile 对账，切勿换 ID 重发。'
+  },
+  {
+    code: 'CLI_NOT_FOUND',
+    regex: /\b(?:CLI_NOT_FOUND|ERR_MODULE_NOT_FOUND|MODULE_NOT_FOUND)\b|Cannot find module.*recruit-liepin/i,
+    fallbackMessage: '未找到本机 recruit-liepin 协议 CLI 入口文件。',
+    remediation:
+      '请核查 recruitingSkillsPath 是否指向包含 packages/liepin/bin/recruit-liepin.mjs 的目录。'
+  },
+  {
+    code: 'NODE_NOT_FOUND',
+    regex: /\bNODE_NOT_FOUND\b|spawn\s+\S*node\S*\s+ENOENT/i,
+    fallbackMessage: '未检测到可用的 Node 24+ 运行时。',
+    remediation: '请安装 Node.js >= 24 并在插件配置中指定正确的 Node 可执行路径。'
+  },
+  {
+    code: 'LEDGER_NOT_INITIALIZED',
+    regex: /\bLEDGER_NOT_INITIALIZED\b|尚未迁移\s*SQLite\s*主账本/i,
+    fallbackMessage: '工作区 SQLite 主账本尚未初始化，系统将自动执行 ledger migrate。',
+    remediation: '请点击「单向同步登录态」自动初始化账本，或运行对应平台 CLI 的 ledger migrate。'
+  },
+  {
+    code: 'SESSION_NOT_FOUND',
+    regex: /\b(?:SESSION_NOT_FOUND|SESSION_REQUIRED)\b|会话文件不存在|缺少.*会话/i,
+    fallbackMessage: '工作区引用的猎聘会话文件尚未生成。',
+    remediation:
+      '请在猎聘常驻浏览器完成扫码登录后点击「单向同步登录态」，系统将自动把 Cookie 同步至工作区指定的 0600 会话路径。'
+  }
+]
+
+const RISK_PATTERNS = [
+  /td-secintercept-redirect/i,
+  /\bLIEPIN_RISK_BLOCKED\b/i,
+  /\bLIEPIN_RATE_LIMITED(?:_429)?\b/i,
+  /\bBOSS_RISK_CONFIRMATION_REQUIRED\b/i,
+  /\bBOSS_RATE_LIMITED\b/i,
+  /\bFIFTYONEJOB_RISK_BLOCKED\b/i,
+  /\bRISK_VERIFICATION_REQUIRED\b/i,
+  /\bRISK_BLOCKED\b/i,
+  /\bRATE_LIMIT(?:ED)?\b/i,
+  /\bPLATFORM_STOPPED\b/i,
+  /\bHTTP\s*403\b/i,
+  /\bstatus["']?\s*[:=]\s*403\b/i,
+  /\b403\s+Forbidden\b/i,
+  /\bHTTP\s*429\b/i,
+  /\bstatus["']?\s*[:=]\s*429\b/i,
+  /\b429\s+Too\s+Many\s+Requests\b/i,
+  /验证码/,
+  /安全验证/,
+  /滑块验证/,
+  /请求过于频繁/,
+  /风控拦截/
+]
+
+const AUTH_LOST_PATTERNS = [
+  /-1701\b/,
+  /-1401\b/,
+  /\bHTTP\s*401\b/i,
+  /\bstatus["']?\s*[:=]\s*401\b/i,
+  /\bLIEPIN_LOGIN_REQUIRED\b/i,
+  /\bLIEPIN_AUTH_REQUIRED\b/i,
+  /\bLIEPIN_SESSION_EXPIRED\b/i,
+  /\bBOSS_SESSION_INVALID\b/i,
+  /\bZHILIAN_AUTH_EXPIRED\b/i,
+  /\bFIFTYONEJOB_LOGIN_REQUIRED\b/i,
+  /\bFIFTYONEJOB_LOGIN_EXPIRED\b/i,
+  /\bFIFTYONEJOB_LOGIN_TOKEN_MISSING\b/i,
+  /\bSESSION_EXPIRED\b/i,
+  /\bLOGIN_REQUIRED\b/i,
+  /\bNOT_LOGGED_IN\b/i,
+  /\bCOOKIE_EXPIRED\b/i,
+  /登录已失效/,
+  /登录态失效/,
+  /被踢下线/,
+  /需要重新登录/
+]
+
+export function expandHomeDir(filePath: string): string {
+  const trimmed = filePath.trim()
+  if (trimmed === '~') return os.homedir()
+  if (trimmed.startsWith('~/') || trimmed.startsWith('~\\')) {
+    return path.join(os.homedir(), trimmed.slice(2))
+  }
+  return trimmed
+}
+
+export function defaultPlatformSessionPath(platform: PlatformId): string {
+  switch (platform) {
+    case 'liepin':
+      return path.join(os.homedir(), '.local', 'share', 'recruiting-skills', 'sessions', 'liepin.json')
+    case 'boss':
+      return path.join(os.homedir(), '.local', 'state', 'boss-operations', 'session.json')
+    case 'zhilian':
+      return path.join(os.homedir(), '.local', 'state', 'zhilian-operations', 'session.json')
+    case '51job':
+      return path.join(os.homedir(), '.local', 'share', 'recruiting-skills', 'sessions', '51job.json')
+  }
+}
+
+export async function readPlatformSessionCacheFromWorkspaceConfig(
+  workspaceDir: string,
+  platform: PlatformId
+): Promise<string | null> {
+  const configPath = path.join(workspaceDir, '招聘配置', platform, '当前配置.json')
+  try {
+    const raw = await fs.readFile(configPath, 'utf8')
+    const parsed = JSON.parse(raw) as Record<string, unknown>
+    const runtime =
+      parsed.runtime && typeof parsed.runtime === 'object' && !Array.isArray(parsed.runtime)
+        ? (parsed.runtime as Record<string, unknown>)
+        : null
+    const rawCache =
+      (typeof parsed.sessionCache === 'string' && parsed.sessionCache.trim()) ||
+      (typeof runtime?.sessionCache === 'string' && runtime.sessionCache.trim()) ||
+      null
+    if (rawCache) {
+      const expanded = expandHomeDir(rawCache)
+      return path.isAbsolute(expanded)
+        ? path.resolve(expanded)
+        : path.resolve(workspaceDir, expanded)
+    }
+    return null
+  } catch {
+    return null
+  }
+}
+
+export async function readSessionCacheFromWorkspaceConfig(
+  workspaceDir: string
+): Promise<string | null> {
+  return readPlatformSessionCacheFromWorkspaceConfig(workspaceDir, 'liepin')
+}
+
+export function parseLiepinDoctorData(payload: Record<string, unknown> | null): LiepinDoctorData {
+  const raw =
+    payload && payload.data && typeof payload.data === 'object' && !Array.isArray(payload.data)
+      ? (payload.data as Record<string, unknown>)
+      : payload
+
+  const wsObj =
+    raw?.workspace && typeof raw.workspace === 'object' && !Array.isArray(raw.workspace)
+      ? (raw.workspace as Record<string, unknown>)
+      : null
+  const accObj =
+    raw?.account && typeof raw.account === 'object' && !Array.isArray(raw.account)
+      ? (raw.account as Record<string, unknown>)
+      : null
+  const sessObj =
+    raw?.session && typeof raw.session === 'object' && !Array.isArray(raw.session)
+      ? (raw.session as Record<string, unknown>)
+      : null
+
+  const rawSessionFile =
+    typeof sessObj?.file === 'string' && sessObj.file.trim()
+      ? path.resolve(expandHomeDir(sessObj.file))
+      : null
+
+  const rawIssues = Array.isArray(raw?.issues) ? raw.issues : []
+  const issues: LiepinDoctorIssue[] = []
+  for (const item of rawIssues) {
+    if (item && typeof item === 'object' && !Array.isArray(item)) {
+      const obj = item as Record<string, unknown>
+      if (typeof obj.code === 'string' && obj.code.trim()) {
+        issues.push({
+          code: obj.code.trim(),
+          message: typeof obj.message === 'string' ? obj.message : obj.code.trim(),
+          nextAction: typeof obj.nextAction === 'string' ? obj.nextAction : null
+        })
+      }
+    }
+  }
+
+  const rawHold =
+    accObj?.hold && typeof accObj.hold === 'object' && !Array.isArray(accObj.hold)
+      ? (accObj.hold as Record<string, unknown>)
+      : null
+  const accountHold: LiepinAccountHoldInfo | null = rawHold
+    ? {
+        ...rawHold,
+        code: typeof rawHold.code === 'string' && rawHold.code.trim() ? rawHold.code.trim() : null,
+        message: typeof rawHold.message === 'string' ? rawHold.message : null,
+        reason: typeof rawHold.reason === 'string' ? rawHold.reason : null
+      }
+    : null
+
+  const rawPlatformStop =
+    raw?.platformStop && typeof raw.platformStop === 'object' && !Array.isArray(raw.platformStop)
+      ? (raw.platformStop as Record<string, unknown>)
+      : null
+  const platformStop: LiepinPlatformStopInfo | null = rawPlatformStop
+    ? {
+        ...rawPlatformStop,
+        present: Boolean(rawPlatformStop.present),
+        code:
+          typeof rawPlatformStop.code === 'string' && rawPlatformStop.code.trim()
+            ? rawPlatformStop.code.trim()
+            : null,
+        message: typeof rawPlatformStop.message === 'string' ? rawPlatformStop.message : null,
+        file: typeof rawPlatformStop.file === 'string' ? rawPlatformStop.file : null
+      }
+    : null
+
+  return {
+    configured: Boolean(wsObj?.configured),
+    workspaceId: typeof wsObj?.workspaceId === 'string' ? wsObj.workspaceId : null,
+    configFile: typeof wsObj?.configFile === 'string' ? wsObj.configFile : null,
+    sessionFile: rawSessionFile,
+    sessionPresent: Boolean(sessObj?.present),
+    accountBound: Boolean(accObj?.bound),
+    expectedUserId: typeof accObj?.expectedUserId === 'string' ? accObj.expectedUserId : null,
+    companyId: typeof accObj?.companyId === 'string' ? accObj.companyId : null,
+    accountHold,
+    platformStop,
+    ready: Boolean(raw?.ready),
+    issues,
+    raw: raw ?? null
+  }
+}
+
+export function parseLastJsonObject(stdout: string): Record<string, unknown> | null {
+  const trimmed = stdout.trim()
+  if (!trimmed) return null
+  try {
+    const direct = JSON.parse(trimmed) as unknown
+    if (direct && typeof direct === 'object' && !Array.isArray(direct)) {
+      return direct as Record<string, unknown>
+    }
+  } catch {
+    // Fall through to line-by-line reverse scan
+  }
+
+  const lines = trimmed
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter(Boolean)
+  for (let i = lines.length - 1; i >= 0; i -= 1) {
+    try {
+      const parsed = JSON.parse(lines[i]) as unknown
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        return parsed as Record<string, unknown>
+      }
+    } catch {
+      // Keep scanning
+    }
+  }
+  return null
+}
+
+function extractErrorFields(payload: Record<string, unknown> | null): {
+  code: string | null
+  message: string | null
+} {
+  if (!payload) return { code: null, message: null }
+  const errorObj =
+    payload.error && typeof payload.error === 'object' && !Array.isArray(payload.error)
+      ? (payload.error as Record<string, unknown>)
+      : null
+  const code =
+    typeof errorObj?.code === 'string'
+      ? errorObj.code
+      : typeof payload.code === 'string'
+        ? payload.code
+        : null
+  const message =
+    typeof errorObj?.message === 'string'
+      ? errorObj.message
+      : typeof payload.message === 'string'
+        ? payload.message
+        : null
+  return { code, message }
+}
+
+export function classifyLiepinSignal(
+  combinedText: string,
+  exitCode: number,
+  payload: Record<string, unknown> | null = null
+): LiepinSignalClassification {
+  const { code: payloadCode, message: payloadMessage } = extractErrorFields(payload)
+  const inspectText = [combinedText, payloadCode ?? '', payloadMessage ?? ''].join('\n')
+
+  if (exitCode === 4 || /WRITE_UNKNOWN|UNKNOWN_STATE/i.test(payloadCode ?? '')) {
+    return {
+      exitCode: 4,
+      category: 'unknown_write_state',
+      kind: 'unknown_write_state',
+      isRiskBlocked: false,
+      isAuthLost: false,
+      code: payloadCode || 'UNKNOWN_WRITE_STATE',
+      chineseReason: '操作结果未知，已锁定原请求 ID，仅允许只读对账。'
+    }
+  }
+
+  // Strictly classify workspace/config/environment blockers BEFORE risk/auth checks.
+  // Never misreport WORKSPACE_NOT_INITIALIZED / ACCOUNT_BINDING_REQUIRED / ACCOUNT_ON_HOLD / ACCOUNT_ACTION_UNRESOLVED as 403/risk control!
+  for (const wsPattern of WORKSPACE_OR_CONFIG_PATTERNS) {
+    if (wsPattern.regex.test(payloadCode ?? '') || wsPattern.regex.test(inspectText)) {
+      return {
+        exitCode: exitCode === 0 ? 3 : exitCode,
+        category: 'workspace_or_config',
+        kind: 'workspace_or_config',
+        isRiskBlocked: false,
+        isAuthLost: false,
+        code: payloadCode || wsPattern.code,
+        chineseReason: payloadMessage?.trim() || wsPattern.fallbackMessage,
+        remediation: wsPattern.remediation
+      }
+    }
+  }
+
+  // Real risk/rate-limit/403/429/captcha/platform-stopped signals
+  const matchedRisk = RISK_PATTERNS.some((re) => re.test(inspectText))
+  if (matchedRisk) {
+    const isPlatformStopped = /\bPLATFORM_STOPPED\b/i.test(inspectText)
+    const is429 = /\b429\b|RATE_LIMIT|频率|频繁/i.test(inspectText)
+    const is403 = /\b403\b/.test(inspectText)
+    const isSecIntercept =
+      /td-secintercept-redirect|验证码|安全验证|滑块|LIEPIN_RISK_BLOCKED|RISK_BLOCKED/i.test(
+        inspectText
+      )
+    const code = isPlatformStopped
+      ? 'PLATFORM_STOPPED'
+      : isSecIntercept
+        ? 'LIEPIN_RISK_BLOCKED'
+        : is429
+          ? 'LIEPIN_RATE_LIMITED_429'
+          : is403
+            ? 'LIEPIN_FORBIDDEN_403'
+            : payloadCode || 'LIEPIN_RISK_BLOCKED'
+    const chineseReason = isPlatformStopped
+      ? payloadMessage?.trim() ||
+        '检测到猎聘全局平台急停记录（PLATFORM_STOPPED），已暂停 AI 协议工具，请人工核查后解除。'
+      : isSecIntercept
+        ? '检测到猎聘风控或安全验证，已自动暂停 AI 协议工具并解锁猎聘官方页，请前往猎聘工作区完成验证。'
+        : is429
+          ? '猎聘触发频率限制（429），已自动暂停 AI 协议工具并解锁猎聘官方页，请稍后前往猎聘工作区确认状态。'
+          : '猎聘返回访问受限（403/风控），已自动暂停 AI 协议工具并解锁猎聘官方页，请前往猎聘工作区核查。'
+    return {
+      exitCode: exitCode === 0 ? 3 : exitCode,
+      category: 'risk_blocked',
+      kind: 'risk_or_auth',
+      isRiskBlocked: true,
+      isAuthLost: false,
+      code,
+      chineseReason
+    }
+  }
+
+  const matchedAuthLost = exitCode === 2 || AUTH_LOST_PATTERNS.some((re) => re.test(inspectText))
+  if (matchedAuthLost) {
+    const isKickout = /-1701\b|-1401\b|被踢/.test(inspectText)
+    return {
+      exitCode: exitCode === 0 ? 2 : exitCode,
+      category: 'auth_required',
+      kind: 'risk_or_auth',
+      isRiskBlocked: false,
+      isAuthLost: true,
+      code: isKickout ? 'LIEPIN_SESSION_KICKED_1701' : payloadCode || 'LIEPIN_AUTH_REQUIRED',
+      chineseReason: isKickout
+        ? '检测到猎聘登录态失效（-1701），已自动暂停 AI 协议工具并解锁猎聘官方页，请前往猎聘工作区重新确认登录。'
+        : payloadMessage?.trim() ||
+          '猎聘登录态已过期或未就绪，已暂停 AI 协议工具，请前往猎聘工作区扫码登录。'
+    }
+  }
+
+  if (exitCode === 0 && payload?.ok !== false) {
+    return {
+      exitCode: 0,
+      category: 'success',
+      kind: 'none',
+      isRiskBlocked: false,
+      isAuthLost: false,
+      code: 'OK',
+      chineseReason: '执行成功'
+    }
+  }
+
+  if (exitCode === 3) {
+    return {
+      exitCode: 3,
+      category: 'workspace_or_config',
+      kind: 'workspace_or_config',
+      isRiskBlocked: false,
+      isAuthLost: false,
+      code: payloadCode || 'LIEPIN_PRECONDITION_BLOCKED',
+      chineseReason:
+        payloadMessage?.trim() || '猎聘工作区前置条件未满足，请根据提示检查工作区配置或账号绑定。',
+      remediation: '请前往本机诊断检查猎聘工作区配置与 CLI 状态。'
+    }
+  }
+
+  return {
+    exitCode: exitCode || 1,
+    category: 'business_error',
+    kind: 'business_error',
+    isRiskBlocked: false,
+    isAuthLost: false,
+    code: payloadCode || 'LIEPIN_CLI_ERROR',
+    chineseReason: payloadMessage?.trim() || '猎聘协议命令执行未成功，请查看状态或重试。'
+  }
+}
+
+export const defaultCommandExecutor: CommandExecutor = ({
+  binary,
+  args,
+  cwd,
+  env,
+  timeoutMs,
+  signal
+}) => {
+  return new Promise<SpawnResult>((resolve, reject) => {
+    const child = spawn(binary, args, {
+      cwd,
+      env,
+      stdio: ['ignore', 'pipe', 'pipe']
+    })
+
+    let stdout = ''
+    let stderr = ''
+    let settled = false
+
+    const finish = (err: Error | null, result?: SpawnResult) => {
+      if (settled) return
+      settled = true
+      clearTimeout(timer)
+      signal?.removeEventListener('abort', onAbort)
+      if (err) {
+        reject(err)
+      } else if (result) {
+        resolve(result)
+      }
+    }
+
+    const onAbort = () => {
+      child.kill('SIGTERM')
+      finish(Object.assign(new Error('CLI_ABORTED'), { code: 'CLI_ABORTED' }))
+    }
+
+    if (signal?.aborted) {
+      onAbort()
+      return
+    }
+    signal?.addEventListener('abort', onAbort, { once: true })
+
+    const timer = setTimeout(() => {
+      child.kill('SIGTERM')
+      finish(Object.assign(new Error('CLI_TIMEOUT'), { code: 'CLI_TIMEOUT' }))
+    }, timeoutMs)
+
+    child.stdout.on('data', (chunk: Buffer) => {
+      stdout += chunk.toString('utf8')
+    })
+    child.stderr.on('data', (chunk: Buffer) => {
+      stderr += chunk.toString('utf8')
+    })
+    child.on('error', (err) => {
+      finish(err)
+    })
+    child.on('close', (code) => {
+      finish(null, { exitCode: code ?? 1, stdout, stderr })
+    })
+  })
+}
+
+export async function resolveNodeBinaryPath(configuredPath?: string): Promise<string> {
+  const trimmed = (configuredPath || '').trim()
+  const isElectronExec =
+    Boolean(process.versions.electron) || /Electron/i.test(path.basename(process.execPath))
+
+  const candidates: string[] = []
+  if (trimmed && trimmed !== 'node') {
+    candidates.push(expandHomeDir(trimmed))
+  }
+  candidates.push('/opt/homebrew/bin/node', '/usr/local/bin/node')
+  if (!isElectronExec && process.execPath) {
+    candidates.push(process.execPath)
+  }
+
+  for (const candidate of candidates) {
+    try {
+      await fs.access(candidate)
+      return candidate
+    } catch {
+      // Try next candidate
+    }
+  }
+  return trimmed || 'node'
+}
+
+export function buildEnhancedProcessEnv(params: {
+  baseEnv?: NodeJS.ProcessEnv
+  nodeBinaryPath?: string
+  hrWorkspace?: string
+  sessionFilePath?: string
+  extraEnv?: Record<string, string>
+}): NodeJS.ProcessEnv {
+  const base = params.baseEnv ?? process.env
+  const pathEntries: string[] = []
+  const pushDir = (dir?: string | null) => {
+    if (!dir) return
+    const cleaned = dir.trim()
+    if (!cleaned || pathEntries.includes(cleaned)) return
+    pathEntries.push(cleaned)
+  }
+
+  if (params.nodeBinaryPath && path.isAbsolute(params.nodeBinaryPath)) {
+    pushDir(path.dirname(params.nodeBinaryPath))
+  }
+  pushDir('/opt/homebrew/bin')
+  pushDir('/usr/local/bin')
+  pushDir(path.join(os.homedir(), '.local', 'bin'))
+  pushDir('/usr/bin')
+  pushDir('/bin')
+  pushDir('/usr/sbin')
+  pushDir('/sbin')
+
+  for (const existing of (base.PATH || '').split(path.delimiter)) {
+    pushDir(existing)
+  }
+
+  return {
+    ...base,
+    PATH: pathEntries.join(path.delimiter),
+    ...(params.hrWorkspace ? { RECRUIT_WORKSPACE: params.hrWorkspace } : {}),
+    ...(params.sessionFilePath ? { LIEPIN_SESSION_FILE: params.sessionFilePath } : {}),
+    ...(params.extraEnv ?? {})
+  }
+}
+
+export async function detectNodeVersion(
+  nodeBinaryPath = 'node',
+  executor: CommandExecutor = defaultCommandExecutor
+): Promise<{ ok: boolean; version: string | null; major: number | null; error?: string }> {
+  try {
+    const resolvedBinary =
+      executor === defaultCommandExecutor
+        ? await resolveNodeBinaryPath(nodeBinaryPath)
+        : nodeBinaryPath || 'node'
+    const res = await executor({
+      binary: resolvedBinary,
+      args: ['-v'],
+      cwd: process.cwd(),
+      env: buildEnhancedProcessEnv({ nodeBinaryPath: resolvedBinary }),
+      timeoutMs: 5000
+    })
+    const version = res.stdout.trim()
+    const match = /^v?(\d+)\.(\d+)\.(\d+)/.exec(version)
+    if (!match) {
+      return { ok: false, version: version || null, major: null, error: '无法解析 Node 版本号' }
+    }
+    const major = Number(match[1])
+    return {
+      ok: major >= 24,
+      version,
+      major,
+      ...(major < 24 ? { error: `需要 Node >= 24，当前为 ${version}` } : {})
+    }
+  } catch (err) {
+    return {
+      ok: false,
+      version: null,
+      major: null,
+      error: (err as Error).message
+    }
+  }
+}
+
+export type ChannelConversationsAction =
+  | 'list'
+  | 'schema'
+  | 'filters'
+  | 'count'
+  | 'search'
+  | 'quick-greetings'
+
+export type ChannelConversationsSearchDimension =
+  | 'ALL'
+  | 'MESSAGE'
+  | 'USER_NAME'
+  | 'JOB'
+  | 'RESUME_COMPANY'
+
+export interface ChannelInboxParams {
+  tab?: string
+  tag?: string
+  tags?: string[]
+  customLabel?: string
+  jobId?: string
+  contact?: string
+  contacts?: string[]
+  messageTime?: string
+  chatStatus?: string | string[]
+  before?: string
+  input?: Record<string, unknown>
+  resume?: boolean
+  workspaceDir?: string
+}
+
+export interface ChannelConversationsParams {
+  action?: ChannelConversationsAction
+  tab?: string
+  tag?: string
+  tags?: string[]
+  customLabel?: string
+  unread?: boolean
+  jobId?: string
+  keyword?: string
+  dimension?: ChannelConversationsSearchDimension
+  messageType?: string
+  contact?: string
+  contacts?: string[]
+  messageTime?: string
+  chatStatus?: string | string[]
+  days?: number
+  page?: number
+  pageSize?: number
+  input?: Record<string, unknown>
+  resume?: boolean
+  workspaceDir?: string
+}
+
+function joinCsvFilterValues(
+  single?: string,
+  list?: string | string[]
+): string | undefined {
+  const values: string[] = []
+  const pushItem = (raw: string) => {
+    const trimmed = raw.trim()
+    if (trimmed && !values.includes(trimmed)) {
+      values.push(trimmed)
+    }
+  }
+  if (typeof single === 'string') {
+    pushItem(single)
+  }
+  if (typeof list === 'string') {
+    pushItem(list)
+  } else if (Array.isArray(list)) {
+    for (const item of list) {
+      if (typeof item === 'string') pushItem(item)
+    }
+  }
+  return values.length > 0 ? values.join(',') : undefined
+}
+
+async function withTempJsonInputFile<T>(
+  prefix: string,
+  payload: Record<string, unknown>,
+  fn: (filePath: string) => Promise<T>
+): Promise<T> {
+  const tmpFile = path.join(os.tmpdir(), `${prefix}-${randomUUID()}.json`)
+  await fs.writeFile(tmpFile, `${JSON.stringify(payload, null, 2)}\n`, {
+    encoding: 'utf8',
+    mode: 0o600
+  })
+  try {
+    return await fn(tmpFile)
+  } finally {
+    await fs.rm(tmpFile, { force: true }).catch(() => undefined)
+  }
+}
+
+const PLATFORM_BIN_ENV_VARS: Readonly<Record<PlatformId, string>> = {
+  liepin: 'RECRUIT_LIEPIN_BIN',
+  boss: 'RECRUIT_BOSS_BIN',
+  zhilian: 'RECRUIT_ZHILIAN_BIN',
+  '51job': 'RECRUIT_51JOB_BIN'
+}
+
+export function classifyPlatformSignal(
+  platform: PlatformId,
+  combinedText: string,
+  exitCode: number,
+  payload: Record<string, unknown> | null = null
+): LiepinSignalClassification {
+  const base = classifyLiepinSignal(combinedText, exitCode, payload)
+  if (platform === 'liepin') return base
+  const label =
+    platform === 'boss' ? 'BOSS直聘' : platform === 'zhilian' ? '智联招聘' : '前程无忧'
+  return {
+    ...base,
+    chineseReason: base.chineseReason.replace(/猎聘/g, label),
+    ...(base.remediation ? { remediation: base.remediation.replace(/猎聘/g, label) } : {})
+  }
+}
+
+export class NodeCliRunner {
+  private nodeBinaryPath: string
+  private recruitingSkillsPath: string
+  private hrWorkspace: string
+  private sessionFilePath?: string
+  private readonly platformSessionPaths = new Map<PlatformId, string>()
+  private readonly defaultTimeoutMs: number
+  private readonly hasCustomDefaultTimeout: boolean
+  private readonly minReadIntervalMs: number
+  private readonly executor: CommandExecutor
+  private readonly platformQueues = new Map<PlatformId, Promise<void>>()
+  private readonly activeAbortControllers = new Map<PlatformId, AbortController>()
+  private readonly lastThrottledRunByPlatform = new Map<PlatformId, number>()
+
+  constructor(options: NodeCliRunnerOptions) {
+    this.nodeBinaryPath = options.nodeBinaryPath || 'node'
+    this.recruitingSkillsPath = options.recruitingSkillsPath
+    this.hrWorkspace = options.hrWorkspace
+    this.sessionFilePath = options.sessionFilePath
+    if (options.sessionFilePath) {
+      this.platformSessionPaths.set('liepin', options.sessionFilePath)
+    }
+    if (options.platformSessionPaths) {
+      for (const [p, fp] of Object.entries(options.platformSessionPaths)) {
+        if (fp) this.platformSessionPaths.set(p as PlatformId, fp)
+      }
+    }
+    this.hasCustomDefaultTimeout = options.defaultTimeoutMs !== undefined
+    this.defaultTimeoutMs = options.defaultTimeoutMs ?? 120_000
+    this.minReadIntervalMs = options.minReadIntervalMs ?? 0
+    this.executor = options.executor ?? defaultCommandExecutor
+  }
+
+  updateConfig(
+    patch: Partial<
+      Pick<
+        NodeCliRunnerOptions,
+        | 'nodeBinaryPath'
+        | 'recruitingSkillsPath'
+        | 'hrWorkspace'
+        | 'sessionFilePath'
+        | 'platformSessionPaths'
+      >
+    >
+  ): void {
+    if (patch.nodeBinaryPath !== undefined) {
+      this.nodeBinaryPath = patch.nodeBinaryPath || 'node'
+    }
+    if (patch.recruitingSkillsPath !== undefined) {
+      this.recruitingSkillsPath = patch.recruitingSkillsPath
+    }
+    if (patch.hrWorkspace !== undefined) {
+      this.hrWorkspace = patch.hrWorkspace
+    }
+    if (patch.sessionFilePath !== undefined) {
+      this.sessionFilePath = patch.sessionFilePath
+      if (patch.sessionFilePath) {
+        this.platformSessionPaths.set('liepin', patch.sessionFilePath)
+      }
+    }
+    if (patch.platformSessionPaths) {
+      for (const [p, fp] of Object.entries(patch.platformSessionPaths)) {
+        if (fp) this.platformSessionPaths.set(p as PlatformId, fp)
+      }
+    }
+  }
+
+  setPlatformSessionPath(platform: PlatformId, filePath: string): void {
+    const resolved = path.resolve(expandHomeDir(filePath))
+    this.platformSessionPaths.set(platform, resolved)
+    if (platform === 'liepin') {
+      this.sessionFilePath = resolved
+    }
+  }
+
+  getPlatformSessionPath(platform: PlatformId): string | undefined {
+    return this.platformSessionPaths.get(platform)
+  }
+
+  getRecruitingSkillsPath(): string {
+    return this.recruitingSkillsPath
+  }
+
+  abortActive(platform?: PlatformId): void {
+    if (platform) {
+      const ctrl = this.activeAbortControllers.get(platform)
+      ctrl?.abort()
+      this.activeAbortControllers.delete(platform)
+      return
+    }
+    for (const [p, ctrl] of this.activeAbortControllers.entries()) {
+      ctrl.abort()
+      this.activeAbortControllers.delete(p)
+    }
+  }
+
+  async resolveCliEntryPath(platform: PlatformId = 'liepin'): Promise<string> {
+    const envVar = PLATFORM_BIN_ENV_VARS[platform]
+    const envOverride = (process.env[envVar] || '').trim()
+    if (envOverride) {
+      return path.resolve(expandHomeDir(envOverride))
+    }
+    const candidates = [
+      path.join(
+        this.recruitingSkillsPath,
+        'packages',
+        platform,
+        'bin',
+        `recruit-${platform}.mjs`
+      ),
+      ...(platform === 'liepin'
+        ? [path.join(this.recruitingSkillsPath, 'packages', 'liepin', 'scripts', 'cli.mjs')]
+        : [])
+    ]
+    for (const candidate of candidates) {
+      try {
+        await fs.access(candidate)
+        return candidate
+      } catch {
+        // Try next candidate
+      }
+    }
+    return candidates[0]
+  }
+
+  async whoami(): Promise<CliExecutionResult<LiepinWhoamiData>> {
+    return this.runLiepinCommand<LiepinWhoamiData>(['whoami'])
+  }
+
+  async quota(): Promise<CliExecutionResult<LiepinQuotaData>> {
+    return this.runLiepinCommand<LiepinQuotaData>(['quota'])
+  }
+
+  async jobs(): Promise<CliExecutionResult<LiepinJobsData>> {
+    return this.runLiepinCommand<LiepinJobsData>(['jobs'])
+  }
+
+  async workspaceInit(workspaceDir?: string): Promise<CliExecutionResult<LiepinWorkspaceInitData>> {
+    return this.runLiepinCommand<LiepinWorkspaceInitData>(['workspace', 'init'], {
+      workspaceDir
+    })
+  }
+
+  async workspaceBind(
+    inputFilePath: string,
+    workspaceDir?: string
+  ): Promise<CliExecutionResult<Record<string, unknown>>> {
+    return this.runLiepinCommand<Record<string, unknown>>(
+      ['workspace', 'bind', '--input', inputFilePath],
+      { workspaceDir }
+    )
+  }
+
+  async workspaceClearHold(
+    note: string,
+    workspaceDir?: string
+  ): Promise<CliExecutionResult<Record<string, unknown>>> {
+    return this.runLiepinCommand<Record<string, unknown>>(
+      ['workspace', 'clear-hold', '--note', note, '--execute'],
+      { workspaceDir }
+    )
+  }
+
+  async doctor(workspaceDir?: string): Promise<CliExecutionResult<LiepinDoctorData>> {
+    const res = await this.runLiepinCommand<Record<string, unknown>>(['doctor'], {
+      workspaceDir
+    })
+    const payload = parseLastJsonObject(res.rawStdout) ?? parseLastJsonObject(res.rawStderr)
+    const parsed = parseLiepinDoctorData(payload ?? res.data)
+    return {
+      ...res,
+      data: parsed
+    }
+  }
+
+  async jobDoctor(jobId?: string): Promise<CliExecutionResult<Record<string, unknown>>> {
+    const args = ['job', 'doctor']
+    if (jobId) args.push('--job-id', jobId)
+    return this.runLiepinCommand<Record<string, unknown>>(args)
+  }
+
+  async recommend(params: {
+    jobId: string
+    input?: Record<string, unknown>
+    resume?: boolean
+    workspaceDir?: string
+  }): Promise<CliExecutionResult<Record<string, unknown>>> {
+    if (params.input && Object.keys(params.input).length > 0) {
+      return withTempJsonInputFile('dsh-lp-recommend', params.input, (filePath) => {
+        const args = ['recommend', '--job-id', params.jobId, '--input', filePath]
+        if (params.resume === true) args.push('--resume')
+        return this.runLiepinCommand<Record<string, unknown>>(args, {
+          workspaceDir: params.workspaceDir
+        })
+      })
+    }
+    const args = ['recommend', '--job-id', params.jobId]
+    if (params.resume === true) args.push('--resume')
+    return this.runLiepinCommand<Record<string, unknown>>(args, {
+      workspaceDir: params.workspaceDir
+    })
+  }
+
+  async search(params: {
+    jobId: string
+    input: Record<string, unknown>
+    resume?: boolean
+    workspaceDir?: string
+  }): Promise<CliExecutionResult<Record<string, unknown>>> {
+    return withTempJsonInputFile('dsh-lp-search', params.input, (filePath) => {
+      const args = ['search', '--job-id', params.jobId, '--input', filePath]
+      if (params.resume === true) args.push('--resume')
+      return this.runLiepinCommand<Record<string, unknown>>(args, {
+        workspaceDir: params.workspaceDir
+      })
+    })
+  }
+
+  async ledgerCursors(
+    params: {
+      jobId?: string
+      channel?: 'recommend' | 'search'
+      reset?: boolean
+      workspaceDir?: string
+    } = {}
+  ): Promise<CliExecutionResult<Record<string, unknown>>> {
+    const args = ['ledger', 'cursors']
+    if (params.jobId) args.push('--job-id', params.jobId)
+    if (params.channel) args.push('--channel', params.channel)
+    if (params.reset === true) args.push('--reset')
+    return this.runLiepinCommand<Record<string, unknown>>(args, {
+      workspaceDir: params.workspaceDir
+    })
+  }
+
+  async resume(params: {
+    input: Record<string, unknown>
+    execute?: boolean
+    workspaceDir?: string
+  }): Promise<CliExecutionResult<Record<string, unknown>>> {
+    return withTempJsonInputFile('dsh-lp-resume', params.input, (filePath) => {
+      const args = ['resume', '--input', filePath]
+      if (params.execute) args.push('--execute')
+      return this.runLiepinCommand<Record<string, unknown>>(args, {
+        workspaceDir: params.workspaceDir
+      })
+    })
+  }
+
+  async attachments(
+    params: {
+      candidateRef?: string
+      attachmentMessageId?: string
+      workspaceDir?: string
+    } = {}
+  ): Promise<CliExecutionResult<Record<string, unknown>>> {
+    const args = ['attachments']
+    if (params.candidateRef) {
+      args.push('--candidate-ref', params.candidateRef)
+    }
+    if (params.attachmentMessageId) {
+      args.push('--attachment-message-id', params.attachmentMessageId)
+    }
+    return this.runLiepinCommand<Record<string, unknown>>(args, {
+      workspaceDir: params.workspaceDir
+    })
+  }
+
+  async download(params: {
+    input: Record<string, unknown>
+    execute?: boolean
+    workspaceDir?: string
+  }): Promise<CliExecutionResult<Record<string, unknown>>> {
+    return withTempJsonInputFile('dsh-lp-download', params.input, (filePath) => {
+      const args = ['download', '--input', filePath]
+      if (params.execute) args.push('--execute')
+      return this.runLiepinCommand<Record<string, unknown>>(args, {
+        workspaceDir: params.workspaceDir
+      })
+    })
+  }
+
+  async channelWhoami(
+    platform: PlatformId,
+    workspaceDir?: string
+  ): Promise<CliExecutionResult<LiepinWhoamiData>> {
+    return this.runChannelCommand<LiepinWhoamiData>(platform, ['whoami'], { workspaceDir })
+  }
+
+  private resolvePlatformTimeoutMs(platform: PlatformId, bossFloorMs: number): number | undefined {
+    if (platform !== 'boss') return undefined
+    if (this.hasCustomDefaultTimeout) return this.defaultTimeoutMs
+    return Math.max(this.defaultTimeoutMs, bossFloorMs)
+  }
+
+  async channelQuota(
+    platform: PlatformId,
+    options: { candidateRef?: string; workspaceDir?: string } = {}
+  ): Promise<CliExecutionResult<LiepinQuotaData>> {
+    const args = ['quota']
+    if (platform === '51job' && options.candidateRef) {
+      args.push('--candidate-ref', options.candidateRef)
+    }
+    return this.runChannelCommand<LiepinQuotaData>(platform, args, {
+      workspaceDir: options.workspaceDir,
+      timeoutMs: this.resolvePlatformTimeoutMs(platform, 180_000)
+    })
+  }
+
+  async channelJobs(
+    platform: PlatformId,
+    options: { page?: number; states?: string; workspaceDir?: string } = {}
+  ): Promise<CliExecutionResult<LiepinJobsData>> {
+    const args = ['jobs']
+    if (platform === 'zhilian') {
+      if (options.page !== undefined) args.push('--page', String(options.page))
+      if (options.states) args.push('--states', options.states)
+    }
+    return this.runChannelCommand<LiepinJobsData>(platform, args, {
+      workspaceDir: options.workspaceDir,
+      timeoutMs: this.resolvePlatformTimeoutMs(platform, 300_000)
+    })
+  }
+
+  async channelDoctor(
+    platform: PlatformId,
+    workspaceDir?: string
+  ): Promise<CliExecutionResult<LiepinDoctorData>> {
+    const res = await this.runChannelCommand<Record<string, unknown>>(platform, ['doctor'], {
+      workspaceDir
+    })
+    const payload = parseLastJsonObject(res.rawStdout) ?? parseLastJsonObject(res.rawStderr)
+    const parsed = parseLiepinDoctorData(payload ?? res.data)
+    return {
+      ...res,
+      data: parsed
+    }
+  }
+
+  async channelWorkspaceInit(
+    platform: PlatformId,
+    workspaceDir?: string
+  ): Promise<CliExecutionResult<LiepinWorkspaceInitData>> {
+    return this.runChannelCommand<LiepinWorkspaceInitData>(platform, ['workspace', 'init'], {
+      workspaceDir
+    })
+  }
+
+  async channelWorkspaceInitLedger(
+    platform: PlatformId,
+    workspaceDir?: string
+  ): Promise<CliExecutionResult<Record<string, unknown>>> {
+    return this.runChannelCommand<Record<string, unknown>>(
+      platform,
+      ['workspace', 'init-ledger'],
+      { workspaceDir }
+    )
+  }
+
+  async channelLedgerMigrate(
+    platform: PlatformId,
+    workspaceDir?: string
+  ): Promise<CliExecutionResult<Record<string, unknown>>> {
+    return this.runChannelCommand<Record<string, unknown>>(platform, ['ledger', 'migrate'], {
+      workspaceDir
+    })
+  }
+
+  async channelWorkspaceBind(
+    platform: PlatformId,
+    inputFilePath: string,
+    workspaceDir?: string
+  ): Promise<CliExecutionResult<Record<string, unknown>>> {
+    return this.runChannelCommand<Record<string, unknown>>(
+      platform,
+      ['workspace', 'bind', '--input', inputFilePath],
+      { workspaceDir }
+    )
+  }
+
+  async channelSearchSchema(
+    platform: PlatformId,
+    workspaceDir?: string
+  ): Promise<CliExecutionResult<Record<string, unknown>>> {
+    return this.runChannelCommand<Record<string, unknown>>(platform, ['search', 'schema'], {
+      workspaceDir,
+      skipWorkspaceFlag: platform === 'zhilian' || platform === 'boss' || platform === '51job'
+    })
+  }
+
+  async channelRecommend(
+    platform: PlatformId,
+    params: {
+      jobId: string
+      input?: Record<string, unknown>
+      continuation?: string
+      limit?: number
+      maxPages?: number
+      startPage?: number
+      pageNo?: number
+      resume?: boolean
+      workspaceDir?: string
+    }
+  ): Promise<CliExecutionResult<Record<string, unknown>>> {
+    if (platform === 'liepin') {
+      const payload: Record<string, unknown> = { ...(params.input ?? {}) }
+      if (params.continuation) payload.continuation = params.continuation
+      if (params.limit !== undefined) payload.limit = params.limit
+      return this.recommend({
+        jobId: params.jobId,
+        ...(Object.keys(payload).length > 0 ? { input: payload } : {}),
+        ...(params.resume === true ? { resume: true } : {}),
+        workspaceDir: params.workspaceDir
+      })
+    }
+
+    if (platform === 'boss') {
+      const args = ['recommend', '--job-id', params.jobId]
+      if (params.limit !== undefined) args.push('--limit', String(params.limit))
+      if (params.maxPages !== undefined) args.push('--max-pages', String(params.maxPages))
+      if (params.startPage !== undefined) args.push('--start-page', String(params.startPage))
+      if (params.resume === true) args.push('--resume')
+      const bossTimeoutMs = this.resolvePlatformTimeoutMs('boss', 180_000)
+      if (params.input && Object.keys(params.input).length > 0) {
+        return withTempJsonInputFile('dsh-boss-recommend', params.input, (filePath) =>
+          this.runChannelCommand<Record<string, unknown>>(
+            'boss',
+            [...args, '--input', filePath],
+            { workspaceDir: params.workspaceDir, timeoutMs: bossTimeoutMs }
+          )
+        )
+      }
+      return this.runChannelCommand<Record<string, unknown>>('boss', args, {
+        workspaceDir: params.workspaceDir,
+        timeoutMs: bossTimeoutMs
+      })
+    }
+
+    if (platform === 'zhilian') {
+      const zhilianInput: Record<string, unknown> = {
+        pageNo: params.pageNo ?? 0,
+        pageSize: params.limit ?? 20,
+        ...(params.input ?? {}),
+        jobNumber: params.jobId
+      }
+      return withTempJsonInputFile('dsh-zl-recommend', zhilianInput, (filePath) =>
+        this.runChannelCommand<Record<string, unknown>>(
+          'zhilian',
+          ['recommend', '--input', filePath],
+          { workspaceDir: params.workspaceDir }
+        )
+      )
+    }
+
+    // 51job
+    const payload: Record<string, unknown> = { ...(params.input ?? {}) }
+    if (params.continuation) payload.continuation = params.continuation
+    if (params.limit !== undefined) payload.limit = params.limit
+    if (Object.keys(payload).length > 0) {
+      return withTempJsonInputFile('dsh-51-recommend', payload, (filePath) => {
+        const args = ['recommend', '--job-id', params.jobId, '--input', filePath]
+        if (params.resume === true) args.push('--resume')
+        return this.runChannelCommand<Record<string, unknown>>('51job', args, {
+          workspaceDir: params.workspaceDir
+        })
+      })
+    }
+    const args = ['recommend', '--job-id', params.jobId]
+    if (params.resume === true) args.push('--resume')
+    return this.runChannelCommand<Record<string, unknown>>('51job', args, {
+      workspaceDir: params.workspaceDir
+    })
+  }
+
+  async channelSearch(
+    platform: PlatformId,
+    params: {
+      jobId?: string
+      keyword?: string
+      input?: Record<string, unknown>
+      limit?: number
+      maxPages?: number
+      startPage?: number
+      pageNo?: number
+      resume?: boolean
+      schemaOnly?: boolean
+      workspaceDir?: string
+    }
+  ): Promise<CliExecutionResult<Record<string, unknown>>> {
+    if (params.schemaOnly) {
+      return this.channelSearchSchema(platform, params.workspaceDir)
+    }
+    const jobId = (params.jobId ?? '').trim()
+
+    if (platform === 'liepin') {
+      return this.search({
+        jobId,
+        input: params.input ?? (params.keyword ? { keywords: params.keyword, curPage: 0 } : {}),
+        resume: params.resume,
+        workspaceDir: params.workspaceDir
+      })
+    }
+
+    if (platform === 'boss') {
+      const args = ['search', '--job-id', jobId]
+      const kw =
+        params.keyword?.trim() ||
+        (typeof params.input?.keyword === 'string' ? params.input.keyword.trim() : '') ||
+        (typeof params.input?.keywords === 'string' ? params.input.keywords.trim() : '')
+      if (kw) args.push('--keyword', kw)
+      if (params.limit !== undefined) args.push('--limit', String(params.limit))
+      if (params.maxPages !== undefined) args.push('--max-pages', String(params.maxPages))
+      if (params.startPage !== undefined) args.push('--start-page', String(params.startPage))
+      if (params.resume === true) args.push('--resume')
+      const bossTimeoutMs = this.resolvePlatformTimeoutMs('boss', 180_000)
+      if (params.input && Object.keys(params.input).length > 0) {
+        return withTempJsonInputFile('dsh-boss-search', params.input, (filePath) =>
+          this.runChannelCommand<Record<string, unknown>>(
+            'boss',
+            [...args, '--input', filePath],
+            { workspaceDir: params.workspaceDir, timeoutMs: bossTimeoutMs }
+          )
+        )
+      }
+      return this.runChannelCommand<Record<string, unknown>>('boss', args, {
+        workspaceDir: params.workspaceDir,
+        timeoutMs: bossTimeoutMs
+      })
+    }
+
+    if (platform === 'zhilian') {
+      const zhilianInput: Record<string, unknown> = {
+        pageNo: params.pageNo ?? 1,
+        pageSize: params.limit ?? 20,
+        ...(params.input ?? {}),
+        jobNumber: jobId,
+        ...(params.keyword ? { keyword: params.keyword } : {})
+      }
+      return withTempJsonInputFile('dsh-zl-search', zhilianInput, (filePath) =>
+        this.runChannelCommand<Record<string, unknown>>(
+          'zhilian',
+          ['search', '--input', filePath],
+          { workspaceDir: params.workspaceDir }
+        )
+      )
+    }
+
+    // 51job
+    const payload: Record<string, unknown> = {
+      ...(params.input ?? {}),
+      ...(params.keyword && !params.input?.keyword && !params.input?.keywords
+        ? { keyword: params.keyword }
+        : {})
+    }
+    return withTempJsonInputFile('dsh-51-search', payload, (filePath) => {
+      const args = ['search', '--job-id', jobId, '--input', filePath]
+      if (params.resume === true) args.push('--resume')
+      return this.runChannelCommand<Record<string, unknown>>('51job', args, {
+        workspaceDir: params.workspaceDir
+      })
+    })
+  }
+
+  async channelResume(
+    platform: PlatformId,
+    params: {
+      input?: Record<string, unknown>
+      candidateRef?: string
+      jobId?: string
+      requestId?: string
+      execute?: boolean
+      workspaceDir?: string
+    }
+  ): Promise<CliExecutionResult<Record<string, unknown>>> {
+    if (platform === 'liepin') {
+      const payload: Record<string, unknown> = {
+        ...(params.input ?? {}),
+        ...(params.candidateRef ? { candidateRef: params.candidateRef } : {}),
+        ...(params.jobId ? { jobId: params.jobId } : {}),
+        ...(params.requestId ? { requestId: params.requestId } : {})
+      }
+      return this.resume({
+        input: payload,
+        execute: params.execute,
+        workspaceDir: params.workspaceDir
+      })
+    }
+
+    if (platform === 'boss') {
+      const rawInput = params.input ?? {}
+      // BOSS operations.mjs expects `{ candidate: { securityId, ... } }`
+      const bossInput =
+        rawInput.candidate && typeof rawInput.candidate === 'object'
+          ? rawInput
+          : {
+              candidate: {
+                ...rawInput,
+                ...(params.candidateRef && !rawInput.securityId
+                  ? { securityId: params.candidateRef }
+                  : {})
+              }
+            }
+      return withTempJsonInputFile('dsh-boss-resume', bossInput, (filePath) =>
+        this.runChannelCommand<Record<string, unknown>>('boss', ['resume', '--input', filePath], {
+          workspaceDir: params.workspaceDir,
+          timeoutMs: this.resolvePlatformTimeoutMs('boss', 180_000)
+        })
+      )
+    }
+
+    if (platform === 'zhilian') {
+      const zhilianInput: Record<string, unknown> = {
+        ...(params.input ?? {}),
+        ...(params.jobId && !params.input?.jobNumber ? { jobNumber: params.jobId } : {}),
+        ...(params.candidateRef && !params.input?.resumeNumber
+          ? { resumeNumber: params.candidateRef }
+          : {})
+      }
+      return withTempJsonInputFile('dsh-zl-resume', zhilianInput, (filePath) =>
+        this.runChannelCommand<Record<string, unknown>>(
+          'zhilian',
+          ['resume', '--input', filePath],
+          { workspaceDir: params.workspaceDir }
+        )
+      )
+    }
+
+    // 51job: single-candidate `resume` ONLY (NEVER `resume-batch`)
+    const hasInputObj = Boolean(params.input && Object.keys(params.input).length > 0)
+    const buildArgs = (inputFile?: string) => {
+      const args = ['resume']
+      if (inputFile) args.push('--input', inputFile)
+      if (params.requestId) args.push('--request-id', params.requestId)
+      if (params.jobId) args.push('--job-id', params.jobId)
+      if (params.candidateRef) args.push('--candidate-ref', params.candidateRef)
+      if (params.execute === true) args.push('--execute')
+      return args
+    }
+    if (hasInputObj) {
+      return withTempJsonInputFile('dsh-51-resume', params.input!, (filePath) =>
+        this.runChannelCommand<Record<string, unknown>>('51job', buildArgs(filePath), {
+          workspaceDir: params.workspaceDir
+        })
+      )
+    }
+    return this.runChannelCommand<Record<string, unknown>>('51job', buildArgs(), {
+      workspaceDir: params.workspaceDir
+    })
+  }
+
+  async channelAttachments(
+    platform: PlatformId,
+    params: {
+      mode?: 'attachments' | 'conversations'
+      candidateRef?: string
+      uid?: string
+      jobId?: string
+      attachmentMessageId?: string
+      src?: number
+      limit?: number
+      offset?: number
+      maxPages?: number
+      input?: Record<string, unknown>
+      downloadInput?: Record<string, unknown>
+      executeDownload?: boolean
+      workspaceDir?: string
+    } = {}
+  ): Promise<CliExecutionResult<Record<string, unknown>>> {
+    if (params.mode === 'conversations') {
+      if (platform === 'boss') {
+        const args = ['conversations']
+        if (params.jobId) args.push('--job-id', params.jobId)
+        if (params.limit !== undefined) args.push('--limit', String(params.limit))
+        if (params.offset !== undefined) args.push('--offset', String(params.offset))
+        return this.runChannelCommand<Record<string, unknown>>('boss', args, {
+          workspaceDir: params.workspaceDir,
+          timeoutMs: this.resolvePlatformTimeoutMs('boss', 180_000)
+        })
+      }
+      if (platform === 'zhilian') {
+        if (params.input && Object.keys(params.input).length > 0) {
+          return withTempJsonInputFile('dsh-zl-conv', params.input, (filePath) =>
+            this.runChannelCommand<Record<string, unknown>>(
+              'zhilian',
+              ['conversations', '--input', filePath],
+              { workspaceDir: params.workspaceDir }
+            )
+          )
+        }
+        return this.runChannelCommand<Record<string, unknown>>('zhilian', ['conversations'], {
+          workspaceDir: params.workspaceDir
+        })
+      }
+      if (platform === '51job') {
+        const args = ['conversations']
+        if (params.jobId) args.push('--job-id', params.jobId)
+        if (params.input && Object.keys(params.input).length > 0) {
+          return withTempJsonInputFile('dsh-51-conv', params.input, (filePath) =>
+            this.runChannelCommand<Record<string, unknown>>(
+              '51job',
+              [...args, '--input', filePath],
+              { workspaceDir: params.workspaceDir }
+            )
+          )
+        }
+        return this.runChannelCommand<Record<string, unknown>>('51job', args, {
+          workspaceDir: params.workspaceDir
+        })
+      }
+      return this.attachments({
+        candidateRef: params.candidateRef,
+        attachmentMessageId: params.attachmentMessageId,
+        workspaceDir: params.workspaceDir
+      })
+    }
+
+    if (platform === 'liepin') {
+      const infoRes = await this.attachments({
+        candidateRef: params.candidateRef,
+        attachmentMessageId: params.attachmentMessageId,
+        workspaceDir: params.workspaceDir
+      })
+      if (!infoRes.ok || !params.downloadInput) return infoRes
+      return this.download({
+        input: params.downloadInput,
+        execute: params.executeDownload,
+        workspaceDir: params.workspaceDir
+      })
+    }
+
+    if (platform === 'boss') {
+      const targetUid = (params.uid ?? params.candidateRef ?? '').trim()
+      const args = ['attachments']
+      if (targetUid) args.push('--uid', targetUid)
+      if (params.src !== undefined) args.push('--src', String(params.src))
+      if (params.maxPages !== undefined) args.push('--max-pages', String(params.maxPages))
+      return this.runChannelCommand<Record<string, unknown>>('boss', args, {
+        workspaceDir: params.workspaceDir,
+        timeoutMs: this.resolvePlatformTimeoutMs('boss', 180_000)
+      })
+    }
+
+    if (platform === 'zhilian') {
+      const payload = params.input ?? {
+        ...(params.jobId ? { jobNumber: params.jobId } : {}),
+        ...(params.candidateRef ? { resumeNumber: params.candidateRef } : {})
+      }
+      return withTempJsonInputFile('dsh-zl-att', payload, (filePath) =>
+        this.runChannelCommand<Record<string, unknown>>(
+          'zhilian',
+          ['attachments', '--input', filePath],
+          { workspaceDir: params.workspaceDir }
+        )
+      )
+    }
+
+    // 51job
+    const args = ['attachments']
+    if (params.candidateRef) args.push('--candidate-ref', params.candidateRef)
+    return this.runChannelCommand<Record<string, unknown>>('51job', args, {
+      workspaceDir: params.workspaceDir
+    })
+  }
+
+  async channelCursors(
+    platform: PlatformId,
+    params: {
+      jobId?: string
+      channel?: 'recommend' | 'search'
+      reset?: boolean
+      workspaceDir?: string
+    } = {}
+  ): Promise<CliExecutionResult<Record<string, unknown>>> {
+    if (platform === 'liepin') {
+      return this.ledgerCursors(params)
+    }
+    const args = ['ledger', 'cursors']
+    if (params.jobId) {
+      args.push(platform === 'zhilian' ? '--job-number' : '--job-id', params.jobId)
+    }
+    if (params.channel) {
+      args.push('--channel', params.channel)
+    }
+    if (params.reset === true) {
+      args.push('--reset')
+      if (platform === 'boss' || platform === 'zhilian') {
+        args.push('--execute')
+      }
+    }
+    return this.runChannelCommand<Record<string, unknown>>(platform, args, {
+      workspaceDir: params.workspaceDir
+    })
+  }
+
+  async channelInbox(
+    platform: PlatformId,
+    params: ChannelInboxParams = {}
+  ): Promise<CliExecutionResult<Record<string, unknown>>> {
+    const tagCsv = joinCsvFilterValues(params.tag, params.tags)
+    const contactCsv = joinCsvFilterValues(params.contact, params.contacts)
+    const chatStatusCsv = joinCsvFilterValues(undefined, params.chatStatus)
+    const buildArgs = (inputFile?: string): string[] => {
+      const args = ['inbox']
+      if (inputFile) args.push('--input', inputFile)
+      if (params.tab?.trim()) args.push('--tab', params.tab.trim())
+      if (tagCsv) args.push('--tag', tagCsv)
+      if (params.customLabel?.trim()) args.push('--custom-label', params.customLabel.trim())
+      if (params.jobId?.trim()) args.push('--job-id', params.jobId.trim())
+      if (contactCsv) args.push('--contact', contactCsv)
+      if (params.messageTime?.trim()) args.push('--message-time', params.messageTime.trim())
+      if (chatStatusCsv) args.push('--chat-status', chatStatusCsv)
+      if (params.before?.trim()) args.push('--before', params.before.trim())
+      if (params.resume === true) args.push('--resume')
+      return args
+    }
+    const hasInput = Boolean(params.input && Object.keys(params.input).length > 0)
+    if (hasInput && params.input) {
+      return withTempJsonInputFile(`dsh-${platform}-inbox`, params.input, (filePath) =>
+        this.runChannelCommand<Record<string, unknown>>(platform, buildArgs(filePath), {
+          workspaceDir: params.workspaceDir,
+          timeoutMs: this.resolvePlatformTimeoutMs(platform, 180_000)
+        })
+      )
+    }
+    return this.runChannelCommand<Record<string, unknown>>(platform, buildArgs(), {
+      workspaceDir: params.workspaceDir,
+      timeoutMs: this.resolvePlatformTimeoutMs(platform, 180_000)
+    })
+  }
+
+  async channelConversationsSchema(
+    platform: PlatformId,
+    workspaceDir?: string
+  ): Promise<CliExecutionResult<Record<string, unknown>>> {
+    return this.runChannelCommand<Record<string, unknown>>(platform, ['conversations', 'schema'], {
+      workspaceDir,
+      skipWorkspaceFlag: platform === 'zhilian' || platform === 'boss' || platform === '51job'
+    })
+  }
+
+  async channelConversations(
+    platform: PlatformId,
+    params: ChannelConversationsParams = {}
+  ): Promise<CliExecutionResult<Record<string, unknown>>> {
+    const action: ChannelConversationsAction = params.action ?? 'list'
+    if (action === 'schema') {
+      return this.channelConversationsSchema(platform, params.workspaceDir)
+    }
+    if (action === 'filters') {
+      return this.runChannelCommand<Record<string, unknown>>(
+        platform,
+        ['conversations', 'filters'],
+        {
+          workspaceDir: params.workspaceDir,
+          timeoutMs: this.resolvePlatformTimeoutMs(platform, 180_000)
+        }
+      )
+    }
+
+    const tagCsv = joinCsvFilterValues(params.tag, params.tags)
+    const contactCsv = joinCsvFilterValues(params.contact, params.contacts)
+    const chatStatusCsv = joinCsvFilterValues(undefined, params.chatStatus)
+
+    const buildArgs = (inputFile?: string): string[] => {
+      const args: string[] = action === 'list' ? ['conversations'] : ['conversations', action]
+      if (inputFile) args.push('--input', inputFile)
+
+      if (action === 'list' || action === 'count') {
+        if (params.tab?.trim()) args.push('--tab', params.tab.trim())
+        if (tagCsv) args.push('--tag', tagCsv)
+        if (params.customLabel?.trim()) args.push('--custom-label', params.customLabel.trim())
+        if (params.unread === true) args.push('--unread')
+        if (params.jobId?.trim()) args.push('--job-id', params.jobId.trim())
+        if (action === 'list' && params.keyword?.trim()) {
+          args.push('--keyword', params.keyword.trim())
+        }
+        if (params.messageType?.trim()) args.push('--message-type', params.messageType.trim())
+        if (contactCsv) args.push('--contact', contactCsv)
+        if (params.messageTime?.trim()) args.push('--message-time', params.messageTime.trim())
+        if (chatStatusCsv) args.push('--chat-status', chatStatusCsv)
+        if (action === 'list') {
+          if (params.page !== undefined) args.push('--page', String(params.page))
+          if (params.pageSize !== undefined) args.push('--page-size', String(params.pageSize))
+          if (params.resume === true) args.push('--resume')
+        }
+      } else if (action === 'search') {
+        if (params.keyword?.trim()) args.push('--keyword', params.keyword.trim())
+        if (params.dimension?.trim()) args.push('--dimension', params.dimension.trim())
+        if (params.page !== undefined) args.push('--page', String(params.page))
+        if (params.pageSize !== undefined) args.push('--page-size', String(params.pageSize))
+      } else if (action === 'quick-greetings') {
+        if (params.jobId?.trim()) args.push('--job-id', params.jobId.trim())
+        if (params.days !== undefined) args.push('--days', String(params.days))
+        if (params.pageSize !== undefined) args.push('--page-size', String(params.pageSize))
+      }
+
+      return args
+    }
+
+    const hasInput = Boolean(params.input && Object.keys(params.input).length > 0)
+    if (hasInput && params.input) {
+      return withTempJsonInputFile(`dsh-${platform}-conv`, params.input, (filePath) =>
+        this.runChannelCommand<Record<string, unknown>>(platform, buildArgs(filePath), {
+          workspaceDir: params.workspaceDir,
+          timeoutMs: this.resolvePlatformTimeoutMs(platform, 180_000)
+        })
+      )
+    }
+    return this.runChannelCommand<Record<string, unknown>>(platform, buildArgs(), {
+      workspaceDir: params.workspaceDir,
+      timeoutMs: this.resolvePlatformTimeoutMs(platform, 180_000)
+    })
+  }
+
+  async channelHistory(
+    platform: PlatformId,
+    params: {
+      input?: Record<string, unknown>
+      candidateRef?: string
+      uid?: string
+      sessionId?: string
+      workspaceDir?: string
+    } = {}
+  ): Promise<CliExecutionResult<Record<string, unknown>>> {
+    const mergedInput: Record<string, unknown> = { ...(params.input ?? {}) }
+    if (params.candidateRef && !mergedInput.candidateRef) {
+      mergedInput.candidateRef = params.candidateRef
+    }
+    if (params.uid && !mergedInput.userId && !mergedInput.uid) {
+      mergedInput.userId = params.uid
+      mergedInput.uid = params.uid
+    }
+    if (params.sessionId && !mergedInput.sessionId) {
+      mergedInput.sessionId = params.sessionId
+    }
+    if (Object.keys(mergedInput).length > 0) {
+      return withTempJsonInputFile(`dsh-${platform}-hist`, mergedInput, (filePath) =>
+        this.runChannelCommand<Record<string, unknown>>(
+          platform,
+          ['history', '--input', filePath],
+          {
+            workspaceDir: params.workspaceDir,
+            timeoutMs: this.resolvePlatformTimeoutMs(platform, 120_000)
+          }
+        )
+      )
+    }
+    return this.runChannelCommand<Record<string, unknown>>(platform, ['history'], {
+      workspaceDir: params.workspaceDir,
+      timeoutMs: this.resolvePlatformTimeoutMs(platform, 120_000)
+    })
+  }
+
+  async channelDownload(
+    platform: PlatformId,
+    params: {
+      input?: Record<string, unknown>
+      candidateRef?: string
+      uid?: string
+      out?: string
+      execute?: boolean
+      workspaceDir?: string
+    } = {}
+  ): Promise<CliExecutionResult<Record<string, unknown>>> {
+    const mergedInput: Record<string, unknown> = { ...(params.input ?? {}) }
+    if (params.candidateRef && !mergedInput.candidateRef) {
+      mergedInput.candidateRef = params.candidateRef
+    }
+    if (params.uid && !mergedInput.uid && !mergedInput.userId) {
+      mergedInput.uid = params.uid
+    }
+    const buildArgs = (inputFile?: string): string[] => {
+      const args = ['download']
+      if (inputFile) args.push('--input', inputFile)
+      if (params.out) args.push('--out', params.out)
+      if (params.execute === true || (platform === 'liepin' && params.execute !== false)) {
+        args.push('--execute')
+      }
+      return args
+    }
+    if (Object.keys(mergedInput).length > 0) {
+      return withTempJsonInputFile(`dsh-${platform}-dl`, mergedInput, (filePath) =>
+        this.runChannelCommand<Record<string, unknown>>(platform, buildArgs(filePath), {
+          workspaceDir: params.workspaceDir,
+          timeoutMs: this.resolvePlatformTimeoutMs(platform, 180_000)
+        })
+      )
+    }
+    return this.runChannelCommand<Record<string, unknown>>(platform, buildArgs(), {
+      workspaceDir: params.workspaceDir,
+      timeoutMs: this.resolvePlatformTimeoutMs(platform, 180_000)
+    })
+  }
+
+  private async runControlledChatWrite(
+    platform: PlatformId,
+    subcommand: 'request-attachment' | 'send' | 'greet' | 'mark-read',
+    params: {
+      input?: Record<string, unknown>
+      execute?: boolean
+      requestId?: string
+      workspaceDir?: string
+    } = {}
+  ): Promise<CliExecutionResult<Record<string, unknown>>> {
+    const effectiveRequestId =
+      params.requestId?.trim() || (params.execute === true ? `req_${randomUUID()}` : undefined)
+    const buildArgs = (inputFile?: string): string[] => {
+      const args: string[] = [subcommand]
+      if (inputFile) args.push('--input', inputFile)
+      if (effectiveRequestId) args.push('--request-id', effectiveRequestId)
+      if (params.execute === true) args.push('--execute')
+      return args
+    }
+    const hasInput = Boolean(params.input && Object.keys(params.input).length > 0)
+    if (hasInput && params.input) {
+      return withTempJsonInputFile(`dsh-${platform}-${subcommand}`, params.input, (filePath) =>
+        this.runChannelCommand<Record<string, unknown>>(platform, buildArgs(filePath), {
+          workspaceDir: params.workspaceDir,
+          timeoutMs: this.resolvePlatformTimeoutMs(platform, 180_000),
+          allowControlledChatWrite: true
+        })
+      )
+    }
+    return this.runChannelCommand<Record<string, unknown>>(platform, buildArgs(), {
+      workspaceDir: params.workspaceDir,
+      timeoutMs: this.resolvePlatformTimeoutMs(platform, 180_000),
+      allowControlledChatWrite: true
+    })
+  }
+
+  async channelRequestAttachment(
+    platform: PlatformId,
+    params: {
+      input?: Record<string, unknown>
+      execute?: boolean
+      requestId?: string
+      workspaceDir?: string
+    } = {}
+  ): Promise<CliExecutionResult<Record<string, unknown>>> {
+    return this.runControlledChatWrite(platform, 'request-attachment', params)
+  }
+
+  async channelSend(
+    platform: PlatformId,
+    params: {
+      input?: Record<string, unknown>
+      execute?: boolean
+      requestId?: string
+      workspaceDir?: string
+    } = {}
+  ): Promise<CliExecutionResult<Record<string, unknown>>> {
+    return this.runControlledChatWrite(platform, 'send', params)
+  }
+
+  async channelGreet(
+    platform: PlatformId,
+    params: {
+      input?: Record<string, unknown>
+      execute?: boolean
+      requestId?: string
+      workspaceDir?: string
+    } = {}
+  ): Promise<CliExecutionResult<Record<string, unknown>>> {
+    return this.runControlledChatWrite(platform, 'greet', params)
+  }
+
+  async channelMarkRead(
+    platform: PlatformId,
+    params: {
+      input?: Record<string, unknown>
+      execute?: boolean
+      requestId?: string
+      workspaceDir?: string
+    } = {}
+  ): Promise<CliExecutionResult<Record<string, unknown>>> {
+    return this.runControlledChatWrite(platform, 'mark-read', params)
+  }
+
+  async runLiepinCommand<T = Record<string, unknown>>(
+    subArgs: string[],
+    options: { timeoutMs?: number; workspaceDir?: string } = {}
+  ): Promise<CliExecutionResult<T>> {
+    return this.runChannelCommand<T>('liepin', subArgs, options)
+  }
+
+  async runChannelCommand<T = Record<string, unknown>>(
+    platform: PlatformId,
+    subArgs: string[],
+    options: {
+      timeoutMs?: number
+      workspaceDir?: string
+      extraEnv?: Record<string, string>
+      skipWorkspaceFlag?: boolean
+      allowControlledChatWrite?: boolean
+    } = {}
+  ): Promise<CliExecutionResult<T>> {
+    const first = (subArgs[0] ?? '').trim().toLowerCase()
+    const second = (subArgs[1] ?? '').trim().toLowerCase()
+    const composite = second ? `${first}-${second}` : first
+    const isControlledWriteAllowed =
+      options.allowControlledChatWrite === true && CONTROLLED_CHAT_WRITE_SUBCOMMANDS.has(first)
+    if (
+      !isControlledWriteAllowed &&
+      (FORBIDDEN_MVP_SUBCOMMANDS.has(first) || FORBIDDEN_MVP_SUBCOMMANDS.has(composite))
+    ) {
+      const err = new Error(`MVP_FORBIDDEN_WRITE_COMMAND: ${subArgs.join(' ')}`) as Error & {
+        code?: string
+      }
+      err.code = 'MVP_FORBIDDEN_WRITE_COMMAND'
+      throw err
+    }
+
+    // Strict per-platform FIFO serial execution queue to guarantee single-account serialization
+    const runTask = async (): Promise<CliExecutionResult<T>> => {
+      if (this.minReadIntervalMs > 0 && THROTTLED_READ_SUBCOMMANDS.has(first)) {
+        const lastAt = this.lastThrottledRunByPlatform.get(platform) ?? 0
+        const elapsed = Date.now() - lastAt
+        if (lastAt > 0 && elapsed < this.minReadIntervalMs) {
+          await new Promise((resolve) => setTimeout(resolve, this.minReadIntervalMs - elapsed))
+        }
+        this.lastThrottledRunByPlatform.set(platform, Date.now())
+      }
+
+      const startedAt = Date.now()
+      const targetWorkspace = options.workspaceDir
+        ? path.resolve(expandHomeDir(options.workspaceDir))
+        : this.hrWorkspace
+      const cliEntry = await this.resolveCliEntryPath(platform)
+
+      if (this.executor === defaultCommandExecutor) {
+        try {
+          await fs.access(cliEntry)
+        } catch {
+          const msg = `未找到本机 recruit-${platform} 协议 CLI：${cliEntry}`
+          const signal = classifyPlatformSignal(platform, `CLI_NOT_FOUND: ${msg}`, 3, {
+            ok: false,
+            error: { code: 'CLI_NOT_FOUND', message: msg }
+          })
+          return {
+            ok: false,
+            exitCode: 3,
+            category: signal.category,
+            data: null,
+            errorCode: 'CLI_NOT_FOUND',
+            errorMessage: msg,
+            rawStdout: '',
+            rawStderr: msg,
+            signal,
+            durationMs: Date.now() - startedAt
+          }
+        }
+        await fs.mkdir(targetWorkspace, { recursive: true, mode: 0o700 }).catch(() => undefined)
+      }
+
+      const fullArgs = options.skipWorkspaceFlag
+        ? [cliEntry, ...subArgs]
+        : [cliEntry, ...subArgs, '--workspace', targetWorkspace]
+      const resolvedNodeBin =
+        this.executor === defaultCommandExecutor
+          ? await resolveNodeBinaryPath(this.nodeBinaryPath)
+          : this.nodeBinaryPath
+      const explicitPlatformSessionPath = this.platformSessionPaths.get(platform)
+      const sessionExtraEnv: Record<string, string> = { ...(options.extraEnv ?? {}) }
+      if (platform === 'boss') {
+        const bossSessionPath =
+          explicitPlatformSessionPath ??
+          (!process.env.BOSS_SESSION_CACHE ? defaultPlatformSessionPath('boss') : undefined)
+        if (bossSessionPath && !sessionExtraEnv.BOSS_SESSION_CACHE) {
+          sessionExtraEnv.BOSS_SESSION_CACHE = bossSessionPath
+        }
+      } else if (platform === 'zhilian' && explicitPlatformSessionPath) {
+        if (!sessionExtraEnv.ZHILIAN_SESSION_CACHE) {
+          sessionExtraEnv.ZHILIAN_SESSION_CACHE = explicitPlatformSessionPath
+        }
+      } else if (platform === '51job' && explicitPlatformSessionPath) {
+        if (!sessionExtraEnv.FIFTYONEJOB_SESSION_FILE) {
+          sessionExtraEnv.FIFTYONEJOB_SESSION_FILE = explicitPlatformSessionPath
+        }
+      }
+
+      const env = buildEnhancedProcessEnv({
+        baseEnv: process.env,
+        nodeBinaryPath: resolvedNodeBin,
+        hrWorkspace: targetWorkspace,
+        sessionFilePath:
+          platform === 'liepin' ? (explicitPlatformSessionPath ?? this.sessionFilePath) : undefined,
+        extraEnv: sessionExtraEnv
+      })
+
+      const abortController = new AbortController()
+      this.activeAbortControllers.set(platform, abortController)
+
+      try {
+        const res = await this.executor({
+          binary: resolvedNodeBin,
+          args: fullArgs,
+          cwd: targetWorkspace,
+          env,
+          timeoutMs: options.timeoutMs ?? this.defaultTimeoutMs,
+          signal: abortController.signal
+        })
+
+        const payload = parseLastJsonObject(res.stdout) ?? parseLastJsonObject(res.stderr)
+        const combined = `${res.stdout}\n${res.stderr}`
+        const signal = classifyPlatformSignal(platform, combined, res.exitCode, payload)
+        const { code, message } = extractErrorFields(payload)
+        const ok = signal.category === 'success'
+
+        return {
+          ok,
+          exitCode: res.exitCode,
+          category: signal.category,
+          data: (payload?.data ?? (ok ? payload : null)) as T | null,
+          errorCode: ok ? null : code || signal.code,
+          errorMessage: ok ? null : redactSecrets(message || signal.chineseReason),
+          rawStdout: redactSecrets(res.stdout),
+          rawStderr: redactSecrets(res.stderr),
+          signal,
+          durationMs: Date.now() - startedAt
+        }
+      } catch (err) {
+        const errorObj = err as Error & { code?: string }
+        const isEnoent = errorObj.code === 'ENOENT'
+        const normalizedCode = isEnoent ? 'NODE_NOT_FOUND' : errorObj.code || 'CLI_EXECUTION_ERROR'
+        const message = redactSecrets(errorObj.message || normalizedCode)
+        const signal = classifyPlatformSignal(platform, `${normalizedCode}: ${message}`, 1, {
+          ok: false,
+          error: { code: normalizedCode, message }
+        })
+        return {
+          ok: false,
+          exitCode: 1,
+          category: signal.category,
+          data: null,
+          errorCode: normalizedCode,
+          errorMessage: signal.chineseReason || message,
+          rawStdout: '',
+          rawStderr: message,
+          signal,
+          durationMs: Date.now() - startedAt
+        }
+      } finally {
+        if (this.activeAbortControllers.get(platform) === abortController) {
+          this.activeAbortControllers.delete(platform)
+        }
+      }
+    }
+
+    const tail = this.platformQueues.get(platform) ?? Promise.resolve()
+    const scheduled = tail.then(runTask, runTask)
+    this.platformQueues.set(
+      platform,
+      scheduled.then(
+        () => undefined,
+        () => undefined
+      )
+    )
+    return scheduled
+  }
+}

@@ -1,0 +1,19 @@
+{
+  "name": "@ciqtek/dsh-bots-relay-gateway",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Multi-HR WSS multiplexed public relay gateway & tunnel agent for DSH Bots",
+  "scripts": {
+    "start": "node --no-warnings src/server.mjs",
+    "agent": "node --no-warnings src/agent.mjs",
+    "cli": "node --no-warnings src/cli.mjs",
+    "test": "node --test --no-warnings test/*.test.mjs"
+  },
+  "engines": {
+    "node": ">=24.0.0"
+  },
+  "dependencies": {
+    "ws": "^8.18.0"
+  }
+}

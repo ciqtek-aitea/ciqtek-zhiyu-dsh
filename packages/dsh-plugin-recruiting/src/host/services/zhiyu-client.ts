@@ -1,0 +1,1117 @@
+import { createHash, randomUUID } from 'node:crypto'
+import fs from 'node:fs/promises'
+import os from 'node:os'
+import type {
+  PlatformId,
+  PushTransaction,
+  ReviewCandidate,
+  ReviewRoundFile,
+  UploaderDeviceInfo,
+  ZhiyuAuthStatus,
+  ZhiyuBatchSummary,
+  ZhiyuDeviceAuthPollResult,
+  ZhiyuDeviceAuthStartResult,
+  ZhiyuReviewer
+} from '../../shared/types.js'
+import type { ConfigStore } from './config-store.js'
+import { maskSecret, type SecretStore } from './secret-store.js'
+
+const MAX_ATTACHMENT_BYTES = 30 * 1024 * 1024 // 30MB
+const DEFAULT_TIMEOUT_MS = 60_000
+
+export class ZhiyuClientError extends Error {
+  readonly code: string
+  readonly status?: number
+  readonly exitCode?: number
+  readonly requestId?: string
+
+  constructor(
+    code: string,
+    message: string,
+    details: { status?: number; exitCode?: number; requestId?: string } = {}
+  ) {
+    super(message)
+    this.name = 'ZhiyuClientError'
+    this.code = code
+    this.status = details.status
+    this.exitCode = details.exitCode
+    this.requestId = details.requestId
+  }
+}
+
+export interface ZhiyuClientOptions {
+  origin: string
+  secretStore: SecretStore
+  configStore: ConfigStore
+  fetchImpl?: typeof globalThis.fetch
+  timeoutMs?: number
+  deviceInfoProvider?: () => Promise<UploaderDeviceInfo> | UploaderDeviceInfo
+}
+
+export interface PushBatchParams {
+  roundId: string
+  platform: PlatformId
+  candidateUids: string[]
+  reviewerIds: string[]
+  account: string
+  title?: string
+  reportMarkdown?: string
+  confirmedByUser: boolean
+  requestId?: string
+}
+
+export interface PushBatchResult {
+  transaction: PushTransaction
+  batchUrl: string | null
+}
+
+export interface ReconcileBatchResult {
+  matched: boolean
+  transaction: PushTransaction
+  batch: ZhiyuBatchSummary | null
+}
+
+export function normalizeZhiyuOrigin(rawOrigin: string): string {
+  const trimmed = (rawOrigin || '').trim()
+  if (!trimmed || trimmed.includes('\\') || trimmed.includes('?') || trimmed.includes('#')) {
+    throw new ZhiyuClientError('ZHIYU_ORIGIN_INVALID', '知遇服务地址无效')
+  }
+  let parsed: URL
+  try {
+    parsed = new URL(trimmed)
+  } catch {
+    throw new ZhiyuClientError('ZHIYU_ORIGIN_INVALID', '知遇服务地址格式错误')
+  }
+  const isLocalHttp =
+    parsed.protocol === 'http:' &&
+    ['localhost', '127.0.0.1', '[::1]'].includes(parsed.hostname)
+  if (parsed.protocol !== 'https:' && !isLocalHttp) {
+    throw new ZhiyuClientError('ZHIYU_ORIGIN_INVALID', '知遇服务地址必须使用 HTTPS')
+  }
+  return parsed.origin
+}
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return Boolean(value && typeof value === 'object' && !Array.isArray(value))
+}
+
+function unwrapSkillCallResponse(
+  body: unknown,
+  isWrite: boolean,
+  requestId?: string
+): Record<string, unknown> {
+  if (!isPlainObject(body)) {
+    throw new ZhiyuClientError(
+      isWrite ? 'ZHIYU_WRITE_UNKNOWN' : 'ZHIYU_RESPONSE_INVALID',
+      isWrite
+        ? '知遇写入响应不可解析，状态未知（已锁定原请求 ID）'
+        : '知遇接口返回了非 JSON 对象',
+      { exitCode: isWrite ? 4 : 1, requestId }
+    )
+  }
+
+  if (body.isError === true) {
+    const contentArr = Array.isArray(body.content) ? body.content : []
+    const textEntry = contentArr.find(
+      (item): item is { type: string; text: string } =>
+        isPlainObject(item) && item.type === 'text' && typeof item.text === 'string'
+    )
+    let parsedErr: Record<string, unknown> | null = null
+    if (textEntry) {
+      try {
+        const candidate = JSON.parse(textEntry.text) as unknown
+        if (isPlainObject(candidate)) parsedErr = candidate
+      } catch {
+        parsedErr = { message: textEntry.text }
+      }
+    }
+    const status = typeof parsedErr?.error === 'number' ? parsedErr.error : 500
+    if (isWrite && status >= 500) {
+      throw new ZhiyuClientError(
+        'ZHIYU_WRITE_UNKNOWN',
+        '知遇服务端返回 5xx，写入结果未知，已锁定原请求 ID，仅允许只读对账。',
+        { status, exitCode: 4, requestId }
+      )
+    }
+    throw new ZhiyuClientError(
+      typeof parsedErr?.code === 'string' ? parsedErr.code : 'ZHIYU_TOOL_ERROR',
+      typeof parsedErr?.message === 'string' ? parsedErr.message : '知遇工具调用失败',
+      { status, requestId }
+    )
+  }
+
+  if ('structuredContent' in body) {
+    if (!isPlainObject(body.structuredContent)) {
+      throw new ZhiyuClientError(
+        isWrite ? 'ZHIYU_WRITE_UNKNOWN' : 'ZHIYU_RESPONSE_INVALID',
+        '知遇 structuredContent 格式异常',
+        { exitCode: isWrite ? 4 : 1, requestId }
+      )
+    }
+    return body.structuredContent
+  }
+
+  if (Array.isArray(body.content) && body.content.length === 1) {
+    const first = body.content[0]
+    if (isPlainObject(first) && first.type === 'text' && typeof first.text === 'string') {
+      try {
+        const parsed = JSON.parse(first.text) as unknown
+        if (isPlainObject(parsed)) return parsed
+      } catch {
+        // Fall through
+      }
+    }
+  }
+
+  return body
+}
+
+/**
+ * Policy 2 Hard Gate: Strict Original Attachment Mode.
+ * Verifies attachment.kind === 'original_attachment', attachment.verified === true,
+ * file exists and is readable, size in [1B, 30MB], and real SHA-256 matches recorded sha256.
+ */
+export async function validateAndReadOriginalAttachment(
+  candidate: ReviewCandidate
+): Promise<{ bytes: Buffer; base64: string; filename: string; sha256: string }> {
+  const att = candidate.attachment
+  if (!att || att.kind !== 'original_attachment' || att.verified !== true) {
+    throw new ZhiyuClientError(
+      'ORIGINAL_ATTACHMENT_REQUIRED',
+      `候选人「${candidate.name}」缺少已核验的本人附件原件，策略 2（严格原件模式）禁止推送知遇。`
+    )
+  }
+
+  if (!att.localPath || !att.filename || !att.sha256) {
+    throw new ZhiyuClientError(
+      'ORIGINAL_ATTACHMENT_METADATA_INCOMPLETE',
+      `候选人「${candidate.name}」原件元数据不完整（缺少路径、文件名或 SHA-256），禁止推送知遇。`
+    )
+  }
+
+  let stat: Awaited<ReturnType<typeof fs.stat>>
+  try {
+    stat = await fs.stat(att.localPath)
+  } catch {
+    throw new ZhiyuClientError(
+      'ATTACHMENT_UNREADABLE',
+      `候选人「${candidate.name}」本地原件不可读取：${att.filename}`
+    )
+  }
+
+  if (!stat.isFile() || stat.size < 1 || stat.size > MAX_ATTACHMENT_BYTES) {
+    throw new ZhiyuClientError(
+      'ATTACHMENT_SIZE_INVALID',
+      `候选人「${candidate.name}」原件大小不合法（需为 1B ~ 30MB，当前 ${stat.size} 字节）。`
+    )
+  }
+
+  let bytes: Buffer
+  try {
+    bytes = await fs.readFile(att.localPath)
+  } catch {
+    throw new ZhiyuClientError(
+      'ATTACHMENT_UNREADABLE',
+      `候选人「${candidate.name}」读取原件失败：${att.filename}`
+    )
+  }
+
+  const actualSha = createHash('sha256').update(bytes).digest('hex')
+  if (actualSha.toLowerCase() !== att.sha256.toLowerCase()) {
+    throw new ZhiyuClientError(
+      'ATTACHMENT_SHA256_MISMATCH',
+      `候选人「${candidate.name}」原件 SHA-256 校验不一致，已阻断推送以防错传或篡改。`
+    )
+  }
+
+  return {
+    bytes,
+    base64: bytes.toString('base64'),
+    filename: att.filename,
+    sha256: actualSha
+  }
+}
+
+export class ZhiyuClient {
+  private origin: string
+  private readonly secretStore: SecretStore
+  private readonly configStore: ConfigStore
+  private readonly fetchImpl: typeof globalThis.fetch
+  private readonly timeoutMs: number
+  private readonly deviceInfoProvider?: () => Promise<UploaderDeviceInfo> | UploaderDeviceInfo
+
+  constructor(options: ZhiyuClientOptions) {
+    this.origin = normalizeZhiyuOrigin(options.origin)
+    this.secretStore = options.secretStore
+    this.configStore = options.configStore
+    this.fetchImpl = options.fetchImpl ?? globalThis.fetch
+    this.timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS
+    this.deviceInfoProvider = options.deviceInfoProvider
+  }
+
+  getOrigin(): string {
+    return this.origin
+  }
+
+  setOrigin(nextOrigin: string): void {
+    this.origin = normalizeZhiyuOrigin(nextOrigin)
+  }
+
+  async checkSession(): Promise<{ reachable: boolean; authenticated: boolean; raw?: unknown }> {
+    try {
+      const data = await this.requestJson('/api/session', { method: 'GET' })
+      return {
+        reachable: true,
+        authenticated: Boolean(data.user || data.authenticated),
+        raw: data
+      }
+    } catch {
+      return { reachable: false, authenticated: false }
+    }
+  }
+
+  async startDeviceAuth(deviceName?: string): Promise<ZhiyuDeviceAuthStartResult> {
+    const config = await this.configStore.getConfig()
+    const name = (deviceName || config.deviceName || os.hostname() || 'macOS DSH').slice(0, 100)
+    const data = await this.requestJson('/api/skill/device/start', {
+      method: 'POST',
+      body: { name }
+    })
+
+    const deviceCode = String(data.deviceCode ?? '')
+    const userCode = String(data.userCode ?? '')
+    const expiresAt = String(data.expiresAt ?? '')
+    const interval = typeof data.interval === 'number' ? data.interval : 3
+    const verificationUri = String(
+      data.verificationUri ?? `${this.origin}/agent/authorize?code=${encodeURIComponent(userCode)}`
+    )
+
+    if (!deviceCode || !userCode) {
+      throw new ZhiyuClientError('ZHIYU_DEVICE_START_INVALID', '知遇设备码响应缺少必要字段')
+    }
+
+    return {
+      deviceCode,
+      userCode,
+      expiresAt,
+      interval,
+      verificationUri
+    }
+  }
+
+  async pollDeviceAuth(deviceCode: string): Promise<ZhiyuDeviceAuthPollResult> {
+    const data = await this.requestJson('/api/skill/device/poll', {
+      method: 'POST',
+      body: { deviceCode }
+    })
+    const status = String(data.status ?? 'pending') as ZhiyuDeviceAuthPollResult['status']
+
+    if (status !== 'approved') {
+      return { status }
+    }
+
+    const token = String(data.token ?? '')
+    const agentId = String(data.agentId ?? '')
+    const expiresAt = String(data.expiresAt ?? '')
+    const userObj = isPlainObject(data.user) ? data.user : {}
+    const userId = String(userObj.id ?? data.userId ?? '')
+    const userName = String(userObj.name ?? data.userName ?? '')
+    const role: 'admin' | 'member' = data.role === 'admin' ? 'admin' : 'member'
+
+    if (!token || !userId || !agentId) {
+      throw new ZhiyuClientError('ZHIYU_DEVICE_POLL_INVALID', '知遇授权回执缺少凭据字段')
+    }
+
+    await this.secretStore.setZhiyuCredential({
+      origin: this.origin,
+      token,
+      userId,
+      userName,
+      agentId,
+      role,
+      expiresAt
+    })
+
+    await this.requestJson('/api/skill/device/ack', {
+      method: 'POST',
+      body: { deviceCode }
+    }).catch(() => undefined)
+
+    return {
+      status: 'approved',
+      authStatus: {
+        authenticated: true,
+        origin: this.origin,
+        userId,
+        userName,
+        agentId,
+        role,
+        expiresAt,
+        tokenPreview: maskSecret(token),
+        error: null
+      }
+    }
+  }
+
+  async getAuthStatus(verifyRemote = false): Promise<ZhiyuAuthStatus> {
+    const stored = await this.secretStore.getZhiyuCredential()
+    if (!stored || stored.origin !== this.origin) {
+      return {
+        authenticated: false,
+        origin: this.origin,
+        userId: null,
+        userName: null,
+        agentId: null,
+        role: null,
+        expiresAt: null,
+        tokenPreview: null,
+        error: null
+      }
+    }
+
+    if (stored.expiresAt && Number.isFinite(Date.parse(stored.expiresAt))) {
+      if (Date.parse(stored.expiresAt) <= Date.now()) {
+        return {
+          authenticated: false,
+          origin: this.origin,
+          userId: stored.userId,
+          userName: stored.userName,
+          agentId: stored.agentId,
+          role: stored.role,
+          expiresAt: stored.expiresAt,
+          tokenPreview: maskSecret(stored.token),
+          error: '知遇设备授权已过期，请重新授权'
+        }
+      }
+    }
+
+    if (!verifyRemote) {
+      return {
+        authenticated: true,
+        origin: this.origin,
+        userId: stored.userId,
+        userName: stored.userName,
+        agentId: stored.agentId,
+        role: stored.role,
+        expiresAt: stored.expiresAt,
+        tokenPreview: maskSecret(stored.token),
+        error: null
+      }
+    }
+
+    try {
+      const identity = await this.getIdentity()
+      const userObj = isPlainObject(identity.user) ? identity.user : {}
+      const role: 'admin' | 'member' = identity.role === 'admin' ? 'admin' : 'member'
+      return {
+        authenticated: true,
+        origin: this.origin,
+        userId: String(userObj.id ?? stored.userId),
+        userName: String(userObj.name ?? stored.userName),
+        agentId: String(identity.agentId ?? stored.agentId),
+        role,
+        expiresAt: String(identity.expiresAt ?? stored.expiresAt),
+        tokenPreview: maskSecret(stored.token),
+        error: null
+      }
+    } catch (err) {
+      return {
+        authenticated: false,
+        origin: this.origin,
+        userId: stored.userId,
+        userName: stored.userName,
+        agentId: stored.agentId,
+        role: stored.role,
+        expiresAt: stored.expiresAt,
+        tokenPreview: maskSecret(stored.token),
+        error: (err as Error).message
+      }
+    }
+  }
+
+  async logout(): Promise<{ revoked: boolean }> {
+    const stored = await this.secretStore.getZhiyuCredential()
+    if (stored?.token) {
+      await this.requestJson('/api/skill/logout', {
+        method: 'POST',
+        token: stored.token,
+        body: {}
+      }).catch(() => undefined)
+    }
+    await this.secretStore.setZhiyuCredential(null)
+    return { revoked: true }
+  }
+
+  async getIdentity(): Promise<Record<string, unknown>> {
+    return this.callSkillTool('screening_identity', {})
+  }
+
+  async searchReviewers(query: string, page = 1): Promise<ZhiyuReviewer[]> {
+    const trimmed = query.trim()
+    if (!trimmed) return []
+    const res = await this.callSkillTool('screening_search_reviewers', {
+      q: trimmed,
+      page
+    })
+
+    const rawItems = Array.isArray(res.reviewers)
+      ? res.reviewers
+      : Array.isArray(res.items)
+        ? res.items
+        : Array.isArray(res.users)
+          ? res.users
+          : []
+
+    return rawItems
+      .filter((item): item is Record<string, unknown> => isPlainObject(item))
+      .map((item) => ({
+        userId: String(item.userId ?? item.id ?? ''),
+        name: String(item.name ?? ''),
+        department: String(
+          item.department ?? item.departmentName ?? item.deptName ?? item.orgPath ?? ''
+        ),
+        title: String(item.title ?? item.position ?? item.jobTitle ?? ''),
+        employeeNo: String(item.employeeNo ?? item.jobNumber ?? item.empNo ?? ''),
+        status: typeof item.status === 'string' ? item.status : undefined
+      }))
+      .filter((r) => Boolean(r.userId && r.name))
+  }
+
+  async listBatches(
+    filters: {
+      platform?: PlatformId
+      q?: string
+      from?: string
+      to?: string
+      page?: number
+      pageSize?: number
+    } = {}
+  ): Promise<ZhiyuBatchSummary[]> {
+    const res = await this.callSkillTool('screening_list_batches', filters)
+    const rawBatches = Array.isArray(res.batches)
+      ? res.batches
+      : Array.isArray(res.items)
+        ? res.items
+        : []
+
+    return rawBatches
+      .filter((item): item is Record<string, unknown> => isPlainObject(item))
+      .map((item) => this.toBatchSummary(item))
+      .filter((b): b is ZhiyuBatchSummary => b !== null)
+  }
+
+  async getBatch(batchId: string): Promise<ZhiyuBatchSummary> {
+    const res = await this.callSkillTool('screening_get_batch', { batchId })
+    const raw = isPlainObject(res.batch) ? res.batch : res
+    const summary = this.toBatchSummary(raw)
+    if (!summary) {
+      throw new ZhiyuClientError('ZHIYU_BATCH_NOT_FOUND', `未找到批次：${batchId}`)
+    }
+    return summary
+  }
+
+  async uploadMaterial(params: { name: string; base64: string }): Promise<{ materialId: string }> {
+    const res = await this.callSkillTool('screening_upload_material', params, { isWrite: false })
+    const materialId = String(res.materialId ?? res.id ?? '')
+    if (!materialId) {
+      throw new ZhiyuClientError('ZHIYU_MATERIAL_UPLOAD_FAILED', '知遇原件上传未返回 materialId')
+    }
+    return { materialId }
+  }
+
+  /**
+   * Pushes confirmed candidates to Zhiyu with all 3 hard gates:
+   * 1. Policy 2 strict original attachment check (verified + readable + 1B..30MB + SHA-256 match)
+   * 2. `platform: "liepin"`, `visualReviewed: true`, `uploaderDevice`, `reportMarkdown`, NEVER `chatContacts`
+   * 3. Persistent idempotent `requestId` transaction; exit code 4 / unknown permanently locks candidates
+   */
+  async pushBatch(params: PushBatchParams): Promise<PushBatchResult> {
+    if (!params.confirmedByUser) {
+      throw new ZhiyuClientError(
+        'USER_CONFIRMATION_REQUIRED',
+        '必须由 HR 在推送预览弹框中显式点击确认后，才能向知遇发起写入。'
+      )
+    }
+
+    if (!params.candidateUids.length) {
+      throw new ZhiyuClientError('NO_CANDIDATES_SELECTED', '请至少选择 1 位候选人')
+    }
+
+    const uniqueReviewerIds = [
+      ...new Set(params.reviewerIds.map((id) => id.trim()).filter(Boolean))
+    ]
+    if (!uniqueReviewerIds.length) {
+      throw new ZhiyuClientError('NO_REVIEWERS_SELECTED', '请至少选择 1 位有效知遇面试官')
+    }
+
+    const round = await this.configStore.readRound(params.roundId)
+    const selectedCandidates = this.resolveAndGuardSelectedCandidates(round, params.candidateUids)
+
+    // Hard Gate 1: Validate every candidate's original attachment BEFORE any network write
+    const verifiedMaterials = new Map<
+      string,
+      { bytes: Buffer; base64: string; filename: string; sha256: string }
+    >()
+    for (const candidate of selectedCandidates) {
+      const material = await validateAndReadOriginalAttachment(candidate)
+      verifiedMaterials.set(candidate.uid, material)
+    }
+
+    const requestId = params.requestId?.trim() || `dsh-push-${randomUUID()}`
+    const existingTx = await this.configStore.readPushTransaction(requestId)
+    if (existingTx && existingTx.status === 'unknown' && existingTx.locked) {
+      throw new ZhiyuClientError(
+        'PUSH_TRANSACTION_LOCKED_UNKNOWN',
+        `请求 ${requestId} 处于未知态并已锁定，禁止重复提交，请执行只读对账查询。`,
+        { exitCode: 4, requestId }
+      )
+    }
+
+    const now = new Date().toISOString()
+    const sourceRunId = round.roundId
+    const sourceBatchId = `${params.platform}-${round.roundId}-${requestId.slice(-8)}`
+    const title =
+      params.title?.trim() ||
+      `${params.platform === 'liepin' ? '猎聘' : params.platform}-${round.jobContext.title}-${round.roundId}`
+
+    const tx: PushTransaction = {
+      requestId,
+      platform: params.platform,
+      roundId: round.roundId,
+      sourceBatchId,
+      sourceRunId,
+      title,
+      account: params.account || 'liepin-account',
+      candidateUids: selectedCandidates.map((c) => c.uid),
+      reviewerIds: uniqueReviewerIds,
+      materialIds: existingTx?.materialIds ? { ...existingTx.materialIds } : {},
+      status: 'pushing',
+      batchId: null,
+      locked: true,
+      createdAt: existingTx?.createdAt ?? now,
+      updatedAt: now,
+      reconciledAt: null,
+      lastError: null
+    }
+    await this.configStore.savePushTransaction(tx)
+
+    for (const candidate of selectedCandidates) {
+      await this.configStore.updateCandidate(round.roundId, candidate.uid, {
+        pushState: {
+          status: 'pushing',
+          requestId,
+          batchId: null,
+          lastError: null
+        }
+      })
+    }
+
+    // Step 1: Upload verified original attachments
+    try {
+      for (const candidate of selectedCandidates) {
+        if (tx.materialIds[candidate.uid]) continue
+        const mat = verifiedMaterials.get(candidate.uid)!
+        const uploaded = await this.uploadMaterial({
+          name: mat.filename,
+          base64: mat.base64
+        })
+        tx.materialIds[candidate.uid] = uploaded.materialId
+        tx.updatedAt = new Date().toISOString()
+        await this.configStore.savePushTransaction(tx)
+      }
+    } catch (err) {
+      const errorMsg = (err as Error).message
+      tx.status = 'failed'
+      tx.locked = false
+      tx.lastError = errorMsg
+      tx.updatedAt = new Date().toISOString()
+      await this.configStore.savePushTransaction(tx)
+      for (const candidate of selectedCandidates) {
+        await this.configStore.updateCandidate(round.roundId, candidate.uid, {
+          pushState: {
+            status: 'failed',
+            requestId,
+            batchId: null,
+            lastError: errorMsg
+          }
+        })
+      }
+      throw err
+    }
+
+    // Step 2: Build strict upload batch payload (Hard Gate 2: NEVER include chatContacts)
+    const uploaderDevice = await this.resolveUploaderDevice()
+    const reportMarkdown =
+      params.reportMarkdown?.trim() || this.buildDefaultReportMarkdown(round, selectedCandidates)
+
+    const batchCandidates = selectedCandidates.map((candidate) => {
+      const materialId = tx.materialIds[candidate.uid]
+      const evidenceText =
+        candidate.sourceEvidence?.trim() ||
+        candidate.evidence.map((e) => `${e.claim}（原文：${e.sourceQuote}）`).join('；') ||
+        candidate.summary
+      const payloadCandidate = {
+        uid: candidate.uid,
+        name: candidate.name,
+        materialId,
+        visualReviewed: true as const,
+        sourceEvidence: evidenceText.slice(0, 5000),
+        reason: (candidate.draftReason || candidate.summary || '符合岗位要求').slice(0, 10000),
+        context: {
+          key: round.jobContext.key,
+          title: round.jobContext.title,
+          ...(round.jobContext.recruitmentType
+            ? { recruitmentType: round.jobContext.recruitmentType }
+            : {})
+        }
+      }
+      if ('chatContacts' in payloadCandidate) {
+        throw new ZhiyuClientError('FORBIDDEN_CHAT_CONTACTS', '禁止在猎聘批次中传递 chatContacts')
+      }
+      return payloadCandidate
+    })
+
+    const batchPayload = {
+      requestId,
+      batch: {
+        sourceBatchId,
+        sourceRunId,
+        title,
+        platform: params.platform,
+        account: tx.account,
+        deviceId: uploaderDevice.id,
+        deviceName: uploaderDevice.computerName,
+        uploaderDevice,
+        context: {
+          key: round.jobContext.key,
+          title: round.jobContext.title,
+          ...(round.jobContext.recruitmentType
+            ? { recruitmentType: round.jobContext.recruitmentType }
+            : {})
+        },
+        reportMarkdown,
+        reviewerIds: uniqueReviewerIds,
+        candidates: batchCandidates
+      }
+    }
+
+    // Step 3: Call screening_upload_batch with fixed Idempotency-Key
+    try {
+      const res = await this.callSkillTool('screening_upload_batch', batchPayload, {
+        isWrite: true,
+        requestId
+      })
+      const batchObj = isPlainObject(res.batch) ? res.batch : res
+      const batchId = String(batchObj.batchId ?? batchObj.id ?? res.batchId ?? '')
+      if (!batchId) {
+        throw new ZhiyuClientError(
+          'ZHIYU_WRITE_UNKNOWN',
+          '知遇批次创建回执缺少 batchId，状态未知，已锁定原请求 ID，请执行只读对账。',
+          { exitCode: 4, requestId }
+        )
+      }
+
+      const completedAt = new Date().toISOString()
+      tx.status = 'succeeded'
+      tx.batchId = batchId
+      tx.locked = false
+      tx.updatedAt = completedAt
+      tx.lastError = null
+      await this.configStore.savePushTransaction(tx)
+
+      for (const candidate of selectedCandidates) {
+        await this.configStore.updateCandidate(round.roundId, candidate.uid, {
+          pushState: {
+            status: 'succeeded',
+            requestId,
+            batchId,
+            reconciledAt: null,
+            lastError: null
+          }
+        })
+      }
+
+      return {
+        transaction: tx,
+        batchUrl: `${this.origin}/batches/${encodeURIComponent(batchId)}`
+      }
+    } catch (err) {
+      const zhiyuErr =
+        err instanceof ZhiyuClientError
+          ? err
+          : new ZhiyuClientError('ZHIYU_WRITE_UNKNOWN', (err as Error).message, {
+              exitCode: 4,
+              requestId
+            })
+
+      const isUnknown = zhiyuErr.exitCode === 4 || zhiyuErr.code === 'ZHIYU_WRITE_UNKNOWN'
+      const updatedAt = new Date().toISOString()
+
+      if (isUnknown) {
+        tx.status = 'unknown'
+        tx.locked = true
+        tx.lastError = zhiyuErr.message
+        tx.updatedAt = updatedAt
+        await this.configStore.savePushTransaction(tx)
+
+        for (const candidate of selectedCandidates) {
+          await this.configStore.updateCandidate(round.roundId, candidate.uid, {
+            pushState: {
+              status: 'unknown',
+              requestId,
+              batchId: null,
+              lastError: zhiyuErr.message
+            }
+          })
+        }
+      } else {
+        tx.status = 'failed'
+        tx.locked = false
+        tx.lastError = zhiyuErr.message
+        tx.updatedAt = updatedAt
+        await this.configStore.savePushTransaction(tx)
+
+        for (const candidate of selectedCandidates) {
+          await this.configStore.updateCandidate(round.roundId, candidate.uid, {
+            pushState: {
+              status: 'failed',
+              requestId,
+              batchId: null,
+              lastError: zhiyuErr.message
+            }
+          })
+        }
+      }
+
+      throw zhiyuErr
+    }
+  }
+
+  /**
+   * Hard Gate 3 (Read-only reconciliation):
+   * - Single empty / failed read-only reconcile MUST NEVER unlock!
+   * - ONLY when an existing remote batch explicitly matches does it transition to `succeeded`.
+   */
+  async reconcilePushTransaction(requestId: string): Promise<ReconcileBatchResult> {
+    const tx = await this.configStore.readPushTransaction(requestId)
+    if (!tx) {
+      throw new ZhiyuClientError('PUSH_TRANSACTION_NOT_FOUND', `未找到推送事务：${requestId}`)
+    }
+
+    if (tx.status === 'succeeded' && tx.batchId) {
+      return {
+        matched: true,
+        transaction: tx,
+        batch: {
+          batchId: tx.batchId,
+          sourceBatchId: tx.sourceBatchId,
+          sourceRunId: tx.sourceRunId,
+          requestId: tx.requestId,
+          platform: tx.platform,
+          title: tx.title,
+          url: `${this.origin}/batches/${encodeURIComponent(tx.batchId)}`
+        }
+      }
+    }
+
+    const reconciledAt = new Date().toISOString()
+    let matchedBatch: ZhiyuBatchSummary | null = null
+
+    try {
+      const batches = await this.listBatches({
+        platform: tx.platform,
+        q: tx.sourceBatchId
+      })
+      matchedBatch =
+        batches.find(
+          (b) =>
+            (b.requestId && b.requestId === tx.requestId) ||
+            (b.sourceBatchId === tx.sourceBatchId &&
+              (!b.sourceRunId || b.sourceRunId === tx.sourceRunId))
+        ) ?? null
+    } catch (err) {
+      tx.status = 'unknown'
+      tx.locked = true
+      tx.reconciledAt = reconciledAt
+      tx.updatedAt = reconciledAt
+      tx.lastError = `只读对账暂未确认：${(err as Error).message}`
+      await this.configStore.savePushTransaction(tx)
+      return {
+        matched: false,
+        transaction: tx,
+        batch: null
+      }
+    }
+
+    if (!matchedBatch || !matchedBatch.batchId) {
+      tx.status = 'unknown'
+      tx.locked = true
+      tx.reconciledAt = reconciledAt
+      tx.updatedAt = reconciledAt
+      tx.lastError = '只读对账未匹配到远端批次，继续保持原请求 ID 锁定，禁止更换请求 ID 重发。'
+      await this.configStore.savePushTransaction(tx)
+      return {
+        matched: false,
+        transaction: tx,
+        batch: null
+      }
+    }
+
+    tx.status = 'succeeded'
+    tx.batchId = matchedBatch.batchId
+    tx.locked = false
+    tx.reconciledAt = reconciledAt
+    tx.updatedAt = reconciledAt
+    tx.lastError = null
+    await this.configStore.savePushTransaction(tx)
+
+    for (const uid of tx.candidateUids) {
+      await this.configStore
+        .updateCandidate(tx.roundId, uid, {
+          pushState: {
+            status: 'succeeded',
+            requestId: tx.requestId,
+            batchId: matchedBatch.batchId,
+            reconciledAt,
+            lastError: null
+          }
+        })
+        .catch(() => undefined)
+    }
+
+    return {
+      matched: true,
+      transaction: tx,
+      batch: {
+        ...matchedBatch,
+        url: `${this.origin}/batches/${encodeURIComponent(matchedBatch.batchId)}`
+      }
+    }
+  }
+
+  private resolveAndGuardSelectedCandidates(
+    round: ReviewRoundFile,
+    candidateUids: string[]
+  ): ReviewCandidate[] {
+    const selected: ReviewCandidate[] = []
+    for (const uid of candidateUids) {
+      const candidate = round.candidates.find((c) => c.uid === uid)
+      if (!candidate) {
+        throw new ZhiyuClientError('CANDIDATE_NOT_FOUND', `未找到候选人：${uid}`)
+      }
+      if (candidate.pushState.status === 'unknown') {
+        throw new ZhiyuClientError(
+          'CANDIDATE_PUSH_LOCKED_UNKNOWN',
+          `候选人「${candidate.name}」处于推送未知态（请求 ID: ${candidate.pushState.requestId ?? '未知'}），已永久锁定禁止换 ID 重发，仅允许只读对账。`,
+          { exitCode: 4, requestId: candidate.pushState.requestId ?? undefined }
+        )
+      }
+      if (candidate.pushState.status === 'succeeded') {
+        throw new ZhiyuClientError(
+          'CANDIDATE_ALREADY_PUSHED',
+          `候选人「${candidate.name}」已推送至知遇（批次：${candidate.pushState.batchId ?? '已记录'}），禁止重复推送。`
+        )
+      }
+      if (candidate.pushState.status === 'pushing') {
+        throw new ZhiyuClientError(
+          'CANDIDATE_PUSH_IN_PROGRESS',
+          `候选人「${candidate.name}」正在推送中，请勿重复提交。`
+        )
+      }
+      selected.push(candidate)
+    }
+    return selected
+  }
+
+  private async resolveUploaderDevice(): Promise<UploaderDeviceInfo> {
+    if (this.deviceInfoProvider) {
+      return await this.deviceInfoProvider()
+    }
+    const config = await this.configStore.getConfig()
+    const hostname = os.hostname() || 'mac-dsh-workbench'
+    const username = os.userInfo().username || 'hr'
+    return {
+      id: config.deviceId,
+      computerName: config.deviceName || hostname,
+      hostname,
+      username,
+      os: `${process.platform}-${process.arch}`
+    }
+  }
+
+  private buildDefaultReportMarkdown(
+    round: ReviewRoundFile,
+    candidates: ReviewCandidate[]
+  ): string {
+    const lines = [
+      `# ${round.platform.toUpperCase()} 寻聘初筛批次（${round.roundId}）`,
+      '',
+      `- 岗位：${round.jobContext.title}（${round.jobContext.key}）`,
+      `- 拟推送人数：${candidates.length}`,
+      `- 附件策略：严格本人原件模式（已核 SHA-256）`,
+      '',
+      '## 候选人摘要',
+      ...candidates.map(
+        (c, i) => `${i + 1}. **${c.name}**（评分 ${c.score}）：${c.draftReason || c.summary}`
+      )
+    ]
+    return lines.join('\n')
+  }
+
+  private toBatchSummary(raw: Record<string, unknown>): ZhiyuBatchSummary | null {
+    const batchId = String(raw.batchId ?? raw.id ?? '')
+    if (!batchId) return null
+    const platform = String(raw.platform ?? 'liepin') as ZhiyuBatchSummary['platform']
+    return {
+      batchId,
+      sourceBatchId: typeof raw.sourceBatchId === 'string' ? raw.sourceBatchId : undefined,
+      sourceRunId: typeof raw.sourceRunId === 'string' ? raw.sourceRunId : undefined,
+      requestId: typeof raw.requestId === 'string' ? raw.requestId : undefined,
+      platform,
+      title: String(raw.title ?? batchId),
+      createdAt: typeof raw.createdAt === 'string' ? raw.createdAt : undefined,
+      candidateCount: typeof raw.candidateCount === 'number' ? raw.candidateCount : undefined,
+      status: typeof raw.status === 'string' ? raw.status : undefined,
+      url: `${this.origin}/batches/${encodeURIComponent(batchId)}`
+    }
+  }
+
+  private async callSkillTool(
+    tool: string,
+    args: Record<string, unknown>,
+    options: { isWrite?: boolean; requestId?: string } = {}
+  ): Promise<Record<string, unknown>> {
+    const stored = await this.secretStore.getZhiyuCredential()
+    if (!stored || !stored.token) {
+      throw new ZhiyuClientError(
+        'ZHIYU_AUTH_REQUIRED',
+        '尚未完成知遇设备码授权，请先授权后再操作。',
+        { status: 401 }
+      )
+    }
+
+    const raw = await this.requestJson('/api/skill/call', {
+      method: 'POST',
+      token: stored.token,
+      requestId: options.requestId,
+      isWrite: options.isWrite,
+      body: {
+        tool,
+        arguments: args
+      }
+    })
+
+    return unwrapSkillCallResponse(raw, Boolean(options.isWrite), options.requestId)
+  }
+
+  private async requestJson(
+    route: string,
+    options: {
+      method: 'GET' | 'POST'
+      body?: Record<string, unknown>
+      token?: string
+      requestId?: string
+      isWrite?: boolean
+    }
+  ): Promise<Record<string, unknown>> {
+    const isWrite = Boolean(options.isWrite)
+    const headers: Record<string, string> = {
+      Accept: 'application/json'
+    }
+    if (options.body !== undefined) {
+      headers['Content-Type'] = 'application/json'
+    }
+    if (options.token) {
+      headers.Authorization = `Bearer ${options.token}`
+    }
+    if (options.requestId) {
+      headers['Idempotency-Key'] = options.requestId
+    }
+
+    let response: Response
+    try {
+      response = await this.fetchImpl(`${this.origin}${route}`, {
+        method: options.method,
+        redirect: 'error',
+        headers,
+        signal: AbortSignal.timeout(this.timeoutMs),
+        ...(options.body !== undefined ? { body: JSON.stringify(options.body) } : {})
+      })
+    } catch (err) {
+      if (isWrite) {
+        throw new ZhiyuClientError(
+          'ZHIYU_WRITE_UNKNOWN',
+          `知遇写入请求超时或网络中断（${(err as Error).message}），已锁定原请求 ID，仅允许只读对账。`,
+          { exitCode: 4, requestId: options.requestId }
+        )
+      }
+      throw new ZhiyuClientError('ZHIYU_NETWORK_ERROR', `请求知遇失败：${(err as Error).message}`)
+    }
+
+    if (response.status >= 500 || (response.status >= 300 && response.status < 400)) {
+      if (isWrite) {
+        throw new ZhiyuClientError(
+          'ZHIYU_WRITE_UNKNOWN',
+          `知遇服务端异常（HTTP ${response.status}），写入状态未知，已锁定原请求 ID，仅允许只读对账。`,
+          { status: response.status, exitCode: 4, requestId: options.requestId }
+        )
+      }
+      throw new ZhiyuClientError(
+        'ZHIYU_SERVICE_UNAVAILABLE',
+        `知遇服务暂不可用（HTTP ${response.status}）`,
+        { status: response.status }
+      )
+    }
+
+    let parsed: unknown
+    try {
+      const rawText = await response.text()
+      parsed = JSON.parse(rawText)
+    } catch {
+      if (isWrite) {
+        throw new ZhiyuClientError(
+          'ZHIYU_WRITE_UNKNOWN',
+          '知遇响应解析失败，写入状态未知，已锁定原请求 ID，仅允许只读对账。',
+          { status: response.status, exitCode: 4, requestId: options.requestId }
+        )
+      }
+      throw new ZhiyuClientError('ZHIYU_RESPONSE_INVALID', '知遇返回了无效 JSON', {
+        status: response.status
+      })
+    }
+
+    if (!response.ok) {
+      const errObj = isPlainObject(parsed) ? parsed : {}
+      const code =
+        response.status === 401
+          ? 'ZHIYU_AUTH_REQUIRED'
+          : response.status === 403
+            ? 'ZHIYU_PERMISSION_DENIED'
+            : response.status === 409
+              ? 'ZHIYU_CONFLICT'
+              : response.status === 429
+                ? 'ZHIYU_RATE_LIMITED'
+                : typeof errObj.code === 'string'
+                  ? errObj.code
+                  : 'ZHIYU_REQUEST_REJECTED'
+      const message =
+        typeof errObj.message === 'string'
+          ? errObj.message
+          : `知遇请求被拒绝（HTTP ${response.status}）`
+      throw new ZhiyuClientError(code, message, {
+        status: response.status,
+        requestId: options.requestId
+      })
+    }
+
+    if (!isPlainObject(parsed)) {
+      throw new ZhiyuClientError(
+        isWrite ? 'ZHIYU_WRITE_UNKNOWN' : 'ZHIYU_RESPONSE_INVALID',
+        '知遇响应格式非对象',
+        { exitCode: isWrite ? 4 : 1, requestId: options.requestId }
+      )
+    }
+
+    return parsed
+  }
+}

@@ -1,0 +1,213 @@
+import path from 'node:path'
+import type { PreExecuteGuardDecision } from '../shared/types.js'
+import { evaluatePreExecuteGuard } from './guard-policy.js'
+import {
+  createNodeHttpHandler,
+  createRecruitingHttpRouter,
+  type RecruitingHttpRouter
+} from './http-api.js'
+import { CaptureBatchStore } from './services/capture-batch-store.js'
+import {
+  ChannelSessionCoordinator,
+  createPlatformProtocolClient
+} from './services/channel-coordinator.js'
+import { ConfigStore } from './services/config-store.js'
+import { runRecruitingDiagnostics } from './services/diagnostics.js'
+import {
+  JobPromptGenerator,
+  type CustomJobPromptGeneratorFn,
+  type DshAgentsServiceLike,
+  type DshLlmServiceLike,
+  type DshSettingsServiceLike
+} from './services/job-prompt-generator.js'
+import { JobPromptStore } from './services/job-prompt-store.js'
+import { NodeCliRunner, type CommandExecutor } from './services/node-cli-runner.js'
+import { SecretStore, type SecretStoreOptions } from './services/secret-store.js'
+import { TalentPoolStore } from './services/talent-pool-store.js'
+import { ZhiyuClient } from './services/zhiyu-client.js'
+import { createRecruitingToolRegistry, type RecruitingToolRegistry } from './tools.js'
+
+export * from './grounding.js'
+export * from './guard-policy.js'
+export * from './tools.js'
+export * from './http-api.js'
+export * from './dsh-plugin.js'
+export * from './services/secret-store.js'
+export * from './services/config-store.js'
+export * from './services/job-prompt-store.js'
+export * from './services/job-prompt-generator.js'
+export * from './services/talent-pool-store.js'
+export * from './services/capture-batch-store.js'
+export * from './services/shell-resume-ingestor.js'
+export * from './services/zhilian-city-codes.js'
+export * from './services/liepin-cookie-bridge.js'
+export * from './services/node-cli-runner.js'
+export * from './services/channel-coordinator.js'
+export * from './services/zhiyu-client.js'
+export * from './services/diagnostics.js'
+
+export interface CreateRecruitingHostPluginOptions {
+  hrWorkspace?: string
+  recruitingSkillsPath?: string
+  liepinSessionPath?: string
+  platformSessionPaths?: Partial<Record<'liepin' | 'boss' | 'zhilian' | '51job', string>>
+  zhiyuOrigin?: string
+  nodeBinaryPath?: string
+  minReadIntervalMs?: number
+  forbiddenRoots?: readonly string[]
+  secretStore?: SecretStore
+  secretStoreOptions?: SecretStoreOptions
+  fetchImpl?: typeof globalThis.fetch
+  skip51jobTokenExchange?: boolean
+  cliExecutor?: CommandExecutor
+  getLlm?: () => DshLlmServiceLike | null | undefined
+  getSettings?: () => DshSettingsServiceLike | null | undefined
+  getAgents?: () => DshAgentsServiceLike | null | undefined
+  jobPromptCustomGenerator?: CustomJobPromptGeneratorFn
+  jobPromptGenerateTimeoutMs?: number
+}
+
+export interface RecruitingHostPlugin {
+  readonly name: '@ciqtek/dsh-plugin-recruiting'
+  readonly configStore: ConfigStore
+  readonly talentPoolStore: TalentPoolStore
+  readonly captureBatchStore: CaptureBatchStore
+  readonly jobPromptStore: JobPromptStore
+  readonly jobPromptGenerator: JobPromptGenerator
+  readonly secretStore: SecretStore
+  readonly cliRunner: NodeCliRunner
+  readonly coordinator: ChannelSessionCoordinator
+  readonly zhiyuClient: ZhiyuClient
+  readonly toolRegistry: RecruitingToolRegistry
+  readonly httpRouter: RecruitingHttpRouter
+  readonly nodeHttpHandler: ReturnType<typeof createNodeHttpHandler>
+  evaluatePreExecute: (
+    toolName: string,
+    args?: Record<string, unknown> | null
+  ) => Promise<PreExecuteGuardDecision>
+  runDiagnostics: () => ReturnType<typeof runRecruitingDiagnostics>
+  dispose: () => void
+}
+
+/**
+ * Composes the complete DSH Host recruiting plugin facade (ready for Cordis / DSH Desktop Host mounting).
+ */
+export function createRecruitingHostPlugin(
+  options: CreateRecruitingHostPluginOptions = {}
+): RecruitingHostPlugin {
+  const configStore = new ConfigStore({
+    hrWorkspace: options.hrWorkspace,
+    defaultRecruitingSkillsPath: options.recruitingSkillsPath,
+    defaultLiepinSessionPath: options.liepinSessionPath
+  })
+
+  const defaults = configStore.createDefaultConfig()
+  const secretStore =
+    options.secretStore ??
+    new SecretStore(
+      options.secretStoreOptions ?? {
+        mode: 'file0600',
+        filePath: path.join(configStore.getWorkbenchDir(), 'secrets.json')
+      }
+    )
+
+  const cliRunner = new NodeCliRunner({
+    nodeBinaryPath: options.nodeBinaryPath ?? (defaults.nodeBinaryPath || 'node'),
+    recruitingSkillsPath: options.recruitingSkillsPath ?? defaults.recruitingSkillsPath,
+    hrWorkspace: configStore.getHrWorkspace(),
+    sessionFilePath: options.liepinSessionPath ?? defaults.liepinSessionPath,
+    platformSessionPaths: options.platformSessionPaths,
+    minReadIntervalMs: options.minReadIntervalMs ?? 0,
+    executor: options.cliExecutor
+  })
+
+  const coordinator = new ChannelSessionCoordinator({
+    liepinSessionPath: options.liepinSessionPath ?? defaults.liepinSessionPath,
+    platformSessionPaths: options.platformSessionPaths,
+    hrWorkspace: configStore.getHrWorkspace(),
+    recruitingSkillsPath: options.recruitingSkillsPath ?? defaults.recruitingSkillsPath,
+    forbiddenRoots: options.forbiddenRoots,
+    fetchImpl: options.fetchImpl,
+    skip51jobTokenExchange: options.skip51jobTokenExchange,
+    onPlatformSessionPathUpdated: (platform, sessionPath) => {
+      cliRunner.setPlatformSessionPath(platform, sessionPath)
+    },
+    protocolClients: {
+      liepin: createPlatformProtocolClient(cliRunner, 'liepin'),
+      boss: createPlatformProtocolClient(cliRunner, 'boss'),
+      zhilian: createPlatformProtocolClient(cliRunner, 'zhilian'),
+      '51job': createPlatformProtocolClient(cliRunner, '51job')
+    }
+  })
+
+  const zhiyuClient = new ZhiyuClient({
+    origin: options.zhiyuOrigin ?? defaults.zhiyuOrigin,
+    secretStore,
+    configStore,
+    fetchImpl: options.fetchImpl
+  })
+
+  const talentPoolStore = new TalentPoolStore({ configStore })
+  const captureBatchStore = new CaptureBatchStore({ configStore, talentPoolStore })
+  const jobPromptStore = new JobPromptStore({ configStore })
+  const jobPromptGenerator = new JobPromptGenerator({
+    talentPoolStore,
+    getLlm: options.getLlm,
+    getSettings: options.getSettings,
+    getAgents: options.getAgents,
+    customGenerator: options.jobPromptCustomGenerator,
+    timeoutMs: options.jobPromptGenerateTimeoutMs
+  })
+
+  const toolRegistry = createRecruitingToolRegistry({
+    cliRunner,
+    coordinator,
+    configStore,
+    talentPoolStore,
+    captureBatchStore,
+    jobPromptStore
+  })
+
+  const httpRouter = createRecruitingHttpRouter({
+    configStore,
+    talentPoolStore,
+    captureBatchStore,
+    jobPromptStore,
+    jobPromptGenerator,
+    coordinator,
+    zhiyuClient,
+    cliRunner,
+    diagnosticsExecutor: options.cliExecutor
+  })
+
+  const nodeHttpHandler = createNodeHttpHandler(httpRouter)
+
+  return {
+    name: '@ciqtek/dsh-plugin-recruiting',
+    configStore,
+    talentPoolStore,
+    captureBatchStore,
+    jobPromptStore,
+    jobPromptGenerator,
+    secretStore,
+    cliRunner,
+    coordinator,
+    zhiyuClient,
+    toolRegistry,
+    httpRouter,
+    nodeHttpHandler,
+    evaluatePreExecute: (toolName, args) => evaluatePreExecuteGuard(toolName, args, coordinator),
+    runDiagnostics: () =>
+      runRecruitingDiagnostics({
+        configStore,
+        zhiyuClient,
+        channelCoordinator: coordinator,
+        cliRunner,
+        executor: options.cliExecutor
+      }),
+    dispose: () => {
+      cliRunner.abortActive()
+      configStore.closeWatchers()
+    }
+  }
+}

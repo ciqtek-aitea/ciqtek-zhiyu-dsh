@@ -1,0 +1,321 @@
+import { randomUUID } from 'node:crypto';
+import { createServer } from 'node:http';
+import { WebSocketServer } from 'ws';
+import { clientIp, parseAgentAuth, sanitizeRequestHeaders, sanitizeResponseHeaders } from './protocol.mjs';
+import { HOST_ID_RE, HostStore } from './store.mjs';
+
+const DEFAULT_MAX_BODY = 25 * 1024 * 1024;
+const DEFAULT_RATE_LIMIT = 300;
+const DEFAULT_MAX_STREAMS = 32;
+const DEFAULT_HEARTBEAT_MS = 20_000;
+
+function createRateLimiter(limitPerMinute, now = () => Date.now()) {
+  const buckets = new Map();
+  return (key) => {
+    const t = now();
+    if (buckets.size > 20_000) {
+      for (const [k, list] of buckets) {
+        if (!list.length || t - list[list.length - 1] >= 60_000) buckets.delete(k);
+      }
+    }
+    const list = (buckets.get(key) ?? []).filter((x) => t - x < 60_000);
+    if (list.length >= limitPerMinute) {
+      buckets.set(key, list);
+      return false;
+    }
+    list.push(t);
+    buckets.set(key, list);
+    return true;
+  };
+}
+
+function sendJson(res, status, body) {
+  if (res.headersSent) return;
+  res.writeHead(status, {
+    'content-type': 'application/json; charset=utf-8',
+    'cache-control': 'no-store',
+  });
+  res.end(JSON.stringify(body));
+}
+
+export function createGateway({
+  dbPath = ':memory:',
+  store: externalStore = null,
+  maxBodyBytes = DEFAULT_MAX_BODY,
+  rateLimitPerMin = DEFAULT_RATE_LIMIT,
+  maxStreamsPerHost = DEFAULT_MAX_STREAMS,
+  heartbeatMs = DEFAULT_HEARTBEAT_MS,
+  logger = console,
+} = {}) {
+  const store = externalStore ?? new HostStore(dbPath);
+  const ownsStore = !externalStore;
+  const allowRate = createRateLimiter(rateLimitPerMin);
+
+  /** @type {Map<string, { ws: import('ws').WebSocket, alive: boolean, inflight: Map<string, { res: import('node:http').ServerResponse, started: boolean }> }>} */
+  const sessions = new Map();
+
+  function sendFrame(ws, obj) {
+    if (ws.readyState === ws.OPEN) {
+      ws.send(JSON.stringify(obj));
+    }
+  }
+
+  function failAllInflight(session, status = 502, reason = 'host_disconnected') {
+    for (const [reqId, entry] of session.inflight) {
+      session.inflight.delete(reqId);
+      if (!entry.res.writableEnded) {
+        if (!entry.started && !entry.res.headersSent) {
+          sendJson(entry.res, status, { ok: false, reason });
+        } else {
+          entry.res.end();
+        }
+      }
+    }
+  }
+
+  function disconnectHost(hostId, code = 4003, reason = 'revoked') {
+    const s = sessions.get(hostId);
+    if (!s) return false;
+    sessions.delete(hostId);
+    failAllInflight(s, 503, 'host_offline');
+    try {
+      s.ws.close(code, reason);
+    } catch {}
+    return true;
+  }
+
+  const wss = new WebSocketServer({ noServer: true, maxPayload: 32 * 1024 * 1024 });
+
+  wss.on('connection', (ws, _req, hostInfo) => {
+    const { hostId } = hostInfo;
+    const prev = sessions.get(hostId);
+    if (prev) {
+      sessions.delete(hostId);
+      failAllInflight(prev, 503, 'host_reconnecting');
+      try {
+        prev.ws.close(4001, 'replaced');
+      } catch {}
+    }
+
+    const session = { ws, alive: true, inflight: new Map() };
+    sessions.set(hostId, session);
+    store.touch(hostId);
+    logger?.info?.(`[gateway] host connected: ${hostId} (online=${sessions.size})`);
+
+    ws.on('pong', () => {
+      session.alive = true;
+      store.touch(hostId);
+    });
+
+    ws.on('message', (raw) => {
+      let msg;
+      try {
+        msg = JSON.parse(raw.toString('utf8'));
+      } catch {
+        return;
+      }
+      if (!msg || typeof msg.id !== 'string') return;
+      const entry = session.inflight.get(msg.id);
+      if (!entry) return;
+      const { res } = entry;
+
+      if (msg.t === 'res_start') {
+        if (entry.started || res.headersSent) return;
+        entry.started = true;
+        const status = Number.isInteger(msg.status) && msg.status >= 100 && msg.status <= 599 ? msg.status : 502;
+        res.writeHead(status, sanitizeResponseHeaders(msg.headers));
+      } else if (msg.t === 'res_chunk') {
+        if (!res.writableEnded && typeof msg.b64 === 'string') {
+          res.write(Buffer.from(msg.b64, 'base64'));
+        }
+      } else if (msg.t === 'res_end') {
+        session.inflight.delete(msg.id);
+        if (!res.writableEnded) res.end();
+      } else if (msg.t === 'res_error') {
+        session.inflight.delete(msg.id);
+        if (!entry.started && !res.headersSent) {
+          sendJson(res, Number(msg.status) || 502, { ok: false, reason: String(msg.reason || 'upstream_error') });
+        } else if (!res.writableEnded) {
+          res.end();
+        }
+      }
+    });
+
+    ws.on('close', () => {
+      if (sessions.get(hostId) === session) {
+        sessions.delete(hostId);
+        failAllInflight(session);
+        logger?.info?.(`[gateway] host disconnected: ${hostId} (online=${sessions.size})`);
+      }
+    });
+
+    ws.on('error', () => {
+      if (sessions.get(hostId) === session) {
+        sessions.delete(hostId);
+        failAllInflight(session);
+      }
+    });
+  });
+
+  const heartbeatTimer = heartbeatMs > 0
+    ? setInterval(() => {
+        for (const [hostId, session] of sessions) {
+          if (!session.alive) {
+            sessions.delete(hostId);
+            failAllInflight(session, 503, 'host_timeout');
+            try {
+              session.ws.terminate();
+            } catch {}
+            continue;
+          }
+          session.alive = false;
+          try {
+            session.ws.ping();
+          } catch {}
+        }
+      }, heartbeatMs)
+    : null;
+  heartbeatTimer?.unref?.();
+
+  const server = createServer((req, res) => {
+    const url = new URL(req.url ?? '/', 'http://gateway.local');
+    const pathname = url.pathname;
+
+    if (pathname === '/healthz' && req.method === 'GET') {
+      return sendJson(res, 200, { ok: true, onlineHosts: sessions.size });
+    }
+
+    // Route: /h/<hostId>/__dsh_bots/...
+    const match = /^\/h\/([^/]+)(\/__dsh_bots(?:\/.*)?)$/.exec(pathname);
+    if (!match) {
+      return sendJson(res, 404, { ok: false, reason: 'not_found' });
+    }
+
+    if (req.headers.origin !== undefined || req.headers['sec-fetch-site'] !== undefined) {
+      return sendJson(res, 403, { ok: false, reason: 'forbidden' });
+    }
+
+    const ip = clientIp(req);
+    if (!allowRate(`ip:${ip}`)) {
+      return sendJson(res, 429, { ok: false, reason: 'rate_limited' });
+    }
+
+    const hostId = match[1].toLowerCase();
+    const upstreamPath = `${match[2]}${url.search}`;
+    if (!HOST_ID_RE.test(hostId)) {
+      return sendJson(res, 400, { ok: false, reason: 'invalid_host_id' });
+    }
+
+    // Re-check revocation on every request so a revoked host stops immediately even before socket close.
+    const hostRecord = store.get(hostId);
+    if (!hostRecord || hostRecord.disabled) {
+      disconnectHost(hostId);
+      return sendJson(res, 403, { ok: false, reason: 'host_revoked' });
+    }
+
+    const session = sessions.get(hostId);
+    if (!session || session.ws.readyState !== session.ws.OPEN) {
+      return sendJson(res, 503, { ok: false, reason: 'host_offline' });
+    }
+
+    if (session.inflight.size >= maxStreamsPerHost) {
+      return sendJson(res, 429, { ok: false, reason: 'too_many_streams' });
+    }
+
+    const contentLength = Number(req.headers['content-length'] ?? 0);
+    if (Number.isFinite(contentLength) && contentLength > maxBodyBytes) {
+      return sendJson(res, 413, { ok: false, reason: 'payload_too_large' });
+    }
+
+    const reqId = randomUUID();
+    session.inflight.set(reqId, { res, started: false });
+
+    const headers = sanitizeRequestHeaders(req.headers);
+    headers['x-forwarded-for'] = ip;
+    headers['x-forwarded-proto'] = String(req.headers['x-forwarded-proto'] || 'https');
+
+    sendFrame(session.ws, {
+      t: 'req_start',
+      id: reqId,
+      method: req.method || 'GET',
+      path: upstreamPath,
+      headers,
+    });
+
+    let received = 0;
+    let aborted = false;
+
+    req.on('data', (chunk) => {
+      if (aborted) return;
+      received += chunk.length;
+      if (received > maxBodyBytes) {
+        aborted = true;
+        session.inflight.delete(reqId);
+        sendFrame(session.ws, { t: 'req_abort', id: reqId });
+        sendJson(res, 413, { ok: false, reason: 'payload_too_large' });
+        req.destroy();
+        return;
+      }
+      sendFrame(session.ws, { t: 'req_chunk', id: reqId, b64: chunk.toString('base64') });
+    });
+
+    req.on('end', () => {
+      if (aborted) return;
+      sendFrame(session.ws, { t: 'req_end', id: reqId });
+    });
+
+    const onAbort = () => {
+      if (!session.inflight.has(reqId)) return;
+      aborted = true;
+      session.inflight.delete(reqId);
+      sendFrame(session.ws, { t: 'req_abort', id: reqId });
+    };
+    res.on('close', () => {
+      if (!res.writableEnded) onAbort();
+    });
+    req.on('error', onAbort);
+  });
+
+  server.on('upgrade', (req, socket, head) => {
+    const url = new URL(req.url ?? '/', 'http://gateway.local');
+    if (url.pathname !== '/agent/connect') {
+      socket.write('HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n');
+      socket.destroy();
+      return;
+    }
+    const creds = parseAgentAuth(req.headers.authorization);
+    const verified = creds ? store.verify(creds.hostId, creds.secret) : null;
+    if (!verified) {
+      socket.write('HTTP/1.1 401 Unauthorized\r\nConnection: close\r\n\r\n');
+      socket.destroy();
+      return;
+    }
+    wss.handleUpgrade(req, socket, head, (ws) => {
+      wss.emit('connection', ws, req, verified);
+    });
+  });
+
+  return {
+    server,
+    store,
+    sessions,
+    disconnectHost,
+    async listen(port = 18788, host = '127.0.0.1') {
+      await new Promise((resolve, reject) => {
+        server.once('error', reject);
+        server.listen(port, host, () => {
+          server.off('error', reject);
+          resolve();
+        });
+      });
+      return server.address();
+    },
+    async close() {
+      if (heartbeatTimer) clearInterval(heartbeatTimer);
+      for (const hostId of [...sessions.keys()]) disconnectHost(hostId, 1001, 'shutdown');
+      await new Promise((resolve) => wss.close(() => resolve()));
+      await new Promise((resolve) => server.close(() => resolve()));
+      if (ownsStore) store.close();
+    },
+  };
+}

@@ -1,0 +1,3060 @@
+import { createHash, randomUUID } from 'node:crypto'
+import fs from 'node:fs/promises'
+import path from 'node:path'
+import { DatabaseSync } from 'node:sqlite'
+import type {
+  ArchivedOriginalResume,
+  CandidateAttachment,
+  CandidateDecision,
+  CandidateResumeBlock,
+  OriginalResumeBaseInfo,
+  OriginalResumeEduItem,
+  OriginalResumeJobWant,
+  OriginalResumeProjectItem,
+  OriginalResumeSection,
+  OriginalResumeStructured,
+  OriginalResumeWorkItem,
+  PlatformId,
+  ReviewCandidate,
+  ReviewRoundFile,
+  TalentPoolArchivedAttachment,
+  TalentPoolCandidateDetail,
+  TalentPoolCandidateProfile,
+  TalentPoolEvaluationRecord,
+  TalentPoolIndexEntry,
+  TalentPoolJobCount,
+  TalentPoolListResponse,
+  TalentPoolStats,
+  TalentPoolSyncResult
+} from '../../shared/types.js'
+import type { ConfigStore } from './config-store.js'
+import {
+  extractZhilianRuntimeCityMap,
+  isNumericZhilianCityCode,
+  resolveZhilianCityCode,
+  resolveZhilianPurposeCities
+} from './zhilian-city-codes.js'
+
+export interface TalentPoolStoreOptions {
+  configStore: ConfigStore
+  ledgerFilePath?: string
+}
+
+export interface ArchiveOriginalResumeMeta {
+  uid?: string | null
+  platform?: PlatformId
+  candidateRef?: string | null
+  requestId?: string | null
+  jobId?: string | null
+  archivedAt?: string | null
+}
+
+export interface TalentPoolFilter {
+  q?: string
+  decision?: 'all' | CandidateDecision
+  platform?: 'all' | PlatformId
+  jobTitle?: string
+  onlyWithOriginalResume?: boolean
+  onlyWithAttachment?: boolean
+}
+
+export interface ResolvedArchivedAttachment {
+  filePath: string
+  filename: string
+  mimeType: string
+  sha256: string
+  sizeBytes: number
+}
+
+export interface VerifiedFullResumeCheckResult {
+  hasFullResume: boolean
+  charCount: number
+  source: 'talent_pool' | 'liepin_ledger' | 'platform_ledger' | 'none'
+}
+
+export interface ArchiveVerifiedOriginalAttachmentInput {
+  platform: PlatformId
+  uid: string
+  localPath: string
+  name?: string | null
+  jobKey?: string | null
+  jobTitle?: string | null
+  filename?: string | null
+  capturedAt?: string | null
+  roundId?: string | null
+}
+
+export interface ArchiveVerifiedOriginalAttachmentResult {
+  uid: string
+  platform: PlatformId
+  attachment: TalentPoolArchivedAttachment
+}
+
+const KNOWN_PLATFORMS = new Set<PlatformId>(['liepin', 'boss', 'zhilian', '51job'])
+
+export function toPoolEntryKey(platform: PlatformId, uid: string): string {
+  const cleanUid = uid.trim()
+  const prefix = `${platform}:`
+  if (cleanUid.startsWith(prefix)) return cleanUid
+  return `${prefix}${cleanUid}`
+}
+
+function splitPlatformPrefixedKey(raw: string): { platform: PlatformId | null; uid: string } {
+  const trimmed = raw.trim()
+  for (const p of KNOWN_PLATFORMS) {
+    if (trimmed.startsWith(`${p}:`)) {
+      return { platform: p, uid: trimmed.slice(p.length + 1) }
+    }
+  }
+  return { platform: null, uid: trimmed }
+}
+
+interface TalentPoolIndexFile {
+  schemaVersion: 1
+  syncedAt: string | null
+  updatedAt: string
+  entries: Record<string, TalentPoolIndexEntry>
+}
+
+function asRecord(value: unknown): Record<string, unknown> | null {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return null
+  return value as Record<string, unknown>
+}
+
+function asNonEmptyString(value: unknown): string | null {
+  if (typeof value === 'string') {
+    const trimmed = value.trim()
+    return trimmed.length > 0 ? trimmed : null
+  }
+  if (typeof value === 'number' && Number.isFinite(value)) {
+    return String(value)
+  }
+  return null
+}
+
+function asStringArray(value: unknown): string[] {
+  if (!Array.isArray(value)) {
+    const single = asNonEmptyString(value)
+    return single ? [single] : []
+  }
+  const out: string[] = []
+  for (const item of value) {
+    if (typeof item === 'string') {
+      const trimmed = item.trim()
+      if (trimmed) out.push(trimmed)
+    } else if (item && typeof item === 'object' && !Array.isArray(item)) {
+      const obj = item as Record<string, unknown>
+      const text =
+        asNonEmptyString(obj.nameShow) ??
+        asNonEmptyString(obj.name) ??
+        asNonEmptyString(obj.tagName) ??
+        asNonEmptyString(obj.title) ??
+        asNonEmptyString(obj.label) ??
+        asNonEmptyString(obj.desc) ??
+        asNonEmptyString(obj.descr) ??
+        asNonEmptyString(obj.content) ??
+        asNonEmptyString(obj.text)
+      if (text) out.push(text)
+    }
+  }
+  return out
+}
+
+function formatEpochOrDatePoint(raw: unknown, isEnd: boolean): string | null {
+  if (raw === null || raw === undefined) return null
+  if (raw === 0 || raw === '0') {
+    return isEnd ? '至今' : null
+  }
+  const str = asNonEmptyString(raw)
+  if (!str) return null
+  if (str === '0' || str === '-1') {
+    return isEnd ? '至今' : null
+  }
+  if (/^\d{12,14}$/.test(str)) {
+    const ms = Number(str)
+    if (Number.isFinite(ms) && ms > 0) {
+      // Shift by +08:00 (China Standard Time) so month boundaries match Zhilian/Chinese resume dates deterministically
+      const cst = new Date(ms + 8 * 3600 * 1000)
+      const yyyy = cst.getUTCFullYear()
+      const mm = String(cst.getUTCMonth() + 1).padStart(2, '0')
+      return `${yyyy}.${mm}`
+    }
+  }
+  if (/^\d{9,10}$/.test(str)) {
+    const sec = Number(str)
+    if (Number.isFinite(sec) && sec > 0) {
+      const cst = new Date(sec * 1000 + 8 * 3600 * 1000)
+      const yyyy = cst.getUTCFullYear()
+      const mm = String(cst.getUTCMonth() + 1).padStart(2, '0')
+      return `${yyyy}.${mm}`
+    }
+  }
+  return str
+}
+
+function formatPeriod(start: unknown, end: unknown, fallbackSpan?: unknown): string | null {
+  const s = formatEpochOrDatePoint(start, false)
+  const e = formatEpochOrDatePoint(end, true)
+  if (s && e) return `${s} - ${e}`
+  if (s) return s
+  if (e) return e
+  return asNonEmptyString(fallbackSpan)
+}
+
+const RESUME_TITLE_PLACEHOLDER_RE =
+  /^(?:在线简历|校园简历|标准简历|我的简历|个人简历|附件简历|英文简历|中文简历|简历|未命名简历)$/
+
+export function isResumeTitlePlaceholder(name: string | null | undefined): boolean {
+  if (!name) return true
+  const trimmed = name.trim()
+  if (!trimmed) return true
+  return RESUME_TITLE_PLACEHOLDER_RE.test(trimmed)
+}
+
+function sanitizeCandidateName(...candidates: unknown[]): string | null {
+  for (const raw of candidates) {
+    const s = asNonEmptyString(raw)
+    if (s && !isResumeTitlePlaceholder(s)) {
+      return s
+    }
+  }
+  return null
+}
+
+const ZHILIAN_DEGREE_CODE_MAP: Readonly<Record<string, string>> = {
+  '1': '博士',
+  '2': 'MBA/EMBA',
+  '3': '硕士',
+  '4': '本科',
+  '5': '大专',
+  '7': '中专',
+  '8': '中技',
+  '9': '高中',
+  '10': '初中',
+  '12': '博士后',
+  '13': '大专'
+}
+
+function normalizeChineseDegree(...candidates: unknown[]): string | null {
+  for (const raw of candidates) {
+    const s = asNonEmptyString(raw)
+    if (!s) continue
+    if (ZHILIAN_DEGREE_CODE_MAP[s]) {
+      return ZHILIAN_DEGREE_CODE_MAP[s]
+    }
+    return s
+  }
+  return null
+}
+
+function normalizeChineseGender(...candidates: unknown[]): string | null {
+  for (const raw of candidates) {
+    if (raw === 1 || raw === '1') return '男'
+    if (raw === 2 || raw === '2') return '女'
+    const s = asNonEmptyString(raw)
+    if (s) return s
+  }
+  return null
+}
+
+function normalizeWorkYears(...candidates: unknown[]): string | null {
+  for (const raw of candidates) {
+    if (typeof raw === 'number' && Number.isFinite(raw)) {
+      if (raw <= 0) return '应届/暂无工作经验'
+      return `${raw}年工作经验`
+    }
+    const s = asNonEmptyString(raw)
+    if (!s) continue
+    if (/^\d+$/.test(s)) {
+      const n = Number(s)
+      return n <= 0 ? '应届/暂无工作经验' : `${n}年工作经验`
+    }
+    return s
+  }
+  return null
+}
+
+function parseFullTimeFlag(...candidates: unknown[]): boolean | null {
+  for (const raw of candidates) {
+    if (typeof raw === 'boolean') return raw
+    if (raw === 1 || raw === '1') return true
+    if (raw === 0 || raw === '0') return false
+    const s = asNonEmptyString(raw)
+    if (!s) continue
+    if (/^(?:统招|全日制|普通全日制|统招全日制)$/.test(s)) return true
+    if (/^(?:非统招|非全日制|自考|成人高考|函授|网络教育)$/.test(s)) return false
+  }
+  return null
+}
+
+export function toSafeTalentDirName(uid: string): string {
+  const trimmed = uid.trim()
+  if (!trimmed || trimmed.includes('\0')) {
+    throw new Error('INVALID_TALENT_UID')
+  }
+  const slug = trimmed
+    .replace(/[^A-Za-z0-9._-]+/g, '_')
+    .replace(/^\.+|\.+$/g, '')
+    .slice(0, 64)
+  const hash = createHash('sha256').update(trimmed).digest('hex').slice(0, 12)
+  return `${slug || 'candidate'}-${hash}`
+}
+
+export function sanitizeAttachmentFilename(rawFilename: string): string {
+  const base = path.basename(rawFilename || '').trim()
+  const cleaned = base
+    .replace(/[/\\:\0\r\n\t]+/g, '_')
+    .replace(/\.\.+/g, '_')
+    .replace(/^\.+/, '')
+    .slice(0, 120)
+  return cleaned || 'attachment.bin'
+}
+
+export function inferMimeTypeFromFilename(filename: string): string {
+  const ext = path.extname(filename || '').toLowerCase()
+  switch (ext) {
+    case '.pdf':
+      return 'application/pdf'
+    case '.doc':
+      return 'application/msword'
+    case '.docx':
+      return 'application/vnd.openxmlformats-officedocument.wordprocessingml.document'
+    case '.png':
+      return 'image/png'
+    case '.jpg':
+    case '.jpeg':
+      return 'image/jpeg'
+    case '.webp':
+      return 'image/webp'
+    case '.txt':
+      return 'text/plain; charset=utf-8'
+    default:
+      return 'application/octet-stream'
+  }
+}
+
+function emptyArchivedAttachment(reason?: string | null): TalentPoolArchivedAttachment {
+  return {
+    kind: 'none',
+    verified: false,
+    localPath: null,
+    archivedPath: null,
+    sha256: null,
+    filename: null,
+    mimeType: null,
+    sizeBytes: null,
+    archivedAt: null,
+    ...(reason ? { reason } : {})
+  }
+}
+
+async function ensureDir0700(dirPath: string): Promise<void> {
+  await fs.mkdir(dirPath, { recursive: true, mode: 0o700 })
+  if (process.platform !== 'win32') {
+    await fs.chmod(dirPath, 0o700).catch(() => undefined)
+  }
+}
+
+async function atomicWriteJson0600(filePath: string, data: unknown): Promise<void> {
+  await ensureDir0700(path.dirname(filePath))
+  const tmpPath = `${filePath}.tmp-${randomUUID()}`
+  const body = `${JSON.stringify(data, null, 2)}\n`
+  const handle = await fs.open(tmpPath, 'wx', 0o600)
+  try {
+    await handle.writeFile(body, 'utf8')
+    await handle.sync()
+  } finally {
+    await handle.close()
+  }
+  await fs.rename(tmpPath, filePath)
+  if (process.platform !== 'win32') {
+    await fs.chmod(filePath, 0o600).catch(() => undefined)
+  }
+}
+
+async function atomicWriteBuffer0600(filePath: string, content: Buffer): Promise<void> {
+  await ensureDir0700(path.dirname(filePath))
+  const tmpPath = `${filePath}.tmp-${randomUUID()}`
+  const handle = await fs.open(tmpPath, 'wx', 0o600)
+  try {
+    await handle.writeFile(content)
+    await handle.sync()
+  } finally {
+    await handle.close()
+  }
+  await fs.rename(tmpPath, filePath)
+  if (process.platform !== 'win32') {
+    await fs.chmod(filePath, 0o600).catch(() => undefined)
+  }
+}
+
+async function readJsonFileIfExists<T>(filePath: string): Promise<T | null> {
+  try {
+    const raw = await fs.readFile(filePath, 'utf8')
+    return JSON.parse(raw) as T
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === 'ENOENT') return null
+    return null
+  }
+}
+
+function isMaskedOrGenericSurname(name: string): boolean {
+  const trimmed = name.trim()
+  if (!trimmed) return true
+  return /^[\u4e00-\u9fa5]{1,2}(?:先生|女士|小姐|\*+)$/.test(trimmed) || trimmed.includes('*')
+}
+
+function isCanonicalUserUid(uid: string | null | undefined): boolean {
+  return Boolean(uid && /^user:[a-z0-9_-]{8,}$/i.test(uid.trim()))
+}
+function isPathInsideDirectory(targetPath: string, parentDir: string): boolean {
+  const resolvedTarget = path.resolve(targetPath)
+  const resolvedParent = path.resolve(parentDir)
+  return (
+    resolvedTarget === resolvedParent || resolvedTarget.startsWith(`${resolvedParent}${path.sep}`)
+  )
+}
+
+function formatFlexibleListItems(raw: unknown): string[] {
+  if (!Array.isArray(raw)) return []
+  const out: string[] = []
+  for (const item of raw) {
+    if (typeof item === 'string') {
+      const t = item.trim()
+      if (t) out.push(t)
+      continue
+    }
+    const obj = asRecord(item)
+    if (!obj) continue
+    const pieces = [
+      asNonEmptyString(obj.title),
+      asNonEmptyString(obj.name),
+      asNonEmptyString(obj.journal),
+      asNonEmptyString(obj.publishDate),
+      asNonEmptyString(obj.period),
+      asNonEmptyString(obj.descr),
+      asNonEmptyString(obj.description),
+      asNonEmptyString(obj.content),
+      asNonEmptyString(obj.summary)
+    ].filter((x): x is string => Boolean(x))
+    if (pieces.length > 0) {
+      out.push(pieces.join(' · '))
+    } else {
+      out.push(JSON.stringify(obj))
+    }
+  }
+  return out
+}
+
+function extractBrightRiskItems(raw: unknown): string[] {
+  if (!Array.isArray(raw)) return []
+  const out: string[] = []
+  for (const item of raw) {
+    if (typeof item === 'string') {
+      const t = item.trim()
+      if (t) out.push(t)
+      continue
+    }
+    const obj = asRecord(item)
+    if (!obj) continue
+    const title = asNonEmptyString(obj.title) ?? asNonEmptyString(obj.label) ?? asNonEmptyString(obj.tag)
+    const desc =
+      asNonEmptyString(obj.desc) ??
+      asNonEmptyString(obj.descr) ??
+      asNonEmptyString(obj.content) ??
+      asNonEmptyString(obj.text) ??
+      asNonEmptyString(obj.reason)
+    if (title && desc && title !== desc) {
+      out.push(`${title}：${desc}`)
+    } else if (title || desc) {
+      out.push((title || desc)!)
+    }
+  }
+  return out
+}
+
+export function extractStructuredOriginalResume(
+  resumeDetailVo: Record<string, unknown> | null,
+  intentionVo: Record<string, unknown> | null,
+  resumeBrightRiskVo: Record<string, unknown> | null
+): OriginalResumeStructured {
+  const baseObj = asRecord(resumeDetailVo?.baseInfo)
+  const baseInfo: OriginalResumeBaseInfo = {
+    name: asNonEmptyString(baseObj?.name),
+    sex: asNonEmptyString(baseObj?.sexName),
+    age: asNonEmptyString(baseObj?.age),
+    city: asNonEmptyString(baseObj?.dqName),
+    company: asNonEmptyString(baseObj?.company),
+    title: asNonEmptyString(baseObj?.title),
+    industry: asNonEmptyString(baseObj?.industryName),
+    salary: asNonEmptyString(baseObj?.salaryShow),
+    workYears: asNonEmptyString(baseObj?.workYearsDescr),
+    workStatus: asNonEmptyString(baseObj?.workStatusName),
+    refreshDate: asNonEmptyString(resumeDetailVo?.refreshDate)
+  }
+
+  const jobWants: OriginalResumeJobWant[] = []
+  const rawJobWantInfos = Array.isArray(resumeDetailVo?.jobWantInfos)
+    ? resumeDetailVo.jobWantInfos
+    : []
+  for (const item of rawJobWantInfos) {
+    const obj = asRecord(item)
+    if (!obj) continue
+    jobWants.push({
+      titles: asStringArray(obj.jobTitleName ?? obj.jobTitleNames),
+      industries: asStringArray(obj.industryNames ?? obj.industryName),
+      cities: asStringArray(obj.dqName ?? obj.dqNames),
+      salary: asNonEmptyString(obj.salaryShow),
+      labels: asStringArray(obj.labels)
+    })
+  }
+  if (jobWants.length === 0) {
+    const singleWant = asRecord(resumeDetailVo?.jobWant)
+    if (singleWant) {
+      const titles = asStringArray(singleWant.jobTitleNames ?? singleWant.jobTitleName)
+      const industries = asStringArray(singleWant.industryNames ?? singleWant.industryName)
+      const cities = asStringArray(singleWant.dqNames ?? singleWant.dqName)
+      const salary = asNonEmptyString(singleWant.salaryShow)
+      const labels = asStringArray(singleWant.labels)
+      if (titles.length || industries.length || cities.length || salary || labels.length) {
+        jobWants.push({ titles, industries, cities, salary, labels })
+      }
+    }
+  }
+
+  const eduExperiences: OriginalResumeEduItem[] = []
+  const rawEdus = Array.isArray(resumeDetailVo?.eduExperiences) ? resumeDetailVo.eduExperiences : []
+  for (const item of rawEdus) {
+    const obj = asRecord(item)
+    if (!obj) continue
+    const school = asNonEmptyString(obj.school) ?? '未知院校'
+    const tzVal = obj.tz
+    const isFullTime =
+      typeof tzVal === 'boolean'
+        ? tzVal
+        : tzVal === 1 || tzVal === '1' || tzVal === '统招'
+          ? true
+          : tzVal === 0 || tzVal === '0'
+            ? false
+            : null
+    eduExperiences.push({
+      school,
+      major: asNonEmptyString(obj.special),
+      degree: asNonEmptyString(obj.degreeName) ?? asNonEmptyString(obj.degree),
+      period: formatPeriod(obj.startShow, obj.endShow, obj.eduTimeSpan),
+      duration: asNonEmptyString(obj.eduTimeSpan),
+      tags: asStringArray(obj.tags),
+      tips: asNonEmptyString(obj.tips),
+      isFullTime
+    })
+  }
+
+  const workExperiences: OriginalResumeWorkItem[] = []
+  const rawWorks = Array.isArray(resumeDetailVo?.workExperiences)
+    ? resumeDetailVo.workExperiences
+    : []
+  for (const item of rawWorks) {
+    const obj = asRecord(item)
+    if (!obj) continue
+    // Preserve full verbatim duty (NEVER truncate!)
+    const duty = typeof obj.duty === 'string' ? obj.duty.trim() : ''
+    workExperiences.push({
+      company: asNonEmptyString(obj.compName) ?? '未知公司',
+      title: asNonEmptyString(obj.title) ?? asNonEmptyString(obj.jobTitleName),
+      period: formatPeriod(obj.startShow, obj.endShow, obj.timespan),
+      duration: asNonEmptyString(obj.timespan),
+      industry: asNonEmptyString(obj.industryName),
+      companyScale: asNonEmptyString(obj.compScaleName),
+      companyKind: asNonEmptyString(obj.compKindName),
+      workType: asNonEmptyString(obj.workTypeName),
+      subordinate: asNonEmptyString(obj.subordinate),
+      duty,
+      tips: asNonEmptyString(obj.tips)
+    })
+  }
+
+  const projectExperiences: OriginalResumeProjectItem[] = []
+  const rawProjects = Array.isArray(resumeDetailVo?.projectExperiences)
+    ? resumeDetailVo.projectExperiences
+    : []
+  for (const item of rawProjects) {
+    const obj = asRecord(item)
+    if (!obj) continue
+    // Preserve full verbatim descr, duty, achievement (NEVER truncate!)
+    const descr = typeof obj.descr === 'string' ? obj.descr.trim() : ''
+    const duty = typeof obj.duty === 'string' && obj.duty.trim() ? obj.duty.trim() : null
+    const achievement =
+      typeof obj.achievement === 'string' && obj.achievement.trim() ? obj.achievement.trim() : null
+    projectExperiences.push({
+      name: asNonEmptyString(obj.projectName) ?? '未命名项目',
+      role: asNonEmptyString(obj.title),
+      company: asNonEmptyString(obj.compName),
+      period: formatPeriod(obj.startShow, obj.endShow, obj.timespan),
+      duration: asNonEmptyString(obj.timespan),
+      descr,
+      duty,
+      achievement,
+      tips: asNonEmptyString(obj.tips)
+    })
+  }
+
+  const languages = asStringArray(resumeDetailVo?.languages)
+  const tags = asStringArray(resumeDetailVo?.usercTags)
+  const selfDescr =
+    typeof resumeDetailVo?.selfDescr === 'string' && resumeDetailVo.selfDescr.trim()
+      ? resumeDetailVo.selfDescr.trim()
+      : null
+  const additionalInfo =
+    typeof resumeDetailVo?.additionalInfo === 'string' && resumeDetailVo.additionalInfo.trim()
+      ? resumeDetailVo.additionalInfo.trim()
+      : null
+  const credentialNames = asStringArray(resumeDetailVo?.credentialNames)
+  const researchExperiences = formatFlexibleListItems(resumeDetailVo?.researchExperiences)
+  const paperAchievements = formatFlexibleListItems(resumeDetailVo?.paperAchievements)
+
+  const brights = extractBrightRiskItems(resumeBrightRiskVo?.brights)
+  const risks = extractBrightRiskItems(resumeBrightRiskVo?.risks)
+
+  const intentionGuide = asRecord(intentionVo?.intentionGuideVo)
+  const intentionSummary =
+    asNonEmptyString(intentionGuide?.guideText) ??
+    asNonEmptyString(intentionGuide?.title) ??
+    asNonEmptyString(intentionVo?.intentionDesc) ??
+    null
+
+  return {
+    baseInfo,
+    jobWants,
+    eduExperiences,
+    workExperiences,
+    projectExperiences,
+    languages,
+    tags,
+    selfDescr,
+    additionalInfo,
+    credentialNames,
+    researchExperiences,
+    paperAchievements,
+    brights,
+    risks,
+    intentionSummary
+  }
+}
+
+export function buildFullTextFromStructured(structured: OriginalResumeStructured): string {
+  const lines: string[] = []
+  const b = structured.baseInfo
+  const baseLine = [
+    b.name,
+    b.sex,
+    b.age ? `${b.age}岁` : null,
+    b.workYears,
+    b.city,
+    b.company,
+    b.title,
+    b.salary,
+    b.workStatus
+  ]
+    .filter(Boolean)
+    .join(' | ')
+  if (baseLine) {
+    lines.push('【基本信息】', baseLine, '')
+  }
+  if (structured.jobWants.length > 0) {
+    lines.push('【求职意向】')
+    for (const w of structured.jobWants) {
+      const part = [
+        w.titles.length ? `期望职位：${w.titles.join('、')}` : null,
+        w.cities.length ? `期望城市：${w.cities.join('、')}` : null,
+        w.industries.length ? `期望行业：${w.industries.join('、')}` : null,
+        w.salary ? `期望薪资：${w.salary}` : null
+      ]
+        .filter(Boolean)
+        .join(' | ')
+      if (part) lines.push(part)
+    }
+    lines.push('')
+  }
+  if (structured.eduExperiences.length > 0) {
+    lines.push('【教育经历】')
+    for (const e of structured.eduExperiences) {
+      lines.push(
+        [e.period, e.school, e.major, e.degree, e.isFullTime ? '统招' : null]
+          .filter(Boolean)
+          .join(' | ')
+      )
+    }
+    lines.push('')
+  }
+  if (structured.workExperiences.length > 0) {
+    lines.push('【工作经历】')
+    for (const w of structured.workExperiences) {
+      lines.push([w.period, w.company, w.title, w.duration].filter(Boolean).join(' | '))
+      if (w.duty) lines.push(w.duty)
+      lines.push('')
+    }
+  }
+  if (structured.projectExperiences.length > 0) {
+    lines.push('【项目经历】')
+    for (const p of structured.projectExperiences) {
+      lines.push([p.period, p.name, p.role, p.company].filter(Boolean).join(' | '))
+      if (p.descr) lines.push(`项目描述：${p.descr}`)
+      if (p.duty) lines.push(`个人职责：${p.duty}`)
+      if (p.achievement) lines.push(`项目业绩：${p.achievement}`)
+      lines.push('')
+    }
+  }
+  if (structured.selfDescr) {
+    lines.push('【自我评价】', structured.selfDescr, '')
+  }
+  if (structured.tags.length > 0) {
+    lines.push('【技能标签】', structured.tags.join('、'), '')
+  }
+  if (structured.languages.length > 0) {
+    lines.push('【语言能力】', structured.languages.join('、'), '')
+  }
+  if (structured.additionalInfo) {
+    lines.push('【附加信息】', structured.additionalInfo, '')
+  }
+  return lines.join('\n').trim()
+}
+
+function buildResumeBlocksFromStructured(
+  structured: OriginalResumeStructured
+): CandidateResumeBlock[] {
+  const blocks: CandidateResumeBlock[] = []
+  for (const w of structured.workExperiences) {
+    blocks.push({
+      period: w.period || w.duration || '',
+      org: [w.company, w.title].filter(Boolean).join(' · '),
+      detail: w.duty || [w.industry, w.companyScale].filter(Boolean).join(' · ')
+    })
+  }
+  return blocks
+}
+
+function summarizeEducationFromStructured(structured: OriginalResumeStructured): string | null {
+  const top = structured.eduExperiences[0]
+  if (!top) return null
+  return [top.school, top.major, top.degree].filter(Boolean).join(' · ')
+}
+
+function asFirstNonEmptyStringArray(...candidates: unknown[]): string[] {
+  for (const candidate of candidates) {
+    const arr = asStringArray(candidate)
+    if (arr.length > 0) return arr
+  }
+  return []
+}
+
+function resolveFirstZhilianCity(
+  candidates: readonly unknown[],
+  runtimeCityMap: ReadonlyMap<string, string> | null
+): string | null {
+  for (const raw of candidates) {
+    const resolved = resolveZhilianCityCode(raw, runtimeCityMap)
+    if (resolved) return resolved
+  }
+  return null
+}
+
+function extractZhilianCareerStateLabel(payload: Record<string, unknown> | null): string | null {
+  if (!payload) return null
+  const responseObj = asRecord(payload.response)
+  const responseData = asRecord(responseObj?.data)
+  const detailObj =
+    asRecord(payload.detail) ??
+    asRecord(payload.resume) ??
+    asRecord(responseData?.detail) ??
+    asRecord(responseData?.resume) ??
+    responseData ??
+    payload
+  const userObj =
+    asRecord(responseData?.user) ??
+    asRecord(payload.user) ??
+    asRecord(detailObj?.user) ??
+    null
+  const baseSource =
+    asRecord(detailObj?.baseInfo) ??
+    asRecord(detailObj?.userInfo) ??
+    asRecord(detailObj?.candidate) ??
+    asRecord(responseData?.candidate) ??
+    asRecord(payload.candidate) ??
+    detailObj
+  return (
+    asNonEmptyString(userObj?.careerStateLabel) ??
+    asNonEmptyString(baseSource?.careerStateLabel) ??
+    asNonEmptyString(detailObj?.careerStateLabel) ??
+    null
+  )
+}
+
+function buildSectionsFromStructured(
+  structured: OriginalResumeStructured
+): OriginalResumeSection[] {
+  const sections: OriginalResumeSection[] = []
+  const b = structured.baseInfo
+  const baseLine = [
+    b.name,
+    b.sex,
+    b.age ? `${b.age}岁` : null,
+    b.workYears,
+    b.city,
+    b.company,
+    b.title,
+    b.salary,
+    b.workStatus
+  ]
+    .filter(Boolean)
+    .join(' | ')
+  if (baseLine) {
+    sections.push({ id: 'base', title: '基本信息', text: baseLine })
+  }
+  if (structured.jobWants.length > 0) {
+    const intentLines = structured.jobWants
+      .map((w) =>
+        [
+          w.titles.length ? `期望职位：${w.titles.join('、')}` : null,
+          w.cities.length ? `期望城市：${w.cities.join('、')}` : null,
+          w.industries.length ? `期望行业：${w.industries.join('、')}` : null,
+          w.salary ? `期望薪资：${w.salary}` : null
+        ]
+          .filter(Boolean)
+          .join(' | ')
+      )
+      .filter(Boolean)
+    if (intentLines.length > 0) {
+      sections.push({
+        id: 'jobWants',
+        title: '求职意向',
+        text: intentLines.join('\n'),
+        itemCount: intentLines.length
+      })
+    }
+  }
+  if (structured.eduExperiences.length > 0) {
+    const eduLines = structured.eduExperiences
+      .map((e) =>
+        [e.period, e.school, e.major, e.degree, e.isFullTime ? '统招' : null]
+          .filter(Boolean)
+          .join(' | ')
+      )
+      .filter(Boolean)
+    if (eduLines.length > 0) {
+      sections.push({
+        id: 'edu',
+        title: '教育经历',
+        text: eduLines.join('\n'),
+        itemCount: eduLines.length
+      })
+    }
+  }
+  if (structured.workExperiences.length > 0) {
+    const workChunks = structured.workExperiences
+      .map((w) => {
+        const header = [w.period, w.company, w.title, w.duration].filter(Boolean).join(' | ')
+        return [header, w.duty].filter(Boolean).join('\n')
+      })
+      .filter(Boolean)
+    if (workChunks.length > 0) {
+      sections.push({
+        id: 'work',
+        title: '工作经历',
+        text: workChunks.join('\n\n'),
+        itemCount: workChunks.length
+      })
+    }
+  }
+  if (structured.projectExperiences.length > 0) {
+    const projChunks = structured.projectExperiences
+      .map((p) => {
+        const header = [p.period, p.name, p.role, p.company].filter(Boolean).join(' | ')
+        return [
+          header,
+          p.descr ? `项目描述：${p.descr}` : null,
+          p.duty ? `个人职责：${p.duty}` : null,
+          p.achievement ? `项目业绩：${p.achievement}` : null
+        ]
+          .filter(Boolean)
+          .join('\n')
+      })
+      .filter(Boolean)
+    if (projChunks.length > 0) {
+      sections.push({
+        id: 'project',
+        title: '项目经历',
+        text: projChunks.join('\n\n'),
+        itemCount: projChunks.length
+      })
+    }
+  }
+  if (structured.selfDescr) {
+    sections.push({ id: 'selfDescr', title: '自我评价', text: structured.selfDescr })
+  }
+  if (structured.tags.length > 0) {
+    sections.push({ id: 'tags', title: '技能标签', text: structured.tags.join('、') })
+  }
+  if (structured.languages.length > 0) {
+    sections.push({ id: 'languages', title: '语言能力', text: structured.languages.join('、') })
+  }
+  if (structured.additionalInfo) {
+    sections.push({ id: 'additionalInfo', title: '附加信息', text: structured.additionalInfo })
+  }
+  return sections
+}
+
+function extractSectionsFromCompleteness(
+  completeness: Record<string, unknown> | null
+): OriginalResumeSection[] {
+  if (!completeness || !Array.isArray(completeness.sections)) return []
+  const sections: OriginalResumeSection[] = []
+  for (const item of completeness.sections) {
+    const obj = asRecord(item)
+    if (!obj) continue
+    const id = asNonEmptyString(obj.id) ?? `sec-${sections.length + 1}`
+    const title = asNonEmptyString(obj.title) ?? id
+    const text = typeof obj.text === 'string' ? obj.text : ''
+    if (!text.trim()) continue
+    sections.push({
+      id,
+      title,
+      text,
+      ...(typeof obj.itemCount === 'number' ? { itemCount: obj.itemCount } : {}),
+      ...(typeof obj.sha256 === 'string' && obj.sha256 ? { sha256: obj.sha256 } : {})
+    })
+  }
+  return sections
+}
+
+function buildIndexEntryFromProfile(
+  profile: TalentPoolCandidateProfile,
+  dirName: string
+): TalentPoolIndexEntry {
+  const latestEval = profile.evaluations[0]
+  return {
+    uid: profile.uid,
+    dirName,
+    platform: profile.platform,
+    candidateRef: profile.candidateRef,
+    candidateId: profile.candidateId,
+    resumeId: profile.resumeId,
+    name: profile.name,
+    city: profile.city,
+    education: profile.education,
+    experienceYears: profile.experienceYears,
+    currentTitle: profile.currentTitle,
+    company: profile.company,
+    salary: profile.salary,
+    latestDecision: profile.latestDecision,
+    latestScore: profile.latestScore,
+    latestJobKey: latestEval?.jobKey ?? null,
+    latestJobTitle: profile.latestJobTitle,
+    latestRoundId: profile.latestRoundId,
+    latestSummary: profile.latestSummary,
+    latestEvidence: latestEval ? latestEval.evidence.map((e) => ({ ...e })) : [],
+    latestGaps: latestEval ? [...latestEval.gaps] : [],
+    latestDraftReason: latestEval?.draftReason ?? profile.latestDraftReason ?? null,
+    latestPushState: latestEval
+      ? { ...latestEval.pushState }
+      : profile.latestPushState
+        ? { ...profile.latestPushState }
+        : null,
+    evaluationCount: profile.evaluationCount,
+    hasOriginalResume: profile.hasOriginalResume,
+    originalResumeSha256: profile.originalResumeSha256,
+    originalResumeCharCount: profile.originalResumeCharCount,
+    originalResumeArchivedAt: profile.originalResumeArchivedAt,
+    attachmentVerified:
+      profile.attachment.kind === 'original_attachment' && profile.attachment.verified,
+    attachmentFilename: profile.attachment.filename,
+    attachmentSha256: profile.attachment.sha256,
+    attachmentLocalPath: profile.attachment.localPath,
+    attachmentSizeBytes: profile.attachment.sizeBytes,
+    attachmentReason: profile.attachment.reason ?? null,
+    latestPushStatus: profile.latestPushState?.status ?? null,
+    firstSeenAt: profile.firstSeenAt,
+    lastEvaluatedAt: profile.lastEvaluatedAt,
+    updatedAt: profile.updatedAt
+  }
+}
+
+function computeTalentPoolStats(entries: readonly TalentPoolIndexEntry[]): TalentPoolStats {
+  let withOriginalResumeCount = 0
+  let withAttachmentCount = 0
+  const decisionCounts = {
+    recommend: 0,
+    review: 0,
+    reject: 0,
+    unreviewed: 0
+  }
+  const jobMap = new Map<string, number>()
+
+  for (const e of entries) {
+    if (e.hasOriginalResume) withOriginalResumeCount += 1
+    if (e.attachmentVerified) withAttachmentCount += 1
+    if (e.latestDecision === 'recommend') decisionCounts.recommend += 1
+    else if (e.latestDecision === 'review') decisionCounts.review += 1
+    else if (e.latestDecision === 'reject') decisionCounts.reject += 1
+    else decisionCounts.unreviewed += 1
+
+    const jobLabel = e.latestJobTitle?.trim()
+    if (jobLabel) {
+      jobMap.set(jobLabel, (jobMap.get(jobLabel) ?? 0) + 1)
+    }
+  }
+
+  const jobCounts: TalentPoolJobCount[] = [...jobMap.entries()]
+    .map(([jobTitle, count]) => ({ jobTitle, count }))
+    .sort((a, b) => b.count - a.count || a.jobTitle.localeCompare(b.jobTitle, 'zh-CN'))
+
+  return {
+    totalCount: entries.length,
+    withOriginalResumeCount,
+    withAttachmentCount,
+    decisionCounts,
+    jobCounts
+  }
+}
+
+function extractGenericPlatformResume(
+  platform: PlatformId,
+  innerData: Record<string, unknown>,
+  completeness: Record<string, unknown> | null
+): {
+  structured: OriginalResumeStructured
+  fullText: string
+  uidHint: string | null
+  candidateRefHint: string | null
+  resumeIdHint: string | null
+  sourceLabel: string
+} | null {
+  const responseObj = asRecord(innerData.response)
+  const responseData = asRecord(responseObj?.data)
+  const detailObj =
+    asRecord(innerData.detail) ??
+    asRecord(innerData.resume) ??
+    asRecord(innerData.geekDetail) ??
+    asRecord(responseData?.detail) ??
+    asRecord(responseData?.resume) ??
+    responseData ??
+    innerData
+
+  const userObj =
+    asRecord(responseData?.user) ??
+    asRecord(innerData.user) ??
+    asRecord(detailObj?.user) ??
+    null
+  const candidateObj =
+    asRecord(detailObj?.candidate) ??
+    asRecord(responseData?.candidate) ??
+    asRecord(innerData.candidate) ??
+    null
+
+  const explicitText =
+    (typeof completeness?.text === 'string' && completeness.text.trim()) ||
+    (typeof innerData.resumeText === 'string' && innerData.resumeText.trim()) ||
+    (typeof innerData.fullText === 'string' && innerData.fullText.trim()) ||
+    (typeof innerData.text === 'string' && innerData.text.trim()) ||
+    (typeof detailObj?.resumeText === 'string' && detailObj.resumeText.trim()) ||
+    (typeof detailObj?.fullText === 'string' && detailObj.fullText.trim()) ||
+    (typeof detailObj?.text === 'string' && detailObj.text.trim()) ||
+    null
+
+  const baseSource =
+    asRecord(detailObj?.baseInfo) ??
+    asRecord(detailObj?.geekBaseInfo) ??
+    asRecord(detailObj?.userInfo) ??
+    candidateObj ??
+    detailObj
+
+  // Prefer candidate/user object name (e.g. Zhilian `response.data.user.name`) and strictly filter out
+  // resume template titles like "在线简历" / "校园简历" (`response.data.resume.name`).
+  const name = sanitizeCandidateName(
+    userObj?.name,
+    userObj?.userName,
+    candidateObj?.name,
+    candidateObj?.userName,
+    baseSource?.userName,
+    baseSource?.geekName,
+    baseSource?.candidateName,
+    baseSource?.name,
+    innerData.userName,
+    innerData.candidateName,
+    innerData.name
+  )
+
+  const runtimeCityMap = platform === 'zhilian' ? extractZhilianRuntimeCityMap(innerData) : null
+
+  const groupedJobWants = new Map<string, OriginalResumeJobWant>()
+  const rawPurposes = Array.isArray(detailObj?.purposes)
+    ? detailObj.purposes
+    : Array.isArray(responseData?.purposes)
+      ? responseData.purposes
+      : Array.isArray(innerData.purposes)
+        ? innerData.purposes
+        : []
+  for (const item of rawPurposes) {
+    const obj = asRecord(item)
+    if (!obj) continue
+    const titles = asFirstNonEmptyStringArray(
+      obj.jobTypeLabel,
+      obj.jobTitle,
+      obj.positionName,
+      obj.jobNatureLabel
+    )
+    const industries = asFirstNonEmptyStringArray(
+      obj.industryLabel,
+      obj.industryName,
+      obj.industry
+    )
+    const cities =
+      platform === 'zhilian'
+        ? resolveZhilianPurposeCities(obj, runtimeCityMap)
+        : asFirstNonEmptyStringArray(obj.cityLabel, obj.cityName, obj.workCity, obj.city)
+    const salaryLabel =
+      asNonEmptyString(obj.salaryLabel) ??
+      asNonEmptyString(obj.salaryShow) ??
+      asNonEmptyString(obj.salary)
+    const labels = asStringArray(obj.labels)
+    const jobNature = asNonEmptyString(obj.jobNatureLabel) ?? asNonEmptyString(obj.jobNature) ?? ''
+    if (titles.length || industries.length || cities.length || salaryLabel || labels.length) {
+      const groupKey = JSON.stringify([titles, industries, salaryLabel ?? '', jobNature])
+      const existing = groupedJobWants.get(groupKey)
+      if (existing) {
+        for (const c of cities) {
+          if (!existing.cities.includes(c)) existing.cities.push(c)
+        }
+        for (const l of labels) {
+          if (!existing.labels.includes(l)) existing.labels.push(l)
+        }
+      } else {
+        groupedJobWants.set(groupKey, {
+          titles: [...titles],
+          industries: [...industries],
+          cities: [...cities],
+          salary: salaryLabel,
+          labels: [...labels]
+        })
+      }
+    }
+  }
+  const jobWants: OriginalResumeJobWant[] = [...groupedJobWants.values()]
+  if (jobWants.length === 0) {
+    const preferredCity =
+      platform === 'zhilian'
+        ? resolveFirstZhilianCity(
+            [
+              detailObj?.preferredCityName,
+              detailObj?.preferredCity,
+              responseData?.preferredCity,
+              detailObj?.expectCity,
+              responseData?.expectCity
+            ],
+            runtimeCityMap
+          )
+        : asNonEmptyString(detailObj?.preferredCityName) ??
+          asNonEmptyString(detailObj?.preferredCity) ??
+          asNonEmptyString(responseData?.preferredCity)
+    if (preferredCity) {
+      jobWants.push({
+        titles: [],
+        industries: [],
+        cities: [preferredCity],
+        salary: null,
+        labels: []
+      })
+    }
+  }
+
+  const rawEdus =
+    (Array.isArray(detailObj?.eduExperiences) && detailObj.eduExperiences) ||
+    (Array.isArray(detailObj?.eduExpList) && detailObj.eduExpList) ||
+    (Array.isArray(detailObj?.educations) && detailObj.educations) ||
+    (Array.isArray(detailObj?.educationExperiences) && detailObj.educationExperiences) ||
+    []
+  const eduExperiences: OriginalResumeEduItem[] = []
+  for (const item of rawEdus) {
+    const obj = asRecord(item)
+    if (!obj) continue
+    const periodLabel =
+      asNonEmptyString(obj.educationTimeLabel) ??
+      asNonEmptyString(obj.timeLabel) ??
+      asNonEmptyString(obj.period) ??
+      formatPeriod(
+        obj.beginTime ?? obj.startDate ?? obj.startTime ?? obj.startShow,
+        obj.endTime ?? obj.endDate ?? obj.endShow,
+        obj.eduTimeSpan
+      )
+    eduExperiences.push({
+      school: asNonEmptyString(obj.schoolName) ?? asNonEmptyString(obj.school) ?? '未知院校',
+      major:
+        asNonEmptyString(obj.major) ??
+        asNonEmptyString(obj.majorName) ??
+        asNonEmptyString(obj.special),
+      degree: normalizeChineseDegree(
+        obj.educationLabel,
+        obj.degreeName,
+        obj.educationName,
+        obj.degreeLabel,
+        obj.degree,
+        obj.education
+      ),
+      period: periodLabel,
+      duration: asNonEmptyString(obj.duration) ?? asNonEmptyString(obj.eduTimeSpan),
+      tags: asStringArray(obj.tags),
+      tips: asNonEmptyString(obj.tips),
+      isFullTime: parseFullTimeFlag(
+        obj.educationFullTimeLabel,
+        obj.isFullTime,
+        obj.fullTime,
+        obj.tz
+      )
+    })
+  }
+
+  const rawWorks =
+    (Array.isArray(detailObj?.workExperiences) && detailObj.workExperiences) ||
+    (Array.isArray(detailObj?.workExpList) && detailObj.workExpList) ||
+    (Array.isArray(detailObj?.works) && detailObj.works) ||
+    []
+  const workExperiences: OriginalResumeWorkItem[] = []
+  for (const item of rawWorks) {
+    const obj = asRecord(item)
+    if (!obj) continue
+    const periodLabel =
+      asNonEmptyString(obj.workTimeLabel) ??
+      asNonEmptyString(obj.timeLabel) ??
+      asNonEmptyString(obj.period) ??
+      formatPeriod(
+        obj.beginTime ?? obj.startDate ?? obj.startTime ?? obj.startShow,
+        obj.endTime ?? obj.endDate ?? obj.endShow,
+        obj.timespan
+      )
+    workExperiences.push({
+      company:
+        asNonEmptyString(obj.orgName) ??
+        asNonEmptyString(obj.simpleOrgName) ??
+        asNonEmptyString(obj.companyName) ??
+        asNonEmptyString(obj.company) ??
+        asNonEmptyString(obj.compName) ??
+        '未知公司',
+      title:
+        asNonEmptyString(obj.jobTitle) ??
+        asNonEmptyString(obj.positionName) ??
+        asNonEmptyString(obj.title) ??
+        asNonEmptyString(obj.jobTypeLabel),
+      period: periodLabel,
+      duration: asNonEmptyString(obj.duration) ?? asNonEmptyString(obj.timespan),
+      industry:
+        asNonEmptyString(obj.industryLabel) ??
+        asNonEmptyString(obj.industryName) ??
+        asNonEmptyString(obj.industry),
+      companyScale: asNonEmptyString(obj.companyScale) ?? asNonEmptyString(obj.orgScaleLabel),
+      companyKind: asNonEmptyString(obj.companyKind) ?? asNonEmptyString(obj.orgPropertyLabel),
+      workType: asNonEmptyString(obj.workType),
+      subordinate: asNonEmptyString(obj.subordinate),
+      duty:
+        (typeof obj.description === 'string' && obj.description.trim()) ||
+        (typeof obj.duty === 'string' && obj.duty.trim()) ||
+        (typeof obj.responsibility === 'string' && obj.responsibility.trim()) ||
+        (typeof obj.workDesc === 'string' && obj.workDesc.trim()) ||
+        '',
+      tips: asNonEmptyString(obj.tips)
+    })
+  }
+
+  const rawProjects =
+    (Array.isArray(detailObj?.projectExperiences) && detailObj.projectExperiences) ||
+    (Array.isArray(detailObj?.projectExpList) && detailObj.projectExpList) ||
+    (Array.isArray(detailObj?.projects) && detailObj.projects) ||
+    []
+  const projectExperiences: OriginalResumeProjectItem[] = []
+  for (const item of rawProjects) {
+    const obj = asRecord(item)
+    if (!obj) continue
+    const periodLabel =
+      asNonEmptyString(obj.timeLabel) ??
+      asNonEmptyString(obj.projectTimeLabel) ??
+      asNonEmptyString(obj.period) ??
+      formatPeriod(
+        obj.beginTime ?? obj.startDate ?? obj.startTime ?? obj.startShow,
+        obj.endTime ?? obj.endDate ?? obj.endShow,
+        obj.timespan
+      )
+    projectExperiences.push({
+      name: asNonEmptyString(obj.name) ?? asNonEmptyString(obj.projectName) ?? '未命名项目',
+      role: asNonEmptyString(obj.role) ?? asNonEmptyString(obj.title),
+      company:
+        asNonEmptyString(obj.orgName) ??
+        asNonEmptyString(obj.companyName) ??
+        asNonEmptyString(obj.company),
+      period: periodLabel,
+      duration: asNonEmptyString(obj.duration) ?? asNonEmptyString(obj.timespan),
+      descr:
+        (typeof obj.description === 'string' && obj.description.trim()) ||
+        (typeof obj.descr === 'string' && obj.descr.trim()) ||
+        (typeof obj.projectDesc === 'string' && obj.projectDesc.trim()) ||
+        '',
+      duty: asNonEmptyString(obj.duty) ?? asNonEmptyString(obj.responsibility),
+      achievement: asNonEmptyString(obj.achievement) ?? asNonEmptyString(obj.performance),
+      tips: asNonEmptyString(obj.tips)
+    })
+  }
+
+  const latestWork = workExperiences[0]
+  const city =
+    platform === 'zhilian'
+      ? resolveFirstZhilianCity(
+          [
+            userObj?.livingCityName,
+            userObj?.cityName,
+            baseSource?.cityName,
+            baseSource?.dqName,
+            detailObj?.preferredCityName,
+            userObj?.livingCity,
+            userObj?.city,
+            userObj?.cityId,
+            userObj?.livingCityId,
+            baseSource?.city,
+            baseSource?.cityId,
+            baseSource?.livingCity,
+            detailObj?.preferredCity,
+            detailObj?.expectCity,
+            baseSource?.expectCity,
+            jobWants[0]?.cities[0],
+            userObj?.huKouCityId
+          ],
+          runtimeCityMap
+        )
+      : asNonEmptyString(userObj?.livingCityName) ??
+        asNonEmptyString(userObj?.livingCity) ??
+        asNonEmptyString(userObj?.cityName) ??
+        asNonEmptyString(userObj?.city) ??
+        asNonEmptyString(baseSource?.city) ??
+        asNonEmptyString(baseSource?.cityName) ??
+        asNonEmptyString(baseSource?.dqName) ??
+        asNonEmptyString(baseSource?.livingCity) ??
+        asNonEmptyString(detailObj?.preferredCityName) ??
+        asNonEmptyString(detailObj?.preferredCity) ??
+        jobWants[0]?.cities[0] ??
+        null
+  const company =
+    asNonEmptyString(baseSource?.company) ??
+    asNonEmptyString(baseSource?.companyName) ??
+    asNonEmptyString(baseSource?.lastCompany) ??
+    (latestWork && latestWork.company !== '未知公司' ? latestWork.company : null)
+  const title =
+    asNonEmptyString(baseSource?.title) ??
+    asNonEmptyString(baseSource?.positionName) ??
+    asNonEmptyString(baseSource?.jobTitle) ??
+    latestWork?.title ??
+    null
+  const workYears = normalizeWorkYears(
+    userObj?.workYearsLabel,
+    userObj?.workYears,
+    baseSource?.workYearsDescr,
+    baseSource?.workYears,
+    baseSource?.workYear
+  )
+  const salary =
+    asNonEmptyString(baseSource?.salary) ??
+    asNonEmptyString(baseSource?.expectSalary) ??
+    asNonEmptyString(baseSource?.salaryShow) ??
+    jobWants[0]?.salary ??
+    null
+
+  const selfDescr =
+    asNonEmptyString(detailObj?.selfEvaluation) ??
+    asNonEmptyString(detailObj?.selfDescr) ??
+    asNonEmptyString(detailObj?.advantage) ??
+    asNonEmptyString(responseData?.selfEvaluation) ??
+    asNonEmptyString(baseSource?.advantage) ??
+    null
+
+  const structured: OriginalResumeStructured = {
+    baseInfo: {
+      name,
+      sex: normalizeChineseGender(
+        userObj?.genderLabel,
+        userObj?.gender,
+        userObj?.sex,
+        baseSource?.sexName,
+        baseSource?.sex,
+        baseSource?.gender
+      ),
+      age: asNonEmptyString(userObj?.age ?? baseSource?.age),
+      city,
+      company,
+      title,
+      industry: asNonEmptyString(baseSource?.industry) ?? latestWork?.industry ?? null,
+      salary,
+      workYears,
+      workStatus:
+        asNonEmptyString(userObj?.careerStateLabel) ??
+        asNonEmptyString(userObj?.workStatusLabel) ??
+        asNonEmptyString(baseSource?.careerStateLabel) ??
+        asNonEmptyString(baseSource?.workStatusLabel) ??
+        asNonEmptyString(baseSource?.workStatus) ??
+        asNonEmptyString(baseSource?.applyStatusDesc) ??
+        asNonEmptyString(detailObj?.careerStateLabel),
+      refreshDate:
+        formatEpochOrDatePoint(detailObj?.refreshDate ?? detailObj?.updatedAt ?? detailObj?.modifyTime, false)
+    },
+    jobWants,
+    eduExperiences,
+    workExperiences,
+    projectExperiences,
+    languages: asStringArray(detailObj?.languages),
+    tags: asStringArray(detailObj?.tags ?? detailObj?.skills),
+    selfDescr,
+    additionalInfo: asNonEmptyString(detailObj?.additionalInfo),
+    credentialNames: asStringArray(detailObj?.certificates ?? detailObj?.credentialNames),
+    researchExperiences: [],
+    paperAchievements: [],
+    brights: [],
+    risks: [],
+    intentionSummary: null
+  }
+
+  const builtText = buildFullTextFromStructured(structured)
+  const fullText = explicitText || builtText
+  if (!fullText || fullText.trim().length === 0) {
+    return null
+  }
+
+  const uidHint =
+    asNonEmptyString(innerData.uid) ??
+    asNonEmptyString(innerData.rawUid) ??
+    asNonEmptyString(innerData.geekId) ??
+    asNonEmptyString(innerData.userId) ??
+    asNonEmptyString(detailObj?.uid) ??
+    asNonEmptyString(detailObj?.userId) ??
+    asNonEmptyString(detailObj?.resumeNumber) ??
+    asNonEmptyString(detailObj?.number) ??
+    asNonEmptyString(detailObj?.securityId) ??
+    asNonEmptyString(userObj?.id) ??
+    null
+  const candidateRefHint =
+    asNonEmptyString(innerData.candidateRef) ??
+    asNonEmptyString(innerData.securityId) ??
+    asNonEmptyString(innerData.resumeNumber) ??
+    asNonEmptyString(detailObj?.candidateRef) ??
+    asNonEmptyString(detailObj?.securityId) ??
+    asNonEmptyString(detailObj?.resumeNumber) ??
+    asNonEmptyString(detailObj?.number) ??
+    null
+  const resumeIdHint =
+    asNonEmptyString(innerData.resumeId) ??
+    asNonEmptyString(detailObj?.resumeId) ??
+    asNonEmptyString(detailObj?.resumeNumber) ??
+    asNonEmptyString(detailObj?.number) ??
+    null
+
+  return {
+    structured,
+    fullText,
+    uidHint,
+    candidateRefHint,
+    resumeIdHint,
+    sourceLabel: asNonEmptyString(innerData.source) ?? `${platform}-online-resume`
+  }
+}
+
+function hasDuplicateUngroupedJobWants(jobWants: readonly OriginalResumeJobWant[]): boolean {
+  if (jobWants.length < 2) return false
+  const seen = new Set<string>()
+  for (const w of jobWants) {
+    const key = JSON.stringify([w.titles, w.industries, w.salary ?? ''])
+    if (seen.has(key)) return true
+    seen.add(key)
+  }
+  return false
+}
+
+function needsZhilianResumeRehydration(archived: ArchivedOriginalResume): boolean {
+  if (archived.platform !== 'zhilian') return false
+  const detailVo = asRecord(archived.resumeDetailVo)
+  if (!detailVo) return false
+
+  if (/期望城市：[^\n|]*\d+/.test(archived.fullText || '')) {
+    return true
+  }
+
+  const baseCity = archived.structured?.baseInfo?.city
+  if (baseCity && isNumericZhilianCityCode(baseCity)) {
+    return true
+  }
+
+  const wants = archived.structured?.jobWants ?? []
+  if (wants.some((w) => w.cities.some((c) => isNumericZhilianCityCode(c)))) {
+    return true
+  }
+  if (hasDuplicateUngroupedJobWants(wants)) {
+    return true
+  }
+
+  if (!archived.structured?.baseInfo?.workStatus && extractZhilianCareerStateLabel(detailVo)) {
+    return true
+  }
+
+  return false
+}
+
+/**
+ * Safely re-derives `structured`, `sections`, `fullText`, and `charCount` from a legacy
+ * archived Zhilian `original-resume.json` carrying `resumeDetailVo` while keeping all
+ * provenance/audit metadata (`responseSha256`, `archivedAt`, `requestId`, `uid`,
+ * `candidateRef`, `candidateId`, `resumeId`, `jobId`, `source`) strictly untouched.
+ */
+export function rehydrateArchivedZhilianResumeIfNeeded(
+  archived: ArchivedOriginalResume
+): ArchivedOriginalResume {
+  if (!needsZhilianResumeRehydration(archived)) return archived
+  const detailVo = asRecord(archived.resumeDetailVo)
+  if (!detailVo) return archived
+
+  const rederived = extractGenericPlatformResume('zhilian', detailVo, null)
+  if (!rederived) return archived
+
+  const builtText = buildFullTextFromStructured(rederived.structured)
+  const fullText = builtText || rederived.fullText
+  if (!fullText.trim()) return archived
+
+  const sections = buildSectionsFromStructured(rederived.structured)
+  return {
+    ...archived,
+    structured: rederived.structured,
+    sections,
+    fullText,
+    charCount: fullText.length
+  }
+}
+
+export class TalentPoolStore {
+  private readonly configStore: ConfigStore
+  private readonly explicitLedgerFilePath?: string
+  private writeQueue: Promise<void> = Promise.resolve()
+  private hydratedOnce = false
+
+  constructor(options: TalentPoolStoreOptions) {
+    this.configStore = options.configStore
+    this.explicitLedgerFilePath = options.ledgerFilePath
+  }
+
+  getRootDir(): string {
+    return path.join(this.configStore.getWorkbenchDir(), 'talent-pool')
+  }
+
+  getIndexFilePath(): string {
+    return path.join(this.getRootDir(), 'index.json')
+  }
+
+  getCandidateDir(uid: string): string {
+    return path.join(this.getRootDir(), 'candidates', toSafeTalentDirName(uid))
+  }
+
+  getLedgerFilePath(platform: PlatformId = 'liepin'): string {
+    if (platform === 'liepin' && this.explicitLedgerFilePath) return this.explicitLedgerFilePath
+    return path.join(
+      this.configStore.getHrWorkspace(),
+      '招聘档案',
+      platform,
+      `${platform}-ledger.sqlite`
+    )
+  }
+
+  private runSerialized<T>(task: () => Promise<T>): Promise<T> {
+    const next = this.writeQueue.then(task, task)
+    this.writeQueue = next.then(
+      () => undefined,
+      () => undefined
+    )
+    return next
+  }
+
+  private async readIndex(): Promise<TalentPoolIndexFile> {
+    const existing = await readJsonFileIfExists<TalentPoolIndexFile>(this.getIndexFilePath())
+    if (existing && existing.schemaVersion === 1 && existing.entries) {
+      const normalizedEntries: Record<string, TalentPoolIndexEntry> = {}
+      for (const [rawKey, entry] of Object.entries(existing.entries)) {
+        if (!entry || typeof entry !== 'object') continue
+        const plat: PlatformId = KNOWN_PLATFORMS.has(entry.platform) ? entry.platform : 'liepin'
+        const canonicalKey = toPoolEntryKey(plat, entry.uid || rawKey)
+        normalizedEntries[canonicalKey] = {
+          ...entry,
+          platform: plat
+        }
+      }
+      return {
+        ...existing,
+        entries: normalizedEntries
+      }
+    }
+    return {
+      schemaVersion: 1,
+      syncedAt: null,
+      updatedAt: new Date().toISOString(),
+      entries: {}
+    }
+  }
+
+  private async writeIndex(index: TalentPoolIndexFile): Promise<void> {
+    index.updatedAt = new Date().toISOString()
+    await atomicWriteJson0600(this.getIndexFilePath(), index)
+  }
+
+  private async readProfileByDir(dirName: string): Promise<TalentPoolCandidateProfile | null> {
+    const profilePath = path.join(this.getRootDir(), 'candidates', dirName, 'profile.json')
+    return readJsonFileIfExists<TalentPoolCandidateProfile>(profilePath)
+  }
+
+  private async readOriginalResumeByDir(dirName: string): Promise<ArchivedOriginalResume | null> {
+    const resumePath = path.join(this.getRootDir(), 'candidates', dirName, 'original-resume.json')
+    const archived = await readJsonFileIfExists<ArchivedOriginalResume>(resumePath)
+    if (!archived) return null
+    return rehydrateArchivedZhilianResumeIfNeeded(archived)
+  }
+
+  async readOriginalResume(
+    uid: string,
+    platform?: PlatformId
+  ): Promise<ArchivedOriginalResume | null> {
+    const index = await this.readIndex()
+    const entry = this.resolveIndexEntry(index, uid, platform)
+    const dirName = entry?.dirName ?? toSafeTalentDirName(uid)
+    return this.readOriginalResumeByDir(dirName)
+  }
+
+  private findMatchingEntryKeyInIndex(
+    index: TalentPoolIndexFile,
+    hints: {
+      platform?: PlatformId
+      uid?: string | null
+      candidateRef?: string | null
+      candidateId?: string | null
+      resumeId?: string | null
+      name?: string | null
+    }
+  ): string | null {
+    const plat = hints.platform
+    if (hints.uid) {
+      if (index.entries[hints.uid] && (!plat || index.entries[hints.uid].platform === plat)) {
+        return hints.uid
+      }
+      if (plat) {
+        const scopedKey = toPoolEntryKey(plat, hints.uid)
+        if (index.entries[scopedKey]) return scopedKey
+      } else {
+        const liepinKey = toPoolEntryKey('liepin', hints.uid)
+        if (index.entries[liepinKey]) return liepinKey
+      }
+    }
+    // Never cross-link two distinct canonical `user:<encodeUsercId>` identities by name/other heuristics!
+    if (isCanonicalUserUid(hints.uid)) {
+      return null
+    }
+    const pairs = Object.entries(index.entries).filter(
+      ([, entry]) => !plat || entry.platform === plat
+    )
+    if (hints.uid) {
+      const byUid = pairs.find(([, e]) => e.uid === hints.uid)
+      if (byUid) return byUid[0]
+    }
+    if (hints.candidateRef) {
+      const byRef = pairs.find(([, e]) => e.candidateRef === hints.candidateRef)
+      if (byRef) return byRef[0]
+    }
+    if (hints.candidateId) {
+      const byCid = pairs.find(([, e]) => e.candidateId === hints.candidateId)
+      if (byCid) return byCid[0]
+    }
+    if (hints.resumeId) {
+      const byRid = pairs.find(([, e]) => e.resumeId === hints.resumeId)
+      if (byRid) return byRid[0]
+    }
+    // Name-only fallback is STRICTLY forbidden whenever an explicit uid or candidateRef is provided
+    // and the existing entry has a conflicting uid or candidateRef (prevents cross-person overwrite!).
+    if (
+      hints.name &&
+      !isMaskedOrGenericSurname(hints.name) &&
+      !isResumeTitlePlaceholder(hints.name)
+    ) {
+      const hasExplicitIdentity = Boolean(hints.uid || hints.candidateRef)
+      const matched = pairs.filter(([, e]) => {
+        if (e.name !== hints.name) return false
+        if (!hasExplicitIdentity) return true
+        const targetHasConflictingUid = Boolean(e.uid && (!hints.uid || e.uid !== hints.uid))
+        const targetHasConflictingRef = Boolean(
+          e.candidateRef && (!hints.candidateRef || e.candidateRef !== hints.candidateRef)
+        )
+        if (targetHasConflictingUid || targetHasConflictingRef) return false
+        return !e.uid
+      })
+      if (matched.length === 1) return matched[0][0]
+    }
+    return null
+  }
+
+  private async archiveAttachmentIfVerified(
+    uid: string,
+    dirName: string,
+    incoming: CandidateAttachment | undefined,
+    existing: TalentPoolArchivedAttachment | undefined
+  ): Promise<TalentPoolArchivedAttachment> {
+    const candidateAttachmentsDir = path.join(
+      this.getRootDir(),
+      'candidates',
+      dirName,
+      'attachments'
+    )
+
+    // Strict Strategy 2: ONLY archive genuine verified original attachment files. Never forge PDFs!
+    if (incoming && incoming.kind === 'original_attachment' && incoming.localPath) {
+      const rawLocal = incoming.localPath.trim()
+      if (!rawLocal || !path.isAbsolute(rawLocal) || rawLocal.includes('\0')) {
+        return existing?.verified ? existing : emptyArchivedAttachment(incoming.reason)
+      }
+      try {
+        const lstat = await fs.lstat(rawLocal)
+        if (lstat.isSymbolicLink() || !lstat.isFile()) {
+          return existing?.verified ? existing : emptyArchivedAttachment('附件路径不是有效普通文件')
+        }
+        const bytes = await fs.readFile(rawLocal)
+        if (bytes.byteLength === 0) {
+          return existing?.verified ? existing : emptyArchivedAttachment('附件原件为空文件')
+        }
+        const actualSha256 = createHash('sha256').update(bytes).digest('hex')
+        if (
+          incoming.sha256 &&
+          incoming.sha256.trim().toLowerCase() !== actualSha256.toLowerCase()
+        ) {
+          // Hash mismatch -> refuse to mark verified
+          return existing?.verified ? existing : emptyArchivedAttachment('附件 SHA-256 校验不一致')
+        }
+
+        const safeName = sanitizeAttachmentFilename(incoming.filename || path.basename(rawLocal))
+        const archivedFilename = `${actualSha256}-${safeName}`
+        const archivedPath = path.resolve(candidateAttachmentsDir, archivedFilename)
+        if (!isPathInsideDirectory(archivedPath, candidateAttachmentsDir)) {
+          throw new Error('ATTACHMENT_PATH_TRAVERSAL_FORBIDDEN')
+        }
+
+        await ensureDir0700(candidateAttachmentsDir)
+        let alreadyExists = false
+        try {
+          const stat = await fs.lstat(archivedPath)
+          alreadyExists = stat.isFile() && !stat.isSymbolicLink()
+        } catch {
+          alreadyExists = false
+        }
+        if (!alreadyExists) {
+          await atomicWriteBuffer0600(archivedPath, bytes)
+        }
+
+        const archivedAt = new Date().toISOString()
+        return {
+          kind: 'original_attachment',
+          verified: true,
+          localPath: rawLocal,
+          archivedPath,
+          sha256: actualSha256,
+          filename: safeName,
+          mimeType: inferMimeTypeFromFilename(safeName),
+          sizeBytes: bytes.byteLength,
+          archivedAt,
+          reason: null
+        }
+      } catch (err) {
+        if ((err as Error).message === 'ATTACHMENT_PATH_TRAVERSAL_FORBIDDEN') {
+          throw err
+        }
+        // If localPath does not exist on disk, preserve existing verified archive if present;
+        // otherwise keep metadata unverified or none.
+        if (existing?.verified && existing.archivedPath) {
+          return existing
+        }
+        if (incoming.verified && incoming.sha256 && incoming.filename) {
+          return {
+            kind: 'original_attachment',
+            verified: true,
+            localPath: rawLocal,
+            archivedPath: null,
+            sha256: incoming.sha256,
+            filename: sanitizeAttachmentFilename(incoming.filename),
+            mimeType: inferMimeTypeFromFilename(incoming.filename),
+            sizeBytes: null,
+            archivedAt: null,
+            reason: null
+          }
+        }
+        return emptyArchivedAttachment(incoming.reason)
+      }
+    }
+
+    if (existing && existing.kind === 'original_attachment' && existing.verified) {
+      return existing
+    }
+    return emptyArchivedAttachment(incoming?.reason)
+  }
+
+  /**
+   * Public Strategy 2 verified original attachment archival API:
+   * Verifies `localPath` is an existing regular non-empty file, computes real SHA-256 + size + MIME,
+   * archives it safely under `.workbench/talent-pool/candidates/<dir>/attachments/`, and creates or
+   * updates the `${platform}:${uid}` candidate record while preserving existing resume, evaluations,
+   * and canonical `pushState`.
+   */
+  async archiveVerifiedOriginalAttachment(
+    input: ArchiveVerifiedOriginalAttachmentInput
+  ): Promise<ArchiveVerifiedOriginalAttachmentResult> {
+    return this.runSerialized(async () => {
+      const rawLocal = input.localPath.trim()
+      if (!rawLocal || !path.isAbsolute(rawLocal) || rawLocal.includes('\0')) {
+        const err = new Error('ATTACHMENT_PATH_INVALID: 附件路径必须为有效绝对路径') as Error & {
+          code?: string
+        }
+        err.code = 'ATTACHMENT_PATH_INVALID'
+        throw err
+      }
+      const lstat = await fs.lstat(rawLocal)
+      if (lstat.isSymbolicLink() || !lstat.isFile()) {
+        const err = new Error('ATTACHMENT_FILE_INVALID: 附件路径不是有效普通文件') as Error & {
+          code?: string
+        }
+        err.code = 'ATTACHMENT_FILE_INVALID'
+        throw err
+      }
+      const bytes = await fs.readFile(rawLocal)
+      if (bytes.byteLength === 0) {
+        const err = new Error('ATTACHMENT_FILE_EMPTY: 附件原件为空文件') as Error & {
+          code?: string
+        }
+        err.code = 'ATTACHMENT_FILE_EMPTY'
+        throw err
+      }
+      const actualSha256 = createHash('sha256').update(bytes).digest('hex')
+      const safeFilename = sanitizeAttachmentFilename(
+        asNonEmptyString(input.filename) ?? path.basename(rawLocal)
+      )
+
+      const platform = input.platform
+      const rawUid = input.uid.trim()
+      if (!rawUid) {
+        const err = new Error('ATTACHMENT_UID_REQUIRED: 归档附件原件必须提供候选人 uid') as Error & {
+          code?: string
+        }
+        err.code = 'ATTACHMENT_UID_REQUIRED'
+        throw err
+      }
+
+      const index = await this.readIndex()
+      const matchedKey = this.findMatchingEntryKeyInIndex(index, {
+        platform,
+        uid: rawUid,
+        name: asNonEmptyString(input.name)
+      })
+      const matchedEntry = matchedKey ? index.entries[matchedKey] : undefined
+      const canonicalUid = matchedEntry?.uid ?? rawUid
+      const entryKey = toPoolEntryKey(platform, canonicalUid)
+      const existingEntry = index.entries[entryKey] ?? matchedEntry
+      const dirName =
+        existingEntry?.dirName ??
+        toSafeTalentDirName(platform === 'liepin' ? canonicalUid : entryKey)
+      const candidateDir = path.join(this.getRootDir(), 'candidates', dirName)
+      await ensureDir0700(candidateDir)
+
+      const existingProfile = await this.readProfileByDir(dirName)
+      const archivedAttachment = await this.archiveAttachmentIfVerified(
+        canonicalUid,
+        dirName,
+        {
+          kind: 'original_attachment',
+          verified: true,
+          localPath: rawLocal,
+          sha256: actualSha256,
+          filename: safeFilename
+        },
+        existingProfile?.attachment
+      )
+      if (!archivedAttachment.verified) {
+        const err = new Error(
+          archivedAttachment.reason || 'ATTACHMENT_ARCHIVE_FAILED: 附件原件核验归档失败'
+        ) as Error & { code?: string }
+        err.code = 'ATTACHMENT_ARCHIVE_FAILED'
+        throw err
+      }
+
+      const nowIso = new Date().toISOString()
+      const capturedAt = asNonEmptyString(input.capturedAt) ?? nowIso
+      const incomingName = asNonEmptyString(input.name)
+      const incomingJobTitle = asNonEmptyString(input.jobTitle)
+      const incomingRoundId = asNonEmptyString(input.roundId)
+
+      const profile: TalentPoolCandidateProfile = existingProfile
+        ? {
+            ...existingProfile,
+            platform,
+            name:
+              existingProfile.name &&
+              existingProfile.name !== canonicalUid &&
+              !isResumeTitlePlaceholder(existingProfile.name)
+                ? existingProfile.name
+                : incomingName ?? existingProfile.name ?? canonicalUid,
+            latestJobTitle: existingProfile.latestJobTitle ?? incomingJobTitle,
+            latestRoundId: existingProfile.latestRoundId ?? incomingRoundId,
+            attachment: archivedAttachment,
+            updatedAt: nowIso
+          }
+        : {
+            schemaVersion: 1,
+            uid: canonicalUid,
+            platform,
+            candidateRef: null,
+            candidateId: null,
+            resumeId: null,
+            encodeUsercId: canonicalUid.startsWith('user:')
+              ? canonicalUid.slice('user:'.length)
+              : null,
+            name: incomingName ?? canonicalUid,
+            city: null,
+            education: null,
+            experienceYears: null,
+            currentTitle: null,
+            company: null,
+            salary: null,
+            latestDecision: null,
+            latestScore: null,
+            latestJobTitle: incomingJobTitle,
+            latestRoundId: incomingRoundId,
+            latestSummary: null,
+            latestDraftReason: null,
+            latestPushState: null,
+            evaluationCount: 0,
+            evaluations: [],
+            hasOriginalResume: false,
+            originalResumeSha256: null,
+            originalResumeCharCount: null,
+            originalResumeArchivedAt: null,
+            attachment: archivedAttachment,
+            firstSeenAt: capturedAt,
+            lastEvaluatedAt: capturedAt,
+            updatedAt: nowIso
+          }
+
+      await atomicWriteJson0600(path.join(candidateDir, 'profile.json'), profile)
+      index.entries[entryKey] = buildIndexEntryFromProfile(profile, dirName)
+      await this.writeIndex(index)
+
+      return {
+        uid: canonicalUid,
+        platform,
+        attachment: archivedAttachment
+      }
+    })
+  }
+
+  /**
+   * Losslessly archives a `recruit_liepin_resume` payload into `original-resume.json`
+   * and updates the candidate's `profile.json` and `index.json`. Never truncates any fields.
+   */
+  async archiveOriginalResumeFromPayload(
+    payload: Record<string, unknown>,
+    meta: ArchiveOriginalResumeMeta = {}
+  ): Promise<ArchivedOriginalResume | null> {
+    return this.runSerialized(async () => {
+      const index = await this.readIndex()
+      const archived = await this.archiveOriginalResumeUnlocked(index, payload, meta)
+      if (archived) {
+        await this.writeIndex(index)
+      }
+      return archived
+    })
+  }
+
+  private async archiveOriginalResumeUnlocked(
+    index: TalentPoolIndexFile,
+    rawPayload: Record<string, unknown>,
+    meta: ArchiveOriginalResumeMeta = {}
+  ): Promise<ArchivedOriginalResume | null> {
+    const innerData = asRecord(rawPayload.data) ?? rawPayload
+    const detail = asRecord(innerData.detail)
+    const resumeDetailVo = asRecord(detail?.resumeDetailVo) ?? asRecord(innerData.resumeDetailVo)
+    const intentionVo = asRecord(detail?.intentionVo)
+    const resumeBrightRiskVo = asRecord(detail?.resumeBrightRiskVo)
+    const completeness = asRecord(innerData.completeness)
+    const platform: PlatformId = meta.platform ?? 'liepin'
+
+    const genericExtracted =
+      !resumeDetailVo && (platform !== 'liepin' || !completeness)
+        ? extractGenericPlatformResume(platform, innerData, completeness)
+        : null
+
+    if (!resumeDetailVo && !completeness && !genericExtracted) {
+      return null
+    }
+
+    const encodeUsercId = asNonEmptyString(resumeDetailVo?.encodeUsercId)
+    const candidateId = asNonEmptyString(innerData.candidateId)
+    const resumeId =
+      asNonEmptyString(innerData.resumeId) ??
+      asNonEmptyString(resumeDetailVo?.resId) ??
+      genericExtracted?.resumeIdHint ??
+      null
+    const jobId = asNonEmptyString(innerData.jobId) ?? asNonEmptyString(meta.jobId)
+    const candidateRef =
+      asNonEmptyString(meta.candidateRef) ?? genericExtracted?.candidateRefHint ?? null
+    const requestId = asNonEmptyString(meta.requestId)
+
+    const structured =
+      resumeDetailVo || !genericExtracted
+        ? extractStructuredOriginalResume(resumeDetailVo, intentionVo, resumeBrightRiskVo)
+        : genericExtracted.structured
+
+    const matchedKey = this.findMatchingEntryKeyInIndex(index, {
+      platform,
+      uid:
+        asNonEmptyString(meta.uid) ??
+        (encodeUsercId ? `user:${encodeUsercId}` : null) ??
+        genericExtracted?.uidHint ??
+        null,
+      candidateRef,
+      candidateId,
+      resumeId,
+      name: structured.baseInfo.name
+    })
+    const matchedEntry = matchedKey ? index.entries[matchedKey] : undefined
+
+    const canonicalUid =
+      asNonEmptyString(meta.uid) ??
+      (encodeUsercId ? `user:${encodeUsercId}` : null) ??
+      matchedEntry?.uid ??
+      candidateRef ??
+      genericExtracted?.uidHint ??
+      candidateId ??
+      resumeId
+
+    if (!canonicalUid) return null
+
+    const entryKey = toPoolEntryKey(platform, canonicalUid)
+    const existingEntry = index.entries[entryKey] ?? matchedEntry
+    const dirName =
+      existingEntry?.dirName ??
+      toSafeTalentDirName(platform === 'liepin' ? canonicalUid : entryKey)
+    const candidateDir = path.join(this.getRootDir(), 'candidates', dirName)
+    await ensureDir0700(candidateDir)
+
+    const rawCompletenessText =
+      typeof completeness?.text === 'string' && completeness.text.trim().length > 0
+        ? completeness.text
+        : null
+    const fullText =
+      rawCompletenessText ?? genericExtracted?.fullText ?? buildFullTextFromStructured(structured)
+    if (!fullText.trim()) return null
+
+    const completenessSections = extractSectionsFromCompleteness(completeness)
+    const sections =
+      completenessSections.length > 0
+        ? completenessSections
+        : buildSectionsFromStructured(structured)
+    const responseSha256 =
+      asNonEmptyString(completeness?.responseSha256) ??
+      createHash('sha256')
+        .update(JSON.stringify({ platform, resumeDetailVo, completeness, fullText }))
+        .digest('hex')
+    const archivedAt = asNonEmptyString(meta.archivedAt) ?? new Date().toISOString()
+
+    const archived: ArchivedOriginalResume = {
+      schemaVersion: 1,
+      uid: canonicalUid,
+      platform,
+      candidateRef,
+      candidateId,
+      resumeId,
+      jobId,
+      requestId,
+      archivedAt,
+      source:
+        asNonEmptyString(innerData.source) ??
+        genericExtracted?.sourceLabel ??
+        `${platform}-online-resume`,
+      responseSha256,
+      charCount: fullText.length,
+      fullText,
+      sections,
+      structured,
+      resumeDetailVo: resumeDetailVo
+        ? (JSON.parse(JSON.stringify(resumeDetailVo)) as Record<string, unknown>)
+        : platform !== 'liepin'
+          ? (JSON.parse(JSON.stringify(innerData)) as Record<string, unknown>)
+          : null,
+      intentionVo: intentionVo ? (JSON.parse(JSON.stringify(intentionVo)) as Record<string, unknown>) : null,
+      resumeBrightRiskVo: resumeBrightRiskVo
+        ? (JSON.parse(JSON.stringify(resumeBrightRiskVo)) as Record<string, unknown>)
+        : null,
+      completeness: completeness
+        ? (JSON.parse(JSON.stringify(completeness)) as Record<string, unknown>)
+        : null
+    }
+
+    await atomicWriteJson0600(path.join(candidateDir, 'original-resume.json'), archived)
+
+    const existingProfile = await this.readProfileByDir(dirName)
+    const nowIso = new Date().toISOString()
+    const eduSummary = summarizeEducationFromStructured(structured)
+    const profile: TalentPoolCandidateProfile = existingProfile
+      ? {
+          ...existingProfile,
+          platform,
+          candidateRef: candidateRef ?? existingProfile.candidateRef,
+          candidateId: candidateId ?? existingProfile.candidateId,
+          resumeId: resumeId ?? existingProfile.resumeId,
+          encodeUsercId: encodeUsercId ?? existingProfile.encodeUsercId,
+          name:
+            existingProfile.name &&
+            existingProfile.name !== canonicalUid &&
+            !isResumeTitlePlaceholder(existingProfile.name)
+              ? existingProfile.name
+              : structured.baseInfo.name ?? existingProfile.name ?? canonicalUid,
+          city: structured.baseInfo.city ?? existingProfile.city,
+          education: eduSummary ?? existingProfile.education,
+          experienceYears: structured.baseInfo.workYears ?? existingProfile.experienceYears,
+          currentTitle: structured.baseInfo.title ?? existingProfile.currentTitle,
+          company: structured.baseInfo.company ?? existingProfile.company,
+          salary: structured.baseInfo.salary ?? existingProfile.salary,
+          hasOriginalResume: true,
+          originalResumeSha256: responseSha256,
+          originalResumeCharCount: fullText.length,
+          originalResumeArchivedAt: archivedAt,
+          updatedAt: nowIso
+        }
+      : {
+          schemaVersion: 1,
+          uid: canonicalUid,
+          platform,
+          candidateRef,
+          candidateId,
+          resumeId,
+          encodeUsercId,
+          name: structured.baseInfo.name ?? canonicalUid,
+          city: structured.baseInfo.city,
+          education: eduSummary,
+          experienceYears: structured.baseInfo.workYears,
+          currentTitle: structured.baseInfo.title,
+          company: structured.baseInfo.company,
+          salary: structured.baseInfo.salary,
+          latestDecision: null,
+          latestScore: null,
+          latestJobTitle: null,
+          latestRoundId: null,
+          latestSummary: null,
+          latestDraftReason: null,
+          latestPushState: null,
+          evaluationCount: 0,
+          evaluations: [],
+          hasOriginalResume: true,
+          originalResumeSha256: responseSha256,
+          originalResumeCharCount: fullText.length,
+          originalResumeArchivedAt: archivedAt,
+          attachment: emptyArchivedAttachment(),
+          firstSeenAt: archivedAt,
+          lastEvaluatedAt: archivedAt,
+          updatedAt: nowIso
+        }
+
+    await atomicWriteJson0600(path.join(candidateDir, 'profile.json'), profile)
+    index.entries[entryKey] = buildIndexEntryFromProfile(profile, dirName)
+    return archived
+  }
+
+  /**
+   * Records ALL candidates from a saved review round (regardless of recommend/review/reject)
+   * into the permanent cross-round talent pool, preserving historical evaluations,
+   * archiving verified original attachments, and linking lossless original resumes.
+   */
+  async recordRoundEvaluations(round: ReviewRoundFile): Promise<ReviewCandidate[]> {
+    return this.runSerialized(async () => {
+      const index = await this.readIndex()
+      const enriched = await this.recordRoundEvaluationsUnlocked(index, round)
+      await this.writeIndex(index)
+      return enriched
+    })
+  }
+
+  private async recordRoundEvaluationsUnlocked(
+    index: TalentPoolIndexFile,
+    round: ReviewRoundFile
+  ): Promise<ReviewCandidate[]> {
+    const nowIso = new Date().toISOString()
+    const evaluatedAt = round.updatedAt || nowIso
+    const enrichedCandidates: ReviewCandidate[] = []
+
+    for (const candidate of round.candidates) {
+      const candidatePlatform: PlatformId = candidate.platform ?? round.platform
+      const matchedKey = this.findMatchingEntryKeyInIndex(index, {
+        platform: candidatePlatform,
+        uid: candidate.uid,
+        name: candidate.name
+      })
+      const existingEntry = matchedKey ? index.entries[matchedKey] : undefined
+      const uid = candidate.uid || existingEntry?.uid || ''
+      const entryKey = toPoolEntryKey(candidatePlatform, uid)
+      const dirName =
+        existingEntry?.dirName ??
+        toSafeTalentDirName(candidatePlatform === 'liepin' ? uid : entryKey)
+      const candidateDir = path.join(this.getRootDir(), 'candidates', dirName)
+      await ensureDir0700(candidateDir)
+
+      const existingProfile = await this.readProfileByDir(dirName)
+      const archivedResume = await this.readOriginalResumeByDir(dirName)
+
+      const evaluation: TalentPoolEvaluationRecord = {
+        roundId: round.roundId,
+        platform: round.platform,
+        jobKey: round.jobContext.key,
+        jobTitle: round.jobContext.title,
+        ...(round.jobContext.requirements ? { jobRequirements: round.jobContext.requirements } : {}),
+        decision: candidate.decision,
+        score: candidate.score,
+        summary: candidate.summary,
+        evidence: candidate.evidence.map((e) => ({ ...e })),
+        gaps: [...candidate.gaps],
+        draftReason: candidate.draftReason,
+        pushState: { ...candidate.pushState },
+        evaluatedAt
+      }
+
+      const prevEvaluations = existingProfile?.evaluations ?? []
+      const mergedEvaluations = [
+        ...prevEvaluations.filter((ev) => ev.roundId !== round.roundId),
+        evaluation
+      ].sort((a, b) => Date.parse(b.evaluatedAt) - Date.parse(a.evaluatedAt))
+
+      const latestEval = mergedEvaluations[0] ?? evaluation
+      const archivedAttachment = await this.archiveAttachmentIfVerified(
+        uid,
+        dirName,
+        candidate.attachment,
+        existingProfile?.attachment
+      )
+
+      const hasOriginalResume = Boolean(archivedResume || existingProfile?.hasOriginalResume)
+      const originalResumeSha256 =
+        archivedResume?.responseSha256 ?? existingProfile?.originalResumeSha256 ?? null
+      const originalResumeCharCount =
+        archivedResume?.charCount ?? existingProfile?.originalResumeCharCount ?? null
+      const originalResumeArchivedAt =
+        archivedResume?.archivedAt ?? existingProfile?.originalResumeArchivedAt ?? null
+
+      const profile: TalentPoolCandidateProfile = {
+        schemaVersion: 1,
+        uid,
+        platform: round.platform,
+        candidateRef: archivedResume?.candidateRef ?? existingProfile?.candidateRef ?? null,
+        candidateId: archivedResume?.candidateId ?? existingProfile?.candidateId ?? null,
+        resumeId: archivedResume?.resumeId ?? existingProfile?.resumeId ?? null,
+        encodeUsercId:
+          existingProfile?.encodeUsercId ??
+          (uid.startsWith('user:') ? uid.slice('user:'.length) : null),
+        name: candidate.name || existingProfile?.name || uid,
+        city: candidate.city ?? existingProfile?.city ?? archivedResume?.structured.baseInfo.city ?? null,
+        education:
+          candidate.education ??
+          existingProfile?.education ??
+          (archivedResume ? summarizeEducationFromStructured(archivedResume.structured) : null),
+        experienceYears:
+          candidate.experienceYears ??
+          existingProfile?.experienceYears ??
+          archivedResume?.structured.baseInfo.workYears ??
+          null,
+        currentTitle:
+          candidate.currentTitle ??
+          existingProfile?.currentTitle ??
+          archivedResume?.structured.baseInfo.title ??
+          null,
+        company:
+          candidate.company ??
+          existingProfile?.company ??
+          archivedResume?.structured.baseInfo.company ??
+          null,
+        salary:
+          candidate.salary ??
+          existingProfile?.salary ??
+          archivedResume?.structured.baseInfo.salary ??
+          null,
+        latestDecision: latestEval.decision,
+        latestScore: latestEval.score,
+        latestJobTitle: latestEval.jobTitle,
+        latestRoundId: latestEval.roundId,
+        latestSummary: latestEval.summary,
+        latestDraftReason: latestEval.draftReason,
+        latestPushState: { ...latestEval.pushState },
+        evaluationCount: mergedEvaluations.length,
+        evaluations: mergedEvaluations,
+        hasOriginalResume,
+        originalResumeSha256,
+        originalResumeCharCount,
+        originalResumeArchivedAt,
+        attachment: archivedAttachment,
+        firstSeenAt: existingProfile?.firstSeenAt ?? evaluatedAt,
+        lastEvaluatedAt: latestEval.evaluatedAt,
+        updatedAt: nowIso
+      }
+
+      await atomicWriteJson0600(path.join(candidateDir, 'profile.json'), profile)
+      index.entries[entryKey] = buildIndexEntryFromProfile(profile, dirName)
+
+      enrichedCandidates.push({
+        ...candidate,
+        platform: candidatePlatform,
+        hasArchivedOriginalResume: hasOriginalResume,
+        originalResumeSha256,
+        originalResumeCharCount,
+        originalResumeArchivedAt
+      })
+    }
+
+    return enrichedCandidates
+  }
+
+  /**
+   * Enriches incoming or loaded round candidates with archived original resume metadata
+   * (and optionally attaches full original resume text / work blocks for verbatim grounding).
+   */
+  async enrichRoundCandidates(
+    candidates: readonly ReviewCandidate[],
+    options: { includeGroundingFallback?: boolean; platform?: PlatformId } = {}
+  ): Promise<ReviewCandidate[]> {
+    await this.ensureHydratedOnce()
+    const index = await this.readIndex()
+    const out: ReviewCandidate[] = []
+
+    for (const candidate of candidates) {
+      const matchedKey = this.findMatchingEntryKeyInIndex(index, {
+        platform: candidate.platform ?? options.platform,
+        uid: candidate.uid,
+        name: candidate.name
+      })
+      const entry = matchedKey ? index.entries[matchedKey] : undefined
+      if (!entry || !entry.hasOriginalResume) {
+        out.push({
+          ...candidate,
+          hasArchivedOriginalResume: Boolean(candidate.hasArchivedOriginalResume),
+          originalResumeSha256: candidate.originalResumeSha256 ?? null,
+          originalResumeCharCount: candidate.originalResumeCharCount ?? null,
+          originalResumeArchivedAt: candidate.originalResumeArchivedAt ?? null
+        })
+        continue
+      }
+
+      let rawResumeText = candidate.rawResumeText
+      let resumeBlocks = candidate.resumeBlocks
+
+      if (options.includeGroundingFallback) {
+        const archived = await this.readOriginalResumeByDir(entry.dirName)
+        if (archived) {
+          if (!rawResumeText || rawResumeText.trim().length < archived.fullText.length) {
+            rawResumeText = archived.fullText
+          }
+          if (!resumeBlocks || resumeBlocks.length === 0) {
+            const builtBlocks = buildResumeBlocksFromStructured(archived.structured)
+            if (builtBlocks.length > 0) {
+              resumeBlocks = builtBlocks
+            }
+          }
+        }
+      }
+
+      out.push({
+        ...candidate,
+        ...(rawResumeText !== undefined ? { rawResumeText } : {}),
+        ...(resumeBlocks !== undefined ? { resumeBlocks } : {}),
+        hasArchivedOriginalResume: true,
+        originalResumeSha256: entry.originalResumeSha256,
+        originalResumeCharCount: entry.originalResumeCharCount,
+        originalResumeArchivedAt: entry.originalResumeArchivedAt
+      })
+    }
+
+    return out
+  }
+
+  async ensureHydratedOnce(): Promise<void> {
+    if (this.hydratedOnce) return
+    await this.hydrateFromLiepinLedgerAndRounds().catch(() => undefined)
+  }
+
+  /**
+   * Idempotent, zero-network read-only hydration from local `liepin-ledger.sqlite`
+   * (`actions` confirmed resumes + `people` + `candidate_sources`) and all
+   * `<hrWorkspace>/.workbench/rounds/<roundId>/review-candidates.json` files.
+   */
+  async hydrateFromLiepinLedgerAndRounds(): Promise<TalentPoolSyncResult> {
+    return this.runSerialized(async () => {
+      const index = await this.readIndex()
+      const syncedAt = new Date().toISOString()
+      let ledgerFound = false
+      let ledgerResumesArchived = 0
+      let roundsScanned = 0
+      let candidatesUpdated = 0
+
+      // 1. Read-only SQLite ledger scan (zero network, graceful skip if missing)
+      const ledgerPath = this.getLedgerFilePath()
+      let ledgerExists = false
+      try {
+        const stat = await fs.stat(ledgerPath)
+        ledgerExists = stat.isFile()
+      } catch {
+        ledgerExists = false
+      }
+
+      if (ledgerExists) {
+        ledgerFound = true
+        let db: DatabaseSync | null = null
+        try {
+          db = new DatabaseSync(ledgerPath, { readOnly: true })
+          const tableRows = db
+            .prepare("SELECT name FROM sqlite_master WHERE type = 'table'")
+            .all() as Array<{ name: string }>
+          const tableSet = new Set(tableRows.map((r) => r.name))
+
+          const refToUid = new Map<string, string>()
+          const candidateIdToUid = new Map<string, string>()
+          const resumeIdToUid = new Map<string, string>()
+          const nameToUids = new Map<string, Set<string>>()
+
+          const registerLookup = (
+            uid: string,
+            name?: string | null,
+            recordJson?: string | null,
+            ref?: string | null
+          ) => {
+            if (!uid) return
+            if (ref) refToUid.set(ref, uid)
+            if (name) {
+              const bucket = nameToUids.get(name) ?? new Set<string>()
+              bucket.add(uid)
+              nameToUids.set(name, bucket)
+            }
+            if (recordJson) {
+              try {
+                const rec = JSON.parse(recordJson) as Record<string, unknown>
+                const cid = asNonEmptyString(rec.candidateId)
+                const rid = asNonEmptyString(rec.resumeId)
+                const enc = asNonEmptyString(rec.usercIdEncode)
+                if (cid) candidateIdToUid.set(cid, uid)
+                if (rid) resumeIdToUid.set(rid, uid)
+                if (enc && !uid.startsWith('user:')) {
+                  candidateIdToUid.set(enc, uid)
+                }
+              } catch {
+                // Ignore malformed record JSON
+              }
+            }
+          }
+
+          if (tableSet.has('people')) {
+            const peopleRows = db
+              .prepare('SELECT uid, name, record FROM people')
+              .all() as Array<{ uid: string; name: string; record: string }>
+            for (const p of peopleRows) {
+              registerLookup(p.uid, p.name, p.record)
+            }
+          }
+
+          if (tableSet.has('candidate_sources')) {
+            const srcRows = db
+              .prepare('SELECT ref, uid, record FROM candidate_sources')
+              .all() as Array<{ ref: string; uid: string; record: string }>
+            for (const s of srcRows) {
+              registerLookup(s.uid, null, s.record, s.ref)
+            }
+          }
+
+          if (tableSet.has('actions')) {
+            const actionRows = db
+              .prepare(
+                "SELECT request_id, input, budget, status, result, created_at, updated_at FROM actions WHERE status = 'confirmed' ORDER BY updated_at ASC"
+              )
+              .all() as Array<{
+              request_id: string
+              input: string
+              budget: string
+              status: string
+              result: string | null
+              created_at: string
+              updated_at: string
+            }>
+
+            for (const row of actionRows) {
+              if (!row.result) continue
+              let inputObj: Record<string, unknown> | null = null
+              let resultObj: Record<string, unknown> | null = null
+              try {
+                inputObj = asRecord(JSON.parse(row.input))
+              } catch {
+                inputObj = null
+              }
+              try {
+                resultObj = asRecord(JSON.parse(row.result))
+              } catch {
+                resultObj = null
+              }
+              if (!resultObj) continue
+
+              const inputKind = asNonEmptyString(inputObj?.kind)?.toLowerCase()
+              const resultData = asRecord(resultObj.data) ?? resultObj
+              const detailObj = asRecord(resultData.detail)
+              const hasResumePayload = Boolean(
+                detailObj?.resumeDetailVo || resultData.completeness
+              )
+              if (inputKind !== 'resume' && !(row.budget === 'view' && hasResumePayload)) {
+                continue
+              }
+              if (!hasResumePayload) continue
+
+              const rdv = asRecord(detailObj?.resumeDetailVo)
+              const encUsercId = asNonEmptyString(rdv?.encodeUsercId)
+              const candidateRef = asNonEmptyString(inputObj?.candidateRef)
+              const candidateId = asNonEmptyString(resultData.candidateId)
+              const resumeId =
+                asNonEmptyString(resultData.resumeId) ?? asNonEmptyString(rdv?.resId)
+              const baseName = asNonEmptyString(asRecord(rdv?.baseInfo)?.name)
+              const uniqueNameMatch =
+                baseName &&
+                !isMaskedOrGenericSurname(baseName) &&
+                nameToUids.get(baseName)?.size === 1
+                  ? [...nameToUids.get(baseName)!][0]
+                  : null
+
+              const resolvedUid =
+                (encUsercId ? `user:${encUsercId}` : null) ??
+                (candidateRef ? refToUid.get(candidateRef) ?? null : null) ??
+                (candidateId ? candidateIdToUid.get(candidateId) ?? null : null) ??
+                (resumeId ? resumeIdToUid.get(resumeId) ?? null : null) ??
+                uniqueNameMatch ??
+                candidateId ??
+                resumeId ??
+                candidateRef
+
+              const archived = await this.archiveOriginalResumeUnlocked(index, resultObj, {
+                uid: resolvedUid,
+                platform: 'liepin',
+                candidateRef,
+                requestId: row.request_id,
+                jobId: asNonEmptyString(inputObj?.jobId) ?? asNonEmptyString(resultData.jobId),
+                archivedAt: row.updated_at || row.created_at
+              })
+              if (archived) {
+                ledgerResumesArchived += 1
+              }
+            }
+          }
+        } catch {
+          // Graceful degradation if SQLite file is unreadable or locked
+        } finally {
+          db?.close()
+        }
+      }
+
+      // 2. Scan all local review rounds (recommend / review / reject ALL recorded!)
+      const roundSummaries = await this.configStore.listRounds().catch(() => [])
+      for (const summary of roundSummaries) {
+        const round = await this.configStore.readRoundIfExists(summary.roundId)
+        if (!round) continue
+        roundsScanned += 1
+        const recorded = await this.recordRoundEvaluationsUnlocked(index, round)
+        candidatesUpdated += recorded.length
+      }
+
+      index.syncedAt = syncedAt
+      await this.writeIndex(index)
+      this.hydratedOnce = true
+
+      return {
+        syncedAt,
+        ledgerFound,
+        ledgerResumesArchived,
+        roundsScanned,
+        candidatesUpdated,
+        totalInPool: Object.keys(index.entries).length
+      }
+    })
+  }
+
+  async listTalentPool(filter: TalentPoolFilter = {}): Promise<TalentPoolListResponse> {
+    await this.ensureHydratedOnce()
+    const index = await this.readIndex()
+    let indexUpgraded = false
+    for (const [uid, entry] of Object.entries(index.entries)) {
+      if (entry.latestEvidence === undefined) {
+        const profile = await this.readProfileByDir(entry.dirName)
+        if (profile) {
+          index.entries[uid] = buildIndexEntryFromProfile(profile, entry.dirName)
+          indexUpgraded = true
+        }
+      }
+    }
+    if (indexUpgraded) {
+      await this.runSerialized(async () => {
+        const current = await this.readIndex()
+        for (const [uid, upgraded] of Object.entries(index.entries)) {
+          if (current.entries[uid] && current.entries[uid].latestEvidence === undefined) {
+            current.entries[uid] = upgraded
+          }
+        }
+        await this.writeIndex(current)
+      })
+    }
+
+    const allEntries = Object.values(index.entries).sort(
+      (a, b) => Date.parse(b.lastEvaluatedAt) - Date.parse(a.lastEvaluatedAt)
+    )
+    const stats = computeTalentPoolStats(allEntries)
+    const query = (filter.q ?? '').trim().toLowerCase()
+    const jobTitleFilter = (filter.jobTitle ?? '').trim()
+
+    const filtered: TalentPoolIndexEntry[] = []
+    for (const entry of allEntries) {
+      if (filter.platform && filter.platform !== 'all' && entry.platform !== filter.platform) {
+        continue
+      }
+      if (filter.decision && filter.decision !== 'all' && entry.latestDecision !== filter.decision) {
+        continue
+      }
+      if (jobTitleFilter && jobTitleFilter !== 'all') {
+        const entryJob = entry.latestJobTitle?.trim() || ''
+        if (entryJob !== jobTitleFilter) {
+          continue
+        }
+      }
+      if (filter.onlyWithOriginalResume && !entry.hasOriginalResume) {
+        continue
+      }
+      if (filter.onlyWithAttachment && !entry.attachmentVerified) {
+        continue
+      }
+
+      if (query) {
+        const quickHaystack = [
+          entry.uid,
+          entry.name,
+          entry.company,
+          entry.currentTitle,
+          entry.education,
+          entry.city,
+          entry.experienceYears,
+          entry.latestJobTitle,
+          entry.latestSummary
+        ]
+          .filter(Boolean)
+          .join(' ')
+          .toLowerCase()
+
+        if (!quickHaystack.includes(query)) {
+          let deepMatched = false
+          const profile = await this.readProfileByDir(entry.dirName)
+          if (profile) {
+            const evalText = profile.evaluations
+              .map((ev) =>
+                [
+                  ev.jobTitle,
+                  ev.summary,
+                  ev.draftReason,
+                  ...ev.gaps,
+                  ...ev.evidence.map((item) => `${item.claim} ${item.sourceQuote}`)
+                ].join(' ')
+              )
+              .join(' ')
+              .toLowerCase()
+            if (evalText.includes(query)) deepMatched = true
+          }
+          if (!deepMatched && entry.hasOriginalResume) {
+            const orig = await this.readOriginalResumeByDir(entry.dirName)
+            if (orig) {
+              const origText = [
+                orig.fullText,
+                ...orig.structured.tags,
+                ...orig.structured.languages,
+                orig.structured.selfDescr ?? ''
+              ]
+                .join(' ')
+                .toLowerCase()
+              if (origText.includes(query)) deepMatched = true
+            }
+          }
+          if (!deepMatched) continue
+        }
+      }
+
+      filtered.push(entry)
+    }
+
+    return {
+      items: filtered,
+      stats,
+      syncedAt: index.syncedAt
+    }
+  }
+
+  private resolveIndexEntry(
+    index: TalentPoolIndexFile,
+    uidOrKey: string,
+    platform?: PlatformId
+  ): TalentPoolIndexEntry | null {
+    const trimmed = uidOrKey.trim()
+    if (!trimmed) return null
+    if (index.entries[trimmed] && (!platform || index.entries[trimmed].platform === platform)) {
+      return index.entries[trimmed]
+    }
+    const split = splitPlatformPrefixedKey(trimmed)
+    const effectivePlatform = platform ?? split.platform
+    if (effectivePlatform) {
+      const scoped = index.entries[toPoolEntryKey(effectivePlatform, split.uid)]
+      if (scoped) return scoped
+    } else {
+      const liepinScoped = index.entries[toPoolEntryKey('liepin', trimmed)]
+      if (liepinScoped) return liepinScoped
+    }
+    for (const entry of Object.values(index.entries)) {
+      if (effectivePlatform && entry.platform !== effectivePlatform) continue
+      if (entry.uid === split.uid || entry.uid === trimmed) return entry
+    }
+    return null
+  }
+
+  async getTalentPoolCandidate(
+    uid: string,
+    platform?: PlatformId
+  ): Promise<TalentPoolCandidateDetail | null> {
+    await this.ensureHydratedOnce()
+    const index = await this.readIndex()
+    const entry = this.resolveIndexEntry(index, uid, platform)
+    const dirName = entry?.dirName ?? toSafeTalentDirName(uid)
+    const profile = await this.readProfileByDir(dirName)
+    if (!profile) return null
+    const originalResume = await this.readOriginalResumeByDir(dirName)
+    const normalizedProfile =
+      profile.platform === 'zhilian' &&
+      originalResume?.structured.baseInfo.city &&
+      (!profile.city || isNumericZhilianCityCode(profile.city))
+        ? { ...profile, city: originalResume.structured.baseInfo.city }
+        : profile
+    return {
+      profile: normalizedProfile,
+      originalResume
+    }
+  }
+
+  private async findVerifiedFullResumeInIndex(
+    index: TalentPoolIndexFile,
+    target: string,
+    platform?: PlatformId
+  ): Promise<TalentPoolIndexEntry | null> {
+    const isVerified = (entry: TalentPoolIndexEntry | undefined): entry is TalentPoolIndexEntry =>
+      Boolean(
+        entry &&
+          (!platform || entry.platform === platform) &&
+          entry.hasOriginalResume === true &&
+          (entry.originalResumeCharCount ?? 0) > 0
+      )
+
+    const direct = this.resolveIndexEntry(index, target, platform)
+    if (isVerified(direct ?? undefined)) return direct
+
+    const split = splitPlatformPrefixedKey(target)
+    const bareTarget = split.uid
+
+    for (const entry of Object.values(index.entries)) {
+      if (!isVerified(entry)) continue
+      if (
+        entry.uid === bareTarget ||
+        entry.uid === target ||
+        entry.candidateRef === bareTarget ||
+        entry.candidateRef === target ||
+        entry.candidateId === bareTarget ||
+        entry.resumeId === bareTarget
+      ) {
+        return entry
+      }
+    }
+
+    // Secondary scan of archived profiles' alias fields (candidateRef / candidateId / resumeId)
+    for (const entry of Object.values(index.entries)) {
+      if (!isVerified(entry)) continue
+      const profile = await this.readProfileByDir(entry.dirName)
+      if (!profile) continue
+      if (
+        profile.uid === bareTarget ||
+        profile.uid === target ||
+        profile.candidateRef === bareTarget ||
+        profile.candidateRef === target ||
+        profile.candidateId === bareTarget ||
+        profile.resumeId === bareTarget
+      ) {
+        return entry
+      }
+    }
+
+    return null
+  }
+
+  private async resolveLedgerUidForRef(
+    target: string,
+    platform: PlatformId = 'liepin'
+  ): Promise<string | null> {
+    const ledgerPath = this.getLedgerFilePath(platform)
+    try {
+      await fs.access(ledgerPath)
+    } catch {
+      return null
+    }
+    let db: DatabaseSync | null = null
+    try {
+      db = new DatabaseSync(ledgerPath, { readOnly: true })
+      const tables = db
+        .prepare("SELECT name FROM sqlite_master WHERE type='table'")
+        .all() as Array<{ name: string }>
+      const tableSet = new Set(tables.map((t) => t.name))
+      if (tableSet.has('candidate_sources')) {
+        const row = db
+          .prepare('SELECT uid FROM candidate_sources WHERE ref = ? OR uid = ? LIMIT 1')
+          .get(target, target) as { uid?: string } | undefined
+        if (typeof row?.uid === 'string' && row.uid.trim()) {
+          return row.uid.trim()
+        }
+      }
+      return null
+    } catch {
+      return null
+    } finally {
+      db?.close()
+    }
+  }
+
+  private async checkPlatformLedgerFullResume(
+    platform: PlatformId,
+    target: string
+  ): Promise<VerifiedFullResumeCheckResult | null> {
+    if (platform === 'liepin') return null
+    const ledgerPath = this.getLedgerFilePath(platform)
+    try {
+      await fs.access(ledgerPath)
+    } catch {
+      return null
+    }
+    let db: DatabaseSync | null = null
+    try {
+      db = new DatabaseSync(ledgerPath, { readOnly: true })
+      const tables = db
+        .prepare("SELECT name FROM sqlite_master WHERE type='table'")
+        .all() as Array<{ name: string }>
+      const tableSet = new Set(tables.map((t) => t.name))
+      if (tableSet.has('actions')) {
+        const rows = db
+          .prepare(
+            "SELECT input, result FROM actions WHERE status = 'confirmed' ORDER BY updated_at DESC LIMIT 200"
+          )
+          .all() as Array<{ input: string | null; result: string | null }>
+        for (const row of rows) {
+          if (!row.result) continue
+          const inputText = row.input || ''
+          if (!inputText.includes(target) && !row.result.includes(target)) continue
+          try {
+            const inputObj = asRecord(JSON.parse(inputText))
+            const resultObj = asRecord(JSON.parse(row.result))
+            if (!resultObj) continue
+            const kind = asNonEmptyString(inputObj?.kind)?.toLowerCase()
+            const inner = asRecord(resultObj.data) ?? resultObj
+            const completeness = asRecord(inner.completeness)
+            const textLen =
+              (typeof completeness?.text === 'string' ? completeness.text.trim().length : 0) ||
+              (typeof inner.resumeText === 'string' ? inner.resumeText.trim().length : 0)
+            if ((kind === 'resume' || textLen > 0) && textLen > 0) {
+              return {
+                hasFullResume: true,
+                charCount: textLen,
+                source: 'platform_ledger'
+              }
+            }
+          } catch {
+            // Skip malformed JSON
+          }
+        }
+      }
+      return null
+    } catch {
+      return null
+    } finally {
+      db?.close()
+    }
+  }
+
+  /**
+   * Verifies whether a candidate (identified by `candidateRef` or `uid`) has a genuine,
+   * complete online resume archived in `TalentPoolStore` or the platform's SQLite ledger.
+   * Supports both legacy 1-arg `(candidateRefOrUid)` and multi-platform 2-arg `(platform, candidateRefOrUid)`.
+   * Card summaries (`cardSummary`) NEVER satisfy this check.
+   */
+  async hasVerifiedFullOnlineResume(
+    platformOrRef: PlatformId | string,
+    maybeCandidateRefOrUid?: string
+  ): Promise<VerifiedFullResumeCheckResult> {
+    let platform: PlatformId = 'liepin'
+    let target: string
+
+    if (maybeCandidateRefOrUid !== undefined) {
+      platform = KNOWN_PLATFORMS.has(platformOrRef as PlatformId)
+        ? (platformOrRef as PlatformId)
+        : 'liepin'
+      target = (maybeCandidateRefOrUid || '').trim()
+    } else {
+      const split = splitPlatformPrefixedKey(platformOrRef || '')
+      platform = split.platform ?? 'liepin'
+      target = split.uid.trim()
+    }
+
+    if (!target) {
+      return { hasFullResume: false, charCount: 0, source: 'none' }
+    }
+
+    // 1. Check already-archived TalentPoolStore index/profiles scoped to this platform
+    const initialIndex = await this.readIndex()
+    const directHit = await this.findVerifiedFullResumeInIndex(initialIndex, target, platform)
+    if (directHit) {
+      return {
+        hasFullResume: true,
+        charCount: directHit.originalResumeCharCount ?? 0,
+        source: 'talent_pool'
+      }
+    }
+
+    if (platform === 'liepin') {
+      // 2. Real-time read-only sync from liepin-ledger.sqlite (archives resumeDetailVo / completeness.text snapshots)
+      await this.hydrateFromLiepinLedgerAndRounds().catch(() => undefined)
+      const refreshedIndex = await this.readIndex()
+      const hydratedHit = await this.findVerifiedFullResumeInIndex(refreshedIndex, target, 'liepin')
+      if (hydratedHit) {
+        return {
+          hasFullResume: true,
+          charCount: hydratedHit.originalResumeCharCount ?? 0,
+          source: 'liepin_ledger'
+        }
+      }
+
+      // 3. Resolve alternate candidateRef -> canonical uid via liepin-ledger.sqlite candidate_sources
+      const mappedUid = await this.resolveLedgerUidForRef(target, 'liepin')
+      if (mappedUid && mappedUid !== target) {
+        const mappedHit = await this.findVerifiedFullResumeInIndex(
+          refreshedIndex,
+          mappedUid,
+          'liepin'
+        )
+        if (mappedHit) {
+          return {
+            hasFullResume: true,
+            charCount: mappedHit.originalResumeCharCount ?? 0,
+            source: 'liepin_ledger'
+          }
+        }
+      }
+    } else {
+      const ledgerHit = await this.checkPlatformLedgerFullResume(platform, target)
+      if (ledgerHit) return ledgerHit
+
+      const mappedUid = await this.resolveLedgerUidForRef(target, platform)
+      if (mappedUid && mappedUid !== target) {
+        const mappedHit = await this.findVerifiedFullResumeInIndex(
+          initialIndex,
+          mappedUid,
+          platform
+        )
+        if (mappedHit) {
+          return {
+            hasFullResume: true,
+            charCount: mappedHit.originalResumeCharCount ?? 0,
+            source: 'platform_ledger'
+          }
+        }
+      }
+    }
+
+    return { hasFullResume: false, charCount: 0, source: 'none' }
+  }
+
+  async resolveArchivedAttachment(
+    uid: string,
+    platform?: PlatformId
+  ): Promise<ResolvedArchivedAttachment | null> {
+    await this.ensureHydratedOnce()
+    const index = await this.readIndex()
+    const entry = this.resolveIndexEntry(index, uid, platform)
+    const dirName = entry?.dirName ?? toSafeTalentDirName(uid)
+    const profile = await this.readProfileByDir(dirName)
+    if (!profile) return null
+    if (profile.attachment.kind !== 'original_attachment' || !profile.attachment.verified) {
+      return null
+    }
+
+    const candidateAttachmentsDir = path.join(
+      this.getRootDir(),
+      'candidates',
+      dirName,
+      'attachments'
+    )
+    const candidatePath = profile.attachment.archivedPath
+    if (candidatePath) {
+      const resolved = path.resolve(candidatePath)
+      if (!isPathInsideDirectory(resolved, candidateAttachmentsDir)) {
+        return null
+      }
+      try {
+        const lstat = await fs.lstat(resolved)
+        if (!lstat.isSymbolicLink() && lstat.isFile()) {
+          const filename = sanitizeAttachmentFilename(
+            profile.attachment.filename || path.basename(resolved)
+          )
+          return {
+            filePath: resolved,
+            filename,
+            mimeType: profile.attachment.mimeType || inferMimeTypeFromFilename(filename),
+            sha256: profile.attachment.sha256 || '',
+            sizeBytes: lstat.size
+          }
+        }
+      } catch {
+        // Fall through to verified localPath fallback
+      }
+    }
+
+    // Fallback to original localPath only if regular file matching verified SHA-256
+    const localPath = profile.attachment.localPath
+    if (localPath && path.isAbsolute(localPath) && !localPath.includes('\0')) {
+      try {
+        const lstat = await fs.lstat(localPath)
+        if (!lstat.isSymbolicLink() && lstat.isFile()) {
+          const bytes = await fs.readFile(localPath)
+          const actualSha = createHash('sha256').update(bytes).digest('hex')
+          if (
+            !profile.attachment.sha256 ||
+            profile.attachment.sha256.toLowerCase() === actualSha.toLowerCase()
+          ) {
+            const filename = sanitizeAttachmentFilename(
+              profile.attachment.filename || path.basename(localPath)
+            )
+            return {
+              filePath: localPath,
+              filename,
+              mimeType: profile.attachment.mimeType || inferMimeTypeFromFilename(filename),
+              sha256: actualSha,
+              sizeBytes: bytes.byteLength
+            }
+          }
+        }
+      } catch {
+        return null
+      }
+    }
+
+    return null
+  }
+}

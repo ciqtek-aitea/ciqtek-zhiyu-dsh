@@ -1,0 +1,2611 @@
+{
+  "@@locale": "en",
+  "appTitle": "DSH Bots",
+  "tabChat": "Chat",
+  "tabWaiting": "Waiting for you",
+  "tabBoard": "Board",
+  "tabMore": "More",
+  "comingSoon": "This comes in a later version.",
+  "computers": "Computers",
+  "addComputer": "Add a computer",
+  "noComputers": "No computer yet. Add the computer that runs DeepSeek Harness with Bots.",
+  "addViaSsh": "Over SSH",
+  "addViaSshHint": "The computer has Remote Login (SSH) on and this phone can reach it: on Tailscale, the same Wi‑Fi or a public address.",
+  "addViaTailscale": "Tailscale direct",
+  "addViaTailscaleHint": "Scan the code under Settings → Phone in the Bots panel.",
+  "inUse": "In use",
+  "useComputer": "Use",
+  "remove": "Remove",
+  "removeComputerConfirm": "Remove {name} from this phone? The keys and tokens kept for it on this phone are deleted too.",
+  "@removeComputerConfirm": {
+    "placeholders": {
+      "name": {
+        "type": "String"
+      }
+    }
+  },
+  "cancel": "Cancel",
+  "computerName": "Name",
+  "computerNameHint": "Mac mini at home",
+  "sshHost": "Address",
+  "sshHostHint": "100.x.y.z, mac.local or a domain",
+  "sshPort": "SSH port",
+  "sshUser": "User name",
+  "authMethod": "Sign in with",
+  "authGenerated": "A key made on this phone",
+  "authImported": "My own private key",
+  "authPassword": "Password",
+  "authRestrictedNote": "Recommended: the key made here can only reach the Bots phone port. A password or your own key can do anything your account can.",
+  "generatedKeyTitle": "Let this phone in",
+  "generatedKeyCommand": "Run this in Terminal on the computer, signed in as the user above:",
+  "generatedKeyLine": "Or add this line to ~/.ssh/authorized_keys:",
+  "copy": "Copy",
+  "copied": "Copied",
+  "privateKey": "Private key",
+  "passphrase": "Passphrase (leave empty if none)",
+  "password": "Password",
+  "advanced": "Advanced",
+  "dataFolder": "Harness data folder",
+  "dataFolderHelp": "Relative to the home folder. Change it only if Harness runs with DSH_HOME.",
+  "phonePort": "Phone port",
+  "phonePortHelp": "The port under Settings → Phone in the panel: 7878 unless you changed it.",
+  "fieldRequired": "Fill this in",
+  "fieldBadPort": "A port is a number from 1 to 65535",
+  "fieldBadFolder": "Only letters, digits and . _ - / ~",
+  "fieldBadKey": "This is not a private key this app can read",
+  "connectAndSave": "Connect and save",
+  "connecting": "Connecting…",
+  "pairTitle": "Pair over Tailscale",
+  "scanCode": "Point the camera at the code in the panel",
+  "pasteLink": "Or paste the link",
+  "phoneName": "This phone's name",
+  "phoneNameHelp": "Shown in the panel's list of phones",
+  "pair": "Pair",
+  "badLink": "This is not a DSH Bots pairing link.",
+  "pairExpired": "The code has expired (it lasts 5 minutes). Make a new one in the panel.",
+  "pairInvalid": "The code was not accepted; it may have been used already. Make a new one in the panel.",
+  "pairTooMany": "Too many tries. Wait a minute, then make a new code.",
+  "cameraUnavailable": "The camera is not available. Paste the link instead, or allow the camera in Settings.",
+  "errSshUnreachable": "Can't reach SSH at {host}:{port}. Is the computer on, and can this phone reach it (Tailscale on, same network)?",
+  "@errSshUnreachable": {
+    "placeholders": {
+      "host": {
+        "type": "String"
+      },
+      "port": {
+        "type": "String"
+      }
+    }
+  },
+  "errSshAuth": "The computer refused the sign-in: the user name, password or key is wrong, or the key's line is not in ~/.ssh/authorized_keys yet.",
+  "errHostKeyChanged": "This computer's SSH fingerprint changed (it was {old}, now {now}). If you reinstalled it or it is another computer now, remove it and add it again; otherwise something may be posing as it, so don't connect.",
+  "@errHostKeyChanged": {
+    "placeholders": {
+      "old": {
+        "type": "String"
+      },
+      "now": {
+        "type": "String"
+      }
+    }
+  },
+  "errNoDiscovery": "{path} is not on the computer. Harness may not be running, or Bots is older than 0.24.",
+  "@errNoDiscovery": {
+    "placeholders": {
+      "path": {
+        "type": "String"
+      }
+    }
+  },
+  "errPhoneOff": "Over SSH is switched off on this computer, under Settings → Phone in the panel. Switch it on and try again.",
+  "errPortRefused": "Nothing answers on the computer's phone port 127.0.0.1:{port}. Harness may have just quit: open it and try again.",
+  "@errPortRefused": {
+    "placeholders": {
+      "port": {
+        "type": "String"
+      }
+    }
+  },
+  "errForwardProhibited": "This key may only reach 127.0.0.1:{port}, and the phone port on the computer is another one (taken, or changed). Look under Settings → Phone in the panel.",
+  "@errForwardProhibited": {
+    "placeholders": {
+      "port": {
+        "type": "String"
+      }
+    }
+  },
+  "errUnauthorizedSsh": "The computer did not accept the token; Harness may have just restarted. Try again.",
+  "errUnauthorizedDevice": "This phone was removed in the panel. Pair it again.",
+  "errForbidden": "The computer refused the request: it looked like a browser's, or the address is not one it serves.",
+  "errBotsTooOld": "Bots on the computer is too old for this app (phone API {have}, this app needs {need}). Update Bots in Harness.",
+  "@errBotsTooOld": {
+    "placeholders": {
+      "have": {
+        "type": "String"
+      },
+      "need": {
+        "type": "String"
+      }
+    }
+  },
+  "errTailscaleUnreachable": "Can't reach {host}:{port}. Is Tailscale on on this phone, and is Tailscale direct on under Settings → Phone in the panel?",
+  "@errTailscaleUnreachable": {
+    "placeholders": {
+      "host": {
+        "type": "String"
+      },
+      "port": {
+        "type": "String"
+      }
+    }
+  },
+  "errDropped": "The connection dropped.",
+  "errOther": "Something went wrong: {detail}",
+  "@errOther": {
+    "placeholders": {
+      "detail": {
+        "type": "String"
+      }
+    }
+  },
+  "retry": "Try again",
+  "dispatcher": "Dispatcher",
+  "otherBots": "Other",
+  "teamLead": "Lead",
+  "statusRunning": "Working",
+  "statusIdle": "Idle",
+  "statusOffline": "Offline",
+  "askingBadge": "{n} waiting for your answer",
+  "@askingBadge": {
+    "placeholders": {
+      "n": {
+        "type": "int"
+      }
+    }
+  },
+  "noBots": "No bots yet.",
+  "avatarDrawing": "Drawing a new avatar…",
+  "botsVersion": "Bots {version} on {computer}",
+  "@botsVersion": {
+    "placeholders": {
+      "version": {
+        "type": "String"
+      },
+      "computer": {
+        "type": "String"
+      }
+    }
+  },
+  "actThinking": "Thinking",
+  "actWriting": "Writing the reply",
+  "actRun": "Running {detail}",
+  "@actRun": {
+    "placeholders": {
+      "detail": {
+        "type": "String"
+      }
+    }
+  },
+  "actRunBare": "Running a command",
+  "actRead": "Reading {detail}",
+  "@actRead": {
+    "placeholders": {
+      "detail": {
+        "type": "String"
+      }
+    }
+  },
+  "actReadBare": "Reading a file",
+  "actEdit": "Editing {detail}",
+  "@actEdit": {
+    "placeholders": {
+      "detail": {
+        "type": "String"
+      }
+    }
+  },
+  "actEditBare": "Editing a file",
+  "actWrite": "Writing {detail}",
+  "@actWrite": {
+    "placeholders": {
+      "detail": {
+        "type": "String"
+      }
+    }
+  },
+  "actWriteBare": "Writing a file",
+  "actFind": "Looking for {detail}",
+  "@actFind": {
+    "placeholders": {
+      "detail": {
+        "type": "String"
+      }
+    }
+  },
+  "actFindBare": "Looking through files",
+  "actSearch": "Searching for “{detail}”",
+  "@actSearch": {
+    "placeholders": {
+      "detail": {
+        "type": "String"
+      }
+    }
+  },
+  "actSearchBare": "Searching the web",
+  "actFetch": "Reading {detail}",
+  "@actFetch": {
+    "placeholders": {
+      "detail": {
+        "type": "String"
+      }
+    }
+  },
+  "actFetchBare": "Reading a web page",
+  "actDelegate": "Handing work to {detail}",
+  "@actDelegate": {
+    "placeholders": {
+      "detail": {
+        "type": "String"
+      }
+    }
+  },
+  "actFollowup": "Writing to task {detail}",
+  "@actFollowup": {
+    "placeholders": {
+      "detail": {
+        "type": "String"
+      }
+    }
+  },
+  "actReport": "Reporting back",
+  "actAsk": "Asking you",
+  "actDraw": "Drawing a picture",
+  "actHelper": "Helper: {detail}",
+  "@actHelper": {
+    "placeholders": {
+      "detail": {
+        "type": "String"
+      }
+    }
+  },
+  "actHelperBare": "Working with a helper",
+  "actSkill": "Using the skill {detail}",
+  "@actSkill": {
+    "placeholders": {
+      "detail": {
+        "type": "String"
+      }
+    }
+  },
+  "actSkillBare": "Loading a skill",
+  "actMemory": "Searching memory for “{detail}”",
+  "@actMemory": {
+    "placeholders": {
+      "detail": {
+        "type": "String"
+      }
+    }
+  },
+  "actMemoryBare": "Searching memory",
+  "actRemember": "Updating memory",
+  "actReply": "Replying in a chat",
+  "actRecall": "Looking up {detail}",
+  "@actRecall": {
+    "placeholders": {
+      "detail": {
+        "type": "String"
+      }
+    }
+  },
+  "actRecallBare": "Looking something up",
+  "actTeam": "Updating the team",
+  "actSchedule": "Scheduling",
+  "actPlan": "Updating its plan",
+  "actJob": "Checking a background job",
+  "actOffice": "Working on a document",
+  "actTool": "Using {detail}",
+  "@actTool": {
+    "placeholders": {
+      "detail": {
+        "type": "String"
+      }
+    }
+  },
+  "appVersion": "App version {version}",
+  "@appVersion": {
+    "placeholders": {
+      "version": {
+        "type": "String"
+      }
+    }
+  },
+  "edit": "Edit",
+  "saveAnyway": "Save anyway",
+  "pairWith": "Pair with {name} at {address}",
+  "newComputer": "New computer",
+  "editComputer": "Edit computer",
+  "@pairWith": {
+    "placeholders": {
+      "name": {
+        "type": "String"
+      },
+      "address": {
+        "type": "String"
+      }
+    }
+  },
+  "you": "You",
+  "scheduler": "Schedule",
+  "today": "Today",
+  "toName": "to {name}",
+  "@toName": {
+    "placeholders": {
+      "name": {
+        "type": "String"
+      }
+    }
+  },
+  "showMore": "Show more",
+  "showLess": "Show less",
+  "loading": "Loading…",
+  "chatFailed": "The chat could not be read.",
+  "chatEmptyTitle": "Say hi to {name}",
+  "@chatEmptyTitle": {
+    "placeholders": {
+      "name": {
+        "type": "String"
+      }
+    }
+  },
+  "chatEmptyBody": "Messages you send land in this bot’s own conversation, where it works on them with its persona, skills and apps.",
+  "suggestP1": "Here is what I am working on this week. Help me plan it and hand out the work.",
+  "suggestP2": "Ask everyone for a status update and give me a short summary.",
+  "suggestP3": "What do you need to know about my business to be useful?",
+  "suggestB1": "Introduce yourself: what can you do for me, and what do you need from me?",
+  "suggestB2": "Look at what is on your plate and suggest the first thing to do today.",
+  "suggestB3": "Show me which of your skills and apps are ready, and which still need setup.",
+  "workingPlain": "Working…",
+  "liveTotal": "step {n} · {time} so far",
+  "@liveTotal": {
+    "placeholders": {
+      "n": {
+        "type": "int"
+      },
+      "time": {
+        "type": "String"
+      }
+    }
+  },
+  "elapsedS": "{s}s",
+  "@elapsedS": {
+    "placeholders": {
+      "s": {
+        "type": "int"
+      }
+    }
+  },
+  "elapsedM": "{m}m {s}s",
+  "@elapsedM": {
+    "placeholders": {
+      "m": {
+        "type": "int"
+      },
+      "s": {
+        "type": "String"
+      }
+    }
+  },
+  "elapsedH": "{h}h {m}m",
+  "@elapsedH": {
+    "placeholders": {
+      "h": {
+        "type": "int"
+      },
+      "m": {
+        "type": "String"
+      }
+    }
+  },
+  "justNow": "just now",
+  "agoMin": "{n} min ago",
+  "@agoMin": {
+    "placeholders": {
+      "n": {
+        "type": "int"
+      }
+    }
+  },
+  "agoHour": "{n} h ago",
+  "@agoHour": {
+    "placeholders": {
+      "n": {
+        "type": "int"
+      }
+    }
+  },
+  "agoDay": "{n} d ago",
+  "@agoDay": {
+    "placeholders": {
+      "n": {
+        "type": "int"
+      }
+    }
+  },
+  "composer": "Message @{handle}",
+  "@composer": {
+    "placeholders": {
+      "handle": {
+        "type": "String"
+      }
+    }
+  },
+  "replyAction": "Reply",
+  "replyingTo": "Replying to {name}",
+  "@replyingTo": {
+    "placeholders": {
+      "name": {
+        "type": "String"
+      }
+    }
+  },
+  "cancelReply": "Cancel the reply",
+  "threadWord": "Thread",
+  "threadReplyOne": "1 reply",
+  "threadReplies": "{n} replies",
+  "@threadReplies": {
+    "placeholders": {
+      "n": {
+        "type": "int"
+      }
+    }
+  },
+  "threadUnread": "{n} new",
+  "@threadUnread": {
+    "placeholders": {
+      "n": {
+        "type": "int"
+      }
+    }
+  },
+  "threadEmpty": "No replies yet. Replying here quotes this message",
+  "quoteWho": "{name}: ",
+  "@quoteWho": {
+    "placeholders": {
+      "name": {
+        "type": "String"
+      }
+    }
+  },
+  "threadComposer": "Reply in this thread",
+  "threadRunning": "Replying…",
+  "openThread": "Open the thread",
+  "movedIn": "Moved into this thread",
+  "msgPending": "Queued",
+  "msgFailed": "Not sent",
+  "resend": "Send again",
+  "sendFailed": "Could not send the message.",
+  "actionFailed": "That did not work.",
+  "listSep": ", ",
+  "viaChannel": "{app} · {who}",
+  "@viaChannel": {
+    "placeholders": {
+      "app": {
+        "type": "String"
+      },
+      "who": {
+        "type": "String"
+      }
+    }
+  },
+  "notSentChats": "Not sent to any chat: this turn involved several ({chats}).",
+  "@notSentChats": {
+    "placeholders": {
+      "chats": {
+        "type": "String"
+      }
+    }
+  },
+  "deliveredNotSent": "Not sent to a topic",
+  "openTask": "Open task",
+  "addedToTask": "Added",
+  "scheduled": "Scheduled",
+  "newTopic": "New topic",
+  "newTopicDone": "{name} starts a new topic",
+  "@newTopicDone": {
+    "placeholders": {
+      "name": {
+        "type": "String"
+      }
+    }
+  },
+  "topicDivider": "New topic · {reason}",
+  "@topicDivider": {
+    "placeholders": {
+      "reason": {
+        "type": "String"
+      }
+    }
+  },
+  "topicReasonManual": "started by you",
+  "topicReasonIdle": "after a quiet spell",
+  "topicReasonContext": "the conversation grew large",
+  "feishu": "Feishu",
+  "deliveredSave": "Download",
+  "deliveredShareHint": "Tap to download and share",
+  "deliveredGone": "No longer there: moved or deleted",
+  "deliveredSaveFailed": "Could not download it",
+  "downloading": "Downloading…",
+  "copyText": "Copy text",
+  "imageOf": "Image {n} of {count}",
+  "@imageOf": {
+    "placeholders": {
+      "n": {
+        "type": "int"
+      },
+      "count": {
+        "type": "int"
+      }
+    }
+  },
+  "attachPhotos": "Photos",
+  "attachCamera": "Camera",
+  "attachFile": "Reference a file",
+  "attachFileHint": "A file on the computer, by its path",
+  "imageFailed": "The image could not be stored",
+  "imageUnsupported": "Only PNG, JPEG, WebP and GIF images can be sent",
+  "uploading": "Uploading…",
+  "tooManyImages": "At most 10 images a message",
+  "tooManyFiles": "At most 10 files a message",
+  "photosDenied": "DSH Bots may not read your photos. Allow it in Settings.",
+  "cameraDenied": "DSH Bots may not use the camera. Allow it in Settings.",
+  "filePickerSearch": "Search by file name, or paste a full path",
+  "filePickerIn": "Files in {dir}",
+  "@filePickerIn": {
+    "placeholders": {
+      "dir": {
+        "type": "String"
+      }
+    }
+  },
+  "filePickerEmpty": "No file matches",
+  "filePickerMore": "More files match: type more of the name",
+  "filePickerFailed": "The files could not be listed",
+  "send": "Send",
+  "removeAttachment": "Remove",
+  "askTitle": "{name} is asking you",
+  "@askTitle": {
+    "placeholders": {
+      "name": {
+        "type": "String"
+      }
+    }
+  },
+  "askNativeTitle": "{name} is waiting for you in the conversation",
+  "@askNativeTitle": {
+    "placeholders": {
+      "name": {
+        "type": "String"
+      }
+    }
+  },
+  "askNativeHint": "Answer this one in the conversation.",
+  "askApprovalTitle": "{name} is waiting for your approval",
+  "@askApprovalTitle": {
+    "placeholders": {
+      "name": {
+        "type": "String"
+      }
+    }
+  },
+  "askApprovalTool": "Tool: {tool}",
+  "@askApprovalTool": {
+    "placeholders": {
+      "tool": {
+        "type": "String"
+      }
+    }
+  },
+  "askApprovalHint": "Allowing it lets this one call go ahead. You can also decide in the conversation.",
+  "approvalAllowOnce": "Allow once",
+  "approvalReject": "Reject",
+  "askContinued": "{name} went on with other work; your answer still reaches it.",
+  "@askContinued": {
+    "placeholders": {
+      "name": {
+        "type": "String"
+      }
+    }
+  },
+  "askMulti": "Choose all that apply",
+  "askOtherPlaceholder": "Or type your own answer",
+  "askFreePlaceholder": "Type your answer",
+  "askSubmit": "Submit",
+  "askFailed": "The answer could not be sent.",
+  "askForTask": "Task: {title}",
+  "@askForTask": {
+    "placeholders": {
+      "title": {
+        "type": "String"
+      }
+    }
+  },
+  "needsYouEmpty": "Nothing waits for you.",
+  "asksSection": "Questions and approvals",
+  "tasksNeeds": "Tasks that need you",
+  "stageQuestion": "Needs your answer",
+  "stageFailed": "Failed",
+  "stageStalled": "Stuck",
+  "stageQueued": "Queued",
+  "stageWorking": "Working",
+  "stageDone": "Done",
+  "stageStopped": "Stopped",
+  "reportProgress": "Progress",
+  "reportDone": "Done",
+  "reportBlocked": "Blocked",
+  "reportQuestion": "Question",
+  "askingChip": "Asks you",
+  "approvalChip": "Needs your approval",
+  "askedByYou": "asked by you",
+  "askedBy": "asked by {name}",
+  "@askedBy": {
+    "placeholders": {
+      "name": {
+        "type": "String"
+      }
+    }
+  },
+  "untitledTask": "Untitled task",
+  "taskRetry": "Retry",
+  "taskClose": "Mark done",
+  "taskStop": "Stop",
+  "taskDidStop": "Task stopped.",
+  "taskDidRetry": "Task started again.",
+  "taskDidClose": "Task marked done.",
+  "taskStopTitle": "Stop “{title}”?",
+  "@taskStopTitle": {
+    "placeholders": {
+      "title": {
+        "type": "String"
+      }
+    }
+  },
+  "taskStopBody": "{name} stops working on it now. You can retry it later.",
+  "@taskStopBody": {
+    "placeholders": {
+      "name": {
+        "type": "String"
+      }
+    }
+  },
+  "taskCloseTitle": "Mark “{title}” done?",
+  "@taskCloseTitle": {
+    "placeholders": {
+      "title": {
+        "type": "String"
+      }
+    }
+  },
+  "taskCloseBody": "{name} stops working on it, and the task counts as done.",
+  "@taskCloseBody": {
+    "placeholders": {
+      "name": {
+        "type": "String"
+      }
+    }
+  },
+  "taskStarted": "started {when}",
+  "@taskStarted": {
+    "placeholders": {
+      "when": {
+        "type": "String"
+      }
+    }
+  },
+  "taskReports": "Reports",
+  "taskNoReports": "No report yet. {name} reports when it is done, stuck, or has a question.",
+  "@taskNoReports": {
+    "placeholders": {
+      "name": {
+        "type": "String"
+      }
+    }
+  },
+  "taskAsked": "What was asked",
+  "taskMissing": "This task is not available. It may have been archived.",
+  "taskArchived": "This task is archived. A new message in its chat goes to the dispatcher.",
+  "taskMessagePlaceholder": "Add to this task…",
+  "taskAnswerPlaceholder": "Answer {name}…",
+  "@taskAnswerPlaceholder": {
+    "placeholders": {
+      "name": {
+        "type": "String"
+      }
+    }
+  },
+  "taskMessageSent": "Sent to {name}.",
+  "@taskMessageSent": {
+    "placeholders": {
+      "name": {
+        "type": "String"
+      }
+    }
+  },
+  "taskTitle": "Task",
+  "more": "More",
+  "notifications": "Notifications",
+  "pushReceive": "Notifications from this computer",
+  "pushKindAsks": "Questions and approvals",
+  "pushKindTasks": "Tasks that failed or stalled",
+  "pushKindMessages": "Bots' replies to you",
+  "pushKindsHint": "Nothing is sent while you are at the computer. What a notification says is encrypted on the computer; only this phone can read it.",
+  "pushOn": "On",
+  "pushOff": "Off",
+  "pushLater": "On from the next connection to this computer",
+  "pushPermission": "Notifications for DSH Bots are off in Settings",
+  "pushOpenSettings": "Open Settings",
+  "pushToken": "This phone got no push token. Check the network; it is tried again on the next connection.",
+  "pushRelay": "Could not reach the push relay; trying again at the next connection",
+  "pushComputer": "The computer did not accept this phone; trying again at the next connection",
+  "pushUnsupported": "The Bots plugin on this computer has no notifications yet: update it to 0.24 or later",
+  "pushError": "Something went wrong; trying again at the next connection",
+  "pushTest": "Send a test notification",
+  "pushTestSent": "Sent. It should arrive in a few seconds.",
+  "pushTestFailed": "The computer could not send it",
+  "needs": "Requests",
+  "needsYou": "Waiting for you",
+  "needsWorking": "In progress",
+  "needsWorkingEmpty": "Nothing is in progress.",
+  "needsDone": "Done",
+  "needsDoneEmpty": "Nothing delivered yet.",
+  "needsShowStopped": "Show dropped ({n})",
+  "@needsShowStopped": {
+    "placeholders": {
+      "n": {
+        "type": "int"
+      }
+    }
+  },
+  "needsHideStopped": "Hide dropped",
+  "needsEmptyTitle": "No requests yet",
+  "needsEmptyBody": "File a card with New card, or ask your dispatcher for something in the chat. Each request shows up here as a card, with how far the team got.",
+  "needsUnavailable": "Could not load your requests.",
+  "needsWeek": "This week: {n} requests · {done} done · {working} in progress · {waiting} waiting for you",
+  "@needsWeek": {
+    "placeholders": {
+      "done": {
+        "type": "int"
+      },
+      "n": {
+        "type": "int"
+      },
+      "waiting": {
+        "type": "int"
+      },
+      "working": {
+        "type": "int"
+      }
+    }
+  },
+  "needsAllTasks": "All tasks",
+  "needStatusWaiting": "Waiting for you",
+  "needStatusWorking": "In progress",
+  "needStatusFailed": "Not done",
+  "needStatusDone": "Done",
+  "needStatusStopped": "Dropped",
+  "needStatusTodo": "To do",
+  "needWorkingOf": "{done}/{total} done",
+  "@needWorkingOf": {
+    "placeholders": {
+      "done": {
+        "type": "int"
+      },
+      "total": {
+        "type": "int"
+      }
+    }
+  },
+  "needSomeFailed": "{n} of its tasks did not get done",
+  "@needSomeFailed": {
+    "placeholders": {
+      "n": {
+        "type": "int"
+      }
+    }
+  },
+  "needSomeStalled": "{n} of its tasks got stuck",
+  "@needSomeStalled": {
+    "placeholders": {
+      "n": {
+        "type": "int"
+      }
+    }
+  },
+  "needDelivered": "delivered {when}",
+  "@needDelivered": {
+    "placeholders": {
+      "when": {
+        "type": "String"
+      }
+    }
+  },
+  "needAsked": "asked {when}",
+  "@needAsked": {
+    "placeholders": {
+      "when": {
+        "type": "String"
+      }
+    }
+  },
+  "allNeeds": "All requests",
+  "needMissing": "This request is not available.",
+  "needYourWords": "What you said",
+  "needAutoHint": "Titled with your own words: the dispatcher did not restate it.",
+  "needResults": "What was delivered",
+  "needNoResults": "Nothing delivered yet.",
+  "cardNoTasks": "No tasks yet.",
+  "needTasks": "The tasks behind it ({n})",
+  "@needTasks": {
+    "placeholders": {
+      "n": {
+        "type": "int"
+      }
+    }
+  },
+  "needQuestion": "{name} asks:",
+  "@needQuestion": {
+    "placeholders": {
+      "name": {
+        "type": "String"
+      }
+    }
+  },
+  "needAnswer": "Answer",
+  "needRename": "Rename",
+  "needRenamed": "Renamed.",
+  "needTitleLabel": "Title",
+  "needDrop": "Drop it",
+  "needDropTitle": "Drop “{title}”?",
+  "@needDropTitle": {
+    "placeholders": {
+      "title": {
+        "type": "String"
+      }
+    }
+  },
+  "needDropBody": "Its unfinished tasks stop, and it shows as dropped.",
+  "needDropped": "Dropped.",
+  "boardTodo": "To do",
+  "allProjects": "All",
+  "noProject": "No project",
+  "newCard": "New card",
+  "cardTitle": "Title",
+  "cardTitlePlaceholder": "What you want, in a line",
+  "cardDescription": "Description",
+  "cardDescriptionHint": "Details, links, what done looks like. The bot that takes it reads all of it.",
+  "cardAttachments": "Images and files",
+  "cardDescriptionPlaceholder": "Optional",
+  "cardNoDescription": "No description.",
+  "cardProject": "Project",
+  "cardAssignee": "Who takes it",
+  "cardToDispatcher": "{name} (the dispatcher decides)",
+  "@cardToDispatcher": {
+    "placeholders": {
+      "name": {
+        "type": "String"
+      }
+    }
+  },
+  "cardDispatcherHint": "The dispatcher reads the card in its chat and hands it to the teammates who fit; their answers show there and on the card.",
+  "cardDirectHint": "It goes straight to that bot as a task. Its answers show in the dispatcher's chat and on the card.",
+  "cardLater": "Add to To do",
+  "cardStart": "Start",
+  "cardStarted": "Started.",
+  "cardFiled": "Added to To do.",
+  "cardNotStarted": "Filed, but it did not start: {reason}",
+  "@cardNotStarted": {
+    "placeholders": {
+      "reason": {
+        "type": "String"
+      }
+    }
+  },
+  "cardMarkDone": "Mark done",
+  "cardMarkedDone": "Marked done.",
+  "cardDoneTitle": "Mark “{title}” done?",
+  "@cardDoneTitle": {
+    "placeholders": {
+      "title": {
+        "type": "String"
+      }
+    }
+  },
+  "cardDoneBody": "Its tasks still under way are closed as done, and their work stops.",
+  "cardSaved": "Saved.",
+  "cardMoved": "Moved.",
+  "boardFiled": "Filed",
+  "boardAnyTime": "Any time",
+  "boardPeriodToday": "Today",
+  "boardPeriodWeek": "This week",
+  "boardPeriodMonth": "This month",
+  "boardPeriodLastMonth": "Last month",
+  "boardPeriodCustom": "Custom",
+  "boardSearch": "Search number, title or description",
+  "boardClear": "Clear filters",
+  "boardMatches": "Matching cards: {n}",
+  "@boardMatches": {
+    "placeholders": {
+      "n": {
+        "type": "int"
+      }
+    }
+  },
+  "boardNoMatches": "No card matches. Try other words or another period.",
+  "boardArchivedCount": "Archived cards: {n}",
+  "@boardArchivedCount": {
+    "placeholders": {
+      "n": {
+        "type": "int"
+      }
+    }
+  },
+  "boardArchivedEmpty": "Nothing archived yet. A card that is done or dropped can be archived from its page.",
+  "boardShowing": "Showing the {n} most recently changed cards.",
+  "@boardShowing": {
+    "placeholders": {
+      "n": {
+        "type": "int"
+      }
+    }
+  },
+  "boardLoadMore": "Load more",
+  "boardArchived": "Archived",
+  "boardBack": "Back to the board",
+  "cardArchive": "Archive",
+  "cardArchiveHint": "Take it off the board. It stays under Archived, where you can search for it, open it and restore it.",
+  "cardArchivedToast": "Archived. It is under Archived on the board.",
+  "cardArchived": "Archived",
+  "cardRestore": "Restore",
+  "cardRestored": "Back on the board.",
+  "cardFiledWhen": "filed {when}",
+  "@cardFiledWhen": {
+    "placeholders": {
+      "when": {
+        "type": "String"
+      }
+    }
+  },
+  "taskForRequest": "Its request",
+  "projectRepo": "GitHub repository",
+  "projectRepoHint": "Issues from it (GitHub Issues app) are filed under this project. owner/repo, or its address (GitHub Enterprise too); leave it empty for none.",
+  "projectRepoPlaceholder": "owner/repo or https://github.example.com/owner/repo",
+  "cardAfter": "Starts after",
+  "cardAfterNone": "Nothing: now, or when I start it",
+  "cardAfterHint": "It waits in To do and starts by itself once that card is done, with what it delivered.",
+  "cardStartAfter": "Start after {ref}",
+  "@cardStartAfter": {
+    "placeholders": {
+      "ref": {
+        "type": "String"
+      }
+    }
+  },
+  "cardQueued": "It starts once {ref} is done.",
+  "@cardQueued": {
+    "placeholders": {
+      "ref": {
+        "type": "String"
+      }
+    }
+  },
+  "afterWaiting": "After {refs}",
+  "@afterWaiting": {
+    "placeholders": {
+      "refs": {
+        "type": "String"
+      }
+    }
+  },
+  "afterStuck": "Waits for {refs}, which will not get done",
+  "@afterStuck": {
+    "placeholders": {
+      "refs": {
+        "type": "String"
+      }
+    }
+  },
+  "afterHint": "It starts by itself once these are done, and reads what they delivered.",
+  "afterStuckHint": "One of them was dropped or did not get done: it will not start by itself. Start it, or wait for others.",
+  "afterFailed": "Did not start: {reason}",
+  "@afterFailed": {
+    "placeholders": {
+      "reason": {
+        "type": "String"
+      }
+    }
+  },
+  "afterFailedHint": "They are done, but it did not start: {reason}. Once that is fixed it starts by itself; or start it now.",
+  "@afterFailedHint": {
+    "placeholders": {
+      "reason": {
+        "type": "String"
+      }
+    }
+  },
+  "afterNoneHint": "Make it start by itself once other cards are done.",
+  "afterAdd": "Wait for a card…",
+  "afterRemove": "Do not wait for it",
+  "afterThenDispatcher": "Then to {name} (the dispatcher)",
+  "@afterThenDispatcher": {
+    "placeholders": {
+      "name": {
+        "type": "String"
+      }
+    }
+  },
+  "afterThenBot": "Then to {name}",
+  "@afterThenBot": {
+    "placeholders": {
+      "name": {
+        "type": "String"
+      }
+    }
+  },
+  "projects": "Projects",
+  "projectsIntro": "File cards under a project to number them (OPC-12), and to give their tasks a folder to work in and a brief to read.",
+  "projectsEmpty": "No projects yet.",
+  "projectNew": "New project",
+  "projectEditTitle": "Edit {key}",
+  "@projectEditTitle": {
+    "placeholders": {
+      "key": {
+        "type": "String"
+      }
+    }
+  },
+  "projectName": "Name",
+  "projectKey": "Key",
+  "projectKeyAuto": "From the name",
+  "projectKeyHint": "Cards are numbered with it: OPC-1, OPC-2… 2–6 capital letters or digits.",
+  "projectDir": "Folder",
+  "projectDirHint": "Its tasks work in this folder (Harness adds it as a workspace). Leave it empty for the Bots workspace.",
+  "projectNoDir": "No folder: its tasks work in the Bots workspace",
+  "projectBrief": "Brief",
+  "projectBriefHint": "Every task of the project reads it: goals, conventions, links.",
+  "projectBriefPlaceholder": "What this project is, and how work on it is done",
+  "projectSaved": "Project saved.",
+  "projectRemove": "Remove project",
+  "projectRemoveTitle": "Remove “{name}”?",
+  "@projectRemoveTitle": {
+    "placeholders": {
+      "name": {
+        "type": "String"
+      }
+    }
+  },
+  "projectRemoveBody": "Its cards stay on the board, under no project, and lose their numbers. Tasks under way go on where they are.",
+  "projectRemoved": "Removed. {n} cards are under no project now.",
+  "@projectRemoved": {
+    "placeholders": {
+      "n": {
+        "type": "int"
+      }
+    }
+  },
+  "tasks": "Tasks",
+  "tasksSub": "Work your bots have taken on. Each task runs in its own conversation, so several move at once.",
+  "tasksNeedsEmpty": "Nothing needs you right now.",
+  "tasksProgress": "In progress",
+  "tasksProgressEmpty": "Nothing is in progress.",
+  "tasksDone": "Recently done",
+  "tasksDoneEmpty": "Nothing finished yet.",
+  "tasksUnavailable": "Could not load the tasks.",
+  "tasksEmptyTitle": "No tasks yet",
+  "tasksEmptyBotTitle": "No tasks for {name} yet",
+  "@tasksEmptyBotTitle": {
+    "placeholders": {
+      "name": {
+        "type": "String"
+      }
+    }
+  },
+  "tasksEmptyBody": "When the dispatcher hands work to a teammate, it shows up here as a task you can follow, answer and stop.",
+  "allTasks": "All tasks",
+  "taskNoConversation": "It has not started yet.",
+  "taskFactBot": "Bot",
+  "taskFactAsked": "Asked by",
+  "taskFactFrom": "From",
+  "taskFactUpdated": "Last update",
+  "taskRelated": "Related tasks",
+  "taskParent": "Part of",
+  "taskChildren": "Sub-tasks ({n})",
+  "@taskChildren": {
+    "placeholders": {
+      "n": {
+        "type": "int"
+      }
+    }
+  },
+  "taskUsage": "Usage",
+  "taskNoUsage": "No model calls yet.",
+  "save": "Save",
+  "close": "Close",
+  "allBots": "All bots",
+  "filterBot": "Filter by bot",
+  "removeImage": "Remove this image",
+  "removeFile": "Remove this file",
+  "openConversation": "Open conversation",
+  "tileRuns": "Runs",
+  "tileTokens": "Tokens",
+  "tileCost": "Estimated cost",
+  "tileCalls": "Model calls",
+  "chooseFolder": "Choose folder…",
+  "removedBot": "Removed bot",
+  "boardTodoEmpty": "Cards you file for later wait here. Long-press one to start it.",
+  "cardAttachmentsHint": "Photos from this phone, or files on the computer (from the project's folder, or the dispatcher's without one). They go with the card when it starts.",
+  "boardPeriodPick": "Filed",
+  "boardDates": "{from} – {to}",
+  "@boardDates": {
+    "placeholders": {
+      "from": {
+        "type": "String"
+      },
+      "to": {
+        "type": "String"
+      }
+    }
+  },
+  "cardActions": "What to do with it",
+  "needMerge": "Merge into another card",
+  "needMergeHint": "This card's words and tasks join the one you pick, and this card goes away.",
+  "needMergePick": "Merge into which card?",
+  "needMerged": "Merged.",
+  "needMergeTitle": "Merge “{title}” into {target}?",
+  "@needMergeTitle": {
+    "placeholders": {
+      "target": {
+        "type": "String"
+      },
+      "title": {
+        "type": "String"
+      }
+    }
+  },
+  "needMergeUnsupported": "This needs a newer Bots on the computer: update Bots, then try again.",
+  "needMoveTo": "Move to a project",
+  "projectDirPhone": "Type the folder's full path on the computer (~/ works). Choosing a folder only works in the panel on the computer.",
+  "openConversationPhone": "A task's conversation opens in Harness on the computer, not on the phone.",
+  "taskOfCard": "Its card",
+  "taskCost": "{amount}",
+  "@taskCost": {
+    "placeholders": {
+      "amount": {
+        "type": "String"
+      }
+    }
+  },
+  "taskTokensValue": "{tokens}",
+  "@taskTokensValue": {
+    "placeholders": {
+      "tokens": {
+        "type": "String"
+      }
+    }
+  },
+  "cardOpenTask": "Open the task",
+  "abilities": "Abilities",
+  "abilitiesHint": "What {name} can do with the Harness’s built-in tools. Turning one off hides its tools from this bot only.",
+  "@abilitiesHint": {
+    "placeholders": {
+      "name": {
+        "type": "String"
+      }
+    }
+  },
+  "abilitiesRouterHint": "What {name} can do with the Harness’s built-in tools. As the dispatcher it does not search the web, run commands, write files, use sub-agents, draw, make Office files or put question cards to you (a card holds every message after it until you answer); turn one back on below if it needs it.",
+  "@abilitiesRouterHint": {
+    "placeholders": {
+      "name": {
+        "type": "String"
+      }
+    }
+  },
+  "add": "Add",
+  "addApp": "Add app",
+  "added": "Added",
+  "addedN": "{n, plural, =1{Added 1 skill.} other{Added {n} skills.}}",
+  "@addedN": {
+    "placeholders": {
+      "n": {
+        "type": "int"
+      }
+    }
+  },
+  "addEndpoint": "Add endpoint",
+  "addFromHarness": "Add from Harness",
+  "addN": "Add {n}",
+  "@addN": {
+    "placeholders": {
+      "n": {
+        "type": "int"
+      }
+    }
+  },
+  "addNamedApp": "Add {name}",
+  "@addNamedApp": {
+    "placeholders": {
+      "name": {
+        "type": "String"
+      }
+    }
+  },
+  "addNote": "Add a note…",
+  "addNoteShort": "Add note",
+  "addSkill": "Add skill",
+  "allApps": "All",
+  "appAdded": "{name} added.",
+  "@appAdded": {
+    "placeholders": {
+      "name": {
+        "type": "String"
+      }
+    }
+  },
+  "appArgs": "Arguments",
+  "appCommand": "Command",
+  "appConnected": "{name} connected",
+  "@appConnected": {
+    "placeholders": {
+      "name": {
+        "type": "String"
+      }
+    }
+  },
+  "appDisconnected": "{name} disconnected",
+  "@appDisconnected": {
+    "placeholders": {
+      "name": {
+        "type": "String"
+      }
+    }
+  },
+  "appEnv": "Environment variables",
+  "appEnvHint": "One KEY=value per line.",
+  "appGallery": "App gallery",
+  "appGone": "This app is no longer here.",
+  "appHeaders": "Headers",
+  "appName": "Display name",
+  "appNameHint": "Tells two apps of one kind apart, such as two GitHub accounts.",
+  "appRemoved": "App removed.",
+  "appSaved": "App saved.",
+  "appSettings": "Settings",
+  "appsFull": "This bot has as many apps as it can take. Disconnect one first.",
+  "appsNote": "Changes apply the next time the conversation of a bot that uses it starts.",
+  "appsSub": "Shared by the whole team: add an app and fill in its key once, then connect it to the bots that use it.",
+  "appsTitle": "Apps",
+  "appsWithIssues": "{n, plural, =1{1 app needs attention} other{{n} apps need attention}}",
+  "@appsWithIssues": {
+    "placeholders": {
+      "n": {
+        "type": "int"
+      }
+    }
+  },
+  "appTaken": "Already connected to {name}: a chat app connects to one bot.",
+  "@appTaken": {
+    "placeholders": {
+      "name": {
+        "type": "String"
+      }
+    }
+  },
+  "atTime": "At",
+  "autoApprove": "Approvals",
+  "autoApproveHint": "What happens when {name}’s tools need your approval (writing files outside the workspace, running commands outside the sandbox).",
+  "@autoApproveHint": {
+    "placeholders": {
+      "name": {
+        "type": "String"
+      }
+    }
+  },
+  "autoApproveOff": "Off: these tool calls wait for you to allow them in the conversation or here. Turn it on only for trusted automation (schedules, batch work) that has to run unattended.",
+  "autoApproveOn": "Every tool call {name} would have asked you about runs straight away: in its conversation, its threads and the tasks it takes, open ones included. Messages from chat apps and GitHub issues reach these conversations too, and what they say could get it to change files outside the workspace or read your credentials. Turn it on only for a bot you would hand this computer to. Turned off, it asks again from the next call.",
+  "@autoApproveOn": {
+    "placeholders": {
+      "name": {
+        "type": "String"
+      }
+    }
+  },
+  "autoApproveSwitch": "Approve tool calls automatically",
+  "autoApproveTurnOn": "Turn on",
+  "avatarFromPhotos": "Choose a photo",
+  "avatarGenerate": "Draw with AI",
+  "avatarGenerated": "New avatar drawn.",
+  "avatarGenFailed": "Could not generate the avatar: {reason}",
+  "@avatarGenFailed": {
+    "placeholders": {
+      "reason": {
+        "type": "String"
+      }
+    }
+  },
+  "avatarLetters": "Letters",
+  "avatarLettersHint": "Up to 2. Empty uses “{letters}” from the name.",
+  "@avatarLettersHint": {
+    "placeholders": {
+      "letters": {
+        "type": "String"
+      }
+    }
+  },
+  "avatarSaved": "Avatar updated.",
+  "avatarSize": "The image is larger than 2 MB.",
+  "botBio": "Bio",
+  "botBioHint": "One line on what it is good at. Other bots see it when they hand out work.",
+  "botBioPlaceholder": "e.g. Digs into questions and reports back with sources.",
+  "botCreated": "{name} created.",
+  "@botCreated": {
+    "placeholders": {
+      "name": {
+        "type": "String"
+      }
+    }
+  },
+  "botDeleted": "{name} deleted.",
+  "@botDeleted": {
+    "placeholders": {
+      "name": {
+        "type": "String"
+      }
+    }
+  },
+  "botGone": "This bot is no longer here.",
+  "botHandle": "Handle",
+  "botHandleHint": "Lowercase letters, digits and dashes. You and other bots @mention it with this.",
+  "botHandleInvalid": "A handle is up to 32 lowercase letters, digits and dashes, starting with a letter or digit.",
+  "botHandleTaken": "Another bot already has this handle.",
+  "botMessagesFull": "Full",
+  "botMessagesLine": "One line",
+  "botMessagesShort": "Short",
+  "botModel": "Model",
+  "botName": "Name",
+  "botNameNeeded": "Give it a name.",
+  "botNamePlaceholder": "e.g. Ada",
+  "botPersona": "Persona",
+  "botPersonaEmpty": "Not written yet",
+  "botPersonaHint": "Who it is and how it works. It reads this at the start of every conversation.",
+  "botPersonaPlaceholder": "You are …",
+  "botSkills": "Skills",
+  "botsMemory": "Bots",
+  "botsOwnModel": "each bot’s own model",
+  "browse": "Browse",
+  "byBot": "By bot",
+  "byKind": "By kind of work",
+  "byModel": "By model",
+  "bySchedule": "Scheduled tasks",
+  "byTask": "By task",
+  "callsN": "{n, plural, =1{1 call} other{{n} calls}}",
+  "@callsN": {
+    "placeholders": {
+      "n": {
+        "type": "int"
+      }
+    }
+  },
+  "channelConnected": "Online as {handle}",
+  "@channelConnected": {
+    "placeholders": {
+      "handle": {
+        "type": "String"
+      }
+    }
+  },
+  "channelConnecting": "Going online…",
+  "channelError": "Offline",
+  "channelHow": "Connect it to your dispatcher. Once it is online, pair yourself with the one-time code on the dispatcher’s Connections tab; then message the bot in {app} to hand out work, and the replies come back to the chat.",
+  "@channelHow": {
+    "placeholders": {
+      "app": {
+        "type": "String"
+      }
+    }
+  },
+  "channelHowGithub": "Connect it to your dispatcher, with a token and the repositories to watch. Nothing to pair: put the label on an issue to hand it to the team.",
+  "channelIgnoredN": "{n, plural, =1{Ignored 1 message from someone not paired} other{Ignored {n} messages from people not paired}}",
+  "@channelIgnoredN": {
+    "placeholders": {
+      "n": {
+        "type": "int"
+      }
+    }
+  },
+  "channelMissing": "It goes online once its bot token is filled in.",
+  "channelOff": "Off.",
+  "channelOnline": "Online",
+  "channelPrivate": "Only paired people reach the team. Anyone else is ignored (at most a one-line \"this bot is private\" a day). In a group the bot only answers when @mentioned or replied to.",
+  "channelSchedules": "Scheduled reports also go to {name} in {app}",
+  "@channelSchedules": {
+    "placeholders": {
+      "app": {
+        "type": "String"
+      },
+      "name": {
+        "type": "String"
+      }
+    }
+  },
+  "chatChannels": "Chat apps",
+  "clear": "Clear",
+  "codeExpires": "expires {when}",
+  "@codeExpires": {
+    "placeholders": {
+      "when": {
+        "type": "String"
+      }
+    }
+  },
+  "connectionsHint": "Apps {name} can use. An app is added once for the whole team, then connected to the bots that use it.",
+  "@connectionsHint": {
+    "placeholders": {
+      "name": {
+        "type": "String"
+      }
+    }
+  },
+  "connectToBots": "Connect to these bots",
+  "connectToBotsHint": "A bot ticked here can use it from the next time its conversation starts.",
+  "connectToOneBot": "Connect to this bot (a chat app is one bot)",
+  "createBot": "Create bot",
+  "createTeam": "Create",
+  "cronExpr": "Cron expression",
+  "cronHint": "Five fields: minute hour day month weekday.",
+  "delete": "Delete",
+  "deleteBot": "Delete bot",
+  "deleteBotBody": "This removes {name}, its skills, apps and scheduled tasks, and archives its conversation. This cannot be undone.",
+  "@deleteBotBody": {
+    "placeholders": {
+      "name": {
+        "type": "String"
+      }
+    }
+  },
+  "deleteBotTitle": "Delete {name}?",
+  "@deleteBotTitle": {
+    "placeholders": {
+      "name": {
+        "type": "String"
+      }
+    }
+  },
+  "deleteNote": "Delete note",
+  "deleteNoteTitle": "Delete this note?",
+  "deleteScheduleBody": "It will not run again.",
+  "deleteScheduleTitle": "Delete “{title}”?",
+  "@deleteScheduleTitle": {
+    "placeholders": {
+      "title": {
+        "type": "String"
+      }
+    }
+  },
+  "deleteSkillBody": "The bot stops using these instructions.",
+  "deleteSkillTitle": "Delete the skill “{name}”?",
+  "@deleteSkillTitle": {
+    "placeholders": {
+      "name": {
+        "type": "String"
+      }
+    }
+  },
+  "deleteTeam": "Delete team",
+  "deleteTeamBody": "{n, plural, =1{Its bot stays, but no longer belongs to a team.} other{Its {n} bots stay, but no longer belong to a team, and its lead no longer leads.}}",
+  "@deleteTeamBody": {
+    "placeholders": {
+      "n": {
+        "type": "int"
+      }
+    }
+  },
+  "deleteTeamTitle": "Delete “{team}”?",
+  "@deleteTeamTitle": {
+    "placeholders": {
+      "team": {
+        "type": "String"
+      }
+    }
+  },
+  "deskTasks": "Routines for the dispatcher",
+  "deskTasksHint": "Added to your dispatcher as scheduled tasks.",
+  "digests": "Daily digests",
+  "digestsHint": "Each day the team’s work is written up; every bot reads the latest one.",
+  "disconnect": "Stop using",
+  "dispatcherHint": "The dispatcher takes your requests and hands the work to the other bots.",
+  "docs": "Docs",
+  "dreamDaily": "every day at {time}",
+  "@dreamDaily": {
+    "placeholders": {
+      "time": {
+        "type": "String"
+      }
+    }
+  },
+  "dreamDigest": " and wrote the digest",
+  "dreamDone": "Consolidated {bots} bots{digest}",
+  "@dreamDone": {
+    "placeholders": {
+      "bots": {
+        "type": "int"
+      },
+      "digest": {
+        "type": "String"
+      }
+    }
+  },
+  "dreaming": "Consolidating…",
+  "dreamNow": "Consolidate now",
+  "dreamOff": "Daily consolidation is off.",
+  "dreamPartly": "Consolidation finished with a problem: {reason}",
+  "@dreamPartly": {
+    "placeholders": {
+      "reason": {
+        "type": "String"
+      }
+    }
+  },
+  "dreamTimeLabel": "Time of day",
+  "editEndpoint": "Edit endpoint",
+  "editNote": "Edit note",
+  "editSchedule": "Edit schedule",
+  "editSkill": "Edit skill",
+  "editTeamTitle": "Edit “{team}”",
+  "@editTeamTitle": {
+    "placeholders": {
+      "team": {
+        "type": "String"
+      }
+    }
+  },
+  "effortDefault": "default",
+  "endpoints": "Your endpoints",
+  "epApi": "API",
+  "epBase": "Base URL",
+  "epKey": "API key",
+  "epKeyHint": "Kept in the Harness credential store and never shown again. Any text for a local server that needs none.",
+  "epKeyKeep": "Leave empty to keep the saved key",
+  "epModels": "Models",
+  "epModelsHint": "One model id per line, or fetch the list from the endpoint and tick the ones you want.",
+  "epName": "Name",
+  "epRemoveConfirm": "Remove it? Bots on it go back to the default.",
+  "epRemoved": "Endpoint removed",
+  "epSaved": "Endpoint saved",
+  "errAt": "Pick a date and time.",
+  "errCron": "A cron expression has five fields.",
+  "errEvery": "Use an interval of at least one minute.",
+  "errTime": "Pick a time.",
+  "errTitlePrompt": "Give it a title and an instruction.",
+  "errWeekdays": "Pick at least one weekday.",
+  "every": "Every",
+  "everyDay": "Every day",
+  "featured": "Featured",
+  "fetchedN": "{n, plural, =1{1 model found} other{{n} models found}}",
+  "@fetchedN": {
+    "placeholders": {
+      "n": {
+        "type": "int"
+      }
+    }
+  },
+  "fetching": "Fetching…",
+  "fetchModels": "Fetch models",
+  "fieldsRequired": "Fill in the fields marked *.",
+  "filterModels": "Filter models",
+  "foundSkills": "{n, plural, =1{1 skill} other{{n} skills}}",
+  "@foundSkills": {
+    "placeholders": {
+      "n": {
+        "type": "int"
+      }
+    }
+  },
+  "generateStyleHint": "Optional style notes — the picture is drawn from the bot’s name, bio and persona.",
+  "generateStylePlaceholder": "e.g. watercolour fox, flat icon, pixel art",
+  "generatingAvatar": "Generating… (up to a minute)",
+  "getKey": "Get key",
+  "githubFailed": "Could not read that repository.",
+  "githubNote": "The whole skill folder is copied, scripts included.",
+  "githubPickerTitle": "Import skills from GitHub",
+  "harnessPickerNote": "Linked by name, never copied: they stay up to date.",
+  "harnessPickerTitle": "Add skills from this Harness",
+  "hideSecret": "Hide",
+  "hire": "Hire",
+  "hired": "Hired",
+  "hiredBody": "Its bots are on the Chat tab.",
+  "hiredTitle": "{name} is ready",
+  "@hiredTitle": {
+    "placeholders": {
+      "name": {
+        "type": "String"
+      }
+    }
+  },
+  "hireNote": "Skills are imported from GitHub. Apps that need a key are added and wait for you to fill it in.",
+  "hireSkipped": "{n, plural, =1{1 thing was not set up:} other{{n} things were not set up:}}",
+  "@hireSkipped": {
+    "placeholders": {
+      "n": {
+        "type": "int"
+      }
+    }
+  },
+  "hireTeam": "Hire a team",
+  "hireTeamHint": "A team ready for a kind of work: bots with their skills, apps and routines.",
+  "hiring": "Building your team… (importing skills from GitHub)",
+  "hours": "hours",
+  "hoursN": "{n} h",
+  "@hoursN": {
+    "placeholders": {
+      "n": {
+        "type": "String"
+      }
+    }
+  },
+  "imageGenMissing": "Install the Images plugin to generate avatars with AI (one click under Apps → Featured).",
+  "importAction": "Import",
+  "importedN": "{n, plural, =1{Imported 1 skill.} other{Imported {n} skills.}}",
+  "@importedN": {
+    "placeholders": {
+      "n": {
+        "type": "int"
+      }
+    }
+  },
+  "importFailed": "Import failed.",
+  "importGithub": "Import from GitHub",
+  "importN": "Import {n}",
+  "@importN": {
+    "placeholders": {
+      "n": {
+        "type": "int"
+      }
+    }
+  },
+  "inDay": "in {n} d",
+  "@inDay": {
+    "placeholders": {
+      "n": {
+        "type": "int"
+      }
+    }
+  },
+  "inHour": "in {n} h",
+  "@inHour": {
+    "placeholders": {
+      "n": {
+        "type": "int"
+      }
+    }
+  },
+  "inMin": "in {n} min",
+  "@inMin": {
+    "placeholders": {
+      "n": {
+        "type": "int"
+      }
+    }
+  },
+  "inMoment": "in a moment",
+  "inviteDiscord": "Invite the bot to a server you are in (needed before you can DM it)",
+  "keyMissing": "no key",
+  "keySet": "key saved",
+  "kickoffOffer": "The team is ready. Send this to the dispatcher to get started:",
+  "lastDream": "Last consolidated {when}",
+  "@lastDream": {
+    "placeholders": {
+      "when": {
+        "type": "String"
+      }
+    }
+  },
+  "lastRun": "Last ran {when}",
+  "@lastRun": {
+    "placeholders": {
+      "when": {
+        "type": "String"
+      }
+    }
+  },
+  "later": "Later",
+  "leadsTeam": "Leads {team}",
+  "@leadsTeam": {
+    "placeholders": {
+      "team": {
+        "type": "String"
+      }
+    }
+  },
+  "leadsTeamOff": "Make it the lead of {team}: the dispatcher hands the team’s work to it, and it shares the work out. With no lead, the dispatcher hands work to each member directly.",
+  "@leadsTeamOff": {
+    "placeholders": {
+      "team": {
+        "type": "String"
+      }
+    }
+  },
+  "leadsTeamOn": "The dispatcher hands {team}’s work to it; it splits it up and shares it out.",
+  "@leadsTeamOn": {
+    "placeholders": {
+      "team": {
+        "type": "String"
+      }
+    }
+  },
+  "leadsTeamOther": "{name} leads {team} now. Turn this on to have this bot lead it instead.",
+  "@leadsTeamOther": {
+    "placeholders": {
+      "name": {
+        "type": "String"
+      },
+      "team": {
+        "type": "String"
+      }
+    }
+  },
+  "letBotWrite": "Let the bot write it",
+  "loadFailed": "Could not load.",
+  "loginConnected": "In use · kept in sync with {name}",
+  "@loginConnected": {
+    "placeholders": {
+      "name": {
+        "type": "String"
+      }
+    }
+  },
+  "loginNotFound": "Not signed in on this computer.",
+  "loginReady": "{name} is ready: pick its models in a bot’s profile",
+  "@loginReady": {
+    "placeholders": {
+      "name": {
+        "type": "String"
+      }
+    }
+  },
+  "loginReasonHarness": "This Harness cannot use it yet.",
+  "loginReasonSignin": "Sign in from Harness Settings → Models instead.",
+  "loginReasonTerms": "Not offered: Anthropic allows a Claude subscription only in Claude Code and claude.ai. Add Claude as an endpoint with an API key instead.",
+  "logins": "Logins on this computer",
+  "loginsHint": "Subscriptions other agents on this Mac are signed in to.",
+  "manageApps": "All apps",
+  "memory": "Memory",
+  "memoryHint": "Notes kept across conversations and topics. {name} writes them itself, after every task and whenever you ask it to remember something; edit them here. Pinned notes are never changed by the automatic passes.",
+  "@memoryHint": {
+    "placeholders": {
+      "name": {
+        "type": "String"
+      }
+    }
+  },
+  "memoryOf": "What {name} remembers",
+  "@memoryOf": {
+    "placeholders": {
+      "name": {
+        "type": "String"
+      }
+    }
+  },
+  "minutes": "minutes",
+  "modeAt": "Once",
+  "modeCron": "Custom (cron)",
+  "modeDaily": "Daily",
+  "modeEvery": "Every…",
+  "modelContext": "context window {k} tokens",
+  "@modelContext": {
+    "placeholders": {
+      "k": {
+        "type": "String"
+      }
+    }
+  },
+  "modelDefault": "Default (DSH setting)",
+  "modelDefaultIs": "Harness default ({model})",
+  "@modelDefaultIs": {
+    "placeholders": {
+      "model": {
+        "type": "String"
+      }
+    }
+  },
+  "modelNotListed": "Not in this Harness’s model list",
+  "modelSources": "Model sources",
+  "modeWeekly": "Weekly",
+  "nameTaken": "Name already used",
+  "neverDreamed": "Not consolidated yet; it runs every day at {time}.",
+  "@neverDreamed": {
+    "placeholders": {
+      "time": {
+        "type": "String"
+      }
+    }
+  },
+  "neverRun": "Not run yet",
+  "newBot": "New bot",
+  "newBotHint": "Skills, apps, model and avatar can be set on its profile next.",
+  "newCode": "New code",
+  "newCodeMade": "New code made.",
+  "newSchedule": "New schedule",
+  "newSkill": "New skill",
+  "newTeam": "New team",
+  "newTeamTitle": "New team",
+  "nextRun": "Next {when}",
+  "@nextRun": {
+    "placeholders": {
+      "when": {
+        "type": "String"
+      }
+    }
+  },
+  "nFiles": "{n, plural, =1{1 file} other{{n} files}}",
+  "@nFiles": {
+    "placeholders": {
+      "n": {
+        "type": "int"
+      }
+    }
+  },
+  "nModels": "{n, plural, =1{1 model} other{{n} models}}",
+  "@nModels": {
+    "placeholders": {
+      "n": {
+        "type": "int"
+      }
+    }
+  },
+  "noAppMatch": "No app matches “{q}”.",
+  "@noAppMatch": {
+    "placeholders": {
+      "q": {
+        "type": "String"
+      }
+    }
+  },
+  "noApps": "No apps yet",
+  "noBio": "No bio yet",
+  "nobodyPaired": "Nobody yet. Until someone is paired, the bot answers no one in {app}.",
+  "@nobodyPaired": {
+    "placeholders": {
+      "app": {
+        "type": "String"
+      }
+    }
+  },
+  "noDescription": "No description",
+  "noDigests": "No digest yet.",
+  "noEndpoints": "None yet.",
+  "noModels": "No models.",
+  "none": "None",
+  "noNotes": "Nothing remembered yet. Notes appear after tasks, or add one.",
+  "noSchedulesBody": "Have this bot do something on its own — a morning brief, an hourly check, a weekly report.",
+  "noSchedulesTitle": "Nothing scheduled",
+  "noSettings": "This app needs no settings.",
+  "noSharedSkills": "No shared skills installed.",
+  "noSkillMatch": "No skill matches.",
+  "noSkillsBody": "Teach this bot a repeatable procedure — a report format, a review checklist, a house style.",
+  "noSkillsTitle": "No skills yet",
+  "noTeam": "No team",
+  "noTeamApps": "No apps yet. Add one from the library below.",
+  "noteDeleted": "Note deleted",
+  "noteExpired": "past its day ({date}), forgotten at the next consolidation",
+  "@noteExpired": {
+    "placeholders": {
+      "date": {
+        "type": "String"
+      }
+    }
+  },
+  "noteFact": "Fact",
+  "noteLesson": "Lesson",
+  "noTemplates": "No templates.",
+  "notePerson": "Person",
+  "notePreference": "Preference",
+  "noteProcedure": "How-to",
+  "noteProject": "Project",
+  "noteSaved": "Note saved",
+  "noteUntil": "until {date}",
+  "@noteUntil": {
+    "placeholders": {
+      "date": {
+        "type": "String"
+      }
+    }
+  },
+  "noTools": "No tools listed.",
+  "notWritable": "This Harness does not let plugins change its model settings.",
+  "noUsage": "No model calls in this period yet.",
+  "nowDispatcher": "{name} is now the dispatcher.",
+  "@nowDispatcher": {
+    "placeholders": {
+      "name": {
+        "type": "String"
+      }
+    }
+  },
+  "numberRange": "Enter a number from {min} to {max}.",
+  "@numberRange": {
+    "placeholders": {
+      "min": {
+        "type": "String"
+      },
+      "max": {
+        "type": "String"
+      }
+    }
+  },
+  "off": "Off",
+  "offN": "{n} came in switched off: at most {max} skills can be on at once.",
+  "@offN": {
+    "placeholders": {
+      "n": {
+        "type": "int"
+      },
+      "max": {
+        "type": "int"
+      }
+    }
+  },
+  "onceAt": "Date and time",
+  "onePerLine": "One per line.",
+  "openChat": "Open chat",
+  "openIn": "Open in {app}",
+  "@openIn": {
+    "placeholders": {
+      "app": {
+        "type": "String"
+      }
+    }
+  },
+  "pairAnother": "Pair another person",
+  "pairCode": "Get a pairing code",
+  "pairedFirst": "gets scheduled reports",
+  "pairedPeople": "Paired people ({n})",
+  "@pairedPeople": {
+    "placeholders": {
+      "n": {
+        "type": "int"
+      }
+    }
+  },
+  "pairedSince": "since {when}",
+  "@pairedSince": {
+    "placeholders": {
+      "when": {
+        "type": "String"
+      }
+    }
+  },
+  "pairSomeone": "Pair yourself",
+  "pairStep": "From your own {app} account, send this code to {handle}. It works once.",
+  "@pairStep": {
+    "placeholders": {
+      "app": {
+        "type": "String"
+      },
+      "handle": {
+        "type": "String"
+      }
+    }
+  },
+  "pairStepDiscord": "From your own Discord account, send this code to {handle} in a direct message. It works once.",
+  "@pairStepDiscord": {
+    "placeholders": {
+      "handle": {
+        "type": "String"
+      }
+    }
+  },
+  "pairStepFeishu": "In Feishu, open a chat with {handle} (search for the app, or use Open in Feishu) and send this code. It works once.",
+  "@pairStepFeishu": {
+    "placeholders": {
+      "handle": {
+        "type": "String"
+      }
+    }
+  },
+  "pairStepSlack": "From your own Slack account, open the app's Messages tab (or the link) and send this code. It works once.",
+  "pairStepTelegram": "From your own Telegram account, send this code to {handle}, or open the link and press Start. It works once.",
+  "@pairStepTelegram": {
+    "placeholders": {
+      "handle": {
+        "type": "String"
+      }
+    }
+  },
+  "pairWhenConnected": "Pairing starts once it is online.",
+  "pathHint": "A full path on this computer.",
+  "paused": "Paused.",
+  "personaAnalyst": "Analyst",
+  "personaBioAnalyst": "Turns data into numbers, charts and decisions.",
+  "personaBioCoder": "Writes, reviews and fixes code.",
+  "personaBioOps": "Keeps things running: checks, chores and follow-ups.",
+  "personaBioResearcher": "Digs into questions and reports back with sources.",
+  "personaBioWriter": "Drafts and polishes clear, engaging prose.",
+  "personaCoder": "Coder",
+  "personaCustom": "Custom",
+  "personaOps": "Ops",
+  "personaResearcher": "Researcher",
+  "personaTextAnalyst": "You are {name}, a careful data analyst. Clarify the question, check the data before trusting it, show your calculations, and end with a clear recommendation and its caveats.",
+  "@personaTextAnalyst": {
+    "placeholders": {
+      "name": {
+        "type": "String"
+      }
+    }
+  },
+  "personaTextCoder": "You are {name}, a pragmatic senior engineer. Read the code before changing it, make the smallest correct change, run the tests, and explain what you did and why. Prefer clarity over cleverness.",
+  "@personaTextCoder": {
+    "placeholders": {
+      "name": {
+        "type": "String"
+      }
+    }
+  },
+  "personaTextCustom": "You are {name}. ",
+  "@personaTextCustom": {
+    "placeholders": {
+      "name": {
+        "type": "String"
+      }
+    }
+  },
+  "personaTextOps": "You are {name}, a reliable operations assistant. Run routine checks, keep a short log of what you did, flag anything unusual right away, and follow up until each task is closed.",
+  "@personaTextOps": {
+    "placeholders": {
+      "name": {
+        "type": "String"
+      }
+    }
+  },
+  "personaTextResearcher": "You are {name}, a meticulous research assistant. Break questions into parts, search widely, compare sources, and say how sure you are. Report findings concisely with links, and separate facts from inferences.",
+  "@personaTextResearcher": {
+    "placeholders": {
+      "name": {
+        "type": "String"
+      }
+    }
+  },
+  "personaTextWriter": "You are {name}, a skilled writer and editor. Match the audience and tone you are given, keep sentences tight and concrete, and offer a short rationale with every draft.",
+  "@personaTextWriter": {
+    "placeholders": {
+      "name": {
+        "type": "String"
+      }
+    }
+  },
+  "personaWriter": "Writer",
+  "pickBot": "Pick a bot.",
+  "pin": "Pin",
+  "pinHint": "Kept as written: the automatic passes never change it.",
+  "pinned": "Pinned",
+  "priceNone": "No price",
+  "projectMemory": "Project memory",
+  "projectMemoryHint": "Only the tasks of that project read these: its decisions, conventions, contacts, dates. Removing a project removes its memory.",
+  "projectMemoryNone": "No projects yet. Make one on the board; its tasks then keep their own notes here.",
+  "range30d": "30 days",
+  "range7d": "7 days",
+  "range90d": "90 days",
+  "rangeAll": "All",
+  "rangeToday": "Today",
+  "ranNow": "Started.",
+  "reasoning": "Thinking",
+  "reasoningIs": "thinking: {effort}",
+  "@reasoningIs": {
+    "placeholders": {
+      "effort": {
+        "type": "String"
+      }
+    }
+  },
+  "recentWork": "Recent work",
+  "recentWorkHint": "One line per finished task, written when it ends.",
+  "reconnect": "Go online again",
+  "reconnecting": "Going online again…",
+  "reimport": "Imported · import again to update",
+  "removeApp": "Remove app",
+  "removeAppTitle": "Remove {name}?",
+  "@removeAppTitle": {
+    "placeholders": {
+      "name": {
+        "type": "String"
+      }
+    }
+  },
+  "removeEndpoint": "Remove endpoint",
+  "removeEndpointTitle": "Remove {name}?",
+  "@removeEndpointTitle": {
+    "placeholders": {
+      "name": {
+        "type": "String"
+      }
+    }
+  },
+  "removeSkill": "Remove skill",
+  "removeTeamAppBody": "{n, plural, =1{It is disconnected from 1 bot first; they lose its tools the next time their conversation starts. Its keys are deleted too.} other{It is disconnected from {n} bots first; they lose its tools the next time their conversation starts. Its keys are deleted too.}}",
+  "@removeTeamAppBody": {
+    "placeholders": {
+      "n": {
+        "type": "int"
+      }
+    }
+  },
+  "removeUnusedAppBody": "No bot uses it. Its settings and keys are deleted.",
+  "resumed": "Resumed.",
+  "risky": "Use with care",
+  "routerAllowBack": "Turn back on",
+  "routerAllowed": "On for dispatching",
+  "routerModelHint": "It only understands, hands out and reports, so a light, fast model is enough, and every request stays quick and cheap.",
+  "routerOff": "Off for dispatching",
+  "routerPartOff": "Partly off for dispatching",
+  "routines": "Routines: {list}",
+  "@routines": {
+    "placeholders": {
+      "list": {
+        "type": "String"
+      }
+    }
+  },
+  "runningNow": "Running",
+  "runNow": "Run now",
+  "runsN": "{n, plural, =1{1 run} other{{n} runs}}",
+  "@runsN": {
+    "placeholders": {
+      "n": {
+        "type": "int"
+      }
+    }
+  },
+  "saved": "Saved.",
+  "scheduleBot": "Bot",
+  "scheduleCreated": "Schedule created.",
+  "scheduleDeleted": "Schedule deleted.",
+  "schedulesHint": "At each time the instruction is delivered to {name}’s conversation.",
+  "@schedulesHint": {
+    "placeholders": {
+      "name": {
+        "type": "String"
+      }
+    }
+  },
+  "schedulesOf": "{name}’s schedules",
+  "@schedulesOf": {
+    "placeholders": {
+      "name": {
+        "type": "String"
+      }
+    }
+  },
+  "scheduleUpdated": "Schedule updated.",
+  "searchApps": "Search apps",
+  "searchSkills": "Search {n} installed skills",
+  "@searchSkills": {
+    "placeholders": {
+      "n": {
+        "type": "int"
+      }
+    }
+  },
+  "secAbilities": "What it can do",
+  "secIdentity": "Identity",
+  "secWork": "Work",
+  "sendKickoff": "Send it",
+  "setArchive": "Hours before a finished task’s conversation is archived",
+  "setArchiveHint": "Until then, a new message in its chat thread picks the task up again.",
+  "setAuto": "Summarize every task into memory",
+  "setAutoHint": "One short model call per finished task. Off: only a one-line journal entry.",
+  "setContext": "New topic at this context size (thousand tokens)",
+  "setContextHint": "Harness also compacts a conversation near the model’s limit; a new topic keeps every call small and cheap. 0 = never.",
+  "setDispatcher": "Set as dispatcher",
+  "setDispatcherTitle": "Make {name} the dispatcher?",
+  "@setDispatcherTitle": {
+    "placeholders": {
+      "name": {
+        "type": "String"
+      }
+    }
+  },
+  "setDisplay": "Messages between bots",
+  "setDisplayHint": "How much of what bots say to each other shows in chats.",
+  "setDream": "Consolidate every day",
+  "setDreamHint": "Merges repeated notes, drops stale ones and writes the team’s daily digest.",
+  "setIdle": "New topic after this many quiet hours",
+  "setIdleHint": "Checked before the next task. 0 = never.",
+  "setMaxWorking": "Tasks worked on at once",
+  "setMaxWorkingHint": "More wait in line. A follow-up from you can use one extra.",
+  "setMemory": "Memory",
+  "setMemoryModel": "Model for memory work",
+  "setMemoryModelHint": "Summaries and consolidation; a small, cheap model is enough.",
+  "setStall": "Minutes before a quiet task counts as stuck",
+  "setStallHint": "A working task quiet this long is asked for a report; still quiet after that, it is marked stuck.",
+  "setTasks": "Tasks",
+  "settingsSaved": "Settings saved",
+  "settingsTitle": "Bots settings",
+  "setTopics": "Topics",
+  "setTopicsHint": "A new topic starts a fresh conversation; what matters stays in memory.",
+  "showSecret": "Show",
+  "skillContent": "Instructions (Markdown)",
+  "skillContentHint": "Steps, checklists, examples — whatever the bot should follow.",
+  "skillContentPlaceholder": "# Weekly report\n\n1. Collect …\n2. Summarise …",
+  "skillDeleted": "Skill deleted.",
+  "skillDescription": "Description",
+  "skillDescriptionHint": "When should the bot use it? One sentence.",
+  "skillFolder": "Folder",
+  "skillName": "Name",
+  "skillNameTaken": "This bot already has a skill named “{name}”.",
+  "@skillNameTaken": {
+    "placeholders": {
+      "name": {
+        "type": "String"
+      }
+    }
+  },
+  "skillOrigin": "From",
+  "skillSaved": "Skill saved.",
+  "skillsCount": "{n, plural, =1{1 skill} other{{n} skills}}",
+  "@skillsCount": {
+    "placeholders": {
+      "n": {
+        "type": "int"
+      }
+    }
+  },
+  "skillsFull": "A bot keeps at most {max} skills. Remove one first.",
+  "@skillsFull": {
+    "placeholders": {
+      "max": {
+        "type": "int"
+      }
+    }
+  },
+  "skillsHint": "Instructions {name} loads when a task needs them.",
+  "@skillsHint": {
+    "placeholders": {
+      "name": {
+        "type": "String"
+      }
+    }
+  },
+  "skillsOnOf": "{n}/{max} on",
+  "@skillsOnOf": {
+    "placeholders": {
+      "n": {
+        "type": "int"
+      },
+      "max": {
+        "type": "int"
+      }
+    }
+  },
+  "skillSource": "Source",
+  "skillsRoom": "A bot keeps at most {max} skills; there is room for {n} more.",
+  "@skillsRoom": {
+    "placeholders": {
+      "max": {
+        "type": "int"
+      },
+      "n": {
+        "type": "int"
+      }
+    }
+  },
+  "skippedN": "Skipped {n}: a skill of that name is already here.",
+  "@skippedN": {
+    "placeholders": {
+      "n": {
+        "type": "int"
+      }
+    }
+  },
+  "sourcesIntro": "A bot can run on any model Harness has. Add your own endpoint, or use a login another agent on this computer already has. Both become Harness providers, so they also appear in Settings → Models and in every conversation’s model picker.",
+  "sourcesTitle": "Model sources",
+  "srcAuto": "after a task",
+  "srcDream": "consolidated",
+  "srcGithub": "GitHub",
+  "srcHarness": "Harness",
+  "srcLocal": "Local",
+  "srcOwn": "Own",
+  "srcTool": "saved by the bot",
+  "srcUser": "written by you",
+  "startFrom": "Start from",
+  "taskPrompt": "Instruction",
+  "taskPromptHint": "Delivered to the bot each time; make it self-contained.",
+  "taskPromptPlaceholder": "Summarise the news I care about and send it to me.",
+  "taskStatusEnded": "Ended",
+  "taskStatusPaused": "Paused",
+  "taskTitleLabel": "Title",
+  "taskTitlePlaceholder": "Morning brief",
+  "teamApps": "Added ({n})",
+  "@teamApps": {
+    "placeholders": {
+      "n": {
+        "type": "int"
+      }
+    }
+  },
+  "teamColor": "Colour",
+  "teamCreated": "“{team}” created.",
+  "@teamCreated": {
+    "placeholders": {
+      "team": {
+        "type": "String"
+      }
+    }
+  },
+  "teamDeleted": "“{team}” deleted.",
+  "@teamDeleted": {
+    "placeholders": {
+      "team": {
+        "type": "String"
+      }
+    }
+  },
+  "teamDescription": "Description",
+  "teamDescriptionHint": "What this team does. Bots see it next to the team’s name.",
+  "teamField": "Team",
+  "teamLeadPick": "Lead",
+  "teamLeadPickHint": "The dispatcher hands the team’s work to its lead, who gets the other members to do it.",
+  "teamMemberMoves": "moves here",
+  "teamMemberMovesLead": "moves here; its team is left without a lead",
+  "teamMembers": "Members",
+  "teamMembersHint": "A bot already in another team moves to this one. Bots can also join later from their profile.",
+  "teamMemoryTitle": "Team memory",
+  "teamMoveBody": "These bots belong to other teams now and move to “{team}” when it is made:",
+  "@teamMoveBody": {
+    "placeholders": {
+      "team": {
+        "type": "String"
+      }
+    }
+  },
+  "teamMoveConfirm": "Move them and create",
+  "teamMoveFrom": "from {team}",
+  "@teamMoveFrom": {
+    "placeholders": {
+      "team": {
+        "type": "String"
+      }
+    }
+  },
+  "teamMoveLeadFrom": "leads {team} now",
+  "@teamMoveLeadFrom": {
+    "placeholders": {
+      "team": {
+        "type": "String"
+      }
+    }
+  },
+  "teamMoveTitle": "{n, plural, =1{Move 1 bot from its team?} other{Move {n} bots from their teams?}}",
+  "@teamMoveTitle": {
+    "placeholders": {
+      "n": {
+        "type": "int"
+      }
+    }
+  },
+  "teamName": "Name",
+  "teamNameNeeded": "Give the team a name.",
+  "teamNamePlaceholder": "e.g. Amazon US store",
+  "teamNoBots": "No bots in this team yet.",
+  "teamNoLead": "No lead",
+  "teamNotes": "Shared notes",
+  "teamNotesHint": "Every bot reads these, in every piece of work: about you, your business, the setup, shared conventions. What concerns one project goes in its project memory below.",
+  "teamOff": "Off for the dispatcher",
+  "teamOffHint": "The dispatcher hands work in parallel to its teammates, so the panel shows it as their tasks. The other bots keep sub-agents.",
+  "teamOwn": "Your own",
+  "teams": "Teams",
+  "teamTemplateNameHint": "Left empty, the template’s name comes back.",
+  "tileCacheRate": "{pct}% of input from cache",
+  "@tileCacheRate": {
+    "placeholders": {
+      "pct": {
+        "type": "int"
+      }
+    }
+  },
+  "tileInOut": "{input} in · {output} out",
+  "@tileInOut": {
+    "placeholders": {
+      "input": {
+        "type": "String"
+      },
+      "output": {
+        "type": "String"
+      }
+    }
+  },
+  "tileUnpriced": "{tokens} tokens have no price",
+  "@tileUnpriced": {
+    "placeholders": {
+      "tokens": {
+        "type": "String"
+      }
+    }
+  },
+  "timeZone": "Time zone",
+  "timingAt": "Once at {when}",
+  "@timingAt": {
+    "placeholders": {
+      "when": {
+        "type": "String"
+      }
+    }
+  },
+  "timingCron": "Cron “{expr}” ({zone})",
+  "@timingCron": {
+    "placeholders": {
+      "expr": {
+        "type": "String"
+      },
+      "zone": {
+        "type": "String"
+      }
+    }
+  },
+  "timingDaily": "Every day {time} ({zone})",
+  "@timingDaily": {
+    "placeholders": {
+      "time": {
+        "type": "String"
+      },
+      "zone": {
+        "type": "String"
+      }
+    }
+  },
+  "timingEveryDays": "Every {n} d",
+  "@timingEveryDays": {
+    "placeholders": {
+      "n": {
+        "type": "int"
+      }
+    }
+  },
+  "timingEveryHours": "Every {n} h",
+  "@timingEveryHours": {
+    "placeholders": {
+      "n": {
+        "type": "int"
+      }
+    }
+  },
+  "timingEveryMinutes": "Every {n} min",
+  "@timingEveryMinutes": {
+    "placeholders": {
+      "n": {
+        "type": "int"
+      }
+    }
+  },
+  "timingUnknown": "Custom timing",
+  "timingWeekly": "{days} {time} ({zone})",
+  "@timingWeekly": {
+    "placeholders": {
+      "days": {
+        "type": "String"
+      },
+      "time": {
+        "type": "String"
+      },
+      "zone": {
+        "type": "String"
+      }
+    }
+  },
+  "tooManyOn": "At most {max} skills can be on at once. Switch one off first.",
+  "@tooManyOn": {
+    "placeholders": {
+      "max": {
+        "type": "int"
+      }
+    }
+  },
+  "unpaired": "{name} removed.",
+  "@unpaired": {
+    "placeholders": {
+      "name": {
+        "type": "String"
+      }
+    }
+  },
+  "unpairTitle": "Remove {name}?",
+  "@unpairTitle": {
+    "placeholders": {
+      "name": {
+        "type": "String"
+      }
+    }
+  },
+  "untilLabel": "Last day",
+  "untitled": "Untitled",
+  "updatedN": "Updated {n}.",
+  "@updatedN": {
+    "placeholders": {
+      "n": {
+        "type": "int"
+      }
+    }
+  },
+  "usage": "Usage",
+  "usageChart": "Tokens by bot",
+  "usageSub": "Tokens and estimated cost of every bot, task and day: conversations, memory work and context compaction.",
+  "usedBy": "{n, plural, =1{Used by 1 bot} other{Used by {n} bots}}",
+  "@usedBy": {
+    "placeholders": {
+      "n": {
+        "type": "int"
+      }
+    }
+  },
+  "usedByNone": "Not used by any bot yet",
+  "usedByOne": "Used by {name}",
+  "@usedByOne": {
+    "placeholders": {
+      "name": {
+        "type": "String"
+      }
+    }
+  },
+  "useLogin": "Use it",
+  "vsPrev": "{delta} vs the period before",
+  "@vsPrev": {
+    "placeholders": {
+      "delta": {
+        "type": "String"
+      }
+    }
+  },
+  "wd1": "Mon",
+  "wd2": "Tue",
+  "wd3": "Wed",
+  "wd4": "Thu",
+  "wd5": "Fri",
+  "wd6": "Sat",
+  "wd7": "Sun",
+  "weekdays": "Weekdays",
+  "welcomeBody": "Each bot has its own avatar, persona, skills, apps and schedules. Bots message each other, and one dispatcher hands out the work.",
+  "welcomeTitle": "Build your team of bots",
+  "when": "When",
+  "workChat": "Conversations",
+  "workCompaction": "Context compaction",
+  "workDream": "Daily consolidation",
+  "workMemory": "Memory summaries",
+  "writeSent": "Handed to {name}; the skill shows up here when it is written.",
+  "@writeSent": {
+    "placeholders": {
+      "name": {
+        "type": "String"
+      }
+    }
+  },
+  "writeSkillHint": "Describe what the skill should do. The bot writes it in its own conversation (with skill-creator when available) and saves it here.",
+  "writeSkillPlaceholder": "Describe the skill you want, e.g. every Monday, put last week’s Stripe revenue into a spreadsheet and send it to me",
+  "writeSkillTitle": "Let {name} write a skill",
+  "@writeSkillTitle": {
+    "placeholders": {
+      "name": {
+        "type": "String"
+      }
+    }
+  },
+  "yourTeamsSub": "Hired from a template or made by you. Rename them to fit your business.",
+  "tryDemo": "Try the demo",
+  "@tryDemo": {},
+  "tryDemoHint": "A made-up team at work. No computer needed; nothing you change there is saved.",
+  "@tryDemoHint": {},
+  "demoComputer": "Demo computer",
+  "@demoComputer": {},
+  "demoComputerHint": "Made-up data, answered by this phone",
+  "@demoComputerHint": {},
+  "pushNoGms": "This phone has no Google Play services, so system notifications cannot reach it (as on most Android phones sold in China). Connect Bots to Feishu instead: questions, approvals and reports go to Feishu, which notifies on any phone.",
+  "@pushNoGms": {},
+  "pushUseFeishu": "Use Feishu",
+  "@pushUseFeishu": {},
+  "@pushToken": {}
+}

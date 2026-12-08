@@ -1,0 +1,33 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>com.ciqtek.dshbots-agent</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/usr/local/bin/node</string>
+    <string>--no-warnings</string>
+    <string>/path/to/ciqtek-zhiyu-dsh/services/relay-gateway/src/agent.mjs</string>
+  </array>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>TUNNEL_GATEWAY_WS_URL</key>
+    <string>wss://your-gateway.example.com/dshbots-gw/agent/connect</string>
+    <key>TUNNEL_PUBLIC_BASE_URL</key>
+    <string>https://your-gateway.example.com/dshbots-gw</string>
+    <key>TUNNEL_HOST_ID</key>
+    <string>hr-alice</string>
+    <key>TUNNEL_HOST_SECRET</key>
+    <string>REPLACE_WITH_SECRET_FROM_ADMIN_CLI</string>
+    <key>TUNNEL_LOCAL_DSH_PORT</key>
+    <string>7878</string>
+  </dict>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>KeepAlive</key>
+  <true/>
+  <key>ThrottleInterval</key>
+  <integer>5</integer>
+</dict>
+</plist>

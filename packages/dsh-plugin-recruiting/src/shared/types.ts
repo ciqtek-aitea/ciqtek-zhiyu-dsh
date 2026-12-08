@@ -1,0 +1,815 @@
+export type PlatformId = 'liepin' | 'boss' | 'zhilian' | '51job'
+
+export type ChannelAvailability = 'enabled' | 'planned'
+
+export type ChannelControlState =
+  | 'logged_out'
+  | 'human_gui'
+  | 'syncing_to_ai'
+  | 'ai_running'
+  | 'pausing_ai'
+  | 'intervention_required'
+
+export type ChannelLockMode =
+  | 'idle'
+  | 'auto_turn'
+  | 'manual_ai'
+  | 'manual_human_takeover'
+
+export const ZHIYU_BROWSER_PARTITION = 'persist:dsh-recruit-zhiyu' as const
+
+export type RecruitingBrowserPartition =
+  | typeof ZHIYU_BROWSER_PARTITION
+  | `persist:dsh-recruit-${PlatformId}`
+
+export interface ChannelDescriptor {
+  platform: PlatformId
+  label: string
+  shortLabel: string
+  partition: `persist:dsh-recruit-${PlatformId}`
+  allowedDomains: readonly string[]
+  availability: ChannelAvailability
+  homeUrl: string
+  loginUrl: string
+  description: string
+}
+
+export interface ChannelQuotaSummary {
+  chatCredits: number | null
+  resumeViewCredits: number | null
+  activeJobCount: number | null
+  rawSummary: string | null
+  checkedAt: string
+}
+
+export type ChannelInterventionKind = 'risk_or_auth' | 'workspace_or_config'
+
+export interface ChannelWorkspaceWarning {
+  code: string
+  message: string
+  remediation?: string
+}
+
+export interface ChannelSessionStatus {
+  platform: PlatformId
+  state: ChannelControlState
+  accountName: string | null
+  accountId: string | null
+  companyName: string | null
+  quotaSummary: ChannelQuotaSummary | null
+  interventionKind?: ChannelInterventionKind | null
+  interventionReason: string | null
+  interventionCode: string | null
+  workspaceWarning?: ChannelWorkspaceWarning | null
+  aiStartedAt: string | null
+  lastSyncedAt: string | null
+  officialViewLocked: boolean
+  protocolAllowed: boolean
+  sessionTurnActive: boolean
+  activeActionLabel?: string | null
+  activeToolName?: string | null
+  lockMode?: ChannelLockMode
+  updatedAt: string
+}
+
+export interface BrowserCookieSnapshot {
+  name: string
+  value: string
+  domain?: string
+  hostOnly?: boolean
+  path?: string
+  secure?: boolean
+  httpOnly?: boolean
+  session?: boolean
+  expirationDate?: number
+  partitionKey?:
+    | string
+    | {
+        topLevelSite?: string
+        hasCrossSiteAncestor?: boolean
+        [key: string]: unknown
+      }
+    | null
+  partitioned?: boolean
+  partitionKeyOpaque?: boolean
+  firstPartyDomain?: string
+}
+
+export interface BrowserSessionSnapshot {
+  cookies: readonly BrowserCookieSnapshot[]
+  userAgent: string
+  url: string
+}
+
+export interface CandidateEvidence {
+  claim: string
+  sourceQuote: string
+}
+
+export interface CandidateAttachment {
+  kind: 'original_attachment' | 'none'
+  verified: boolean
+  localPath: string | null
+  sha256: string | null
+  filename: string | null
+  reason?: string | null
+  sizeLabel?: string | null
+  sourceUrl?: string | null
+}
+
+export type CandidatePushStatus =
+  | 'not_pushed'
+  | 'pushing'
+  | 'succeeded'
+  | 'unknown'
+  | 'failed'
+
+export interface CandidatePushState {
+  status: CandidatePushStatus
+  requestId: string | null
+  batchId: string | null
+  reconciledAt?: string | null
+  lastError?: string | null
+}
+
+export type CandidateDecision = 'recommend' | 'review' | 'reject'
+
+export interface CandidateResumeBlock {
+  period: string
+  org: string
+  detail: string
+}
+
+export interface ReviewCandidate {
+  uid: string
+  name: string
+  decision: CandidateDecision
+  score: number
+  summary: string
+  evidence: CandidateEvidence[]
+  gaps: string[]
+  draftReason: string
+  attachment: CandidateAttachment
+  pushState: CandidatePushState
+  sourceEvidence?: string
+  currentTitle?: string
+  company?: string
+  salary?: string
+  experienceYears?: string
+  education?: string
+  city?: string
+  rawResumeText?: string
+  resumeBlocks?: CandidateResumeBlock[]
+  hasArchivedOriginalResume?: boolean
+  originalResumeSha256?: string | null
+  originalResumeCharCount?: number | null
+  originalResumeArchivedAt?: string | null
+  roundId?: string | null
+  jobKey?: string | null
+  jobTitle?: string | null
+  platform?: PlatformId
+  evaluationCount?: number
+  batchId?: string | null
+  batchNumber?: number | null
+  capturedAt?: string | null
+  occurrenceCount?: number
+  occurrenceIndex?: number
+}
+
+export type CaptureBatchSource = 'ai_turn' | 'review_round' | 'legacy_inferred'
+
+export type CaptureBatchStatus = 'running' | 'completed'
+
+export type CaptureBatchActivityStage =
+  | 'searching'
+  | 'browsing'
+  | 'capturing_resumes'
+  | 'checking_attachments'
+  | 'saving_review'
+  | 'running'
+
+export interface CaptureBatchChangeEvent {
+  type: 'batch_update'
+  updatedAt: string
+  runningCount: number
+  batchId?: string | null
+  platform?: PlatformId
+  activityStage?: CaptureBatchActivityStage | null
+}
+
+export interface CaptureBatchMember {
+  uid: string
+  capturedAt: string
+  roundId: string | null
+  jobKey: string | null
+  jobTitle: string | null
+  decision: CandidateDecision | null
+  score: number | null
+  summary: string | null
+  evidence: CandidateEvidence[]
+  gaps: string[]
+  draftReason: string | null
+  hasArchivedOriginalResume: boolean
+  attachmentVerified: boolean
+}
+
+export interface CaptureBatchRecord {
+  batchId: string
+  platform: PlatformId
+  jobKey: string | null
+  jobTitle: string | null
+  roundId: string | null
+  sessionId: string | null
+  turnId: string | null
+  source: CaptureBatchSource
+  createdAt: string
+  updatedAt: string
+  members: CaptureBatchMember[]
+}
+
+export interface CaptureBatchView {
+  batchId: string
+  batchNumber: number
+  platform: PlatformId
+  jobTitle: string | null
+  roundId: string | null
+  source: CaptureBatchSource
+  createdAt: string
+  updatedAt: string
+  candidateCount: number
+  isLatest: boolean
+  status?: CaptureBatchStatus
+  activityStage?: CaptureBatchActivityStage | null
+  activityLabel?: string | null
+  candidates: ReviewCandidate[]
+}
+
+export interface CaptureBatchListResponse {
+  batches: CaptureBatchView[]
+  totalUniqueCandidates: number
+  totalBatchEntries: number
+}
+
+export interface JobContext {
+  key: string
+  title: string
+  requirements?: string
+  recruitmentType?: 'social' | 'campus' | 'unknown'
+}
+
+export interface ReviewRoundFile {
+  schemaVersion: 1
+  platform: PlatformId
+  roundId: string
+  jobContext: JobContext
+  updatedAt: string
+  candidates: ReviewCandidate[]
+}
+
+export interface RoundSummary {
+  roundId: string
+  platform: PlatformId
+  jobTitle: string
+  jobKey: string
+  updatedAt: string
+  candidateCount: number
+  recommendCount: number
+  verifiedAttachmentCount: number
+  pushedCount: number
+  unknownCount: number
+}
+
+export type PushTransactionStatus =
+  | 'pending'
+  | 'pushing'
+  | 'succeeded'
+  | 'unknown'
+  | 'failed'
+
+export interface PushTransaction {
+  requestId: string
+  platform: PlatformId
+  roundId: string
+  sourceBatchId: string
+  sourceRunId: string
+  title: string
+  account: string
+  candidateUids: string[]
+  reviewerIds: string[]
+  materialIds: Record<string, string>
+  status: PushTransactionStatus
+  batchId: string | null
+  locked: boolean
+  createdAt: string
+  updatedAt: string
+  reconciledAt: string | null
+  lastError: string | null
+}
+
+export interface ZhiyuAuthStatus {
+  authenticated: boolean
+  origin: string
+  userId: string | null
+  userName: string | null
+  agentId: string | null
+  role: 'admin' | 'member' | null
+  expiresAt: string | null
+  tokenPreview: string | null
+  error: string | null
+}
+
+export interface ZhiyuDeviceAuthStartResult {
+  deviceCode: string
+  userCode: string
+  expiresAt: string
+  interval: number
+  verificationUri: string
+}
+
+export type ZhiyuDevicePollStatus =
+  | 'pending'
+  | 'slow_down'
+  | 'denied'
+  | 'expired'
+  | 'consumed'
+  | 'approved'
+
+export interface ZhiyuDeviceAuthPollResult {
+  status: ZhiyuDevicePollStatus
+  authStatus?: ZhiyuAuthStatus
+}
+
+export interface ZhiyuReviewer {
+  userId: string
+  name: string
+  department: string
+  title: string
+  employeeNo: string
+  status?: string
+}
+
+export interface ZhiyuBatchSummary {
+  batchId: string
+  sourceBatchId?: string
+  sourceRunId?: string
+  requestId?: string
+  platform: PlatformId | 'demo'
+  title: string
+  createdAt?: string
+  candidateCount?: number
+  status?: string
+  url?: string
+}
+
+export interface UploaderDeviceInfo {
+  id: string
+  computerName: string
+  hostname: string
+  username: string
+  os: string
+}
+
+export type DiagnosticCheckId = 'node' | 'liepin_cli' | 'zhiyu' | 'liepin'
+
+export interface DiagnosticItem {
+  id: DiagnosticCheckId
+  label: string
+  status: 'pass' | 'warn' | 'fail'
+  summary: string
+  detail?: string
+  remediation?: string
+}
+
+export interface DiagnosticReport {
+  checkedAt: string
+  allPassed: boolean
+  items: DiagnosticItem[]
+}
+
+export interface OpenAttachmentPreview {
+  filename: string
+  mimeType: string
+  sha256: string
+  sizeBytes: number
+  dataUrl?: string
+  localPath: string
+}
+
+export interface RecruitingPluginConfig {
+  zhiyuOrigin: string
+  hrWorkspace: string
+  recruitingSkillsPath: string
+  nodeBinaryPath: string
+  attachmentPolicy: 'original-attachment-only'
+  theme: 'system' | 'light' | 'dark'
+  defaultCandidateLimit: number
+  deviceId: string
+  deviceName: string
+  liepinSessionPath: string
+}
+
+export interface NormalizedCookie {
+  name: string
+  value: string
+  domain: string
+  path: string
+  hostOnly: boolean
+  secure: boolean
+  httpOnly: boolean
+  expiresAt?: number
+  partitionKey?: {
+    topLevelSite: 'https://liepin.com'
+    hasCrossSiteAncestor: false
+  }
+}
+
+export interface LiepinSessionFileData {
+  schemaVersion: 1
+  platform: 'liepin'
+  source: 'desktop-browser-oneway'
+  updatedAt: string
+  userAgent: string
+  cookieJar: NormalizedCookie[]
+}
+
+export interface BossSessionFileData {
+  source: 'dsh-browser-oneway-sync'
+  updatedAt: string
+  cookie: string
+  userAgent: string
+  hasBst: boolean
+}
+
+export interface ZhilianSessionFileData {
+  source: 'dsh-browser-oneway-sync'
+  updatedAt: string
+  userAgent: string
+  cookies: {
+    at: string
+    rt: string
+    'x-zp-device-id': string
+    'x-zp-device-sn': string
+    'x-zp-client-id'?: string
+    cookieHeader: string
+  }
+}
+
+export interface FiftyOneJobNormalizedCookie {
+  name: string
+  value: string
+  domain: string
+  path: string
+  hostOnly: boolean
+  secure: boolean
+  httpOnly: boolean
+  expiresAt?: number
+}
+
+export interface FiftyOneJobSessionFileData {
+  schemaVersion: 1
+  platform: '51job'
+  source: 'dsh-browser-oneway-sync'
+  updatedAt: string
+  verifiedAt?: string
+  userAgent: string
+  cookies: FiftyOneJobNormalizedCookie[]
+  ehireToken?: string
+  jwtToken?: string
+  hruid?: string
+  ctmid?: string
+  hruser?: string
+  identity?: {
+    accountId: string
+    companyId: string
+    name: string | null
+  }
+  expiresAt?: number
+  [key: string]: unknown
+}
+
+export interface PreExecuteGuardDecision {
+  allowed: boolean
+  code: string
+  reason: string
+  remediation?: string
+  acquiredLock: boolean
+  platform?: PlatformId
+  release?: () => Promise<void>
+}
+
+export interface TalentPoolEvaluationRecord {
+  roundId: string
+  platform: PlatformId
+  jobKey: string
+  jobTitle: string
+  jobRequirements?: string
+  decision: CandidateDecision
+  score: number
+  summary: string
+  evidence: CandidateEvidence[]
+  gaps: string[]
+  draftReason: string
+  pushState: CandidatePushState
+  evaluatedAt: string
+}
+
+export interface TalentPoolArchivedAttachment {
+  kind: 'original_attachment' | 'none'
+  verified: boolean
+  localPath: string | null
+  archivedPath: string | null
+  sha256: string | null
+  filename: string | null
+  mimeType: string | null
+  sizeBytes: number | null
+  archivedAt: string | null
+  reason?: string | null
+}
+
+export interface OriginalResumeSection {
+  id: string
+  title: string
+  text: string
+  itemCount?: number
+  sha256?: string
+}
+
+export interface OriginalResumeBaseInfo {
+  name: string | null
+  sex: string | null
+  age: string | null
+  city: string | null
+  company: string | null
+  title: string | null
+  industry: string | null
+  salary: string | null
+  workYears: string | null
+  workStatus: string | null
+  refreshDate: string | null
+}
+
+export interface OriginalResumeJobWant {
+  titles: string[]
+  industries: string[]
+  cities: string[]
+  salary: string | null
+  labels: string[]
+}
+
+export interface OriginalResumeEduItem {
+  school: string
+  major: string | null
+  degree: string | null
+  period: string | null
+  duration: string | null
+  tags: string[]
+  tips: string | null
+  isFullTime: boolean | null
+}
+
+export interface OriginalResumeWorkItem {
+  company: string
+  title: string | null
+  period: string | null
+  duration: string | null
+  industry: string | null
+  companyScale: string | null
+  companyKind: string | null
+  workType: string | null
+  subordinate: string | null
+  duty: string
+  tips: string | null
+}
+
+export interface OriginalResumeProjectItem {
+  name: string
+  role: string | null
+  company: string | null
+  period: string | null
+  duration: string | null
+  descr: string
+  duty: string | null
+  achievement: string | null
+  tips: string | null
+}
+
+export interface OriginalResumeStructured {
+  baseInfo: OriginalResumeBaseInfo
+  jobWants: OriginalResumeJobWant[]
+  eduExperiences: OriginalResumeEduItem[]
+  workExperiences: OriginalResumeWorkItem[]
+  projectExperiences: OriginalResumeProjectItem[]
+  languages: string[]
+  tags: string[]
+  selfDescr: string | null
+  additionalInfo: string | null
+  credentialNames: string[]
+  researchExperiences: string[]
+  paperAchievements: string[]
+  brights: string[]
+  risks: string[]
+  intentionSummary: string | null
+}
+
+export interface ArchivedOriginalResume {
+  schemaVersion: 1
+  uid: string
+  platform: PlatformId
+  candidateRef: string | null
+  candidateId: string | null
+  resumeId: string | null
+  jobId: string | null
+  requestId: string | null
+  archivedAt: string
+  source: string
+  responseSha256: string
+  charCount: number
+  fullText: string
+  sections: OriginalResumeSection[]
+  structured: OriginalResumeStructured
+  resumeDetailVo: Record<string, unknown> | null
+  intentionVo: Record<string, unknown> | null
+  resumeBrightRiskVo: Record<string, unknown> | null
+  completeness: Record<string, unknown> | null
+}
+
+export interface TalentPoolCandidateProfile {
+  schemaVersion: 1
+  uid: string
+  platform: PlatformId
+  candidateRef: string | null
+  candidateId: string | null
+  resumeId: string | null
+  encodeUsercId: string | null
+  name: string
+  city: string | null
+  education: string | null
+  experienceYears: string | null
+  currentTitle: string | null
+  company: string | null
+  salary: string | null
+  latestDecision: CandidateDecision | null
+  latestScore: number | null
+  latestJobTitle: string | null
+  latestRoundId: string | null
+  latestSummary: string | null
+  latestDraftReason: string | null
+  latestPushState: CandidatePushState | null
+  evaluationCount: number
+  evaluations: TalentPoolEvaluationRecord[]
+  hasOriginalResume: boolean
+  originalResumeSha256: string | null
+  originalResumeCharCount: number | null
+  originalResumeArchivedAt: string | null
+  attachment: TalentPoolArchivedAttachment
+  firstSeenAt: string
+  lastEvaluatedAt: string
+  updatedAt: string
+}
+
+export interface TalentPoolIndexEntry {
+  uid: string
+  dirName: string
+  platform: PlatformId
+  candidateRef: string | null
+  candidateId: string | null
+  resumeId: string | null
+  name: string
+  city: string | null
+  education: string | null
+  experienceYears: string | null
+  currentTitle: string | null
+  company: string | null
+  salary?: string | null
+  latestDecision: CandidateDecision | null
+  latestScore: number | null
+  latestJobKey?: string | null
+  latestJobTitle: string | null
+  latestRoundId: string | null
+  latestSummary: string | null
+  latestEvidence?: CandidateEvidence[]
+  latestGaps?: string[]
+  latestDraftReason?: string | null
+  latestPushState?: CandidatePushState | null
+  evaluationCount: number
+  hasOriginalResume: boolean
+  originalResumeSha256: string | null
+  originalResumeCharCount: number | null
+  originalResumeArchivedAt: string | null
+  attachmentVerified: boolean
+  attachmentFilename: string | null
+  attachmentSha256: string | null
+  attachmentLocalPath?: string | null
+  attachmentSizeBytes?: number | null
+  attachmentReason?: string | null
+  latestPushStatus: CandidatePushStatus | null
+  firstSeenAt: string
+  lastEvaluatedAt: string
+  updatedAt: string
+}
+
+export interface TalentPoolJobCount {
+  jobTitle: string
+  count: number
+}
+
+export interface TalentPoolStats {
+  totalCount: number
+  withOriginalResumeCount: number
+  withAttachmentCount: number
+  decisionCounts: {
+    recommend: number
+    review: number
+    reject: number
+    unreviewed: number
+  }
+  jobCounts?: TalentPoolJobCount[]
+}
+
+export interface TalentPoolListResponse {
+  items: TalentPoolIndexEntry[]
+  stats: TalentPoolStats
+  syncedAt: string | null
+}
+
+export interface TalentPoolCandidateDetail {
+  profile: TalentPoolCandidateProfile
+  originalResume: ArchivedOriginalResume | null
+}
+
+export interface TalentPoolSyncResult {
+  syncedAt: string
+  ledgerFound: boolean
+  ledgerResumesArchived: number
+  roundsScanned: number
+  candidatesUpdated: number
+  totalInPool: number
+}
+
+export type JobPromptPlatform = PlatformId | 'all'
+
+export type JobPromptLifecycleStatus = 'active' | 'offline' | 'unknown'
+
+export interface ArchivedJobSnapshot {
+  jobKey: string
+  platform: JobPromptPlatform
+  jobId: string | null
+  jobTitle: string
+  jobStatus: 'active' | 'offline'
+  firstSeenAt: string
+  lastSeenOnlineAt: string
+}
+
+export interface JobPromptRecord {
+  jobKey: string
+  platform: JobPromptPlatform
+  jobId: string | null
+  jobTitle: string
+  prompt: string
+  updatedAt: string
+  jobStatus?: JobPromptLifecycleStatus
+  lastSeenOnlineAt?: string | null
+}
+
+export type AvailableJobSource = 'saved' | 'talent_pool' | 'live_liepin' | 'live_platform' | 'archived'
+
+export interface AvailableJobOption {
+  jobKey: string
+  platform: JobPromptPlatform
+  jobId: string | null
+  jobTitle: string
+  hasPrompt: boolean
+  source: AvailableJobSource
+  updatedAt: string | null
+  jobStatus?: JobPromptLifecycleStatus
+  lastSeenOnlineAt?: string | null
+}
+
+export interface JobPromptResolveResult {
+  hasPrompt: boolean
+  matched: JobPromptRecord | null
+}
+
+export interface JobPromptListResponse {
+  items: JobPromptRecord[]
+  availableJobs: AvailableJobOption[]
+  matched: JobPromptRecord | null
+  hasPrompt: boolean
+  liveSyncError?: string | null
+}
+
+export interface JobPromptGenerateRequest {
+  jobTitle: string
+  jobId?: string | null
+  platform?: JobPromptPlatform
+  currentPrompt?: string
+  extraHint?: string
+}
+
+export interface JobPromptGenerateResponse {
+  prompt: string
+  mode: 'create' | 'polish'
+  provider: string
+  model: string
+  usedCandidateContextCount: number
+}

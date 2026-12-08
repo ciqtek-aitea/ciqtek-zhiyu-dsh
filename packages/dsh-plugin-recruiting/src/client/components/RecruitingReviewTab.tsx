@@ -1,0 +1,1066 @@
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
+import type {
+  AvailableJobOption,
+  CandidateDecision,
+  CaptureBatchView,
+  DiagnosticReport,
+  JobPromptGenerateRequest,
+  JobPromptGenerateResponse,
+  JobPromptRecord,
+  OpenAttachmentPreview,
+  PlatformId,
+  ReviewCandidate,
+  ReviewRoundFile,
+  RoundSummary,
+  TalentPoolCandidateDetail,
+  TalentPoolIndexEntry,
+  ZhiyuReviewer
+} from '../../shared/types.js'
+import {
+  createDemoBatches,
+  createDemoDiagnostics,
+  createDemoRound,
+  DEMO_REVIEWERS,
+  isDemoRoundId
+} from '../lib/demo-data.js'
+import {
+  buildFallbackCaptureBatches,
+  canSelectCandidateForPush,
+  dedupeCandidatesByUid,
+  groupCandidatesByRoundForPush,
+  type DeskThemeMode
+} from '../lib/review-utils.js'
+import type { RecruitingApiClient, SaveJobPromptPayload } from '../types.js'
+import { JobPromptsModal } from './JobPromptsModal.js'
+import {
+  AttachmentPreviewModal,
+  PushPreviewModal,
+  UnknownReconcileModal
+} from './Modals.js'
+import { ReviewWorkbench } from './ReviewWorkbench.js'
+
+export interface RecruitingReviewTabProps {
+  apiClient: RecruitingApiClient
+  accountName?: string
+  onOpenZhiyuBatch?: (batchId: string) => void
+  onFocusAiChat?: () => void
+  onOpenExternalAttachment?: (localPath: string) => void
+  headerAction?: ReactNode
+}
+
+const DESK_THEME_STORAGE_KEY = 'dsh-recruiting:desk-theme-mode'
+
+function readStoredDeskTheme(): DeskThemeMode {
+  try {
+    const raw = window.localStorage.getItem(DESK_THEME_STORAGE_KEY)
+    if (raw === 'dark-warm' || raw === 'dark-tinted' || raw === 'light') {
+      return raw
+    }
+  } catch {
+    // Ignore storage errors in restricted environments
+  }
+  return 'dark-warm'
+}
+
+function mapTalentEntryToUnifiedCandidate(entry: TalentPoolIndexEntry): ReviewCandidate {
+  const pushState = entry.latestPushState ?? {
+    status: entry.latestPushStatus ?? 'not_pushed',
+    requestId: null,
+    batchId: null
+  }
+  const sizeLabel =
+    typeof entry.attachmentSizeBytes === 'number' && entry.attachmentSizeBytes > 0
+      ? entry.attachmentSizeBytes < 1024 * 1024
+        ? `${(entry.attachmentSizeBytes / 1024).toFixed(1)} KB`
+        : `${(entry.attachmentSizeBytes / (1024 * 1024)).toFixed(2)} MB`
+      : null
+
+  return {
+    uid: entry.uid,
+    name: entry.name,
+    decision: entry.latestDecision ?? 'review',
+    score: entry.latestScore ?? 0,
+    summary: entry.latestSummary ?? '已归档留痕候选人',
+    evidence: entry.latestEvidence ? entry.latestEvidence.map((e) => ({ ...e })) : [],
+    gaps: entry.latestGaps ? [...entry.latestGaps] : [],
+    draftReason: entry.latestDraftReason ?? '',
+    attachment: {
+      kind: entry.attachmentVerified ? 'original_attachment' : 'none',
+      verified: entry.attachmentVerified,
+      localPath: entry.attachmentLocalPath ?? null,
+      sha256: entry.attachmentSha256,
+      filename: entry.attachmentFilename,
+      sizeLabel,
+      reason: entry.attachmentReason ?? null
+    },
+    pushState: { ...pushState },
+    currentTitle: entry.currentTitle ?? undefined,
+    company: entry.company ?? undefined,
+    salary: entry.salary ?? undefined,
+    experienceYears: entry.experienceYears ?? undefined,
+    education: entry.education ?? undefined,
+    city: entry.city ?? undefined,
+    hasArchivedOriginalResume: entry.hasOriginalResume,
+    originalResumeSha256: entry.originalResumeSha256,
+    originalResumeCharCount: entry.originalResumeCharCount,
+    originalResumeArchivedAt: entry.originalResumeArchivedAt,
+    roundId: entry.latestRoundId ?? null,
+    jobKey: entry.latestJobKey ?? null,
+    jobTitle: entry.latestJobTitle ?? null,
+    platform: entry.platform,
+    evaluationCount: entry.evaluationCount
+  }
+}
+
+function mapRoundToUnifiedCandidates(round: ReviewRoundFile): ReviewCandidate[] {
+  return round.candidates.map((c) => ({
+    ...c,
+    roundId: c.roundId ?? round.roundId,
+    jobKey: c.jobKey ?? round.jobContext.key,
+    jobTitle: c.jobTitle ?? round.jobContext.title,
+    platform: c.platform ?? round.platform,
+    evaluationCount: c.evaluationCount ?? 1
+  }))
+}
+
+export function RecruitingReviewTab({
+  apiClient,
+  accountName = 'liepin-account',
+  onOpenZhiyuBatch,
+  onFocusAiChat,
+  onOpenExternalAttachment,
+  headerAction
+}: RecruitingReviewTabProps) {
+  // Theme & paper mode shared across workbench and modals
+  const [deskThemeMode, setDeskThemeMode] = useState<DeskThemeMode>(readStoredDeskTheme)
+  const handleChangeDeskThemeMode = useCallback((mode: DeskThemeMode) => {
+    setDeskThemeMode(mode)
+    try {
+      window.localStorage.setItem(DESK_THEME_STORAGE_KEY, mode)
+    } catch {
+      // Ignore storage errors
+    }
+  }, [])
+
+  // Unified cross-round candidates + timeline capture batches + sourcing round switcher
+  const [candidates, setCandidates] = useState<ReviewCandidate[]>([])
+  const [batches, setBatches] = useState<CaptureBatchView[]>([])
+  const [rounds, setRounds] = useState<RoundSummary[]>([])
+  const [activeBatchScope, setActiveBatchScope] = useState<string>('all')
+  const [activeRoundScope, setActiveRoundScope] = useState<string>('all')
+  const [scopedRoundCandidates, setScopedRoundCandidates] = useState<ReviewCandidate[] | null>(null)
+  const [demoRound, setDemoRound] = useState<ReviewRoundFile | null>(null)
+  const [demoBatches, setDemoBatches] = useState<CaptureBatchView[] | null>(null)
+  const [loading, setLoading] = useState(false)
+  const [syncing, setSyncing] = useState(false)
+  const [syncMessage, setSyncMessage] = useState<string | null>(null)
+  const [selectedUids, setSelectedUids] = useState<Set<string>>(new Set())
+  const lastRefreshAtRef = useRef<number>(0)
+
+  // Full-text backend search match augmentation (hits deep keywords in 100% original-resume.json)
+  const [searchQuery, setSearchQuery] = useState('')
+  const [fullTextMatchedUids, setFullTextMatchedUids] = useState<Set<string> | null>(null)
+
+  // Resume-First Reading Stage active selection & lossless detail cache
+  const [inspectorOpen, setInspectorOpen] = useState(true)
+  const [activeCandidateUid, setActiveCandidateUid] = useState<string | null>(null)
+  const [activeCandidateBatchId, setActiveCandidateBatchId] = useState<string | null>(null)
+  const [inspectorTab, setInspectorTab] = useState<'ai' | 'resume' | 'pdf'>('resume')
+  const [highlightedCitation, setHighlightedCitation] = useState<{
+    uid: string
+    index: number
+  } | null>(null)
+  const [talentDetail, setTalentDetail] = useState<TalentPoolCandidateDetail | null>(null)
+  const [talentDetailLoading, setTalentDetailLoading] = useState(false)
+  const [talentDetailError, setTalentDetailError] = useState<string | null>(null)
+  const [talentDetailRetryNonce, setTalentDetailRetryNonce] = useState(0)
+  const detailCacheRef = useRef<Map<string, TalentPoolCandidateDetail>>(new Map())
+
+  // Modals + focus restoration ref
+  const lastModalTriggerRef = useRef<HTMLElement | null>(null)
+  const captureFocusTrigger = () => {
+    lastModalTriggerRef.current =
+      document.activeElement instanceof HTMLElement ? document.activeElement : null
+  }
+  const restoreFocusTrigger = () => {
+    const el = lastModalTriggerRef.current
+    lastModalTriggerRef.current = null
+    if (el && el.isConnected) {
+      window.requestAnimationFrame(() => el.focus())
+    }
+  }
+
+  const [pushModalOpen, setPushModalOpen] = useState(false)
+  const [pushOverrideUids, setPushOverrideUids] = useState<string[] | null>(null)
+  const [reconcileCandidate, setReconcileCandidate] = useState<ReviewCandidate | null>(null)
+  const [attachmentCandidate, setAttachmentCandidate] = useState<ReviewCandidate | null>(null)
+  const [attachmentPreview, setAttachmentPreview] = useState<OpenAttachmentPreview | null>(null)
+  const [attachmentLoading, setAttachmentLoading] = useState(false)
+  const [attachmentError, setAttachmentError] = useState<string | null>(null)
+
+  // 4-Item Diagnostics Drawer
+  const [diagOpen, setDiagOpen] = useState(false)
+  const [diagnostics, setDiagnostics] = useState<DiagnosticReport | null>(null)
+  const [diagLoading, setDiagLoading] = useState(false)
+
+  // Job Prompts (4-platform)
+  const [jobPromptItems, setJobPromptItems] = useState<JobPromptRecord[]>([])
+  const [availablePromptJobs, setAvailablePromptJobs] = useState<AvailableJobOption[]>([])
+  const [demoJobPrompts, setDemoJobPrompts] = useState<JobPromptRecord[]>([])
+  const [jobPromptsModalOpen, setJobPromptsModalOpen] = useState(false)
+  const [jobPromptsInitialTitle, setJobPromptsInitialTitle] = useState<string | null>(null)
+  const [jobPromptsInitialPlatform, setJobPromptsInitialPlatform] = useState<PlatformId>('liepin')
+  const [jobPromptsSyncingLive, setJobPromptsSyncingLive] = useState(false)
+  const [jobPromptsLiveSyncError, setJobPromptsLiveSyncError] = useState<string | null>(null)
+
+  const refreshUnifiedCandidates = useCallback(
+    async (options?: { silent?: boolean }) => {
+      const silent = options?.silent === true
+      if (!silent) setLoading(true)
+      lastRefreshAtRef.current = Date.now()
+      try {
+        const roundsPromise = apiClient.listRounds().catch(() => [] as RoundSummary[])
+        const batchesPromise = apiClient.listBatches
+          ? apiClient.listBatches().catch(() => null)
+          : Promise.resolve(null)
+        if (apiClient.listTalentPool) {
+          const [poolRes, roundList, batchRes] = await Promise.all([
+            apiClient.listTalentPool(),
+            roundsPromise,
+            batchesPromise
+          ])
+          const mapped = poolRes.items.map(mapTalentEntryToUnifiedCandidate)
+          setCandidates(mapped)
+          setRounds(roundList)
+          setBatches(batchRes ? batchRes.batches : buildFallbackCaptureBatches(mapped))
+          return
+        }
+        // Graceful fallback for legacy mock clients without listTalentPool
+        const [roundList, batchRes] = await Promise.all([roundsPromise, batchesPromise])
+        setRounds(roundList)
+        if (roundList.length === 0) {
+          setCandidates([])
+          setBatches(batchRes ? batchRes.batches : [])
+          return
+        }
+        const loadedRounds = await Promise.all(
+          roundList.map((r) => apiClient.getRound(r.roundId).catch(() => null))
+        )
+        const merged = new Map<string, ReviewCandidate>()
+        for (const r of loadedRounds) {
+          if (!r) continue
+          for (const c of mapRoundToUnifiedCandidates(r)) {
+            if (!merged.has(c.uid)) {
+              merged.set(c.uid, c)
+            }
+          }
+        }
+        const mergedList = [...merged.values()]
+        setCandidates(mergedList)
+        setBatches(batchRes ? batchRes.batches : buildFallbackCaptureBatches(mergedList))
+      } catch {
+        // Non-fatal if host is offline during preview
+      } finally {
+        if (!silent) setLoading(false)
+      }
+    },
+    [apiClient]
+  )
+
+  const refreshDiagnostics = useCallback(async () => {
+    setDiagLoading(true)
+    try {
+      const report = await apiClient.getHealth()
+      setDiagnostics(report)
+    } catch {
+      setDiagnostics(createDemoDiagnostics())
+    } finally {
+      setDiagLoading(false)
+    }
+  }, [apiClient])
+
+  const refreshJobPrompts = useCallback(
+    async (syncLive = false, syncPlatform?: PlatformId) => {
+      if (!apiClient.listJobPrompts) return
+      if (syncLive) setJobPromptsSyncingLive(true)
+      try {
+        let syncErr: string | null = null
+        if (syncLive && syncPlatform && apiClient.syncJobPromptJobs) {
+          const syncRes = await apiClient.syncJobPromptJobs(syncPlatform)
+          syncErr = syncRes.liveSyncError ?? null
+          const fullRes = await apiClient.listJobPrompts({})
+          setJobPromptItems(fullRes.items)
+          setAvailablePromptJobs(fullRes.availableJobs)
+          setJobPromptsLiveSyncError(syncErr)
+          return
+        }
+        const res = await apiClient.listJobPrompts(
+          syncLive ? { syncLive: true, ...(syncPlatform ? { platform: syncPlatform } : {}) } : {}
+        )
+        setJobPromptItems(res.items)
+        setAvailablePromptJobs(res.availableJobs)
+        setJobPromptsLiveSyncError(res.liveSyncError ?? null)
+      } catch (err) {
+        if (syncLive) {
+          setJobPromptsLiveSyncError(
+            (err as Error)?.message || '拉取平台在招职位失败，已保留本地岗位列表。'
+          )
+        }
+      } finally {
+        if (syncLive) setJobPromptsSyncingLive(false)
+      }
+    },
+    [apiClient]
+  )
+
+  useEffect(() => {
+    void refreshUnifiedCandidates()
+    void refreshDiagnostics()
+    void refreshJobPrompts(false)
+  }, [refreshUnifiedCandidates, refreshDiagnostics, refreshJobPrompts])
+
+  // Auto-refresh timeline batches when HR returns focus/visibility from left-side DSH chat (throttled >= 5s)
+  useEffect(() => {
+    if (demoRound) return
+    const triggerRefreshIfStale = () => {
+      if (document.visibilityState === 'hidden') return
+      if (Date.now() - lastRefreshAtRef.current < 5000) return
+      void refreshUnifiedCandidates({ silent: true })
+    }
+    window.addEventListener('focus', triggerRefreshIfStale)
+    document.addEventListener('visibilitychange', triggerRefreshIfStale)
+    return () => {
+      window.removeEventListener('focus', triggerRefreshIfStale)
+      document.removeEventListener('visibilitychange', triggerRefreshIfStale)
+    }
+  }, [demoRound, refreshUnifiedCandidates])
+
+  // Real-time SSE subscription for live running batches & incremental candidate landings (debounced 150ms)
+  useEffect(() => {
+    if (demoRound) return
+    if (typeof EventSource === 'undefined') return
+    const eventsUrl = apiClient.getChannelEventsUrl?.()
+    if (!eventsUrl) return
+
+    let es: EventSource | null = null
+    let debounceTimer: number | null = null
+
+    const scheduleSilentRefresh = () => {
+      if (debounceTimer !== null) {
+        window.clearTimeout(debounceTimer)
+      }
+      debounceTimer = window.setTimeout(() => {
+        debounceTimer = null
+        void refreshUnifiedCandidates({ silent: true })
+      }, 150)
+    }
+
+    try {
+      es = new EventSource(eventsUrl)
+      es.addEventListener('batch_update', scheduleSilentRefresh)
+    } catch {
+      // Gracefully degrade when SSE is unavailable in offline/test previews
+    }
+
+    return () => {
+      if (debounceTimer !== null) {
+        window.clearTimeout(debounceTimer)
+      }
+      es?.removeEventListener('batch_update', scheduleSilentRefresh)
+      es?.close()
+    }
+  }, [apiClient, demoRound, refreshUnifiedCandidates])
+
+  // Load specific round snapshot when user selects a sourcing round in the topbar switcher
+  useEffect(() => {
+    if (activeRoundScope === 'all' || demoRound) {
+      setScopedRoundCandidates(null)
+      return
+    }
+    let cancelled = false
+    void apiClient
+      .getRound(activeRoundScope)
+      .then((roundFile) => {
+        if (!cancelled) {
+          setScopedRoundCandidates(mapRoundToUnifiedCandidates(roundFile))
+        }
+      })
+      .catch(() => {
+        if (!cancelled) {
+          setScopedRoundCandidates(candidates.filter((c) => c.roundId === activeRoundScope))
+        }
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [activeRoundScope, apiClient, demoRound, candidates])
+
+  // Debounced backend full-text search so deep keywords inside 100% original-resume.json match
+  useEffect(() => {
+    const trimmed = searchQuery.trim()
+    if (!trimmed || !apiClient.listTalentPool || demoRound) {
+      setFullTextMatchedUids(null)
+      return
+    }
+    let cancelled = false
+    const timer = window.setTimeout(() => {
+      void apiClient
+        .listTalentPool?.({ q: trimmed })
+        .then((res) => {
+          if (!cancelled) {
+            setFullTextMatchedUids(new Set(res.items.map((item) => item.uid)))
+          }
+        })
+        .catch(() => {
+          if (!cancelled) setFullTextMatchedUids(null)
+        })
+    }, 250)
+    return () => {
+      cancelled = true
+      window.clearTimeout(timer)
+    }
+  }, [searchQuery, apiClient, demoRound])
+
+  // Always load 100% lossless original resume & cross-round history for the active candidate
+  useEffect(() => {
+    if (!activeCandidateUid || !apiClient.getTalentPoolCandidate || demoRound) {
+      setTalentDetail(null)
+      setTalentDetailLoading(false)
+      setTalentDetailError(null)
+      return
+    }
+
+    const cached = detailCacheRef.current.get(activeCandidateUid)
+    if (cached) {
+      setTalentDetail(cached)
+    }
+
+    let cancelled = false
+    setTalentDetailLoading(!cached)
+    setTalentDetailError(null)
+    void apiClient
+      .getTalentPoolCandidate(activeCandidateUid)
+      .then((detail) => {
+        if (cancelled) return
+        detailCacheRef.current.set(activeCandidateUid, detail)
+        setTalentDetail(detail)
+        setTalentDetailError(null)
+      })
+      .catch((err) => {
+        if (cancelled) return
+        if (!cached) {
+          setTalentDetail(null)
+          setTalentDetailError((err as Error)?.message || '读取候选人原始简历失败')
+        }
+      })
+      .finally(() => {
+        if (!cancelled) setTalentDetailLoading(false)
+      })
+
+    return () => {
+      cancelled = true
+    }
+  }, [activeCandidateUid, apiClient, demoRound, talentDetailRetryNonce])
+
+  const effectiveBatches = useMemo(() => {
+    if (demoBatches) return demoBatches
+    return batches
+  }, [demoBatches, batches])
+
+  const displayedCandidates = useMemo(() => {
+    if (demoRound) return mapRoundToUnifiedCandidates(demoRound)
+    if (activeRoundScope !== 'all' && scopedRoundCandidates) return scopedRoundCandidates
+    if (effectiveBatches.length > 0) {
+      return dedupeCandidatesByUid(effectiveBatches.flatMap((b) => b.candidates))
+    }
+    return candidates
+  }, [demoRound, activeRoundScope, scopedRoundCandidates, effectiveBatches, candidates])
+
+  const handleSyncAndRefresh = async () => {
+    if (syncing) return
+    setSyncing(true)
+    setSyncMessage(null)
+    try {
+      if (apiClient.syncTalentPool && !demoRound) {
+        const synced = await apiClient.syncTalentPool()
+        detailCacheRef.current.clear()
+        setSyncMessage(
+          `已无损同步：账本原始简历 ${synced.ledgerResumesArchived} 份 · 扫描轮次 ${synced.roundsScanned} 个 · 审阅台共 ${synced.totalInPool} 人`
+        )
+      }
+      await refreshUnifiedCandidates()
+      if (activeCandidateUid && apiClient.getTalentPoolCandidate && !demoRound) {
+        const refreshedDetail = await apiClient
+          .getTalentPoolCandidate(activeCandidateUid)
+          .catch(() => null)
+        if (refreshedDetail) {
+          detailCacheRef.current.set(activeCandidateUid, refreshedDetail)
+          setTalentDetail(refreshedDetail)
+        }
+      }
+    } catch (err) {
+      setSyncMessage((err as Error)?.message || '同步本地账本失败')
+    } finally {
+      setSyncing(false)
+    }
+  }
+
+  const handleLoadDemoRound = () => {
+    const demo = createDemoRound()
+    const demoBatchList = createDemoBatches()
+    setDemoRound(demo)
+    setDemoBatches(demoBatchList)
+    setActiveBatchScope('all')
+    setActiveRoundScope('all')
+    setSelectedUids(new Set())
+    setInspectorOpen(true)
+    const firstBatch = demoBatchList[0]
+    setActiveCandidateBatchId(firstBatch?.batchId ?? null)
+    setActiveCandidateUid(firstBatch?.candidates[0]?.uid ?? demo.candidates[0]?.uid ?? null)
+  }
+
+  const handleExitDemoMode = () => {
+    setDemoRound(null)
+    setDemoBatches(null)
+    setActiveBatchScope('all')
+    setActiveRoundScope('all')
+    setSelectedUids(new Set())
+    setActiveCandidateBatchId(null)
+    setActiveCandidateUid(null)
+  }
+
+  const handleToggleSelect = (uid: string, checked: boolean) => {
+    setSelectedUids((prev) => {
+      const next = new Set(prev)
+      if (checked) next.add(uid)
+      else next.delete(uid)
+      return next
+    })
+  }
+
+  const handleToggleSelectAllVisible = (uids: string[], checked: boolean) => {
+    setSelectedUids((prev) => {
+      const next = new Set(prev)
+      for (const uid of uids) {
+        if (checked) next.add(uid)
+        else next.delete(uid)
+      }
+      return next
+    })
+  }
+
+  const handleOpenInspector = useCallback((uid: string, tab: 'ai' | 'resume' | 'pdf' = 'resume') => {
+    setActiveCandidateUid(uid)
+    setInspectorTab(tab)
+    setInspectorOpen(true)
+  }, [])
+
+  const handleSelectCandidateEntry = useCallback(
+    (batchId: string | null, uid: string, tab: 'ai' | 'resume' | 'pdf' = 'resume') => {
+      setActiveCandidateBatchId(batchId)
+      setActiveCandidateUid(uid)
+      setInspectorTab(tab)
+      setInspectorOpen(true)
+    },
+    []
+  )
+
+  const handleUpdateCandidate = async (
+    uid: string,
+    patch: { decision?: CandidateDecision; draftReason?: string },
+    batchId?: string | null
+  ) => {
+    const resolvedBatchId = batchId ?? activeCandidateBatchId
+    if (demoRound) {
+      setDemoRound((prev) =>
+        prev
+          ? {
+              ...prev,
+              candidates: prev.candidates.map((c) => (c.uid === uid ? { ...c, ...patch } : c))
+            }
+          : prev
+      )
+      setDemoBatches((prev) =>
+        prev
+          ? prev.map((b) =>
+              !resolvedBatchId || b.batchId === resolvedBatchId
+                ? {
+                    ...b,
+                    candidates: b.candidates.map((c) => (c.uid === uid ? { ...c, ...patch } : c))
+                  }
+                : b
+            )
+          : prev
+      )
+      return
+    }
+    const targetFromBatch = resolvedBatchId
+      ? effectiveBatches
+          .find((b) => b.batchId === resolvedBatchId)
+          ?.candidates.find((c) => c.uid === uid)
+      : undefined
+    const target = targetFromBatch ?? displayedCandidates.find((c) => c.uid === uid)
+    const targetRoundId = target?.roundId
+    if (!targetRoundId) return
+
+    // Optimistic update for responsive editing
+    setCandidates((prev) => prev.map((c) => (c.uid === uid ? { ...c, ...patch } : c)))
+    setBatches((prev) =>
+      prev.map((b) =>
+        !resolvedBatchId || b.batchId === resolvedBatchId
+          ? {
+              ...b,
+              candidates: b.candidates.map((c) => (c.uid === uid ? { ...c, ...patch } : c))
+            }
+          : b
+      )
+    )
+    setScopedRoundCandidates((prev) =>
+      prev ? prev.map((c) => (c.uid === uid ? { ...c, ...patch } : c)) : prev
+    )
+    await apiClient.updateCandidate(targetRoundId, uid, {
+      ...patch,
+      ...(resolvedBatchId ? { batchId: resolvedBatchId } : {})
+    })
+    detailCacheRef.current.delete(uid)
+    await refreshUnifiedCandidates()
+  }
+
+  const handleOpenAttachmentPreview = async (candidate: ReviewCandidate) => {
+    captureFocusTrigger()
+    setAttachmentCandidate(candidate)
+    setAttachmentPreview(null)
+    setAttachmentError(null)
+    const roundId = candidate.roundId
+    if (!apiClient.getAttachmentPreview || !roundId || isDemoRoundId(roundId)) {
+      return
+    }
+    setAttachmentLoading(true)
+    try {
+      const preview = await apiClient.getAttachmentPreview(roundId, candidate.uid)
+      setAttachmentPreview(preview)
+    } catch (err) {
+      setAttachmentError((err as Error).message || '读取本人附件原件预览失败')
+    } finally {
+      setAttachmentLoading(false)
+    }
+  }
+
+  const pushCandidates = useMemo(() => {
+    const uids = new Set(pushOverrideUids ?? [...selectedUids])
+    const pool =
+      effectiveBatches.length > 0
+        ? effectiveBatches.flatMap((b) => b.candidates)
+        : displayedCandidates
+    const eligible = pool.filter((c) => uids.has(c.uid) && canSelectCandidateForPush(c))
+    return dedupeCandidatesByUid(eligible)
+  }, [effectiveBatches, displayedCandidates, pushOverrideUids, selectedUids])
+
+  const pushRoundGroups = useMemo(
+    () =>
+      groupCandidatesByRoundForPush(
+        pushCandidates,
+        demoRound?.roundId ?? '',
+        demoRound?.platform ?? 'liepin',
+        demoRound?.jobContext.title ?? '招聘筛选'
+      ),
+    [pushCandidates, demoRound]
+  )
+
+  const handleSearchReviewers = useCallback(
+    async (query: string): Promise<ZhiyuReviewer[]> => {
+      if (demoRound) {
+        const q = query.trim().toLowerCase()
+        return DEMO_REVIEWERS.filter(
+          (r) =>
+            r.name.toLowerCase().includes(q) ||
+            r.department.toLowerCase().includes(q) ||
+            r.employeeNo.toLowerCase().includes(q)
+        )
+      }
+      return apiClient.searchZhiyuReviewers(query)
+    },
+    [demoRound, apiClient]
+  )
+
+  const handleConfirmPush = async (reviewerIds: string[], title: string) => {
+    if (pushCandidates.length === 0) return
+    const uids = pushCandidates.map((c) => c.uid)
+    if (demoRound) {
+      const mockBatchId = `ZY-DEMO-${Math.floor(10 + Math.random() * 89)}`
+      const nextPushState = {
+        status: 'succeeded' as const,
+        requestId: `demo-req-${Date.now()}`,
+        batchId: mockBatchId
+      }
+      setDemoRound((prev) =>
+        prev
+          ? {
+              ...prev,
+              candidates: prev.candidates.map((c) =>
+                uids.includes(c.uid) ? { ...c, pushState: { ...nextPushState } } : c
+              )
+            }
+          : prev
+      )
+      // Canonical pushState shared across ALL batches so repeat candidates immediately lock
+      setDemoBatches((prev) =>
+        prev
+          ? prev.map((b) => ({
+              ...b,
+              candidates: b.candidates.map((c) =>
+                uids.includes(c.uid) ? { ...c, pushState: { ...nextPushState } } : c
+              )
+            }))
+          : prev
+      )
+      setPushModalOpen(false)
+      setPushOverrideUids(null)
+      setSelectedUids(new Set())
+      restoreFocusTrigger()
+      return
+    }
+
+    // Group strictly by roundId so cross-job selections NEVER mix candidates into a wrong roundId
+    for (const group of pushRoundGroups) {
+      const groupTitle =
+        pushRoundGroups.length > 1 ? `${title} · ${group.jobTitle}` : title
+      await apiClient.pushZhiyuBatch({
+        roundId: group.roundId,
+        platform: group.platform,
+        candidateUids: group.candidates.map((c) => c.uid),
+        reviewerIds,
+        account: accountName,
+        title: groupTitle,
+        confirmedByUser: true
+      })
+    }
+
+    detailCacheRef.current.clear()
+    await refreshUnifiedCandidates()
+    setPushModalOpen(false)
+    setPushOverrideUids(null)
+    setSelectedUids(new Set())
+    restoreFocusTrigger()
+  }
+
+  const handleRunReconcile = async (
+    requestId: string
+  ): Promise<{ matched: boolean; batchId: string | null }> => {
+    if (demoRound) {
+      return { matched: false, batchId: null }
+    }
+    const res = await apiClient.reconcileZhiyuTransaction(requestId)
+    detailCacheRef.current.clear()
+    await refreshUnifiedCandidates()
+    return {
+      matched: res.matched,
+      batchId: res.transaction.batchId
+    }
+  }
+
+  const activeAttachmentDownloadUrl = useMemo(() => {
+    if (!activeCandidateUid || !apiClient.getTalentPoolAttachmentUrl || demoRound) return null
+    return apiClient.getTalentPoolAttachmentUrl(activeCandidateUid)
+  }, [activeCandidateUid, apiClient, demoRound])
+
+  const effectivePromptItems = useMemo(
+    () => (demoRound ? demoJobPrompts : jobPromptItems),
+    [demoRound, demoJobPrompts, jobPromptItems]
+  )
+
+  const effectiveAvailablePromptJobs = useMemo<AvailableJobOption[]>(() => {
+    if (!demoRound) return availablePromptJobs
+    const list: AvailableJobOption[] = []
+    const seen = new Set<string>()
+    for (const item of demoJobPrompts) {
+      seen.add(item.jobKey)
+      list.push({
+        jobKey: item.jobKey,
+        platform: item.platform,
+        jobId: item.jobId,
+        jobTitle: item.jobTitle,
+        hasPrompt: item.prompt.trim().length > 0,
+        source: 'saved',
+        updatedAt: item.updatedAt
+      })
+    }
+    const demoTitle = demoRound.jobContext.title
+    const hasDemoTitle = list.some(
+      (j) =>
+        j.jobTitle.trim().replace(/\s+/g, ' ').toLowerCase() ===
+        demoTitle.trim().replace(/\s+/g, ' ').toLowerCase()
+    )
+    if (!hasDemoTitle) {
+      const demoKey = `liepin:${demoRound.jobContext.key || 'demo-job'}`
+      if (!seen.has(demoKey)) {
+        list.push({
+          jobKey: demoKey,
+          platform: demoRound.platform,
+          jobId: demoRound.jobContext.key || null,
+          jobTitle: demoTitle,
+          hasPrompt: false,
+          source: 'talent_pool',
+          updatedAt: null
+        })
+      }
+    }
+    return list
+  }, [demoRound, demoJobPrompts, availablePromptJobs])
+
+  const configuredPromptCount = useMemo(
+    () => effectivePromptItems.filter((item) => item.prompt.trim().length > 0).length,
+    [effectivePromptItems]
+  )
+
+  const configuredJobTitles = useMemo(() => {
+    const set = new Set<string>()
+    for (const item of effectivePromptItems) {
+      if (item.prompt.trim().length > 0) {
+        set.add(item.jobTitle.trim().replace(/\s+/g, ' ').toLowerCase())
+      }
+    }
+    return set
+  }, [effectivePromptItems])
+
+  const handleOpenJobPromptsModal = useCallback(
+    (jobTitle?: string | null, platform?: PlatformId) => {
+      captureFocusTrigger()
+      setJobPromptsInitialTitle(jobTitle ?? null)
+      if (platform) setJobPromptsInitialPlatform(platform)
+      setJobPromptsLiveSyncError(null)
+      setJobPromptsModalOpen(true)
+      if (!demoRound) {
+        void refreshJobPrompts(false)
+      }
+    },
+    [demoRound, refreshJobPrompts]
+  )
+
+  const handleSyncLiveJobPrompts = async (platform: PlatformId = 'liepin') => {
+    if (demoRound) {
+      setJobPromptsLiveSyncError('演练模式不发起真实平台网络同步，仅支持本地内存态配置演示。')
+      return
+    }
+    await refreshJobPrompts(true, platform)
+  }
+
+  const handleSaveJobPrompt = async (
+    jobKey: string,
+    payload: SaveJobPromptPayload
+  ): Promise<JobPromptRecord> => {
+    if (demoRound || !apiClient.saveJobPrompt) {
+      const record: JobPromptRecord = {
+        jobKey,
+        platform: payload.platform ?? 'liepin',
+        jobId: payload.jobId ?? null,
+        jobTitle: payload.jobTitle.trim(),
+        prompt: payload.prompt,
+        updatedAt: new Date().toISOString()
+      }
+      setDemoJobPrompts((prev) => [record, ...prev.filter((p) => p.jobKey !== jobKey)])
+      return record
+    }
+    const res = await apiClient.saveJobPrompt(jobKey, payload)
+    await refreshJobPrompts(false)
+    return res.item
+  }
+
+  const handleDeleteJobPrompt = async (jobKey: string): Promise<void> => {
+    if (demoRound || !apiClient.deleteJobPrompt) {
+      setDemoJobPrompts((prev) => prev.filter((p) => p.jobKey !== jobKey))
+      return
+    }
+    await apiClient.deleteJobPrompt(jobKey)
+    await refreshJobPrompts(false)
+  }
+
+  const handleGenerateJobPrompt = async (
+    payload: JobPromptGenerateRequest
+  ): Promise<JobPromptGenerateResponse> => {
+    if (demoRound || !apiClient.generateJobPrompt) {
+      const mode: 'create' | 'polish' = payload.currentPrompt?.trim() ? 'polish' : 'create'
+      const hintLine = payload.extraHint?.trim()
+        ? `补充侧重：${payload.extraHint.trim()}`
+        : '补充侧重：优先本人直接负责核心研发与量产/项目交付经历。'
+      const baseLines = [
+        `【${payload.jobTitle} · 演示岗位筛选提示词】`,
+        `1. 核心聚焦方向与硬门槛：聚焦「${payload.jobTitle}」核心技术栈与本人独立项目交付经历；${hintLine}`,
+        '2. 检索同义词 / 可迁移背景与卡片宽召回要点：列表卡片阶段请覆盖同类岗位别称与上下游科学仪器/工业设备背景，切勿仅凭字面头衔误杀高匹配候选人。',
+        '3. 优先加分项：具备高端科学仪器、精密装备、核心模块从 0 到 1 研发及完整量产闭环经验者优先。',
+        '4. 明确排除项与在线简历全文初筛核查重点：排除仅做纯运维/纯外包支持且无核心设计产出的经历；进入在线简历全文后逐项核验院校、起止年限与本人具体职责，未体现项写入 gaps 待核实。'
+      ]
+      if (mode === 'polish' && payload.currentPrompt?.trim()) {
+        baseLines.push('', '（已保留原有提示词要求）：', payload.currentPrompt.trim())
+      }
+      return {
+        prompt: baseLines.join('\n'),
+        mode,
+        provider: 'demo-local',
+        model: 'demo-local-template',
+        usedCandidateContextCount: 0
+      }
+    }
+    return apiClient.generateJobPrompt(payload)
+  }
+
+  const primaryPushGroup = pushRoundGroups[0]
+  const anyModalOpen = Boolean(
+    pushModalOpen || reconcileCandidate || attachmentCandidate || jobPromptsModalOpen
+  )
+  const dataErTheme = deskThemeMode === 'light' ? 'light' : 'dark'
+  const dataErPaper = deskThemeMode === 'dark-tinted' ? 'tinted' : 'warm'
+
+  return (
+    <div
+      className="er-theme-scope flex h-full min-h-0 flex-1 flex-col overflow-hidden"
+      data-er-theme={dataErTheme}
+      data-er-paper={dataErPaper}
+    >
+      <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
+        <ReviewWorkbench
+          candidates={displayedCandidates}
+          batches={effectiveBatches}
+          activeBatchScope={activeBatchScope}
+          onChangeBatchScope={setActiveBatchScope}
+          activeCandidateBatchId={activeCandidateBatchId}
+          onSelectCandidateEntry={handleSelectCandidateEntry}
+          isDemoMode={Boolean(demoRound)}
+          loading={loading}
+          fullTextMatchedUids={fullTextMatchedUids}
+          onSearchQueryChange={setSearchQuery}
+          selectedUids={selectedUids}
+          onToggleSelect={handleToggleSelect}
+          onToggleSelectAllVisible={handleToggleSelectAllVisible}
+          onClearSelection={() => setSelectedUids(new Set())}
+          inspectorOpen={inspectorOpen}
+          activeCandidateUid={activeCandidateUid}
+          inspectorTab={inspectorTab}
+          highlightedCitation={highlightedCitation}
+          talentDetail={talentDetail}
+          talentDetailLoading={talentDetailLoading}
+          talentDetailError={talentDetailError}
+          onRetryTalentDetail={() => {
+            if (activeCandidateUid) {
+              detailCacheRef.current.delete(activeCandidateUid)
+              setTalentDetailRetryNonce((n) => n + 1)
+            }
+          }}
+          attachmentDownloadUrl={activeAttachmentDownloadUrl}
+          onOpenInspector={handleOpenInspector}
+          onCloseInspector={() => setInspectorOpen(false)}
+          onChangeInspectorTab={setInspectorTab}
+          onHighlightCitation={(uid, index) => setHighlightedCitation({ uid, index })}
+          onUpdateCandidate={(uid, patch, batchId) => void handleUpdateCandidate(uid, patch, batchId)}
+          onOpenPushPreview={(override) => {
+            captureFocusTrigger()
+            setPushOverrideUids(override ?? null)
+            setPushModalOpen(true)
+          }}
+          onOpenUnknownReconcile={(cand) => {
+            captureFocusTrigger()
+            setReconcileCandidate(cand)
+          }}
+          onOpenAttachmentPreview={(cand) => void handleOpenAttachmentPreview(cand)}
+          onOpenZhiyuBatch={(batchId) => onOpenZhiyuBatch?.(batchId)}
+          onStartQuickSourcing={() => onFocusAiChat?.()}
+          onLoadDemoRound={handleLoadDemoRound}
+          onExitDemoMode={handleExitDemoMode}
+          onSyncTalentPool={() => void handleSyncAndRefresh()}
+          configuredJobTitles={configuredJobTitles}
+          onOpenJobPromptForJob={(jobTitle, platform) =>
+            handleOpenJobPromptsModal(jobTitle, platform)
+          }
+          rounds={demoRound ? [] : rounds}
+          activeRoundScope={activeRoundScope}
+          onChangeRoundScope={(scope) => setActiveRoundScope(scope)}
+          configuredPromptCount={configuredPromptCount}
+          onOpenJobPrompts={handleOpenJobPromptsModal}
+          syncing={syncing}
+          syncMessage={syncMessage}
+          onDismissSyncMessage={() => setSyncMessage(null)}
+          diagnostics={diagnostics}
+          diagOpen={diagOpen}
+          diagLoading={diagLoading}
+          onToggleDiag={() => setDiagOpen((v) => !v)}
+          onRefreshDiag={() => void refreshDiagnostics()}
+          headerAction={headerAction}
+          deskThemeMode={deskThemeMode}
+          onChangeDeskThemeMode={handleChangeDeskThemeMode}
+          anyModalOpen={anyModalOpen}
+        />
+      </div>
+
+      {/* Modals */}
+      {primaryPushGroup && (
+        <PushPreviewModal
+          open={pushModalOpen}
+          isDemoMode={Boolean(demoRound)}
+          platform={primaryPushGroup.platform}
+          roundId={primaryPushGroup.roundId}
+          jobTitle={primaryPushGroup.jobTitle}
+          candidates={pushCandidates}
+          roundGroups={pushRoundGroups}
+          onSearchReviewers={handleSearchReviewers}
+          onConfirmPush={handleConfirmPush}
+          onClose={() => {
+            setPushModalOpen(false)
+            setPushOverrideUids(null)
+            restoreFocusTrigger()
+          }}
+        />
+      )}
+
+      <UnknownReconcileModal
+        open={Boolean(reconcileCandidate)}
+        candidate={reconcileCandidate}
+        platform={reconcileCandidate?.platform ?? 'liepin'}
+        onRunReconcile={handleRunReconcile}
+        onOpenBatch={(batchId) => onOpenZhiyuBatch?.(batchId)}
+        onClose={() => {
+          setReconcileCandidate(null)
+          restoreFocusTrigger()
+        }}
+      />
+
+      <AttachmentPreviewModal
+        open={Boolean(attachmentCandidate)}
+        candidate={attachmentCandidate}
+        preview={attachmentPreview}
+        loading={attachmentLoading}
+        error={attachmentError}
+        onOpenExternal={
+          attachmentCandidate?.attachment.localPath && onOpenExternalAttachment
+            ? () => onOpenExternalAttachment(attachmentCandidate.attachment.localPath!)
+            : undefined
+        }
+        onClose={() => {
+          setAttachmentCandidate(null)
+          setAttachmentPreview(null)
+          setAttachmentError(null)
+          restoreFocusTrigger()
+        }}
+      />
+
+      <JobPromptsModal
+        open={jobPromptsModalOpen}
+        isDemoMode={Boolean(demoRound)}
+        items={effectivePromptItems}
+        availableJobs={effectiveAvailablePromptJobs}
+        initialJobTitle={jobPromptsInitialTitle}
+        initialPlatform={jobPromptsInitialPlatform}
+        syncingLive={jobPromptsSyncingLive}
+        liveSyncError={jobPromptsLiveSyncError}
+        onSyncLiveJobs={handleSyncLiveJobPrompts}
+        onSavePrompt={handleSaveJobPrompt}
+        onDeletePrompt={handleDeleteJobPrompt}
+        onGeneratePrompt={handleGenerateJobPrompt}
+        onClose={() => {
+          setJobPromptsModalOpen(false)
+          setJobPromptsInitialTitle(null)
+          restoreFocusTrigger()
+        }}
+      />
+    </div>
+  )
+}

@@ -1,0 +1,5572 @@
+import type { IncomingMessage, ServerResponse } from 'node:http'
+import { createRequire } from 'node:module'
+import path from 'node:path'
+import { pathToFileURL } from 'node:url'
+import { DEFAULT_CHANNEL_REGISTRY } from '../shared/channels.js'
+import type { PlatformId } from '../shared/types.js'
+import {
+  detectChannelMutexPlatform,
+  evaluatePreExecuteGuard,
+  evaluateSyncHardGuard,
+  extractPlatformGreetExecuteTarget,
+  fullResumeRequiredErrorCode
+} from './guard-policy.js'
+import {
+  createRecruitingHostPlugin,
+  type CreateRecruitingHostPluginOptions,
+  type RecruitingHostPlugin
+} from './index.js'
+import type {
+  DshAgentsServiceLike,
+  DshLlmServiceLike,
+  DshSettingsServiceLike
+} from './services/job-prompt-generator.js'
+import type { SourcingActivityHandle } from './services/capture-batch-store.js'
+import { classifyPlatformSignal, type CliExecutionResult } from './services/node-cli-runner.js'
+import {
+  ingestResumeJsonFiles,
+  inspectShellSourcingCommand,
+  type ShellSourcingInspection
+} from './services/shell-resume-ingestor.js'
+import { isResumeTitlePlaceholder } from './services/talent-pool-store.js'
+import {
+  extractZhilianRuntimeCityMap,
+  resolveZhilianCityCode,
+  resolveZhilianPurposeCities
+} from './services/zhilian-city-codes.js'
+import {
+  attachmentsInputSchema,
+  channelAttachmentsInputSchema,
+  channelControlledChatWriteInputSchema,
+  channelConversationsInputSchema,
+  channelCursorsInputSchema,
+  channelDownloadInputSchema,
+  channelHistoryInputSchema,
+  channelInboxInputSchema,
+  channelJobsInputSchema,
+  channelQuotaInputSchema,
+  channelRecommendInputSchema,
+  channelResumeInputSchema,
+  channelSearchInputSchema,
+  channelWhoamiInputSchema,
+  jobPromptGetInputSchema,
+  liepinCursorsInputSchema,
+  recommendInputSchema,
+  resumeInputSchema,
+  saveReviewInputSchema,
+  searchInputSchema,
+  workbenchImportResumesInputSchema,
+  type JobPromptGetToolResult,
+  type SaveReviewToolResult,
+  type WorkbenchImportResumesToolResult
+} from './tools.js'
+
+/** Structural JSON value matching `@deepseek-ai/dsh-util-values`. */
+export type DshJsonValue =
+  | string
+  | number
+  | boolean
+  | null
+  | DshJsonValue[]
+  | { [key: string]: DshJsonValue }
+
+/** DSH ValueSchemaSpec subset used to declare strict tool input & output schemas. */
+export type DshValueSchemaSpec =
+  | { type: 'string'; description?: string; enum?: readonly string[]; const?: string }
+  | { type: 'number'; description?: string; enum?: readonly number[]; const?: number }
+  | { type: 'integer'; description?: string; enum?: readonly number[]; const?: number }
+  | { type: 'boolean'; description?: string; enum?: readonly boolean[]; const?: boolean }
+  | { type: 'null'; description?: string }
+  | { type: 'json'; description?: string }
+  | { type: 'array'; description?: string; items?: DshValueSchemaSpec }
+  | {
+      type: 'object'
+      description?: string
+      additionalProperties: boolean
+      properties?: Record<string, DshParameterPropertySpec>
+    }
+  | {
+      oneOf: readonly [DshValueSchemaSpec, DshValueSchemaSpec, ...DshValueSchemaSpec[]]
+      description?: string
+    }
+
+export type DshParameterPropertySpec = DshValueSchemaSpec & { required?: true }
+
+export type DshParameterSchemaSpec = Record<string, DshParameterPropertySpec>
+
+export interface DshContentBlock {
+  type: 'text'
+  text: string
+}
+
+export interface DshToolRunContext {
+  readonly callId: string
+  readonly name: string
+  readonly arguments: unknown
+  readonly signal: AbortSignal
+}
+
+export interface DshToolExecution {
+  readonly callId: string
+  readonly name: string
+  readonly arguments: unknown
+  readonly signal: AbortSignal
+}
+
+export interface DshToolErrorInfo {
+  readonly name: string
+  readonly code: string
+  readonly reason?: string
+}
+
+export type DshPreToolDecision =
+  | { kind: 'allow' }
+  | { kind: 'deny'; reason: string; info?: DshToolErrorInfo }
+  | { kind: 'cancel' }
+  | { kind: 'ask'; reason?: string }
+
+export interface DshDefineToolOptions {
+  readonly name: string
+  readonly description: string
+  readonly environment: 'independent'
+  readonly timeoutMs?: number
+  readonly isConcurrencySafe?: () => boolean
+  readonly parameters: DshParameterSchemaSpec
+  readonly output: {
+    readonly schema: DshValueSchemaSpec
+    readonly render: (args: Record<string, unknown>, value: DshJsonValue) => DshContentBlock[]
+  }
+  readonly execute: (args: Record<string, unknown>, exec: DshToolRunContext) => Promise<DshJsonValue>
+  readonly presentCall?: (args: Record<string, unknown>) => {
+    card: 'generic'
+    title: string
+    kind: 'other'
+    rawInput: unknown
+  }
+}
+
+export interface DshToolDefinition {
+  readonly name: string
+  readonly description: string
+  readonly parameters: Record<string, unknown>
+  readonly output: {
+    readonly schema: Record<string, unknown>
+    readonly render: (args: unknown, value: DshJsonValue) => DshContentBlock[]
+  }
+  readonly environment?: 'independent'
+  readonly timeoutMs?: number
+  readonly isConcurrencySafe?: () => boolean
+  readonly execute: (args: unknown, exec: DshToolRunContext) => Promise<DshJsonValue>
+  readonly presentCall?: (args: unknown) => unknown
+}
+
+export interface DshToolsServiceLike {
+  register: (tool: DshToolDefinition) => () => void
+  guard: (
+    fn: (exec: DshToolExecution) => string | { reason: string; info?: DshToolErrorInfo } | undefined
+  ) => () => void
+}
+
+export interface DshPeerScopeLike {
+  readonly principal: { readonly kind: string }
+}
+
+export interface DshWebServerServiceLike {
+  register: (route: {
+    kind: 'prefix' | 'exact'
+    path: string
+    auth: 'required' | 'none'
+    handler: (
+      req: IncomingMessage,
+      res: ServerResponse,
+      peer?: DshPeerScopeLike
+    ) => Promise<void> | void
+  }) => () => void
+}
+
+export interface DshSystemPromptServiceLike {
+  section: (section: {
+    readonly name: string
+    readonly order: number
+    readonly text: string
+    readonly interpolate?: boolean
+  }) => () => void
+}
+
+export interface DshCordisContext {
+  readonly tools: DshToolsServiceLike
+  readonly webServer?: DshWebServerServiceLike
+  readonly systemPrompt?: DshSystemPromptServiceLike
+  readonly llm?: DshLlmServiceLike
+  readonly settings?: DshSettingsServiceLike
+  readonly agents?: DshAgentsServiceLike
+  readonly logger?: {
+    info?: (...args: unknown[]) => void
+    warn?: (...args: unknown[]) => void
+    error?: (...args: unknown[]) => void
+  }
+  effect: (callback: () => (() => void) | void, label?: string) => () => void
+  inject: (
+    deps: readonly string[],
+    callback: (scopedCtx: DshCordisContext) => void | Promise<void>
+  ) => unknown
+  on: (
+    event: string,
+    listener: (...args: unknown[]) => unknown,
+    options?: { prepend?: boolean }
+  ) => () => void
+}
+
+export interface RecruitingDshPluginConfig extends CreateRecruitingHostPluginOptions {
+  /** Skip startup disk hydration of existing Liepin 0600 session cache (default false). */
+  skipStartupHydration?: boolean
+  /** Optional injected DSH `defineTool` + `ToolArgsError` module (useful in tests). */
+  dshToolsModule?: DshToolsModuleLike
+  /** Fallback timeout (ms) to release `auto_turn` browser lock if no `turn/end` arrives (default 60000ms). */
+  turnLockFallbackMs?: number
+}
+
+export interface DshToolsModuleLike {
+  defineTool: (options: DshDefineToolOptions) => DshToolDefinition
+  ToolArgsError: new (violations: readonly string[]) => Error
+}
+
+/**
+ * Concise recruiting system prompt injected into DSH Agent Loop via `ctx.systemPrompt.section`.
+ * Guides DSH Agent to use the 10 native `recruit_*` read-only/local tools, respect saved 「岗位提示词」 and SQLite resumable pagination cursors, and preserve Strategy 2 & zero-write redlines.
+ */
+export const RECRUITING_SYSTEM_PROMPT = [
+  '## 知遇 · AI 招聘工作台操作规范（四平台统一完整读写 + 附件原件自动入库 + 岗位提示词优先 + 先读全文再打招呼 + 分批增量落盘 + 审阅台强制关联 + 抗上下文膨胀 + 策略 2 原件门禁）',
+  '1. 四平台（猎聘 `liepin` / BOSS直聘 `boss` / 智联招聘 `zhilian` / 前程无忧 `51job`）均已启用持久化内置浏览器与完整原生工具集（共 27 个工具，跨平台统一传 `platform: "liepin" | "boss" | "zhilian" | "51job"`）：只读与下载工具包括 `recruit_channel_whoami`、`recruit_channel_jobs`、`recruit_channel_quota`、`recruit_channel_recommend`、`recruit_channel_search`、`recruit_channel_inbox`、`recruit_channel_conversations`、`recruit_channel_history`、`recruit_channel_resume`、`recruit_channel_attachments`、`recruit_channel_download`、`recruit_channel_cursors`；受控沟通写工具包括 `recruit_channel_request_attachment`、`recruit_channel_send`、`recruit_channel_greet`、`recruit_channel_mark_read`（均默认 `execute: false` 预览，仅按用户明确指令传 `execute: true`）；审阅台工具包括 `recruit_round_save_review`、`recruit_job_prompt_get`、`recruit_workbench_import_resumes`（原 8 个 `recruit_liepin_*` 工具保持 100% 兼容）。',
+  '2. 遵循用户明确指令（附件简历 vs 在线简历）：严格按用户任务目标执行——若用户明确要求收集/导入「附件简历原件」（PDF/Word），先调用 `recruit_channel_attachments` 核查已收附件，再调用 `recruit_channel_download` 下载原件（自动校验 SHA-256 并无损入库到「招聘审阅台」解锁 PDF 原件视图与知遇推送），若用户要求向候选人索要附件则调用 `recruit_channel_request_attachment`；若用户要求抓取/审阅「在线简历」，则调用 `recruit_channel_resume`；绝不擅自拦截或替代用户指定的抓取类型。',
+  '3. 审阅台强制关联红线（严禁绕开原生工具）：无论从推荐、搜索还是未读沟通/会话列表（`recruit_channel_inbox` / `recruit_channel_conversations` / `recruit_channel_history`）抓简历或下载附件，1~20 人小批量严禁手写 bash/node 脚本绕开原生工具，必须直接调用 `recruit_channel_resume` / `recruit_channel_download`（可配 `recruit_round_save_review`），让右侧「招聘审阅台」实时展示转动圆圈「正在抓取简历 / 正在下载附件简历原件」并逐人入库；若超大批量确实通过脚本调用 `recruit-<platform>.mjs resume/download --out <dir>`，完成后必须调用 `recruit_workbench_import_resumes` 导入审阅台，绝不可仅输出 `.md`/`.csv` 文件。',
+  '4. 抗上下文膨胀硬规范（严禁源码翻找）：所有推荐/搜索/未读沟通/会话/聊天记录/简历/附件工具返回均已显式标准化并精简上下文；查询搜索筛选项请直接调用 `recruit_channel_search({ platform, schemaOnly: true })`；`recruit_channel_conversations` 支持 `action: "schema" | "filters" | "count" | "search" | "quick-greetings"` 及智联聊天筛选参数（`tab`、`tag`、`unread`、`jobId`、`keyword`、`messageType`、`contact`、`messageTime`、`chatStatus`），查聊天筛选项直接调 `action: "schema"`（离线零网络）。严禁调用 Shell/bash/grep/cat/read 去翻阅或检索 `recruiting-skills` 仓库源码（如 `store.mjs`、`cli/*.mjs`、`operations.mjs`）来猜测 `candidateRef` 或内部字段！',
+  '5. 标准寻聘与逐页续翻节奏：先读审阅台岗位提示词（`recruit_job_prompt_get`，或核对 `recruit_channel_jobs` / `recruit_channel_recommend` / `recruit_channel_search` 自动附带的 `jobPrompt` / `configuredJobPrompts`）→ 严格遵循提示词中的业务侧重、关键词、加分项与淘汰项 → 每次先翻 1 页 → 列表卡片摘要（`cardSummary` / `summary`）仅用于定位、去重与宽召回初滤，严禁仅凭卡片摘要下推荐结论或打招呼；所有拟打招呼人选一律必须先调用单人 `recruit_channel_resume`（猎聘与 51job 传 `execute: true`；严禁批量查看）读取在线简历全部内容（自动 100% 无损归档至 `platform:uid` 人才库），对照「岗位提示词」审完完整正文确认合适后，再调用 `recruit_channel_greet({ execute: true, ... })`（未读全文会被插件跨四平台硬拦截）→ 若本页合适人选不足，传 `resume: true` 逐页续翻下一页直至满足目标或 `exhausted: true`；随时可用 `recruit_channel_cursors` / `recruit_liepin_cursors` 离线核对或重置游标。',
+  '6. 审阅台分批增量落盘规范：`recruit_round_save_review` 默认按 `uid` 增量合并落盘（`mergeMode: "merge"`，传对应 `platform`），绝不覆盖同轮已保存候选人；每次调用最多落盘 5 位候选人（建议 3–5 人/批分批保存），严禁一次性塞入 10–20 人导致模型输出 token 截断！',
+  '7. 严守 4 条全平台底层红线：① 严禁通过任何工具或代码反向写入浏览器 Cookie（`cookies.set` / `setCookies`）；② 严禁仅凭卡片摘要打招呼，四平台所有 `recruit_channel_greet` / `greet --execute` / `contact-batch --execute` / `round contacts --execute` 必须先读取并归档对应平台候选人完整在线简历全文（否则插件硬拦截 `LIEPIN_FULL_RESUME_REQUIRED_BEFORE_GREET` / `BOSS_FULL_RESUME_REQUIRED_BEFORE_GREET` / `ZHILIAN_FULL_RESUME_REQUIRED_BEFORE_GREET` / `51JOB_FULL_RESUME_REQUIRED_BEFORE_GREET`）；③ 审阅台落盘每条 `sourceQuote` 必须逐字摘自简历原文，未体现的学历/院校/年限写入 `gaps` 标明「简历未体现/待核实」，绝不编造；④ 知遇推送（`screening_upload_batch` / `screening_upload_material`）严禁静默调用，须由 HR 在「招聘审阅台」经策略 2 本人原件门禁预览确认后触发。'
+].join('\n')
+
+/** Strict DSH ValueSchemaSpec for CLI tool outputs (explicit `additionalProperties: false`). */
+export const CLI_RESULT_OUTPUT_SCHEMA: DshValueSchemaSpec = {
+  type: 'object',
+  additionalProperties: false,
+  properties: {
+    ok: { type: 'boolean', required: true },
+    exitCode: { type: 'integer', required: true },
+    category: { type: 'string', required: true },
+    data: { type: 'json', required: true },
+    errorCode: {
+      oneOf: [{ type: 'string' }, { type: 'null' }],
+      required: true
+    },
+    errorMessage: {
+      oneOf: [{ type: 'string' }, { type: 'null' }],
+      required: true
+    },
+    signal: { type: 'json', required: true },
+    durationMs: { type: 'integer', required: true }
+  }
+}
+
+/** Strict DSH ValueSchemaSpec for `recruit_round_save_review` output (explicit `additionalProperties: false` on every object). */
+export const SAVE_REVIEW_OUTPUT_SCHEMA: DshValueSchemaSpec = {
+  type: 'object',
+  additionalProperties: false,
+  properties: {
+    ok: { type: 'boolean', required: true },
+    roundId: { type: 'string', required: true },
+    filePath: { type: 'string', required: true },
+    mergeMode: { type: 'string', enum: ['merge', 'replace'], required: true },
+    batchSavedCount: { type: 'integer', required: true },
+    totalRoundCandidateCount: { type: 'integer', required: true },
+    candidateCount: { type: 'integer', required: true },
+    batchCandidates: {
+      type: 'array',
+      required: true,
+      items: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          uid: { type: 'string', required: true },
+          name: { type: 'string', required: true },
+          decision: { type: 'string', enum: ['recommend', 'review', 'reject'], required: true },
+          score: { type: 'integer', required: true }
+        }
+      }
+    },
+    round: { type: 'json', required: true },
+    grounding: {
+      type: 'object',
+      additionalProperties: false,
+      required: true,
+      properties: {
+        totalQuotesChecked: { type: 'integer', required: true },
+        totalQuotesMatched: { type: 'integer', required: true },
+        totalStrippedQuotes: { type: 'integer', required: true },
+        downgradedUids: {
+          type: 'array',
+          required: true,
+          items: { type: 'string' }
+        }
+      }
+    }
+  }
+}
+
+/** Strict DSH ValueSchemaSpec for `recruit_job_prompt_get` output (explicit `additionalProperties: false` on every object). */
+const JOB_PROMPT_RECORD_SCHEMA: DshValueSchemaSpec = {
+  type: 'object',
+  additionalProperties: false,
+  properties: {
+    jobKey: { type: 'string', required: true },
+    platform: {
+      type: 'string',
+      enum: ['liepin', 'boss', 'zhilian', '51job', 'all'],
+      required: true
+    },
+    jobId: {
+      oneOf: [{ type: 'string' }, { type: 'null' }],
+      required: true
+    },
+    jobTitle: { type: 'string', required: true },
+    prompt: { type: 'string', required: true },
+    updatedAt: { type: 'string', required: true }
+  }
+}
+
+export const JOB_PROMPT_GET_OUTPUT_SCHEMA: DshValueSchemaSpec = {
+  type: 'object',
+  additionalProperties: false,
+  properties: {
+    ok: { type: 'boolean', required: true },
+    hasPrompt: { type: 'boolean', required: true },
+    matched: {
+      oneOf: [JOB_PROMPT_RECORD_SCHEMA, { type: 'null' }],
+      required: true
+    },
+    items: {
+      type: 'array',
+      required: true,
+      items: JOB_PROMPT_RECORD_SCHEMA
+    },
+    count: { type: 'integer', required: true }
+  }
+}
+
+/** Strict DSH ValueSchemaSpec for `recruit_workbench_import_resumes` output (explicit `additionalProperties: false`). */
+export const IMPORT_RESUMES_OUTPUT_SCHEMA: DshValueSchemaSpec = {
+  type: 'object',
+  additionalProperties: false,
+  properties: {
+    ok: { type: 'boolean', required: true },
+    platform: { type: 'string', required: true },
+    batchId: {
+      oneOf: [{ type: 'string' }, { type: 'null' }],
+      required: true
+    },
+    importedCount: { type: 'integer', required: true },
+    skippedCount: { type: 'integer', required: true },
+    uids: {
+      type: 'array',
+      required: true,
+      items: { type: 'string' }
+    }
+  }
+}
+
+function toLosslessJson(value: unknown): DshJsonValue {
+  if (value === undefined) return null
+  return JSON.parse(JSON.stringify(value)) as DshJsonValue
+}
+
+function formatLosslessCliResult(res: CliExecutionResult<unknown>): DshJsonValue {
+  return {
+    ok: Boolean(res.ok),
+    exitCode: Math.trunc(res.exitCode),
+    category: String(res.category),
+    data: toLosslessJson(res.data ?? null),
+    errorCode: res.errorCode ?? null,
+    errorMessage: res.errorMessage ?? null,
+    signal: toLosslessJson(res.signal ?? null),
+    durationMs: Math.max(0, Math.round(res.durationMs ?? 0))
+  }
+}
+
+function formatLosslessSaveReviewResult(res: SaveReviewToolResult): DshJsonValue {
+  return {
+    ok: true,
+    roundId: res.roundId,
+    filePath: res.filePath,
+    mergeMode: res.mergeMode,
+    batchSavedCount: Math.trunc(res.batchSavedCount),
+    totalRoundCandidateCount: Math.trunc(res.totalRoundCandidateCount),
+    candidateCount: res.round.candidates.length,
+    batchCandidates: res.batchCandidates.map((c) => ({
+      uid: c.uid,
+      name: c.name,
+      decision: c.decision,
+      score: Math.trunc(c.score)
+    })),
+    round: toLosslessJson(res.round),
+    grounding: {
+      totalQuotesChecked: Math.trunc(res.grounding.totalQuotesChecked),
+      totalQuotesMatched: Math.trunc(res.grounding.totalQuotesMatched),
+      totalStrippedQuotes: Math.trunc(res.grounding.totalStrippedQuotes),
+      downgradedUids: [...res.grounding.downgradedUids]
+    }
+  }
+}
+
+function formatLosslessJobPromptGetResult(res: JobPromptGetToolResult): DshJsonValue {
+  const mapRecord = (r: NonNullable<JobPromptGetToolResult['matched']>): DshJsonValue => ({
+    jobKey: r.jobKey,
+    platform: r.platform,
+    jobId: r.jobId ?? null,
+    jobTitle: r.jobTitle,
+    prompt: r.prompt,
+    updatedAt: r.updatedAt
+  })
+  return {
+    ok: true,
+    hasPrompt: Boolean(res.hasPrompt),
+    matched: res.matched ? mapRecord(res.matched) : null,
+    items: res.items.map(mapRecord),
+    count: Math.trunc(res.count)
+  }
+}
+
+function formatLosslessImportResumesResult(res: WorkbenchImportResumesToolResult): DshJsonValue {
+  return {
+    ok: true,
+    platform: res.platform,
+    batchId: res.batchId ?? null,
+    importedCount: Math.trunc(res.importedCount),
+    skippedCount: Math.trunc(res.skippedCount),
+    uids: [...res.uids]
+  }
+}
+
+/**
+ * Compact LLM output projection for `recruit_channel_inbox`:
+ * preserves key unread conversation identifiers (`uid`, `candidateRef`, `name`, `jobTitle`, `jobNumber`,
+ * `resumeNumber`, `unreadCount`, `origin`, `lastSendTime`) while stripping bloated nested payloads
+ * so 500+ unread inbox threads never explode agent context.
+ */
+export function projectRecruitingInboxOutput(
+  value: DshJsonValue,
+  args?: Record<string, unknown>
+): DshJsonValue {
+  const root = value && typeof value === 'object' && !Array.isArray(value)
+    ? (value as Record<string, DshJsonValue>)
+    : null
+  if (!root || root.ok === false) return value
+  const dataObj =
+    root.data && typeof root.data === 'object' && !Array.isArray(root.data)
+      ? (root.data as Record<string, DshJsonValue>)
+      : null
+  if (!dataObj) return value
+
+  const readStr = (obj: Record<string, unknown> | null | undefined, keys: readonly string[]): string | null => {
+    if (!obj) return null
+    for (const k of keys) {
+      const v = obj[k]
+      if (typeof v === 'string' && v.trim()) return v.trim()
+      if (typeof v === 'number' && Number.isFinite(v)) return String(v)
+    }
+    return null
+  }
+  const readNum = (obj: Record<string, unknown> | null | undefined, keys: readonly string[]): number | null => {
+    if (!obj) return null
+    for (const k of keys) {
+      const v = obj[k]
+      if (typeof v === 'number' && Number.isFinite(v)) return Math.trunc(v)
+      if (typeof v === 'string' && v.trim() && Number.isFinite(Number(v))) return Math.trunc(Number(v))
+    }
+    return null
+  }
+
+  const respData =
+    dataObj.response && typeof dataObj.response === 'object' && !Array.isArray(dataObj.response)
+      ? ((dataObj.response as Record<string, unknown>).data as Record<string, unknown> | undefined)
+      : undefined
+  const rawList =
+    (Array.isArray(dataObj.items) && dataObj.items) ||
+    (Array.isArray(dataObj.conversations) && dataObj.conversations) ||
+    (Array.isArray(dataObj.list) && dataObj.list) ||
+    (Array.isArray(respData?.items) && respData.items) ||
+    (Array.isArray(respData?.list) && respData.list) ||
+    (Array.isArray(respData?.sessionList) && respData.sessionList) ||
+    null
+
+  if (!rawList) return value
+
+  const platform =
+    readStr(dataObj, ['platform']) ??
+    readStr(args, ['platform']) ??
+    'liepin'
+
+  const compactItems: DshJsonValue[] = []
+  for (const rawEntry of rawList) {
+    if (!rawEntry || typeof rawEntry !== 'object' || Array.isArray(rawEntry)) continue
+    const rec = rawEntry as Record<string, unknown>
+    const userObj =
+      rec.user && typeof rec.user === 'object' && !Array.isArray(rec.user)
+        ? (rec.user as Record<string, unknown>)
+        : rec.candidate && typeof rec.candidate === 'object' && !Array.isArray(rec.candidate)
+          ? (rec.candidate as Record<string, unknown>)
+          : null
+    const jobObj =
+      rec.job && typeof rec.job === 'object' && !Array.isArray(rec.job)
+        ? (rec.job as Record<string, unknown>)
+        : null
+
+    const uid =
+      readStr(rec, ['uid', 'userId', 'geekId', 'candidateId', 'id']) ??
+      readStr(userObj, ['uid', 'userId', 'id'])
+    const resumeNumber =
+      readStr(rec, ['resumeNumber', 'resumeId', 'resId']) ??
+      readStr(userObj, ['resumeNumber', 'resumeId'])
+    const candidateRef =
+      readStr(rec, ['candidateRef', 'securityId', 'resumeNumber']) ??
+      resumeNumber ??
+      uid
+    const name =
+      readStr(rec, ['name', 'candidateName', 'userName', 'geekName']) ??
+      readStr(userObj, ['name', 'userName'])
+    const jobTitle =
+      readStr(rec, ['jobTitle', 'jobName', 'positionName']) ??
+      readStr(jobObj, ['jobTitle', 'title', 'name'])
+    const jobNumber =
+      readStr(rec, ['jobNumber', 'jobId']) ??
+      readStr(jobObj, ['jobNumber', 'jobId', 'id'])
+    const unreadCount = readNum(rec, ['unreadCount', 'unread', 'unreadNum', 'unReadCount'])
+    const origin = readStr(rec, ['origin', 'source', 'channel', 'fromType'])
+    const lastSendTime = readStr(rec, [
+      'lastSendTime',
+      'lastMessageTime',
+      'lastChatTime',
+      'updatedAt',
+      'sendTime'
+    ])
+    const conversationId = readStr(rec, ['conversationId', 'sessionId', 'chatId'])
+
+    const item: Record<string, DshJsonValue> = { platform }
+    if (uid) item.uid = uid
+    if (candidateRef) item.candidateRef = candidateRef
+    if (name) item.name = name
+    if (jobTitle) item.jobTitle = jobTitle
+    if (jobNumber) item.jobNumber = jobNumber
+    if (resumeNumber) item.resumeNumber = resumeNumber
+    if (unreadCount !== null) item.unreadCount = unreadCount
+    if (origin) item.origin = origin
+    if (lastSendTime) item.lastSendTime = lastSendTime
+    if (conversationId) item.conversationId = conversationId
+    compactItems.push(item)
+  }
+
+  const compactData: Record<string, DshJsonValue> = {
+    platform,
+    count: compactItems.length,
+    items: compactItems
+  }
+  for (const metaKey of [
+    'total',
+    'totalCount',
+    'unreadTotal',
+    'hasMore',
+    'continuation',
+    'exhausted',
+    'cursor',
+    'complete',
+    'resolvedFilters'
+  ]) {
+    if (dataObj[metaKey] !== undefined) {
+      compactData[metaKey] = dataObj[metaKey]!
+    }
+  }
+
+  return {
+    ...root,
+    data: compactData
+  }
+}
+
+/**
+ * Compact LLM output projection for `recruit_channel_conversations`:
+ * - For `schema` / `filters` / `count` / `search` / `quick-greetings` companion outputs:
+ *   preserves essential schema, account custom filter labels, counts, search groups, and
+ *   `uid`/`candidateRef` fields cleanly without stripping required metadata.
+ * - For conversation lists: preserves `uid`, `candidateRef`, `sessionId`, `name`, `jobTitle`,
+ *   `jobNumber`, `resumeNumber`, `unreadCount`, `lastMessage`, `lastSendTime`, `origin`, `tags`
+ *   while stripping bloated raw fields.
+ */
+export function projectRecruitingConversationsOutput(
+  value: DshJsonValue,
+  args?: Record<string, unknown>
+): DshJsonValue {
+  const root =
+    value && typeof value === 'object' && !Array.isArray(value)
+      ? (value as Record<string, DshJsonValue>)
+      : null
+  if (!root || root.ok === false) return value
+  const dataObj =
+    root.data && typeof root.data === 'object' && !Array.isArray(root.data)
+      ? (root.data as Record<string, DshJsonValue>)
+      : null
+  if (!dataObj) return value
+
+  const readStr = (obj: Record<string, unknown> | null | undefined, keys: readonly string[]): string | null => {
+    if (!obj) return null
+    for (const k of keys) {
+      const v = obj[k]
+      if (typeof v === 'string' && v.trim()) return v.trim()
+      if (typeof v === 'number' && Number.isFinite(v)) return String(v)
+    }
+    return null
+  }
+  const readNum = (obj: Record<string, unknown> | null | undefined, keys: readonly string[]): number | null => {
+    if (!obj) return null
+    for (const k of keys) {
+      const v = obj[k]
+      if (typeof v === 'number' && Number.isFinite(v)) return Math.trunc(v)
+      if (typeof v === 'string' && v.trim() && Number.isFinite(Number(v))) return Math.trunc(Number(v))
+    }
+    return null
+  }
+
+  const action = typeof args?.action === 'string' ? args.action.trim() : ''
+  const platform = readStr(dataObj, ['platform']) ?? readStr(args, ['platform']) ?? 'liepin'
+
+  // 1. Offline `conversations schema`: preserve full verified filter dictionary cleanly
+  if (
+    action === 'schema' ||
+    (dataObj.network === false &&
+      (dataObj.topTabs !== undefined ||
+        dataObj.moreFilters !== undefined ||
+        dataObj.queryParameters !== undefined))
+  ) {
+    return {
+      ...root,
+      data: stripRecruitingNoiseAndCompact(dataObj, {
+        maxDepth: 7,
+        maxStringChars: 300,
+        maxArrayItems: 100,
+        maxObjectKeys: 80
+      })
+    }
+  }
+
+  const respObj =
+    dataObj.response && typeof dataObj.response === 'object' && !Array.isArray(dataObj.response)
+      ? (dataObj.response as Record<string, unknown>)
+      : null
+  const respData =
+    respObj?.data && typeof respObj.data === 'object' && !Array.isArray(respObj.data)
+      ? (respObj.data as Record<string, unknown>)
+      : undefined
+  const respDataArray = Array.isArray(respObj?.data) ? respObj.data : null
+
+  // 2. Live `conversations filters` (`im/filter/list`): preserve topTabs, customLabels (`LABEL_<id>`), moreFilters
+  if (
+    action === 'filters' ||
+    dataObj.api === 'conversation-filters' ||
+    dataObj.filterSummary !== undefined
+  ) {
+    const compactFilters: Record<string, DshJsonValue> = {
+      platform,
+      api: 'conversation-filters'
+    }
+    if (dataObj.count !== undefined) compactFilters.count = dataObj.count
+    if (dataObj.complete !== undefined) compactFilters.complete = dataObj.complete
+    if (dataObj.filterSummary !== undefined) {
+      compactFilters.filterSummary = stripRecruitingNoiseAndCompact(dataObj.filterSummary, {
+        maxDepth: 6,
+        maxStringChars: 200,
+        maxArrayItems: 100,
+        maxObjectKeys: 50
+      })
+    }
+    for (const key of ['topTabs', 'customLabels', 'moreFilters', 'filters'] as const) {
+      if (dataObj[key] !== undefined) {
+        compactFilters[key] = stripRecruitingNoiseAndCompact(dataObj[key], {
+          maxDepth: 6,
+          maxStringChars: 200,
+          maxArrayItems: 100,
+          maxObjectKeys: 50
+        })
+      }
+    }
+    if (
+      compactFilters.filterSummary === undefined &&
+      compactFilters.topTabs === undefined &&
+      compactFilters.customLabels === undefined &&
+      compactFilters.moreFilters === undefined &&
+      compactFilters.filters === undefined &&
+      respDataArray
+    ) {
+      compactFilters.filters = stripRecruitingNoiseAndCompact(respDataArray, {
+        maxDepth: 6,
+        maxStringChars: 200,
+        maxArrayItems: 100,
+        maxObjectKeys: 50
+      })
+    }
+    return { ...root, data: compactFilters }
+  }
+
+  // 3. Live `conversations count` (`im/session/count`): preserve server-side count & resolvedFilters
+  if (
+    action === 'count' ||
+    dataObj.api === 'conversation-count' ||
+    (typeof dataObj.count === 'number' && typeof respObj?.data === 'number')
+  ) {
+    const countVal =
+      typeof dataObj.count === 'number'
+        ? dataObj.count
+        : typeof respObj?.data === 'number'
+          ? (respObj.data as number)
+          : readNum(dataObj, ['total', 'sessionCount'])
+    const compactCount: Record<string, DshJsonValue> = {
+      platform,
+      api: 'conversation-count'
+    }
+    if (countVal !== null) compactCount.count = countVal
+    if (dataObj.complete !== undefined) compactCount.complete = dataObj.complete
+    if (dataObj.total !== undefined) compactCount.total = dataObj.total
+    if (dataObj.unreadCount !== undefined) compactCount.unreadCount = dataObj.unreadCount
+    if (dataObj.resolvedFilters !== undefined) {
+      compactCount.resolvedFilters = stripRecruitingNoiseAndCompact(dataObj.resolvedFilters, {
+        maxDepth: 5,
+        maxStringChars: 200,
+        maxArrayItems: 50,
+        maxObjectKeys: 40
+      })
+    }
+    const reqObj =
+      dataObj.request && typeof dataObj.request === 'object' && !Array.isArray(dataObj.request)
+        ? (dataObj.request as Record<string, unknown>)
+        : null
+    if (reqObj?.scope !== undefined) {
+      compactCount.scope = toLosslessJson(reqObj.scope)
+    }
+    return { ...root, data: compactCount }
+  }
+
+  const projectConversationItem = (rawEntry: unknown): Record<string, DshJsonValue> | null => {
+    if (!rawEntry || typeof rawEntry !== 'object' || Array.isArray(rawEntry)) return null
+    const rec = rawEntry as Record<string, unknown>
+    const userObj =
+      rec.user && typeof rec.user === 'object' && !Array.isArray(rec.user)
+        ? (rec.user as Record<string, unknown>)
+        : rec.candidate && typeof rec.candidate === 'object' && !Array.isArray(rec.candidate)
+          ? (rec.candidate as Record<string, unknown>)
+          : null
+    const jobObj =
+      rec.job && typeof rec.job === 'object' && !Array.isArray(rec.job)
+        ? (rec.job as Record<string, unknown>)
+        : null
+
+    const uid =
+      readStr(rec, ['uid', 'userId', 'userMasterId', 'geekId', 'candidateId', 'id']) ??
+      readStr(userObj, ['uid', 'userId', 'userMasterId', 'id'])
+    const resumeNumber =
+      readStr(rec, ['resumeNumber', 'resumeId', 'resId']) ??
+      readStr(userObj, ['resumeNumber', 'resumeId'])
+    const candidateRef =
+      readStr(rec, ['candidateRef', 'securityId', 'resumeNumber']) ?? resumeNumber ?? uid
+    const sessionId = readStr(rec, ['sessionId', 'conversationId', 'chatId'])
+    const name =
+      readStr(rec, ['name', 'candidateName', 'userName', 'geekName']) ??
+      readStr(userObj, ['name', 'userName'])
+    const jobTitle =
+      readStr(rec, ['jobTitle', 'jobName', 'positionName']) ??
+      readStr(jobObj, ['jobTitle', 'title', 'name'])
+    const jobNumber =
+      readStr(rec, ['jobNumber', 'jobId']) ??
+      readStr(jobObj, ['jobNumber', 'jobId', 'id'])
+    const unreadCount = readNum(rec, ['unreadCount', 'unread', 'unreadNum', 'unReadCount'])
+    const lastMessage = readStr(rec, [
+      'lastMessage',
+      'latestMsgText',
+      'lastMsgText',
+      'lastText',
+      'lastContent',
+      'greetingText',
+      'matchedText',
+      'highlight',
+      'content',
+      'message',
+      'summary'
+    ])
+    const lastSendTime = readStr(rec, [
+      'lastSendTime',
+      'lastMessageTime',
+      'lastChatTime',
+      'updatedAt',
+      'sendTime',
+      'createTime'
+    ])
+    const origin = readStr(rec, ['origin', 'source', 'sourceType', 'channel', 'fromType'])
+    const candidateState = readStr(rec, ['candidateState', 'state'])
+    const company =
+      readStr(rec, ['company', 'companyName', 'curCompany', 'resumeCompany']) ??
+      readStr(userObj, ['company', 'companyName', 'curCompany'])
+    const rawTagSource = Array.isArray(rec.tags)
+      ? rec.tags
+      : Array.isArray(rec.sessionLabels)
+        ? rec.sessionLabels
+        : []
+    const rawTags = rawTagSource
+      .map((t) =>
+        typeof t === 'string'
+          ? t.trim()
+          : t && typeof t === 'object'
+            ? String(
+                (t as Record<string, unknown>).labelName ??
+                  (t as Record<string, unknown>).name ??
+                  (t as Record<string, unknown>).key ??
+                  ''
+              ).trim()
+            : ''
+      )
+      .filter(Boolean)
+
+    const item: Record<string, DshJsonValue> = { platform }
+    if (uid) item.uid = uid
+    if (candidateRef) item.candidateRef = candidateRef
+    if (sessionId) item.sessionId = sessionId
+    if (name) item.name = name
+    if (company) item.company = company
+    if (jobTitle) item.jobTitle = jobTitle
+    if (jobNumber) item.jobNumber = jobNumber
+    if (resumeNumber) item.resumeNumber = resumeNumber
+    if (candidateState) item.candidateState = candidateState
+    if (unreadCount !== null) item.unreadCount = unreadCount
+    if (lastMessage) item.lastMessage = lastMessage.slice(0, 200)
+    if (lastSendTime) item.lastSendTime = lastSendTime
+    if (origin) item.origin = origin
+    if (rec.hasAttachmentCard === true) item.hasAttachmentCard = true
+    if (rawTags.length > 0) item.tags = rawTags
+    return item
+  }
+
+  // 4. Live `conversations search` (`im/search/list`): handle grouped `aggregateItems` cleanly
+  const rawSearchGroups =
+    action === 'search' || dataObj.api === 'conversation-search'
+      ? (Array.isArray(dataObj.groups) && dataObj.groups) ||
+        (Array.isArray(respData?.items) && respData.items) ||
+        (Array.isArray(dataObj.items) && dataObj.items) ||
+        null
+      : null
+  if (
+    rawSearchGroups &&
+    rawSearchGroups.some(
+      (g) =>
+        g &&
+        typeof g === 'object' &&
+        !Array.isArray(g) &&
+        Array.isArray((g as Record<string, unknown>).aggregateItems)
+    )
+  ) {
+    const compactGroups: DshJsonValue[] = []
+    let totalItems = 0
+    for (const rawGroup of rawSearchGroups) {
+      if (!rawGroup || typeof rawGroup !== 'object' || Array.isArray(rawGroup)) continue
+      const g = rawGroup as Record<string, unknown>
+      const rawAgg = Array.isArray(g.aggregateItems) ? g.aggregateItems : []
+      const projectedAgg: DshJsonValue[] = []
+      for (const entry of rawAgg) {
+        const projected = projectConversationItem(entry)
+        if (projected) projectedAgg.push(projected)
+      }
+      totalItems += projectedAgg.length
+      const groupOut: Record<string, DshJsonValue> = {
+        count: projectedAgg.length,
+        items: projectedAgg
+      }
+      const dimVal = readStr(g, ['dimension', 'type', 'searchDimension', 'groupCode'])
+      const titleVal = readStr(g, ['title', 'groupName', 'labelName', 'name'])
+      const totalVal = readNum(g, ['totalCount', 'total'])
+      if (dimVal) groupOut.dimension = dimVal
+      if (titleVal) groupOut.title = titleVal
+      if (totalVal !== null) groupOut.totalCount = totalVal
+      if (typeof g.hasMore === 'boolean') groupOut.hasMore = g.hasMore
+      compactGroups.push(groupOut)
+    }
+    const reqBody =
+      dataObj.request &&
+      typeof dataObj.request === 'object' &&
+      !Array.isArray(dataObj.request) &&
+      (dataObj.request as Record<string, unknown>).body &&
+      typeof (dataObj.request as Record<string, unknown>).body === 'object'
+        ? ((dataObj.request as Record<string, unknown>).body as Record<string, unknown>)
+        : null
+    const keywordVal = readStr(dataObj, ['keyword']) ?? readStr(reqBody, ['keyword']) ?? readStr(args, ['keyword'])
+    const dimensionVal =
+      readStr(dataObj, ['dimension']) ?? readStr(reqBody, ['dimension']) ?? readStr(args, ['dimension'])
+    const compactSearch: Record<string, DshJsonValue> = {
+      platform,
+      api: 'conversation-search',
+      count: typeof dataObj.count === 'number' ? dataObj.count : totalItems,
+      groups: compactGroups
+    }
+    if (keywordVal) compactSearch.keyword = keywordVal
+    if (dimensionVal) compactSearch.dimension = dimensionVal
+    if (dataObj.complete !== undefined) compactSearch.complete = dataObj.complete
+    return { ...root, data: compactSearch }
+  }
+
+  // 5. Standard `conversations` list & `quick-greetings` (`candidate/list`)
+  const rawList =
+    (Array.isArray(dataObj.items) && dataObj.items) ||
+    (Array.isArray(dataObj.conversationSummaries) && dataObj.conversationSummaries) ||
+    (Array.isArray(dataObj.conversations) && dataObj.conversations) ||
+    (Array.isArray(dataObj.list) && dataObj.list) ||
+    (Array.isArray(respData?.items) && respData.items) ||
+    (Array.isArray(respData?.list) && respData.list) ||
+    (Array.isArray(respData?.sessionList) && respData.sessionList) ||
+    respDataArray ||
+    null
+
+  if (!rawList) return value
+
+  const compactItems: DshJsonValue[] = []
+  for (const rawEntry of rawList) {
+    const item = projectConversationItem(rawEntry)
+    if (item) compactItems.push(item)
+  }
+
+  const compactData: Record<string, DshJsonValue> = {
+    platform,
+    count: compactItems.length,
+    items: compactItems
+  }
+  for (const metaKey of [
+    'api',
+    'total',
+    'totalCount',
+    'unreadTotal',
+    'unreadConversationCount',
+    'hasMore',
+    'continuation',
+    'exhausted',
+    'cursor',
+    'complete',
+    'scopeMatched',
+    'keyword',
+    'dimension'
+  ]) {
+    if (dataObj[metaKey] !== undefined) {
+      compactData[metaKey] = dataObj[metaKey]!
+    }
+  }
+  if (dataObj.resolvedFilters !== undefined) {
+    compactData.resolvedFilters = stripRecruitingNoiseAndCompact(dataObj.resolvedFilters, {
+      maxDepth: 5,
+      maxStringChars: 200,
+      maxArrayItems: 50,
+      maxObjectKeys: 40
+    })
+  }
+  return { ...root, data: compactData }
+}
+
+/**
+ * Compact LLM output projection for `recruit_channel_history`:
+ * preserves message `time`, `sender`/`from`, `type`, `text`, `cardSummary`, and attachment hints.
+ */
+export function projectRecruitingHistoryOutput(
+  value: DshJsonValue,
+  args?: Record<string, unknown>
+): DshJsonValue {
+  const root =
+    value && typeof value === 'object' && !Array.isArray(value)
+      ? (value as Record<string, DshJsonValue>)
+      : null
+  if (!root || root.ok === false) return value
+  const dataObj =
+    root.data && typeof root.data === 'object' && !Array.isArray(root.data)
+      ? (root.data as Record<string, DshJsonValue>)
+      : null
+  if (!dataObj) return value
+
+  const readStr = (obj: Record<string, unknown> | null | undefined, keys: readonly string[]): string | null => {
+    if (!obj) return null
+    for (const k of keys) {
+      const v = obj[k]
+      if (typeof v === 'string' && v.trim()) return v.trim()
+      if (typeof v === 'number' && Number.isFinite(v)) return String(v)
+    }
+    return null
+  }
+
+  const respData =
+    dataObj.response && typeof dataObj.response === 'object' && !Array.isArray(dataObj.response)
+      ? ((dataObj.response as Record<string, unknown>).data as Record<string, unknown> | undefined)
+      : undefined
+  const rawMessages =
+    (Array.isArray(dataObj.messages) && dataObj.messages) ||
+    (Array.isArray(dataObj.items) && dataObj.items) ||
+    (Array.isArray(dataObj.list) && dataObj.list) ||
+    (Array.isArray(respData?.messages) && respData.messages) ||
+    (Array.isArray(respData?.list) && respData.list) ||
+    null
+
+  if (!rawMessages) return value
+
+  const platform = readStr(dataObj, ['platform']) ?? readStr(args, ['platform']) ?? 'liepin'
+  const compactMessages: DshJsonValue[] = []
+
+  for (const rawMsg of rawMessages) {
+    if (!rawMsg || typeof rawMsg !== 'object' || Array.isArray(rawMsg)) continue
+    const rec = rawMsg as Record<string, unknown>
+    const time = readStr(rec, ['time', 'sendTime', 'createTime', 'timestamp', 'sentAt'])
+    const sender = readStr(rec, ['sender', 'from', 'senderRole', 'senderName', 'direction'])
+    const type = readStr(rec, ['type', 'msgType', 'messageType', 'contentType'])
+    const text = readStr(rec, ['text', 'content', 'body', 'message', 'msgText'])
+    const cardSummary = readStr(rec, ['cardSummary', 'cardTitle', 'title'])
+    const attObj =
+      rec.attachment && typeof rec.attachment === 'object' && !Array.isArray(rec.attachment)
+        ? (rec.attachment as Record<string, unknown>)
+        : null
+    const attachmentName =
+      readStr(attObj, ['filename', 'fileName', 'name', 'title']) ??
+      readStr(rec, ['attachmentName', 'fileName', 'filename'])
+    const attachmentId =
+      readStr(attObj, ['id', 'attachmentMessageId', 'fileId', 'messageId']) ??
+      readStr(rec, ['attachmentMessageId', 'fileId'])
+
+    const msg: Record<string, DshJsonValue> = {}
+    if (time) msg.time = time
+    if (sender) msg.sender = sender
+    if (type) msg.type = type
+    if (text) msg.text = text.slice(0, 600)
+    if (cardSummary) msg.cardSummary = cardSummary.slice(0, 240)
+    if (attachmentName || attachmentId) {
+      msg.attachment = {
+        ...(attachmentName ? { filename: attachmentName } : {}),
+        ...(attachmentId ? { attachmentId } : {})
+      }
+    }
+    compactMessages.push(msg)
+  }
+
+  const compactData: Record<string, DshJsonValue> = {
+    platform,
+    count: compactMessages.length,
+    messages: compactMessages
+  }
+  for (const metaKey of ['uid', 'candidateRef', 'sessionId', 'hasMore', 'nextEndTime']) {
+    if (dataObj[metaKey] !== undefined) {
+      compactData[metaKey] = dataObj[metaKey]!
+    }
+  }
+  return { ...root, data: compactData }
+}
+
+/**
+ * Validates that every `type: 'object'` node inside a DSH ValueSchemaSpec explicitly declares
+ * `additionalProperties: boolean` (enforcing DSH `defineTool` compile-time contract).
+ */
+export function assertExplicitAdditionalProperties(
+  spec: DshValueSchemaSpec,
+  pointer = '$'
+): void {
+  if ('oneOf' in spec) {
+    spec.oneOf.forEach((branch, index) =>
+      assertExplicitAdditionalProperties(branch, `${pointer}.oneOf[${index}]`)
+    )
+    return
+  }
+  if (spec.type === 'array' && spec.items) {
+    assertExplicitAdditionalProperties(spec.items, `${pointer}.items`)
+    return
+  }
+  if (spec.type === 'object') {
+    if (typeof spec.additionalProperties !== 'boolean') {
+      throw new Error(
+        `DSH schema violation at ${pointer}: additionalProperties must be explicitly true or false`
+      )
+    }
+    if (spec.properties) {
+      for (const [key, prop] of Object.entries(spec.properties)) {
+        assertExplicitAdditionalProperties(prop, `${pointer}.properties.${key}`)
+      }
+    }
+  }
+}
+
+function compileValueSpecToJsonSchema(spec: DshValueSchemaSpec): Record<string, unknown> {
+  assertExplicitAdditionalProperties(spec)
+  if ('oneOf' in spec) {
+    return {
+      oneOf: spec.oneOf.map((branch) => compileValueSpecToJsonSchema(branch)),
+      ...(spec.description ? { description: spec.description } : {})
+    }
+  }
+  if (spec.type === 'json') {
+    return spec.description ? { description: spec.description } : {}
+  }
+  if (spec.type === 'array') {
+    return {
+      type: 'array',
+      ...(spec.items ? { items: compileValueSpecToJsonSchema(spec.items) } : {}),
+      ...(spec.description ? { description: spec.description } : {})
+    }
+  }
+  if (spec.type === 'object') {
+    const properties: Record<string, unknown> = {}
+    const required: string[] = []
+    for (const [key, prop] of Object.entries(spec.properties ?? {})) {
+      properties[key] = compileValueSpecToJsonSchema(prop)
+      if (prop.required) required.push(key)
+    }
+    return {
+      type: 'object',
+      properties,
+      additionalProperties: spec.additionalProperties,
+      ...(required.length > 0 ? { required } : {}),
+      ...(spec.description ? { description: spec.description } : {})
+    }
+  }
+  return {
+    type: spec.type,
+    ...('enum' in spec && spec.enum ? { enum: [...spec.enum] } : {}),
+    ...('const' in spec && spec.const !== undefined ? { const: spec.const } : {}),
+    ...(spec.description ? { description: spec.description } : {})
+  }
+}
+
+function compileParameterSpecToJsonSchema(
+  parameters: DshParameterSchemaSpec
+): Record<string, unknown> {
+  const properties: Record<string, unknown> = {}
+  const required: string[] = []
+  for (const [key, prop] of Object.entries(parameters)) {
+    properties[key] = compileValueSpecToJsonSchema(prop)
+    if (prop.required) required.push(key)
+  }
+  return {
+    type: 'object',
+    properties,
+    additionalProperties: true,
+    ...(required.length > 0 ? { required } : {})
+  }
+}
+
+class FallbackToolArgsError extends Error {
+  readonly violations: readonly string[]
+  constructor(violations: readonly string[]) {
+    super(`Invalid tool arguments: ${violations.join('; ')}`)
+    this.name = 'ToolArgsError'
+    this.violations = violations
+  }
+}
+
+/**
+ * Fallback DSH tool compiler used ONLY in standalone unit tests outside a DSH Host runtime
+ * where `@deepseek-ai/dsh-tools` is not installed. Enforces identical schema checks.
+ */
+export function createFallbackDshToolsModule(): DshToolsModuleLike {
+  return {
+    ToolArgsError: FallbackToolArgsError,
+    defineTool(options: DshDefineToolOptions): DshToolDefinition {
+      const parameters = compileParameterSpecToJsonSchema(options.parameters)
+      const outputSchema = compileValueSpecToJsonSchema(options.output.schema)
+      return {
+        name: options.name,
+        description: options.description,
+        parameters,
+        output: {
+          schema: outputSchema,
+          render: (args, value) =>
+            options.output.render((args ?? {}) as Record<string, unknown>, value)
+        },
+        environment: options.environment,
+        timeoutMs: options.timeoutMs,
+        isConcurrencySafe: options.isConcurrencySafe,
+        execute: (args, exec) =>
+          options.execute((args ?? {}) as Record<string, unknown>, exec),
+        presentCall: options.presentCall
+          ? (args) => options.presentCall?.((args ?? {}) as Record<string, unknown>)
+          : undefined
+      }
+    }
+  }
+}
+
+/**
+ * Resolves the real `@deepseek-ai/dsh-tools` module inside a running DSH Host process,
+ * checking standard ESM resolution as well as Host profile/CWD resolution roots (important when
+ * this plugin is mounted via symlink / `file:` dependency). Falls back only when running outside DSH.
+ */
+export async function resolveDshToolsModule(): Promise<{
+  module: DshToolsModuleLike
+  source: 'dsh-tools' | 'fallback'
+}> {
+  const isDshToolsModule = (candidate: unknown): candidate is DshToolsModuleLike =>
+    Boolean(
+      candidate &&
+        typeof candidate === 'object' &&
+        typeof (candidate as Record<string, unknown>).defineTool === 'function' &&
+        typeof (candidate as Record<string, unknown>).ToolArgsError === 'function'
+    )
+
+  // 1. Standard ESM resolution from package location
+  try {
+    const mod = (await import('@deepseek-ai/dsh-tools' as string)) as unknown
+    if (isDshToolsModule(mod)) {
+      return { module: mod, source: 'dsh-tools' }
+    }
+  } catch {
+    // Try Host resolution roots below
+  }
+
+  // 2. Resolve from running DSH Host roots (cwd, entry script dir, DSH_PROFILE_DIR)
+  const candidateAnchors = [
+    path.join(process.cwd(), 'package.json'),
+    ...(process.argv[1] ? [path.resolve(process.argv[1])] : []),
+    ...(process.env.DSH_PROFILE_DIR
+      ? [path.join(process.env.DSH_PROFILE_DIR, 'package.json')]
+      : []),
+    ...(process.env.DSH_REPO_ROOT
+      ? [path.join(process.env.DSH_REPO_ROOT, 'package.json')]
+      : [])
+  ]
+
+  for (const anchor of candidateAnchors) {
+    try {
+      const req = createRequire(anchor)
+      const resolvedPath = req.resolve('@deepseek-ai/dsh-tools')
+      const mod = (await import(pathToFileURL(resolvedPath).href)) as unknown
+      if (isDshToolsModule(mod)) {
+        return { module: mod, source: 'dsh-tools' }
+      }
+    } catch {
+      // Continue trying next anchor
+    }
+  }
+
+  return {
+    module: createFallbackDshToolsModule(),
+    source: 'fallback'
+  }
+}
+
+/* ======================== Compact LLM Output Projection ======================== */
+
+const PROTECTED_ID_KEYS = new Set([
+  'uid',
+  'rawUid',
+  'candidateRef',
+  'resumeNumber',
+  'resumeLanguage',
+  'resumeK',
+  'resumeT',
+  'encryptUserId',
+  'encryptExpectId',
+  'securityId',
+  'encryptJobId',
+  'encryptGeekId',
+  'lid',
+  'geekId',
+  't',
+  'k',
+  'id',
+  'platform',
+  'jobId',
+  'jobNumber',
+  'ejobId',
+  'jobKey',
+  'positionId',
+  'userId',
+  'accountId',
+  'companyId',
+  'orgId',
+  'resumeId',
+  'resIdEncode',
+  'encodeResId',
+  'requestId',
+  'continuation',
+  'nextCursor',
+  'resumeFrom'
+])
+
+const LONG_TEXT_ALLOWED_KEYS = new Set([
+  'prompt',
+  'jobPrompt',
+  'reviewJobPrompt',
+  'errorMessage',
+  'chineseReason',
+  'remediation',
+  'notice',
+  'message'
+])
+
+const NOISE_KEYS_LOWER = new Set([
+  'burieddata',
+  'buried',
+  'buriedpoint',
+  'buriedpoints',
+  'knowledgegraph',
+  'kgdata',
+  'knowledgegraphinfo',
+  'extendtrackdata',
+  'trackdata',
+  'trackinfo',
+  'tracking',
+  'trackingdata',
+  'tracedata',
+  'bidata',
+  'loginfo',
+  'logdata',
+  'monitordata',
+  'exposeinfo',
+  'clickinfo',
+  'spm',
+  'abtest',
+  'abinfo',
+  'abresult',
+  'algoinfo',
+  'algorithminfo',
+  'recallinfo',
+  'featuremap',
+  'features',
+  'cvdisplayextendinfo',
+  'displayextendinfo',
+  'displaytags',
+  'resumeanalyses',
+  'resumeanalysis',
+  'aianalysisdetail',
+  'highlighthtml',
+  'rawhtml',
+  'html',
+  'htmlcontent',
+  'jobdescriptionhtml',
+  'descriptionhtml',
+  'avatar',
+  'avatarurl',
+  'headimg',
+  'headimage',
+  'headimgurl',
+  'portrait',
+  'portraiturl',
+  'photo',
+  'photourl',
+  'iconurl',
+  'logourl',
+  'tinyavatar',
+  'largeavatar',
+  'imgurl',
+  'picurl',
+  'rawresponse',
+  'httpresponse',
+  'rawheaders',
+  'headers',
+  'cookies',
+  'cookie',
+  'cookieheader'
+])
+
+const NOISE_KEY_PATTERN =
+  /buried|knowledgegraph|extendtrack|cvdisplayextend|resumeanalys|displaytag|avatar|headimg|portrait|rawhtml|htmlcontent|trackdata|trackinfo/i
+
+const MEDIA_URL_KEY_PATTERN = /(?:avatar|photo|portrait|image|img|icon|logo|pic|head)/i
+
+const DATA_URI_PATTERN = /^data:(?:image|application\/octet-stream|font|audio|video)\//i
+
+const COMPACT_DEGREE_CODE_MAP: Readonly<Record<string, string>> = {
+  '1': '博士',
+  '2': 'MBA/EMBA',
+  '3': '硕士',
+  '4': '本科',
+  '5': '大专',
+  '7': '中专',
+  '8': '中技',
+  '9': '高中',
+  '10': '初中',
+  '12': '博士后',
+  '13': '大专'
+}
+
+function asObj(value: unknown): Record<string, unknown> | null {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return null
+  return value as Record<string, unknown>
+}
+
+function isNoiseKey(key: string): boolean {
+  if (PROTECTED_ID_KEYS.has(key)) return false
+  const lower = key.toLowerCase()
+  return NOISE_KEYS_LOWER.has(lower) || NOISE_KEY_PATTERN.test(lower)
+}
+
+function stripHtmlTags(text: string): string {
+  if (!/<[a-z/!][^>]*>/i.test(text)) return text
+  return text
+    .replace(/<script[\s\S]*?<\/script>/gi, ' ')
+    .replace(/<style[\s\S]*?<\/style>/gi, ' ')
+    .replace(/<br\s*\/?>/gi, ' ')
+    .replace(/<\/(?:p|div|li|h[1-6]|tr)>/gi, ' ')
+    .replace(/<[^>]+>/g, ' ')
+    .replace(/&nbsp;/gi, ' ')
+    .replace(/&amp;/gi, '&')
+    .replace(/&lt;/gi, '<')
+    .replace(/&gt;/gi, '>')
+    .replace(/&quot;/gi, '"')
+}
+
+function normalizeWhitespace(text: string): string {
+  return text.replace(/\s+/g, ' ').trim()
+}
+
+function trimConciseText(text: string, maxChars: number): string {
+  const cleaned = normalizeWhitespace(stripHtmlTags(text))
+  if (cleaned.length <= maxChars) return cleaned
+  return `${cleaned.slice(0, Math.max(1, maxChars - 1))}…`
+}
+
+function readScalar(value: unknown): string | number | boolean | null {
+  if (typeof value === 'string') {
+    const trimmed = value.trim()
+    return trimmed.length > 0 ? trimmed : null
+  }
+  if (typeof value === 'number' && Number.isFinite(value)) return value
+  if (typeof value === 'boolean') return value
+  return null
+}
+
+function readNonEmptyStringValue(value: unknown): string | null {
+  if (typeof value === 'string') {
+    const trimmed = value.trim()
+    return trimmed.length > 0 ? trimmed : null
+  }
+  if (typeof value === 'number' && Number.isFinite(value)) return String(value)
+  return null
+}
+
+function pickFirstScalar(
+  sources: ReadonlyArray<Record<string, unknown> | null | undefined>,
+  keys: readonly string[]
+): string | number | null {
+  for (const src of sources) {
+    if (!src) continue
+    for (const key of keys) {
+      const val = src[key]
+      if (typeof val === 'string' && val.trim().length > 0) return val.trim()
+      if (typeof val === 'number' && Number.isFinite(val)) return val
+    }
+  }
+  return null
+}
+
+function pickFirstString(
+  sources: ReadonlyArray<Record<string, unknown> | null | undefined>,
+  keys: readonly string[]
+): string | null {
+  for (const src of sources) {
+    if (!src) continue
+    for (const key of keys) {
+      const val = src[key]
+      if (typeof val === 'string' && val.trim().length > 0) return val.trim()
+      if (typeof val === 'number' && Number.isFinite(val)) return String(val)
+      const obj = asObj(val)
+      if (obj) {
+        const nested =
+          readNonEmptyStringValue(obj.name) ??
+          readNonEmptyStringValue(obj.label) ??
+          readNonEmptyStringValue(obj.title) ??
+          readNonEmptyStringValue(obj.text) ??
+          readNonEmptyStringValue(obj.value) ??
+          readNonEmptyStringValue(obj.desc)
+        if (nested) return nested
+      }
+    }
+  }
+  return null
+}
+
+function formatCompactEpochPoint(raw: unknown, isEnd: boolean): string | null {
+  if (raw === null || raw === undefined) return null
+  if (raw === 0 || raw === '0' || raw === -1 || raw === '-1') return isEnd ? '至今' : null
+  const str = readNonEmptyStringValue(raw)
+  if (!str) return null
+  if (/^\d{12,14}$/.test(str)) {
+    const ms = Number(str)
+    if (Number.isFinite(ms) && ms > 0) {
+      const cst = new Date(ms + 8 * 3600 * 1000)
+      return `${cst.getUTCFullYear()}.${String(cst.getUTCMonth() + 1).padStart(2, '0')}`
+    }
+  }
+  if (/^\d{9,10}$/.test(str)) {
+    const sec = Number(str)
+    if (Number.isFinite(sec) && sec > 0) {
+      const cst = new Date(sec * 1000 + 8 * 3600 * 1000)
+      return `${cst.getUTCFullYear()}.${String(cst.getUTCMonth() + 1).padStart(2, '0')}`
+    }
+  }
+  return str
+}
+
+function normalizeCompactGender(raw: unknown): string | null {
+  if (raw === 1 || raw === '1') return '男'
+  if (raw === 2 || raw === '2') return '女'
+  const str = readNonEmptyStringValue(raw)
+  if (!str) return null
+  if (str.toLowerCase() === 'male' || str.toLowerCase() === 'm') return '男'
+  if (str.toLowerCase() === 'female' || str.toLowerCase() === 'f') return '女'
+  return str
+}
+
+function normalizeCompactEducation(raw: unknown): string | null {
+  const str = readNonEmptyStringValue(raw)
+  if (!str) return null
+  return COMPACT_DEGREE_CODE_MAP[str] ?? str
+}
+
+function normalizeCompactExperience(raw: unknown): string | null {
+  if (typeof raw === 'number' && Number.isFinite(raw)) {
+    return raw <= 0 ? '应届/暂无经验' : `${raw}年`
+  }
+  const str = readNonEmptyStringValue(raw)
+  if (!str) return null
+  if (/^\d+$/.test(str)) {
+    const n = Number(str)
+    return n <= 0 ? '应届/暂无经验' : `${n}年`
+  }
+  return trimConciseText(str, 32)
+}
+
+export interface CompactFallbackOptions {
+  maxDepth?: number
+  maxStringChars?: number
+  maxArrayItems?: number
+  maxObjectKeys?: number
+}
+
+/**
+ * Recursive noise-key stripper + bounded string/array/object compactor.
+ * Always preserves protected downstream ID keys untruncated and strips platform telemetry trees,
+ * raw HTML blobs, base64 data URIs, and avatar/image URLs.
+ */
+export function stripRecruitingNoiseAndCompact(
+  value: unknown,
+  options: CompactFallbackOptions = {},
+  depth = 0,
+  keyHint?: string
+): DshJsonValue {
+  const maxDepth = options.maxDepth ?? 5
+  const maxStringChars = options.maxStringChars ?? 240
+  const maxArrayItems = options.maxArrayItems ?? 20
+  const maxObjectKeys = options.maxObjectKeys ?? 32
+
+  if (value === null || value === undefined) return null
+  if (typeof value === 'boolean') return value
+  if (typeof value === 'number') return Number.isFinite(value) ? value : null
+
+  if (typeof value === 'string') {
+    if (DATA_URI_PATTERN.test(value)) return null
+    if (
+      keyHint &&
+      MEDIA_URL_KEY_PATTERN.test(keyHint) &&
+      /^https?:\/\//i.test(value)
+    ) {
+      return null
+    }
+    if (keyHint && PROTECTED_ID_KEYS.has(keyHint)) {
+      return value
+    }
+    const effectiveLimit =
+      keyHint && LONG_TEXT_ALLOWED_KEYS.has(keyHint)
+        ? Math.max(maxStringChars, 2000)
+        : maxStringChars
+    return trimConciseText(value, effectiveLimit)
+  }
+
+  if (Array.isArray(value)) {
+    if (depth >= maxDepth) {
+      return value.length === 0 ? [] : `[array(${value.length})]`
+    }
+    const out: DshJsonValue[] = []
+    const sliceLen = Math.min(value.length, maxArrayItems)
+    for (let i = 0; i < sliceLen; i += 1) {
+      const compacted = stripRecruitingNoiseAndCompact(value[i], options, depth + 1)
+      if (compacted !== null && compacted !== '') {
+        out.push(compacted)
+      }
+    }
+    if (value.length > maxArrayItems) {
+      out.push(`…(+${value.length - maxArrayItems} more)`)
+    }
+    return out
+  }
+
+  const obj = asObj(value)
+  if (!obj) return null
+
+  if (depth >= maxDepth) {
+    // Even at maxDepth, salvage any protected ID keys so downstream identifiers are never lost
+    const salvaged: Record<string, DshJsonValue> = {}
+    for (const [k, v] of Object.entries(obj)) {
+      if (PROTECTED_ID_KEYS.has(k)) {
+        const s = readScalar(v)
+        if (s !== null) salvaged[k] = s
+      }
+    }
+    if (Object.keys(salvaged).length > 0) return salvaged
+    const count = Object.keys(obj).length
+    return count === 0 ? {} : `[object(${count} keys)]`
+  }
+
+  const entries = Object.entries(obj).filter(([k]) => !isNoiseKey(k))
+  // Prioritize protected IDs and short scalar fields before nested objects when key budget applies
+  entries.sort(([ka, va], [kb, vb]) => {
+    const pa = PROTECTED_ID_KEYS.has(ka) ? 0 : typeof va === 'object' && va !== null ? 2 : 1
+    const pb = PROTECTED_ID_KEYS.has(kb) ? 0 : typeof vb === 'object' && vb !== null ? 2 : 1
+    return pa - pb
+  })
+
+  const out: Record<string, DshJsonValue> = {}
+  let kept = 0
+  for (const [k, v] of entries) {
+    if (kept >= maxObjectKeys && !PROTECTED_ID_KEYS.has(k)) break
+    if (v === undefined || v === null || v === '') continue
+    const compacted = stripRecruitingNoiseAndCompact(v, options, depth + 1, k)
+    if (compacted === null || compacted === '') continue
+    if (
+      typeof compacted === 'object' &&
+      !Array.isArray(compacted) &&
+      Object.keys(compacted).length === 0
+    ) {
+      continue
+    }
+    out[k] = compacted
+    kept += 1
+  }
+  return out
+}
+
+const DIAGNOSTIC_AND_META_KEYS = [
+  'platform',
+  'error',
+  'errorCode',
+  'errorMessage',
+  'risk',
+  'warnings',
+  'issues',
+  'status',
+  'message',
+  'binding',
+  'identity',
+  'account',
+  'workspace',
+  'org',
+  'company',
+  'recruiter',
+  'jobId',
+  'jobNumber',
+  'encryptJobId',
+  'jobTitle',
+  'jobName',
+  'jobKey',
+  'syncedOnlineJobsCount',
+  'network',
+  'mode',
+  'query',
+  'querySummary',
+  'requestId',
+  'traceId'
+] as const
+
+const PAGINATION_KEYS = [
+  'page',
+  'pageNo',
+  'pageNum',
+  'curPage',
+  'pageIndex',
+  'pageSize',
+  'limit',
+  'offset',
+  'count',
+  'total',
+  'totalCount',
+  'totalPage',
+  'totalPages',
+  'pages',
+  'hasMore',
+  'hasNext',
+  'exhausted',
+  'continuation',
+  'nextCursor',
+  'cursor',
+  'resumeFrom',
+  'resumed',
+  'resumedFrom'
+] as const
+
+function copyPreservedEnvelopeFields(
+  target: Record<string, DshJsonValue>,
+  sources: ReadonlyArray<Record<string, unknown> | null | undefined>,
+  keys: readonly string[]
+): void {
+  for (const key of keys) {
+    if (target[key] !== undefined) continue
+    for (const src of sources) {
+      if (!src || src[key] === undefined || src[key] === null) continue
+      const compacted = stripRecruitingNoiseAndCompact(
+        src[key],
+        { maxDepth: 4, maxStringChars: 240, maxArrayItems: 15, maxObjectKeys: 24 },
+        0,
+        key
+      )
+      if (compacted !== null && compacted !== '') {
+        target[key] = compacted
+        break
+      }
+    }
+  }
+}
+
+function buildCompactOuterEnvelope(
+  obj: Record<string, unknown>,
+  projectedData: DshJsonValue
+): Record<string, DshJsonValue> {
+  const out: Record<string, DshJsonValue> = {
+    ok: Boolean(obj.ok),
+    exitCode: typeof obj.exitCode === 'number' ? Math.trunc(obj.exitCode) : 0,
+    category: typeof obj.category === 'string' ? obj.category : 'success'
+  }
+  if (obj.errorCode !== undefined && obj.errorCode !== null) {
+    out.errorCode = String(obj.errorCode)
+  }
+  if (obj.errorMessage !== undefined && obj.errorMessage !== null) {
+    out.errorMessage = String(obj.errorMessage)
+  }
+  if (obj.error !== undefined && obj.error !== null) {
+    out.error = stripRecruitingNoiseAndCompact(obj.error, { maxDepth: 4, maxStringChars: 500 })
+  }
+  if (obj.risk !== undefined && obj.risk !== null) {
+    out.risk = stripRecruitingNoiseAndCompact(obj.risk, { maxDepth: 4, maxStringChars: 500 })
+  }
+  if (obj.signal !== undefined && obj.signal !== null) {
+    const sigObj = asObj(obj.signal)
+    if (sigObj) {
+      const isTrivialSuccessSignal =
+        out.ok === true &&
+        sigObj.isRiskBlocked === false &&
+        sigObj.isAuthLost === false &&
+        (sigObj.kind === 'none' || sigObj.category === 'success')
+      if (!isTrivialSuccessSignal) {
+        out.signal = stripRecruitingNoiseAndCompact(sigObj, { maxDepth: 3, maxStringChars: 300 })
+      }
+    }
+  }
+  if (typeof obj.durationMs === 'number' && Number.isFinite(obj.durationMs)) {
+    out.durationMs = Math.max(0, Math.round(obj.durationMs))
+  }
+  out.data = projectedData
+  return out
+}
+
+function findNestedArray(
+  dataObj: Record<string, unknown>,
+  arrayKeys: readonly string[]
+): unknown[] | null {
+  const nestedData = asObj(dataObj.data)
+  const nestedResponse = asObj(dataObj.response)
+  const nestedRespData = asObj(nestedResponse?.data)
+  const nestedDataResponse = asObj(nestedData?.response)
+  const nestedDataRespData = asObj(nestedDataResponse?.data)
+
+  const containers = [
+    dataObj,
+    nestedData,
+    nestedResponse,
+    nestedRespData,
+    nestedDataResponse,
+    nestedDataRespData
+  ]
+
+  // Pass 1: prefer first non-empty array match
+  let firstEmpty: unknown[] | null = null
+  for (const container of containers) {
+    if (!container) continue
+    for (const key of arrayKeys) {
+      const candidate = container[key]
+      if (Array.isArray(candidate)) {
+        if (candidate.length > 0) return candidate
+        if (!firstEmpty) firstEmpty = candidate
+      }
+    }
+    if (Array.isArray(container.data)) {
+      const arr = container.data as unknown[]
+      if (arr.length > 0) return arr
+      if (!firstEmpty) firstEmpty = arr
+    }
+  }
+  return firstEmpty
+}
+
+function pickJobCity(
+  sources: ReadonlyArray<Record<string, unknown> | null | undefined>,
+  platform?: string | null,
+  runtimeCityMap?: ReadonlyMap<string, string> | null
+): string | null {
+  const direct = pickFirstString(
+    sources,
+    platform === 'zhilian'
+      ? [
+          'cityName',
+          'jobCityName',
+          'workCityName',
+          'cityLabel',
+          'locationName',
+          'dqName',
+          'city',
+          'workCity',
+          'jobCityId',
+          'cityId',
+          'workArea',
+          'workarea',
+          'location'
+        ]
+      : [
+          'city',
+          'cityName',
+          'workCity',
+          'workCityName',
+          'cityLabel',
+          'locationName',
+          'dqName',
+          'workArea',
+          'workarea',
+          'location'
+        ]
+  )
+  if (direct) {
+    const resolved =
+      platform === 'zhilian' ? resolveZhilianCityCode(direct, runtimeCityMap) ?? direct : direct
+    return trimConciseText(resolved, 40)
+  }
+
+  for (const src of sources) {
+    if (!src) continue
+    for (const arrKey of ['cityList', 'workLocations', 'workCityList', 'locations']) {
+      const arr = src[arrKey]
+      if (!Array.isArray(arr) || arr.length === 0) continue
+      const names: string[] = []
+      for (const entry of arr) {
+        const rawName =
+          readNonEmptyStringValue(entry) ??
+          pickFirstString([asObj(entry)], ['cityName', 'name', 'label', 'city', 'cityId', 'displayName'])
+        const name =
+          rawName && platform === 'zhilian'
+            ? resolveZhilianCityCode(rawName, runtimeCityMap) ?? rawName
+            : rawName
+        if (name && !names.includes(name)) names.push(name)
+        if (names.length >= 3) break
+      }
+      if (names.length > 0) return trimConciseText(names.join('/'), 48)
+    }
+  }
+  return null
+}
+
+function pickJobSalary(sources: ReadonlyArray<Record<string, unknown> | null | undefined>): string | null {
+  const direct = pickFirstString(sources, [
+    'salary',
+    'salaryDesc',
+    'salaryRange',
+    'salaryLabel',
+    'salaryShow',
+    'salary60',
+    'providesalary',
+    'salaryText'
+  ])
+  if (direct) return trimConciseText(direct, 40)
+
+  for (const src of sources) {
+    if (!src) continue
+    const min = readNonEmptyStringValue(src.minSalary ?? src.salaryMin ?? src.lowSalary)
+    const max = readNonEmptyStringValue(src.maxSalary ?? src.salaryMax ?? src.highSalary)
+    const months = readNonEmptyStringValue(src.salaryMonth ?? src.months)
+    if (min && max) {
+      return months ? `${min}-${max}·${months}薪` : `${min}-${max}`
+    }
+    if (min || max) return min ?? max
+  }
+  return null
+}
+
+function projectSingleJobItem(
+  rawItem: unknown,
+  fallbackPlatform: string | null,
+  promptLookupById: ReadonlyMap<string, string>,
+  promptLookupByTitle: ReadonlyMap<string, string>
+): DshJsonValue {
+  const item = asObj(rawItem)
+  if (!item) return stripRecruitingNoiseAndCompact(rawItem, { maxDepth: 2, maxStringChars: 120 })
+
+  const sources = [
+    item,
+    asObj(item.job),
+    asObj(item.position),
+    asObj(item.jobInfo),
+    asObj(item.raw)
+  ]
+
+  const platform = pickFirstString(sources, ['platform']) ?? fallbackPlatform
+  const jobNumber = pickFirstString(sources, ['jobNumber', 'positionNumber', 'number'])
+  const encryptJobId = pickFirstString(sources, ['encryptJobId', 'encryptPositionId', 'eJobId'])
+  const ejobId = pickFirstString(sources, ['ejobId'])
+  const rawJobId = pickFirstString(sources, ['jobId', 'job_id', 'positionId', 'jobid'])
+  const rawId = pickFirstString(sources, ['id'])
+  const jobId = rawJobId ?? ejobId ?? jobNumber ?? encryptJobId ?? rawId
+
+  const title = pickFirstString(sources, [
+    'title',
+    'jobTitle',
+    'jobName',
+    'positionName',
+    'name',
+    'cjobname'
+  ])
+
+  let status = pickFirstString(sources, [
+    'statusLabel',
+    'stateLabel',
+    'statusDesc',
+    'jobStatusDesc',
+    'publishStatusDesc',
+    'statusName',
+    'stateName',
+    'jobStatus',
+    'status',
+    'state',
+    'publishState',
+    'jobState'
+  ])
+  if (!status) {
+    for (const src of sources) {
+      if (typeof src?.online === 'boolean') {
+        status = src.online ? 'online' : 'offline'
+        break
+      }
+    }
+  }
+
+  const zhilianJobCityMap = platform === 'zhilian' ? extractZhilianRuntimeCityMap(item) : null
+  const city = pickJobCity(sources, platform, zhilianJobCityMap)
+  const salary = pickJobSalary(sources)
+  const department = pickFirstString(sources, [
+    'department',
+    'departmentName',
+    'deptName',
+    'dept',
+    'orgDepartment',
+    'teamName',
+    'orgName'
+  ])
+  const recruiter =
+    pickFirstString(sources, [
+      'recruiter',
+      'recruiterName',
+      'hrName',
+      'staffName',
+      'bossName',
+      'ownerName',
+      'publisherName',
+      'creatorName',
+      'contactName'
+    ]) ??
+    pickFirstString(
+      [
+        asObj(item.recruiter),
+        asObj(item.staff),
+        asObj(item.owner),
+        asObj(item.publisher),
+        asObj(asObj(item.raw)?.staff)
+      ],
+      ['name', 'staffName', 'userName', 'nickName']
+    )
+
+  const directPrompt = pickFirstString(sources, ['reviewJobPrompt', 'jobPrompt'])
+  const lookupPrompt =
+    (jobId ? promptLookupById.get(jobId) : undefined) ??
+    (jobNumber ? promptLookupById.get(jobNumber) : undefined) ??
+    (encryptJobId ? promptLookupById.get(encryptJobId) : undefined) ??
+    (title ? promptLookupByTitle.get(title.trim().toLowerCase()) : undefined) ??
+    null
+  const jobPrompt = directPrompt ?? lookupPrompt
+  const promptConfigured = Boolean(jobPrompt && jobPrompt.trim().length > 0)
+
+  const out: Record<string, DshJsonValue> = {}
+  if (platform) out.platform = platform
+  if (jobId) out.jobId = jobId
+  if (jobNumber) out.jobNumber = jobNumber
+  if (encryptJobId) out.encryptJobId = encryptJobId
+  if (ejobId && ejobId !== jobId) out.ejobId = ejobId
+  if (rawId && rawId !== jobId && rawId !== jobNumber && rawId !== encryptJobId) out.id = rawId
+  if (title) out.title = trimConciseText(title, 100)
+  if (status) out.status = trimConciseText(status, 32)
+  if (city) out.city = city
+  if (salary) out.salary = salary
+  if (department) out.department = trimConciseText(department, 60)
+  if (recruiter) out.recruiter = trimConciseText(recruiter, 40)
+  out.promptConfigured = promptConfigured
+  if (promptConfigured && jobPrompt) {
+    out.jobPrompt = jobPrompt
+  }
+  return out
+}
+
+const JOB_ARRAY_KEYS = [
+  'jobs',
+  'items',
+  'activeJobs',
+  'onlineJobs',
+  'list',
+  'records',
+  'positions',
+  'dataList'
+] as const
+
+/**
+ * Projects `recruit_channel_jobs` / `recruit_liepin_jobs` CLI result into a compact,
+ * LLM-friendly structure preserving all IDs, prompts, pagination, and diagnostics.
+ */
+export function projectRecruitingJobsOutput(
+  value: DshJsonValue,
+  args: Record<string, unknown> = {}
+): DshJsonValue {
+  const obj = asObj(value)
+  if (!obj) return value
+  if (obj.ok === false) {
+    const rawDataStr = JSON.stringify(obj.data ?? null)
+    if (rawDataStr.length <= 6000) return value
+    return buildCompactOuterEnvelope(
+      obj,
+      stripRecruitingNoiseAndCompact(obj.data, { maxDepth: 4, maxStringChars: 300 })
+    )
+  }
+
+  const rawData = obj.data
+  const fallbackPlatform =
+    typeof args.platform === 'string' && args.platform.trim() ? args.platform.trim() : null
+
+  if (Array.isArray(rawData)) {
+    const emptyMap = new Map<string, string>()
+    const jobs = rawData.map((entry) =>
+      projectSingleJobItem(entry, fallbackPlatform, emptyMap, emptyMap)
+    )
+    return buildCompactOuterEnvelope(obj, {
+      ...(fallbackPlatform ? { platform: fallbackPlatform } : {}),
+      count: jobs.length,
+      jobs
+    })
+  }
+
+  const dataObj = asObj(rawData)
+  if (!dataObj) return value
+
+  const nestedData = asObj(dataObj.data)
+  const nestedResponse = asObj(dataObj.response)
+  const nestedRespData = asObj(nestedResponse?.data)
+  const metaSources = [
+    dataObj,
+    nestedData,
+    nestedResponse,
+    nestedRespData,
+    asObj(dataObj.pagination),
+    asObj(dataObj.pageInfo)
+  ]
+
+  const configuredRaw = Array.isArray(dataObj.configuredJobPrompts)
+    ? dataObj.configuredJobPrompts
+    : []
+  const promptById = new Map<string, string>()
+  const promptByTitle = new Map<string, string>()
+  const configuredJobPrompts: DshJsonValue[] = []
+
+  for (const entry of configuredRaw) {
+    const rec = asObj(entry)
+    if (!rec) continue
+    const prompt = readNonEmptyStringValue(rec.prompt)
+    if (!prompt) continue
+    const jId = readNonEmptyStringValue(rec.jobId)
+    const jTitle = readNonEmptyStringValue(rec.jobTitle)
+    if (jId) promptById.set(jId, prompt)
+    if (jTitle) promptByTitle.set(jTitle.trim().toLowerCase(), prompt)
+    configuredJobPrompts.push({
+      ...(readNonEmptyStringValue(rec.jobKey) ? { jobKey: readNonEmptyStringValue(rec.jobKey)! } : {}),
+      ...(readNonEmptyStringValue(rec.platform)
+        ? { platform: readNonEmptyStringValue(rec.platform)! }
+        : {}),
+      jobId: jId,
+      ...(jTitle ? { jobTitle: jTitle } : {}),
+      prompt,
+      ...(readNonEmptyStringValue(rec.updatedAt)
+        ? { updatedAt: readNonEmptyStringValue(rec.updatedAt)! }
+        : {})
+    })
+  }
+
+  const foundJobs = findNestedArray(dataObj, JOB_ARRAY_KEYS)
+  const projectedData: Record<string, DshJsonValue> = {}
+  copyPreservedEnvelopeFields(projectedData, metaSources, DIAGNOSTIC_AND_META_KEYS)
+  copyPreservedEnvelopeFields(projectedData, metaSources, PAGINATION_KEYS)
+  if (!projectedData.platform && fallbackPlatform) {
+    projectedData.platform = fallbackPlatform
+  }
+
+  if (foundJobs !== null) {
+    const effectivePlatform =
+      typeof projectedData.platform === 'string' ? projectedData.platform : fallbackPlatform
+    const jobs = foundJobs.map((entry) =>
+      projectSingleJobItem(entry, effectivePlatform, promptById, promptByTitle)
+    )
+    projectedData.count = jobs.length
+    projectedData.jobs = jobs
+    if (Array.isArray(dataObj.configuredJobPrompts)) {
+      projectedData.configuredJobPrompts = configuredJobPrompts
+    }
+    return buildCompactOuterEnvelope(obj, projectedData)
+  }
+
+  // Unknown/future payload shape: recursive noise stripper + bounded compaction fallback
+  const fallbackData = stripRecruitingNoiseAndCompact(dataObj, {
+    maxDepth: 5,
+    maxStringChars: 240,
+    maxArrayItems: 25,
+    maxObjectKeys: 32
+  })
+  return buildCompactOuterEnvelope(obj, fallbackData)
+}
+
+const QUOTA_CONTAINER_KEYS = [
+  'quota',
+  'quotas',
+  'balance',
+  'balances',
+  'limits',
+  'credits',
+  'points',
+  'rights',
+  'rightsList',
+  'benefits',
+  'entitlements',
+  'packages',
+  'items',
+  'counters'
+] as const
+
+const QUOTA_SKIP_WRAPPER_KEYS = new Set([
+  'response',
+  'raw',
+  'rawResponse',
+  'httpResponse',
+  'data',
+  'headers',
+  'cookies'
+])
+
+function projectQuotaItemEntry(entry: unknown): DshJsonValue {
+  const obj = asObj(entry)
+  if (!obj) return stripRecruitingNoiseAndCompact(entry, { maxDepth: 2, maxStringChars: 120 })
+  const out: Record<string, DshJsonValue> = {}
+  const name = pickFirstString([obj], [
+    'name',
+    'rightName',
+    'title',
+    'label',
+    'quotaName',
+    'benefitName',
+    'typeName',
+    'type',
+    'code'
+  ])
+  if (name) out.name = trimConciseText(name, 60)
+  for (const [k, v] of Object.entries(obj)) {
+    if (isNoiseKey(k) || QUOTA_SKIP_WRAPPER_KEYS.has(k)) continue
+    if (
+      k === 'name' ||
+      k === 'rightName' ||
+      k === 'title' ||
+      k === 'label' ||
+      k === 'quotaName' ||
+      k === 'benefitName'
+    ) {
+      continue
+    }
+    if (typeof v === 'number' && Number.isFinite(v)) {
+      out[k] = v
+    } else if (typeof v === 'boolean') {
+      out[k] = v
+    } else if (typeof v === 'string' && v.trim().length > 0) {
+      if (
+        PROTECTED_ID_KEYS.has(k) ||
+        /(?:code|type|unit|status|expire|valid|remain|left|used|total|limit|balance|count|credit|quota|summary)/i.test(
+          k
+        )
+      ) {
+        out[k] = PROTECTED_ID_KEYS.has(k) ? v.trim() : trimConciseText(v, 80)
+      }
+    }
+  }
+  return Object.keys(out).length > 0
+    ? out
+    : stripRecruitingNoiseAndCompact(obj, { maxDepth: 2, maxStringChars: 120, maxObjectKeys: 12 })
+}
+
+/**
+ * Projects `recruit_channel_quota` / `recruit_liepin_quota` CLI result into a compact summary
+ * of account identity + quota counters/balances/limits (stripping raw wrapper blobs).
+ */
+export function projectRecruitingQuotaOutput(
+  value: DshJsonValue,
+  args: Record<string, unknown> = {}
+): DshJsonValue {
+  const obj = asObj(value)
+  if (!obj) return value
+  if (obj.ok === false) {
+    const rawDataStr = JSON.stringify(obj.data ?? null)
+    if (rawDataStr.length <= 6000) return value
+    return buildCompactOuterEnvelope(
+      obj,
+      stripRecruitingNoiseAndCompact(obj.data, { maxDepth: 4, maxStringChars: 300 })
+    )
+  }
+
+  const dataObj = asObj(obj.data)
+  if (!dataObj) return value
+
+  const fallbackPlatform =
+    typeof args.platform === 'string' && args.platform.trim() ? args.platform.trim() : null
+  const nestedData = asObj(dataObj.data)
+  const nestedResponse = asObj(dataObj.response)
+  const nestedRespData = asObj(nestedResponse?.data)
+  const sources = [dataObj, nestedData, nestedRespData, nestedResponse]
+
+  const projected: Record<string, DshJsonValue> = {}
+  copyPreservedEnvelopeFields(projected, sources, [
+    ...DIAGNOSTIC_AND_META_KEYS,
+    'candidateRef',
+    'summary',
+    'updatedAt'
+  ])
+  if (!projected.platform && fallbackPlatform) {
+    projected.platform = fallbackPlatform
+  }
+
+  let extractedQuotaFields = 0
+
+  // 1. Copy top-level non-noise scalars from `data`, `data.data`, and `data.response.data`
+  for (const src of [dataObj, nestedData, nestedRespData]) {
+    if (!src) continue
+    for (const [k, v] of Object.entries(src)) {
+      if (projected[k] !== undefined) continue
+      if (isNoiseKey(k) || QUOTA_SKIP_WRAPPER_KEYS.has(k)) continue
+      if (typeof v === 'number' && Number.isFinite(v)) {
+        projected[k] = v
+        extractedQuotaFields += 1
+      } else if (typeof v === 'boolean') {
+        projected[k] = v
+        extractedQuotaFields += 1
+      } else if (typeof v === 'string' && v.trim().length > 0 && !DATA_URI_PATTERN.test(v)) {
+        projected[k] = PROTECTED_ID_KEYS.has(k) ? v.trim() : trimConciseText(v, 180)
+        extractedQuotaFields += 1
+      }
+    }
+  }
+
+  // 2. Copy structured quota containers (objects & lists of quota items)
+  const QUOTA_OBJECT_KEY_PATTERN =
+    /(?:quota|balance|limit|credit|point|right|benefit|entitlement|equity|package|counter|remain|usage)/i
+  const containerKeysToInspect = new Set<string>(QUOTA_CONTAINER_KEYS)
+  for (const src of [dataObj, nestedData, nestedRespData]) {
+    if (!src) continue
+    for (const k of Object.keys(src)) {
+      if (
+        !isNoiseKey(k) &&
+        !QUOTA_SKIP_WRAPPER_KEYS.has(k) &&
+        QUOTA_OBJECT_KEY_PATTERN.test(k) &&
+        typeof src[k] === 'object' &&
+        src[k] !== null
+      ) {
+        containerKeysToInspect.add(k)
+      }
+    }
+  }
+
+  for (const containerKey of containerKeysToInspect) {
+    if (projected[containerKey] !== undefined) continue
+    for (const src of [dataObj, nestedData, nestedRespData]) {
+      if (!src || src[containerKey] === undefined || src[containerKey] === null) continue
+      const rawContainer = src[containerKey]
+      if (Array.isArray(rawContainer)) {
+        const items = rawContainer.slice(0, 30).map((entry) => projectQuotaItemEntry(entry))
+        if (rawContainer.length > 30) {
+          items.push(`…(+${rawContainer.length - 30} more)`)
+        }
+        projected[containerKey] = items
+        extractedQuotaFields += 1
+        break
+      }
+      const containerObj = asObj(rawContainer)
+      if (containerObj) {
+        const compacted = stripRecruitingNoiseAndCompact(containerObj, {
+          maxDepth: 3,
+          maxStringChars: 160,
+          maxArrayItems: 25,
+          maxObjectKeys: 30
+        })
+        if (
+          compacted &&
+          typeof compacted === 'object' &&
+          !Array.isArray(compacted) &&
+          Object.keys(compacted).length > 0
+        ) {
+          projected[containerKey] = compacted
+          extractedQuotaFields += 1
+          break
+        }
+      }
+    }
+  }
+
+  if (extractedQuotaFields === 0) {
+    return buildCompactOuterEnvelope(
+      obj,
+      stripRecruitingNoiseAndCompact(dataObj, {
+        maxDepth: 4,
+        maxStringChars: 200,
+        maxArrayItems: 20,
+        maxObjectKeys: 28
+      })
+    )
+  }
+
+  return buildCompactOuterEnvelope(obj, projected)
+}
+
+const CANDIDATE_ARRAY_KEYS = [
+  'items',
+  'candidates',
+  'cards',
+  'list',
+  'records',
+  'resumes',
+  'geekList',
+  'dataList',
+  'resultList'
+] as const
+
+function extractCandidateEduInfo(
+  sources: ReadonlyArray<Record<string, unknown> | null | undefined>
+): { education: string | null; school: string | null; major: string | null } {
+  let education = normalizeCompactEducation(
+    pickFirstString(sources, [
+      'educationLabel',
+      'eduLevelName',
+      'degreeName',
+      'geekDegree',
+      'highestEducation',
+      'education',
+      'eduLevel',
+      'degree'
+    ])
+  )
+  let school = pickFirstString(sources, [
+    'school',
+    'schoolName',
+    'college',
+    'university',
+    'graduationSchool',
+    'eduSchool'
+  ])
+  let major = pickFirstString(sources, ['major', 'majorName', 'specialty', 'eduMajor'])
+
+  // Check nested single-object education (`geekEdu`, `edu`, `educationInfo`) or arrays (`educationExperiences`, `educations`, `eduList`)
+  for (const src of sources) {
+    if (!src) continue
+    const singleEdu =
+      asObj(src.geekEdu) ??
+      asObj(src.edu) ??
+      asObj(src.educationInfo) ??
+      asObj(src.highestEdu) ??
+      asObj(src.lastEdu)
+    if (singleEdu) {
+      if (!school) school = pickFirstString([singleEdu], ['schoolName', 'school', 'college', 'name'])
+      if (!major) major = pickFirstString([singleEdu], ['major', 'majorName', 'specialty'])
+      if (!education) {
+        education = normalizeCompactEducation(
+          pickFirstString([singleEdu], ['educationLabel', 'degreeName', 'degree', 'education', 'eduLevel'])
+        )
+      }
+    }
+
+    for (const arrKey of ['educationExperiences', 'educations', 'eduList', 'eduExpList', 'geekEduList']) {
+      const arr = src[arrKey]
+      if (!Array.isArray(arr) || arr.length === 0) continue
+      const firstEdu = asObj(arr[0])
+      if (!firstEdu) continue
+      if (!school) school = pickFirstString([firstEdu], ['schoolName', 'school', 'college', 'name'])
+      if (!major) major = pickFirstString([firstEdu], ['major', 'majorName', 'specialty'])
+      if (!education) {
+        education = normalizeCompactEducation(
+          pickFirstString([firstEdu], ['educationLabel', 'degreeName', 'degree', 'education', 'eduLevel'])
+        )
+      }
+      if (school && major && education) break
+    }
+    if (school && major && education) break
+  }
+
+  return {
+    education: education ? trimConciseText(education, 24) : null,
+    school: school ? trimConciseText(school, 48) : null,
+    major: major ? trimConciseText(major, 48) : null
+  }
+}
+
+function extractCandidateWorkInfo(
+  sources: ReadonlyArray<Record<string, unknown> | null | undefined>
+): { currentCompany: string | null; currentTitle: string | null; workHighlights: string[] } {
+  let currentCompany = pickFirstString(sources, [
+    'currentCompany',
+    'company',
+    'companyName',
+    'compName',
+    'lastCompany',
+    'orgName',
+    'simpleOrgName'
+  ])
+  let currentTitle = pickFirstString(sources, [
+    'currentTitle',
+    'lastJobTitle',
+    'jobTitle',
+    'positionName',
+    'position',
+    'title'
+  ])
+
+  const highlights: string[] = []
+  const pushHighlight = (text: string) => {
+    const clean = trimConciseText(text, 64)
+    if (clean && !highlights.includes(clean) && highlights.length < 2) {
+      highlights.push(clean)
+    }
+  }
+
+  // Check explicit `workHighlights` field first
+  for (const src of sources) {
+    if (!src || !src.workHighlights) continue
+    if (typeof src.workHighlights === 'string') {
+      pushHighlight(src.workHighlights)
+    } else if (Array.isArray(src.workHighlights)) {
+      for (const entry of src.workHighlights) {
+        if (typeof entry === 'string') pushHighlight(entry)
+        else {
+          const obj = asObj(entry)
+          if (obj) {
+            const txt = pickFirstString([obj], ['text', 'summary', 'title', 'company', 'orgName'])
+            if (txt) pushHighlight(txt)
+          }
+        }
+      }
+    }
+    if (highlights.length > 0) break
+  }
+
+  // Extract from work experience arrays (`workExperiences`, `geekWorkExp`, `works`, `workExpList`, `workList`)
+  for (const src of sources) {
+    if (!src) continue
+    for (const arrKey of [
+      'workExperiences',
+      'geekWorkExp',
+      'workExpList',
+      'works',
+      'workList',
+      'careerExperiences'
+    ]) {
+      const arr = src[arrKey]
+      if (!Array.isArray(arr) || arr.length === 0) continue
+      for (let i = 0; i < Math.min(arr.length, 2); i += 1) {
+        const w = asObj(arr[i])
+        if (!w) continue
+        const comp = pickFirstString([w], ['orgName', 'simpleOrgName', 'company', 'companyName', 'compName'])
+        const role = pickFirstString([w], ['jobTitle', 'positionName', 'title', 'position', 'role'])
+        if (i === 0) {
+          if (!currentCompany && comp) currentCompany = comp
+          if (!currentTitle && role) currentTitle = role
+        }
+        const periodDirect = pickFirstString([w], ['workTimeLabel', 'timeLabel', 'period', 'dateRange'])
+        const startPt = formatCompactEpochPoint(w.beginTime ?? w.startTime ?? w.startDate, false)
+        const endPt = formatCompactEpochPoint(w.endTime ?? w.stopTime ?? w.endDate, true)
+        const period = periodDirect ?? (startPt && endPt ? `${startPt}-${endPt}` : startPt ?? endPt)
+        const parts = [period, comp, role].filter(Boolean)
+        if (parts.length > 0) {
+          pushHighlight(parts.join(' '))
+        }
+      }
+      if (highlights.length > 0 || (currentCompany && currentTitle)) break
+    }
+    if (highlights.length >= 2) break
+  }
+
+  return {
+    currentCompany: currentCompany ? trimConciseText(currentCompany, 60) : null,
+    currentTitle: currentTitle ? trimConciseText(currentTitle, 60) : null,
+    workHighlights: highlights
+  }
+}
+
+function extractCandidateTags(
+  sources: ReadonlyArray<Record<string, unknown> | null | undefined>
+): string[] {
+  const tags: string[] = []
+  const seen = new Set<string>()
+  const addTag = (raw: string | null) => {
+    if (!raw || tags.length >= 6) return
+    const clean = trimConciseText(raw, 20)
+    if (!clean) return
+    const norm = clean.toLowerCase()
+    if (seen.has(norm)) return
+    seen.add(norm)
+    tags.push(clean)
+  }
+
+  // Deliberately exclude `displayTags` telemetry trees; only inspect concise screening tag fields
+  const tagKeys = ['tags', 'skillTags', 'skills', 'keywords', 'labels', 'matches', 'schoolLabels'] as const
+  for (const src of sources) {
+    if (!src) continue
+    for (const key of tagKeys) {
+      const val = src[key]
+      if (!val) continue
+      if (typeof val === 'string') {
+        for (const piece of val.split(/[,，、|;/]+/)) {
+          addTag(piece)
+        }
+      } else if (Array.isArray(val)) {
+        for (const entry of val) {
+          if (typeof entry === 'string') {
+            addTag(entry)
+          } else {
+            const obj = asObj(entry)
+            if (obj) {
+              addTag(
+                pickFirstString([obj], ['nameShow', 'name', 'tagName', 'label', 'title', 'text'])
+              )
+            }
+          }
+          if (tags.length >= 6) break
+        }
+      }
+      if (tags.length >= 6) break
+    }
+    if (tags.length >= 6) break
+  }
+  return tags
+}
+
+function projectSingleCandidateItem(
+  rawItem: unknown,
+  fallbackPlatform: string | null
+): DshJsonValue {
+  const item = asObj(rawItem)
+  if (!item) return stripRecruitingNoiseAndCompact(rawItem, { maxDepth: 2, maxStringChars: 120 })
+
+  const rawSub = asObj(item.raw)
+  const sources = [
+    item,
+    asObj(item.candidate),
+    asObj(item.geekCard),
+    asObj(item.card),
+    asObj(item.resume),
+    asObj(item.resumeInfo),
+    asObj(item.user),
+    asObj(item.baseInfo),
+    asObj(item.basicInfo),
+    rawSub,
+    asObj(rawSub?.user),
+    asObj(rawSub?.resume),
+    asObj(rawSub?.geekCard)
+  ]
+
+  const out: Record<string, DshJsonValue> = {}
+
+  // 1. Preserve ALL downstream call identifiers (never truncated)
+  const platform = pickFirstString(sources, ['platform']) ?? fallbackPlatform
+  if (platform) out.platform = platform
+
+  const idFields: ReadonlyArray<{ outKey: string; aliases: readonly string[] }> = [
+    { outKey: 'uid', aliases: ['uid', 'rawUid', 'userId', 'userMasterId'] },
+    { outKey: 'candidateRef', aliases: ['candidateRef', 'ref'] },
+    { outKey: 'resumeNumber', aliases: ['resumeNumber', 'number'] },
+    { outKey: 'resumeLanguage', aliases: ['resumeLanguage', 'language'] },
+    { outKey: 'resumeK', aliases: ['resumeK'] },
+    { outKey: 'resumeT', aliases: ['resumeT'] },
+    { outKey: 'encryptUserId', aliases: ['encryptUserId'] },
+    { outKey: 'encryptExpectId', aliases: ['encryptExpectId'] },
+    { outKey: 'securityId', aliases: ['securityId'] },
+    { outKey: 'encryptJobId', aliases: ['encryptJobId'] },
+    { outKey: 'lid', aliases: ['lid'] },
+    { outKey: 'geekId', aliases: ['geekId'] },
+    { outKey: 'encryptGeekId', aliases: ['encryptGeekId'] },
+    { outKey: 't', aliases: ['t'] },
+    { outKey: 'k', aliases: ['k'] },
+    { outKey: 'id', aliases: ['id'] },
+    { outKey: 'resumeId', aliases: ['resumeId'] },
+    { outKey: 'resIdEncode', aliases: ['resIdEncode', 'encodeResId'] },
+    { outKey: 'jobId', aliases: ['jobId'] },
+    { outKey: 'jobNumber', aliases: ['jobNumber'] }
+  ]
+
+  for (const { outKey, aliases } of idFields) {
+    const val = pickFirstScalar(sources, aliases)
+    if (val !== null) {
+      out[outKey] = val
+    }
+  }
+
+  // 2. Core screening facts
+  let name: string | null = null
+  for (const src of sources) {
+    if (!src) continue
+    for (const nk of ['candidateName', 'userName', 'geekName', 'resName', 'name']) {
+      const candidate = readNonEmptyStringValue(src[nk])
+      if (candidate && !isResumeTitlePlaceholder(candidate)) {
+        name = trimConciseText(candidate, 40)
+        break
+      }
+    }
+    if (name) break
+  }
+  if (name) out.name = name
+
+  const age = pickFirstScalar(sources, ['age', 'ageDesc', 'userAge'])
+  if (age !== null) {
+    out.age = typeof age === 'number' ? age : trimConciseText(age, 16)
+  }
+
+  const genderRaw = pickFirstScalar(sources, ['genderLabel', 'gender', 'sex', 'geekGender'])
+  const gender = normalizeCompactGender(genderRaw)
+  if (gender) out.gender = gender
+
+  const expRaw = pickFirstScalar(sources, [
+    'experience',
+    'workYearsLabel',
+    'geekWorkYear',
+    'workYears',
+    'workYear',
+    'workAge',
+    'workLength',
+    'workingExp',
+    'experienceYears'
+  ])
+  const experience = normalizeCompactExperience(expRaw)
+  if (experience) out.experience = experience
+
+  const edu = extractCandidateEduInfo(sources)
+  if (edu.education) out.education = edu.education
+  if (edu.school) out.school = edu.school
+  if (edu.major) out.major = edu.major
+
+  const work = extractCandidateWorkInfo(sources)
+  if (work.currentCompany) out.currentCompany = work.currentCompany
+  if (work.currentTitle) out.currentTitle = work.currentTitle
+
+  const zhilianCityMap = platform === 'zhilian' ? extractZhilianRuntimeCityMap(item) : null
+
+  const rawCity = pickFirstString(
+    sources,
+    platform === 'zhilian'
+      ? [
+          'cityName',
+          'livingCityName',
+          'currentCity',
+          'liveCity',
+          'dqName',
+          'city',
+          'cityId',
+          'livingCityId',
+          'location',
+          'area',
+          'huKouCityId'
+        ]
+      : ['city', 'cityName', 'currentCity', 'liveCity', 'location', 'dqName', 'area']
+  )
+  const city =
+    rawCity && platform === 'zhilian'
+      ? resolveZhilianCityCode(rawCity, zhilianCityMap) ?? rawCity
+      : rawCity
+  if (city) out.city = trimConciseText(city, 32)
+
+  const rawExpectCity = pickFirstString(
+    sources,
+    platform === 'zhilian'
+      ? [
+          'expectCityName',
+          'expectLocationName',
+          'wantDqName',
+          'expectCity',
+          'desiredCity',
+          'intentCity',
+          'preferredCity'
+        ]
+      : [
+          'expectCity',
+          'expectLocationName',
+          'desiredCity',
+          'expectCityName',
+          'intentCity',
+          'preferredCity',
+          'wantDqName'
+        ]
+  )
+  let expectCity =
+    rawExpectCity && platform === 'zhilian'
+      ? resolveZhilianCityCode(rawExpectCity, zhilianCityMap) ?? rawExpectCity
+      : rawExpectCity
+  let expectSalary = pickFirstString(sources, [
+    'expectSalary',
+    'expectSalaryDesc',
+    'desiredSalary',
+    'salaryLabel',
+    'salary',
+    'wantSalary'
+  ])
+
+  // Check Zhilian `purposes[]` / `intentions[0]` / `expect` for expected city/salary
+  if (!expectCity || !expectSalary) {
+    for (const src of sources) {
+      if (!src) continue
+      if (platform === 'zhilian' && Array.isArray(src.purposes) && src.purposes.length > 0) {
+        if (!expectCity) {
+          const mergedCities: string[] = []
+          for (const purposeEntry of src.purposes) {
+            const pObj = asObj(purposeEntry)
+            if (!pObj) continue
+            for (const resolvedCity of resolveZhilianPurposeCities(pObj, zhilianCityMap)) {
+              if (!mergedCities.includes(resolvedCity)) mergedCities.push(resolvedCity)
+            }
+          }
+          if (mergedCities.length > 0) {
+            expectCity = mergedCities.join('、')
+          }
+        }
+        if (!expectSalary) {
+          for (const purposeEntry of src.purposes) {
+            const pObj = asObj(purposeEntry)
+            if (!pObj) continue
+            const sal = pickFirstString([pObj], ['salaryLabel', 'salaryDesc', 'salary'])
+            if (sal) {
+              expectSalary = sal
+              break
+            }
+          }
+        }
+        if (expectCity && expectSalary) break
+        continue
+      }
+
+      const expectObj =
+        asObj(src.expect) ??
+        (Array.isArray(src.purposes) ? asObj(src.purposes[0]) : null) ??
+        (Array.isArray(src.intentions) ? asObj(src.intentions[0]) : null)
+      if (!expectObj) continue
+      if (!expectCity) {
+        const rawFromExpect = pickFirstString(
+          [expectObj],
+          ['cityLabel', 'cityName', 'city', 'cityId', 'locationName']
+        )
+        expectCity =
+          rawFromExpect && platform === 'zhilian'
+            ? resolveZhilianCityCode(rawFromExpect, zhilianCityMap) ?? rawFromExpect
+            : rawFromExpect
+      }
+      if (!expectSalary) {
+        expectSalary = pickFirstString([expectObj], ['salaryLabel', 'salaryDesc', 'salary'])
+      }
+      if (expectCity && expectSalary) break
+    }
+  }
+  if (expectCity) out.expectCity = trimConciseText(expectCity, 32)
+  if (expectSalary) out.expectSalary = trimConciseText(expectSalary, 32)
+
+  const activeStatus = pickFirstString(sources, [
+    'activeStatus',
+    'activeTimeDesc',
+    'activeLabel',
+    'activeTime',
+    'onlineStatus',
+    'careerStateLabel',
+    'careerStatus',
+    'jobStatus',
+    'workStatus'
+  ])
+  if (activeStatus) out.activeStatus = trimConciseText(activeStatus, 36)
+
+  if (work.workHighlights.length > 0) {
+    out.workHighlights = work.workHighlights
+  }
+
+  const summaryRaw = pickFirstString(sources, [
+    'cardSummary',
+    'summary',
+    'geekDesc',
+    'selfEvaluation',
+    'profileSummary',
+    'highlight',
+    'intro'
+  ])
+  if (summaryRaw) {
+    out.summary = trimConciseText(summaryRaw, 120)
+  }
+
+  const tags = extractCandidateTags(sources)
+  if (tags.length > 0) {
+    out.tags = tags
+  }
+
+  const matchScore = pickFirstScalar(sources, [
+    'matchScore',
+    'recommendScore',
+    'similarity',
+    'matchRate',
+    'score'
+  ])
+  if (matchScore !== null) {
+    out.matchScore = matchScore
+  }
+
+  return out
+}
+
+/**
+ * Projects `recruit_channel_recommend`, `recruit_channel_search`, `recruit_liepin_recommend`,
+ * and `recruit_liepin_search` CLI results into crisp, dense LLM-friendly structures while
+ * preserving 100% of downstream IDs, pagination/cursor fields, `jobPrompt`, and diagnostics.
+ */
+export function projectRecruitingSourcingOutput(
+  value: DshJsonValue,
+  args: Record<string, unknown> = {}
+): DshJsonValue {
+  const obj = asObj(value)
+  if (!obj) return value
+  if (obj.ok === false) {
+    const rawDataStr = JSON.stringify(obj.data ?? null)
+    if (rawDataStr.length <= 6000) return value
+    return buildCompactOuterEnvelope(
+      obj,
+      stripRecruitingNoiseAndCompact(obj.data, { maxDepth: 4, maxStringChars: 300 })
+    )
+  }
+
+  const rawData = obj.data
+  const fallbackPlatform =
+    typeof args.platform === 'string' && args.platform.trim() ? args.platform.trim() : null
+
+  if (Array.isArray(rawData)) {
+    const items = rawData.map((entry) => projectSingleCandidateItem(entry, fallbackPlatform))
+    return buildCompactOuterEnvelope(obj, {
+      ...(fallbackPlatform ? { platform: fallbackPlatform } : {}),
+      count: items.length,
+      items
+    })
+  }
+
+  const dataObj = asObj(rawData)
+  if (!dataObj) return value
+
+  // Offline `search schema` mode: preserve filter whitelist & dictionaries cleanly (strip noise only)
+  if (
+    args.schemaOnly === true ||
+    (dataObj.network === false && (dataObj.search !== undefined || dataObj.schema !== undefined))
+  ) {
+    return buildCompactOuterEnvelope(
+      obj,
+      stripRecruitingNoiseAndCompact(dataObj, {
+        maxDepth: 7,
+        maxStringChars: 240,
+        maxArrayItems: 100,
+        maxObjectKeys: 80
+      })
+    )
+  }
+
+  const nestedData = asObj(dataObj.data)
+  const nestedResponse = asObj(dataObj.response)
+  const nestedRespData = asObj(nestedResponse?.data)
+  const metaSources = [
+    dataObj,
+    nestedData,
+    nestedResponse,
+    nestedRespData,
+    asObj(dataObj.pagination),
+    asObj(dataObj.pageInfo)
+  ]
+
+  const foundCandidates = findNestedArray(dataObj, CANDIDATE_ARRAY_KEYS)
+  if (foundCandidates !== null) {
+    const projectedData: Record<string, DshJsonValue> = {}
+    copyPreservedEnvelopeFields(projectedData, metaSources, DIAGNOSTIC_AND_META_KEYS)
+    copyPreservedEnvelopeFields(projectedData, metaSources, PAGINATION_KEYS)
+    if (!projectedData.platform && fallbackPlatform) {
+      projectedData.platform = fallbackPlatform
+    }
+    if (dataObj.jobPrompt !== undefined && dataObj.jobPrompt !== null) {
+      projectedData.jobPrompt = toLosslessJson(dataObj.jobPrompt)
+    }
+
+    const effectivePlatform =
+      typeof projectedData.platform === 'string' ? projectedData.platform : fallbackPlatform
+    const items = foundCandidates.map((entry) =>
+      projectSingleCandidateItem(entry, effectivePlatform)
+    )
+    projectedData.count = items.length
+    projectedData.items = items
+    return buildCompactOuterEnvelope(obj, projectedData)
+  }
+
+  // Unknown/future payload shape: recursive noise stripper + bounded compaction fallback
+  const fallbackData = stripRecruitingNoiseAndCompact(dataObj, {
+    maxDepth: 5,
+    maxStringChars: 240,
+    maxArrayItems: 25,
+    maxObjectKeys: 32
+  })
+  if (
+    fallbackData &&
+    typeof fallbackData === 'object' &&
+    !Array.isArray(fallbackData) &&
+    dataObj.jobPrompt !== undefined &&
+    dataObj.jobPrompt !== null
+  ) {
+    fallbackData.jobPrompt = toLosslessJson(dataObj.jobPrompt)
+  }
+  return buildCompactOuterEnvelope(obj, fallbackData)
+}
+
+/**
+ * Builds the 18 native DSH `defineTool` definitions backed by `RecruitingHostPlugin`.
+ * All network tools and `recruit_round_save_review` are marked `isConcurrencySafe: () => false` (exclusive serial).
+ * `recruit_job_prompt_get`, `recruit_liepin_cursors`, and `recruit_channel_cursors` are local zero-network tools and marked `isConcurrencySafe: () => true`.
+ * All 18 tools declare strict `output.schema` with explicit `additionalProperties: false`.
+ */
+export function buildRecruitingDshToolSpecs(
+  host: RecruitingHostPlugin,
+  ToolArgsErrorCtor: DshToolsModuleLike['ToolArgsError']
+): DshDefineToolOptions[] {
+  const renderJsonText = (_args: Record<string, unknown>, value: DshJsonValue): DshContentBlock[] => [
+    {
+      type: 'text',
+      text: JSON.stringify(value, null, 2)
+    }
+  ]
+
+  const renderChannelJobsCompact = (
+    args: Record<string, unknown>,
+    value: DshJsonValue
+  ): DshContentBlock[] => {
+    const projected = projectRecruitingJobsOutput(value, args)
+    const obj = asObj(projected)
+    const dataObj = asObj(obj?.data)
+    const configured = Array.isArray(dataObj?.configuredJobPrompts)
+      ? (dataObj.configuredJobPrompts as Array<Record<string, unknown>>)
+      : []
+
+    const blocks: string[] = []
+    if (configured.length > 0) {
+      const totalPromptChars = configured.reduce(
+        (sum, item) => sum + String(item.prompt ?? '').length,
+        0
+      )
+      const lines = ['【已配置岗位提示词】']
+      for (const item of configured) {
+        const title = String(item.jobTitle ?? '')
+        const idPart = item.jobId ? ` (jobId: ${String(item.jobId)})` : ''
+        if (totalPromptChars <= 1500) {
+          lines.push(`- ${title}${idPart}：\n${String(item.prompt ?? '')}`)
+        } else {
+          lines.push(`- ${title}${idPart}（完整提示词见下方 jobs[].jobPrompt）`)
+        }
+      }
+      blocks.push(lines.join('\n'))
+    }
+    blocks.push(JSON.stringify(projected))
+    return [{ type: 'text', text: blocks.join('\n\n') }]
+  }
+
+  const renderChannelQuotaCompact = (
+    args: Record<string, unknown>,
+    value: DshJsonValue
+  ): DshContentBlock[] => {
+    const projected = projectRecruitingQuotaOutput(value, args)
+    return [{ type: 'text', text: JSON.stringify(projected) }]
+  }
+
+  const renderChannelInboxCompact = (
+    args: Record<string, unknown>,
+    value: DshJsonValue
+  ): DshContentBlock[] => {
+    const projected = projectRecruitingInboxOutput(value, args)
+    return [{ type: 'text', text: JSON.stringify(projected) }]
+  }
+
+  const renderChannelConversationsCompact = (
+    args: Record<string, unknown>,
+    value: DshJsonValue
+  ): DshContentBlock[] => {
+    const projected = projectRecruitingConversationsOutput(value, args)
+    return [{ type: 'text', text: JSON.stringify(projected) }]
+  }
+
+  const renderChannelHistoryCompact = (
+    args: Record<string, unknown>,
+    value: DshJsonValue
+  ): DshContentBlock[] => {
+    const projected = projectRecruitingHistoryOutput(value, args)
+    return [{ type: 'text', text: JSON.stringify(projected) }]
+  }
+
+  const renderChannelSourcingCompact = (
+    args: Record<string, unknown>,
+    value: DshJsonValue
+  ): DshContentBlock[] => {
+    const projected = projectRecruitingSourcingOutput(value, args)
+    const obj = asObj(projected)
+    const dataObj = asObj(obj?.data)
+    const jp = asObj(dataObj?.jobPrompt)
+    const cursorObj = asObj(dataObj?.cursor)
+    const itemsArr = Array.isArray(dataObj?.items) ? dataObj.items : null
+
+    const blocks: string[] = []
+    if (dataObj) {
+      const exhausted = Boolean(dataObj.exhausted === true || cursorObj?.exhausted === true)
+      const hasContinuation =
+        typeof dataObj.continuation === 'string' && dataObj.continuation.trim().length > 0
+          ? true
+          : typeof cursorObj?.continuation === 'string' && cursorObj.continuation.trim().length > 0
+      const hasMore =
+        typeof dataObj.hasMore === 'boolean' ? dataObj.hasMore : !exhausted && hasContinuation
+      const rawPages = cursorObj?.pagesScannedTotal ?? cursorObj?.pagesScanned
+      const pagesScanned =
+        typeof rawPages === 'number' && Number.isFinite(rawPages)
+          ? Math.max(0, Math.trunc(rawPages))
+          : itemsArr && itemsArr.length > 0
+            ? 1
+            : 0
+      const rawSeen = cursorObj?.totalItemsSeen ?? cursorObj?.itemsSeen
+      const totalItemsSeen =
+        typeof rawSeen === 'number' && Number.isFinite(rawSeen)
+          ? Math.max(0, Math.trunc(rawSeen))
+          : itemsArr
+            ? itemsArr.length
+            : 0
+
+      if (exhausted) {
+        blocks.push(
+          `【翻页游标进度】本条件已翻至末页（累计已翻 ${pagesScanned} 页 / 见 ${totalItemsSeen} 人，exhausted=true），停止继续翻页。`
+        )
+      } else if (cursorObj || hasMore || hasContinuation) {
+        blocks.push(
+          `【翻页游标进度】累计已翻 ${pagesScanned} 页（累计见 ${totalItemsSeen} 人），hasMore=${String(hasMore)}；若本页初筛后合适人选不足，可直接传 resume: true 逐页续翻下一页。`
+        )
+      }
+    }
+
+    if (jp) {
+      if (jp.hasPrompt && typeof jp.prompt === 'string' && jp.prompt.trim().length > 0) {
+        const title = jp.jobTitle ? String(jp.jobTitle) : String(jp.jobId ?? '')
+        blocks.push(
+          [
+            `【当前岗位提示词 · ${title}】`,
+            jp.prompt,
+            '（请在本次寻人与初筛中优先遵循上述岗位提示词，同时严守不编造证据、不静默推知遇、不反向写 Cookie 红线。）'
+          ].join('\n')
+        )
+      } else {
+        blocks.push(
+          `【当前岗位提示词】${typeof jp.notice === 'string' ? jp.notice : '尚未配置岗位提示词。'}`
+        )
+      }
+    }
+    blocks.push(JSON.stringify(projected))
+    return [{ type: 'text', text: blocks.join('\n\n') }]
+  }
+
+  const renderChannelResumeCompact = (
+    args: Record<string, unknown>,
+    value: DshJsonValue
+  ): DshContentBlock[] => {
+    const obj = value && typeof value === 'object' && !Array.isArray(value) ? value : null
+    if (!obj || obj.ok === false) {
+      return renderJsonText(args, value)
+    }
+    const dataObj =
+      obj.data && typeof obj.data === 'object' && !Array.isArray(obj.data)
+        ? (obj.data as Record<string, unknown>)
+        : null
+    if (!dataObj) {
+      return renderJsonText(args, value)
+    }
+    const archivedObj =
+      dataObj.archivedOriginalResume &&
+      typeof dataObj.archivedOriginalResume === 'object' &&
+      !Array.isArray(dataObj.archivedOriginalResume)
+        ? (dataObj.archivedOriginalResume as Record<string, unknown>)
+        : null
+    const completenessObj =
+      dataObj.completeness &&
+      typeof dataObj.completeness === 'object' &&
+      !Array.isArray(dataObj.completeness)
+        ? (dataObj.completeness as Record<string, unknown>)
+        : null
+    const platform = String(dataObj.platform ?? args.platform ?? 'liepin')
+    const uid = dataObj.uid ? String(dataObj.uid) : null
+    const candidateRef = dataObj.candidateRef ? String(dataObj.candidateRef) : null
+    const resumeId = dataObj.resumeId ? String(dataObj.resumeId) : null
+    const responseObj =
+      dataObj.response && typeof dataObj.response === 'object' && !Array.isArray(dataObj.response)
+        ? (dataObj.response as Record<string, unknown>)
+        : null
+    const responseDataObj =
+      responseObj?.data &&
+      typeof responseObj.data === 'object' &&
+      !Array.isArray(responseObj.data)
+        ? (responseObj.data as Record<string, unknown>)
+        : null
+    const userSub =
+      responseDataObj?.user &&
+      typeof responseDataObj.user === 'object' &&
+      !Array.isArray(responseDataObj.user)
+        ? (responseDataObj.user as Record<string, unknown>)
+        : dataObj.user && typeof dataObj.user === 'object' && !Array.isArray(dataObj.user)
+          ? (dataObj.user as Record<string, unknown>)
+          : null
+    const rawNameCandidates = [
+      dataObj.candidateName,
+      userSub?.name,
+      userSub?.userName,
+      dataObj.userName,
+      dataObj.name
+    ]
+    const candidateName =
+      rawNameCandidates
+        .map((v) => (typeof v === 'string' ? v.trim() : ''))
+        .find((v) => v.length > 0 && !isResumeTitlePlaceholder(v)) ?? null
+    const fullText =
+      (typeof completenessObj?.text === 'string' && completenessObj.text.trim()) ||
+      (typeof dataObj.resumeText === 'string' && dataObj.resumeText.trim()) ||
+      (typeof dataObj.fullText === 'string' && dataObj.fullText.trim()) ||
+      (typeof dataObj.text === 'string' && dataObj.text.trim()) ||
+      null
+
+    const headerLines = [
+      `【在线简历已读取 · platform=${platform}${candidateName ? ` · ${candidateName}` : ''}】`,
+      `标识：uid=${uid ?? '-'} | candidateRef=${candidateRef ?? '-'}${resumeId ? ` | resumeId=${resumeId}` : ''}`,
+      archivedObj
+        ? `留痕归档：已无损归档至本地人才库（${String(archivedObj.charCount ?? 0)} 字，sha256=${String(archivedObj.sha256 ?? '').slice(0, 12)}…），已满足打招呼前读全文门禁。`
+        : '提示：如需执行打招呼，请确保已传 execute=true 读取并归档完整在线简历。'
+    ]
+    if (fullText) {
+      const MAX_RENDER_CHARS = 6000
+      const renderedText =
+        fullText.length > MAX_RENDER_CHARS
+          ? `${fullText.slice(0, MAX_RENDER_CHARS)}\n…（正文共 ${fullText.length} 字，完整原文已 100% 无损归档至本地人才库）`
+          : fullText
+      return [
+        {
+          type: 'text',
+          text: `${headerLines.join('\n')}\n\n${renderedText}`
+        }
+      ]
+    }
+    const compactData: Record<string, unknown> = {
+      platform,
+      uid,
+      candidateRef,
+      resumeId,
+      ...(archivedObj ? { archivedOriginalResume: archivedObj } : {}),
+      ...(dataObj.mode ? { mode: dataObj.mode } : {}),
+      ...(dataObj.preview ? { preview: dataObj.preview } : {}),
+      ...(dataObj.status ? { status: dataObj.status } : {})
+    }
+    return [
+      {
+        type: 'text',
+        text: `${headerLines.join('\n')}\n\n${JSON.stringify({ ok: obj.ok, exitCode: obj.exitCode, category: obj.category, data: compactData }, null, 2)}`
+      }
+    ]
+  }
+
+  const platformNameZh = (raw: unknown): string => {
+    switch (String(raw ?? '')) {
+      case 'boss':
+        return 'BOSS直聘'
+      case 'zhilian':
+        return '智联招聘'
+      case '51job':
+        return '前程无忧'
+      default:
+        return '猎聘'
+    }
+  }
+
+  const invokeCliTool = async (
+    toolName: string,
+    rawArgs: Record<string, unknown>,
+    exec: DshToolRunContext
+  ): Promise<DshJsonValue> => {
+    exec.signal.throwIfAborted()
+    const result = (await host.toolRegistry.invokeTool(
+      toolName,
+      rawArgs
+    )) as CliExecutionResult<unknown>
+    return formatLosslessCliResult(result)
+  }
+
+  return [
+    {
+      name: 'recruit_liepin_whoami',
+      description: '只读查询当前猎聘登录账号与企业身份（自动执行人机互斥锁与单向 Cookie 同步）。',
+      environment: 'independent',
+      timeoutMs: 45_000,
+      isConcurrencySafe: () => false,
+      parameters: {},
+      output: {
+        schema: CLI_RESULT_OUTPUT_SCHEMA,
+        render: renderJsonText
+      },
+      execute: async (_args, exec) => invokeCliTool('recruit_liepin_whoami', {}, exec),
+      presentCall: (args) => ({
+        card: 'generic',
+        title: '猎聘账号身份核验 (whoami)',
+        kind: 'other',
+        rawInput: args
+      })
+    },
+    {
+      name: 'recruit_liepin_jobs',
+      description: '只读拉取猎聘在招职位列表与已核账号/企业上下文（自动附带已配置的岗位提示词）。',
+      environment: 'independent',
+      timeoutMs: 45_000,
+      isConcurrencySafe: () => false,
+      parameters: {},
+      output: {
+        schema: CLI_RESULT_OUTPUT_SCHEMA,
+        render: renderChannelJobsCompact
+      },
+      execute: async (_args, exec) => invokeCliTool('recruit_liepin_jobs', {}, exec),
+      presentCall: (args) => ({
+        card: 'generic',
+        title: '猎聘在招职位查询 (jobs)',
+        kind: 'other',
+        rawInput: args
+      })
+    },
+    {
+      name: 'recruit_liepin_quota',
+      description: '只读查询猎聘商业权益额度（开聊点、简历查看额度与在招职位数）。',
+      environment: 'independent',
+      timeoutMs: 45_000,
+      isConcurrencySafe: () => false,
+      parameters: {},
+      output: {
+        schema: CLI_RESULT_OUTPUT_SCHEMA,
+        render: renderChannelQuotaCompact
+      },
+      execute: async (_args, exec) => invokeCliTool('recruit_liepin_quota', {}, exec),
+      presentCall: (args) => ({
+        card: 'generic',
+        title: '猎聘商业额度查询 (quota)',
+        kind: 'other',
+        rawInput: args
+      })
+    },
+    {
+      name: 'recruit_liepin_recommend',
+      description:
+        '按职位 ID 只读拉取一批猎聘推荐候选人（单账号串行与 15s 节流保护，自动附带岗位提示词与翻页游标进度）。传 resume: true 时沿 SQLite 已保存游标自动续翻下一页，到达末页自动返回 exhausted: true 且不发网络请求。',
+      environment: 'independent',
+      timeoutMs: 90_000,
+      isConcurrencySafe: () => false,
+      parameters: {
+        jobId: {
+          type: 'string',
+          required: true,
+          description: '猎聘在招职位 ID（来自 recruit_liepin_jobs）。'
+        },
+        continuation: {
+          type: 'string',
+          description: '翻页游标（可选；推荐优先使用 resume: true 自动续翻）。'
+        },
+        limit: {
+          type: 'integer',
+          description: '返回候选人数量上限（1~30，默认 10）。'
+        },
+        resume: {
+          type: 'boolean',
+          description: '传 true 时沿 SQLite 已保存游标自动续翻下一页，到达末页自动返回 exhausted: true 且不发网络请求。'
+        },
+        extraInput: {
+          type: 'json',
+          description: '附加已核平台过滤字段（可选 JSON 对象）。'
+        }
+      },
+      output: {
+        schema: CLI_RESULT_OUTPUT_SCHEMA,
+        render: renderChannelSourcingCompact
+      },
+      execute: async (args, exec) => {
+        const parsed = recommendInputSchema.safeParse(args)
+        if (!parsed.success) {
+          throw new ToolArgsErrorCtor(parsed.error.issues.map((i) => `${i.path.join('.')}: ${i.message}`))
+        }
+        return invokeCliTool('recruit_liepin_recommend', parsed.data as Record<string, unknown>, exec)
+      },
+      presentCall: (args) => ({
+        card: 'generic',
+        title: `猎聘推荐寻人 (${String(args.jobId ?? '')}${args.resume ? ' · 续翻' : ''})`,
+        kind: 'other',
+        rawInput: args
+      })
+    },
+    {
+      name: 'recruit_liepin_search',
+      description:
+        '使用已核平台搜索载荷在猎聘只读检索候选人（单账号串行与 15s 节流保护，自动附带岗位提示词与翻页游标进度）。首页检索 input 示例：{"keywords":"硬件工程师","curPage":0,"keysRelation":"","eduLevelTzCode":"040"}（注意字段为 keywords 而非 keyword，curPage 固定为 0）；逐页续翻推荐传同一筛选条件（不含 curPage / continuation）并加 resume: true，CLI 自动沿 SQLite 游标续翻下一页，末页返回 exhausted: true 且不发网络请求；若手动续页仅传 {"continuation":"<上一页 continuation>"}，切勿与 keywords 或筛选条件混传。',
+      environment: 'independent',
+      timeoutMs: 90_000,
+      isConcurrencySafe: () => false,
+      parameters: {
+        jobId: {
+          type: 'string',
+          required: true,
+          description: '工作区已配置的猎聘在招职位 ID（来自 recruit_liepin_jobs）。'
+        },
+        input: {
+          type: 'json',
+          required: true,
+          description:
+            '平台搜索条件 JSON 对象。首页示例：{"keywords":"硬件工程师","curPage":0,"keysRelation":"","eduLevelTzCode":"040"}（字段为 keywords 而非 keyword，curPage 固定为 0，支持 activeStatus、workyears 等平台字段）；传 resume: true 自动续翻时传相同筛选条件（不带 curPage / continuation）。'
+        },
+        resume: {
+          type: 'boolean',
+          description:
+            '传 true 时沿同一查询条件的 SQLite 已保存游标自动续翻下一页（请勿与 curPage / continuation 同传），到达末页自动返回 exhausted: true 且不发网络请求。'
+        }
+      },
+      output: {
+        schema: CLI_RESULT_OUTPUT_SCHEMA,
+        render: renderChannelSourcingCompact
+      },
+      execute: async (args, exec) => {
+        const parsed = searchInputSchema.safeParse(args)
+        if (!parsed.success) {
+          throw new ToolArgsErrorCtor(parsed.error.issues.map((i) => `${i.path.join('.')}: ${i.message}`))
+        }
+        return invokeCliTool('recruit_liepin_search', parsed.data as Record<string, unknown>, exec)
+      },
+      presentCall: (args) => ({
+        card: 'generic',
+        title: `猎聘条件检索 (${String(args.jobId ?? '')}${args.resume ? ' · 续翻' : ''})`,
+        kind: 'other',
+        rawInput: args
+      })
+    },
+    {
+      name: 'recruit_liepin_resume',
+      description:
+        '只读查看猎聘候选人在线简历详情（默认 execute=false 零网络预览；传 execute=true 联网读取并受本地 view 预算上限控制）。注意：execute=true 需要工作区 authorization 包含 resume 权限，未授权时返回 ACTION_AUTHORIZATION_REQUIRED，必须如实汇报并严禁擅自绕过或修改授权。',
+      environment: 'independent',
+      timeoutMs: 90_000,
+      isConcurrencySafe: () => false,
+      parameters: {
+        input: {
+          type: 'json',
+          required: true,
+          description:
+            '简历查询载荷 JSON 对象，示例：{"requestId":"req-001","jobId":"<职位ID>","candidateRef":"lp_xxx","roundId":"<可选轮次ID>"}。同轮同岗已核快照直接复用不再联网。'
+        },
+        execute: {
+          type: 'boolean',
+          description:
+            '是否确认消耗一次本地 view 上限并联网读取（默认 false 仅零网络预览）。传 true 需工作区 authorization 含 resume 权限；若返回 ACTION_AUTHORIZATION_REQUIRED 不得擅自绕过。'
+        }
+      },
+      output: {
+        schema: CLI_RESULT_OUTPUT_SCHEMA,
+        render: renderJsonText
+      },
+      execute: async (args, exec) => {
+        const parsed = resumeInputSchema.safeParse(args)
+        if (!parsed.success) {
+          throw new ToolArgsErrorCtor(parsed.error.issues.map((i) => `${i.path.join('.')}: ${i.message}`))
+        }
+        return invokeCliTool('recruit_liepin_resume', parsed.data as Record<string, unknown>, exec)
+      },
+      presentCall: (args) => ({
+        card: 'generic',
+        title: `猎聘在线简历查看${args.execute ? ' (execute)' : ' (preview)'}`,
+        kind: 'other',
+        rawInput: args
+      })
+    },
+    {
+      name: 'recruit_liepin_attachments',
+      description:
+        '只读查看猎聘候选人会话附件元数据快照（底层命令 recruit-liepin attachments，严格只读、绝不扣点索要附件），并可按需下载已收到的本人原件（download）核验 SHA-256。',
+      environment: 'independent',
+      timeoutMs: 90_000,
+      isConcurrencySafe: () => false,
+      parameters: {
+        candidateRef: {
+          type: 'string',
+          description: '可选：本地账本中的候选人引用 ID（lp_ 开头）；缺省时只读查询会话附件元数据列表。'
+        },
+        attachmentMessageId: {
+          type: 'string',
+          description: '可选：附件所在的会话消息 ID，仅查该条消息的附件快照。'
+        },
+        downloadInput: {
+          type: 'json',
+          description: '可选：本人原件下载载荷 JSON 对象（仅下载已收到原件，绝不发起索要）。'
+        },
+        executeDownload: {
+          type: 'boolean',
+          description: '是否实际下载已收到的本人原件（默认 false 仅预览）。'
+        }
+      },
+      output: {
+        schema: CLI_RESULT_OUTPUT_SCHEMA,
+        render: renderJsonText
+      },
+      execute: async (args, exec) => {
+        const parsed = attachmentsInputSchema.safeParse(args)
+        if (!parsed.success) {
+          throw new ToolArgsErrorCtor(parsed.error.issues.map((i) => `${i.path.join('.')}: ${i.message}`))
+        }
+        return invokeCliTool(
+          'recruit_liepin_attachments',
+          parsed.data as Record<string, unknown>,
+          exec
+        )
+      },
+      presentCall: (args) => ({
+        card: 'generic',
+        title: `猎聘本人附件原件查询${args.candidateRef ? ` (${String(args.candidateRef)})` : ''}`,
+        kind: 'other',
+        rawInput: args
+      })
+    },
+    {
+      name: 'recruit_round_save_review',
+      description:
+        '将结构化 AI 初筛结果经 Zod Schema 校验、原文 sourceQuote 逐字溯源及缺项防幻觉校验后落盘至 .workbench/rounds/<roundId>/review-candidates.json。默认按 uid 增量合并落盘（mergeMode="merge"），绝不覆盖同轮已保存候选人；每次调用最多落盘 5 位候选人（建议 3–5 人/批分批保存），严禁一次性塞入 10–20 人导致模型输出 token 上限截断！优先只落盘已调用 recruit_liepin_resume 读取完整在线简历全文的候选人（不要为未读全文的普通卡片逐人手抄引文浪费 token）。后端会自动挂载本地已拉取的 100% 完整原始在线简历，并将本轮候选人永久持久化写入跨轮次留痕人才库，绝不自动推送知遇。',
+      environment: 'independent',
+      timeoutMs: 30_000,
+      isConcurrencySafe: () => false,
+      parameters: {
+        roundId: {
+          type: 'string',
+          required: true,
+          description: '本轮审阅唯一 ID（1~120 字符，仅字母数字下划线连字符点号）。'
+        },
+        platform: {
+          type: 'string',
+          enum: ['liepin', 'boss', 'zhilian', '51job'],
+          description: '来源招聘平台（默认 liepin）。'
+        },
+        jobContext: {
+          type: 'json',
+          required: true,
+          description: '职位上下文对象（含 jobId、title、city、requirements 等）。'
+        },
+        candidates: {
+          type: 'array',
+          required: true,
+          items: { type: 'json' },
+          description:
+            '结构化候选人初筛结果数组（含 evidence[].sourceQuote 原文摘录与 gaps）。建议每批 3–5 人（最多 5 人/批），优先仅落盘已读完整在线简历的候选人；多次调用同 roundId 会自动按 uid 增量合并。'
+        },
+        mergeMode: {
+          type: 'string',
+          enum: ['merge', 'replace'],
+          description:
+            '默认 merge（按 uid 增量合并进同 roundId，不覆盖已落盘候选人，支持分批 3-5 人落盘避免超输出 token 上限）；传 replace 时整轮覆盖。'
+        }
+      },
+      output: {
+        schema: SAVE_REVIEW_OUTPUT_SCHEMA,
+        render: (_args, value) => {
+          const obj = (value ?? {}) as Record<string, unknown>
+          const grounding = (obj.grounding ?? {}) as Record<string, unknown>
+          const mode = String(obj.mergeMode ?? 'merge')
+          const batchCount = Number(obj.batchSavedCount ?? obj.candidateCount ?? 0)
+          const totalCount = Number(obj.totalRoundCandidateCount ?? obj.candidateCount ?? 0)
+          const batchList = Array.isArray(obj.batchCandidates)
+            ? (obj.batchCandidates as Array<Record<string, unknown>>)
+            : []
+          const downgraded = Array.isArray(grounding.downgradedUids)
+            ? (grounding.downgradedUids as unknown[]).map(String)
+            : []
+
+          const lines = [
+            `已落盘审阅轮次 ${String(obj.roundId ?? '')}（模式：${mode}｜本批保存 ${batchCount} 人｜本轮累计 ${totalCount} 人）`,
+            `文件：${String(obj.filePath ?? '')}`,
+            `原文溯源：${String(grounding.totalQuotesMatched ?? 0)}/${String(grounding.totalQuotesChecked ?? 0)} 命中，剔除 ${String(grounding.totalStrippedQuotes ?? 0)} 条未命中引用${downgraded.length > 0 ? `，自动降级待核：${downgraded.join(', ')}` : ''}`
+          ]
+          if (batchList.length > 0) {
+            lines.push('本批落盘明细：')
+            for (const c of batchList) {
+              lines.push(
+                `- ${String(c.uid ?? '')} | ${String(c.name ?? '')} | ${String(c.decision ?? '')} | ${String(c.score ?? 0)}分`
+              )
+            }
+          }
+          return [{ type: 'text', text: lines.join('\n') }]
+        }
+      },
+      execute: async (args, exec) => {
+        exec.signal.throwIfAborted()
+        const parsed = saveReviewInputSchema.safeParse(args)
+        if (!parsed.success) {
+          throw new ToolArgsErrorCtor(parsed.error.issues.map((i) => `${i.path.join('.')}: ${i.message}`))
+        }
+        const saved = (await host.toolRegistry.invokeTool(
+          'recruit_round_save_review',
+          parsed.data as Record<string, unknown>
+        )) as SaveReviewToolResult
+        return formatLosslessSaveReviewResult(saved)
+      },
+      presentCall: (args) => ({
+        card: 'generic',
+        title: `保存 AI 初筛审阅轮次 (${String(args.roundId ?? '')})`,
+        kind: 'other',
+        rawInput: args
+      })
+    },
+    {
+      name: 'recruit_job_prompt_get',
+      description:
+        '本地零网络读取 HR 在「岗位提示词」中保存的岗位专属筛选指令（不触发猎聘网络请求、不占用渠道互斥锁）。传 jobId 或 jobTitle 时按精准优先级匹配；均不传时返回当前全部已配置岗位提示词。',
+      environment: 'independent',
+      timeoutMs: 10_000,
+      isConcurrencySafe: () => true,
+      parameters: {
+        platform: {
+          type: 'string',
+          enum: ['liepin', 'boss', 'zhilian', '51job', 'all'],
+          description: '可选：招聘平台标识（猎聘试点默认 liepin，传 all 或留空表示匹配全平台）。'
+        },
+        jobId: {
+          type: 'string',
+          description: '可选：平台职位 ID（优先于岗位名称精准匹配）。'
+        },
+        jobTitle: {
+          type: 'string',
+          description: '可选：岗位名称（当未命中 jobId 或仅按岗位名配置时回退匹配）。'
+        }
+      },
+      output: {
+        schema: JOB_PROMPT_GET_OUTPUT_SCHEMA,
+        render: (_args, value) => {
+          const obj = (value ?? {}) as Record<string, unknown>
+          const matched =
+            obj.matched && typeof obj.matched === 'object' && !Array.isArray(obj.matched)
+              ? (obj.matched as Record<string, unknown>)
+              : null
+          const items = Array.isArray(obj.items)
+            ? (obj.items as Array<Record<string, unknown>>)
+            : []
+
+          const lines: string[] = []
+          if (matched) {
+            const idPart = matched.jobId ? ` (jobId: ${String(matched.jobId)})` : ''
+            lines.push(`【命中岗位提示词 · ${String(matched.jobTitle ?? '')}${idPart}】`)
+            lines.push(String(matched.prompt ?? ''))
+          } else if (items.length > 0 && !obj.hasPrompt) {
+            lines.push('当前查询岗位尚未配置「岗位提示词」，已配置的其他岗位提示词如下：')
+            for (const item of items) {
+              const idPart = item.jobId ? ` (jobId: ${String(item.jobId)})` : ''
+              lines.push(`- ${String(item.jobTitle ?? '')}${idPart}`)
+            }
+          } else if (items.length > 0) {
+            lines.push(`【已配置岗位提示词（共 ${items.length} 个岗位）】`)
+            for (const item of items) {
+              const idPart = item.jobId ? ` (jobId: ${String(item.jobId)})` : ''
+              lines.push(`- ${String(item.jobTitle ?? '')}${idPart}：\n${String(item.prompt ?? '')}`)
+            }
+          } else {
+            lines.push('当前尚未配置任何「岗位提示词」。')
+          }
+
+          return [
+            {
+              type: 'text',
+              text: `${lines.join('\n')}\n\n${JSON.stringify(value, null, 2)}`
+            }
+          ]
+        }
+      },
+      execute: async (args, exec) => {
+        exec.signal.throwIfAborted()
+        const parsed = jobPromptGetInputSchema.safeParse(args)
+        if (!parsed.success) {
+          throw new ToolArgsErrorCtor(parsed.error.issues.map((i) => `${i.path.join('.')}: ${i.message}`))
+        }
+        const res = (await host.toolRegistry.invokeTool(
+          'recruit_job_prompt_get',
+          parsed.data as Record<string, unknown>
+        )) as JobPromptGetToolResult
+        return formatLosslessJobPromptGetResult(res)
+      },
+      presentCall: (args) => ({
+        card: 'generic',
+        title: `读取岗位提示词${args.jobTitle ? ` (${String(args.jobTitle)})` : args.jobId ? ` (${String(args.jobId)})` : ''}`,
+        kind: 'other',
+        rawInput: args
+      })
+    },
+    {
+      name: 'recruit_liepin_cursors',
+      description:
+        '本地零网络查询或重置猎聘 SQLite 断点续翻游标进度（不发网络请求、不占用猎聘渠道互斥锁）。默认返回所有岗位与渠道的已翻页数、累计见人数与是否末页；传 jobId/channel 可按岗位或渠道筛选，传 reset: true 可重置对应游标。',
+      environment: 'independent',
+      timeoutMs: 15_000,
+      isConcurrencySafe: () => true,
+      parameters: {
+        jobId: {
+          type: 'string',
+          description: '可选：按猎聘职位 ID 过滤或重置游标。'
+        },
+        channel: {
+          type: 'string',
+          enum: ['recommend', 'search'],
+          description: '可选：按寻聘通道（recommend 或 search）过滤或重置游标。'
+        },
+        reset: {
+          type: 'boolean',
+          description: '可选：传 true 时重置匹配的本地 SQLite 游标（零网络，下次寻聘将从第 1 页重新开始）。'
+        }
+      },
+      output: {
+        schema: CLI_RESULT_OUTPUT_SCHEMA,
+        render: (args, value) => {
+          const obj = value && typeof value === 'object' && !Array.isArray(value) ? value : null
+          const dataObj =
+            obj?.data && typeof obj.data === 'object' && !Array.isArray(obj.data)
+              ? (obj.data as Record<string, unknown>)
+              : null
+          const cursors = Array.isArray(dataObj?.cursors)
+            ? (dataObj.cursors as Array<Record<string, unknown>>)
+            : null
+          const lines: string[] = []
+          if (args.reset === true) {
+            lines.push('【猎聘 SQLite 游标重置完成（零网络）】')
+          } else if (cursors) {
+            if (cursors.length === 0) {
+              lines.push('【猎聘 SQLite 游标进度】当前无已保存的翻页游标记录。')
+            } else {
+              lines.push(`【猎聘 SQLite 游标进度（共 ${cursors.length} 条）】`)
+              for (const row of cursors) {
+                const jobId = String(row.jobId ?? '-')
+                const cmd = String(row.command ?? row.channel ?? '-')
+                const pages = Number(row.pagesScannedTotal ?? row.pagesScanned ?? 0)
+                const seen = Number(row.totalItemsSeen ?? row.itemsSeen ?? 0)
+                const status = row.exhausted === true ? '已末页(exhausted)' : '可续翻'
+                const summary = row.querySummary ? ` [${String(row.querySummary)}]` : ''
+                lines.push(`- jobId=${jobId} ${cmd}${summary}：已翻 ${pages} 页 / 见 ${seen} 人 · ${status}`)
+              }
+            }
+          }
+          const prefix = lines.length > 0 ? `${lines.join('\n')}\n\n` : ''
+          return [
+            {
+              type: 'text',
+              text: `${prefix}${JSON.stringify(value, null, 2)}`
+            }
+          ]
+        }
+      },
+      execute: async (args, exec) => {
+        const parsed = liepinCursorsInputSchema.safeParse(args)
+        if (!parsed.success) {
+          throw new ToolArgsErrorCtor(parsed.error.issues.map((i) => `${i.path.join('.')}: ${i.message}`))
+        }
+        return invokeCliTool('recruit_liepin_cursors', parsed.data as Record<string, unknown>, exec)
+      },
+      presentCall: (args) => ({
+        card: 'generic',
+        title: `猎聘本地游标${args.reset ? '重置' : '进度查询'}${args.jobId ? ` (${String(args.jobId)})` : ''}`,
+        kind: 'other',
+        rawInput: args
+      })
+    },
+    /* ======================== 8 Unified Multi-Platform Tools ======================== */
+    {
+      name: 'recruit_channel_whoami',
+      description:
+        '跨平台只读核验登录账号与企业身份（支持 liepin / boss / zhilian / 51job，自动执行渠道互斥锁与单向 Cookie 同步）。',
+      environment: 'independent',
+      timeoutMs: 45_000,
+      isConcurrencySafe: () => false,
+      parameters: {
+        platform: {
+          type: 'string',
+          enum: ['liepin', 'boss', 'zhilian', '51job'],
+          required: true,
+          description: '目标招聘平台标识。'
+        }
+      },
+      output: {
+        schema: CLI_RESULT_OUTPUT_SCHEMA,
+        render: renderJsonText
+      },
+      execute: async (args, exec) => {
+        const parsed = channelWhoamiInputSchema.safeParse(args)
+        if (!parsed.success) {
+          throw new ToolArgsErrorCtor(parsed.error.issues.map((i) => `${i.path.join('.')}: ${i.message}`))
+        }
+        return invokeCliTool('recruit_channel_whoami', parsed.data as Record<string, unknown>, exec)
+      },
+      presentCall: (args) => ({
+        card: 'generic',
+        title: `${platformNameZh(args.platform)}账号身份核验 (whoami)`,
+        kind: 'other',
+        rawInput: args
+      })
+    },
+    {
+      name: 'recruit_channel_jobs',
+      description:
+        '跨平台只读拉取在招职位列表（支持 liepin / boss / zhilian / 51job），自动同步在招/下架状态并附带「岗位提示词」。',
+      environment: 'independent',
+      timeoutMs: 330_000,
+      isConcurrencySafe: () => false,
+      parameters: {
+        platform: {
+          type: 'string',
+          enum: ['liepin', 'boss', 'zhilian', '51job'],
+          required: true,
+          description: '目标招聘平台标识。'
+        },
+        page: {
+          type: 'integer',
+          description: '可选：页码（智联支持，默认 1）。'
+        },
+        states: {
+          type: 'string',
+          description: '可选：职位状态筛选（智联支持，如 RELEASED,WITHDRAWN）。'
+        }
+      },
+      output: {
+        schema: CLI_RESULT_OUTPUT_SCHEMA,
+        render: renderChannelJobsCompact
+      },
+      execute: async (args, exec) => {
+        const parsed = channelJobsInputSchema.safeParse(args)
+        if (!parsed.success) {
+          throw new ToolArgsErrorCtor(parsed.error.issues.map((i) => `${i.path.join('.')}: ${i.message}`))
+        }
+        return invokeCliTool('recruit_channel_jobs', parsed.data as Record<string, unknown>, exec)
+      },
+      presentCall: (args) => ({
+        card: 'generic',
+        title: `${platformNameZh(args.platform)}在招职位查询 (jobs)`,
+        kind: 'other',
+        rawInput: args
+      })
+    },
+    {
+      name: 'recruit_channel_quota',
+      description:
+        '跨平台只读查询商业权益额度（支持 liepin / boss / zhilian / 51job，51job 可选传 candidateRef 核验单人权益）。',
+      environment: 'independent',
+      timeoutMs: 210_000,
+      isConcurrencySafe: () => false,
+      parameters: {
+        platform: {
+          type: 'string',
+          enum: ['liepin', 'boss', 'zhilian', '51job'],
+          required: true,
+          description: '目标招聘平台标识。'
+        },
+        candidateRef: {
+          type: 'string',
+          description: '可选：51job 核验单人权益时传入 candidateRef。'
+        }
+      },
+      output: {
+        schema: CLI_RESULT_OUTPUT_SCHEMA,
+        render: renderChannelQuotaCompact
+      },
+      execute: async (args, exec) => {
+        const parsed = channelQuotaInputSchema.safeParse(args)
+        if (!parsed.success) {
+          throw new ToolArgsErrorCtor(parsed.error.issues.map((i) => `${i.path.join('.')}: ${i.message}`))
+        }
+        return invokeCliTool('recruit_channel_quota', parsed.data as Record<string, unknown>, exec)
+      },
+      presentCall: (args) => ({
+        card: 'generic',
+        title: `${platformNameZh(args.platform)}商业额度查询 (quota)`,
+        kind: 'other',
+        rawInput: args
+      })
+    },
+    {
+      name: 'recruit_channel_recommend',
+      description:
+        '跨平台只读拉取岗位推荐候选人（支持 liepin / boss / zhilian / 51job，自动附带岗位提示词与标准化 candidateRef/uid/platform）。传 resume: true 时沿本地游标续翻下一页，末页返回 exhausted: true 且不发网络请求。',
+      environment: 'independent',
+      timeoutMs: 210_000,
+      isConcurrencySafe: () => false,
+      parameters: {
+        platform: {
+          type: 'string',
+          enum: ['liepin', 'boss', 'zhilian', '51job'],
+          required: true,
+          description: '目标招聘平台标识。'
+        },
+        jobId: {
+          type: 'string',
+          required: true,
+          description: '在招职位 ID / jobNumber（来自 recruit_channel_jobs）。'
+        },
+        continuation: {
+          type: 'string',
+          description: '可选：翻页游标（推荐优先传 resume: true 自动续翻）。'
+        },
+        limit: {
+          type: 'integer',
+          description: '可选：本页数量上限（1~50）。'
+        },
+        maxPages: {
+          type: 'integer',
+          description: '可选：BOSS 最大翻页数（1~20）。'
+        },
+        startPage: {
+          type: 'integer',
+          description: '可选：起始页码（BOSS 使用）。'
+        },
+        pageNo: {
+          type: 'integer',
+          description: '可选：页码（智联推荐从 0 开始）。'
+        },
+        resume: {
+          type: 'boolean',
+          description: '传 true 时沿本地已保存游标自动续翻下一页。'
+        },
+        extraInput: {
+          type: 'json',
+          description: '可选：附加平台过滤条件 JSON 对象。'
+        }
+      },
+      output: {
+        schema: CLI_RESULT_OUTPUT_SCHEMA,
+        render: renderChannelSourcingCompact
+      },
+      execute: async (args, exec) => {
+        const parsed = channelRecommendInputSchema.safeParse(args)
+        if (!parsed.success) {
+          throw new ToolArgsErrorCtor(parsed.error.issues.map((i) => `${i.path.join('.')}: ${i.message}`))
+        }
+        return invokeCliTool(
+          'recruit_channel_recommend',
+          parsed.data as Record<string, unknown>,
+          exec
+        )
+      },
+      presentCall: (args) => ({
+        card: 'generic',
+        title: `${platformNameZh(args.platform)}推荐寻人 (${String(args.jobId ?? '')}${args.resume ? ' · 续翻' : ''})`,
+        kind: 'other',
+        rawInput: args
+      })
+    },
+    {
+      name: 'recruit_channel_search',
+      description:
+        '跨平台只读条件搜索候选人（支持 liepin / boss / zhilian / 51job，自动附带岗位提示词与标准化 candidateRef/uid/platform）。传 schemaOnly: true 时零网络返回平台筛选字段白名单与字典，禁止翻源码猜测字段。',
+      environment: 'independent',
+      timeoutMs: 210_000,
+      isConcurrencySafe: () => false,
+      parameters: {
+        platform: {
+          type: 'string',
+          enum: ['liepin', 'boss', 'zhilian', '51job'],
+          required: true,
+          description: '目标招聘平台标识。'
+        },
+        jobId: {
+          type: 'string',
+          description: '在招职位 ID / jobNumber（schemaOnly=true 时可省略）。'
+        },
+        keyword: {
+          type: 'string',
+          description: '可选：搜索关键词。'
+        },
+        input: {
+          type: 'json',
+          description: '可选：平台搜索条件 JSON 对象。'
+        },
+        limit: {
+          type: 'integer',
+          description: '可选：返回数量上限（1~50）。'
+        },
+        maxPages: {
+          type: 'integer',
+          description: '可选：BOSS 最大翻页数（1~20）。'
+        },
+        startPage: {
+          type: 'integer',
+          description: '可选：BOSS 起始页码。'
+        },
+        pageNo: {
+          type: 'integer',
+          description: '可选：智联搜索页码（从 1 开始）。'
+        },
+        resume: {
+          type: 'boolean',
+          description: '传 true 时沿本地已保存游标续翻下一页。'
+        },
+        schemaOnly: {
+          type: 'boolean',
+          description: '传 true 时零网络返回该平台 search schema 合法字段白名单与字典。'
+        }
+      },
+      output: {
+        schema: CLI_RESULT_OUTPUT_SCHEMA,
+        render: renderChannelSourcingCompact
+      },
+      execute: async (args, exec) => {
+        const parsed = channelSearchInputSchema.safeParse(args)
+        if (!parsed.success) {
+          throw new ToolArgsErrorCtor(parsed.error.issues.map((i) => `${i.path.join('.')}: ${i.message}`))
+        }
+        return invokeCliTool('recruit_channel_search', parsed.data as Record<string, unknown>, exec)
+      },
+      presentCall: (args) => ({
+        card: 'generic',
+        title: args.schemaOnly
+          ? `${platformNameZh(args.platform)}搜索 Schema 查询`
+          : `${platformNameZh(args.platform)}条件检索 (${String(args.jobId ?? '')}${args.resume ? ' · 续翻' : ''})`,
+        kind: 'other',
+        rawInput: args
+      })
+    },
+    {
+      name: 'recruit_channel_resume',
+      description:
+        '跨平台单人只读读取候选人完整在线简历全文（支持 liepin / boss / zhilian / 51job；严禁批量查看；打招呼前必读）。成功后自动 100% 无损归档至本地留痕人才库并精简渲染输出防止上下文膨胀。',
+      environment: 'independent',
+      timeoutMs: 210_000,
+      isConcurrencySafe: () => false,
+      parameters: {
+        platform: {
+          type: 'string',
+          enum: ['liepin', 'boss', 'zhilian', '51job'],
+          required: true,
+          description: '目标招聘平台标识。'
+        },
+        input: {
+          type: 'json',
+          description: '可选：平台简历查询载荷 JSON 对象（如 BOSS 的 candidate 对象、智联的 resumeNumber/resumeK/resumeT、猎聘/51job 的 requestId/jobId/candidateRef）。'
+        },
+        candidateRef: {
+          type: 'string',
+          description: '可选：候选人标准化 candidateRef（来自推荐/搜索列表）。'
+        },
+        jobId: {
+          type: 'string',
+          description: '可选：职位 ID / jobNumber。'
+        },
+        requestId: {
+          type: 'string',
+          description: '可选：猎聘 / 51job 幂等请求 ID。'
+        },
+        execute: {
+          type: 'boolean',
+          description: '猎聘 / 51job 传 true 联网读取在线简历详情；BOSS / 智联忽略此项（默认只读读取）。'
+        }
+      },
+      output: {
+        schema: CLI_RESULT_OUTPUT_SCHEMA,
+        render: renderChannelResumeCompact
+      },
+      execute: async (args, exec) => {
+        const parsed = channelResumeInputSchema.safeParse(args)
+        if (!parsed.success) {
+          throw new ToolArgsErrorCtor(parsed.error.issues.map((i) => `${i.path.join('.')}: ${i.message}`))
+        }
+        return invokeCliTool('recruit_channel_resume', parsed.data as Record<string, unknown>, exec)
+      },
+      presentCall: (args) => ({
+        card: 'generic',
+        title: `${platformNameZh(args.platform)}在线简历查看${args.execute ? ' (execute)' : ''}`,
+        kind: 'other',
+        rawInput: args
+      })
+    },
+    {
+      name: 'recruit_channel_attachments',
+      description:
+        '跨平台只读查询候选人本人附件原件元数据或会话列表（支持 liepin / boss / zhilian / 51job；严禁扣点索要附件）。',
+      environment: 'independent',
+      timeoutMs: 210_000,
+      isConcurrencySafe: () => false,
+      parameters: {
+        platform: {
+          type: 'string',
+          enum: ['liepin', 'boss', 'zhilian', '51job'],
+          required: true,
+          description: '目标招聘平台标识。'
+        },
+        mode: {
+          type: 'string',
+          enum: ['attachments', 'conversations'],
+          description: '查询模式：attachments（默认，附件元数据）或 conversations（会话列表）。'
+        },
+        candidateRef: {
+          type: 'string',
+          description: '可选：候选人 candidateRef。'
+        },
+        uid: {
+          type: 'string',
+          description: '可选：候选人平台原始 UID（BOSS 查附件必填）。'
+        },
+        jobId: {
+          type: 'string',
+          description: '可选：按职位 ID 过滤会话或附件。'
+        },
+        attachmentMessageId: {
+          type: 'string',
+          description: '可选：猎聘附件消息 ID。'
+        },
+        src: {
+          type: 'integer',
+          description: '可选：BOSS friendSource。'
+        },
+        limit: {
+          type: 'integer',
+          description: '可选：会话列表数量上限。'
+        },
+        offset: {
+          type: 'integer',
+          description: '可选：会话列表偏移量。'
+        },
+        maxPages: {
+          type: 'integer',
+          description: '可选：BOSS 附件历史最大翻页数。'
+        },
+        input: {
+          type: 'json',
+          description: '可选：附加平台 JSON 参数（如智联 attachments/conversations 输入）。'
+        },
+        downloadInput: {
+          type: 'json',
+          description: '可选：猎聘本人原件下载载荷。'
+        },
+        executeDownload: {
+          type: 'boolean',
+          description: '可选：是否确认下载已收到原件（默认 false）。'
+        }
+      },
+      output: {
+        schema: CLI_RESULT_OUTPUT_SCHEMA,
+        render: renderJsonText
+      },
+      execute: async (args, exec) => {
+        const parsed = channelAttachmentsInputSchema.safeParse(args)
+        if (!parsed.success) {
+          throw new ToolArgsErrorCtor(parsed.error.issues.map((i) => `${i.path.join('.')}: ${i.message}`))
+        }
+        return invokeCliTool(
+          'recruit_channel_attachments',
+          parsed.data as Record<string, unknown>,
+          exec
+        )
+      },
+      presentCall: (args) => ({
+        card: 'generic',
+        title: `${platformNameZh(args.platform)}${args.mode === 'conversations' ? '会话列表查询' : '本人附件原件查询'}`,
+        kind: 'other',
+        rawInput: args
+      })
+    },
+    {
+      name: 'recruit_channel_cursors',
+      description:
+        '跨平台本地零网络查询或重置断点续翻游标进度（支持 liepin / boss / zhilian / 51job，不发网络请求、不占用渠道互斥锁）。',
+      environment: 'independent',
+      timeoutMs: 15_000,
+      isConcurrencySafe: () => true,
+      parameters: {
+        platform: {
+          type: 'string',
+          enum: ['liepin', 'boss', 'zhilian', '51job'],
+          required: true,
+          description: '目标招聘平台标识。'
+        },
+        jobId: {
+          type: 'string',
+          description: '可选：按职位 ID / jobNumber 筛选或重置游标。'
+        },
+        channel: {
+          type: 'string',
+          enum: ['recommend', 'search'],
+          description: '可选：按寻聘通道（recommend 或 search）筛选或重置游标。'
+        },
+        reset: {
+          type: 'boolean',
+          description: '可选：传 true 重置匹配游标（零网络）。'
+        }
+      },
+      output: {
+        schema: CLI_RESULT_OUTPUT_SCHEMA,
+        render: (args, value) => {
+          const label = platformNameZh(args.platform)
+          const obj = value && typeof value === 'object' && !Array.isArray(value) ? value : null
+          const dataObj =
+            obj?.data && typeof obj.data === 'object' && !Array.isArray(obj.data)
+              ? (obj.data as Record<string, unknown>)
+              : null
+          const cursors = Array.isArray(dataObj?.cursors)
+            ? (dataObj.cursors as Array<Record<string, unknown>>)
+            : null
+          const lines: string[] = []
+          if (args.reset === true) {
+            lines.push(`【${label}本地游标重置完成（零网络）】`)
+          } else if (cursors) {
+            if (cursors.length === 0) {
+              lines.push(`【${label}本地游标进度】当前无已保存的翻页游标记录。`)
+            } else {
+              lines.push(`【${label}本地游标进度（共 ${cursors.length} 条）】`)
+              for (const row of cursors) {
+                const jobId = String(row.jobId ?? row.jobNumber ?? '-')
+                const cmd = String(row.command ?? row.channel ?? row.source ?? '-')
+                const pages = Number(row.pagesScannedTotal ?? row.pagesScanned ?? row.distinctPages ?? 0)
+                const seen = Number(row.totalItemsSeen ?? row.itemsSeen ?? row.totalCount ?? 0)
+                const status = row.exhausted === true ? '已末页(exhausted)' : '可续翻'
+                lines.push(`- jobId=${jobId} ${cmd}：已翻 ${pages} 页 / 见 ${seen} 人 · ${status}`)
+              }
+            }
+          }
+          const prefix = lines.length > 0 ? `${lines.join('\n')}\n\n` : ''
+          return [{ type: 'text', text: `${prefix}${JSON.stringify(value, null, 2)}` }]
+        }
+      },
+      execute: async (args, exec) => {
+        const parsed = channelCursorsInputSchema.safeParse(args)
+        if (!parsed.success) {
+          throw new ToolArgsErrorCtor(parsed.error.issues.map((i) => `${i.path.join('.')}: ${i.message}`))
+        }
+        return invokeCliTool(
+          'recruit_channel_cursors',
+          parsed.data as Record<string, unknown>,
+          exec
+        )
+      },
+      presentCall: (args) => ({
+        card: 'generic',
+        title: `${platformNameZh(args.platform)}本地游标${args.reset ? '重置' : '进度查询'}`,
+        kind: 'other',
+        rawInput: args
+      })
+    },
+    {
+      name: 'recruit_channel_inbox',
+      description:
+        '跨平台只读拉取未读沟通/收件箱候选人名单（支持 liepin / boss / zhilian / 51job；智联支持 tab/tag/tags/customLabel/jobId/contact/contacts/messageTime/chatStatus/before 筛选；自动执行渠道互斥锁与单向 Cookie 同步，触发审阅台实时状态并精简返回关键字段避免上下文膨胀）。严禁绕开本工具与 recruit_channel_resume 写脚本抓小批量未读简历。',
+      environment: 'independent',
+      timeoutMs: 180_000,
+      isConcurrencySafe: () => false,
+      parameters: {
+        platform: {
+          type: 'string',
+          enum: ['liepin', 'boss', 'zhilian', '51job'],
+          required: true,
+          description: '目标招聘平台标识。'
+        },
+        tab: {
+          type: 'string',
+          description: '可选：聊天顶部状态筛选（如 全部/新招呼/我发起对方未回复/沟通中/已约面/不合适/收藏/已获取电话/已获取微信 或 DEFAULT_*）。'
+        },
+        tag: {
+          type: 'string',
+          description: '可选：单个或逗号分隔的聊天标签筛选（如 已获取电话/待回复/对方考虑中/LABEL_<id>）。'
+        },
+        tags: {
+          type: 'array',
+          items: { type: 'string' },
+          description: '可选：多个聊天标签数组。'
+        },
+        customLabel: {
+          type: 'string',
+          description: '可选：按当前账号自定义标签名动态解析筛选（im/filter/list）。'
+        },
+        jobId: {
+          type: 'string',
+          description: '可选：按职位 jobNumber / jobId 筛选。'
+        },
+        contact: {
+          type: 'string',
+          description: '可选：联系方式筛选（如 已获取电话/未获取电话/已获取微信/未获取微信）。'
+        },
+        contacts: {
+          type: 'array',
+          items: { type: 'string' },
+          description: '可选：多个联系方式筛选项数组。'
+        },
+        messageTime: {
+          type: 'string',
+          description: '可选：消息时间范围（今天/最近3天/最近7天/最近30天/超过30天）。'
+        },
+        chatStatus: {
+          type: 'array',
+          items: { type: 'string' },
+          description: '可选：聊天状态多选数组（如 同事未沟通/同事已沟通/对方已读未回复/对方未读）。'
+        },
+        before: {
+          type: 'string',
+          description: '可选：此前 inbox 快照路径，用于对比新增/已读离开的变化。'
+        },
+        input: {
+          type: 'json',
+          description: '可选：兼容传给平台 CLI `inbox --input` 的筛选载荷对象。'
+        },
+        resume: {
+          type: 'boolean',
+          description: '可选：传 true 沿本地游标续翻下一页未读沟通名单。'
+        }
+      },
+      output: {
+        schema: CLI_RESULT_OUTPUT_SCHEMA,
+        render: renderChannelInboxCompact
+      },
+      execute: async (args, exec) => {
+        const parsed = channelInboxInputSchema.safeParse(args)
+        if (!parsed.success) {
+          throw new ToolArgsErrorCtor(parsed.error.issues.map((i) => `${i.path.join('.')}: ${i.message}`))
+        }
+        return invokeCliTool(
+          'recruit_channel_inbox',
+          parsed.data as Record<string, unknown>,
+          exec
+        )
+      },
+      presentCall: (args) => ({
+        card: 'generic',
+        title: `${platformNameZh(args.platform)}未读沟通名单查询 (inbox)`,
+        kind: 'other',
+        rawInput: args
+      })
+    },
+    {
+      name: 'recruit_workbench_import_resumes',
+      description:
+        '本地零网络将平台 CLI（`recruit-<platform>.mjs resume --out <dir>`）写出的原始简历 JSON 文件或目录无损导入留痕人才库与审阅台批次（自动跳过 index.json / history / conversations / in 等非简历文件并触发 SSE 实时刷新）。',
+      environment: 'independent',
+      timeoutMs: 60_000,
+      isConcurrencySafe: () => true,
+      parameters: {
+        platform: {
+          type: 'string',
+          enum: ['liepin', 'boss', 'zhilian', '51job'],
+          required: true,
+          description: '简历来源招聘平台标识。'
+        },
+        paths: {
+          type: 'array',
+          required: true,
+          items: { type: 'string' },
+          description: '一个或多个原始简历 JSON 文件路径或包含简历 JSON 的目录路径。'
+        },
+        jobTitle: {
+          type: 'string',
+          description: '可选：为本次导入批次指定统一岗位名称（未传时优先从 payload 或同级 index.json 自动补齐）。'
+        },
+        roundId: {
+          type: 'string',
+          description: '可选：关联已有审阅轮次 roundId。'
+        }
+      },
+      output: {
+        schema: IMPORT_RESUMES_OUTPUT_SCHEMA,
+        render: (_args, value) => {
+          const obj = (value ?? {}) as Record<string, unknown>
+          const label = platformNameZh(obj.platform)
+          const imported = Number(obj.importedCount ?? 0)
+          const skipped = Number(obj.skippedCount ?? 0)
+          const batchId = obj.batchId ? String(obj.batchId) : '无'
+          return [
+            {
+              type: 'text',
+              text: `已将 ${imported} 份${label}原始简历无损导入审阅台（跳过非简历/无效文件 ${skipped} 个，批次 ${batchId}）。\n\n${JSON.stringify(value, null, 2)}`
+            }
+          ]
+        }
+      },
+      execute: async (args, exec) => {
+        exec.signal.throwIfAborted()
+        const parsed = workbenchImportResumesInputSchema.safeParse(args)
+        if (!parsed.success) {
+          throw new ToolArgsErrorCtor(parsed.error.issues.map((i) => `${i.path.join('.')}: ${i.message}`))
+        }
+        const imported = (await host.toolRegistry.invokeTool(
+          'recruit_workbench_import_resumes',
+          parsed.data as Record<string, unknown>
+        )) as WorkbenchImportResumesToolResult
+        return formatLosslessImportResumesResult(imported)
+      },
+      presentCall: (args) => ({
+        card: 'generic',
+        title: `导入${platformNameZh(args.platform)}原始简历至审阅台`,
+        kind: 'other',
+        rawInput: args
+      })
+    },
+    {
+      name: 'recruit_channel_conversations',
+      description:
+        '跨平台只读拉取沟通会话列表及智联配套聊天筛选能力（支持 liepin / boss / zhilian / 51job；支持 action: "list" | "schema" | "filters" | "count" | "search" | "quick-greetings"，其中 schema 为离线零网络查询；支持 tab/tag/tags/customLabel/unread/jobId/keyword/dimension/messageType/contact/contacts/messageTime/chatStatus/days/page/pageSize 与兼容 input 载荷）。',
+      environment: 'independent',
+      timeoutMs: 180_000,
+      isConcurrencySafe: () => false,
+      parameters: {
+        platform: {
+          type: 'string',
+          enum: ['liepin', 'boss', 'zhilian', '51job'],
+          required: true,
+          description: '目标招聘平台标识。'
+        },
+        action: {
+          type: 'string',
+          enum: ['list', 'schema', 'filters', 'count', 'search', 'quick-greetings'],
+          description: '可选：操作子命令，默认 list；schema 离线零网络返回聊天筛选字典；filters 查询当前账号自定义标签；count 统计服务端会话数；search 跨维度聊天搜索；quick-greetings 读取快速处理新招呼队列。'
+        },
+        tab: {
+          type: 'string',
+          description: '可选：顶部状态筛选（全部/新招呼/我发起对方未回复/沟通中/已约面/不合适/收藏/已获取电话/已获取微信 或 DEFAULT_*）。'
+        },
+        tag: {
+          type: 'string',
+          description: '可选：单个或逗号分隔的聊天标签（如 已获取电话/已获取微信/对方考虑中/待回复/未接通/待拨打/已转发/待约面/LABEL_<id>）。'
+        },
+        tags: {
+          type: 'array',
+          items: { type: 'string' },
+          description: '可选：多个聊天标签数组。'
+        },
+        customLabel: {
+          type: 'string',
+          description: '可选：账号自定义标签名（自动经 im/filter/list 动态解析为 LABEL_<id>）。'
+        },
+        unread: {
+          type: 'boolean',
+          description: '可选：传 true 仅返回未读会话。'
+        },
+        jobId: {
+          type: 'string',
+          description: '可选：按职位 jobNumber / jobId 筛选。'
+        },
+        keyword: {
+          type: 'string',
+          description: '可选：聊天搜索关键词（list 或 action="search" 使用）。'
+        },
+        dimension: {
+          type: 'string',
+          enum: ['ALL', 'MESSAGE', 'USER_NAME', 'JOB', 'RESUME_COMPANY'],
+          description: '可选：action="search" 的搜索维度（ALL 综合 / MESSAGE 聊天记录 / USER_NAME 姓名 / JOB 职位 / RESUME_COMPANY 公司）。'
+        },
+        messageType: {
+          type: 'string',
+          description: '可选：消息类型（我发起/人才发起/同事聊天/我发布的职位/有投递会话/仅聊天会话/求职者主动来电）。'
+        },
+        contact: {
+          type: 'string',
+          description: '可选：联系方式筛选（已获取电话/未获取电话/已获取微信/未获取微信）。'
+        },
+        contacts: {
+          type: 'array',
+          items: { type: 'string' },
+          description: '可选：多个联系方式筛选项数组。'
+        },
+        messageTime: {
+          type: 'string',
+          description: '可选：消息时间范围（今天/最近3天/最近7天/最近30天/超过30天）。'
+        },
+        chatStatus: {
+          type: 'array',
+          items: { type: 'string' },
+          description: '可选：聊天状态多选数组（同事未沟通/同事已沟通/对方已读未回复/对方未读）。'
+        },
+        days: {
+          type: 'integer',
+          description: '可选：action="quick-greetings" 的回溯天数（1~90，默认 14）。'
+        },
+        page: {
+          type: 'integer',
+          description: '可选：页码（1~1000）。'
+        },
+        pageSize: {
+          type: 'integer',
+          description: '可选：每页条数（1~50）。'
+        },
+        input: {
+          type: 'json',
+          description: '可选：兼容会话列表筛选参数载荷（jobNumber/pageNo/pageSize/withUnread/tab/tag/keyword/filters 等）。'
+        },
+        resume: {
+          type: 'boolean',
+          description: '可选：传 true 沿本地游标续翻下一页会话列表。'
+        }
+      },
+      output: {
+        schema: CLI_RESULT_OUTPUT_SCHEMA,
+        render: renderChannelConversationsCompact
+      },
+      execute: async (args, exec) => {
+        const parsed = channelConversationsInputSchema.safeParse(args)
+        if (!parsed.success) {
+          throw new ToolArgsErrorCtor(parsed.error.issues.map((i) => `${i.path.join('.')}: ${i.message}`))
+        }
+        return invokeCliTool(
+          'recruit_channel_conversations',
+          parsed.data as Record<string, unknown>,
+          exec
+        )
+      },
+      presentCall: (args) => {
+        const plat = platformNameZh(args.platform)
+        const act = typeof args.action === 'string' ? args.action : 'list'
+        const title =
+          act === 'schema'
+            ? `${plat}聊天筛选 Schema 查询`
+            : act === 'filters'
+              ? `${plat}聊天自定义标签查询 (filters)`
+              : act === 'count'
+                ? `${plat}沟通会话数量统计 (count)`
+                : act === 'search'
+                  ? `${plat}聊天跨维度搜索 (search)`
+                  : act === 'quick-greetings'
+                    ? `${plat}快速处理新招呼队列 (quick-greetings)`
+                    : `${plat}沟通会话列表查询 (conversations)`
+        return {
+          card: 'generic',
+          title,
+          kind: 'other',
+          rawInput: args
+        }
+      }
+    },
+    {
+      name: 'recruit_channel_history',
+      description:
+        '跨平台只读拉取候选人沟通聊天记录窗口（支持 liepin / boss / zhilian / 51job，精简返回消息时间、发送方、正文、卡片与附件线索，受互斥锁保护）。',
+      environment: 'independent',
+      timeoutMs: 120_000,
+      isConcurrencySafe: () => false,
+      parameters: {
+        platform: {
+          type: 'string',
+          enum: ['liepin', 'boss', 'zhilian', '51job'],
+          required: true,
+          description: '目标招聘平台标识。'
+        },
+        input: {
+          type: 'json',
+          description: '可选：传给平台 CLI `history --input` 的完整参数（如 userId/sessionId/endTime 等）。'
+        },
+        candidateRef: {
+          type: 'string',
+          description: '可选：候选人 candidateRef。'
+        },
+        uid: {
+          type: 'string',
+          description: '可选：候选人 uid / userId。'
+        },
+        sessionId: {
+          type: 'string',
+          description: '可选：沟通会话 sessionId / conversationId。'
+        }
+      },
+      output: {
+        schema: CLI_RESULT_OUTPUT_SCHEMA,
+        render: renderChannelHistoryCompact
+      },
+      execute: async (args, exec) => {
+        const parsed = channelHistoryInputSchema.safeParse(args)
+        if (!parsed.success) {
+          throw new ToolArgsErrorCtor(parsed.error.issues.map((i) => `${i.path.join('.')}: ${i.message}`))
+        }
+        return invokeCliTool(
+          'recruit_channel_history',
+          parsed.data as Record<string, unknown>,
+          exec
+        )
+      },
+      presentCall: (args) => ({
+        card: 'generic',
+        title: `${platformNameZh(args.platform)}沟通聊天记录查询 (history)`,
+        kind: 'other',
+        rawInput: args
+      })
+    },
+    {
+      name: 'recruit_channel_download',
+      description:
+        '跨平台下载候选人本人附件简历原件（PDF/Word），自动核验真实 SHA-256 与 MIME 类型并无损归档至「招聘审阅台」留痕人才库与当前批次（自动解锁 PDF 原件优先预览与策略 2 知遇推送门禁）。',
+      environment: 'independent',
+      timeoutMs: 180_000,
+      isConcurrencySafe: () => false,
+      parameters: {
+        platform: {
+          type: 'string',
+          enum: ['liepin', 'boss', 'zhilian', '51job'],
+          required: true,
+          description: '目标招聘平台标识。'
+        },
+        input: {
+          type: 'json',
+          description: '可选：传给平台 CLI `download --input` 的下载载荷。'
+        },
+        uid: {
+          type: 'string',
+          description: '可选：候选人 uid（用于精准绑定审阅台与留痕人才库）。'
+        },
+        candidateRef: {
+          type: 'string',
+          description: '可选：候选人 candidateRef / resumeNumber。'
+        },
+        name: {
+          type: 'string',
+          description: '可选：候选人姓名（新建留痕档案时补齐显示）。'
+        },
+        jobKey: {
+          type: 'string',
+          description: '可选：关联岗位 jobKey / jobNumber。'
+        },
+        jobTitle: {
+          type: 'string',
+          description: '可选：关联岗位名称。'
+        },
+        out: {
+          type: 'string',
+          description: '可选：附件原件本地保存路径（--out）。'
+        },
+        execute: {
+          type: 'boolean',
+          description: '是否真实执行下载（默认 true；传 false 时仅预览）。'
+        }
+      },
+      output: {
+        schema: CLI_RESULT_OUTPUT_SCHEMA,
+        render: renderJsonText
+      },
+      execute: async (args, exec) => {
+        const parsed = channelDownloadInputSchema.safeParse(args)
+        if (!parsed.success) {
+          throw new ToolArgsErrorCtor(parsed.error.issues.map((i) => `${i.path.join('.')}: ${i.message}`))
+        }
+        return invokeCliTool(
+          'recruit_channel_download',
+          parsed.data as Record<string, unknown>,
+          exec
+        )
+      },
+      presentCall: (args) => ({
+        card: 'generic',
+        title: `${platformNameZh(args.platform)}附件简历原件下载 (download)`,
+        kind: 'other',
+        rawInput: args
+      })
+    },
+    {
+      name: 'recruit_channel_request_attachment',
+      description:
+        '跨平台受控写工具：向候选人索要本人附件简历原件（默认 execute=false 离线预览；传 execute: true 真实执行，带幂等 requestId、互斥锁与退出码 4 保护）。',
+      environment: 'independent',
+      timeoutMs: 180_000,
+      isConcurrencySafe: () => false,
+      parameters: {
+        platform: {
+          type: 'string',
+          enum: ['liepin', 'boss', 'zhilian', '51job'],
+          required: true,
+          description: '目标招聘平台标识。'
+        },
+        input: {
+          type: 'json',
+          description: '可选：传给 CLI `request-attachment --input` 的候选人/会话载荷。'
+        },
+        execute: {
+          type: 'boolean',
+          description: '是否真实执行（默认 false 离线预览；仅在用户明确授权时传 true）。'
+        },
+        requestId: {
+          type: 'string',
+          description: '可选：幂等请求 ID（防止重试重复发送）。'
+        }
+      },
+      output: {
+        schema: CLI_RESULT_OUTPUT_SCHEMA,
+        render: renderJsonText
+      },
+      execute: async (args, exec) => {
+        const parsed = channelControlledChatWriteInputSchema.safeParse(args)
+        if (!parsed.success) {
+          throw new ToolArgsErrorCtor(parsed.error.issues.map((i) => `${i.path.join('.')}: ${i.message}`))
+        }
+        return invokeCliTool(
+          'recruit_channel_request_attachment',
+          parsed.data as Record<string, unknown>,
+          exec
+        )
+      },
+      presentCall: (args) => ({
+        card: 'generic',
+        title: `${platformNameZh(args.platform)}索要附件原件${args.execute === true ? '（执行）' : '（预览）'}`,
+        kind: 'other',
+        rawInput: args
+      })
+    },
+    {
+      name: 'recruit_channel_send',
+      description:
+        '跨平台受控写工具：向候选人发送沟通消息（默认 execute=false 离线预览；传 execute: true 真实发送，带幂等 requestId、互斥锁与退出码 4 保护）。',
+      environment: 'independent',
+      timeoutMs: 180_000,
+      isConcurrencySafe: () => false,
+      parameters: {
+        platform: {
+          type: 'string',
+          enum: ['liepin', 'boss', 'zhilian', '51job'],
+          required: true,
+          description: '目标招聘平台标识。'
+        },
+        input: {
+          type: 'json',
+          description: '可选：传给 CLI `send --input` 的消息与目标候选人载荷。'
+        },
+        execute: {
+          type: 'boolean',
+          description: '是否真实发送（默认 false 离线预览；仅在用户明确授权时传 true）。'
+        },
+        requestId: {
+          type: 'string',
+          description: '可选：幂等请求 ID。'
+        }
+      },
+      output: {
+        schema: CLI_RESULT_OUTPUT_SCHEMA,
+        render: renderJsonText
+      },
+      execute: async (args, exec) => {
+        const parsed = channelControlledChatWriteInputSchema.safeParse(args)
+        if (!parsed.success) {
+          throw new ToolArgsErrorCtor(parsed.error.issues.map((i) => `${i.path.join('.')}: ${i.message}`))
+        }
+        return invokeCliTool(
+          'recruit_channel_send',
+          parsed.data as Record<string, unknown>,
+          exec
+        )
+      },
+      presentCall: (args) => ({
+        card: 'generic',
+        title: `${platformNameZh(args.platform)}沟通发消息${args.execute === true ? '（执行）' : '（预览）'}`,
+        kind: 'other',
+        rawInput: args
+      })
+    },
+    {
+      name: 'recruit_channel_greet',
+      description:
+        '跨平台受控写工具：向候选人发起打招呼（默认 execute=false 离线预览；execute=true 强制执行 Guardrail C 先读完整在线简历门禁，未归档完整在线简历一律硬拦截）。',
+      environment: 'independent',
+      timeoutMs: 180_000,
+      isConcurrencySafe: () => false,
+      parameters: {
+        platform: {
+          type: 'string',
+          enum: ['liepin', 'boss', 'zhilian', '51job'],
+          required: true,
+          description: '目标招聘平台标识。'
+        },
+        input: {
+          type: 'json',
+          description: '可选：传给 CLI `greet --input` 的候选人/话术载荷（需含 candidateRef / uid）。'
+        },
+        execute: {
+          type: 'boolean',
+          description: '是否真实执行打招呼（默认 false 离线预览；传 true 前必须先读完整在线简历）。'
+        },
+        requestId: {
+          type: 'string',
+          description: '可选：幂等请求 ID。'
+        }
+      },
+      output: {
+        schema: CLI_RESULT_OUTPUT_SCHEMA,
+        render: renderJsonText
+      },
+      execute: async (args, exec) => {
+        const parsed = channelControlledChatWriteInputSchema.safeParse(args)
+        if (!parsed.success) {
+          throw new ToolArgsErrorCtor(parsed.error.issues.map((i) => `${i.path.join('.')}: ${i.message}`))
+        }
+        return invokeCliTool(
+          'recruit_channel_greet',
+          parsed.data as Record<string, unknown>,
+          exec
+        )
+      },
+      presentCall: (args) => ({
+        card: 'generic',
+        title: `${platformNameZh(args.platform)}打招呼${args.execute === true ? '（执行）' : '（预览）'}`,
+        kind: 'other',
+        rawInput: args
+      })
+    },
+    {
+      name: 'recruit_channel_mark_read',
+      description:
+        '跨平台受控写工具：将未读沟通会话标记为已读（默认 execute=false 离线预览；传 execute: true 真实执行，带幂等 requestId 与互斥锁）。',
+      environment: 'independent',
+      timeoutMs: 180_000,
+      isConcurrencySafe: () => false,
+      parameters: {
+        platform: {
+          type: 'string',
+          enum: ['liepin', 'boss', 'zhilian', '51job'],
+          required: true,
+          description: '目标招聘平台标识。'
+        },
+        input: {
+          type: 'json',
+          description: '可选：传给 CLI `mark-read --input` 的会话载荷。'
+        },
+        execute: {
+          type: 'boolean',
+          description: '是否真实执行（默认 false 离线预览）。'
+        },
+        requestId: {
+          type: 'string',
+          description: '可选：幂等请求 ID。'
+        }
+      },
+      output: {
+        schema: CLI_RESULT_OUTPUT_SCHEMA,
+        render: renderJsonText
+      },
+      execute: async (args, exec) => {
+        const parsed = channelControlledChatWriteInputSchema.safeParse(args)
+        if (!parsed.success) {
+          throw new ToolArgsErrorCtor(parsed.error.issues.map((i) => `${i.path.join('.')}: ${i.message}`))
+        }
+        return invokeCliTool(
+          'recruit_channel_mark_read',
+          parsed.data as Record<string, unknown>,
+          exec
+        )
+      },
+      presentCall: (args) => ({
+        card: 'generic',
+        title: `${platformNameZh(args.platform)}标记已读${args.execute === true ? '（执行）' : '（预览）'}`,
+        kind: 'other',
+        rawInput: args
+      })
+    }
+  ]
+}
+
+/**
+ * Compiles all 10 recruiting tool definitions through DSH `defineTool`.
+ */
+export function createRecruitingDshTools(
+  host: RecruitingHostPlugin,
+  dshTools: DshToolsModuleLike
+): DshToolDefinition[] {
+  const specs = buildRecruitingDshToolSpecs(host, dshTools.ToolArgsError)
+  return specs.map((spec) => {
+    assertExplicitAdditionalProperties(spec.output.schema, `${spec.name}.output.schema`)
+    return dshTools.defineTool(spec)
+  })
+}
+
+function resolveDefaultNodeBinaryPath(configNodePath?: string): string | undefined {
+  if (configNodePath) return configNodePath
+  if (process.env.DSH_RECRUITING_NODE_BIN) return process.env.DSH_RECRUITING_NODE_BIN
+  const major = Number(process.versions.node.split('.')[0])
+  if (Number.isFinite(major) && major >= 24 && !('electron' in process.versions)) {
+    return process.execPath
+  }
+  return undefined
+}
+
+/** Standard Cordis named plugin export: plugin name. */
+export const name = 'recruiting'
+
+/** Standard Cordis named plugin export: required core services (`webServer` and `systemPrompt` injected optionally). */
+export const inject = ['tools'] as const
+
+/**
+ * Standard Cordis Host plugin entrypoint (`apply(ctx, config)`).
+ *
+ * Mounts:
+ * 1. All 8 read-only/local-save recruiting tools via real DSH `defineTool` DSL
+ * 2. Monotonic `ctx.tools.guard` + `tools/pre-execute` / `tools/result` hooks (channel mutex + 100% forbidden write block)
+ * 3. `/api/recruiting` HTTP prefix route on `ctx.webServer` (owner Peer enforced)
+ * 4. Concise recruiting policy & Strategy 2 prompt section via `ctx.systemPrompt.section`
+ */
+export async function apply(
+  ctx: DshCordisContext,
+  config: RecruitingDshPluginConfig = {}
+): Promise<void> {
+  // Cordis 4.x strict proxy forbids accessing un-injected optional services directly on root `ctx`.
+  // Bind `llm`, `settings`, and `agents` exclusively inside `ctx.inject([...], ...)` callbacks below.
+  let activeLlm: DshLlmServiceLike | null = null
+  let activeSettings: DshSettingsServiceLike | null = null
+  let activeAgents: DshAgentsServiceLike | null = null
+
+  const host = createRecruitingHostPlugin({
+    ...config,
+    hrWorkspace: config.hrWorkspace ?? process.env.DSH_RECRUITING_HR_WORKSPACE,
+    recruitingSkillsPath:
+      config.recruitingSkillsPath ?? process.env.DSH_RECRUITING_SKILLS_PATH,
+    liepinSessionPath: config.liepinSessionPath ?? process.env.DSH_RECRUITING_LIEPIN_SESSION,
+    zhiyuOrigin: config.zhiyuOrigin ?? process.env.DSH_RECRUITING_ZHIYU_ORIGIN,
+    nodeBinaryPath: resolveDefaultNodeBinaryPath(config.nodeBinaryPath),
+    getLlm: config.getLlm ?? (() => activeLlm),
+    getSettings: config.getSettings ?? (() => activeSettings),
+    getAgents: config.getAgents ?? (() => activeAgents)
+  })
+
+  // Optional native DSH services (`llm`, `settings`, `agents`) for AI job-prompt drafting/polishing
+  ctx.inject(['llm'], (llmCtx) => {
+    const llm = llmCtx.llm
+    if (!llm) return
+    llmCtx.effect(() => {
+      activeLlm = llm
+      return () => {
+        if (activeLlm === llm) activeLlm = null
+      }
+    }, 'recruiting: bind ctx.llm')
+  })
+
+  ctx.inject(['settings'], (settingsCtx) => {
+    const settings = settingsCtx.settings
+    if (!settings) return
+    settingsCtx.effect(() => {
+      activeSettings = settings
+      return () => {
+        if (activeSettings === settings) activeSettings = null
+      }
+    }, 'recruiting: bind ctx.settings')
+  })
+
+  ctx.inject(['agents'], (agentsCtx) => {
+    const agents = agentsCtx.agents
+    if (!agents) return
+    agentsCtx.effect(() => {
+      activeAgents = agents
+      return () => {
+        if (activeAgents === agents) activeAgents = null
+      }
+    }, 'recruiting: bind ctx.agents')
+  })
+
+  if (!config.skipStartupHydration) {
+    await host.coordinator.hydrateExistingSessionsFromDisk().catch(() => [])
+    await host.talentPoolStore.hydrateFromLiepinLedgerAndRounds().catch(() => undefined)
+  }
+
+  const resolvedTools = config.dshToolsModule
+    ? { module: config.dshToolsModule, source: 'dsh-tools' as const }
+    : await resolveDshToolsModule()
+
+  const dshTools = createRecruitingDshTools(host, resolvedTools.module)
+
+  // 1. Register all 10 recruiting tools into DSH Tool Registry (auto-disposed with ctx lifecycle)
+  for (const tool of dshTools) {
+    ctx.effect(() => ctx.tools.register(tool), `recruiting.tool.${tool.name}`)
+  }
+
+  // 2. Register monotonic hard guard (`ctx.tools.guard`) — cannot be overridden by downstream plugins
+  ctx.effect(
+    () =>
+      ctx.tools.guard((exec) => {
+        const blocked = evaluateSyncHardGuard(exec.name, exec.arguments)
+        if (!blocked) return undefined
+        return {
+          reason: blocked.reason,
+          info: {
+            name: 'RecruitingPolicyError',
+            code: blocked.code,
+            reason: blocked.reason
+          }
+        }
+      }),
+    'recruiting.tools.guard'
+  )
+
+  // 3. Multi-platform session lifecycle (`turn/start` -> 0ms lock all idle logged-in platforms, `turn/end` -> 0ms unconditional unlock)
+  //    + per-channel tool mutex + all-platform greet full-resume hard gate + risk circuit-breaker
+  const turnLockFallbackMs = Math.max(50, config.turnLockFallbackMs ?? 60_000)
+  const activeChannelCalls = new Map<string, PlatformId>()
+  const activeShellIngestors = new Map<
+    string,
+    {
+      inspection: ShellSourcingInspection
+      activity: SourcingActivityHandle
+      timer: ReturnType<typeof setInterval>
+      finish: () => Promise<void>
+    }
+  >()
+  const activeSessionTurns = new Set<string>()
+  let activeTurnSessionId: string | null = null
+  let turnFallbackTimer: ReturnType<typeof setTimeout> | null = null
+
+  const enabledPlatforms = (): PlatformId[] =>
+    DEFAULT_CHANNEL_REGISTRY.filter((d) => d.availability === 'enabled').map((d) => d.platform)
+
+  const hasActiveCallForPlatform = (platform: PlatformId): boolean => {
+    for (const p of activeChannelCalls.values()) {
+      if (p === platform) return true
+    }
+    return false
+  }
+
+  const clearTurnFallbackTimer = () => {
+    if (turnFallbackTimer !== null) {
+      clearTimeout(turnFallbackTimer)
+      turnFallbackTimer = null
+    }
+  }
+
+  const releaseAllSessionTurnLocks = () => {
+    clearTurnFallbackTimer()
+    activeChannelCalls.clear()
+    activeTurnSessionId = null
+    for (const platform of enabledPlatforms()) {
+      host.coordinator.releaseSessionTurnLock(platform)
+    }
+  }
+
+  const releaseAutoTurnLockIfIdle = () => {
+    clearTurnFallbackTimer()
+    if (activeChannelCalls.size > 0 || activeSessionTurns.size > 0) return
+    activeTurnSessionId = null
+    for (const platform of enabledPlatforms()) {
+      host.coordinator.releaseSessionTurnLock(platform)
+    }
+  }
+
+  const scheduleTurnFallbackRelease = () => {
+    clearTurnFallbackTimer()
+    turnFallbackTimer = setTimeout(() => {
+      turnFallbackTimer = null
+      releaseAutoTurnLockIfIdle()
+    }, turnLockFallbackMs)
+    turnFallbackTimer.unref?.()
+  }
+
+  const extractSessionIdFromExec = (exec: DshToolExecution): string | null => {
+    const raw = exec as unknown as Record<string, unknown>
+    if (typeof raw.sessionId === 'string' && raw.sessionId.trim()) return raw.sessionId.trim()
+    const sess = raw.session as Record<string, unknown> | undefined
+    if (typeof sess?.id === 'string' && sess.id.trim()) return sess.id.trim()
+    return null
+  }
+
+  const extractSessionEventPayload = (
+    listenerArgs: unknown[]
+  ): { eventType: string | null; sessionId: string | null; turnId: string | null } => {
+    const first = listenerArgs[0]
+    const second = listenerArgs[1]
+    const firstObj =
+      first && typeof first === 'object' && !Array.isArray(first)
+        ? (first as Record<string, unknown>)
+        : undefined
+    const secondObj =
+      second && typeof second === 'object' && !Array.isArray(second)
+        ? (second as Record<string, unknown>)
+        : undefined
+    const event = (secondObj ?? firstObj) as
+      | {
+          type?: unknown
+          sessionId?: unknown
+          turnId?: unknown
+          session?: { id?: unknown }
+          turn?: { id?: unknown }
+        }
+      | undefined
+    const sessionObj = secondObj ? firstObj : undefined
+    const sessionId =
+      typeof first === 'string' && first.trim()
+        ? first.trim()
+        : typeof sessionObj?.id === 'string' && sessionObj.id.trim()
+          ? sessionObj.id.trim()
+          : typeof sessionObj?.sessionId === 'string' && sessionObj.sessionId.trim()
+            ? sessionObj.sessionId.trim()
+            : typeof event?.sessionId === 'string' && event.sessionId.trim()
+              ? event.sessionId.trim()
+              : typeof event?.session?.id === 'string' && event.session.id.trim()
+                ? event.session.id.trim()
+                : null
+    const turnId =
+      typeof event?.turnId === 'string' && event.turnId.trim()
+        ? event.turnId.trim()
+        : typeof event?.turn?.id === 'string' && event.turn.id.trim()
+          ? event.turn.id.trim()
+          : null
+    const eventType = typeof event?.type === 'string' ? event.type : null
+    return { eventType, sessionId, turnId }
+  }
+
+  // Clear fallback timer whenever no enabled platform remains in auto_turn
+  ctx.effect(
+    () =>
+      host.coordinator.subscribe(() => {
+        const anyAutoTurn = enabledPlatforms().some((p) => {
+          const st = host.coordinator.getStatus(p)
+          return st.state === 'ai_running' && st.lockMode === 'auto_turn'
+        })
+        if (!anyAutoTurn) {
+          clearTurnFallbackTimer()
+          const anyAi = enabledPlatforms().some(
+            (p) => host.coordinator.getStatus(p).state === 'ai_running'
+          )
+          if (!anyAi) {
+            activeTurnSessionId = null
+          }
+        }
+      }),
+    'recruiting.coordinator.turn-lock-watcher'
+  )
+
+  ctx.effect(
+    () =>
+      ctx.on(
+        'tools/pre-execute',
+        async (...listenerArgs: unknown[]): Promise<DshPreToolDecision> => {
+          const exec = listenerArgs[0] as DshToolExecution
+          const next = listenerArgs[1] as () => Promise<DshPreToolDecision>
+          const argObj =
+            exec.arguments && typeof exec.arguments === 'object'
+              ? (exec.arguments as Record<string, unknown>)
+              : undefined
+
+          const decision = await evaluatePreExecuteGuard(exec.name, argObj, host.coordinator)
+          if (!decision.allowed) {
+            return {
+              kind: 'deny',
+              reason: decision.remediation
+                ? `${decision.reason}（${decision.remediation}）`
+                : decision.reason,
+              info: {
+                name: 'RecruitingPolicyError',
+                code: decision.code,
+                reason: decision.reason
+              }
+            }
+          }
+
+          // Guard C (All 4 Platforms): forbid `greet --execute` / `contact-batch --execute` / `round contacts --execute`
+          // unless EVERY target candidate's full online resume has been read & archived for that platform!
+          // Note: native `recruit_channel_greet` defaults to offline preview (`execute: false`), so only enforce Guard C when `execute === true`.
+          const isChannelGreetPreview =
+            exec.name === 'recruit_channel_greet' && argObj?.execute !== true
+          const greetTarget = isChannelGreetPreview
+            ? { isGreetExecute: false as const }
+            : extractPlatformGreetExecuteTarget(exec.name, argObj)
+          if (greetTarget.isGreetExecute) {
+            const targetPlat = greetTarget.platform
+            const errorCode = fullResumeRequiredErrorCode(targetPlat)
+            const resumeToolHint =
+              targetPlat === 'liepin'
+                ? 'recruit_liepin_resume（execute: true）或 recruit_channel_resume'
+                : `recruit_channel_resume（platform: "${targetPlat}"${targetPlat === '51job' ? ', execute: true' : ''}）`
+            const releaseToolOnlyLockIfNeeded = async () => {
+              if (
+                decision.acquiredLock &&
+                activeSessionTurns.size === 0 &&
+                !hasActiveCallForPlatform(targetPlat)
+              ) {
+                await decision.release?.()
+              }
+            }
+
+            const targetRefs =
+              greetTarget.candidateRefs && greetTarget.candidateRefs.length > 0
+                ? greetTarget.candidateRefs
+                : greetTarget.candidateRef
+                  ? [greetTarget.candidateRef]
+                  : []
+
+            if (targetRefs.length === 0) {
+              await releaseToolOnlyLockIfNeeded()
+              const reason = `严禁仅凭卡片摘要打招呼：无法解析本次 ${targetPlat} 打招呼执行命令的目标候选人标识（${greetTarget.parseError || '请显式传入 --candidate-ref/--uid 或可读的 --input/--plan JSON 文件'}）。请先调用 ${resumeToolHint} 读取候选人在线简历全部内容并按「岗位提示词」初筛确认匹配后，再执行打招呼。`
+              return {
+                kind: 'deny',
+                reason,
+                info: {
+                  name: 'RecruitingPolicyError',
+                  code: errorCode,
+                  reason
+                }
+              }
+            }
+
+            for (const ref of targetRefs) {
+              const resumeCheck = await host.talentPoolStore.hasVerifiedFullOnlineResume(
+                targetPlat,
+                ref
+              )
+              if (!resumeCheck.hasFullResume) {
+                await releaseToolOnlyLockIfNeeded()
+                const reason = `严禁仅凭卡片摘要打招呼：${targetPlat} 候选人 ${ref} 尚未读取完整在线简历全文。请先调用 ${resumeToolHint} 读取该候选人在线简历全部内容并按「岗位提示词」初筛确认匹配后，再执行打招呼。`
+                return {
+                  kind: 'deny',
+                  reason,
+                  info: {
+                    name: 'RecruitingPolicyError',
+                    code: errorCode,
+                    reason
+                  }
+                }
+              }
+            }
+          }
+
+          const execSessionId = extractSessionIdFromExec(exec)
+          if (execSessionId) {
+            host.captureBatchStore.touchActiveSession(execSessionId)
+          }
+
+          const mutexPlatform = detectChannelMutexPlatform(exec.name, argObj)
+          if (mutexPlatform) {
+            clearTurnFallbackTimer()
+            activeChannelCalls.set(exec.callId, mutexPlatform)
+            const sid = extractSessionIdFromExec(exec)
+            if (sid) activeTurnSessionId = sid
+            if (activeSessionTurns.size > 0) {
+              host.coordinator.acquireSessionTurnLock(mutexPlatform)
+            }
+          }
+
+          try {
+            const downstream = await next()
+            if (downstream.kind !== 'allow' && mutexPlatform) {
+              activeChannelCalls.delete(exec.callId)
+              if (activeChannelCalls.size === 0 && activeSessionTurns.size === 0) {
+                releaseAutoTurnLockIfIdle()
+              }
+            } else if (downstream.kind === 'allow') {
+              // Layer 2: Auto-detect Shell/script CLI sourcing & resume captures -> live spinner + streaming ingestion
+              const shellInspection = inspectShellSourcingCommand(
+                exec.name,
+                argObj,
+                config.hrWorkspace
+              )
+              if (shellInspection) {
+                const startedAtMs = Date.now()
+                const activity = host.captureBatchStore.beginSourcingActivity({
+                  platform: shellInspection.platform,
+                  stage: shellInspection.stage,
+                  label: shellInspection.label,
+                  jobTitle: shellInspection.jobTitleHint
+                })
+                const ingestedKeys = new Set<string>()
+                let polling = false
+                let stopped = false
+
+                const runIngestPass = async () => {
+                  if (polling || shellInspection.watchPaths.length === 0) return
+                  polling = true
+                  try {
+                    await ingestResumeJsonFiles({
+                      platform: shellInspection.platform,
+                      paths: shellInspection.watchPaths,
+                      talentPoolStore: host.talentPoolStore,
+                      captureBatchStore: host.captureBatchStore,
+                      jobTitle: shellInspection.jobTitleHint ?? undefined,
+                      sinceMs: startedAtMs - 2000,
+                      alreadyIngestedKeys: ingestedKeys
+                    }).catch(() => undefined)
+                  } finally {
+                    polling = false
+                  }
+                }
+
+                const timer = setInterval(() => {
+                  if (!stopped) {
+                    void runIngestPass()
+                  }
+                }, 2500)
+                timer.unref?.()
+
+                const finish = async () => {
+                  if (stopped) return
+                  stopped = true
+                  clearInterval(timer)
+                  if (shellInspection.watchPaths.length > 0) {
+                    await ingestResumeJsonFiles({
+                      platform: shellInspection.platform,
+                      paths: shellInspection.watchPaths,
+                      talentPoolStore: host.talentPoolStore,
+                      captureBatchStore: host.captureBatchStore,
+                      jobTitle: shellInspection.jobTitleHint ?? undefined,
+                      sinceMs: startedAtMs - 2000,
+                      alreadyIngestedKeys: ingestedKeys
+                    }).catch(() => undefined)
+                  }
+                  activity.finishIfEphemeral()
+                }
+
+                activeShellIngestors.set(exec.callId, {
+                  inspection: shellInspection,
+                  activity,
+                  timer,
+                  finish
+                })
+              }
+            }
+            return downstream
+          } catch (err) {
+            if (mutexPlatform) {
+              activeChannelCalls.delete(exec.callId)
+              if (activeChannelCalls.size === 0 && activeSessionTurns.size === 0) {
+                releaseAutoTurnLockIfIdle()
+              }
+            }
+            throw err
+          }
+        },
+        { prepend: true }
+      ),
+    'recruiting.tools.pre-execute'
+  )
+
+  ctx.effect(
+    () =>
+      ctx.on('tools/result', (...listenerArgs: unknown[]) => {
+        const exec = listenerArgs[0] as DshToolExecution | undefined
+        const callId = exec?.callId
+        const resultPayload = listenerArgs[1]
+        const trackedPlatform = callId ? activeChannelCalls.get(callId) : undefined
+        const inferredPlatform =
+          trackedPlatform ??
+          (exec?.name ? detectChannelMutexPlatform(exec.name, exec.arguments) : null)
+
+        if (callId && trackedPlatform) {
+          activeChannelCalls.delete(callId)
+        }
+
+        const activeShellIngestor = callId ? activeShellIngestors.get(callId) : undefined
+        if (callId && activeShellIngestor) {
+          activeShellIngestors.delete(callId)
+          void activeShellIngestor.finish()
+        }
+
+        // Guard B circuit-breaker: inspect Shell / native CLI result for risk, auth loss, platform stop, hold, or exit code 4
+        if (inferredPlatform && resultPayload !== undefined) {
+          const resultText =
+            typeof resultPayload === 'string'
+              ? resultPayload
+              : (() => {
+                  try {
+                    return JSON.stringify(resultPayload)
+                  } catch {
+                    return String(resultPayload)
+                  }
+                })()
+          const resultObj =
+            resultPayload && typeof resultPayload === 'object' && !Array.isArray(resultPayload)
+              ? (resultPayload as Record<string, unknown>)
+              : null
+          const exitCode =
+            typeof resultObj?.exitCode === 'number'
+              ? resultObj.exitCode
+              : /\bexitCode["']?\s*[:=]\s*4\b|\bexit\s+code\s+4\b/i.test(resultText)
+                ? 4
+                : 0
+          const sig = classifyPlatformSignal(inferredPlatform, resultText, exitCode, resultObj)
+          const hardCircuitStop =
+            sig.isRiskBlocked ||
+            sig.isAuthLost ||
+            sig.category === 'unknown_write_state' ||
+            /\b(?:RISK_VERIFICATION_REQUIRED|PLATFORM_STOPPED|ACCOUNT_HOLD|ACCOUNT_ON_HOLD|ACCOUNT_ACTION_UNRESOLVED)\b/i.test(
+              resultText
+            )
+          if (hardCircuitStop) {
+            void host.coordinator
+              .enterInterventionRequired(
+                inferredPlatform,
+                sig.code || 'PLATFORM_RISK_OR_STOP',
+                sig.chineseReason ||
+                  '检测到平台风控验证、停止标记或写入未知态，已自动暂停 AI 协议工具并解锁官方页，请人工核查。',
+                'risk_or_auth'
+              )
+              .catch(() => undefined)
+            return
+          }
+        }
+
+        if (!trackedPlatform) return
+        if (!hasActiveCallForPlatform(trackedPlatform)) {
+          const latest = host.coordinator.getStatus(trackedPlatform)
+          if (latest.state === 'ai_running' && latest.lockMode === 'auto_turn') {
+            if (activeSessionTurns.size > 0) {
+              host.coordinator.updateAiActivity(trackedPlatform, {
+                activeToolName: null,
+                activeActionLabel: 'AI 会话运行中，正在分析本轮结果…'
+              })
+            } else {
+              host.coordinator.updateAiActivity(trackedPlatform, {
+                activeToolName: null,
+                activeActionLabel: 'AI 正在分析本轮结果，保持浏览器锁定…'
+              })
+              scheduleTurnFallbackRelease()
+            }
+          }
+        }
+      }),
+    'recruiting.tools.result'
+  )
+
+  ctx.effect(
+    () =>
+      ctx.on('session/event', (...listenerArgs: unknown[]) => {
+        const { eventType, sessionId, turnId } = extractSessionEventPayload(listenerArgs)
+        if (eventType === 'turn/start') {
+          const turnKey = sessionId ?? '__default__'
+          activeSessionTurns.add(turnKey)
+          if (sessionId) activeTurnSessionId = sessionId
+          host.captureBatchStore.beginTurn(turnKey, turnId)
+          clearTurnFallbackTimer()
+
+          // 0ms synchronous, zero-network lock across all enabled idle logged-in platforms
+          for (const platform of enabledPlatforms()) {
+            host.coordinator.acquireSessionTurnLock(platform, {
+              activeActionLabel: 'AI 会话运行中，已自动接管并锁定浏览器…'
+            })
+          }
+          return
+        }
+
+        if (eventType === 'turn/end') {
+          const hadTrackedTurns = activeSessionTurns.size > 0
+          if (sessionId) {
+            const deletedExact = activeSessionTurns.delete(sessionId)
+            if (!deletedExact) {
+              activeSessionTurns.delete('__default__')
+            }
+            host.captureBatchStore.endTurn(sessionId)
+          } else {
+            activeSessionTurns.clear()
+            host.captureBatchStore.clearAllTurns()
+          }
+
+          if (
+            !hadTrackedTurns &&
+            activeTurnSessionId &&
+            sessionId &&
+            sessionId !== activeTurnSessionId
+          ) {
+            return
+          }
+
+          // When no active turns remain, unconditionally flush any leaked activeChannelCalls
+          // and 0ms-release all auto_turn locks + sessionTurnActive flags.
+          if (activeSessionTurns.size === 0) {
+            host.captureBatchStore.clearAllTurns()
+            releaseAllSessionTurnLocks()
+          }
+        }
+      }),
+    'recruiting.session.turn-lifecycle'
+  )
+
+  const handleDisposedSession = (...listenerArgs: unknown[]) => {
+    const { sessionId } = extractSessionEventPayload(listenerArgs)
+    if (sessionId) {
+      activeSessionTurns.delete(sessionId)
+      host.captureBatchStore.endTurn(sessionId)
+    } else {
+      activeSessionTurns.clear()
+      host.captureBatchStore.clearAllTurns()
+    }
+    if (activeSessionTurns.size === 0) {
+      host.captureBatchStore.clearAllTurns()
+      releaseAllSessionTurnLocks()
+    }
+  }
+
+  ctx.effect(
+    () => ctx.on('agent/disposed', handleDisposedSession),
+    'recruiting.agent.disposed'
+  )
+
+  ctx.effect(
+    () => ctx.on('session/disposed', handleDisposedSession),
+    'recruiting.session.disposed'
+  )
+
+  // 4. Optional `webServer` injection: expose `/api/recruiting/*` (including SSE `/channels/events`) strictly to owner Peer
+  const activeSseCleanups = new Set<() => void>()
+
+  const handleChannelsSse = (req: IncomingMessage, res: ServerResponse) => {
+    res.writeHead(200, {
+      'content-type': 'text/event-stream; charset=utf-8',
+      'cache-control': 'no-cache, no-transform',
+      connection: 'keep-alive',
+      'x-accel-buffering': 'no'
+    })
+    const flushable = res as ServerResponse & { flushHeaders?: () => void }
+    flushable.flushHeaders?.()
+
+    let closed = false
+    const writeChunk = (chunk: string) => {
+      if (closed) return
+      try {
+        res.write(chunk)
+      } catch {
+        cleanup()
+      }
+    }
+
+    const unsubscribe = host.coordinator.subscribe((status) => {
+      writeChunk(`event: status\ndata: ${JSON.stringify(status)}\n\n`)
+    })
+
+    const unsubscribeBatches = host.captureBatchStore.subscribe((batchEvent) => {
+      writeChunk(`event: batch_update\ndata: ${JSON.stringify(batchEvent)}\n\n`)
+    })
+
+    const heartbeat = setInterval(() => {
+      writeChunk(': ping\n\n')
+    }, 25_000)
+    heartbeat.unref?.()
+
+    const cleanup = () => {
+      if (closed) return
+      closed = true
+      clearInterval(heartbeat)
+      unsubscribe()
+      unsubscribeBatches()
+      activeSseCleanups.delete(cleanup)
+      try {
+        res.end()
+      } catch {
+        // Ignore already-closed stream
+      }
+    }
+
+    activeSseCleanups.add(cleanup)
+    req.on?.('close', cleanup)
+    req.on?.('aborted', cleanup)
+    ;(res as unknown as { on?: (ev: string, fn: () => void) => void }).on?.('close', cleanup)
+
+    // Send immediate snapshot upon connect
+    writeChunk(
+      `event: snapshot\ndata: ${JSON.stringify({
+        descriptors: host.coordinator.listChannels(),
+        statuses: host.coordinator.getAllStatuses()
+      })}\n\n`
+    )
+  }
+
+  ctx.inject(['webServer'], (webCtx) => {
+    const webServer = webCtx.webServer
+    if (!webServer) return
+    webCtx.effect(
+      () =>
+        webServer.register({
+          kind: 'prefix',
+          path: '/api/recruiting',
+          auth: 'required',
+          handler: async (
+            req: IncomingMessage,
+            res: ServerResponse,
+            peer?: DshPeerScopeLike
+          ) => {
+            if (peer?.principal.kind !== 'owner') {
+              res.writeHead(403, {
+                'content-type': 'application/json; charset=utf-8',
+                'cache-control': 'no-store'
+              })
+              res.end(
+                JSON.stringify({
+                  ok: false,
+                  error: {
+                    code: 'FORBIDDEN_OWNER_REQUIRED',
+                    message: '仅本机 owner 会话可访问招聘工作台接口。'
+                  }
+                })
+              )
+              return
+            }
+
+            const method = (req.method || 'GET').toUpperCase()
+            const pathname = new URL(req.url || '/', 'http://127.0.0.1').pathname.replace(
+              /\/+$/,
+              ''
+            )
+            if (method === 'GET' && pathname === '/api/recruiting/channels/events') {
+              handleChannelsSse(req, res)
+              return
+            }
+
+            await host.nodeHttpHandler(req, res)
+          }
+        }),
+      'recruiting: /api/recruiting prefix route'
+    )
+  })
+
+  // 5. Optional `systemPrompt` injection: concise read-only & Strategy 2 recruiting policy
+  ctx.inject(['systemPrompt'], (promptCtx) => {
+    const systemPrompt = promptCtx.systemPrompt
+    if (!systemPrompt) return
+    promptCtx.effect(
+      () =>
+        systemPrompt.section({
+          name: 'recruiting:policy',
+          order: 100,
+          text: RECRUITING_SYSTEM_PROMPT,
+          interpolate: false
+        }),
+      'recruiting: system prompt section'
+    )
+  })
+
+  // 6. Clean disposal on plugin unload / hot reload
+  ctx.effect(
+    () => () => {
+      clearTurnFallbackTimer()
+      activeChannelCalls.clear()
+      for (const ingestor of activeShellIngestors.values()) {
+        clearInterval(ingestor.timer)
+        ingestor.activity.finishIfEphemeral()
+      }
+      activeShellIngestors.clear()
+      activeSessionTurns.clear()
+      activeTurnSessionId = null
+      host.captureBatchStore.clearAllTurns()
+      for (const cleanup of [...activeSseCleanups]) {
+        cleanup()
+      }
+      activeSseCleanups.clear()
+      host.dispose()
+    },
+    'recruiting.host.dispose'
+  )
+
+  ctx.logger?.info?.(
+    `[recruiting] mounted ${dshTools.length} DSH tools (${resolvedTools.source}), 4-platform monotonic guard, /api/recruiting route, and systemPrompt section`
+  )
+}

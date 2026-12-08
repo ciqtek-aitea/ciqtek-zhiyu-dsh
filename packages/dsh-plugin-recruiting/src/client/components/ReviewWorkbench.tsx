@@ -1,0 +1,3246 @@
+import {
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type ReactNode
+} from 'react'
+import {
+  Activity,
+  AlertCircle,
+  Check,
+  CheckCircle2,
+  ChevronDown,
+  ChevronLeft,
+  ChevronRight,
+  ChevronUp,
+  Copy,
+  Download,
+  ExternalLink,
+  FileText,
+  History,
+  List,
+  Loader2,
+  Lock,
+  Maximize2,
+  Moon,
+  Paperclip,
+  RefreshCw,
+  Search,
+  Send,
+  ShieldAlert,
+  Sparkles,
+  Sun,
+  X,
+  XCircle
+} from 'lucide-react'
+import type {
+  ArchivedOriginalResume,
+  CandidateDecision,
+  CandidateEvidence,
+  CaptureBatchView,
+  DiagnosticReport,
+  PlatformId,
+  ReviewCandidate,
+  ReviewRoundFile,
+  RoundSummary,
+  TalentPoolArchivedAttachment,
+  TalentPoolCandidateDetail
+} from '../../shared/types.js'
+import { isDemoRoundId } from '../lib/demo-data.js'
+import {
+  buildFallbackCaptureBatches,
+  canSelectCandidateForPush,
+  computeDefaultExpandedBatchIds,
+  computeJobTitleOptions,
+  computeSelectionSummary,
+  countUniqueCandidatesInBatches,
+  decisionLabel,
+  decisionShortLabel,
+  dedupeCandidatesByUid,
+  detectAttachmentFileKind,
+  filterCaptureBatches,
+  formatBatchOptionLabel,
+  formatBatchRelativeTime,
+  formatCandidateCaptureTime,
+  getCandidateCheckboxTooltip,
+  hasVerifiedOriginalAttachment,
+  isRunningBatch,
+  isUnratedCandidate,
+  platformDisplayLabel,
+  platformShortLabel,
+  resolveEffectiveDocMode,
+  resolvePrimaryPushAction,
+  resolveSmartDefaultDocMode,
+  splitTextWithCitations,
+  toBatchEntryKey,
+  type AttachmentFileKind,
+  type DeskThemeMode,
+  type ReviewFilterState,
+  type WorkbenchDocMode
+} from '../lib/review-utils.js'
+
+export interface ReviewWorkbenchProps {
+  round?: ReviewRoundFile | null
+  candidates?: ReviewCandidate[]
+  defaultPlatform?: PlatformId
+  isDemoMode?: boolean
+  loading?: boolean
+  fullTextMatchedUids?: ReadonlySet<string> | null
+  onSearchQueryChange?: (query: string) => void
+  selectedUids: Set<string>
+  onToggleSelect: (uid: string, checked: boolean) => void
+  onToggleSelectAllVisible: (uids: string[], checked: boolean) => void
+  onClearSelection: () => void
+  inspectorOpen: boolean
+  activeCandidateUid: string | null
+  inspectorTab: 'ai' | 'resume' | 'pdf'
+  highlightedCitation: { uid: string; index: number } | null
+  onOpenInspector: (uid: string, tab?: 'ai' | 'resume' | 'pdf') => void
+  onCloseInspector: () => void
+  onChangeInspectorTab: (tab: 'ai' | 'resume' | 'pdf') => void
+  onHighlightCitation: (uid: string, index: number) => void
+  onUpdateCandidate: (
+    uid: string,
+    patch: { decision?: CandidateDecision; draftReason?: string },
+    batchId?: string | null
+  ) => void
+  onOpenPushPreview: (overrideUids?: string[]) => void
+  onOpenUnknownReconcile: (candidate: ReviewCandidate) => void
+  onOpenAttachmentPreview: (candidate: ReviewCandidate) => void
+  onOpenZhiyuBatch: (batchId: string) => void
+  onStartQuickSourcing: () => void
+  onLoadDemoRound?: () => void
+  onExitDemoMode?: () => void
+  onSyncTalentPool?: () => void
+  configuredJobTitles?: ReadonlySet<string>
+  onOpenJobPromptForJob?: (jobTitle: string, platform?: PlatformId) => void
+  talentDetail?: TalentPoolCandidateDetail | null
+  talentDetailLoading?: boolean
+  talentDetailError?: string | null
+  onRetryTalentDetail?: () => void
+  attachmentDownloadUrl?: string | null
+  // Optional timeline capture batches (newest-first, multi-batch history)
+  batches?: readonly CaptureBatchView[]
+  activeBatchScope?: string
+  onChangeBatchScope?: (scope: string) => void
+  activeCandidateBatchId?: string | null
+  onSelectCandidateEntry?: (
+    batchId: string | null,
+    uid: string,
+    tab?: 'ai' | 'resume' | 'pdf'
+  ) => void
+  // Optional unified workspace topbar integrations (all optional for 100% backwards compatibility)
+  rounds?: readonly RoundSummary[]
+  activeRoundScope?: string
+  onChangeRoundScope?: (scope: string) => void
+  configuredPromptCount?: number
+  onOpenJobPrompts?: (jobTitle?: string | null, platform?: PlatformId) => void
+  syncing?: boolean
+  syncMessage?: string | null
+  onDismissSyncMessage?: () => void
+  diagnostics?: DiagnosticReport | null
+  diagOpen?: boolean
+  diagLoading?: boolean
+  onToggleDiag?: () => void
+  onRefreshDiag?: () => void
+  headerAction?: ReactNode
+  deskThemeMode?: DeskThemeMode
+  onChangeDeskThemeMode?: (mode: DeskThemeMode) => void
+  anyModalOpen?: boolean
+}
+
+const DESK_THEME_STORAGE_KEY = 'dsh-recruiting:desk-theme-mode'
+
+function readStoredDeskTheme(): DeskThemeMode {
+  try {
+    const raw = window.localStorage.getItem(DESK_THEME_STORAGE_KEY)
+    if (raw === 'dark-warm' || raw === 'dark-tinted' || raw === 'light') {
+      return raw
+    }
+  } catch {
+    // Ignore storage errors in restricted environments
+  }
+  return 'dark-warm'
+}
+
+function shellThemeLabel(mode: DeskThemeMode): string {
+  return mode === 'light' ? '浅色' : '深色'
+}
+
+function formatArchiveTimestamp(iso: string | null | undefined): string {
+  if (!iso) return ''
+  const d = new Date(iso)
+  if (Number.isNaN(d.getTime())) return iso
+  const yyyy = d.getFullYear()
+  const mm = String(d.getMonth() + 1).padStart(2, '0')
+  const dd = String(d.getDate()).padStart(2, '0')
+  const hh = String(d.getHours()).padStart(2, '0')
+  const mi = String(d.getMinutes()).padStart(2, '0')
+  return `${yyyy}-${mm}-${dd} ${hh}:${mi}`
+}
+
+function formatBytesLabel(bytes: number | null | undefined): string | null {
+  if (typeof bytes !== 'number' || !Number.isFinite(bytes) || bytes <= 0) return null
+  if (bytes < 1024) return `${bytes} B`
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`
+  return `${(bytes / (1024 * 1024)).toFixed(2)} MB`
+}
+
+function buildFallbackRawText(
+  c: ReviewCandidate,
+  platform: PlatformId,
+  originalResume: ArchivedOriginalResume | null
+): string {
+  if (originalResume?.fullText) return originalResume.fullText
+  if (c.rawResumeText) return c.rawResumeText
+  const lines = [
+    `=== ${c.name} · ${platformDisplayLabel(platform)} ===`,
+    [c.currentTitle, c.company, c.experienceYears, c.education, c.city, c.salary]
+      .filter(Boolean)
+      .join(' ｜ '),
+    '',
+    c.summary ? `【核心摘要】\n${c.summary}` : '',
+    ...(c.resumeBlocks ?? []).map((b) => `\n【${b.org}】（${b.period}）\n${b.detail}`)
+  ].filter((l) => l !== '')
+  return lines.join('\n')
+}
+
+function prefersReducedMotion(): boolean {
+  if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return false
+  return window.matchMedia('(prefers-reduced-motion: reduce)').matches
+}
+
+function isEditableElement(target: EventTarget | null): boolean {
+  if (!target || !(target instanceof HTMLElement)) return false
+  const tag = target.tagName
+  if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return true
+  if (target.isContentEditable) return true
+  return false
+}
+
+export function ReviewWorkbench({
+  round = null,
+  candidates: directCandidates,
+  defaultPlatform = 'liepin',
+  isDemoMode,
+  loading = false,
+  fullTextMatchedUids = null,
+  onSearchQueryChange,
+  selectedUids,
+  onToggleSelect,
+  onToggleSelectAllVisible: _onToggleSelectAllVisible,
+  onClearSelection,
+  inspectorOpen: _inspectorOpen,
+  activeCandidateUid,
+  inspectorTab: _inspectorTab,
+  highlightedCitation,
+  onOpenInspector,
+  onCloseInspector: _onCloseInspector,
+  onChangeInspectorTab,
+  onHighlightCitation,
+  onUpdateCandidate,
+  onOpenPushPreview,
+  onOpenUnknownReconcile,
+  onOpenAttachmentPreview,
+  onOpenZhiyuBatch,
+  onStartQuickSourcing,
+  onLoadDemoRound,
+  onExitDemoMode,
+  onSyncTalentPool,
+  configuredJobTitles,
+  onOpenJobPromptForJob,
+  talentDetail,
+  talentDetailLoading = false,
+  talentDetailError = null,
+  onRetryTalentDetail,
+  attachmentDownloadUrl,
+  batches: batchesProp,
+  activeBatchScope: controlledBatchScope,
+  onChangeBatchScope,
+  activeCandidateBatchId: controlledActiveBatchId,
+  onSelectCandidateEntry,
+  rounds: _rounds,
+  activeRoundScope: _controlledRoundScope,
+  onChangeRoundScope,
+  configuredPromptCount = 0,
+  onOpenJobPrompts,
+  syncing = false,
+  syncMessage = null,
+  onDismissSyncMessage,
+  diagnostics = null,
+  diagOpen = false,
+  diagLoading = false,
+  onToggleDiag,
+  onRefreshDiag,
+  headerAction,
+  deskThemeMode: controlledThemeMode,
+  onChangeDeskThemeMode,
+  anyModalOpen = false
+}: ReviewWorkbenchProps) {
+  const [internalThemeMode, setInternalThemeMode] = useState<DeskThemeMode>(readStoredDeskTheme)
+  const themeMode = controlledThemeMode ?? internalThemeMode
+  const lastDarkPaperRef = useRef<'dark-warm' | 'dark-tinted'>(
+    themeMode === 'dark-tinted' ? 'dark-tinted' : 'dark-warm'
+  )
+  useEffect(() => {
+    if (themeMode === 'dark-warm' || themeMode === 'dark-tinted') {
+      lastDarkPaperRef.current = themeMode
+    }
+  }, [themeMode])
+  const setThemeMode = useCallback(
+    (next: DeskThemeMode) => {
+      if (next === 'dark-warm' || next === 'dark-tinted') {
+        lastDarkPaperRef.current = next
+      }
+      if (onChangeDeskThemeMode) {
+        onChangeDeskThemeMode(next)
+      } else {
+        setInternalThemeMode(next)
+        try {
+          window.localStorage.setItem(DESK_THEME_STORAGE_KEY, next)
+        } catch {
+          // Ignore
+        }
+      }
+    },
+    [onChangeDeskThemeMode]
+  )
+  const toggleShellTheme = useCallback(() => {
+    if (themeMode === 'light') {
+      setThemeMode(lastDarkPaperRef.current)
+    } else {
+      setThemeMode('light')
+    }
+  }, [themeMode, setThemeMode])
+
+  const [localBatchScope, setLocalBatchScope] = useState<string>('all')
+  const [localActiveBatchId, setLocalActiveBatchId] = useState<string | null>(null)
+  const [batchExpandOverrides, setBatchExpandOverrides] = useState<Record<string, boolean>>({})
+
+  const handleBatchScopeChange = useCallback(
+    (nextScope: string) => {
+      if (onChangeBatchScope) {
+        onChangeBatchScope(nextScope)
+      } else {
+        setLocalBatchScope(nextScope)
+      }
+      if (nextScope === 'all' && onChangeRoundScope) {
+        onChangeRoundScope('all')
+      }
+    },
+    [onChangeBatchScope, onChangeRoundScope]
+  )
+
+  const [filters, setFilters] = useState<ReviewFilterState>({
+    platform: 'all',
+    jobTitle: 'all',
+    decision: 'all',
+    onlyWithAttachment: false,
+    onlyWithOriginalResume: false,
+    searchQuery: ''
+  })
+
+  // Reading stage local UI state
+  const [docModeByUid, setDocModeByUid] = useState<Record<string, WorkbenchDocMode>>({})
+  const [aiExpanded, setAiExpanded] = useState(false)
+  const [traceExpanded, setTraceExpanded] = useState(false)
+  const [pdfZoom, setPdfZoom] = useState(100)
+  const [fitWidth, setFitWidth] = useState(false)
+  const [copiedFullText, setCopiedFullText] = useState(false)
+  const [railDrawerOpen, setRailDrawerOpen] = useState(false)
+  const [fullscreenPdfOpen, setFullscreenPdfOpen] = useState(false)
+
+  const searchInputRef = useRef<HTMLInputElement | null>(null)
+  const deskMatRef = useRef<HTMLDivElement | null>(null)
+  const railListRef = useRef<HTMLDivElement | null>(null)
+  const lastFocusTriggerRef = useRef<HTMLElement | null>(null)
+
+  const candidates = useMemo(() => {
+    if (directCandidates) return directCandidates
+    if (!round) return []
+    return round.candidates.map((c) => ({
+      ...c,
+      roundId: c.roundId ?? round.roundId,
+      jobKey: c.jobKey ?? round.jobContext.key,
+      jobTitle: c.jobTitle ?? round.jobContext.title,
+      platform: c.platform ?? round.platform
+    }))
+  }, [directCandidates, round])
+
+  const fallbackPlatform: PlatformId = round?.platform ?? defaultPlatform
+  const isDemo = isDemoMode ?? Boolean(round && isDemoRoundId(round.roundId))
+
+  const effectiveBatches = useMemo(() => {
+    if (batchesProp && batchesProp.length > 0) {
+      return batchesProp
+    }
+    if (candidates.length > 0) {
+      return buildFallbackCaptureBatches(candidates, fallbackPlatform)
+    }
+    return [] as CaptureBatchView[]
+  }, [batchesProp, candidates, fallbackPlatform])
+
+  const rawBatchScope = controlledBatchScope ?? localBatchScope
+  const effectiveBatchScope = useMemo(() => {
+    if (rawBatchScope === 'all') return 'all'
+    return effectiveBatches.some((b) => b.batchId === rawBatchScope) ? rawBatchScope : 'all'
+  }, [rawBatchScope, effectiveBatches])
+
+  const totalUniqueCandidateCount = useMemo(
+    () => countUniqueCandidatesInBatches(effectiveBatches),
+    [effectiveBatches]
+  )
+
+  const scopedBatches = useMemo(() => {
+    if (effectiveBatchScope === 'all') return effectiveBatches
+    return effectiveBatches.filter((b) => b.batchId === effectiveBatchScope)
+  }, [effectiveBatches, effectiveBatchScope])
+
+  const allUniqueCandidates = useMemo(
+    () => dedupeCandidatesByUid(effectiveBatches.flatMap((b) => b.candidates)),
+    [effectiveBatches]
+  )
+
+  const scopedUniqueCandidates = useMemo(
+    () => dedupeCandidatesByUid(scopedBatches.flatMap((b) => b.candidates)),
+    [scopedBatches]
+  )
+
+  const jobOptions = useMemo(
+    () => computeJobTitleOptions(scopedUniqueCandidates),
+    [scopedUniqueCandidates]
+  )
+
+  const filteredBatches = useMemo(
+    () => filterCaptureBatches(scopedBatches, filters, fullTextMatchedUids),
+    [scopedBatches, filters, fullTextMatchedUids]
+  )
+
+  const runningBatches = useMemo(
+    () => effectiveBatches.filter((b) => isRunningBatch(b)),
+    [effectiveBatches]
+  )
+  const primaryRunningBatch = runningBatches[0] ?? null
+
+  const filteredEntries = useMemo(
+    () =>
+      filteredBatches.flatMap((batch) =>
+        batch.candidates.map((candidate) => ({
+          batch,
+          candidate,
+          entryKey: toBatchEntryKey(batch.batchId, candidate.uid)
+        }))
+      ),
+    [filteredBatches]
+  )
+
+  const filteredUniqueCandidates = useMemo(
+    () => dedupeCandidatesByUid(filteredEntries.map((entry) => entry.candidate)),
+    [filteredEntries]
+  )
+
+  const defaultExpandedBatchIds = useMemo(
+    () => computeDefaultExpandedBatchIds(filteredBatches, 2),
+    [filteredBatches]
+  )
+
+  const hasContentFilters =
+    filters.platform !== 'all' ||
+    Boolean(filters.jobTitle && filters.jobTitle !== 'all') ||
+    filters.decision !== 'all' ||
+    filters.onlyWithAttachment ||
+    Boolean(filters.searchQuery.trim())
+
+  const isBatchExpanded = useCallback(
+    (batchId: string): boolean => {
+      if (hasContentFilters || effectiveBatchScope !== 'all') return true
+      const override = batchExpandOverrides[batchId]
+      if (override !== undefined) return override
+      return defaultExpandedBatchIds.has(batchId)
+    },
+    [hasContentFilters, effectiveBatchScope, batchExpandOverrides, defaultExpandedBatchIds]
+  )
+
+  const toggleBatchExpanded = useCallback(
+    (batchId: string) => {
+      setBatchExpandOverrides((prev) => {
+        const current =
+          prev[batchId] !== undefined ? prev[batchId] : defaultExpandedBatchIds.has(batchId)
+        return { ...prev, [batchId]: !current }
+      })
+    },
+    [defaultExpandedBatchIds]
+  )
+
+  const selectionSummary = useMemo(
+    () => computeSelectionSummary(allUniqueCandidates, filteredUniqueCandidates, selectedUids),
+    [allUniqueCandidates, filteredUniqueCandidates, selectedUids]
+  )
+
+  const effectiveActiveBatchId =
+    controlledActiveBatchId !== undefined ? controlledActiveBatchId : localActiveBatchId
+
+  const activeEntry = useMemo(() => {
+    if (filteredEntries.length === 0) return null
+    if (activeCandidateUid && effectiveActiveBatchId) {
+      const exact = filteredEntries.find(
+        (e) => e.candidate.uid === activeCandidateUid && e.batch.batchId === effectiveActiveBatchId
+      )
+      if (exact) return exact
+    }
+    if (activeCandidateUid) {
+      const byUid = filteredEntries.find((e) => e.candidate.uid === activeCandidateUid)
+      if (byUid) return byUid
+    }
+    return filteredEntries[0] ?? null
+  }, [filteredEntries, activeCandidateUid, effectiveActiveBatchId])
+
+  const activeCandidate = activeEntry?.candidate ?? null
+  const activeBatch = activeEntry?.batch ?? null
+  const activeEntryKey = activeEntry?.entryKey ?? null
+
+  const activeTalentDetail =
+    activeCandidate && talentDetail?.profile.uid === activeCandidate.uid ? talentDetail : null
+  const activeArchivedAttachment: TalentPoolArchivedAttachment | null =
+    activeTalentDetail?.profile.attachment ?? null
+  const activeOriginalResume: ArchivedOriginalResume | null =
+    activeTalentDetail?.originalResume ?? null
+
+  // Sync active candidate selection up to host tab so `talentDetail` & `attachmentDownloadUrl` load automatically
+  useEffect(() => {
+    if (!activeEntry) return
+    const uidMismatch = activeEntry.candidate.uid !== activeCandidateUid
+    const batchMismatch =
+      controlledActiveBatchId !== undefined &&
+      activeEntry.batch.batchId !== controlledActiveBatchId
+    if (uidMismatch || batchMismatch) {
+      const smartTab = resolveSmartDefaultDocMode(activeEntry.candidate, null)
+      if (onSelectCandidateEntry) {
+        onSelectCandidateEntry(activeEntry.batch.batchId, activeEntry.candidate.uid, smartTab)
+      } else {
+        onOpenInspector(activeEntry.candidate.uid, smartTab)
+      }
+    }
+  }, [
+    activeEntry,
+    activeCandidateUid,
+    controlledActiveBatchId,
+    onSelectCandidateEntry,
+    onOpenInspector
+  ])
+
+  // Select candidate entry helper (preserves composite batchId::uid, auto-expands batch, resets scroll + zoom)
+  const selectCandidateEntry = useCallback(
+    (batchId: string, candidate: ReviewCandidate) => {
+      const smartTab = resolveSmartDefaultDocMode(candidate, null)
+      setPdfZoom(100)
+      setFitWidth(false)
+      setFullscreenPdfOpen(false)
+      setRailDrawerOpen(false)
+      setLocalActiveBatchId(batchId)
+      setBatchExpandOverrides((prev) => (prev[batchId] === true ? prev : { ...prev, [batchId]: true }))
+      if (onSelectCandidateEntry) {
+        onSelectCandidateEntry(batchId, candidate.uid, smartTab)
+      } else {
+        onOpenInspector(candidate.uid, smartTab)
+      }
+      if (deskMatRef.current) {
+        deskMatRef.current.scrollTo({
+          top: 0,
+          behavior: prefersReducedMotion() ? 'auto' : 'smooth'
+        })
+      }
+    },
+    [onSelectCandidateEntry, onOpenInspector]
+  )
+
+  const openJobPromptsForTarget = useCallback(
+    (jobTitle?: string | null, platform?: PlatformId) => {
+      lastFocusTriggerRef.current =
+        document.activeElement instanceof HTMLElement ? document.activeElement : null
+      if (onOpenJobPrompts) {
+        onOpenJobPrompts(jobTitle ?? null, platform)
+        return
+      }
+      if (jobTitle && onOpenJobPromptForJob) {
+        onOpenJobPromptForJob(jobTitle, platform)
+      }
+    },
+    [onOpenJobPrompts, onOpenJobPromptForJob]
+  )
+
+  const activeDocMode: WorkbenchDocMode = useMemo(() => {
+    if (!activeCandidate) return 'resume'
+    return resolveEffectiveDocMode(
+      activeCandidate,
+      docModeByUid[activeCandidate.uid],
+      activeArchivedAttachment
+    )
+  }, [activeCandidate, docModeByUid, activeArchivedAttachment])
+
+  const handleSetDocMode = useCallback(
+    (mode: WorkbenchDocMode) => {
+      if (!activeCandidate) return
+      setDocModeByUid((prev) => ({ ...prev, [activeCandidate.uid]: mode }))
+      if (mode === 'pdf' || mode === 'resume') {
+        onChangeInspectorTab(mode)
+      }
+    },
+    [activeCandidate, onChangeInspectorTab]
+  )
+
+  // Live citation click: switch to online resume view if on PDF/raw, highlight & smoothly scroll to quote
+  const pendingScrollCiteRef = useRef<number | null>(null)
+
+  const handleClickCitation = useCallback(
+    (uid: string, citeIndex: number) => {
+      onHighlightCitation(uid, citeIndex)
+      pendingScrollCiteRef.current = citeIndex
+      if (activeDocMode !== 'resume') {
+        setDocModeByUid((prev) => ({ ...prev, [uid]: 'resume' }))
+        onChangeInspectorTab('resume')
+      }
+    },
+    [activeDocMode, onHighlightCitation, onChangeInspectorTab]
+  )
+
+  useEffect(() => {
+    const targetIdx = pendingScrollCiteRef.current
+    if (
+      targetIdx === null ||
+      !activeCandidate ||
+      highlightedCitation?.uid !== activeCandidate.uid ||
+      highlightedCitation?.index !== targetIdx ||
+      activeDocMode !== 'resume'
+    ) {
+      return
+    }
+    const raf = window.requestAnimationFrame(() => {
+      const root = deskMatRef.current
+      if (!root) return
+      const anchor = root.querySelector<HTMLElement>(`[data-cite-index="${targetIdx}"]`)
+      if (anchor) {
+        const anchorRect = anchor.getBoundingClientRect()
+        const rootRect = root.getBoundingClientRect()
+        const targetTop = Math.max(
+          0,
+          root.scrollTop +
+            (anchorRect.top - rootRect.top) -
+            root.clientHeight / 2 +
+            anchorRect.height / 2
+        )
+        root.scrollTo({
+          top: targetTop,
+          behavior: prefersReducedMotion() ? 'auto' : 'smooth'
+        })
+      }
+      pendingScrollCiteRef.current = null
+    })
+    return () => window.cancelAnimationFrame(raf)
+  }, [activeCandidate, highlightedCitation, activeDocMode, activeOriginalResume])
+
+  // Keyboard shortcuts: ↑/↓ (or J/K), E, P, / or ⌘K, Esc
+  useEffect(() => {
+    const handleKeyDown = (e: KeyboardEvent) => {
+      const domModalOpen = Boolean(document.querySelector('[role="dialog"][aria-modal="true"]'))
+      const modalBlocking = anyModalOpen || domModalOpen
+
+      if (e.key === 'Escape') {
+        if (fullscreenPdfOpen) {
+          e.preventDefault()
+          setFullscreenPdfOpen(false)
+          lastFocusTriggerRef.current?.focus()
+          lastFocusTriggerRef.current = null
+          return
+        }
+        if (railDrawerOpen) {
+          e.preventDefault()
+          setRailDrawerOpen(false)
+          lastFocusTriggerRef.current?.focus()
+          lastFocusTriggerRef.current = null
+          return
+        }
+        if (diagOpen && onToggleDiag) {
+          e.preventDefault()
+          onToggleDiag()
+          return
+        }
+        return
+      }
+
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
+        if (modalBlocking) return
+        e.preventDefault()
+        searchInputRef.current?.focus()
+        return
+      }
+
+      if (modalBlocking || isEditableElement(e.target) || effectiveBatches.length === 0) {
+        return
+      }
+
+      if (e.key === '/') {
+        e.preventDefault()
+        searchInputRef.current?.focus()
+        return
+      }
+
+      const lower = e.key.toLowerCase()
+      if (e.key === 'ArrowDown' || lower === 'j') {
+        if (filteredEntries.length === 0) return
+        e.preventDefault()
+        const curIdx = filteredEntries.findIndex((entry) => entry.entryKey === activeEntryKey)
+        const next = filteredEntries[(curIdx + 1) % filteredEntries.length]
+        if (next) {
+          selectCandidateEntry(next.batch.batchId, next.candidate)
+          window.requestAnimationFrame(() => {
+            const el = railListRef.current?.querySelector<HTMLElement>(
+              `[data-cand-entry-key="${CSS.escape(next.entryKey)}"]`
+            )
+            el?.scrollIntoView({ block: 'nearest' })
+          })
+        }
+        return
+      }
+
+      if (e.key === 'ArrowUp' || lower === 'k') {
+        if (filteredEntries.length === 0) return
+        e.preventDefault()
+        const curIdx = filteredEntries.findIndex((entry) => entry.entryKey === activeEntryKey)
+        const prev = filteredEntries[(curIdx - 1 + filteredEntries.length) % filteredEntries.length]
+        if (prev) {
+          selectCandidateEntry(prev.batch.batchId, prev.candidate)
+          window.requestAnimationFrame(() => {
+            const el = railListRef.current?.querySelector<HTMLElement>(
+              `[data-cand-entry-key="${CSS.escape(prev.entryKey)}"]`
+            )
+            el?.scrollIntoView({ block: 'nearest' })
+          })
+        }
+        return
+      }
+
+      if (lower === 'e') {
+        e.preventDefault()
+        setAiExpanded((v) => !v)
+        return
+      }
+
+      if (lower === 'p') {
+        e.preventDefault()
+        if (activeCandidate) {
+          openJobPromptsForTarget(
+            activeCandidate.jobTitle ?? null,
+            activeCandidate.platform ?? fallbackPlatform
+          )
+        } else {
+          openJobPromptsForTarget(null, fallbackPlatform)
+        }
+      }
+    }
+
+    window.addEventListener('keydown', handleKeyDown)
+    return () => window.removeEventListener('keydown', handleKeyDown)
+  }, [
+    anyModalOpen,
+    fullscreenPdfOpen,
+    railDrawerOpen,
+    diagOpen,
+    onToggleDiag,
+    effectiveBatches.length,
+    filteredEntries,
+    activeEntryKey,
+    activeCandidate,
+    selectCandidateEntry,
+    openJobPromptsForTarget,
+    fallbackPlatform
+  ])
+
+  const resetAllFilters = () => {
+    setFilters({
+      platform: 'all',
+      jobTitle: 'all',
+      decision: 'all',
+      onlyWithAttachment: false,
+      onlyWithOriginalResume: false,
+      searchQuery: ''
+    })
+    handleBatchScopeChange('all')
+    onSearchQueryChange?.('')
+  }
+
+  const hasActiveFilters = hasContentFilters || effectiveBatchScope !== 'all'
+
+  const passedDiagCount = diagnostics?.items.filter((i) => i.status === 'pass').length ?? 0
+  const totalDiagCount = diagnostics?.items.length ?? 4
+
+  const dataErTheme = themeMode === 'light' ? 'light' : 'dark'
+  const dataErPaper = themeMode === 'dark-tinted' ? 'tinted' : 'warm'
+
+  // Active candidate derived metadata
+  const activePlatform: PlatformId = activeCandidate?.platform ?? fallbackPlatform
+  const activeHasVerifiedAttachment = activeCandidate
+    ? hasVerifiedOriginalAttachment(activeCandidate, activeArchivedAttachment)
+    : false
+  const activeAttachmentKind: AttachmentFileKind = activeCandidate
+    ? detectAttachmentFileKind(activeCandidate, activeArchivedAttachment)
+    : 'none'
+  const activeAttachmentFilename =
+    activeArchivedAttachment?.filename || activeCandidate?.attachment.filename || '本人附件原件'
+  const activeAttachmentSha =
+    activeArchivedAttachment?.sha256 || activeCandidate?.attachment.sha256 || null
+  const activeAttachmentSize =
+    formatBytesLabel(activeArchivedAttachment?.sizeBytes) ||
+    activeCandidate?.attachment.sizeLabel ||
+    null
+  const activeReadOnly = activeCandidate ? activeCandidate.roundId === null : false
+  const activePrimaryAction = activeCandidate
+    ? resolvePrimaryPushAction(activeCandidate, activeArchivedAttachment)
+    : 'locked_readonly'
+
+  const handleCopyFullText = async () => {
+    if (!activeCandidate) return
+    const text = buildFallbackRawText(activeCandidate, activePlatform, activeOriginalResume)
+    if (!text) return
+    try {
+      await navigator.clipboard.writeText(text)
+      setCopiedFullText(true)
+      window.setTimeout(() => setCopiedFullText(false), 1800)
+    } catch {
+      // Clipboard may be unavailable in restricted contexts
+    }
+  }
+
+  const handleOpenPdfNewWindow = () => {
+    if (!activeCandidate) return
+    lastFocusTriggerRef.current =
+      document.activeElement instanceof HTMLElement ? document.activeElement : null
+    if (attachmentDownloadUrl) {
+      const opened = window.open(attachmentDownloadUrl, '_blank', 'noopener,noreferrer')
+      if (opened) return
+      // Popup blocked fallback -> open in-app fullscreen PDF modal bound to same verified URL
+      setFullscreenPdfOpen(true)
+      return
+    }
+    onOpenAttachmentPreview(activeCandidate)
+  }
+
+  const selectedJobFilterTitle =
+    filters.jobTitle && filters.jobTitle !== 'all' ? filters.jobTitle : null
+  const selectedJobHasPrompt = Boolean(
+    selectedJobFilterTitle &&
+      configuredJobTitles?.has(selectedJobFilterTitle.trim().replace(/\s+/g, ' ').toLowerCase())
+  )
+
+  return (
+    <div
+      className="er-theme-scope flex h-full min-h-0 w-full flex-1 flex-col overflow-hidden"
+      data-er-theme={dataErTheme}
+      data-er-paper={dataErPaper}
+    >
+      <div className="er-workbench" data-testid="editorial-review-workbench">
+        {/* =================================================================
+            1. Unified Top Workspace Bar (~46px)
+            ================================================================= */}
+        <header className="er-topbar">
+          <div className="er-topbar-left">
+            {effectiveBatches.length > 0 && (
+              <button
+                type="button"
+                className="er-btn er-btn-outline er-rail-drawer-btn"
+                onClick={() => {
+                  lastFocusTriggerRef.current =
+                    document.activeElement instanceof HTMLElement ? document.activeElement : null
+                  setRailDrawerOpen((v) => !v)
+                }}
+                aria-expanded={railDrawerOpen}
+                aria-label="打开候选人名单"
+              >
+                <span className="er-rail-drawer-label-wide inline-flex items-center gap-1">
+                  <List className="h-3.5 w-3.5" />
+                  <span>名单 ({filteredUniqueCandidates.length})</span>
+                </span>
+                <span className="er-rail-drawer-label-narrow inline-flex items-center gap-0.5">
+                  <ChevronLeft className="h-3.5 w-3.5" />
+                  <span>名单</span>
+                </span>
+              </button>
+            )}
+
+            <div className="er-brand">
+              <span className="er-brand-mark">知</span>
+              <span className="er-brand-title">招聘审阅台</span>
+              <span className="er-brand-count">
+                {isDemo ? '演练样例' : `${totalUniqueCandidateCount} 人`}
+              </span>
+            </div>
+
+            {effectiveBatches.length > 0 && (
+              <>
+                {/* Capture Batch Timeline Scope Switcher */}
+                <select
+                  data-testid="round-scope-filter"
+                  aria-label="按抓取批次筛选"
+                  value={effectiveBatchScope}
+                  onChange={(e) => handleBatchScopeChange(e.target.value)}
+                  className="er-select-pill"
+                >
+                  <option value="all">
+                    全部抓取批次 ({effectiveBatches.length} 批 · {totalUniqueCandidateCount} 人)
+                  </option>
+                  {effectiveBatches.map((batch) => (
+                    <option key={batch.batchId} value={batch.batchId}>
+                      {formatBatchOptionLabel(batch)}
+                    </option>
+                  ))}
+                </select>
+
+                {/* Job Filter Dropdown */}
+                <select
+                  data-testid="job-title-filter"
+                  aria-label="按岗位筛选"
+                  value={filters.jobTitle ?? 'all'}
+                  onChange={(e) => setFilters((f) => ({ ...f, jobTitle: e.target.value }))}
+                  className="er-select-pill"
+                >
+                  <option value="all">全部岗位 ({scopedUniqueCandidates.length})</option>
+                  {jobOptions.map((opt) => (
+                    <option key={opt.jobTitle} value={opt.jobTitle}>
+                      {opt.jobTitle} ({opt.count})
+                    </option>
+                  ))}
+                </select>
+
+                {/* Quick Job Prompt Shortcut when a specific job is filtered */}
+                {selectedJobFilterTitle && (onOpenJobPrompts || onOpenJobPromptForJob) && (
+                  <button
+                    type="button"
+                    data-testid="job-prompt-shortcut"
+                    onClick={() =>
+                      openJobPromptsForTarget(
+                        selectedJobFilterTitle,
+                        filters.platform !== 'all' ? filters.platform : activePlatform
+                      )
+                    }
+                    className="er-btn er-btn-ai-soft"
+                    title={`编辑「${selectedJobFilterTitle}」的 AI 筛选提示词`}
+                  >
+                    <Sparkles className="h-3 w-3" />
+                    <span>
+                      {selectedJobHasPrompt
+                        ? `「${selectedJobFilterTitle}」提示词`
+                        : `+ 配「${selectedJobFilterTitle}」提示词`}
+                    </span>
+                  </button>
+                )}
+              </>
+            )}
+          </div>
+
+          <div className="er-topbar-right">
+            {/* Batch Push CTA (only visible when valid verified-attachment candidates are checked) */}
+            {selectionSummary.validSelectedUids.length > 0 && (
+              <div className="flex items-center gap-1.5">
+                <button
+                  type="button"
+                  data-testid="batch-push-btn"
+                  onClick={() => onOpenPushPreview()}
+                  title={
+                    selectionSummary.hiddenSelectedCount > 0
+                      ? `已选 ${selectionSummary.validSelectedUids.length} 人（含 ${selectionSummary.hiddenSelectedCount} 人在当前筛选外）`
+                      : `批量推送 ${selectionSummary.validSelectedUids.length} 位已核验原件候选人至知遇`
+                  }
+                  className="er-btn er-btn-primary"
+                >
+                  <Send className="h-3 w-3" />
+                  <span className="tabular-nums">
+                    批量推送知遇 ({selectionSummary.validSelectedUids.length})
+                  </span>
+                </button>
+                <button
+                  type="button"
+                  onClick={onClearSelection}
+                  className="er-btn er-btn-ghost"
+                  title="清空已勾选候选人"
+                >
+                  清空
+                </button>
+              </div>
+            )}
+
+            {/* Job Prompts Modal Entry */}
+            {(onOpenJobPrompts || onOpenJobPromptForJob) && (
+              <button
+                type="button"
+                data-testid="open-job-prompts-btn"
+                onClick={() =>
+                  openJobPromptsForTarget(
+                    activeCandidate?.jobTitle ?? selectedJobFilterTitle ?? null,
+                    activeCandidate?.platform ?? fallbackPlatform
+                  )
+                }
+                title="编辑岗位筛选提示词 (快捷键 P)"
+                className="er-btn er-btn-outline"
+              >
+                <Sparkles className="h-3.5 w-3.5 text-accent-ai" />
+                <span>
+                  岗位提示词{configuredPromptCount > 0 ? ` (${configuredPromptCount})` : ''}
+                </span>
+                <span className="er-kbd">P</span>
+              </button>
+            )}
+
+            {/* Shell Theme Toggle (Dark / Light — paper surface tone is toggled in the doc bar) */}
+            <button
+              type="button"
+              data-testid="desk-theme-toggle"
+              onClick={toggleShellTheme}
+              title={`切换外观主题（当前：${shellThemeLabel(themeMode)}，点击切换${themeMode === 'light' ? '深色' : '浅色'}外观）`}
+              className="er-btn er-btn-ghost"
+            >
+              {themeMode === 'light' ? (
+                <Sun className="h-3.5 w-3.5" />
+              ) : (
+                <Moon className="h-3.5 w-3.5" />
+              )}
+              <span className="text-[11.5px]">{shellThemeLabel(themeMode)}</span>
+            </button>
+
+            {/* Sync / Refresh */}
+            {onSyncTalentPool && (
+              <button
+                type="button"
+                disabled={syncing}
+                onClick={onSyncTalentPool}
+                title="零网络同步本地账本 100% 原始简历并刷新审阅台"
+                className="er-btn er-btn-ghost er-btn-icon"
+                aria-label="同步刷新"
+              >
+                <RefreshCw className={`h-3.5 w-3.5 ${syncing ? 'animate-spin' : ''}`} />
+              </button>
+            )}
+
+            {/* Diagnostics Trigger */}
+            {onToggleDiag && (
+              <button
+                type="button"
+                onClick={onToggleDiag}
+                title="查看本机运行环境与通道诊断"
+                className="er-btn er-btn-ghost"
+              >
+                <span
+                  className={`er-diag-dot ${diagnostics && !diagnostics.allPassed ? 'is-warn' : ''}`}
+                />
+                <span className="tabular-nums text-[11.5px]">
+                  {passedDiagCount}/{totalDiagCount}
+                </span>
+              </button>
+            )}
+
+            {headerAction}
+          </div>
+        </header>
+
+        {/* Demo Mode Subtle Strip */}
+        {isDemo && (
+          <div className="flex shrink-0 items-center justify-between gap-2 border-b border-accent-ai-border bg-accent-ai-soft px-3.5 py-1 text-[11.5px] text-accent-ai">
+            <span>
+              当前为本地演练样例数据（仅内存态，绝不向生产知遇发起真实推送），用于验证阅卷、原件门禁与退出码 4 只读对账。
+            </span>
+            {onExitDemoMode && (
+              <button
+                type="button"
+                onClick={onExitDemoMode}
+                className="er-btn er-btn-sm er-btn-outline shrink-0"
+              >
+                退出演练
+              </button>
+            )}
+          </div>
+        )}
+
+        {/* Non-blocking Sync Feedback Bar */}
+        {syncMessage && (
+          <div className="flex shrink-0 items-center justify-between gap-2 border-b border-border-subtle bg-accent-ai-soft/60 px-3.5 py-1 text-[11.5px] text-text-primary">
+            <span>{syncMessage}</span>
+            {onDismissSyncMessage && (
+              <button
+                type="button"
+                onClick={onDismissSyncMessage}
+                className="text-[11px] text-text-secondary underline hover:text-text-primary"
+              >
+                关闭
+              </button>
+            )}
+          </div>
+        )}
+
+        {/* Collapsible 4-Item Diagnostics Panel */}
+        {diagOpen && (
+          <div className="shrink-0 border-b border-border-default bg-bg-subtle px-4 py-2.5">
+            <div className="mb-2 flex items-center justify-between text-[11px] text-text-muted">
+              <span className="inline-flex items-center gap-1.5 font-semibold tracking-wide uppercase">
+                <Activity className="h-3.5 w-3.5 text-accent-ai" />
+                <span>4 项本机运行环境诊断（Node 24 / 协议 CLI / 知遇授权 / 渠道会话）</span>
+              </span>
+              <div className="flex items-center gap-2">
+                {onRefreshDiag && (
+                  <button
+                    type="button"
+                    disabled={diagLoading}
+                    onClick={onRefreshDiag}
+                    className="er-btn er-btn-sm er-btn-outline"
+                  >
+                    <RefreshCw className={`h-3 w-3 ${diagLoading ? 'animate-spin' : ''}`} />
+                    <span>重新检查</span>
+                  </button>
+                )}
+                {onToggleDiag && (
+                  <button
+                    type="button"
+                    onClick={onToggleDiag}
+                    aria-label="关闭诊断面板"
+                    className="er-btn er-btn-sm er-btn-ghost"
+                  >
+                    <X className="h-3.5 w-3.5" />
+                  </button>
+                )}
+              </div>
+            </div>
+            <div className="grid grid-cols-1 gap-2 md:grid-cols-2">
+              {(diagnostics?.items ?? []).map((item) => (
+                <div
+                  key={item.id}
+                  className="flex items-start gap-2 rounded-md border border-border-subtle bg-bg-canvas p-2 text-[11.5px]"
+                >
+                  {item.status === 'pass' ? (
+                    <CheckCircle2 className="mt-0.5 h-3.5 w-3.5 shrink-0 text-status-success" />
+                  ) : item.status === 'warn' ? (
+                    <AlertCircle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-status-warning" />
+                  ) : (
+                    <XCircle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-status-danger" />
+                  )}
+                  <div className="min-w-0 flex-1">
+                    <div className="font-medium text-text-primary">{item.label}</div>
+                    <div className="text-text-secondary">{item.summary}</div>
+                    {item.remediation && (
+                      <div className="mt-0.5 text-[10.5px] text-text-muted">{item.remediation}</div>
+                    )}
+                  </div>
+                </div>
+              ))}
+            </div>
+          </div>
+        )}
+
+        {/* =================================================================
+            2. Empty State OR Master-Detail Editorial Reading Desk
+            ================================================================= */}
+        {effectiveBatches.length === 0 ? (
+          <div className="er-empty-stage">
+            <div className="er-empty-card">
+              <div className="er-empty-icon">
+                {loading ? (
+                  <Loader2 className="h-5 w-5 animate-spin" />
+                ) : (
+                  <Sparkles className="h-5 w-5" />
+                )}
+              </div>
+              <h2 className="mb-2 text-[16px] font-semibold text-text-primary">
+                {loading ? '正在加载招聘审阅台数据…' : '当前私有工作区暂无已评审候选人'}
+              </h2>
+              <p className="text-[12.5px] leading-relaxed text-text-secondary">
+                AI 寻聘助手在 DeepSeek Harness 主对话区完成跨平台读简历与初筛后，
+                所有候选人及 100% 原始简历留痕将汇聚于此，点击即可直接进入纸面阅卷。
+              </p>
+              <div className="er-starter-grid">
+                <button
+                  type="button"
+                  onClick={onStartQuickSourcing}
+                  className="er-starter-btn"
+                >
+                  <strong className="mb-0.5 block text-[12.5px] font-semibold text-text-primary">
+                    前往 AI 对话区发起寻聘
+                  </strong>
+                  <span className="block text-[11.5px] leading-snug text-text-muted">
+                    在主对话中指定岗位与平台，自动读简历全文并初筛打分
+                  </span>
+                </button>
+                {(onOpenJobPrompts || onOpenJobPromptForJob) && (
+                  <button
+                    type="button"
+                    onClick={() => openJobPromptsForTarget(null, fallbackPlatform)}
+                    className="er-starter-btn"
+                  >
+                    <strong className="mb-0.5 block text-[12.5px] font-semibold text-text-primary">
+                      先配置岗位筛选提示词
+                    </strong>
+                    <span className="block text-[11.5px] leading-snug text-text-muted">
+                      同步四平台在招职位，用 AI 帮写或润色精准评分口径
+                    </span>
+                  </button>
+                )}
+                {onSyncTalentPool && (
+                  <button
+                    type="button"
+                    onClick={onSyncTalentPool}
+                    className="er-starter-btn"
+                  >
+                    <strong className="mb-0.5 block text-[12.5px] font-semibold text-text-primary">
+                      同步本地账本原始简历
+                    </strong>
+                    <span className="block text-[11.5px] leading-snug text-text-muted">
+                      零网络扫描本地留痕目录，立即汇总已有历史候选人
+                    </span>
+                  </button>
+                )}
+                {onLoadDemoRound && (
+                  <button
+                    type="button"
+                    onClick={onLoadDemoRound}
+                    className="er-starter-btn"
+                  >
+                    <strong className="mb-0.5 block text-[12.5px] font-semibold text-text-primary">
+                      加载本地演示轮次（演练）
+                    </strong>
+                    <span className="block text-[11.5px] leading-snug text-text-muted">
+                      预览 PDF 原件、在线简历纸面排版与策略 2 门禁交互
+                    </span>
+                  </button>
+                )}
+              </div>
+            </div>
+          </div>
+        ) : (
+          <div className="er-workspace">
+            {/* Backdrop for narrow slide-over rail */}
+            <div
+              className={`er-rail-backdrop ${railDrawerOpen ? 'is-open' : ''}`}
+              onClick={() => setRailDrawerOpen(false)}
+              aria-hidden="true"
+            />
+
+            {/* ===============================================================
+                Left Minimalist Candidate Rail (320px >=1280, 284px 1040-1279, drawer <=1039)
+                =============================================================== */}
+            <aside
+              className={`er-rail ${railDrawerOpen ? 'is-open' : ''}`}
+              aria-label="候选人筛选与名单"
+            >
+              <div className="er-rail-controls">
+                {/* Search Input (/ or ⌘K) */}
+                <div className="er-search-box">
+                  <Search className="er-search-icon h-3.5 w-3.5" />
+                  <input
+                    ref={searchInputRef}
+                    type="text"
+                    value={filters.searchQuery}
+                    onChange={(e) => {
+                      const next = e.target.value
+                      setFilters((f) => ({ ...f, searchQuery: next }))
+                      onSearchQueryChange?.(next)
+                    }}
+                    placeholder="搜姓名、公司、技能或简历原文…"
+                    aria-label="搜索候选人"
+                    className="er-search-input"
+                  />
+                  {filters.searchQuery ? (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setFilters((f) => ({ ...f, searchQuery: '' }))
+                        onSearchQueryChange?.('')
+                      }}
+                      title="清空搜索"
+                      aria-label="清空搜索"
+                      className="er-search-clear"
+                    >
+                      <X className="h-3 w-3" />
+                    </button>
+                  ) : (
+                    <span className="er-kbd er-search-hint">/</span>
+                  )}
+                </div>
+
+                {/* 4-Platform Light Segmented Strip */}
+                <div className="er-platform-strip" role="group" aria-label="按渠道筛选">
+                  {(
+                    [
+                      ['all', '全部'],
+                      ['liepin', '猎聘'],
+                      ['boss', 'BOSS'],
+                      ['zhilian', '智联'],
+                      ['51job', '51job']
+                    ] as const
+                  ).map(([pid, label]) => (
+                    <button
+                      key={pid}
+                      type="button"
+                      onClick={() => setFilters((f) => ({ ...f, platform: pid }))}
+                      className={`er-seg-btn ${filters.platform === pid ? 'is-active' : ''}`}
+                    >
+                      {label}
+                    </button>
+                  ))}
+                </div>
+
+                {/* Decision Pills + Original Attachment Toggle */}
+                <div className="er-subfilter-row">
+                  <div className="er-decision-pills" role="group" aria-label="按 AI 结论筛选">
+                    {(
+                      [
+                        ['all', '全部'],
+                        ['recommend', '推荐'],
+                        ['review', '待核'],
+                        ['reject', '排除']
+                      ] as const
+                    ).map(([dec, label]) => (
+                      <button
+                        key={dec}
+                        type="button"
+                        onClick={() => setFilters((f) => ({ ...f, decision: dec }))}
+                        className={`er-mini-pill ${filters.decision === dec ? 'is-active' : ''}`}
+                      >
+                        {label}
+                      </button>
+                    ))}
+                  </div>
+
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setFilters((f) => ({ ...f, onlyWithAttachment: !f.onlyWithAttachment }))
+                    }
+                    title="仅显示已核验本人附件原件的候选人"
+                    className={`er-att-toggle ${filters.onlyWithAttachment ? 'is-active' : ''}`}
+                  >
+                    <Paperclip className="h-3 w-3" />
+                    <span>有原件</span>
+                  </button>
+                </div>
+              </div>
+
+              {/* Rail Meta Row */}
+              <div className="er-rail-meta">
+                <span
+                  className="tabular-nums"
+                  title={
+                    filteredEntries.length !== filteredUniqueCandidates.length
+                      ? `当前共 ${filteredBatches.length} 批 · ${filteredUniqueCandidates.length} 位去重候选人（含跨批重复共 ${filteredEntries.length} 条记录）`
+                      : `当前共 ${filteredBatches.length} 批 · ${filteredUniqueCandidates.length} 位候选人`
+                  }
+                >
+                  {filteredBatches.length} 批 · {filteredUniqueCandidates.length} 人
+                </span>
+                <div className="flex items-center gap-2">
+                  {hasActiveFilters && (
+                    <button
+                      type="button"
+                      onClick={resetAllFilters}
+                      className="text-[11px] text-accent-ai hover:underline"
+                    >
+                      重置
+                    </button>
+                  )}
+                  <span className="inline-flex items-center gap-1">
+                    <span className="er-kbd">↑</span>
+                    <span className="er-kbd">↓</span>
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => setRailDrawerOpen(false)}
+                    className="er-btn er-btn-sm er-btn-ghost er-rail-close-btn"
+                    aria-label="收起名单返回阅读"
+                  >
+                    <X className="h-3.5 w-3.5" />
+                  </button>
+                </div>
+              </div>
+
+              {/* Compact Live Running Batch Jump Indicator */}
+              {primaryRunningBatch && (
+                <button
+                  type="button"
+                  data-testid="rail-running-batch-pill"
+                  className="er-live-running-bar"
+                  onClick={() => {
+                    if (
+                      effectiveBatchScope !== 'all' &&
+                      effectiveBatchScope !== primaryRunningBatch.batchId
+                    ) {
+                      handleBatchScopeChange('all')
+                    }
+                    setBatchExpandOverrides((prev) => ({
+                      ...prev,
+                      [primaryRunningBatch.batchId]: true
+                    }))
+                    window.requestAnimationFrame(() => {
+                      const el = railListRef.current?.querySelector<HTMLElement>(
+                        `[data-batch-id="${CSS.escape(primaryRunningBatch.batchId)}"]`
+                      )
+                      el?.scrollIntoView({
+                        block: 'start',
+                        behavior: prefersReducedMotion() ? 'auto' : 'smooth'
+                      })
+                    })
+                  }}
+                  title={`当前第 ${primaryRunningBatch.batchNumber} 批正在运行（${primaryRunningBatch.activityLabel || '正在抓取简历'}），点击跳转并展开`}
+                >
+                  <Loader2 className="er-batch-spinner h-3 w-3 animate-spin" />
+                  <span className="er-live-running-label">
+                    {primaryRunningBatch.activityLabel || '正在抓取简历'} · #
+                    {primaryRunningBatch.batchNumber}
+                  </span>
+                  <span className="er-live-running-count tabular-nums">
+                    已抓 {primaryRunningBatch.candidates.length} 人
+                  </span>
+                </button>
+              )}
+
+              {/* Timeline-Grouped Collapsible Batch Candidate Stream */}
+              <div
+                ref={railListRef}
+                className={`er-candidate-list ${selectionSummary.validSelectedUids.length > 0 ? 'is-batch-active' : ''}`}
+                role="listbox"
+                aria-label="按抓取批次分组的候选人列表"
+              >
+                {filteredBatches.length === 0 ? (
+                  <div className="px-4 py-10 text-center text-[12px] leading-relaxed text-text-muted">
+                    <div>当前筛选条件下暂无匹配候选人</div>
+                    <button
+                      type="button"
+                      onClick={resetAllFilters}
+                      className="er-btn er-btn-outline mt-3"
+                    >
+                      重置全部筛选
+                    </button>
+                  </div>
+                ) : (
+                  filteredBatches.map((batch) => {
+                    const expanded = isBatchExpanded(batch.batchId)
+                    const isRunning = isRunningBatch(batch)
+                    const runningLabel = batch.activityLabel?.trim() || '正在抓取简历'
+                    const batchTimeLabel = formatBatchRelativeTime(
+                      batch.updatedAt || batch.createdAt
+                    )
+                    const batchJobLabel = batch.jobTitle?.trim() || '在线简历抓取'
+                    const isScopedToThisBatch = effectiveBatchScope === batch.batchId
+
+                    return (
+                      <section
+                        key={batch.batchId}
+                        className={`er-batch-group ${expanded ? 'is-expanded' : 'is-collapsed'} ${isRunning ? 'is-running' : ''}`}
+                        data-batch-id={batch.batchId}
+                        data-batch-status={isRunning ? 'running' : 'completed'}
+                        data-testid={`batch-group-${batch.batchNumber}`}
+                      >
+                        <div className={`er-batch-group-header ${isRunning ? 'is-running' : ''}`}>
+                          <button
+                            type="button"
+                            className="er-batch-header-toggle"
+                            aria-expanded={expanded}
+                            onClick={() => toggleBatchExpanded(batch.batchId)}
+                            title={
+                              isRunning
+                                ? `第 ${batch.batchNumber} 批 · ${runningLabel} · ${platformShortLabel(batch.platform)} · ${batchJobLabel} (已抓 ${batch.candidates.length} 人)`
+                                : `第 ${batch.batchNumber} 批 · ${batchTimeLabel || '历史留痕'} · ${platformShortLabel(batch.platform)} · ${batchJobLabel} (${batch.candidates.length}人)`
+                            }
+                          >
+                            <span className="er-batch-chevron" aria-hidden="true">
+                              {expanded ? (
+                                <ChevronDown className="h-3.5 w-3.5" />
+                              ) : (
+                                <ChevronRight className="h-3.5 w-3.5" />
+                              )}
+                            </span>
+                            <span className="er-batch-num tabular-nums">#{batch.batchNumber}</span>
+                            {isRunning ? (
+                              <span
+                                className="er-batch-running-pill"
+                                data-testid={`batch-running-badge-${batch.batchNumber}`}
+                              >
+                                <Loader2 className="er-batch-spinner h-3 w-3 animate-spin" />
+                                <span>{runningLabel}</span>
+                              </span>
+                            ) : (
+                              <>
+                                {batch.isLatest && <span className="er-batch-latest">最新</span>}
+                                {batchTimeLabel && (
+                                  <span className="er-batch-time tabular-nums">
+                                    {batchTimeLabel}
+                                  </span>
+                                )}
+                              </>
+                            )}
+                            <span className="er-batch-platform">
+                              {platformShortLabel(batch.platform)}
+                            </span>
+                            <span className="er-batch-job">{batchJobLabel}</span>
+                            <span className="er-batch-count tabular-nums">
+                              {isRunning
+                                ? batch.candidates.length > 0
+                                  ? `已抓 ${batch.candidates.length} 人`
+                                  : '0 人'
+                                : `(${batch.candidates.length})`}
+                            </span>
+                          </button>
+
+                          <button
+                            type="button"
+                            className="er-batch-scope-btn"
+                            onClick={(e) => {
+                              e.stopPropagation()
+                              handleBatchScopeChange(isScopedToThisBatch ? 'all' : batch.batchId)
+                            }}
+                            title={isScopedToThisBatch ? '返回查看全部抓取批次' : '只看此批候选人'}
+                          >
+                            {isScopedToThisBatch ? '返回全部' : '只看此批'}
+                          </button>
+                        </div>
+
+                        {expanded && (
+                          <div className="er-batch-group-body">
+                            {isRunning && batch.candidates.length === 0 ? (
+                              <div
+                                className="er-batch-running-empty"
+                                data-testid={`batch-running-placeholder-${batch.batchNumber}`}
+                              >
+                                <Loader2 className="er-batch-spinner h-3.5 w-3.5 animate-spin" />
+                                <span>{runningLabel}，抓到的候选人将实时出现在本批次…</span>
+                              </div>
+                            ) : (
+                              batch.candidates.map((c) => {
+                              const candPlatform = c.platform ?? batch.platform ?? fallbackPlatform
+                              const entryKey = toBatchEntryKey(batch.batchId, c.uid)
+                              const isActive = activeEntryKey === entryKey
+                              const canPush = canSelectCandidateForPush(c)
+                              const isChecked = canPush && selectedUids.has(c.uid)
+                              const attKind = detectAttachmentFileKind(c)
+                              const unrated = isUnratedCandidate(c)
+                              const captureTimeLabel = formatCandidateCaptureTime(
+                                c.capturedAt ?? c.originalResumeArchivedAt
+                              )
+                              const line2 =
+                                [c.company, c.currentTitle, c.experienceYears, c.city]
+                                  .filter(Boolean)
+                                  .join(' · ') ||
+                                c.education ||
+                                c.summary
+
+                              let docHint: ReactNode
+                              if (c.pushState.status === 'unknown') {
+                                docHint = (
+                                  <span className="er-cand-doc-hint is-unknown">● 待对账</span>
+                                )
+                              } else if (c.pushState.status === 'succeeded') {
+                                docHint = (
+                                  <span className="er-cand-doc-hint is-pushed">✓ 已推知遇</span>
+                                )
+                              } else if (attKind === 'pdf') {
+                                docHint = (
+                                  <span className="er-cand-doc-hint is-pdf">
+                                    <FileText className="h-3 w-3" />
+                                    <span>PDF 原件</span>
+                                  </span>
+                                )
+                              } else if (attKind === 'word') {
+                                docHint = (
+                                  <span className="er-cand-doc-hint is-pdf">
+                                    <FileText className="h-3 w-3" />
+                                    <span>Word 原件</span>
+                                  </span>
+                                )
+                              } else if (attKind === 'other') {
+                                docHint = (
+                                  <span className="er-cand-doc-hint is-pdf">
+                                    <Paperclip className="h-3 w-3" />
+                                    <span>本人原件</span>
+                                  </span>
+                                )
+                              } else {
+                                docHint = (
+                                  <span className="er-cand-doc-hint is-online">在线简历</span>
+                                )
+                              }
+
+                              return (
+                                <div
+                                  key={entryKey}
+                                  data-cand-uid={c.uid}
+                                  data-cand-entry-key={entryKey}
+                                  role="option"
+                                  aria-selected={isActive}
+                                  tabIndex={0}
+                                  onClick={() => selectCandidateEntry(batch.batchId, c)}
+                                  onKeyDown={(e) => {
+                                    if (e.key === 'Enter' || e.key === ' ') {
+                                      e.preventDefault()
+                                      selectCandidateEntry(batch.batchId, c)
+                                    }
+                                  }}
+                                  className={`er-cand-item ${isActive ? 'is-selected' : ''}`}
+                                >
+                                  {/* Line 1: Checkbox + Name + Platform + Repeat Tag (if >1) + AI Score & Decision */}
+                                  <div className="er-cand-line1">
+                                    <div className="er-cand-id-group">
+                                      {canPush && (
+                                        <button
+                                          type="button"
+                                          aria-label={`勾选 ${c.name} 加入知遇推送`}
+                                          aria-pressed={isChecked}
+                                          title={getCandidateCheckboxTooltip(c)}
+                                          onClick={(e) => {
+                                            e.stopPropagation()
+                                            onToggleSelect(c.uid, !isChecked)
+                                          }}
+                                          className={`er-cand-check ${isChecked ? 'is-checked' : ''}`}
+                                        >
+                                          {isChecked && <Check className="h-2.5 w-2.5 stroke-[3]" />}
+                                        </button>
+                                      )}
+                                      <span className="er-cand-name">{c.name}</span>
+                                      <span className="er-cand-platform">
+                                        {platformShortLabel(candPlatform)}
+                                      </span>
+                                      {(c.occurrenceCount ?? 1) > 1 && (
+                                        <span
+                                          className="er-cand-repeat-pill tabular-nums"
+                                          title={`该候选人共出现在 ${c.occurrenceCount} 个批次中（当前为第 ${c.occurrenceIndex ?? 1} 次抓取快照）`}
+                                        >
+                                          第{c.occurrenceIndex ?? 1}/{c.occurrenceCount}批
+                                        </span>
+                                      )}
+                                    </div>
+
+                                    {unrated ? (
+                                      isRunning ? (
+                                        <div
+                                          className="er-cand-score-wrap is-capturing"
+                                          title="当前批次正在抓取与初筛中"
+                                        >
+                                          <Loader2 className="er-batch-spinner h-3 w-3 animate-spin" />
+                                          <span className="er-cand-capturing-label">
+                                            {batch.activityStage === 'saving_review'
+                                              ? '初筛中'
+                                              : '抓取中'}
+                                          </span>
+                                        </div>
+                                      ) : (
+                                        <div
+                                          className="er-cand-score-wrap"
+                                          title="尚未经 AI 评分（历史留痕）"
+                                        >
+                                          <span className="er-verdict-dot is-unrated" />
+                                          <span className="er-cand-unrated-label">未评</span>
+                                        </div>
+                                      )
+                                    ) : (
+                                      <div
+                                        className="er-cand-score-wrap"
+                                        title={`AI 评分 ${c.score} · ${decisionLabel(c.decision)}`}
+                                      >
+                                        <span className={`er-verdict-dot is-${c.decision}`} />
+                                        <span className="er-cand-score">{c.score}</span>
+                                        <span className="er-cand-dec-text">
+                                          {decisionShortLabel(c.decision)}
+                                        </span>
+                                      </div>
+                                    )}
+                                  </div>
+
+                                  {/* Line 2: Company · Title · Experience/City */}
+                                  <div className="er-cand-line2" title={line2}>
+                                    {line2}
+                                  </div>
+
+                                  {/* Line 3: Job Title + Subtle Capture Time + Original Attachment Micro-Indicator */}
+                                  <div className="er-cand-line3">
+                                    <span className="er-cand-job" title={c.jobTitle || '未归属岗位'}>
+                                      {c.jobTitle || '未归属岗位'}
+                                    </span>
+                                    <span className="er-cand-line3-right">
+                                      {captureTimeLabel && (
+                                        <span className="er-cand-time tabular-nums">
+                                          {captureTimeLabel}
+                                        </span>
+                                      )}
+                                      {docHint}
+                                    </span>
+                                  </div>
+                                </div>
+                              )
+                            })
+                            )}
+                          </div>
+                        )}
+                      </section>
+                    )
+                  })
+                )}
+              </div>
+            </aside>
+
+            {/* ===============================================================
+                Right Resume-First Reading Stage (1fr, >= 70% width at >= 1280px)
+                =============================================================== */}
+            <main className="er-stage" aria-label="简历阅读主舞台">
+              {!activeCandidate ? (
+                <div className="er-desk-mat justify-center text-[13px] text-text-muted">
+                  {primaryRunningBatch ? (
+                    <div className="inline-flex items-center gap-2 text-text-secondary">
+                      <Loader2 className="er-batch-spinner h-4 w-4 animate-spin" />
+                      <span>
+                        {primaryRunningBatch.activityLabel || '正在抓取简历'}
+                        ，抓到的候选人简历将实时出现在左侧批次中…
+                      </span>
+                    </div>
+                  ) : (
+                    '请从左侧选择一位候选人开始阅读原始简历'
+                  )}
+                </div>
+              ) : (
+                <>
+                  {/* 1. Candidate Identity & Primary Action Bar (~52px) */}
+                  <div className="er-stage-header">
+                    <div className="er-stage-identity">
+                      <div className="er-stage-name-row">
+                        <span className="er-stage-name">{activeCandidate.name}</span>
+                        <span className="er-stage-job-chip">
+                          <span>{platformShortLabel(activePlatform)}</span>
+                          {activeCandidate.jobTitle && (
+                            <>
+                              <span className="opacity-40">·</span>
+                              <span>{activeCandidate.jobTitle}</span>
+                            </>
+                          )}
+                        </span>
+                        {(activeCandidate.batchNumber ?? activeBatch?.batchNumber) && (
+                          <span
+                            className={`er-stage-batch-chip tabular-nums ${isRunningBatch(activeBatch) ? 'is-running' : ''}`}
+                            data-testid="stage-batch-provenance"
+                            title={
+                              isRunningBatch(activeBatch)
+                                ? `第 ${activeCandidate.batchNumber ?? activeBatch?.batchNumber} 批正在运行（${activeBatch?.activityLabel || '正在抓取简历'}）`
+                                : (activeCandidate.occurrenceCount ?? 1) > 1
+                                  ? `第 ${activeCandidate.batchNumber ?? activeBatch?.batchNumber} 批抓取快照（该候选人共出现在 ${activeCandidate.occurrenceCount} 个批次中，原件与推送状态跨批共享）`
+                                  : `第 ${activeCandidate.batchNumber ?? activeBatch?.batchNumber} 批抓取快照`
+                            }
+                          >
+                            {isRunningBatch(activeBatch) && (
+                              <Loader2 className="er-batch-spinner h-3 w-3 animate-spin" />
+                            )}
+                            <span>
+                              第 {activeCandidate.batchNumber ?? activeBatch?.batchNumber} 批
+                              {isRunningBatch(activeBatch)
+                                ? ` · ${activeBatch?.activityLabel || '正在抓取简历'}`
+                                : (() => {
+                                    const timeTxt = formatBatchRelativeTime(
+                                      activeCandidate.capturedAt ??
+                                        activeBatch?.updatedAt ??
+                                        activeBatch?.createdAt
+                                    )
+                                    return timeTxt ? ` · ${timeTxt} 抓取` : ''
+                                  })()}
+                            </span>
+                            {(activeCandidate.occurrenceCount ?? 1) > 1 && (
+                              <span className="er-stage-batch-repeat">
+                                · 共出现在 {activeCandidate.occurrenceCount} 个批次
+                              </span>
+                            )}
+                          </span>
+                        )}
+                        {(onOpenJobPrompts || onOpenJobPromptForJob) && (
+                          <button
+                            type="button"
+                            onClick={() =>
+                              openJobPromptsForTarget(
+                                activeCandidate.jobTitle ?? null,
+                                activePlatform
+                              )
+                            }
+                            title={`编辑「${activeCandidate.jobTitle || '当前岗位'}」的 AI 筛选提示词 (快捷键 P)`}
+                            className="er-stage-prompt-link"
+                          >
+                            <Sparkles className="h-3 w-3" />
+                            <span>编辑岗位提示词</span>
+                          </button>
+                        )}
+                      </div>
+
+                      <div className="er-stage-bio">
+                        {buildIdentityBioLine(activeCandidate, activeOriginalResume)}
+                      </div>
+                    </div>
+
+                    {/* Primary Action: Exit-code-4 Lock / Succeeded / Verified Push / Soft Locked Strategy 2 */}
+                    <div className="er-stage-actions">
+                      {activePrimaryAction === 'unknown_reconcile' ? (
+                        <button
+                          type="button"
+                          data-testid="stage-reconcile-btn"
+                          onClick={() => onOpenUnknownReconcile(activeCandidate)}
+                          title={`推送结果未知（退出码 4 · ${activeCandidate.pushState.requestId ?? '已锁定'}），禁止重发，仅允许只读对账`}
+                          className="er-btn er-btn-danger-lock"
+                        >
+                          <ShieldAlert className="h-3.5 w-3.5" />
+                          <span>状态未知 · 只读对账</span>
+                        </button>
+                      ) : activePrimaryAction === 'view_zhiyu_batch' ? (
+                        activeCandidate.pushState.batchId ? (
+                          <button
+                            type="button"
+                            data-testid="stage-zhiyu-batch-btn"
+                            onClick={() => onOpenZhiyuBatch(activeCandidate.pushState.batchId!)}
+                            className="er-btn er-btn-success-ghost"
+                          >
+                            <Check className="h-3.5 w-3.5" />
+                            <span>
+                              知遇查看 #
+                              {activeCandidate.pushState.batchId.length <= 12
+                                ? activeCandidate.pushState.batchId
+                                : activeCandidate.pushState.batchId.slice(-8)}
+                            </span>
+                            <ExternalLink className="h-3 w-3" />
+                          </button>
+                        ) : (
+                          <span className="er-btn er-btn-success-ghost">
+                            <Check className="h-3.5 w-3.5" />
+                            <span>已推知遇</span>
+                          </span>
+                        )
+                      ) : activePrimaryAction === 'pushing' ? (
+                        <button type="button" disabled className="er-btn er-btn-ai-soft">
+                          <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                          <span>推送中…</span>
+                        </button>
+                      ) : activePrimaryAction === 'push_ready' ? (
+                        <button
+                          type="button"
+                          data-testid="stage-push-btn"
+                          onClick={() => onOpenPushPreview([activeCandidate.uid])}
+                          className="er-btn er-btn-primary"
+                        >
+                          <Send className="h-3 w-3" />
+                          <span>推送知遇</span>
+                        </button>
+                      ) : (
+                        <div className="er-policy-gate-wrap">
+                          <button
+                            type="button"
+                            data-testid="stage-push-locked-btn"
+                            aria-disabled="true"
+                            className="er-btn er-btn-disabled-locked"
+                          >
+                            <Lock className="h-3 w-3" />
+                            <span>推送知遇</span>
+                          </button>
+                          <div className="er-policy-tooltip" role="tooltip">
+                            <strong>
+                              {activePrimaryAction === 'locked_readonly'
+                                ? '尚未归属评审轮次，暂不可推送'
+                                : '需本人附件原件方可推送（策略 2）'}
+                            </strong>
+                            {activePrimaryAction === 'locked_readonly'
+                              ? '该候选人来自账本直录，尚未归属具体评审轮次；请先在 AI 对话区完成本轮评审落盘。'
+                              : `当前仅留存${platformDisplayLabel(activePlatform)}在线简历，严禁将在线简历转印伪造成 PDF 上传。在原平台向候选人获取本人附件后，即可一键推送知遇并自动优先预览原件。`}
+                          </div>
+                        </div>
+                      )}
+                    </div>
+                  </div>
+
+                  {/* 2. Collapsible 44px AI Companion Bar */}
+                  <AiCompanionStrip
+                    candidate={activeCandidate}
+                    platform={activePlatform}
+                    readOnlyMode={activeReadOnly}
+                    expanded={aiExpanded}
+                    traceExpanded={traceExpanded}
+                    highlightedCitation={highlightedCitation}
+                    talentDetail={activeTalentDetail}
+                    hasVerifiedAttachment={activeHasVerifiedAttachment}
+                    attachmentFilename={activeAttachmentFilename}
+                    onToggleExpanded={() => setAiExpanded((v) => !v)}
+                    onToggleTrace={() => setTraceExpanded((v) => !v)}
+                    onUpdateCandidate={(patch) =>
+                      onUpdateCandidate(
+                        activeCandidate.uid,
+                        patch,
+                        activeBatch?.batchId ?? activeCandidate.batchId ?? null
+                      )
+                    }
+                    onClickCitation={(citeIndex) =>
+                      handleClickCitation(activeCandidate.uid, citeIndex)
+                    }
+                    onOpenJobPrompts={() =>
+                      openJobPromptsForTarget(activeCandidate.jobTitle ?? null, activePlatform)
+                    }
+                  />
+
+                  {/* 3. Document Control Bar (~40px) */}
+                  <div className="er-doc-bar">
+                    <div className="er-doc-bar-left">
+                      <div className="er-doc-seg" role="tablist" aria-label="简历文档视角切换">
+                        {activeHasVerifiedAttachment && (
+                          <button
+                            type="button"
+                            role="tab"
+                            aria-selected={activeDocMode === 'pdf'}
+                            data-testid="doc-mode-pdf"
+                            onClick={() => handleSetDocMode('pdf')}
+                            className={`er-doc-seg-btn ${activeDocMode === 'pdf' ? 'is-active' : ''}`}
+                          >
+                            <FileText className="h-3 w-3" />
+                            <span>
+                              {activeAttachmentKind === 'word'
+                                ? '原始附件 Word'
+                                : activeAttachmentKind === 'pdf'
+                                  ? '原始附件 PDF'
+                                  : '原始附件'}
+                            </span>
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          role="tab"
+                          aria-selected={activeDocMode === 'resume'}
+                          data-testid="doc-mode-resume"
+                          onClick={() => handleSetDocMode('resume')}
+                          className={`er-doc-seg-btn ${activeDocMode === 'resume' ? 'is-active' : ''}`}
+                        >
+                          <span>在线简历</span>
+                        </button>
+                        <button
+                          type="button"
+                          role="tab"
+                          aria-selected={activeDocMode === 'raw'}
+                          data-testid="doc-mode-raw"
+                          onClick={() => handleSetDocMode('raw')}
+                          className={`er-doc-seg-btn ${activeDocMode === 'raw' ? 'is-active' : ''}`}
+                        >
+                          <span>纯文本</span>
+                        </button>
+                      </div>
+
+                      {activeHasVerifiedAttachment ? (
+                        <span
+                          className="er-doc-caption"
+                          title={
+                            activeAttachmentSha
+                              ? `${activeAttachmentFilename} · SHA-256: ${activeAttachmentSha}`
+                              : activeAttachmentFilename
+                          }
+                        >
+                          {activeAttachmentFilename}
+                          {activeAttachmentSize ? ` · ${activeAttachmentSize}` : ''}
+                        </span>
+                      ) : (
+                        <span className="er-doc-caption">
+                          当前为平台在线简历 · 获取本人附件后将自动优先展示 PDF
+                        </span>
+                      )}
+                    </div>
+
+                    <div className="er-doc-bar-right">
+                      {activeDocMode === 'pdf' && activeHasVerifiedAttachment ? (
+                        <>
+                          {activeAttachmentKind === 'pdf' && (
+                            <>
+                              <div className="er-zoom-group" aria-label="PDF 缩放控制">
+                                <button
+                                  type="button"
+                                  className="er-zoom-btn"
+                                  disabled={pdfZoom <= 75 && !fitWidth}
+                                  onClick={() => {
+                                    setFitWidth(false)
+                                    setPdfZoom((z) => Math.max(75, z - 10))
+                                  }}
+                                  title="缩小"
+                                  aria-label="缩小 PDF"
+                                >
+                                  −
+                                </button>
+                                <span className="er-zoom-label">
+                                  {fitWidth ? '适应' : `${pdfZoom}%`}
+                                </span>
+                                <button
+                                  type="button"
+                                  className="er-zoom-btn"
+                                  disabled={pdfZoom >= 140 && !fitWidth}
+                                  onClick={() => {
+                                    setFitWidth(false)
+                                    setPdfZoom((z) => Math.min(140, z + 10))
+                                  }}
+                                  title="放大"
+                                  aria-label="放大 PDF"
+                                >
+                                  +
+                                </button>
+                              </div>
+                              <button
+                                type="button"
+                                onClick={() => setFitWidth((v) => !v)}
+                                className={`er-btn er-btn-sm ${fitWidth ? 'er-btn-ai-soft' : 'er-btn-ghost'}`}
+                              >
+                                适应页宽
+                              </button>
+                            </>
+                          )}
+                          <button
+                            type="button"
+                            onClick={handleOpenPdfNewWindow}
+                            className="er-btn er-btn-sm er-btn-ghost"
+                          >
+                            <Maximize2 className="h-3 w-3" />
+                            <span>新窗口打开</span>
+                          </button>
+                          {attachmentDownloadUrl ? (
+                            <a
+                              href={attachmentDownloadUrl}
+                              download={activeAttachmentFilename}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              className="er-btn er-btn-sm er-btn-outline"
+                            >
+                              <Download className="h-3 w-3" />
+                              <span>下载原件</span>
+                            </a>
+                          ) : (
+                            <button
+                              type="button"
+                              onClick={() => onOpenAttachmentPreview(activeCandidate)}
+                              className="er-btn er-btn-sm er-btn-outline"
+                            >
+                              <ExternalLink className="h-3 w-3" />
+                              <span>大屏查看</span>
+                            </button>
+                          )}
+                        </>
+                      ) : (
+                        <>
+                          {activeOriginalResume && (
+                            <span
+                              className="er-archival-pill"
+                              title={`100% 原始留痕 · SHA-256: ${activeOriginalResume.responseSha256}`}
+                            >
+                              100% 原始留痕 · {activeOriginalResume.charCount.toLocaleString()} 字
+                            </span>
+                          )}
+                          {themeMode !== 'light' && (
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setThemeMode(
+                                  themeMode === 'dark-warm' ? 'dark-tinted' : 'dark-warm'
+                                )
+                              }
+                              title="切换暗色外壳下的纸面阅读色调"
+                              className="er-btn er-btn-sm er-btn-ghost"
+                            >
+                              {themeMode === 'dark-warm' ? '暖白纸面' : '暗色纸面'}
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            onClick={() => setFitWidth((v) => !v)}
+                            className={`er-btn er-btn-sm ${fitWidth ? 'er-btn-ai-soft' : 'er-btn-ghost'}`}
+                          >
+                            适应页宽
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => void handleCopyFullText()}
+                            className="er-btn er-btn-sm er-btn-outline"
+                          >
+                            {copiedFullText ? (
+                              <>
+                                <Check className="h-3 w-3 text-status-success" />
+                                <span>已复制</span>
+                              </>
+                            ) : (
+                              <>
+                                <Copy className="h-3 w-3" />
+                                <span>复制全文</span>
+                              </>
+                            )}
+                          </button>
+                        </>
+                      )}
+                    </div>
+                  </div>
+
+                  {/* 4. Desk Mat & Resume Canvas */}
+                  <div ref={deskMatRef} className="er-desk-mat">
+                    {activeDocMode === 'pdf' && activeHasVerifiedAttachment ? (
+                      <VerifiedAttachmentViewer
+                        candidate={activeCandidate}
+                        platform={activePlatform}
+                        attachmentKind={activeAttachmentKind}
+                        filename={activeAttachmentFilename}
+                        sha256={activeAttachmentSha}
+                        sizeLabel={activeAttachmentSize}
+                        archivedAt={activeArchivedAttachment?.archivedAt ?? null}
+                        downloadUrl={attachmentDownloadUrl ?? null}
+                        zoom={pdfZoom}
+                        fitWidth={fitWidth}
+                        isDemo={isDemo}
+                        onSwitchToOnline={() => handleSetDocMode('resume')}
+                        onOpenFullscreen={handleOpenPdfNewWindow}
+                      />
+                    ) : activeDocMode === 'raw' ? (
+                      <pre className={`er-raw-fulltext ${fitWidth ? 'is-fit-width' : ''}`}>
+                        <CitedText
+                          text={buildFallbackRawText(
+                            activeCandidate,
+                            activePlatform,
+                            activeOriginalResume
+                          )}
+                          evidence={activeCandidate.evidence}
+                          activeCitationIndex={
+                            highlightedCitation?.uid === activeCandidate.uid
+                              ? highlightedCitation.index
+                              : null
+                          }
+                        />
+                      </pre>
+                    ) : (
+                      <EditorialOnlineResumePaper
+                        candidate={activeCandidate}
+                        platform={activePlatform}
+                        originalResume={activeOriginalResume}
+                        loading={talentDetailLoading}
+                        error={talentDetailError}
+                        fitWidth={fitWidth}
+                        activeCitationIndex={
+                          highlightedCitation?.uid === activeCandidate.uid
+                            ? highlightedCitation.index
+                            : null
+                        }
+                        onRetry={onRetryTalentDetail}
+                        onSwitchToRaw={() => handleSetDocMode('raw')}
+                      />
+                    )}
+                  </div>
+                </>
+              )}
+            </main>
+          </div>
+        )}
+
+        {/* In-App Fullscreen PDF Fallback Modal (when popup is blocked) */}
+        {fullscreenPdfOpen && activeCandidate && attachmentDownloadUrl && (
+          <div
+            className="fixed inset-0 z-50 flex items-center justify-center bg-bg-scrim p-5"
+            onClick={() => {
+              setFullscreenPdfOpen(false)
+              lastFocusTriggerRef.current?.focus()
+              lastFocusTriggerRef.current = null
+            }}
+          >
+            <div
+              role="dialog"
+              aria-modal="true"
+              aria-label={`原始附件全屏阅读：${activeAttachmentFilename}`}
+              className="flex h-[90vh] w-[960px] max-w-full flex-col overflow-hidden rounded-[12px] border border-border-strong bg-bg-elevated shadow-2xl"
+              onClick={(e) => e.stopPropagation()}
+            >
+              <div className="flex shrink-0 items-center justify-between gap-2 border-b border-border-default px-4 py-3">
+                <div className="flex min-w-0 items-center gap-2">
+                  <FileText className="h-4 w-4 shrink-0 text-accent-ai" />
+                  <strong className="truncate text-[13.5px] text-text-primary">
+                    {activeAttachmentFilename}
+                  </strong>
+                  {activeAttachmentSha && (
+                    <span className="font-mono shrink-0 rounded bg-status-success-bg px-1.5 py-0.5 text-[10.5px] text-status-success">
+                      SHA {activeAttachmentSha.slice(0, 12)}
+                    </span>
+                  )}
+                </div>
+                <div className="flex items-center gap-2">
+                  <a
+                    href={attachmentDownloadUrl}
+                    download={activeAttachmentFilename}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="er-btn er-btn-sm er-btn-outline"
+                  >
+                    <Download className="h-3 w-3" />
+                    <span>下载原件</span>
+                  </a>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setFullscreenPdfOpen(false)
+                      lastFocusTriggerRef.current?.focus()
+                      lastFocusTriggerRef.current = null
+                    }}
+                    aria-label="关闭全屏预览"
+                    className="er-btn er-btn-sm er-btn-ghost er-btn-icon"
+                  >
+                    <X className="h-4 w-4" />
+                  </button>
+                </div>
+              </div>
+              <div className="min-h-0 flex-1 bg-bg-desk-mat p-4">
+                <iframe
+                  src={attachmentDownloadUrl}
+                  title={activeAttachmentFilename}
+                  className="h-full w-full rounded-md border border-border-default bg-white"
+                />
+              </div>
+            </div>
+          </div>
+        )}
+      </div>
+    </div>
+  )
+}
+
+function buildIdentityBioLine(
+  c: ReviewCandidate,
+  originalResume: ArchivedOriginalResume | null
+): string {
+  const b = originalResume?.structured.baseInfo
+  const parts = [
+    b?.sex,
+    b?.age ? `${b.age}岁` : null,
+    b?.workYears || c.experienceYears,
+    c.education,
+    b?.company || c.company,
+    b?.title || c.currentTitle,
+    b?.city || c.city,
+    b?.salary || c.salary,
+    b?.workStatus
+  ].filter(Boolean)
+  if (parts.length > 0) return parts.join(' · ')
+  return c.uid
+}
+
+/* ============================================================================
+   Subcomponent 1: Live RAG Citation Text Highlighter
+   ============================================================================ */
+function CitedText({
+  text,
+  evidence,
+  activeCitationIndex
+}: {
+  text: string
+  evidence: readonly CandidateEvidence[]
+  activeCitationIndex: number | null
+}) {
+  const segments = useMemo(
+    () => splitTextWithCitations(text, evidence, activeCitationIndex),
+    [text, evidence, activeCitationIndex]
+  )
+  return (
+    <>
+      {segments.map((seg, idx) =>
+        seg.citationIndex !== null ? (
+          <mark
+            key={idx}
+            data-cite-index={seg.citationIndex}
+            className={`er-cite-anchor ${seg.isActive ? 'is-active' : ''}`}
+          >
+            {seg.text}
+          </mark>
+        ) : (
+          <span key={idx}>{seg.text}</span>
+        )
+      )}
+    </>
+  )
+}
+
+/* ============================================================================
+   Subcomponent 2: Collapsible 44px AI Companion Bar
+   ============================================================================ */
+interface AiCompanionStripProps {
+  candidate: ReviewCandidate
+  platform: PlatformId
+  readOnlyMode: boolean
+  expanded: boolean
+  traceExpanded: boolean
+  highlightedCitation: { uid: string; index: number } | null
+  talentDetail: TalentPoolCandidateDetail | null
+  hasVerifiedAttachment: boolean
+  attachmentFilename: string
+  onToggleExpanded: () => void
+  onToggleTrace: () => void
+  onUpdateCandidate: (patch: { decision?: CandidateDecision; draftReason?: string }) => void
+  onClickCitation: (citeIndex: number) => void
+  onOpenJobPrompts: () => void
+}
+
+function AiCompanionStrip({
+  candidate: c,
+  platform,
+  readOnlyMode,
+  expanded,
+  traceExpanded,
+  highlightedCitation,
+  talentDetail,
+  hasVerifiedAttachment,
+  attachmentFilename,
+  onToggleExpanded,
+  onToggleTrace,
+  onUpdateCandidate,
+  onClickCitation,
+  onOpenJobPrompts
+}: AiCompanionStripProps) {
+  const evaluationHistory = talentDetail?.profile.evaluations ?? []
+  const originalResume = talentDetail?.originalResume ?? null
+  const unrated = isUnratedCandidate(c)
+
+  return (
+    <section className="er-ai-strip" aria-label="AI 初筛伴随摘要">
+      {/* Compact 44px Collapsed Header Bar */}
+      <div className="er-ai-strip-bar">
+        <div className="er-ai-strip-left">
+          <span className={`er-ai-score-badge ${unrated ? 'is-unrated' : `is-${c.decision}`}`}>
+            {unrated ? '未评' : `AI ${c.score} · ${decisionShortLabel(c.decision)}`}
+          </span>
+          <div className="er-ai-takeaway" title={c.summary}>
+            <strong>{c.summary}</strong>
+            {c.gaps[0] && <span className="er-ai-gap-inline">· 待核：{c.gaps[0]}</span>}
+          </div>
+        </div>
+
+        <div className="er-ai-strip-right">
+          {/* Inline 3-State HR Decision Switcher (active when not read-only) */}
+          {!readOnlyMode && (
+            <div className="er-override-seg" role="group" aria-label="人工改判">
+              {(
+                [
+                  ['recommend', '推荐'],
+                  ['review', '待核'],
+                  ['reject', '排除']
+                ] as const
+              ).map(([dec, label]) => (
+                <button
+                  key={dec}
+                  type="button"
+                  onClick={() => onUpdateCandidate({ decision: dec })}
+                  className={`er-override-btn is-${dec} ${c.decision === dec ? 'is-active' : ''}`}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
+          )}
+
+          <button
+            type="button"
+            data-testid="toggle-ai-evidence-btn"
+            aria-expanded={expanded}
+            onClick={onToggleExpanded}
+            className="er-btn er-btn-sm er-btn-outline"
+            title="展开或收起 AI 原文依据溯源与人工批注 (快捷键 E)"
+          >
+            <span>
+              {expanded ? '收起依据' : `展开依据 (${c.evidence.length})`}
+            </span>
+            <span className="er-kbd">E</span>
+            {expanded ? <ChevronUp className="h-3 w-3" /> : <ChevronDown className="h-3 w-3" />}
+          </button>
+
+          <button
+            type="button"
+            onClick={onOpenJobPrompts}
+            className="er-btn er-btn-sm er-btn-ghost"
+            title="调整当前岗位筛选提示词 (快捷键 P)"
+          >
+            <Sparkles className="h-3 w-3 text-accent-ai" />
+            <span>调提示词</span>
+            <span className="er-kbd">P</span>
+          </button>
+        </div>
+      </div>
+
+      {/* Expandable Evidence & Gaps Drawer */}
+      {expanded && (
+        <div className="er-ai-drawer" data-testid="ai-evidence-drawer">
+          <div className="er-ai-drawer-grid">
+            {/* Left Column: Verbatim Citations + Trace/History Capsule */}
+            <div>
+              <div className="er-ai-col-title">
+                <span>AI 逐字原文溯源（点击编号跳转高亮下方在线简历）</span>
+              </div>
+
+              {c.evidence.length === 0 ? (
+                <div className="er-evidence-card text-text-muted">
+                  暂无结构化原文摘录，可直接阅读下方完整简历核验。
+                </div>
+              ) : (
+                <div className="er-evidence-list">
+                  {c.evidence.map((ev, idx) => {
+                    const citeIndex = idx + 1
+                    const isHighlighted =
+                      highlightedCitation?.uid === c.uid &&
+                      highlightedCitation?.index === citeIndex
+                    return (
+                      <div
+                        key={`${c.uid}-ev-${citeIndex}`}
+                        className={`er-evidence-card ${isHighlighted ? 'is-highlighted' : ''}`}
+                      >
+                        <div className="er-evidence-claim">
+                          <button
+                            type="button"
+                            data-testid={`cite-btn-${citeIndex}`}
+                            onClick={() => onClickCitation(citeIndex)}
+                            title="点击切换至在线简历并定位高亮该逐字原文"
+                            className={`er-cite-badge ${isHighlighted ? 'is-active' : ''}`}
+                          >
+                            [{citeIndex}]
+                          </button>
+                          <span>{ev.claim}</span>
+                        </div>
+                        <div className="er-evidence-quote">“{ev.sourceQuote}”</div>
+                      </div>
+                    )
+                  })}
+                </div>
+              )}
+
+              {/* Collapsible Trace & Cross-Round Evaluation History */}
+              <div className="er-trace-capsule">
+                <button
+                  type="button"
+                  onClick={onToggleTrace}
+                  className="er-trace-head"
+                  aria-expanded={traceExpanded}
+                >
+                  <span className="inline-flex items-center gap-1.5">
+                    <span className="text-status-success">●</span>
+                    <span>
+                      留痕校验 · {platformShortLabel(platform)}
+                      {evaluationHistory.length > 0
+                        ? ` · 跨 ${evaluationHistory.length} 轮评审`
+                        : ''}
+                    </span>
+                  </span>
+                  <span>{traceExpanded ? '收起 ▴' : '详情 ▾'}</span>
+                </button>
+                {traceExpanded && (
+                  <div className="er-trace-body">
+                    <div>round_id: {c.roundId ?? 'talent_pool_readonly'}</div>
+                    <div>
+                      original_resume_sha256:{' '}
+                      {originalResume?.responseSha256 || c.originalResumeSha256 || '未归档'}
+                    </div>
+                    <div>
+                      attachment_verified:{' '}
+                      {hasVerifiedAttachment
+                        ? `true (${attachmentFilename})`
+                        : 'false (policy_2_locked)'}
+                    </div>
+                    {evaluationHistory.length > 0 && (
+                      <div className="mt-2 space-y-1 border-t border-border-subtle pt-2 font-sans">
+                        <div className="inline-flex items-center gap-1 text-[10.5px] font-semibold text-text-primary">
+                          <History className="h-3 w-3 text-accent-ai" />
+                          <span>历史评审留痕</span>
+                        </div>
+                        {evaluationHistory.map((ev) => (
+                          <div
+                            key={`${ev.roundId}-${ev.evaluatedAt}`}
+                            className="flex items-center justify-between gap-2 text-[11px]"
+                          >
+                            <span className="truncate text-text-primary">
+                              {ev.jobTitle} · {ev.score}分 ({decisionShortLabel(ev.decision)})
+                            </span>
+                            <span className="shrink-0 font-mono text-[10px] text-text-muted">
+                              {formatArchiveTimestamp(ev.evaluatedAt)}
+                            </span>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                )}
+              </div>
+            </div>
+
+            {/* Right Column: Gaps + Editable Draft Reason + Prompt Tweak Link */}
+            <div>
+              <div className="er-ai-col-title">
+                <span>风险缺项与推荐理由</span>
+                <span className="font-normal normal-case text-status-success">
+                  {readOnlyMode ? '留痕只读' : '自动持久化'}
+                </span>
+              </div>
+
+              <div className="er-gap-list">
+                {c.gaps.length > 0 ? (
+                  c.gaps.map((gap, idx) => (
+                    <div key={`${c.uid}-gap-${idx}`} className="er-gap-item">
+                      <span className="text-status-warning">•</span>
+                      <span>{gap}</span>
+                    </div>
+                  ))
+                ) : (
+                  <div className="er-gap-item text-status-success">
+                    <span>✓</span>
+                    <span>未发现硬性缺项，核心学历与履历均已匹配简历原文。</span>
+                  </div>
+                )}
+              </div>
+
+              <textarea
+                value={c.draftReason}
+                readOnly={readOnlyMode}
+                onChange={(e) => onUpdateCandidate({ draftReason: e.target.value })}
+                placeholder="补充人工审阅批注或推送知遇推荐理由…"
+                aria-label="推荐理由草稿"
+                className="er-note-area"
+              />
+
+              <div className="mt-2 flex items-center justify-between gap-2">
+                <span className="text-[11px] text-text-muted">
+                  {readOnlyMode ? '当前为账本只读留痕' : '修改实时保存至本地轮次'}
+                </span>
+                <button
+                  type="button"
+                  onClick={onOpenJobPrompts}
+                  className="er-stage-prompt-link"
+                >
+                  判偏了？微调「{c.jobTitle || '该岗位'}」提示词 →
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+    </section>
+  )
+}
+
+/* ============================================================================
+   Subcomponent 3: Verified Original Attachment Viewer (PDF + Word + Fallback)
+   ============================================================================ */
+interface VerifiedAttachmentViewerProps {
+  candidate: ReviewCandidate
+  platform: PlatformId
+  attachmentKind: AttachmentFileKind
+  filename: string
+  sha256: string | null
+  sizeLabel: string | null
+  archivedAt: string | null
+  downloadUrl: string | null
+  zoom: number
+  fitWidth: boolean
+  isDemo: boolean
+  onSwitchToOnline: () => void
+  onOpenFullscreen: () => void
+}
+
+function VerifiedAttachmentViewer({
+  candidate,
+  platform,
+  attachmentKind,
+  filename,
+  sha256,
+  sizeLabel,
+  archivedAt,
+  downloadUrl,
+  zoom,
+  fitWidth,
+  isDemo,
+  onSwitchToOnline,
+  onOpenFullscreen
+}: VerifiedAttachmentViewerProps) {
+  // Verified Original PDF with real verified attachment stream URL
+  if (attachmentKind === 'pdf' && downloadUrl) {
+    const scaledWidthPx = Math.round(816 * (zoom / 100))
+    const scaledMinHeightPx = Math.round(980 * (zoom / 100))
+
+    return (
+      <div className="er-pdf-frame-shell">
+        <iframe
+          src={downloadUrl}
+          title={filename}
+          className="er-pdf-iframe"
+          style={{
+            width: fitWidth ? '100%' : `${scaledWidthPx}px`,
+            maxWidth: fitWidth ? '100%' : zoom <= 100 ? '100%' : 'none',
+            height: `${Math.max(scaledMinHeightPx, 680)}px`
+          }}
+        />
+      </div>
+    )
+  }
+
+  // Verified Original Word attachment (.doc/.docx) — clean Word original state, NEVER forge online resume into PDF
+  if (attachmentKind === 'word') {
+    return (
+      <div className="er-attachment-card" data-testid="word-attachment-viewer">
+        <div className="mb-4 flex items-start justify-between gap-4 border-b border-[var(--paper-rule)] pb-4">
+          <div className="min-w-0">
+            <div className="mb-1 inline-flex items-center gap-1.5 rounded bg-status-success-bg px-2 py-0.5 text-[11px] font-medium text-status-success">
+              <FileText className="h-3.5 w-3.5" />
+              <span>本人原始 Word 附件已核验</span>
+            </div>
+            <h2 className="mt-1.5 break-all text-[17px] font-bold text-[var(--paper-ink)]">
+              {filename}
+            </h2>
+            <div className="mt-1 flex flex-wrap items-center gap-3 font-mono text-[11.5px] text-[var(--paper-ink-muted)]">
+              {sizeLabel && <span>大小：{sizeLabel}</span>}
+              {sha256 && <span>SHA-256：{sha256.slice(0, 16)}…</span>}
+              {archivedAt && <span>归档于 {formatArchiveTimestamp(archivedAt)}</span>}
+            </div>
+          </div>
+        </div>
+
+        <p className="mb-5 text-[13px] leading-relaxed text-[var(--paper-ink-secondary)]">
+          该候选人已归档本人原始 Word 简历文件（<span className="font-mono">{filename}</span>）。
+          为遵循策略 2 原件真实性约定，系统完整保留原始 Word 字节供推送知遇与本机下载审阅，
+          不会将在线简历伪造转印为 PDF。您可以直接下载原 Word 文件，或一键阅读完整在线简历排版。
+        </p>
+
+        <div className="flex flex-wrap items-center gap-2.5">
+          {downloadUrl && (
+            <a
+              href={downloadUrl}
+              download={filename}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="er-btn er-btn-primary"
+            >
+              <Download className="h-3.5 w-3.5" />
+              <span>下载原 Word 文件</span>
+            </a>
+          )}
+          <button
+            type="button"
+            onClick={onSwitchToOnline}
+            className="er-btn er-btn-outline"
+          >
+            <FileText className="h-3.5 w-3.5" />
+            <span>阅读在线简历</span>
+          </button>
+        </div>
+      </div>
+    )
+  }
+
+  // Fallback for Demo Mode verified PDF or non-PDF verified attachment without inline iframe URL
+  return (
+    <div className="er-attachment-card" data-testid="attachment-fallback-viewer">
+      <div className="mb-4 flex items-start justify-between gap-4 border-b border-[var(--paper-rule)] pb-4">
+        <div className="min-w-0">
+          <div className="mb-1 inline-flex items-center gap-1.5 rounded bg-status-success-bg px-2 py-0.5 text-[11px] font-medium text-status-success">
+            <FileText className="h-3.5 w-3.5" />
+            <span>
+              {isDemo
+                ? '演示样例 PDF 原件 · 非候选人真实原件'
+                : '本人附件原件已通过 SHA-256 核验'}
+            </span>
+          </div>
+          <h2 className="mt-1.5 break-all text-[17px] font-bold text-[var(--paper-ink)]">
+            {filename}
+          </h2>
+          <div className="mt-1 flex flex-wrap items-center gap-3 font-mono text-[11.5px] text-[var(--paper-ink-muted)]">
+            <span>{platformDisplayLabel(platform)}</span>
+            {sizeLabel && <span>{sizeLabel}</span>}
+            {sha256 && <span>SHA {sha256.slice(0, 14)}…</span>}
+            {archivedAt && <span>归档于 {formatArchiveTimestamp(archivedAt)}</span>}
+          </div>
+        </div>
+      </div>
+
+      <div className="mb-5 space-y-2 text-[13px] leading-relaxed text-[var(--paper-ink-secondary)]">
+        <p className="font-medium text-[var(--paper-ink)]">
+          {candidate.name}
+          {candidate.currentTitle ? ` · ${candidate.currentTitle}` : ''}
+          {candidate.company ? `（${candidate.company}）` : ''}
+        </p>
+        {candidate.summary && <p>{candidate.summary}</p>}
+        {candidate.resumeBlocks && candidate.resumeBlocks.length > 0 && (
+          <div className="mt-3 space-y-2 border-t border-[var(--paper-rule)] pt-3">
+            {candidate.resumeBlocks.map((b, idx) => (
+              <div key={idx}>
+                <div className="font-semibold text-[var(--paper-ink)]">
+                  {b.org} <span className="font-mono text-[11px] font-normal text-[var(--paper-ink-muted)]">({b.period})</span>
+                </div>
+                <div className="mt-0.5 whitespace-pre-wrap">{b.detail}</div>
+              </div>
+            ))}
+          </div>
+        )}
+      </div>
+
+      <div className="flex flex-wrap items-center gap-2.5">
+        {downloadUrl ? (
+          <a
+            href={downloadUrl}
+            download={filename}
+            target="_blank"
+            rel="noopener noreferrer"
+            className="er-btn er-btn-primary"
+          >
+            <Download className="h-3.5 w-3.5" />
+            <span>下载原始附件</span>
+          </a>
+        ) : (
+          <button
+            type="button"
+            onClick={onOpenFullscreen}
+            className="er-btn er-btn-primary"
+          >
+            <Maximize2 className="h-3.5 w-3.5" />
+            <span>打开原件预览窗口</span>
+          </button>
+        )}
+        <button type="button" onClick={onSwitchToOnline} className="er-btn er-btn-outline">
+          切换至在线简历对照
+        </button>
+      </div>
+    </div>
+  )
+}
+
+/* ============================================================================
+   Subcomponent 4: A4 Editorial Paper Online Resume (100% Untruncated)
+   ============================================================================ */
+interface EditorialOnlineResumePaperProps {
+  candidate: ReviewCandidate
+  platform: PlatformId
+  originalResume: ArchivedOriginalResume | null
+  loading: boolean
+  error: string | null
+  fitWidth: boolean
+  activeCitationIndex: number | null
+  onRetry?: () => void
+  onSwitchToRaw: () => void
+}
+
+function EditorialOnlineResumePaper({
+  candidate: c,
+  platform,
+  originalResume,
+  loading,
+  error,
+  fitWidth,
+  activeCitationIndex,
+  onRetry,
+  onSwitchToRaw
+}: EditorialOnlineResumePaperProps) {
+  if (loading && !originalResume) {
+    return (
+      <article
+        className={`er-resume-paper ${fitWidth ? 'is-fit-width' : ''}`}
+        aria-label="正在加载完整在线简历"
+      >
+        <div className="flex items-center justify-center gap-2.5 py-16 text-[13px] text-[var(--paper-ink-secondary)]">
+          <Loader2 className="h-4 w-4 animate-spin text-accent-ai" />
+          <span>正在加载 100% 原始在线简历留痕…</span>
+        </div>
+      </article>
+    )
+  }
+
+  if (error && !originalResume) {
+    return (
+      <article
+        className={`er-resume-paper ${fitWidth ? 'is-fit-width' : ''}`}
+        aria-label="简历读取失败降级视图"
+      >
+        <div className="er-paper-header">
+          <div>
+            <h1 className="er-paper-name">{c.name}</h1>
+            <div className="er-paper-meta-row">
+              <span>{platformDisplayLabel(platform)}</span>
+              {c.company && <span>{c.company}</span>}
+              {c.currentTitle && <span>{c.currentTitle}</span>}
+              {c.city && <span>{c.city}</span>}
+            </div>
+          </div>
+        </div>
+        <div className="mb-4 rounded-md border border-status-warning-border bg-status-warning-bg px-3.5 py-2.5 text-[12.5px] text-status-warning">
+          完整在线简历详情读取失败：{error}。下方保留基础摘要，未提供字段不作补全。
+        </div>
+        {c.summary && <p className="er-paper-body mb-4">{c.summary}</p>}
+        <div className="flex flex-wrap items-center gap-2">
+          {onRetry && (
+            <button type="button" onClick={onRetry} className="er-btn er-btn-primary">
+              <RefreshCw className="h-3.5 w-3.5" />
+              <span>重新读取</span>
+            </button>
+          )}
+          <button type="button" onClick={onSwitchToRaw} className="er-btn er-btn-outline">
+            查看可用文本
+          </button>
+        </div>
+      </article>
+    )
+  }
+
+  if (!originalResume) {
+    // Fallback Editorial Paper when 100% structured archive is not yet present (e.g. demo or summary-only round)
+    return (
+      <article
+        className={`er-resume-paper ${fitWidth ? 'is-fit-width' : ''}`}
+        aria-label="在线简历纸面视图"
+      >
+        <div className="er-paper-header">
+          <div>
+            <h1 className="er-paper-name">{c.name}</h1>
+            <div className="er-paper-meta-row">
+              {[c.experienceYears, c.education, c.city, c.salary]
+                .filter(Boolean)
+                .map((item, idx) => (
+                  <span key={idx}>{item}</span>
+                ))}
+            </div>
+            {(c.company || c.currentTitle) && (
+              <div className="er-paper-meta-row mt-1 font-medium text-[var(--paper-ink)]">
+                <span>{[c.company, c.currentTitle].filter(Boolean).join(' · ')}</span>
+              </div>
+            )}
+          </div>
+          <div className="er-paper-source-stamp">
+            <span className="er-paper-source-badge">
+              {platformDisplayLabel(platform)}在线简历摘要
+            </span>
+            <div>尚未归档完整结构化原文</div>
+          </div>
+        </div>
+
+        {c.summary && (
+          <section className="er-paper-section">
+            <div className="er-paper-section-title">
+              <span>核心履历摘要</span>
+            </div>
+            <div className="er-paper-body">
+              <CitedText
+                text={c.summary}
+                evidence={c.evidence}
+                activeCitationIndex={activeCitationIndex}
+              />
+            </div>
+          </section>
+        )}
+
+        {c.resumeBlocks && c.resumeBlocks.length > 0 && (
+          <section className="er-paper-section">
+            <div className="er-paper-section-title">
+              <span>已提取工作经历</span>
+              <span className="er-paper-section-count">{c.resumeBlocks.length} 段</span>
+            </div>
+            {c.resumeBlocks.map((b, idx) => (
+              <div key={`${c.uid}-blk-${idx}`} className="er-paper-entry">
+                <div className="er-paper-entry-head">
+                  <span className="er-paper-entry-org">{b.org}</span>
+                  <span className="er-paper-entry-period">{b.period}</span>
+                </div>
+                <div className="er-paper-body">
+                  <CitedText
+                    text={b.detail}
+                    evidence={c.evidence}
+                    activeCitationIndex={activeCitationIndex}
+                  />
+                </div>
+              </div>
+            ))}
+          </section>
+        )}
+
+        {c.rawResumeText && (
+          <section className="er-paper-section">
+            <div className="er-paper-section-title">
+              <span>已留存简历原文</span>
+            </div>
+            <div className="er-paper-body">
+              <CitedText
+                text={c.rawResumeText}
+                evidence={c.evidence}
+                activeCitationIndex={activeCitationIndex}
+              />
+            </div>
+          </section>
+        )}
+      </article>
+    )
+  }
+
+  // Full 100% Untruncated Structured Original Online Resume on A4 Editorial Paper
+  const s = originalResume.structured
+  const b = s.baseInfo
+  const firstWant = s.jobWants[0] ?? null
+
+  return (
+    <article
+      className={`er-resume-paper ${fitWidth ? 'is-fit-width' : ''}`}
+      aria-label="完整原始在线简历"
+    >
+      {/* 1. 基本信息 */}
+      <div className="er-paper-header">
+        <div>
+          <h1 className="er-paper-name">{b.name || c.name}</h1>
+          <div className="er-paper-meta-row">
+            {[
+              b.sex,
+              b.age ? `${b.age}岁` : null,
+              b.workYears || c.experienceYears,
+              b.city || c.city,
+              b.workStatus
+            ]
+              .filter(Boolean)
+              .map((item, idx) => (
+                <span key={idx}>{item}</span>
+              ))}
+          </div>
+          {(b.company || b.title || b.industry || b.salary) && (
+            <div className="er-paper-meta-row mt-1.5 font-medium text-[var(--paper-ink)]">
+              <span>{[b.company, b.title].filter(Boolean).join(' · ')}</span>
+              {b.industry && (
+                <span className="font-normal text-[var(--paper-ink-muted)]">{b.industry}</span>
+              )}
+              {b.salary && (
+                <span className="font-normal text-[var(--paper-ink-muted)]">{b.salary}</span>
+              )}
+            </div>
+          )}
+        </div>
+        <div className="er-paper-source-stamp">
+          <span className="er-paper-source-badge">
+            {platformDisplayLabel(platform)}在线简历 · 100% 原始留痕
+          </span>
+          {originalResume.archivedAt && (
+            <div>归档于 {formatArchiveTimestamp(originalResume.archivedAt)}</div>
+          )}
+          <div className="font-mono text-[10px]">
+            SHA {originalResume.responseSha256.slice(0, 12)}
+          </div>
+        </div>
+      </div>
+
+      {/* 2. 求职意向 */}
+      {(s.jobWants.length > 0 || s.intentionSummary) && (
+        <div className="er-paper-intent-box">
+          {firstWant && (
+            <>
+              <div className="er-intent-kv">
+                <span>期望岗位</span>
+                <strong>{firstWant.titles.join(' / ') || '未提供'}</strong>
+              </div>
+              <div className="er-intent-kv">
+                <span>期望城市</span>
+                <strong>{firstWant.cities.join('、') || '未提供'}</strong>
+              </div>
+              <div className="er-intent-kv">
+                <span>期望薪资</span>
+                <strong>{firstWant.salary || '未提供'}</strong>
+              </div>
+            </>
+          )}
+          {s.jobWants.slice(1).map((w, idx) => (
+            <div key={idx} className="er-intent-kv col-span-full">
+              <span>补充求职意向 {idx + 2}</span>
+              <strong>
+                {[
+                  w.titles.join(' / '),
+                  w.cities.join('、'),
+                  w.industries.join('、'),
+                  w.salary
+                ]
+                  .filter(Boolean)
+                  .join(' · ')}
+              </strong>
+            </div>
+          ))}
+          {s.intentionSummary && (
+            <div className="er-intent-kv col-span-full">
+              <span>平台求职状态</span>
+              <strong>{s.intentionSummary}</strong>
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* 3. 平台亮点 / 风险 */}
+      {(s.brights.length > 0 || s.risks.length > 0) && (
+        <div className="er-paper-callouts">
+          {s.brights.map((item, idx) => (
+            <div key={`bright-${idx}`} className="er-paper-callout is-bright">
+              <strong className="text-[var(--paper-ink)]">平台亮点：</strong>
+              {item}
+            </div>
+          ))}
+          {s.risks.map((item, idx) => (
+            <div key={`risk-${idx}`} className="er-paper-callout is-risk">
+              <strong className="text-[var(--paper-ink)]">核验提示：</strong>
+              {item}
+            </div>
+          ))}
+        </div>
+      )}
+
+      {/* 4. 教育经历 (ALL) */}
+      {s.eduExperiences.length > 0 && (
+        <section className="er-paper-section">
+          <div className="er-paper-section-title">
+            <span>教育经历</span>
+            <span className="er-paper-section-count">{s.eduExperiences.length} 段</span>
+          </div>
+          {s.eduExperiences.map((edu, idx) => (
+            <div key={`edu-${idx}`} className="er-paper-entry">
+              <div className="er-paper-entry-head">
+                <div>
+                  <span className="er-paper-entry-org">
+                    <CitedText
+                      text={edu.school}
+                      evidence={c.evidence}
+                      activeCitationIndex={activeCitationIndex}
+                    />
+                  </span>
+                  {(edu.major || edu.degree) && (
+                    <span className="er-paper-entry-role">
+                      <CitedText
+                        text={[edu.major, edu.degree].filter(Boolean).join(' · ')}
+                        evidence={c.evidence}
+                        activeCitationIndex={activeCitationIndex}
+                      />
+                    </span>
+                  )}
+                </div>
+                {edu.period && <span className="er-paper-entry-period">{edu.period}</span>}
+              </div>
+              {(edu.isFullTime || edu.tags.length > 0 || edu.tips) && (
+                <div className="er-paper-entry-sub">
+                  {edu.isFullTime && <span className="er-paper-chip">统招</span>}
+                  {edu.tags.map((t, tIdx) => (
+                    <span key={tIdx} className="er-paper-chip">
+                      {t}
+                    </span>
+                  ))}
+                  {edu.tips && <span>{edu.tips}</span>}
+                </div>
+              )}
+            </div>
+          ))}
+        </section>
+      )}
+
+      {/* 5. 工作经历 (ALL — 100% Untruncated) */}
+      {s.workExperiences.length > 0 && (
+        <section className="er-paper-section">
+          <div className="er-paper-section-title">
+            <span>工作经历</span>
+            <span className="er-paper-section-count">
+              {s.workExperiences.length} 段 · 原文不截断
+            </span>
+          </div>
+          {s.workExperiences.map((w, idx) => (
+            <div key={`work-${idx}`} className="er-paper-entry">
+              <div className="er-paper-entry-head">
+                <div>
+                  <span className="er-paper-entry-org">
+                    <CitedText
+                      text={w.company}
+                      evidence={c.evidence}
+                      activeCitationIndex={activeCitationIndex}
+                    />
+                  </span>
+                  {w.title && (
+                    <span className="er-paper-entry-role">
+                      <CitedText
+                        text={w.title}
+                        evidence={c.evidence}
+                        activeCitationIndex={activeCitationIndex}
+                      />
+                    </span>
+                  )}
+                </div>
+                {w.period && (
+                  <span className="er-paper-entry-period">
+                    {w.period}
+                    {w.duration ? ` (${w.duration})` : ''}
+                  </span>
+                )}
+              </div>
+              {(w.industry || w.companyScale || w.companyKind || w.subordinate) && (
+                <div className="er-paper-entry-sub">
+                  {[
+                    w.industry,
+                    w.companyScale,
+                    w.companyKind,
+                    w.subordinate ? `下属 ${w.subordinate}` : null
+                  ]
+                    .filter(Boolean)
+                    .join(' · ')}
+                </div>
+              )}
+              {w.duty && (
+                <div className="er-paper-body">
+                  <CitedText
+                    text={w.duty}
+                    evidence={c.evidence}
+                    activeCitationIndex={activeCitationIndex}
+                  />
+                </div>
+              )}
+              {w.tips && (
+                <div className="mt-1 text-[12px] text-[var(--paper-ink-muted)]">{w.tips}</div>
+              )}
+            </div>
+          ))}
+        </section>
+      )}
+
+      {/* 6. 项目经历 (ALL — 100% Untruncated) */}
+      {s.projectExperiences.length > 0 && (
+        <section className="er-paper-section">
+          <div className="er-paper-section-title">
+            <span>项目经历</span>
+            <span className="er-paper-section-count">
+              {s.projectExperiences.length} 项 · 原文不截断
+            </span>
+          </div>
+          {s.projectExperiences.map((p, idx) => (
+            <div key={`proj-${idx}`} className="er-paper-entry">
+              <div className="er-paper-entry-head">
+                <div>
+                  <span className="er-paper-entry-org">
+                    <CitedText
+                      text={p.name}
+                      evidence={c.evidence}
+                      activeCitationIndex={activeCitationIndex}
+                    />
+                  </span>
+                  {p.role && <span className="er-paper-entry-role">{p.role}</span>}
+                </div>
+                {p.period && (
+                  <span className="er-paper-entry-period">
+                    {p.period}
+                    {p.duration ? ` (${p.duration})` : ''}
+                  </span>
+                )}
+              </div>
+              {p.company && <div className="er-paper-entry-sub">{p.company}</div>}
+              <div className="er-paper-body space-y-1.5">
+                {p.descr && (
+                  <div>
+                    <span className="er-paper-label">项目描述：</span>
+                    <CitedText
+                      text={p.descr}
+                      evidence={c.evidence}
+                      activeCitationIndex={activeCitationIndex}
+                    />
+                  </div>
+                )}
+                {p.duty && (
+                  <div>
+                    <span className="er-paper-label">个人职责：</span>
+                    <CitedText
+                      text={p.duty}
+                      evidence={c.evidence}
+                      activeCitationIndex={activeCitationIndex}
+                    />
+                  </div>
+                )}
+                {p.achievement && (
+                  <div>
+                    <span className="er-paper-label">项目业绩：</span>
+                    <CitedText
+                      text={p.achievement}
+                      evidence={c.evidence}
+                      activeCitationIndex={activeCitationIndex}
+                    />
+                  </div>
+                )}
+              </div>
+            </div>
+          ))}
+        </section>
+      )}
+
+      {/* 7. 技能与自我评价（含语言、证书、科研、论文与附加信息） */}
+      {(s.selfDescr ||
+        s.tags.length > 0 ||
+        s.languages.length > 0 ||
+        s.credentialNames.length > 0 ||
+        s.researchExperiences.length > 0 ||
+        s.paperAchievements.length > 0 ||
+        s.additionalInfo) && (
+        <section className="er-paper-section">
+          <div className="er-paper-section-title">
+            <span>专业技能与自我评价</span>
+          </div>
+          {s.tags.length > 0 && (
+            <div className="er-paper-tags">
+              {s.tags.map((tag, idx) => (
+                <span key={`tag-${idx}`} className="er-paper-tag">
+                  {tag}
+                </span>
+              ))}
+            </div>
+          )}
+          {s.selfDescr && (
+            <div className="er-paper-body mb-3">
+              <CitedText
+                text={s.selfDescr}
+                evidence={c.evidence}
+                activeCitationIndex={activeCitationIndex}
+              />
+            </div>
+          )}
+          <div className="er-paper-body space-y-1.5 text-[12.5px]">
+            {s.languages.length > 0 && (
+              <div>
+                <span className="er-paper-label">语言能力：</span>
+                {s.languages.join('、')}
+              </div>
+            )}
+            {s.credentialNames.length > 0 && (
+              <div>
+                <span className="er-paper-label">资格证书：</span>
+                {s.credentialNames.join('、')}
+              </div>
+            )}
+            {s.researchExperiences.length > 0 && (
+              <div>
+                <div className="er-paper-label">科研经历：</div>
+                {s.researchExperiences.map((item, idx) => (
+                  <div key={`res-${idx}`}>
+                    •{' '}
+                    <CitedText
+                      text={item}
+                      evidence={c.evidence}
+                      activeCitationIndex={activeCitationIndex}
+                    />
+                  </div>
+                ))}
+              </div>
+            )}
+            {s.paperAchievements.length > 0 && (
+              <div>
+                <div className="er-paper-label">论文与成果：</div>
+                {s.paperAchievements.map((item, idx) => (
+                  <div key={`pap-${idx}`}>
+                    •{' '}
+                    <CitedText
+                      text={item}
+                      evidence={c.evidence}
+                      activeCitationIndex={activeCitationIndex}
+                    />
+                  </div>
+                ))}
+              </div>
+            )}
+            {s.additionalInfo && (
+              <div>
+                <span className="er-paper-label">附加信息：</span>
+                <CitedText
+                  text={s.additionalInfo}
+                  evidence={c.evidence}
+                  activeCitationIndex={activeCitationIndex}
+                />
+              </div>
+            )}
+          </div>
+        </section>
+      )}
+    </article>
+  )
+}

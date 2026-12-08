@@ -1,0 +1,973 @@
+import fs from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
+import type { PlatformId, PreExecuteGuardDecision } from '../shared/types.js'
+import type { ChannelSessionCoordinator } from './services/channel-coordinator.js'
+import type { CliExecutionResult } from './services/node-cli-runner.js'
+
+export const LOCAL_READONLY_TOOLS = new Set([
+  'recruit_job_prompt_get',
+  'recruit_liepin_cursors',
+  'recruit_channel_cursors',
+  'recruit_workbench_import_resumes'
+])
+
+export const LIEPIN_READONLY_NETWORK_TOOLS = new Set([
+  'recruit_liepin_whoami',
+  'recruit_liepin_jobs',
+  'recruit_liepin_quota',
+  'recruit_liepin_recommend',
+  'recruit_liepin_search',
+  'recruit_liepin_resume',
+  'recruit_liepin_attachments'
+])
+
+export const CHANNEL_READONLY_NETWORK_TOOLS = new Set([
+  'recruit_channel_whoami',
+  'recruit_channel_jobs',
+  'recruit_channel_quota',
+  'recruit_channel_recommend',
+  'recruit_channel_search',
+  'recruit_channel_resume',
+  'recruit_channel_attachments',
+  'recruit_channel_inbox',
+  'recruit_channel_conversations',
+  'recruit_channel_history',
+  'recruit_channel_download'
+])
+
+const KNOWN_PLATFORM_SET = new Set<PlatformId>(['liepin', 'boss', 'zhilian', '51job'])
+
+function platformLabel(platform: PlatformId): string {
+  switch (platform) {
+    case 'liepin':
+      return '猎聘'
+    case 'boss':
+      return 'BOSS直聘'
+    case 'zhilian':
+      return '智联招聘'
+    case '51job':
+      return '前程无忧'
+  }
+}
+
+export function fullResumeRequiredErrorCode(platform: PlatformId): string {
+  switch (platform) {
+    case 'liepin':
+      return 'LIEPIN_FULL_RESUME_REQUIRED_BEFORE_GREET'
+    case 'boss':
+      return 'BOSS_FULL_RESUME_REQUIRED_BEFORE_GREET'
+    case 'zhilian':
+      return 'ZHILIAN_FULL_RESUME_REQUIRED_BEFORE_GREET'
+    case '51job':
+      return '51JOB_FULL_RESUME_REQUIRED_BEFORE_GREET'
+  }
+}
+
+const LIEPIN_TOOL_ACTION_LABELS: Readonly<Record<string, string>> = {
+  recruit_liepin_whoami: '正在核验猎聘登录账号身份',
+  recruit_liepin_jobs: '正在拉取猎聘在招职位列表',
+  recruit_liepin_quota: '正在查询猎聘商业权益额度',
+  recruit_liepin_recommend: '正在拉取猎聘推荐候选人',
+  recruit_liepin_search: '正在按条件检索猎聘候选人',
+  recruit_liepin_resume: '正在读取猎聘候选人完整在线简历',
+  recruit_liepin_attachments: '正在查询猎聘候选人附件原件信息'
+}
+
+export function describePlatformToolAction(platform: PlatformId, toolName: string): string {
+  const clean = toolName.trim()
+  if (platform === 'liepin' && LIEPIN_TOOL_ACTION_LABELS[clean]) {
+    return LIEPIN_TOOL_ACTION_LABELS[clean]
+  }
+  const label = platformLabel(platform)
+  if (/whoami/i.test(clean)) return `正在核验${label}登录账号身份`
+  if (/jobs/i.test(clean)) return `正在拉取${label}在招职位列表`
+  if (/quota/i.test(clean)) return `正在查询${label}商业权益额度`
+  if (/recommend/i.test(clean)) return `正在拉取${label}推荐候选人`
+  if (/inbox/i.test(clean)) return `正在查看${label}未读沟通名单`
+  if (/conversations/i.test(clean)) return `正在查看${label}沟通会话列表`
+  if (/history/i.test(clean)) return `正在读取${label}候选人聊天记录`
+  if (/download/i.test(clean)) return `正在下载${label}附件简历原件`
+  if (/request[_-]?attachment/i.test(clean)) return `AI 正在执行${label}索要附件原件操作`
+  if (/mark[_-]?read/i.test(clean)) return `AI 正在执行${label}会话标记已读操作`
+  if (/search/i.test(clean)) return `正在按条件检索${label}候选人`
+  if (/resume/i.test(clean)) return `正在读取${label}候选人完整在线简历`
+  if (/greet|contact-batch/i.test(clean)) return `AI 正在执行${label}打招呼操作`
+  if (/send/i.test(clean)) return `AI 正在执行${label}沟通发消息操作`
+  if (/attachment/i.test(clean)) return `AI 正在执行${label}附件原件操作`
+  if (/job/i.test(clean)) return `AI 正在执行${label}职位管理操作`
+  return `AI 正在执行${label}寻聘任务`
+}
+
+export function describeLiepinToolAction(toolName: string): string {
+  return describePlatformToolAction('liepin', toolName)
+}
+
+const FORBIDDEN_DIRECT_TOOL_PATTERNS: ReadonlyArray<{ code: string; regex: RegExp; label: string }> =
+  [
+    {
+      code: 'FORBIDDEN_ZHIYU_WRITE_TOOL',
+      regex: /^screening[_-]?upload[_-]?(?:batch|material)$/i,
+      label: '知遇远端写入工具（仅允许在审阅中台经 HR 预览确认触发）'
+    },
+    {
+      code: 'FORBIDDEN_REVERSE_COOKIE_WRITE',
+      regex: /(?:cookies?[_.-]?set|set[_-]?cookies?)/i,
+      label: '反向写入浏览器 Cookie'
+    }
+  ]
+
+const FORBIDDEN_COMMAND_PATTERNS: ReadonlyArray<{ code: string; regex: RegExp; label: string }> = [
+  {
+    code: 'FORBIDDEN_SHELL_ZHIYU_WRITE',
+    regex: /\b(?:screening_upload_batch|screening_upload_material)\b/i,
+    label: '知遇静默写入调用（必须由 HR 在审阅中台显式确认）'
+  },
+  {
+    code: 'FORBIDDEN_REVERSE_COOKIE_WRITE',
+    regex: /\bcookies\s*\.\s*set\b|\bsetCookies\s*\(/i,
+    label: '反向注入浏览器 Cookie（严禁违反单向同步红线）'
+  }
+]
+
+const PLATFORM_CLI_PATTERNS: ReadonlyArray<{ platform: PlatformId; regex: RegExp }> = [
+  {
+    platform: 'liepin',
+    regex: /\b(?:recruit-liepin(?:\.mjs)?|liepin\/(?:bin\/recruit-liepin|scripts\/cli)\.mjs)\b/i
+  },
+  {
+    platform: 'boss',
+    regex: /\b(?:recruit-boss(?:\.mjs)?|boss\/bin\/recruit-boss\.mjs)\b/i
+  },
+  {
+    platform: 'zhilian',
+    regex: /\b(?:recruit-zhilian(?:\.mjs)?|zhilian\/bin\/recruit-zhilian\.mjs)\b/i
+  },
+  {
+    platform: '51job',
+    regex: /\b(?:recruit-51job(?:\.mjs)?|51job\/bin\/recruit-51job\.mjs)\b/i
+  }
+]
+
+const PLATFORM_CLI_OFFLINE_ONLY_RE =
+  /\b(?:capabilities|doctor|workspace\s+(?:init|check|status|bootstrap|configure|new-run|clear-hold|clear-stop)|ledger\s+(?:cursors|status|export|migrate|replay)|api\s+(?:list|plan|har)|search\s+(?:schema|build|validate|dictionary|preset|apply)|conversations\s+schema)\b/i
+const PLATFORM_CLI_NETWORK_SUBCOMMAND_RE =
+  /\b(?:whoami|jobs|quota|recommend|resume|resume-batch|attachments|download|conversations(?!\s+schema\b)|inbox|history|unread|greet|contact-batch|round\s+contacts|send|send-message|request-attachment|accept-attachment|mark-read|reconcile|handoff|job[\s-]+(?:create|publish|online|end|offline|delete|edit|prepare|detail|publish-draft|republish|authorize|list|reconcile)|workspace\s+bind|search(?!\s+(?:schema|build|validate|dictionary|preset|apply)))\b/i
+
+const SHELL_LIKE_TOOL_NAME_RE =
+  /^(?:bash|bash_persistent|pwsh|pwsh_persistent|powershell|run_code|sh|zsh|shell|exec|execute|terminal|cmd|run_command|run_shell|command_execution|shell_exec|run_terminal)$/i
+
+function isShellLikeTool(toolName: string): boolean {
+  const normalized = toolName.trim().toLowerCase()
+  if (SHELL_LIKE_TOOL_NAME_RE.test(normalized)) return true
+  return /(?:^|[_.-])(?:bash|pwsh|powershell|shell|exec|terminal|command|run_code)(?:$|[_.-])/.test(
+    normalized
+  )
+}
+
+function collectInspectableStrings(value: unknown, acc: string[], depth = 0): void {
+  if (depth > 6 || value == null) return
+  if (typeof value === 'string') {
+    if (value.trim()) acc.push(value)
+    return
+  }
+  if (Array.isArray(value)) {
+    for (const item of value) {
+      collectInspectableStrings(item, acc, depth + 1)
+    }
+    return
+  }
+  if (typeof value === 'object') {
+    for (const val of Object.values(value as Record<string, unknown>)) {
+      collectInspectableStrings(val, acc, depth + 1)
+    }
+  }
+}
+
+export function detectForbiddenWriteInText(
+  text: string
+): { matched: false } | { matched: true; code: string; label: string } {
+  if (!text) return { matched: false }
+  for (const rule of FORBIDDEN_COMMAND_PATTERNS) {
+    if (rule.regex.test(text)) {
+      return { matched: true, code: rule.code, label: rule.label }
+    }
+  }
+  return { matched: false }
+}
+
+function matchPlatformCliInText(text: string): PlatformId | null {
+  for (const item of PLATFORM_CLI_PATTERNS) {
+    if (item.regex.test(text)) return item.platform
+  }
+  return null
+}
+
+export function detectShellPlatformCliInvocation(
+  toolName: string,
+  args?: Record<string, unknown> | unknown
+): PlatformId | null {
+  if (!isShellLikeTool(toolName)) return null
+  const argStrings: string[] = []
+  collectInspectableStrings(args, argStrings)
+  const joined = argStrings.join('\n')
+  if (!joined) return null
+
+  const platform = matchPlatformCliInText(joined)
+  if (!platform) return null
+
+  if (/(?:^|\s)(?:--help|-h)(?:\s|$)/.test(joined) && !/&&|;|\|/.test(joined)) {
+    return null
+  }
+  if (
+    PLATFORM_CLI_OFFLINE_ONLY_RE.test(joined) &&
+    !PLATFORM_CLI_NETWORK_SUBCOMMAND_RE.test(joined)
+  ) {
+    return null
+  }
+  return platform
+}
+
+export function isShellLiepinCliInvocation(
+  toolName: string,
+  args?: Record<string, unknown> | unknown
+): boolean {
+  return detectShellPlatformCliInvocation(toolName, args) === 'liepin'
+}
+
+export function describeShellPlatformCliAction(
+  platform: PlatformId,
+  args?: Record<string, unknown> | unknown
+): string {
+  const label = platformLabel(platform)
+  const argStrings: string[] = []
+  collectInspectableStrings(args, argStrings)
+  const joined = argStrings.join('\n')
+  if (/\b(?:greet|contact-batch|round\s+contacts)\b/i.test(joined)) {
+    return `AI 正在通过 CLI 执行${label}打招呼操作`
+  }
+  if (/\b(?:send|send-message)\b/i.test(joined)) {
+    return `AI 正在通过 CLI 执行${label}沟通发消息操作`
+  }
+  if (/\b(?:request-attachment|accept-attachment|download|attachments)\b/i.test(joined)) {
+    return `AI 正在通过 CLI 执行${label}附件原件操作`
+  }
+  if (
+    /\bjob[\s-]+(?:create|publish|online|end|offline|delete|edit|prepare|detail|publish-draft|republish|authorize|list|reconcile)\b/i.test(
+      joined
+    )
+  ) {
+    return `AI 正在通过 CLI 执行${label}职位管理操作`
+  }
+  if (/\bworkspace\s+bind\b/i.test(joined)) {
+    return `AI 正在通过 CLI 执行${label}工作区账号绑定`
+  }
+  if (/\b(?:recommend|search|resume)\b/i.test(joined)) {
+    return `AI 正在通过 CLI 执行${label}寻聘与简历读取`
+  }
+  return `AI 正在通过 CLI 执行${label}网络操作`
+}
+
+export function describeShellLiepinCliAction(args?: Record<string, unknown> | unknown): string {
+  return describeShellPlatformCliAction('liepin', args)
+}
+
+export function detectChannelMutexPlatform(
+  toolName: string,
+  args?: Record<string, unknown> | unknown
+): PlatformId | null {
+  const clean = (toolName || '').trim()
+  if (LOCAL_READONLY_TOOLS.has(clean)) {
+    return null
+  }
+  const argObj =
+    args && typeof args === 'object' && !Array.isArray(args)
+      ? (args as Record<string, unknown>)
+      : null
+
+  // Offline `recruit_channel_search({ platform, schemaOnly: true })` and
+  // `recruit_channel_conversations({ platform, action: 'schema' })` make zero network calls
+  if (clean === 'recruit_channel_search' && argObj?.schemaOnly === true) {
+    return null
+  }
+  if (clean === 'recruit_channel_conversations' && argObj?.action === 'schema') {
+    return null
+  }
+
+  if (LIEPIN_READONLY_NETWORK_TOOLS.has(clean) || /^recruit[_-]?liepin[_-]/i.test(clean)) {
+    return 'liepin'
+  }
+  if (/^recruit[_-]?boss[_-]/i.test(clean)) {
+    return 'boss'
+  }
+  if (/^recruit[_-]?zhilian[_-]/i.test(clean)) {
+    return 'zhilian'
+  }
+  if (/^recruit[_-]?51job[_-]/i.test(clean)) {
+    return '51job'
+  }
+  if (CHANNEL_READONLY_NETWORK_TOOLS.has(clean) || /^recruit[_-]?channel[_-]/i.test(clean)) {
+    const rawPlat = typeof argObj?.platform === 'string' ? argObj.platform.trim() : ''
+    if (KNOWN_PLATFORM_SET.has(rawPlat as PlatformId)) {
+      return rawPlat as PlatformId
+    }
+    return 'liepin'
+  }
+  return detectShellPlatformCliInvocation(clean, args)
+}
+
+export function isChannelMutexInvocation(
+  toolName: string,
+  args?: Record<string, unknown> | unknown
+): boolean {
+  return detectChannelMutexPlatform(toolName, args) !== null
+}
+
+export function isLiepinChannelMutexInvocation(
+  toolName: string,
+  args?: Record<string, unknown> | unknown
+): boolean {
+  return detectChannelMutexPlatform(toolName, args) === 'liepin'
+}
+
+export type LiepinGreetExecuteTarget =
+  | { isGreetExecute: false }
+  | {
+      isGreetExecute: true
+      candidateRef: string | null
+      parseError?: string
+    }
+
+export type PlatformGreetExecuteTarget =
+  | { isGreetExecute: false }
+  | {
+      isGreetExecute: true
+      platform: PlatformId
+      candidateRef: string | null
+      candidateRefs?: string[]
+      parseError?: string
+    }
+
+function tokenizeShellCommand(command: string): string[] {
+  const tokens: string[] = []
+  let current = ''
+  let quote: '"' | "'" | null = null
+  let escaping = false
+
+  for (let i = 0; i < command.length; i += 1) {
+    const ch = command[i]
+    if (escaping) {
+      current += ch
+      escaping = false
+      continue
+    }
+    if (ch === '\\' && quote !== "'") {
+      escaping = true
+      continue
+    }
+    if (quote) {
+      if (ch === quote) {
+        quote = null
+      } else {
+        current += ch
+      }
+      continue
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch
+      continue
+    }
+    if (/\s/.test(ch)) {
+      if (current.length > 0) {
+        tokens.push(current)
+        current = ''
+      }
+      continue
+    }
+    if (ch === '&' || ch === ';' || ch === '|') {
+      if (current.length > 0) {
+        tokens.push(current)
+        current = ''
+      }
+      if ((ch === '&' || ch === '|') && command[i + 1] === ch) {
+        tokens.push(ch + ch)
+        i += 1
+      } else {
+        tokens.push(ch)
+      }
+      continue
+    }
+    current += ch
+  }
+  if (current.length > 0) {
+    tokens.push(current)
+  }
+  return tokens
+}
+
+function hasDynamicShellSyntax(value: string): boolean {
+  return /\$\{|\$[A-Za-z_@*#?!0-9]|\$\(|`/.test(value)
+}
+
+function expandTildePath(rawPath: string): string {
+  const trimmed = rawPath.trim()
+  if (trimmed === '~') return os.homedir()
+  if (trimmed.startsWith('~/') || trimmed.startsWith('~\\')) {
+    return path.join(os.homedir(), trimmed.slice(2))
+  }
+  return trimmed
+}
+
+function extractRefsFromObject(obj: Record<string, unknown>): string[] {
+  const refs: string[] = []
+  const pushStr = (v: unknown) => {
+    if (typeof v === 'string' && v.trim()) refs.push(v.trim())
+    else if (typeof v === 'number' && Number.isFinite(v)) refs.push(String(v))
+  }
+  const inspectCandidateObj = (cand: Record<string, unknown>) => {
+    pushStr(
+      cand.candidateRef ??
+        cand.uid ??
+        cand.rawUid ??
+        cand.geekId ??
+        cand.securityId ??
+        cand.resumeNumber
+    )
+  }
+
+  inspectCandidateObj(obj)
+  for (const nestedKey of ['input', 'candidate', 'plan'] as const) {
+    const nested = obj[nestedKey]
+    if (nested && typeof nested === 'object' && !Array.isArray(nested)) {
+      inspectCandidateObj(nested as Record<string, unknown>)
+    }
+  }
+  for (const arrKey of ['candidates', 'items', 'contacts', 'actions', 'entries'] as const) {
+    const arr = obj[arrKey]
+    if (Array.isArray(arr)) {
+      for (const item of arr) {
+        if (item && typeof item === 'object' && !Array.isArray(item)) {
+          const itemObj = item as Record<string, unknown>
+          if (itemObj.candidate && typeof itemObj.candidate === 'object' && !Array.isArray(itemObj.candidate)) {
+            inspectCandidateObj(itemObj.candidate as Record<string, unknown>)
+          } else {
+            inspectCandidateObj(itemObj)
+          }
+        }
+      }
+    }
+  }
+  return [...new Set(refs)]
+}
+
+function readCandidateRefsFromJsonFile(
+  rawFilePath: string,
+  baseDir?: string
+): { candidateRef: string | null; candidateRefs?: string[]; parseError?: string } {
+  const cleaned = rawFilePath.trim()
+  if (!cleaned || hasDynamicShellSyntax(cleaned)) {
+    return { candidateRef: null, parseError: '含动态变量或无法静态解析的 --input/--plan 路径' }
+  }
+  const expanded = expandTildePath(cleaned)
+  const resolved = path.isAbsolute(expanded)
+    ? expanded
+    : path.resolve(baseDir || process.cwd(), expanded)
+  try {
+    const stat = fs.lstatSync(resolved)
+    if (!stat.isFile() || stat.size > 2 * 1024 * 1024) {
+      return { candidateRef: null, parseError: `输入文件无效或超过大小上限：${cleaned}` }
+    }
+    const raw = fs.readFileSync(resolved, 'utf8')
+    const parsed = JSON.parse(raw) as unknown
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      return { candidateRef: null, parseError: `输入 JSON 根结构无效：${cleaned}` }
+    }
+    const refs = extractRefsFromObject(parsed as Record<string, unknown>)
+    if (refs.length === 0) {
+      return {
+        candidateRef: null,
+        parseError: `输入 JSON 文件缺少 candidateRef/uid/securityId/resumeNumber 字段：${cleaned}`
+      }
+    }
+    return { candidateRef: refs[0], candidateRefs: refs }
+  } catch {
+    return { candidateRef: null, parseError: `无法读取或解析输入文件：${cleaned}` }
+  }
+}
+
+/**
+ * Detects `greet --execute`, `contact-batch --execute`, and `round contacts --execute` across
+ * ALL 4 platforms (`liepin` / `boss` / `zhilian` / `51job`) as well as direct `recruit_*_greet`
+ * tools, extracting target `candidateRef` / `uid` list for the mandatory full-online-resume gate.
+ * Fail-closed: if execute is detected but target cannot be resolved, returns `candidateRef: null`.
+ */
+export function extractPlatformGreetExecuteTarget(
+  toolName: string,
+  args?: Record<string, unknown> | unknown
+): PlatformGreetExecuteTarget {
+  const cleanToolName = (toolName || '').trim()
+
+  // 1. Direct `recruit_{liepin,boss,zhilian,51job,channel}_greet` tool call
+  const directMatch = /^recruit[_-]?(liepin|boss|zhilian|51job|channel)[_-]?greet$/i.exec(
+    cleanToolName
+  )
+  if (directMatch) {
+    const argObj =
+      args && typeof args === 'object' && !Array.isArray(args)
+        ? (args as Record<string, unknown>)
+        : null
+    if (argObj?.execute === false) {
+      return { isGreetExecute: false }
+    }
+    const rawPlat = directMatch[1].toLowerCase()
+    const platform: PlatformId =
+      rawPlat === 'channel'
+        ? KNOWN_PLATFORM_SET.has(String(argObj?.platform ?? '') as PlatformId)
+          ? (String(argObj?.platform) as PlatformId)
+          : 'liepin'
+        : (rawPlat as PlatformId)
+    const refs = argObj ? extractRefsFromObject(argObj) : []
+    if (refs.length > 0) {
+      return { isGreetExecute: true, platform, candidateRef: refs[0], candidateRefs: refs }
+    }
+    return {
+      isGreetExecute: true,
+      platform,
+      candidateRef: null,
+      parseError: '缺少可核验的 candidateRef/uid 参数'
+    }
+  }
+
+  // 2. Shell-like tool running any of the 4 CLIs with greet / contact-batch / round contacts + --execute
+  if (!isShellLikeTool(cleanToolName)) {
+    return { isGreetExecute: false }
+  }
+  const argObj =
+    args && typeof args === 'object' && !Array.isArray(args)
+      ? (args as Record<string, unknown>)
+      : null
+  const baseCwd =
+    typeof argObj?.cwd === 'string' && argObj.cwd.trim() ? argObj.cwd.trim() : undefined
+
+  const argStrings: string[] = []
+  collectInspectableStrings(args, argStrings)
+  const joined = argStrings.join('\n')
+  if (!joined || !matchPlatformCliInText(joined)) {
+    return { isGreetExecute: false }
+  }
+  if (!/\b(?:greet|contact-batch|contacts)\b/i.test(joined)) {
+    return { isGreetExecute: false }
+  }
+
+  const rawSegments = joined.split(/\r?\n|&&|\|\||[;|]/)
+  let activeDir = baseCwd
+  let matchedPlatform: PlatformId | null = null
+  let fallbackError: string | undefined
+
+  for (const segment of rawSegments) {
+    const trimmed = segment.trim()
+    if (!trimmed) continue
+    const tokens = tokenizeShellCommand(trimmed)
+    if (tokens.length === 0) continue
+
+    if (tokens[0] === 'cd' && tokens[1] && !hasDynamicShellSyntax(tokens[1])) {
+      const targetDir = expandTildePath(tokens[1])
+      activeDir = path.isAbsolute(targetDir)
+        ? targetDir
+        : path.resolve(activeDir || process.cwd(), targetDir)
+      continue
+    }
+
+    const segPlatform = matchPlatformCliInText(trimmed)
+    if (!segPlatform) continue
+
+    const lowerTokens = tokens.map((t) => t.toLowerCase())
+    const hasGreetToken = lowerTokens.includes('greet')
+    const hasContactBatchToken = lowerTokens.includes('contact-batch')
+    const hasRoundContacts =
+      lowerTokens.includes('round') &&
+      lowerTokens.some((tok, idx) => tok === 'contacts' && idx > 0 && lowerTokens[idx - 1] === 'round')
+
+    if (!hasGreetToken && !hasContactBatchToken && !hasRoundContacts) continue
+
+    const hasExecuteFlag = tokens.some((tok) => tok === '--execute' || tok === '--execute=true')
+    const hasDryRunOrHelp = tokens.some(
+      (tok) => tok === '--help' || tok === '-h' || tok === '--dry-run' || tok === '--preflight'
+    )
+    if (!hasExecuteFlag || hasDryRunOrHelp) {
+      continue
+    }
+
+    matchedPlatform = segPlatform
+
+    let candidateRefVal: string | null = null
+    let inputPathVal: string | null = null
+
+    for (let i = 0; i < tokens.length; i += 1) {
+      const tok = tokens[i]
+      if (tok === '--candidate-ref' || tok === '--uid') {
+        if (tokens[i + 1] && !tokens[i + 1].startsWith('--')) {
+          candidateRefVal = tokens[i + 1]
+          i += 1
+        }
+      } else if (tok.startsWith('--candidate-ref=')) {
+        candidateRefVal = tok.slice('--candidate-ref='.length)
+      } else if (tok.startsWith('--uid=')) {
+        candidateRefVal = tok.slice('--uid='.length)
+      } else if (tok === '--input' || tok === '--plan' || tok === '--batch') {
+        if (tokens[i + 1] && !tokens[i + 1].startsWith('--')) {
+          inputPathVal = tokens[i + 1]
+          i += 1
+        }
+      } else if (tok.startsWith('--input=')) {
+        inputPathVal = tok.slice('--input='.length)
+      } else if (tok.startsWith('--plan=')) {
+        inputPathVal = tok.slice('--plan='.length)
+      } else if (tok.startsWith('--batch=')) {
+        inputPathVal = tok.slice('--batch='.length)
+      }
+    }
+
+    if (candidateRefVal) {
+      if (hasDynamicShellSyntax(candidateRefVal)) {
+        return {
+          isGreetExecute: true,
+          platform: segPlatform,
+          candidateRef: null,
+          parseError: '--candidate-ref 含未展开 Shell 变量，按安全策略拒绝放行'
+        }
+      }
+      const cleanRef = candidateRefVal.trim()
+      return {
+        isGreetExecute: true,
+        platform: segPlatform,
+        candidateRef: cleanRef,
+        candidateRefs: [cleanRef]
+      }
+    }
+
+    if (inputPathVal) {
+      const fromFile = readCandidateRefsFromJsonFile(inputPathVal, activeDir)
+      if (fromFile.candidateRef) {
+        return {
+          isGreetExecute: true,
+          platform: segPlatform,
+          candidateRef: fromFile.candidateRef,
+          candidateRefs: fromFile.candidateRefs
+        }
+      }
+      fallbackError = fromFile.parseError
+      continue
+    }
+
+    fallbackError = '命令中未提供可解析的 --candidate-ref / --uid / --input / --plan 载荷'
+  }
+
+  if (matchedPlatform) {
+    return {
+      isGreetExecute: true,
+      platform: matchedPlatform,
+      candidateRef: null,
+      parseError: fallbackError || '无法静态解析打招呼执行命令的目标候选人标识'
+    }
+  }
+
+  return { isGreetExecute: false }
+}
+
+/**
+ * Backward-compatible Liepin wrapper around `extractPlatformGreetExecuteTarget`.
+ */
+export function extractLiepinGreetExecuteTarget(
+  toolName: string,
+  args?: Record<string, unknown> | unknown
+): LiepinGreetExecuteTarget {
+  const res = extractPlatformGreetExecuteTarget(toolName, args)
+  if (!res.isGreetExecute || res.platform !== 'liepin') {
+    return { isGreetExecute: false }
+  }
+  return {
+    isGreetExecute: true,
+    candidateRef: res.candidateRef,
+    ...(res.parseError ? { parseError: res.parseError } : {})
+  }
+}
+
+/**
+ * Synchronous hard-redline guard (used by DSH monotonic `ctx.tools.guard` and Gate 1/2 of `tools/pre-execute`).
+ * Preserves the 2 non-negotiable redlines:
+ * 1. Zero reverse browser cookie writes (`cookies.set` / `setCookies`)
+ * 2. Zero silent Zhiyu batch/material uploads (`screening_upload_batch` / `screening_upload_material`)
+ */
+export function evaluateSyncHardGuard(
+  toolName: string,
+  args?: Record<string, unknown> | unknown
+): PreExecuteGuardDecision | null {
+  const cleanToolName = (toolName || '').trim()
+
+  // Gate 1: Hard block forbidden direct Zhiyu write & reverse-cookie tools
+  for (const rule of FORBIDDEN_DIRECT_TOOL_PATTERNS) {
+    if (rule.regex.test(cleanToolName)) {
+      return {
+        allowed: false,
+        code: rule.code,
+        reason: `安全护栏已拦截越权调用「${cleanToolName}」（${rule.label}）。严禁静默推送知遇或反向写 Cookie。`,
+        remediation:
+          '如需推送候选人至知遇，请在「招聘审阅台」勾选具备本人原件的候选人并人工确认；严禁反向写浏览器 Cookie。',
+        acquiredLock: false
+      }
+    }
+  }
+
+  // Gate 2: Inspect Shell/Bash/run_code tool arguments (and any tool arguments) for Zhiyu write or reverse-cookie injections
+  const argStrings: string[] = []
+  collectInspectableStrings(args, argStrings)
+  const joinedArgsText = argStrings.join('\n')
+
+  if (isShellLikeTool(cleanToolName)) {
+    const shellHit = detectForbiddenWriteInText(joinedArgsText)
+    if (shellHit.matched) {
+      return {
+        allowed: false,
+        code: shellHit.code,
+        reason: `安全护栏已在 Shell 工具「${cleanToolName}」拦截受禁命令（${shellHit.label}）。`,
+        remediation:
+          '严禁通过 Shell 静默推送知遇或反向写入浏览器 Cookie；推送知遇须在「招聘审阅台」由 HR 预览确认。',
+        acquiredLock: false
+      }
+    }
+  } else if (joinedArgsText) {
+    if (/\bcookies\s*\.\s*set\b|\bsetCookies\s*\(/i.test(joinedArgsText)) {
+      return {
+        allowed: false,
+        code: 'FORBIDDEN_REVERSE_COOKIE_WRITE',
+        reason: `安全护栏已拦截工具「${cleanToolName}」中的反向写 Cookie 参数。`,
+        acquiredLock: false
+      }
+    }
+  }
+
+  return null
+}
+
+/**
+ * DSH `tools/pre-execute` deterministic guard hook.
+ *
+ * 1. 100% blocks `screening_upload_batch` / `screening_upload_material` and `cookies.set` / `setCookies`
+ *    (direct tools or via Shell/Bash).
+ * 2. Allows Liepin read & write tools and Shell `recruit-liepin` CLI invocations under strict human/AI mutex:
+ *    - `logged_out` / `intervention_required` / `manual_human_takeover` -> hard block with clear Chinese guidance.
+ *    - `human_gui` (`idle`) -> transitions to `ai_running` (`lockMode: 'auto_turn'`, locking browser human clicks + one-way cookie sync).
+ *    - `ai_running` -> allowed and updates active action label without re-acquiring outer lock.
+ */
+export async function evaluatePreExecuteGuard(
+  toolName: string,
+  args: Record<string, unknown> | undefined | null,
+  coordinator: ChannelSessionCoordinator
+): Promise<PreExecuteGuardDecision> {
+  const cleanToolName = (toolName || '').trim()
+
+  const syncBlocked = evaluateSyncHardGuard(cleanToolName, args)
+  if (syncBlocked) {
+    return syncBlocked
+  }
+
+  if (
+    LOCAL_READONLY_TOOLS.has(cleanToolName) ||
+    (cleanToolName === 'recruit_channel_search' && args?.schemaOnly === true) ||
+    (cleanToolName === 'recruit_channel_conversations' && args?.action === 'schema')
+  ) {
+    return {
+      allowed: true,
+      code: 'ALLOWED_LOCAL_READONLY',
+      reason: '本地零网络只读工具，无需获取招聘渠道互斥锁。',
+      acquiredLock: false
+    }
+  }
+
+  // Gate 3: Channel mutex enforcement for all 4 platforms (native `recruit_*` tools + Shell CLI network commands)
+  const targetPlatform = detectChannelMutexPlatform(cleanToolName, args)
+  if (targetPlatform) {
+    const label = platformLabel(targetPlatform)
+    const status = coordinator.getStatus(targetPlatform)
+    const isShellCli = detectShellPlatformCliInvocation(cleanToolName, args) !== null
+    const actionLabel = isShellCli
+      ? describeShellPlatformCliAction(targetPlatform, args)
+      : describePlatformToolAction(targetPlatform, cleanToolName)
+
+    if (status.state === 'logged_out') {
+      return {
+        allowed: false,
+        code: 'CHANNEL_NOT_LOGGED_IN',
+        reason: `${label}尚未登录，无法调用${label}工具或 CLI。请先在「招聘渠道」${label}页完成扫码登录并同步登录态。`,
+        remediation: `打开「招聘渠道」-> ${label}页 -> 扫码登录 -> 自动或手动完成单向同步登录态。`,
+        acquiredLock: false,
+        platform: targetPlatform
+      }
+    }
+
+    if (status.state === 'intervention_required') {
+      return {
+        allowed: false,
+        code: 'CHANNEL_INTERVENTION_REQUIRED',
+        reason:
+          status.interventionReason ||
+          `${label}当前处于风控验证或登录态失效待人工介入状态，已暂停 AI 协议工具。`,
+        remediation: `请在常驻${label}官方页完成安全验证或重新登录，确认页面正常后点击「处理完成，继续 AI」。`,
+        acquiredLock: false,
+        platform: targetPlatform
+      }
+    }
+
+    if (status.state === 'syncing_to_ai' || status.state === 'pausing_ai') {
+      return {
+        allowed: false,
+        code: 'CHANNEL_TRANSITION_BUSY',
+        reason: `${label}渠道当前正处于状态切换中（${status.state}），请稍候再试。`,
+        acquiredLock: false,
+        platform: targetPlatform
+      }
+    }
+
+    if (status.state === 'human_gui' && status.lockMode === 'manual_human_takeover') {
+      return {
+        allowed: false,
+        code: 'CHANNEL_HUMAN_TAKEOVER_ACTIVE',
+        reason: `HR 正在人工接管${label}浏览器，请待 HR 点击「交由 AI 托管」或「恢复 AI 可用」后再试。`,
+        remediation:
+          '请在「招聘渠道」顶栏点击「交由 AI 托管」或「恢复 AI 可用」释放人工接管态后重试。',
+        acquiredLock: false,
+        platform: targetPlatform
+      }
+    }
+
+    if (status.state === 'human_gui') {
+      try {
+        const nextStatus = await coordinator.enterAiMode(targetPlatform, {
+          lockMode: 'auto_turn',
+          activeToolName: cleanToolName,
+          activeActionLabel: actionLabel
+        })
+        if (nextStatus.state !== 'ai_running') {
+          return {
+            allowed: false,
+            code:
+              nextStatus.interventionCode ||
+              (nextStatus.state === 'logged_out'
+                ? 'CHANNEL_NOT_LOGGED_IN'
+                : 'CHANNEL_INTERVENTION_REQUIRED'),
+            reason:
+              nextStatus.interventionReason ||
+              `进入${label} AI 托管模式未通过会话校验，请先在${label}页核实登录或安全验证状态。`,
+            acquiredLock: false,
+            platform: targetPlatform
+          }
+        }
+        return {
+          allowed: true,
+          code: 'ALLOWED_LOCK_ACQUIRED',
+          reason: `已自动切入 AI 托管模式（锁定${label}人工交互并完成单向 Cookie 刷新）。`,
+          acquiredLock: true,
+          platform: targetPlatform,
+          release: async () => {
+            const latest = coordinator.getStatus(targetPlatform)
+            if (latest.state === 'ai_running' && latest.lockMode === 'auto_turn') {
+              await coordinator.releaseToHumanAfterTask(targetPlatform)
+            }
+          }
+        }
+      } catch (err) {
+        const errorObj = err as Error & { code?: string }
+        return {
+          allowed: false,
+          code: errorObj.code || 'CHANNEL_ENTER_AI_FAILED',
+          reason: errorObj.message || `切换${label}至 AI 托管模式失败，请检查工作区与登录状态。`,
+          acquiredLock: false,
+          platform: targetPlatform
+        }
+      }
+    }
+
+    // Already in `ai_running` -> update active tool label so live SSE reflects current action
+    coordinator.updateAiActivity(targetPlatform, {
+      activeToolName: cleanToolName,
+      activeActionLabel: actionLabel
+    })
+    return {
+      allowed: true,
+      code: 'ALLOWED_ALREADY_LOCKED',
+      reason: `${label}已处于 AI 托管互斥锁保护中，允许执行${label}操作。`,
+      acquiredLock: false,
+      platform: targetPlatform,
+      release: async () => undefined
+    }
+  }
+
+  return {
+    allowed: true,
+    code: 'ALLOWED',
+    reason: '护栏检查通过，允许执行。',
+    acquiredLock: false
+  }
+}
+
+export class PreExecuteGuardBlockedError extends Error {
+  readonly code: string
+  readonly remediation?: string
+  readonly decision: PreExecuteGuardDecision
+
+  constructor(decision: PreExecuteGuardDecision) {
+    super(decision.reason)
+    this.name = 'PreExecuteGuardBlockedError'
+    this.code = decision.code
+    this.remediation = decision.remediation
+    this.decision = decision
+  }
+}
+
+/**
+ * Convenience wrapper that evaluates `pre-execute`, executes the tool, inspects Liepin CLI signals
+ * for risk/auth auto-pause, and cleanly releases the mutex lock if it was acquired for this call.
+ */
+export async function executeWithPreExecuteGuard<T>(
+  toolName: string,
+  args: Record<string, unknown> | undefined | null,
+  coordinator: ChannelSessionCoordinator,
+  run: () => Promise<T>
+): Promise<{ decision: PreExecuteGuardDecision; result: T }> {
+  const decision = await evaluatePreExecuteGuard(toolName, args, coordinator)
+  if (!decision.allowed) {
+    throw new PreExecuteGuardBlockedError(decision)
+  }
+
+  try {
+    const result = await run()
+    if (
+      decision.platform &&
+      result &&
+      typeof result === 'object' &&
+      'signal' in (result as Record<string, unknown>)
+    ) {
+      const cliRes = result as unknown as CliExecutionResult
+      if (cliRes.signal?.isRiskBlocked || cliRes.signal?.isAuthLost) {
+        await coordinator.enterInterventionRequired(
+          decision.platform,
+          cliRes.signal.code,
+          cliRes.signal.chineseReason,
+          'risk_or_auth'
+        )
+      }
+    }
+    return { decision, result }
+  } catch (err) {
+    if (decision.platform) {
+      const text = err instanceof Error ? err.message : String(err)
+      await coordinator.handleRuntimeSignal(decision.platform, text, 1)
+    }
+    throw err
+  } finally {
+    if (decision.acquiredLock && decision.release) {
+      await decision.release()
+    }
+  }
+}
