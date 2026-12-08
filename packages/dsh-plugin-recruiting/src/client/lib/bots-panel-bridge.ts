@@ -297,7 +297,7 @@ export function installBotsPanelCalibrationBridge(
     iconWrap.append(buildCalibrationTileSvg())
 
     const labelSpan = document.createElement('span')
-    labelSpan.textContent = '画像校准台'
+    labelSpan.textContent = '校准台'
     labelSpan.style.flex = '1'
     labelSpan.style.minWidth = '0'
     labelSpan.style.fontWeight = '600'

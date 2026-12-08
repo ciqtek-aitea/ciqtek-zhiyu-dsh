@@ -438,8 +438,8 @@ export function ReviewWorkbench({
   )
 
   const runningBatches = useMemo(
-    () => effectiveBatches.filter((b) => isRunningBatch(b)),
-    [effectiveBatches]
+    () => filteredBatches.filter((b) => isRunningBatch(b)),
+    [filteredBatches]
   )
   const primaryRunningBatch = runningBatches[0] ?? null
 
@@ -1440,10 +1440,11 @@ export function ReviewWorkbench({
                       })
                     })
                   }}
-                  title={`当前第 ${primaryRunningBatch.batchNumber} 批正在运行（${primaryRunningBatch.activityLabel || '正在抓取简历'}），点击跳转并展开`}
+                  title={`当前第 ${primaryRunningBatch.batchNumber} 批正在运行（${platformShortLabel(primaryRunningBatch.platform)} · ${primaryRunningBatch.activityLabel || '正在抓取简历'}），点击跳转并展开`}
                 >
                   <Loader2 className="er-batch-spinner h-3 w-3 animate-spin" />
                   <span className="er-live-running-label">
+                    {platformShortLabel(primaryRunningBatch.platform)} ·{' '}
                     {primaryRunningBatch.activityLabel || '正在抓取简历'} · #
                     {primaryRunningBatch.batchNumber}
                   </span>
@@ -1531,12 +1532,10 @@ export function ReviewWorkbench({
                             <span className="er-batch-platform">
                               {platformShortLabel(batch.platform)}
                             </span>
-                            <span className="er-batch-job">{batchJobLabel}</span>
+                            {!isRunning && <span className="er-batch-job">{batchJobLabel}</span>}
                             <span className="er-batch-count tabular-nums">
                               {isRunning
-                                ? batch.candidates.length > 0
-                                  ? `已抓 ${batch.candidates.length} 人`
-                                  : '0 人'
+                                ? `${batch.candidates.length}人`
                                 : `(${batch.candidates.length})`}
                             </span>
                           </button>

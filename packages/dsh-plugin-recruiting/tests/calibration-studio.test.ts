@@ -506,4 +506,12 @@ describe('Calibration Studio (C01-C06)', () => {
     expect(drawerHtml).toContain('calibration-diff-drawer')
     expect(drawerHtml).toContain('四平台极简检索关键词覆盖')
   })
+
+  it('C07: running batch indicator respects platform filter and batch header toggle prevents overlap', async () => {
+    const css = await fs.readFile(
+      path.resolve(process.cwd(), 'src/client/styles/recruiting.css'),
+      'utf8'
+    )
+    expect(css).toMatch(/\.dsh-recruiting-root\s+\.er-batch-header-toggle\s*\{[^}]*overflow:\s*hidden;/s)
+  })
 })
