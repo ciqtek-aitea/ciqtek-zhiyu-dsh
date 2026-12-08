@@ -204,13 +204,13 @@
    Top Workspace Chrome (~46px)
    ============================================================================ */
 .dsh-recruiting-root .er-topbar {
-  min-height: 46px;
+  min-height: 44px;
   flex-shrink: 0;
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 10px;
-  padding: 6px 14px;
+  gap: 8px;
+  padding: 5px 12px;
   background: var(--bg-rail);
   border-bottom: 1px solid var(--border-subtle);
   user-select: none;
@@ -220,9 +220,12 @@
 .dsh-recruiting-root .er-topbar-right {
   display: flex;
   align-items: center;
-  gap: 8px;
+  gap: 6px;
   min-width: 0;
-  flex-wrap: wrap;
+  flex-wrap: nowrap;
+}
+.dsh-recruiting-root .er-topbar-right {
+  flex-shrink: 0;
 }
 
 .dsh-recruiting-root .er-brand {
@@ -277,10 +280,13 @@
   background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 24 24' fill='none' stroke='%23828998' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m6 9 6 6 6-6'/%3E%3C/svg%3E");
   background-repeat: no-repeat;
   background-position: right 7px center;
-  max-width: 210px;
+  max-width: 176px;
   text-overflow: ellipsis;
   outline: none;
   transition: border-color 120ms ease, background-color 120ms ease;
+}
+.dsh-recruiting-root .er-select-pill-compact {
+  max-width: 164px;
 }
 .dsh-recruiting-root .er-select-pill:hover,
 .dsh-recruiting-root .er-select-pill:focus {
@@ -513,6 +519,8 @@
 .dsh-recruiting-root .er-seg-btn {
   flex: 1;
   height: 23px;
+  border: none;
+  background: transparent;
   border-radius: 5px;
   font-size: 11px;
   font-weight: 500;
@@ -548,6 +556,8 @@
 .dsh-recruiting-root .er-mini-pill {
   height: 22px;
   padding: 0 7px;
+  border: none;
+  background: transparent;
   border-radius: 5px;
   font-size: 11px;
   color: var(--text-secondary);
@@ -678,11 +688,11 @@
   display: inline-flex;
   align-items: center;
   gap: 4px;
-  padding: 1.5px 6px;
+  padding: 0;
   border-radius: 4px;
-  background: var(--bg-surface);
-  border: 1px solid var(--accent-ai-border);
-  font-size: 10.5px;
+  background: transparent;
+  border: none;
+  font-size: 11px;
   font-weight: 600;
   color: var(--accent-ai);
   white-space: nowrap;
@@ -707,7 +717,13 @@
   overflow: hidden;
   display: flex;
   align-items: center;
-  gap: 4px;
+  gap: 5px;
+  padding: 0;
+  margin: 0;
+  border: none;
+  outline: none;
+  background: transparent;
+  box-shadow: none;
   font-size: 11px;
   line-height: 1.25;
   color: var(--text-secondary);
@@ -767,6 +783,8 @@
 .dsh-recruiting-root .er-batch-scope-btn {
   position: relative;
   z-index: 1;
+  border: none;
+  background: transparent;
   font-size: 10.5px;
   color: var(--text-muted);
   padding: 2px 6px;
@@ -926,10 +944,15 @@
   color: var(--text-muted);
   opacity: 0.85;
 }
+.dsh-recruiting-root .er-verdict-dot.is-capturing {
+  background: var(--accent-ai);
+  opacity: 0.78;
+}
 .dsh-recruiting-root .er-cand-capturing-label {
   font-size: 10.5px;
   font-weight: 500;
   color: var(--accent-ai);
+  opacity: 0.85;
   white-space: nowrap;
 }
 

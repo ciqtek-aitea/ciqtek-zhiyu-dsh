@@ -9,6 +9,7 @@ import {
 import {
   Activity,
   AlertCircle,
+  Bot,
   Check,
   CheckCircle2,
   ChevronDown,
@@ -19,6 +20,7 @@ import {
   Download,
   ExternalLink,
   FileText,
+  GitCompare,
   History,
   List,
   Loader2,
@@ -51,10 +53,11 @@ import type {
   TalentPoolCandidateDetail
 } from '../../shared/types.js'
 import {
+  calibrationStatusLabel,
   computeCalibrationMetrics,
   humanVerdictLabel
 } from '../lib/calibration-utils.js'
-import { CandidateCalibrationBar, CalibrationTopStrip } from './CalibrationBar.js'
+import { CandidateCalibrationBar } from './CalibrationBar.js'
 import { isDemoRoundId } from '../lib/demo-data.js'
 import {
   buildFallbackCaptureBatches,
@@ -265,7 +268,7 @@ export function ReviewWorkbench({
   onLoadDemoRound,
   onExitDemoMode,
   onSyncTalentPool,
-  configuredJobTitles,
+  configuredJobTitles: _configuredJobTitles,
   onOpenJobPromptForJob,
   talentDetail,
   talentDetailLoading = false,
@@ -848,10 +851,30 @@ export function ReviewWorkbench({
 
   const selectedJobFilterTitle =
     filters.jobTitle && filters.jobTitle !== 'all' ? filters.jobTitle : null
-  const selectedJobHasPrompt = Boolean(
-    selectedJobFilterTitle &&
-      configuredJobTitles?.has(selectedJobFilterTitle.trim().replace(/\s+/g, ' ').toLowerCase())
-  )
+
+  const focusJobTitle = activeCandidate?.jobTitle ?? selectedJobFilterTitle ?? null
+  const normFocusJob = focusJobTitle?.trim().replace(/\s+/g, ' ').toLowerCase() ?? ''
+  const scopedForCalibration = normFocusJob
+    ? allUniqueCandidates.filter(
+        (c) => (c.jobTitle ?? '').trim().replace(/\s+/g, ' ').toLowerCase() === normFocusJob
+      )
+    : allUniqueCandidates
+  const calMetrics = computeCalibrationMetrics(scopedForCalibration)
+  const matchedPromptRecord =
+    (normFocusJob
+      ? jobPromptItems.find(
+          (p) =>
+            p.platform === 'all' &&
+            p.jobTitle.trim().replace(/\s+/g, ' ').toLowerCase() === normFocusJob
+        ) ??
+        jobPromptItems.find(
+          (p) => p.jobTitle.trim().replace(/\s+/g, ' ').toLowerCase() === normFocusJob
+        )
+      : jobPromptItems.find((p) => p.platform === 'all') ?? jobPromptItems[0]) ?? null
+  const calStatus =
+    matchedPromptRecord?.calibrationStatus ??
+    (matchedPromptRecord?.prompt?.trim() ? 'calibrating' : 'draft')
+  const showCalibrationTopActions = Boolean(onOpenCalibrationDiff || onHandoffToBot)
 
   return (
     <div
@@ -861,7 +884,7 @@ export function ReviewWorkbench({
     >
       <div className="er-workbench" data-testid="editorial-review-workbench">
         {/* =================================================================
-            1. Unified Top Workspace Bar (~46px)
+            1. Single Unified Calibration Studio Topbar (46px, zero double-bar clutter)
             ================================================================= */}
         <header className="er-topbar">
           <div className="er-topbar-left">
@@ -890,33 +913,36 @@ export function ReviewWorkbench({
 
             <div className="er-brand">
               <span className="er-brand-mark">知</span>
-              <span className="er-brand-title">招聘审阅台</span>
-              <span className="er-brand-count">
-                {isDemo ? '演练样例' : `${totalUniqueCandidateCount} 人`}
+              <span className="er-brand-title">
+                {showCalibrationTopActions ? 'JD 校准台' : '招聘审阅台'}
               </span>
+              {showCalibrationTopActions ? (
+                <span
+                  data-testid="topbar-calibration-kpi"
+                  className={`rounded px-1.5 py-0.5 text-[10.5px] font-medium whitespace-nowrap ${
+                    calStatus === 'calibrated'
+                      ? 'bg-emerald-500/15 text-emerald-400'
+                      : calStatus === 'calibrating'
+                        ? 'bg-amber-500/15 text-amber-400'
+                        : 'bg-bg-inset text-text-muted'
+                  }`}
+                  title={`已校准 ${calMetrics.calibratedCount}/${calMetrics.total}${calMetrics.agreementRate !== null ? ` · 一致率 ${calMetrics.agreementRate}%` : ''}`}
+                >
+                  {calibrationStatusLabel(calStatus)}
+                  {calMetrics.agreementRate !== null
+                    ? ` · ${calMetrics.agreementRate}%`
+                    : ` · ${calMetrics.calibratedCount}/${calMetrics.total}`}
+                </span>
+              ) : (
+                <span className="er-brand-count">
+                  {isDemo ? '演练样例' : `${totalUniqueCandidateCount} 人`}
+                </span>
+              )}
             </div>
 
             {effectiveBatches.length > 0 && (
               <>
-                {/* Capture Batch Timeline Scope Switcher */}
-                <select
-                  data-testid="round-scope-filter"
-                  aria-label="按抓取批次筛选"
-                  value={effectiveBatchScope}
-                  onChange={(e) => handleBatchScopeChange(e.target.value)}
-                  className="er-select-pill"
-                >
-                  <option value="all">
-                    全部抓取批次 ({effectiveBatches.length} 批 · {totalUniqueCandidateCount} 人)
-                  </option>
-                  {effectiveBatches.map((batch) => (
-                    <option key={batch.batchId} value={batch.batchId}>
-                      {formatBatchOptionLabel(batch)}
-                    </option>
-                  ))}
-                </select>
-
-                {/* Job Filter Dropdown */}
+                {/* Job Filter Dropdown (primary axis) */}
                 <select
                   data-testid="job-title-filter"
                   aria-label="按岗位筛选"
@@ -932,28 +958,23 @@ export function ReviewWorkbench({
                   ))}
                 </select>
 
-                {/* Quick Job Prompt Shortcut when a specific job is filtered */}
-                {selectedJobFilterTitle && (onOpenJobPrompts || onOpenJobPromptForJob) && (
-                  <button
-                    type="button"
-                    data-testid="job-prompt-shortcut"
-                    onClick={() =>
-                      openJobPromptsForTarget(
-                        selectedJobFilterTitle,
-                        filters.platform !== 'all' ? filters.platform : activePlatform
-                      )
-                    }
-                    className="er-btn er-btn-ai-soft"
-                    title={`编辑「${selectedJobFilterTitle}」的 AI 筛选提示词`}
-                  >
-                    <Sparkles className="h-3 w-3" />
-                    <span>
-                      {selectedJobHasPrompt
-                        ? `「${selectedJobFilterTitle}」提示词`
-                        : `+ 配「${selectedJobFilterTitle}」提示词`}
-                    </span>
-                  </button>
-                )}
+                {/* Compact Capture Batch Timeline Scope Switcher */}
+                <select
+                  data-testid="round-scope-filter"
+                  aria-label="按抓取批次筛选"
+                  value={effectiveBatchScope}
+                  onChange={(e) => handleBatchScopeChange(e.target.value)}
+                  className="er-select-pill er-select-pill-compact"
+                >
+                  <option value="all">
+                    全部抓取批次 ({effectiveBatches.length} 批 · {totalUniqueCandidateCount} 人)
+                  </option>
+                  {effectiveBatches.map((batch) => (
+                    <option key={batch.batchId} value={batch.batchId}>
+                      {formatBatchOptionLabel(batch)}
+                    </option>
+                  ))}
+                </select>
               </>
             )}
           </div>
@@ -975,7 +996,7 @@ export function ReviewWorkbench({
                 >
                   <Send className="h-3 w-3" />
                   <span className="tabular-nums">
-                    批量推送知遇 ({selectionSummary.validSelectedUids.length})
+                    推知遇 ({selectionSummary.validSelectedUids.length})
                   </span>
                 </button>
                 <button
@@ -989,26 +1010,64 @@ export function ReviewWorkbench({
               </div>
             )}
 
-            {/* Job Prompts Modal Entry */}
-            {(onOpenJobPrompts || onOpenJobPromptForJob) && (
-              <button
-                type="button"
-                data-testid="open-job-prompts-btn"
-                onClick={() =>
-                  openJobPromptsForTarget(
-                    activeCandidate?.jobTitle ?? selectedJobFilterTitle ?? null,
-                    activeCandidate?.platform ?? fallbackPlatform
-                  )
-                }
-                title="编辑岗位筛选提示词 (快捷键 P)"
-                className="er-btn er-btn-outline"
-              >
-                <Sparkles className="h-3.5 w-3.5 text-accent-ai" />
-                <span>
-                  岗位提示词{configuredPromptCount > 0 ? ` (${configuredPromptCount})` : ''}
-                </span>
-                <span className="er-kbd">P</span>
-              </button>
+            {/* Single Unified Master Prompt / Diff Calibration CTA */}
+            {showCalibrationTopActions ? (
+              <>
+                {onOpenCalibrationDiff && (
+                  <button
+                    type="button"
+                    data-testid="strip-open-diff-btn"
+                    onClick={() =>
+                      calMetrics.calibratedCount > 0
+                        ? onOpenCalibrationDiff(focusJobTitle)
+                        : openJobPromptsForTarget(
+                            focusJobTitle,
+                            activeCandidate?.platform ?? fallbackPlatform
+                          )
+                    }
+                    title="打开 JD 主画像与纠偏 Diff 修订面板 (快捷键 P)"
+                    className="er-btn er-btn-primary"
+                  >
+                    <GitCompare className="h-3.5 w-3.5" />
+                    <span>
+                      优化画像{calMetrics.calibratedCount > 0 ? ` (${calMetrics.calibratedCount})` : ''}
+                    </span>
+                  </button>
+                )}
+                {onHandoffToBot && (
+                  <button
+                    type="button"
+                    data-testid="strip-handoff-bot-btn"
+                    onClick={() => onHandoffToBot(focusJobTitle, matchedPromptRecord)}
+                    title="将当前岗位标记为已定稿，并自动切回 @zp 聊天框预填常态寻聘指令"
+                    className="er-btn er-btn-outline"
+                  >
+                    <Bot className="h-3.5 w-3.5 text-accent-ai" />
+                    <span>定稿移交 @zp</span>
+                  </button>
+                )}
+              </>
+            ) : (
+              (onOpenJobPrompts || onOpenJobPromptForJob) && (
+                <button
+                  type="button"
+                  data-testid="open-job-prompts-btn"
+                  onClick={() =>
+                    openJobPromptsForTarget(
+                      activeCandidate?.jobTitle ?? selectedJobFilterTitle ?? null,
+                      activeCandidate?.platform ?? fallbackPlatform
+                    )
+                  }
+                  title="编辑岗位筛选提示词 (快捷键 P)"
+                  className="er-btn er-btn-outline"
+                >
+                  <Sparkles className="h-3.5 w-3.5 text-accent-ai" />
+                  <span>
+                    岗位提示词{configuredPromptCount > 0 ? ` (${configuredPromptCount})` : ''}
+                  </span>
+                  <span className="er-kbd">P</span>
+                </button>
+              )
             )}
 
             {/* Shell Theme Toggle (Dark / Light — paper surface tone is toggled in the doc bar) */}
@@ -1017,6 +1076,7 @@ export function ReviewWorkbench({
               data-testid="desk-theme-toggle"
               onClick={toggleShellTheme}
               title={`切换外观主题（当前：${shellThemeLabel(themeMode)}，点击切换${themeMode === 'light' ? '深色' : '浅色'}外观）`}
+              aria-label={`切换外观主题（当前：${shellThemeLabel(themeMode)}）`}
               className="er-btn er-btn-ghost"
             >
               {themeMode === 'light' ? (
@@ -1024,7 +1084,7 @@ export function ReviewWorkbench({
               ) : (
                 <Moon className="h-3.5 w-3.5" />
               )}
-              <span className="text-[11.5px]">{shellThemeLabel(themeMode)}</span>
+              <span className="text-[11px]">{shellThemeLabel(themeMode)}</span>
             </button>
 
             {/* Sync / Refresh */}
@@ -1061,41 +1121,6 @@ export function ReviewWorkbench({
             {headerAction}
           </div>
         </header>
-
-        {/* Calibration Studio KPI & Diff / Bot Handoff Strip */}
-        {(onOpenCalibrationDiff || onHandoffToBot) && (() => {
-          const focusJobTitle = activeCandidate?.jobTitle ?? selectedJobFilterTitle ?? null
-          const normFocus = focusJobTitle?.trim().replace(/\s+/g, ' ').toLowerCase() ?? ''
-          const scopedForCalibration = normFocus
-            ? allUniqueCandidates.filter(
-                (c) => (c.jobTitle ?? '').trim().replace(/\s+/g, ' ').toLowerCase() === normFocus
-              )
-            : allUniqueCandidates
-          const calMetrics = computeCalibrationMetrics(scopedForCalibration)
-          const matchedRecord =
-            (normFocus
-              ? jobPromptItems.find(
-                  (p) =>
-                    p.platform === 'all' &&
-                    p.jobTitle.trim().replace(/\s+/g, ' ').toLowerCase() === normFocus
-                ) ??
-                jobPromptItems.find(
-                  (p) => p.jobTitle.trim().replace(/\s+/g, ' ').toLowerCase() === normFocus
-                )
-              : jobPromptItems.find((p) => p.platform === 'all') ?? jobPromptItems[0]) ?? null
-          return (
-            <CalibrationTopStrip
-              jobTitle={focusJobTitle}
-              activeRecord={matchedRecord}
-              metrics={calMetrics}
-              onOpenDiffStudio={() => onOpenCalibrationDiff?.(focusJobTitle)}
-              onOpenMasterPrompt={() =>
-                openJobPromptsForTarget(focusJobTitle, activeCandidate?.platform ?? fallbackPlatform)
-              }
-              onHandoffToBot={() => onHandoffToBot?.(focusJobTitle, matchedRecord)}
-            />
-          )
-        })()}
 
         {/* Demo Mode Subtle Strip */}
         {isDemo && (
@@ -1398,10 +1423,6 @@ export function ReviewWorkbench({
                       重置
                     </button>
                   )}
-                  <span className="inline-flex items-center gap-1">
-                    <span className="er-kbd">↑</span>
-                    <span className="er-kbd">↓</span>
-                  </span>
                   <button
                     type="button"
                     onClick={() => setRailDrawerOpen(false)}
@@ -1413,8 +1434,10 @@ export function ReviewWorkbench({
                 </div>
               </div>
 
-              {/* Compact Live Running Batch Jump Indicator */}
-              {primaryRunningBatch && (
+              {/* Show jump indicator ONLY when running batch has 0 candidates yet OR isn't already at top of list (avoids double blue box) */}
+              {primaryRunningBatch &&
+                (primaryRunningBatch.candidates.length === 0 ||
+                  filteredBatches[0]?.batchId !== primaryRunningBatch.batchId) && (
                 <button
                   type="button"
                   data-testid="rail-running-batch-pill"
@@ -1529,9 +1552,11 @@ export function ReviewWorkbench({
                                 )}
                               </>
                             )}
-                            <span className="er-batch-platform">
-                              {platformShortLabel(batch.platform)}
-                            </span>
+                            {filters.platform === 'all' && (
+                              <span className="er-batch-platform">
+                                {platformShortLabel(batch.platform)}
+                              </span>
+                            )}
                             {!isRunning && <span className="er-batch-job">{batchJobLabel}</span>}
                             <span className="er-batch-count tabular-nums">
                               {isRunning
@@ -1654,9 +1679,11 @@ export function ReviewWorkbench({
                                         </button>
                                       )}
                                       <span className="er-cand-name">{c.name}</span>
-                                      <span className="er-cand-platform">
-                                        {platformShortLabel(candPlatform)}
-                                      </span>
+                                      {filters.platform === 'all' && (
+                                        <span className="er-cand-platform">
+                                          {platformShortLabel(candPlatform)}
+                                        </span>
+                                      )}
                                       {(c.occurrenceCount ?? 1) > 1 && (
                                         <span
                                           className="er-cand-repeat-pill tabular-nums"
@@ -1673,7 +1700,7 @@ export function ReviewWorkbench({
                                           className="er-cand-score-wrap is-capturing"
                                           title="当前批次正在抓取与初筛中"
                                         >
-                                          <Loader2 className="er-batch-spinner h-3 w-3 animate-spin" />
+                                          <span className="er-verdict-dot is-capturing" />
                                           <span className="er-cand-capturing-label">
                                             {batch.activityStage === 'saving_review'
                                               ? '初筛中'
