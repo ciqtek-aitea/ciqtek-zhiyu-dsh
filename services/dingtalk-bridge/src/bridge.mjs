@@ -90,7 +90,7 @@ export class DingTalkHmBridge {
     this.dshBotsClient = options.dshBotsClient
     this.store = options.store
     this.aiCardTemplateId = String(options.aiCardTemplateId || '').trim()
-    this.aiCardKey = String(options.aiCardKey || 'content').trim()
+    this.aiCardKey = String(options.aiCardKey || 'msgContent').trim()
     this.allowedStaffIds = new Set(
       (options.allowedStaffIds || []).map((s) => String(s).trim()).filter(Boolean)
     )
@@ -360,8 +360,9 @@ export class DingTalkHmBridge {
       openAsk
     })
 
-    // 5. Forward to @zp & stream intermediate progress into live AI Card (throttled >= 450ms)
+    // 5. Forward to @zp & stream intermediate progress into live AI Card (1 -> 2 INPUTING -> streaming)
     let lastCardStreamAt = 0
+    let cardEnteredInputing = false
     let botRes
     try {
       botRes = await this.dshBotsClient.sendAndWaitForReply({
@@ -373,6 +374,12 @@ export class DingTalkHmBridge {
           const now = Date.now()
           if (now - lastCardStreamAt < 450) return
           lastCardStreamAt = now
+          if (!cardEnteredInputing && typeof this.dingtalkApi.markAiCardInputing === 'function') {
+            cardEnteredInputing = true
+            await this.dingtalkApi
+              .markAiCardInputing({ outTrackId: activeCardTrackId, cardKey: this.aiCardKey, initialText: '' })
+              .catch(() => undefined)
+          }
           await this.dingtalkApi
             .streamAiCard({
               outTrackId: activeCardTrackId,
@@ -425,10 +432,18 @@ export class DingTalkHmBridge {
       this.store.markAskReplied(openAsk.askId)
     }
 
-    // 7. Finalize live Streaming AI Card (with automatic fallback to webhook/OpenAPI)
+    // 7. Finalize live Streaming AI Card (ensure INPUTING -> streaming isFinalize -> FINISHED)
     let deliveredViaCard = false
     if (activeCardTrackId && typeof this.dingtalkApi.streamAiCard === 'function') {
       try {
+        if (!cardEnteredInputing && typeof this.dingtalkApi.markAiCardInputing === 'function') {
+          cardEnteredInputing = true
+          await this.dingtalkApi.markAiCardInputing({
+            outTrackId: activeCardTrackId,
+            cardKey: this.aiCardKey,
+            initialText: ''
+          })
+        }
         await this.dingtalkApi.streamAiCard({
           outTrackId: activeCardTrackId,
           content: botRes.replyText,

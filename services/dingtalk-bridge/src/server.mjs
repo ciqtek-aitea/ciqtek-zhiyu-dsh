@@ -68,7 +68,7 @@ const dshBotsClient = new DshBotsBridgeClient({
   targetHandle: zpHandle
 })
 const aiCardTemplateId = (env.DINGTALK_AI_CARD_TEMPLATE_ID || '').trim()
-const aiCardKey = (env.DINGTALK_AI_CARD_KEY || 'content').trim()
+const aiCardKey = (env.DINGTALK_AI_CARD_KEY || 'msgContent').trim()
 
 const bridge = new DingTalkHmBridge({
   dingtalkApi,

@@ -394,7 +394,7 @@ export class DingTalkOpenApiClient {
     openConversationId,
     initialText = '',
     cardTemplateId = DEFAULT_AI_CARD_TEMPLATE_ID,
-    cardKey = 'content'
+    cardKey = 'msgContent'
   }) {
     const isGroup = conversationType === 'group'
     const openSpaceId = isGroup
@@ -454,9 +454,44 @@ export class DingTalkOpenApiClient {
   }
 
   /**
+   * Transition an AI Card to INPUTING (flowStatus="2") so DingTalk expands the streaming Markdown slot.
+   */
+  async markAiCardInputing({ outTrackId, cardKey = 'msgContent', initialText = '' }) {
+    const token = await this.getAccessToken()
+    const res = await this.fetchImpl(`${this.apiBase}/v1.0/card/instances`, {
+      method: 'PUT',
+      headers: {
+        'content-type': 'application/json',
+        'x-acs-dingtalk-access-token': token
+      },
+      body: JSON.stringify({
+        outTrackId,
+        cardData: {
+          cardParamMap: {
+            config: JSON.stringify({ autoLayout: true }),
+            flowStatus: '2',
+            [cardKey]: String(initialText ?? '')
+          }
+        },
+        cardUpdateOptions: { updateCardDataByKey: true }
+      })
+    })
+    const txt = await res.text()
+    if (!res.ok) {
+      throw new Error(
+        redactDingTalkSecrets(
+          `DINGTALK_AI_CARD_INPUTING_FAILED (${res.status}): ${txt.slice(0, 200)}`,
+          this.getSecretsForRedaction()
+        )
+      )
+    }
+    return { ok: true }
+  }
+
+  /**
    * Push a full-content streaming frame into an active DingTalk AI Card (typewriter UX).
    */
-  async streamAiCard({ outTrackId, content, cardKey = 'content', isFinalize = false, isError = false }) {
+  async streamAiCard({ outTrackId, content, cardKey = 'msgContent', isFinalize = false, isError = false }) {
     const token = await this.getAccessToken()
     const res = await this.fetchImpl(`${this.apiBase}/v1.0/card/streaming`, {
       method: 'PUT',
@@ -489,7 +524,7 @@ export class DingTalkOpenApiClient {
   /**
    * Finalize an AI Card instance state (flowStatus: "3" completed, "5" failed).
    */
-  async finalizeAiCard({ outTrackId, content, cardKey = 'content', failed = false }) {
+  async finalizeAiCard({ outTrackId, content, cardKey = 'msgContent', failed = false }) {
     const token = await this.getAccessToken()
     const res = await this.fetchImpl(`${this.apiBase}/v1.0/card/instances`, {
       method: 'PUT',
@@ -505,7 +540,8 @@ export class DingTalkOpenApiClient {
             flowStatus: failed ? '5' : '3',
             [cardKey]: String(content ?? '')
           }
-        }
+        },
+        cardUpdateOptions: { updateCardDataByKey: true }
       })
     })
     const txt = await res.text()
