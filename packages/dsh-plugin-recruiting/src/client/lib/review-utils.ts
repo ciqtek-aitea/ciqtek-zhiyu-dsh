@@ -8,7 +8,8 @@ import type {
   ReviewCandidate,
   RoundSummary,
   SourcingChannel,
-  TalentPoolArchivedAttachment
+  TalentPoolArchivedAttachment,
+  TalentPoolCandidateDetail
 } from '../../shared/types.js'
 
 export type AttachmentFileKind = 'pdf' | 'word' | 'other' | 'none'
@@ -961,4 +962,42 @@ export function buildFallbackCaptureBatches(
     views[0]!.isLatest = true
   }
   return views
+}
+
+/**
+ * Alias-aware matcher between a workbench `ReviewCandidate` (which may carry a Liepin `lp_*`
+ * `candidateRef` in historical rounds) and a `TalentPoolCandidateDetail` (which is stored under
+ * canonical `user:<encodeUsercId>` while retaining `candidateRef` / `candidateId` / `resumeId`).
+ */
+export function matchesTalentDetail(
+  candidate: Pick<ReviewCandidate, 'uid' | 'platform'> | null | undefined,
+  detail: TalentPoolCandidateDetail | null | undefined
+): boolean {
+  if (!candidate || !detail) return false
+  const rawUid = candidate.uid?.trim()
+  if (!rawUid) return false
+  if (candidate.platform && detail.profile.platform && candidate.platform !== detail.profile.platform) {
+    return false
+  }
+  const bareUid = rawUid.replace(/^(?:liepin|boss|zhilian|51job):/, '')
+  const p = detail.profile
+  const r = detail.originalResume
+  const aliases = [
+    p.uid,
+    p.candidateRef,
+    p.candidateId,
+    p.resumeId,
+    p.encodeUsercId ? `user:${p.encodeUsercId}` : null,
+    r?.uid,
+    r?.candidateRef,
+    r?.candidateId,
+    r?.resumeId
+  ]
+  for (const alias of aliases) {
+    if (!alias) continue
+    const trimmed = alias.trim()
+    if (!trimmed) continue
+    if (trimmed === rawUid || trimmed === bareUid) return true
+  }
+  return false
 }

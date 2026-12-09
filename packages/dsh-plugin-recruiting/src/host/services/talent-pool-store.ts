@@ -6,6 +6,7 @@ import type {
   ArchivedOriginalResume,
   CandidateAttachment,
   CandidateDecision,
+  CandidatePushState,
   CandidateResumeBlock,
   HumanCalibrationVerdict,
   OriginalResumeBaseInfo,
@@ -1552,6 +1553,7 @@ export class TalentPoolStore {
   private readonly explicitLedgerFilePath?: string
   private writeQueue: Promise<void> = Promise.resolve()
   private hydratedOnce = false
+  private lastHydratedLedgerSignature: string | null = null
 
   constructor(options: TalentPoolStoreOptions) {
     this.configStore = options.configStore
@@ -1642,6 +1644,22 @@ export class TalentPoolStore {
     return this.readOriginalResumeByDir(dirName)
   }
 
+  private async getLiepinLedgerSignature(): Promise<string> {
+    const ledgerPath = this.getLedgerFilePath('liepin')
+    const parts: string[] = []
+    for (const target of [ledgerPath, `${ledgerPath}-wal`]) {
+      try {
+        const st = await fs.stat(target)
+        if (st.isFile()) {
+          parts.push(`${path.basename(target)}:${Math.trunc(st.mtimeMs)}:${st.size}`)
+        }
+      } catch {
+        // Ignore missing ledger / WAL files
+      }
+    }
+    return parts.length > 0 ? parts.join('|') : 'missing'
+  }
+
   private findMatchingEntryKeyInIndex(
     index: TalentPoolIndexFile,
     hints: {
@@ -1654,48 +1672,82 @@ export class TalentPoolStore {
     }
   ): string | null {
     const plat = hints.platform
-    if (hints.uid) {
-      if (index.entries[hints.uid] && (!plat || index.entries[hints.uid].platform === plat)) {
-        return hints.uid
-      }
-      if (plat) {
-        const scopedKey = toPoolEntryKey(plat, hints.uid)
-        if (index.entries[scopedKey]) return scopedKey
-      } else {
-        const liepinKey = toPoolEntryKey('liepin', hints.uid)
-        if (index.entries[liepinKey]) return liepinKey
-      }
-    }
-    // Never cross-link two distinct canonical `user:<encodeUsercId>` identities by name/other heuristics!
-    if (isCanonicalUserUid(hints.uid)) {
-      return null
-    }
     const pairs = Object.entries(index.entries).filter(
       ([, entry]) => !plat || entry.platform === plat
     )
+
+    const findBestAliasMatch = (
+      alias: string | null | undefined,
+      allowCanonicalTargets: boolean
+    ): string | null => {
+      const trimmed = alias?.trim()
+      if (!trimmed) return null
+      const matches = pairs.filter(([, e]) => {
+        if (!allowCanonicalTargets && isCanonicalUserUid(e.uid)) return false
+        return (
+          e.uid === trimmed ||
+          e.candidateRef === trimmed ||
+          e.candidateId === trimmed ||
+          e.resumeId === trimmed
+        )
+      })
+      if (matches.length === 0) return null
+      matches.sort((a, b) => {
+        const origDiff = Number(b[1].hasOriginalResume) - Number(a[1].hasOriginalResume)
+        if (origDiff !== 0) return origDiff
+        return Number(isCanonicalUserUid(b[1].uid)) - Number(isCanonicalUserUid(a[1].uid))
+      })
+      return matches[0]![0]
+    }
+
+    let directStubKey: string | null = null
     if (hints.uid) {
-      const byUid = pairs.find(([, e]) => e.uid === hints.uid)
-      if (byUid) return byUid[0]
-      const byUidAlias = pairs.find(
-        ([, e]) =>
-          e.candidateRef === hints.uid ||
-          e.candidateId === hints.uid ||
-          e.resumeId === hints.uid
-      )
-      if (byUidAlias) return byUidAlias[0]
+      let directKey: string | null = null
+      if (index.entries[hints.uid] && (!plat || index.entries[hints.uid].platform === plat)) {
+        directKey = hints.uid
+      } else if (plat) {
+        const scopedKey = toPoolEntryKey(plat, hints.uid)
+        if (index.entries[scopedKey]) directKey = scopedKey
+      } else {
+        const liepinKey = toPoolEntryKey('liepin', hints.uid)
+        if (index.entries[liepinKey]) directKey = liepinKey
+      }
+      if (directKey) {
+        const directEntry = index.entries[directKey]
+        if (
+          directEntry &&
+          (directEntry.hasOriginalResume || isCanonicalUserUid(directEntry.uid))
+        ) {
+          return directKey
+        }
+        directStubKey = directKey
+      }
     }
-    if (hints.candidateRef) {
-      const byRef = pairs.find(([, e]) => e.candidateRef === hints.candidateRef)
-      if (byRef) return byRef[0]
+
+    // Never cross-link two distinct canonical `user:<encodeUsercId>` identities by name/other heuristics,
+    // while still allowing exact ref/id matching onto an existing non-canonical stub (e.g. `lp_*`).
+    if (isCanonicalUserUid(hints.uid)) {
+      const stubByRef = findBestAliasMatch(hints.candidateRef, false)
+      if (stubByRef) return stubByRef
+      const stubByCid = findBestAliasMatch(hints.candidateId, false)
+      if (stubByCid) return stubByCid
+      const stubByRid = findBestAliasMatch(hints.resumeId, false)
+      if (stubByRid) return stubByRid
+      return directStubKey
     }
-    if (hints.candidateId) {
-      const byCid = pairs.find(([, e]) => e.candidateId === hints.candidateId)
-      if (byCid) return byCid[0]
+
+    if (hints.uid) {
+      const byUidOrAlias = findBestAliasMatch(hints.uid, true)
+      if (byUidOrAlias) return byUidOrAlias
     }
-    if (hints.resumeId) {
-      const byRid = pairs.find(([, e]) => e.resumeId === hints.resumeId)
-      if (byRid) return byRid[0]
-    }
+    if (directStubKey) return directStubKey
+
+    const byRef = findBestAliasMatch(hints.candidateRef, true)
+    if (byRef) return byRef
+    const byCid = findBestAliasMatch(hints.candidateId, true)
+    if (byCid) return byCid
+    const byRid = findBestAliasMatch(hints.resumeId, true)
+    if (byRid) return byRid
     // Name-only fallback is STRICTLY forbidden whenever an explicit uid or candidateRef is provided
     // and the existing entry has a conflicting uid or candidateRef (prevents cross-person overwrite!).
     if (
@@ -2066,7 +2118,9 @@ export class TalentPoolStore {
     if (!canonicalUid) return null
 
     const entryKey = toPoolEntryKey(platform, canonicalUid)
-    const existingEntry = index.entries[entryKey] ?? matchedEntry
+    const directEntry = index.entries[entryKey]
+    const stubEntry = matchedKey && matchedKey !== entryKey ? matchedEntry : undefined
+    const existingEntry = directEntry ?? (matchedEntry?.uid === canonicalUid ? matchedEntry : undefined)
     const dirName =
       existingEntry?.dirName ??
       toSafeTalentDirName(platform === 'liepin' ? canonicalUid : entryKey)
@@ -2129,6 +2183,10 @@ export class TalentPoolStore {
     await atomicWriteJson0600(path.join(candidateDir, 'original-resume.json'), archived)
 
     const existingProfile = await this.readProfileByDir(dirName)
+    const stubProfile =
+      stubEntry && stubEntry.dirName !== dirName
+        ? await this.readProfileByDir(stubEntry.dirName)
+        : null
     const nowIso = new Date().toISOString()
     const eduSummary = summarizeEducationFromStructured(structured)
     const resolvedSourcingChannel =
@@ -2136,8 +2194,9 @@ export class TalentPoolStore {
       extractSourcingChannelFromResumePayload(innerData) ??
       extractSourcingChannelFromResumePayload(rawPayload) ??
       existingProfile?.sourcingChannel ??
+      stubProfile?.sourcingChannel ??
       null
-    const profile: TalentPoolCandidateProfile = existingProfile
+    let profile: TalentPoolCandidateProfile = existingProfile
       ? {
           ...existingProfile,
           platform,
@@ -2199,9 +2258,217 @@ export class TalentPoolStore {
           updatedAt: nowIso
         }
 
+    if (stubProfile) {
+      profile = await this.mergeStubProfileIntoCanonicalUnlocked(dirName, profile, stubProfile)
+    }
+
     await atomicWriteJson0600(path.join(candidateDir, 'profile.json'), profile)
     index.entries[entryKey] = buildIndexEntryFromProfile(profile, dirName)
+    if (matchedKey && matchedKey !== entryKey && stubEntry && !isCanonicalUserUid(stubEntry.uid)) {
+      delete index.entries[matchedKey]
+    }
     return archived
+  }
+
+  private async mergeStubProfileIntoCanonicalUnlocked(
+    canonicalDirName: string,
+    canonical: TalentPoolCandidateProfile,
+    stub: TalentPoolCandidateProfile
+  ): Promise<TalentPoolCandidateProfile> {
+    const evalByRound = new Map<string, TalentPoolEvaluationRecord>()
+    for (const ev of [...stub.evaluations, ...canonical.evaluations]) {
+      const prev = evalByRound.get(ev.roundId)
+      if (!prev) {
+        evalByRound.set(ev.roundId, ev)
+        continue
+      }
+      const prevTs = Date.parse(prev.evaluatedAt) || 0
+      const curTs = Date.parse(ev.evaluatedAt) || 0
+      if (curTs > prevTs || (curTs === prevTs && ev.evidence.length > prev.evidence.length)) {
+        evalByRound.set(ev.roundId, ev)
+      }
+    }
+    const mergedEvaluations = [...evalByRound.values()].sort(
+      (a, b) => (Date.parse(b.evaluatedAt) || 0) - (Date.parse(a.evaluatedAt) || 0)
+    )
+    const latestEval = mergedEvaluations[0] ?? null
+
+    let mergedAttachment = canonical.attachment
+    if (
+      (!mergedAttachment || !mergedAttachment.verified) &&
+      stub.attachment?.kind === 'original_attachment' &&
+      stub.attachment.verified
+    ) {
+      const candidateAttachmentsDir = path.join(
+        this.getRootDir(),
+        'candidates',
+        canonicalDirName,
+        'attachments'
+      )
+      let archivedPath = stub.attachment.archivedPath
+      if (archivedPath && !isPathInsideDirectory(archivedPath, candidateAttachmentsDir)) {
+        try {
+          await ensureDir0700(candidateAttachmentsDir)
+          const safeName = path.basename(archivedPath)
+          const targetPath = path.join(candidateAttachmentsDir, safeName)
+          const buf = await fs.readFile(archivedPath)
+          await fs.writeFile(targetPath, buf, { mode: 0o600 })
+          archivedPath = targetPath
+        } catch {
+          // Keep original archivedPath if copy fails
+        }
+      }
+      mergedAttachment = {
+        ...stub.attachment,
+        archivedPath
+      }
+    }
+
+    const pickPushState = (
+      a: CandidatePushState | null | undefined,
+      b: CandidatePushState | null | undefined
+    ): CandidatePushState | null => {
+      if (!a) return b ? { ...b } : null
+      if (!b) return { ...a }
+      const rank = (s: CandidatePushState['status']): number => {
+        if (s === 'unknown') return 5
+        if (s === 'succeeded') return 4
+        if (s === 'pushing') return 3
+        if (s === 'failed') return 2
+        return 1
+      }
+      return rank(b.status) > rank(a.status) ? { ...b } : { ...a }
+    }
+
+    const pickSourcingChannel = (
+      a: SourcingChannel | null | undefined,
+      b: SourcingChannel | null | undefined
+    ): SourcingChannel | null => {
+      if (a && a !== 'im') return a
+      if (b && b !== 'im') return b
+      return a ?? b ?? null
+    }
+
+    const inferredAliasRef =
+      !isCanonicalUserUid(stub.uid) && stub.uid !== canonical.uid ? stub.uid : null
+    const firstSeenMs = Math.min(
+      Date.parse(canonical.firstSeenAt) || Number.MAX_SAFE_INTEGER,
+      Date.parse(stub.firstSeenAt) || Number.MAX_SAFE_INTEGER
+    )
+    const lastEvalMs = Math.max(
+      Date.parse(canonical.lastEvaluatedAt) || 0,
+      Date.parse(stub.lastEvaluatedAt) || 0,
+      latestEval ? Date.parse(latestEval.evaluatedAt) || 0 : 0
+    )
+
+    return {
+      ...canonical,
+      candidateRef: canonical.candidateRef ?? stub.candidateRef ?? inferredAliasRef,
+      candidateId: canonical.candidateId ?? stub.candidateId,
+      resumeId: canonical.resumeId ?? stub.resumeId,
+      name:
+        canonical.name &&
+        canonical.name !== canonical.uid &&
+        !isResumeTitlePlaceholder(canonical.name)
+          ? canonical.name
+          : stub.name || canonical.name,
+      city: canonical.city ?? stub.city,
+      education: canonical.education ?? stub.education,
+      experienceYears: canonical.experienceYears ?? stub.experienceYears,
+      currentTitle: canonical.currentTitle ?? stub.currentTitle,
+      company: canonical.company ?? stub.company,
+      salary: canonical.salary ?? stub.salary,
+      latestDecision: latestEval?.decision ?? canonical.latestDecision ?? stub.latestDecision,
+      latestScore: latestEval?.score ?? canonical.latestScore ?? stub.latestScore,
+      latestJobTitle: latestEval?.jobTitle ?? canonical.latestJobTitle ?? stub.latestJobTitle,
+      latestRoundId: latestEval?.roundId ?? canonical.latestRoundId ?? stub.latestRoundId,
+      latestSummary: latestEval?.summary ?? canonical.latestSummary ?? stub.latestSummary,
+      latestDraftReason:
+        latestEval?.draftReason ?? canonical.latestDraftReason ?? stub.latestDraftReason,
+      latestAiDecision:
+        latestEval?.aiDecision ?? canonical.latestAiDecision ?? stub.latestAiDecision ?? null,
+      latestHumanVerdict:
+        latestEval?.humanVerdict ?? canonical.latestHumanVerdict ?? stub.latestHumanVerdict ?? null,
+      latestCalibrationNote:
+        latestEval?.calibrationNote ??
+        canonical.latestCalibrationNote ??
+        stub.latestCalibrationNote ??
+        null,
+      sourcingChannel: pickSourcingChannel(canonical.sourcingChannel, stub.sourcingChannel),
+      latestPushState: pickPushState(
+        pickPushState(canonical.latestPushState, stub.latestPushState),
+        latestEval?.pushState
+      ),
+      evaluationCount: mergedEvaluations.length,
+      evaluations: mergedEvaluations,
+      attachment: mergedAttachment,
+      firstSeenAt:
+        firstSeenMs < Number.MAX_SAFE_INTEGER
+          ? new Date(firstSeenMs).toISOString()
+          : canonical.firstSeenAt,
+      lastEvaluatedAt: lastEvalMs > 0 ? new Date(lastEvalMs).toISOString() : canonical.lastEvaluatedAt,
+      updatedAt: new Date().toISOString()
+    }
+  }
+
+  /**
+   * Idempotently merges any split non-canonical alias stubs (e.g. `liepin:lp_*` created before
+   * ledger hydration) into their canonical `user:*` / full-resume entry so the talent pool and
+   * calibration workbench never show duplicate or summary-only Liepin candidates.
+   */
+  private async consolidateAliasEntriesUnlocked(index: TalentPoolIndexFile): Promise<boolean> {
+    const aliasToCanonical = new Map<string, string>()
+    const entries = Object.entries(index.entries)
+
+    // Prioritize canonical `user:*` and full-resume entries as merge targets
+    const sortedTargets = [...entries].sort((a, b) => {
+      const origDiff = Number(b[1].hasOriginalResume) - Number(a[1].hasOriginalResume)
+      if (origDiff !== 0) return origDiff
+      return Number(isCanonicalUserUid(b[1].uid)) - Number(isCanonicalUserUid(a[1].uid))
+    })
+
+    for (const [key, entry] of sortedTargets) {
+      if (!entry.hasOriginalResume && !isCanonicalUserUid(entry.uid)) continue
+      for (const alias of [entry.candidateRef, entry.candidateId, entry.resumeId]) {
+        const trimmed = alias?.trim()
+        if (!trimmed || trimmed === entry.uid) continue
+        const aliasKey = toPoolEntryKey(entry.platform, trimmed)
+        if (aliasKey !== key && !aliasToCanonical.has(aliasKey)) {
+          aliasToCanonical.set(aliasKey, key)
+        }
+      }
+    }
+
+    let consolidated = false
+    for (const [stubKey, canonicalKey] of aliasToCanonical.entries()) {
+      const stubEntry = index.entries[stubKey]
+      const canonicalEntry = index.entries[canonicalKey]
+      if (!stubEntry || !canonicalEntry || stubKey === canonicalKey) continue
+      // Never merge two distinct canonical `user:*` identities
+      if (isCanonicalUserUid(stubEntry.uid) && stubEntry.uid !== canonicalEntry.uid) continue
+
+      const canonicalProfile = await this.readProfileByDir(canonicalEntry.dirName)
+      const stubProfile =
+        stubEntry.dirName !== canonicalEntry.dirName
+          ? await this.readProfileByDir(stubEntry.dirName)
+          : null
+
+      if (canonicalProfile && stubProfile) {
+        const merged = await this.mergeStubProfileIntoCanonicalUnlocked(
+          canonicalEntry.dirName,
+          canonicalProfile,
+          stubProfile
+        )
+        const canonicalDir = path.join(this.getRootDir(), 'candidates', canonicalEntry.dirName)
+        await ensureDir0700(canonicalDir)
+        await atomicWriteJson0600(path.join(canonicalDir, 'profile.json'), merged)
+        index.entries[canonicalKey] = buildIndexEntryFromProfile(merged, canonicalEntry.dirName)
+      }
+      delete index.entries[stubKey]
+      consolidated = true
+    }
+
+    return consolidated
   }
 
   /**
@@ -2234,8 +2501,20 @@ export class TalentPoolStore {
         name: candidate.name
       })
       const existingEntry = matchedKey ? index.entries[matchedKey] : undefined
-      const uid = candidate.uid || existingEntry?.uid || ''
+      const preferExistingUid = Boolean(
+        existingEntry?.uid &&
+          (isCanonicalUserUid(existingEntry.uid) || existingEntry.hasOriginalResume)
+      )
+      const uid =
+        (preferExistingUid ? existingEntry?.uid : null) ||
+        candidate.uid ||
+        existingEntry?.uid ||
+        ''
       const entryKey = toPoolEntryKey(candidatePlatform, uid)
+      const inferredAliasRef =
+        candidate.uid && candidate.uid !== uid && !isCanonicalUserUid(candidate.uid)
+          ? candidate.uid
+          : null
       const dirName =
         existingEntry?.dirName ??
         toSafeTalentDirName(candidatePlatform === 'liepin' ? uid : entryKey)
@@ -2299,7 +2578,8 @@ export class TalentPoolStore {
         schemaVersion: 1,
         uid,
         platform: round.platform,
-        candidateRef: archivedResume?.candidateRef ?? existingProfile?.candidateRef ?? null,
+        candidateRef:
+          archivedResume?.candidateRef ?? existingProfile?.candidateRef ?? inferredAliasRef ?? null,
         candidateId: archivedResume?.candidateId ?? existingProfile?.candidateId ?? null,
         resumeId: archivedResume?.resumeId ?? existingProfile?.resumeId ?? null,
         encodeUsercId:
@@ -2524,7 +2804,10 @@ export class TalentPoolStore {
   }
 
   async ensureHydratedOnce(): Promise<void> {
-    if (this.hydratedOnce) return
+    const currentSig = await this.getLiepinLedgerSignature()
+    if (this.hydratedOnce && this.lastHydratedLedgerSignature === currentSig) {
+      return
+    }
     await this.hydrateFromLiepinLedgerAndRounds().catch(() => undefined)
   }
 
@@ -2535,6 +2818,7 @@ export class TalentPoolStore {
    */
   async hydrateFromLiepinLedgerAndRounds(): Promise<TalentPoolSyncResult> {
     return this.runSerialized(async () => {
+      const preLedgerSig = await this.getLiepinLedgerSignature()
       const index = await this.readIndex()
       const syncedAt = new Date().toISOString()
       let ledgerFound = false
@@ -2763,6 +3047,9 @@ export class TalentPoolStore {
         }
       }
 
+      // 1b. Merge any previously split alias stubs (e.g. `liepin:lp_*`) into canonical `user:*` entries
+      await this.consolidateAliasEntriesUnlocked(index)
+
       // 2. Scan all local review rounds (recommend / review / reject ALL recorded!)
       const roundSummaries = await this.configStore.listRounds().catch(() => [])
       for (const summary of roundSummaries) {
@@ -2772,6 +3059,9 @@ export class TalentPoolStore {
         const recorded = await this.recordRoundEvaluationsUnlocked(index, round)
         candidatesUpdated += recorded.length
       }
+
+      // 2b. Re-consolidate after round scan in case any round introduced an alias stub
+      await this.consolidateAliasEntriesUnlocked(index)
 
       // 3. Zero-network backfill of sourcingChannel for ALL platforms (e.g. Zhilian enterScene,
       //    roundId identifiers, and attachment-only IM downloads) so historical candidates immediately show source pills
@@ -2807,6 +3097,7 @@ export class TalentPoolStore {
       index.syncedAt = syncedAt
       await this.writeIndex(index)
       this.hydratedOnce = true
+      this.lastHydratedLedgerSignature = preLedgerSig
 
       return {
         syncedAt,
@@ -2941,34 +3232,47 @@ export class TalentPoolStore {
   ): TalentPoolIndexEntry | null {
     const trimmed = uidOrKey.trim()
     if (!trimmed) return null
-    if (index.entries[trimmed] && (!platform || index.entries[trimmed].platform === platform)) {
-      return index.entries[trimmed]
-    }
     const split = splitPlatformPrefixedKey(trimmed)
     const effectivePlatform = platform ?? split.platform
-    if (effectivePlatform) {
+
+    let directMatch: TalentPoolIndexEntry | null = null
+    if (index.entries[trimmed] && (!platform || index.entries[trimmed].platform === platform)) {
+      directMatch = index.entries[trimmed]
+    } else if (effectivePlatform) {
       const scoped = index.entries[toPoolEntryKey(effectivePlatform, split.uid)]
-      if (scoped) return scoped
+      if (scoped) directMatch = scoped
     } else {
       const liepinScoped = index.entries[toPoolEntryKey('liepin', trimmed)]
-      if (liepinScoped) return liepinScoped
+      if (liepinScoped) directMatch = liepinScoped
     }
-    for (const entry of Object.values(index.entries)) {
-      if (effectivePlatform && entry.platform !== effectivePlatform) continue
-      if (entry.uid === split.uid || entry.uid === trimmed) return entry
+
+    if (directMatch && (directMatch.hasOriginalResume || isCanonicalUserUid(directMatch.uid))) {
+      return directMatch
     }
+
+    const candidates: TalentPoolIndexEntry[] = []
     for (const entry of Object.values(index.entries)) {
       if (effectivePlatform && entry.platform !== effectivePlatform) continue
       if (
+        entry.uid === split.uid ||
+        entry.uid === trimmed ||
         entry.candidateRef === split.uid ||
         entry.candidateRef === trimmed ||
         entry.candidateId === split.uid ||
         entry.resumeId === split.uid
       ) {
-        return entry
+        candidates.push(entry)
       }
     }
-    return null
+    if (candidates.length > 0) {
+      candidates.sort((a, b) => {
+        const origDiff = Number(b.hasOriginalResume) - Number(a.hasOriginalResume)
+        if (origDiff !== 0) return origDiff
+        return Number(isCanonicalUserUid(b.uid)) - Number(isCanonicalUserUid(a.uid))
+      })
+      return candidates[0]!
+    }
+    return directMatch
   }
 
   async getTalentPoolCandidate(

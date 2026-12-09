@@ -82,6 +82,7 @@ import {
   hasVerifiedOriginalAttachment,
   isRunningBatch,
   isUnratedCandidate,
+  matchesTalentDetail,
   platformDisplayLabel,
   platformShortLabel,
   resolveEffectiveDocMode,
@@ -532,8 +533,10 @@ export function ReviewWorkbench({
   const activeBatch = activeEntry?.batch ?? null
   const activeEntryKey = activeEntry?.entryKey ?? null
 
-  const activeTalentDetail =
-    activeCandidate && talentDetail?.profile.uid === activeCandidate.uid ? talentDetail : null
+  const activeTalentDetail: TalentPoolCandidateDetail | null =
+    activeCandidate && talentDetail && matchesTalentDetail(activeCandidate, talentDetail)
+      ? talentDetail
+      : null
   const activeArchivedAttachment: TalentPoolArchivedAttachment | null =
     activeTalentDetail?.profile.attachment ?? null
   const activeOriginalResume: ArchivedOriginalResume | null =

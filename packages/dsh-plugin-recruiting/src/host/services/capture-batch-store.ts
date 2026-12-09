@@ -80,6 +80,7 @@ export interface UpdateBatchMemberReviewInput {
   roundId?: string | null
   platform?: PlatformId
   uid: string
+  aliasUids?: readonly string[]
   batchId?: string | null
   decision?: CandidateDecision
   draftReason?: string
@@ -1371,13 +1372,17 @@ export class CaptureBatchStore {
     return this.runSerialized(async () => {
       const index = await this.readIndex()
       const uid = input.uid.trim()
+      const uidCandidates = new Set(
+        [uid, ...(input.aliasUids ?? []).map((u) => u.trim())].filter((u) => u.length > 0)
+      )
+      if (uidCandidates.size === 0) return false
       const roundId = normalizeOptionalString(input.roundId)
       const targetBatchId = normalizeOptionalString(input.batchId)
 
       let targetBatch: CaptureBatchRecord | undefined
       if (targetBatchId) {
         targetBatch = index.batches.find(
-          (b) => b.batchId === targetBatchId && b.members.some((m) => m.uid === uid)
+          (b) => b.batchId === targetBatchId && b.members.some((m) => uidCandidates.has(m.uid))
         )
       }
       if (!targetBatch && roundId) {
@@ -1387,7 +1392,8 @@ export class CaptureBatchStore {
               (!input.platform || b.platform === input.platform) &&
               b.members.some(
                 (m) =>
-                  m.uid === uid && (m.roundId === roundId || (!m.roundId && b.roundId === roundId))
+                  uidCandidates.has(m.uid) &&
+                  (m.roundId === roundId || (!m.roundId && b.roundId === roundId))
               )
           )
           .sort((a, b) => parseTimestampMs(b.updatedAt) - parseTimestampMs(a.updatedAt))
@@ -1398,14 +1404,14 @@ export class CaptureBatchStore {
           .filter(
             (b) =>
               (!input.platform || b.platform === input.platform) &&
-              b.members.some((m) => m.uid === uid)
+              b.members.some((m) => uidCandidates.has(m.uid))
           )
           .sort((a, b) => parseTimestampMs(b.updatedAt) - parseTimestampMs(a.updatedAt))
         targetBatch = fallbackMatching[0]
       }
       if (!targetBatch) return false
 
-      const member = targetBatch.members.find((m) => m.uid === uid)
+      const member = targetBatch.members.find((m) => uidCandidates.has(m.uid))
       if (!member) return false
 
       if (input.aiDecision !== undefined && !member.aiDecision) {
@@ -1466,12 +1472,40 @@ export class CaptureBatchStore {
       if (round) rounds.push(round)
     }
 
-    // 1. Build canonical candidate lookup map keyed by `${platform}:${uid}`
+    // 1. Build canonical candidate lookup map keyed by `${platform}:${uid}` plus alias resolution
+    //    (e.g. Liepin `lp_*` `candidateRef` / `candidateId` / `resumeId` -> canonical `user:*` key)
     const canonicalMap = new Map<string, CanonicalCandidateData>()
+    const aliasToCanonicalKey = new Map<string, string>()
     const roundTitleMap = new Map<string, { title: string; key: string }>()
 
-    for (const entry of poolResponse.items) {
+    const registerPoolAlias = (
+      platform: PlatformId,
+      alias: string | null | undefined,
+      canonicalKey: string
+    ) => {
+      const trimmed = alias?.trim()
+      if (!trimmed) return
+      const aliasKey = toPoolEntryKey(platform, trimmed)
+      if (aliasKey !== canonicalKey && !aliasToCanonicalKey.has(aliasKey)) {
+        aliasToCanonicalKey.set(aliasKey, canonicalKey)
+      }
+    }
+
+    const resolveCanonicalKey = (platform: PlatformId, uid: string): string => {
+      const rawKey = toPoolEntryKey(platform, uid)
+      return aliasToCanonicalKey.get(rawKey) ?? rawKey
+    }
+
+    // Prioritize entries with full original resumes when registering aliases
+    const sortedPoolItems = [...poolResponse.items].sort(
+      (a, b) => Number(b.hasOriginalResume) - Number(a.hasOriginalResume)
+    )
+
+    for (const entry of sortedPoolItems) {
       const key = toPoolEntryKey(entry.platform, entry.uid)
+      registerPoolAlias(entry.platform, entry.candidateRef, key)
+      registerPoolAlias(entry.platform, entry.candidateId, key)
+      registerPoolAlias(entry.platform, entry.resumeId, key)
       const fallbackTs =
         entry.originalResumeArchivedAt ??
         entry.lastEvaluatedAt ??
@@ -1533,7 +1567,7 @@ export class CaptureBatchStore {
       })
       for (const cand of round.candidates) {
         const platform = cand.platform ?? round.platform
-        const key = toPoolEntryKey(platform, cand.uid)
+        const key = resolveCanonicalKey(platform, cand.uid)
         const existing = canonicalMap.get(key)
         if (existing) {
           existing.pushState = mergeCanonicalPushState(existing.pushState, cand.pushState)
@@ -1625,7 +1659,7 @@ export class CaptureBatchStore {
         lastError: tx.lastError
       }
       for (const uid of tx.candidateUids) {
-        const key = toPoolEntryKey(tx.platform, uid)
+        const key = resolveCanonicalKey(tx.platform, uid)
         const existing = canonicalMap.get(key)
         if (existing) {
           existing.pushState = mergeCanonicalPushState(existing.pushState, txPushState)
@@ -1680,7 +1714,7 @@ export class CaptureBatchStore {
     const coveredCanonicalKeys = new Set<string>()
     for (const batch of realBatches) {
       for (const member of batch.members) {
-        coveredCanonicalKeys.add(toPoolEntryKey(batch.platform, member.uid))
+        coveredCanonicalKeys.add(resolveCanonicalKey(batch.platform, member.uid))
       }
     }
 
@@ -1813,7 +1847,7 @@ export class CaptureBatchStore {
     for (const batch of allBatchesChronological) {
       const seenInBatch = new Set<string>()
       for (const member of batch.members) {
-        const key = toPoolEntryKey(batch.platform, member.uid)
+        const key = resolveCanonicalKey(batch.platform, member.uid)
         if (!seenInBatch.has(key)) {
           seenInBatch.add(key)
           totalOccurrences.set(key, (totalOccurrences.get(key) ?? 0) + 1)
@@ -1824,8 +1858,42 @@ export class CaptureBatchStore {
     const runningOccurrenceIndex = new Map<string, number>()
     const hydratedViews: CaptureBatchView[] = allBatchesChronological.map((batch, idx) => {
       const batchNumber = idx + 1
-      const candidates: ReviewCandidate[] = batch.members.map((member) => {
-        const key = toPoolEntryKey(batch.platform, member.uid)
+      // Collapse any alias duplicates within the same batch (e.g. `lp_*` + `user:*` for the same person)
+      const mergedMembersByKey = new Map<string, CaptureBatchMember>()
+      const memberOrder: string[] = []
+      for (const member of batch.members) {
+        const key = resolveCanonicalKey(batch.platform, member.uid)
+        const prev = mergedMembersByKey.get(key)
+        if (!prev) {
+          memberOrder.push(key)
+          mergedMembersByKey.set(key, member)
+          continue
+        }
+        const prevRated = prev.score !== null || prev.evidence.length > 0
+        const curRated = member.score !== null || member.evidence.length > 0
+        const primary = curRated && !prevRated ? member : prev
+        const secondary = primary === member ? prev : member
+        mergedMembersByKey.set(key, {
+          ...secondary,
+          ...primary,
+          capturedAt:
+            parseTimestampMs(member.capturedAt) >= parseTimestampMs(prev.capturedAt)
+              ? member.capturedAt
+              : prev.capturedAt,
+          roundId: primary.roundId ?? secondary.roundId,
+          jobKey: primary.jobKey ?? secondary.jobKey,
+          jobTitle: primary.jobTitle ?? secondary.jobTitle,
+          evidence: primary.evidence.length > 0 ? primary.evidence : secondary.evidence,
+          gaps: primary.gaps.length > 0 ? primary.gaps : secondary.gaps,
+          sourcingChannel: primary.sourcingChannel ?? secondary.sourcingChannel,
+          hasArchivedOriginalResume:
+            prev.hasArchivedOriginalResume || member.hasArchivedOriginalResume,
+          attachmentVerified: prev.attachmentVerified || member.attachmentVerified
+        })
+      }
+
+      const candidates: ReviewCandidate[] = memberOrder.map((key) => {
+        const member = mergedMembersByKey.get(key)!
         const canonical = canonicalMap.get(key)
         const nextOccIdx = (runningOccurrenceIndex.get(key) ?? 0) + 1
         runningOccurrenceIndex.set(key, nextOccIdx)

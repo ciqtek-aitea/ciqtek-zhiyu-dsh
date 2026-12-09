@@ -430,10 +430,22 @@ export function createRecruitingHttpRouter(
             calibrationNote: patch.calibrationNote
           })
           const enrichedCandidates = await talentPoolStore.recordRoundEvaluations(updatedRound)
+          const poolDetail = await talentPoolStore
+            .getTalentPoolCandidate(uid, updatedRound.platform)
+            .catch(() => null)
+          const roundAliasUids = [
+            uid,
+            poolDetail?.profile.uid ?? '',
+            poolDetail?.profile.candidateRef ?? '',
+            poolDetail?.profile.candidateId ?? '',
+            poolDetail?.profile.resumeId ?? ''
+          ].filter((v) => v.length > 0)
           await captureBatchStore
             .updateMemberReview({
+              platform: updatedRound.platform,
               roundId,
               uid,
+              aliasUids: roundAliasUids,
               batchId: patch.batchId,
               decision: patch.decision,
               draftReason: patch.draftReason,
@@ -557,6 +569,13 @@ export function createRecruitingHttpRouter(
               platform: patch.platform ?? updatedEntry.platform,
               roundId: updatedEntry.latestRoundId ?? null,
               uid: updatedEntry.uid,
+              aliasUids: [
+                uid,
+                updatedEntry.uid,
+                updatedEntry.candidateRef ?? '',
+                updatedEntry.candidateId ?? '',
+                updatedEntry.resumeId ?? ''
+              ].filter((v) => v.length > 0),
               batchId: patch.batchId,
               decision: patch.decision,
               draftReason: patch.draftReason,
@@ -572,7 +591,15 @@ export function createRecruitingHttpRouter(
         const talentDetailMatch = /^\/api\/recruiting\/talent-pool\/([^/]+)$/.exec(cleanPath)
         if (method === 'GET' && talentDetailMatch) {
           const uid = decodeURIComponent(talentDetailMatch[1])
-          const detail = await talentPoolStore.getTalentPoolCandidate(uid)
+          const platformParam = query.platform
+          const platformHint: PlatformId | undefined =
+            platformParam === 'liepin' ||
+            platformParam === 'boss' ||
+            platformParam === 'zhilian' ||
+            platformParam === '51job'
+              ? platformParam
+              : undefined
+          const detail = await talentPoolStore.getTalentPoolCandidate(uid, platformHint)
           if (!detail) {
             return jsonError(404, 'TALENT_NOT_FOUND', `留痕人才库中未找到候选人：${uid}`)
           }

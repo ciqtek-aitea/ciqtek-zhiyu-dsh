@@ -453,7 +453,14 @@ export function RecruitingReviewTab({
         .listTalentPool?.({ q: trimmed })
         .then((res) => {
           if (!cancelled) {
-            setFullTextMatchedUids(new Set(res.items.map((item) => item.uid)))
+            const matched = new Set<string>()
+            for (const item of res.items) {
+              if (item.uid) matched.add(item.uid)
+              if (item.candidateRef) matched.add(item.candidateRef)
+              if (item.candidateId) matched.add(item.candidateId)
+              if (item.resumeId) matched.add(item.resumeId)
+            }
+            setFullTextMatchedUids(matched)
           }
         })
         .catch(() => {
