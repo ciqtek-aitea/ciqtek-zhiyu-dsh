@@ -115,6 +115,14 @@ class RecruitingApi {
   }) async {
     final codeUpper = e.detail.trim().toUpperCase();
     if (e.failure == ApiFailure.unauthorized) {
+      if (codeUpper == 'ZHIYU_AUTH_REQUIRED' || codeUpper == 'ZHIYU_UNAUTHORIZED') {
+        throw RecruitingApiException(
+          kind: RecruitingErrorKind.zhiyuAuthRequired,
+          code: codeUpper,
+          message: '电脑端尚未完成知遇 OneID 授权，请先在电脑 DSH 的「知遇」页完成授权',
+          status: 401,
+        );
+      }
       if (codeUpper == 'ONEID_SESSION_REQUIRED') {
         final err = RecruitingApiException(
           kind: RecruitingErrorKind.oneIdSessionRequired,
@@ -378,11 +386,15 @@ class RecruitingApi {
     required String computerId,
     required String uid,
     required String fileSha256,
+    String? platform,
     void Function(int received, int? total)? onProgress,
     Future<void>? abort,
   }) =>
       _withOneIdRetry((headers) async {
         final encodedUid = Uri.encodeComponent(uid);
+        final qs = (platform != null && platform.trim().isNotEmpty)
+            ? '?platform=${Uri.encodeQueryComponent(platform.trim())}'
+            : '';
         try {
           return await cacheManager.fetchOrUseCached(
             actorSub: actorSub,
@@ -397,7 +409,7 @@ class RecruitingApi {
                 if (ifNoneMatch != null && ifNoneMatch.isNotEmpty) 'if-none-match': ifNoneMatch,
               };
               return api.open(
-                '$_prefix/talent-pool/$encodedUid/attachment',
+                '$_prefix/talent-pool/$encodedUid/attachment$qs',
                 abort: streamAbort,
                 accept: 'application/pdf, image/*, application/octet-stream, */*',
                 extra: extra,

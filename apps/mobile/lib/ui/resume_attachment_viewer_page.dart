@@ -160,6 +160,7 @@ class _ResumeAttachmentViewerPageState extends ConsumerState<ResumeAttachmentVie
         computerId: computerId,
         uid: widget.candidate.uid,
         fileSha256: sha,
+        platform: widget.candidate.platform,
         abort: abort.future,
         onProgress: (got, total) {
           if (!mounted) return;

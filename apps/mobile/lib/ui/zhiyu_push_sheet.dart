@@ -149,9 +149,10 @@ class _ZhiyuPushSheetState extends ConsumerState<ZhiyuPushSheet> {
     });
 
     final cand = widget.candidate;
+    final sanitizedUid = cand.uid.replaceAll(RegExp(r'[^A-Za-z0-9._-]'), '-');
     final effectiveRoundId = (cand.roundId != null && cand.roundId!.trim().isNotEmpty)
         ? cand.roundId!.trim()
-        : 'mobile-direct-${cand.uid}';
+        : 'mobile-direct-${sanitizedUid.isEmpty ? 'candidate' : sanitizedUid}';
 
     try {
       final result = await api.pushToZhiyu(

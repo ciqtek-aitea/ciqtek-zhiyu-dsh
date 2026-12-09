@@ -1,5 +1,9 @@
+import 'dart:io';
+
 import 'package:dsh_bots/core/api.dart';
 import 'package:dsh_bots/core/computer.dart';
+import 'package:dsh_bots/core/recruiting_api.dart';
+import 'package:dsh_bots/core/resume_cache_manager.dart';
 import 'package:dsh_bots/state/providers.dart';
 import 'package:dsh_bots/state/recruiting_state.dart';
 import 'package:dsh_bots/ui/app.dart';
@@ -451,5 +455,32 @@ void main() {
     expect(find.text('Update desktop DSH'), findsOneWidget);
     expect(find.text('Open Zhiyu batches'), findsOneWidget);
     await tester.pumpWidget(const SizedBox());
+  });
+
+  test('HTTP 401 ZHIYU_AUTH_REQUIRED maps to zhiyuAuthRequired without triggering deviceUnauthorized or cache purge', () async {
+    final fakeApi = FakeApi(const {})
+      ..gets['recruiting/zhiyu/reviewers'] = () => throw const ApiException(ApiFailure.unauthorized, 'ZHIYU_AUTH_REQUIRED', 401);
+    var deviceUnauthorizedCalls = 0;
+    final tmpDir = await Directory.systemTemp.createTemp('dsh-rec-401-');
+    addTearDown(() => tmpDir.delete(recursive: true));
+    final cacheSubDir = Directory('${tmpDir.path}/${ResumeCacheManager.cacheDirName}')..createSync(recursive: true);
+    final sentinel = File('${cacheSubDir.path}/sentinel.bin')..writeAsBytesSync([1, 2, 3]);
+    final cache = ResumeCacheManager(tempDirProvider: () async => tmpDir);
+    final recApi = RecruitingApi(
+      api: fakeApi,
+      cacheManager: cache,
+      onDeviceUnauthorized: () async => deviceUnauthorizedCalls++,
+    );
+
+    await expectLater(
+      recApi.searchZhiyuReviewers(q: '朱鹏'),
+      throwsA(
+        isA<RecruitingApiException>()
+            .having((e) => e.kind, 'kind', RecruitingErrorKind.zhiyuAuthRequired)
+            .having((e) => e.code, 'code', 'ZHIYU_AUTH_REQUIRED'),
+      ),
+    );
+    expect(deviceUnauthorizedCalls, 0);
+    expect(sentinel.existsSync(), isTrue);
   });
 }
