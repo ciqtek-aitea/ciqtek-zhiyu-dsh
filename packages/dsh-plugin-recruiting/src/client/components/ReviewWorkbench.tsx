@@ -34,6 +34,9 @@ import {
   ShieldAlert,
   Sparkles,
   Sun,
+  ThumbsDown,
+  ThumbsUp,
+  UserCheck,
   X,
   XCircle
 } from 'lucide-react'
@@ -53,6 +56,7 @@ import type {
   TalentPoolCandidateDetail
 } from '../../shared/types.js'
 import {
+  QUICK_CALIBRATION_REASONS,
   calibrationStatusLabel,
   computeCalibrationMetrics,
   humanVerdictLabel
@@ -83,6 +87,7 @@ import {
   resolveEffectiveDocMode,
   resolvePrimaryPushAction,
   resolveSmartDefaultDocMode,
+  sourcingChannelLabel,
   splitTextWithCitations,
   toBatchEntryKey,
   type AttachmentFileKind,
@@ -357,6 +362,7 @@ export function ReviewWorkbench({
 
   const [filters, setFilters] = useState<ReviewFilterState>({
     platform: 'all',
+    sourcingChannel: 'all',
     jobTitle: 'all',
     decision: 'all',
     onlyWithAttachment: false,
@@ -368,6 +374,8 @@ export function ReviewWorkbench({
   const [docModeByUid, setDocModeByUid] = useState<Record<string, WorkbenchDocMode>>({})
   const [aiExpanded, setAiExpanded] = useState(false)
   const [traceExpanded, setTraceExpanded] = useState(false)
+  const [quickCalPopoverOpen, setQuickCalPopoverOpen] = useState(false)
+  const [quickCalNote, setQuickCalNote] = useState('')
   const [pdfZoom, setPdfZoom] = useState(100)
   const [fitWidth, setFitWidth] = useState(false)
   const [copiedFullText, setCopiedFullText] = useState(false)
@@ -470,6 +478,7 @@ export function ReviewWorkbench({
 
   const hasContentFilters =
     filters.platform !== 'all' ||
+    Boolean(filters.sourcingChannel && filters.sourcingChannel !== 'all') ||
     Boolean(filters.jobTitle && filters.jobTitle !== 'all') ||
     filters.decision !== 'all' ||
     filters.onlyWithAttachment ||
@@ -561,6 +570,8 @@ export function ReviewWorkbench({
       setFitWidth(false)
       setFullscreenPdfOpen(false)
       setRailDrawerOpen(false)
+      setQuickCalPopoverOpen(false)
+      setQuickCalNote(candidate.calibrationNote ?? candidate.draftReason ?? '')
       setLocalActiveBatchId(batchId)
       setBatchExpandOverrides((prev) => (prev[batchId] === true ? prev : { ...prev, [batchId]: true }))
       if (onSelectCandidateEntry) {
@@ -684,6 +695,11 @@ export function ReviewWorkbench({
           lastFocusTriggerRef.current = null
           return
         }
+        if (quickCalPopoverOpen) {
+          e.preventDefault()
+          setQuickCalPopoverOpen(false)
+          return
+        }
         if (diagOpen && onToggleDiag) {
           e.preventDefault()
           onToggleDiag()
@@ -769,6 +785,7 @@ export function ReviewWorkbench({
     anyModalOpen,
     fullscreenPdfOpen,
     railDrawerOpen,
+    quickCalPopoverOpen,
     diagOpen,
     onToggleDiag,
     effectiveBatches.length,
@@ -783,6 +800,7 @@ export function ReviewWorkbench({
   const resetAllFilters = () => {
     setFilters({
       platform: 'all',
+      sourcingChannel: 'all',
       jobTitle: 'all',
       decision: 'all',
       onlyWithAttachment: false,
@@ -1025,13 +1043,25 @@ export function ReviewWorkbench({
                             activeCandidate?.platform ?? fallbackPlatform
                           )
                     }
-                    title="打开 JD 主画像与纠偏 Diff 修订面板 (快捷键 P)"
-                    className="er-btn er-btn-primary"
+                    title={
+                      calMetrics.mismatchCount > 0
+                        ? `已有 ${calMetrics.mismatchCount} 条不合适/捞回纠偏样本，点击立即优化主 JD 画像 (快捷键 P)`
+                        : '打开 JD 主画像与纠偏 Diff 修订面板 (快捷键 P)'
+                    }
+                    className={`er-btn er-btn-primary ${calMetrics.mismatchCount > 0 ? 'er-btn-has-mismatch' : ''}`}
                   >
                     <GitCompare className="h-3.5 w-3.5" />
                     <span>
                       优化画像{calMetrics.calibratedCount > 0 ? ` (${calMetrics.calibratedCount})` : ''}
                     </span>
+                    {calMetrics.mismatchCount > 0 && (
+                      <span
+                        data-testid="topbar-mismatch-badge"
+                        className="er-mismatch-pill tabular-nums"
+                      >
+                        {calMetrics.mismatchCount}条纠偏
+                      </span>
+                    )}
                   </button>
                 )}
                 {onHandoffToBot && (
@@ -1399,6 +1429,34 @@ export function ReviewWorkbench({
                     <span>有原件</span>
                   </button>
                 </div>
+
+                {/* Compact Sourcing Channel Filter Row (推荐池 / 搜索 / 主动沟通) */}
+                <div
+                  className="er-source-filter-row"
+                  role="group"
+                  aria-label="按候选人来源筛选"
+                  data-testid="source-channel-filter"
+                >
+                  <span className="er-source-filter-label">来源</span>
+                  {(
+                    [
+                      ['all', '全部'],
+                      ['recommend', '推荐池'],
+                      ['search', '搜索'],
+                      ['im', '主动沟通']
+                    ] as const
+                  ).map(([srcKey, label]) => (
+                    <button
+                      key={srcKey}
+                      type="button"
+                      data-testid={`source-filter-${srcKey}`}
+                      onClick={() => setFilters((f) => ({ ...f, sourcingChannel: srcKey }))}
+                      className={`er-source-filter-btn ${(filters.sourcingChannel ?? 'all') === srcKey ? 'is-active' : ''}`}
+                    >
+                      {label}
+                    </button>
+                  ))}
+                </div>
               </div>
 
               {/* Rail Meta Row */}
@@ -1684,6 +1742,15 @@ export function ReviewWorkbench({
                                           {platformShortLabel(candPlatform)}
                                         </span>
                                       )}
+                                      {sourcingChannelLabel(c.sourcingChannel) && (
+                                        <span
+                                          data-testid="cand-source-pill"
+                                          className={`er-source-pill is-${c.sourcingChannel}`}
+                                          title={`候选人来源：${sourcingChannelLabel(c.sourcingChannel)}`}
+                                        >
+                                          {sourcingChannelLabel(c.sourcingChannel)}
+                                        </span>
+                                      )}
                                       {(c.occurrenceCount ?? 1) > 1 && (
                                         <span
                                           className="er-cand-repeat-pill tabular-nums"
@@ -1817,6 +1884,15 @@ export function ReviewWorkbench({
                           <span>#{activeCandidate.batchNumber ?? activeBatch?.batchNumber}</span>
                         </span>
                       )}
+                      {sourcingChannelLabel(activeCandidate.sourcingChannel) && (
+                        <span
+                          data-testid="stage-source-pill"
+                          className={`er-source-pill er-stage-source-pill is-${activeCandidate.sourcingChannel}`}
+                          title={`候选人来源：${sourcingChannelLabel(activeCandidate.sourcingChannel)}`}
+                        >
+                          {sourcingChannelLabel(activeCandidate.sourcingChannel)}
+                        </span>
+                      )}
                       <span
                         className={`er-ai-score-badge ${
                           isUnratedCandidate(activeCandidate)
@@ -1843,8 +1919,195 @@ export function ReviewWorkbench({
                       </div>
                     </div>
 
-                    {/* Right Actions: Evidence Drawer Toggle + Primary Push Gate */}
+                    {/* Right Actions: Quick Calibration (认同/不合适→优化画像) + Evidence Drawer Toggle + Primary Push Gate */}
                     <div className="er-stage-actions">
+                      {(() => {
+                        const aiOrigin: CandidateDecision =
+                          activeCandidate.aiDecision ?? activeCandidate.decision
+                        const isAiRejected = aiOrigin === 'reject'
+                        const mismatchVerdict: Exclude<HumanCalibrationVerdict, 'unreviewed'> =
+                          isAiRejected ? 'false_negative' : 'false_positive'
+                        const isAligned = activeCandidate.humanVerdict === 'aligned'
+                        const isMismatchActive =
+                          activeCandidate.humanVerdict === 'false_positive' ||
+                          activeCandidate.humanVerdict === 'false_negative'
+                        const activeBatchTarget =
+                          activeBatch?.batchId ?? activeCandidate.batchId ?? null
+
+                        const applyQuickVerdict = (
+                          verdict: Exclude<HumanCalibrationVerdict, 'unreviewed'>,
+                          noteOverride?: string
+                        ) => {
+                          const nextNote = (
+                            noteOverride !== undefined
+                              ? noteOverride
+                              : activeCandidate.calibrationNote ?? activeCandidate.draftReason ?? ''
+                          ).trim()
+                          const nextDecision: CandidateDecision =
+                            verdict === 'false_positive'
+                              ? 'reject'
+                              : verdict === 'false_negative'
+                                ? 'recommend'
+                                : aiOrigin
+                          onUpdateCandidate(
+                            activeCandidate.uid,
+                            {
+                              aiDecision: aiOrigin,
+                              humanVerdict: verdict,
+                              decision: nextDecision,
+                              calibrationNote: nextNote,
+                              draftReason: nextNote
+                            },
+                            activeBatchTarget
+                          )
+                        }
+
+                        return (
+                          <div className="er-quick-cal-wrap">
+                            <div className="er-quick-cal-group" role="group" aria-label="快捷纠偏">
+                              <button
+                                type="button"
+                                data-testid="quick-cal-aligned-btn"
+                                onClick={() => {
+                                  applyQuickVerdict('aligned')
+                                  setQuickCalPopoverOpen(false)
+                                }}
+                                title="认同 AI 筛选结果"
+                                className={`er-quick-cal-btn ${isAligned ? 'is-aligned' : ''}`}
+                              >
+                                <ThumbsUp className="h-3 w-3" />
+                                <span>认同</span>
+                              </button>
+                              <button
+                                type="button"
+                                data-testid="quick-cal-mismatch-btn"
+                                aria-expanded={quickCalPopoverOpen}
+                                onClick={() => {
+                                  const existingNote =
+                                    activeCandidate.calibrationNote ??
+                                    activeCandidate.draftReason ??
+                                    ''
+                                  setQuickCalNote(existingNote)
+                                  applyQuickVerdict(mismatchVerdict, existingNote)
+                                  setQuickCalPopoverOpen((open) =>
+                                    isMismatchActive ? !open : true
+                                  )
+                                }}
+                                title={
+                                  isAiRejected
+                                    ? '捞回被 AI 排除的候选人，并记入画像优化样本'
+                                    : '标记该候选人不合适，并记入画像优化样本'
+                                }
+                                className={`er-quick-cal-btn ${
+                                  isMismatchActive
+                                    ? isAiRejected
+                                      ? 'is-salvage'
+                                      : 'is-unsuitable'
+                                    : ''
+                                }`}
+                              >
+                                {isAiRejected ? (
+                                  <UserCheck className="h-3 w-3" />
+                                ) : (
+                                  <ThumbsDown className="h-3 w-3" />
+                                )}
+                                <span>{isAiRejected ? '捞回' : '不合适'}</span>
+                              </button>
+                            </div>
+
+                            {quickCalPopoverOpen && (
+                              <div
+                                data-testid="quick-cal-popover"
+                                className="er-quick-cal-popover"
+                                role="dialog"
+                                aria-label="标记不合适理由并优化画像"
+                              >
+                                <div className="er-quick-cal-pop-head">
+                                  <span>
+                                    {isAiRejected
+                                      ? '已标记「捞回」，可补充理由反哺画像'
+                                      : '已标记「不合适」，选一句理由反哺优化画像'}
+                                  </span>
+                                  <button
+                                    type="button"
+                                    onClick={() => setQuickCalPopoverOpen(false)}
+                                    aria-label="关闭快捷纠偏弹层"
+                                    className="er-quick-cal-pop-close"
+                                  >
+                                    <X className="h-3 w-3" />
+                                  </button>
+                                </div>
+                                <div className="er-quick-cal-chips">
+                                  {QUICK_CALIBRATION_REASONS.map((reason) => (
+                                    <button
+                                      key={reason}
+                                      type="button"
+                                      onClick={() => {
+                                        const cur = quickCalNote.trim()
+                                        const next = cur.includes(reason)
+                                          ? cur
+                                          : cur
+                                            ? `${cur}；${reason}`
+                                            : reason
+                                        setQuickCalNote(next)
+                                        applyQuickVerdict(mismatchVerdict, next)
+                                      }}
+                                      className={`er-quick-cal-chip ${quickCalNote.includes(reason) ? 'is-selected' : ''}`}
+                                    >
+                                      + {reason}
+                                    </button>
+                                  ))}
+                                </div>
+                                <div className="er-quick-cal-input-row">
+                                  <input
+                                    type="text"
+                                    value={quickCalNote}
+                                    onChange={(e) => setQuickCalNote(e.target.value)}
+                                    onKeyDown={(e) => {
+                                      if (e.key === 'Enter') {
+                                        e.preventDefault()
+                                        applyQuickVerdict(mismatchVerdict, quickCalNote)
+                                        setQuickCalPopoverOpen(false)
+                                      }
+                                    }}
+                                    placeholder="自定义一句话理由（回车保存）…"
+                                    className="er-quick-cal-input"
+                                  />
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      applyQuickVerdict(mismatchVerdict, quickCalNote)
+                                      setQuickCalPopoverOpen(false)
+                                    }}
+                                    className="er-btn er-btn-sm er-btn-outline"
+                                  >
+                                    保存
+                                  </button>
+                                </div>
+                                {onOpenCalibrationDiff && (
+                                  <button
+                                    type="button"
+                                    data-testid="quick-cal-open-diff-btn"
+                                    onClick={() => {
+                                      applyQuickVerdict(mismatchVerdict, quickCalNote)
+                                      setQuickCalPopoverOpen(false)
+                                      onOpenCalibrationDiff(focusJobTitle)
+                                    }}
+                                    className="er-btn er-btn-sm er-btn-primary w-full justify-center"
+                                  >
+                                    <GitCompare className="h-3 w-3" />
+                                    <span>
+                                      去优化「{focusJobTitle || '当前岗位'}」画像 (
+                                      {Math.max(1, calMetrics.mismatchCount)}) →
+                                    </span>
+                                  </button>
+                                )}
+                              </div>
+                            )}
+                          </div>
+                        )
+                      })()}
+
                       <button
                         type="button"
                         data-testid="toggle-ai-evidence-btn"
@@ -2186,10 +2449,16 @@ export function ReviewWorkbench({
                     )}
                   </div>
 
-                  {/* 5. Slim Sticky Bottom Calibration Footer (HR decides AFTER reading resume) */}
+                  {/* 5. Slim Sticky Bottom Calibration Footer (HR decides AFTER reading resume; unlocked for all candidates) */}
                   <CandidateCalibrationBar
                     candidate={activeCandidate}
-                    readOnly={activeReadOnly}
+                    readOnly={false}
+                    mismatchCount={calMetrics.mismatchCount}
+                    onOpenCalibrationDiff={
+                      onOpenCalibrationDiff
+                        ? () => onOpenCalibrationDiff(focusJobTitle)
+                        : undefined
+                    }
                     onCalibrate={(patch) =>
                       onUpdateCandidate(
                         activeCandidate.uid,

@@ -1,6 +1,11 @@
+import { AsyncLocalStorage } from 'node:async_hooks'
 import { createHash, randomUUID } from 'node:crypto'
 import fs from 'node:fs/promises'
 import path from 'node:path'
+import {
+  inferSourcingChannelFromIdentifier,
+  normalizeSourcingChannel
+} from '../../shared/schemas.js'
 import type {
   CandidateAttachment,
   CandidateDecision,
@@ -17,17 +22,26 @@ import type {
   PushTransaction,
   ReviewCandidate,
   ReviewRoundFile,
+  SourcingChannel,
   TalentPoolIndexEntry
 } from '../../shared/types.js'
 import type { ConfigStore } from './config-store.js'
 import { toPoolEntryKey, type TalentPoolStore } from './talent-pool-store.js'
 
 const SLIDING_WINDOW_MS = 15 * 60 * 1000
+const DEFAULT_LIVE_BATCH_IDLE_TTL_MS = 3 * 60 * 1000
+
+export interface CaptureBatchExecutionContext {
+  sessionId?: string | null
+  turnId?: string | null
+  platform?: PlatformId | null
+}
 
 export interface CaptureBatchStoreOptions {
   configStore: ConfigStore
   talentPoolStore: TalentPoolStore
   windowMs?: number
+  liveBatchIdleTtlMs?: number
 }
 
 export interface ActiveTurnContext {
@@ -43,6 +57,8 @@ export interface RecordResumeCaptureInput {
   roundId?: string | null
   jobKey?: string | null
   jobTitle?: string | null
+  sourcingChannel?: SourcingChannel | null
+  preserveExistingSourcingChannel?: boolean
   hasArchivedOriginalResume?: boolean
   attachmentVerified?: boolean
   sessionId?: string | null
@@ -61,7 +77,8 @@ export interface RecordReviewBatchInput {
 }
 
 export interface UpdateBatchMemberReviewInput {
-  roundId: string
+  roundId?: string | null
+  platform?: PlatformId
   uid: string
   batchId?: string | null
   decision?: CandidateDecision
@@ -78,6 +95,7 @@ export interface BeginSourcingActivityInput {
   jobKey?: string | null
   jobTitle?: string | null
   roundId?: string | null
+  sourcingChannel?: SourcingChannel | null
   sessionId?: string | null
   turnId?: string | null
 }
@@ -321,25 +339,288 @@ interface CanonicalCandidateData {
   latestAiDecision?: CandidateDecision | null
   latestHumanVerdict?: HumanCalibrationVerdict | null
   latestCalibrationNote?: string | null
+  sourcingChannel?: SourcingChannel | null
   fallbackCapturedAt: string
+}
+
+interface RememberedCandidateContext {
+  sourcingChannel?: SourcingChannel
+  jobKey?: string
+  jobTitle?: string
+}
+
+function mergeSourcingChannel(
+  existing: SourcingChannel | null | undefined,
+  incoming: SourcingChannel | null | undefined,
+  preserveExisting = false
+): SourcingChannel | null {
+  const cur = normalizeSourcingChannel(existing)
+  const next = normalizeSourcingChannel(incoming)
+  if (!next) return cur
+  if (!cur) return next
+  if (preserveExisting) return cur
+  // Downloading an attachment in IM for a candidate originally discovered via recommend/search keeps their original discovery channel
+  if (next === 'im' && (cur === 'recommend' || cur === 'search')) {
+    return cur
+  }
+  return next
+}
+
+function isTaskTicketSession(sessionId: string | null | undefined): boolean {
+  return typeof sessionId === 'string' && sessionId.startsWith('ticket-')
 }
 
 export class CaptureBatchStore {
   private readonly configStore: ConfigStore
   private readonly talentPoolStore: TalentPoolStore
   private readonly windowMs: number
+  private readonly liveBatchIdleTtlMs: number
   private writeQueue: Promise<unknown> = Promise.resolve()
 
+  private readonly executionContextStorage = new AsyncLocalStorage<CaptureBatchExecutionContext>()
   private readonly activeTurnsBySession = new Map<string, ActiveTurnContext>()
+  private readonly activeSessionByPlatform = new Map<PlatformId, string>()
+  private readonly ticketBatchIdByPlatform = new Map<string, string>()
   private lastActiveSessionId: string | null = null
   private readonly liveBatches = new Map<string, LiveBatchState>()
   private readonly jobTitleCache = new Map<string, string>()
+  private readonly candidateContextCache = new Map<string, RememberedCandidateContext>()
   private readonly listeners = new Set<CaptureBatchChangeListener>()
 
   constructor(options: CaptureBatchStoreOptions) {
     this.configStore = options.configStore
     this.talentPoolStore = options.talentPoolStore
     this.windowMs = Math.max(1000, options.windowMs ?? SLIDING_WINDOW_MS)
+    this.liveBatchIdleTtlMs = Math.max(
+      1000,
+      options.liveBatchIdleTtlMs ?? DEFAULT_LIVE_BATCH_IDLE_TTL_MS
+    )
+  }
+
+  runWithExecutionContext<T>(ctx: CaptureBatchExecutionContext, fn: () => T): T {
+    const parent = this.executionContextStorage.getStore()
+    const merged: CaptureBatchExecutionContext = {
+      sessionId: normalizeOptionalString(ctx.sessionId) ?? parent?.sessionId ?? null,
+      turnId: normalizeOptionalString(ctx.turnId) ?? parent?.turnId ?? null,
+      platform: ctx.platform ?? parent?.platform ?? null
+    }
+    return this.executionContextStorage.run(merged, fn)
+  }
+
+  bindPlatformSession(platform: PlatformId, sessionId: string | null | undefined): void {
+    const sid = normalizeOptionalString(sessionId)
+    if (!sid) return
+    this.activeSessionByPlatform.set(platform, sid)
+  }
+
+  rememberCandidateContext(
+    platform: PlatformId,
+    idOrAlias: string | null | undefined,
+    context: {
+      sourcingChannel?: SourcingChannel | null
+      jobKey?: string | null
+      jobTitle?: string | null
+      preserveExistingChannel?: boolean
+    }
+  ): void {
+    const cleanId = normalizeOptionalString(idOrAlias)
+    if (!cleanId) return
+    const cacheKey = `${platform}:${cleanId}`
+    const prev = this.candidateContextCache.get(cacheKey) ?? {}
+    const nextChannel = mergeSourcingChannel(
+      prev.sourcingChannel,
+      context.sourcingChannel,
+      Boolean(context.preserveExistingChannel)
+    )
+    const nextJobKey = normalizeOptionalString(context.jobKey) ?? prev.jobKey
+    const nextJobTitle =
+      normalizeOptionalString(context.jobTitle) ??
+      this.lookupRememberedJobTitle(platform, nextJobKey) ??
+      prev.jobTitle
+    const next: RememberedCandidateContext = {
+      ...(nextChannel ? { sourcingChannel: nextChannel } : {}),
+      ...(nextJobKey ? { jobKey: nextJobKey } : {}),
+      ...(nextJobTitle ? { jobTitle: nextJobTitle } : {})
+    }
+    if (next.sourcingChannel || next.jobKey || next.jobTitle) {
+      this.candidateContextCache.set(cacheKey, next)
+    }
+  }
+
+  rememberSourcingChannelsFromPayload(
+    platform: PlatformId,
+    rawData: unknown,
+    channel: SourcingChannel,
+    options: {
+      preserveExistingChannel?: boolean
+      jobKey?: string | null
+      jobTitle?: string | null
+    } = {}
+  ): void {
+    if (!rawData || typeof rawData !== 'object') return
+    const defaultJobKey = normalizeOptionalString(options.jobKey)
+    const defaultJobTitle =
+      normalizeOptionalString(options.jobTitle) ??
+      this.lookupRememberedJobTitle(platform, defaultJobKey)
+
+    const extractIdsAndJob = (entry: unknown) => {
+      if (!entry || typeof entry !== 'object' || Array.isArray(entry)) return
+      const rec = entry as Record<string, unknown>
+      const nestedCand =
+        rec.candidate && typeof rec.candidate === 'object' && !Array.isArray(rec.candidate)
+          ? (rec.candidate as Record<string, unknown>)
+          : rec.user && typeof rec.user === 'object' && !Array.isArray(rec.user)
+            ? (rec.user as Record<string, unknown>)
+            : rec.geekCard && typeof rec.geekCard === 'object' && !Array.isArray(rec.geekCard)
+              ? (rec.geekCard as Record<string, unknown>)
+              : null
+      const jobObj =
+        rec.job && typeof rec.job === 'object' && !Array.isArray(rec.job)
+          ? (rec.job as Record<string, unknown>)
+          : null
+
+      const readStr = (obj: Record<string, unknown> | null, keys: readonly string[]): string | null => {
+        if (!obj) return null
+        for (const k of keys) {
+          const v = obj[k]
+          if (typeof v === 'string' && v.trim()) return v.trim()
+          if (typeof v === 'number' && Number.isFinite(v)) return String(v)
+        }
+        return null
+      }
+
+      const itemJobKey =
+        readStr(rec, ['jobKey', 'jobId', 'jobNumber']) ??
+        readStr(jobObj, ['jobId', 'jobNumber', 'id']) ??
+        defaultJobKey
+      const itemJobTitle =
+        readStr(rec, ['jobTitle', 'jobName', 'positionName']) ??
+        readStr(jobObj, ['jobTitle', 'title', 'name']) ??
+        defaultJobTitle
+
+      const idKeys = [
+        'uid',
+        'rawUid',
+        'userId',
+        'userMasterId',
+        'geekId',
+        'candidateId',
+        'candidateRef',
+        'securityId',
+        'resumeNumber',
+        'resumeId',
+        'resId',
+        'encodeUsercId'
+      ] as const
+      const ids = new Set<string>()
+      for (const key of idKeys) {
+        const direct = readStr(rec, [key])
+        if (direct) {
+          ids.add(direct)
+          if (key === 'encodeUsercId' && !direct.startsWith('user:')) {
+            ids.add(`user:${direct}`)
+          }
+        }
+        const nested = readStr(nestedCand, [key])
+        if (nested) {
+          ids.add(nested)
+          if (key === 'encodeUsercId' && !nested.startsWith('user:')) {
+            ids.add(`user:${nested}`)
+          }
+        }
+      }
+      for (const id of ids) {
+        this.rememberCandidateContext(platform, id, {
+          sourcingChannel: channel,
+          jobKey: itemJobKey,
+          jobTitle: itemJobTitle,
+          preserveExistingChannel: options.preserveExistingChannel
+        })
+      }
+    }
+
+    const scanContainer = (container: Record<string, unknown>) => {
+      extractIdsAndJob(container)
+      for (const listKey of [
+        'items',
+        'cards',
+        'candidates',
+        'list',
+        'conversations',
+        'attachments',
+        'sessionList'
+      ] as const) {
+        if (Array.isArray(container[listKey])) {
+          for (const item of container[listKey] as unknown[]) {
+            extractIdsAndJob(item)
+          }
+        }
+      }
+    }
+
+    if (Array.isArray(rawData)) {
+      for (const item of rawData) extractIdsAndJob(item)
+      return
+    }
+    const root = rawData as Record<string, unknown>
+    scanContainer(root)
+    if (root.data && typeof root.data === 'object' && !Array.isArray(root.data)) {
+      scanContainer(root.data as Record<string, unknown>)
+    }
+    if (root.response && typeof root.response === 'object' && !Array.isArray(root.response)) {
+      const resp = root.response as Record<string, unknown>
+      if (Array.isArray(resp.data)) {
+        for (const item of resp.data) extractIdsAndJob(item)
+      } else if (resp.data && typeof resp.data === 'object') {
+        scanContainer(resp.data as Record<string, unknown>)
+      }
+    }
+  }
+
+  lookupSourcingChannel(
+    platform: PlatformId,
+    ...ids: Array<string | null | undefined>
+  ): SourcingChannel | null {
+    for (const rawId of ids) {
+      const cleanId = normalizeOptionalString(rawId)
+      if (!cleanId) continue
+      const hit = this.candidateContextCache.get(`${platform}:${cleanId}`)?.sourcingChannel
+      if (hit) return hit
+    }
+    return null
+  }
+
+  lookupCandidateJobContext(
+    platform: PlatformId,
+    ...ids: Array<string | null | undefined>
+  ): { jobKey: string | null; jobTitle: string | null } {
+    for (const rawId of ids) {
+      const cleanId = normalizeOptionalString(rawId)
+      if (!cleanId) continue
+      const hit = this.candidateContextCache.get(`${platform}:${cleanId}`)
+      if (hit && (hit.jobKey || hit.jobTitle)) {
+        return {
+          jobKey: hit.jobKey ?? null,
+          jobTitle: hit.jobTitle ?? null
+        }
+      }
+    }
+    return { jobKey: null, jobTitle: null }
+  }
+
+  pruneStaleLiveBatches(nowMs = Date.now()): number {
+    let removed = 0
+    for (const [key, live] of [...this.liveBatches.entries()]) {
+      const updatedMs = parseTimestampMs(live.updatedAt) || parseTimestampMs(live.createdAt)
+      if (updatedMs > 0 && nowMs - updatedMs > this.liveBatchIdleTtlMs) {
+        this.liveBatches.delete(key)
+        removed += 1
+      }
+    }
+    if (removed > 0) {
+      this.emitChange({ activityStage: null })
+    }
+    return removed
   }
 
   subscribe(listener: CaptureBatchChangeListener): () => void {
@@ -397,6 +678,9 @@ export class CaptureBatchStore {
   }
 
   private toLiveKey(sessionId: string, turnId: string, platform: PlatformId): string {
+    if (isTaskTicketSession(sessionId)) {
+      return `${sessionId}::ticket::${platform}`
+    }
     return `${sessionId}::${turnId}::${platform}`
   }
 
@@ -405,6 +689,7 @@ export class CaptureBatchStore {
    * Non-sourcing tools (`whoami`/`jobs`/`quota`/`cursors`/plain chat) must NEVER call this.
    */
   beginSourcingActivity(input: BeginSourcingActivityInput): SourcingActivityHandle {
+    this.pruneStaleLiveBatches()
     const nowIso = new Date().toISOString()
     const platform = input.platform
     const jobKey = normalizeOptionalString(input.jobKey)
@@ -415,14 +700,19 @@ export class CaptureBatchStore {
       this.rememberJobTitle(platform, jobKey, jobTitle)
     }
 
-    const resolvedTurn = this.resolveEffectiveTurn(input.sessionId, input.turnId)
+    const resolvedTurn = this.resolveEffectiveTurn(input.sessionId, input.turnId, platform)
     const ephemeral = !resolvedTurn.turnId
     const sessionId = resolvedTurn.sessionId ?? '__ad_hoc__'
     const turnId = resolvedTurn.turnId ?? `adhoc_${Date.now()}_${randomUUID().slice(0, 8)}`
+    if (resolvedTurn.sessionId && resolvedTurn.sessionId !== '__default__') {
+      this.activeSessionByPlatform.set(platform, resolvedTurn.sessionId)
+    }
     const liveKey = this.toLiveKey(sessionId, turnId, platform)
 
     const existing = this.liveBatches.get(liveKey)
     if (existing) {
+      existing.turnId = turnId
+      existing.ephemeral = existing.ephemeral && ephemeral
       existing.activityStage = input.stage
       existing.activityLabel = input.label
       if (jobKey) existing.jobKey = jobKey
@@ -444,9 +734,17 @@ export class CaptureBatchStore {
       }
     }
 
+    const reusedTicketBatchId = isTaskTicketSession(sessionId)
+      ? this.ticketBatchIdByPlatform.get(`${sessionId}::${platform}`) ?? null
+      : null
+    const batchId = reusedTicketBatchId ?? createRealBatchId(platform, nowIso)
+    if (isTaskTicketSession(sessionId)) {
+      this.ticketBatchIdByPlatform.set(`${sessionId}::${platform}`, batchId)
+    }
+
     const created: LiveBatchState = {
       liveKey,
-      batchId: createRealBatchId(platform, nowIso),
+      batchId,
       platform,
       sessionId,
       turnId,
@@ -494,9 +792,13 @@ export class CaptureBatchStore {
     if (jobKey && jobTitle) {
       this.rememberJobTitle(input.platform, jobKey, jobTitle)
     }
-    const { sessionId, turnId } = this.resolveEffectiveTurn(input.sessionId, input.turnId)
-    if (!turnId) return
-    const liveKey = this.toLiveKey(sessionId ?? '__default__', turnId, input.platform)
+    const { sessionId, turnId } = this.resolveEffectiveTurn(
+      input.sessionId,
+      input.turnId,
+      input.platform
+    )
+    if (!turnId && !isTaskTicketSession(sessionId)) return
+    const liveKey = this.toLiveKey(sessionId ?? '__default__', turnId ?? 'ticket', input.platform)
     const live = this.liveBatches.get(liveKey)
     if (!live) return
     let changed = false
@@ -523,6 +825,7 @@ export class CaptureBatchStore {
   }
 
   getRunningBatchCount(): number {
+    this.pruneStaleLiveBatches()
     return this.liveBatches.size
   }
 
@@ -574,6 +877,11 @@ export class CaptureBatchStore {
       if (!deletedExact) {
         this.activeTurnsBySession.delete('__default__')
       }
+      for (const [plat, boundSid] of [...this.activeSessionByPlatform.entries()]) {
+        if (boundSid === sid) {
+          this.activeSessionByPlatform.delete(plat)
+        }
+      }
       if (this.lastActiveSessionId === sid) {
         const remaining = [...this.activeTurnsBySession.keys()]
         this.lastActiveSessionId = remaining.length > 0 ? remaining[remaining.length - 1]! : null
@@ -584,7 +892,7 @@ export class CaptureBatchStore {
       for (const [key, live] of [...this.liveBatches.entries()]) {
         if (
           live.sessionId === endedSession &&
-          (endedTurnId === null || live.turnId === endedTurnId)
+          (isTaskTicketSession(endedSession) || endedTurnId === null || live.turnId === endedTurnId)
         ) {
           this.liveBatches.delete(key)
           clearedAny = true
@@ -600,6 +908,7 @@ export class CaptureBatchStore {
 
   clearAllTurns(): void {
     this.activeTurnsBySession.clear()
+    this.activeSessionByPlatform.clear()
     this.lastActiveSessionId = null
     if (this.liveBatches.size > 0) {
       this.liveBatches.clear()
@@ -645,17 +954,47 @@ export class CaptureBatchStore {
 
   private resolveEffectiveTurn(
     explicitSessionId?: string | null,
-    explicitTurnId?: string | null
+    explicitTurnId?: string | null,
+    platform?: PlatformId | null
   ): { sessionId: string | null; turnId: string | null } {
-    const explicitTid = normalizeOptionalString(explicitTurnId)
-    const explicitSid = normalizeOptionalString(explicitSessionId)
+    const storeCtx = this.executionContextStorage.getStore()
+    const explicitTid = normalizeOptionalString(explicitTurnId) ?? normalizeOptionalString(storeCtx?.turnId)
+    const explicitSid =
+      normalizeOptionalString(explicitSessionId) ?? normalizeOptionalString(storeCtx?.sessionId)
     if (explicitTid) {
       return {
         sessionId: explicitSid ?? '__default__',
         turnId: explicitTid
       }
     }
-    const active = this.getActiveTurnContext(explicitSid)
+    // When we know the exact executing session (from AsyncLocalStorage / exec.agent.id),
+    // NEVER steal another concurrent bot's turn from global `lastActiveSessionId`!
+    if (explicitSid) {
+      const exactActive = this.activeTurnsBySession.get(explicitSid)
+      if (exactActive) {
+        return {
+          sessionId: exactActive.sessionId,
+          turnId: exactActive.turnId
+        }
+      }
+      return { sessionId: explicitSid, turnId: null }
+    }
+    // Next, prefer the session explicitly bound to this platform before global fallback
+    const effectivePlatform = platform ?? storeCtx?.platform ?? null
+    if (effectivePlatform) {
+      const platSid = this.activeSessionByPlatform.get(effectivePlatform)
+      if (platSid) {
+        const platTurn = this.activeTurnsBySession.get(platSid)
+        if (platTurn) {
+          return {
+            sessionId: platTurn.sessionId,
+            turnId: platTurn.turnId
+          }
+        }
+        return { sessionId: platSid, turnId: null }
+      }
+    }
+    const active = this.getActiveTurnContext(null)
     if (active) {
       return {
         sessionId: active.sessionId,
@@ -667,41 +1006,68 @@ export class CaptureBatchStore {
 
   /**
    * Records a candidate whose full online resume was archived via `recruit_channel_resume` or `recruit_liepin_resume`.
-   * - Inside an active DSH turn: binds to `(sessionId, turnId, platform)`.
+   * - Inside a delegated bot task ticket (`ticket-*`): keeps the entire ticket in ONE batch per platform.
+   * - Inside an active non-ticket DSH turn: binds to `(sessionId, turnId, platform)`.
    * - Outside a DSH turn: groups into a 15-minute sliding window per `(platform, jobTitle)`.
    */
   async recordResumeCapture(input: RecordResumeCaptureInput): Promise<CaptureBatchRecord> {
+    const resolvedCtx = this.resolveEffectiveTurn(input.sessionId, input.turnId, input.platform)
     return this.runSerialized(async () => {
       const index = await this.readIndex()
       const capturedAt = normalizeOptionalString(input.capturedAt) ?? new Date().toISOString()
       const capturedMs = parseTimestampMs(capturedAt) || Date.now()
       const uid = input.uid.trim()
       const platform = input.platform
-      const jobKey = normalizeOptionalString(input.jobKey)
+      const cachedJob = this.lookupCandidateJobContext(platform, uid)
+      const jobKey = normalizeOptionalString(input.jobKey) ?? cachedJob.jobKey
       const jobTitle =
-        normalizeOptionalString(input.jobTitle) ?? this.lookupRememberedJobTitle(platform, jobKey)
+        normalizeOptionalString(input.jobTitle) ??
+        this.lookupRememberedJobTitle(platform, jobKey) ??
+        cachedJob.jobTitle
       const roundId = normalizeOptionalString(input.roundId)
-      const { sessionId, turnId } = this.resolveEffectiveTurn(input.sessionId, input.turnId)
-      const activeLive = turnId
-        ? this.liveBatches.get(this.toLiveKey(sessionId ?? '__default__', turnId, platform))
-        : undefined
+      const resolvedChannel = mergeSourcingChannel(
+        this.lookupSourcingChannel(platform, uid),
+        input.sourcingChannel,
+        Boolean(input.preserveExistingSourcingChannel)
+      )
+      const { sessionId, turnId } = resolvedCtx
+      const activeLive =
+        turnId || isTaskTicketSession(sessionId)
+          ? this.liveBatches.get(
+              this.toLiveKey(sessionId ?? '__default__', turnId ?? 'ticket', platform)
+            )
+          : undefined
 
       let targetBatch: CaptureBatchRecord | undefined
 
-      if (turnId) {
+      if (isTaskTicketSession(sessionId)) {
+        // Delegated task ticket: keep ALL captures across turns/interjections in ONE task batch!
+        const ticketMatches = index.batches
+          .filter((b) => {
+            if (b.platform !== platform || b.sessionId !== sessionId) return false
+            if (roundId && b.roundId && b.roundId !== roundId) return false
+            if (jobTitle && b.jobTitle && b.jobTitle !== jobTitle) return false
+            return true
+          })
+          .sort((a, b) => parseTimestampMs(b.updatedAt) - parseTimestampMs(a.updatedAt))
+        targetBatch = ticketMatches[0]
+      }
+      if (!targetBatch && turnId) {
         targetBatch = index.batches.find(
           (b) =>
             b.platform === platform &&
             b.turnId === turnId &&
             (b.sessionId ?? '__default__') === (sessionId ?? '__default__')
         )
-      } else {
+      }
+      if (!targetBatch && !turnId) {
         // Outside DSH turn: group into sliding window per (platform + jobTitle)
         const candidates = index.batches
           .filter((b) => {
             if (b.platform !== platform || b.turnId !== null) return false
             const batchJob = normalizeOptionalString(b.jobTitle)
-            if (jobTitle !== batchJob) return false
+            if (jobTitle && batchJob && jobTitle !== batchJob) return false
+            if (jobTitle !== batchJob && !(jobTitle === null || batchJob === null)) return false
             const batchUpdatedMs = parseTimestampMs(b.updatedAt) || parseTimestampMs(b.createdAt)
             return Math.abs(capturedMs - batchUpdatedMs) <= this.windowMs
           })
@@ -739,6 +1105,10 @@ export class CaptureBatchStore {
         }
       }
 
+      if (isTaskTicketSession(sessionId)) {
+        this.ticketBatchIdByPlatform.set(`${sessionId}::${platform}`, targetBatch.batchId)
+      }
+
       if (activeLive) {
         // Keep live batchId synchronized with the persisted batch so listCaptureBatches merges cleanly
         activeLive.batchId = targetBatch.batchId
@@ -753,6 +1123,11 @@ export class CaptureBatchStore {
       const existingIdx = targetBatch.members.findIndex((m) => m.uid === uid)
       if (existingIdx >= 0) {
         const prev = targetBatch.members[existingIdx]!
+        const mergedChannel = mergeSourcingChannel(
+          prev.sourcingChannel,
+          resolvedChannel,
+          Boolean(input.preserveExistingSourcingChannel)
+        )
         targetBatch.members[existingIdx] = {
           ...prev,
           capturedAt:
@@ -760,6 +1135,7 @@ export class CaptureBatchStore {
           roundId: prev.roundId ?? roundId,
           jobKey: prev.jobKey ?? jobKey,
           jobTitle: prev.jobTitle ?? jobTitle,
+          ...(mergedChannel ? { sourcingChannel: mergedChannel } : {}),
           hasArchivedOriginalResume:
             prev.hasArchivedOriginalResume || (input.hasArchivedOriginalResume ?? true),
           attachmentVerified: prev.attachmentVerified || (input.attachmentVerified ?? false)
@@ -777,6 +1153,7 @@ export class CaptureBatchStore {
           evidence: [],
           gaps: [],
           draftReason: null,
+          ...(resolvedChannel ? { sourcingChannel: resolvedChannel } : {}),
           hasArchivedOriginalResume: input.hasArchivedOriginalResume ?? true,
           attachmentVerified: input.attachmentVerified ?? false
         })
@@ -800,18 +1177,20 @@ export class CaptureBatchStore {
   async recordAttachmentCapture(input: RecordResumeCaptureInput): Promise<CaptureBatchRecord> {
     return this.recordResumeCapture({
       ...input,
+      sourcingChannel: input.sourcingChannel ?? 'im',
+      preserveExistingSourcingChannel: input.preserveExistingSourcingChannel ?? true,
       hasArchivedOriginalResume: input.hasArchivedOriginalResume ?? false,
       attachmentVerified: true
     })
   }
 
   /**
-   * Enriches/upserts reviewed candidates from `recruit_round_save_review` into the active turn's batch
-   * (for the same `platform`), or creates a new batch (`source: 'review_round'`) if none existed yet.
-   * Crucially: ONLY pass the newly saved `dedupedBatch` candidates here — never re-inject older turns'
-   * candidates when AI reuses the same `roundId` across turns!
+   * Enriches/upserts reviewed candidates from `recruit_round_save_review` into the active task/turn batch
+   * (for the same `platform`), upgrading any recent unassigned capture batch in-place and merging
+   * chunked `save_review` continuations within window so interjections never fragment one task into many batches.
    */
   async recordReviewBatch(input: RecordReviewBatchInput): Promise<CaptureBatchRecord> {
+    const resolvedCtx = this.resolveEffectiveTurn(input.sessionId, input.turnId, input.platform)
     return this.runSerialized(async () => {
       const index = await this.readIndex()
       const capturedAt = normalizeOptionalString(input.capturedAt) ?? new Date().toISOString()
@@ -820,36 +1199,71 @@ export class CaptureBatchStore {
       const roundId = normalizeOptionalString(input.roundId)
       const jobKey = normalizeOptionalString(input.jobKey)
       const jobTitle = normalizeOptionalString(input.jobTitle)
-      const { sessionId, turnId } = this.resolveEffectiveTurn(input.sessionId, input.turnId)
+      const { sessionId, turnId } = resolvedCtx
       const incomingUidSet = new Set(input.candidates.map((c) => c.uid.trim()))
-      const activeLive = turnId
-        ? this.liveBatches.get(this.toLiveKey(sessionId ?? '__default__', turnId, platform))
-        : undefined
+      const activeLive =
+        turnId || isTaskTicketSession(sessionId)
+          ? this.liveBatches.get(
+              this.toLiveKey(sessionId ?? '__default__', turnId ?? 'ticket', platform)
+            )
+          : undefined
 
       let targetBatch: CaptureBatchRecord | undefined
 
-      if (turnId) {
+      // Priority 1: Same delegated task ticket (`ticket-*`) on this platform with non-conflicting roundId
+      if (isTaskTicketSession(sessionId)) {
+        const ticketMatches = index.batches
+          .filter(
+            (b) =>
+              b.platform === platform &&
+              b.sessionId === sessionId &&
+              (!b.roundId || b.roundId === roundId)
+          )
+          .sort((a, b) => parseTimestampMs(b.updatedAt) - parseTimestampMs(a.updatedAt))
+        targetBatch = ticketMatches[0]
+      }
+
+      // Priority 2: Exact active (platform, sessionId, turnId)
+      if (!targetBatch && turnId) {
         targetBatch = index.batches.find(
           (b) =>
             b.platform === platform &&
             b.turnId === turnId &&
             (b.sessionId ?? '__default__') === (sessionId ?? '__default__')
         )
-      } else {
-        // Outside DSH turn: if there is a recent `ai_turn` resume-capture batch within window
-        // that already captured at least one of these candidates (and wasn't bound to another round), enrich it.
-        const recentOverlap = index.batches
+      }
+
+      // Priority 3: Upgrade recent unassigned (`roundId === null`) `ai_turn` capture batch that already
+      // captured at least one of these exact UIDs (prevents stale unrated #23 alongside #24/#25!)
+      if (!targetBatch) {
+        const recentUnassignedOverlap = index.batches
           .filter((b) => {
-            if (b.platform !== platform || b.turnId !== null) return false
-            if (b.source !== 'ai_turn') return false
+            if (b.platform !== platform || b.source !== 'ai_turn') return false
+            if (b.roundId !== null) return false
             const batchUpdatedMs = parseTimestampMs(b.updatedAt) || parseTimestampMs(b.createdAt)
             if (Math.abs(capturedMs - batchUpdatedMs) > this.windowMs) return false
-            const overlapsUid = b.members.some((m) => incomingUidSet.has(m.uid))
-            if (!overlapsUid) return false
-            return !b.roundId || b.roundId === roundId
+            return b.members.some((m) => incomingUidSet.has(m.uid))
           })
           .sort((a, b) => parseTimestampMs(b.updatedAt) - parseTimestampMs(a.updatedAt))
-        targetBatch = recentOverlap[0]
+        targetBatch = recentUnassignedOverlap[0]
+      }
+
+      // Priority 4: Merge chunked `save_review` continuation on the EXACT SAME `(platform, roundId)`
+      // within `windowMs` when incoming candidates are new (disjoint from already-scored members),
+      // so mid-task interjections or 3-5 candidate chunking never split one task into multiple batches!
+      if (!targetBatch && roundId) {
+        const recentSameRoundChunk = index.batches
+          .filter((b) => {
+            if (b.platform !== platform || b.roundId !== roundId) return false
+            const batchUpdatedMs = parseTimestampMs(b.updatedAt) || parseTimestampMs(b.createdAt)
+            if (Math.abs(capturedMs - batchUpdatedMs) > this.windowMs) return false
+            const hasAlreadyScoredOverlap = b.members.some(
+              (m) => incomingUidSet.has(m.uid) && m.score !== null
+            )
+            return !hasAlreadyScoredOverlap
+          })
+          .sort((a, b) => parseTimestampMs(b.updatedAt) - parseTimestampMs(a.updatedAt))
+        targetBatch = recentSameRoundChunk[0]
       }
 
       if (!targetBatch) {
@@ -876,6 +1290,10 @@ export class CaptureBatchStore {
         }
       }
 
+      if (isTaskTicketSession(sessionId)) {
+        this.ticketBatchIdByPlatform.set(`${sessionId}::${platform}`, targetBatch.batchId)
+      }
+
       if (activeLive) {
         activeLive.batchId = targetBatch.batchId
         if (jobKey) activeLive.jobKey = jobKey
@@ -896,12 +1314,17 @@ export class CaptureBatchStore {
         const hasResume = Boolean(cand.hasArchivedOriginalResume)
 
         const existingIdx = targetBatch.members.findIndex((m) => m.uid === uid)
+        const existingMember = existingIdx >= 0 ? targetBatch.members[existingIdx]! : undefined
+        const resolvedChannel =
+          normalizeSourcingChannel(cand.sourcingChannel) ??
+          normalizeSourcingChannel(existingMember?.sourcingChannel) ??
+          this.lookupSourcingChannel(platform, uid) ??
+          inferSourcingChannelFromIdentifier(candRoundId) ??
+          null
+
         const nextMember: CaptureBatchMember = {
           uid,
-          capturedAt:
-            existingIdx >= 0
-              ? targetBatch.members[existingIdx]!.capturedAt
-              : capturedAt,
+          capturedAt: existingMember ? existingMember.capturedAt : capturedAt,
           roundId: candRoundId,
           jobKey: candJobKey,
           jobTitle: candJobTitle,
@@ -914,14 +1337,13 @@ export class CaptureBatchStore {
           ...(cand.aiDecision ? { aiDecision: cand.aiDecision } : {}),
           ...(cand.humanVerdict ? { humanVerdict: cand.humanVerdict } : {}),
           ...(cand.calibrationNote !== undefined ? { calibrationNote: cand.calibrationNote } : {}),
-          hasArchivedOriginalResume:
-            existingIdx >= 0
-              ? targetBatch.members[existingIdx]!.hasArchivedOriginalResume || hasResume
-              : hasResume,
-          attachmentVerified:
-            existingIdx >= 0
-              ? targetBatch.members[existingIdx]!.attachmentVerified || verifiedAtt
-              : verifiedAtt
+          ...(resolvedChannel ? { sourcingChannel: resolvedChannel } : {}),
+          hasArchivedOriginalResume: existingMember
+            ? existingMember.hasArchivedOriginalResume || hasResume
+            : hasResume,
+          attachmentVerified: existingMember
+            ? existingMember.attachmentVerified || verifiedAtt
+            : verifiedAtt
         }
 
         if (existingIdx >= 0) {
@@ -942,14 +1364,14 @@ export class CaptureBatchStore {
   }
 
   /**
-   * Updates HR-edited `decision` / `draftReason` on the matching persisted batch member
-   * without touching canonical pushState.
+   * Updates HR-edited `decision` / `draftReason` / calibration fields on the matching persisted batch member
+   * without touching canonical pushState. Supports `roundId === null` candidates too!
    */
   async updateMemberReview(input: UpdateBatchMemberReviewInput): Promise<boolean> {
     return this.runSerialized(async () => {
       const index = await this.readIndex()
       const uid = input.uid.trim()
-      const roundId = input.roundId.trim()
+      const roundId = normalizeOptionalString(input.roundId)
       const targetBatchId = normalizeOptionalString(input.batchId)
 
       let targetBatch: CaptureBatchRecord | undefined
@@ -958,16 +1380,28 @@ export class CaptureBatchStore {
           (b) => b.batchId === targetBatchId && b.members.some((m) => m.uid === uid)
         )
       }
-      if (!targetBatch) {
+      if (!targetBatch && roundId) {
         const matching = index.batches
-          .filter((b) =>
-            b.members.some(
-              (m) =>
-                m.uid === uid && (m.roundId === roundId || (!m.roundId && b.roundId === roundId))
-            )
+          .filter(
+            (b) =>
+              (!input.platform || b.platform === input.platform) &&
+              b.members.some(
+                (m) =>
+                  m.uid === uid && (m.roundId === roundId || (!m.roundId && b.roundId === roundId))
+              )
           )
           .sort((a, b) => parseTimestampMs(b.updatedAt) - parseTimestampMs(a.updatedAt))
         targetBatch = matching[0]
+      }
+      if (!targetBatch) {
+        const fallbackMatching = index.batches
+          .filter(
+            (b) =>
+              (!input.platform || b.platform === input.platform) &&
+              b.members.some((m) => m.uid === uid)
+          )
+          .sort((a, b) => parseTimestampMs(b.updatedAt) - parseTimestampMs(a.updatedAt))
+        targetBatch = fallbackMatching[0]
       }
       if (!targetBatch) return false
 
@@ -1014,6 +1448,7 @@ export class CaptureBatchStore {
    *    `occurrenceCount` / `occurrenceIndex`, returning batches sorted newest-first.
    */
   async listCaptureBatches(): Promise<CaptureBatchListResponse> {
+    this.pruneStaleLiveBatches()
     await this.talentPoolStore.ensureHydratedOnce()
     // Drain any in-flight serialized batch writes before taking a consistent snapshot
     await this.writeQueue.catch(() => undefined)
@@ -1079,6 +1514,10 @@ export class CaptureBatchStore {
         latestAiDecision: entry.latestAiDecision ?? null,
         latestHumanVerdict: entry.latestHumanVerdict ?? null,
         latestCalibrationNote: entry.latestCalibrationNote ?? null,
+        sourcingChannel:
+          normalizeSourcingChannel(entry.sourcingChannel) ??
+          inferSourcingChannelFromIdentifier(entry.latestRoundId) ??
+          null,
         fallbackCapturedAt: fallbackTs
       })
     }
@@ -1128,6 +1567,12 @@ export class CaptureBatchStore {
           if (cand.aiDecision) existing.latestAiDecision = cand.aiDecision
           if (cand.humanVerdict) existing.latestHumanVerdict = cand.humanVerdict
           if (cand.calibrationNote !== undefined) existing.latestCalibrationNote = cand.calibrationNote
+          if (!existing.sourcingChannel) {
+            existing.sourcingChannel =
+              normalizeSourcingChannel(cand.sourcingChannel) ??
+              inferSourcingChannelFromIdentifier(round.roundId) ??
+              null
+          }
         } else {
           canonicalMap.set(key, {
             uid: cand.uid,
@@ -1158,6 +1603,10 @@ export class CaptureBatchStore {
             latestAiDecision: cand.aiDecision ?? null,
             latestHumanVerdict: cand.humanVerdict ?? null,
             latestCalibrationNote: cand.calibrationNote ?? null,
+            sourcingChannel:
+              normalizeSourcingChannel(cand.sourcingChannel) ??
+              inferSourcingChannelFromIdentifier(round.roundId) ??
+              null,
             fallbackCapturedAt: cand.originalResumeArchivedAt ?? round.updatedAt
           })
         }
@@ -1194,6 +1643,10 @@ export class CaptureBatchStore {
       const existingReal = realBatches.find(
         (b) =>
           b.batchId === live.batchId ||
+          (isTaskTicketSession(live.sessionId) &&
+            b.platform === live.platform &&
+            b.sessionId === live.sessionId &&
+            (!live.roundId || !b.roundId || b.roundId === live.roundId)) ||
           (b.platform === live.platform &&
             b.turnId === live.turnId &&
             (b.sessionId ?? '__default__') === live.sessionId)
@@ -1321,6 +1774,7 @@ export class CaptureBatchStore {
           ...(item.latestCalibrationNote != null
             ? { calibrationNote: item.latestCalibrationNote }
             : {}),
+          ...(item.sourcingChannel ? { sourcingChannel: item.sourcingChannel } : {}),
           hasArchivedOriginalResume: item.hasArchivedOriginalResume,
           attachmentVerified: item.attachment.kind === 'original_attachment' && item.attachment.verified
         }))
@@ -1424,6 +1878,11 @@ export class CaptureBatchStore {
                   (member.calibrationNote ?? canonical?.latestCalibrationNote) ?? ''
               }
             : {}),
+          sourcingChannel:
+            normalizeSourcingChannel(member.sourcingChannel) ??
+            normalizeSourcingChannel(canonical?.sourcingChannel) ??
+            inferSourcingChannelFromIdentifier(member.roundId ?? batch.roundId) ??
+            null,
           attachment,
           pushState,
           currentTitle: canonical?.currentTitle,

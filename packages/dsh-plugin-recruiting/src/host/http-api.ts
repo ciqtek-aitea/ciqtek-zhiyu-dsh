@@ -107,7 +107,8 @@ const patchCandidateBodySchema = z.object({
   aiDecision: z.enum(['recommend', 'review', 'reject']).optional(),
   humanVerdict: humanCalibrationVerdictSchema.optional(),
   calibrationNote: z.string().max(1_000).optional(),
-  batchId: z.string().min(1).optional()
+  batchId: z.string().min(1).optional(),
+  platform: platformIdSchema.optional()
 })
 
 const pushBatchBodySchema = z.object({
@@ -517,6 +518,40 @@ export function createRecruitingHttpRouter(
             body: null,
             rawBody: buffer
           }
+        }
+
+        // 15b. PATCH /api/recruiting/talent-pool/:uid/calibration (unlocks HR calibration even when roundId === null)
+        const talentCalMatch = /^\/api\/recruiting\/talent-pool\/([^/]+)\/calibration$/.exec(
+          cleanPath
+        )
+        if (method === 'PATCH' && talentCalMatch) {
+          const uid = decodeURIComponent(talentCalMatch[1])
+          const patch = patchCandidateBodySchema.parse(req.body)
+          const updatedEntry = await talentPoolStore.updateCandidateCalibration(uid, {
+            platform: patch.platform,
+            decision: patch.decision,
+            draftReason: patch.draftReason,
+            aiDecision: patch.aiDecision,
+            humanVerdict: patch.humanVerdict,
+            calibrationNote: patch.calibrationNote
+          })
+          if (!updatedEntry) {
+            return jsonError(404, 'TALENT_NOT_FOUND', `留痕人才库中未找到候选人：${uid}`)
+          }
+          await captureBatchStore
+            .updateMemberReview({
+              platform: patch.platform ?? updatedEntry.platform,
+              roundId: updatedEntry.latestRoundId ?? null,
+              uid: updatedEntry.uid,
+              batchId: patch.batchId,
+              decision: patch.decision,
+              draftReason: patch.draftReason,
+              aiDecision: patch.aiDecision,
+              humanVerdict: patch.humanVerdict,
+              calibrationNote: patch.calibrationNote
+            })
+            .catch(() => undefined)
+          return jsonOk({ ok: true, data: updatedEntry })
         }
 
         // 16. GET /api/recruiting/talent-pool/:uid

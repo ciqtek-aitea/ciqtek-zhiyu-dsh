@@ -1,8 +1,10 @@
 import path from 'node:path'
 import { z } from 'zod'
 import {
+  inferSourcingChannelFromIdentifier,
   jobContextSchema,
   jobPromptPlatformSchema,
+  normalizeSourcingChannel,
   platformIdSchema,
   reviewCandidateSchema,
   reviewRoundFileSchema
@@ -767,7 +769,8 @@ export function createRecruitingToolRegistry(
         stage: 'browsing',
         label: '正在翻阅推荐名单',
         jobKey: input.jobId,
-        jobTitle: extractJobTitleHint(input.extraInput)
+        jobTitle: extractJobTitleHint(input.extraInput),
+        sourcingChannel: 'recommend'
       })
       try {
         const { result } = await executeWithPreExecuteGuard(
@@ -789,6 +792,12 @@ export function createRecruitingToolRegistry(
             input.extraInput
           ).catch(() => result.data)
           const discoveredTitle = extractJobTitleHint(enrichedData) ?? extractJobTitleHint(result.data)
+          captureBatchStore?.rememberSourcingChannelsFromPayload(
+            'liepin',
+            enrichedData,
+            'recommend',
+            { jobKey: input.jobId, jobTitle: discoveredTitle }
+          )
           if (discoveredTitle) {
             captureBatchStore?.updateSourcingActivityMetadata({
               platform: 'liepin',
@@ -817,7 +826,8 @@ export function createRecruitingToolRegistry(
         stage: 'searching',
         label: '正在检索候选人',
         jobKey: input.jobId,
-        jobTitle: extractJobTitleHint(input.input)
+        jobTitle: extractJobTitleHint(input.input),
+        sourcingChannel: 'search'
       })
       try {
         const { result } = await executeWithPreExecuteGuard(
@@ -839,6 +849,10 @@ export function createRecruitingToolRegistry(
             input.input
           ).catch(() => result.data)
           const discoveredTitle = extractJobTitleHint(enrichedData) ?? extractJobTitleHint(result.data)
+          captureBatchStore?.rememberSourcingChannelsFromPayload('liepin', enrichedData, 'search', {
+            jobKey: input.jobId,
+            jobTitle: discoveredTitle
+          })
           if (discoveredTitle) {
             captureBatchStore?.updateSourcingActivityMetadata({
               platform: 'liepin',
@@ -878,22 +892,44 @@ export function createRecruitingToolRegistry(
           () => cliRunner.resume({ input: input.input, execute: input.execute })
         )
         if (result.ok && result.data && talentPoolStore) {
+          const rawCandidateRef =
+            typeof rawInp.candidateRef === 'string' ? rawInp.candidateRef : null
+          const cachedJob = captureBatchStore?.lookupCandidateJobContext('liepin', rawCandidateRef)
+          const resolvedSourcingChannel =
+            normalizeSourcingChannel(rawInp.sourcingChannel ?? rawInp.context ?? rawInp.source) ??
+            captureBatchStore?.lookupSourcingChannel('liepin', rawCandidateRef) ??
+            null
+          const resolvedJobId =
+            (typeof rawInp.jobId === 'string' ? rawInp.jobId : null) ?? cachedJob?.jobKey ?? null
+          const resolvedJobTitle = extractJobTitleHint(rawInp) ?? cachedJob?.jobTitle ?? null
           const archived = await talentPoolStore
             .archiveOriginalResumeFromPayload(result.data, {
               platform: 'liepin',
-              candidateRef: typeof rawInp.candidateRef === 'string' ? rawInp.candidateRef : null,
+              candidateRef: rawCandidateRef,
               requestId: typeof rawInp.requestId === 'string' ? rawInp.requestId : null,
-              jobId: typeof rawInp.jobId === 'string' ? rawInp.jobId : null
+              jobId: resolvedJobId,
+              sourcingChannel: resolvedSourcingChannel
             })
             .catch(() => null)
           if (archived && captureBatchStore) {
+            const finalChannel =
+              resolvedSourcingChannel ??
+              captureBatchStore.lookupSourcingChannel('liepin', archived.uid, rawCandidateRef)
+            if (finalChannel || resolvedJobId || resolvedJobTitle) {
+              captureBatchStore.rememberCandidateContext('liepin', archived.uid, {
+                sourcingChannel: finalChannel,
+                jobKey: archived.jobId ?? resolvedJobId,
+                jobTitle: resolvedJobTitle
+              })
+            }
             await captureBatchStore
               .recordResumeCapture({
                 platform: 'liepin',
                 uid: archived.uid,
                 capturedAt: archived.archivedAt,
-                jobKey: archived.jobId,
-                jobTitle: extractJobTitleHint(rawInp) ?? null,
+                jobKey: archived.jobId ?? resolvedJobId,
+                jobTitle: resolvedJobTitle,
+                sourcingChannel: finalChannel,
                 hasArchivedOriginalResume: true
               })
               .catch(() => undefined)
@@ -968,12 +1004,21 @@ export function createRecruitingToolRegistry(
         const incomingCandidates = talentPoolStore
           ? await talentPoolStore.enrichRoundCandidates(input.candidates, {
               includeGroundingFallback: true,
-              platform: input.platform
+              platform: input.platform,
+              canonicalizeUid: true
             })
           : input.candidates
+        const channelEnrichedIncoming = incomingCandidates.map((cand) => {
+          const resolvedChannel =
+            normalizeSourcingChannel(cand.sourcingChannel) ??
+            captureBatchStore?.lookupSourcingChannel(input.platform, cand.uid) ??
+            inferSourcingChannelFromIdentifier(input.roundId) ??
+            undefined
+          return resolvedChannel ? { ...cand, sourcingChannel: resolvedChannel } : cand
+        })
 
         const grounding = enforceRoundGrounding(
-          incomingCandidates,
+          channelEnrichedIncoming,
           input.jobContext.requirements ?? existingRound?.jobContext.requirements ?? '',
           existingRound
         )
@@ -1204,7 +1249,8 @@ export function createRecruitingToolRegistry(
         stage: 'browsing',
         label: '正在翻阅推荐名单',
         jobKey: input.jobId,
-        jobTitle: extractJobTitleHint(input.extraInput)
+        jobTitle: extractJobTitleHint(input.extraInput),
+        sourcingChannel: 'recommend'
       })
       try {
         const { result } = await executeWithPreExecuteGuard(
@@ -1232,6 +1278,12 @@ export function createRecruitingToolRegistry(
             input.extraInput
           ).catch(() => result.data)
           const discoveredTitle = extractJobTitleHint(enrichedData) ?? extractJobTitleHint(result.data)
+          captureBatchStore?.rememberSourcingChannelsFromPayload(
+            input.platform,
+            enrichedData,
+            'recommend',
+            { jobKey: input.jobId, jobTitle: discoveredTitle }
+          )
           if (discoveredTitle) {
             captureBatchStore?.updateSourcingActivityMetadata({
               platform: input.platform,
@@ -1263,7 +1315,8 @@ export function createRecruitingToolRegistry(
               stage: 'searching',
               label: '正在检索候选人',
               jobKey: input.jobId ?? null,
-              jobTitle: extractJobTitleHint(input.input)
+              jobTitle: extractJobTitleHint(input.input),
+              sourcingChannel: 'search'
             })
       try {
         const { result } = await executeWithPreExecuteGuard(
@@ -1292,6 +1345,12 @@ export function createRecruitingToolRegistry(
             input.input
           ).catch(() => result.data)
           const discoveredTitle = extractJobTitleHint(enrichedData) ?? extractJobTitleHint(result.data)
+          captureBatchStore?.rememberSourcingChannelsFromPayload(
+            input.platform,
+            enrichedData,
+            'search',
+            { jobKey: input.jobId, jobTitle: discoveredTitle }
+          )
           if (discoveredTitle) {
             captureBatchStore?.updateSourcingActivityMetadata({
               platform: input.platform,
@@ -1316,19 +1375,31 @@ export function createRecruitingToolRegistry(
     inputSchema: channelResumeInputSchema,
     execute: async (input) => {
       const rawInp = input.input ?? {}
+      const preCandidateRef =
+        input.candidateRef ??
+        readFirstNonEmptyString(rawInp, ['candidateRef', 'securityId', 'resumeNumber'])
+      const preUidHint = readFirstNonEmptyString(rawInp, ['uid', 'rawUid', 'userId'])
+      const cachedJobHint = captureBatchStore?.lookupCandidateJobContext(
+        input.platform,
+        preUidHint,
+        preCandidateRef
+      )
       const resolvedJobKey =
         input.jobId ??
         (typeof rawInp.jobId === 'string'
           ? rawInp.jobId
           : typeof rawInp.jobNumber === 'string'
             ? rawInp.jobNumber
-            : null)
+            : null) ??
+        cachedJobHint?.jobKey ??
+        null
+      const resolvedJobTitleHint = extractJobTitleHint(rawInp) ?? cachedJobHint?.jobTitle ?? null
       const activity = captureBatchStore?.beginSourcingActivity({
         platform: input.platform,
         stage: 'capturing_resumes',
         label: '正在抓取简历',
         jobKey: resolvedJobKey,
-        jobTitle: extractJobTitleHint(rawInp)
+        jobTitle: resolvedJobTitleHint
       })
       try {
         const { result } = await executeWithPreExecuteGuard(
@@ -1356,6 +1427,13 @@ export function createRecruitingToolRegistry(
           const uidHint =
             readFirstNonEmptyString(rawInp, ['uid', 'rawUid', 'userId']) ??
             readFirstNonEmptyString(asPlainObject(rawInp.candidate), ['uid', 'rawUid', 'geekId'])
+          const explicitChannel = normalizeSourcingChannel(
+            rawInp.sourcingChannel ?? rawInp.context ?? rawInp.source
+          )
+          const resolvedSourcingChannel =
+            explicitChannel ??
+            captureBatchStore?.lookupSourcingChannel(input.platform, uidHint, candidateRef) ??
+            null
           const archived = talentPoolStore
             ? await talentPoolStore
                 .archiveOriginalResumeFromPayload(result.data, {
@@ -1365,19 +1443,44 @@ export function createRecruitingToolRegistry(
                   requestId:
                     input.requestId ??
                     (typeof rawInp.requestId === 'string' ? rawInp.requestId : null),
-                  jobId: resolvedJobKey
+                  jobId: resolvedJobKey,
+                  sourcingChannel: resolvedSourcingChannel
                 })
                 .catch(() => null)
             : null
 
           if (archived && captureBatchStore) {
+            const finalChannel =
+              resolvedSourcingChannel ??
+              captureBatchStore.lookupSourcingChannel(
+                input.platform,
+                archived.uid,
+                uidHint,
+                candidateRef
+              )
+            const finalJobCtx = captureBatchStore.lookupCandidateJobContext(
+              input.platform,
+              archived.uid,
+              uidHint,
+              candidateRef
+            )
+            const finalJobKey = archived.jobId ?? resolvedJobKey ?? finalJobCtx.jobKey
+            const finalJobTitle = resolvedJobTitleHint ?? finalJobCtx.jobTitle
+            if (finalChannel || finalJobKey || finalJobTitle) {
+              captureBatchStore.rememberCandidateContext(input.platform, archived.uid, {
+                sourcingChannel: finalChannel,
+                jobKey: finalJobKey,
+                jobTitle: finalJobTitle
+              })
+            }
             await captureBatchStore
               .recordResumeCapture({
                 platform: input.platform,
                 uid: archived.uid,
                 capturedAt: archived.archivedAt,
-                jobKey: archived.jobId ?? resolvedJobKey,
-                jobTitle: extractJobTitleHint(rawInp) ?? null,
+                jobKey: finalJobKey,
+                jobTitle: finalJobTitle,
+                sourcingChannel: finalChannel,
                 hasArchivedOriginalResume: true
               })
               .catch(() => undefined)
@@ -1534,6 +1637,16 @@ export function createRecruitingToolRegistry(
         )
         if (result.ok && result.data) {
           const normalizedData = normalizePlatformCandidatePayload(input.platform, result.data)
+          captureBatchStore?.rememberSourcingChannelsFromPayload(
+            input.platform,
+            normalizedData,
+            'im',
+            {
+              preserveExistingChannel: true,
+              jobKey: input.jobId ?? readFirstNonEmptyString(input.input, ['jobNumber', 'jobId']),
+              jobTitle: extractJobTitleHint(input.input)
+            }
+          )
           return formatCliToolResult({ ...result, data: normalizedData })
         }
         return formatCliToolResult(result)
@@ -1636,6 +1749,16 @@ export function createRecruitingToolRegistry(
         )
         if (result.ok && result.data && (action === 'list' || action === 'quick-greetings')) {
           const normalizedData = normalizePlatformCandidatePayload(input.platform, result.data)
+          captureBatchStore?.rememberSourcingChannelsFromPayload(
+            input.platform,
+            normalizedData,
+            'im',
+            {
+              preserveExistingChannel: true,
+              jobKey: input.jobId ?? readFirstNonEmptyString(input.input, ['jobNumber', 'jobId']),
+              jobTitle: extractJobTitleHint(input.input)
+            }
+          )
           return formatCliToolResult({ ...result, data: normalizedData })
         }
         return formatCliToolResult(result)
@@ -1799,6 +1922,12 @@ export function createRecruitingToolRegistry(
               const resolvedLocalPath = path.isAbsolute(downloaded.localPath)
                 ? downloaded.localPath
                 : path.resolve(configStore.getHrWorkspace(), downloaded.localPath)
+              const resolvedChannel =
+                captureBatchStore?.lookupSourcingChannel(
+                  input.platform,
+                  resolvedUid,
+                  input.candidateRef ?? null
+                ) ?? 'im'
               const archivedRes = await effectivePool.archiveVerifiedOriginalAttachment({
                 platform: input.platform,
                 uid: resolvedUid,
@@ -1806,7 +1935,8 @@ export function createRecruitingToolRegistry(
                 name: resolvedName,
                 jobKey: resolvedJobKey,
                 jobTitle: resolvedJobTitle,
-                filename: downloaded.filename
+                filename: downloaded.filename,
+                sourcingChannel: resolvedChannel
               })
               if (captureBatchStore) {
                 await captureBatchStore
@@ -1816,6 +1946,8 @@ export function createRecruitingToolRegistry(
                     capturedAt: archivedRes.attachment.archivedAt ?? new Date().toISOString(),
                     jobKey: resolvedJobKey,
                     jobTitle: resolvedJobTitle,
+                    sourcingChannel: resolvedChannel,
+                    preserveExistingSourcingChannel: true,
                     attachmentVerified: true
                   })
                   .catch(() => undefined)

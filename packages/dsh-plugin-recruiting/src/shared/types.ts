@@ -137,6 +137,8 @@ export interface CandidatePushState {
 
 export type CandidateDecision = 'recommend' | 'review' | 'reject'
 
+export type SourcingChannel = 'recommend' | 'search' | 'im'
+
 export type HumanCalibrationVerdict =
   | 'unreviewed'
   | 'aligned'
@@ -184,6 +186,7 @@ export interface ReviewCandidate {
   jobKey?: string | null
   jobTitle?: string | null
   platform?: PlatformId
+  sourcingChannel?: SourcingChannel | null
   evaluationCount?: number
   batchId?: string | null
   batchNumber?: number | null
@@ -228,6 +231,7 @@ export interface CaptureBatchMember {
   aiDecision?: CandidateDecision | null
   humanVerdict?: HumanCalibrationVerdict | null
   calibrationNote?: string | null
+  sourcingChannel?: SourcingChannel | null
   hasArchivedOriginalResume: boolean
   attachmentVerified: boolean
 }
@@ -533,6 +537,7 @@ export interface TalentPoolEvaluationRecord {
   aiDecision?: CandidateDecision
   humanVerdict?: HumanCalibrationVerdict
   calibrationNote?: string
+  sourcingChannel?: SourcingChannel | null
   pushState: CandidatePushState
   evaluatedAt: string
 }
@@ -678,6 +683,10 @@ export interface TalentPoolCandidateProfile {
   latestRoundId: string | null
   latestSummary: string | null
   latestDraftReason: string | null
+  latestAiDecision?: CandidateDecision | null
+  latestHumanVerdict?: HumanCalibrationVerdict | null
+  latestCalibrationNote?: string | null
+  sourcingChannel?: SourcingChannel | null
   latestPushState: CandidatePushState | null
   evaluationCount: number
   evaluations: TalentPoolEvaluationRecord[]
@@ -717,6 +726,7 @@ export interface TalentPoolIndexEntry {
   latestAiDecision?: CandidateDecision | null
   latestHumanVerdict?: HumanCalibrationVerdict | null
   latestCalibrationNote?: string | null
+  sourcingChannel?: SourcingChannel | null
   latestPushState?: CandidatePushState | null
   evaluationCount: number
   hasOriginalResume: boolean

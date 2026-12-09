@@ -99,6 +99,73 @@ export const humanCalibrationVerdictSchema = z.enum([
   'false_negative'
 ])
 
+export const sourcingChannelSchema = z.enum(['recommend', 'search', 'im'])
+
+export function normalizeSourcingChannel(raw: unknown): 'recommend' | 'search' | 'im' | null {
+  if (typeof raw !== 'string') return null
+  const val = raw.trim().toLowerCase()
+  if (!val) return null
+  if (
+    val === 'recommend' ||
+    val === 'recommend_pool' ||
+    val === 'talent' ||
+    val === 'recommendation' ||
+    val === '推荐' ||
+    val === '推荐池'
+  ) {
+    return 'recommend'
+  }
+  if (
+    val === 'search' ||
+    val === 'search_chat' ||
+    val === 'keyword_search' ||
+    val === '搜索' ||
+    val === '条件搜索'
+  ) {
+    return 'search'
+  }
+  if (
+    val === 'im' ||
+    val === 'chat' ||
+    val === 'inbox' ||
+    val === 'conversation' ||
+    val === 'conversations' ||
+    val === 'unread' ||
+    val === 'greeting' ||
+    val === 'proactive' ||
+    val === '沟通' ||
+    val === '主动沟通' ||
+    val === '收件箱'
+  ) {
+    return 'im'
+  }
+  return null
+}
+
+export function inferSourcingChannelFromIdentifier(
+  raw: string | null | undefined
+): 'recommend' | 'search' | 'im' | null {
+  if (!raw) return null
+  const text = raw.trim()
+  if (!text) return null
+  const direct = normalizeSourcingChannel(text)
+  if (direct) return direct
+  const lower = text.toLowerCase()
+  if (
+    /(?:^|[-_/:\s])(unread|inbox|im|chat|conversation|greeting|attach)(?:$|[-_/:\s])/.test(lower) ||
+    /(未读|主动沟通|沟通|收件|打招呼)/.test(text)
+  ) {
+    return 'im'
+  }
+  if (/(?:^|[-_/:\s])search(?:$|[-_/:\s])/.test(lower) || /搜索/.test(text)) {
+    return 'search'
+  }
+  if (/(?:^|[-_/:\s])(recommend|rec)(?:$|[-_/:\s])/.test(lower) || /推荐池?/.test(text)) {
+    return 'recommend'
+  }
+  return null
+}
+
 export const jobCalibrationStatusSchema = z.enum(['draft', 'calibrating', 'calibrated'])
 
 export const platformKeywordsMapSchema = z
@@ -122,6 +189,7 @@ export const reviewCandidateSchema = z.object({
   aiDecision: z.enum(['recommend', 'review', 'reject']).optional(),
   humanVerdict: humanCalibrationVerdictSchema.optional(),
   calibrationNote: z.string().max(1_000).optional(),
+  sourcingChannel: sourcingChannelSchema.nullable().optional(),
   attachment: candidateAttachmentSchema,
   pushState: candidatePushStateSchema,
   sourceEvidence: z.string().optional(),

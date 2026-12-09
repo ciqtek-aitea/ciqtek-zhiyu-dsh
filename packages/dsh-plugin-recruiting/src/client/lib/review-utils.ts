@@ -7,6 +7,7 @@ import type {
   PlatformId,
   ReviewCandidate,
   RoundSummary,
+  SourcingChannel,
   TalentPoolArchivedAttachment
 } from '../../shared/types.js'
 
@@ -36,6 +37,7 @@ export interface RoundFilterOption {
 
 export interface ReviewFilterState {
   platform: 'all' | PlatformId
+  sourcingChannel?: 'all' | SourcingChannel
   jobTitle?: string
   decision: 'all' | CandidateDecision
   onlyWithAttachment: boolean
@@ -95,6 +97,19 @@ export function platformShortLabel(platform: PlatformId): string {
       return '智联'
     case '51job':
       return '51job'
+  }
+}
+
+export function sourcingChannelLabel(channel?: SourcingChannel | null): string | null {
+  switch (channel) {
+    case 'recommend':
+      return '推荐池'
+    case 'search':
+      return '搜索'
+    case 'im':
+      return '主动沟通'
+    default:
+      return null
   }
 }
 
@@ -223,6 +238,13 @@ export function filterReviewCandidates(
   return candidates.filter((c) => {
     const candPlatform = c.platform ?? roundPlatform
     if (filters.platform !== 'all' && candPlatform !== filters.platform) {
+      return false
+    }
+    if (
+      filters.sourcingChannel &&
+      filters.sourcingChannel !== 'all' &&
+      c.sourcingChannel !== filters.sourcingChannel
+    ) {
       return false
     }
     if (jobFilter !== 'all' && (c.jobTitle?.trim() || '') !== jobFilter) {
@@ -749,6 +771,7 @@ export function filterCaptureBatches(
   const jobFilter = filters.jobTitle?.trim() || 'all'
   const hasNarrowingCandidateFilter =
     Boolean(filters.searchQuery.trim()) ||
+    Boolean(filters.sourcingChannel && filters.sourcingChannel !== 'all') ||
     filters.decision !== 'all' ||
     filters.onlyWithAttachment ||
     Boolean(filters.onlyWithOriginalResume)

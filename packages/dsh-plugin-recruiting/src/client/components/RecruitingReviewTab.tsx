@@ -49,6 +49,7 @@ import { ReviewWorkbench } from './ReviewWorkbench.js'
 
 export interface RecruitingReviewTabProps {
   apiClient: RecruitingApiClient
+  isActive?: boolean
   accountName?: string
   onOpenZhiyuBatch?: (batchId: string) => void
   onFocusAiChat?: (prefillText?: string) => void
@@ -121,6 +122,7 @@ function mapTalentEntryToUnifiedCandidate(entry: TalentPoolIndexEntry): ReviewCa
     jobKey: entry.latestJobKey ?? null,
     jobTitle: entry.latestJobTitle ?? null,
     platform: entry.platform,
+    sourcingChannel: entry.sourcingChannel ?? null,
     evaluationCount: entry.evaluationCount
   }
 }
@@ -138,6 +140,7 @@ function mapRoundToUnifiedCandidates(round: ReviewRoundFile): ReviewCandidate[] 
 
 export function RecruitingReviewTab({
   apiClient,
+  isActive = true,
   accountName = 'liepin-account',
   onOpenZhiyuBatch,
   onFocusAiChat,
@@ -348,7 +351,17 @@ export function RecruitingReviewTab({
     }
   }, [demoRound, refreshUnifiedCandidates])
 
-  // Real-time SSE subscription for live running batches & incremental candidate landings (debounced 150ms)
+  // Immediate silent refresh whenever HR switches back into「校准台」from chat or another tab
+  const prevIsActiveRef = useRef<boolean>(isActive)
+  useEffect(() => {
+    const wasActive = prevIsActiveRef.current
+    prevIsActiveRef.current = isActive
+    if (isActive && !wasActive && !demoRound) {
+      void refreshUnifiedCandidates({ silent: true })
+    }
+  }, [isActive, demoRound, refreshUnifiedCandidates])
+
+  // Real-time SSE subscription for live running batches, status transitions & incremental candidate landings
   useEffect(() => {
     if (demoRound) return
     if (typeof EventSource === 'undefined') return
@@ -371,6 +384,8 @@ export function RecruitingReviewTab({
     try {
       es = new EventSource(eventsUrl)
       es.addEventListener('batch_update', scheduleSilentRefresh)
+      es.addEventListener('status', scheduleSilentRefresh)
+      es.addEventListener('channel_status', scheduleSilentRefresh)
     } catch {
       // Gracefully degrade when SSE is unavailable in offline/test previews
     }
@@ -380,9 +395,26 @@ export function RecruitingReviewTab({
         window.clearTimeout(debounceTimer)
       }
       es?.removeEventListener('batch_update', scheduleSilentRefresh)
+      es?.removeEventListener('status', scheduleSilentRefresh)
+      es?.removeEventListener('channel_status', scheduleSilentRefresh)
       es?.close()
     }
   }, [apiClient, demoRound, refreshUnifiedCandidates])
+
+  // Lightweight 4s safety poll while any batch is running so UI never stalls even if an SSE frame drops
+  const hasAnyRunningBatch = useMemo(
+    () => batches.some((b) => b.status === 'running'),
+    [batches]
+  )
+  useEffect(() => {
+    if (demoRound || !isActive || !hasAnyRunningBatch) return
+    const timer = window.setInterval(() => {
+      void refreshUnifiedCandidates({ silent: true })
+    }, 4000)
+    return () => {
+      window.clearInterval(timer)
+    }
+  }, [demoRound, isActive, hasAnyRunningBatch, refreshUnifiedCandidates])
 
   // Load specific round snapshot when user selects a sourcing round in the topbar switcher
   useEffect(() => {
@@ -620,9 +652,8 @@ export function RecruitingReviewTab({
       : undefined
     const target = targetFromBatch ?? displayedCandidates.find((c) => c.uid === uid)
     const targetRoundId = target?.roundId
-    if (!targetRoundId) return
 
-    // Optimistic update for responsive editing
+    // Optimistic update for responsive editing (works for both round-bound and unassigned live candidates)
     setCandidates((prev) => prev.map((c) => (c.uid === uid ? { ...c, ...patch } : c)))
     setBatches((prev) =>
       prev.map((b) =>
@@ -637,12 +668,23 @@ export function RecruitingReviewTab({
     setScopedRoundCandidates((prev) =>
       prev ? prev.map((c) => (c.uid === uid ? { ...c, ...patch } : c)) : prev
     )
-    await apiClient.updateCandidate(targetRoundId, uid, {
-      ...patch,
-      ...(resolvedBatchId ? { batchId: resolvedBatchId } : {})
-    })
+
+    if (targetRoundId) {
+      await apiClient.updateCandidate(targetRoundId, uid, {
+        ...patch,
+        ...(resolvedBatchId ? { batchId: resolvedBatchId } : {})
+      })
+    } else if (apiClient.calibrateTalentCandidate) {
+      await apiClient.calibrateTalentCandidate(uid, {
+        ...(target?.platform ? { platform: target.platform } : {}),
+        ...patch,
+        ...(resolvedBatchId ? { batchId: resolvedBatchId } : {})
+      })
+    } else {
+      return
+    }
     detailCacheRef.current.delete(uid)
-    await refreshUnifiedCandidates()
+    await refreshUnifiedCandidates({ silent: true })
   }
 
   const handleOpenAttachmentPreview = async (candidate: ReviewCandidate) => {

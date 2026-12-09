@@ -533,6 +533,7 @@ function EmbeddedRecruitingSuiteOverlay({
           },
           createElement(RecruitingReviewTab, {
             apiClient,
+            isActive: active === 'calibration',
             onOpenZhiyuBatch,
             onFocusAiChat
           })
@@ -1476,6 +1477,9 @@ export function installBotsPanelCalibrationBridge(
     try {
       const es = new EventSource(eventsUrl)
       es.addEventListener('batch_update', () => {
+        void refreshLiveStatuses()
+      })
+      es.addEventListener('status', () => {
         void refreshLiveStatuses()
       })
       es.addEventListener('channel_status', () => {

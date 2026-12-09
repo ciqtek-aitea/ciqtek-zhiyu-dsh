@@ -21,6 +21,7 @@ import type {
   ReviewRoundFile,
   RoundSummary,
   TalentPoolCandidateDetail,
+  TalentPoolIndexEntry,
   TalentPoolListResponse,
   TalentPoolSyncResult,
   ZhiyuAuthStatus,
@@ -195,6 +196,18 @@ export interface RecruitingApiClient {
       batchId?: string
     }
   ) => Promise<ReviewRoundFile>
+  calibrateTalentCandidate?: (
+    uid: string,
+    patch: {
+      platform?: PlatformId
+      decision?: CandidateDecision
+      draftReason?: string
+      aiDecision?: CandidateDecision
+      humanVerdict?: HumanCalibrationVerdict
+      calibrationNote?: string
+      batchId?: string
+    }
+  ) => Promise<TalentPoolIndexEntry>
   pushZhiyuBatch: (params: PushBatchRequest) => Promise<PushBatchResponse>
   reconcileZhiyuTransaction: (requestId: string) => Promise<ReconcileResponse>
   getAttachmentPreview?: (roundId: string, uid: string) => Promise<OpenAttachmentPreview | null>
@@ -353,6 +366,15 @@ export function createFetchRecruitingApiClient(
       fetchJsonEnvelope<ReviewRoundFile>(
         fetchImpl,
         `${prefix}/api/recruiting/rounds/${encodeURIComponent(roundId)}/candidates/${encodeURIComponent(uid)}`,
+        {
+          method: 'PATCH',
+          body: JSON.stringify(patch)
+        }
+      ),
+    calibrateTalentCandidate: (uid, patch) =>
+      fetchJsonEnvelope<TalentPoolIndexEntry>(
+        fetchImpl,
+        `${prefix}/api/recruiting/talent-pool/${encodeURIComponent(uid)}/calibration`,
         {
           method: 'PATCH',
           body: JSON.stringify(patch)

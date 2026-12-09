@@ -125,7 +125,9 @@ export function CalibrationTopStrip({
 
 export interface CandidateCalibrationBarProps {
   candidate: ReviewCandidate
-  readOnly: boolean
+  readOnly?: boolean
+  mismatchCount?: number
+  onOpenCalibrationDiff?: () => void
   onCalibrate: (patch: {
     decision?: CandidateDecision
     draftReason?: string
@@ -136,11 +138,13 @@ export interface CandidateCalibrationBarProps {
 }
 
 /**
- * Fast inline calibration bar: HR marks AI judgment as Aligned / False Positive / False Negative + 1-line note.
+ * Fast inline calibration bar: HR marks AI judgment as 认同 AI / 不合适 (AI 误报) / 捞回 (AI 漏报) + 1-line note.
  */
 export function CandidateCalibrationBar({
   candidate: c,
-  readOnly,
+  readOnly = false,
+  mismatchCount = 0,
+  onOpenCalibrationDiff,
   onCalibrate
 }: CandidateCalibrationBarProps) {
   const [note, setNote] = useState(c.calibrationNote ?? c.draftReason ?? '')
@@ -207,7 +211,7 @@ export function CandidateCalibrationBar({
 
   return (
     <div
-      className="shrink-0 border-t border-border-subtle bg-bg-surface px-4 py-1.5"
+      className="er-cal-footer shrink-0 px-4 py-1.5"
       data-testid="candidate-calibration-bar"
     >
       {chipsOpen && (
@@ -231,6 +235,7 @@ export function CandidateCalibrationBar({
             type="button"
             data-testid="verdict-aligned-btn"
             onClick={() => applyVerdict('aligned')}
+            title="认同 AI 当前筛选判断"
             className={`inline-flex items-center gap-1 rounded-md border px-2 py-1 text-[11.5px] font-medium transition-colors ${
               currentVerdict === 'aligned'
                 ? 'border-emerald-500/50 bg-emerald-500/15 text-emerald-400'
@@ -244,6 +249,7 @@ export function CandidateCalibrationBar({
             type="button"
             data-testid="verdict-fp-btn"
             onClick={() => applyVerdict('false_positive')}
+            title="标记为不合适（AI 误报，记入画像纠偏样本）"
             className={`inline-flex items-center gap-1 rounded-md border px-2 py-1 text-[11.5px] font-medium transition-colors ${
               currentVerdict === 'false_positive'
                 ? 'border-rose-500/50 bg-rose-500/15 text-rose-400'
@@ -251,12 +257,13 @@ export function CandidateCalibrationBar({
             }`}
           >
             <ThumbsDown className="h-3 w-3" />
-            <span>误报</span>
+            <span>不合适</span>
           </button>
           <button
             type="button"
             data-testid="verdict-fn-btn"
             onClick={() => applyVerdict('false_negative')}
+            title="标记为捞回（AI 漏报，记入画像纠偏样本）"
             className={`inline-flex items-center gap-1 rounded-md border px-2 py-1 text-[11.5px] font-medium transition-colors ${
               currentVerdict === 'false_negative'
                 ? 'border-amber-500/50 bg-amber-500/15 text-amber-400'
@@ -264,7 +271,7 @@ export function CandidateCalibrationBar({
             }`}
           >
             <UserCheck className="h-3 w-3" />
-            <span>漏报</span>
+            <span>捞回</span>
           </button>
         </div>
 
@@ -283,7 +290,7 @@ export function CandidateCalibrationBar({
                 handleSaveNote()
               }
             }}
-            placeholder="补充一句话纠偏理由（可选，回车保存，用于反哺主画像）…"
+            placeholder="补充一句话不合适/捞回理由（回车保存，反哺优化画像）…"
             aria-label="一句话纠偏理由"
             className="min-w-0 flex-1 rounded-md border border-border-default bg-bg-canvas px-2.5 py-1 text-[11.5px] text-text-primary focus:border-accent-ai focus:outline-none"
           />
@@ -299,6 +306,21 @@ export function CandidateCalibrationBar({
           >
             常用理由
           </button>
+          {onOpenCalibrationDiff &&
+            (mismatchCount > 0 ||
+              currentVerdict === 'false_positive' ||
+              currentVerdict === 'false_negative') && (
+              <button
+                type="button"
+                data-testid="cal-bar-optimize-btn"
+                onClick={onOpenCalibrationDiff}
+                className="er-cal-optimize-link shrink-0"
+                title="立即把已标记的不合适/捞回样本同步进岗位主画像 Diff 优化"
+              >
+                <GitCompare className="h-3 w-3" />
+                <span>去优化画像 ({Math.max(1, mismatchCount)}) →</span>
+              </button>
+            )}
           {savedPulse && (
             <span className="inline-flex shrink-0 items-center gap-0.5 text-[11px] text-emerald-400">
               <Check className="h-3 w-3" />

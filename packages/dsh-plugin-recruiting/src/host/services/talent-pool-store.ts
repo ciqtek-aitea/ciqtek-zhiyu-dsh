@@ -7,6 +7,7 @@ import type {
   CandidateAttachment,
   CandidateDecision,
   CandidateResumeBlock,
+  HumanCalibrationVerdict,
   OriginalResumeBaseInfo,
   OriginalResumeEduItem,
   OriginalResumeJobWant,
@@ -17,6 +18,7 @@ import type {
   PlatformId,
   ReviewCandidate,
   ReviewRoundFile,
+  SourcingChannel,
   TalentPoolArchivedAttachment,
   TalentPoolCandidateDetail,
   TalentPoolCandidateProfile,
@@ -27,6 +29,10 @@ import type {
   TalentPoolStats,
   TalentPoolSyncResult
 } from '../../shared/types.js'
+import {
+  inferSourcingChannelFromIdentifier,
+  normalizeSourcingChannel
+} from '../../shared/schemas.js'
 import type { ConfigStore } from './config-store.js'
 import {
   extractZhilianRuntimeCityMap,
@@ -47,6 +53,7 @@ export interface ArchiveOriginalResumeMeta {
   requestId?: string | null
   jobId?: string | null
   archivedAt?: string | null
+  sourcingChannel?: SourcingChannel | null
 }
 
 export interface TalentPoolFilter {
@@ -82,6 +89,7 @@ export interface ArchiveVerifiedOriginalAttachmentInput {
   filename?: string | null
   capturedAt?: string | null
   roundId?: string | null
+  sourcingChannel?: SourcingChannel | null
 }
 
 export interface ArchiveVerifiedOriginalAttachmentResult {
@@ -954,9 +962,14 @@ function buildIndexEntryFromProfile(
     latestEvidence: latestEval ? latestEval.evidence.map((e) => ({ ...e })) : [],
     latestGaps: latestEval ? [...latestEval.gaps] : [],
     latestDraftReason: latestEval?.draftReason ?? profile.latestDraftReason ?? null,
-    latestAiDecision: latestEval?.aiDecision ?? null,
-    latestHumanVerdict: latestEval?.humanVerdict ?? null,
-    latestCalibrationNote: latestEval?.calibrationNote ?? null,
+    latestAiDecision: latestEval?.aiDecision ?? profile.latestAiDecision ?? null,
+    latestHumanVerdict: latestEval?.humanVerdict ?? profile.latestHumanVerdict ?? null,
+    latestCalibrationNote: latestEval?.calibrationNote ?? profile.latestCalibrationNote ?? null,
+    sourcingChannel:
+      profile.sourcingChannel ??
+      latestEval?.sourcingChannel ??
+      inferSourcingChannelFromIdentifier(profile.latestRoundId) ??
+      null,
     latestPushState: latestEval
       ? { ...latestEval.pushState }
       : profile.latestPushState
@@ -1662,6 +1675,13 @@ export class TalentPoolStore {
     if (hints.uid) {
       const byUid = pairs.find(([, e]) => e.uid === hints.uid)
       if (byUid) return byUid[0]
+      const byUidAlias = pairs.find(
+        ([, e]) =>
+          e.candidateRef === hints.uid ||
+          e.candidateId === hints.uid ||
+          e.resumeId === hints.uid
+      )
+      if (byUidAlias) return byUidAlias[0]
     }
     if (hints.candidateRef) {
       const byRef = pairs.find(([, e]) => e.candidateRef === hints.candidateRef)
@@ -1892,6 +1912,9 @@ export class TalentPoolStore {
       const incomingName = asNonEmptyString(input.name)
       const incomingJobTitle = asNonEmptyString(input.jobTitle)
       const incomingRoundId = asNonEmptyString(input.roundId)
+      const incomingSourcingChannel =
+        normalizeSourcingChannel(input.sourcingChannel) ??
+        inferSourcingChannelFromIdentifier(incomingRoundId)
 
       const profile: TalentPoolCandidateProfile = existingProfile
         ? {
@@ -1905,6 +1928,7 @@ export class TalentPoolStore {
                 : incomingName ?? existingProfile.name ?? canonicalUid,
             latestJobTitle: existingProfile.latestJobTitle ?? incomingJobTitle,
             latestRoundId: existingProfile.latestRoundId ?? incomingRoundId,
+            sourcingChannel: existingProfile.sourcingChannel ?? incomingSourcingChannel ?? null,
             attachment: archivedAttachment,
             updatedAt: nowIso
           }
@@ -1931,6 +1955,7 @@ export class TalentPoolStore {
             latestRoundId: incomingRoundId,
             latestSummary: null,
             latestDraftReason: null,
+            sourcingChannel: incomingSourcingChannel ?? null,
             latestPushState: null,
             evaluationCount: 0,
             evaluations: [],
@@ -2105,6 +2130,12 @@ export class TalentPoolStore {
     const existingProfile = await this.readProfileByDir(dirName)
     const nowIso = new Date().toISOString()
     const eduSummary = summarizeEducationFromStructured(structured)
+    const resolvedSourcingChannel =
+      normalizeSourcingChannel(meta.sourcingChannel) ??
+      normalizeSourcingChannel(innerData.context) ??
+      normalizeSourcingChannel(innerData.source) ??
+      existingProfile?.sourcingChannel ??
+      null
     const profile: TalentPoolCandidateProfile = existingProfile
       ? {
           ...existingProfile,
@@ -2125,6 +2156,7 @@ export class TalentPoolStore {
           currentTitle: structured.baseInfo.title ?? existingProfile.currentTitle,
           company: structured.baseInfo.company ?? existingProfile.company,
           salary: structured.baseInfo.salary ?? existingProfile.salary,
+          sourcingChannel: resolvedSourcingChannel,
           hasOriginalResume: true,
           originalResumeSha256: responseSha256,
           originalResumeCharCount: fullText.length,
@@ -2152,6 +2184,7 @@ export class TalentPoolStore {
           latestRoundId: null,
           latestSummary: null,
           latestDraftReason: null,
+          sourcingChannel: resolvedSourcingChannel,
           latestPushState: null,
           evaluationCount: 0,
           evaluations: [],
@@ -2211,6 +2244,12 @@ export class TalentPoolStore {
       const existingProfile = await this.readProfileByDir(dirName)
       const archivedResume = await this.readOriginalResumeByDir(dirName)
 
+      const resolvedSourcingChannel =
+        normalizeSourcingChannel(candidate.sourcingChannel) ??
+        existingProfile?.sourcingChannel ??
+        inferSourcingChannelFromIdentifier(round.roundId) ??
+        null
+
       const evaluation: TalentPoolEvaluationRecord = {
         roundId: round.roundId,
         platform: round.platform,
@@ -2228,6 +2267,7 @@ export class TalentPoolStore {
         ...(candidate.calibrationNote !== undefined
           ? { calibrationNote: candidate.calibrationNote }
           : {}),
+        ...(resolvedSourcingChannel ? { sourcingChannel: resolvedSourcingChannel } : {}),
         pushState: { ...candidate.pushState },
         evaluatedAt
       }
@@ -2296,6 +2336,13 @@ export class TalentPoolStore {
         latestRoundId: latestEval.roundId,
         latestSummary: latestEval.summary,
         latestDraftReason: latestEval.draftReason,
+        latestAiDecision: latestEval.aiDecision ?? existingProfile?.latestAiDecision ?? null,
+        latestHumanVerdict: latestEval.humanVerdict ?? existingProfile?.latestHumanVerdict ?? null,
+        latestCalibrationNote:
+          latestEval.calibrationNote !== undefined
+            ? latestEval.calibrationNote
+            : existingProfile?.latestCalibrationNote ?? null,
+        sourcingChannel: resolvedSourcingChannel,
         latestPushState: { ...latestEval.pushState },
         evaluationCount: mergedEvaluations.length,
         evaluations: mergedEvaluations,
@@ -2315,6 +2362,7 @@ export class TalentPoolStore {
       enrichedCandidates.push({
         ...candidate,
         platform: candidatePlatform,
+        ...(resolvedSourcingChannel ? { sourcingChannel: resolvedSourcingChannel } : {}),
         hasArchivedOriginalResume: hasOriginalResume,
         originalResumeSha256,
         originalResumeCharCount,
@@ -2326,12 +2374,89 @@ export class TalentPoolStore {
   }
 
   /**
+   * Persists HR calibration feedback (`humanVerdict`, `calibrationNote`, `decision`, `aiDecision`, `draftReason`)
+   * directly on a talent-pool candidate profile even when the candidate has no bound review `roundId` yet.
+   */
+  async updateCandidateCalibration(
+    uid: string,
+    patch: {
+      platform?: PlatformId
+      decision?: CandidateDecision
+      draftReason?: string
+      aiDecision?: CandidateDecision
+      humanVerdict?: HumanCalibrationVerdict
+      calibrationNote?: string
+    }
+  ): Promise<TalentPoolIndexEntry | null> {
+    return this.runSerialized(async () => {
+      const index = await this.readIndex()
+      const cleanUid = uid.trim()
+      if (!cleanUid) return null
+      const matchedKey = this.findMatchingEntryKeyInIndex(index, {
+        platform: patch.platform,
+        uid: cleanUid
+      })
+      const existingEntry = matchedKey ? index.entries[matchedKey] : undefined
+      if (!matchedKey || !existingEntry) return null
+
+      const dirName = existingEntry.dirName
+      const candidateDir = path.join(this.getRootDir(), 'candidates', dirName)
+      await ensureDir0700(candidateDir)
+      const existingProfile = await this.readProfileByDir(dirName)
+      if (!existingProfile) return null
+
+      const nowIso = new Date().toISOString()
+      const nextEvaluations = existingProfile.evaluations.map((ev, idx) => {
+        if (idx !== 0) return ev
+        return {
+          ...ev,
+          ...(patch.aiDecision && !ev.aiDecision ? { aiDecision: patch.aiDecision } : {}),
+          ...(patch.decision !== undefined ? { decision: patch.decision } : {}),
+          ...(patch.draftReason !== undefined ? { draftReason: patch.draftReason } : {}),
+          ...(patch.humanVerdict !== undefined ? { humanVerdict: patch.humanVerdict } : {}),
+          ...(patch.calibrationNote !== undefined ? { calibrationNote: patch.calibrationNote } : {})
+        }
+      })
+
+      const prevDecision = existingProfile.latestDecision ?? 'review'
+      const nextProfile: TalentPoolCandidateProfile = {
+        ...existingProfile,
+        latestDecision: patch.decision ?? existingProfile.latestDecision,
+        latestDraftReason:
+          patch.draftReason !== undefined ? patch.draftReason : existingProfile.latestDraftReason,
+        latestAiDecision:
+          patch.aiDecision ?? existingProfile.latestAiDecision ?? prevDecision,
+        latestHumanVerdict:
+          patch.humanVerdict !== undefined
+            ? patch.humanVerdict
+            : existingProfile.latestHumanVerdict ?? null,
+        latestCalibrationNote:
+          patch.calibrationNote !== undefined
+            ? patch.calibrationNote
+            : existingProfile.latestCalibrationNote ?? null,
+        evaluations: nextEvaluations,
+        updatedAt: nowIso
+      }
+
+      await atomicWriteJson0600(path.join(candidateDir, 'profile.json'), nextProfile)
+      const nextEntry = buildIndexEntryFromProfile(nextProfile, dirName)
+      index.entries[matchedKey] = nextEntry
+      await this.writeIndex(index)
+      return nextEntry
+    })
+  }
+
+  /**
    * Enriches incoming or loaded round candidates with archived original resume metadata
    * (and optionally attaches full original resume text / work blocks for verbatim grounding).
    */
   async enrichRoundCandidates(
     candidates: readonly ReviewCandidate[],
-    options: { includeGroundingFallback?: boolean; platform?: PlatformId } = {}
+    options: {
+      includeGroundingFallback?: boolean
+      platform?: PlatformId
+      canonicalizeUid?: boolean
+    } = {}
   ): Promise<ReviewCandidate[]> {
     await this.ensureHydratedOnce()
     const index = await this.readIndex()
@@ -2344,9 +2469,17 @@ export class TalentPoolStore {
         name: candidate.name
       })
       const entry = matchedKey ? index.entries[matchedKey] : undefined
+      const resolvedUid =
+        options.canonicalizeUid && entry?.uid ? entry.uid : candidate.uid
+      const resolvedSourcingChannel =
+        normalizeSourcingChannel(candidate.sourcingChannel) ??
+        entry?.sourcingChannel ??
+        undefined
       if (!entry || !entry.hasOriginalResume) {
         out.push({
           ...candidate,
+          uid: resolvedUid,
+          ...(resolvedSourcingChannel ? { sourcingChannel: resolvedSourcingChannel } : {}),
           hasArchivedOriginalResume: Boolean(candidate.hasArchivedOriginalResume),
           originalResumeSha256: candidate.originalResumeSha256 ?? null,
           originalResumeCharCount: candidate.originalResumeCharCount ?? null,
@@ -2375,6 +2508,8 @@ export class TalentPoolStore {
 
       out.push({
         ...candidate,
+        uid: resolvedUid,
+        ...(resolvedSourcingChannel ? { sourcingChannel: resolvedSourcingChannel } : {}),
         ...(rawResumeText !== undefined ? { rawResumeText } : {}),
         ...(resumeBlocks !== undefined ? { resumeBlocks } : {}),
         hasArchivedOriginalResume: true,
@@ -2727,6 +2862,17 @@ export class TalentPoolStore {
     for (const entry of Object.values(index.entries)) {
       if (effectivePlatform && entry.platform !== effectivePlatform) continue
       if (entry.uid === split.uid || entry.uid === trimmed) return entry
+    }
+    for (const entry of Object.values(index.entries)) {
+      if (effectivePlatform && entry.platform !== effectivePlatform) continue
+      if (
+        entry.candidateRef === split.uid ||
+        entry.candidateRef === trimmed ||
+        entry.candidateId === split.uid ||
+        entry.resumeId === split.uid
+      ) {
+        return entry
+      }
     }
     return null
   }

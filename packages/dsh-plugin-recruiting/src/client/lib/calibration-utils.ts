@@ -63,9 +63,9 @@ export function humanVerdictLabel(verdict?: HumanCalibrationVerdict | null): str
     case 'aligned':
       return '认同AI'
     case 'false_positive':
-      return 'AI误报'
+      return '不合适'
     case 'false_negative':
-      return 'AI漏报'
+      return '捞回'
     default:
       return '未校准'
   }

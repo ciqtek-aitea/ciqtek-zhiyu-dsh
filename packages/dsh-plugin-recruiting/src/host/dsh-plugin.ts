@@ -3554,7 +3554,7 @@ export function buildRecruitingDshToolSpecs(
           required: true,
           items: { type: 'json' },
           description:
-            '结构化候选人初筛结果数组（含 evidence[].sourceQuote 原文摘录与 gaps）。建议每批 3–5 人（最多 5 人/批），优先仅落盘已读完整在线简历的候选人；多次调用同 roundId 会自动按 uid 增量合并。'
+            '结构化候选人初筛结果数组（含 evidence[].sourceQuote 原文摘录、gaps 与可选 sourcingChannel: "recommend"|"search"|"im"）。建议每批 3–5 人（最多 5 人/批），优先仅落盘已读完整在线简历的候选人；多次调用同 roundId 会自动按 uid 增量合并。'
         },
         mergeMode: {
           type: 'string',
@@ -5318,8 +5318,127 @@ export function buildRecruitingDshToolSpecs(
   ]
 }
 
+export function extractSessionIdFromExec(exec: unknown): string | null {
+  if (!exec || typeof exec !== 'object') return null
+  const raw = exec as Record<string, unknown>
+  const readNonEmpty = (v: unknown): string | null =>
+    typeof v === 'string' && v.trim() ? v.trim() : null
+  const agent =
+    raw.agent && typeof raw.agent === 'object' ? (raw.agent as Record<string, unknown>) : undefined
+  const agentSession =
+    agent?.session && typeof agent.session === 'object'
+      ? (agent.session as Record<string, unknown>)
+      : undefined
+  const agentSessionHeader =
+    agentSession?.header && typeof agentSession.header === 'object'
+      ? (agentSession.header as Record<string, unknown>)
+      : undefined
+  const directSession =
+    raw.session && typeof raw.session === 'object'
+      ? (raw.session as Record<string, unknown>)
+      : undefined
+  const directSessionHeader =
+    directSession?.header && typeof directSession.header === 'object'
+      ? (directSession.header as Record<string, unknown>)
+      : undefined
+  return (
+    readNonEmpty(agent?.id) ??
+    readNonEmpty(agentSessionHeader?.id) ??
+    readNonEmpty(agentSession?.id) ??
+    readNonEmpty(raw.sessionId) ??
+    readNonEmpty(directSessionHeader?.id) ??
+    readNonEmpty(directSession?.id) ??
+    null
+  )
+}
+
+export function extractSessionEventPayload(listenerArgs: unknown[]): {
+  eventType: string | null
+  sessionId: string | null
+  turnId: string | null
+} {
+  const first = listenerArgs[0]
+  const second = listenerArgs[1]
+  const firstObj =
+    first && typeof first === 'object' && !Array.isArray(first)
+      ? (first as Record<string, unknown>)
+      : undefined
+  const secondObj =
+    second && typeof second === 'object' && !Array.isArray(second)
+      ? (second as Record<string, unknown>)
+      : undefined
+  const event = (secondObj ?? firstObj) as
+    | {
+        type?: unknown
+        sessionId?: unknown
+        turnId?: unknown
+        turn?: unknown
+        data?: { turn?: unknown; turnId?: unknown; sessionId?: unknown }
+        session?: { id?: unknown; header?: { id?: unknown } }
+        agent?: { id?: unknown; session?: { id?: unknown; header?: { id?: unknown } } }
+      }
+    | undefined
+  const sessionObj = secondObj ? firstObj : undefined
+  const readStr = (v: unknown): string | null =>
+    typeof v === 'string' && v.trim() ? v.trim() : null
+  const readTurn = (v: unknown): string | null => {
+    if (typeof v === 'string' && v.trim()) return v.trim()
+    if (typeof v === 'number' && Number.isFinite(v)) return `turn_${Math.trunc(v)}`
+    return null
+  }
+  const sessionHeader =
+    sessionObj?.header && typeof sessionObj.header === 'object'
+      ? (sessionObj.header as Record<string, unknown>)
+      : undefined
+  const firstAgent =
+    firstObj?.agent && typeof firstObj.agent === 'object'
+      ? (firstObj.agent as Record<string, unknown>)
+      : undefined
+  const firstAgentSession =
+    firstAgent?.session && typeof firstAgent.session === 'object'
+      ? (firstAgent.session as Record<string, unknown>)
+      : undefined
+  const firstAgentSessionHeader =
+    firstAgentSession?.header && typeof firstAgentSession.header === 'object'
+      ? (firstAgentSession.header as Record<string, unknown>)
+      : undefined
+
+  const sessionId =
+    readStr(first) ??
+    readStr(sessionHeader?.id) ??
+    readStr(sessionObj?.id) ??
+    readStr(sessionObj?.sessionId) ??
+    readStr(firstAgent?.id) ??
+    readStr(firstAgentSessionHeader?.id) ??
+    readStr(firstAgentSession?.id) ??
+    readStr(event?.sessionId) ??
+    readStr(event?.data?.sessionId) ??
+    readStr(event?.session?.header?.id) ??
+    readStr(event?.session?.id) ??
+    readStr(event?.agent?.id) ??
+    readStr(event?.agent?.session?.header?.id) ??
+    readStr(event?.agent?.session?.id) ??
+    null
+
+  const turnObj =
+    event?.turn && typeof event.turn === 'object'
+      ? (event.turn as Record<string, unknown>)
+      : undefined
+  const turnId =
+    readTurn(event?.turnId) ??
+    readTurn(turnObj?.id) ??
+    readTurn(event?.data?.turnId) ??
+    readTurn(event?.data?.turn) ??
+    readTurn(event?.turn) ??
+    null
+  const eventType = typeof event?.type === 'string' ? event.type : null
+  return { eventType, sessionId, turnId }
+}
+
 /**
- * Compiles all 10 recruiting tool definitions through DSH `defineTool`.
+ * Compiles all recruiting tool definitions through DSH `defineTool` and wraps every tool execution
+ * inside `captureBatchStore.runWithExecutionContext` so concurrent Bots (`@liepin` / `@zhilian` / `@zp`)
+ * never cross-contaminate session/batch IDs.
  */
 export function createRecruitingDshTools(
   host: RecruitingHostPlugin,
@@ -5328,7 +5447,28 @@ export function createRecruitingDshTools(
   const specs = buildRecruitingDshToolSpecs(host, dshTools.ToolArgsError)
   return specs.map((spec) => {
     assertExplicitAdditionalProperties(spec.output.schema, `${spec.name}.output.schema`)
-    return dshTools.defineTool(spec)
+    const originalExecute = spec.execute
+    return dshTools.defineTool({
+      ...spec,
+      execute: (args, exec) => {
+        const sessionId = extractSessionIdFromExec(exec)
+        const argPlat =
+          typeof args.platform === 'string' &&
+          (args.platform === 'liepin' ||
+            args.platform === 'boss' ||
+            args.platform === 'zhilian' ||
+            args.platform === '51job')
+            ? (args.platform as PlatformId)
+            : detectChannelMutexPlatform(spec.name, args)
+        if (sessionId && argPlat) {
+          host.captureBatchStore.bindPlatformSession(argPlat, sessionId)
+        }
+        return host.captureBatchStore.runWithExecutionContext(
+          { sessionId, platform: argPlat },
+          () => originalExecute(args, exec)
+        )
+      }
+    })
   })
 }
 
@@ -5576,59 +5716,6 @@ export async function apply(
     turnFallbackTimer.unref?.()
   }
 
-  const extractSessionIdFromExec = (exec: DshToolExecution): string | null => {
-    const raw = exec as unknown as Record<string, unknown>
-    if (typeof raw.sessionId === 'string' && raw.sessionId.trim()) return raw.sessionId.trim()
-    const sess = raw.session as Record<string, unknown> | undefined
-    if (typeof sess?.id === 'string' && sess.id.trim()) return sess.id.trim()
-    return null
-  }
-
-  const extractSessionEventPayload = (
-    listenerArgs: unknown[]
-  ): { eventType: string | null; sessionId: string | null; turnId: string | null } => {
-    const first = listenerArgs[0]
-    const second = listenerArgs[1]
-    const firstObj =
-      first && typeof first === 'object' && !Array.isArray(first)
-        ? (first as Record<string, unknown>)
-        : undefined
-    const secondObj =
-      second && typeof second === 'object' && !Array.isArray(second)
-        ? (second as Record<string, unknown>)
-        : undefined
-    const event = (secondObj ?? firstObj) as
-      | {
-          type?: unknown
-          sessionId?: unknown
-          turnId?: unknown
-          session?: { id?: unknown }
-          turn?: { id?: unknown }
-        }
-      | undefined
-    const sessionObj = secondObj ? firstObj : undefined
-    const sessionId =
-      typeof first === 'string' && first.trim()
-        ? first.trim()
-        : typeof sessionObj?.id === 'string' && sessionObj.id.trim()
-          ? sessionObj.id.trim()
-          : typeof sessionObj?.sessionId === 'string' && sessionObj.sessionId.trim()
-            ? sessionObj.sessionId.trim()
-            : typeof event?.sessionId === 'string' && event.sessionId.trim()
-              ? event.sessionId.trim()
-              : typeof event?.session?.id === 'string' && event.session.id.trim()
-                ? event.session.id.trim()
-                : null
-    const turnId =
-      typeof event?.turnId === 'string' && event.turnId.trim()
-        ? event.turnId.trim()
-        : typeof event?.turn?.id === 'string' && event.turn.id.trim()
-          ? event.turn.id.trim()
-          : null
-    const eventType = typeof event?.type === 'string' ? event.type : null
-    return { eventType, sessionId, turnId }
-  }
-
   // Clear fallback timer whenever no enabled platform remains in auto_turn
   ctx.effect(
     () =>
@@ -5771,8 +5858,10 @@ export async function apply(
           if (mutexPlatform) {
             clearTurnFallbackTimer()
             activeChannelCalls.set(exec.callId, mutexPlatform)
-            const sid = extractSessionIdFromExec(exec)
-            if (sid) activeTurnSessionId = sid
+            if (execSessionId) {
+              activeTurnSessionId = execSessionId
+              host.captureBatchStore.bindPlatformSession(mutexPlatform, execSessionId)
+            }
             if (activeSessionTurns.size > 0) {
               host.coordinator.acquireSessionTurnLock(mutexPlatform)
             }
@@ -5798,7 +5887,8 @@ export async function apply(
                   platform: shellInspection.platform,
                   stage: shellInspection.stage,
                   label: shellInspection.label,
-                  jobTitle: shellInspection.jobTitleHint
+                  jobTitle: shellInspection.jobTitleHint,
+                  sessionId: execSessionId
                 })
                 const ingestedKeys = new Set<string>()
                 let polling = false
@@ -5978,7 +6068,11 @@ export async function apply(
           return
         }
 
-        if (eventType === 'turn/end') {
+        if (
+          eventType === 'turn/end' ||
+          eventType === 'turn/abort' ||
+          eventType === 'turn/error'
+        ) {
           const hadTrackedTurns = activeSessionTurns.size > 0
           if (sessionId) {
             const deletedExact = activeSessionTurns.delete(sessionId)
@@ -6026,6 +6120,47 @@ export async function apply(
     }
   }
 
+  const handleAgentStatus = (...listenerArgs: unknown[]) => {
+    const first = listenerArgs[0]
+    const payload =
+      first && typeof first === 'object' && !Array.isArray(first)
+        ? (first as { status?: unknown; agent?: unknown })
+        : null
+    const rawStatus =
+      typeof payload?.status === 'string'
+        ? payload.status
+        : payload?.status && typeof payload.status === 'object'
+          ? String((payload.status as Record<string, unknown>).kind ?? '')
+          : ''
+    const statusKind = rawStatus.trim().toLowerCase()
+    if (
+      statusKind === 'idle' ||
+      statusKind === 'error' ||
+      statusKind === 'disposed' ||
+      statusKind === 'aborted' ||
+      statusKind === 'stopped'
+    ) {
+      const { sessionId } = extractSessionEventPayload(listenerArgs)
+      if (sessionId) {
+        activeSessionTurns.delete(sessionId)
+        host.captureBatchStore.endTurn(sessionId)
+        if (activeSessionTurns.size === 0) {
+          releaseAllSessionTurnLocks()
+        }
+      }
+    }
+  }
+
+  ctx.effect(
+    () => ctx.on('agent/error', handleDisposedSession),
+    'recruiting.agent.error'
+  )
+
+  ctx.effect(
+    () => ctx.on('agent/status', handleAgentStatus),
+    'recruiting.agent.status'
+  )
+
   ctx.effect(
     () => ctx.on('agent/disposed', handleDisposedSession),
     'recruiting.agent.disposed'
@@ -6068,6 +6203,7 @@ export async function apply(
     })
 
     const heartbeat = setInterval(() => {
+      host.captureBatchStore.pruneStaleLiveBatches()
       writeChunk(': ping\n\n')
     }, 25_000)
     heartbeat.unref?.()
