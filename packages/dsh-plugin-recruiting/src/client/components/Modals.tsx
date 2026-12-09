@@ -27,6 +27,7 @@ export interface PushPreviewModalProps {
   roundGroups?: PushRoundGroup[]
   zhiyuAuthenticated?: boolean | null
   onOpenZhiyuAuth?: () => void
+  onRefreshZhiyuAuth?: () => void
   onSearchReviewers: (query: string) => Promise<ZhiyuReviewer[]>
   onConfirmPush: (reviewerIds: string[], title: string) => Promise<void>
   onClose: () => void
@@ -42,6 +43,7 @@ export function PushPreviewModal({
   roundGroups,
   zhiyuAuthenticated = null,
   onOpenZhiyuAuth,
+  onRefreshZhiyuAuth,
   onSearchReviewers,
   onConfirmPush,
   onClose
@@ -296,16 +298,27 @@ export function PushPreviewModal({
                       请先前往左侧「知遇」页完成一次设备码授权（红点变绿后即可秒查面试官并一键推送）。
                     </div>
                   </div>
-                  {onOpenZhiyuAuth && (
-                    <button
-                      type="button"
-                      onClick={onOpenZhiyuAuth}
-                      className="inline-flex h-[26px] shrink-0 items-center gap-1 rounded-md bg-action-primary-bg px-2.5 text-[11.5px] font-medium text-action-primary-text hover:bg-action-primary-hover"
-                    >
-                      <KeyRound className="h-3 w-3" />
-                      <span>前往「知遇」页授权</span>
-                    </button>
-                  )}
+                  <div className="flex shrink-0 items-center gap-1.5">
+                    {onRefreshZhiyuAuth && (
+                      <button
+                        type="button"
+                        onClick={onRefreshZhiyuAuth}
+                        className="inline-flex h-[26px] items-center gap-1 rounded-md border border-border-default bg-bg-canvas px-2 text-[11.5px] text-text-primary hover:bg-bg-hover"
+                      >
+                        <span>刷新状态</span>
+                      </button>
+                    )}
+                    {onOpenZhiyuAuth && (
+                      <button
+                        type="button"
+                        onClick={onOpenZhiyuAuth}
+                        className="inline-flex h-[26px] items-center gap-1 rounded-md bg-action-primary-bg px-2.5 text-[11.5px] font-medium text-action-primary-text hover:bg-action-primary-hover"
+                      >
+                        <KeyRound className="h-3 w-3" />
+                        <span>前往「知遇」页授权</span>
+                      </button>
+                    )}
+                  </div>
                 </div>
               )}
 

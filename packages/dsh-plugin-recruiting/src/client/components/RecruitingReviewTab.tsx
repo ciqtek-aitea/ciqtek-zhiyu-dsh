@@ -752,6 +752,23 @@ export function RecruitingReviewTab({
     [demoRound, apiClient]
   )
 
+  const refreshZhiyuAuthReady = useCallback(() => {
+    if (demoRound) return
+    void apiClient
+      .getZhiyuAuth(false)
+      .then((st) => setZhiyuAuthReady(Boolean(st.authenticated)))
+      .catch(() => setZhiyuAuthReady(null))
+  }, [apiClient, demoRound])
+
+  // Auto-recheck Zhiyu auth every 2.5s while PushPreviewModal is open & unauthorized
+  // so background device-code approval unlocks reviewer search immediately!
+  useEffect(() => {
+    if (!pushModalOpen || demoRound || zhiyuAuthReady === true) return
+    refreshZhiyuAuthReady()
+    const timer = window.setInterval(refreshZhiyuAuthReady, 2500)
+    return () => window.clearInterval(timer)
+  }, [pushModalOpen, demoRound, zhiyuAuthReady, refreshZhiyuAuthReady])
+
   const handleConfirmPush = async (reviewerIds: string[], title: string) => {
     if (pushCandidates.length === 0) return
     const uids = pushCandidates.map((c) => c.uid)
@@ -1225,6 +1242,7 @@ export function RecruitingReviewTab({
           candidates={pushCandidates}
           roundGroups={pushRoundGroups}
           zhiyuAuthenticated={demoRound ? true : zhiyuAuthReady}
+          onRefreshZhiyuAuth={refreshZhiyuAuthReady}
           onOpenZhiyuAuth={
             onOpenZhiyuBatch
               ? () => {

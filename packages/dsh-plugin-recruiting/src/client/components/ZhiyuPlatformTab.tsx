@@ -1,12 +1,49 @@
 import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react'
-import { CheckCircle2, Home, KeyRound, LogOut, RefreshCw, ShieldCheck } from 'lucide-react'
+import { CheckCircle2, ExternalLink, Home, KeyRound, LogOut, RefreshCw, ShieldCheck, X } from 'lucide-react'
 import {
   ZHIYU_BROWSER_PARTITION,
   type ZhiyuAuthStatus,
   type ZhiyuDeviceAuthStartResult
 } from '../../shared/types.js'
 import type { DesktopBrowserBridge, RecruitingApiClient } from '../types.js'
-import { DeviceAuthModal } from './Modals.js'
+
+type DeviceAuthFlowStatus = 'idle' | 'pending' | 'approved' | 'expired' | 'denied' | 'error'
+
+interface SharedDeviceAuthState {
+  status: DeviceAuthFlowStatus
+  session: ZhiyuDeviceAuthStartResult | null
+  errorMessage: string | null
+  approvedUserName: string | null
+  authStatus: ZhiyuAuthStatus | null
+}
+
+// Module-level poller so switching tabs (e.g. clicking「同意授权」and immediately returning to 校准台)
+// NEVER cancels an in-flight Zhiyu device-code poll!
+let sharedDeviceAuth: SharedDeviceAuthState = {
+  status: 'idle',
+  session: null,
+  errorMessage: null,
+  approvedUserName: null,
+  authStatus: null
+}
+let sharedPollTimer: ReturnType<typeof setTimeout> | null = null
+let sharedPollEpoch = 0
+const sharedDeviceAuthListeners = new Set<(next: SharedDeviceAuthState) => void>()
+
+function emitSharedDeviceAuth(next: SharedDeviceAuthState): void {
+  sharedDeviceAuth = next
+  for (const listener of sharedDeviceAuthListeners) {
+    listener(next)
+  }
+}
+
+function stopSharedDevicePolling(): void {
+  sharedPollEpoch += 1
+  if (sharedPollTimer) {
+    clearTimeout(sharedPollTimer)
+    sharedPollTimer = null
+  }
+}
 
 interface WebviewElementLike extends HTMLElement {
   src: string
@@ -35,24 +72,36 @@ export function ZhiyuPlatformTab({
 }: ZhiyuPlatformTabProps) {
   const normalizedOrigin = origin.replace(/\/+$/, '')
   const [currentUrl, setCurrentUrl] = useState<string>(normalizedOrigin)
-  const [authStatus, setAuthStatus] = useState<ZhiyuAuthStatus | null>(null)
+  const [authStatus, setAuthStatus] = useState<ZhiyuAuthStatus | null>(
+    sharedDeviceAuth.authStatus
+  )
   const [loadingAuth, setLoadingAuth] = useState(false)
-  const [deviceModalOpen, setDeviceModalOpen] = useState(false)
-  const [deviceSession, setDeviceSession] = useState<ZhiyuDeviceAuthStartResult | null>(null)
-  const [deviceStatus, setDeviceStatus] = useState<
-    'idle' | 'pending' | 'approved' | 'expired' | 'denied' | 'error'
-  >('idle')
-  const [deviceError, setDeviceError] = useState<string | null>(null)
-  const [approvedUserName, setApprovedUserName] = useState<string | null>(null)
+  const [deviceState, setDeviceState] = useState<SharedDeviceAuthState>(sharedDeviceAuth)
 
   const webviewContainerRef = useRef<HTMLDivElement | null>(null)
   const webviewRef = useRef<WebviewElementLike | null>(null)
   const webviewReadyRef = useRef(false)
   const pendingUrlRef = useRef<string>(normalizedOrigin)
-  const pollTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
   const leaseRef = useRef<string | null>(null)
+  const onAuthStatusChangedRef = useRef(onAuthStatusChanged)
+  onAuthStatusChangedRef.current = onAuthStatusChanged
   const [webviewState, setWebviewState] = useState<'idle' | 'ready' | 'fallback' | 'error'>('idle')
   const [webviewError, setWebviewError] = useState<string | null>(null)
+
+  useEffect(() => {
+    const onChange = (next: SharedDeviceAuthState) => {
+      setDeviceState(next)
+      if (next.authStatus) {
+        setAuthStatus(next.authStatus)
+        onAuthStatusChangedRef.current?.(next.authStatus)
+      }
+    }
+    sharedDeviceAuthListeners.add(onChange)
+    setDeviceState(sharedDeviceAuth)
+    return () => {
+      sharedDeviceAuthListeners.delete(onChange)
+    }
+  }, [])
 
   const refreshAuthStatus = useCallback(async () => {
     setLoadingAuth(true)
@@ -161,75 +210,121 @@ export function ZhiyuPlatformTab({
     navigateWebview(batchUrl)
   }, [targetBatchId, normalizedOrigin, navigateWebview])
 
-  const stopPolling = useCallback(() => {
-    if (pollTimerRef.current) {
-      clearTimeout(pollTimerRef.current)
-      pollTimerRef.current = null
-    }
-  }, [])
-
-  useEffect(() => () => stopPolling(), [stopPolling])
-
   const startDeviceAuthFlow = useCallback(async () => {
-    stopPolling()
-    setDeviceModalOpen(true)
-    setDeviceStatus('pending')
-    setDeviceError(null)
-    setApprovedUserName(null)
+    stopSharedDevicePolling()
+    const myEpoch = sharedPollEpoch
+    emitSharedDeviceAuth({
+      status: 'pending',
+      session: null,
+      errorMessage: null,
+      approvedUserName: null,
+      authStatus: null
+    })
 
     try {
       const started = await apiClient.startZhiyuDeviceAuth()
-      setDeviceSession(started)
+      if (myEpoch !== sharedPollEpoch) return
+      emitSharedDeviceAuth({
+        status: 'pending',
+        session: started,
+        errorMessage: null,
+        approvedUserName: null,
+        authStatus: null
+      })
       navigateWebview(started.verificationUri)
 
-      let intervalMs = Math.max(2000, (started.interval || 3) * 1000)
+      // Zhiyu server enforces 3000ms poll_after; add 250ms jitter cushion to avoid unnecessary slow_down
+      let intervalMs = Math.max(3250, (started.interval || 3) * 1000 + 250)
 
       const pollOnce = async () => {
+        if (myEpoch !== sharedPollEpoch) return
         try {
           const res = await apiClient.pollZhiyuDeviceAuth(started.deviceCode)
+          if (myEpoch !== sharedPollEpoch) return
           if (res.status === 'approved') {
-            setDeviceStatus('approved')
-            if (res.authStatus) {
-              setAuthStatus(res.authStatus)
-              setApprovedUserName(res.authStatus.userName || res.authStatus.userId)
-              onAuthStatusChanged?.(res.authStatus)
+            stopSharedDevicePolling()
+            const resolvedAuth = res.authStatus ?? null
+            emitSharedDeviceAuth({
+              status: 'approved',
+              session: started,
+              errorMessage: null,
+              approvedUserName: resolvedAuth?.userName || resolvedAuth?.userId || null,
+              authStatus: resolvedAuth
+            })
+            if (resolvedAuth) {
+              onAuthStatusChangedRef.current?.(resolvedAuth)
             }
-            stopPolling()
             return
           }
           if (res.status === 'expired' || res.status === 'consumed') {
-            setDeviceStatus('expired')
-            stopPolling()
+            stopSharedDevicePolling()
+            emitSharedDeviceAuth({
+              status: 'expired',
+              session: started,
+              errorMessage: null,
+              approvedUserName: null,
+              authStatus: null
+            })
             return
           }
           if (res.status === 'denied') {
-            setDeviceStatus('denied')
-            stopPolling()
+            stopSharedDevicePolling()
+            emitSharedDeviceAuth({
+              status: 'denied',
+              session: started,
+              errorMessage: null,
+              approvedUserName: null,
+              authStatus: null
+            })
             return
           }
           if (res.status === 'slow_down') {
             intervalMs = Math.min(intervalMs + 2000, 10_000)
           }
-          pollTimerRef.current = setTimeout(() => {
+          sharedPollTimer = setTimeout(() => {
             void pollOnce()
           }, intervalMs)
         } catch (err) {
-          setDeviceStatus('error')
-          setDeviceError((err as Error).message || '轮询设备码授权状态失败')
-          stopPolling()
+          if (myEpoch !== sharedPollEpoch) return
+          stopSharedDevicePolling()
+          emitSharedDeviceAuth({
+            status: 'error',
+            session: started,
+            errorMessage: (err as Error).message || '轮询设备码授权状态失败',
+            approvedUserName: null,
+            authStatus: null
+          })
         }
       }
 
-      pollTimerRef.current = setTimeout(() => {
+      sharedPollTimer = setTimeout(() => {
         void pollOnce()
       }, intervalMs)
     } catch (err) {
-      setDeviceStatus('error')
-      setDeviceError((err as Error).message || '发起知遇设备码授权失败')
+      if (myEpoch !== sharedPollEpoch) return
+      emitSharedDeviceAuth({
+        status: 'error',
+        session: null,
+        errorMessage: (err as Error).message || '发起知遇设备码授权失败',
+        approvedUserName: null,
+        authStatus: null
+      })
     }
-  }, [apiClient, navigateWebview, onAuthStatusChanged, stopPolling])
+  }, [apiClient, navigateWebview])
+
+  const cancelDeviceAuthFlow = useCallback(() => {
+    stopSharedDevicePolling()
+    emitSharedDeviceAuth({
+      status: 'idle',
+      session: null,
+      errorMessage: null,
+      approvedUserName: null,
+      authStatus: null
+    })
+  }, [])
 
   const handleLogout = async () => {
+    cancelDeviceAuthFlow()
     await apiClient.logoutZhiyu().catch(() => undefined)
     await refreshAuthStatus()
   }
@@ -313,6 +408,107 @@ export function ZhiyuPlatformTab({
         </div>
       </div>
 
+      {/* Non-Blocking Inline Device Authorization Bar (NEVER covers the webview「同意授权」button!) */}
+      {deviceState.status !== 'idle' && (
+        <div
+          data-testid="zhiyu-inline-device-auth-bar"
+          className={`flex shrink-0 flex-wrap items-center justify-between gap-2 border-b px-3 py-2 text-[12px] ${
+            deviceState.status === 'approved'
+              ? 'border-status-success-border bg-status-success-bg text-status-success'
+              : deviceState.status === 'pending'
+                ? 'border-accent-ai-border bg-accent-ai-soft text-text-primary'
+                : 'border-status-danger-border bg-status-danger-bg text-status-danger'
+          }`}
+        >
+          {deviceState.status === 'pending' && (
+            <>
+              <div className="flex flex-wrap items-center gap-2">
+                <KeyRound className="h-3.5 w-3.5 shrink-0 text-accent-ai" />
+                <span className="font-medium">
+                  设备码授权中 — 请在下方知遇页面直接点击「同意授权」（切页也会自动保持轮询）
+                </span>
+                {deviceState.session?.userCode && (
+                  <code className="font-mono rounded border border-accent-ai-border bg-bg-canvas px-2 py-0.5 text-[12.5px] font-bold tracking-[0.12em] text-accent-ai select-text">
+                    {deviceState.session.userCode}
+                  </code>
+                )}
+              </div>
+              <div className="flex items-center gap-1.5">
+                {deviceState.session?.verificationUri && (
+                  <button
+                    type="button"
+                    onClick={() => navigateWebview(deviceState.session!.verificationUri)}
+                    className="inline-flex h-[24px] items-center gap-1 rounded border border-border-default bg-bg-canvas px-2 text-[11px] text-text-primary hover:bg-bg-hover"
+                  >
+                    <ExternalLink className="h-3 w-3" />
+                    <span>重新打开授权页</span>
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={cancelDeviceAuthFlow}
+                  className="inline-flex h-[24px] items-center gap-1 rounded border border-border-default bg-bg-canvas px-2 text-[11px] text-text-secondary hover:bg-bg-hover"
+                >
+                  <X className="h-3 w-3" />
+                  <span>取消</span>
+                </button>
+              </div>
+            </>
+          )}
+
+          {deviceState.status === 'approved' && (
+            <>
+              <div className="flex items-center gap-2 font-medium">
+                <CheckCircle2 className="h-4 w-4 shrink-0" />
+                <span>
+                  知遇授权成功（{deviceState.approvedUserName || authStatus?.userName || '已绑定 OneID'}
+                  ），个人凭据已保存至本机 0600 私有存储，现在可回「校准台」检索面试官并推送！
+                </span>
+              </div>
+              <button
+                type="button"
+                onClick={cancelDeviceAuthFlow}
+                className="inline-flex h-[24px] items-center gap-1 rounded border border-status-success-border bg-bg-canvas px-2 text-[11px] text-status-success hover:bg-bg-hover"
+              >
+                <X className="h-3 w-3" />
+                <span>收起</span>
+              </button>
+            </>
+          )}
+
+          {(deviceState.status === 'expired' ||
+            deviceState.status === 'denied' ||
+            deviceState.status === 'error') && (
+            <>
+              <div className="font-medium">
+                {deviceState.status === 'expired'
+                  ? '设备确认码已过期，请重新发起授权。'
+                  : deviceState.status === 'denied'
+                    ? '已拒绝本次设备码授权。'
+                    : deviceState.errorMessage || '设备码授权失败，请重试。'}
+              </div>
+              <div className="flex items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => void startDeviceAuthFlow()}
+                  className="inline-flex h-[24px] items-center gap-1 rounded bg-action-primary-bg px-2.5 text-[11px] font-medium text-action-primary-text hover:bg-action-primary-hover"
+                >
+                  <span>重新授权</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={cancelDeviceAuthFlow}
+                  className="inline-flex h-[24px] items-center gap-1 rounded border border-border-default bg-bg-canvas px-2 text-[11px] text-text-secondary hover:bg-bg-hover"
+                >
+                  <X className="h-3 w-3" />
+                  <span>关闭</span>
+                </button>
+              </div>
+            </>
+          )}
+        </div>
+      )}
+
       {/* Persistent Webview Container (`persist:dsh-recruit-zhiyu`) */}
       <div className="relative min-h-0 flex-1 overflow-hidden bg-bg-canvas">
         <div
@@ -344,19 +540,6 @@ export function ZhiyuPlatformTab({
           </div>
         )}
       </div>
-
-      <DeviceAuthModal
-        open={deviceModalOpen}
-        session={deviceSession}
-        status={deviceStatus}
-        errorMessage={deviceError}
-        approvedUserName={approvedUserName}
-        onRetry={() => void startDeviceAuthFlow()}
-        onClose={() => {
-          stopPolling()
-          setDeviceModalOpen(false)
-        }}
-      />
     </div>
   )
 }
