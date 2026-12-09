@@ -5,6 +5,7 @@ import path from 'node:path'
 import { createElement } from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { afterEach, describe, expect, it } from 'vitest'
+import { PushPreviewModal } from '../src/client/components/Modals.js'
 import { ReviewWorkbench, type ReviewWorkbenchProps } from '../src/client/components/ReviewWorkbench.js'
 import { CaptureBatchStore } from '../src/host/services/capture-batch-store.js'
 import { ConfigStore } from '../src/host/services/config-store.js'
@@ -463,5 +464,49 @@ describe('IM attachment .bin magic-byte sniffing, self-healing, and inline previ
     expect(blockedRes.status).toBe(422)
     expect(uploadedMaterials).toHaveLength(1)
     expect(uploadedBatches).toHaveLength(1)
+  })
+
+  it('shows clear Zhiyu auth-required guidance and direct-push label in PushPreviewModal when unauthorized', () => {
+    const html = renderToStaticMarkup(
+      createElement(PushPreviewModal, {
+        open: true,
+        isDemoMode: false,
+        platform: 'zhilian',
+        roundId: 'direct-push-zhilian-202c5af6',
+        jobTitle: '电磁设计工程师',
+        zhiyuAuthenticated: false,
+        onOpenZhiyuAuth: () => undefined,
+        candidates: [
+          {
+            uid: '1218398537',
+            name: '徐振一',
+            platform: 'zhilian',
+            decision: 'recommend',
+            score: 0,
+            summary: '已归档本人附件原件（待 AI 评分）',
+            evidence: [],
+            gaps: [],
+            draftReason: '',
+            attachment: {
+              kind: 'original_attachment',
+              verified: true,
+              localPath: '/tmp/xu.pdf',
+              sha256: 'b67d58b1a2c7ebec',
+              filename: '1782459877951983890-5eca58ac.pdf'
+            },
+            pushState: { status: 'not_pushed', requestId: null, batchId: null }
+          }
+        ],
+        onSearchReviewers: async () => [],
+        onConfirmPush: async () => undefined,
+        onClose: () => undefined
+      })
+    )
+    expect(html).toContain('zhiyu-auth-required-banner')
+    expect(html).toContain('尚未完成知遇 OneID 设备码授权')
+    expect(html).toContain('前往「知遇」页授权')
+    expect(html).toContain('原件直推')
+    expect(html).toContain('HR 已审阅本人附件原件并确认直推知遇')
+    expect(html).not.toContain('未找到匹配面试官')
   })
 })

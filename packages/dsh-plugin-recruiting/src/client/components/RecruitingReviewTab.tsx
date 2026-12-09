@@ -208,6 +208,7 @@ export function RecruitingReviewTab({
 
   const [pushModalOpen, setPushModalOpen] = useState(false)
   const [pushOverrideUids, setPushOverrideUids] = useState<string[] | null>(null)
+  const [zhiyuAuthReady, setZhiyuAuthReady] = useState<boolean | null>(null)
   const [reconcileCandidate, setReconcileCandidate] = useState<ReviewCandidate | null>(null)
   const [attachmentCandidate, setAttachmentCandidate] = useState<ReviewCandidate | null>(null)
   const [attachmentPreview, setAttachmentPreview] = useState<OpenAttachmentPreview | null>(null)
@@ -1169,6 +1170,12 @@ export function RecruitingReviewTab({
             captureFocusTrigger()
             setPushOverrideUids(override ?? null)
             setPushModalOpen(true)
+            if (!demoRound) {
+              void apiClient
+                .getZhiyuAuth(false)
+                .then((st) => setZhiyuAuthReady(Boolean(st.authenticated)))
+                .catch(() => setZhiyuAuthReady(null))
+            }
           }}
           onOpenUnknownReconcile={(cand) => {
             captureFocusTrigger()
@@ -1217,6 +1224,16 @@ export function RecruitingReviewTab({
           jobTitle={primaryPushGroup.jobTitle}
           candidates={pushCandidates}
           roundGroups={pushRoundGroups}
+          zhiyuAuthenticated={demoRound ? true : zhiyuAuthReady}
+          onOpenZhiyuAuth={
+            onOpenZhiyuBatch
+              ? () => {
+                  setPushModalOpen(false)
+                  setPushOverrideUids(null)
+                  onOpenZhiyuBatch('')
+                }
+              : undefined
+          }
           onSearchReviewers={handleSearchReviewers}
           onConfirmPush={handleConfirmPush}
           onClose={() => {

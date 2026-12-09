@@ -25,6 +25,8 @@ export interface PushPreviewModalProps {
   jobTitle: string
   candidates: ReviewCandidate[]
   roundGroups?: PushRoundGroup[]
+  zhiyuAuthenticated?: boolean | null
+  onOpenZhiyuAuth?: () => void
   onSearchReviewers: (query: string) => Promise<ZhiyuReviewer[]>
   onConfirmPush: (reviewerIds: string[], title: string) => Promise<void>
   onClose: () => void
@@ -38,6 +40,8 @@ export function PushPreviewModal({
   jobTitle,
   candidates,
   roundGroups,
+  zhiyuAuthenticated = null,
+  onOpenZhiyuAuth,
   onSearchReviewers,
   onConfirmPush,
   onClose
@@ -49,6 +53,7 @@ export function PushPreviewModal({
   const [reviewerQuery, setReviewerQuery] = useState('')
   const [reviewers, setReviewers] = useState<ZhiyuReviewer[]>([])
   const [searching, setSearching] = useState(false)
+  const [searchError, setSearchError] = useState<{ code?: string; message: string } | null>(null)
   const [selectedReviewerIds, setSelectedReviewerIds] = useState<Set<string>>(new Set())
   const [batchTitle, setBatchTitle] = useState(defaultTitle)
   const [submitting, setSubmitting] = useState(false)
@@ -58,6 +63,7 @@ export function PushPreviewModal({
     if (!open) return
     setBatchTitle(defaultTitle)
     setErrorMsg(null)
+    setSearchError(null)
     setSubmitting(false)
     if (isDemoMode) {
       setReviewerQuery('张伟')
@@ -70,17 +76,29 @@ export function PushPreviewModal({
     const q = reviewerQuery.trim()
     if (!q) {
       setReviewers([])
+      setSearchError(null)
       return
     }
     let cancelled = false
     setSearching(true)
+    setSearchError(null)
     const timer = setTimeout(() => {
       void onSearchReviewers(q)
         .then((list) => {
-          if (!cancelled) setReviewers(list)
+          if (!cancelled) {
+            setReviewers(list)
+            setSearchError(null)
+          }
         })
-        .catch(() => {
-          if (!cancelled) setReviewers([])
+        .catch((err) => {
+          if (!cancelled) {
+            const e = err as Error & { code?: string; status?: number }
+            setReviewers([])
+            setSearchError({
+              code: e?.code || (e?.status === 401 ? 'ZHIYU_AUTH_REQUIRED' : undefined),
+              message: e?.message || '检索知遇面试官失败，请稍后重试'
+            })
+          }
         })
         .finally(() => {
           if (!cancelled) setSearching(false)
@@ -215,11 +233,17 @@ export function PushPreviewModal({
                     <tr key={c.uid} className="border-b border-border-subtle last:border-b-0">
                       <td className="px-2.5 py-2 whitespace-nowrap">
                         <strong>{c.name}</strong> ·{' '}
-                        <span className="font-mono tabular-nums">{c.score}分</span>
+                        {c.score <= 0 && c.evidence.length === 0 ? (
+                          <span className="rounded bg-bg-inset px-1.5 py-0.5 text-[10.5px] text-text-secondary">
+                            原件直推
+                          </span>
+                        ) : (
+                          <span className="font-mono tabular-nums">{c.score}分</span>
+                        )}
                       </td>
                       <td className="px-2.5 py-2">
                         <span className="rounded border border-border-subtle bg-bg-inset px-1 py-0.5 text-[10px]">
-                          {platformShortLabel(platform)}
+                          {platformShortLabel(c.platform ?? platform)}
                         </span>
                       </td>
                       <td className="px-2.5 py-2">
@@ -228,7 +252,9 @@ export function PushPreviewModal({
                         </span>
                       </td>
                       <td className="max-w-[240px] truncate px-2.5 py-2 text-text-secondary">
-                        {c.draftReason}
+                        {c.draftReason?.trim() ||
+                          c.calibrationNote?.trim() ||
+                          'HR 已审阅本人附件原件并确认直推知遇'}
                       </td>
                     </tr>
                   ))}
@@ -256,10 +282,46 @@ export function PushPreviewModal({
               />
             </div>
 
+            {!isDemoMode &&
+              (zhiyuAuthenticated === false || searchError?.code === 'ZHIYU_AUTH_REQUIRED') && (
+                <div
+                  data-testid="zhiyu-auth-required-banner"
+                  className="mb-2 flex flex-wrap items-center justify-between gap-2 rounded-md border border-status-warning-border bg-status-warning-bg px-3 py-2 text-[11.5px] text-status-warning"
+                >
+                  <div className="min-w-0">
+                    <div className="font-semibold">
+                      尚未完成知遇 OneID 设备码授权，暂无法检索面试官或推送
+                    </div>
+                    <div className="mt-0.5 opacity-90">
+                      请先前往左侧「知遇」页完成一次设备码授权（红点变绿后即可秒查面试官并一键推送）。
+                    </div>
+                  </div>
+                  {onOpenZhiyuAuth && (
+                    <button
+                      type="button"
+                      onClick={onOpenZhiyuAuth}
+                      className="inline-flex h-[26px] shrink-0 items-center gap-1 rounded-md bg-action-primary-bg px-2.5 text-[11.5px] font-medium text-action-primary-text hover:bg-action-primary-hover"
+                    >
+                      <KeyRound className="h-3 w-3" />
+                      <span>前往「知遇」页授权</span>
+                    </button>
+                  )}
+                </div>
+              )}
+
             <div className="max-h-[168px] overflow-y-auto rounded-md border border-border-default bg-bg-canvas">
               {searching ? (
                 <div className="p-3 text-center text-[11.5px] text-text-muted">
                   正在检索知遇 OneID 通讯录…
+                </div>
+              ) : searchError && searchError.code !== 'ZHIYU_AUTH_REQUIRED' ? (
+                <div className="p-3 text-center text-[11.5px] text-status-danger">
+                  检索失败：{searchError.message}
+                </div>
+              ) : !isDemoMode &&
+                (zhiyuAuthenticated === false || searchError?.code === 'ZHIYU_AUTH_REQUIRED') ? (
+                <div className="p-3 text-center text-[11.5px] text-status-warning">
+                  完成上方知遇 OneID 授权后，即可按姓名或工号检索真实面试官
                 </div>
               ) : reviewers.length === 0 ? (
                 <div className="p-3 text-center text-[11.5px] text-text-muted">
