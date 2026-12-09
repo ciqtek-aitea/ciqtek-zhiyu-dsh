@@ -2,6 +2,7 @@ import 'dart:async';
 
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:material_ui/material_ui.dart';
+import 'package:url_launcher/url_launcher.dart';
 import 'package:webview_flutter/webview_flutter.dart';
 
 import '../auth/oneid_auth.dart';
@@ -16,7 +17,21 @@ const Set<String> kZhiyuAuthAllowedHosts = {
   'login.dingtalk.com',
   'oapi.dingtalk.com',
   'open.dingtalk.com',
+  'auth.dingtalk.com',
+  'passport.dingtalk.com',
+  'account.dingtalk.com',
 };
+
+/// Trusted external app URI schemes allowed ONLY for DingTalk OneID app-to-app SSO handoff.
+const Set<String> kZhiyuExternalAuthSchemes = {
+  'dingtalk',
+  'dingtalkclient',
+};
+
+/// Returns true when [uri] is a DingTalk SSO app-handoff deep link (`dingtalk://` or `dingtalkclient://`).
+bool isAllowedDingTalkAuthLaunchUri(Uri uri) {
+  return kZhiyuExternalAuthSchemes.contains(uri.scheme.trim().toLowerCase());
+}
 
 /// Strict HTTPS domain whitelist for the embedded Zhiyu mobile workbench WebView.
 ///
@@ -192,6 +207,13 @@ class _RealZhiyuWebHostState extends State<_RealZhiyuWebHost> {
           },
           onNavigationRequest: (req) {
             final uri = Uri.tryParse(req.url);
+            if (uri != null && isAllowedDingTalkAuthLaunchUri(uri)) {
+              // Hand off DingTalk OAuth app-login deep link externally without blocking UX.
+              unawaited(
+                launchUrl(uri, mode: LaunchMode.externalApplication).catchError((_) => false),
+              );
+              return NavigationDecision.prevent;
+            }
             if (uri == null || !isAllowedZhiyuNavigationUrl(uri, widget.configuredBase)) {
               if (uri != null) widget.onBlockedNavigation(uri);
               return NavigationDecision.prevent;

@@ -304,7 +304,7 @@ export function createTunnelAgent({
     return null;
   }
 
-  function verifyDeviceViaUpstreamHello(token, presentedHash) {
+  function verifyDeviceViaUpstreamHello(token, presentedHash, overrideTarget = null) {
     return new Promise((resolve) => {
       let settled = false;
       const done = (result) => {
@@ -312,15 +312,24 @@ export function createTunnelAgent({
         settled = true;
         resolve(result);
       };
-      const probeReq = reqFn(
+      const targetProtocol = overrideTarget ? 'http:' : upstreamUrl.protocol;
+      const targetHostname = overrideTarget ? overrideTarget.hostname : upstreamUrl.hostname;
+      const targetPort = overrideTarget
+        ? overrideTarget.port
+        : upstreamUrl.port || (upstreamUrl.protocol === 'https:' ? 443 : 80);
+      const targetHostHeader = overrideTarget
+        ? `${overrideTarget.hostname}:${overrideTarget.port}`
+        : upstreamHostHeader;
+      const targetReqFn = overrideTarget ? httpRequest : reqFn;
+      const probeReq = targetReqFn(
         {
-          protocol: upstreamUrl.protocol,
-          hostname: upstreamUrl.hostname,
-          port: upstreamUrl.port || (upstreamUrl.protocol === 'https:' ? 443 : 80),
+          protocol: targetProtocol,
+          hostname: targetHostname,
+          port: targetPort,
           method: 'GET',
           path: '/__dsh_bots/mobile/hello',
           headers: {
-            host: upstreamHostHeader,
+            host: targetHostHeader,
             authorization: `Bearer ${token}`,
             accept: 'application/json',
           },
@@ -377,6 +386,17 @@ export function createTunnelAgent({
       const meta = liveMobileMetaResolver();
       if (meta?.token && safeEqualText(token, String(meta.token))) {
         return { ok: true, deviceId: 'dev-local' };
+      }
+      if (meta?.port) {
+        const localHello = await verifyDeviceViaUpstreamHello(token, presentedHash, {
+          hostname: '127.0.0.1',
+          port: Number(meta.port),
+        });
+        if (localHello.ok) return localHello;
+      }
+      if (upstreamUrl.hostname !== '127.0.0.1') {
+        const tailscaleHello = await verifyDeviceViaUpstreamHello(token, presentedHash);
+        if (tailscaleHello.ok) return tailscaleHello;
       }
       return { ok: false };
     }

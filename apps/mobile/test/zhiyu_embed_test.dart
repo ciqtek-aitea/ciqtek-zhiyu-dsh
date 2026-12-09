@@ -92,6 +92,14 @@ void main() {
       expect(isAllowedZhiyuNavigationUrl(Uri.parse('https://oneid.ciqtek.com.evil.com/'), base), isFalse);
       expect(isAllowedZhiyuNavigationUrl(Uri.parse('https://sub.zhiyu.example.com/'), base), isFalse);
     });
+
+    test('isAllowedDingTalkAuthLaunchUri permits only DingTalk SSO app-handoff schemes', () {
+      expect(isAllowedDingTalkAuthLaunchUri(Uri.parse('dingtalkclient://dingtalkclient/action/open_oauth')), isTrue);
+      expect(isAllowedDingTalkAuthLaunchUri(Uri.parse('dingtalk://dingtalkclient/page/link')), isTrue);
+      expect(isAllowedDingTalkAuthLaunchUri(Uri.parse('weixin://dl/chat')), isFalse);
+      expect(isAllowedDingTalkAuthLaunchUri(Uri.parse('javascript:alert(1)')), isFalse);
+      expect(isAllowedDingTalkAuthLaunchUri(Uri.parse('https://login.dingtalk.com/')), isFalse);
+    });
   });
 
   testWidgets('E-MC-06: desktop offline still allows 1-tap switch to 24x7 Zhiyu and blocks unauthorized links', (tester) async {
