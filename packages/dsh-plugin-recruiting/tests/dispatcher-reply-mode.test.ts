@@ -111,11 +111,45 @@ describe('User-controllable「总控统一回复」mode (100% inside @ciqtek/dsh
       )
     ).toEqual({ allowed: true })
 
-    // Disabled -> allows default direct specialist reply without report_to
+    // Disabled -> allows default direct specialist reply without report_to or with report_to: "thread"
     expect(
       evaluateDispatcherReplyModeGuard(
         'bot_send_message',
         { to: '@liepin', text: '清理未读消息' },
+        false
+      )
+    ).toEqual({ allowed: true })
+    expect(
+      evaluateDispatcherReplyModeGuard(
+        'bot_send_message',
+        { to: '@liepin', text: '清理未读消息', report_to: 'thread' },
+        false
+      )
+    ).toEqual({ allowed: true })
+
+    // Disabled -> symmetrically denies report_to: "me" so specialist direct reply actually takes effect
+    const deniedMeWhenOff = evaluateDispatcherReplyModeGuard(
+      'bot_send_message',
+      { to: '@liepin', text: '清理未读消息', report_to: 'me' },
+      false
+    )
+    expect(deniedMeWhenOff.allowed).toBe(false)
+    if (!deniedMeWhenOff.allowed) {
+      expect(deniedMeWhenOff.code).toBe('DISPATCHER_DIRECT_REPLY_FORBIDS_REPORT_TO_ME')
+    }
+
+    // Disabled -> still allows specialist status reports / ticket follow-ups / DMs to @zp
+    expect(
+      evaluateDispatcherReplyModeGuard(
+        'bot_send_message',
+        { status: 'done', text: '已完成', report_to: 'me' },
+        false
+      )
+    ).toEqual({ allowed: true })
+    expect(
+      evaluateDispatcherReplyModeGuard(
+        'bot_send_message',
+        { to: '@zp', text: '内部同步', report_to: 'me' },
         false
       )
     ).toEqual({ allowed: true })
@@ -243,6 +277,8 @@ describe('User-controllable「总控统一回复」mode (100% inside @ciqtek/dsh
 
     const a2 = await runPreExecute({ to: '@liepin', text: '查未读' })
     expect(a2.kind).toBe('allow')
+    const d2 = await runPreExecute({ to: '@liepin', text: '查未读', report_to: 'me' })
+    expect(d2.kind).toBe('deny')
 
     // 3. User toggles back ON via PATCH -> instant enforcement again
     const patchOn = await callApi('PATCH', '/api/recruiting/preferences', {

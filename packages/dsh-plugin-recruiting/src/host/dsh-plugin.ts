@@ -261,8 +261,8 @@ const RECRUITING_SYSTEM_PROMPT_BASE = [
 
 export function buildRecruitingSystemPrompt(dispatcherSummaryOnly: boolean): string {
   const modeLine = dispatcherSummaryOnly
-    ? '9. 总控统一回复模式（当前已开启）：每次调用 `bot_send_message` 派单给任何专员（哪怕只派 1 位）一律显式传入 `report_to: "me"`，禁止专员直接气泡回复用户；多路并行未齐前静默输出 `NO_REPLY`，收齐专员内部汇报后统一由招聘总控 `@zp` 用极简 HR 业务人话总结回复给用户。'
-    : '9. 总控统一回复模式（当前已关闭）：单专员派单可按默认直接由专员回复用户（无需强制传 `report_to: "me"`）；仅在需要跨平台合并多份结果时传 `report_to: "me"`。'
+    ? '9. 总控统一回复模式（当前实时状态：已开启 —— 最高优先级，覆盖人设与技能里的默认表述）：每次调用 `bot_send_message` 派新任务给任何专员（哪怕只派 1 位）一律必须显式传入 `report_to: "me"`，禁止专员直接气泡回复用户；多路并行未齐前静默输出 `NO_REPLY`，收齐专员内部汇报后统一由招聘总控 `@zp` 用极简 HR 业务人话总结回复给用户。'
+    : '9. 总控统一回复模式（当前实时状态：已关闭 —— 最高优先级，覆盖人设与技能里的默认表述）：用户已主动关闭「总控统一回复」，本次调用 `bot_send_message` 派新任务给任何专员时**禁止传 `report_to: "me"`**，必须省略 `report_to`（或显式传 `report_to: "thread"`），让对应专员完成后直接把结果回复在对话里，总控发完简短派单说明后结束本轮即可。'
   return [...RECRUITING_SYSTEM_PROMPT_BASE, modeLine].join('\n')
 }
 
@@ -273,7 +273,7 @@ export function evaluateDispatcherReplyModeGuard(
   args: Record<string, unknown> | undefined,
   dispatcherSummaryOnly: boolean
 ): { allowed: true } | { allowed: false; code: string; reason: string } {
-  if (!dispatcherSummaryOnly || toolName !== 'bot_send_message' || !args) {
+  if (toolName !== 'bot_send_message' || !args) {
     return { allowed: true }
   }
   const toRaw = typeof args.to === 'string' ? args.to.trim() : ''
@@ -290,15 +290,26 @@ export function evaluateDispatcherReplyModeGuard(
     return { allowed: true }
   }
   const reportTo = typeof args.report_to === 'string' ? args.report_to.trim().toLowerCase() : ''
+  if (dispatcherSummaryOnly) {
+    if (reportTo === 'me') {
+      return { allowed: true }
+    }
+    return {
+      allowed: false,
+      code: 'DISPATCHER_SUMMARY_ONLY_REQUIRES_REPORT_TO_ME',
+      reason:
+        '当前用户已开启「总控统一回复」模式（禁止专员直接气泡回复用户）。请立即用相同内容重新调用 bot_send_message，并显式传入 report_to: "me"，待专员内部回报后由招聘总控 @zp 统一用极简 HR 业务人话总结回复。'
+    }
+  }
   if (reportTo === 'me') {
-    return { allowed: true }
+    return {
+      allowed: false,
+      code: 'DISPATCHER_DIRECT_REPLY_FORBIDS_REPORT_TO_ME',
+      reason:
+        '当前用户已关闭「总控统一回复」模式（要求专员完成后直接回复用户）。请立即用相同内容重新调用 bot_send_message，不要传 report_to: "me"（省略 report_to 或显式传 report_to: "thread"），让对应专员直接把结果回复在对话里。'
+    }
   }
-  return {
-    allowed: false,
-    code: 'DISPATCHER_SUMMARY_ONLY_REQUIRES_REPORT_TO_ME',
-    reason:
-      '当前用户已开启「总控统一回复」模式（禁止专员直接气泡回复用户）。请立即用相同内容重新调用 bot_send_message，并显式传入 report_to: "me"，待专员内部回报后由招聘总控 @zp 统一用极简 HR 业务人话总结回复。'
-  }
+  return { allowed: true }
 }
 
 /** Strict DSH ValueSchemaSpec for CLI tool outputs (explicit `additionalProperties: false`). */
@@ -5471,6 +5482,25 @@ export async function apply(
   ctx.effect(
     () =>
       ctx.tools.guard((exec) => {
+        const argObj =
+          exec.arguments && typeof exec.arguments === 'object'
+            ? (exec.arguments as Record<string, unknown>)
+            : undefined
+        const replyModeDecision = evaluateDispatcherReplyModeGuard(
+          exec.name,
+          argObj,
+          host.configStore.getDispatcherSummaryOnlySync()
+        )
+        if (!replyModeDecision.allowed) {
+          return {
+            reason: replyModeDecision.reason,
+            info: {
+              name: 'RecruitingPolicyError',
+              code: replyModeDecision.code,
+              reason: replyModeDecision.reason
+            }
+          }
+        }
         const blocked = evaluateSyncHardGuard(exec.name, exec.arguments)
         if (!blocked) return undefined
         return {
