@@ -900,3 +900,162 @@ export interface JobPromptCalibrateResponse {
   provider: string
   model: string
 }
+
+// ============================================================================
+// Sales Commission Specialist (Stage 2: Dedicated File Workspace + Dual Lights + Skill Hot-Update)
+// ============================================================================
+
+export type CommissionConnectionTone = 'green' | 'amber' | 'red'
+
+export type CommissionPlatformConnectionState =
+  | 'connected'
+  | 'expiring_soon'
+  | 'expired'
+  | 'revoked'
+  | 'forbidden_non_hr'
+  | 'disconnected'
+  | 'runtime_missing'
+  | 'error'
+
+export type CommissionHorizonConnectionState =
+  | 'connected'
+  | 'expiring_soon'
+  | 'expired'
+  | 'disconnected'
+  | 'runtime_missing'
+  | 'error'
+
+export interface CommissionPythonRuntimeView {
+  available: boolean
+  mode: 'uv' | 'python' | 'missing'
+  command: string | null
+  pythonVersion: string | null
+  hasKeyring: boolean
+  detail: string
+}
+
+export interface CommissionAuthFlowView {
+  flowId: string
+  state: 'pending' | 'approved' | 'expired' | 'forbidden_non_hr' | 'canceled' | 'error'
+  code: string
+  approveUrl: string
+  expiresAt: string
+  owner?: string | null
+  tokenExpiresAt?: string | null
+  message?: string | null
+}
+
+export interface CommissionHorizonLoginFlowView {
+  flowId: string
+  state: 'pending' | 'approved' | 'canceled' | 'error'
+  startedAt: string
+  message?: string | null
+}
+
+export interface CommissionPlatformStatusView {
+  origin: string
+  state: CommissionPlatformConnectionState
+  tone: CommissionConnectionTone
+  connected: boolean
+  ownerName: string | null
+  userId: string | null
+  role: string | null
+  deviceId: string | null
+  departments: string[]
+  expiresAt: string | null
+  daysRemaining: number | null
+  authorizedAt: string | null
+  remoteVerified: boolean
+  remoteError: string | null
+  message: string
+  activeAuthFlow: CommissionAuthFlowView | null
+}
+
+export interface CommissionHorizonStatusView {
+  origin: string
+  clientId: string
+  state: CommissionHorizonConnectionState
+  tone: CommissionConnectionTone
+  connected: boolean
+  scriptInstalled: boolean
+  absoluteExpiresAt: string | null
+  accessExpiresAt: number | null
+  daysRemaining: number | null
+  persistent: boolean
+  message: string
+  activeLoginFlow: CommissionHorizonLoginFlowView | null
+}
+
+export interface CommissionSkillBundleStatusView {
+  skillName: string
+  installDir: string
+  installed: boolean
+  localVersion: string | null
+  localSha256: string | null
+  localFileCount: number | null
+  installedAt: string | null
+  remoteAvailable: boolean | null
+  remoteVersion: string | null
+  remoteSha256: string | null
+  remoteSizeBytes: number | null
+  remoteFileCount: number | null
+  updateAvailable: boolean
+  updating: boolean
+  checkError: string | null
+}
+
+export interface CommissionWorkspaceIsolationView {
+  workspaceDir: string
+  recruitingWorkspaceDir: string
+  workspaceExists: boolean
+  agentsMdExists: boolean
+  cordisWorkdirConfigured: boolean
+  activeSessionWorkspaceDir: string | null
+  sessionStillInRecruitingWorkspace: boolean
+  restartRequired: boolean
+  botFound: boolean
+  botId: string | null
+  botHandle: string | null
+  botName: string | null
+  botTeam: string | null
+  recruitingToolsDenied: boolean
+  deniedRecruitingToolCount: number
+  totalRecruitingToolCount: number
+  skillLinked: boolean
+}
+
+export interface CommissionStatusResponse {
+  checkedAt: string
+  runtime: CommissionPythonRuntimeView
+  workspace: CommissionWorkspaceIsolationView
+  platform: CommissionPlatformStatusView
+  horizon: CommissionHorizonStatusView
+  skill: CommissionSkillBundleStatusView
+}
+
+export interface CommissionSkillUpdateResult {
+  ok: boolean
+  skillName: string
+  version: string | null
+  sha256: string
+  sizeBytes: number
+  fileCount: number
+  installDir: string
+  installedAt: string
+  previousVersion: string | null
+  previousSha256: string | null
+  botSkillLinked: boolean
+}
+
+export interface CommissionBotEnsureResult {
+  ok: boolean
+  action: 'created' | 'upgraded'
+  botId: string
+  handle: string
+  name: string
+  workspaceDir: string
+  cordisWorkdirUpdated: boolean
+  restartRequired: boolean
+  deniedToolCount: number
+  skillLinked: boolean
+}

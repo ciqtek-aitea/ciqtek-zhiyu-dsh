@@ -1,7 +1,13 @@
 import { createElement, useEffect, useState } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
-import type { CaptureBatchView, ChannelSessionStatus, PlatformId } from '../../shared/types.js'
+import type {
+  CaptureBatchView,
+  ChannelSessionStatus,
+  CommissionStatusResponse,
+  PlatformId
+} from '../../shared/types.js'
 import { ChannelBrowserTab } from '../components/ChannelBrowserTab.js'
+import { CommissionConnectionsPanel } from '../components/CommissionConnectionsPanel.js'
 import { RecruitingReviewTab } from '../components/RecruitingReviewTab.js'
 import { ZhiyuPlatformTab } from '../components/ZhiyuPlatformTab.js'
 import type { DesktopBrowserBridge, RecruitingApiClient } from '../types.js'
@@ -16,6 +22,9 @@ export const BOTS_MORE_TOGGLE_ATTR = 'data-dsh-bots-recruiting-more-toggle'
 export const BOTS_SUMMARY_TOGGLE_ATTR = 'data-dsh-bots-recruiting-summary-toggle'
 export const BOTS_SUMMARY_SETTING_ATTR = 'data-dsh-bots-recruiting-summary-setting'
 export const BOTS_CLI_UPDATE_ATTR = 'data-dsh-bots-recruiting-cli-update'
+export const BOTS_COMMISSION_HEADER_ATTR = 'data-dsh-bots-commission-header-status'
+export const BOTS_COMMISSION_CONNECTIONS_ATTR = 'data-dsh-bots-commission-connections'
+export const BOTS_COMMISSION_TEMPLATE_ATTR = 'data-dsh-bots-commission-template-chip'
 export const BOTS_RAIL_HEAD_SELECTOR = '[data-dsh-bots-rail-head]'
 export const BOTS_WINDOW_DRAG_STRIP_ATTR = 'data-dsh-bots-window-drag-strip'
 const BOTS_DRAG_OWNED_ATTR = 'data-dsh-recruiting-drag-owned'
@@ -156,6 +165,23 @@ export function findPrimaryBotRow(rail: ParentNode | null | undefined): HTMLButt
     Boolean(b.querySelector('[title*="调度"], [title*="Dispatcher"], [title*="总控"]'))
   )
   return dispatcher ?? buttons[0] ?? null
+}
+
+/**
+ * Detects whether an active `[data-dsh-bots-detail]` container belongs to the Sales Commission
+ * Specialist (`@commission` / `@xs` or display name containing `销售提成`).
+ */
+export function isCommissionBotDetail(detail: HTMLElement | null | undefined): boolean {
+  if (!detail || typeof detail.querySelector !== 'function') return false
+  const header = detail.querySelector('header') ?? detail
+  const monoSpans = Array.from(header.querySelectorAll<HTMLElement>('.dshb-mono'))
+  for (const span of monoSpans) {
+    const raw = (span.textContent ?? '').trim().toLowerCase()
+    if (raw === '@commission' || raw === '@xs') return true
+  }
+  const headerText = (header.textContent ?? '').trim()
+  if (headerText.includes('销售提成')) return true
+  return false
 }
 
 /**
@@ -621,6 +647,17 @@ export function installBotsPanelCalibrationBridge(
   let cliUpdateButton: HTMLButtonElement | null = null
   let cliUpdating = false
   let cliStatusHint = '更新四平台 CLI'
+  let commissionHeaderButton: HTMLButtonElement | null = null
+  let commissionPlatformDot: HTMLSpanElement | null = null
+  let commissionHorizonDot: HTMLSpanElement | null = null
+  let commissionHeaderBadge: HTMLSpanElement | null = null
+  let commissionConnectionsHost: HTMLDivElement | null = null
+  let commissionConnectionsRoot: Root | null = null
+  let commissionTemplateButton: HTMLButtonElement | null = null
+  let commissionTemplateCreating = false
+  let commissionStatusCache: CommissionStatusResponse | null = null
+  let commissionStatusFetching = false
+  let commissionStatusLoadedAt = 0
   let moreExpanded = readStoredMoreOpen()
   let overlayDiv: HTMLDivElement | null = null
   let reactRoot: Root | null = null
@@ -885,6 +922,264 @@ export function installBotsPanelCalibrationBridge(
     if (!summaryPrefLoaded) refreshSummaryPref()
   }
 
+  const renderCommissionHeaderPill = () => {
+    if (!commissionHeaderButton || !commissionPlatformDot || !commissionHorizonDot) return
+    const pTone = commissionStatusCache?.platform.tone ?? 'red'
+    const hTone = commissionStatusCache?.horizon.tone ?? 'red'
+    const colorOf = (t: 'green' | 'amber' | 'red') =>
+      t === 'green' ? '#10b981' : t === 'amber' ? '#f59e0b' : '#ef4444'
+    commissionPlatformDot.style.background = colorOf(pTone)
+    commissionHorizonDot.style.background = colorOf(hTone)
+    if (commissionHeaderBadge) {
+      const hasUpdate = Boolean(commissionStatusCache?.skill.updateAvailable)
+      commissionHeaderBadge.style.display = hasUpdate ? 'inline-flex' : 'none'
+      if (hasUpdate && commissionHeaderBadge.textContent !== '技能可更新') {
+        commissionHeaderBadge.textContent = '技能可更新'
+      }
+    }
+    const pText = commissionStatusCache?.platform.message ?? '点击查看销售提成中台连接状态'
+    const hText = commissionStatusCache?.horizon.message ?? '点击查看 Horizon 连接状态'
+    const nextTitle = `提成中台：${pText} ｜ Horizon：${hText}（点击直达「连接」管理页）`
+    if (commissionHeaderButton.title !== nextTitle) {
+      commissionHeaderButton.title = nextTitle
+    }
+  }
+
+  const refreshCommissionStatus = (force = false) => {
+    if (!options.apiClient.getCommissionStatus || commissionStatusFetching) return
+    const nowMs = Date.now()
+    if (!force && commissionStatusLoadedAt > 0 && nowMs - commissionStatusLoadedAt < 15_000) {
+      return
+    }
+    commissionStatusFetching = true
+    void options.apiClient
+      .getCommissionStatus(true)
+      .then((st) => {
+        if (disposed) return
+        commissionStatusCache = st
+        commissionStatusLoadedAt = Date.now()
+        renderCommissionHeaderPill()
+      })
+      .catch(() => undefined)
+      .finally(() => {
+        commissionStatusFetching = false
+      })
+  }
+
+  const unmountCommissionConnectionsPanel = () => {
+    if (commissionConnectionsRoot) {
+      try {
+        commissionConnectionsRoot.unmount()
+      } catch {
+        // Ignore teardown errors
+      }
+      commissionConnectionsRoot = null
+    }
+    commissionConnectionsHost?.remove()
+    commissionConnectionsHost = null
+  }
+
+  /**
+   * Mounts compact dual status dots (`提成中台` + `Horizon`) in the Commission Bot's header
+   * tablist bar (zero clutter on recruiting bots) and mounts `CommissionConnectionsPanel`
+   * inside its native「连接」tab (`[data-dsh-bots-connections]`).
+   */
+  const syncCommissionBotUi = (contentPane: HTMLElement | null) => {
+    const detail = contentPane?.querySelector<HTMLElement>('[data-dsh-bots-detail]') ?? null
+    const isCommission = isCommissionBotDetail(detail)
+    if (!detail || !isCommission) {
+      commissionHeaderButton?.remove()
+      commissionHeaderButton = null
+      commissionPlatformDot = null
+      commissionHorizonDot = null
+      commissionHeaderBadge = null
+      unmountCommissionConnectionsPanel()
+      return
+    }
+
+    // 1. Header dual status-dot pill
+    const tablist = detail.querySelector<HTMLElement>('header nav[role="tablist"]')
+    if (tablist) {
+      if (!commissionHeaderButton || commissionHeaderButton.parentElement !== tablist) {
+        commissionHeaderButton?.remove()
+        const btn = document.createElement('button')
+        btn.type = 'button'
+        btn.setAttribute(BOTS_COMMISSION_HEADER_ATTR, 'true')
+        btn.style.marginLeft = 'auto'
+        btn.style.alignSelf = 'center'
+        btn.style.marginBottom = '6px'
+        btn.style.display = 'inline-flex'
+        btn.style.alignItems = 'center'
+        btn.style.gap = '10px'
+        btn.style.padding = '3px 10px'
+        btn.style.borderRadius = '999px'
+        btn.style.fontSize = '11.5px'
+        btn.style.fontWeight = '600'
+        btn.style.lineHeight = '1.3'
+        btn.style.cursor = 'pointer'
+        btn.style.whiteSpace = 'nowrap'
+        btn.style.flex = 'none'
+        btn.style.background = 'rgba(16, 185, 129, 0.1)'
+        btn.style.border = '1px solid rgba(16, 185, 129, 0.32)'
+        btn.style.color = 'var(--dshb-text, #eceff4)'
+        btn.style.setProperty('-webkit-app-region', 'no-drag')
+
+        const makeItem = (label: string, attr: string) => {
+          const wrap = document.createElement('span')
+          wrap.style.display = 'inline-flex'
+          wrap.style.alignItems = 'center'
+          wrap.style.gap = '5px'
+          wrap.style.pointerEvents = 'none'
+          const dot = document.createElement('span')
+          dot.setAttribute(attr, 'true')
+          dot.style.width = '7px'
+          dot.style.height = '7px'
+          dot.style.borderRadius = '999px'
+          dot.style.background = '#ef4444'
+          dot.style.display = 'inline-block'
+          const txt = document.createElement('span')
+          txt.textContent = label
+          wrap.append(dot, txt)
+          return { wrap, dot }
+        }
+
+        const pItem = makeItem('提成中台', 'data-commission-dot-platform')
+        const hItem = makeItem('Horizon', 'data-commission-dot-horizon')
+        const badge = document.createElement('span')
+        badge.setAttribute('data-commission-skill-update-badge', 'true')
+        badge.style.display = 'none'
+        badge.style.padding = '1px 6px'
+        badge.style.borderRadius = '999px'
+        badge.style.background = 'rgba(245, 158, 11, 0.2)'
+        badge.style.color = '#f59e0b'
+        badge.style.fontSize = '10.5px'
+        badge.style.fontWeight = '700'
+        badge.style.pointerEvents = 'none'
+
+        btn.append(pItem.wrap, hItem.wrap, badge)
+        btn.addEventListener('click', (ev) => {
+          ev.stopPropagation()
+          const connTab = detail.querySelector<HTMLButtonElement>(
+            'button[data-dsh-bots-tab="connections"]'
+          )
+          connTab?.click()
+        })
+        tablist.append(btn)
+        commissionHeaderButton = btn
+        commissionPlatformDot = pItem.dot
+        commissionHorizonDot = hItem.dot
+        commissionHeaderBadge = badge
+        renderCommissionHeaderPill()
+        refreshCommissionStatus(false)
+      }
+    }
+
+    // 2. Native「连接」tab panel injection
+    const connContainer = detail.querySelector<HTMLElement>('[data-dsh-bots-connections]')
+    if (!connContainer) {
+      unmountCommissionConnectionsPanel()
+      return
+    }
+    const innerCol = (connContainer.firstElementChild as HTMLElement | null) ?? connContainer
+    if (commissionConnectionsHost && commissionConnectionsHost.parentElement === innerCol) {
+      return
+    }
+    unmountCommissionConnectionsPanel()
+    const hostDiv = document.createElement('div')
+    hostDiv.setAttribute(BOTS_COMMISSION_CONNECTIONS_ATTR, 'true')
+    innerCol.prepend(hostDiv)
+    commissionConnectionsHost = hostDiv
+    commissionConnectionsRoot = createRoot(hostDiv)
+    commissionConnectionsRoot.render(
+      createElement(CommissionConnectionsPanel, {
+        apiClient: options.apiClient,
+        initialStatus: commissionStatusCache,
+        onStatusChange: (st) => {
+          commissionStatusCache = st
+          commissionStatusLoadedAt = Date.now()
+          renderCommissionHeaderPill()
+        }
+      })
+    )
+  }
+
+  /**
+   * Injects a built-in「销售提成专员（内置模板）」chip into `@kadaliao/dsh-bots`'s `+ 新建 Bot`
+   * modal next to the native persona chips (0 modification to `@kadaliao/dsh-bots`).
+   */
+  const syncNewBotCommissionTemplateChip = () => {
+    if (!options.apiClient.ensureCommissionBot) return
+    const customChip = rootNode.querySelector<HTMLElement>('[data-dsh-bots-persona="custom"]')
+    const chipGroup = customChip?.parentElement ?? null
+    if (!chipGroup) {
+      commissionTemplateButton?.remove()
+      commissionTemplateButton = null
+      return
+    }
+    if (commissionTemplateButton && commissionTemplateButton.parentElement === chipGroup) {
+      return
+    }
+    commissionTemplateButton?.remove()
+    const btn = document.createElement('button')
+    btn.type = 'button'
+    btn.setAttribute(BOTS_COMMISSION_TEMPLATE_ATTR, 'true')
+    btn.textContent = '销售提成专员（内置模板 · 独立工作区）'
+    btn.title =
+      '一键创建/升级「销售提成专员 @commission」：配置独立文件工作区 sales-commission、屏蔽 33 个招聘工具并关联中台一体化技能'
+    btn.style.display = 'inline-flex'
+    btn.style.alignItems = 'center'
+    btn.style.gap = '6px'
+    btn.style.padding = '5px 11px'
+    btn.style.borderRadius = '999px'
+    btn.style.fontSize = '12px'
+    btn.style.fontWeight = '600'
+    btn.style.cursor = 'pointer'
+    btn.style.background = 'rgba(16, 185, 129, 0.14)'
+    btn.style.border = '1px solid rgba(16, 185, 129, 0.45)'
+    btn.style.color = '#10b981'
+    btn.addEventListener('click', (ev) => {
+      ev.stopPropagation()
+      if (commissionTemplateCreating || !options.apiClient.ensureCommissionBot) return
+      commissionTemplateCreating = true
+      btn.disabled = true
+      btn.textContent = '正在创建/配置独立工作区…'
+      void options.apiClient
+        .ensureCommissionBot({ applyVisualDefaults: true })
+        .then((res) => {
+          if (disposed) return
+          btn.textContent =
+            res.action === 'created'
+              ? `已创建 @${res.handle}（独立目录已配置）`
+              : `已升级 @${res.handle}（独立目录与隔离已补齐）`
+          // Close modal cleanly if a close button is present, then select the bot row when visible
+          const modal = btn.closest('[role="dialog"]') ?? btn.closest('.dshb-modal')
+          const closeBtn = modal?.querySelector<HTMLButtonElement>(
+            'button[aria-label*="关闭"], button[aria-label*="Close"]'
+          )
+          window.setTimeout(() => {
+            closeBtn?.click()
+            window.setTimeout(() => {
+              const targetRow = mountedRail?.querySelector<HTMLButtonElement>(
+                `button[data-dsh-bots-row="${res.botId}"]`
+              )
+              targetRow?.click()
+            }, 250)
+          }, 450)
+        })
+        .catch((err) => {
+          if (disposed) return
+          const msg = err instanceof Error ? err.message : String(err)
+          btn.textContent = `创建失败：${msg.slice(0, 40)}`
+        })
+        .finally(() => {
+          commissionTemplateCreating = false
+          btn.disabled = false
+        })
+    })
+    chipGroup.append(btn)
+    commissionTemplateButton = btn
+  }
+
   /**
    * Mirrors the「总控统一回复」toggle inside `@kadaliao/dsh-bots`'s native `⚙️` Settings Modal
    * right underneath「Bot 之间的消息」in the「聊天」section.
@@ -1130,6 +1425,14 @@ export function installBotsPanelCalibrationBridge(
     summarySettingButton = null
     cliUpdateButton?.remove()
     cliUpdateButton = null
+    commissionHeaderButton?.remove()
+    commissionHeaderButton = null
+    commissionPlatformDot = null
+    commissionHorizonDot = null
+    commissionHeaderBadge = null
+    unmountCommissionConnectionsPanel()
+    commissionTemplateButton?.remove()
+    commissionTemplateButton = null
     calibrationBadgeSpan = null
     overlayDiv?.remove()
     overlayDiv = null
@@ -1152,6 +1455,8 @@ export function installBotsPanelCalibrationBridge(
       updateMoreToggleUi()
       syncDispatcherHeaderSummaryToggle(contentPane)
       syncSettingsModalSummaryRow()
+      syncCommissionBotUi(contentPane)
+      syncNewBotCommissionTemplateChip()
       applyBotsPanelWindowDrag(panel, rail)
       return
     }
@@ -1406,6 +1711,8 @@ export function installBotsPanelCalibrationBridge(
     renderBadgeAndDots()
     syncDispatcherHeaderSummaryToggle(contentPane)
     syncSettingsModalSummaryRow()
+    syncCommissionBotUi(contentPane)
+    syncNewBotCommissionTemplateChip()
     refreshSummaryPref()
     void refreshLiveStatuses()
   }
@@ -1453,7 +1760,7 @@ export function installBotsPanelCalibrationBridge(
     if (!el) return false
     return Boolean(
       el.closest(
-        `[${BOTS_SUMMARY_TOGGLE_ATTR}], [${BOTS_SUMMARY_SETTING_ATTR}], [${BOTS_MORE_TOGGLE_ATTR}], [${BOTS_CLI_UPDATE_ATTR}], [${BOTS_CALIBRATION_PANE_ATTR}]`
+        `[${BOTS_SUMMARY_TOGGLE_ATTR}], [${BOTS_SUMMARY_SETTING_ATTR}], [${BOTS_MORE_TOGGLE_ATTR}], [${BOTS_CLI_UPDATE_ATTR}], [${BOTS_CALIBRATION_PANE_ATTR}], [${BOTS_COMMISSION_HEADER_ATTR}], [${BOTS_COMMISSION_CONNECTIONS_ATTR}], [${BOTS_COMMISSION_TEMPLATE_ATTR}]`
       )
     )
   }

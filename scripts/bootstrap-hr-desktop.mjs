@@ -96,7 +96,7 @@ async function copyPackageClean(srcDir, dstDir) {
   await fs.cp(srcDir, dstDir, { recursive: true, verbatimSymlinks: true, force: true })
 }
 
-async function seedProfileManifest(profileDir, recruitingWorkdir) {
+async function seedProfileManifest(profileDir, recruitingWorkdir, commissionWorkdir) {
   await fs.mkdir(profileDir, { recursive: true })
   const pkgPath = path.join(profileDir, 'package.json')
   let pkg = {
@@ -138,7 +138,7 @@ async function seedProfileManifest(profileDir, recruitingWorkdir) {
   pkg.dsh.profile.bundles = bundles
   await fs.writeFile(pkgPath, `${JSON.stringify(pkg, null, 2)}\n`, 'utf8')
 
-  // Ensure cordis.patch.yml sets bots workdir if `@kadaliao/dsh-bots` entry is absent
+  // Ensure cordis.patch.yml sets bots workdir + isolated sales-commission per-bot workdirs
   const patchPath = path.join(profileDir, 'cordis.patch.yml')
   let patchRaw = fsSync.existsSync(patchPath) ? await fs.readFile(patchPath, 'utf8') : ''
   if (!patchRaw.includes('@kadaliao/dsh-bots')) {
@@ -148,13 +148,23 @@ async function seedProfileManifest(profileDir, recruitingWorkdir) {
       '  config:',
       '    enabled: true',
       `    workdir: ${recruitingWorkdir}`,
-      '    workdirs: {}',
+      '    workdirs:',
+      `      commission: ${commissionWorkdir}`,
+      `      xs: ${commissionWorkdir}`,
       ''
     ].join('\n')
     const trimmed = patchRaw.trim()
     const nextPatch =
       !trimmed || trimmed === '[]' ? botsEntry : `${patchRaw.trimEnd()}\n${botsEntry}`
     await fs.writeFile(patchPath, nextPatch, { encoding: 'utf8', mode: 0o600 })
+  } else if (commissionWorkdir && !patchRaw.includes(`commission: ${commissionWorkdir}`)) {
+    const replaced = patchRaw.replace(
+      /^(\s+)workdirs:\s*\{\s*\}\s*$/m,
+      `$1workdirs:\n$1  commission: ${commissionWorkdir}\n$1  xs: ${commissionWorkdir}`
+    )
+    if (replaced !== patchRaw) {
+      await fs.writeFile(patchPath, replaced, { encoding: 'utf8', mode: 0o600 })
+    }
   }
 }
 
@@ -306,6 +316,35 @@ async function seedAgentsMd(recruitingWorkdir, presetsDir, bundledCliDir) {
   return true
 }
 
+async function seedCommissionWorkspace(commissionWorkdir, presetsDir) {
+  await fs.mkdir(commissionWorkdir, { recursive: true })
+  for (const sub of ['exports', 'drafts', 'reports', 'ledgers']) {
+    await fs.mkdir(path.join(commissionWorkdir, sub), { recursive: true })
+  }
+  const dstPath = path.join(commissionWorkdir, 'AGENTS.md')
+  if (fsSync.existsSync(dstPath)) return false
+  const templatePath = path.join(presetsDir, 'sales-commission', 'AGENTS.md')
+  if (!fsSync.existsSync(templatePath)) return false
+  await fs.copyFile(templatePath, dstPath)
+  return true
+}
+
+async function installBundledCommissionUvIfPresent(bundleDir, homeDir) {
+  const srcUv = path.join(bundleDir, 'commission-runtime', 'uv')
+  if (!fsSync.existsSync(srcUv)) return false
+  const dstDir = path.join(homeDir, '.local', 'share', 'zhiyu-commission', 'bin')
+  await fs.mkdir(dstDir, { recursive: true })
+  const dstUv = path.join(dstDir, 'uv')
+  await fs.copyFile(srcUv, dstUv)
+  await fs.chmod(dstUv, 0o755).catch(() => undefined)
+  const localBinUv = path.join(homeDir, '.local', 'bin', 'uv')
+  if (!fsSync.existsSync(localBinUv)) {
+    await fs.mkdir(path.dirname(localBinUv), { recursive: true })
+    await fs.symlink(dstUv, localBinUv).catch(() => undefined)
+  }
+  return true
+}
+
 async function installUpdateCliWrapper(homeDir, nodeBin, updateCliEntry) {
   const localBinDir = path.join(homeDir, '.local', 'bin')
   await fs.mkdir(localBinDir, { recursive: true })
@@ -392,11 +431,14 @@ async function main() {
   }
 
   const recruitingWorkdir = path.join(opts.homeDir, 'Documents', 'deepseek-harness', 'zhiyu-recruiting')
-  await seedProfileManifest(profileDir, recruitingWorkdir)
+  const commissionWorkdir = path.join(opts.homeDir, 'Documents', 'deepseek-harness', 'sales-commission')
+  await seedProfileManifest(profileDir, recruitingWorkdir, commissionWorkdir)
 
   const presetsDir = path.join(installedPluginDir, 'vendor', 'presets')
   await seedBotsStoreIfAbsent(opts.dshHome, presetsDir)
   await seedAgentsMd(recruitingWorkdir, presetsDir, installedCliDir)
+  await seedCommissionWorkspace(commissionWorkdir, presetsDir)
+  await installBundledCommissionUvIfPresent(opts.bundleDir, opts.homeDir)
   await seedWorkbenchConfig(opts.homeDir, installedCliDir)
   await installUpdateCliWrapper(
     opts.homeDir,

@@ -16,6 +16,7 @@ check_pattern() {
   local hits
   hits="$(grep -rnE \
     --exclude-dir=.git \
+    --exclude='.git' \
     --exclude-dir=node_modules \
     --exclude-dir=build \
     --exclude-dir=.dart_tool \
@@ -69,6 +70,16 @@ if [ -n "$(git ls-files .secrets 2>/dev/null || true)" ]; then
   FAIL=1
 else
   echo "[PASS] .secrets/ untracked"
+fi
+
+# P0 Redline: NEVER commit or bundle sales commission policy originals into the desktop repo
+commission_originals="$(find . -path './.git' -prune -o -path '*/node_modules' -prune -o -path './dist-release' -prune -o \( -iname '*sales-commission-ai-rules*.zip' -o -iname '*提成政策*.pdf' -o -iname '*提成政策*.docx' -o -iname '*激励办法*.pdf' -o -iname '*激励办法*.docx' -o -path '*/sales-commission-ai-rules/originals/*' \) -print || true)"
+if [ -n "$commission_originals" ]; then
+  echo "[FAIL] Forbidden sales commission policy originals detected in repository:"
+  echo "$commission_originals"
+  FAIL=1
+else
+  echo "[PASS] Zero sales commission policy originals in repository"
 fi
 
 if [ "$FAIL" -ne 0 ]; then

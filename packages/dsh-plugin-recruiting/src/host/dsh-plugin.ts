@@ -28,6 +28,10 @@ import {
   hasValidRecruitingCliDirSync,
   resolveActiveRecruitingSkillsPathSync
 } from './services/cli-runtime-manager.js'
+import {
+  buildCommissionIsolationSystemPrompt,
+  evaluateCrossDomainBotMessageGuard
+} from './services/commission-isolation.js'
 import { classifyPlatformSignal, type CliExecutionResult } from './services/node-cli-runner.js'
 import {
   ingestResumeJsonFiles,
@@ -5619,6 +5623,8 @@ export async function apply(
   }
 
   // 2. Register monotonic hard guard (`ctx.tools.guard`) — cannot be overridden by downstream plugins
+  const domainResolver = host.commissionRuntimeManager.getDomainResolver()
+
   ctx.effect(
     () =>
       ctx.tools.guard((exec) => {
@@ -5626,18 +5632,42 @@ export async function apply(
           exec.arguments && typeof exec.arguments === 'object'
             ? (exec.arguments as Record<string, unknown>)
             : undefined
-        const replyModeDecision = evaluateDispatcherReplyModeGuard(
+        const execSessionId = extractSessionIdFromExec(exec)
+        const callerDomain = domainResolver.resolveSessionDomain(execSessionId)
+
+        // Hard cross-domain boundary: never let recruiting team (@zp/specialists) dispatch to
+        // Sales Commission Bot, nor let Sales Commission Bot send messages to recruiting bots.
+        const crossDomainDecision = evaluateCrossDomainBotMessageGuard(
           exec.name,
           argObj,
-          host.configStore.getDispatcherSummaryOnlySync()
+          callerDomain,
+          (to) => domainResolver.resolveTargetDomain(to)
         )
-        if (!replyModeDecision.allowed) {
+        if (!crossDomainDecision.allowed) {
           return {
-            reason: replyModeDecision.reason,
+            reason: crossDomainDecision.reason,
             info: {
-              name: 'RecruitingPolicyError',
-              code: replyModeDecision.code,
-              reason: replyModeDecision.reason
+              name: 'CommissionIsolationError',
+              code: crossDomainDecision.code,
+              reason: crossDomainDecision.reason
+            }
+          }
+        }
+
+        if (callerDomain !== 'commission') {
+          const replyModeDecision = evaluateDispatcherReplyModeGuard(
+            exec.name,
+            argObj,
+            host.configStore.getDispatcherSummaryOnlySync()
+          )
+          if (!replyModeDecision.allowed) {
+            return {
+              reason: replyModeDecision.reason,
+              info: {
+                name: 'RecruitingPolicyError',
+                code: replyModeDecision.code,
+                reason: replyModeDecision.reason
+              }
             }
           }
         }
@@ -5749,20 +5779,44 @@ export async function apply(
               ? (exec.arguments as Record<string, unknown>)
               : undefined
 
-          // User-configurable「总控统一回复」guard: when enabled, enforce `report_to: "me"` on new specialist delegations
-          const replyModeDecision = evaluateDispatcherReplyModeGuard(
+          const execSessionIdForGuard = extractSessionIdFromExec(exec)
+          const callerDomain = domainResolver.resolveSessionDomain(execSessionIdForGuard)
+
+          // Hard cross-domain boundary between Recruiting Team and Sales Commission Specialist
+          const crossDomainDecision = evaluateCrossDomainBotMessageGuard(
             exec.name,
             argObj,
-            host.configStore.getDispatcherSummaryOnlySync()
+            callerDomain,
+            (to) => domainResolver.resolveTargetDomain(to)
           )
-          if (!replyModeDecision.allowed) {
+          if (!crossDomainDecision.allowed) {
             return {
               kind: 'deny',
-              reason: replyModeDecision.reason,
+              reason: crossDomainDecision.reason,
               info: {
-                name: 'RecruitingPolicyError',
-                code: replyModeDecision.code,
-                reason: replyModeDecision.reason
+                name: 'CommissionIsolationError',
+                code: crossDomainDecision.code,
+                reason: crossDomainDecision.reason
+              }
+            }
+          }
+
+          // User-configurable「总控统一回复」guard: applies ONLY to recruiting domain (skip commission sessions)
+          if (callerDomain !== 'commission') {
+            const replyModeDecision = evaluateDispatcherReplyModeGuard(
+              exec.name,
+              argObj,
+              host.configStore.getDispatcherSummaryOnlySync()
+            )
+            if (!replyModeDecision.allowed) {
+              return {
+                kind: 'deny',
+                reason: replyModeDecision.reason,
+                info: {
+                  name: 'RecruitingPolicyError',
+                  code: replyModeDecision.code,
+                  reason: replyModeDecision.reason
+                }
               }
             }
           }
@@ -6052,6 +6106,11 @@ export async function apply(
     () =>
       ctx.on('session/event', (...listenerArgs: unknown[]) => {
         const { eventType, sessionId, turnId } = extractSessionEventPayload(listenerArgs)
+        // Sales Commission sessions live in an isolated domain: NEVER lock HR's recruiting browsers
+        // or pollute recruiting capture batches when the HR talks to the Commission Bot.
+        if (sessionId && domainResolver.isCommissionSession(sessionId)) {
+          return
+        }
         if (eventType === 'turn/start') {
           const turnKey = sessionId ?? '__default__'
           activeSessionTurns.add(turnKey)
@@ -6284,11 +6343,26 @@ export async function apply(
     )
   })
 
-  // 5. Optional `systemPrompt` injection: concise read-only, Strategy 2 & dynamic dispatcher-summary-only policy
+  // 5. Optional `systemPrompt` injection: scoped per-agent when `ctx.agents` is present so
+  //    Sales Commission Bot NEVER receives recruiting instructions (gets a concise isolation prompt
+  //    instead), falling back cleanly to root `ctx.systemPrompt` in lightweight non-agent hosts.
+  let rootPromptActive = false
+  let disposeRootPrompt: (() => void) | null = null
+  let agentScopedPromptActive = false
+
+  const clearRootPrompt = () => {
+    if (disposeRootPrompt) {
+      disposeRootPrompt()
+      disposeRootPrompt = null
+    }
+    rootPromptActive = false
+  }
+
   ctx.inject(['systemPrompt'], (promptCtx) => {
     const systemPrompt = promptCtx.systemPrompt
     if (!systemPrompt) return
     promptCtx.effect(() => {
+      if (agentScopedPromptActive) return
       let currentMode = host.configStore.getDispatcherSummaryOnlySync()
       let disposeSection = systemPrompt.section({
         name: 'recruiting:policy',
@@ -6307,11 +6381,138 @@ export async function apply(
           interpolate: false
         })
       })
-      return () => {
+      rootPromptActive = true
+      disposeRootPrompt = () => {
         unsubConfig()
         disposeSection()
       }
+      return () => {
+        clearRootPrompt()
+      }
     }, 'recruiting: system prompt section')
+  })
+
+  ctx.inject(['agents'], (agentsCtx) => {
+    const agentsSvc = agentsCtx.agents as
+      | (DshAgentsServiceLike & {
+          list?: () => Iterable<{
+            id?: string
+            session?: { id?: string; header?: { id?: string } }
+            ctx?: {
+              systemPrompt?: DshSystemPromptServiceLike
+              get?: (key: string) => unknown
+            }
+          }>
+        })
+      | undefined
+    if (!agentsSvc || typeof agentsSvc.list !== 'function') return
+
+    type ScopedAgentLike = {
+      id?: string
+      session?: { id?: string; header?: { id?: string } }
+      ctx?: {
+        systemPrompt?: DshSystemPromptServiceLike
+        get?: (key: string) => unknown
+      }
+    }
+
+    const perAgentDisposers = new Map<string, () => void>()
+
+    const getAgentPromptService = (agent: ScopedAgentLike): DshSystemPromptServiceLike | null => {
+      const actx = agent?.ctx
+      if (!actx) return null
+      try {
+        const svc =
+          (typeof actx.get === 'function' ? actx.get('systemPrompt') : undefined) ??
+          actx.systemPrompt
+        if (svc && typeof (svc as DshSystemPromptServiceLike).section === 'function') {
+          return svc as DshSystemPromptServiceLike
+        }
+      } catch {
+        // Cordis service not ready on this child scope
+      }
+      return null
+    }
+
+    const attachScopedPrompt = (agent: ScopedAgentLike) => {
+      const sessionId =
+        agent?.session?.id ?? agent?.session?.header?.id ?? agent?.id ?? null
+      if (!sessionId) return
+      const promptSvc = getAgentPromptService(agent)
+      if (!promptSvc) return
+
+      // As soon as per-agent prompt attachment succeeds, switch off the root fallback section
+      if (!agentScopedPromptActive) {
+        agentScopedPromptActive = true
+        if (rootPromptActive) clearRootPrompt()
+      }
+
+      perAgentDisposers.get(sessionId)?.()
+      perAgentDisposers.delete(sessionId)
+
+      if (domainResolver.isCommissionSession(sessionId)) {
+        const disposeSection = promptSvc.section({
+          name: 'commission:isolation',
+          order: 100,
+          text: buildCommissionIsolationSystemPrompt(
+            host.commissionRuntimeManager.getWorkspaceDir()
+          ),
+          interpolate: false
+        })
+        perAgentDisposers.set(sessionId, disposeSection)
+        return
+      }
+
+      let currentMode = host.configStore.getDispatcherSummaryOnlySync()
+      let disposeSection = promptSvc.section({
+        name: 'recruiting:policy',
+        order: 100,
+        text: buildRecruitingSystemPrompt(currentMode),
+        interpolate: false
+      })
+      const unsubConfig = host.configStore.onConfigChange((nextCfg) => {
+        if (nextCfg.dispatcherSummaryOnly === currentMode) return
+        currentMode = nextCfg.dispatcherSummaryOnly
+        disposeSection()
+        disposeSection = promptSvc.section({
+          name: 'recruiting:policy',
+          order: 100,
+          text: buildRecruitingSystemPrompt(currentMode),
+          interpolate: false
+        })
+      })
+      perAgentDisposers.set(sessionId, () => {
+        unsubConfig()
+        disposeSection()
+      })
+    }
+
+    agentsCtx.effect(() => {
+      const offCreated = agentsCtx.on('agent/created', (payload: unknown) => {
+        const agent = (payload as { agent?: ScopedAgentLike } | null)?.agent
+        if (agent) attachScopedPrompt(agent)
+      })
+      const offDisposed = agentsCtx.on('agent/disposed', (payload: unknown) => {
+        const agent = (payload as { agent?: ScopedAgentLike } | null)?.agent
+        const sessionId =
+          agent?.session?.id ?? agent?.session?.header?.id ?? agent?.id ?? null
+        if (sessionId && perAgentDisposers.has(sessionId)) {
+          perAgentDisposers.get(sessionId)?.()
+          perAgentDisposers.delete(sessionId)
+        }
+      })
+      for (const agent of agentsSvc.list?.() ?? []) {
+        attachScopedPrompt(agent as unknown as ScopedAgentLike)
+      }
+      return () => {
+        offCreated()
+        offDisposed()
+        for (const dispose of perAgentDisposers.values()) {
+          dispose()
+        }
+        perAgentDisposers.clear()
+      }
+    }, 'recruiting: per-agent scoped system prompt')
   })
 
   // 6. Clean disposal on plugin unload / hot reload

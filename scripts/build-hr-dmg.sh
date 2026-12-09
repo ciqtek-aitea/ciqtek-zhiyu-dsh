@@ -124,6 +124,30 @@ fi
 cp "$REPO_ROOT/scripts/bootstrap-hr-desktop.mjs" "$SUITE_DIR/bootstrap-hr-desktop.mjs"
 chmod +x "$SUITE_DIR/bootstrap-hr-desktop.mjs"
 
+# Optionally bundle standalone `uv` arm64 binary so blank HR Macs have Python 3.12 + keyring>=25
+# ready out of the box for Sales Commission & Horizon keyring/scripts (zero policy originals bundled).
+UV_BIN_SRC="${COMMISSION_UV_BIN:-}"
+if [[ -z "$UV_BIN_SRC" ]]; then
+  for cand in "$HOME/.local/bin/uv" "/opt/homebrew/bin/uv" "/usr/local/bin/uv" "$(command -v uv 2>/dev/null || true)"; do
+    if [[ -n "$cand" && -x "$cand" ]]; then
+      UV_BIN_SRC="$cand"
+      break
+    fi
+  done
+fi
+if [[ -n "$UV_BIN_SRC" && -x "$UV_BIN_SRC" ]]; then
+  mkdir -p "$SUITE_DIR/commission-runtime"
+  cp "$UV_BIN_SRC" "$SUITE_DIR/commission-runtime/uv"
+  chmod +x "$SUITE_DIR/commission-runtime/uv"
+  echo "[build-hr-dmg] Bundled uv runtime for zero-config Python 3.12/keyring ($(du -sh "$SUITE_DIR/commission-runtime/uv" | awk '{print $1}'))"
+fi
+
+# P0 Redline Guard: NEVER ship sales commission policy originals inside the desktop installer!
+if find "$SUITE_DIR" \( -iname '*sales-commission-ai-rules*' -o -path '*/originals/*' -o -iname '*提成政策*' -o -iname '*激励办法*' -o -iname '*销售提成*.pdf' -o -iname '*销售提成*.docx' -o -iname '*销售提成*.xlsx' \) | grep -q .; then
+  echo "[build-hr-dmg] FATAL SECURITY VIOLATION: sales commission policy originals detected in $SUITE_DIR!" >&2
+  exit 1
+fi
+
 BUILD_ID="$(git -C "$REPO_ROOT" rev-parse --short HEAD 2>/dev/null || date +%Y%m%d%H%M%S)"
 BUILT_AT="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 cat > "$SUITE_DIR/suite-manifest.json" <<EOF
@@ -157,6 +181,11 @@ cat > "$STAGE_DIR/使用说明（HR必读）.txt" <<'EOF'
    （仅检查版本运行：~/.local/bin/zhiyu-update-cli --check）
 2. 软件内点击：展开左下角「更多管理」→ 点击「更新四平台 CLI」。
 3. 对话更新：直接对「招聘总控 @zp」说「更新一下四平台 CLI」。
+
+三、内置「销售提成专员」模板与独立工作区（高敏薪酬隔离）
+1. 在 Bots 面板点击「+ 新建 Bot」→ 选择「销售提成专员（内置模板 · 独立工作区）」一键创建。
+2. 该 Bot 使用独立持久化目录 ~/Documents/deepseek-harness/sales-commission，与 AI 寻聘工作区及招聘团队完全隔离。
+3. 打开该 Bot 的「连接」页，依次完成「销售提成中台（OneID）」扫码授权与「Horizon」授权，再一键热拉取最新版一体化政策技能包（安装包不含政策原件，全部凭本人 HR 账号鉴权下载并校验 SHA-256）。
 EOF
 
 echo "[build-hr-dmg] 4/4 Creating compressed DMG at $OUT_DMG..."

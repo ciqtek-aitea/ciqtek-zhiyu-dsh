@@ -4,6 +4,11 @@ import type {
   CaptureBatchListResponse,
   ChannelDescriptor,
   ChannelSessionStatus,
+  CommissionAuthFlowView,
+  CommissionBotEnsureResult,
+  CommissionHorizonLoginFlowView,
+  CommissionSkillUpdateResult,
+  CommissionStatusResponse,
   DiagnosticReport,
   HumanCalibrationVerdict,
   JobCalibrationStatus,
@@ -236,6 +241,30 @@ export interface RecruitingApiClient {
   updatePreferences?: (
     patch: Partial<RecruitingPreferencesView>
   ) => Promise<RecruitingPreferencesView>
+  getCommissionStatus?: (verify?: boolean) => Promise<CommissionStatusResponse>
+  startCommissionAuth?: (opts?: {
+    label?: string
+    openBrowser?: boolean
+  }) => Promise<CommissionAuthFlowView>
+  cancelCommissionAuth?: () => Promise<{ canceled: boolean }>
+  logoutCommissionPlatform?: () => Promise<{ cleared: boolean }>
+  startHorizonLogin?: () => Promise<CommissionHorizonLoginFlowView>
+  cancelHorizonLogin?: () => Promise<{ canceled: boolean }>
+  logoutHorizon?: () => Promise<{ cleared: boolean }>
+  updateCommissionSkill?: () => Promise<CommissionSkillUpdateResult>
+  ensureCommissionBot?: (opts?: {
+    applyVisualDefaults?: boolean
+    upgradeExistingOnly?: boolean
+  }) => Promise<CommissionBotEnsureResult>
+  openCommissionWorkspace?: () => Promise<{ opened: boolean; workspaceDir: string }>
+  startCommissionNewTopic?: () => Promise<{
+    ok: boolean
+    botId: string
+    topicId: string | null
+    sessionId: string | null
+    workspaceDir: string
+    restartRequired: boolean
+  }>
 }
 
 async function fetchJsonEnvelope<T>(
@@ -502,6 +531,83 @@ export function createFetchRecruitingApiClient(
           method: 'PATCH',
           body: JSON.stringify(patch)
         }
-      )
+      ),
+    getCommissionStatus: (verify = true) =>
+      fetchJsonEnvelope<CommissionStatusResponse>(
+        fetchImpl,
+        `${prefix}/api/recruiting/commission/status?verify=${verify ? '1' : '0'}`
+      ),
+    startCommissionAuth: (opts = {}) =>
+      fetchJsonEnvelope<CommissionAuthFlowView>(
+        fetchImpl,
+        `${prefix}/api/recruiting/commission/auth/start`,
+        {
+          method: 'POST',
+          body: JSON.stringify(opts)
+        }
+      ),
+    cancelCommissionAuth: () =>
+      fetchJsonEnvelope<{ canceled: boolean }>(
+        fetchImpl,
+        `${prefix}/api/recruiting/commission/auth/cancel`,
+        { method: 'POST', body: JSON.stringify({}) }
+      ),
+    logoutCommissionPlatform: () =>
+      fetchJsonEnvelope<{ cleared: boolean }>(
+        fetchImpl,
+        `${prefix}/api/recruiting/commission/auth/logout`,
+        { method: 'POST', body: JSON.stringify({}) }
+      ),
+    startHorizonLogin: () =>
+      fetchJsonEnvelope<CommissionHorizonLoginFlowView>(
+        fetchImpl,
+        `${prefix}/api/recruiting/commission/horizon/login`,
+        { method: 'POST', body: JSON.stringify({}) }
+      ),
+    cancelHorizonLogin: () =>
+      fetchJsonEnvelope<{ canceled: boolean }>(
+        fetchImpl,
+        `${prefix}/api/recruiting/commission/horizon/cancel`,
+        { method: 'POST', body: JSON.stringify({}) }
+      ),
+    logoutHorizon: () =>
+      fetchJsonEnvelope<{ cleared: boolean }>(
+        fetchImpl,
+        `${prefix}/api/recruiting/commission/horizon/logout`,
+        { method: 'POST', body: JSON.stringify({}) }
+      ),
+    updateCommissionSkill: () =>
+      fetchJsonEnvelope<CommissionSkillUpdateResult>(
+        fetchImpl,
+        `${prefix}/api/recruiting/commission/skill/update`,
+        { method: 'POST', body: JSON.stringify({}) }
+      ),
+    ensureCommissionBot: (opts = {}) =>
+      fetchJsonEnvelope<CommissionBotEnsureResult>(
+        fetchImpl,
+        `${prefix}/api/recruiting/commission/bot/ensure`,
+        {
+          method: 'POST',
+          body: JSON.stringify(opts)
+        }
+      ),
+    openCommissionWorkspace: () =>
+      fetchJsonEnvelope<{ opened: boolean; workspaceDir: string }>(
+        fetchImpl,
+        `${prefix}/api/recruiting/commission/workspace/open`,
+        { method: 'POST', body: JSON.stringify({}) }
+      ),
+    startCommissionNewTopic: () =>
+      fetchJsonEnvelope<{
+        ok: boolean
+        botId: string
+        topicId: string | null
+        sessionId: string | null
+        workspaceDir: string
+        restartRequired: boolean
+      }>(fetchImpl, `${prefix}/api/recruiting/commission/workspace/new-topic`, {
+        method: 'POST',
+        body: JSON.stringify({})
+      })
   }
 }

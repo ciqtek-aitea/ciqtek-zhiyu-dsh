@@ -23,6 +23,10 @@ import type { BeisenWorkflowService } from './services/beisen-service.js'
 import type { DingTalkHmService } from './services/dingtalk-hm-service.js'
 import type { ChannelSessionCoordinator } from './services/channel-coordinator.js'
 import type { CliRuntimeManager } from './services/cli-runtime-manager.js'
+import {
+  CommissionRuntimeError,
+  type CommissionRuntimeManager
+} from './services/commission-runtime.js'
 import type { ConfigStore } from './services/config-store.js'
 import { runRecruitingDiagnostics } from './services/diagnostics.js'
 import {
@@ -65,6 +69,7 @@ export interface RecruitingHttpRouterDependencies {
   zhiyuClient: ZhiyuClient
   cliRunner?: NodeCliRunner
   cliRuntimeManager?: CliRuntimeManager
+  commissionRuntimeManager?: CommissionRuntimeManager
   beisenService?: BeisenWorkflowService
   dingtalkHmService?: DingTalkHmService
   diagnosticsExecutor?: CommandExecutor
@@ -213,6 +218,9 @@ function mapErrorToResponse(err: unknown): HttpResponseLike {
     )
   }
   if (err instanceof JobPromptGeneratorError) {
+    return jsonError(err.status, err.code, err.message)
+  }
+  if (err instanceof CommissionRuntimeError) {
     return jsonError(err.status, err.code, err.message)
   }
   const errorObj = err as Error & { code?: string }
@@ -854,6 +862,88 @@ export function createRecruitingHttpRouter(
           })
           const prefs = { dispatcherSummaryOnly: updated.dispatcherSummaryOnly }
           return jsonOk({ ok: true, data: prefs, ...prefs })
+        }
+
+        // 26. Sales Commission Specialist routes (`/api/recruiting/commission/*`, owner-only)
+        if (cleanPath.startsWith('/api/recruiting/commission/')) {
+          if (!deps.commissionRuntimeManager) {
+            return jsonError(
+              503,
+              'COMMISSION_MANAGER_UNAVAILABLE',
+              '当前环境未启用销售提成专员连接与技能热更新服务'
+            )
+          }
+          const mgr = deps.commissionRuntimeManager
+
+          if (method === 'GET' && cleanPath === '/api/recruiting/commission/status') {
+            const verify = req.query?.verify !== '0' && req.query?.verify !== 'false'
+            const status = await mgr.getStatus(verify)
+            return jsonOk({ ok: true, data: status, ...status })
+          }
+
+          if (method === 'POST' && cleanPath === '/api/recruiting/commission/auth/start') {
+            const bodySchema = z
+              .object({
+                label: z.string().min(1).max(64).optional(),
+                openBrowser: z.boolean().optional()
+              })
+              .default({})
+            const parsed = bodySchema.parse(req.body ?? {})
+            const flow = await mgr.startPlatformAuth(parsed)
+            return jsonOk({ ok: true, data: flow, ...flow })
+          }
+
+          if (method === 'POST' && cleanPath === '/api/recruiting/commission/auth/cancel') {
+            const res = mgr.cancelPlatformAuth()
+            return jsonOk({ ok: true, data: res, ...res })
+          }
+
+          if (method === 'POST' && cleanPath === '/api/recruiting/commission/auth/logout') {
+            const res = await mgr.logoutPlatform()
+            return jsonOk({ ok: true, data: res, ...res })
+          }
+
+          if (method === 'POST' && cleanPath === '/api/recruiting/commission/horizon/login') {
+            const flow = await mgr.startHorizonLogin()
+            return jsonOk({ ok: true, data: flow, ...flow })
+          }
+
+          if (method === 'POST' && cleanPath === '/api/recruiting/commission/horizon/cancel') {
+            const res = mgr.cancelHorizonLogin()
+            return jsonOk({ ok: true, data: res, ...res })
+          }
+
+          if (method === 'POST' && cleanPath === '/api/recruiting/commission/horizon/logout') {
+            const res = await mgr.logoutHorizon()
+            return jsonOk({ ok: true, data: res, ...res })
+          }
+
+          if (method === 'POST' && cleanPath === '/api/recruiting/commission/skill/update') {
+            const result = await mgr.updateSkillBundle()
+            return jsonOk({ ...result, data: result })
+          }
+
+          if (method === 'POST' && cleanPath === '/api/recruiting/commission/bot/ensure') {
+            const bodySchema = z
+              .object({
+                applyVisualDefaults: z.boolean().optional(),
+                upgradeExistingOnly: z.boolean().optional()
+              })
+              .default({})
+            const parsed = bodySchema.parse(req.body ?? {})
+            const result = await mgr.ensureCommissionBot(parsed)
+            return jsonOk({ ...result, data: result })
+          }
+
+          if (method === 'POST' && cleanPath === '/api/recruiting/commission/workspace/open') {
+            const result = await mgr.openWorkspaceInFinder()
+            return jsonOk({ ok: true, data: result, ...result })
+          }
+
+          if (method === 'POST' && cleanPath === '/api/recruiting/commission/workspace/new-topic') {
+            const result = await mgr.startNewWorkspaceTopic()
+            return jsonOk({ ...result, data: result })
+          }
         }
 
         return jsonError(404, 'ROUTE_NOT_FOUND', `未匹配路由：${method} ${cleanPath}`)

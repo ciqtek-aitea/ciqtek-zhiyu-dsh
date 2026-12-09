@@ -14,6 +14,10 @@ import {
   createPlatformProtocolClient
 } from './services/channel-coordinator.js'
 import { CliRuntimeManager } from './services/cli-runtime-manager.js'
+import {
+  CommissionRuntimeManager,
+  type CommissionRuntimeManagerOptions
+} from './services/commission-runtime.js'
 import { ConfigStore } from './services/config-store.js'
 import { runRecruitingDiagnostics } from './services/diagnostics.js'
 import {
@@ -46,6 +50,8 @@ export * from './services/zhilian-city-codes.js'
 export * from './services/liepin-cookie-bridge.js'
 export * from './services/node-cli-runner.js'
 export * from './services/cli-runtime-manager.js'
+export * from './services/commission-isolation.js'
+export * from './services/commission-runtime.js'
 export * from './services/beisen-service.js'
 export * from './services/channel-coordinator.js'
 export * from './services/zhiyu-client.js'
@@ -70,6 +76,7 @@ export interface CreateRecruitingHostPluginOptions {
   getAgents?: () => DshAgentsServiceLike | null | undefined
   jobPromptCustomGenerator?: CustomJobPromptGeneratorFn
   jobPromptGenerateTimeoutMs?: number
+  commissionOptions?: CommissionRuntimeManagerOptions
 }
 
 export interface RecruitingHostPlugin {
@@ -82,6 +89,7 @@ export interface RecruitingHostPlugin {
   readonly secretStore: SecretStore
   readonly cliRunner: NodeCliRunner
   readonly cliRuntimeManager: CliRuntimeManager
+  readonly commissionRuntimeManager: CommissionRuntimeManager
   readonly beisenService: BeisenWorkflowService
   readonly dingtalkHmService: DingTalkHmService
   readonly coordinator: ChannelSessionCoordinator
@@ -158,6 +166,11 @@ export function createRecruitingHostPlugin(
     }
   })
 
+  const commissionRuntimeManager = new CommissionRuntimeManager({
+    fetchImpl: options.fetchImpl,
+    ...(options.commissionOptions ?? {})
+  })
+
   const beisenService = new BeisenWorkflowService({
     configStore,
     fetchImpl: options.fetchImpl
@@ -206,6 +219,7 @@ export function createRecruitingHostPlugin(
     zhiyuClient,
     cliRunner,
     cliRuntimeManager,
+    commissionRuntimeManager,
     beisenService,
     dingtalkHmService,
     diagnosticsExecutor: options.cliExecutor
@@ -223,6 +237,7 @@ export function createRecruitingHostPlugin(
     secretStore,
     cliRunner,
     cliRuntimeManager,
+    commissionRuntimeManager,
     beisenService,
     dingtalkHmService,
     coordinator,
@@ -241,6 +256,7 @@ export function createRecruitingHostPlugin(
       }),
     dispose: () => {
       cliRunner.abortActive()
+      commissionRuntimeManager.dispose()
       configStore.closeWatchers()
     }
   }
