@@ -393,7 +393,8 @@ export class DingTalkOpenApiClient {
     staffId,
     openConversationId,
     initialText = '',
-    cardTemplateId = DEFAULT_AI_CARD_TEMPLATE_ID
+    cardTemplateId = DEFAULT_AI_CARD_TEMPLATE_ID,
+    cardKey = 'content'
   }) {
     const isGroup = conversationType === 'group'
     const openSpaceId = isGroup
@@ -412,7 +413,7 @@ export class DingTalkOpenApiClient {
         cardParamMap: {
           config: JSON.stringify({ autoLayout: true }),
           flowStatus: '1',
-          content: String(initialText || '')
+          [cardKey]: String(initialText || '')
         }
       },
       openSpaceId,
@@ -455,7 +456,7 @@ export class DingTalkOpenApiClient {
   /**
    * Push a full-content streaming frame into an active DingTalk AI Card (typewriter UX).
    */
-  async streamAiCard({ outTrackId, content, isFinalize = false, isError = false }) {
+  async streamAiCard({ outTrackId, content, cardKey = 'content', isFinalize = false, isError = false }) {
     const token = await this.getAccessToken()
     const res = await this.fetchImpl(`${this.apiBase}/v1.0/card/streaming`, {
       method: 'PUT',
@@ -466,7 +467,7 @@ export class DingTalkOpenApiClient {
       body: JSON.stringify({
         outTrackId,
         guid: randomUUID(),
-        key: 'content',
+        key: cardKey,
         content: String(content ?? ''),
         isFull: true,
         isFinalize: Boolean(isFinalize),
@@ -488,7 +489,7 @@ export class DingTalkOpenApiClient {
   /**
    * Finalize an AI Card instance state (flowStatus: "3" completed, "5" failed).
    */
-  async finalizeAiCard({ outTrackId, content, failed = false }) {
+  async finalizeAiCard({ outTrackId, content, cardKey = 'content', failed = false }) {
     const token = await this.getAccessToken()
     const res = await this.fetchImpl(`${this.apiBase}/v1.0/card/instances`, {
       method: 'PUT',
@@ -502,7 +503,7 @@ export class DingTalkOpenApiClient {
           cardParamMap: {
             config: JSON.stringify({ autoLayout: true }),
             flowStatus: failed ? '5' : '3',
-            content: String(content ?? '')
+            [cardKey]: String(content ?? '')
           }
         }
       })

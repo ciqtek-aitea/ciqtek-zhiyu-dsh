@@ -116,6 +116,8 @@ test('D01: Stream handshake, ping/pong ACK, and idempotent msgId deduplication',
     dingtalkApi,
     dshBotsClient,
     store,
+    aiCardTemplateId: 'enterprise-ai-card.schema',
+    aiCardKey: 'content',
     wsFactory: (url) => {
       fakeWs = new FakeWebSocket(url)
       queueMicrotask(() => fakeWs.emit('open'))

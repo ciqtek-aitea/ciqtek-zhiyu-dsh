@@ -89,6 +89,8 @@ export class DingTalkHmBridge {
     this.dingtalkApi = options.dingtalkApi
     this.dshBotsClient = options.dshBotsClient
     this.store = options.store
+    this.aiCardTemplateId = String(options.aiCardTemplateId || '').trim()
+    this.aiCardKey = String(options.aiCardKey || 'content').trim()
     this.allowedStaffIds = new Set(
       (options.allowedStaffIds || []).map((s) => String(s).trim()).filter(Boolean)
     )
@@ -325,13 +327,15 @@ export class DingTalkHmBridge {
       }
     }
 
-    if (typeof this.dingtalkApi.createAndDeliverAiCard === 'function') {
+    if (this.aiCardTemplateId && typeof this.dingtalkApi.createAndDeliverAiCard === 'function') {
       try {
         const cardRes = await this.dingtalkApi.createAndDeliverAiCard({
           conversationType: msg.conversationType,
           staffId: msg.hmStaffId,
           openConversationId: msg.conversationId,
-          initialText: ''
+          initialText: '',
+          cardTemplateId: this.aiCardTemplateId,
+          cardKey: this.aiCardKey
         })
         activeCardTrackId = cardRes.outTrackId
       } catch (err) {
@@ -373,6 +377,7 @@ export class DingTalkHmBridge {
             .streamAiCard({
               outTrackId: activeCardTrackId,
               content: text,
+              cardKey: this.aiCardKey,
               isFinalize: false,
               isError: false
             })
@@ -427,6 +432,7 @@ export class DingTalkHmBridge {
         await this.dingtalkApi.streamAiCard({
           outTrackId: activeCardTrackId,
           content: botRes.replyText,
+          cardKey: this.aiCardKey,
           isFinalize: true,
           isError: false
         })
@@ -434,6 +440,7 @@ export class DingTalkHmBridge {
           await this.dingtalkApi.finalizeAiCard({
             outTrackId: activeCardTrackId,
             content: botRes.replyText,
+            cardKey: this.aiCardKey,
             failed: false
           })
         }
