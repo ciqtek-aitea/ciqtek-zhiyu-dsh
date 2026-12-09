@@ -5,6 +5,7 @@ import os from 'node:os'
 import path from 'node:path'
 import type { PlatformId } from '../../shared/types.js'
 import { redactSecrets } from './secret-store.js'
+import { sniffAttachmentFormatFromFile } from './talent-pool-store.js'
 
 export type CliExitCategory =
   | 'success'
@@ -4449,14 +4450,27 @@ export class NodeCliRunner {
         timeoutMs: this.resolvePlatformTimeoutMs('boss', 180_000)
       })
       if (res.ok) {
+        let finalSavedPath =
+          (typeof res.data?.savedPath === 'string' && res.data.savedPath) ||
+          (typeof res.data?.downloadOut === 'string' && res.data.downloadOut) ||
+          downloadOut
+        if (this.executor === defaultCommandExecutor && /\.bin$/i.test(finalSavedPath)) {
+          const sniffed = await sniffAttachmentFormatFromFile(finalSavedPath)
+          if (sniffed) {
+            const renamed = `${finalSavedPath.slice(0, -4)}${sniffed.ext}`
+            await fs.rename(finalSavedPath, renamed).then(
+              () => {
+                finalSavedPath = renamed
+              },
+              () => undefined
+            )
+          }
+        }
         const enriched: CliExecutionResult<Record<string, unknown>> = {
           ...res,
           data: {
             ...(res.data ?? {}),
-            savedPath:
-              (typeof res.data?.savedPath === 'string' && res.data.savedPath) ||
-              (typeof res.data?.downloadOut === 'string' && res.data.downloadOut) ||
-              downloadOut
+            savedPath: finalSavedPath
           }
         }
         return this.autoMarkConversationReadAfterChatAction('boss', enriched, {
@@ -4505,14 +4519,27 @@ export class NodeCliRunner {
         )
       )
       if (res.ok) {
+        let finalSavedPath =
+          (typeof res.data?.savedPath === 'string' && res.data.savedPath) ||
+          (typeof res.data?.outputPath === 'string' && res.data.outputPath) ||
+          outFile
+        if (this.executor === defaultCommandExecutor && /\.bin$/i.test(finalSavedPath)) {
+          const sniffed = await sniffAttachmentFormatFromFile(finalSavedPath)
+          if (sniffed) {
+            const renamed = `${finalSavedPath.slice(0, -4)}${sniffed.ext}`
+            await fs.rename(finalSavedPath, renamed).then(
+              () => {
+                finalSavedPath = renamed
+              },
+              () => undefined
+            )
+          }
+        }
         const enriched: CliExecutionResult<Record<string, unknown>> = {
           ...res,
           data: {
             ...(res.data ?? {}),
-            savedPath:
-              (typeof res.data?.savedPath === 'string' && res.data.savedPath) ||
-              (typeof res.data?.outputPath === 'string' && res.data.outputPath) ||
-              outFile
+            savedPath: finalSavedPath
           }
         }
         return this.autoMarkConversationReadAfterChatAction('zhilian', enriched, {

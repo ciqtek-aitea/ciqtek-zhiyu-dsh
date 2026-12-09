@@ -856,14 +856,41 @@ export function ReviewWorkbench({
     }
   }
 
+  const handleDownloadAttachment = useCallback(
+    async (url: string, filename: string) => {
+      try {
+        const res = await fetch(url, { credentials: 'include' })
+        if (!res.ok) throw new Error(`HTTP ${res.status}`)
+        const blob = await res.blob()
+        const objectUrl = URL.createObjectURL(blob)
+        const a = document.createElement('a')
+        a.href = objectUrl
+        a.download = filename || 'attachment.pdf'
+        a.style.display = 'none'
+        document.body.appendChild(a)
+        a.click()
+        document.body.removeChild(a)
+        window.setTimeout(() => URL.revokeObjectURL(objectUrl), 60_000)
+      } catch {
+        // Fallback for non-Electron standard browser contexts
+        const a = document.createElement('a')
+        a.href = url
+        a.download = filename || 'attachment.pdf'
+        a.rel = 'noopener noreferrer'
+        document.body.appendChild(a)
+        a.click()
+        document.body.removeChild(a)
+      }
+    },
+    []
+  )
+
   const handleOpenPdfNewWindow = () => {
     if (!activeCandidate) return
     lastFocusTriggerRef.current =
       document.activeElement instanceof HTMLElement ? document.activeElement : null
     if (attachmentDownloadUrl) {
-      const opened = window.open(attachmentDownloadUrl, '_blank', 'noopener,noreferrer')
-      if (opened) return
-      // Popup blocked fallback -> open in-app fullscreen PDF modal bound to same verified URL
+      // Open in-app fullscreen modal directly so Electron NEVER escapes to an unauthenticated external browser (401)
       setFullscreenPdfOpen(true)
       return
     }
@@ -1691,6 +1718,13 @@ export function ReviewWorkbench({
                                     <span>Word 原件</span>
                                   </span>
                                 )
+                              } else if (attKind === 'image') {
+                                docHint = (
+                                  <span className="er-cand-doc-hint is-pdf">
+                                    <FileText className="h-3 w-3" />
+                                    <span>图片原件</span>
+                                  </span>
+                                )
                               } else if (attKind === 'other') {
                                 docHint = (
                                   <span className="er-cand-doc-hint is-pdf">
@@ -2244,7 +2278,9 @@ export function ReviewWorkbench({
                                 ? '原件 Word'
                                 : activeAttachmentKind === 'pdf'
                                   ? '原件 PDF'
-                                  : '原件'}
+                                  : activeAttachmentKind === 'image'
+                                    ? '原件图片'
+                                    : '原件'}
                             </span>
                           </button>
                         )}
@@ -2288,7 +2324,7 @@ export function ReviewWorkbench({
                     <div className="er-doc-bar-right">
                       {activeDocMode === 'pdf' && activeHasVerifiedAttachment ? (
                         <>
-                          {activeAttachmentKind === 'pdf' && (
+                          {(activeAttachmentKind === 'pdf' || activeAttachmentKind === 'image') && (
                             <>
                               <div className="er-zoom-group" aria-label="PDF 缩放控制">
                                 <button
@@ -2339,16 +2375,19 @@ export function ReviewWorkbench({
                             <span>新窗口</span>
                           </button>
                           {attachmentDownloadUrl ? (
-                            <a
-                              href={attachmentDownloadUrl}
-                              download={activeAttachmentFilename}
-                              target="_blank"
-                              rel="noopener noreferrer"
+                            <button
+                              type="button"
+                              onClick={() =>
+                                void handleDownloadAttachment(
+                                  attachmentDownloadUrl,
+                                  activeAttachmentFilename
+                                )
+                              }
                               className="er-btn er-btn-sm er-btn-outline"
                             >
                               <Download className="h-3 w-3" />
                               <span>下载原件</span>
-                            </a>
+                            </button>
                           ) : (
                             <button
                               type="button"
@@ -2416,6 +2455,7 @@ export function ReviewWorkbench({
                         isDemo={isDemo}
                         onSwitchToOnline={() => handleSetDocMode('resume')}
                         onOpenFullscreen={handleOpenPdfNewWindow}
+                        onDownloadAttachment={handleDownloadAttachment}
                       />
                     ) : activeDocMode === 'raw' ? (
                       <pre className={`er-raw-fulltext ${fitWidth ? 'is-fit-width' : ''}`}>
@@ -2506,16 +2546,16 @@ export function ReviewWorkbench({
                   )}
                 </div>
                 <div className="flex items-center gap-2">
-                  <a
-                    href={attachmentDownloadUrl}
-                    download={activeAttachmentFilename}
-                    target="_blank"
-                    rel="noopener noreferrer"
+                  <button
+                    type="button"
+                    onClick={() =>
+                      void handleDownloadAttachment(attachmentDownloadUrl, activeAttachmentFilename)
+                    }
                     className="er-btn er-btn-sm er-btn-outline"
                   >
                     <Download className="h-3 w-3" />
                     <span>下载原件</span>
-                  </a>
+                  </button>
                   <button
                     type="button"
                     onClick={() => {
@@ -2530,12 +2570,20 @@ export function ReviewWorkbench({
                   </button>
                 </div>
               </div>
-              <div className="min-h-0 flex-1 bg-bg-desk-mat p-4">
-                <iframe
-                  src={attachmentDownloadUrl}
-                  title={activeAttachmentFilename}
-                  className="h-full w-full rounded-md border border-border-default bg-white"
-                />
+              <div className="min-h-0 flex-1 overflow-auto bg-bg-desk-mat p-4">
+                {activeAttachmentKind === 'image' ? (
+                  <img
+                    src={attachmentDownloadUrl}
+                    alt={activeAttachmentFilename}
+                    className="mx-auto block max-h-full max-w-full rounded-md bg-white shadow"
+                  />
+                ) : (
+                  <iframe
+                    src={attachmentDownloadUrl}
+                    title={activeAttachmentFilename}
+                    className="h-full w-full rounded-md border border-border-default bg-white"
+                  />
+                )}
               </div>
             </div>
           </div>
@@ -2813,6 +2861,7 @@ interface VerifiedAttachmentViewerProps {
   isDemo: boolean
   onSwitchToOnline: () => void
   onOpenFullscreen: () => void
+  onDownloadAttachment?: (url: string, filename: string) => void
 }
 
 function VerifiedAttachmentViewer({
@@ -2828,7 +2877,8 @@ function VerifiedAttachmentViewer({
   fitWidth,
   isDemo,
   onSwitchToOnline,
-  onOpenFullscreen
+  onOpenFullscreen,
+  onDownloadAttachment
 }: VerifiedAttachmentViewerProps) {
   // Verified Original PDF with real verified attachment stream URL
   if (attachmentKind === 'pdf' && downloadUrl) {
@@ -2845,6 +2895,25 @@ function VerifiedAttachmentViewer({
             width: fitWidth ? '100%' : `${scaledWidthPx}px`,
             maxWidth: fitWidth ? '100%' : zoom <= 100 ? '100%' : 'none',
             height: `${Math.max(scaledMinHeightPx, 680)}px`
+          }}
+        />
+      </div>
+    )
+  }
+
+  // Verified Original Image attachment (.png/.jpg/.webp) — render inline zoomable image
+  if (attachmentKind === 'image' && downloadUrl) {
+    const scaledWidthPx = Math.round(816 * (zoom / 100))
+    return (
+      <div className="er-pdf-frame-shell" data-testid="image-attachment-viewer">
+        <img
+          src={downloadUrl}
+          alt={filename}
+          className="mx-auto block rounded-md bg-white shadow-lg"
+          style={{
+            width: fitWidth ? '100%' : `${scaledWidthPx}px`,
+            maxWidth: fitWidth ? '100%' : zoom <= 100 ? '100%' : 'none',
+            height: 'auto'
           }}
         />
       </div>
@@ -2879,18 +2948,27 @@ function VerifiedAttachmentViewer({
         </p>
 
         <div className="flex flex-wrap items-center gap-2.5">
-          {downloadUrl && (
-            <a
-              href={downloadUrl}
-              download={filename}
-              target="_blank"
-              rel="noopener noreferrer"
-              className="er-btn er-btn-primary"
-            >
-              <Download className="h-3.5 w-3.5" />
-              <span>下载原 Word 文件</span>
-            </a>
-          )}
+          {downloadUrl &&
+            (onDownloadAttachment ? (
+              <button
+                type="button"
+                onClick={() => onDownloadAttachment(downloadUrl, filename)}
+                className="er-btn er-btn-primary"
+              >
+                <Download className="h-3.5 w-3.5" />
+                <span>下载原 Word 文件</span>
+              </button>
+            ) : (
+              <a
+                href={downloadUrl}
+                download={filename}
+                rel="noopener noreferrer"
+                className="er-btn er-btn-primary"
+              >
+                <Download className="h-3.5 w-3.5" />
+                <span>下载原 Word 文件</span>
+              </a>
+            ))}
           <button
             type="button"
             onClick={onSwitchToOnline}
@@ -2952,16 +3030,26 @@ function VerifiedAttachmentViewer({
 
       <div className="flex flex-wrap items-center gap-2.5">
         {downloadUrl ? (
-          <a
-            href={downloadUrl}
-            download={filename}
-            target="_blank"
-            rel="noopener noreferrer"
-            className="er-btn er-btn-primary"
-          >
-            <Download className="h-3.5 w-3.5" />
-            <span>下载原始附件</span>
-          </a>
+          onDownloadAttachment ? (
+            <button
+              type="button"
+              onClick={() => onDownloadAttachment(downloadUrl, filename)}
+              className="er-btn er-btn-primary"
+            >
+              <Download className="h-3.5 w-3.5" />
+              <span>下载原始附件</span>
+            </button>
+          ) : (
+            <a
+              href={downloadUrl}
+              download={filename}
+              rel="noopener noreferrer"
+              className="er-btn er-btn-primary"
+            >
+              <Download className="h-3.5 w-3.5" />
+              <span>下载原始附件</span>
+            </a>
+          )
         ) : (
           <button
             type="button"

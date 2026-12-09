@@ -12,7 +12,7 @@ import type {
   TalentPoolCandidateDetail
 } from '../../shared/types.js'
 
-export type AttachmentFileKind = 'pdf' | 'word' | 'other' | 'none'
+export type AttachmentFileKind = 'pdf' | 'word' | 'image' | 'other' | 'none'
 export type WorkbenchDocMode = 'pdf' | 'resume' | 'raw'
 export type DeskThemeMode = 'dark-warm' | 'dark-tinted' | 'light'
 
@@ -160,10 +160,11 @@ export function controlStateRailBadge(state: ChannelControlState): string {
 /**
  * Policy 2 Hard Gate:
  * Only candidates with a verified original attachment AND `not_pushed` (or explicitly `failed`)
- * can be selected for pushing to Zhiyu. `unknown` and `succeeded` are strictly locked.
+ * can be selected for pushing to Zhiyu (including direct IM / ledger-archived candidates without
+ * an explicit AI review round yet — backend materializes a direct-push round on confirmation).
+ * `unknown` (exit code 4) and `succeeded` are strictly locked.
  */
 export function canSelectCandidateForPush(candidate: ReviewCandidate): boolean {
-  if (candidate.roundId === null) return false
   const hasVerifiedOriginal =
     candidate.attachment.kind === 'original_attachment' && candidate.attachment.verified === true
   if (!hasVerifiedOriginal) return false
@@ -171,9 +172,6 @@ export function canSelectCandidateForPush(candidate: ReviewCandidate): boolean {
 }
 
 export function getCandidateCheckboxTooltip(candidate: ReviewCandidate): string {
-  if (candidate.roundId === null) {
-    return '该候选人尚未归属具体评审轮次，暂不可推送知遇'
-  }
   if (candidate.attachment.kind !== 'original_attachment' || !candidate.attachment.verified) {
     return '缺少本人附件原件，暂不可推送知遇（策略 2）'
   }
@@ -187,6 +185,28 @@ export function getCandidateCheckboxTooltip(candidate: ReviewCandidate): string 
     return '正在推送知遇中'
   }
   return '勾选加入知遇推送清单'
+}
+
+function stableShortHashHex(input: string): string {
+  let hash = 0x811c9dc5
+  for (let i = 0; i < input.length; i += 1) {
+    hash ^= input.charCodeAt(i)
+    hash = Math.imul(hash, 0x01000193)
+  }
+  return (hash >>> 0).toString(16).padStart(8, '0')
+}
+
+/**
+ * Builds a deterministic, filesystem-safe (`^[A-Za-z0-9._-]+$`) synthetic roundId for verified
+ * original-attachment candidates captured directly via IM / ledger (`roundId === null`).
+ */
+export function buildDirectPushRoundId(
+  platform: PlatformId,
+  jobTitle?: string | null
+): string {
+  const normalizedJob = (jobTitle ?? '').trim().replace(/\s+/g, ' ').toLowerCase()
+  const suffix = normalizedJob ? stableShortHashHex(normalizedJob) : 'general'
+  return `direct-push-${platform}-${suffix}`
 }
 
 export function computeJobTitleOptions(
@@ -211,16 +231,18 @@ export function groupCandidatesByRoundForPush(
 ): PushRoundGroup[] {
   const groups = new Map<string, PushRoundGroup>()
   for (const c of candidates) {
-    const roundId = (c.roundId ?? fallbackRoundId).trim()
-    if (!roundId) continue
+    const plat = c.platform ?? fallbackPlatform
+    const resolvedJobTitle = c.jobTitle?.trim() || fallbackJobTitle
+    const explicitRoundId = (c.roundId ?? fallbackRoundId).trim()
+    const roundId = explicitRoundId || buildDirectPushRoundId(plat, c.jobTitle)
     const existing = groups.get(roundId)
     if (existing) {
       existing.candidates.push(c)
     } else {
       groups.set(roundId, {
         roundId,
-        platform: c.platform ?? fallbackPlatform,
-        jobTitle: c.jobTitle?.trim() || fallbackJobTitle,
+        platform: plat,
+        jobTitle: resolvedJobTitle,
         candidates: [c]
       })
     }
@@ -437,6 +459,9 @@ export function detectAttachmentFileKind(
   ) {
     return 'word'
   }
+  if (mime.startsWith('image/') || /\.(?:png|jpe?g|webp)$/i.test(filename)) {
+    return 'image'
+  }
   return 'other'
 }
 
@@ -484,9 +509,6 @@ export function resolvePrimaryPushAction(
   }
   if (candidate.pushState.status === 'pushing') {
     return 'pushing'
-  }
-  if (candidate.roundId === null) {
-    return 'locked_readonly'
   }
   if (hasVerifiedOriginalAttachment(candidate, archivedAttachment)) {
     return 'push_ready'

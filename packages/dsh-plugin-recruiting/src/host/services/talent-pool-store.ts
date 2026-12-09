@@ -343,6 +343,155 @@ export function inferMimeTypeFromFilename(filename: string): string {
   }
 }
 
+export interface SniffedAttachmentFormat {
+  mimeType: string
+  ext: string
+}
+
+const GENERIC_BINARY_EXTS = new Set(['', '.bin', '.dat', '.tmp', '.octet-stream'])
+
+/**
+ * Inspects file magic bytes to detect true document/image format regardless of `.bin` or missing extensions.
+ * Supports PDF (`%PDF-`), PNG, JPEG, WebP, OLE2 Word (`.doc`), and OOXML Word (`.docx`).
+ */
+export function detectAttachmentFormatFromBytes(bytes: Uint8Array): SniffedAttachmentFormat | null {
+  if (!bytes || bytes.byteLength < 4) return null
+  const buf = Buffer.isBuffer(bytes) ? bytes : Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength)
+
+  // Skip optional UTF-8 BOM or leading ASCII whitespace (up to 32 bytes) before checking `%PDF-`
+  let offset = 0
+  if (buf.byteLength >= 3 && buf[0] === 0xef && buf[1] === 0xbb && buf[2] === 0xbf) {
+    offset = 3
+  }
+  while (offset < Math.min(buf.byteLength, 32)) {
+    const b = buf[offset]!
+    if (b === 0x20 || b === 0x09 || b === 0x0a || b === 0x0d) {
+      offset += 1
+    } else {
+      break
+    }
+  }
+  if (
+    buf.byteLength >= offset + 5 &&
+    buf[offset] === 0x25 && // %
+    buf[offset + 1] === 0x50 && // P
+    buf[offset + 2] === 0x44 && // D
+    buf[offset + 3] === 0x46 && // F
+    buf[offset + 4] === 0x2d // -
+  ) {
+    return { mimeType: 'application/pdf', ext: '.pdf' }
+  }
+
+  // PNG: 89 50 4E 47 0D 0A 1A 0A
+  if (
+    buf.byteLength >= 8 &&
+    buf[0] === 0x89 &&
+    buf[1] === 0x50 &&
+    buf[2] === 0x4e &&
+    buf[3] === 0x47 &&
+    buf[4] === 0x0d &&
+    buf[5] === 0x0a &&
+    buf[6] === 0x1a &&
+    buf[7] === 0x0a
+  ) {
+    return { mimeType: 'image/png', ext: '.png' }
+  }
+
+  // JPEG: FF D8 FF
+  if (buf.byteLength >= 3 && buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff) {
+    return { mimeType: 'image/jpeg', ext: '.jpg' }
+  }
+
+  // WebP: RIFF....WEBP
+  if (
+    buf.byteLength >= 12 &&
+    buf.subarray(0, 4).toString('ascii') === 'RIFF' &&
+    buf.subarray(8, 12).toString('ascii') === 'WEBP'
+  ) {
+    return { mimeType: 'image/webp', ext: '.webp' }
+  }
+
+  // Legacy Word (.doc) OLE2 Compound File: D0 CF 11 E0 A1 B1 1A E1
+  if (
+    buf.byteLength >= 8 &&
+    buf[0] === 0xd0 &&
+    buf[1] === 0xcf &&
+    buf[2] === 0x11 &&
+    buf[3] === 0xe0 &&
+    buf[4] === 0xa1 &&
+    buf[5] === 0xb1 &&
+    buf[6] === 0x1a &&
+    buf[7] === 0xe1
+  ) {
+    return { mimeType: 'application/msword', ext: '.doc' }
+  }
+
+  // Modern Word (.docx) OOXML ZIP container: PK\x03\x04 + `word/` entry marker
+  if (
+    buf.byteLength >= 30 &&
+    buf[0] === 0x50 &&
+    buf[1] === 0x4b &&
+    buf[2] === 0x03 &&
+    buf[3] === 0x04
+  ) {
+    const probe = buf.subarray(0, Math.min(buf.byteLength, 65_536))
+    if (probe.includes(Buffer.from('word/'))) {
+      return {
+        mimeType: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+        ext: '.docx'
+      }
+    }
+  }
+
+  return null
+}
+
+/**
+ * Normalizes an attachment filename & MIME type using real file magic bytes when the filename
+ * carries a generic `.bin`/missing extension or unrecognized MIME type.
+ */
+export function normalizeAttachmentFilenameWithSniffedFormat(
+  rawFilename: string,
+  bytes: Uint8Array
+): { filename: string; mimeType: string } {
+  const safeName = sanitizeAttachmentFilename(rawFilename)
+  const ext = path.extname(safeName).toLowerCase()
+  const extMime = inferMimeTypeFromFilename(safeName)
+  const sniffed = detectAttachmentFormatFromBytes(bytes)
+  if (!sniffed) {
+    return { filename: safeName, mimeType: extMime }
+  }
+  if (GENERIC_BINARY_EXTS.has(ext) || extMime === 'application/octet-stream') {
+    const stem = ext ? safeName.slice(0, -ext.length) : safeName
+    const normalizedName = sanitizeAttachmentFilename(`${stem || 'attachment'}${sniffed.ext}`)
+    return { filename: normalizedName, mimeType: sniffed.mimeType }
+  }
+  return { filename: safeName, mimeType: sniffed.mimeType }
+}
+
+/**
+ * Safely reads up to 64 KB from the start of a regular file on disk and sniffs its true format.
+ */
+export async function sniffAttachmentFormatFromFile(
+  filePath: string
+): Promise<SniffedAttachmentFormat | null> {
+  let handle: fs.FileHandle | null = null
+  try {
+    const lstat = await fs.lstat(filePath)
+    if (lstat.isSymbolicLink() || !lstat.isFile() || lstat.size <= 0) return null
+    const readLen = Math.min(lstat.size, 65_536)
+    const buffer = Buffer.alloc(readLen)
+    handle = await fs.open(filePath, 'r')
+    const { bytesRead } = await handle.read(buffer, 0, readLen, 0)
+    if (bytesRead < 4) return null
+    return detectAttachmentFormatFromBytes(buffer.subarray(0, bytesRead))
+  } catch {
+    return null
+  } finally {
+    await handle?.close().catch(() => undefined)
+  }
+}
+
 function emptyArchivedAttachment(reason?: string | null): TalentPoolArchivedAttachment {
   return {
     kind: 'none',
@@ -1808,7 +1957,10 @@ export class TalentPoolStore {
           return existing?.verified ? existing : emptyArchivedAttachment('附件 SHA-256 校验不一致')
         }
 
-        const safeName = sanitizeAttachmentFilename(incoming.filename || path.basename(rawLocal))
+        const { filename: safeName, mimeType } = normalizeAttachmentFilenameWithSniffedFormat(
+          incoming.filename || path.basename(rawLocal),
+          bytes
+        )
         const archivedFilename = `${actualSha256}-${safeName}`
         const archivedPath = path.resolve(candidateAttachmentsDir, archivedFilename)
         if (!isPathInsideDirectory(archivedPath, candidateAttachmentsDir)) {
@@ -1835,7 +1987,7 @@ export class TalentPoolStore {
           archivedPath,
           sha256: actualSha256,
           filename: safeName,
-          mimeType: inferMimeTypeFromFilename(safeName),
+          mimeType,
           sizeBytes: bytes.byteLength,
           archivedAt,
           reason: null
@@ -3094,6 +3246,27 @@ export class TalentPoolStore {
         index.entries[entryKey] = buildIndexEntryFromProfile(updatedProfile, entry.dirName)
       }
 
+      // 3b. Self-heal any legacy `.bin` / `application/octet-stream` verified attachments using magic-byte sniffing
+      for (const [entryKey, entry] of Object.entries(index.entries)) {
+        if (!entry.attachmentVerified) continue
+        const currentFilename = entry.attachmentFilename ?? ''
+        const ext = path.extname(currentFilename).toLowerCase()
+        if (!GENERIC_BINARY_EXTS.has(ext) && inferMimeTypeFromFilename(currentFilename) !== 'application/octet-stream') {
+          continue
+        }
+        const profile = await this.readProfileByDir(entry.dirName)
+        if (!profile || !profile.attachment.verified) continue
+        const repairedAtt = await this.maybeRepairVerifiedAttachmentMetadata(entry.dirName, profile.attachment)
+        if (!repairedAtt) continue
+        const updatedProfile: TalentPoolCandidateProfile = {
+          ...profile,
+          attachment: repairedAtt
+        }
+        const candidateDir = path.join(this.getRootDir(), 'candidates', entry.dirName)
+        await atomicWriteJson0600(path.join(candidateDir, 'profile.json'), updatedProfile)
+        index.entries[entryKey] = buildIndexEntryFromProfile(updatedProfile, entry.dirName)
+      }
+
       index.syncedAt = syncedAt
       await this.writeIndex(index)
       this.hydratedOnce = true
@@ -3275,6 +3448,60 @@ export class TalentPoolStore {
     return directMatch
   }
 
+  private async maybeRepairVerifiedAttachmentMetadata(
+    dirName: string,
+    attachment: TalentPoolArchivedAttachment
+  ): Promise<TalentPoolArchivedAttachment | null> {
+    if (attachment.kind !== 'original_attachment' || !attachment.verified) return null
+    const currentFilename = attachment.filename || ''
+    const currentMime = (attachment.mimeType || '').toLowerCase()
+    const ext = path.extname(currentFilename).toLowerCase()
+    const needsSniff =
+      GENERIC_BINARY_EXTS.has(ext) ||
+      !currentMime ||
+      currentMime === 'application/octet-stream'
+    if (!needsSniff) return null
+
+    const candidateAttachmentsDir = path.join(
+      this.getRootDir(),
+      'candidates',
+      dirName,
+      'attachments'
+    )
+    const probePaths: string[] = []
+    if (attachment.archivedPath) {
+      const resolved = path.resolve(attachment.archivedPath)
+      if (isPathInsideDirectory(resolved, candidateAttachmentsDir)) {
+        probePaths.push(resolved)
+      }
+    }
+    if (attachment.localPath && path.isAbsolute(attachment.localPath) && !attachment.localPath.includes('\0')) {
+      probePaths.push(attachment.localPath)
+    }
+
+    for (const filePath of probePaths) {
+      const sniffed = await sniffAttachmentFormatFromFile(filePath)
+      if (!sniffed) continue
+      const safeName = sanitizeAttachmentFilename(currentFilename || path.basename(filePath))
+      const safeExt = path.extname(safeName).toLowerCase()
+      const normalizedFilename =
+        GENERIC_BINARY_EXTS.has(safeExt) || inferMimeTypeFromFilename(safeName) === 'application/octet-stream'
+          ? sanitizeAttachmentFilename(
+              `${(safeExt ? safeName.slice(0, -safeExt.length) : safeName) || 'attachment'}${sniffed.ext}`
+            )
+          : safeName
+      if (normalizedFilename === attachment.filename && sniffed.mimeType === attachment.mimeType) {
+        return null
+      }
+      return {
+        ...attachment,
+        filename: normalizedFilename,
+        mimeType: sniffed.mimeType
+      }
+    }
+    return null
+  }
+
   async getTalentPoolCandidate(
     uid: string,
     platform?: PlatformId
@@ -3286,12 +3513,20 @@ export class TalentPoolStore {
     const profile = await this.readProfileByDir(dirName)
     if (!profile) return null
     const originalResume = await this.readOriginalResumeByDir(dirName)
-    const normalizedProfile =
-      profile.platform === 'zhilian' &&
+    const repairedAtt = await this.maybeRepairVerifiedAttachmentMetadata(dirName, profile.attachment)
+    let normalizedProfile: TalentPoolCandidateProfile = repairedAtt
+      ? { ...profile, attachment: repairedAtt }
+      : profile
+    if (
+      normalizedProfile.platform === 'zhilian' &&
       originalResume?.structured.baseInfo.city &&
-      (!profile.city || isNumericZhilianCityCode(profile.city))
-        ? { ...profile, city: originalResume.structured.baseInfo.city }
-        : profile
+      (!normalizedProfile.city || isNumericZhilianCityCode(normalizedProfile.city))
+    ) {
+      normalizedProfile = {
+        ...normalizedProfile,
+        city: originalResume.structured.baseInfo.city
+      }
+    }
     return {
       profile: normalizedProfile,
       originalResume
@@ -3563,13 +3798,24 @@ export class TalentPoolStore {
       try {
         const lstat = await fs.lstat(resolved)
         if (!lstat.isSymbolicLink() && lstat.isFile()) {
-          const filename = sanitizeAttachmentFilename(
+          const baseFilename = sanitizeAttachmentFilename(
             profile.attachment.filename || path.basename(resolved)
           )
+          let filename = baseFilename
+          let mimeType = profile.attachment.mimeType || inferMimeTypeFromFilename(baseFilename)
+          const ext = path.extname(baseFilename).toLowerCase()
+          if (GENERIC_BINARY_EXTS.has(ext) || mimeType === 'application/octet-stream') {
+            const sniffed = await sniffAttachmentFormatFromFile(resolved)
+            if (sniffed) {
+              mimeType = sniffed.mimeType
+              const stem = ext ? baseFilename.slice(0, -ext.length) : baseFilename
+              filename = sanitizeAttachmentFilename(`${stem || 'attachment'}${sniffed.ext}`)
+            }
+          }
           return {
             filePath: resolved,
             filename,
-            mimeType: profile.attachment.mimeType || inferMimeTypeFromFilename(filename),
+            mimeType,
             sha256: profile.attachment.sha256 || '',
             sizeBytes: lstat.size
           }
@@ -3591,13 +3837,18 @@ export class TalentPoolStore {
             !profile.attachment.sha256 ||
             profile.attachment.sha256.toLowerCase() === actualSha.toLowerCase()
           ) {
-            const filename = sanitizeAttachmentFilename(
-              profile.attachment.filename || path.basename(localPath)
+            const { filename, mimeType: sniffedMime } = normalizeAttachmentFilenameWithSniffedFormat(
+              profile.attachment.filename || path.basename(localPath),
+              bytes
             )
+            const mimeType =
+              profile.attachment.mimeType && profile.attachment.mimeType !== 'application/octet-stream'
+                ? profile.attachment.mimeType
+                : sniffedMime
             return {
               filePath: localPath,
               filename,
-              mimeType: profile.attachment.mimeType || inferMimeTypeFromFilename(filename),
+              mimeType,
               sha256: actualSha,
               sizeBytes: bytes.byteLength
             }

@@ -98,7 +98,8 @@ describe('review-utils + SecretStore redaction + static zero cookies.set invaria
         hasArchivedOriginalResume: true
       }
     ]
-    expect(canSelectCandidateForPush(unified[2])).toBe(false)
+    // Verified original attachment without a prior AI review round (`roundId: null`) IS pushable via direct-push round materialization
+    expect(canSelectCandidateForPush(unified[2])).toBe(true)
     expect(computeJobTitleOptions(unified)).toEqual([
       { jobTitle: '高级工业软件工程师', count: 1 },
       { jobTitle: '高级硬件工程师', count: 1 }
@@ -130,7 +131,8 @@ describe('review-utils + SecretStore redaction + static zero cookies.set invaria
     const groups = groupCandidatesByRoundForPush([unified[0], unified[1], unified[2]])
     expect(groups.map((g) => ({ roundId: g.roundId, jobTitle: g.jobTitle, count: g.candidates.length }))).toEqual([
       { roundId: 'r-hw', jobTitle: '高级硬件工程师', count: 1 },
-      { roundId: 'r-sw', jobTitle: '高级工业软件工程师', count: 1 }
+      { roundId: 'r-sw', jobTitle: '高级工业软件工程师', count: 1 },
+      { roundId: 'direct-push-liepin-general', jobTitle: '招聘筛选', count: 1 }
     ])
   })
 

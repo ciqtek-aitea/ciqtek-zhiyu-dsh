@@ -68,6 +68,7 @@ export interface PushBatchRequest {
   reviewerIds: string[]
   account: string
   title?: string
+  jobTitle?: string
   reportMarkdown?: string
   confirmedByUser: boolean
   requestId?: string

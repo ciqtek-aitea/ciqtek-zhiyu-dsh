@@ -15,7 +15,8 @@ import type {
   CandidateDecision,
   JobPromptListResponse,
   JobPromptPlatform,
-  PlatformId
+  PlatformId,
+  ReviewRoundFile
 } from '../shared/types.js'
 import { executeWithPreExecuteGuard } from './guard-policy.js'
 import { CaptureBatchStore } from './services/capture-batch-store.js'
@@ -125,6 +126,7 @@ const pushBatchBodySchema = z.object({
   reviewerIds: z.array(z.string().min(1)).min(1),
   account: z.string().min(1).default('liepin-account'),
   title: z.string().optional(),
+  jobTitle: z.string().min(1).max(200).optional(),
   reportMarkdown: z.string().optional(),
   confirmedByUser: z.boolean(),
   requestId: z.string().min(1).optional()
@@ -609,6 +611,107 @@ export function createRecruitingHttpRouter(
         // 17. POST /api/recruiting/zhiyu/push
         if (method === 'POST' && cleanPath === '/api/recruiting/zhiyu/push') {
           const parsed = pushBatchBodySchema.parse(req.body)
+          // Support direct push for verified-attachment candidates captured via IM / ledger (`roundId === null`):
+          // materialize missing candidates into `parsed.roundId` from TalentPoolStore while strictly keeping
+          // all Strategy 2 hard gates (genuine verified original attachment file + SHA-256 + pushState locks).
+          const existingRound = await configStore.readRoundIfExists(parsed.roundId).catch(() => null)
+          const existingUidSet = new Set((existingRound?.candidates ?? []).map((c) => c.uid))
+          const missingUids = parsed.candidateUids.filter((u) => !existingUidSet.has(u))
+          if (missingUids.length > 0) {
+            const materializedCandidates: ReviewRoundFile['candidates'] = []
+            let inferredJobTitle = parsed.jobTitle?.trim() || existingRound?.jobContext.title || ''
+            for (const targetUid of missingUids) {
+              const detail = await talentPoolStore
+                .getTalentPoolCandidate(targetUid, parsed.platform)
+                .catch(() => null)
+              if (!detail) continue
+              const resolvedAtt = await talentPoolStore
+                .resolveArchivedAttachment(targetUid, parsed.platform)
+                .catch(() => null)
+              const profile = detail.profile
+              if (!inferredJobTitle && profile.latestJobTitle) {
+                inferredJobTitle = profile.latestJobTitle
+              }
+              const attachment = resolvedAtt
+                ? {
+                    kind: 'original_attachment' as const,
+                    verified: true,
+                    localPath: resolvedAtt.filePath,
+                    sha256: resolvedAtt.sha256,
+                    filename: resolvedAtt.filename,
+                    sizeBytes: resolvedAtt.sizeBytes
+                  }
+                : {
+                    kind: 'none' as const,
+                    verified: false,
+                    localPath: null,
+                    sha256: null,
+                    filename: null
+                  }
+              const preservedPushState = profile.latestPushState
+                ? { ...profile.latestPushState }
+                : { status: 'not_pushed' as const, requestId: null, batchId: null }
+              materializedCandidates.push({
+                uid: targetUid,
+                name: profile.name || targetUid,
+                platform: parsed.platform,
+                decision: profile.latestDecision ?? 'recommend',
+                score: profile.latestScore ?? 0,
+                summary:
+                  profile.latestSummary ||
+                  '已归档本人附件原件（HR 审阅原件确认直推知遇）',
+                evidence: [],
+                gaps: [],
+                draftReason:
+                  profile.latestCalibrationNote ||
+                  profile.latestDraftReason ||
+                  'HR 已审阅本人原始附件并确认推荐推送知遇',
+                ...(profile.latestAiDecision ? { aiDecision: profile.latestAiDecision } : {}),
+                ...(profile.latestHumanVerdict ? { humanVerdict: profile.latestHumanVerdict } : {}),
+                ...(profile.latestCalibrationNote != null
+                  ? { calibrationNote: profile.latestCalibrationNote }
+                  : {}),
+                sourcingChannel: profile.sourcingChannel ?? 'im',
+                attachment,
+                pushState: preservedPushState,
+                ...(profile.currentTitle ? { currentTitle: profile.currentTitle } : {}),
+                ...(profile.company ? { company: profile.company } : {}),
+                ...(profile.salary ? { salary: profile.salary } : {}),
+                ...(profile.experienceYears ? { experienceYears: profile.experienceYears } : {}),
+                ...(profile.education ? { education: profile.education } : {}),
+                ...(profile.city ? { city: profile.city } : {}),
+                hasArchivedOriginalResume: profile.hasOriginalResume,
+                originalResumeSha256: profile.originalResumeSha256,
+                originalResumeCharCount: profile.originalResumeCharCount,
+                originalResumeArchivedAt: profile.originalResumeArchivedAt,
+                roundId: parsed.roundId,
+                jobTitle: profile.latestJobTitle ?? (inferredJobTitle || '招聘筛选')
+              })
+            }
+
+            if (materializedCandidates.length > 0) {
+              const effectiveJobTitle = inferredJobTitle || '招聘筛选'
+              const nextRound: ReviewRoundFile = existingRound
+                ? {
+                    ...existingRound,
+                    updatedAt: new Date().toISOString(),
+                    candidates: [...existingRound.candidates, ...materializedCandidates]
+                  }
+                : {
+                    schemaVersion: 1,
+                    platform: parsed.platform,
+                    roundId: parsed.roundId,
+                    jobContext: {
+                      key: parsed.roundId,
+                      title: effectiveJobTitle
+                    },
+                    updatedAt: new Date().toISOString(),
+                    candidates: materializedCandidates
+                  }
+              await configStore.writeRound(nextRound)
+            }
+          }
+
           try {
             const result = await zhiyuClient.pushBatch(parsed)
             return jsonOk({ ok: true, data: result })

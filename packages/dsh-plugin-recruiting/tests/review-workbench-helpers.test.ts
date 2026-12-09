@@ -220,12 +220,27 @@ describe('ReviewWorkbench Editorial Reading Desk pure helpers', () => {
     expect(canSelectCandidateForPush(pushedCand)).toBe(false)
     expect(resolvePrimaryPushAction(pushedCand)).toBe('view_zhiyu_batch')
 
-    const readOnlyLedgerCand = makeCandidate({
-      uid: 'cand-readonly',
+    const directAttachmentLedgerCand = makeCandidate({
+      uid: 'cand-direct-att',
       roundId: null
     })
-    expect(canSelectCandidateForPush(readOnlyLedgerCand)).toBe(false)
-    expect(resolvePrimaryPushAction(readOnlyLedgerCand)).toBe('locked_readonly')
+    // Verified original attachment with `roundId: null` (e.g. proactive IM attachment) is directly pushable!
+    expect(canSelectCandidateForPush(directAttachmentLedgerCand)).toBe(true)
+    expect(resolvePrimaryPushAction(directAttachmentLedgerCand)).toBe('push_ready')
+
+    const noAttLedgerCand = makeCandidate({
+      uid: 'cand-no-att-ledger',
+      roundId: null,
+      attachment: {
+        kind: 'none',
+        verified: false,
+        localPath: null,
+        sha256: null,
+        filename: null
+      }
+    })
+    expect(canSelectCandidateForPush(noAttLedgerCand)).toBe(false)
+    expect(resolvePrimaryPushAction(noAttLedgerCand)).toBe('locked_no_attachment')
   })
 
   it('builds round filter options from both RoundSummary list and candidate roundIds', () => {

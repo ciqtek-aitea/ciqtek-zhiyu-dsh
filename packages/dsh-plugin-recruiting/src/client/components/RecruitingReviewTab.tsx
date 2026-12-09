@@ -800,6 +800,7 @@ export function RecruitingReviewTab({
         reviewerIds,
         account: accountName,
         title: groupTitle,
+        jobTitle: group.jobTitle,
         confirmedByUser: true
       })
     }
