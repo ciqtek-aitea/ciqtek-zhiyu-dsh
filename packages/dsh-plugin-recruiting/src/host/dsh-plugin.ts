@@ -66,10 +66,16 @@ import {
   saveReviewInputSchema,
   searchInputSchema,
   workbenchImportResumesInputSchema,
+  zhiyuPushInputSchema,
+  zhiyuReviewersInputSchema,
   type JobPromptGetToolResult,
   type SaveReviewToolResult,
   type WorkbenchImportResumesToolResult
 } from './tools.js'
+import type {
+  BotListReviewersResult,
+  BotPushBatchResult
+} from './services/zhiyu-push-service.js'
 
 /** Structural JSON value matching `@deepseek-ai/dsh-util-values`. */
 export type DshJsonValue =
@@ -252,14 +258,14 @@ export interface DshToolsModuleLike {
  * Guides DSH Agent to use the 10 native `recruit_*` read-only/local tools, respect saved 「岗位提示词」 and SQLite resumable pagination cursors, and preserve Strategy 2 & zero-write redlines.
  */
 const RECRUITING_SYSTEM_PROMPT_BASE = [
-  '## 知遇 · AI 招聘工作台操作规范（四平台统一完整读写 + 附件原件自动入库 + 岗位提示词优先 + 先读全文再打招呼 + 分批增量落盘 + 审阅台强制关联 + 抗上下文膨胀 + 策略 2 原件门禁）',
-  '1. 四平台（猎聘 `liepin` / BOSS直聘 `boss` / 智联招聘 `zhilian` / 前程无忧 `51job`）均已启用持久化内置浏览器与完整原生工具集（共 27 个工具，跨平台统一传 `platform: "liepin" | "boss" | "zhilian" | "51job"`）：只读与下载工具包括 `recruit_channel_whoami`、`recruit_channel_jobs`、`recruit_channel_quota`、`recruit_channel_recommend`、`recruit_channel_search`、`recruit_channel_inbox`、`recruit_channel_conversations`、`recruit_channel_history`、`recruit_channel_resume`、`recruit_channel_attachments`、`recruit_channel_download`、`recruit_channel_cursors`；受控沟通写工具包括 `recruit_channel_request_attachment`、`recruit_channel_send`、`recruit_channel_greet`、`recruit_channel_mark_read`（均默认 `execute: false` 预览，仅按用户明确指令传 `execute: true`）；审阅台工具包括 `recruit_round_save_review`、`recruit_job_prompt_get`、`recruit_workbench_import_resumes`（原 8 个 `recruit_liepin_*` 工具保持 100% 兼容）。',
+  '## 知遇 · AI 招聘工作台操作规范（四平台统一完整读写 + 附件原件自动入库 + 岗位提示词优先 + 先读全文再打招呼 + 分批增量落盘 + 审阅台强制关联 + 抗上下文膨胀 + 模式 B 受控直推知遇）',
+  '1. 四平台（猎聘 `liepin` / BOSS直聘 `boss` / 智联招聘 `zhilian` / 前程无忧 `51job`）与知遇/北森/钉钉已启用持久化内置浏览器与完整原生工具集（共 35 个工具，跨平台统一传 `platform: "liepin" | "boss" | "zhilian" | "51job"`）：只读与下载工具包括 `recruit_channel_whoami`、`recruit_channel_jobs`、`recruit_channel_quota`、`recruit_channel_recommend`、`recruit_channel_search`、`recruit_channel_inbox`、`recruit_channel_conversations`、`recruit_channel_history`、`recruit_channel_resume`、`recruit_channel_attachments`、`recruit_channel_download`、`recruit_channel_cursors`；受控沟通写工具包括 `recruit_channel_request_attachment`、`recruit_channel_send`、`recruit_channel_greet`、`recruit_channel_mark_read`（均默认 `execute: false` 预览，仅按用户明确指令传 `execute: true`）；审阅台与知遇工具包括 `recruit_round_save_review`、`recruit_job_prompt_get`、`recruit_job_prompt_save`、`recruit_workbench_import_resumes`、`recruit_zhiyu_reviewers`、`recruit_zhiyu_push`（以及北森/钉钉/CLI 工具与原 8 个 `recruit_liepin_*` 兼容工具）。',
   '2. 遵循用户明确指令（附件简历 vs 在线简历）与会话默认自动标已读：严格按用户任务目标执行——若用户明确要求收集/导入「附件简历原件」（PDF/Word），先调用 `recruit_channel_attachments` 核查已收附件，再调用 `recruit_channel_download` 下载原件（自动校验 SHA-256 并无损入库到「招聘审阅台」解锁 PDF 原件视图与知遇推送），若用户要求向候选人索要附件则调用 `recruit_channel_request_attachment`；若用户要求抓取/审阅「在线简历」，则调用 `recruit_channel_resume`；绝不擅自拦截或替代用户指定的抓取类型。另：CLI 封装层已默认开启「处理聊天即自动标已读」——只要成功调用单会话聊天工具（`recruit_channel_history` / `recruit_channel_attachments` / `recruit_channel_download` / `recruit_channel_request_attachment` / `recruit_channel_send`），宿主机即像真人点进聊天窗口一样默认自动把该会话未读消息置为已读（猎聘/BOSS/智联自动生效并回传 `autoMarkRead`；前程无忧因上游 CLI 暂未暴露 `mark-read` 自动跳过不报错），无需用户提示也无需重复手动调用 `recruit_channel_mark_read`。',
   '3. 审阅台强制关联红线（严禁绕开原生工具）：无论从推荐、搜索还是未读沟通/会话列表（`recruit_channel_inbox` / `recruit_channel_conversations` / `recruit_channel_history`）抓简历或下载附件，1~20 人小批量严禁手写 bash/node 脚本绕开原生工具，必须直接调用 `recruit_channel_resume` / `recruit_channel_download`（可配 `recruit_round_save_review`），让右侧「招聘审阅台」实时展示转动圆圈「正在抓取简历 / 正在下载附件简历原件」并逐人入库；若超大批量确实通过脚本调用 `recruit-<platform>.mjs resume/download --out <dir>`，完成后必须调用 `recruit_workbench_import_resumes` 导入审阅台，绝不可仅输出 `.md`/`.csv` 文件。',
   '4. 抗上下文膨胀硬规范（严禁源码翻找）：所有推荐/搜索/未读沟通/会话/聊天记录/简历/附件工具返回均已显式标准化并精简上下文；查询搜索筛选项请直接调用 `recruit_channel_search({ platform, schemaOnly: true })`；`recruit_channel_conversations` 支持 `action: "schema" | "filters" | "count" | "search" | "quick-greetings"` 及智联聊天筛选参数（`tab`、`tag`、`unread`、`jobId`、`keyword`、`messageType`、`contact`、`messageTime`、`chatStatus`），查聊天筛选项直接调 `action: "schema"`（离线零网络）。严禁调用 Shell/bash/grep/cat/read 去翻阅或检索 `recruiting-skills` 仓库源码（如 `store.mjs`、`cli/*.mjs`、`operations.mjs`）来猜测 `candidateRef` 或内部字段！',
   '5. 标准寻聘与逐页续翻节奏：先读审阅台岗位提示词（`recruit_job_prompt_get`，或核对 `recruit_channel_jobs` / `recruit_channel_recommend` / `recruit_channel_search` 自动附带的 `jobPrompt` / `configuredJobPrompts`）→ 严格遵循提示词中的业务侧重、关键词、加分项与淘汰项 → 每次先翻 1 页 → 列表卡片摘要（`cardSummary` / `summary`）仅用于定位、去重与宽召回初滤，严禁仅凭卡片摘要下推荐结论或打招呼；所有拟打招呼人选一律必须先调用单人 `recruit_channel_resume`（猎聘与 51job 传 `execute: true`；严禁批量查看）读取在线简历全部内容（自动 100% 无损归档至 `platform:uid` 人才库），对照「岗位提示词」审完完整正文确认合适后，再调用 `recruit_channel_greet({ execute: true, ... })`（未读全文会被插件跨四平台硬拦截）→ 若本页合适人选不足，传 `resume: true` 逐页续翻下一页直至满足目标或 `exhausted: true`；随时可用 `recruit_channel_cursors` / `recruit_liepin_cursors` 离线核对或重置游标。',
   '6. 审阅台分批增量落盘规范：`recruit_round_save_review` 默认按 `uid` 增量合并落盘（`mergeMode: "merge"`，传对应 `platform`），绝不覆盖同轮已保存候选人；每次调用最多落盘 5 位候选人（建议 3–5 人/批分批保存），严禁一次性塞入 10–20 人导致模型输出 token 截断！',
-  '7. 严守 4 条全平台底层红线：① 严禁通过任何工具或代码反向写入浏览器 Cookie（`cookies.set` / `setCookies`）；② 严禁仅凭卡片摘要打招呼，四平台所有 `recruit_channel_greet` / `greet --execute` / `contact-batch --execute` / `round contacts --execute` 必须先读取并归档对应平台候选人完整在线简历全文（否则插件硬拦截 `LIEPIN_FULL_RESUME_REQUIRED_BEFORE_GREET` / `BOSS_FULL_RESUME_REQUIRED_BEFORE_GREET` / `ZHILIAN_FULL_RESUME_REQUIRED_BEFORE_GREET` / `51JOB_FULL_RESUME_REQUIRED_BEFORE_GREET`）；③ 审阅台落盘每条 `sourceQuote` 必须逐字摘自简历原文，未体现的学历/院校/年限写入 `gaps` 标明「简历未体现/待核实」，绝不编造；④ 知遇推送（`screening_upload_batch` / `screening_upload_material`）严禁静默调用，须由 HR 在「招聘审阅台」经策略 2 本人原件门禁预览确认后触发。',
+  '7. 严守 4 条全平台底层红线：① 严禁通过任何工具或代码反向写入浏览器 Cookie（`cookies.set` / `setCookies`）；② 严禁仅凭卡片摘要打招呼，四平台所有 `recruit_channel_greet` / `greet --execute` / `contact-batch --execute` / `round contacts --execute` 必须先读取并归档对应平台候选人完整在线简历全文（否则插件硬拦截 `LIEPIN_FULL_RESUME_REQUIRED_BEFORE_GREET` / `BOSS_FULL_RESUME_REQUIRED_BEFORE_GREET` / `ZHILIAN_FULL_RESUME_REQUIRED_BEFORE_GREET` / `51JOB_FULL_RESUME_REQUIRED_BEFORE_GREET`）；③ 审阅台落盘每条 `sourceQuote` 必须逐字摘自简历原文，未体现的学历/院校/年限写入 `gaps` 标明「简历未体现/待核实」，绝不编造；④ 知遇推送受控模式 B（严禁无指令静默推知遇）：禁止未经 HR 明确指令擅自推知遇，也严禁绕过原生工具调用 `screening_upload_batch` / `screening_upload_material`；当 HR 明确要求上传知遇发起业务筛选并点名具体面试官时，先调 `recruit_zhiyu_reviewers` 核验唯一面试官、核验全员具备已通过 SHA-256 核验的本人附件原件，全部满足即可直接调用 `recruit_zhiyu_push({ execute: true, confirmedByUser: true, ... })` 推送并返回知遇批次链接；一旦遇到重名面试官、未点名面试官、任一人缺少已核原件、或电脑端知遇 OneID 未授权（`ZHIYU_AUTH_REQUIRED`），必须停下并向 HR 清晰列出卡点（就绪 vs 缺原件人选 / 重名面试官的部门与工号 / 引导去左侧「知遇」页完成一次设备码授权）请示确认后再继续。外部钉钉用人部门会话（`[DINGTALK_HM_SESSION]`）硬禁止调用知遇面试官检索与推送工具。',
   '8. 对 HR 的极简业务汇报铁律：① 结论先行，默认 ≤ 5 行说清结果与卡点，不写长篇工程流水账；② 只说业务人话，正文严禁吐出 `requestId`、`jobId`、`execute: true`、接口分页限制、本地预算公式、元数据、UUID 等底层细节；③ 登录正常与额度无变化时不报平安，严禁附带「另外说明：本次未评分/未打招呼/未落盘」类免责声明；④ 全量明细与原文依据沉淀在「校准台」，聊天里只提 Top 3~5 或关键名单，HR 追问再展开；⑤ 结尾给 1 句顺手的下一步主动建议。'
 ] as const
 
@@ -311,6 +317,65 @@ export function evaluateDispatcherReplyModeGuard(
       code: 'DISPATCHER_DIRECT_REPLY_FORBIDS_REPORT_TO_ME',
       reason:
         '当前用户已关闭「总控统一回复」模式（要求专员完成后直接回复用户）。请立即用相同内容重新调用 bot_send_message，不要传 report_to: "me"（省略 report_to 或显式传 report_to: "thread"），让对应专员直接把结果回复在对话里。'
+    }
+  }
+  return { allowed: true }
+}
+
+export const DINGTALK_HM_SESSION_MARKER = '[DINGTALK_HM_SESSION]'
+
+export const DINGTALK_HM_FORBIDDEN_ZHIYU_TOOLS = new Set([
+  'recruit_zhiyu_reviewers',
+  'recruit_zhiyu_push'
+])
+
+/**
+ * Safe bounded-depth detector for the `[DINGTALK_HM_SESSION]` external Hiring Manager envelope
+ * inside DSH `session/event` payloads or tool execution context objects.
+ */
+export function hasDingTalkHmSessionMarker(
+  value: unknown,
+  depth = 0,
+  seen: WeakSet<object> = new WeakSet()
+): boolean {
+  if (depth > 6 || value == null) return false
+  if (typeof value === 'string') {
+    return value.includes(DINGTALK_HM_SESSION_MARKER)
+  }
+  if (typeof value !== 'object') return false
+  if (seen.has(value)) return false
+  seen.add(value)
+  if (Array.isArray(value)) {
+    for (const item of value) {
+      if (hasDingTalkHmSessionMarker(item, depth + 1, seen)) return true
+    }
+    return false
+  }
+  const obj = value as Record<string, unknown>
+  for (const key of Object.keys(obj)) {
+    if (key === 'signal' || key === 'logger' || key === 'ctx') continue
+    if (hasDingTalkHmSessionMarker(obj[key], depth + 1, seen)) return true
+  }
+  return false
+}
+
+/**
+ * Code-level hard guard forbidding Zhiyu reviewer search & push tools inside external
+ * DingTalk Hiring Manager sessions (`[DINGTALK_HM_SESSION]`).
+ */
+export function evaluateDingTalkHmToolGuard(
+  toolName: string,
+  isDingTalkHmSession: boolean
+): { allowed: true } | { allowed: false; code: string; reason: string } {
+  if (!isDingTalkHmSession) {
+    return { allowed: true }
+  }
+  if (DINGTALK_HM_FORBIDDEN_ZHIYU_TOOLS.has(toolName.trim())) {
+    return {
+      allowed: false,
+      code: 'DINGTALK_HM_ZHIYU_FORBIDDEN',
+      reason:
+        '安全隔离红线：外部钉钉用人部门会话（[DINGTALK_HM_SESSION]）禁止调用知遇面试官检索与知遇推送工具；请由 HR 在知遇桌面/手机工作台内部对话中触发。'
     }
   }
   return { allowed: true }
@@ -441,6 +506,147 @@ export const IMPORT_RESUMES_OUTPUT_SCHEMA: DshValueSchemaSpec = {
       required: true,
       items: { type: 'string' }
     }
+  }
+}
+
+/** Strict DSH ValueSchemaSpec for `recruit_zhiyu_reviewers` output (explicit `additionalProperties: false`). */
+export const ZHIYU_REVIEWERS_OUTPUT_SCHEMA: DshValueSchemaSpec = {
+  type: 'object',
+  additionalProperties: false,
+  properties: {
+    ok: { type: 'boolean', required: true },
+    code: { oneOf: [{ type: 'string' }, { type: 'null' }], required: true },
+    message: { oneOf: [{ type: 'string' }, { type: 'null' }], required: true },
+    query: { type: 'string', required: true },
+    total: { type: 'integer', required: true },
+    uniqueMatch: { type: 'boolean', required: true },
+    ambiguous: { type: 'boolean', required: true },
+    reviewers: {
+      type: 'array',
+      required: true,
+      items: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          id: { type: 'string', required: true },
+          name: { type: 'string', required: true },
+          department: { type: 'string', required: true },
+          title: { type: 'string', required: true },
+          employeeNo: { type: 'string', required: true }
+        }
+      }
+    }
+  }
+}
+
+/** Strict DSH ValueSchemaSpec for `recruit_zhiyu_push` output (explicit `additionalProperties: false`). */
+export const ZHIYU_PUSH_OUTPUT_SCHEMA: DshValueSchemaSpec = {
+  type: 'object',
+  additionalProperties: false,
+  properties: {
+    ok: { type: 'boolean', required: true },
+    mode: {
+      type: 'string',
+      enum: ['preview', 'pushed', 'idempotent_replay', 'blocked', 'unknown'],
+      required: true
+    },
+    code: { oneOf: [{ type: 'string' }, { type: 'null' }], required: true },
+    message: { type: 'string', required: true },
+    exitCode: { oneOf: [{ type: 'integer' }, { type: 'null' }], required: true },
+    idempotent: { type: 'boolean', required: true },
+    platform: { type: 'string', required: true },
+    roundId: { type: 'string', required: true },
+    jobTitle: { type: 'string', required: true },
+    title: { type: 'string', required: true },
+    account: { type: 'string', required: true },
+    requestId: { type: 'string', required: true },
+    reviewerIds: {
+      type: 'array',
+      required: true,
+      items: { type: 'string' }
+    },
+    zhiyuAuthenticated: { type: 'boolean', required: true },
+    canExecute: { type: 'boolean', required: true },
+    batchId: { oneOf: [{ type: 'string' }, { type: 'null' }], required: true },
+    batchUrl: { oneOf: [{ type: 'string' }, { type: 'null' }], required: true },
+    readyCandidates: {
+      type: 'array',
+      required: true,
+      items: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          uid: { type: 'string', required: true },
+          requestedUid: { type: 'string', required: true },
+          name: { type: 'string', required: true },
+          filename: { type: 'string', required: true },
+          sha256: { type: 'string', required: true },
+          sizeBytes: { type: 'integer', required: true },
+          pushStatus: { type: 'string', required: true }
+        }
+      }
+    },
+    missingOriginalCandidates: {
+      type: 'array',
+      required: true,
+      items: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          uid: { type: 'string', required: true },
+          requestedUid: { type: 'string', required: true },
+          name: { type: 'string', required: true },
+          reason: { type: 'string', required: true },
+          detailCode: { type: 'string', required: true }
+        }
+      }
+    },
+    lockedUnknownCandidates: {
+      type: 'array',
+      required: true,
+      items: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          uid: { type: 'string', required: true },
+          requestedUid: { type: 'string', required: true },
+          name: { type: 'string', required: true },
+          requestId: { oneOf: [{ type: 'string' }, { type: 'null' }], required: true },
+          reason: { type: 'string', required: true }
+        }
+      }
+    },
+    inProgressCandidates: {
+      type: 'array',
+      required: true,
+      items: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          uid: { type: 'string', required: true },
+          requestedUid: { type: 'string', required: true },
+          name: { type: 'string', required: true },
+          requestId: { oneOf: [{ type: 'string' }, { type: 'null' }], required: true }
+        }
+      }
+    },
+    alreadyPushedCandidates: {
+      type: 'array',
+      required: true,
+      items: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          uid: { type: 'string', required: true },
+          requestedUid: { type: 'string', required: true },
+          name: { type: 'string', required: true },
+          batchId: { oneOf: [{ type: 'string' }, { type: 'null' }], required: true },
+          batchUrl: { oneOf: [{ type: 'string' }, { type: 'null' }], required: true },
+          requestId: { oneOf: [{ type: 'string' }, { type: 'null' }], required: true }
+        }
+      }
+    },
+    nextStep: { type: 'string', required: true }
   }
 }
 
@@ -5328,6 +5534,127 @@ export function buildRecruitingDshToolSpecs(
         kind: 'other',
         rawInput: args
       })
+    },
+    {
+      name: 'recruit_zhiyu_reviewers',
+      description:
+        '只读检索知遇平台业务面试官（复用本机知遇 OneID 设备码 Token），返回唯一命中标识 uniqueMatch、重名标识 ambiguous 及面试官列表（id/name/department/title/employeeNo）；未授权时返回 ZHIYU_AUTH_REQUIRED（绝不伪装为空列表）。外部钉钉用人部门会话禁止调用。',
+      environment: 'independent',
+      timeoutMs: 30_000,
+      isConcurrencySafe: () => true,
+      parameters: {
+        query: {
+          type: 'string',
+          required: true,
+          description: '面试官姓名、部门或工号检索关键词。'
+        },
+        limit: {
+          type: 'integer',
+          description: '可选返回上限（1~50），total 始终反映实际命中总数以便识别重名。'
+        }
+      },
+      output: {
+        schema: ZHIYU_REVIEWERS_OUTPUT_SCHEMA,
+        render: renderJsonText
+      },
+      execute: async (args) => {
+        const parsed = zhiyuReviewersInputSchema.safeParse(args)
+        if (!parsed.success) {
+          throw new ToolArgsErrorCtor(parsed.error.issues.map((i) => `${i.path.join('.')}: ${i.message}`))
+        }
+        const res = (await host.toolRegistry.invokeTool(
+          'recruit_zhiyu_reviewers',
+          parsed.data as Record<string, unknown>
+        )) as BotListReviewersResult
+        return toLosslessJson(res)
+      },
+      presentCall: (args) => ({
+        card: 'generic',
+        title: `检索知遇面试官：${String(args.query ?? '')}`,
+        kind: 'other',
+        rawInput: args
+      })
+    },
+    {
+      name: 'recruit_zhiyu_push',
+      description:
+        '受控将候选人推送至知遇平台发起业务筛选（模式 B）：默认 execute=false 仅返回完整推送预览与逐人策略 2 本人原件 SHA-256 核验状态（0 网络写入）；仅在 HR 明确要求上传知遇、点名唯一面试官且全员具备已核本人原件时传 execute=true 与 confirmedByUser=true 执行推送，自动支持 roundId 省略生成直推轮次、猎聘 lp_*↔user:* 别名解析、退出码 4 未知态锁死与校准台 SSE 状态同步。外部钉钉会话禁止调用。',
+      environment: 'independent',
+      timeoutMs: 90_000,
+      isConcurrencySafe: () => false,
+      parameters: {
+        platform: {
+          type: 'string',
+          required: true,
+          enum: ['liepin', 'boss', 'zhilian', '51job'],
+          description: '候选人来源招聘平台：liepin / boss / zhilian / 51job。'
+        },
+        candidateUids: {
+          type: 'array',
+          required: true,
+          items: { type: 'string' },
+          description: '待推候选人 UID 列表（1~50 人，自动兼容猎聘 lp_* 与 user:* 别名解析）。'
+        },
+        reviewerIds: {
+          type: 'array',
+          required: true,
+          items: { type: 'string' },
+          description: '知遇业务面试官 ID 列表（1~20 位，须来自 recruit_zhiyu_reviewers 的真实 OneID id）。'
+        },
+        roundId: {
+          type: 'string',
+          description: '可选评审轮次 ID；省略时自动按 (platform, jobTitle) 生成规范直推轮次 direct-push-<platform>-<hash>。'
+        },
+        jobTitle: {
+          type: 'string',
+          description: '可选岗位名称（用于直推轮次与知遇批次标题）。'
+        },
+        title: {
+          type: 'string',
+          description: '可选自定义知遇批次标题。'
+        },
+        account: {
+          type: 'string',
+          description: '可选渠道账号名；省略时优先取本渠道已核验账号名，兜底为 <platform>-account。'
+        },
+        reportMarkdown: {
+          type: 'string',
+          description: '可选推送批次摘要说明 Markdown。'
+        },
+        requestId: {
+          type: 'string',
+          description: '可选固定幂等键；省略时自动按候选人+面试官+轮次生成确定性幂等键，遇退出码 4 未知态严禁换键重发。'
+        },
+        execute: {
+          type: 'boolean',
+          description: '是否真实执行知遇写入（默认 false 仅预览，0 网络写入；模式 B 执行传 true）。'
+        },
+        confirmedByUser: {
+          type: 'boolean',
+          description: '当 execute=true 时必填 true，代表 HR 已在对话中明确指示上传知遇或确认过推送预览。'
+        }
+      },
+      output: {
+        schema: ZHIYU_PUSH_OUTPUT_SCHEMA,
+        render: renderJsonText
+      },
+      execute: async (args) => {
+        const parsed = zhiyuPushInputSchema.safeParse(args)
+        if (!parsed.success) {
+          throw new ToolArgsErrorCtor(parsed.error.issues.map((i) => `${i.path.join('.')}: ${i.message}`))
+        }
+        const res = (await host.toolRegistry.invokeTool(
+          'recruit_zhiyu_push',
+          parsed.data as Record<string, unknown>
+        )) as BotPushBatchResult
+        return toLosslessJson(res)
+      },
+      presentCall: (args) => ({
+        card: 'generic',
+        title: `${args.execute === true ? '推送知遇发起业务筛选' : '预览知遇推送清单'}：${String(args.jobTitle ?? args.platform ?? '')}`,
+        kind: 'other',
+        rawInput: args
+      })
     }
   ]
 }
@@ -5464,7 +5791,13 @@ export function createRecruitingDshTools(
     const originalExecute = spec.execute
     return dshTools.defineTool({
       ...spec,
-      execute: (args, exec) => {
+      execute: async (args, exec) => {
+        const hmDecision = evaluateDingTalkHmToolGuard(spec.name, hasDingTalkHmSessionMarker(exec))
+        if (!hmDecision.allowed) {
+          const err = new Error(hmDecision.reason) as Error & { code?: string }
+          err.code = hmDecision.code
+          throw err
+        }
         const sessionId = extractSessionIdFromExec(exec)
         const argPlat =
           typeof args.platform === 'string' &&
@@ -5634,6 +5967,13 @@ export async function apply(
 
   // 2. Register monotonic hard guard (`ctx.tools.guard`) — cannot be overridden by downstream plugins
   const domainResolver = host.commissionRuntimeManager.getDomainResolver()
+  const activeDingTalkHmSessions = new Set<string>()
+
+  const isActiveDingTalkHmExec = (exec: DshToolExecution, sessionId: string | null): boolean => {
+    if (sessionId && activeDingTalkHmSessions.has(sessionId)) return true
+    if (!sessionId && activeDingTalkHmSessions.has('__default__')) return true
+    return hasDingTalkHmSessionMarker(exec)
+  }
 
   ctx.effect(
     () =>
@@ -5644,6 +5984,23 @@ export async function apply(
             : undefined
         const execSessionId = extractSessionIdFromExec(exec)
         const callerDomain = domainResolver.resolveSessionDomain(execSessionId)
+
+        // Hard code-level boundary: external DingTalk HM sessions (`[DINGTALK_HM_SESSION]`)
+        // are strictly forbidden from querying Zhiyu reviewers or pushing candidates to Zhiyu.
+        const hmGuardDecision = evaluateDingTalkHmToolGuard(
+          exec.name,
+          isActiveDingTalkHmExec(exec, execSessionId)
+        )
+        if (!hmGuardDecision.allowed) {
+          return {
+            reason: hmGuardDecision.reason,
+            info: {
+              name: 'RecruitingPolicyError',
+              code: hmGuardDecision.code,
+              reason: hmGuardDecision.reason
+            }
+          }
+        }
 
         // Hard cross-domain boundary: never let recruiting team (@zp/specialists) dispatch to
         // Sales Commission Bot, nor let Sales Commission Bot send messages to recruiting bots.
@@ -5791,6 +6148,24 @@ export async function apply(
 
           const execSessionIdForGuard = extractSessionIdFromExec(exec)
           const callerDomain = domainResolver.resolveSessionDomain(execSessionIdForGuard)
+
+          // Hard code-level boundary: external DingTalk HM sessions (`[DINGTALK_HM_SESSION]`)
+          // are strictly forbidden from querying Zhiyu reviewers or pushing candidates to Zhiyu.
+          const hmGuardDecision = evaluateDingTalkHmToolGuard(
+            exec.name,
+            isActiveDingTalkHmExec(exec, execSessionIdForGuard)
+          )
+          if (!hmGuardDecision.allowed) {
+            return {
+              kind: 'deny',
+              reason: hmGuardDecision.reason,
+              info: {
+                name: 'RecruitingPolicyError',
+                code: hmGuardDecision.code,
+                reason: hmGuardDecision.reason
+              }
+            }
+          }
 
           // Hard cross-domain boundary between Recruiting Team and Sales Commission Specialist
           const crossDomainDecision = evaluateCrossDomainBotMessageGuard(
@@ -6116,6 +6491,10 @@ export async function apply(
     () =>
       ctx.on('session/event', (...listenerArgs: unknown[]) => {
         const { eventType, sessionId, turnId } = extractSessionEventPayload(listenerArgs)
+        const hmKey = sessionId ?? '__default__'
+        if (hasDingTalkHmSessionMarker(listenerArgs)) {
+          activeDingTalkHmSessions.add(hmKey)
+        }
         // Sales Commission sessions live in an isolated domain: NEVER lock HR's recruiting browsers
         // or pollute recruiting capture batches when the HR talks to the Commission Bot.
         if (sessionId && domainResolver.isCommissionSession(sessionId)) {
@@ -6144,12 +6523,14 @@ export async function apply(
         ) {
           const hadTrackedTurns = activeSessionTurns.size > 0
           if (sessionId) {
+            activeDingTalkHmSessions.delete(sessionId)
             const deletedExact = activeSessionTurns.delete(sessionId)
             if (!deletedExact) {
               activeSessionTurns.delete('__default__')
             }
             host.captureBatchStore.endTurn(sessionId)
           } else {
+            activeDingTalkHmSessions.clear()
             activeSessionTurns.clear()
             host.captureBatchStore.clearAllTurns()
           }
@@ -6177,9 +6558,11 @@ export async function apply(
   const handleDisposedSession = (...listenerArgs: unknown[]) => {
     const { sessionId } = extractSessionEventPayload(listenerArgs)
     if (sessionId) {
+      activeDingTalkHmSessions.delete(sessionId)
       activeSessionTurns.delete(sessionId)
       host.captureBatchStore.endTurn(sessionId)
     } else {
+      activeDingTalkHmSessions.clear()
       activeSessionTurns.clear()
       host.captureBatchStore.clearAllTurns()
     }
@@ -6536,6 +6919,7 @@ export async function apply(
       }
       activeShellIngestors.clear()
       activeSessionTurns.clear()
+      activeDingTalkHmSessions.clear()
       activeTurnSessionId = null
       host.captureBatchStore.clearAllTurns()
       for (const cleanup of [...activeSseCleanups]) {

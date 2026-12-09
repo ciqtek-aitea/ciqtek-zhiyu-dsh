@@ -31,6 +31,12 @@ import { extractLivePlatformJobs, JobPromptStore } from './services/job-prompt-s
 import type { CliExecutionResult, NodeCliRunner } from './services/node-cli-runner.js'
 import { ingestResumeJsonFiles } from './services/shell-resume-ingestor.js'
 import { TalentPoolStore } from './services/talent-pool-store.js'
+import type { ZhiyuClient } from './services/zhiyu-client.js'
+import {
+  ZhiyuPushService,
+  type BotListReviewersResult,
+  type BotPushBatchResult
+} from './services/zhiyu-push-service.js'
 
 export interface RecruitingToolDefinition<TOutputInput = Record<string, unknown>, TOutput = unknown> {
   name: string
@@ -47,6 +53,8 @@ export interface RecruitingToolsDependencies {
   talentPoolStore?: TalentPoolStore
   captureBatchStore?: CaptureBatchStore
   jobPromptStore?: JobPromptStore
+  zhiyuClient?: ZhiyuClient
+  zhiyuPushService?: ZhiyuPushService
 }
 
 export const whoamiInputSchema = z.object({}).strict().default({})
@@ -287,6 +295,31 @@ export const workbenchImportResumesInputSchema = z.object({
   paths: z.array(z.string().trim().min(1)).min(1),
   jobTitle: z.string().trim().min(1).optional(),
   roundId: z.string().trim().min(1).optional()
+})
+
+export const zhiyuReviewersInputSchema = z.object({
+  query: z.string().trim().min(1, '请提供面试官姓名、部门或工号检索关键词'),
+  limit: z.number().int().min(1).max(50).optional()
+})
+
+export const zhiyuPushInputSchema = z.object({
+  platform: platformIdSchema,
+  candidateUids: z
+    .array(z.string().trim().min(1))
+    .min(1, '请至少提供 1 位候选人 UID')
+    .max(50, '单次最多推送 50 位候选人'),
+  reviewerIds: z
+    .array(z.string().trim().min(1))
+    .min(1, '请至少提供 1 位来自 recruit_zhiyu_reviewers 的真实面试官 ID')
+    .max(20, '单次最多指定 20 位面试官'),
+  roundId: z.string().trim().min(1).max(120).optional(),
+  jobTitle: z.string().trim().min(1).max(200).optional(),
+  title: z.string().trim().min(1).max(200).optional(),
+  account: z.string().trim().min(1).max(120).optional(),
+  reportMarkdown: z.string().optional(),
+  requestId: z.string().trim().min(1).max(160).optional(),
+  execute: z.boolean().optional().default(false),
+  confirmedByUser: z.boolean().optional().default(false)
 })
 
 export interface WorkbenchImportResumesToolResult {
@@ -689,8 +722,23 @@ async function attachPromptToLiepinCandidatePayload(
 export function createRecruitingToolRegistry(
   deps: RecruitingToolsDependencies
 ): RecruitingToolRegistry {
-  const { cliRunner, coordinator, configStore, talentPoolStore, captureBatchStore } = deps
+  const { cliRunner, coordinator, configStore, talentPoolStore, captureBatchStore, zhiyuClient } =
+    deps
   const jobPromptStore = deps.jobPromptStore ?? new JobPromptStore({ configStore })
+  const effectiveTalentPoolStore = talentPoolStore ?? new TalentPoolStore({ configStore })
+  const effectiveCaptureBatchStore =
+    captureBatchStore ?? new CaptureBatchStore({ configStore, talentPoolStore: effectiveTalentPoolStore })
+  const zhiyuPushService =
+    deps.zhiyuPushService ??
+    (zhiyuClient
+      ? new ZhiyuPushService({
+          configStore,
+          talentPoolStore: effectiveTalentPoolStore,
+          captureBatchStore: effectiveCaptureBatchStore,
+          zhiyuClient,
+          coordinator
+        })
+      : undefined)
 
   const whoamiTool: RecruitingToolDefinition<z.infer<typeof whoamiInputSchema>> = {
     name: 'recruit_liepin_whoami',
@@ -2148,6 +2196,88 @@ export function createRecruitingToolRegistry(
     }
   }
 
+  const zhiyuReviewersTool: RecruitingToolDefinition<
+    z.infer<typeof zhiyuReviewersInputSchema>,
+    BotListReviewersResult
+  > = {
+    name: 'recruit_zhiyu_reviewers',
+    description:
+      '只读检索知遇平台业务面试官（复用本机知遇 OneID 设备码 Token），返回唯一命中标识 uniqueMatch、重名提示 ambiguous 及面试官 ID/部门/职级/工号；若未授权返回 ZHIYU_AUTH_REQUIRED。外部钉钉会话禁止调用。',
+    readOnly: true,
+    inputSchema: zhiyuReviewersInputSchema,
+    execute: async (input) => {
+      if (!zhiyuPushService) {
+        return {
+          ok: false,
+          code: 'ZHIYU_CLIENT_NOT_CONFIGURED',
+          message: '知遇客户端尚未初始化，无法检索面试官。',
+          query: input.query.trim(),
+          total: 0,
+          uniqueMatch: false,
+          ambiguous: false,
+          reviewers: []
+        }
+      }
+      return zhiyuPushService.listReviewersForBot({
+        query: input.query,
+        limit: input.limit
+      })
+    }
+  }
+
+  const zhiyuPushTool: RecruitingToolDefinition<
+    z.infer<typeof zhiyuPushInputSchema>,
+    BotPushBatchResult
+  > = {
+    name: 'recruit_zhiyu_push',
+    description:
+      '受控将候选人推送至知遇平台发起业务筛选（模式 B）：默认 execute=false 仅返回推送预览与逐人策略 2 本人原件 SHA-256 核验结果（0 网络写入）；仅在 HR 明确要求上传知遇且全员具备已核本人原件、面试官唯一命中时传 execute=true 与 confirmedByUser=true 执行推送，同步更新校准台并广播 SSE。',
+    readOnly: false,
+    inputSchema: zhiyuPushInputSchema,
+    execute: async (input) => {
+      if (!zhiyuPushService) {
+        return {
+          ok: false,
+          mode: 'blocked',
+          code: 'ZHIYU_CLIENT_NOT_CONFIGURED',
+          message: '知遇客户端尚未初始化，无法推送知遇。',
+          exitCode: null,
+          idempotent: false,
+          platform: input.platform,
+          roundId: input.roundId ?? `direct-push-${input.platform}-general`,
+          jobTitle: input.jobTitle ?? '招聘筛选',
+          title: input.title ?? `${input.platform}-招聘筛选`,
+          account: input.account ?? `${input.platform}-account`,
+          requestId: input.requestId ?? 'unconfigured',
+          reviewerIds: input.reviewerIds,
+          zhiyuAuthenticated: false,
+          canExecute: false,
+          batchId: null,
+          batchUrl: null,
+          readyCandidates: [],
+          missingOriginalCandidates: [],
+          lockedUnknownCandidates: [],
+          inProgressCandidates: [],
+          alreadyPushedCandidates: [],
+          nextStep: '请检查知遇插件初始化配置。'
+        }
+      }
+      return zhiyuPushService.previewOrExecuteBotPush({
+        platform: input.platform,
+        candidateUids: input.candidateUids,
+        reviewerIds: input.reviewerIds,
+        roundId: input.roundId,
+        jobTitle: input.jobTitle,
+        title: input.title,
+        account: input.account,
+        reportMarkdown: input.reportMarkdown,
+        requestId: input.requestId,
+        execute: input.execute,
+        confirmedByUser: input.confirmedByUser
+      })
+    }
+  }
+
   const tools = [
     whoamiTool,
     jobsTool,
@@ -2175,7 +2305,9 @@ export function createRecruitingToolRegistry(
     channelRequestAttachmentTool,
     channelSendTool,
     channelGreetTool,
-    channelMarkReadTool
+    channelMarkReadTool,
+    zhiyuReviewersTool,
+    zhiyuPushTool
   ] as unknown as readonly RecruitingToolDefinition<unknown, unknown>[]
 
   const toolMap = new Map<string, RecruitingToolDefinition<unknown, unknown>>()

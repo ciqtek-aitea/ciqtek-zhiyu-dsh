@@ -446,6 +446,18 @@ export class ZhiyuClient {
     return this.callSkillTool('screening_identity', {})
   }
 
+  async listReviewers(params: {
+    query: string
+    page?: number
+    limit?: number
+  }): Promise<ZhiyuReviewer[]> {
+    const reviewers = await this.searchReviewers(params.query, params.page ?? 1)
+    if (params.limit !== undefined && Number.isFinite(params.limit) && params.limit > 0) {
+      return reviewers.slice(0, Math.trunc(params.limit))
+    }
+    return reviewers
+  }
+
   async searchReviewers(query: string, page = 1): Promise<ZhiyuReviewer[]> {
     const trimmed = query.trim()
     if (!trimmed) return []
@@ -581,7 +593,7 @@ export class ZhiyuClient {
       sourceBatchId,
       sourceRunId,
       title,
-      account: params.account || 'liepin-account',
+      account: params.account?.trim() || `${params.platform}-account`,
       candidateUids: selectedCandidates.map((c) => c.uid),
       reviewerIds: uniqueReviewerIds,
       materialIds: existingTx?.materialIds ? { ...existingTx.materialIds } : {},

@@ -1062,7 +1062,7 @@ describe('Complete Native Chat & Original Attachment Tools', () => {
     const host = createRecruitingHostPlugin({ hrWorkspace: path.join(dir, 'workbench') })
     try {
       const specs = buildRecruitingDshToolSpecs(host, createFallbackDshToolsModule().ToolArgsError)
-      expect(specs).toHaveLength(33)
+      expect(specs).toHaveLength(35)
       for (const spec of specs) {
         expect(() => assertExplicitAdditionalProperties(spec.output.schema, spec.name)).not.toThrow()
         for (const [paramName, paramSpec] of Object.entries(spec.parameters)) {
@@ -1072,7 +1072,7 @@ describe('Complete Native Chat & Original Attachment Tools', () => {
         }
       }
       const compiled = createRecruitingDshTools(host, createFallbackDshToolsModule())
-      expect(compiled).toHaveLength(33)
+      expect(compiled).toHaveLength(35)
       for (const tool of compiled) {
         expect(tool.output.schema).toHaveProperty('additionalProperties', false)
       }
