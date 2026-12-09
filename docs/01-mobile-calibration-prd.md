@@ -1,6 +1,6 @@
 # PRD：知遇 DSH 手机端「招聘工作台」全套闭环（校准台 + 知遇 · 看简历 / PDF 原件 / 校准 / 推知遇）
 
-- **项目仓库**：`ciqtek-zhiyu-dsh`（独立分支 `feat/mobile-calibration`，工作树 `/Users/zhupeng/orca/workspaces/ciqtek-zhiyu-dsh/mobile-calibration`）
+- **项目仓库**：`ciqtek-zhiyu-dsh`（独立开发分支 `feat/mobile-calibration`）
 - **版本**：v1.1（Stage 1 PRD — 已纳入「知遇」内嵌工作台，Gate 1 待审批）
 - **形态**：[x] 可上线全栈功能交付（Flutter iOS+Android 手机端 `apps/mobile` + 公网中继与本机代理 `services/relay-gateway` + 桌面招聘插件 `packages/dsh-plugin-recruiting`）
 - **是否包含面向用户的界面（UI Flag）**：**是（新增移动端核心高频多页交互界面：统一底部 Tab 含顶部「校准台 | 知遇」双段切换、校准台名单页、候选人详情与完整在线简历页、App 内置无外泄 PDF/图片预览页、推知遇人工确认抽屉、以及 App 内嵌「知遇」移动工作台容器）—— Gate 1 通过后触发 Stage 1.5 三模型 UI/UX 比稿（`UI设计师-GPT` / `UI设计师-Gemini` / `UI设计师-ZCode`），经主人亲自比稿拍板定稿后再进入 Stage 2 技术方案与全栈开发。**

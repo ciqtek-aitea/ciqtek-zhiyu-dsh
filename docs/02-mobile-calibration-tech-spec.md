@@ -1,6 +1,6 @@
 # Tech Spec & Eval：知遇 DSH 手机端「校准台 + 知遇」全套闭环
 
-- **项目仓库**：`ciqtek-zhiyu-dsh`（独立分支 `feat/mobile-calibration`，工作树 `/Users/zhupeng/orca/workspaces/ciqtek-zhiyu-dsh/mobile-calibration`）
+- **项目仓库**：`ciqtek-zhiyu-dsh`（独立开发分支 `feat/mobile-calibration`）
 - **版本**：v1.0（Stage 2 Tech Spec & Eval — Gate 2 待审批）
 - **前置已定稿文档**：
   - PRD：`docs/01-mobile-calibration-prd.md`（v1.1，Gate 1 已批准）
