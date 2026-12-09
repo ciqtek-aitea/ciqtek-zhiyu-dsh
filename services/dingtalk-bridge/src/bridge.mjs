@@ -304,10 +304,12 @@ export class DingTalkHmBridge {
       return { ok: false, blocked: 'allowlist' }
     }
 
-    // 3. Attach real-time "🤔思考中" emotion status pill under user's message immediately (best-effort)
+    // 3. Attach real-time "🤔思考中" emotion status pill & launch live Streaming AI Card immediately
     const thinkingEmotion = '🤔思考中'
     const doneEmotion = '安排上👌'
     let emotionAttached = false
+    let activeCardTrackId = ''
+
     if (typeof this.dingtalkApi.replyEmotion === 'function' && msg.msgId && msg.conversationId) {
       try {
         await this.dingtalkApi.replyEmotion({
@@ -319,6 +321,22 @@ export class DingTalkHmBridge {
       } catch (err) {
         this.logger.warn(
           `[dingtalk-bridge] replyEmotion(${thinkingEmotion}) skipped: ${redactDingTalkSecrets(err?.message || String(err), this.dingtalkApi.getSecretsForRedaction())}`
+        )
+      }
+    }
+
+    if (typeof this.dingtalkApi.createAndDeliverAiCard === 'function') {
+      try {
+        const cardRes = await this.dingtalkApi.createAndDeliverAiCard({
+          conversationType: msg.conversationType,
+          staffId: msg.hmStaffId,
+          openConversationId: msg.conversationId,
+          initialText: ''
+        })
+        activeCardTrackId = cardRes.outTrackId
+      } catch (err) {
+        this.logger.warn(
+          `[dingtalk-bridge] AI Card createAndDeliver failed, will fallback to message reply: ${redactDingTalkSecrets(err?.message || String(err), this.dingtalkApi.getSecretsForRedaction())}`
         )
       }
     }
@@ -338,15 +356,43 @@ export class DingTalkHmBridge {
       openAsk
     })
 
-    // 5. Forward to @zp & wait for complete answer
+    // 5. Forward to @zp & stream intermediate progress into live AI Card (throttled >= 450ms)
+    let lastCardStreamAt = 0
     let botRes
     try {
       botRes = await this.dshBotsClient.sendAndWaitForReply({
         text: envelopeText,
         topicRootId: effectiveTopicRoot,
-        botId: existingSession?.zpBotId || ''
+        botId: existingSession?.zpBotId || '',
+        onProgress: async ({ text }) => {
+          if (!activeCardTrackId || typeof this.dingtalkApi.streamAiCard !== 'function') return
+          const now = Date.now()
+          if (now - lastCardStreamAt < 450) return
+          lastCardStreamAt = now
+          await this.dingtalkApi
+            .streamAiCard({
+              outTrackId: activeCardTrackId,
+              content: text,
+              isFinalize: false,
+              isError: false
+            })
+            .catch(() => undefined)
+        }
       })
     } catch (err) {
+      if (activeCardTrackId) {
+        const errText = '处理超时或暂时中断，请稍后重试。'
+        if (typeof this.dingtalkApi.streamAiCard === 'function') {
+          await this.dingtalkApi
+            .streamAiCard({ outTrackId: activeCardTrackId, content: errText, isFinalize: true, isError: true })
+            .catch(() => undefined)
+        }
+        if (typeof this.dingtalkApi.finalizeAiCard === 'function') {
+          await this.dingtalkApi
+            .finalizeAiCard({ outTrackId: activeCardTrackId, content: errText, failed: true })
+            .catch(() => undefined)
+        }
+      }
       if (emotionAttached && typeof this.dingtalkApi.recallEmotion === 'function') {
         await this.dingtalkApi
           .recallEmotion({
@@ -374,8 +420,34 @@ export class DingTalkHmBridge {
       this.store.markAskReplied(openAsk.askId)
     }
 
-    // 7. Reply to DingTalk, then transition emotion pill from "🤔思考中" -> "安排上👌"
-    await this.sendReply(msg, 'AI寻聘bot', botRes.replyText)
+    // 7. Finalize live Streaming AI Card (with automatic fallback to webhook/OpenAPI)
+    let deliveredViaCard = false
+    if (activeCardTrackId && typeof this.dingtalkApi.streamAiCard === 'function') {
+      try {
+        await this.dingtalkApi.streamAiCard({
+          outTrackId: activeCardTrackId,
+          content: botRes.replyText,
+          isFinalize: true,
+          isError: false
+        })
+        if (typeof this.dingtalkApi.finalizeAiCard === 'function') {
+          await this.dingtalkApi.finalizeAiCard({
+            outTrackId: activeCardTrackId,
+            content: botRes.replyText,
+            failed: false
+          })
+        }
+        deliveredViaCard = true
+      } catch (err) {
+        this.logger.warn(
+          `[dingtalk-bridge] AI Card finalize failed, falling back to message reply: ${redactDingTalkSecrets(err?.message || String(err), this.dingtalkApi.getSecretsForRedaction())}`
+        )
+      }
+    }
+    if (!deliveredViaCard) {
+      await this.sendReply(msg, 'AI寻聘bot', botRes.replyText)
+    }
+
     if (emotionAttached) {
       if (typeof this.dingtalkApi.recallEmotion === 'function') {
         await this.dingtalkApi
@@ -397,7 +469,12 @@ export class DingTalkHmBridge {
       }
     }
     this.stats.repliedCount += 1
-    return { ok: true, topicRootId: botRes.topicRootId, replyMessageId: botRes.replyMessageId }
+    return {
+      ok: true,
+      topicRootId: botRes.topicRootId,
+      replyMessageId: botRes.replyMessageId,
+      deliveredVia: deliveredViaCard ? 'ai_card' : 'message'
+    }
   }
 
   async sendReply(msg, title, markdown) {

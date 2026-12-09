@@ -37,6 +37,7 @@ test('D01: Stream handshake, ping/pong ACK, and idempotent msgId deduplication',
   const store = new DingTalkBridgeStore({ dbPath: ':memory:' })
   const webhookReplies = []
   const emotionEvents = []
+  const cardEvents = []
   const fetchMock = async (url, init) => {
     const u = String(url)
     if (u.endsWith('/v1.0/oauth2/accessToken')) {
@@ -49,6 +50,20 @@ test('D01: Stream handshake, ping/pong ACK, and idempotent msgId deduplication',
     if (u.endsWith('/v1.0/robot/emotion/recall')) {
       emotionEvents.push({ op: 'recall', body: JSON.parse(init.body) })
       return new Response(JSON.stringify({ success: true }), { status: 200 })
+    }
+    if (u.endsWith('/v1.0/card/instances/createAndDeliver')) {
+      cardEvents.push({ op: 'create', body: JSON.parse(init.body) })
+      return new Response(JSON.stringify({ success: true, result: { outTrackId: JSON.parse(init.body).outTrackId } }), {
+        status: 200
+      })
+    }
+    if (u.endsWith('/v1.0/card/streaming')) {
+      cardEvents.push({ op: 'stream', body: JSON.parse(init.body) })
+      return new Response(JSON.stringify({ success: true, result: true }), { status: 200 })
+    }
+    if (u.endsWith('/v1.0/card/instances')) {
+      cardEvents.push({ op: 'finalize', body: JSON.parse(init.body) })
+      return new Response(JSON.stringify({ success: true, result: true }), { status: 200 })
     }
     if (u.endsWith('/v1.0/gateway/connections/open')) {
       return new Response(
@@ -146,9 +161,14 @@ test('D01: Stream handshake, ping/pong ACK, and idempotent msgId deduplication',
 
   assert.equal(bridge.getHealth().stats.receivedCount, 1)
   assert.equal(bridge.getHealth().stats.dedupDroppedCount, 1)
-  assert.equal(webhookReplies.length, 1)
-  assert.equal(webhookReplies[0].msgtype, 'text')
-  assert.ok(webhookReplies[0].text.content.includes('硬门槛'))
+  assert.equal(webhookReplies.length, 0)
+  assert.equal(cardEvents[0].op, 'create')
+  assert.equal(cardEvents[0].body.openSpaceId, 'dtv1.card//IM_ROBOT.staff-hm-a')
+  const finalStream = cardEvents.find((e) => e.op === 'stream' && e.body.isFinalize === true)
+  assert.ok(finalStream)
+  assert.ok(finalStream.body.content.includes('硬门槛'))
+  const finalized = cardEvents.find((e) => e.op === 'finalize')
+  assert.equal(finalized.body.cardData.cardParamMap.flowStatus, '3')
   assert.deepEqual(
     emotionEvents.map((e) => [e.op, e.body.emotionName]),
     [

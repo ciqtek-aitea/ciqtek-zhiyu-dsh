@@ -1,6 +1,9 @@
+import { randomUUID } from 'node:crypto'
+
 const DEFAULT_API_BASE = 'https://api.dingtalk.com'
 
 export const DINGTALK_BOT_CALLBACK_TOPIC = '/v1.0/im/bot/messages/get'
+export const DEFAULT_AI_CARD_TEMPLATE_ID = '382e4302-551d-4880-bf29-a30acfab2e71.schema'
 
 /**
  * Redact known secret values from error messages before logging or throwing.
@@ -380,5 +383,139 @@ export class DingTalkOpenApiClient {
       if (data.processQueryKey) processQueryKeys.push(String(data.processQueryKey))
     }
     return { ok: true, processQueryKeys, chunkCount: chunks.length }
+  }
+
+  /**
+   * Create and deliver an official DingTalk Streaming AI Card into a DM or Group chat.
+   */
+  async createAndDeliverAiCard({
+    conversationType,
+    staffId,
+    openConversationId,
+    initialText = '',
+    cardTemplateId = DEFAULT_AI_CARD_TEMPLATE_ID
+  }) {
+    const isGroup = conversationType === 'group'
+    const openSpaceId = isGroup
+      ? `dtv1.card//IM_GROUP.${String(openConversationId || '').trim()}`
+      : `dtv1.card//IM_ROBOT.${String(staffId || '').trim()}`
+    if (openSpaceId.endsWith('.')) {
+      throw new Error('DINGTALK_CARD_SPACE_REQUIRED: 缺少投放 AI 卡片所需的 staffId 或 openConversationId')
+    }
+    const token = await this.getAccessToken()
+    const outTrackId = `ai-card-${randomUUID()}`
+    const body = {
+      cardTemplateId,
+      outTrackId,
+      callbackType: 'STREAM',
+      cardData: {
+        cardParamMap: {
+          config: JSON.stringify({ autoLayout: true }),
+          flowStatus: '1',
+          msgContent: String(initialText || '')
+        }
+      },
+      openSpaceId,
+      ...(isGroup
+        ? {
+            imGroupOpenSpaceModel: { supportForward: true },
+            imGroupOpenDeliverModel: { robotCode: this.robotCode }
+          }
+        : {
+            imRobotOpenSpaceModel: { supportForward: true },
+            imRobotOpenDeliverModel: { spaceType: 'IM_ROBOT', robotCode: this.robotCode }
+          })
+    }
+    const res = await this.fetchImpl(`${this.apiBase}/v1.0/card/instances/createAndDeliver`, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        'x-acs-dingtalk-access-token': token
+      },
+      body: JSON.stringify(body)
+    })
+    const txt = await res.text()
+    let data = {}
+    try {
+      data = JSON.parse(txt)
+    } catch {
+      data = {}
+    }
+    if (!res.ok || data.success === false) {
+      throw new Error(
+        redactDingTalkSecrets(
+          `DINGTALK_AI_CARD_CREATE_FAILED (${res.status}): ${data.message || txt.slice(0, 200)}`,
+          this.getSecretsForRedaction()
+        )
+      )
+    }
+    return { ok: true, outTrackId }
+  }
+
+  /**
+   * Push a full-content streaming frame into an active DingTalk AI Card (typewriter UX).
+   */
+  async streamAiCard({ outTrackId, content, isFinalize = false, isError = false }) {
+    const token = await this.getAccessToken()
+    const res = await this.fetchImpl(`${this.apiBase}/v1.0/card/streaming`, {
+      method: 'PUT',
+      headers: {
+        'content-type': 'application/json',
+        'x-acs-dingtalk-access-token': token
+      },
+      body: JSON.stringify({
+        outTrackId,
+        guid: randomUUID(),
+        key: 'msgContent',
+        content: String(content ?? ''),
+        isFull: true,
+        isFinalize: Boolean(isFinalize),
+        isError: Boolean(isError)
+      })
+    })
+    const txt = await res.text()
+    if (!res.ok) {
+      throw new Error(
+        redactDingTalkSecrets(
+          `DINGTALK_AI_CARD_STREAM_FAILED (${res.status}): ${txt.slice(0, 200)}`,
+          this.getSecretsForRedaction()
+        )
+      )
+    }
+    return { ok: true }
+  }
+
+  /**
+   * Finalize an AI Card instance state (flowStatus: "3" completed, "5" failed).
+   */
+  async finalizeAiCard({ outTrackId, content, failed = false }) {
+    const token = await this.getAccessToken()
+    const res = await this.fetchImpl(`${this.apiBase}/v1.0/card/instances`, {
+      method: 'PUT',
+      headers: {
+        'content-type': 'application/json',
+        'x-acs-dingtalk-access-token': token
+      },
+      body: JSON.stringify({
+        outTrackId,
+        cardData: {
+          cardParamMap: {
+            config: JSON.stringify({ autoLayout: true }),
+            flowStatus: failed ? '5' : '3',
+            msgContent: String(content ?? '')
+          }
+        }
+      })
+    })
+    const txt = await res.text()
+    if (!res.ok) {
+      throw new Error(
+        redactDingTalkSecrets(
+          `DINGTALK_AI_CARD_FINALIZE_FAILED (${res.status}): ${txt.slice(0, 200)}`,
+          this.getSecretsForRedaction()
+        )
+      )
+    }
+    return { ok: true }
   }
 }

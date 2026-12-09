@@ -17,7 +17,7 @@ export class DshBotsBridgeClient {
     this.baseUrl = String(options.baseUrl || '').replace(/\/+$/, '')
     this.token = String(options.token || '').trim()
     this.targetHandle = String(options.targetHandle || 'zp').trim()
-    this.pollIntervalMs = Number(options.pollIntervalMs) || 1200
+    this.pollIntervalMs = Number(options.pollIntervalMs) || 600
     this.replyTimeoutMs = Number(options.replyTimeoutMs) || 180_000
     this.fetchImpl = options.fetchImpl ?? globalThis.fetch
     this.cachedBotId = null
@@ -116,7 +116,7 @@ export class DshBotsBridgeClient {
    *
    * @param {{ text: string, topicRootId?: string, botId?: string, timeoutMs?: number }} params
    */
-  async sendAndWaitForReply({ text, topicRootId = '', botId = '', timeoutMs }) {
+  async sendAndWaitForReply({ text, topicRootId = '', botId = '', timeoutMs, onProgress }) {
     const resolvedBotId = botId || (await this.resolveTargetBotId())
     const sentAtMs = Date.now()
     const usingExistingTopic = Boolean(topicRootId)
@@ -130,6 +130,7 @@ export class DshBotsBridgeClient {
 
     const deadline = Date.now() + (timeoutMs ?? this.replyTimeoutMs)
     let latestBotMessage = null
+    let lastStreamedText = ''
     let idleStableChecks = 0
 
     while (Date.now() < deadline) {
@@ -168,6 +169,11 @@ export class DshBotsBridgeClient {
       )
       if (botReplies.length > 0) {
         latestBotMessage = botReplies[botReplies.length - 1]
+        const currentText = String(latestBotMessage.text || '').trim()
+        if (typeof onProgress === 'function' && currentText && currentText !== lastStreamedText) {
+          lastStreamedText = currentText
+          await Promise.resolve(onProgress({ text: currentText })).catch(() => undefined)
+        }
       }
 
       const threadInfo = usingExistingTopic && effectiveRootId ? view.threads?.[effectiveRootId] : null
