@@ -38,6 +38,7 @@ import {
   JobPromptStore,
   type LiveJobDiscoveryItem
 } from './services/job-prompt-store.js'
+import { MobileRelayError, MobileRelayService } from './services/mobile-relay-service.js'
 import type { CommandExecutor, NodeCliRunner } from './services/node-cli-runner.js'
 import { redactSecrets } from './services/secret-store.js'
 import { ingestDiscoveredWorkspaceCaptureDirs } from './services/shell-resume-ingestor.js'
@@ -72,6 +73,7 @@ export interface RecruitingHttpRouterDependencies {
   commissionRuntimeManager?: CommissionRuntimeManager
   beisenService?: BeisenWorkflowService
   dingtalkHmService?: DingTalkHmService
+  mobileRelayService?: MobileRelayService
   diagnosticsExecutor?: CommandExecutor
 }
 
@@ -223,6 +225,9 @@ function mapErrorToResponse(err: unknown): HttpResponseLike {
   if (err instanceof CommissionRuntimeError) {
     return jsonError(err.status, err.code, err.message)
   }
+  if (err instanceof MobileRelayError) {
+    return jsonError(err.status, err.code, err.message)
+  }
   const errorObj = err as Error & { code?: string }
   const code = errorObj.code || 'INTERNAL_ERROR'
   if (errorObj.message.startsWith('INVALID_JOB_KEY')) {
@@ -270,6 +275,7 @@ export function createRecruitingHttpRouter(
   const jobPromptStore = deps.jobPromptStore ?? new JobPromptStore({ configStore })
   const jobPromptGenerator =
     deps.jobPromptGenerator ?? new JobPromptGenerator({ talentPoolStore })
+  const mobileRelayService = deps.mobileRelayService ?? new MobileRelayService({ configStore })
 
   return {
     handleRequest: async (req: HttpRequestLike): Promise<HttpResponseLike> => {
@@ -943,6 +949,29 @@ export function createRecruitingHttpRouter(
           if (method === 'POST' && cleanPath === '/api/recruiting/commission/workspace/new-topic') {
             const result = await mgr.startNewWorkspaceTopic()
             return jsonOk({ ...result, data: result })
+          }
+        }
+
+        // 27. Multi-HR Public Mobile Relay routes (`/api/recruiting/mobile-relay/*`, owner-only)
+        if (cleanPath.startsWith('/api/recruiting/mobile-relay/')) {
+          if (method === 'GET' && cleanPath === '/api/recruiting/mobile-relay/status') {
+            const verify = query.verify !== '0' && query.verify !== 'false'
+            const status = await mobileRelayService.getStatus(verify)
+            return jsonOk({ ok: true, data: status, ...status })
+          }
+
+          if (method === 'POST' && cleanPath === '/api/recruiting/mobile-relay/pair') {
+            const pair = await mobileRelayService.issuePairCode()
+            return jsonOk({ ...pair, data: pair })
+          }
+
+          if (method === 'POST' && cleanPath === '/api/recruiting/mobile-relay/revoke') {
+            const bodySchema = z.object({
+              id: z.string().min(1).max(128)
+            })
+            const parsed = bodySchema.parse(req.body ?? {})
+            const status = await mobileRelayService.revokeDevice(parsed.id)
+            return jsonOk({ ok: true, data: status, ...status })
           }
         }
 

@@ -19,6 +19,8 @@ import type {
   JobPromptListResponse,
   JobPromptPlatform,
   JobPromptRecord,
+  MobileRelayPairResponse,
+  MobileRelayStatusView,
   OpenAttachmentPreview,
   PlatformId,
   PlatformKeywordsMap,
@@ -265,6 +267,9 @@ export interface RecruitingApiClient {
     workspaceDir: string
     restartRequired: boolean
   }>
+  getMobileRelayStatus?: (verify?: boolean) => Promise<MobileRelayStatusView>
+  issueMobileRelayPair?: () => Promise<MobileRelayPairResponse>
+  revokeMobileRelayDevice?: (id: string) => Promise<MobileRelayStatusView>
 }
 
 async function fetchJsonEnvelope<T>(
@@ -608,6 +613,29 @@ export function createFetchRecruitingApiClient(
       }>(fetchImpl, `${prefix}/api/recruiting/commission/workspace/new-topic`, {
         method: 'POST',
         body: JSON.stringify({})
-      })
+      }),
+    getMobileRelayStatus: (verify = true) =>
+      fetchJsonEnvelope<MobileRelayStatusView>(
+        fetchImpl,
+        `${prefix}/api/recruiting/mobile-relay/status?verify=${verify ? '1' : '0'}`
+      ),
+    issueMobileRelayPair: () =>
+      fetchJsonEnvelope<MobileRelayPairResponse>(
+        fetchImpl,
+        `${prefix}/api/recruiting/mobile-relay/pair`,
+        {
+          method: 'POST',
+          body: JSON.stringify({})
+        }
+      ),
+    revokeMobileRelayDevice: (id) =>
+      fetchJsonEnvelope<MobileRelayStatusView>(
+        fetchImpl,
+        `${prefix}/api/recruiting/mobile-relay/revoke`,
+        {
+          method: 'POST',
+          body: JSON.stringify({ id })
+        }
+      )
   }
 }

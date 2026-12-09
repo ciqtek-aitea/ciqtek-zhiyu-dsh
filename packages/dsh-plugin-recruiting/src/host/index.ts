@@ -28,6 +28,7 @@ import {
   type DshSettingsServiceLike
 } from './services/job-prompt-generator.js'
 import { JobPromptStore } from './services/job-prompt-store.js'
+import { MobileRelayService } from './services/mobile-relay-service.js'
 import { NodeCliRunner, type CommandExecutor } from './services/node-cli-runner.js'
 import { SecretStore, type SecretStoreOptions } from './services/secret-store.js'
 import { TalentPoolStore } from './services/talent-pool-store.js'
@@ -53,6 +54,8 @@ export * from './services/cli-runtime-manager.js'
 export * from './services/commission-isolation.js'
 export * from './services/commission-runtime.js'
 export * from './services/beisen-service.js'
+export * from './services/mobile-relay-service.js'
+export * from './services/qr-svg.js'
 export * from './services/channel-coordinator.js'
 export * from './services/zhiyu-client.js'
 export * from './services/diagnostics.js'
@@ -92,6 +95,7 @@ export interface RecruitingHostPlugin {
   readonly commissionRuntimeManager: CommissionRuntimeManager
   readonly beisenService: BeisenWorkflowService
   readonly dingtalkHmService: DingTalkHmService
+  readonly mobileRelayService: MobileRelayService
   readonly coordinator: ChannelSessionCoordinator
   readonly zhiyuClient: ZhiyuClient
   readonly toolRegistry: RecruitingToolRegistry
@@ -181,6 +185,11 @@ export function createRecruitingHostPlugin(
     fetchImpl: options.fetchImpl
   })
 
+  const mobileRelayService = new MobileRelayService({
+    configStore,
+    fetchImpl: options.fetchImpl
+  })
+
   const zhiyuClient = new ZhiyuClient({
     origin: options.zhiyuOrigin ?? defaults.zhiyuOrigin,
     secretStore,
@@ -222,6 +231,7 @@ export function createRecruitingHostPlugin(
     commissionRuntimeManager,
     beisenService,
     dingtalkHmService,
+    mobileRelayService,
     diagnosticsExecutor: options.cliExecutor
   })
 
@@ -240,6 +250,7 @@ export function createRecruitingHostPlugin(
     commissionRuntimeManager,
     beisenService,
     dingtalkHmService,
+    mobileRelayService,
     coordinator,
     zhiyuClient,
     toolRegistry,

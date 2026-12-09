@@ -1059,3 +1059,34 @@ export interface CommissionBotEnsureResult {
   deniedToolCount: number
   skillLinked: boolean
 }
+
+export interface MobileRelayDeviceView {
+  id: string
+  name: string
+  createdAt: number
+  lastSeenAt: number | null
+}
+
+export interface MobileRelayStatusView {
+  configured: boolean
+  online: boolean
+  mode: 'relay-gateway' | 'unconfigured'
+  hostId: string | null
+  publicBaseUrl: string | null
+  gatewayEndpoint: string | null
+  computerName: string
+  devices: MobileRelayDeviceView[]
+  activePairing: { expiresAt: number } | null
+  checkedAt: string
+  message: string
+}
+
+export interface MobileRelayPairResponse {
+  ok: true
+  pairUrl: string
+  svg: string
+  expiresAt: number
+  hostId: string
+  computerName: string
+  gatewayEndpoint: string
+}

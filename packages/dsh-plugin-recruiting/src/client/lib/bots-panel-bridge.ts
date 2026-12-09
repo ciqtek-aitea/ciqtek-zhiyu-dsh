@@ -8,6 +8,7 @@ import type {
 } from '../../shared/types.js'
 import { ChannelBrowserTab } from '../components/ChannelBrowserTab.js'
 import { CommissionConnectionsPanel } from '../components/CommissionConnectionsPanel.js'
+import { MobileRelaySettingsCard } from '../components/MobileRelaySettingsCard.js'
 import { RecruitingReviewTab } from '../components/RecruitingReviewTab.js'
 import { ZhiyuPlatformTab } from '../components/ZhiyuPlatformTab.js'
 import type { DesktopBrowserBridge, RecruitingApiClient } from '../types.js'
@@ -21,6 +22,7 @@ export const BOTS_SUITE_TILE_ATTR = 'data-dsh-bots-recruiting-entry'
 export const BOTS_MORE_TOGGLE_ATTR = 'data-dsh-bots-recruiting-more-toggle'
 export const BOTS_SUMMARY_TOGGLE_ATTR = 'data-dsh-bots-recruiting-summary-toggle'
 export const BOTS_SUMMARY_SETTING_ATTR = 'data-dsh-bots-recruiting-summary-setting'
+export const BOTS_MOBILE_RELAY_SETTING_ATTR = 'data-dsh-bots-recruiting-mobile-relay'
 export const BOTS_CLI_UPDATE_ATTR = 'data-dsh-bots-recruiting-cli-update'
 export const BOTS_COMMISSION_HEADER_ATTR = 'data-dsh-bots-commission-header-status'
 export const BOTS_COMMISSION_CONNECTIONS_ATTR = 'data-dsh-bots-commission-connections'
@@ -653,6 +655,8 @@ export function installBotsPanelCalibrationBridge(
   let commissionHeaderBadge: HTMLSpanElement | null = null
   let commissionConnectionsHost: HTMLDivElement | null = null
   let commissionConnectionsRoot: Root | null = null
+  let mobileRelaySettingsHost: HTMLDivElement | null = null
+  let mobileRelaySettingsRoot: Root | null = null
   let commissionTemplateButton: HTMLButtonElement | null = null
   let commissionTemplateCreating = false
   let commissionStatusCache: CommissionStatusResponse | null = null
@@ -1252,6 +1256,57 @@ export function installBotsPanelCalibrationBridge(
     refreshSummaryPref()
   }
 
+  const unmountMobileRelaySettingsCard = () => {
+    if (mobileRelaySettingsRoot) {
+      try {
+        mobileRelaySettingsRoot.unmount()
+      } catch {
+        // Ignore teardown errors
+      }
+      mobileRelaySettingsRoot = null
+    }
+    mobileRelaySettingsHost?.remove()
+    mobileRelaySettingsHost = null
+  }
+
+  /**
+   * Injects「知遇公网手机直连（免 Tailscale）」QR pairing & paired-device management card
+   * at the top of `@kadaliao/dsh-bots`'s native `⚙️ 设置 → 手机` section (CSS order only;
+   * DOM-appended at the end so React reconciliation stays 100% intact).
+   */
+  const syncSettingsModalMobileRelayCard = () => {
+    const phoneControl =
+      rootNode.querySelector<HTMLElement>('[data-dsh-bots-setting="phoneTailscale"]') ??
+      rootNode.querySelector<HTMLElement>('[data-dsh-bots-setting="phoneSsh"]')
+    const phoneSection = phoneControl?.closest('section') ?? phoneControl?.parentElement?.parentElement ?? null
+    if (!phoneSection) {
+      unmountMobileRelaySettingsCard()
+      return
+    }
+    if (mobileRelaySettingsHost && mobileRelaySettingsHost.parentElement === phoneSection) {
+      return
+    }
+    unmountMobileRelaySettingsCard()
+
+    // Visually place card right beneath the Phone section heading (order -2 heading, order -1 our card)
+    const sectionHeader = phoneSection.firstElementChild as HTMLElement | null
+    if (sectionHeader && !sectionHeader.querySelector('[data-dsh-bots-setting]')) {
+      sectionHeader.style.order = '-2'
+    }
+
+    const hostDiv = document.createElement('div')
+    hostDiv.setAttribute(BOTS_MOBILE_RELAY_SETTING_ATTR, 'true')
+    hostDiv.style.order = '-1'
+    phoneSection.append(hostDiv)
+    mobileRelaySettingsHost = hostDiv
+    mobileRelaySettingsRoot = createRoot(hostDiv)
+    mobileRelaySettingsRoot.render(
+      createElement(MobileRelaySettingsCard, {
+        apiClient: options.apiClient
+      })
+    )
+  }
+
   const renderBadgeAndDots = () => {
     const calBtn = tileButtons.get('calibration')
     if (calibrationBadgeSpan && calBtn) {
@@ -1431,6 +1486,7 @@ export function installBotsPanelCalibrationBridge(
     commissionHorizonDot = null
     commissionHeaderBadge = null
     unmountCommissionConnectionsPanel()
+    unmountMobileRelaySettingsCard()
     commissionTemplateButton?.remove()
     commissionTemplateButton = null
     calibrationBadgeSpan = null
@@ -1455,6 +1511,7 @@ export function installBotsPanelCalibrationBridge(
       updateMoreToggleUi()
       syncDispatcherHeaderSummaryToggle(contentPane)
       syncSettingsModalSummaryRow()
+      syncSettingsModalMobileRelayCard()
       syncCommissionBotUi(contentPane)
       syncNewBotCommissionTemplateChip()
       applyBotsPanelWindowDrag(panel, rail)
@@ -1711,6 +1768,7 @@ export function installBotsPanelCalibrationBridge(
     renderBadgeAndDots()
     syncDispatcherHeaderSummaryToggle(contentPane)
     syncSettingsModalSummaryRow()
+    syncSettingsModalMobileRelayCard()
     syncCommissionBotUi(contentPane)
     syncNewBotCommissionTemplateChip()
     refreshSummaryPref()
@@ -1760,7 +1818,7 @@ export function installBotsPanelCalibrationBridge(
     if (!el) return false
     return Boolean(
       el.closest(
-        `[${BOTS_SUMMARY_TOGGLE_ATTR}], [${BOTS_SUMMARY_SETTING_ATTR}], [${BOTS_MORE_TOGGLE_ATTR}], [${BOTS_CLI_UPDATE_ATTR}], [${BOTS_CALIBRATION_PANE_ATTR}], [${BOTS_COMMISSION_HEADER_ATTR}], [${BOTS_COMMISSION_CONNECTIONS_ATTR}], [${BOTS_COMMISSION_TEMPLATE_ATTR}]`
+        `[${BOTS_SUMMARY_TOGGLE_ATTR}], [${BOTS_SUMMARY_SETTING_ATTR}], [${BOTS_MOBILE_RELAY_SETTING_ATTR}], [${BOTS_MORE_TOGGLE_ATTR}], [${BOTS_CLI_UPDATE_ATTR}], [${BOTS_CALIBRATION_PANE_ATTR}], [${BOTS_COMMISSION_HEADER_ATTR}], [${BOTS_COMMISSION_CONNECTIONS_ATTR}], [${BOTS_COMMISSION_TEMPLATE_ATTR}]`
       )
     )
   }
