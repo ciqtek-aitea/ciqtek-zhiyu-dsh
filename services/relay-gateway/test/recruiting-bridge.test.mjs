@@ -545,3 +545,111 @@ test('E-MC-03: Gateway OneID + Agent dev-* dual auth, spoofed-header stripping, 
     rmSync(workDir, { recursive: true, force: true });
   }
 });
+
+test('E-MC-03b: localBridgeMode unifies /mobile/claim + persistent dev-* token forwarding + recruiting bridge', async () => {
+  const workDir = mkdtempSync(join(tmpdir(), 'relay-local-bridge-'));
+  const localToken = `local-${randomBytes(12).toString('hex')}`;
+  const internalToken = randomBytes(16).toString('hex');
+  const pairCode = `pair-${randomBytes(8).toString('hex')}`;
+  const devicesFile = join(workDir, 'dshbots-mobile-devices.json');
+  const pairFile = join(workDir, 'dshbots-mobile-pair.json');
+  const bridgeFile = join(workDir, 'recruiting-mobile.json');
+
+  writeFileSync(pairFile, JSON.stringify({ codeHash: sha256Hex(pairCode), expiresAt: Date.now() + 60_000 }));
+
+  let lastLocalAuth = '';
+  const mockLocalBots = createServer((req, res) => {
+    lastLocalAuth = String(req.headers.authorization || '');
+    if (lastLocalAuth !== `Bearer ${localToken}`) {
+      res.writeHead(401, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ ok: false, reason: 'bad_local_token' }));
+      return;
+    }
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end(JSON.stringify({ ok: true, mode: 'local-bots' }));
+  });
+  await new Promise((r) => mockLocalBots.listen(0, '127.0.0.1', r));
+  const localBotsPort = mockLocalBots.address().port;
+
+  let lastBridgeDeviceId = '';
+  const mockBridge = createServer((req, res) => {
+    if (req.headers['x-recruiting-internal-token'] !== internalToken) {
+      res.writeHead(401);
+      res.end();
+      return;
+    }
+    lastBridgeDeviceId = String(req.headers['x-recruiting-device-id'] || '');
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end(JSON.stringify({ ok: true, bridgeVersion: 1 }));
+  });
+  await new Promise((r) => mockBridge.listen(0, '127.0.0.1', r));
+  const bridgePort = mockBridge.address().port;
+  writeFileSync(bridgeFile, JSON.stringify({ version: 1, port: bridgePort, token: internalToken }));
+
+  const gw = createGateway({ dbPath: ':memory:', heartbeatMs: 0, logger: silent });
+  let agent = null;
+  try {
+    const gwAddr = await gw.listen(0, '127.0.0.1');
+    const gwHttp = `http://127.0.0.1:${gwAddr.port}`;
+    const host = gw.store.issue({ hostId: 'hr-local-bridge', label: 'Neo' });
+
+    agent = createTunnelAgent({
+      gatewayWsUrl: `ws://127.0.0.1:${gwAddr.port}/agent/connect`,
+      hostId: host.hostId,
+      hostSecret: host.secret,
+      localBridgeMode: true,
+      mobileDevicesFile: devicesFile,
+      pairFile,
+      recruitingBridgeFile: bridgeFile,
+      liveMobileMetaResolver: () => ({ port: localBotsPort, token: localToken }),
+      heartbeatIntervalMs: 0,
+      logger: silent,
+    });
+
+    agent.start();
+    await agent.waitConnected(5000);
+
+    // 1. Pair claim issues persistent dev-* token and writes dshbots-mobile-devices.json
+    const claimRes = await fetch(`${gwHttp}/h/hr-local-bridge/__dsh_bots/mobile/claim`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ code: pairCode, name: 'HR iPhone' }),
+    });
+    assert.equal(claimRes.status, 200);
+    const claimJson = await claimRes.json();
+    assert.equal(claimJson.ok, true);
+    assert.match(claimJson.deviceId, /^dev-/);
+    assert.ok(claimJson.token);
+
+    // 2. Normal Bots request swaps persistent dev-* token -> live localToken transparently
+    const botsRes = await fetch(`${gwHttp}/h/hr-local-bridge/__dsh_bots/mobile/hello`, {
+      headers: { Authorization: `Bearer ${claimJson.token}` },
+    });
+    assert.equal(botsRes.status, 200);
+    assert.equal(lastLocalAuth, `Bearer ${localToken}`);
+
+    // 3. Recruiting calibration request routes to loopback bridge with verified deviceId
+    const recRes = await fetch(`${gwHttp}/h/hr-local-bridge/__dsh_bots/recruiting/health`, {
+      headers: { Authorization: `Bearer ${claimJson.token}` },
+    });
+    assert.equal(recRes.status, 200);
+    assert.equal(lastBridgeDeviceId, claimJson.deviceId);
+
+    // 4. Revoking device immediately rejects both Bots chat and Recruiting calibration
+    writeFileSync(devicesFile, JSON.stringify({ version: 1, devices: [] }));
+    const revokedBots = await fetch(`${gwHttp}/h/hr-local-bridge/__dsh_bots/mobile/hello`, {
+      headers: { Authorization: `Bearer ${claimJson.token}` },
+    });
+    const revokedRec = await fetch(`${gwHttp}/h/hr-local-bridge/__dsh_bots/recruiting/health`, {
+      headers: { Authorization: `Bearer ${claimJson.token}` },
+    });
+    assert.equal(revokedBots.status, 401);
+    assert.equal(revokedRec.status, 401);
+  } finally {
+    if (agent) await agent.stop();
+    await new Promise((r) => mockBridge.close(() => r()));
+    await new Promise((r) => mockLocalBots.close(() => r()));
+    await gw.close();
+    rmSync(workDir, { recursive: true, force: true });
+  }
+});
