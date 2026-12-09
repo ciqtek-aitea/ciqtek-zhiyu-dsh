@@ -166,9 +166,11 @@ test('D01: Stream handshake, ping/pong ACK, and idempotent msgId deduplication',
   assert.equal(cardEvents[0].body.openSpaceId, 'dtv1.card//IM_ROBOT.staff-hm-a')
   const finalStream = cardEvents.find((e) => e.op === 'stream' && e.body.isFinalize === true)
   assert.ok(finalStream)
+  assert.equal(finalStream.body.key, 'content')
   assert.ok(finalStream.body.content.includes('硬门槛'))
   const finalized = cardEvents.find((e) => e.op === 'finalize')
   assert.equal(finalized.body.cardData.cardParamMap.flowStatus, '3')
+  assert.ok(finalized.body.cardData.cardParamMap.content.includes('硬门槛'))
   assert.deepEqual(
     emotionEvents.map((e) => [e.op, e.body.emotionName]),
     [

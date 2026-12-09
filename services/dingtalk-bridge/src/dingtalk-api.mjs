@@ -412,7 +412,7 @@ export class DingTalkOpenApiClient {
         cardParamMap: {
           config: JSON.stringify({ autoLayout: true }),
           flowStatus: '1',
-          msgContent: String(initialText || '')
+          content: String(initialText || '')
         }
       },
       openSpaceId,
@@ -466,7 +466,7 @@ export class DingTalkOpenApiClient {
       body: JSON.stringify({
         outTrackId,
         guid: randomUUID(),
-        key: 'msgContent',
+        key: 'content',
         content: String(content ?? ''),
         isFull: true,
         isFinalize: Boolean(isFinalize),
@@ -502,7 +502,7 @@ export class DingTalkOpenApiClient {
           cardParamMap: {
             config: JSON.stringify({ autoLayout: true }),
             flowStatus: failed ? '5' : '3',
-            msgContent: String(content ?? '')
+            content: String(content ?? '')
           }
         }
       })
