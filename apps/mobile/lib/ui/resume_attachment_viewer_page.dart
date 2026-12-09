@@ -71,6 +71,7 @@ class _ResumeAttachmentViewerPageState extends ConsumerState<ResumeAttachmentVie
       onResume: _onResumed,
     );
     _scrollCtrl.addListener(_syncCurrentPageFromScroll);
+    _transformCtrl.addListener(_syncZoomFromTransform);
     if (!_isWord) {
       unawaited(_startDownload());
     }
@@ -112,8 +113,16 @@ class _ResumeAttachmentViewerPageState extends ConsumerState<ResumeAttachmentVie
     }
     unawaited(_closePdfHandle());
     _scrollCtrl.dispose();
+    _transformCtrl.removeListener(_syncZoomFromTransform);
     _transformCtrl.dispose();
     super.dispose();
+  }
+
+  void _syncZoomFromTransform() {
+    final pct = (_transformCtrl.value.getMaxScaleOnAxis() * 100).round().clamp(75, 400);
+    if (pct != _zoomPercent && mounted) {
+      setState(() => _zoomPercent = pct);
+    }
   }
 
   void _syncCurrentPageFromScroll() {

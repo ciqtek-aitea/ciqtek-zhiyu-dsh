@@ -33,6 +33,7 @@ class CandidateResumePage extends ConsumerStatefulWidget {
 class _CandidateResumePageState extends ConsumerState<CandidateResumePage> {
   final ScrollController _scrollCtrl = ScrollController();
   late String _uid;
+  List<String> _sessionQueueUids = const [];
   RecruitingCandidateDetail? _detail;
   bool _loadingDetail = false;
   String? _detailError;
@@ -47,6 +48,12 @@ class _CandidateResumePageState extends ConsumerState<CandidateResumePage> {
   void initState() {
     super.initState();
     _uid = widget.initialUid;
+    // P1-1: Snapshot the active filtered candidate queue on entry so calibrating a
+    // "待校准" candidate never drops them from the Prev/Next stepper mid-review.
+    final initialQueue = ref.read(recruitingBatchesProvider).filteredCandidates.map((c) => c.uid).toList();
+    if (initialQueue.contains(_uid)) {
+      _sessionQueueUids = initialQueue;
+    }
     unawaited(_fetchDetail(_uid, fallback: widget.initialCard));
   }
 
@@ -208,9 +215,21 @@ class _CandidateResumePageState extends ConsumerState<CandidateResumePage> {
   Future<void> _onTapPush(RecruitingCandidateCard cand) async {
     final l = AppLocalizations.of(context);
     if (cand.pushState.isUnknownLocked) {
+      final zh = Localizations.localeOf(context).languageCode == 'zh';
       ScaffoldMessenger.of(context)
         ..hideCurrentSnackBar()
-        ..showSnackBar(SnackBar(content: Text(l.pushUnknownLockedToast)));
+        ..showSnackBar(
+          SnackBar(
+            content: Text(l.pushUnknownLockedToast),
+            action: SnackBarAction(
+              label: zh ? '去知遇核实' : 'Check Zhiyu',
+              onPressed: () {
+                ref.read(recruitingSegmentProvider.notifier).select(RecruitingSegment.zhiyu);
+                Navigator.of(context).popUntil((r) => r.isFirst);
+              },
+            ),
+          ),
+        );
       return;
     }
     if (cand.pushState.isSucceeded) {
@@ -244,7 +263,12 @@ class _CandidateResumePageState extends ConsumerState<CandidateResumePage> {
     final cs = Theme.of(context).colorScheme;
     final zh = Localizations.localeOf(context).languageCode == 'zh';
     final listState = ref.watch(recruitingBatchesProvider);
-    final candidates = listState.filteredCandidates;
+    final candidates = _sessionQueueUids.isNotEmpty
+        ? [
+            for (final uid in _sessionQueueUids)
+              if (listState.findCandidate(uid) != null) listState.findCandidate(uid)!,
+          ]
+        : listState.filteredCandidates;
     final idx = candidates.indexWhere((c) => c.uid == _uid);
     final hasPrev = idx > 0;
     final hasNext = idx >= 0 && idx < candidates.length - 1;

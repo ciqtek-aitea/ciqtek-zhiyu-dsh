@@ -36,7 +36,7 @@
 | **E-MC-05** | 策略 2 推知遇硬门禁与业务解耦 | **PASS**（`recruiting-mobile-bridge.test.ts` + `recruiting_calibration_test.dart`：无原件 422 零网络阻断；HTTP 401 `ZHIYU_AUTH_REQUIRED` 精准映射不误判设备吊销且不清缓存；推送成功返回独立 `batchId` 且绝不篡改既有 `humanVerdict`；退出码 4 永久锁死防重发） |
 | **E-MC-06** | 「知遇」24×7 电脑离线韧性与白名单拦截 | **PASS**（`zhiyu_embed_test.dart`：`connectionProvider` 断连时「知遇」段仍 24×7 渲染；「校准台」离线主 CTA 一键切「知遇」；非白名单外链被拦截；退登同步清 WebView Cookie 与缓存） |
 | **E-MC-07** | 无外泄 PDF/图片预览、水印与缓存清零 | **PASS**（`resume_attachment_viewer_test.dart`：Widget 树 0 Share/Export 按钮；存在 45° 员工+日期轻水印与页码/缩放控件；Word 原件一键返在线简历；退后台 >5min / 401 / 退登清零沙盒目录；`inactive/paused` 立即覆盖隐私遮罩） |
-| **E-MC-08** | 360px 窄屏适配 + 全量回归 + 安全审计 + Visual QA | **工程与安全 PASS**；**Stage 4 Visual QA 已提交 `bot:UI设计师-Gemini` 走查（待回执合入）** |
+| **E-MC-08** | 360px 窄屏适配 + 全量回归 + 安全审计 + Visual QA | **PASS**（工程、安全与 **`bot:UI设计师-Gemini` Stage 4 Visual QA 全部通过，0 项 P0 缺陷**，详见证据 `docs/03.5-mobile-calibration-visual-qa.md`；并已顺手合入 P1-1 待校准队列连续切人快照、P1-3 双指捏合缩放百分比实时同步、P1-5 未知态直达知遇核实按钮） |
 
 ---
 
@@ -48,4 +48,4 @@
 ---
 
 ## 4. 未验证项（如实声明）
-- **真实 iOS / Android 真机联调与传感 Neo 线上实测**：遵循 Gate 3 门禁，尚未改动线上知遇服务器 `dshbots-relay-gateway`、尚未向传感 Neo 部署本分支代码、尚未构建带 `--dart-define` 的正式签名 IPA/APK；待 Stage 4 Visual QA 与 Gate 3 获批后执行真机上线冒烟。
+- **真实 iOS / Android 真机联调与传感 Neo 线上实测**：遵循 Gate 3 门禁，尚未改动线上知遇服务器 `dshbots-relay-gateway`、尚未向传感 Neo 部署本分支代码、尚未构建带 `--dart-define` 的正式签名 IPA/APK；待 Gate 3 获批后执行真机上线冒烟。
