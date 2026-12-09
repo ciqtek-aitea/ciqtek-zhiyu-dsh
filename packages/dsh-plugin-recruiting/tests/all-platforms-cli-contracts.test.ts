@@ -351,4 +351,60 @@ describe('4-platform strict CLI flag & contract alignment', () => {
     expect(calls[0].slice(1, 6)).toEqual(['reconcile', '--request-id', 'req_1', '--message-id', 'm_9'])
     expect(calls[1].slice(1, 6)).toEqual(['reconcile', '--request-id', 'req_2', '--job-number', 'CC99'])
   })
+
+  it('boss greet & request-attachment auto-hydrate candidate/template and populate numeric uid from geekId', async () => {
+    const payloads: Array<Record<string, unknown>> = []
+    const runner = new NodeCliRunner({
+      recruitingSkillsPath: '/tmp/mock-skills',
+      hrWorkspace: '/tmp/mock-ws',
+      executor: async ({ args }) => {
+        const sub = args[1]
+        const idx = args.indexOf('--input')
+        if (idx >= 0) payloads.push(JSON.parse(await fs.readFile(args[idx + 1], 'utf8')))
+        if (sub === 'recommend') {
+          return {
+            exitCode: 0,
+            stdout: JSON.stringify({
+              ok: true,
+              data: {
+                cards: [
+                  {
+                    geekId: '528055611',
+                    securityId: 'sec_boss_1',
+                    encryptJobId: 'job_enc_1',
+                    expectId: 'exp_1',
+                    geekSource: 0,
+                    name: '候选人A'
+                  }
+                ]
+              }
+            }),
+            stderr: ''
+          }
+        }
+        return { exitCode: 0, stdout: JSON.stringify({ ok: true, data: {} }), stderr: '' }
+      }
+    })
+
+    await runner.channelRecommend('boss', { jobId: 'job_enc_1', limit: 1 })
+    await runner.channelGreet('boss', {
+      execute: false,
+      input: { securityId: 'sec_boss_1', jobName: '装配工程师', message: '您好，欢迎沟通' }
+    })
+    await runner.channelRequestAttachment('boss', {
+      execute: false,
+      input: { uid: '528055611' }
+    })
+
+    const greetPayload = payloads[0]
+    expect(greetPayload.source).toBe('recommend')
+    expect(greetPayload.template).toBe('您好，欢迎沟通')
+    expect(greetPayload.message).toBeUndefined()
+    expect((greetPayload.candidate as Record<string, unknown>)?.securityId).toBe('sec_boss_1')
+
+    const reqAttPayload = payloads[1]
+    const reqCand = reqAttPayload.candidate as Record<string, unknown>
+    expect(reqCand.securityId).toBe('sec_boss_1')
+    expect(reqCand.uid).toBe('528055611')
+  })
 })

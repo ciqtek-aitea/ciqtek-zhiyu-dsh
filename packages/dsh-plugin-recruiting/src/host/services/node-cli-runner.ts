@@ -1469,6 +1469,7 @@ export class NodeCliRunner {
     { candidate: Record<string, unknown>; source: 'recommend' | 'search'; jobId: string }
   >()
   private readonly bossConversationCache = new Map<string, Record<string, unknown>>()
+  private readonly bossHistoryCache = new Map<string, Array<Record<string, unknown>>>()
 
   private async persistZhilianArtifact(
     workspaceDir: string | undefined,
@@ -1599,10 +1600,247 @@ export class NodeCliRunner {
         : []
       for (const c of convs) {
         if (!c || typeof c !== 'object') continue
-        const uid = c.uid !== undefined && c.uid !== null ? String(c.uid).trim() : ''
-        if (uid) this.bossConversationCache.set(uid, c)
+        for (const idVal of [c.uid, c.friendId, c.securityId, c.encryptUid]) {
+          if (idVal !== undefined && idVal !== null && String(idVal).trim()) {
+            this.bossConversationCache.set(String(idVal).trim(), c)
+          }
+        }
       }
     }
+  }
+
+  private async hydrateBossWriteInput(
+    subcommand: 'request-attachment' | 'send' | 'greet' | 'mark-read',
+    rawInput: Record<string, unknown>,
+    workspaceDir: string | undefined
+  ): Promise<Record<string, unknown>> {
+    const out: Record<string, unknown> = { ...rawInput }
+    const targetWs = workspaceDir
+      ? path.resolve(expandHomeDir(workspaceDir))
+      : this.hrWorkspace
+
+    const readBossConfig = async (): Promise<Record<string, unknown> | null> => {
+      if (this.executor !== defaultCommandExecutor) return null
+      try {
+        const raw = await fs.readFile(path.join(targetWs, '招聘配置', 'boss', '当前配置.json'), 'utf8')
+        return JSON.parse(raw) as Record<string, unknown>
+      } catch {
+        return null
+      }
+    }
+
+    if (subcommand === 'greet') {
+      const lookupKey = String(
+        out.securityId ??
+          out.uid ??
+          out.geekId ??
+          out.candidateRef ??
+          ((out.candidate as Record<string, unknown> | undefined)?.securityId ?? '')
+      ).trim()
+      const cached = lookupKey ? this.bossCandidateCache.get(lookupKey) : undefined
+      if (!out.candidate && cached) {
+        out.candidate = cached.candidate
+      }
+      const cand =
+        out.candidate && typeof out.candidate === 'object' && !Array.isArray(out.candidate)
+          ? (out.candidate as Record<string, unknown>)
+          : null
+      if (!out.source) {
+        if (cached?.source) {
+          out.source = cached.source
+        } else if (cand && (cand.expectId !== undefined || cand.geekSource !== undefined)) {
+          out.source = 'recommend'
+        }
+      }
+      if (out.source === 'recommend') {
+        const rawMsg = String(out.template ?? out.message ?? out.greetingText ?? out.text ?? '').trim()
+        if (rawMsg) {
+          out.template = rawMsg
+        } else if (!out.template && this.executor === defaultCommandExecutor) {
+          out.template = '您好，看到您的工作背景与我们在招岗位非常契合，方便进一步沟通了解吗？'
+        }
+        delete out.message
+        delete out.greetingText
+        delete out.text
+        if (!out.jobName && cand) {
+          const cfg = await readBossConfig()
+          const roles = Array.isArray(cfg?.roles) ? (cfg.roles as Array<Record<string, unknown>>) : []
+          const encryptJobId = String(cand.encryptJobId ?? out.jobId ?? '').trim()
+          const roleKey = String(out.roleKey ?? '').trim()
+          const matchedRole = roles.find(
+            (r) =>
+              (roleKey && String(r.key ?? '') === roleKey) ||
+              (encryptJobId && String(r.bossJobId ?? r.jobId ?? '') === encryptJobId)
+          )
+          if (matchedRole && typeof matchedRole.name === 'string' && matchedRole.name.trim()) {
+            out.jobName = matchedRole.name.trim()
+          }
+        }
+      } else if (out.source === 'search') {
+        delete out.template
+        delete out.message
+        delete out.greetingText
+        delete out.text
+        if (out.searchChatBudgetRemaining === undefined && this.executor === defaultCommandExecutor) {
+          const cfg = await readBossConfig()
+          const policy =
+            cfg?.policy && typeof cfg.policy === 'object'
+              ? (cfg.policy as Record<string, unknown>)
+              : null
+          const cap = Number(policy?.paidSearchMaxCardsPerRound ?? 0)
+          if (Number.isInteger(cap) && cap > 0) {
+            out.searchChatBudgetRemaining = Math.min(10, cap)
+          }
+        }
+      }
+      if (cand) {
+        delete out.uid
+        delete out.geekId
+        delete out.securityId
+        delete out.candidateRef
+      }
+      return out
+    }
+
+    if (subcommand === 'request-attachment') {
+      const convObj =
+        out.conversation && typeof out.conversation === 'object' && !Array.isArray(out.conversation)
+          ? (out.conversation as Record<string, unknown>)
+          : null
+      const lookupKey = String(
+        out.securityId ?? out.uid ?? out.geekId ?? out.candidateRef ?? convObj?.uid ?? ''
+      ).trim()
+      if (!out.candidate) {
+        // Prefer conversation cache (always carries numeric `uid` + live conversation `securityId`), fallback to candidate cache
+        let found: Record<string, unknown> | undefined = lookupKey
+          ? this.bossConversationCache.get(lookupKey) ?? this.bossCandidateCache.get(lookupKey)?.candidate
+          : undefined
+        if (!found && lookupKey && this.executor === defaultCommandExecutor) {
+          await this.channelConversations('boss', { pageSize: 100, workspaceDir })
+          found = this.bossConversationCache.get(lookupKey)
+        }
+        if (found) {
+          out.candidate = { ...found }
+        }
+      }
+      if (out.candidate && typeof out.candidate === 'object' && !Array.isArray(out.candidate)) {
+        const cand = out.candidate as Record<string, unknown>
+        // BOSS adapter.mjs `numericBossConversationUid` reads `uid`/`friendId`/`rawUid` (NOT `geekId`!),
+        // so always ensure numeric `uid` is populated on `candidate`.
+        const numericUid = [cand.uid, cand.friendId, cand.rawUid, cand.raw_uid, cand.geekId, lookupKey]
+          .map((v) => (v !== undefined && v !== null ? String(v).trim() : ''))
+          .find((s) => /^\d+$/.test(s))
+        if (numericUid && !cand.uid) {
+          cand.uid = numericUid
+        }
+        delete out.uid
+        delete out.geekId
+        delete out.securityId
+        delete out.candidateRef
+        delete out.conversation
+      }
+      return out
+    }
+
+    if (subcommand === 'send' || subcommand === 'mark-read') {
+      if (!out.conversation) {
+        const lookupUid = String(out.uid ?? out.candidateRef ?? '').trim()
+        if (lookupUid) {
+          const cachedConv = this.bossConversationCache.get(lookupUid)
+          out.conversation = cachedConv
+            ? { uid: lookupUid, friendSource: Number(cachedConv.friendSource ?? 0) }
+            : { uid: lookupUid, friendSource: 0 }
+          delete out.uid
+          delete out.candidateRef
+        }
+      }
+      if (subcommand === 'mark-read' && this.executor === defaultCommandExecutor) {
+        const convObj =
+          out.conversation && typeof out.conversation === 'object' && !Array.isArray(out.conversation)
+            ? (out.conversation as Record<string, unknown>)
+            : null
+        const peerUid = String(convObj?.uid ?? '').trim()
+        const friendSource = Number(convObj?.friendSource ?? 0)
+        if (/^\d+$/.test(peerUid) && !out.handledEvidence) {
+          const cfg = await readBossConfig()
+          const workspaceId = typeof cfg?.workspaceId === 'string' ? cfg.workspaceId.trim() : ''
+          const accObj =
+            cfg?.account && typeof cfg.account === 'object'
+              ? (cfg.account as Record<string, unknown>)
+              : null
+          const expectedUserId = String(accObj?.expectedUserId ?? '').trim()
+          const pathsObj =
+            cfg?.paths && typeof cfg.paths === 'object'
+              ? (cfg.paths as Record<string, unknown>)
+              : null
+          const dataRootRel =
+            typeof pathsObj?.dataRoot === 'string' && pathsObj.dataRoot.trim()
+              ? pathsObj.dataRoot.trim()
+              : path.join('招聘档案', 'boss')
+
+          let throughMessageId = ''
+          if (Array.isArray(out.messageIds) && out.messageIds.length === 1 && /^\d+$/.test(String(out.messageIds[0]))) {
+            throughMessageId = String(out.messageIds[0])
+          } else if (expectedUserId) {
+            let messages = this.bossHistoryCache.get(peerUid)
+            if (!messages) {
+              const histRes = await this.channelHistory('boss', { uid: peerUid, workspaceDir })
+              if (histRes.ok && Array.isArray(histRes.data?.messages)) {
+                messages = histRes.data.messages as Array<Record<string, unknown>>
+              }
+            }
+            if (Array.isArray(messages)) {
+              let best = 0n
+              for (const m of messages) {
+                const fromUid = String((m.from as Record<string, unknown> | undefined)?.uid ?? '')
+                const toUid = String((m.to as Record<string, unknown> | undefined)?.uid ?? '')
+                if (fromUid !== peerUid || toUid !== expectedUserId) continue
+                const rawMid = m.mid ?? m.msgId ?? m.messageId
+                if (typeof rawMid === 'number' && !Number.isSafeInteger(rawMid)) continue
+                const s = String(rawMid ?? '')
+                if (/^[1-9]\d*$/.test(s) && BigInt(s) > best) {
+                  best = BigInt(s)
+                }
+              }
+              if (best > 0n) throughMessageId = String(best)
+            }
+          }
+
+          if (workspaceId && expectedUserId && throughMessageId) {
+            const relDir = path.join(dataRootRel, 'runs', '_dsh-handled-read')
+            const absDir = path.resolve(targetWs, relDir)
+            await fs.mkdir(absDir, { recursive: true, mode: 0o700 }).catch(() => undefined)
+            const relFile = path.join(relDir, `handled-${peerUid}-${throughMessageId}.json`)
+            const absFile = path.resolve(targetWs, relFile)
+            const reason = String(out.reason ?? '已阅读并处理候选人最新来信').trim() || '已阅读并处理候选人最新来信'
+            await fs.writeFile(
+              absFile,
+              `${JSON.stringify(
+                {
+                  workspaceId,
+                  accountId: expectedUserId,
+                  uid: peerUid,
+                  friendSource: Number.isInteger(friendSource) ? friendSource : 0,
+                  throughMessageId,
+                  status: 'handled',
+                  reason,
+                  handledAt: new Date().toISOString()
+                },
+                null,
+                2
+              )}\n`,
+              { encoding: 'utf8', mode: 0o600 }
+            )
+            out.messageIds = [throughMessageId]
+            out.handledEvidence = relFile
+            delete out.reason
+          }
+        }
+      }
+      return out
+    }
+
+    return out
   }
 
   private async hydrateZhilianContactInput(
@@ -2544,17 +2782,28 @@ export class NodeCliRunner {
     if (platform === 'boss') {
       const rawInput = params.input ?? {}
       // BOSS operations.mjs expects `{ candidate: { securityId, ... } }`
-      const bossInput =
-        rawInput.candidate && typeof rawInput.candidate === 'object'
-          ? rawInput
+      let candidateObj: Record<string, unknown> =
+        rawInput.candidate && typeof rawInput.candidate === 'object' && !Array.isArray(rawInput.candidate)
+          ? { ...(rawInput.candidate as Record<string, unknown>) }
           : {
-              candidate: {
-                ...rawInput,
-                ...(params.candidateRef && !rawInput.securityId
-                  ? { securityId: params.candidateRef }
-                  : {})
-              }
+              ...rawInput,
+              ...(params.candidateRef && !rawInput.securityId
+                ? { securityId: params.candidateRef }
+                : {})
             }
+      if (!candidateObj.securityId) {
+        const lookupKey = String(
+          params.candidateRef ?? candidateObj.uid ?? candidateObj.geekId ?? rawInput.uid ?? ''
+        ).trim()
+        const cached = lookupKey
+          ? this.bossCandidateCache.get(lookupKey)?.candidate ??
+            this.bossConversationCache.get(lookupKey)
+          : undefined
+        if (cached) {
+          candidateObj = { ...cached, ...candidateObj }
+        }
+      }
+      const bossInput = { candidate: candidateObj }
       return withTempJsonInputFile('dsh-boss-resume', bossInput, (filePath) =>
         this.runChannelCommand<Record<string, unknown>>('boss', ['resume', '--input', filePath], {
           workspaceDir: params.workspaceDir,
@@ -2845,7 +3094,7 @@ export class NodeCliRunner {
       try {
         const res = await this.runChannelCommand<Record<string, unknown>>('boss', args, {
           workspaceDir: params.workspaceDir,
-          timeoutMs: this.resolvePlatformTimeoutMs('boss', 180_000)
+          timeoutMs: this.resolvePlatformTimeoutMs('boss', 300_000)
         })
         if (res.ok) {
           try {
@@ -3061,10 +3310,14 @@ export class NodeCliRunner {
       if (params.input?.maxPages !== undefined) {
         args.push('--max-pages', String(params.input.maxPages))
       }
-      return this.runChannelCommand<Record<string, unknown>>('boss', args, {
+      const res = await this.runChannelCommand<Record<string, unknown>>('boss', args, {
         workspaceDir: params.workspaceDir,
         timeoutMs: this.resolvePlatformTimeoutMs('boss', 120_000)
       })
+      if (res.ok && targetUid && Array.isArray(res.data?.messages)) {
+        this.bossHistoryCache.set(targetUid, res.data.messages as Array<Record<string, unknown>>)
+      }
+      return res
     }
 
     // Zhilian `history` strictly accepts `['userId', 'sessionType', 'endTime']` (rejects `uid` as UNKNOWN_INPUT_FIELD)
@@ -3407,29 +3660,13 @@ export class NodeCliRunner {
         normalizedWriteInput.requestId = effectiveRequestId
       }
     } else if (platform === 'boss') {
-      if ((subcommand === 'greet' || subcommand === 'request-attachment') && !normalizedWriteInput.candidate) {
-        const lookupKey = String(
-          normalizedWriteInput.securityId ?? normalizedWriteInput.uid ?? normalizedWriteInput.candidateRef ?? ''
-        ).trim()
-        const cached = lookupKey ? this.bossCandidateCache.get(lookupKey) : undefined
-        if (cached) {
-          normalizedWriteInput.candidate = cached.candidate
-          if (subcommand === 'greet' && !normalizedWriteInput.source) {
-            normalizedWriteInput.source = cached.source
-          }
-        }
-      }
-      if ((subcommand === 'send' || subcommand === 'mark-read') && !normalizedWriteInput.conversation) {
-        const lookupUid = String(normalizedWriteInput.uid ?? normalizedWriteInput.candidateRef ?? '').trim()
-        if (lookupUid) {
-          const cachedConv = this.bossConversationCache.get(lookupUid)
-          normalizedWriteInput.conversation = cachedConv
-            ? { uid: lookupUid, friendSource: Number(cachedConv.friendSource ?? 0) }
-            : { uid: lookupUid, friendSource: 0 }
-          delete normalizedWriteInput.uid
-          delete normalizedWriteInput.candidateRef
-        }
-      }
+      const hydratedBoss = await this.hydrateBossWriteInput(
+        subcommand,
+        normalizedWriteInput,
+        params.workspaceDir
+      )
+      for (const k of Object.keys(normalizedWriteInput)) delete normalizedWriteInput[k]
+      Object.assign(normalizedWriteInput, hydratedBoss)
     }
 
     const buildArgs = (inputFile?: string): string[] => {

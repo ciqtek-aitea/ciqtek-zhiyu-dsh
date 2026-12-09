@@ -111,16 +111,21 @@ description: BOSS直聘（boss）27 原生工具与 recruit-boss CLI 精确参�
 - 仅传 `candidateRef` 时宿主机也会自动包装为 `{ candidate: { securityId } }`，但保留列表里的完整候选人路由字段最稳。
 
 ### 4. 未读会话与本人附件原件
-- 查未读牛人：`recruit_channel_inbox({ platform: "boss", jobId })`
+- 查未读牛人：`recruit_channel_inbox({ platform: "boss", jobId })`（**强烈建议传 `jobId`**，避免不带岗位全账号遍历多岗触发 5–10 秒限速导致长时间等待）
 - 拉会话列表：`recruit_channel_conversations({ platform: "boss", jobId, pageSize: 20 })`
-- 查消息历史：`recruit_channel_history({ platform: "boss", uid: "<uid / securityId>" })`
+- 查消息历史：`recruit_channel_history({ platform: "boss", uid: "<纯数字 uid>" })`
 - 查并下载附件原件：
-  1. `recruit_channel_attachments({ platform: "boss", uid: "<uid / candidateRef>" })`
-  2. `recruit_channel_download({ platform: "boss", uid: "<uid / candidateRef>", execute: true })` → 自动入库「校准台」解锁知遇推送。
+  1. `recruit_channel_attachments({ platform: "boss", uid: "<纯数字 uid>" })`
+  2. `recruit_channel_download({ platform: "boss", uid: "<纯数字 uid>" })` → 自动校验 SHA-256 与 MIME 并入库「校准台」解锁知遇推送。
 
-### 5. 沟通写入（仅当明确授权触达时执行）
-- 必须先读完完整在线简历全文；
-- 开聊打招呼 / 发消息 / 官方求附件：`recruit_channel_greet` / `recruit_channel_send` / `recruit_channel_request_attachment`（均需 `execute: true` 与固定 `requestId`）。
+### 5. 沟通写入（直接带 `execute: true` 执行，宿主机自动装配参数）
+- **打招呼**（必须先读完完整在线简历全文，受 Guardrail C 硬门禁保护）：
+  - `recruit_channel_greet({ platform: "boss", execute: true, input: { securityId: "<securityId>", message: "<开场白>" } })`（宿主机自动从缓存补全 `candidate`/`source`/`jobName`/`template`）。
+- **标已读**（走官方合规 `handledEvidence` 路径，宿主机自动查询最新候选人来信 `mid` 并生成记录文件）：
+  - `recruit_channel_mark_read({ platform: "boss", execute: true, input: { uid: "<纯数字 uid>", reason: "已审阅候选人来信" } })`。
+- **发消息 / 索要附件**：
+  - `recruit_channel_send({ platform: "boss", execute: true, input: { uid: "<纯数字 uid>", message: "<正文>" } })`（需本机 BOSS CLI 具备匹配当前协议哈希的 `chat-coexistence-verification.json`，否则 CLI 会明确返回 `BOSS_CHAT_SESSION_COEXISTENCE_UNVERIFIED`）；
+  - `recruit_channel_request_attachment({ platform: "boss", execute: true, input: { uid: "<纯数字 uid>" } })`（宿主机自动补齐数字 `uid` 与会话 `securityId`；若 BOSS 平台侧 `/wapi/zpchat/exchange/test` 返回 `code: 122 / RESUME_REQUEST_PREFLIGHT_REJECTED`，请如实回报并在内置 BOSS 浏览器页面点击「求简历」）。
 
 ---
 
