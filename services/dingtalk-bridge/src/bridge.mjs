@@ -304,7 +304,26 @@ export class DingTalkHmBridge {
       return { ok: false, blocked: 'allowlist' }
     }
 
-    // 3. Re-attach existing @zp topic or open proactive ask context
+    // 3. Attach real-time "🤔思考中" emotion status pill under user's message immediately (best-effort)
+    const thinkingEmotion = '🤔思考中'
+    const doneEmotion = '安排上👌'
+    let emotionAttached = false
+    if (typeof this.dingtalkApi.replyEmotion === 'function' && msg.msgId && msg.conversationId) {
+      try {
+        await this.dingtalkApi.replyEmotion({
+          openMsgId: msg.msgId,
+          openConversationId: msg.conversationId,
+          emotionName: thinkingEmotion
+        })
+        emotionAttached = true
+      } catch (err) {
+        this.logger.warn(
+          `[dingtalk-bridge] replyEmotion(${thinkingEmotion}) skipped: ${redactDingTalkSecrets(err?.message || String(err), this.dingtalkApi.getSecretsForRedaction())}`
+        )
+      }
+    }
+
+    // 4. Re-attach existing @zp topic or open proactive ask context
     const existingSession = this.store.getSession(msg.channelKey)
     const openAsk = this.store.findLatestOpenAsk(msg.channelKey)
     const effectiveTopicRoot = existingSession?.topicRootId || openAsk?.topicRootId || ''
@@ -319,14 +338,28 @@ export class DingTalkHmBridge {
       openAsk
     })
 
-    // 4. Forward to @zp & wait for complete answer
-    const botRes = await this.dshBotsClient.sendAndWaitForReply({
-      text: envelopeText,
-      topicRootId: effectiveTopicRoot,
-      botId: existingSession?.zpBotId || ''
-    })
+    // 5. Forward to @zp & wait for complete answer
+    let botRes
+    try {
+      botRes = await this.dshBotsClient.sendAndWaitForReply({
+        text: envelopeText,
+        topicRootId: effectiveTopicRoot,
+        botId: existingSession?.zpBotId || ''
+      })
+    } catch (err) {
+      if (emotionAttached && typeof this.dingtalkApi.recallEmotion === 'function') {
+        await this.dingtalkApi
+          .recallEmotion({
+            openMsgId: msg.msgId,
+            openConversationId: msg.conversationId,
+            emotionName: thinkingEmotion
+          })
+          .catch(() => undefined)
+      }
+      throw err
+    }
 
-    // 5. Persist session mapping + mark open ask replied
+    // 6. Persist session mapping + mark open ask replied
     this.store.upsertSession({
       channelKey: msg.channelKey,
       conversationType: msg.conversationType,
@@ -341,8 +374,28 @@ export class DingTalkHmBridge {
       this.store.markAskReplied(openAsk.askId)
     }
 
-    // 6. Reply to DingTalk
+    // 7. Reply to DingTalk, then transition emotion pill from "🤔思考中" -> "安排上👌"
     await this.sendReply(msg, 'AI寻聘bot', botRes.replyText)
+    if (emotionAttached) {
+      if (typeof this.dingtalkApi.recallEmotion === 'function') {
+        await this.dingtalkApi
+          .recallEmotion({
+            openMsgId: msg.msgId,
+            openConversationId: msg.conversationId,
+            emotionName: thinkingEmotion
+          })
+          .catch(() => undefined)
+      }
+      if (typeof this.dingtalkApi.replyEmotion === 'function') {
+        await this.dingtalkApi
+          .replyEmotion({
+            openMsgId: msg.msgId,
+            openConversationId: msg.conversationId,
+            emotionName: doneEmotion
+          })
+          .catch(() => undefined)
+      }
+    }
     this.stats.repliedCount += 1
     return { ok: true, topicRootId: botRes.topicRootId, replyMessageId: botRes.replyMessageId }
   }

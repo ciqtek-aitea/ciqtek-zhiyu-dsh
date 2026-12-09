@@ -36,8 +36,20 @@ class FakeWebSocket extends EventEmitter {
 test('D01: Stream handshake, ping/pong ACK, and idempotent msgId deduplication', async () => {
   const store = new DingTalkBridgeStore({ dbPath: ':memory:' })
   const webhookReplies = []
+  const emotionEvents = []
   const fetchMock = async (url, init) => {
     const u = String(url)
+    if (u.endsWith('/v1.0/oauth2/accessToken')) {
+      return new Response(JSON.stringify({ accessToken: 'tok-test', expireIn: 7200 }), { status: 200 })
+    }
+    if (u.endsWith('/v1.0/robot/emotion/reply')) {
+      emotionEvents.push({ op: 'reply', body: JSON.parse(init.body) })
+      return new Response(JSON.stringify({ success: true }), { status: 200 })
+    }
+    if (u.endsWith('/v1.0/robot/emotion/recall')) {
+      emotionEvents.push({ op: 'recall', body: JSON.parse(init.body) })
+      return new Response(JSON.stringify({ success: true }), { status: 200 })
+    }
     if (u.endsWith('/v1.0/gateway/connections/open')) {
       return new Response(
         JSON.stringify({ endpoint: 'wss://wss-open-connection.dingtalk.com/connect', ticket: 'tk-1' }),
@@ -135,7 +147,16 @@ test('D01: Stream handshake, ping/pong ACK, and idempotent msgId deduplication',
   assert.equal(bridge.getHealth().stats.receivedCount, 1)
   assert.equal(bridge.getHealth().stats.dedupDroppedCount, 1)
   assert.equal(webhookReplies.length, 1)
-  assert.ok(webhookReplies[0].markdown.text.includes('硬门槛'))
+  assert.equal(webhookReplies[0].msgtype, 'text')
+  assert.ok(webhookReplies[0].text.content.includes('硬门槛'))
+  assert.deepEqual(
+    emotionEvents.map((e) => [e.op, e.body.emotionName]),
+    [
+      ['reply', '🤔思考中'],
+      ['recall', '🤔思考中'],
+      ['reply', '安排上👌']
+    ]
+  )
 
   bridge.stop()
   store.close()

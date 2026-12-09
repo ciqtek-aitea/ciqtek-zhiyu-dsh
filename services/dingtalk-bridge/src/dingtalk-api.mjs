@@ -153,21 +153,124 @@ export class DingTalkOpenApiClient {
   }
 
   /**
+   * Attach a real-time status emotion pill under the user's incoming message bubble
+   * (e.g. "🤔思考中" while @zp is thinking, then "安排上👌" when done — OpenClaw / QoderWork UX).
+   */
+  async replyEmotion({
+    openMsgId,
+    openConversationId,
+    emotionName = '🤔思考中',
+    emotionId = '2659900',
+    backgroundId = 'im_bg_1'
+  }) {
+    const msgId = String(openMsgId || '').trim()
+    const convId = String(openConversationId || '').trim()
+    if (!msgId || !convId) return { ok: false, skipped: 'missing_ids' }
+    const token = await this.getAccessToken()
+    const res = await this.fetchImpl(`${this.apiBase}/v1.0/robot/emotion/reply`, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        'x-acs-dingtalk-access-token': token
+      },
+      body: JSON.stringify({
+        robotCode: this.robotCode,
+        openMsgId: msgId,
+        openConversationId: convId,
+        emotionType: 2,
+        emotionName,
+        textEmotion: {
+          emotionId,
+          emotionName,
+          text: emotionName,
+          backgroundId
+        }
+      })
+    })
+    const txt = await res.text()
+    if (!res.ok) {
+      throw new Error(
+        redactDingTalkSecrets(
+          `DINGTALK_EMOTION_REPLY_FAILED (${res.status}): ${txt.slice(0, 200)}`,
+          this.getSecretsForRedaction()
+        )
+      )
+    }
+    return { ok: true, emotionName }
+  }
+
+  /**
+   * Recall a previously attached status emotion pill from a user message.
+   */
+  async recallEmotion({
+    openMsgId,
+    openConversationId,
+    emotionName = '🤔思考中',
+    emotionId = '2659900',
+    backgroundId = 'im_bg_1'
+  }) {
+    const msgId = String(openMsgId || '').trim()
+    const convId = String(openConversationId || '').trim()
+    if (!msgId || !convId) return { ok: false, skipped: 'missing_ids' }
+    const token = await this.getAccessToken()
+    const res = await this.fetchImpl(`${this.apiBase}/v1.0/robot/emotion/recall`, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        'x-acs-dingtalk-access-token': token
+      },
+      body: JSON.stringify({
+        robotCode: this.robotCode,
+        openMsgId: msgId,
+        openConversationId: convId,
+        emotionType: 2,
+        emotionName,
+        textEmotion: {
+          emotionId,
+          emotionName,
+          text: emotionName,
+          backgroundId
+        }
+      })
+    })
+    const txt = await res.text()
+    if (!res.ok) {
+      throw new Error(
+        redactDingTalkSecrets(
+          `DINGTALK_EMOTION_RECALL_FAILED (${res.status}): ${txt.slice(0, 200)}`,
+          this.getSecretsForRedaction()
+        )
+      )
+    }
+    return { ok: true }
+  }
+
+  /**
    * Reply directly via incoming callback's sessionWebhook (fast path for DM & group @ replies).
+   * Uses clean plain-text bubble for conversational replies (like OpenClaw/QoderWork)
+   * and markdown only when the reply contains rich formatting.
    */
   async replySessionWebhook(sessionWebhook, { title, markdown, atUserIds = [] }) {
     const chunks = splitMarkdownChunks(markdown)
     const results = []
     for (let i = 0; i < chunks.length; i += 1) {
+      const chunkText = chunks[i]
+      const hasRichMarkdown = /(^#{1,6}\s|\*\*|```|^\|.+\|$|\[.+?\]\(https?:\/\/)/m.test(chunkText)
       const chunkTitle = chunks.length > 1 ? `${title} (${i + 1}/${chunks.length})` : title
-      const payload = {
-        msgtype: 'markdown',
-        markdown: {
-          title: chunkTitle,
-          text: chunks[i]
-        },
-        ...(atUserIds.length > 0 && i === 0 ? { at: { atUserIds, isAtAll: false } } : {})
-      }
+      const payload = hasRichMarkdown
+        ? {
+            msgtype: 'markdown',
+            markdown: {
+              title: chunkTitle,
+              text: chunkText
+            },
+            ...(atUserIds.length > 0 && i === 0 ? { at: { atUserIds, isAtAll: false } } : {})
+          }
+        : {
+            msgtype: 'text',
+            text: { content: chunkText },
+            ...(atUserIds.length > 0 && i === 0 ? { at: { atUserIds, isAtAll: false } } : {})
+          }
       const res = await this.fetchImpl(sessionWebhook, {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
