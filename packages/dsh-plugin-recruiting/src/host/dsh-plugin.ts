@@ -5058,6 +5058,208 @@ export function buildRecruitingDshToolSpecs(
         kind: 'other',
         rawInput: args
       })
+    },
+    {
+      name: 'recruit_dingtalk_ask_hm',
+      description:
+        '通过钉钉企业内部机器人主动向用人部门（单聊 staffId 或群聊 openConversationId）发起招聘需求澄清追问。默认 execute=false 仅返回格式化预览（0 网络）；确认后传 execute=true 真实发送并登记追踪编号，对方回复将自动回流到同一 @zp 需求话题。内置白名单校验与 10 分钟同岗位防刷冷却。',
+      environment: 'independent',
+      timeoutMs: 30_000,
+      isConcurrencySafe: () => false,
+      parameters: {
+        targetType: {
+          type: 'string',
+          required: true,
+          enum: ['dm', 'group'],
+          description: '发送类型：dm（单聊用人部门 staffId）或 group（群聊 openConversationId）。'
+        },
+        staffIds: {
+          type: 'json',
+          description: '单聊接收人钉钉 staffId 数组（targetType=dm 时必填）。'
+        },
+        openConversationId: {
+          type: 'string',
+          description: '群聊 openConversationId（targetType=group 时必填）。'
+        },
+        jobTitle: {
+          type: 'string',
+          required: true,
+          description: '目标岗位名称（用于标题、防刷冷却与回复自动关联）。'
+        },
+        questions: {
+          type: 'json',
+          required: true,
+          description: '需要用人部门确认的关键问题字符串数组（建议 2~4 条简洁核心问题）。'
+        },
+        contextSummary: {
+          type: 'string',
+          description: '可选背景摘要（例如当前在校准台或简历初筛中发现的具体歧义点）。'
+        },
+        topicRootId: {
+          type: 'string',
+          description: '可选 @zp 话题根消息 ID，用于用人部门回复时自动续接同一上下文。'
+        },
+        execute: {
+          type: 'boolean',
+          description: '是否真实发送（默认 false 仅预览；明确发送传 true）。'
+        },
+        force: {
+          type: 'boolean',
+          description: '是否强制跳过 10 分钟同岗位防刷冷却（默认 false）。'
+        }
+      },
+      output: {
+        schema: {
+          type: 'object',
+          additionalProperties: false,
+          properties: {
+            ok: { type: 'boolean', required: true },
+            mode: { type: 'string', required: true },
+            askId: { type: 'string', required: true },
+            channelKey: { type: 'string', required: true },
+            result: { type: 'json', required: true }
+          }
+        },
+        render: renderJsonText
+      },
+      execute: async (args) => {
+        const targetType = args.targetType === 'group' ? 'group' : 'dm'
+        const jobTitle = String(args.jobTitle ?? '').trim()
+        if (!jobTitle) {
+          throw new ToolArgsErrorCtor(['jobTitle: 岗位名称不能为空'])
+        }
+        const questions = Array.isArray(args.questions)
+          ? args.questions.map((q) => String(q ?? '').trim()).filter(Boolean)
+          : []
+        if (questions.length === 0) {
+          throw new ToolArgsErrorCtor(['questions: 请提供至少 1 条追问问题数组'])
+        }
+        const staffIds = Array.isArray(args.staffIds)
+          ? args.staffIds.map((s) => String(s ?? '').trim()).filter(Boolean)
+          : undefined
+        const res = await host.dingtalkHmService.askHiringManager({
+          targetType,
+          staffIds,
+          openConversationId:
+            typeof args.openConversationId === 'string' ? args.openConversationId : undefined,
+          jobTitle,
+          questions,
+          contextSummary:
+            typeof args.contextSummary === 'string' ? args.contextSummary : undefined,
+          topicRootId: typeof args.topicRootId === 'string' ? args.topicRootId : undefined,
+          execute: args.execute === true,
+          force: args.force === true
+        })
+        return {
+          ok: res.ok,
+          mode: res.mode,
+          askId: res.askId,
+          channelKey: res.channelKey,
+          result: JSON.parse(JSON.stringify(res)) as DshJsonValue
+        }
+      },
+      presentCall: (args) => ({
+        card: 'generic',
+        title: `钉钉追问用人部门：${String(args.jobTitle ?? '')}${args.execute === true ? '（发送）' : '（预览）'}`,
+        kind: 'other',
+        rawInput: args
+      })
+    },
+    {
+      name: 'recruit_job_prompt_save',
+      description:
+        '将用人部门确认后的结构化岗位需求与主画像（硬门槛/加分项/排除项及四平台极简检索词）保存至「JD 画像校准台 / JobPromptStore」，自动递增版本号并保留历史修订供一键回滚。仅在用人部门或 HR 明确确认定稿后调用。',
+      environment: 'independent',
+      timeoutMs: 30_000,
+      isConcurrencySafe: () => false,
+      parameters: {
+        jobTitle: {
+          type: 'string',
+          required: true,
+          description: '岗位名称（与校准台及各招聘平台岗位对应）。'
+        },
+        prompt: {
+          type: 'string',
+          required: true,
+          description: '结构化岗位主画像全文（硬门槛、加分项、排除项、薪资/地点与核验要点）。'
+        },
+        platformKeywords: {
+          type: 'json',
+          description:
+            '可选四平台极简检索词映射，如 { "liepin": [...], "boss": [...], "zhilian": [...], "51job": [...] }。'
+        },
+        calibrationStatus: {
+          type: 'string',
+          enum: ['draft', 'calibrating', 'calibrated'],
+          description: '画像状态（默认 calibrating；已获用人部门终审定稿可设 calibrated）。'
+        },
+        revisionSummary: {
+          type: 'string',
+          description: '本次变更摘要（建议注明确认来源，如「钉钉 HM 确认需求定稿」）。'
+        },
+        jobKey: {
+          type: 'string',
+          description: '可选既有岗位 jobKey（更新已有岗位画像时可传）。'
+        }
+      },
+      output: {
+        schema: {
+          type: 'object',
+          additionalProperties: false,
+          properties: {
+            ok: { type: 'boolean', required: true },
+            jobKey: { type: 'string', required: true },
+            jobTitle: { type: 'string', required: true },
+            version: { type: 'number', required: true },
+            calibrationStatus: { type: 'string', required: true },
+            record: { type: 'json', required: true }
+          }
+        },
+        render: renderJsonText
+      },
+      execute: async (args) => {
+        const jobTitle = String(args.jobTitle ?? '').trim()
+        const promptText = String(args.prompt ?? '').trim()
+        if (!jobTitle || !promptText) {
+          throw new ToolArgsErrorCtor(['jobTitle/prompt: 岗位名称与主画像内容均不能为空'])
+        }
+        const saved = await host.jobPromptStore.upsert({
+          jobKey: typeof args.jobKey === 'string' && args.jobKey.trim() ? args.jobKey.trim() : undefined,
+          platform: 'all',
+          jobTitle,
+          prompt: promptText,
+          platformKeywords:
+            args.platformKeywords &&
+            typeof args.platformKeywords === 'object' &&
+            !Array.isArray(args.platformKeywords)
+              ? (args.platformKeywords as Record<string, string[]>)
+              : undefined,
+          calibrationStatus:
+            args.calibrationStatus === 'draft' ||
+            args.calibrationStatus === 'calibrating' ||
+            args.calibrationStatus === 'calibrated'
+              ? args.calibrationStatus
+              : 'calibrating',
+          revisionSummary:
+            typeof args.revisionSummary === 'string' && args.revisionSummary.trim()
+              ? args.revisionSummary.trim()
+              : '由招聘总控整理并同步至校准台'
+        })
+        return {
+          ok: true,
+          jobKey: saved.jobKey,
+          jobTitle: saved.jobTitle,
+          version: saved.version ?? 1,
+          calibrationStatus: saved.calibrationStatus ?? 'calibrating',
+          record: JSON.parse(JSON.stringify(saved)) as DshJsonValue
+        }
+      },
+      presentCall: (args) => ({
+        card: 'generic',
+        title: `同步岗位画像至校准台：${String(args.jobTitle ?? '')}`,
+        kind: 'other',
+        rawInput: args
+      })
     }
   ]
 }

@@ -20,6 +20,7 @@ import type {
 import { executeWithPreExecuteGuard } from './guard-policy.js'
 import { CaptureBatchStore } from './services/capture-batch-store.js'
 import type { BeisenWorkflowService } from './services/beisen-service.js'
+import type { DingTalkHmService } from './services/dingtalk-hm-service.js'
 import type { ChannelSessionCoordinator } from './services/channel-coordinator.js'
 import type { CliRuntimeManager } from './services/cli-runtime-manager.js'
 import type { ConfigStore } from './services/config-store.js'
@@ -65,6 +66,7 @@ export interface RecruitingHttpRouterDependencies {
   cliRunner?: NodeCliRunner
   cliRuntimeManager?: CliRuntimeManager
   beisenService?: BeisenWorkflowService
+  dingtalkHmService?: DingTalkHmService
   diagnosticsExecutor?: CommandExecutor
 }
 
@@ -762,6 +764,15 @@ export function createRecruitingHttpRouter(
             return jsonError(503, 'BEISEN_SERVICE_UNAVAILABLE', '当前环境未启用北森 OpenAPI 流程服务')
           }
           const status = await deps.beisenService.getStatus()
+          return jsonOk({ ok: true, data: status, ...status })
+        }
+
+        // 25. GET /api/recruiting/dingtalk/status
+        if (method === 'GET' && cleanPath === '/api/recruiting/dingtalk/status') {
+          if (!deps.dingtalkHmService) {
+            return jsonError(503, 'DINGTALK_HM_SERVICE_UNAVAILABLE', '当前环境未启用钉钉用人部门追问服务')
+          }
+          const status = await deps.dingtalkHmService.getStatus()
           return jsonOk({ ok: true, data: status, ...status })
         }
 

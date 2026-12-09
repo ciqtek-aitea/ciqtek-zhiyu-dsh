@@ -1,0 +1,281 @@
+const DEFAULT_API_BASE = 'https://api.dingtalk.com'
+
+export const DINGTALK_BOT_CALLBACK_TOPIC = '/v1.0/im/bot/messages/get'
+
+/**
+ * Redact known secret values from error messages before logging or throwing.
+ * @param {string} text
+ * @param {string[]} secrets
+ */
+export function redactDingTalkSecrets(text, secrets = []) {
+  let out = String(text ?? '')
+  for (const s of secrets) {
+    const clean = String(s ?? '').trim()
+    if (clean.length >= 6) {
+      out = out.split(clean).join('[REDACTED]')
+    }
+  }
+  return out.replace(/(access_?token|clientSecret|appSecret)["']?\s*[:=]\s*["']?[^\s"',}]+/gi, '$1=[REDACTED]')
+}
+
+/**
+ * Split long Markdown replies into DingTalk-safe chunks (<= maxChars each).
+ * @param {string} text
+ * @param {number} [maxChars]
+ */
+export function splitMarkdownChunks(text, maxChars = 3600) {
+  const clean = String(text ?? '').trim()
+  if (!clean) return ['（暂无回复内容）']
+  if (clean.length <= maxChars) return [clean]
+  const chunks = []
+  let rest = clean
+  while (rest.length > maxChars) {
+    let cut = rest.lastIndexOf('\n\n', maxChars)
+    if (cut < Math.floor(maxChars * 0.4)) {
+      cut = rest.lastIndexOf('\n', maxChars)
+    }
+    if (cut < Math.floor(maxChars * 0.4)) {
+      cut = maxChars
+    }
+    chunks.push(rest.slice(0, cut).trim())
+    rest = rest.slice(cut).trim()
+  }
+  if (rest) chunks.push(rest)
+  return chunks
+}
+
+export class DingTalkOpenApiClient {
+  /**
+   * @param {{
+   *   clientId: string,
+   *   clientSecret: string,
+   *   robotCode?: string,
+   *   apiBase?: string,
+   *   fetchImpl?: typeof globalThis.fetch
+   * }} options
+   */
+  constructor(options) {
+    this.clientId = String(options.clientId || '').trim()
+    this.clientSecret = String(options.clientSecret || '').trim()
+    this.robotCode = String(options.robotCode || this.clientId).trim()
+    this.apiBase = String(options.apiBase || DEFAULT_API_BASE).replace(/\/+$/, '')
+    this.fetchImpl = options.fetchImpl ?? globalThis.fetch
+    this.cachedToken = null
+    this.tokenExpiresAt = 0
+  }
+
+  getSecretsForRedaction() {
+    return [this.clientId, this.clientSecret, this.cachedToken].filter(Boolean)
+  }
+
+  async getAccessToken(forceRefresh = false) {
+    const now = Date.now()
+    if (!forceRefresh && this.cachedToken && now < this.tokenExpiresAt - 60_000) {
+      return this.cachedToken
+    }
+    if (!this.clientId || !this.clientSecret) {
+      throw new Error('DINGTALK_CREDENTIALS_MISSING: 缺少 DINGTALK_CLIENT_ID 或 DINGTALK_CLIENT_SECRET')
+    }
+    const res = await this.fetchImpl(`${this.apiBase}/v1.0/oauth2/accessToken`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        appKey: this.clientId,
+        appSecret: this.clientSecret
+      })
+    })
+    const bodyText = await res.text()
+    let data = {}
+    try {
+      data = JSON.parse(bodyText)
+    } catch {
+      data = {}
+    }
+    if (!res.ok || !data.accessToken) {
+      throw new Error(
+        redactDingTalkSecrets(
+          `DINGTALK_TOKEN_FAILED (${res.status}): ${data.message || bodyText.slice(0, 200)}`,
+          this.getSecretsForRedaction()
+        )
+      )
+    }
+    this.cachedToken = String(data.accessToken)
+    const expireSec = Number(data.expireIn) || 7200
+    this.tokenExpiresAt = now + expireSec * 1000
+    return this.cachedToken
+  }
+
+  /**
+   * Negotiate an outbound Stream WebSocket ticket (no inbound public webhook required).
+   */
+  async openStreamConnection() {
+    if (!this.clientId || !this.clientSecret) {
+      throw new Error('DINGTALK_CREDENTIALS_MISSING: 缺少 DINGTALK_CLIENT_ID 或 DINGTALK_CLIENT_SECRET')
+    }
+    const res = await this.fetchImpl(`${this.apiBase}/v1.0/gateway/connections/open`, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        accept: 'application/json'
+      },
+      body: JSON.stringify({
+        clientId: this.clientId,
+        clientSecret: this.clientSecret,
+        subscriptions: [
+          {
+            type: 'CALLBACK',
+            topic: DINGTALK_BOT_CALLBACK_TOPIC
+          }
+        ],
+        ua: 'ciqtek-dsh-dingtalk-bridge/0.1.0'
+      })
+    })
+    const bodyText = await res.text()
+    let data = {}
+    try {
+      data = JSON.parse(bodyText)
+    } catch {
+      data = {}
+    }
+    if (!res.ok || !data.endpoint || !data.ticket) {
+      throw new Error(
+        redactDingTalkSecrets(
+          `DINGTALK_STREAM_OPEN_FAILED (${res.status}): ${data.message || bodyText.slice(0, 200)}`,
+          this.getSecretsForRedaction()
+        )
+      )
+    }
+    return {
+      endpoint: String(data.endpoint),
+      ticket: String(data.ticket),
+      wsUrl: `${String(data.endpoint)}?ticket=${encodeURIComponent(String(data.ticket))}`
+    }
+  }
+
+  /**
+   * Reply directly via incoming callback's sessionWebhook (fast path for DM & group @ replies).
+   */
+  async replySessionWebhook(sessionWebhook, { title, markdown, atUserIds = [] }) {
+    const chunks = splitMarkdownChunks(markdown)
+    const results = []
+    for (let i = 0; i < chunks.length; i += 1) {
+      const chunkTitle = chunks.length > 1 ? `${title} (${i + 1}/${chunks.length})` : title
+      const payload = {
+        msgtype: 'markdown',
+        markdown: {
+          title: chunkTitle,
+          text: chunks[i]
+        },
+        ...(atUserIds.length > 0 && i === 0 ? { at: { atUserIds, isAtAll: false } } : {})
+      }
+      const res = await this.fetchImpl(sessionWebhook, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(payload)
+      })
+      const txt = await res.text()
+      if (!res.ok) {
+        throw new Error(
+          redactDingTalkSecrets(
+            `DINGTALK_WEBHOOK_REPLY_FAILED (${res.status}): ${txt.slice(0, 200)}`,
+            this.getSecretsForRedaction()
+          )
+        )
+      }
+      results.push({ ok: true, status: res.status })
+    }
+    return results
+  }
+
+  /**
+   * Proactively send a 1:1 DM markdown message to one or more corp staffIds.
+   */
+  async sendDirectMarkdown({ userIds, title, markdown }) {
+    const cleanIds = (userIds || []).map((id) => String(id).trim()).filter(Boolean)
+    if (cleanIds.length === 0) {
+      throw new Error('DINGTALK_TARGET_REQUIRED: 单聊发送必须提供至少一个 staffId')
+    }
+    const token = await this.getAccessToken()
+    const chunks = splitMarkdownChunks(markdown)
+    const processQueryKeys = []
+    for (let i = 0; i < chunks.length; i += 1) {
+      const chunkTitle = chunks.length > 1 ? `${title} (${i + 1}/${chunks.length})` : title
+      const res = await this.fetchImpl(`${this.apiBase}/v1.0/robot/oToMessages/batchSend`, {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          'x-acs-dingtalk-access-token': token
+        },
+        body: JSON.stringify({
+          robotCode: this.robotCode,
+          userIds: cleanIds,
+          msgKey: 'sampleMarkdown',
+          msgParam: JSON.stringify({ title: chunkTitle, text: chunks[i] })
+        })
+      })
+      const txt = await res.text()
+      let data = {}
+      try {
+        data = JSON.parse(txt)
+      } catch {
+        data = {}
+      }
+      if (!res.ok) {
+        throw new Error(
+          redactDingTalkSecrets(
+            `DINGTALK_DM_SEND_FAILED (${res.status}): ${data.message || txt.slice(0, 200)}`,
+            this.getSecretsForRedaction()
+          )
+        )
+      }
+      if (data.processQueryKey) processQueryKeys.push(String(data.processQueryKey))
+    }
+    return { ok: true, processQueryKeys, chunkCount: chunks.length }
+  }
+
+  /**
+   * Proactively send a group markdown message to an openConversationId.
+   */
+  async sendGroupMarkdown({ openConversationId, title, markdown }) {
+    const convId = String(openConversationId || '').trim()
+    if (!convId) {
+      throw new Error('DINGTALK_CONVERSATION_REQUIRED: 群聊发送必须提供 openConversationId')
+    }
+    const token = await this.getAccessToken()
+    const chunks = splitMarkdownChunks(markdown)
+    const processQueryKeys = []
+    for (let i = 0; i < chunks.length; i += 1) {
+      const chunkTitle = chunks.length > 1 ? `${title} (${i + 1}/${chunks.length})` : title
+      const res = await this.fetchImpl(`${this.apiBase}/v1.0/robot/groupMessages/send`, {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          'x-acs-dingtalk-access-token': token
+        },
+        body: JSON.stringify({
+          robotCode: this.robotCode,
+          openConversationId: convId,
+          msgKey: 'sampleMarkdown',
+          msgParam: JSON.stringify({ title: chunkTitle, text: chunks[i] })
+        })
+      })
+      const txt = await res.text()
+      let data = {}
+      try {
+        data = JSON.parse(txt)
+      } catch {
+        data = {}
+      }
+      if (!res.ok) {
+        throw new Error(
+          redactDingTalkSecrets(
+            `DINGTALK_GROUP_SEND_FAILED (${res.status}): ${data.message || txt.slice(0, 200)}`,
+            this.getSecretsForRedaction()
+          )
+        )
+      }
+      if (data.processQueryKey) processQueryKeys.push(String(data.processQueryKey))
+    }
+    return { ok: true, processQueryKeys, chunkCount: chunks.length }
+  }
+}

@@ -1,0 +1,17 @@
+{
+  "name": "@ciqtek/dsh-dingtalk-bridge",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "DingTalk Enterprise Internal Robot Stream Bridge <-> DSH Bots (@zp) for Hiring Manager JD Clarification & Proactive Follow-up",
+  "scripts": {
+    "start": "node --no-warnings src/server.mjs",
+    "test": "node --test --no-warnings test/*.test.mjs"
+  },
+  "engines": {
+    "node": ">=24.0.0"
+  },
+  "dependencies": {
+    "ws": "^8.18.0"
+  }
+}

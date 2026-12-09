@@ -8,6 +8,7 @@ import {
 } from './http-api.js'
 import { CaptureBatchStore } from './services/capture-batch-store.js'
 import { BeisenWorkflowService } from './services/beisen-service.js'
+import { DingTalkHmService } from './services/dingtalk-hm-service.js'
 import {
   ChannelSessionCoordinator,
   createPlatformProtocolClient
@@ -82,6 +83,7 @@ export interface RecruitingHostPlugin {
   readonly cliRunner: NodeCliRunner
   readonly cliRuntimeManager: CliRuntimeManager
   readonly beisenService: BeisenWorkflowService
+  readonly dingtalkHmService: DingTalkHmService
   readonly coordinator: ChannelSessionCoordinator
   readonly zhiyuClient: ZhiyuClient
   readonly toolRegistry: RecruitingToolRegistry
@@ -161,6 +163,11 @@ export function createRecruitingHostPlugin(
     fetchImpl: options.fetchImpl
   })
 
+  const dingtalkHmService = new DingTalkHmService({
+    configStore,
+    fetchImpl: options.fetchImpl
+  })
+
   const zhiyuClient = new ZhiyuClient({
     origin: options.zhiyuOrigin ?? defaults.zhiyuOrigin,
     secretStore,
@@ -200,6 +207,7 @@ export function createRecruitingHostPlugin(
     cliRunner,
     cliRuntimeManager,
     beisenService,
+    dingtalkHmService,
     diagnosticsExecutor: options.cliExecutor
   })
 
@@ -216,6 +224,7 @@ export function createRecruitingHostPlugin(
     cliRunner,
     cliRuntimeManager,
     beisenService,
+    dingtalkHmService,
     coordinator,
     zhiyuClient,
     toolRegistry,
