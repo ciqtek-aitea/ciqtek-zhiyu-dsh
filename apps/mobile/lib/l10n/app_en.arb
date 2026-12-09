@@ -2607,5 +2607,281 @@
   "@pushNoGms": {},
   "pushUseFeishu": "Use Feishu",
   "@pushUseFeishu": {},
-  "@pushToken": {}
+  "@pushToken": {},
+  "tabCalibration": "Calibration",
+  "segmentZhiyu": "Zhiyu",
+  "zhiyuDirect247": "24×7 Direct",
+  "zhiyuNavBack": "Back",
+  "zhiyuNavReload": "Reload Zhiyu",
+  "zhiyuNavHome": "Zhiyu Home",
+  "zhiyuDeepLinkBanner": "Opened pushed batch #{batchId}",
+  "@zhiyuDeepLinkBanner": {
+    "placeholders": {
+      "batchId": {
+        "type": "String"
+      }
+    }
+  },
+  "zhiyuDesktopOfflineNotice": "Desktop is offline, but Zhiyu mobile workbench stays available 24×7.",
+  "zhiyuBlockedExternal": "Blocked non-whitelisted navigation ({host})",
+  "@zhiyuBlockedExternal": {
+    "placeholders": {
+      "host": {
+        "type": "String"
+      }
+    }
+  },
+  "zhiyuNotConfiguredTitle": "Zhiyu workbench URL not configured",
+  "zhiyuNotConfiguredBody": "No ZHIYU_WEB_URL or AUTH_BASE_URL was provided at build time. Pass --dart-define=ZHIYU_WEB_URL to enable embedded Zhiyu.",
+  "zhiyuLoadFailedTitle": "Could not load Zhiyu workbench",
+  "recruitingSearchHint": "Search name, company, summary…",
+  "recruitingAllJobs": "All jobs",
+  "recruitingFilterPending": "Pending",
+  "recruitingFilterOnlyOriginal": "Has original",
+  "recruitingFilterAgreed": "Agreed",
+  "recruitingFilterRejected": "Rejected",
+  "recruitingResetFiltersShort": "Reset",
+  "recruitingResetFilters": "Reset filters",
+  "recruitingRefreshBatches": "Refresh batches",
+  "recruitingDirectBatchTag": "Direct",
+  "recruitingDirectTag": "Direct entry",
+  "recruitingBatchCount": "{count}",
+  "@recruitingBatchCount": {
+    "placeholders": {
+      "count": {
+        "type": "int"
+      }
+    }
+  },
+  "recruitingNoBasicSummary": "No summary yet",
+  "recruitingAttPdf": "PDF original",
+  "recruitingAttImage": "Image original",
+  "recruitingAttWord": "Word original",
+  "recruitingAttOnlineOnly": "Online only",
+  "recruitingDecisionRecommend": "Recommend",
+  "recruitingDecisionReview": "Review",
+  "recruitingDecisionReject": "Reject",
+  "recruitingDecisionUnrated": "Unrated",
+  "recruitingBadgeUnknownLocked": "Verify · Locked",
+  "recruitingBadgePushed": "Pushed",
+  "recruitingBadgeAgreed": "✓ Agreed",
+  "recruitingBadgeRejected": "✕ Rejected",
+  "recruitingBadgeRescued": "↺ Rescued",
+  "recruitingBadgeUncalibrated": "Uncalibrated",
+  "recruitingRevokedTitle": "Access revoked (401 / 403)",
+  "recruitingRevokedBody": "This device token was revoked or your OneID session expired. All temporary resume cache files have been wiped.",
+  "recruitingReauthOneId": "Sign in with OneID again",
+  "recruitingRepairComputer": "Re-pair computer",
+  "recruitingGoZhiyuShort": "Open Zhiyu",
+  "recruitingOfflineTitle": "Computer “{name}” is offline",
+  "@recruitingOfflineTitle": {
+    "placeholders": {
+      "name": {
+        "type": "String"
+      }
+    }
+  },
+  "recruitingOfflineBody": "Calibration reads local resumes directly from your desktop (zero cloud storage). Resumes already pushed to Zhiyu remain available 24×7.",
+  "recruitingOfflineGoZhiyuCta": "Open Zhiyu for pushed resumes (24×7)",
+  "recruitingReconnect": "Reconnect",
+  "recruitingSwitchComputer": "Switch computer",
+  "recruitingUpgradeTitle": "Update desktop DSH",
+  "recruitingUpgradeBody": "DSH on “{name}” does not support mobile calibration yet. Update desktop DSH to unlock it; Chat, Waiting, Board, and Zhiyu continue to work.",
+  "@recruitingUpgradeBody": {
+    "placeholders": {
+      "name": {
+        "type": "String"
+      }
+    }
+  },
+  "recruitingUpgradeGoZhiyuCta": "Open Zhiyu batches",
+  "recruitingEmptyFilterTitle": "No matching candidates",
+  "recruitingEmptyFilterBody": "Reset filters or pull to refresh the latest batches from your desktop.",
+  "recruitingEmptyBatchesTitle": "No calibration batches yet",
+  "recruitingEmptyBatchesBody": "Once your recruiting assistant captures resumes on desktop, batches appear here.",
+  "detailPrevCandidate": "‹ Prev",
+  "detailNextCandidate": "Next ›",
+  "detailCalibrationNoteLabel": "Note: {note}",
+  "@detailCalibrationNoteLabel": {
+    "placeholders": {
+      "note": {
+        "type": "String"
+      }
+    }
+  },
+  "detailNoOriginalCaption": "No verified original attachment (download & verify on desktop before pushing to Zhiyu)",
+  "detailOriginalFileFallback": "Original resume",
+  "detailShaVerified": "✓ SHA-256 verified",
+  "detailViewOriginalCta": "View original ›",
+  "detailWordNoticeCta": "Details ›",
+  "detailAiSectionTitle": "AI screening conclusion & evidence",
+  "detailCollapseEvidence": "Collapse ▴",
+  "detailExpandEvidence": "Evidence ({count}) ▾",
+  "@detailExpandEvidence": {
+    "placeholders": {
+      "count": {
+        "type": "int"
+      }
+    }
+  },
+  "detailNoAiSummary": "No AI screening summary yet.",
+  "detailGapPrefix": "⚠ Gap: {gap}",
+  "@detailGapPrefix": {
+    "placeholders": {
+      "gap": {
+        "type": "String"
+      }
+    }
+  },
+  "detailNotProvided": "Not provided",
+  "resumeSectionBasic": "Basic profile & intent",
+  "resumeStructuredBadge": "Structured online resume",
+  "resumePlainTextBadge": "Online text resume",
+  "resumeFieldProfile": "Profile",
+  "resumeFieldCityStatus": "City & status",
+  "resumeFieldCompany": "Company",
+  "resumeFieldTitleSalary": "Role & salary",
+  "resumeFieldJobWant": "Target role: ",
+  "resumeSectionEducation": "Education",
+  "resumeSectionWork": "Work experience",
+  "resumeFullTextHint": "Full text",
+  "resumeSectionProjects": "Projects",
+  "resumeSectionSkillsSelf": "Skills & summary",
+  "resumeSectionRawText": "Online resume text",
+  "resumeNoOnlineContent": "No online resume content available.",
+  "dockAgree": "✓ Agree",
+  "dockAgreeAi": "✓ Agree AI",
+  "dockReject": "✕ Reject",
+  "dockRescue": "↺ Rescue",
+  "dockPushReady": "Push Zhiyu",
+  "dockPushLocked": "🔒 Push Zhiyu",
+  "dockPushOpenBatch": "Zhiyu batch ↗",
+  "dockPushUnknown": "⚠ Verify",
+  "calDefaultAgreeNote": "Agreed with AI screening",
+  "calDefaultAgreeRejectNote": "Agreed with AI rejection",
+  "calDefaultRejectNote": "Marked not a fit",
+  "calDefaultRescueNote": "Rescued for review",
+  "calSyncedRoundToast": "Synced calibration to desktop review round",
+  "calSyncedLedgerToast": "Synced calibration to desktop talent pool ledger",
+  "pushLockedNoOriginalToast": "Strategy 2 gate: verify original attachment on desktop before pushing to Zhiyu",
+  "pushUnknownLockedToast": "Push result unconfirmed (exit code 4). Locked to prevent duplicates—verify in Zhiyu first.",
+  "viewerWatermarkDefaultUser": "Internal Review",
+  "viewerWordProtectLabel": "Word anti-leak protection",
+  "viewerPageIndicator": "Page {current} / {total}",
+  "@viewerPageIndicator": {
+    "placeholders": {
+      "current": {
+        "type": "int"
+      },
+      "total": {
+        "type": "int"
+      }
+    }
+  },
+  "viewerCache304Badge": "304 cached",
+  "viewerSecurityStrip": "Sandbox viewer · system share & export disabled",
+  "viewerCacheTtlBadge": "Auto-wipe >5m bg",
+  "viewerPrivacyCurtainText": "Resume privacy protection",
+  "viewerWordUnsupportedTitle": "Word originals are not rendered natively on mobile",
+  "viewerWordUnsupportedBody": "File: {filename} ({size})\nTo prevent resume PII leakage, opening in external apps is disabled. Return to read the full online resume.",
+  "@viewerWordUnsupportedBody": {
+    "placeholders": {
+      "filename": {
+        "type": "String"
+      },
+      "size": {
+        "type": "String"
+      }
+    }
+  },
+  "viewerBackToOnlineResume": "Back to online resume",
+  "viewerTooLargeTitle": "Attachment exceeds 30MB safety limit",
+  "viewerDownloadFailed": "Failed to load original attachment",
+  "viewerRetryDownload": "Retry download",
+  "viewerStreamingTitle": "Streaming encrypted original…",
+  "viewerStreamingProgress": "Streaming {pct} · {loaded}",
+  "@viewerStreamingProgress": {
+    "placeholders": {
+      "pct": {
+        "type": "String"
+      },
+      "loaded": {
+        "type": "String"
+      }
+    }
+  },
+  "viewerCancelDownload": "Cancel",
+  "viewerRenderFailed": "Failed to render page",
+  "reasonSheetTitleReject": "Reject “{name}”",
+  "@reasonSheetTitleReject": {
+    "placeholders": {
+      "name": {
+        "type": "String"
+      }
+    }
+  },
+  "reasonSheetTitleRescue": "Rescue “{name}”",
+  "@reasonSheetTitleRescue": {
+    "placeholders": {
+      "name": {
+        "type": "String"
+      }
+    }
+  },
+  "reasonSheetSubRound": "Syncs to desktop review round for job profile calibration",
+  "reasonSheetSubLedger": "Direct entry (no round): syncs directly to desktop talent pool ledger",
+  "reasonQuickChipsLabel": "Quick calibration reasons",
+  "reasonRejectIndustry": "Industry mismatch",
+  "reasonRejectExperience": "Insufficient core experience",
+  "reasonRejectEducation": "Education mismatch",
+  "reasonRejectSalary": "Salary expectation too high",
+  "reasonRejectLocation": "Location mismatch",
+  "reasonRejectManagement": "Lacks cross-team leadership",
+  "reasonRescueTechMatch": "Strong core tech match",
+  "reasonRescueTransferable": "Strong transferable background",
+  "reasonRescueAiMisread": "AI misread education/years",
+  "reasonRescueStrongProjects": "High-impact project record",
+  "reasonCustomLabel": "One-line custom reason (optional)",
+  "reasonCustomPlaceholder": "e.g. Strong hands-on depth, lacks cross-team ownership…",
+  "reasonSaveSyncBtn": "Save & sync to desktop",
+  "reasonSubmitWithoutNoteBtn": "Submit without reason",
+  "pushSheetTitle": "Push to Zhiyu (confirm)",
+  "pushSheetSubtitle": "Strategy 2 gate: verified original + real OneID reviewers + idempotent request",
+  "pushVerifiedOriginalBadge": "✓ Verified original attachment",
+  "pushAuthRequiredTitle": "Desktop Zhiyu authorization required (ZHIYU_AUTH_REQUIRED)",
+  "pushAuthRequiredBody": "Complete OneID authorization on Desktop DSH → Zhiyu tab first, then tap retry below.",
+  "pushRetryAuthCheck": "Retry authorization check",
+  "pushBatchTitleLabel": "Zhiyu batch title",
+  "pushReviewersLabel": "Select real OneID reviewers",
+  "pushSelectedReviewersCount": "{count} selected",
+  "@pushSelectedReviewersCount": {
+    "placeholders": {
+      "count": {
+        "type": "int"
+      }
+    }
+  },
+  "pushReviewerSearchHint": "Search by name, department, employee no…",
+  "pushNoReviewersMatched": "No matching OneID reviewers",
+  "pushRecommendNoteLabel": "Recommendation preview",
+  "pushConfirmBtn": "Confirm push to Zhiyu",
+  "pushSuccessTitle": "Pushed to Zhiyu",
+  "pushSuccessBody": "Candidate “{name}” and verified original attachment have been submitted to Zhiyu.",
+  "@pushSuccessBody": {
+    "placeholders": {
+      "name": {
+        "type": "String"
+      }
+    }
+  },
+  "pushSuccessBatchLabel": "Zhiyu batch: #{batchId}",
+  "@pushSuccessBatchLabel": {
+    "placeholders": {
+      "batchId": {
+        "type": "String"
+      }
+    }
+  },
+  "pushOpenInZhiyuCta": "View batch in Zhiyu →",
+  "pushContinueCalibrationCta": "Continue calibrating"
 }

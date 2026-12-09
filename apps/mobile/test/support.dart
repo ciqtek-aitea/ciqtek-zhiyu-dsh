@@ -29,6 +29,13 @@ class FakeApi extends BotsApi {
   final posts = <(String, Map<String, Object?>)>[];
   final Map<String, Map<String, Object?> Function(Map<String, Object?> body)> answers = {};
 
+  /// PATCHes made, in order, and how to answer them by path (else `{ok: true}`).
+  final patches = <(String, Map<String, Object?>)>[];
+  final Map<String, Map<String, Object?> Function(Map<String, Object?> body)> patchAnswers = {};
+
+  /// Extra headers recorded per call.
+  final lastHeaders = <String, Map<String, String>>{};
+
   /// The event stream: null answers 404 (a Bots without it), so the app polls.
   StreamController<List<int>>? events;
 
@@ -42,8 +49,9 @@ class FakeApi extends BotsApi {
   final Map<String, int> failNext = {};
 
   @override
-  Future<Object?> get(String path) async {
+  Future<Object?> get(String path, {Map<String, String> extraHeaders = const {}}) async {
     calls.add(path);
+    lastHeaders[path] = extraHeaders;
     if ((failNext[path] ?? 0) > 0) {
       failNext[path] = failNext[path]! - 1;
       throw const ApiException(ApiFailure.unreachable, 'connection closed');
@@ -56,9 +64,17 @@ class FakeApi extends BotsApi {
   }
 
   @override
-  Future<Map<String, Object?>> post(String path, Map<String, Object?> body, {Duration? timeout}) async {
+  Future<Map<String, Object?>> post(String path, Map<String, Object?> body, {Duration? timeout, Map<String, String> extraHeaders = const {}}) async {
     posts.add((path, body));
+    lastHeaders[path] = extraHeaders;
     return answers[path]?.call(body) ?? {'ok': true};
+  }
+
+  @override
+  Future<Map<String, Object?>> patch(String path, Map<String, Object?> body, {Duration? timeout, Map<String, String> extraHeaders = const {}}) async {
+    patches.add((path, body));
+    lastHeaders[path] = extraHeaders;
+    return patchAnswers[path]?.call(body) ?? {'ok': true};
   }
 
   @override

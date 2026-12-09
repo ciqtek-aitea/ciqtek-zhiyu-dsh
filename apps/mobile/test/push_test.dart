@@ -25,13 +25,13 @@ class FakeApi extends BotsApi {
   @override
   Map<String, String> get headers => const {};
   @override
-  Future<Object?> get(String path) async {
+  Future<Object?> get(String path, {Map<String, String> extraHeaders = const {}}) async {
     if (!has) throw const ApiException(ApiFailure.badResponse, 'HTTP 404, not JSON');
     return {'ok': true, 'vapid': vapid, 'relay': relay, 'phones': []};
   }
 
   @override
-  Future<Map<String, Object?>> post(String path, Map<String, Object?> body, {Duration? timeout}) async {
+  Future<Map<String, Object?>> post(String path, Map<String, Object?> body, {Duration? timeout, Map<String, String> extraHeaders = const {}}) async {
     posts.add((path, body));
     return {'ok': true};
   }

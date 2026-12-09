@@ -76,5 +76,8 @@ final class AuthLinkPlugin: NSObject, FlutterPlugin {
     if let registrar = engineBridge.pluginRegistry.registrar(forPlugin: "AuthLinkPlugin") {
       AuthLinkPlugin.register(with: registrar)
     }
+    if let registrar = engineBridge.pluginRegistry.registrar(forPlugin: "PdfRendererPlugin") {
+      PdfRendererPlugin.register(with: registrar)
+    }
   }
 }

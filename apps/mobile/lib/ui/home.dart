@@ -6,6 +6,7 @@ import 'package:material_ui/material_ui.dart';
 import '../l10n/app_localizations.dart';
 import '../push/push_state.dart';
 import '../state/providers.dart';
+import '../state/recruiting_state.dart';
 import 'apps_page.dart';
 import 'board_tab.dart';
 import 'bots_page.dart';
@@ -15,6 +16,7 @@ import 'connect_error.dart';
 import 'manage_widgets.dart';
 import 'memory_page.dart';
 import 'oneid_gate_page.dart';
+import 'recruiting_hub_tab.dart';
 import 'schedules_page.dart';
 import 'settings_page.dart';
 import 'task_page.dart';
@@ -25,8 +27,7 @@ import 'waiting_tab.dart';
 
 const String kAppVersion = '0.1.0';
 
-/// Four tabs as the plan has them: Chat (the bots, then a chat), Waiting (questions and tasks that need the person),
-/// the board (cards by project, and the tasks behind them) and More.
+/// Five tabs: Chat (0), Waiting (1), Calibration/Recruiting (2), Board (3), and More (4).
 class HomeShell extends ConsumerStatefulWidget {
   const HomeShell({super.key});
 
@@ -83,27 +84,41 @@ class _HomeShellState extends ConsumerState<HomeShell> {
     if (computers.isLoading && active == null) return const Scaffold(body: Center(child: CircularProgressIndicator()));
     if (active == null) return const WelcomePage();
     final waiting = ref.watch(botsProvider.select((v) => v.state?.waiting ?? 0));
+    final unreviewed = _seen.contains(2) ? ref.watch(recruitingUnreviewedCountProvider) : 0;
+    // Deep link to a Zhiyu batch ensures the Recruiting tab is active.
+    ref.listen<String?>(zhiyuTargetBatchProvider, (_, batchId) {
+      if (batchId != null && batchId.isNotEmpty && mounted) {
+        setState(() {
+          _tab = 2;
+          _seen.add(2);
+        });
+      }
+    });
     // The app icon shows what Waiting does; notifications set it while the app is closed.
     ref.listen(botsProvider.select((v) => v.state?.waiting), (_, n) {
       if (n != null) unawaited(ref.read(nativePushProvider)?.setBadge(n).catchError((_) {}));
     });
-    final titles = [l.tabChat, l.tabWaiting, l.tabBoard, l.tabMore];
+    final titles = [l.tabChat, l.tabWaiting, l.tabCalibration, l.tabBoard, l.tabMore];
+    final showDefaultAppBar = _tab != 2;
     return Scaffold(
-      appBar: AppBar(
-        centerTitle: false,
-        titleSpacing: 20,
-        toolbarHeight: 58,
-        title: Text(titles[_tab], style: Theme.of(context).textTheme.headlineSmall),
-        actions: [
-          Padding(padding: const EdgeInsets.only(right: 12), child: ComputerPill(name: active.name, onTap: () => openComputers(context))),
-        ],
-      ),
+      appBar: showDefaultAppBar
+          ? AppBar(
+              centerTitle: false,
+              titleSpacing: 20,
+              toolbarHeight: 58,
+              title: Text(titles[_tab], style: Theme.of(context).textTheme.headlineSmall),
+              actions: [
+                Padding(padding: const EdgeInsets.only(right: 12), child: ComputerPill(name: active.name, onTap: () => openComputers(context))),
+              ],
+            )
+          : null,
       body: IndexedStack(
         index: _tab,
         children: [
           const ChatTab(),
           const ConnectedTab(child: WaitingTab()),
-          _seen.contains(2) ? const ConnectedTab(child: BoardTab()) : const SizedBox.shrink(),
+          _seen.contains(2) ? const RecruitingHubTab() : const SizedBox.shrink(),
+          _seen.contains(3) ? const ConnectedTab(child: BoardTab()) : const SizedBox.shrink(),
           const MoreTab(),
         ],
       ),
@@ -121,6 +136,21 @@ class _HomeShellState extends ConsumerState<HomeShell> {
               icon: Badge(isLabelVisible: waiting > 0, label: Text('$waiting'), child: const Icon(Icons.inbox_outlined)),
               selectedIcon: Badge(isLabelVisible: waiting > 0, label: Text('$waiting'), child: const Icon(Icons.inbox)),
               label: l.tabWaiting,
+            ),
+            NavigationDestination(
+              icon: Badge(
+                isLabelVisible: unreviewed > 0,
+                backgroundColor: Theme.of(context).colorScheme.primary,
+                label: Text('$unreviewed'),
+                child: const Icon(Icons.how_to_reg_outlined),
+              ),
+              selectedIcon: Badge(
+                isLabelVisible: unreviewed > 0,
+                backgroundColor: Theme.of(context).colorScheme.primary,
+                label: Text('$unreviewed'),
+                child: const Icon(Icons.how_to_reg_rounded),
+              ),
+              label: l.tabCalibration,
             ),
             NavigationDestination(icon: const Icon(Icons.view_kanban_outlined), selectedIcon: const Icon(Icons.view_kanban_rounded), label: l.tabBoard),
             NavigationDestination(icon: const Icon(Icons.more_horiz_rounded), label: l.tabMore),
@@ -153,15 +183,17 @@ class ComputerPill extends ConsumerWidget {
         customBorder: const StadiumBorder(),
         onTap: onTap,
         child: Padding(
-          padding: const EdgeInsets.fromLTRB(10, 6, 6, 6),
+          padding: const EdgeInsets.fromLTRB(8, 5, 5, 5),
           child: Row(mainAxisSize: MainAxisSize.min, children: [
-            Container(width: 8, height: 8, decoration: BoxDecoration(color: dot, shape: BoxShape.circle)),
-            const SizedBox(width: 7),
-            ConstrainedBox(
-              constraints: const BoxConstraints(maxWidth: 150),
-              child: Text(name, maxLines: 1, overflow: TextOverflow.ellipsis, style: TextStyle(fontSize: 13.5, fontWeight: FontWeight.w600, color: cs.onSurface)),
+            Container(width: 7, height: 7, decoration: BoxDecoration(color: dot, shape: BoxShape.circle)),
+            const SizedBox(width: 5),
+            Flexible(
+              child: ConstrainedBox(
+                constraints: const BoxConstraints(maxWidth: 140),
+                child: Text(name, maxLines: 1, overflow: TextOverflow.ellipsis, style: TextStyle(fontSize: 12.5, fontWeight: FontWeight.w600, color: cs.onSurface)),
+              ),
             ),
-            Icon(Icons.unfold_more_rounded, size: 18, color: cs.onSurfaceVariant),
+            Icon(Icons.unfold_more_rounded, size: 16, color: cs.onSurfaceVariant),
           ]),
         ),
       ),

@@ -43,7 +43,7 @@ class DemoApi extends BotsApi {
   // ---- reads
 
   @override
-  Future<Object?> get(String path) async {
+  Future<Object?> get(String path, {Map<String, String> extraHeaders = const {}}) async {
     final uri = Uri.parse(path);
     final q = uri.queryParameters;
     final p = uri.path;
@@ -253,11 +253,16 @@ class DemoApi extends BotsApi {
   // ---- changes
 
   @override
-  Future<Map<String, Object?>> post(String path, Map<String, Object?> body, {Duration? timeout}) async {
+  Future<Map<String, Object?>> post(String path, Map<String, Object?> body, {Duration? timeout, Map<String, String> extraHeaders = const {}}) async {
     if (path == 'send') return _send(body);
     if (path == 'threads/seen') return {'ok': true};
     final answer = RegExp(r'^asks/([^/]+)/answer$').firstMatch(path);
     if (answer != null) return _answer(Uri.decodeComponent(answer[1]!), body);
+    return {'ok': false, 'reason': refusal};
+  }
+
+  @override
+  Future<Map<String, Object?>> patch(String path, Map<String, Object?> body, {Duration? timeout, Map<String, String> extraHeaders = const {}}) async {
     return {'ok': false, 'reason': refusal};
   }
 

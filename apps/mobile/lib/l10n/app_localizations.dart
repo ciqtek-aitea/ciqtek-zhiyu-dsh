@@ -6007,6 +6007,936 @@ abstract class AppLocalizations {
   /// In en, this message translates to:
   /// **'Use Feishu'**
   String get pushUseFeishu;
+
+  /// No description provided for @tabCalibration.
+  ///
+  /// In en, this message translates to:
+  /// **'Calibration'**
+  String get tabCalibration;
+
+  /// No description provided for @segmentZhiyu.
+  ///
+  /// In en, this message translates to:
+  /// **'Zhiyu'**
+  String get segmentZhiyu;
+
+  /// No description provided for @zhiyuDirect247.
+  ///
+  /// In en, this message translates to:
+  /// **'24×7 Direct'**
+  String get zhiyuDirect247;
+
+  /// No description provided for @zhiyuNavBack.
+  ///
+  /// In en, this message translates to:
+  /// **'Back'**
+  String get zhiyuNavBack;
+
+  /// No description provided for @zhiyuNavReload.
+  ///
+  /// In en, this message translates to:
+  /// **'Reload Zhiyu'**
+  String get zhiyuNavReload;
+
+  /// No description provided for @zhiyuNavHome.
+  ///
+  /// In en, this message translates to:
+  /// **'Zhiyu Home'**
+  String get zhiyuNavHome;
+
+  /// No description provided for @zhiyuDeepLinkBanner.
+  ///
+  /// In en, this message translates to:
+  /// **'Opened pushed batch #{batchId}'**
+  String zhiyuDeepLinkBanner(String batchId);
+
+  /// No description provided for @zhiyuDesktopOfflineNotice.
+  ///
+  /// In en, this message translates to:
+  /// **'Desktop is offline, but Zhiyu mobile workbench stays available 24×7.'**
+  String get zhiyuDesktopOfflineNotice;
+
+  /// No description provided for @zhiyuBlockedExternal.
+  ///
+  /// In en, this message translates to:
+  /// **'Blocked non-whitelisted navigation ({host})'**
+  String zhiyuBlockedExternal(String host);
+
+  /// No description provided for @zhiyuNotConfiguredTitle.
+  ///
+  /// In en, this message translates to:
+  /// **'Zhiyu workbench URL not configured'**
+  String get zhiyuNotConfiguredTitle;
+
+  /// No description provided for @zhiyuNotConfiguredBody.
+  ///
+  /// In en, this message translates to:
+  /// **'No ZHIYU_WEB_URL or AUTH_BASE_URL was provided at build time. Pass --dart-define=ZHIYU_WEB_URL to enable embedded Zhiyu.'**
+  String get zhiyuNotConfiguredBody;
+
+  /// No description provided for @zhiyuLoadFailedTitle.
+  ///
+  /// In en, this message translates to:
+  /// **'Could not load Zhiyu workbench'**
+  String get zhiyuLoadFailedTitle;
+
+  /// No description provided for @recruitingSearchHint.
+  ///
+  /// In en, this message translates to:
+  /// **'Search name, company, summary…'**
+  String get recruitingSearchHint;
+
+  /// No description provided for @recruitingAllJobs.
+  ///
+  /// In en, this message translates to:
+  /// **'All jobs'**
+  String get recruitingAllJobs;
+
+  /// No description provided for @recruitingFilterPending.
+  ///
+  /// In en, this message translates to:
+  /// **'Pending'**
+  String get recruitingFilterPending;
+
+  /// No description provided for @recruitingFilterOnlyOriginal.
+  ///
+  /// In en, this message translates to:
+  /// **'Has original'**
+  String get recruitingFilterOnlyOriginal;
+
+  /// No description provided for @recruitingFilterAgreed.
+  ///
+  /// In en, this message translates to:
+  /// **'Agreed'**
+  String get recruitingFilterAgreed;
+
+  /// No description provided for @recruitingFilterRejected.
+  ///
+  /// In en, this message translates to:
+  /// **'Rejected'**
+  String get recruitingFilterRejected;
+
+  /// No description provided for @recruitingResetFiltersShort.
+  ///
+  /// In en, this message translates to:
+  /// **'Reset'**
+  String get recruitingResetFiltersShort;
+
+  /// No description provided for @recruitingResetFilters.
+  ///
+  /// In en, this message translates to:
+  /// **'Reset filters'**
+  String get recruitingResetFilters;
+
+  /// No description provided for @recruitingRefreshBatches.
+  ///
+  /// In en, this message translates to:
+  /// **'Refresh batches'**
+  String get recruitingRefreshBatches;
+
+  /// No description provided for @recruitingDirectBatchTag.
+  ///
+  /// In en, this message translates to:
+  /// **'Direct'**
+  String get recruitingDirectBatchTag;
+
+  /// No description provided for @recruitingDirectTag.
+  ///
+  /// In en, this message translates to:
+  /// **'Direct entry'**
+  String get recruitingDirectTag;
+
+  /// No description provided for @recruitingBatchCount.
+  ///
+  /// In en, this message translates to:
+  /// **'{count}'**
+  String recruitingBatchCount(int count);
+
+  /// No description provided for @recruitingNoBasicSummary.
+  ///
+  /// In en, this message translates to:
+  /// **'No summary yet'**
+  String get recruitingNoBasicSummary;
+
+  /// No description provided for @recruitingAttPdf.
+  ///
+  /// In en, this message translates to:
+  /// **'PDF original'**
+  String get recruitingAttPdf;
+
+  /// No description provided for @recruitingAttImage.
+  ///
+  /// In en, this message translates to:
+  /// **'Image original'**
+  String get recruitingAttImage;
+
+  /// No description provided for @recruitingAttWord.
+  ///
+  /// In en, this message translates to:
+  /// **'Word original'**
+  String get recruitingAttWord;
+
+  /// No description provided for @recruitingAttOnlineOnly.
+  ///
+  /// In en, this message translates to:
+  /// **'Online only'**
+  String get recruitingAttOnlineOnly;
+
+  /// No description provided for @recruitingDecisionRecommend.
+  ///
+  /// In en, this message translates to:
+  /// **'Recommend'**
+  String get recruitingDecisionRecommend;
+
+  /// No description provided for @recruitingDecisionReview.
+  ///
+  /// In en, this message translates to:
+  /// **'Review'**
+  String get recruitingDecisionReview;
+
+  /// No description provided for @recruitingDecisionReject.
+  ///
+  /// In en, this message translates to:
+  /// **'Reject'**
+  String get recruitingDecisionReject;
+
+  /// No description provided for @recruitingDecisionUnrated.
+  ///
+  /// In en, this message translates to:
+  /// **'Unrated'**
+  String get recruitingDecisionUnrated;
+
+  /// No description provided for @recruitingBadgeUnknownLocked.
+  ///
+  /// In en, this message translates to:
+  /// **'Verify · Locked'**
+  String get recruitingBadgeUnknownLocked;
+
+  /// No description provided for @recruitingBadgePushed.
+  ///
+  /// In en, this message translates to:
+  /// **'Pushed'**
+  String get recruitingBadgePushed;
+
+  /// No description provided for @recruitingBadgeAgreed.
+  ///
+  /// In en, this message translates to:
+  /// **'✓ Agreed'**
+  String get recruitingBadgeAgreed;
+
+  /// No description provided for @recruitingBadgeRejected.
+  ///
+  /// In en, this message translates to:
+  /// **'✕ Rejected'**
+  String get recruitingBadgeRejected;
+
+  /// No description provided for @recruitingBadgeRescued.
+  ///
+  /// In en, this message translates to:
+  /// **'↺ Rescued'**
+  String get recruitingBadgeRescued;
+
+  /// No description provided for @recruitingBadgeUncalibrated.
+  ///
+  /// In en, this message translates to:
+  /// **'Uncalibrated'**
+  String get recruitingBadgeUncalibrated;
+
+  /// No description provided for @recruitingRevokedTitle.
+  ///
+  /// In en, this message translates to:
+  /// **'Access revoked (401 / 403)'**
+  String get recruitingRevokedTitle;
+
+  /// No description provided for @recruitingRevokedBody.
+  ///
+  /// In en, this message translates to:
+  /// **'This device token was revoked or your OneID session expired. All temporary resume cache files have been wiped.'**
+  String get recruitingRevokedBody;
+
+  /// No description provided for @recruitingReauthOneId.
+  ///
+  /// In en, this message translates to:
+  /// **'Sign in with OneID again'**
+  String get recruitingReauthOneId;
+
+  /// No description provided for @recruitingRepairComputer.
+  ///
+  /// In en, this message translates to:
+  /// **'Re-pair computer'**
+  String get recruitingRepairComputer;
+
+  /// No description provided for @recruitingGoZhiyuShort.
+  ///
+  /// In en, this message translates to:
+  /// **'Open Zhiyu'**
+  String get recruitingGoZhiyuShort;
+
+  /// No description provided for @recruitingOfflineTitle.
+  ///
+  /// In en, this message translates to:
+  /// **'Computer “{name}” is offline'**
+  String recruitingOfflineTitle(String name);
+
+  /// No description provided for @recruitingOfflineBody.
+  ///
+  /// In en, this message translates to:
+  /// **'Calibration reads local resumes directly from your desktop (zero cloud storage). Resumes already pushed to Zhiyu remain available 24×7.'**
+  String get recruitingOfflineBody;
+
+  /// No description provided for @recruitingOfflineGoZhiyuCta.
+  ///
+  /// In en, this message translates to:
+  /// **'Open Zhiyu for pushed resumes (24×7)'**
+  String get recruitingOfflineGoZhiyuCta;
+
+  /// No description provided for @recruitingReconnect.
+  ///
+  /// In en, this message translates to:
+  /// **'Reconnect'**
+  String get recruitingReconnect;
+
+  /// No description provided for @recruitingSwitchComputer.
+  ///
+  /// In en, this message translates to:
+  /// **'Switch computer'**
+  String get recruitingSwitchComputer;
+
+  /// No description provided for @recruitingUpgradeTitle.
+  ///
+  /// In en, this message translates to:
+  /// **'Update desktop DSH'**
+  String get recruitingUpgradeTitle;
+
+  /// No description provided for @recruitingUpgradeBody.
+  ///
+  /// In en, this message translates to:
+  /// **'DSH on “{name}” does not support mobile calibration yet. Update desktop DSH to unlock it; Chat, Waiting, Board, and Zhiyu continue to work.'**
+  String recruitingUpgradeBody(String name);
+
+  /// No description provided for @recruitingUpgradeGoZhiyuCta.
+  ///
+  /// In en, this message translates to:
+  /// **'Open Zhiyu batches'**
+  String get recruitingUpgradeGoZhiyuCta;
+
+  /// No description provided for @recruitingEmptyFilterTitle.
+  ///
+  /// In en, this message translates to:
+  /// **'No matching candidates'**
+  String get recruitingEmptyFilterTitle;
+
+  /// No description provided for @recruitingEmptyFilterBody.
+  ///
+  /// In en, this message translates to:
+  /// **'Reset filters or pull to refresh the latest batches from your desktop.'**
+  String get recruitingEmptyFilterBody;
+
+  /// No description provided for @recruitingEmptyBatchesTitle.
+  ///
+  /// In en, this message translates to:
+  /// **'No calibration batches yet'**
+  String get recruitingEmptyBatchesTitle;
+
+  /// No description provided for @recruitingEmptyBatchesBody.
+  ///
+  /// In en, this message translates to:
+  /// **'Once your recruiting assistant captures resumes on desktop, batches appear here.'**
+  String get recruitingEmptyBatchesBody;
+
+  /// No description provided for @detailPrevCandidate.
+  ///
+  /// In en, this message translates to:
+  /// **'‹ Prev'**
+  String get detailPrevCandidate;
+
+  /// No description provided for @detailNextCandidate.
+  ///
+  /// In en, this message translates to:
+  /// **'Next ›'**
+  String get detailNextCandidate;
+
+  /// No description provided for @detailCalibrationNoteLabel.
+  ///
+  /// In en, this message translates to:
+  /// **'Note: {note}'**
+  String detailCalibrationNoteLabel(String note);
+
+  /// No description provided for @detailNoOriginalCaption.
+  ///
+  /// In en, this message translates to:
+  /// **'No verified original attachment (download & verify on desktop before pushing to Zhiyu)'**
+  String get detailNoOriginalCaption;
+
+  /// No description provided for @detailOriginalFileFallback.
+  ///
+  /// In en, this message translates to:
+  /// **'Original resume'**
+  String get detailOriginalFileFallback;
+
+  /// No description provided for @detailShaVerified.
+  ///
+  /// In en, this message translates to:
+  /// **'✓ SHA-256 verified'**
+  String get detailShaVerified;
+
+  /// No description provided for @detailViewOriginalCta.
+  ///
+  /// In en, this message translates to:
+  /// **'View original ›'**
+  String get detailViewOriginalCta;
+
+  /// No description provided for @detailWordNoticeCta.
+  ///
+  /// In en, this message translates to:
+  /// **'Details ›'**
+  String get detailWordNoticeCta;
+
+  /// No description provided for @detailAiSectionTitle.
+  ///
+  /// In en, this message translates to:
+  /// **'AI screening conclusion & evidence'**
+  String get detailAiSectionTitle;
+
+  /// No description provided for @detailCollapseEvidence.
+  ///
+  /// In en, this message translates to:
+  /// **'Collapse ▴'**
+  String get detailCollapseEvidence;
+
+  /// No description provided for @detailExpandEvidence.
+  ///
+  /// In en, this message translates to:
+  /// **'Evidence ({count}) ▾'**
+  String detailExpandEvidence(int count);
+
+  /// No description provided for @detailNoAiSummary.
+  ///
+  /// In en, this message translates to:
+  /// **'No AI screening summary yet.'**
+  String get detailNoAiSummary;
+
+  /// No description provided for @detailGapPrefix.
+  ///
+  /// In en, this message translates to:
+  /// **'⚠ Gap: {gap}'**
+  String detailGapPrefix(String gap);
+
+  /// No description provided for @detailNotProvided.
+  ///
+  /// In en, this message translates to:
+  /// **'Not provided'**
+  String get detailNotProvided;
+
+  /// No description provided for @resumeSectionBasic.
+  ///
+  /// In en, this message translates to:
+  /// **'Basic profile & intent'**
+  String get resumeSectionBasic;
+
+  /// No description provided for @resumeStructuredBadge.
+  ///
+  /// In en, this message translates to:
+  /// **'Structured online resume'**
+  String get resumeStructuredBadge;
+
+  /// No description provided for @resumePlainTextBadge.
+  ///
+  /// In en, this message translates to:
+  /// **'Online text resume'**
+  String get resumePlainTextBadge;
+
+  /// No description provided for @resumeFieldProfile.
+  ///
+  /// In en, this message translates to:
+  /// **'Profile'**
+  String get resumeFieldProfile;
+
+  /// No description provided for @resumeFieldCityStatus.
+  ///
+  /// In en, this message translates to:
+  /// **'City & status'**
+  String get resumeFieldCityStatus;
+
+  /// No description provided for @resumeFieldCompany.
+  ///
+  /// In en, this message translates to:
+  /// **'Company'**
+  String get resumeFieldCompany;
+
+  /// No description provided for @resumeFieldTitleSalary.
+  ///
+  /// In en, this message translates to:
+  /// **'Role & salary'**
+  String get resumeFieldTitleSalary;
+
+  /// No description provided for @resumeFieldJobWant.
+  ///
+  /// In en, this message translates to:
+  /// **'Target role: '**
+  String get resumeFieldJobWant;
+
+  /// No description provided for @resumeSectionEducation.
+  ///
+  /// In en, this message translates to:
+  /// **'Education'**
+  String get resumeSectionEducation;
+
+  /// No description provided for @resumeSectionWork.
+  ///
+  /// In en, this message translates to:
+  /// **'Work experience'**
+  String get resumeSectionWork;
+
+  /// No description provided for @resumeFullTextHint.
+  ///
+  /// In en, this message translates to:
+  /// **'Full text'**
+  String get resumeFullTextHint;
+
+  /// No description provided for @resumeSectionProjects.
+  ///
+  /// In en, this message translates to:
+  /// **'Projects'**
+  String get resumeSectionProjects;
+
+  /// No description provided for @resumeSectionSkillsSelf.
+  ///
+  /// In en, this message translates to:
+  /// **'Skills & summary'**
+  String get resumeSectionSkillsSelf;
+
+  /// No description provided for @resumeSectionRawText.
+  ///
+  /// In en, this message translates to:
+  /// **'Online resume text'**
+  String get resumeSectionRawText;
+
+  /// No description provided for @resumeNoOnlineContent.
+  ///
+  /// In en, this message translates to:
+  /// **'No online resume content available.'**
+  String get resumeNoOnlineContent;
+
+  /// No description provided for @dockAgree.
+  ///
+  /// In en, this message translates to:
+  /// **'✓ Agree'**
+  String get dockAgree;
+
+  /// No description provided for @dockAgreeAi.
+  ///
+  /// In en, this message translates to:
+  /// **'✓ Agree AI'**
+  String get dockAgreeAi;
+
+  /// No description provided for @dockReject.
+  ///
+  /// In en, this message translates to:
+  /// **'✕ Reject'**
+  String get dockReject;
+
+  /// No description provided for @dockRescue.
+  ///
+  /// In en, this message translates to:
+  /// **'↺ Rescue'**
+  String get dockRescue;
+
+  /// No description provided for @dockPushReady.
+  ///
+  /// In en, this message translates to:
+  /// **'Push Zhiyu'**
+  String get dockPushReady;
+
+  /// No description provided for @dockPushLocked.
+  ///
+  /// In en, this message translates to:
+  /// **'🔒 Push Zhiyu'**
+  String get dockPushLocked;
+
+  /// No description provided for @dockPushOpenBatch.
+  ///
+  /// In en, this message translates to:
+  /// **'Zhiyu batch ↗'**
+  String get dockPushOpenBatch;
+
+  /// No description provided for @dockPushUnknown.
+  ///
+  /// In en, this message translates to:
+  /// **'⚠ Verify'**
+  String get dockPushUnknown;
+
+  /// No description provided for @calDefaultAgreeNote.
+  ///
+  /// In en, this message translates to:
+  /// **'Agreed with AI screening'**
+  String get calDefaultAgreeNote;
+
+  /// No description provided for @calDefaultAgreeRejectNote.
+  ///
+  /// In en, this message translates to:
+  /// **'Agreed with AI rejection'**
+  String get calDefaultAgreeRejectNote;
+
+  /// No description provided for @calDefaultRejectNote.
+  ///
+  /// In en, this message translates to:
+  /// **'Marked not a fit'**
+  String get calDefaultRejectNote;
+
+  /// No description provided for @calDefaultRescueNote.
+  ///
+  /// In en, this message translates to:
+  /// **'Rescued for review'**
+  String get calDefaultRescueNote;
+
+  /// No description provided for @calSyncedRoundToast.
+  ///
+  /// In en, this message translates to:
+  /// **'Synced calibration to desktop review round'**
+  String get calSyncedRoundToast;
+
+  /// No description provided for @calSyncedLedgerToast.
+  ///
+  /// In en, this message translates to:
+  /// **'Synced calibration to desktop talent pool ledger'**
+  String get calSyncedLedgerToast;
+
+  /// No description provided for @pushLockedNoOriginalToast.
+  ///
+  /// In en, this message translates to:
+  /// **'Strategy 2 gate: verify original attachment on desktop before pushing to Zhiyu'**
+  String get pushLockedNoOriginalToast;
+
+  /// No description provided for @pushUnknownLockedToast.
+  ///
+  /// In en, this message translates to:
+  /// **'Push result unconfirmed (exit code 4). Locked to prevent duplicates—verify in Zhiyu first.'**
+  String get pushUnknownLockedToast;
+
+  /// No description provided for @viewerWatermarkDefaultUser.
+  ///
+  /// In en, this message translates to:
+  /// **'Internal Review'**
+  String get viewerWatermarkDefaultUser;
+
+  /// No description provided for @viewerWordProtectLabel.
+  ///
+  /// In en, this message translates to:
+  /// **'Word anti-leak protection'**
+  String get viewerWordProtectLabel;
+
+  /// No description provided for @viewerPageIndicator.
+  ///
+  /// In en, this message translates to:
+  /// **'Page {current} / {total}'**
+  String viewerPageIndicator(int current, int total);
+
+  /// No description provided for @viewerCache304Badge.
+  ///
+  /// In en, this message translates to:
+  /// **'304 cached'**
+  String get viewerCache304Badge;
+
+  /// No description provided for @viewerSecurityStrip.
+  ///
+  /// In en, this message translates to:
+  /// **'Sandbox viewer · system share & export disabled'**
+  String get viewerSecurityStrip;
+
+  /// No description provided for @viewerCacheTtlBadge.
+  ///
+  /// In en, this message translates to:
+  /// **'Auto-wipe >5m bg'**
+  String get viewerCacheTtlBadge;
+
+  /// No description provided for @viewerPrivacyCurtainText.
+  ///
+  /// In en, this message translates to:
+  /// **'Resume privacy protection'**
+  String get viewerPrivacyCurtainText;
+
+  /// No description provided for @viewerWordUnsupportedTitle.
+  ///
+  /// In en, this message translates to:
+  /// **'Word originals are not rendered natively on mobile'**
+  String get viewerWordUnsupportedTitle;
+
+  /// No description provided for @viewerWordUnsupportedBody.
+  ///
+  /// In en, this message translates to:
+  /// **'File: {filename} ({size})\nTo prevent resume PII leakage, opening in external apps is disabled. Return to read the full online resume.'**
+  String viewerWordUnsupportedBody(String filename, String size);
+
+  /// No description provided for @viewerBackToOnlineResume.
+  ///
+  /// In en, this message translates to:
+  /// **'Back to online resume'**
+  String get viewerBackToOnlineResume;
+
+  /// No description provided for @viewerTooLargeTitle.
+  ///
+  /// In en, this message translates to:
+  /// **'Attachment exceeds 30MB safety limit'**
+  String get viewerTooLargeTitle;
+
+  /// No description provided for @viewerDownloadFailed.
+  ///
+  /// In en, this message translates to:
+  /// **'Failed to load original attachment'**
+  String get viewerDownloadFailed;
+
+  /// No description provided for @viewerRetryDownload.
+  ///
+  /// In en, this message translates to:
+  /// **'Retry download'**
+  String get viewerRetryDownload;
+
+  /// No description provided for @viewerStreamingTitle.
+  ///
+  /// In en, this message translates to:
+  /// **'Streaming encrypted original…'**
+  String get viewerStreamingTitle;
+
+  /// No description provided for @viewerStreamingProgress.
+  ///
+  /// In en, this message translates to:
+  /// **'Streaming {pct} · {loaded}'**
+  String viewerStreamingProgress(String pct, String loaded);
+
+  /// No description provided for @viewerCancelDownload.
+  ///
+  /// In en, this message translates to:
+  /// **'Cancel'**
+  String get viewerCancelDownload;
+
+  /// No description provided for @viewerRenderFailed.
+  ///
+  /// In en, this message translates to:
+  /// **'Failed to render page'**
+  String get viewerRenderFailed;
+
+  /// No description provided for @reasonSheetTitleReject.
+  ///
+  /// In en, this message translates to:
+  /// **'Reject “{name}”'**
+  String reasonSheetTitleReject(String name);
+
+  /// No description provided for @reasonSheetTitleRescue.
+  ///
+  /// In en, this message translates to:
+  /// **'Rescue “{name}”'**
+  String reasonSheetTitleRescue(String name);
+
+  /// No description provided for @reasonSheetSubRound.
+  ///
+  /// In en, this message translates to:
+  /// **'Syncs to desktop review round for job profile calibration'**
+  String get reasonSheetSubRound;
+
+  /// No description provided for @reasonSheetSubLedger.
+  ///
+  /// In en, this message translates to:
+  /// **'Direct entry (no round): syncs directly to desktop talent pool ledger'**
+  String get reasonSheetSubLedger;
+
+  /// No description provided for @reasonQuickChipsLabel.
+  ///
+  /// In en, this message translates to:
+  /// **'Quick calibration reasons'**
+  String get reasonQuickChipsLabel;
+
+  /// No description provided for @reasonRejectIndustry.
+  ///
+  /// In en, this message translates to:
+  /// **'Industry mismatch'**
+  String get reasonRejectIndustry;
+
+  /// No description provided for @reasonRejectExperience.
+  ///
+  /// In en, this message translates to:
+  /// **'Insufficient core experience'**
+  String get reasonRejectExperience;
+
+  /// No description provided for @reasonRejectEducation.
+  ///
+  /// In en, this message translates to:
+  /// **'Education mismatch'**
+  String get reasonRejectEducation;
+
+  /// No description provided for @reasonRejectSalary.
+  ///
+  /// In en, this message translates to:
+  /// **'Salary expectation too high'**
+  String get reasonRejectSalary;
+
+  /// No description provided for @reasonRejectLocation.
+  ///
+  /// In en, this message translates to:
+  /// **'Location mismatch'**
+  String get reasonRejectLocation;
+
+  /// No description provided for @reasonRejectManagement.
+  ///
+  /// In en, this message translates to:
+  /// **'Lacks cross-team leadership'**
+  String get reasonRejectManagement;
+
+  /// No description provided for @reasonRescueTechMatch.
+  ///
+  /// In en, this message translates to:
+  /// **'Strong core tech match'**
+  String get reasonRescueTechMatch;
+
+  /// No description provided for @reasonRescueTransferable.
+  ///
+  /// In en, this message translates to:
+  /// **'Strong transferable background'**
+  String get reasonRescueTransferable;
+
+  /// No description provided for @reasonRescueAiMisread.
+  ///
+  /// In en, this message translates to:
+  /// **'AI misread education/years'**
+  String get reasonRescueAiMisread;
+
+  /// No description provided for @reasonRescueStrongProjects.
+  ///
+  /// In en, this message translates to:
+  /// **'High-impact project record'**
+  String get reasonRescueStrongProjects;
+
+  /// No description provided for @reasonCustomLabel.
+  ///
+  /// In en, this message translates to:
+  /// **'One-line custom reason (optional)'**
+  String get reasonCustomLabel;
+
+  /// No description provided for @reasonCustomPlaceholder.
+  ///
+  /// In en, this message translates to:
+  /// **'e.g. Strong hands-on depth, lacks cross-team ownership…'**
+  String get reasonCustomPlaceholder;
+
+  /// No description provided for @reasonSaveSyncBtn.
+  ///
+  /// In en, this message translates to:
+  /// **'Save & sync to desktop'**
+  String get reasonSaveSyncBtn;
+
+  /// No description provided for @reasonSubmitWithoutNoteBtn.
+  ///
+  /// In en, this message translates to:
+  /// **'Submit without reason'**
+  String get reasonSubmitWithoutNoteBtn;
+
+  /// No description provided for @pushSheetTitle.
+  ///
+  /// In en, this message translates to:
+  /// **'Push to Zhiyu (confirm)'**
+  String get pushSheetTitle;
+
+  /// No description provided for @pushSheetSubtitle.
+  ///
+  /// In en, this message translates to:
+  /// **'Strategy 2 gate: verified original + real OneID reviewers + idempotent request'**
+  String get pushSheetSubtitle;
+
+  /// No description provided for @pushVerifiedOriginalBadge.
+  ///
+  /// In en, this message translates to:
+  /// **'✓ Verified original attachment'**
+  String get pushVerifiedOriginalBadge;
+
+  /// No description provided for @pushAuthRequiredTitle.
+  ///
+  /// In en, this message translates to:
+  /// **'Desktop Zhiyu authorization required (ZHIYU_AUTH_REQUIRED)'**
+  String get pushAuthRequiredTitle;
+
+  /// No description provided for @pushAuthRequiredBody.
+  ///
+  /// In en, this message translates to:
+  /// **'Complete OneID authorization on Desktop DSH → Zhiyu tab first, then tap retry below.'**
+  String get pushAuthRequiredBody;
+
+  /// No description provided for @pushRetryAuthCheck.
+  ///
+  /// In en, this message translates to:
+  /// **'Retry authorization check'**
+  String get pushRetryAuthCheck;
+
+  /// No description provided for @pushBatchTitleLabel.
+  ///
+  /// In en, this message translates to:
+  /// **'Zhiyu batch title'**
+  String get pushBatchTitleLabel;
+
+  /// No description provided for @pushReviewersLabel.
+  ///
+  /// In en, this message translates to:
+  /// **'Select real OneID reviewers'**
+  String get pushReviewersLabel;
+
+  /// No description provided for @pushSelectedReviewersCount.
+  ///
+  /// In en, this message translates to:
+  /// **'{count} selected'**
+  String pushSelectedReviewersCount(int count);
+
+  /// No description provided for @pushReviewerSearchHint.
+  ///
+  /// In en, this message translates to:
+  /// **'Search by name, department, employee no…'**
+  String get pushReviewerSearchHint;
+
+  /// No description provided for @pushNoReviewersMatched.
+  ///
+  /// In en, this message translates to:
+  /// **'No matching OneID reviewers'**
+  String get pushNoReviewersMatched;
+
+  /// No description provided for @pushRecommendNoteLabel.
+  ///
+  /// In en, this message translates to:
+  /// **'Recommendation preview'**
+  String get pushRecommendNoteLabel;
+
+  /// No description provided for @pushConfirmBtn.
+  ///
+  /// In en, this message translates to:
+  /// **'Confirm push to Zhiyu'**
+  String get pushConfirmBtn;
+
+  /// No description provided for @pushSuccessTitle.
+  ///
+  /// In en, this message translates to:
+  /// **'Pushed to Zhiyu'**
+  String get pushSuccessTitle;
+
+  /// No description provided for @pushSuccessBody.
+  ///
+  /// In en, this message translates to:
+  /// **'Candidate “{name}” and verified original attachment have been submitted to Zhiyu.'**
+  String pushSuccessBody(String name);
+
+  /// No description provided for @pushSuccessBatchLabel.
+  ///
+  /// In en, this message translates to:
+  /// **'Zhiyu batch: #{batchId}'**
+  String pushSuccessBatchLabel(String batchId);
+
+  /// No description provided for @pushOpenInZhiyuCta.
+  ///
+  /// In en, this message translates to:
+  /// **'View batch in Zhiyu →'**
+  String get pushOpenInZhiyuCta;
+
+  /// No description provided for @pushContinueCalibrationCta.
+  ///
+  /// In en, this message translates to:
+  /// **'Continue calibrating'**
+  String get pushContinueCalibrationCta;
 }
 
 class _AppLocalizationsDelegate

@@ -3638,4 +3638,522 @@ class AppLocalizationsEn extends AppLocalizations {
 
   @override
   String get pushUseFeishu => 'Use Feishu';
+
+  @override
+  String get tabCalibration => 'Calibration';
+
+  @override
+  String get segmentZhiyu => 'Zhiyu';
+
+  @override
+  String get zhiyuDirect247 => '24×7 Direct';
+
+  @override
+  String get zhiyuNavBack => 'Back';
+
+  @override
+  String get zhiyuNavReload => 'Reload Zhiyu';
+
+  @override
+  String get zhiyuNavHome => 'Zhiyu Home';
+
+  @override
+  String zhiyuDeepLinkBanner(String batchId) {
+    return 'Opened pushed batch #$batchId';
+  }
+
+  @override
+  String get zhiyuDesktopOfflineNotice =>
+      'Desktop is offline, but Zhiyu mobile workbench stays available 24×7.';
+
+  @override
+  String zhiyuBlockedExternal(String host) {
+    return 'Blocked non-whitelisted navigation ($host)';
+  }
+
+  @override
+  String get zhiyuNotConfiguredTitle => 'Zhiyu workbench URL not configured';
+
+  @override
+  String get zhiyuNotConfiguredBody =>
+      'No ZHIYU_WEB_URL or AUTH_BASE_URL was provided at build time. Pass --dart-define=ZHIYU_WEB_URL to enable embedded Zhiyu.';
+
+  @override
+  String get zhiyuLoadFailedTitle => 'Could not load Zhiyu workbench';
+
+  @override
+  String get recruitingSearchHint => 'Search name, company, summary…';
+
+  @override
+  String get recruitingAllJobs => 'All jobs';
+
+  @override
+  String get recruitingFilterPending => 'Pending';
+
+  @override
+  String get recruitingFilterOnlyOriginal => 'Has original';
+
+  @override
+  String get recruitingFilterAgreed => 'Agreed';
+
+  @override
+  String get recruitingFilterRejected => 'Rejected';
+
+  @override
+  String get recruitingResetFiltersShort => 'Reset';
+
+  @override
+  String get recruitingResetFilters => 'Reset filters';
+
+  @override
+  String get recruitingRefreshBatches => 'Refresh batches';
+
+  @override
+  String get recruitingDirectBatchTag => 'Direct';
+
+  @override
+  String get recruitingDirectTag => 'Direct entry';
+
+  @override
+  String recruitingBatchCount(int count) {
+    return '$count';
+  }
+
+  @override
+  String get recruitingNoBasicSummary => 'No summary yet';
+
+  @override
+  String get recruitingAttPdf => 'PDF original';
+
+  @override
+  String get recruitingAttImage => 'Image original';
+
+  @override
+  String get recruitingAttWord => 'Word original';
+
+  @override
+  String get recruitingAttOnlineOnly => 'Online only';
+
+  @override
+  String get recruitingDecisionRecommend => 'Recommend';
+
+  @override
+  String get recruitingDecisionReview => 'Review';
+
+  @override
+  String get recruitingDecisionReject => 'Reject';
+
+  @override
+  String get recruitingDecisionUnrated => 'Unrated';
+
+  @override
+  String get recruitingBadgeUnknownLocked => 'Verify · Locked';
+
+  @override
+  String get recruitingBadgePushed => 'Pushed';
+
+  @override
+  String get recruitingBadgeAgreed => '✓ Agreed';
+
+  @override
+  String get recruitingBadgeRejected => '✕ Rejected';
+
+  @override
+  String get recruitingBadgeRescued => '↺ Rescued';
+
+  @override
+  String get recruitingBadgeUncalibrated => 'Uncalibrated';
+
+  @override
+  String get recruitingRevokedTitle => 'Access revoked (401 / 403)';
+
+  @override
+  String get recruitingRevokedBody =>
+      'This device token was revoked or your OneID session expired. All temporary resume cache files have been wiped.';
+
+  @override
+  String get recruitingReauthOneId => 'Sign in with OneID again';
+
+  @override
+  String get recruitingRepairComputer => 'Re-pair computer';
+
+  @override
+  String get recruitingGoZhiyuShort => 'Open Zhiyu';
+
+  @override
+  String recruitingOfflineTitle(String name) {
+    return 'Computer “$name” is offline';
+  }
+
+  @override
+  String get recruitingOfflineBody =>
+      'Calibration reads local resumes directly from your desktop (zero cloud storage). Resumes already pushed to Zhiyu remain available 24×7.';
+
+  @override
+  String get recruitingOfflineGoZhiyuCta =>
+      'Open Zhiyu for pushed resumes (24×7)';
+
+  @override
+  String get recruitingReconnect => 'Reconnect';
+
+  @override
+  String get recruitingSwitchComputer => 'Switch computer';
+
+  @override
+  String get recruitingUpgradeTitle => 'Update desktop DSH';
+
+  @override
+  String recruitingUpgradeBody(String name) {
+    return 'DSH on “$name” does not support mobile calibration yet. Update desktop DSH to unlock it; Chat, Waiting, Board, and Zhiyu continue to work.';
+  }
+
+  @override
+  String get recruitingUpgradeGoZhiyuCta => 'Open Zhiyu batches';
+
+  @override
+  String get recruitingEmptyFilterTitle => 'No matching candidates';
+
+  @override
+  String get recruitingEmptyFilterBody =>
+      'Reset filters or pull to refresh the latest batches from your desktop.';
+
+  @override
+  String get recruitingEmptyBatchesTitle => 'No calibration batches yet';
+
+  @override
+  String get recruitingEmptyBatchesBody =>
+      'Once your recruiting assistant captures resumes on desktop, batches appear here.';
+
+  @override
+  String get detailPrevCandidate => '‹ Prev';
+
+  @override
+  String get detailNextCandidate => 'Next ›';
+
+  @override
+  String detailCalibrationNoteLabel(String note) {
+    return 'Note: $note';
+  }
+
+  @override
+  String get detailNoOriginalCaption =>
+      'No verified original attachment (download & verify on desktop before pushing to Zhiyu)';
+
+  @override
+  String get detailOriginalFileFallback => 'Original resume';
+
+  @override
+  String get detailShaVerified => '✓ SHA-256 verified';
+
+  @override
+  String get detailViewOriginalCta => 'View original ›';
+
+  @override
+  String get detailWordNoticeCta => 'Details ›';
+
+  @override
+  String get detailAiSectionTitle => 'AI screening conclusion & evidence';
+
+  @override
+  String get detailCollapseEvidence => 'Collapse ▴';
+
+  @override
+  String detailExpandEvidence(int count) {
+    return 'Evidence ($count) ▾';
+  }
+
+  @override
+  String get detailNoAiSummary => 'No AI screening summary yet.';
+
+  @override
+  String detailGapPrefix(String gap) {
+    return '⚠ Gap: $gap';
+  }
+
+  @override
+  String get detailNotProvided => 'Not provided';
+
+  @override
+  String get resumeSectionBasic => 'Basic profile & intent';
+
+  @override
+  String get resumeStructuredBadge => 'Structured online resume';
+
+  @override
+  String get resumePlainTextBadge => 'Online text resume';
+
+  @override
+  String get resumeFieldProfile => 'Profile';
+
+  @override
+  String get resumeFieldCityStatus => 'City & status';
+
+  @override
+  String get resumeFieldCompany => 'Company';
+
+  @override
+  String get resumeFieldTitleSalary => 'Role & salary';
+
+  @override
+  String get resumeFieldJobWant => 'Target role: ';
+
+  @override
+  String get resumeSectionEducation => 'Education';
+
+  @override
+  String get resumeSectionWork => 'Work experience';
+
+  @override
+  String get resumeFullTextHint => 'Full text';
+
+  @override
+  String get resumeSectionProjects => 'Projects';
+
+  @override
+  String get resumeSectionSkillsSelf => 'Skills & summary';
+
+  @override
+  String get resumeSectionRawText => 'Online resume text';
+
+  @override
+  String get resumeNoOnlineContent => 'No online resume content available.';
+
+  @override
+  String get dockAgree => '✓ Agree';
+
+  @override
+  String get dockAgreeAi => '✓ Agree AI';
+
+  @override
+  String get dockReject => '✕ Reject';
+
+  @override
+  String get dockRescue => '↺ Rescue';
+
+  @override
+  String get dockPushReady => 'Push Zhiyu';
+
+  @override
+  String get dockPushLocked => '🔒 Push Zhiyu';
+
+  @override
+  String get dockPushOpenBatch => 'Zhiyu batch ↗';
+
+  @override
+  String get dockPushUnknown => '⚠ Verify';
+
+  @override
+  String get calDefaultAgreeNote => 'Agreed with AI screening';
+
+  @override
+  String get calDefaultAgreeRejectNote => 'Agreed with AI rejection';
+
+  @override
+  String get calDefaultRejectNote => 'Marked not a fit';
+
+  @override
+  String get calDefaultRescueNote => 'Rescued for review';
+
+  @override
+  String get calSyncedRoundToast =>
+      'Synced calibration to desktop review round';
+
+  @override
+  String get calSyncedLedgerToast =>
+      'Synced calibration to desktop talent pool ledger';
+
+  @override
+  String get pushLockedNoOriginalToast =>
+      'Strategy 2 gate: verify original attachment on desktop before pushing to Zhiyu';
+
+  @override
+  String get pushUnknownLockedToast =>
+      'Push result unconfirmed (exit code 4). Locked to prevent duplicates—verify in Zhiyu first.';
+
+  @override
+  String get viewerWatermarkDefaultUser => 'Internal Review';
+
+  @override
+  String get viewerWordProtectLabel => 'Word anti-leak protection';
+
+  @override
+  String viewerPageIndicator(int current, int total) {
+    return 'Page $current / $total';
+  }
+
+  @override
+  String get viewerCache304Badge => '304 cached';
+
+  @override
+  String get viewerSecurityStrip =>
+      'Sandbox viewer · system share & export disabled';
+
+  @override
+  String get viewerCacheTtlBadge => 'Auto-wipe >5m bg';
+
+  @override
+  String get viewerPrivacyCurtainText => 'Resume privacy protection';
+
+  @override
+  String get viewerWordUnsupportedTitle =>
+      'Word originals are not rendered natively on mobile';
+
+  @override
+  String viewerWordUnsupportedBody(String filename, String size) {
+    return 'File: $filename ($size)\nTo prevent resume PII leakage, opening in external apps is disabled. Return to read the full online resume.';
+  }
+
+  @override
+  String get viewerBackToOnlineResume => 'Back to online resume';
+
+  @override
+  String get viewerTooLargeTitle => 'Attachment exceeds 30MB safety limit';
+
+  @override
+  String get viewerDownloadFailed => 'Failed to load original attachment';
+
+  @override
+  String get viewerRetryDownload => 'Retry download';
+
+  @override
+  String get viewerStreamingTitle => 'Streaming encrypted original…';
+
+  @override
+  String viewerStreamingProgress(String pct, String loaded) {
+    return 'Streaming $pct · $loaded';
+  }
+
+  @override
+  String get viewerCancelDownload => 'Cancel';
+
+  @override
+  String get viewerRenderFailed => 'Failed to render page';
+
+  @override
+  String reasonSheetTitleReject(String name) {
+    return 'Reject “$name”';
+  }
+
+  @override
+  String reasonSheetTitleRescue(String name) {
+    return 'Rescue “$name”';
+  }
+
+  @override
+  String get reasonSheetSubRound =>
+      'Syncs to desktop review round for job profile calibration';
+
+  @override
+  String get reasonSheetSubLedger =>
+      'Direct entry (no round): syncs directly to desktop talent pool ledger';
+
+  @override
+  String get reasonQuickChipsLabel => 'Quick calibration reasons';
+
+  @override
+  String get reasonRejectIndustry => 'Industry mismatch';
+
+  @override
+  String get reasonRejectExperience => 'Insufficient core experience';
+
+  @override
+  String get reasonRejectEducation => 'Education mismatch';
+
+  @override
+  String get reasonRejectSalary => 'Salary expectation too high';
+
+  @override
+  String get reasonRejectLocation => 'Location mismatch';
+
+  @override
+  String get reasonRejectManagement => 'Lacks cross-team leadership';
+
+  @override
+  String get reasonRescueTechMatch => 'Strong core tech match';
+
+  @override
+  String get reasonRescueTransferable => 'Strong transferable background';
+
+  @override
+  String get reasonRescueAiMisread => 'AI misread education/years';
+
+  @override
+  String get reasonRescueStrongProjects => 'High-impact project record';
+
+  @override
+  String get reasonCustomLabel => 'One-line custom reason (optional)';
+
+  @override
+  String get reasonCustomPlaceholder =>
+      'e.g. Strong hands-on depth, lacks cross-team ownership…';
+
+  @override
+  String get reasonSaveSyncBtn => 'Save & sync to desktop';
+
+  @override
+  String get reasonSubmitWithoutNoteBtn => 'Submit without reason';
+
+  @override
+  String get pushSheetTitle => 'Push to Zhiyu (confirm)';
+
+  @override
+  String get pushSheetSubtitle =>
+      'Strategy 2 gate: verified original + real OneID reviewers + idempotent request';
+
+  @override
+  String get pushVerifiedOriginalBadge => '✓ Verified original attachment';
+
+  @override
+  String get pushAuthRequiredTitle =>
+      'Desktop Zhiyu authorization required (ZHIYU_AUTH_REQUIRED)';
+
+  @override
+  String get pushAuthRequiredBody =>
+      'Complete OneID authorization on Desktop DSH → Zhiyu tab first, then tap retry below.';
+
+  @override
+  String get pushRetryAuthCheck => 'Retry authorization check';
+
+  @override
+  String get pushBatchTitleLabel => 'Zhiyu batch title';
+
+  @override
+  String get pushReviewersLabel => 'Select real OneID reviewers';
+
+  @override
+  String pushSelectedReviewersCount(int count) {
+    return '$count selected';
+  }
+
+  @override
+  String get pushReviewerSearchHint =>
+      'Search by name, department, employee no…';
+
+  @override
+  String get pushNoReviewersMatched => 'No matching OneID reviewers';
+
+  @override
+  String get pushRecommendNoteLabel => 'Recommendation preview';
+
+  @override
+  String get pushConfirmBtn => 'Confirm push to Zhiyu';
+
+  @override
+  String get pushSuccessTitle => 'Pushed to Zhiyu';
+
+  @override
+  String pushSuccessBody(String name) {
+    return 'Candidate “$name” and verified original attachment have been submitted to Zhiyu.';
+  }
+
+  @override
+  String pushSuccessBatchLabel(String batchId) {
+    return 'Zhiyu batch: #$batchId';
+  }
+
+  @override
+  String get pushOpenInZhiyuCta => 'View batch in Zhiyu →';
+
+  @override
+  String get pushContinueCalibrationCta => 'Continue calibrating';
 }
