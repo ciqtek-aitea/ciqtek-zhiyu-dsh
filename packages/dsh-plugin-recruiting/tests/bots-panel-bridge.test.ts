@@ -1,15 +1,18 @@
 import { describe, expect, it } from 'vitest'
 import {
+  applyBotsPanelWindowDrag,
   applyCollapsibleBotsNavLayout,
   BOTS_FOLDED_NATIVE_ATTRS,
   BOTS_NAV_SELECTOR,
   BOTS_PANEL_SELECTOR,
   BOTS_PRIMARY_NATIVE_ATTRS,
+  BOTS_RAIL_HEAD_SELECTOR,
   BOTS_RAIL_SELECTOR,
   countUncalibratedCandidates,
   findBotsPanelMountTargets,
   findPrimaryBotRow,
   resolvePlatformDotTone,
+  restoreBotsPanelWindowDrag,
   restoreCollapsibleBotsNavLayout
 } from '../src/client/lib/bots-panel-bridge.js'
 import type { CaptureBatchView, ReviewCandidate } from '../src/shared/types.js'
@@ -184,5 +187,28 @@ describe('BotsPanel non-invasive Calibration Studio bridge (Plan A)', () => {
     expect(resolvePlatformDotTone({ state: 'intervention_required', lastSyncedAt: null, protocolAllowed: false })).toBe('warn')
     expect(resolvePlatformDotTone({ state: 'human_gui', lastSyncedAt: '2026-12-08T00:00:00Z', protocolAllowed: true })).toBe('online')
     expect(resolvePlatformDotTone({ state: 'logged_out', lastSyncedAt: null, protocolAllowed: false })).toBe('idle')
+  })
+
+  it('adds and cleanly restores data-window-drag on BotsPanel rail head without modifying upstream code', () => {
+    const attrs = new Map<string, string>()
+    const railHead = {
+      hasAttribute: (k: string) => attrs.has(k),
+      getAttribute: (k: string) => attrs.get(k) ?? null,
+      setAttribute: (k: string, v: string) => {
+        attrs.set(k, v)
+      },
+      removeAttribute: (k: string) => {
+        attrs.delete(k)
+      }
+    }
+    const mockRail = {
+      querySelector: (sel: string) => (sel === BOTS_RAIL_HEAD_SELECTOR ? railHead : null)
+    } as unknown as HTMLElement
+
+    applyBotsPanelWindowDrag(null, mockRail)
+    expect(attrs.get('data-window-drag')).toBe('true')
+
+    restoreBotsPanelWindowDrag(null, mockRail)
+    expect(attrs.has('data-window-drag')).toBe(false)
   })
 })

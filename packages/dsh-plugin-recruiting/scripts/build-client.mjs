@@ -169,6 +169,14 @@ async function compileRecruitingStylesheet() {
 :where(.dsh-recruiting-root) table {
   border-collapse: collapse;
 }
+/* macOS window drag support for @kadaliao/dsh-bots header when DSH sidebar is collapsed */
+[data-dsh-bots-rail-head][data-window-drag="true"],
+[data-dsh-bots-window-drag-strip="true"] {
+  -webkit-app-region: drag;
+}
+[data-dsh-bots-rail-head][data-window-drag="true"] :is(button, a, input, select, textarea, [role="button"], [contenteditable="true"]) {
+  -webkit-app-region: no-drag;
+}
 [data-ds-dark-theme] .dsh-recruiting-root,
 [data-color-scheme="dark"] .dsh-recruiting-root,
 [data-theme="dark"] .dsh-recruiting-root,

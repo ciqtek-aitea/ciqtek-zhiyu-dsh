@@ -13,6 +13,9 @@ export const BOTS_CALIBRATION_TILE_ATTR = 'data-dsh-bots-recruiting-calibration-
 export const BOTS_CALIBRATION_PANE_ATTR = 'data-dsh-bots-recruiting-calibration-pane'
 export const BOTS_SUITE_TILE_ATTR = 'data-dsh-bots-recruiting-entry'
 export const BOTS_MORE_TOGGLE_ATTR = 'data-dsh-bots-recruiting-more-toggle'
+export const BOTS_RAIL_HEAD_SELECTOR = '[data-dsh-bots-rail-head]'
+export const BOTS_WINDOW_DRAG_STRIP_ATTR = 'data-dsh-bots-window-drag-strip'
+const BOTS_DRAG_OWNED_ATTR = 'data-dsh-recruiting-drag-owned'
 
 const MORE_STORAGE_KEY = 'dsh.recruiting.botsNavMoreOpen'
 
@@ -232,6 +235,65 @@ export function restoreCollapsibleBotsNavLayout(nav: ParentNode | null | undefin
       el.style.display = ''
     }
   }
+}
+
+/**
+ * Adds macOS Electron window-drag regions (`data-window-drag="true"`) to `@kadaliao/dsh-bots`'s
+ * `BotsPanel` header without modifying `@kadaliao/dsh-bots` upstream:
+ * 1. Marks `[data-dsh-bots-rail-head]` as draggable (interactive buttons inside stay `no-drag`).
+ * 2. Mounts a slim 10px top-bezel drag strip spanning the right portion of `panel` (starting at
+ *    `left: 152px` so macOS traffic lights and collapsed-sidebar buttons stay untouched).
+ */
+export function applyBotsPanelWindowDrag(
+  panel: HTMLElement | null | undefined,
+  rail: HTMLElement | null | undefined
+): HTMLDivElement | null {
+  if (rail && typeof rail.querySelector === 'function') {
+    const railHead = rail.querySelector<HTMLElement>(BOTS_RAIL_HEAD_SELECTOR)
+    if (railHead && !railHead.hasAttribute('data-window-drag')) {
+      railHead.setAttribute('data-window-drag', 'true')
+      railHead.setAttribute(BOTS_DRAG_OWNED_ATTR, 'true')
+    }
+  }
+  if (!panel || typeof document === 'undefined') return null
+  const existing = panel.querySelector<HTMLDivElement>(`[${BOTS_WINDOW_DRAG_STRIP_ATTR}]`)
+  if (existing) return existing
+  const computedPos =
+    typeof window !== 'undefined' ? window.getComputedStyle?.(panel)?.position : undefined
+  if (!computedPos || computedPos === 'static') {
+    panel.style.position = 'relative'
+  }
+  const strip = document.createElement('div')
+  strip.setAttribute(BOTS_WINDOW_DRAG_STRIP_ATTR, 'true')
+  strip.setAttribute('data-window-drag', 'true')
+  strip.setAttribute('aria-hidden', 'true')
+  strip.style.position = 'absolute'
+  strip.style.top = '0'
+  strip.style.left = '152px'
+  strip.style.right = '0'
+  strip.style.height = '10px'
+  strip.style.zIndex = '45'
+  strip.style.pointerEvents = 'auto'
+  strip.style.setProperty('-webkit-app-region', 'drag')
+  panel.append(strip)
+  return strip
+}
+
+/**
+ * Removes window-drag regions added by `applyBotsPanelWindowDrag` on teardown.
+ */
+export function restoreBotsPanelWindowDrag(
+  panel: HTMLElement | null | undefined,
+  rail: HTMLElement | null | undefined
+): void {
+  if (rail && typeof rail.querySelector === 'function') {
+    const railHead = rail.querySelector<HTMLElement>(BOTS_RAIL_HEAD_SELECTOR)
+    if (railHead?.getAttribute(BOTS_DRAG_OWNED_ATTR) === 'true') {
+      railHead.removeAttribute('data-window-drag')
+      railHead.removeAttribute(BOTS_DRAG_OWNED_ATTR)
+    }
+  }
+  panel?.querySelector(`[${BOTS_WINDOW_DRAG_STRIP_ATTR}]`)?.remove()
 }
 
 /**
@@ -717,6 +779,7 @@ export function installBotsPanelCalibrationBridge(
     if (mountedNav) {
       restoreCollapsibleBotsNavLayout(mountedNav)
     }
+    restoreBotsPanelWindowDrag(mountedPanel, mountedRail)
     if (reactRoot) {
       try {
         reactRoot.unmount()
@@ -750,8 +813,9 @@ export function installBotsPanelCalibrationBridge(
   ) => {
     const calBtn = tileButtons.get('calibration')
     if (mountedPanel === panel && calBtn?.isConnected && overlayDiv?.isConnected) {
-      // Keep native tile folding/order synced across React re-renders of `@kadaliao/dsh-bots`
+      // Keep native tile folding/order and window-drag regions synced across React re-renders of `@kadaliao/dsh-bots`
       updateMoreToggleUi()
+      applyBotsPanelWindowDrag(panel, rail)
       return
     }
     unmountFromPanel()
@@ -759,6 +823,7 @@ export function installBotsPanelCalibrationBridge(
     mountedRail = rail
     mountedNav = nav
     mountedContentPane = contentPane
+    applyBotsPanelWindowDrag(panel, rail)
 
     // 1. Inject 6 recruiting tiles (`校准台`, `知遇`, `猎聘`, `BOSS`, `智联`, `51job`) into the 2×4 grid
     for (const spec of SUITE_TILE_SPECS) {
