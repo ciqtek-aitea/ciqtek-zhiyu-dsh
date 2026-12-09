@@ -25,10 +25,10 @@ class FileApi extends BotsApi {
   Map<String, String> get headers => const {};
 
   @override
-  Future<Object?> get(String path) => throw UnimplementedError();
+  Future<Object?> get(String path, {Map<String, String> extraHeaders = const {}}) => throw UnimplementedError();
 
   @override
-  Future<Map<String, Object?>> post(String path, Map<String, Object?> body, {Duration? timeout}) => throw UnimplementedError();
+  Future<Map<String, Object?>> post(String path, Map<String, Object?> body, {Duration? timeout, Map<String, String> extraHeaders = const {}}) => throw UnimplementedError();
 
   @override
   Future<StreamedAnswer> open(String path, {Future<void>? abort, String accept = '*/*', Map<String, String> extra = const {}}) async {

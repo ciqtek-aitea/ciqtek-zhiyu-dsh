@@ -1,0 +1,1222 @@
+import 'json.dart';
+
+/// Supported recruiting platforms.
+const List<String> kRecruitingPlatforms = ['liepin', 'zhilian', 'boss', '51job'];
+
+/// Supported sourcing channels.
+const List<String> kSourcingChannels = ['recommend', 'search', 'im'];
+
+String platformDisplayLabel(String platform, {bool zh = true}) => switch (platform.toLowerCase()) {
+      'liepin' => zh ? '猎聘' : 'Liepin',
+      'zhilian' => zh ? '智联' : 'Zhilian',
+      'boss' => 'BOSS',
+      '51job' => '51job',
+      _ => platform.isEmpty ? (zh ? '未知渠道' : 'Unknown') : platform,
+    };
+
+String sourcingChannelLabel(String? channel, {bool zh = true}) => switch ((channel ?? '').toLowerCase()) {
+      'recommend' => zh ? '推荐池' : 'Recommend',
+      'search' => zh ? '搜索' : 'Search',
+      'im' => zh ? '主动沟通' : 'IM',
+      _ => '',
+    };
+
+String formatBytesLabel(int? bytes) {
+  if (bytes == null || bytes <= 0) return '';
+  if (bytes < 1024) return '$bytes B';
+  if (bytes < 1024 * 1024) return '${(bytes / 1024).toStringAsFixed(0)} KB';
+  return '${(bytes / (1024 * 1024)).toStringAsFixed(1)} MB';
+}
+
+/// Citation evidence item backing an AI screening claim.
+class CandidateEvidence {
+  const CandidateEvidence({required this.claim, required this.sourceQuote});
+
+  final String claim;
+  final String sourceQuote;
+
+  static CandidateEvidence? parse(Object? raw) {
+    final m = jMap(raw);
+    final claim = jStr(m['claim']).trim();
+    final quote = jStr(m['sourceQuote']).isNotEmpty ? jStr(m['sourceQuote']).trim() : jStr(m['quote']).trim();
+    if (claim.isEmpty && quote.isEmpty) return null;
+    return CandidateEvidence(claim: claim, sourceQuote: quote);
+  }
+}
+
+enum AttachmentDisplayKind { pdf, image, word, none }
+
+/// Verified original attachment metadata for Strategy 2 compliance.
+class CandidateAttachmentInfo {
+  const CandidateAttachmentInfo({
+    this.kind = 'none',
+    this.verified = false,
+    this.filename,
+    this.mimeType,
+    this.sizeBytes,
+    this.sizeLabel,
+    this.sha256,
+    this.reason,
+  });
+
+  final String kind;
+  final bool verified;
+  final String? filename;
+  final String? mimeType;
+  final int? sizeBytes;
+  final String? sizeLabel;
+  final String? sha256;
+  final String? reason;
+
+  bool get hasVerifiedOriginal => verified && kind != 'none' && (sha256 ?? '').isNotEmpty;
+
+  AttachmentDisplayKind get displayKind {
+    if (!verified || kind == 'none') return AttachmentDisplayKind.none;
+    final mime = (mimeType ?? '').toLowerCase();
+    final name = (filename ?? '').toLowerCase();
+    if (mime == 'application/pdf' || name.endsWith('.pdf')) return AttachmentDisplayKind.pdf;
+    if (mime.startsWith('image/') ||
+        name.endsWith('.png') ||
+        name.endsWith('.jpg') ||
+        name.endsWith('.jpeg') ||
+        name.endsWith('.webp')) {
+      return AttachmentDisplayKind.image;
+    }
+    if (mime.contains('word') ||
+        mime.contains('officedocument') ||
+        name.endsWith('.doc') ||
+        name.endsWith('.docx')) {
+      return AttachmentDisplayKind.word;
+    }
+    // Default verified original attachment to PDF when mime/filename is ambiguous.
+    return AttachmentDisplayKind.pdf;
+  }
+
+  String get formattedSize {
+    if ((sizeLabel ?? '').isNotEmpty) return sizeLabel!;
+    return formatBytesLabel(sizeBytes);
+  }
+
+  String get shortSha {
+    final s = sha256 ?? '';
+    if (s.length <= 8) return s;
+    return s.substring(0, 8);
+  }
+
+  static CandidateAttachmentInfo parse(Object? raw) {
+    final m = jMap(raw);
+    if (m.isEmpty) return const CandidateAttachmentInfo();
+    final rawSize = m['sizeBytes'];
+    final sizeBytes = rawSize is num && rawSize.isFinite ? rawSize.toInt() : null;
+    final filename = jStr(m['filename']).trim();
+    final mimeType = jStr(m['mimeType']).trim();
+    final sha = jStr(m['sha256']).trim();
+    final sizeLabel = jStr(m['sizeLabel']).trim();
+    final reason = jStr(m['reason']).trim();
+    final kind = jStr(m['kind']).trim();
+    return CandidateAttachmentInfo(
+      kind: kind.isEmpty ? (jTrue(m['verified']) ? 'original_attachment' : 'none') : kind,
+      verified: jTrue(m['verified']),
+      filename: filename.isEmpty ? null : filename,
+      mimeType: mimeType.isEmpty ? null : mimeType,
+      sizeBytes: sizeBytes,
+      sizeLabel: sizeLabel.isEmpty ? null : sizeLabel,
+      sha256: sha.isEmpty ? null : sha,
+      reason: reason.isEmpty ? null : reason,
+    );
+  }
+}
+
+/// Strategy 2 push transaction state (`not_pushed` | `pushing` | `succeeded` | `unknown` | `failed`).
+class CandidatePushStateInfo {
+  const CandidatePushStateInfo({
+    this.status = 'not_pushed',
+    this.requestId,
+    this.batchId,
+    this.reconciledAt,
+    this.lastError,
+  });
+
+  final String status;
+  final String? requestId;
+  final String? batchId;
+  final String? reconciledAt;
+  final String? lastError;
+
+  bool get isSucceeded => status == 'succeeded';
+  bool get isUnknownLocked => status == 'unknown';
+  bool get isPushing => status == 'pushing';
+
+  CandidatePushStateInfo copyWith({
+    String? status,
+    String? requestId,
+    String? batchId,
+    String? reconciledAt,
+    String? lastError,
+  }) =>
+      CandidatePushStateInfo(
+        status: status ?? this.status,
+        requestId: requestId ?? this.requestId,
+        batchId: batchId ?? this.batchId,
+        reconciledAt: reconciledAt ?? this.reconciledAt,
+        lastError: lastError ?? this.lastError,
+      );
+
+  static CandidatePushStateInfo parse(Object? raw) {
+    final m = jMap(raw);
+    if (m.isEmpty) return const CandidatePushStateInfo();
+    final status = jStr(m['status']).trim();
+    final requestId = jStr(m['requestId']).trim();
+    final batchId = jStr(m['batchId']).trim();
+    final reconciledAt = jStr(m['reconciledAt']).trim();
+    final lastError = jStr(m['lastError']).trim();
+    return CandidatePushStateInfo(
+      status: status.isEmpty ? 'not_pushed' : status,
+      requestId: requestId.isEmpty ? null : requestId,
+      batchId: batchId.isEmpty ? null : batchId,
+      reconciledAt: reconciledAt.isEmpty ? null : reconciledAt,
+      lastError: lastError.isEmpty ? null : lastError,
+    );
+  }
+}
+
+/// Candidate summary card shown in calibration batch lists.
+class RecruitingCandidateCard {
+  const RecruitingCandidateCard({
+    required this.uid,
+    required this.name,
+    required this.platform,
+    this.jobKey,
+    this.jobTitle,
+    this.roundId,
+    this.batchId,
+    this.batchNumber,
+    this.sourcingChannel,
+    this.decision,
+    this.aiDecision,
+    this.score,
+    this.summary = '',
+    this.evidence = const [],
+    this.gaps = const [],
+    this.draftReason = '',
+    this.humanVerdict = 'unreviewed',
+    this.calibrationNote = '',
+    this.attachment = const CandidateAttachmentInfo(),
+    this.pushState = const CandidatePushStateInfo(),
+    this.currentTitle,
+    this.company,
+    this.salary,
+    this.experienceYears,
+    this.education,
+    this.city,
+    this.hasArchivedOriginalResume = false,
+    this.capturedAt,
+    this.sourceEvidence,
+  });
+
+  final String uid;
+  final String name;
+  final String platform;
+  final String? jobKey;
+  final String? jobTitle;
+  final String? roundId;
+  final String? batchId;
+  final int? batchNumber;
+  final String? sourcingChannel;
+
+  /// `recommend` | `review` | `reject` | null (unrated).
+  final String? decision;
+  final String? aiDecision;
+
+  /// Null when candidate has not been scored yet (never render a fake 0 score).
+  final int? score;
+  final String summary;
+  final List<CandidateEvidence> evidence;
+  final List<String> gaps;
+  final String draftReason;
+
+  /// `unreviewed` | `aligned` | `false_positive` | `false_negative`.
+  final String humanVerdict;
+  final String calibrationNote;
+  final CandidateAttachmentInfo attachment;
+  final CandidatePushStateInfo pushState;
+  final String? currentTitle;
+  final String? company;
+  final String? salary;
+  final String? experienceYears;
+  final String? education;
+  final String? city;
+  final bool hasArchivedOriginalResume;
+  final String? capturedAt;
+  final String? sourceEvidence;
+
+  String get effectiveAiDecision => (aiDecision ?? decision ?? '').trim();
+  bool get isAiRejected => effectiveAiDecision == 'reject';
+  bool get isUnreviewed => humanVerdict == 'unreviewed' || humanVerdict.isEmpty;
+  bool get isAligned => humanVerdict == 'aligned';
+  bool get isRejectedByHuman => humanVerdict == 'false_positive';
+  bool get isRescued => humanVerdict == 'false_negative';
+
+  /// Whether Strategy 2 allows initiating push to Zhiyu.
+  bool get canPushToZhiyu =>
+      attachment.hasVerifiedOriginal &&
+      !pushState.isSucceeded &&
+      !pushState.isPushing &&
+      !pushState.isUnknownLocked;
+
+  RecruitingCandidateCard copyWith({
+    String? decision,
+    String? aiDecision,
+    int? score,
+    String? humanVerdict,
+    String? calibrationNote,
+    CandidatePushStateInfo? pushState,
+    CandidateAttachmentInfo? attachment,
+    String? roundId,
+  }) =>
+      RecruitingCandidateCard(
+        uid: uid,
+        name: name,
+        platform: platform,
+        jobKey: jobKey,
+        jobTitle: jobTitle,
+        roundId: roundId ?? this.roundId,
+        batchId: batchId,
+        batchNumber: batchNumber,
+        sourcingChannel: sourcingChannel,
+        decision: decision ?? this.decision,
+        aiDecision: aiDecision ?? this.aiDecision,
+        score: score ?? this.score,
+        summary: summary,
+        evidence: evidence,
+        gaps: gaps,
+        draftReason: draftReason,
+        humanVerdict: humanVerdict ?? this.humanVerdict,
+        calibrationNote: calibrationNote ?? this.calibrationNote,
+        attachment: attachment ?? this.attachment,
+        pushState: pushState ?? this.pushState,
+        currentTitle: currentTitle,
+        company: company,
+        salary: salary,
+        experienceYears: experienceYears,
+        education: education,
+        city: city,
+        hasArchivedOriginalResume: hasArchivedOriginalResume,
+        capturedAt: capturedAt,
+        sourceEvidence: sourceEvidence,
+      );
+
+  static RecruitingCandidateCard? parse(Object? raw, {String? fallbackPlatform, String? fallbackBatchId, int? fallbackBatchNumber, String? fallbackJobTitle, String? fallbackRoundId}) {
+    final m = jMap(raw);
+    final uid = jStr(m['uid']).trim();
+    if (uid.isEmpty) return null;
+    final name = jStr(m['name']).trim();
+    final platform = jStr(m['platform']).trim().isNotEmpty ? jStr(m['platform']).trim() : (fallbackPlatform ?? 'liepin');
+    final decisionRaw = jStr(m['decision']).isNotEmpty ? jStr(m['decision']) : jStr(m['latestDecision']);
+    final aiDecisionRaw = jStr(m['aiDecision']).isNotEmpty ? jStr(m['aiDecision']) : jStr(m['latestAiDecision']);
+    final rawScore = m['score'] ?? m['latestScore'];
+    final evalCount = m['evaluationCount'] is num ? (m['evaluationCount'] as num).toInt() : null;
+    int? score;
+    if (rawScore is num && rawScore.isFinite) {
+      final s = rawScore.round();
+      // Do not treat 0 as a real score when candidate is unrated (no decision & no evaluations).
+      if (s > 0 || decisionRaw.isNotEmpty || (evalCount != null && evalCount > 0)) {
+        score = s;
+      }
+    }
+    final verdictRaw = jStr(m['humanVerdict']).isNotEmpty
+        ? jStr(m['humanVerdict'])
+        : jStr(m['latestHumanVerdict']);
+    final noteRaw = jStr(m['calibrationNote']).isNotEmpty
+        ? jStr(m['calibrationNote'])
+        : jStr(m['latestCalibrationNote']);
+    final hasExplicitRoundKey = m.containsKey('roundId') || m.containsKey('latestRoundId');
+    final roundRaw = jStr(m['roundId']).isNotEmpty ? jStr(m['roundId']) : jStr(m['latestRoundId']);
+    final resolvedRoundId = roundRaw.isNotEmpty ? roundRaw : (hasExplicitRoundKey ? null : fallbackRoundId);
+    final jobRaw = jStr(m['jobTitle']).isNotEmpty ? jStr(m['jobTitle']) : jStr(m['latestJobTitle']);
+    final srcRaw = jStr(m['sourcingChannel']).trim();
+    final summaryRaw = jStr(m['summary']).isNotEmpty ? jStr(m['summary']) : jStr(m['latestSummary']);
+    final draftRaw = jStr(m['draftReason']).isNotEmpty ? jStr(m['draftReason']) : jStr(m['latestDraftReason']);
+
+    // Attachment may be nested object or flattened fields on TalentPoolIndexEntry.
+    CandidateAttachmentInfo att;
+    if (m['attachment'] is Map) {
+      att = CandidateAttachmentInfo.parse(m['attachment']);
+    } else if (jTrue(m['attachmentVerified'])) {
+      att = CandidateAttachmentInfo(
+        kind: 'original_attachment',
+        verified: true,
+        filename: jStr(m['attachmentFilename']).isEmpty ? null : jStr(m['attachmentFilename']),
+        sha256: jStr(m['attachmentSha256']).isEmpty ? null : jStr(m['attachmentSha256']),
+        sizeBytes: m['attachmentSizeBytes'] is num ? (m['attachmentSizeBytes'] as num).toInt() : null,
+        reason: jStr(m['attachmentReason']).isEmpty ? null : jStr(m['attachmentReason']),
+      );
+    } else {
+      att = const CandidateAttachmentInfo();
+    }
+
+    CandidatePushStateInfo pushState;
+    if (m['pushState'] is Map) {
+      pushState = CandidatePushStateInfo.parse(m['pushState']);
+    } else if (m['latestPushState'] is Map) {
+      pushState = CandidatePushStateInfo.parse(m['latestPushState']);
+    } else if (jStr(m['latestPushStatus']).isNotEmpty) {
+      pushState = CandidatePushStateInfo(status: jStr(m['latestPushStatus']));
+    } else {
+      pushState = const CandidatePushStateInfo();
+    }
+
+    String? optStr(String key) {
+      final v = jStr(m[key]).trim();
+      return v.isEmpty ? null : v;
+    }
+
+    return RecruitingCandidateCard(
+      uid: uid,
+      name: name.isEmpty ? uid : name,
+      platform: platform,
+      jobKey: optStr('jobKey') ?? optStr('latestJobKey'),
+      jobTitle: jobRaw.isNotEmpty ? jobRaw : fallbackJobTitle,
+      roundId: resolvedRoundId,
+      batchId: optStr('batchId') ?? fallbackBatchId,
+      batchNumber: m['batchNumber'] is num ? (m['batchNumber'] as num).toInt() : fallbackBatchNumber,
+      sourcingChannel: srcRaw.isEmpty ? null : srcRaw,
+      decision: decisionRaw.isEmpty ? null : decisionRaw,
+      aiDecision: aiDecisionRaw.isEmpty ? null : aiDecisionRaw,
+      score: score,
+      summary: summaryRaw,
+      evidence: [
+        for (final e in jList(m['evidence'] ?? m['latestEvidence'])) ?CandidateEvidence.parse(e),
+      ],
+      gaps: jStrings(m['gaps'] ?? m['latestGaps']),
+      draftReason: draftRaw,
+      humanVerdict: verdictRaw.isEmpty ? 'unreviewed' : verdictRaw,
+      calibrationNote: noteRaw,
+      attachment: att,
+      pushState: pushState,
+      currentTitle: optStr('currentTitle'),
+      company: optStr('company'),
+      salary: optStr('salary'),
+      experienceYears: optStr('experienceYears'),
+      education: optStr('education'),
+      city: optStr('city'),
+      hasArchivedOriginalResume: jTrue(m['hasArchivedOriginalResume']) || jTrue(m['hasOriginalResume']),
+      capturedAt: optStr('capturedAt') ?? optStr('updatedAt'),
+      sourceEvidence: optStr('sourceEvidence'),
+    );
+  }
+}
+
+/// Capture batch grouping candidates in reverse chronological order.
+class RecruitingBatch {
+  const RecruitingBatch({
+    required this.batchId,
+    required this.batchNumber,
+    required this.platform,
+    this.jobTitle,
+    this.roundId,
+    this.source = 'ai_turn',
+    this.createdAt = '',
+    this.updatedAt = '',
+    this.candidateCount = 0,
+    this.isLatest = false,
+    this.status = 'completed',
+    this.activityStage,
+    this.activityLabel,
+    this.candidates = const [],
+  });
+
+  final String batchId;
+  final int batchNumber;
+  final String platform;
+  final String? jobTitle;
+  final String? roundId;
+  final String source;
+  final String createdAt;
+  final String updatedAt;
+  final int candidateCount;
+  final bool isLatest;
+  final String status;
+  final String? activityStage;
+  final String? activityLabel;
+  final List<RecruitingCandidateCard> candidates;
+
+  RecruitingBatch copyWith({List<RecruitingCandidateCard>? candidates}) => RecruitingBatch(
+        batchId: batchId,
+        batchNumber: batchNumber,
+        platform: platform,
+        jobTitle: jobTitle,
+        roundId: roundId,
+        source: source,
+        createdAt: createdAt,
+        updatedAt: updatedAt,
+        candidateCount: candidates?.length ?? candidateCount,
+        isLatest: isLatest,
+        status: status,
+        activityStage: activityStage,
+        activityLabel: activityLabel,
+        candidates: candidates ?? this.candidates,
+      );
+
+  static RecruitingBatch? parse(Object? raw) {
+    final m = jMap(raw);
+    final batchId = jStr(m['batchId']).trim();
+    if (batchId.isEmpty) return null;
+    final platform = jStr(m['platform']).trim().isEmpty ? 'liepin' : jStr(m['platform']).trim();
+    final batchNum = jInt(m['batchNumber']);
+    final jobTitle = jStr(m['jobTitle']).trim();
+    final roundId = jStr(m['roundId']).trim();
+    final candidates = <RecruitingCandidateCard>[
+      for (final c in jList(m['candidates']))
+        ?RecruitingCandidateCard.parse(
+          c,
+          fallbackPlatform: platform,
+          fallbackBatchId: batchId,
+          fallbackBatchNumber: batchNum,
+          fallbackJobTitle: jobTitle.isEmpty ? null : jobTitle,
+          fallbackRoundId: roundId.isEmpty ? null : roundId,
+        ),
+    ];
+    return RecruitingBatch(
+      batchId: batchId,
+      batchNumber: batchNum,
+      platform: platform,
+      jobTitle: jobTitle.isEmpty ? null : jobTitle,
+      roundId: roundId.isEmpty ? null : roundId,
+      source: jStr(m['source']).isEmpty ? 'ai_turn' : jStr(m['source']),
+      createdAt: jStr(m['createdAt']),
+      updatedAt: jStr(m['updatedAt']),
+      candidateCount: m['candidateCount'] is num ? (m['candidateCount'] as num).toInt() : candidates.length,
+      isLatest: jTrue(m['isLatest']),
+      status: jStr(m['status']).isEmpty ? 'completed' : jStr(m['status']),
+      activityStage: jStr(m['activityStage']).isEmpty ? null : jStr(m['activityStage']),
+      activityLabel: jStr(m['activityLabel']).isEmpty ? null : jStr(m['activityLabel']),
+      candidates: candidates,
+    );
+  }
+}
+
+/// Top-level response of `GET /__dsh_bots/recruiting/batches`.
+class RecruitingBatchesResponse {
+  const RecruitingBatchesResponse({
+    required this.batches,
+    this.totalUniqueCandidates = 0,
+    this.totalBatchEntries = 0,
+    this.unreviewedCount = 0,
+    this.jobs = const [],
+  });
+
+  final List<RecruitingBatch> batches;
+  final int totalUniqueCandidates;
+  final int totalBatchEntries;
+  final int unreviewedCount;
+  final List<String> jobs;
+
+  RecruitingBatchesResponse copyWith({
+    List<RecruitingBatch>? batches,
+    int? unreviewedCount,
+    List<String>? jobs,
+  }) =>
+      RecruitingBatchesResponse(
+        batches: batches ?? this.batches,
+        totalUniqueCandidates: totalUniqueCandidates,
+        totalBatchEntries: totalBatchEntries,
+        unreviewedCount: unreviewedCount ?? this.unreviewedCount,
+        jobs: jobs ?? this.jobs,
+      );
+
+  static RecruitingBatchesResponse parse(Object? raw) {
+    final top = jMap(raw);
+    final data = top['data'] is Map ? jMap(top['data']) : top;
+    final batches = <RecruitingBatch>[
+      for (final b in jList(data['batches'])) ?RecruitingBatch.parse(b),
+    ];
+    final seenUids = <String>{};
+    var computedUnreviewed = 0;
+    final derivedJobs = <String>{};
+    for (final b in batches) {
+      if ((b.jobTitle ?? '').isNotEmpty) derivedJobs.add(b.jobTitle!);
+      for (final c in b.candidates) {
+        if ((c.jobTitle ?? '').isNotEmpty) derivedJobs.add(c.jobTitle!);
+        if (seenUids.add(c.uid) && c.isUnreviewed) {
+          computedUnreviewed++;
+        }
+      }
+    }
+    final rawJobs = jStrings(data['jobs']).where((j) => j.trim().isNotEmpty).toList();
+    final jobs = rawJobs.isNotEmpty ? rawJobs : (derivedJobs.toList()..sort());
+    final unreviewed = data['unreviewedCount'] is num ? (data['unreviewedCount'] as num).toInt() : computedUnreviewed;
+    return RecruitingBatchesResponse(
+      batches: batches,
+      totalUniqueCandidates: data['totalUniqueCandidates'] is num ? (data['totalUniqueCandidates'] as num).toInt() : seenUids.length,
+      totalBatchEntries: data['totalBatchEntries'] is num ? (data['totalBatchEntries'] as num).toInt() : batches.fold(0, (s, b) => s + b.candidates.length),
+      unreviewedCount: unreviewed,
+      jobs: jobs,
+    );
+  }
+}
+
+// =============================================================================
+// Full Structured Online Resume (ArchivedOriginalResume) & Candidate Detail
+// =============================================================================
+
+class OriginalResumeBaseInfo {
+  const OriginalResumeBaseInfo({
+    this.name,
+    this.sex,
+    this.age,
+    this.city,
+    this.company,
+    this.title,
+    this.industry,
+    this.salary,
+    this.workYears,
+    this.workStatus,
+    this.refreshDate,
+  });
+
+  final String? name;
+  final String? sex;
+  final String? age;
+  final String? city;
+  final String? company;
+  final String? title;
+  final String? industry;
+  final String? salary;
+  final String? workYears;
+  final String? workStatus;
+  final String? refreshDate;
+
+  static OriginalResumeBaseInfo parse(Object? raw) {
+    final m = jMap(raw);
+    String? s(String k) {
+      final v = m[k];
+      if (v == null) return null;
+      final str = '$v'.trim();
+      return str.isEmpty ? null : str;
+    }
+
+    return OriginalResumeBaseInfo(
+      name: s('name'),
+      sex: s('sex'),
+      age: s('age'),
+      city: s('city'),
+      company: s('company'),
+      title: s('title'),
+      industry: s('industry'),
+      salary: s('salary'),
+      workYears: s('workYears'),
+      workStatus: s('workStatus'),
+      refreshDate: s('refreshDate'),
+    );
+  }
+}
+
+class OriginalResumeJobWant {
+  const OriginalResumeJobWant({
+    this.titles = const [],
+    this.industries = const [],
+    this.cities = const [],
+    this.salary,
+    this.labels = const [],
+  });
+
+  final List<String> titles;
+  final List<String> industries;
+  final List<String> cities;
+  final String? salary;
+  final List<String> labels;
+
+  String get formattedLine {
+    final parts = <String>[
+      if (titles.isNotEmpty) titles.join(' / '),
+      if (cities.isNotEmpty) cities.join('、'),
+      if ((salary ?? '').isNotEmpty) salary!,
+      if (industries.isNotEmpty) industries.join(' / '),
+    ];
+    return parts.join(' · ');
+  }
+
+  static OriginalResumeJobWant parse(Object? raw) {
+    final m = jMap(raw);
+    final salary = jStr(m['salary']).trim();
+    return OriginalResumeJobWant(
+      titles: jStrings(m['titles']),
+      industries: jStrings(m['industries']),
+      cities: jStrings(m['cities']),
+      salary: salary.isEmpty ? null : salary,
+      labels: jStrings(m['labels']),
+    );
+  }
+}
+
+class OriginalResumeEduItem {
+  const OriginalResumeEduItem({
+    required this.school,
+    this.major,
+    this.degree,
+    this.period,
+    this.duration,
+    this.tags = const [],
+    this.tips,
+    this.isFullTime,
+  });
+
+  final String school;
+  final String? major;
+  final String? degree;
+  final String? period;
+  final String? duration;
+  final List<String> tags;
+  final String? tips;
+  final bool? isFullTime;
+
+  static OriginalResumeEduItem? parse(Object? raw) {
+    final m = jMap(raw);
+    final school = jStr(m['school']).trim();
+    if (school.isEmpty) return null;
+    String? s(String k) {
+      final v = jStr(m[k]).trim();
+      return v.isEmpty ? null : v;
+    }
+
+    return OriginalResumeEduItem(
+      school: school,
+      major: s('major'),
+      degree: s('degree'),
+      period: s('period'),
+      duration: s('duration'),
+      tags: jStrings(m['tags']),
+      tips: s('tips'),
+      isFullTime: m['isFullTime'] is bool ? m['isFullTime'] as bool : null,
+    );
+  }
+}
+
+class OriginalResumeWorkItem {
+  const OriginalResumeWorkItem({
+    required this.company,
+    this.title,
+    this.period,
+    this.duration,
+    this.industry,
+    this.companyScale,
+    this.companyKind,
+    this.workType,
+    this.subordinate,
+    this.duty = '',
+    this.tips,
+  });
+
+  final String company;
+  final String? title;
+  final String? period;
+  final String? duration;
+  final String? industry;
+  final String? companyScale;
+  final String? companyKind;
+  final String? workType;
+  final String? subordinate;
+  final String duty;
+  final String? tips;
+
+  static OriginalResumeWorkItem? parse(Object? raw) {
+    final m = jMap(raw);
+    final company = jStr(m['company']).trim();
+    final duty = jStr(m['duty']).trim();
+    if (company.isEmpty && duty.isEmpty) return null;
+    String? s(String k) {
+      final v = jStr(m[k]).trim();
+      return v.isEmpty ? null : v;
+    }
+
+    return OriginalResumeWorkItem(
+      company: company.isEmpty ? (s('title') ?? '工作经历') : company,
+      title: s('title'),
+      period: s('period'),
+      duration: s('duration'),
+      industry: s('industry'),
+      companyScale: s('companyScale'),
+      companyKind: s('companyKind'),
+      workType: s('workType'),
+      subordinate: s('subordinate'),
+      duty: duty,
+      tips: s('tips'),
+    );
+  }
+}
+
+class OriginalResumeProjectItem {
+  const OriginalResumeProjectItem({
+    required this.name,
+    this.role,
+    this.company,
+    this.period,
+    this.duration,
+    this.descr = '',
+    this.duty,
+    this.achievement,
+    this.tips,
+  });
+
+  final String name;
+  final String? role;
+  final String? company;
+  final String? period;
+  final String? duration;
+  final String descr;
+  final String? duty;
+  final String? achievement;
+  final String? tips;
+
+  static OriginalResumeProjectItem? parse(Object? raw) {
+    final m = jMap(raw);
+    final name = jStr(m['name']).trim();
+    final descr = jStr(m['descr']).trim();
+    if (name.isEmpty && descr.isEmpty) return null;
+    String? s(String k) {
+      final v = jStr(m[k]).trim();
+      return v.isEmpty ? null : v;
+    }
+
+    return OriginalResumeProjectItem(
+      name: name.isEmpty ? '项目经历' : name,
+      role: s('role'),
+      company: s('company'),
+      period: s('period'),
+      duration: s('duration'),
+      descr: descr,
+      duty: s('duty'),
+      achievement: s('achievement'),
+      tips: s('tips'),
+    );
+  }
+}
+
+class OriginalResumeStructured {
+  const OriginalResumeStructured({
+    this.baseInfo = const OriginalResumeBaseInfo(),
+    this.jobWants = const [],
+    this.eduExperiences = const [],
+    this.workExperiences = const [],
+    this.projectExperiences = const [],
+    this.languages = const [],
+    this.tags = const [],
+    this.selfDescr,
+    this.additionalInfo,
+    this.credentialNames = const [],
+    this.researchExperiences = const [],
+    this.paperAchievements = const [],
+    this.brights = const [],
+    this.risks = const [],
+    this.intentionSummary,
+  });
+
+  final OriginalResumeBaseInfo baseInfo;
+  final List<OriginalResumeJobWant> jobWants;
+  final List<OriginalResumeEduItem> eduExperiences;
+  final List<OriginalResumeWorkItem> workExperiences;
+  final List<OriginalResumeProjectItem> projectExperiences;
+  final List<String> languages;
+  final List<String> tags;
+  final String? selfDescr;
+  final String? additionalInfo;
+  final List<String> credentialNames;
+  final List<String> researchExperiences;
+  final List<String> paperAchievements;
+  final List<String> brights;
+  final List<String> risks;
+  final String? intentionSummary;
+
+  bool get hasStructuredSections =>
+      eduExperiences.isNotEmpty ||
+      workExperiences.isNotEmpty ||
+      projectExperiences.isNotEmpty ||
+      jobWants.isNotEmpty ||
+      tags.isNotEmpty ||
+      (selfDescr ?? '').isNotEmpty;
+
+  static OriginalResumeStructured parse(Object? raw) {
+    final m = jMap(raw);
+    if (m.isEmpty) return const OriginalResumeStructured();
+    String? s(String k) {
+      final v = jStr(m[k]).trim();
+      return v.isEmpty ? null : v;
+    }
+
+    return OriginalResumeStructured(
+      baseInfo: OriginalResumeBaseInfo.parse(m['baseInfo']),
+      jobWants: [for (final x in jList(m['jobWants'])) OriginalResumeJobWant.parse(x)],
+      eduExperiences: [
+        for (final x in jList(m['eduExperiences'])) ?OriginalResumeEduItem.parse(x),
+      ],
+      workExperiences: [
+        for (final x in jList(m['workExperiences'])) ?OriginalResumeWorkItem.parse(x),
+      ],
+      projectExperiences: [
+        for (final x in jList(m['projectExperiences'])) ?OriginalResumeProjectItem.parse(x),
+      ],
+      languages: jStrings(m['languages']),
+      tags: jStrings(m['tags']),
+      selfDescr: s('selfDescr'),
+      additionalInfo: s('additionalInfo'),
+      credentialNames: jStrings(m['credentialNames']),
+      researchExperiences: jStrings(m['researchExperiences']),
+      paperAchievements: jStrings(m['paperAchievements']),
+      brights: jStrings(m['brights']),
+      risks: jStrings(m['risks']),
+      intentionSummary: s('intentionSummary'),
+    );
+  }
+}
+
+class OriginalResumeSection {
+  const OriginalResumeSection({required this.id, required this.title, required this.text});
+
+  final String id;
+  final String title;
+  final String text;
+
+  static OriginalResumeSection? parse(Object? raw) {
+    final m = jMap(raw);
+    final title = jStr(m['title']).trim();
+    final text = jStr(m['text']).trim();
+    if (title.isEmpty && text.isEmpty) return null;
+    return OriginalResumeSection(id: jStr(m['id']), title: title, text: text);
+  }
+}
+
+class ArchivedOriginalResume {
+  const ArchivedOriginalResume({
+    required this.uid,
+    required this.platform,
+    this.archivedAt = '',
+    this.source = '',
+    this.charCount = 0,
+    this.fullText = '',
+    this.sections = const [],
+    this.structured = const OriginalResumeStructured(),
+  });
+
+  final String uid;
+  final String platform;
+  final String archivedAt;
+  final String source;
+  final int charCount;
+  final String fullText;
+  final List<OriginalResumeSection> sections;
+  final OriginalResumeStructured structured;
+
+  static ArchivedOriginalResume? parse(Object? raw) {
+    final m = jMap(raw);
+    if (m.isEmpty) return null;
+    final uid = jStr(m['uid']).trim();
+    final fullText = jStr(m['fullText']).trim();
+    final structured = OriginalResumeStructured.parse(m['structured']);
+    final sections = [
+      for (final x in jList(m['sections'])) ?OriginalResumeSection.parse(x),
+    ];
+    if (uid.isEmpty && fullText.isEmpty && !structured.hasStructuredSections && sections.isEmpty) {
+      return null;
+    }
+    return ArchivedOriginalResume(
+      uid: uid,
+      platform: jStr(m['platform']),
+      archivedAt: jStr(m['archivedAt']),
+      source: jStr(m['source']),
+      charCount: jInt(m['charCount']) > 0 ? jInt(m['charCount']) : fullText.length,
+      fullText: fullText,
+      sections: sections,
+      structured: structured,
+    );
+  }
+}
+
+class CandidateEvaluationRecord {
+  const CandidateEvaluationRecord({
+    required this.roundId,
+    required this.platform,
+    this.jobTitle = '',
+    this.decision = '',
+    this.aiDecision,
+    this.score,
+    this.summary = '',
+    this.evidence = const [],
+    this.gaps = const [],
+    this.draftReason = '',
+    this.humanVerdict,
+    this.calibrationNote,
+    this.evaluatedAt = '',
+  });
+
+  final String roundId;
+  final String platform;
+  final String jobTitle;
+  final String decision;
+  final String? aiDecision;
+  final int? score;
+  final String summary;
+  final List<CandidateEvidence> evidence;
+  final List<String> gaps;
+  final String draftReason;
+  final String? humanVerdict;
+  final String? calibrationNote;
+  final String evaluatedAt;
+
+  static CandidateEvaluationRecord? parse(Object? raw) {
+    final m = jMap(raw);
+    if (m.isEmpty) return null;
+    final rawScore = m['score'];
+    return CandidateEvaluationRecord(
+      roundId: jStr(m['roundId']),
+      platform: jStr(m['platform']),
+      jobTitle: jStr(m['jobTitle']),
+      decision: jStr(m['decision']),
+      aiDecision: jStr(m['aiDecision']).isEmpty ? null : jStr(m['aiDecision']),
+      score: rawScore is num && rawScore.isFinite ? rawScore.round() : null,
+      summary: jStr(m['summary']),
+      evidence: [
+        for (final e in jList(m['evidence'])) ?CandidateEvidence.parse(e),
+      ],
+      gaps: jStrings(m['gaps']),
+      draftReason: jStr(m['draftReason']),
+      humanVerdict: jStr(m['humanVerdict']).isEmpty ? null : jStr(m['humanVerdict']),
+      calibrationNote: jStr(m['calibrationNote']).isEmpty ? null : jStr(m['calibrationNote']),
+      evaluatedAt: jStr(m['evaluatedAt']),
+    );
+  }
+}
+
+/// Complete candidate detail returned by `GET /__dsh_bots/recruiting/talent-pool/:uid`.
+class RecruitingCandidateDetail {
+  const RecruitingCandidateDetail({
+    required this.candidate,
+    this.originalResume,
+    this.evaluations = const [],
+    this.rawResumeText = '',
+  });
+
+  final RecruitingCandidateCard candidate;
+  final ArchivedOriginalResume? originalResume;
+  final List<CandidateEvaluationRecord> evaluations;
+  final String rawResumeText;
+
+  RecruitingCandidateDetail copyWith({
+    RecruitingCandidateCard? candidate,
+  }) =>
+      RecruitingCandidateDetail(
+        candidate: candidate ?? this.candidate,
+        originalResume: originalResume,
+        evaluations: evaluations,
+        rawResumeText: rawResumeText,
+      );
+
+  static RecruitingCandidateDetail? parse(Object? raw, {RecruitingCandidateCard? fallback}) {
+    final top = jMap(raw);
+    final data = top['data'] is Map ? jMap(top['data']) : top;
+    final profileMap = data['profile'] is Map ? jMap(data['profile']) : data;
+    final evaluations = [
+      for (final e in jList(profileMap['evaluations'])) ?CandidateEvaluationRecord.parse(e),
+    ];
+    final latestEval = evaluations.isNotEmpty ? evaluations.first : null;
+
+    // Merge latest evaluation evidence/gaps into profile map if absent on top level.
+    final mergedProfile = <String, Object?>{
+      ...profileMap,
+      if (profileMap['evidence'] == null && latestEval != null)
+        'evidence': [
+          for (final ev in latestEval.evidence) {'claim': ev.claim, 'sourceQuote': ev.sourceQuote},
+        ],
+      if (profileMap['gaps'] == null && latestEval != null) 'gaps': latestEval.gaps,
+      if (jStr(profileMap['latestSummary']).isEmpty && jStr(profileMap['summary']).isEmpty && latestEval != null)
+        'summary': latestEval.summary,
+    };
+
+    final parsedCard = RecruitingCandidateCard.parse(
+          mergedProfile,
+          fallbackPlatform: fallback?.platform,
+          fallbackBatchId: fallback?.batchId,
+          fallbackBatchNumber: fallback?.batchNumber,
+          fallbackJobTitle: fallback?.jobTitle,
+          fallbackRoundId: fallback?.roundId,
+        ) ??
+        fallback;
+    if (parsedCard == null) return null;
+
+    final orig = ArchivedOriginalResume.parse(data['originalResume']);
+    final rawText = jStr(data['rawResumeText']).isNotEmpty
+        ? jStr(data['rawResumeText'])
+        : (orig?.fullText ?? '');
+
+    return RecruitingCandidateDetail(
+      candidate: parsedCard,
+      originalResume: orig,
+      evaluations: evaluations,
+      rawResumeText: rawText,
+    );
+  }
+}
+
+// =============================================================================
+// Calibration & Push to Zhiyu DTOs
+// =============================================================================
+
+class CalibrationUpdateRequest {
+  const CalibrationUpdateRequest({
+    required this.humanVerdict,
+    this.calibrationNote = '',
+    this.decision,
+    this.aiDecision,
+    this.platform,
+    this.batchId,
+  });
+
+  /// `aligned` | `false_positive` | `false_negative` | `unreviewed`.
+  final String humanVerdict;
+  final String calibrationNote;
+  final String? decision;
+  final String? aiDecision;
+  final String? platform;
+  final String? batchId;
+
+  Map<String, Object?> toJson() => {
+        'humanVerdict': humanVerdict,
+        'calibrationNote': calibrationNote,
+        if (decision != null && decision!.isNotEmpty) 'decision': decision,
+        if (aiDecision != null && aiDecision!.isNotEmpty) 'aiDecision': aiDecision,
+        if (platform != null && platform!.isNotEmpty) 'platform': platform,
+        if (batchId != null && batchId!.isNotEmpty) 'batchId': batchId,
+      };
+}
+
+class CalibrationUpdateResult {
+  const CalibrationUpdateResult({
+    required this.ok,
+    required this.humanVerdict,
+    required this.calibrationNote,
+    this.decision,
+  });
+
+  final bool ok;
+  final String humanVerdict;
+  final String calibrationNote;
+  final String? decision;
+}
+
+class ZhiyuReviewer {
+  const ZhiyuReviewer({
+    required this.userId,
+    required this.name,
+    this.department = '',
+    this.title = '',
+    this.employeeNo = '',
+    this.status = 'active',
+  });
+
+  final String userId;
+  final String name;
+  final String department;
+  final String title;
+  final String employeeNo;
+  final String status;
+
+  static ZhiyuReviewer? parse(Object? raw) {
+    final m = jMap(raw);
+    final userId = jStr(m['userId']).isNotEmpty ? jStr(m['userId']).trim() : jStr(m['id']).trim();
+    final name = jStr(m['name']).trim();
+    if (userId.isEmpty || name.isEmpty) return null;
+    return ZhiyuReviewer(
+      userId: userId,
+      name: name,
+      department: jStr(m['department']).isNotEmpty ? jStr(m['department']) : jStr(m['dept']),
+      title: jStr(m['title']),
+      employeeNo: jStr(m['employeeNo']).isNotEmpty ? jStr(m['employeeNo']) : jStr(m['empNo']),
+      status: jStr(m['status']).isEmpty ? 'active' : jStr(m['status']),
+    );
+  }
+}
+
+class ZhiyuPushRequest {
+  const ZhiyuPushRequest({
+    required this.roundId,
+    required this.platform,
+    required this.candidateUids,
+    required this.reviewerIds,
+    required this.confirmedByUser,
+    required this.requestId,
+    this.title,
+    this.jobTitle,
+    this.reportMarkdown,
+    this.account,
+  });
+
+  final String roundId;
+  final String platform;
+  final List<String> candidateUids;
+  final List<String> reviewerIds;
+  final bool confirmedByUser;
+  final String requestId;
+  final String? title;
+  final String? jobTitle;
+  final String? reportMarkdown;
+  final String? account;
+
+  Map<String, Object?> toJson() => {
+        'roundId': roundId,
+        'platform': platform,
+        'candidateUids': candidateUids,
+        'reviewerIds': reviewerIds,
+        'confirmedByUser': confirmedByUser,
+        'requestId': requestId,
+        if (title != null && title!.trim().isNotEmpty) 'title': title!.trim(),
+        if (jobTitle != null && jobTitle!.trim().isNotEmpty) 'jobTitle': jobTitle!.trim(),
+        if (reportMarkdown != null && reportMarkdown!.trim().isNotEmpty) 'reportMarkdown': reportMarkdown!.trim(),
+        if (account != null && account!.trim().isNotEmpty) 'account': account!.trim(),
+      };
+}
+
+class ZhiyuPushResult {
+  const ZhiyuPushResult({
+    required this.status,
+    required this.requestId,
+    this.batchId,
+    this.title,
+    this.locked = false,
+    this.exitCode,
+    this.message = '',
+  });
+
+  final String status;
+  final String requestId;
+  final String? batchId;
+  final String? title;
+  final bool locked;
+  final int? exitCode;
+  final String message;
+
+  bool get isSucceeded => status == 'succeeded' && (batchId ?? '').isNotEmpty;
+  bool get isUnknownLocked => status == 'unknown' || exitCode == 4 || locked;
+
+  static ZhiyuPushResult parse(Object? raw, {required String fallbackRequestId}) {
+    final top = jMap(raw);
+    final data = top['data'] is Map ? jMap(top['data']) : top;
+    final tx = data['transaction'] is Map ? jMap(data['transaction']) : data;
+    final batchId = jStr(data['batchId']).isNotEmpty ? jStr(data['batchId']) : jStr(tx['batchId']);
+    final reqId = jStr(data['requestId']).isNotEmpty
+        ? jStr(data['requestId'])
+        : (jStr(tx['requestId']).isNotEmpty ? jStr(tx['requestId']) : fallbackRequestId);
+    final status = jStr(data['status']).isNotEmpty
+        ? jStr(data['status'])
+        : (jStr(tx['status']).isNotEmpty ? jStr(tx['status']) : (batchId.isNotEmpty ? 'succeeded' : 'unknown'));
+    final exitRaw = data['exitCode'] ?? tx['exitCode'];
+    return ZhiyuPushResult(
+      status: status,
+      requestId: reqId,
+      batchId: batchId.isEmpty ? null : batchId,
+      title: jStr(tx['title']).isEmpty ? null : jStr(tx['title']),
+      locked: jTrue(data['locked']) || jTrue(tx['locked']) || status == 'unknown',
+      exitCode: exitRaw is num ? exitRaw.toInt() : null,
+      message: jStr(data['message']).isNotEmpty ? jStr(data['message']) : jStr(tx['lastError']),
+    );
+  }
+}

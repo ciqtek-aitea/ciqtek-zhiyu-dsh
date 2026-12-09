@@ -19,6 +19,7 @@
 		78A318202AECB46A00862997 /* FlutterGeneratedPluginSwiftPackage in Frameworks */ = {isa = PBXBuildFile; productRef = 78A3181F2AECB46A00862997 /* FlutterGeneratedPluginSwiftPackage */; };
 		813CDFCC27D553285CC185D3 /* NotificationService.appex in Embed Foundation Extensions */ = {isa = PBXBuildFile; fileRef = 3DC27320DC605533308F7A22 /* NotificationService.appex */; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
 		8C616F9E8A18C788F4495153 /* PushPlugin.swift in Sources */ = {isa = PBXBuildFile; fileRef = FADA7EB190D26FACD03D9A5B /* PushPlugin.swift */; };
+		A1B2C3D4E5F60718293A4B5C /* PdfRendererPlugin.swift in Sources */ = {isa = PBXBuildFile; fileRef = B2C3D4E5F60718293A4B5C6D /* PdfRendererPlugin.swift */; };
 		97C146FC1CF9000F007C117D /* Main.storyboard in Resources */ = {isa = PBXBuildFile; fileRef = 97C146FA1CF9000F007C117D /* Main.storyboard */; };
 		97C146FE1CF9000F007C117D /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = 97C146FD1CF9000F007C117D /* Assets.xcassets */; };
 		97C147011CF9000F007C117D /* LaunchScreen.storyboard in Resources */ = {isa = PBXBuildFile; fileRef = 97C146FF1CF9000F007C117D /* LaunchScreen.storyboard */; };
@@ -96,6 +97,7 @@
 		F27BA0CB401245EC4F5E3F65 /* zh-Hans */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = text.plist.strings; name = "zh-Hans"; path = "zh-Hans.lproj/Localizable.strings"; sourceTree = "<group>"; };
 		F3FC3AB23E856301F2542AD5 /* NotificationService.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = NotificationService.swift; sourceTree = "<group>"; };
 		FADA7EB190D26FACD03D9A5B /* PushPlugin.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = PushPlugin.swift; sourceTree = "<group>"; };
+		B2C3D4E5F60718293A4B5C6D /* PdfRendererPlugin.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = PdfRendererPlugin.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -193,6 +195,7 @@
 				7884E8672EC3CC0400C636F2 /* SceneDelegate.swift */,
 				74858FAD1ED2DC5600515810 /* Runner-Bridging-Header.h */,
 				FADA7EB190D26FACD03D9A5B /* PushPlugin.swift */,
+				B2C3D4E5F60718293A4B5C6D /* PdfRendererPlugin.swift */,
 				92DFEE17408FBB61523FBAAD /* Runner.entitlements */,
 				8351E4AA9C89FD3CC050C871 /* Localizable.strings */,
 			);
@@ -402,6 +405,7 @@
 				1498D2341E8E89220040F4C2 /* GeneratedPluginRegistrant.m in Sources */,
 				7884E8682EC3CC0700C636F2 /* SceneDelegate.swift in Sources */,
 				8C616F9E8A18C788F4495153 /* PushPlugin.swift in Sources */,
+				A1B2C3D4E5F60718293A4B5C /* PdfRendererPlugin.swift in Sources */,
 				52C328444DBEB88142EA1CEB /* WebPush.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;

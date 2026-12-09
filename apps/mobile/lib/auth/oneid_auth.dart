@@ -4,11 +4,26 @@ import 'dart:convert';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:http/http.dart' as http;
 import 'package:url_launcher/url_launcher.dart';
+import 'package:webview_flutter/webview_flutter.dart';
 
 import '../core/json.dart';
+import '../core/resume_cache_manager.dart';
 import '../core/stores.dart';
 import '../state/providers.dart';
 import 'auth_link_channel.dart';
+
+/// Optional hook invoked on local/global OneID sign-out to clear embedded WebView cookies & storage.
+typedef ZhiyuSessionCleaner = Future<void> Function();
+
+final zhiyuSessionCleanerProvider = Provider<ZhiyuSessionCleaner>(
+  (ref) => () async {
+    try {
+      await WebViewCookieManager().clearCookies();
+    } catch (_) {
+      // Platform WebView plugin may not be initialized in unit tests.
+    }
+  },
+);
 
 /// Gateway base URL for CIQTEK OneID mobile login gate, injected at build time via:
 /// `--dart-define=AUTH_BASE_URL=https://your-gateway.example.com/dshbots-gw`.
@@ -647,8 +662,79 @@ class OneIdAuthNotifier extends Notifier<OneIdAuthState> {
     }
   }
 
+  /// Reads the current gateway OneID access token (empty/null when disabled or signed out).
+  Future<String?> readAccessToken() async {
+    if (state.status != OneIdAuthStatus.authenticated) return null;
+    final token = (await _secrets.read(accessTokenKey) ?? '').trim();
+    return token.isEmpty ? null : token;
+  }
+
+  /// Attempts a single refresh-token exchange when a protected API returns `401 ONEID_SESSION_REQUIRED`.
+  /// Returns `true` if a fresh session was obtained; otherwise clears OneID secrets & caches and returns `false`.
+  Future<bool> refreshIfNeeded() async {
+    final api = _api;
+    if (api == null || !ref.mounted) return false;
+    final refreshToken = (await _secrets.read(refreshTokenKey) ?? '').trim();
+    if (refreshToken.isEmpty) {
+      await handleSessionRevoked();
+      return false;
+    }
+    try {
+      final refreshed = await api.refresh(refreshToken);
+      if (!ref.mounted) return false;
+      if (refreshed.ok &&
+          refreshed.accessToken != null &&
+          refreshed.refreshToken != null &&
+          refreshed.user != null) {
+        await _saveSession(
+          accessToken: refreshed.accessToken!,
+          refreshToken: refreshed.refreshToken!,
+          user: refreshed.user!,
+        );
+        state = state.copyWith(
+          status: OneIdAuthStatus.authenticated,
+          user: refreshed.user,
+          message: '',
+          busy: false,
+        );
+        return true;
+      }
+      final disabled = refreshed.statusCode == 403 && refreshed.reason == 'user_disabled';
+      await handleSessionRevoked(
+        message: disabled ? _humanReason('user_disabled') : _humanReason('oneid_session_expired'),
+        asError: disabled,
+      );
+      return false;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  /// Immediately clears OneID secrets, wipes sandbox resume cache & WebView session, and closes the login gate.
+  Future<void> handleSessionRevoked({String message = '', bool asError = false}) async {
+    await _clearOneIdSecrets();
+    await _purgeSensitiveCaches();
+    _pending = null;
+    if (!ref.mounted) return;
+    if (state.status == OneIdAuthStatus.disabled) return;
+    state = OneIdAuthState(
+      status: asError ? OneIdAuthStatus.error : OneIdAuthStatus.unauthenticated,
+      message: message,
+      silentAttempted: true,
+    );
+  }
+
+  Future<void> _purgeSensitiveCaches() async {
+    try {
+      await ref.read(resumeCacheManagerProvider).purgeAll();
+    } catch (_) {}
+    try {
+      await ref.read(zhiyuSessionCleanerProvider)();
+    } catch (_) {}
+  }
+
   /// Signs out locally (`global: false`) or globally (`global: true`).
-  /// Strictly preserves paired computers and host device tokens.
+  /// Strictly preserves paired computers and host device tokens, while wiping resume cache & Zhiyu WebView cookies.
   Future<void> logout({required bool global}) async {
     final api = _api;
     if (api == null || !ref.mounted) return;
@@ -662,11 +748,13 @@ class OneIdAuthNotifier extends Notifier<OneIdAuthState> {
     }
     await _clearOneIdSecrets();
     _pending = null;
-    if (!ref.mounted) return;
-    state = const OneIdAuthState(
-      status: OneIdAuthStatus.unauthenticated,
-      silentAttempted: true,
-    );
+    if (ref.mounted) {
+      state = const OneIdAuthState(
+        status: OneIdAuthStatus.unauthenticated,
+        silentAttempted: true,
+      );
+    }
+    await _purgeSensitiveCaches();
   }
 }
 

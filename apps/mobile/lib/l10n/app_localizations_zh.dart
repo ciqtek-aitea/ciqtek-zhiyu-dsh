@@ -3418,4 +3418,506 @@ class AppLocalizationsZh extends AppLocalizations {
 
   @override
   String get pushUseFeishu => '接到飞书';
+
+  @override
+  String get tabCalibration => '校准台';
+
+  @override
+  String get segmentZhiyu => '知遇';
+
+  @override
+  String get zhiyuDirect247 => '24×7 直连';
+
+  @override
+  String get zhiyuNavBack => '返回上一页';
+
+  @override
+  String get zhiyuNavReload => '刷新知遇工作台';
+
+  @override
+  String get zhiyuNavHome => '回到知遇首页';
+
+  @override
+  String zhiyuDeepLinkBanner(String batchId) {
+    return '已直达新推送批次 #$batchId';
+  }
+
+  @override
+  String get zhiyuDesktopOfflineNotice => '当前电脑离线，知遇移动工作台仍 24×7 正常直连可用。';
+
+  @override
+  String zhiyuBlockedExternal(String host) {
+    return '安全拦截：已阻止非授权外链导航（$host）';
+  }
+
+  @override
+  String get zhiyuNotConfiguredTitle => '尚未配置「知遇」工作台地址';
+
+  @override
+  String get zhiyuNotConfiguredBody =>
+      '当前开源构建未注入 ZHIYU_WEB_URL 或 AUTH_BASE_URL。请通过 --dart-define 注入知遇移动工作台地址后重新构建。';
+
+  @override
+  String get zhiyuLoadFailedTitle => '无法加载知遇工作台';
+
+  @override
+  String get recruitingSearchHint => '搜姓名、公司、摘要…';
+
+  @override
+  String get recruitingAllJobs => '全部岗位';
+
+  @override
+  String get recruitingFilterPending => '待校准';
+
+  @override
+  String get recruitingFilterOnlyOriginal => '仅看有原件';
+
+  @override
+  String get recruitingFilterAgreed => '已认同';
+
+  @override
+  String get recruitingFilterRejected => '不合适';
+
+  @override
+  String get recruitingResetFiltersShort => '重置';
+
+  @override
+  String get recruitingResetFilters => '重置筛选';
+
+  @override
+  String get recruitingRefreshBatches => '刷新批次';
+
+  @override
+  String get recruitingDirectBatchTag => '直录';
+
+  @override
+  String get recruitingDirectTag => '无轮次直录';
+
+  @override
+  String recruitingBatchCount(int count) {
+    return '$count 人';
+  }
+
+  @override
+  String get recruitingNoBasicSummary => '暂无基础摘要信息';
+
+  @override
+  String get recruitingAttPdf => 'PDF 原件';
+
+  @override
+  String get recruitingAttImage => '图片原件';
+
+  @override
+  String get recruitingAttWord => 'Word 原件';
+
+  @override
+  String get recruitingAttOnlineOnly => '仅在线简历';
+
+  @override
+  String get recruitingDecisionRecommend => '推荐';
+
+  @override
+  String get recruitingDecisionReview => '待定';
+
+  @override
+  String get recruitingDecisionReject => '淘汰';
+
+  @override
+  String get recruitingDecisionUnrated => '未评';
+
+  @override
+  String get recruitingBadgeUnknownLocked => '待核实·锁';
+
+  @override
+  String get recruitingBadgePushed => '已推知遇';
+
+  @override
+  String get recruitingBadgeAgreed => '✓ 认同AI';
+
+  @override
+  String get recruitingBadgeRejected => '✕ 不合适';
+
+  @override
+  String get recruitingBadgeRescued => '↺ 已捞回';
+
+  @override
+  String get recruitingBadgeUncalibrated => '未校准';
+
+  @override
+  String get recruitingRevokedTitle => '访问权限已失效（401 / 403）';
+
+  @override
+  String get recruitingRevokedBody =>
+      '当前手机配对令牌已被吊销或国仪 OneID 会话已过期。为保障候选人简历隐私，已自动清空本机全部临时 PDF 缓存文件。';
+
+  @override
+  String get recruitingReauthOneId => '重新通过国仪 OneID 登录';
+
+  @override
+  String get recruitingRepairComputer => '前往重新配对电脑';
+
+  @override
+  String get recruitingGoZhiyuShort => '去「知遇」';
+
+  @override
+  String recruitingOfflineTitle(String name) {
+    return '当前电脑「$name」未在线';
+  }
+
+  @override
+  String get recruitingOfflineBody =>
+      '「校准台」实时读取您电脑本地未推知遇的简历与 PDF 原件（公网零落盘）。已推送至知遇的简历与面试官筛选进度不受电脑离线影响，可 24×7 随时查看。';
+
+  @override
+  String get recruitingOfflineGoZhiyuCta => '去「知遇」看已推简历（24×7 可用）';
+
+  @override
+  String get recruitingReconnect => '重新连接';
+
+  @override
+  String get recruitingSwitchComputer => '切换电脑';
+
+  @override
+  String get recruitingUpgradeTitle => '请升级电脑端知遇 DSH';
+
+  @override
+  String recruitingUpgradeBody(String name) {
+    return '当前电脑「$name」的知遇 DSH 版本暂不支持手机校准台子服务。升级桌面端后即可畅用手机看简历、审 PDF 原件与一键推知遇；原有「聊天 / 待处理 / 看板」与「知遇」段均不受影响。';
+  }
+
+  @override
+  String get recruitingUpgradeGoZhiyuCta => '先去「知遇」查看已推批次';
+
+  @override
+  String get recruitingEmptyFilterTitle => '暂无符合条件的候选人';
+
+  @override
+  String get recruitingEmptyFilterBody =>
+      '当前筛选条件下无匹配简历，可重置筛选条件或下拉刷新同步电脑端最新抓取批次。';
+
+  @override
+  String get recruitingEmptyBatchesTitle => '暂无待校准候选人';
+
+  @override
+  String get recruitingEmptyBatchesBody => '在电脑端或聊天里让招聘助手抓取简历后，批次会实时出现在这里。';
+
+  @override
+  String get detailPrevCandidate => '‹ 上一位';
+
+  @override
+  String get detailNextCandidate => '下一位 ›';
+
+  @override
+  String detailCalibrationNoteLabel(String note) {
+    return '校准备注：$note';
+  }
+
+  @override
+  String get detailNoOriginalCaption => '暂无本人附件原件（策略 2 门禁：需在电脑端下载核验原件后才可推知遇）';
+
+  @override
+  String get detailOriginalFileFallback => '本人简历原件';
+
+  @override
+  String get detailShaVerified => '✓ SHA-256 已核验';
+
+  @override
+  String get detailViewOriginalCta => '查看原件 ›';
+
+  @override
+  String get detailWordNoticeCta => '说明 ›';
+
+  @override
+  String get detailAiSectionTitle => 'AI 初筛结论与依据';
+
+  @override
+  String get detailCollapseEvidence => '收起 ▴';
+
+  @override
+  String detailExpandEvidence(int count) {
+    return '展开依据 ($count) ▾';
+  }
+
+  @override
+  String get detailNoAiSummary => '暂无 AI 初筛摘要。';
+
+  @override
+  String detailGapPrefix(String gap) {
+    return '⚠ 待核项：$gap';
+  }
+
+  @override
+  String get detailNotProvided => '未提供';
+
+  @override
+  String get resumeSectionBasic => '基本信息与求职意向';
+
+  @override
+  String get resumeStructuredBadge => '完整结构化在线简历';
+
+  @override
+  String get resumePlainTextBadge => '在线文本简历';
+
+  @override
+  String get resumeFieldProfile => '基础画像';
+
+  @override
+  String get resumeFieldCityStatus => '城市与状态';
+
+  @override
+  String get resumeFieldCompany => '现职单位';
+
+  @override
+  String get resumeFieldTitleSalary => '现职与薪资';
+
+  @override
+  String get resumeFieldJobWant => '求职意向：';
+
+  @override
+  String get resumeSectionEducation => '教育经历';
+
+  @override
+  String get resumeSectionWork => '工作经历';
+
+  @override
+  String get resumeFullTextHint => '全文不截断';
+
+  @override
+  String get resumeSectionProjects => '项目经历';
+
+  @override
+  String get resumeSectionSkillsSelf => '专业技能与自我评价';
+
+  @override
+  String get resumeSectionRawText => '在线简历正文';
+
+  @override
+  String get resumeNoOnlineContent => '暂无在线简历正文。';
+
+  @override
+  String get dockAgree => '✓ 认同';
+
+  @override
+  String get dockAgreeAi => '✓ 认同AI';
+
+  @override
+  String get dockReject => '✕ 不合适';
+
+  @override
+  String get dockRescue => '↺ 捞回';
+
+  @override
+  String get dockPushReady => '推知遇';
+
+  @override
+  String get dockPushLocked => '🔒 推知遇';
+
+  @override
+  String get dockPushOpenBatch => '知遇批次 ↗';
+
+  @override
+  String get dockPushUnknown => '⚠ 待核实';
+
+  @override
+  String get calDefaultAgreeNote => '已认同 AI 初筛结论';
+
+  @override
+  String get calDefaultAgreeRejectNote => '已认同 AI 淘汰判定';
+
+  @override
+  String get calDefaultRejectNote => '人工标记不合适';
+
+  @override
+  String get calDefaultRescueNote => '人工捞回待复核';
+
+  @override
+  String get calSyncedRoundToast => '已同步校准结论至电脑端评审轮次';
+
+  @override
+  String get calSyncedLedgerToast => '已同步校准结论至电脑端人才库账本';
+
+  @override
+  String get pushLockedNoOriginalToast => '策略 2 门禁：需先在电脑端下载核验本人附件原件才可推知遇';
+
+  @override
+  String get pushUnknownLockedToast => '推送结果未确认（退出码 4），已锁定防重发，请先在「知遇」核实是否已入库';
+
+  @override
+  String get viewerWatermarkDefaultUser => '内部查阅';
+
+  @override
+  String get viewerWordProtectLabel => 'Word 防外泄保护';
+
+  @override
+  String viewerPageIndicator(int current, int total) {
+    return '第 $current / $total 页';
+  }
+
+  @override
+  String get viewerCache304Badge => '304 秒开';
+
+  @override
+  String get viewerSecurityStrip => '沙盒内受控查阅 · 已隐藏系统分享与本地导出';
+
+  @override
+  String get viewerCacheTtlBadge => '退后台5分清缓存';
+
+  @override
+  String get viewerPrivacyCurtainText => '简历隐私保护中';
+
+  @override
+  String get viewerWordUnsupportedTitle => '移动端不支持直接渲染 Word 原件';
+
+  @override
+  String viewerWordUnsupportedBody(String filename, String size) {
+    return '文件：$filename（$size）\n为严守简历 PII 防外泄基线，App 禁止唤起第三方应用打开原件。请返回查看完整在线简历对照。';
+  }
+
+  @override
+  String get viewerBackToOnlineResume => '返回在线简历对照';
+
+  @override
+  String get viewerTooLargeTitle => '原件超出 30MB 安全上限';
+
+  @override
+  String get viewerDownloadFailed => '原件加载失败';
+
+  @override
+  String get viewerRetryDownload => '一键重试下载';
+
+  @override
+  String get viewerStreamingTitle => '正在流式获取加密原件…';
+
+  @override
+  String viewerStreamingProgress(String pct, String loaded) {
+    return '加密通道流式加载中 $pct · $loaded';
+  }
+
+  @override
+  String get viewerCancelDownload => '取消加载';
+
+  @override
+  String get viewerRenderFailed => '页面渲染失败';
+
+  @override
+  String reasonSheetTitleReject(String name) {
+    return '标记「$name」不合适';
+  }
+
+  @override
+  String reasonSheetTitleRescue(String name) {
+    return '捞回「$name」进入复核';
+  }
+
+  @override
+  String get reasonSheetSubRound => '校准理由将实时写回电脑端评审轮次，用于优化岗位画像';
+
+  @override
+  String get reasonSheetSubLedger => '无轮次直录候选人：理由将实时写回电脑端人才库账本';
+
+  @override
+  String get reasonQuickChipsLabel => '高频纠偏理由（可多选）';
+
+  @override
+  String get reasonRejectIndustry => '行业背景不符';
+
+  @override
+  String get reasonRejectExperience => '核心经验不足';
+
+  @override
+  String get reasonRejectEducation => '学历/院校不符';
+
+  @override
+  String get reasonRejectSalary => '期望薪资偏高';
+
+  @override
+  String get reasonRejectLocation => '工作地点不符';
+
+  @override
+  String get reasonRejectManagement => '缺精益/跨部门管理';
+
+  @override
+  String get reasonRescueTechMatch => '核心技术栈高度匹配';
+
+  @override
+  String get reasonRescueTransferable => '跨行业可迁移能力强';
+
+  @override
+  String get reasonRescueAiMisread => 'AI 误判学历/年限';
+
+  @override
+  String get reasonRescueStrongProjects => '项目含金量高值得面谈';
+
+  @override
+  String get reasonCustomLabel => '一句话自定义理由（选填）';
+
+  @override
+  String get reasonCustomPlaceholder => '例如：偏研发实施，缺少跨部门推动经历…';
+
+  @override
+  String get reasonSaveSyncBtn => '保存并同步至电脑端';
+
+  @override
+  String get reasonSubmitWithoutNoteBtn => '不填理由，直接提交';
+
+  @override
+  String get pushSheetTitle => '推送至知遇（人工确认）';
+
+  @override
+  String get pushSheetSubtitle => '策略 2 门禁：核验原件 + 真实 OneID 面试官 + 幂等防重';
+
+  @override
+  String get pushVerifiedOriginalBadge => '✓ 本人附件原件已核验';
+
+  @override
+  String get pushAuthRequiredTitle => '电脑端尚未完成知遇 OneID 授权（ZHIYU_AUTH_REQUIRED）';
+
+  @override
+  String get pushAuthRequiredBody =>
+      '无法检索知遇面试官或推送批次。请先在电脑端知遇 DSH 的「知遇」页完成授权，完成后点击下方重试。';
+
+  @override
+  String get pushRetryAuthCheck => '重新检查授权并拉取面试官';
+
+  @override
+  String get pushBatchTitleLabel => '知遇批次标题';
+
+  @override
+  String get pushReviewersLabel => '选择真实 OneID 面试官（含部门/工号区分同名）';
+
+  @override
+  String pushSelectedReviewersCount(int count) {
+    return '已选 $count 人';
+  }
+
+  @override
+  String get pushReviewerSearchHint => '按姓名 / 部门 / 工号检索…';
+
+  @override
+  String get pushNoReviewersMatched => '未找到匹配的 OneID 面试官';
+
+  @override
+  String get pushRecommendNoteLabel => '推荐理由预览';
+
+  @override
+  String get pushConfirmBtn => '确认推送至知遇';
+
+  @override
+  String get pushSuccessTitle => '已成功推送至知遇平台';
+
+  @override
+  String pushSuccessBody(String name) {
+    return '候选人「$name」的本人原件与推荐摘要已入库知遇，并通知所选 OneID 面试官。';
+  }
+
+  @override
+  String pushSuccessBatchLabel(String batchId) {
+    return '知遇批次号：#$batchId';
+  }
+
+  @override
+  String get pushOpenInZhiyuCta => '在「知遇」查看此批次 →';
+
+  @override
+  String get pushContinueCalibrationCta => '继续在「校准台」审阅';
 }

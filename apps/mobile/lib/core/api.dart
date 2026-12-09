@@ -46,11 +46,16 @@ abstract class BotsApi {
   Map<String, String> get headers;
 
   /// GET `/__dsh_bots/<path>` (query included), decoded JSON.
-  Future<Object?> get(String path);
+  Future<Object?> get(String path, {Map<String, String> extraHeaders = const {}});
 
   /// POST JSON to `/__dsh_bots/<path>`; the answer, `{ ok, … }` or `{ ok: false, reason }`. [timeout] for a large
   /// body (an image).
-  Future<Map<String, Object?>> post(String path, Map<String, Object?> body, {Duration? timeout});
+  Future<Map<String, Object?>> post(String path, Map<String, Object?> body, {Duration? timeout, Map<String, String> extraHeaders = const {}});
+
+  /// PATCH JSON to `/__dsh_bots/<path>`; the answer, `{ ok, … }` or `{ ok: false, reason }`.
+  Future<Map<String, Object?>> patch(String path, Map<String, Object?> body, {Duration? timeout, Map<String, String> extraHeaders = const {}}) {
+    throw const ApiException(ApiFailure.badResponse, 'PATCH not supported', 405);
+  }
 
   /// GET `/__dsh_bots/<path>` as it comes (an event stream, a file): its status and headers once they arrive, then the
   /// body. Completing [abort] ends it; [extra] are headers of its own (`if-none-match`). 401 and 403 throw as [get]
@@ -98,8 +103,8 @@ class HttpBotsApi extends BotsApi {
   }
 
   @override
-  Future<Object?> get(String path) async {
-    Future<http.Response> once() => _client.get(_url(path), headers: {...headers, 'accept': 'application/json'});
+  Future<Object?> get(String path, {Map<String, String> extraHeaders = const {}}) async {
+    Future<http.Response> once() => _client.get(_url(path), headers: {...extraHeaders, ...headers, 'accept': 'application/json'});
     try {
       return await _send(once);
     } on ApiException catch (e) {
@@ -111,17 +116,51 @@ class HttpBotsApi extends BotsApi {
   }
 
   @override
-  Future<Map<String, Object?>> post(String path, Map<String, Object?> body, {Duration? timeout}) async {
+  Future<Map<String, Object?>> post(String path, Map<String, Object?> body, {Duration? timeout, Map<String, String> extraHeaders = const {}}) async {
     final answer = await _send(
       () => _client.post(
         _url(path),
-        headers: {...headers, 'accept': 'application/json', 'content-type': 'application/json'},
+        headers: {...extraHeaders, ...headers, 'accept': 'application/json', 'content-type': 'application/json'},
         body: jsonEncode(body),
       ),
       timeout: timeout,
     );
     if (answer is Map) return answer.cast<String, Object?>();
     throw const ApiException(ApiFailure.badResponse, 'not an object');
+  }
+
+  @override
+  Future<Map<String, Object?>> patch(String path, Map<String, Object?> body, {Duration? timeout, Map<String, String> extraHeaders = const {}}) async {
+    final answer = await _send(
+      () => _client.patch(
+        _url(path),
+        headers: {...extraHeaders, ...headers, 'accept': 'application/json', 'content-type': 'application/json'},
+        body: jsonEncode(body),
+      ),
+      timeout: timeout,
+    );
+    if (answer is Map) return answer.cast<String, Object?>();
+    throw const ApiException(ApiFailure.badResponse, 'not an object');
+  }
+
+  static String _extractErrorCode(List<int> bytes) {
+    if (bytes.isEmpty) return '';
+    try {
+      final decoded = jsonDecode(utf8.decode(bytes, allowMalformed: true));
+      if (decoded is Map) {
+        final direct = decoded['code'];
+        if (direct is String && direct.isNotEmpty) return direct;
+        final err = decoded['error'];
+        if (err is Map && err['code'] is String && (err['code'] as String).isNotEmpty) {
+          return err['code'] as String;
+        }
+        final reason = decoded['reason'];
+        if (reason is String && reason.isNotEmpty) return reason;
+      }
+    } catch (_) {
+      // Non-JSON error body.
+    }
+    return '';
   }
 
   @override
@@ -140,8 +179,15 @@ class HttpBotsApi extends BotsApi {
       throw ApiException(ApiFailure.unreachable, e.message);
     }
     if (res.statusCode == 401 || res.statusCode == 403) {
-      unawaited(res.stream.drain<void>().then((_) {}, onError: (Object _) {}));
-      throw ApiException(res.statusCode == 401 ? ApiFailure.unauthorized : ApiFailure.forbidden);
+      final chunks = <int>[];
+      try {
+        await for (final c in res.stream.timeout(const Duration(seconds: 3))) {
+          chunks.addAll(c);
+          if (chunks.length >= 4096) break;
+        }
+      } catch (_) {}
+      final code = _extractErrorCode(chunks);
+      throw ApiException(res.statusCode == 401 ? ApiFailure.unauthorized : ApiFailure.forbidden, code, res.statusCode);
     }
     return StreamedAnswer(status: res.statusCode, headers: res.headers, body: res.stream);
   }
@@ -159,8 +205,8 @@ class HttpBotsApi extends BotsApi {
     } on HttpException catch (e) {
       throw ApiException(ApiFailure.unreachable, e.message);
     }
-    if (res.statusCode == 401) throw const ApiException(ApiFailure.unauthorized);
-    if (res.statusCode == 403) throw const ApiException(ApiFailure.forbidden);
+    if (res.statusCode == 401) throw ApiException(ApiFailure.unauthorized, _extractErrorCode(res.bodyBytes), 401);
+    if (res.statusCode == 403) throw ApiException(ApiFailure.forbidden, _extractErrorCode(res.bodyBytes), 403);
     Object? json;
     try {
       json = jsonDecode(utf8.decode(res.bodyBytes));

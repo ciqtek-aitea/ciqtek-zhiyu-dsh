@@ -30,6 +30,7 @@ class MainActivity : FlutterActivity() {
     private var authLinkChannel: MethodChannel? = null
     private var launchAuthLink: String? = null
     private var dartListensAuthLink = false
+    private var pdfRendererPlugin: PdfRendererPlugin? = null
 
     @Suppress("UNCHECKED_CAST", "DEPRECATION")
     private fun routeOf(intent: Intent?): Map<String, String>? = intent?.getSerializableExtra(ROUTE_EXTRA) as? HashMap<String, String>
@@ -106,6 +107,14 @@ class MainActivity : FlutterActivity() {
             }
         }
         PushService.ensureChannels(this)
+        pdfRendererPlugin?.dispose()
+        pdfRendererPlugin = PdfRendererPlugin(flutterEngine.dartExecutor.binaryMessenger)
+    }
+
+    override fun onDestroy() {
+        pdfRendererPlugin?.dispose()
+        pdfRendererPlugin = null
+        super.onDestroy()
     }
 
     /** `granted`, `denied`, or `default` (Android 13+ and not asked yet). */
