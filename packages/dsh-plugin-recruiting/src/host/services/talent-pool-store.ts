@@ -1997,7 +1997,8 @@ export class TalentPoolStore {
     }
 
     const encodeUsercId = asNonEmptyString(resumeDetailVo?.encodeUsercId)
-    const candidateId = asNonEmptyString(innerData.candidateId)
+    const candidateId =
+      asNonEmptyString(innerData.candidateId) ?? genericExtracted?.uidHint ?? null
     const resumeId =
       asNonEmptyString(innerData.resumeId) ??
       asNonEmptyString(resumeDetailVo?.resId) ??

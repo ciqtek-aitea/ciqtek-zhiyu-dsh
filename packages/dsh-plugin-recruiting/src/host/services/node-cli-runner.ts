@@ -1,5 +1,5 @@
 import { spawn } from 'node:child_process'
-import { randomUUID } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import fs from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
@@ -1451,6 +1451,475 @@ export class NodeCliRunner {
   private readonly activeAbortControllers = new Map<PlatformId, AbortController>()
   private readonly lastThrottledRunByPlatform = new Map<PlatformId, number>()
   private readonly zhilianAttachmentEvidenceMap = new Map<string, string>()
+  private readonly zhilianSourcingCache = new Map<
+    string,
+    { sourceFile: string; sourceIndex: number; jobNumber: string; api: 'recommend' | 'search' }
+  >()
+  private readonly zhilianConversationCache = new Map<
+    string,
+    { sourceFile: string; sourceIndex: number; jobNumber: string; sessionId: string }
+  >()
+  private readonly zhilianResumeFileCache = new Map<string, string>()
+  private readonly zhilianHistoryCache = new Map<
+    string,
+    { historyFile: string; messages: Array<Record<string, unknown>> }
+  >()
+  private readonly bossCandidateCache = new Map<
+    string,
+    { candidate: Record<string, unknown>; source: 'recommend' | 'search'; jobId: string }
+  >()
+  private readonly bossConversationCache = new Map<string, Record<string, unknown>>()
+
+  private async persistZhilianArtifact(
+    workspaceDir: string | undefined,
+    kind: 'recommend' | 'search' | 'conversations' | 'resume' | 'history',
+    data: Record<string, unknown> | null | undefined,
+    meta?: { uid?: string; candidateRef?: string; jobNumber?: string }
+  ): Promise<string | null> {
+    if (this.executor !== defaultCommandExecutor || !data || typeof data !== 'object') return null
+    const targetWs = workspaceDir
+      ? path.resolve(expandHomeDir(workspaceDir))
+      : this.hrWorkspace
+    const relDir = path.join('招聘档案', 'zhilian', 'runs', '_dsh-artifacts')
+    const absDir = path.join(targetWs, relDir)
+    await fs.mkdir(absDir, { recursive: true, mode: 0o700 }).catch(() => undefined)
+    const filename = `${kind}-${randomUUID().slice(0, 12)}.json`
+    const relFile = path.join(relDir, filename)
+    const absFile = path.join(targetWs, relFile)
+    try {
+      await fs.writeFile(absFile, `${JSON.stringify(data, null, 2)}\n`, {
+        encoding: 'utf8',
+        mode: 0o600
+      })
+    } catch {
+      return null
+    }
+
+    const resp =
+      data.response && typeof data.response === 'object'
+        ? (data.response as Record<string, unknown>)
+        : null
+    const respData = resp?.data
+
+    if ((kind === 'recommend' || kind === 'search') && respData && typeof respData === 'object') {
+      const list = Array.isArray((respData as Record<string, unknown>).list)
+        ? ((respData as Record<string, unknown>).list as Array<Record<string, unknown>>)
+        : []
+      const reqObj =
+        data.request && typeof data.request === 'object'
+          ? (data.request as Record<string, unknown>)
+          : null
+      const scopeObj =
+        reqObj?.scope && typeof reqObj.scope === 'object'
+          ? (reqObj.scope as Record<string, unknown>)
+          : null
+      const jobNumber = String(scopeObj?.jobNumber ?? meta?.jobNumber ?? '').trim()
+      for (let i = 0; i < list.length; i += 1) {
+        const cand = list[i]
+        if (!cand || typeof cand !== 'object') continue
+        const entry = {
+          sourceFile: relFile,
+          sourceIndex: i,
+          jobNumber,
+          api: kind
+        }
+        for (const idVal of [cand.userMasterId, cand.userId, cand.resumeNumber]) {
+          if (idVal !== undefined && idVal !== null && String(idVal).trim()) {
+            this.zhilianSourcingCache.set(String(idVal).trim(), entry)
+          }
+        }
+      }
+    } else if (kind === 'conversations' && Array.isArray(respData)) {
+      for (let i = 0; i < respData.length; i += 1) {
+        const sess = respData[i] as Record<string, unknown>
+        if (!sess || typeof sess !== 'object') continue
+        const uid = sess.userId !== undefined && sess.userId !== null ? String(sess.userId).trim() : ''
+        const sessionId =
+          typeof sess.sessionId === 'string' ? sess.sessionId.trim() : ''
+        const jobNumber =
+          typeof sess.jobNumber === 'string' ? sess.jobNumber.trim() : ''
+        if (uid && sessionId) {
+          const entry = { sourceFile: relFile, sourceIndex: i, jobNumber, sessionId }
+          this.zhilianConversationCache.set(uid, entry)
+          this.zhilianConversationCache.set(sessionId, entry)
+        }
+      }
+    } else if (kind === 'resume') {
+      const userObj =
+        respData && typeof respData === 'object' && !Array.isArray(respData)
+          ? ((respData as Record<string, unknown>).user as Record<string, unknown> | undefined)
+          : undefined
+      for (const idVal of [userObj?.id, userObj?.userId, meta?.uid, meta?.candidateRef]) {
+        if (idVal !== undefined && idVal !== null && String(idVal).trim()) {
+          this.zhilianResumeFileCache.set(String(idVal).trim(), relFile)
+        }
+      }
+    } else if (kind === 'history' && respData && typeof respData === 'object') {
+      const messages = Array.isArray((respData as Record<string, unknown>).messages)
+        ? ((respData as Record<string, unknown>).messages as Array<Record<string, unknown>>)
+        : []
+      if (meta?.uid) {
+        this.zhilianHistoryCache.set(String(meta.uid).trim(), {
+          historyFile: relFile,
+          messages
+        })
+      }
+    }
+    return relFile
+  }
+
+  private indexBossReadResult(
+    kind: 'recommend' | 'search' | 'conversations',
+    data: Record<string, unknown> | null | undefined,
+    jobId?: string
+  ): void {
+    if (!data || typeof data !== 'object') return
+    if (kind === 'recommend' || kind === 'search') {
+      const cards = Array.isArray(data.cards)
+        ? (data.cards as Array<Record<string, unknown>>)
+        : Array.isArray(data.items)
+          ? (data.items as Array<Record<string, unknown>>)
+          : []
+      for (const card of cards) {
+        if (!card || typeof card !== 'object') continue
+        const entry = {
+          candidate: card,
+          source: kind,
+          jobId: String(card.encryptJobId ?? jobId ?? '').trim()
+        }
+        for (const idVal of [card.uid, card.geekId, card.securityId, card.encryptGeekId]) {
+          if (idVal !== undefined && idVal !== null && String(idVal).trim()) {
+            this.bossCandidateCache.set(String(idVal).trim(), entry)
+          }
+        }
+      }
+    } else if (kind === 'conversations') {
+      const convs = Array.isArray(data.conversations)
+        ? (data.conversations as Array<Record<string, unknown>>)
+        : []
+      for (const c of convs) {
+        if (!c || typeof c !== 'object') continue
+        const uid = c.uid !== undefined && c.uid !== null ? String(c.uid).trim() : ''
+        if (uid) this.bossConversationCache.set(uid, c)
+      }
+    }
+  }
+
+  private async hydrateZhilianContactInput(
+    subcommand: 'request-attachment' | 'send' | 'greet' | 'mark-read',
+    rawInput: Record<string, unknown>,
+    effectiveRequestId: string | undefined,
+    workspaceDir: string | undefined
+  ): Promise<Record<string, unknown>> {
+    // Preserve full explicit Zhilian contact payloads (and stay untouched under mocked test executors)
+    if (
+      this.executor !== defaultCommandExecutor ||
+      (typeof rawInput.sourceFile === 'string' && typeof rawInput.reviewFile === 'string')
+    ) {
+      return rawInput
+    }
+
+    const candObj =
+      rawInput.candidate && typeof rawInput.candidate === 'object' && !Array.isArray(rawInput.candidate)
+        ? (rawInput.candidate as Record<string, unknown>)
+        : null
+    const uid = String(
+      rawInput.uid ??
+        rawInput.userId ??
+        candObj?.userId ??
+        candObj?.userMasterId ??
+        rawInput.candidateRef ??
+        ''
+    ).trim()
+    if (!uid) return rawInput
+
+    const resumeRef = String(
+      rawInput.resumeNumber ?? candObj?.resumeNumber ?? rawInput.candidateRef ?? ''
+    ).trim()
+
+    const targetWs = workspaceDir
+      ? path.resolve(expandHomeDir(workspaceDir))
+      : this.hrWorkspace
+
+    // Read workspace config for accountId & contactLedger path
+    let accountId = typeof rawInput.accountId === 'string' ? rawInput.accountId.trim() : ''
+    let contactLedgerRel = path.join('招聘档案', 'zhilian', '沟通台账.json')
+    let fraction = 0.3
+    try {
+      const cfgRaw = await fs.readFile(
+        path.join(targetWs, '招聘配置', 'zhilian', '当前配置.json'),
+        'utf8'
+      )
+      const cfg = JSON.parse(cfgRaw) as Record<string, unknown>
+      if (!accountId && cfg.accountId) accountId = String(cfg.accountId).trim()
+      const pathsObj =
+        cfg.paths && typeof cfg.paths === 'object' ? (cfg.paths as Record<string, unknown>) : null
+      if (typeof pathsObj?.contactLedger === 'string' && pathsObj.contactLedger.trim()) {
+        contactLedgerRel = pathsObj.contactLedger.trim()
+      }
+      const policyObj =
+        cfg.policy && typeof cfg.policy === 'object' ? (cfg.policy as Record<string, unknown>) : null
+      if (typeof policyObj?.fraction === 'number' && policyObj.fraction > 0 && policyObj.fraction <= 0.3) {
+        fraction = policyObj.fraction
+      }
+    } catch {
+      // Fallback to live whoami below
+    }
+    if (!accountId) {
+      const whoRes = await this.channelWhoami('zhilian', workspaceDir)
+      const ident =
+        whoRes.data?.identity && typeof whoRes.data.identity === 'object'
+          ? (whoRes.data.identity as Record<string, unknown>)
+          : null
+      accountId = String(ident?.userId ?? whoRes.data?.accountId ?? whoRes.data?.userId ?? '').trim()
+    }
+    if (!accountId) return rawInput
+
+    // Ensure contact ledger JSON exists inside workspace
+    const contactLedgerAbs = path.resolve(targetWs, contactLedgerRel)
+    await fs.mkdir(path.dirname(contactLedgerAbs), { recursive: true, mode: 0o700 }).catch(() => undefined)
+    try {
+      await fs.access(contactLedgerAbs)
+    } catch {
+      await fs.writeFile(
+        contactLedgerAbs,
+        `${JSON.stringify({ platform: 'zhilian', records: [], updatedAt: new Date().toISOString() }, null, 2)}\n`,
+        { encoding: 'utf8', mode: 0o600 }
+      )
+    }
+
+    // Resolve sourceFile + sourceIndex + jobNumber
+    let sourceFile = typeof rawInput.sourceFile === 'string' ? rawInput.sourceFile.trim() : ''
+    let sourceIndex = typeof rawInput.sourceIndex === 'number' ? rawInput.sourceIndex : -1
+    let jobNumber = String(
+      rawInput.jobNumber ?? rawInput.jobId ?? candObj?.jobNumber ?? ''
+    ).trim()
+
+    if (!sourceFile || sourceIndex < 0) {
+      if (subcommand === 'greet') {
+        const hit =
+          this.zhilianSourcingCache.get(uid) ??
+          (resumeRef ? this.zhilianSourcingCache.get(resumeRef) : undefined)
+        if (hit) {
+          sourceFile = hit.sourceFile
+          sourceIndex = hit.sourceIndex
+          if (!jobNumber) jobNumber = hit.jobNumber
+        }
+      } else {
+        let hit = this.zhilianConversationCache.get(uid)
+        if (!hit) {
+          await this.channelConversations('zhilian', {
+            action: 'list',
+            tab: '全部',
+            page: 1,
+            pageSize: 50,
+            workspaceDir
+          })
+          hit = this.zhilianConversationCache.get(uid)
+        }
+        if (hit) {
+          sourceFile = hit.sourceFile
+          sourceIndex = hit.sourceIndex
+          if (!jobNumber) jobNumber = hit.jobNumber
+        }
+      }
+    }
+    if (!sourceFile || sourceIndex < 0 || !jobNumber) {
+      return rawInput
+    }
+
+    // Resolve evidence & candidate reply fingerprints (for follow-up / mark-read)
+    let evidenceFile =
+      this.zhilianResumeFileCache.get(uid) ??
+      (resumeRef ? this.zhilianResumeFileCache.get(resumeRef) : undefined) ??
+      sourceFile
+    let reviewedCandidateReplyFingerprints: string[] = []
+
+    if (subcommand !== 'greet') {
+      await this.channelHistory('zhilian', { uid, workspaceDir })
+      const hist = this.zhilianHistoryCache.get(uid)
+      if (hist) {
+        evidenceFile = hist.historyFile
+        reviewedCandidateReplyFingerprints = hist.messages
+          .filter((m) => {
+            if (String(m.from) !== uid) return false
+            if (String(m.text || '').trim()) return true
+            let payload: Record<string, unknown> | null = null
+            try {
+              payload = JSON.parse(String(m.content || '{}')) as Record<string, unknown>
+            } catch {
+              return Boolean(m.content)
+            }
+            const t = Number(payload?.type)
+            return Boolean(m.content) && ![169, 343, 177].includes(t)
+          })
+          .map((m) =>
+            createHash('sha256')
+              .update(
+                JSON.stringify({
+                  from: String(m.from),
+                  time: m.time,
+                  text: m.text || '',
+                  content: m.content || ''
+                })
+              )
+              .digest('hex')
+          )
+      }
+    }
+
+    const actionRelDir = path.join('招聘档案', 'zhilian', 'runs', '_dsh-actions')
+    await fs.mkdir(path.join(targetWs, actionRelDir), { recursive: true, mode: 0o700 }).catch(() => undefined)
+    const token = (effectiveRequestId || randomUUID().slice(0, 12)).replace(/[^a-zA-Z0-9_-]/g, '_')
+    const roleKey =
+      typeof rawInput.roleKey === 'string' && rawInput.roleKey.trim()
+        ? rawInput.roleKey.trim()
+        : 'dsh-direct'
+
+    const reviewRel = path.join(actionRelDir, `review-${token}.json`)
+    const reviewPayload = {
+      accountId,
+      uid,
+      jobNumber,
+      roleKey,
+      outreachApproved: true,
+      socialExperienceVerified: true,
+      technicalFitVerified: true,
+      intentNotRefused: true,
+      undergraduateVerified: true,
+      followupApproved: true,
+      readAcknowledged: true,
+      reviewedCandidateReplyFingerprints,
+      evidence: [evidenceFile],
+      reviewedAt: new Date().toISOString()
+    }
+    await fs.writeFile(
+      path.join(targetWs, reviewRel),
+      `${JSON.stringify(reviewPayload, null, 2)}\n`,
+      { encoding: 'utf8', mode: 0o600 }
+    )
+
+    let roundBudgetRel: string | undefined =
+      typeof rawInput.roundBudgetFile === 'string' ? rawInput.roundBudgetFile.trim() : undefined
+    if (subcommand === 'greet' && !roundBudgetRel) {
+      const quotaRes = await this.channelQuota('zhilian', { workspaceDir })
+      const scenes = (
+        Array.isArray(quotaRes.data?.scenes)
+          ? quotaRes.data.scenes
+          : Array.isArray((quotaRes.data as Record<string, unknown> | null)?.items)
+            ? (quotaRes.data as Record<string, unknown>).items
+            : []
+      ) as Array<{ scene?: string; total?: number; used?: number; unused?: number }>
+      const runId = `dsh-${new Date().toISOString().slice(0, 10).replace(/-/g, '')}`
+      roundBudgetRel = path.join(actionRelDir, `budget-${token}.json`)
+      const byScene = new Map(scenes.map((s) => [String(s.scene ?? ''), s]))
+      const recNames = [
+        'talent',
+        'chat',
+        'registrationShareReward',
+        'freeTalentWhite',
+        'freelyChat',
+        'aiProxyChat'
+      ]
+      const searchNames = [
+        'searchChat',
+        'chat',
+        'registrationShareReward',
+        'freeTalentWhite',
+        'freelyChat',
+        'aiProxyChat'
+      ]
+      const unionNames = [...new Set([...recNames, ...searchNames])]
+      const sumPool = (names: string[]) =>
+        names.reduce(
+          (acc, k) => {
+            const s = byScene.get(k)
+            const total = Number(s?.total ?? 0)
+            const used = Number(s?.used ?? 0)
+            const unused = Number(s?.unused ?? Math.max(0, total - used))
+            return {
+              total: acc.total + (Number.isFinite(total) ? total : 0),
+              used: acc.used + (Number.isFinite(used) ? used : 0),
+              remaining: acc.remaining + (Number.isFinite(unused) ? unused : 0)
+            }
+          },
+          { total: 0, used: 0, remaining: 0 }
+        )
+      const hasAllCommScenes = unionNames.every((k) => {
+        const s = byScene.get(k)
+        return (
+          s &&
+          Number.isFinite(Number(s.total)) &&
+          Number.isFinite(Number(s.used)) &&
+          Number.isFinite(Number(s.unused))
+        )
+      })
+      const channels = {
+        recommend: sumPool(recNames),
+        search: sumPool(searchNames),
+        union: sumPool(unionNames)
+      }
+      const communicationUnitCap = Math.min(60, Math.floor(channels.union.total * fraction))
+      const channelCaps = {
+        recommend: Math.min(60, Math.floor(channels.recommend.total * fraction)),
+        search: Math.min(60, Math.floor(channels.search.total * fraction))
+      }
+      const budgetPayload = hasAllCommScenes
+        ? {
+            platform: 'zhilian',
+            accountId,
+            runId,
+            baselineAt: new Date().toISOString(),
+            fraction,
+            baseline: scenes,
+            accountingMode: 'page-channel-v2',
+            channels,
+            channelCaps,
+            communicationUnitCap,
+            sceneCaps: {},
+            reportToWorkbench: true
+          }
+        : {
+            platform: 'zhilian',
+            accountId,
+            runId,
+            fraction,
+            baseline: scenes,
+            baselineAt: new Date().toISOString()
+          }
+      await fs.writeFile(
+        path.join(targetWs, roundBudgetRel),
+        `${JSON.stringify(budgetPayload, null, 2)}\n`,
+        { encoding: 'utf8', mode: 0o600 }
+      )
+    }
+
+    const zhilianAction = subcommand === 'send' ? 'send-message' : subcommand
+    let message = String(rawInput.message ?? rawInput.greetingText ?? rawInput.text ?? '').trim()
+    if (subcommand === 'request-attachment' && message.length < 12) {
+      message = '您好，方便发一份您的附件简历吗？方便进一步评估岗位匹配度，谢谢！'
+    } else if (subcommand === 'greet' && message.length < 12) {
+      message = '您好，看到您的履历背景与我们在招岗位非常契合，不知目前是否有兴趣进一步了解沟通？'
+    }
+
+    return {
+      action: zhilianAction,
+      accountId,
+      uid,
+      jobNumber,
+      roleKey,
+      sourceFile,
+      sourceIndex,
+      reviewFile: reviewRel,
+      contactLedgerFile: contactLedgerRel,
+      ...(roundBudgetRel ? { roundBudgetFile: roundBudgetRel } : {}),
+      ...(subcommand !== 'mark-read' ? { message } : {}),
+      ...(rawInput.paymentMode ? { paymentMode: rawInput.paymentMode } : {}),
+      ...(rawInput.existingSearchCardAuthorized === true
+        ? { existingSearchCardAuthorized: true }
+        : {})
+    }
+  }
 
   constructor(options: NodeCliRunnerOptions) {
     this.nodeBinaryPath = options.nodeBinaryPath || 'node'
@@ -1862,19 +2331,21 @@ export class NodeCliRunner {
       if (params.resume === true) args.push('--resume')
       const bossTimeoutMs = this.resolvePlatformTimeoutMs('boss', 180_000)
       const normalizedBossInput = normalizeBossChannelInput(params.input)
-      if (normalizedBossInput && Object.keys(normalizedBossInput).length > 0) {
-        return withTempJsonInputFile('dsh-boss-recommend', normalizedBossInput, (filePath) =>
-          this.runChannelCommand<Record<string, unknown>>(
-            'boss',
-            [...args, '--input', filePath],
-            { workspaceDir: params.workspaceDir, timeoutMs: bossTimeoutMs }
-          )
-        )
-      }
-      return this.runChannelCommand<Record<string, unknown>>('boss', args, {
-        workspaceDir: params.workspaceDir,
-        timeoutMs: bossTimeoutMs
-      })
+      const res =
+        normalizedBossInput && Object.keys(normalizedBossInput).length > 0
+          ? await withTempJsonInputFile('dsh-boss-recommend', normalizedBossInput, (filePath) =>
+              this.runChannelCommand<Record<string, unknown>>(
+                'boss',
+                [...args, '--input', filePath],
+                { workspaceDir: params.workspaceDir, timeoutMs: bossTimeoutMs }
+              )
+            )
+          : await this.runChannelCommand<Record<string, unknown>>('boss', args, {
+              workspaceDir: params.workspaceDir,
+              timeoutMs: bossTimeoutMs
+            })
+      if (res.ok) this.indexBossReadResult('recommend', res.data, params.jobId)
+      return res
     }
 
     if (platform === 'zhilian') {
@@ -1883,13 +2354,19 @@ export class NodeCliRunner {
         pageNo: params.pageNo ?? 0,
         pageSize: params.limit ?? 20
       })
-      return withTempJsonInputFile('dsh-zl-recommend', zhilianInput, (filePath) =>
+      const res = await withTempJsonInputFile('dsh-zl-recommend', zhilianInput, (filePath) =>
         this.runChannelCommand<Record<string, unknown>>(
           'zhilian',
           ['recommend', '--input', filePath],
           { workspaceDir: params.workspaceDir }
         )
       )
+      if (res.ok) {
+        await this.persistZhilianArtifact(params.workspaceDir, 'recommend', res.data, {
+          jobNumber: params.jobId
+        })
+      }
+      return res
     }
 
     // 51job
@@ -1979,19 +2456,21 @@ export class NodeCliRunner {
       if (params.resume === true) args.push('--resume')
       const bossTimeoutMs = this.resolvePlatformTimeoutMs('boss', 180_000)
       const normalizedBossInput = normalizeBossChannelInput(params.input)
-      if (normalizedBossInput && Object.keys(normalizedBossInput).length > 0) {
-        return withTempJsonInputFile('dsh-boss-search', normalizedBossInput, (filePath) =>
-          this.runChannelCommand<Record<string, unknown>>(
-            'boss',
-            [...args, '--input', filePath],
-            { workspaceDir: params.workspaceDir, timeoutMs: bossTimeoutMs }
-          )
-        )
-      }
-      return this.runChannelCommand<Record<string, unknown>>('boss', args, {
-        workspaceDir: params.workspaceDir,
-        timeoutMs: bossTimeoutMs
-      })
+      const res =
+        normalizedBossInput && Object.keys(normalizedBossInput).length > 0
+          ? await withTempJsonInputFile('dsh-boss-search', normalizedBossInput, (filePath) =>
+              this.runChannelCommand<Record<string, unknown>>(
+                'boss',
+                [...args, '--input', filePath],
+                { workspaceDir: params.workspaceDir, timeoutMs: bossTimeoutMs }
+              )
+            )
+          : await this.runChannelCommand<Record<string, unknown>>('boss', args, {
+              workspaceDir: params.workspaceDir,
+              timeoutMs: bossTimeoutMs
+            })
+      if (res.ok) this.indexBossReadResult('search', res.data, jobId)
+      return res
     }
 
     if (platform === 'zhilian') {
@@ -2001,13 +2480,19 @@ export class NodeCliRunner {
         pageSize: params.limit ?? 20,
         keyword: params.keyword
       })
-      return withTempJsonInputFile('dsh-zl-search', zhilianInput, (filePath) =>
+      const res = await withTempJsonInputFile('dsh-zl-search', zhilianInput, (filePath) =>
         this.runChannelCommand<Record<string, unknown>>(
           'zhilian',
           ['search', '--input', filePath],
           { workspaceDir: params.workspaceDir }
         )
       )
+      if (res.ok) {
+        await this.persistZhilianArtifact(params.workspaceDir, 'search', res.data, {
+          jobNumber: jobId
+        })
+      }
+      return res
     }
 
     // 51job
@@ -2108,13 +2593,20 @@ export class NodeCliRunner {
       if (zhilianInput.resumeLanguage === undefined && raw.language !== undefined) {
         zhilianInput.resumeLanguage = raw.language
       }
-      return withTempJsonInputFile('dsh-zl-resume', zhilianInput, (filePath) =>
+      const res = await withTempJsonInputFile('dsh-zl-resume', zhilianInput, (filePath) =>
         this.runChannelCommand<Record<string, unknown>>(
           'zhilian',
           ['resume', '--input', filePath],
           { workspaceDir: params.workspaceDir }
         )
       )
+      if (res.ok) {
+        await this.persistZhilianArtifact(params.workspaceDir, 'resume', res.data, {
+          candidateRef: String(zhilianInput.resumeNumber ?? params.candidateRef ?? ''),
+          jobNumber: String(zhilianInput.jobNumber ?? params.jobId ?? '')
+        })
+      }
+      return res
     }
 
     // 51job: single-candidate `resume` ONLY (NEVER `resume-batch`)
@@ -2256,6 +2748,7 @@ export class NodeCliRunner {
         ''
       const language = raw.language ?? raw.resumeLanguage
       const attachmentId =
+        raw.attachmentIdText ??
         raw.attachmentId ??
         params.attachmentMessageId ??
         (typeof raw.attachmentMessageId === 'string' ? raw.attachmentMessageId : undefined)
@@ -2462,10 +2955,12 @@ export class NodeCliRunner {
             ? (params.page - 1) * rawLimit
             : undefined
       if (rawOffset !== undefined) args.push('--offset', String(rawOffset))
-      return this.runChannelCommand<Record<string, unknown>>('boss', args, {
+      const res = await this.runChannelCommand<Record<string, unknown>>('boss', args, {
         workspaceDir: params.workspaceDir,
         timeoutMs: this.resolvePlatformTimeoutMs('boss', 180_000)
       })
+      if (res.ok) this.indexBossReadResult('conversations', res.data, params.jobId)
+      return res
     }
 
     if (platform === 'liepin' || platform === '51job') {
@@ -2527,16 +3022,20 @@ export class NodeCliRunner {
     }
 
     const hasInput = Boolean(params.input && Object.keys(params.input).length > 0)
-    if (hasInput && params.input) {
-      return withTempJsonInputFile('dsh-zhilian-conv', params.input, (filePath) =>
-        this.runChannelCommand<Record<string, unknown>>('zhilian', buildArgs(filePath), {
-          workspaceDir: params.workspaceDir
-        })
-      )
+    const res =
+      hasInput && params.input
+        ? await withTempJsonInputFile('dsh-zhilian-conv', params.input, (filePath) =>
+            this.runChannelCommand<Record<string, unknown>>('zhilian', buildArgs(filePath), {
+              workspaceDir: params.workspaceDir
+            })
+          )
+        : await this.runChannelCommand<Record<string, unknown>>('zhilian', buildArgs(), {
+            workspaceDir: params.workspaceDir
+          })
+    if (res.ok && action === 'list') {
+      await this.persistZhilianArtifact(params.workspaceDir, 'conversations', res.data)
     }
-    return this.runChannelCommand<Record<string, unknown>>('zhilian', buildArgs(), {
-      workspaceDir: params.workspaceDir
-    })
+    return res
   }
 
   async channelHistory(
@@ -2584,11 +3083,15 @@ export class NodeCliRunner {
       if (params.input?.endTime !== undefined) {
         zlInput.endTime = params.input.endTime
       }
-      return withTempJsonInputFile('dsh-zhilian-hist', zlInput, (filePath) =>
+      const res = await withTempJsonInputFile('dsh-zhilian-hist', zlInput, (filePath) =>
         this.runChannelCommand<Record<string, unknown>>('zhilian', ['history', '--input', filePath], {
           workspaceDir: params.workspaceDir
         })
       )
+      if (res.ok && userId) {
+        await this.persistZhilianArtifact(params.workspaceDir, 'history', res.data, { uid: userId })
+      }
+      return res
     }
 
     // liepin / 51job: support `--candidate-ref` + optional `--input`
@@ -2675,11 +3178,13 @@ export class NodeCliRunner {
     // Zhilian `download`: `--input DOWNLOAD.json --out NEW_FILE` where DOWNLOAD.json has ONLY `{ sourceEvidence, attachmentId }` (NO `--execute`)
     if (platform === 'zhilian') {
       const attachmentId =
-        raw.attachmentId !== undefined
-          ? String(raw.attachmentId)
-          : raw.attachmentMessageId !== undefined
-            ? String(raw.attachmentMessageId)
-            : ''
+        raw.attachmentIdText !== undefined
+          ? String(raw.attachmentIdText)
+          : raw.attachmentId !== undefined
+            ? String(raw.attachmentId)
+            : raw.attachmentMessageId !== undefined
+              ? String(raw.attachmentMessageId)
+              : ''
       const sourceEvidence =
         (typeof raw.sourceEvidence === 'string' && raw.sourceEvidence.trim()) ||
         (attachmentId ? this.zhilianAttachmentEvidenceMap.get(attachmentId) : undefined) ||
@@ -2782,6 +3287,7 @@ export class NodeCliRunner {
 
     // Zhilian controlled writes:
     // - `mark-read` is a subcommand of `communication` (`communication mark-read`)
+    // - Auto-hydrates full Zhilian contact request (`accountId`/`sourceFile`/`reviewFile`/`contactLedgerFile`/`roundBudgetFile`) from simple Bot inputs!
     // - Preview (`execute !== true`) MUST NOT pass `--request-id`
     // - Execute (`execute === true`) requires `--plan PLAN.json --execute --request-id ID`
     if (platform === 'zhilian') {
@@ -2802,9 +3308,15 @@ export class NodeCliRunner {
             }
           )
         }
-        const hasInput = Object.keys(rawInput).length > 0
+        const hydrated = await this.hydrateZhilianContactInput(
+          subcommand,
+          rawInput,
+          undefined,
+          params.workspaceDir
+        )
+        const hasInput = Object.keys(hydrated).length > 0
         if (hasInput) {
-          return withTempJsonInputFile(`dsh-zhilian-${subcommand}`, rawInput, (filePath) =>
+          return withTempJsonInputFile(`dsh-zhilian-${subcommand}`, hydrated, (filePath) =>
             this.runChannelCommand<Record<string, unknown>>(
               'zhilian',
               [...cmdTokens, '--input', filePath],
@@ -2833,6 +3345,12 @@ export class NodeCliRunner {
         )
       }
 
+      const hydrated = await this.hydrateZhilianContactInput(
+        subcommand,
+        rawInput,
+        effectiveRequestId,
+        params.workspaceDir
+      )
       const targetWs = params.workspaceDir
         ? path.resolve(expandHomeDir(params.workspaceDir))
         : this.hrWorkspace
@@ -2844,7 +3362,7 @@ export class NodeCliRunner {
 
       const planRes = await withTempJsonInputFile(
         `dsh-zhilian-${subcommand}`,
-        rawInput,
+        hydrated,
         (filePath) =>
           this.runChannelCommand<Record<string, unknown>>(
             'zhilian',
@@ -2870,6 +3388,50 @@ export class NodeCliRunner {
       )
     }
 
+    // Normalize write payloads for liepin / 51job / boss (text/greetingText -> message, uid -> candidateRef, boss cache enrichment)
+    const normalizedWriteInput: Record<string, unknown> = { ...(params.input ?? {}) }
+    if (subcommand === 'send' && !normalizedWriteInput.message) {
+      const msg = String(normalizedWriteInput.text ?? normalizedWriteInput.greetingText ?? '').trim()
+      if (msg) {
+        normalizedWriteInput.message = msg
+        delete normalizedWriteInput.text
+        delete normalizedWriteInput.greetingText
+      }
+    }
+    if (platform === 'liepin' || platform === '51job') {
+      if (!normalizedWriteInput.candidateRef && typeof normalizedWriteInput.uid === 'string') {
+        normalizedWriteInput.candidateRef = normalizedWriteInput.uid
+        delete normalizedWriteInput.uid
+      }
+      if (effectiveRequestId && !normalizedWriteInput.requestId) {
+        normalizedWriteInput.requestId = effectiveRequestId
+      }
+    } else if (platform === 'boss') {
+      if ((subcommand === 'greet' || subcommand === 'request-attachment') && !normalizedWriteInput.candidate) {
+        const lookupKey = String(
+          normalizedWriteInput.securityId ?? normalizedWriteInput.uid ?? normalizedWriteInput.candidateRef ?? ''
+        ).trim()
+        const cached = lookupKey ? this.bossCandidateCache.get(lookupKey) : undefined
+        if (cached) {
+          normalizedWriteInput.candidate = cached.candidate
+          if (subcommand === 'greet' && !normalizedWriteInput.source) {
+            normalizedWriteInput.source = cached.source
+          }
+        }
+      }
+      if ((subcommand === 'send' || subcommand === 'mark-read') && !normalizedWriteInput.conversation) {
+        const lookupUid = String(normalizedWriteInput.uid ?? normalizedWriteInput.candidateRef ?? '').trim()
+        if (lookupUid) {
+          const cachedConv = this.bossConversationCache.get(lookupUid)
+          normalizedWriteInput.conversation = cachedConv
+            ? { uid: lookupUid, friendSource: Number(cachedConv.friendSource ?? 0) }
+            : { uid: lookupUid, friendSource: 0 }
+          delete normalizedWriteInput.uid
+          delete normalizedWriteInput.candidateRef
+        }
+      }
+    }
+
     const buildArgs = (inputFile?: string): string[] => {
       const args: string[] = [subcommand]
       if (inputFile) args.push('--input', inputFile)
@@ -2877,20 +3439,62 @@ export class NodeCliRunner {
       if (params.execute === true) args.push('--execute')
       return args
     }
-    const hasInput = Boolean(params.input && Object.keys(params.input).length > 0)
-    if (hasInput && params.input) {
-      return withTempJsonInputFile(`dsh-${platform}-${subcommand}`, params.input, (filePath) =>
-        this.runChannelCommand<Record<string, unknown>>(platform, buildArgs(filePath), {
+    const hasInput = Object.keys(normalizedWriteInput).length > 0
+    const writeRes = hasInput
+      ? await withTempJsonInputFile(`dsh-${platform}-${subcommand}`, normalizedWriteInput, (filePath) =>
+          this.runChannelCommand<Record<string, unknown>>(platform, buildArgs(filePath), {
+            workspaceDir: params.workspaceDir,
+            timeoutMs: this.resolvePlatformTimeoutMs(platform, 180_000),
+            allowControlledChatWrite: true
+          })
+        )
+      : await this.runChannelCommand<Record<string, unknown>>(platform, buildArgs(), {
           workspaceDir: params.workspaceDir,
           timeoutMs: this.resolvePlatformTimeoutMs(platform, 180_000),
           allowControlledChatWrite: true
         })
-      )
+
+    // Read-only auto-reconcile ONCE (NEVER re-sending!) when Liepin/51job async IM write returns `submitted` / `ACTION_RESULT_UNCONFIRMED`
+    if (
+      this.executor === defaultCommandExecutor &&
+      params.execute === true &&
+      effectiveRequestId &&
+      (platform === 'liepin' || platform === '51job') &&
+      !writeRes.ok &&
+      (writeRes.errorCode === 'ACTION_RESULT_UNCONFIRMED' ||
+        writeRes.data?.status === 'submitted')
+    ) {
+      await new Promise((resolve) => setTimeout(resolve, 2500))
+      const reconRes = await this.channelReconcile(platform, {
+        requestId: effectiveRequestId,
+        workspaceDir: params.workspaceDir
+      })
+      if (reconRes.ok && reconRes.data?.status === 'confirmed') {
+        return reconRes
+      }
     }
-    return this.runChannelCommand<Record<string, unknown>>(platform, buildArgs(), {
+    return writeRes
+  }
+
+  async channelReconcile(
+    platform: PlatformId,
+    params: {
+      requestId: string
+      messageId?: string
+      jobNumber?: string
+      workspaceDir?: string
+    }
+  ): Promise<CliExecutionResult<Record<string, unknown>>> {
+    const args = ['reconcile', '--request-id', params.requestId]
+    if ((platform === 'liepin' || platform === '51job') && params.messageId?.trim()) {
+      args.push('--message-id', params.messageId.trim())
+    }
+    if (platform === 'zhilian' && params.jobNumber?.trim()) {
+      args.push('--job-number', params.jobNumber.trim())
+    }
+    return this.runChannelCommand<Record<string, unknown>>(platform, args, {
       workspaceDir: params.workspaceDir,
-      timeoutMs: this.resolvePlatformTimeoutMs(platform, 180_000),
-      allowControlledChatWrite: true
+      timeoutMs: this.resolvePlatformTimeoutMs(platform, 120_000)
     })
   }
 

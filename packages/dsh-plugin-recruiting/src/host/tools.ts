@@ -1694,10 +1694,22 @@ export function createRecruitingToolRegistry(
     if (root) {
       const direct = pickPath(root)
       if (direct) return direct
+      const nestedResult = asPlainObject(root.result)
+      const fromResult = pickPath(nestedResult)
+      if (fromResult) return fromResult
+      const nestedResultData = asPlainObject(nestedResult?.data)
+      const fromResultData = pickPath(nestedResultData)
+      if (fromResultData) return fromResultData
       const nestedData = asPlainObject(root.data)
       const fromData = pickPath(nestedData)
       if (fromData) return fromData
-      const nestedFile = asPlainObject(root.file) ?? asPlainObject(nestedData?.file)
+      const nestedDataResult = asPlainObject(nestedData?.result)
+      const fromDataResult = pickPath(nestedDataResult)
+      if (fromDataResult) return fromDataResult
+      const nestedFile =
+        asPlainObject(root.file) ??
+        asPlainObject(nestedResult?.file) ??
+        asPlainObject(nestedData?.file)
       const fromFileObj = pickPath(nestedFile)
       if (fromFileObj) return fromFileObj
       const attList = Array.isArray(root.attachments)
@@ -1784,10 +1796,13 @@ export function createRecruitingToolRegistry(
           if (downloaded && resolvedUid) {
             const effectivePool = talentPoolStore ?? new TalentPoolStore({ configStore })
             try {
+              const resolvedLocalPath = path.isAbsolute(downloaded.localPath)
+                ? downloaded.localPath
+                : path.resolve(configStore.getHrWorkspace(), downloaded.localPath)
               const archivedRes = await effectivePool.archiveVerifiedOriginalAttachment({
                 platform: input.platform,
                 uid: resolvedUid,
-                localPath: path.resolve(downloaded.localPath),
+                localPath: resolvedLocalPath,
                 name: resolvedName,
                 jobKey: resolvedJobKey,
                 jobTitle: resolvedJobTitle,
@@ -1919,13 +1934,42 @@ export function createRecruitingToolRegistry(
         }
 
         const effectivePool = talentPoolStore ?? new TalentPoolStore({ configStore })
-        for (const ref of targetRefs) {
-          const check = await effectivePool.hasVerifiedFullOnlineResume(input.platform, ref)
-          if (!check.hasFullResume) {
+        const rawInp = input.input ?? {}
+        const isMultiCandidateBatch =
+          Array.isArray(rawInp.candidates) ||
+          Array.isArray(rawInp.items) ||
+          Array.isArray(rawInp.contacts) ||
+          Array.isArray(rawInp.actions) ||
+          Array.isArray(rawInp.entries)
+
+        if (isMultiCandidateBatch) {
+          for (const ref of targetRefs) {
+            const check = await effectivePool.hasVerifiedFullOnlineResume(input.platform, ref)
+            if (!check.hasFullResume) {
+              throw new PreExecuteGuardBlockedError({
+                allowed: false,
+                code: errorCode,
+                reason: `严禁仅凭卡片摘要打招呼：${input.platform} 候选人 ${ref} 尚未读取并归档完整在线简历全文，请先调用 recruit_channel_resume 读取完整在线简历后再执行打招呼。`,
+                acquiredLock: false,
+                platform: input.platform
+              })
+            }
+          }
+        } else {
+          // Single-candidate greet may include multiple aliases of the same person (e.g. Zhilian `uid` + `resumeNumber`)
+          let matchedAnyAlias = false
+          for (const ref of targetRefs) {
+            const check = await effectivePool.hasVerifiedFullOnlineResume(input.platform, ref)
+            if (check.hasFullResume) {
+              matchedAnyAlias = true
+              break
+            }
+          }
+          if (!matchedAnyAlias) {
             throw new PreExecuteGuardBlockedError({
               allowed: false,
               code: errorCode,
-              reason: `严禁仅凭卡片摘要打招呼：${input.platform} 候选人 ${ref} 尚未读取并归档完整在线简历全文，请先调用 recruit_channel_resume 读取完整在线简历后再执行打招呼。`,
+              reason: `严禁仅凭卡片摘要打招呼：${input.platform} 候选人 ${targetRefs[0]} 尚未读取并归档完整在线简历全文，请先调用 recruit_channel_resume 读取完整在线简历后再执行打招呼。`,
               acquiredLock: false,
               platform: input.platform
             })

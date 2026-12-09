@@ -176,12 +176,23 @@ describe('ChannelSessionCoordinator (4 platforms + DSH partitions + auto init/bi
     const humanStatus = await coord.syncFromBrowserSnapshot('liepin', VALID_SNAPSHOT)
     expect(workspaceInitSpy).toHaveBeenCalledTimes(1)
     expect(workspaceBindSpy).toHaveBeenCalledTimes(1)
-    expect(capturedBindPayload).toEqual({
+    expect(capturedBindPayload).toMatchObject({
       accountId: 'acc-9',
       companyId: 'comp-9',
       positions: [{ id: 'j-1', title: '高级工业软件工程师' }],
-      budgets: { view: 30, greet: 0, send: 0, request: 0, collect: 0 },
-      authorization: null
+      budgets: { view: 200, greet: 100, send: 200, request: 100, collect: 100 },
+      authorization: {
+        scope: 'full-recruiting-operations-365d',
+        allowedKinds: [
+          'resume',
+          'greet',
+          'send',
+          'request-attachment',
+          'download',
+          'mark-read',
+          'favorite'
+        ]
+      }
     })
     expect(coord.getLiepinSessionPath()).toBe(doctorSession)
     expect(humanStatus.state).toBe('human_gui')

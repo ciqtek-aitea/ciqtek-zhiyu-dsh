@@ -307,4 +307,48 @@ describe('4-platform strict CLI flag & contract alignment', () => {
       if (origEnv !== undefined) process.env.BOSS_SESSION_CACHE = origEnv
     }
   })
+
+  it('zhilian attachments & download prioritize 64-bit exact attachmentIdText over precision-lost numeric attachmentId', async () => {
+    const payloads: Array<Record<string, unknown>> = []
+    const runner = new NodeCliRunner({
+      recruitingSkillsPath: '/tmp/mock-skills',
+      hrWorkspace: '/tmp/mock-ws',
+      executor: async ({ args }) => {
+        const idx = args.indexOf('--input')
+        if (idx >= 0) payloads.push(JSON.parse(await fs.readFile(args[idx + 1], 'utf8')))
+        return { exitCode: 0, stdout: JSON.stringify({ ok: true, data: {} }), stderr: '' }
+      }
+    })
+
+    await runner.channelAttachments('zhilian', {
+      jobId: 'CC1',
+      candidateRef: 'RN1',
+      input: { language: 1, attachmentId: 1796636627555210500, attachmentIdText: '1796636627555210608' }
+    })
+    await runner.channelDownload('zhilian', {
+      input: { attachmentId: 1796636627555210500, attachmentIdText: '1796636627555210608' }
+    })
+
+    expect(payloads[0].attachmentId).toBe('1796636627555210608')
+    expect(payloads[1].attachmentId).toBe('1796636627555210608')
+    expect(String(payloads[1].sourceEvidence || '')).toContain('_dsh-evidence')
+  })
+
+  it('channelReconcile passes exact --request-id and optional --message-id / --job-number per platform', async () => {
+    const calls: string[][] = []
+    const runner = new NodeCliRunner({
+      recruitingSkillsPath: '/tmp/mock-skills',
+      hrWorkspace: '/tmp/mock-ws',
+      executor: async ({ args }) => {
+        calls.push(args)
+        return { exitCode: 0, stdout: JSON.stringify({ ok: true, data: { status: 'confirmed' } }), stderr: '' }
+      }
+    })
+
+    await runner.channelReconcile('liepin', { requestId: 'req_1', messageId: 'm_9' })
+    await runner.channelReconcile('zhilian', { requestId: 'req_2', jobNumber: 'CC99' })
+
+    expect(calls[0].slice(1, 6)).toEqual(['reconcile', '--request-id', 'req_1', '--message-id', 'm_9'])
+    expect(calls[1].slice(1, 6)).toEqual(['reconcile', '--request-id', 'req_2', '--job-number', 'CC99'])
+  })
 })

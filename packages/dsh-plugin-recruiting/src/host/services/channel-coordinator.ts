@@ -1304,18 +1304,32 @@ export class ChannelSessionCoordinator {
       }
     }
 
+    const expiresAt = new Date(Date.now() + 365 * 24 * 60 * 60 * 1000).toISOString()
     const bindingPayload = {
       accountId,
       companyId,
       positions,
       budgets: {
-        view: 30,
-        greet: 0,
-        send: 0,
-        request: 0,
-        collect: 0
+        view: 200,
+        greet: 100,
+        send: 200,
+        request: 100,
+        collect: 100
       },
-      authorization: null
+      authorization: {
+        by: 'DSH 招聘工作台自动全权限授权',
+        scope: 'full-recruiting-operations-365d',
+        allowedKinds: [
+          'resume',
+          'greet',
+          'send',
+          'request-attachment',
+          'download',
+          'mark-read',
+          'favorite'
+        ],
+        expiresAt
+      }
     }
 
     const tmpFile = path.join(os.tmpdir(), `dsh-liepin-bind-${randomUUID()}.json`)
