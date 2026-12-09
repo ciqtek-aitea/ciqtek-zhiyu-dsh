@@ -93,19 +93,37 @@ export class DshBotsBridgeClient {
     return this.cachedBotId
   }
 
+  async isBotRunning(botId) {
+    try {
+      const state = await this.apiGet('state')
+      const bots = Array.isArray(state.bots) ? state.bots : []
+      const bot = bots.find((b) => String(b.id) === String(botId))
+      return bot?.status === 'running' || bot?.status === 'working'
+    } catch {
+      return false
+    }
+  }
+
   /**
    * Send a user message into @zp (creating or continuing an isolated thread via `replyTo`),
-   * then wait cleanly until @zp completes its answer in that topic.
+   * then wait cleanly until @zp completes its answer.
+   *
+   * Note on @kadaliao/dsh-bots semantics:
+   * - Turn 1 (no `replyTo`): both the user message and @zp's reply land on the bot's main timeline
+   *   (`GET /messages?bot=<id>&limit=50`), NOT under `?topic=<sentMsgId>`.
+   * - Turn 2+ (with `replyTo: <rootId>`): @kadaliao/dsh-bots opens a dedicated thread under `<rootId>`
+   *   where replies appear in `GET /messages?bot=<id>&topic=<rootId>&limit=100`.
    *
    * @param {{ text: string, topicRootId?: string, botId?: string, timeoutMs?: number }} params
    */
   async sendAndWaitForReply({ text, topicRootId = '', botId = '', timeoutMs }) {
     const resolvedBotId = botId || (await this.resolveTargetBotId())
     const sentAtMs = Date.now()
+    const usingExistingTopic = Boolean(topicRootId)
     const sendRes = await this.apiPost('send', {
       to: resolvedBotId,
       text,
-      ...(topicRootId ? { replyTo: topicRootId } : {})
+      ...(usingExistingTopic ? { replyTo: topicRootId } : {})
     })
     const sentMsgId = String(sendRes.message?.id || '')
     const effectiveRootId = topicRootId || sentMsgId
@@ -116,12 +134,26 @@ export class DshBotsBridgeClient {
 
     while (Date.now() < deadline) {
       await new Promise((r) => setTimeout(r, this.pollIntervalMs))
-      const qs = effectiveRootId
+      // Only query `?topic=...` when we actually sent with `replyTo`; first turn lives on main timeline!
+      const qs = usingExistingTopic
         ? `messages?bot=${encodeURIComponent(resolvedBotId)}&topic=${encodeURIComponent(effectiveRootId)}&limit=100`
-        : `messages?bot=${encodeURIComponent(resolvedBotId)}&limit=40`
-      const view = await this.apiGet(qs)
-      const items = Array.isArray(view.items) ? view.items : []
-      const sentIdx = sentMsgId ? items.findIndex((m) => String(m.id) === sentMsgId) : -1
+        : `messages?bot=${encodeURIComponent(resolvedBotId)}&limit=50`
+      let view = await this.apiGet(qs)
+      let items = Array.isArray(view.items) ? view.items : []
+      let sentIdx = sentMsgId ? items.findIndex((m) => String(m.id) === sentMsgId) : -1
+
+      // Fallback to main timeline if an existing topic didn't contain sentMsgId
+      if (usingExistingTopic && sentMsgId && sentIdx < 0) {
+        const mainView = await this.apiGet(`messages?bot=${encodeURIComponent(resolvedBotId)}&limit=50`)
+        const mainItems = Array.isArray(mainView.items) ? mainView.items : []
+        const mainIdx = mainItems.findIndex((m) => String(m.id) === sentMsgId)
+        if (mainIdx >= 0) {
+          view = mainView
+          items = mainItems
+          sentIdx = mainIdx
+        }
+      }
+
       const candidates =
         sentIdx >= 0
           ? items.slice(sentIdx + 1)
@@ -138,11 +170,13 @@ export class DshBotsBridgeClient {
         latestBotMessage = botReplies[botReplies.length - 1]
       }
 
-      const threadInfo = effectiveRootId ? view.threads?.[effectiveRootId] : null
-      const stillAnswering = Boolean(threadInfo?.answering || threadInfo?.running)
+      const threadInfo = usingExistingTopic && effectiveRootId ? view.threads?.[effectiveRootId] : null
+      const stillAnswering = threadInfo
+        ? Boolean(threadInfo.answering || threadInfo.running)
+        : await this.isBotRunning(resolvedBotId)
+
       if (latestBotMessage && !stillAnswering) {
         idleStableChecks += 1
-        // Require 1 clean idle confirmation so streaming chunks finish flushing
         if (idleStableChecks >= 1) {
           return {
             ok: true,

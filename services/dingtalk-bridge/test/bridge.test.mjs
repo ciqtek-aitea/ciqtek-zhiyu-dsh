@@ -57,13 +57,15 @@ test('D01: Stream handshake, ping/pong ACK, and idempotent msgId deduplication',
       return new Response(JSON.stringify({ ok: true, message: { id: 'msg-root-1' } }), { status: 200 })
     }
     if (u.includes('/messages?')) {
+      // Real @kadaliao/dsh-bots behavior: first turn (no replyTo) lives on main timeline (no `topic=` param)
+      assert.ok(!u.includes('topic='), `First turn must query main timeline, got: ${u}`)
       return new Response(
         JSON.stringify({
           items: [
             { id: 'msg-root-1', from: 'user', text: 'req', at: Date.now() - 500 },
             { id: 'msg-bot-1', from: 'bot-zp', text: '收到！请问硬件岗位的核心学历与年限硬门槛是？', at: Date.now() }
           ],
-          threads: { 'msg-root-1': { answering: false, running: false } }
+          threads: {}
         }),
         { status: 200 }
       )
