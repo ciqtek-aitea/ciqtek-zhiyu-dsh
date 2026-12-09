@@ -291,6 +291,20 @@ export function CalibrationDiffDrawer({
 
   const jobFeedbackItems = feedbackItems
 
+  // Allow Escape key to close the calibration modal anytime
+  useEffect(() => {
+    if (!open) return
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        event.preventDefault()
+        event.stopPropagation()
+        onClose()
+      }
+    }
+    window.addEventListener('keydown', onKeyDown, true)
+    return () => window.removeEventListener('keydown', onKeyDown, true)
+  }, [open, onClose])
+
   if (!open) return null
 
   const handleSaveMaster = async (overrides?: {
@@ -483,14 +497,30 @@ export function CalibrationDiffDrawer({
   return (
     <div
       className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4 backdrop-blur-xs"
+      style={{ position: 'fixed', inset: 0, zIndex: 9999 }}
       role="dialog"
       aria-modal="true"
       aria-label="JD 画像校准与 Diff 修订"
       data-testid="calibration-diff-drawer"
+      onClick={(e) => {
+        if (e.target === e.currentTarget) {
+          onClose()
+        }
+      }}
     >
-      <div className="flex h-[min(86vh,760px)] w-[min(96vw,1080px)] flex-col overflow-hidden rounded-xl border border-border-default bg-bg-canvas shadow-2xl">
+      <div
+        className="flex h-[min(86vh,760px)] max-h-[calc(100vh-32px)] w-[min(96vw,1080px)] max-w-[calc(100vw-32px)] flex-col overflow-hidden rounded-xl border border-border-default bg-bg-canvas shadow-2xl"
+        style={{
+          height: 'min(86vh, 760px)',
+          maxHeight: 'calc(100vh - 32px)',
+          width: 'min(96vw, 1080px)',
+          maxWidth: 'calc(100vw - 32px)'
+        }}
+        data-testid="calibration-diff-drawer-panel"
+        onClick={(e) => e.stopPropagation()}
+      >
         {/* Drawer Header */}
-        <div className="flex items-center justify-between gap-3 border-b border-border-subtle bg-bg-subtle px-4 py-3">
+        <div className="flex shrink-0 items-center justify-between gap-3 border-b border-border-subtle bg-bg-subtle px-4 py-3">
           <div className="flex min-w-0 items-center gap-2.5">
             <Sparkles className="h-4 w-4 shrink-0 text-accent-ai" />
             <div className="min-w-0">
@@ -503,7 +533,7 @@ export function CalibrationDiffDrawer({
               </p>
             </div>
           </div>
-          <div className="flex items-center gap-2">
+          <div className="flex shrink-0 items-center gap-2">
             <button
               type="button"
               disabled={syncingLive}
@@ -518,9 +548,12 @@ export function CalibrationDiffDrawer({
               type="button"
               onClick={onClose}
               aria-label="关闭校准面板"
-              className="er-btn er-btn-sm er-btn-ghost"
+              title="关闭 (Esc)"
+              data-testid="close-calibration-drawer-btn"
+              className="er-btn er-btn-sm er-btn-outline"
             >
               <X className="h-4 w-4" />
+              <span>关闭</span>
             </button>
           </div>
         </div>
@@ -528,8 +561,8 @@ export function CalibrationDiffDrawer({
         {/* Main 2-Pane Body */}
         <div className="flex min-h-0 flex-1 overflow-hidden">
           {/* Left Unified Job List */}
-          <aside className="flex w-[248px] shrink-0 flex-col border-r border-border-subtle bg-bg-subtle/60">
-            <div className="flex items-center justify-between border-b border-border-subtle px-3 py-2">
+          <aside className="flex min-h-0 w-[248px] shrink-0 flex-col overflow-hidden border-r border-border-subtle bg-bg-subtle/60">
+            <div className="flex shrink-0 items-center justify-between border-b border-border-subtle px-3 py-2">
               <span className="text-[11px] font-semibold text-text-muted">
                 岗位主画像（{unifiedJobs.length}）
               </span>
@@ -548,7 +581,7 @@ export function CalibrationDiffDrawer({
                 <span>新建岗位</span>
               </button>
             </div>
-            <div className="flex-1 space-y-1 overflow-y-auto p-2">
+            <div className="min-h-0 flex-1 space-y-1 overflow-y-auto p-2">
               {unifiedJobs.map((job) => {
                 const isSelected = !addingManual && selectedEntry?.normTitle === job.normTitle
                 return (
@@ -596,9 +629,9 @@ export function CalibrationDiffDrawer({
           </aside>
 
           {/* Right Workspace: Tabs (Master Prompt | AI Diff | History) */}
-          <div className="flex min-w-0 flex-1 flex-col overflow-hidden">
+          <div className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
             {/* Sub-header Tabs */}
-            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-border-subtle px-4 py-2">
+            <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-border-subtle px-4 py-2">
               <div className="flex items-center gap-1.5">
                 {(
                   [
@@ -659,7 +692,7 @@ export function CalibrationDiffDrawer({
             )}
 
             {/* Tab Content */}
-            <div className="flex-1 overflow-y-auto p-4">
+            <div className="min-h-0 flex-1 overflow-y-auto p-4">
               {activeTab === 'master' && (
                 <div className="space-y-3">
                   {addingManual ? (
@@ -997,7 +1030,7 @@ export function CalibrationDiffDrawer({
             </div>
 
             {/* Sticky Footer Actions */}
-            <div className="flex flex-wrap items-center justify-between gap-2 border-t border-border-subtle bg-bg-subtle px-4 py-2.5">
+            <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-t border-border-subtle bg-bg-subtle px-4 py-2.5">
               <div>
                 {activeRecord && !addingManual && (
                   <button
@@ -1012,6 +1045,14 @@ export function CalibrationDiffDrawer({
                 )}
               </div>
               <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={onClose}
+                  className="er-btn er-btn-sm er-btn-ghost"
+                  data-testid="footer-close-calibration-drawer-btn"
+                >
+                  <span>关闭</span>
+                </button>
                 <button
                   type="button"
                   disabled={saving}

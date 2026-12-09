@@ -515,4 +515,59 @@ describe('Calibration Studio (C01-C06)', () => {
     )
     expect(css).toMatch(/\.dsh-recruiting-root\s+\.er-batch-header-toggle\s*\{[^}]*overflow:\s*hidden;/s)
   })
+
+  it('C08: CalibrationDiffDrawer enforces viewport height bounds, visible close controls, Escape/backdrop close, and Tailwind paren arbitrary classes', async () => {
+    const manyJobs = Array.from({ length: 30 }, (_, i) => ({
+      jobTitle: `研发岗位 ${i + 1}`,
+      platform: 'liepin' as const
+    }))
+    const html = renderToStaticMarkup(
+      createElement(CalibrationDiffDrawer, {
+        open: true,
+        initialTab: 'master',
+        isDemoMode: false,
+        items: [],
+        availableJobs: manyJobs,
+        feedbackItems: [],
+        metrics: {
+          total: 0,
+          calibratedCount: 0,
+          alignedCount: 0,
+          falsePositiveCount: 0,
+          falseNegativeCount: 0,
+          mismatchCount: 0,
+          agreementRate: null
+        },
+        syncingLive: false,
+        liveSyncError: null,
+        onSyncLiveJobs: async () => undefined,
+        onSavePrompt: async () => {
+          throw new Error('noop')
+        },
+        onDeletePrompt: async () => undefined,
+        onClose: () => undefined
+      })
+    )
+    expect(html).toContain('data-testid="calibration-diff-drawer-panel"')
+    expect(html).toContain('height:min(86vh, 760px)')
+    expect(html).toContain('max-height:calc(100vh - 32px)')
+    expect(html).toContain('width:min(96vw, 1080px)')
+    expect(html).toContain('data-testid="close-calibration-drawer-btn"')
+    expect(html).toContain('data-testid="footer-close-calibration-drawer-btn"')
+    expect(html).toContain('overflow-y-auto')
+
+    const drawerSrc = await fs.readFile(
+      path.resolve(process.cwd(), 'src/client/components/CalibrationDiffDrawer.tsx'),
+      'utf8'
+    )
+    expect(drawerSrc).toContain("event.key === 'Escape'")
+    expect(drawerSrc).toContain('e.target === e.currentTarget')
+
+    const buildScriptSrc = await fs.readFile(
+      path.resolve(process.cwd(), 'scripts/build-client.mjs'),
+      'utf8'
+    )
+    expect(buildScriptSrc).toContain('arbitraryTokens')
+    expect(buildScriptSrc).toContain('.dsh-recruiting-root [role="dialog"]')
+  })
 })

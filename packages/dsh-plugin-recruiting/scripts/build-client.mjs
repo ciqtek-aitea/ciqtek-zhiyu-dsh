@@ -50,6 +50,15 @@ function extractCandidates(sourceText) {
       candidates.add(tok)
     }
   }
+  // Also preserve Tailwind v4 arbitrary-value classes containing parentheses,
+  // e.g. h-[min(86vh,760px)], w-[min(96vw,1080px)], text-[var(--paper-ink)], max-h-[calc(100vh-32px)]
+  const arbitraryTokens =
+    sourceText.match(/[A-Za-z0-9_:/!-]*\[[^\s"'`<>]+\](?:\/[A-Za-z0-9_.[\]%]+)?/g) ?? []
+  for (const tok of arbitraryTokens) {
+    if (tok.length > 0 && tok.length <= 120 && !tok.includes('http://') && !tok.includes('https://')) {
+      candidates.add(tok)
+    }
+  }
   return candidates
 }
 
@@ -176,7 +185,9 @@ async function compileRecruitingStylesheet() {
   -webkit-app-region: drag;
 }
 [data-dsh-bots-panel] [data-window-drag="true"] :is(button, a, input, select, textarea, [role="button"], [contenteditable="true"]),
-.dsh-recruiting-root [data-window-drag="true"] :is(button, a, input, select, textarea, [role="button"], [contenteditable="true"]) {
+.dsh-recruiting-root [data-window-drag="true"] :is(button, a, input, select, textarea, [role="button"], [contenteditable="true"]),
+.dsh-recruiting-root [role="dialog"],
+.dsh-recruiting-root [role="dialog"] * {
   -webkit-app-region: no-drag;
 }
 [data-ds-dark-theme] .dsh-recruiting-root,
