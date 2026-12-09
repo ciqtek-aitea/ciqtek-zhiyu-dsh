@@ -1303,7 +1303,7 @@ export function createRecruitingToolRegistry(
   const channelSearchTool: RecruitingToolDefinition<z.infer<typeof channelSearchInputSchema>> = {
     name: 'recruit_channel_search',
     description:
-      '跨平台只读条件搜索候选人（支持 liepin / boss / zhilian / 51job，自动附带岗位提示词并显式返回标准化 candidateRef/uid/platform 字段）。传 schemaOnly: true 时零网络返回对应平台筛选字段白名单与字典（无需打开源码猜测字段）。传 resume: true 时沿本地游标续翻下一页。',
+      '跨平台只读条件搜索候选人（支持 liepin / boss / zhilian / 51job，自动附带岗位提示词并显式返回标准化 candidateRef/uid/platform 字段）。全岗位通用策略：每次只传 1 个独立特殊经验/核心技术短词（如「低温」「超导」「核磁」「STM32」），严禁多词拼接或混入硕士/校招/27届/工程师等泛词；智联默认全国、不限活跃、每页 50 条、匹配优先（硬见底后补跑综合排序去重，超 1000 切片，绝不因相关性低提前停翻）。传 schemaOnly: true 离线查白名单；传 resume: true 续翻下一页。',
     readOnly: true,
     inputSchema: channelSearchInputSchema,
     execute: async (input) => {

@@ -18,10 +18,12 @@ description: 智联招聘（zhilian）27 原生工具与 recruit-zhilian CLI 精
    - 同时调用 `recruit_job_prompt_get({ jobTitle: "<岗位名>", platform: "zhilian" })` → 获取「统一主画像 + 智联极简检索关键词」，与本轮派单补充要求合并作为唯一评审口径。
 3. **查额度（涉及付费搜索或打招呼前）**：`recruit_channel_quota({ platform: "zhilian" })`
    - **区分两个独立额度池**：推荐开聊（`talent`）与搜索开聊（`searchChat` / `freelyChat`）独立核算，不可混用。
-4. **找人（推荐 + 搜索双路）**：
-   - 优先 `recruit_channel_recommend` 扫平台推荐流（免费读列表）；
-   - 需要按核心技术词/学校/公司精准挖人时调 `recruit_channel_search`；
-   - 翻页沿游标用 `resume: true` 或递增 `pageNo`，不要原地重复抓同一页。
+4. **找人（三路并集零遗漏：推荐池 + 搜索「匹配优先」+ 搜索「综合排序」，纯按一轮一轮推进）**：
+   - **推荐池**：`recruit_channel_recommend` 扫平台推荐流（免费读列表；985/211 用 `schoolType: [1,2]`，应届届别用 `graduationYears: [{ minGraduationYear: 2027, maxGraduationYear: 2027 }]`，宿主机也会自动兼容 `schoolTypes`/`["2027"]`）；
+   - **搜索双通道（全岗位通用零遗漏）**：调用 `recruit_channel_search`，**每次只搜 1 个独立的特殊经验/核心技术短词**（如 `低温`、`超导`、`核磁`、`NMR`、`真空`、`STM32`、`FPGA`、`COMSOL`、`SolidWorks`），默认 **全国（`expectedCityIds: []`）+ 不限活跃 + `limit: 50` + `sort: "匹配优先"`**；
+   - **绝不因相关性降低提前停翻**：对同一关键词传 `resume: true`（或递增 `pageNo`）一轮一轮一直翻到 **硬见底（`hardExhausted: true` / 返回 0 人 / `pageNo * 50 >= totalCount`）**；
+   - **双排序互补补漏**：该词在 `匹配优先` 硬见底后，再以同词跑 `sort: "综合排序"` 通道（实测两者交集仅 ~23%，综合排序可补捞 ~40% 跨专业真对口人选），全程按 `uid` 自动去重；
+   - **触顶 1000 条自动切片**：若任一通道 `hit1000Cap: true`（`foundTotal > 1000`），按 **学历 → 工作年限 → 活跃时间** 逐级切片拆成 `< 1000` 子池，逐片扫到硬见底，绝不放弃 1000 之后的人！
 5. **读完整简历全文**：
    - 列表卡片只做宽召回初筛，凡可能达标或准备入台的候选人，必须调用 `recruit_channel_resume` 读取完整在线简历原文（`resumeText`）。
 6. **自动落盘入「校准台」**：
@@ -66,24 +68,30 @@ description: 智联招聘（zhilian）27 原生工具与 recruit-zhilian CLI 精
   - **严禁在 `filters` 中放**：`jobNumber`、`pageNo`、`pageSize`、`gender`、`minAge`/`maxAge`/`ageRange`（CLI 会直接拒收 `FILTER_SCOPE_OVERRIDE` / `UNRELATED_PERSONAL_FILTER`）。
 
 ### 2. 条件搜索：`recruit_channel_search`
-- **页码从 `1` 开始**（`pageNo: 1, 2, 3...`，`limit` 范围 `1~50`，默认 `20`）。
-- **必填**：`jobId`（`jobNumber`）+ `keyword`（核心检索词，如 `"电镜 硬件"` 或 `"电子光学"`）。
+- **页码从 `1` 开始**（`pageNo: 1, 2, 3...`，`limit` 范围 `1~50`，**默认 `50`**，读列表 0 扣简历查看额度）。
+- **必填**：`jobId`（`jobNumber`）+ `keyword`（**单个特殊经验/核心技术短词**，如 `"低温"`、`"超导"`、`"核磁"`、`"真空"`、`"STM32"`、`"模拟电路"`）。
+- **全岗位通用智联零遗漏法则（5 条消融实测铁律，适用任何岗位，纯按一轮一轮推进）**：
+  1. **一次只搜 1 个特殊经验短词**：每个岗位拆出一组独立的特殊经验/核心技术短词，**每次调用只传 1 个词**；需要覆盖多个方向时，等当前词双通道硬见底后再切下一个词（先搜 `"低温"` → 再搜 `"超导"` → 再搜 `"核磁"`），**严禁把多个词用空格/顿号拼在同一次 `keyword` 里**。
+  2. **严禁把结构化条件写进 `keyword`**：`硕士/博士/本科/校招/社招/27届/985/211/合肥/工程师/研发/方向` 一律走 `filters`，严禁混进 `keyword`。
+  3. **严禁长复合词与智联截断词**：6~8 字长复合词（如 `"低温超导磁体设计"`、`"超导磁体测试"`）会被智联拆碎并注入岗位泛职类词拉出百万无关人；`"离子阱"` 会被智联词库吞掉「阱」字截断成 `"离子"` 拉出锂离子电池。此类岗位必须拆成简历高频特殊经验短词（如 `"低温"`、`"超导"`、`"磁体"`、`"冷原子"`、`"量子"`、`"真空"`、`"激光"`、`"COMSOL"`）。
+  4. **全国广度 + 默认不限活跃 + 双排序互补并集**：宿主机默认 **全国（`expectedCityIds: []`）+ 不限活跃（`activeTime: "不限"`）+ `limit: 50` + `sort: "匹配优先"`**；跑完 `匹配优先` 硬见底后，**必补跑 `sort: "综合排序"` 通道**并按 `uid` 去重合并（实测两者交集仅 ~23%，各自独有 ~40% 真实对口人选）。
+  5. **绝不因相关性低提前停翻 + 超 1000 切片全扫**：**唯一算搜完标准 = 平台硬见底（`hardExhausted: true` / 返回 0 人 / `pageNo * limit >= totalCount`）**（实测 64% 真对口人藏在第 50 名甚至第 300~400 名之后！）；若任一通道触顶智联 `1000` 条上限（`hit1000Cap: true`），按 **学历（博士/硕士/本科）→ 工作年限 → 活跃时间（30天/180天/不限）** 逐级切片拆成 `< 1000` 子池一轮一轮逐片扫到硬见底，绝不搞「按天冷却/跳过第 1 页」。
 - 筛选条件放在 `input.filters` 内（严禁传未在白名单的字段；不确定时先调用 `recruit_channel_search({ platform: "zhilian", schemaOnly: true })`）：
 
 ```json
 {
   "platform": "zhilian",
   "jobId": "<jobNumber>",
-  "keyword": "硬件工程师 模拟电路",
+  "keyword": "低温",
   "pageNo": 1,
-  "limit": 20,
+  "limit": 50,
   "input": {
     "filters": {
-      "education": "本科及以上",
-      "schoolTypes": ["985", "211", "双一流"],
-      "isUnified": true,
-      "expectedCityIds": [664],
-      "activeTime": 30,
+      "education": "硕士及以上",
+      "schoolTypes": ["985"],
+      "expectedCityIds": [],
+      "activeTime": "不限",
+      "sort": "匹配优先",
       "filteringChatted": true
     }
   }

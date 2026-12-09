@@ -2987,6 +2987,12 @@ export function projectRecruitingSourcingOutput(
     if (dataObj.jobPrompt !== undefined && dataObj.jobPrompt !== null) {
       projectedData.jobPrompt = toLosslessJson(dataObj.jobPrompt)
     }
+    if (typeof dataObj.searchTip === 'string' && dataObj.searchTip.trim()) {
+      projectedData.searchTip = dataObj.searchTip.trim()
+    }
+    if (dataObj.keywordOptimization !== undefined && dataObj.keywordOptimization !== null) {
+      projectedData.keywordOptimization = toLosslessJson(dataObj.keywordOptimization)
+    }
 
     const effectivePlatform =
       typeof projectedData.platform === 'string' ? projectedData.platform : fallbackPlatform
@@ -3142,6 +3148,9 @@ export function buildRecruitingDshToolSpecs(
         blocks.push(
           `【翻页游标进度】累计已翻 ${pagesScanned} 页（累计见 ${totalItemsSeen} 人），hasMore=${String(hasMore)}；若本页初筛后合适人选不足，可直接传 resume: true 逐页续翻下一页。`
         )
+      }
+      if (typeof dataObj.searchTip === 'string' && dataObj.searchTip.trim()) {
+        blocks.push(`【搜索优化提示】${dataObj.searchTip.trim()}`)
       }
     }
 
@@ -3976,12 +3985,13 @@ export function buildRecruitingDshToolSpecs(
         },
         keyword: {
           type: 'string',
-          description: '可选：搜索关键词。'
+          description:
+            '可选：搜索关键词。全岗位通用策略：每次只传 1 个独立特殊经验/核心技术短词（如「低温」「超导」「核磁」「真空」「STM32」），严禁多词拼接或混入硕士/校招/27届/工程师等泛词；智联默认全国、不限活跃、每页 50 条、sort="匹配优先"（硬见底后请补跑 sort="综合排序" 去重并集，绝不因相关性低提前停翻）。'
         },
         input: {
           type: 'json',
           description:
-            '可选：平台搜索条件 JSON 对象。智联筛选项（如 education/educations/schoolTypes/schoolNatures/isUnified/expectedCityIds/workYears）可放 filters 内或平铺传入，宿主机均会自动规范化归入 filters。'
+            '可选：平台搜索条件 JSON 对象。智联筛选项（如 education/educations/schoolTypes/schoolNatures/isUnified/expectedCityIds/workYears/activeTime/sort）可放 filters 内或平铺传入，宿主机均会自动规范化归入 filters（智联默认 expectedCityIds=[]、activeTime="不限"、sort="匹配优先"）。'
         },
         limit: {
           type: 'integer',

@@ -1093,6 +1093,232 @@ const ZHILIAN_SCHOOL_NATURE_MAP: Readonly<Record<string, string>> = {
   overseas: 'OVERSEAS'
 }
 
+const ZHILIAN_KEYWORD_META_NOISE = new Set([
+  '硕士',
+  '博士',
+  '本科',
+  '大专',
+  '专科',
+  '研究生',
+  '硕博',
+  '硕士研究生',
+  '博士研究生',
+  '校招',
+  '社招',
+  '校园招聘',
+  '社会招聘',
+  '应届',
+  '应届生',
+  '毕业生',
+  '25届',
+  '26届',
+  '27届',
+  '28届',
+  '29届',
+  '2025届',
+  '2026届',
+  '2027届',
+  '2028届',
+  '2029届',
+  '25届硕士',
+  '26届硕士',
+  '27届硕士',
+  '28届硕士',
+  '2025届硕士',
+  '2026届硕士',
+  '2027届硕士',
+  '2028届硕士',
+  '25届博士',
+  '26届博士',
+  '27届博士',
+  '28届博士',
+  '985',
+  '211',
+  '双一流',
+  '985硕士',
+  '211硕士',
+  '统招',
+  '全日制',
+  '合肥',
+  '北京',
+  '上海',
+  '深圳',
+  '广州',
+  '杭州',
+  '南京',
+  '苏州',
+  '武汉',
+  '成都',
+  '西安'
+])
+
+const ZHILIAN_KEYWORD_GENERIC_ROLE_FILLERS = new Set([
+  '工程师',
+  '研发',
+  '开发',
+  '方向',
+  '岗位',
+  '职位',
+  '人员',
+  '人才',
+  '经验',
+  '相关',
+  '专业',
+  '系统'
+])
+
+export interface ZhilianKeywordSanitization {
+  keyword: string
+  original: string
+  strippedMetaTokens: string[]
+  deferredKeywords: string[]
+  changed: boolean
+}
+
+/**
+ * Enforces Zhilian HR best practice: ONE single concrete specialty/experience
+ * keyword per search call (e.g. `低温`, `超导`, `核磁`, `STM32`), stripping
+ * structured meta-noise (`硕士`, `校招`, `27届硕士`, `985`, etc.) and deferring
+ * extra keywords so the bot runs them one by one instead of polluting Zhilian's
+ * OR-expanded search recall.
+ */
+export function sanitizeZhilianSearchKeyword(raw: string): ZhilianKeywordSanitization {
+  const original = String(raw ?? '').trim()
+  if (!original) {
+    return {
+      keyword: '',
+      original: '',
+      strippedMetaTokens: [],
+      deferredKeywords: [],
+      changed: false
+    }
+  }
+
+  // Split on whitespace or Chinese/English list delimiters (preserve intact tokens like C++, C/C++, CP/MAS)
+  const rawTokens = original
+    .split(/(?:[\s、，,；;|]+|\s+\+\s+)+/)
+    .map((t) => t.trim())
+    .filter(Boolean)
+
+  if (rawTokens.length <= 1) {
+    const only = rawTokens[0] ?? original
+    return {
+      keyword: only,
+      original,
+      strippedMetaTokens: [],
+      deferredKeywords: [],
+      changed: only !== original
+    }
+  }
+
+  const strippedMetaTokens: string[] = []
+  const cleanedTokens: string[] = []
+  for (const token of rawTokens) {
+    const lower = token.toLowerCase()
+    if (
+      ZHILIAN_KEYWORD_META_NOISE.has(token) ||
+      ZHILIAN_KEYWORD_META_NOISE.has(lower) ||
+      /^(?:20)?2[4-9]届(?:硕|博|本|硕士|博士|本科|应届|应届生)?$/.test(token)
+    ) {
+      strippedMetaTokens.push(token)
+      continue
+    }
+    // Trim trailing "方向" suffix on multi-token phrases like "27届硕士、硬件方向" -> "硬件"
+    const normalizedToken =
+      token.length >= 4 && token.endsWith('方向') ? token.slice(0, -2) : token
+    if (normalizedToken !== token) {
+      strippedMetaTokens.push('方向')
+    }
+    if (normalizedToken) cleanedTokens.push(normalizedToken)
+  }
+
+  // Fallback if every token was noise: keep original trimmed first token
+  const afterMeta = cleanedTokens.length > 0 ? cleanedTokens : [rawTokens[0]!]
+
+  // Drop generic role fillers ("工程师", "研发", "系统", etc.) only when concrete specialty tokens exist
+  const concreteTokens: string[] = []
+  for (const token of afterMeta) {
+    if (afterMeta.length > 1 && ZHILIAN_KEYWORD_GENERIC_ROLE_FILLERS.has(token)) {
+      strippedMetaTokens.push(token)
+    } else {
+      concreteTokens.push(token)
+    }
+  }
+  const finalCandidates = concreteTokens.length > 0 ? concreteTokens : afterMeta
+  const dedupedCandidates = [...new Set(finalCandidates)]
+  const primary = dedupedCandidates[0]!
+  const deferredKeywords = dedupedCandidates.slice(1)
+
+  return {
+    keyword: primary,
+    original,
+    strippedMetaTokens: [...new Set(strippedMetaTokens)],
+    deferredKeywords,
+    changed: primary !== original
+  }
+}
+
+function normalizeZhilianGraduationYears(
+  value: unknown
+): Array<{ minGraduationYear: number; maxGraduationYear: number }> {
+  const result: Array<{ minGraduationYear: number; maxGraduationYear: number }> = []
+  const pushRange = (min: number, max: number) => {
+    if (!Number.isInteger(min) || !Number.isInteger(max) || min < 1990 || max > 2050) return
+    if (!result.some((r) => r.minGraduationYear === min && r.maxGraduationYear === max)) {
+      result.push({ minGraduationYear: min, maxGraduationYear: max })
+    }
+  }
+  const parseItem = (item: unknown) => {
+    if (item === undefined || item === null || item === '') return
+    if (Array.isArray(item)) {
+      for (const entry of item) parseItem(entry)
+      return
+    }
+    if (typeof item === 'object') {
+      const obj = item as Record<string, unknown>
+      const min = Number(obj.minGraduationYear ?? obj.min ?? obj.year)
+      const max = Number(obj.maxGraduationYear ?? obj.max ?? obj.year ?? min)
+      if (Number.isFinite(min) && Number.isFinite(max)) {
+        pushRange(Math.trunc(min), Math.trunc(max))
+      }
+      return
+    }
+    if (typeof item === 'number' && Number.isInteger(item)) {
+      const fullYear = item >= 20 && item <= 50 ? 2000 + item : item
+      pushRange(fullYear, fullYear)
+      return
+    }
+    const text = String(item).trim()
+    if (!text) return
+    if (text.startsWith('[') || text.startsWith('{')) {
+      try {
+        parseItem(JSON.parse(text))
+        return
+      } catch {
+        // fall through to regex parsing
+      }
+    }
+    const rangeMatch = /^(\d{4})\s*[-~至]\s*(\d{4})$/.exec(text)
+    if (rangeMatch) {
+      pushRange(Number(rangeMatch[1]), Number(rangeMatch[2]))
+      return
+    }
+    const fullYearMatch = /(20\d{2})/.exec(text)
+    if (fullYearMatch) {
+      const y = Number(fullYearMatch[1])
+      pushRange(y, y)
+      return
+    }
+    const shortYearMatch = /^(\d{2})(?:年毕业|届|年)?$/.exec(text)
+    if (shortYearMatch) {
+      const y = 2000 + Number(shortYearMatch[1])
+      pushRange(y, y)
+    }
+  }
+  parseItem(value)
+  return result
+}
+
 function splitToStringTokens(value: unknown): string[] {
   if (value === undefined || value === null) return []
   if (Array.isArray(value)) {
@@ -1207,11 +1433,43 @@ export function normalizeZhilianChannelInput(
     ) {
       top.keyword = mergedFilters.query.trim()
     }
+    if (typeof top.keyword === 'string' && top.keyword.trim()) {
+      const sanitized = sanitizeZhilianSearchKeyword(top.keyword)
+      if (sanitized.keyword) {
+        top.keyword = sanitized.keyword
+      }
+    }
   }
 
   // 4. Strip scope-override keys from filters
   for (const k of stripFromFilters) {
     delete mergedFilters[k]
+  }
+
+  // 4.5 Universal Zhilian zero-miss defaults on search:
+  // - Nationwide (`expectedCityIds: []`) unless caller explicitly scoped a city
+  // - Unlimited `activeTime` (`'不限'`) unless caller explicitly slices by activity
+  // - Default `sort: '匹配优先'` (RELEVANCE) for channel 1; explicit `'综合排序'` (COMPLEX) supported for channel 2
+  if (mode === 'search') {
+    if (mergedFilters['排序'] !== undefined) {
+      if (mergedFilters.sort === undefined) {
+        mergedFilters.sort = mergedFilters['排序']
+      }
+      delete mergedFilters['排序']
+    }
+    if (
+      mergedFilters.sort === undefined ||
+      mergedFilters.sort === null ||
+      (typeof mergedFilters.sort === 'string' && !mergedFilters.sort.trim())
+    ) {
+      mergedFilters.sort = '匹配优先'
+    }
+    if (mergedFilters.expectedCityIds === undefined) {
+      mergedFilters.expectedCityIds = []
+    }
+    if (mergedFilters.activeTime === undefined && mergedFilters.activeDays === undefined) {
+      mergedFilters.activeTime = '不限'
+    }
   }
 
   // 5. Normalize education aliases -> `education` / `educations`
@@ -1344,13 +1602,60 @@ export function normalizeZhilianChannelInput(
     }
   }
 
-  if (mode === 'recommend' && mergedFilters.schoolType !== undefined) {
-    const tokens = splitToStringTokens(mergedFilters.schoolType)
-    const codes = tokens
-      .map((t) => ZHILIAN_SCHOOL_LABEL_TO_CODE[t.toLowerCase()])
-      .filter((code): code is number => typeof code === 'number' && Number.isFinite(code))
-    if (codes.length > 0) {
-      mergedFilters.schoolType = [...new Set(codes)]
+  if (mode === 'recommend') {
+    // Recommend API ONLY honors numeric `schoolType` ([1]=985, [2]=211, [12]=双一流, [18]=海外, [-1]=不限)
+    // and silently drops `schoolTypes` / `schoolNatures`. Unify all school tier inputs into `schoolType`.
+    const rawRecommendSchoolTokens: string[] = [
+      ...splitToStringTokens(mergedFilters.schoolType),
+      ...splitToStringTokens(mergedFilters.schoolTypes),
+      ...splitToStringTokens(mergedFilters.schoolNatures)
+    ]
+    delete mergedFilters.schoolTypes
+    delete mergedFilters.schoolNatures
+    if (rawRecommendSchoolTokens.length > 0) {
+      const codes: number[] = []
+      let wantUnified = false
+      for (const token of rawRecommendSchoolTokens) {
+        const lower = token.toLowerCase()
+        if (token === '统招' || token === '全日制' || token === '统招全日制' || token === '全日制统招') {
+          wantUnified = true
+          continue
+        }
+        const code = ZHILIAN_SCHOOL_LABEL_TO_CODE[lower]
+        if (typeof code === 'number' && Number.isFinite(code)) {
+          codes.push(code)
+        }
+      }
+      if (codes.length > 0) {
+        mergedFilters.schoolType = [...new Set(codes)]
+      } else {
+        delete mergedFilters.schoolType
+      }
+      if (wantUnified && mergedFilters.isUnified === undefined) {
+        mergedFilters.isUnified = true
+      }
+    }
+
+    // Recommend API requires `graduationYears` as range objects `[{ minGraduationYear, maxGraduationYear }]`
+    if (mergedFilters.graduationYears !== undefined) {
+      const normalizedGrad = normalizeZhilianGraduationYears(mergedFilters.graduationYears)
+      if (normalizedGrad.length > 0) {
+        mergedFilters.graduationYears = normalizedGrad
+      } else {
+        delete mergedFilters.graduationYears
+      }
+    }
+  } else if (mergedFilters.graduationYears !== undefined) {
+    // Search API rejects top-level `graduationYears` in `filters`; graduation year ranges belong in `workYears`.
+    const normalizedGrad = normalizeZhilianGraduationYears(mergedFilters.graduationYears)
+    delete mergedFilters.graduationYears
+    if (normalizedGrad.length > 0) {
+      const existingWorkYears = Array.isArray(mergedFilters.workYears)
+        ? [...mergedFilters.workYears]
+        : mergedFilters.workYears !== undefined && mergedFilters.workYears !== null && mergedFilters.workYears !== ''
+          ? [mergedFilters.workYears]
+          : []
+      mergedFilters.workYears = [...existingWorkYears, ...normalizedGrad]
     }
   }
 
@@ -1519,6 +1824,18 @@ export class NodeCliRunner {
   private readonly zhilianConversationCache = new Map<
     string,
     { sourceFile: string; sourceIndex: number; jobNumber: string; sessionId: string }
+  >()
+  private readonly zhilianSearchCursors = new Map<
+    string,
+    {
+      lastPage: number
+      pageSize: number
+      totalCount: number | null
+      foundTotal: number | null
+      hardExhausted: boolean
+      hit1000Cap: boolean
+      sortMode: string
+    }
   >()
   private readonly zhilianResumeFileCache = new Map<string, string>()
   private readonly zhilianHistoryCache = new Map<
@@ -3195,12 +3512,92 @@ export class NodeCliRunner {
     }
 
     if (platform === 'zhilian') {
-      const zhilianInput = normalizeZhilianChannelInput('search', params.input, {
+      const rawKeyword =
+        params.keyword ??
+        (typeof params.input?.keyword === 'string'
+          ? params.input.keyword
+          : typeof params.input?.query === 'string'
+            ? params.input.query
+            : typeof (params.input?.filters as Record<string, unknown> | undefined)?.keyword === 'string'
+              ? String((params.input?.filters as Record<string, unknown>).keyword)
+              : '')
+      const kwSanitization = sanitizeZhilianSearchKeyword(rawKeyword)
+      const effectivePageSize = params.limit ?? 50
+      const baseNormalized = normalizeZhilianChannelInput('search', params.input, {
         jobNumber: jobId,
         pageNo: params.pageNo ?? 1,
-        pageSize: params.limit ?? 20,
+        pageSize: effectivePageSize,
         keyword: params.keyword
       })
+      const filtersObj =
+        baseNormalized.filters && typeof baseNormalized.filters === 'object'
+          ? (baseNormalized.filters as Record<string, unknown>)
+          : {}
+      const sortRaw = filtersObj.sort
+      const sortType =
+        typeof sortRaw === 'object' && sortRaw !== null
+          ? String((sortRaw as Record<string, unknown>).type ?? '').toUpperCase()
+          : String(sortRaw ?? '匹配优先').trim()
+      const isComplexSort = sortType === 'COMPLEX' || sortType === '综合排序'
+      const isRelevanceSort = sortType === 'RELEVANCE' || sortType === '匹配优先'
+      const sortMode = isComplexSort ? '综合排序' : isRelevanceSort ? '匹配优先' : sortType || '匹配优先'
+      const complementarySort = isComplexSort ? '匹配优先' : '综合排序'
+      const streamKey = JSON.stringify([
+        jobId,
+        String(baseNormalized.keyword ?? ''),
+        Object.keys(filtersObj)
+          .sort()
+          .map((k) => [k, filtersObj[k]])
+      ])
+      const prevCursor = this.zhilianSearchCursors.get(streamKey)
+      let effectivePageNo = params.pageNo ?? 1
+      if (params.resume === true && params.pageNo === undefined && prevCursor) {
+        if (prevCursor.hardExhausted) {
+          const exhaustedTip = `当前条件（词「${String(baseNormalized.keyword ?? '')}」· ${sortMode}）已硬见底（累计 ${prevCursor.lastPage} 页 / total=${prevCursor.totalCount ?? 0}），无需继续翻页；请补跑互补排序通道（sort: "${complementarySort}"）并按 uid 去重，若双排序均已硬见底则切换下一个独立特殊经验短词。`
+          const exhaustedPayload: Record<string, unknown> = {
+            platform: 'zhilian',
+            items: [],
+            count: 0,
+            pageNo: prevCursor.lastPage,
+            pageSize: prevCursor.pageSize,
+            totalCount: prevCursor.totalCount,
+            foundTotal: prevCursor.foundTotal,
+            hasMore: false,
+            exhausted: true,
+            hardExhausted: true,
+            hit1000Cap: prevCursor.hit1000Cap,
+            sortMode,
+            complementarySort,
+            searchTip: exhaustedTip
+          }
+          return {
+            ok: true,
+            exitCode: 0,
+            category: 'success',
+            data: exhaustedPayload,
+            errorCode: null,
+            errorMessage: null,
+            rawStdout: JSON.stringify(exhaustedPayload),
+            rawStderr: '',
+            signal: {
+              exitCode: 0,
+              category: 'success',
+              kind: 'none',
+              isRiskBlocked: false,
+              isAuthLost: false,
+              code: 'OK',
+              chineseReason: '已翻至平台硬见底'
+            },
+            durationMs: 0
+          }
+        }
+        effectivePageNo = prevCursor.lastPage + 1
+      }
+      const zhilianInput: Record<string, unknown> = {
+        ...baseNormalized,
+        pageNo: effectivePageNo,
+        pageSize: effectivePageSize
+      }
       const res = await withTempJsonInputFile('dsh-zl-search', zhilianInput, (filePath) =>
         this.runChannelCommand<Record<string, unknown>>(
           'zhilian',
@@ -3212,6 +3609,95 @@ export class NodeCliRunner {
         await this.persistZhilianArtifact(params.workspaceDir, 'search', res.data, {
           jobNumber: jobId
         })
+        if (res.data && typeof res.data === 'object' && !Array.isArray(res.data)) {
+          const dataRec = res.data as Record<string, unknown>
+          const respData =
+            dataRec.response &&
+            typeof dataRec.response === 'object' &&
+            (dataRec.response as Record<string, unknown>).data &&
+            typeof (dataRec.response as Record<string, unknown>).data === 'object'
+              ? ((dataRec.response as Record<string, unknown>).data as Record<string, unknown>)
+              : dataRec
+          const rawTotalVal = respData.total ?? respData.totalCount ?? dataRec.totalCount
+          const rawFoundVal = respData.foundTotal ?? dataRec.foundTotal
+          const totalCount =
+            rawTotalVal !== undefined && rawTotalVal !== null && rawTotalVal !== '' && Number.isFinite(Number(rawTotalVal))
+              ? Number(rawTotalVal)
+              : null
+          const foundTotal =
+            rawFoundVal !== undefined && rawFoundVal !== null && rawFoundVal !== '' && Number.isFinite(Number(rawFoundVal))
+              ? Number(rawFoundVal)
+              : null
+          const rawList = Array.isArray(respData.list)
+            ? respData.list
+            : Array.isArray(dataRec.items)
+              ? dataRec.items
+              : []
+          const hardExhausted =
+            rawList.length === 0 ||
+            (totalCount !== null && effectivePageNo * effectivePageSize >= totalCount)
+          const hasMore = !hardExhausted
+          const hit1000Cap =
+            (foundTotal !== null && foundTotal > 1000) || (totalCount !== null && totalCount >= 1000)
+
+          this.zhilianSearchCursors.set(streamKey, {
+            lastPage: effectivePageNo,
+            pageSize: effectivePageSize,
+            totalCount,
+            foundTotal,
+            hardExhausted,
+            hit1000Cap,
+            sortMode
+          })
+
+          dataRec.pageNo = effectivePageNo
+          dataRec.pageSize = effectivePageSize
+          if (totalCount !== null) dataRec.totalCount = totalCount
+          if (foundTotal !== null) dataRec.foundTotal = foundTotal
+          dataRec.hasMore = hasMore
+          dataRec.exhausted = hardExhausted
+          dataRec.hardExhausted = hardExhausted
+          dataRec.hit1000Cap = hit1000Cap
+          dataRec.sortMode = sortMode
+          dataRec.complementarySort = complementarySort
+
+          const tips: string[] = []
+          if (kwSanitization.changed) {
+            const parts: string[] = [
+              `已自动按全岗位通用智联策略精简为单一特殊经验短词：「${kwSanitization.original}」→「${kwSanitization.keyword}」`
+            ]
+            if (kwSanitization.strippedMetaTokens.length > 0) {
+              parts.push(`已剔除应走结构化 filters 的元词/泛词：${kwSanitization.strippedMetaTokens.join('、')}`)
+            }
+            if (kwSanitization.deferredKeywords.length > 0) {
+              parts.push(
+                `其余副词（${kwSanitization.deferredKeywords.join('、')}）请待当前词双排序硬见底后逐个单独检索`
+              )
+            }
+            tips.push(parts.join('；'))
+            dataRec.keywordOptimization = {
+              original: kwSanitization.original,
+              applied: kwSanitization.keyword,
+              strippedMetaTokens: kwSanitization.strippedMetaTokens,
+              deferredKeywords: kwSanitization.deferredKeywords
+            }
+          }
+          if (hit1000Cap) {
+            tips.push(
+              `当前通道触顶智联 1000 条展示上限（foundTotal=${foundTotal ?? '≥1000'}），请按「学历（博士/硕士/本科）→ 工作年限 → 活跃时间（30/180/不限）」切片拆成 <1000 子池逐片扫到硬见底，避免丢失 1000 名后人选。`
+            )
+          }
+          if (hardExhausted) {
+            tips.push(
+              `当前通道（${sortMode}）已真正翻到平台硬见底（第 ${effectivePageNo} 页 / total=${totalCount ?? rawList.length}）。若尚未跑互补排序通道，请以同一关键词调用 sort: "${complementarySort}" 补捞约 40% 跨专业人选并按 uid 去重；双通道均硬见底后再切下一个单一特殊经验短词。`
+            )
+          } else {
+            tips.push(
+              `当前第 ${effectivePageNo} 页（${sortMode}，total=${totalCount ?? '未知'}），尚未硬见底；严禁因中间几页相关性低提前停翻，传 resume: true 继续翻至 hardExhausted=true。`
+            )
+          }
+          dataRec.searchTip = tips.join(' | ')
+        }
       }
       return res
     }
