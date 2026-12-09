@@ -104,6 +104,10 @@ export interface SaveJobPromptPayload {
   feedbackCount?: number
 }
 
+export interface RecruitingPreferencesView {
+  dispatcherSummaryOnly: boolean
+}
+
 export interface CliStatusView {
   source: 'env' | 'user_updated' | 'custom' | 'bundled' | 'fallback'
   activePath: string
@@ -215,6 +219,10 @@ export interface RecruitingApiClient {
     sourceDir?: string
     resetToBundled?: boolean
   }) => Promise<CliUpdateResultView>
+  getPreferences?: () => Promise<RecruitingPreferencesView>
+  updatePreferences?: (
+    patch: Partial<RecruitingPreferencesView>
+  ) => Promise<RecruitingPreferencesView>
 }
 
 async function fetchJsonEnvelope<T>(
@@ -458,6 +466,20 @@ export function createFetchRecruitingApiClient(
       fetchJsonEnvelope<CliUpdateResultView>(fetchImpl, `${prefix}/api/recruiting/cli/update`, {
         method: 'POST',
         body: JSON.stringify(payload)
-      })
+      }),
+    getPreferences: () =>
+      fetchJsonEnvelope<RecruitingPreferencesView>(
+        fetchImpl,
+        `${prefix}/api/recruiting/preferences`
+      ),
+    updatePreferences: (patch) =>
+      fetchJsonEnvelope<RecruitingPreferencesView>(
+        fetchImpl,
+        `${prefix}/api/recruiting/preferences`,
+        {
+          method: 'PATCH',
+          body: JSON.stringify(patch)
+        }
+      )
   }
 }

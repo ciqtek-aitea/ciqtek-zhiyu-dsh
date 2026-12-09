@@ -425,6 +425,8 @@ export interface RecruitingPluginConfig {
   deviceId: string
   deviceName: string
   liepinSessionPath: string
+  /** 是否强制由招聘总控 @zp 统一汇总回复（开启后禁止专员直接气泡回复用户，默认 true） */
+  dispatcherSummaryOnly: boolean
 }
 
 export interface NormalizedCookie {

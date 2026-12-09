@@ -221,7 +221,8 @@ export const recruitingPluginConfigSchema = z.object({
   defaultCandidateLimit: z.number().int().min(5).max(30),
   deviceId: z.string().min(1),
   deviceName: z.string().min(1),
-  liepinSessionPath: z.string().min(1)
+  liepinSessionPath: z.string().min(1),
+  dispatcherSummaryOnly: z.boolean().default(true)
 })
 
 export const jobPromptPlatformSchema = z.enum(['liepin', 'boss', 'zhilian', '51job', 'all'])

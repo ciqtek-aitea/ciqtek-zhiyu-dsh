@@ -247,7 +247,7 @@ export interface DshToolsModuleLike {
  * Concise recruiting system prompt injected into DSH Agent Loop via `ctx.systemPrompt.section`.
  * Guides DSH Agent to use the 10 native `recruit_*` read-only/local tools, respect saved 「岗位提示词」 and SQLite resumable pagination cursors, and preserve Strategy 2 & zero-write redlines.
  */
-export const RECRUITING_SYSTEM_PROMPT = [
+const RECRUITING_SYSTEM_PROMPT_BASE = [
   '## 知遇 · AI 招聘工作台操作规范（四平台统一完整读写 + 附件原件自动入库 + 岗位提示词优先 + 先读全文再打招呼 + 分批增量落盘 + 审阅台强制关联 + 抗上下文膨胀 + 策略 2 原件门禁）',
   '1. 四平台（猎聘 `liepin` / BOSS直聘 `boss` / 智联招聘 `zhilian` / 前程无忧 `51job`）均已启用持久化内置浏览器与完整原生工具集（共 27 个工具，跨平台统一传 `platform: "liepin" | "boss" | "zhilian" | "51job"`）：只读与下载工具包括 `recruit_channel_whoami`、`recruit_channel_jobs`、`recruit_channel_quota`、`recruit_channel_recommend`、`recruit_channel_search`、`recruit_channel_inbox`、`recruit_channel_conversations`、`recruit_channel_history`、`recruit_channel_resume`、`recruit_channel_attachments`、`recruit_channel_download`、`recruit_channel_cursors`；受控沟通写工具包括 `recruit_channel_request_attachment`、`recruit_channel_send`、`recruit_channel_greet`、`recruit_channel_mark_read`（均默认 `execute: false` 预览，仅按用户明确指令传 `execute: true`）；审阅台工具包括 `recruit_round_save_review`、`recruit_job_prompt_get`、`recruit_workbench_import_resumes`（原 8 个 `recruit_liepin_*` 工具保持 100% 兼容）。',
   '2. 遵循用户明确指令（附件简历 vs 在线简历）与会话默认自动标已读：严格按用户任务目标执行——若用户明确要求收集/导入「附件简历原件」（PDF/Word），先调用 `recruit_channel_attachments` 核查已收附件，再调用 `recruit_channel_download` 下载原件（自动校验 SHA-256 并无损入库到「招聘审阅台」解锁 PDF 原件视图与知遇推送），若用户要求向候选人索要附件则调用 `recruit_channel_request_attachment`；若用户要求抓取/审阅「在线简历」，则调用 `recruit_channel_resume`；绝不擅自拦截或替代用户指定的抓取类型。另：CLI 封装层已默认开启「处理聊天即自动标已读」——只要成功调用单会话聊天工具（`recruit_channel_history` / `recruit_channel_attachments` / `recruit_channel_download` / `recruit_channel_request_attachment` / `recruit_channel_send`），宿主机即像真人点进聊天窗口一样默认自动把该会话未读消息置为已读（猎聘/BOSS/智联自动生效并回传 `autoMarkRead`；前程无忧因上游 CLI 暂未暴露 `mark-read` 自动跳过不报错），无需用户提示也无需重复手动调用 `recruit_channel_mark_read`。',
@@ -257,7 +257,49 @@ export const RECRUITING_SYSTEM_PROMPT = [
   '6. 审阅台分批增量落盘规范：`recruit_round_save_review` 默认按 `uid` 增量合并落盘（`mergeMode: "merge"`，传对应 `platform`），绝不覆盖同轮已保存候选人；每次调用最多落盘 5 位候选人（建议 3–5 人/批分批保存），严禁一次性塞入 10–20 人导致模型输出 token 截断！',
   '7. 严守 4 条全平台底层红线：① 严禁通过任何工具或代码反向写入浏览器 Cookie（`cookies.set` / `setCookies`）；② 严禁仅凭卡片摘要打招呼，四平台所有 `recruit_channel_greet` / `greet --execute` / `contact-batch --execute` / `round contacts --execute` 必须先读取并归档对应平台候选人完整在线简历全文（否则插件硬拦截 `LIEPIN_FULL_RESUME_REQUIRED_BEFORE_GREET` / `BOSS_FULL_RESUME_REQUIRED_BEFORE_GREET` / `ZHILIAN_FULL_RESUME_REQUIRED_BEFORE_GREET` / `51JOB_FULL_RESUME_REQUIRED_BEFORE_GREET`）；③ 审阅台落盘每条 `sourceQuote` 必须逐字摘自简历原文，未体现的学历/院校/年限写入 `gaps` 标明「简历未体现/待核实」，绝不编造；④ 知遇推送（`screening_upload_batch` / `screening_upload_material`）严禁静默调用，须由 HR 在「招聘审阅台」经策略 2 本人原件门禁预览确认后触发。',
   '8. 对 HR 的极简业务汇报铁律：① 结论先行，默认 ≤ 5 行说清结果与卡点，不写长篇工程流水账；② 只说业务人话，正文严禁吐出 `requestId`、`jobId`、`execute: true`、接口分页限制、本地预算公式、元数据、UUID 等底层细节；③ 登录正常与额度无变化时不报平安，严禁附带「另外说明：本次未评分/未打招呼/未落盘」类免责声明；④ 全量明细与原文依据沉淀在「校准台」，聊天里只提 Top 3~5 或关键名单，HR 追问再展开；⑤ 结尾给 1 句顺手的下一步主动建议。'
-].join('\n')
+] as const
+
+export function buildRecruitingSystemPrompt(dispatcherSummaryOnly: boolean): string {
+  const modeLine = dispatcherSummaryOnly
+    ? '9. 总控统一回复模式（当前已开启）：每次调用 `bot_send_message` 派单给任何专员（哪怕只派 1 位）一律显式传入 `report_to: "me"`，禁止专员直接气泡回复用户；多路并行未齐前静默输出 `NO_REPLY`，收齐专员内部汇报后统一由招聘总控 `@zp` 用极简 HR 业务人话总结回复给用户。'
+    : '9. 总控统一回复模式（当前已关闭）：单专员派单可按默认直接由专员回复用户（无需强制传 `report_to: "me"`）；仅在需要跨平台合并多份结果时传 `report_to: "me"`。'
+  return [...RECRUITING_SYSTEM_PROMPT_BASE, modeLine].join('\n')
+}
+
+export const RECRUITING_SYSTEM_PROMPT = buildRecruitingSystemPrompt(true)
+
+export function evaluateDispatcherReplyModeGuard(
+  toolName: string,
+  args: Record<string, unknown> | undefined,
+  dispatcherSummaryOnly: boolean
+): { allowed: true } | { allowed: false; code: string; reason: string } {
+  if (!dispatcherSummaryOnly || toolName !== 'bot_send_message' || !args) {
+    return { allowed: true }
+  }
+  const toRaw = typeof args.to === 'string' ? args.to.trim() : ''
+  if (!toRaw) {
+    return { allowed: true }
+  }
+  const toHandle = toRaw.replace(/^@+/, '').toLowerCase()
+  if (toHandle === 'zp' || toRaw === '招聘总控') {
+    return { allowed: true }
+  }
+  const hasStatus = typeof args.status === 'string' && args.status.trim().length > 0
+  const hasTicket = typeof args.ticket === 'string' && args.ticket.trim().length > 0
+  if (hasStatus || hasTicket) {
+    return { allowed: true }
+  }
+  const reportTo = typeof args.report_to === 'string' ? args.report_to.trim().toLowerCase() : ''
+  if (reportTo === 'me') {
+    return { allowed: true }
+  }
+  return {
+    allowed: false,
+    code: 'DISPATCHER_SUMMARY_ONLY_REQUIRES_REPORT_TO_ME',
+    reason:
+      '当前用户已开启「总控统一回复」模式（禁止专员直接气泡回复用户）。请立即用相同内容重新调用 bot_send_message，并显式传入 report_to: "me"，待专员内部回报后由招聘总控 @zp 统一用极简 HR 业务人话总结回复。'
+  }
+}
 
 /** Strict DSH ValueSchemaSpec for CLI tool outputs (explicit `additionalProperties: false`). */
 export const CLI_RESULT_OUTPUT_SCHEMA: DshValueSchemaSpec = {
@@ -5590,6 +5632,24 @@ export async function apply(
               ? (exec.arguments as Record<string, unknown>)
               : undefined
 
+          // User-configurable「总控统一回复」guard: when enabled, enforce `report_to: "me"` on new specialist delegations
+          const replyModeDecision = evaluateDispatcherReplyModeGuard(
+            exec.name,
+            argObj,
+            host.configStore.getDispatcherSummaryOnlySync()
+          )
+          if (!replyModeDecision.allowed) {
+            return {
+              kind: 'deny',
+              reason: replyModeDecision.reason,
+              info: {
+                name: 'RecruitingPolicyError',
+                code: replyModeDecision.code,
+                reason: replyModeDecision.reason
+              }
+            }
+          }
+
           const decision = await evaluatePreExecuteGuard(exec.name, argObj, host.coordinator)
           if (!decision.allowed) {
             return {
@@ -6058,20 +6118,34 @@ export async function apply(
     )
   })
 
-  // 5. Optional `systemPrompt` injection: concise read-only & Strategy 2 recruiting policy
+  // 5. Optional `systemPrompt` injection: concise read-only, Strategy 2 & dynamic dispatcher-summary-only policy
   ctx.inject(['systemPrompt'], (promptCtx) => {
     const systemPrompt = promptCtx.systemPrompt
     if (!systemPrompt) return
-    promptCtx.effect(
-      () =>
-        systemPrompt.section({
+    promptCtx.effect(() => {
+      let currentMode = host.configStore.getDispatcherSummaryOnlySync()
+      let disposeSection = systemPrompt.section({
+        name: 'recruiting:policy',
+        order: 100,
+        text: buildRecruitingSystemPrompt(currentMode),
+        interpolate: false
+      })
+      const unsubConfig = host.configStore.onConfigChange((nextCfg) => {
+        if (nextCfg.dispatcherSummaryOnly === currentMode) return
+        currentMode = nextCfg.dispatcherSummaryOnly
+        disposeSection()
+        disposeSection = systemPrompt.section({
           name: 'recruiting:policy',
           order: 100,
-          text: RECRUITING_SYSTEM_PROMPT,
+          text: buildRecruitingSystemPrompt(currentMode),
           interpolate: false
-        }),
-      'recruiting: system prompt section'
-    )
+        })
+      })
+      return () => {
+        unsubConfig()
+        disposeSection()
+      }
+    }, 'recruiting: system prompt section')
   })
 
   // 6. Clean disposal on plugin unload / hot reload

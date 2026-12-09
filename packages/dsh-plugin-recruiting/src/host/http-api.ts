@@ -801,6 +801,26 @@ export function createRecruitingHttpRouter(
           return jsonOk({ ok: true, data: status, ...status })
         }
 
+        if (method === 'GET' && cleanPath === '/api/recruiting/preferences') {
+          const cfg = await configStore.getConfig()
+          const prefs = { dispatcherSummaryOnly: cfg.dispatcherSummaryOnly }
+          return jsonOk({ ok: true, data: prefs, ...prefs })
+        }
+
+        if (method === 'PATCH' && cleanPath === '/api/recruiting/preferences') {
+          const bodySchema = z.object({
+            dispatcherSummaryOnly: z.boolean().optional()
+          })
+          const parsed = bodySchema.parse(req.body ?? {})
+          const updated = await configStore.updateConfig({
+            ...(parsed.dispatcherSummaryOnly !== undefined
+              ? { dispatcherSummaryOnly: parsed.dispatcherSummaryOnly }
+              : {})
+          })
+          const prefs = { dispatcherSummaryOnly: updated.dispatcherSummaryOnly }
+          return jsonOk({ ok: true, data: prefs, ...prefs })
+        }
+
         return jsonError(404, 'ROUTE_NOT_FOUND', `未匹配路由：${method} ${cleanPath}`)
       } catch (err) {
         return mapErrorToResponse(err)

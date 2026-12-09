@@ -23,6 +23,7 @@ import {
 export { resolveBundledRecruitingSkillsPath }
 
 export type RoundChangeListener = (round: ReviewRoundFile) => void
+export type ConfigChangeListener = (config: RecruitingPluginConfig) => void
 
 export interface ConfigStoreOptions {
   hrWorkspace?: string
@@ -67,6 +68,8 @@ export class ConfigStore {
   private readonly watchers = new Map<string, fsSync.FSWatcher>()
   private readonly debounceTimers = new Map<string, NodeJS.Timeout>()
   private readonly roundListeners = new Set<RoundChangeListener>()
+  private readonly configListeners = new Set<ConfigChangeListener>()
+  private cachedDispatcherSummaryOnly = true
 
   constructor(options: ConfigStoreOptions = {}) {
     this.hrWorkspace =
@@ -78,6 +81,40 @@ export class ConfigStore {
     this.defaultLiepinSessionPath =
       options.defaultLiepinSessionPath ??
       path.join(os.homedir(), '.local', 'share', 'recruiting-skills', 'sessions', 'liepin.json')
+    this.hydrateCachedPreferencesSync()
+  }
+
+  private hydrateCachedPreferencesSync(): void {
+    try {
+      const raw = fsSync.readFileSync(this.getConfigPath(), 'utf8')
+      const parsed = JSON.parse(raw) as Record<string, unknown>
+      if (typeof parsed.dispatcherSummaryOnly === 'boolean') {
+        this.cachedDispatcherSummaryOnly = parsed.dispatcherSummaryOnly
+      }
+    } catch {
+      // Keep default `true` when config file does not exist yet
+    }
+  }
+
+  getDispatcherSummaryOnlySync(): boolean {
+    return this.cachedDispatcherSummaryOnly
+  }
+
+  onConfigChange(listener: ConfigChangeListener): () => void {
+    this.configListeners.add(listener)
+    return () => {
+      this.configListeners.delete(listener)
+    }
+  }
+
+  private emitConfigChange(config: RecruitingPluginConfig): void {
+    for (const listener of this.configListeners) {
+      try {
+        listener(config)
+      } catch {
+        // Ignore subscriber errors
+      }
+    }
   }
 
   getHrWorkspace(): string {
@@ -122,7 +159,8 @@ export class ConfigStore {
       defaultCandidateLimit: 10,
       deviceId: `dsh-wb-${randomUUID()}`,
       deviceName: hostname,
-      liepinSessionPath: this.defaultLiepinSessionPath
+      liepinSessionPath: this.defaultLiepinSessionPath,
+      dispatcherSummaryOnly: true
     }
   }
 
@@ -160,9 +198,15 @@ export class ConfigStore {
         liepinSessionPath:
           typeof parsed.liepinSessionPath === 'string'
             ? parsed.liepinSessionPath
-            : defaults.liepinSessionPath
+            : defaults.liepinSessionPath,
+        dispatcherSummaryOnly:
+          typeof parsed.dispatcherSummaryOnly === 'boolean'
+            ? parsed.dispatcherSummaryOnly
+            : defaults.dispatcherSummaryOnly
       }
-      return recruitingPluginConfigSchema.parse(merged)
+      const validated = recruitingPluginConfigSchema.parse(merged)
+      this.cachedDispatcherSummaryOnly = validated.dispatcherSummaryOnly
+      return validated
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
         const defaults = this.createDefaultConfig()
@@ -179,6 +223,8 @@ export class ConfigStore {
       attachmentPolicy: 'original-attachment-only'
     })
     await atomicWriteJson0600(this.getConfigPath(), validated)
+    this.cachedDispatcherSummaryOnly = validated.dispatcherSummaryOnly
+    this.emitConfigChange(validated)
     return validated
   }
 

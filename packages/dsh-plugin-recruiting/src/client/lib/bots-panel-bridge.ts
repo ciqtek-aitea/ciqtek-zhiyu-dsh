@@ -13,6 +13,7 @@ export const BOTS_CALIBRATION_TILE_ATTR = 'data-dsh-bots-recruiting-calibration-
 export const BOTS_CALIBRATION_PANE_ATTR = 'data-dsh-bots-recruiting-calibration-pane'
 export const BOTS_SUITE_TILE_ATTR = 'data-dsh-bots-recruiting-entry'
 export const BOTS_MORE_TOGGLE_ATTR = 'data-dsh-bots-recruiting-more-toggle'
+export const BOTS_SUMMARY_TOGGLE_ATTR = 'data-dsh-bots-recruiting-summary-toggle'
 export const BOTS_CLI_UPDATE_ATTR = 'data-dsh-bots-recruiting-cli-update'
 export const BOTS_RAIL_HEAD_SELECTOR = '[data-dsh-bots-rail-head]'
 export const BOTS_WINDOW_DRAG_STRIP_ATTR = 'data-dsh-bots-window-drag-strip'
@@ -603,6 +604,9 @@ export function installBotsPanelCalibrationBridge(
   const dotSpans = new Map<Exclude<EmbeddedRecruitingView, 'none' | 'calibration'>, HTMLSpanElement>()
   let calibrationBadgeSpan: HTMLSpanElement | null = null
   let moreToggleButton: HTMLButtonElement | null = null
+  let summaryToggleButton: HTMLButtonElement | null = null
+  let dispatcherSummaryOnly = true
+  let summarySaving = false
   let cliUpdateButton: HTMLButtonElement | null = null
   let cliUpdating = false
   let cliStatusHint = '更新四平台 CLI'
@@ -635,7 +639,9 @@ export function installBotsPanelCalibrationBridge(
     moreToggleButton.replaceChildren()
 
     const label = document.createElement('span')
-    label.textContent = moreExpanded ? '收起管理入口' : '更多管理（动态 · 用量 · 记忆 · 应用 · 模板）'
+    label.textContent = moreExpanded
+      ? '收起管理入口'
+      : '更多管理（总控回复 · CLI · 动态 · 用量…）'
     label.style.flex = '1'
     label.style.minWidth = '0'
     label.style.overflow = 'hidden'
@@ -650,6 +656,9 @@ export function installBotsPanelCalibrationBridge(
     chev.append(buildChevronSvg(moreExpanded))
 
     moreToggleButton.append(label, chev)
+    if (summaryToggleButton) {
+      summaryToggleButton.style.display = moreExpanded ? 'flex' : 'none'
+    }
     if (cliUpdateButton) {
       cliUpdateButton.style.display = moreExpanded ? 'flex' : 'none'
     }
@@ -816,6 +825,8 @@ export function installBotsPanelCalibrationBridge(
     dotSpans.clear()
     moreToggleButton?.remove()
     moreToggleButton = null
+    summaryToggleButton?.remove()
+    summaryToggleButton = null
     cliUpdateButton?.remove()
     cliUpdateButton = null
     calibrationBadgeSpan = null
@@ -942,13 +953,119 @@ export function installBotsPanelCalibrationBridge(
     nav.append(moreBtn)
     moreToggleButton = moreBtn
 
+    // 2a. User-controlled「总控统一回复」switch inside expanded「更多管理」(zero upstream edits, instant effect)
+    const summaryBtn = document.createElement('button')
+    summaryBtn.type = 'button'
+    summaryBtn.className = 'dshb-row'
+    summaryBtn.setAttribute(BOTS_SUMMARY_TOGGLE_ATTR, 'true')
+    summaryBtn.setAttribute('role', 'switch')
+    summaryBtn.style.gridColumn = '1 / -1'
+    summaryBtn.style.order = '15'
+    summaryBtn.style.padding = '5px 8px'
+    summaryBtn.style.minHeight = '28px'
+    summaryBtn.style.fontSize = '11.5px'
+    summaryBtn.style.color = 'var(--dshb-fg, #e6e8ec)'
+    summaryBtn.style.display = moreExpanded ? 'flex' : 'none'
+    summaryBtn.style.alignItems = 'center'
+    summaryBtn.style.justifyContent = 'space-between'
+    summaryBtn.style.gap = '6px'
+
+    const renderSummaryToggleBtn = () => {
+      if (!summaryToggleButton) return
+      summaryToggleButton.setAttribute('aria-checked', dispatcherSummaryOnly ? 'true' : 'false')
+      summaryToggleButton.setAttribute(
+        'data-summary-only',
+        dispatcherSummaryOnly ? 'true' : 'false'
+      )
+      summaryToggleButton.title = dispatcherSummaryOnly
+        ? '已开启：专员完成任务只向 @zp 汇报，不直接弹出专员气泡，全部由「招聘总控 @zp」统一总结回复（点击切换，下一条消息立即生效）'
+        : '已关闭：单专员任务完成后由对应专员直接回复在对话里（点击开启「总控统一回复」，下一条消息立即生效）'
+      summaryToggleButton.replaceChildren()
+
+      const titleSpan = document.createElement('span')
+      titleSpan.textContent = '总控统一回复'
+      titleSpan.style.flex = '1'
+      titleSpan.style.minWidth = '0'
+      titleSpan.style.textAlign = 'left'
+      titleSpan.style.overflow = 'hidden'
+      titleSpan.style.textOverflow = 'ellipsis'
+      titleSpan.style.whiteSpace = 'nowrap'
+
+      const pill = document.createElement('span')
+      pill.textContent = summarySaving ? '保存中…' : dispatcherSummaryOnly ? '已开启' : '已关闭'
+      pill.style.flex = 'none'
+      pill.style.fontSize = '10.5px'
+      pill.style.fontWeight = '600'
+      pill.style.padding = '1px 7px'
+      pill.style.borderRadius = '999px'
+      if (dispatcherSummaryOnly) {
+        pill.style.background = 'rgba(48, 164, 108, 0.16)'
+        pill.style.color = '#30a46c'
+        pill.style.border = '1px solid rgba(48, 164, 108, 0.35)'
+      } else {
+        pill.style.background = 'rgba(138, 144, 155, 0.14)'
+        pill.style.color = 'var(--dshb-muted, #8a909b)'
+        pill.style.border = '1px solid rgba(138, 144, 155, 0.28)'
+      }
+      summaryToggleButton.append(titleSpan, pill)
+    }
+
+    const refreshSummaryPref = () => {
+      if (!options.apiClient.getPreferences) return
+      void options.apiClient
+        .getPreferences()
+        .then((prefs) => {
+          if (disposed || summarySaving) return
+          if (typeof prefs?.dispatcherSummaryOnly === 'boolean') {
+            dispatcherSummaryOnly = prefs.dispatcherSummaryOnly
+            renderSummaryToggleBtn()
+          }
+        })
+        .catch(() => undefined)
+    }
+
+    summaryBtn.addEventListener('click', (ev) => {
+      ev.stopPropagation()
+      if (summarySaving) return
+      const prev = dispatcherSummaryOnly
+      const next = !prev
+      dispatcherSummaryOnly = next
+      if (!options.apiClient.updatePreferences) {
+        renderSummaryToggleBtn()
+        return
+      }
+      summarySaving = true
+      summaryBtn.disabled = true
+      renderSummaryToggleBtn()
+      void options.apiClient
+        .updatePreferences({ dispatcherSummaryOnly: next })
+        .then((saved) => {
+          if (disposed) return
+          dispatcherSummaryOnly = Boolean(saved?.dispatcherSummaryOnly)
+        })
+        .catch(() => {
+          if (disposed) return
+          dispatcherSummaryOnly = prev
+        })
+        .finally(() => {
+          if (disposed) return
+          summarySaving = false
+          summaryBtn.disabled = false
+          renderSummaryToggleBtn()
+        })
+    })
+    nav.append(summaryBtn)
+    summaryToggleButton = summaryBtn
+    renderSummaryToggleBtn()
+    refreshSummaryPref()
+
     // 2b. Compact one-click「更新四平台 CLI」entry inside expanded「更多管理」(zero clutter when collapsed)
     const cliBtn = document.createElement('button')
     cliBtn.type = 'button'
     cliBtn.className = 'dshb-row'
     cliBtn.setAttribute(BOTS_CLI_UPDATE_ATTR, 'true')
     cliBtn.style.gridColumn = '1 / -1'
-    cliBtn.style.order = '15'
+    cliBtn.style.order = '16'
     cliBtn.style.padding = '5px 8px'
     cliBtn.style.minHeight = '28px'
     cliBtn.style.fontSize = '11.5px'
