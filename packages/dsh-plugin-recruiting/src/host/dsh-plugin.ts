@@ -23,6 +23,7 @@ import type {
   DshSettingsServiceLike
 } from './services/job-prompt-generator.js'
 import type { SourcingActivityHandle } from './services/capture-batch-store.js'
+import type { BeisenWorkflowGroup } from './services/beisen-service.js'
 import {
   hasValidRecruitingCliDirSync,
   resolveActiveRecruitingSkillsPathSync
@@ -4865,6 +4866,195 @@ export function buildRecruitingDshToolSpecs(
       presentCall: (args) => ({
         card: 'generic',
         title: args.execute === true ? '更新四平台协议 CLI' : '检查四平台协议 CLI 版本',
+        kind: 'other',
+        rawInput: args
+      })
+    },
+    {
+      name: 'recruit_beisen_list_actions',
+      description:
+        '列出北森招聘 OpenAPI 全流程动作清单（181 个官方接口，按 demand/sourcing/channels/screening/interview/offer/configuration 分组），返回每个动作的读写属性、HITL 审批级别与验收证据状态。',
+      environment: 'independent',
+      timeoutMs: 30_000,
+      isConcurrencySafe: () => true,
+      parameters: {
+        workflow: {
+          type: 'string',
+          enum: ['demand', 'sourcing', 'channels', 'screening', 'interview', 'offer', 'configuration'],
+          description: '可选：按北森招聘流程分组筛选。'
+        },
+        keyword: {
+          type: 'string',
+          description: '可选：按动作英文名或中文名称模糊筛选。'
+        },
+        writeOnly: {
+          type: 'boolean',
+          description: '可选：仅列出写操作动作。'
+        }
+      },
+      output: {
+        schema: {
+          type: 'object',
+          additionalProperties: false,
+          properties: {
+            ok: { type: 'boolean', required: true },
+            total: { type: 'integer', required: true },
+            configured: { type: 'boolean', required: true },
+            actions: { type: 'json', required: true }
+          }
+        },
+        render: renderJsonText
+      },
+      execute: async (args) => {
+        const wf =
+          typeof args.workflow === 'string' && args.workflow.trim()
+            ? (args.workflow.trim() as BeisenWorkflowGroup)
+            : undefined
+        const keyword = typeof args.keyword === 'string' ? args.keyword : undefined
+        const writeOnly = args.writeOnly === true
+        const actions = host.beisenService.listActions({ workflow: wf, keyword, writeOnly })
+        const status = await host.beisenService.getStatus()
+        return {
+          ok: true,
+          total: actions.length,
+          configured: status.configured,
+          actions: JSON.parse(JSON.stringify(actions)) as DshJsonValue
+        }
+      },
+      presentCall: (args) => ({
+        card: 'generic',
+        title: `查询北森流程动作${typeof args.workflow === 'string' ? `（${args.workflow}）` : ''}`,
+        kind: 'other',
+        rawInput: args
+      })
+    },
+    {
+      name: 'recruit_beisen_describe',
+      description:
+        '查看指定北森 OpenAPI 动作的精确参数契约、字段 schema、官方警告、限流、HITL 门禁级别与验收状态。调用任何北森写接口前必须先调用本工具确认精确参数。',
+      environment: 'independent',
+      timeoutMs: 30_000,
+      isConcurrencySafe: () => true,
+      parameters: {
+        action: {
+          type: 'string',
+          required: true,
+          description: '北森 OpenAPI 动作名称（如 ArrangeSingleInterview、CreateOfferInfo、SendOffer、TransferPhase）。'
+        }
+      },
+      output: {
+        schema: {
+          type: 'object',
+          additionalProperties: false,
+          properties: {
+            ok: { type: 'boolean', required: true },
+            action: { type: 'string', required: true },
+            hitlTier: { type: 'string', required: true },
+            schema: { type: 'json', required: true }
+          }
+        },
+        render: renderJsonText
+      },
+      execute: async (args) => {
+        const actionName = String(args.action ?? '').trim()
+        if (!actionName) {
+          throw new ToolArgsErrorCtor(['action: 北森动作名不能为空'])
+        }
+        const detail = host.beisenService.describeAction(actionName)
+        return {
+          ok: true,
+          action: detail.action,
+          hitlTier: detail.hitlTier,
+          schema: JSON.parse(JSON.stringify(detail)) as DshJsonValue
+        }
+      },
+      presentCall: (args) => ({
+        card: 'generic',
+        title: `查看北森接口契约：${String(args.action ?? '')}`,
+        kind: 'other',
+        rawInput: args
+      })
+    },
+    {
+      name: 'recruit_beisen_call',
+      description:
+        '调用北森 OpenAPI 招聘流程接口（仅允许官方 https://openapi.italent.cn）。只读动作直接返回数据；写操作默认 executeWrite=false 仅做参数校验与预览；查重/入库/转阶段/无对外通知的面试与 Offer 草稿传 executeWrite=true + purpose 可自动执行；真发面试邀约通知、SendOffer、SendInfoCollection、正式 Entry、黑名单与主数据变更受代码级 HITL 硬门禁保护，必须经 HR 明确确认后传 confirmedByUser=true 才可执行。',
+      environment: 'independent',
+      timeoutMs: 60_000,
+      isConcurrencySafe: () => false,
+      parameters: {
+        action: {
+          type: 'string',
+          required: true,
+          description: '北森 OpenAPI 动作名称（先由 recruit_beisen_list_actions / recruit_beisen_describe 确认）。'
+        },
+        params: {
+          type: 'json',
+          description: '请求参数（对象或数组，日期须统一使用 Asia/Shanghai 裸格式 YYYY-MM-DDTHH:mm:ss，严禁混用 UTC Z）。'
+        },
+        query: {
+          type: 'json',
+          description: '可选：当 params 为数组但接口同时需要 query 参数时传入。'
+        },
+        executeWrite: {
+          type: 'boolean',
+          description: '写操作开关（默认 false 仅预览校验；传 true 执行真实写入）。'
+        },
+        confirmedByUser: {
+          type: 'boolean',
+          description: 'HR 显式人工确认开关（真发面试邀约通知、SendOffer、正式 Entry 等高影响动作必须经 HR 确认后传 true）。'
+        },
+        purpose: {
+          type: 'string',
+          description: '写操作必填：说明本次写入的业务目的与对象范围。'
+        },
+        maxBatches: {
+          type: 'integer',
+          description: '可选：映射只读查询的最大翻页批次数（默认 1）。'
+        }
+      },
+      output: {
+        schema: {
+          type: 'object',
+          additionalProperties: false,
+          properties: {
+            ok: { type: 'boolean', required: true },
+            mode: { type: 'string', required: true },
+            action: { type: 'string', required: true },
+            hitlTier: { type: 'string', required: true },
+            result: { type: 'json', required: true }
+          }
+        },
+        render: renderJsonText
+      },
+      execute: async (args) => {
+        const actionName = String(args.action ?? '').trim()
+        if (!actionName) {
+          throw new ToolArgsErrorCtor(['action: 北森动作名不能为空'])
+        }
+        const res = await host.beisenService.callAction({
+          action: actionName,
+          params: args.params as Record<string, unknown> | unknown[] | undefined,
+          query:
+            args.query && typeof args.query === 'object' && !Array.isArray(args.query)
+              ? (args.query as Record<string, unknown>)
+              : undefined,
+          executeWrite: args.executeWrite === true,
+          confirmedByUser: args.confirmedByUser === true,
+          purpose: typeof args.purpose === 'string' ? args.purpose : undefined,
+          maxBatches: typeof args.maxBatches === 'number' ? args.maxBatches : undefined
+        })
+        return {
+          ok: res.ok,
+          mode: res.mode,
+          action: res.action,
+          hitlTier: res.hitlTier,
+          result: JSON.parse(JSON.stringify(res)) as DshJsonValue
+        }
+      },
+      presentCall: (args) => ({
+        card: 'generic',
+        title: `北森流程：${String(args.action ?? '')}${args.executeWrite === true ? '（执行）' : ''}`,
         kind: 'other',
         rawInput: args
       })

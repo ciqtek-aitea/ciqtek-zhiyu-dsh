@@ -52,5 +52,6 @@ apps/mobile/android/.gradle/
 # Upstream local checkout & generated release bundles
 upstream/
 packages/dsh-plugin-recruiting/vendor/
+docs/beisen-flow-skills/
 dist-release/
 *.dmg

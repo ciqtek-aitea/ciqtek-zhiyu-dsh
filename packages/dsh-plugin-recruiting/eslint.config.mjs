@@ -23,7 +23,7 @@ const NO_REVERSE_COOKIE_SET_RULES = [
 
 export default tseslint.config(
   {
-    ignores: ['dist/**', 'vendor/**', 'node_modules/**', 'coverage/**']
+    ignores: ['dist/**', 'assets/**', 'vendor/**', 'node_modules/**', 'coverage/**']
   },
   js.configs.recommended,
   ...tseslint.configs.recommended,

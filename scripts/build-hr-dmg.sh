@@ -102,8 +102,8 @@ mkdir -p "$SUITE_DIR/plugins/@ciqtek/dsh-plugin-recruiting" \
          "$SUITE_DIR/plugins/@kadaliao/dsh-bots" \
          "$SUITE_DIR/extra-node-modules"
 
-# Copy built plugin + embedded 4-platform CLI + presets + update command
-for item in dist bin vendor package.json cordis.patch.yml; do
+# Copy built plugin + embedded 4-platform CLI + Beisen registry assets + presets + update command
+for item in dist bin assets vendor package.json cordis.patch.yml; do
   if [[ -e "$PLUGIN_DIR/$item" ]]; then
     cp -R "$PLUGIN_DIR/$item" "$SUITE_DIR/plugins/@ciqtek/dsh-plugin-recruiting/$item"
   fi

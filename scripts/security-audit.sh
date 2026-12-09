@@ -24,6 +24,7 @@ check_pattern() {
     --exclude-dir=dist \
     --exclude-dir=dist-release \
     --exclude-dir=vendor \
+    --exclude-dir=beisen-flow-skills \
     --exclude-dir=ephemeral \
     --exclude='Generated.xcconfig' \
     --exclude='flutter_export_environment.sh' \

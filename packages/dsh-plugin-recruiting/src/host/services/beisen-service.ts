@@ -1,0 +1,595 @@
+import fsSync from 'node:fs'
+import fs from 'node:fs/promises'
+import path from 'node:path'
+import { fileURLToPath, pathToFileURL } from 'node:url'
+import type { ConfigStore } from './config-store.js'
+import { getPluginPackageRoot } from './cli-runtime-manager.js'
+import { redactSecrets } from './secret-store.js'
+
+export type BeisenWorkflowGroup =
+  | 'demand'
+  | 'sourcing'
+  | 'channels'
+  | 'screening'
+  | 'interview'
+  | 'offer'
+  | 'configuration'
+
+export type BeisenHitlTier = 'read_only' | 'auto_write' | 'hitl_required'
+
+export interface BeisenRegistryEndpoint {
+  action: string
+  name: string
+  interfaceId: string
+  workflow: BeisenWorkflowGroup
+  module?: string
+  method: string
+  url: string
+  write: boolean
+  parameters: Array<Record<string, unknown>>
+  components?: Record<string, unknown>
+  scene?: string
+  warning?: string
+  tips?: string
+  rateLimit?: string
+  permission?: string | null
+  modifiedAt?: string
+  docUrl?: string
+  evidenceStatus?: string
+  evidenceNote?: string
+}
+
+export interface BeisenActionSummary {
+  action: string
+  name: string
+  workflow: BeisenWorkflowGroup
+  method: string
+  write: boolean
+  hitlTier: BeisenHitlTier
+  hitlReason: string | null
+  evidenceStatus: string
+}
+
+export interface BeisenHitlAssessment {
+  tier: BeisenHitlTier
+  requiresUserConfirmation: boolean
+  code: string | null
+  reason: string | null
+}
+
+export interface BeisenCallOptions {
+  action: string
+  params?: Record<string, unknown> | unknown[]
+  query?: Record<string, unknown>
+  executeWrite?: boolean
+  confirmedByUser?: boolean
+  purpose?: string
+  maxBatches?: number
+}
+
+export interface BeisenCallResult {
+  ok: boolean
+  mode: 'read' | 'preview' | 'executed' | 'hitl_blocked'
+  action: string
+  name: string
+  workflow: BeisenWorkflowGroup
+  write: boolean
+  hitlTier: BeisenHitlTier
+  requiresUserConfirmation: boolean
+  blockedCode?: string
+  blockedReason?: string
+  requestPreview?: {
+    method: string
+    url: string
+    hasBody: boolean
+  }
+  summary?: Record<string, unknown>
+  data?: unknown
+  rows?: unknown[]
+  checkedAt: string
+}
+
+export interface BeisenStatusSummary {
+  configured: boolean
+  envFilePath: string
+  baseUrl: string
+  endpointCount: number
+  workflows: Record<string, number>
+  hitlProtectedActions: string[]
+  tenantHints: {
+    timezone: string
+    dateTimeFormat: string
+    defaultApplicantInterviewTemplateCode: string
+    verifiedOfferTypeId: string
+  }
+}
+
+export interface BeisenServiceOptions {
+  configStore: ConfigStore
+  envFilePath?: string
+  assetsDir?: string
+  envOverride?: NodeJS.ProcessEnv
+  fetchImpl?: typeof globalThis.fetch
+}
+
+/**
+ * Actions that ALWAYS require explicit HR confirmation (`confirmedByUser: true` + `executeWrite: true`)
+ * because they send external candidate offers/notices, modify organization employee master data,
+ * publish external job ads, or alter real bonus/blacklist ledgers.
+ */
+export const ALWAYS_HITL_BEISEN_ACTIONS = new Set<string>([
+  'SendOffer',
+  'SendInfoCollection',
+  'Entry',
+  'CancelEntry',
+  'BackToReadyEntry',
+  'EntryHandle',
+  'SetDismission',
+  'AddToBlackList',
+  'RemooveFromBlackList',
+  'CreateJobAd',
+  'UpdateJobAd',
+  'UpdateJobAdStatus',
+  'CreateHunterJobAd',
+  'UpdateHunterJobAd',
+  'CreatePost',
+  'UpdatePost',
+  'AddJobRanks',
+  'UpdateJobRanks',
+  'AddJobGrades',
+  'UpdateJobGrades',
+  'BatchAddBonusRecord',
+  'UpdateRewardStatus',
+  'InsertPointsChange',
+  'SendSurvey'
+])
+
+const NOTICE_SETTING_ARRAY_KEYS = [
+  'applicantNoticeSetting',
+  'interviewerNoticeSetting',
+  'addInterviewerNoticeSetting',
+  'deleteInterviewerNoticeSetting',
+  'carbonCopyNoticeSetting'
+] as const
+
+const INTERVIEW_NOTICE_SENSITIVE_ACTIONS = new Set<string>([
+  'ArrangeSingleInterview',
+  'EditSingleInterview',
+  'CancelInterview',
+  'CancelInterviewArrangeByIds'
+])
+
+function isExternalNoticeEnabledInValue(val: unknown, isCancelArrangeByIds: boolean): boolean {
+  if (val === undefined || val === null) {
+    // For CancelInterviewArrangeByIds, omitting notice settings may trigger default notices unless explicitly set to 4
+    return isCancelArrangeByIds
+  }
+  if (Array.isArray(val)) {
+    return val.some((item) => {
+      const n = Number(item)
+      return Number.isFinite(n) && n !== 4 && n !== 0
+    })
+  }
+  if (typeof val === 'number') {
+    return val !== 4 && val !== 0
+  }
+  if (typeof val === 'boolean') {
+    return val
+  }
+  if (typeof val === 'string' && val.trim()) {
+    const parts = val.split(',').map((s) => Number(s.trim()))
+    return parts.some((n) => Number.isFinite(n) && n !== 4 && n !== 0)
+  }
+  return false
+}
+
+export function doesBeisenPayloadTriggerExternalNotice(
+  action: string,
+  params: Record<string, unknown> | unknown[] | undefined
+): boolean {
+  if (!INTERVIEW_NOTICE_SENSITIVE_ACTIONS.has(action)) return false
+  if (!params || typeof params !== 'object' || Array.isArray(params)) {
+    return action === 'CancelInterviewArrangeByIds'
+  }
+  const obj = params as Record<string, unknown>
+  const isCancelArrange = action === 'CancelInterviewArrangeByIds'
+
+  // Check top-level and one-level nested settings objects (e.g. CancelInterviewSettingsDto)
+  const inspectTarget = (target: Record<string, unknown>): boolean => {
+    for (const key of NOTICE_SETTING_ARRAY_KEYS) {
+      if (key in target && isExternalNoticeEnabledInValue(target[key], isCancelArrange)) {
+        return true
+      }
+    }
+    if (isCancelArrange) {
+      // Require explicit 4 ("do not send") for applicant/interviewer/cc when running without HITL
+      const explicitSilentKeys = [
+        'applicantNoticeSetting',
+        'interviewerNoticeSetting',
+        'carbonCopyNoticeSetting'
+      ]
+      const allExplicitlySilent = explicitSilentKeys.every((k) => {
+        const v = target[k]
+        if (Array.isArray(v)) return v.length > 0 && v.every((x) => Number(x) === 4)
+        return Number(v) === 4
+      })
+      if (!allExplicitlySilent) return true
+    }
+    return false
+  }
+
+  if (inspectTarget(obj)) return true
+  for (const nested of Object.values(obj)) {
+    if (nested && typeof nested === 'object' && !Array.isArray(nested)) {
+      if (inspectTarget(nested as Record<string, unknown>)) return true
+    }
+  }
+  return false
+}
+
+/**
+ * Evaluates the code-level HITL approval tier for any Beisen OpenAPI action & payload.
+ * Enforces owner's approved boundary:
+ * - Read-only: always allowed
+ * - Safe workflow prep (dedup/import/apply/phase transfer/interview draft w/o external notice/Offer draft): auto-allowed with `executeWrite: true` + `purpose`
+ * - External interview invitations, `SendOffer`, `Entry`, blacklist, org master data: STRICT HITL (`confirmedByUser: true` required)
+ */
+export function evaluateBeisenHitlGuard(
+  endpoint: Pick<BeisenRegistryEndpoint, 'action' | 'write'>,
+  params?: Record<string, unknown> | unknown[]
+): BeisenHitlAssessment {
+  if (!endpoint.write) {
+    return { tier: 'read_only', requiresUserConfirmation: false, code: null, reason: null }
+  }
+  if (ALWAYS_HITL_BEISEN_ACTIONS.has(endpoint.action)) {
+    return {
+      tier: 'hitl_required',
+      requiresUserConfirmation: true,
+      code: 'BEISEN_HITL_CONFIRMATION_REQUIRED',
+      reason: `北森高影响动作「${endpoint.action}」（发 Offer / 正式入职 / 黑名单 / 主数据变更）必须由 HR 显式确认后才能执行（需传 confirmedByUser: true）。`
+    }
+  }
+  if (doesBeisenPayloadTriggerExternalNotice(endpoint.action, params)) {
+    return {
+      tier: 'hitl_required',
+      requiresUserConfirmation: true,
+      code: 'BEISEN_HITL_NOTICE_CONFIRMATION_REQUIRED',
+      reason: `北森面试动作「${endpoint.action}」开启了对外邮件/短信通知，必须由 HR 确认收件人、时间与模板并显式授权（confirmedByUser: true）后才能发送；若仅生成草稿请关闭通知参数。`
+    }
+  }
+  return { tier: 'auto_write', requiresUserConfirmation: false, code: null, reason: null }
+}
+
+function parseDotEnvFile(raw: string): Record<string, string> {
+  const out: Record<string, string> = {}
+  for (const line of raw.split(/\r?\n/)) {
+    const trimmed = line.trim()
+    if (!trimmed || trimmed.startsWith('#')) continue
+    const cleaned = trimmed.startsWith('export ') ? trimmed.slice(7).trim() : trimmed
+    const eqIdx = cleaned.indexOf('=')
+    if (eqIdx <= 0) continue
+    const key = cleaned.slice(0, eqIdx).trim()
+    let val = cleaned.slice(eqIdx + 1).trim()
+    if (
+      (val.startsWith('"') && val.endsWith('"')) ||
+      (val.startsWith("'") && val.endsWith("'"))
+    ) {
+      val = val.slice(1, -1)
+    }
+    if (key) out[key] = val
+  }
+  return out
+}
+
+interface WorkflowApiModule {
+  buildRequest: (
+    entry: BeisenRegistryEndpoint,
+    params: unknown,
+    options?: { executeWrite?: boolean; purpose?: string; query?: Record<string, unknown> }
+  ) => { url: string; method: string; body?: string }
+  invoke: (
+    entry: BeisenRegistryEndpoint,
+    params: unknown,
+    options?: {
+      executeWrite?: boolean
+      purpose?: string
+      query?: Record<string, unknown>
+      maxBatches?: number
+      client?: unknown
+      fetchImpl?: typeof globalThis.fetch
+    }
+  ) => Promise<{ summary: Record<string, unknown>; data?: unknown; rows?: unknown[] }>
+  loadRegistry: () => { endpoints: BeisenRegistryEndpoint[] }
+}
+
+interface RecruitmentApiModule {
+  BeisenClient: new (options?: {
+    env?: NodeJS.ProcessEnv
+    fetchImpl?: typeof globalThis.fetch
+    cachePath?: string
+  }) => unknown
+}
+
+export function resolveBeisenAssetsDir(overrideDir?: string): string {
+  if (overrideDir) return path.resolve(overrideDir)
+  const pkgRoot = getPluginPackageRoot()
+  const pkgAssets = path.join(pkgRoot, 'assets', 'beisen')
+  if (fsSync.existsSync(path.join(pkgAssets, 'assets', 'data', 'recruitment_workflows.json'))) {
+    return pkgAssets
+  }
+  // Fallback when running directly from source tree
+  const here = path.dirname(fileURLToPath(import.meta.url))
+  return path.resolve(here, '..', '..', '..', 'assets', 'beisen')
+}
+
+export class BeisenWorkflowService {
+  private readonly configStore: ConfigStore
+  private readonly envFilePath: string
+  private readonly assetsDir: string
+  private readonly envOverride?: NodeJS.ProcessEnv
+  private readonly fetchImpl?: typeof globalThis.fetch
+  private registryCache: BeisenRegistryEndpoint[] | null = null
+  private workflowModPromise: Promise<WorkflowApiModule> | null = null
+  private recruitmentModPromise: Promise<RecruitmentApiModule> | null = null
+
+  constructor(options: BeisenServiceOptions) {
+    this.configStore = options.configStore
+    this.envFilePath =
+      options.envFilePath ?? path.join(this.configStore.getWorkbenchDir(), 'beisen-openapi.env')
+    this.assetsDir = resolveBeisenAssetsDir(options.assetsDir)
+    this.envOverride = options.envOverride
+    this.fetchImpl = options.fetchImpl
+  }
+
+  getEnvFilePath(): string {
+    return this.envFilePath
+  }
+
+  private async loadWorkflowModule(): Promise<WorkflowApiModule> {
+    if (!this.workflowModPromise) {
+      const modUrl = pathToFileURL(path.join(this.assetsDir, 'scripts', 'workflow_api.mjs')).href
+      this.workflowModPromise = import(modUrl) as Promise<WorkflowApiModule>
+    }
+    return this.workflowModPromise
+  }
+
+  private async loadRecruitmentModule(): Promise<RecruitmentApiModule> {
+    if (!this.recruitmentModPromise) {
+      const modUrl = pathToFileURL(
+        path.join(this.assetsDir, 'scripts', 'recruitment_api.mjs')
+      ).href
+      this.recruitmentModPromise = import(modUrl) as Promise<RecruitmentApiModule>
+    }
+    return this.recruitmentModPromise
+  }
+
+  private loadEndpointsSync(): BeisenRegistryEndpoint[] {
+    if (this.registryCache) return this.registryCache
+    const regPath = path.join(this.assetsDir, 'assets', 'data', 'recruitment_workflows.json')
+    const raw = fsSync.readFileSync(regPath, 'utf8')
+    const parsed = JSON.parse(raw) as { endpoints: BeisenRegistryEndpoint[] }
+    this.registryCache = parsed.endpoints
+    return this.registryCache
+  }
+
+  private async resolveCredentialsEnv(): Promise<NodeJS.ProcessEnv> {
+    const baseEnv = this.envOverride ?? process.env
+    let fileEnv: Record<string, string> = {}
+    try {
+      const raw = await fs.readFile(this.envFilePath, 'utf8')
+      fileEnv = parseDotEnvFile(raw)
+    } catch {
+      fileEnv = {}
+    }
+    return {
+      ...baseEnv,
+      ...(fileEnv.BEISEN_APP_KEY && !baseEnv.BEISEN_APP_KEY
+        ? { BEISEN_APP_KEY: fileEnv.BEISEN_APP_KEY }
+        : {}),
+      ...(fileEnv.BEISEN_APP_SECRET && !baseEnv.BEISEN_APP_SECRET
+        ? { BEISEN_APP_SECRET: fileEnv.BEISEN_APP_SECRET }
+        : {}),
+      ...(fileEnv.BEISEN_BASE_URL && !baseEnv.BEISEN_BASE_URL
+        ? { BEISEN_BASE_URL: fileEnv.BEISEN_BASE_URL }
+        : {})
+    }
+  }
+
+  async getStatus(): Promise<BeisenStatusSummary> {
+    const endpoints = this.loadEndpointsSync()
+    const env = await this.resolveCredentialsEnv()
+    const workflows: Record<string, number> = {}
+    for (const ep of endpoints) {
+      workflows[ep.workflow] = (workflows[ep.workflow] ?? 0) + 1
+    }
+    return {
+      configured: Boolean(env.BEISEN_APP_KEY?.trim() && env.BEISEN_APP_SECRET?.trim()),
+      envFilePath: this.envFilePath,
+      baseUrl: (env.BEISEN_BASE_URL || 'https://openapi.italent.cn').trim(),
+      endpointCount: endpoints.length,
+      workflows,
+      hitlProtectedActions: [...ALWAYS_HITL_BEISEN_ACTIONS].sort(),
+      tenantHints: {
+        timezone: 'Asia/Shanghai',
+        dateTimeFormat: 'YYYY-MM-DDTHH:mm:ss',
+        defaultApplicantInterviewTemplateCode: 'ApplicantInterviewInvitation',
+        verifiedOfferTypeId: 'e98218d1-5aff-4c74-8c0a-4749d9925d5d'
+      }
+    }
+  }
+
+  listActions(options: {
+    workflow?: BeisenWorkflowGroup
+    keyword?: string
+    writeOnly?: boolean
+  } = {}): BeisenActionSummary[] {
+    const endpoints = this.loadEndpointsSync()
+    const kw = (options.keyword || '').trim().toLowerCase()
+    return endpoints
+      .filter((ep) => {
+        if (options.workflow && ep.workflow !== options.workflow) return false
+        if (options.writeOnly && !ep.write) return false
+        if (kw) {
+          const hay = `${ep.action} ${ep.name} ${ep.workflow} ${ep.module ?? ''}`.toLowerCase()
+          if (!hay.includes(kw)) return false
+        }
+        return true
+      })
+      .map((ep) => {
+        const hitl = evaluateBeisenHitlGuard(ep)
+        return {
+          action: ep.action,
+          name: ep.name,
+          workflow: ep.workflow,
+          method: ep.method,
+          write: ep.write,
+          hitlTier: hitl.tier,
+          hitlReason: hitl.reason,
+          evidenceStatus: ep.evidenceStatus || 'NOT_TESTED'
+        }
+      })
+  }
+
+  describeAction(actionName: string): (BeisenRegistryEndpoint & {
+    hitlTier: BeisenHitlTier
+    hitlReason: string | null
+  }) {
+    const endpoints = this.loadEndpointsSync()
+    const entry = endpoints.find((ep) => ep.action === actionName)
+    if (!entry) {
+      throw new Error(`UNKNOWN_BEISEN_ACTION: 未找到北森招聘动作「${actionName}」，请先调用 recruit_beisen_list_actions 查询准确名称。`)
+    }
+    const hitl = evaluateBeisenHitlGuard(entry)
+    return {
+      ...entry,
+      hitlTier: hitl.tier,
+      hitlReason: hitl.reason
+    }
+  }
+
+  async callAction(options: BeisenCallOptions): Promise<BeisenCallResult> {
+    const checkedAt = new Date().toISOString()
+    const entry = this.describeAction(options.action)
+    const params = options.params ?? {}
+    const query = options.query ?? {}
+    const hitl = evaluateBeisenHitlGuard(entry, params)
+    const workflowMod = await this.loadWorkflowModule()
+
+    // 1. Write preview mode (default when executeWrite !== true): validate schema & return preview with 0 network calls
+    if (entry.write && options.executeWrite !== true) {
+      const previewPurpose = options.purpose?.trim() || 'dry-run-preview'
+      const req = workflowMod.buildRequest(entry, params, {
+        executeWrite: true,
+        purpose: previewPurpose,
+        query
+      })
+      return {
+        ok: true,
+        mode: 'preview',
+        action: entry.action,
+        name: entry.name,
+        workflow: entry.workflow,
+        write: true,
+        hitlTier: hitl.tier,
+        requiresUserConfirmation: hitl.requiresUserConfirmation,
+        requestPreview: {
+          method: req.method,
+          url: req.url,
+          hasBody: Boolean(req.body)
+        },
+        checkedAt
+      }
+    }
+
+    // 2. Code-level Tier 3 HITL hard gate: MUST have explicit confirmedByUser: true
+    if (entry.write && hitl.requiresUserConfirmation && options.confirmedByUser !== true) {
+      const previewPurpose = options.purpose?.trim() || 'hitl-confirmation-pending'
+      const req = workflowMod.buildRequest(entry, params, {
+        executeWrite: true,
+        purpose: previewPurpose,
+        query
+      })
+      return {
+        ok: false,
+        mode: 'hitl_blocked',
+        action: entry.action,
+        name: entry.name,
+        workflow: entry.workflow,
+        write: true,
+        hitlTier: 'hitl_required',
+        requiresUserConfirmation: true,
+        blockedCode: hitl.code ?? 'BEISEN_HITL_CONFIRMATION_REQUIRED',
+        blockedReason:
+          hitl.reason ??
+          `北森动作「${entry.action}」属于人工审批闸门范围，请向 HR 展示预览并取得明确同意后再传 confirmedByUser: true。`,
+        requestPreview: {
+          method: req.method,
+          url: req.url,
+          hasBody: Boolean(req.body)
+        },
+        checkedAt
+      }
+    }
+
+    // 3. Purpose mandatory for real writes
+    const purpose = (options.purpose || '').trim()
+    if (entry.write && !purpose) {
+      throw new Error(
+        `BEISEN_PURPOSE_REQUIRED: 执行北森写操作「${entry.action}」必须提供清晰的 purpose（说明业务目的与对象范围）。`
+      )
+    }
+
+    const env = await this.resolveCredentialsEnv()
+    if (!env.BEISEN_APP_KEY?.trim() || !env.BEISEN_APP_SECRET?.trim()) {
+      throw new Error(
+        `BEISEN_CREDENTIALS_MISSING: 未检测到北森 OpenAPI 凭据（请配置环境变量 BEISEN_APP_KEY/BEISEN_APP_SECRET 或 ${this.envFilePath}）。`
+      )
+    }
+
+    const recruitmentMod = await this.loadRecruitmentModule()
+    const tokenCachePath = path.join(this.configStore.getWorkbenchDir(), 'beisen-token-cache.json')
+    const client = new recruitmentMod.BeisenClient({
+      env,
+      fetchImpl: this.fetchImpl ?? globalThis.fetch,
+      cachePath: tokenCachePath
+    })
+
+    try {
+      const res = await workflowMod.invoke(entry, params, {
+        executeWrite: entry.write,
+        purpose,
+        query,
+        maxBatches: options.maxBatches ?? 1,
+        client,
+        fetchImpl: this.fetchImpl ?? globalThis.fetch
+      })
+      const statusStr = String(res.summary?.status ?? '')
+      const isOk = !['BUSINESS_ERROR', 'AUTHORIZATION_REQUIRED', 'RATE_LIMITED', 'SEMANTIC_INVALID', 'RESPONSE_SHAPE_ERROR'].includes(
+        statusStr
+      )
+      return {
+        ok: isOk,
+        mode: entry.write ? 'executed' : 'read',
+        action: entry.action,
+        name: entry.name,
+        workflow: entry.workflow,
+        write: entry.write,
+        hitlTier: hitl.tier,
+        requiresUserConfirmation: hitl.requiresUserConfirmation,
+        summary: res.summary,
+        data: res.data,
+        ...(res.rows !== undefined ? { rows: res.rows } : {}),
+        checkedAt
+      }
+    } catch (err) {
+      let safeMsg = redactSecrets(err instanceof Error ? err.message : String(err))
+      for (const secretVal of [env.BEISEN_APP_KEY, env.BEISEN_APP_SECRET]) {
+        const trimmed = (secretVal ?? '').trim()
+        if (trimmed.length >= 6) {
+          safeMsg = safeMsg.split(trimmed).join('[REDACTED]')
+        }
+      }
+      throw new Error(`BEISEN_CALL_FAILED (${entry.action}): ${safeMsg}`)
+    }
+  }
+}

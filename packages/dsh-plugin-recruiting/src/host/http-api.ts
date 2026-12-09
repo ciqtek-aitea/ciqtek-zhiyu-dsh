@@ -19,6 +19,7 @@ import type {
 } from '../shared/types.js'
 import { executeWithPreExecuteGuard } from './guard-policy.js'
 import { CaptureBatchStore } from './services/capture-batch-store.js'
+import type { BeisenWorkflowService } from './services/beisen-service.js'
 import type { ChannelSessionCoordinator } from './services/channel-coordinator.js'
 import type { CliRuntimeManager } from './services/cli-runtime-manager.js'
 import type { ConfigStore } from './services/config-store.js'
@@ -63,6 +64,7 @@ export interface RecruitingHttpRouterDependencies {
   zhiyuClient: ZhiyuClient
   cliRunner?: NodeCliRunner
   cliRuntimeManager?: CliRuntimeManager
+  beisenService?: BeisenWorkflowService
   diagnosticsExecutor?: CommandExecutor
 }
 
@@ -752,6 +754,15 @@ export function createRecruitingHttpRouter(
           const parsed = cliUpdateBodySchema.parse(req.body ?? {})
           const result = await deps.cliRuntimeManager.updateCli(parsed)
           return jsonOk({ ...result, data: result })
+        }
+
+        // 24. GET /api/recruiting/beisen/status
+        if (method === 'GET' && cleanPath === '/api/recruiting/beisen/status') {
+          if (!deps.beisenService) {
+            return jsonError(503, 'BEISEN_SERVICE_UNAVAILABLE', '当前环境未启用北森 OpenAPI 流程服务')
+          }
+          const status = await deps.beisenService.getStatus()
+          return jsonOk({ ok: true, data: status, ...status })
         }
 
         return jsonError(404, 'ROUTE_NOT_FOUND', `未匹配路由：${method} ${cleanPath}`)

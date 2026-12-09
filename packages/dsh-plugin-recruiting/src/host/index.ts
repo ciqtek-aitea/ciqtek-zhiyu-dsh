@@ -7,6 +7,7 @@ import {
   type RecruitingHttpRouter
 } from './http-api.js'
 import { CaptureBatchStore } from './services/capture-batch-store.js'
+import { BeisenWorkflowService } from './services/beisen-service.js'
 import {
   ChannelSessionCoordinator,
   createPlatformProtocolClient
@@ -44,6 +45,7 @@ export * from './services/zhilian-city-codes.js'
 export * from './services/liepin-cookie-bridge.js'
 export * from './services/node-cli-runner.js'
 export * from './services/cli-runtime-manager.js'
+export * from './services/beisen-service.js'
 export * from './services/channel-coordinator.js'
 export * from './services/zhiyu-client.js'
 export * from './services/diagnostics.js'
@@ -79,6 +81,7 @@ export interface RecruitingHostPlugin {
   readonly secretStore: SecretStore
   readonly cliRunner: NodeCliRunner
   readonly cliRuntimeManager: CliRuntimeManager
+  readonly beisenService: BeisenWorkflowService
   readonly coordinator: ChannelSessionCoordinator
   readonly zhiyuClient: ZhiyuClient
   readonly toolRegistry: RecruitingToolRegistry
@@ -153,6 +156,11 @@ export function createRecruitingHostPlugin(
     }
   })
 
+  const beisenService = new BeisenWorkflowService({
+    configStore,
+    fetchImpl: options.fetchImpl
+  })
+
   const zhiyuClient = new ZhiyuClient({
     origin: options.zhiyuOrigin ?? defaults.zhiyuOrigin,
     secretStore,
@@ -191,6 +199,7 @@ export function createRecruitingHostPlugin(
     zhiyuClient,
     cliRunner,
     cliRuntimeManager,
+    beisenService,
     diagnosticsExecutor: options.cliExecutor
   })
 
@@ -206,6 +215,7 @@ export function createRecruitingHostPlugin(
     secretStore,
     cliRunner,
     cliRuntimeManager,
+    beisenService,
     coordinator,
     zhiyuClient,
     toolRegistry,

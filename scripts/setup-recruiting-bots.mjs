@@ -97,7 +97,7 @@ if (dryRun) {
   console.log(`[dry-run] primary @${preset.primary.handle}: persona=${preset.primary.persona.length} chars, skills=${primarySkills.map((s) => `${s.name}(${s.content.length}c)`).join(', ')}`);
   for (const sp of preset.specialists) {
     const sks = specialistSkillsMap.get(sp.handle) ?? [];
-    const persona = `${sp.specificRules}\n\n${preset.commonRules}`;
+    const persona = sp.skipCommonRules ? sp.specificRules : `${sp.specificRules}\n\n${preset.commonRules}`;
     console.log(`[dry-run] specialist @${sp.handle}: persona=${persona.length} chars, skills=${sks.map((s) => `${s.name}(${s.content.length}c)`).join(', ')}`);
   }
   process.exit(0);
@@ -174,7 +174,7 @@ for (const sp of preset.specialists) {
       role: 'bot',
       avatar: { kind: 'initials', color: sp.color },
       bio: sp.bio,
-      persona: `${sp.specificRules}\n\n${preset.commonRules}`,
+      persona: sp.skipCommonRules ? sp.specificRules : `${sp.specificRules}\n\n${preset.commonRules}`,
       skills: mergeBotSkills(existing?.skills, spSkills),
       ...(existing?.connections ? { connections: existing.connections } : {}),
       ...(existing?.tools ? { tools: existing.tools } : {}),
@@ -188,7 +188,11 @@ for (const sp of preset.specialists) {
 
 const afterBots = await api('state');
 const teamName = preset.team.name;
-const existingTeam = (afterBots.teams ?? []).find((t) => t.name === teamName || t.name?.zh === teamName);
+const legacyTeamNames = new Set([teamName, '四平台寻聘团队']);
+const existingTeam = (afterBots.teams ?? []).find((t) => {
+  const nameVal = typeof t.name === 'string' ? t.name : t.name?.zh;
+  return legacyTeamNames.has(nameVal);
+});
 if (!existingTeam) {
   const created = await api('teams/create', {
     name: teamName,
@@ -198,5 +202,13 @@ if (!existingTeam) {
   });
   console.log(`[ok] team created: ${created.team.id}`);
 } else {
-  console.log(`[ok] team already exists: ${existingTeam.id}`);
+  const mergedMembers = Array.from(new Set([...(existingTeam.members ?? []), ...memberIds]));
+  const updated = await api('teams/update', {
+    id: existingTeam.id,
+    name: teamName,
+    description: preset.team.description,
+    color: preset.team.color,
+    members: mergedMembers,
+  });
+  console.log(`[ok] team updated: ${updated.team?.id ?? existingTeam.id} (${mergedMembers.length} members)`);
 }

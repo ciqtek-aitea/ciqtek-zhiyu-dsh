@@ -148,11 +148,14 @@ if [[ ! -d "$INSTALLED_PKG_DIR" ]]; then
   exit 1
 fi
 echo "[mount-plugin] Syncing freshly built files into $INSTALLED_PKG_DIR..."
-rm -rf "$INSTALLED_PKG_DIR/dist" "$INSTALLED_PKG_DIR/bin" "$INSTALLED_PKG_DIR/vendor" "$INSTALLED_PKG_DIR/package.json" "$INSTALLED_PKG_DIR/cordis.patch.yml" "$INSTALLED_PKG_DIR/src"
+rm -rf "$INSTALLED_PKG_DIR/dist" "$INSTALLED_PKG_DIR/bin" "$INSTALLED_PKG_DIR/assets" "$INSTALLED_PKG_DIR/vendor" "$INSTALLED_PKG_DIR/package.json" "$INSTALLED_PKG_DIR/cordis.patch.yml" "$INSTALLED_PKG_DIR/src"
 cp -R "$PLUGIN_DIR/dist" "$INSTALLED_PKG_DIR/dist"
 if [[ -d "$PLUGIN_DIR/bin" ]]; then
   cp -R "$PLUGIN_DIR/bin" "$INSTALLED_PKG_DIR/bin"
   chmod +x "$INSTALLED_PKG_DIR/bin/"*.mjs 2>/dev/null || true
+fi
+if [[ -d "$PLUGIN_DIR/assets" ]]; then
+  cp -R "$PLUGIN_DIR/assets" "$INSTALLED_PKG_DIR/assets"
 fi
 if [[ -d "$PLUGIN_DIR/vendor" ]]; then
   cp -R "$PLUGIN_DIR/vendor" "$INSTALLED_PKG_DIR/vendor"

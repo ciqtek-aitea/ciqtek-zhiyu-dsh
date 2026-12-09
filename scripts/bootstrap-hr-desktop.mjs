@@ -209,7 +209,7 @@ async function seedBotsStoreIfAbsent(dshHome, presetsDir) {
       role: 'bot',
       avatar: { kind: 'initials', color: sp.color },
       bio: sp.bio,
-      persona: `${sp.specificRules}\n\n${preset.commonRules}`,
+      persona: sp.skipCommonRules ? sp.specificRules : `${sp.specificRules}\n\n${preset.commonRules}`,
       skills: loadPresetSkills(presetsDir, sp.skillDirs ?? []),
       connections: [],
       apps: [],

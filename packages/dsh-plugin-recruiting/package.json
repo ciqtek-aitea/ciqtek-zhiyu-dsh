@@ -45,6 +45,7 @@
   "files": [
     "dist",
     "bin",
+    "assets",
     "vendor",
     "cordis.patch.yml",
     "src/client/styles/tokens.css",
