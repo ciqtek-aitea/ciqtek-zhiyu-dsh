@@ -1,0 +1,3580 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="light">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+  <title>知遇 DSH 手机端「校准台 + 知遇」正式定稿原型（Gemini 主笔）</title>
+  <style>
+    /* =========================================================================
+       Design Tokens — 1:1 Aligned with apps/mobile/lib/ui/theme.dart
+       ========================================================================= */
+    :root,
+    [data-theme="light"] {
+      --studio-bg: #E9ECF2;
+      --studio-card: #FFFFFF;
+      --studio-border: rgba(26, 28, 33, 0.10);
+      --studio-ink: #1A1C21;
+      --studio-sub: #5E6470;
+
+      /* Flutter ColorScheme (Brightness.light) */
+      --primary: #4D6BFE;
+      --on-primary: #FFFFFF;
+      --primary-container: #E9EDFF;
+      --on-primary-container: #2440C8;
+      --secondary: #5F6673;
+
+      --surface: #F3F4F7;
+      --on-surface: #1A1C21;
+      --on-surface-variant: #5E6470;
+      --surface-lowest: #FFFFFF;
+      --surface-low: #F9FAFB;
+      --surface-container: #EEF0F3;
+      --surface-high: #EAECF0;
+      --surface-highest: #E2E5EA;
+      --outline: #8A909B;
+      --outline-variant: #E3E5EA;
+
+      --error: #E5484D;
+      --error-container: #FDECEC;
+      --on-error-container: #B4232A;
+
+      --success: #1F9D55;
+      --success-container: #E7F7EE;
+      --on-success-container: #15733D;
+      --warning: #C97A0A;
+      --warning-container: #FEF4E2;
+      --on-warning-container: #9A5B06;
+
+      --scrim: rgba(15, 18, 26, 0.44);
+      --shadow-card: 0 1px 2px rgba(26, 28, 33, 0.04);
+      --shadow-sheet: 0 -8px 32px rgba(15, 18, 26, 0.14);
+      --cite-bg: rgba(77, 107, 254, 0.16);
+      --cite-ring: rgba(77, 107, 254, 0.55);
+
+      --k-radius: 14px;
+      --k-sheet-radius: 22px;
+      --font-sans: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Hiragino Sans GB", "Roboto", sans-serif;
+      --font-mono: "SF Mono", "JetBrains Mono", ui-monospace, Menlo, monospace;
+    }
+
+    [data-theme="dark"] {
+      --studio-bg: #08090C;
+      --studio-card: #15171C;
+      --studio-border: rgba(255, 255, 255, 0.09);
+      --studio-ink: #ECEDEF;
+      --studio-sub: #A2A7B1;
+
+      /* Flutter ColorScheme (Brightness.dark) */
+      --primary: #6E86FF;
+      --on-primary: #FFFFFF;
+      --primary-container: #222C5C;
+      --on-primary-container: #D6DDFF;
+      --secondary: #A3A8B3;
+
+      --surface: #0F1013;
+      --on-surface: #ECEDEF;
+      --on-surface-variant: #A2A7B1;
+      --surface-lowest: #1A1C21;
+      --surface-low: #16171B;
+      --surface-container: #1F2126;
+      --surface-high: #262930;
+      --surface-highest: #2F323A;
+      --outline: #6E7480;
+      --outline-variant: #2B2E35;
+
+      --error: #FF6369;
+      --error-container: #3B1719;
+      --on-error-container: #FFB4B6;
+
+      --success: #34D399;
+      --success-container: rgba(52, 211, 153, 0.14);
+      --on-success-container: #6EE7B7;
+      --warning: #F5A524;
+      --warning-container: rgba(245, 165, 36, 0.15);
+      --on-warning-container: #FCD34D;
+
+      --scrim: rgba(0, 0, 0, 0.65);
+      --shadow-card: 0 1px 3px rgba(0, 0, 0, 0.32);
+      --shadow-sheet: 0 -10px 36px rgba(0, 0, 0, 0.56);
+      --cite-bg: rgba(110, 134, 255, 0.24);
+      --cite-ring: rgba(110, 134, 255, 0.65);
+    }
+
+    * { box-sizing: border-box; margin: 0; padding: 0; -webkit-tap-highlight-color: transparent; }
+    html, body {
+      height: 100%;
+      width: 100%;
+      font-family: var(--font-sans);
+      background: var(--studio-bg);
+      color: var(--studio-ink);
+      -webkit-font-smoothing: antialiased;
+      overflow: hidden;
+    }
+    button, input, select, textarea { font-family: inherit; color: inherit; outline: none; }
+    button { border: none; background: none; cursor: pointer; }
+    .mono { font-family: var(--font-mono); font-variant-numeric: tabular-nums; }
+    .tnum { font-variant-numeric: tabular-nums; }
+
+    /* =========================================================================
+       Desktop Studio Showcase Wrapper
+       ========================================================================= */
+    .studio {
+      height: 100vh;
+      width: 100vw;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      gap: 28px;
+      padding: 18px 24px;
+    }
+
+    /* Realistic Mobile Device Frame */
+    .device-shell {
+      width: var(--device-w, 390px);
+      height: min(var(--device-h, 844px), calc(100vh - 36px));
+      border-radius: 44px;
+      background: #14161B;
+      padding: 10px;
+      box-shadow: 0 28px 72px rgba(0, 0, 0, 0.28), 0 4px 16px rgba(0, 0, 0, 0.14), inset 0 0 0 1px rgba(255,255,255,0.12);
+      display: flex;
+      flex-direction: column;
+      flex-shrink: 0;
+      transition: width 220ms ease, height 220ms ease;
+    }
+    .phone {
+      flex: 1;
+      min-height: 0;
+      width: 100%;
+      border-radius: 35px;
+      overflow: hidden;
+      background: var(--surface);
+      color: var(--on-surface);
+      display: flex;
+      flex-direction: column;
+      position: relative;
+    }
+
+    /* iOS Status Bar */
+    .ios-status {
+      height: 44px;
+      padding: 0 22px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      font-size: 13px;
+      font-weight: 600;
+      color: var(--on-surface);
+      background: var(--surface);
+      flex-shrink: 0;
+      position: relative;
+      user-select: none;
+    }
+    .ios-island {
+      width: 104px;
+      height: 26px;
+      border-radius: 999px;
+      background: #0B0C0F;
+      position: absolute;
+      left: 50%;
+      top: 9px;
+      transform: translateX(-50%);
+    }
+    .ios-status-icons {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+    }
+
+    /* Home Indicator */
+    .home-indicator-wrap {
+      height: 20px;
+      background: var(--surface-lowest);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      flex-shrink: 0;
+    }
+    .home-indicator {
+      width: 128px;
+      height: 4.5px;
+      border-radius: 999px;
+      background: var(--on-surface);
+      opacity: 0.22;
+    }
+
+    /* =========================================================================
+       App Shell & NavigationBar (Exact theme.dart + home.dart)
+       ========================================================================= */
+    .screen-host {
+      flex: 1;
+      min-height: 0;
+      display: flex;
+      flex-direction: column;
+      position: relative;
+      overflow: hidden;
+    }
+
+    .appbar {
+      height: 54px;
+      padding: 0 14px 0 16px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      background: var(--surface);
+      flex-shrink: 0;
+    }
+
+    /* Top Segmented Switcher: 校准台 | 知遇 */
+    .seg-control {
+      display: inline-flex;
+      align-items: center;
+      padding: 3px;
+      border-radius: 999px;
+      background: var(--surface-high);
+      gap: 2px;
+      flex-shrink: 0;
+    }
+    .seg-tab {
+      height: 30px;
+      padding: 0 12px;
+      border-radius: 999px;
+      font-size: 13.5px;
+      font-weight: 600;
+      color: var(--on-surface-variant);
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      transition: all 140ms ease;
+      white-space: nowrap;
+    }
+    .seg-tab.active {
+      background: var(--surface-lowest);
+      color: var(--on-surface);
+      box-shadow: 0 1px 4px rgba(0, 0, 0, 0.08);
+    }
+    .seg-badge {
+      font-size: 11px;
+      font-weight: 700;
+      min-width: 18px;
+      height: 17px;
+      padding: 0 5px;
+      border-radius: 999px;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      background: var(--primary-container);
+      color: var(--on-primary-container);
+    }
+
+    /* Exact ComputerPill from home.dart */
+    .computer-pill {
+      height: 32px;
+      padding: 0 7px 0 10px;
+      border-radius: 999px;
+      background: var(--surface-lowest);
+      border: 1px solid var(--outline-variant);
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      max-width: 138px;
+      min-width: 0;
+      transition: background 120ms ease;
+    }
+    .computer-pill:active { background: var(--surface-high); }
+    .pill-dot {
+      width: 8px;
+      height: 8px;
+      border-radius: 50%;
+      flex-shrink: 0;
+    }
+    .pill-dot.online { background: #30B566; }
+    .pill-dot.offline { background: var(--error); }
+    .pill-dot.upgrade { background: #F5A524; }
+    .pill-name {
+      font-size: 12.5px;
+      font-weight: 600;
+      color: var(--on-surface);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    .zhiyu-247-pill {
+      height: 28px;
+      padding: 0 9px;
+      border-radius: 999px;
+      background: var(--success-container);
+      color: var(--on-success-container);
+      font-size: 11.5px;
+      font-weight: 600;
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      white-space: nowrap;
+    }
+
+    /* Bottom 5-Tab NavigationBar (theme.dart: height 60px, surfaceContainerLowest) */
+    .nav-bar {
+      height: 60px;
+      background: var(--surface-lowest);
+      border-top: 0.5px solid var(--outline-variant);
+      display: grid;
+      grid-template-columns: repeat(5, 1fr);
+      align-items: center;
+      flex-shrink: 0;
+      padding: 0 4px;
+    }
+    .nav-item {
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      gap: 3px;
+      height: 100%;
+      color: var(--on-surface-variant);
+      font-size: 11px;
+      font-weight: 500;
+      position: relative;
+    }
+    .nav-item.active {
+      color: var(--primary);
+      font-weight: 600;
+    }
+    .nav-icon-wrap {
+      position: relative;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      width: 26px;
+      height: 24px;
+    }
+    .nav-badge {
+      position: absolute;
+      top: -3px;
+      right: -8px;
+      min-width: 16px;
+      height: 16px;
+      padding: 0 4px;
+      border-radius: 999px;
+      background: var(--error);
+      color: #fff;
+      font-size: 10px;
+      font-weight: 700;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+    }
+    .nav-badge.brand {
+      background: var(--primary);
+    }
+
+    /* =========================================================================
+       Screen 1: Calibration List (Compact Filters + Collapsible Batches)
+       ========================================================================= */
+    .scroll-body {
+      flex: 1;
+      min-height: 0;
+      overflow-y: auto;
+      -webkit-overflow-scrolling: touch;
+    }
+    .scroll-body::-webkit-scrollbar { width: 0; height: 0; }
+
+    .filter-block {
+      padding: 4px 16px 10px;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+      background: var(--surface);
+      flex-shrink: 0;
+    }
+    .search-row {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+    .search-field {
+      flex: 1;
+      min-width: 0;
+      height: 38px;
+      border-radius: var(--k-radius);
+      background: var(--surface-lowest);
+      border: 1px solid var(--outline-variant);
+      display: flex;
+      align-items: center;
+      padding: 0 10px;
+      gap: 7px;
+    }
+    .search-field:focus-within { border-color: var(--primary); }
+    .search-field input {
+      flex: 1;
+      min-width: 0;
+      border: none;
+      background: transparent;
+      font-size: 13.5px;
+      color: var(--on-surface);
+    }
+    .search-field input::placeholder { color: var(--outline); }
+
+    .job-select {
+      height: 38px;
+      max-width: 122px;
+      padding: 0 22px 0 10px;
+      border-radius: var(--k-radius);
+      border: 1px solid var(--outline-variant);
+      background: var(--surface-lowest);
+      font-size: 12.5px;
+      font-weight: 600;
+      color: var(--on-surface);
+      appearance: none;
+      background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 24 24' fill='none' stroke='%238A909B' stroke-width='2.2'%3E%3Cpath d='m6 9 6 6 6-6'/%3E%3C/svg%3E");
+      background-repeat: no-repeat;
+      background-position: right 7px center;
+      text-overflow: ellipsis;
+    }
+
+    .chip-rail {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      overflow-x: auto;
+      padding-bottom: 2px;
+      scrollbar-width: none;
+    }
+    .chip-rail::-webkit-scrollbar { display: none; }
+    .chip {
+      height: 29px;
+      padding: 0 11px;
+      border-radius: 999px;
+      background: var(--surface-lowest);
+      border: 1px solid var(--outline-variant);
+      font-size: 12px;
+      font-weight: 500;
+      color: var(--on-surface-variant);
+      white-space: nowrap;
+      flex-shrink: 0;
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      transition: all 120ms ease;
+    }
+    .chip.active {
+      background: var(--primary);
+      border-color: var(--primary);
+      color: var(--on-primary);
+      font-weight: 600;
+    }
+    .chip-sep {
+      width: 1px;
+      height: 15px;
+      background: var(--outline-variant);
+      flex-shrink: 0;
+      margin: 0 2px;
+    }
+
+    /* Batch Section */
+    .batch-list {
+      padding: 2px 16px 24px;
+      display: flex;
+      flex-direction: column;
+      gap: 14px;
+    }
+    .batch-group {
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+    .batch-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 4px 4px 2px;
+      gap: 8px;
+      width: 100%;
+      text-align: left;
+    }
+    .batch-title-wrap {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      min-width: 0;
+    }
+    .batch-num {
+      font-size: 11px;
+      font-weight: 700;
+      padding: 1px 6px;
+      border-radius: 6px;
+      background: var(--surface-high);
+      color: var(--on-surface-variant);
+      flex-shrink: 0;
+    }
+    .batch-title {
+      font-size: 13px;
+      font-weight: 600;
+      color: var(--on-surface);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    .batch-meta {
+      font-size: 11.5px;
+      color: var(--on-surface-variant);
+      white-space: nowrap;
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      flex-shrink: 0;
+    }
+
+    /* iOS Grouped Candidate Card Container (theme.dart Group) */
+    .ios-group {
+      background: var(--surface-lowest);
+      border-radius: var(--k-radius);
+      overflow: hidden;
+      box-shadow: var(--shadow-card);
+    }
+    .cand-row {
+      width: 100%;
+      text-align: left;
+      padding: 13px 14px;
+      display: flex;
+      flex-direction: column;
+      gap: 5px;
+      position: relative;
+      transition: background 100ms ease;
+    }
+    .cand-row:active { background: var(--surface-high); }
+    .cand-row + .cand-row::before {
+      content: "";
+      position: absolute;
+      top: 0;
+      left: 14px;
+      right: 0;
+      height: 0.5px;
+      background: var(--outline-variant);
+    }
+    .cand-r1 {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+    }
+    .cand-r1-left {
+      display: flex;
+      align-items: center;
+      gap: 7px;
+      min-width: 0;
+    }
+    .cand-name {
+      font-size: 15.5px;
+      font-weight: 650;
+      color: var(--on-surface);
+      white-space: nowrap;
+    }
+    .score-pill {
+      font-size: 11.5px;
+      font-weight: 650;
+      padding: 2px 7px;
+      border-radius: 999px;
+      white-space: nowrap;
+    }
+    .score-pill.recommend { background: var(--success-container); color: var(--on-success-container); }
+    .score-pill.review { background: var(--warning-container); color: var(--on-warning-container); }
+    .score-pill.reject { background: var(--surface-high); color: var(--on-surface-variant); }
+
+    .cal-badge {
+      font-size: 11px;
+      font-weight: 600;
+      padding: 2px 7px;
+      border-radius: 6px;
+      white-space: nowrap;
+      flex-shrink: 0;
+    }
+    .cal-badge.uncalibrated { background: var(--surface-container); color: var(--on-surface-variant); }
+    .cal-badge.agreed { background: var(--success-container); color: var(--on-success-container); }
+    .cal-badge.rejected { background: var(--error-container); color: var(--on-error-container); }
+    .cal-badge.rescued { background: var(--primary-container); color: var(--on-primary-container); }
+    .cal-badge.pushed { background: var(--primary-container); color: var(--on-primary-container); }
+    .cal-badge.unknown { background: var(--warning-container); color: var(--on-warning-container); }
+
+    .cand-r2 {
+      font-size: 13px;
+      color: var(--on-surface-variant);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    .cand-r3 {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+      margin-top: 1px;
+    }
+    .meta-tags {
+      display: flex;
+      align-items: center;
+      gap: 5px;
+      flex-wrap: wrap;
+      min-width: 0;
+    }
+    .mini-tag {
+      font-size: 11px;
+      font-weight: 500;
+      padding: 1.5px 6px;
+      border-radius: 5px;
+      background: var(--surface-container);
+      color: var(--on-surface-variant);
+      white-space: nowrap;
+    }
+    .mini-tag.source { background: transparent; border: 1px solid var(--outline-variant); }
+    .att-tag {
+      font-size: 11px;
+      font-weight: 600;
+      display: inline-flex;
+      align-items: center;
+      gap: 3px;
+      white-space: nowrap;
+      flex-shrink: 0;
+    }
+    .att-tag.verified { color: var(--primary); }
+    .att-tag.word { color: var(--warning); }
+    .att-tag.online { color: var(--outline); font-weight: 500; }
+
+    /* =========================================================================
+       State Cards (Offline / Upgrade / Revoked / Empty)
+       ========================================================================= */
+    .state-card-wrap {
+      padding: 28px 18px;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+    }
+    .state-card {
+      width: 100%;
+      background: var(--surface-lowest);
+      border-radius: var(--k-radius);
+      padding: 24px 18px;
+      text-align: center;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 10px;
+      box-shadow: var(--shadow-card);
+    }
+    .state-icon {
+      width: 48px;
+      height: 48px;
+      border-radius: 14px;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      background: var(--primary-container);
+      color: var(--primary);
+      margin-bottom: 2px;
+    }
+    .state-icon.warn { background: var(--warning-container); color: var(--warning); }
+    .state-icon.err { background: var(--error-container); color: var(--error); }
+    .state-card h3 { font-size: 16px; font-weight: 650; }
+    .state-card p { font-size: 13px; line-height: 1.55; color: var(--on-surface-variant); }
+    .state-actions {
+      width: 100%;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+      margin-top: 6px;
+    }
+    .state-actions-row {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 8px;
+      width: 100%;
+    }
+
+    /* Flutter Buttons (theme.dart: height 44px, radius 14px) */
+    .f-btn {
+      height: 44px;
+      padding: 0 16px;
+      border-radius: var(--k-radius);
+      font-size: 14.5px;
+      font-weight: 600;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 6px;
+      transition: opacity 120ms ease, background 120ms ease;
+      white-space: nowrap;
+    }
+    .f-btn:active { opacity: 0.85; }
+    .f-btn-primary { background: var(--primary); color: var(--on-primary); }
+    .f-btn-outline { background: var(--surface-lowest); border: 1px solid var(--outline-variant); color: var(--on-surface); }
+    .f-btn-soft { background: var(--primary-container); color: var(--on-primary-container); }
+    .f-btn-danger-soft { background: var(--error-container); color: var(--on-error-container); }
+    .f-btn-success-soft { background: var(--success-container); color: var(--on-success-container); }
+    .f-btn-locked {
+      background: var(--surface-high);
+      color: var(--outline);
+      border: 1px solid var(--outline-variant);
+    }
+    .f-btn-sm { height: 36px; font-size: 13px; border-radius: 10px; padding: 0 12px; }
+
+    /* =========================================================================
+       Screen 2: Embedded Zhiyu Mobile Workbench (24x7 WebView)
+       ========================================================================= */
+    .webview-bar {
+      height: 38px;
+      padding: 0 12px;
+      background: var(--surface-lowest);
+      border-top: 0.5px solid var(--outline-variant);
+      border-bottom: 0.5px solid var(--outline-variant);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      flex-shrink: 0;
+    }
+    .webview-controls {
+      display: inline-flex;
+      align-items: center;
+      gap: 2px;
+    }
+    .wv-icon-btn {
+      width: 28px;
+      height: 28px;
+      border-radius: 8px;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      color: var(--on-surface-variant);
+    }
+    .wv-icon-btn:active { background: var(--surface-high); }
+    .wv-url-pill {
+      flex: 1;
+      min-width: 0;
+      height: 26px;
+      padding: 0 9px;
+      border-radius: 999px;
+      background: var(--surface-container);
+      font-size: 11.5px;
+      color: var(--on-surface-variant);
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      overflow: hidden;
+    }
+    .wv-url-text {
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    .zhiyu-h5 {
+      flex: 1;
+      min-height: 0;
+      overflow-y: auto;
+      background: var(--surface);
+      padding: 12px 14px 24px;
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+    }
+    .zhiyu-h5::-webkit-scrollbar { width: 0; }
+    .zhiyu-hero {
+      background: linear-gradient(135deg, #2440C8 0%, #4D6BFE 100%);
+      color: #FFFFFF;
+      border-radius: var(--k-radius);
+      padding: 14px 15px;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+    .zhiyu-hero-top {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+    }
+    .zhiyu-stats {
+      display: grid;
+      grid-template-columns: repeat(3, 1fr);
+      gap: 8px;
+      padding-top: 8px;
+      border-top: 1px solid rgba(255, 255, 255, 0.16);
+    }
+    .zhiyu-stat strong { display: block; font-size: 18px; font-weight: 700; }
+    .zhiyu-stat span { font-size: 11px; opacity: 0.85; }
+    .deeplink-banner {
+      padding: 10px 12px;
+      border-radius: 12px;
+      background: var(--success-container);
+      border: 1px solid rgba(31, 157, 85, 0.25);
+      color: var(--on-success-container);
+      font-size: 12px;
+      line-height: 1.5;
+      display: flex;
+      align-items: flex-start;
+      justify-content: space-between;
+      gap: 8px;
+    }
+    .zhiyu-batch-card {
+      background: var(--surface-lowest);
+      border-radius: var(--k-radius);
+      padding: 13px 14px;
+      box-shadow: var(--shadow-card);
+      display: flex;
+      flex-direction: column;
+      gap: 7px;
+      border: 1.5px solid transparent;
+    }
+    .zhiyu-batch-card.highlighted {
+      border-color: var(--primary);
+      box-shadow: 0 0 0 3px var(--primary-container);
+    }
+
+    /* =========================================================================
+       Screen 3: Candidate Detail & Structured Online Resume (Full Screen Push)
+       ========================================================================= */
+    .detail-layer {
+      position: absolute;
+      inset: 0;
+      background: var(--surface);
+      z-index: 20;
+      display: flex;
+      flex-direction: column;
+      transform: translateX(100%);
+      transition: transform 220ms cubic-bezier(0.22, 1, 0.36, 1);
+      pointer-events: none;
+    }
+    .detail-layer.open {
+      transform: translateX(0);
+      pointer-events: auto;
+    }
+    .detail-bar {
+      height: 50px;
+      padding: 0 10px 0 8px;
+      background: var(--surface);
+      border-bottom: 0.5px solid var(--outline-variant);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      flex-shrink: 0;
+    }
+    .detail-back {
+      height: 36px;
+      padding: 0 8px 0 4px;
+      border-radius: 10px;
+      display: inline-flex;
+      align-items: center;
+      gap: 2px;
+      font-size: 14px;
+      font-weight: 600;
+      color: var(--primary);
+    }
+    .detail-nav-group {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+    }
+    .nav-step-btn {
+      height: 30px;
+      padding: 0 9px;
+      border-radius: 8px;
+      background: var(--surface-lowest);
+      border: 1px solid var(--outline-variant);
+      font-size: 12px;
+      font-weight: 600;
+      color: var(--on-surface);
+      display: inline-flex;
+      align-items: center;
+      gap: 3px;
+    }
+    .nav-step-btn:disabled { opacity: 0.38; cursor: default; }
+
+    .detail-content {
+      flex: 1;
+      min-height: 0;
+      overflow-y: auto;
+      padding: 12px 14px 28px;
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+      scroll-behavior: smooth;
+    }
+    .detail-content::-webkit-scrollbar { width: 0; }
+
+    /* Identity Card */
+    .id-hero {
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      padding: 2px 2px 0;
+    }
+    .id-hero-top {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+    }
+    .id-name {
+      font-size: 21px;
+      font-weight: 700;
+      letter-spacing: -0.02em;
+    }
+    .id-sub {
+      font-size: 13px;
+      color: var(--on-surface-variant);
+      line-height: 1.45;
+    }
+
+    /* Prominent Attachment Entry Card (when verified) */
+    .att-entry-card {
+      width: 100%;
+      text-align: left;
+      padding: 12px 14px;
+      border-radius: var(--k-radius);
+      background: var(--primary-container);
+      border: 1px solid rgba(77, 107, 254, 0.24);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      transition: transform 100ms ease;
+    }
+    .att-entry-card:active { transform: scale(0.99); }
+    .att-entry-card.word-card {
+      background: var(--warning-container);
+      border-color: rgba(201, 122, 10, 0.25);
+    }
+    .att-icon-box {
+      width: 38px;
+      height: 38px;
+      border-radius: 10px;
+      background: var(--primary);
+      color: #fff;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      flex-shrink: 0;
+      font-size: 11px;
+      font-weight: 700;
+    }
+    .att-icon-box.word { background: var(--warning); }
+    .att-info { flex: 1; min-width: 0; }
+    .att-filename {
+      font-size: 13.5px;
+      font-weight: 650;
+      color: var(--on-primary-container);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    .word-card .att-filename { color: var(--on-warning-container); }
+    .att-sub {
+      font-size: 11.5px;
+      color: var(--on-surface-variant);
+      margin-top: 2px;
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      flex-wrap: wrap;
+    }
+    .sha-ok { color: var(--success); font-weight: 600; }
+
+    .no-att-caption {
+      padding: 8px 12px;
+      border-radius: 10px;
+      background: var(--surface-container);
+      font-size: 12px;
+      color: var(--on-surface-variant);
+      display: flex;
+      align-items: center;
+      gap: 7px;
+      line-height: 1.4;
+    }
+
+    /* Collapsible AI Screening Card */
+    .ai-card {
+      background: var(--surface-lowest);
+      border-radius: var(--k-radius);
+      box-shadow: var(--shadow-card);
+      overflow: hidden;
+    }
+    .ai-card-head {
+      width: 100%;
+      padding: 12px 14px;
+      text-align: left;
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+    .ai-head-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+    }
+    .ai-summary-text {
+      font-size: 13.5px;
+      line-height: 1.5;
+      color: var(--on-surface);
+    }
+    .ai-expand-body {
+      display: none;
+      padding: 0 14px 13px;
+      border-top: 0.5px solid var(--outline-variant);
+      flex-direction: column;
+      gap: 9px;
+      padding-top: 11px;
+    }
+    .ai-expand-body.open { display: flex; }
+    .ev-item {
+      padding: 9px 10px;
+      border-radius: 10px;
+      background: var(--surface-low);
+      border: 1px solid var(--outline-variant);
+      font-size: 12.5px;
+      line-height: 1.5;
+    }
+    .ev-head {
+      display: flex;
+      align-items: flex-start;
+      gap: 6px;
+      font-weight: 600;
+      margin-bottom: 4px;
+    }
+    .cite-chip {
+      font-family: var(--font-mono);
+      font-size: 11px;
+      font-weight: 700;
+      padding: 1px 6px;
+      border-radius: 5px;
+      background: var(--primary-container);
+      color: var(--on-primary-container);
+      flex-shrink: 0;
+    }
+    .ev-quote {
+      font-size: 12px;
+      color: var(--on-surface-variant);
+      padding-left: 8px;
+      border-left: 2px solid var(--primary);
+    }
+    .trace-pill {
+      padding: 7px 10px;
+      border-radius: 9px;
+      background: var(--surface-container);
+      font-size: 11.5px;
+      color: var(--on-surface-variant);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+    }
+
+    /* Structured Online Resume Cards */
+    .resume-card {
+      background: var(--surface-lowest);
+      border-radius: var(--k-radius);
+      padding: 15px 15px 16px;
+      box-shadow: var(--shadow-card);
+      display: flex;
+      flex-direction: column;
+      gap: 14px;
+    }
+    .res-sec-title {
+      font-size: 13px;
+      font-weight: 700;
+      color: var(--on-surface);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding-bottom: 7px;
+      border-bottom: 1px solid var(--outline-variant);
+      margin-bottom: 9px;
+    }
+    .res-kv-grid {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 8px 12px;
+      font-size: 13px;
+    }
+    .res-kv span { display: block; font-size: 11.5px; color: var(--outline); }
+    .res-kv strong { font-weight: 600; color: var(--on-surface); }
+    .res-entry { display: flex; flex-direction: column; gap: 4px; }
+    .res-entry + .res-entry {
+      margin-top: 12px;
+      padding-top: 12px;
+      border-top: 0.5px dashed var(--outline-variant);
+    }
+    .res-org { font-size: 14.5px; font-weight: 650; color: var(--on-surface); }
+    .res-role-time {
+      font-size: 12.5px;
+      color: var(--on-surface-variant);
+      display: flex;
+      justify-content: space-between;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+    .res-duty {
+      font-size: 14px;
+      line-height: 1.68;
+      color: var(--on-surface);
+      white-space: pre-line;
+      margin-top: 3px;
+    }
+    .skill-wrap { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 8px; }
+    .skill-chip {
+      font-size: 12px;
+      padding: 3px 9px;
+      border-radius: 999px;
+      background: var(--surface-container);
+      color: var(--on-surface-variant);
+    }
+    .cite-mark {
+      border-radius: 4px;
+      padding: 1px 2px;
+      transition: background 200ms ease, box-shadow 200ms ease;
+    }
+    .cite-mark.active {
+      background: var(--cite-bg);
+      box-shadow: 0 0 0 2px var(--cite-ring);
+    }
+
+    /* Fixed Bottom Rapid Calibration & Push Dock */
+    .cal-dock {
+      padding: 10px 14px 6px;
+      background: var(--surface-lowest);
+      border-top: 0.5px solid var(--outline-variant);
+      display: grid;
+      grid-template-columns: 1fr 1fr 1.15fr;
+      gap: 8px;
+      flex-shrink: 0;
+    }
+    .dock-btn {
+      height: 44px;
+      border-radius: var(--k-radius);
+      font-size: 13.5px;
+      font-weight: 650;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 5px;
+      white-space: nowrap;
+      padding: 0 8px;
+      transition: all 120ms ease;
+    }
+    .dock-btn:active { transform: scale(0.98); }
+    .dock-agree {
+      background: var(--surface-container);
+      color: var(--on-surface);
+      border: 1px solid var(--outline-variant);
+    }
+    .dock-agree.active {
+      background: var(--success-container);
+      color: var(--on-success-container);
+      border-color: rgba(31, 157, 85, 0.35);
+    }
+    .dock-reject {
+      background: var(--surface-container);
+      color: var(--on-surface);
+      border: 1px solid var(--outline-variant);
+    }
+    .dock-reject.active {
+      background: var(--error-container);
+      color: var(--on-error-container);
+      border-color: rgba(229, 72, 77, 0.35);
+    }
+    .dock-rescue.active {
+      background: var(--primary-container);
+      color: var(--on-primary-container);
+      border-color: rgba(77, 107, 254, 0.35);
+    }
+    .dock-push { background: var(--primary); color: var(--on-primary); }
+    .dock-push.locked { background: var(--surface-high); color: var(--outline); }
+    .dock-push.pushed { background: var(--success-container); color: var(--on-success-container); }
+    .dock-push.unknown { background: var(--warning-container); color: var(--on-warning-container); }
+
+    /* =========================================================================
+       Screen 4: Built-In Zero-Leak PDF / Image Viewer
+       ========================================================================= */
+    .viewer-layer {
+      position: absolute;
+      inset: 0;
+      background: #0B0D11;
+      color: #F2F4F8;
+      z-index: 35;
+      display: flex;
+      flex-direction: column;
+      transform: translateY(100%);
+      transition: transform 240ms cubic-bezier(0.22, 1, 0.36, 1);
+      pointer-events: none;
+    }
+    .viewer-layer.open {
+      transform: translateY(0);
+      pointer-events: auto;
+    }
+    .viewer-bar {
+      padding: 46px 12px 10px;
+      background: rgba(16, 18, 24, 0.94);
+      border-bottom: 1px solid rgba(255, 255, 255, 0.09);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      flex-shrink: 0;
+    }
+    .viewer-title-wrap { min-width: 0; flex: 1; }
+    .viewer-title {
+      font-size: 13px;
+      font-weight: 600;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    .viewer-sub {
+      font-size: 11px;
+      color: #9CA3AF;
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      margin-top: 2px;
+    }
+    .viewer-btn {
+      height: 30px;
+      min-width: 30px;
+      padding: 0 8px;
+      border-radius: 8px;
+      background: rgba(255, 255, 255, 0.10);
+      color: #fff;
+      font-size: 12.5px;
+      font-weight: 600;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+    }
+    .viewer-security-strip {
+      padding: 6px 14px;
+      background: rgba(77, 107, 254, 0.16);
+      border-bottom: 1px solid rgba(110, 134, 255, 0.24);
+      font-size: 11px;
+      color: #C7D4FF;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      flex-shrink: 0;
+    }
+
+    .viewer-canvas-wrap {
+      flex: 1;
+      min-height: 0;
+      position: relative;
+      overflow: auto;
+      padding: 16px 12px 32px;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 14px;
+    }
+    .viewer-canvas-wrap::-webkit-scrollbar { width: 0; height: 0; }
+
+    /* Anti-Leak Diagonal Watermark Overlay */
+    .watermark-layer {
+      position: absolute;
+      inset: 0;
+      pointer-events: none;
+      z-index: 5;
+      overflow: hidden;
+      display: grid;
+      grid-template-columns: repeat(2, 1fr);
+      gap: 64px 20px;
+      padding: 40px 10px;
+      align-content: start;
+    }
+    .wm-text {
+      font-size: 12px;
+      font-weight: 600;
+      letter-spacing: 0.08em;
+      color: rgba(120, 130, 150, 0.22);
+      transform: rotate(-28deg);
+      white-space: nowrap;
+      text-align: center;
+      user-select: none;
+    }
+
+    .pdf-sheet {
+      width: 100%;
+      background: #FFFFFF;
+      color: #16181D;
+      border-radius: 6px;
+      padding: 20px 18px;
+      box-shadow: 0 12px 32px rgba(0, 0, 0, 0.45);
+      transform-origin: top center;
+      transition: transform 140ms ease;
+      position: relative;
+    }
+    .pdf-sheet-bar {
+      position: absolute;
+      top: 0; left: 0; right: 0; height: 4px;
+      background: linear-gradient(90deg, #1D3557, #4D6BFE);
+      border-radius: 6px 6px 0 0;
+    }
+    .pdf-h1 { font-size: 18px; font-weight: 700; color: #111827; margin-bottom: 3px; }
+    .pdf-sec-h {
+      font-size: 12px;
+      font-weight: 700;
+      color: #1D3557;
+      border-bottom: 1px solid #E2E8F0;
+      padding-bottom: 3px;
+      margin: 12px 0 6px;
+    }
+    .pdf-ul { padding-left: 15px; font-size: 11.5px; line-height: 1.65; color: #374151; }
+    .pdf-ul li { margin-bottom: 3px; }
+    .pdf-pg-foot {
+      margin-top: 14px;
+      padding-top: 7px;
+      border-top: 1px dashed #E5E7EB;
+      display: flex;
+      justify-content: space-between;
+      font-size: 10px;
+      color: #9CA3AF;
+    }
+
+    /* Streaming Progress State inside Viewer */
+    .stream-loader {
+      width: 100%;
+      margin-top: 80px;
+      padding: 22px 18px;
+      border-radius: 16px;
+      background: rgba(255, 255, 255, 0.06);
+      border: 1px solid rgba(255, 255, 255, 0.10);
+      text-align: center;
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+    }
+    .prog-track {
+      width: 100%;
+      height: 6px;
+      border-radius: 999px;
+      background: rgba(255, 255, 255, 0.14);
+      overflow: hidden;
+    }
+    .prog-fill {
+      height: 100%;
+      border-radius: 999px;
+      background: #6E86FF;
+      transition: width 120ms linear;
+    }
+
+    /* =========================================================================
+       Bottom Sheets (theme.dart: 22px top radius, drag handle)
+       ========================================================================= */
+    .sheet-backdrop {
+      position: absolute;
+      inset: 0;
+      background: var(--scrim);
+      z-index: 45;
+      display: none;
+      align-items: flex-end;
+    }
+    .sheet-backdrop.open { display: flex; }
+    .bottom-sheet {
+      width: 100%;
+      max-height: 86%;
+      background: var(--surface-lowest);
+      border-radius: var(--k-sheet-radius) var(--k-sheet-radius) 0 0;
+      box-shadow: var(--shadow-sheet);
+      display: flex;
+      flex-direction: column;
+      overflow: hidden;
+      animation: sheetUp 200ms cubic-bezier(0.22, 1, 0.36, 1);
+    }
+    @keyframes sheetUp {
+      from { transform: translateY(36px); opacity: 0.7; }
+      to { transform: translateY(0); opacity: 1; }
+    }
+    .sheet-handle {
+      width: 36px;
+      height: 4px;
+      border-radius: 999px;
+      background: var(--outline-variant);
+      margin: 9px auto 4px;
+      flex-shrink: 0;
+    }
+    .sheet-head {
+      padding: 6px 18px 12px;
+      border-bottom: 0.5px solid var(--outline-variant);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      flex-shrink: 0;
+    }
+    .sheet-title { font-size: 16px; font-weight: 700; }
+    .sheet-body {
+      flex: 1;
+      min-height: 0;
+      overflow-y: auto;
+      padding: 14px 18px 16px;
+      display: flex;
+      flex-direction: column;
+      gap: 13px;
+    }
+    .sheet-body::-webkit-scrollbar { width: 0; }
+    .sheet-foot {
+      padding: 10px 18px 22px;
+      border-top: 0.5px solid var(--outline-variant);
+      background: var(--surface-lowest);
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+      flex-shrink: 0;
+    }
+
+    .reason-chips { display: flex; flex-wrap: wrap; gap: 8px; }
+    .reason-chip {
+      padding: 7px 12px;
+      border-radius: 999px;
+      background: var(--surface-container);
+      border: 1px solid var(--outline-variant);
+      font-size: 13px;
+      font-weight: 500;
+      color: var(--on-surface);
+    }
+    .reason-chip.active {
+      background: var(--primary-container);
+      border-color: var(--primary);
+      color: var(--on-primary-container);
+      font-weight: 600;
+    }
+    .f-input, .f-textarea {
+      width: 100%;
+      border-radius: var(--k-radius);
+      border: 1px solid var(--outline-variant);
+      background: var(--surface-low);
+      padding: 10px 12px;
+      font-size: 13.5px;
+      color: var(--on-surface);
+    }
+    .f-input:focus, .f-textarea:focus { border-color: var(--primary); background: var(--surface-lowest); }
+    .f-textarea { min-height: 68px; resize: none; line-height: 1.5; }
+
+    .reviewer-card {
+      width: 100%;
+      padding: 10px 12px;
+      border-radius: 12px;
+      border: 1px solid var(--outline-variant);
+      background: var(--surface-low);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      text-align: left;
+    }
+    .reviewer-card.selected {
+      background: var(--primary-container);
+      border-color: var(--primary);
+    }
+    .check-circle {
+      width: 20px;
+      height: 20px;
+      border-radius: 50%;
+      border: 1.5px solid var(--outline);
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      flex-shrink: 0;
+    }
+    .reviewer-card.selected .check-circle {
+      background: var(--primary);
+      border-color: var(--primary);
+      color: #fff;
+    }
+
+    /* Toast inside phone */
+    .phone-toast {
+      position: absolute;
+      left: 16px;
+      right: 16px;
+      bottom: 84px;
+      padding: 10px 14px;
+      border-radius: 12px;
+      background: #22252B;
+      color: #FFFFFF;
+      font-size: 13px;
+      line-height: 1.45;
+      z-index: 60;
+      box-shadow: 0 8px 24px rgba(0, 0, 0, 0.28);
+      opacity: 0;
+      transform: translateY(10px);
+      pointer-events: none;
+      transition: opacity 160ms ease, transform 160ms ease;
+      text-align: center;
+    }
+    .phone-toast.show { opacity: 1; transform: translateY(0); }
+
+    /* =========================================================================
+       Outer Prototype Studio Panel (Collapsible on Desktop, Hidden on Mobile)
+       ========================================================================= */
+    .studio-panel {
+      width: 320px;
+      max-height: calc(100vh - 36px);
+      background: var(--studio-card);
+      border: 1px solid var(--studio-border);
+      border-radius: 18px;
+      padding: 16px;
+      display: flex;
+      flex-direction: column;
+      gap: 14px;
+      overflow-y: auto;
+      box-shadow: 0 12px 36px rgba(0, 0, 0, 0.08);
+    }
+    .studio-panel.collapsed { width: auto; padding: 10px 14px; }
+    .studio-panel.collapsed .studio-sections { display: none; }
+    .studio-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+    }
+    .studio-title { font-size: 14px; font-weight: 700; }
+    .studio-sub { font-size: 11.5px; color: var(--studio-sub); margin-top: 2px; }
+    .studio-sections { display: flex; flex-direction: column; gap: 13px; }
+    .st-label {
+      font-size: 11px;
+      font-weight: 700;
+      letter-spacing: 0.04em;
+      color: var(--studio-sub);
+      text-transform: uppercase;
+      margin-bottom: 6px;
+    }
+    .st-row { display: flex; flex-wrap: wrap; gap: 6px; }
+    .st-chip {
+      font-size: 12px;
+      font-weight: 500;
+      padding: 5px 10px;
+      border-radius: 8px;
+      border: 1px solid var(--studio-border);
+      background: transparent;
+      color: var(--studio-ink);
+      transition: all 120ms ease;
+    }
+    .st-chip:hover { border-color: var(--primary); color: var(--primary); }
+    .st-chip.active { background: var(--primary); border-color: var(--primary); color: #fff; }
+
+    @media (max-width: 780px) {
+      .studio { padding: 0; gap: 0; }
+      .studio-panel { display: none; }
+      .device-shell { width: 100vw; height: 100dvh; border-radius: 0; padding: 0; box-shadow: none; }
+      .phone { border-radius: 0; }
+      .ios-status { display: none; }
+    }
+  </style>
+</head>
+<body>
+  <div class="studio">
+    <!-- =====================================================================
+         Mobile Device Simulator (390×844 Default, Switchable 360 / 390 / 430)
+         ===================================================================== -->
+    <div class="device-shell" id="deviceShell">
+      <div class="phone" id="phoneApp">
+        <!-- iOS Status Bar -->
+        <div class="ios-status">
+          <span>21:58</span>
+          <div class="ios-island"></div>
+          <div class="ios-status-icons">
+            <svg width="15" height="11" viewBox="0 0 16 12" fill="currentColor"><rect x="0" y="7" width="3" height="5" rx="1"/><rect x="4.5" y="4.5" width="3" height="7.5" rx="1"/><rect x="9" y="2" width="3" height="10" rx="1"/><rect x="13.5" y="0" width="2.5" height="12" rx="1" opacity="0.35"/></svg>
+            <svg width="14" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4"><path d="M5 12.55a11 11 0 0 1 14.08 0"/><path d="M8.53 16.11a6 6 0 0 1 6.95 0"/><circle cx="12" cy="19.5" r="1.5" fill="currentColor"/></svg>
+            <svg width="22" height="11" viewBox="0 0 26 12" fill="none"><rect x="0.7" y="0.7" width="21.6" height="10.6" rx="3" stroke="currentColor" stroke-opacity="0.45" stroke-width="1.2"/><rect x="2.5" y="2.5" width="16" height="7" rx="1.5" fill="currentColor"/><path d="M24 4v4" stroke="currentColor" stroke-opacity="0.5" stroke-width="1.6" stroke-linecap="round"/></svg>
+          </div>
+        </div>
+
+        <!-- Primary Screen Host -->
+        <div class="screen-host">
+          <!-- Top AppBar: Unified Dual Segment [校准台 | 知遇] + ComputerPill -->
+          <header class="appbar" id="mainAppBar">
+            <div class="seg-control" role="tablist" aria-label="招聘工作台切换">
+              <button class="seg-tab active" id="segCalibration" role="tab" aria-selected="true">
+                <span>校准台</span>
+                <span class="seg-badge tnum" id="uncalBadge">5</span>
+              </button>
+              <button class="seg-tab" id="segZhiyu" role="tab" aria-selected="false">
+                <span>知遇</span>
+              </button>
+            </div>
+            <div id="topRightSlot"></div>
+          </header>
+
+          <!-- Screen 1: Calibration Workbench Segment -->
+          <section id="screenCalibration" style="flex:1;min-height:0;display:flex;flex-direction:column;"></section>
+
+          <!-- Screen 2: Embedded Zhiyu Mobile Workbench (24x7) -->
+          <section id="screenZhiyu" style="flex:1;min-height:0;display:none;flex-direction:column;"></section>
+
+          <!-- Placeholder for other 4 tabs (Chat / Waiting / Board / More) -->
+          <section id="screenOtherTab" style="flex:1;min-height:0;display:none;flex-direction:column;"></section>
+
+          <!-- Bottom 5-Tab NavigationBar (theme.dart + home.dart) -->
+          <nav class="nav-bar" aria-label="底部导航">
+            <button class="nav-item" data-tab="chat">
+              <span class="nav-icon-wrap">
+                <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><path d="M21 11.5a8.38 8.38 0 0 1-.9 3.8 8.5 8.5 0 0 1-7.6 4.7 8.38 8.38 0 0 1-3.8-.9L3 21l1.9-5.7a8.38 8.38 0 0 1-.9-3.8 8.5 8.5 0 0 1 4.7-7.6 8.38 8.38 0 0 1 3.8-.9h.5a8.48 8.48 0 0 1 8 8v.5z"/></svg>
+              </span>
+              <span>聊天</span>
+            </button>
+            <button class="nav-item" data-tab="waiting">
+              <span class="nav-icon-wrap">
+                <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><polyline points="22 12 16 12 14 15 10 15 8 12 2 12"/><path d="M5.45 5.11 2 12v6a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2v-6l-3.45-6.89A2 2 0 0 0 16.76 4H7.24a2 2 0 0 0-1.79 1.11z"/></svg>
+                <span class="nav-badge tnum">2</span>
+              </span>
+              <span>待处理</span>
+            </button>
+            <button class="nav-item active" data-tab="recruiting">
+              <span class="nav-icon-wrap">
+                <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="m16 11 2 2 4-4"/></svg>
+                <span class="nav-badge brand tnum" id="navRecruitBadge">5</span>
+              </span>
+              <span>校准台</span>
+            </button>
+            <button class="nav-item" data-tab="board">
+              <span class="nav-icon-wrap">
+                <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><rect x="3" y="3" width="18" height="18" rx="3"/><path d="M9 3v18"/><path d="M15 3v18"/></svg>
+              </span>
+              <span>看板</span>
+            </button>
+            <button class="nav-item" data-tab="more">
+              <span class="nav-icon-wrap">
+                <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1"><circle cx="5" cy="12" r="1.4" fill="currentColor"/><circle cx="12" cy="12" r="1.4" fill="currentColor"/><circle cx="19" cy="12" r="1.4" fill="currentColor"/></svg>
+              </span>
+              <span>更多</span>
+            </button>
+          </nav>
+
+          <!-- Screen 3: Candidate Detail & Structured Online Resume Overlay -->
+          <div class="detail-layer" id="detailLayer" aria-hidden="true"></div>
+
+          <!-- Screen 4: Built-In Zero-Leak PDF / Image Viewer -->
+          <div class="viewer-layer" id="viewerLayer" aria-hidden="true"></div>
+
+          <!-- Bottom Sheet Container (Reason Sheet / Push Sheet / Computer Sheet) -->
+          <div class="sheet-backdrop" id="sheetBackdrop">
+            <div class="bottom-sheet" id="bottomSheet" role="dialog" aria-modal="true"></div>
+          </div>
+
+          <div class="phone-toast" id="phoneToast"></div>
+        </div>
+
+        <!-- Home Indicator -->
+        <div class="home-indicator-wrap">
+          <div class="home-indicator"></div>
+        </div>
+      </div>
+    </div>
+
+    <!-- =====================================================================
+         Collapsible Desktop Prototype Showcase Panel
+         ===================================================================== -->
+    <aside class="studio-panel" id="studioPanel">
+      <div class="studio-head">
+        <div>
+          <div class="studio-title">正式定稿原型控制台（Gemini 主笔）</div>
+          <div class="studio-sub">知遇 DSH 手机端「校准台 + 知遇」v1.1</div>
+        </div>
+        <button class="st-chip" id="toggleStudioBtn">收起</button>
+      </div>
+
+      <div class="studio-sections">
+        <div>
+          <div class="st-label">视口尺寸 & 外观主题</div>
+          <div class="st-row">
+            <button class="st-chip" data-size="360">360px 小屏</button>
+            <button class="st-chip active" data-size="390">390px 标准</button>
+            <button class="st-chip" data-size="430">430px 大屏</button>
+          </div>
+          <div class="st-row" style="margin-top:6px;">
+            <button class="st-chip active" data-theme-set="light">浅色（iOS 分组）</button>
+            <button class="st-chip" data-theme-set="dark">暗色（DSH Dark）</button>
+          </div>
+        </div>
+
+        <div>
+          <div class="st-label">5 屏 + 2 浮层一键直达</div>
+          <div class="st-row">
+            <button class="st-chip" data-scene="s1">屏1 校准台名单</button>
+            <button class="st-chip" data-scene="s2">屏2 内嵌「知遇」</button>
+            <button class="st-chip" data-scene="s3-pdf">屏3 详情（PDF原件）</button>
+            <button class="st-chip" data-scene="s3-online">屏3 详情（仅在线）</button>
+            <button class="st-chip" data-scene="s3-reject">屏3 详情（AI淘汰捞回）</button>
+            <button class="st-chip" data-scene="s4-pdf">屏4 无外泄PDF（流式+水印）</button>
+            <button class="st-chip" data-scene="s4-img">屏4 图片原件缩放</button>
+            <button class="st-chip" data-scene="s4-word">屏4 Word防外泄兜底</button>
+            <button class="st-chip" data-scene="sh-reason">浮层1 一句话理由抽屉</button>
+            <button class="st-chip" data-scene="sh-push">浮层2 推知遇+OneID检索</button>
+          </div>
+        </div>
+
+        <div>
+          <div class="st-label">异常与安全边界验收态</div>
+          <div class="st-row">
+            <button class="st-chip" data-scene="err-offline">电脑离线→切知遇24×7</button>
+            <button class="st-chip" data-scene="err-upgrade">旧版DSH待升级</button>
+            <button class="st-chip" data-scene="err-auth">电脑未授权知遇</button>
+            <button class="st-chip" data-scene="err-unknown">退出码4未知态锁死</button>
+            <button class="st-chip" data-scene="err-revoked">401吊销清缓存</button>
+            <button class="st-chip" data-scene="err-weaknet">弱网PDF失败重试</button>
+            <button class="st-chip" data-scene="err-empty">筛选空态</button>
+          </div>
+        </div>
+      </div>
+    </aside>
+  </div>
+
+  <script>
+    /* =========================================================================
+       Realistic Business Dataset (国仪量子 · 知遇 DSH 手机端真实场景数据)
+       ========================================================================= */
+    const COMPUTERS = [
+      { id: 'neo', name: '传感 Neo', status: 'online', desc: '本机 DSH v0.9.4 · 加密通道已连接' },
+      { id: 'rd-mac', name: '研发招聘机', status: 'offline', desc: '电脑已休眠或未启动 DSH（知遇段仍 24×7 可用）' },
+      { id: 'legacy', name: '旧版电脑', status: 'upgrade', desc: 'DSH v0.7.2 · 暂未包含移动校准台子服务' }
+    ];
+
+    const REVIEWERS = [
+      { id: 'u_cq0182', name: '王磊', dept: '量子计算研发部', title: '高级研发经理', empNo: 'CQ0182' },
+      { id: 'u_cq0429', name: '王磊', dept: '供应链质量部', title: '质量总监', empNo: 'CQ0429' },
+      { id: 'u_cq0115', name: '李敏', dept: '精密仪器事业部', title: '硬件首席架构师', empNo: 'CQ0115' },
+      { id: 'u_cq0204', name: '张峰', dept: 'AI 效能与数字化部', title: '效率负责人', empNo: 'CQ0204' }
+    ];
+
+    const BATCHES = [
+      { id: 'b12', num: '#12', time: '今天 20:15', jobTitle: '高级硬件工程师', collapsed: false },
+      { id: 'b11', num: '#11', time: '今天 18:40', jobTitle: 'AI效率经理', collapsed: false },
+      { id: 'direct', num: '直录', time: '主动沟通 · 无轮次', jobTitle: '高级硬件工程师', collapsed: false }
+    ];
+
+    const CANDIDATES = [
+      {
+        uid: 'lu',
+        batchId: 'b12',
+        roundId: 'r_1209_12',
+        name: '陆冰冰',
+        jobTitle: '高级硬件工程师',
+        channel: '猎聘',
+        source: '推荐池',
+        score: 86,
+        verdict: 'recommend',
+        verdictLabel: '推荐',
+        calibration: 'uncalibrated', // uncalibrated | agreed | rejected | rescued
+        calibrationNote: '',
+        pushStatus: 'ready', // ready | succeeded | unknown
+        batchCode: null,
+        sex: '男', age: 32, years: '9年', city: '合肥', status: '在职-考虑机会',
+        education: '本科 · 合肥工业大学（211）· 测控技术与仪器',
+        company: '新华三技术有限公司',
+        title: '高级硬件开发工程师',
+        salary: '32-38K · 15薪',
+        attachment: { type: 'pdf', verified: true, filename: '陆冰冰_高级硬件工程师_简历.pdf', size: '1.8 MB', sha: 'e4f91a8c2d07', pages: 2 },
+        aiSummary: '9 年高速数字硬件全流程，主导 10~18 层高速单板与 6Kpin 正交背板落地，合肥本地。',
+        gaps: ['偏数通高速单板，超低噪声模拟前端经验待面试核实'],
+        trace: 'liepin_read_resume + score_v3 · 0.92s · SHA 已核验',
+        evidence: [
+          { claim: '主导 18 层高速主控板及 6Kpin 背板全流程量产', quote: '独立负责 400G 交换机 18 层高速主控板及 6Kpin 正交背板原理图、叠层规划与 SI/PI 仿真验证，一次性量产导入良率 99.4%。' },
+          { claim: '具备高速 SerDes 调优与 EMC 整改实战', quote: '主导 25G/56G PAM4 SerDes 通道眼图调优与 Class A 辐射超标整改，缩短 DVT 周期 3 周。' }
+        ],
+        resume: {
+          wants: '高级硬件工程师 / 硬件架构师 · 合肥 · 34-40K',
+          edu: [{ school: '合肥工业大学（211）', major: '测控技术与仪器 · 本科（统招）', period: '2013.09 – 2017.06' }],
+          work: [
+            {
+              org: '新华三技术有限公司（合肥研发中心）',
+              role: '高级硬件开发工程师',
+              period: '2020.04 – 至今',
+              duty: '1. 独立负责 400G 交换机 18 层高速主控板及 6Kpin 正交背板原理图、叠层规划与 SI/PI 仿真验证，一次性量产导入良率 99.4%。\n2. 主导 25G/56G PAM4 SerDes 通道眼图调优与 Class A 辐射超标整改，缩短 DVT 周期 3 周。\n3. 制定高速 DDR4/DDR5 与大电流多相电源设计 CheckList，带教 4 名初级硬件工程师。'
+            },
+            {
+              org: '科大智能科技股份有限公司',
+              role: '硬件工程师',
+              period: '2017.07 – 2020.03',
+              duty: '负责工业配电测控终端 ARM+FPGA 8~10 层主控板原理图设计与高精度 ADC 同步采样电路抗干扰优化，通过国网四级 EMC 认证。'
+            }
+          ],
+          projects: [
+            {
+              name: '400G 核心交换机主控与正交背板平台（硬件负责人）',
+              period: '2022.06 – 2024.11',
+              detail: '单板含 1,400+ 组高速差分对与 850W 供电树，牵头叠层与 SI/PI 仿真验证，量产直通率 99.4%。'
+            }
+          ],
+          skills: ['10-18层高速板', '6Kpin背板', 'SI/PI仿真', 'FPGA/ARM', 'Cadence Allegro', 'EMC整改'],
+          self: '9 年一线硬件设计及量产交付经验，扎根合肥高新区，期待加入硬科技精密仪器团队深耕。'
+        }
+      },
+      {
+        uid: 'lin',
+        batchId: 'b12',
+        roundId: 'r_1209_12',
+        name: '林致远',
+        jobTitle: '高级硬件工程师',
+        channel: 'BOSS',
+        source: '搜索',
+        score: 83,
+        verdict: 'recommend',
+        verdictLabel: '推荐',
+        calibration: 'uncalibrated',
+        calibrationNote: '',
+        pushStatus: 'ready',
+        batchCode: null,
+        sex: '男', age: 30, years: '7年', city: '合肥', status: '在职-考虑机会',
+        education: '硕士 · 南京航空航天大学（211）· 电子科学与技术',
+        company: '合肥某高端精密光电仪器企业',
+        title: '高级硬件工程师',
+        salary: '28-34K',
+        attachment: { type: 'image', verified: true, filename: '林致远_精密硬件长图简历.png', size: '1.2 MB', sha: '7b30c19e41fa', pages: 1 },
+        aiSummary: '7 年弱信号模拟采集与 FPGA 高速控制板经验，擅长低噪声 LDO 供电与精密温控电路。',
+        gaps: ['团队带教规模较小，偏独立技术骨干'],
+        trace: 'boss_read_resume + image_sha_verify · 0.85s',
+        evidence: [
+          { claim: '具备低噪声模拟前端与精密温控硬件量产经验', quote: '主导高灵敏度光电探测器前置放大与 ±0.01℃ 精密 TEC 温控硬件模块，稳定交付 200+ 套整机。' }
+        ],
+        resume: {
+          wants: '高级硬件工程师 · 合肥 · 30-35K',
+          edu: [{ school: '南京航空航天大学（211）', major: '电子科学与技术 · 硕士（统招）', period: '2016.09 – 2019.06' }],
+          work: [
+            {
+              org: '合肥微光精密仪器有限公司',
+              role: '高级硬件工程师',
+              period: '2019.07 – 至今',
+              duty: '主导高灵敏度光电探测器前置放大与 ±0.01℃ 精密 TEC 温控硬件模块，稳定交付 200+ 套整机；负责 12 层数模混合板卡 Layout 评审与 EMC 测试。'
+            }
+          ],
+          projects: [
+            { name: '拉曼光谱仪核心采集与温控硬件板卡', period: '2023.01 – 2025.09', detail: '实现 24-bit 低噪声采集链路，信噪比提升 8dB。' }
+          ],
+          skills: ['模拟前端AFE', '精密TEC温控', '24-bit ADC', '12层数模混合板', 'EMC整改'],
+          self: '深耕科学仪器精密模拟与数模混合电路 7 年，注重工程可靠性与可制造性。'
+        }
+      },
+      {
+        uid: 'chen',
+        batchId: 'b12',
+        roundId: 'r_1209_12',
+        name: '陈明远',
+        jobTitle: '高级硬件工程师',
+        channel: 'BOSS',
+        source: '推荐池',
+        score: 88,
+        verdict: 'recommend',
+        verdictLabel: '推荐',
+        calibration: 'agreed',
+        calibrationNote: '中科大硕士+精密质检硬件架构极度贴合，已推知遇',
+        pushStatus: 'succeeded',
+        batchCode: 'ZY-20261208',
+        sex: '男', age: 31, years: '7年', city: '合肥', status: '在职-月内到岗',
+        education: '硕士 · 中国科学技术大学（985/C9）· 控制科学与工程',
+        company: '合肥微视智检科技有限公司',
+        title: '硬件架构师',
+        salary: '36-42K',
+        attachment: { type: 'pdf', verified: true, filename: '陈明远_工业AI与硬件架构_简历.pdf', size: '1.1 MB', sha: 'a91c03d8e772', pages: 1 },
+        aiSummary: '中科大硕士，7 年工业自动化与 AI 质检精密硬件系统落地，已推送知遇批次。',
+        gaps: ['薪资预期接近上限，复试需沟通总包结构'],
+        trace: 'boss_read_resume + zhiyu_push · 已入库 #ZY-20261208',
+        evidence: [
+          { claim: '主导精密光学检测核心采集与 FPGA 预处理板卡', quote: '负责微米级工业 AI 质检设备主控与 FPGA 图像预处理板卡架构，支持 4 路 CoaXPress 高速采集与纳秒级频闪同步。' }
+        ],
+        resume: {
+          wants: '高级硬件工程师 / 硬件架构师 · 合肥 · 36-44K',
+          edu: [{ school: '中国科学技术大学（985/C9）', major: '控制科学与工程 · 硕士（统招）', period: '2016.09 – 2019.06' }],
+          work: [
+            {
+              org: '合肥微视智检科技有限公司',
+              role: '硬件架构师',
+              period: '2021.05 – 至今',
+              duty: '负责微米级工业 AI 质检设备主控与 FPGA 图像预处理板卡架构，支持 4 路 CoaXPress 高速采集与纳秒级频闪同步；带 6 人小组交付 3 代半导体检测仪。'
+            }
+          ],
+          projects: [
+            { name: '晶圆亚微米级 AI 在线检测仪硬件系统', period: '2022.09 – 2025.08', detail: '交付头部晶圆厂 26 台套，整机 MTBF 超 3,000 小时。' }
+          ],
+          skills: ['中科大硕士', 'FPGA高速采集', '工业AI质检', '精密运动控制', '团队管理'],
+          self: '兼具学术底蕴与高端装备量产交付能力，期待参与科学仪器国产替代研发。'
+        }
+      },
+      {
+        uid: 'hu',
+        batchId: 'b11',
+        roundId: 'r_1209_11',
+        name: '胡先生',
+        jobTitle: 'AI效率经理',
+        channel: '智联',
+        source: '搜索',
+        score: 84,
+        verdict: 'recommend',
+        verdictLabel: '推荐',
+        calibration: 'uncalibrated',
+        calibrationNote: '',
+        pushStatus: 'ready',
+        batchCode: null,
+        sex: '男', age: 28, years: '5年', city: '合肥', status: '在职-正在找工作',
+        education: '本科 · 安徽工程大学 · 数据科学与大数据技术',
+        company: '安徽优旦科技有限公司',
+        title: 'AI应用开发工程师',
+        salary: '22-26K',
+        attachment: { type: 'none', verified: false, filename: null, size: null, sha: null, pages: 0 },
+        aiSummary: '工业/电池智能运维 MCP+Agent+RAG 落地扎实，智能取数日均 2,000 次效率提升 80%。',
+        gaps: ['偏研发实施角色，精益生产流程再造与跨部门管理推动力需面试核实'],
+        trace: 'zhilian_read_resume · 0.78s · 100% 原始留痕 3,609 字',
+        evidence: [
+          { claim: '构建工业电池运维 MCP + Multi-Agent + RAG 平台', quote: '基于 MCP 协议与多 Agent 编排构建电池健康诊断与工业运维助手，异常定位耗时由 45 分钟降至 6 分钟。' },
+          { claim: '全员自助智能取数日均 2,000 次提效 80%', quote: '设计 Text2SQL + 语义指标层智能取数引擎，日均调用超 2,000 次，跨表取数效率提升 80%。' }
+        ],
+        resume: {
+          wants: 'AI效率经理 / AI应用落地负责人 · 合肥 · 22-28K',
+          edu: [{ school: '安徽工程大学', major: '数据科学与大数据技术 · 本科（统招）', period: '2017.09 – 2021.06' }],
+          work: [
+            {
+              org: '安徽优旦科技有限公司（合肥高新区）',
+              role: 'AI应用开发工程师',
+              period: '2023.03 – 至今',
+              duty: '1. 基于 MCP 协议与多 Agent 编排构建电池健康诊断与工业运维助手，异常定位耗时由 45 分钟降至 6 分钟。\n2. 设计 Text2SQL + 语义指标层智能取数引擎，日均调用超 2,000 次，跨表取数效率提升 80%。\n3. 搭建 600+ 工业问答评测集，混合检索与护栏校验将幻觉率控制在 1.8% 以下。'
+            },
+            {
+              org: '讯飞生态智能制造合作企业',
+              role: '大数据应用工程师',
+              period: '2021.07 – 2023.02',
+              duty: '负责离散制造客户质量追溯数仓建模与自动化 BI 看板，压缩工厂周度异常复盘耗时 50%。'
+            }
+          ],
+          projects: [
+            { name: '优旦工业电池智能运维 MCP+Agent 平台', period: '2024.04 – 至今', detail: '封装 14 个只读诊断工具接入 Agent，月均节省资深工程师排查工时 320 小时。' }
+          ],
+          skills: ['MCP协议', 'Multi-Agent', 'RAG知识库', 'Text2SQL', 'Python/TS', '工业数据分析'],
+          self: '5 年数据与 AI 应用落地经验，关注技术对业务真实人效的量化改善，把 Demo 做成每天被用 2,000 次的生产工具。'
+        }
+      },
+      {
+        uid: 'ge',
+        batchId: 'b11',
+        roundId: 'r_1209_11',
+        name: '葛先生',
+        jobTitle: 'AI效率经理',
+        channel: '智联',
+        source: '推荐池',
+        score: 76,
+        verdict: 'review',
+        verdictLabel: '待定',
+        calibration: 'uncalibrated',
+        calibrationNote: '',
+        pushStatus: 'ready',
+        batchCode: null,
+        sex: '男', age: 26, years: '3年', city: '合肥', status: '离职-正在找工作',
+        education: '本科 · 合肥大学 · 计算机科学与技术',
+        company: '济宁融拓电子科技有限公司',
+        title: 'AI应用开发工程师',
+        salary: '16-20K',
+        attachment: { type: 'word', verified: true, filename: '葛先生_AI应用开发简历.docx', size: '420 KB', sha: '5dbf20fb7f37', pages: 0 },
+        aiSummary: '工业设备故障远程会诊 Agent/RAG 与标书审核经验完整，缺企业级精益管理主导经历。',
+        gaps: ['3 年经验偏执行层；期望城市含成都/深圳需确认留肥意愿'],
+        trace: 'zhilian_read_resume · 0.96s · Word 原件已核验',
+        evidence: [
+          { claim: '开发工业设备故障会诊 Agent 与 300 页标书审核工具', quote: '构建覆盖 120 类工业机电设备的故障远程会诊 Agent 与标书审核工具，单份标书初审耗时由 4 小时缩至 18 分钟。' }
+        ],
+        resume: {
+          wants: 'AI应用开发 / 大模型工程师 · 合肥、成都、深圳 · 16-22K',
+          edu: [{ school: '合肥大学', major: '计算机科学与技术 · 本科（统招）', period: '2019.09 – 2023.06' }],
+          work: [
+            {
+              org: '济宁融拓电子科技有限公司（合肥组）',
+              role: 'AI应用开发工程师',
+              period: '2024.02 – 2026.10',
+              duty: '构建覆盖 120 类工业机电设备的故障远程会诊 Agent 与标书审核工具，单份标书初审耗时由 4 小时缩至 18 分钟；负责复杂 PDF 参数表 OCR 还原管线。'
+            }
+          ],
+          projects: [
+            { name: 'FaultPanel 设备故障远程会诊系统', period: '2025.06 – 2026.10', detail: '支持多轮追问定位故障码并溯源 SOP 维修手册原页，售后一次解决率提升 24%。' }
+          ],
+          skills: ['工业Agent', 'RAG手册检索', '标书审核', 'OCR解析', 'LangGraph'],
+          self: '执行力强、擅长将大模型与工业知识文档结合，已离职可快速到岗。'
+        }
+      },
+      {
+        uid: 'liao',
+        batchId: 'b11',
+        roundId: 'r_1209_11',
+        name: '廖女士',
+        jobTitle: 'AI效率经理',
+        channel: '智联',
+        source: '搜索',
+        score: 52,
+        verdict: 'reject',
+        verdictLabel: '淘汰',
+        calibration: 'uncalibrated',
+        calibrationNote: '',
+        pushStatus: 'ready',
+        batchCode: null,
+        sex: '女', age: 24, years: '27年应届', city: '合肥（在校）', status: '在校-正在找工作',
+        education: '硕士 · 安徽大学（211）· 计算机科学与技术',
+        company: '安徽大学智能计算实验室',
+        title: '硕士研究生（2027届）',
+        salary: '面议',
+        attachment: { type: 'none', verified: false, filename: null, size: null, sha: null, pages: 0 },
+        aiSummary: '2027 届在校应届生且期望城市为上海/杭州/苏州，缺全职及经理级跨部门推动经验。',
+        gaps: ['在校应届生无全职工作经历', '期望城市偏向长三角一线'],
+        trace: 'zhilian_read_resume · 0.64s · 命中社招硬门槛排除规则',
+        evidence: [
+          { claim: '在校应届身份且意向城市偏离合肥', quote: '2027年6月毕业（硕士在读），期望工作城市：上海、杭州、苏州；研究方向为大语言模型微调与多模态检索。' }
+        ],
+        resume: {
+          wants: '大模型算法工程师（校招） · 上海、杭州、苏州 · 18-24K',
+          edu: [{ school: '安徽大学（211）', major: '计算机科学与技术 · 硕士在读（2027届）', period: '2024.09 – 2027.06' }],
+          work: [
+            { org: '杭州某电商 AI 实验室（暑期实习）', role: '大模型应用实习生', period: '2026.06 – 2026.09', duty: '协助搭建客服知识库评测集并基于 Qwen 做 LoRA 指令微调实验。' }
+          ],
+          projects: [
+            { name: '中文长文档跨页表格 RAG 切分课题', period: '2025.03 – 2026.05', detail: '公开中文检索基准 Recall@5 提升 4.2%，发表会议论文 1 篇。' }
+          ],
+          skills: ['2027届硕士', 'RAG研究', 'LoRA微调', 'PyTorch'],
+          self: '2027年6月毕业（硕士在读），期望工作城市：上海、杭州、苏州；研究方向为大语言模型微调与多模态检索。'
+        }
+      },
+      {
+        uid: 'zhou',
+        batchId: 'direct',
+        roundId: null, // Tests roundId == null direct talent-pool calibration & push!
+        name: '周志远',
+        jobTitle: '高级硬件工程师',
+        channel: '猎聘',
+        source: '主动沟通',
+        score: 85,
+        verdict: 'recommend',
+        verdictLabel: '推荐',
+        calibration: 'uncalibrated',
+        calibrationNote: '',
+        pushStatus: 'ready',
+        batchCode: null,
+        sex: '男', age: 30, years: '6年', city: '合肥', status: '在职-考虑机会',
+        education: '硕士 · 东南大学（985）· 仪器科学与技术',
+        company: '中电科精密测试技术研究院',
+        title: '资深硬件工程师',
+        salary: '30-35K',
+        attachment: { type: 'pdf', verified: true, filename: '周志远_精密仪器硬件架构.pdf', size: '1.4 MB', sha: 'c702b8e110a9', pages: 1 },
+        aiSummary: '主动沟通直录（无评审轮次）：东南大学仪器硕士，6 年微弱信号锁相放大采集硬件经验。',
+        gaps: ['主动沟通入库，未经过历史批量评审轮次，建议核验项目量产规模'],
+        trace: 'talent_pool_direct · roundId=null · 本人 PDF 原件已核验',
+        evidence: [
+          { claim: '具备科研级超低噪声模拟前端硬件量产能力', quote: '主导高灵敏度锁相放大器模拟前端与 24-bit 低噪声采集卡设计，输入参考噪声低至 2.1nV/√Hz。' }
+        ],
+        resume: {
+          wants: '高级硬件工程师 · 合肥 · 32-38K',
+          edu: [{ school: '东南大学（985）', major: '仪器科学与技术 · 硕士（统招）', period: '2017.09 – 2020.06' }],
+          work: [
+            {
+              org: '中电科精密测试技术研究院（合肥分部）',
+              role: '资深硬件工程师',
+              period: '2020.07 – 至今',
+              duty: '主导高灵敏度锁相放大器模拟前端与 24-bit 低噪声采集卡设计，输入参考噪声低至 2.1nV/√Hz；负责整机低相噪频率综合器与屏蔽腔体设计。'
+            }
+          ],
+          projects: [
+            { name: '双通道数字锁相放大器整机硬件平台', period: '2022.01 – 2025.06', detail: '指标对标瑞士同级机型，已批量供货 40+ 高校实验室。' }
+          ],
+          skills: ['东南大学硕士', '弱信号模拟前端', '锁相放大器', '24-bit采集', '低相噪时钟'],
+          self: '专注科学仪器模拟与数模混合硬件 6 年，期待加入国仪量子研发世界级科学仪器。'
+        }
+      }
+    ];
+
+    const ZHIYU_BATCHES = [
+      {
+        batchId: 'ZY-20261208',
+        title: '高级硬件工程师 · 12-08 精选推荐',
+        time: '昨天 19:20',
+        candidates: '陈明远（中科大硕士 · 88分）',
+        reviewer: '王磊（量子计算研发部）',
+        status: '面试官已通过初筛 · 建议约一面',
+        statusType: 'success'
+      },
+      {
+        batchId: 'ZY-20261206',
+        title: 'AI效率经理 · 12-06 首轮推荐',
+        time: '12-06 16:45',
+        candidates: '孙明辉、刘泽楷（2人）',
+        reviewer: '张峰（AI效能部）',
+        status: '待面试官筛选（1/2 已反馈）',
+        statusType: 'pending'
+      }
+    ];
+
+    /* =========================================================================
+       State
+       ========================================================================= */
+    const state = {
+      bottomTab: 'recruiting',      // chat | waiting | recruiting | board | more
+      topSegment: 'calibration',    // calibration | zhiyu
+      computerId: 'neo',            // neo | rd-mac | legacy
+      revokedError: false,
+      searchQuery: '',
+      jobFilter: 'all',
+      channelFilter: 'all',
+      sourceFilter: 'all',
+      quickFilter: 'all',           // all | uncalibrated | only_att | agreed | rejected
+      activeDetailUid: null,
+      aiExpanded: false,
+      highlightedQuoteIdx: null,
+      // Viewer state
+      viewerOpen: false,
+      viewerUid: null,
+      viewerZoom: 100,
+      viewerPage: 1,
+      viewerCachedUids: new Set(),
+      viewerLoading: false,
+      viewerProgress: 0,
+      viewerWeakNetErr: false,
+      viewerTimer: null,
+      // Zhiyu WebView state
+      zhiyuUrl: 'https://zhiyu.ciqtek.com/m/',
+      zhiyuDeepLinkBatch: null,
+      zhiyuLoading: false,
+      // Bottom Sheet state
+      sheetType: null,              // null | computer | reason | push
+      reasonMode: 'rejected',       // rejected | rescued
+      selectedReasonChips: new Set(),
+      reasonCustomText: '',
+      pushUid: null,
+      pushUnauthorizedDemo: false,
+      pushSimulateUnknown: false,
+      pushReviewerQuery: '',
+      pushSelectedReviewers: new Set(['u_cq0182']),
+      pushBatchTitle: '',
+      pushNote: '',
+      pushSuccessBatchId: null,
+      pushBatchSeq: 7
+    };
+
+    const $ = (s) => document.querySelector(s);
+    const $$ = (s) => [...document.querySelectorAll(s)];
+    const esc = (s = '') => String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+
+    let toastTimer = null;
+    function showToast(msg) {
+      const el = $('#phoneToast');
+      el.textContent = msg;
+      el.classList.add('show');
+      clearTimeout(toastTimer);
+      toastTimer = setTimeout(() => el.classList.remove('show'), 2300);
+    }
+
+    function activeComputer() {
+      return COMPUTERS.find(c => c.id === state.computerId) || COMPUTERS[0];
+    }
+
+    function getFilteredCandidates() {
+      const q = state.searchQuery.trim().toLowerCase();
+      return CANDIDATES.filter(c => {
+        if (state.jobFilter !== 'all' && c.jobTitle !== state.jobFilter) return false;
+        if (state.channelFilter !== 'all' && c.channel !== state.channelFilter) return false;
+        if (state.sourceFilter !== 'all' && c.source !== state.sourceFilter) return false;
+        if (state.quickFilter === 'uncalibrated' && c.calibration !== 'uncalibrated') return false;
+        if (state.quickFilter === 'only_att' && !c.attachment.verified) return false;
+        if (state.quickFilter === 'agreed' && c.calibration !== 'agreed' && c.calibration !== 'rescued') return false;
+        if (state.quickFilter === 'rejected' && c.calibration !== 'rejected') return false;
+        if (q) {
+          const hay = [c.name, c.company, c.title, c.jobTitle, c.aiSummary, c.education].join(' ').toLowerCase();
+          if (!hay.includes(q)) return false;
+        }
+        return true;
+      });
+    }
+
+    function countUncalibrated() {
+      return CANDIDATES.filter(c => c.calibration === 'uncalibrated').length;
+    }
+
+    function calibrationBadgeHtml(c) {
+      if (c.pushStatus === 'unknown') return '<span class="cal-badge unknown">待核实·锁</span>';
+      if (c.pushStatus === 'succeeded') return '<span class="cal-badge pushed">已推知遇</span>';
+      if (c.calibration === 'agreed') return '<span class="cal-badge agreed">✓ 认同AI</span>';
+      if (c.calibration === 'rejected') return '<span class="cal-badge rejected">✕ 不合适</span>';
+      if (c.calibration === 'rescued') return '<span class="cal-badge rescued">↺ 已捞回</span>';
+      return '<span class="cal-badge uncalibrated">未校准</span>';
+    }
+
+    /* =========================================================================
+       Render AppBar & Badges
+       ========================================================================= */
+    function renderAppBar() {
+      const uncal = countUncalibrated();
+      $('#uncalBadge').textContent = uncal;
+      $('#uncalBadge').style.display = uncal > 0 ? 'inline-flex' : 'none';
+      $('#navRecruitBadge').textContent = uncal;
+      $('#navRecruitBadge').style.display = uncal > 0 ? 'inline-flex' : 'none';
+
+      $('#segCalibration').classList.toggle('active', state.topSegment === 'calibration');
+      $('#segZhiyu').classList.toggle('active', state.topSegment === 'zhiyu');
+      $('#segCalibration').setAttribute('aria-selected', state.topSegment === 'calibration');
+      $('#segZhiyu').setAttribute('aria-selected', state.topSegment === 'zhiyu');
+
+      const comp = activeComputer();
+      const slot = $('#topRightSlot');
+      if (state.topSegment === 'zhiyu' && state.bottomTab === 'recruiting') {
+        slot.innerHTML = `<span class="zhiyu-247-pill"><span class="pill-dot online"></span>24×7 直连</span>`;
+      } else {
+        slot.innerHTML = `
+          <button class="computer-pill" id="computerPillBtn" title="切换已配对 HR 电脑">
+            <span class="pill-dot ${comp.status}"></span>
+            <span class="pill-name">${esc(comp.name)}</span>
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="var(--on-surface-variant)" stroke-width="2.2"><path d="m7 15 5 5 5-5"/><path d="m7 9 5-5 5 5"/></svg>
+          </button>
+        `;
+        $('#computerPillBtn')?.addEventListener('click', () => openSheet('computer'));
+      }
+    }
+
+    /* =========================================================================
+       Render Screen 1: Calibration Segment
+       ========================================================================= */
+    function renderScreenCalibration() {
+      const root = $('#screenCalibration');
+      const comp = activeComputer();
+
+      // Priority Edge State 1: 401/403 Revoked or OneID Expired
+      if (state.revokedError) {
+        root.innerHTML = `
+          <div class="scroll-body">
+            <div class="state-card-wrap">
+              <div class="state-card">
+                <div class="state-icon err">
+                  <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>
+                </div>
+                <h3>访问权限已失效（401 / 403）</h3>
+                <p>当前手机配对令牌已被吊销或国仪 OneID 会话已过期。为保障候选人简历隐私，已自动清空本机全部临时 PDF 缓存文件。</p>
+                <div class="state-actions">
+                  <button class="f-btn f-btn-primary" id="reauthOneIdBtn">重新通过国仪 OneID 登录</button>
+                  <button class="f-btn f-btn-outline" id="repairDeviceBtn">前往扫码重新配对电脑</button>
+                </div>
+              </div>
+            </div>
+          </div>
+        `;
+        $('#reauthOneIdBtn').onclick = () => {
+          state.revokedError = false;
+          state.viewerCachedUids.clear();
+          showToast('已重新验证国仪 OneID 会话');
+          renderAll();
+        };
+        $('#repairDeviceBtn').onclick = () => {
+          state.revokedError = false;
+          showToast('已恢复配对演示连接');
+          renderAll();
+        };
+        return;
+      }
+
+      // Priority Edge State 2: HR Computer Offline -> Guide to 24x7 Zhiyu!
+      if (comp.status === 'offline') {
+        root.innerHTML = `
+          <div class="scroll-body">
+            <div class="state-card-wrap">
+              <div class="state-card">
+                <div class="state-icon warn">
+                  <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="2" y="3" width="20" height="14" rx="2"/><line x1="8" y1="21" x2="16" y2="21"/><line x1="12" y1="17" x2="12" y2="21"/><line x1="2" y1="2" x2="22" y2="22"/></svg>
+                </div>
+                <h3>当前电脑「${esc(comp.name)}」未在线</h3>
+                <p>「校准台」实时读取您电脑本地未推知遇的简历与 PDF 原件（公网零落盘）。已推送至知遇的简历与面试官筛选进度不受电脑离线影响，可 24×7 随时查看。</p>
+                <div class="state-actions">
+                  <button class="f-btn f-btn-primary" id="offlineGoZhiyuBtn">去「知遇」看已推简历（24×7 可用）</button>
+                  <div class="state-actions-row">
+                    <button class="f-btn f-btn-outline" id="offlineReconnectBtn">重新连接</button>
+                    <button class="f-btn f-btn-outline" id="offlineSwitchCompBtn">切换电脑</button>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+        `;
+        $('#offlineGoZhiyuBtn').onclick = () => switchTopSegment('zhiyu');
+        $('#offlineReconnectBtn').onclick = () => {
+          state.computerId = 'neo';
+          showToast('已重新连接在线电脑：传感 Neo');
+          renderAll();
+        };
+        $('#offlineSwitchCompBtn').onclick = () => openSheet('computer');
+        return;
+      }
+
+      // Priority Edge State 3: Legacy Desktop DSH Upgrade Prompt
+      if (comp.status === 'upgrade') {
+        root.innerHTML = `
+          <div class="scroll-body">
+            <div class="state-card-wrap">
+              <div class="state-card">
+                <div class="state-icon">
+                  <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" y1="3" x2="12" y2="15"/></svg>
+                </div>
+                <h3>请升级电脑端知遇 DSH</h3>
+                <p>当前电脑「${esc(comp.name)}」的 DSH 版本（v0.7.2）暂不支持手机校准台子服务。升级桌面端后即可畅用手机看简历、审 PDF 原件与一键推知遇；原有「聊天 / 待处理 / 看板」与「知遇」段均不受影响。</p>
+                <div class="state-actions">
+                  <button class="f-btn f-btn-primary" id="upgradeGoZhiyuBtn">先去「知遇」查看已推批次</button>
+                  <button class="f-btn f-btn-outline" id="upgradeSwitchCompBtn">切换至已升级电脑（传感 Neo）</button>
+                </div>
+              </div>
+            </div>
+          </div>
+        `;
+        $('#upgradeGoZhiyuBtn').onclick = () => switchTopSegment('zhiyu');
+        $('#upgradeSwitchCompBtn').onclick = () => {
+          state.computerId = 'neo';
+          showToast('已切换至传感 Neo（v0.9.4）');
+          renderAll();
+        };
+        return;
+      }
+
+      const filtered = getFilteredCandidates();
+      const hasFilters = state.searchQuery.trim() || state.jobFilter !== 'all' || state.channelFilter !== 'all' || state.sourceFilter !== 'all' || state.quickFilter !== 'all';
+
+      const batchesHtml = filtered.length === 0
+        ? `
+          <div class="state-card-wrap" style="padding-top:18px;">
+            <div class="state-card">
+              <div class="state-icon">
+                <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/></svg>
+              </div>
+              <h3>暂无符合条件的候选人</h3>
+              <p>当前筛选条件下无匹配简历，可重置筛选条件或下拉刷新同步电脑端最新抓取批次。</p>
+              <div class="state-actions-row" style="margin-top:4px;">
+                <button class="f-btn f-btn-primary f-btn-sm" id="resetFilterBtn">重置筛选</button>
+                <button class="f-btn f-btn-outline f-btn-sm" id="refreshEmptyBtn">刷新批次</button>
+              </div>
+            </div>
+          </div>
+        `
+        : `<div class="batch-list">
+            ${BATCHES.map(b => {
+              const items = filtered.filter(c => c.batchId === b.id);
+              if (items.length === 0) return '';
+              return `
+                <div class="batch-group">
+                  <button class="batch-head" data-toggle-batch="${b.id}" aria-expanded="${!b.collapsed}">
+                    <div class="batch-title-wrap">
+                      <span class="batch-num mono">${esc(b.num)}</span>
+                      <span class="batch-title">${esc(b.jobTitle)}</span>
+                    </div>
+                    <div class="batch-meta">
+                      <span>${esc(b.time)} · ${items.length}人</span>
+                      <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" style="transform:rotate(${b.collapsed ? '-90deg' : '0'});transition:transform 150ms;"><path d="m6 9 6 6 6-6"/></svg>
+                    </div>
+                  </button>
+                  ${b.collapsed ? '' : `
+                    <div class="ios-group">
+                      ${items.map(c => {
+                        let attHtml = `<span class="att-tag online">仅在线简历</span>`;
+                        if (c.attachment.type === 'pdf') {
+                          attHtml = `<span class="att-tag verified">PDF 原件${c.pushStatus === 'ready' ? ' · 可直推' : ''}</span>`;
+                        } else if (c.attachment.type === 'image') {
+                          attHtml = `<span class="att-tag verified">图片原件${c.pushStatus === 'ready' ? ' · 可直推' : ''}</span>`;
+                        } else if (c.attachment.type === 'word') {
+                          attHtml = `<span class="att-tag word">Word 原件</span>`;
+                        }
+                        return `
+                          <button class="cand-row" data-open-cand="${c.uid}">
+                            <div class="cand-r1">
+                              <div class="cand-r1-left">
+                                <span class="cand-name">${esc(c.name)}</span>
+                                <span class="score-pill ${c.verdict} tnum">${c.score} ${c.verdictLabel}</span>
+                              </div>
+                              ${calibrationBadgeHtml(c)}
+                            </div>
+                            <div class="cand-r2">${esc(c.company)} · ${esc(c.title)} · ${esc(c.years)} · ${esc(c.city)}</div>
+                            <div class="cand-r3">
+                              <div class="meta-tags">
+                                <span class="mini-tag">${esc(c.channel)}</span>
+                                <span class="mini-tag source">${esc(c.source)}</span>
+                              </div>
+                              ${attHtml}
+                            </div>
+                          </button>
+                        `;
+                      }).join('')}
+                    </div>
+                  `}
+                </div>
+              `;
+            }).join('')}
+          </div>`;
+
+      root.innerHTML = `
+        <div class="filter-block">
+          <div class="search-row">
+            <div class="search-field">
+              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="var(--outline)" stroke-width="2.1"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/></svg>
+              <input id="mobSearchInput" type="search" placeholder="搜姓名、公司、摘要…" value="${esc(state.searchQuery)}" />
+              ${state.searchQuery ? '<button id="clearSearchBtn" style="color:var(--outline);font-size:15px;padding:0 2px;">×</button>' : ''}
+            </div>
+            <select id="mobJobSelect" class="job-select" aria-label="按岗位筛选">
+              <option value="all" ${state.jobFilter === 'all' ? 'selected' : ''}>全部岗位</option>
+              <option value="高级硬件工程师" ${state.jobFilter === '高级硬件工程师' ? 'selected' : ''}>高级硬件工程师</option>
+              <option value="AI效率经理" ${state.jobFilter === 'AI效率经理' ? 'selected' : ''}>AI效率经理</option>
+            </select>
+          </div>
+
+          <div class="chip-rail">
+            <button class="chip ${state.quickFilter === 'uncalibrated' ? 'active' : ''}" data-qfilter="uncalibrated">待校准 ${countUncalibrated()}</button>
+            <button class="chip ${state.quickFilter === 'only_att' ? 'active' : ''}" data-qfilter="only_att">仅看有原件</button>
+            <button class="chip ${state.quickFilter === 'agreed' ? 'active' : ''}" data-qfilter="agreed">已认同</button>
+            <button class="chip ${state.quickFilter === 'rejected' ? 'active' : ''}" data-qfilter="rejected">不合适</button>
+            <span class="chip-sep"></span>
+            ${['猎聘', '智联', 'BOSS', '51job'].map(ch => `<button class="chip ${state.channelFilter === ch ? 'active' : ''}" data-cfilter="${ch}">${ch}</button>`).join('')}
+            <span class="chip-sep"></span>
+            ${['推荐池', '搜索', '主动沟通'].map(src => `<button class="chip ${state.sourceFilter === src ? 'active' : ''}" data-sfilter="${src}">${src}</button>`).join('')}
+            ${hasFilters ? `<button class="chip" id="resetChipsBtn" style="color:var(--primary);border-color:var(--primary);">重置</button>` : ''}
+          </div>
+        </div>
+        <div class="scroll-body">${batchesHtml}</div>
+      `;
+
+      // Bind Screen 1 events
+      const searchInput = $('#mobSearchInput');
+      if (searchInput) {
+        searchInput.oninput = (e) => {
+          state.searchQuery = e.target.value;
+          renderScreenCalibration();
+          const el = $('#mobSearchInput');
+          if (el) { el.focus(); el.setSelectionRange(el.value.length, el.value.length); }
+        };
+      }
+      $('#clearSearchBtn')?.addEventListener('click', () => { state.searchQuery = ''; renderScreenCalibration(); });
+      $('#mobJobSelect')?.addEventListener('change', (e) => { state.jobFilter = e.target.value; renderScreenCalibration(); });
+
+      $$('[data-qfilter]').forEach(btn => btn.onclick = () => {
+        state.quickFilter = state.quickFilter === btn.dataset.qfilter ? 'all' : btn.dataset.qfilter;
+        renderScreenCalibration();
+      });
+      $$('[data-cfilter]').forEach(btn => btn.onclick = () => {
+        state.channelFilter = state.channelFilter === btn.dataset.cfilter ? 'all' : btn.dataset.cfilter;
+        renderScreenCalibration();
+      });
+      $$('[data-sfilter]').forEach(btn => btn.onclick = () => {
+        state.sourceFilter = state.sourceFilter === btn.dataset.sfilter ? 'all' : btn.dataset.sfilter;
+        renderScreenCalibration();
+      });
+      const resetAll = () => {
+        state.searchQuery = ''; state.jobFilter = 'all'; state.channelFilter = 'all';
+        state.sourceFilter = 'all'; state.quickFilter = 'all';
+        renderScreenCalibration();
+      };
+      $('#resetChipsBtn')?.addEventListener('click', resetAll);
+      $('#resetFilterBtn')?.addEventListener('click', resetAll);
+      $('#refreshEmptyBtn')?.addEventListener('click', () => { resetAll(); showToast('已从「传感 Neo」同步最新抓取批次'); });
+
+      $$('[data-toggle-batch]').forEach(btn => btn.onclick = () => {
+        const b = BATCHES.find(x => x.id === btn.dataset.toggleBatch);
+        if (b) { b.collapsed = !b.collapsed; renderScreenCalibration(); }
+      });
+
+      $$('[data-open-cand]').forEach(btn => btn.onclick = () => openCandidateDetail(btn.dataset.openCand));
+    }
+
+    /* =========================================================================
+       Render Screen 2: Embedded Zhiyu Mobile Workbench (24x7 Direct WebView)
+       ========================================================================= */
+    function renderScreenZhiyu() {
+      const root = $('#screenZhiyu');
+      const comp = activeComputer();
+      const urlDisplay = state.zhiyuDeepLinkBatch
+        ? `zhiyu.ciqtek.com/m/?batch=${state.zhiyuDeepLinkBatch}`
+        : 'zhiyu.ciqtek.com/m/';
+
+      root.innerHTML = `
+        <div class="webview-bar">
+          <div class="webview-controls">
+            <button class="wv-icon-btn" id="wvBackBtn" title="返回上一页">
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><path d="m15 18-6-6 6-6"/></svg>
+            </button>
+            <button class="wv-icon-btn" id="wvReloadBtn" title="刷新知遇工作台">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><path d="M21 12a9 9 0 1 1-2.64-6.36L21 8"/><path d="M21 3v5h-5"/></svg>
+            </button>
+            <button class="wv-icon-btn" id="wvHomeBtn" title="回到知遇首页">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1"><path d="m3 9 9-7 9 7v11a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>
+            </button>
+          </div>
+          <div class="wv-url-pill" title="已启用知遇 + 国仪 OneID 安全域名白名单">
+            <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="var(--success)" stroke-width="2.3"><rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>
+            <span class="wv-url-text mono">${esc(urlDisplay)}</span>
+          </div>
+        </div>
+
+        <div class="zhiyu-h5">
+          ${state.zhiyuLoading ? `
+            <div class="state-card" style="padding:36px 18px;">
+              <div style="width:28px;height:28px;border:3px solid var(--primary-container);border-top-color:var(--primary);border-radius:50%;animation:spin 0.8s linear infinite;"></div>
+              <p>正在加载知遇移动工作台（OneID 单点直连）…</p>
+            </div>
+          ` : `
+            ${state.zhiyuDeepLinkBatch ? `
+              <div class="deeplink-banner">
+                <div>
+                  <strong>已直达新推送批次 #${esc(state.zhiyuDeepLinkBatch)}</strong><br/>
+                  已自动定位至该批次详情，面试官可通过国仪 OneID 即时查看原件与反馈意见。
+                </div>
+                <button id="clearDeepLinkBtn" style="font-size:14px;color:inherit;">×</button>
+              </div>
+            ` : ''}
+
+            ${comp.status === 'offline' ? `
+              <div style="padding:8px 11px;border-radius:10px;background:var(--success-container);color:var(--on-success-container);font-size:12px;">
+                ✓ 电脑「${esc(comp.name)}」当前离线，知遇移动工作台仍 24×7 正常直连可用。
+              </div>
+            ` : ''}
+
+            <div class="zhiyu-hero">
+              <div class="zhiyu-hero-top">
+                <div>
+                  <div style="font-size:15px;font-weight:700;">知遇 · 移动筛选工作台</div>
+                  <div style="font-size:11.5px;opacity:0.85;margin-top:2px;">国仪量子 · OneID 已登录（朱鹏）</div>
+                </div>
+                <span style="font-size:11px;padding:3px 8px;border-radius:999px;background:rgba(255,255,255,0.18);">内嵌 WebView</span>
+              </div>
+              <div class="zhiyu-stats">
+                <div class="zhiyu-stat"><strong class="tnum">${ZHIYU_BATCHES.length}</strong><span>我提交的批次</span></div>
+                <div class="zhiyu-stat"><strong class="tnum">2</strong><span>待我初筛简历</span></div>
+                <div class="zhiyu-stat"><strong class="tnum">3</strong><span>面试官已反馈</span></div>
+              </div>
+            </div>
+
+            <div style="display:flex;align-items:center;justify-content:space-between;padding:2px 2px 0;">
+              <strong style="font-size:13.5px;">近期知遇筛选批次</strong>
+              <button id="testWhitelistBtn" style="font-size:11.5px;color:var(--primary);font-weight:600;">测试外链白名单拦截</button>
+            </div>
+
+            ${ZHIYU_BATCHES.map(zb => `
+              <div class="zhiyu-batch-card ${state.zhiyuDeepLinkBatch === zb.batchId ? 'highlighted' : ''}">
+                <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;">
+                  <span class="mono" style="font-size:12px;font-weight:700;color:var(--primary);">#${esc(zb.batchId)}</span>
+                  <span style="font-size:11.5px;color:var(--on-surface-variant);">${esc(zb.time)}</span>
+                </div>
+                <div style="font-size:14.5px;font-weight:650;">${esc(zb.title)}</div>
+                <div style="font-size:12.5px;color:var(--on-surface-variant);">候选人：${esc(zb.candidates)}</div>
+                <div style="font-size:12.5px;color:var(--on-surface-variant);">面试官：${esc(zb.reviewer)}</div>
+                <div style="display:flex;align-items:center;justify-content:space-between;padding-top:6px;border-top:0.5px solid var(--outline-variant);margin-top:2px;">
+                  <span style="font-size:12px;font-weight:600;color:${zb.statusType === 'success' ? 'var(--success)' : 'var(--warning)'};">${esc(zb.status)}</span>
+                  <button class="f-btn f-btn-soft f-btn-sm" data-zhiyu-open-pdf="${esc(zb.batchId)}" style="height:28px;font-size:11.5px;">看原件与意见</button>
+                </div>
+              </div>
+            `).join('')}
+          `}
+        </div>
+      `;
+
+      $('#wvBackBtn')?.addEventListener('click', () => {
+        if (state.zhiyuDeepLinkBatch) {
+          state.zhiyuDeepLinkBatch = null;
+          renderScreenZhiyu();
+        } else {
+          showToast('已在知遇工作台首页');
+        }
+      });
+      $('#wvReloadBtn')?.addEventListener('click', () => {
+        state.zhiyuLoading = true;
+        renderScreenZhiyu();
+        setTimeout(() => { state.zhiyuLoading = false; renderScreenZhiyu(); showToast('知遇工作台已刷新'); }, 420);
+      });
+      $('#wvHomeBtn')?.addEventListener('click', () => {
+        state.zhiyuDeepLinkBatch = null;
+        renderScreenZhiyu();
+      });
+      $('#clearDeepLinkBtn')?.addEventListener('click', () => {
+        state.zhiyuDeepLinkBatch = null;
+        renderScreenZhiyu();
+      });
+      $('#testWhitelistBtn')?.addEventListener('click', () => {
+        showToast('安全拦截：已阻止非授权外链导航（仅放行知遇与国仪 OneID 域）');
+      });
+      $$('[data-zhiyu-open-pdf]').forEach(btn => btn.onclick = () => {
+        showToast(`已在知遇 H5 内打开批次 #${btn.dataset.zhiyuOpenPdf}（内置 pdfjs-dist 阅读器）`);
+      });
+    }
+
+    /* =========================================================================
+       Render Screen 3: Candidate Detail & Structured Online Resume
+       ========================================================================= */
+    function openCandidateDetail(uid) {
+      state.activeDetailUid = uid;
+      state.aiExpanded = false;
+      state.highlightedQuoteIdx = null;
+      renderDetailLayer();
+      const layer = $('#detailLayer');
+      layer.classList.add('open');
+      layer.setAttribute('aria-hidden', 'false');
+    }
+
+    function closeCandidateDetail() {
+      const layer = $('#detailLayer');
+      layer.classList.remove('open');
+      layer.setAttribute('aria-hidden', 'true');
+      state.activeDetailUid = null;
+    }
+
+    function injectCiteMark(text, c) {
+      let safe = esc(text);
+      (c.evidence || []).forEach((ev, i) => {
+        const q = esc(ev.quote);
+        if (safe.includes(q)) {
+          safe = safe.replace(q, `<mark class="cite-mark ${state.highlightedQuoteIdx === i ? 'active' : ''}" id="mob-cite-${i}">${q}</mark>`);
+        }
+      });
+      return safe;
+    }
+
+    function renderDetailLayer() {
+      const layer = $('#detailLayer');
+      const list = getFilteredCandidates();
+      const fullList = list.length > 0 ? list : CANDIDATES;
+      const idx = fullList.findIndex(x => x.uid === state.activeDetailUid);
+      const c = fullList[idx] || CANDIDATES.find(x => x.uid === state.activeDetailUid);
+      if (!c) return;
+
+      const hasPrev = idx > 0;
+      const hasNext = idx >= 0 && idx < fullList.length - 1;
+
+      // Attachment Entry Block
+      let attBlockHtml = '';
+      if (c.attachment.type === 'pdf' || c.attachment.type === 'image') {
+        attBlockHtml = `
+          <button class="att-entry-card" id="openOrigViewerBtn">
+            <div class="att-icon-box">${c.attachment.type === 'pdf' ? 'PDF' : 'IMG'}</div>
+            <div class="att-info">
+              <div class="att-filename">${esc(c.attachment.filename)}</div>
+              <div class="att-sub">
+                <span>${esc(c.attachment.size)}</span>
+                <span>·</span>
+                <span class="sha-ok">✓ SHA-256 已核验</span>
+                <span class="mono" style="font-size:10.5px;">${c.attachment.sha.slice(0, 8)}</span>
+              </div>
+            </div>
+            <span style="font-size:13px;font-weight:700;color:var(--primary);white-space:nowrap;">查看原件 ›</span>
+          </button>
+        `;
+      } else if (c.attachment.type === 'word') {
+        attBlockHtml = `
+          <button class="att-entry-card word-card" id="openOrigViewerBtn">
+            <div class="att-icon-box word">DOC</div>
+            <div class="att-info">
+              <div class="att-filename">${esc(c.attachment.filename)}</div>
+              <div class="att-sub">
+                <span>${esc(c.attachment.size)} · 已核验 Word 原件</span>
+                <span>·</span>
+                <span>手机端受控说明</span>
+              </div>
+            </div>
+            <span style="font-size:12.5px;font-weight:700;color:var(--on-warning-container);white-space:nowrap;">说明 ›</span>
+          </button>
+        `;
+      } else {
+        attBlockHtml = `
+          <div class="no-att-caption">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" style="flex-shrink:0;"><circle cx="12" cy="12" r="10"/><line x1="12" y1="8" x2="12" y2="12"/><line x1="12" y1="16" x2="12.01" y2="16"/></svg>
+            <span>暂无本人附件原件（策略 2 门禁：需在电脑端下载核验原件后才可推知遇）</span>
+          </div>
+        `;
+      }
+
+      // Bottom Fixed Calibration & Push Dock
+      const isAiReject = c.verdict === 'reject';
+      let leftBtnsHtml = '';
+      if (isAiReject) {
+        leftBtnsHtml = `
+          <button class="dock-btn dock-agree ${c.calibration === 'agreed' ? 'active' : ''}" id="dockAgreeBtn">✓ 认同AI</button>
+          <button class="dock-btn dock-reject dock-rescue ${c.calibration === 'rescued' ? 'active' : ''}" id="dockRescueBtn">↺ 捞回</button>
+        `;
+      } else {
+        leftBtnsHtml = `
+          <button class="dock-btn dock-agree ${c.calibration === 'agreed' ? 'active' : ''}" id="dockAgreeBtn">✓ 认同</button>
+          <button class="dock-btn dock-reject ${c.calibration === 'rejected' ? 'active' : ''}" id="dockRejectBtn">✕ 不合适</button>
+        `;
+      }
+
+      let pushBtnHtml = '';
+      if (c.pushStatus === 'unknown') {
+        pushBtnHtml = `<button class="dock-btn dock-push unknown" id="dockPushBtn">⚠ 未知锁·核实</button>`;
+      } else if (c.pushStatus === 'succeeded') {
+        pushBtnHtml = `<button class="dock-btn dock-push pushed" id="dockPushBtn">知遇批次 ↗</button>`;
+      } else if (c.attachment.verified) {
+        pushBtnHtml = `<button class="dock-btn dock-push" id="dockPushBtn">推知遇</button>`;
+      } else {
+        pushBtnHtml = `<button class="dock-btn dock-push locked" id="dockPushBtn">🔒 推知遇</button>`;
+      }
+
+      layer.innerHTML = `
+        <div class="detail-bar">
+          <button class="detail-back" id="detailBackBtn">
+            <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4"><path d="m15 18-6-6 6-6"/></svg>
+            <span>校准台</span>
+          </button>
+          <span class="tnum" style="font-size:12.5px;color:var(--on-surface-variant);font-weight:600;">${idx >= 0 ? `${idx + 1} / ${fullList.length}` : ''}</span>
+          <div class="detail-nav-group">
+            <button class="nav-step-btn" id="prevCandBtn" ${hasPrev ? '' : 'disabled'}>‹ 上一位</button>
+            <button class="nav-step-btn" id="nextCandBtn" ${hasNext ? '' : 'disabled'}>下一位 ›</button>
+          </div>
+        </div>
+
+        <div class="detail-content" id="detailScrollBody">
+          <!-- Identity -->
+          <div class="id-hero">
+            <div class="id-hero-top">
+              <div style="display:flex;align-items:center;gap:8px;min-width:0;">
+                <span class="id-name">${esc(c.name)}</span>
+                <span class="score-pill ${c.verdict} tnum">${c.score} ${c.verdictLabel}</span>
+              </div>
+              ${calibrationBadgeHtml(c)}
+            </div>
+            <div class="id-sub">${esc(c.jobTitle)} · ${esc(c.channel)} · ${esc(c.source)}${c.roundId === null ? '（无轮次直录）' : ''}</div>
+            ${c.calibrationNote ? `<div style="font-size:12px;color:var(--primary);background:var(--primary-container);padding:6px 10px;border-radius:9px;">校准备注：${esc(c.calibrationNote)}</div>` : ''}
+          </div>
+
+          <!-- Original Attachment Entry Card -->
+          ${attBlockHtml}
+
+          <!-- Collapsible AI Conclusion & Citations Card (Resume-First) -->
+          <div class="ai-card">
+            <button class="ai-card-head" id="toggleAiCardBtn" aria-expanded="${state.aiExpanded}">
+              <div class="ai-head-row">
+                <span style="font-size:12.5px;font-weight:700;color:var(--primary);display:inline-flex;align-items:center;gap:5px;">
+                  <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><path d="M12 3l1.9 5.8L20 11l-6.1 2.2L12 19l-1.9-5.8L4 11l6.1-2.2L12 3z"/></svg>
+                  AI 初筛结论与依据
+                </span>
+                <span style="font-size:12px;color:var(--on-surface-variant);">${state.aiExpanded ? '收起 ▴' : `展开依据 (${c.evidence.length}) ▾`}</span>
+              </div>
+              <div class="ai-summary-text">${esc(c.aiSummary)}</div>
+            </button>
+            <div class="ai-expand-body ${state.aiExpanded ? 'open' : ''}">
+              ${c.evidence.map((ev, i) => `
+                <div class="ev-item">
+                  <div class="ev-head">
+                    <button class="cite-chip" data-jump-cite="${i}">[${i + 1}]</button>
+                    <span>${esc(ev.claim)}</span>
+                  </div>
+                  <div class="ev-quote">“${esc(ev.quote)}”</div>
+                </div>
+              `).join('')}
+              ${c.gaps.map(g => `<div style="font-size:12px;color:var(--on-warning-container);background:var(--warning-container);padding:7px 10px;border-radius:8px;">⚠ 待核项：${esc(g)}</div>`).join('')}
+              <div class="trace-pill">
+                <span>● 工具追踪：${esc(c.trace)}</span>
+              </div>
+            </div>
+          </div>
+
+          <!-- Complete Structured Online Resume -->
+          <div class="resume-card">
+            <div>
+              <div class="res-sec-title">
+                <span>基本信息与求职意向</span>
+                <span style="font-size:11px;font-weight:500;color:var(--outline);">完整结构化在线简历</span>
+              </div>
+              <div class="res-kv-grid">
+                <div class="res-kv"><span>基础画像</span><strong>${c.sex} · ${c.age}岁 · ${c.years}</strong></div>
+                <div class="res-kv"><span>城市与状态</span><strong>${c.city} · ${c.status}</strong></div>
+                <div class="res-kv"><span>现职单位</span><strong>${esc(c.company)}</strong></div>
+                <div class="res-kv"><span>现职与薪资</span><strong>${esc(c.title)} · ${esc(c.salary)}</strong></div>
+              </div>
+              <div style="margin-top:9px;padding:8px 10px;border-radius:9px;background:var(--surface-low);font-size:12.5px;color:var(--on-surface-variant);">
+                <strong style="color:var(--on-surface);">求职意向：</strong>${esc(c.resume.wants)}
+              </div>
+            </div>
+
+            <div>
+              <div class="res-sec-title"><span>教育经历</span><span style="font-size:11px;color:var(--outline);">${c.resume.edu.length} 段</span></div>
+              ${c.resume.edu.map(e => `
+                <div class="res-entry">
+                  <div class="res-org">${esc(e.school)}</div>
+                  <div class="res-role-time"><span>${esc(e.major)}</span><span class="mono">${esc(e.period)}</span></div>
+                </div>
+              `).join('')}
+            </div>
+
+            <div>
+              <div class="res-sec-title"><span>工作经历</span><span style="font-size:11px;color:var(--outline);">全文不截断</span></div>
+              ${c.resume.work.map(w => `
+                <div class="res-entry">
+                  <div class="res-org">${esc(w.org)}</div>
+                  <div class="res-role-time"><span>${esc(w.role)}</span><span class="mono">${esc(w.period)}</span></div>
+                  <div class="res-duty">${injectCiteMark(w.duty, c)}</div>
+                </div>
+              `).join('')}
+            </div>
+
+            <div>
+              <div class="res-sec-title"><span>项目经历</span></div>
+              ${c.resume.projects.map(p => `
+                <div class="res-entry">
+                  <div class="res-org">${esc(p.name)}</div>
+                  <div class="res-role-time"><span></span><span class="mono">${esc(p.period)}</span></div>
+                  <div class="res-duty">${injectCiteMark(p.detail, c)}</div>
+                </div>
+              `).join('')}
+            </div>
+
+            <div>
+              <div class="res-sec-title"><span>专业技能与自我评价</span></div>
+              <div class="skill-wrap">
+                ${c.resume.skills.map(sk => `<span class="skill-chip">${esc(sk)}</span>`).join('')}
+              </div>
+              <div class="res-duty">${injectCiteMark(c.resume.self, c)}</div>
+            </div>
+          </div>
+        </div>
+
+        <!-- Bottom Fixed Rapid Calibration & Push Dock -->
+        <div class="cal-dock">
+          ${leftBtnsHtml}
+          ${pushBtnHtml}
+        </div>
+      `;
+
+      // Bind Screen 3 events
+      $('#detailBackBtn').onclick = closeCandidateDetail;
+      $('#prevCandBtn').onclick = () => { if (hasPrev) openCandidateDetail(fullList[idx - 1].uid); };
+      $('#nextCandBtn').onclick = () => { if (hasNext) openCandidateDetail(fullList[idx + 1].uid); };
+      $('#toggleAiCardBtn').onclick = () => { state.aiExpanded = !state.aiExpanded; renderDetailLayer(); };
+      $$('[data-jump-cite]').forEach(btn => btn.onclick = () => {
+        const ci = Number(btn.dataset.jumpCite);
+        state.highlightedQuoteIdx = ci;
+        renderDetailLayer();
+        requestAnimationFrame(() => {
+          const mark = $(`#mob-cite-${ci}`);
+          if (mark) { mark.scrollIntoView({ behavior: 'smooth', block: 'center' }); showToast(`已定位并高亮原文依据 [${ci + 1}]`); }
+        });
+      });
+
+      $('#openOrigViewerBtn')?.addEventListener('click', () => openOriginalViewer(c.uid, false));
+
+      $('#dockAgreeBtn')?.addEventListener('click', () => {
+        c.calibration = 'agreed';
+        c.calibrationNote = isAiReject ? '已认同 AI 淘汰判定' : '已认同 AI 初筛结论';
+        renderDetailLayer();
+        renderAll();
+        showToast(`已标记「${isAiReject ? '认同 AI' : '认同'}」并实时写回电脑端${c.roundId === null ? '人才库账本' : '评审轮次'}`);
+      });
+
+      $('#dockRejectBtn')?.addEventListener('click', () => {
+        state.reasonMode = 'rejected';
+        state.selectedReasonChips = new Set();
+        state.reasonCustomText = '';
+        openSheet('reason');
+      });
+
+      $('#dockRescueBtn')?.addEventListener('click', () => {
+        state.reasonMode = 'rescued';
+        state.selectedReasonChips = new Set();
+        state.reasonCustomText = '';
+        openSheet('reason');
+      });
+
+      $('#dockPushBtn')?.addEventListener('click', () => {
+        if (c.pushStatus === 'unknown') {
+          showToast('退出码 4 未知态已锁定，请先去「知遇」核实是否已入库');
+          closeCandidateDetail();
+          switchTopSegment('zhiyu');
+          return;
+        }
+        if (c.pushStatus === 'succeeded') {
+          closeCandidateDetail();
+          openZhiyuWithBatch(c.batchCode || 'ZY-20261208');
+          return;
+        }
+        if (!c.attachment.verified) {
+          showToast('策略 2 门禁：需先在电脑端下载核验本人附件原件才可推知遇');
+          return;
+        }
+        openPushSheet(c.uid, false);
+      });
+    }
+
+    /* =========================================================================
+       Render Screen 4: Built-In Zero-Leak PDF / Image / Word Viewer
+       ========================================================================= */
+    function openOriginalViewer(uid, simulateWeakNet = false) {
+      clearInterval(state.viewerTimer);
+      state.viewerUid = uid;
+      state.viewerOpen = true;
+      state.viewerZoom = 100;
+      state.viewerPage = 1;
+      state.viewerWeakNetErr = simulateWeakNet;
+
+      const c = CANDIDATES.find(x => x.uid === uid);
+      const layer = $('#viewerLayer');
+      layer.classList.add('open');
+      layer.setAttribute('aria-hidden', 'false');
+
+      if (!c || c.attachment.type === 'word') {
+        state.viewerLoading = false;
+        renderViewerLayer();
+        return;
+      }
+
+      if (simulateWeakNet) {
+        state.viewerLoading = true;
+        state.viewerProgress = 42;
+        renderViewerLayer();
+        return;
+      }
+
+      if (state.viewerCachedUids.has(uid)) {
+        state.viewerLoading = false;
+        renderViewerLayer();
+        showToast('⚡ 命中 ETag / 304 沙盒缓存，原件秒开');
+        return;
+      }
+
+      // Simulate realistic streaming progress (0% -> 100%)
+      state.viewerLoading = true;
+      state.viewerProgress = 12;
+      renderViewerLayer();
+      state.viewerTimer = setInterval(() => {
+        state.viewerProgress = Math.min(100, state.viewerProgress + 22);
+        const fill = $('#viewerProgFill');
+        const label = $('#viewerProgText');
+        if (fill) fill.style.width = state.viewerProgress + '%';
+        if (label) label.textContent = `加密通道流式加载中 ${state.viewerProgress}% · ${c.attachment.size}`;
+        if (state.viewerProgress >= 100) {
+          clearInterval(state.viewerTimer);
+          state.viewerLoading = false;
+          state.viewerCachedUids.add(uid);
+          renderViewerLayer();
+        }
+      }, 95);
+    }
+
+    function closeOriginalViewer() {
+      clearInterval(state.viewerTimer);
+      state.viewerOpen = false;
+      const layer = $('#viewerLayer');
+      layer.classList.remove('open');
+      layer.setAttribute('aria-hidden', 'true');
+    }
+
+    function renderViewerLayer() {
+      const layer = $('#viewerLayer');
+      const c = CANDIDATES.find(x => x.uid === state.viewerUid);
+      if (!c) return;
+
+      const isWord = c.attachment.type === 'word';
+      const isImg = c.attachment.type === 'image';
+      const totalPages = c.attachment.pages || 1;
+
+      let bodyHtml = '';
+      if (isWord) {
+        bodyHtml = `
+          <div class="stream-loader" style="margin-top:64px;">
+            <div style="font-size:30px;">📄</div>
+            <strong style="font-size:15px;">移动端不支持直接渲染 Word 原件</strong>
+            <p style="font-size:12.5px;line-height:1.6;color:#9CA3AF;">
+              文件：${esc(c.attachment.filename)}（${esc(c.attachment.size)}）<br/>
+              为严守简历 PII 防外泄基线，App 禁止唤起微信或第三方办公软件打开原件。请返回查看 100% 完整的结构化在线简历对照。
+            </p>
+            <button class="f-btn f-btn-primary" id="wordBackOnlineBtn" style="margin-top:4px;">返回在线简历对照</button>
+          </div>
+        `;
+      } else if (state.viewerWeakNetErr) {
+        bodyHtml = `
+          <div class="stream-loader">
+            <strong style="font-size:14.5px;color:#FFB4B6;">弱网流式下载中断（42%）</strong>
+            <div class="prog-track"><div class="prog-fill" style="width:42%;background:#FF6369;"></div></div>
+            <p style="font-size:12px;color:#9CA3AF;">通道连接超时，未写入不完整临时文件。请重试或先查看在线简历。</p>
+            <div style="display:flex;gap:8px;justify-content:center;">
+              <button class="f-btn f-btn-primary f-btn-sm" id="retryPdfBtn">一键重试下载</button>
+              <button class="f-btn f-btn-outline f-btn-sm" id="cancelPdfErrBtn" style="background:rgba(255,255,255,0.08);color:#fff;border-color:rgba(255,255,255,0.18);">返回</button>
+            </div>
+          </div>
+        `;
+      } else if (state.viewerLoading) {
+        bodyHtml = `
+          <div class="stream-loader">
+            <strong style="font-size:14px;">正在流式获取加密原件…</strong>
+            <div class="prog-track"><div class="prog-fill" id="viewerProgFill" style="width:${state.viewerProgress}%;"></div></div>
+            <div id="viewerProgText" class="mono" style="font-size:11.5px;color:#9CA3AF;">加密通道流式加载中 ${state.viewerProgress}% · ${esc(c.attachment.size)}</div>
+            <button class="viewer-btn" id="cancelStreamBtn" style="align-self:center;padding:0 16px;">取消加载</button>
+          </div>
+        `;
+      } else if (isImg) {
+        bodyHtml = `
+          <div class="pdf-sheet" style="transform:scale(${state.viewerZoom / 100});background:#FCFBF8;border:1px solid #E5E7EB;">
+            <div class="pdf-sheet-bar" style="background:linear-gradient(90deg,#1F9D55,#4D6BFE);"></div>
+            <div style="display:flex;justify-content:space-between;align-items:flex-start;margin-bottom:8px;">
+              <div>
+                <div class="pdf-h1">${esc(c.name)}</div>
+                <div style="font-size:11.5px;color:#4D6BFE;font-weight:600;">图片原件（PNG） · ${esc(c.jobTitle)}</div>
+              </div>
+              <span class="mono" style="font-size:9.5px;color:#6B7280;background:#F3F4F6;padding:3px 6px;border-radius:4px;">SHA ${c.attachment.sha.slice(0,8)}</span>
+            </div>
+            <div class="pdf-sec-h">核心专长与精密仪器履历</div>
+            <ul class="pdf-ul">
+              <li>${esc(c.education)} · ${esc(c.years)}经验 · ${esc(c.city)}</li>
+              <li>${esc(c.resume.work[0].org)} · ${esc(c.resume.work[0].role)}（${esc(c.resume.work[0].period)}）</li>
+              <li>${esc(c.resume.work[0].duty)}</li>
+              <li>项目：${esc(c.resume.projects[0].name)} — ${esc(c.resume.projects[0].detail)}</li>
+            </ul>
+            <div class="pdf-pg-foot"><span>${esc(c.attachment.filename)}</span><span>双指/按钮缩放 · 1/1</span></div>
+          </div>
+        `;
+      } else {
+        // Multi-page crisp PDF preview
+        bodyHtml = `
+          <div class="pdf-sheet" data-pdf-page="1" style="transform:scale(${state.viewerZoom / 100});">
+            <div class="pdf-sheet-bar"></div>
+            <div style="display:flex;justify-content:space-between;align-items:flex-start;">
+              <div>
+                <div class="pdf-h1">${esc(c.name)}</div>
+                <div style="font-size:11.5px;color:#1D3557;font-weight:600;">应聘：${esc(c.jobTitle)} · ${esc(c.city)} · ${esc(c.years)}</div>
+              </div>
+              <div class="mono" style="font-size:9px;color:#6B7280;text-align:right;background:#F8FAFC;border:1px solid #E2E8F0;padding:4px 6px;border-radius:4px;">
+                PDF 原件 · 已核验<br/>SHA ${c.attachment.sha.slice(0, 8)}
+              </div>
+            </div>
+            <div class="pdf-sec-h">教育背景</div>
+            <div style="font-size:11.5px;color:#1F2937;font-weight:600;">${esc(c.resume.edu[0].school)} · ${esc(c.resume.edu[0].major)}（${esc(c.resume.edu[0].period)}）</div>
+            <div class="pdf-sec-h">工作经历</div>
+            ${c.resume.work.map(w => `
+              <div style="margin-bottom:8px;">
+                <div style="display:flex;justify-content:space-between;font-size:11.5px;font-weight:700;color:#111827;">
+                  <span>${esc(w.org)} · ${esc(w.role)}</span>
+                  <span class="mono" style="font-weight:400;color:#6B7280;font-size:10px;">${esc(w.period)}</span>
+                </div>
+                <div style="font-size:11px;line-height:1.65;color:#374151;white-space:pre-line;margin-top:3px;">${esc(w.duty)}</div>
+              </div>
+            `).join('')}
+            <div class="pdf-pg-foot"><span>${esc(c.attachment.filename)}</span><span>第 1 页 / 共 ${totalPages} 页</span></div>
+          </div>
+          ${totalPages > 1 ? `
+            <div class="pdf-sheet" data-pdf-page="2" style="transform:scale(${state.viewerZoom / 100});">
+              <div class="pdf-sheet-bar"></div>
+              <div class="pdf-sec-h" style="margin-top:4px;">核心项目经历</div>
+              ${c.resume.projects.map(p => `
+                <div style="margin-bottom:10px;">
+                  <div style="font-size:12px;font-weight:700;color:#111827;">${esc(p.name)}</div>
+                  <div class="mono" style="font-size:10px;color:#6B7280;margin:2px 0 4px;">${esc(p.period)}</div>
+                  <div style="font-size:11.5px;line-height:1.65;color:#374151;">${esc(p.detail)}</div>
+                </div>
+              `).join('')}
+              <div class="pdf-sec-h">技能与自我评价</div>
+              <div style="font-size:11px;line-height:1.65;color:#374151;">${esc(c.resume.skills.join(' / '))}<br/>${esc(c.resume.self)}</div>
+              <div class="pdf-pg-foot"><span>${esc(c.attachment.filename)}</span><span>第 2 页 / 共 ${totalPages} 页</span></div>
+            </div>
+          ` : ''}
+        `;
+      }
+
+      layer.innerHTML = `
+        <div class="viewer-bar">
+          <button class="viewer-btn" id="viewerCloseBtn" aria-label="关闭预览">✕</button>
+          <div class="viewer-title-wrap">
+            <div class="viewer-title">${esc(c.attachment.filename || c.name)}</div>
+            <div class="viewer-sub">
+              <span class="tnum" id="viewerPageLabel">${isWord ? 'Word 防外泄保护' : `第 ${state.viewerPage} / ${totalPages} 页`}</span>
+              <span>·</span>
+              <span>${esc(c.attachment.size || '')}</span>
+            </div>
+          </div>
+          ${!isWord && !state.viewerLoading && !state.viewerWeakNetErr ? `
+            <div style="display:inline-flex;align-items:center;gap:4px;">
+              <button class="viewer-btn" id="viewerZoomOut">−</button>
+              <span class="tnum" style="font-size:11.5px;min-width:34px;text-align:center;">${state.viewerZoom}%</span>
+              <button class="viewer-btn" id="viewerZoomIn">+</button>
+            </div>
+          ` : ''}
+        </div>
+        <div class="viewer-security-strip">
+          <span>🔒 沙盒内受控查阅 · 已隐藏系统分享与本地导出</span>
+          <span class="mono" style="font-size:10px;">退后台5分清缓存</span>
+        </div>
+        <div class="viewer-canvas-wrap" id="viewerCanvasWrap">
+          ${!isWord && !state.viewerLoading && !state.viewerWeakNetErr ? `
+            <div class="watermark-layer" aria-hidden="true">
+              ${Array.from({ length: 8 }).map(() => `<div class="wm-text">朱鹏 · 2026-12-09 · 内部查阅</div>`).join('')}
+            </div>
+          ` : ''}
+          ${bodyHtml}
+        </div>
+      `;
+
+      $('#viewerCloseBtn').onclick = closeOriginalViewer;
+      $('#wordBackOnlineBtn')?.addEventListener('click', closeOriginalViewer);
+      $('#cancelStreamBtn')?.addEventListener('click', () => { closeOriginalViewer(); showToast('已取消流式下载'); });
+      $('#cancelPdfErrBtn')?.addEventListener('click', closeOriginalViewer);
+      $('#retryPdfBtn')?.addEventListener('click', () => openOriginalViewer(c.uid, false));
+      $('#viewerZoomOut')?.addEventListener('click', () => { state.viewerZoom = Math.max(75, state.viewerZoom - 15); renderViewerLayer(); });
+      $('#viewerZoomIn')?.addEventListener('click', () => { state.viewerZoom = Math.min(160, state.viewerZoom + 15); renderViewerLayer(); });
+
+      const wrap = $('#viewerCanvasWrap');
+      wrap?.addEventListener('scroll', () => {
+        if (totalPages > 1) {
+          const nextPage = wrap.scrollTop > 220 ? 2 : 1;
+          if (nextPage !== state.viewerPage) {
+            state.viewerPage = nextPage;
+            const lbl = $('#viewerPageLabel');
+            if (lbl) lbl.textContent = `第 ${nextPage} / ${totalPages} 页`;
+          }
+        }
+      });
+    }
+
+    /* =========================================================================
+       Bottom Sheets (Computer Switcher / Reason Sheet / Push-to-Zhiyu Sheet)
+       ========================================================================= */
+    function openSheet(type) {
+      state.sheetType = type;
+      renderSheet();
+      $('#sheetBackdrop').classList.add('open');
+    }
+
+    function closeSheet() {
+      state.sheetType = null;
+      $('#sheetBackdrop').classList.remove('open');
+    }
+
+    function openPushSheet(uid, unauthorizedDemo = false) {
+      const c = CANDIDATES.find(x => x.uid === uid);
+      if (!c) return;
+      state.pushUid = uid;
+      state.pushUnauthorizedDemo = unauthorizedDemo;
+      state.pushSimulateUnknown = false;
+      state.pushReviewerQuery = '';
+      state.pushSelectedReviewers = new Set(['u_cq0182']);
+      state.pushBatchTitle = `国仪量子 · ${c.jobTitle} · 12-09 手机推荐`;
+      state.pushNote = `${c.name}：${c.aiSummary}`;
+      state.pushSuccessBatchId = null;
+      openSheet('push');
+    }
+
+    function renderSheet() {
+      const sheet = $('#bottomSheet');
+
+      if (state.sheetType === 'computer') {
+        sheet.innerHTML = `
+          <div class="sheet-handle"></div>
+          <div class="sheet-head">
+            <span class="sheet-title">切换已配对 HR 电脑</span>
+            <button style="font-size:18px;color:var(--outline);" id="closeSheetBtn">✕</button>
+          </div>
+          <div class="sheet-body">
+            ${COMPUTERS.map(cm => `
+              <button class="reviewer-card ${cm.id === state.computerId ? 'selected' : ''}" data-pick-comp="${cm.id}">
+                <div style="display:flex;align-items:center;gap:10px;min-width:0;">
+                  <span class="pill-dot ${cm.status}"></span>
+                  <div style="min-width:0;">
+                    <div style="font-size:14.5px;font-weight:650;">${esc(cm.name)}</div>
+                    <div style="font-size:12px;color:var(--on-surface-variant);margin-top:2px;">${esc(cm.desc)}</div>
+                  </div>
+                </div>
+                <span class="check-circle">${cm.id === state.computerId ? '✓' : ''}</span>
+              </button>
+            `).join('')}
+          </div>
+        `;
+        $('#closeSheetBtn').onclick = closeSheet;
+        $$('[data-pick-comp]').forEach(btn => btn.onclick = () => {
+          state.computerId = btn.dataset.pickComp;
+          state.revokedError = false;
+          closeSheet();
+          renderAll();
+          showToast(`已切换至：${activeComputer().name}`);
+        });
+        return;
+      }
+
+      if (state.sheetType === 'reason') {
+        const c = CANDIDATES.find(x => x.uid === state.activeDetailUid) || CANDIDATES[3];
+        const isRescue = state.reasonMode === 'rescued';
+        const chips = isRescue
+          ? ['核心技术栈高度匹配', '跨行业可迁移能力强', 'AI 误判学历/年限', '项目含金量高值得面谈']
+          : ['行业背景不符', '核心经验不足', '学历/院校不符', '期望薪资偏高', '工作地点不符', '缺精益/跨部门管理'];
+
+        sheet.innerHTML = `
+          <div class="sheet-handle"></div>
+          <div class="sheet-head">
+            <div>
+              <div class="sheet-title">${isRescue ? `从淘汰池捞回 · ${esc(c.name)}` : `标记不合适 · ${esc(c.name)}`}</div>
+              <div style="font-size:12px;color:var(--on-surface-variant);margin-top:2px;">同步写回电脑端，可用于「一键优化岗位画像」</div>
+            </div>
+            <button style="font-size:18px;color:var(--outline);" id="closeSheetBtn">✕</button>
+          </div>
+          <div class="sheet-body">
+            <div>
+              <div style="font-size:12px;font-weight:600;color:var(--on-surface-variant);margin-bottom:8px;">快捷理由（可多选）</div>
+              <div class="reason-chips">
+                ${chips.map(ch => `<button class="reason-chip ${state.selectedReasonChips.has(ch) ? 'active' : ''}" data-reason-chip="${esc(ch)}">${esc(ch)}</button>`).join('')}
+              </div>
+            </div>
+            <div>
+              <div style="font-size:12px;font-weight:600;color:var(--on-surface-variant);margin-bottom:6px;">一句话自定义理由（选填）</div>
+              <textarea id="reasonTextarea" class="f-textarea" placeholder="例如：偏研发实施，缺少制造业精益管理推动经历…">${esc(state.reasonCustomText)}</textarea>
+            </div>
+          </div>
+          <div class="sheet-foot">
+            <button class="f-btn f-btn-primary" id="saveReasonBtn">保存并同步至电脑端</button>
+            <button class="f-btn f-btn-outline" id="skipReasonBtn">不填理由，直接提交</button>
+          </div>
+        `;
+
+        $('#closeSheetBtn').onclick = closeSheet;
+        $$('[data-reason-chip]').forEach(btn => btn.onclick = () => {
+          const val = btn.dataset.reasonChip;
+          if (state.selectedReasonChips.has(val)) state.selectedReasonChips.delete(val);
+          else state.selectedReasonChips.add(val);
+          renderSheet();
+        });
+        $('#reasonTextarea').oninput = (e) => { state.reasonCustomText = e.target.value; };
+        const submitReason = (skip) => {
+          const parts = skip ? [] : [...state.selectedReasonChips, state.reasonCustomText.trim()].filter(Boolean);
+          c.calibration = isRescue ? 'rescued' : 'rejected';
+          c.calibrationNote = parts.join('；') || (isRescue ? '人工捞回待复核' : '人工标记不合适');
+          closeSheet();
+          renderDetailLayer();
+          renderAll();
+          showToast(`已同步「${isRescue ? '已捞回' : '不合适'}」至电脑端${c.roundId === null ? '人才库账本' : '评审轮次'}`);
+        };
+        $('#saveReasonBtn').onclick = () => submitReason(false);
+        $('#skipReasonBtn').onclick = () => submitReason(true);
+        return;
+      }
+
+      if (state.sheetType === 'push') {
+        const c = CANDIDATES.find(x => x.uid === state.pushUid) || CANDIDATES[0];
+
+        // Success Receipt Sub-View
+        if (state.pushSuccessBatchId) {
+          sheet.innerHTML = `
+            <div class="sheet-handle"></div>
+            <div class="sheet-body" style="text-align:center;padding:24px 20px;">
+              <div class="state-icon" style="background:var(--success-container);color:var(--success);margin:0 auto;">
+                <svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6"><polyline points="20 6 9 17 4 12"/></svg>
+              </div>
+              <h3 style="font-size:17px;font-weight:700;">已成功推送至知遇平台</h3>
+              <p style="font-size:13px;color:var(--on-surface-variant);line-height:1.55;">
+                候选人 <strong>${esc(c.name)}</strong> 的本人原件与推荐摘要已入库知遇，并通知所选 OneID 面试官。
+              </p>
+              <div class="mono" style="padding:10px 14px;border-radius:10px;background:var(--surface-container);font-size:13px;font-weight:700;color:var(--primary);">
+                知遇批次号：#${esc(state.pushSuccessBatchId)}
+              </div>
+            </div>
+            <div class="sheet-foot">
+              <button class="f-btn f-btn-primary" id="jumpZhiyuBatchBtn">在「知遇」查看此批次 →</button>
+              <button class="f-btn f-btn-outline" id="closeSuccessBtn">继续在「校准台」审阅</button>
+            </div>
+          `;
+          $('#jumpZhiyuBatchBtn').onclick = () => {
+            const bid = state.pushSuccessBatchId;
+            closeSheet();
+            closeCandidateDetail();
+            openZhiyuWithBatch(bid);
+          };
+          $('#closeSuccessBtn').onclick = closeSheet;
+          return;
+        }
+
+        const q = state.pushReviewerQuery.trim().toLowerCase();
+        const revList = REVIEWERS.filter(r => !q || [r.name, r.dept, r.title, r.empNo].join(' ').toLowerCase().includes(q));
+
+        sheet.innerHTML = `
+          <div class="sheet-handle"></div>
+          <div class="sheet-head">
+            <div>
+              <div class="sheet-title">推送至知遇（人工确认）</div>
+              <div style="font-size:11.5px;color:var(--on-surface-variant);margin-top:2px;">策略 2 门禁：核验原件 + 真实 OneID 面试官 + 幂等防重</div>
+            </div>
+            <button style="font-size:18px;color:var(--outline);" id="closeSheetBtn">✕</button>
+          </div>
+          <div class="sheet-body">
+            <!-- Verified SHA-256 Proof -->
+            <div style="padding:10px 12px;border-radius:12px;background:var(--success-container);color:var(--on-success-container);font-size:12.5px;display:flex;align-items:center;justify-content:space-between;gap:8px;">
+              <div style="min-width:0;">
+                <strong>✓ 本人附件原件已核验</strong>
+                <div style="font-size:11.5px;opacity:0.9;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">${esc(c.attachment.filename)}</div>
+              </div>
+              <span class="mono" style="font-size:10.5px;flex-shrink:0;">SHA ${c.attachment.sha ? c.attachment.sha.slice(0,8) : 'verified'}</span>
+            </div>
+
+            ${state.pushUnauthorizedDemo ? `
+              <!-- Desktop Zhiyu Unauthorized Guide State (ZHIYU_AUTH_REQUIRED) -->
+              <div style="padding:13px 14px;border-radius:12px;background:var(--warning-container);border:1px solid rgba(201,122,10,0.3);color:var(--on-warning-container);font-size:12.5px;line-height:1.55;">
+                <strong>电脑端尚未完成知遇 OneID 授权（ZHIYU_AUTH_REQUIRED）</strong><br/>
+                无法检索知遇面试官或推送批次。请先在电脑端知遇 DSH 的「知遇」页完成一次扫码授权，完成后点下方重试。
+                <div style="margin-top:9px;">
+                  <button class="f-btn f-btn-outline f-btn-sm" id="mockAuthDoneBtn">模拟电脑已授权 · 重新拉取面试官</button>
+                </div>
+              </div>
+            ` : `
+              <div>
+                <div style="font-size:12px;font-weight:600;color:var(--on-surface-variant);margin-bottom:5px;">知遇批次标题</div>
+                <input id="pushTitleInput" class="f-input" value="${esc(state.pushBatchTitle)}" />
+              </div>
+
+              <div>
+                <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:6px;">
+                  <span style="font-size:12px;font-weight:600;color:var(--on-surface-variant);">选择真实 OneID 面试官（含部门/工号防同名误选）</span>
+                  <span class="tnum" style="font-size:11.5px;color:var(--primary);font-weight:600;">已选 ${state.pushSelectedReviewers.size} 人</span>
+                </div>
+                <input id="reviewerSearchInput" class="f-input" style="margin-bottom:8px;" placeholder="按姓名 / 部门 / 工号检索，如 王磊 或 CQ0182…" value="${esc(state.pushReviewerQuery)}" />
+                <div style="display:flex;flex-direction:column;gap:6px;">
+                  ${revList.map(r => {
+                    const sel = state.pushSelectedReviewers.has(r.id);
+                    return `
+                      <button class="reviewer-card ${sel ? 'selected' : ''}" data-pick-rev="${r.id}">
+                        <div>
+                          <div style="font-size:13.5px;font-weight:650;">${esc(r.name)} <span class="mono" style="font-size:11.5px;font-weight:500;color:var(--on-surface-variant);">${esc(r.empNo)}</span></div>
+                          <div style="font-size:12px;color:var(--on-surface-variant);margin-top:1px;">${esc(r.dept)} · ${esc(r.title)}</div>
+                        </div>
+                        <span class="check-circle">${sel ? '✓' : ''}</span>
+                      </button>
+                    `;
+                  }).join('')}
+                </div>
+              </div>
+
+              <div>
+                <div style="font-size:12px;font-weight:600;color:var(--on-surface-variant);margin-bottom:5px;">推荐理由预览</div>
+                <textarea id="pushNoteInput" class="f-textarea">${esc(state.pushNote)}</textarea>
+              </div>
+
+              <label style="display:flex;align-items:center;gap:8px;font-size:12px;color:var(--on-surface-variant);padding:4px 2px;">
+                <input type="checkbox" id="simUnknownChk" ${state.pushSimulateUnknown ? 'checked' : ''} style="accent-color:var(--primary);" />
+                <span>演示开关：模拟返回退出码 4 未知态（锁死防重发）</span>
+              </label>
+            `}
+          </div>
+          <div class="sheet-foot">
+            ${state.pushUnauthorizedDemo ? `
+              <button class="f-btn f-btn-outline" id="closeUnauthBtn">关闭</button>
+            ` : `
+              <button class="f-btn f-btn-primary" id="confirmPushBtn" ${state.pushSelectedReviewers.size === 0 ? 'disabled style="opacity:0.45;"' : ''}>
+                确认推送至知遇（幂等 requestId）
+              </button>
+            `}
+          </div>
+        `;
+
+        $('#closeSheetBtn').onclick = closeSheet;
+        $('#closeUnauthBtn')?.addEventListener('click', closeSheet);
+        $('#mockAuthDoneBtn')?.addEventListener('click', () => {
+          state.pushUnauthorizedDemo = false;
+          renderSheet();
+          showToast('电脑端知遇授权已就绪，已加载 OneID 面试官');
+        });
+        $('#pushTitleInput')?.addEventListener('input', (e) => { state.pushBatchTitle = e.target.value; });
+        $('#pushNoteInput')?.addEventListener('input', (e) => { state.pushNote = e.target.value; });
+        $('#simUnknownChk')?.addEventListener('change', (e) => { state.pushSimulateUnknown = e.target.checked; });
+        const revIn = $('#reviewerSearchInput');
+        if (revIn) {
+          revIn.oninput = (e) => {
+            state.pushReviewerQuery = e.target.value;
+            renderSheet();
+            const el = $('#reviewerSearchInput');
+            if (el) { el.focus(); el.setSelectionRange(el.value.length, el.value.length); }
+          };
+        }
+        $$('[data-pick-rev]').forEach(btn => btn.onclick = () => {
+          const rid = btn.dataset.pickRev;
+          if (state.pushSelectedReviewers.has(rid)) state.pushSelectedReviewers.delete(rid);
+          else state.pushSelectedReviewers.add(rid);
+          renderSheet();
+        });
+        $('#confirmPushBtn')?.addEventListener('click', () => {
+          if (state.pushSimulateUnknown) {
+            c.pushStatus = 'unknown';
+            closeSheet();
+            renderDetailLayer();
+            renderAll();
+            showToast('⚠ 推送结果未确认（退出码 4）：已锁定按钮，请先在「知遇」核实勿重复推送');
+            return;
+          }
+          state.pushBatchSeq += 1;
+          const newBatchId = `ZY-20261209-${String(state.pushBatchSeq).padStart(2, '0')}`;
+          c.pushStatus = 'succeeded';
+          c.batchCode = newBatchId;
+          // 推送成功严格不改写 c.calibration，保留原有校准结论独立写回
+          const revs = [...state.pushSelectedReviewers].map(id => REVIEWERS.find(r => r.id === id)?.name).filter(Boolean).join('、');
+          ZHIYU_BATCHES.unshift({
+            batchId: newBatchId,
+            title: state.pushBatchTitle,
+            time: '刚刚（手机直推）',
+            candidates: `${c.name}（${c.score}分 · 本人原件已核验）`,
+            reviewer: revs || '王磊（量子计算研发部）',
+            status: '已通知面试官 · 等待初筛反馈',
+            statusType: 'pending'
+          });
+          state.pushSuccessBatchId = newBatchId;
+          renderSheet();
+          renderDetailLayer();
+          renderAll();
+        });
+      }
+    }
+
+    /* =========================================================================
+       Navigation & Master Render
+       ========================================================================= */
+    function switchTopSegment(seg) {
+      state.bottomTab = 'recruiting';
+      state.topSegment = seg;
+      renderAll();
+    }
+
+    function openZhiyuWithBatch(batchId) {
+      state.zhiyuDeepLinkBatch = batchId;
+      switchTopSegment('zhiyu');
+    }
+
+    function renderOtherTab() {
+      const titles = { chat: '聊天（@zp 与四平台专员）', waiting: '待处理（2 项待确认）', board: '看板（项目进度）', more: '更多与 OneID 账号' };
+      const el = $('#screenOtherTab');
+      el.innerHTML = `
+        <div class="state-card-wrap">
+          <div class="state-card">
+            <div class="state-icon">
+              <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="3" width="18" height="18" rx="4"/><path d="M9 9h6v6H9z"/></svg>
+            </div>
+            <h3>${titles[state.bottomTab] || ''}</h3>
+            <p>此处为原有 DSH 手机端既有 Tab（保留 100% 兼容不回归）。点击下方「校准台」体验本次新增的完整手机招聘闭环。</p>
+            <button class="f-btn f-btn-primary f-btn-sm" id="backToRecruitingBtn">回到「校准台」Tab</button>
+          </div>
+        </div>
+      `;
+      $('#backToRecruitingBtn').onclick = () => { state.bottomTab = 'recruiting'; renderAll(); };
+    }
+
+    function renderAll() {
+      $$('.nav-item').forEach(btn => btn.classList.toggle('active', btn.dataset.tab === state.bottomTab));
+      renderAppBar();
+
+      const isRecruiting = state.bottomTab === 'recruiting';
+      $('#mainAppBar').style.display = isRecruiting ? 'flex' : 'none';
+      $('#screenCalibration').style.display = isRecruiting && state.topSegment === 'calibration' ? 'flex' : 'none';
+      $('#screenZhiyu').style.display = isRecruiting && state.topSegment === 'zhiyu' ? 'flex' : 'none';
+      $('#screenOtherTab').style.display = isRecruiting ? 'none' : 'flex';
+
+      if (isRecruiting) {
+        if (state.topSegment === 'calibration') renderScreenCalibration();
+        else renderScreenZhiyu();
+      } else {
+        renderOtherTab();
+      }
+    }
+
+    /* =========================================================================
+       Wire Global Controls & Studio Panel
+       ========================================================================= */
+    $('#segCalibration').onclick = () => switchTopSegment('calibration');
+    $('#segZhiyu').onclick = () => switchTopSegment('zhiyu');
+    $$('.nav-item').forEach(btn => btn.onclick = () => {
+      closeCandidateDetail();
+      closeOriginalViewer();
+      closeSheet();
+      state.bottomTab = btn.dataset.tab;
+      renderAll();
+    });
+    $('#sheetBackdrop').onclick = (e) => { if (e.target === $('#sheetBackdrop')) closeSheet(); };
+
+    // Studio Panel Controls
+    $('#toggleStudioBtn').onclick = () => {
+      const p = $('#studioPanel');
+      p.classList.toggle('collapsed');
+      $('#toggleStudioBtn').textContent = p.classList.contains('collapsed') ? '展开控制台' : '收起';
+    };
+
+    const SIZES = { 360: [360, 780], 390: [390, 844], 430: [430, 900] };
+    $$('[data-size]').forEach(btn => btn.onclick = () => {
+      const [w, h] = SIZES[btn.dataset.size];
+      $('#deviceShell').style.setProperty('--device-w', w + 'px');
+      $('#deviceShell').style.setProperty('--device-h', h + 'px');
+      $$('[data-size]').forEach(b => b.classList.toggle('active', b === btn));
+    });
+
+    $$('[data-theme-set]').forEach(btn => btn.onclick = () => {
+      document.documentElement.setAttribute('data-theme', btn.dataset.themeSet);
+      $$('[data-theme-set]').forEach(b => b.classList.toggle('active', b === btn));
+    });
+
+    $$('[data-scene]').forEach(btn => btn.onclick = () => {
+      const sc = btn.dataset.scene;
+      closeSheet(); closeOriginalViewer(); closeCandidateDetail();
+      state.revokedError = false;
+      state.computerId = 'neo';
+      state.searchQuery = ''; state.jobFilter = 'all'; state.channelFilter = 'all'; state.sourceFilter = 'all'; state.quickFilter = 'all';
+
+      if (sc === 's1') {
+        switchTopSegment('calibration');
+      } else if (sc === 's2') {
+        switchTopSegment('zhiyu');
+      } else if (sc === 's3-pdf') {
+        switchTopSegment('calibration');
+        openCandidateDetail('lu');
+      } else if (sc === 's3-online') {
+        switchTopSegment('calibration');
+        openCandidateDetail('hu');
+        state.aiExpanded = true;
+        renderDetailLayer();
+      } else if (sc === 's3-reject') {
+        switchTopSegment('calibration');
+        openCandidateDetail('liao');
+      } else if (sc === 's4-pdf') {
+        switchTopSegment('calibration');
+        state.viewerCachedUids.delete('lu');
+        openCandidateDetail('lu');
+        openOriginalViewer('lu', false);
+      } else if (sc === 's4-img') {
+        switchTopSegment('calibration');
+        state.viewerCachedUids.add('lin');
+        openCandidateDetail('lin');
+        openOriginalViewer('lin', false);
+      } else if (sc === 's4-word') {
+        switchTopSegment('calibration');
+        openCandidateDetail('ge');
+        openOriginalViewer('ge', false);
+      } else if (sc === 'sh-reason') {
+        switchTopSegment('calibration');
+        openCandidateDetail('hu');
+        state.reasonMode = 'rejected';
+        state.selectedReasonChips = new Set(['缺精益/跨部门管理']);
+        openSheet('reason');
+      } else if (sc === 'sh-push') {
+        const lu = CANDIDATES.find(x => x.uid === 'lu');
+        lu.pushStatus = 'ready';
+        switchTopSegment('calibration');
+        openCandidateDetail('lu');
+        openPushSheet('lu', false);
+      } else if (sc === 'err-offline') {
+        state.computerId = 'rd-mac';
+        switchTopSegment('calibration');
+      } else if (sc === 'err-upgrade') {
+        state.computerId = 'legacy';
+        switchTopSegment('calibration');
+      } else if (sc === 'err-auth') {
+        const lu = CANDIDATES.find(x => x.uid === 'lu');
+        lu.pushStatus = 'ready';
+        switchTopSegment('calibration');
+        openCandidateDetail('lu');
+        openPushSheet('lu', true);
+      } else if (sc === 'err-unknown') {
+        const zhou = CANDIDATES.find(x => x.uid === 'zhou');
+        zhou.pushStatus = 'unknown';
+        switchTopSegment('calibration');
+        openCandidateDetail('zhou');
+      } else if (sc === 'err-revoked') {
+        state.revokedError = true;
+        switchTopSegment('calibration');
+      } else if (sc === 'err-weaknet') {
+        switchTopSegment('calibration');
+        openCandidateDetail('lu');
+        openOriginalViewer('lu', true);
+      } else if (sc === 'err-empty') {
+        state.channelFilter = '51job';
+        switchTopSegment('calibration');
+      }
+    });
+
+    // Spin keyframes for WebView loader
+    const styleEl = document.createElement('style');
+    styleEl.textContent = '@keyframes spin { to { transform: rotate(360deg); } }';
+    document.head.appendChild(styleEl);
+
+    renderAll();
+  </script>
+</body>
+</html>
