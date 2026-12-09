@@ -426,7 +426,16 @@ function EmbeddedRecruitingSuiteOverlay({
 
   return createElement(
     'div',
-    { className: 'h-full w-full overflow-hidden' },
+    {
+      className: 'h-full w-full overflow-hidden',
+      style: {
+        width: '100%',
+        height: '100%',
+        display: 'flex',
+        flexDirection: 'column',
+        overflow: 'hidden'
+      }
+    },
     calibrationEverOpened
       ? createElement(
           'div',
@@ -854,13 +863,27 @@ export function installBotsPanelCalibrationBridge(
     const overlay = document.createElement('div')
     overlay.setAttribute(BOTS_CALIBRATION_PANE_ATTR, 'true')
     overlay.className = 'dsh-recruiting-root'
+    // Sync dark/light theme attribute from BotsPanel background so tokens always match host theme
+    try {
+      const bg = window.getComputedStyle?.(panel)?.backgroundColor ?? ''
+      const m = bg.match(/rgba?\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)/)
+      if (m) {
+        const lum = 0.299 * Number(m[1]) + 0.587 * Number(m[2]) + 0.114 * Number(m[3])
+        overlay.setAttribute('data-theme', lum < 128 ? 'dark' : 'light')
+      }
+    } catch {
+      // Ignore computed style errors in jsdom
+    }
     overlay.style.position = 'absolute'
     overlay.style.inset = '0'
     overlay.style.zIndex = '30'
     overlay.style.display = 'none'
+    overlay.style.flexDirection = 'column'
     overlay.style.width = '100%'
     overlay.style.height = '100%'
     overlay.style.overflow = 'hidden'
+    overlay.style.backgroundColor = 'var(--bg-canvas, #14171d)'
+    overlay.style.color = 'var(--text-primary, #eceff4)'
     contentPane.append(overlay)
     overlayDiv = overlay
 

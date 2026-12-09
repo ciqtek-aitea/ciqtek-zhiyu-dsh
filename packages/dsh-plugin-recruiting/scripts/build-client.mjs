@@ -172,7 +172,8 @@ async function compileRecruitingStylesheet() {
 [data-ds-dark-theme] .dsh-recruiting-root,
 [data-color-scheme="dark"] .dsh-recruiting-root,
 [data-theme="dark"] .dsh-recruiting-root,
-.dark .dsh-recruiting-root {
+.dark .dsh-recruiting-root,
+.dsh-recruiting-root[data-theme="dark"] {
   --bg-rail: #0f1115;
   --bg-canvas: #14171d;
   --bg-subtle: #181c24;
@@ -244,6 +245,20 @@ async function buildClientBundle() {
 
   const wrappedBundle = [
     `window.__ModuleLoader__.load({ id: ${JSON.stringify(PACKAGE_ID)}, factory: (require) => {`,
+    `try {`,
+    `  if (typeof document !== 'undefined' && document.head) {`,
+    `    var __styleId = 'dsh-recruiting-plugin-styles';`,
+    `    var __styleEl = document.getElementById(__styleId);`,
+    `    if (!__styleEl) {`,
+    `      __styleEl = document.createElement('style');`,
+    `      __styleEl.id = __styleId;`,
+    `      __styleEl.setAttribute('data-dsh-plugin', ${JSON.stringify(PACKAGE_ID)});`,
+    `      document.head.appendChild(__styleEl);`,
+    `    }`,
+    `    var __cssText = ${JSON.stringify(compiledCss)};`,
+    `    if (__styleEl.textContent !== __cssText) __styleEl.textContent = __cssText;`,
+    `  }`,
+    `} catch (_) {}`,
     'var module = { exports: {} }; var exports = module.exports;',
     cjsBody,
     'return module.exports;',
