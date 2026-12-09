@@ -14,6 +14,7 @@ export const BOTS_CALIBRATION_PANE_ATTR = 'data-dsh-bots-recruiting-calibration-
 export const BOTS_SUITE_TILE_ATTR = 'data-dsh-bots-recruiting-entry'
 export const BOTS_MORE_TOGGLE_ATTR = 'data-dsh-bots-recruiting-more-toggle'
 export const BOTS_SUMMARY_TOGGLE_ATTR = 'data-dsh-bots-recruiting-summary-toggle'
+export const BOTS_SUMMARY_SETTING_ATTR = 'data-dsh-bots-recruiting-summary-setting'
 export const BOTS_CLI_UPDATE_ATTR = 'data-dsh-bots-recruiting-cli-update'
 export const BOTS_RAIL_HEAD_SELECTOR = '[data-dsh-bots-rail-head]'
 export const BOTS_WINDOW_DRAG_STRIP_ATTR = 'data-dsh-bots-window-drag-strip'
@@ -604,9 +605,12 @@ export function installBotsPanelCalibrationBridge(
   const dotSpans = new Map<Exclude<EmbeddedRecruitingView, 'none' | 'calibration'>, HTMLSpanElement>()
   let calibrationBadgeSpan: HTMLSpanElement | null = null
   let moreToggleButton: HTMLButtonElement | null = null
-  let summaryToggleButton: HTMLButtonElement | null = null
+  let summaryHeaderButton: HTMLButtonElement | null = null
+  let summarySettingRow: HTMLDivElement | null = null
+  let summarySettingButton: HTMLButtonElement | null = null
   let dispatcherSummaryOnly = true
   let summarySaving = false
+  let summaryPrefLoaded = false
   let cliUpdateButton: HTMLButtonElement | null = null
   let cliUpdating = false
   let cliStatusHint = '更新四平台 CLI'
@@ -639,9 +643,7 @@ export function installBotsPanelCalibrationBridge(
     moreToggleButton.replaceChildren()
 
     const label = document.createElement('span')
-    label.textContent = moreExpanded
-      ? '收起管理入口'
-      : '更多管理（总控回复 · CLI · 动态 · 用量…）'
+    label.textContent = moreExpanded ? '收起管理入口' : '更多管理（动态 · 用量 · 记忆 · 应用 · 模板）'
     label.style.flex = '1'
     label.style.minWidth = '0'
     label.style.overflow = 'hidden'
@@ -656,12 +658,245 @@ export function installBotsPanelCalibrationBridge(
     chev.append(buildChevronSvg(moreExpanded))
 
     moreToggleButton.append(label, chev)
-    if (summaryToggleButton) {
-      summaryToggleButton.style.display = moreExpanded ? 'flex' : 'none'
-    }
     if (cliUpdateButton) {
       cliUpdateButton.style.display = moreExpanded ? 'flex' : 'none'
     }
+  }
+
+  const renderAllSummaryToggles = () => {
+    const tooltip = dispatcherSummaryOnly
+      ? '已开启：专员完成任务只向 @zp 汇报，不直接弹出专员气泡，全部由「招聘总控 @zp」统一总结回复（点击切换，下一条消息立即生效）'
+      : '已关闭：单专员任务完成后由对应专员直接回复在对话里（点击开启「总控统一回复」，下一条消息立即生效）'
+
+    if (summaryHeaderButton) {
+      summaryHeaderButton.setAttribute('aria-checked', dispatcherSummaryOnly ? 'true' : 'false')
+      summaryHeaderButton.setAttribute(
+        'data-summary-only',
+        dispatcherSummaryOnly ? 'true' : 'false'
+      )
+      summaryHeaderButton.disabled = summarySaving
+      summaryHeaderButton.title = tooltip
+      summaryHeaderButton.style.background = dispatcherSummaryOnly
+        ? 'rgba(48, 164, 108, 0.14)'
+        : 'rgba(138, 144, 155, 0.12)'
+      summaryHeaderButton.style.border = dispatcherSummaryOnly
+        ? '1px solid rgba(48, 164, 108, 0.36)'
+        : '1px solid rgba(138, 144, 155, 0.28)'
+      summaryHeaderButton.style.color = dispatcherSummaryOnly
+        ? '#30a46c'
+        : 'var(--dshb-muted, #8a909b)'
+      summaryHeaderButton.replaceChildren()
+
+      const dot = document.createElement('span')
+      dot.style.width = '6px'
+      dot.style.height = '6px'
+      dot.style.borderRadius = '999px'
+      dot.style.flex = 'none'
+      dot.style.background = dispatcherSummaryOnly ? '#30a46c' : 'var(--dshb-muted, #8a909b)'
+
+      const txt = document.createElement('span')
+      txt.textContent = summarySaving
+        ? '保存中…'
+        : dispatcherSummaryOnly
+          ? '总控统一回复：开'
+          : '总控统一回复：关'
+      summaryHeaderButton.append(dot, txt)
+    }
+
+    if (summarySettingButton) {
+      summarySettingButton.setAttribute('aria-checked', dispatcherSummaryOnly ? 'true' : 'false')
+      summarySettingButton.setAttribute(
+        'data-summary-only',
+        dispatcherSummaryOnly ? 'true' : 'false'
+      )
+      summarySettingButton.disabled = summarySaving
+      summarySettingButton.title = tooltip
+      summarySettingButton.textContent = summarySaving
+        ? '保存中…'
+        : dispatcherSummaryOnly
+          ? '已开启'
+          : '已关闭'
+      if (dispatcherSummaryOnly) {
+        summarySettingButton.style.background = 'rgba(48, 164, 108, 0.16)'
+        summarySettingButton.style.color = '#30a46c'
+        summarySettingButton.style.border = '1px solid rgba(48, 164, 108, 0.36)'
+      } else {
+        summarySettingButton.style.background = 'rgba(138, 144, 155, 0.14)'
+        summarySettingButton.style.color = 'var(--dshb-muted, #8a909b)'
+        summarySettingButton.style.border = '1px solid rgba(138, 144, 155, 0.28)'
+      }
+    }
+  }
+
+  const refreshSummaryPref = () => {
+    if (!options.apiClient.getPreferences) return
+    void options.apiClient
+      .getPreferences()
+      .then((prefs) => {
+        if (disposed || summarySaving) return
+        if (typeof prefs?.dispatcherSummaryOnly === 'boolean') {
+          dispatcherSummaryOnly = prefs.dispatcherSummaryOnly
+          summaryPrefLoaded = true
+          renderAllSummaryToggles()
+        }
+      })
+      .catch(() => undefined)
+  }
+
+  const toggleDispatcherSummaryOnly = () => {
+    if (summarySaving) return
+    const prev = dispatcherSummaryOnly
+    const next = !prev
+    dispatcherSummaryOnly = next
+    if (!options.apiClient.updatePreferences) {
+      renderAllSummaryToggles()
+      return
+    }
+    summarySaving = true
+    renderAllSummaryToggles()
+    void options.apiClient
+      .updatePreferences({ dispatcherSummaryOnly: next })
+      .then((saved) => {
+        if (disposed) return
+        dispatcherSummaryOnly = Boolean(saved?.dispatcherSummaryOnly)
+        summaryPrefLoaded = true
+      })
+      .catch(() => {
+        if (disposed) return
+        dispatcherSummaryOnly = prev
+      })
+      .finally(() => {
+        if (disposed) return
+        summarySaving = false
+        renderAllSummaryToggles()
+      })
+  }
+
+  /**
+   * Mounts a compact, always-visible pill switch directly in `@zp` (primary dispatcher) header
+   * tablist bar (right-aligned, 0 clicks to find) — zero React conflict with `@kadaliao/dsh-bots`.
+   */
+  const syncDispatcherHeaderSummaryToggle = (contentPane: HTMLElement | null) => {
+    if (!contentPane) {
+      summaryHeaderButton?.remove()
+      summaryHeaderButton = null
+      return
+    }
+    const detail = contentPane.querySelector<HTMLElement>('[data-dsh-bots-detail]')
+    // Primary dispatcher (`@zp`) omits the "Set as dispatcher" button (`data-dsh-bots-primary`)
+    const tablist =
+      detail && !detail.querySelector('[data-dsh-bots-primary]')
+        ? detail.querySelector<HTMLElement>('header nav[role="tablist"]')
+        : null
+    if (!tablist) {
+      summaryHeaderButton?.remove()
+      summaryHeaderButton = null
+      return
+    }
+    if (summaryHeaderButton && summaryHeaderButton.parentElement === tablist) {
+      renderAllSummaryToggles()
+      return
+    }
+    summaryHeaderButton?.remove()
+    const btn = document.createElement('button')
+    btn.type = 'button'
+    btn.setAttribute(BOTS_SUMMARY_TOGGLE_ATTR, 'true')
+    btn.setAttribute('role', 'switch')
+    btn.style.marginLeft = 'auto'
+    btn.style.alignSelf = 'center'
+    btn.style.marginBottom = '6px'
+    btn.style.display = 'inline-flex'
+    btn.style.alignItems = 'center'
+    btn.style.gap = '6px'
+    btn.style.padding = '3px 10px'
+    btn.style.borderRadius = '999px'
+    btn.style.fontSize = '11.5px'
+    btn.style.fontWeight = '600'
+    btn.style.lineHeight = '1.3'
+    btn.style.cursor = 'pointer'
+    btn.style.whiteSpace = 'nowrap'
+    btn.style.flex = 'none'
+    btn.style.transition = 'background 140ms ease, border-color 140ms ease, color 140ms ease'
+    btn.addEventListener('click', (ev) => {
+      ev.stopPropagation()
+      toggleDispatcherSummaryOnly()
+    })
+    tablist.append(btn)
+    summaryHeaderButton = btn
+    renderAllSummaryToggles()
+    if (!summaryPrefLoaded) refreshSummaryPref()
+  }
+
+  /**
+   * Mirrors the「总控统一回复」toggle inside `@kadaliao/dsh-bots`'s native `⚙️` Settings Modal
+   * right underneath「Bot 之间的消息」in the「聊天」section.
+   */
+  const syncSettingsModalSummaryRow = () => {
+    const botMsgControl = rootNode.querySelector<HTMLElement>('[data-dsh-bots-setting="botMessages"]')
+    const botMsgRow = botMsgControl?.parentElement ?? null
+    const chatSection = botMsgRow?.parentElement ?? null
+    if (!chatSection) {
+      summarySettingRow?.remove()
+      summarySettingRow = null
+      summarySettingButton = null
+      return
+    }
+    if (summarySettingRow && summarySettingRow.parentElement === chatSection) {
+      renderAllSummaryToggles()
+      return
+    }
+    summarySettingRow?.remove()
+
+    const row = document.createElement('div')
+    row.setAttribute(BOTS_SUMMARY_SETTING_ATTR, 'true')
+    row.style.display = 'flex'
+    row.style.alignItems = 'center'
+    row.style.gap = '14px'
+    row.style.marginTop = '12px'
+    row.style.paddingTop = '12px'
+    row.style.borderTop = '1px solid var(--dshb-border1, rgba(255, 255, 255, 0.08))'
+
+    const left = document.createElement('div')
+    left.style.flex = '1'
+    left.style.minWidth = '0'
+
+    const title = document.createElement('div')
+    title.textContent = '总控统一回复'
+    title.style.fontWeight = '600'
+    title.style.fontSize = '13px'
+
+    const hint = document.createElement('div')
+    hint.textContent =
+      '开启后专员只向 @zp 内部汇报，由招聘总控统一总结回复给您；关闭后单专员完成后可直接回复（点击立即生效）。'
+    hint.style.fontSize = '11.5px'
+    hint.style.color = 'var(--dshb-faint, #8a909b)'
+    hint.style.lineHeight = '1.5'
+    hint.style.marginTop = '2px'
+
+    left.append(title, hint)
+
+    const toggleBtn = document.createElement('button')
+    toggleBtn.type = 'button'
+    toggleBtn.setAttribute('role', 'switch')
+    toggleBtn.setAttribute('data-dsh-bots-recruiting-summary-setting-btn', 'true')
+    toggleBtn.style.flex = 'none'
+    toggleBtn.style.padding = '4px 12px'
+    toggleBtn.style.borderRadius = '999px'
+    toggleBtn.style.fontSize = '12px'
+    toggleBtn.style.fontWeight = '600'
+    toggleBtn.style.cursor = 'pointer'
+    toggleBtn.style.whiteSpace = 'nowrap'
+    toggleBtn.addEventListener('click', (ev) => {
+      ev.stopPropagation()
+      toggleDispatcherSummaryOnly()
+    })
+
+    row.append(left, toggleBtn)
+    chatSection.append(row)
+    summarySettingRow = row
+    summarySettingButton = toggleBtn
+    renderAllSummaryToggles()
+    refreshSummaryPref()
   }
 
   const renderBadgeAndDots = () => {
@@ -825,8 +1060,11 @@ export function installBotsPanelCalibrationBridge(
     dotSpans.clear()
     moreToggleButton?.remove()
     moreToggleButton = null
-    summaryToggleButton?.remove()
-    summaryToggleButton = null
+    summaryHeaderButton?.remove()
+    summaryHeaderButton = null
+    summarySettingRow?.remove()
+    summarySettingRow = null
+    summarySettingButton = null
     cliUpdateButton?.remove()
     cliUpdateButton = null
     calibrationBadgeSpan = null
@@ -847,8 +1085,10 @@ export function installBotsPanelCalibrationBridge(
   ) => {
     const calBtn = tileButtons.get('calibration')
     if (mountedPanel === panel && calBtn?.isConnected && overlayDiv?.isConnected) {
-      // Keep native tile folding/order and window-drag regions synced across React re-renders of `@kadaliao/dsh-bots`
+      // Keep native tile folding/order, window-drag regions, and visible summary toggles synced across React re-renders
       updateMoreToggleUi()
+      syncDispatcherHeaderSummaryToggle(contentPane)
+      syncSettingsModalSummaryRow()
       applyBotsPanelWindowDrag(panel, rail)
       return
     }
@@ -952,112 +1192,6 @@ export function installBotsPanelCalibrationBridge(
     })
     nav.append(moreBtn)
     moreToggleButton = moreBtn
-
-    // 2a. User-controlled「总控统一回复」switch inside expanded「更多管理」(zero upstream edits, instant effect)
-    const summaryBtn = document.createElement('button')
-    summaryBtn.type = 'button'
-    summaryBtn.className = 'dshb-row'
-    summaryBtn.setAttribute(BOTS_SUMMARY_TOGGLE_ATTR, 'true')
-    summaryBtn.setAttribute('role', 'switch')
-    summaryBtn.style.gridColumn = '1 / -1'
-    summaryBtn.style.order = '15'
-    summaryBtn.style.padding = '5px 8px'
-    summaryBtn.style.minHeight = '28px'
-    summaryBtn.style.fontSize = '11.5px'
-    summaryBtn.style.color = 'var(--dshb-fg, #e6e8ec)'
-    summaryBtn.style.display = moreExpanded ? 'flex' : 'none'
-    summaryBtn.style.alignItems = 'center'
-    summaryBtn.style.justifyContent = 'space-between'
-    summaryBtn.style.gap = '6px'
-
-    const renderSummaryToggleBtn = () => {
-      if (!summaryToggleButton) return
-      summaryToggleButton.setAttribute('aria-checked', dispatcherSummaryOnly ? 'true' : 'false')
-      summaryToggleButton.setAttribute(
-        'data-summary-only',
-        dispatcherSummaryOnly ? 'true' : 'false'
-      )
-      summaryToggleButton.title = dispatcherSummaryOnly
-        ? '已开启：专员完成任务只向 @zp 汇报，不直接弹出专员气泡，全部由「招聘总控 @zp」统一总结回复（点击切换，下一条消息立即生效）'
-        : '已关闭：单专员任务完成后由对应专员直接回复在对话里（点击开启「总控统一回复」，下一条消息立即生效）'
-      summaryToggleButton.replaceChildren()
-
-      const titleSpan = document.createElement('span')
-      titleSpan.textContent = '总控统一回复'
-      titleSpan.style.flex = '1'
-      titleSpan.style.minWidth = '0'
-      titleSpan.style.textAlign = 'left'
-      titleSpan.style.overflow = 'hidden'
-      titleSpan.style.textOverflow = 'ellipsis'
-      titleSpan.style.whiteSpace = 'nowrap'
-
-      const pill = document.createElement('span')
-      pill.textContent = summarySaving ? '保存中…' : dispatcherSummaryOnly ? '已开启' : '已关闭'
-      pill.style.flex = 'none'
-      pill.style.fontSize = '10.5px'
-      pill.style.fontWeight = '600'
-      pill.style.padding = '1px 7px'
-      pill.style.borderRadius = '999px'
-      if (dispatcherSummaryOnly) {
-        pill.style.background = 'rgba(48, 164, 108, 0.16)'
-        pill.style.color = '#30a46c'
-        pill.style.border = '1px solid rgba(48, 164, 108, 0.35)'
-      } else {
-        pill.style.background = 'rgba(138, 144, 155, 0.14)'
-        pill.style.color = 'var(--dshb-muted, #8a909b)'
-        pill.style.border = '1px solid rgba(138, 144, 155, 0.28)'
-      }
-      summaryToggleButton.append(titleSpan, pill)
-    }
-
-    const refreshSummaryPref = () => {
-      if (!options.apiClient.getPreferences) return
-      void options.apiClient
-        .getPreferences()
-        .then((prefs) => {
-          if (disposed || summarySaving) return
-          if (typeof prefs?.dispatcherSummaryOnly === 'boolean') {
-            dispatcherSummaryOnly = prefs.dispatcherSummaryOnly
-            renderSummaryToggleBtn()
-          }
-        })
-        .catch(() => undefined)
-    }
-
-    summaryBtn.addEventListener('click', (ev) => {
-      ev.stopPropagation()
-      if (summarySaving) return
-      const prev = dispatcherSummaryOnly
-      const next = !prev
-      dispatcherSummaryOnly = next
-      if (!options.apiClient.updatePreferences) {
-        renderSummaryToggleBtn()
-        return
-      }
-      summarySaving = true
-      summaryBtn.disabled = true
-      renderSummaryToggleBtn()
-      void options.apiClient
-        .updatePreferences({ dispatcherSummaryOnly: next })
-        .then((saved) => {
-          if (disposed) return
-          dispatcherSummaryOnly = Boolean(saved?.dispatcherSummaryOnly)
-        })
-        .catch(() => {
-          if (disposed) return
-          dispatcherSummaryOnly = prev
-        })
-        .finally(() => {
-          if (disposed) return
-          summarySaving = false
-          summaryBtn.disabled = false
-          renderSummaryToggleBtn()
-        })
-    })
-    nav.append(summaryBtn)
-    summaryToggleButton = summaryBtn
-    renderSummaryToggleBtn()
-    refreshSummaryPref()
 
     // 2b. Compact one-click「更新四平台 CLI」entry inside expanded「更多管理」(zero clutter when collapsed)
     const cliBtn = document.createElement('button')
@@ -1207,6 +1341,9 @@ export function installBotsPanelCalibrationBridge(
     incompatibleDetected = false
     notifyAvailability(true)
     renderBadgeAndDots()
+    syncDispatcherHeaderSummaryToggle(contentPane)
+    syncSettingsModalSummaryRow()
+    refreshSummaryPref()
     void refreshLiveStatuses()
   }
 
