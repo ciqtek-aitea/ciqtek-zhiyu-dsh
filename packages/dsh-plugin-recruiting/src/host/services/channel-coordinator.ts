@@ -48,6 +48,159 @@ const RISK_BLOCKING_HOLD_CODES = new Set([
   'PLATFORM_STOPPED'
 ])
 
+const PLATFORM_STOP_DIR_NAMES: Record<PlatformId, string> = {
+  liepin: 'liepin-operations',
+  boss: 'boss-operations',
+  zhilian: 'zhilian-operations',
+  '51job': '51job-operations'
+}
+
+const PLATFORM_STOP_CODE_RE =
+  /(?:ZHILIAN|BOSS|LIEPIN|JOB51|51JOB)?_?PLATFORM_(?:PAUSED|STOPPED)|platform-stop\.json/i
+
+const PLATFORM_STOP_RISK_BLOCKLIST_RE =
+  /CAPTCHA|VERIFY|SLIDER|RISK|FORBIDDEN|RATE_LIMIT|TOO_MANY|BAN|SUSPEND|BLOCK|RESTRICT|FROZEN|BUDGET|QUOTA|ACCOUNT_ABNORMAL|MANUAL_STOP|USER_STOP|\b403\b|\b429\b|验证码|风控|限流|封禁|受限|异常/i
+
+const PLATFORM_STOP_SESSION_EXPIRY_RE =
+  /BOSS_SESSION_INVALID|SESSION_INVALID|SESSION_EXPIRED|LOGIN_REQUIRED|AUTH_REQUIRED|AUTH_EXPIRED|UNAUTHORIZED|TOKEN_EXPIRED/i
+
+export interface PlatformStopInspection {
+  filePath: string
+  archiveDir: string
+  observedAt: string | null
+  code: string | null
+  signal: string | null
+  isSessionExpiryOnly: boolean
+  summary: string
+  raw: Record<string, unknown>
+}
+
+export function isPlatformStopError(code?: string | null, message?: string | null): boolean {
+  return (
+    (typeof code === 'string' && PLATFORM_STOP_CODE_RE.test(code)) ||
+    (typeof message === 'string' && PLATFORM_STOP_CODE_RE.test(message))
+  )
+}
+
+export function resolvePlatformStopPaths(
+  platform: PlatformId,
+  stateRootOverride?: string | null
+): { stopFile: string; archiveDir: string } {
+  const stateRoot = stateRootOverride
+    ? path.resolve(expandHomeDir(stateRootOverride))
+    : path.join(os.homedir(), '.local', 'state')
+  const opDir = path.join(stateRoot, PLATFORM_STOP_DIR_NAMES[platform])
+  return {
+    stopFile: path.join(opDir, 'platform-stop.json'),
+    archiveDir: path.join(opDir, 'resolved-stops')
+  }
+}
+
+export async function inspectPlatformStopFile(
+  platform: PlatformId,
+  stateRootOverride?: string | null
+): Promise<PlatformStopInspection | null> {
+  const { stopFile, archiveDir } = resolvePlatformStopPaths(platform, stateRootOverride)
+  let rawText: string
+  try {
+    rawText = await fs.readFile(stopFile, 'utf8')
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException)?.code === 'ENOENT') return null
+    throw err
+  }
+
+  let parsed: Record<string, unknown> = {}
+  try {
+    const obj = JSON.parse(rawText) as unknown
+    if (obj && typeof obj === 'object' && !Array.isArray(obj)) {
+      parsed = obj as Record<string, unknown>
+    }
+  } catch {
+    parsed = { rawText: rawText.slice(0, 400) }
+  }
+
+  const observedAt =
+    typeof parsed.observedAt === 'string' && parsed.observedAt.trim()
+      ? parsed.observedAt.trim()
+      : null
+  const codeStr =
+    typeof parsed.code === 'string' || typeof parsed.code === 'number'
+      ? String(parsed.code).trim()
+      : null
+  const signalStr =
+    typeof parsed.signal === 'string' && parsed.signal.trim() ? parsed.signal.trim() : null
+  const httpStatus = typeof parsed.httpStatus === 'number' ? parsed.httpStatus : null
+  const recoveryAction =
+    typeof parsed.recoveryAction === 'string' ? parsed.recoveryAction.trim() : ''
+
+  const riskCorpus = [
+    signalStr,
+    codeStr,
+    typeof parsed.source === 'string' ? parsed.source : '',
+    typeof parsed.endpoint === 'string' ? parsed.endpoint : '',
+    typeof parsed.note === 'string' ? parsed.note : '',
+    typeof parsed.reason === 'string' ? parsed.reason : '',
+    httpStatus !== null ? String(httpStatus) : ''
+  ]
+    .filter(Boolean)
+    .join(' ')
+
+  const hasRiskSignal = PLATFORM_STOP_RISK_BLOCKLIST_RE.test(riskCorpus)
+  const matchesSessionExpiry =
+    Number(parsed.code) === 401 ||
+    httpStatus === 401 ||
+    recoveryAction === 'relogin-qr-required' ||
+    PLATFORM_STOP_SESSION_EXPIRY_RE.test(`${signalStr ?? ''} ${codeStr ?? ''}`)
+
+  const isSessionExpiryOnly = !hasRiskSignal && matchesSessionExpiry
+  const summary = isSessionExpiryOnly
+    ? '历史登录会话已失效（401 / 会话过期）'
+    : signalStr || codeStr
+      ? `检测到平台安全/风控暂停信号（${signalStr || codeStr}）`
+      : '检测到平台安全暂停保护记录'
+
+  return {
+    filePath: stopFile,
+    archiveDir,
+    observedAt,
+    code: codeStr,
+    signal: signalStr,
+    isSessionExpiryOnly,
+    summary,
+    raw: parsed
+  }
+}
+
+export async function archivePlatformStopFile(
+  platform: PlatformId,
+  options: {
+    archivedBy: 'auto-relogin-sync' | 'hr-ui-confirmed'
+    reason: string
+    stateRootOverride?: string | null
+  }
+): Promise<{ archived: boolean; archivedPath: string | null; inspection: PlatformStopInspection | null }> {
+  const inspection = await inspectPlatformStopFile(platform, options.stateRootOverride)
+  if (!inspection) {
+    return { archived: false, archivedPath: null, inspection: null }
+  }
+  await fs.mkdir(inspection.archiveDir, { recursive: true, mode: 0o700 })
+  const stamp = new Date().toISOString().replace(/[:.]/g, '-')
+  const archivedPath = path.join(
+    inspection.archiveDir,
+    `platform-stop-${stamp}-${options.archivedBy}.json`
+  )
+  await writeJsonFileAtomically0600(archivedPath, {
+    ...inspection.raw,
+    archivedAt: new Date().toISOString(),
+    archivedBy: options.archivedBy,
+    archiveReason: options.reason
+  })
+  await fs.unlink(inspection.filePath).catch((err) => {
+    if ((err as NodeJS.ErrnoException)?.code !== 'ENOENT') throw err
+  })
+  return { archived: true, archivedPath, inspection }
+}
+
 interface DoctorHoldInspection {
   platformStopPresent: boolean
   platformStopCode: string | null
@@ -165,6 +318,7 @@ export interface ChannelCoordinatorOptions {
   fetchImpl?: typeof globalThis.fetch
   skip51jobTokenExchange?: boolean
   whoamiRetryDelayMs?: number
+  platformStateRoot?: string
   onPlatformSessionPathUpdated?: (platform: PlatformId, sessionPath: string) => void
 }
 
@@ -439,6 +593,7 @@ export class ChannelSessionCoordinator {
   private readonly fetchImpl?: typeof globalThis.fetch
   private readonly skip51jobTokenExchange: boolean
   private readonly whoamiRetryDelayMs: number
+  private readonly platformStateRoot: string | null
   private readonly onPlatformSessionPathUpdated?: (platform: PlatformId, sessionPath: string) => void
 
   constructor(options: ChannelCoordinatorOptions) {
@@ -469,6 +624,9 @@ export class ChannelSessionCoordinator {
       typeof options.whoamiRetryDelayMs === 'number' && options.whoamiRetryDelayMs >= 0
         ? options.whoamiRetryDelayMs
         : DEFAULT_WHOAMI_RETRY_DELAY_MS
+    this.platformStateRoot = options.platformStateRoot
+      ? path.resolve(expandHomeDir(options.platformStateRoot))
+      : null
     this.onPlatformSessionPathUpdated = options.onPlatformSessionPathUpdated
 
     for (const descriptor of DEFAULT_CHANNEL_REGISTRY) {
@@ -700,6 +858,32 @@ export class ChannelSessionCoordinator {
             protocolAllowed: false
           })
           verified.push(platform)
+          return
+        }
+
+        if (isPlatformStopError(whoamiRes.errorCode || whoamiRes.signal.code, whoamiRes.errorMessage)) {
+          this.hydratedDiskSessions.delete(platform)
+          const warning = await this.buildEnrichedWorkspaceWarning(
+            platform,
+            whoamiRes.errorCode || whoamiRes.signal.code || 'PLATFORM_PAUSED',
+            whoamiRes.errorMessage || whoamiRes.signal.chineseReason,
+            whoamiRes.signal.remediation
+          )
+          this.transition(platform, {
+            state: 'logged_out',
+            accountName: null,
+            accountId: null,
+            companyName: null,
+            quotaSummary: null,
+            lastSyncedAt: null,
+            interventionKind: null,
+            interventionCode: null,
+            interventionReason: null,
+            workspaceWarning: warning,
+            officialViewLocked: false,
+            protocolAllowed: false,
+            sessionTurnActive: false
+          })
           return
         }
 
@@ -1590,6 +1774,11 @@ export class ChannelSessionCoordinator {
       })
     }
 
+    // HR zero-terminal self-healing: when HR just synced a fresh browser session from the embedded
+    // official website, automatically archive stale session-expiry-only platform-stop.json latches
+    // (e.g. Zhilian 401 or BOSS_SESSION_INVALID). NEVER auto-clear risk/captcha/rate-limit stops!
+    await this.autoArchiveSessionExpiryStopOnRelogin(platform).catch(() => undefined)
+
     if (wsReady?.errorCode) {
       const warning: ChannelWorkspaceWarning = {
         code: wsReady.errorCode,
@@ -1680,11 +1869,12 @@ export class ChannelSessionCoordinator {
       )
     }
     if (whoamiRes.signal.category === 'workspace_or_config') {
-      const warning: ChannelWorkspaceWarning = {
-        code: whoamiRes.errorCode || whoamiRes.signal.code,
-        message: whoamiRes.errorMessage || whoamiRes.signal.chineseReason,
-        remediation: whoamiRes.signal.remediation
-      }
+      const warning = await this.buildEnrichedWorkspaceWarning(
+        platform,
+        whoamiRes.errorCode || whoamiRes.signal.code,
+        whoamiRes.errorMessage || whoamiRes.signal.chineseReason,
+        whoamiRes.signal.remediation
+      )
       return this.transition(platform, {
         state: 'human_gui',
         interventionKind: null,
@@ -1714,14 +1904,14 @@ export class ChannelSessionCoordinator {
           sessionTurnActive: false
         })
       }
-      const warning: ChannelWorkspaceWarning = {
-        code: whoamiRes.errorCode || whoamiRes.signal.code || 'WHOAMI_FAILED',
-        message:
-          whoamiRes.errorMessage ||
+      const warning = await this.buildEnrichedWorkspaceWarning(
+        platform,
+        whoamiRes.errorCode || whoamiRes.signal.code || 'WHOAMI_FAILED',
+        whoamiRes.errorMessage ||
           whoamiRes.signal.chineseReason ||
           `${platformDisplayName(platform)}身份核验失败，请稍后重试。`,
-        remediation: whoamiRes.signal.remediation
-      }
+        whoamiRes.signal.remediation
+      )
       return this.transition(platform, {
         state: 'human_gui',
         interventionKind: null,
@@ -2289,12 +2479,14 @@ export class ChannelSessionCoordinator {
             cliRes.signal.chineseReason
           )
         } else if (cliRes.signal?.category === 'workspace_or_config') {
+          const warning = await this.buildEnrichedWorkspaceWarning(
+            platform,
+            cliRes.errorCode || cliRes.signal.code,
+            cliRes.errorMessage || cliRes.signal.chineseReason,
+            cliRes.signal.remediation
+          )
           this.transition(platform, {
-            workspaceWarning: {
-              code: cliRes.errorCode || cliRes.signal.code,
-              message: cliRes.errorMessage || cliRes.signal.chineseReason,
-              remediation: cliRes.signal.remediation
-            }
+            workspaceWarning: warning
           })
         }
       }
@@ -2304,6 +2496,164 @@ export class ChannelSessionCoordinator {
       await this.handleRuntimeSignal(platform, text, 1)
       throw err
     }
+  }
+
+  private async autoArchiveSessionExpiryStopOnRelogin(platform: PlatformId): Promise<boolean> {
+    const inspection = await inspectPlatformStopFile(platform, this.platformStateRoot)
+    if (!inspection || !inspection.isSessionExpiryOnly) {
+      return false
+    }
+    const res = await archivePlatformStopFile(platform, {
+      archivedBy: 'auto-relogin-sync',
+      reason: `HR 在内置浏览器重新登录${platformDisplayName(platform)}并单向同步最新会话后，自动归档历史会话过期停止记录`,
+      stateRootOverride: this.platformStateRoot
+    })
+    return res.archived
+  }
+
+  private async buildEnrichedWorkspaceWarning(
+    platform: PlatformId,
+    code: string,
+    message: string,
+    remediation?: string
+  ): Promise<ChannelWorkspaceWarning> {
+    const stopHit = isPlatformStopError(code, message)
+    const inspection = stopHit
+      ? await inspectPlatformStopFile(platform, this.platformStateRoot).catch(() => null)
+      : null
+    if (!stopHit && !inspection) {
+      return { code, message, remediation }
+    }
+    const label = platformDisplayName(platform)
+    const friendlyMessage = inspection?.isSessionExpiryOnly
+      ? `${label}上次登录已过期，系统已自动暂停访问。请在下方官网确认已重新登录，然后点击右侧按钮一键恢复。`
+      : `${label}之前触发了安全暂停保护（${inspection?.summary || '平台暂停记录'}），已暂时停止自动访问。`
+    const friendlyRemediation =
+      `请先确认下方${label}官网可正常浏览、无验证码或风控限制弹窗，再点击右侧「已确认账号正常，解除暂停并重试」一键恢复（系统会自动归档旧记录，无需手动处理文件）。`
+    return {
+      code,
+      message: friendlyMessage,
+      remediation: friendlyRemediation,
+      canClearStop: true,
+      stopReasonSummary: inspection?.summary,
+      stopObservedAt: inspection?.observedAt ?? null
+    }
+  }
+
+  /**
+   * HR one-click recovery from platform-stop.json pause:
+   * Archives the stop record with full audit metadata, optionally syncs fresh browser cookies,
+   * and immediately re-verifies identity so HR never needs terminal commands.
+   */
+  async clearPlatformStopAndVerify(
+    platform: PlatformId,
+    options: {
+      note?: string
+      snapshot?: BrowserSessionSnapshot
+    } = {}
+  ): Promise<{ status: ChannelSessionStatus; archived: boolean; archivedPath: string | null }> {
+    this.assertPlatformEnabled(platform)
+    this.assertNotLockedByAiSession(platform)
+
+    const label = platformDisplayName(platform)
+    const reason =
+      options.note?.trim() ||
+      `HR 在 DSH 桌面端${label}页确认官网账号状态正常，点击一键解除安全暂停并重试`
+    const archiveRes = await archivePlatformStopFile(platform, {
+      archivedBy: 'hr-ui-confirmed',
+      reason,
+      stateRootOverride: this.platformStateRoot
+    })
+
+    const client = this.protocolClients.get(platform)
+    if (platform === 'liepin' && client?.workspaceClearHold) {
+      await client.workspaceClearHold(reason, this.hrWorkspace ?? undefined).catch(() => undefined)
+    }
+
+    if (options.snapshot) {
+      const status = await this.syncFromBrowserSnapshot(platform, options.snapshot)
+      return { status, archived: archiveRes.archived, archivedPath: archiveRes.archivedPath }
+    }
+
+    if (!client) {
+      const status = this.transition(platform, {
+        workspaceWarning: null,
+        interventionKind: null,
+        interventionCode: null,
+        interventionReason: null
+      })
+      return { status, archived: archiveRes.archived, archivedPath: archiveRes.archivedPath }
+    }
+
+    const whoamiRes = await client.whoami()
+    if (whoamiRes.ok) {
+      const identity = extractWhoamiIdentity(whoamiRes.data ?? {})
+      const defaultLabel = `${label}账号`
+      const resolvedAccountName =
+        identity.accountName ??
+        (identity.accountId ? `${defaultLabel} (${identity.accountId})` : defaultLabel)
+      const prev = this.getStatus(platform)
+      const status = this.transition(platform, {
+        state: 'human_gui',
+        accountName: resolvedAccountName,
+        accountId: identity.accountId ?? prev.accountId,
+        companyName: identity.companyName ?? prev.companyName,
+        lastSyncedAt: prev.lastSyncedAt ?? new Date().toISOString(),
+        interventionKind: null,
+        interventionCode: null,
+        interventionReason: null,
+        workspaceWarning: null,
+        officialViewLocked: false,
+        protocolAllowed: false
+      })
+      return { status, archived: archiveRes.archived, archivedPath: archiveRes.archivedPath }
+    }
+
+    if (isUnauthenticatedWhoamiFailure(whoamiRes)) {
+      const status = this.transition(platform, {
+        state: 'logged_out',
+        accountName: null,
+        accountId: null,
+        companyName: null,
+        quotaSummary: null,
+        lastSyncedAt: null,
+        interventionKind: null,
+        interventionCode: null,
+        interventionReason: null,
+        workspaceWarning: null,
+        officialViewLocked: false,
+        protocolAllowed: false,
+        sessionTurnActive: false
+      })
+      return { status, archived: archiveRes.archived, archivedPath: archiveRes.archivedPath }
+    }
+
+    if (whoamiRes.signal.isRiskBlocked || whoamiRes.signal.isAuthLost) {
+      const status = await this.enterInterventionRequired(
+        platform,
+        whoamiRes.signal.code,
+        whoamiRes.signal.chineseReason,
+        'risk_or_auth'
+      )
+      return { status, archived: archiveRes.archived, archivedPath: archiveRes.archivedPath }
+    }
+
+    const warning = await this.buildEnrichedWorkspaceWarning(
+      platform,
+      whoamiRes.errorCode || whoamiRes.signal.code || 'WHOAMI_FAILED',
+      whoamiRes.errorMessage || whoamiRes.signal.chineseReason || `${label}身份核验失败，请稍后重试。`,
+      whoamiRes.signal.remediation
+    )
+    const status = this.transition(platform, {
+      state: 'human_gui',
+      interventionKind: null,
+      interventionCode: null,
+      interventionReason: null,
+      workspaceWarning: warning,
+      officialViewLocked: false,
+      protocolAllowed: false
+    })
+    return { status, archived: archiveRes.archived, archivedPath: archiveRes.archivedPath }
   }
 
   async logoutChannel(platform: PlatformId): Promise<ChannelSessionStatus> {

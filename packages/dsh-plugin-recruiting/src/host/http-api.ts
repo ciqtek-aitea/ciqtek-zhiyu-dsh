@@ -85,6 +85,12 @@ const channelModeBodySchema = z.object({
   reason: z.string().optional()
 })
 
+const channelClearStopBodySchema = z.object({
+  confirmVerified: z.boolean().optional(),
+  note: z.string().max(300).optional(),
+  snapshot: browserSessionSnapshotSchema.optional()
+})
+
 const zhiyuAuthStartBodySchema = z
   .object({
     deviceName: z.string().min(1).max(100).optional()
@@ -316,6 +322,25 @@ export function createRecruitingHttpRouter(
                   ? await coordinator.releaseHumanTakeover(platform)
                   : await coordinator.switchMode(platform, parsed.mode)
           return jsonOk({ ok: true, data: status })
+        }
+
+        // 4b. POST /api/recruiting/channels/:platform/clear-stop (HR one-click stop recovery with audit archive)
+        const clearStopMatch = /^\/api\/recruiting\/channels\/([^/]+)\/clear-stop$/.exec(cleanPath)
+        if (method === 'POST' && clearStopMatch) {
+          const platform = parsePlatformParam(clearStopMatch[1])
+          const parsed = channelClearStopBodySchema.parse(req.body ?? {})
+          if (parsed.confirmVerified === false) {
+            return jsonError(
+              400,
+              'CONFIRMATION_REQUIRED',
+              '请先在官网确认账号状态正常后再解除平台安全暂停。'
+            )
+          }
+          const result = await coordinator.clearPlatformStopAndVerify(platform, {
+            note: parsed.note,
+            snapshot: parsed.snapshot
+          })
+          return jsonOk({ ok: true, data: result })
         }
 
         // 5. GET /api/recruiting/zhiyu/auth

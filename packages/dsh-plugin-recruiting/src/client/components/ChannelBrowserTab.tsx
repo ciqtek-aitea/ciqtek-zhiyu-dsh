@@ -11,6 +11,7 @@ import {
 } from 'lucide-react'
 import { DEFAULT_CHANNEL_REGISTRY } from '../../shared/channels.js'
 import type {
+  BrowserSessionSnapshot,
   ChannelDescriptor,
   ChannelSessionStatus,
   PlatformId
@@ -751,17 +752,64 @@ export function ChannelBrowserTab({
     }
   }
 
+  const [clearingStop, setClearingStop] = useState(false)
+
+  const handleClearPlatformStop = async () => {
+    if (clearingStop || modeSwitching) return
+    setClearingStop(true)
+    setActionError(null)
+    try {
+      let snapshot: BrowserSessionSnapshot | undefined
+      if (browserBridge?.readSessionSnapshot) {
+        try {
+          const lease = leasesRef.current[activePlatform] || activeDescriptor.partition
+          snapshot = await browserBridge.readSessionSnapshot(lease, activeDescriptor.allowedDomains)
+        } catch {
+          snapshot = undefined
+        }
+      }
+      if (apiClient.clearChannelStop) {
+        const res = await apiClient.clearChannelStop(activePlatform, {
+          confirmVerified: true,
+          snapshot
+        })
+        setStatusMap((prev) => ({ ...prev, [activePlatform]: res.status }))
+        setAutoSyncHints((prev) => ({ ...prev, [activePlatform]: null }))
+        onChannelStatusChanged?.(res.status)
+      } else if (snapshot) {
+        const nextStatus = await apiClient.syncChannelSnapshot(activePlatform, snapshot)
+        setStatusMap((prev) => ({ ...prev, [activePlatform]: nextStatus }))
+        onChannelStatusChanged?.(nextStatus)
+      }
+    } catch (err) {
+      setActionError((err as Error).message || '解除平台安全暂停失败，请确认官网账号状态后重试')
+    } finally {
+      setClearingStop(false)
+    }
+  }
+
   const handleResumeAfterIntervention = async () => {
     if (modeSwitching) return
     setModeSwitching(true)
     setActionError(null)
     try {
+      let snapshot: BrowserSessionSnapshot | undefined
       if (browserBridge?.readSessionSnapshot) {
         const lease = leasesRef.current[activePlatform] || activeDescriptor.partition
-        const snapshot = await browserBridge.readSessionSnapshot(
+        snapshot = await browserBridge.readSessionSnapshot(
           lease,
           activeDescriptor.allowedDomains
         )
+      }
+      const isStopPause =
+        Boolean(activeStatus?.workspaceWarning?.canClearStop) ||
+        /PLATFORM_(?:PAUSED|STOPPED)/i.test(activeStatus?.interventionCode || '')
+      if (isStopPause && apiClient.clearChannelStop) {
+        await apiClient.clearChannelStop(activePlatform, {
+          confirmVerified: true,
+          snapshot
+        })
+      } else if (snapshot) {
         await apiClient.syncChannelSnapshot(activePlatform, snapshot)
       }
       const nextStatus = await apiClient.switchChannelMode(
@@ -998,23 +1046,57 @@ export function ChannelBrowserTab({
         </div>
       )}
 
-      {/* Non-Risk Workspace / Config Notice Bar */}
-      {activeStatus?.state !== 'intervention_required' && activeStatus?.workspaceWarning && (
-        <div className="flex shrink-0 items-start gap-2 border-b border-border-default bg-bg-subtle px-3 py-2 text-[11.5px] text-text-secondary">
-          <Info className="mt-0.5 h-4 w-4 shrink-0 text-accent-ai" />
-          <div className="min-w-0 flex-1">
-            <div className="font-medium text-text-primary">
-              工作区配置提示（{activeStatus.workspaceWarning.code}）
-            </div>
-            <div>{activeStatus.workspaceWarning.message}</div>
-            {activeStatus.workspaceWarning.remediation && (
-              <div className="mt-0.5 text-[11px] text-text-muted">
-                建议：{activeStatus.workspaceWarning.remediation}
+      {/* Non-Risk Workspace / Config / Platform-Stop Notice Bar */}
+      {activeStatus?.state !== 'intervention_required' && activeStatus?.workspaceWarning && (() => {
+        const warn = activeStatus.workspaceWarning
+        const isStopPause =
+          Boolean(warn.canClearStop) || /PLATFORM_(?:PAUSED|STOPPED)/i.test(warn.code)
+        return (
+          <div
+            data-testid={isStopPause ? `${activePlatform}-stop-pause-banner` : undefined}
+            className={`flex shrink-0 items-center justify-between gap-3 border-b px-3 py-2 text-[11.5px] ${
+              isStopPause
+                ? 'border-status-warning-border bg-status-warning-bg/70 text-status-warning'
+                : 'border-border-default bg-bg-subtle text-text-secondary'
+            }`}
+          >
+            <div className="flex min-w-0 flex-1 items-start gap-2">
+              {isStopPause ? (
+                <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-status-warning" />
+              ) : (
+                <Info className="mt-0.5 h-4 w-4 shrink-0 text-accent-ai" />
+              )}
+              <div className="min-w-0 flex-1">
+                <div className="font-medium text-text-primary">
+                  {isStopPause
+                    ? `${activeDescriptor.label}安全暂停保护（已暂停自动访问）`
+                    : `工作区配置提示（${warn.code}）`}
+                </div>
+                <div>{warn.message}</div>
+                {warn.remediation && (
+                  <div className="mt-0.5 text-[11px] text-text-muted">
+                    {isStopPause ? warn.remediation : `建议：${warn.remediation}`}
+                  </div>
+                )}
               </div>
+            </div>
+            {isStopPause && (
+              <button
+                type="button"
+                data-testid={`${activePlatform}-clear-stop-btn`}
+                disabled={clearingStop || modeSwitching}
+                onClick={() => void handleClearPlatformStop()}
+                className="inline-flex h-[28px] shrink-0 items-center gap-1.5 rounded-md bg-action-primary-bg px-3 text-[11.5px] font-medium text-action-primary-text hover:bg-action-primary-hover disabled:opacity-50"
+              >
+                <RefreshCw className={`h-3 w-3 ${clearingStop ? 'animate-spin' : ''}`} />
+                <span>
+                  {clearingStop ? '正在恢复并核验…' : '已确认账号正常，解除暂停并重试'}
+                </span>
+              </button>
             )}
           </div>
-        </div>
-      )}
+        )
+      })()}
 
       {/* Non-Silent Auto-Sync Error Notice Bar */}
       {!actionError && activeAutoSyncHint && (

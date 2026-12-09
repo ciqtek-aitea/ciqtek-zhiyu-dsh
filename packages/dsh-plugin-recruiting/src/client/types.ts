@@ -158,6 +158,18 @@ export interface RecruitingApiClient {
       | 'release_human_takeover',
     reason?: string
   ) => Promise<ChannelSessionStatus>
+  clearChannelStop?: (
+    platform: PlatformId,
+    options?: {
+      confirmVerified?: boolean
+      note?: string
+      snapshot?: BrowserSessionSnapshot
+    }
+  ) => Promise<{
+    status: ChannelSessionStatus
+    archived: boolean
+    archivedPath: string | null
+  }>
   getChannelEventsUrl?: () => string
   getZhiyuAuth: (verifyRemote?: boolean) => Promise<ZhiyuAuthStatus>
   startZhiyuDeviceAuth: (deviceName?: string) => Promise<ZhiyuDeviceAuthStartResult>
@@ -263,6 +275,19 @@ export function createFetchRecruitingApiClient(
         {
           method: 'POST',
           body: JSON.stringify({ mode, ...(reason ? { reason } : {}) })
+        }
+      ),
+    clearChannelStop: (platform, options = {}) =>
+      fetchJsonEnvelope<{
+        status: ChannelSessionStatus
+        archived: boolean
+        archivedPath: string | null
+      }>(
+        fetchImpl,
+        `${prefix}/api/recruiting/channels/${encodeURIComponent(platform)}/clear-stop`,
+        {
+          method: 'POST',
+          body: JSON.stringify({ confirmVerified: true, ...options })
         }
       ),
     getChannelEventsUrl: () => `${prefix}/api/recruiting/channels/events`,

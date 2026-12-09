@@ -305,7 +305,12 @@ export function formatChannelSyncStatus(
     }
   }
   if (status?.workspaceWarning) {
-    const text = `配置待处理 · ${status.workspaceWarning.code}`
+    const isStopPause =
+      Boolean(status.workspaceWarning.canClearStop) ||
+      /PLATFORM_(?:PAUSED|STOPPED)/i.test(status.workspaceWarning.code)
+    const text = isStopPause
+      ? '安全暂停 · 待确认恢复'
+      : `配置待处理 · ${status.workspaceWarning.code}`
     return {
       synced: false,
       text,

@@ -48,6 +48,9 @@ export interface ChannelWorkspaceWarning {
   code: string
   message: string
   remediation?: string
+  canClearStop?: boolean
+  stopReasonSummary?: string
+  stopObservedAt?: string | null
 }
 
 export interface ChannelSessionStatus {
