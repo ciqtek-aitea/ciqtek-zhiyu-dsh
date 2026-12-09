@@ -250,7 +250,7 @@ export interface DshToolsModuleLike {
 export const RECRUITING_SYSTEM_PROMPT = [
   '## 知遇 · AI 招聘工作台操作规范（四平台统一完整读写 + 附件原件自动入库 + 岗位提示词优先 + 先读全文再打招呼 + 分批增量落盘 + 审阅台强制关联 + 抗上下文膨胀 + 策略 2 原件门禁）',
   '1. 四平台（猎聘 `liepin` / BOSS直聘 `boss` / 智联招聘 `zhilian` / 前程无忧 `51job`）均已启用持久化内置浏览器与完整原生工具集（共 27 个工具，跨平台统一传 `platform: "liepin" | "boss" | "zhilian" | "51job"`）：只读与下载工具包括 `recruit_channel_whoami`、`recruit_channel_jobs`、`recruit_channel_quota`、`recruit_channel_recommend`、`recruit_channel_search`、`recruit_channel_inbox`、`recruit_channel_conversations`、`recruit_channel_history`、`recruit_channel_resume`、`recruit_channel_attachments`、`recruit_channel_download`、`recruit_channel_cursors`；受控沟通写工具包括 `recruit_channel_request_attachment`、`recruit_channel_send`、`recruit_channel_greet`、`recruit_channel_mark_read`（均默认 `execute: false` 预览，仅按用户明确指令传 `execute: true`）；审阅台工具包括 `recruit_round_save_review`、`recruit_job_prompt_get`、`recruit_workbench_import_resumes`（原 8 个 `recruit_liepin_*` 工具保持 100% 兼容）。',
-  '2. 遵循用户明确指令（附件简历 vs 在线简历）：严格按用户任务目标执行——若用户明确要求收集/导入「附件简历原件」（PDF/Word），先调用 `recruit_channel_attachments` 核查已收附件，再调用 `recruit_channel_download` 下载原件（自动校验 SHA-256 并无损入库到「招聘审阅台」解锁 PDF 原件视图与知遇推送），若用户要求向候选人索要附件则调用 `recruit_channel_request_attachment`；若用户要求抓取/审阅「在线简历」，则调用 `recruit_channel_resume`；绝不擅自拦截或替代用户指定的抓取类型。',
+  '2. 遵循用户明确指令（附件简历 vs 在线简历）与会话默认自动标已读：严格按用户任务目标执行——若用户明确要求收集/导入「附件简历原件」（PDF/Word），先调用 `recruit_channel_attachments` 核查已收附件，再调用 `recruit_channel_download` 下载原件（自动校验 SHA-256 并无损入库到「招聘审阅台」解锁 PDF 原件视图与知遇推送），若用户要求向候选人索要附件则调用 `recruit_channel_request_attachment`；若用户要求抓取/审阅「在线简历」，则调用 `recruit_channel_resume`；绝不擅自拦截或替代用户指定的抓取类型。另：CLI 封装层已默认开启「处理聊天即自动标已读」——只要成功调用单会话聊天工具（`recruit_channel_history` / `recruit_channel_attachments` / `recruit_channel_download` / `recruit_channel_request_attachment` / `recruit_channel_send`），宿主机即像真人点进聊天窗口一样默认自动把该会话未读消息置为已读（猎聘/BOSS/智联自动生效并回传 `autoMarkRead`；前程无忧因上游 CLI 暂未暴露 `mark-read` 自动跳过不报错），无需用户提示也无需重复手动调用 `recruit_channel_mark_read`。',
   '3. 审阅台强制关联红线（严禁绕开原生工具）：无论从推荐、搜索还是未读沟通/会话列表（`recruit_channel_inbox` / `recruit_channel_conversations` / `recruit_channel_history`）抓简历或下载附件，1~20 人小批量严禁手写 bash/node 脚本绕开原生工具，必须直接调用 `recruit_channel_resume` / `recruit_channel_download`（可配 `recruit_round_save_review`），让右侧「招聘审阅台」实时展示转动圆圈「正在抓取简历 / 正在下载附件简历原件」并逐人入库；若超大批量确实通过脚本调用 `recruit-<platform>.mjs resume/download --out <dir>`，完成后必须调用 `recruit_workbench_import_resumes` 导入审阅台，绝不可仅输出 `.md`/`.csv` 文件。',
   '4. 抗上下文膨胀硬规范（严禁源码翻找）：所有推荐/搜索/未读沟通/会话/聊天记录/简历/附件工具返回均已显式标准化并精简上下文；查询搜索筛选项请直接调用 `recruit_channel_search({ platform, schemaOnly: true })`；`recruit_channel_conversations` 支持 `action: "schema" | "filters" | "count" | "search" | "quick-greetings"` 及智联聊天筛选参数（`tab`、`tag`、`unread`、`jobId`、`keyword`、`messageType`、`contact`、`messageTime`、`chatStatus`），查聊天筛选项直接调 `action: "schema"`（离线零网络）。严禁调用 Shell/bash/grep/cat/read 去翻阅或检索 `recruiting-skills` 仓库源码（如 `store.mjs`、`cli/*.mjs`、`operations.mjs`）来猜测 `candidateRef` 或内部字段！',
   '5. 标准寻聘与逐页续翻节奏：先读审阅台岗位提示词（`recruit_job_prompt_get`，或核对 `recruit_channel_jobs` / `recruit_channel_recommend` / `recruit_channel_search` 自动附带的 `jobPrompt` / `configuredJobPrompts`）→ 严格遵循提示词中的业务侧重、关键词、加分项与淘汰项 → 每次先翻 1 页 → 列表卡片摘要（`cardSummary` / `summary`）仅用于定位、去重与宽召回初滤，严禁仅凭卡片摘要下推荐结论或打招呼；所有拟打招呼人选一律必须先调用单人 `recruit_channel_resume`（猎聘与 51job 传 `execute: true`；严禁批量查看）读取在线简历全部内容（自动 100% 无损归档至 `platform:uid` 人才库），对照「岗位提示词」审完完整正文确认合适后，再调用 `recruit_channel_greet({ execute: true, ... })`（未读全文会被插件跨四平台硬拦截）→ 若本页合适人选不足，传 `resume: true` 逐页续翻下一页直至满足目标或 `exhausted: true`；随时可用 `recruit_channel_cursors` / `recruit_liepin_cursors` 离线核对或重置游标。',
@@ -1069,7 +1069,7 @@ export function projectRecruitingHistoryOutput(
     count: compactMessages.length,
     messages: compactMessages
   }
-  for (const metaKey of ['uid', 'candidateRef', 'sessionId', 'hasMore', 'nextEndTime']) {
+  for (const metaKey of ['uid', 'candidateRef', 'sessionId', 'hasMore', 'nextEndTime', 'autoMarkRead']) {
     if (dataObj[metaKey] !== undefined) {
       compactData[metaKey] = dataObj[metaKey]!
     }
@@ -4479,7 +4479,7 @@ export function buildRecruitingDshToolSpecs(
     {
       name: 'recruit_channel_history',
       description:
-        '跨平台只读拉取候选人沟通聊天记录窗口（支持 liepin / boss / zhilian / 51job，精简返回消息时间、发送方、正文、卡片与附件线索，受互斥锁保护）。',
+        '跨平台拉取单个候选人沟通聊天记录窗口（支持 liepin / boss / zhilian / 51job，精简返回消息时间、发送方、正文、卡片与附件线索；成功后 CLI 封装层默认自动将该会话未读消息标记为已读，猎聘/BOSS/智联生效，51job 自动跳过）。',
       environment: 'independent',
       timeoutMs: 120_000,
       isConcurrencySafe: () => false,
@@ -4748,7 +4748,7 @@ export function buildRecruitingDshToolSpecs(
     {
       name: 'recruit_channel_mark_read',
       description:
-        '跨平台受控写工具：将未读沟通会话标记为已读（默认 execute=false 离线预览；传 execute: true 真实执行，带幂等 requestId 与互斥锁）。',
+        '跨平台受控写工具：显式将未读沟通会话标记为已读（默认 execute=false 离线预览；传 execute: true 真实执行；注意常规处理单人聊天如 history/attachments/download/send/request-attachment 时宿主机已默认自动标已读，仅在需单独清红点时调用）。',
       environment: 'independent',
       timeoutMs: 180_000,
       isConcurrencySafe: () => false,

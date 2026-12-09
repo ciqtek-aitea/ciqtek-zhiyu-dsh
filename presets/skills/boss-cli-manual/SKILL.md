@@ -117,6 +117,7 @@ description: BOSS直聘（boss）27 原生工具与 recruit-boss CLI 精确参�
 - 查并下载附件原件：
   1. `recruit_channel_attachments({ platform: "boss", uid: "<纯数字 uid>" })`
   2. `recruit_channel_download({ platform: "boss", uid: "<纯数字 uid>" })` → 自动校验 SHA-256 与 MIME 并入库「校准台」解锁知遇推送。
+- **默认自动标已读**：只要对单人会话成功执行 `history` / `attachments` / `download` / `request_attachment` / `send`，CLI 封装层默认自动走官方 `handledEvidence` 路径将该会话最新来信置为已读（无需用户提醒，15 秒内自动去重）。
 
 ### 5. 沟通写入（直接带 `execute: true` 执行，宿主机自动装配参数）
 - **打招呼**（必须先读完完整在线简历全文，受 Guardrail C 硬门禁保护）：

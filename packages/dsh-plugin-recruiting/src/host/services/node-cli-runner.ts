@@ -60,6 +60,24 @@ export type CommandExecutor = (params: {
   signal?: AbortSignal
 }) => Promise<SpawnResult>
 
+export interface AutoMarkReadOutcome {
+  attempted: boolean
+  ok: boolean
+  platform: PlatformId
+  targetId?: string
+  alreadyConfirmedByCommand?: boolean
+  skippedReason?:
+    | 'disabled'
+    | 'reentrant'
+    | 'recently_marked_read'
+    | 'missing_target'
+    | '51job_cli_unsupported'
+    | 'no_messages_in_history'
+    | 'no_inbound_message_to_mark'
+  errorCode?: string | null
+  errorMessage?: string | null
+}
+
 export interface NodeCliRunnerOptions {
   nodeBinaryPath?: string
   recruitingSkillsPath: string
@@ -68,6 +86,14 @@ export interface NodeCliRunnerOptions {
   platformSessionPaths?: Partial<Record<PlatformId, string>>
   defaultTimeoutMs?: number
   minReadIntervalMs?: number
+  /**
+   * 只要处理过候选人单人会话（history / attachments / download / request-attachment / send），
+   * 默认像真人点进聊天窗口一样自动将该会话未读消息标记为已读（无需用户提示）。
+   * 生产环境（默认 executor）默认开启；使用自定义 mock executor 的单测默认关闭，除非显式传 `true`。
+   */
+  autoMarkRead?: boolean
+  /** 同一会话连续触发多个聊天工具时的自动标已读去重窗口（毫秒，默认 15000） */
+  autoMarkReadDedupMs?: number
   executor?: CommandExecutor
 }
 
@@ -1475,11 +1501,17 @@ export class NodeCliRunner {
   private readonly defaultTimeoutMs: number
   private readonly hasCustomDefaultTimeout: boolean
   private readonly minReadIntervalMs: number
+  private readonly autoMarkReadEnabled: boolean
+  private readonly autoMarkReadDedupMs: number
   private readonly executor: CommandExecutor
   private readonly platformQueues = new Map<PlatformId, Promise<void>>()
   private readonly activeAbortControllers = new Map<PlatformId, AbortController>()
   private readonly lastThrottledRunByPlatform = new Map<PlatformId, number>()
+  private readonly inAutoMarkReadKeys = new Set<string>()
+  private readonly lastAutoMarkReadAt = new Map<string, number>()
   private readonly zhilianAttachmentEvidenceMap = new Map<string, string>()
+  private readonly zhilianAttachmentUidMap = new Map<string, string>()
+  private readonly zhilianResumeToUidCache = new Map<string, string>()
   private readonly zhilianSourcingCache = new Map<
     string,
     { sourceFile: string; sourceIndex: number; jobNumber: string; api: 'recommend' | 'search' }
@@ -1491,7 +1523,7 @@ export class NodeCliRunner {
   private readonly zhilianResumeFileCache = new Map<string, string>()
   private readonly zhilianHistoryCache = new Map<
     string,
-    { historyFile: string; messages: Array<Record<string, unknown>> }
+    { historyFile: string; messages: Array<Record<string, unknown>>; cachedAt: number }
   >()
   private readonly bossCandidateCache = new Map<
     string,
@@ -1568,10 +1600,16 @@ export class NodeCliRunner {
           typeof sess.sessionId === 'string' ? sess.sessionId.trim() : ''
         const jobNumber =
           typeof sess.jobNumber === 'string' ? sess.jobNumber.trim() : ''
+        const resumeNumber =
+          typeof sess.resumeNumber === 'string' ? sess.resumeNumber.trim() : ''
         if (uid && sessionId) {
           const entry = { sourceFile: relFile, sourceIndex: i, jobNumber, sessionId }
           this.zhilianConversationCache.set(uid, entry)
           this.zhilianConversationCache.set(sessionId, entry)
+          this.zhilianResumeToUidCache.set(sessionId, uid)
+        }
+        if (uid && resumeNumber) {
+          this.zhilianResumeToUidCache.set(resumeNumber, uid)
         }
       }
     } else if (kind === 'resume') {
@@ -1579,9 +1617,17 @@ export class NodeCliRunner {
         respData && typeof respData === 'object' && !Array.isArray(respData)
           ? ((respData as Record<string, unknown>).user as Record<string, unknown> | undefined)
           : undefined
+      const resolvedUid = String(userObj?.id ?? userObj?.userId ?? meta?.uid ?? '').trim()
       for (const idVal of [userObj?.id, userObj?.userId, meta?.uid, meta?.candidateRef]) {
         if (idVal !== undefined && idVal !== null && String(idVal).trim()) {
           this.zhilianResumeFileCache.set(String(idVal).trim(), relFile)
+        }
+      }
+      if (resolvedUid) {
+        for (const alias of [meta?.candidateRef, userObj?.resumeNumber]) {
+          if (typeof alias === 'string' && alias.trim()) {
+            this.zhilianResumeToUidCache.set(alias.trim(), resolvedUid)
+          }
         }
       }
     } else if (kind === 'history' && respData && typeof respData === 'object') {
@@ -1589,10 +1635,43 @@ export class NodeCliRunner {
         ? ((respData as Record<string, unknown>).messages as Array<Record<string, unknown>>)
         : []
       if (meta?.uid) {
-        this.zhilianHistoryCache.set(String(meta.uid).trim(), {
+        const trimmedUid = String(meta.uid).trim()
+        this.zhilianHistoryCache.set(trimmedUid, {
           historyFile: relFile,
-          messages
+          messages,
+          cachedAt: Date.now()
         })
+        for (const msg of messages) {
+          if (!msg || typeof msg !== 'object') continue
+          const directAttId = msg.attachmentIdText ?? msg.attachmentId
+          if (directAttId !== undefined && directAttId !== null && String(directAttId).trim()) {
+            this.zhilianAttachmentUidMap.set(String(directAttId).trim(), trimmedUid)
+          }
+          if (typeof msg.content === 'string' && msg.content.trim().startsWith('{')) {
+            try {
+              const parsed = JSON.parse(msg.content) as Record<string, unknown>
+              const inner =
+                parsed.content && typeof parsed.content === 'object' && !Array.isArray(parsed.content)
+                  ? (parsed.content as Record<string, unknown>)
+                  : parsed
+              const attVal =
+                inner.attachmentIdText ??
+                inner.attachmentId ??
+                inner.resumeAttachmentId ??
+                parsed.attachmentIdText ??
+                parsed.attachmentId
+              if (attVal !== undefined && attVal !== null && String(attVal).trim()) {
+                this.zhilianAttachmentUidMap.set(String(attVal).trim(), trimmedUid)
+              }
+              const rnVal = inner.resumeNumber ?? parsed.resumeNumber
+              if (typeof rnVal === 'string' && rnVal.trim()) {
+                this.zhilianResumeToUidCache.set(rnVal.trim(), trimmedUid)
+              }
+            } catch {
+              // Ignore non-JSON message content
+            }
+          }
+        }
       }
     }
     return relFile
@@ -1813,7 +1892,11 @@ export class NodeCliRunner {
           } else if (expectedUserId) {
             let messages = this.bossHistoryCache.get(peerUid)
             if (!messages) {
-              const histRes = await this.channelHistory('boss', { uid: peerUid, workspaceDir })
+              const histRes = await this.channelHistory('boss', {
+                uid: peerUid,
+                workspaceDir,
+                skipAutoMarkRead: true
+              })
               if (histRes.ok && Array.isArray(histRes.data?.messages)) {
                 messages = histRes.data.messages as Array<Record<string, unknown>>
               }
@@ -1984,6 +2067,16 @@ export class NodeCliRunner {
           })
           hit = this.zhilianConversationCache.get(uid)
         }
+        if (!hit) {
+          await this.channelConversations('zhilian', {
+            action: 'list',
+            unread: true,
+            page: 1,
+            pageSize: 50,
+            workspaceDir
+          })
+          hit = this.zhilianConversationCache.get(uid)
+        }
         if (hit) {
           sourceFile = hit.sourceFile
           sourceIndex = hit.sourceIndex
@@ -2003,7 +2096,12 @@ export class NodeCliRunner {
     let reviewedCandidateReplyFingerprints: string[] = []
 
     if (subcommand !== 'greet') {
-      await this.channelHistory('zhilian', { uid, workspaceDir })
+      const cachedHist = this.zhilianHistoryCache.get(uid)
+      const isFreshHistory =
+        cachedHist !== undefined && Date.now() - cachedHist.cachedAt < 15_000
+      if (!isFreshHistory) {
+        await this.channelHistory('zhilian', { uid, workspaceDir, skipAutoMarkRead: true })
+      }
       const hist = this.zhilianHistoryCache.get(uid)
       if (hist) {
         evidenceFile = hist.historyFile
@@ -2205,6 +2303,342 @@ export class NodeCliRunner {
     this.defaultTimeoutMs = options.defaultTimeoutMs ?? 120_000
     this.minReadIntervalMs = options.minReadIntervalMs ?? 0
     this.executor = options.executor ?? defaultCommandExecutor
+    this.autoMarkReadEnabled = options.autoMarkRead ?? this.executor === defaultCommandExecutor
+    this.autoMarkReadDedupMs = options.autoMarkReadDedupMs ?? 15_000
+  }
+
+  isAutoMarkReadEnabled(): boolean {
+    return this.autoMarkReadEnabled
+  }
+
+  private resolveConversationMarkReadTarget(
+    platform: PlatformId,
+    hints: {
+      candidateRef?: string
+      uid?: string
+      sessionId?: string
+      jobId?: string
+      input?: Record<string, unknown>
+      data?: Record<string, unknown> | null
+    }
+  ): { targetId: string; markInput: Record<string, unknown> } | null {
+    const inp = hints.input ?? {}
+    const data = hints.data ?? null
+    const firstNonEmpty = (values: unknown[]): string => {
+      for (const v of values) {
+        if (typeof v === 'string' && v.trim()) return v.trim()
+        if (typeof v === 'number' && Number.isFinite(v)) return String(v)
+      }
+      return ''
+    }
+    const asRec = (v: unknown): Record<string, unknown> | null =>
+      v && typeof v === 'object' && !Array.isArray(v) ? (v as Record<string, unknown>) : null
+
+    const inpCand = asRec(inp.candidate)
+    const inpConv = asRec(inp.conversation)
+    const dataCand = asRec(data?.candidate)
+
+    if (platform === 'liepin') {
+      const targetRef = firstNonEmpty([
+        hints.candidateRef,
+        inp.candidateRef,
+        inpCand?.candidateRef,
+        data?.candidateRef,
+        dataCand?.candidateRef,
+        inp.uid,
+        hints.uid
+      ])
+      if (!targetRef) return null
+      return {
+        targetId: targetRef,
+        markInput: { candidateRef: targetRef }
+      }
+    }
+
+    if (platform === 'boss') {
+      const rawCandidates = [
+        hints.uid,
+        inp.uid,
+        inpConv?.uid,
+        inpCand?.uid,
+        inpCand?.friendId,
+        inpCand?.rawUid,
+        inpCand?.geekId,
+        data?.uid,
+        hints.candidateRef,
+        inp.candidateRef,
+        inp.securityId,
+        inpCand?.securityId
+      ]
+      let resolvedUid = ''
+      for (const val of rawCandidates) {
+        const s = firstNonEmpty([val])
+        if (!s) continue
+        if (/^\d+$/.test(s)) {
+          resolvedUid = s
+          break
+        }
+        const convHit = this.bossConversationCache.get(s)
+        const candHit = this.bossCandidateCache.get(s)?.candidate
+        const numericFromCache = firstNonEmpty([
+          convHit?.uid,
+          convHit?.friendId,
+          candHit?.uid,
+          candHit?.geekId,
+          candHit?.rawUid
+        ])
+        if (/^\d+$/.test(numericFromCache)) {
+          resolvedUid = numericFromCache
+          break
+        }
+      }
+      if (!resolvedUid) {
+        // Fallback for mock tests using non-numeric uid strings (e.g. "boss-u-1")
+        resolvedUid = firstNonEmpty([
+          hints.uid,
+          inp.uid,
+          inpConv?.uid,
+          inpCand?.uid,
+          hints.candidateRef,
+          inp.candidateRef
+        ])
+      }
+      if (!resolvedUid) return null
+      return {
+        targetId: resolvedUid,
+        markInput: { uid: resolvedUid }
+      }
+    }
+
+    if (platform === 'zhilian') {
+      const attachmentId = firstNonEmpty([
+        inp.attachmentIdText,
+        inp.attachmentId,
+        inp.attachmentMessageId,
+        data?.attachmentId
+      ])
+      const resumeRef = firstNonEmpty([
+        inp.resumeNumber,
+        inpCand?.resumeNumber,
+        hints.candidateRef,
+        inp.candidateRef
+      ])
+      const sessionId = firstNonEmpty([hints.sessionId, inp.sessionId, data?.sessionId])
+      const directUid = firstNonEmpty([
+        hints.uid,
+        inp.userId,
+        inp.uid,
+        inpCand?.userId,
+        inpCand?.userMasterId,
+        data?.uid,
+        data?.userId
+      ])
+      const resolvedUid =
+        directUid ||
+        (attachmentId ? this.zhilianAttachmentUidMap.get(attachmentId) ?? '' : '') ||
+        (resumeRef ? this.zhilianResumeToUidCache.get(resumeRef) ?? '' : '') ||
+        (sessionId ? this.zhilianResumeToUidCache.get(sessionId) ?? '' : '') ||
+        (/^\d+$/.test(resumeRef) ? resumeRef : '')
+      if (!resolvedUid) return null
+      const jobNumber = firstNonEmpty([
+        inp.jobNumber,
+        hints.jobId,
+        inp.jobId,
+        inpCand?.jobNumber,
+        this.zhilianConversationCache.get(resolvedUid)?.jobNumber
+      ])
+      return {
+        targetId: resolvedUid,
+        markInput: {
+          uid: resolvedUid,
+          ...(jobNumber ? { jobNumber } : {})
+        }
+      }
+    }
+
+    // 51job
+    const target51 = firstNonEmpty([
+      hints.candidateRef,
+      inp.candidateRef,
+      hints.uid,
+      inp.uid,
+      data?.candidateRef
+    ])
+    return target51 ? { targetId: target51, markInput: {} } : null
+  }
+
+  private attachAutoMarkReadOutcome(
+    primaryResult: CliExecutionResult<Record<string, unknown>>,
+    outcome: AutoMarkReadOutcome
+  ): CliExecutionResult<Record<string, unknown>> {
+    const baseData =
+      primaryResult.data &&
+      typeof primaryResult.data === 'object' &&
+      !Array.isArray(primaryResult.data)
+        ? (primaryResult.data as Record<string, unknown>)
+        : {}
+    return {
+      ...primaryResult,
+      data: {
+        ...baseData,
+        autoMarkRead: outcome
+      }
+    }
+  }
+
+  private async autoMarkConversationReadAfterChatAction(
+    platform: PlatformId,
+    primaryResult: CliExecutionResult<Record<string, unknown>>,
+    hints: {
+      action: 'history' | 'attachments' | 'download' | 'request-attachment' | 'send'
+      candidateRef?: string
+      uid?: string
+      sessionId?: string
+      jobId?: string
+      input?: Record<string, unknown>
+      workspaceDir?: string
+      skipAutoMarkRead?: boolean
+    }
+  ): Promise<CliExecutionResult<Record<string, unknown>>> {
+    if (!primaryResult.ok || hints.skipAutoMarkRead === true || !this.autoMarkReadEnabled) {
+      return primaryResult
+    }
+
+    const target = this.resolveConversationMarkReadTarget(platform, {
+      candidateRef: hints.candidateRef,
+      uid: hints.uid,
+      sessionId: hints.sessionId,
+      jobId: hints.jobId,
+      input: hints.input,
+      data: primaryResult.data
+    })
+
+    // Upstream command already confirmed mark-read in-band (e.g. Zhilian send/request-attachment, BOSS send-message)
+    if (
+      primaryResult.data?.markReadConfirmed === true ||
+      primaryResult.data?.readOk === true
+    ) {
+      if (target) {
+        this.lastAutoMarkReadAt.set(`${platform}:${target.targetId}`, Date.now())
+      }
+      return this.attachAutoMarkReadOutcome(primaryResult, {
+        attempted: false,
+        ok: true,
+        platform,
+        ...(target ? { targetId: target.targetId } : {}),
+        alreadyConfirmedByCommand: true
+      })
+    }
+
+    if (platform === '51job') {
+      return this.attachAutoMarkReadOutcome(primaryResult, {
+        attempted: false,
+        ok: false,
+        platform: '51job',
+        ...(target ? { targetId: target.targetId } : {}),
+        skippedReason: '51job_cli_unsupported'
+      })
+    }
+
+    if (!target) {
+      return this.attachAutoMarkReadOutcome(primaryResult, {
+        attempted: false,
+        ok: false,
+        platform,
+        skippedReason: 'missing_target'
+      })
+    }
+
+    const dedupKey = `${platform}:${target.targetId}`
+    if (this.inAutoMarkReadKeys.has(dedupKey)) {
+      return primaryResult
+    }
+
+    const lastMarkedAt = this.lastAutoMarkReadAt.get(dedupKey)
+    if (
+      lastMarkedAt !== undefined &&
+      this.autoMarkReadDedupMs > 0 &&
+      Date.now() - lastMarkedAt < this.autoMarkReadDedupMs
+    ) {
+      return this.attachAutoMarkReadOutcome(primaryResult, {
+        attempted: false,
+        ok: true,
+        platform,
+        targetId: target.targetId,
+        skippedReason: 'recently_marked_read'
+      })
+    }
+
+    // Avoid spawning doomed mark-read processes on real production CLI when history has 0 messages / 0 inbound messages
+    if (this.executor === defaultCommandExecutor) {
+      if (platform === 'zhilian' && hints.action === 'history') {
+        const cached = this.zhilianHistoryCache.get(target.targetId)
+        if (cached && cached.messages.length === 0) {
+          return this.attachAutoMarkReadOutcome(primaryResult, {
+            attempted: false,
+            ok: true,
+            platform,
+            targetId: target.targetId,
+            skippedReason: 'no_messages_in_history'
+          })
+        }
+      }
+      if (platform === 'boss' && this.bossHistoryCache.has(target.targetId)) {
+        const cachedMsgs = this.bossHistoryCache.get(target.targetId) ?? []
+        const hasInboundFromPeer = cachedMsgs.some(
+          (m) => String((m.from as Record<string, unknown> | undefined)?.uid ?? '') === target.targetId
+        )
+        if (!hasInboundFromPeer) {
+          return this.attachAutoMarkReadOutcome(primaryResult, {
+            attempted: false,
+            ok: true,
+            platform,
+            targetId: target.targetId,
+            skippedReason: 'no_inbound_message_to_mark'
+          })
+        }
+      }
+    }
+
+    this.inAutoMarkReadKeys.add(dedupKey)
+    try {
+      const mrRes = await this.channelMarkRead(platform, {
+        execute: true,
+        input: {
+          ...target.markInput,
+          reason: `处理会话自动标记已读（${hints.action}）`
+        },
+        workspaceDir: hints.workspaceDir
+      })
+      if (mrRes.ok) {
+        this.lastAutoMarkReadAt.set(dedupKey, Date.now())
+        return this.attachAutoMarkReadOutcome(primaryResult, {
+          attempted: true,
+          ok: true,
+          platform,
+          targetId: target.targetId
+        })
+      }
+      return this.attachAutoMarkReadOutcome(primaryResult, {
+        attempted: true,
+        ok: false,
+        platform,
+        targetId: target.targetId,
+        errorCode: mrRes.errorCode,
+        errorMessage: mrRes.errorMessage
+      })
+    } catch (err) {
+      return this.attachAutoMarkReadOutcome(primaryResult, {
+        attempted: true,
+        ok: false,
+        platform,
+        targetId: target.targetId,
+        errorCode: 'AUTO_MARK_READ_ERROR',
+        errorMessage: err instanceof Error ? err.message : String(err)
+      })
+    } finally {
+      this.inAutoMarkReadKeys.delete(dedupKey)
+    }
   }
 
   updateConfig(
@@ -2428,6 +2862,7 @@ export class NodeCliRunner {
       candidateRef?: string
       attachmentMessageId?: string
       workspaceDir?: string
+      skipAutoMarkRead?: boolean
     } = {}
   ): Promise<CliExecutionResult<Record<string, unknown>>> {
     const args = ['attachments']
@@ -2437,23 +2872,42 @@ export class NodeCliRunner {
     if (params.attachmentMessageId) {
       args.push('--attachment-message-id', params.attachmentMessageId)
     }
-    return this.runLiepinCommand<Record<string, unknown>>(args, {
+    const res = await this.runLiepinCommand<Record<string, unknown>>(args, {
       workspaceDir: params.workspaceDir
     })
+    if (params.candidateRef?.trim()) {
+      return this.autoMarkConversationReadAfterChatAction('liepin', res, {
+        action: 'attachments',
+        candidateRef: params.candidateRef,
+        workspaceDir: params.workspaceDir,
+        skipAutoMarkRead: params.skipAutoMarkRead
+      })
+    }
+    return res
   }
 
   async download(params: {
     input: Record<string, unknown>
     execute?: boolean
     workspaceDir?: string
+    skipAutoMarkRead?: boolean
   }): Promise<CliExecutionResult<Record<string, unknown>>> {
-    return withTempJsonInputFile('dsh-lp-download', params.input, (filePath) => {
+    const res = await withTempJsonInputFile('dsh-lp-download', params.input, (filePath) => {
       const args = ['download', '--input', filePath]
       if (params.execute) args.push('--execute')
       return this.runLiepinCommand<Record<string, unknown>>(args, {
         workspaceDir: params.workspaceDir
       })
     })
+    if (params.execute === true) {
+      return this.autoMarkConversationReadAfterChatAction('liepin', res, {
+        action: 'download',
+        input: params.input,
+        workspaceDir: params.workspaceDir,
+        skipAutoMarkRead: params.skipAutoMarkRead
+      })
+    }
+    return res
   }
 
   async channelWhoami(
@@ -2933,6 +3387,7 @@ export class NodeCliRunner {
       downloadInput?: Record<string, unknown>
       executeDownload?: boolean
       workspaceDir?: string
+      skipAutoMarkRead?: boolean
     } = {}
   ): Promise<CliExecutionResult<Record<string, unknown>>> {
     if (params.mode === 'conversations') {
@@ -2987,13 +3442,15 @@ export class NodeCliRunner {
       const infoRes = await this.attachments({
         candidateRef: params.candidateRef,
         attachmentMessageId: params.attachmentMessageId,
-        workspaceDir: params.workspaceDir
+        workspaceDir: params.workspaceDir,
+        skipAutoMarkRead: params.skipAutoMarkRead
       })
       if (!infoRes.ok || !params.downloadInput) return infoRes
       return this.download({
         input: params.downloadInput,
         execute: params.executeDownload,
-        workspaceDir: params.workspaceDir
+        workspaceDir: params.workspaceDir,
+        skipAutoMarkRead: params.skipAutoMarkRead
       })
     }
 
@@ -3003,9 +3460,20 @@ export class NodeCliRunner {
       if (targetUid) args.push('--uid', targetUid)
       if (params.src !== undefined) args.push('--src', String(params.src))
       if (params.maxPages !== undefined) args.push('--max-pages', String(params.maxPages))
-      return this.runChannelCommand<Record<string, unknown>>('boss', args, {
+      const res = await this.runChannelCommand<Record<string, unknown>>('boss', args, {
         workspaceDir: params.workspaceDir,
         timeoutMs: this.resolvePlatformTimeoutMs('boss', 180_000)
+      })
+      if (res.ok && targetUid && Array.isArray(res.data?.messages)) {
+        this.bossHistoryCache.set(targetUid, res.data.messages as Array<Record<string, unknown>>)
+      }
+      return this.autoMarkConversationReadAfterChatAction('boss', res, {
+        action: 'attachments',
+        uid: targetUid || undefined,
+        candidateRef: params.candidateRef,
+        input: params.input,
+        workspaceDir: params.workspaceDir,
+        skipAutoMarkRead: params.skipAutoMarkRead
       })
     }
 
@@ -3052,10 +3520,19 @@ export class NodeCliRunner {
         )
       )
       if (res.ok) {
+        const resolvedUid =
+          params.uid?.trim() ||
+          (typeof raw.uid === 'string' && raw.uid.trim()) ||
+          (typeof raw.userId === 'string' && raw.userId.trim()) ||
+          (resumeNumber ? this.zhilianResumeToUidCache.get(resumeNumber) : undefined) ||
+          ''
         if (payload.attachmentId) {
           this.zhilianAttachmentEvidenceMap.set(String(payload.attachmentId), evidenceFile)
+          if (resolvedUid) {
+            this.zhilianAttachmentUidMap.set(String(payload.attachmentId), resolvedUid)
+          }
         }
-        return {
+        const enriched: CliExecutionResult<Record<string, unknown>> = {
           ...res,
           data: {
             ...(res.data ?? {}),
@@ -3063,6 +3540,15 @@ export class NodeCliRunner {
             ...(payload.attachmentId ? { attachmentId: String(payload.attachmentId) } : {})
           }
         }
+        return this.autoMarkConversationReadAfterChatAction('zhilian', enriched, {
+          action: 'attachments',
+          uid: resolvedUid || undefined,
+          candidateRef: resumeNumber || params.candidateRef,
+          jobId: jobNumber || params.jobId,
+          input: raw,
+          workspaceDir: params.workspaceDir,
+          skipAutoMarkRead: params.skipAutoMarkRead
+        })
       }
       return res
     }
@@ -3070,8 +3556,16 @@ export class NodeCliRunner {
     // 51job
     const args = ['attachments']
     if (params.candidateRef) args.push('--candidate-ref', params.candidateRef)
-    return this.runChannelCommand<Record<string, unknown>>('51job', args, {
+    const res51 = await this.runChannelCommand<Record<string, unknown>>('51job', args, {
       workspaceDir: params.workspaceDir
+    })
+    return this.autoMarkConversationReadAfterChatAction('51job', res51, {
+      action: 'attachments',
+      candidateRef: params.candidateRef,
+      uid: params.uid,
+      input: params.input,
+      workspaceDir: params.workspaceDir,
+      skipAutoMarkRead: params.skipAutoMarkRead
     })
   }
 
@@ -3324,6 +3818,7 @@ export class NodeCliRunner {
       uid?: string
       sessionId?: string
       workspaceDir?: string
+      skipAutoMarkRead?: boolean
     } = {}
   ): Promise<CliExecutionResult<Record<string, unknown>>> {
     // BOSS `history` accepts ONLY `--uid`, `--src`, `--max-pages` (NO `--input`)
@@ -3346,7 +3841,14 @@ export class NodeCliRunner {
       if (res.ok && targetUid && Array.isArray(res.data?.messages)) {
         this.bossHistoryCache.set(targetUid, res.data.messages as Array<Record<string, unknown>>)
       }
-      return res
+      return this.autoMarkConversationReadAfterChatAction('boss', res, {
+        action: 'history',
+        uid: targetUid || undefined,
+        candidateRef: params.candidateRef,
+        input: params.input,
+        workspaceDir: params.workspaceDir,
+        skipAutoMarkRead: params.skipAutoMarkRead
+      })
     }
 
     // Zhilian `history` strictly accepts `['userId', 'sessionType', 'endTime']` (rejects `uid` as UNKNOWN_INPUT_FIELD)
@@ -3373,7 +3875,15 @@ export class NodeCliRunner {
       if (res.ok && userId) {
         await this.persistZhilianArtifact(params.workspaceDir, 'history', res.data, { uid: userId })
       }
-      return res
+      return this.autoMarkConversationReadAfterChatAction('zhilian', res, {
+        action: 'history',
+        uid: userId || undefined,
+        candidateRef: params.candidateRef,
+        sessionId: params.sessionId,
+        input: params.input,
+        workspaceDir: params.workspaceDir,
+        skipAutoMarkRead: params.skipAutoMarkRead
+      })
     }
 
     // liepin / 51job: support `--candidate-ref` + optional `--input`
@@ -3383,17 +3893,26 @@ export class NodeCliRunner {
     if (params.sessionId && !mergedInput.sessionId) {
       mergedInput.sessionId = params.sessionId
     }
-    if (Object.keys(mergedInput).length > 0) {
-      return withTempJsonInputFile(`dsh-${platform}-hist`, mergedInput, (filePath) =>
-        this.runChannelCommand<Record<string, unknown>>(
-          platform,
-          [...args, '--input', filePath],
-          { workspaceDir: params.workspaceDir }
-        )
-      )
-    }
-    return this.runChannelCommand<Record<string, unknown>>(platform, args, {
-      workspaceDir: params.workspaceDir
+    const res =
+      Object.keys(mergedInput).length > 0
+        ? await withTempJsonInputFile(`dsh-${platform}-hist`, mergedInput, (filePath) =>
+            this.runChannelCommand<Record<string, unknown>>(
+              platform,
+              [...args, '--input', filePath],
+              { workspaceDir: params.workspaceDir }
+            )
+          )
+        : await this.runChannelCommand<Record<string, unknown>>(platform, args, {
+            workspaceDir: params.workspaceDir
+          })
+    return this.autoMarkConversationReadAfterChatAction(platform, res, {
+      action: 'history',
+      candidateRef: params.candidateRef,
+      uid: params.uid,
+      sessionId: params.sessionId,
+      input: mergedInput,
+      workspaceDir: params.workspaceDir,
+      skipAutoMarkRead: params.skipAutoMarkRead
     })
   }
 
@@ -3406,6 +3925,7 @@ export class NodeCliRunner {
       out?: string
       execute?: boolean
       workspaceDir?: string
+      skipAutoMarkRead?: boolean
     } = {}
   ): Promise<CliExecutionResult<Record<string, unknown>>> {
     const raw = params.input ?? {}
@@ -3443,7 +3963,7 @@ export class NodeCliRunner {
         timeoutMs: this.resolvePlatformTimeoutMs('boss', 180_000)
       })
       if (res.ok) {
-        return {
+        const enriched: CliExecutionResult<Record<string, unknown>> = {
           ...res,
           data: {
             ...(res.data ?? {}),
@@ -3453,6 +3973,14 @@ export class NodeCliRunner {
               downloadOut
           }
         }
+        return this.autoMarkConversationReadAfterChatAction('boss', enriched, {
+          action: 'download',
+          uid: targetUid || undefined,
+          candidateRef: params.candidateRef,
+          input: raw,
+          workspaceDir: params.workspaceDir,
+          skipAutoMarkRead: params.skipAutoMarkRead
+        })
       }
       return res
     }
@@ -3491,7 +4019,7 @@ export class NodeCliRunner {
         )
       )
       if (res.ok) {
-        return {
+        const enriched: CliExecutionResult<Record<string, unknown>> = {
           ...res,
           data: {
             ...(res.data ?? {}),
@@ -3501,6 +4029,14 @@ export class NodeCliRunner {
               outFile
           }
         }
+        return this.autoMarkConversationReadAfterChatAction('zhilian', enriched, {
+          action: 'download',
+          uid: params.uid,
+          candidateRef: params.candidateRef,
+          input: raw,
+          workspaceDir: params.workspaceDir,
+          skipAutoMarkRead: params.skipAutoMarkRead
+        })
       }
       return res
     }
@@ -3522,16 +4058,27 @@ export class NodeCliRunner {
       if (shouldExecute) args.push('--execute')
       return args
     }
-    if (Object.keys(mergedInput).length > 0) {
-      return withTempJsonInputFile(`dsh-${platform}-dl`, mergedInput, (filePath) =>
-        this.runChannelCommand<Record<string, unknown>>(platform, buildArgs(filePath), {
-          workspaceDir: params.workspaceDir
-        })
-      )
+    const res =
+      Object.keys(mergedInput).length > 0
+        ? await withTempJsonInputFile(`dsh-${platform}-dl`, mergedInput, (filePath) =>
+            this.runChannelCommand<Record<string, unknown>>(platform, buildArgs(filePath), {
+              workspaceDir: params.workspaceDir
+            })
+          )
+        : await this.runChannelCommand<Record<string, unknown>>(platform, buildArgs(), {
+            workspaceDir: params.workspaceDir
+          })
+    if (shouldExecute) {
+      return this.autoMarkConversationReadAfterChatAction(platform, res, {
+        action: 'download',
+        candidateRef: params.candidateRef,
+        uid: params.uid,
+        input: mergedInput,
+        workspaceDir: params.workspaceDir,
+        skipAutoMarkRead: params.skipAutoMarkRead
+      })
     }
-    return this.runChannelCommand<Record<string, unknown>>(platform, buildArgs(), {
-      workspaceDir: params.workspaceDir
-    })
+    return res
   }
 
   private async runControlledChatWrite(
@@ -3771,9 +4318,19 @@ export class NodeCliRunner {
       execute?: boolean
       requestId?: string
       workspaceDir?: string
+      skipAutoMarkRead?: boolean
     } = {}
   ): Promise<CliExecutionResult<Record<string, unknown>>> {
-    return this.runControlledChatWrite(platform, 'request-attachment', params)
+    const res = await this.runControlledChatWrite(platform, 'request-attachment', params)
+    if (params.execute === true) {
+      return this.autoMarkConversationReadAfterChatAction(platform, res, {
+        action: 'request-attachment',
+        input: params.input,
+        workspaceDir: params.workspaceDir,
+        skipAutoMarkRead: params.skipAutoMarkRead
+      })
+    }
+    return res
   }
 
   async channelSend(
@@ -3783,9 +4340,19 @@ export class NodeCliRunner {
       execute?: boolean
       requestId?: string
       workspaceDir?: string
+      skipAutoMarkRead?: boolean
     } = {}
   ): Promise<CliExecutionResult<Record<string, unknown>>> {
-    return this.runControlledChatWrite(platform, 'send', params)
+    const res = await this.runControlledChatWrite(platform, 'send', params)
+    if (params.execute === true) {
+      return this.autoMarkConversationReadAfterChatAction(platform, res, {
+        action: 'send',
+        input: params.input,
+        workspaceDir: params.workspaceDir,
+        skipAutoMarkRead: params.skipAutoMarkRead
+      })
+    }
+    return res
   }
 
   async channelGreet(
@@ -3809,7 +4376,17 @@ export class NodeCliRunner {
       workspaceDir?: string
     } = {}
   ): Promise<CliExecutionResult<Record<string, unknown>>> {
-    return this.runControlledChatWrite(platform, 'mark-read', params)
+    const res = await this.runControlledChatWrite(platform, 'mark-read', params)
+    if (params.execute === true && res.ok) {
+      const target = this.resolveConversationMarkReadTarget(platform, {
+        input: params.input,
+        data: res.data
+      })
+      if (target) {
+        this.lastAutoMarkReadAt.set(`${platform}:${target.targetId}`, Date.now())
+      }
+    }
+    return res
   }
 
   async runLiepinCommand<T = Record<string, unknown>>(

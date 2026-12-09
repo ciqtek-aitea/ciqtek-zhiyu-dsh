@@ -96,6 +96,7 @@ description: 猎聘（liepin）27 原生工具与 recruit-liepin CLI 精确参�
 - **查消息记录**：`recruit_channel_history({ platform: "liepin", candidateRef: "<candidateRef>" })`
 - **查附件元数据**：`recruit_channel_attachments({ platform: "liepin", candidateRef: "<candidateRef>" })`
 - **下载本人原件**：`recruit_channel_download({ platform: "liepin", candidateRef: "<candidateRef>", execute: true })` → 自动归档至校准台。
+- **默认自动标已读**：只要对单人会话成功执行 `history` / `attachments` / `download` / `request_attachment` / `send`，CLI 封装层会自动调用猎聘 `mark-read --execute` 清掉官网未读红点（零扣点、无需用户提醒、15 秒内自动去重）。
 
 ### 5. 沟通写入（仅当明确授权触达时执行）
 - 必须先已读完并归档完整在线简历全文；

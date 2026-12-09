@@ -1648,7 +1648,7 @@ export function createRecruitingToolRegistry(
   const channelHistoryTool: RecruitingToolDefinition<z.infer<typeof channelHistoryInputSchema>> = {
     name: 'recruit_channel_history',
     description:
-      '跨平台只读拉取单个候选人的沟通聊天消息历史（支持 liepin / boss / zhilian / 51job，精简返回消息时间、发送方、正文、卡片与附件线索，受渠道互斥锁保护且不单独产生空批次）。',
+      '跨平台拉取单个候选人的沟通聊天消息历史（支持 liepin / boss / zhilian / 51job，精简返回消息时间、发送方、正文、卡片与附件线索；成功后默认自动将该会话未读消息置为已读，猎聘/BOSS/智联生效，51job 自动跳过）。',
     readOnly: true,
     inputSchema: channelHistoryInputSchema,
     execute: async (input) => {
@@ -1997,7 +1997,7 @@ export function createRecruitingToolRegistry(
   > = {
     name: 'recruit_channel_mark_read',
     description:
-      '跨平台受控写工具：将候选人未读沟通会话标记为已读（支持 liepin / boss / zhilian / 51job；默认 execute=false 离线预览，仅在明确传 execute: true 时真实执行，自动带幂等 requestId 与互斥锁）。',
+      '跨平台受控写工具：显式将候选人未读沟通会话标记为已读（支持 liepin / boss / zhilian / 51job；默认 execute=false 离线预览；常规单会话聊天工具已默认自动标已读，仅需单独清未读红点时显式调用）。',
     readOnly: false,
     inputSchema: channelControlledChatWriteInputSchema,
     execute: async (input) => {
