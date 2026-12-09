@@ -3,6 +3,7 @@ import fsSync from 'node:fs'
 import fs from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
+import { fileURLToPath } from 'node:url'
 import {
   pushTransactionSchema,
   recruitingPluginConfigSchema,
@@ -25,8 +26,27 @@ export interface ConfigStoreOptions {
 }
 
 const DEFAULT_ZHIYU_ORIGIN = process.env.ZHIYU_ORIGIN || 'https://zhiyu.ciqtek.com'
+
+export function resolveBundledRecruitingSkillsPath(): string | null {
+  try {
+    const here = path.dirname(fileURLToPath(import.meta.url))
+    // Works from both `src/host/services` and `dist/host/services` (3 levels up = package root)
+    const packageRoot = path.resolve(here, '..', '..', '..')
+    const bundled = path.join(packageRoot, 'vendor', 'recruiting-skills')
+    const liepinEntry = path.join(bundled, 'packages', 'liepin', 'bin', 'recruit-liepin.mjs')
+    if (fsSync.existsSync(liepinEntry)) {
+      return bundled
+    }
+  } catch {
+    // Fall back to default external path
+  }
+  return null
+}
+
 const DEFAULT_RECRUITING_SKILLS_PATH =
-  process.env.RECRUITING_SKILLS_DIR || path.join(os.homedir(), 'recruiting-skills')
+  process.env.RECRUITING_SKILLS_DIR ||
+  resolveBundledRecruitingSkillsPath() ||
+  path.join(os.homedir(), 'recruiting-skills')
 
 function sanitizeSegment(segment: string, label: string): string {
   if (!segment || !/^[A-Za-z0-9._-]+$/.test(segment) || segment.includes('..')) {

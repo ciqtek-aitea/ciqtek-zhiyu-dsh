@@ -1,3 +1,4 @@
+import fs from 'node:fs/promises'
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import { createRequire } from 'node:module'
 import path from 'node:path'
@@ -220,6 +221,12 @@ export interface DshCordisContext {
 export interface RecruitingDshPluginConfig extends CreateRecruitingHostPluginOptions {
   /** Skip startup disk hydration of existing Liepin 0600 session cache (default false). */
   skipStartupHydration?: boolean
+  /**
+   * Run non-blocking read-only `whoami` probe after startup disk hydration to demote expired
+   * sessions to `logged_out` and populate verified account identity (default true in production,
+   * false when a custom `cliExecutor` test double is injected unless explicitly enabled).
+   */
+  verifyStartupSessionsLive?: boolean
   /** Optional injected DSH `defineTool` + `ToolArgsError` module (useful in tests). */
   dshToolsModule?: DshToolsModuleLike
   /** Fallback timeout (ms) to release `auto_turn` browser lock if no `turn/end` arrives (default 60000ms). */
@@ -4881,7 +4888,49 @@ export async function apply(
   })
 
   if (!config.skipStartupHydration) {
+    // Apply persisted recruitingSkillsPath / nodeBinaryPath from saved config.json when valid on disk
+    try {
+      const savedRaw = await fs.readFile(host.configStore.getConfigPath(), 'utf8')
+      const savedParsed = JSON.parse(savedRaw) as Record<string, unknown>
+      if (!config.recruitingSkillsPath && !process.env.DSH_RECRUITING_SKILLS_PATH) {
+        const savedSkillsPath =
+          typeof savedParsed.recruitingSkillsPath === 'string'
+            ? savedParsed.recruitingSkillsPath.trim()
+            : ''
+        if (savedSkillsPath) {
+          const liepinEntry = path.join(
+            savedSkillsPath,
+            'packages',
+            'liepin',
+            'bin',
+            'recruit-liepin.mjs'
+          )
+          const exists = await fs
+            .access(liepinEntry)
+            .then(() => true)
+            .catch(() => false)
+          if (exists) {
+            host.cliRunner.updateConfig({ recruitingSkillsPath: savedSkillsPath })
+            host.coordinator.updateRecruitingSkillsPath(savedSkillsPath)
+          }
+        }
+      }
+      if (!config.nodeBinaryPath && !process.env.DSH_RECRUITING_NODE_BIN) {
+        const savedNodeBin =
+          typeof savedParsed.nodeBinaryPath === 'string' ? savedParsed.nodeBinaryPath.trim() : ''
+        if (savedNodeBin) {
+          host.cliRunner.updateConfig({ nodeBinaryPath: savedNodeBin })
+        }
+      }
+    } catch {
+      // No saved config.json yet or unreadable; stick with resolved defaults
+    }
+
     await host.coordinator.hydrateExistingSessionsFromDisk().catch(() => [])
+    const shouldVerifyLive = config.verifyStartupSessionsLive ?? !config.cliExecutor
+    if (shouldVerifyLive) {
+      void host.coordinator.verifyHydratedSessionsLive().catch(() => undefined)
+    }
     await host.talentPoolStore.hydrateFromLiepinLedgerAndRounds().catch(() => undefined)
   }
 

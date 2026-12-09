@@ -181,12 +181,32 @@ describe('BotsPanel non-invasive Calibration Studio bridge (Plan A)', () => {
     }
   })
 
-  it('maps channel statuses to compact platform dot tones accurately', () => {
-    expect(resolvePlatformDotTone(null)).toBe('idle')
+  it('maps channel statuses to strict green/red/blue platform dot tones without false greens for unverified disk hydration', () => {
+    expect(resolvePlatformDotTone(null)).toBe('offline')
     expect(resolvePlatformDotTone({ state: 'ai_running', lastSyncedAt: '2026-12-08T00:00:00Z', protocolAllowed: true })).toBe('running')
-    expect(resolvePlatformDotTone({ state: 'intervention_required', lastSyncedAt: null, protocolAllowed: false })).toBe('warn')
+    expect(resolvePlatformDotTone({ state: 'intervention_required', lastSyncedAt: null, protocolAllowed: false })).toBe('offline')
+    expect(resolvePlatformDotTone({ state: 'logged_out', lastSyncedAt: null, protocolAllowed: false })).toBe('offline')
+    // Disk-hydrated human_gui without verified accountId/accountName must NOT falsely light green
+    expect(
+      resolvePlatformDotTone({
+        state: 'human_gui',
+        lastSyncedAt: '2026-12-07T00:00:00Z',
+        protocolAllowed: false,
+        accountId: null,
+        accountName: null
+      })
+    ).toBe('offline')
+    // Live-verified human_gui with account identity lights green
+    expect(
+      resolvePlatformDotTone({
+        state: 'human_gui',
+        lastSyncedAt: '2026-12-09T00:00:00Z',
+        protocolAllowed: false,
+        accountId: 'acc-1',
+        accountName: '朱鹏'
+      })
+    ).toBe('online')
     expect(resolvePlatformDotTone({ state: 'human_gui', lastSyncedAt: '2026-12-08T00:00:00Z', protocolAllowed: true })).toBe('online')
-    expect(resolvePlatformDotTone({ state: 'logged_out', lastSyncedAt: null, protocolAllowed: false })).toBe('idle')
   })
 
   it('adds and cleanly restores data-window-drag on BotsPanel rail head without modifying upstream code', () => {

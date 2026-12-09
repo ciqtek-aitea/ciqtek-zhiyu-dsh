@@ -529,6 +529,11 @@ export class ChannelSessionCoordinator {
     this.hrWorkspace = path.resolve(expandHomeDir(workspaceDir))
   }
 
+  updateRecruitingSkillsPath(skillsPath: string): void {
+    const trimmed = skillsPath.trim()
+    this.recruitingSkillsPath = trimmed ? path.resolve(expandHomeDir(trimmed)) : null
+  }
+
   /**
    * Read-only startup hydration: checks whether a non-empty 0600 session cache already exists
    * for the specified platform in the configured HR workspace (or default session path).
@@ -630,6 +635,111 @@ export class ChannelSessionCoordinator {
       }))
     )
     return results.filter((r) => r.hydrated).map((r) => r.platform)
+  }
+
+  /**
+   * Read-only live verification for sessions hydrated from disk on startup.
+   * Ensures expired or invalidated on-disk sessions (such as an old BOSS session file)
+   * transition promptly to `logged_out` (with `interventionKind: 'auth'`) and emit
+   * `channel_status` SSE updates instead of falsely showing green online dots, while
+   * valid sessions populate verified `accountId`/`accountName`/`companyName`.
+   */
+  async verifyHydratedSessionsLive(): Promise<PlatformId[]> {
+    const candidates = [...this.hydratedDiskSessions]
+    if (candidates.length === 0) return []
+
+    const verified: PlatformId[] = []
+    await Promise.all(
+      candidates.map(async (platform) => {
+        const initial = this.getStatus(platform)
+        if (initial.state !== 'human_gui') return
+        if (initial.accountId?.trim() || initial.accountName?.trim()) {
+          this.hydratedDiskSessions.delete(platform)
+          verified.push(platform)
+          return
+        }
+
+        const client = this.protocolClients.get(platform)
+        if (!client?.whoami) return
+
+        let whoamiRes = await client.whoami().catch(() => null)
+        if (!whoamiRes) return
+        if (!whoamiRes.ok && isTransientWhoamiFailure(whoamiRes)) {
+          await sleep(this.whoamiRetryDelayMs)
+          whoamiRes = await client.whoami().catch(() => null)
+          if (!whoamiRes) return
+        }
+
+        // Re-check latest state so async probe NEVER overwrites an active AI lock or manual sync
+        const latest = this.getStatus(platform)
+        if (latest.state !== 'human_gui') return
+        if (latest.accountId?.trim() || latest.accountName?.trim()) {
+          this.hydratedDiskSessions.delete(platform)
+          verified.push(platform)
+          return
+        }
+
+        if (whoamiRes.ok) {
+          const identity = extractWhoamiIdentity(whoamiRes.data ?? {})
+          const defaultLabel = `${platformDisplayName(platform)}账号`
+          const resolvedAccountName =
+            identity.accountName ??
+            (identity.accountId ? `${defaultLabel} (${identity.accountId})` : defaultLabel)
+          // Keep `hydratedDiskSessions` intact until an explicit live browser sync occurs,
+          // so `enterAiMode` can reuse the verified on-disk session file before `<webview>` mounts.
+          this.transition(platform, {
+            state: 'human_gui',
+            accountName: resolvedAccountName,
+            accountId: identity.accountId,
+            companyName: identity.companyName,
+            interventionKind: null,
+            interventionReason: null,
+            interventionCode: null,
+            workspaceWarning: null,
+            officialViewLocked: false,
+            protocolAllowed: false
+          })
+          verified.push(platform)
+          return
+        }
+
+        if (whoamiRes.signal.isRiskBlocked) {
+          this.hydratedDiskSessions.delete(platform)
+          this.enterInterventionRequired(
+            platform,
+            whoamiRes.errorCode || whoamiRes.signal.code || 'RISK_BLOCKED',
+            whoamiRes.errorMessage ||
+              whoamiRes.signal.chineseReason ||
+              `${platformDisplayName(platform)}触发风控验证，请在平台页完成人工处理`,
+            'risk_or_auth'
+          )
+          return
+        }
+
+        if (isUnauthenticatedWhoamiFailure(whoamiRes) || whoamiRes.signal.isAuthLost) {
+          this.hydratedDiskSessions.delete(platform)
+          this.transition(platform, {
+            state: 'logged_out',
+            accountName: null,
+            accountId: null,
+            companyName: null,
+            quotaSummary: null,
+            lastSyncedAt: null,
+            interventionKind: 'risk_or_auth',
+            interventionCode: whoamiRes.errorCode || whoamiRes.signal.code || 'SESSION_EXPIRED',
+            interventionReason:
+              whoamiRes.errorMessage ||
+              whoamiRes.signal.chineseReason ||
+              `${platformDisplayName(platform)}登录态已失效，请重新扫码登录`,
+            workspaceWarning: null,
+            officialViewLocked: false,
+            protocolAllowed: false,
+            sessionTurnActive: false
+          })
+        }
+      })
+    )
+    return verified
   }
 
   /**
@@ -1689,6 +1799,7 @@ export class ChannelSessionCoordinator {
         ? null
         : prevStatus.quotaSummary
 
+    this.hydratedDiskSessions.delete(platform)
     const syncedStatus = this.transition(platform, {
       state: 'human_gui',
       accountName: resolvedAccountName,

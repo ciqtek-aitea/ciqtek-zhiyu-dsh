@@ -815,4 +815,85 @@ describe('ChannelSessionCoordinator (4 platforms + DSH partitions + auto init/bi
     expect(synced.state).toBe('human_gui')
     expect(ledgerMigrateSpy).toHaveBeenCalledTimes(1)
   })
+
+  it('verifies disk-hydrated sessions live: valid sessions populate identity (green) while expired sessions transition to logged_out (red)', async () => {
+    const dir = await makeTempDir()
+    const liepinSession = path.join(dir, 'liepin.json')
+    const bossSession = path.join(dir, 'boss.json')
+
+    await fs.writeFile(
+      liepinSession,
+      JSON.stringify({ cookieHeader: 'UniqueKey=abc; XSRF-TOKEN=xyz' }),
+      'utf8'
+    )
+    await fs.writeFile(
+      bossSession,
+      JSON.stringify({ cookie: 'wt2=expired-token; zp_stoken=old' }),
+      'utf8'
+    )
+
+    const emitted: Array<{ platform: string; state: string; accountName: string | null }> = []
+    const coord = new ChannelSessionCoordinator({
+      liepinSessionPath: liepinSession,
+      platformSessionPaths: {
+        boss: bossSession,
+        zhilian: path.join(dir, 'missing-zhilian.json'),
+        '51job': path.join(dir, 'missing-51job.json')
+      },
+      whoamiRetryDelayMs: 0,
+      protocolClients: {
+        liepin: {
+          whoami: async () =>
+            okResult({ accountName: '朱鹏', accountId: 'lp-100', companyName: '国仪量子' }),
+          quota: async () => okResult({}),
+          abortActive: vi.fn()
+        },
+        boss: {
+          whoami: async () => ({
+            ok: false,
+            exitCode: 2,
+            category: 'auth_required',
+            data: null,
+            errorCode: 'BOSS_SESSION_INVALID',
+            errorMessage: 'BOSS直聘登录态已失效，请重新扫码登录',
+            rawStdout: '',
+            rawStderr: 'BOSS_SESSION_INVALID',
+            signal: classifyLiepinSignal('BOSS_SESSION_INVALID', 2, null),
+            durationMs: 5
+          }),
+          quota: async () => okResult({}),
+          abortActive: vi.fn()
+        }
+      }
+    })
+    coord.subscribe((st) => {
+      emitted.push({ platform: st.platform, state: st.state, accountName: st.accountName })
+    })
+
+    expect(await coord.hydrateFromExistingSession('liepin')).toBe(true)
+    expect(await coord.hydrateFromExistingSession('boss')).toBe(true)
+    // Before live verification, disk-hydrated sessions have no verified account identity
+    expect(coord.getStatus('boss').state).toBe('human_gui')
+    expect(coord.getStatus('boss').accountName).toBeNull()
+    expect(coord.getStatus('liepin').accountName).toBeNull()
+
+    const verified = await coord.verifyHydratedSessionsLive()
+    expect(verified).toEqual(['liepin'])
+
+    // Liepin verified -> human_gui with populated identity
+    expect(coord.getStatus('liepin').state).toBe('human_gui')
+    expect(coord.getStatus('liepin').accountName).toBe('朱鹏')
+    expect(coord.getStatus('liepin').accountId).toBe('lp-100')
+
+    // Expired BOSS -> logged_out with auth intervention & cleared lastSyncedAt
+    expect(coord.getStatus('boss').state).toBe('logged_out')
+    expect(coord.getStatus('boss').lastSyncedAt).toBeNull()
+    expect(coord.getStatus('boss').accountName).toBeNull()
+    expect(coord.getStatus('boss').interventionKind).toBe('risk_or_auth')
+    expect(coord.getStatus('boss').interventionCode).toBe('BOSS_SESSION_INVALID')
+
+    // SSE status events were emitted for both transitions
+    expect(emitted.some((e) => e.platform === 'boss' && e.state === 'logged_out')).toBe(true)
+    expect(emitted.some((e) => e.platform === 'liepin' && e.accountName === '朱鹏')).toBe(true)
+  })
 })

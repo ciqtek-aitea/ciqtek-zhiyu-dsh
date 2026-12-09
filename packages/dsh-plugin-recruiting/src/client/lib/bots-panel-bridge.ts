@@ -46,7 +46,7 @@ export type EmbeddedRecruitingView =
   | 'zhilian'
   | '51job'
 
-export type PlatformDotTone = 'online' | 'running' | 'warn' | 'idle'
+export type PlatformDotTone = 'online' | 'running' | 'offline'
 
 interface SuiteTileSpec {
   readonly view: Exclude<EmbeddedRecruitingView, 'none'>
@@ -178,19 +178,36 @@ export function countUncalibratedCandidates(
 
 /**
  * Maps a recruiting channel session status to a compact status-dot tone on its Bots nav tile.
+ *
+ * Strict semantics requested by HR:
+ * - `running` (blue): AI is actively executing or transitioning lock state
+ * - `online` (green): live-verified logged-in session (`human_gui` with verified account identity
+ *   or active protocol allowance); unverified disk-only hydration does NOT falsely light green
+ * - `offline` (red): logged out, auth expired, risk/intervention required, or unverified
  */
 export function resolvePlatformDotTone(
-  status: Pick<ChannelSessionStatus, 'state' | 'lastSyncedAt' | 'protocolAllowed'> | null | undefined
+  status:
+    | (Pick<ChannelSessionStatus, 'state' | 'lastSyncedAt' | 'protocolAllowed'> & {
+        accountId?: string | null
+        accountName?: string | null
+      })
+    | null
+    | undefined
 ): PlatformDotTone {
-  if (!status) return 'idle'
+  if (!status) return 'offline'
   if (status.state === 'ai_running' || status.state === 'syncing_to_ai' || status.state === 'pausing_ai') {
     return 'running'
   }
-  if (status.state === 'intervention_required') return 'warn'
-  if (status.state === 'human_gui' || status.protocolAllowed || Boolean(status.lastSyncedAt)) {
-    return 'online'
+  if (status.state === 'human_gui') {
+    const hasVerifiedIdentity =
+      Boolean(status.accountId?.trim()) ||
+      Boolean(status.accountName?.trim()) ||
+      status.protocolAllowed === true
+    if (hasVerifiedIdentity) {
+      return 'online'
+    }
   }
-  return 'idle'
+  return 'offline'
 }
 
 /**
@@ -667,12 +684,9 @@ export function installBotsPanelCalibrationBridge(
       } else if (tone === 'running') {
         dot.style.background = '#3b82f6'
         dot.style.opacity = '1'
-      } else if (tone === 'warn') {
-        dot.style.background = '#e59500'
-        dot.style.opacity = '0.95'
       } else {
-        dot.style.background = 'var(--dshb-muted, #6f7682)'
-        dot.style.opacity = '0.4'
+        dot.style.background = '#e5484d'
+        dot.style.opacity = '0.95'
       }
       if (btn && titleSuffix) {
         const spec = SUITE_TILE_SPECS.find((s) => s.view === view)
@@ -681,18 +695,16 @@ export function installBotsPanelCalibrationBridge(
     }
 
     if (zhiyuAuthenticated !== null) {
-      setDot('zhiyu', zhiyuAuthenticated ? 'online' : 'idle', zhiyuAuthenticated ? '已授权' : '待授权')
+      setDot('zhiyu', zhiyuAuthenticated ? 'online' : 'offline', zhiyuAuthenticated ? '已授权' : '未授权')
     }
     for (const p of ['liepin', 'boss', 'zhilian', '51job'] as const) {
-      const tone = channelTones.get(p) ?? 'idle'
+      const tone = channelTones.get(p) ?? 'offline'
       const suffix =
         tone === 'running'
           ? 'AI 运行中'
           : tone === 'online'
-            ? '已登录同步'
-            : tone === 'warn'
-              ? '登录态需重登'
-              : '未同步登录态'
+            ? '登录态正常'
+            : '登录已掉线或未登录，点击扫码'
       setDot(p, tone, suffix)
     }
   }
@@ -879,11 +891,11 @@ export function installBotsPanelCalibrationBridge(
         dot.setAttribute('data-dsh-bots-platform-dot', spec.view)
         dot.style.display = 'inline-block'
         dot.style.flex = 'none'
-        dot.style.width = '6px'
-        dot.style.height = '6px'
+        dot.style.width = '7px'
+        dot.style.height = '7px'
         dot.style.borderRadius = '999px'
-        dot.style.background = 'var(--dshb-muted, #6f7682)'
-        dot.style.opacity = '0.4'
+        dot.style.background = '#e5484d'
+        dot.style.opacity = '0.85'
         btn.append(dot)
         dotSpans.set(spec.view, dot)
       }
