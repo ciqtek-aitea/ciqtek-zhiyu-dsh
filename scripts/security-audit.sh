@@ -22,6 +22,8 @@ check_pattern() {
     --exclude-dir=.gradle \
     --exclude-dir=.secrets \
     --exclude-dir=dist \
+    --exclude-dir=dist-release \
+    --exclude-dir=vendor \
     --exclude-dir=ephemeral \
     --exclude='Generated.xcconfig' \
     --exclude='flutter_export_environment.sh' \

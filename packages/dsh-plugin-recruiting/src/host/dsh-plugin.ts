@@ -23,6 +23,10 @@ import type {
   DshSettingsServiceLike
 } from './services/job-prompt-generator.js'
 import type { SourcingActivityHandle } from './services/capture-batch-store.js'
+import {
+  hasValidRecruitingCliDirSync,
+  resolveActiveRecruitingSkillsPathSync
+} from './services/cli-runtime-manager.js'
 import { classifyPlatformSignal, type CliExecutionResult } from './services/node-cli-runner.js'
 import {
   ingestResumeJsonFiles,
@@ -4787,6 +4791,83 @@ export function buildRecruitingDshToolSpecs(
         kind: 'other',
         rawInput: args
       })
+    },
+    {
+      name: 'recruit_cli_update',
+      description:
+        '检查或一键原子热更新内置四平台协议 CLI（liepin/boss/zhilian/51job）。默认 execute=false 仅查询当前 CLI 来源、版本、Commit 与终端更新命令（zhiyu-update-cli）；传 execute=true 自动拉取最新四平台 CLI、执行 4 平台 --help 冒烟校验并热切换生效（免重启客户端）。',
+      environment: 'independent',
+      timeoutMs: 240_000,
+      isConcurrencySafe: () => false,
+      parameters: {
+        execute: {
+          type: 'boolean',
+          description: '是否执行真实更新（默认 false 仅检查状态；传 true 执行原子更新与热重载）。'
+        },
+        branch: {
+          type: 'string',
+          description: '可选：更新分支名（默认 cli-dev）。'
+        },
+        repoUrl: {
+          type: 'string',
+          description: '可选：自定义 Git 仓库地址（默认 ciqtek-aitea/recruiting-skills）。'
+        },
+        sourceDir: {
+          type: 'string',
+          description: '可选：从本机目录离线更新四平台 CLI。'
+        },
+        resetToBundled: {
+          type: 'boolean',
+          description: '可选：true 时清除用户更新层，回退到安装包自带的内嵌四平台 CLI。'
+        }
+      },
+      output: {
+        schema: {
+          type: 'object',
+          additionalProperties: false,
+          properties: {
+            ok: { type: 'boolean', required: true },
+            mode: { type: 'string', required: true },
+            updateCommand: { type: 'string', required: true },
+            data: { type: 'json', required: true }
+          }
+        },
+        render: renderJsonText
+      },
+      execute: async (args) => {
+        const execute = args.execute === true
+        if (!execute) {
+          const status = await host.cliRuntimeManager.getStatus()
+          return {
+            ok: true,
+            mode: 'check',
+            updateCommand: status.updateCommand,
+            data: JSON.parse(JSON.stringify(status)) as DshJsonValue
+          }
+        }
+        const res = await host.cliRuntimeManager.updateCli({
+          branch: typeof args.branch === 'string' && args.branch.trim() ? args.branch.trim() : undefined,
+          repoUrl:
+            typeof args.repoUrl === 'string' && args.repoUrl.trim() ? args.repoUrl.trim() : undefined,
+          sourceDir:
+            typeof args.sourceDir === 'string' && args.sourceDir.trim()
+              ? args.sourceDir.trim()
+              : undefined,
+          resetToBundled: args.resetToBundled === true
+        })
+        return {
+          ok: res.ok,
+          mode: res.action,
+          updateCommand: 'zhiyu-update-cli',
+          data: JSON.parse(JSON.stringify(res)) as DshJsonValue
+        }
+      },
+      presentCall: (args) => ({
+        card: 'generic',
+        title: args.execute === true ? '更新四平台协议 CLI' : '检查四平台协议 CLI 版本',
+        kind: 'other',
+        rawInput: args
+      })
     }
   ]
 }
@@ -4888,42 +4969,48 @@ export async function apply(
   })
 
   if (!config.skipStartupHydration) {
-    // Apply persisted recruitingSkillsPath / nodeBinaryPath from saved config.json when valid on disk
+    // Resolve active 4-platform CLI cleanly (env -> user-updated -> valid saved config -> bundled vendor/recruiting-skills)
+    // and auto-heal stale saved paths on fresh/migrated HR machines so CLI_NOT_FOUND never appears out of the box.
     try {
-      const savedRaw = await fs.readFile(host.configStore.getConfigPath(), 'utf8')
-      const savedParsed = JSON.parse(savedRaw) as Record<string, unknown>
+      let savedParsed: Record<string, unknown> | null = null
+      try {
+        const savedRaw = await fs.readFile(host.configStore.getConfigPath(), 'utf8')
+        savedParsed = JSON.parse(savedRaw) as Record<string, unknown>
+      } catch {
+        savedParsed = null
+      }
+      const savedSkillsPath =
+        typeof savedParsed?.recruitingSkillsPath === 'string'
+          ? savedParsed.recruitingSkillsPath.trim()
+          : ''
       if (!config.recruitingSkillsPath && !process.env.DSH_RECRUITING_SKILLS_PATH) {
-        const savedSkillsPath =
-          typeof savedParsed.recruitingSkillsPath === 'string'
-            ? savedParsed.recruitingSkillsPath.trim()
-            : ''
-        if (savedSkillsPath) {
-          const liepinEntry = path.join(
-            savedSkillsPath,
-            'packages',
-            'liepin',
-            'bin',
-            'recruit-liepin.mjs'
-          )
-          const exists = await fs
-            .access(liepinEntry)
-            .then(() => true)
-            .catch(() => false)
-          if (exists) {
-            host.cliRunner.updateConfig({ recruitingSkillsPath: savedSkillsPath })
-            host.coordinator.updateRecruitingSkillsPath(savedSkillsPath)
+        const resolvedCli = resolveActiveRecruitingSkillsPathSync({
+          savedConfigPath: savedSkillsPath || null,
+          hrWorkspace: host.configStore.getHrWorkspace()
+        })
+        if (resolvedCli.exists) {
+          host.cliRunner.updateConfig({ recruitingSkillsPath: resolvedCli.path })
+          host.coordinator.updateRecruitingSkillsPath(resolvedCli.path)
+          // Auto-heal stale/non-existent saved recruitingSkillsPath back to working bundled/user runtime
+          if (savedParsed && savedSkillsPath && !hasValidRecruitingCliDirSync(savedSkillsPath)) {
+            const currentCfg = await host.configStore.getConfig().catch(() => null)
+            if (currentCfg) {
+              await host.configStore
+                .saveConfig({ ...currentCfg, recruitingSkillsPath: resolvedCli.path })
+                .catch(() => undefined)
+            }
           }
         }
       }
       if (!config.nodeBinaryPath && !process.env.DSH_RECRUITING_NODE_BIN) {
         const savedNodeBin =
-          typeof savedParsed.nodeBinaryPath === 'string' ? savedParsed.nodeBinaryPath.trim() : ''
+          typeof savedParsed?.nodeBinaryPath === 'string' ? savedParsed.nodeBinaryPath.trim() : ''
         if (savedNodeBin) {
           host.cliRunner.updateConfig({ nodeBinaryPath: savedNodeBin })
         }
       }
     } catch {
-      // No saved config.json yet or unreadable; stick with resolved defaults
+      // Non-fatal; retain resolved defaults
     }
 
     await host.coordinator.hydrateExistingSessionsFromDisk().catch(() => [])

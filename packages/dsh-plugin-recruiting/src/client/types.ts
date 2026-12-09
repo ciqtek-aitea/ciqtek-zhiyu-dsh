@@ -104,6 +104,43 @@ export interface SaveJobPromptPayload {
   feedbackCount?: number
 }
 
+export interface CliStatusView {
+  source: 'env' | 'user_updated' | 'custom' | 'bundled' | 'fallback'
+  activePath: string
+  exists: boolean
+  bundledPath: string | null
+  userRuntimePath: string
+  nodeBinaryPath: string
+  nodeVersion: string | null
+  nodeOk: boolean
+  manifest: {
+    sourceRepo: string | null
+    branch: string | null
+    commitSha: string | null
+    version: string | null
+    builtAt: string | null
+    updatedAt: string | null
+  } | null
+  allPlatformsReady: boolean
+  updateCommand: string
+  defaultRepoUrl: string
+  defaultBranch: string
+}
+
+export interface CliUpdateResultView {
+  ok: boolean
+  action: 'updated' | 'reset_to_bundled'
+  previousCommitSha: string | null
+  activePath: string
+  source: CliStatusView['source']
+  commitSha: string | null
+  branch: string | null
+  version: string | null
+  verifiedPlatforms: PlatformId[]
+  depsReinstalled: boolean
+  durationMs: number
+}
+
 export interface RecruitingApiClient {
   getHealth: () => Promise<DiagnosticReport>
   getChannels: () => Promise<RecruitingChannelsResponse>
@@ -159,6 +196,13 @@ export interface RecruitingApiClient {
   generateJobPrompt?: (payload: JobPromptGenerateRequest) => Promise<JobPromptGenerateResponse>
   calibrateJobPrompt?: (payload: JobPromptCalibrateRequest) => Promise<JobPromptCalibrateResponse>
   rollbackJobPrompt?: (jobKey: string, version: number) => Promise<{ item: JobPromptRecord }>
+  getCliStatus?: () => Promise<CliStatusView>
+  updateCli?: (payload?: {
+    repoUrl?: string
+    branch?: string
+    sourceDir?: string
+    resetToBundled?: boolean
+  }) => Promise<CliUpdateResultView>
 }
 
 async function fetchJsonEnvelope<T>(
@@ -382,6 +426,13 @@ export function createFetchRecruitingApiClient(
           method: 'POST',
           body: JSON.stringify({ version })
         }
-      )
+      ),
+    getCliStatus: () =>
+      fetchJsonEnvelope<CliStatusView>(fetchImpl, `${prefix}/api/recruiting/cli/status`),
+    updateCli: (payload = {}) =>
+      fetchJsonEnvelope<CliUpdateResultView>(fetchImpl, `${prefix}/api/recruiting/cli/update`, {
+        method: 'POST',
+        body: JSON.stringify(payload)
+      })
   }
 }

@@ -23,7 +23,7 @@ const NO_REVERSE_COOKIE_SET_RULES = [
 
 export default tseslint.config(
   {
-    ignores: ['dist/**', 'node_modules/**', 'coverage/**']
+    ignores: ['dist/**', 'vendor/**', 'node_modules/**', 'coverage/**']
   },
   js.configs.recommended,
   ...tseslint.configs.recommended,
@@ -36,6 +36,7 @@ export default tseslint.config(
       'eval/**/*.ts',
       'eval/**/*.mjs',
       'scripts/**/*.mjs',
+      'bin/**/*.mjs',
       '*.ts',
       '*.mjs'
     ],

@@ -13,6 +13,7 @@ export const BOTS_CALIBRATION_TILE_ATTR = 'data-dsh-bots-recruiting-calibration-
 export const BOTS_CALIBRATION_PANE_ATTR = 'data-dsh-bots-recruiting-calibration-pane'
 export const BOTS_SUITE_TILE_ATTR = 'data-dsh-bots-recruiting-entry'
 export const BOTS_MORE_TOGGLE_ATTR = 'data-dsh-bots-recruiting-more-toggle'
+export const BOTS_CLI_UPDATE_ATTR = 'data-dsh-bots-recruiting-cli-update'
 export const BOTS_RAIL_HEAD_SELECTOR = '[data-dsh-bots-rail-head]'
 export const BOTS_WINDOW_DRAG_STRIP_ATTR = 'data-dsh-bots-window-drag-strip'
 const BOTS_DRAG_OWNED_ATTR = 'data-dsh-recruiting-drag-owned'
@@ -602,6 +603,9 @@ export function installBotsPanelCalibrationBridge(
   const dotSpans = new Map<Exclude<EmbeddedRecruitingView, 'none' | 'calibration'>, HTMLSpanElement>()
   let calibrationBadgeSpan: HTMLSpanElement | null = null
   let moreToggleButton: HTMLButtonElement | null = null
+  let cliUpdateButton: HTMLButtonElement | null = null
+  let cliUpdating = false
+  let cliStatusHint = '更新四平台 CLI'
   let moreExpanded = readStoredMoreOpen()
   let overlayDiv: HTMLDivElement | null = null
   let reactRoot: Root | null = null
@@ -646,6 +650,9 @@ export function installBotsPanelCalibrationBridge(
     chev.append(buildChevronSvg(moreExpanded))
 
     moreToggleButton.append(label, chev)
+    if (cliUpdateButton) {
+      cliUpdateButton.style.display = moreExpanded ? 'flex' : 'none'
+    }
   }
 
   const renderBadgeAndDots = () => {
@@ -809,6 +816,8 @@ export function installBotsPanelCalibrationBridge(
     dotSpans.clear()
     moreToggleButton?.remove()
     moreToggleButton = null
+    cliUpdateButton?.remove()
+    cliUpdateButton = null
     calibrationBadgeSpan = null
     overlayDiv?.remove()
     overlayDiv = null
@@ -932,6 +941,70 @@ export function installBotsPanelCalibrationBridge(
     })
     nav.append(moreBtn)
     moreToggleButton = moreBtn
+
+    // 2b. Compact one-click「更新四平台 CLI」entry inside expanded「更多管理」(zero clutter when collapsed)
+    const cliBtn = document.createElement('button')
+    cliBtn.type = 'button'
+    cliBtn.className = 'dshb-row'
+    cliBtn.setAttribute(BOTS_CLI_UPDATE_ATTR, 'true')
+    cliBtn.style.gridColumn = '1 / -1'
+    cliBtn.style.order = '15'
+    cliBtn.style.padding = '5px 8px'
+    cliBtn.style.minHeight = '28px'
+    cliBtn.style.fontSize = '11.5px'
+    cliBtn.style.color = 'var(--dshb-muted, #8a909b)'
+    cliBtn.style.display = moreExpanded ? 'flex' : 'none'
+    cliBtn.style.alignItems = 'center'
+    cliBtn.style.justifyContent = 'space-between'
+    cliBtn.style.gap = '6px'
+    cliBtn.textContent = cliStatusHint
+    cliBtn.title = '一键热更新四平台协议 CLI（终端等价命令：zhiyu-update-cli）'
+    const refreshCliBtnMeta = () => {
+      if (!options.apiClient.getCliStatus || !cliUpdateButton || cliUpdating) return
+      void options.apiClient
+        .getCliStatus()
+        .then((st) => {
+          if (disposed || !cliUpdateButton || cliUpdating) return
+          const tag = st.manifest?.commitSha
+            ? st.manifest.commitSha.slice(0, 7)
+            : st.source === 'bundled'
+              ? '内置'
+              : st.source
+          cliStatusHint = `更新四平台 CLI (${tag})`
+          cliUpdateButton.textContent = cliStatusHint
+          cliUpdateButton.title = `当前来源: ${st.source} · ${st.activePath} · 终端更新命令: ${st.updateCommand}`
+        })
+        .catch(() => undefined)
+    }
+    cliBtn.addEventListener('click', (ev) => {
+      ev.stopPropagation()
+      if (cliUpdating || !options.apiClient.updateCli) return
+      cliUpdating = true
+      cliBtn.disabled = true
+      cliBtn.textContent = '正在更新四平台 CLI…'
+      void options.apiClient
+        .updateCli({})
+        .then((res) => {
+          if (disposed) return
+          const shortSha = res.commitSha ? res.commitSha.slice(0, 7) : '最新'
+          cliStatusHint = `CLI 已更新 (${shortSha})`
+          cliBtn.textContent = cliStatusHint
+          cliBtn.title = `四平台校验通过 (${res.verifiedPlatforms.join('/')}) · 路径: ${res.activePath}`
+        })
+        .catch((err) => {
+          if (disposed) return
+          const msg = err instanceof Error ? err.message : String(err)
+          cliBtn.textContent = 'CLI 更新失败（悬停查看）'
+          cliBtn.title = `更新失败: ${msg} · 可在终端运行 zhiyu-update-cli`
+        })
+        .finally(() => {
+          cliUpdating = false
+          cliBtn.disabled = false
+        })
+    })
+    nav.append(cliBtn)
+    cliUpdateButton = cliBtn
+    refreshCliBtnMeta()
     updateMoreToggleUi()
 
     // 3. Right-pane embedded Recruiting Suite overlay (zero React conflict with BotsPanel)
@@ -997,6 +1070,9 @@ export function installBotsPanelCalibrationBridge(
       const target = ev.target as Element | null
       if (!target) return
       if (moreToggleButton && (target === moreToggleButton || moreToggleButton.contains(target))) {
+        return
+      }
+      if (cliUpdateButton && (target === cliUpdateButton || cliUpdateButton.contains(target))) {
         return
       }
       for (const btn of tileButtons.values()) {

@@ -11,6 +11,7 @@ import {
   ChannelSessionCoordinator,
   createPlatformProtocolClient
 } from './services/channel-coordinator.js'
+import { CliRuntimeManager } from './services/cli-runtime-manager.js'
 import { ConfigStore } from './services/config-store.js'
 import { runRecruitingDiagnostics } from './services/diagnostics.js'
 import {
@@ -42,6 +43,7 @@ export * from './services/shell-resume-ingestor.js'
 export * from './services/zhilian-city-codes.js'
 export * from './services/liepin-cookie-bridge.js'
 export * from './services/node-cli-runner.js'
+export * from './services/cli-runtime-manager.js'
 export * from './services/channel-coordinator.js'
 export * from './services/zhiyu-client.js'
 export * from './services/diagnostics.js'
@@ -76,6 +78,7 @@ export interface RecruitingHostPlugin {
   readonly jobPromptGenerator: JobPromptGenerator
   readonly secretStore: SecretStore
   readonly cliRunner: NodeCliRunner
+  readonly cliRuntimeManager: CliRuntimeManager
   readonly coordinator: ChannelSessionCoordinator
   readonly zhiyuClient: ZhiyuClient
   readonly toolRegistry: RecruitingToolRegistry
@@ -140,6 +143,16 @@ export function createRecruitingHostPlugin(
     }
   })
 
+  const cliRuntimeManager = new CliRuntimeManager({
+    configStore,
+    getActivePath: () => cliRunner.getRecruitingSkillsPath(),
+    getNodeBinaryPath: () => options.nodeBinaryPath ?? (defaults.nodeBinaryPath || 'node'),
+    onCliPathUpdated: (nextPath) => {
+      cliRunner.updateConfig({ recruitingSkillsPath: nextPath })
+      coordinator.updateRecruitingSkillsPath(nextPath)
+    }
+  })
+
   const zhiyuClient = new ZhiyuClient({
     origin: options.zhiyuOrigin ?? defaults.zhiyuOrigin,
     secretStore,
@@ -177,6 +190,7 @@ export function createRecruitingHostPlugin(
     coordinator,
     zhiyuClient,
     cliRunner,
+    cliRuntimeManager,
     diagnosticsExecutor: options.cliExecutor
   })
 
@@ -191,6 +205,7 @@ export function createRecruitingHostPlugin(
     jobPromptGenerator,
     secretStore,
     cliRunner,
+    cliRuntimeManager,
     coordinator,
     zhiyuClient,
     toolRegistry,

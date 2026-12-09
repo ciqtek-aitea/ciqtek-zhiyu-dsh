@@ -7,6 +7,9 @@
   "author": "CIQTEK",
   "main": "dist/index.js",
   "types": "dist/index.d.ts",
+  "bin": {
+    "zhiyu-update-cli": "bin/zhiyu-update-cli.mjs"
+  },
   "exports": {
     ".": {
       "types": "./dist/index.d.ts",
@@ -41,6 +44,8 @@
   },
   "files": [
     "dist",
+    "bin",
+    "vendor",
     "cordis.patch.yml",
     "src/client/styles/tokens.css",
     "src/client/styles/recruiting.css"

@@ -1,0 +1,417 @@
+#!/usr/bin/env node
+/**
+ * Zero-config first-run bootstrap for 知遇 AI 招聘 Desktop（HR 安装即用）.
+ *
+ * Idempotently provisions a fresh or existing HR user's DSH desktop environment using ONLY
+ * assets bundled inside `DeepSeek Harness.app/Contents/Resources/bundled-recruiting-suite/`
+ * (zero network, zero git clone, zero Node.js install, zero manual path config):
+ *  1. Installs/refreshes `@ciqtek/dsh-plugin-recruiting` (with embedded 4-platform CLI + presets)
+ *     and `@kadaliao/dsh-bots` into `<dshHome>/profiles/desktop/node_modules/`.
+ *  2. Registers both plugins in `<dshHome>/profiles/desktop/package.json` (`dsh.profile.bundles`)
+ *     and configures `@kadaliao/dsh-bots` workdir in `cordis.patch.yml` (preserving all user config
+ *     and NEVER touching `.credentials.yaml`).
+ *  3. Seeds `~/Documents/deepseek-harness/zhiyu-recruiting/AGENTS.md` (if absent).
+ *  4. Seeds the 5 recruiting Bots (`@zp`, `@liepin`, `@boss`, `@zhilian`, `@job51`) + 5 CLI manuals
+ *     into `<dshHome>/cache/bots/bots.json` ONLY if not yet present (never overwrites user edits).
+ *  5. Initializes `~/.local/share/zhiyu-workbench/.workbench/config.json` (and auto-heals stale paths)
+ *     pointing to the bundled 4-platform CLI.
+ *  6. Installs `~/.local/bin/zhiyu-update-cli` wrapper command for one-line CLI updates anytime.
+ *
+ * Usage:
+ *   node bootstrap-hr-desktop.mjs --bundle-dir <dir> [--dsh-home ~/.dsh] [--profile desktop] [--home <dir>] [--node <node24>]
+ */
+import { randomUUID } from 'node:crypto'
+import fsSync from 'node:fs'
+import fs from 'node:fs/promises'
+import os from 'node:os'
+import path from 'node:path'
+
+function parseArgs(argv) {
+  const opts = {
+    bundleDir: null,
+    dshHome: null,
+    profile: 'desktop',
+    homeDir: os.homedir(),
+    nodeBin: process.execPath,
+    force: false
+  }
+  for (let i = 0; i < argv.length; i += 1) {
+    const a = argv[i]
+    if (a === '--bundle-dir' && argv[i + 1]) opts.bundleDir = argv[++i]
+    else if (a === '--dsh-home' && argv[i + 1]) opts.dshHome = argv[++i]
+    else if (a === '--profile' && argv[i + 1]) opts.profile = argv[++i]
+    else if (a === '--home' && argv[i + 1]) opts.homeDir = argv[++i]
+    else if (a === '--node' && argv[i + 1]) opts.nodeBin = argv[++i]
+    else if (a === '--force') opts.force = true
+  }
+  if (!opts.bundleDir) {
+    throw new Error('Missing required --bundle-dir')
+  }
+  opts.bundleDir = path.resolve(opts.bundleDir)
+  opts.homeDir = path.resolve(opts.homeDir)
+  opts.dshHome = path.resolve(opts.dshHome || path.join(opts.homeDir, '.dsh'))
+  return opts
+}
+
+function parseSkillMarkdown(rawText, fallbackName) {
+  const src = String(rawText ?? '').replace(/^\uFEFF/, '')
+  const match = /^---\r?\n([\s\S]*?)\r?\n---\r?\n?/.exec(src)
+  const meta = {}
+  if (match) {
+    for (const line of match[1].split(/\r?\n/)) {
+      const kv = /^([A-Za-z_-]+):\s*(.*)$/.exec(line)
+      if (!kv) continue
+      meta[kv[1].toLowerCase()] = kv[2].trim().replace(/^(['"])([\s\S]*)\1$/, '$2')
+    }
+  }
+  const body = (match ? src.slice(match[0].length) : src).trim()
+  return {
+    name: meta.name || fallbackName,
+    description: meta.description || '',
+    content: body
+  }
+}
+
+function loadPresetSkills(presetsDir, skillDirs = []) {
+  const loaded = []
+  for (const dirName of skillDirs) {
+    const filePath = path.join(presetsDir, 'skills', dirName, 'SKILL.md')
+    if (!fsSync.existsSync(filePath)) continue
+    const parsed = parseSkillMarkdown(fsSync.readFileSync(filePath, 'utf8'), dirName)
+    loaded.push({
+      id: `preset-${parsed.name}`,
+      name: parsed.name,
+      source: 'own',
+      description: parsed.description,
+      content: parsed.content,
+      enabled: true
+    })
+  }
+  return loaded
+}
+
+async function copyPackageClean(srcDir, dstDir) {
+  await fs.rm(dstDir, { recursive: true, force: true })
+  await fs.mkdir(path.dirname(dstDir), { recursive: true })
+  await fs.cp(srcDir, dstDir, { recursive: true, verbatimSymlinks: true, force: true })
+}
+
+async function seedProfileManifest(profileDir, recruitingWorkdir) {
+  await fs.mkdir(profileDir, { recursive: true })
+  const pkgPath = path.join(profileDir, 'package.json')
+  let pkg = {
+    name: 'dsh-profile-desktop',
+    private: true,
+    dependencies: {},
+    dsh: {
+      profile: {
+        bundles: [
+          '@deepseek-ai/dsh-base',
+          '@deepseek-ai/dsh-web-app',
+          '@deepseek-ai/dsh-desktop-host'
+        ]
+      }
+    }
+  }
+  if (fsSync.existsSync(pkgPath)) {
+    try {
+      pkg = JSON.parse(await fs.readFile(pkgPath, 'utf8'))
+    } catch {
+      // Keep default structure if corrupt
+    }
+  }
+  pkg.dependencies = pkg.dependencies && typeof pkg.dependencies === 'object' ? pkg.dependencies : {}
+  if (!pkg.dependencies['@ciqtek/dsh-plugin-recruiting']) {
+    pkg.dependencies['@ciqtek/dsh-plugin-recruiting'] = '0.1.0'
+  }
+  if (!pkg.dependencies['@kadaliao/dsh-bots']) {
+    pkg.dependencies['@kadaliao/dsh-bots'] = '^0.24.1'
+  }
+  pkg.dsh = pkg.dsh && typeof pkg.dsh === 'object' ? pkg.dsh : {}
+  pkg.dsh.profile = pkg.dsh.profile && typeof pkg.dsh.profile === 'object' ? pkg.dsh.profile : {}
+  const bundles = Array.isArray(pkg.dsh.profile.bundles) ? [...pkg.dsh.profile.bundles] : []
+  for (const required of ['@ciqtek/dsh-plugin-recruiting', '@kadaliao/dsh-bots']) {
+    if (!bundles.includes(required)) {
+      bundles.push(required)
+    }
+  }
+  pkg.dsh.profile.bundles = bundles
+  await fs.writeFile(pkgPath, `${JSON.stringify(pkg, null, 2)}\n`, 'utf8')
+
+  // Ensure cordis.patch.yml sets bots workdir if `@kadaliao/dsh-bots` entry is absent
+  const patchPath = path.join(profileDir, 'cordis.patch.yml')
+  let patchRaw = fsSync.existsSync(patchPath) ? await fs.readFile(patchPath, 'utf8') : ''
+  if (!patchRaw.includes('@kadaliao/dsh-bots')) {
+    const botsEntry = [
+      '- id: bots',
+      '  name: "@kadaliao/dsh-bots"',
+      '  config:',
+      '    enabled: true',
+      `    workdir: ${recruitingWorkdir}`,
+      '    workdirs: {}',
+      ''
+    ].join('\n')
+    const trimmed = patchRaw.trim()
+    const nextPatch =
+      !trimmed || trimmed === '[]' ? botsEntry : `${patchRaw.trimEnd()}\n${botsEntry}`
+    await fs.writeFile(patchPath, nextPatch, { encoding: 'utf8', mode: 0o600 })
+  }
+}
+
+async function seedBotsStoreIfAbsent(dshHome, presetsDir) {
+  const botsTeamPath = path.join(presetsDir, 'bots-team.json')
+  if (!fsSync.existsSync(botsTeamPath)) return false
+  const cacheDir = path.join(dshHome, 'cache', 'bots')
+  const botsJsonPath = path.join(cacheDir, 'bots.json')
+  await fs.mkdir(cacheDir, { recursive: true, mode: 0o700 })
+
+  let existingData = null
+  if (fsSync.existsSync(botsJsonPath)) {
+    try {
+      existingData = JSON.parse(await fs.readFile(botsJsonPath, 'utf8'))
+    } catch {
+      existingData = null
+    }
+  }
+
+  // If user already has @zp or recruiting bots configured, preserve their edits untouched
+  const existingBots = Array.isArray(existingData?.bots) ? existingData.bots : []
+  if (existingBots.some((b) => b?.handle === 'zp' || b?.handle === 'liepin')) {
+    return false
+  }
+
+  const preset = JSON.parse(await fs.readFile(botsTeamPath, 'utf8'))
+  const now = Date.now()
+  const seededBots = [
+    {
+      id: `bot-${randomUUID().replace(/-/g, '').slice(0, 12)}`,
+      name: preset.primary.name,
+      handle: preset.primary.handle,
+      role: 'primary',
+      avatar: { kind: 'initials', color: preset.primary.color },
+      bio: preset.primary.bio,
+      persona: preset.primary.persona,
+      skills: loadPresetSkills(presetsDir, preset.primary.skillDirs ?? []),
+      connections: [],
+      apps: [],
+      tools: [],
+      model: null,
+      sessionId: null,
+      createdAt: now,
+      updatedAt: now,
+      createdBy: 'system',
+      autoApprove: true
+    },
+    ...preset.specialists.map((sp) => ({
+      id: `bot-${randomUUID().replace(/-/g, '').slice(0, 12)}`,
+      name: sp.name,
+      handle: sp.handle,
+      role: 'bot',
+      avatar: { kind: 'initials', color: sp.color },
+      bio: sp.bio,
+      persona: `${sp.specificRules}\n\n${preset.commonRules}`,
+      skills: loadPresetSkills(presetsDir, sp.skillDirs ?? []),
+      connections: [],
+      apps: [],
+      tools: [],
+      model: null,
+      sessionId: null,
+      createdAt: now,
+      updatedAt: now,
+      createdBy: 'system',
+      autoApprove: true
+    }))
+  ]
+
+  const mergedBots = [...seededBots, ...existingBots.filter((b) => b?.role !== 'primary')]
+  const nextDoc = {
+    version: (Number(existingData?.version) || 0) + 1,
+    bots: mergedBots
+  }
+  await fs.writeFile(botsJsonPath, `${JSON.stringify(nextDoc, null, 2)}\n`, {
+    encoding: 'utf8',
+    mode: 0o600
+  })
+  const seededMarker = path.join(cacheDir, 'seeded')
+  if (!fsSync.existsSync(seededMarker)) {
+    await fs.writeFile(seededMarker, String(now), 'utf8')
+  }
+  return true
+}
+
+async function seedWorkbenchConfig(homeDir, bundledCliDir) {
+  const hrWorkspace = path.join(homeDir, '.local', 'share', 'zhiyu-workbench')
+  const workbenchDir = path.join(hrWorkspace, '.workbench')
+  const cfgPath = path.join(workbenchDir, 'config.json')
+  await fs.mkdir(workbenchDir, { recursive: true, mode: 0o700 })
+
+  const hasAll4 = (dir) =>
+    Boolean(dir) &&
+    ['liepin', 'boss', 'zhilian', '51job'].every((p) =>
+      fsSync.existsSync(path.join(dir, 'packages', p, 'bin', `recruit-${p}.mjs`))
+    )
+
+  if (fsSync.existsSync(cfgPath)) {
+    try {
+      const cfg = JSON.parse(await fs.readFile(cfgPath, 'utf8'))
+      if (hasAll4(cfg.recruitingSkillsPath)) {
+        return false
+      }
+      cfg.recruitingSkillsPath = bundledCliDir
+      await fs.writeFile(cfgPath, `${JSON.stringify(cfg, null, 2)}\n`, {
+        encoding: 'utf8',
+        mode: 0o600
+      })
+      return true
+    } catch {
+      // Rewrite corrupt config
+    }
+  }
+
+  const initialCfg = {
+    zhiyuOrigin: process.env.ZHIYU_ORIGIN || 'https://zhiyu.ciqtek.com',
+    hrWorkspace,
+    recruitingSkillsPath: bundledCliDir,
+    nodeBinaryPath: '',
+    attachmentPolicy: 'original-attachment-only',
+    theme: 'system',
+    defaultCandidateLimit: 10,
+    deviceId: `dsh-wb-${randomUUID()}`,
+    deviceName: os.hostname() || 'mac-dsh-workbench',
+    liepinSessionPath: path.join(
+      homeDir,
+      '.local',
+      'share',
+      'recruiting-skills',
+      'sessions',
+      'liepin.json'
+    )
+  }
+  await fs.writeFile(cfgPath, `${JSON.stringify(initialCfg, null, 2)}\n`, {
+    encoding: 'utf8',
+    mode: 0o600
+  })
+  return true
+}
+
+async function seedAgentsMd(recruitingWorkdir, presetsDir, bundledCliDir) {
+  const dstPath = path.join(recruitingWorkdir, 'AGENTS.md')
+  if (fsSync.existsSync(dstPath)) return false
+  const templatePath = path.join(presetsDir, 'zhiyu-recruiting', 'AGENTS.md')
+  if (!fsSync.existsSync(templatePath)) return false
+  await fs.mkdir(recruitingWorkdir, { recursive: true })
+  const raw = await fs.readFile(templatePath, 'utf8')
+  const rendered = raw.replace(/\$\{RECRUITING_SKILLS_DIR\}/g, bundledCliDir)
+  await fs.writeFile(dstPath, rendered, 'utf8')
+  return true
+}
+
+async function installUpdateCliWrapper(homeDir, nodeBin, updateCliEntry) {
+  const localBinDir = path.join(homeDir, '.local', 'bin')
+  await fs.mkdir(localBinDir, { recursive: true })
+  const wrapperPath = path.join(localBinDir, 'zhiyu-update-cli')
+  const script = `#!/usr/bin/env bash
+set -euo pipefail
+NODE_BIN="${nodeBin}"
+if [[ ! -x "$NODE_BIN" ]]; then
+  NODE_BIN="$(command -v node)"
+fi
+exec "$NODE_BIN" "${updateCliEntry}" "$@"
+`
+  await fs.writeFile(wrapperPath, script, { encoding: 'utf8', mode: 0o755 })
+  await fs.chmod(wrapperPath, 0o755).catch(() => undefined)
+  return wrapperPath
+}
+
+async function main() {
+  const opts = parseArgs(process.argv.slice(2))
+  const profileDir = path.join(opts.dshHome, 'profiles', opts.profile)
+  const nodeModulesDir = path.join(profileDir, 'node_modules')
+  const bundleManifestPath = path.join(opts.bundleDir, 'suite-manifest.json')
+  const stampPath = path.join(profileDir, '.zhiyu-suite-bootstrap.json')
+
+  let bundleStamp = 'dev'
+  if (fsSync.existsSync(bundleManifestPath)) {
+    try {
+      const m = JSON.parse(await fs.readFile(bundleManifestPath, 'utf8'))
+      bundleStamp = `${m.suiteVersion || '0.1.0'}:${m.buildId || m.builtAt || '1'}`
+    } catch {
+      bundleStamp = 'dev'
+    }
+  }
+
+  const installedPluginDir = path.join(nodeModulesDir, '@ciqtek', 'dsh-plugin-recruiting')
+  const installedBotsDir = path.join(nodeModulesDir, '@kadaliao', 'dsh-bots')
+  const installedCliDir = path.join(installedPluginDir, 'vendor', 'recruiting-skills')
+
+  // Fast path: if already bootstrapped for this exact bundle build AND files exist, skip heavy copy (< 5ms)
+  if (
+    !opts.force &&
+    fsSync.existsSync(stampPath) &&
+    fsSync.existsSync(path.join(installedPluginDir, 'dist', 'client.js')) &&
+    fsSync.existsSync(path.join(installedCliDir, 'packages', 'liepin', 'bin', 'recruit-liepin.mjs'))
+  ) {
+    try {
+      const prev = JSON.parse(await fs.readFile(stampPath, 'utf8'))
+      if (prev.bundleStamp === bundleStamp) {
+        return
+      }
+    } catch {
+      // Re-run bootstrap if stamp unreadable
+    }
+  }
+
+  const srcPluginDir = path.join(opts.bundleDir, 'plugins', '@ciqtek', 'dsh-plugin-recruiting')
+  const srcBotsDir = path.join(opts.bundleDir, 'plugins', '@kadaliao', 'dsh-bots')
+  const srcExtraDepsDir = path.join(opts.bundleDir, 'extra-node-modules')
+
+  if (!fsSync.existsSync(srcPluginDir)) {
+    throw new Error(`Bundled plugin missing: ${srcPluginDir}`)
+  }
+
+  await copyPackageClean(srcPluginDir, installedPluginDir)
+
+  // Install @kadaliao/dsh-bots if not already present (or if bundle provides it)
+  if (fsSync.existsSync(srcBotsDir) && !fsSync.existsSync(path.join(installedBotsDir, 'package.json'))) {
+    await copyPackageClean(srcBotsDir, installedBotsDir)
+  }
+
+  // Copy any missing top-level runtime deps (e.g. zod, lucide-react) required by the plugins
+  if (fsSync.existsSync(srcExtraDepsDir)) {
+    const depEntries = await fs.readdir(srcExtraDepsDir, { withFileTypes: true })
+    for (const entry of depEntries) {
+      const dst = path.join(nodeModulesDir, entry.name)
+      if (!fsSync.existsSync(dst)) {
+        await fs.cp(path.join(srcExtraDepsDir, entry.name), dst, {
+          recursive: true,
+          verbatimSymlinks: true,
+          force: true
+        })
+      }
+    }
+  }
+
+  const recruitingWorkdir = path.join(opts.homeDir, 'Documents', 'deepseek-harness', 'zhiyu-recruiting')
+  await seedProfileManifest(profileDir, recruitingWorkdir)
+
+  const presetsDir = path.join(installedPluginDir, 'vendor', 'presets')
+  await seedBotsStoreIfAbsent(opts.dshHome, presetsDir)
+  await seedAgentsMd(recruitingWorkdir, presetsDir, installedCliDir)
+  await seedWorkbenchConfig(opts.homeDir, installedCliDir)
+  await installUpdateCliWrapper(
+    opts.homeDir,
+    opts.nodeBin,
+    path.join(installedPluginDir, 'bin', 'zhiyu-update-cli.mjs')
+  )
+
+  await fs.writeFile(
+    stampPath,
+    `${JSON.stringify({ bundleStamp, bootstrappedAt: new Date().toISOString() }, null, 2)}\n`,
+    'utf8'
+  )
+}
+
+main().catch((err) => {
+  console.error(`[bootstrap-hr-desktop] ${err instanceof Error ? err.message : String(err)}`)
+  process.exitCode = 1
+})

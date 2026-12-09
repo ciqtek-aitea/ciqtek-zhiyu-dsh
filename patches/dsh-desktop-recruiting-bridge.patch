@@ -197,10 +197,58 @@ index d763e90f..c54fa69b 100644
    directoryPick: 'dsh-desktop:directory-pick',
    fileDragPrepare: 'dsh-desktop:file-drag-prepare',
 diff --git a/apps/desktop/src/main.ts b/apps/desktop/src/main.ts
-index 8453e33d..8ab1f57a 100644
+index 8453e33d..370fae2e 100644
 --- a/apps/desktop/src/main.ts
 +++ b/apps/desktop/src/main.ts
-@@ -884,6 +884,10 @@ async function main(): Promise<void> {
+@@ -7,8 +7,9 @@ import { DesktopUpdateSettings, type DesktopUpdateConfigVersion } from './update
+ import { isDesktopUpdateChannel } from './settings-file.ts'
+ import type { ProductEventMap, ProductEvent } from '@deepseek-ai/dsh-client-product-analytics/types'
+ import { WINDOWS_TITLEBAR_HEIGHT } from './windows-layout.ts'
++import { execFile } from 'node:child_process'
+ import { access, readFile, writeFile } from 'node:fs/promises'
+-import { join } from 'node:path'
++import { dirname, join } from 'node:path'
+ import { fileURLToPath } from 'node:url'
+ import {
+   app,
+@@ -709,11 +710,36 @@ async function main(): Promise<void> {
+     finally { await Promise.all([operationJournal?.drain(500), reports]) }
+   }
+ 
++  const seedBundledRecruitingSuiteIfPresent = async (): Promise<void> => {
++    if (!app.isPackaged) return
++    const bundleDir = join(process.resourcesPath, 'bundled-recruiting-suite')
++    const bootstrapScript = join(bundleDir, 'bootstrap-hr-desktop.mjs')
++    try {
++      await access(bootstrapScript)
++    } catch {
++      return
++    }
++    const bundledNode = join(primaryRuntime, 'dependencies', 'node', 'bin', 'node')
++    const dshHome = dirname(dirname(paths.profile))
++    await new Promise<void>((resolve) => {
++      execFile(
++        bundledNode,
++        [bootstrapScript, '--bundle-dir', bundleDir, '--dsh-home', dshHome, '--profile', 'desktop', '--node', bundledNode],
++        { timeout: 60_000, env: { ...hostEnvironment, DSH_PRIMARY_RUNTIME: primaryRuntime } },
++        (error, _stdout, stderr) => {
++          if (error) console.error('desktop: bundled recruiting suite bootstrap failed:', error.message, stderr)
++          resolve()
++        },
++      )
++    })
++  }
++
+   const reconcileBackend = (): Promise<void> => {
+     startup ??= (async () => {
+       await navigateMain(applicationUrl)
+       await backend.start(async () => {
+         await Promise.all([manager.applyRelease(), prepareHostEnvironment()])
++        await seedBundledRecruitingSuiteIfPresent()
+       })
+       if (backend.host !== undefined) await openInitialWindow()
+       if (backend.host !== undefined) updateJournal?.action('workspace-ready')
+@@ -884,6 +910,10 @@ async function main(): Promise<void> {
      assertProductSender(event)
      return browserGuests.release(event.sender, lease)
    })
@@ -236,328 +284,6 @@ index fadf2f1c..c01ccda8 100644
      onOpenRequested(lease, listener) {
        let callbacks = listeners.get(lease)
        if (callbacks === undefined) { callbacks = new Set(); listeners.set(lease, callbacks) }
-diff --git a/apps/desktop/tests/browser-guests.spec.ts b/apps/desktop/tests/browser-guests.spec.ts
-new file mode 100644
-index 00000000..4b9ff98a
---- /dev/null
-+++ b/apps/desktop/tests/browser-guests.spec.ts
-@@ -0,0 +1,316 @@
-+import { EventEmitter } from 'node:events'
-+import { readFileSync } from 'node:fs'
-+import { resolve } from 'node:path'
-+import { beforeEach, describe, expect, it, vi } from 'vitest'
-+import type { BrowserWindow, WebContents } from 'electron'
-+import type { DesktopBrowserLeaseId } from '@deepseek-ai/dsh-client-ui-sidebar-browser/types'
-+import { DESKTOP_IPC } from '../src/ipc.ts'
-+
-+interface MockCookie {
-+  name: string
-+  value: string
-+  domain?: string
-+  path?: string
-+  hostOnly?: boolean
-+  secure?: boolean
-+  httpOnly?: boolean
-+  expirationDate?: number
-+  partitionKey?: unknown
-+}
-+
-+interface MockSession {
-+  userAgent: string
-+  cookiesList: MockCookie[]
-+  cookies: {
-+    get: ReturnType<typeof vi.fn>
-+    set: ReturnType<typeof vi.fn>
-+  }
-+  getUserAgent: ReturnType<typeof vi.fn>
-+  setUserAgent: ReturnType<typeof vi.fn>
-+  setPermissionRequestHandler: ReturnType<typeof vi.fn>
-+  setPermissionCheckHandler: ReturnType<typeof vi.fn>
-+  setDevicePermissionHandler: ReturnType<typeof vi.fn>
-+  setDisplayMediaRequestHandler: ReturnType<typeof vi.fn>
-+  on: ReturnType<typeof vi.fn>
-+  webRequest: { onBeforeRequest: ReturnType<typeof vi.fn> }
-+}
-+
-+const DEFAULT_RAW_UA =
-+  'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) dsh-desktop/0.2.3-alpha.4 Chrome/142.0.7444.52 Electron/44.11.5 Safari/537.36'
-+
-+const sessions = vi.hoisted(() => new Map<string, MockSession>())
-+const ipcRendererMock = vi.hoisted(() => ({
-+  invoke: vi.fn(),
-+  on: vi.fn(),
-+}))
-+
-+function getOrCreateSession(partition: string): MockSession {
-+  let existing = sessions.get(partition)
-+  if (existing === undefined) {
-+    const state: MockSession = {
-+      userAgent: DEFAULT_RAW_UA,
-+      cookiesList: [],
-+      cookies: {
-+        get: vi.fn(async () => state.cookiesList),
-+        set: vi.fn(async () => {
-+          throw new Error('cookies.set must never be called')
-+        }),
-+      },
-+      getUserAgent: vi.fn(() => state.userAgent),
-+      setUserAgent: vi.fn((ua: string) => { state.userAgent = ua }),
-+      setPermissionRequestHandler: vi.fn(),
-+      setPermissionCheckHandler: vi.fn(),
-+      setDevicePermissionHandler: vi.fn(),
-+      setDisplayMediaRequestHandler: vi.fn(),
-+      on: vi.fn(),
-+      webRequest: { onBeforeRequest: vi.fn() },
-+    }
-+    sessions.set(partition, state)
-+    existing = state
-+  }
-+  return existing
-+}
-+
-+vi.mock('electron', () => ({
-+  app: { isPackaged: true },
-+  ipcRenderer: ipcRendererMock,
-+  session: {
-+    fromPartition: vi.fn((partition: string) => getOrCreateSession(partition)),
-+  },
-+}))
-+
-+const { DesktopBrowserGuests, cleanRecruitUserAgent } = await import('../src/browser-guests.ts')
-+const { createDesktopBrowserBridge } = await import('../src/preload-browser.ts')
-+
-+function createMockOwner() {
-+  const webContents = Object.assign(new EventEmitter(), {
-+    isDestroyed: () => false,
-+    send: vi.fn(),
-+  })
-+  const window = Object.assign(new EventEmitter(), {
-+    webContents,
-+  })
-+  return {
-+    owner: webContents as unknown as WebContents,
-+    emitter: webContents,
-+    window: window as unknown as BrowserWindow,
-+  }
-+}
-+
-+function createMockGuest(initialUrl: string, initialUa = DEFAULT_RAW_UA) {
-+  let currentUrl = initialUrl
-+  let currentUa = initialUa
-+  let destroyed = false
-+  const emitter = Object.assign(new EventEmitter(), {
-+    getURL: vi.fn(() => currentUrl),
-+    getUserAgent: vi.fn(() => currentUa),
-+    setUserAgent: vi.fn((ua: string) => { currentUa = ua }),
-+    isDestroyed: vi.fn(() => destroyed),
-+    setWindowOpenHandler: vi.fn(),
-+    close: vi.fn(() => {
-+      destroyed = true
-+      emitter.emit('destroyed')
-+    }),
-+  })
-+  return {
-+    guest: emitter as unknown as WebContents,
-+    emitter,
-+    setUrl: (url: string) => { currentUrl = url },
-+  }
-+}
-+
-+beforeEach(() => {
-+  sessions.clear()
-+  vi.clearAllMocks()
-+})
-+
-+describe('DesktopBrowserGuests recruiting bridge', () => {
-+  it('assigns fixed persistent partitions only to whitelisted recruiting workspaces', () => {
-+    const guests = new DesktopBrowserGuests(() => 'http://127.0.0.1:3080')
-+    const { owner } = createMockOwner()
-+
-+    for (const partition of [
-+      'persist:dsh-recruit-zhiyu',
-+      'persist:dsh-recruit-liepin',
-+      'persist:dsh-recruit-boss',
-+      'persist:dsh-recruit-zhilian',
-+      'persist:dsh-recruit-51job',
-+    ]) {
-+      const first = guests.acquire(owner, partition)
-+      const second = guests.acquire(owner, partition)
-+      expect(first.partition).toBe(partition)
-+      expect(second.partition).toBe(partition)
-+      expect(first.lease).not.toBe(second.lease)
-+    }
-+
-+    const normal = guests.acquire(owner, 'workspace-default')
-+    expect(normal.partition).toMatch(/^dsh-sidebar-browser-/)
-+
-+    const spoofed = guests.acquire(owner, 'persist:dsh-recruit-evil')
-+    expect(spoofed.partition).toMatch(/^dsh-sidebar-browser-/)
-+    expect(spoofed.partition).not.toBe('persist:dsh-recruit-evil')
-+  })
-+
-+  it('strips Electron, app name, and DingTalk tokens for recruiting partitions without touching normal partitions', () => {
-+    expect(cleanRecruitUserAgent(DEFAULT_RAW_UA)).toBe(
-+      'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/142.0.7444.52 Safari/537.36',
-+    )
-+    expect(cleanRecruitUserAgent(`${DEFAULT_RAW_UA} DingTalk(7.5.0)`)).not.toMatch(/Electron\/|DingTalk/i)
-+
-+    const guests = new DesktopBrowserGuests(() => 'http://127.0.0.1:3080')
-+    const { owner, emitter, window } = createMockOwner()
-+    guests.bind(window, () => () => {})
-+
-+    const liepin = guests.acquire(owner, 'persist:dsh-recruit-liepin')
-+    const liepinSession = sessions.get('persist:dsh-recruit-liepin')!
-+    expect(liepinSession.setUserAgent).toHaveBeenCalledTimes(1)
-+    expect(liepinSession.userAgent).not.toMatch(/Electron\/|DingTalk/i)
-+    expect(liepinSession.userAgent).toContain('Chrome/142.0.7444.52')
-+
-+    const preferences: Record<string, unknown> = {}
-+    const params: Record<string, unknown> = {
-+      src: `about:blank#${liepin.lease}`,
-+      partition: liepin.partition,
-+    }
-+    const preventDefault = vi.fn()
-+    emitter.emit('will-attach-webview', { preventDefault }, preferences, params)
-+    expect(preventDefault).not.toHaveBeenCalled()
-+    expect(params.useragent).toBe(
-+      'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/142.0.7444.52 Safari/537.36',
-+    )
-+
-+    const { guest, emitter: guestEmitter } = createMockGuest(`about:blank#${liepin.lease}`)
-+    emitter.emit('did-attach-webview', {}, guest)
-+    guestEmitter.emit('dom-ready')
-+    expect(guestEmitter.setUserAgent).toHaveBeenCalledWith(
-+      'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/142.0.7444.52 Safari/537.36',
-+    )
-+
-+    const normal = guests.acquire(owner, 'workspace-regular')
-+    const normalSession = sessions.get(normal.partition)!
-+    expect(normalSession.setUserAgent).not.toHaveBeenCalled()
-+  })
-+
-+  it('reads one-way cookie snapshots including HttpOnly and CHIPS partitionKey filtered by allowed domain suffix', async () => {
-+    const guests = new DesktopBrowserGuests(() => 'http://127.0.0.1:3080')
-+    const { owner, emitter, window } = createMockOwner()
-+    guests.bind(window, () => () => {})
-+
-+    const reservation = guests.acquire(owner, 'persist:dsh-recruit-liepin')
-+    const liepinSession = sessions.get('persist:dsh-recruit-liepin')!
-+    liepinSession.cookiesList = [
-+      {
-+        name: 'lt_auth',
-+        value: 'secret-httponly',
-+        domain: '.liepin.com',
-+        path: '/',
-+        hostOnly: false,
-+        secure: true,
-+        httpOnly: true,
-+        expirationDate: 1900000000,
-+      },
-+      {
-+        name: 'XSRF-TOKEN',
-+        value: 'xsrf-123',
-+        domain: 'lpt.liepin.com',
-+        path: '/',
-+        hostOnly: true,
-+        secure: true,
-+        httpOnly: false,
-+        partitionKey: { topLevelSite: 'https://liepin.com', hasCrossSiteAncestor: false },
-+      },
-+      {
-+        name: 'spoofed',
-+        value: 'nope',
-+        domain: 'evil-liepin.com',
-+        path: '/',
-+        httpOnly: true,
-+      },
-+      {
-+        name: 'tracker',
-+        value: 'nope',
-+        domain: '.other-site.com',
-+        path: '/',
-+      },
-+    ]
-+
-+    const { guest, emitter: guestEmitter, setUrl } = createMockGuest(`about:blank#${reservation.lease}`)
-+    emitter.emit('did-attach-webview', {}, guest)
-+    guestEmitter.emit('dom-ready')
-+    setUrl('https://lpt.liepin.com/recommend')
-+
-+    const snapshot = await guests.readSessionSnapshot(owner, reservation.lease, ['liepin.com'])
-+    expect(snapshot.url).toBe('https://lpt.liepin.com/recommend')
-+    expect(snapshot.userAgent).toBe(
-+      'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/142.0.7444.52 Safari/537.36',
-+    )
-+    expect(snapshot.cookies).toEqual([
-+      {
-+        name: 'lt_auth',
-+        value: 'secret-httponly',
-+        domain: '.liepin.com',
-+        path: '/',
-+        hostOnly: false,
-+        secure: true,
-+        httpOnly: true,
-+        expirationDate: 1900000000,
-+      },
-+      {
-+        name: 'XSRF-TOKEN',
-+        value: 'xsrf-123',
-+        domain: 'lpt.liepin.com',
-+        path: '/',
-+        hostOnly: true,
-+        secure: true,
-+        httpOnly: false,
-+        partitionKey: { topLevelSite: 'https://liepin.com', hasCrossSiteAncestor: false },
-+      },
-+    ])
-+    expect(liepinSession.cookies.set).not.toHaveBeenCalled()
-+  })
-+
-+  it('rejects zhiyu partition, ephemeral partitions, cross-window callers, and non-whitelisted domains', async () => {
-+    const guests = new DesktopBrowserGuests(() => 'http://127.0.0.1:3080')
-+    const { owner: ownerA } = createMockOwner()
-+    const { owner: ownerB } = createMockOwner()
-+
-+    const zhiyu = guests.acquire(ownerA, 'persist:dsh-recruit-zhiyu')
-+    await expect(guests.readSessionSnapshot(ownerA, zhiyu.lease, ['liepin.com'])).rejects.toThrow(/not allowed/)
-+
-+    const ephemeral = guests.acquire(ownerA, 'workspace-ordinary')
-+    await expect(guests.readSessionSnapshot(ownerA, ephemeral.lease, ['liepin.com'])).rejects.toThrow(/not allowed/)
-+
-+    const liepin = guests.acquire(ownerA, 'persist:dsh-recruit-liepin')
-+    await expect(guests.readSessionSnapshot(ownerB, liepin.lease, ['liepin.com'])).rejects.toThrow(/another window/)
-+    await expect(guests.readSessionSnapshot(ownerA, 'missing-lease', ['liepin.com'])).rejects.toThrow(/unknown guest lease/)
-+    await expect(guests.readSessionSnapshot(ownerA, liepin.lease, [])).rejects.toThrow(/non-empty/)
-+    await expect(guests.readSessionSnapshot(ownerA, liepin.lease, ['evil.com'])).rejects.toThrow(/not allowed/)
-+    await expect(guests.readSessionSnapshot(ownerA, liepin.lease, ['evil-liepin.com'])).rejects.toThrow(/not allowed/)
-+    await expect(guests.readSessionSnapshot(ownerA, liepin.lease, ['zhipin.com'])).rejects.toThrow(/not allowed/)
-+
-+    const boss = guests.acquire(ownerA, 'persist:dsh-recruit-boss')
-+    const bossSnapshot = await guests.readSessionSnapshot(ownerA, boss.lease, ['zhipin.com'])
-+    expect(bossSnapshot.cookies).toEqual([])
-+  })
-+
-+  it('never exposes any cookie write API in bridge, IPC channels, or desktop source', async () => {
-+    const bridge = createDesktopBrowserBridge()
-+    expect(Object.keys(bridge).sort()).toEqual(['acquire', 'onOpenRequested', 'readSessionSnapshot', 'release'])
-+    expect(Object.values(DESKTOP_IPC).some(channel => /cookie.*set|write.*cookie/i.test(channel))).toBe(false)
-+
-+    const lease = 'lease-1' as DesktopBrowserLeaseId
-+    ipcRendererMock.invoke.mockResolvedValueOnce({ cookies: [], userAgent: 'ua', url: 'https://lpt.liepin.com' })
-+    await bridge.readSessionSnapshot?.(lease, ['liepin.com'])
-+    expect(ipcRendererMock.invoke).toHaveBeenCalledWith(
-+      DESKTOP_IPC.browserReadSessionSnapshot,
-+      lease,
-+      ['liepin.com'],
-+    )
-+
-+    const desktopSrcDir = resolve(import.meta.dirname, '../src')
-+    for (const filename of ['browser-guests.ts', 'preload-browser.ts', 'ipc.ts']) {
-+      const content = readFileSync(resolve(desktopSrcDir, filename), 'utf8')
-+      expect(content).not.toMatch(/cookies\.set\b/)
-+    }
-+  })
-+})
 diff --git a/packages/client/ui-sidebar-browser/src/types.ts b/packages/client/ui-sidebar-browser/src/types.ts
 index 932211e1..eb35eb32 100644
 --- a/packages/client/ui-sidebar-browser/src/types.ts

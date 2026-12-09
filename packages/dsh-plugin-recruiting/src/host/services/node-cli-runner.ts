@@ -714,12 +714,43 @@ export async function resolveNodeBinaryPath(configuredPath?: string): Promise<st
     Boolean(process.versions.electron) || /Electron/i.test(path.basename(process.execPath))
 
   const candidates: string[] = []
-  if (trimmed && trimmed !== 'node') {
-    candidates.push(expandHomeDir(trimmed))
+  const pushCandidate = (candidate?: string | null) => {
+    if (!candidate) return
+    const cleaned = expandHomeDir(candidate.trim())
+    if (cleaned && !candidates.includes(cleaned)) {
+      candidates.push(cleaned)
+    }
   }
-  candidates.push('/opt/homebrew/bin/node', '/usr/local/bin/node')
+
+  if (trimmed && trimmed !== 'node') {
+    pushCandidate(trimmed)
+  }
+
+  // Prefer DSH Desktop's own bundled Node 24 runtime so HR computers require ZERO Node.js installation
+  if (process.env.DSH_PRIMARY_RUNTIME) {
+    pushCandidate(path.join(process.env.DSH_PRIMARY_RUNTIME, 'dependencies', 'node', 'bin', 'node'))
+  }
+  pushCandidate(
+    path.join(
+      os.homedir(),
+      '.dsh',
+      'dsh-runtimes',
+      'dsh-primary-runtime',
+      'dependencies',
+      'node',
+      'bin',
+      'node'
+    )
+  )
+  if (process.platform === 'darwin') {
+    pushCandidate(
+      '/Applications/DeepSeek Harness.app/Contents/Resources/runtime/primary-runtime/dependencies/node/bin/node'
+    )
+  }
+  pushCandidate('/opt/homebrew/bin/node')
+  pushCandidate('/usr/local/bin/node')
   if (!isElectronExec && process.execPath) {
-    candidates.push(process.execPath)
+    pushCandidate(process.execPath)
   }
 
   for (const candidate of candidates) {

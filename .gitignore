@@ -49,5 +49,8 @@ apps/mobile/android/.gradle/
 *.ipa
 *.app
 
-# Upstream local checkout
+# Upstream local checkout & generated release bundles
 upstream/
+packages/dsh-plugin-recruiting/vendor/
+dist-release/
+*.dmg

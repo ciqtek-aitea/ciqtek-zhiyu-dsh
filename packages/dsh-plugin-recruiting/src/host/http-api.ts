@@ -20,6 +20,7 @@ import type {
 import { executeWithPreExecuteGuard } from './guard-policy.js'
 import { CaptureBatchStore } from './services/capture-batch-store.js'
 import type { ChannelSessionCoordinator } from './services/channel-coordinator.js'
+import type { CliRuntimeManager } from './services/cli-runtime-manager.js'
 import type { ConfigStore } from './services/config-store.js'
 import { runRecruitingDiagnostics } from './services/diagnostics.js'
 import {
@@ -61,6 +62,7 @@ export interface RecruitingHttpRouterDependencies {
   coordinator: ChannelSessionCoordinator
   zhiyuClient: ZhiyuClient
   cliRunner?: NodeCliRunner
+  cliRuntimeManager?: CliRuntimeManager
   diagnosticsExecutor?: CommandExecutor
 }
 
@@ -113,6 +115,15 @@ const pushBatchBodySchema = z.object({
 const reconcileBodySchema = z.object({
   requestId: z.string().min(1)
 })
+
+const cliUpdateBodySchema = z
+  .object({
+    repoUrl: z.string().min(1).max(500).optional(),
+    branch: z.string().min(1).max(120).optional(),
+    sourceDir: z.string().min(1).max(500).optional(),
+    resetToBundled: z.boolean().optional()
+  })
+  .default({})
 
 function jsonOk(body: unknown, status = 200, extraHeaders: Record<string, string> = {}): HttpResponseLike {
   return {
@@ -722,6 +733,25 @@ export function createRecruitingHttpRouter(
           const jobKey = decodeURIComponent(jobPromptDelMatch[1])
           const result = await jobPromptStore.remove(jobKey)
           return jsonOk({ ok: true, data: result, ...result })
+        }
+
+        // 22. GET /api/recruiting/cli/status
+        if (method === 'GET' && cleanPath === '/api/recruiting/cli/status') {
+          if (!deps.cliRuntimeManager) {
+            return jsonError(503, 'CLI_MANAGER_UNAVAILABLE', '当前环境未启用四平台 CLI 运行时管理器')
+          }
+          const status = await deps.cliRuntimeManager.getStatus()
+          return jsonOk({ ok: true, data: status, ...status })
+        }
+
+        // 23. POST /api/recruiting/cli/update
+        if (method === 'POST' && cleanPath === '/api/recruiting/cli/update') {
+          if (!deps.cliRuntimeManager) {
+            return jsonError(503, 'CLI_MANAGER_UNAVAILABLE', '当前环境未启用四平台 CLI 运行时管理器')
+          }
+          const parsed = cliUpdateBodySchema.parse(req.body ?? {})
+          const result = await deps.cliRuntimeManager.updateCli(parsed)
+          return jsonOk({ ...result, data: result })
         }
 
         return jsonError(404, 'ROUTE_NOT_FOUND', `未匹配路由：${method} ${cleanPath}`)
