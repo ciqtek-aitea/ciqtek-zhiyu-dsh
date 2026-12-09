@@ -30,6 +30,7 @@ import type {
   TalentPoolSyncResult
 } from '../../shared/types.js'
 import {
+  extractSourcingChannelFromResumePayload,
   inferSourcingChannelFromIdentifier,
   normalizeSourcingChannel
 } from '../../shared/schemas.js'
@@ -2132,8 +2133,8 @@ export class TalentPoolStore {
     const eduSummary = summarizeEducationFromStructured(structured)
     const resolvedSourcingChannel =
       normalizeSourcingChannel(meta.sourcingChannel) ??
-      normalizeSourcingChannel(innerData.context) ??
-      normalizeSourcingChannel(innerData.source) ??
+      extractSourcingChannelFromResumePayload(innerData) ??
+      extractSourcingChannelFromResumePayload(rawPayload) ??
       existingProfile?.sourcingChannel ??
       null
     const profile: TalentPoolCandidateProfile = existingProfile
@@ -2565,12 +2566,26 @@ export class TalentPoolStore {
           const candidateIdToUid = new Map<string, string>()
           const resumeIdToUid = new Map<string, string>()
           const nameToUids = new Map<string, Set<string>>()
+          const liepinSourceById = new Map<string, SourcingChannel>()
+
+          const recordLiepinSource = (
+            id: string | null | undefined,
+            channel: SourcingChannel | null
+          ) => {
+            if (!id || !channel) return
+            const prev = liepinSourceById.get(id)
+            // Prefer discovery source (`recommend`/`search`) over follow-up `conversations` (`im`)
+            if (!prev || (prev === 'im' && channel !== 'im')) {
+              liepinSourceById.set(id, channel)
+            }
+          }
 
           const registerLookup = (
             uid: string,
             name?: string | null,
             recordJson?: string | null,
-            ref?: string | null
+            ref?: string | null,
+            explicitSource?: string | null
           ) => {
             if (!uid) return
             if (ref) refToUid.set(ref, uid)
@@ -2579,20 +2594,31 @@ export class TalentPoolStore {
               bucket.add(uid)
               nameToUids.set(name, bucket)
             }
+            let srcChannel = normalizeSourcingChannel(explicitSource)
             if (recordJson) {
               try {
                 const rec = JSON.parse(recordJson) as Record<string, unknown>
                 const cid = asNonEmptyString(rec.candidateId)
                 const rid = asNonEmptyString(rec.resumeId)
                 const enc = asNonEmptyString(rec.usercIdEncode)
+                srcChannel = srcChannel ?? normalizeSourcingChannel(rec.source)
                 if (cid) candidateIdToUid.set(cid, uid)
                 if (rid) resumeIdToUid.set(rid, uid)
                 if (enc && !uid.startsWith('user:')) {
                   candidateIdToUid.set(enc, uid)
                 }
+                if (srcChannel) {
+                  recordLiepinSource(cid, srcChannel)
+                  recordLiepinSource(rid, srcChannel)
+                  if (enc) recordLiepinSource(`user:${enc}`, srcChannel)
+                }
               } catch {
                 // Ignore malformed record JSON
               }
+            }
+            if (srcChannel) {
+              recordLiepinSource(uid, srcChannel)
+              recordLiepinSource(ref, srcChannel)
             }
           }
 
@@ -2606,11 +2632,19 @@ export class TalentPoolStore {
           }
 
           if (tableSet.has('candidate_sources')) {
+            const csCols = (
+              db.prepare("PRAGMA table_info('candidate_sources')").all() as Array<{ name: string }>
+            ).map((c) => c.name)
+            const hasSourceCol = csCols.includes('source')
             const srcRows = db
-              .prepare('SELECT ref, uid, record FROM candidate_sources')
-              .all() as Array<{ ref: string; uid: string; record: string }>
+              .prepare(
+                hasSourceCol
+                  ? 'SELECT ref, uid, source, record FROM candidate_sources'
+                  : 'SELECT ref, uid, record FROM candidate_sources'
+              )
+              .all() as Array<{ ref: string; uid: string; source?: string | null; record: string }>
             for (const s of srcRows) {
-              registerLookup(s.uid, null, s.record, s.ref)
+              registerLookup(s.uid, null, s.record, s.ref, s.source ?? null)
             }
           }
 
@@ -2680,18 +2714,47 @@ export class TalentPoolStore {
                 resumeId ??
                 candidateRef
 
+              const actionSourcingChannel =
+                (resolvedUid ? liepinSourceById.get(resolvedUid) : undefined) ??
+                (candidateRef ? liepinSourceById.get(candidateRef) : undefined) ??
+                (candidateId ? liepinSourceById.get(candidateId) : undefined) ??
+                (resumeId ? liepinSourceById.get(resumeId) : undefined) ??
+                null
+
               const archived = await this.archiveOriginalResumeUnlocked(index, resultObj, {
                 uid: resolvedUid,
                 platform: 'liepin',
                 candidateRef,
                 requestId: row.request_id,
                 jobId: asNonEmptyString(inputObj?.jobId) ?? asNonEmptyString(resultData.jobId),
+                sourcingChannel: actionSourcingChannel,
                 archivedAt: row.updated_at || row.created_at
               })
               if (archived) {
                 ledgerResumesArchived += 1
               }
             }
+          }
+
+          // Backfill Liepin sourcingChannel onto existing index entries from liepin-ledger.sqlite
+          for (const [entryKey, entry] of Object.entries(index.entries)) {
+            if (entry.platform !== 'liepin' || entry.sourcingChannel) continue
+            const matchedSource =
+              liepinSourceById.get(entry.uid) ??
+              (entry.candidateRef ? liepinSourceById.get(entry.candidateRef) : undefined) ??
+              (entry.candidateId ? liepinSourceById.get(entry.candidateId) : undefined) ??
+              (entry.resumeId ? liepinSourceById.get(entry.resumeId) : undefined) ??
+              null
+            if (!matchedSource) continue
+            const profile = await this.readProfileByDir(entry.dirName)
+            if (!profile) continue
+            const updatedProfile: TalentPoolCandidateProfile = {
+              ...profile,
+              sourcingChannel: matchedSource
+            }
+            const candidateDir = path.join(this.getRootDir(), 'candidates', entry.dirName)
+            await atomicWriteJson0600(path.join(candidateDir, 'profile.json'), updatedProfile)
+            index.entries[entryKey] = buildIndexEntryFromProfile(updatedProfile, entry.dirName)
           }
         } catch {
           // Graceful degradation if SQLite file is unreadable or locked
@@ -2708,6 +2771,37 @@ export class TalentPoolStore {
         roundsScanned += 1
         const recorded = await this.recordRoundEvaluationsUnlocked(index, round)
         candidatesUpdated += recorded.length
+      }
+
+      // 3. Zero-network backfill of sourcingChannel for ALL platforms (e.g. Zhilian enterScene,
+      //    roundId identifiers, and attachment-only IM downloads) so historical candidates immediately show source pills
+      for (const [entryKey, entry] of Object.entries(index.entries)) {
+        if (entry.sourcingChannel) continue
+        let inferredChannel: SourcingChannel | null = null
+        if (entry.hasOriginalResume) {
+          const orig = await this.readOriginalResumeByDir(entry.dirName)
+          if (orig) {
+            inferredChannel =
+              extractSourcingChannelFromResumePayload(orig.resumeDetailVo) ??
+              normalizeSourcingChannel(orig.source)
+          }
+        }
+        if (!inferredChannel) {
+          inferredChannel = inferSourcingChannelFromIdentifier(entry.latestRoundId)
+        }
+        if (!inferredChannel && entry.attachmentVerified && !entry.hasOriginalResume) {
+          inferredChannel = 'im'
+        }
+        if (!inferredChannel) continue
+        const profile = await this.readProfileByDir(entry.dirName)
+        if (!profile) continue
+        const updatedProfile: TalentPoolCandidateProfile = {
+          ...profile,
+          sourcingChannel: inferredChannel
+        }
+        const candidateDir = path.join(this.getRootDir(), 'candidates', entry.dirName)
+        await atomicWriteJson0600(path.join(candidateDir, 'profile.json'), updatedProfile)
+        index.entries[entryKey] = buildIndexEntryFromProfile(updatedProfile, entry.dirName)
       }
 
       index.syncedAt = syncedAt

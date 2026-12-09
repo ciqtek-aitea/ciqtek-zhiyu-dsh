@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto'
 import fs from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
+import { DatabaseSync } from 'node:sqlite'
 import { createElement } from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { afterEach, describe, expect, it } from 'vitest'
@@ -551,5 +552,86 @@ describe('Sourcing Channel Tagging, Unassigned Calibration & Task-Scoped Batch S
     expect(html).toContain('data-testid="candidate-calibration-bar"')
     expect(html).toContain('er-cal-footer')
     expect(createHash('sha256').update(html).digest('hex')).toHaveLength(64)
+  })
+
+  it('backfills historical sourcingChannel from Zhilian enterScene and liepin-ledger.sqlite candidate_sources', async () => {
+    const dir = await makeTempDir()
+    const configStore = new ConfigStore({ hrWorkspace: dir })
+    const talentPoolStore = new TalentPoolStore({ configStore })
+
+    // 1. Archive 3 Zhilian resumes carrying protocol enterScene without explicit sourcingChannel
+    const makeZhilianPayload = (resumeNo: string, name: string, enterScene: string) => ({
+      api: 'resume',
+      request: { body: { resumeNumber: resumeNo, enterScene } },
+      response: {
+        data: {
+          user: { id: `u_${resumeNo}`, name, livingCityName: '合肥' },
+          resume: { resumeNumber: resumeNo, workExperiences: [{ orgName: '测试科技', jobTitle: '结构工程师', description: '负责结构设计' }] }
+        }
+      },
+      completeness: { text: `${name} 结构工程师 负责结构设计` }
+    })
+
+    await talentPoolStore.archiveOriginalResumeFromPayload(
+      makeZhilianPayload('zl_rec', '智联推荐甲', 'RECOMMEND_TAB'),
+      { platform: 'zhilian', uid: 'zl_rec' }
+    )
+    await talentPoolStore.archiveOriginalResumeFromPayload(
+      makeZhilianPayload('zl_sea', '智联搜索乙', 'SEARCH'),
+      { platform: 'zhilian', uid: 'zl_sea' }
+    )
+    await talentPoolStore.archiveOriginalResumeFromPayload(
+      makeZhilianPayload('zl_im', '智联沟通丙', 'IM_SESSION_DETAIL'),
+      { platform: 'zhilian', uid: 'zl_im' }
+    )
+
+    // 2. Seed a liepin-ledger.sqlite with candidate_sources (search + follow-up conversations -> must stay search; pure conversations -> im)
+    const ledgerPath = talentPoolStore.getLedgerFilePath('liepin')
+    await fs.mkdir(path.dirname(ledgerPath), { recursive: true })
+    const db = new DatabaseSync(ledgerPath)
+    db.exec(`
+      CREATE TABLE people (uid TEXT, name TEXT, record TEXT);
+      CREATE TABLE candidate_sources (ref TEXT, uid TEXT, source TEXT, record TEXT);
+      CREATE TABLE actions (request_id TEXT, input TEXT, budget TEXT, status TEXT, result TEXT, created_at TEXT, updated_at TEXT);
+    `)
+    db.prepare('INSERT INTO candidate_sources VALUES (?, ?, ?, ?)').run(
+      'lp_search_then_im',
+      'user:lp1',
+      'search',
+      JSON.stringify({ candidateId: 'cid-lp1', source: 'search' })
+    )
+    db.prepare('INSERT INTO candidate_sources VALUES (?, ?, ?, ?)').run(
+      'lp_search_then_im_chat',
+      'user:lp1',
+      'conversations',
+      JSON.stringify({ candidateId: 'cid-lp1', source: 'conversations' })
+    )
+    db.prepare('INSERT INTO candidate_sources VALUES (?, ?, ?, ?)').run(
+      'lp_pure_im',
+      'user:lp2',
+      'conversations',
+      JSON.stringify({ candidateId: 'cid-lp2', source: 'conversations' })
+    )
+    db.close()
+
+    await talentPoolStore.archiveOriginalResumeFromPayload(
+      makeLiepinResumePayload('lp1', '猎聘搜索甲', '星河', '光学设计'),
+      { platform: 'liepin' }
+    )
+    await talentPoolStore.archiveOriginalResumeFromPayload(
+      makeLiepinResumePayload('lp2', '猎聘沟通乙', '量子', '硬件研发'),
+      { platform: 'liepin' }
+    )
+
+    // Simulate legacy index entries missing sourcingChannel, then run hydrateFromLiepinLedgerAndRounds
+    await talentPoolStore.hydrateFromLiepinLedgerAndRounds()
+    const pool = await talentPoolStore.listTalentPool({})
+    const byUid = new Map(pool.items.map((item) => [item.uid, item.sourcingChannel]))
+
+    expect(byUid.get('zl_rec')).toBe('recommend')
+    expect(byUid.get('zl_sea')).toBe('search')
+    expect(byUid.get('zl_im')).toBe('im')
+    expect(byUid.get('user:lp1')).toBe('search')
+    expect(byUid.get('user:lp2')).toBe('im')
   })
 })

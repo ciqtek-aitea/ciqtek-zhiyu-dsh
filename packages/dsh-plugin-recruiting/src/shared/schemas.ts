@@ -107,25 +107,34 @@ export function normalizeSourcingChannel(raw: unknown): 'recommend' | 'search' |
   if (!val) return null
   if (
     val === 'recommend' ||
+    val === 'recommend_tab' ||
+    val === 'recommend_list' ||
     val === 'recommend_pool' ||
     val === 'talent' ||
     val === 'recommendation' ||
     val === '推荐' ||
-    val === '推荐池'
+    val === '推荐池' ||
+    val.includes('recommend')
   ) {
     return 'recommend'
   }
   if (
     val === 'search' ||
+    val === 'search_tab' ||
+    val === 'search_list' ||
     val === 'search_chat' ||
     val === 'keyword_search' ||
     val === '搜索' ||
-    val === '条件搜索'
+    val === '条件搜索' ||
+    val.includes('search')
   ) {
     return 'search'
   }
   if (
     val === 'im' ||
+    val === 'im_session_detail' ||
+    val === 'im_chat' ||
+    val === 'im_inbox' ||
     val === 'chat' ||
     val === 'inbox' ||
     val === 'conversation' ||
@@ -135,9 +144,58 @@ export function normalizeSourcingChannel(raw: unknown): 'recommend' | 'search' |
     val === 'proactive' ||
     val === '沟通' ||
     val === '主动沟通' ||
-    val === '收件箱'
+    val === '收件箱' ||
+    val.startsWith('im_') ||
+    val.includes('session_detail') ||
+    val.includes('conversation') ||
+    val.includes('inbox')
   ) {
     return 'im'
+  }
+  return null
+}
+
+export function extractSourcingChannelFromResumePayload(
+  payload: unknown
+): 'recommend' | 'search' | 'im' | null {
+  if (!payload || typeof payload !== 'object' || Array.isArray(payload)) return null
+  const obj = payload as Record<string, unknown>
+  const asObj = (v: unknown): Record<string, unknown> | null =>
+    v && typeof v === 'object' && !Array.isArray(v) ? (v as Record<string, unknown>) : null
+
+  const reqObj = asObj(obj.request)
+  const reqBody = asObj(reqObj?.body)
+  const dataObj = asObj(obj.data)
+  const dataReqBody = asObj(asObj(dataObj?.request)?.body)
+  const rdvObj = asObj(obj.resumeDetailVo)
+  const rdvReqBody = asObj(asObj(rdvObj?.request)?.body)
+
+  const candidates: unknown[] = [
+    obj.sourcingChannel,
+    obj.enterScene,
+    obj.context,
+    obj.channel,
+    obj.origin,
+    reqBody?.enterScene,
+    reqBody?.scene,
+    reqBody?.source,
+    reqObj?.context,
+    reqObj?.channel,
+    reqObj?.source,
+    dataReqBody?.enterScene,
+    dataReqBody?.scene,
+    dataObj?.enterScene,
+    dataObj?.context,
+    dataObj?.channel,
+    rdvReqBody?.enterScene,
+    rdvReqBody?.scene,
+    obj.source,
+    dataObj?.source
+  ]
+
+  for (const cand of candidates) {
+    const normalized = normalizeSourcingChannel(cand)
+    if (normalized) return normalized
   }
   return null
 }
