@@ -300,7 +300,7 @@ export class DingTalkHmBridge {
     // 2. Allowlist enforcement
     if (!this.isAllowed(msg)) {
       this.stats.blockedByAllowlistCount += 1
-      await this.sendReply(msg, '知遇AI招聘助手', '当前仅对已授权的招聘试点部门开放，请联系 HR 开启权限。')
+      await this.sendReply(msg, 'AI寻聘bot', '当前仅对已授权的招聘试点部门开放，请联系 HR 开启权限。')
       return { ok: false, blocked: 'allowlist' }
     }
 
@@ -342,7 +342,7 @@ export class DingTalkHmBridge {
     }
 
     // 6. Reply to DingTalk
-    await this.sendReply(msg, '知遇AI招聘助手', botRes.replyText)
+    await this.sendReply(msg, 'AI寻聘bot', botRes.replyText)
     this.stats.repliedCount += 1
     return { ok: true, topicRootId: botRes.topicRootId, replyMessageId: botRes.replyMessageId }
   }

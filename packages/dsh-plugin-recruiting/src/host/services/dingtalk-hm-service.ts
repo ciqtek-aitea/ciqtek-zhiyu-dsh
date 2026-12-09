@@ -101,7 +101,7 @@ export function formatHmClarificationMarkdown(params: {
     '为帮助招聘团队更精准寻访，请确认以下关键问题：',
     ...params.questions.map((q, idx) => `${idx + 1}. ${q.trim()}`),
     '',
-    '直接回复本消息（群内请 `@知遇AI招聘助手`）即可，确认后将自动同步至岗位画像校准台。',
+    '直接回复本消息（群内请 `@AI寻聘bot`）即可，确认后将自动同步至岗位画像校准台。',
     '',
     `<sub>追踪编号：${params.askId}</sub>`
   ]
