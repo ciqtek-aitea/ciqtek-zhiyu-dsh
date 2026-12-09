@@ -271,8 +271,10 @@ export function applyBotsPanelWindowDrag(
   strip.style.top = '0'
   strip.style.left = '152px'
   strip.style.right = '0'
-  strip.style.height = '10px'
-  strip.style.zIndex = '45'
+  strip.style.height = '18px'
+  // Sit below our recruiting overlay (zIndex: 30, whose own 36-46px headers carry data-window-drag="true")
+  // so native Bots pages without a header stay draggable while never covering recruiting header buttons.
+  strip.style.zIndex = '15'
   strip.style.pointerEvents = 'auto'
   strip.style.setProperty('-webkit-app-region', 'drag')
   panel.append(strip)

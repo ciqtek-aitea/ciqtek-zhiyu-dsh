@@ -247,7 +247,10 @@ export function ZhiyuPlatformTab({
   return (
     <div className="flex h-full min-h-0 flex-col bg-bg-canvas">
       {/* Compact 34px OneID & Device-Code One-Click Authorization Bar */}
-      <div className="flex h-[34px] shrink-0 items-center justify-between gap-2 border-b border-border-default bg-bg-subtle px-2.5 text-[11.5px]">
+      <div
+        data-window-drag="true"
+        className="flex h-[34px] shrink-0 items-center justify-between gap-2 border-b border-border-default bg-bg-subtle px-2.5 text-[11.5px]"
+      >
         <div className="flex min-w-0 items-center gap-1.5">
           <button
             type="button"

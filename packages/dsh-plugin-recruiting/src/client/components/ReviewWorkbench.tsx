@@ -886,7 +886,7 @@ export function ReviewWorkbench({
         {/* =================================================================
             1. Single Unified Calibration Studio Topbar (46px, zero double-bar clutter)
             ================================================================= */}
-        <header className="er-topbar">
+        <header data-window-drag="true" className="er-topbar">
           <div className="er-topbar-left">
             {effectiveBatches.length > 0 && (
               <button

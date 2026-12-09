@@ -780,7 +780,10 @@ export function ChannelBrowserTab({
   return (
     <div className="flex h-full min-h-0 flex-col bg-bg-canvas">
       {/* Top Channel Switcher (or Single-Platform Identity Header) & Active Channel Sync Bar */}
-      <div className="flex min-h-[36px] shrink-0 flex-wrap items-center justify-between gap-2 border-b border-border-default bg-bg-subtle px-2.5 py-1 text-[11.5px]">
+      <div
+        data-window-drag="true"
+        className="flex min-h-[36px] shrink-0 flex-wrap items-center justify-between gap-2 border-b border-border-default bg-bg-subtle px-2.5 py-1 text-[11.5px]"
+      >
         {singlePlatform ? (
           <div
             data-testid={`channel-single-header-${singlePlatform}`}
