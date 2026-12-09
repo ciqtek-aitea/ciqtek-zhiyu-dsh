@@ -605,12 +605,18 @@ export function installBotsPanelCalibrationBridge(
   const dotSpans = new Map<Exclude<EmbeddedRecruitingView, 'none' | 'calibration'>, HTMLSpanElement>()
   let calibrationBadgeSpan: HTMLSpanElement | null = null
   let moreToggleButton: HTMLButtonElement | null = null
+  let moreToggleLabel: HTMLSpanElement | null = null
+  let moreToggleChevron: HTMLSpanElement | null = null
+  let lastRenderedMoreExpanded: boolean | null = null
   let summaryHeaderButton: HTMLButtonElement | null = null
+  let summaryHeaderDot: HTMLSpanElement | null = null
+  let summaryHeaderLabel: HTMLSpanElement | null = null
   let summarySettingRow: HTMLDivElement | null = null
   let summarySettingButton: HTMLButtonElement | null = null
   let dispatcherSummaryOnly = true
   let summarySaving = false
   let summaryPrefLoaded = false
+  let summaryLastError: string | null = null
   let cliUpdateButton: HTMLButtonElement | null = null
   let cliUpdating = false
   let cliStatusHint = '更新四平台 CLI'
@@ -638,44 +644,73 @@ export function installBotsPanelCalibrationBridge(
   const updateMoreToggleUi = () => {
     if (!moreToggleButton || !mountedNav) return
     const foldedCount = applyCollapsibleBotsNavLayout(mountedNav, moreExpanded)
-    moreToggleButton.style.display = foldedCount > 0 ? 'flex' : 'none'
-    moreToggleButton.setAttribute('aria-expanded', moreExpanded ? 'true' : 'false')
-    moreToggleButton.replaceChildren()
+    const nextDisplay = foldedCount > 0 ? 'flex' : 'none'
+    if (moreToggleButton.style.display !== nextDisplay) {
+      moreToggleButton.style.display = nextDisplay
+    }
+    const nextExpandedAttr = moreExpanded ? 'true' : 'false'
+    if (moreToggleButton.getAttribute('aria-expanded') !== nextExpandedAttr) {
+      moreToggleButton.setAttribute('aria-expanded', nextExpandedAttr)
+    }
 
-    const label = document.createElement('span')
-    label.textContent = moreExpanded ? '收起管理入口' : '更多管理（动态 · 用量 · 记忆 · 应用 · 模板）'
-    label.style.flex = '1'
-    label.style.minWidth = '0'
-    label.style.overflow = 'hidden'
-    label.style.textOverflow = 'ellipsis'
-    label.style.whiteSpace = 'nowrap'
-    label.style.textAlign = 'left'
+    // Never call replaceChildren() unconditionally inside MutationObserver scans —
+    // replacing children on every animation frame triggers an infinite 60fps DOM loop
+    // that detaches mousedown targets before mouseup and swallows clicks in Chromium.
+    if (!moreToggleLabel || !moreToggleChevron || moreToggleLabel.parentElement !== moreToggleButton) {
+      moreToggleButton.replaceChildren()
+      const label = document.createElement('span')
+      label.style.flex = '1'
+      label.style.minWidth = '0'
+      label.style.overflow = 'hidden'
+      label.style.textOverflow = 'ellipsis'
+      label.style.whiteSpace = 'nowrap'
+      label.style.textAlign = 'left'
 
-    const chev = document.createElement('span')
-    chev.style.display = 'inline-flex'
-    chev.style.flex = 'none'
-    chev.style.opacity = '0.75'
-    chev.append(buildChevronSvg(moreExpanded))
+      const chev = document.createElement('span')
+      chev.style.display = 'inline-flex'
+      chev.style.flex = 'none'
+      chev.style.opacity = '0.75'
 
-    moreToggleButton.append(label, chev)
+      moreToggleButton.append(label, chev)
+      moreToggleLabel = label
+      moreToggleChevron = chev
+      lastRenderedMoreExpanded = null
+    }
+
+    if (lastRenderedMoreExpanded !== moreExpanded) {
+      moreToggleLabel.textContent = moreExpanded
+        ? '收起管理入口'
+        : '更多管理（动态 · 用量 · 记忆 · 应用 · 模板）'
+      moreToggleChevron.replaceChildren(buildChevronSvg(moreExpanded))
+      lastRenderedMoreExpanded = moreExpanded
+    }
+
     if (cliUpdateButton) {
-      cliUpdateButton.style.display = moreExpanded ? 'flex' : 'none'
+      const nextCliDisplay = moreExpanded ? 'flex' : 'none'
+      if (cliUpdateButton.style.display !== nextCliDisplay) {
+        cliUpdateButton.style.display = nextCliDisplay
+      }
     }
   }
 
   const renderAllSummaryToggles = () => {
-    const tooltip = dispatcherSummaryOnly
+    const baseTooltip = dispatcherSummaryOnly
       ? '已开启：专员完成任务只向 @zp 汇报，不直接弹出专员气泡，全部由「招聘总控 @zp」统一总结回复（点击切换，下一条消息立即生效）'
       : '已关闭：单专员任务完成后由对应专员直接回复在对话里（点击开启「总控统一回复」，下一条消息立即生效）'
+    const tooltip = summaryLastError ? `上次切换失败：${summaryLastError} · ${baseTooltip}` : baseTooltip
+    const checkedAttr = dispatcherSummaryOnly ? 'true' : 'false'
 
-    if (summaryHeaderButton) {
-      summaryHeaderButton.setAttribute('aria-checked', dispatcherSummaryOnly ? 'true' : 'false')
-      summaryHeaderButton.setAttribute(
-        'data-summary-only',
-        dispatcherSummaryOnly ? 'true' : 'false'
-      )
+    if (summaryHeaderButton && summaryHeaderDot && summaryHeaderLabel) {
+      if (summaryHeaderButton.getAttribute('aria-checked') !== checkedAttr) {
+        summaryHeaderButton.setAttribute('aria-checked', checkedAttr)
+      }
+      if (summaryHeaderButton.getAttribute('data-summary-only') !== checkedAttr) {
+        summaryHeaderButton.setAttribute('data-summary-only', checkedAttr)
+      }
       summaryHeaderButton.disabled = summarySaving
-      summaryHeaderButton.title = tooltip
+      if (summaryHeaderButton.title !== tooltip) {
+        summaryHeaderButton.title = tooltip
+      }
       summaryHeaderButton.style.background = dispatcherSummaryOnly
         ? 'rgba(48, 164, 108, 0.14)'
         : 'rgba(138, 144, 155, 0.12)'
@@ -685,37 +720,38 @@ export function installBotsPanelCalibrationBridge(
       summaryHeaderButton.style.color = dispatcherSummaryOnly
         ? '#30a46c'
         : 'var(--dshb-muted, #8a909b)'
-      summaryHeaderButton.replaceChildren()
-
-      const dot = document.createElement('span')
-      dot.style.width = '6px'
-      dot.style.height = '6px'
-      dot.style.borderRadius = '999px'
-      dot.style.flex = 'none'
-      dot.style.background = dispatcherSummaryOnly ? '#30a46c' : 'var(--dshb-muted, #8a909b)'
-
-      const txt = document.createElement('span')
-      txt.textContent = summarySaving
+      summaryHeaderDot.style.background = dispatcherSummaryOnly
+        ? '#30a46c'
+        : 'var(--dshb-muted, #8a909b)'
+      const nextHeaderLabel = summarySaving
         ? '保存中…'
         : dispatcherSummaryOnly
           ? '总控统一回复：开'
           : '总控统一回复：关'
-      summaryHeaderButton.append(dot, txt)
+      if (summaryHeaderLabel.textContent !== nextHeaderLabel) {
+        summaryHeaderLabel.textContent = nextHeaderLabel
+      }
     }
 
     if (summarySettingButton) {
-      summarySettingButton.setAttribute('aria-checked', dispatcherSummaryOnly ? 'true' : 'false')
-      summarySettingButton.setAttribute(
-        'data-summary-only',
-        dispatcherSummaryOnly ? 'true' : 'false'
-      )
+      if (summarySettingButton.getAttribute('aria-checked') !== checkedAttr) {
+        summarySettingButton.setAttribute('aria-checked', checkedAttr)
+      }
+      if (summarySettingButton.getAttribute('data-summary-only') !== checkedAttr) {
+        summarySettingButton.setAttribute('data-summary-only', checkedAttr)
+      }
       summarySettingButton.disabled = summarySaving
-      summarySettingButton.title = tooltip
-      summarySettingButton.textContent = summarySaving
+      if (summarySettingButton.title !== tooltip) {
+        summarySettingButton.title = tooltip
+      }
+      const nextSettingLabel = summarySaving
         ? '保存中…'
         : dispatcherSummaryOnly
           ? '已开启'
           : '已关闭'
+      if (summarySettingButton.textContent !== nextSettingLabel) {
+        summarySettingButton.textContent = nextSettingLabel
+      }
       if (dispatcherSummaryOnly) {
         summarySettingButton.style.background = 'rgba(48, 164, 108, 0.16)'
         summarySettingButton.style.color = '#30a46c'
@@ -748,6 +784,7 @@ export function installBotsPanelCalibrationBridge(
     const prev = dispatcherSummaryOnly
     const next = !prev
     dispatcherSummaryOnly = next
+    summaryLastError = null
     if (!options.apiClient.updatePreferences) {
       renderAllSummaryToggles()
       return
@@ -760,10 +797,12 @@ export function installBotsPanelCalibrationBridge(
         if (disposed) return
         dispatcherSummaryOnly = Boolean(saved?.dispatcherSummaryOnly)
         summaryPrefLoaded = true
+        summaryLastError = null
       })
-      .catch(() => {
+      .catch((err) => {
         if (disposed) return
         dispatcherSummaryOnly = prev
+        summaryLastError = err instanceof Error ? err.message : String(err)
       })
       .finally(() => {
         if (disposed) return
@@ -780,6 +819,8 @@ export function installBotsPanelCalibrationBridge(
     if (!contentPane) {
       summaryHeaderButton?.remove()
       summaryHeaderButton = null
+      summaryHeaderDot = null
+      summaryHeaderLabel = null
       return
     }
     const detail = contentPane.querySelector<HTMLElement>('[data-dsh-bots-detail]')
@@ -791,10 +832,11 @@ export function installBotsPanelCalibrationBridge(
     if (!tablist) {
       summaryHeaderButton?.remove()
       summaryHeaderButton = null
+      summaryHeaderDot = null
+      summaryHeaderLabel = null
       return
     }
     if (summaryHeaderButton && summaryHeaderButton.parentElement === tablist) {
-      renderAllSummaryToggles()
       return
     }
     summaryHeaderButton?.remove()
@@ -816,13 +858,28 @@ export function installBotsPanelCalibrationBridge(
     btn.style.cursor = 'pointer'
     btn.style.whiteSpace = 'nowrap'
     btn.style.flex = 'none'
+    btn.style.setProperty('-webkit-app-region', 'no-drag')
     btn.style.transition = 'background 140ms ease, border-color 140ms ease, color 140ms ease'
+
+    const dot = document.createElement('span')
+    dot.style.width = '6px'
+    dot.style.height = '6px'
+    dot.style.borderRadius = '999px'
+    dot.style.flex = 'none'
+    dot.style.pointerEvents = 'none'
+
+    const txt = document.createElement('span')
+    txt.style.pointerEvents = 'none'
+
+    btn.append(dot, txt)
     btn.addEventListener('click', (ev) => {
       ev.stopPropagation()
       toggleDispatcherSummaryOnly()
     })
     tablist.append(btn)
     summaryHeaderButton = btn
+    summaryHeaderDot = dot
+    summaryHeaderLabel = txt
     renderAllSummaryToggles()
     if (!summaryPrefLoaded) refreshSummaryPref()
   }
@@ -842,7 +899,6 @@ export function installBotsPanelCalibrationBridge(
       return
     }
     if (summarySettingRow && summarySettingRow.parentElement === chatSection) {
-      renderAllSummaryToggles()
       return
     }
     summarySettingRow?.remove()
@@ -886,6 +942,7 @@ export function installBotsPanelCalibrationBridge(
     toggleBtn.style.fontWeight = '600'
     toggleBtn.style.cursor = 'pointer'
     toggleBtn.style.whiteSpace = 'nowrap'
+    toggleBtn.style.setProperty('-webkit-app-region', 'no-drag')
     toggleBtn.addEventListener('click', (ev) => {
       ev.stopPropagation()
       toggleDispatcherSummaryOnly()
@@ -1060,8 +1117,13 @@ export function installBotsPanelCalibrationBridge(
     dotSpans.clear()
     moreToggleButton?.remove()
     moreToggleButton = null
+    moreToggleLabel = null
+    moreToggleChevron = null
+    lastRenderedMoreExpanded = null
     summaryHeaderButton?.remove()
     summaryHeaderButton = null
+    summaryHeaderDot = null
+    summaryHeaderLabel = null
     summarySettingRow?.remove()
     summarySettingRow = null
     summarySettingButton = null
@@ -1382,9 +1444,25 @@ export function installBotsPanelCalibrationBridge(
       })
   }
 
+  const isSelfInjectedTarget = (node: Node | null): boolean => {
+    const el =
+      node instanceof Element
+        ? node
+        : node?.parentElement ?? null
+    if (!el) return false
+    return Boolean(
+      el.closest(
+        `[${BOTS_SUMMARY_TOGGLE_ATTR}], [${BOTS_SUMMARY_SETTING_ATTR}], [${BOTS_MORE_TOGGLE_ATTR}], [${BOTS_CLI_UPDATE_ATTR}], [${BOTS_CALIBRATION_PANE_ATTR}]`
+      )
+    )
+  }
+
   const observer =
     typeof MutationObserver !== 'undefined'
-      ? new MutationObserver(() => {
+      ? new MutationObserver((records) => {
+          if (records.length > 0 && records.every((rec) => isSelfInjectedTarget(rec.target))) {
+            return
+          }
           scheduleScan()
         })
       : null

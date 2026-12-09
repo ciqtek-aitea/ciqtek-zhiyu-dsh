@@ -8,6 +8,8 @@ import {
   BOTS_PRIMARY_NATIVE_ATTRS,
   BOTS_RAIL_HEAD_SELECTOR,
   BOTS_RAIL_SELECTOR,
+  BOTS_SUMMARY_SETTING_ATTR,
+  BOTS_SUMMARY_TOGGLE_ATTR,
   countUncalibratedCandidates,
   findBotsPanelMountTargets,
   findPrimaryBotRow,
@@ -230,5 +232,22 @@ describe('BotsPanel non-invasive Calibration Studio bridge (Plan A)', () => {
 
     restoreBotsPanelWindowDrag(null, mockRail)
     expect(attrs.has('data-window-drag')).toBe(false)
+  })
+
+  it('exports summary toggle attributes and avoids replaceChildren() feedback loops in renderAllSummaryToggles', async () => {
+    expect(BOTS_SUMMARY_TOGGLE_ATTR).toBe('data-dsh-bots-recruiting-summary-toggle')
+    expect(BOTS_SUMMARY_SETTING_ATTR).toBe('data-dsh-bots-recruiting-summary-setting')
+    const { readFile } = await import('node:fs/promises')
+    const { fileURLToPath } = await import('node:url')
+    const srcPath = fileURLToPath(new URL('../src/client/lib/bots-panel-bridge.ts', import.meta.url))
+    const src = await readFile(srcPath, 'utf8')
+    const startIdx = src.indexOf('const renderAllSummaryToggles =')
+    const endIdx = src.indexOf('const refreshSummaryPref =', startIdx)
+    expect(startIdx).toBeGreaterThan(-1)
+    expect(endIdx).toBeGreaterThan(startIdx)
+    const renderBody = src.slice(startIdx, endIdx)
+    // Regression guard: calling replaceChildren() on every MutationObserver scan causes
+    // a 60fps DOM thrash loop that detaches mousedown targets before mouseup and breaks clicks.
+    expect(renderBody).not.toContain('replaceChildren(')
   })
 })
