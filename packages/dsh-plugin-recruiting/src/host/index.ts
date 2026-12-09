@@ -34,6 +34,7 @@ import { RecruitingMobileBridge } from './services/recruiting-mobile-bridge.js'
 import { SecretStore, type SecretStoreOptions } from './services/secret-store.js'
 import { TalentPoolStore } from './services/talent-pool-store.js'
 import { ZhiyuClient } from './services/zhiyu-client.js'
+import { ZhiyuPushService } from './services/zhiyu-push-service.js'
 import { createRecruitingToolRegistry, type RecruitingToolRegistry } from './tools.js'
 
 export * from './grounding.js'
@@ -60,6 +61,7 @@ export * from './services/recruiting-mobile-bridge.js'
 export * from './services/qr-svg.js'
 export * from './services/channel-coordinator.js'
 export * from './services/zhiyu-client.js'
+export * from './services/zhiyu-push-service.js'
 export * from './services/diagnostics.js'
 
 export interface CreateRecruitingHostPluginOptions {
@@ -105,6 +107,7 @@ export interface RecruitingHostPlugin {
   readonly mobileBridge: RecruitingMobileBridge
   readonly coordinator: ChannelSessionCoordinator
   readonly zhiyuClient: ZhiyuClient
+  readonly zhiyuPushService: ZhiyuPushService
   readonly toolRegistry: RecruitingToolRegistry
   readonly httpRouter: RecruitingHttpRouter
   readonly nodeHttpHandler: ReturnType<typeof createNodeHttpHandler>
@@ -207,6 +210,13 @@ export function createRecruitingHostPlugin(
   const talentPoolStore = new TalentPoolStore({ configStore })
   const captureBatchStore = new CaptureBatchStore({ configStore, talentPoolStore })
   const jobPromptStore = new JobPromptStore({ configStore })
+  const zhiyuPushService = new ZhiyuPushService({
+    configStore,
+    talentPoolStore,
+    captureBatchStore,
+    zhiyuClient,
+    coordinator
+  })
   const jobPromptGenerator = new JobPromptGenerator({
     talentPoolStore,
     getLlm: options.getLlm,
@@ -222,7 +232,9 @@ export function createRecruitingHostPlugin(
     configStore,
     talentPoolStore,
     captureBatchStore,
-    jobPromptStore
+    jobPromptStore,
+    zhiyuClient,
+    zhiyuPushService
   })
 
   const httpRouter = createRecruitingHttpRouter({
@@ -233,6 +245,7 @@ export function createRecruitingHostPlugin(
     jobPromptGenerator,
     coordinator,
     zhiyuClient,
+    zhiyuPushService,
     cliRunner,
     cliRuntimeManager,
     commissionRuntimeManager,
@@ -269,6 +282,7 @@ export function createRecruitingHostPlugin(
     mobileBridge,
     coordinator,
     zhiyuClient,
+    zhiyuPushService,
     toolRegistry,
     httpRouter,
     nodeHttpHandler,

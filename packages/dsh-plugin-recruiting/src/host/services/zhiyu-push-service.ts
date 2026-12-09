@@ -1,0 +1,1225 @@
+import { createHash } from 'node:crypto'
+import fs from 'node:fs/promises'
+import path from 'node:path'
+import type {
+  CandidatePushState,
+  CandidatePushStatus,
+  PlatformId,
+  ReviewCandidate,
+  ReviewRoundFile,
+  ZhiyuReviewer
+} from '../../shared/types.js'
+import type { CaptureBatchStore } from './capture-batch-store.js'
+import type { ChannelSessionCoordinator } from './channel-coordinator.js'
+import type { ConfigStore } from './config-store.js'
+import type { TalentPoolStore } from './talent-pool-store.js'
+import {
+  validateAndReadOriginalAttachment,
+  ZhiyuClientError,
+  type PushBatchResult,
+  type ZhiyuClient
+} from './zhiyu-client.js'
+
+export const ZHIYU_AUTH_REQUIRED_BOT_MESSAGE =
+  '电脑端尚未完成知遇 OneID 设备码授权，请先在左侧「知遇」页完成一次授权。'
+
+export interface ZhiyuPushServiceDependencies {
+  configStore: ConfigStore
+  talentPoolStore: TalentPoolStore
+  captureBatchStore: CaptureBatchStore
+  zhiyuClient: ZhiyuClient
+  coordinator?: ChannelSessionCoordinator
+}
+
+export interface ZhiyuReviewerSummary {
+  id: string
+  name: string
+  department: string
+  title: string
+  employeeNo: string
+}
+
+export interface BotListReviewersInput {
+  query: string
+  limit?: number
+  page?: number
+}
+
+export interface BotListReviewersResult {
+  ok: boolean
+  code: string | null
+  message: string | null
+  query: string
+  total: number
+  uniqueMatch: boolean
+  ambiguous: boolean
+  reviewers: ZhiyuReviewerSummary[]
+}
+
+export interface HttpPushBatchInput {
+  roundId: string
+  platform: PlatformId
+  candidateUids: string[]
+  reviewerIds: string[]
+  account?: string
+  title?: string
+  jobTitle?: string
+  reportMarkdown?: string
+  confirmedByUser: boolean
+  requestId?: string
+}
+
+export interface BotPushBatchInput {
+  platform: PlatformId
+  candidateUids: string[]
+  reviewerIds: string[]
+  roundId?: string
+  jobTitle?: string
+  title?: string
+  account?: string
+  reportMarkdown?: string
+  requestId?: string
+  execute?: boolean
+  confirmedByUser?: boolean
+}
+
+export interface BotPushReadyCandidate {
+  uid: string
+  requestedUid: string
+  name: string
+  filename: string
+  sha256: string
+  sizeBytes: number
+  pushStatus: CandidatePushStatus
+}
+
+export interface BotPushMissingOriginalCandidate {
+  uid: string
+  requestedUid: string
+  name: string
+  reason: string
+  detailCode: string
+}
+
+export interface BotPushLockedUnknownCandidate {
+  uid: string
+  requestedUid: string
+  name: string
+  requestId: string | null
+  reason: string
+}
+
+export interface BotPushInProgressCandidate {
+  uid: string
+  requestedUid: string
+  name: string
+  requestId: string | null
+}
+
+export interface BotPushAlreadyPushedCandidate {
+  uid: string
+  requestedUid: string
+  name: string
+  batchId: string | null
+  batchUrl: string | null
+  requestId: string | null
+}
+
+export interface BotPushBatchResult {
+  ok: boolean
+  mode: 'preview' | 'pushed' | 'idempotent_replay' | 'blocked' | 'unknown'
+  code: string | null
+  message: string
+  exitCode: number | null
+  idempotent: boolean
+  platform: PlatformId
+  roundId: string
+  jobTitle: string
+  title: string
+  account: string
+  requestId: string
+  reviewerIds: string[]
+  zhiyuAuthenticated: boolean
+  canExecute: boolean
+  batchId: string | null
+  batchUrl: string | null
+  readyCandidates: BotPushReadyCandidate[]
+  missingOriginalCandidates: BotPushMissingOriginalCandidate[]
+  lockedUnknownCandidates: BotPushLockedUnknownCandidate[]
+  inProgressCandidates: BotPushInProgressCandidate[]
+  alreadyPushedCandidates: BotPushAlreadyPushedCandidate[]
+  nextStep: string
+}
+
+interface ResolvedCandidateInspection {
+  requestedUid: string
+  bareUid: string
+  canonicalUid: string
+  aliasSet: Set<string>
+  name: string
+  jobTitle: string | null
+  existingRoundCandidate: ReviewCandidate | null
+  profileDetail: Awaited<ReturnType<TalentPoolStore['getTalentPoolCandidate']>>
+  resolvedAttachment: Awaited<ReturnType<TalentPoolStore['resolveArchivedAttachment']>>
+  verifiedOriginal: {
+    filename: string
+    sha256: string
+    sizeBytes: number
+    localPath: string
+  } | null
+  missingReason: string | null
+  missingCode: string | null
+  pushState: CandidatePushState
+}
+
+function stableShortHashHex(input: string): string {
+  let hash = 0x811c9dc5
+  for (let i = 0; i < input.length; i += 1) {
+    hash ^= input.charCodeAt(i)
+    hash = Math.imul(hash, 0x01000193)
+  }
+  return (hash >>> 0).toString(16).padStart(8, '0')
+}
+
+/**
+ * Deterministic, filesystem-safe (`^[A-Za-z0-9._-]+$`) synthetic roundId matching
+ * Calibration Studio's `buildDirectPushRoundId` for IM / ledger direct-push candidates.
+ */
+export function buildDirectPushRoundId(
+  platform: PlatformId,
+  jobTitle?: string | null
+): string {
+  const normalizedJob = (jobTitle ?? '').trim().replace(/\s+/g, ' ').toLowerCase()
+  const suffix = normalizedJob ? stableShortHashHex(normalizedJob) : 'general'
+  return `direct-push-${platform}-${suffix}`
+}
+
+/**
+ * Deterministic idempotency key for Bot-initiated Zhiyu pushes when caller omits `requestId`.
+ * Guarantees identical retries share the exact same key and exit-code-4 `unknown` locks cannot be bypassed.
+ */
+export function buildDeterministicPushRequestId(params: {
+  platform: PlatformId
+  roundId: string
+  candidateUids: readonly string[]
+  reviewerIds: readonly string[]
+}): string {
+  const normalizedCands = [
+    ...new Set(params.candidateUids.map((u) => u.trim()).filter(Boolean))
+  ].sort()
+  const normalizedRevs = [
+    ...new Set(params.reviewerIds.map((r) => r.trim()).filter(Boolean))
+  ].sort()
+  const payload = JSON.stringify({
+    platform: params.platform,
+    roundId: params.roundId.trim(),
+    candidateUids: normalizedCands,
+    reviewerIds: normalizedRevs
+  })
+  const hash = createHash('sha256').update(payload).digest('hex').slice(0, 16)
+  return `dsh-bot-push-${params.platform}-${hash}`
+}
+
+function platformDisplayLabel(platform: PlatformId): string {
+  switch (platform) {
+    case 'liepin':
+      return '猎聘'
+    case 'boss':
+      return 'BOSS直聘'
+    case 'zhilian':
+      return '智联招聘'
+    case '51job':
+      return '前程无忧'
+  }
+}
+
+function stripPlatformPrefix(rawUid: string, platform: PlatformId): string {
+  const trimmed = rawUid.trim()
+  const prefix = `${platform}:`
+  if (trimmed.startsWith(prefix)) {
+    return trimmed.slice(prefix.length).trim()
+  }
+  return trimmed
+}
+
+function pushStatusRank(status: CandidatePushStatus): number {
+  switch (status) {
+    case 'succeeded':
+      return 5
+    case 'unknown':
+      return 4
+    case 'pushing':
+      return 3
+    case 'failed':
+      return 2
+    case 'not_pushed':
+      return 1
+  }
+}
+
+function mergePushStates(states: ReadonlyArray<CandidatePushState | null | undefined>): CandidatePushState {
+  let best: CandidatePushState = { status: 'not_pushed', requestId: null, batchId: null }
+  for (const state of states) {
+    if (!state) continue
+    const curRank = pushStatusRank(best.status)
+    const incRank = pushStatusRank(state.status)
+    if (incRank > curRank) {
+      best = { ...state }
+      continue
+    }
+    if (incRank === curRank) {
+      const curScore =
+        (best.batchId ? 4 : 0) + (best.requestId ? 2 : 0) + (best.reconciledAt ? 1 : 0)
+      const incScore =
+        (state.batchId ? 4 : 0) + (state.requestId ? 2 : 0) + (state.reconciledAt ? 1 : 0)
+      if (incScore > curScore) {
+        best = { ...state }
+      }
+    }
+  }
+  return best
+}
+
+function asNonEmptyStr(value: unknown): string | null {
+  if (typeof value === 'string') {
+    const t = value.trim()
+    return t.length > 0 ? t : null
+  }
+  return null
+}
+
+function readAccountFromWorkspaceConfigJson(raw: unknown): string | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null
+  const obj = raw as Record<string, unknown>
+  const bound =
+    obj.boundAccount && typeof obj.boundAccount === 'object' && !Array.isArray(obj.boundAccount)
+      ? (obj.boundAccount as Record<string, unknown>)
+      : null
+  const identity =
+    obj.identity && typeof obj.identity === 'object' && !Array.isArray(obj.identity)
+      ? (obj.identity as Record<string, unknown>)
+      : null
+  return (
+    asNonEmptyStr(obj.accountName) ??
+    asNonEmptyStr(obj.account) ??
+    asNonEmptyStr(obj.userName) ??
+    asNonEmptyStr(obj.hrName) ??
+    asNonEmptyStr(bound?.accountName) ??
+    asNonEmptyStr(bound?.name) ??
+    asNonEmptyStr(identity?.name) ??
+    asNonEmptyStr(identity?.accountName) ??
+    asNonEmptyStr(obj.accountId) ??
+    asNonEmptyStr(identity?.accountId) ??
+    null
+  )
+}
+
+function mapZhiyuReviewerToSummary(r: ZhiyuReviewer): ZhiyuReviewerSummary {
+  return {
+    id: r.userId,
+    name: r.name,
+    department: r.department,
+    title: r.title,
+    employeeNo: r.employeeNo
+  }
+}
+
+/**
+ * Unified Strategy 2 Zhiyu Push & Reviewer Orchestration Service.
+ * Single source of truth shared by HTTP endpoints (`/api/recruiting/zhiyu/*`) and
+ * controlled Bot native tools (`recruit_zhiyu_reviewers`, `recruit_zhiyu_push`).
+ */
+export class ZhiyuPushService {
+  private readonly configStore: ConfigStore
+  private readonly talentPoolStore: TalentPoolStore
+  private readonly captureBatchStore: CaptureBatchStore
+  private readonly zhiyuClient: ZhiyuClient
+  private readonly coordinator?: ChannelSessionCoordinator
+
+  constructor(deps: ZhiyuPushServiceDependencies) {
+    this.configStore = deps.configStore
+    this.talentPoolStore = deps.talentPoolStore
+    this.captureBatchStore = deps.captureBatchStore
+    this.zhiyuClient = deps.zhiyuClient
+    this.coordinator = deps.coordinator
+  }
+
+  /**
+   * Resolves the channel account name without hardcoding `'liepin-account'`:
+   * explicit account -> live verified coordinator accountName/accountId -> workspace channel config -> `${platform}-account`.
+   */
+  async resolveChannelAccount(platform: PlatformId, explicitAccount?: string | null): Promise<string> {
+    const explicit = asNonEmptyStr(explicitAccount)
+    if (explicit) return explicit
+
+    if (this.coordinator) {
+      const status = this.coordinator.getStatus(platform)
+      const fromCoord = asNonEmptyStr(status.accountName) ?? asNonEmptyStr(status.accountId)
+      if (fromCoord) return fromCoord
+    }
+
+    try {
+      const configPath = path.join(
+        this.configStore.getHrWorkspace(),
+        '招聘配置',
+        platform,
+        '当前配置.json'
+      )
+      const rawText = await fs.readFile(configPath, 'utf8')
+      const parsed = JSON.parse(rawText) as unknown
+      const fromCfg = readAccountFromWorkspaceConfigJson(parsed)
+      if (fromCfg) return fromCfg
+    } catch {
+      // Fall through cleanly when channel config does not exist
+    }
+
+    return `${platform}-account`
+  }
+
+  /**
+   * Read-only reviewer lookup for HTTP API (preserves legacy `ZhiyuReviewer[]` response and error propagation).
+   */
+  async searchReviewersForHttp(query: string, page = 1): Promise<ZhiyuReviewer[]> {
+    return this.zhiyuClient.listReviewers({ query, page })
+  }
+
+  /**
+   * Read-only reviewer lookup for Bot tool `recruit_zhiyu_reviewers`:
+   * distinguishes `uniqueMatch` vs `ambiguous`, and surfaces `ZHIYU_AUTH_REQUIRED` structurally
+   * instead of disguising auth failure as an empty list.
+   */
+  async listReviewersForBot(input: BotListReviewersInput): Promise<BotListReviewersResult> {
+    const query = input.query.trim()
+    const limit = input.limit !== undefined ? Math.max(1, Math.min(50, Math.trunc(input.limit))) : undefined
+    try {
+      const allReviewers = await this.zhiyuClient.listReviewers({
+        query,
+        page: input.page ?? 1
+      })
+      const sliced = limit !== undefined ? allReviewers.slice(0, limit) : allReviewers
+      return {
+        ok: true,
+        code: null,
+        message: null,
+        query,
+        total: allReviewers.length,
+        uniqueMatch: allReviewers.length === 1,
+        ambiguous: allReviewers.length > 1,
+        reviewers: sliced.map(mapZhiyuReviewerToSummary)
+      }
+    } catch (err) {
+      if (err instanceof ZhiyuClientError && err.code === 'ZHIYU_AUTH_REQUIRED') {
+        return {
+          ok: false,
+          code: 'ZHIYU_AUTH_REQUIRED',
+          message: ZHIYU_AUTH_REQUIRED_BOT_MESSAGE,
+          query,
+          total: 0,
+          uniqueMatch: false,
+          ambiguous: false,
+          reviewers: []
+        }
+      }
+      const code = err instanceof ZhiyuClientError ? err.code : 'ZHIYU_REVIEWERS_FAILED'
+      const message = err instanceof Error ? err.message : '检索知遇面试官失败'
+      return {
+        ok: false,
+        code,
+        message,
+        query,
+        total: 0,
+        uniqueMatch: false,
+        ambiguous: false,
+        reviewers: []
+      }
+    }
+  }
+
+  /**
+   * Resolves candidate aliases (`lp_*` <-> `user:*`), checks canonical pushState across rounds/pool/transactions,
+   * and executes real Strategy 2 SHA-256 original attachment validation with 0 network calls.
+   */
+  private async inspectCandidates(
+    platform: PlatformId,
+    rawCandidateUids: readonly string[],
+    existingRound: ReviewRoundFile | null
+  ): Promise<ResolvedCandidateInspection[]> {
+    const allTransactions = await this.configStore.listPushTransactions().catch(() => [])
+    const results: ResolvedCandidateInspection[] = []
+    const seenCanonical = new Set<string>()
+
+    for (const rawUid of rawCandidateUids) {
+      const trimmed = rawUid.trim()
+      if (!trimmed) continue
+      const bareUid = stripPlatformPrefix(trimmed, platform)
+
+      const detail = await this.talentPoolStore
+        .getTalentPoolCandidate(bareUid, platform)
+        .catch(() => null)
+
+      const aliasSet = new Set<string>([trimmed, bareUid])
+      if (detail?.profile) {
+        const p = detail.profile
+        for (const alias of [p.uid, p.candidateRef, p.candidateId, p.resumeId]) {
+          if (alias && alias.trim()) aliasSet.add(alias.trim())
+        }
+        if (p.encodeUsercId && p.encodeUsercId.trim()) {
+          aliasSet.add(`user:${p.encodeUsercId.trim()}`)
+        }
+      }
+
+      const existingRoundCandidate =
+        existingRound?.candidates.find((c) => aliasSet.has(c.uid)) ?? null
+
+      const canonicalUid =
+        existingRoundCandidate?.uid ??
+        detail?.profile.uid ??
+        bareUid
+
+      aliasSet.add(canonicalUid)
+      if (seenCanonical.has(canonicalUid)) {
+        continue
+      }
+      seenCanonical.add(canonicalUid)
+
+      const resolvedAttachment =
+        (await this.talentPoolStore
+          .resolveArchivedAttachment(canonicalUid, platform)
+          .catch(() => null)) ??
+        (bareUid !== canonicalUid
+          ? await this.talentPoolStore
+              .resolveArchivedAttachment(bareUid, platform)
+              .catch(() => null)
+          : null)
+
+      // Merge canonical pushState across round, TalentPoolStore, and all PushTransactions
+      const txPushStates: CandidatePushState[] = []
+      for (const tx of allTransactions) {
+        if (tx.platform !== platform) continue
+        if (!tx.candidateUids.some((u) => aliasSet.has(u))) continue
+        const txStatus: CandidatePushStatus = tx.status === 'pending' ? 'pushing' : tx.status
+        txPushStates.push({
+          status: txStatus,
+          requestId: tx.requestId,
+          batchId: tx.batchId,
+          reconciledAt: tx.reconciledAt,
+          lastError: tx.lastError
+        })
+      }
+
+      const pushState = mergePushStates([
+        existingRoundCandidate?.pushState,
+        detail?.profile.latestPushState,
+        ...txPushStates
+      ])
+
+      const displayName = existingRoundCandidate?.name || detail?.profile.name || canonicalUid
+      const jobTitle =
+        existingRoundCandidate?.jobTitle?.trim() ||
+        detail?.profile.latestJobTitle?.trim() ||
+        null
+
+      // Build effective candidate attachment for real Strategy 2 validation (file existence + 1B..30MB + real SHA-256)
+      let candidateForValidation: ReviewCandidate | null = null
+      if (
+        existingRoundCandidate &&
+        existingRoundCandidate.attachment.kind === 'original_attachment' &&
+        existingRoundCandidate.attachment.verified === true
+      ) {
+        candidateForValidation = existingRoundCandidate
+      } else if (resolvedAttachment) {
+        candidateForValidation = {
+          uid: canonicalUid,
+          name: displayName,
+          platform,
+          decision: existingRoundCandidate?.decision ?? detail?.profile.latestDecision ?? 'recommend',
+          score: existingRoundCandidate?.score ?? detail?.profile.latestScore ?? 0,
+          summary: existingRoundCandidate?.summary ?? detail?.profile.latestSummary ?? '',
+          evidence: existingRoundCandidate?.evidence ?? [],
+          gaps: existingRoundCandidate?.gaps ?? [],
+          draftReason: existingRoundCandidate?.draftReason ?? detail?.profile.latestDraftReason ?? '',
+          attachment: {
+            kind: 'original_attachment',
+            verified: true,
+            localPath: resolvedAttachment.filePath,
+            sha256: resolvedAttachment.sha256,
+            filename: resolvedAttachment.filename
+          },
+          pushState
+        }
+      } else if (
+        detail?.profile.attachment.kind === 'original_attachment' &&
+        detail.profile.attachment.verified === true
+      ) {
+        candidateForValidation = {
+          uid: canonicalUid,
+          name: displayName,
+          platform,
+          decision: detail.profile.latestDecision ?? 'recommend',
+          score: detail.profile.latestScore ?? 0,
+          summary: detail.profile.latestSummary ?? '',
+          evidence: [],
+          gaps: [],
+          draftReason: detail.profile.latestDraftReason ?? '',
+          attachment: {
+            kind: 'original_attachment',
+            verified: true,
+            localPath: detail.profile.attachment.archivedPath ?? detail.profile.attachment.localPath,
+            sha256: detail.profile.attachment.sha256,
+            filename: detail.profile.attachment.filename
+          },
+          pushState
+        }
+      }
+
+      let verifiedOriginal: ResolvedCandidateInspection['verifiedOriginal'] = null
+      let missingReason: string | null = null
+      let missingCode: string | null = null
+
+      if (!existingRoundCandidate && !detail) {
+        missingCode = 'CANDIDATE_NOT_FOUND'
+        missingReason = `候选人（${trimmed}）尚未在当前工作台留痕入库，缺少已核验的本人附件原件。`
+      } else if (!candidateForValidation) {
+        missingCode = 'ORIGINAL_ATTACHMENT_REQUIRED'
+        const hasOnlineOnly = Boolean(
+          detail?.profile.hasOriginalResume || existingRoundCandidate?.hasArchivedOriginalResume
+        )
+        missingReason = hasOnlineOnly
+          ? `候选人「${displayName}」目前仅有平台在线简历，缺少已核验的本人 PDF/Word 附件原件（策略 2 禁止用在线简历替代原件推知遇）。`
+          : `候选人「${displayName}」缺少已核验的本人附件原件，需先向候选人索要并下载归档原件。`
+      } else {
+        try {
+          const validated = await validateAndReadOriginalAttachment(candidateForValidation)
+          verifiedOriginal = {
+            filename: validated.filename,
+            sha256: validated.sha256,
+            sizeBytes: validated.bytes.byteLength,
+            localPath: candidateForValidation.attachment.localPath!
+          }
+        } catch (err) {
+          if (err instanceof ZhiyuClientError) {
+            missingCode = err.code
+            missingReason = err.message
+          } else {
+            missingCode = 'ORIGINAL_ATTACHMENT_REQUIRED'
+            missingReason =
+              err instanceof Error ? err.message : `候选人「${displayName}」原件校验未通过`
+          }
+        }
+      }
+
+      results.push({
+        requestedUid: trimmed,
+        bareUid,
+        canonicalUid,
+        aliasSet,
+        name: displayName,
+        jobTitle,
+        existingRoundCandidate,
+        profileDetail: detail,
+        resolvedAttachment,
+        verifiedOriginal,
+        missingReason,
+        missingCode,
+        pushState
+      })
+    }
+
+    return results
+  }
+
+  /**
+   * Ensures every target candidate is materialized into `roundId` (preserving Strategy 2 metadata &
+   * canonical pushState, and refreshing verified attachment if downloaded after round creation).
+   */
+  private async materializeRoundForPush(params: {
+    roundId: string
+    platform: PlatformId
+    jobTitle?: string
+    inspections: readonly ResolvedCandidateInspection[]
+    existingRound: ReviewRoundFile | null
+  }): Promise<void> {
+    const { roundId, platform, inspections, existingRound } = params
+    let inferredJobTitle = params.jobTitle?.trim() || existingRound?.jobContext.title || ''
+    for (const item of inspections) {
+      if (!inferredJobTitle && item.jobTitle) {
+        inferredJobTitle = item.jobTitle
+      }
+    }
+
+    const updatedExistingCandidates = (existingRound?.candidates ?? []).map((c) => ({ ...c }))
+    let mutatedExisting = false
+    const materializedNewCandidates: ReviewRoundFile['candidates'] = []
+
+    for (const item of inspections) {
+      const existingIdx = updatedExistingCandidates.findIndex((c) => c.uid === item.canonicalUid)
+      if (existingIdx >= 0) {
+        const current = updatedExistingCandidates[existingIdx]!
+        // Refresh attachment if the round didn't have a verified original yet, but TalentPool now does
+        if (
+          (current.attachment.kind !== 'original_attachment' || !current.attachment.verified) &&
+          item.resolvedAttachment
+        ) {
+          updatedExistingCandidates[existingIdx] = {
+            ...current,
+            attachment: {
+              kind: 'original_attachment',
+              verified: true,
+              localPath: item.resolvedAttachment.filePath,
+              sha256: item.resolvedAttachment.sha256,
+              filename: item.resolvedAttachment.filename
+            }
+          }
+          mutatedExisting = true
+        }
+        continue
+      }
+
+      const profile = item.profileDetail?.profile
+      if (!profile) continue
+
+      const attachment = item.resolvedAttachment
+        ? {
+            kind: 'original_attachment' as const,
+            verified: true,
+            localPath: item.resolvedAttachment.filePath,
+            sha256: item.resolvedAttachment.sha256,
+            filename: item.resolvedAttachment.filename
+          }
+        : {
+            kind: 'none' as const,
+            verified: false,
+            localPath: null,
+            sha256: null,
+            filename: null
+          }
+
+      const preservedPushState =
+        item.pushState.status !== 'not_pushed'
+          ? { ...item.pushState }
+          : profile.latestPushState
+            ? { ...profile.latestPushState }
+            : { status: 'not_pushed' as const, requestId: null, batchId: null }
+
+      materializedNewCandidates.push({
+        uid: item.canonicalUid,
+        name: profile.name || item.canonicalUid,
+        platform,
+        decision: profile.latestDecision ?? 'recommend',
+        score: profile.latestScore ?? 0,
+        summary: profile.latestSummary || '已归档本人附件原件（HR 审阅原件确认直推知遇）',
+        evidence: [],
+        gaps: [],
+        draftReason:
+          profile.latestCalibrationNote ||
+          profile.latestDraftReason ||
+          'HR 已审阅本人原始附件并确认推荐推送知遇',
+        ...(profile.latestAiDecision ? { aiDecision: profile.latestAiDecision } : {}),
+        ...(profile.latestHumanVerdict ? { humanVerdict: profile.latestHumanVerdict } : {}),
+        ...(profile.latestCalibrationNote != null
+          ? { calibrationNote: profile.latestCalibrationNote }
+          : {}),
+        sourcingChannel: profile.sourcingChannel ?? 'im',
+        attachment,
+        pushState: preservedPushState,
+        ...(profile.currentTitle ? { currentTitle: profile.currentTitle } : {}),
+        ...(profile.company ? { company: profile.company } : {}),
+        ...(profile.salary ? { salary: profile.salary } : {}),
+        ...(profile.experienceYears ? { experienceYears: profile.experienceYears } : {}),
+        ...(profile.education ? { education: profile.education } : {}),
+        ...(profile.city ? { city: profile.city } : {}),
+        hasArchivedOriginalResume: profile.hasOriginalResume,
+        originalResumeSha256: profile.originalResumeSha256,
+        originalResumeCharCount: profile.originalResumeCharCount,
+        originalResumeArchivedAt: profile.originalResumeArchivedAt,
+        roundId,
+        jobTitle: profile.latestJobTitle ?? (inferredJobTitle || '招聘筛选')
+      })
+    }
+
+    if (materializedNewCandidates.length > 0 || mutatedExisting) {
+      const effectiveJobTitle = inferredJobTitle || '招聘筛选'
+      const nextRound: ReviewRoundFile = existingRound
+        ? {
+            ...existingRound,
+            updatedAt: new Date().toISOString(),
+            candidates: [...updatedExistingCandidates, ...materializedNewCandidates]
+          }
+        : {
+            schemaVersion: 1,
+            platform,
+            roundId,
+            jobContext: {
+              key: roundId,
+              title: effectiveJobTitle
+            },
+            updatedAt: new Date().toISOString(),
+            candidates: materializedNewCandidates
+          }
+      await this.configStore.writeRound(nextRound)
+    }
+  }
+
+  /**
+   * Synchronizes latest round push states back into TalentPoolStore and broadcasts SSE `batch_update`.
+   */
+  private async syncPostPushStores(roundId: string, platform: PlatformId): Promise<void> {
+    const latestRound = await this.configStore.readRoundIfExists(roundId).catch(() => null)
+    if (latestRound) {
+      await this.talentPoolStore.recordRoundEvaluations(latestRound).catch(() => undefined)
+    }
+    this.captureBatchStore.notifyExternalChange(platform)
+  }
+
+  /**
+   * Core HTTP endpoint orchestration (`POST /api/recruiting/zhiyu/push`):
+   * preserves exact HTTP error semantics (`ZhiyuClientError`) while sharing alias normalization,
+   * direct-push round materialization, dynamic platform account resolution, and post-push store sync.
+   */
+  async executePushForHttp(input: HttpPushBatchInput): Promise<PushBatchResult> {
+    const existingRound = await this.configStore.readRoundIfExists(input.roundId).catch(() => null)
+    const inspections = await this.inspectCandidates(
+      input.platform,
+      input.candidateUids,
+      existingRound
+    )
+    await this.materializeRoundForPush({
+      roundId: input.roundId,
+      platform: input.platform,
+      jobTitle: input.jobTitle,
+      inspections,
+      existingRound
+    })
+    const account = await this.resolveChannelAccount(input.platform, input.account)
+    const canonicalUids = inspections.map((i) => i.canonicalUid)
+
+    try {
+      return await this.zhiyuClient.pushBatch({
+        roundId: input.roundId,
+        platform: input.platform,
+        candidateUids: canonicalUids.length > 0 ? canonicalUids : input.candidateUids,
+        reviewerIds: input.reviewerIds,
+        account,
+        title: input.title,
+        reportMarkdown: input.reportMarkdown,
+        confirmedByUser: input.confirmedByUser,
+        requestId: input.requestId
+      })
+    } finally {
+      await this.syncPostPushStores(input.roundId, input.platform)
+    }
+  }
+
+  /**
+   * Controlled Bot tool orchestration (`recruit_zhiyu_push`, Mode B):
+   * - `execute: false` (default): 0 network writes, 0 disk writes; returns per-candidate Strategy 2 preview.
+   * - `execute: true`: enforces `confirmedByUser: true`, exit-code-4 `unknown`/in-progress/already-pushed locks,
+   *   Strategy 2 SHA-256 original attachment gate (all-or-nothing 0-network block), and Zhiyu OneID auth check
+   *   before executing the unified Strategy 2 push and syncing `TalentPoolStore` + `CaptureBatchStore` + SSE.
+   */
+  async previewOrExecuteBotPush(input: BotPushBatchInput): Promise<BotPushBatchResult> {
+    const uniqueReviewerIds = [
+      ...new Set(input.reviewerIds.map((r) => r.trim()).filter(Boolean))
+    ]
+    const explicitRoundId = input.roundId?.trim() || ''
+    const existingExplicitRound = explicitRoundId
+      ? await this.configStore.readRoundIfExists(explicitRoundId).catch(() => null)
+      : null
+
+    const initialInspections = await this.inspectCandidates(
+      input.platform,
+      input.candidateUids,
+      existingExplicitRound
+    )
+
+    const inferredJobTitle =
+      input.jobTitle?.trim() ||
+      existingExplicitRound?.jobContext.title ||
+      initialInspections.find((i) => i.jobTitle)?.jobTitle ||
+      '招聘筛选'
+
+    const effectiveRoundId =
+      explicitRoundId || buildDirectPushRoundId(input.platform, inferredJobTitle)
+
+    const existingRound =
+      existingExplicitRound ??
+      (await this.configStore.readRoundIfExists(effectiveRoundId).catch(() => null))
+
+    const inspections =
+      existingRound && !existingExplicitRound
+        ? await this.inspectCandidates(input.platform, input.candidateUids, existingRound)
+        : initialInspections
+
+    const canonicalUids = inspections.map((i) => i.canonicalUid)
+    const effectiveAccount = await this.resolveChannelAccount(input.platform, input.account)
+    const effectiveTitle =
+      input.title?.trim() ||
+      `${platformDisplayLabel(input.platform)}-${inferredJobTitle}-${effectiveRoundId}`
+    const effectiveRequestId =
+      input.requestId?.trim() ||
+      buildDeterministicPushRequestId({
+        platform: input.platform,
+        roundId: effectiveRoundId,
+        candidateUids: canonicalUids,
+        reviewerIds: uniqueReviewerIds
+      })
+
+    const authStatus = await this.zhiyuClient.getAuthStatus(false)
+    const zhiyuOrigin = this.zhiyuClient.getOrigin()
+
+    const readyCandidates: BotPushReadyCandidate[] = []
+    const missingOriginalCandidates: BotPushMissingOriginalCandidate[] = []
+    const lockedUnknownCandidates: BotPushLockedUnknownCandidate[] = []
+    const inProgressCandidates: BotPushInProgressCandidate[] = []
+    const alreadyPushedCandidates: BotPushAlreadyPushedCandidate[] = []
+
+    for (const item of inspections) {
+      if (item.pushState.status === 'unknown') {
+        lockedUnknownCandidates.push({
+          uid: item.canonicalUid,
+          requestedUid: item.requestedUid,
+          name: item.name,
+          requestId: item.pushState.requestId ?? null,
+          reason:
+            item.pushState.lastError ||
+            `候选人「${item.name}」处于推送未知态（退出码 4），已锁定原 requestId，禁止换键重发。`
+        })
+      } else if (item.pushState.status === 'pushing') {
+        inProgressCandidates.push({
+          uid: item.canonicalUid,
+          requestedUid: item.requestedUid,
+          name: item.name,
+          requestId: item.pushState.requestId ?? null
+        })
+      } else if (item.pushState.status === 'succeeded') {
+        const batchId = item.pushState.batchId ?? null
+        alreadyPushedCandidates.push({
+          uid: item.canonicalUid,
+          requestedUid: item.requestedUid,
+          name: item.name,
+          batchId,
+          batchUrl: batchId ? `${zhiyuOrigin}/batches/${encodeURIComponent(batchId)}` : null,
+          requestId: item.pushState.requestId ?? null
+        })
+      }
+
+      if (item.verifiedOriginal) {
+        if (item.pushState.status === 'not_pushed' || item.pushState.status === 'failed') {
+          readyCandidates.push({
+            uid: item.canonicalUid,
+            requestedUid: item.requestedUid,
+            name: item.name,
+            filename: item.verifiedOriginal.filename,
+            sha256: item.verifiedOriginal.sha256,
+            sizeBytes: item.verifiedOriginal.sizeBytes,
+            pushStatus: item.pushState.status
+          })
+        }
+      } else {
+        missingOriginalCandidates.push({
+          uid: item.canonicalUid,
+          requestedUid: item.requestedUid,
+          name: item.name,
+          reason:
+            item.missingReason || `候选人「${item.name}」缺少已核验的本人附件原件，禁止推送知遇。`,
+          detailCode: item.missingCode || 'ORIGINAL_ATTACHMENT_REQUIRED'
+        })
+      }
+    }
+
+    const canExecute =
+      authStatus.authenticated &&
+      missingOriginalCandidates.length === 0 &&
+      lockedUnknownCandidates.length === 0 &&
+      inProgressCandidates.length === 0 &&
+      alreadyPushedCandidates.length === 0 &&
+      readyCandidates.length > 0
+
+    const basePayload = {
+      platform: input.platform,
+      roundId: effectiveRoundId,
+      jobTitle: inferredJobTitle,
+      title: effectiveTitle,
+      account: effectiveAccount,
+      requestId: effectiveRequestId,
+      reviewerIds: uniqueReviewerIds,
+      zhiyuAuthenticated: authStatus.authenticated,
+      canExecute,
+      readyCandidates,
+      missingOriginalCandidates,
+      lockedUnknownCandidates,
+      inProgressCandidates,
+      alreadyPushedCandidates
+    }
+
+    // 1. Preview mode (default execute: false -> 0 network writes, 0 disk writes)
+    if (input.execute !== true) {
+      let nextStep = '所有候选人均具备已核验本人原件，确认后传 execute: true 且 confirmedByUser: true 即可推送知遇。'
+      if (!authStatus.authenticated) {
+        nextStep = ZHIYU_AUTH_REQUIRED_BOT_MESSAGE
+      } else if (lockedUnknownCandidates.length > 0) {
+        nextStep = '存在推送未知态（退出码 4）锁定候选人，严禁更换 requestId 重发，请先执行只读对账。'
+      } else if (missingOriginalCandidates.length > 0) {
+        nextStep =
+          readyCandidates.length > 0
+            ? '存在缺少已核验本人原件的候选人：请先向缺原件候选人索要并下载附件原件，或请示 HR 是否仅推送已就绪人选。'
+            : '全部待推候选人均缺少已核验的本人附件原件，请先向候选人索要并下载归档原件后再推知遇。'
+      } else if (alreadyPushedCandidates.length > 0) {
+        nextStep = '部分或全部候选人已推送至知遇，请勿重复提交；可直接复用既有批次链接。'
+      }
+      return {
+        ...basePayload,
+        ok: true,
+        mode: 'preview',
+        code: null,
+        message: `推送预览完成：就绪 ${readyCandidates.length} 人，缺原件 ${missingOriginalCandidates.length} 人，已推送 ${alreadyPushedCandidates.length} 人，未知态锁定 ${lockedUnknownCandidates.length} 人。`,
+        exitCode: null,
+        idempotent: false,
+        batchId: alreadyPushedCandidates[0]?.batchId ?? null,
+        batchUrl: alreadyPushedCandidates[0]?.batchUrl ?? null,
+        nextStep
+      }
+    }
+
+    // 2. Execute mode Hard Gate A: explicit user confirmation required
+    if (input.confirmedByUser !== true) {
+      return {
+        ...basePayload,
+        ok: false,
+        mode: 'blocked',
+        code: 'USER_CONFIRMATION_REQUIRED',
+        message:
+          '真实推送知遇前必须确认用户已在对话中明确指示上传知遇，并显式传入 confirmedByUser: true。',
+        exitCode: null,
+        idempotent: false,
+        batchId: null,
+        batchUrl: null,
+        nextStep: '请先向 HR 确认推送名单与面试官，获得明确指令后再传 confirmedByUser: true 执行。'
+      }
+    }
+
+    // 3. Execute mode Hard Gate B: transaction-level & candidate-level exit-code-4 unknown / pushing / idempotent replay
+    const existingTx = await this.configStore.readPushTransaction(effectiveRequestId).catch(() => null)
+    if (
+      (existingTx && existingTx.status === 'unknown' && existingTx.locked) ||
+      lockedUnknownCandidates.length > 0
+    ) {
+      const lockedReqId =
+        existingTx?.requestId ??
+        lockedUnknownCandidates[0]?.requestId ??
+        effectiveRequestId
+      return {
+        ...basePayload,
+        ok: false,
+        mode: 'blocked',
+        code: 'PUSH_LOCKED_UNKNOWN',
+        message: `请求 ${lockedReqId} 或目标候选人处于推送未知态（退出码 4），已锁定禁止更换 requestId 重发，请执行只读对账。`,
+        exitCode: 4,
+        idempotent: false,
+        requestId: lockedReqId,
+        batchId: null,
+        batchUrl: null,
+        nextStep: '禁止更换 requestId 重发；请在知遇平台或校准台核实批次并执行只读对账。'
+      }
+    }
+
+    if (
+      (existingTx && existingTx.status === 'pushing') ||
+      inProgressCandidates.length > 0
+    ) {
+      return {
+        ...basePayload,
+        ok: false,
+        mode: 'blocked',
+        code: 'PUSH_IN_PROGRESS',
+        message: '目标请求或候选人正在推送知遇中，请勿重复提交。',
+        exitCode: null,
+        idempotent: false,
+        batchId: null,
+        batchUrl: null,
+        nextStep: '请稍候片刻查看校准台或知遇批次状态，避免重复提交。'
+      }
+    }
+
+    // Exact same requestId already succeeded -> idempotent replay (0 duplicate network writes)
+    if (
+      existingTx &&
+      existingTx.status === 'succeeded' &&
+      existingTx.batchId &&
+      existingTx.platform === input.platform
+    ) {
+      const existingTxUidSet = new Set(existingTx.candidateUids)
+      const allCovered = inspections.every((item) =>
+        [...item.aliasSet].some((alias) => existingTxUidSet.has(alias))
+      )
+      if (allCovered) {
+        const batchUrl = `${zhiyuOrigin}/batches/${encodeURIComponent(existingTx.batchId)}`
+        return {
+          ...basePayload,
+          ok: true,
+          mode: 'idempotent_replay',
+          code: 'ALREADY_PUSHED',
+          message: `该请求已成功推送至知遇（批次 ${existingTx.batchId}），按同 requestId 幂等返回既有批次链接，未重复上传。`,
+          exitCode: 0,
+          idempotent: true,
+          requestId: existingTx.requestId,
+          batchId: existingTx.batchId,
+          batchUrl,
+          nextStep: `可直接将知遇批次链接（${batchUrl}）发给 HR 或面试官审阅。`
+        }
+      }
+    }
+
+    if (alreadyPushedCandidates.length > 0) {
+      const summary = alreadyPushedCandidates
+        .map((c) => `${c.name}（批次 ${c.batchId ?? '已记录'}）`)
+        .join('、')
+      return {
+        ...basePayload,
+        ok: false,
+        mode: 'blocked',
+        code: 'CANDIDATE_ALREADY_PUSHED',
+        message: `候选人已推送至知遇，已阻断防重复提交：${summary}。`,
+        exitCode: null,
+        idempotent: false,
+        batchId: alreadyPushedCandidates[0]?.batchId ?? null,
+        batchUrl: alreadyPushedCandidates[0]?.batchUrl ?? null,
+        nextStep: '请告知 HR 上述候选人已推送及既有批次编号；如仅需推送其余未推人选，请剔除已推候选人后重试。'
+      }
+    }
+
+    // 4. Execute mode Hard Gate C: Strategy 2 strict SHA-256 original attachment check (all-or-nothing, 0 network calls)
+    if (missingOriginalCandidates.length > 0) {
+      const missingNames = missingOriginalCandidates.map((c) => c.name).join('、')
+      return {
+        ...basePayload,
+        ok: false,
+        mode: 'blocked',
+        code: 'ORIGINAL_ATTACHMENT_REQUIRED',
+        message: `策略 2（严格原件模式）已阻断本次推送：${missingOriginalCandidates.length} 位候选人（${missingNames}）缺少已核验的本人附件原件或 SHA-256 校验未通过（0 网络写入）。`,
+        exitCode: null,
+        idempotent: false,
+        batchId: null,
+        batchUrl: null,
+        nextStep:
+          readyCandidates.length > 0
+            ? `已就绪 ${readyCandidates.length} 人、缺原件 ${missingOriginalCandidates.length} 人：请先向缺原件人选索要/下载原件，或请示 HR 是否先仅推已核原件的 ${readyCandidates.length} 位候选人。`
+            : '请先向上述候选人索要并下载归档本人 PDF/Word 附件原件后再发起知遇推送。'
+      }
+    }
+
+    // 5. Execute mode Hard Gate D: Zhiyu OneID auth check (0 network writes when unauthenticated)
+    if (!authStatus.authenticated) {
+      return {
+        ...basePayload,
+        ok: false,
+        mode: 'blocked',
+        code: 'ZHIYU_AUTH_REQUIRED',
+        message: ZHIYU_AUTH_REQUIRED_BOT_MESSAGE,
+        exitCode: null,
+        idempotent: false,
+        batchId: null,
+        batchUrl: null,
+        nextStep: '请引导 HR 在桌面端左侧「知遇」页完成一次 OneID 设备码授权后再重试推送。'
+      }
+    }
+
+    // 6. All gates passed -> materialize direct-push round if needed & execute unified Strategy 2 push
+    await this.materializeRoundForPush({
+      roundId: effectiveRoundId,
+      platform: input.platform,
+      jobTitle: inferredJobTitle,
+      inspections,
+      existingRound
+    })
+
+    try {
+      const pushed = await this.zhiyuClient.pushBatch({
+        roundId: effectiveRoundId,
+        platform: input.platform,
+        candidateUids: canonicalUids,
+        reviewerIds: uniqueReviewerIds,
+        account: effectiveAccount,
+        title: effectiveTitle,
+        reportMarkdown: input.reportMarkdown,
+        confirmedByUser: true,
+        requestId: effectiveRequestId
+      })
+      return {
+        ...basePayload,
+        ok: true,
+        mode: 'pushed',
+        code: null,
+        message: `已成功将 ${readyCandidates.length} 位候选人推送至知遇平台发起业务筛选（批次 ${pushed.transaction.batchId}）。`,
+        exitCode: 0,
+        idempotent: false,
+        requestId: pushed.transaction.requestId,
+        batchId: pushed.transaction.batchId,
+        batchUrl: pushed.batchUrl,
+        nextStep: pushed.batchUrl
+          ? `已同步更新校准台状态为「已推知遇」，可将批次链接（${pushed.batchUrl}）交付 HR。`
+          : '已同步更新校准台状态为「已推知遇」。'
+      }
+    } catch (err) {
+      if (err instanceof ZhiyuClientError) {
+        if (err.code === 'ZHIYU_AUTH_REQUIRED') {
+          return {
+            ...basePayload,
+            ok: false,
+            mode: 'blocked',
+            code: 'ZHIYU_AUTH_REQUIRED',
+            message: ZHIYU_AUTH_REQUIRED_BOT_MESSAGE,
+            exitCode: null,
+            idempotent: false,
+            zhiyuAuthenticated: false,
+            canExecute: false,
+            batchId: null,
+            batchUrl: null,
+            nextStep: '请引导 HR 在左侧「知遇」页重新完成一次设备码授权后再试。'
+          }
+        }
+        if (err.exitCode === 4 || err.code === 'ZHIYU_WRITE_UNKNOWN' || err.code === 'PUSH_TRANSACTION_LOCKED_UNKNOWN' || err.code === 'CANDIDATE_PUSH_LOCKED_UNKNOWN') {
+          return {
+            ...basePayload,
+            ok: false,
+            mode: 'unknown',
+            code: 'PUSH_LOCKED_UNKNOWN',
+            message: err.message,
+            exitCode: 4,
+            idempotent: false,
+            requestId: err.requestId ?? effectiveRequestId,
+            batchId: null,
+            batchUrl: null,
+            nextStep: '本次写入结果未知（退出码 4），已锁定原 requestId，严禁更换 requestId 重发；请稍后在知遇或校准台执行只读对账。'
+          }
+        }
+        return {
+          ...basePayload,
+          ok: false,
+          mode: 'blocked',
+          code: err.code,
+          message: err.message,
+          exitCode: err.exitCode ?? null,
+          idempotent: false,
+          batchId: null,
+          batchUrl: null,
+          nextStep: '请根据错误信息核实后重试，或引导 HR 在校准台确认。'
+        }
+      }
+      return {
+        ...basePayload,
+        ok: false,
+        mode: 'blocked',
+        code: 'ZHIYU_PUSH_FAILED',
+        message: err instanceof Error ? err.message : '推送知遇失败',
+        exitCode: null,
+        idempotent: false,
+        batchId: null,
+        batchUrl: null,
+        nextStep: '请稍后重试或引导 HR 在校准台核查。'
+      }
+    } finally {
+      await this.syncPostPushStores(effectiveRoundId, input.platform)
+    }
+  }
+}

@@ -102,7 +102,9 @@ describe('DSH Recruiting Tools (10 standard read-only/save tools)', () => {
       'recruit_channel_request_attachment',
       'recruit_channel_send',
       'recruit_channel_greet',
-      'recruit_channel_mark_read'
+      'recruit_channel_mark_read',
+      'recruit_zhiyu_reviewers',
+      'recruit_zhiyu_push'
     ])
 
     // recruit_liepin_cursors succeeds even while logged_out without acquiring channel mutex

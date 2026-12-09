@@ -58,6 +58,7 @@ import {
   type PushBatchResult,
   type ZhiyuClient
 } from './services/zhiyu-client.js'
+import { ZhiyuPushService } from './services/zhiyu-push-service.js'
 
 export const MAX_MOBILE_ATTACHMENT_BYTES = 30 * 1024 * 1024
 
@@ -85,6 +86,7 @@ export interface RecruitingHttpRouterDependencies {
   jobPromptGenerator?: JobPromptGenerator
   coordinator: ChannelSessionCoordinator
   zhiyuClient: ZhiyuClient
+  zhiyuPushService?: ZhiyuPushService
   cliRunner?: NodeCliRunner
   cliRuntimeManager?: CliRuntimeManager
   commissionRuntimeManager?: CommissionRuntimeManager
@@ -140,7 +142,7 @@ export const pushBatchBodySchema = z.object({
   platform: platformIdSchema.default('liepin'),
   candidateUids: z.array(z.string().min(1)).min(1),
   reviewerIds: z.array(z.string().min(1)).min(1),
-  account: z.string().min(1).default('liepin-account'),
+  account: z.string().min(1).optional(),
   title: z.string().optional(),
   jobTitle: z.string().min(1).max(200).optional(),
   reportMarkdown: z.string().optional(),
@@ -844,6 +846,15 @@ export function createRecruitingHttpRouter(
   const jobPromptGenerator =
     deps.jobPromptGenerator ?? new JobPromptGenerator({ talentPoolStore })
   const mobileRelayService = deps.mobileRelayService ?? new MobileRelayService({ configStore })
+  const zhiyuPushService =
+    deps.zhiyuPushService ??
+    new ZhiyuPushService({
+      configStore,
+      talentPoolStore,
+      captureBatchStore,
+      zhiyuClient,
+      coordinator
+    })
 
   return {
     handleRequest: async (req: HttpRequestLike): Promise<HttpResponseLike> => {
@@ -965,7 +976,7 @@ export function createRecruitingHttpRouter(
           }
           const q = (query.q ?? '').trim()
           const page = query.page ? Math.max(1, Number(query.page) || 1) : 1
-          const reviewers = await zhiyuClient.searchReviewers(q, page)
+          const reviewers = await zhiyuPushService.searchReviewersForHttp(q, page)
           return jsonOk({ ok: true, data: { reviewers } })
         }
 
@@ -1207,10 +1218,8 @@ export function createRecruitingHttpRouter(
 
         // 17. POST /api/recruiting/zhiyu/push
         if (method === 'POST' && cleanPath === '/api/recruiting/zhiyu/push') {
-          const { result } = await executeZhiyuPush(
-            { configStore, talentPoolStore, captureBatchStore, zhiyuClient },
-            req.body
-          )
+          const parsed = pushBatchBodySchema.parse(req.body)
+          const result = await zhiyuPushService.executePushForHttp(parsed)
           return jsonOk({ ok: true, data: result })
         }
 

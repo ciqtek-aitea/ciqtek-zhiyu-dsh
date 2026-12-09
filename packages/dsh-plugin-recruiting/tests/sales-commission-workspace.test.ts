@@ -245,7 +245,7 @@ afterEach(async () => {
 })
 
 describe('Sales Commission Specialist: 4-Layer Isolation, Dedicated File Workspace, Dual Lights & Skill Hot-Update', () => {
-  it('keeps ALL_RECRUITING_TOOL_NAMES 100% synced with all 33 registered recruiting tools', async () => {
+  it('keeps ALL_RECRUITING_TOOL_NAMES 100% synced with all 35 registered recruiting tools', async () => {
     const tmpDir = await makeTempDir('comm-tools-')
     const host = createRecruitingHostPlugin({
       hrWorkspace: tmpDir,
@@ -257,7 +257,7 @@ describe('Sales Commission Specialist: 4-Layer Isolation, Dedicated File Workspa
       .map((s) => s.name)
       .sort()
     expect([...ALL_RECRUITING_TOOL_NAMES].sort()).toEqual(registeredNames)
-    expect(ALL_RECRUITING_TOOL_NAMES.length).toBe(33)
+    expect(ALL_RECRUITING_TOOL_NAMES.length).toBe(35)
     host.dispose()
   })
 
@@ -733,7 +733,7 @@ describe('Sales Commission Specialist: 4-Layer Isolation, Dedicated File Workspa
     expect(upgraded.action).toBe('upgraded')
     expect(upgraded.botId).toBe('bot-stage1-xs')
     expect(upgraded.handle).toBe('xs')
-    expect(upgraded.deniedToolCount).toBe(33)
+    expect(upgraded.deniedToolCount).toBe(35)
     expect(upgraded.cordisWorkdirUpdated).toBe(true)
 
     // Verify dedicated persistent workspace directory & AGENTS.md created
@@ -755,7 +755,7 @@ describe('Sales Commission Specialist: 4-Layer Isolation, Dedicated File Workspa
     const xs = savedBots.bots.find((b) => b.id === 'bot-stage1-xs')
     expect(xs?.sessionId).toBe('sess-old-xs')
     expect(xs?.avatar).toEqual({ kind: 'initials', color: '#10b981', text: 'TC' })
-    expect(xs?.tools.deny).toHaveLength(33)
+    expect(xs?.tools.deny).toHaveLength(35)
     expect(xs?.skills.some((s) => s.name === DEFAULT_COMMISSION_SKILL_NAME && s.source === 'dsh')).toBe(
       true
     )
@@ -772,7 +772,7 @@ describe('Sales Commission Specialist: 4-Layer Isolation, Dedicated File Workspa
     const created = await mgr2.ensureCommissionBot()
     expect(created.action).toBe('created')
     expect(created.handle).toBe('commission')
-    expect(created.deniedToolCount).toBe(33)
+    expect(created.deniedToolCount).toBe(35)
   })
 
   it('exposes /api/recruiting/commission/* HTTP routes, identifies Commission Bot headers strictly, and renders CommissionConnectionsPanel cleanly', async () => {
@@ -804,7 +804,7 @@ describe('Sales Commission Specialist: 4-Layer Isolation, Dedicated File Workspa
     expect(ensureBody.ok).toBe(true)
     expect(ensureBody.action).toBe('created')
     expect(ensureBody.handle).toBe('commission')
-    expect(ensureBody.deniedToolCount).toBe(33)
+    expect(ensureBody.deniedToolCount).toBe(35)
 
     // 2. Fetch unified status via HTTP API
     const statusRes = await host.httpRouter.handleRequest({
