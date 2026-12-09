@@ -571,6 +571,26 @@ export function classifyLiepinSignal(
     }
   }
 
+  // Paginated reads (e.g. `recruit-boss conversations --limit N`) return exitCode=2 with
+  // `status: "partial"` / `RESULT_INCOMPLETE` alongside full valid `data` when more pages remain.
+  // Never misclassify a partial paginated read as `auth_required`!
+  const isPartialReadSuccess =
+    exitCode === 2 &&
+    (payload?.status === 'partial' || payloadCode === 'RESULT_INCOMPLETE') &&
+    payload?.data !== null &&
+    payload?.data !== undefined
+  if (isPartialReadSuccess) {
+    return {
+      exitCode: 2,
+      category: 'success',
+      kind: 'none',
+      isRiskBlocked: false,
+      isAuthLost: false,
+      code: 'PARTIAL_OK',
+      chineseReason: '已按上限返回当前页结果（可继续翻页）'
+    }
+  }
+
   const matchedAuthLost = exitCode === 2 || AUTH_LOST_PATTERNS.some((re) => re.test(inspectText))
   if (matchedAuthLost) {
     const isKickout = /-1701\b|-1401\b|被踢/.test(inspectText)
@@ -1286,6 +1306,119 @@ export function normalizeZhilianChannelInput(
   return top
 }
 
+const BOSS_TOP_LEVEL_KEYS = new Set([
+  'filters',
+  'keyword',
+  'keywords',
+  'query',
+  'jobId',
+  'encryptJobId',
+  'limit',
+  'maxPages',
+  'startPage',
+  'page',
+  'continuation'
+])
+
+/**
+ * Normalizes BOSS `recommend`/`search` JSON payloads so flat filter keys (e.g.
+ * `{ degree: '本科及以上', schoolLevel: '985', activeness: '30天内活跃' }`)
+ * are automatically placed inside `filters: { ... }` as `recruit-boss` expects.
+ */
+export function normalizeBossChannelInput(
+  rawInput: Record<string, unknown> | undefined
+): Record<string, unknown> | undefined {
+  if (!rawInput || typeof rawInput !== 'object' || Array.isArray(rawInput)) return undefined
+  const entries = Object.entries(rawInput).filter(([, v]) => v !== undefined)
+  if (entries.length === 0) return undefined
+
+  const top: Record<string, unknown> = {}
+  const mergedFilters: Record<string, unknown> = {}
+  if (rawInput.filters && typeof rawInput.filters === 'object' && !Array.isArray(rawInput.filters)) {
+    Object.assign(mergedFilters, rawInput.filters as Record<string, unknown>)
+  }
+
+  for (const [k, v] of entries) {
+    if (k === 'filters') continue
+    if (BOSS_TOP_LEVEL_KEYS.has(k)) {
+      top[k] = v
+    } else {
+      mergedFilters[k] = v
+    }
+  }
+
+  // Never allow jobId/encryptJobId inside filters (rejected by BOSS recommend/search validator)
+  delete mergedFilters.jobId
+  delete mergedFilters.encryptJobId
+
+  if (Object.keys(mergedFilters).length > 0) {
+    top.filters = mergedFilters
+  }
+  return Object.keys(top).length > 0 ? top : undefined
+}
+
+const FIFTYONEJOB_TOP_LEVEL_KEYS = new Set([
+  'filters',
+  'jobId',
+  'keyword',
+  'pageIndex',
+  'page',
+  'pageSize',
+  'limit',
+  'continuation',
+  'subConditionParam',
+  'platformRequestId',
+  'searchRequestId',
+  'exposures',
+  'endpoint',
+  'payload'
+])
+
+/**
+ * Normalizes 51job `recommend`/`search` JSON payloads so flat filter keys (e.g.
+ * `{ is985: true, is211: true, isFullTime: true }`) are automatically hoisted
+ * into `filters: { ... }` as `recruit-51job` `normalizeAcquisitionInput` expects.
+ */
+export function normalize51jobChannelInput(
+  mode: 'search' | 'recommend',
+  rawInput: Record<string, unknown> | undefined,
+  defaults: { keyword?: string; continuation?: string; limit?: number } = {}
+): Record<string, unknown> {
+  const inputObj =
+    rawInput && typeof rawInput === 'object' && !Array.isArray(rawInput) ? rawInput : {}
+  const top: Record<string, unknown> = {}
+  const mergedFilters: Record<string, unknown> = {}
+
+  if (inputObj.filters && typeof inputObj.filters === 'object' && !Array.isArray(inputObj.filters)) {
+    Object.assign(mergedFilters, inputObj.filters as Record<string, unknown>)
+  }
+
+  for (const [k, v] of Object.entries(inputObj)) {
+    if (v === undefined || k === 'filters') continue
+    if (FIFTYONEJOB_TOP_LEVEL_KEYS.has(k)) {
+      top[k] = v
+    } else if (mode === 'search' && (k === 'keywords' || k === 'query')) {
+      if (!top.keyword) top.keyword = String(v)
+    } else {
+      mergedFilters[k] = v
+    }
+  }
+
+  if (mode === 'search' && defaults.keyword && !top.keyword) {
+    top.keyword = defaults.keyword
+  }
+  if (defaults.continuation && !top.continuation) {
+    top.continuation = defaults.continuation
+  }
+  if (defaults.limit !== undefined && top.limit === undefined) {
+    top.limit = defaults.limit
+  }
+  if (Object.keys(mergedFilters).length > 0) {
+    top.filters = mergedFilters
+  }
+  return top
+}
+
 export function classifyPlatformSignal(
   platform: PlatformId,
   combinedText: string,
@@ -1726,8 +1859,9 @@ export class NodeCliRunner {
       if (params.startPage !== undefined) args.push('--start-page', String(params.startPage))
       if (params.resume === true) args.push('--resume')
       const bossTimeoutMs = this.resolvePlatformTimeoutMs('boss', 180_000)
-      if (params.input && Object.keys(params.input).length > 0) {
-        return withTempJsonInputFile('dsh-boss-recommend', params.input, (filePath) =>
+      const normalizedBossInput = normalizeBossChannelInput(params.input)
+      if (normalizedBossInput && Object.keys(normalizedBossInput).length > 0) {
+        return withTempJsonInputFile('dsh-boss-recommend', normalizedBossInput, (filePath) =>
           this.runChannelCommand<Record<string, unknown>>(
             'boss',
             [...args, '--input', filePath],
@@ -1757,9 +1891,10 @@ export class NodeCliRunner {
     }
 
     // 51job
-    const payload: Record<string, unknown> = { ...(params.input ?? {}) }
-    if (params.continuation) payload.continuation = params.continuation
-    if (params.limit !== undefined) payload.limit = params.limit
+    const payload = normalize51jobChannelInput('recommend', params.input, {
+      continuation: params.continuation,
+      limit: params.limit
+    })
     if (Object.keys(payload).length > 0) {
       return withTempJsonInputFile('dsh-51-recommend', payload, (filePath) => {
         const args = ['recommend', '--job-id', params.jobId, '--input', filePath]
@@ -1817,8 +1952,9 @@ export class NodeCliRunner {
       if (params.startPage !== undefined) args.push('--start-page', String(params.startPage))
       if (params.resume === true) args.push('--resume')
       const bossTimeoutMs = this.resolvePlatformTimeoutMs('boss', 180_000)
-      if (params.input && Object.keys(params.input).length > 0) {
-        return withTempJsonInputFile('dsh-boss-search', params.input, (filePath) =>
+      const normalizedBossInput = normalizeBossChannelInput(params.input)
+      if (normalizedBossInput && Object.keys(normalizedBossInput).length > 0) {
+        return withTempJsonInputFile('dsh-boss-search', normalizedBossInput, (filePath) =>
           this.runChannelCommand<Record<string, unknown>>(
             'boss',
             [...args, '--input', filePath],
@@ -1849,12 +1985,10 @@ export class NodeCliRunner {
     }
 
     // 51job
-    const payload: Record<string, unknown> = {
-      ...(params.input ?? {}),
-      ...(params.keyword && !params.input?.keyword && !params.input?.keywords
-        ? { keyword: params.keyword }
-        : {})
-    }
+    const payload = normalize51jobChannelInput('search', params.input, {
+      keyword: params.keyword,
+      limit: params.limit
+    })
     return withTempJsonInputFile('dsh-51-search', payload, (filePath) => {
       const args = ['search', '--job-id', jobId, '--input', filePath]
       if (params.resume === true) args.push('--resume')
@@ -2099,12 +2233,50 @@ export class NodeCliRunner {
     platform: PlatformId,
     params: ChannelInboxParams = {}
   ): Promise<CliExecutionResult<Record<string, unknown>>> {
+    if (platform === 'boss') {
+      // `recruit-boss inbox` strictly requires `--out <newFile>` inside BOSS `dataRoot` (`招聘档案/boss/...`)
+      const targetWs = params.workspaceDir
+        ? path.resolve(expandHomeDir(params.workspaceDir))
+        : this.hrWorkspace
+      const outDir = path.join(targetWs, '招聘档案', 'boss', 'runs', '_dsh-inbox')
+      await fs.mkdir(outDir, { recursive: true, mode: 0o700 }).catch(() => undefined)
+      const outFile = path.join(outDir, `inbox-${randomUUID()}.json`)
+      const args = ['inbox', '--out', outFile]
+      if (params.jobId?.trim()) args.push('--job-id', params.jobId.trim())
+      if (params.before?.trim()) args.push('--before', params.before.trim())
+      try {
+        const res = await this.runChannelCommand<Record<string, unknown>>('boss', args, {
+          workspaceDir: params.workspaceDir,
+          timeoutMs: this.resolvePlatformTimeoutMs('boss', 180_000)
+        })
+        if (res.ok) {
+          try {
+            const rawSnapshot = await fs.readFile(outFile, 'utf8')
+            const snapshot = JSON.parse(rawSnapshot) as Record<string, unknown>
+            if (snapshot && typeof snapshot === 'object') {
+              return {
+                ...res,
+                data: {
+                  ...(res.data ?? {}),
+                  ...snapshot
+                }
+              }
+            }
+          } catch {
+            // Keep stdout summary if snapshot file wasn't written (e.g. mocked executor in tests)
+          }
+        }
+        return res
+      } finally {
+        await fs.rm(outFile, { force: true }).catch(() => undefined)
+      }
+    }
+
     const tagCsv = joinCsvFilterValues(params.tag, params.tags)
     const contactCsv = joinCsvFilterValues(params.contact, params.contacts)
     const chatStatusCsv = joinCsvFilterValues(undefined, params.chatStatus)
-    const buildArgs = (inputFile?: string): string[] => {
-      const args = ['inbox']
-      if (inputFile) args.push('--input', inputFile)
+    const args = ['inbox']
+    if (platform === 'zhilian') {
       if (params.tab?.trim()) args.push('--tab', params.tab.trim())
       if (tagCsv) args.push('--tag', tagCsv)
       if (params.customLabel?.trim()) args.push('--custom-label', params.customLabel.trim())
@@ -2113,19 +2285,10 @@ export class NodeCliRunner {
       if (params.messageTime?.trim()) args.push('--message-time', params.messageTime.trim())
       if (chatStatusCsv) args.push('--chat-status', chatStatusCsv)
       if (params.before?.trim()) args.push('--before', params.before.trim())
-      if (params.resume === true) args.push('--resume')
-      return args
+    } else if (params.jobId?.trim()) {
+      args.push('--job-id', params.jobId.trim())
     }
-    const hasInput = Boolean(params.input && Object.keys(params.input).length > 0)
-    if (hasInput && params.input) {
-      return withTempJsonInputFile(`dsh-${platform}-inbox`, params.input, (filePath) =>
-        this.runChannelCommand<Record<string, unknown>>(platform, buildArgs(filePath), {
-          workspaceDir: params.workspaceDir,
-          timeoutMs: this.resolvePlatformTimeoutMs(platform, 180_000)
-        })
-      )
-    }
-    return this.runChannelCommand<Record<string, unknown>>(platform, buildArgs(), {
+    return this.runChannelCommand<Record<string, unknown>>(platform, args, {
       workspaceDir: params.workspaceDir,
       timeoutMs: this.resolvePlatformTimeoutMs(platform, 180_000)
     })
@@ -2160,6 +2323,46 @@ export class NodeCliRunner {
       )
     }
 
+    // Platform-strict flag routing (matches each CLI's exact `conversations --help` contract)
+    if (platform === 'boss') {
+      const args = ['conversations']
+      if (params.jobId?.trim()) args.push('--job-id', params.jobId.trim())
+      const rawLimit =
+        params.pageSize ??
+        (typeof params.input?.limit === 'number' ? params.input.limit : undefined)
+      if (rawLimit !== undefined) args.push('--limit', String(rawLimit))
+      const rawOffset =
+        typeof params.input?.offset === 'number'
+          ? params.input.offset
+          : params.page !== undefined && params.page > 1 && rawLimit !== undefined
+            ? (params.page - 1) * rawLimit
+            : undefined
+      if (rawOffset !== undefined) args.push('--offset', String(rawOffset))
+      return this.runChannelCommand<Record<string, unknown>>('boss', args, {
+        workspaceDir: params.workspaceDir,
+        timeoutMs: this.resolvePlatformTimeoutMs('boss', 180_000)
+      })
+    }
+
+    if (platform === 'liepin' || platform === '51job') {
+      const args = ['conversations']
+      if (params.jobId?.trim()) args.push('--job-id', params.jobId.trim())
+      const hasInput = Boolean(params.input && Object.keys(params.input).length > 0)
+      if (hasInput && params.input) {
+        return withTempJsonInputFile(`dsh-${platform}-conv`, params.input, (filePath) =>
+          this.runChannelCommand<Record<string, unknown>>(
+            platform,
+            [...args, '--input', filePath],
+            { workspaceDir: params.workspaceDir }
+          )
+        )
+      }
+      return this.runChannelCommand<Record<string, unknown>>(platform, args, {
+        workspaceDir: params.workspaceDir
+      })
+    }
+
+    // zhilian: full companion subcommands (`list` / `count` / `search` / `quick-greetings`) & flags
     const tagCsv = joinCsvFilterValues(params.tag, params.tags)
     const contactCsv = joinCsvFilterValues(params.contact, params.contacts)
     const chatStatusCsv = joinCsvFilterValues(undefined, params.chatStatus)
@@ -2184,7 +2387,6 @@ export class NodeCliRunner {
         if (action === 'list') {
           if (params.page !== undefined) args.push('--page', String(params.page))
           if (params.pageSize !== undefined) args.push('--page-size', String(params.pageSize))
-          if (params.resume === true) args.push('--resume')
         }
       } else if (action === 'search') {
         if (params.keyword?.trim()) args.push('--keyword', params.keyword.trim())
@@ -2202,16 +2404,14 @@ export class NodeCliRunner {
 
     const hasInput = Boolean(params.input && Object.keys(params.input).length > 0)
     if (hasInput && params.input) {
-      return withTempJsonInputFile(`dsh-${platform}-conv`, params.input, (filePath) =>
-        this.runChannelCommand<Record<string, unknown>>(platform, buildArgs(filePath), {
-          workspaceDir: params.workspaceDir,
-          timeoutMs: this.resolvePlatformTimeoutMs(platform, 180_000)
+      return withTempJsonInputFile('dsh-zhilian-conv', params.input, (filePath) =>
+        this.runChannelCommand<Record<string, unknown>>('zhilian', buildArgs(filePath), {
+          workspaceDir: params.workspaceDir
         })
       )
     }
-    return this.runChannelCommand<Record<string, unknown>>(platform, buildArgs(), {
-      workspaceDir: params.workspaceDir,
-      timeoutMs: this.resolvePlatformTimeoutMs(platform, 180_000)
+    return this.runChannelCommand<Record<string, unknown>>('zhilian', buildArgs(), {
+      workspaceDir: params.workspaceDir
     })
   }
 
@@ -2225,14 +2425,52 @@ export class NodeCliRunner {
       workspaceDir?: string
     } = {}
   ): Promise<CliExecutionResult<Record<string, unknown>>> {
+    // BOSS `history` accepts ONLY `--uid`, `--src`, `--max-pages` (NO `--input`)
+    if (platform === 'boss') {
+      const targetUid =
+        params.uid?.trim() ||
+        params.candidateRef?.trim() ||
+        (typeof params.input?.uid === 'string' ? params.input.uid.trim() : '') ||
+        (typeof params.input?.userId === 'string' ? params.input.userId.trim() : '')
+      const args = ['history']
+      if (targetUid) args.push('--uid', targetUid)
+      if (params.input?.src !== undefined) args.push('--src', String(params.input.src))
+      if (params.input?.maxPages !== undefined) {
+        args.push('--max-pages', String(params.input.maxPages))
+      }
+      return this.runChannelCommand<Record<string, unknown>>('boss', args, {
+        workspaceDir: params.workspaceDir,
+        timeoutMs: this.resolvePlatformTimeoutMs('boss', 120_000)
+      })
+    }
+
+    // Zhilian `history` strictly accepts `['userId', 'sessionType', 'endTime']` (rejects `uid` as UNKNOWN_INPUT_FIELD)
+    if (platform === 'zhilian') {
+      const zlInput: Record<string, unknown> = {}
+      const userId =
+        (typeof params.input?.userId === 'string' && params.input.userId.trim()) ||
+        params.uid?.trim() ||
+        params.candidateRef?.trim() ||
+        (typeof params.input?.uid === 'string' && params.input.uid.trim()) ||
+        ''
+      if (userId) zlInput.userId = userId
+      if (typeof params.input?.sessionType === 'string' && params.input.sessionType.trim()) {
+        zlInput.sessionType = params.input.sessionType.trim()
+      }
+      if (params.input?.endTime !== undefined) {
+        zlInput.endTime = params.input.endTime
+      }
+      return withTempJsonInputFile('dsh-zhilian-hist', zlInput, (filePath) =>
+        this.runChannelCommand<Record<string, unknown>>('zhilian', ['history', '--input', filePath], {
+          workspaceDir: params.workspaceDir
+        })
+      )
+    }
+
+    // liepin / 51job: support `--candidate-ref` + optional `--input`
+    const args = ['history']
+    if (params.candidateRef?.trim()) args.push('--candidate-ref', params.candidateRef.trim())
     const mergedInput: Record<string, unknown> = { ...(params.input ?? {}) }
-    if (params.candidateRef && !mergedInput.candidateRef) {
-      mergedInput.candidateRef = params.candidateRef
-    }
-    if (params.uid && !mergedInput.userId && !mergedInput.uid) {
-      mergedInput.userId = params.uid
-      mergedInput.uid = params.uid
-    }
     if (params.sessionId && !mergedInput.sessionId) {
       mergedInput.sessionId = params.sessionId
     }
@@ -2240,17 +2478,13 @@ export class NodeCliRunner {
       return withTempJsonInputFile(`dsh-${platform}-hist`, mergedInput, (filePath) =>
         this.runChannelCommand<Record<string, unknown>>(
           platform,
-          ['history', '--input', filePath],
-          {
-            workspaceDir: params.workspaceDir,
-            timeoutMs: this.resolvePlatformTimeoutMs(platform, 120_000)
-          }
+          [...args, '--input', filePath],
+          { workspaceDir: params.workspaceDir }
         )
       )
     }
-    return this.runChannelCommand<Record<string, unknown>>(platform, ['history'], {
-      workspaceDir: params.workspaceDir,
-      timeoutMs: this.resolvePlatformTimeoutMs(platform, 120_000)
+    return this.runChannelCommand<Record<string, unknown>>(platform, args, {
+      workspaceDir: params.workspaceDir
     })
   }
 

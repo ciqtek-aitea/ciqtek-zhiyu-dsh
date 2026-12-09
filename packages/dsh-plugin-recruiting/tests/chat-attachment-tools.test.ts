@@ -282,10 +282,8 @@ describe('Complete Native Chat & Original Attachment Tools', () => {
       input: { endTime: 1733640000 }
     })) as { ok: boolean; data: Record<string, unknown> }
     expect(histRes.ok).toBe(true)
-    expect(capturedHistInput).toMatchObject({
+    expect(capturedHistInput).toEqual({
       userId: 'u_conv_1',
-      uid: 'u_conv_1',
-      sessionId: 'sess_c1',
       endTime: 1733640000
     })
     expect((await captureBatchStore.listCaptureBatches()).batches).toHaveLength(0)
