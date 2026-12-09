@@ -57,7 +57,7 @@ export interface BotListReviewersResult {
 }
 
 export interface HttpPushBatchInput {
-  roundId: string
+  roundId?: string | null
   platform: PlatformId
   candidateUids: string[]
   reviewerIds: string[]
@@ -777,16 +777,34 @@ export class ZhiyuPushService {
    * direct-push round materialization, dynamic platform account resolution, and post-push store sync.
    */
   async executePushForHttp(input: HttpPushBatchInput): Promise<PushBatchResult> {
-    const existingRound = await this.configStore.readRoundIfExists(input.roundId).catch(() => null)
-    const inspections = await this.inspectCandidates(
+    const explicitRoundId = input.roundId?.trim() || ''
+    const existingExplicitRound = explicitRoundId
+      ? await this.configStore.readRoundIfExists(explicitRoundId).catch(() => null)
+      : null
+    const initialInspections = await this.inspectCandidates(
       input.platform,
       input.candidateUids,
-      existingRound
+      existingExplicitRound
     )
+    const inferredJobTitle =
+      input.jobTitle?.trim() ||
+      existingExplicitRound?.jobContext?.title?.trim() ||
+      initialInspections.find((i) => i.jobTitle)?.jobTitle?.trim() ||
+      '招聘筛选'
+    const resolvedRoundId =
+      explicitRoundId || buildDirectPushRoundId(input.platform, inferredJobTitle)
+    const existingRound =
+      resolvedRoundId === explicitRoundId
+        ? existingExplicitRound
+        : await this.configStore.readRoundIfExists(resolvedRoundId).catch(() => null)
+    const inspections =
+      resolvedRoundId === explicitRoundId
+        ? initialInspections
+        : await this.inspectCandidates(input.platform, input.candidateUids, existingRound)
     await this.materializeRoundForPush({
-      roundId: input.roundId,
+      roundId: resolvedRoundId,
       platform: input.platform,
-      jobTitle: input.jobTitle,
+      jobTitle: inferredJobTitle,
       inspections,
       existingRound
     })
@@ -795,7 +813,7 @@ export class ZhiyuPushService {
 
     try {
       return await this.zhiyuClient.pushBatch({
-        roundId: input.roundId,
+        roundId: resolvedRoundId,
         platform: input.platform,
         candidateUids: canonicalUids.length > 0 ? canonicalUids : input.candidateUids,
         reviewerIds: input.reviewerIds,
@@ -806,7 +824,7 @@ export class ZhiyuPushService {
         requestId: input.requestId
       })
     } finally {
-      await this.syncPostPushStores(input.roundId, input.platform)
+      await this.syncPostPushStores(resolvedRoundId, input.platform)
     }
   }
 

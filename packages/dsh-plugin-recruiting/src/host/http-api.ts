@@ -818,6 +818,7 @@ export async function executeZhiyuPush(
   try {
     const result = await zhiyuClient.pushBatch({
       ...parsed,
+      account: parsed.account?.trim() || `${parsed.platform}-account`,
       roundId: resolvedRoundId
     })
     return {
