@@ -174,7 +174,8 @@ const CONTROLLED_CHAT_WRITE_SUBCOMMANDS = new Set([
   'send',
   'send-message',
   'request-attachment',
-  'mark-read'
+  'mark-read',
+  'communication-mark-read'
 ])
 
 const THROTTLED_READ_SUBCOMMANDS = new Set(['recommend', 'search', 'resume', 'download'])
@@ -1449,6 +1450,7 @@ export class NodeCliRunner {
   private readonly platformQueues = new Map<PlatformId, Promise<void>>()
   private readonly activeAbortControllers = new Map<PlatformId, AbortController>()
   private readonly lastThrottledRunByPlatform = new Map<PlatformId, number>()
+  private readonly zhilianAttachmentEvidenceMap = new Map<string, string>()
 
   constructor(options: NodeCliRunnerOptions) {
     this.nodeBinaryPath = options.nodeBinaryPath || 'node'
@@ -1822,7 +1824,7 @@ export class NodeCliRunner {
   ): Promise<CliExecutionResult<Record<string, unknown>>> {
     return this.runChannelCommand<Record<string, unknown>>(platform, ['search', 'schema'], {
       workspaceDir,
-      skipWorkspaceFlag: platform === 'zhilian' || platform === 'boss' || platform === '51job'
+      skipWorkspaceFlag: true
     })
   }
 
@@ -1932,9 +1934,33 @@ export class NodeCliRunner {
     const jobId = (params.jobId ?? '').trim()
 
     if (platform === 'liepin') {
+      const mergedLiepinInput: Record<string, unknown> = { ...(params.input ?? {}) }
+      if (typeof mergedLiepinInput.keyword === 'string') {
+        if (!mergedLiepinInput.keywords && mergedLiepinInput.keyword.trim()) {
+          mergedLiepinInput.keywords = mergedLiepinInput.keyword.trim()
+        }
+        delete mergedLiepinInput.keyword
+      }
+      if (typeof mergedLiepinInput.query === 'string') {
+        if (!mergedLiepinInput.keywords && mergedLiepinInput.query.trim()) {
+          mergedLiepinInput.keywords = mergedLiepinInput.query.trim()
+        }
+        delete mergedLiepinInput.query
+      }
+      if (params.keyword?.trim() && !mergedLiepinInput.keywords) {
+        mergedLiepinInput.keywords = params.keyword.trim()
+      }
+      if (
+        !params.resume &&
+        mergedLiepinInput.curPage === undefined &&
+        mergedLiepinInput.continuation === undefined &&
+        mergedLiepinInput.keywords
+      ) {
+        mergedLiepinInput.curPage = 0
+      }
       return this.search({
         jobId,
-        input: params.input ?? (params.keyword ? { keywords: params.keyword, curPage: 0 } : {}),
+        input: mergedLiepinInput,
         resume: params.resume,
         workspaceDir: params.workspaceDir
       })
@@ -2010,11 +2036,18 @@ export class NodeCliRunner {
     }
   ): Promise<CliExecutionResult<Record<string, unknown>>> {
     if (platform === 'liepin') {
+      const effectiveRequestId =
+        params.requestId?.trim() ||
+        (typeof params.input?.requestId === 'string' && params.input.requestId.trim()
+          ? params.input.requestId.trim()
+          : params.execute === true
+            ? `req_${randomUUID()}`
+            : undefined)
       const payload: Record<string, unknown> = {
         ...(params.input ?? {}),
         ...(params.candidateRef ? { candidateRef: params.candidateRef } : {}),
         ...(params.jobId ? { jobId: params.jobId } : {}),
-        ...(params.requestId ? { requestId: params.requestId } : {})
+        ...(effectiveRequestId ? { requestId: effectiveRequestId } : {})
       }
       return this.resume({
         input: payload,
@@ -2046,12 +2079,34 @@ export class NodeCliRunner {
     }
 
     if (platform === 'zhilian') {
-      const zhilianInput: Record<string, unknown> = {
-        ...(params.input ?? {}),
-        ...(params.jobId && !params.input?.jobNumber ? { jobNumber: params.jobId } : {}),
-        ...(params.candidateRef && !params.input?.resumeNumber
-          ? { resumeNumber: params.candidateRef }
-          : {})
+      // Strictly whitelist `recruit-zhilian api list` resume parameters (prevents UNKNOWN_INPUT_FIELD)
+      const raw = params.input ?? {}
+      const zhilianInput: Record<string, unknown> = {}
+      const allowedResumeKeys = [
+        'jobNumber',
+        'resumeNumber',
+        'resumeLanguage',
+        'resumeK',
+        'resumeT',
+        'context',
+        'sourceEvidence',
+        'sourceIndex'
+      ] as const
+      for (const k of allowedResumeKeys) {
+        if (raw[k] !== undefined) zhilianInput[k] = raw[k]
+      }
+      if (!zhilianInput.jobNumber) {
+        const jn = params.jobId?.trim() || (typeof raw.jobId === 'string' ? raw.jobId.trim() : '')
+        if (jn) zhilianInput.jobNumber = jn
+      }
+      if (!zhilianInput.resumeNumber) {
+        const rn =
+          params.candidateRef?.trim() ||
+          (typeof raw.candidateRef === 'string' ? raw.candidateRef.trim() : '')
+        if (rn) zhilianInput.resumeNumber = rn
+      }
+      if (zhilianInput.resumeLanguage === undefined && raw.language !== undefined) {
+        zhilianInput.resumeLanguage = raw.language
       }
       return withTempJsonInputFile('dsh-zl-resume', zhilianInput, (filePath) =>
         this.runChannelCommand<Record<string, unknown>>(
@@ -2064,10 +2119,17 @@ export class NodeCliRunner {
 
     // 51job: single-candidate `resume` ONLY (NEVER `resume-batch`)
     const hasInputObj = Boolean(params.input && Object.keys(params.input).length > 0)
+    const effective51ReqId =
+      params.requestId?.trim() ||
+      (typeof params.input?.requestId === 'string' && params.input.requestId.trim()
+        ? params.input.requestId.trim()
+        : params.execute === true
+          ? `req_${randomUUID()}`
+          : undefined)
     const buildArgs = (inputFile?: string) => {
       const args = ['resume']
       if (inputFile) args.push('--input', inputFile)
-      if (params.requestId) args.push('--request-id', params.requestId)
+      if (effective51ReqId && !params.input?.requestId) args.push('--request-id', effective51ReqId)
       if (params.jobId) args.push('--job-id', params.jobId)
       if (params.candidateRef) args.push('--candidate-ref', params.candidateRef)
       if (params.execute === true) args.push('--execute')
@@ -2144,9 +2206,9 @@ export class NodeCliRunner {
           workspaceDir: params.workspaceDir
         })
       }
-      return this.attachments({
-        candidateRef: params.candidateRef,
-        attachmentMessageId: params.attachmentMessageId,
+      return this.channelConversations('liepin', {
+        jobId: params.jobId,
+        input: params.input,
         workspaceDir: params.workspaceDir
       })
     }
@@ -2178,17 +2240,60 @@ export class NodeCliRunner {
     }
 
     if (platform === 'zhilian') {
-      const payload = params.input ?? {
-        ...(params.jobId ? { jobNumber: params.jobId } : {}),
-        ...(params.candidateRef ? { resumeNumber: params.candidateRef } : {})
+      // Strictly whitelist `attachment-info` params: ['jobNumber', 'resumeNumber', 'language', 'attachmentId']
+      // AND persist unredacted `--out` evidence file so subsequent `zhilian download` can verify signed URL.
+      const raw = params.input ?? {}
+      const payload: Record<string, unknown> = {}
+      const jobNumber =
+        (typeof raw.jobNumber === 'string' && raw.jobNumber.trim()) ||
+        params.jobId?.trim() ||
+        (typeof raw.jobId === 'string' && raw.jobId.trim()) ||
+        ''
+      const resumeNumber =
+        (typeof raw.resumeNumber === 'string' && raw.resumeNumber.trim()) ||
+        params.candidateRef?.trim() ||
+        (typeof raw.candidateRef === 'string' && raw.candidateRef.trim()) ||
+        ''
+      const language = raw.language ?? raw.resumeLanguage
+      const attachmentId =
+        raw.attachmentId ??
+        params.attachmentMessageId ??
+        (typeof raw.attachmentMessageId === 'string' ? raw.attachmentMessageId : undefined)
+      if (jobNumber) payload.jobNumber = jobNumber
+      if (resumeNumber) payload.resumeNumber = resumeNumber
+      if (language !== undefined) payload.language = language
+      if (attachmentId !== undefined) payload.attachmentId = String(attachmentId)
+
+      const targetWs = params.workspaceDir
+        ? path.resolve(expandHomeDir(params.workspaceDir))
+        : this.hrWorkspace
+      const evidenceDir = path.join(targetWs, '招聘档案', 'zhilian', 'runs', '_dsh-evidence')
+      if (this.executor === defaultCommandExecutor) {
+        await fs.mkdir(evidenceDir, { recursive: true, mode: 0o700 }).catch(() => undefined)
       }
-      return withTempJsonInputFile('dsh-zl-att', payload, (filePath) =>
+      const evidenceFile = path.join(evidenceDir, `att-${randomUUID()}.json`)
+
+      const res = await withTempJsonInputFile('dsh-zl-att', payload, (filePath) =>
         this.runChannelCommand<Record<string, unknown>>(
           'zhilian',
-          ['attachments', '--input', filePath],
+          ['attachments', '--input', filePath, '--out', evidenceFile],
           { workspaceDir: params.workspaceDir }
         )
       )
+      if (res.ok) {
+        if (payload.attachmentId) {
+          this.zhilianAttachmentEvidenceMap.set(String(payload.attachmentId), evidenceFile)
+        }
+        return {
+          ...res,
+          data: {
+            ...(res.data ?? {}),
+            sourceEvidence: evidenceFile,
+            ...(payload.attachmentId ? { attachmentId: String(payload.attachmentId) } : {})
+          }
+        }
+      }
+      return res
     }
 
     // 51job
@@ -2285,9 +2390,8 @@ export class NodeCliRunner {
       if (params.messageTime?.trim()) args.push('--message-time', params.messageTime.trim())
       if (chatStatusCsv) args.push('--chat-status', chatStatusCsv)
       if (params.before?.trim()) args.push('--before', params.before.trim())
-    } else if (params.jobId?.trim()) {
-      args.push('--job-id', params.jobId.trim())
     }
+    // Note: `liepin` and `51job` `inbox` are `available: false` and reject `--job-id` before returning CAPABILITY_UNAVAILABLE.
     return this.runChannelCommand<Record<string, unknown>>(platform, args, {
       workspaceDir: params.workspaceDir,
       timeoutMs: this.resolvePlatformTimeoutMs(platform, 180_000)
@@ -2309,6 +2413,26 @@ export class NodeCliRunner {
     params: ChannelConversationsParams = {}
   ): Promise<CliExecutionResult<Record<string, unknown>>> {
     const action: ChannelConversationsAction = params.action ?? 'list'
+    if (platform !== 'zhilian' && action !== 'list') {
+      const label = platform === 'boss' ? 'BOSS直聘' : platform === 'liepin' ? '猎聘' : '前程无忧'
+      const msg = `${label} CLI 仅支持 conversations 列表查询（action="list"），不支持 "${action}" 子命令。`
+      const signal = classifyPlatformSignal(platform, `CAPABILITY_UNAVAILABLE: ${msg}`, 3, {
+        ok: false,
+        error: { code: 'CAPABILITY_UNAVAILABLE', message: msg }
+      })
+      return {
+        ok: false,
+        exitCode: 3,
+        category: signal.category,
+        data: null,
+        errorCode: 'CAPABILITY_UNAVAILABLE',
+        errorMessage: msg,
+        rawStdout: '',
+        rawStderr: msg,
+        signal,
+        durationMs: 0
+      }
+    }
     if (action === 'schema') {
       return this.channelConversationsSchema(platform, params.workspaceDir)
     }
@@ -2499,33 +2623,127 @@ export class NodeCliRunner {
       workspaceDir?: string
     } = {}
   ): Promise<CliExecutionResult<Record<string, unknown>>> {
-    const mergedInput: Record<string, unknown> = { ...(params.input ?? {}) }
+    const raw = params.input ?? {}
+    const targetWs = params.workspaceDir
+      ? path.resolve(expandHomeDir(params.workspaceDir))
+      : this.hrWorkspace
+
+    // BOSS `download`: `--uid VALUE [--src N] [--max-pages N] [--attachment-index N] --download-out FILE` (NO `--input`, NO `--execute`)
+    if (platform === 'boss') {
+      const targetUid =
+        params.uid?.trim() ||
+        params.candidateRef?.trim() ||
+        (typeof raw.uid === 'string' && raw.uid.trim()) ||
+        (typeof raw.candidateRef === 'string' && raw.candidateRef.trim()) ||
+        ''
+      let downloadOut = params.out?.trim() || (typeof raw.downloadOut === 'string' ? raw.downloadOut.trim() : '')
+      if (!downloadOut) {
+        const outDir = path.join(targetWs, '招聘档案', 'boss', '附件简历', '_dsh')
+        if (this.executor === defaultCommandExecutor) {
+          await fs.mkdir(outDir, { recursive: true, mode: 0o700 }).catch(() => undefined)
+        }
+        const safeUid = (targetUid || 'unknown').replace(/[^a-zA-Z0-9._-]/g, '_')
+        downloadOut = path.join(outDir, `original__${safeUid}__${randomUUID().slice(0, 8)}.bin`)
+      }
+      const args = ['download']
+      if (targetUid) args.push('--uid', targetUid)
+      if (raw.src !== undefined) args.push('--src', String(raw.src))
+      if (raw.maxPages !== undefined) args.push('--max-pages', String(raw.maxPages))
+      if (raw.attachmentIndex !== undefined) {
+        args.push('--attachment-index', String(raw.attachmentIndex))
+      }
+      args.push('--download-out', downloadOut)
+      const res = await this.runChannelCommand<Record<string, unknown>>('boss', args, {
+        workspaceDir: params.workspaceDir,
+        timeoutMs: this.resolvePlatformTimeoutMs('boss', 180_000)
+      })
+      if (res.ok) {
+        return {
+          ...res,
+          data: {
+            ...(res.data ?? {}),
+            savedPath:
+              (typeof res.data?.savedPath === 'string' && res.data.savedPath) ||
+              (typeof res.data?.downloadOut === 'string' && res.data.downloadOut) ||
+              downloadOut
+          }
+        }
+      }
+      return res
+    }
+
+    // Zhilian `download`: `--input DOWNLOAD.json --out NEW_FILE` where DOWNLOAD.json has ONLY `{ sourceEvidence, attachmentId }` (NO `--execute`)
+    if (platform === 'zhilian') {
+      const attachmentId =
+        raw.attachmentId !== undefined
+          ? String(raw.attachmentId)
+          : raw.attachmentMessageId !== undefined
+            ? String(raw.attachmentMessageId)
+            : ''
+      const sourceEvidence =
+        (typeof raw.sourceEvidence === 'string' && raw.sourceEvidence.trim()) ||
+        (attachmentId ? this.zhilianAttachmentEvidenceMap.get(attachmentId) : undefined) ||
+        ''
+      const zlInput: Record<string, unknown> = {}
+      if (sourceEvidence) zlInput.sourceEvidence = sourceEvidence
+      if (attachmentId) zlInput.attachmentId = attachmentId
+      let outFile = params.out?.trim() || ''
+      if (!outFile) {
+        const outDir = path.join(targetWs, '招聘档案', 'zhilian', '附件简历', '_dsh')
+        if (this.executor === defaultCommandExecutor) {
+          await fs.mkdir(outDir, { recursive: true, mode: 0o700 }).catch(() => undefined)
+        }
+        const safeAtt = (attachmentId || 'att').replace(/[^a-zA-Z0-9._-]/g, '_')
+        outFile = path.join(outDir, `${safeAtt}-${randomUUID().slice(0, 8)}.bin`)
+      }
+      const res = await withTempJsonInputFile('dsh-zhilian-dl', zlInput, (filePath) =>
+        this.runChannelCommand<Record<string, unknown>>(
+          'zhilian',
+          ['download', '--input', filePath, '--out', outFile],
+          { workspaceDir: params.workspaceDir }
+        )
+      )
+      if (res.ok) {
+        return {
+          ...res,
+          data: {
+            ...(res.data ?? {}),
+            savedPath:
+              (typeof res.data?.savedPath === 'string' && res.data.savedPath) ||
+              (typeof res.data?.outputPath === 'string' && res.data.outputPath) ||
+              outFile
+          }
+        }
+      }
+      return res
+    }
+
+    // liepin / 51job: support `--input`, `--request-id`, `--execute` (liepin has NO `--out` flag!)
+    const shouldExecute =
+      params.execute === true || (platform === 'liepin' && params.execute !== false)
+    const mergedInput: Record<string, unknown> = { ...raw }
     if (params.candidateRef && !mergedInput.candidateRef) {
       mergedInput.candidateRef = params.candidateRef
     }
-    if (params.uid && !mergedInput.uid && !mergedInput.userId) {
-      mergedInput.uid = params.uid
+    if (shouldExecute && !mergedInput.requestId) {
+      mergedInput.requestId = `req_${randomUUID()}`
     }
     const buildArgs = (inputFile?: string): string[] => {
       const args = ['download']
       if (inputFile) args.push('--input', inputFile)
-      if (params.out) args.push('--out', params.out)
-      if (params.execute === true || (platform === 'liepin' && params.execute !== false)) {
-        args.push('--execute')
-      }
+      if (platform === '51job' && params.out?.trim()) args.push('--out', params.out.trim())
+      if (shouldExecute) args.push('--execute')
       return args
     }
     if (Object.keys(mergedInput).length > 0) {
       return withTempJsonInputFile(`dsh-${platform}-dl`, mergedInput, (filePath) =>
         this.runChannelCommand<Record<string, unknown>>(platform, buildArgs(filePath), {
-          workspaceDir: params.workspaceDir,
-          timeoutMs: this.resolvePlatformTimeoutMs(platform, 180_000)
+          workspaceDir: params.workspaceDir
         })
       )
     }
     return this.runChannelCommand<Record<string, unknown>>(platform, buildArgs(), {
-      workspaceDir: params.workspaceDir,
-      timeoutMs: this.resolvePlatformTimeoutMs(platform, 180_000)
+      workspaceDir: params.workspaceDir
     })
   }
 
@@ -2539,8 +2757,119 @@ export class NodeCliRunner {
       workspaceDir?: string
     } = {}
   ): Promise<CliExecutionResult<Record<string, unknown>>> {
+    if (platform === '51job' && subcommand === 'mark-read') {
+      const msg = '前程无忧（51job）CLI 不支持 mark-read 命令。'
+      const signal = classifyPlatformSignal('51job', `CAPABILITY_UNAVAILABLE: ${msg}`, 3, {
+        ok: false,
+        error: { code: 'CAPABILITY_UNAVAILABLE', message: msg }
+      })
+      return {
+        ok: false,
+        exitCode: 3,
+        category: signal.category,
+        data: null,
+        errorCode: 'CAPABILITY_UNAVAILABLE',
+        errorMessage: msg,
+        rawStdout: '',
+        rawStderr: msg,
+        signal,
+        durationMs: 0
+      }
+    }
+
     const effectiveRequestId =
       params.requestId?.trim() || (params.execute === true ? `req_${randomUUID()}` : undefined)
+
+    // Zhilian controlled writes:
+    // - `mark-read` is a subcommand of `communication` (`communication mark-read`)
+    // - Preview (`execute !== true`) MUST NOT pass `--request-id`
+    // - Execute (`execute === true`) requires `--plan PLAN.json --execute --request-id ID`
+    if (platform === 'zhilian') {
+      const cmdTokens =
+        subcommand === 'mark-read' ? ['communication', 'mark-read'] : [subcommand]
+      const rawInput = params.input ?? {}
+      const existingPlan =
+        typeof rawInput.plan === 'string' && rawInput.plan.trim() ? rawInput.plan.trim() : null
+
+      if (params.execute !== true) {
+        if (existingPlan) {
+          return this.runChannelCommand<Record<string, unknown>>(
+            'zhilian',
+            [...cmdTokens, '--plan', existingPlan],
+            {
+              workspaceDir: params.workspaceDir,
+              allowControlledChatWrite: true
+            }
+          )
+        }
+        const hasInput = Object.keys(rawInput).length > 0
+        if (hasInput) {
+          return withTempJsonInputFile(`dsh-zhilian-${subcommand}`, rawInput, (filePath) =>
+            this.runChannelCommand<Record<string, unknown>>(
+              'zhilian',
+              [...cmdTokens, '--input', filePath],
+              {
+                workspaceDir: params.workspaceDir,
+                allowControlledChatWrite: true
+              }
+            )
+          )
+        }
+        return this.runChannelCommand<Record<string, unknown>>('zhilian', cmdTokens, {
+          workspaceDir: params.workspaceDir,
+          allowControlledChatWrite: true
+        })
+      }
+
+      // Execute path: use provided `--plan` or run mandatory Step 1 offline preview `--out PLAN.json` first
+      if (existingPlan) {
+        return this.runChannelCommand<Record<string, unknown>>(
+          'zhilian',
+          [...cmdTokens, '--plan', existingPlan, '--execute', '--request-id', effectiveRequestId!],
+          {
+            workspaceDir: params.workspaceDir,
+            allowControlledChatWrite: true
+          }
+        )
+      }
+
+      const targetWs = params.workspaceDir
+        ? path.resolve(expandHomeDir(params.workspaceDir))
+        : this.hrWorkspace
+      const planDir = path.join(targetWs, '招聘档案', 'zhilian', 'runs', '_dsh-plans')
+      if (this.executor === defaultCommandExecutor) {
+        await fs.mkdir(planDir, { recursive: true, mode: 0o700 }).catch(() => undefined)
+      }
+      const planFile = path.join(planDir, `${subcommand}-${effectiveRequestId}.plan.json`)
+
+      const planRes = await withTempJsonInputFile(
+        `dsh-zhilian-${subcommand}`,
+        rawInput,
+        (filePath) =>
+          this.runChannelCommand<Record<string, unknown>>(
+            'zhilian',
+            [...cmdTokens, '--input', filePath, '--out', planFile],
+            {
+              workspaceDir: params.workspaceDir,
+              allowControlledChatWrite: true
+            }
+          )
+      )
+      if (!planRes.ok) {
+        await fs.rm(planFile, { force: true }).catch(() => undefined)
+        return planRes
+      }
+
+      return this.runChannelCommand<Record<string, unknown>>(
+        'zhilian',
+        [...cmdTokens, '--plan', planFile, '--execute', '--request-id', effectiveRequestId!],
+        {
+          workspaceDir: params.workspaceDir,
+          allowControlledChatWrite: true
+        }
+      )
+    }
+
     const buildArgs = (inputFile?: string): string[] => {
       const args: string[] = [subcommand]
       if (inputFile) args.push('--input', inputFile)
@@ -2635,7 +2964,9 @@ export class NodeCliRunner {
     const second = (subArgs[1] ?? '').trim().toLowerCase()
     const composite = second ? `${first}-${second}` : first
     const isControlledWriteAllowed =
-      options.allowControlledChatWrite === true && CONTROLLED_CHAT_WRITE_SUBCOMMANDS.has(first)
+      options.allowControlledChatWrite === true &&
+      (CONTROLLED_CHAT_WRITE_SUBCOMMANDS.has(first) ||
+        CONTROLLED_CHAT_WRITE_SUBCOMMANDS.has(composite))
     if (
       !isControlledWriteAllowed &&
       (FORBIDDEN_MVP_SUBCOMMANDS.has(first) || FORBIDDEN_MVP_SUBCOMMANDS.has(composite))
@@ -2699,9 +3030,16 @@ export class NodeCliRunner {
       const explicitPlatformSessionPath = this.platformSessionPaths.get(platform)
       const sessionExtraEnv: Record<string, string> = { ...(options.extraEnv ?? {}) }
       if (platform === 'boss') {
-        const bossSessionPath =
-          explicitPlatformSessionPath ??
-          (!process.env.BOSS_SESSION_CACHE ? defaultPlatformSessionPath('boss') : undefined)
+        let bossSessionPath = explicitPlatformSessionPath
+        if (!bossSessionPath && !process.env.BOSS_SESSION_CACHE) {
+          const fallbackBoss = defaultPlatformSessionPath('boss')
+          try {
+            await fs.access(fallbackBoss)
+            bossSessionPath = fallbackBoss
+          } catch {
+            // Do not override workspace `runtime.sessionCache` with a nonexistent fallback file
+          }
+        }
         if (bossSessionPath && !sessionExtraEnv.BOSS_SESSION_CACHE) {
           sessionExtraEnv.BOSS_SESSION_CACHE = bossSessionPath
         }

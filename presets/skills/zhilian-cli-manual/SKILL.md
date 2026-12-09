@@ -142,8 +142,8 @@ description: 智联招聘（zhilian）27 原生工具与 recruit-zhilian CLI 精
   - 未读快捷入口：`recruit_channel_inbox({ platform: "zhilian", jobId })`
 - **读聊天记录**：`recruit_channel_history({ platform: "zhilian", uid: "<userId>" })`
 - **查并下载本人附件原件**：
-  1. `recruit_channel_attachments({ platform: "zhilian", jobId: "<jobNumber>", candidateRef: "<resumeNumber>" })`
-  2. 发现附件后调用 `recruit_channel_download({ platform: "zhilian", candidateRef: "<resumeNumber>", execute: true })` → 自动归档至校准台，解锁知遇推送门禁。
+  1. 先从 `history` 中的 `type 177` 附件消息拿到 `attachmentId` 与 `language`（通常 `1`），再调 `recruit_channel_attachments({ platform: "zhilian", jobId: "<jobNumber>", candidateRef: "<resumeNumber>", input: { language: 1, attachmentId: "<attachmentId>" } })`（插件会自动落盘未脱敏 `sourceEvidence` 证据文件）。
+  2. 接着调用 `recruit_channel_download({ platform: "zhilian", uid: "<userId>", input: { attachmentId: "<attachmentId>", sourceEvidence: "<上步返回的 sourceEvidence>" } })` → 自动下载校验 SHA-256 并归档至校准台，解锁知遇推送门禁。
 
 ### 5. 沟通写入（仅当明确授权触达时执行）
 - **前置硬门禁**：必须已读完并归档该候选人的完整在线简历全文，否则禁止 `recruit_channel_greet`。
