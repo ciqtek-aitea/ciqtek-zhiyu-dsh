@@ -1,3 +1,5 @@
+import { createHash } from 'node:crypto'
+import fsSync from 'node:fs'
 import fs from 'node:fs/promises'
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import { z } from 'zod'
@@ -13,10 +15,14 @@ import {
 } from '../shared/schemas.js'
 import type {
   CandidateDecision,
+  CaptureBatchListResponse,
+  CaptureBatchView,
   JobPromptListResponse,
   JobPromptPlatform,
   PlatformId,
-  ReviewRoundFile
+  ReviewCandidate,
+  ReviewRoundFile,
+  SourcingChannel
 } from '../shared/types.js'
 import { executeWithPreExecuteGuard } from './guard-policy.js'
 import { CaptureBatchStore } from './services/capture-batch-store.js'
@@ -43,8 +49,17 @@ import { MobileRelayError, MobileRelayService } from './services/mobile-relay-se
 import type { CommandExecutor, NodeCliRunner } from './services/node-cli-runner.js'
 import { redactSecrets } from './services/secret-store.js'
 import { ingestDiscoveredWorkspaceCaptureDirs } from './services/shell-resume-ingestor.js'
-import { TalentPoolStore } from './services/talent-pool-store.js'
-import { ZhiyuClientError, type ZhiyuClient } from './services/zhiyu-client.js'
+import {
+  TalentPoolStore,
+  type ResolvedArchivedAttachment
+} from './services/talent-pool-store.js'
+import {
+  ZhiyuClientError,
+  type PushBatchResult,
+  type ZhiyuClient
+} from './services/zhiyu-client.js'
+
+export const MAX_MOBILE_ATTACHMENT_BYTES = 30 * 1024 * 1024
 
 export interface HttpRequestLike {
   method: string
@@ -58,6 +73,7 @@ export interface HttpResponseLike {
   headers: Record<string, string>
   body: unknown
   rawBody?: Buffer
+  streamAttachment?: ResolvedArchivedAttachment
 }
 
 export interface RecruitingHttpRouterDependencies {
@@ -109,7 +125,7 @@ const zhiyuAuthPollBodySchema = z.object({
   deviceCode: z.string().min(1)
 })
 
-const patchCandidateBodySchema = z.object({
+export const patchCandidateBodySchema = z.object({
   decision: z.enum(['recommend', 'review', 'reject']).optional(),
   draftReason: z.string().optional(),
   aiDecision: z.enum(['recommend', 'review', 'reject']).optional(),
@@ -119,8 +135,8 @@ const patchCandidateBodySchema = z.object({
   platform: platformIdSchema.optional()
 })
 
-const pushBatchBodySchema = z.object({
-  roundId: z.string().min(1),
+export const pushBatchBodySchema = z.object({
+  roundId: z.string().nullable().optional(),
   platform: platformIdSchema.default('liepin'),
   candidateUids: z.array(z.string().min(1)).min(1),
   reviewerIds: z.array(z.string().min(1)).min(1),
@@ -145,7 +161,11 @@ const cliUpdateBodySchema = z
   })
   .default({})
 
-function jsonOk(body: unknown, status = 200, extraHeaders: Record<string, string> = {}): HttpResponseLike {
+export function jsonOk(
+  body: unknown,
+  status = 200,
+  extraHeaders: Record<string, string> = {}
+): HttpResponseLike {
   return {
     status,
     headers: {
@@ -157,7 +177,7 @@ function jsonOk(body: unknown, status = 200, extraHeaders: Record<string, string
   }
 }
 
-function jsonError(
+export function jsonError(
   status: number,
   code: string,
   message: string,
@@ -186,7 +206,7 @@ function parsePlatformParam(raw: string): PlatformId {
   return platformIdSchema.parse(decodeURIComponent(raw))
 }
 
-function mapErrorToResponse(err: unknown): HttpResponseLike {
+export function mapErrorToResponse(err: unknown): HttpResponseLike {
   if (err instanceof z.ZodError) {
     return jsonError(400, 'VALIDATION_ERROR', err.issues.map((i) => i.message).join('；'), {
       issues: err.issues
@@ -265,6 +285,552 @@ function buildInlineContentDisposition(filename: string): string {
       .trim() || 'attachment'
   const encodedUtf8 = encodeURIComponent(filename)
   return `inline; filename="${asciiFallback}"; filename*=UTF-8''${encodedUtf8}`
+}
+
+function stableShortHashHex(input: string): string {
+  let hash = 0x811c9dc5
+  for (let i = 0; i < input.length; i += 1) {
+    hash ^= input.charCodeAt(i)
+    hash = Math.imul(hash, 0x01000193)
+  }
+  return (hash >>> 0).toString(16).padStart(8, '0')
+}
+
+export function buildHostDirectPushRoundId(
+  platform: PlatformId,
+  jobTitle?: string | null
+): string {
+  const normalizedJob = (jobTitle ?? '').trim().replace(/\s+/g, ' ').toLowerCase()
+  const suffix = normalizedJob ? stableShortHashHex(normalizedJob) : 'general'
+  return `direct-push-${platform}-${suffix}`
+}
+
+function etagMatchesIfNoneMatch(
+  headerValue: string | string[] | undefined,
+  etag: string
+): boolean {
+  if (!headerValue) return false
+  const raw = Array.isArray(headerValue) ? headerValue.join(',') : headerValue
+  if (!raw.trim()) return false
+  for (const part of raw.split(',')) {
+    const token = part.trim()
+    if (!token) continue
+    if (token === '*') return true
+    const normalized = token.replace(/^W\//i, '').trim()
+    if (normalized === etag) return true
+  }
+  return false
+}
+
+async function computeFileSha256Streaming(filePath: string): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const hash = createHash('sha256')
+    const stream = fsSync.createReadStream(filePath)
+    stream.on('data', (chunk) => {
+      hash.update(chunk)
+    })
+    stream.on('end', () => resolve(hash.digest('hex')))
+    stream.on('error', reject)
+  })
+}
+
+function sendAttachmentJsonError(
+  res: ServerResponse,
+  status: number,
+  code: string,
+  message: string
+): void {
+  if (res.headersSent) return
+  res.writeHead(status, {
+    'content-type': 'application/json; charset=utf-8',
+    'cache-control': 'private, no-store',
+    'x-content-type-options': 'nosniff'
+  })
+  res.end(
+    JSON.stringify({
+      ok: false,
+      code,
+      error: message
+    })
+  )
+}
+
+/**
+ * Shared streaming attachment helper for both main desktop `http-api.ts` and `RecruitingMobileBridge`.
+ * Enforces 1B..30MB size guard (413 ATTACHMENT_TOO_LARGE), ETag `"sha256-..."` / `If-None-Match` 304,
+ * and `fs.createReadStream` output with FD-leak cleanup on client abort.
+ */
+export async function streamVerifiedAttachment(
+  req: IncomingMessage,
+  res: ServerResponse,
+  resolved: ResolvedArchivedAttachment
+): Promise<void> {
+  let stat: Awaited<ReturnType<typeof fs.stat>>
+  try {
+    stat = await fs.stat(resolved.filePath)
+  } catch {
+    sendAttachmentJsonError(res, 404, 'ATTACHMENT_NOT_FOUND', '附件原件不存在或不可读取。')
+    return
+  }
+
+  if (!stat.isFile()) {
+    sendAttachmentJsonError(res, 404, 'ATTACHMENT_NOT_FOUND', '附件原件路径无效。')
+    return
+  }
+
+  if (stat.size < 1) {
+    sendAttachmentJsonError(res, 422, 'ATTACHMENT_SIZE_INVALID', '附件原件为空文件，无法预览。')
+    return
+  }
+
+  if (stat.size > MAX_MOBILE_ATTACHMENT_BYTES) {
+    sendAttachmentJsonError(
+      res,
+      413,
+      'ATTACHMENT_TOO_LARGE',
+      `附件原件超过 30MB 上限（当前 ${(stat.size / (1024 * 1024)).toFixed(1)} MB），不支持流式预览。`
+    )
+    return
+  }
+
+  let sha256 = (resolved.sha256 || '').trim().toLowerCase()
+  if (!/^[a-f0-9]{64}$/.test(sha256)) {
+    try {
+      sha256 = await computeFileSha256Streaming(resolved.filePath)
+    } catch {
+      sendAttachmentJsonError(res, 500, 'ATTACHMENT_UNREADABLE', '读取附件原件失败。')
+      return
+    }
+  }
+
+  const etag = `"sha256-${sha256}"`
+  const ifNoneMatch = req.headers?.['if-none-match']
+  if (etagMatchesIfNoneMatch(ifNoneMatch, etag)) {
+    res.writeHead(304, {
+      etag,
+      'x-attachment-sha256': sha256,
+      'cache-control': 'private, no-store',
+      'x-content-type-options': 'nosniff'
+    })
+    res.end()
+    return
+  }
+
+  const responseHeaders: Record<string, string> = {
+    'content-type': resolved.mimeType || 'application/octet-stream',
+    'content-length': String(stat.size),
+    'content-disposition': buildInlineContentDisposition(resolved.filename),
+    etag,
+    'x-attachment-sha256': sha256,
+    'cache-control': 'private, no-store',
+    'x-content-type-options': 'nosniff'
+  }
+
+  const supportsStreamingPipe =
+    typeof (res as unknown as { write?: unknown }).write === 'function' &&
+    typeof (res as unknown as { on?: unknown }).on === 'function'
+
+  if (!supportsStreamingPipe) {
+    // Compatibility path for minimal unit-test ServerResponse fakes that only implement writeHead/end
+    const chunks: Buffer[] = []
+    const readStream = fsSync.createReadStream(resolved.filePath)
+    const onReqClose = () => {
+      if ((req as { aborted?: boolean; destroyed?: boolean }).aborted || req.socket?.destroyed) {
+        if (!readStream.destroyed) readStream.destroy()
+      }
+    }
+    req.on?.('close', onReqClose)
+    try {
+      for await (const chunk of readStream) {
+        chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk))
+      }
+      res.writeHead(200, responseHeaders)
+      res.end(Buffer.concat(chunks))
+    } catch {
+      sendAttachmentJsonError(res, 500, 'ATTACHMENT_UNREADABLE', '流式读取附件原件失败。')
+    } finally {
+      req.off?.('close', onReqClose)
+    }
+    return
+  }
+
+  res.writeHead(200, responseHeaders)
+
+  await new Promise<void>((resolve) => {
+    let settled = false
+    const readStream = fsSync.createReadStream(resolved.filePath)
+    const finish = () => {
+      if (settled) return
+      settled = true
+      req.off?.('aborted', onAbort)
+      req.off?.('close', onReqClose)
+      res.off?.('close', onResClose)
+      res.off?.('finish', finish)
+      resolve()
+    }
+    const onAbort = () => {
+      if (!readStream.destroyed) {
+        readStream.destroy()
+      }
+      finish()
+    }
+    const onReqClose = () => {
+      // In Node 18+, IncomingMessage emits 'close' after reading an empty GET body;
+      // only destroy the file stream if the client actually aborted or socket closed prematurely.
+      if (
+        ((req as { aborted?: boolean }).aborted || req.socket?.destroyed) &&
+        !res.writableEnded
+      ) {
+        onAbort()
+      }
+    }
+    const onResClose = () => {
+      if (!res.writableEnded) {
+        onAbort()
+      } else {
+        finish()
+      }
+    }
+
+    req.on?.('aborted', onAbort)
+    req.on?.('close', onReqClose)
+    res.on?.('close', onResClose)
+    res.on?.('finish', finish)
+    readStream.on('error', () => {
+      if (!res.writableEnded) {
+        res.destroy?.()
+      }
+      finish()
+    })
+    readStream.pipe(res)
+  })
+}
+
+function stripCandidateRawResumeText(candidate: ReviewCandidate): ReviewCandidate {
+  if (candidate.rawResumeText === undefined) return candidate
+  const copy = { ...candidate }
+  delete copy.rawResumeText
+  return copy
+}
+
+export function filterAndProjectCaptureBatches(
+  list: CaptureBatchListResponse,
+  query: Record<string, string | undefined> = {},
+  options: { stripRawResumeText?: boolean } = {}
+): CaptureBatchListResponse & { unreviewedCount: number; jobs: string[] } {
+  const stripRaw = options.stripRawResumeText ?? true
+
+  // Compute global `jobs` dropdown options & `unreviewedCount` badge across all batches
+  const jobCounts = new Map<string, number>()
+  const unreviewedKeys = new Set<string>()
+  for (const batch of list.batches) {
+    const batchJob = batch.jobTitle?.trim()
+    if (batchJob && batch.candidates.length === 0) {
+      jobCounts.set(batchJob, jobCounts.get(batchJob) ?? 0)
+    }
+    for (const c of batch.candidates) {
+      const jt = (c.jobTitle ?? batch.jobTitle ?? '').trim()
+      if (jt) {
+        jobCounts.set(jt, (jobCounts.get(jt) ?? 0) + 1)
+      }
+      const verdict = c.humanVerdict
+      if (!verdict || verdict === 'unreviewed') {
+        const plat = c.platform ?? batch.platform
+        unreviewedKeys.add(`${plat}:${c.uid}`)
+      }
+    }
+  }
+  const jobs = [...jobCounts.entries()]
+    .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0], 'zh-CN'))
+    .map(([title]) => title)
+  const unreviewedCount = unreviewedKeys.size
+
+  const platformParam = (query.platform ?? '').trim().toLowerCase()
+  const platformFilter: PlatformId | null =
+    platformParam === 'liepin' ||
+    platformParam === 'boss' ||
+    platformParam === 'zhilian' ||
+    platformParam === '51job'
+      ? platformParam
+      : null
+
+  const jobTitleRaw = (query.jobTitle ?? '').trim()
+  const jobTitleFilter = jobTitleRaw && jobTitleRaw.toLowerCase() !== 'all' ? jobTitleRaw : null
+
+  const sourceRaw = (query.sourceChannel ?? query.sourcingChannel ?? '').trim().toLowerCase()
+  const sourceFilter: SourcingChannel | null =
+    sourceRaw === 'recommend' || sourceRaw === 'search' || sourceRaw === 'im' ? sourceRaw : null
+
+  const hasOriginalRaw = (query.hasOriginal ?? '').trim().toLowerCase()
+  const hasOriginalFilter: boolean | null =
+    hasOriginalRaw === '1' || hasOriginalRaw === 'true'
+      ? true
+      : hasOriginalRaw === '0' || hasOriginalRaw === 'false'
+        ? false
+        : null
+
+  const calibrationRaw = (query.calibration ?? '').trim().toLowerCase()
+  const calibrationFilter =
+    calibrationRaw && calibrationRaw !== 'all' ? calibrationRaw : null
+
+  const searchQ = (query.q ?? '').trim().toLowerCase()
+
+  const limitNum = query.limit ? Number(query.limit) : NaN
+  const limitFilter =
+    Number.isFinite(limitNum) && limitNum > 0 ? Math.min(200, Math.trunc(limitNum)) : null
+
+  const hasNarrowingFilter = Boolean(
+    jobTitleFilter ||
+      sourceFilter ||
+      hasOriginalFilter !== null ||
+      calibrationFilter ||
+      searchQ
+  )
+
+  const filteredBatches: CaptureBatchView[] = []
+  const uniqueFilteredKeys = new Set<string>()
+  let totalBatchEntries = 0
+
+  for (const batch of list.batches) {
+    if (platformFilter && batch.platform !== platformFilter) {
+      continue
+    }
+
+    const matchedCandidates: ReviewCandidate[] = []
+    for (const c of batch.candidates) {
+      const candPlatform = c.platform ?? batch.platform
+      if (platformFilter && candPlatform !== platformFilter) continue
+
+      if (jobTitleFilter) {
+        const candJob = (c.jobTitle ?? batch.jobTitle ?? '').trim()
+        if (candJob !== jobTitleFilter) continue
+      }
+
+      if (sourceFilter && c.sourcingChannel !== sourceFilter) continue
+
+      if (hasOriginalFilter !== null) {
+        const hasVerifiedOriginal =
+          c.attachment.kind === 'original_attachment' && c.attachment.verified === true
+        if (hasVerifiedOriginal !== hasOriginalFilter) continue
+      }
+
+      if (calibrationFilter) {
+        const verdict = c.humanVerdict ?? 'unreviewed'
+        if (calibrationFilter === 'unreviewed' || calibrationFilter === 'pending') {
+          if (verdict !== 'unreviewed') continue
+        } else if (calibrationFilter === 'reviewed') {
+          if (verdict === 'unreviewed') continue
+        } else if (calibrationFilter === 'rejected' || calibrationFilter === 'mismatch') {
+          if (verdict !== 'false_positive') continue
+        } else if (verdict !== calibrationFilter) {
+          continue
+        }
+      }
+
+      if (searchQ) {
+        const haystack = [
+          c.name,
+          c.jobTitle,
+          batch.jobTitle,
+          c.currentTitle,
+          c.company,
+          c.education,
+          c.city,
+          c.summary,
+          c.draftReason,
+          c.calibrationNote,
+          ...c.evidence.map((e) => `${e.claim} ${e.sourceQuote}`),
+          ...c.gaps
+        ]
+          .filter(Boolean)
+          .join(' ')
+          .toLowerCase()
+        if (!haystack.includes(searchQ)) continue
+      }
+
+      const projected = stripRaw ? stripCandidateRawResumeText(c) : c
+      matchedCandidates.push(projected)
+      uniqueFilteredKeys.add(`${candPlatform}:${c.uid}`)
+    }
+
+    if (matchedCandidates.length === 0) {
+      if (hasNarrowingFilter || batch.status !== 'running') {
+        continue
+      }
+    }
+
+    totalBatchEntries += matchedCandidates.length
+    filteredBatches.push({
+      ...batch,
+      candidateCount: matchedCandidates.length,
+      candidates: matchedCandidates
+    })
+
+    if (limitFilter !== null && filteredBatches.length >= limitFilter) {
+      break
+    }
+  }
+
+  return {
+    batches: filteredBatches,
+    totalUniqueCandidates: uniqueFilteredKeys.size,
+    totalBatchEntries,
+    unreviewedCount,
+    jobs
+  }
+}
+
+export async function executeZhiyuPush(
+  deps: {
+    configStore: ConfigStore
+    talentPoolStore: TalentPoolStore
+    captureBatchStore: CaptureBatchStore
+    zhiyuClient: ZhiyuClient
+  },
+  rawBody: unknown
+): Promise<{ result: PushBatchResult; resolvedRoundId: string; platform: PlatformId; candidateUids: string[] }> {
+  const parsed = pushBatchBodySchema.parse(rawBody)
+  const { configStore, talentPoolStore, captureBatchStore, zhiyuClient } = deps
+
+  let inferredJobTitle = parsed.jobTitle?.trim() || ''
+  let resolvedRoundId = (parsed.roundId ?? '').trim()
+
+  if (!resolvedRoundId) {
+    if (!inferredJobTitle) {
+      for (const targetUid of parsed.candidateUids) {
+        const detail = await talentPoolStore
+          .getTalentPoolCandidate(targetUid, parsed.platform)
+          .catch(() => null)
+        if (detail?.profile.latestJobTitle) {
+          inferredJobTitle = detail.profile.latestJobTitle
+          break
+        }
+      }
+    }
+    resolvedRoundId = buildHostDirectPushRoundId(parsed.platform, inferredJobTitle || null)
+  }
+
+  // Support direct push for verified-attachment candidates captured via IM / ledger (`roundId === null`):
+  // materialize missing candidates into `resolvedRoundId` from TalentPoolStore while strictly keeping
+  // all Strategy 2 hard gates (genuine verified original attachment file + SHA-256 + pushState locks)
+  // AND preserving any existing `humanVerdict` / `calibrationNote` without tampering.
+  const existingRound = await configStore.readRoundIfExists(resolvedRoundId).catch(() => null)
+  const existingUidSet = new Set((existingRound?.candidates ?? []).map((c) => c.uid))
+  const missingUids = parsed.candidateUids.filter((u) => !existingUidSet.has(u))
+  if (missingUids.length > 0) {
+    const materializedCandidates: ReviewRoundFile['candidates'] = []
+    if (!inferredJobTitle && existingRound?.jobContext.title) {
+      inferredJobTitle = existingRound.jobContext.title
+    }
+    for (const targetUid of missingUids) {
+      const detail = await talentPoolStore
+        .getTalentPoolCandidate(targetUid, parsed.platform)
+        .catch(() => null)
+      if (!detail) continue
+      const resolvedAtt = await talentPoolStore
+        .resolveArchivedAttachment(targetUid, parsed.platform)
+        .catch(() => null)
+      const profile = detail.profile
+      if (!inferredJobTitle && profile.latestJobTitle) {
+        inferredJobTitle = profile.latestJobTitle
+      }
+      const attachment = resolvedAtt
+        ? {
+            kind: 'original_attachment' as const,
+            verified: true,
+            localPath: resolvedAtt.filePath,
+            sha256: resolvedAtt.sha256,
+            filename: resolvedAtt.filename,
+            sizeBytes: resolvedAtt.sizeBytes
+          }
+        : {
+            kind: 'none' as const,
+            verified: false,
+            localPath: null,
+            sha256: null,
+            filename: null
+          }
+      const preservedPushState = profile.latestPushState
+        ? { ...profile.latestPushState }
+        : { status: 'not_pushed' as const, requestId: null, batchId: null }
+      materializedCandidates.push({
+        uid: targetUid,
+        name: profile.name || targetUid,
+        platform: parsed.platform,
+        decision: profile.latestDecision ?? 'recommend',
+        score: profile.latestScore ?? 0,
+        summary:
+          profile.latestSummary || '已归档本人附件原件（HR 审阅原件确认直推知遇）',
+        evidence: [],
+        gaps: [],
+        draftReason:
+          profile.latestCalibrationNote ||
+          profile.latestDraftReason ||
+          'HR 已审阅本人原始附件并确认推荐推送知遇',
+        ...(profile.latestAiDecision ? { aiDecision: profile.latestAiDecision } : {}),
+        ...(profile.latestHumanVerdict ? { humanVerdict: profile.latestHumanVerdict } : {}),
+        ...(profile.latestCalibrationNote != null
+          ? { calibrationNote: profile.latestCalibrationNote }
+          : {}),
+        sourcingChannel: profile.sourcingChannel ?? 'im',
+        attachment,
+        pushState: preservedPushState,
+        ...(profile.currentTitle ? { currentTitle: profile.currentTitle } : {}),
+        ...(profile.company ? { company: profile.company } : {}),
+        ...(profile.salary ? { salary: profile.salary } : {}),
+        ...(profile.experienceYears ? { experienceYears: profile.experienceYears } : {}),
+        ...(profile.education ? { education: profile.education } : {}),
+        ...(profile.city ? { city: profile.city } : {}),
+        hasArchivedOriginalResume: profile.hasOriginalResume,
+        originalResumeSha256: profile.originalResumeSha256,
+        originalResumeCharCount: profile.originalResumeCharCount,
+        originalResumeArchivedAt: profile.originalResumeArchivedAt,
+        roundId: resolvedRoundId,
+        jobTitle: profile.latestJobTitle ?? (inferredJobTitle || '招聘筛选')
+      })
+    }
+
+    if (materializedCandidates.length > 0) {
+      const effectiveJobTitle = inferredJobTitle || '招聘筛选'
+      const nextRound: ReviewRoundFile = existingRound
+        ? {
+            ...existingRound,
+            updatedAt: new Date().toISOString(),
+            candidates: [...existingRound.candidates, ...materializedCandidates]
+          }
+        : {
+            schemaVersion: 1,
+            platform: parsed.platform,
+            roundId: resolvedRoundId,
+            jobContext: {
+              key: resolvedRoundId,
+              title: effectiveJobTitle
+            },
+            updatedAt: new Date().toISOString(),
+            candidates: materializedCandidates
+          }
+      await configStore.writeRound(nextRound)
+    }
+  }
+
+  try {
+    const result = await zhiyuClient.pushBatch({
+      ...parsed,
+      roundId: resolvedRoundId
+    })
+    return {
+      result,
+      resolvedRoundId,
+      platform: parsed.platform,
+      candidateUids: parsed.candidateUids
+    }
+  } finally {
+    const latestRound = await configStore.readRoundIfExists(resolvedRoundId).catch(() => null)
+    if (latestRound) {
+      await talentPoolStore.recordRoundEvaluations(latestRound).catch(() => undefined)
+    }
+    captureBatchStore.notifyExternalChange(parsed.platform)
+  }
 }
 
 export function createRecruitingHttpRouter(
@@ -389,6 +955,14 @@ export function createRecruitingHttpRouter(
 
         // 9. GET /api/recruiting/zhiyu/reviewers?q=&page=
         if (method === 'GET' && cleanPath === '/api/recruiting/zhiyu/reviewers') {
+          const authStatus = await zhiyuClient.getAuthStatus(false)
+          if (!authStatus.authenticated) {
+            throw new ZhiyuClientError(
+              'ZHIYU_AUTH_REQUIRED',
+              authStatus.error || '电脑端尚未完成知遇设备码授权，请先在电脑 DSH 的「知遇」页授权。',
+              { status: 401 }
+            )
+          }
           const q = (query.q ?? '').trim()
           const page = query.page ? Math.max(1, Number(query.page) || 1) : 1
           const reviewers = await zhiyuClient.searchReviewers(q, page)
@@ -468,7 +1042,23 @@ export function createRecruitingHttpRouter(
         // 12b. GET /api/recruiting/batches
         if (method === 'GET' && cleanPath === '/api/recruiting/batches') {
           const batches = await captureBatchStore.listCaptureBatches()
-          return jsonOk({ ok: true, data: batches })
+          const projected = filterAndProjectCaptureBatches(batches, query, {
+            stripRawResumeText: true
+          })
+          const hasFilterQuery = Object.values(query).some(
+            (v) => typeof v === 'string' && v.trim().length > 0
+          )
+          if (!hasFilterQuery) {
+            return jsonOk({
+              ok: true,
+              data: {
+                batches: projected.batches,
+                totalUniqueCandidates: projected.totalUniqueCandidates,
+                totalBatchEntries: projected.totalBatchEntries
+              }
+            })
+          }
+          return jsonOk({ ok: true, data: projected })
         }
 
         // 13. GET /api/recruiting/talent-pool
@@ -525,7 +1115,15 @@ export function createRecruitingHttpRouter(
         )
         if (method === 'GET' && talentAttMatch) {
           const uid = decodeURIComponent(talentAttMatch[1])
-          const resolved = await talentPoolStore.resolveArchivedAttachment(uid)
+          const platformParam = query.platform
+          const platformHint: PlatformId | undefined =
+            platformParam === 'liepin' ||
+            platformParam === 'boss' ||
+            platformParam === 'zhilian' ||
+            platformParam === '51job'
+              ? platformParam
+              : undefined
+          const resolved = await talentPoolStore.resolveArchivedAttachment(uid, platformHint)
           if (!resolved) {
             return jsonError(
               404,
@@ -533,18 +1131,17 @@ export function createRecruitingHttpRouter(
               '该候选人暂无已归档的本人附件原件（完整在线简历可在「原始简历」中查看）。'
             )
           }
-          const buffer = await fs.readFile(resolved.filePath)
           return {
             status: 200,
             headers: {
               'content-type': resolved.mimeType,
               'content-disposition': buildInlineContentDisposition(resolved.filename),
-              'cache-control': 'no-store',
+              'cache-control': 'private, no-store',
               'x-content-type-options': 'nosniff',
               ...(resolved.sha256 ? { 'x-attachment-sha256': resolved.sha256 } : {})
             },
             body: null,
-            rawBody: buffer
+            streamAttachment: resolved
           }
         }
 
@@ -610,118 +1207,11 @@ export function createRecruitingHttpRouter(
 
         // 17. POST /api/recruiting/zhiyu/push
         if (method === 'POST' && cleanPath === '/api/recruiting/zhiyu/push') {
-          const parsed = pushBatchBodySchema.parse(req.body)
-          // Support direct push for verified-attachment candidates captured via IM / ledger (`roundId === null`):
-          // materialize missing candidates into `parsed.roundId` from TalentPoolStore while strictly keeping
-          // all Strategy 2 hard gates (genuine verified original attachment file + SHA-256 + pushState locks).
-          const existingRound = await configStore.readRoundIfExists(parsed.roundId).catch(() => null)
-          const existingUidSet = new Set((existingRound?.candidates ?? []).map((c) => c.uid))
-          const missingUids = parsed.candidateUids.filter((u) => !existingUidSet.has(u))
-          if (missingUids.length > 0) {
-            const materializedCandidates: ReviewRoundFile['candidates'] = []
-            let inferredJobTitle = parsed.jobTitle?.trim() || existingRound?.jobContext.title || ''
-            for (const targetUid of missingUids) {
-              const detail = await talentPoolStore
-                .getTalentPoolCandidate(targetUid, parsed.platform)
-                .catch(() => null)
-              if (!detail) continue
-              const resolvedAtt = await talentPoolStore
-                .resolveArchivedAttachment(targetUid, parsed.platform)
-                .catch(() => null)
-              const profile = detail.profile
-              if (!inferredJobTitle && profile.latestJobTitle) {
-                inferredJobTitle = profile.latestJobTitle
-              }
-              const attachment = resolvedAtt
-                ? {
-                    kind: 'original_attachment' as const,
-                    verified: true,
-                    localPath: resolvedAtt.filePath,
-                    sha256: resolvedAtt.sha256,
-                    filename: resolvedAtt.filename,
-                    sizeBytes: resolvedAtt.sizeBytes
-                  }
-                : {
-                    kind: 'none' as const,
-                    verified: false,
-                    localPath: null,
-                    sha256: null,
-                    filename: null
-                  }
-              const preservedPushState = profile.latestPushState
-                ? { ...profile.latestPushState }
-                : { status: 'not_pushed' as const, requestId: null, batchId: null }
-              materializedCandidates.push({
-                uid: targetUid,
-                name: profile.name || targetUid,
-                platform: parsed.platform,
-                decision: profile.latestDecision ?? 'recommend',
-                score: profile.latestScore ?? 0,
-                summary:
-                  profile.latestSummary ||
-                  '已归档本人附件原件（HR 审阅原件确认直推知遇）',
-                evidence: [],
-                gaps: [],
-                draftReason:
-                  profile.latestCalibrationNote ||
-                  profile.latestDraftReason ||
-                  'HR 已审阅本人原始附件并确认推荐推送知遇',
-                ...(profile.latestAiDecision ? { aiDecision: profile.latestAiDecision } : {}),
-                ...(profile.latestHumanVerdict ? { humanVerdict: profile.latestHumanVerdict } : {}),
-                ...(profile.latestCalibrationNote != null
-                  ? { calibrationNote: profile.latestCalibrationNote }
-                  : {}),
-                sourcingChannel: profile.sourcingChannel ?? 'im',
-                attachment,
-                pushState: preservedPushState,
-                ...(profile.currentTitle ? { currentTitle: profile.currentTitle } : {}),
-                ...(profile.company ? { company: profile.company } : {}),
-                ...(profile.salary ? { salary: profile.salary } : {}),
-                ...(profile.experienceYears ? { experienceYears: profile.experienceYears } : {}),
-                ...(profile.education ? { education: profile.education } : {}),
-                ...(profile.city ? { city: profile.city } : {}),
-                hasArchivedOriginalResume: profile.hasOriginalResume,
-                originalResumeSha256: profile.originalResumeSha256,
-                originalResumeCharCount: profile.originalResumeCharCount,
-                originalResumeArchivedAt: profile.originalResumeArchivedAt,
-                roundId: parsed.roundId,
-                jobTitle: profile.latestJobTitle ?? (inferredJobTitle || '招聘筛选')
-              })
-            }
-
-            if (materializedCandidates.length > 0) {
-              const effectiveJobTitle = inferredJobTitle || '招聘筛选'
-              const nextRound: ReviewRoundFile = existingRound
-                ? {
-                    ...existingRound,
-                    updatedAt: new Date().toISOString(),
-                    candidates: [...existingRound.candidates, ...materializedCandidates]
-                  }
-                : {
-                    schemaVersion: 1,
-                    platform: parsed.platform,
-                    roundId: parsed.roundId,
-                    jobContext: {
-                      key: parsed.roundId,
-                      title: effectiveJobTitle
-                    },
-                    updatedAt: new Date().toISOString(),
-                    candidates: materializedCandidates
-                  }
-              await configStore.writeRound(nextRound)
-            }
-          }
-
-          try {
-            const result = await zhiyuClient.pushBatch(parsed)
-            return jsonOk({ ok: true, data: result })
-          } finally {
-            const latestRound = await configStore.readRoundIfExists(parsed.roundId).catch(() => null)
-            if (latestRound) {
-              await talentPoolStore.recordRoundEvaluations(latestRound).catch(() => undefined)
-            }
-            captureBatchStore.notifyExternalChange(parsed.platform)
-          }
+          const { result } = await executeZhiyuPush(
+            { configStore, talentPoolStore, captureBatchStore, zhiyuClient },
+            req.body
+          )
+          return jsonOk({ ok: true, data: result })
         }
 
         // 18. POST /api/recruiting/zhiyu/reconcile
@@ -1159,6 +1649,10 @@ export function createNodeHttpHandler(router: RecruitingHttpRouter) {
       query,
       body
     })
+    if (response.streamAttachment) {
+      await streamVerifiedAttachment(req, res, response.streamAttachment)
+      return true
+    }
     if (response.rawBody !== undefined) {
       res.writeHead(response.status, {
         ...response.headers,

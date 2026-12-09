@@ -2,10 +2,17 @@ import { randomUUID } from 'node:crypto';
 import { createServer } from 'node:http';
 import { WebSocketServer } from 'ws';
 import { createOneIdBff } from './oneid.mjs';
-import { clientIp, parseAgentAuth, sanitizeRequestHeaders, sanitizeResponseHeaders } from './protocol.mjs';
+import {
+  clientIp,
+  isRecruitingMobilePath,
+  parseAgentAuth,
+  sanitizeRequestHeaders,
+  sanitizeResponseHeaders,
+} from './protocol.mjs';
 import { HOST_ID_RE, HostStore } from './store.mjs';
 
 const DEFAULT_MAX_BODY = 25 * 1024 * 1024;
+const DEFAULT_MAX_RESPONSE_BYTES = 32 * 1024 * 1024;
 const DEFAULT_RATE_LIMIT = 300;
 const DEFAULT_MAX_STREAMS = 32;
 const DEFAULT_HEARTBEAT_MS = 20_000;
@@ -44,6 +51,7 @@ export function createGateway({
   store: externalStore = null,
   oneid: oneidConfig = null,
   maxBodyBytes = DEFAULT_MAX_BODY,
+  maxResponseBytes = DEFAULT_MAX_RESPONSE_BYTES,
   rateLimitPerMin = DEFAULT_RATE_LIMIT,
   maxStreamsPerHost = DEFAULT_MAX_STREAMS,
   heartbeatMs = DEFAULT_HEARTBEAT_MS,
@@ -56,7 +64,7 @@ export function createGateway({
     ? createOneIdBff({ db: store.db, ...oneidConfig, logger })
     : null;
 
-  /** @type {Map<string, { ws: import('ws').WebSocket, alive: boolean, inflight: Map<string, { res: import('node:http').ServerResponse, started: boolean }> }>} */
+  /** @type {Map<string, { ws: import('ws').WebSocket, alive: boolean, inflight: Map<string, { res: import('node:http').ServerResponse, started: boolean, bytesWritten: number }> }>} */
   const sessions = new Map();
 
   function sendFrame(ws, obj) {
@@ -126,12 +134,32 @@ export function createGateway({
 
       if (msg.t === 'res_start') {
         if (entry.started || res.headersSent) return;
+        const cleanHeaders = sanitizeResponseHeaders(msg.headers);
+        const declaredLen = Number(cleanHeaders['content-length'] ?? 0);
+        if (Number.isFinite(declaredLen) && declaredLen > maxResponseBytes) {
+          session.inflight.delete(msg.id);
+          sendFrame(session.ws, { t: 'req_abort', id: msg.id });
+          sendJson(res, 502, { ok: false, code: 'RESPONSE_TOO_LARGE', reason: 'response_too_large' });
+          return;
+        }
         entry.started = true;
         const status = Number.isInteger(msg.status) && msg.status >= 100 && msg.status <= 599 ? msg.status : 502;
-        res.writeHead(status, sanitizeResponseHeaders(msg.headers));
+        res.writeHead(status, cleanHeaders);
       } else if (msg.t === 'res_chunk') {
         if (!res.writableEnded && typeof msg.b64 === 'string') {
-          res.write(Buffer.from(msg.b64, 'base64'));
+          const buf = Buffer.from(msg.b64, 'base64');
+          entry.bytesWritten += buf.length;
+          if (entry.bytesWritten > maxResponseBytes) {
+            session.inflight.delete(msg.id);
+            sendFrame(session.ws, { t: 'req_abort', id: msg.id });
+            if (!entry.started && !res.headersSent) {
+              sendJson(res, 502, { ok: false, code: 'RESPONSE_TOO_LARGE', reason: 'response_too_large' });
+            } else {
+              res.destroy();
+            }
+            return;
+          }
+          res.write(buf);
         }
       } else if (msg.t === 'res_end') {
         session.inflight.delete(msg.id);
@@ -141,7 +169,7 @@ export function createGateway({
         if (!entry.started && !res.headersSent) {
           sendJson(res, Number(msg.status) || 502, { ok: false, reason: String(msg.reason || 'upstream_error') });
         } else if (!res.writableEnded) {
-          res.end();
+          res.destroy();
         }
       }
     });
@@ -228,6 +256,24 @@ export function createGateway({
       return sendJson(res, 400, { ok: false, reason: 'invalid_host_id' });
     }
 
+    // Dual-layer auth for recruiting mobile routes: when OneID BFF is enabled, require an active
+    // employee session on X-OneID-Access and fail fast at gateway before touching the host agent.
+    let trustedOneIdSub = null;
+    if (isRecruitingMobilePath(match[2]) && oneidBff) {
+      const rawOneId = Array.isArray(req.headers['x-oneid-access'])
+        ? req.headers['x-oneid-access'][0]
+        : req.headers['x-oneid-access'];
+      const verification = oneidBff.verifySessionAccessToken(rawOneId);
+      if (!verification.ok) {
+        return sendJson(res, 401, {
+          ok: false,
+          code: 'ONEID_SESSION_REQUIRED',
+          reason: verification.reason,
+        });
+      }
+      trustedOneIdSub = verification.sub;
+    }
+
     // Re-check revocation on every request so a revoked host stops immediately even before socket close.
     const hostRecord = store.get(hostId);
     if (!hostRecord || hostRecord.disabled) {
@@ -250,11 +296,14 @@ export function createGateway({
     }
 
     const reqId = randomUUID();
-    session.inflight.set(reqId, { res, started: false });
+    session.inflight.set(reqId, { res, started: false, bytesWritten: 0 });
 
     const headers = sanitizeRequestHeaders(req.headers);
     headers['x-forwarded-for'] = ip;
     headers['x-forwarded-proto'] = String(req.headers['x-forwarded-proto'] || 'https');
+    if (trustedOneIdSub) {
+      headers['x-ciqtek-oneid-sub'] = trustedOneIdSub;
+    }
 
     sendFrame(session.ws, {
       t: 'req_start',
@@ -321,6 +370,7 @@ export function createGateway({
     server,
     store,
     sessions,
+    oneidBff,
     disconnectHost,
     async listen(port = 18788, host = '127.0.0.1') {
       await new Promise((resolve, reject) => {

@@ -30,6 +30,7 @@ import {
 import { JobPromptStore } from './services/job-prompt-store.js'
 import { MobileRelayService } from './services/mobile-relay-service.js'
 import { NodeCliRunner, type CommandExecutor } from './services/node-cli-runner.js'
+import { RecruitingMobileBridge } from './services/recruiting-mobile-bridge.js'
 import { SecretStore, type SecretStoreOptions } from './services/secret-store.js'
 import { TalentPoolStore } from './services/talent-pool-store.js'
 import { ZhiyuClient } from './services/zhiyu-client.js'
@@ -55,6 +56,7 @@ export * from './services/commission-isolation.js'
 export * from './services/commission-runtime.js'
 export * from './services/beisen-service.js'
 export * from './services/mobile-relay-service.js'
+export * from './services/recruiting-mobile-bridge.js'
 export * from './services/qr-svg.js'
 export * from './services/channel-coordinator.js'
 export * from './services/zhiyu-client.js'
@@ -80,6 +82,10 @@ export interface CreateRecruitingHostPluginOptions {
   jobPromptCustomGenerator?: CustomJobPromptGeneratorFn
   jobPromptGenerateTimeoutMs?: number
   commissionOptions?: CommissionRuntimeManagerOptions
+  /** Skip starting the loopback mobile calibration bridge in Cordis `apply()` (default false). */
+  skipMobileBridge?: boolean
+  /** Custom directory for `recruiting-mobile.json` and `mobile-calibration-audit.jsonl` (defaults to `<hrWorkspace>/.workbench`). */
+  mobileBridgeWorkbenchDir?: string
 }
 
 export interface RecruitingHostPlugin {
@@ -96,6 +102,7 @@ export interface RecruitingHostPlugin {
   readonly beisenService: BeisenWorkflowService
   readonly dingtalkHmService: DingTalkHmService
   readonly mobileRelayService: MobileRelayService
+  readonly mobileBridge: RecruitingMobileBridge
   readonly coordinator: ChannelSessionCoordinator
   readonly zhiyuClient: ZhiyuClient
   readonly toolRegistry: RecruitingToolRegistry
@@ -237,6 +244,14 @@ export function createRecruitingHostPlugin(
 
   const nodeHttpHandler = createNodeHttpHandler(httpRouter)
 
+  const mobileBridge = new RecruitingMobileBridge({
+    configStore,
+    talentPoolStore,
+    captureBatchStore,
+    zhiyuClient,
+    workbenchDir: options.mobileBridgeWorkbenchDir
+  })
+
   return {
     name: '@ciqtek/dsh-plugin-recruiting',
     configStore,
@@ -251,6 +266,7 @@ export function createRecruitingHostPlugin(
     beisenService,
     dingtalkHmService,
     mobileRelayService,
+    mobileBridge,
     coordinator,
     zhiyuClient,
     toolRegistry,
@@ -269,6 +285,7 @@ export function createRecruitingHostPlugin(
       cliRunner.abortActive()
       commissionRuntimeManager.dispose()
       configStore.closeWatchers()
+      void mobileBridge.close().catch(() => undefined)
     }
   }
 }

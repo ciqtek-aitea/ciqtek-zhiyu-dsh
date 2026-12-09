@@ -271,6 +271,8 @@ export interface CaptureBatchListResponse {
   batches: CaptureBatchView[]
   totalUniqueCandidates: number
   totalBatchEntries: number
+  unreviewedCount?: number
+  jobs?: string[]
 }
 
 export interface JobContext {

@@ -6526,6 +6526,16 @@ export async function apply(
   })
 
   // 6. Clean disposal on plugin unload / hot reload
+  if (!config.skipMobileBridge) {
+    try {
+      await host.mobileBridge.start()
+    } catch (err) {
+      ctx.logger?.warn?.(
+        `[recruiting] failed to start loopback mobile bridge: ${err instanceof Error ? err.message : String(err)}`
+      )
+    }
+  }
+
   ctx.effect(
     () => () => {
       clearTurnFallbackTimer()

@@ -751,5 +751,23 @@ export function createOneIdBff({
     return false;
   }
 
-  return { handle };
+  function verifySessionAccessToken(rawToken) {
+    const token = typeof rawToken === 'string' ? rawToken.trim() : '';
+    if (!token) return { ok: false, reason: 'missing_access_token' };
+    const session = q.getSessionByAccess.get(sha256Hex(token));
+    if (!session) return { ok: false, reason: 'invalid_session' };
+    if (session.revoked) return { ok: false, reason: 'session_revoked' };
+    if (now() > session.access_expires_at) return { ok: false, reason: 'session_expired' };
+    if (String(session.user_status ?? '').toLowerCase() !== 'active') {
+      q.revokeSession.run(now(), session.session_id);
+      return { ok: false, reason: 'user_disabled' };
+    }
+    return {
+      ok: true,
+      sub: session.oneid_sub,
+      name: session.display_name,
+    };
+  }
+
+  return { handle, verifySessionAccessToken };
 }
