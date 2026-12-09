@@ -803,7 +803,9 @@ export function ChannelBrowserTab({
       }
       const isStopPause =
         Boolean(activeStatus?.workspaceWarning?.canClearStop) ||
-        /PLATFORM_(?:PAUSED|STOPPED)/i.test(activeStatus?.interventionCode || '')
+        /PLATFORM_(?:PAUSED|STOPPED)|ACCOUNT_ON_HOLD|WORKSPACE_ON_HOLD/i.test(
+          activeStatus?.interventionCode || ''
+        )
       if (isStopPause && apiClient.clearChannelStop) {
         await apiClient.clearChannelStop(activePlatform, {
           confirmVerified: true,
@@ -1050,7 +1052,8 @@ export function ChannelBrowserTab({
       {activeStatus?.state !== 'intervention_required' && activeStatus?.workspaceWarning && (() => {
         const warn = activeStatus.workspaceWarning
         const isStopPause =
-          Boolean(warn.canClearStop) || /PLATFORM_(?:PAUSED|STOPPED)/i.test(warn.code)
+          Boolean(warn.canClearStop) ||
+          /PLATFORM_(?:PAUSED|STOPPED)|ACCOUNT_ON_HOLD|WORKSPACE_ON_HOLD/i.test(warn.code)
         return (
           <div
             data-testid={isStopPause ? `${activePlatform}-stop-pause-banner` : undefined}

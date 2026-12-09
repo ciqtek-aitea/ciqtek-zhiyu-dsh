@@ -257,4 +257,142 @@ describe('platform-stop HR zero-terminal self-healing & one-click recovery', () 
     expect(body.data.status.accountName).toBe('朱鹏')
     expect(await inspectPlatformStopFile('zhilian', stateRoot)).toBeNull()
   })
+
+  it('surfaces HR-friendly one-click recovery for Liepin ACCOUNT_ON_HOLD without CLI jargon and clears hold on confirm', async () => {
+    const tmp = await createTempDir('dsh-liepin-hold-')
+    const stateRoot = path.join(tmp, 'state')
+    const sessionDir = path.join(tmp, 'sessions')
+    const workspaceDir = path.join(tmp, 'workspace')
+    await fs.mkdir(sessionDir, { recursive: true })
+
+    let holdCleared = false
+    const clearHoldCalls: string[] = []
+    const liepinClient: ChannelProtocolClient = {
+      platform: 'liepin',
+      async doctor() {
+        return {
+          ok: holdCleared,
+          exitCode: holdCleared ? 0 : 1,
+          command: 'recruit-liepin doctor',
+          data: {
+            configured: true,
+            accountBound: true,
+            ready: holdCleared,
+            issues: holdCleared
+              ? []
+              : [
+                  {
+                    code: 'ACCOUNT_ON_HOLD',
+                    message: '账号处于暂停状态（LIEPIN_RESUME_IDENTITY_MISMATCH）。',
+                    nextAction: '运行 recruit-liepin workspace clear-hold'
+                  }
+                ],
+            raw: holdCleared
+              ? { account: { bound: true, hold: null }, platformStop: { present: false } }
+              : {
+                  account: {
+                    bound: true,
+                    hold: { code: 'LIEPIN_RESUME_IDENTITY_MISMATCH' }
+                  },
+                  platformStop: { present: false }
+                }
+          },
+          rawStdout: '{}',
+          rawStderr: '',
+          errorCode: holdCleared ? null : 'ACCOUNT_ON_HOLD',
+          errorMessage: holdCleared
+            ? null
+            : '账号处于暂停状态（LIEPIN_RESUME_IDENTITY_MISMATCH）。',
+          signal: classifyPlatformSignal(
+            'liepin',
+            holdCleared ? '{}' : 'ACCOUNT_ON_HOLD',
+            holdCleared ? 0 : 1,
+            holdCleared ? null : 'ACCOUNT_ON_HOLD'
+          ),
+          durationMs: 5
+        }
+      },
+      async workspaceClearHold(note: string) {
+        clearHoldCalls.push(note)
+        holdCleared = true
+        return {
+          ok: true,
+          exitCode: 0,
+          command: 'recruit-liepin workspace clear-hold',
+          data: { cleared: true },
+          rawStdout: '{}',
+          rawStderr: '',
+          errorCode: null,
+          errorMessage: null,
+          signal: classifyPlatformSignal('liepin', '{}', 0, null),
+          durationMs: 5
+        }
+      },
+      async whoami() {
+        return {
+          ok: true,
+          exitCode: 0,
+          command: 'recruit-liepin whoami',
+          data: { accountName: '朱鹏', accountId: 'lp-1', companyName: '国仪量子' },
+          rawStdout: '{}',
+          rawStderr: '',
+          errorCode: null,
+          errorMessage: null,
+          signal: classifyPlatformSignal('liepin', '{}', 0, null),
+          durationMs: 5
+        }
+      },
+      async quota() {
+        return {
+          ok: true,
+          exitCode: 0,
+          command: 'recruit-liepin quota',
+          data: { chatCredits: 10, resumeViewCredits: 5, activeJobCount: 2, summary: 'OK' },
+          rawStdout: '{}',
+          rawStderr: '',
+          errorCode: null,
+          errorMessage: null,
+          signal: classifyPlatformSignal('liepin', '{}', 0, null),
+          durationMs: 5
+        }
+      },
+      abortActive: () => undefined
+    }
+
+    const coordinator = new ChannelSessionCoordinator({
+      liepinSessionPath: path.join(sessionDir, 'liepin.json'),
+      hrWorkspace: workspaceDir,
+      platformStateRoot: stateRoot,
+      whoamiRetryDelayMs: 0,
+      protocolClients: { liepin: liepinClient }
+    })
+
+    const lpSnapshot: BrowserSessionSnapshot = {
+      userAgent: 'Mozilla/5.0 Test',
+      url: 'https://lpt.liepin.com/index',
+      cookies: [
+        { name: 'UniqueKey', value: 'fresh-lp-uid', domain: '.liepin.com', path: '/' },
+        { name: 'lt_auth', value: 'fresh-lp-auth', domain: '.liepin.com', path: '/' },
+        { name: 'AccessToken', value: 'fresh-lp-access', domain: '.liepin.com', path: '/' },
+        { name: 'XSRF-TOKEN', value: 'fresh-lp-xsrf', domain: '.liepin.com', path: '/', httpOnly: false }
+      ]
+    }
+
+    // Before clicking clear-stop: ACCOUNT_ON_HOLD must surface HR-friendly warning with canClearStop=true and zero CLI commands
+    const holdStatus = await coordinator.syncFromBrowserSnapshot('liepin', lpSnapshot)
+    expect(holdStatus.workspaceWarning?.code).toBe('ACCOUNT_ON_HOLD')
+    expect(holdStatus.workspaceWarning?.canClearStop).toBe(true)
+    expect(holdStatus.workspaceWarning?.message).toContain('安全暂停保护')
+    expect(holdStatus.workspaceWarning?.remediation).not.toContain('recruit-liepin')
+    expect(formatChannelSyncStatus('liepin', holdStatus, false, null).text).toBe(
+      '安全暂停 · 待确认恢复'
+    )
+
+    // HR clicks one-click clear-stop button -> calls workspaceClearHold and restores green connected state
+    const res = await coordinator.clearPlatformStopAndVerify('liepin', { snapshot: lpSnapshot })
+    expect(clearHoldCalls.length).toBe(1)
+    expect(res.status.state).toBe('human_gui')
+    expect(res.status.workspaceWarning).toBeNull()
+    expect(res.status.accountName).toBe('朱鹏')
+  })
 })

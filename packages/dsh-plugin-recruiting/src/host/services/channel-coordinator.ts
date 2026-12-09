@@ -56,7 +56,7 @@ const PLATFORM_STOP_DIR_NAMES: Record<PlatformId, string> = {
 }
 
 const PLATFORM_STOP_CODE_RE =
-  /(?:ZHILIAN|BOSS|LIEPIN|JOB51|51JOB)?_?PLATFORM_(?:PAUSED|STOPPED)|platform-stop\.json/i
+  /(?:ZHILIAN|BOSS|LIEPIN|JOB51|51JOB|FIFTYONEJOB)?_?PLATFORM_(?:PAUSED|STOPPED)|ACCOUNT_ON_HOLD|WORKSPACE_ON_HOLD|platform-stop\.json|账号处于暂停状态/i
 
 const PLATFORM_STOP_RISK_BLOCKLIST_RE =
   /CAPTCHA|VERIFY|SLIDER|RISK|FORBIDDEN|RATE_LIMIT|TOO_MANY|BAN|SUSPEND|BLOCK|RESTRICT|FROZEN|BUDGET|QUOTA|ACCOUNT_ABNORMAL|MANUAL_STOP|USER_STOP|\b403\b|\b429\b|验证码|风控|限流|封禁|受限|异常/i
@@ -1780,11 +1780,12 @@ export class ChannelSessionCoordinator {
     await this.autoArchiveSessionExpiryStopOnRelogin(platform).catch(() => undefined)
 
     if (wsReady?.errorCode) {
-      const warning: ChannelWorkspaceWarning = {
-        code: wsReady.errorCode,
-        message: wsReady.errorMessage || `${platformDisplayName(platform)}工作区或本地 CLI 环境待修复。`,
-        remediation: wsReady.remediation
-      }
+      const warning = await this.buildEnrichedWorkspaceWarning(
+        platform,
+        wsReady.errorCode,
+        wsReady.errorMessage || `${platformDisplayName(platform)}工作区或本地 CLI 环境待修复。`,
+        wsReady.remediation
+      )
       return this.transition(platform, {
         state: 'human_gui',
         interventionKind: null,
@@ -1837,6 +1838,22 @@ export class ChannelSessionCoordinator {
           AUTO_CLEAR_LOGIN_HOLD_NOTE,
           this.hrWorkspace ?? undefined
         )
+      } else if (holdCheck.holdCode) {
+        const warning = await this.buildEnrichedWorkspaceWarning(
+          platform,
+          'ACCOUNT_ON_HOLD',
+          holdCheck.holdMessage || `账号处于暂停状态（${holdCheck.holdCode}）。`
+        )
+        return this.transition(platform, {
+          state: 'human_gui',
+          lastSyncedAt: syncedAt,
+          interventionKind: null,
+          interventionReason: null,
+          interventionCode: null,
+          workspaceWarning: warning,
+          officialViewLocked: false,
+          protocolAllowed: false
+        })
       }
     }
 
@@ -2525,17 +2542,30 @@ export class ChannelSessionCoordinator {
       return { code, message, remediation }
     }
     const label = platformDisplayName(platform)
+    const isAccountHold = /ACCOUNT_ON_HOLD|WORKSPACE_ON_HOLD|账号处于暂停状态/i.test(
+      `${code} ${message}`
+    )
+    const holdDetailMatch = !inspection
+      ? /[（(]([A-Z0-9_]{4,})[）)]/.exec(message)
+      : null
+    const detailSummary =
+      inspection?.summary ||
+      (holdDetailMatch?.[1] && holdDetailMatch[1] !== 'ACCOUNT_ON_HOLD'
+        ? `历史保护原因：${holdDetailMatch[1]}`
+        : isAccountHold
+          ? '账号保护暂停记录'
+          : '平台暂停记录')
     const friendlyMessage = inspection?.isSessionExpiryOnly
       ? `${label}上次登录已过期，系统已自动暂停访问。请在下方官网确认已重新登录，然后点击右侧按钮一键恢复。`
-      : `${label}之前触发了安全暂停保护（${inspection?.summary || '平台暂停记录'}），已暂时停止自动访问。`
+      : `${label}之前触发了安全暂停保护（${detailSummary}），已暂时停止自动访问。`
     const friendlyRemediation =
-      `请先确认下方${label}官网可正常浏览、无验证码或风控限制弹窗，再点击右侧「已确认账号正常，解除暂停并重试」一键恢复（系统会自动归档旧记录，无需手动处理文件）。`
+      `请先确认下方${label}官网可正常浏览、无验证码或风控限制弹窗，再点击右侧「已确认账号正常，解除暂停并重试」一键恢复（系统会自动归档旧记录，无需手动处理文件或命令）。`
     return {
       code,
       message: friendlyMessage,
       remediation: friendlyRemediation,
       canClearStop: true,
-      stopReasonSummary: inspection?.summary,
+      stopReasonSummary: detailSummary,
       stopObservedAt: inspection?.observedAt ?? null
     }
   }

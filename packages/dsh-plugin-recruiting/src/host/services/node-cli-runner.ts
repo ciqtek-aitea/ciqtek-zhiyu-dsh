@@ -202,30 +202,28 @@ const WORKSPACE_OR_CONFIG_PATTERNS: ReadonlyArray<{
   {
     code: 'WORKSPACE_UNBOUND',
     regex: /\b(?:WORKSPACE_UNBOUND|ACCOUNT_BINDING_REQUIRED|ACCOUNT_NOT_BOUND)\b|尚未绑定.*(?:猎聘|BOSS|智联|前程无忧)?账号/i,
-    fallbackMessage: '猎聘工作区尚未绑定已核账号与企业，暂仅支持只读身份与职位核验。',
-    remediation: '请先点击「单向同步登录态」完成新空白工作区自动绑定，或在 CLI 中完成账号绑定。'
+    fallbackMessage: '工作区尚未绑定已核账号与企业，暂仅支持只读身份与职位核验。',
+    remediation: '请先在下方官网完成登录，然后点击「单向同步登录态」自动完成账号绑定。'
   },
   {
     code: 'ACCOUNT_MISMATCH',
     regex: /\b(?:LOGIN_IDENTITY_MISMATCH|ACCOUNT_MISMATCH|ACCOUNT_IDENTITY_MISMATCH|ACCOUNT_BINDING_MISMATCH)\b|账号.*不匹配/i,
-    fallbackMessage: '当前猎聘登录账号与工作区已绑定账号不一致。',
-    remediation: '请在猎聘内置浏览器确认登录的招聘账号，或更换/重绑对应工作区。'
+    fallbackMessage: '当前登录账号与工作区已绑定账号不一致。',
+    remediation: '请在下方内置浏览器确认登录的招聘账号，或切换到对应工作区。'
   },
   {
     code: 'ACCOUNT_ON_HOLD',
     regex: /\bACCOUNT_ON_HOLD\b|账号处于暂停状态/i,
-    fallbackMessage:
-      '猎聘账号本地处于暂停保护状态（ACCOUNT_ON_HOLD），请核查上次暂停原因并通过 workspace clear-hold 解除后再继续。',
+    fallbackMessage: '账号已进入安全暂停保护，暂时停止自动访问。',
     remediation:
-      '请核对历史暂停原因（如跨工作区遗留暂停），确认安全后运行 recruit-liepin workspace clear-hold 解除本地暂停状态。'
+      '请确认下方官网页面可正常使用、无验证码或风控限制弹窗，然后点击右侧「已确认账号正常，解除暂停并重试」一键恢复。'
   },
   {
     code: 'ACCOUNT_ACTION_UNRESOLVED',
     regex: /\bACCOUNT_ACTION_UNRESOLVED\b|存在未决或结果未知的外部动作/i,
-    fallbackMessage:
-      '猎聘账号存在未决或结果未知的历史外部动作，须先按原 requestId 只读对账后才能恢复全部检查。',
+    fallbackMessage: '上次发消息或操作结果待核对，已暂停重复写入以防误发。',
     remediation:
-      '只读职位/额度/推荐流仍可正常使用；请按 CLI 提示的原工作区与原 requestId 执行只读 reconcile 对账，切勿换 ID 重发。'
+      '只读浏览和推荐不受影响；可请 AI 助手先只读核对上次发送结果后再继续，切勿重复发送。'
   },
   {
     code: 'CLI_NOT_FOUND',
@@ -243,8 +241,8 @@ const WORKSPACE_OR_CONFIG_PATTERNS: ReadonlyArray<{
   {
     code: 'LEDGER_NOT_INITIALIZED',
     regex: /\bLEDGER_NOT_INITIALIZED\b|尚未迁移\s*SQLite\s*主账本/i,
-    fallbackMessage: '工作区 SQLite 主账本尚未初始化，系统将自动执行 ledger migrate。',
-    remediation: '请点击「单向同步登录态」自动初始化账本，或运行对应平台 CLI 的 ledger migrate。'
+    fallbackMessage: '工作区本地记录尚未初始化，系统将在同步时自动完成。',
+    remediation: '请点击「单向同步登录态」自动初始化本地工作区记录。'
   },
   {
     code: 'SESSION_NOT_FOUND',
