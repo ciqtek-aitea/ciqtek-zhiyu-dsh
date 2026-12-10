@@ -19,6 +19,7 @@ import type {
   CaptureBatchView,
   JobPromptListResponse,
   JobPromptPlatform,
+  JobPromptPlatformSyncItem,
   PlatformId,
   ReviewCandidate,
   ReviewRoundFile,
@@ -1240,6 +1241,151 @@ export function createRecruitingHttpRouter(
           return jsonOk({ ok: true, data: result })
         }
 
+        const ALL_SYNC_PLATFORMS: readonly PlatformId[] = ['liepin', 'boss', 'zhilian', '51job']
+        const platformFullName = (p: PlatformId): string =>
+          p === 'boss' ? 'BOSS直聘' : p === 'zhilian' ? '智联招聘' : p === '51job' ? '前程无忧' : '猎聘'
+        const platformShortName = (p: PlatformId): string =>
+          p === 'boss' ? 'BOSS' : p === 'zhilian' ? '智联' : p === '51job' ? '51job' : '猎聘'
+
+        const syncSinglePlatformLiveJobs = async (
+          syncPlatform: PlatformId
+        ): Promise<{ jobs: LiveJobDiscoveryItem[]; error: string | null }> => {
+          const fullName = platformFullName(syncPlatform)
+          if (!cliRunner) {
+            return {
+              jobs: [],
+              error: `当前环境未启用${fullName} CLI，无法拉取在招职位，已回退展示本地岗位列表。`
+            }
+          }
+          try {
+            const toolName =
+              syncPlatform === 'liepin' ? 'recruit_liepin_jobs' : 'recruit_channel_jobs'
+            const guardArgs = syncPlatform === 'liepin' ? {} : { platform: syncPlatform }
+            const { result } = await executeWithPreExecuteGuard(
+              toolName,
+              guardArgs,
+              coordinator,
+              () =>
+                syncPlatform === 'liepin'
+                  ? cliRunner.jobs()
+                  : cliRunner.channelJobs(syncPlatform)
+            )
+            if (result.ok) {
+              const discovered = extractLivePlatformJobs(syncPlatform, result.data)
+              await jobPromptStore.reconcileLiveJobs(syncPlatform, discovered)
+              return { jobs: discovered, error: null }
+            }
+            return {
+              jobs: [],
+              error:
+                result.signal?.chineseReason ||
+                result.errorMessage ||
+                `拉取${fullName}在招职位失败，已回退展示本地岗位列表。`
+            }
+          } catch (syncErr) {
+            return {
+              jobs: [],
+              error:
+                syncErr instanceof Error
+                  ? syncErr.message
+                  : `拉取${fullName}在招职位失败，已回退展示本地岗位列表。`
+            }
+          }
+        }
+
+        const runLiveJobsSync = async (
+          target: JobPromptPlatform
+        ): Promise<{
+          liveJobs: LiveJobDiscoveryItem[]
+          liveSyncError: string | null
+          liveSyncSummary: string | null
+          syncResults: JobPromptPlatformSyncItem[]
+        }> => {
+          if (target !== 'all') {
+            const { jobs, error } = await syncSinglePlatformLiveJobs(target)
+            const shortName = platformShortName(target)
+            if (error) {
+              return {
+                liveJobs: [],
+                liveSyncError: error,
+                liveSyncSummary: null,
+                syncResults: [{ platform: target, status: 'failed', reason: error }]
+              }
+            }
+            return {
+              liveJobs: jobs,
+              liveSyncError: null,
+              liveSyncSummary: `已同步 ${shortName} 共 ${jobs.length} 个在招岗`,
+              syncResults: [{ platform: target, status: 'synced', jobCount: jobs.length }]
+            }
+          }
+
+          const allLiveJobs: LiveJobDiscoveryItem[] = []
+          const syncResults: JobPromptPlatformSyncItem[] = []
+          const syncedItems: Array<{ platform: PlatformId; jobCount: number }> = []
+          const skippedItems: PlatformId[] = []
+          const failedItems: Array<{ platform: PlatformId; reason: string }> = []
+
+          for (const p of ALL_SYNC_PLATFORMS) {
+            const status = coordinator.getStatus(p)
+            const isOnline =
+              status.state === 'ai_running' ||
+              (status.state === 'human_gui' && status.lockMode !== 'manual_human_takeover')
+            if (!isOnline) {
+              const reason =
+                status.state === 'logged_out'
+                  ? '未登录'
+                  : status.state === 'intervention_required'
+                    ? '待人工验证'
+                    : status.lockMode === 'manual_human_takeover'
+                      ? '人工接管中'
+                      : '状态切换中'
+              skippedItems.push(p)
+              syncResults.push({ platform: p, status: 'skipped', reason })
+              continue
+            }
+            const { jobs, error } = await syncSinglePlatformLiveJobs(p)
+            if (error) {
+              failedItems.push({ platform: p, reason: error })
+              syncResults.push({ platform: p, status: 'failed', reason: error })
+            } else {
+              allLiveJobs.push(...jobs)
+              syncedItems.push({ platform: p, jobCount: jobs.length })
+              syncResults.push({ platform: p, status: 'synced', jobCount: jobs.length })
+            }
+          }
+
+          const skippedLabel = skippedItems.map(platformShortName).join('、')
+          let liveSyncSummary: string | null = null
+          if (syncedItems.length > 0) {
+            const syncedDesc = syncedItems
+              .map((s) => `${platformShortName(s.platform)}(${s.jobCount})`)
+              .join('、')
+            const totalJobs = syncedItems.reduce((sum, s) => sum + s.jobCount, 0)
+            liveSyncSummary = `已同步 ${syncedDesc} 共 ${totalJobs} 个在招岗${
+              skippedLabel ? `；已跳过离线平台：${skippedLabel}` : ''
+            }`
+          } else if (failedItems.length === 0) {
+            liveSyncSummary = `当前无在线招聘平台（已跳过离线平台：${skippedLabel || '全部'}），已保留本地岗位列表`
+          } else if (skippedLabel) {
+            liveSyncSummary = `已跳过离线平台：${skippedLabel}`
+          }
+
+          const liveSyncError =
+            failedItems.length > 0
+              ? `部分平台同步失败：${failedItems
+                  .map((f) => `${platformShortName(f.platform)}（${f.reason}）`)
+                  .join('；')}`
+              : null
+
+          return {
+            liveJobs: allLiveJobs,
+            liveSyncError,
+            liveSyncSummary,
+            syncResults
+          }
+        }
+
         // 19. GET /api/recruiting/job-prompts
         if (method === 'GET' && cleanPath === '/api/recruiting/job-prompts') {
           const platform: JobPromptPlatform | undefined = query.platform
@@ -1251,52 +1397,16 @@ export function createRecruitingHttpRouter(
 
           let liveJobs: LiveJobDiscoveryItem[] = []
           let liveSyncError: string | null | undefined = undefined
+          let liveSyncSummary: string | null | undefined = undefined
+          let syncResults: JobPromptPlatformSyncItem[] | undefined = undefined
 
           if (syncLive) {
-            const syncPlatform: PlatformId =
-              platform && platform !== 'all' ? platform : 'liepin'
-            const platformName =
-              syncPlatform === 'boss'
-                ? 'BOSS直聘'
-                : syncPlatform === 'zhilian'
-                  ? '智联招聘'
-                  : syncPlatform === '51job'
-                    ? '前程无忧'
-                    : '猎聘'
-            if (!cliRunner) {
-              liveSyncError = `当前环境未启用${platformName} CLI，无法拉取在招职位，已回退展示本地岗位列表。`
-            } else {
-              try {
-                const toolName =
-                  syncPlatform === 'liepin' ? 'recruit_liepin_jobs' : 'recruit_channel_jobs'
-                const guardArgs =
-                  syncPlatform === 'liepin' ? {} : { platform: syncPlatform }
-                const { result } = await executeWithPreExecuteGuard(
-                  toolName,
-                  guardArgs,
-                  coordinator,
-                  () =>
-                    syncPlatform === 'liepin'
-                      ? cliRunner.jobs()
-                      : cliRunner.channelJobs(syncPlatform)
-                )
-                if (result.ok) {
-                  liveJobs = extractLivePlatformJobs(syncPlatform, result.data)
-                  await jobPromptStore.reconcileLiveJobs(syncPlatform, liveJobs)
-                  liveSyncError = null
-                } else {
-                  liveSyncError =
-                    result.signal?.chineseReason ||
-                    result.errorMessage ||
-                    `拉取${platformName}在招职位失败，已回退展示本地岗位列表。`
-                }
-              } catch (syncErr) {
-                liveSyncError =
-                  syncErr instanceof Error
-                    ? syncErr.message
-                    : `拉取${platformName}在招职位失败，已回退展示本地岗位列表。`
-              }
-            }
+            const syncTarget: JobPromptPlatform = platform ?? 'liepin'
+            const syncOut = await runLiveJobsSync(syncTarget)
+            liveJobs = syncOut.liveJobs
+            liveSyncError = syncOut.liveSyncError
+            liveSyncSummary = syncOut.liveSyncSummary
+            syncResults = syncOut.syncResults
           }
 
           const items = await jobPromptStore.list(platform)
@@ -1316,7 +1426,9 @@ export function createRecruitingHttpRouter(
             availableJobs,
             matched: resolved.matched,
             hasPrompt: resolved.hasPrompt,
-            ...(liveSyncError !== undefined ? { liveSyncError } : {})
+            ...(liveSyncError !== undefined ? { liveSyncError } : {}),
+            ...(liveSyncSummary !== undefined ? { liveSyncSummary } : {}),
+            ...(syncResults !== undefined ? { syncResults } : {})
           }
           return jsonOk({ ok: true, data: payload, ...payload })
         }
@@ -1327,67 +1439,26 @@ export function createRecruitingHttpRouter(
             req.body && typeof req.body === 'object' && !Array.isArray(req.body)
               ? (req.body as Record<string, unknown>)
               : {}
-          const syncPlatform: PlatformId = bodyObj.platform
-            ? platformIdSchema.parse(bodyObj.platform)
-            : 'liepin'
-          const platformName =
-            syncPlatform === 'boss'
-              ? 'BOSS直聘'
-              : syncPlatform === 'zhilian'
-                ? '智联招聘'
-                : syncPlatform === '51job'
-                  ? '前程无忧'
-                  : '猎聘'
+          const syncTarget: JobPromptPlatform = bodyObj.platform
+            ? jobPromptPlatformSchema.parse(bodyObj.platform)
+            : 'all'
 
-          let liveJobs: LiveJobDiscoveryItem[] = []
-          let liveSyncError: string | null = null
-
-          if (!cliRunner) {
-            liveSyncError = `当前环境未启用${platformName} CLI，无法拉取在招职位，已回退展示本地岗位列表。`
-          } else {
-            try {
-              const toolName =
-                syncPlatform === 'liepin' ? 'recruit_liepin_jobs' : 'recruit_channel_jobs'
-              const guardArgs =
-                syncPlatform === 'liepin' ? {} : { platform: syncPlatform }
-              const { result } = await executeWithPreExecuteGuard(
-                toolName,
-                guardArgs,
-                coordinator,
-                () =>
-                  syncPlatform === 'liepin'
-                    ? cliRunner.jobs()
-                    : cliRunner.channelJobs(syncPlatform)
-              )
-              if (result.ok) {
-                liveJobs = extractLivePlatformJobs(syncPlatform, result.data)
-                await jobPromptStore.reconcileLiveJobs(syncPlatform, liveJobs)
-              } else {
-                liveSyncError =
-                  result.signal?.chineseReason ||
-                  result.errorMessage ||
-                  `拉取${platformName}在招职位失败，已回退展示本地岗位列表。`
-              }
-            } catch (syncErr) {
-              liveSyncError =
-                syncErr instanceof Error
-                  ? syncErr.message
-                  : `拉取${platformName}在招职位失败，已回退展示本地岗位列表。`
-            }
-          }
-
-          const items = await jobPromptStore.list(syncPlatform)
+          const syncOut = await runLiveJobsSync(syncTarget)
+          const listScope = syncTarget === 'all' ? undefined : syncTarget
+          const items = await jobPromptStore.list(listScope)
           const availableJobs = await jobPromptStore.listAvailableJobs({
             talentPoolStore,
-            liveJobs,
-            platform: syncPlatform
+            liveJobs: syncOut.liveJobs,
+            platform: listScope
           })
           const payload: JobPromptListResponse = {
             items,
             availableJobs,
             matched: null,
             hasPrompt: false,
-            liveSyncError
+            liveSyncError: syncOut.liveSyncError,
+            liveSyncSummary: syncOut.liveSyncSummary,
+            syncResults: syncOut.syncResults
           }
           return jsonOk({ ok: true, data: payload, ...payload })
         }

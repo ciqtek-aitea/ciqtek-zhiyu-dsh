@@ -31,20 +31,33 @@ import type {
 } from '../../shared/types.js'
 import {
   CALIBRATION_PLATFORMS,
+  aggregateUnifiedJobs,
   calibrationStatusLabel,
   computeLineDiff,
+  computePlatformFilterCounts,
+  filterUnifiedJobsByPlatform,
   mergePlatformKeywords,
+  normalizeCalibrationTitleKey,
   parseKeywordsInput,
+  resolveSelectionAfterFilterChange,
+  resolveSyncTargetForFilter,
   summarizeDiffStats,
-  type CalibrationMetrics
+  type CalibrationMetrics,
+  type PlatformFilterValue,
+  type UnifiedJobEntry
 } from '../lib/calibration-utils.js'
 import type { SaveJobPromptPayload } from '../types.js'
 
 const MAX_PROMPT_LENGTH = 20_000
 
+const PLATFORM_META_BY_ID = Object.fromEntries(
+  CALIBRATION_PLATFORMS.map((p) => [p.id, p])
+) as Record<PlatformId, (typeof CALIBRATION_PLATFORMS)[number]>
+
 export interface CalibrationDiffDrawerProps {
   open: boolean
   initialTab?: 'master' | 'diff' | 'history'
+  initialPlatformFilter?: PlatformFilterValue
   isDemoMode: boolean
   items: JobPromptRecord[]
   availableJobs: AvailableJobOption[]
@@ -53,7 +66,10 @@ export interface CalibrationDiffDrawerProps {
   metrics: CalibrationMetrics
   syncingLive: boolean
   liveSyncError: string | null
-  onSyncLiveJobs: (platform?: PlatformId) => Promise<void>
+  liveSyncSummary?: string | null
+  onSyncLiveJobs: (
+    platform?: PlatformId | 'all'
+  ) => Promise<{ summary?: string | null; error?: string | null } | void>
   onSavePrompt: (jobKey: string, payload: SaveJobPromptPayload) => Promise<JobPromptRecord>
   onDeletePrompt: (jobKey: string) => Promise<void>
   onGeneratePrompt?: (payload: JobPromptGenerateRequest) => Promise<JobPromptGenerateResponse>
@@ -63,12 +79,8 @@ export interface CalibrationDiffDrawerProps {
   onClose: () => void
 }
 
-function normalizeTitleKey(title: string): string {
-  return title.trim().replace(/\s+/g, ' ').toLowerCase()
-}
-
 function buildMasterJobKey(jobTitle: string): string {
-  const norm = normalizeTitleKey(jobTitle)
+  const norm = normalizeCalibrationTitleKey(jobTitle)
   const slug = norm
     .replace(/[^a-z0-9\u4e00-\u9fa5._-]+/gi, '-')
     .replace(/^-+|-+$/g, '')
@@ -91,20 +103,10 @@ function formatDateTime(iso: string | null | undefined): string {
   return `${m}-${d} ${hh}:${mm}`
 }
 
-interface UnifiedJobEntry {
-  normTitle: string
-  jobTitle: string
-  masterRecord: JobPromptRecord | null
-  legacyRecord: JobPromptRecord | null
-  hasPrompt: boolean
-  calibrationStatus: JobCalibrationStatus
-  version: number
-  updatedAt: string | null
-}
-
 export function CalibrationDiffDrawer({
   open,
   initialTab = 'master',
+  initialPlatformFilter = 'all',
   isDemoMode,
   items,
   availableJobs,
@@ -113,6 +115,7 @@ export function CalibrationDiffDrawer({
   metrics,
   syncingLive,
   liveSyncError,
+  liveSyncSummary = null,
   onSyncLiveJobs,
   onSavePrompt,
   onDeletePrompt,
@@ -123,13 +126,14 @@ export function CalibrationDiffDrawer({
   onClose
 }: CalibrationDiffDrawerProps) {
   const [activeTab, setActiveTab] = useState<'master' | 'diff' | 'history'>(initialTab)
+  const [platformFilter, setPlatformFilter] = useState<PlatformFilterValue>(initialPlatformFilter)
   const [selectedNormTitle, setSelectedNormTitle] = useState<string | null>(null)
   const [addingManual, setAddingManual] = useState(false)
   const [manualTitle, setManualTitle] = useState('')
 
   // Master prompt editor state
   const [draftPrompt, setDraftPrompt] = useState('')
-  const [keywordsOpen, setKeywordsOpen] = useState(false)
+  const [keywordsOpen, setKeywordsOpen] = useState(true)
   const [keywordInputs, setKeywordInputs] = useState<Record<PlatformId, string>>({
     liepin: '',
     boss: '',
@@ -153,66 +157,29 @@ export function CalibrationDiffDrawer({
   const [infoMsg, setInfoMsg] = useState<string | null>(null)
 
   // Deduplicate all jobs into unified job entries (1 master prompt per jobTitle)
-  const unifiedJobs = useMemo<UnifiedJobEntry[]>(() => {
-    const map = new Map<string, UnifiedJobEntry>()
-    const ensure = (jobTitle: string): UnifiedJobEntry | null => {
-      const clean = jobTitle.trim()
-      if (!clean) return null
-      const norm = normalizeTitleKey(clean)
-      let entry = map.get(norm)
-      if (!entry) {
-        entry = {
-          normTitle: norm,
-          jobTitle: clean,
-          masterRecord: null,
-          legacyRecord: null,
-          hasPrompt: false,
-          calibrationStatus: 'draft',
-          version: 0,
-          updatedAt: null
-        }
-        map.set(norm, entry)
-      }
-      return entry
-    }
+  const unifiedJobs = useMemo<UnifiedJobEntry[]>(
+    () => aggregateUnifiedJobs(items, availableJobs),
+    [items, availableJobs]
+  )
 
-    for (const item of items) {
-      const entry = ensure(item.jobTitle)
-      if (!entry) continue
-      if (item.platform === 'all') {
-        entry.masterRecord = item
-      } else if (
-        !entry.legacyRecord ||
-        Date.parse(item.updatedAt) > Date.parse(entry.legacyRecord.updatedAt)
-      ) {
-        entry.legacyRecord = item
-      }
-    }
-    for (const opt of availableJobs) {
-      ensure(opt.jobTitle)
-    }
+  const platformCounts = useMemo(
+    () => computePlatformFilterCounts(unifiedJobs),
+    [unifiedJobs]
+  )
 
-    for (const entry of map.values()) {
-      const primary = entry.masterRecord ?? entry.legacyRecord
-      entry.hasPrompt = Boolean(primary && primary.prompt.trim().length > 0)
-      entry.calibrationStatus =
-        primary?.calibrationStatus ?? (entry.hasPrompt ? 'calibrating' : 'draft')
-      entry.version = primary?.version ?? (entry.hasPrompt ? 1 : 0)
-      entry.updatedAt = primary?.updatedAt ?? null
-    }
+  const filteredJobs = useMemo(
+    () => filterUnifiedJobsByPlatform(unifiedJobs, platformFilter),
+    [unifiedJobs, platformFilter]
+  )
 
-    const rank = (s: JobCalibrationStatus) => (s === 'calibrating' ? 0 : s === 'calibrated' ? 1 : 2)
-    return [...map.values()].sort((a, b) => {
-      if (a.hasPrompt !== b.hasPrompt) return a.hasPrompt ? -1 : 1
-      const rDiff = rank(a.calibrationStatus) - rank(b.calibrationStatus)
-      if (rDiff !== 0) return rDiff
-      return a.jobTitle.localeCompare(b.jobTitle, 'zh-CN')
-    })
-  }, [items, availableJobs])
-
+  // Look up selectedEntry across all unifiedJobs so switching platform filters NEVER drops unsaved edits
   const selectedEntry = useMemo(
-    () => unifiedJobs.find((j) => j.normTitle === selectedNormTitle) ?? unifiedJobs[0] ?? null,
-    [unifiedJobs, selectedNormTitle]
+    () =>
+      unifiedJobs.find((j) => j.normTitle === selectedNormTitle) ??
+      filteredJobs[0] ??
+      unifiedJobs[0] ??
+      null,
+    [unifiedJobs, filteredJobs, selectedNormTitle]
   )
 
   const activeRecord = selectedEntry?.masterRecord ?? selectedEntry?.legacyRecord ?? null
@@ -223,11 +190,39 @@ export function CalibrationDiffDrawer({
   const prevOpenRef = useRef(false)
   const lastSyncedRecordRef = useRef<string | null>(null)
 
+  const hasUnsavedEdits = useMemo(() => {
+    if (addingManual) {
+      return (
+        manualTitle.trim().length > 0 ||
+        draftPrompt.trim().length > 0 ||
+        CALIBRATION_PLATFORMS.some(({ id }) => (keywordInputs[id] ?? '').trim().length > 0)
+      )
+    }
+    if (!selectedEntry) return false
+    if (draftPrompt !== (activeRecord?.prompt ?? '')) return true
+    for (const { id } of CALIBRATION_PLATFORMS) {
+      const savedKw = (activeRecord?.platformKeywords?.[id] ?? []).join('、')
+      if ((keywordInputs[id] ?? '') !== savedKw) return true
+    }
+    return false
+  }, [addingManual, manualTitle, draftPrompt, keywordInputs, selectedEntry, activeRecord])
+
+  const selectedHiddenByFilter = useMemo(
+    () =>
+      Boolean(
+        !addingManual &&
+          selectedEntry &&
+          !filteredJobs.some((j) => j.normTitle === selectedEntry.normTitle)
+      ),
+    [addingManual, selectedEntry, filteredJobs]
+  )
+
   useEffect(() => {
     const justOpened = open && !prevOpenRef.current
     prevOpenRef.current = open
     if (!justOpened) return
     setActiveTab(initialTab)
+    setPlatformFilter(initialPlatformFilter)
     setErrorMsg(null)
     setInfoMsg(null)
     setDiffResult(null)
@@ -235,7 +230,7 @@ export function CalibrationDiffDrawer({
     lastSyncedRecordRef.current = null
 
     if (initialJobTitle?.trim()) {
-      const norm = normalizeTitleKey(initialJobTitle)
+      const norm = normalizeCalibrationTitleKey(initialJobTitle)
       const hit = unifiedJobs.find((j) => j.normTitle === norm)
       if (hit) {
         setSelectedNormTitle(hit.normTitle)
@@ -252,7 +247,7 @@ export function CalibrationDiffDrawer({
     } else {
       setAddingManual(true)
     }
-  }, [open, initialTab, initialJobTitle, unifiedJobs])
+  }, [open, initialTab, initialPlatformFilter, initialJobTitle, unifiedJobs])
 
   // Sync editor fields when selected job changes
   useEffect(() => {
@@ -339,8 +334,12 @@ export function CalibrationDiffDrawer({
         revisionSummary: overrides?.revisionSummary,
         feedbackCount: overrides?.feedbackCount
       })
+      const wasManualCreate = addingManual
       setAddingManual(false)
-      setSelectedNormTitle(normalizeTitleKey(saved.jobTitle))
+      setSelectedNormTitle(normalizeCalibrationTitleKey(saved.jobTitle))
+      if (wasManualCreate && platformFilter !== 'all' && platformFilter !== 'manual') {
+        setPlatformFilter('all')
+      }
       setDraftPrompt(saved.prompt)
       setDiffResult(null)
       setEditingDiffFinal(false)
@@ -492,6 +491,54 @@ export function CalibrationDiffDrawer({
     }
   }
 
+  const syncTarget = resolveSyncTargetForFilter(platformFilter)
+  const syncTargetMeta = syncTarget === 'all' ? null : PLATFORM_META_BY_ID[syncTarget]
+
+  const handleSelectPlatformFilter = (nextFilter: PlatformFilterValue) => {
+    const nextFiltered = filterUnifiedJobsByPlatform(unifiedJobs, nextFilter)
+    setPlatformFilter(nextFilter)
+    const nextSelected = resolveSelectionAfterFilterChange({
+      filteredJobs: nextFiltered,
+      currentSelectedNormTitle: selectedEntry?.normTitle ?? selectedNormTitle,
+      hasUnsavedEdits,
+      addingManual
+    })
+    if (nextSelected !== selectedNormTitle) {
+      setSelectedNormTitle(nextSelected)
+    }
+  }
+
+  const handleTriggerSyncLiveJobs = async (overrideTarget?: PlatformId | 'all') => {
+    const target = overrideTarget ?? syncTarget
+    setErrorMsg(null)
+    setInfoMsg(null)
+    try {
+      const res = await onSyncLiveJobs(target)
+      if (res && typeof res === 'object') {
+        if (res.summary && liveSyncSummary === null) {
+          setInfoMsg(res.summary)
+        }
+        if (res.error) {
+          setErrorMsg(res.error)
+        }
+      }
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : String(err))
+    }
+  }
+
+  const filterOptions: Array<{ id: PlatformFilterValue; label: string; count: number }> = [
+    { id: 'all', label: '全部', count: platformCounts.all },
+    ...CALIBRATION_PLATFORMS.map((p) => ({
+      id: p.id as PlatformFilterValue,
+      label: p.label,
+      count: platformCounts[p.id]
+    })),
+    ...(platformCounts.manual > 0
+      ? [{ id: 'manual' as PlatformFilterValue, label: '手动', count: platformCounts.manual }]
+      : [])
+  ]
+
   const revisions = activeRecord?.revisions ?? []
 
   return (
@@ -537,12 +584,18 @@ export function CalibrationDiffDrawer({
             <button
               type="button"
               disabled={syncingLive}
-              onClick={() => void onSyncLiveJobs('liepin')}
+              data-testid="sync-live-jobs-btn"
+              data-sync-target={syncTarget}
+              onClick={() => void handleTriggerSyncLiveJobs()}
               className="er-btn er-btn-sm er-btn-outline"
-              title="从平台同步最新在招岗位清单"
+              title={
+                syncTargetMeta
+                  ? `仅从 ${syncTargetMeta.fullLabel} 同步最新在招岗位清单`
+                  : '同步全部当前在线平台的在招岗位清单（自动跳过离线平台）'
+              }
             >
               <RefreshCw className={`h-3.5 w-3.5 ${syncingLive ? 'animate-spin' : ''}`} />
-              <span>同步在招岗</span>
+              <span>{syncTargetMeta ? `同步 ${syncTargetMeta.label} 在招岗` : '同步在招岗'}</span>
             </button>
             <button
               type="button"
@@ -561,17 +614,20 @@ export function CalibrationDiffDrawer({
         {/* Main 2-Pane Body */}
         <div className="flex min-h-0 flex-1 overflow-hidden">
           {/* Left Unified Job List */}
-          <aside className="flex min-h-0 w-[248px] shrink-0 flex-col overflow-hidden border-r border-border-subtle bg-bg-subtle/60">
+          <aside className="flex min-h-0 w-[268px] shrink-0 flex-col overflow-hidden border-r border-border-subtle bg-bg-subtle/60">
             <div className="flex shrink-0 items-center justify-between border-b border-border-subtle px-3 py-2">
               <span className="text-[11px] font-semibold text-text-muted">
-                岗位主画像（{unifiedJobs.length}）
+                岗位主画像（{filteredJobs.length}
+                {platformFilter !== 'all' ? `/${unifiedJobs.length}` : ''}）
               </span>
               <button
                 type="button"
+                data-testid="add-manual-job-btn"
                 onClick={() => {
                   setAddingManual(true)
                   setManualTitle('')
                   setDraftPrompt('')
+                  setKeywordInputs({ liepin: '', boss: '', zhilian: '', '51job': '' })
                   setDiffResult(null)
                   setActiveTab('master')
                 }}
@@ -581,50 +637,140 @@ export function CalibrationDiffDrawer({
                 <span>新建岗位</span>
               </button>
             </div>
-            <div className="min-h-0 flex-1 space-y-1 overflow-y-auto p-2">
-              {unifiedJobs.map((job) => {
-                const isSelected = !addingManual && selectedEntry?.normTitle === job.normTitle
+
+            {/* Compact 4-Platform Filter Strip */}
+            <div
+              className="er-cal-filter-strip shrink-0"
+              role="group"
+              aria-label="按招聘平台筛选岗位"
+              data-testid="calibration-platform-filter-strip"
+            >
+              {filterOptions.map((opt) => {
+                const active = platformFilter === opt.id
                 return (
                   <button
-                    key={job.normTitle}
+                    key={opt.id}
                     type="button"
-                    onClick={() => {
-                      setAddingManual(false)
-                      setSelectedNormTitle(job.normTitle)
-                    }}
-                    className={`w-full rounded-lg border px-2.5 py-2 text-left transition-colors ${
-                      isSelected
-                        ? 'border-accent-ai-border bg-accent-ai-soft/70 text-text-primary'
-                        : 'border-transparent bg-transparent text-text-secondary hover:bg-bg-canvas'
-                    }`}
+                    aria-pressed={active}
+                    data-testid={`calibration-platform-filter-${opt.id}`}
+                    onClick={() => handleSelectPlatformFilter(opt.id)}
+                    className={`er-cal-filter-pill ${active ? 'is-active' : ''}`}
                   >
-                    <div className="flex items-center justify-between gap-1.5">
-                      <span className="truncate text-[12.5px] font-medium text-text-primary">
-                        {job.jobTitle}
-                      </span>
-                      {job.version > 0 && (
-                        <span className="shrink-0 font-mono text-[10px] text-text-muted">
-                          v{job.version}
-                        </span>
-                      )}
-                    </div>
-                    <div className="mt-1 flex items-center justify-between gap-1 text-[10.5px]">
-                      <span
-                        className={`rounded px-1.5 py-0.5 font-medium ${
-                          job.calibrationStatus === 'calibrated'
-                            ? 'bg-emerald-500/15 text-emerald-400'
-                            : job.calibrationStatus === 'calibrating'
-                              ? 'bg-amber-500/15 text-amber-400'
-                              : 'bg-bg-inset text-text-muted'
-                        }`}
-                      >
-                        {calibrationStatusLabel(job.calibrationStatus)}
-                      </span>
-                      <span className="text-text-muted">{formatDateTime(job.updatedAt)}</span>
-                    </div>
+                    <span>{opt.label}</span>
+                    <span className="er-cal-filter-count">{opt.count}</span>
                   </button>
                 )
               })}
+            </div>
+
+            <div className="min-h-0 flex-1 space-y-1 overflow-y-auto p-2">
+              {filteredJobs.length === 0 ? (
+                <div
+                  className="rounded-lg border border-dashed border-border-default px-3 py-6 text-center text-[11.5px] text-text-muted"
+                  data-testid="calibration-filtered-empty"
+                >
+                  <p>
+                    {platformFilter === 'manual'
+                      ? '暂无纯手动新建岗位'
+                      : syncTargetMeta
+                        ? `${syncTargetMeta.fullLabel} 暂无已同步岗位`
+                        : '暂无岗位，可同步在招岗或手动新建'}
+                  </p>
+                  <div className="mt-2.5 flex flex-wrap items-center justify-center gap-1.5">
+                    {syncTargetMeta && (
+                      <button
+                        type="button"
+                        disabled={syncingLive}
+                        onClick={() => void handleTriggerSyncLiveJobs(syncTargetMeta.id)}
+                        className="er-btn er-btn-sm er-btn-outline"
+                      >
+                        <RefreshCw className={`h-3 w-3 ${syncingLive ? 'animate-spin' : ''}`} />
+                        <span>同步 {syncTargetMeta.label}</span>
+                      </button>
+                    )}
+                    {platformFilter !== 'all' && (
+                      <button
+                        type="button"
+                        onClick={() => handleSelectPlatformFilter('all')}
+                        className="er-btn er-btn-sm er-btn-ghost"
+                      >
+                        <span>查看全部</span>
+                      </button>
+                    )}
+                  </div>
+                </div>
+              ) : (
+                filteredJobs.map((job) => {
+                  const isSelected = !addingManual && selectedEntry?.normTitle === job.normTitle
+                  return (
+                    <button
+                      key={job.normTitle}
+                      type="button"
+                      data-testid={`calibration-job-card-${job.normTitle}`}
+                      onClick={() => {
+                        setAddingManual(false)
+                        setSelectedNormTitle(job.normTitle)
+                      }}
+                      className={`w-full rounded-lg border px-2.5 py-2 text-left transition-colors ${
+                        isSelected
+                          ? 'border-accent-ai-border bg-accent-ai-soft/70 text-text-primary'
+                          : 'border-transparent bg-transparent text-text-secondary hover:bg-bg-canvas'
+                      }`}
+                    >
+                      <div className="flex items-center justify-between gap-1.5">
+                        <span className="truncate text-[12.5px] font-medium text-text-primary">
+                          {job.jobTitle}
+                        </span>
+                        {job.version > 0 && (
+                          <span className="shrink-0 font-mono text-[10px] text-text-muted">
+                            v{job.version}
+                          </span>
+                        )}
+                      </div>
+                      <div className="mt-1.5 flex flex-wrap items-center gap-1">
+                        {job.platforms.length > 0 ? (
+                          job.platforms.map((pid) => {
+                            const meta = PLATFORM_META_BY_ID[pid]
+                            const isActiveOnline = job.platformStatus[pid] === 'active'
+                            return (
+                              <span
+                                key={pid}
+                                data-testid={`job-platform-badge-${pid}`}
+                                title={`${meta.fullLabel}${isActiveOnline ? '（已同步在招）' : job.platformStatus[pid] === 'offline' ? '（已下架）' : ''}`}
+                                className={`er-plat-badge er-plat-badge-${pid}`}
+                              >
+                                {meta.badge}
+                              </span>
+                            )
+                          })
+                        ) : (
+                          <span
+                            data-testid="job-platform-badge-manual"
+                            title="本地手动新建岗位（无平台同步记录）"
+                            className="er-plat-badge er-plat-badge-manual"
+                          >
+                            手动
+                          </span>
+                        )}
+                      </div>
+                      <div className="mt-1.5 flex items-center justify-between gap-1 text-[10.5px]">
+                        <span
+                          className={`rounded px-1.5 py-0.5 font-medium ${
+                            job.calibrationStatus === 'calibrated'
+                              ? 'bg-status-success-bg text-status-success'
+                              : job.calibrationStatus === 'calibrating'
+                                ? 'bg-status-warning-bg text-status-warning'
+                                : 'bg-bg-inset text-text-muted'
+                          }`}
+                        >
+                          {calibrationStatusLabel(job.calibrationStatus)}
+                        </span>
+                        <span className="text-text-muted">{formatDateTime(job.updatedAt)}</span>
+                      </div>
+                    </button>
+                  )
+                })
+              )}
             </div>
           </aside>
 
@@ -668,22 +814,34 @@ export function CalibrationDiffDrawer({
             </div>
 
             {/* Alerts */}
-            {(liveSyncError || errorMsg || infoMsg) && (
+            {(liveSyncSummary || liveSyncError || errorMsg || infoMsg) && (
               <div className="space-y-1 border-b border-border-subtle px-4 py-2 text-[12px]">
+                {liveSyncSummary && (
+                  <div
+                    className="flex items-center gap-1.5 text-status-success"
+                    data-testid="calibration-live-sync-summary"
+                  >
+                    <CheckCircle2 className="h-3.5 w-3.5 shrink-0" />
+                    <span>{liveSyncSummary}</span>
+                  </div>
+                )}
                 {liveSyncError && (
-                  <div className="flex items-center gap-1.5 text-amber-400">
+                  <div
+                    className="flex items-center gap-1.5 text-status-warning"
+                    data-testid="calibration-live-sync-error"
+                  >
                     <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
                     <span>{liveSyncError}</span>
                   </div>
                 )}
                 {errorMsg && (
-                  <div className="flex items-center gap-1.5 text-rose-400" data-testid="calibration-error">
+                  <div className="flex items-center gap-1.5 text-status-danger" data-testid="calibration-error">
                     <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
                     <span>{errorMsg}</span>
                   </div>
                 )}
                 {infoMsg && (
-                  <div className="flex items-center gap-1.5 text-emerald-400" data-testid="calibration-info">
+                  <div className="flex items-center gap-1.5 text-status-success" data-testid="calibration-info">
                     <CheckCircle2 className="h-3.5 w-3.5 shrink-0" />
                     <span>{infoMsg}</span>
                   </div>
@@ -698,7 +856,7 @@ export function CalibrationDiffDrawer({
                   {addingManual ? (
                     <div>
                       <label className="mb-1 block text-[11.5px] font-medium text-text-secondary">
-                        新岗位名称（创建后全平台共享同一份主画像）
+                        新岗位名称（创建后全平台共享同一份主画像，默认标注为「手动」）
                       </label>
                       <input
                         type="text"
@@ -709,12 +867,44 @@ export function CalibrationDiffDrawer({
                       />
                     </div>
                   ) : (
-                    selectedEntry?.legacyRecord &&
-                    !selectedEntry.masterRecord && (
-                      <div className="rounded-lg border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-[11.5px] text-amber-300">
-                        检测到该岗位为旧版单平台提示词，已自动载入正文；点击「保存主画像」将无损升级为四平台共享主画像。
-                      </div>
-                    )
+                    <>
+                      {selectedEntry && (
+                        <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border-subtle bg-bg-subtle/60 px-3 py-2">
+                          <div className="flex min-w-0 flex-wrap items-center gap-1.5">
+                            <span className="truncate text-[13px] font-semibold text-text-primary">
+                              {selectedEntry.jobTitle}
+                            </span>
+                            {selectedEntry.platforms.length > 0 ? (
+                              selectedEntry.platforms.map((pid) => (
+                                <span
+                                  key={pid}
+                                  className={`er-plat-badge er-plat-badge-${pid}`}
+                                >
+                                  {PLATFORM_META_BY_ID[pid].badge}
+                                </span>
+                              ))
+                            ) : (
+                              <span className="er-plat-badge er-plat-badge-manual">手动</span>
+                            )}
+                          </div>
+                          {hasUnsavedEdits && (
+                            <span
+                              className="rounded bg-status-warning-bg px-1.5 py-0.5 text-[10.5px] font-medium text-status-warning"
+                              data-testid="unsaved-edits-indicator"
+                            >
+                              {selectedHiddenByFilter
+                                ? '有未保存修改（切换筛选已保留）'
+                                : '有未保存修改'}
+                            </span>
+                          )}
+                        </div>
+                      )}
+                      {selectedEntry?.legacyRecord && !selectedEntry.masterRecord && (
+                        <div className="rounded-lg border border-status-warning-border bg-status-warning-bg px-3 py-2 text-[11.5px] text-status-warning">
+                          检测到该岗位为旧版单平台提示词，已自动载入正文；点击「保存主画像」将无损升级为四平台共享主画像。
+                        </div>
+                      )}
+                    </>
                   )}
 
                   {/* Quick AI Draft/Polish + Feedback Calibrate Bar */}
@@ -770,7 +960,7 @@ export function CalibrationDiffDrawer({
                     <textarea
                       value={draftPrompt}
                       onChange={(e) => setDraftPrompt(e.target.value.slice(0, MAX_PROMPT_LENGTH))}
-                      rows={11}
+                      rows={9}
                       placeholder="输入该岗位的通用核心画像与正反例规则；四平台 Bot 将统一读取此主画像…"
                       className="w-full resize-y rounded-lg border border-border-default bg-bg-subtle p-3 font-mono text-[12.5px] leading-relaxed text-text-primary focus:border-accent-ai focus:outline-none"
                     />
@@ -799,22 +989,63 @@ export function CalibrationDiffDrawer({
                     </button>
                     {keywordsOpen && (
                       <div className="grid grid-cols-1 gap-2.5 border-t border-border-subtle p-3 md:grid-cols-2">
-                        {CALIBRATION_PLATFORMS.map(({ id, label }) => (
-                          <div key={id}>
-                            <label className="mb-1 block text-[11px] font-medium text-text-secondary">
-                              {label} 补充检索词（顿号或逗号分隔）
-                            </label>
-                            <input
-                              type="text"
-                              value={keywordInputs[id]}
-                              onChange={(e) =>
-                                setKeywordInputs((prev) => ({ ...prev, [id]: e.target.value }))
-                              }
-                              placeholder={`例如：FPGA、高速PCB、科学仪器`}
-                              className="w-full rounded-md border border-border-default bg-bg-canvas px-2.5 py-1.5 text-[12px] text-text-primary focus:border-accent-ai focus:outline-none"
-                            />
-                          </div>
-                        ))}
+                        {CALIBRATION_PLATFORMS.map(({ id, label, badge, fullLabel }) => {
+                          const platState = !addingManual
+                            ? selectedEntry?.platformStatus[id]
+                            : undefined
+                          return (
+                            <div key={id}>
+                              <div className="mb-1 flex items-center justify-between gap-1.5">
+                                <label
+                                  htmlFor={`calibration-kw-${id}`}
+                                  className="inline-flex items-center gap-1.5 text-[11px] font-medium text-text-secondary"
+                                >
+                                  <span className={`er-plat-badge er-plat-badge-${id}`}>
+                                    {badge}
+                                  </span>
+                                  <span>{label} 补充检索词（顿号或逗号分隔）</span>
+                                </label>
+                                {platState === 'active' && (
+                                  <span
+                                    data-testid={`keyword-source-badge-${id}`}
+                                    title={`该岗位已在 ${fullLabel} 同步为在招状态，可直接修改检索词`}
+                                    className="er-cal-synced-badge"
+                                  >
+                                    已同步在招
+                                  </span>
+                                )}
+                                {platState === 'offline' && (
+                                  <span
+                                    data-testid={`keyword-source-badge-${id}`}
+                                    title={`该岗位在 ${fullLabel} 已下架，历史记录已保留`}
+                                    className="er-cal-offline-badge"
+                                  >
+                                    已下架
+                                  </span>
+                                )}
+                                {platState === 'linked' && (
+                                  <span
+                                    data-testid={`keyword-source-badge-${id}`}
+                                    title={`该岗位在 ${fullLabel} 存在历史关联记录`}
+                                    className="er-cal-linked-badge"
+                                  >
+                                    已关联
+                                  </span>
+                                )}
+                              </div>
+                              <input
+                                id={`calibration-kw-${id}`}
+                                type="text"
+                                value={keywordInputs[id]}
+                                onChange={(e) =>
+                                  setKeywordInputs((prev) => ({ ...prev, [id]: e.target.value }))
+                                }
+                                placeholder={`例如：FPGA、高速PCB、科学仪器`}
+                                className="w-full rounded-md border border-border-default bg-bg-canvas px-2.5 py-1.5 text-[12px] text-text-primary focus:border-accent-ai focus:outline-none"
+                              />
+                            </div>
+                          )
+                        })}
                       </div>
                     )}
                   </div>

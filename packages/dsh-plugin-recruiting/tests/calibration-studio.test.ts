@@ -1,18 +1,25 @@
 import fs from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
+import { fileURLToPath } from 'node:url'
 import { createElement } from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
-import { afterEach, describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import { CandidateCalibrationBar, CalibrationTopStrip } from '../src/client/components/CalibrationBar.js'
 import { CalibrationDiffDrawer } from '../src/client/components/CalibrationDiffDrawer.js'
 import {
+  aggregateUnifiedJobs,
   buildBotHandoffCommand,
   collectCalibrationFeedbackItems,
   computeCalibrationMetrics,
   computeLineDiff,
+  computePlatformFilterCounts,
+  filterUnifiedJobsByPlatform,
+  resolveSelectionAfterFilterChange,
+  resolveSyncTargetForFilter,
   summarizeDiffStats
 } from '../src/client/lib/calibration-utils.js'
+import { createRecruitingHostPlugin } from '../src/host/index.js'
 import { createRecruitingHttpRouter } from '../src/host/http-api.js'
 import { CaptureBatchStore } from '../src/host/services/capture-batch-store.js'
 import { ChannelSessionCoordinator } from '../src/host/services/channel-coordinator.js'
@@ -23,7 +30,13 @@ import { SecretStore } from '../src/host/services/secret-store.js'
 import { TalentPoolStore } from '../src/host/services/talent-pool-store.js'
 import { ZhiyuClient } from '../src/host/services/zhiyu-client.js'
 import { createRecruitingToolRegistry } from '../src/host/tools.js'
-import type { ReviewCandidate, ReviewRoundFile } from '../src/shared/types.js'
+import type {
+  AvailableJobOption,
+  BrowserSessionSnapshot,
+  JobPromptRecord,
+  ReviewCandidate,
+  ReviewRoundFile
+} from '../src/shared/types.js'
 
 const tmpDirs: string[] = []
 
@@ -569,5 +582,578 @@ describe('Calibration Studio (C01-C06)', () => {
     )
     expect(buildScriptSrc).toContain('arbitraryTokens')
     expect(buildScriptSrc).toContain('.dsh-recruiting-root [role="dialog"]')
+  })
+
+  it('C09: aggregates multi-platform jobs in fixed order (liepin/boss/zhilian/51job), deduplicates cross-platform titles, and labels manual-only jobs', async () => {
+    const items: JobPromptRecord[] = [
+      {
+        jobKey: 'all:title:hw',
+        platform: 'all',
+        jobId: null,
+        jobTitle: '高级硬件工程师',
+        prompt: '5年以上仪器硬件研发',
+        calibrationStatus: 'calibrated',
+        version: 2,
+        updatedAt: '2026-12-09T10:00:00.000Z'
+      },
+      {
+        jobKey: 'all:title:manual',
+        platform: 'all',
+        jobId: null,
+        jobTitle: '本地手动预研岗',
+        prompt: '手动创建的预研岗位主画像',
+        calibrationStatus: 'calibrating',
+        version: 1,
+        updatedAt: '2026-12-09T09:00:00.000Z'
+      },
+      {
+        jobKey: '51job:5101',
+        platform: '51job',
+        jobId: '5101',
+        jobTitle: '高级硬件工程师',
+        prompt: '旧版51job提示词',
+        jobStatus: 'active',
+        updatedAt: '2026-12-08T09:00:00.000Z'
+      }
+    ]
+    const availableJobs: AvailableJobOption[] = [
+      {
+        jobKey: 'all:title:hw',
+        platform: 'all',
+        jobId: null,
+        jobTitle: '高级硬件工程师',
+        hasPrompt: true,
+        source: 'saved',
+        updatedAt: '2026-12-09T10:00:00.000Z'
+      },
+      {
+        jobKey: 'zhilian:z1',
+        platform: 'zhilian',
+        jobId: 'z1',
+        jobTitle: '  高级硬件工程师 ',
+        hasPrompt: false,
+        source: 'archived',
+        updatedAt: null,
+        jobStatus: 'offline'
+      },
+      {
+        jobKey: 'boss:b1',
+        platform: 'boss',
+        jobId: 'b1',
+        jobTitle: '高级硬件工程师',
+        hasPrompt: false,
+        source: 'live_platform',
+        updatedAt: null,
+        jobStatus: 'active'
+      },
+      {
+        jobKey: 'liepin:l1',
+        platform: 'liepin',
+        jobId: 'l1',
+        jobTitle: '高级硬件工程师',
+        hasPrompt: false,
+        source: 'live_liepin',
+        updatedAt: null,
+        jobStatus: 'active'
+      },
+      // Duplicate liepin entry from talent_pool should deduplicate cleanly
+      {
+        jobKey: 'liepin:title:hw-dup',
+        platform: 'liepin',
+        jobId: null,
+        jobTitle: '高级硬件工程师',
+        hasPrompt: false,
+        source: 'talent_pool',
+        updatedAt: null,
+        jobStatus: 'unknown'
+      },
+      {
+        jobKey: 'all:title:manual',
+        platform: 'all',
+        jobId: null,
+        jobTitle: '本地手动预研岗',
+        hasPrompt: true,
+        source: 'saved',
+        updatedAt: '2026-12-09T09:00:00.000Z'
+      }
+    ]
+
+    const unified = aggregateUnifiedJobs(items, availableJobs)
+    expect(unified).toHaveLength(2)
+
+    const hw = unified.find((j) => j.jobTitle === '高级硬件工程师')!
+    expect(hw.platforms).toEqual(['liepin', 'boss', 'zhilian', '51job'])
+    expect(hw.syncedActivePlatforms).toEqual(['liepin', 'boss', '51job'])
+    expect(hw.platformStatus).toEqual({
+      liepin: 'active',
+      boss: 'active',
+      zhilian: 'offline',
+      '51job': 'active'
+    })
+    expect(hw.isManualOnly).toBe(false)
+    expect(hw.masterRecord?.version).toBe(2)
+
+    const manual = unified.find((j) => j.jobTitle === '本地手动预研岗')!
+    expect(manual.platforms).toEqual([])
+    expect(manual.syncedActivePlatforms).toEqual([])
+    expect(manual.isManualOnly).toBe(true)
+
+    const counts = computePlatformFilterCounts(unified)
+    expect(counts).toEqual({
+      all: 2,
+      liepin: 1,
+      boss: 1,
+      zhilian: 1,
+      '51job': 1,
+      manual: 1
+    })
+
+    // Verify JobPromptStore.listAvailableJobs preserves per-platform entries alongside 'all' master prompt
+    const dir = await makeTempDir()
+    const configStore = new ConfigStore({ hrWorkspace: dir })
+    const store = new JobPromptStore({ configStore })
+    await store.upsert({
+      platform: 'all',
+      jobTitle: '高级硬件工程师',
+      prompt: '统一主画像'
+    })
+    await store.reconcileLiveJobs('liepin', [{ platform: 'liepin', jobId: 'lp-1', jobTitle: '高级硬件工程师' }])
+    await store.reconcileLiveJobs('boss', [{ platform: 'boss', jobId: 'bs-1', jobTitle: '高级硬件工程师' }])
+    const storeItems = await store.list()
+    const storeAvail = await store.listAvailableJobs()
+    const fromStore = aggregateUnifiedJobs(storeItems, storeAvail)
+    expect(fromStore).toHaveLength(1)
+    expect(fromStore[0]?.platforms).toEqual(['liepin', 'boss'])
+    expect(fromStore[0]?.syncedActivePlatforms).toEqual(['liepin', 'boss'])
+    expect(fromStore[0]?.isManualOnly).toBe(false)
+  })
+
+  it('C10: platform filtering keeps selection sane, preserves unsaved edits across filter switches, and resolves sync targets accurately', () => {
+    const unified = aggregateUnifiedJobs(
+      [
+        {
+          jobKey: 'all:title:manual',
+          platform: 'all',
+          jobId: null,
+          jobTitle: '手动岗',
+          prompt: '主画像',
+          updatedAt: '2026-12-09T10:00:00.000Z'
+        }
+      ],
+      [
+        {
+          jobKey: 'liepin:1',
+          platform: 'liepin',
+          jobId: '1',
+          jobTitle: '跨平台岗',
+          hasPrompt: false,
+          source: 'live_liepin',
+          updatedAt: null,
+          jobStatus: 'active'
+        },
+        {
+          jobKey: 'boss:2',
+          platform: 'boss',
+          jobId: '2',
+          jobTitle: '跨平台岗',
+          hasPrompt: false,
+          source: 'live_platform',
+          updatedAt: null,
+          jobStatus: 'active'
+        },
+        {
+          jobKey: 'zhilian:3',
+          platform: 'zhilian',
+          jobId: '3',
+          jobTitle: '智联专属岗',
+          hasPrompt: false,
+          source: 'live_platform',
+          updatedAt: null,
+          jobStatus: 'active'
+        }
+      ]
+    )
+
+    expect(filterUnifiedJobsByPlatform(unified, 'all')).toHaveLength(3)
+    expect(filterUnifiedJobsByPlatform(unified, 'liepin').map((j) => j.jobTitle)).toEqual(['跨平台岗'])
+    expect(filterUnifiedJobsByPlatform(unified, 'boss').map((j) => j.jobTitle)).toEqual(['跨平台岗'])
+    expect(filterUnifiedJobsByPlatform(unified, 'zhilian').map((j) => j.jobTitle)).toEqual(['智联专属岗'])
+    expect(filterUnifiedJobsByPlatform(unified, '51job')).toHaveLength(0)
+    expect(filterUnifiedJobsByPlatform(unified, 'manual').map((j) => j.jobTitle)).toEqual(['手动岗'])
+
+    const zlFiltered = filterUnifiedJobsByPlatform(unified, 'zhilian')
+    const crossNorm = unified.find((j) => j.jobTitle === '跨平台岗')!.normTitle
+    const zlNorm = unified.find((j) => j.jobTitle === '智联专属岗')!.normTitle
+
+    // Without unsaved edits: switches selection to first job in filtered list
+    expect(
+      resolveSelectionAfterFilterChange({
+        filteredJobs: zlFiltered,
+        currentSelectedNormTitle: crossNorm,
+        hasUnsavedEdits: false,
+        addingManual: false
+      })
+    ).toBe(zlNorm)
+
+    // With unsaved edits: NEVER drops current selection so unsaved edits remain intact!
+    expect(
+      resolveSelectionAfterFilterChange({
+        filteredJobs: zlFiltered,
+        currentSelectedNormTitle: crossNorm,
+        hasUnsavedEdits: true,
+        addingManual: false
+      })
+    ).toBe(crossNorm)
+
+    // While adding manual job: preserves state
+    expect(
+      resolveSelectionAfterFilterChange({
+        filteredJobs: zlFiltered,
+        currentSelectedNormTitle: crossNorm,
+        hasUnsavedEdits: false,
+        addingManual: true
+      })
+    ).toBe(crossNorm)
+
+    // Sync target resolution
+    expect(resolveSyncTargetForFilter('all')).toBe('all')
+    expect(resolveSyncTargetForFilter('manual')).toBe('all')
+    expect(resolveSyncTargetForFilter('liepin')).toBe('liepin')
+    expect(resolveSyncTargetForFilter('boss')).toBe('boss')
+    expect(resolveSyncTargetForFilter('zhilian')).toBe('zhilian')
+    expect(resolveSyncTargetForFilter('51job')).toBe('51job')
+  })
+
+  it('C11: CalibrationDiffDrawer renders 4-platform filter strip, multi-platform & manual badges, Tab 1 synced badges, and light/dark theme tokens', async () => {
+    const items: JobPromptRecord[] = [
+      {
+        jobKey: 'all:title:hw',
+        platform: 'all',
+        jobId: null,
+        jobTitle: '高级硬件工程师',
+        prompt: '核心硬件研发主画像',
+        platformKeywords: { liepin: ['高速PCB'], boss: ['FPGA'] },
+        calibrationStatus: 'calibrating',
+        version: 2,
+        updatedAt: '2026-12-09T10:00:00.000Z'
+      },
+      {
+        jobKey: 'all:title:manual',
+        platform: 'all',
+        jobId: null,
+        jobTitle: '手动新建战略岗',
+        prompt: '手动新建主画像',
+        calibrationStatus: 'draft',
+        version: 1,
+        updatedAt: '2026-12-09T09:00:00.000Z'
+      }
+    ]
+    const availableJobs: AvailableJobOption[] = [
+      {
+        jobKey: 'liepin:101',
+        platform: 'liepin',
+        jobId: '101',
+        jobTitle: '高级硬件工程师',
+        hasPrompt: false,
+        source: 'live_liepin',
+        updatedAt: null,
+        jobStatus: 'active'
+      },
+      {
+        jobKey: 'boss:201',
+        platform: 'boss',
+        jobId: '201',
+        jobTitle: '高级硬件工程师',
+        hasPrompt: false,
+        source: 'live_platform',
+        updatedAt: null,
+        jobStatus: 'active'
+      },
+      {
+        jobKey: 'zhilian:301',
+        platform: 'zhilian',
+        jobId: '301',
+        jobTitle: '高级硬件工程师',
+        hasPrompt: false,
+        source: 'archived',
+        updatedAt: null,
+        jobStatus: 'offline'
+      },
+      {
+        jobKey: '51job:401',
+        platform: '51job',
+        jobId: '401',
+        jobTitle: '精密装调工程师',
+        hasPrompt: false,
+        source: 'live_platform',
+        updatedAt: null,
+        jobStatus: 'active'
+      }
+    ]
+
+    const baseProps = {
+      open: true,
+      initialTab: 'master' as const,
+      isDemoMode: false,
+      items,
+      availableJobs,
+      feedbackItems: [],
+      metrics: {
+        total: 0,
+        calibratedCount: 0,
+        alignedCount: 0,
+        falsePositiveCount: 0,
+        falseNegativeCount: 0,
+        mismatchCount: 0,
+        agreementRate: null
+      },
+      syncingLive: false,
+      liveSyncError: null,
+      liveSyncSummary: '已同步 猎聘(1)、BOSS(1) 共 2 个在招岗；已跳过离线平台：智联、51job',
+      onSyncLiveJobs: async () => undefined,
+      onSavePrompt: async () => {
+        throw new Error('noop')
+      },
+      onDeletePrompt: async () => undefined,
+      onHandoffToBot: async () => undefined,
+      onClose: () => undefined
+    }
+
+    const htmlAll = renderToStaticMarkup(createElement(CalibrationDiffDrawer, baseProps))
+    // Filter strip & counts
+    expect(htmlAll).toContain('data-testid="calibration-platform-filter-strip"')
+    expect(htmlAll).toContain('data-testid="calibration-platform-filter-all"')
+    expect(htmlAll).toContain('data-testid="calibration-platform-filter-liepin"')
+    expect(htmlAll).toContain('data-testid="calibration-platform-filter-boss"')
+    expect(htmlAll).toContain('data-testid="calibration-platform-filter-zhilian"')
+    expect(htmlAll).toContain('data-testid="calibration-platform-filter-51job"')
+    expect(htmlAll).toContain('data-testid="calibration-platform-filter-manual"')
+
+    // Colored micro-badges (猎 / BOSS / 智 / 51) + neutral 手动
+    expect(htmlAll).toContain('er-plat-badge-liepin')
+    expect(htmlAll).toContain('er-plat-badge-boss')
+    expect(htmlAll).toContain('er-plat-badge-zhilian')
+    expect(htmlAll).toContain('er-plat-badge-51job')
+    expect(htmlAll).toContain('er-plat-badge-manual')
+    expect(htmlAll).toContain('>猎<')
+    expect(htmlAll).toContain('>BOSS<')
+    expect(htmlAll).toContain('>智<')
+    expect(htmlAll).toContain('>51<')
+    expect(htmlAll).toContain('>手动<')
+
+    // Sync button targets 'all' when filter is 'all' and displays sync summary
+    expect(htmlAll).toContain('data-sync-target="all"')
+    expect(htmlAll).toContain('data-testid="calibration-live-sync-summary"')
+    expect(htmlAll).toContain('已跳过离线平台：智联、51job')
+
+    // Tab 1 shows synced source badges next to keyword inputs + keeps manual save & handoff buttons
+    expect(htmlAll).toContain('data-testid="keyword-source-badge-liepin"')
+    expect(htmlAll).toContain('data-testid="keyword-source-badge-boss"')
+    expect(htmlAll).toContain('已同步在招')
+    expect(htmlAll).toContain('data-testid="keyword-source-badge-zhilian"')
+    expect(htmlAll).toContain('已下架')
+    expect(htmlAll).toContain('data-testid="save-master-prompt-btn"')
+    expect(htmlAll).toContain('data-testid="handoff-bot-btn"')
+
+    // Single-platform filter renders only matching jobs & targets that single platform on sync button
+    const htmlBoss = renderToStaticMarkup(
+      createElement(CalibrationDiffDrawer, {
+        ...baseProps,
+        initialPlatformFilter: 'boss'
+      })
+    )
+    expect(htmlBoss).toContain('data-sync-target="boss"')
+    expect(htmlBoss).toContain('同步 BOSS 在招岗')
+    expect(htmlBoss).toContain('高级硬件工程师')
+    expect(htmlBoss).not.toContain('data-testid="calibration-job-card-精密装调工程师"')
+    expect(htmlBoss).not.toContain('data-testid="calibration-job-card-手动新建战略岗"')
+
+    // Verify light & dark CSS variables for all 4 platform badges
+    const pkgRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
+    const tokensCss = await fs.readFile(
+      path.join(pkgRoot, 'src/client/styles/tokens.css'),
+      'utf8'
+    )
+    const recruitingCss = await fs.readFile(
+      path.join(pkgRoot, 'src/client/styles/recruiting.css'),
+      'utf8'
+    )
+    for (const key of ['--plat-liepin-fg', '--plat-boss-fg', '--plat-zhilian-fg', '--plat-51job-fg']) {
+      expect(tokensCss).toContain(key)
+      expect(recruitingCss).toContain(key)
+    }
+  })
+
+  it('C12: POST /api/recruiting/job-prompts/sync-jobs syncs all online platforms when platform=all (skipping offline silently) and single platform when specified', async () => {
+    const dir = await makeTempDir()
+    const sessionsDir = path.join(dir, 'sessions')
+    const calledScripts: string[] = []
+    const cliExecutor = vi.fn(async ({ args }: { args: string[] }) => {
+      const bin = path.basename(args[0] ?? '')
+      calledScripts.push(`${bin}:${args.slice(1).join(' ')}`)
+      const isBoss = bin.includes('boss')
+      const isZhilian = bin.includes('zhilian')
+      const is51 = bin.includes('51job')
+      if (args.includes('whoami')) {
+        return {
+          exitCode: 0,
+          stdout: JSON.stringify({
+            ok: true,
+            data: { accountName: isBoss ? 'HR-Boss' : 'HR-Liepin', accountId: isBoss ? 'b-acc' : 'l-acc' }
+          }),
+          stderr: ''
+        }
+      }
+      if (args.includes('jobs')) {
+        if (isBoss) {
+          return {
+            exitCode: 0,
+            stdout: JSON.stringify({
+              ok: true,
+              data: {
+                jobs: [
+                  { encryptJobId: 'boss-101', jobName: '高级硬件工程师' },
+                  { encryptJobId: 'boss-102', jobName: 'BOSS专属光学工程师' }
+                ]
+              }
+            }),
+            stderr: ''
+          }
+        }
+        if (isZhilian || is51) {
+          throw new Error('OFFLINE_PLATFORM_SHOULD_NOT_BE_CALLED')
+        }
+        return {
+          exitCode: 0,
+          stdout: JSON.stringify({
+            ok: true,
+            data: {
+              items: [{ id: 'lp-101', title: '高级硬件工程师' }]
+            }
+          }),
+          stderr: ''
+        }
+      }
+      return { exitCode: 0, stdout: JSON.stringify({ ok: true, data: {} }), stderr: '' }
+    })
+
+    const host = createRecruitingHostPlugin({
+      hrWorkspace: dir,
+      liepinSessionPath: path.join(sessionsDir, 'liepin.json'),
+      platformSessionPaths: {
+        boss: path.join(sessionsDir, 'boss.json'),
+        zhilian: path.join(sessionsDir, 'zhilian.json'),
+        '51job': path.join(sessionsDir, '51job.json')
+      },
+      cliExecutor
+    })
+
+    // 1. All 4 platforms offline -> sync platform=all skips all without error and never calls CLI
+    const offlineResp = await host.httpRouter.handleRequest({
+      method: 'POST',
+      path: '/api/recruiting/job-prompts/sync-jobs',
+      body: { platform: 'all' }
+    })
+    expect(offlineResp.status).toBe(200)
+    const offlineData = (
+      offlineResp.body as {
+        data: {
+          liveSyncError: string | null
+          liveSyncSummary: string | null
+          syncResults: Array<{ platform: string; status: string }>
+        }
+      }
+    ).data
+    expect(offlineData.liveSyncError).toBeNull()
+    expect(offlineData.liveSyncSummary).toContain('当前无在线招聘平台')
+    expect(offlineData.syncResults.every((r) => r.status === 'skipped')).toBe(true)
+    expect(cliExecutor).not.toHaveBeenCalled()
+
+    // 2. Bring liepin & boss online (human_gui); leave zhilian & 51job offline (logged_out)
+    const liepinSnap: BrowserSessionSnapshot = {
+      url: 'https://lpt.liepin.com/recommend',
+      userAgent: 'Mozilla/5.0 Chrome/134.0.0.0 Safari/537.36',
+      cookies: [
+        { name: 'UniqueKey', value: 'uk-c12', domain: '.liepin.com', httpOnly: true, secure: true },
+        { name: 'XSRF-TOKEN', value: 'xsrf-c12', domain: 'lpt.liepin.com', httpOnly: false, secure: true }
+      ]
+    }
+    const bossSnap: BrowserSessionSnapshot = {
+      url: 'https://www.zhipin.com/web/chat/recommend',
+      userAgent: 'Mozilla/5.0 Chrome/134.0.0.0 Safari/537.36',
+      cookies: [
+        { name: 'wt2', value: 'wt2-c12', domain: '.zhipin.com', httpOnly: true, secure: true },
+        { name: '__zp_stoken__', value: 'stoken-c12', domain: '.zhipin.com', httpOnly: false, secure: true },
+        { name: 'bst', value: 'bst-c12', domain: '.zhipin.com', httpOnly: false, secure: true }
+      ]
+    }
+    await host.coordinator.syncFromBrowserSnapshot('liepin', liepinSnap)
+    await host.coordinator.syncFromBrowserSnapshot('boss', bossSnap)
+
+    // Save a master prompt first so we verify listAvailableJobs keeps per-platform entries alongside 'all'
+    await host.jobPromptStore.upsert({
+      platform: 'all',
+      jobTitle: '高级硬件工程师',
+      prompt: '统一通用主画像'
+    })
+
+    calledScripts.length = 0
+    const allResp = await host.httpRouter.handleRequest({
+      method: 'POST',
+      path: '/api/recruiting/job-prompts/sync-jobs',
+      body: { platform: 'all' }
+    })
+    expect(allResp.status).toBe(200)
+    const allData = (
+      allResp.body as {
+        data: {
+          items: JobPromptRecord[]
+          availableJobs: AvailableJobOption[]
+          liveSyncError: string | null
+          liveSyncSummary: string | null
+          syncResults: Array<{ platform: string; status: string; jobCount?: number }>
+        }
+      }
+    ).data
+    expect(allData.liveSyncError).toBeNull()
+    expect(allData.liveSyncSummary).toContain('猎聘(1)')
+    expect(allData.liveSyncSummary).toContain('BOSS(2)')
+    expect(allData.liveSyncSummary).toContain('共 3 个在招岗')
+    expect(allData.liveSyncSummary).toContain('已跳过离线平台：智联、51job')
+    expect(allData.syncResults).toEqual([
+      { platform: 'liepin', status: 'synced', jobCount: 1 },
+      { platform: 'boss', status: 'synced', jobCount: 2 },
+      expect.objectContaining({ platform: 'zhilian', status: 'skipped' }),
+      expect.objectContaining({ platform: '51job', status: 'skipped' })
+    ])
+    // Verify offline platforms were never called
+    expect(calledScripts.some((s) => s.includes('zhilian') || s.includes('51job'))).toBe(false)
+
+    // Verify client aggregation sees both liepin & boss on the shared title + boss-only job
+    const aggregated = aggregateUnifiedJobs(allData.items, allData.availableJobs)
+    const hw = aggregated.find((j) => j.jobTitle === '高级硬件工程师')!
+    const bossOnly = aggregated.find((j) => j.jobTitle === 'BOSS专属光学工程师')!
+    expect(hw.platforms).toEqual(['liepin', 'boss'])
+    expect(hw.syncedActivePlatforms).toEqual(['liepin', 'boss'])
+    expect(bossOnly.platforms).toEqual(['boss'])
+
+    // 3. Single platform sync (platform: 'boss') only calls boss CLI
+    calledScripts.length = 0
+    const bossOnlyResp = await host.httpRouter.handleRequest({
+      method: 'POST',
+      path: '/api/recruiting/job-prompts/sync-jobs',
+      body: { platform: 'boss' }
+    })
+    expect(bossOnlyResp.status).toBe(200)
+    const bossOnlyData = (
+      bossOnlyResp.body as {
+        data: { liveSyncError: string | null; liveSyncSummary: string | null }
+      }
+    ).data
+    expect(bossOnlyData.liveSyncError).toBeNull()
+    expect(bossOnlyData.liveSyncSummary).toBe('已同步 BOSS 共 2 个在招岗')
+    expect(calledScripts.every((s) => s.includes('boss'))).toBe(true)
+
+    host.dispose()
   })
 })

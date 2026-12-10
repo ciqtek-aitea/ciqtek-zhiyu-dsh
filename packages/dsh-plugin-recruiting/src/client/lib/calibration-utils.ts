@@ -1,7 +1,9 @@
 import type {
+  AvailableJobOption,
   CalibrationFeedbackItem,
   HumanCalibrationVerdict,
   JobCalibrationStatus,
+  JobPromptPlatform,
   JobPromptRecord,
   PlatformId,
   PlatformKeywordsMap,
@@ -40,12 +42,242 @@ export const QUICK_CALIBRATION_REASONS: readonly string[] = [
   '核心交付匹配度高'
 ]
 
-export const CALIBRATION_PLATFORMS: readonly { id: PlatformId; label: string }[] = [
-  { id: 'liepin', label: '猎聘' },
-  { id: 'boss', label: 'BOSS' },
-  { id: 'zhilian', label: '智联' },
-  { id: '51job', label: '51job' }
+export const CALIBRATION_PLATFORMS: readonly {
+  id: PlatformId
+  label: string
+  badge: string
+  fullLabel: string
+}[] = [
+  { id: 'liepin', label: '猎聘', badge: '猎', fullLabel: '猎聘' },
+  { id: 'boss', label: 'BOSS', badge: 'BOSS', fullLabel: 'BOSS直聘' },
+  { id: 'zhilian', label: '智联', badge: '智', fullLabel: '智联招聘' },
+  { id: '51job', label: '51job', badge: '51', fullLabel: '前程无忧' }
 ]
+
+export type PlatformFilterValue = 'all' | PlatformId | 'manual'
+
+export type UnifiedJobPlatformState = 'active' | 'offline' | 'linked'
+
+export interface UnifiedJobEntry {
+  normTitle: string
+  jobTitle: string
+  masterRecord: JobPromptRecord | null
+  legacyRecord: JobPromptRecord | null
+  /** Deduplicated platforms in fixed order: liepin -> boss -> zhilian -> 51job */
+  platforms: PlatformId[]
+  /** Platforms where this job is currently synced as active */
+  syncedActivePlatforms: PlatformId[]
+  /** Per-platform provenance state for synced/archived/linked badges */
+  platformStatus: Partial<Record<PlatformId, UnifiedJobPlatformState>>
+  /** True when the job was only created locally without any platform association */
+  isManualOnly: boolean
+  hasPrompt: boolean
+  calibrationStatus: JobCalibrationStatus
+  version: number
+  updatedAt: string | null
+}
+
+export interface PlatformFilterCounts {
+  all: number
+  liepin: number
+  boss: number
+  zhilian: number
+  '51job': number
+  manual: number
+}
+
+const SINGLE_PLATFORM_SET = new Set<string>(['liepin', 'boss', 'zhilian', '51job'])
+
+export function isSinglePlatformId(platform: JobPromptPlatform | string | null | undefined): platform is PlatformId {
+  return typeof platform === 'string' && SINGLE_PLATFORM_SET.has(platform)
+}
+
+export function normalizeCalibrationTitleKey(title: string): string {
+  return title.trim().replace(/\s+/g, ' ').toLowerCase()
+}
+
+function mergePlatformState(
+  prev: UnifiedJobPlatformState | undefined,
+  next: UnifiedJobPlatformState
+): UnifiedJobPlatformState {
+  if (prev === 'active' || next === 'active') return 'active'
+  if (prev === 'offline' || next === 'offline') return 'offline'
+  return 'linked'
+}
+
+/**
+ * Deduplicates and aggregates job prompts & availableJobs into unified job entries
+ * (1 master prompt per normalized jobTitle), preserving deduplicated platforms in fixed
+ * liepin/boss/zhilian/51job order and identifying purely manual local jobs.
+ */
+export function aggregateUnifiedJobs(
+  items: readonly JobPromptRecord[],
+  availableJobs: readonly AvailableJobOption[]
+): UnifiedJobEntry[] {
+  const map = new Map<string, UnifiedJobEntry>()
+  const platformSets = new Map<string, Set<PlatformId>>()
+
+  const ensure = (jobTitle: string): UnifiedJobEntry | null => {
+    const clean = jobTitle.trim()
+    if (!clean) return null
+    const norm = normalizeCalibrationTitleKey(clean)
+    let entry = map.get(norm)
+    if (!entry) {
+      entry = {
+        normTitle: norm,
+        jobTitle: clean,
+        masterRecord: null,
+        legacyRecord: null,
+        platforms: [],
+        syncedActivePlatforms: [],
+        platformStatus: {},
+        isManualOnly: true,
+        hasPrompt: false,
+        calibrationStatus: 'draft',
+        version: 0,
+        updatedAt: null
+      }
+      map.set(norm, entry)
+      platformSets.set(norm, new Set<PlatformId>())
+    }
+    return entry
+  }
+
+  for (const item of items) {
+    const entry = ensure(item.jobTitle)
+    if (!entry) continue
+    if (item.platform === 'all') {
+      if (
+        !entry.masterRecord ||
+        Date.parse(item.updatedAt) >= Date.parse(entry.masterRecord.updatedAt)
+      ) {
+        entry.masterRecord = item
+      }
+    } else if (isSinglePlatformId(item.platform)) {
+      if (
+        !entry.legacyRecord ||
+        Date.parse(item.updatedAt) > Date.parse(entry.legacyRecord.updatedAt)
+      ) {
+        entry.legacyRecord = item
+      }
+      platformSets.get(entry.normTitle)!.add(item.platform)
+      const state: UnifiedJobPlatformState =
+        item.jobStatus === 'active'
+          ? 'active'
+          : item.jobStatus === 'offline'
+            ? 'offline'
+            : 'linked'
+      entry.platformStatus[item.platform] = mergePlatformState(
+        entry.platformStatus[item.platform],
+        state
+      )
+    }
+  }
+
+  for (const opt of availableJobs) {
+    const entry = ensure(opt.jobTitle)
+    if (!entry) continue
+    if (isSinglePlatformId(opt.platform)) {
+      platformSets.get(entry.normTitle)!.add(opt.platform)
+      const state: UnifiedJobPlatformState =
+        opt.jobStatus === 'active' ||
+        opt.source === 'live_liepin' ||
+        opt.source === 'live_platform'
+          ? 'active'
+          : opt.jobStatus === 'offline'
+            ? 'offline'
+            : 'linked'
+      entry.platformStatus[opt.platform] = mergePlatformState(
+        entry.platformStatus[opt.platform],
+        state
+      )
+    }
+  }
+
+  for (const entry of map.values()) {
+    const pSet = platformSets.get(entry.normTitle)!
+    entry.platforms = CALIBRATION_PLATFORMS.map((p) => p.id).filter((id) => pSet.has(id))
+    entry.syncedActivePlatforms = entry.platforms.filter(
+      (id) => entry.platformStatus[id] === 'active'
+    )
+    entry.isManualOnly = entry.platforms.length === 0
+
+    const primary = entry.masterRecord ?? entry.legacyRecord
+    entry.hasPrompt = Boolean(primary && primary.prompt.trim().length > 0)
+    entry.calibrationStatus =
+      primary?.calibrationStatus ?? (entry.hasPrompt ? 'calibrating' : 'draft')
+    entry.version = primary?.version ?? (entry.hasPrompt ? 1 : 0)
+    entry.updatedAt = primary?.updatedAt ?? null
+  }
+
+  const rank = (s: JobCalibrationStatus) => (s === 'calibrating' ? 0 : s === 'calibrated' ? 1 : 2)
+  return [...map.values()].sort((a, b) => {
+    if (a.hasPrompt !== b.hasPrompt) return a.hasPrompt ? -1 : 1
+    const rDiff = rank(a.calibrationStatus) - rank(b.calibrationStatus)
+    if (rDiff !== 0) return rDiff
+    return a.jobTitle.localeCompare(b.jobTitle, 'zh-CN')
+  })
+}
+
+export function computePlatformFilterCounts(
+  jobs: readonly UnifiedJobEntry[]
+): PlatformFilterCounts {
+  const counts: PlatformFilterCounts = {
+    all: jobs.length,
+    liepin: 0,
+    boss: 0,
+    zhilian: 0,
+    '51job': 0,
+    manual: 0
+  }
+  for (const job of jobs) {
+    if (job.isManualOnly) {
+      counts.manual += 1
+      continue
+    }
+    for (const p of job.platforms) {
+      counts[p] += 1
+    }
+  }
+  return counts
+}
+
+export function filterUnifiedJobsByPlatform(
+  jobs: readonly UnifiedJobEntry[],
+  filter: PlatformFilterValue
+): UnifiedJobEntry[] {
+  if (filter === 'all') return [...jobs]
+  if (filter === 'manual') return jobs.filter((j) => j.isManualOnly)
+  return jobs.filter((j) => j.platforms.includes(filter))
+}
+
+/**
+ * Computes the selected job normTitle after switching platform filter.
+ * Preserves current selection whenever there are unsaved edits or manual creation in progress.
+ */
+export function resolveSelectionAfterFilterChange(params: {
+  filteredJobs: readonly UnifiedJobEntry[]
+  currentSelectedNormTitle: string | null
+  hasUnsavedEdits: boolean
+  addingManual: boolean
+}): string | null {
+  const { filteredJobs, currentSelectedNormTitle, hasUnsavedEdits, addingManual } = params
+  if (hasUnsavedEdits || addingManual) {
+    return currentSelectedNormTitle
+  }
+  if (
+    currentSelectedNormTitle &&
+    filteredJobs.some((j) => j.normTitle === currentSelectedNormTitle)
+  ) {
+    return currentSelectedNormTitle
+  }
+  return filteredJobs[0]?.normTitle ?? currentSelectedNormTitle
+}
+
+export function resolveSyncTargetForFilter(filter: PlatformFilterValue): PlatformId | 'all' {
+  if (filter === 'all' || filter === 'manual') return 'all'
+  return filter
+}
 
 export function calibrationStatusLabel(status?: JobCalibrationStatus): string {
   switch (status) {

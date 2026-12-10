@@ -224,7 +224,7 @@ export interface RecruitingApiClient {
   getTalentPoolCandidate?: (uid: string) => Promise<TalentPoolCandidateDetail>
   getTalentPoolAttachmentUrl?: (uid: string) => string
   listJobPrompts?: (params?: JobPromptQueryParams) => Promise<JobPromptListResponse>
-  syncJobPromptJobs?: (platform: PlatformId) => Promise<JobPromptListResponse>
+  syncJobPromptJobs?: (platform?: PlatformId | 'all') => Promise<JobPromptListResponse>
   saveJobPrompt?: (
     jobKey: string,
     payload: SaveJobPromptPayload
@@ -464,7 +464,7 @@ export function createFetchRecruitingApiClient(
         `${prefix}/api/recruiting/job-prompts${suffix}`
       )
     },
-    syncJobPromptJobs: (platform) =>
+    syncJobPromptJobs: (platform = 'all') =>
       fetchJsonEnvelope<JobPromptListResponse>(
         fetchImpl,
         `${prefix}/api/recruiting/job-prompts/sync-jobs`,
