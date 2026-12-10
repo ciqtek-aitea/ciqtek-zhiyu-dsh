@@ -119,19 +119,25 @@ describe('evaluatePreExecuteGuard (Zhiyu/cookie redlines + Liepin read/write cha
     expect(decCursorsLoggedOut.code).toBe('ALLOWED_LOCAL_READONLY')
     expect(decCursorsLoggedOut.acquiredLock).toBe(false)
 
-    // 4. Network/write Liepin CLI commands are blocked when logged_out
+    // 4. Network/write Liepin CLI commands are blocked when logged_out (job write commands are unconditionally disabled by e1992)
     const liepinWriteShellCommands = [
       'node recruit-liepin.mjs greet --input greet.json --execute',
       'recruit-liepin send --input msg.json --execute',
-      'recruit-liepin request-attachment --input req.json --execute',
-      'recruit-liepin job end --job-id 87201815 --execute',
-      'recruit-liepin job publish --input j.json --execute'
+      'recruit-liepin request-attachment --input req.json --execute'
     ]
     for (const cmd of liepinWriteShellCommands) {
       expect(isShellLiepinCliInvocation('bash', { command: cmd })).toBe(true)
       const blocked = await evaluatePreExecuteGuard('bash', { command: cmd }, coord)
       expect(blocked.allowed).toBe(false)
       expect(blocked.code).toBe('CHANNEL_NOT_LOGGED_IN')
+    }
+    for (const disabledJobCmd of [
+      'recruit-liepin job end --job-id 87201815 --execute',
+      'recruit-liepin job publish --input j.json --execute'
+    ]) {
+      const blockedJob = await evaluatePreExecuteGuard('bash', { command: disabledJobCmd }, coord)
+      expect(blockedJob.allowed).toBe(false)
+      expect(blockedJob.code).toBe('BOT_JOB_WRITE_DISABLED')
     }
 
     // 5. Once logged in (human_gui idle), Liepin write CLI commands are ALLOWED and auto-acquire `auto_turn` mutex lock!
@@ -148,14 +154,14 @@ describe('evaluatePreExecuteGuard (Zhiyu/cookie redlines + Liepin read/write cha
     expect(coord.getStatus('liepin').officialViewLocked).toBe(true)
     expect(coord.getStatus('liepin').activeActionLabel).toContain('打招呼')
 
-    // Nested Shell job-end updates action label without dropping lock
-    const allowedJobEnd = await evaluatePreExecuteGuard(
+    // Nested Shell send updates action label without dropping lock
+    const allowedSend = await evaluatePreExecuteGuard(
       'bash',
-      { command: 'recruit-liepin job end --job-id 87201815 --execute' },
+      { command: 'recruit-liepin send --input msg.json --execute' },
       coord
     )
-    expect(allowedJobEnd.allowed).toBe(true)
-    expect(coord.getStatus('liepin').activeActionLabel).toContain('职位管理')
+    expect(allowedSend.allowed).toBe(true)
+    expect(coord.getStatus('liepin').activeActionLabel).toContain('沟通发消息')
     await allowedGreet.release?.()
     expect(coord.getStatus('liepin').state).toBe('human_gui')
 

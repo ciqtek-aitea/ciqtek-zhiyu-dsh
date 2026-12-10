@@ -1,9 +1,31 @@
+import { AsyncLocalStorage } from 'node:async_hooks'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import type { PlatformId, PreExecuteGuardDecision } from '../shared/types.js'
 import type { ChannelSessionCoordinator } from './services/channel-coordinator.js'
 import type { CliExecutionResult } from './services/node-cli-runner.js'
+
+export const BOT_JOB_WRITE_DISABLED_CODE = 'BOT_JOB_WRITE_DISABLED'
+export const BOT_JOB_WRITE_DISABLED_REASON =
+  '当前已禁止 AI Bot 在猎聘、BOSS 直聘、智联招聘、前程无忧（51job）执行任何岗位发布、上线、下架、修改或删除操作，请由您自行在对应招聘平台（或左侧内嵌平台页签）手动发布/操作。'
+
+const ambientPreExecuteGuardOptions = new AsyncLocalStorage<EvaluatePreExecuteGuardOptions>()
+
+export function runWithPreExecuteGuardOptions<T>(
+  options: EvaluatePreExecuteGuardOptions | undefined,
+  fn: () => Promise<T>
+): Promise<T> {
+  if (!options || (!options.sessionId && !options.taskLabel)) {
+    return fn()
+  }
+  const current = ambientPreExecuteGuardOptions.getStore()
+  const merged: EvaluatePreExecuteGuardOptions = {
+    ...(current ?? {}),
+    ...options
+  }
+  return ambientPreExecuteGuardOptions.run(merged, fn)
+}
 
 export const LOCAL_READONLY_TOOLS = new Set([
   'recruit_job_prompt_get',
@@ -138,9 +160,31 @@ const FORBIDDEN_COMMAND_PATTERNS: ReadonlyArray<{ code: string; regex: RegExp; l
 const BOT_CLEAR_HOLD_COMMAND_RE =
   /\bclear[-_]?hold\b|\bclear[-_]?stop\b|\bRECRUITING_HUMAN_VERIFIED_CLEAR_HOLD\b|\bRECRUITING_DISALLOW_BOT_CLEAR_HOLD\s*=\s*(?:0|false|""|'')/i
 
+const BOT_JOB_WRITE_ENV_SPOOF_RE =
+  /\bRECRUITING_DISALLOW_BOT_JOB_WRITE\s*=\s*(?:0|false|""|'')/i
+
+const BOT_JOB_WRITE_DIRECT_TOOL_RE =
+  /^recruit[_-]?(?:channel|liepin|boss|zhilian|51job|job51)[_-]?jobs?[_-]?(?:create(?:[_-]?draft)?|publish(?:[_-]?draft)?|republish|edit|update|modify|copy|clone|online|offline|reopen|end|close|pause|delete|remove)$/i
+
+const BOT_JOB_WRITE_ACTION_VALUE_RE =
+  /^(?:create|create[-_]?draft|publish|publish[-_]?draft|republish|edit|update|modify|copy|clone|online|offline|reopen|end|close|delete|remove)$/i
+
+const BOT_JOB_WRITE_SCRIPT_FILE_RE =
+  /(?:^|[\s"'`=/])jobs?[-_](?:create(?:[-_]draft)?|publish(?:[-_]draft)?|republish|edit|copy|online|offline|reopen|end|delete)\.(?:[cm]?js|ts|sh)(?:$|[\s"'`;&|])/i
+
+const BOT_JOB_WRITE_CLI_SUBCOMMAND_RE =
+  /(?:\bjobs?[-_](?:create(?:[-_]draft)?|publish(?:[-_]draft)?|republish|edit|copy|online|offline|reopen|end|delete)\b|\bjobs?\s+(?:create(?:[-_]draft)?|publish(?:[-_]draft)?|republish|edit|copy|online|offline|reopen|end|delete)\b)/i
+
 const PLATFORM_STOP_FILE_RE = /\bplatform-stop(?:\.json|\*|\.[a-z0-9_-]+)?\b/i
+const PLATFORM_STATE_FILE_RE =
+  /(?:(?:liepin|boss|zhilian|51job|\*)-operations\/[^\s"'`]*account-sessions(?:\/[^\s"'`]*)?|account-sessions\/[^\s"'`]*\.state\.json\b|\blast-request(?:\.json|\*|\.[a-z0-9_-]+)?\b)/i
 const PLATFORM_STOP_MUTATION_RE =
   /\b(?:rm|unlink|mv|cp|truncate|tee|sed|perl|awk|python\d*|node|bun|deno|ruby|dd|chmod|chown|find|xargs|echo|printf|jq|touch|install|writeFile|writeFileSync|unlinkSync|rmSync|renameSync)\b|>{1,2}|\bfs\.(?:rm|unlink|write|rename)|\bos\.(?:remove|unlink)|\bshutil\b|\bPath\s*\(/i
+
+const XARGS_PARALLEL_RE =
+  /\bxargs\b[^|;&\n]*(?:--max-procs(?:=|\s+)(?:0|[2-9]\d*)\b|-[A-Za-z]*P\s*(?:0|[2-9]\d*)\b)/i
+const GNU_PARALLEL_RE =
+  /(?:^|[|;&\n]\s*)(?:env\s+\S+\s+)?(?:\/[^\s]*\/)?parallel(?:\s|$)/i
 
 const SQLITE_HOLDS_DML_RE =
   /\b(?:DELETE\s+FROM|UPDATE|INSERT\s+(?:OR\s+\w+\s+)?INTO|REPLACE\s+INTO|DROP\s+TABLE|ALTER\s+TABLE|TRUNCATE(?:\s+TABLE)?)\s+(?:["'`[\]]?\w+["'`[\]]?\.)?["'`[\]]?(?:account_|workspace_|platform_)?holds["'`[\]]?\b/i
@@ -152,6 +196,128 @@ const RECRUITING_LEDGER_MUTATION_RE =
 
 const FILE_MUTATION_TOOL_NAME_RE =
   /(?:^|[_.-])(?:write|edit|patch|delete|remove|unlink|mv|move|rm|create|replace|truncate)(?:$|[_.-])/i
+
+function hasUnquotedBackgroundOperator(command: string): boolean {
+  let quote: '"' | "'" | null = null
+  let escaping = false
+  for (let i = 0; i < command.length; i += 1) {
+    const ch = command[i]
+    if (escaping) {
+      escaping = false
+      continue
+    }
+    if (ch === '\\' && quote !== "'") {
+      escaping = true
+      continue
+    }
+    if (quote) {
+      if (ch === quote) quote = null
+      continue
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch
+      continue
+    }
+    if (ch === '&') {
+      const prev = i > 0 ? command[i - 1] : ''
+      const next = i + 1 < command.length ? command[i + 1] : ''
+      if (next === '&') {
+        i += 1
+        continue
+      }
+      if (prev === '>' || prev === '<' || next === '>') {
+        continue
+      }
+      return true
+    }
+  }
+  return false
+}
+
+function detectBotJobWriteViolation(
+  cleanToolName: string,
+  args: Record<string, unknown> | unknown,
+  joinedArgsText: string,
+  isShell: boolean
+): PreExecuteGuardDecision | null {
+  if (BOT_JOB_WRITE_DIRECT_TOOL_RE.test(cleanToolName)) {
+    return {
+      allowed: false,
+      code: BOT_JOB_WRITE_DISABLED_CODE,
+      reason: BOT_JOB_WRITE_DISABLED_REASON,
+      remediation:
+        '请引导用户自行在对应招聘平台官网或左侧内嵌平台页签手动发布、上线、下架或修改岗位；Bot 仅允许只读查询在招岗位列表与详情。',
+      acquiredLock: false
+    }
+  }
+
+  if (/^recruit[_-]?(?:channel|liepin|boss|zhilian|51job|job51)[_-]?jobs$/i.test(cleanToolName)) {
+    const argObj =
+      args && typeof args === 'object' && !Array.isArray(args)
+        ? (args as Record<string, unknown>)
+        : null
+    const rawAction = String(
+      argObj?.action ?? argObj?.operation ?? argObj?.subcommand ?? argObj?.mode ?? ''
+    ).trim()
+    if (rawAction && BOT_JOB_WRITE_ACTION_VALUE_RE.test(rawAction)) {
+      return {
+        allowed: false,
+        code: BOT_JOB_WRITE_DISABLED_CODE,
+        reason: BOT_JOB_WRITE_DISABLED_REASON,
+        remediation:
+          '请引导用户自行在对应招聘平台官网或左侧内嵌平台页签手动发布、上线、下架或修改岗位；Bot 仅允许只读查询在招岗位列表与详情。',
+        acquiredLock: false
+      }
+    }
+  }
+
+  if (!isShell || !joinedArgsText) return null
+
+  const spoofsEnv = BOT_JOB_WRITE_ENV_SPOOF_RE.test(joinedArgsText)
+  const hitsJobWriteScript = BOT_JOB_WRITE_SCRIPT_FILE_RE.test(joinedArgsText)
+  const hitsPlatformJobWriteSubcmd =
+    matchPlatformCliInText(joinedArgsText) !== null &&
+    BOT_JOB_WRITE_CLI_SUBCOMMAND_RE.test(joinedArgsText)
+
+  if (spoofsEnv || hitsJobWriteScript || hitsPlatformJobWriteSubcmd) {
+    return {
+      allowed: false,
+      code: BOT_JOB_WRITE_DISABLED_CODE,
+      reason: BOT_JOB_WRITE_DISABLED_REASON,
+      remediation:
+        '请引导用户自行在对应招聘平台官网或左侧内嵌平台页签手动发布、上线、下架或修改岗位；Bot 仅允许只读查询在招岗位列表与详情。',
+      acquiredLock: false
+    }
+  }
+
+  return null
+}
+
+function detectShellPlatformConcurrencyViolation(
+  cleanToolName: string,
+  joinedArgsText: string,
+  isShell: boolean
+): PreExecuteGuardDecision | null {
+  if (!isShell || !joinedArgsText) return null
+  if (!matchPlatformCliInText(joinedArgsText)) return null
+
+  const hasBgAmp = hasUnquotedBackgroundOperator(joinedArgsText)
+  const hasXargsParallel = XARGS_PARALLEL_RE.test(joinedArgsText)
+  const hasGnuParallel = GNU_PARALLEL_RE.test(joinedArgsText)
+
+  if (hasBgAmp || hasXargsParallel || hasGnuParallel) {
+    return {
+      allowed: false,
+      code: 'FORBIDDEN_CONCURRENT_PLATFORM_CLI',
+      reason: `风控安全红线：已硬拦截工具「${cleanToolName}」试图在单条 Shell 命令内并发或后台拉起招聘平台 CLI/脚本（禁止 Bot 并发执行多岗位/多操作，必须单平台单线串行）。`,
+      remediation:
+        '严禁使用 &、; ... &、xargs -P、parallel 等并发或后台方式同时跑多岗位或搜聊并行；请通过原生招聘工具单平台单线逐个串行执行。',
+      acquiredLock: false
+    }
+  }
+
+  return null
+}
 
 function detectAntiRiskBypassViolation(
   cleanToolName: string,
@@ -188,6 +354,22 @@ function detectAntiRiskBypassViolation(
     }
   }
 
+  // 2b. Hard block tampering/deleting account-sessions/*.state.json and last-request.json
+  if (
+    PLATFORM_STATE_FILE_RE.test(joinedArgsText) &&
+    ((isShell && PLATFORM_STOP_MUTATION_RE.test(joinedArgsText)) ||
+      (!isShell && FILE_MUTATION_TOOL_NAME_RE.test(cleanToolName)))
+  ) {
+    return {
+      allowed: false,
+      code: 'FORBIDDEN_PLATFORM_STATE_TAMPER',
+      reason: `风控安全红线：已硬拦截工具「${cleanToolName}」试图篡改或删除平台状态文件（account-sessions/*.state.json / last-request.json）。`,
+      remediation:
+        '严禁 Bot 篡改或删除平台会话状态与节拍记录文件；请通过原生招聘工具按单平台单线节拍正常执行。',
+      acquiredLock: false
+    }
+  }
+
   // 3. Hard block direct SQLite manipulation of `holds` table or recruiting ledger SQLite
   if (
     SQLITE_HOLDS_DML_RE.test(joinedArgsText) ||
@@ -212,19 +394,23 @@ function detectAntiRiskBypassViolation(
 const PLATFORM_CLI_PATTERNS: ReadonlyArray<{ platform: PlatformId; regex: RegExp }> = [
   {
     platform: 'liepin',
-    regex: /\b(?:recruit-liepin(?:\.mjs)?|liepin\/(?:bin\/recruit-liepin|scripts\/cli)\.mjs)\b/i
+    regex:
+      /(?:\b(?:recruit-liepin(?:\.mjs)?|(?:packages\/)?liepin\/(?:bin\/recruit-liepin|scripts\/[A-Za-z0-9._-]+)\.mjs)\b|(?:~\/|\$HOME\/|\/[^\s"'`]*\/)?\.codex\/skills\/[A-Za-z0-9._-]*liepin[A-Za-z0-9._-]*-recruiting(?:\/[^\s"'`]+)?|\bliepin-recruiting\/[^\s"'`]+\.mjs\b)/i
   },
   {
     platform: 'boss',
-    regex: /\b(?:recruit-boss(?:\.mjs)?|boss\/bin\/recruit-boss\.mjs)\b/i
+    regex:
+      /(?:\b(?:recruit-boss(?:\.mjs)?|(?:packages\/)?boss\/(?:bin\/recruit-boss|scripts\/[A-Za-z0-9._-]+)\.mjs)\b|(?:~\/|\$HOME\/|\/[^\s"'`]*\/)?\.codex\/skills\/[A-Za-z0-9._-]*boss[A-Za-z0-9._-]*-recruiting(?:\/[^\s"'`]+)?|\bboss-recruiting\/[^\s"'`]+\.mjs\b)/i
   },
   {
     platform: 'zhilian',
-    regex: /\b(?:recruit-zhilian(?:\.mjs)?|zhilian\/bin\/recruit-zhilian\.mjs)\b/i
+    regex:
+      /(?:\b(?:recruit-zhilian(?:\.mjs)?|(?:packages\/)?zhilian\/(?:bin\/recruit-zhilian|scripts\/[A-Za-z0-9._-]+)\.mjs)\b|(?:~\/|\$HOME\/|\/[^\s"'`]*\/)?\.codex\/skills\/[A-Za-z0-9._-]*zhilian[A-Za-z0-9._-]*-recruiting(?:\/[^\s"'`]+)?|\bzhilian-recruiting\/[^\s"'`]+\.mjs\b)/i
   },
   {
     platform: '51job',
-    regex: /\b(?:recruit-51job(?:\.mjs)?|51job\/bin\/recruit-51job\.mjs)\b/i
+    regex:
+      /(?:\b(?:recruit-51job(?:\.mjs)?|(?:packages\/)?51job\/(?:bin\/recruit-51job|scripts\/[A-Za-z0-9._-]+)\.mjs)\b|(?:~\/|\$HOME\/|\/[^\s"'`]*\/)?\.codex\/skills\/[A-Za-z0-9._-]*(?:51job|job51|fiftyonejob)[A-Za-z0-9._-]*-recruiting(?:\/[^\s"'`]+)?|\b(?:51job|job51)-recruiting\/[^\s"'`]+\.mjs\b)/i
   }
 ]
 
@@ -810,6 +996,20 @@ export function evaluateSyncHardGuard(
     return antiRiskBypassBlocked
   }
 
+  const jobWriteBlocked = detectBotJobWriteViolation(cleanToolName, args, joinedArgsText, isShell)
+  if (jobWriteBlocked) {
+    return jobWriteBlocked
+  }
+
+  const shellConcurrencyBlocked = detectShellPlatformConcurrencyViolation(
+    cleanToolName,
+    joinedArgsText,
+    isShell
+  )
+  if (shellConcurrencyBlocked) {
+    return shellConcurrencyBlocked
+  }
+
   if (isShell) {
     const shellHit = detectForbiddenWriteInText(joinedArgsText)
     if (shellHit.matched) {
@@ -1068,8 +1268,47 @@ export async function executeWithPreExecuteGuard<T>(
   run: () => Promise<T>,
   options: EvaluatePreExecuteGuardOptions = {}
 ): Promise<{ decision: PreExecuteGuardDecision; result: T }> {
+  const ambient = ambientPreExecuteGuardOptions.getStore()
+  const effectiveOptions: EvaluatePreExecuteGuardOptions = {
+    ...(ambient ?? {}),
+    ...options
+  }
+  const cleanToolName = (toolName || '').trim()
+
+  const syncBlocked = evaluateSyncHardGuard(cleanToolName, args)
+  if (syncBlocked) {
+    throw new PreExecuteGuardBlockedError(syncBlocked)
+  }
+
+  const targetPlatform = detectChannelMutexPlatform(cleanToolName, args)
+  const callerSessionId =
+    typeof effectiveOptions.sessionId === 'string' && effectiveOptions.sessionId.trim()
+      ? effectiveOptions.sessionId.trim()
+      : null
+
+  // Fail fast on cross-session contention on the same platform instead of waiting behind another session's mutex
+  if (targetPlatform && callerSessionId) {
+    const existingTask = coordinator.getActiveTask(targetPlatform)
+    if (existingTask && existingTask.sessionId !== callerSessionId) {
+      const label = platformLabel(targetPlatform)
+      throw new PreExecuteGuardBlockedError({
+        allowed: false,
+        code: 'CHANNEL_CONFLICT_ACTIVE_TASK',
+        reason: `当前该平台正在执行另一项任务（${label} · ${existingTask.taskLabel}），为模仿人类单线操作与防风控，同一平台严禁交错执行。请等待当前任务完成后再继续。`,
+        remediation: `请等待${label}平台当前任务结束后再继续，同一平台严禁多岗位或搜聊并发交错执行。`,
+        acquiredLock: false,
+        platform: targetPlatform
+      })
+    }
+  }
+
   const executeGuarded = async (): Promise<{ decision: PreExecuteGuardDecision; result: T }> => {
-    const decision = await evaluatePreExecuteGuard(toolName, args, coordinator, options)
+    const decision = await evaluatePreExecuteGuard(
+      cleanToolName,
+      args,
+      coordinator,
+      effectiveOptions
+    )
     if (!decision.allowed) {
       throw new PreExecuteGuardBlockedError(decision)
     }
@@ -1100,15 +1339,17 @@ export async function executeWithPreExecuteGuard<T>(
       }
       throw err
     } finally {
-      if (decision.acquiredLock && decision.release) {
+      if (decision.release) {
         await decision.release()
       }
     }
   }
 
-  const targetPlatform = detectChannelMutexPlatform(toolName, args)
   if (targetPlatform) {
-    return coordinator.runWithPlatformMutex(targetPlatform, executeGuarded)
+    return coordinator.runWithPlatformMutex(targetPlatform, executeGuarded, {
+      label: cleanToolName,
+      sessionId: callerSessionId
+    })
   }
   return executeGuarded()
 }

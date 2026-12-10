@@ -42,13 +42,34 @@ export const AUTO_CLEAR_LOGIN_HOLD_NOTE =
   'DSH 浏览器单向同步最新登录态，自动解除旧会话 LIEPIN_LOGIN_REQUIRED 本地暂停'
 
 const AUTO_CLEARABLE_HOLD_CODES = new Set(['LIEPIN_LOGIN_REQUIRED'])
-const RISK_BLOCKING_HOLD_CODES = new Set([
+export const RISK_BLOCKING_HOLD_CODES = new Set([
   'LIEPIN_RISK_BLOCKED',
   'LIEPIN_RATE_LIMITED',
   'LIEPIN_RATE_LIMITED_429',
+  'LIEPIN_FORBIDDEN_403',
+  'BOSS_RISK_CONFIRMATION_REQUIRED',
+  'BOSS_RATE_LIMITED',
+  'BOSS_PLATFORM_PAUSED',
+  'BOSS_ACCOUNT_RISK_PAUSED',
+  'ZHILIAN_RISK_BLOCKED',
+  'ZHILIAN_RATE_LIMITED',
+  'ZHILIAN_PLATFORM_PAUSED',
+  'FIFTYONEJOB_RISK_BLOCKED',
+  'FIFTYONEJOB_RATE_LIMITED',
+  'RISK_VERIFICATION_REQUIRED',
   'RISK_BLOCKED',
-  'PLATFORM_STOPPED'
+  'RATE_LIMITED',
+  'PLATFORM_STOPPED',
+  'PLATFORM_PAUSED'
 ])
+
+export function isRiskBlockingHoldCode(code: string | null | undefined): boolean {
+  if (typeof code !== 'string') return false
+  const normalized = code.trim().toUpperCase()
+  if (!normalized) return false
+  if (RISK_BLOCKING_HOLD_CODES.has(normalized)) return true
+  return classifyPlatformSignal('liepin', normalized, 1, { error: { code: normalized } }).isRiskBlocked
+}
 
 const PLATFORM_STOP_DIR_NAMES: Record<PlatformId, string> = {
   liepin: 'liepin-operations',
@@ -58,13 +79,13 @@ const PLATFORM_STOP_DIR_NAMES: Record<PlatformId, string> = {
 }
 
 const PLATFORM_STOP_CODE_RE =
-  /(?:ZHILIAN|BOSS|LIEPIN|JOB51|51JOB|FIFTYONEJOB)?_?PLATFORM_(?:PAUSED|STOPPED)|ACCOUNT_ON_HOLD|WORKSPACE_ON_HOLD|platform-stop\.json|账号处于暂停状态/i
+  /(?:ZHILIAN|BOSS|LIEPIN|JOB51|51JOB|FIFTYONEJOB)?_?(?:PLATFORM_(?:PAUSED|STOPPED)|ACCOUNT_RISK_PAUSED)|ACCOUNT_ON_HOLD|WORKSPACE_ON_HOLD|platform-stop\.json|账号处于暂停状态/i
 
 const PLATFORM_STOP_RISK_BLOCKLIST_RE =
   /CAPTCHA|VERIFY|SLIDER|RISK|FORBIDDEN|RATE_LIMIT|TOO_MANY|BAN|SUSPEND|BLOCK|RESTRICT|FROZEN|BUDGET|QUOTA|ACCOUNT_ABNORMAL|MANUAL_STOP|USER_STOP|\b403\b|\b429\b|验证码|风控|限流|封禁|受限|异常/i
 
 const PLATFORM_STOP_SESSION_EXPIRY_RE =
-  /BOSS_SESSION_INVALID|SESSION_INVALID|SESSION_EXPIRED|LOGIN_REQUIRED|AUTH_REQUIRED|AUTH_EXPIRED|UNAUTHORIZED|TOKEN_EXPIRED/i
+  /BOSS_SESSION_INVALID|ZHILIAN_SESSION_INVALID|SESSION_ROTATED_REIMPORT_REQUIRED|SESSION_INVALID|SESSION_EXPIRED|LOGIN_REQUIRED|AUTH_REQUIRED|AUTH_EXPIRED|UNAUTHORIZED|TOKEN_EXPIRED/i
 
 export interface PlatformStopInspection {
   filePath: string
@@ -98,11 +119,97 @@ export function resolvePlatformStopPaths(
   }
 }
 
-export async function inspectPlatformStopFile(
+const ACCOUNT_BINDING_DIR_KEYS = new Set([
+  'stateDir',
+  'accountStateDir',
+  'dir',
+  'stateRoot',
+  'rootDir',
+  'baseDir',
+  'path',
+  'stopFile',
+  'platformStopFile'
+])
+
+function collectBoundStatePaths(
+  value: unknown,
+  opDir: string,
+  acc: Array<{ stopFile: string; archiveDir: string }>,
+  seenStopFiles: Set<string>,
+  depth = 0
+): void {
+  if (depth > 5 || value == null) return
+  const registerRawPath = (rawPath: string) => {
+    const trimmed = rawPath.trim()
+    if (!trimmed) return
+    const expanded = expandHomeDir(trimmed)
+    const resolved = path.isAbsolute(expanded) ? path.resolve(expanded) : path.resolve(opDir, expanded)
+    const isStopFile = path.basename(resolved).toLowerCase() === 'platform-stop.json'
+    const stopFile = isStopFile ? resolved : path.join(resolved, 'platform-stop.json')
+    const archiveDir = path.join(path.dirname(stopFile), 'resolved-stops')
+    if (!seenStopFiles.has(stopFile)) {
+      seenStopFiles.add(stopFile)
+      acc.push({ stopFile, archiveDir })
+    }
+  }
+
+  if (typeof value === 'string') {
+    if (value.includes('/') || value.includes('\\') || value.startsWith('~') || value.startsWith('.')) {
+      registerRawPath(value)
+    }
+    return
+  }
+  if (Array.isArray(value)) {
+    for (const item of value) {
+      collectBoundStatePaths(item, opDir, acc, seenStopFiles, depth + 1)
+    }
+    return
+  }
+  if (typeof value === 'object') {
+    for (const [key, nested] of Object.entries(value as Record<string, unknown>)) {
+      if (typeof nested === 'string') {
+        if (ACCOUNT_BINDING_DIR_KEYS.has(key)) {
+          registerRawPath(nested)
+        } else if (
+          depth <= 2 &&
+          (nested.includes('/') || nested.includes('\\') || nested.startsWith('~'))
+        ) {
+          registerRawPath(nested)
+        }
+      } else if (nested && typeof nested === 'object') {
+        collectBoundStatePaths(nested, opDir, acc, seenStopFiles, depth + 1)
+      }
+    }
+  }
+}
+
+export async function resolvePlatformStopCandidatePaths(
   platform: PlatformId,
   stateRootOverride?: string | null
+): Promise<Array<{ stopFile: string; archiveDir: string }>> {
+  const primary = resolvePlatformStopPaths(platform, stateRootOverride)
+  const candidates: Array<{ stopFile: string; archiveDir: string }> = [primary]
+  const seen = new Set<string>([primary.stopFile])
+
+  if (platform === 'zhilian') {
+    const opDir = path.dirname(primary.stopFile)
+    const bindingsFile = path.join(opDir, 'account-state-bindings.json')
+    try {
+      const raw = await fs.readFile(bindingsFile, 'utf8')
+      const parsed = JSON.parse(raw) as unknown
+      collectBoundStatePaths(parsed, opDir, candidates, seen)
+    } catch {
+      // Missing or unreadable account-state-bindings.json is normal on single-account setups
+    }
+  }
+
+  return candidates
+}
+
+async function inspectSinglePlatformStopFile(
+  stopFile: string,
+  archiveDir: string
 ): Promise<PlatformStopInspection | null> {
-  const { stopFile, archiveDir } = resolvePlatformStopPaths(platform, stateRootOverride)
   let rawText: string
   try {
     rawText = await fs.readFile(stopFile, 'utf8')
@@ -173,6 +280,29 @@ export async function inspectPlatformStopFile(
   }
 }
 
+export async function inspectAllPlatformStopFiles(
+  platform: PlatformId,
+  stateRootOverride?: string | null
+): Promise<PlatformStopInspection[]> {
+  const candidates = await resolvePlatformStopCandidatePaths(platform, stateRootOverride)
+  const found: PlatformStopInspection[] = []
+  for (const candidate of candidates) {
+    const inspected = await inspectSinglePlatformStopFile(candidate.stopFile, candidate.archiveDir)
+    if (inspected) found.push(inspected)
+  }
+  return found
+}
+
+export async function inspectPlatformStopFile(
+  platform: PlatformId,
+  stateRootOverride?: string | null
+): Promise<PlatformStopInspection | null> {
+  const all = await inspectAllPlatformStopFiles(platform, stateRootOverride)
+  if (all.length === 0) return null
+  // Prefer surfacing any non-session-expiry risk stop first so risk blocks are never masked
+  return all.find((item) => !item.isSessionExpiryOnly) ?? all[0]
+}
+
 export async function archivePlatformStopFile(
   platform: PlatformId,
   options: {
@@ -181,26 +311,41 @@ export async function archivePlatformStopFile(
     stateRootOverride?: string | null
   }
 ): Promise<{ archived: boolean; archivedPath: string | null; inspection: PlatformStopInspection | null }> {
-  const inspection = await inspectPlatformStopFile(platform, options.stateRootOverride)
-  if (!inspection) {
+  const all = await inspectAllPlatformStopFiles(platform, options.stateRootOverride)
+  if (all.length === 0) {
     return { archived: false, archivedPath: null, inspection: null }
   }
-  await fs.mkdir(inspection.archiveDir, { recursive: true, mode: 0o700 })
-  const stamp = new Date().toISOString().replace(/[:.]/g, '-')
-  const archivedPath = path.join(
-    inspection.archiveDir,
-    `platform-stop-${stamp}-${options.archivedBy}.json`
-  )
-  await writeJsonFileAtomically0600(archivedPath, {
-    ...inspection.raw,
-    archivedAt: new Date().toISOString(),
-    archivedBy: options.archivedBy,
-    archiveReason: options.reason
-  })
-  await fs.unlink(inspection.filePath).catch((err) => {
-    if ((err as NodeJS.ErrnoException)?.code !== 'ENOENT') throw err
-  })
-  return { archived: true, archivedPath, inspection }
+  const targets =
+    options.archivedBy === 'auto-relogin-sync'
+      ? all.filter((item) => item.isSessionExpiryOnly)
+      : all
+  if (targets.length === 0) {
+    return { archived: false, archivedPath: null, inspection: all[0] }
+  }
+
+  let primaryArchivedPath: string | null = null
+  const primaryInspection = targets[0]
+  for (const inspection of targets) {
+    await fs.mkdir(inspection.archiveDir, { recursive: true, mode: 0o700 })
+    const stamp = new Date().toISOString().replace(/[:.]/g, '-')
+    const archivedPath = path.join(
+      inspection.archiveDir,
+      `platform-stop-${stamp}-${options.archivedBy}.json`
+    )
+    await writeJsonFileAtomically0600(archivedPath, {
+      ...inspection.raw,
+      archivedAt: new Date().toISOString(),
+      archivedBy: options.archivedBy,
+      archiveReason: options.reason
+    })
+    await fs.unlink(inspection.filePath).catch((err) => {
+      if ((err as NodeJS.ErrnoException)?.code !== 'ENOENT') throw err
+    })
+    if (!primaryArchivedPath) {
+      primaryArchivedPath = archivedPath
+    }
+  }
+  return { archived: true, archivedPath: primaryArchivedPath, inspection: primaryInspection }
 }
 
 interface DoctorHoldInspection {
@@ -329,6 +474,24 @@ export interface ChannelCoordinatorOptions {
   whoamiRetryDelayMs?: number
   platformStateRoot?: string
   onPlatformSessionPathUpdated?: (platform: PlatformId, sessionPath: string) => void
+  onPlatformMutexQueued?: (event: PlatformMutexQueuedEvent) => void
+}
+
+export interface PlatformMutexQueuedEvent {
+  platform: PlatformId
+  queueDepth: number
+  label: string | null
+  sessionId: string | null
+  queuedAt: string
+  message: string
+}
+
+export interface PlatformMutexDiagnostics {
+  platform: PlatformId
+  queueDepth: number
+  totalQueuedWaits: number
+  lastQueuedAt: string | null
+  lastQueuedLabel: string | null
 }
 
 const DEFAULT_WHOAMI_RETRY_DELAY_MS = 800
@@ -432,6 +595,11 @@ export function createPlatformProtocolClient(
       : {}),
     workspaceBind: (inputFilePath: string, workspaceDir?: string) =>
       runner.channelWorkspaceBind(platform, inputFilePath, workspaceDir),
+    workspaceClearHold: (
+      note: string,
+      workspaceDir?: string,
+      options?: { humanVerified?: boolean }
+    ) => runner.channelWorkspaceClearHold(platform, note, workspaceDir, options),
     abortActive: () => runner.abortActive(platform)
   }
 }
@@ -604,8 +772,11 @@ export class ChannelSessionCoordinator {
   private readonly whoamiRetryDelayMs: number
   private readonly platformStateRoot: string | null
   private readonly onPlatformSessionPathUpdated?: (platform: PlatformId, sessionPath: string) => void
+  private onPlatformMutexQueued?: (event: PlatformMutexQueuedEvent) => void
   private readonly platformMutexTails = new Map<PlatformId, Promise<void>>()
   private readonly platformMutexCounts = new Map<PlatformId, number>()
+  private readonly platformMutexQueuedWaits = new Map<PlatformId, number>()
+  private readonly platformMutexLastQueued = new Map<PlatformId, { at: string; label: string | null }>()
   private readonly platformMutexContext = new AsyncLocalStorage<ReadonlySet<PlatformId>>()
   private readonly activeTaskByPlatform = new Map<PlatformId, PlatformActiveTaskLease>()
 
@@ -641,6 +812,7 @@ export class ChannelSessionCoordinator {
       ? path.resolve(expandHomeDir(options.platformStateRoot))
       : null
     this.onPlatformSessionPathUpdated = options.onPlatformSessionPathUpdated
+    this.onPlatformMutexQueued = options.onPlatformMutexQueued
 
     for (const descriptor of DEFAULT_CHANNEL_REGISTRY) {
       this.statuses.set(descriptor.platform, createInitialStatus(descriptor.platform))
@@ -664,6 +836,10 @@ export class ChannelSessionCoordinator {
 
   setAbortAiTasksHook(hook: (platform: PlatformId, reason: string) => Promise<void> | void): void {
     this.onAbortAiTasks = hook
+  }
+
+  setPlatformMutexQueuedHook(hook: (event: PlatformMutexQueuedEvent) => void): void {
+    this.onPlatformMutexQueued = hook
   }
 
   registerBrowserSource(platform: PlatformId, source: ReadOnlyBrowserSessionSource): void {
@@ -1840,7 +2016,7 @@ export class ChannelSessionCoordinator {
           { lastSyncedAt: syncedAt }
         )
       }
-      if (holdCheck.holdCode && RISK_BLOCKING_HOLD_CODES.has(holdCheck.holdCode)) {
+      if (holdCheck.holdCode && isRiskBlockingHoldCode(holdCheck.holdCode)) {
         return this.enterInterventionRequired(
           platform,
           holdCheck.holdCode,
@@ -2359,13 +2535,38 @@ export class ChannelSessionCoordinator {
    * Per-platform global FIFO async mutex (re-entrant within the same async context via AsyncLocalStorage).
    * Ensures concurrent tool calls targeting the same platform are strictly serialized with zero overlap.
    */
-  async runWithPlatformMutex<T>(platform: PlatformId, task: () => Promise<T>): Promise<T> {
+  async runWithPlatformMutex<T>(
+    platform: PlatformId,
+    task: () => Promise<T>,
+    meta?: { label?: string | null; sessionId?: string | null }
+  ): Promise<T> {
     const held = this.platformMutexContext.getStore()
     if (held?.has(platform)) {
       return task()
     }
     const prev = this.platformMutexTails.get(platform) ?? Promise.resolve()
-    this.platformMutexCounts.set(platform, (this.platformMutexCounts.get(platform) ?? 0) + 1)
+    const currentDepth = this.platformMutexCounts.get(platform) ?? 0
+    const nextDepth = currentDepth + 1
+    this.platformMutexCounts.set(platform, nextDepth)
+    if (currentDepth > 0) {
+      const queuedAt = new Date().toISOString()
+      const cleanLabel = meta?.label?.trim() || null
+      const cleanSessionId = meta?.sessionId?.trim() || null
+      this.platformMutexQueuedWaits.set(
+        platform,
+        (this.platformMutexQueuedWaits.get(platform) ?? 0) + 1
+      )
+      this.platformMutexLastQueued.set(platform, { at: queuedAt, label: cleanLabel })
+      const message = `[recruiting:single-lane-mutex] 检测到同平台（${platformDisplayName(platform)}/${platform}）同会话并发调用（队列深度=${nextDepth}${cleanLabel ? `，操作=${cleanLabel}` : ''}），已自动按 FIFO 排成单线串行执行。`
+      this.onPlatformMutexQueued?.({
+        platform,
+        queueDepth: nextDepth,
+        label: cleanLabel,
+        sessionId: cleanSessionId,
+        queuedAt,
+        message
+      })
+    }
     let releaseSelf!: () => void
     const selfDone = new Promise<void>((resolve) => {
       releaseSelf = resolve
@@ -2397,6 +2598,17 @@ export class ChannelSessionCoordinator {
 
   getPlatformMutexQueueDepth(platform: PlatformId): number {
     return this.platformMutexCounts.get(platform) ?? 0
+  }
+
+  getPlatformMutexDiagnostics(platform: PlatformId): PlatformMutexDiagnostics {
+    const last = this.platformMutexLastQueued.get(platform)
+    return {
+      platform,
+      queueDepth: this.platformMutexCounts.get(platform) ?? 0,
+      totalQueuedWaits: this.platformMutexQueuedWaits.get(platform) ?? 0,
+      lastQueuedAt: last?.at ?? null,
+      lastQueuedLabel: last?.label ?? null
+    }
   }
 
   /** Returns the active task/session lease currently holding the platform, if any. */
@@ -2731,7 +2943,10 @@ export class ChannelSessionCoordinator {
     })
 
     const client = this.protocolClients.get(platform)
-    if (platform === 'liepin' && client?.workspaceClearHold) {
+    if (
+      (platform === 'liepin' || platform === 'boss' || platform === 'zhilian') &&
+      client?.workspaceClearHold
+    ) {
       await client
         .workspaceClearHold(reason, this.hrWorkspace ?? undefined, { humanVerified: true })
         .catch(() => undefined)

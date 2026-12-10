@@ -570,9 +570,9 @@ describe('DSH Cordis Host & Client Adapter', () => {
 
     const shellWriteDecision = (await preExec!(
       {
-        callId: 'call-shell-job-end-1',
+        callId: 'call-shell-send-1',
         name: 'bash',
-        arguments: { command: 'node recruit-liepin.mjs job end --job-id 87201815 --execute' },
+        arguments: { command: 'node recruit-liepin.mjs send --input msg.json --execute' },
         signal
       },
       async (): Promise<DshPreToolDecision> => ({ kind: 'allow' })
@@ -582,11 +582,11 @@ describe('DSH Cordis Host & Client Adapter', () => {
     expect(statusDuringShellCli.state).toBe('ai_running')
     expect(statusDuringShellCli.lockMode).toBe('auto_turn')
     expect(statusDuringShellCli.officialViewLocked).toBe(true)
-    expect(String(statusDuringShellCli.activeActionLabel)).toContain('职位管理')
+    expect(String(statusDuringShellCli.activeActionLabel)).toContain('沟通发消息')
     onResult!({
-      callId: 'call-shell-job-end-1',
+      callId: 'call-shell-send-1',
       name: 'bash',
-      arguments: { command: 'node recruit-liepin.mjs job end --job-id 87201815 --execute' },
+      arguments: { command: 'node recruit-liepin.mjs send --input msg.json --execute' },
       signal
     })
     onSessionEvent!({ id: 'sess-1' }, { type: 'turn/end' })

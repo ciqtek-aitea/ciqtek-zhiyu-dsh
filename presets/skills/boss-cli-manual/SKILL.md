@@ -16,9 +16,9 @@ description: BOSS直聘（boss）27 原生工具与 recruit-boss CLI 精确参�
 2. **定位职位与主画像**：
    - `recruit_channel_jobs({ platform: "boss" })` → 获取真实 `jobId`（`encryptJobId`）与 `jobPrompt`。
    - `recruit_job_prompt_get({ jobTitle: "<岗位名>", platform: "boss" })` → 获取统一主画像 + BOSS 极简检索词。
-3. **寻访与未读收件双线**：
+3. **寻访与未读收件（严格单线先后推进，严禁并发）**：
    - 主动寻访：先 `recruit_channel_recommend` 扫推荐牛人，按需 `recruit_channel_search` 关键词检索；续翻用 `resume: true` 或 `startPage`（从 `1` 起）。
-   - 收件跟进：调用 `recruit_channel_inbox` / `recruit_channel_conversations` 拉取未读或最新会话，优先把已发附件的牛人原件 `attachments → download` 归档入校准台。
+   - 收件跟进：调用 `recruit_channel_inbox` / `recruit_channel_conversations` 拉取未读或最新会话，优先把已发附件的牛人原件 `attachments → download` 归档入校准台（严禁与主动搜索在同一轮内并发调用）。
 4. **读完整在线简历全文**：
    - 列表卡片仅用于初筛与去重；初筛入台与打招呼前必须调 `recruit_channel_resume` 读取完整 `resumeText`。
 5. **自动落盘入「校准台」**：
@@ -130,10 +130,11 @@ description: BOSS直聘（boss）27 原生工具与 recruit-boss CLI 精确参�
 
 ---
 
-## 三、仿人类单线寻聘 4 条铁律与异常红线速查
-- **铁律 a（同平台严禁并发与交错）**：BOSS直聘同一账号严禁多岗位并发、严禁发岗与寻聘交错执行；同一时间严格单线串行推进。
-- **铁律 b（多岗位/高配额必须单岗单轮小批次拆分）**：面对多岗位或高配额需求（如 13 岗各打招呼 20 次），必须拆为「单岗单轮小批次」：**单轮读简历 ≤ 15 份、打招呼 ≤ 10~15 人、批量发岗单批 ≤ 3~5 岗**，每轮完成后先向 HR 汇报再推进下一轮。
-- **铁律 c（风控/安全验证 0 重试硬停、严禁自解）**：遇 `ACCOUNT_ON_HOLD` / `BOSS_RISK_CONFIRMATION_REQUIRED` / `*_RISK_BLOCKED` / `PLATFORM_STOPPED` / 验证码 / 滑块 / 登录态失效，**0 重试立即硬停**，**严禁尝试 `clear-hold`、删改 `platform-stop.json` 或操作 SQLite `holds` 表等任何自解命令**；立刻汇报总控，提示去 **Bots 左下角「BOSS」** 确认恢复。
-- **铁律 d（严禁绕过工具节拍器）**：严禁写 bash `sleep` / `for` 循环脚本绕过原生工具的仿人类随机节拍器。
+## 三、单平台单线铁律、禁发岗红线与异常速查
+- **铁律 a（单平台单线铁律，严格对齐单会话 Codex 行为）**：BOSS直聘同一账号一次只推进 **1 个岗位或 1 条操作线**（如先做完 A 岗搜索→读简历→打招呼，再做收件箱跟进或切 B 岗）；**严禁一轮内并行调用多个同平台工具**，严禁同时跑搜索+聊天或多岗并发，严禁使用 `&`/`xargs -P`/`parallel`/后台进程并发跑 CLI。
+- **铁律 b（全面禁止岗位发布/上线/下架/修改/删除）**：当前已代码级硬禁用四平台一切岗位创建/建草稿、发布、上线、下架、修改、复制、重开与删除操作（仅保留只读查岗 `recruit_channel_jobs`）。用户提出此类请求时，必须直接明确拒绝并引导用户自行在 BOSS直聘官网或左侧内嵌「BOSS」页签手动发布/管理。
+- **铁律 c（多岗位/高配额必须单岗单轮小批次拆分）**：面对多岗位或高配额需求（如 13 岗各打招呼 20 次），必须拆为「单岗单轮小批次」：**单轮读简历 ≤ 15 份、打招呼 ≤ 10~15 人**，每轮完成后先向 HR 汇报再推进下一轮。
+- **铁律 d（风控/安全验证 0 重试硬停、严禁自解）**：遇 `ACCOUNT_ON_HOLD` / `BOSS_RISK_CONFIRMATION_REQUIRED` / `BOSS_PLATFORM_PAUSED` / `BOSS_ACCOUNT_RISK_PAUSED` / `*_RISK_BLOCKED` / `PLATFORM_STOPPED` / 验证码 / 滑块 / 登录态失效，**0 重试立即硬停**，**严禁尝试 `clear-hold` / `clear-stop`、删改 `platform-stop.json`、`account-sessions/*.state.json`、`last-request.json` 或操作 SQLite `holds` 表等任何自解命令**；立刻汇报总控，提示去 **Bots 左下角「BOSS」** 确认恢复。
+- **铁律 e（严禁绕过工具节拍器）**：严禁写 bash `sleep` / `for` 循环脚本绕过原生工具节拍器。
 - **慢响应控制**：BOSS 接口耗时偏长，每次翻页保持 `maxPages: 1`，不要单次拉十页。
 - **退出码 4**：保留原 `requestId` 上报只读对账，绝不重发；严禁静默推知遇。

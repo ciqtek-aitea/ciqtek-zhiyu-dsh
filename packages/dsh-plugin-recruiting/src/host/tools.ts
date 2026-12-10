@@ -22,7 +22,9 @@ import {
   executeWithPreExecuteGuard,
   extractPlatformGreetExecuteTarget,
   fullResumeRequiredErrorCode,
-  PreExecuteGuardBlockedError
+  PreExecuteGuardBlockedError,
+  runWithPreExecuteGuardOptions,
+  type EvaluatePreExecuteGuardOptions
 } from './guard-policy.js'
 import { CaptureBatchStore } from './services/capture-batch-store.js'
 import type { ChannelSessionCoordinator } from './services/channel-coordinator.js'
@@ -370,7 +372,11 @@ export interface RecruitingToolRegistry {
     inputSchema: z.ZodType<unknown, z.ZodTypeDef, unknown>
   }>
   getTool: (name: string) => RecruitingToolDefinition<unknown, unknown> | undefined
-  invokeTool: (name: string, rawArgs?: Record<string, unknown>) => Promise<unknown>
+  invokeTool: (
+    name: string,
+    rawArgs?: Record<string, unknown>,
+    options?: EvaluatePreExecuteGuardOptions
+  ) => Promise<unknown>
 }
 
 function formatCliToolResult<T>(res: CliExecutionResult<T>) {
@@ -2325,20 +2331,27 @@ export function createRecruitingToolRegistry(
         inputSchema: t.inputSchema
       })),
     getTool: (name: string) => toolMap.get(name),
-    invokeTool: async (name: string, rawArgs: Record<string, unknown> = {}) => {
-      const tool = toolMap.get(name)
-      if (!tool) {
-        // Always run pre-execute guard first so forbidden write tools or shell injections return structured guard block!
-        const decision = await evaluatePreExecuteGuard(name, rawArgs, coordinator)
-        if (!decision.allowed) {
-          throw new PreExecuteGuardBlockedError(decision)
+    invokeTool: async (
+      name: string,
+      rawArgs: Record<string, unknown> = {},
+      options?: EvaluatePreExecuteGuardOptions
+    ) => {
+      const runInvocation = async () => {
+        const tool = toolMap.get(name)
+        if (!tool) {
+          // Always run pre-execute guard first so forbidden write tools or shell injections return structured guard block!
+          const decision = await evaluatePreExecuteGuard(name, rawArgs, coordinator, options)
+          if (!decision.allowed) {
+            throw new PreExecuteGuardBlockedError(decision)
+          }
+          const err = new Error(`UNKNOWN_RECRUITING_TOOL: ${name}`) as Error & { code?: string }
+          err.code = 'UNKNOWN_RECRUITING_TOOL'
+          throw err
         }
-        const err = new Error(`UNKNOWN_RECRUITING_TOOL: ${name}`) as Error & { code?: string }
-        err.code = 'UNKNOWN_RECRUITING_TOOL'
-        throw err
+        const parsedArgs = tool.inputSchema.parse(rawArgs)
+        return tool.execute(parsedArgs)
       }
-      const parsedArgs = tool.inputSchema.parse(rawArgs)
-      return tool.execute(parsedArgs)
+      return runWithPreExecuteGuardOptions(options, runInvocation)
     }
   }
 }

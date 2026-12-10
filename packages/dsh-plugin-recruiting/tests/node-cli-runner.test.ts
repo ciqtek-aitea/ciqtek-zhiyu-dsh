@@ -237,12 +237,25 @@ describe('NodeCliRunner (error separation + doctor + read commands + serial queu
       ['greet'],
       ['send'],
       ['request-attachment'],
-      ['job', 'create'],
-      ['job', 'publish'],
-      ['job-publish'],
       ['handoff', 'upload']
     ]) {
       await expect(runner.runLiepinCommand(badArgs)).rejects.toThrow('MVP_FORBIDDEN_WRITE_COMMAND')
+    }
+
+    for (const jobWriteArgs of [
+      ['job', 'create'],
+      ['job', 'create-draft'],
+      ['job', 'publish'],
+      ['job', 'publish-draft'],
+      ['job', 'edit'],
+      ['job', 'online'],
+      ['job', 'offline'],
+      ['job', 'end'],
+      ['job', 'delete'],
+      ['job-publish'],
+      ['jobs', 'online']
+    ]) {
+      await expect(runner.runLiepinCommand(jobWriteArgs)).rejects.toThrow('BOT_JOB_WRITE_DISABLED')
     }
   })
 })

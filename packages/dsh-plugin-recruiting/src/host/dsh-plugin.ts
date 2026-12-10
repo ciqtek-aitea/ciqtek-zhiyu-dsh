@@ -7,6 +7,7 @@ import { DEFAULT_CHANNEL_REGISTRY } from '../shared/channels.js'
 import type { PlatformId } from '../shared/types.js'
 import {
   detectChannelMutexPlatform,
+  detectShellPlatformCliInvocation,
   evaluatePreExecuteGuard,
   evaluateSyncHardGuard,
   extractPlatformGreetExecuteTarget,
@@ -276,7 +277,7 @@ export function buildRecruitingSystemPrompt(dispatcherSummaryOnly: boolean): str
     ? '9. 总控统一回复模式（当前实时状态：已开启 —— 最高优先级，覆盖人设与技能里的默认表述）：每次调用 `bot_send_message` 派新任务给任何专员（哪怕只派 1 位）一律必须显式传入 `report_to: "me"`，禁止专员直接气泡回复用户；多路并行未齐前静默输出 `NO_REPLY`，收齐专员内部汇报后统一由招聘总控 `@zp` 用极简 HR 业务人话总结回复给用户。'
     : '9. 总控统一回复模式（当前实时状态：已关闭 —— 最高优先级，覆盖人设与技能里的默认表述）：用户已主动关闭「总控统一回复」，本次调用 `bot_send_message` 派新任务给任何专员时**禁止传 `report_to: "me"`**，必须省略 `report_to`（或显式传 `report_to: "thread"`），让对应专员完成后直接把结果回复在对话里，总控发完简短派单说明后结束本轮即可。'
   const antiRiskLine =
-    '10. 仿人类单线寻聘防风控 4 条铁律（代码级与手册双硬约束）：(a) 同一平台严禁多岗位并发、严禁发岗与寻聘交错执行（同平台所有操作严格单线串行）；(b) 面对多岗位或高配额需求（如 13 岗各打招呼 20 次），必须按「单岗单轮小批次」拆分（单轮读简历 ≤15 份、打招呼 ≤10~15 人、批量发岗单批 ≤3~5 岗），每轮完成后先向 HR 汇报再推进下一轮；(c) 触发任何风控/安全验证（`ACCOUNT_ON_HOLD` / `*_RISK_BLOCKED` / `PLATFORM_STOPPED`）立即 0 重试硬停，严禁尝试任何 `clear-hold` / 删改 `platform-stop.json` / 操作 SQLite `holds` 等自解绕过命令；(d) 严禁写 bash `sleep` / `for` 循环脚本绕过原生工具节拍器。'
+    '10. 仿人类单线寻聘防风控与禁发岗铁律（代码级与手册双硬约束）：(a) 单平台单线铁律（严格对齐单会话 Codex 行为）：同一平台一次只推进 1 个岗位或 1 条操作线（如先做完 A 岗搜索→读简历→打招呼，再做收件箱跟进或切 B 岗），严禁一轮内并行调用多个同平台工具、严禁同时跑搜索+聊天或多岗并发、严禁使用 `&`/`xargs -P`/`parallel`/后台进程并发跑 CLI；(b) 面对多岗位或高配额需求（如 13 岗各打招呼 20 次），必须按「单岗单轮小批次」拆分（单轮读简历 ≤15 份、打招呼 ≤10~15 人），每轮完成后先向 HR 汇报再推进下一轮（智联“零遗漏硬见底”指跨轮断点续翻，单轮仍严守串行与合理批次节奏）；(c) 全面禁止四平台岗位写操作（e1992）：严禁 AI Bot 在猎聘、BOSS直聘、智联招聘、前程无忧执行任何岗位创建/建草稿、发布、上线、下架、修改、复制、重开或删除操作（仅允许只读查岗），若用户提出发岗/改岗/上下架请求必须明确拒绝并引导用户自行在对应招聘平台或左侧内嵌平台页签手动操作；(d) 触发任何风控/安全验证（`ACCOUNT_ON_HOLD` / `*_RISK_BLOCKED` / `*_PLATFORM_PAUSED` / `PLATFORM_STOPPED`）立即 0 重试硬停，严禁尝试任何 `clear-hold` / `clear-stop` / 删改 `platform-stop.json`、`account-sessions/*.state.json`、`last-request.json` 或操作 SQLite `holds` 等自解绕过命令，严禁写 bash `sleep` / `for` 循环脚本绕过原生工具节拍器。'
   return [...RECRUITING_SYSTEM_PROMPT_BASE, modeLine, antiRiskLine].join('\n')
 }
 
@@ -3549,9 +3550,11 @@ export function buildRecruitingDshToolSpecs(
     exec: DshToolRunContext
   ): Promise<DshJsonValue> => {
     exec.signal.throwIfAborted()
+    const execSessionId = extractSessionIdFromExec(exec)
     const result = (await host.toolRegistry.invokeTool(
       toolName,
-      rawArgs
+      rawArgs,
+      execSessionId ? { sessionId: execSessionId } : undefined
     )) as CliExecutionResult<unknown>
     return formatLosslessCliResult(result)
   }
@@ -6349,6 +6352,10 @@ export async function apply(
     getAgents: config.getAgents ?? (() => activeAgents)
   })
 
+  host.coordinator.setPlatformMutexQueuedHook((event) => {
+    ctx.logger?.warn?.(event.message)
+  })
+
   // Optional native DSH services (`llm`, `settings`, `agents`) for AI job-prompt drafting/polishing
   ctx.inject(['llm'], (llmCtx) => {
     const llm = llmCtx.llm
@@ -6703,12 +6710,79 @@ export async function apply(
             }
           }
 
-          const decision = await evaluatePreExecuteGuard(
-            exec.name,
-            argObj ?? (exec.arguments as Record<string, unknown> | undefined),
-            host.coordinator,
-            { sessionId: execSessionIdForGuard }
-          )
+          const rawArgsForGuard =
+            argObj ?? (exec.arguments as Record<string, unknown> | undefined)
+          const syncHardDecision = evaluateSyncHardGuard(exec.name, rawArgsForGuard)
+          if (syncHardDecision) {
+            return {
+              kind: 'deny',
+              reason: syncHardDecision.remediation
+                ? `${syncHardDecision.reason}（${syncHardDecision.remediation}）`
+                : syncHardDecision.reason,
+              info: {
+                name: 'RecruitingPolicyError',
+                code: syncHardDecision.code,
+                reason: syncHardDecision.reason
+              }
+            }
+          }
+
+          const preMutexPlatform = detectChannelMutexPlatform(exec.name, rawArgsForGuard)
+          const isShellCliPreExec =
+            preMutexPlatform !== null &&
+            detectShellPlatformCliInvocation(exec.name, rawArgsForGuard) !== null
+          if (preMutexPlatform && isShellCliPreExec && hasActiveCallForPlatform(preMutexPlatform)) {
+            const activeOtherCall = [...activeChannelCalls.entries()].some(
+              ([cid, entry]) => cid !== exec.callId && entry.platform === preMutexPlatform
+            )
+            if (activeOtherCall) {
+              const reason = `风控安全红线：${preMutexPlatform} 平台当前已有操作正在执行，严禁并发拉起多个同平台 CLI 任务（禁止 Bot 并发执行多岗位/多操作，必须单平台单线串行）。`
+              ctx.logger?.warn?.(`[recruiting:single-lane-shell-block] ${reason}`)
+              return {
+                kind: 'deny',
+                reason,
+                info: {
+                  name: 'RecruitingPolicyError',
+                  code: 'CHANNEL_CONFLICT_ACTIVE_TASK',
+                  reason
+                }
+              }
+            }
+          }
+
+          if (preMutexPlatform && execSessionIdForGuard) {
+            const currentTask = host.coordinator.getActiveTask(preMutexPlatform)
+            if (currentTask && currentTask.sessionId !== execSessionIdForGuard) {
+              const conflictCheck = host.coordinator.tryAcquirePlatformTask(
+                preMutexPlatform,
+                execSessionIdForGuard
+              )
+              if (!conflictCheck.acquired) {
+                return {
+                  kind: 'deny',
+                  reason: conflictCheck.reason,
+                  info: {
+                    name: 'RecruitingPolicyError',
+                    code: 'CHANNEL_CONFLICT_ACTIVE_TASK',
+                    reason: conflictCheck.reason
+                  }
+                }
+              }
+            }
+          }
+
+          const decision = preMutexPlatform
+            ? await host.coordinator.runWithPlatformMutex(
+                preMutexPlatform,
+                () =>
+                  evaluatePreExecuteGuard(exec.name, rawArgsForGuard, host.coordinator, {
+                    sessionId: execSessionIdForGuard
+                  }),
+                { label: `pre-execute:${exec.name}`, sessionId: execSessionIdForGuard }
+              )
+            : await evaluatePreExecuteGuard(exec.name, rawArgsForGuard, host.coordinator, {
+                sessionId: execSessionIdForGuard
+              })
           if (!decision.allowed) {
             return {
               kind: 'deny',
@@ -7060,6 +7134,11 @@ export async function apply(
               activeSessionTurns.delete('__default__')
             }
             host.coordinator.releaseAllPlatformTasksForSession(sessionId)
+            for (const [cid, entry] of activeChannelCalls.entries()) {
+              if (entry.sessionId === sessionId) {
+                activeChannelCalls.delete(cid)
+              }
+            }
             host.captureBatchStore.endTurn(sessionId)
           } else {
             activeDingTalkHmSessions.clear()
@@ -7094,6 +7173,11 @@ export async function apply(
       activeDingTalkHmSessions.delete(sessionId)
       activeSessionTurns.delete(sessionId)
       host.coordinator.releaseAllPlatformTasksForSession(sessionId)
+      for (const [cid, entry] of activeChannelCalls.entries()) {
+        if (entry.sessionId === sessionId) {
+          activeChannelCalls.delete(cid)
+        }
+      }
       host.captureBatchStore.endTurn(sessionId)
     } else {
       activeDingTalkHmSessions.clear()

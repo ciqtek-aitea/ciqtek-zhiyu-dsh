@@ -12,8 +12,25 @@ import { sniffAttachmentFormatFromFile } from './talent-pool-store.js'
 export const RECRUITING_DISALLOW_BOT_CLEAR_HOLD_ENV = 'RECRUITING_DISALLOW_BOT_CLEAR_HOLD'
 /** Only injected on the HR UI one-click recovery chain (`已确认账号正常，解除暂停并重试`). */
 export const RECRUITING_HUMAN_VERIFIED_CLEAR_HOLD_ENV = 'RECRUITING_HUMAN_VERIFIED_CLEAR_HOLD'
+/** Forced on all Bot CLI subprocesses to disable 4-platform job publish/online/offline/edit/delete (e1992). */
+export const RECRUITING_DISALLOW_BOT_JOB_WRITE_ENV = 'RECRUITING_DISALLOW_BOT_JOB_WRITE'
 
-/** Default human-like randomized pacing configuration for auto-upgrading legacy `fixed 15000ms` configs. */
+/** Official Liepin CLI pacing `byAction` whitelist (never write illegal keys like `job-online`/`job-offline`/`job-create`). */
+export const LIEPIN_PACING_ACTIONS = new Set([
+  'resume',
+  'greet',
+  'send',
+  'request-attachment',
+  'download',
+  'mark-read',
+  'favorite',
+  'job-create-draft',
+  'job-publish-draft',
+  'job-edit',
+  'job-end'
+] as const)
+
+/** Default human-like randomized pacing configuration for auto-upgrading legacy `fixed <= 15000ms` Liepin configs. */
 export const HUMAN_LIKE_ACTION_PACING_DEFAULT = {
   mode: 'random',
   minMs: 20_000,
@@ -21,30 +38,47 @@ export const HUMAN_LIKE_ACTION_PACING_DEFAULT = {
   serial: true,
   from: 'action-started',
   byAction: {
+    resume: { mode: 'random', minMs: 20_000, maxMs: 45_000 },
     greet: { mode: 'random', minMs: 30_000, maxMs: 65_000 },
     send: { mode: 'random', minMs: 25_000, maxMs: 55_000 },
     'request-attachment': { mode: 'random', minMs: 25_000, maxMs: 55_000 },
-    'job-publish': { mode: 'random', minMs: 35_000, maxMs: 75_000 },
-    'job-create': { mode: 'random', minMs: 35_000, maxMs: 75_000 },
+    'job-create-draft': { mode: 'random', minMs: 35_000, maxMs: 75_000 },
+    'job-publish-draft': { mode: 'random', minMs: 35_000, maxMs: 75_000 },
     'job-edit': { mode: 'random', minMs: 30_000, maxMs: 65_000 },
-    'job-online': { mode: 'random', minMs: 30_000, maxMs: 65_000 },
-    'job-offline': { mode: 'random', minMs: 30_000, maxMs: 65_000 },
     'job-end': { mode: 'random', minMs: 30_000, maxMs: 65_000 }
   }
+} as const
+
+/** Default human-like randomized request pacing for auto-upgrading legacy `fixed <= 15000ms` 51job configs. */
+export const HUMAN_LIKE_51JOB_REQUEST_PACING_DEFAULT = {
+  mode: 'random',
+  minMs: 20_000,
+  maxMs: 45_000,
+  from: 'request-completed'
 } as const
 
 export interface UpgradeActionPacingResult {
   upgraded: boolean
   configPath: string
-  reason: 'upgraded' | 'missing' | 'already_random' | 'not_legacy_fixed' | 'invalid_json'
+  reason:
+    | 'upgraded'
+    | 'missing'
+    | 'already_random'
+    | 'not_legacy_fixed'
+    | 'invalid_json'
+    | 'platform_preserved'
 }
 
 function isPlainRecord(value: unknown): value is Record<string, unknown> {
   return Boolean(value && typeof value === 'object' && !Array.isArray(value))
 }
 
+function isAllowedLiepinPacingAction(action: string): boolean {
+  return (LIEPIN_PACING_ACTIONS as ReadonlySet<string>).has(action)
+}
+
 /**
- * Returns true if an `actionPacing` block is still the legacy mechanical `fixed 15000ms`
+ * Returns true if an `actionPacing` / `requestPacing` block is still the legacy mechanical `fixed 15000ms`
  * (or faster fixed `<= 15000ms`) default without user-customized `random` pacing.
  */
 export function isLegacyFixed15000ActionPacing(pacing: unknown): boolean {
@@ -74,10 +108,15 @@ function buildHumanLikeActionPacing(existing: Record<string, unknown>): Record<s
 
   const mergedByAction: Record<string, unknown> = {}
   for (const [action, rule] of Object.entries(HUMAN_LIKE_ACTION_PACING_DEFAULT.byAction)) {
-    mergedByAction[action] = { ...rule }
+    if (isAllowedLiepinPacingAction(action)) {
+      mergedByAction[action] = { ...rule }
+    }
   }
   if (isPlainRecord(existing.byAction)) {
     for (const [action, rawRule] of Object.entries(existing.byAction)) {
+      if (!isAllowedLiepinPacingAction(action)) {
+        continue
+      }
       if (isPlainRecord(rawRule) && !isLegacyFixed15000ActionPacing(rawRule)) {
         mergedByAction[action] = { ...rawRule }
       }
@@ -95,6 +134,52 @@ function buildHumanLikeActionPacing(existing: Record<string, unknown>): Record<s
   }
 }
 
+function sanitizeLiepinRandomActionPacingByAction(
+  existing: Record<string, unknown>
+): { sanitized: Record<string, unknown>; changed: boolean } {
+  if (!isPlainRecord(existing.byAction)) {
+    return { sanitized: existing, changed: false }
+  }
+  let changed = false
+  const cleanedByAction: Record<string, unknown> = {}
+  for (const [action, rule] of Object.entries(existing.byAction)) {
+    if (!isAllowedLiepinPacingAction(action)) {
+      changed = true
+      continue
+    }
+    cleanedByAction[action] = rule
+  }
+  if (!changed) {
+    return { sanitized: existing, changed: false }
+  }
+  return {
+    sanitized: {
+      ...existing,
+      byAction: cleanedByAction
+    },
+    changed: true
+  }
+}
+
+function buildHumanLike51JobRequestPacing(
+  existing: Record<string, unknown>
+): Record<string, unknown> {
+  const next: Record<string, unknown> = { ...existing }
+  delete next.intervalMs
+  delete next.fixedMs
+  delete next.ms
+  delete next.delayMs
+  delete next.minIntervalMs
+  delete next.byAction
+  return {
+    ...next,
+    mode: HUMAN_LIKE_51JOB_REQUEST_PACING_DEFAULT.mode,
+    minMs: HUMAN_LIKE_51JOB_REQUEST_PACING_DEFAULT.minMs,
+    maxMs: HUMAN_LIKE_51JOB_REQUEST_PACING_DEFAULT.maxMs,
+    from: HUMAN_LIKE_51JOB_REQUEST_PACING_DEFAULT.from
+  }
+}
+
 async function writeJsonFileAtomically0600(filePath: string, payload: unknown): Promise<void> {
   const dir = path.dirname(filePath)
   await fs.mkdir(dir, { recursive: true, mode: 0o700 })
@@ -109,9 +194,12 @@ async function writeJsonFileAtomically0600(filePath: string, payload: unknown): 
 }
 
 /**
- * Losslessly upgrades legacy `fixed 15000ms` actionPacing in `<workspaceDir>/招聘配置/<platform>/当前配置.json`
- * to human-like randomized pacing (`mode: "random"`, `minMs: 20000`, `maxMs: 45000`, `serial: true`,
- * `from: "action-started"`, plus slow write-action `byAction` overrides).
+ * Losslessly upgrades legacy mechanical `fixed <= 15000ms` pacing in `<workspaceDir>/招聘配置/<platform>/当前配置.json`:
+ * - `boss` & `zhilian`: strictly preserved as-is (`reason: "platform_preserved"`, zero slowdown).
+ * - `liepin`: upgrades `parsed.pacing.actionPacing` (plus backward-compat top-level `parsed.actionPacing` /
+ *   `parsed.runtime.actionPacing`) to human-like random `20~45s` with `byAction` keys strictly inside `LIEPIN_PACING_ACTIONS`.
+ * - `51job`: upgrades `parsed.pacing.requestPacing` (and `parsed.pacing.minIntervalMs <= 15000`, plus backward-compat
+ *   top-level `requestPacing`/`actionPacing`) to `random 20~45s, from: "request-completed"`.
  * Never overwrites user-customized `random` pacing or custom slower fixed intervals.
  */
 export async function upgradeLegacyWorkspaceActionPacing(
@@ -119,6 +207,10 @@ export async function upgradeLegacyWorkspaceActionPacing(
   platform: PlatformId
 ): Promise<UpgradeActionPacingResult> {
   const configPath = path.join(workspaceDir, '招聘配置', platform, '当前配置.json')
+  if (platform === 'boss' || platform === 'zhilian') {
+    return { upgraded: false, configPath, reason: 'platform_preserved' }
+  }
+
   let raw: string
   try {
     raw = await fs.readFile(configPath, 'utf8')
@@ -139,30 +231,113 @@ export async function upgradeLegacyWorkspaceActionPacing(
   let changed = false
   let sawRandom = false
 
-  if (isPlainRecord(parsed.actionPacing)) {
-    const mode =
-      typeof parsed.actionPacing.mode === 'string'
-        ? parsed.actionPacing.mode.trim().toLowerCase()
-        : ''
-    if (mode === 'random') {
-      sawRandom = true
-    } else if (isLegacyFixed15000ActionPacing(parsed.actionPacing)) {
-      parsed.actionPacing = buildHumanLikeActionPacing(parsed.actionPacing)
-      changed = true
-    }
-  }
-
-  if (isPlainRecord(parsed.runtime) && isPlainRecord(parsed.runtime.actionPacing)) {
-    const rtPacing = parsed.runtime.actionPacing
-    const mode = typeof rtPacing.mode === 'string' ? rtPacing.mode.trim().toLowerCase() : ''
-    if (mode === 'random') {
-      sawRandom = true
-    } else if (isLegacyFixed15000ActionPacing(rtPacing)) {
-      parsed.runtime = {
-        ...parsed.runtime,
-        actionPacing: buildHumanLikeActionPacing(rtPacing)
+  if (platform === 'liepin') {
+    const processLiepinBlock = (
+      block: Record<string, unknown>
+    ): { next: Record<string, unknown>; modified: boolean } => {
+      const mode = typeof block.mode === 'string' ? block.mode.trim().toLowerCase() : ''
+      if (mode === 'random') {
+        sawRandom = true
+        const { sanitized, changed: sanitizedChanged } =
+          sanitizeLiepinRandomActionPacingByAction(block)
+        return { next: sanitized, modified: sanitizedChanged }
       }
-      changed = true
+      if (isLegacyFixed15000ActionPacing(block)) {
+        return { next: buildHumanLikeActionPacing(block), modified: true }
+      }
+      return { next: block, modified: false }
+    }
+
+    if (isPlainRecord(parsed.pacing) && isPlainRecord(parsed.pacing.actionPacing)) {
+      const res = processLiepinBlock(parsed.pacing.actionPacing)
+      if (res.modified) {
+        parsed.pacing = {
+          ...parsed.pacing,
+          actionPacing: res.next
+        }
+        changed = true
+      }
+    }
+
+    if (isPlainRecord(parsed.actionPacing)) {
+      const res = processLiepinBlock(parsed.actionPacing)
+      if (res.modified) {
+        parsed.actionPacing = res.next
+        changed = true
+      }
+    }
+
+    if (isPlainRecord(parsed.runtime) && isPlainRecord(parsed.runtime.actionPacing)) {
+      const res = processLiepinBlock(parsed.runtime.actionPacing)
+      if (res.modified) {
+        parsed.runtime = {
+          ...parsed.runtime,
+          actionPacing: res.next
+        }
+        changed = true
+      }
+    }
+  } else if (platform === '51job') {
+    if (isPlainRecord(parsed.pacing)) {
+      const pacingObj: Record<string, unknown> = { ...parsed.pacing }
+      let pacingChanged = false
+      if (isPlainRecord(pacingObj.requestPacing)) {
+        const rp = pacingObj.requestPacing
+        const mode = typeof rp.mode === 'string' ? rp.mode.trim().toLowerCase() : ''
+        if (mode === 'random') {
+          sawRandom = true
+        } else if (isLegacyFixed15000ActionPacing(rp)) {
+          pacingObj.requestPacing = buildHumanLike51JobRequestPacing(rp)
+          if (
+            typeof pacingObj.minIntervalMs === 'number' &&
+            Number.isFinite(pacingObj.minIntervalMs) &&
+            pacingObj.minIntervalMs > 0 &&
+            pacingObj.minIntervalMs <= 15_000
+          ) {
+            pacingObj.minIntervalMs = HUMAN_LIKE_51JOB_REQUEST_PACING_DEFAULT.minMs
+          }
+          pacingChanged = true
+        }
+      } else if (
+        typeof pacingObj.minIntervalMs === 'number' &&
+        Number.isFinite(pacingObj.minIntervalMs) &&
+        pacingObj.minIntervalMs > 0 &&
+        pacingObj.minIntervalMs <= 15_000
+      ) {
+        pacingObj.minIntervalMs = HUMAN_LIKE_51JOB_REQUEST_PACING_DEFAULT.minMs
+        pacingObj.requestPacing = { ...HUMAN_LIKE_51JOB_REQUEST_PACING_DEFAULT }
+        pacingChanged = true
+      }
+      if (pacingChanged) {
+        parsed.pacing = pacingObj
+        changed = true
+      }
+    }
+
+    if (isPlainRecord(parsed.requestPacing)) {
+      const mode =
+        typeof parsed.requestPacing.mode === 'string'
+          ? parsed.requestPacing.mode.trim().toLowerCase()
+          : ''
+      if (mode === 'random') {
+        sawRandom = true
+      } else if (isLegacyFixed15000ActionPacing(parsed.requestPacing)) {
+        parsed.requestPacing = buildHumanLike51JobRequestPacing(parsed.requestPacing)
+        changed = true
+      }
+    }
+
+    if (isPlainRecord(parsed.actionPacing)) {
+      const mode =
+        typeof parsed.actionPacing.mode === 'string'
+          ? parsed.actionPacing.mode.trim().toLowerCase()
+          : ''
+      if (mode === 'random') {
+        sawRandom = true
+      } else if (isLegacyFixed15000ActionPacing(parsed.actionPacing)) {
+        parsed.actionPacing = buildHumanLike51JobRequestPacing(parsed.actionPacing)
+        changed = true
+      }
     }
   }
 
@@ -342,6 +517,36 @@ export interface LiepinWorkspaceInitData {
   network: boolean
 }
 
+const BOT_JOB_WRITE_SUBCOMMANDS = new Set([
+  'job-create',
+  'job-create-draft',
+  'job-publish',
+  'job-publish-draft',
+  'job-republish',
+  'job-edit',
+  'job-copy',
+  'job-online',
+  'job-offline',
+  'job-reopen',
+  'job-end',
+  'job-delete',
+  'jobs-create',
+  'jobs-create-draft',
+  'jobs-publish',
+  'jobs-publish-draft',
+  'jobs-republish',
+  'jobs-edit',
+  'jobs-copy',
+  'jobs-online',
+  'jobs-offline',
+  'jobs-reopen',
+  'jobs-end',
+  'jobs-delete'
+])
+
+const BOT_JOB_WRITE_DISABLED_MESSAGE =
+  '当前已禁止 AI Bot 在猎聘、BOSS 直聘、智联招聘、前程无忧（51job）执行任何岗位发布、上线、下架、修改或删除操作，请由您自行在对应招聘平台（或左侧内嵌平台页签）手动发布/操作。'
+
 const FORBIDDEN_MVP_SUBCOMMANDS = new Set([
   'greet',
   'send',
@@ -351,10 +556,13 @@ const FORBIDDEN_MVP_SUBCOMMANDS = new Set([
   'contact-batch',
   'resume-batch',
   'job-create',
+  'job-create-draft',
   'job-publish',
   'job-online',
   'job-end',
   'job-offline',
+  'job-reopen',
+  'job-copy',
   'job-delete',
   'job-edit',
   'job-publish-draft',
@@ -457,6 +665,11 @@ const RISK_PATTERNS = [
   /\bLIEPIN_RATE_LIMITED(?:_429)?\b/i,
   /\bBOSS_RISK_CONFIRMATION_REQUIRED\b/i,
   /\bBOSS_RATE_LIMITED\b/i,
+  /\bBOSS_PLATFORM_PAUSED\b/i,
+  /\bBOSS_ACCOUNT_RISK_PAUSED\b/i,
+  /\bZHILIAN_PLATFORM_PAUSED\b/i,
+  /\bZHILIAN_RISK_BLOCKED\b/i,
+  /\bZHILIAN_RATE_LIMITED\b/i,
   /\bFIFTYONEJOB_RISK_BLOCKED\b/i,
   /\bRISK_VERIFICATION_REQUIRED\b/i,
   /\bRISK_BLOCKED\b/i,
@@ -485,6 +698,8 @@ const AUTH_LOST_PATTERNS = [
   /\bLIEPIN_SESSION_EXPIRED\b/i,
   /\bBOSS_SESSION_INVALID\b/i,
   /\bZHILIAN_AUTH_EXPIRED\b/i,
+  /\bZHILIAN_SESSION_INVALID\b/i,
+  /\bSESSION_ROTATED_REIMPORT_REQUIRED\b/i,
   /\bFIFTYONEJOB_LOGIN_REQUIRED\b/i,
   /\bFIFTYONEJOB_LOGIN_EXPIRED\b/i,
   /\bFIFTYONEJOB_LOGIN_TOKEN_MISSING\b/i,
@@ -730,28 +945,38 @@ export function classifyLiepinSignal(
     }
   }
 
-  // Real risk/rate-limit/403/429/captcha/platform-stopped signals
+  // Real risk/rate-limit/403/429/captcha/platform-stopped/platform-paused signals
   const matchedRisk = RISK_PATTERNS.some((re) => re.test(inspectText))
   if (matchedRisk) {
-    const isPlatformStopped = /\bPLATFORM_STOPPED\b/i.test(inspectText)
+    const explicitPlatformPauseMatch =
+      /\b(ZHILIAN_PLATFORM_PAUSED|BOSS_PLATFORM_PAUSED|BOSS_ACCOUNT_RISK_PAUSED|PLATFORM_STOPPED)\b/i.exec(
+        inspectText
+      )
+    const explicitRiskCodeMatch =
+      /\b(ZHILIAN_RISK_BLOCKED|ZHILIAN_RATE_LIMITED|BOSS_RISK_CONFIRMATION_REQUIRED|BOSS_RATE_LIMITED|FIFTYONEJOB_RISK_BLOCKED|LIEPIN_RISK_BLOCKED|LIEPIN_RATE_LIMITED(?:_429)?)\b/i.exec(
+        inspectText
+      )
+    const isPlatformStopped = Boolean(explicitPlatformPauseMatch)
     const is429 = /\b429\b|RATE_LIMIT|频率|频繁/i.test(inspectText)
     const is403 = /\b403\b/.test(inspectText)
     const isSecIntercept =
-      /td-secintercept-redirect|验证码|安全验证|滑块|LIEPIN_RISK_BLOCKED|RISK_BLOCKED/i.test(
+      /td-secintercept-redirect|验证码|安全验证|滑块|LIEPIN_RISK_BLOCKED|ZHILIAN_RISK_BLOCKED|FIFTYONEJOB_RISK_BLOCKED|BOSS_RISK_CONFIRMATION_REQUIRED|RISK_BLOCKED/i.test(
         inspectText
       )
-    const code = isPlatformStopped
-      ? 'PLATFORM_STOPPED'
-      : isSecIntercept
-        ? 'LIEPIN_RISK_BLOCKED'
-        : is429
-          ? 'LIEPIN_RATE_LIMITED_429'
-          : is403
-            ? 'LIEPIN_FORBIDDEN_403'
-            : payloadCode || 'LIEPIN_RISK_BLOCKED'
+    const code = explicitPlatformPauseMatch
+      ? explicitPlatformPauseMatch[1].toUpperCase()
+      : explicitRiskCodeMatch
+        ? explicitRiskCodeMatch[1].toUpperCase()
+        : isSecIntercept
+          ? payloadCode || 'LIEPIN_RISK_BLOCKED'
+          : is429
+            ? payloadCode || 'LIEPIN_RATE_LIMITED_429'
+            : is403
+              ? payloadCode || 'LIEPIN_FORBIDDEN_403'
+              : payloadCode || 'LIEPIN_RISK_BLOCKED'
     const chineseReason = isPlatformStopped
       ? payloadMessage?.trim() ||
-        '检测到猎聘全局平台急停记录（PLATFORM_STOPPED），已暂停 AI 协议工具，请人工核查后解除。'
+        `检测到猎聘全局平台急停记录（${code}），已暂停 AI 协议工具，请人工核查后解除。`
       : isSecIntercept
         ? '检测到猎聘风控或安全验证，已自动暂停 AI 协议工具并解锁猎聘官方页，请前往猎聘工作区完成验证。'
         : is429
@@ -1982,6 +2207,8 @@ export class NodeCliRunner {
   private readonly autoMarkReadDedupMs: number
   private readonly executor: CommandExecutor
   private readonly platformQueues = new Map<PlatformId, Promise<void>>()
+  private readonly platformQueueCounts = new Map<PlatformId, number>()
+  private readonly platformQueuedWaits = new Map<PlatformId, number>()
   private readonly platformMutexContext = new AsyncLocalStorage<ReadonlySet<PlatformId>>()
   private readonly pacingCheckedMtimeByPath = new Map<string, number>()
   private readonly activeAbortControllers = new Map<PlatformId, AbortController>()
@@ -3501,6 +3728,39 @@ export class NodeCliRunner {
       ['workspace', 'bind', '--input', inputFilePath],
       { workspaceDir }
     )
+  }
+
+  async channelWorkspaceClearHold(
+    platform: PlatformId,
+    note: string,
+    workspaceDir?: string,
+    options: { humanVerified?: boolean } = {}
+  ): Promise<CliExecutionResult<Record<string, unknown>>> {
+    const res = await this.runChannelCommand<Record<string, unknown>>(
+      platform,
+      ['workspace', 'clear-hold', '--note', note, '--execute'],
+      {
+        workspaceDir,
+        humanVerifiedClearHold: options.humanVerified === true
+      }
+    )
+    if (
+      !res.ok &&
+      (platform === 'boss' || platform === 'zhilian') &&
+      /unknown|unsupported|invalid\s+subcommand|unrecognized|not\s+found|usage:/i.test(
+        `${res.errorCode ?? ''} ${res.errorMessage ?? ''} ${res.rawStderr} ${res.rawStdout}`
+      )
+    ) {
+      return this.runChannelCommand<Record<string, unknown>>(
+        platform,
+        ['workspace', 'clear-stop', '--note', note, '--execute'],
+        {
+          workspaceDir,
+          humanVerifiedClearHold: options.humanVerified === true
+        }
+      )
+    }
+    return res
   }
 
   async channelSearchSchema(
@@ -5090,6 +5350,11 @@ export class NodeCliRunner {
       return task()
     }
     const prev = this.platformQueues.get(platform) ?? Promise.resolve()
+    const currentDepth = this.platformQueueCounts.get(platform) ?? 0
+    if (currentDepth > 0) {
+      this.platformQueuedWaits.set(platform, (this.platformQueuedWaits.get(platform) ?? 0) + 1)
+    }
+    this.platformQueueCounts.set(platform, currentDepth + 1)
     let releaseSelf!: () => void
     const selfDone = new Promise<void>((resolve) => {
       releaseSelf = resolve
@@ -5106,6 +5371,12 @@ export class NodeCliRunner {
     try {
       return await this.platformMutexContext.run(nextHeld, task)
     } finally {
+      const remaining = (this.platformQueueCounts.get(platform) ?? 1) - 1
+      if (remaining <= 0) {
+        this.platformQueueCounts.delete(platform)
+      } else {
+        this.platformQueueCounts.set(platform, remaining)
+      }
       releaseSelf()
       if (this.platformQueues.get(platform) === nextTail) {
         this.platformQueues.delete(platform)
@@ -5113,11 +5384,16 @@ export class NodeCliRunner {
     }
   }
 
+  getPlatformMutexQueuedWaits(platform: PlatformId): number {
+    return this.platformQueuedWaits.get(platform) ?? 0
+  }
+
   private async ensureHumanLikeActionPacing(
     platform: PlatformId,
     workspaceDir: string
   ): Promise<void> {
     if (!workspaceDir) return
+    if (platform === 'boss' || platform === 'zhilian') return
     const configPath = path.join(workspaceDir, '招聘配置', platform, '当前配置.json')
     try {
       const stat = await fs.stat(configPath)
@@ -5160,6 +5436,15 @@ export class NodeCliRunner {
     const first = (subArgs[0] ?? '').trim().toLowerCase()
     const second = (subArgs[1] ?? '').trim().toLowerCase()
     const composite = second ? `${first}-${second}` : first
+    if (BOT_JOB_WRITE_SUBCOMMANDS.has(first) || BOT_JOB_WRITE_SUBCOMMANDS.has(composite)) {
+      const err = new Error(
+        `BOT_JOB_WRITE_DISABLED: ${BOT_JOB_WRITE_DISABLED_MESSAGE}（${subArgs.join(' ')}）`
+      ) as Error & {
+        code?: string
+      }
+      err.code = 'BOT_JOB_WRITE_DISABLED'
+      throw err
+    }
     const isControlledWriteAllowed =
       options.allowControlledChatWrite === true &&
       (CONTROLLED_CHAT_WRITE_SUBCOMMANDS.has(first) ||
@@ -5267,9 +5552,10 @@ export class NodeCliRunner {
         extraEnv: sessionExtraEnv
       })
 
-      // Hardening 1: Always force RECRUITING_DISALLOW_BOT_CLEAR_HOLD=1 on Bot CLI subprocesses.
-      // Only the dedicated HR UI recovery chain ("已确认账号正常，解除暂停并重试") may pass
-      // humanVerifiedClearHold=true to carry RECRUITING_HUMAN_VERIFIED_CLEAR_HOLD=1 for clear-hold.
+      // Hardening 1: Always force RECRUITING_DISALLOW_BOT_CLEAR_HOLD=1 and RECRUITING_DISALLOW_BOT_JOB_WRITE=1
+      // on Bot CLI subprocesses. Only the dedicated HR UI recovery chain ("已确认账号正常，解除暂停并重试")
+      // may pass humanVerifiedClearHold=true to carry RECRUITING_HUMAN_VERIFIED_CLEAR_HOLD=1 for clear-hold/clear-stop.
+      env[RECRUITING_DISALLOW_BOT_JOB_WRITE_ENV] = '1'
       if (allowHumanVerifiedClearHold) {
         delete env[RECRUITING_DISALLOW_BOT_CLEAR_HOLD_ENV]
         env[RECRUITING_HUMAN_VERIFIED_CLEAR_HOLD_ENV] = '1'
