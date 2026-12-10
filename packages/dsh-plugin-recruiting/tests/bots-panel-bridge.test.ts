@@ -1,7 +1,24 @@
-import { describe, expect, it } from 'vitest'
+import { createElement } from 'react'
+import { renderToStaticMarkup } from 'react-dom/server'
+import { describe, expect, it, vi } from 'vitest'
+import {
+  BeisenBrowserTab,
+  formatBeisenSyncStatus,
+  isAutoSyncEligibleBeisenUrl,
+  isSilentBeisenAutoSyncError
+} from '../src/client/components/BeisenBrowserTab.js'
+import { BeisenConnectionsPanel } from '../src/client/components/BeisenConnectionsPanel.js'
+import {
+  apply as applyClientPlugin,
+  RECRUITING_CHANNEL_BEISEN_PANEL_ID,
+  type DshClientContext,
+  type DshSlotDescriptor
+} from '../src/client/dsh-client-plugin.js'
 import {
   applyBotsPanelWindowDrag,
   applyCollapsibleBotsNavLayout,
+  BOTS_BEISEN_CONNECTIONS_ATTR,
+  BOTS_BEISEN_HEADER_ATTR,
   BOTS_FOLDED_NATIVE_ATTRS,
   BOTS_NAV_SELECTOR,
   BOTS_PANEL_SELECTOR,
@@ -13,11 +30,24 @@ import {
   countUncalibratedCandidates,
   findBotsPanelMountTargets,
   findPrimaryBotRow,
+  isBeisenBotDetail,
+  resolveBeisenDotTone,
+  resolveBeisenHeaderDotTones,
   resolvePlatformDotTone,
   restoreBotsPanelWindowDrag,
   restoreCollapsibleBotsNavLayout
 } from '../src/client/lib/bots-panel-bridge.js'
-import type { CaptureBatchView, ReviewCandidate } from '../src/shared/types.js'
+import {
+  createFetchRecruitingApiClient,
+  parseBeisenStatusSsePayload
+} from '../src/client/types.js'
+import { BEISEN_CHANNEL_DESCRIPTOR } from '../src/shared/channels.js'
+import type {
+  BeisenDualStatusResponse,
+  BeisenPersonalWebStatus,
+  CaptureBatchView,
+  ReviewCandidate
+} from '../src/shared/types.js'
 
 function makeCand(uid: string, humanVerdict?: ReviewCandidate['humanVerdict']): ReviewCandidate {
   return {
@@ -249,5 +279,314 @@ describe('BotsPanel non-invasive Calibration Studio bridge (Plan A)', () => {
     // Regression guard: calling replaceChildren() on every MutationObserver scan causes
     // a 60fps DOM thrash loop that detaches mousedown targets before mouseup and breaks clicks.
     expect(renderBody).not.toContain('replaceChildren(')
+  })
+
+  it('maps Beisen personal web statuses to strict 3-state nav dot tones without false greens for unverified sessions', () => {
+    expect(resolveBeisenDotTone(null)).toBe('offline')
+    expect(resolveBeisenDotTone(undefined)).toBe('offline')
+    expect(
+      resolveBeisenDotTone({ state: 'online', verified: false, busy: false })
+    ).toBe('offline')
+    expect(
+      resolveBeisenDotTone({ state: 'online', verified: true, busy: false })
+    ).toBe('online')
+    expect(
+      resolveBeisenDotTone({ state: 'online', verified: true, busy: true })
+    ).toBe('running')
+    expect(
+      resolveBeisenDotTone({ state: 'logged_out', verified: false, busy: true })
+    ).toBe('running')
+    expect(
+      resolveBeisenDotTone({ state: 'expired', verified: false, busy: false })
+    ).toBe('offline')
+    expect(
+      resolveBeisenDotTone({ state: 'quark_drift', verified: false, busy: false })
+    ).toBe('offline')
+  })
+
+  it('detects @beisen detail containers and resolves dual header status-dot tones accurately', () => {
+    expect(BOTS_BEISEN_HEADER_ATTR).toBe('data-dsh-bots-beisen-header-status')
+    expect(BOTS_BEISEN_CONNECTIONS_ATTR).toBe('data-dsh-bots-beisen-connections')
+
+    const makeDetail = (monos: string[], text: string) =>
+      ({
+        textContent: text,
+        querySelector: () => null,
+        querySelectorAll: (sel: string) =>
+          sel === '.dshb-mono' ? monos.map((m) => ({ textContent: m })) : []
+      }) as unknown as HTMLElement
+
+    expect(isBeisenBotDetail(null)).toBe(false)
+    expect(isBeisenBotDetail(makeDetail(['@beisen'], '北森'))).toBe(true)
+    expect(isBeisenBotDetail(makeDetail(['@BEISEN'], 'Beisen'))).toBe(true)
+    expect(isBeisenBotDetail(makeDetail(['@bs'], '北森流程专员'))).toBe(true)
+    expect(isBeisenBotDetail(makeDetail(['@zp'], '招聘总控'))).toBe(false)
+    expect(isBeisenBotDetail(makeDetail(['@commission'], '销售提成专员'))).toBe(false)
+
+    expect(resolveBeisenHeaderDotTones(null)).toEqual({ openApi: 'red', personalWeb: 'red' })
+    expect(
+      resolveBeisenHeaderDotTones({
+        configured: true,
+        registryReady: true,
+        personalWeb: { state: 'online', verified: true, busy: false }
+      })
+    ).toEqual({ openApi: 'green', personalWeb: 'green' })
+    expect(
+      resolveBeisenHeaderDotTones({
+        configured: true,
+        registryReady: false,
+        personalWeb: { state: 'online', verified: false, busy: false }
+      })
+    ).toEqual({ openApi: 'amber', personalWeb: 'red' })
+    expect(
+      resolveBeisenHeaderDotTones({
+        configured: false,
+        registryReady: false,
+        personalWeb: { state: 'quark_drift', verified: false, busy: false }
+      })
+    ).toEqual({ openApi: 'red', personalWeb: 'amber' })
+    expect(
+      resolveBeisenHeaderDotTones({
+        configured: true,
+        registryReady: true,
+        personalWeb: { state: 'online', verified: true, busy: true }
+      })
+    ).toEqual({ openApi: 'green', personalWeb: 'amber' })
+  })
+
+  it('invokes Beisen HTTP API routes and parses beisen_status SSE payloads cleanly', async () => {
+    const calls: Array<{ url: string; method?: string; body?: string }> = []
+    const mockPersonalWeb: BeisenPersonalWebStatus = {
+      state: 'online',
+      verified: true,
+      busy: false,
+      tenantId: 999001,
+      operatorUserId: 123456,
+      operatorName: '测试HR',
+      cookieCount: 8,
+      lastSyncedAt: '2026-12-10T02:00:00Z',
+      lastVerifiedAt: '2026-12-10T02:00:05Z',
+      errorCode: null,
+      remediation: null
+    }
+    const mockDual: BeisenDualStatusResponse = {
+      configured: true,
+      registryReady: true,
+      envFilePath: '~/.local/state/beisen/.env',
+      baseUrl: 'https://openapi.italent.cn',
+      endpointCount: 42,
+      workflows: { interview: 12 },
+      hitlProtectedActions: ['ArrangeSingleInterview'],
+      hardBlockedActions: ['CreateOfferInfo', 'UpdateOfferInfo', 'SendOffer'],
+      tenantHints: {
+        timezone: 'Asia/Shanghai',
+        dateTimeFormat: 'YYYY-MM-DDTHH:mm:ss',
+        defaultApplicantInterviewTemplateCode: 'TPL_DEFAULT'
+      },
+      personalWeb: mockPersonalWeb
+    }
+
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input)
+      calls.push({ url, method: init?.method, body: typeof init?.body === 'string' ? init.body : undefined })
+      if (url.includes('/api/recruiting/beisen/status')) {
+        return new Response(JSON.stringify({ ok: true, data: mockDual }), { status: 200 })
+      }
+      if (url.includes('/api/recruiting/beisen/web/sync')) {
+        return new Response(
+          JSON.stringify({ ok: true, data: { ok: true, synced: true, cookieCount: 8, personalWeb: mockPersonalWeb } }),
+          { status: 200 }
+        )
+      }
+      return new Response(
+        JSON.stringify({ ok: true, data: { ok: true, personalWeb: mockPersonalWeb } }),
+        { status: 200 }
+      )
+    })
+
+    const client = createFetchRecruitingApiClient('http://127.0.0.1:4100', fetchMock as unknown as typeof fetch)
+    const st1 = await client.getBeisenStatus!(false)
+    expect(st1.configured).toBe(true)
+    expect(st1.personalWeb.operatorName).toBe('测试HR')
+
+    await client.getBeisenStatus!(true)
+    const syncRes = await client.syncBeisenWebSession!({
+      snapshot: {
+        cookies: [{ name: 'sid', value: 'v', domain: '.italent.cn' }],
+        userAgent: 'Chrome/134.0.0.0',
+        url: 'https://cloud.italent.cn/'
+      },
+      beisenIdentity: {
+        tenantId: 999001,
+        operatorUserId: 123456,
+        operatorName: '测试HR',
+        rule: [0, 1, 2, 4, 7],
+        hookOverride: false
+      },
+      verifyLive: true
+    })
+    expect(syncRes.synced).toBe(true)
+
+    const verifyRes = await client.verifyBeisenWebSession!()
+    expect(verifyRes.ok).toBe(true)
+
+    expect(calls[0]?.url).toBe('http://127.0.0.1:4100/api/recruiting/beisen/status')
+    expect(calls[1]?.url).toBe('http://127.0.0.1:4100/api/recruiting/beisen/status?verify=1')
+    expect(calls[2]?.url).toBe('http://127.0.0.1:4100/api/recruiting/beisen/web/sync')
+    expect(calls[2]?.method).toBe('POST')
+    expect(calls[3]?.url).toBe('http://127.0.0.1:4100/api/recruiting/beisen/web/verify')
+    expect(calls[3]?.method).toBe('POST')
+
+    const parsed = parseBeisenStatusSsePayload(
+      JSON.stringify({
+        personalWeb: mockPersonalWeb,
+        openApiConfigured: true,
+        updatedAt: '2026-12-10T02:01:00Z'
+      })
+    )
+    expect(parsed?.openApiConfigured).toBe(true)
+    expect(parsed?.personalWeb.state).toBe('online')
+    expect(parsed?.personalWeb.verified).toBe(true)
+    expect(parseBeisenStatusSsePayload('not-json')).toBeNull()
+    expect(parseBeisenStatusSsePayload(JSON.stringify({ personalWeb: { state: 'invalid' } }))).toBeNull()
+  })
+
+  it('validates BeisenBrowserTab helpers, SSR markup, busy lock overlay, and zero 4-platform controls', () => {
+    expect(BEISEN_CHANNEL_DESCRIPTOR.partition).toBe('persist:dsh-recruit-beisen')
+    expect(isAutoSyncEligibleBeisenUrl('https://cloud.italent.cn/Recruitment/Index')).toBe(true)
+    expect(isAutoSyncEligibleBeisenUrl('https://cloud.italent.cn/')).toBe(true)
+    expect(isAutoSyncEligibleBeisenUrl('https://login.italent.cn/sso')).toBe(false)
+    expect(isAutoSyncEligibleBeisenUrl('https://cloud.italent.cn/login')).toBe(false)
+    expect(isAutoSyncEligibleBeisenUrl('https://evil.example.com/')).toBe(false)
+    expect(isSilentBeisenAutoSyncError({ code: 'BEISEN_WEB_AUTH_EXPIRED' })).toBe(true)
+    expect(isSilentBeisenAutoSyncError({ code: 'INTERNAL_ERROR', message: 'unexpected crash' })).toBe(false)
+
+    const verifiedStatus: BeisenPersonalWebStatus = {
+      state: 'online',
+      verified: true,
+      busy: false,
+      tenantId: 999001,
+      operatorUserId: 123456,
+      operatorName: '王小北',
+      cookieCount: 5,
+      lastSyncedAt: '2026-12-10T02:00:00Z',
+      lastVerifiedAt: '2026-12-10T02:00:02Z',
+      errorCode: null,
+      remediation: null
+    }
+    expect(formatBeisenSyncStatus(verifiedStatus, false).synced).toBe(true)
+    expect(formatBeisenSyncStatus(verifiedStatus, false).text).toContain('王小北')
+
+    const dummyClient = createFetchRecruitingApiClient('http://127.0.0.1:4100')
+    const html = renderToStaticMarkup(
+      createElement(BeisenBrowserTab, {
+        apiClient: dummyClient,
+        initialStatus: verifiedStatus
+      })
+    )
+    expect(html).toContain('channel-single-header-beisen')
+    expect(html).toContain('同步并校验登录态')
+    expect(html).toContain('重新登录北森')
+    expect(html).toContain('王小北')
+    expect(html).not.toContain('交由 AI 托管')
+    expect(html).not.toContain('立即人工接管')
+    expect(html).not.toContain('beisen-busy-lock-overlay')
+
+    const busyHtml = renderToStaticMarkup(
+      createElement(BeisenBrowserTab, {
+        apiClient: dummyClient,
+        initialStatus: { ...verifiedStatus, busy: true }
+      })
+    )
+    expect(busyHtml).toContain('beisen-busy-lock-overlay')
+    expect(busyHtml).toContain('北森私有协议执行中')
+  })
+
+  it('renders BeisenConnectionsPanel dual-engine cards with Offer hard-block shield badge and zero cookie leaks', () => {
+    const dummyClient = createFetchRecruitingApiClient('http://127.0.0.1:4100')
+    const status: BeisenDualStatusResponse = {
+      configured: true,
+      registryReady: true,
+      envFilePath: '~/.local/state/beisen/.env',
+      baseUrl: 'https://openapi.italent.cn',
+      endpointCount: 38,
+      workflows: { interview: 10 },
+      hitlProtectedActions: ['ArrangeSingleInterview'],
+      hardBlockedActions: ['CreateOfferInfo', 'UpdateOfferInfo', 'SendOffer'],
+      tenantHints: {
+        timezone: 'Asia/Shanghai',
+        dateTimeFormat: 'YYYY-MM-DDTHH:mm:ss',
+        defaultApplicantInterviewTemplateCode: 'TPL_DEFAULT'
+      },
+      personalWeb: {
+        state: 'online',
+        verified: true,
+        busy: false,
+        tenantId: 999001,
+        operatorUserId: 123456,
+        operatorName: '李青云',
+        cookieCount: 6,
+        lastSyncedAt: '2026-12-10T02:00:00Z',
+        lastVerifiedAt: '2026-12-10T02:01:00Z',
+        errorCode: null,
+        remediation: null
+      }
+    }
+
+    const html = renderToStaticMarkup(
+      createElement(BeisenConnectionsPanel, {
+        apiClient: dummyClient,
+        initialStatus: status
+      })
+    )
+    expect(html).toContain('北森官方 OpenAPI')
+    expect(html).toContain('Offer 写入已代码级硬封禁（仅只读追踪）')
+    expect(html).toContain('北森个人登录态（业务筛选私有通道）')
+    expect(html).toContain('李青云')
+    expect(html).toContain('前往北森登录/重登')
+    expect(html).toContain('立即校验会话')
+    expect(html).not.toContain('cookies.set')
+  })
+
+  it('registers recruiting-channel-beisen in standalone left-sidebar fallback and keeps Electron patch strictly read-only', async () => {
+    const registeredSlots: DshSlotDescriptor[] = []
+    const ctx: DshClientContext = {
+      slots: {
+        inject: (_slotName, factory) => factory(),
+        register: (desc) => {
+          registeredSlots.push(desc)
+          return () => undefined
+        }
+      },
+      effect: (cb) => {
+        const d = cb()
+        return () => d?.()
+      },
+      inject: () => undefined
+    }
+    applyClientPlugin(ctx)
+
+    expect(
+      registeredSlots.some(
+        (s) => s.name === 'sidebar.panellist' && s.id === RECRUITING_CHANNEL_BEISEN_PANEL_ID && s.label === '北森'
+      )
+    ).toBe(true)
+    expect(
+      registeredSlots.some((s) => s.name === 'main' && s.key === RECRUITING_CHANNEL_BEISEN_PANEL_ID)
+    ).toBe(true)
+
+    const { readFile } = await import('node:fs/promises')
+    const { fileURLToPath } = await import('node:url')
+    const patchPath = fileURLToPath(
+      new URL('../../../patches/dsh-desktop-recruiting-bridge.patch', import.meta.url)
+    )
+    const patchContent = await readFile(patchPath, 'utf8')
+    expect(patchContent).toContain('/^persist:dsh-recruit-(zhiyu|liepin|boss|zhilian|51job|beisen)$/')
+    expect(patchContent).toContain("'persist:dsh-recruit-beisen': 'italent.cn'")
+    expect(patchContent).toContain("const BEISEN_CLOUD_ORIGIN = 'https://cloud.italent.cn'")
+    expect(patchContent).toContain('beisenIdentity?: DesktopBrowserBeisenIdentity')
+    expect(patchContent).not.toMatch(/\bcookies\s*\.\s*set\b/)
+    expect(patchContent).not.toContain('tablePatch')
+    expect(patchContent).not.toContain('__ux_q_s__')
   })
 })
