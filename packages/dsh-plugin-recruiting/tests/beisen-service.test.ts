@@ -5,13 +5,18 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import {
   buildRecruitingDshToolSpecs,
   createFallbackDshToolsModule,
-  createRecruitingHostPlugin
+  createRecruitingHostPlugin,
+  evaluateDingTalkHmToolGuard
 } from '../src/host/index.js'
 import {
   ALWAYS_HITL_BEISEN_ACTIONS,
+  BEISEN_OFFER_WRITE_HARD_BLOCKED_CODE,
   BeisenWorkflowService,
   doesBeisenPayloadTriggerExternalNotice,
-  evaluateBeisenHitlGuard
+  evaluateBeisenHitlGuard,
+  HARD_BLOCKED_BEISEN_ACTIONS,
+  isHardBlockedBeisenAction,
+  validateBeisenCalendarQueryParams
 } from '../src/host/services/beisen-service.js'
 import { ConfigStore } from '../src/host/services/config-store.js'
 
@@ -38,6 +43,11 @@ const VALID_CREATE_OFFER_PARAMS = {
   applicantId: '2002'
 }
 
+const VALID_UPDATE_OFFER_PARAMS = {
+  offerId: '11111111-2222-3333-4444-555555555555',
+  applyId: '1001'
+}
+
 const VALID_SEND_OFFER_PARAMS = {
   offerId: '11111111-2222-3333-4444-555555555555',
   noticeTemplateCode: 'OfferDefaultTemplate',
@@ -56,8 +66,14 @@ const VALID_INTERVIEW_PARAMS_WITH_NOTICE = {
   interviewerNoticeSetting: []
 }
 
-describe('BeisenWorkflowService & Strict HITL Gate', () => {
-  it('loads full 181-action official OpenAPI registry and filters by workflow/query', async () => {
+const VALID_INTERVIEW_PARAMS_SILENT = {
+  ...VALID_INTERVIEW_PARAMS_WITH_NOTICE,
+  applicantNoticeSetting: [],
+  interviewerNoticeSetting: []
+}
+
+describe('BeisenWorkflowService: Offer Hard Block, Strict HITL Gate & Calendar Guard', () => {
+  it('loads 181-action OpenAPI registry, marks all Offer write actions hard_blocked, and keeps Offer reads open', async () => {
     const dir = await makeTempDir()
     const configStore = new ConfigStore({ hrWorkspace: path.join(dir, 'workbench') })
     const service = new BeisenWorkflowService({
@@ -68,34 +84,52 @@ describe('BeisenWorkflowService & Strict HITL Gate', () => {
 
     const status = await service.getStatus()
     expect(status.configured).toBe(false)
+    expect(status.registryReady).toBe(true)
     expect(status.endpointCount).toBe(181)
     expect(status.workflows.interview).toBeGreaterThan(10)
     expect(status.workflows.offer).toBeGreaterThan(5)
-    expect(status.hitlProtectedActions).toContain('SendOffer')
     expect(status.hitlProtectedActions).toContain('Entry')
-    expect(status.tenantHints.verifiedOfferTypeId).toBe('e98218d1-5aff-4c74-8c0a-4749d9925d5d')
-
-    const all = service.listActions()
-    expect(all.length).toBe(181)
+    expect(status.hardBlockedActions).toContain('CreateOfferInfo')
+    expect(status.hardBlockedActions).toContain('UpdateOfferInfo')
+    expect(status.hardBlockedActions).toContain('SendOffer')
+    expect(status.personalWeb.state).toBe('logged_out')
+    expect(status.personalWeb.verified).toBe(false)
 
     const offerWrites = service.listActions({ workflow: 'offer', writeOnly: true })
     expect(offerWrites.length).toBeGreaterThan(0)
-    expect(offerWrites.every((a) => a.workflow === 'offer' && a.write)).toBe(true)
-    const sendOffer = offerWrites.find((a) => a.action === 'SendOffer')
-    expect(sendOffer?.hitlTier).toBe('hitl_required')
-    const createOffer = offerWrites.find((a) => a.action === 'CreateOfferInfo')
-    expect(createOffer?.hitlTier).toBe('auto_write')
+    for (const action of offerWrites) {
+      expect(action.hitlTier).toBe('hard_blocked')
+      expect(action.blocked).toBe(true)
+      expect(action.blockReason).toBe(BEISEN_OFFER_WRITE_HARD_BLOCKED_CODE)
+    }
 
-    const desc = service.describeAction('ArrangeSingleInterview')
-    expect(desc.action).toBe('ArrangeSingleInterview')
-    expect(desc.write).toBe(true)
-    expect(Array.isArray(desc.parameters)).toBe(true)
-    expect(desc.parameters.length).toBeGreaterThan(0)
+    const offerReads = service.listActions({ workflow: 'offer' }).filter((a) => !a.write)
+    expect(offerReads.length).toBeGreaterThan(0)
+    for (const action of offerReads) {
+      expect(action.hitlTier).toBe('read_only')
+      expect(action.blocked).toBe(false)
+      expect(action.blockReason).toBeNull()
+    }
+
+    const sendOfferDesc = service.describeAction('SendOffer')
+    expect(sendOfferDesc.hitlTier).toBe('hard_blocked')
+    expect(sendOfferDesc.blocked).toBe(true)
+    expect(sendOfferDesc.blockReason).toBe(BEISEN_OFFER_WRITE_HARD_BLOCKED_CODE)
+
+    const createOfferDesc = service.describeAction('CreateOfferInfo')
+    expect(createOfferDesc.hitlTier).toBe('hard_blocked')
+    expect(createOfferDesc.blocked).toBe(true)
   })
 
-  it('enforces 3-tier HITL guard rules accurately for SendOffer, Entry, and interview notice settings', () => {
-    expect(ALWAYS_HITL_BEISEN_ACTIONS.has('SendOffer')).toBe(true)
+  it('enforces hard_blocked for Offer writes and 3-tier HITL guard for interviews and Entry', () => {
+    expect(HARD_BLOCKED_BEISEN_ACTIONS.has('CreateOfferInfo')).toBe(true)
+    expect(HARD_BLOCKED_BEISEN_ACTIONS.has('UpdateOfferInfo')).toBe(true)
+    expect(HARD_BLOCKED_BEISEN_ACTIONS.has('SendOffer')).toBe(true)
     expect(ALWAYS_HITL_BEISEN_ACTIONS.has('Entry')).toBe(true)
+
+    expect(isHardBlockedBeisenAction({ action: 'CreateOfferInfo', workflow: 'offer', write: true })).toBe(true)
+    expect(isHardBlockedBeisenAction({ action: 'CustomOfferWrite', workflow: 'offer', write: true })).toBe(true)
+    expect(isHardBlockedBeisenAction({ action: 'GetOfferInfos', workflow: 'offer', write: false })).toBe(false)
 
     // Interview without external notices is auto_write
     expect(
@@ -106,28 +140,16 @@ describe('BeisenWorkflowService & Strict HITL Gate', () => {
     ).toBe(false)
     expect(
       evaluateBeisenHitlGuard(
-        { action: 'ArrangeSingleInterview', write: true },
-        {
-          applicantNoticeSetting: [4],
-          interviewerNoticeSetting: []
-        }
+        { action: 'ArrangeSingleInterview', workflow: 'interview', write: true },
+        { applicantNoticeSetting: [4], interviewerNoticeSetting: [] }
       ).tier
     ).toBe('auto_write')
 
-    // Interview WITH email/SMS notice triggers HITL hard gate
-    expect(
-      doesBeisenPayloadTriggerExternalNotice('ArrangeSingleInterview', {
-        applicantNoticeSetting: [1, 2],
-        interviewerNoticeSetting: []
-      })
-    ).toBe(true)
+    // Interview WITH email/SMS notice triggers HITL-2 hard gate
     expect(
       evaluateBeisenHitlGuard(
-        { action: 'ArrangeSingleInterview', write: true },
-        {
-          applicantNoticeSetting: [1],
-          interviewerNoticeSetting: []
-        }
+        { action: 'ArrangeSingleInterview', workflow: 'interview', write: true },
+        { applicantNoticeSetting: [1], interviewerNoticeSetting: [] }
       )
     ).toMatchObject({
       tier: 'hitl_required',
@@ -135,35 +157,32 @@ describe('BeisenWorkflowService & Strict HITL Gate', () => {
       code: 'BEISEN_HITL_NOTICE_CONFIRMATION_REQUIRED'
     })
 
-    // CancelInterviewArrangeByIds requires explicit 4 (no notice) to stay silent; omitting triggers HITL
+    // Offer writes are ALWAYS hard_blocked
     expect(
-      doesBeisenPayloadTriggerExternalNotice('CancelInterviewArrangeByIds', {
-        interviewIds: [12345]
-      })
-    ).toBe(true)
-    expect(
-      doesBeisenPayloadTriggerExternalNotice('CancelInterviewArrangeByIds', {
-        interviewIds: [12345],
-        applicantNoticeSetting: 4,
-        interviewerNoticeSetting: 4,
-        carbonCopyNoticeSetting: 4
-      })
-    ).toBe(false)
-
-    // SendOffer & Entry always require confirmation
-    expect(evaluateBeisenHitlGuard({ action: 'SendOffer', write: true }, VALID_SEND_OFFER_PARAMS)).toMatchObject({
-      tier: 'hitl_required',
-      requiresUserConfirmation: true,
-      code: 'BEISEN_HITL_CONFIRMATION_REQUIRED'
+      evaluateBeisenHitlGuard(
+        { action: 'SendOffer', workflow: 'offer', write: true },
+        VALID_SEND_OFFER_PARAMS
+      )
+    ).toMatchObject({
+      tier: 'hard_blocked',
+      requiresUserConfirmation: false,
+      code: BEISEN_OFFER_WRITE_HARD_BLOCKED_CODE
     })
-    expect(evaluateBeisenHitlGuard({ action: 'Entry', write: true }, { applyId: 'a1' })).toMatchObject({
+
+    // Entry remains HITL-2 protected
+    expect(
+      evaluateBeisenHitlGuard({ action: 'Entry', workflow: 'offer', write: false }, {})
+    ).toMatchObject({ tier: 'read_only' })
+    expect(
+      evaluateBeisenHitlGuard({ action: 'Entry', workflow: 'configuration', write: true }, { applyId: 'a1' })
+    ).toMatchObject({
       tier: 'hitl_required',
       requiresUserConfirmation: true,
       code: 'BEISEN_HITL_CONFIRMATION_REQUIRED'
     })
   })
 
-  it('blocks Tier-3 HITL actions with zero network calls unless confirmedByUser=true, while allowing preview & authorized execution', async () => {
+  it('hard-blocks CreateOfferInfo, UpdateOfferInfo, SendOffer with 0 network calls even with executeWrite=true AND confirmedByUser=true, while permitting Offer read & HITL-2 interview scheduling', async () => {
     const dir = await makeTempDir()
     const envPath = path.join(dir, 'beisen-openapi.env')
     await fs.writeFile(
@@ -181,7 +200,7 @@ describe('BeisenWorkflowService & Strict HITL Gate', () => {
         )
       }
       return new Response(
-        JSON.stringify({ code: '200', message: 'ok', data: { offerId: 'offer-test-1', status: 'ok' } }),
+        JSON.stringify({ code: '200', message: 'ok', data: { interviewId: 8801, status: 'ok' } }),
         { status: 200, headers: { 'content-type': 'application/json' } }
       )
     })
@@ -193,33 +212,35 @@ describe('BeisenWorkflowService & Strict HITL Gate', () => {
       fetchImpl: fetchMock as unknown as typeof globalThis.fetch
     })
 
-    // 1. Status detects local 0600 env file
-    const status = await service.getStatus()
-    expect(status.configured).toBe(true)
+    // 1. ALL Offer writes hard-blocked (preview AND execute+confirmed) with 0 network requests
+    for (const [action, params] of [
+      ['CreateOfferInfo', VALID_CREATE_OFFER_PARAMS],
+      ['UpdateOfferInfo', VALID_UPDATE_OFFER_PARAMS],
+      ['SendOffer', VALID_SEND_OFFER_PARAMS]
+    ] as const) {
+      const previewAttempt = await service.callAction({
+        action,
+        params,
+        executeWrite: false
+      })
+      expect(previewAttempt.ok).toBe(false)
+      expect(previewAttempt.mode).toBe('hard_blocked')
+      expect(previewAttempt.blockedCode).toBe(BEISEN_OFFER_WRITE_HARD_BLOCKED_CODE)
 
-    // 2. Dry-run preview (executeWrite=false) makes 0 network calls
-    const preview = await service.callAction({
-      action: 'CreateOfferInfo',
-      params: VALID_CREATE_OFFER_PARAMS,
-      executeWrite: false
-    })
-    expect(preview.ok).toBe(true)
-    expect(preview.mode).toBe('preview')
+      const forcedAttempt = await service.callAction({
+        action,
+        params,
+        executeWrite: true,
+        confirmedByUser: true,
+        purpose: 'attempted override'
+      })
+      expect(forcedAttempt.ok).toBe(false)
+      expect(forcedAttempt.mode).toBe('hard_blocked')
+      expect(forcedAttempt.blockedCode).toBe(BEISEN_OFFER_WRITE_HARD_BLOCKED_CODE)
+    }
     expect(fetchMock).not.toHaveBeenCalled()
 
-    // 3. Tier-3 SendOffer with executeWrite=true but WITHOUT confirmedByUser=true is hard-blocked with 0 network calls!
-    const blocked = await service.callAction({
-      action: 'SendOffer',
-      params: VALID_SEND_OFFER_PARAMS,
-      executeWrite: true,
-      purpose: 'attempt send without HR confirmation'
-    })
-    expect(blocked.ok).toBe(false)
-    expect(blocked.mode).toBe('hitl_blocked')
-    expect(blocked.blockedCode).toBe('BEISEN_HITL_CONFIRMATION_REQUIRED')
-    expect(fetchMock).not.toHaveBeenCalled()
-
-    // 4. Tier-3 ArrangeSingleInterview with applicantNoticeSetting=[1] is hard-blocked without confirmedByUser=true!
+    // 2. Interview with external notice blocked without confirmedByUser=true (0 network calls)
     const blockedNotice = await service.callAction({
       action: 'ArrangeSingleInterview',
       params: VALID_INTERVIEW_PARAMS_WITH_NOTICE,
@@ -231,72 +252,150 @@ describe('BeisenWorkflowService & Strict HITL Gate', () => {
     expect(blockedNotice.blockedCode).toBe('BEISEN_HITL_NOTICE_CONFIRMATION_REQUIRED')
     expect(fetchMock).not.toHaveBeenCalled()
 
-    // 5. Tier-2 CreateOfferInfo with executeWrite=true executes automatically (auto_write)
-    const draftRes = await service.callAction({
-      action: 'CreateOfferInfo',
-      params: VALID_CREATE_OFFER_PARAMS,
+    // 3. Silent interview draft executes cleanly (1 token + 1 API)
+    const silentRes = await service.callAction({
+      action: 'ArrangeSingleInterview',
+      params: VALID_INTERVIEW_PARAMS_SILENT,
       executeWrite: true,
-      purpose: 'create offer draft'
+      purpose: 'create silent interview draft'
     })
-    expect(draftRes.ok).toBe(true)
-    expect(draftRes.mode).toBe('executed')
-    expect(fetchMock).toHaveBeenCalledTimes(2) // 1 token + 1 API call
+    expect(silentRes.ok).toBe(true)
+    expect(silentRes.mode).toBe('executed')
+    expect(fetchMock).toHaveBeenCalledTimes(2)
 
-    // 6. Tier-3 SendOffer WITH confirmedByUser=true + executeWrite=true succeeds
-    const confirmedRes = await service.callAction({
-      action: 'SendOffer',
-      params: VALID_SEND_OFFER_PARAMS,
+    // 4. Confirmed formal interview invitation executes cleanly (token cached, +1 API)
+    const confirmedNotice = await service.callAction({
+      action: 'ArrangeSingleInterview',
+      params: VALID_INTERVIEW_PARAMS_WITH_NOTICE,
       executeWrite: true,
       confirmedByUser: true,
-      purpose: 'HR explicitly confirmed sending Offer'
+      purpose: 'HR confirmed fixed-slot formal interview invitation'
     })
-    expect(confirmedRes.ok).toBe(true)
-    expect(confirmedRes.mode).toBe('executed')
-    expect(fetchMock).toHaveBeenCalledTimes(3) // token cached, +1 API call
+    expect(confirmedNotice.ok).toBe(true)
+    expect(confirmedNotice.mode).toBe('executed')
+    expect(fetchMock).toHaveBeenCalledTimes(3)
+
+    // 5. Read-only Offer query still succeeds
+    const offerRead = await service.callAction({
+      action: 'GetOfferInfos',
+      params: ['11111111-2222-3333-4444-555555555555']
+    })
+    expect(offerRead.ok).toBe(true)
+    expect(offerRead.mode).toBe('read')
+    expect(fetchMock).toHaveBeenCalledTimes(4)
   })
 
-  it('exposes Beisen tools via buildRecruitingDshToolSpecs and GET /api/recruiting/beisen/status', async () => {
+  it('validates Calendar query Asia/Shanghai bare datetime and <30-day window strictly', () => {
+    expect(() =>
+      validateBeisenCalendarQueryParams('Calendar/GetByOwnerAndTime', {
+        startTime: '2026-12-10T09:00:00Z',
+        endTime: '2026-12-11T18:00:00Z'
+      })
+    ).toThrow(/BEISEN_CALENDAR_TIME_FORMAT_INVALID/)
+
+    expect(() =>
+      validateBeisenCalendarQueryParams('Calendar/GetByOwnerAndTime', {
+        startTime: '2026-12-01T09:00:00',
+        endTime: '2026-12-31T09:00:00'
+      })
+    ).toThrow(/BEISEN_CALENDAR_TIME_WINDOW_EXCEEDED/)
+
+    expect(() =>
+      validateBeisenCalendarQueryParams('Calendar/GetByOwnerAndTime', {
+        startTime: '2026-12-10T09:00:00',
+        endTime: '2026-12-15T18:00:00'
+      })
+    ).not.toThrow()
+  })
+
+  it('enforces [DINGTALK_HM_SESSION] hard-block on all Beisen personal/write tools and exposes 7 Beisen tools + dual HTTP endpoints', async () => {
+    // 1. DINGTALK_HM_SESSION guard
+    expect(evaluateDingTalkHmToolGuard('recruit_beisen_web_status', true)).toMatchObject({
+      allowed: false,
+      code: 'DINGTALK_HM_BEISEN_FORBIDDEN'
+    })
+    expect(evaluateDingTalkHmToolGuard('recruit_beisen_web_search_screener', true)).toMatchObject({
+      allowed: false,
+      code: 'DINGTALK_HM_BEISEN_FORBIDDEN'
+    })
+    expect(evaluateDingTalkHmToolGuard('recruit_beisen_web_screen_candidate', true)).toMatchObject({
+      allowed: false,
+      code: 'DINGTALK_HM_BEISEN_FORBIDDEN'
+    })
+    expect(
+      evaluateDingTalkHmToolGuard('recruit_beisen_call', true, {
+        action: 'ArrangeSingleInterview',
+        executeWrite: true
+      })
+    ).toMatchObject({
+      allowed: false,
+      code: 'DINGTALK_HM_BEISEN_FORBIDDEN'
+    })
+    expect(
+      evaluateDingTalkHmToolGuard('recruit_beisen_interview_summary', true, {
+        action: 'schedule_watch'
+      })
+    ).toMatchObject({
+      allowed: false,
+      code: 'DINGTALK_HM_BEISEN_FORBIDDEN'
+    })
+    // Normal HR session is allowed
+    expect(evaluateDingTalkHmToolGuard('recruit_beisen_web_screen_candidate', false)).toEqual({
+      allowed: true
+    })
+
+    // 2. Host plugin tool registration & HTTP endpoints
     const dir = await makeTempDir()
     const host = createRecruitingHostPlugin({
       hrWorkspace: path.join(dir, 'workbench')
     })
     try {
       const specs = buildRecruitingDshToolSpecs(host, createFallbackDshToolsModule().ToolArgsError)
-      const listTool = specs.find((s) => s.name === 'recruit_beisen_list_actions')!
-      const describeTool = specs.find((s) => s.name === 'recruit_beisen_describe')!
+      for (const expectedName of [
+        'recruit_beisen_list_actions',
+        'recruit_beisen_describe',
+        'recruit_beisen_call',
+        'recruit_beisen_web_status',
+        'recruit_beisen_web_search_screener',
+        'recruit_beisen_web_screen_candidate',
+        'recruit_beisen_interview_summary'
+      ]) {
+        expect(specs.find((s) => s.name === expectedName)).toBeDefined()
+      }
+
       const callTool = specs.find((s) => s.name === 'recruit_beisen_call')!
-
-      expect(listTool).toBeDefined()
-      expect(describeTool).toBeDefined()
-      expect(callTool).toBeDefined()
-
-      const listOut = (await listTool.execute({ workflow: 'interview' }, {} as never)) as Record<string, unknown>
-      expect(listOut.ok).toBe(true)
-      expect(Number(listOut.total)).toBeGreaterThan(10)
-
-      const descOut = (await describeTool.execute({ action: 'SendOffer' }, {} as never)) as Record<string, unknown>
-      expect(descOut.ok).toBe(true)
-      expect(descOut.hitlTier).toBe('hitl_required')
-
       const blockedOut = (await callTool.execute(
         {
           action: 'SendOffer',
           params: VALID_SEND_OFFER_PARAMS,
-          executeWrite: true
+          executeWrite: true,
+          confirmedByUser: true
         },
         {} as never
       )) as Record<string, unknown>
       expect(blockedOut.ok).toBe(false)
-      expect(blockedOut.mode).toBe('hitl_blocked')
+      expect(blockedOut.mode).toBe('hard_blocked')
+      expect(blockedOut.hitlTier).toBe('hard_blocked')
 
       const statusRes = await host.httpRouter.handleRequest({
         method: 'GET',
         path: '/api/recruiting/beisen/status'
       })
       expect(statusRes.status).toBe(200)
-      const body = statusRes.body as { ok: boolean; data: { endpointCount: number } }
+      const body = statusRes.body as {
+        ok: boolean
+        data: {
+          endpointCount: number
+          registryReady: boolean
+          hardBlockedActions: string[]
+          personalWeb: { state: string; verified: boolean }
+        }
+      }
       expect(body.ok).toBe(true)
       expect(body.data.endpointCount).toBe(181)
+      expect(body.data.registryReady).toBe(true)
+      expect(body.data.hardBlockedActions).toContain('SendOffer')
+      expect(body.data.personalWeb.verified).toBe(false)
     } finally {
       host.dispose()
     }

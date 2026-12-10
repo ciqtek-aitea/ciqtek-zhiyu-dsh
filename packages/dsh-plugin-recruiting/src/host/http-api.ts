@@ -4,6 +4,7 @@ import fs from 'node:fs/promises'
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import { z } from 'zod'
 import {
+  beisenWebSyncRequestSchema,
   browserSessionSnapshotSchema,
   calibrateJobPromptInputSchema,
   generateJobPromptInputSchema,
@@ -27,6 +28,7 @@ import type {
 import { executeWithPreExecuteGuard } from './guard-policy.js'
 import { CaptureBatchStore } from './services/capture-batch-store.js'
 import type { BeisenWorkflowService } from './services/beisen-service.js'
+import { BeisenWebProtocolError } from './services/beisen-web-quark.js'
 import type { DingTalkHmService } from './services/dingtalk-hm-service.js'
 import type { ChannelSessionCoordinator } from './services/channel-coordinator.js'
 import type { CliRuntimeManager } from './services/cli-runtime-manager.js'
@@ -1462,13 +1464,42 @@ export function createRecruitingHttpRouter(
           return jsonOk({ ...result, data: result })
         }
 
-        // 24. GET /api/recruiting/beisen/status
+        // 24. GET /api/recruiting/beisen/status (dual-engine OpenAPI + Personal Web)
         if (method === 'GET' && cleanPath === '/api/recruiting/beisen/status') {
           if (!deps.beisenService) {
             return jsonError(503, 'BEISEN_SERVICE_UNAVAILABLE', '当前环境未启用北森 OpenAPI 流程服务')
           }
-          const status = await deps.beisenService.getStatus()
+          const verifyWebLive = req.query?.verify === '1' || req.query?.verify === 'true'
+          const status = await deps.beisenService.getStatus({ verifyWebLive })
           return jsonOk({ ok: true, data: status, ...status })
+        }
+
+        // 24b. POST /api/recruiting/beisen/web/sync (one-way read-only browser snapshot -> 0600 local file)
+        if (method === 'POST' && cleanPath === '/api/recruiting/beisen/web/sync') {
+          if (!deps.beisenService) {
+            return jsonError(503, 'BEISEN_SERVICE_UNAVAILABLE', '当前环境未启用北森个人登录服务')
+          }
+          const parsed = beisenWebSyncRequestSchema.parse(req.body ?? {})
+          try {
+            const result = await deps.beisenService.webProtocol.syncFromBrowserSnapshot(parsed)
+            return jsonOk({ ...result, data: result })
+          } catch (err) {
+            if (err instanceof BeisenWebProtocolError) {
+              return jsonError(400, err.code, err.message, {
+                remediation: err.remediation ?? null
+              })
+            }
+            throw err
+          }
+        }
+
+        // 24c. POST /api/recruiting/beisen/web/verify (live /quark/s/k + /quark/s/tp probe)
+        if (method === 'POST' && cleanPath === '/api/recruiting/beisen/web/verify') {
+          if (!deps.beisenService) {
+            return jsonError(503, 'BEISEN_SERVICE_UNAVAILABLE', '当前环境未启用北森个人登录服务')
+          }
+          const result = await deps.beisenService.webProtocol.verifyLive()
+          return jsonOk({ ...result, data: result })
         }
 
         // 25. GET /api/recruiting/dingtalk/status

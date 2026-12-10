@@ -2,6 +2,20 @@ import fsSync from 'node:fs'
 import fs from 'node:fs/promises'
 import path from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
+import type {
+  BeisenDualStatusResponse,
+  BeisenPersonalWebStatus,
+  BeisenStatusSsePayload
+} from '../../shared/types.js'
+import { beisenAsiaShanghaiDateTimeSchema } from '../../shared/schemas.js'
+import {
+  BeisenInterviewReadbackService,
+  defaultBeisenInterviewWatchesPath
+} from './beisen-interview-readback.js'
+import {
+  BeisenWebProtocolService,
+  type BeisenWebProtocolServiceOptions
+} from './beisen-web-protocol-service.js'
 import type { ConfigStore } from './config-store.js'
 import { getPluginPackageRoot } from './cli-runtime-manager.js'
 import { redactSecrets } from './secret-store.js'
@@ -15,7 +29,9 @@ export type BeisenWorkflowGroup =
   | 'offer'
   | 'configuration'
 
-export type BeisenHitlTier = 'read_only' | 'auto_write' | 'hitl_required'
+export type BeisenHitlTier = 'read_only' | 'auto_write' | 'hitl_required' | 'hard_blocked'
+
+export const BEISEN_OFFER_WRITE_HARD_BLOCKED_CODE = 'BEISEN_OFFER_WRITE_HARD_BLOCKED' as const
 
 export interface BeisenRegistryEndpoint {
   action: string
@@ -47,6 +63,8 @@ export interface BeisenActionSummary {
   write: boolean
   hitlTier: BeisenHitlTier
   hitlReason: string | null
+  blocked: boolean
+  blockReason: string | null
   evidenceStatus: string
 }
 
@@ -69,7 +87,7 @@ export interface BeisenCallOptions {
 
 export interface BeisenCallResult {
   ok: boolean
-  mode: 'read' | 'preview' | 'executed' | 'hitl_blocked'
+  mode: 'read' | 'preview' | 'executed' | 'hitl_blocked' | 'hard_blocked'
   action: string
   name: string
   workflow: BeisenWorkflowGroup
@@ -89,20 +107,7 @@ export interface BeisenCallResult {
   checkedAt: string
 }
 
-export interface BeisenStatusSummary {
-  configured: boolean
-  envFilePath: string
-  baseUrl: string
-  endpointCount: number
-  workflows: Record<string, number>
-  hitlProtectedActions: string[]
-  tenantHints: {
-    timezone: string
-    dateTimeFormat: string
-    defaultApplicantInterviewTemplateCode: string
-    verifiedOfferTypeId: string
-  }
-}
+export type BeisenStatusSummary = BeisenDualStatusResponse
 
 export interface BeisenServiceOptions {
   configStore: ConfigStore
@@ -110,15 +115,43 @@ export interface BeisenServiceOptions {
   assetsDir?: string
   envOverride?: NodeJS.ProcessEnv
   fetchImpl?: typeof globalThis.fetch
+  webProtocolOptions?: BeisenWebProtocolServiceOptions
+  watchesFilePath?: string
+}
+
+/**
+ * Code-level HARD BAN (Tier X) for official OpenAPI Offer mutation actions.
+ * Real-world testing confirmed OpenAPI Offer writes lock `userId=100` (invisible in HR UI),
+ * trigger HTTP 417 on read/edit, and `SendOffer` bypasses company approval chains with no delete API.
+ * Offer writes are unconditionally blocked even if `executeWrite=true` and `confirmedByUser=true`.
+ */
+export const HARD_BLOCKED_BEISEN_ACTIONS = new Set<string>([
+  'CreateOfferInfo',
+  'UpdateOfferInfo',
+  'SendOffer',
+  'ApproveOffer',
+  'CancelOffer',
+  'RecallOffer'
+])
+
+export const BEISEN_OFFER_WRITE_HARD_BLOCKED_REASON =
+  'Phase 1 安全红线：已代码级硬封禁通过北森官方 OpenAPI 创建、修改或发送 Offer（避免 userId=100 锁死不可见、417 异常及绕过审批链风险）。Offer 仅允许只读状态追踪，正式发 Offer 请在北森网页端操作。'
+
+export function isHardBlockedBeisenAction(
+  endpoint: Pick<BeisenRegistryEndpoint, 'action' | 'write'> & {
+    workflow?: BeisenWorkflowGroup
+  }
+): boolean {
+  if (HARD_BLOCKED_BEISEN_ACTIONS.has(endpoint.action)) return true
+  return endpoint.workflow === 'offer' && endpoint.write === true
 }
 
 /**
  * Actions that ALWAYS require explicit HR confirmation (`confirmedByUser: true` + `executeWrite: true`)
- * because they send external candidate offers/notices, modify organization employee master data,
+ * because they send external candidate notices, modify organization employee master data,
  * publish external job ads, or alter real bonus/blacklist ledgers.
  */
 export const ALWAYS_HITL_BEISEN_ACTIONS = new Set<string>([
-  'SendOffer',
   'SendInfoCollection',
   'Entry',
   'CancelEntry',
@@ -235,9 +268,19 @@ export function doesBeisenPayloadTriggerExternalNotice(
  * - External interview invitations, `SendOffer`, `Entry`, blacklist, org master data: STRICT HITL (`confirmedByUser: true` required)
  */
 export function evaluateBeisenHitlGuard(
-  endpoint: Pick<BeisenRegistryEndpoint, 'action' | 'write'>,
+  endpoint: Pick<BeisenRegistryEndpoint, 'action' | 'write'> & {
+    workflow?: BeisenWorkflowGroup
+  },
   params?: Record<string, unknown> | unknown[]
 ): BeisenHitlAssessment {
+  if (isHardBlockedBeisenAction(endpoint)) {
+    return {
+      tier: 'hard_blocked',
+      requiresUserConfirmation: false,
+      code: BEISEN_OFFER_WRITE_HARD_BLOCKED_CODE,
+      reason: BEISEN_OFFER_WRITE_HARD_BLOCKED_REASON
+    }
+  }
   if (!endpoint.write) {
     return { tier: 'read_only', requiresUserConfirmation: false, code: null, reason: null }
   }
@@ -246,7 +289,7 @@ export function evaluateBeisenHitlGuard(
       tier: 'hitl_required',
       requiresUserConfirmation: true,
       code: 'BEISEN_HITL_CONFIRMATION_REQUIRED',
-      reason: `北森高影响动作「${endpoint.action}」（发 Offer / 正式入职 / 黑名单 / 主数据变更）必须由 HR 显式确认后才能执行（需传 confirmedByUser: true）。`
+      reason: `北森高影响动作「${endpoint.action}」（正式入职 / 信息采集 / 黑名单 / 主数据变更）必须由 HR 显式确认后才能执行（需传 confirmedByUser: true）。`
     }
   }
   if (doesBeisenPayloadTriggerExternalNotice(endpoint.action, params)) {
@@ -258,6 +301,46 @@ export function evaluateBeisenHitlGuard(
     }
   }
   return { tier: 'auto_write', requiresUserConfirmation: false, code: null, reason: null }
+}
+
+const CALENDAR_TIME_WINDOW_MAX_MS = 30 * 24 * 60 * 60 * 1_000
+
+export function validateBeisenCalendarQueryParams(
+  action: string,
+  params: Record<string, unknown> | unknown[] | undefined
+): void {
+  if (!/GetByOwnerAndTime|Calendar/i.test(action)) return
+  if (!params || typeof params !== 'object' || Array.isArray(params)) return
+  const obj = params as Record<string, unknown>
+  const pairs: ReadonlyArray<[string, string]> = [
+    ['startTime', 'endTime'],
+    ['start', 'end'],
+    ['startDate', 'endDate']
+  ]
+  for (const [startKey, endKey] of pairs) {
+    const rawStart = obj[startKey]
+    const rawEnd = obj[endKey]
+    if (rawStart === undefined && rawEnd === undefined) continue
+    const startRes = beisenAsiaShanghaiDateTimeSchema.safeParse(rawStart)
+    const endRes = beisenAsiaShanghaiDateTimeSchema.safeParse(rawEnd)
+    if (!startRes.success || !endRes.success) {
+      throw new Error(
+        `BEISEN_CALENDAR_TIME_FORMAT_INVALID: 日历查询「${action}」的 ${startKey}/${endKey} 必须使用 Asia/Shanghai 裸格式 YYYY-MM-DDTHH:mm:ss（严禁带 UTC Z 或时区偏移）。`
+      )
+    }
+    const startMs = Date.parse(`${startRes.data}+08:00`)
+    const endMs = Date.parse(`${endRes.data}+08:00`)
+    if (!Number.isFinite(startMs) || !Number.isFinite(endMs) || endMs < startMs) {
+      throw new Error(
+        `BEISEN_CALENDAR_TIME_RANGE_INVALID: 日历查询「${action}」结束时间不能早于开始时间。`
+      )
+    }
+    if (endMs - startMs >= CALENDAR_TIME_WINDOW_MAX_MS) {
+      throw new Error(
+        `BEISEN_CALENDAR_TIME_WINDOW_EXCEEDED: 日历查询「${action}」时间跨度必须严格小于 30 天。`
+      )
+    }
+  }
 }
 
 function parseDotEnvFile(raw: string): Record<string, string> {
@@ -331,6 +414,8 @@ export class BeisenWorkflowService {
   private registryCache: BeisenRegistryEndpoint[] | null = null
   private workflowModPromise: Promise<WorkflowApiModule> | null = null
   private recruitmentModPromise: Promise<RecruitmentApiModule> | null = null
+  readonly webProtocol: BeisenWebProtocolService
+  readonly interviewReadback: BeisenInterviewReadbackService
 
   constructor(options: BeisenServiceOptions) {
     this.configStore = options.configStore
@@ -339,6 +424,40 @@ export class BeisenWorkflowService {
     this.assetsDir = resolveBeisenAssetsDir(options.assetsDir)
     this.envOverride = options.envOverride
     this.fetchImpl = options.fetchImpl
+    this.webProtocol = new BeisenWebProtocolService({
+      fetchImpl: options.fetchImpl,
+      ...(options.webProtocolOptions ?? {})
+    })
+    this.interviewReadback = new BeisenInterviewReadbackService({
+      caller: this,
+      watchesFilePath:
+        options.watchesFilePath ??
+        defaultBeisenInterviewWatchesPath(this.configStore.getWorkbenchDir())
+    })
+  }
+
+  subscribeWebStatus(listener: (payload: BeisenStatusSsePayload) => void): () => void {
+    return this.webProtocol.subscribe((personalWeb: BeisenPersonalWebStatus) => {
+      void this.resolveCredentialsEnv()
+        .then((env) => {
+          listener({
+            personalWeb,
+            openApiConfigured: Boolean(env.BEISEN_APP_KEY?.trim() && env.BEISEN_APP_SECRET?.trim()),
+            updatedAt: new Date().toISOString()
+          })
+        })
+        .catch(() => {
+          listener({
+            personalWeb,
+            openApiConfigured: false,
+            updatedAt: new Date().toISOString()
+          })
+        })
+    })
+  }
+
+  dispose(): void {
+    this.interviewReadback.stopScheduler()
   }
 
   getEnvFilePath(): string {
@@ -372,6 +491,23 @@ export class BeisenWorkflowService {
     return this.registryCache
   }
 
+  private tryLoadEndpointsSync(): { ready: boolean; endpoints: BeisenRegistryEndpoint[] } {
+    try {
+      return { ready: true, endpoints: this.loadEndpointsSync() }
+    } catch {
+      return { ready: false, endpoints: [] }
+    }
+  }
+
+  isWriteAction(actionName: string): boolean {
+    const clean = actionName.trim()
+    if (!clean) return false
+    const { endpoints } = this.tryLoadEndpointsSync()
+    const entry = endpoints.find((ep) => ep.action === clean)
+    if (entry) return entry.write === true
+    return HARD_BLOCKED_BEISEN_ACTIONS.has(clean) || ALWAYS_HITL_BEISEN_ACTIONS.has(clean)
+  }
+
   private async resolveCredentialsEnv(): Promise<NodeJS.ProcessEnv> {
     const baseEnv = this.envOverride ?? process.env
     let fileEnv: Record<string, string> = {}
@@ -395,26 +531,35 @@ export class BeisenWorkflowService {
     }
   }
 
-  async getStatus(): Promise<BeisenStatusSummary> {
-    const endpoints = this.loadEndpointsSync()
+  async getStatus(options?: { verifyWebLive?: boolean }): Promise<BeisenStatusSummary> {
+    const { ready: registryReady, endpoints } = this.tryLoadEndpointsSync()
     const env = await this.resolveCredentialsEnv()
     const workflows: Record<string, number> = {}
+    const hardBlockedSet = new Set<string>(HARD_BLOCKED_BEISEN_ACTIONS)
     for (const ep of endpoints) {
       workflows[ep.workflow] = (workflows[ep.workflow] ?? 0) + 1
+      if (isHardBlockedBeisenAction(ep)) {
+        hardBlockedSet.add(ep.action)
+      }
     }
+    const personalWeb = options?.verifyWebLive
+      ? (await this.webProtocol.verifyLive()).personalWeb
+      : this.webProtocol.getStatus()
     return {
       configured: Boolean(env.BEISEN_APP_KEY?.trim() && env.BEISEN_APP_SECRET?.trim()),
+      registryReady,
       envFilePath: this.envFilePath,
       baseUrl: (env.BEISEN_BASE_URL || 'https://openapi.italent.cn').trim(),
       endpointCount: endpoints.length,
       workflows,
       hitlProtectedActions: [...ALWAYS_HITL_BEISEN_ACTIONS].sort(),
+      hardBlockedActions: [...hardBlockedSet].sort(),
       tenantHints: {
         timezone: 'Asia/Shanghai',
         dateTimeFormat: 'YYYY-MM-DDTHH:mm:ss',
-        defaultApplicantInterviewTemplateCode: 'ApplicantInterviewInvitation',
-        verifiedOfferTypeId: 'e98218d1-5aff-4c74-8c0a-4749d9925d5d'
-      }
+        defaultApplicantInterviewTemplateCode: 'ApplicantInterviewInvitation'
+      },
+      personalWeb
     }
   }
 
@@ -437,6 +582,7 @@ export class BeisenWorkflowService {
       })
       .map((ep) => {
         const hitl = evaluateBeisenHitlGuard(ep)
+        const blocked = hitl.tier === 'hard_blocked'
         return {
           action: ep.action,
           name: ep.name,
@@ -445,25 +591,32 @@ export class BeisenWorkflowService {
           write: ep.write,
           hitlTier: hitl.tier,
           hitlReason: hitl.reason,
+          blocked,
+          blockReason: blocked ? (hitl.code ?? BEISEN_OFFER_WRITE_HARD_BLOCKED_CODE) : null,
           evidenceStatus: ep.evidenceStatus || 'NOT_TESTED'
         }
       })
   }
 
-  describeAction(actionName: string): (BeisenRegistryEndpoint & {
+  describeAction(actionName: string): BeisenRegistryEndpoint & {
     hitlTier: BeisenHitlTier
     hitlReason: string | null
-  }) {
+    blocked: boolean
+    blockReason: string | null
+  } {
     const endpoints = this.loadEndpointsSync()
     const entry = endpoints.find((ep) => ep.action === actionName)
     if (!entry) {
       throw new Error(`UNKNOWN_BEISEN_ACTION: 未找到北森招聘动作「${actionName}」，请先调用 recruit_beisen_list_actions 查询准确名称。`)
     }
     const hitl = evaluateBeisenHitlGuard(entry)
+    const blocked = hitl.tier === 'hard_blocked'
     return {
       ...entry,
       hitlTier: hitl.tier,
-      hitlReason: hitl.reason
+      hitlReason: hitl.reason,
+      blocked,
+      blockReason: blocked ? (hitl.code ?? BEISEN_OFFER_WRITE_HARD_BLOCKED_CODE) : null
     }
   }
 
@@ -473,6 +626,28 @@ export class BeisenWorkflowService {
     const params = options.params ?? {}
     const query = options.query ?? {}
     const hitl = evaluateBeisenHitlGuard(entry, params)
+
+    // 0. Code-level Tier X HARD BAN: Official OpenAPI Offer writes are unconditionally blocked
+    //    (0 network requests, even if executeWrite=true AND confirmedByUser=true!)
+    if (hitl.tier === 'hard_blocked') {
+      return {
+        ok: false,
+        mode: 'hard_blocked',
+        action: entry.action,
+        name: entry.name,
+        workflow: entry.workflow,
+        write: true,
+        hitlTier: 'hard_blocked',
+        requiresUserConfirmation: false,
+        blockedCode: hitl.code ?? BEISEN_OFFER_WRITE_HARD_BLOCKED_CODE,
+        blockedReason: hitl.reason ?? BEISEN_OFFER_WRITE_HARD_BLOCKED_REASON,
+        checkedAt
+      }
+    }
+
+    // Strict Asia/Shanghai bare datetime & <30-day window guard for Calendar queries
+    validateBeisenCalendarQueryParams(entry.action, params)
+
     const workflowMod = await this.loadWorkflowModule()
 
     // 1. Write preview mode (default when executeWrite !== true): validate schema & return preview with 0 network calls

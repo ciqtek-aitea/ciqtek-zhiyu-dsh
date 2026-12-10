@@ -24,6 +24,8 @@ import type {
 } from './services/job-prompt-generator.js'
 import type { SourcingActivityHandle } from './services/capture-batch-store.js'
 import type { BeisenWorkflowGroup } from './services/beisen-service.js'
+import { BeisenWebProtocolError } from './services/beisen-web-quark.js'
+import { redactBeisenWebText } from './services/beisen-web-protocol-service.js'
 import {
   hasValidRecruitingCliDirSync,
   resolveActiveRecruitingSkillsPathSync
@@ -259,7 +261,7 @@ export interface DshToolsModuleLike {
  */
 const RECRUITING_SYSTEM_PROMPT_BASE = [
   '## 知遇 · AI 招聘工作台操作规范（四平台统一完整读写 + 附件原件自动入库 + 岗位提示词优先 + 先读全文再打招呼 + 分批增量落盘 + 审阅台强制关联 + 抗上下文膨胀 + 模式 B 受控直推知遇）',
-  '1. 四平台（猎聘 `liepin` / BOSS直聘 `boss` / 智联招聘 `zhilian` / 前程无忧 `51job`）与知遇/北森/钉钉已启用持久化内置浏览器与完整原生工具集（共 35 个工具，跨平台统一传 `platform: "liepin" | "boss" | "zhilian" | "51job"`）：只读与下载工具包括 `recruit_channel_whoami`、`recruit_channel_jobs`、`recruit_channel_quota`、`recruit_channel_recommend`、`recruit_channel_search`、`recruit_channel_inbox`、`recruit_channel_conversations`、`recruit_channel_history`、`recruit_channel_resume`、`recruit_channel_attachments`、`recruit_channel_download`、`recruit_channel_cursors`；受控沟通写工具包括 `recruit_channel_request_attachment`、`recruit_channel_send`、`recruit_channel_greet`、`recruit_channel_mark_read`（均默认 `execute: false` 预览，仅按用户明确指令传 `execute: true`）；审阅台与知遇工具包括 `recruit_round_save_review`、`recruit_job_prompt_get`、`recruit_job_prompt_save`、`recruit_workbench_import_resumes`、`recruit_zhiyu_reviewers`、`recruit_zhiyu_push`（以及北森/钉钉/CLI 工具与原 8 个 `recruit_liepin_*` 兼容工具）。',
+  '1. 四平台（猎聘 `liepin` / BOSS直聘 `boss` / 智联招聘 `zhilian` / 前程无忧 `51job`）与知遇/北森/钉钉已启用持久化内置浏览器与完整原生工具集（共 39 个工具，跨平台统一传 `platform: "liepin" | "boss" | "zhilian" | "51job"`）：只读与下载工具包括 `recruit_channel_whoami`、`recruit_channel_jobs`、`recruit_channel_quota`、`recruit_channel_recommend`、`recruit_channel_search`、`recruit_channel_inbox`、`recruit_channel_conversations`、`recruit_channel_history`、`recruit_channel_resume`、`recruit_channel_attachments`、`recruit_channel_download`、`recruit_channel_cursors`；受控沟通写工具包括 `recruit_channel_request_attachment`、`recruit_channel_send`、`recruit_channel_greet`、`recruit_channel_mark_read`（均默认 `execute: false` 预览，仅按用户明确指令传 `execute: true`）；审阅台与知遇工具包括 `recruit_round_save_review`、`recruit_job_prompt_get`、`recruit_job_prompt_save`、`recruit_workbench_import_resumes`、`recruit_zhiyu_reviewers`、`recruit_zhiyu_push`；北森双引擎工具包括官方 OpenAPI（`recruit_beisen_list_actions`、`recruit_beisen_describe`、`recruit_beisen_call`，已代码级硬封禁全部 Offer 写/发动作）+ 个人北森私有通道（`recruit_beisen_web_status`、`recruit_beisen_web_search_screener`、`recruit_beisen_web_screen_candidate`）+ 面试结果评价回读与巡检（`recruit_beisen_interview_summary`），以及钉钉/CLI 与原 8 个 `recruit_liepin_*` 兼容工具。',
   '2. 遵循用户明确指令（附件简历 vs 在线简历）与会话默认自动标已读：严格按用户任务目标执行——若用户明确要求收集/导入「附件简历原件」（PDF/Word），先调用 `recruit_channel_attachments` 核查已收附件，再调用 `recruit_channel_download` 下载原件（自动校验 SHA-256 并无损入库到「招聘审阅台」解锁 PDF 原件视图与知遇推送），若用户要求向候选人索要附件则调用 `recruit_channel_request_attachment`；若用户要求抓取/审阅「在线简历」，则调用 `recruit_channel_resume`；绝不擅自拦截或替代用户指定的抓取类型。另：CLI 封装层已默认开启「处理聊天即自动标已读」——只要成功调用单会话聊天工具（`recruit_channel_history` / `recruit_channel_attachments` / `recruit_channel_download` / `recruit_channel_request_attachment` / `recruit_channel_send`），宿主机即像真人点进聊天窗口一样默认自动把该会话未读消息置为已读（猎聘/BOSS/智联自动生效并回传 `autoMarkRead`；前程无忧因上游 CLI 暂未暴露 `mark-read` 自动跳过不报错），无需用户提示也无需重复手动调用 `recruit_channel_mark_read`。',
   '3. 审阅台强制关联红线（严禁绕开原生工具）：无论从推荐、搜索还是未读沟通/会话列表（`recruit_channel_inbox` / `recruit_channel_conversations` / `recruit_channel_history`）抓简历或下载附件，1~20 人小批量严禁手写 bash/node 脚本绕开原生工具，必须直接调用 `recruit_channel_resume` / `recruit_channel_download`（可配 `recruit_round_save_review`），让右侧「招聘审阅台」实时展示转动圆圈「正在抓取简历 / 正在下载附件简历原件」并逐人入库；若超大批量确实通过脚本调用 `recruit-<platform>.mjs resume/download --out <dir>`，完成后必须调用 `recruit_workbench_import_resumes` 导入审阅台，绝不可仅输出 `.md`/`.csv` 文件。',
   '4. 抗上下文膨胀硬规范（严禁源码翻找）：所有推荐/搜索/未读沟通/会话/聊天记录/简历/附件工具返回均已显式标准化并精简上下文；查询搜索筛选项请直接调用 `recruit_channel_search({ platform, schemaOnly: true })`；`recruit_channel_conversations` 支持 `action: "schema" | "filters" | "count" | "search" | "quick-greetings"` 及智联聊天筛选参数（`tab`、`tag`、`unread`、`jobId`、`keyword`、`messageType`、`contact`、`messageTime`、`chatStatus`），查聊天筛选项直接调 `action: "schema"`（离线零网络）。严禁调用 Shell/bash/grep/cat/read 去翻阅或检索 `recruiting-skills` 仓库源码（如 `store.mjs`、`cli/*.mjs`、`operations.mjs`）来猜测 `candidateRef` 或内部字段！',
@@ -329,6 +331,12 @@ export const DINGTALK_HM_FORBIDDEN_ZHIYU_TOOLS = new Set([
   'recruit_zhiyu_push'
 ])
 
+export const DINGTALK_HM_FORBIDDEN_BEISEN_WEB_TOOLS = new Set([
+  'recruit_beisen_web_status',
+  'recruit_beisen_web_search_screener',
+  'recruit_beisen_web_screen_candidate'
+])
+
 /**
  * Safe bounded-depth detector for the `[DINGTALK_HM_SESSION]` external Hiring Manager envelope
  * inside DSH `session/event` payloads or tool execution context objects.
@@ -360,22 +368,57 @@ export function hasDingTalkHmSessionMarker(
 }
 
 /**
- * Code-level hard guard forbidding Zhiyu reviewer search & push tools inside external
- * DingTalk Hiring Manager sessions (`[DINGTALK_HM_SESSION]`).
+ * Code-level hard guard forbidding Zhiyu push/reviewer tools and Beisen personal/write tools
+ * inside external DingTalk Hiring Manager sessions (`[DINGTALK_HM_SESSION]`).
  */
 export function evaluateDingTalkHmToolGuard(
   toolName: string,
-  isDingTalkHmSession: boolean
+  isDingTalkHmSession: boolean,
+  args?: Record<string, unknown>,
+  isBeisenWriteAction?: (actionName: string) => boolean
 ): { allowed: true } | { allowed: false; code: string; reason: string } {
   if (!isDingTalkHmSession) {
     return { allowed: true }
   }
-  if (DINGTALK_HM_FORBIDDEN_ZHIYU_TOOLS.has(toolName.trim())) {
+  const cleanName = toolName.trim()
+  if (DINGTALK_HM_FORBIDDEN_ZHIYU_TOOLS.has(cleanName)) {
     return {
       allowed: false,
       code: 'DINGTALK_HM_ZHIYU_FORBIDDEN',
       reason:
         '安全隔离红线：外部钉钉用人部门会话（[DINGTALK_HM_SESSION]）禁止调用知遇面试官检索与知遇推送工具；请由 HR 在知遇桌面/手机工作台内部对话中触发。'
+    }
+  }
+  if (DINGTALK_HM_FORBIDDEN_BEISEN_WEB_TOOLS.has(cleanName)) {
+    return {
+      allowed: false,
+      code: 'DINGTALK_HM_BEISEN_FORBIDDEN',
+      reason:
+        '安全隔离红线：外部钉钉用人部门会话（[DINGTALK_HM_SESSION]）禁止调用北森个人登录态私有工具；请由 HR 在知遇桌面端内部对话中触发。'
+    }
+  }
+  if (cleanName === 'recruit_beisen_call') {
+    const actionName = typeof args?.action === 'string' ? args.action.trim() : ''
+    const isWrite =
+      args?.executeWrite === true || (actionName ? isBeisenWriteAction?.(actionName) === true : false)
+    if (isWrite) {
+      return {
+        allowed: false,
+        code: 'DINGTALK_HM_BEISEN_FORBIDDEN',
+        reason:
+          '安全隔离红线：外部钉钉用人部门会话（[DINGTALK_HM_SESSION]）禁止执行北森写操作；请由 HR 在知遇桌面端内部对话中触发。'
+      }
+    }
+  }
+  if (cleanName === 'recruit_beisen_interview_summary') {
+    const subAction = typeof args?.action === 'string' ? args.action.trim() : ''
+    if (subAction === 'schedule_watch' || subAction === 'cancel_watch') {
+      return {
+        allowed: false,
+        code: 'DINGTALK_HM_BEISEN_FORBIDDEN',
+        reason:
+          '安全隔离红线：外部钉钉用人部门会话（[DINGTALK_HM_SESSION]）禁止变更北森面试巡检任务；请由 HR 在知遇桌面端内部对话中触发。'
+      }
     }
   }
   return { allowed: true }
@@ -5252,7 +5295,7 @@ export function buildRecruitingDshToolSpecs(
     {
       name: 'recruit_beisen_call',
       description:
-        '调用北森 OpenAPI 招聘流程接口（仅允许官方 https://openapi.italent.cn）。只读动作直接返回数据；写操作默认 executeWrite=false 仅做参数校验与预览；查重/入库/转阶段/无对外通知的面试与 Offer 草稿传 executeWrite=true + purpose 可自动执行；真发面试邀约通知、SendOffer、SendInfoCollection、正式 Entry、黑名单与主数据变更受代码级 HITL 硬门禁保护，必须经 HR 明确确认后传 confirmedByUser=true 才可执行。',
+        '调用北森官方 OpenAPI 招聘流程接口（仅允许 https://openapi.italent.cn）。只读动作直接返回数据（含 Offer/待入职只读查询与日历查询 <30 天 Asia/Shanghai 裸格式校验）；写操作默认 executeWrite=false 仅做预览；真发固定时段面试邀约通知、SendInfoCollection、正式 Entry、黑名单与主数据变更受代码级 HITL-2 硬门禁保护（需传 confirmedByUser=true）；所有官方 OpenAPI 建/改/发 Offer 写动作（CreateOfferInfo/UpdateOfferInfo/SendOffer 等）已代码级硬封禁（BEISEN_OFFER_WRITE_HARD_BLOCKED）。',
       environment: 'independent',
       timeoutMs: 60_000,
       isConcurrencySafe: () => false,
@@ -5276,7 +5319,7 @@ export function buildRecruitingDshToolSpecs(
         },
         confirmedByUser: {
           type: 'boolean',
-          description: 'HR 显式人工确认开关（真发面试邀约通知、SendOffer、正式 Entry 等高影响动作必须经 HR 确认后传 true）。'
+          description: 'HR 显式人工确认开关（真发固定时段面试邀约通知、正式 Entry 等高影响动作必须经 HR 确认后传 true；Offer 写入已硬封禁无法绕过）。'
         },
         purpose: {
           type: 'string',
@@ -5329,6 +5372,442 @@ export function buildRecruitingDshToolSpecs(
       presentCall: (args) => ({
         card: 'generic',
         title: `北森流程：${String(args.action ?? '')}${args.executeWrite === true ? '（执行）' : ''}`,
+        kind: 'other',
+        rawInput: args
+      })
+    },
+    {
+      name: 'recruit_beisen_web_status',
+      description:
+        '检查并验明北森个人登录态私有通道（persist:dsh-recruit-beisen 单向只读快照 + 实时 /quark/s/k 探活）与官方 OpenAPI 配置状态，绝不回显 Cookie 或签名。',
+      environment: 'independent',
+      timeoutMs: 30_000,
+      isConcurrencySafe: () => true,
+      parameters: {
+        verifyLive: {
+          type: 'boolean',
+          description: '是否实时探测 /quark/s/k + /quark/s/tp 验明在线状态（默认 true）。'
+        }
+      },
+      output: {
+        schema: {
+          type: 'object',
+          additionalProperties: false,
+          properties: {
+            ok: { type: 'boolean', required: true },
+            loggedIn: { type: 'boolean', required: true },
+            verified: { type: 'boolean', required: true },
+            state: { type: 'string', required: true },
+            tenantId: { oneOf: [{ type: 'integer' }, { type: 'null' }], required: true },
+            operatorUserId: { oneOf: [{ type: 'integer' }, { type: 'null' }], required: true },
+            operatorName: { oneOf: [{ type: 'string' }, { type: 'null' }], required: true },
+            openApiConfigured: { type: 'boolean', required: true },
+            lastSyncedAt: { oneOf: [{ type: 'string' }, { type: 'null' }], required: true },
+            lastVerifiedAt: { oneOf: [{ type: 'string' }, { type: 'null' }], required: true },
+            errorCode: { oneOf: [{ type: 'string' }, { type: 'null' }], required: true },
+            remediation: { oneOf: [{ type: 'string' }, { type: 'null' }], required: true }
+          }
+        },
+        render: renderJsonText
+      },
+      execute: async (args) => {
+        const verifyLive = args.verifyLive !== false
+        const dual = await host.beisenService.getStatus({ verifyWebLive: verifyLive })
+        const pw = dual.personalWeb
+        return {
+          ok: pw.state === 'online' && pw.verified,
+          loggedIn: pw.state === 'online' && pw.verified,
+          verified: pw.verified,
+          state: pw.state,
+          tenantId: pw.tenantId,
+          operatorUserId: pw.operatorUserId,
+          operatorName: pw.operatorName,
+          openApiConfigured: dual.configured,
+          lastSyncedAt: pw.lastSyncedAt,
+          lastVerifiedAt: pw.lastVerifiedAt,
+          errorCode: pw.errorCode,
+          remediation: pw.remediation
+        }
+      },
+      presentCall: () => ({
+        card: 'generic',
+        title: '检查北森个人登录态与双引擎状态',
+        kind: 'other',
+        rawInput: {}
+      })
+    },
+    {
+      name: 'recruit_beisen_web_search_screener',
+      description:
+        '通过北森个人登录态实时检索在职筛选官姓名（GetUsersByKeywordWithoutAuth）以解析唯一 screenerUserId。命中多位同名筛选官时返回 ambiguous=true 候选列表交由 HR 消歧，严禁猜测或以操作人顶替。',
+      environment: 'independent',
+      timeoutMs: 30_000,
+      isConcurrencySafe: () => true,
+      parameters: {
+        keyword: {
+          type: 'string',
+          required: true,
+          description: '筛选官姓名关键词（1~50 字）。'
+        }
+      },
+      output: {
+        schema: {
+          type: 'object',
+          additionalProperties: false,
+          properties: {
+            ok: { type: 'boolean', required: true },
+            exactMatches: { type: 'json', required: true },
+            candidates: { type: 'json', required: true },
+            uniqueScreener: { type: 'json', required: true },
+            ambiguous: { type: 'boolean', required: true },
+            errorCode: { oneOf: [{ type: 'string' }, { type: 'null' }], required: true },
+            remediation: { oneOf: [{ type: 'string' }, { type: 'null' }], required: true }
+          }
+        },
+        render: renderJsonText
+      },
+      execute: async (args) => {
+        const keyword = String(args.keyword ?? '').trim()
+        if (!keyword || keyword.length > 50) {
+          throw new ToolArgsErrorCtor(['keyword: 筛选官姓名关键词必须为 1~50 字符'])
+        }
+        const res = await host.beisenService.webProtocol.searchScreener(keyword)
+        return {
+          ok: res.ok,
+          exactMatches: JSON.parse(JSON.stringify(res.exactMatches)) as DshJsonValue,
+          candidates: JSON.parse(JSON.stringify(res.candidates)) as DshJsonValue,
+          uniqueScreener: JSON.parse(JSON.stringify(res.uniqueScreener)) as DshJsonValue,
+          ambiguous: res.ambiguous,
+          errorCode: res.errorCode,
+          remediation: res.remediation
+        }
+      },
+      presentCall: (args) => ({
+        card: 'generic',
+        title: `检索北森筛选官：${String(args.keyword ?? '')}`,
+        kind: 'other',
+        rawInput: args
+      })
+    },
+    {
+      name: 'recruit_beisen_web_screen_candidate',
+      description:
+        '通过北森个人登录态私有引擎编排业务筛选（mode=preflight 执行 4 项只读预检预览；mode=submit 执行固定安全载荷单次提交 + 本地 O_EXCL 防重账本 + 双通道回读；mode=history 回读 GetFiltersByApplyId）。严格单人单筛选官、标准简历、7天、不外发邮件短信、不推进阶段，默认带透明「HRBP智能体代办」附言。',
+      environment: 'independent',
+      timeoutMs: 60_000,
+      isConcurrencySafe: () => false,
+      parameters: {
+        mode: {
+          type: 'string',
+          enum: ['preflight', 'submit', 'history'],
+          required: true,
+          description: '执行模式：preflight（只读预检）、submit（受控单次提交）、history（回读筛选历史）。'
+        },
+        applyId: {
+          type: 'string',
+          required: true,
+          description: '北森申请单 GUID。'
+        },
+        applicantId: {
+          type: 'string',
+          description: 'preflight/submit 必填：候选人 GUID。'
+        },
+        processId: {
+          type: 'string',
+          description: 'preflight/submit 必填：招聘流程 GUID。'
+        },
+        phaseId: {
+          type: 'string',
+          description: 'preflight/submit 必填：当前流程阶段 GUID。'
+        },
+        jobCode: {
+          type: 'string',
+          description: 'preflight/submit 必填：职位编号（用于核对）。'
+        },
+        screenerUserId: {
+          type: 'integer',
+          description: 'preflight/submit 必填：经 recruit_beisen_web_search_screener 唯一解析的数字筛选官 ID。'
+        },
+        screenerName: {
+          type: 'string',
+          description: 'preflight/submit 必填：筛选官精确姓名。'
+        },
+        filterPostscript: {
+          type: 'string',
+          description: '可选：自定义筛选附言（<=1000 字；省略时默认自动填入透明 HRBP 智能体代办说明；传空串显式不填）。'
+        },
+        useDefaultAgentPostscript: {
+          type: 'boolean',
+          description: '默认 true；当未提供 filterPostscript 时是否自动写入透明代办附言。'
+        },
+        authorizationRef: {
+          type: 'string',
+          description: 'submit 必填：记录本轮 HR 明确指令的简短业务引用。'
+        },
+        purpose: {
+          type: 'string',
+          description: 'submit 必填：本次发起业务筛选的业务目的说明。'
+        }
+      },
+      output: {
+        schema: {
+          type: 'object',
+          additionalProperties: false,
+          properties: {
+            ok: { type: 'boolean', required: true },
+            mode: { type: 'string', required: true },
+            status: { type: 'string', required: true },
+            blockedCode: { oneOf: [{ type: 'string' }, { type: 'null' }], required: true },
+            blockedReason: { oneOf: [{ type: 'string' }, { type: 'null' }], required: true },
+            preflightSummary: { type: 'json', required: true },
+            submissionReceipt: { type: 'json', required: true },
+            readbackVerification: { type: 'json', required: true },
+            history: { type: 'json', required: true }
+          }
+        },
+        render: renderJsonText
+      },
+      execute: async (args) => {
+        const mode = String(args.mode ?? '').trim() as 'preflight' | 'submit' | 'history'
+        const applyId = String(args.applyId ?? '').trim()
+        if (!applyId) {
+          throw new ToolArgsErrorCtor(['applyId: 申请单 GUID 不能为空'])
+        }
+
+        if (mode === 'history') {
+          const hist = await host.beisenService.webProtocol.getScreeningHistory(applyId)
+          return {
+            ok: hist.ok,
+            mode: 'history',
+            status: hist.ok ? 'history_returned' : 'failed',
+            blockedCode: hist.errorCode,
+            blockedReason: hist.remediation,
+            preflightSummary: null,
+            submissionReceipt: null,
+            readbackVerification: null,
+            history: JSON.parse(JSON.stringify({ count: hist.count, items: hist.items })) as DshJsonValue
+          }
+        }
+
+        const input = {
+          applyId,
+          applicantId: String(args.applicantId ?? '').trim(),
+          processId: String(args.processId ?? '').trim(),
+          phaseId: String(args.phaseId ?? '').trim(),
+          jobCode: String(args.jobCode ?? '').trim(),
+          screenerUserId: Number(args.screenerUserId ?? 0),
+          screenerName: String(args.screenerName ?? '').trim(),
+          ...(typeof args.filterPostscript === 'string'
+            ? { filterPostscript: args.filterPostscript }
+            : {}),
+          ...(typeof args.useDefaultAgentPostscript === 'boolean'
+            ? { useDefaultAgentPostscript: args.useDefaultAgentPostscript }
+            : {}),
+          ...(typeof args.authorizationRef === 'string'
+            ? { authorizationRef: args.authorizationRef }
+            : {}),
+          ...(typeof args.purpose === 'string' ? { purpose: args.purpose } : {})
+        }
+
+        try {
+          if (mode === 'preflight') {
+            const pre = await host.beisenService.webProtocol.preflightScreening(input)
+            return {
+              ok: pre.ready,
+              mode: 'preflight',
+              status: pre.ready ? 'ready' : 'duplicate_in_ledger',
+              blockedCode: pre.ready ? null : 'BEISEN_WEB_DUPLICATE_BLOCKED',
+              blockedReason: pre.ready
+                ? null
+                : '本地或历史防重账本已存在该申请与筛选官的发起记录。',
+              preflightSummary: JSON.parse(JSON.stringify(pre.preview)) as DshJsonValue,
+              submissionReceipt: null,
+              readbackVerification: null,
+              history: JSON.parse(JSON.stringify({ count: pre.historyCount })) as DshJsonValue
+            }
+          }
+
+          if (mode === 'submit') {
+            const sub = await host.beisenService.webProtocol.submitScreening(input, {
+              openApiReadback: async (targetApplyId) => {
+                try {
+                  const oa = await host.beisenService.callAction({
+                    action: 'GetFilterResumeList',
+                    params: { applyId: targetApplyId }
+                  })
+                  const count = Array.isArray(oa.rows) ? oa.rows.length : 0
+                  return {
+                    verified: oa.ok && count > 0,
+                    note: `OpenAPI 回读 ${oa.ok ? `返回 ${count} 条筛选记录` : '未确认'}`
+                  }
+                } catch (err) {
+                  return {
+                    verified: false,
+                    note: redactBeisenWebText(err instanceof Error ? err.message : String(err))
+                  }
+                }
+              }
+            })
+            return {
+              ok: sub.ok,
+              mode: 'submit',
+              status: sub.status,
+              blockedCode: null,
+              blockedReason: null,
+              preflightSummary: null,
+              submissionReceipt: JSON.parse(JSON.stringify(sub.receipt)) as DshJsonValue,
+              readbackVerification: JSON.parse(JSON.stringify(sub.readback)) as DshJsonValue,
+              history: null
+            }
+          }
+
+          throw new ToolArgsErrorCtor(['mode: 仅支持 preflight | submit | history'])
+        } catch (err) {
+          if (err instanceof BeisenWebProtocolError) {
+            return {
+              ok: false,
+              mode,
+              status: 'blocked',
+              blockedCode: err.code,
+              blockedReason: redactBeisenWebText(err.remediation ? `${err.message} ${err.remediation}` : err.message),
+              preflightSummary: null,
+              submissionReceipt: null,
+              readbackVerification: null,
+              history: null
+            }
+          }
+          throw err
+        }
+      },
+      presentCall: (args) => ({
+        card: 'generic',
+        title: `北森个人通道业务筛选（${String(args.mode ?? 'preflight')}）`,
+        kind: 'other',
+        rawInput: args
+      })
+    },
+    {
+      name: 'recruit_beisen_interview_summary',
+      description:
+        '聚合回读北森面试安排、候选人接受/签到状态与面试官评价/评语摘要（GetInterviewsByApplyId + GetEvaluationsByInterviewId + GetInterviewEvaluationFile，强脱敏零临时签名 URL），并支持管理面试结束 +2 小时轻量定时回读巡检（action: read | schedule_watch | list_watches | cancel_watch）。',
+      environment: 'independent',
+      timeoutMs: 60_000,
+      isConcurrencySafe: () => true,
+      parameters: {
+        action: {
+          type: 'string',
+          enum: ['read', 'schedule_watch', 'list_watches', 'cancel_watch'],
+          description: '操作类型（默认 read）。'
+        },
+        applyId: {
+          type: 'string',
+          description: 'read / schedule_watch / cancel_watch 必填：北森申请单 GUID（cancel_watch 也可传 watchId）。'
+        },
+        candidateName: {
+          type: 'string',
+          description: '可选：候选人姓名（便于汇报与巡检记录展示）。'
+        },
+        jobTitle: {
+          type: 'string',
+          description: '可选：应聘职位名称。'
+        },
+        interviewEndTime: {
+          type: 'string',
+          description: 'schedule_watch 必填：面试结束时间（Asia/Shanghai 裸格式 YYYY-MM-DDTHH:mm:ss）。'
+        },
+        includeEvaluationFiles: {
+          type: 'boolean',
+          description: '默认 true；是否同时读取评价附件脱敏文本摘要。'
+        }
+      },
+      output: {
+        schema: {
+          type: 'object',
+          additionalProperties: false,
+          properties: {
+            ok: { type: 'boolean', required: true },
+            action: { type: 'string', required: true },
+            summary: { type: 'json', required: true },
+            watch: { type: 'json', required: true },
+            watches: { type: 'json', required: true },
+            nextStepPrompt: { oneOf: [{ type: 'string' }, { type: 'null' }], required: true }
+          }
+        },
+        render: renderJsonText
+      },
+      execute: async (args) => {
+        const subAction = (
+          typeof args.action === 'string' && args.action.trim() ? args.action.trim() : 'read'
+        ) as 'read' | 'schedule_watch' | 'list_watches' | 'cancel_watch'
+
+        if (subAction === 'list_watches') {
+          const watches = await host.beisenService.interviewReadback.listWatches()
+          return {
+            ok: true,
+            action: 'list_watches',
+            summary: null,
+            watch: null,
+            watches: JSON.parse(JSON.stringify(watches)) as DshJsonValue,
+            nextStepPrompt: null
+          }
+        }
+
+        const applyId = String(args.applyId ?? '').trim()
+        if (!applyId) {
+          throw new ToolArgsErrorCtor(['applyId: applyId（或 watchId）不能为空'])
+        }
+
+        if (subAction === 'schedule_watch') {
+          const interviewEndTime = String(args.interviewEndTime ?? '').trim()
+          if (!interviewEndTime) {
+            throw new ToolArgsErrorCtor(['interviewEndTime: schedule_watch 必须提供 Asia/Shanghai 裸格式结束时间'])
+          }
+          const watch = await host.beisenService.interviewReadback.scheduleWatch({
+            applyId,
+            interviewEndTime,
+            candidateName: typeof args.candidateName === 'string' ? args.candidateName : null,
+            jobTitle: typeof args.jobTitle === 'string' ? args.jobTitle : null
+          })
+          return {
+            ok: true,
+            action: 'schedule_watch',
+            summary: null,
+            watch: JSON.parse(JSON.stringify(watch)) as DshJsonValue,
+            watches: null,
+            nextStepPrompt: `已登记轻量面试评价回读巡检（将于面试结束 2 小时后自动检查一次）。`
+          }
+        }
+
+        if (subAction === 'cancel_watch') {
+          const canceled = await host.beisenService.interviewReadback.cancelWatch(applyId)
+          return {
+            ok: Boolean(canceled),
+            action: 'cancel_watch',
+            summary: null,
+            watch: JSON.parse(JSON.stringify(canceled)) as DshJsonValue,
+            watches: null,
+            nextStepPrompt: null
+          }
+        }
+
+        const summary = await host.beisenService.interviewReadback.readSummary({
+          applyId,
+          candidateName: typeof args.candidateName === 'string' ? args.candidateName : null,
+          jobTitle: typeof args.jobTitle === 'string' ? args.jobTitle : null,
+          includeEvaluationFiles: args.includeEvaluationFiles !== false
+        })
+        return {
+          ok: true,
+          action: 'read',
+          summary: JSON.parse(JSON.stringify(summary)) as DshJsonValue,
+          watch: null,
+          watches: null,
+          nextStepPrompt: summary.nextStepPrompt
+        }
+      },
+      presentCall: (args) => ({
+        card: 'generic',
+        title: `北森面试结果与评价回读（${String(args.action ?? 'read')}）`,
         kind: 'other',
         rawInput: args
       })
@@ -5951,6 +6430,12 @@ export async function apply(
     if (shouldVerifyLive) {
       void host.coordinator.verifyHydratedSessionsLive().catch(() => undefined)
     }
+    await host.beisenService.webProtocol.hydrateFromDisk().catch(() => undefined)
+    if (shouldVerifyLive) {
+      void host.beisenService.webProtocol.verifyLive().catch(() => undefined)
+    }
+    host.beisenService.interviewReadback.startScheduler()
+    ctx.effect(() => () => host.beisenService.dispose(), 'recruiting.beisen.scheduler')
     await host.talentPoolStore.hydrateFromLiepinLedgerAndRounds().catch(() => undefined)
   }
 
@@ -5986,10 +6471,12 @@ export async function apply(
         const callerDomain = domainResolver.resolveSessionDomain(execSessionId)
 
         // Hard code-level boundary: external DingTalk HM sessions (`[DINGTALK_HM_SESSION]`)
-        // are strictly forbidden from querying Zhiyu reviewers or pushing candidates to Zhiyu.
+        // are strictly forbidden from Zhiyu push/reviewer tools and Beisen personal/write tools.
         const hmGuardDecision = evaluateDingTalkHmToolGuard(
           exec.name,
-          isActiveDingTalkHmExec(exec, execSessionId)
+          isActiveDingTalkHmExec(exec, execSessionId),
+          argObj,
+          (actionName) => host.beisenService.isWriteAction(actionName)
         )
         if (!hmGuardDecision.allowed) {
           return {
@@ -6150,10 +6637,12 @@ export async function apply(
           const callerDomain = domainResolver.resolveSessionDomain(execSessionIdForGuard)
 
           // Hard code-level boundary: external DingTalk HM sessions (`[DINGTALK_HM_SESSION]`)
-          // are strictly forbidden from querying Zhiyu reviewers or pushing candidates to Zhiyu.
+          // are strictly forbidden from Zhiyu push/reviewer tools and Beisen personal/write tools.
           const hmGuardDecision = evaluateDingTalkHmToolGuard(
             exec.name,
-            isActiveDingTalkHmExec(exec, execSessionIdForGuard)
+            isActiveDingTalkHmExec(exec, execSessionIdForGuard),
+            argObj,
+            (actionName) => host.beisenService.isWriteAction(actionName)
           )
           if (!hmGuardDecision.allowed) {
             return {
@@ -6654,6 +7143,10 @@ export async function apply(
       writeChunk(`event: batch_update\ndata: ${JSON.stringify(batchEvent)}\n\n`)
     })
 
+    const unsubscribeBeisen = host.beisenService.subscribeWebStatus((beisenPayload) => {
+      writeChunk(`event: beisen_status\ndata: ${JSON.stringify(beisenPayload)}\n\n`)
+    })
+
     const heartbeat = setInterval(() => {
       host.captureBatchStore.pruneStaleLiveBatches()
       writeChunk(': ping\n\n')
@@ -6666,6 +7159,7 @@ export async function apply(
       clearInterval(heartbeat)
       unsubscribe()
       unsubscribeBatches()
+      unsubscribeBeisen()
       activeSseCleanups.delete(cleanup)
       try {
         res.end()
@@ -6686,6 +7180,18 @@ export async function apply(
         statuses: host.coordinator.getAllStatuses()
       })}\n\n`
     )
+    void host.beisenService
+      .getStatus()
+      .then((st) => {
+        writeChunk(
+          `event: beisen_status\ndata: ${JSON.stringify({
+            personalWeb: st.personalWeb,
+            openApiConfigured: st.configured,
+            updatedAt: new Date().toISOString()
+          })}\n\n`
+        )
+      })
+      .catch(() => undefined)
   }
 
   ctx.inject(['webServer'], (webCtx) => {
@@ -6724,7 +7230,11 @@ export async function apply(
               /\/+$/,
               ''
             )
-            if (method === 'GET' && pathname === '/api/recruiting/channels/events') {
+            if (
+              method === 'GET' &&
+              (pathname === '/api/recruiting/channels/events' ||
+                pathname === '/api/recruiting/events')
+            ) {
               handleChannelsSse(req, res)
               return
             }
