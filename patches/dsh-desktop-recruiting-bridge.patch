@@ -1,5 +1,5 @@
 diff --git a/apps/desktop/src/browser-guests.ts b/apps/desktop/src/browser-guests.ts
-index c3f0b10e..0b23f8df 100644
+index c3f0b10e..98e2ff73 100644
 --- a/apps/desktop/src/browser-guests.ts
 +++ b/apps/desktop/src/browser-guests.ts
 @@ -1,9 +1,202 @@
@@ -68,7 +68,7 @@ index c3f0b10e..0b23f8df 100644
 +  if (suffix === 'zhiyu') return undefined
 +  if (suffix === 'beisen') return RECRUIT_PLATFORM_ROOT_DOMAINS.beisen
 +  const match = /^(liepin|boss|zhilian|51job)(?:-[a-z0-9][a-z0-9-]{0,23})?$/.exec(suffix)
-+  return match ? RECRUIT_PLATFORM_ROOT_DOMAINS[match[1]] : undefined
++  return match?.[1] ? RECRUIT_PLATFORM_ROOT_DOMAINS[match[1]] : undefined
 +}
 +
 +/** Hardcoded, parameter-free, read-only metadata probe for cloud.italent.cn. Never reads storage or DOM secrets. */
