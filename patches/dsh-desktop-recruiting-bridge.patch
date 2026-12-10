@@ -1,10 +1,11 @@
 diff --git a/apps/desktop/src/browser-guests.ts b/apps/desktop/src/browser-guests.ts
-index c3f0b10e..8e1b27d9 100644
+index c3f0b10e..304f0dc5 100644
 --- a/apps/desktop/src/browser-guests.ts
 +++ b/apps/desktop/src/browser-guests.ts
-@@ -1,9 +1,162 @@
+@@ -1,9 +1,190 @@
  /** Main-process ownership and fixed isolation policy for Sidebar webview guests. */
  import { randomUUID } from 'node:crypto'
++import { join } from 'node:path'
  import { app, session, type BrowserWindow, type Session, type WebContents } from 'electron'
 -import type { DesktopBrowserLeaseId, DesktopBrowserOpenRequest, DesktopBrowserReservation } from '@deepseek-ai/dsh-client-ui-sidebar-browser/types'
 +import type {
@@ -21,7 +22,34 @@ index c3f0b10e..8e1b27d9 100644
 +const BEISEN_CLOUD_ORIGIN = 'https://cloud.italent.cn'
 +const BEISEN_IDENTITY_PROBE_TIMEOUT_MS = 1500
 +
++const COMMISSION_PERSISTENT_PARTITION = 'persist:dsh-commission'
++const COMMISSION_ORIGIN = 'https://commission.ciqtek.com'
++
 +const RECRUIT_PERSISTENT_PARTITION = /^persist:dsh-recruit-(zhiyu|liepin|boss|zhilian|51job|beisen)$/
++
++function isPersistentIsolatedPartition(partition: string): boolean {
++  return RECRUIT_PERSISTENT_PARTITION.test(partition) || partition === COMMISSION_PERSISTENT_PARTITION
++}
++
++function isCommissionOriginUrl(rawUrl: string): boolean {
++  try {
++    return new URL(rawUrl).origin === COMMISSION_ORIGIN
++  } catch {
++    return false
++  }
++}
++
++export function isCommissionDownloadAllowed(pageUrl: string, itemUrl: string): boolean {
++  if (pageUrl && !isCommissionOriginUrl(pageUrl)) return false
++  if (!itemUrl) return false
++  if (itemUrl.startsWith(`blob:${COMMISSION_ORIGIN}/`)) return true
++  return isCommissionOriginUrl(itemUrl)
++}
++
++function sanitizeDownloadFilename(rawName: string): string {
++  const cleaned = rawName.replace(/[\\/:\0\r\n]+/g, '_').replace(/^\.+/, '').trim()
++  return cleaned.length > 0 && cleaned.length <= 180 ? cleaned : 'commission-export'
++}
 +
 +const RECRUIT_SNAPSHOT_PARTITION_DOMAINS: Readonly<Record<string, string>> = {
 +  'persist:dsh-recruit-liepin': 'liepin.com',
@@ -166,7 +194,7 @@ index c3f0b10e..8e1b27d9 100644
  interface GuestLease {
    readonly owner: WebContents
    readonly partition: string
-@@ -21,7 +174,8 @@ export class DesktopBrowserGuests {
+@@ -21,7 +202,8 @@ export class DesktopBrowserGuests {
    constructor(private readonly hostUrl: () => string | undefined) {}
  
    /**
@@ -176,20 +204,20 @@ index c3f0b10e..8e1b27d9 100644
     * @param owner - authenticated primary application WebContents.
     * @param workspace - workspace identity received over IPC.
     * @returns opaque lease and the partition approved for it.
-@@ -32,8 +186,10 @@ export class DesktopBrowserGuests {
+@@ -32,8 +214,10 @@ export class DesktopBrowserGuests {
      }
      let partition = this.partitions.get(workspace)
      if (partition === undefined) {
 -      partition = `dsh-sidebar-browser-${randomUUID()}`
 -      this.configureSession(session.fromPartition(partition))
-+      partition = RECRUIT_PERSISTENT_PARTITION.test(workspace)
++      partition = isPersistentIsolatedPartition(workspace)
 +        ? workspace
 +        : `dsh-sidebar-browser-${randomUUID()}`
 +      this.configureSession(session.fromPartition(partition), partition)
        this.partitions.set(workspace, partition)
      }
      const lease = randomUUID() as DesktopBrowserLeaseId
-@@ -41,6 +197,77 @@ export class DesktopBrowserGuests {
+@@ -41,6 +225,77 @@ export class DesktopBrowserGuests {
      return { lease, partition }
    }
  
@@ -267,11 +295,11 @@ index c3f0b10e..8e1b27d9 100644
    /**
     * Release only a lease issued to this application window; workspace storage survives.
     * @param owner - authenticated IPC sender.
-@@ -90,6 +317,11 @@ export class DesktopBrowserGuests {
+@@ -90,6 +345,11 @@ export class DesktopBrowserGuests {
          devTools: !app.isPackaged,
        })
        params.httpreferrer = ''
-+      if (RECRUIT_PERSISTENT_PARTITION.test(lease.partition)) {
++      if (isPersistentIsolatedPartition(lease.partition)) {
 +        const browserSession = session.fromPartition(lease.partition)
 +        const rawUa = typeof browserSession.getUserAgent === 'function' ? browserSession.getUserAgent() : ''
 +        params.useragent = cleanRecruitUserAgent(rawUa)
@@ -279,30 +307,66 @@ index c3f0b10e..8e1b27d9 100644
      })
      owner.on('did-attach-webview', (_event, guest) => {
        let attachedLease: DesktopBrowserLeaseId | undefined
-@@ -105,6 +337,10 @@ export class DesktopBrowserGuests {
+@@ -105,6 +365,10 @@ export class DesktopBrowserGuests {
          }
          lease.guest = guest
          attachedLease = id
-+        if (RECRUIT_PERSISTENT_PARTITION.test(lease.partition) && typeof guest.setUserAgent === 'function') {
++        if (isPersistentIsolatedPartition(lease.partition) && typeof guest.setUserAgent === 'function') {
 +          const rawUa = typeof guest.getUserAgent === 'function' ? guest.getUserAgent() : ''
 +          guest.setUserAgent(cleanRecruitUserAgent(rawUa))
 +        }
          lease.releaseInput = attachInput(guest, id)
          guest.once('destroyed', () => { lease.releaseInput?.(); this.leases.delete(id) })
        })
-@@ -138,7 +374,11 @@ export class DesktopBrowserGuests {
+@@ -138,12 +402,46 @@ export class DesktopBrowserGuests {
      owner.once('destroyed', releaseAll)
    }
  
 -  private configureSession(browserSession: Session): void {
 +  private configureSession(browserSession: Session, partition: string): void {
-+    if (RECRUIT_PERSISTENT_PARTITION.test(partition) && typeof browserSession.setUserAgent === 'function') {
++    if (isPersistentIsolatedPartition(partition) && typeof browserSession.setUserAgent === 'function') {
 +      const rawUa = typeof browserSession.getUserAgent === 'function' ? browserSession.getUserAgent() : ''
 +      browserSession.setUserAgent(cleanRecruitUserAgent(rawUa))
 +    }
      browserSession.setPermissionRequestHandler((_contents, _permission, callback) => { callback(false) })
      browserSession.setPermissionCheckHandler(() => false)
      browserSession.setDevicePermissionHandler(() => false)
+     browserSession.setDisplayMediaRequestHandler((_request, callback) => { callback({}) })
+-    browserSession.on('will-download', (event) => { event.preventDefault() })
++    if (partition === COMMISSION_PERSISTENT_PARTITION) {
++      browserSession.on('will-download', (event, item, webContents) => {
++        const pageUrl = typeof webContents?.getURL === 'function' ? webContents.getURL() : ''
++        const itemUrl = typeof item?.getURL === 'function' ? item.getURL() : ''
++        if (!isCommissionDownloadAllowed(pageUrl, itemUrl)) {
++          event.preventDefault()
++          return
++        }
++        const safeName = sanitizeDownloadFilename(
++          typeof item?.getFilename === 'function' ? item.getFilename() : 'commission-export'
++        )
++        let defaultPath = safeName
++        if (typeof app.getPath === 'function') {
++          try {
++            const downloadsDir = app.getPath('downloads')
++            if (downloadsDir) defaultPath = join(downloadsDir, safeName)
++          } catch {
++            // Keep bare filename if downloads directory lookup fails
++          }
++        }
++        if (typeof item?.setSaveDialogOptions === 'function') {
++          item.setSaveDialogOptions({
++            title: '保存销售提成中台导出文件',
++            defaultPath,
++            buttonLabel: '保存'
++          })
++        }
++      })
++    } else {
++      browserSession.on('will-download', (event) => { event.preventDefault() })
++    }
+     browserSession.webRequest.onBeforeRequest((details, callback) => {
+       const url = new URL(details.url)
+       const network = ['http:', 'https:', 'ws:', 'wss:'].includes(url.protocol)
 diff --git a/apps/desktop/src/ipc.ts b/apps/desktop/src/ipc.ts
 index d763e90f..c54fa69b 100644
 --- a/apps/desktop/src/ipc.ts
@@ -404,7 +468,7 @@ index fadf2f1c..c01ccda8 100644
        let callbacks = listeners.get(lease)
        if (callbacks === undefined) { callbacks = new Set(); listeners.set(lease, callbacks) }
 diff --git a/packages/client/ui-sidebar-browser/src/types.ts b/packages/client/ui-sidebar-browser/src/types.ts
-index 932211e1..eb35eb32 100644
+index 932211e1..5fbd2ff2 100644
 --- a/packages/client/ui-sidebar-browser/src/types.ts
 +++ b/packages/client/ui-sidebar-browser/src/types.ts
 @@ -16,12 +16,53 @@ export interface DesktopBrowserOpenRequest {

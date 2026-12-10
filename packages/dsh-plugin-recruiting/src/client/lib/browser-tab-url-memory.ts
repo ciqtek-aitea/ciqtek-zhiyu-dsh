@@ -1,7 +1,7 @@
 import type { PlatformId } from '../../shared/types.js'
 import type { WebviewNavigationEventLike } from './channel-auto-sync.js'
 
-export type BrowserTabMemoryChannel = PlatformId | 'beisen' | 'zhiyu'
+export type BrowserTabMemoryChannel = PlatformId | 'beisen' | 'zhiyu' | 'commission'
 
 export const BROWSER_TAB_URL_MEMORY_PREFIX = 'zhiyu.recruiting.lastUrl.'
 export const MAX_PERSISTABLE_URL_LENGTH = 2048
@@ -9,6 +9,7 @@ export const MAX_PERSISTABLE_URL_LENGTH = 2048
 const DEFAULT_CHANNEL_ALLOWED_DOMAINS: Readonly<Record<BrowserTabMemoryChannel, readonly string[]>> = {
   beisen: ['italent.cn'],
   zhiyu: ['zhiyu.ciqtek.com'],
+  commission: ['commission.ciqtek.com'],
   liepin: ['liepin.com'],
   boss: ['zhipin.com'],
   zhilian: ['zhaopin.com'],
@@ -199,7 +200,7 @@ function matchesChannelDomain(
   const host = parsed.hostname.toLowerCase()
   if (!host) return false
 
-  if (channel === 'zhiyu' && !options?.allowedDomains?.length) {
+  if ((channel === 'zhiyu' || channel === 'commission') && !options?.allowedDomains?.length) {
     let expectedOrigin: URL | null = null
     if (options?.origin) {
       try {
@@ -212,7 +213,8 @@ function matchesChannelDomain(
       if (parsed.protocol !== expectedOrigin.protocol) return false
       return parsed.host.toLowerCase() === expectedOrigin.host.toLowerCase()
     }
-    return parsed.protocol === 'https:' && host === 'zhiyu.ciqtek.com'
+    const defaultHost = channel === 'commission' ? 'commission.ciqtek.com' : 'zhiyu.ciqtek.com'
+    return parsed.protocol === 'https:' && host === defaultHost
   }
 
   // Allow http: only when an explicit http:// origin matches host; otherwise require https:

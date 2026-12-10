@@ -13,6 +13,7 @@ import { ZhiyuPlatformTab } from '../src/client/components/ZhiyuPlatformTab.js'
 import {
   apply as applyClientPlugin,
   RECRUITING_CHANNEL_BEISEN_PANEL_ID,
+  RECRUITING_COMMISSION_PANEL_ID,
   type DshClientContext,
   type DshSlotDescriptor
 } from '../src/client/dsh-client-plugin.js'
@@ -33,9 +34,12 @@ import {
   countUncalibratedCandidates,
   findBotsPanelMountTargets,
   findPrimaryBotRow,
+  formatCommissionStatusTooltip,
   isBeisenBotDetail,
   resolveBeisenDotTone,
   resolveBeisenHeaderDotTones,
+  resolveCommissionHorizonDotTone,
+  resolveCommissionPlatformDotTone,
   resolvePlatformDotTone,
   restoreBotsPanelWindowDrag,
   restoreCollapsibleBotsNavLayout
@@ -187,7 +191,7 @@ describe('BotsPanel non-invasive Calibration Studio bridge (Plan A)', () => {
       querySelector: (sel: string) => (mockNodes.get(sel) as unknown as HTMLElement) ?? null
     } as unknown as ParentNode
 
-    // Default collapsed: 需求/任务 ordered 1..2; 5 admin tiles ordered 10..14 and hidden
+    // Default collapsed: 需求/任务 ordered 1..2; 5 admin tiles ordered 12..16 (after 10th commission tile & order=11 更多管理) and hidden
     expect(applyCollapsibleBotsNavLayout(mockNav, false)).toBe(5)
     expect(mockNodes.get('[data-dsh-bots-needs-entry]')?.style.order).toBe('1')
     expect(mockNodes.get('[data-dsh-bots-tasks-entry]')?.style.order).toBe('2')
@@ -203,10 +207,10 @@ describe('BotsPanel non-invasive Calibration Studio bridge (Plan A)', () => {
     expect(mockNodes.get('[data-dsh-bots-usage-entry]')?.style.display).toBe('')
     expect(mockNodes.get('[data-dsh-bots-activity]')?.style.display).toBe('none')
 
-    // Expanded: all 5 admin tiles visible in order 10..14
+    // Expanded: all 5 admin tiles visible in order 12..16
     applyCollapsibleBotsNavLayout(mockNav, true)
     expect(mockNodes.get('[data-dsh-bots-activity]')?.style.display).toBe('')
-    expect(mockNodes.get('[data-dsh-bots-teams-entry]')?.style.order).toBe('14')
+    expect(mockNodes.get('[data-dsh-bots-teams-entry]')?.style.order).toBe('16')
 
     // Teardown restores all inline styles cleanly
     restoreCollapsibleBotsNavLayout(mockNav)
@@ -627,11 +631,129 @@ describe('BotsPanel non-invasive Calibration Studio bridge (Plan A)', () => {
     )
     const patchContent = await readFile(patchPath, 'utf8')
     expect(patchContent).toContain('/^persist:dsh-recruit-(zhiyu|liepin|boss|zhilian|51job|beisen)$/')
+    expect(patchContent).toContain("const COMMISSION_PERSISTENT_PARTITION = 'persist:dsh-commission'")
+    expect(patchContent).toContain('isCommissionDownloadAllowed')
+    expect(patchContent).not.toContain("'persist:dsh-commission':")
     expect(patchContent).toContain("'persist:dsh-recruit-beisen': 'italent.cn'")
     expect(patchContent).toContain("const BEISEN_CLOUD_ORIGIN = 'https://cloud.italent.cn'")
     expect(patchContent).toContain('beisenIdentity?: DesktopBrowserBeisenIdentity')
     expect(patchContent).not.toMatch(/\bcookies\s*\.\s*set\b/)
     expect(patchContent).not.toContain('tablePatch')
     expect(patchContent).not.toContain('__ux_q_s__')
+
+    expect(
+      registeredSlots.some(
+        (s) => s.name === 'sidebar.panellist' && s.id === RECRUITING_COMMISSION_PANEL_ID && s.label === '提成中台'
+      )
+    ).toBe(true)
+    expect(
+      registeredSlots.some((s) => s.name === 'main' && s.key === RECRUITING_COMMISSION_PANEL_ID)
+    ).toBe(true)
+  })
+
+  it('uses neutral loading dot before first commission status, shows departments in tooltip, and wires polling + focus refresh', async () => {
+    expect(resolveCommissionPlatformDotTone(null, false)).toBe('loading')
+    expect(resolveCommissionHorizonDotTone(null, false)).toBe('loading')
+    expect(resolveCommissionPlatformDotTone(null, true)).toBe('red')
+    expect(resolveCommissionHorizonDotTone(null, true)).toBe('red')
+
+    const mockStatus = {
+      checkedAt: '2026-12-10T07:00:00Z',
+      runtime: { available: true, mode: 'uv', command: 'uv', pythonVersion: '3.12.13', hasKeyring: true, detail: '' },
+      workspace: {
+        workspaceDir: '/tmp/sales-commission',
+        recruitingWorkspaceDir: '/tmp/zhiyu-recruiting',
+        workspaceExists: true,
+        agentsMdExists: true,
+        cordisWorkdirConfigured: true,
+        activeSessionWorkspaceDir: '/tmp/sales-commission',
+        sessionStillInRecruitingWorkspace: false,
+        restartRequired: false,
+        botFound: true,
+        botId: 'bot-1',
+        botHandle: 'xs',
+        botName: '销售提成专员',
+        botTeam: null,
+        recruitingToolsDenied: true,
+        deniedRecruitingToolCount: 39,
+        totalRecruitingToolCount: 39,
+        skillLinked: true
+      },
+      platform: {
+        origin: 'https://commission.ciqtek.com',
+        state: 'connected',
+        tone: 'green',
+        connected: true,
+        ownerName: '朱鹏',
+        userId: 'u1',
+        role: 'hr',
+        deviceId: 'd1',
+        departments: ['电镜', '传感', '物性'],
+        expiresAt: '2027-03-10T14:50:34+08:00',
+        daysRemaining: 90,
+        authorizedAt: '2026-12-10T14:50:34',
+        remoteVerified: true,
+        remoteError: null,
+        message: '已连接（朱鹏 · 剩余 90 天）',
+        activeAuthFlow: null
+      },
+      horizon: {
+        origin: 'https://horizon.ciqtek.com',
+        clientId: 'horizon-skill-codex',
+        state: 'disconnected',
+        tone: 'red',
+        connected: false,
+        scriptInstalled: true,
+        absoluteExpiresAt: null,
+        accessExpiresAt: null,
+        daysRemaining: null,
+        persistent: false,
+        message: '尚未连接 Horizon',
+        activeLoginFlow: null
+      },
+      skill: {
+        skillName: 'sales-commission-ai-rules',
+        installDir: '/tmp/skill',
+        installed: true,
+        localVersion: '1.3.0',
+        localSha256: null,
+        localFileCount: null,
+        installedAt: null,
+        remoteAvailable: true,
+        remoteVersion: '1.3.0',
+        remoteSha256: 'a'.repeat(64),
+        remoteSizeBytes: 1000,
+        remoteFileCount: 49,
+        updateAvailable: false,
+        updating: false,
+        checkError: null
+      }
+    } as const
+
+    expect(resolveCommissionPlatformDotTone(mockStatus as never, true)).toBe('green')
+    expect(resolveCommissionHorizonDotTone(mockStatus as never, true)).toBe('red')
+
+    const tileTooltip = formatCommissionStatusTooltip(mockStatus as never, { forHeader: false })
+    expect(tileTooltip).toContain('朱鹏')
+    expect(tileTooltip).toContain('电镜/传感/物性')
+    expect(tileTooltip).toContain('剩余 90 天')
+    expect(tileTooltip).toContain('persist:dsh-commission')
+
+    const headerTooltip = formatCommissionStatusTooltip(mockStatus as never, { forHeader: true })
+    expect(headerTooltip).toContain('电镜/传感/物性')
+    expect(headerTooltip).toContain('Horizon')
+
+    const { readFile } = await import('node:fs/promises')
+    const { fileURLToPath } = await import('node:url')
+    const bridgeSrc = await readFile(
+      fileURLToPath(new URL('../src/client/lib/bots-panel-bridge.ts', import.meta.url)),
+      'utf8'
+    )
+    expect(bridgeSrc).toContain("view: 'commission'")
+    expect(bridgeSrc).toContain('order: 10')
+    expect(bridgeSrc).toContain("moreBtn.style.order = '11'")
+    expect(bridgeSrc).toContain('refreshCommissionStatus(true)')
+    expect(bridgeSrc).toContain("window.addEventListener('focus', handleWindowFocusOrVisible)")
+    expect(bridgeSrc).toContain("document.addEventListener('visibilitychange', handleWindowFocusOrVisible)")
   })
 })

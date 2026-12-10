@@ -40,7 +40,8 @@ import {
   isCommissionBotDetail
 } from '../src/client/lib/bots-panel-bridge.js'
 import { CommissionConnectionsPanel } from '../src/client/components/CommissionConnectionsPanel.js'
-import type { CommissionStatusResponse } from '../src/shared/types.js'
+import { CommissionPlatformTab } from '../src/client/components/CommissionPlatformTab.js'
+import { COMMISSION_BROWSER_PARTITION, type CommissionStatusResponse } from '../src/shared/types.js'
 import type { RecruitingApiClient } from '../src/client/types.js'
 
 const tempDirs: string[] = []
@@ -853,6 +854,7 @@ describe('Sales Commission Specialist: 4-Layer Isolation, Dedicated File Workspa
         tone: 'green',
         connected: true,
         ownerName: '朱鹏',
+        departments: ['电镜', '传感', '物性'],
         daysRemaining: 89,
         expiresAt: '2027-03-09T10:00:00+08:00',
         message: '已连接（朱鹏 · 剩余 89 天）'
@@ -890,10 +892,135 @@ describe('Sales Commission Specialist: 4-Layer Isolation, Dedicated File Workspa
     expect(html).toContain('独立持续文件工作区')
     expect(html).toContain('销售提成中台（OneID）')
     expect(html).toContain('朱鹏')
+    expect(html).toContain('电镜 / 传感 / 物性')
     expect(html).toContain('Horizon（合同/回款只读取数）')
     expect(html).toContain('即将到期（剩 9 天）')
     expect(html).toContain('sales-commission-ai-rules')
     expect(html).toContain('有新版可热更新')
     expect(html).toContain('政策原件绝不随桌面端安装包静态分发')
+
+    // 5. Server-render embedded CommissionPlatformTab (Zhiyu-parity isolated browser view)
+    const tabHtml = renderToStaticMarkup(
+      createElement(CommissionPlatformTab, {
+        apiClient: {
+          startCommissionAuth: async () => ({
+            flowId: 'f1',
+            state: 'pending',
+            code: 'ABCDE12345',
+            approveUrl: 'https://commission.ciqtek.com/#agents?code=ABCDE12345',
+            expiresAt: '2026-12-10T16:00:00Z',
+            message: 'pending'
+          })
+        } as unknown as RecruitingApiClient,
+        initialStatus: mockStatus
+      })
+    )
+    expect(tabHtml).toContain(COMMISSION_BROWSER_PARTITION)
+    expect(tabHtml).toContain('回首页')
+    expect(tabHtml).toContain('重新授权')
+    expect(tabHtml).toContain('浏览器打开')
+    expect(tabHtml).toContain('电镜/传感/物性')
+  })
+
+  it('deduplicates keyring reads in getStatus(), respects explicit server expiresAt:null, and avoids false updateAvailable on matching v1.3.0 without .bundle-meta.json', async () => {
+    const tmpHome = await makeTempDir('comm-dedup-home-')
+    const dshHome = path.join(tmpHome, '.dsh')
+    const skillDir = path.join(dshHome, 'skills', DEFAULT_COMMISSION_SKILL_NAME)
+    await fs.mkdir(path.join(skillDir, 'scripts'), { recursive: true })
+    await fs.writeFile(
+      path.join(skillDir, 'SKILL.md'),
+      '---\nname: sales-commission-ai-rules\nversion: 1.3.0\n---\n# Manual v1.3.0\n',
+      'utf8'
+    )
+    await fs.writeFile(path.join(skillDir, 'scripts', 'horizon_runtime.py'), '# stub\n', 'utf8')
+    await fs.writeFile(
+      path.join(skillDir, 'scripts', 'horizon_runtime.manifest.json'),
+      JSON.stringify({ client_id: HORIZON_DEFAULT_CLIENT_ID }),
+      'utf8'
+    )
+
+    const keyringStore = new Map<string, string>()
+    keyringStore.set(
+      `${COMMISSION_KEYRING_SERVICE}::${DEFAULT_COMMISSION_ORIGIN}`,
+      JSON.stringify({
+        authorizedAt: '2026-12-10T14:50:34',
+        expiresAt: '2027-03-10T14:50:34+08:00',
+        label: 'test',
+        origin: DEFAULT_COMMISSION_ORIGIN,
+        owner: '朱鹏',
+        token: 'tok_hr_permanent_001'
+      })
+    )
+
+    const { executor, recordedCommands } = createFakeKeyringAndPythonExecutor({
+      keyringStore,
+      horizonStatusPayload: { status: 'ok', authorized: false }
+    })
+
+    let remoteSkillVersion = '1.3.0'
+    const fakeFetch: typeof globalThis.fetch = async (input) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+      if (url.endsWith('/api/agent/identity')) {
+        return new Response(
+          JSON.stringify({
+            id: 'u-perm',
+            name: '朱鹏',
+            role: 'hr',
+            device: 'dev-perm',
+            departments: ['电镜', '传感', '物性'],
+            expiresAt: null
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } }
+        )
+      }
+      if (url.endsWith('/api/skill-bundle/meta')) {
+        return new Response(
+          JSON.stringify({
+            available: true,
+            version: remoteSkillVersion,
+            sha256: 'c'.repeat(64),
+            sizeBytes: 11403873,
+            fileCount: 49
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } }
+        )
+      }
+      return new Response('not found', { status: 404 })
+    }
+
+    const mgr = new CommissionRuntimeManager({
+      homeDir: tmpHome,
+      dshHome,
+      fetchImpl: fakeFetch,
+      commandExecutor: executor,
+      now: () => Date.parse('2026-12-10T07:00:00Z')
+    })
+
+    const st = await mgr.getStatus(true)
+    const keyringGetCount = recordedCommands.filter((c) =>
+      c.args.some((a) => a.includes('keyring.get_password'))
+    ).length
+    // Keyring MUST be read ONCE per getStatus() call and shared between platform & skill checks
+    expect(keyringGetCount).toBe(1)
+
+    // Explicit server `expiresAt: null` must NOT fall back to stale local `cred.expiresAt`
+    expect(st.platform.state).toBe('connected')
+    expect(st.platform.tone).toBe('green')
+    expect(st.platform.expiresAt).toBeNull()
+    expect(st.platform.daysRemaining).toBeNull()
+    expect(st.platform.departments).toEqual(['电镜', '传感', '物性'])
+
+    // External v1.3.0 without .bundle-meta.json matches remote v1.3.0 -> updateAvailable MUST be false
+    expect(st.skill.installed).toBe(true)
+    expect(st.skill.localVersion).toBe('1.3.0')
+    expect(st.skill.localSha256).toBeNull()
+    expect(st.skill.updateAvailable).toBe(false)
+
+    // When remote upgrades to 1.4.0, updateAvailable flips to true
+    remoteSkillVersion = '1.4.0'
+    const stNewer = await mgr.getStatus(true)
+    expect(stNewer.skill.updateAvailable).toBe(true)
+
+    mgr.dispose()
   })
 })

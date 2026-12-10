@@ -378,4 +378,34 @@ describe('browser-tab-url-memory', () => {
       )
     ).toBe(boss.loginUrl)
   })
+
+  it('remembers safe commission.ciqtek.com business hash routes and strictly blocks device auth codes, OneID redirects, and foreign domains', () => {
+    expect(
+      sanitizePersistableBrowserUrl('commission', 'https://commission.ciqtek.com/#batches')
+    ).toBe('https://commission.ciqtek.com/#batches')
+    expect(
+      sanitizePersistableBrowserUrl('commission', 'https://commission.ciqtek.com/#batch/b-2026-12')
+    ).toBe('https://commission.ciqtek.com/#batch/b-2026-12')
+    expect(
+      sanitizePersistableBrowserUrl('commission', 'https://commission.ciqtek.com/#check/c-99')
+    ).toBe('https://commission.ciqtek.com/#check/c-99')
+
+    // Must NEVER persist one-time device authorization code in hash query
+    expect(
+      sanitizePersistableBrowserUrl('commission', 'https://commission.ciqtek.com/#agents?code=ABCDE12345')
+    ).toBeNull()
+    // Must NEVER persist OneID auth start/callback or foreign domains
+    expect(
+      sanitizePersistableBrowserUrl('commission', 'https://commission.ciqtek.com/auth/oneid/start')
+    ).toBeNull()
+    expect(
+      sanitizePersistableBrowserUrl('commission', 'https://commission.ciqtek.com/auth/oneid/callback?code=xyz&state=s1')
+    ).toBeNull()
+    expect(
+      sanitizePersistableBrowserUrl('commission', 'https://oneid.ciqtek.com/oauth2/authorize')
+    ).toBeNull()
+    expect(
+      sanitizePersistableBrowserUrl('commission', 'https://zhiyu.ciqtek.com/batches/123')
+    ).toBeNull()
+  })
 })

@@ -178,6 +178,112 @@ const DEFAULT_RECRUITING_TEAM_META = {
   color: '#24473c'
 }
 
+const FALLBACK_ALL_RECRUITING_TOOL_NAMES = [
+  'recruit_liepin_whoami',
+  'recruit_liepin_jobs',
+  'recruit_liepin_quota',
+  'recruit_liepin_recommend',
+  'recruit_liepin_search',
+  'recruit_liepin_resume',
+  'recruit_liepin_attachments',
+  'recruit_liepin_cursors',
+  'recruit_round_save_review',
+  'recruit_job_prompt_get',
+  'recruit_workbench_import_resumes',
+  'recruit_channel_whoami',
+  'recruit_channel_jobs',
+  'recruit_channel_quota',
+  'recruit_channel_recommend',
+  'recruit_channel_search',
+  'recruit_channel_inbox',
+  'recruit_channel_conversations',
+  'recruit_channel_history',
+  'recruit_channel_resume',
+  'recruit_channel_attachments',
+  'recruit_channel_download',
+  'recruit_channel_cursors',
+  'recruit_channel_request_attachment',
+  'recruit_channel_send',
+  'recruit_channel_greet',
+  'recruit_channel_mark_read',
+  'recruit_cli_update',
+  'recruit_beisen_list_actions',
+  'recruit_beisen_describe',
+  'recruit_beisen_call',
+  'recruit_beisen_web_status',
+  'recruit_beisen_web_search_screener',
+  'recruit_beisen_web_screen_candidate',
+  'recruit_beisen_interview_summary',
+  'recruit_dingtalk_ask_hm',
+  'recruit_job_prompt_save',
+  'recruit_zhiyu_reviewers',
+  'recruit_zhiyu_push'
+]
+
+function isCommissionBotRecord(bot) {
+  if (!bot || typeof bot !== 'object') return false
+  const handle = String(bot.handle ?? '')
+    .trim()
+    .replace(/^@+/, '')
+    .toLowerCase()
+  if (handle === 'commission' || handle === 'xs') return true
+  const skills = Array.isArray(bot.skills) ? bot.skills : []
+  if (skills.some((s) => String(s?.name ?? '').trim() === 'sales-commission-ai-rules')) return true
+  if (String(bot.name ?? '').includes('销售提成')) return true
+  const persona = String(bot.persona ?? '')
+  return persona.includes('sales-commission-ai-rules') || persona.includes('commission.ciqtek.com')
+}
+
+async function resolveRecruitingToolDenyList(installedPluginDir) {
+  const candidates = [
+    path.join(installedPluginDir, 'dist', 'host', 'services', 'commission-isolation.js')
+  ]
+  for (const modPath of candidates) {
+    if (!fsSync.existsSync(modPath)) continue
+    try {
+      const mod = await import(modPath)
+      if (Array.isArray(mod?.ALL_RECRUITING_TOOL_NAMES) && mod.ALL_RECRUITING_TOOL_NAMES.length > 0) {
+        return mod.ALL_RECRUITING_TOOL_NAMES.map(String)
+      }
+    } catch {
+      // fallback to static list
+    }
+  }
+  return FALLBACK_ALL_RECRUITING_TOOL_NAMES
+}
+
+function mergeCommissionToolDeny(bot, allRecruitingTools, now) {
+  const existingDeny = Array.isArray(bot.tools)
+    ? []
+    : Array.isArray(bot.tools?.deny)
+      ? bot.tools.deny.map(String)
+      : []
+  const denySet = new Set(existingDeny)
+  let missing = false
+  for (const toolName of allRecruitingTools) {
+    if (!denySet.has(toolName)) {
+      denySet.add(toolName)
+      missing = true
+    }
+  }
+  const hasTeam = 'team' in bot && bot.team !== undefined && bot.team !== null
+  if (!missing && !hasTeam) return { bot, changed: false }
+  const existingRouterAllow =
+    !Array.isArray(bot.tools) && Array.isArray(bot.tools?.routerAllow)
+      ? bot.tools.routerAllow.map(String)
+      : []
+  const copy = {
+    ...bot,
+    tools: {
+      deny: [...denySet],
+      ...(existingRouterAllow.length > 0 ? { routerAllow: existingRouterAllow } : {})
+    },
+    updatedAt: now
+  }
+  delete copy.team
+  return { bot: copy, changed: true }
+}
+
 async function writePrivateJsonAtomic(filePath, payload) {
   await fs.mkdir(path.dirname(filePath), { recursive: true, mode: 0o700 })
   const tmpPath = `${filePath}.tmp-${process.pid}-${Date.now()}`
@@ -245,7 +351,7 @@ async function ensureBotsSettingsTeam(dshHome, preset, now = Date.now()) {
   return false
 }
 
-async function seedBotsStoreIfAbsent(dshHome, presetsDir) {
+async function seedBotsStoreIfAbsent(dshHome, presetsDir, allRecruitingTools = FALLBACK_ALL_RECRUITING_TOOL_NAMES) {
   const botsTeamPath = path.join(presetsDir, 'bots-team.json')
   if (!fsSync.existsSync(botsTeamPath)) return false
   const cacheDir = path.join(dshHome, 'cache', 'bots')
@@ -293,6 +399,11 @@ async function seedBotsStoreIfAbsent(dshHome, presetsDir) {
           team: hasExplicitTeam ? bot.team.trim() : DEFAULT_RECRUITING_TEAM_ID,
           updatedAt: now
         }
+      }
+      if (isCommissionBotRecord(bot)) {
+        const res = mergeCommissionToolDeny(bot, allRecruitingTools, now)
+        if (res.changed) changed = true
+        return res.bot
       }
       return bot
     })
@@ -549,7 +660,8 @@ async function main() {
   await seedProfileManifest(profileDir, recruitingWorkdir, commissionWorkdir)
 
   const presetsDir = path.join(installedPluginDir, 'vendor', 'presets')
-  await seedBotsStoreIfAbsent(opts.dshHome, presetsDir)
+  const allRecruitingTools = await resolveRecruitingToolDenyList(installedPluginDir)
+  await seedBotsStoreIfAbsent(opts.dshHome, presetsDir, allRecruitingTools)
   await seedAgentsMd(recruitingWorkdir, presetsDir, installedCliDir)
   await seedCommissionWorkspace(commissionWorkdir, presetsDir)
   await installBundledCommissionUvIfPresent(opts.bundleDir, opts.homeDir)

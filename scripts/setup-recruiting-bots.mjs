@@ -96,6 +96,74 @@ const DEFAULT_RECRUITING_TEAM_META = {
   color: '#24473c',
 };
 
+const FALLBACK_ALL_RECRUITING_TOOL_NAMES = [
+  'recruit_liepin_whoami',
+  'recruit_liepin_jobs',
+  'recruit_liepin_quota',
+  'recruit_liepin_recommend',
+  'recruit_liepin_search',
+  'recruit_liepin_resume',
+  'recruit_liepin_attachments',
+  'recruit_liepin_cursors',
+  'recruit_round_save_review',
+  'recruit_job_prompt_get',
+  'recruit_workbench_import_resumes',
+  'recruit_channel_whoami',
+  'recruit_channel_jobs',
+  'recruit_channel_quota',
+  'recruit_channel_recommend',
+  'recruit_channel_search',
+  'recruit_channel_inbox',
+  'recruit_channel_conversations',
+  'recruit_channel_history',
+  'recruit_channel_resume',
+  'recruit_channel_attachments',
+  'recruit_channel_download',
+  'recruit_channel_cursors',
+  'recruit_channel_request_attachment',
+  'recruit_channel_send',
+  'recruit_channel_greet',
+  'recruit_channel_mark_read',
+  'recruit_cli_update',
+  'recruit_beisen_list_actions',
+  'recruit_beisen_describe',
+  'recruit_beisen_call',
+  'recruit_beisen_web_status',
+  'recruit_beisen_web_search_screener',
+  'recruit_beisen_web_screen_candidate',
+  'recruit_beisen_interview_summary',
+  'recruit_dingtalk_ask_hm',
+  'recruit_job_prompt_save',
+  'recruit_zhiyu_reviewers',
+  'recruit_zhiyu_push',
+];
+
+function isCommissionBotRecord(bot) {
+  if (!bot || typeof bot !== 'object') return false;
+  const handle = String(bot.handle ?? '').trim().replace(/^@+/, '').toLowerCase();
+  if (handle === 'commission' || handle === 'xs') return true;
+  const skills = Array.isArray(bot.skills) ? bot.skills : [];
+  if (skills.some((s) => String(s?.name ?? '').trim() === 'sales-commission-ai-rules')) return true;
+  if (String(bot.name ?? '').includes('销售提成')) return true;
+  const persona = String(bot.persona ?? '');
+  return persona.includes('sales-commission-ai-rules') || persona.includes('commission.ciqtek.com');
+}
+
+async function resolveAllRecruitingToolNames() {
+  const distPath = join(repoRoot, 'packages', 'dsh-plugin-recruiting', 'dist', 'host', 'services', 'commission-isolation.js');
+  if (existsSync(distPath)) {
+    try {
+      const mod = await import(distPath);
+      if (Array.isArray(mod?.ALL_RECRUITING_TOOL_NAMES) && mod.ALL_RECRUITING_TOOL_NAMES.length > 0) {
+        return mod.ALL_RECRUITING_TOOL_NAMES.map(String);
+      }
+    } catch {
+      // Fallback to static list
+    }
+  }
+  return FALLBACK_ALL_RECRUITING_TOOL_NAMES;
+}
+
 function writePrivateJsonAtomic(filePath, payload) {
   mkdirSync(dirname(filePath), { recursive: true, mode: 0o700 });
   const tmpPath = `${filePath}.tmp-${process.pid}-${Date.now()}`;
@@ -305,6 +373,50 @@ if (!existingTeam) {
     color: teamColor,
   });
   console.log(`[ok] team updated: ${updated.team?.id ?? existingTeam.id} (${memberIds.length} recruiting specialists)`);
+}
+
+// Losslessly align any existing Sales Commission Bot's `tools.deny` with all current recruiting tools
+// without touching its sessionId, chat history, skills, persona, or dedicated `sales-commission` workdir.
+const allRecruitingTools = await resolveAllRecruitingToolNames();
+for (const bot of afterBots.bots ?? []) {
+  if (!isCommissionBotRecord(bot)) continue;
+  const existingDeny = Array.isArray(bot.tools)
+    ? []
+    : Array.isArray(bot.tools?.deny)
+      ? bot.tools.deny.map(String)
+      : [];
+  const existingRouterAllow =
+    !Array.isArray(bot.tools) && Array.isArray(bot.tools?.routerAllow)
+      ? bot.tools.routerAllow.map(String)
+      : [];
+  const mergedDeny = [...new Set([...existingDeny, ...allRecruitingTools])];
+  const needsSync = mergedDeny.length !== existingDeny.length || Boolean(bot.team);
+  if (!needsSync) {
+    console.log(`[ok] commission isolation: @${bot.handle} already denies all ${mergedDeny.length} recruiting tools`);
+    continue;
+  }
+  await api('save', {
+    bot: {
+      id: bot.id,
+      name: bot.name,
+      handle: bot.handle,
+      role: bot.role || 'bot',
+      team: null,
+      ...(bot.avatar ? { avatar: bot.avatar } : {}),
+      ...(bot.bio !== undefined ? { bio: bot.bio } : {}),
+      ...(bot.persona !== undefined ? { persona: bot.persona } : {}),
+      ...(Array.isArray(bot.skills) ? { skills: bot.skills } : {}),
+      ...(Array.isArray(bot.connections) ? { connections: bot.connections } : {}),
+      ...(Array.isArray(bot.apps) ? { apps: bot.apps } : {}),
+      ...(bot.model !== undefined ? { model: bot.model } : {}),
+      ...(typeof bot.autoApprove === 'boolean' ? { autoApprove: bot.autoApprove } : {}),
+      tools: {
+        deny: mergedDeny,
+        ...(existingRouterAllow.length > 0 ? { routerAllow: existingRouterAllow } : {}),
+      },
+    },
+  });
+  console.log(`[ok] commission isolation: @${bot.handle} tools.deny synced (${existingDeny.length} -> ${mergedDeny.length})`);
 }
 
 // Re-assert lossless settings.json invariants after live API updates
