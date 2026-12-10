@@ -35,6 +35,7 @@ import {
   RECRUITING_CHANNELS_PANEL_ID,
   RECRUITING_CHANNELS_TAB_ID,
   RECRUITING_CHANNELS_TAB_KIND,
+  RECRUITING_COMMISSION_PANEL_ID,
   RECRUITING_REVIEW_PANEL_ID,
   RECRUITING_REVIEW_TAB_ID,
   RECRUITING_REVIEW_TAB_KIND,
@@ -663,6 +664,7 @@ describe('DSH Cordis Host & Client Adapter', () => {
       RECRUITING_CHANNEL_51JOB_PANEL_ID,
       RECRUITING_CHANNEL_BEISEN_PANEL_ID,
       RECRUITING_REVIEW_PANEL_ID,
+      RECRUITING_COMMISSION_PANEL_ID,
       RECRUITING_CHANNELS_PANEL_ID
     ])
     expect(
@@ -674,7 +676,8 @@ describe('DSH Cordis Host & Client Adapter', () => {
       { id: RECRUITING_CHANNEL_ZHILIAN_PANEL_ID, order: 83, label: '智联招聘' },
       { id: RECRUITING_CHANNEL_51JOB_PANEL_ID, order: 84, label: '前程无忧' },
       { id: RECRUITING_CHANNEL_BEISEN_PANEL_ID, order: 85, label: '北森' },
-      { id: RECRUITING_REVIEW_PANEL_ID, order: 86, label: '招聘审阅台' }
+      { id: RECRUITING_REVIEW_PANEL_ID, order: 86, label: '招聘审阅台' },
+      { id: RECRUITING_COMMISSION_PANEL_ID, order: 87, label: '提成中台' }
     ])
     expect(deferredInjects).toEqual([['layout'], ['sidebarRight', 'sidebarRightTabs']])
   })
@@ -732,7 +735,8 @@ describe('DSH Cordis Host & Client Adapter', () => {
       RECRUITING_CHANNEL_ZHILIAN_PANEL_ID,
       RECRUITING_CHANNEL_51JOB_PANEL_ID,
       RECRUITING_CHANNEL_BEISEN_PANEL_ID,
-      RECRUITING_REVIEW_PANEL_ID
+      RECRUITING_REVIEW_PANEL_ID,
+      RECRUITING_COMMISSION_PANEL_ID
     ])
     expect(registeredSlots.filter((s) => s.name === 'main').map((s) => s.key)).toEqual([
       RECRUITING_ZHIYU_PANEL_ID,
@@ -742,6 +746,7 @@ describe('DSH Cordis Host & Client Adapter', () => {
       RECRUITING_CHANNEL_51JOB_PANEL_ID,
       RECRUITING_CHANNEL_BEISEN_PANEL_ID,
       RECRUITING_REVIEW_PANEL_ID,
+      RECRUITING_COMMISSION_PANEL_ID,
       RECRUITING_CHANNELS_PANEL_ID
     ])
     // Right sidebar guide menus ONLY expose zhiyu & review; all 4 recruiting platforms live solely in the left sidebar!

@@ -3,6 +3,7 @@ import { Briefcase, ClipboardCheck, Globe, PanelRight } from 'lucide-react'
 import type { PlatformId } from '../shared/types.js'
 import { BeisenBrowserTab } from './components/BeisenBrowserTab.js'
 import { ChannelBrowserTab } from './components/ChannelBrowserTab.js'
+import { CommissionPlatformTab } from './components/CommissionPlatformTab.js'
 import { RecruitingReviewTab } from './components/RecruitingReviewTab.js'
 import { ZhiyuPlatformTab } from './components/ZhiyuPlatformTab.js'
 import { installBotsPanelCalibrationBridge } from './lib/bots-panel-bridge.js'
@@ -19,6 +20,7 @@ export const RECRUITING_CHANNEL_BOSS_PANEL_ID = 'recruiting-channel-boss'
 export const RECRUITING_CHANNEL_ZHILIAN_PANEL_ID = 'recruiting-channel-zhilian'
 export const RECRUITING_CHANNEL_51JOB_PANEL_ID = 'recruiting-channel-51job'
 export const RECRUITING_CHANNEL_BEISEN_PANEL_ID = 'recruiting-channel-beisen'
+export const RECRUITING_COMMISSION_PANEL_ID = 'recruiting-commission'
 export const RECRUITING_REVIEW_PANEL_ID = 'recruiting-review'
 
 export const RECRUITING_ZHIYU_TAB_ID = '@ciqtek/dsh-plugin-recruiting:zhiyu'
@@ -278,6 +280,40 @@ function SidebarBeisenIcon(): ReactNode {
   )
 }
 
+function SidebarCommissionIcon(): ReactNode {
+  return (
+    <span
+      data-e2e="recruiting-commission-row"
+      style={{ ...SIDEBAR_ICON_WRAPPER_STYLE, color: '#10b981' }}
+      title="提成中台 — 销售提成审核台独立隔离浏览器（persist:dsh-commission）"
+    >
+      <svg width={16} height={16} viewBox="0 0 24 24" aria-hidden="true" fill="none">
+        <rect
+          x="3"
+          y="3"
+          width="18"
+          height="18"
+          rx="4.5"
+          stroke="currentColor"
+          strokeWidth={1.65}
+        />
+        <text
+          x="12"
+          y="12.6"
+          textAnchor="middle"
+          dominantBaseline="central"
+          fill="currentColor"
+          fontSize={10.5}
+          fontWeight={650}
+          fontFamily="system-ui, -apple-system, BlinkMacSystemFont, sans-serif"
+        >
+          提
+        </text>
+      </svg>
+    </span>
+  )
+}
+
 /** 16x16 linear icon for AI recruiting review workbench (`stroke="currentColor"`). */
 function SidebarReviewIcon(): ReactNode {
   return (
@@ -473,6 +509,23 @@ function createMainBeisenTabBody(
   }
 }
 
+function createMainCommissionTabBody(
+  apiClient: RecruitingApiClient
+): ComponentType<DshSidebarTabBodyProps> {
+  return function RecruitingCommissionMainBody(): ReactNode {
+    const browserBridge = useMemo(() => getDshDesktopBrowserBridge(), [])
+
+    return (
+      <div
+        data-e2e={`recruiting-panel-${RECRUITING_COMMISSION_PANEL_ID}-main`}
+        className="dsh-recruiting-root h-full w-full overflow-hidden"
+      >
+        <CommissionPlatformTab apiClient={apiClient} browserBridge={browserBridge} />
+      </div>
+    )
+  }
+}
+
 const LEGACY_REDIRECT_PLATFORM_LINKS: ReadonlyArray<{
   readonly panelId: string
   readonly label: string
@@ -643,6 +696,7 @@ export function apply(ctx: DshClientContext): void {
     RECRUITING_CHANNEL_51JOB_PANEL_ID
   )
   const mainBeisenBody = createMainBeisenTabBody(apiClient)
+  const mainCommissionBody = createMainCommissionTabBody(apiClient)
   const mainLegacyChannelsBody = createMainChannelsTabBody(apiClient)
   const mainReviewBody = createReviewTabBody(apiClient, navState, 'main')
 
@@ -702,6 +756,13 @@ export function apply(ctx: DshClientContext): void {
       label: '招聘审阅台',
       icon: SidebarReviewIcon,
       body: mainReviewBody
+    },
+    {
+      id: RECRUITING_COMMISSION_PANEL_ID,
+      order: 87,
+      label: '提成中台',
+      icon: SidebarCommissionIcon,
+      body: mainCommissionBody
     }
   ]
 

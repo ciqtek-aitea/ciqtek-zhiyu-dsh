@@ -13,6 +13,7 @@ import { BeisenBrowserTab } from '../components/BeisenBrowserTab.js'
 import { BeisenConnectionsPanel } from '../components/BeisenConnectionsPanel.js'
 import { ChannelBrowserTab } from '../components/ChannelBrowserTab.js'
 import { CommissionConnectionsPanel } from '../components/CommissionConnectionsPanel.js'
+import { CommissionPlatformTab } from '../components/CommissionPlatformTab.js'
 import { MobileRelaySettingsCard } from '../components/MobileRelaySettingsCard.js'
 import { RecruitingReviewTab } from '../components/RecruitingReviewTab.js'
 import { ZhiyuPlatformTab } from '../components/ZhiyuPlatformTab.js'
@@ -71,8 +72,11 @@ export type EmbeddedRecruitingView =
   | 'zhilian'
   | '51job'
   | 'beisen'
+  | 'commission'
 
 export type PlatformDotTone = 'online' | 'running' | 'offline'
+
+export type CommissionDotTone = 'loading' | 'green' | 'amber' | 'red'
 
 interface SuiteTileSpec {
   readonly view: Exclude<EmbeddedRecruitingView, 'none'>
@@ -81,6 +85,7 @@ interface SuiteTileSpec {
   readonly order: number
   readonly badgeText?: string
   readonly badgeFontSize?: number
+  readonly accentColor?: string
 }
 
 const SUITE_TILE_SPECS: readonly SuiteTileSpec[] = [
@@ -135,6 +140,15 @@ const SUITE_TILE_SPECS: readonly SuiteTileSpec[] = [
     order: 9,
     badgeText: '森',
     badgeFontSize: 10.5
+  },
+  {
+    view: 'commission',
+    label: '提成中台',
+    title: '销售提成中台 · 高敏薪酬隔离域（独立分区 persist:dsh-commission）',
+    order: 10,
+    badgeText: '提',
+    badgeFontSize: 10.5,
+    accentColor: '#10b981'
   }
 ]
 
@@ -328,6 +342,76 @@ export function resolvePlatformDotTone(
   return 'offline'
 }
 
+export function resolveCommissionPlatformDotTone(
+  status: CommissionStatusResponse | null | undefined,
+  hasLoadedOnce: boolean
+): CommissionDotTone {
+  if (!status) return hasLoadedOnce ? 'red' : 'loading'
+  return status.platform.tone
+}
+
+export function resolveCommissionHorizonDotTone(
+  status: CommissionStatusResponse | null | undefined,
+  hasLoadedOnce: boolean
+): CommissionDotTone {
+  if (!status) return hasLoadedOnce ? 'red' : 'loading'
+  return status.horizon.tone
+}
+
+export function formatCommissionPlatformSummary(
+  status: CommissionStatusResponse | null | undefined,
+  lastError?: string | null
+): string {
+  if (!status) {
+    return lastError
+      ? `状态检查暂不可用（${lastError}，将在下轮自动重试）`
+      : '正在检测销售提成中台凭据状态…'
+  }
+  const p = status.platform
+  if (!p.connected) {
+    return p.message || '尚未连接销售提成中台'
+  }
+  const parts: string[] = []
+  if (p.ownerName) parts.push(p.ownerName)
+  if (p.departments && p.departments.length > 0) {
+    parts.push(p.departments.join('/'))
+  }
+  if (p.daysRemaining !== null) {
+    parts.push(`剩余 ${p.daysRemaining} 天`)
+  } else if (p.remoteVerified) {
+    parts.push('长期有效')
+  }
+  if (parts.length === 0) return p.message
+  const base =
+    p.state === 'expiring_soon'
+      ? `即将到期（${parts.join(' · ')}）`
+      : `已连接（${parts.join(' · ')}）`
+  return p.remoteError ? `${base} · 暂未联网验活` : base
+}
+
+export function formatCommissionStatusTooltip(
+  status: CommissionStatusResponse | null | undefined,
+  options: { forHeader?: boolean; lastError?: string | null } = {}
+): string {
+  const pSummary = formatCommissionPlatformSummary(status, options.lastError)
+  if (options.forHeader) {
+    const hSummary = status
+      ? status.horizon.message
+      : options.lastError
+        ? '状态检查暂不可用（自动重试中）'
+        : '正在检测 Horizon 钥匙串状态…'
+    return `提成中台：${pSummary} ｜ Horizon：${hSummary}（点击直达「连接」管理页）`
+  }
+  return `销售提成中台 · ${pSummary} · 高敏薪酬隔离域（独立分区 persist:dsh-commission）`
+}
+
+function commissionDotColor(tone: CommissionDotTone): string {
+  if (tone === 'loading') return '#8a909b'
+  if (tone === 'green') return '#10b981'
+  if (tone === 'amber') return '#f59e0b'
+  return '#ef4444'
+}
+
 /**
  * Applies CSS-only grid ordering & folding to native `@kadaliao/dsh-bots` tiles inside `nav`
  * WITHOUT detaching or re-parenting any React-owned DOM node.
@@ -351,7 +435,7 @@ export function applyCollapsibleBotsNavLayout(
     const el = nav.querySelector<HTMLElement>(`[${attr}]`)
     if (!el) return
     foldedCount += 1
-    el.style.order = String(10 + idx)
+    el.style.order = String(12 + idx)
     const isActive = el.getAttribute('data-active') === 'true'
     el.style.display = moreExpanded || isActive ? '' : 'none'
   })
@@ -623,7 +707,8 @@ export function EmbeddedRecruitingSuiteOverlay({
   onFocusAiChat,
   onZhiyuAuthChanged,
   onChannelStatusChanged,
-  onBeisenStatusChanged
+  onBeisenStatusChanged,
+  onCommissionStatusChanged
 }: {
   apiClient: RecruitingApiClient
   browserBridge: DesktopBrowserBridge | null
@@ -633,6 +718,7 @@ export function EmbeddedRecruitingSuiteOverlay({
   onZhiyuAuthChanged: (authenticated: boolean) => void
   onChannelStatusChanged?: (status: ChannelSessionStatus) => void
   onBeisenStatusChanged: (payload: BeisenStatusSsePayload) => void
+  onCommissionStatusChanged?: (status: CommissionStatusResponse) => void
 }) {
   const [state, setState] = useState<OverlayViewState>({
     activeView: 'none',
@@ -740,6 +826,15 @@ export function EmbeddedRecruitingSuiteOverlay({
         isActive: active === 'beisen',
         onBeisenStatusChanged
       })
+    ),
+    renderKeepAliveLayer(
+      'commission',
+      createElement(CommissionPlatformTab, {
+        apiClient,
+        browserBridge,
+        isActive: active === 'commission',
+        onStatusChanged: onCommissionStatusChanged
+      })
     )
   )
 }
@@ -818,8 +913,11 @@ export function installBotsPanelCalibrationBridge(
   let commissionTemplateButton: HTMLButtonElement | null = null
   let commissionTemplateCreating = false
   let commissionStatusCache: CommissionStatusResponse | null = null
+  let commissionStatusLoadedOnce = false
+  let commissionStatusLastError: string | null = null
   let commissionStatusFetching = false
   let commissionStatusLoadedAt = 0
+  let lastFocusRefreshAt = 0
   let beisenHeaderButton: HTMLButtonElement | null = null
   let beisenOpenApiDot: HTMLSpanElement | null = null
   let beisenPersonalWebDot: HTMLSpanElement | null = null
@@ -1097,12 +1195,10 @@ export function installBotsPanelCalibrationBridge(
 
   const renderCommissionHeaderPill = () => {
     if (!commissionHeaderButton || !commissionPlatformDot || !commissionHorizonDot) return
-    const pTone = commissionStatusCache?.platform.tone ?? 'red'
-    const hTone = commissionStatusCache?.horizon.tone ?? 'red'
-    const colorOf = (t: 'green' | 'amber' | 'red') =>
-      t === 'green' ? '#10b981' : t === 'amber' ? '#f59e0b' : '#ef4444'
-    commissionPlatformDot.style.background = colorOf(pTone)
-    commissionHorizonDot.style.background = colorOf(hTone)
+    const pTone = resolveCommissionPlatformDotTone(commissionStatusCache, commissionStatusLoadedOnce)
+    const hTone = resolveCommissionHorizonDotTone(commissionStatusCache, commissionStatusLoadedOnce)
+    commissionPlatformDot.style.background = commissionDotColor(pTone)
+    commissionHorizonDot.style.background = commissionDotColor(hTone)
     if (commissionHeaderBadge) {
       const hasUpdate = Boolean(commissionStatusCache?.skill.updateAvailable)
       commissionHeaderBadge.style.display = hasUpdate ? 'inline-flex' : 'none'
@@ -1110,30 +1206,43 @@ export function installBotsPanelCalibrationBridge(
         commissionHeaderBadge.textContent = '技能可更新'
       }
     }
-    const pText = commissionStatusCache?.platform.message ?? '点击查看销售提成中台连接状态'
-    const hText = commissionStatusCache?.horizon.message ?? '点击查看 Horizon 连接状态'
-    const nextTitle = `提成中台：${pText} ｜ Horizon：${hText}（点击直达「连接」管理页）`
+    const nextTitle = formatCommissionStatusTooltip(commissionStatusCache, {
+      forHeader: true,
+      lastError: commissionStatusLastError
+    })
     if (commissionHeaderButton.title !== nextTitle) {
       commissionHeaderButton.title = nextTitle
     }
   }
 
-  const refreshCommissionStatus = (force = false) => {
-    if (!options.apiClient.getCommissionStatus || commissionStatusFetching) return
+  const refreshCommissionStatus = (force = false): Promise<void> => {
+    if (!options.apiClient.getCommissionStatus || commissionStatusFetching) {
+      return Promise.resolve()
+    }
     const nowMs = Date.now()
-    if (!force && commissionStatusLoadedAt > 0 && nowMs - commissionStatusLoadedAt < 15_000) {
-      return
+    if (!force && commissionStatusLoadedAt > 0 && nowMs - commissionStatusLoadedAt < 12_000) {
+      return Promise.resolve()
     }
     commissionStatusFetching = true
-    void options.apiClient
+    return options.apiClient
       .getCommissionStatus(true)
       .then((st) => {
         if (disposed) return
         commissionStatusCache = st
+        commissionStatusLoadedOnce = true
+        commissionStatusLastError = null
         commissionStatusLoadedAt = Date.now()
         renderCommissionHeaderPill()
+        renderBadgeAndDots()
       })
-      .catch(() => undefined)
+      .catch((err) => {
+        if (disposed) return
+        commissionStatusLastError = err instanceof Error ? err.message : String(err)
+        // Keep previously known valid cache if present and do NOT advance commissionStatusLoadedAt
+        // so the next poll or window focus retries immediately.
+        renderCommissionHeaderPill()
+        renderBadgeAndDots()
+      })
       .finally(() => {
         commissionStatusFetching = false
       })
@@ -1208,7 +1317,7 @@ export function installBotsPanelCalibrationBridge(
           dot.style.width = '7px'
           dot.style.height = '7px'
           dot.style.borderRadius = '999px'
-          dot.style.background = '#ef4444'
+          dot.style.background = '#8a909b'
           dot.style.display = 'inline-block'
           const txt = document.createElement('span')
           txt.textContent = label
@@ -1243,7 +1352,7 @@ export function installBotsPanelCalibrationBridge(
         commissionHorizonDot = hItem.dot
         commissionHeaderBadge = badge
         renderCommissionHeaderPill()
-        refreshCommissionStatus(false)
+        void refreshCommissionStatus(true)
       }
     }
 
@@ -1269,8 +1378,11 @@ export function installBotsPanelCalibrationBridge(
         initialStatus: commissionStatusCache,
         onStatusChange: (st) => {
           commissionStatusCache = st
+          commissionStatusLoadedOnce = true
+          commissionStatusLastError = null
           commissionStatusLoadedAt = Date.now()
           renderCommissionHeaderPill()
+          renderBadgeAndDots()
         }
       })
     )
@@ -1408,7 +1520,7 @@ export function installBotsPanelCalibrationBridge(
           dot.style.width = '7px'
           dot.style.height = '7px'
           dot.style.borderRadius = '999px'
-          dot.style.background = '#ef4444'
+          dot.style.background = '#8a909b'
           dot.style.display = 'inline-block'
           const txt = document.createElement('span')
           txt.textContent = label
@@ -1492,7 +1604,7 @@ export function installBotsPanelCalibrationBridge(
     btn.setAttribute(BOTS_COMMISSION_TEMPLATE_ATTR, 'true')
     btn.textContent = '销售提成专员（内置模板 · 独立工作区）'
     btn.title =
-      '一键创建/升级「销售提成专员 @commission」：配置独立文件工作区 sales-commission、屏蔽 33 个招聘工具并关联中台一体化技能'
+      '一键创建/升级「销售提成专员 @commission」：配置独立文件工作区 sales-commission、屏蔽全部招聘工具并关联中台一体化技能'
     btn.style.display = 'inline-flex'
     btn.style.alignItems = 'center'
     btn.style.gap = '6px'
@@ -1742,6 +1854,23 @@ export function installBotsPanelCalibrationBridge(
             ? '签名策略漂移，请检查'
             : '未登录或已过期，点击登录北森'
     setDot('beisen', beisenTone, beisenSuffix)
+
+    const commDot = dotSpans.get('commission')
+    const commBtn = tileButtons.get('commission')
+    if (commDot) {
+      const commTone = resolveCommissionPlatformDotTone(
+        commissionStatusCache,
+        commissionStatusLoadedOnce
+      )
+      commDot.style.background = commissionDotColor(commTone)
+      commDot.style.opacity = commTone === 'loading' ? '0.65' : '0.95'
+    }
+    if (commBtn) {
+      commBtn.title = formatCommissionStatusTooltip(commissionStatusCache, {
+        forHeader: false,
+        lastError: commissionStatusLastError
+      })
+    }
   }
 
   const refreshLiveStatuses = async () => {
@@ -1803,10 +1932,15 @@ export function installBotsPanelCalibrationBridge(
       )
     }
 
+    if (options.apiClient.getCommissionStatus) {
+      tasks.push(refreshCommissionStatus(true))
+    }
+
     await Promise.all(tasks)
     if (!disposed) {
       renderBadgeAndDots()
       renderBeisenHeaderPill()
+      renderCommissionHeaderPill()
     }
   }
 
@@ -1952,7 +2086,10 @@ export function installBotsPanelCalibrationBridge(
       const iconWrap = document.createElement('span')
       iconWrap.style.display = 'inline-flex'
       iconWrap.style.flex = 'none'
-      iconWrap.style.color = 'currentColor'
+      iconWrap.style.color = spec.accentColor ?? 'currentColor'
+      if (spec.view === 'commission') {
+        btn.setAttribute('data-commission-domain-tile', 'true')
+      }
       iconWrap.append(buildTileIcon(spec))
 
       const labelSpan = document.createElement('span')
@@ -1990,8 +2127,8 @@ export function installBotsPanelCalibrationBridge(
         dot.style.width = '7px'
         dot.style.height = '7px'
         dot.style.borderRadius = '999px'
-        dot.style.background = '#e5484d'
-        dot.style.opacity = '0.85'
+        dot.style.background = spec.view === 'commission' ? '#8a909b' : '#e5484d'
+        dot.style.opacity = spec.view === 'commission' ? '0.65' : '0.85'
         btn.append(dot)
         dotSpans.set(spec.view, dot)
       }
@@ -2010,7 +2147,7 @@ export function installBotsPanelCalibrationBridge(
     moreBtn.className = 'dshb-row'
     moreBtn.setAttribute(BOTS_MORE_TOGGLE_ATTR, 'true')
     moreBtn.style.gridColumn = '1 / -1'
-    moreBtn.style.order = '9'
+    moreBtn.style.order = '11'
     moreBtn.style.padding = '4px 8px'
     moreBtn.style.minHeight = '26px'
     moreBtn.style.marginTop = '2px'
@@ -2035,7 +2172,7 @@ export function installBotsPanelCalibrationBridge(
     cliBtn.className = 'dshb-row'
     cliBtn.setAttribute(BOTS_CLI_UPDATE_ATTR, 'true')
     cliBtn.style.gridColumn = '1 / -1'
-    cliBtn.style.order = '16'
+    cliBtn.style.order = '17'
     cliBtn.style.padding = '5px 8px'
     cliBtn.style.minHeight = '28px'
     cliBtn.style.fontSize = '11.5px'
@@ -2164,6 +2301,14 @@ export function installBotsPanelCalibrationBridge(
           }
           renderBadgeAndDots()
           renderBeisenHeaderPill()
+        },
+        onCommissionStatusChanged: (st) => {
+          commissionStatusCache = st
+          commissionStatusLoadedOnce = true
+          commissionStatusLastError = null
+          commissionStatusLoadedAt = Date.now()
+          renderBadgeAndDots()
+          renderCommissionHeaderPill()
         }
       })
     )
@@ -2305,10 +2450,23 @@ export function installBotsPanelCalibrationBridge(
     if (mountedPanel) void refreshLiveStatuses()
   }, 25_000)
 
+  const handleWindowFocusOrVisible = () => {
+    if (disposed || !mountedPanel) return
+    if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return
+    const nowMs = Date.now()
+    if (nowMs - lastFocusRefreshAt < 3_000) return
+    lastFocusRefreshAt = nowMs
+    void refreshCommissionStatus(true)
+  }
+  window.addEventListener('focus', handleWindowFocusOrVisible)
+  document.addEventListener('visibilitychange', handleWindowFocusOrVisible)
+
   scanDom()
 
   return () => {
     disposed = true
+    window.removeEventListener('focus', handleWindowFocusOrVisible)
+    document.removeEventListener('visibilitychange', handleWindowFocusOrVisible)
     observer?.disconnect()
     if (pollTimer) clearInterval(pollTimer)
     pollTimer = null

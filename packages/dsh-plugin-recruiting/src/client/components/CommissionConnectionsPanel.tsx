@@ -349,7 +349,7 @@ export function CommissionConnectionsPanel({
                       kind: 'ok',
                       text: res?.restartRequired
                         ? `已为 @${res.handle} 配置独立工作目录（sales-commission）并屏蔽全部 ${res.deniedToolCount} 个招聘工具；重启一次客户端后新建话题即彻底切入新目录。`
-                        : `已补齐 @${res?.handle ?? 'commission'} 的独立工作目录与 ${res?.deniedToolCount ?? 33} 项招聘工具隔离。`
+                        : `已补齐 @${res?.handle ?? 'commission'} 的独立工作目录与 ${res?.deniedToolCount ?? ws?.totalRecruitingToolCount ?? 0} 项招聘工具隔离。`
                     })
                     await refresh(true)
                   })
@@ -390,7 +390,7 @@ export function CommissionConnectionsPanel({
           </div>
           <div style={{ display: 'flex', gap: 12, flexWrap: 'wrap', marginTop: 4 }}>
             <span>
-              招聘工具屏蔽：{ws?.deniedRecruitingToolCount ?? 0}/{ws?.totalRecruitingToolCount ?? 33}
+              招聘工具屏蔽：{ws?.deniedRecruitingToolCount ?? 0}/{ws?.totalRecruitingToolCount ?? 0}
             </span>
             <span>技能关联：{ws?.skillLinked ? '已关联 sales-commission-ai-rules' : '未关联'}</span>
             <span>
@@ -437,7 +437,14 @@ export function CommissionConnectionsPanel({
                 绑定账号：<strong>{status.platform.ownerName}</strong>
                 {status.platform.expiresAt
                   ? ` · 有效期至 ${formatDateShort(status.platform.expiresAt)}`
-                  : ''}
+                  : status.platform.remoteVerified && status.platform.connected
+                    ? ' · 长期有效'
+                    : ''}
+              </div>
+            ) : null}
+            {status?.platform.departments && status.platform.departments.length > 0 ? (
+              <div style={{ marginTop: 2 }} data-commission-platform-departments="true">
+                负责部门：{status.platform.departments.join(' / ')}
               </div>
             ) : null}
           </div>

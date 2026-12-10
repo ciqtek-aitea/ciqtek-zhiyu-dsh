@@ -159,6 +159,12 @@ except Exception as exc:
     sys.exit(1)
 `
 
+interface PrefetchedCommissionCredential {
+  loaded: true
+  cred: StoredCommissionKeyringEntry | null
+  error?: unknown
+}
+
 export interface CommissionCommandResult {
   exitCode: number
   stdout: string
@@ -969,7 +975,8 @@ export class CommissionRuntimeManager {
 
   async getPlatformStatus(
     runtime: CommissionPythonRuntimeView,
-    verifyRemote = true
+    verifyRemote = true,
+    prefetchedCred?: PrefetchedCommissionCredential
   ): Promise<CommissionPlatformStatusView> {
     if (!runtime.available) {
       return {
@@ -994,7 +1001,14 @@ export class CommissionRuntimeManager {
 
     let cred: StoredCommissionKeyringEntry | null = null
     try {
-      cred = await this.readCommissionCredential(runtime)
+      if (prefetchedCred?.loaded) {
+        if (prefetchedCred.error !== undefined) {
+          throw prefetchedCred.error
+        }
+        cred = prefetchedCred.cred
+      } else {
+        cred = await this.readCommissionCredential(runtime)
+      }
     } catch (err) {
       const msg = err instanceof Error ? redactSecrets(err.message) : String(err)
       return {
@@ -1080,12 +1094,16 @@ export class CommissionRuntimeManager {
         const role = typeof res.json.role === 'string' ? res.json.role : null
         const deviceId = typeof res.json.device === 'string' ? res.json.device : null
         const departments = Array.isArray(res.json.departments)
-          ? res.json.departments.map(String).filter(Boolean)
+          ? res.json.departments.map((d) => String(d).trim()).filter(Boolean)
           : []
-        const expiresAt =
-          (typeof res.json.expiresAt === 'string' && res.json.expiresAt.trim()) ||
-          cred.expiresAt ||
-          null
+        const hasServerExpiresAt = Object.prototype.hasOwnProperty.call(res.json, 'expiresAt')
+        const expiresAt = hasServerExpiresAt
+          ? typeof res.json.expiresAt === 'string' && res.json.expiresAt.trim()
+            ? res.json.expiresAt.trim()
+            : res.json.expiresAt === null
+              ? null
+              : cred.expiresAt || null
+          : cred.expiresAt || null
         const days = computeDaysRemaining(expiresAt, nowMs)
         const isExpired = days !== null && days <= 0
         const isExpiring = !isExpired && days !== null && days <= EXPIRING_SOON_DAYS
@@ -1793,7 +1811,8 @@ export class CommissionRuntimeManager {
 
   async getSkillBundleStatus(
     runtime: CommissionPythonRuntimeView,
-    verifyRemote = true
+    verifyRemote = true,
+    prefetchedCred?: PrefetchedCommissionCredential
   ): Promise<CommissionSkillBundleStatusView> {
     const installDir = this.getSkillInstallDir()
     const local = this.readLocalSkillState()
@@ -1821,7 +1840,14 @@ export class CommissionRuntimeManager {
 
     let cred: StoredCommissionKeyringEntry | null = null
     try {
-      cred = await this.readCommissionCredential(runtime)
+      if (prefetchedCred?.loaded) {
+        if (prefetchedCred.error !== undefined) {
+          return base
+        }
+        cred = prefetchedCred.cred
+      } else {
+        cred = await this.readCommissionCredential(runtime)
+      }
     } catch {
       return base
     }
@@ -1843,11 +1869,19 @@ export class CommissionRuntimeManager {
           typeof res.json.sizeBytes === 'number' ? res.json.sizeBytes : null
         const remoteFileCount =
           typeof res.json.fileCount === 'number' ? res.json.fileCount : null
+        const normalizedLocalVer = local.version?.trim().replace(/^v/i, '') || null
+        const normalizedRemoteVer = remoteVersion?.trim().replace(/^v/i, '') || null
+        const versionMatchesWithoutLocalSha =
+          !local.sha256 &&
+          Boolean(normalizedLocalVer && normalizedRemoteVer) &&
+          normalizedLocalVer === normalizedRemoteVer
         const updateAvailable =
           remoteAvailable &&
           Boolean(remoteSha256) &&
           (!local.installed ||
-            (local.sha256 ? local.sha256.toLowerCase() !== remoteSha256 : true))
+            (local.sha256
+              ? local.sha256.toLowerCase() !== remoteSha256
+              : !versionMatchesWithoutLocalSha))
 
         return {
           ...base,
@@ -2466,10 +2500,21 @@ export class CommissionRuntimeManager {
 
   async getStatus(verifyRemote = true): Promise<CommissionStatusResponse> {
     const runtime = await this.detectPythonRuntime()
+    // Read the commission keyring credential ONCE and share it between platform verification
+    // and skill-bundle metadata lookup to avoid redundant concurrent `uv` subprocess spawns.
+    let prefetchedCred: PrefetchedCommissionCredential | undefined
+    if (runtime.available) {
+      try {
+        const cred = await this.readCommissionCredential(runtime)
+        prefetchedCred = { loaded: true, cred }
+      } catch (error) {
+        prefetchedCred = { loaded: true, cred: null, error }
+      }
+    }
     const [platform, horizon, skill] = await Promise.all([
-      this.getPlatformStatus(runtime, verifyRemote),
+      this.getPlatformStatus(runtime, verifyRemote, prefetchedCred),
       this.getHorizonStatus(runtime),
-      this.getSkillBundleStatus(runtime, verifyRemote)
+      this.getSkillBundleStatus(runtime, verifyRemote, prefetchedCred)
     ])
     const workspace = this.getWorkspaceIsolationStatus()
 

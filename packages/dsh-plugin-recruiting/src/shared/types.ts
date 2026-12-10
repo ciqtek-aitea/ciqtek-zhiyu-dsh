@@ -22,6 +22,14 @@ export type BeisenBrowserChannelId = 'beisen'
 
 export const BEISEN_BROWSER_PARTITION = 'persist:dsh-recruit-beisen' as const
 
+/**
+ * Physically isolated Chromium storage partition for the Sales Commission Platform
+ * (`https://commission.ciqtek.com`). Deliberately separate from `RecruitingBrowserPartition`,
+ * `PlatformId`, and `RECRUIT_SNAPSHOT_PARTITION_DOMAINS` (never snapshotted, never locked by
+ * recruiting AI mutex).
+ */
+export const COMMISSION_BROWSER_PARTITION = 'persist:dsh-commission' as const
+
 export type BrowserPartitionChannelId = PlatformId | BeisenBrowserChannelId
 
 export type RecruitingBrowserPartition =
