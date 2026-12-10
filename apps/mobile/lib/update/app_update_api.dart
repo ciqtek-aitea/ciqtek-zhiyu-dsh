@@ -59,6 +59,7 @@ class HttpAppUpdateApi implements AppUpdateApi {
     http.Client? client,
     this.readOneIdAccessToken,
     this.refreshOneIdSession,
+    this.refreshOneIdSessionForToken,
   })  : _base = baseUrl.replaceAll(RegExp(r'/+$'), ''),
         _client = client ?? http.Client();
 
@@ -66,6 +67,7 @@ class HttpAppUpdateApi implements AppUpdateApi {
   final http.Client _client;
   final Future<String?> Function()? readOneIdAccessToken;
   final Future<bool> Function()? refreshOneIdSession;
+  final Future<bool> Function({String? failedAccessToken})? refreshOneIdSessionForToken;
 
   static const Duration _timeout = Duration(seconds: 15);
   static const Duration _downloadConnectTimeout = Duration(seconds: 30);
@@ -82,9 +84,12 @@ class HttpAppUpdateApi implements AppUpdateApi {
     Future<http.Response> Function(Map<String, String> headers) send,
   ) async {
     var headers = await _authHeaders();
+    final usedAccessToken = headers['X-OneID-Access'];
     var res = await send(headers);
-    if (res.statusCode == 401 && refreshOneIdSession != null) {
-      final refreshed = await refreshOneIdSession!();
+    if (res.statusCode == 401 && (refreshOneIdSessionForToken != null || refreshOneIdSession != null)) {
+      final refreshed = refreshOneIdSessionForToken != null
+          ? await refreshOneIdSessionForToken!(failedAccessToken: usedAccessToken)
+          : await refreshOneIdSession!();
       if (refreshed) {
         headers = await _authHeaders();
         res = await send(headers);

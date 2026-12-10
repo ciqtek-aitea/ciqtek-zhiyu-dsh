@@ -7,6 +7,7 @@ import 'package:dsh_bots/state/providers.dart';
 import 'package:dsh_bots/state/recruiting_state.dart';
 import 'package:dsh_bots/transport/link.dart';
 import 'package:dsh_bots/ui/app.dart';
+import 'package:dsh_bots/ui/webview_sso_helper.dart';
 import 'package:dsh_bots/ui/zhiyu_embed_view.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -459,6 +460,119 @@ void main() {
     expect(webHostCreateCount, 1);
 
     await tester.pumpWidget(const SizedBox());
+  });
+
+  group('OneID callback JSON error detection & Zhiyu WebView recovery', () {
+    test('parseOneIdCallbackJsonError parses Android quoted & raw transaction cookie JSON errors', () {
+      const rawJson = '{"error":"invalid_request","error_description":"认证事务 Cookie 为必填参数"}';
+      const androidQuoted = '"{\\"error\\":\\"invalid_request\\",\\"error_description\\":\\"认证事务 Cookie 为必填参数\\"}"';
+
+      for (final sample in [rawJson, androidQuoted]) {
+        final parsed = parseOneIdCallbackJsonError(sample);
+        expect(parsed, isNotNull);
+        expect(parsed!.error, 'invalid_request');
+        expect(parsed.errorDescription, '认证事务 Cookie 为必填参数');
+        expect(parsed.isRecoverableTransactionError, isTrue);
+        expect(parsed.displayMessage, contains('认证事务 Cookie 为必填参数'));
+        expect(parsed.displayMessage, isNot(contains('{"error"')));
+      }
+
+      expect(parseOneIdCallbackJsonError('<html><body>Login</body></html>'), isNull);
+      expect(parseOneIdCallbackJsonError('{"ok":true}'), isNull);
+      expect(parseOneIdCallbackJsonError(null), isNull);
+
+      expect(
+        isOneIdAuthCallbackUri(Uri.parse('https://oneid.ciqtek.com/auth/dingtalk/callback?authCode=123')),
+        isTrue,
+      );
+      expect(
+        isOneIdAuthCallbackUri(Uri.parse('https://oneid.ciqtek.com/oauth2/authorize')),
+        isFalse,
+      );
+      expect(
+        isOneIdAuthCallbackUri(Uri.parse('https://evil.example.com/auth/dingtalk/callback')),
+        isFalse,
+      );
+    });
+
+    testWidgets('ZhiyuEmbedView shows upgrade SSO tip on auth host, clears after returning, and restarts home on callback error retry', (tester) async {
+      const c = Computer(id: 'c1', name: 'HR Mac', kind: ComputerKind.tailscale, host: 'gw.example.com', port: 443);
+      final store = await storeWith([c]);
+      await store.write(OneIdAuthNotifier.accessTokenKey, 'restored-v120-token');
+      await store.write(OneIdAuthNotifier.refreshTokenKey, 'restored-v120-refresh');
+      final fakeCtrl = _FakeZhiyuHostController();
+      final oneIdApi = _FakeOneIdApi();
+      final fakeHarness = FakeApi(sampleState());
+      fakeHarness.gets['recruiting/batches'] = () => {'ok': true, 'data': {'batches': []}};
+
+      void Function(Uri)? emitUrlChanged;
+      void Function(String)? emitLoadError;
+
+      tester.view.physicalSize = const Size(1170, 2532);
+      tester.view.devicePixelRatio = 3;
+      addTearDown(tester.view.reset);
+
+      await tester.pumpWidget(ProviderScope(
+        retry: (_, _) => null,
+        overrides: [
+          prefsProvider.overrideWithValue(store),
+          secretsProvider.overrideWithValue(store),
+          connectorProvider.overrideWithValue((computer, s) async => FakeLink(fakeHarness)),
+          oneIdAuthBaseUrlProvider.overrideWithValue('https://gw.example.com/dshbots-gw'),
+          oneIdAuthApiProvider.overrideWithValue(oneIdApi),
+          oneIdAuthLinkProvider.overrideWithValue(null),
+          zhiyuWebUrlProvider.overrideWithValue('https://zhiyu.example.com/m/'),
+          zhiyuWebHostBuilderProvider.overrideWithValue(
+            (
+              context, {
+              required initialUri,
+              required configuredBase,
+              required onControllerReady,
+              required onUrlChanged,
+              required onProgressChanged,
+              required onBlockedNavigation,
+              required onLoadError,
+            }) {
+              onControllerReady(fakeCtrl);
+              emitUrlChanged = onUrlChanged;
+              emitLoadError = onLoadError;
+              return Center(child: Text('ZHIYU_RECOVERY_HOST:${initialUri.toString()}'));
+            },
+          ),
+        ],
+        child: const DshBotsApp(),
+      ));
+      await settle(tester);
+
+      // Navigate to Tab 2 (Calibration) -> Zhiyu segment
+      await tester.tap(find.text('Calibration'));
+      await settle(tester);
+      await tester.tap(find.text('Zhiyu'));
+      await settle(tester);
+
+      // 1. Upgraded session has webViewSsoSeeded == false; redirecting to oneid.ciqtek.com shows tip banner.
+      emitUrlChanged!(Uri.parse('https://oneid.ciqtek.com/auth/dingtalk/callback?authCode=abc'));
+      await settle(tester);
+      expect(find.byKey(const Key('zhiyu_webview_sso_tip_banner')), findsOneWidget);
+
+      // 2. Callback JSON error triggers friendly error view; tapping Retry restarts from Zhiyu home URL
+      //    (NOT reloading the broken /auth/dingtalk/callback URL!).
+      emitLoadError!('国仪 OneID 认证回调异常（认证事务 Cookie 为必填参数），请点击重试重新发起登录。');
+      await settle(tester);
+      expect(find.textContaining('认证事务 Cookie 为必填参数'), findsOneWidget);
+      await tester.tap(find.byType(FilledButton).last);
+      await settle(tester);
+      expect(fakeCtrl.reloads, 0);
+      expect(fakeCtrl.loaded.last.toString(), 'https://zhiyu.example.com/m/');
+
+      // 3. After completing login and returning to zhiyu.example.com/m/, webViewSsoSeeded is recorded.
+      emitUrlChanged!(Uri.parse('https://zhiyu.example.com/m/'));
+      await settle(tester);
+      expect(find.byKey(const Key('zhiyu_webview_sso_tip_banner')), findsNothing);
+      expect(await store.read(OneIdAuthNotifier.webViewSsoSeededKey), '1');
+
+      await tester.pumpWidget(const SizedBox());
+    });
   });
 }
 

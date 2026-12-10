@@ -309,6 +309,18 @@ enum OneIdAuthStatus {
   error,
 }
 
+/// Outcome of a gateway OneID session refresh attempt.
+enum OneIdRefreshOutcome {
+  /// Session was refreshed (or already rotated by another concurrent caller); safe to retry the API call.
+  refreshed,
+
+  /// Gateway explicitly rejected/revoked the session (401/403); local credentials have been cleared.
+  revoked,
+
+  /// Network blip, timeout, or upstream 5xx (`oneid_unavailable`); local credentials remain intact.
+  transientError,
+}
+
 class OneIdAuthState {
   const OneIdAuthState({
     required this.status,
@@ -319,6 +331,8 @@ class OneIdAuthState {
     this.pendingAuthorizeUrl = '',
     this.pendingMode = '',
     this.usingExternalBrowser = false,
+    this.sessionEpoch = 0,
+    this.webViewSsoSeeded = false,
   });
 
   final OneIdAuthStatus status;
@@ -329,6 +343,8 @@ class OneIdAuthState {
   final String pendingAuthorizeUrl;
   final String pendingMode;
   final bool usingExternalBrowser;
+  final int sessionEpoch;
+  final bool webViewSsoSeeded;
 
   bool get isGateOpen => status == OneIdAuthStatus.disabled || status == OneIdAuthStatus.authenticated;
 
@@ -353,6 +369,8 @@ class OneIdAuthState {
     String? pendingAuthorizeUrl,
     String? pendingMode,
     bool? usingExternalBrowser,
+    int? sessionEpoch,
+    bool? webViewSsoSeeded,
   }) =>
       OneIdAuthState(
         status: status ?? this.status,
@@ -363,6 +381,8 @@ class OneIdAuthState {
         pendingAuthorizeUrl: pendingAuthorizeUrl ?? this.pendingAuthorizeUrl,
         pendingMode: pendingMode ?? this.pendingMode,
         usingExternalBrowser: usingExternalBrowser ?? this.usingExternalBrowser,
+        sessionEpoch: sessionEpoch ?? this.sessionEpoch,
+        webViewSsoSeeded: webViewSsoSeeded ?? this.webViewSsoSeeded,
       );
 }
 
@@ -371,14 +391,17 @@ class OneIdAuthNotifier extends Notifier<OneIdAuthState> {
   static const accessTokenKey = 'oneid.access_token';
   static const refreshTokenKey = 'oneid.refresh_token';
   static const userKey = 'oneid.user';
+  static const webViewSsoSeededKey = 'oneid.webview_sso_seeded';
 
   StreamSubscription<Uri>? _linkSub;
   OneIdPendingLogin? _pending;
   Timer? _silentTimeoutTimer;
-  Future<bool>? _refreshInFlight;
+  Future<OneIdRefreshOutcome>? _refreshInFlight;
   bool _bootstrapped = false;
   bool _checkingPending = false;
+  bool _pendingCompletedInWebView = false;
 
+  Prefs get _prefs => ref.read(prefsProvider);
   Secrets get _secrets => ref.read(secretsProvider);
   OneIdAuthApi? get _api => ref.read(oneIdAuthApiProvider);
 
@@ -395,6 +418,7 @@ class OneIdAuthNotifier extends Notifier<OneIdAuthState> {
     _refreshInFlight = null;
     _bootstrapped = false;
     _checkingPending = false;
+    _pendingCompletedInWebView = false;
     if (base.isEmpty) {
       return const OneIdAuthState(status: OneIdAuthStatus.disabled);
     }
@@ -423,6 +447,15 @@ class OneIdAuthNotifier extends Notifier<OneIdAuthState> {
     await _secrets.write(accessTokenKey, null);
     await _secrets.write(refreshTokenKey, null);
     await _secrets.write(userKey, null);
+    await _prefs.write(webViewSsoSeededKey, null);
+  }
+
+  /// Marks that the shared in-app WebView cookie jar has completed a OneID/Zhiyu session.
+  Future<void> markWebViewSsoSeeded() async {
+    await _prefs.write(webViewSsoSeededKey, '1');
+    if (ref.mounted && !state.webViewSsoSeeded) {
+      state = state.copyWith(webViewSsoSeeded: true);
+    }
   }
 
   String _humanReason(String reason) => switch (reason) {
@@ -458,7 +491,17 @@ class OneIdAuthNotifier extends Notifier<OneIdAuthState> {
         if (!ref.mounted) return;
         if (me.ok && me.user != null) {
           await _secrets.write(userKey, jsonEncode(me.user!.toJson()));
-          state = state.copyWith(status: OneIdAuthStatus.authenticated, user: me.user, message: '', busy: false);
+          final seeded = (await _prefs.read(webViewSsoSeededKey)) == '1';
+          if (!ref.mounted) return;
+          final nextEpoch = state.status == OneIdAuthStatus.authenticated ? state.sessionEpoch : state.sessionEpoch + 1;
+          state = state.copyWith(
+            status: OneIdAuthStatus.authenticated,
+            user: me.user,
+            message: '',
+            busy: false,
+            sessionEpoch: nextEpoch,
+            webViewSsoSeeded: seeded,
+          );
           return;
         }
         if (me.statusCode == 403 && me.reason == 'user_disabled') {
@@ -493,7 +536,25 @@ class OneIdAuthNotifier extends Notifier<OneIdAuthState> {
             refreshToken: refreshed.refreshToken!,
             user: refreshed.user!,
           );
-          state = state.copyWith(status: OneIdAuthStatus.authenticated, user: refreshed.user, message: '', busy: false);
+          final seeded = (await _prefs.read(webViewSsoSeededKey)) == '1';
+          if (!ref.mounted) return;
+          final nextEpoch = state.status == OneIdAuthStatus.authenticated ? state.sessionEpoch : state.sessionEpoch + 1;
+          state = state.copyWith(
+            status: OneIdAuthStatus.authenticated,
+            user: refreshed.user,
+            message: '',
+            busy: false,
+            sessionEpoch: nextEpoch,
+            webViewSsoSeeded: seeded,
+          );
+          return;
+        }
+        if (refreshed.statusCode >= 500 || refreshed.statusCode == 429 || refreshed.reason == 'oneid_unavailable') {
+          state = state.copyWith(
+            status: OneIdAuthStatus.error,
+            message: _humanReason('oneid_unavailable'),
+            busy: false,
+          );
           return;
         }
         await _clearOneIdSecrets();
@@ -534,6 +595,7 @@ class OneIdAuthNotifier extends Notifier<OneIdAuthState> {
     final isSilent = mode == 'silent';
     final useInAppWebView = ref.read(oneIdUseInAppWebViewProvider);
     _cancelSilentTimer();
+    _pendingCompletedInWebView = false;
     state = state.copyWith(
       status: isSilent ? OneIdAuthStatus.checking : state.status,
       busy: true,
@@ -660,6 +722,7 @@ class OneIdAuthNotifier extends Notifier<OneIdAuthState> {
     final uri = Uri.tryParse(url);
     if (uri == null) return;
     _cancelSilentTimer();
+    _pendingCompletedInWebView = false;
     final launched = await ref.read(oneIdUrlLauncherProvider)(uri);
     if (!ref.mounted) return;
     if (launched) {
@@ -689,14 +752,15 @@ class OneIdAuthNotifier extends Notifier<OneIdAuthState> {
     );
   }
 
-  void _onDeepLink(Uri uri) => handleCallbackUri(uri);
+  void _onDeepLink(Uri uri) => handleCallbackUri(uri, fromInAppWebView: false);
 
   /// Processes a `dshbots://oneid?status=...` callback intercepted by either the in-app WebView
   /// or an OS deep link returning from the external browser / DingTalk app.
-  void handleCallbackUri(Uri uri) {
+  void handleCallbackUri(Uri uri, {bool fromInAppWebView = false}) {
     if (!ref.mounted) return;
     if (uri.scheme.toLowerCase() != 'dshbots' || uri.host.toLowerCase() != 'oneid') return;
     _cancelSilentTimer();
+    _pendingCompletedInWebView = fromInAppWebView && !state.usingExternalBrowser;
     final cbStatus = (uri.queryParameters['status'] ?? '').trim();
     if (cbStatus == 'login_required') {
       _pending = null;
@@ -734,8 +798,12 @@ class OneIdAuthNotifier extends Notifier<OneIdAuthState> {
         case 'authorized':
           _cancelSilentTimer();
           _pending = null;
+          final seededInWebView = _pendingCompletedInWebView;
+          _pendingCompletedInWebView = false;
           if (r.accessToken != null && r.refreshToken != null && r.user != null) {
             await _saveSession(accessToken: r.accessToken!, refreshToken: r.refreshToken!, user: r.user!);
+            await _prefs.write(webViewSsoSeededKey, seededInWebView ? '1' : null);
+            if (!ref.mounted) return;
             state = state.copyWith(
               status: OneIdAuthStatus.authenticated,
               user: r.user,
@@ -744,6 +812,8 @@ class OneIdAuthNotifier extends Notifier<OneIdAuthState> {
               pendingAuthorizeUrl: '',
               pendingMode: '',
               usingExternalBrowser: false,
+              sessionEpoch: state.sessionEpoch + 1,
+              webViewSsoSeeded: seededInWebView,
             );
           } else {
             state = state.copyWith(
@@ -812,40 +882,56 @@ class OneIdAuthNotifier extends Notifier<OneIdAuthState> {
   }
 
   /// Attempts a single-flight refresh-token exchange when a protected API returns `401 ONEID_SESSION_REQUIRED`.
-  /// Concurrent callers reuse the in-flight request to prevent `refresh_token_replayed` revocations.
-  /// Returns `true` if a fresh session was obtained; otherwise clears OneID secrets & caches and returns `false`.
-  Future<bool> refreshIfNeeded() {
+  ///
+  /// - Concurrent callers reuse the in-flight request to prevent `refresh_token_replayed` revocations.
+  /// - If [failedAccessToken] was already rotated by a just-completed refresh, returns
+  ///   [OneIdRefreshOutcome.refreshed] immediately without issuing a duplicate `/auth/refresh`.
+  /// - Transient network/5xx errors return [OneIdRefreshOutcome.transientError] WITHOUT clearing local tokens.
+  Future<OneIdRefreshOutcome> refreshSession({String? failedAccessToken}) {
     final inFlight = _refreshInFlight;
     if (inFlight != null) return inFlight;
-    final completer = Completer<bool>();
+    final completer = Completer<OneIdRefreshOutcome>();
     final future = completer.future;
     _refreshInFlight = future;
     unawaited(
-      _doRefreshIfNeeded().then(
-        (ok) {
+      _doRefreshSession(failedAccessToken: failedAccessToken).then(
+        (outcome) {
           if (identical(_refreshInFlight, future)) _refreshInFlight = null;
-          if (!completer.isCompleted) completer.complete(ok);
+          if (!completer.isCompleted) completer.complete(outcome);
         },
         onError: (Object _, StackTrace _) {
           if (identical(_refreshInFlight, future)) _refreshInFlight = null;
-          if (!completer.isCompleted) completer.complete(false);
+          if (!completer.isCompleted) completer.complete(OneIdRefreshOutcome.transientError);
         },
       ),
     );
     return future;
   }
 
-  Future<bool> _doRefreshIfNeeded() async {
+  /// Convenience boolean wrapper around [refreshSession].
+  Future<bool> refreshIfNeeded({String? failedAccessToken}) async =>
+      (await refreshSession(failedAccessToken: failedAccessToken)) == OneIdRefreshOutcome.refreshed;
+
+  Future<OneIdRefreshOutcome> _doRefreshSession({String? failedAccessToken}) async {
     final api = _api;
-    if (api == null || !ref.mounted) return false;
+    if (api == null || !ref.mounted) return OneIdRefreshOutcome.revoked;
+
+    final failed = (failedAccessToken ?? '').trim();
+    if (failed.isNotEmpty && state.status == OneIdAuthStatus.authenticated) {
+      final currentAccess = (await _secrets.read(accessTokenKey) ?? '').trim();
+      if (currentAccess.isNotEmpty && currentAccess != failed) {
+        return OneIdRefreshOutcome.refreshed;
+      }
+    }
+
     final refreshToken = (await _secrets.read(refreshTokenKey) ?? '').trim();
     if (refreshToken.isEmpty) {
       await handleSessionRevoked();
-      return false;
+      return OneIdRefreshOutcome.revoked;
     }
     try {
       final refreshed = await api.refresh(refreshToken);
-      if (!ref.mounted) return false;
+      if (!ref.mounted) return OneIdRefreshOutcome.transientError;
       if (refreshed.ok &&
           refreshed.accessToken != null &&
           refreshed.refreshToken != null &&
@@ -861,22 +947,30 @@ class OneIdAuthNotifier extends Notifier<OneIdAuthState> {
           message: '',
           busy: false,
         );
-        return true;
+        return OneIdRefreshOutcome.refreshed;
+      }
+      final isTransient = refreshed.statusCode == 0 ||
+          refreshed.statusCode >= 500 ||
+          refreshed.statusCode == 429 ||
+          refreshed.reason == 'oneid_unavailable';
+      if (isTransient) {
+        return OneIdRefreshOutcome.transientError;
       }
       final disabled = refreshed.statusCode == 403 && refreshed.reason == 'user_disabled';
       await handleSessionRevoked(
         message: disabled ? _humanReason('user_disabled') : _humanReason('oneid_session_expired'),
         asError: disabled,
       );
-      return false;
+      return OneIdRefreshOutcome.revoked;
     } catch (_) {
-      return false;
+      return OneIdRefreshOutcome.transientError;
     }
   }
 
   /// Immediately clears OneID secrets, wipes sandbox resume cache & WebView session, and closes the login gate.
   Future<void> handleSessionRevoked({String message = '', bool asError = false}) async {
     _cancelSilentTimer();
+    _pendingCompletedInWebView = false;
     await _clearOneIdSecrets();
     await _purgeSensitiveCaches();
     _pending = null;
@@ -886,6 +980,8 @@ class OneIdAuthNotifier extends Notifier<OneIdAuthState> {
       status: asError ? OneIdAuthStatus.error : OneIdAuthStatus.unauthenticated,
       message: message,
       silentAttempted: true,
+      sessionEpoch: state.sessionEpoch + 1,
+      webViewSsoSeeded: false,
     );
   }
 
@@ -904,6 +1000,7 @@ class OneIdAuthNotifier extends Notifier<OneIdAuthState> {
     final api = _api;
     if (api == null || !ref.mounted) return;
     _cancelSilentTimer();
+    _pendingCompletedInWebView = false;
     state = state.copyWith(busy: true, message: '');
     final accessToken = await _secrets.read(accessTokenKey);
     final refreshToken = await _secrets.read(refreshTokenKey);
@@ -915,9 +1012,11 @@ class OneIdAuthNotifier extends Notifier<OneIdAuthState> {
     await _clearOneIdSecrets();
     _pending = null;
     if (ref.mounted) {
-      state = const OneIdAuthState(
+      state = OneIdAuthState(
         status: OneIdAuthStatus.unauthenticated,
         silentAttempted: true,
+        sessionEpoch: state.sessionEpoch + 1,
+        webViewSsoSeeded: false,
       );
     }
     await _purgeSensitiveCaches();

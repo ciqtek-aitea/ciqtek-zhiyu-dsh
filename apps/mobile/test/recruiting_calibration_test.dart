@@ -1,5 +1,6 @@
 import 'dart:io';
 
+import 'package:dsh_bots/auth/oneid_auth.dart';
 import 'package:dsh_bots/core/api.dart';
 import 'package:dsh_bots/core/computer.dart';
 import 'package:dsh_bots/core/recruiting_api.dart';
@@ -483,4 +484,130 @@ void main() {
     expect(deviceUnauthorizedCalls, 0);
     expect(sentinel.existsSync(), isTrue);
   });
+
+  test('Transient refresh failure on 401 ONEID_SESSION_REQUIRED preserves OneID session and resume cache', () async {
+    final fakeApi = FakeApi(const {})
+      ..gets['recruiting/batches'] = () => throw const ApiException(ApiFailure.unauthorized, 'ONEID_SESSION_REQUIRED', 401);
+    var expiredCalls = 0;
+    String? seenFailedToken;
+    final tmpDir = await Directory.systemTemp.createTemp('dsh-rec-transient-');
+    addTearDown(() => tmpDir.delete(recursive: true));
+    final cacheSubDir = Directory('${tmpDir.path}/${ResumeCacheManager.cacheDirName}')..createSync(recursive: true);
+    final sentinel = File('${cacheSubDir.path}/keep.bin')..writeAsBytesSync([9, 8, 7]);
+    final cache = ResumeCacheManager(tempDirProvider: () async => tmpDir);
+
+    final recApi = RecruitingApi(
+      api: fakeApi,
+      cacheManager: cache,
+      readOneIdAccessToken: () async => 'expiring-token-1',
+      refreshOneIdSessionWithOutcome: ({String? failedAccessToken}) async {
+        seenFailedToken = failedAccessToken;
+        return OneIdRefreshOutcome.transientError;
+      },
+      onOneIdSessionExpired: () async => expiredCalls++,
+    );
+
+    await expectLater(
+      recApi.listBatches(),
+      throwsA(
+        isA<RecruitingApiException>()
+            .having((e) => e.kind, 'kind', RecruitingErrorKind.unreachable)
+            .having((e) => e.code, 'code', 'ONEID_REFRESH_UNAVAILABLE'),
+      ),
+    );
+    expect(seenFailedToken, 'expiring-token-1');
+    expect(expiredCalls, 0);
+    expect(sentinel.existsSync(), isTrue);
+  });
+
+  test('RecruitingBatchesNotifier clears stale ONEID_SESSION_REQUIRED error and reloads after fresh OneID login', () async {
+    const c = Computer(id: 'c1', name: 'HR Mac', kind: ComputerKind.tailscale, host: 'gw.example.com', port: 443);
+    final store = await storeWith([c]);
+    await store.write(OneIdAuthNotifier.accessTokenKey, 'expired-token-1');
+    await store.write(OneIdAuthNotifier.refreshTokenKey, 'expired-refresh-1');
+
+    var batchesCallCount = 0;
+    final fakeHarness = FakeApi(sampleState());
+    fakeHarness.gets['recruiting/batches'] = () {
+      batchesCallCount++;
+      if (batchesCallCount == 1) {
+        throw const ApiException(ApiFailure.unauthorized, 'ONEID_SESSION_REQUIRED', 401);
+      }
+      return _sampleBatchesPayload();
+    };
+
+    final oneIdApi = _TestOneIdAuthApi();
+    final container = ProviderContainer(
+      overrides: [
+        prefsProvider.overrideWithValue(store),
+        secretsProvider.overrideWithValue(store),
+        connectorProvider.overrideWithValue((computer, s) async => FakeLink(fakeHarness)),
+        oneIdAuthBaseUrlProvider.overrideWithValue('https://gw.example.com/dshbots-gw'),
+        oneIdAuthApiProvider.overrideWithValue(oneIdApi),
+        oneIdAuthLinkProvider.overrideWithValue(null),
+      ],
+    );
+    addTearDown(container.dispose);
+
+    // 1. Initial OneID restore succeeds, connection opens, RecruitingBatchesNotifier hits 401 ONEID_SESSION_REQUIRED
+    // and refresh fails (401) -> gate closes cleanly.
+    container.read(oneIdAuthProvider);
+    await container.read(connectionProvider.future);
+    await Future<void>.delayed(const Duration(milliseconds: 20));
+    expect(container.read(oneIdAuthProvider).status, OneIdAuthStatus.authenticated);
+
+    // Keep recruitingBatchesProvider observed just like RecruitingBatchesView does.
+    final batchesSub = container.listen(recruitingBatchesProvider, (_, _) {});
+    addTearDown(batchesSub.close);
+    await Future<void>.delayed(const Duration(milliseconds: 50));
+    expect(container.read(oneIdAuthProvider).status, OneIdAuthStatus.unauthenticated);
+
+    // 2. User completes fresh OneID login on home screen while connectionProvider stays connected.
+    await container.read(oneIdAuthProvider.notifier).loginInteractive();
+    oneIdApi.nextExchange = const OneIdExchangeResult(
+      status: 'authorized',
+      accessToken: 'fresh-token-2',
+      refreshToken: 'fresh-refresh-2',
+      user: OneIdUser(sub: 'emp-001', name: '张HR'),
+    );
+    container.read(oneIdAuthProvider.notifier).handleCallbackUri(
+          Uri.parse('dshbots://oneid?status=ok'),
+          fromInAppWebView: true,
+        );
+    await Future<void>.delayed(const Duration(milliseconds: 60));
+
+    // 3. RecruitingBatchesNotifier MUST rebuild on the new sessionEpoch, clear stale error, and load batches!
+    expect(container.read(oneIdAuthProvider).status, OneIdAuthStatus.authenticated);
+    final batchesState = container.read(recruitingBatchesProvider);
+    expect(batchesState.error, isNull);
+    expect(batchesState.batches, isNotEmpty);
+    expect(batchesCallCount, 2);
+  });
+}
+
+class _TestOneIdAuthApi implements OneIdAuthApi {
+  OneIdExchangeResult nextExchange = const OneIdExchangeResult(status: 'pending');
+
+  @override
+  Future<OneIdPendingLogin> start({required String mode}) async => OneIdPendingLogin(
+        loginId: 'login-1',
+        pollToken: 'poll-1',
+        authorizeUrl: 'https://oneid.ciqtek.com/oauth2/authorize?mode=$mode',
+        mode: mode,
+        expiresAt: DateTime.now().millisecondsSinceEpoch + 300000,
+      );
+
+  @override
+  Future<OneIdExchangeResult> exchange({required String loginId, required String pollToken}) async => nextExchange;
+
+  @override
+  Future<OneIdMeResult> me(String accessToken) async =>
+      const OneIdMeResult(ok: true, statusCode: 200, user: OneIdUser(sub: 'emp-001', name: '张HR'));
+
+  @override
+  Future<OneIdRefreshResult> refresh(String refreshToken) async =>
+      const OneIdRefreshResult(ok: false, statusCode: 401, reason: 'oneid_session_expired');
+
+  @override
+  Future<void> logout({required String scope, String? accessToken, String? refreshToken}) async {}
 }

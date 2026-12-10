@@ -13,6 +13,7 @@ import '../l10n/app_localizations.dart';
 import '../state/providers.dart';
 import '../state/recruiting_state.dart';
 import 'theme.dart';
+import 'webview_sso_helper.dart';
 
 /// Trusted authentication hosts allowed inside the embedded Zhiyu WebView.
 const Set<String> kZhiyuAuthAllowedHosts = {
@@ -358,6 +359,7 @@ class _RealZhiyuWebHostState extends State<_RealZhiyuWebHost> {
   late final _WebViewZhiyuHostController _adapter;
   String? _lastDingTalkLaunchUrl;
   DateTime? _lastDingTalkLaunchAt;
+  int _callbackRecoveryCount = 0;
 
   void _launchDingTalkOnce(Uri uri) {
     final raw = uri.toString();
@@ -369,7 +371,41 @@ class _RealZhiyuWebHostState extends State<_RealZhiyuWebHost> {
     }
     _lastDingTalkLaunchUrl = raw;
     _lastDingTalkLaunchAt = now;
-    unawaited(launchDingTalkAuthUri(uri));
+    unawaited(_flushAndLaunchDingTalk(uri));
+  }
+
+  Future<void> _flushAndLaunchDingTalk(Uri uri) async {
+    await flushWebViewCookies();
+    await launchDingTalkAuthUri(uri);
+  }
+
+  Future<void> _initAndLoad() async {
+    await configureWebViewCookies(_controller);
+    if (!mounted) return;
+    await _controller.loadRequest(widget.initialUri);
+  }
+
+  Future<void> _inspectCallbackPage(Uri uri) async {
+    if (!mounted) return;
+    try {
+      final raw = await _controller.runJavaScriptReturningResult(
+        'document.body ? document.body.innerText : ""',
+      );
+      if (!mounted) return;
+      final parsedErr = parseOneIdCallbackJsonError(raw);
+      if (parsedErr == null) return;
+      if (parsedErr.isRecoverableTransactionError && _callbackRecoveryCount < 1) {
+        _callbackRecoveryCount++;
+        await configureWebViewCookies(_controller);
+        await flushWebViewCookies();
+        if (!mounted) return;
+        await _controller.loadRequest(widget.initialUri);
+        return;
+      }
+      widget.onLoadError(parsedErr.displayMessage);
+    } catch (_) {
+      // Ignore JS inspection errors during transient navigations.
+    }
   }
 
   @override
@@ -386,8 +422,16 @@ class _RealZhiyuWebHostState extends State<_RealZhiyuWebHost> {
           },
           onPageFinished: (url) {
             widget.onProgressChanged(100);
+            unawaited(flushWebViewCookies());
             final parsed = Uri.tryParse(url);
-            if (parsed != null) widget.onUrlChanged(parsed);
+            if (parsed != null) {
+              widget.onUrlChanged(parsed);
+              if (parsed.host.trim().toLowerCase() == widget.configuredBase.host.trim().toLowerCase()) {
+                _callbackRecoveryCount = 0;
+              } else if (isOneIdAuthCallbackUri(parsed)) {
+                unawaited(_inspectCallbackPage(parsed));
+              }
+            }
           },
           onWebResourceError: (err) {
             final rawUrl = (err.url ?? '').trim();
@@ -415,6 +459,9 @@ class _RealZhiyuWebHostState extends State<_RealZhiyuWebHost> {
               }
               return NavigationDecision.prevent;
             }
+            if (!req.isMainFrame && req.url.trim().toLowerCase() == 'about:blank') {
+              return NavigationDecision.navigate;
+            }
             if (uri == null || !isAllowedZhiyuNavigationUrl(uri, widget.configuredBase)) {
               if (uri != null) widget.onBlockedNavigation(uri);
               return NavigationDecision.prevent;
@@ -426,11 +473,12 @@ class _RealZhiyuWebHostState extends State<_RealZhiyuWebHost> {
     _adapter = _WebViewZhiyuHostController(_controller);
     _activeZhiyuHostController = _adapter;
     widget.onControllerReady(_adapter);
-    unawaited(_controller.loadRequest(widget.initialUri));
+    unawaited(_initAndLoad());
   }
 
   @override
   void dispose() {
+    unawaited(flushWebViewCookies());
     if (identical(_activeZhiyuHostController, _adapter)) {
       _activeZhiyuHostController = null;
     }
@@ -459,6 +507,7 @@ class _ZhiyuEmbedViewState extends ConsumerState<ZhiyuEmbedView> {
   int _progress = 0;
   String? _loadError;
   String? _activeBatchBanner;
+  bool _sawAuthHost = false;
 
   @override
   Widget build(BuildContext context) {
@@ -500,6 +549,11 @@ class _ZhiyuEmbedViewState extends ConsumerState<ZhiyuEmbedView> {
     final shownUri = _currentUri ?? initialUri;
     final urlDisplay = '${shownUri.host}${shownUri.path}${shownUri.hasQuery ? '?${shownUri.query}' : ''}';
     final builder = ref.watch(zhiyuWebHostBuilderProvider);
+    final oneIdAuth = ref.watch(oneIdAuthProvider);
+    final onAuthHost = kZhiyuAuthAllowedHosts.contains(shownUri.host.trim().toLowerCase());
+    final showFirstWebViewSsoTip = onAuthHost &&
+        oneIdAuth.status == OneIdAuthStatus.authenticated &&
+        !oneIdAuth.webViewSsoSeeded;
     final isDark = Theme.of(context).brightness == Brightness.dark;
     final successColor = isDark ? const Color(0xFF34D399) : const Color(0xFF1F9D55);
     final successBg = isDark ? const Color(0x2434D399) : const Color(0xFFE7F7EE);
@@ -617,6 +671,25 @@ class _ZhiyuEmbedViewState extends ConsumerState<ZhiyuEmbedView> {
               ],
             ),
           ),
+        if (showFirstWebViewSsoTip)
+          Container(
+            key: const Key('zhiyu_webview_sso_tip_banner'),
+            width: double.infinity,
+            padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 7),
+            color: cs.primaryContainer.withValues(alpha: 0.7),
+            child: Row(
+              children: [
+                Icon(Icons.info_outline_rounded, size: 15, color: cs.onPrimaryContainer),
+                const SizedBox(width: 7),
+                Expanded(
+                  child: Text(
+                    '升级或系统浏览器登录后需在此完成一次知遇会话确认，后续将自动免登。',
+                    style: TextStyle(fontSize: 11.5, color: cs.onPrimaryContainer),
+                  ),
+                ),
+              ],
+            ),
+          ),
         if (desktopOffline)
           Container(
             width: double.infinity,
@@ -628,15 +701,10 @@ class _ZhiyuEmbedViewState extends ConsumerState<ZhiyuEmbedView> {
             ),
           ),
         Expanded(
-          child: _loadError != null
-              ? _ZhiyuLoadErrorView(
-                  message: _loadError!,
-                  onRetry: () {
-                    setState(() => _loadError = null);
-                    unawaited(_hostController?.reload());
-                  },
-                )
-              : identical(builder, defaultZhiyuWebHostBuilder)
+          child: Stack(
+            fit: StackFit.expand,
+            children: [
+              identical(builder, defaultZhiyuWebHostBuilder)
                   ? _RealZhiyuWebHost(
                       initialUri: initialUri,
                       configuredBase: configuredBase,
@@ -647,6 +715,16 @@ class _ZhiyuEmbedViewState extends ConsumerState<ZhiyuEmbedView> {
                       },
                       onUrlChanged: (url) {
                         if (!mounted) return;
+                        final hostLower = url.host.trim().toLowerCase();
+                        if (kZhiyuAuthAllowedHosts.contains(hostLower)) {
+                          _sawAuthHost = true;
+                        } else if (_sawAuthHost && hostLower == configuredBase.host.trim().toLowerCase()) {
+                          _sawAuthHost = false;
+                          if (ref.read(oneIdAuthProvider).status == OneIdAuthStatus.authenticated &&
+                              !ref.read(oneIdAuthProvider).webViewSsoSeeded) {
+                            unawaited(ref.read(oneIdAuthProvider.notifier).markWebViewSsoSeeded());
+                          }
+                        }
                         setState(() => _currentUri = url);
                       },
                       onProgressChanged: (p) {
@@ -680,6 +758,16 @@ class _ZhiyuEmbedViewState extends ConsumerState<ZhiyuEmbedView> {
                       },
                       onUrlChanged: (url) {
                         if (!mounted) return;
+                        final hostLower = url.host.trim().toLowerCase();
+                        if (kZhiyuAuthAllowedHosts.contains(hostLower)) {
+                          _sawAuthHost = true;
+                        } else if (_sawAuthHost && hostLower == configuredBase.host.trim().toLowerCase()) {
+                          _sawAuthHost = false;
+                          if (ref.read(oneIdAuthProvider).status == OneIdAuthStatus.authenticated &&
+                              !ref.read(oneIdAuthProvider).webViewSsoSeeded) {
+                            unawaited(ref.read(oneIdAuthProvider.notifier).markWebViewSsoSeeded());
+                          }
+                        }
                         setState(() => _currentUri = url);
                       },
                       onProgressChanged: (p) {
@@ -703,6 +791,27 @@ class _ZhiyuEmbedViewState extends ConsumerState<ZhiyuEmbedView> {
                         setState(() => _loadError = desc);
                       },
                     ),
+              if (_loadError != null)
+                ColoredBox(
+                  color: cs.surface,
+                  child: _ZhiyuLoadErrorView(
+                    message: _loadError!,
+                    onRetry: () {
+                      final restartFromHome = _currentUri != null && isOneIdAuthCallbackUri(_currentUri!);
+                      setState(() {
+                        _loadError = null;
+                        if (restartFromHome) _currentUri = initialUri;
+                      });
+                      if (restartFromHome) {
+                        unawaited(_hostController?.loadUrl(initialUri));
+                      } else {
+                        unawaited(_hostController?.reload());
+                      }
+                    },
+                  ),
+                ),
+            ],
+          ),
         ),
       ],
     );

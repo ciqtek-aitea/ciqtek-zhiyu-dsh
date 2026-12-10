@@ -76,6 +76,7 @@ final recruitingApiProvider = Provider<RecruitingApi?>((ref) {
     cacheManager: cacheManager,
     readOneIdAccessToken: oneId.readAccessToken,
     refreshOneIdSession: oneId.refreshIfNeeded,
+    refreshOneIdSessionWithOutcome: oneId.refreshSession,
     onOneIdSessionExpired: () => oneId.handleSessionRevoked(message: '国仪 OneID 会话已过期，请重新登录'),
     onDeviceUnauthorized: () async {
       await cacheManager.purgeAll();
@@ -244,12 +245,16 @@ class RecruitingBatchesNotifier extends Notifier<RecruitingBatchesState> {
   @override
   RecruitingBatchesState build() {
     final activeComputerId = ref.watch(computersProvider.select((c) => c.value?.activeId ?? ''));
+    final authBinding = ref.watch(
+      oneIdAuthProvider.select((s) => (s.isGateOpen, s.user?.sub ?? '', s.sessionEpoch)),
+    );
     final api = ref.watch(recruitingApiProvider);
     _generation++;
     final gen = _generation;
 
-    // Switching active computer immediately wipes stale batches, filters, drafts, and errors.
-    if (api == null) {
+    // Switching active computer or changing OneID auth session/epoch immediately wipes stale
+    // batches, filters, drafts, and stale 401 ONEID_SESSION_REQUIRED errors.
+    if (!authBinding.$1 || api == null) {
       return RecruitingBatchesState(computerId: activeComputerId);
     }
     scheduleMicrotask(() => _load(api, activeComputerId, gen));
