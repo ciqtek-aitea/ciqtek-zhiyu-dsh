@@ -2,7 +2,6 @@ import 'dart:async';
 
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:material_ui/material_ui.dart';
-import 'package:url_launcher/url_launcher.dart';
 import 'package:webview_flutter/webview_flutter.dart';
 
 import '../auth/oneid_auth.dart';
@@ -116,6 +115,21 @@ class _RealOneIdWebAuthHost extends StatefulWidget {
 
 class _RealOneIdWebAuthHostState extends State<_RealOneIdWebAuthHost> {
   late final WebViewController _controller;
+  String? _lastDingTalkLaunchUrl;
+  DateTime? _lastDingTalkLaunchAt;
+
+  void _launchDingTalkOnce(Uri uri) {
+    final raw = uri.toString();
+    final now = DateTime.now();
+    if (_lastDingTalkLaunchUrl == raw &&
+        _lastDingTalkLaunchAt != null &&
+        now.difference(_lastDingTalkLaunchAt!) < const Duration(milliseconds: 800)) {
+      return;
+    }
+    _lastDingTalkLaunchUrl = raw;
+    _lastDingTalkLaunchAt = now;
+    unawaited(launchDingTalkAuthUri(uri));
+  }
 
   @override
   void initState() {
@@ -130,10 +144,22 @@ class _RealOneIdWebAuthHostState extends State<_RealOneIdWebAuthHost> {
           onProgress: (p) => widget.onProgressChanged(p),
           onPageFinished: (_) => widget.onProgressChanged(100),
           onWebResourceError: (err) {
-            final failingUrl = (err.url ?? '').trim().toLowerCase();
-            if (failingUrl.startsWith('dshbots:') ||
-                failingUrl.startsWith('dingtalk:') ||
-                failingUrl.startsWith('dingtalkclient:')) {
+            final rawUrl = (err.url ?? '').trim();
+            final failingUrl = rawUrl.toLowerCase();
+            if (failingUrl.startsWith('dshbots:')) {
+              return;
+            }
+            if (failingUrl.startsWith('dingtalk:') ||
+                failingUrl.startsWith('dingtalkclient:') ||
+                failingUrl.startsWith('intent:')) {
+              final uri = Uri.tryParse(rawUrl);
+              if (uri != null && isAllowedDingTalkAuthLaunchUri(uri)) {
+                if (widget.isSilent) {
+                  widget.onLoadError('login_required');
+                } else {
+                  _launchDingTalkOnce(uri);
+                }
+              }
               return;
             }
             if (err.isForMainFrame ?? true) {
@@ -151,9 +177,7 @@ class _RealOneIdWebAuthHostState extends State<_RealOneIdWebAuthHost> {
               if (widget.isSilent) {
                 widget.onLoadError('login_required');
               } else {
-                unawaited(
-                  launchUrl(uri, mode: LaunchMode.externalApplication).catchError((_) => false),
-                );
+                _launchDingTalkOnce(uri);
               }
               return NavigationDecision.prevent;
             }

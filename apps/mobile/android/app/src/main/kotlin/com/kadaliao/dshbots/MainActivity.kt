@@ -1,6 +1,7 @@
 package com.kadaliao.dshbots
 
 import android.Manifest
+import android.content.ActivityNotFoundException
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
@@ -24,6 +25,8 @@ class MainActivity : FlutterActivity() {
     companion object {
         const val ROUTE_EXTRA = "dshbots.route"
         private const val PERMISSION_REQUEST = 7801
+        private const val DINGTALK_PACKAGE = "com.alibaba.android.rimet"
+        private val ALLOWED_DINGTALK_SCHEMES = setOf("dingtalk", "dingtalkclient")
     }
 
     private var channel: MethodChannel? = null
@@ -137,6 +140,11 @@ class MainActivity : FlutterActivity() {
                         val path = (call.arguments as? Map<*, *>)?.get("path") as? String
                         result.success(installApk(path))
                     }
+                    "launchDingTalkUri" -> {
+                        val url = (call.arguments as? String)
+                            ?: (call.arguments as? Map<*, *>)?.get("url") as? String
+                        result.success(launchDingTalkUri(url))
+                    }
                     else -> result.notImplemented()
                 }
             }
@@ -226,6 +234,79 @@ class MainActivity : FlutterActivity() {
             }
             startActivity(installIntent)
             true
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    private fun launchDingTalkUri(rawUrl: String?): Boolean {
+        val url = rawUrl?.trim().orEmpty()
+        if (url.isEmpty()) return false
+        val lower = url.lowercase()
+        val isIntent = lower.startsWith("intent://")
+        val isDirectScheme = lower.startsWith("dingtalk://") || lower.startsWith("dingtalkclient://")
+        if (!isIntent && !isDirectScheme) return false
+
+        return try {
+            if (isIntent) {
+                val parsed = Intent.parseUri(url, Intent.URI_INTENT_SCHEME)
+                val targetPackage = parsed.`package`?.trim()
+                val dataScheme = parsed.data?.scheme?.trim()?.lowercase()
+                if (!DINGTALK_PACKAGE.equals(targetPackage, ignoreCase = true) ||
+                    dataScheme == null ||
+                    dataScheme !in ALLOWED_DINGTALK_SCHEMES
+                ) {
+                    return false
+                }
+                // Strip selector, explicit component, clipData, and arbitrary flags to prevent
+                // arbitrary component launch or intent redirection vulnerabilities.
+                parsed.selector = null
+                parsed.component = null
+                parsed.clipData = null
+                parsed.action = Intent.ACTION_VIEW
+                parsed.setPackage(DINGTALK_PACKAGE)
+                parsed.flags = Intent.FLAG_ACTIVITY_NEW_TASK
+                parsed.addCategory(Intent.CATEGORY_BROWSABLE)
+                try {
+                    startActivity(parsed)
+                    true
+                } catch (_: ActivityNotFoundException) {
+                    val fallbackIntent = Intent(Intent.ACTION_VIEW, parsed.data).apply {
+                        addCategory(Intent.CATEGORY_BROWSABLE)
+                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    }
+                    try {
+                        startActivity(fallbackIntent)
+                        true
+                    } catch (_: Exception) {
+                        false
+                    }
+                }
+            } else {
+                val parsedUri = Uri.parse(url)
+                val scheme = parsedUri.scheme?.trim()?.lowercase()
+                if (scheme == null || scheme !in ALLOWED_DINGTALK_SCHEMES) {
+                    return false
+                }
+                val directIntent = Intent(Intent.ACTION_VIEW, parsedUri).apply {
+                    setPackage(DINGTALK_PACKAGE)
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                }
+                try {
+                    startActivity(directIntent)
+                    true
+                } catch (_: ActivityNotFoundException) {
+                    val fallbackIntent = Intent(Intent.ACTION_VIEW, parsedUri).apply {
+                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    }
+                    try {
+                        startActivity(fallbackIntent)
+                        true
+                    } catch (_: Exception) {
+                        false
+                    }
+                }
+            }
         } catch (_: Exception) {
             false
         }

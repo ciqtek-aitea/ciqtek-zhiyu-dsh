@@ -1,5 +1,8 @@
 import 'dart:async';
+import 'dart:io' show Platform;
 
+import 'package:flutter/foundation.dart' show kIsWeb;
+import 'package:flutter/services.dart' show MethodChannel;
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:url_launcher/url_launcher.dart';
@@ -22,15 +25,184 @@ const Set<String> kZhiyuAuthAllowedHosts = {
   'account.dingtalk.com',
 };
 
+/// Official DingTalk Android package name strictly whitelisted for `intent://` handoff.
+const String kDingTalkAndroidPackage = 'com.alibaba.android.rimet';
+
+/// Shared native channel (`MainActivity.kt`) providing Android-safe DingTalk URI launch.
+const MethodChannel kDingTalkLauncherChannel = MethodChannel('dshbots/app_update');
+
 /// Trusted external app URI schemes allowed ONLY for DingTalk OneID app-to-app SSO handoff.
 const Set<String> kZhiyuExternalAuthSchemes = {
   'dingtalk',
   'dingtalkclient',
 };
 
-/// Returns true when [uri] is a DingTalk SSO app-handoff deep link (`dingtalk://` or `dingtalkclient://`).
+/// Typed extra key prefixes allowed in Android `#Intent;...;end` fragments (e.g. `S.browser_fallback_url`).
+final RegExp _kSafeIntentExtraKeyPattern = RegExp(r'^[SBbcdfils]\.[A-Za-z0-9_.-]+$');
+
+/// Validated DingTalk Android `intent://` handoff metadata.
+class ParsedDingTalkIntentUri {
+  const ParsedDingTalkIntentUri({
+    required this.scheme,
+    required this.packageName,
+    required this.fallbackUri,
+  });
+
+  final String scheme;
+  final String packageName;
+  final Uri fallbackUri;
+}
+
+/// Strictly parses and validates an Android `intent://...#Intent;...;end` URI for DingTalk SSO handoff.
+///
+/// Only allows `intent://` URIs whose `#Intent;...;end` fragment:
+/// - specifies `package=com.alibaba.android.rimet` (exact match, case-insensitive/trimmed, no duplicates)
+/// - specifies `scheme=dingtalk` or `scheme=dingtalkclient` (or omits `scheme` with zero dangerous directives)
+/// - contains no `component`, `SEL`, non-VIEW `action`, non-BROWSABLE/DEFAULT `category`, or unsafe directives.
+///
+/// Returns `null` for any other `intent://` URI or non-`intent` scheme.
+ParsedDingTalkIntentUri? parseAllowedDingTalkIntentUri(Uri uri) {
+  if (uri.scheme.trim().toLowerCase() != 'intent') return null;
+  final fragment = uri.fragment.trim();
+  if (!fragment.startsWith('Intent;') || !fragment.endsWith(';end')) return null;
+
+  final body = fragment.substring('Intent;'.length, fragment.length - ';end'.length);
+  if (body.isEmpty) return null;
+
+  String? packageName;
+  String? targetScheme;
+  bool hasLaunchFlags = false;
+
+  for (final rawSegment in body.split(';')) {
+    final segment = rawSegment.trim();
+    if (segment.isEmpty) return null;
+    if (segment.toUpperCase() == 'SEL') return null;
+
+    final eqIdx = segment.indexOf('=');
+    if (eqIdx <= 0) return null;
+
+    final key = segment.substring(0, eqIdx).trim();
+    final value = segment.substring(eqIdx + 1).trim();
+    if (key.isEmpty || key.contains('%')) return null;
+
+    final lowerKey = key.toLowerCase();
+    switch (lowerKey) {
+      case 'package':
+        if (packageName != null || value.isEmpty || value.contains('%')) return null;
+        packageName = value.toLowerCase();
+        break;
+      case 'scheme':
+        if (targetScheme != null || value.isEmpty || value.contains('%')) return null;
+        targetScheme = value.toLowerCase();
+        break;
+      case 'action':
+        if (value != 'android.intent.action.VIEW') return null;
+        break;
+      case 'category':
+        if (value != 'android.intent.category.BROWSABLE' &&
+            value != 'android.intent.category.DEFAULT') {
+          return null;
+        }
+        break;
+      case 'launchflags':
+        // Permit only FLAG_ACTIVITY_NEW_TASK (0x10000000); reject any grant/redirection flags.
+        final normalizedFlags = value.toLowerCase();
+        if (normalizedFlags != '0x10000000' && normalizedFlags != '268435456') {
+          return null;
+        }
+        hasLaunchFlags = true;
+        break;
+      default:
+        // Explicitly reject component, type, clip, sourceBounds, etc.; permit only benign typed extras.
+        if (!_kSafeIntentExtraKeyPattern.hasMatch(key)) return null;
+        break;
+    }
+  }
+
+  if (packageName != kDingTalkAndroidPackage) return null;
+  if (targetScheme != null) {
+    if (!kZhiyuExternalAuthSchemes.contains(targetScheme)) return null;
+  } else if (hasLaunchFlags) {
+    return null;
+  }
+
+  final resolvedScheme = targetScheme ?? 'dingtalkclient';
+  final fallbackUri = uri.removeFragment().replace(scheme: resolvedScheme);
+  return ParsedDingTalkIntentUri(
+    scheme: resolvedScheme,
+    packageName: kDingTalkAndroidPackage,
+    fallbackUri: fallbackUri,
+  );
+}
+
+/// Rewrites a validated DingTalk `intent://` URI to its canonical `dingtalk://` / `dingtalkclient://`
+/// fallback URI (and passes already-allowed `dingtalk://` / `dingtalkclient://` URIs through unchanged).
+///
+/// Returns `null` for any disallowed or malformed URI.
+Uri? rewriteDingTalkIntentToSchemeUri(Uri uri) {
+  final scheme = uri.scheme.trim().toLowerCase();
+  if (kZhiyuExternalAuthSchemes.contains(scheme)) return uri;
+  return parseAllowedDingTalkIntentUri(uri)?.fallbackUri;
+}
+
+/// Returns true when [uri] is an allowed DingTalk SSO app-handoff deep link (`dingtalk://`,
+/// `dingtalkclient://`, or a strictly validated `intent://` targeting `com.alibaba.android.rimet`).
 bool isAllowedDingTalkAuthLaunchUri(Uri uri) {
-  return kZhiyuExternalAuthSchemes.contains(uri.scheme.trim().toLowerCase());
+  final scheme = uri.scheme.trim().toLowerCase();
+  if (kZhiyuExternalAuthSchemes.contains(scheme)) return true;
+  return parseAllowedDingTalkIntentUri(uri) != null;
+}
+
+/// Launches a strictly validated DingTalk SSO app-handoff URI.
+///
+/// On Android, prefers the native `dshbots/app_update` MethodChannel (`launchDingTalkUri`) so
+/// `intent://` and package-scoped `dingtalk(client)://` intents open DingTalk reliably on Android 11+.
+/// Falls back to `url_launcher` with the canonical `dingtalk(client)://` URI on non-Android platforms
+/// or if the native launch returns `false`.
+Future<bool> launchDingTalkAuthUri(
+  Uri uri, {
+  bool? isAndroidOverride,
+  Future<bool> Function(String url)? nativeAndroidLauncher,
+  Future<bool> Function(Uri normalizedUri)? externalUrlLauncher,
+}) async {
+  final normalizedUri = rewriteDingTalkIntentToSchemeUri(uri);
+  if (normalizedUri == null) return false;
+
+  final isAndroid = isAndroidOverride ?? (!kIsWeb && Platform.isAndroid);
+  if (isAndroid) {
+    Future<bool> invokeNative(String rawUrl) async {
+      if (nativeAndroidLauncher != null) {
+        return nativeAndroidLauncher(rawUrl);
+      }
+      final launched = await kDingTalkLauncherChannel.invokeMethod<bool>(
+        'launchDingTalkUri',
+        <String, Object?>{'url': rawUrl},
+      );
+      return launched == true;
+    }
+
+    try {
+      if (await invokeNative(uri.toString())) return true;
+    } catch (_) {
+      // Fall back below if native channel is unavailable.
+    }
+    if (uri.scheme.trim().toLowerCase() == 'intent' && normalizedUri.toString() != uri.toString()) {
+      try {
+        if (await invokeNative(normalizedUri.toString())) return true;
+      } catch (_) {
+        // Fall back to url_launcher below.
+      }
+    }
+  }
+
+  try {
+    if (externalUrlLauncher != null) {
+      return await externalUrlLauncher(normalizedUri);
+    }
+    return await launchUrl(normalizedUri, mode: LaunchMode.externalApplication);
+  } catch (_) {
+    return false;
+  }
 }
 
 /// Strict HTTPS domain whitelist for the embedded Zhiyu mobile workbench WebView.
@@ -184,6 +356,21 @@ class _RealZhiyuWebHost extends StatefulWidget {
 class _RealZhiyuWebHostState extends State<_RealZhiyuWebHost> {
   late final WebViewController _controller;
   late final _WebViewZhiyuHostController _adapter;
+  String? _lastDingTalkLaunchUrl;
+  DateTime? _lastDingTalkLaunchAt;
+
+  void _launchDingTalkOnce(Uri uri) {
+    final raw = uri.toString();
+    final now = DateTime.now();
+    if (_lastDingTalkLaunchUrl == raw &&
+        _lastDingTalkLaunchAt != null &&
+        now.difference(_lastDingTalkLaunchAt!) < const Duration(milliseconds: 800)) {
+      return;
+    }
+    _lastDingTalkLaunchUrl = raw;
+    _lastDingTalkLaunchAt = now;
+    unawaited(launchDingTalkAuthUri(uri));
+  }
 
   @override
   void initState() {
@@ -203,6 +390,17 @@ class _RealZhiyuWebHostState extends State<_RealZhiyuWebHost> {
             if (parsed != null) widget.onUrlChanged(parsed);
           },
           onWebResourceError: (err) {
+            final rawUrl = (err.url ?? '').trim();
+            final failingUrl = rawUrl.toLowerCase();
+            if (failingUrl.startsWith('dingtalk:') ||
+                failingUrl.startsWith('dingtalkclient:') ||
+                failingUrl.startsWith('intent:')) {
+              final uri = Uri.tryParse(rawUrl);
+              if (widget.isVisible && uri != null && isAllowedDingTalkAuthLaunchUri(uri)) {
+                _launchDingTalkOnce(uri);
+              }
+              return;
+            }
             if (err.isForMainFrame ?? true) {
               widget.onLoadError(err.description);
             }
@@ -213,9 +411,7 @@ class _RealZhiyuWebHostState extends State<_RealZhiyuWebHost> {
               // Hand off DingTalk OAuth app-login deep link externally ONLY when the Zhiyu
               // WebView is actively visible; prevents background WebViews from hijacking foreground UX.
               if (widget.isVisible) {
-                unawaited(
-                  launchUrl(uri, mode: LaunchMode.externalApplication).catchError((_) => false),
-                );
+                _launchDingTalkOnce(uri);
               }
               return NavigationDecision.prevent;
             }

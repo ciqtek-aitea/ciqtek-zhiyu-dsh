@@ -93,12 +93,151 @@ void main() {
       expect(isAllowedZhiyuNavigationUrl(Uri.parse('https://sub.zhiyu.example.com/'), base), isFalse);
     });
 
-    test('isAllowedDingTalkAuthLaunchUri permits only DingTalk SSO app-handoff schemes', () {
+    test('isAllowedDingTalkAuthLaunchUri permits only DingTalk SSO app-handoff schemes & safe DingTalk intent://', () {
       expect(isAllowedDingTalkAuthLaunchUri(Uri.parse('dingtalkclient://dingtalkclient/action/open_oauth')), isTrue);
       expect(isAllowedDingTalkAuthLaunchUri(Uri.parse('dingtalk://dingtalkclient/page/link')), isTrue);
       expect(isAllowedDingTalkAuthLaunchUri(Uri.parse('weixin://dl/chat')), isFalse);
       expect(isAllowedDingTalkAuthLaunchUri(Uri.parse('javascript:alert(1)')), isFalse);
       expect(isAllowedDingTalkAuthLaunchUri(Uri.parse('https://login.dingtalk.com/')), isFalse);
+
+      // Valid Android intent:// targeting com.alibaba.android.rimet with dingtalkclient/dingtalk scheme
+      final validClientIntent = Uri.parse(
+        'intent://dingtalkclient/action/open_oauth?client_id=ding123&redirect_uri=https%3A%2F%2Foneid.ciqtek.com%2Fcb'
+        '#Intent;scheme=dingtalkclient;package=com.alibaba.android.rimet;S.browser_fallback_url=https%3A%2F%2Flogin.dingtalk.com;end',
+      );
+      expect(isAllowedDingTalkAuthLaunchUri(validClientIntent), isTrue);
+      final parsedClient = parseAllowedDingTalkIntentUri(validClientIntent);
+      expect(parsedClient, isNotNull);
+      expect(parsedClient!.scheme, 'dingtalkclient');
+      expect(parsedClient.packageName, kDingTalkAndroidPackage);
+      expect(
+        rewriteDingTalkIntentToSchemeUri(validClientIntent).toString(),
+        'dingtalkclient://dingtalkclient/action/open_oauth?client_id=ding123&redirect_uri=https%3A%2F%2Foneid.ciqtek.com%2Fcb',
+      );
+
+      final validDingTalkIntent = Uri.parse(
+        'intent://dingtalkclient/page/link?url=https%3A%2F%2Ffoo#Intent;scheme=dingtalk;package=COM.ALIBABA.ANDROID.RIMET;end',
+      );
+      expect(isAllowedDingTalkAuthLaunchUri(validDingTalkIntent), isTrue);
+      expect(
+        rewriteDingTalkIntentToSchemeUri(validDingTalkIntent).toString(),
+        'dingtalk://dingtalkclient/page/link?url=https%3A%2F%2Ffoo',
+      );
+
+      final validOmittedSchemeIntent = Uri.parse(
+        'intent://dingtalkclient/action/open_oauth?state=abc#Intent;package=com.alibaba.android.rimet;end',
+      );
+      expect(isAllowedDingTalkAuthLaunchUri(validOmittedSchemeIntent), isTrue);
+      expect(
+        rewriteDingTalkIntentToSchemeUri(validOmittedSchemeIntent).toString(),
+        'dingtalkclient://dingtalkclient/action/open_oauth?state=abc',
+      );
+
+      // Blocked malicious/non-DingTalk intent:// URIs
+      final blockedIntents = [
+        'intent://evil.example.com/phish#Intent;scheme=https;package=com.evil.app;end',
+        'intent://dingtalkclient/action/open_oauth#Intent;scheme=dingtalkclient;package=com.evil.app;end',
+        'intent://dingtalkclient/action/open_oauth#Intent;scheme=dingtalkclient;end',
+        'intent://evil.example.com/phish#Intent;scheme=https;package=com.alibaba.android.rimet;end',
+        'intent://dingtalkclient/action/open_oauth#Intent;scheme=dingtalkclient;package=com.alibaba.android.rimet;component=com.alibaba.android.rimet/.InternalActivity;end',
+        'intent://dingtalkclient/action/open_oauth#Intent;scheme=dingtalkclient;package=com.alibaba.android.rimet;SEL;package=com.evil.app;end',
+        'intent://dingtalkclient/action/open_oauth#Intent;scheme=dingtalkclient;package=com.alibaba.android.rimet;package=com.evil.app;end',
+        'intent://dingtalkclient/action/open_oauth#Intent;scheme=dingtalkclient;package=com.alibaba.android.rimet;action=android.intent.action.SEND;end',
+        'intent://dingtalkclient/action/open_oauth#Intent;package=com.alibaba.android.rimet;launchFlags=0x00000001;end',
+        'intent://dingtalkclient/action/open_oauth',
+      ];
+      for (final raw in blockedIntents) {
+        final uri = Uri.parse(raw);
+        expect(isAllowedDingTalkAuthLaunchUri(uri), isFalse, reason: 'Expected blocked: $raw');
+        expect(parseAllowedDingTalkIntentUri(uri), isNull, reason: 'Expected null parse: $raw');
+        expect(rewriteDingTalkIntentToSchemeUri(uri), isNull, reason: 'Expected null rewrite: $raw');
+      }
+    });
+
+    test('launchDingTalkAuthUri prefers Android native launcher and falls back safely to normalized scheme URI', () async {
+      final validIntent = Uri.parse(
+        'intent://dingtalkclient/action/open_oauth?client_id=1#Intent;scheme=dingtalkclient;package=com.alibaba.android.rimet;end',
+      );
+      final nativeCalls = <String>[];
+      final externalCalls = <Uri>[];
+
+      // 1. Android native launcher succeeds -> does not call external url_launcher
+      final okNative = await launchDingTalkAuthUri(
+        validIntent,
+        isAndroidOverride: true,
+        nativeAndroidLauncher: (url) async {
+          nativeCalls.add(url);
+          return true;
+        },
+        externalUrlLauncher: (uri) async {
+          externalCalls.add(uri);
+          return true;
+        },
+      );
+      expect(okNative, isTrue);
+      expect(nativeCalls, [validIntent.toString()]);
+      expect(externalCalls, isEmpty);
+
+      // 2. Android native launcher returns false -> falls back to url_launcher with normalized dingtalkclient:// URI
+      nativeCalls.clear();
+      final okFallback = await launchDingTalkAuthUri(
+        validIntent,
+        isAndroidOverride: true,
+        nativeAndroidLauncher: (url) async {
+          nativeCalls.add(url);
+          return false;
+        },
+        externalUrlLauncher: (uri) async {
+          externalCalls.add(uri);
+          return true;
+        },
+      );
+      expect(okFallback, isTrue);
+      expect(nativeCalls, [
+        validIntent.toString(),
+        'dingtalkclient://dingtalkclient/action/open_oauth?client_id=1',
+      ]);
+      expect(externalCalls.map((u) => u.toString()).toList(), [
+        'dingtalkclient://dingtalkclient/action/open_oauth?client_id=1',
+      ]);
+
+      // 3. Non-Android (iOS) skips Android native channel and launches normalized URI directly
+      nativeCalls.clear();
+      externalCalls.clear();
+      final okIos = await launchDingTalkAuthUri(
+        Uri.parse('dingtalk://dingtalkclient/page/link?url=test'),
+        isAndroidOverride: false,
+        nativeAndroidLauncher: (url) async {
+          nativeCalls.add(url);
+          return true;
+        },
+        externalUrlLauncher: (uri) async {
+          externalCalls.add(uri);
+          return true;
+        },
+      );
+      expect(okIos, isTrue);
+      expect(nativeCalls, isEmpty);
+      expect(externalCalls.map((u) => u.toString()).toList(), ['dingtalk://dingtalkclient/page/link?url=test']);
+
+      // 4. Disallowed intent:// is strictly rejected without invoking any launcher
+      nativeCalls.clear();
+      externalCalls.clear();
+      final blocked = await launchDingTalkAuthUri(
+        Uri.parse('intent://evil.example.com#Intent;scheme=https;package=com.evil.app;end'),
+        isAndroidOverride: true,
+        nativeAndroidLauncher: (url) async {
+          nativeCalls.add(url);
+          return true;
+        },
+        externalUrlLauncher: (uri) async {
+          externalCalls.add(uri);
+          return true;
+        },
+      );
+      expect(blocked, isFalse);
+      expect(nativeCalls, isEmpty);
+      expect(externalCalls, isEmpty);
     });
   });
 
