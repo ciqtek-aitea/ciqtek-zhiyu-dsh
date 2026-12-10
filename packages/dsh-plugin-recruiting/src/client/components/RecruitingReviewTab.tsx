@@ -229,6 +229,7 @@ export function RecruitingReviewTab({
   const [jobPromptsInitialTitle, setJobPromptsInitialTitle] = useState<string | null>(null)
   const [jobPromptsSyncingLive, setJobPromptsSyncingLive] = useState(false)
   const [jobPromptsLiveSyncError, setJobPromptsLiveSyncError] = useState<string | null>(null)
+  const [jobPromptsLiveSyncSummary, setJobPromptsLiveSyncSummary] = useState<string | null>(null)
 
   const refreshUnifiedCandidates = useCallback(
     async (options?: { silent?: boolean }) => {
@@ -297,18 +298,25 @@ export function RecruitingReviewTab({
   }, [apiClient])
 
   const refreshJobPrompts = useCallback(
-    async (syncLive = false, syncPlatform?: PlatformId) => {
+    async (syncLive = false, syncPlatform?: PlatformId | 'all') => {
       if (!apiClient.listJobPrompts) return
-      if (syncLive) setJobPromptsSyncingLive(true)
+      if (syncLive) {
+        setJobPromptsSyncingLive(true)
+        setJobPromptsLiveSyncSummary(null)
+      }
       try {
         let syncErr: string | null = null
-        if (syncLive && syncPlatform && apiClient.syncJobPromptJobs) {
-          const syncRes = await apiClient.syncJobPromptJobs(syncPlatform)
+        let syncSummary: string | null = null
+        if (syncLive && apiClient.syncJobPromptJobs) {
+          const target = syncPlatform ?? 'all'
+          const syncRes = await apiClient.syncJobPromptJobs(target)
           syncErr = syncRes.liveSyncError ?? null
+          syncSummary = syncRes.liveSyncSummary ?? null
           const fullRes = await apiClient.listJobPrompts({})
           setJobPromptItems(fullRes.items)
           setAvailablePromptJobs(fullRes.availableJobs)
           setJobPromptsLiveSyncError(syncErr)
+          setJobPromptsLiveSyncSummary(syncSummary)
           return
         }
         const res = await apiClient.listJobPrompts(
@@ -317,11 +325,13 @@ export function RecruitingReviewTab({
         setJobPromptItems(res.items)
         setAvailablePromptJobs(res.availableJobs)
         setJobPromptsLiveSyncError(res.liveSyncError ?? null)
+        setJobPromptsLiveSyncSummary(res.liveSyncSummary ?? null)
       } catch (err) {
         if (syncLive) {
           setJobPromptsLiveSyncError(
             (err as Error)?.message || '拉取平台在招职位失败，已保留本地岗位列表。'
           )
+          setJobPromptsLiveSyncSummary(null)
         }
       } finally {
         if (syncLive) setJobPromptsSyncingLive(false)
@@ -916,6 +926,7 @@ export function RecruitingReviewTab({
       setJobPromptsInitialTitle(jobTitle ?? null)
       setJobPromptsInitialTab(tab)
       setJobPromptsLiveSyncError(null)
+      setJobPromptsLiveSyncSummary(null)
       setJobPromptsModalOpen(true)
       if (!demoRound) {
         void refreshJobPrompts(false)
@@ -924,8 +935,9 @@ export function RecruitingReviewTab({
     [demoRound, refreshJobPrompts]
   )
 
-  const handleSyncLiveJobPrompts = async (platform: PlatformId = 'liepin') => {
+  const handleSyncLiveJobPrompts = async (platform: PlatformId | 'all' = 'all') => {
     if (demoRound) {
+      setJobPromptsLiveSyncSummary(null)
       setJobPromptsLiveSyncError('演练模式不发起真实平台网络同步，仅支持本地内存态配置演示。')
       return
     }
@@ -1304,6 +1316,7 @@ export function RecruitingReviewTab({
         metrics={activeCalibrationMetrics}
         syncingLive={jobPromptsSyncingLive}
         liveSyncError={jobPromptsLiveSyncError}
+        liveSyncSummary={jobPromptsLiveSyncSummary}
         onSyncLiveJobs={handleSyncLiveJobPrompts}
         onSavePrompt={handleSaveJobPrompt}
         onDeletePrompt={handleDeleteJobPrompt}

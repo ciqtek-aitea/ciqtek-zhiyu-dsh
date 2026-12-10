@@ -877,12 +877,21 @@ export interface JobPromptResolveResult {
   matched: JobPromptRecord | null
 }
 
+export interface JobPromptPlatformSyncItem {
+  platform: PlatformId
+  status: 'synced' | 'skipped' | 'failed'
+  jobCount?: number
+  reason?: string | null
+}
+
 export interface JobPromptListResponse {
   items: JobPromptRecord[]
   availableJobs: AvailableJobOption[]
   matched: JobPromptRecord | null
   hasPrompt: boolean
   liveSyncError?: string | null
+  liveSyncSummary?: string | null
+  syncResults?: JobPromptPlatformSyncItem[]
 }
 
 export interface JobPromptGenerateRequest {

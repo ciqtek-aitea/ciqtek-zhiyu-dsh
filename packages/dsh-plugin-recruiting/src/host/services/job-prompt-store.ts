@@ -839,15 +839,12 @@ export class JobPromptStore {
       jobTitle: string
     ): AvailableJobOption | undefined => {
       if (jobId) {
-        const exact = byPlatformId.get(`${platform}:${jobId}`) ?? byPlatformId.get(`all:${jobId}`)
+        const exact = byPlatformId.get(`${platform}:${jobId}`)
         if (exact) return exact
       }
       const normTitle = normalizeJobTitleForMatch(jobTitle)
       if (normTitle) {
-        return (
-          byPlatformTitle.get(`${platform}:${normTitle}`) ??
-          byPlatformTitle.get(`all:${normTitle}`)
-        )
+        return byPlatformTitle.get(`${platform}:${normTitle}`)
       }
       return undefined
     }
@@ -897,7 +894,7 @@ export class JobPromptStore {
           jobId: cleanId,
           jobTitle: cleanTitle,
           hasPrompt: false,
-          source: 'live_liepin',
+          source: platform === 'liepin' ? 'live_liepin' : 'live_platform',
           updatedAt: null,
           jobStatus: 'active',
           lastSeenOnlineAt: nowIso
@@ -982,7 +979,7 @@ export class JobPromptStore {
       status === 'active' ? 0 : status === 'offline' ? 2 : 1
 
     const sourceRank = (s: AvailableJobOption['source']): number =>
-      s === 'saved' ? 0 : s === 'live_liepin' ? 1 : s === 'archived' ? 2 : 3
+      s === 'saved' ? 0 : s === 'live_liepin' || s === 'live_platform' ? 1 : s === 'archived' ? 2 : 3
 
     return result.sort((a, b) => {
       const srDiff = statusRank(a.jobStatus) - statusRank(b.jobStatus)

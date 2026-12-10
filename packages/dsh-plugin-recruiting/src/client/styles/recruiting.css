@@ -80,6 +80,19 @@
   --status-neutral: #9ca3af;
   --status-neutral-bg: rgba(156, 163, 175, 0.14);
 
+  --plat-liepin-fg: #fb923c;
+  --plat-liepin-bg: rgba(249, 115, 22, 0.16);
+  --plat-liepin-border: rgba(251, 146, 60, 0.34);
+  --plat-boss-fg: #2dd4bf;
+  --plat-boss-bg: rgba(20, 184, 166, 0.16);
+  --plat-boss-border: rgba(45, 212, 191, 0.34);
+  --plat-zhilian-fg: #60a5fa;
+  --plat-zhilian-bg: rgba(59, 130, 246, 0.16);
+  --plat-zhilian-border: rgba(96, 165, 250, 0.34);
+  --plat-51job-fg: #c084fc;
+  --plat-51job-bg: rgba(168, 85, 247, 0.16);
+  --plat-51job-border: rgba(192, 132, 252, 0.34);
+
   --font-sans: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Inter", "PingFang SC", "Hiragino Sans GB", sans-serif;
   --font-editorial: "PingFang SC", "Hiragino Sans GB", -apple-system, BlinkMacSystemFont, sans-serif;
   --font-mono: "SF Mono", "JetBrains Mono", ui-monospace, Menlo, Consolas, monospace;
@@ -164,6 +177,19 @@
   --status-danger-border: rgba(200, 30, 30, 0.22);
   --status-neutral: #5f6675;
   --status-neutral-bg: rgba(95, 102, 117, 0.08);
+
+  --plat-liepin-fg: #c2410c;
+  --plat-liepin-bg: rgba(234, 88, 12, 0.10);
+  --plat-liepin-border: rgba(194, 65, 12, 0.28);
+  --plat-boss-fg: #0f766e;
+  --plat-boss-bg: rgba(13, 148, 136, 0.10);
+  --plat-boss-border: rgba(15, 118, 110, 0.28);
+  --plat-zhilian-fg: #1d4ed8;
+  --plat-zhilian-bg: rgba(37, 99, 235, 0.10);
+  --plat-zhilian-border: rgba(29, 78, 216, 0.28);
+  --plat-51job-fg: #7e22ce;
+  --plat-51job-bg: rgba(147, 51, 234, 0.10);
+  --plat-51job-border: rgba(126, 34, 206, 0.28);
 }
 
 /* ============================================================================
@@ -2247,6 +2273,138 @@
   .dsh-recruiting-root .er-starter-grid {
     grid-template-columns: 1fr;
   }
+}
+
+/* Calibration Drawer: 4-Platform Filter Strip & Colored Micro-Badges (Light/Dark Safe) */
+.dsh-recruiting-root .er-cal-filter-strip {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
+  padding: 7px 10px;
+  border-bottom: 1px solid var(--border-subtle);
+  background: var(--bg-subtle);
+}
+
+.dsh-recruiting-root .er-cal-filter-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 7px;
+  border-radius: 6px;
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-canvas);
+  color: var(--text-secondary);
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 1.45;
+  transition: border-color 120ms ease, background-color 120ms ease, color 120ms ease;
+}
+
+.dsh-recruiting-root .er-cal-filter-pill:hover {
+  border-color: var(--border-strong);
+  color: var(--text-primary);
+}
+
+.dsh-recruiting-root .er-cal-filter-pill.is-active {
+  border-color: var(--accent-ai-border);
+  background: var(--accent-ai-soft);
+  color: var(--accent-ai);
+  font-weight: 600;
+}
+
+.dsh-recruiting-root .er-cal-filter-count {
+  font-family: var(--font-mono);
+  font-size: 10px;
+  opacity: 0.85;
+  font-variant-numeric: tabular-nums;
+}
+
+.dsh-recruiting-root .er-plat-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0 5px;
+  height: 17px;
+  border-radius: 4px;
+  border: 1px solid var(--border-default);
+  font-size: 10px;
+  font-weight: 600;
+  line-height: 1;
+  letter-spacing: -0.01em;
+  white-space: nowrap;
+}
+
+.dsh-recruiting-root .er-plat-badge-liepin {
+  color: var(--plat-liepin-fg);
+  background: var(--plat-liepin-bg);
+  border-color: var(--plat-liepin-border);
+}
+
+.dsh-recruiting-root .er-plat-badge-boss {
+  color: var(--plat-boss-fg);
+  background: var(--plat-boss-bg);
+  border-color: var(--plat-boss-border);
+}
+
+.dsh-recruiting-root .er-plat-badge-zhilian {
+  color: var(--plat-zhilian-fg);
+  background: var(--plat-zhilian-bg);
+  border-color: var(--plat-zhilian-border);
+}
+
+.dsh-recruiting-root .er-plat-badge-51job {
+  color: var(--plat-51job-fg);
+  background: var(--plat-51job-bg);
+  border-color: var(--plat-51job-border);
+}
+
+.dsh-recruiting-root .er-plat-badge-manual {
+  color: var(--status-neutral);
+  background: var(--status-neutral-bg);
+  border-color: var(--border-default);
+}
+
+.dsh-recruiting-root .er-cal-synced-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 6px;
+  border-radius: 999px;
+  border: 1px solid var(--status-success-border);
+  background: var(--status-success-bg);
+  color: var(--status-success);
+  font-size: 10px;
+  font-weight: 600;
+  line-height: 1.3;
+  white-space: nowrap;
+}
+
+.dsh-recruiting-root .er-cal-offline-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 6px;
+  border-radius: 999px;
+  border: 1px solid var(--border-default);
+  background: var(--status-neutral-bg);
+  color: var(--status-neutral);
+  font-size: 10px;
+  font-weight: 500;
+  line-height: 1.3;
+  white-space: nowrap;
+}
+
+.dsh-recruiting-root .er-cal-linked-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 6px;
+  border-radius: 999px;
+  border: 1px solid var(--accent-ai-border);
+  background: var(--accent-ai-soft);
+  color: var(--accent-ai);
+  font-size: 10px;
+  font-weight: 500;
+  line-height: 1.3;
+  white-space: nowrap;
 }
 
 /* Reduced Motion Accessibility */
