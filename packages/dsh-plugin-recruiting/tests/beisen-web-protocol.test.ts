@@ -601,4 +601,139 @@ describe('BeisenWebProtocol: Quark Signer, One-Way Session Bridge & 6 Screening 
       host.dispose()
     }
   })
+
+  it('never broadcasts busy=true or premature expired during passive sync/verify, while still broadcasting busy=true and serializing active AI protocol calls', async () => {
+    const dir = await makeTempDir()
+    const quark = createSyntheticQuarkResponses()
+    let releaseStaff!: () => void
+    const staffGate = new Promise<void>((resolve) => {
+      releaseStaff = resolve
+    })
+    let staffEntered!: () => void
+    const staffEnteredPromise = new Promise<void>((resolve) => {
+      staffEntered = resolve
+    })
+    const eventsOrder: string[] = []
+
+    const fetchMock = vi.fn(async (input: string | URL | Request) => {
+      const url = String(input)
+      if (url.includes('/quark/s/k')) {
+        eventsOrder.push('quark_key')
+        return new Response(JSON.stringify({ Code: 200, Data: quark.keyData }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' }
+        })
+      }
+      if (url.includes('/quark/s/tp')) {
+        eventsOrder.push('quark_policy')
+        return new Response(JSON.stringify({ Code: 200, Data: quark.policyData }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' }
+        })
+      }
+      if (url.includes('/GetUsersByKeywordWithoutAuth')) {
+        eventsOrder.push('staff_start')
+        staffEntered()
+        await staffGate
+        eventsOrder.push('staff_end')
+        return new Response(
+          JSON.stringify({
+            Code: 1,
+            Data: {
+              SimpleUserModel: [{ Id: 88001, Name: '张筛选', DepartmentName: '研发部' }]
+            }
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } }
+        )
+      }
+      return new Response('{}', { status: 404 })
+    })
+
+    const svc = new BeisenWebProtocolService({
+      sessionFilePath: path.join(dir, 'session.json'),
+      ledgerDir: path.join(dir, 'ledger'),
+      legacyLedgerDir: path.join(dir, 'legacy-ledger'),
+      fetchImpl: fetchMock as unknown as typeof globalThis.fetch
+    })
+
+    const observed: Array<{ state: string; verified: boolean; busy: boolean }> = []
+    const unsub = svc.subscribe((st) => {
+      observed.push({ state: st.state, verified: st.verified, busy: st.busy })
+    })
+
+    try {
+      // 1. Initial sync + live verify -> turns online & verified with ZERO busy=true broadcasts
+      const firstSync = await svc.syncFromBrowserSnapshot({
+        snapshot: makeSnapshot(),
+        verifyLive: true
+      })
+      expect(firstSync.ok).toBe(true)
+      expect(firstSync.personalWeb.state).toBe('online')
+      expect(firstSync.personalWeb.verified).toBe(true)
+      expect(firstSync.personalWeb.busy).toBe(false)
+      expect(observed.some((s) => s.busy)).toBe(false)
+
+      // 2. Subsequent passive navigation sync while already online -> ZERO busy=true AND ZERO premature expired!
+      observed.length = 0
+      const secondSync = await svc.syncFromBrowserSnapshot({
+        snapshot: makeSnapshot(),
+        verifyLive: true
+      })
+      expect(secondSync.ok).toBe(true)
+      expect(observed.length).toBeGreaterThan(0)
+      expect(observed.every((s) => !s.busy && s.state === 'online' && s.verified)).toBe(true)
+
+      // 3. Read-only verifyLive() -> ZERO busy=true broadcasts
+      observed.length = 0
+      const verified = await svc.verifyLive()
+      expect(verified.ok).toBe(true)
+      expect(observed.some((s) => s.busy)).toBe(false)
+
+      // 4. Active AI protocol call (searchScreener) MUST broadcast busy=true -> busy=false AND serialize against concurrent passive sync
+      observed.length = 0
+      eventsOrder.length = 0
+      const aiSearchPromise = svc.searchScreener('张筛选')
+      await staffEnteredPromise
+      expect(svc.getStatus().busy).toBe(true)
+      expect(observed.some((s) => s.busy)).toBe(true)
+
+      // Queue a passive sync while AI search is holding the serial lock -> must wait until AI search finishes, and never re-flip busy=true
+      const queuedSyncPromise = svc.syncFromBrowserSnapshot({
+        snapshot: makeSnapshot(),
+        verifyLive: true
+      })
+      releaseStaff()
+      const [searchRes, queuedSyncRes] = await Promise.all([aiSearchPromise, queuedSyncPromise])
+      expect(searchRes.ok).toBe(true)
+      expect(queuedSyncRes.ok).toBe(true)
+      expect(svc.getStatus().busy).toBe(false)
+
+      // Verify strict serialization: queued sync's quark_key only ran AFTER staff_end!
+      const staffEndIdx = eventsOrder.indexOf('staff_end')
+      const lastQuarkKeyIdx = eventsOrder.lastIndexOf('quark_key')
+      expect(staffEndIdx).toBeGreaterThan(-1)
+      expect(lastQuarkKeyIdx).toBeGreaterThan(staffEndIdx)
+
+      // Only one busy=true -> busy=false cycle occurred (from searchScreener, NOT from queuedSync)
+      const busyTrueCount = observed.filter((s) => s.busy).length
+      expect(busyTrueCount).toBeGreaterThanOrEqual(1)
+      const lastBusyTrueIdx = observed.map((s) => s.busy).lastIndexOf(true)
+      const firstBusyFalseAfter = observed.findIndex((s, i) => i > lastBusyTrueIdx && !s.busy)
+      expect(firstBusyFalseAfter).toBeGreaterThan(lastBusyTrueIdx)
+
+      // 5. Disk-only sync (verifyLive: false) STILL enforces E-BS-02 invariant (expired + unverified + busy=false)
+      observed.length = 0
+      const diskOnly = await svc.syncFromBrowserSnapshot({
+        snapshot: makeSnapshot(),
+        verifyLive: false
+      })
+      expect(diskOnly.synced).toBe(true)
+      expect(diskOnly.personalWeb.state).toBe('expired')
+      expect(diskOnly.personalWeb.verified).toBe(false)
+      expect(diskOnly.personalWeb.busy).toBe(false)
+      expect(observed.some((s) => s.busy)).toBe(false)
+    } finally {
+      unsub()
+    }
+  })
 })

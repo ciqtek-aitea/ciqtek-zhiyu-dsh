@@ -588,8 +588,14 @@ export function BeisenBrowserTab({
         setActionError(null)
       }
 
+      const alreadyVerifiedOnline =
+        personalWebRef.current?.state === 'online' && personalWebRef.current.verified === true
+      const showSyncingUi = mode === 'manual' || !alreadyVerifiedOnline
+
       syncingRef.current = true
-      setSyncing(true)
+      if (showSyncingUi) {
+        setSyncing(true)
+      }
       try {
         if (browserBridge?.readSessionSnapshot && apiClient.syncBeisenWebSession) {
           const lease = leaseRef.current || descriptor.partition
@@ -626,7 +632,9 @@ export function BeisenBrowserTab({
         return false
       } finally {
         syncingRef.current = false
-        setSyncing(false)
+        if (showSyncingUi) {
+          setSyncing(false)
+        }
       }
     },
     [apiClient, browserBridge, descriptor.allowedDomains, descriptor.partition, notifyStatus]
@@ -1032,7 +1040,7 @@ export function BeisenBrowserTab({
                   <span>北森私有协议执行中（界面已临时锁定）</span>
                 </div>
                 <p className="text-[12px] leading-relaxed text-text-secondary">
-                  @beisen 正在使用个人北森通道串行执行业务筛选或实时校验，为防止人机并发冲突已临时锁定点击，浏览器保持常驻并在执行完成后自动解锁。
+                  @beisen 正在使用个人北森通道串行执行业务筛选私有协议，为防止人机并发冲突已临时锁定点击，浏览器保持常驻并在执行完成后自动解锁。
                 </p>
               </div>
             </div>

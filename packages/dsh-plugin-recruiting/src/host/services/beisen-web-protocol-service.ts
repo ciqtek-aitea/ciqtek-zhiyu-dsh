@@ -425,18 +425,26 @@ export class BeisenWebProtocolService {
     return snapshot
   }
 
-  private async withSerialLock<T>(fn: () => Promise<T>): Promise<T> {
+  private async withSerialLock<T>(
+    fn: () => Promise<T>,
+    options: { broadcastBusy?: boolean } = {}
+  ): Promise<T> {
+    const broadcastBusy = options.broadcastBusy !== false
     const prev = this.serialQueue
     let release!: () => void
     this.serialQueue = new Promise<void>((resolve) => {
       release = resolve
     })
     await prev.catch(() => undefined)
-    this.updateStatus({ busy: true })
+    if (broadcastBusy) {
+      this.updateStatus({ busy: true })
+    }
     try {
       return await fn()
     } finally {
-      this.updateStatus({ busy: false })
+      if (broadcastBusy) {
+        this.updateStatus({ busy: false })
+      }
       release()
     }
   }
@@ -489,46 +497,63 @@ export class BeisenWebProtocolService {
   }
 
   async syncFromBrowserSnapshot(req: BeisenWebSyncRequest): Promise<BeisenWebSyncResponse> {
-    const res = await this.withSerialLock(async () => {
-      const written = await syncBrowserSnapshotToBeisenFile({
-        filePath: this.sessionFilePath,
-        snapshot: req.snapshot,
-        beisenIdentity: req.beisenIdentity,
-        forbiddenRoots: this.forbiddenRoots,
-        hostFingerprint: this.hostFingerprint,
-        nowMs: this.nowFn()
-      })
+    // Passive one-way browser sync is strictly serialized against active AI protocol operations
+    // via `serialQueue`, but MUST NEVER broadcast `busy: true` (which is reserved exclusively
+    // for active AI protocol execution and locks the Beisen browser UI).
+    const res = await this.withSerialLock(
+      async () => {
+        const written = await syncBrowserSnapshotToBeisenFile({
+          filePath: this.sessionFilePath,
+          snapshot: req.snapshot,
+          beisenIdentity: req.beisenIdentity,
+          forbiddenRoots: this.forbiddenRoots,
+          hostFingerprint: this.hostFingerprint,
+          nowMs: this.nowFn()
+        })
 
-      // Invalidate RAM policy when browser snapshot changes
-      this.ramPolicy = null
+        // Invalidate RAM policy when browser snapshot changes
+        this.ramPolicy = null
 
-      this.updateStatus({
-        state: 'expired',
-        verified: false,
-        tenantId: written.session.identity.tenantId,
-        operatorUserId: written.session.identity.operatorUserId,
-        operatorName: written.session.identity.operatorName,
-        cookieCount: written.cookieCount,
-        lastSyncedAt: written.updatedAt,
-        errorCode: null,
-        remediation: '已单向同步北森快照，正在在线验明登录态…'
-      })
+        if (req.verifyLive === false) {
+          this.updateStatus({
+            state: 'expired',
+            verified: false,
+            tenantId: written.session.identity.tenantId,
+            operatorUserId: written.session.identity.operatorUserId,
+            operatorName: written.session.identity.operatorName,
+            cookieCount: written.cookieCount,
+            lastSyncedAt: written.updatedAt,
+            errorCode: null,
+            remediation: '已单向同步北森快照，正在在线验明登录态…'
+          })
+          return {
+            ok: true,
+            synced: true,
+            cookieCount: written.cookieCount
+          }
+        }
 
-      if (req.verifyLive === false) {
+        // When verifying live in the same call, do NOT broadcast a premature `state: 'expired'`
+        // intermediate transition before `verifyLiveUnlocked()` finishes — otherwise an already
+        // online session flashes expired banners or triggers an unintended redirect to /Login.
+        const verifyRes = await this.verifyLiveUnlocked()
+        if (!verifyRes.ok) {
+          this.updateStatus({
+            tenantId: written.session.identity.tenantId ?? this.status.tenantId,
+            operatorUserId: written.session.identity.operatorUserId ?? this.status.operatorUserId,
+            operatorName: written.session.identity.operatorName ?? this.status.operatorName,
+            cookieCount: written.cookieCount,
+            lastSyncedAt: written.updatedAt
+          })
+        }
         return {
-          ok: true,
+          ok: verifyRes.ok,
           synced: true,
           cookieCount: written.cookieCount
         }
-      }
-
-      const verifyRes = await this.verifyLiveUnlocked()
-      return {
-        ok: verifyRes.ok,
-        synced: true,
-        cookieCount: written.cookieCount
-      }
-    })
+      },
+      { broadcastBusy: false }
+    )
     return {
       ...res,
       personalWeb: this.getStatus()
@@ -536,7 +561,11 @@ export class BeisenWebProtocolService {
   }
 
   async verifyLive(): Promise<BeisenWebVerifyResponse> {
-    const res = await this.withSerialLock(() => this.verifyLiveUnlocked())
+    // Read-only liveness probe is serialized via `serialQueue` without broadcasting `busy: true`
+    // so passive health checks never flash the AI mutex lock overlay.
+    const res = await this.withSerialLock(() => this.verifyLiveUnlocked(), {
+      broadcastBusy: false
+    })
     return {
       ok: res.ok,
       personalWeb: this.getStatus()

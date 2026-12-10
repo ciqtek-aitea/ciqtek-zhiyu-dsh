@@ -1304,4 +1304,103 @@ describe('EmbeddedRecruitingSuiteOverlay & 6-tab keep-alive / URL memory / Home 
       })
     )
   })
+
+  it('never flashes busy lock overlay, expired banner, login redirect, or syncing spinner when navigating inside Beisen or switching tabs while AI is idle', async () => {
+    vi.useFakeTimers()
+    let resolveSync!: () => void
+    const syncBeisenWebSession = vi.fn(
+      () =>
+        new Promise<{ ok: boolean; synced: boolean; cookieCount: number; personalWeb: BeisenPersonalWebStatus }>(
+          (resolve) => {
+            resolveSync = () =>
+              resolve({
+                ok: true,
+                synced: true,
+                cookieCount: 6,
+                personalWeb: makeBeisenPersonalWeb({
+                  lastSyncedAt: '2026-12-10T06:00:00Z',
+                  lastVerifiedAt: '2026-12-10T06:00:01Z'
+                })
+              })
+          }
+        )
+    )
+
+    const { apiClient } = createMockApiClient()
+    apiClient.syncBeisenWebSession = syncBeisenWebSession
+    const { bridge } = createMockBrowserBridge()
+    const ctrl = createOverlayController()
+
+    await act(async () => {
+      root = createRoot(mountContainer as unknown as Element)
+      root.render(
+        createElement(EmbeddedRecruitingSuiteOverlay, {
+          apiClient,
+          browserBridge: bridge,
+          subscribe: ctrl.subscribe,
+          onOpenZhiyuBatch: vi.fn(),
+          onFocusAiChat: vi.fn(),
+          onZhiyuAuthChanged: vi.fn(),
+          onChannelStatusChanged: vi.fn(),
+          onBeisenStatusChanged: vi.fn()
+        })
+      )
+      await flushMicrotasks()
+    })
+
+    // 1. Open Beisen tab while AI is idle (online & verified)
+    await ctrl.setView('beisen')
+    const beisenLayer = mountContainer!.querySelector('[data-keepalive-view="beisen"]')!
+    const beisenWv = beisenLayer.querySelector('webview')!
+    await act(async () => {
+      beisenWv.dispatchEvent(new FakeEvent('dom-ready'))
+      await flushMicrotasks()
+    })
+    expect(beisenLayer.querySelector('[data-testid="beisen-busy-lock-overlay"]')).toBeNull()
+    expect(beisenLayer.querySelector('[data-testid="beisen-remediation-banner"]')).toBeNull()
+
+    // 2. User navigates to another subpage inside Beisen -> triggers debounced passive auto-sync
+    beisenWv.currentUrl = 'https://cloud.italent.cn/Recruitment/CandidateList?page=2'
+    await act(async () => {
+      beisenWv.dispatchEvent(
+        new FakeEvent('did-navigate', {
+          url: 'https://cloud.italent.cn/Recruitment/CandidateList?page=2',
+          isMainFrame: true
+        })
+      )
+      await vi.advanceTimersByTimeAsync(900)
+      await flushMicrotasks()
+    })
+    expect(syncBeisenWebSession).toHaveBeenCalledTimes(1)
+
+    // While passive auto-sync is STILL in flight: ZERO lock overlay, ZERO expired banner, ZERO syncing flash!
+    expect(beisenLayer.querySelector('[data-testid="beisen-busy-lock-overlay"]')).toBeNull()
+    expect(beisenLayer.querySelector('[data-testid="beisen-remediation-banner"]')).toBeNull()
+    expect(beisenLayer.querySelector('[data-testid="beisen-sync-status"]')?.textContent).not.toContain(
+      '同步并校验中'
+    )
+    expect(beisenLayer.querySelector('[data-testid="beisen-sync-status"]')?.textContent).not.toContain(
+      '私有协议执行中'
+    )
+    expect(beisenLayer.querySelector('[data-testid="beisen-home-btn"]')?.disabled).toBe(false)
+    expect(beisenWv.style.pointerEvents).toBe('auto')
+    expect(beisenWv.hasAttribute('inert')).toBe(false)
+
+    // Resolve passive auto-sync -> still zero lock overlay, zero login redirect
+    await act(async () => {
+      resolveSync()
+      await flushMicrotasks()
+    })
+    expect(beisenLayer.querySelector('[data-testid="beisen-busy-lock-overlay"]')).toBeNull()
+    expect(beisenLayer.querySelector('[data-testid="beisen-remediation-banner"]')).toBeNull()
+    expect(beisenWv.loadURL).not.toHaveBeenCalledWith(BEISEN_CHANNEL_DESCRIPTOR.loginUrl)
+
+    // 3. Switch from Beisen to Liepin -> Zhiyu -> Bot chat ('none') -> back to Beisen: NEVER flashes any AI lock overlay!
+    for (const nextView of ['liepin', 'zhiyu', 'none', 'beisen'] as const) {
+      await ctrl.setView(nextView)
+      expect(mountContainer!.querySelector('[data-testid="beisen-busy-lock-overlay"]')).toBeNull()
+      expect(mountContainer!.querySelector('[data-testid="liepin-ai-lock-overlay"]')).toBeNull()
+      expect(mountContainer!.querySelector('[data-testid="liepin-locked-unmounted-card"]')).toBeNull()
+    }
+  })
 })

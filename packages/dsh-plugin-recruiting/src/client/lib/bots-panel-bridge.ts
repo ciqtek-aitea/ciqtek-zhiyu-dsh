@@ -225,7 +225,7 @@ export function isBeisenBotDetail(detail: HTMLElement | null | undefined): boole
 
 /**
  * Maps a Beisen personal web session status to the strict 3-state nav dot tone:
- * - `running` (blue): private protocol execution or sync in progress (`busy === true`)
+ * - `running` (blue): active AI private protocol execution in progress (`busy === true`; passive sync/verify never sets `busy`)
  * - `online` (green): ONLY when `state === 'online' && verified === true` (disk-only unverified stays red!)
  * - `offline` (red): logged out, expired, quark drift, or unverified
  */
