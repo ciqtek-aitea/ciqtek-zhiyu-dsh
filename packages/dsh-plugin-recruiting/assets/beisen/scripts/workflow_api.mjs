@@ -36,10 +36,12 @@ export function buildRequest(e,params,{executeWrite=false,purpose='',query={}}={
  return out;
 }
 export function classifyResult(e,http,payload){
+ const rawMsg=typeof payload?.message==='string'?payload.message.trim():typeof payload?.Message==='string'?payload.Message.trim():'';
+ const safeMsg=rawMsg?rawMsg.replace(/https?:\/\/\S+/g,'[URL]').replace(/[\r\n]+/g,' ').slice(0,240):'';
  const s={action:e.action,interfaceId:e.interfaceId,http,code:payload?.code};const c=Number(payload?.code),d=payload?.data;
- if([401,403].includes(http)||[401,403].includes(c))return {...s,status:'AUTHORIZATION_REQUIRED'};
- if(http===429||c===429)return {...s,status:'RATE_LIMITED'};
- if(http<200||http>=300||c!==200)return {...s,status:'BUSINESS_ERROR'};
+ if([401,403].includes(http)||[401,403].includes(c))return {...s,status:'AUTHORIZATION_REQUIRED',...(safeMsg?{message:safeMsg}:{})};
+ if(http===429||c===429)return {...s,status:'RATE_LIMITED',...(safeMsg?{message:safeMsg}:{})};
+ if(http<200||http>=300||c!==200)return {...s,status:'BUSINESS_ERROR',...(safeMsg?{message:safeMsg}:{})};
  if(e.write)return {...s,status:'ACCEPTED_NEEDS_READBACK'};
  if(d===undefined)return {...s,status:'RESPONSE_SHAPE_ERROR'};
  if(e.action==='GetInterviewers'&&!(Number(d?.beisenUserId)>0))return {...s,status:'SEMANTIC_INVALID'};

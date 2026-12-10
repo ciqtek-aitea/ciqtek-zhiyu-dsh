@@ -10,13 +10,16 @@ import {
 } from '../src/host/index.js'
 import {
   ALWAYS_HITL_BEISEN_ACTIONS,
+  BEISEN_DEFAULT_TENANT_VIDEO_WAY,
   BEISEN_OFFER_WRITE_HARD_BLOCKED_CODE,
+  BEISEN_VIDEO_WAY_OPTIONS,
   BeisenWorkflowService,
   doesBeisenPayloadTriggerExternalNotice,
   evaluateBeisenHitlGuard,
   HARD_BLOCKED_BEISEN_ACTIONS,
   isHardBlockedBeisenAction,
-  validateBeisenCalendarQueryParams
+  validateBeisenCalendarQueryParams,
+  validateBeisenInterviewVideoParams
 } from '../src/host/services/beisen-service.js'
 import { ConfigStore } from '../src/host/services/config-store.js'
 
@@ -399,5 +402,194 @@ describe('BeisenWorkflowService: Offer Hard Block, Strict HITL Gate & Calendar G
     } finally {
       host.dispose()
     }
+  })
+
+  it('exposes official VideoWay enums (4=腾讯会议), enforces videoTool guard on video interviews, preserves sanitized BUSINESS_ERROR messages, and resolves Calendar alias', async () => {
+    const dir = await makeTempDir()
+    const envPath = path.join(dir, 'beisen-openapi.env')
+    await fs.writeFile(
+      envPath,
+      'BEISEN_APP_KEY=test_key_video123\nBEISEN_APP_SECRET=test_secret_video789\nBEISEN_BASE_URL=https://openapi.italent.cn\n',
+      { mode: 0o600 }
+    )
+    const configStore = new ConfigStore({ hrWorkspace: path.join(dir, 'workbench') })
+    const sentBodies: Array<{ url: string; body: Record<string, unknown> }> = []
+    let returnBusinessError = false
+    const fetchMock = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+      if (url.includes('/token')) {
+        return new Response(
+          JSON.stringify({ access_token: 'mock_beisen_tok_video', expires_in: 3600 }),
+          { status: 200, headers: { 'content-type': 'application/json' } }
+        )
+      }
+      if (typeof init?.body === 'string') {
+        sentBodies.push({ url, body: JSON.parse(init.body) as Record<string, unknown> })
+      }
+      if (returnBusinessError) {
+        return new Response(
+          JSON.stringify({
+            code: 400,
+            message: '视频工具参数无效：test_secret_video789 详情见 https://open.italent.cn/doc?token=abc',
+            data: null
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } }
+        )
+      }
+      return new Response(
+        JSON.stringify({
+          code: 200,
+          message: '安排成功',
+          data: {
+            interviewArrangementId: '11111111-2222-3333-4444-555555555591',
+            interviewScheduleId: '11111111-2222-3333-4444-555555555592',
+            interviewId: '11111111-2222-3333-4444-555555555593'
+          }
+        }),
+        { status: 200, headers: { 'content-type': 'application/json' } }
+      )
+    })
+
+    const service = new BeisenWorkflowService({
+      configStore,
+      envFilePath: envPath,
+      envOverride: {},
+      fetchImpl: fetchMock as unknown as typeof globalThis.fetch
+    })
+
+    // 1. Status tenantHints & describeAction enrich VideoWay=4 (腾讯会议) without mutating cache
+    const status = await service.getStatus()
+    expect(status.tenantHints.defaultVideoWay).toBe(BEISEN_DEFAULT_TENANT_VIDEO_WAY)
+    expect(status.tenantHints.defaultVideoWayName).toBe('腾讯会议')
+    expect(BEISEN_VIDEO_WAY_OPTIONS[4]).toBe('腾讯会议')
+
+    for (const action of ['ArrangeSingleInterview', 'EditSingleInterview'] as const) {
+      const desc = service.describeAction(action)
+      expect(desc.fieldOptions?.videoWay?.[4]).toBe('腾讯会议')
+      expect(desc.fieldOptions?.interviewWayId?.[3]).toBe('视频面试')
+      expect(desc.tenantInterviewDefaults).toMatchObject({
+        videoWay: 4,
+        videoWayName: '腾讯会议',
+        maxInterviewersForTencentMeeting: 10,
+        videoAppAccountIdRequired: false
+      })
+      const videoDto = desc.components?.[
+        'Beisen.RecruitV6OpenAPI.ServiceInterface.Model.VideoToolDto'
+      ] as { properties?: { videoWay?: { description?: string } } } | undefined
+      expect(videoDto?.properties?.videoWay?.description).toContain('4=腾讯会议')
+    }
+
+    // Calendar alias resolves cleanly
+    expect(service.describeAction('Calendar/GetByOwnerAndTime').action).toBe('GetByOwnerAndTime')
+
+    // 2. Pre-network validation catches missing videoTool, guessed videoWay=2 (牛客), empty videoWay=0, invalid enum, >10 interviewers, way mismatch
+    const baseVideoParams = {
+      ...VALID_INTERVIEW_PARAMS_SILENT,
+      interviewWayId: 3
+    }
+
+    await expect(
+      service.callAction({
+        action: 'ArrangeSingleInterview',
+        params: baseVideoParams,
+        executeWrite: false
+      })
+    ).rejects.toThrow(/BEISEN_VIDEO_TOOL_REQUIRED/)
+
+    expect(() =>
+      validateBeisenInterviewVideoParams('EditSingleInterview', {
+        interviewWayId: 3,
+        videoTool: { videoWay: 2 }
+      })
+    ).toThrow(/BEISEN_VIDEO_JOB_TYPE_REQUIRED.*videoWay=4/)
+
+    expect(() =>
+      validateBeisenInterviewVideoParams('ArrangeSingleInterview', {
+        ...baseVideoParams,
+        videoTool: { videoWay: 0 }
+      })
+    ).toThrow(/BEISEN_CUSTOM_VIDEO_LINK_REQUIRED/)
+
+    expect(() =>
+      validateBeisenInterviewVideoParams('ArrangeSingleInterview', {
+        ...baseVideoParams,
+        videoTool: { videoWay: 0, videoUrl: 'https://meeting.example.com/room/1' }
+      })
+    ).not.toThrow()
+
+    expect(() =>
+      validateBeisenInterviewVideoParams('ArrangeSingleInterview', {
+        ...baseVideoParams,
+        videoTool: { videoWay: 99 }
+      })
+    ).toThrow(/BEISEN_VIDEO_WAY_INVALID/)
+
+    expect(() =>
+      validateBeisenInterviewVideoParams('ArrangeSingleInterview', {
+        ...baseVideoParams,
+        interviewerIds: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11],
+        videoTool: { videoWay: 4 }
+      })
+    ).toThrow(/BEISEN_TENCENT_MEETING_INTERVIEWER_LIMIT/)
+
+    expect(() =>
+      validateBeisenInterviewVideoParams('ArrangeSingleInterview', {
+        ...VALID_INTERVIEW_PARAMS_SILENT,
+        interviewWayId: 1,
+        videoTool: { videoWay: 4 }
+      })
+    ).toThrow(/BEISEN_VIDEO_TOOL_WAY_MISMATCH/)
+
+    // EditSingleInterview without interviewWayId/videoTool remains allowed (e.g. subject/time edit)
+    expect(() =>
+      validateBeisenInterviewVideoParams('EditSingleInterview', {
+        interviewArrangementId: '11111111-2222-3333-4444-555555555591',
+        interviewSubject: '调整主题'
+      })
+    ).not.toThrow()
+
+    expect(fetchMock).not.toHaveBeenCalled()
+
+    // 3. Valid Tencent Meeting video interview (interviewWayId=3, videoTool={videoWay:4}) passes preview and executes
+    const tencentParams = {
+      ...baseVideoParams,
+      interviewerIds: [642160788],
+      videoTool: { videoWay: 4 }
+    }
+    const previewRes = await service.callAction({
+      action: 'ArrangeSingleInterview',
+      params: tencentParams,
+      executeWrite: false
+    })
+    expect(previewRes.ok).toBe(true)
+    expect(previewRes.mode).toBe('preview')
+    expect(fetchMock).not.toHaveBeenCalled()
+
+    const execRes = await service.callAction({
+      action: 'ArrangeSingleInterview',
+      params: tencentParams,
+      executeWrite: true,
+      purpose: 'create silent tencent meeting interview draft'
+    })
+    expect(execRes.ok).toBe(true)
+    expect(execRes.mode).toBe('executed')
+    expect(sentBodies[0]?.body.interviewWayId).toBe(3)
+    expect(sentBodies[0]?.body.videoTool).toEqual({ videoWay: 4 })
+
+    // 4. BUSINESS_ERROR preserves sanitized Beisen error message with URLs & secrets redacted
+    returnBusinessError = true
+    const errRes = await service.callAction({
+      action: 'ArrangeSingleInterview',
+      params: tencentParams,
+      executeWrite: true,
+      purpose: 'verify sanitized business error message'
+    })
+    expect(errRes.ok).toBe(false)
+    expect(errRes.summary?.status).toBe('BUSINESS_ERROR')
+    expect(errRes.summary?.code).toBe(400)
+    expect(String(errRes.summary?.message ?? '')).toContain('视频工具参数无效')
+    expect(String(errRes.summary?.message ?? '')).toContain('[URL]')
+    expect(String(errRes.summary?.message ?? '')).not.toContain('test_secret_video789')
+    expect(String(errRes.summary?.message ?? '')).not.toContain('token=abc')
   })
 })

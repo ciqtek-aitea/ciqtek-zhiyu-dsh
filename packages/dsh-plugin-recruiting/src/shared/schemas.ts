@@ -545,6 +545,8 @@ export const beisenDualStatusResponseSchema = z.object({
     timezone: z.string().min(1),
     dateTimeFormat: z.string().min(1),
     defaultApplicantInterviewTemplateCode: z.string().min(1),
+    defaultVideoWay: z.number().int().nonnegative().optional(),
+    defaultVideoWayName: z.string().min(1).optional(),
     verifiedOfferTypeId: z.string().optional()
   }),
   personalWeb: beisenPersonalWebStatusSchema

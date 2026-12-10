@@ -306,6 +306,156 @@ export function evaluateBeisenHitlGuard(
 
 const CALENDAR_TIME_WINDOW_MAX_MS = 30 * 24 * 60 * 60 * 1_000
 
+/**
+ * Official Beisen `Recruitment.InterviewArrangement` datasource options
+ * (verified via `open.italent.cn/api/Metadata/GetDataSource` and CIQTEK live readback).
+ */
+export const BEISEN_INTERVIEW_WAY_OPTIONS = Object.freeze({
+  1: '现场面试',
+  2: '电话面试',
+  3: '视频面试'
+} as const)
+
+export const BEISEN_VIDEO_WAY_OPTIONS = Object.freeze({
+  0: '其他（自定义视频链接/会议号，不自动生成腾讯会议）',
+  1: '北森视频面试',
+  2: '牛客视频面试',
+  3: '赛码视频面试',
+  4: '腾讯会议',
+  5: '飞书视频面试',
+  6: '如流',
+  7: 'ShowMeBug',
+  8: 'Teams',
+  9: '钉钉视频面试',
+  10: 'Zoom'
+} as const)
+
+export const BEISEN_DEFAULT_TENANT_VIDEO_WAY = 4 as const
+export const BEISEN_DEFAULT_TENANT_VIDEO_WAY_NAME = '腾讯会议' as const
+
+export const BEISEN_VIDEO_INTERVIEW_JOB_TYPE_OPTIONS = Object.freeze({
+  1: '技术',
+  2: '非技术'
+} as const)
+
+export const BEISEN_NOTICE_SETTING_OPTIONS = Object.freeze({
+  1: '邮件',
+  2: '短信',
+  3: '智能外呼'
+} as const)
+
+export const BEISEN_ELINK_TAB_OPTIONS = Object.freeze({
+  '1': '原始简历',
+  '2': '标准简历',
+  '3': '筛选结果',
+  '4': '面试评价',
+  '5': '测评报告',
+  '6': '应聘轨迹',
+  '7': '附加资料',
+  '8': '考试结果',
+  '9': '试工评价',
+  '10': '闪面报告',
+  '12': '背调结果',
+  '14': '问卷调研',
+  '15': 'AI面试'
+} as const)
+
+const INTERVIEW_VIDEO_ACTIONS = new Set<string>([
+  'ArrangeSingleInterview',
+  'EditSingleInterview'
+])
+
+const BEISEN_ACTION_ALIASES: Readonly<Record<string, string>> = Object.freeze({
+  'Calendar/GetByOwnerAndTime': 'GetByOwnerAndTime'
+})
+
+const VALID_VIDEO_WAY_SET = new Set<number>(
+  Object.keys(BEISEN_VIDEO_WAY_OPTIONS).map((k) => Number(k))
+)
+
+const VIDEO_WAY_INLINE_SUMMARY =
+  '枚举值：4=腾讯会议（国仪量子默认，系统自动生成候选人/面试官双端腾讯会议链接，无需传 videoAppAccountId，面试官≤10人且开始时间不能选过去）；1=北森视频面试；2=牛客视频面试（需生态账号与 videoInterviewJobType）；3=赛码视频面试（需生态账号与 videoInterviewJobType）；5=飞书视频面试；6=如流；7=ShowMeBug；8=Teams；9=钉钉视频面试；10=Zoom；0=其他（自定义外链/会议号，不会自动生成腾讯会议）。'
+
+export function validateBeisenInterviewVideoParams(
+  action: string,
+  params: Record<string, unknown> | unknown[] | undefined
+): void {
+  if (!INTERVIEW_VIDEO_ACTIONS.has(action)) return
+  if (!params || typeof params !== 'object' || Array.isArray(params)) return
+  const obj = params as Record<string, unknown>
+  const rawWay = obj.interviewWayId
+  const hasWay = rawWay !== undefined && rawWay !== null
+  const interviewWayId = hasWay ? Number(rawWay) : null
+  const rawVideoTool = obj.videoTool
+
+  if (interviewWayId === 3) {
+    if (
+      rawVideoTool === undefined ||
+      rawVideoTool === null ||
+      typeof rawVideoTool !== 'object' ||
+      Array.isArray(rawVideoTool)
+    ) {
+      throw new Error(
+        `BEISEN_VIDEO_TOOL_REQUIRED: 视频面试（interviewWayId=3）必须显式传入 videoTool.videoWay；省略 videoTool 会导致北森按 videoWay=0（其他）建单且不会自动生成腾讯会议链接。国仪量子默认腾讯会议请传 videoTool: { videoWay: ${BEISEN_DEFAULT_TENANT_VIDEO_WAY} }（无需传 videoAppAccountId）；自定义外链请传 videoTool: { videoWay: 0, videoUrl: "..." }。`
+      )
+    }
+    const vt = rawVideoTool as Record<string, unknown>
+    if (vt.videoWay === undefined || vt.videoWay === null) {
+      throw new Error(
+        `BEISEN_VIDEO_TOOL_REQUIRED: 视频面试（interviewWayId=3）的 videoTool 必须显式指定 videoWay（国仪量子默认腾讯会议请传 videoWay: ${BEISEN_DEFAULT_TENANT_VIDEO_WAY}）。`
+      )
+    }
+  }
+
+  if (rawVideoTool === undefined || rawVideoTool === null) return
+  if (typeof rawVideoTool !== 'object' || Array.isArray(rawVideoTool)) {
+    throw new Error('BEISEN_VIDEO_TOOL_INVALID: videoTool 必须为对象（如 { videoWay: 4 }）。')
+  }
+
+  if (hasWay && interviewWayId !== 3) {
+    throw new Error(
+      `BEISEN_VIDEO_TOOL_WAY_MISMATCH: 传入 videoTool 时 interviewWayId 必须为 3（视频面试），当前为 ${String(rawWay)}。`
+    )
+  }
+
+  const vt = rawVideoTool as Record<string, unknown>
+  if (vt.videoWay === undefined || vt.videoWay === null) return
+
+  if (typeof vt.videoWay !== 'number' || !Number.isSafeInteger(vt.videoWay) || !VALID_VIDEO_WAY_SET.has(vt.videoWay)) {
+    throw new Error(
+      `BEISEN_VIDEO_WAY_INVALID: videoTool.videoWay 无效（当前值 ${JSON.stringify(vt.videoWay)}）。${VIDEO_WAY_INLINE_SUMMARY}`
+    )
+  }
+
+  const videoWay = vt.videoWay
+  if (videoWay === BEISEN_DEFAULT_TENANT_VIDEO_WAY) {
+    if (Array.isArray(obj.interviewerIds) && obj.interviewerIds.length > 10) {
+      throw new Error(
+        'BEISEN_TENCENT_MEETING_INTERVIEWER_LIMIT: 腾讯会议（videoWay=4）单场面试官人数不能超过 10 人。'
+      )
+    }
+  } else if (videoWay === 2 || videoWay === 3) {
+    if (vt.videoInterviewJobType === undefined || vt.videoInterviewJobType === null) {
+      const toolLabel = videoWay === 2 ? '牛客视频面试' : '赛码视频面试'
+      throw new Error(
+        `BEISEN_VIDEO_JOB_TYPE_REQUIRED: videoWay=${videoWay} 对应「${toolLabel}」（非腾讯会议），必须传 videoInterviewJobType（1=技术，2=非技术）且依赖生态账号；如需自动生成腾讯会议链接请使用 videoWay=${BEISEN_DEFAULT_TENANT_VIDEO_WAY}。`
+      )
+    }
+  } else if (videoWay === 0) {
+    const hasCustomLink = [
+      vt.videoUrl,
+      vt.interviewerVideoUrl,
+      vt.applicantVideoUrl,
+      vt.meetingNumber
+    ].some((v) => typeof v === 'string' && v.trim().length > 0)
+    if (!hasCustomLink) {
+      throw new Error(
+        `BEISEN_CUSTOM_VIDEO_LINK_REQUIRED: videoWay=0 代表「其他（自定义视频工具）」，不会自动生成腾讯会议链接，必须至少填写 videoUrl / interviewerVideoUrl / applicantVideoUrl / meetingNumber 之一；如需自动生成腾讯会议链接请传 videoTool: { videoWay: ${BEISEN_DEFAULT_TENANT_VIDEO_WAY} }。`
+      )
+    }
+  }
+}
+
 export function validateBeisenCalendarQueryParams(
   action: string,
   params: Record<string, unknown> | unknown[] | undefined
@@ -570,7 +720,9 @@ export class BeisenWorkflowService {
       tenantHints: {
         timezone: 'Asia/Shanghai',
         dateTimeFormat: 'YYYY-MM-DDTHH:mm:ss',
-        defaultApplicantInterviewTemplateCode: 'ApplicantInterviewInvitation'
+        defaultApplicantInterviewTemplateCode: 'ApplicantInterviewInvitation',
+        defaultVideoWay: BEISEN_DEFAULT_TENANT_VIDEO_WAY,
+        defaultVideoWayName: BEISEN_DEFAULT_TENANT_VIDEO_WAY_NAME
       },
       personalWeb
     }
@@ -616,20 +768,73 @@ export class BeisenWorkflowService {
     hitlReason: string | null
     blocked: boolean
     blockReason: string | null
+    fieldOptions?: Record<string, Readonly<Record<string | number, string>>>
+    tenantInterviewDefaults?: {
+      videoWay: number
+      videoWayName: string
+      maxInterviewersForTencentMeeting: number
+      videoAppAccountIdRequired: boolean
+    }
   } {
+    const resolvedAction = BEISEN_ACTION_ALIASES[actionName.trim()] ?? actionName.trim()
     const endpoints = this.loadEndpointsSync()
-    const entry = endpoints.find((ep) => ep.action === actionName)
+    const entry = endpoints.find((ep) => ep.action === resolvedAction)
     if (!entry) {
       throw new Error(`UNKNOWN_BEISEN_ACTION: 未找到北森招聘动作「${actionName}」，请先调用 recruit_beisen_list_actions 查询准确名称。`)
     }
     const hitl = evaluateBeisenHitlGuard(entry)
     const blocked = hitl.tier === 'hard_blocked'
+
+    if (!INTERVIEW_VIDEO_ACTIONS.has(entry.action)) {
+      return {
+        ...entry,
+        hitlTier: hitl.tier,
+        hitlReason: hitl.reason,
+        blocked,
+        blockReason: blocked ? (hitl.code ?? BEISEN_OFFER_WRITE_HARD_BLOCKED_CODE) : null
+      }
+    }
+
+    const clonedComponents = entry.components
+      ? (JSON.parse(JSON.stringify(entry.components)) as Record<string, unknown>)
+      : undefined
+    if (clonedComponents) {
+      for (const comp of Object.values(clonedComponents)) {
+        if (!comp || typeof comp !== 'object') continue
+        const props = (comp as Record<string, unknown>).properties
+        if (!props || typeof props !== 'object') continue
+        const videoWayProp = (props as Record<string, unknown>).videoWay
+        if (videoWayProp && typeof videoWayProp === 'object') {
+          const desc = String((videoWayProp as Record<string, unknown>).description ?? '')
+          if (!desc.includes('4=腾讯会议')) {
+            ;(videoWayProp as Record<string, unknown>).description =
+              `${desc}\n${VIDEO_WAY_INLINE_SUMMARY}`.trim()
+          }
+        }
+      }
+    }
+
     return {
       ...entry,
+      ...(clonedComponents ? { components: clonedComponents } : {}),
       hitlTier: hitl.tier,
       hitlReason: hitl.reason,
       blocked,
-      blockReason: blocked ? (hitl.code ?? BEISEN_OFFER_WRITE_HARD_BLOCKED_CODE) : null
+      blockReason: blocked ? (hitl.code ?? BEISEN_OFFER_WRITE_HARD_BLOCKED_CODE) : null,
+      fieldOptions: {
+        interviewWayId: BEISEN_INTERVIEW_WAY_OPTIONS,
+        videoWay: BEISEN_VIDEO_WAY_OPTIONS,
+        videoInterviewJobType: BEISEN_VIDEO_INTERVIEW_JOB_TYPE_OPTIONS,
+        applicantNoticeSetting: BEISEN_NOTICE_SETTING_OPTIONS,
+        interviewerNoticeSetting: BEISEN_NOTICE_SETTING_OPTIONS,
+        elinkTabs: BEISEN_ELINK_TAB_OPTIONS
+      },
+      tenantInterviewDefaults: {
+        videoWay: BEISEN_DEFAULT_TENANT_VIDEO_WAY,
+        videoWayName: BEISEN_DEFAULT_TENANT_VIDEO_WAY_NAME,
+        maxInterviewersForTencentMeeting: 10,
+        videoAppAccountIdRequired: false
+      }
     }
   }
 
@@ -660,6 +865,9 @@ export class BeisenWorkflowService {
 
     // Strict Asia/Shanghai bare datetime & <30-day window guard for Calendar queries
     validateBeisenCalendarQueryParams(entry.action, params)
+
+    // Strict video interview contract guard (prevent missing videoTool / wrong videoWay enum)
+    validateBeisenInterviewVideoParams(entry.action, params)
 
     const workflowMod = await this.loadWorkflowModule()
 
@@ -751,7 +959,18 @@ export class BeisenWorkflowService {
         client,
         fetchImpl: this.fetchImpl ?? globalThis.fetch
       })
-      const statusStr = String(res.summary?.status ?? '')
+      const sanitizedSummary = { ...res.summary }
+      if (typeof sanitizedSummary.message === 'string') {
+        let safeSummaryMsg = redactSecrets(sanitizedSummary.message)
+        for (const secretVal of [env.BEISEN_APP_KEY, env.BEISEN_APP_SECRET]) {
+          const trimmed = (secretVal ?? '').trim()
+          if (trimmed.length >= 6) {
+            safeSummaryMsg = safeSummaryMsg.split(trimmed).join('[REDACTED]')
+          }
+        }
+        sanitizedSummary.message = safeSummaryMsg
+      }
+      const statusStr = String(sanitizedSummary.status ?? '')
       const isOk = !['BUSINESS_ERROR', 'AUTHORIZATION_REQUIRED', 'RATE_LIMITED', 'SEMANTIC_INVALID', 'RESPONSE_SHAPE_ERROR'].includes(
         statusStr
       )
@@ -764,7 +983,7 @@ export class BeisenWorkflowService {
         write: entry.write,
         hitlTier: hitl.tier,
         requiresUserConfirmation: hitl.requiresUserConfirmation,
-        summary: res.summary,
+        summary: sanitizedSummary,
         data: res.data,
         ...(res.rows !== undefined ? { rows: res.rows } : {}),
         checkedAt

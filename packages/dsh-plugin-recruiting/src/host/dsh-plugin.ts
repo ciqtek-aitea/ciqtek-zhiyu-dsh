@@ -5307,7 +5307,8 @@ export function buildRecruitingDshToolSpecs(
         },
         params: {
           type: 'json',
-          description: '请求参数（对象或数组，日期须统一使用 Asia/Shanghai 裸格式 YYYY-MM-DDTHH:mm:ss，严禁混用 UTC Z）。'
+          description:
+            '请求参数（对象或数组，日期须统一使用 Asia/Shanghai 裸格式 YYYY-MM-DDTHH:mm:ss，严禁混用 UTC Z；ArrangeSingleInterview/EditSingleInterview 选择视频面试 interviewWayId=3 时必须显式传 videoTool，国仪量子默认腾讯会议为 videoTool: { videoWay: 4 }）。'
         },
         query: {
           type: 'json',

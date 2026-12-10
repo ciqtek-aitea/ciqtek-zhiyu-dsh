@@ -1209,6 +1209,8 @@ export interface BeisenDualStatusResponse {
     timezone: string
     dateTimeFormat: string
     defaultApplicantInterviewTemplateCode: string
+    defaultVideoWay?: number
+    defaultVideoWayName?: string
     verifiedOfferTypeId?: string
   }
   personalWeb: BeisenPersonalWebStatus
