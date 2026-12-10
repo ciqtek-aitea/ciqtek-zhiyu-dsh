@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { dirname, join } from 'node:path';
 import { createGateway } from './gateway.mjs';
 
 const host = process.env.GATEWAY_HOST || '127.0.0.1';
@@ -7,6 +8,9 @@ const dbPath = process.env.GATEWAY_DB_PATH || './data/hosts.sqlite';
 const maxBodyBytes = Number(process.env.GATEWAY_MAX_BODY_BYTES || 25 * 1024 * 1024);
 const rateLimitPerMin = Number(process.env.GATEWAY_RATE_LIMIT_PER_MIN || 300);
 const maxStreamsPerHost = Number(process.env.GATEWAY_MAX_STREAMS_PER_HOST || 32);
+const appReleasesDir = process.env.APP_RELEASES_DIR || (dbPath !== ':memory:' ? join(dirname(dbPath), 'releases') : '');
+const appUpdateTicketSecret = process.env.APP_UPDATE_TICKET_SECRET || '';
+const appUpdatePublicBaseUrl = process.env.APP_UPDATE_PUBLIC_BASE_URL || '';
 
 const oneid = process.env.ONEID_CLIENT_SECRET
   ? {
@@ -19,9 +23,18 @@ const oneid = process.env.ONEID_CLIENT_SECRET
     }
   : null;
 
-const gw = createGateway({ dbPath, oneid, maxBodyBytes, rateLimitPerMin, maxStreamsPerHost });
+const gw = createGateway({
+  dbPath,
+  oneid,
+  appReleasesDir,
+  appUpdateTicketSecret: appUpdateTicketSecret || null,
+  appUpdatePublicBaseUrl: appUpdatePublicBaseUrl || null,
+  maxBodyBytes,
+  rateLimitPerMin,
+  maxStreamsPerHost,
+});
 await gw.listen(port, host);
-console.log(`[gateway] listening on http://${host}:${port} (db=${dbPath}, oneid=${Boolean(oneid)})`);
+console.log(`[gateway] listening on http://${host}:${port} (db=${dbPath}, oneid=${Boolean(oneid)}, releasesDir=${appReleasesDir || 'none'})`);
 
 const shutdown = async () => {
   console.log('[gateway] shutting down...');

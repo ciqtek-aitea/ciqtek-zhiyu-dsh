@@ -1,6 +1,8 @@
-import { randomUUID } from 'node:crypto';
+import { createHmac, randomUUID } from 'node:crypto';
 import { createServer } from 'node:http';
+import { dirname, join } from 'node:path';
 import { WebSocketServer } from 'ws';
+import { createAppUpdateHandler } from './app-update.mjs';
 import { createOneIdBff } from './oneid.mjs';
 import {
   clientIp,
@@ -46,10 +48,26 @@ function sendJson(res, status, body) {
   res.end(JSON.stringify(body));
 }
 
+function derivePublicBaseFromRedirectUri(redirectUri) {
+  if (typeof redirectUri !== 'string') return '';
+  const trimmed = redirectUri.trim().replace(/\/+$/, '');
+  const suffix = '/auth/oneid/callback';
+  if (trimmed.endsWith(suffix)) {
+    return trimmed.slice(0, -suffix.length);
+  }
+  return '';
+}
+
 export function createGateway({
   dbPath = ':memory:',
   store: externalStore = null,
   oneid: oneidConfig = null,
+  appReleasesDir = null,
+  appUpdateTicketSecret = null,
+  appUpdatePublicBaseUrl = null,
+  appUpdateTicketTtlMs = 5 * 60_000,
+  appUpdateRateLimitPerMin = 30,
+  appUpdateNow = undefined,
   maxBodyBytes = DEFAULT_MAX_BODY,
   maxResponseBytes = DEFAULT_MAX_RESPONSE_BYTES,
   rateLimitPerMin = DEFAULT_RATE_LIMIT,
@@ -63,6 +81,31 @@ export function createGateway({
   const oneidBff = oneidConfig?.issuer && oneidConfig?.clientId && oneidConfig?.clientSecret
     ? createOneIdBff({ db: store.db, ...oneidConfig, logger })
     : null;
+
+  const resolvedReleasesDir =
+    typeof appReleasesDir === 'string' && appReleasesDir.trim()
+      ? appReleasesDir.trim()
+      : (dbPath && dbPath !== ':memory:' ? join(dirname(dbPath), 'releases') : '');
+  const resolvedTicketSecret =
+    appUpdateTicketSecret ||
+    (oneidConfig?.sessionSecret
+      ? createHmac('sha256', String(oneidConfig.sessionSecret)).update('app-update-ticket-v1').digest()
+      : null);
+  const resolvedPublicBaseUrl =
+    (typeof appUpdatePublicBaseUrl === 'string' && appUpdatePublicBaseUrl.trim()
+      ? appUpdatePublicBaseUrl.trim().replace(/\/+$/, '')
+      : derivePublicBaseFromRedirectUri(oneidConfig?.redirectUri));
+
+  const appUpdateHandler = createAppUpdateHandler({
+    releasesDir: resolvedReleasesDir,
+    ticketSecret: resolvedTicketSecret,
+    publicBaseUrl: resolvedPublicBaseUrl,
+    oneidBff,
+    ticketTtlMs: appUpdateTicketTtlMs,
+    rateLimitPerMin: appUpdateRateLimitPerMin,
+    ...(typeof appUpdateNow === 'function' ? { now: appUpdateNow } : {}),
+    logger,
+  });
 
   /** @type {Map<string, { ws: import('ws').WebSocket, alive: boolean, inflight: Map<string, { res: import('node:http').ServerResponse, started: boolean, bytesWritten: number }> }>} */
   const sessions = new Map();
@@ -235,6 +278,20 @@ export function createGateway({
       return;
     }
 
+    if (pathname.startsWith('/app/')) {
+      Promise.resolve(appUpdateHandler.handle(req, res, pathname, url))
+        .then((handled) => {
+          if (handled === false && !res.headersSent) {
+            sendJson(res, 404, { ok: false, reason: 'not_found' });
+          }
+        })
+        .catch((err) => {
+          logger?.error?.(`[app-update] unhandled error: ${err?.message || err}`);
+          if (!res.headersSent) sendJson(res, 500, { ok: false, reason: 'internal_error' });
+        });
+      return;
+    }
+
     // Route: /h/<hostId>/__dsh_bots/...
     const match = /^\/h\/([^/]+)(\/__dsh_bots(?:\/.*)?)$/.exec(pathname);
     if (!match) {
@@ -371,6 +428,7 @@ export function createGateway({
     store,
     sessions,
     oneidBff,
+    appUpdateHandler,
     disconnectHost,
     async listen(port = 18788, host = '127.0.0.1') {
       await new Promise((resolve, reject) => {
