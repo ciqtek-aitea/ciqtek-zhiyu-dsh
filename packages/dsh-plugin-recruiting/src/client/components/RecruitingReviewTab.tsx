@@ -836,10 +836,11 @@ export function RecruitingReviewTab({
         (c) => Boolean(c.accountLabel?.trim()) || (c.accountId && c.accountId !== 'default')
       )
       const resolvedGroupAccount =
-        accountName?.trim() ||
         (candWithAccount
           ? `${platformDisplayLabel(group.platform)} · ${candWithAccount.accountLabel?.trim() || candWithAccount.accountId}`
-          : undefined)
+          : undefined) ||
+        accountName?.trim() ||
+        undefined
       await apiClient.pushZhiyuBatch({
         roundId: group.roundId,
         platform: group.platform,
