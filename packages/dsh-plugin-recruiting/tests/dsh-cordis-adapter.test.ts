@@ -28,6 +28,7 @@ import {
   inject as clientInject,
   name as clientName,
   RECRUITING_CHANNEL_51JOB_PANEL_ID,
+  RECRUITING_CHANNEL_BEISEN_PANEL_ID,
   RECRUITING_CHANNEL_BOSS_PANEL_ID,
   RECRUITING_CHANNEL_LIEPIN_PANEL_ID,
   RECRUITING_CHANNEL_ZHILIAN_PANEL_ID,
@@ -660,6 +661,7 @@ describe('DSH Cordis Host & Client Adapter', () => {
       RECRUITING_CHANNEL_BOSS_PANEL_ID,
       RECRUITING_CHANNEL_ZHILIAN_PANEL_ID,
       RECRUITING_CHANNEL_51JOB_PANEL_ID,
+      RECRUITING_CHANNEL_BEISEN_PANEL_ID,
       RECRUITING_REVIEW_PANEL_ID,
       RECRUITING_CHANNELS_PANEL_ID
     ])
@@ -671,7 +673,8 @@ describe('DSH Cordis Host & Client Adapter', () => {
       { id: RECRUITING_CHANNEL_BOSS_PANEL_ID, order: 82, label: 'BOSS直聘' },
       { id: RECRUITING_CHANNEL_ZHILIAN_PANEL_ID, order: 83, label: '智联招聘' },
       { id: RECRUITING_CHANNEL_51JOB_PANEL_ID, order: 84, label: '前程无忧' },
-      { id: RECRUITING_REVIEW_PANEL_ID, order: 85, label: '招聘审阅台' }
+      { id: RECRUITING_CHANNEL_BEISEN_PANEL_ID, order: 85, label: '北森' },
+      { id: RECRUITING_REVIEW_PANEL_ID, order: 86, label: '招聘审阅台' }
     ])
     expect(deferredInjects).toEqual([['layout'], ['sidebarRight', 'sidebarRightTabs']])
   })
@@ -728,6 +731,7 @@ describe('DSH Cordis Host & Client Adapter', () => {
       RECRUITING_CHANNEL_BOSS_PANEL_ID,
       RECRUITING_CHANNEL_ZHILIAN_PANEL_ID,
       RECRUITING_CHANNEL_51JOB_PANEL_ID,
+      RECRUITING_CHANNEL_BEISEN_PANEL_ID,
       RECRUITING_REVIEW_PANEL_ID
     ])
     expect(registeredSlots.filter((s) => s.name === 'main').map((s) => s.key)).toEqual([
@@ -736,6 +740,7 @@ describe('DSH Cordis Host & Client Adapter', () => {
       RECRUITING_CHANNEL_BOSS_PANEL_ID,
       RECRUITING_CHANNEL_ZHILIAN_PANEL_ID,
       RECRUITING_CHANNEL_51JOB_PANEL_ID,
+      RECRUITING_CHANNEL_BEISEN_PANEL_ID,
       RECRUITING_REVIEW_PANEL_ID,
       RECRUITING_CHANNELS_PANEL_ID
     ])

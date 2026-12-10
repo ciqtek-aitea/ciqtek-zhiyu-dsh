@@ -429,7 +429,7 @@ export class BeisenWebProtocolService {
   }
 
   async syncFromBrowserSnapshot(req: BeisenWebSyncRequest): Promise<BeisenWebSyncResponse> {
-    return this.withSerialLock(async () => {
+    const res = await this.withSerialLock(async () => {
       const written = await syncBrowserSnapshotToBeisenFile({
         filePath: this.sessionFilePath,
         snapshot: req.snapshot,
@@ -458,8 +458,7 @@ export class BeisenWebProtocolService {
         return {
           ok: true,
           synced: true,
-          cookieCount: written.cookieCount,
-          personalWeb: this.getStatus()
+          cookieCount: written.cookieCount
         }
       }
 
@@ -467,14 +466,21 @@ export class BeisenWebProtocolService {
       return {
         ok: verifyRes.ok,
         synced: true,
-        cookieCount: written.cookieCount,
-        personalWeb: verifyRes.personalWeb
+        cookieCount: written.cookieCount
       }
     })
+    return {
+      ...res,
+      personalWeb: this.getStatus()
+    }
   }
 
   async verifyLive(): Promise<BeisenWebVerifyResponse> {
-    return this.withSerialLock(() => this.verifyLiveUnlocked())
+    const res = await this.withSerialLock(() => this.verifyLiveUnlocked())
+    return {
+      ok: res.ok,
+      personalWeb: this.getStatus()
+    }
   }
 
   private async verifyLiveUnlocked(): Promise<BeisenWebVerifyResponse> {

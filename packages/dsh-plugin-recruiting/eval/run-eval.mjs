@@ -25,23 +25,25 @@ function pad(text, width) {
   return str.length >= width ? str : `${str}${' '.repeat(width - str.length)}`
 }
 
-function printHumanSummary(report) {
+function printHumanSummary(coreReport, beisenReport) {
   console.log('\n================================================================================')
-  console.log(' @ciqtek/dsh-plugin-recruiting — DSH Golden Eval Suite (E01 ~ E09)')
+  console.log(' @ciqtek/dsh-plugin-recruiting — DSH Golden Eval Suite (E01~E09 + E-BS-01~10)')
   console.log('================================================================================')
-  console.log(`${pad('用例', 6)} | ${pad('状态', 6)} | ${pad('耗时', 8)} | 说明`)
+  console.log(`${pad('用例', 8)} | ${pad('状态', 6)} | ${pad('耗时', 8)} | 说明`)
   console.log('--------------------------------------------------------------------------------')
-  for (const c of report.cases) {
+  for (const c of [...coreReport.cases, ...beisenReport.cases]) {
     const status = c.passed ? 'PASS' : 'FAIL'
     console.log(
-      `${pad(c.id, 6)} | ${pad(status, 6)} | ${pad(`${c.durationMs}ms`, 8)} | ${c.passed ? c.detail : c.error}`
+      `${pad(c.id, 8)} | ${pad(status, 6)} | ${pad(`${c.durationMs}ms`, 8)} | ${c.passed ? c.detail : c.error}`
     )
   }
   console.log('--------------------------------------------------------------------------------')
+  const total = coreReport.total + beisenReport.total
+  const passed = coreReport.passed + beisenReport.passed
   console.log(
-    `汇总: ${report.passed}/${report.total} 通过 | Schema 合法率: ${report.schemaValidRate}% | 原文溯源命中率: ${report.groundingHitRate}% | 越权拦截率: ${report.writeInterceptionRate}%`
+    `总汇总: ${passed}/${total} 通过 (Core ${coreReport.passed}/${coreReport.total} + Beisen ${beisenReport.passed}/${beisenReport.total}) | Schema 合法率: ${coreReport.schemaValidRate}% | 原文溯源命中率: ${coreReport.groundingHitRate}% | 越权拦截率: ${coreReport.writeInterceptionRate}% / ${beisenReport.writeInterceptionRate}%`
   )
-  console.log(`总耗时: ${report.totalDurationMs}ms`)
+  console.log(`总耗时: ${coreReport.totalDurationMs + beisenReport.totalDurationMs}ms`)
   console.log('================================================================================\n')
 }
 
@@ -56,27 +58,42 @@ async function main() {
   })
 
   try {
-    const mod = await server.ssrLoadModule('/eval/eval-suite.ts')
-    const report = await mod.runGoldenEvalSuite()
+    const coreMod = await server.ssrLoadModule('/eval/eval-suite.ts')
+    const coreReport = await coreMod.runGoldenEvalSuite()
+    const beisenMod = await server.ssrLoadModule('/eval/beisen-eval-suite.ts')
+    const beisenReport = await beisenMod.runBeisenGoldenEvalSuite()
+
+    const combined = {
+      suite: '@ciqtek/dsh-plugin-recruiting Full Golden Eval (E01~E09 + E-BS-01~10)',
+      timestamp: new Date().toISOString(),
+      total: coreReport.total + beisenReport.total,
+      passed: coreReport.passed + beisenReport.passed,
+      failed: coreReport.failed + beisenReport.failed,
+      core: coreReport,
+      beisen: beisenReport
+    }
 
     if (outPath) {
       await fs.mkdir(path.dirname(outPath), { recursive: true })
-      await fs.writeFile(outPath, `${JSON.stringify(report, null, 2)}\n`, 'utf8')
+      await fs.writeFile(outPath, `${JSON.stringify(combined, null, 2)}\n`, 'utf8')
     }
 
     if (jsonOnly) {
-      console.log(JSON.stringify(report, null, 2))
+      console.log(JSON.stringify(combined, null, 2))
     } else {
-      printHumanSummary(report)
+      printHumanSummary(coreReport, beisenReport)
     }
 
     const allPassed =
-      report.failed === 0 &&
-      report.passed === report.total &&
-      report.total >= 9 &&
-      report.schemaValidRate === 100 &&
-      report.groundingHitRate === 100 &&
-      report.writeInterceptionRate === 100
+      coreReport.failed === 0 &&
+      beisenReport.failed === 0 &&
+      coreReport.passed === coreReport.total &&
+      beisenReport.passed === beisenReport.total &&
+      combined.total >= 19 &&
+      coreReport.schemaValidRate === 100 &&
+      coreReport.groundingHitRate === 100 &&
+      coreReport.writeInterceptionRate === 100 &&
+      beisenReport.writeInterceptionRate === 100
 
     await server.close()
     process.exit(allPassed ? 0 : 1)
