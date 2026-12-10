@@ -2883,5 +2883,73 @@
     }
   },
   "pushOpenInZhiyuCta": "View batch in Zhiyu →",
-  "pushContinueCalibrationCta": "Continue calibrating"
+  "pushContinueCalibrationCta": "Continue calibrating",
+  "appUpdateRowTitle": "Version & Updates",
+  "appUpdateChecking": "Checking for updates…",
+  "appUpdateFoundBadge": "New v{version}",
+  "@appUpdateFoundBadge": {
+    "placeholders": {
+      "version": {
+        "type": "String"
+      }
+    }
+  },
+  "appUpdateUpToDate": "You’re up to date ({version})",
+  "@appUpdateUpToDate": {
+    "placeholders": {
+      "version": {
+        "type": "String"
+      }
+    }
+  },
+  "appUpdateCheckFailed": "Could not check for updates. Try again later.",
+  "appUpdateOptionalTitle": "Update available",
+  "appUpdateForceTitle": "Update required",
+  "appUpdateForceSubtitle": "This version is no longer supported. Please update to continue.",
+  "appUpdateVersionTransition": "{current} → {latest}",
+  "@appUpdateVersionTransition": {
+    "placeholders": {
+      "current": {
+        "type": "String"
+      },
+      "latest": {
+        "type": "String"
+      }
+    }
+  },
+  "appUpdateSizeLabel": "Package size: {size}",
+  "@appUpdateSizeLabel": {
+    "placeholders": {
+      "size": {
+        "type": "String"
+      }
+    }
+  },
+  "appUpdateChangelogTitle": "What’s new",
+  "appUpdateDefaultChangelog": "Includes stability improvements and bug fixes.",
+  "appUpdateNowBtn": "Update now",
+  "appUpdateLaterBtn": "Later",
+  "appUpdateRetryBtn": "Try again",
+  "appUpdateCancelDownloadBtn": "Cancel download",
+  "appUpdateDownloading": "Downloading update…",
+  "appUpdateVerifying": "Verifying package integrity…",
+  "appUpdatePermissionHint": "Allow DSH Bots to install unknown apps in system settings, then return and tap Continue install.",
+  "appUpdateOpenSettingsBtn": "Open install settings",
+  "appUpdateContinueInstallBtn": "Continue install",
+  "appUpdateIosOtaHint": "System installation has been triggered. If no prompt appeared, tap Open install page in Safari.",
+  "appUpdateIosOpenSafariBtn": "Open install page in Safari",
+  "appUpdateIosTestFlightHint": "Opened TestFlight. Tap Update there to finish.",
+  "appUpdateErrorChecksum": "Package SHA-256 verification failed. The corrupted file was deleted; please try again.",
+  "appUpdateErrorNetwork": "Network error. Check your connection and try again.",
+  "appUpdateErrorInstall": "Could not launch the system installer. Please try again.",
+  "appUpdateErrorLaunch": "Could not open the install link. Please try again.",
+  "appUpdateErrorGeneric": "Update failed: {detail}",
+  "@appUpdateErrorGeneric": {
+    "placeholders": {
+      "detail": {
+        "type": "String"
+      }
+    }
+  },
+  "appUpdateSignOutEscape": "Sign out"
 }

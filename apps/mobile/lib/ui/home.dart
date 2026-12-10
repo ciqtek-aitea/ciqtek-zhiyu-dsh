@@ -3,10 +3,14 @@ import 'dart:async';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:material_ui/material_ui.dart';
 
+import '../auth/oneid_auth.dart';
 import '../l10n/app_localizations.dart';
 import '../push/push_state.dart';
 import '../state/providers.dart';
 import '../state/recruiting_state.dart';
+import '../update/app_update_dialog.dart';
+import '../update/app_update_models.dart';
+import '../update/app_update_state.dart';
 import 'apps_page.dart';
 import 'board_tab.dart';
 import 'bots_page.dart';
@@ -41,6 +45,7 @@ class _HomeShellState extends ConsumerState<HomeShell> {
   /// Tabs opened so far: the board reads its cards only once it has been looked at.
   final Set<int> _seen = {0};
   StreamSubscription<Map<String, String>>? _taps;
+  bool _updateCheckScheduled = false;
 
   @override
   void initState() {
@@ -52,6 +57,20 @@ class _HomeShellState extends ConsumerState<HomeShell> {
   void dispose() {
     _taps?.cancel();
     super.dispose();
+  }
+
+  void _maybeScheduleSilentUpdateCheck(AppUpdateState update, OneIdAuthState auth) {
+    if (_updateCheckScheduled || !update.isEnabled || !auth.isGateOpen) return;
+    _updateCheckScheduled = true;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
+      unawaited(ref.read(appUpdateProvider.notifier).checkForUpdates(manual: false));
+    });
+  }
+
+  Future<void> _openUpdateDialog() async {
+    if (isAppUpdateDialogOpen || !mounted) return;
+    await showAppUpdateDialog(context, ref);
   }
 
   /// A tapped notification: its computer becomes the one in use, then its page opens over the tabs.
@@ -79,6 +98,30 @@ class _HomeShellState extends ConsumerState<HomeShell> {
   @override
   Widget build(BuildContext context) {
     final l = AppLocalizations.of(context);
+    final appUpdate = ref.watch(appUpdateProvider);
+    final oneId = ref.watch(oneIdAuthProvider);
+    _maybeScheduleSilentUpdateCheck(appUpdate, oneId);
+    ref.listen<AppUpdateState>(appUpdateProvider, (_, next) {
+      if (next.shouldAutoPrompt && !isAppUpdateDialogOpen && mounted) {
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          if (mounted && ref.read(appUpdateProvider).shouldAutoPrompt) {
+            unawaited(_openUpdateDialog());
+          }
+        });
+      }
+    });
+    if (appUpdate.shouldAutoPrompt && !isAppUpdateDialogOpen) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted && ref.read(appUpdateProvider).shouldAutoPrompt) {
+          unawaited(_openUpdateDialog());
+        }
+      });
+    }
+    ref.listen<bool>(foregroundProvider, (prev, next) {
+      if (prev == false && next && ref.read(appUpdateProvider).isEnabled && ref.read(oneIdAuthProvider).isGateOpen) {
+        unawaited(ref.read(appUpdateProvider.notifier).checkForUpdates(manual: false));
+      }
+    });
     final computers = ref.watch(computersProvider);
     final active = computers.value?.active;
     if (computers.isLoading && active == null) return const Scaffold(body: Center(child: CircularProgressIndicator()));
@@ -153,7 +196,11 @@ class _HomeShellState extends ConsumerState<HomeShell> {
               label: l.tabCalibration,
             ),
             NavigationDestination(icon: const Icon(Icons.view_kanban_outlined), selectedIcon: const Icon(Icons.view_kanban_rounded), label: l.tabBoard),
-            NavigationDestination(icon: const Icon(Icons.more_horiz_rounded), label: l.tabMore),
+            NavigationDestination(
+              icon: Badge(isLabelVisible: appUpdate.hasUpdate || appUpdate.isForceUpdate, child: const Icon(Icons.more_horiz_rounded)),
+              selectedIcon: Badge(isLabelVisible: appUpdate.hasUpdate || appUpdate.isForceUpdate, child: const Icon(Icons.more_horiz_rounded)),
+              label: l.tabMore,
+            ),
           ],
         ),
       ),
@@ -234,12 +281,63 @@ class ConnectedTab extends ConsumerWidget {
   }
 }
 
-class MoreTab extends StatelessWidget {
+class MoreTab extends ConsumerWidget {
   const MoreTab({super.key});
 
-  @override
-  Widget build(BuildContext context) {
+  Future<void> _handleManualUpdateCheck(BuildContext context, WidgetRef ref) async {
     final l = AppLocalizations.of(context);
+    final outcome = await ref.read(appUpdateProvider.notifier).checkForUpdates(manual: true);
+    if (!context.mounted) return;
+    final state = ref.read(appUpdateProvider);
+    if (outcome == AppUpdateCheckOutcome.updateAvailable || state.hasUpdate || state.isForceUpdate) {
+      await showAppUpdateDialog(context, ref);
+      return;
+    }
+    if (outcome == AppUpdateCheckOutcome.upToDate) {
+      final installedLabel = state.installed?.displayLabel ?? '';
+      final versionText = installedLabel.isNotEmpty ? installedLabel : 'v$kAppVersion';
+      ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(l.appUpdateUpToDate(versionText))));
+      return;
+    }
+    if (outcome == AppUpdateCheckOutcome.failed) {
+      ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(l.appUpdateCheckFailed)));
+    }
+  }
+
+  Widget _updateTrailing(BuildContext context, AppLocalizations l, AppUpdateState update) {
+    final cs = Theme.of(context).colorScheme;
+    if (update.phase == AppUpdatePhase.checking) {
+      return const SizedBox(width: 18, height: 18, child: CircularProgressIndicator(strokeWidth: 2));
+    }
+    final hasUpd = update.hasUpdate || update.isForceUpdate;
+    if (hasUpd && update.release != null) {
+      return Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Container(
+            padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+            decoration: BoxDecoration(color: cs.error, borderRadius: BorderRadius.circular(99)),
+            child: Text(
+              l.appUpdateFoundBadge(update.release!.latestVersion),
+              style: TextStyle(fontSize: 11.5, fontWeight: FontWeight.w600, color: cs.onError),
+            ),
+          ),
+          const SizedBox(width: 4),
+          Icon(Icons.chevron_right_rounded, color: cs.outlineVariant),
+        ],
+      );
+    }
+    return Icon(Icons.chevron_right_rounded, color: cs.outlineVariant);
+  }
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final l = AppLocalizations.of(context);
+    final update = ref.watch(appUpdateProvider);
+    final installedLabel = update.installed?.displayLabel ?? '';
+    final footerVersion = (update.installed != null && update.installed!.versionName.isNotEmpty)
+        ? '${update.installed!.versionName} (${update.installed!.buildNumber})'
+        : kAppVersion;
     return ListView(
       padding: const EdgeInsets.only(top: 8, bottom: 24),
       children: [
@@ -254,11 +352,22 @@ class MoreTab extends StatelessWidget {
         Group(indent: 62, children: [
           MoreRow(icon: Icons.tune_rounded, color: const Color(0xFF64748B), title: l.settingsTitle, onTap: () => unawaited(push<void>(context, const SettingsPage()))),
           MoreRow(icon: Icons.computer_rounded, color: const Color(0xFF5B6B85), title: l.computers, onTap: () => openComputers(context)),
+          if (update.isEnabled)
+            MoreRow(
+              icon: Icons.system_update_rounded,
+              color: const Color(0xFF4D6BFE),
+              title: l.appUpdateRowTitle,
+              subtitle: update.phase == AppUpdatePhase.checking
+                  ? l.appUpdateChecking
+                  : (installedLabel.isNotEmpty ? installedLabel : null),
+              trailing: _updateTrailing(context, l, update),
+              onTap: update.phase == AppUpdatePhase.checking ? null : () => unawaited(_handleManualUpdateCheck(context, ref)),
+            ),
         ]),
         const OneIdAccountSection(),
         Padding(
           padding: const EdgeInsets.all(24),
-          child: Text(l.appVersion(kAppVersion), textAlign: TextAlign.center, style: Theme.of(context).textTheme.bodySmall?.copyWith(color: Theme.of(context).colorScheme.outline)),
+          child: Text(l.appVersion(footerVersion), textAlign: TextAlign.center, style: Theme.of(context).textTheme.bodySmall?.copyWith(color: Theme.of(context).colorScheme.outline)),
         ),
       ],
     );
