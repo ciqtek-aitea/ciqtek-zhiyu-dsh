@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from 'node:async_hooks'
 import { randomUUID } from 'node:crypto'
 import fs from 'node:fs/promises'
 import os from 'node:os'
@@ -26,6 +27,7 @@ import {
   expandHomeDir,
   readPlatformSessionCacheFromWorkspaceConfig,
   readSessionCacheFromWorkspaceConfig,
+  upgradeLegacyWorkspaceActionPacing,
   type CliExecutionResult,
   type LiepinDoctorData,
   type LiepinDoctorIssue,
@@ -276,9 +278,16 @@ export interface ChannelProtocolClient {
   ) => Promise<CliExecutionResult<Record<string, unknown>>>
   workspaceClearHold?: (
     note: string,
-    workspaceDir?: string
+    workspaceDir?: string,
+    options?: { humanVerified?: boolean }
   ) => Promise<CliExecutionResult<Record<string, unknown>>>
   abortActive: () => void
+}
+
+export interface PlatformActiveTaskLease {
+  sessionId: string
+  taskLabel: string
+  acquiredAt: string
 }
 
 export interface EnsureLiepinWorkspaceResult {
@@ -595,6 +604,10 @@ export class ChannelSessionCoordinator {
   private readonly whoamiRetryDelayMs: number
   private readonly platformStateRoot: string | null
   private readonly onPlatformSessionPathUpdated?: (platform: PlatformId, sessionPath: string) => void
+  private readonly platformMutexTails = new Map<PlatformId, Promise<void>>()
+  private readonly platformMutexCounts = new Map<PlatformId, number>()
+  private readonly platformMutexContext = new AsyncLocalStorage<ReadonlySet<PlatformId>>()
+  private readonly activeTaskByPlatform = new Map<PlatformId, PlatformActiveTaskLease>()
 
   constructor(options: ChannelCoordinatorOptions) {
     this.liepinSessionPath = options.liepinSessionPath
@@ -1004,6 +1017,10 @@ export class ChannelSessionCoordinator {
           doctorRes = await client.doctor(targetDir ?? undefined)
         }
       }
+    }
+
+    if (targetDir && configExists) {
+      await upgradeLegacyWorkspaceActionPacing(targetDir, platform).catch(() => undefined)
     }
 
     let resolvedSessionPath = doctorRes?.data?.sessionFile ?? null
@@ -1452,6 +1469,10 @@ export class ChannelSessionCoordinator {
         initializedNow = true
         doctorRes = await client.doctor(targetDir ?? undefined)
       }
+    }
+
+    if (targetDir) {
+      await upgradeLegacyWorkspaceActionPacing(targetDir, 'liepin').catch(() => undefined)
     }
 
     let resolvedSessionPath = doctorRes?.data?.sessionFile ?? null
@@ -2335,12 +2356,124 @@ export class ChannelSessionCoordinator {
   }
 
   /**
+   * Per-platform global FIFO async mutex (re-entrant within the same async context via AsyncLocalStorage).
+   * Ensures concurrent tool calls targeting the same platform are strictly serialized with zero overlap.
+   */
+  async runWithPlatformMutex<T>(platform: PlatformId, task: () => Promise<T>): Promise<T> {
+    const held = this.platformMutexContext.getStore()
+    if (held?.has(platform)) {
+      return task()
+    }
+    const prev = this.platformMutexTails.get(platform) ?? Promise.resolve()
+    this.platformMutexCounts.set(platform, (this.platformMutexCounts.get(platform) ?? 0) + 1)
+    let releaseSelf!: () => void
+    const selfDone = new Promise<void>((resolve) => {
+      releaseSelf = resolve
+    })
+    const nextTail = prev.then(
+      () => selfDone,
+      () => selfDone
+    )
+    this.platformMutexTails.set(platform, nextTail)
+
+    await prev
+    const nextHeld = new Set(held ?? [])
+    nextHeld.add(platform)
+    try {
+      return await this.platformMutexContext.run(nextHeld, task)
+    } finally {
+      const remaining = (this.platformMutexCounts.get(platform) ?? 1) - 1
+      if (remaining <= 0) {
+        this.platformMutexCounts.delete(platform)
+      } else {
+        this.platformMutexCounts.set(platform, remaining)
+      }
+      releaseSelf()
+      if (this.platformMutexTails.get(platform) === nextTail) {
+        this.platformMutexTails.delete(platform)
+      }
+    }
+  }
+
+  getPlatformMutexQueueDepth(platform: PlatformId): number {
+    return this.platformMutexCounts.get(platform) ?? 0
+  }
+
+  /** Returns the active task/session lease currently holding the platform, if any. */
+  getActiveTask(platform: PlatformId): PlatformActiveTaskLease | null {
+    const lease = this.activeTaskByPlatform.get(platform)
+    return lease ? { ...lease } : null
+  }
+
+  /**
+   * Enforces single-active-task exclusivity per platform across sessions/tasks.
+   * Re-entrant for the same `sessionId`; rejects a different session/task with clear anti-risk business guidance.
+   */
+  tryAcquirePlatformTask(
+    platform: PlatformId,
+    sessionId: string,
+    taskLabel?: string
+  ):
+    | { acquired: true; newlyAcquired: boolean; lease: PlatformActiveTaskLease }
+    | { acquired: false; holder: PlatformActiveTaskLease; reason: string } {
+    const cleanSession = sessionId.trim()
+    const cleanLabel = taskLabel?.trim() || `${platformDisplayName(platform)}操作任务`
+    const existing = this.activeTaskByPlatform.get(platform)
+    if (!existing) {
+      const lease: PlatformActiveTaskLease = {
+        sessionId: cleanSession,
+        taskLabel: cleanLabel,
+        acquiredAt: new Date().toISOString()
+      }
+      this.activeTaskByPlatform.set(platform, lease)
+      return { acquired: true, newlyAcquired: true, lease: { ...lease } }
+    }
+    if (existing.sessionId === cleanSession) {
+      if (taskLabel?.trim() && existing.taskLabel !== cleanLabel) {
+        existing.taskLabel = cleanLabel
+      }
+      return { acquired: true, newlyAcquired: false, lease: { ...existing } }
+    }
+    const label = platformDisplayName(platform)
+    return {
+      acquired: false,
+      holder: { ...existing },
+      reason: `当前该平台正在执行另一项任务（${label} · ${existing.taskLabel}），为模仿人类单线操作与防风控，同一平台严禁交错执行。请等待当前任务完成后再继续。`
+    }
+  }
+
+  releasePlatformTask(platform: PlatformId, sessionId?: string): void {
+    if (!sessionId) {
+      this.activeTaskByPlatform.delete(platform)
+      return
+    }
+    const existing = this.activeTaskByPlatform.get(platform)
+    if (existing && existing.sessionId === sessionId.trim()) {
+      this.activeTaskByPlatform.delete(platform)
+    }
+  }
+
+  releaseAllPlatformTasksForSession(sessionId: string): void {
+    const cleanSession = sessionId.trim()
+    for (const [platform, lease] of this.activeTaskByPlatform.entries()) {
+      if (lease.sessionId === cleanSession) {
+        this.activeTaskByPlatform.delete(platform)
+      }
+    }
+  }
+
+  clearAllPlatformTasks(): void {
+    this.activeTaskByPlatform.clear()
+  }
+
+  /**
    * 0ms synchronous, zero-network session-turn release for `turn/end` and session/agent disposal.
    * Immediately clears `sessionTurnActive` and unlocks any `auto_turn` channel (both `ai_running`
    * and `syncing_to_ai`) back to `human_gui` (`idle`), preserving `manual_ai` lock if HR set it explicitly.
    */
   releaseSessionTurnLock(platform: PlatformId): ChannelSessionStatus {
     this.assertPlatformEnabled(platform)
+    this.activeTaskByPlatform.delete(platform)
     const current = this.getStatus(platform)
     if (
       (current.state === 'ai_running' || current.state === 'syncing_to_ai') &&
@@ -2398,6 +2531,7 @@ export class ChannelSessionCoordinator {
 
     const nextLockMode: ChannelLockMode =
       options.manualTakeover === false ? 'idle' : 'manual_human_takeover'
+    this.activeTaskByPlatform.delete(platform)
 
     return this.transition(platform, {
       state: 'human_gui',
@@ -2445,6 +2579,7 @@ export class ChannelSessionCoordinator {
     options: { abortAiTasks?: boolean; lastSyncedAt?: string } = {}
   ): Promise<ChannelSessionStatus> {
     this.assertPlatformEnabled(platform)
+    this.activeTaskByPlatform.delete(platform)
     await this.pauseProtocolTools(platform, {
       abortAiTasks: options.abortAiTasks ?? true,
       reason: chineseReason
@@ -2597,7 +2732,9 @@ export class ChannelSessionCoordinator {
 
     const client = this.protocolClients.get(platform)
     if (platform === 'liepin' && client?.workspaceClearHold) {
-      await client.workspaceClearHold(reason, this.hrWorkspace ?? undefined).catch(() => undefined)
+      await client
+        .workspaceClearHold(reason, this.hrWorkspace ?? undefined, { humanVerified: true })
+        .catch(() => undefined)
     }
 
     if (options.snapshot) {
@@ -2688,6 +2825,7 @@ export class ChannelSessionCoordinator {
 
   async logoutChannel(platform: PlatformId): Promise<ChannelSessionStatus> {
     this.assertPlatformEnabled(platform)
+    this.activeTaskByPlatform.delete(platform)
     await this.pauseProtocolTools(platform)
     this.lastSnapshots.delete(platform)
     return this.transition(platform, {

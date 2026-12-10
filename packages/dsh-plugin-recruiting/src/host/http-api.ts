@@ -269,6 +269,7 @@ export function mapErrorToResponse(err: unknown): HttpResponseLike {
     code === 'CHANNEL_BUSY_AI_RUNNING' ||
     code === 'CHANNEL_LOCKED_BY_AI_SESSION' ||
     code === 'CHANNEL_SESSION_TURN_ACTIVE' ||
+    code === 'CHANNEL_CONFLICT_ACTIVE_TASK' ||
     code === 'LOGIN_IDENTITY_MISMATCH' ||
     code === 'LIEPIN_COOKIES_INCOMPLETE' ||
     code === 'BOSS_COOKIES_INCOMPLETE' ||

@@ -2,7 +2,10 @@ import { act, createElement } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { BeisenBrowserTab } from '../src/client/components/BeisenBrowserTab.js'
-import { ChannelBrowserTab } from '../src/client/components/ChannelBrowserTab.js'
+import {
+  ANTI_RISK_DEVICE_HYGIENE_NOTICE,
+  ChannelBrowserTab
+} from '../src/client/components/ChannelBrowserTab.js'
 import { ZhiyuPlatformTab } from '../src/client/components/ZhiyuPlatformTab.js'
 import {
   applyOverlayHostVisibility,
@@ -1402,5 +1405,78 @@ describe('EmbeddedRecruitingSuiteOverlay & 6-tab keep-alive / URL memory / Home 
       expect(mountContainer!.querySelector('[data-testid="liepin-ai-lock-overlay"]')).toBeNull()
       expect(mountContainer!.querySelector('[data-testid="liepin-locked-unmounted-card"]')).toBeNull()
     }
+  })
+
+  it('renders clear restrained cross-device & 24h-cooldown anti-risk notice in ChannelBrowserTab status tip, stop-pause banner, and intervention banner', async () => {
+    const { apiClient } = createMockApiClient()
+    const { bridge } = createMockBrowserBridge()
+
+    await act(async () => {
+      root = createRoot(mountContainer as unknown as Element)
+      root.render(
+        createElement(ChannelBrowserTab, {
+          apiClient,
+          browserBridge: bridge,
+          isActive: true,
+          singlePlatform: 'liepin'
+        })
+      )
+      await flushMicrotasks()
+    })
+
+    const es = FakeEventSource.instances[FakeEventSource.instances.length - 1]
+    expect(es).toBeDefined()
+
+    // 1. Normal connected status -> restrained top status tip + tooltip include the anti-risk notice
+    const statusTip = mountContainer!.querySelector('[data-testid="liepin-anti-risk-status-tip"]')
+    expect(statusTip).not.toBeNull()
+    expect(statusTip?.textContent).toContain('建议一机一号专用')
+    expect(statusTip?.textContent).toContain('切勿在多台电脑短时间切换同一招聘账号')
+    expect(statusTip?.textContent).toContain('24 小时限制')
+    expect(statusTip?.textContent).toContain('切勿反复点重试')
+    expect(
+      mountContainer!.querySelector('[data-testid="liepin-sync-status"]')?.getAttribute('title')
+    ).toContain(ANTI_RISK_DEVICE_HYGIENE_NOTICE)
+
+    // 2. Platform-stop / ACCOUNT_ON_HOLD pause banner -> displays notice inside the pause banner (no duplicate status tip)
+    await act(async () => {
+      es!.emit(
+        'status',
+        makeChannelStatus('liepin', {
+          state: 'human_gui',
+          workspaceWarning: {
+            code: 'ACCOUNT_ON_HOLD',
+            message: '账号已进入安全暂停保护',
+            remediation: '请确认官网正常后点击解除暂停',
+            canClearStop: true
+          }
+        })
+      )
+      await flushMicrotasks()
+    })
+    expect(mountContainer!.querySelector('[data-testid="liepin-anti-risk-status-tip"]')).toBeNull()
+    const stopNotice = mountContainer!.querySelector(
+      '[data-testid="liepin-stop-risk-hygiene-notice"]'
+    )
+    expect(stopNotice).not.toBeNull()
+    expect(stopNotice?.textContent).toContain(ANTI_RISK_DEVICE_HYGIENE_NOTICE)
+
+    // 3. Risk intervention banner -> displays notice inside the amber intervention bar
+    await act(async () => {
+      es!.emit(
+        'status',
+        makeChannelStatus('liepin', {
+          state: 'intervention_required',
+          interventionKind: 'risk_or_auth',
+          interventionCode: 'LIEPIN_RISK_BLOCKED',
+          interventionReason: '触发猎聘 24 小时安全限制'
+        })
+      )
+      await flushMicrotasks()
+    })
+    expect(mountContainer!.querySelector('[data-testid="liepin-anti-risk-status-tip"]')).toBeNull()
+    const riskNotice = mountContainer!.querySelector('[data-testid="liepin-risk-hygiene-notice"]')
+    expect(riskNotice).not.toBeNull()
+    expect(riskNotice?.textContent).toContain(ANTI_RISK_DEVICE_HYGIENE_NOTICE)
   })
 })

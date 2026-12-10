@@ -114,6 +114,11 @@ const FORBIDDEN_DIRECT_TOOL_PATTERNS: ReadonlyArray<{ code: string; regex: RegEx
       code: 'FORBIDDEN_REVERSE_COOKIE_WRITE',
       regex: /(?:cookies?[_.-]?set|set[_-]?cookies?)/i,
       label: '反向写入浏览器 Cookie'
+    },
+    {
+      code: 'FORBIDDEN_BOT_CLEAR_HOLD',
+      regex: /(?:^|[_.-])clear[_-]?(?:hold|stop)(?:$|[_.-])/i,
+      label: 'Bot 自行解除风控暂停锁（clear-hold / clear-stop）'
     }
   ]
 
@@ -129,6 +134,80 @@ const FORBIDDEN_COMMAND_PATTERNS: ReadonlyArray<{ code: string; regex: RegExp; l
     label: '反向注入浏览器 Cookie（严禁违反单向同步红线）'
   }
 ]
+
+const BOT_CLEAR_HOLD_COMMAND_RE =
+  /\bclear[-_]?hold\b|\bclear[-_]?stop\b|\bRECRUITING_HUMAN_VERIFIED_CLEAR_HOLD\b|\bRECRUITING_DISALLOW_BOT_CLEAR_HOLD\s*=\s*(?:0|false|""|'')/i
+
+const PLATFORM_STOP_FILE_RE = /\bplatform-stop(?:\.json|\*|\.[a-z0-9_-]+)?\b/i
+const PLATFORM_STOP_MUTATION_RE =
+  /\b(?:rm|unlink|mv|cp|truncate|tee|sed|perl|awk|python\d*|node|bun|deno|ruby|dd|chmod|chown|find|xargs|echo|printf|jq|touch|install|writeFile|writeFileSync|unlinkSync|rmSync|renameSync)\b|>{1,2}|\bfs\.(?:rm|unlink|write|rename)|\bos\.(?:remove|unlink)|\bshutil\b|\bPath\s*\(/i
+
+const SQLITE_HOLDS_DML_RE =
+  /\b(?:DELETE\s+FROM|UPDATE|INSERT\s+(?:OR\s+\w+\s+)?INTO|REPLACE\s+INTO|DROP\s+TABLE|ALTER\s+TABLE|TRUNCATE(?:\s+TABLE)?)\s+(?:["'`[\]]?\w+["'`[\]]?\.)?["'`[\]]?(?:account_|workspace_|platform_)?holds["'`[\]]?\b/i
+const SQLITE_ENGINE_RE = /\bsqlite\d*\b|better-sqlite3|node:sqlite|\bDatabaseSync\b/i
+const SQLITE_HOLDS_TABLE_RE = /\b(?:account_|workspace_|platform_)?holds\b/i
+const RECRUITING_LEDGER_SQLITE_RE = /\b(?:liepin|boss|zhilian|51job)-ledger\.sqlite\b/i
+const RECRUITING_LEDGER_MUTATION_RE =
+  /\b(?:sqlite\d*|DELETE|UPDATE|DROP|ALTER|INSERT|REPLACE|rm|unlink|mv|truncate)\b|>/i
+
+const FILE_MUTATION_TOOL_NAME_RE =
+  /(?:^|[_.-])(?:write|edit|patch|delete|remove|unlink|mv|move|rm|create|replace|truncate)(?:$|[_.-])/i
+
+function detectAntiRiskBypassViolation(
+  cleanToolName: string,
+  joinedArgsText: string,
+  isShell: boolean
+): PreExecuteGuardDecision | null {
+  if (!joinedArgsText) return null
+
+  // 1. Hard block any Bot attempt to run `clear-hold` / `clear-stop` or spoof human-verified env
+  if (BOT_CLEAR_HOLD_COMMAND_RE.test(joinedArgsText)) {
+    return {
+      allowed: false,
+      code: 'FORBIDDEN_BOT_CLEAR_HOLD',
+      reason: `风控安全红线：已硬拦截工具「${cleanToolName}」试图自行执行 clear-hold / clear-stop 解除风控暂停锁。严禁 Bot 绕过风控保护或自解暂停状态。`,
+      remediation:
+        '请立即 0 重试停止当前平台任务，通知 HR 在桌面端确认官网账号恢复正常后，手动点击「已确认账号正常，解除暂停并重试」解除暂停。',
+      acquiredLock: false
+    }
+  }
+
+  // 2. Hard block deleting, moving, or rewriting `platform-stop.json`
+  if (
+    PLATFORM_STOP_FILE_RE.test(joinedArgsText) &&
+    ((isShell && PLATFORM_STOP_MUTATION_RE.test(joinedArgsText)) ||
+      (!isShell && FILE_MUTATION_TOOL_NAME_RE.test(cleanToolName)))
+  ) {
+    return {
+      allowed: false,
+      code: 'FORBIDDEN_PLATFORM_STOP_TAMPER',
+      reason: `风控安全红线：已硬拦截工具「${cleanToolName}」试图删除、移动或改写 platform-stop.json 平台安全暂停标记。`,
+      remediation:
+        '严禁 Bot 自行清理或修改 platform-stop.json；请立即 0 重试停止，由 HR 在桌面端确认账号恢复正常后手动点击解除暂停。',
+      acquiredLock: false
+    }
+  }
+
+  // 3. Hard block direct SQLite manipulation of `holds` table or recruiting ledger SQLite
+  if (
+    SQLITE_HOLDS_DML_RE.test(joinedArgsText) ||
+    (isShell && SQLITE_ENGINE_RE.test(joinedArgsText) && SQLITE_HOLDS_TABLE_RE.test(joinedArgsText)) ||
+    (isShell &&
+      RECRUITING_LEDGER_SQLITE_RE.test(joinedArgsText) &&
+      RECRUITING_LEDGER_MUTATION_RE.test(joinedArgsText))
+  ) {
+    return {
+      allowed: false,
+      code: 'FORBIDDEN_SQLITE_HOLDS_TAMPER',
+      reason: `风控安全红线：已硬拦截工具「${cleanToolName}」试图直接操作 SQLite holds 暂停表或账本数据库以绕过风控保护锁。`,
+      remediation:
+        '严禁直接读写 SQLite holds 表或删改招聘账本；请立即 0 重试停止，由 HR 在桌面端人工确认账号正常后再解除暂停。',
+      acquiredLock: false
+    }
+  }
+
+  return null
+}
 
 const PLATFORM_CLI_PATTERNS: ReadonlyArray<{ platform: PlatformId; regex: RegExp }> = [
   {
@@ -150,7 +229,7 @@ const PLATFORM_CLI_PATTERNS: ReadonlyArray<{ platform: PlatformId; regex: RegExp
 ]
 
 const PLATFORM_CLI_OFFLINE_ONLY_RE =
-  /\b(?:capabilities|doctor|workspace\s+(?:init|check|status|bootstrap|configure|new-run|clear-hold|clear-stop)|ledger\s+(?:cursors|status|export|migrate|replay)|api\s+(?:list|plan|har)|search\s+(?:schema|build|validate|dictionary|preset|apply)|conversations\s+schema)\b/i
+  /\b(?:capabilities|doctor|workspace\s+(?:init|check|status|bootstrap|configure|new-run)|ledger\s+(?:cursors|status|export|migrate|replay)|api\s+(?:list|plan|har)|search\s+(?:schema|build|validate|dictionary|preset|apply)|conversations\s+schema)\b/i
 const PLATFORM_CLI_NETWORK_SUBCOMMAND_RE =
   /\b(?:whoami|jobs|quota|recommend|resume|resume-batch|attachments|download|conversations(?!\s+schema\b)|inbox|history|unread|greet|contact-batch|round\s+contacts|send|send-message|request-attachment|accept-attachment|mark-read|reconcile|handoff|job[\s-]+(?:create|publish|online|end|offline|delete|edit|prepare|detail|publish-draft|republish|authorize|list|reconcile)|workspace\s+bind|search(?!\s+(?:schema|build|validate|dictionary|preset|apply)))\b/i
 
@@ -719,12 +798,19 @@ export function evaluateSyncHardGuard(
     }
   }
 
-  // Gate 2: Inspect Shell/Bash/run_code tool arguments (and any tool arguments) for Zhiyu write or reverse-cookie injections
+  // Gate 2: Inspect Shell/Bash/run_code tool arguments (and any tool arguments) for Zhiyu write,
+  // reverse-cookie injections, or anti-risk hold/stop bypass attempts (clear-hold / platform-stop.json / sqlite holds)
   const argStrings: string[] = []
   collectInspectableStrings(args, argStrings)
   const joinedArgsText = argStrings.join('\n')
+  const isShell = isShellLikeTool(cleanToolName)
 
-  if (isShellLikeTool(cleanToolName)) {
+  const antiRiskBypassBlocked = detectAntiRiskBypassViolation(cleanToolName, joinedArgsText, isShell)
+  if (antiRiskBypassBlocked) {
+    return antiRiskBypassBlocked
+  }
+
+  if (isShell) {
     const shellHit = detectForbiddenWriteInText(joinedArgsText)
     if (shellHit.matched) {
       return {
@@ -750,12 +836,20 @@ export function evaluateSyncHardGuard(
   return null
 }
 
+export interface EvaluatePreExecuteGuardOptions {
+  /** Caller session/task ID used to enforce single-active-task exclusivity per platform. */
+  sessionId?: string | null
+  /** Human-readable task label shown when another session/task tries to interleave on the same platform. */
+  taskLabel?: string
+}
+
 /**
  * DSH `tools/pre-execute` deterministic guard hook.
  *
- * 1. 100% blocks `screening_upload_batch` / `screening_upload_material` and `cookies.set` / `setCookies`
- *    (direct tools or via Shell/Bash).
- * 2. Allows Liepin read & write tools and Shell `recruit-liepin` CLI invocations under strict human/AI mutex:
+ * 1. 100% blocks `screening_upload_batch` / `screening_upload_material`, `cookies.set` / `setCookies`,
+ *    and Bot anti-risk bypass commands (`clear-hold`, tampering with `platform-stop.json`, or direct SQLite `holds` ops).
+ * 2. Enforces single-active-task exclusivity per platform across sessions (`CHANNEL_CONFLICT_ACTIVE_TASK`).
+ * 3. Allows read & write tools and Shell CLI invocations under strict human/AI mutex:
  *    - `logged_out` / `intervention_required` / `manual_human_takeover` -> hard block with clear Chinese guidance.
  *    - `human_gui` (`idle`) -> transitions to `ai_running` (`lockMode: 'auto_turn'`, locking browser human clicks + one-way cookie sync).
  *    - `ai_running` -> allowed and updates active action label without re-acquiring outer lock.
@@ -763,7 +857,8 @@ export function evaluateSyncHardGuard(
 export async function evaluatePreExecuteGuard(
   toolName: string,
   args: Record<string, unknown> | undefined | null,
-  coordinator: ChannelSessionCoordinator
+  coordinator: ChannelSessionCoordinator,
+  options: EvaluatePreExecuteGuardOptions = {}
 ): Promise<PreExecuteGuardDecision> {
   const cleanToolName = (toolName || '').trim()
 
@@ -841,6 +936,36 @@ export async function evaluatePreExecuteGuard(
       }
     }
 
+    const callerSessionId =
+      typeof options.sessionId === 'string' && options.sessionId.trim()
+        ? options.sessionId.trim()
+        : null
+    let newlyAcquiredTaskLease = false
+    if (callerSessionId) {
+      const taskAcquire = coordinator.tryAcquirePlatformTask(
+        targetPlatform,
+        callerSessionId,
+        options.taskLabel ?? actionLabel
+      )
+      if (!taskAcquire.acquired) {
+        return {
+          allowed: false,
+          code: 'CHANNEL_CONFLICT_ACTIVE_TASK',
+          reason: taskAcquire.reason,
+          remediation: `请等待${label}平台当前任务结束后再继续，同一平台严禁发岗与寻聘交错执行。`,
+          acquiredLock: false,
+          platform: targetPlatform
+        }
+      }
+      newlyAcquiredTaskLease = taskAcquire.newlyAcquired
+    }
+
+    const releaseTaskLeaseIfOwned = () => {
+      if (callerSessionId && newlyAcquiredTaskLease) {
+        coordinator.releasePlatformTask(targetPlatform, callerSessionId)
+      }
+    }
+
     if (status.state === 'human_gui') {
       try {
         const nextStatus = await coordinator.enterAiMode(targetPlatform, {
@@ -849,6 +974,7 @@ export async function evaluatePreExecuteGuard(
           activeActionLabel: actionLabel
         })
         if (nextStatus.state !== 'ai_running') {
+          releaseTaskLeaseIfOwned()
           return {
             allowed: false,
             code:
@@ -870,6 +996,7 @@ export async function evaluatePreExecuteGuard(
           acquiredLock: true,
           platform: targetPlatform,
           release: async () => {
+            releaseTaskLeaseIfOwned()
             const latest = coordinator.getStatus(targetPlatform)
             if (latest.state === 'ai_running' && latest.lockMode === 'auto_turn') {
               await coordinator.releaseToHumanAfterTask(targetPlatform)
@@ -877,6 +1004,7 @@ export async function evaluatePreExecuteGuard(
           }
         }
       } catch (err) {
+        releaseTaskLeaseIfOwned()
         const errorObj = err as Error & { code?: string }
         return {
           allowed: false,
@@ -899,7 +1027,9 @@ export async function evaluatePreExecuteGuard(
       reason: `${label}已处于 AI 托管互斥锁保护中，允许执行${label}操作。`,
       acquiredLock: false,
       platform: targetPlatform,
-      release: async () => undefined
+      release: async () => {
+        releaseTaskLeaseIfOwned()
+      }
     }
   }
 
@@ -926,48 +1056,59 @@ export class PreExecuteGuardBlockedError extends Error {
 }
 
 /**
- * Convenience wrapper that evaluates `pre-execute`, executes the tool, inspects Liepin CLI signals
- * for risk/auth auto-pause, and cleanly releases the mutex lock if it was acquired for this call.
+ * Convenience wrapper that evaluates `pre-execute`, executes the tool under a per-platform
+ * global FIFO async mutex (strictly serializing same-platform tool calls even if emitted in
+ * parallel in a single LLM turn), inspects CLI signals for risk/auth auto-pause, and cleanly
+ * releases the mutex lock if it was acquired for this call.
  */
 export async function executeWithPreExecuteGuard<T>(
   toolName: string,
   args: Record<string, unknown> | undefined | null,
   coordinator: ChannelSessionCoordinator,
-  run: () => Promise<T>
+  run: () => Promise<T>,
+  options: EvaluatePreExecuteGuardOptions = {}
 ): Promise<{ decision: PreExecuteGuardDecision; result: T }> {
-  const decision = await evaluatePreExecuteGuard(toolName, args, coordinator)
-  if (!decision.allowed) {
-    throw new PreExecuteGuardBlockedError(decision)
-  }
+  const executeGuarded = async (): Promise<{ decision: PreExecuteGuardDecision; result: T }> => {
+    const decision = await evaluatePreExecuteGuard(toolName, args, coordinator, options)
+    if (!decision.allowed) {
+      throw new PreExecuteGuardBlockedError(decision)
+    }
 
-  try {
-    const result = await run()
-    if (
-      decision.platform &&
-      result &&
-      typeof result === 'object' &&
-      'signal' in (result as Record<string, unknown>)
-    ) {
-      const cliRes = result as unknown as CliExecutionResult
-      if (cliRes.signal?.isRiskBlocked || cliRes.signal?.isAuthLost) {
-        await coordinator.enterInterventionRequired(
-          decision.platform,
-          cliRes.signal.code,
-          cliRes.signal.chineseReason,
-          'risk_or_auth'
-        )
+    try {
+      const result = await run()
+      if (
+        decision.platform &&
+        result &&
+        typeof result === 'object' &&
+        'signal' in (result as Record<string, unknown>)
+      ) {
+        const cliRes = result as unknown as CliExecutionResult
+        if (cliRes.signal?.isRiskBlocked || cliRes.signal?.isAuthLost) {
+          await coordinator.enterInterventionRequired(
+            decision.platform,
+            cliRes.signal.code,
+            cliRes.signal.chineseReason,
+            'risk_or_auth'
+          )
+        }
+      }
+      return { decision, result }
+    } catch (err) {
+      if (decision.platform) {
+        const text = err instanceof Error ? err.message : String(err)
+        await coordinator.handleRuntimeSignal(decision.platform, text, 1)
+      }
+      throw err
+    } finally {
+      if (decision.acquiredLock && decision.release) {
+        await decision.release()
       }
     }
-    return { decision, result }
-  } catch (err) {
-    if (decision.platform) {
-      const text = err instanceof Error ? err.message : String(err)
-      await coordinator.handleRuntimeSignal(decision.platform, text, 1)
-    }
-    throw err
-  } finally {
-    if (decision.acquiredLock && decision.release) {
-      await decision.release()
-    }
   }
+
+  const targetPlatform = detectChannelMutexPlatform(toolName, args)
+  if (targetPlatform) {
+    return coordinator.runWithPlatformMutex(targetPlatform, executeGuarded)
+  }
+  return executeGuarded()
 }

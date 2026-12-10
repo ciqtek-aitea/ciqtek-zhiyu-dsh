@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from 'node:async_hooks'
 import { spawn } from 'node:child_process'
 import { createHash, randomUUID } from 'node:crypto'
 import fs from 'node:fs/promises'
@@ -6,6 +7,176 @@ import path from 'node:path'
 import type { PlatformId } from '../../shared/types.js'
 import { redactSecrets } from './secret-store.js'
 import { sniffAttachmentFormatFromFile } from './talent-pool-store.js'
+
+/** Forced on all Bot CLI subprocesses to prevent self-clearing risk holds. */
+export const RECRUITING_DISALLOW_BOT_CLEAR_HOLD_ENV = 'RECRUITING_DISALLOW_BOT_CLEAR_HOLD'
+/** Only injected on the HR UI one-click recovery chain (`已确认账号正常，解除暂停并重试`). */
+export const RECRUITING_HUMAN_VERIFIED_CLEAR_HOLD_ENV = 'RECRUITING_HUMAN_VERIFIED_CLEAR_HOLD'
+
+/** Default human-like randomized pacing configuration for auto-upgrading legacy `fixed 15000ms` configs. */
+export const HUMAN_LIKE_ACTION_PACING_DEFAULT = {
+  mode: 'random',
+  minMs: 20_000,
+  maxMs: 45_000,
+  serial: true,
+  from: 'action-started',
+  byAction: {
+    greet: { mode: 'random', minMs: 30_000, maxMs: 65_000 },
+    send: { mode: 'random', minMs: 25_000, maxMs: 55_000 },
+    'request-attachment': { mode: 'random', minMs: 25_000, maxMs: 55_000 },
+    'job-publish': { mode: 'random', minMs: 35_000, maxMs: 75_000 },
+    'job-create': { mode: 'random', minMs: 35_000, maxMs: 75_000 },
+    'job-edit': { mode: 'random', minMs: 30_000, maxMs: 65_000 },
+    'job-online': { mode: 'random', minMs: 30_000, maxMs: 65_000 },
+    'job-offline': { mode: 'random', minMs: 30_000, maxMs: 65_000 },
+    'job-end': { mode: 'random', minMs: 30_000, maxMs: 65_000 }
+  }
+} as const
+
+export interface UpgradeActionPacingResult {
+  upgraded: boolean
+  configPath: string
+  reason: 'upgraded' | 'missing' | 'already_random' | 'not_legacy_fixed' | 'invalid_json'
+}
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return Boolean(value && typeof value === 'object' && !Array.isArray(value))
+}
+
+/**
+ * Returns true if an `actionPacing` block is still the legacy mechanical `fixed 15000ms`
+ * (or faster fixed `<= 15000ms`) default without user-customized `random` pacing.
+ */
+export function isLegacyFixed15000ActionPacing(pacing: unknown): boolean {
+  if (!isPlainRecord(pacing)) return false
+  const mode = typeof pacing.mode === 'string' ? pacing.mode.trim().toLowerCase() : ''
+  if (mode !== 'fixed') return false
+  const numericValues = [
+    pacing.intervalMs,
+    pacing.fixedMs,
+    pacing.ms,
+    pacing.delayMs,
+    pacing.minIntervalMs,
+    pacing.minMs,
+    pacing.maxMs
+  ].filter((v): v is number => typeof v === 'number' && Number.isFinite(v) && v > 0)
+  if (numericValues.length === 0) return true
+  return numericValues.every((v) => v <= 15_000)
+}
+
+function buildHumanLikeActionPacing(existing: Record<string, unknown>): Record<string, unknown> {
+  const next: Record<string, unknown> = { ...existing }
+  delete next.intervalMs
+  delete next.fixedMs
+  delete next.ms
+  delete next.delayMs
+  delete next.minIntervalMs
+
+  const mergedByAction: Record<string, unknown> = {}
+  for (const [action, rule] of Object.entries(HUMAN_LIKE_ACTION_PACING_DEFAULT.byAction)) {
+    mergedByAction[action] = { ...rule }
+  }
+  if (isPlainRecord(existing.byAction)) {
+    for (const [action, rawRule] of Object.entries(existing.byAction)) {
+      if (isPlainRecord(rawRule) && !isLegacyFixed15000ActionPacing(rawRule)) {
+        mergedByAction[action] = { ...rawRule }
+      }
+    }
+  }
+
+  return {
+    ...next,
+    mode: HUMAN_LIKE_ACTION_PACING_DEFAULT.mode,
+    minMs: HUMAN_LIKE_ACTION_PACING_DEFAULT.minMs,
+    maxMs: HUMAN_LIKE_ACTION_PACING_DEFAULT.maxMs,
+    serial: HUMAN_LIKE_ACTION_PACING_DEFAULT.serial,
+    from: HUMAN_LIKE_ACTION_PACING_DEFAULT.from,
+    byAction: mergedByAction
+  }
+}
+
+async function writeJsonFileAtomically0600(filePath: string, payload: unknown): Promise<void> {
+  const dir = path.dirname(filePath)
+  await fs.mkdir(dir, { recursive: true, mode: 0o700 })
+  const tmpFile = path.join(dir, `.${path.basename(filePath)}.${process.pid}.${randomUUID()}.tmp`)
+  await fs.writeFile(tmpFile, `${JSON.stringify(payload, null, 2)}\n`, {
+    encoding: 'utf8',
+    mode: 0o600
+  })
+  await fs.chmod(tmpFile, 0o600).catch(() => undefined)
+  await fs.rename(tmpFile, filePath)
+  await fs.chmod(filePath, 0o600).catch(() => undefined)
+}
+
+/**
+ * Losslessly upgrades legacy `fixed 15000ms` actionPacing in `<workspaceDir>/招聘配置/<platform>/当前配置.json`
+ * to human-like randomized pacing (`mode: "random"`, `minMs: 20000`, `maxMs: 45000`, `serial: true`,
+ * `from: "action-started"`, plus slow write-action `byAction` overrides).
+ * Never overwrites user-customized `random` pacing or custom slower fixed intervals.
+ */
+export async function upgradeLegacyWorkspaceActionPacing(
+  workspaceDir: string,
+  platform: PlatformId
+): Promise<UpgradeActionPacingResult> {
+  const configPath = path.join(workspaceDir, '招聘配置', platform, '当前配置.json')
+  let raw: string
+  try {
+    raw = await fs.readFile(configPath, 'utf8')
+  } catch {
+    return { upgraded: false, configPath, reason: 'missing' }
+  }
+
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(raw)
+  } catch {
+    return { upgraded: false, configPath, reason: 'invalid_json' }
+  }
+  if (!isPlainRecord(parsed)) {
+    return { upgraded: false, configPath, reason: 'invalid_json' }
+  }
+
+  let changed = false
+  let sawRandom = false
+
+  if (isPlainRecord(parsed.actionPacing)) {
+    const mode =
+      typeof parsed.actionPacing.mode === 'string'
+        ? parsed.actionPacing.mode.trim().toLowerCase()
+        : ''
+    if (mode === 'random') {
+      sawRandom = true
+    } else if (isLegacyFixed15000ActionPacing(parsed.actionPacing)) {
+      parsed.actionPacing = buildHumanLikeActionPacing(parsed.actionPacing)
+      changed = true
+    }
+  }
+
+  if (isPlainRecord(parsed.runtime) && isPlainRecord(parsed.runtime.actionPacing)) {
+    const rtPacing = parsed.runtime.actionPacing
+    const mode = typeof rtPacing.mode === 'string' ? rtPacing.mode.trim().toLowerCase() : ''
+    if (mode === 'random') {
+      sawRandom = true
+    } else if (isLegacyFixed15000ActionPacing(rtPacing)) {
+      parsed.runtime = {
+        ...parsed.runtime,
+        actionPacing: buildHumanLikeActionPacing(rtPacing)
+      }
+      changed = true
+    }
+  }
+
+  if (!changed) {
+    return {
+      upgraded: false,
+      configPath,
+      reason: sawRandom ? 'already_random' : 'not_legacy_fixed'
+    }
+  }
+
+  await writeJsonFileAtomically0600(configPath, parsed)
+  return { upgraded: true, configPath, reason: 'upgraded' }
+}
 
 export type CliExitCategory =
   | 'success'
@@ -1811,6 +1982,8 @@ export class NodeCliRunner {
   private readonly autoMarkReadDedupMs: number
   private readonly executor: CommandExecutor
   private readonly platformQueues = new Map<PlatformId, Promise<void>>()
+  private readonly platformMutexContext = new AsyncLocalStorage<ReadonlySet<PlatformId>>()
+  private readonly pacingCheckedMtimeByPath = new Map<string, number>()
   private readonly activeAbortControllers = new Map<PlatformId, AbortController>()
   private readonly lastThrottledRunByPlatform = new Map<PlatformId, number>()
   private readonly inAutoMarkReadKeys = new Set<string>()
@@ -3081,11 +3254,15 @@ export class NodeCliRunner {
 
   async workspaceClearHold(
     note: string,
-    workspaceDir?: string
+    workspaceDir?: string,
+    options: { humanVerified?: boolean } = {}
   ): Promise<CliExecutionResult<Record<string, unknown>>> {
     return this.runLiepinCommand<Record<string, unknown>>(
       ['workspace', 'clear-hold', '--note', note, '--execute'],
-      { workspaceDir }
+      {
+        workspaceDir,
+        humanVerifiedClearHold: options.humanVerified === true
+      }
     )
   }
 
@@ -4902,9 +5079,68 @@ export class NodeCliRunner {
     return res
   }
 
+  /**
+   * Per-platform global FIFO async mutex (re-entrant within the same async call chain via AsyncLocalStorage).
+   * Guarantees strict serialization for same-platform tool / CLI executions even when the LLM emits
+   * parallel tool calls in a single turn.
+   */
+  async runWithPlatformMutex<T>(platform: PlatformId, task: () => Promise<T>): Promise<T> {
+    const held = this.platformMutexContext.getStore()
+    if (held?.has(platform)) {
+      return task()
+    }
+    const prev = this.platformQueues.get(platform) ?? Promise.resolve()
+    let releaseSelf!: () => void
+    const selfDone = new Promise<void>((resolve) => {
+      releaseSelf = resolve
+    })
+    const nextTail = prev.then(
+      () => selfDone,
+      () => selfDone
+    )
+    this.platformQueues.set(platform, nextTail)
+
+    await prev
+    const nextHeld = new Set(held ?? [])
+    nextHeld.add(platform)
+    try {
+      return await this.platformMutexContext.run(nextHeld, task)
+    } finally {
+      releaseSelf()
+      if (this.platformQueues.get(platform) === nextTail) {
+        this.platformQueues.delete(platform)
+      }
+    }
+  }
+
+  private async ensureHumanLikeActionPacing(
+    platform: PlatformId,
+    workspaceDir: string
+  ): Promise<void> {
+    if (!workspaceDir) return
+    const configPath = path.join(workspaceDir, '招聘配置', platform, '当前配置.json')
+    try {
+      const stat = await fs.stat(configPath)
+      if (this.pacingCheckedMtimeByPath.get(configPath) === stat.mtimeMs) {
+        return
+      }
+      const res = await upgradeLegacyWorkspaceActionPacing(workspaceDir, platform)
+      if (res.upgraded) {
+        const afterStat = await fs.stat(configPath).catch(() => null)
+        if (afterStat) {
+          this.pacingCheckedMtimeByPath.set(configPath, afterStat.mtimeMs)
+        }
+      } else {
+        this.pacingCheckedMtimeByPath.set(configPath, stat.mtimeMs)
+      }
+    } catch {
+      // Missing/inaccessible workspace config is non-fatal (e.g. uninitialized workspace or mock tests)
+    }
+  }
+
   async runLiepinCommand<T = Record<string, unknown>>(
     subArgs: string[],
-    options: { timeoutMs?: number; workspaceDir?: string } = {}
+    options: { timeoutMs?: number; workspaceDir?: string; humanVerifiedClearHold?: boolean } = {}
   ): Promise<CliExecutionResult<T>> {
     return this.runChannelCommand<T>('liepin', subArgs, options)
   }
@@ -4918,6 +5154,7 @@ export class NodeCliRunner {
       extraEnv?: Record<string, string>
       skipWorkspaceFlag?: boolean
       allowControlledChatWrite?: boolean
+      humanVerifiedClearHold?: boolean
     } = {}
   ): Promise<CliExecutionResult<T>> {
     const first = (subArgs[0] ?? '').trim().toLowerCase()
@@ -4938,6 +5175,13 @@ export class NodeCliRunner {
       throw err
     }
 
+    const isClearHoldCommand =
+      first === 'clear-hold' ||
+      first === 'clear-stop' ||
+      (first === 'workspace' && (second === 'clear-hold' || second === 'clear-stop'))
+    const allowHumanVerifiedClearHold =
+      options.humanVerifiedClearHold === true && isClearHoldCommand
+
     // Strict per-platform FIFO serial execution queue to guarantee single-account serialization
     const runTask = async (): Promise<CliExecutionResult<T>> => {
       if (this.minReadIntervalMs > 0 && THROTTLED_READ_SUBCOMMANDS.has(first)) {
@@ -4953,6 +5197,7 @@ export class NodeCliRunner {
       const targetWorkspace = options.workspaceDir
         ? path.resolve(expandHomeDir(options.workspaceDir))
         : this.hrWorkspace
+      await this.ensureHumanLikeActionPacing(platform, targetWorkspace)
       const cliEntry = await this.resolveCliEntryPath(platform)
 
       if (this.executor === defaultCommandExecutor) {
@@ -5022,6 +5267,17 @@ export class NodeCliRunner {
         extraEnv: sessionExtraEnv
       })
 
+      // Hardening 1: Always force RECRUITING_DISALLOW_BOT_CLEAR_HOLD=1 on Bot CLI subprocesses.
+      // Only the dedicated HR UI recovery chain ("已确认账号正常，解除暂停并重试") may pass
+      // humanVerifiedClearHold=true to carry RECRUITING_HUMAN_VERIFIED_CLEAR_HOLD=1 for clear-hold.
+      if (allowHumanVerifiedClearHold) {
+        delete env[RECRUITING_DISALLOW_BOT_CLEAR_HOLD_ENV]
+        env[RECRUITING_HUMAN_VERIFIED_CLEAR_HOLD_ENV] = '1'
+      } else {
+        env[RECRUITING_DISALLOW_BOT_CLEAR_HOLD_ENV] = '1'
+        delete env[RECRUITING_HUMAN_VERIFIED_CLEAR_HOLD_ENV]
+      }
+
       const abortController = new AbortController()
       this.activeAbortControllers.set(platform, abortController)
 
@@ -5081,15 +5337,6 @@ export class NodeCliRunner {
       }
     }
 
-    const tail = this.platformQueues.get(platform) ?? Promise.resolve()
-    const scheduled = tail.then(runTask, runTask)
-    this.platformQueues.set(
-      platform,
-      scheduled.then(
-        () => undefined,
-        () => undefined
-      )
-    )
-    return scheduled
+    return this.runWithPlatformMutex(platform, runTask)
   }
 }

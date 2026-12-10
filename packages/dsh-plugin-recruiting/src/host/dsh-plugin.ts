@@ -275,7 +275,9 @@ export function buildRecruitingSystemPrompt(dispatcherSummaryOnly: boolean): str
   const modeLine = dispatcherSummaryOnly
     ? '9. 总控统一回复模式（当前实时状态：已开启 —— 最高优先级，覆盖人设与技能里的默认表述）：每次调用 `bot_send_message` 派新任务给任何专员（哪怕只派 1 位）一律必须显式传入 `report_to: "me"`，禁止专员直接气泡回复用户；多路并行未齐前静默输出 `NO_REPLY`，收齐专员内部汇报后统一由招聘总控 `@zp` 用极简 HR 业务人话总结回复给用户。'
     : '9. 总控统一回复模式（当前实时状态：已关闭 —— 最高优先级，覆盖人设与技能里的默认表述）：用户已主动关闭「总控统一回复」，本次调用 `bot_send_message` 派新任务给任何专员时**禁止传 `report_to: "me"`**，必须省略 `report_to`（或显式传 `report_to: "thread"`），让对应专员完成后直接把结果回复在对话里，总控发完简短派单说明后结束本轮即可。'
-  return [...RECRUITING_SYSTEM_PROMPT_BASE, modeLine].join('\n')
+  const antiRiskLine =
+    '10. 仿人类单线寻聘防风控 4 条铁律（代码级与手册双硬约束）：(a) 同一平台严禁多岗位并发、严禁发岗与寻聘交错执行（同平台所有操作严格单线串行）；(b) 面对多岗位或高配额需求（如 13 岗各打招呼 20 次），必须按「单岗单轮小批次」拆分（单轮读简历 ≤15 份、打招呼 ≤10~15 人、批量发岗单批 ≤3~5 岗），每轮完成后先向 HR 汇报再推进下一轮；(c) 触发任何风控/安全验证（`ACCOUNT_ON_HOLD` / `*_RISK_BLOCKED` / `PLATFORM_STOPPED`）立即 0 重试硬停，严禁尝试任何 `clear-hold` / 删改 `platform-stop.json` / 操作 SQLite `holds` 等自解绕过命令；(d) 严禁写 bash `sleep` / `for` 循环脚本绕过原生工具节拍器。'
+  return [...RECRUITING_SYSTEM_PROMPT_BASE, modeLine, antiRiskLine].join('\n')
 }
 
 export const RECRUITING_SYSTEM_PROMPT = buildRecruitingSystemPrompt(true)
@@ -6543,7 +6545,10 @@ export async function apply(
   // 3. Multi-platform session lifecycle (`turn/start` -> 0ms lock all idle logged-in platforms, `turn/end` -> 0ms unconditional unlock)
   //    + per-channel tool mutex + all-platform greet full-resume hard gate + risk circuit-breaker
   const turnLockFallbackMs = Math.max(50, config.turnLockFallbackMs ?? 60_000)
-  const activeChannelCalls = new Map<string, PlatformId>()
+  const activeChannelCalls = new Map<
+    string,
+    { platform: PlatformId; sessionId: string | null }
+  >()
   const activeShellIngestors = new Map<
     string,
     {
@@ -6561,8 +6566,8 @@ export async function apply(
     DEFAULT_CHANNEL_REGISTRY.filter((d) => d.availability === 'enabled').map((d) => d.platform)
 
   const hasActiveCallForPlatform = (platform: PlatformId): boolean => {
-    for (const p of activeChannelCalls.values()) {
-      if (p === platform) return true
+    for (const entry of activeChannelCalls.values()) {
+      if (entry.platform === platform) return true
     }
     return false
   }
@@ -6578,6 +6583,7 @@ export async function apply(
     clearTurnFallbackTimer()
     activeChannelCalls.clear()
     activeTurnSessionId = null
+    host.coordinator.clearAllPlatformTasks()
     for (const platform of enabledPlatforms()) {
       host.coordinator.releaseSessionTurnLock(platform)
     }
@@ -6587,6 +6593,7 @@ export async function apply(
     clearTurnFallbackTimer()
     if (activeChannelCalls.size > 0 || activeSessionTurns.size > 0) return
     activeTurnSessionId = null
+    host.coordinator.clearAllPlatformTasks()
     for (const platform of enabledPlatforms()) {
       host.coordinator.releaseSessionTurnLock(platform)
     }
@@ -6696,7 +6703,12 @@ export async function apply(
             }
           }
 
-          const decision = await evaluatePreExecuteGuard(exec.name, argObj, host.coordinator)
+          const decision = await evaluatePreExecuteGuard(
+            exec.name,
+            argObj ?? (exec.arguments as Record<string, unknown> | undefined),
+            host.coordinator,
+            { sessionId: execSessionIdForGuard }
+          )
           if (!decision.allowed) {
             return {
               kind: 'deny',
@@ -6728,11 +6740,14 @@ export async function apply(
                 : `recruit_channel_resume（platform: "${targetPlat}"${targetPlat === '51job' ? ', execute: true' : ''}）`
             const releaseToolOnlyLockIfNeeded = async () => {
               if (
-                decision.acquiredLock &&
                 activeSessionTurns.size === 0 &&
                 !hasActiveCallForPlatform(targetPlat)
               ) {
-                await decision.release?.()
+                if (decision.acquiredLock) {
+                  await decision.release?.()
+                } else if (execSessionIdForGuard) {
+                  host.coordinator.releasePlatformTask(targetPlat, execSessionIdForGuard)
+                }
               }
             }
 
@@ -6786,7 +6801,10 @@ export async function apply(
           const mutexPlatform = detectChannelMutexPlatform(exec.name, argObj)
           if (mutexPlatform) {
             clearTurnFallbackTimer()
-            activeChannelCalls.set(exec.callId, mutexPlatform)
+            activeChannelCalls.set(exec.callId, {
+              platform: mutexPlatform,
+              sessionId: execSessionId
+            })
             if (execSessionId) {
               activeTurnSessionId = execSessionId
               host.captureBatchStore.bindPlatformSession(mutexPlatform, execSessionId)
@@ -6800,6 +6818,13 @@ export async function apply(
             const downstream = await next()
             if (downstream.kind !== 'allow' && mutexPlatform) {
               activeChannelCalls.delete(exec.callId)
+              if (
+                execSessionId &&
+                !activeSessionTurns.has(execSessionId) &&
+                !hasActiveCallForPlatform(mutexPlatform)
+              ) {
+                host.coordinator.releasePlatformTask(mutexPlatform, execSessionId)
+              }
               if (activeChannelCalls.size === 0 && activeSessionTurns.size === 0) {
                 releaseAutoTurnLockIfIdle()
               }
@@ -6878,6 +6903,13 @@ export async function apply(
           } catch (err) {
             if (mutexPlatform) {
               activeChannelCalls.delete(exec.callId)
+              if (
+                execSessionId &&
+                !activeSessionTurns.has(execSessionId) &&
+                !hasActiveCallForPlatform(mutexPlatform)
+              ) {
+                host.coordinator.releasePlatformTask(mutexPlatform, execSessionId)
+              }
               if (activeChannelCalls.size === 0 && activeSessionTurns.size === 0) {
                 releaseAutoTurnLockIfIdle()
               }
@@ -6896,13 +6928,22 @@ export async function apply(
         const exec = listenerArgs[0] as DshToolExecution | undefined
         const callId = exec?.callId
         const resultPayload = listenerArgs[1]
-        const trackedPlatform = callId ? activeChannelCalls.get(callId) : undefined
+        const trackedCall = callId ? activeChannelCalls.get(callId) : undefined
+        const trackedPlatform = trackedCall?.platform
+        const trackedSessionId = trackedCall?.sessionId ?? null
         const inferredPlatform =
           trackedPlatform ??
           (exec?.name ? detectChannelMutexPlatform(exec.name, exec.arguments) : null)
 
         if (callId && trackedPlatform) {
           activeChannelCalls.delete(callId)
+          if (
+            trackedSessionId &&
+            !activeSessionTurns.has(trackedSessionId) &&
+            !hasActiveCallForPlatform(trackedPlatform)
+          ) {
+            host.coordinator.releasePlatformTask(trackedPlatform, trackedSessionId)
+          }
         }
 
         const activeShellIngestor = callId ? activeShellIngestors.get(callId) : undefined
@@ -7018,10 +7059,12 @@ export async function apply(
             if (!deletedExact) {
               activeSessionTurns.delete('__default__')
             }
+            host.coordinator.releaseAllPlatformTasksForSession(sessionId)
             host.captureBatchStore.endTurn(sessionId)
           } else {
             activeDingTalkHmSessions.clear()
             activeSessionTurns.clear()
+            host.coordinator.clearAllPlatformTasks()
             host.captureBatchStore.clearAllTurns()
           }
 
@@ -7050,10 +7093,12 @@ export async function apply(
     if (sessionId) {
       activeDingTalkHmSessions.delete(sessionId)
       activeSessionTurns.delete(sessionId)
+      host.coordinator.releaseAllPlatformTasksForSession(sessionId)
       host.captureBatchStore.endTurn(sessionId)
     } else {
       activeDingTalkHmSessions.clear()
       activeSessionTurns.clear()
+      host.coordinator.clearAllPlatformTasks()
       host.captureBatchStore.clearAllTurns()
     }
     if (activeSessionTurns.size === 0) {
@@ -7085,6 +7130,7 @@ export async function apply(
       const { sessionId } = extractSessionEventPayload(listenerArgs)
       if (sessionId) {
         activeSessionTurns.delete(sessionId)
+        host.coordinator.releaseAllPlatformTasksForSession(sessionId)
         host.captureBatchStore.endTurn(sessionId)
         if (activeSessionTurns.size === 0) {
           releaseAllSessionTurnLocks()

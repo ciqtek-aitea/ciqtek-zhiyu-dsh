@@ -39,6 +39,10 @@ import {
 import { controlStateLabel, formatElapsedTimer } from '../lib/review-utils.js'
 import type { DesktopBrowserBridge, RecruitingApiClient } from '../types.js'
 
+/** Restrained cross-device & 24h-cooldown anti-risk reminder shown in ChannelBrowserTab banners and status tips. */
+export const ANTI_RISK_DEVICE_HYGIENE_NOTICE =
+  '建议一机一号专用，切勿在多台电脑短时间切换同一招聘账号；若平台显示 24 小时限制请静待倒计时归零，切勿反复点重试。'
+
 interface WebviewElementLike extends HTMLElement {
   src: string
   getURL?: () => string
@@ -369,6 +373,9 @@ function PersistentChannelWebviewPane({
                 </div>
               )}
               <div className="mt-1">域名白名单：{descriptor.allowedDomains.join(', ')}</div>
+              <div className="mt-1.5 text-[11px] text-text-muted">
+                {ANTI_RISK_DEVICE_HYGIENE_NOTICE}
+              </div>
             </div>
           </div>
         </div>
@@ -1012,7 +1019,7 @@ export function ChannelBrowserTab({
                 ? 'liepin-sync-status'
                 : `${activePlatform}-sync-status`
             }
-            title={activeSyncDisplay.title}
+            title={`${activeSyncDisplay.title}\n${ANTI_RISK_DEVICE_HYGIENE_NOTICE}`}
             className={`inline-flex max-w-[260px] items-center gap-1.5 truncate rounded-md px-2 py-0.5 text-[11px] ${
               activeSyncDisplay.synced
                 ? 'bg-status-success-bg/70 text-status-success'
@@ -1142,6 +1149,12 @@ export function ChannelBrowserTab({
                 {activeStatus.interventionReason ||
                   `检测到${activeDescriptor.label}风控拦截或登录态失效，请在下方常驻页面处理完成后点击继续。`}
               </div>
+              <div
+                data-testid={`${activePlatform}-risk-hygiene-notice`}
+                className="mt-1 text-[11px] opacity-90"
+              >
+                {ANTI_RISK_DEVICE_HYGIENE_NOTICE}
+              </div>
             </div>
           </div>
           <button
@@ -1188,6 +1201,14 @@ export function ChannelBrowserTab({
                     {isStopPause ? warn.remediation : `建议：${warn.remediation}`}
                   </div>
                 )}
+                {isStopPause && (
+                  <div
+                    data-testid={`${activePlatform}-stop-risk-hygiene-notice`}
+                    className="mt-1 text-[11px] opacity-90"
+                  >
+                    {ANTI_RISK_DEVICE_HYGIENE_NOTICE}
+                  </div>
+                )}
               </div>
             </div>
             {isStopPause && (
@@ -1207,6 +1228,26 @@ export function ChannelBrowserTab({
           </div>
         )
       })()}
+
+      {/* Restrained Anti-Risk Status Notice (shown when no top risk/stop banner is already displaying it) */}
+      {activeStatus?.state !== 'intervention_required' &&
+        !(
+          activeStatus?.workspaceWarning &&
+          (Boolean(activeStatus.workspaceWarning.canClearStop) ||
+            /PLATFORM_(?:PAUSED|STOPPED)|ACCOUNT_ON_HOLD|WORKSPACE_ON_HOLD/i.test(
+              activeStatus.workspaceWarning.code
+            ))
+        ) && (
+          <div
+            data-testid={`${activePlatform}-anti-risk-status-tip`}
+            className="flex shrink-0 items-center gap-1.5 border-b border-border-subtle bg-bg-subtle/60 px-3 py-1 text-[11px] text-text-muted"
+          >
+            <Info className="h-3 w-3 shrink-0 opacity-80" />
+            <span className="truncate" title={ANTI_RISK_DEVICE_HYGIENE_NOTICE}>
+              防风控提示：{ANTI_RISK_DEVICE_HYGIENE_NOTICE}
+            </span>
+          </div>
+        )}
 
       {/* Non-Silent Auto-Sync Error Notice Bar */}
       {!actionError && activeAutoSyncHint && (
