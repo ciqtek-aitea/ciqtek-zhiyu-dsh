@@ -6044,6 +6044,24 @@ abstract class AppLocalizations {
   /// **'Zhiyu Home'**
   String get zhiyuNavHome;
 
+  /// No description provided for @zhiyuFocusFullscreen.
+  ///
+  /// In en, this message translates to:
+  /// **'Focus fullscreen'**
+  String get zhiyuFocusFullscreen;
+
+  /// No description provided for @zhiyuExitFullscreen.
+  ///
+  /// In en, this message translates to:
+  /// **'Exit full'**
+  String get zhiyuExitFullscreen;
+
+  /// No description provided for @zhiyuShowBottomBar.
+  ///
+  /// In en, this message translates to:
+  /// **'Show bottom bar'**
+  String get zhiyuShowBottomBar;
+
   /// No description provided for @zhiyuDeepLinkBanner.
   ///
   /// In en, this message translates to:

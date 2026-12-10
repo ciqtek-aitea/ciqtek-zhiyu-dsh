@@ -3438,6 +3438,15 @@ class AppLocalizationsZh extends AppLocalizations {
   String get zhiyuNavHome => '回到知遇首页';
 
   @override
+  String get zhiyuFocusFullscreen => '专注阅卷';
+
+  @override
+  String get zhiyuExitFullscreen => '退出全屏';
+
+  @override
+  String get zhiyuShowBottomBar => '显示底栏';
+
+  @override
   String zhiyuDeepLinkBanner(String batchId) {
     return '已直达新推送批次 #$batchId';
   }

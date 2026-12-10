@@ -36,11 +36,176 @@ final zhiyuWebUrlProvider = Provider<String>((ref) {
 /// Top-level segment inside the Recruiting tab (`校准台` | `知遇`).
 enum RecruitingSegment { calibration, zhiyu }
 
+/// Returns true when [uri] is a Zhiyu screening/batch detail URL (non-home list path)
+/// that should activate auto-immersive reading mode (hiding the bottom 5-Tab navigation bar).
+bool isZhiyuScreeningDetailUri(Uri? uri, Uri? configuredBase) {
+  if (uri == null) return false;
+  if (uri.scheme.trim().toLowerCase() != 'https') return false;
+  final host = uri.host.trim().toLowerCase();
+  if (host.isEmpty) return false;
+  if (configuredBase != null) {
+    final baseHost = configuredBase.host.trim().toLowerCase();
+    if (baseHost.isNotEmpty && host != baseHost) return false;
+  }
+
+  final rawPath = uri.path.trim().toLowerCase();
+  // Never treat OneID/auth handshake routes as screening detail pages.
+  if (rawPath == '/auth' || rawPath.startsWith('/auth/')) return false;
+
+  const detailQueryKeys = {
+    'batch',
+    'batchid',
+    'batch_id',
+    'candidate',
+    'candidateid',
+    'candidate_id',
+    'resume',
+    'resumeid',
+    'resume_id',
+  };
+  for (final entry in uri.queryParameters.entries) {
+    if (detailQueryKeys.contains(entry.key.toLowerCase()) && entry.value.trim().isNotEmpty) {
+      return true;
+    }
+  }
+
+  final normalizedPath = rawPath.replaceFirst(RegExp(r'/+$'), '');
+  if (normalizedPath == '/screen' ||
+      normalizedPath.startsWith('/screen/') ||
+      normalizedPath == '/m/screen' ||
+      normalizedPath.startsWith('/m/screen/') ||
+      normalizedPath == '/batch' ||
+      normalizedPath.startsWith('/batch/') ||
+      normalizedPath == '/batches' ||
+      normalizedPath.startsWith('/batches/') ||
+      normalizedPath == '/m/batch' ||
+      normalizedPath.startsWith('/m/batch/') ||
+      normalizedPath == '/m/batches' ||
+      normalizedPath.startsWith('/m/batches/') ||
+      normalizedPath.startsWith('/candidate/') ||
+      normalizedPath.startsWith('/m/candidate/') ||
+      normalizedPath.startsWith('/review/') ||
+      normalizedPath.startsWith('/m/review/')) {
+    return true;
+  }
+
+  // Any sub-page under `/m/<subpath>` except home/list entry points.
+  if (normalizedPath.startsWith('/m/')) {
+    final sub = normalizedPath.substring('/m/'.length);
+    if (sub.isNotEmpty && sub != 'index.html' && sub != 'home' && sub != 'list') {
+      return true;
+    }
+  }
+
+  final frag = uri.fragment.trim().toLowerCase();
+  if (frag.contains('batch=') ||
+      frag.contains('batch/') ||
+      frag.contains('/screen') ||
+      frag.startsWith('screen/') ||
+      frag.contains('/candidate') ||
+      frag.contains('/review')) {
+    return true;
+  }
+
+  return false;
+}
+
+/// Immersive reading state for the embedded Zhiyu mobile workbench.
+class ZhiyuImmersiveState {
+  const ZhiyuImmersiveState({
+    this.isScreeningDetail = false,
+    this.bottomBarRevealedManually = false,
+    this.focusFullscreen = false,
+  });
+
+  /// True when Zhiyu WebView is on a screening/batch detail URL (`?batch=`, `/screen`, `/batch`, etc.).
+  final bool isScreeningDetail;
+
+  /// True when the user explicitly tapped "Show bottom bar" while staying on the current detail URL.
+  final bool bottomBarRevealedManually;
+
+  /// True when the user tapped the explicit Focus Fullscreen button (collapses both top & bottom bars).
+  final bool focusFullscreen;
+
+  /// Whether the app's bottom 5-Tab navigation bar should be hidden (when on Recruiting → Zhiyu).
+  bool get shouldHideBottomBar => focusFullscreen || (isScreeningDetail && !bottomBarRevealedManually);
+
+  /// Whether auto-immersive mode is currently hiding the bottom bar (with the compact top bar visible).
+  bool get isAutoImmersiveActive => !focusFullscreen && isScreeningDetail && !bottomBarRevealedManually;
+
+  ZhiyuImmersiveState copyWith({
+    bool? isScreeningDetail,
+    bool? bottomBarRevealedManually,
+    bool? focusFullscreen,
+  }) =>
+      ZhiyuImmersiveState(
+        isScreeningDetail: isScreeningDetail ?? this.isScreeningDetail,
+        bottomBarRevealedManually: bottomBarRevealedManually ?? this.bottomBarRevealedManually,
+        focusFullscreen: focusFullscreen ?? this.focusFullscreen,
+      );
+}
+
+class ZhiyuImmersiveNotifier extends Notifier<ZhiyuImmersiveState> {
+  String? _lastDetailKey;
+
+  @override
+  ZhiyuImmersiveState build() => const ZhiyuImmersiveState();
+
+  void syncFromUrl(Uri? uri, Uri? configuredBase) {
+    final isDetail = isZhiyuScreeningDetailUri(uri, configuredBase);
+    if (!isDetail) {
+      _lastDetailKey = null;
+      if (state.isScreeningDetail || state.bottomBarRevealedManually) {
+        state = state.copyWith(isScreeningDetail: false, bottomBarRevealedManually: false);
+      }
+      return;
+    }
+
+    final detailKey = '${uri!.path}?${uri.query}#${uri.fragment}';
+    if (!state.isScreeningDetail || _lastDetailKey != detailKey) {
+      _lastDetailKey = detailKey;
+      state = state.copyWith(isScreeningDetail: true, bottomBarRevealedManually: false);
+    }
+  }
+
+  void revealBottomBar() {
+    if (!state.bottomBarRevealedManually || state.focusFullscreen) {
+      state = state.copyWith(bottomBarRevealedManually: true, focusFullscreen: false);
+    }
+  }
+
+  void enterFocusFullscreen() {
+    if (!state.focusFullscreen) {
+      state = state.copyWith(focusFullscreen: true);
+    }
+  }
+
+  void exitFocusFullscreen() {
+    if (state.focusFullscreen) {
+      state = state.copyWith(focusFullscreen: false);
+    }
+  }
+
+  void exitFullscreenIfActive() {
+    if (state.focusFullscreen) {
+      state = state.copyWith(focusFullscreen: false);
+    }
+  }
+}
+
+final zhiyuImmersiveProvider =
+    NotifierProvider<ZhiyuImmersiveNotifier, ZhiyuImmersiveState>(ZhiyuImmersiveNotifier.new);
+
 class RecruitingSegmentNotifier extends Notifier<RecruitingSegment> {
   @override
   RecruitingSegment build() => RecruitingSegment.calibration;
 
-  void select(RecruitingSegment seg) => state = seg;
+  void select(RecruitingSegment seg) {
+    state = seg;
+    if (seg != RecruitingSegment.zhiyu) {
+      ref.read(zhiyuImmersiveProvider.notifier).exitFullscreenIfActive();
+    }
+  }
 }
 
 final recruitingSegmentProvider =

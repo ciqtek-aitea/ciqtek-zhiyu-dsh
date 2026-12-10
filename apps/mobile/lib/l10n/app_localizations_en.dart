@@ -3658,6 +3658,15 @@ class AppLocalizationsEn extends AppLocalizations {
   String get zhiyuNavHome => 'Zhiyu Home';
 
   @override
+  String get zhiyuFocusFullscreen => 'Focus fullscreen';
+
+  @override
+  String get zhiyuExitFullscreen => 'Exit full';
+
+  @override
+  String get zhiyuShowBottomBar => 'Show bottom bar';
+
+  @override
   String zhiyuDeepLinkBanner(String batchId) {
     return 'Opened pushed batch #$batchId';
   }

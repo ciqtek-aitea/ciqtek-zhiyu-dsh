@@ -2614,6 +2614,9 @@
   "zhiyuNavBack": "Back",
   "zhiyuNavReload": "Reload Zhiyu",
   "zhiyuNavHome": "Zhiyu Home",
+  "zhiyuFocusFullscreen": "Focus fullscreen",
+  "zhiyuExitFullscreen": "Exit full",
+  "zhiyuShowBottomBar": "Show bottom bar",
   "zhiyuDeepLinkBanner": "Opened pushed batch #{batchId}",
   "@zhiyuDeepLinkBanner": {
     "placeholders": {

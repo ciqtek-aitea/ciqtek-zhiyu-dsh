@@ -310,10 +310,12 @@ void main() {
     expect(find.textContaining('RD Mac'), findsWidgets);
     expect(find.text('Open Zhiyu for pushed resumes (24×7)'), findsOneWidget);
 
-    // Tap primary CTA -> switches directly to Zhiyu segment (24x7 Direct)
+    // Tap primary CTA -> switches directly to Zhiyu segment (compact 24x7 dot, no verbose pill or URL bar)
     await tester.tap(find.text('Open Zhiyu for pushed resumes (24×7)'));
     await settle(tester);
-    expect(find.text('24×7 Direct'), findsOneWidget);
+    expect(find.byKey(const Key('zhiyu_direct_status_dot')), findsOneWidget);
+    expect(find.byTooltip('24×7 Direct'), findsOneWidget);
+    expect(find.text('24×7 Direct'), findsNothing);
     expect(find.text('WEBVIEW:https://zhiyu.example.com/m/'), findsOneWidget);
 
     // Simulate non-whitelisted navigation -> SnackBar warning appears
@@ -880,6 +882,238 @@ void main() {
       expect(oneIdApi.ssoTicketRequests.length, 4);
       expect(oneIdApi.ssoTicketRequests.last.returnTo, '/m/?batch=ZY-9');
       expect(fakeCtrl.loaded, [ssoUri2, ssoUri3]);
+
+      await tester.pumpWidget(const SizedBox());
+    });
+  });
+
+  group('Zhiyu immersive screening chrome slimming', () {
+    test('isZhiyuScreeningDetailUri distinguishes home/auth paths from screening detail URLs', () {
+      final base = Uri.parse('https://zhiyu.ciqtek.com/m/');
+
+      // Home & auth routes -> NOT screening detail
+      expect(isZhiyuScreeningDetailUri(Uri.parse('https://zhiyu.ciqtek.com/m/'), base), isFalse);
+      expect(isZhiyuScreeningDetailUri(Uri.parse('https://zhiyu.ciqtek.com/m'), base), isFalse);
+      expect(isZhiyuScreeningDetailUri(Uri.parse('https://zhiyu.ciqtek.com/'), base), isFalse);
+      expect(isZhiyuScreeningDetailUri(Uri.parse('https://zhiyu.ciqtek.com/m/?tab=all'), base), isFalse);
+      expect(isZhiyuScreeningDetailUri(Uri.parse('https://zhiyu.ciqtek.com/auth/oneid/start?return_to=%2Fm%2F'), base), isFalse);
+      expect(
+        isZhiyuScreeningDetailUri(
+          Uri.parse('https://zhiyu.ciqtek.com/auth/oneid/mobile-sso?ticket=a.b&return_to=%2Fm%2F%3Fbatch%3DZY-1'),
+          base,
+        ),
+        isFalse,
+      );
+      expect(isZhiyuScreeningDetailUri(Uri.parse('https://oneid.ciqtek.com/oauth2/authorize'), base), isFalse);
+      expect(isZhiyuScreeningDetailUri(Uri.parse('https://evil.example.com/m/?batch=ZY-1'), base), isFalse);
+
+      // Screening / batch detail routes -> TRUE
+      expect(isZhiyuScreeningDetailUri(Uri.parse('https://zhiyu.ciqtek.com/m/?batch=ZY-20261209-99'), base), isTrue);
+      expect(isZhiyuScreeningDetailUri(Uri.parse('https://zhiyu.ciqtek.com/m?batch=ZY-1'), base), isTrue);
+      expect(isZhiyuScreeningDetailUri(Uri.parse('https://zhiyu.ciqtek.com/m/screen/123'), base), isTrue);
+      expect(isZhiyuScreeningDetailUri(Uri.parse('https://zhiyu.ciqtek.com/screen?id=42'), base), isTrue);
+      expect(isZhiyuScreeningDetailUri(Uri.parse('https://zhiyu.ciqtek.com/m/batch/456'), base), isTrue);
+      expect(isZhiyuScreeningDetailUri(Uri.parse('https://zhiyu.ciqtek.com/batch/456'), base), isTrue);
+      expect(isZhiyuScreeningDetailUri(Uri.parse('https://zhiyu.ciqtek.com/m/#/batch/456'), base), isTrue);
+      expect(isZhiyuScreeningDetailUri(Uri.parse('https://zhiyu.ciqtek.com/m/#/screen/456'), base), isTrue);
+    });
+
+    testWidgets('Removes fake URL bar, consolidates compact 40px top controls, auto-hides bottom nav on ?batch= & restores on home/calibration', (tester) async {
+      const c = Computer(id: 'c1', name: 'HR Mac', kind: ComputerKind.tailscale, host: 'gw.example.com', port: 443);
+      final store = await storeWith([c]);
+      final api = FakeApi(sampleState());
+      api.gets['recruiting/batches'] = () => {'ok': true, 'data': {'batches': []}};
+      final fakeCtrl = _FakeZhiyuHostController()..canBack = true;
+      void Function(Uri)? emitUrlChanged;
+
+      // Simulate iPhone 390x844 logical (1170x2532 @ 3x) with notch + Home Indicator padding.
+      tester.view.physicalSize = const Size(1170, 2532);
+      tester.view.devicePixelRatio = 3;
+      tester.view.viewPadding = const FakeViewPadding(top: 141, bottom: 102);
+      tester.view.padding = const FakeViewPadding(top: 141, bottom: 102);
+      addTearDown(tester.view.reset);
+
+      await tester.pumpWidget(ProviderScope(
+        retry: (_, _) => null,
+        overrides: [
+          prefsProvider.overrideWithValue(store),
+          secretsProvider.overrideWithValue(store),
+          connectorProvider.overrideWithValue((computer, s) async => FakeLink(api)),
+          zhiyuWebUrlProvider.overrideWithValue('https://zhiyu.example.com/m/'),
+          zhiyuWebHostBuilderProvider.overrideWithValue(
+            (
+              context, {
+              required initialUri,
+              required configuredBase,
+              required onControllerReady,
+              required onUrlChanged,
+              required onProgressChanged,
+              required onBlockedNavigation,
+              required onLoadError,
+            }) {
+              onControllerReady(fakeCtrl);
+              emitUrlChanged = onUrlChanged;
+              return const Center(child: Text('ZHIYU_IMMERSIVE_SURFACE'));
+            },
+          ),
+        ],
+        child: const DshBotsApp(),
+      ));
+      await settle(tester);
+
+      // Enter Tab 2 (Calibration)
+      await tester.tap(find.text('Calibration'));
+      await settle(tester);
+
+      // On Calibration segment: Zhiyu compact icon controls MUST NOT appear.
+      expect(find.byKey(const Key('zhiyu_top_back_btn')), findsNothing);
+      expect(find.byKey(const Key('zhiyu_top_reload_btn')), findsNothing);
+      expect(find.byKey(const Key('zhiyu_top_home_btn')), findsNothing);
+      expect(find.byKey(const Key('zhiyu_top_fullscreen_btn')), findsNothing);
+      expect(find.byType(NavigationBar), findsOneWidget);
+
+      // Top bar height is compact (38..42px -> 40px)
+      final topBarSize = tester.getSize(find.byKey(const Key('recruiting_compact_top_bar')));
+      expect(topBarSize.height, inInclusiveRange(38, 42));
+
+      // Switch to Zhiyu segment
+      await tester.tap(find.text('Zhiyu'));
+      await settle(tester);
+
+      // 1. Fake browser URL bar is completely removed (no lock icon, no displayed URL string).
+      expect(find.byIcon(Icons.lock_rounded), findsNothing);
+      expect(find.textContaining('zhiyu.example.com/m/'), findsNothing);
+      expect(find.text('24×7 Direct'), findsNothing);
+
+      // 2. Compact top-bar controls appear on the right and invoke WebView controller actions.
+      expect(find.byKey(const Key('zhiyu_direct_status_dot')), findsOneWidget);
+      expect(find.byKey(const Key('zhiyu_top_back_btn')), findsOneWidget);
+      expect(find.byKey(const Key('zhiyu_top_reload_btn')), findsOneWidget);
+      expect(find.byKey(const Key('zhiyu_top_home_btn')), findsOneWidget);
+      expect(find.byKey(const Key('zhiyu_top_fullscreen_btn')), findsOneWidget);
+      expect(find.byType(NavigationBar), findsOneWidget);
+
+      await tester.tap(find.byKey(const Key('zhiyu_top_back_btn')));
+      await settle(tester);
+      expect(fakeCtrl.goBacks, 1);
+
+      await tester.tap(find.byKey(const Key('zhiyu_top_reload_btn')));
+      await settle(tester);
+      expect(fakeCtrl.reloads, 1);
+
+      // 3. Navigating to `?batch=` auto-hides bottom 5-Tab NavigationBar and shows restore button.
+      emitUrlChanged!(Uri.parse('https://zhiyu.example.com/m/?batch=ZY-20261211-01'));
+      await settle(tester);
+      expect(find.byType(NavigationBar), findsNothing);
+      expect(find.byKey(const Key('zhiyu_top_show_bottom_bar_btn')), findsOneWidget);
+      expect(find.textContaining('zhiyu.example.com/m/?batch='), findsNothing);
+
+      // 4. Tapping compact restore button reveals bottom bar without leaving detail page;
+      //    duplicate onPageFinished URL callback for the same URL does NOT re-hide it.
+      await tester.tap(find.byKey(const Key('zhiyu_top_show_bottom_bar_btn')));
+      await settle(tester);
+      expect(find.byType(NavigationBar), findsOneWidget);
+      emitUrlChanged!(Uri.parse('https://zhiyu.example.com/m/?batch=ZY-20261211-01'));
+      await settle(tester);
+      expect(find.byType(NavigationBar), findsOneWidget);
+
+      // 5. Navigating to another detail route (`/screen/99`) auto-hides bottom bar again.
+      emitUrlChanged!(Uri.parse('https://zhiyu.example.com/m/screen/99'));
+      await settle(tester);
+      expect(find.byType(NavigationBar), findsNothing);
+
+      // 6. Tapping Home button returns to `/m/` and auto-restores bottom bar.
+      await tester.tap(find.byKey(const Key('zhiyu_top_home_btn')));
+      await settle(tester);
+      expect(fakeCtrl.loaded.last.toString(), 'https://zhiyu.example.com/m/');
+      expect(find.byType(NavigationBar), findsOneWidget);
+
+      // 7. Entering `/batch/77` hides bottom bar; switching back to Calibration immediately restores it.
+      emitUrlChanged!(Uri.parse('https://zhiyu.example.com/batch/77'));
+      await settle(tester);
+      expect(find.byType(NavigationBar), findsNothing);
+
+      await tester.tap(find.text('Calibration').first);
+      await settle(tester);
+      expect(find.byType(NavigationBar), findsOneWidget);
+
+      await tester.pumpWidget(const SizedBox());
+    });
+
+    testWidgets('Focus fullscreen collapses both top and bottom bars without recreating WebView and restores cleanly on exit', (tester) async {
+      const c = Computer(id: 'c1', name: 'HR Mac', kind: ComputerKind.tailscale, host: 'gw.example.com', port: 443);
+      final store = await storeWith([c]);
+      final api = FakeApi(sampleState());
+      api.gets['recruiting/batches'] = () => {'ok': true, 'data': {'batches': []}};
+      final fakeCtrl = _FakeZhiyuHostController();
+      var webHostCreateCount = 0;
+
+      tester.view.physicalSize = const Size(1170, 2532);
+      tester.view.devicePixelRatio = 3;
+      tester.view.viewPadding = const FakeViewPadding(top: 141, bottom: 102);
+      tester.view.padding = const FakeViewPadding(top: 141, bottom: 102);
+      addTearDown(tester.view.reset);
+
+      await tester.pumpWidget(ProviderScope(
+        retry: (_, _) => null,
+        overrides: [
+          prefsProvider.overrideWithValue(store),
+          secretsProvider.overrideWithValue(store),
+          connectorProvider.overrideWithValue((computer, s) async => FakeLink(api)),
+          zhiyuWebUrlProvider.overrideWithValue('https://zhiyu.example.com/m/'),
+          zhiyuWebHostBuilderProvider.overrideWithValue(
+            (
+              context, {
+              required initialUri,
+              required configuredBase,
+              required onControllerReady,
+              required onUrlChanged,
+              required onProgressChanged,
+              required onBlockedNavigation,
+              required onLoadError,
+            }) {
+              return _CountingZhiyuHost(
+                onInit: () {
+                  webHostCreateCount++;
+                  onControllerReady(fakeCtrl);
+                },
+                label: 'ZHIYU_FULLSCREEN_HOST',
+              );
+            },
+          ),
+        ],
+        child: const DshBotsApp(),
+      ));
+      await settle(tester);
+
+      await tester.tap(find.text('Calibration'));
+      await settle(tester);
+      await tester.tap(find.text('Zhiyu'));
+      await settle(tester);
+
+      expect(webHostCreateCount, 1);
+      expect(find.byKey(const Key('recruiting_compact_top_bar')), findsOneWidget);
+      expect(find.byType(NavigationBar), findsOneWidget);
+      expect(find.byKey(const Key('zhiyu_exit_fullscreen_pill')), findsNothing);
+
+      // Tap Focus Fullscreen button -> collapses BOTH top bar and bottom NavigationBar, shows floating exit capsule.
+      await tester.tap(find.byKey(const Key('zhiyu_top_fullscreen_btn')));
+      await settle(tester);
+
+      expect(find.byKey(const Key('recruiting_compact_top_bar')), findsNothing);
+      expect(find.byType(NavigationBar), findsNothing);
+      expect(find.byKey(const Key('zhiyu_exit_fullscreen_pill')), findsOneWidget);
+      expect(find.text('ZHIYU_FULLSCREEN_HOST'), findsOneWidget);
+      expect(webHostCreateCount, 1);
+
+      // Tap floating Exit Fullscreen capsule -> restores top bar and bottom bar without recreating WebView.
+      await tester.tap(find.byKey(const Key('zhiyu_exit_fullscreen_pill')));
+      await settle(tester);
+
+      expect(find.byKey(const Key('recruiting_compact_top_bar')), findsOneWidget);
+      expect(find.byType(NavigationBar), findsOneWidget);
+      expect(find.byKey(const Key('zhiyu_exit_fullscreen_pill')), findsNothing);
+      expect(webHostCreateCount, 1);
 
       await tester.pumpWidget(const SizedBox());
     });

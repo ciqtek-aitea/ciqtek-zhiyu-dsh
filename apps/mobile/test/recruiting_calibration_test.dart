@@ -411,14 +411,17 @@ void main() {
     expect(find.textContaining('ZY-20261209-99'), findsOneWidget);
     await tester.tap(find.byKey(const Key('push_open_in_zhiyu_btn')));
     await settle(tester);
-    expect(find.text('24×7 Direct'), findsOneWidget);
-    expect(find.textContaining('?batch=ZY-20261209-99'), findsWidgets);
+    expect(find.byKey(const Key('zhiyu_direct_status_dot')), findsOneWidget);
+    expect(find.text('24×7 Direct'), findsNothing);
+    // Deep-link ?batch= auto-hides the bottom 5-Tab NavigationBar for immersive screening.
+    expect(find.byType(NavigationBar), findsNothing);
     expect(zhiyuCtrl.loaded.any((u) => u.queryParameters['batch'] == 'ZY-20261209-99') ||
         find.textContaining('ZHIYU_HOST:https://zhiyu.example.com/m/?batch=ZY-20261209-99').evaluate().isNotEmpty, isTrue);
 
-    // 4. Switch back to Calibration -> open 赵未评 (roundId == null, verified PDF) -> exit code 4 locks permanently & uses distinct requestId!
+    // 4. Switch back to Calibration -> bottom bar auto-restores -> open 赵未评 (roundId == null, verified PDF) -> exit code 4 locks permanently & uses distinct requestId!
     await tester.tap(find.text('Calibration').first);
     await settle(tester);
+    expect(find.byType(NavigationBar), findsOneWidget);
     await tester.tap(find.text('赵未评'));
     await settle(tester);
     api.answers['recruiting/zhiyu/push'] = (body) => {

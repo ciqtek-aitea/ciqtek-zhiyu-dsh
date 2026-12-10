@@ -83,6 +83,7 @@ class _HomeShellState extends ConsumerState<HomeShell> {
     final target = PushTarget.of(route);
     if (!mounted || target == null) return;
     Navigator.of(context).popUntil((r) => r.isFirst);
+    ref.read(zhiyuImmersiveProvider.notifier).exitFullscreenIfActive();
     switch (target) {
       case WaitingTarget():
         setState(() => _tab = 1);
@@ -143,6 +144,11 @@ class _HomeShellState extends ConsumerState<HomeShell> {
     });
     final titles = [l.tabChat, l.tabWaiting, l.tabCalibration, l.tabBoard, l.tabMore];
     final showDefaultAppBar = _tab != 2;
+    final recruitingSegment = ref.watch(recruitingSegmentProvider);
+    final zhiyuImmersive = ref.watch(zhiyuImmersiveProvider);
+    final hideBottomNav = _tab == 2 &&
+        recruitingSegment == RecruitingSegment.zhiyu &&
+        zhiyuImmersive.shouldHideBottomBar;
     return Scaffold(
       appBar: showDefaultAppBar
           ? AppBar(
@@ -165,15 +171,23 @@ class _HomeShellState extends ConsumerState<HomeShell> {
           const MoreTab(),
         ],
       ),
-      bottomNavigationBar: DecoratedBox(
-        decoration: BoxDecoration(border: Border(top: BorderSide(color: Theme.of(context).colorScheme.outlineVariant, width: 0.5))),
-        child: NavigationBar(
-          selectedIndex: _tab,
-          onDestinationSelected: (i) => setState(() {
-            _tab = i;
-            _seen.add(i);
-          }),
-          destinations: [
+      bottomNavigationBar: hideBottomNav
+          ? null
+          : DecoratedBox(
+              key: const Key('home_bottom_nav_bar'),
+              decoration: BoxDecoration(border: Border(top: BorderSide(color: Theme.of(context).colorScheme.outlineVariant, width: 0.5))),
+              child: NavigationBar(
+                selectedIndex: _tab,
+                onDestinationSelected: (i) {
+                  if (i != 2) {
+                    ref.read(zhiyuImmersiveProvider.notifier).exitFullscreenIfActive();
+                  }
+                  setState(() {
+                    _tab = i;
+                    _seen.add(i);
+                  });
+                },
+                destinations: [
             NavigationDestination(icon: const Icon(Icons.chat_bubble_outline_rounded), selectedIcon: const Icon(Icons.chat_bubble_rounded), label: l.tabChat),
             NavigationDestination(
               icon: Badge(isLabelVisible: waiting > 0, label: Text('$waiting'), child: const Icon(Icons.inbox_outlined)),

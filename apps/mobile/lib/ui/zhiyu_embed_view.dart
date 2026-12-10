@@ -279,7 +279,7 @@ bool isZhiyuSessionExpiredAuthUri(Uri uri, Uri configuredBase) {
   return false;
 }
 
-/// Formats a URI for the top address pill without ever exposing one-time SSO `ticket`/`token`/`code` query params.
+/// Formats a Zhiyu URI for logging/diagnostics without ever exposing one-time SSO `ticket`/`token`/`code` query params.
 String formatZhiyuDisplayUrl(Uri uri) {
   if (!uri.hasQuery) return '${uri.host}${uri.path}';
   final hasSensitiveParam = uri.queryParameters.keys.any((k) {
@@ -554,11 +554,45 @@ class _RealZhiyuWebHostState extends State<_RealZhiyuWebHost> {
   }
 }
 
+/// Imperative navigation controller wired from [RecruitingHubTab]'s compact top bar to [ZhiyuEmbedView].
+class ZhiyuEmbedController {
+  Future<void> Function()? _onGoBack;
+  VoidCallback? _onReload;
+  VoidCallback? _onGoHome;
+
+  void _attach({
+    required Future<void> Function() onGoBack,
+    required VoidCallback onReload,
+    required VoidCallback onGoHome,
+  }) {
+    _onGoBack = onGoBack;
+    _onReload = onReload;
+    _onGoHome = onGoHome;
+  }
+
+  void _detach() {
+    _onGoBack = null;
+    _onReload = null;
+    _onGoHome = null;
+  }
+
+  Future<void> goBack() => _onGoBack?.call() ?? Future<void>.value();
+  void reload() => _onReload?.call();
+  void goHome() => _onGoHome?.call();
+}
+
 /// Screen 2: Embedded Zhiyu Mobile Workbench (24x7 direct HTTPS access, completely independent of HR desktop connection).
 class ZhiyuEmbedView extends ConsumerStatefulWidget {
-  const ZhiyuEmbedView({super.key, this.isVisible = true});
+  const ZhiyuEmbedView({
+    super.key,
+    this.isVisible = true,
+    this.controller,
+    this.isFocusFullscreen = false,
+  });
 
   final bool isVisible;
+  final ZhiyuEmbedController? controller;
+  final bool isFocusFullscreen;
 
   @override
   ConsumerState<ZhiyuEmbedView> createState() => _ZhiyuEmbedViewState();
@@ -579,12 +613,69 @@ class _ZhiyuEmbedViewState extends ConsumerState<ZhiyuEmbedView> {
   bool _usedMobileSso = false;
   DateTime? _lastSsoAttemptAt;
 
+  void _attachController(ZhiyuEmbedController? controller) {
+    controller?._attach(
+      onGoBack: _handleBackAction,
+      onReload: _handleReloadAction,
+      onGoHome: _handleHomeAction,
+    );
+  }
+
+  Uri? _readConfiguredBase() {
+    final rawUrl = ref.read(zhiyuWebUrlProvider);
+    final configuredBase = Uri.tryParse(rawUrl);
+    if (rawUrl.isEmpty || configuredBase == null || configuredBase.host.isEmpty) return null;
+    return configuredBase;
+  }
+
+  Future<void> _handleBackAction() async {
+    final ctrl = _hostController;
+    if (ctrl != null && await ctrl.canGoBack()) {
+      await ctrl.goBack();
+      return;
+    }
+    final configuredBase = _readConfiguredBase();
+    if (configuredBase == null) return;
+    if (_activeBatchBanner != null || isZhiyuScreeningDetailUri(_currentUri, configuredBase)) {
+      ref.read(zhiyuTargetBatchProvider.notifier).clear();
+      if (mounted) {
+        setState(() {
+          _activeBatchBanner = null;
+          _currentUri = configuredBase;
+        });
+      }
+      ref.read(zhiyuImmersiveProvider.notifier).syncFromUrl(configuredBase, configuredBase);
+      await ctrl?.loadUrl(configuredBase);
+    }
+  }
+
+  void _handleReloadAction() {
+    if (!mounted) return;
+    setState(() => _loadError = null);
+    unawaited(_hostController?.reload());
+  }
+
+  void _handleHomeAction() {
+    final configuredBase = _readConfiguredBase();
+    if (configuredBase == null) return;
+    ref.read(zhiyuTargetBatchProvider.notifier).clear();
+    if (mounted) {
+      setState(() {
+        _activeBatchBanner = null;
+        _loadError = null;
+        _currentUri = configuredBase;
+      });
+    }
+    ref.read(zhiyuImmersiveProvider.notifier).syncFromUrl(configuredBase, configuredBase);
+    unawaited(_hostController?.loadUrl(configuredBase));
+  }
+
   @override
   void initState() {
     super.initState();
-    final rawUrl = ref.read(zhiyuWebUrlProvider);
-    final configuredBase = Uri.tryParse(rawUrl);
-    if (rawUrl.isEmpty || configuredBase == null || configuredBase.host.isEmpty) {
+    _attachController(widget.controller);
+    final configuredBase = _readConfiguredBase();
+    if (configuredBase == null) {
       return;
     }
     final initialBatch = ref.read(zhiyuTargetBatchProvider);
@@ -594,6 +685,13 @@ class _ZhiyuEmbedViewState extends ConsumerState<ZhiyuEmbedView> {
     final targetUri = buildZhiyuTargetUri(configuredBase, batchId: initialBatch);
     _fallbackHomeUri = targetUri;
 
+    if (isZhiyuScreeningDetailUri(targetUri, configuredBase)) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (!mounted) return;
+        ref.read(zhiyuImmersiveProvider.notifier).syncFromUrl(targetUri, configuredBase);
+      });
+    }
+
     final oneIdAuth = ref.read(oneIdAuthProvider);
     if (oneIdAuth.status == OneIdAuthStatus.authenticated) {
       _resolvingInitialSso = true;
@@ -601,6 +699,21 @@ class _ZhiyuEmbedViewState extends ConsumerState<ZhiyuEmbedView> {
     } else {
       _resolvedInitialUri = targetUri;
     }
+  }
+
+  @override
+  void didUpdateWidget(covariant ZhiyuEmbedView oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.controller != widget.controller) {
+      oldWidget.controller?._detach();
+      _attachController(widget.controller);
+    }
+  }
+
+  @override
+  void dispose() {
+    widget.controller?._detach();
+    super.dispose();
   }
 
   Future<void> _resolveInitialSsoUri(Uri targetUri, Uri configuredBase) async {
@@ -705,6 +818,7 @@ class _ZhiyuEmbedViewState extends ConsumerState<ZhiyuEmbedView> {
         unawaited(ref.read(oneIdAuthProvider.notifier).markWebViewSsoSeeded());
       }
     }
+    ref.read(zhiyuImmersiveProvider.notifier).syncFromUrl(url, configuredBase);
     setState(() => _currentUri = url);
   }
 
@@ -716,11 +830,13 @@ class _ZhiyuEmbedViewState extends ConsumerState<ZhiyuEmbedView> {
     final configuredBase = Uri.tryParse(rawUrl);
     final conn = ref.watch(connectionProvider);
     final desktopOffline = conn.hasError && !conn.isLoading;
+    final immersive = ref.watch(zhiyuImmersiveProvider);
 
     // React to deep-link batch navigation emitted after a successful Push-to-Zhiyu.
     ref.listen<String?>(zhiyuTargetBatchProvider, (prev, next) {
       if (next == null || next.isEmpty || configuredBase == null) return;
       final target = buildZhiyuTargetUri(configuredBase, batchId: next);
+      ref.read(zhiyuImmersiveProvider.notifier).syncFromUrl(target, configuredBase);
       setState(() {
         _activeBatchBanner = next;
         _currentUri = target;
@@ -748,7 +864,6 @@ class _ZhiyuEmbedViewState extends ConsumerState<ZhiyuEmbedView> {
     final fallbackHomeUri = _fallbackHomeUri ?? initialUri;
     final effectiveInitialUri = _resolvedInitialUri ?? initialUri;
     final shownUri = _currentUri ?? fallbackHomeUri;
-    final urlDisplay = formatZhiyuDisplayUrl(shownUri);
     final builder = ref.watch(zhiyuWebHostBuilderProvider);
     final oneIdAuth = ref.watch(oneIdAuthProvider);
     final onAuthHost = kZhiyuAuthAllowedHosts.contains(shownUri.host.trim().toLowerCase());
@@ -756,110 +871,28 @@ class _ZhiyuEmbedViewState extends ConsumerState<ZhiyuEmbedView> {
         oneIdAuth.status == OneIdAuthStatus.authenticated &&
         !oneIdAuth.webViewSsoSeeded;
     final isDark = Theme.of(context).brightness == Brightness.dark;
-    final successColor = isDark ? const Color(0xFF34D399) : const Color(0xFF1F9D55);
     final successBg = isDark ? const Color(0x2434D399) : const Color(0xFFE7F7EE);
     final successFg = isDark ? const Color(0xFF6EE7B7) : const Color(0xFF15733D);
 
     return Column(
       children: [
-        // 38px light container bar: Back / Reload / Home / Whitelist Lock Pill
-        Container(
-          height: 38,
-          padding: const EdgeInsets.symmetric(horizontal: 10),
-          decoration: BoxDecoration(
-            color: cs.surfaceContainerLowest,
-            border: Border(
-              top: BorderSide(color: cs.outlineVariant, width: 0.5),
-              bottom: BorderSide(color: cs.outlineVariant, width: 0.5),
-            ),
-          ),
-          child: Row(
-            children: [
-              _MiniBarButton(
-                icon: Icons.chevron_left_rounded,
-                tooltip: l.zhiyuNavBack,
-                onTap: () async {
-                  final ctrl = _hostController;
-                  if (ctrl != null && await ctrl.canGoBack()) {
-                    await ctrl.goBack();
-                  } else if (_activeBatchBanner != null) {
-                    ref.read(zhiyuTargetBatchProvider.notifier).clear();
-                    setState(() {
-                      _activeBatchBanner = null;
-                      _currentUri = configuredBase;
-                    });
-                    await ctrl?.loadUrl(configuredBase);
-                  }
-                },
-              ),
-              _MiniBarButton(
-                icon: Icons.refresh_rounded,
-                tooltip: l.zhiyuNavReload,
-                onTap: () {
-                  setState(() => _loadError = null);
-                  unawaited(_hostController?.reload());
-                },
-              ),
-              _MiniBarButton(
-                icon: Icons.home_outlined,
-                tooltip: l.zhiyuNavHome,
-                onTap: () {
-                  ref.read(zhiyuTargetBatchProvider.notifier).clear();
-                  setState(() {
-                    _activeBatchBanner = null;
-                    _loadError = null;
-                    _currentUri = configuredBase;
-                  });
-                  unawaited(_hostController?.loadUrl(configuredBase));
-                },
-              ),
-              const SizedBox(width: 6),
-              Expanded(
-                child: Container(
-                  height: 26,
-                  padding: const EdgeInsets.symmetric(horizontal: 9),
-                  decoration: BoxDecoration(
-                    color: cs.surfaceContainer,
-                    borderRadius: BorderRadius.circular(999),
-                  ),
-                  child: Row(
-                    children: [
-                      Icon(Icons.lock_rounded, size: 12, color: successColor),
-                      const SizedBox(width: 5),
-                      Expanded(
-                        child: Text(
-                          urlDisplay,
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          style: TextStyle(
-                            fontSize: 11.5,
-                            color: cs.onSurfaceVariant,
-                            fontFeatures: const [FontFeature.tabularFigures()],
-                          ),
-                        ),
-                      ),
-                    ],
-                  ),
-                ),
-              ),
-            ],
-          ),
-        ),
         if (_progress > 0 && _progress < 100)
           LinearProgressIndicator(value: _progress / 100.0, minHeight: 2),
-        if (_activeBatchBanner != null)
+        if (_activeBatchBanner != null && !widget.isFocusFullscreen)
           Container(
             width: double.infinity,
-            padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
+            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 5),
             color: successBg,
             child: Row(
               children: [
-                Icon(Icons.check_circle_outline_rounded, size: 16, color: successFg),
-                const SizedBox(width: 8),
+                Icon(Icons.check_circle_outline_rounded, size: 15, color: successFg),
+                const SizedBox(width: 6),
                 Expanded(
                   child: Text(
                     l.zhiyuDeepLinkBanner(_activeBatchBanner!),
-                    style: TextStyle(fontSize: 12, fontWeight: FontWeight.w600, color: successFg),
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(fontSize: 11.5, fontWeight: FontWeight.w600, color: successFg),
                   ),
                 ),
                 InkWell(
@@ -867,7 +900,7 @@ class _ZhiyuEmbedViewState extends ConsumerState<ZhiyuEmbedView> {
                     ref.read(zhiyuTargetBatchProvider.notifier).clear();
                     setState(() => _activeBatchBanner = null);
                   },
-                  child: Icon(Icons.close_rounded, size: 16, color: successFg),
+                  child: Icon(Icons.close_rounded, size: 15, color: successFg),
                 ),
               ],
             ),
@@ -891,10 +924,10 @@ class _ZhiyuEmbedViewState extends ConsumerState<ZhiyuEmbedView> {
               ],
             ),
           ),
-        if (desktopOffline)
+        if (desktopOffline && !widget.isFocusFullscreen && !immersive.isScreeningDetail)
           Container(
             width: double.infinity,
-            padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 6),
+            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 5),
             color: successBg.withValues(alpha: 0.75),
             child: Text(
               l.zhiyuDesktopOfflineNotice,
@@ -999,31 +1032,6 @@ class _ZhiyuEmbedViewState extends ConsumerState<ZhiyuEmbedView> {
           ),
         ),
       ],
-    );
-  }
-}
-
-class _MiniBarButton extends StatelessWidget {
-  const _MiniBarButton({required this.icon, required this.tooltip, required this.onTap});
-
-  final IconData icon;
-  final String tooltip;
-  final VoidCallback onTap;
-
-  @override
-  Widget build(BuildContext context) {
-    final cs = Theme.of(context).colorScheme;
-    return Tooltip(
-      message: tooltip,
-      child: InkWell(
-        borderRadius: BorderRadius.circular(8),
-        onTap: onTap,
-        child: SizedBox(
-          width: 30,
-          height: 30,
-          child: Icon(icon, size: 18, color: cs.onSurfaceVariant),
-        ),
-      ),
     );
   }
 }
