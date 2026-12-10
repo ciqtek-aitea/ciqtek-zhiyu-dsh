@@ -16,7 +16,7 @@
 | `services/relay-gateway/` | **多 HR / 多台电脑统一路由公网中继网关**（Node 24 + `ws` + `node:sqlite`，WSS 反向复用隧道 + Tunnel Agent + 管理 CLI） |
 | `apps/mobile/` | 跨端移动 App（Flutter iOS + Android，基于 MIT 开源 `kadaliao/dsh-bots/mobile`，增强多 HR HTTPS 网关直连与键盘收起） |
 | `deploy/` | 参数化的 Nginx 反代、Docker Compose、macOS `launchd` 与 Linux `systemd` 运维模板 |
-| `docs/` | PRD（`01-prd.md`）、Tech Spec & Eval（`02-tech-spec.md`）、验证报告（`03-verification-report.md`）、发布清单（`04-release-checklist.md`）与审阅台规范 |
+| `docs/` | PRD（`01-prd.md`）、Tech Spec & Eval（`02-tech-spec.md`）、验证报告（`03-verification-report.md`）、发布清单（`04-release-checklist.md`）、**HR 新机分发 SOP（[`hr-distribution-sop.md`](docs/hr-distribution-sop.md)）** 与审阅台规范 |
 
 ---
 
@@ -79,7 +79,10 @@ flutter build apk --release
 flutter build ios --release
 ```
 
-### 6. 提交前安全自检
+### 6. HR 新设备标准分发流程（必读）
+每次向 HR 新电脑分发或升级知遇 DSH，请严格按照 [**HR 新机分发标准作业规程（`docs/hr-distribution-sop.md`）**](docs/hr-distribution-sop.md) 执行全部 4 项动作（零配置部署与备份 → Bot 团队 1+5 分组核验 → 多 HR 公网手机中继一站式配置 → UI 绿灯与手机扫码验收）。
+
+### 7. 提交前安全自检
 ```bash
 bash scripts/security-audit.sh
 ```

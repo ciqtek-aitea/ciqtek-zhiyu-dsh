@@ -7,6 +7,27 @@ export interface MobileRelaySettingsCardProps {
   initialStatus?: MobileRelayStatusView | null
 }
 
+const THEME = {
+  cardBg: 'var(--dshb-card, var(--dsw-alias-bg-layer-1, var(--bg-subtle, #f8f9fb)))',
+  surfaceBg: 'var(--dshb-surface, var(--dsw-alias-bg-base, var(--bg-elevated, #ffffff)))',
+  surfaceInsetBg: 'var(--dshb-surface-inset, var(--dsw-alias-bg-layer-2, var(--bg-inset, #f1f3f6)))',
+  border: 'var(--dshb-border, var(--dsw-alias-border-l2, var(--border-default, rgba(127, 127, 127, 0.25))))',
+  borderSubtle: 'var(--dshb-border-subtle, var(--dsw-alias-border-l1, var(--border-subtle, rgba(127, 127, 127, 0.16))))',
+  text: 'var(--dshb-text, var(--dsw-alias-label-primary, var(--text-primary, #111318)))',
+  textMuted: 'var(--dshb-text-muted, var(--dsw-alias-label-secondary, var(--text-secondary, #4e5564)))',
+  textFaint: 'var(--dshb-text-faint, var(--dsw-alias-label-tertiary, var(--dsw-alias-label-secondary, var(--text-muted, #64748b))))',
+  brand: 'var(--dshb-accent, var(--dsw-alias-brand-primary, var(--accent-ai, #3b5bdb)))',
+  brandFg: 'var(--dshb-accent-fg, var(--dsw-alias-label-primary-foreground, #ffffff))',
+  success: 'var(--dshb-success, var(--dsw-alias-state-success-primary, var(--status-success, #15803d)))',
+  warning: 'var(--dshb-warning, var(--dsw-alias-state-warn-primary, var(--status-warning, #b45309)))',
+  danger: 'var(--dshb-danger, var(--dsw-alias-state-error-primary, var(--status-danger, #c81e1e)))',
+  neutral: 'var(--dshb-neutral, var(--dsw-alias-label-secondary, var(--status-neutral, #5f6675)))'
+} as const
+
+function tint(color: string, pct: number): string {
+  return `color-mix(in srgb, ${color} ${pct}%, transparent)`
+}
+
 function formatDeviceTime(ts: number | null | undefined): string {
   if (!ts || !Number.isFinite(ts)) return ''
   try {
@@ -164,10 +185,10 @@ export function MobileRelaySettingsCard({
 
   const remainingSec = pairing ? Math.max(0, Math.ceil((pairing.expiresAt - nowMs) / 1000)) : 0
   const dotColor = !status?.configured
-    ? '#8a909b'
+    ? THEME.neutral
     : status.online
-      ? '#30a46c'
-      : '#e5a00d'
+      ? THEME.success
+      : THEME.warning
   const pillLabel = loading && !status
     ? '正在检测中继状态…'
     : !status?.configured
@@ -175,6 +196,23 @@ export function MobileRelaySettingsCard({
       : status.online
         ? `公网中继在线 · ${status.hostId}`
         : `中继离线 · ${status.hostId}`
+  const pillStyle: CSSProperties = !status?.configured
+    ? {
+        background: tint(THEME.neutral, 12),
+        border: `1px solid ${THEME.borderSubtle}`,
+        color: THEME.textMuted
+      }
+    : status.online
+      ? {
+          background: tint(THEME.success, 14),
+          border: `1px solid ${tint(THEME.success, 30)}`,
+          color: THEME.success
+        }
+      : {
+          background: tint(THEME.warning, 14),
+          border: `1px solid ${tint(THEME.warning, 30)}`,
+          color: THEME.warning
+        }
 
   return (
     <div
@@ -185,9 +223,9 @@ export function MobileRelaySettingsCard({
         gap: '10px',
         padding: '12px 14px',
         borderRadius: '10px',
-        border: '1px solid var(--dshb-border1, rgba(255, 255, 255, 0.12))',
-        background: 'var(--dshb-surface2, rgba(255, 255, 255, 0.03))',
-        color: 'var(--dshb-text, #eceff4)',
+        border: `1px solid ${THEME.border}`,
+        background: THEME.cardBg,
+        color: THEME.text,
         WebkitAppRegion: 'no-drag'
       } as CSSProperties}
     >
@@ -203,20 +241,18 @@ export function MobileRelaySettingsCard({
               flex: 'none'
             }}
           />
-          <span style={{ fontWeight: 600, fontSize: '13px' }}>
+          <span style={{ fontWeight: 600, fontSize: '13px', color: THEME.text }}>
             知遇公网手机直连（免 Tailscale）
           </span>
           <span
             data-testid="mobile-relay-status-pill"
             style={{
               fontSize: '11px',
+              fontWeight: 500,
               padding: '2px 8px',
               borderRadius: '999px',
-              background: status?.online
-                ? 'rgba(48, 164, 108, 0.16)'
-                : 'rgba(138, 144, 155, 0.16)',
-              color: status?.online ? '#3dd68c' : 'var(--dshb-muted, #a1a9b8)',
-              fontFamily: 'var(--font-mono, ui-monospace, monospace)'
+              fontFamily: 'var(--font-mono, ui-monospace, monospace)',
+              ...pillStyle
             }}
           >
             {pillLabel}
@@ -230,9 +266,9 @@ export function MobileRelaySettingsCard({
           style={{
             padding: '3px 9px',
             borderRadius: '6px',
-            border: '1px solid var(--dshb-border1, rgba(255, 255, 255, 0.14))',
-            background: 'transparent',
-            color: 'var(--dshb-muted, #a1a9b8)',
+            border: `1px solid ${THEME.border}`,
+            background: THEME.surfaceBg,
+            color: THEME.textMuted,
             fontSize: '11.5px',
             cursor: loading || busy ? 'not-allowed' : 'pointer'
           }}
@@ -242,7 +278,7 @@ export function MobileRelaySettingsCard({
       </div>
 
       {/* Hint */}
-      <div style={{ fontSize: '11.5px', color: 'var(--dshb-faint, #8a909b)', lineHeight: 1.5 }}>
+      <div style={{ fontSize: '11.5px', color: THEME.textMuted, lineHeight: 1.5 }}>
         {status?.configured
           ? '手机 4G/5G 打开 DSH Bots App 直接扫码绑定，无需安装 Tailscale；绑定后本机重启软件也会自动保持连接。'
           : (status?.message ?? '本机尚未接入知遇多 HR 公网中继。')}
@@ -256,11 +292,9 @@ export function MobileRelaySettingsCard({
             fontSize: '11.5px',
             padding: '6px 10px',
             borderRadius: '6px',
-            background:
-              notice.tone === 'ok'
-                ? 'rgba(48, 164, 108, 0.15)'
-                : 'rgba(229, 72, 77, 0.15)',
-            color: notice.tone === 'ok' ? '#3dd68c' : '#ff8085'
+            border: `1px solid ${tint(notice.tone === 'ok' ? THEME.success : THEME.danger, 28)}`,
+            background: tint(notice.tone === 'ok' ? THEME.success : THEME.danger, 13),
+            color: notice.tone === 'ok' ? THEME.success : THEME.danger
           }}
         >
           {notice.text}
@@ -278,8 +312,9 @@ export function MobileRelaySettingsCard({
               alignItems: 'center',
               padding: '10px 12px',
               borderRadius: '8px',
-              border: '1px solid var(--dshb-border1, rgba(255, 255, 255, 0.1))',
-              background: 'var(--dshb-surface1, rgba(0, 0, 0, 0.2))',
+              border: `1px solid ${THEME.border}`,
+              background: THEME.surfaceBg,
+              color: THEME.text,
               flexWrap: 'wrap'
             }}
           >
@@ -290,6 +325,7 @@ export function MobileRelaySettingsCard({
                 height: '168px',
                 flex: 'none',
                 background: '#ffffff',
+                border: `1px solid ${THEME.borderSubtle}`,
                 borderRadius: '8px',
                 overflow: 'hidden',
                 padding: '4px'
@@ -297,21 +333,22 @@ export function MobileRelaySettingsCard({
               dangerouslySetInnerHTML={{ __html: pairing.svg }}
             />
             <div style={{ display: 'flex', flexDirection: 'column', gap: '6px', flex: 1, minWidth: '180px' }}>
-              <div style={{ fontWeight: 600, fontSize: '12.5px' }}>
+              <div style={{ fontWeight: 600, fontSize: '12.5px', color: THEME.text }}>
                 请用手机 DSH Bots 扫码配对
               </div>
-              <div style={{ fontSize: '11.5px', color: 'var(--dshb-faint, #8a909b)' }}>
-                单次有效 · 剩余 <strong style={{ color: 'var(--dshb-text, #eceff4)' }}>{formatCountdown(remainingSec)}</strong>（扫码后自动完成并更新列表）
+              <div style={{ fontSize: '11.5px', color: THEME.textMuted }}>
+                单次有效 · 剩余 <strong style={{ color: THEME.text }}>{formatCountdown(remainingSec)}</strong>（扫码后自动完成并更新列表）
               </div>
               <code
                 style={{
                   fontSize: '10.5px',
-                  color: 'var(--dshb-muted, #a1a9b8)',
+                  color: THEME.text,
                   wordBreak: 'break-all',
                   userSelect: 'all',
-                  padding: '4px 6px',
-                  borderRadius: '4px',
-                  background: 'rgba(0, 0, 0, 0.2)'
+                  padding: '5px 7px',
+                  borderRadius: '5px',
+                  border: `1px solid ${THEME.borderSubtle}`,
+                  background: THEME.surfaceInsetBg
                 }}
               >
                 {pairing.pairUrl}
@@ -323,10 +360,11 @@ export function MobileRelaySettingsCard({
                   style={{
                     padding: '4px 10px',
                     borderRadius: '6px',
-                    border: '1px solid var(--dshb-border1, rgba(255, 255, 255, 0.16))',
-                    background: 'transparent',
-                    color: 'var(--dshb-text, #eceff4)',
+                    border: `1px solid ${THEME.border}`,
+                    background: THEME.surfaceInsetBg,
+                    color: THEME.text,
                     fontSize: '11.5px',
+                    fontWeight: 500,
                     cursor: 'pointer'
                   }}
                 >
@@ -339,9 +377,9 @@ export function MobileRelaySettingsCard({
                   style={{
                     padding: '4px 10px',
                     borderRadius: '6px',
-                    border: '1px solid var(--dshb-border1, rgba(255, 255, 255, 0.16))',
+                    border: `1px solid ${THEME.border}`,
                     background: 'transparent',
-                    color: 'var(--dshb-muted, #a1a9b8)',
+                    color: THEME.textMuted,
                     fontSize: '11.5px',
                     cursor: busy ? 'not-allowed' : 'pointer'
                   }}
@@ -356,7 +394,7 @@ export function MobileRelaySettingsCard({
                     borderRadius: '6px',
                     border: 'none',
                     background: 'transparent',
-                    color: 'var(--dshb-faint, #8a909b)',
+                    color: THEME.textFaint,
                     fontSize: '11.5px',
                     cursor: 'pointer'
                   }}
@@ -376,9 +414,9 @@ export function MobileRelaySettingsCard({
               style={{
                 padding: '6px 14px',
                 borderRadius: '7px',
-                border: '1px solid rgba(116, 148, 255, 0.45)',
-                background: 'rgba(116, 148, 255, 0.18)',
-                color: '#d9e3ff',
+                border: '1px solid transparent',
+                background: THEME.brand,
+                color: THEME.brandFg,
                 fontSize: '12px',
                 fontWeight: 600,
                 cursor: busy ? 'not-allowed' : 'pointer'
@@ -387,7 +425,7 @@ export function MobileRelaySettingsCard({
               {busy ? '生成中…' : '生成手机配对二维码'}
             </button>
             {status.online === false && (
-              <span style={{ fontSize: '11px', color: '#fbbf24' }}>
+              <span style={{ fontSize: '11px', color: THEME.warning }}>
                 {status.message}
               </span>
             )}
@@ -399,18 +437,18 @@ export function MobileRelaySettingsCard({
       {status?.configured && (
         <div
           style={{
-            borderTop: '1px solid var(--dshb-border1, rgba(255, 255, 255, 0.08))',
+            borderTop: `1px solid ${THEME.borderSubtle}`,
             paddingTop: '8px',
             display: 'flex',
             flexDirection: 'column',
             gap: '6px'
           }}
         >
-          <div style={{ fontSize: '11.5px', fontWeight: 600, color: 'var(--dshb-muted, #a1a9b8)' }}>
+          <div style={{ fontSize: '11.5px', fontWeight: 600, color: THEME.textMuted }}>
             已配对手机（{status.devices.length}）
           </div>
           {status.devices.length === 0 ? (
-            <div style={{ fontSize: '11.5px', color: 'var(--dshb-faint, #8a909b)' }}>
+            <div style={{ fontSize: '11.5px', color: THEME.textFaint }}>
               暂无已配对手机，点击上方「生成手机配对二维码」扫码即可绑定。
             </div>
           ) : (
@@ -427,15 +465,15 @@ export function MobileRelaySettingsCard({
                     gap: '10px',
                     padding: '6px 10px',
                     borderRadius: '6px',
-                    background: 'rgba(255, 255, 255, 0.03)',
-                    border: '1px solid var(--dshb-border1, rgba(255, 255, 255, 0.06))'
+                    background: THEME.surfaceBg,
+                    border: `1px solid ${THEME.borderSubtle}`
                   }}
                 >
                   <div style={{ minWidth: 0 }}>
-                    <div style={{ fontSize: '12.5px', fontWeight: 500 }}>
+                    <div style={{ fontSize: '12.5px', fontWeight: 500, color: THEME.text }}>
                       {dev.name}
                     </div>
-                    <div style={{ fontSize: '11px', color: 'var(--dshb-faint, #8a909b)' }}>
+                    <div style={{ fontSize: '11px', color: THEME.textFaint }}>
                       绑定于 {formatDeviceTime(dev.createdAt)}
                       {dev.lastSeenAt ? ` · 最近活跃 ${formatDeviceTime(dev.lastSeenAt)}` : ''}
                     </div>
@@ -451,9 +489,9 @@ export function MobileRelaySettingsCard({
                           style={{
                             padding: '3px 9px',
                             borderRadius: '5px',
-                            border: '1px solid rgba(248, 113, 113, 0.5)',
-                            background: 'rgba(248, 113, 113, 0.18)',
-                            color: '#fca5a5',
+                            border: `1px solid ${tint(THEME.danger, 45)}`,
+                            background: tint(THEME.danger, 14),
+                            color: THEME.danger,
                             fontSize: '11px',
                             fontWeight: 600,
                             cursor: busy ? 'not-allowed' : 'pointer'
@@ -470,7 +508,7 @@ export function MobileRelaySettingsCard({
                             borderRadius: '5px',
                             border: 'none',
                             background: 'transparent',
-                            color: 'var(--dshb-faint, #8a909b)',
+                            color: THEME.textMuted,
                             fontSize: '11px',
                             cursor: 'pointer'
                           }}
@@ -487,9 +525,9 @@ export function MobileRelaySettingsCard({
                         style={{
                           padding: '3px 9px',
                           borderRadius: '5px',
-                          border: '1px solid var(--dshb-border1, rgba(255, 255, 255, 0.12))',
-                          background: 'transparent',
-                          color: 'var(--dshb-muted, #a1a9b8)',
+                          border: `1px solid ${THEME.border}`,
+                          background: THEME.surfaceInsetBg,
+                          color: THEME.textMuted,
                           fontSize: '11px',
                           cursor: busy ? 'not-allowed' : 'pointer'
                         }}

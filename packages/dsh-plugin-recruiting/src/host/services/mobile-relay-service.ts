@@ -77,6 +77,16 @@ function defaultComputerName(): string {
   return os.hostname()
 }
 
+export function normalizeRelayPublicBaseUrl(rawUrl: string, hostId: string): string {
+  let base = rawUrl.trim().replace(/\/+$/, '')
+  const cleanHostId = hostId.trim()
+  if (!base || !cleanHostId) return base
+  const escapedHostId = cleanHostId.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+  const suffixRe = new RegExp(`(?:/h/${escapedHostId})+$`, 'i')
+  base = base.replace(suffixRe, '').replace(/\/+$/, '')
+  return base
+}
+
 function parseSimpleEnvFile(raw: string): Record<string, string> {
   const out: Record<string, string> = {}
   for (const rawLine of raw.split(/\r?\n/)) {
@@ -146,7 +156,7 @@ export class MobileRelayService {
     try {
       const parsed = parseSimpleEnvFile(fsSync.readFileSync(envPath, 'utf8'))
       const hostId = (parsed.TUNNEL_HOST_ID ?? '').trim().toLowerCase()
-      const publicBaseUrl = (parsed.TUNNEL_PUBLIC_BASE_URL ?? '').trim().replace(/\/+$/, '')
+      const publicBaseUrl = normalizeRelayPublicBaseUrl(parsed.TUNNEL_PUBLIC_BASE_URL ?? '', hostId)
       const gatewayWsUrl = (parsed.TUNNEL_GATEWAY_WS_URL ?? '').trim()
       const hasSecret = Boolean((parsed.TUNNEL_HOST_SECRET ?? '').trim())
       if (!hostId || !publicBaseUrl || !hasSecret) return null

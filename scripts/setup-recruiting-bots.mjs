@@ -1,10 +1,11 @@
 #!/usr/bin/env node
 /**
- * 幂等初始化/更新「招聘总控 (@zp) + 四平台寻聘专员 (@liepin/@boss/@zhilian/@job51)」团队及其精准 CLI 手册技能。
- * 无损保留既有 Bot 的 connections / tools / model / sessionId 及用户自建 skills。
+ * 幂等初始化/更新「招聘总控 (@zp) + 知遇全流程招聘团队 5 专员 (@zhilian/@liepin/@boss/@job51/@beisen)」及其精准 CLI 手册技能，
+ * 并无损写入 bots.json 分组（@zp role='primary' 无 team，5 专员默认 team='team'）与 settings.json 团队定义（dispatcher='router' + teams.team）。
+ * 无损保留既有 Bot 的 connections / tools / model / sessionId / 自定义 team 及用户自建 skills，绝不覆盖既有 settings 字段。
  * 用法：node scripts/setup-recruiting-bots.mjs [--profile desktop] [--auto-approve=true] [--dry-run]
  */
-import { existsSync, readFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -87,6 +88,82 @@ function mergeBotSkills(existingSkills = [], presetSkills = []) {
   return merged;
 }
 
+const DEFAULT_RECRUITING_TEAM_ID = 'team';
+const DEFAULT_RECRUITING_TEAM_META = {
+  name: '知遇全流程招聘团队',
+  tagline:
+    '猎聘、BOSS直聘、智联招聘、前程无忧四平台专职寻聘 + 北森全流程推动（入库/转阶段/约面/Offer）团队，由 @zp 招聘总控统一调度。',
+  color: '#24473c',
+};
+
+function writePrivateJsonAtomic(filePath, payload) {
+  mkdirSync(dirname(filePath), { recursive: true, mode: 0o700 });
+  const tmpPath = `${filePath}.tmp-${process.pid}-${Date.now()}`;
+  writeFileSync(tmpPath, `${JSON.stringify(payload, null, 2)}\n`, { encoding: 'utf8', mode: 0o600 });
+  try {
+    chmodSync(tmpPath, 0o600);
+  } catch {
+    // Ignore chmod error on platforms without POSIX mode support
+  }
+  renameSync(tmpPath, filePath);
+}
+
+/**
+ * Losslessly merges `dispatcher: 'router'` (if unset/default) and `teams.team` into
+ * `<cacheDir>/settings.json`, preserving all existing user settings (`memory`/`tickets`/`topics`/other teams)
+ * and existing `teams.team.at` timestamp.
+ */
+function ensureRecruitingTeamSettings(cacheDir, presetObj, now = Date.now()) {
+  const settingsPath = join(cacheDir, 'settings.json');
+  let existing = {};
+  let hadFile = false;
+  if (existsSync(settingsPath)) {
+    hadFile = true;
+    try {
+      const parsed = JSON.parse(readFileSync(settingsPath, 'utf8'));
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        existing = parsed;
+      }
+    } catch {
+      existing = {};
+    }
+  }
+
+  const next = { ...existing };
+  if (!next.dispatcher || next.dispatcher === 'default') {
+    next.dispatcher = 'router';
+  }
+
+  const existingTeams =
+    existing.teams && typeof existing.teams === 'object' && !Array.isArray(existing.teams)
+      ? existing.teams
+      : {};
+  const prevTeam =
+    existingTeams[DEFAULT_RECRUITING_TEAM_ID] &&
+    typeof existingTeams[DEFAULT_RECRUITING_TEAM_ID] === 'object' &&
+    !Array.isArray(existingTeams[DEFAULT_RECRUITING_TEAM_ID])
+      ? existingTeams[DEFAULT_RECRUITING_TEAM_ID]
+      : {};
+
+  next.teams = {
+    ...existingTeams,
+    [DEFAULT_RECRUITING_TEAM_ID]: {
+      ...prevTeam,
+      name: presetObj?.team?.name || DEFAULT_RECRUITING_TEAM_META.name,
+      tagline: presetObj?.team?.description || DEFAULT_RECRUITING_TEAM_META.tagline,
+      color: presetObj?.team?.color || DEFAULT_RECRUITING_TEAM_META.color,
+      custom: true,
+      at: typeof prevTeam.at === 'number' && Number.isFinite(prevTeam.at) ? prevTeam.at : now,
+    },
+  };
+
+  if (!hadFile || JSON.stringify(existing) !== JSON.stringify(next)) {
+    writePrivateJsonAtomic(settingsPath, next);
+    return { settingsPath, updated: true, team: next.teams[DEFAULT_RECRUITING_TEAM_ID] };
+  }
+  return { settingsPath, updated: false, team: next.teams[DEFAULT_RECRUITING_TEAM_ID] };
+}
+
 const preset = JSON.parse(readFileSync(join(repoRoot, 'presets', 'bots-team.json'), 'utf8'));
 const primarySkills = loadPresetSkills(preset.primary.skillDirs ?? []);
 const specialistSkillsMap = new Map(
@@ -94,12 +171,15 @@ const specialistSkillsMap = new Map(
 );
 
 if (dryRun) {
-  console.log(`[dry-run] primary @${preset.primary.handle}: persona=${preset.primary.persona.length} chars, skills=${primarySkills.map((s) => `${s.name}(${s.content.length}c)`).join(', ')}`);
+  const teamName = preset.team?.name || DEFAULT_RECRUITING_TEAM_META.name;
+  const teamColor = preset.team?.color || DEFAULT_RECRUITING_TEAM_META.color;
+  console.log(`[dry-run] primary @${preset.primary.handle} (role=primary, team=<none>): persona=${preset.primary.persona.length} chars, skills=${primarySkills.map((s) => `${s.name}(${s.content.length}c)`).join(', ')}`);
   for (const sp of preset.specialists) {
     const sks = specialistSkillsMap.get(sp.handle) ?? [];
     const persona = sp.skipCommonRules ? sp.specificRules : `${sp.specificRules}\n\n${preset.commonRules}`;
-    console.log(`[dry-run] specialist @${sp.handle}: persona=${persona.length} chars, skills=${sks.map((s) => `${s.name}(${s.content.length}c)`).join(', ')}`);
+    console.log(`[dry-run] specialist @${sp.handle} (role=bot, defaultTeam=${DEFAULT_RECRUITING_TEAM_ID}): persona=${persona.length} chars, skills=${sks.map((s) => `${s.name}(${s.content.length}c)`).join(', ')}`);
   }
+  console.log(`[dry-run] settings.json: dispatcher=router, teams.${DEFAULT_RECRUITING_TEAM_ID}="${teamName}" (${teamColor}, custom=true)`);
   process.exit(0);
 }
 
@@ -137,6 +217,10 @@ async function api(path, body) {
   return json;
 }
 
+const cacheDir = dirname(discoveryPath);
+const settingsSync = ensureRecruitingTeamSettings(cacheDir, preset);
+console.log(`[ok] settings: ${settingsSync.settingsPath} (dispatcher=router, teams.${DEFAULT_RECRUITING_TEAM_ID}=${settingsSync.team.name}${settingsSync.updated ? ', updated' : ', unchanged'})`);
+
 const state = await api('state');
 const bots = state.bots ?? [];
 const primaryExisting = bots.find((b) => b.role === 'primary') ?? bots.find((b) => b.handle === preset.primary.handle);
@@ -147,6 +231,7 @@ const primaryRes = await api('save', {
     name: preset.primary.name,
     handle: preset.primary.handle,
     role: 'primary',
+    team: null,
     avatar: { kind: 'initials', color: preset.primary.color },
     bio: preset.primary.bio,
     persona: preset.primary.persona,
@@ -157,7 +242,7 @@ const primaryRes = await api('save', {
     autoApprove,
   },
 });
-console.log(`[ok] dispatcher: @${primaryRes.bot.handle} (${primaryRes.bot.name}) · skills=${(primaryRes.bot.skills ?? []).map((s) => s.name).join(',')}`);
+console.log(`[ok] dispatcher: @${primaryRes.bot.handle} (${primaryRes.bot.name}) · team=<none> · skills=${(primaryRes.bot.skills ?? []).map((s) => s.name).join(',')}`);
 
 const refreshed = await api('state');
 const byHandle = new Map((refreshed.bots ?? []).map((b) => [b.handle, b]));
@@ -166,12 +251,17 @@ const memberIds = [];
 for (const sp of preset.specialists) {
   const existing = byHandle.get(sp.handle);
   const spSkills = specialistSkillsMap.get(sp.handle) ?? [];
+  const targetTeam =
+    typeof existing?.team === 'string' && existing.team.trim().length > 0
+      ? existing.team.trim()
+      : DEFAULT_RECRUITING_TEAM_ID;
   const res = await api('save', {
     bot: {
       ...(existing ? { id: existing.id } : {}),
       name: sp.name,
       handle: sp.handle,
       role: 'bot',
+      team: targetTeam,
       avatar: { kind: 'initials', color: sp.color },
       bio: sp.bio,
       persona: sp.skipCommonRules ? sp.specificRules : `${sp.specificRules}\n\n${preset.commonRules}`,
@@ -183,32 +273,39 @@ for (const sp of preset.specialists) {
     },
   });
   memberIds.push(res.bot.id);
-  console.log(`[ok] specialist: @${res.bot.handle} (${res.bot.name}) · skills=${(res.bot.skills ?? []).map((s) => s.name).join(',')}`);
+  console.log(`[ok] specialist: @${res.bot.handle} (${res.bot.name}) · team=${res.bot.team ?? targetTeam} · skills=${(res.bot.skills ?? []).map((s) => s.name).join(',')}`);
 }
 
 const afterBots = await api('state');
-const teamName = preset.team.name;
+const teamName = preset.team?.name || DEFAULT_RECRUITING_TEAM_META.name;
+const teamTagline = preset.team?.description || DEFAULT_RECRUITING_TEAM_META.tagline;
+const teamColor = preset.team?.color || DEFAULT_RECRUITING_TEAM_META.color;
 const legacyTeamNames = new Set([teamName, '四平台寻聘团队']);
-const existingTeam = (afterBots.teams ?? []).find((t) => {
-  const nameVal = typeof t.name === 'string' ? t.name : t.name?.zh;
-  return legacyTeamNames.has(nameVal);
-});
+const existingTeam =
+  (afterBots.teams ?? []).find((t) => t.id === DEFAULT_RECRUITING_TEAM_ID) ??
+  (afterBots.teams ?? []).find((t) => {
+    const nameVal = typeof t.name === 'string' ? t.name : t.name?.zh;
+    return legacyTeamNames.has(nameVal);
+  });
 if (!existingTeam) {
   const created = await api('teams/create', {
     name: teamName,
-    description: preset.team.description,
-    color: preset.team.color,
+    tagline: teamTagline,
+    description: teamTagline,
+    color: teamColor,
     members: memberIds,
   });
   console.log(`[ok] team created: ${created.team.id}`);
 } else {
-  const mergedMembers = Array.from(new Set([...(existingTeam.members ?? []), ...memberIds]));
   const updated = await api('teams/update', {
     id: existingTeam.id,
     name: teamName,
-    description: preset.team.description,
-    color: preset.team.color,
-    members: mergedMembers,
+    tagline: teamTagline,
+    description: teamTagline,
+    color: teamColor,
   });
-  console.log(`[ok] team updated: ${updated.team?.id ?? existingTeam.id} (${mergedMembers.length} members)`);
+  console.log(`[ok] team updated: ${updated.team?.id ?? existingTeam.id} (${memberIds.length} recruiting specialists)`);
 }
+
+// Re-assert lossless settings.json invariants after live API updates
+ensureRecruitingTeamSettings(cacheDir, preset);

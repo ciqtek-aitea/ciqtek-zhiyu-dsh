@@ -11,8 +11,10 @@
  *     and configures `@kadaliao/dsh-bots` workdir in `cordis.patch.yml` (preserving all user config
  *     and NEVER touching `.credentials.yaml`).
  *  3. Seeds `~/Documents/deepseek-harness/zhiyu-recruiting/AGENTS.md` (if absent).
- *  4. Seeds the 5 recruiting Bots (`@zp`, `@liepin`, `@boss`, `@zhilian`, `@job51`) + 5 CLI manuals
- *     into `<dshHome>/cache/bots/bots.json` ONLY if not yet present (never overwrites user edits).
+ *  4. Seeds the 6 recruiting Bots (`@zp` primary dispatcher + `@zhilian`/`@liepin`/`@boss`/`@job51`/`@beisen`
+ *     grouped under `team` = "知遇全流程招聘团队") + CLI manuals into `<dshHome>/cache/bots/bots.json`
+ *     and losslessly merges `dispatcher: 'router'` + `teams.team` into `<dshHome>/cache/bots/settings.json`
+ *     (never overwrites user edits or custom teams).
  *  5. Initializes `~/.local/share/zhiyu-workbench/.workbench/config.json` (and auto-heals stale paths)
  *     pointing to the bundled 4-platform CLI.
  *  6. Installs `~/.local/bin/zhiyu-update-cli` wrapper command for one-line CLI updates anytime.
@@ -168,6 +170,81 @@ async function seedProfileManifest(profileDir, recruitingWorkdir, commissionWork
   }
 }
 
+const DEFAULT_RECRUITING_TEAM_ID = 'team'
+const DEFAULT_RECRUITING_TEAM_META = {
+  name: '知遇全流程招聘团队',
+  tagline:
+    '猎聘、BOSS直聘、智联招聘、前程无忧四平台专职寻聘 + 北森全流程推动（入库/转阶段/约面/Offer）团队，由 @zp 招聘总控统一调度。',
+  color: '#24473c'
+}
+
+async function writePrivateJsonAtomic(filePath, payload) {
+  await fs.mkdir(path.dirname(filePath), { recursive: true, mode: 0o700 })
+  const tmpPath = `${filePath}.tmp-${process.pid}-${Date.now()}`
+  await fs.writeFile(tmpPath, `${JSON.stringify(payload, null, 2)}\n`, {
+    encoding: 'utf8',
+    mode: 0o600
+  })
+  await fs.chmod(tmpPath, 0o600).catch(() => undefined)
+  await fs.rename(tmpPath, filePath)
+}
+
+async function ensureBotsSettingsTeam(dshHome, preset, now = Date.now()) {
+  const cacheDir = path.join(dshHome, 'cache', 'bots')
+  const settingsJsonPath = path.join(cacheDir, 'settings.json')
+  await fs.mkdir(cacheDir, { recursive: true, mode: 0o700 })
+
+  let existing = {}
+  let hadFile = false
+  if (fsSync.existsSync(settingsJsonPath)) {
+    hadFile = true
+    try {
+      const parsed = JSON.parse(await fs.readFile(settingsJsonPath, 'utf8'))
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        existing = parsed
+      }
+    } catch {
+      existing = {}
+    }
+  }
+
+  const next = { ...existing }
+  if (!next.dispatcher || next.dispatcher === 'default') {
+    next.dispatcher = 'router'
+  }
+
+  const existingTeams =
+    existing.teams && typeof existing.teams === 'object' && !Array.isArray(existing.teams)
+      ? existing.teams
+      : {}
+  const prevTeam =
+    existingTeams[DEFAULT_RECRUITING_TEAM_ID] &&
+    typeof existingTeams[DEFAULT_RECRUITING_TEAM_ID] === 'object' &&
+    !Array.isArray(existingTeams[DEFAULT_RECRUITING_TEAM_ID])
+      ? existingTeams[DEFAULT_RECRUITING_TEAM_ID]
+      : {}
+
+  const nextTeam = {
+    ...prevTeam,
+    name: preset?.team?.name || DEFAULT_RECRUITING_TEAM_META.name,
+    tagline: preset?.team?.description || DEFAULT_RECRUITING_TEAM_META.tagline,
+    color: preset?.team?.color || DEFAULT_RECRUITING_TEAM_META.color,
+    custom: true,
+    at: typeof prevTeam.at === 'number' && Number.isFinite(prevTeam.at) ? prevTeam.at : now
+  }
+
+  next.teams = {
+    ...existingTeams,
+    [DEFAULT_RECRUITING_TEAM_ID]: nextTeam
+  }
+
+  if (!hadFile || JSON.stringify(existing) !== JSON.stringify(next)) {
+    await writePrivateJsonAtomic(settingsJsonPath, next)
+    return true
+  }
+  return false
+}
+
 async function seedBotsStoreIfAbsent(dshHome, presetsDir) {
   const botsTeamPath = path.join(presetsDir, 'bots-team.json')
   if (!fsSync.existsSync(botsTeamPath)) return false
@@ -184,14 +261,53 @@ async function seedBotsStoreIfAbsent(dshHome, presetsDir) {
     }
   }
 
-  // If user already has @zp or recruiting bots configured, preserve their edits untouched
+  const preset = JSON.parse(await fs.readFile(botsTeamPath, 'utf8'))
+  const now = Date.now()
+  const primaryHandle = preset.primary?.handle || 'zp'
+  const specialistHandles = new Set((preset.specialists ?? []).map((sp) => sp.handle))
   const existingBots = Array.isArray(existingData?.bots) ? existingData.bots : []
-  if (existingBots.some((b) => b?.handle === 'zp' || b?.handle === 'liepin')) {
+
+  // Always ensure settings.json losslessly has dispatcher: 'router' and teams.team
+  await ensureBotsSettingsTeam(dshHome, preset, now)
+
+  // If user already has @zp or recruiting bots configured, preserve their edits untouched
+  // and only normalize missing team grouping / primary role invariants.
+  if (existingBots.some((b) => b?.handle === primaryHandle || b?.handle === 'liepin')) {
+    let changed = false
+    const normalizedBots = existingBots.map((bot) => {
+      if (!bot || typeof bot !== 'object') return bot
+      if (bot.handle === primaryHandle) {
+        if (bot.role === 'primary' && !('team' in bot)) return bot
+        changed = true
+        const copy = { ...bot, role: 'primary', updatedAt: now }
+        delete copy.team
+        return copy
+      }
+      if (specialistHandles.has(bot.handle)) {
+        const hasExplicitTeam = typeof bot.team === 'string' && bot.team.trim().length > 0
+        if (bot.role === 'bot' && hasExplicitTeam) return bot
+        changed = true
+        return {
+          ...bot,
+          role: 'bot',
+          team: hasExplicitTeam ? bot.team.trim() : DEFAULT_RECRUITING_TEAM_ID,
+          updatedAt: now
+        }
+      }
+      return bot
+    })
+    if (changed) {
+      const nextDoc = {
+        ...existingData,
+        version: (Number(existingData?.version) || 0) + 1,
+        bots: normalizedBots
+      }
+      await writePrivateJsonAtomic(botsJsonPath, nextDoc)
+      return true
+    }
     return false
   }
 
-  const preset = JSON.parse(await fs.readFile(botsTeamPath, 'utf8'))
-  const now = Date.now()
   const seededBots = [
     {
       id: `bot-${randomUUID().replace(/-/g, '').slice(0, 12)}`,
@@ -217,6 +333,7 @@ async function seedBotsStoreIfAbsent(dshHome, presetsDir) {
       name: sp.name,
       handle: sp.handle,
       role: 'bot',
+      team: DEFAULT_RECRUITING_TEAM_ID,
       avatar: { kind: 'initials', color: sp.color },
       bio: sp.bio,
       persona: sp.skipCommonRules ? sp.specificRules : `${sp.specificRules}\n\n${preset.commonRules}`,
@@ -238,10 +355,7 @@ async function seedBotsStoreIfAbsent(dshHome, presetsDir) {
     version: (Number(existingData?.version) || 0) + 1,
     bots: mergedBots
   }
-  await fs.writeFile(botsJsonPath, `${JSON.stringify(nextDoc, null, 2)}\n`, {
-    encoding: 'utf8',
-    mode: 0o600
-  })
+  await writePrivateJsonAtomic(botsJsonPath, nextDoc)
   const seededMarker = path.join(cacheDir, 'seeded')
   if (!fsSync.existsSync(seededMarker)) {
     await fs.writeFile(seededMarker, String(now), 'utf8')

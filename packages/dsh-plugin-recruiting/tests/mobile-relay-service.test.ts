@@ -10,7 +10,11 @@ import { BOTS_MOBILE_RELAY_SETTING_ATTR } from '../src/client/lib/bots-panel-bri
 import { createRecruitingHttpRouter } from '../src/host/http-api.js'
 import { ChannelSessionCoordinator } from '../src/host/services/channel-coordinator.js'
 import { ConfigStore } from '../src/host/services/config-store.js'
-import { MobileRelayError, MobileRelayService } from '../src/host/services/mobile-relay-service.js'
+import {
+  MobileRelayError,
+  MobileRelayService,
+  normalizeRelayPublicBaseUrl
+} from '../src/host/services/mobile-relay-service.js'
 import { qrMatrix, qrSvg } from '../src/host/services/qr-svg.js'
 import { SecretStore } from '../src/host/services/secret-store.js'
 import { ZhiyuClient } from '../src/host/services/zhiyu-client.js'
@@ -287,6 +291,15 @@ describe('MobileRelayService & QR SVG & Bots Settings Phone UI', () => {
     expect(html).toContain('已配对手机（1）')
     expect(html).toContain('Android')
     expect(html).toContain('mobile-relay-revoke-dev-Q4XlTHH85U4')
+    // Theme-adaptive CSS variables with light-mode-safe fallbacks (no dark-only near-white text)
+    expect(html).toContain('var(--dshb-text')
+    expect(html).toContain('var(--dshb-card')
+    expect(html).toContain('var(--dshb-border')
+    expect(html).toContain('var(--dshb-surface')
+    expect(html).not.toContain('#eceff4')
+    expect(html).not.toContain('#d9e3ff')
+    expect(html).not.toContain('#3dd68c')
+    expect(html).not.toContain('#fca5a5')
 
     const bridgeSrc = await fs.readFile(
       path.resolve(process.cwd(), 'src/client/lib/bots-panel-bridge.ts'),
@@ -295,5 +308,61 @@ describe('MobileRelayService & QR SVG & Bots Settings Phone UI', () => {
     expect(bridgeSrc).toContain(BOTS_MOBILE_RELAY_SETTING_ATTR)
     expect(bridgeSrc).toContain('[data-dsh-bots-setting="phoneTailscale"]')
     expect(bridgeSrc).toContain('syncSettingsModalMobileRelayCard()')
+  })
+
+  it('M06: defensively strips trailing /h/<hostId> from TUNNEL_PUBLIC_BASE_URL to prevent double /h/<hostId> in probes and QR URLs', async () => {
+    expect(
+      normalizeRelayPublicBaseUrl('https://example.test/dshbots-gw/h/hr-demo', 'hr-demo')
+    ).toBe('https://example.test/dshbots-gw')
+    expect(
+      normalizeRelayPublicBaseUrl('https://example.test/dshbots-gw/H/HR-DEMO///', 'hr-demo')
+    ).toBe('https://example.test/dshbots-gw')
+    expect(
+      normalizeRelayPublicBaseUrl('https://example.test/dshbots-gw/h/hr-demo/h/hr-demo/', 'hr-demo')
+    ).toBe('https://example.test/dshbots-gw')
+    expect(
+      normalizeRelayPublicBaseUrl('https://example.test/dshbots-gw/h/hr-demo-other', 'hr-demo')
+    ).toBe('https://example.test/dshbots-gw/h/hr-demo-other')
+
+    const { hrWorkspace, workbenchDir } = await makeTempWorkbench()
+    await fs.writeFile(
+      path.join(workbenchDir, 'dshbots-relay.env'),
+      [
+        'TUNNEL_GATEWAY_WS_URL=wss://example.test/dshbots-gw/agent/connect',
+        'TUNNEL_PUBLIC_BASE_URL=https://example.test/dshbots-gw/h/HR-DEMO/',
+        'TUNNEL_HOST_ID=hr-demo',
+        'TUNNEL_HOST_SECRET=regression-secret-001'
+      ].join('\n') + '\n',
+      { mode: 0o600 }
+    )
+
+    const probedUrls: string[] = []
+    const fetchMock = vi.fn(async (input: string | URL | Request) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+      probedUrls.push(url)
+      return new Response(JSON.stringify({ ok: false, reason: 'unauthorized' }), { status: 401 })
+    }) as unknown as typeof globalThis.fetch
+
+    const configStore = new ConfigStore({ hrWorkspace })
+    const svc = new MobileRelayService({
+      configStore,
+      workbenchDir,
+      fetchImpl: fetchMock,
+      computerNameResolver: () => 'Demo-Mac',
+      now: () => 1_796_820_000_000
+    })
+
+    const st = await svc.getStatus(true)
+    expect(st.configured).toBe(true)
+    expect(st.online).toBe(true)
+    expect(st.publicBaseUrl).toBe('https://example.test/dshbots-gw')
+    expect(st.gatewayEndpoint).toBe('https://example.test/dshbots-gw/h/hr-demo')
+    expect(probedUrls).toEqual(['https://example.test/dshbots-gw/h/hr-demo/__dsh_bots/mobile/hello'])
+
+    const pair = await svc.issuePairCode()
+    expect(pair.gatewayEndpoint).toBe('https://example.test/dshbots-gw/h/hr-demo')
+    const parsedUrl = new URL(pair.pairUrl)
+    expect(parsedUrl.searchParams.get('u')).toBe('https://example.test/dshbots-gw/h/hr-demo')
+    expect(pair.pairUrl).not.toContain('hr-demo%2Fh%2Fhr-demo')
   })
 })
