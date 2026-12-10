@@ -1,5 +1,10 @@
 import { z } from 'zod'
-export { DEFAULT_CHANNEL_REGISTRY, getChannelDescriptor } from './channels.js'
+export {
+  BEISEN_CHANNEL_DESCRIPTOR,
+  DEFAULT_CHANNEL_REGISTRY,
+  getBeisenChannelDescriptor,
+  getChannelDescriptor
+} from './channels.js'
 
 export const platformIdSchema = z.enum(['liepin', 'boss', 'zhilian', '51job'])
 
@@ -53,10 +58,19 @@ export const browserCookieSnapshotSchema = z.object({
   firstPartyDomain: z.string().optional()
 })
 
+export const desktopBrowserBeisenIdentitySchema = z.object({
+  tenantId: z.number().int().positive().nullable(),
+  operatorUserId: z.number().int().positive().nullable(),
+  operatorName: z.string().trim().min(1).max(120).nullable().optional(),
+  rule: z.array(z.number().int()).max(16).nullable().optional(),
+  hookOverride: z.boolean().optional()
+})
+
 export const browserSessionSnapshotSchema = z.object({
   cookies: z.array(browserCookieSnapshotSchema),
   userAgent: z.string(),
-  url: z.string()
+  url: z.string(),
+  beisenIdentity: desktopBrowserBeisenIdentitySchema.optional()
 })
 
 export const candidateEvidenceSchema = z.object({
@@ -445,4 +459,174 @@ export const generateJobPromptInputSchema = z.object({
   platform: jobPromptPlatformSchema.optional().default('liepin'),
   currentPrompt: z.string().max(20_000, '已有提示词长度不能超过 20,000 字').optional().default(''),
   extraHint: z.string().max(1_000, '补充侧重点长度不能超过 1,000 字').optional().default('')
+})
+
+/* ============================================================================
+   Beisen Phase 1: Personal Web Partition, Dual-Engine Status & Interview Loop
+   ============================================================================ */
+
+export const beisenBrowserChannelIdSchema = z.literal('beisen')
+
+export const browserPartitionChannelIdSchema = z.enum([
+  'liepin',
+  'boss',
+  'zhilian',
+  '51job',
+  'beisen'
+])
+
+export const beisenChannelDescriptorSchema = z.object({
+  channel: beisenBrowserChannelIdSchema,
+  label: z.literal('北森'),
+  shortLabel: z.literal('北森'),
+  partition: z.literal('persist:dsh-recruit-beisen'),
+  allowedDomains: z.tuple([z.literal('italent.cn')]),
+  availability: channelAvailabilitySchema,
+  homeUrl: z.literal('https://cloud.italent.cn/'),
+  loginUrl: z.literal('https://cloud.italent.cn/'),
+  description: z.string().min(1)
+})
+
+export const beisenGuidSchema = z
+  .string()
+  .trim()
+  .regex(/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i, '必须为合法 GUID')
+
+export const beisenAsiaShanghaiDateTimeSchema = z
+  .string()
+  .trim()
+  .regex(
+    /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}$/,
+    '必须使用 Asia/Shanghai 裸格式 YYYY-MM-DDTHH:mm:ss（严禁包含 Z 或时区偏移）'
+  )
+
+export const beisenPersonalWebStateSchema = z.enum([
+  'online',
+  'expired',
+  'logged_out',
+  'quark_drift'
+])
+
+export const beisenPersonalWebErrorCodeSchema = z.enum([
+  'BEISEN_WEB_AUTH_EXPIRED',
+  'BEISEN_WEB_IDENTITY_MISMATCH',
+  'BEISEN_WEB_QUARK_DRIFT',
+  'BEISEN_WEB_AUTO_NEXT_PHASE_BLOCKED',
+  'BEISEN_WEB_AMBIGUOUS_SCREENER',
+  'BEISEN_WEB_DUPLICATE_BLOCKED',
+  'BEISEN_WEB_OUTCOME_UNKNOWN',
+  'BEISEN_WEB_PREFLIGHT_FAILED'
+])
+
+export const beisenPersonalWebStatusSchema = z.object({
+  state: beisenPersonalWebStateSchema,
+  verified: z.boolean(),
+  busy: z.boolean(),
+  tenantId: z.number().int().positive().nullable(),
+  operatorUserId: z.number().int().positive().nullable(),
+  operatorName: z.string().min(1).nullable(),
+  cookieCount: z.number().int().nonnegative(),
+  lastSyncedAt: z.string().min(1).nullable(),
+  lastVerifiedAt: z.string().min(1).nullable(),
+  errorCode: z.string().min(1).nullable(),
+  remediation: z.string().min(1).nullable()
+})
+
+export const beisenDualStatusResponseSchema = z.object({
+  configured: z.boolean(),
+  registryReady: z.boolean(),
+  envFilePath: z.string(),
+  baseUrl: z.string().url(),
+  endpointCount: z.number().int().nonnegative(),
+  workflows: z.record(z.string(), z.number().int().nonnegative()),
+  hitlProtectedActions: z.array(z.string()),
+  hardBlockedActions: z.array(z.string()),
+  tenantHints: z.object({
+    timezone: z.string().min(1),
+    dateTimeFormat: z.string().min(1),
+    defaultApplicantInterviewTemplateCode: z.string().min(1),
+    verifiedOfferTypeId: z.string().optional()
+  }),
+  personalWeb: beisenPersonalWebStatusSchema
+})
+
+export const beisenWebSyncRequestSchema = z.object({
+  snapshot: browserSessionSnapshotSchema,
+  beisenIdentity: desktopBrowserBeisenIdentitySchema.optional(),
+  verifyLive: z.boolean().optional().default(true)
+})
+
+export const BeisenWebSyncRequestSchema = beisenWebSyncRequestSchema
+
+export const beisenWebVerifyRequestSchema = z.object({}).passthrough()
+
+export const beisenStatusSsePayloadSchema = z.object({
+  personalWeb: beisenPersonalWebStatusSchema,
+  openApiConfigured: z.boolean(),
+  updatedAt: z.string().min(1)
+})
+
+export const beisenInterviewEvaluationConclusionSchema = z.enum([
+  'pass',
+  'reject',
+  'pending',
+  'unknown'
+])
+
+export const beisenInterviewInterviewerEvaluationSchema = z.object({
+  interviewerId: z.union([z.string(), z.number()]).nullable(),
+  interviewerName: z.string().nullable(),
+  conclusion: beisenInterviewEvaluationConclusionSchema,
+  score: z.union([z.number(), z.string()]).nullable(),
+  commentSummary: z.string().nullable(),
+  submittedAt: z.string().nullable(),
+  hasAttachmentFile: z.boolean(),
+  attachmentSummaries: z.array(z.string())
+})
+
+export const beisenInterviewRoundSummarySchema = z.object({
+  interviewId: z.union([z.string(), z.number()]).nullable(),
+  interviewArrangementId: z.union([z.string(), z.number()]).nullable(),
+  interviewScheduleId: z.union([z.string(), z.number()]).nullable(),
+  round: z.union([z.number(), z.string()]).nullable(),
+  startTime: z.string().nullable(),
+  endTime: z.string().nullable(),
+  interviewWay: z.string().nullable(),
+  status: z.string().nullable(),
+  applicantReplyStatus: z.string().nullable(),
+  signStatus: z.string().nullable(),
+  evaluations: z.array(beisenInterviewInterviewerEvaluationSchema),
+  pendingEvaluationInterviewers: z.array(z.string())
+})
+
+export const beisenInterviewSummarySchema = z.object({
+  applyId: z.string().min(1),
+  candidateName: z.string().nullable(),
+  jobTitle: z.string().nullable(),
+  checkedAt: z.string().min(1),
+  overallConclusion: beisenInterviewEvaluationConclusionSchema,
+  rounds: z.array(beisenInterviewRoundSummarySchema),
+  allEvaluationsSubmitted: z.boolean(),
+  nextStepPrompt: z.string().nullable()
+})
+
+export const beisenInterviewWatchStateSchema = z.enum([
+  'pending',
+  'completed',
+  'expired',
+  'canceled'
+])
+
+export const beisenInterviewWatchRecordSchema = z.object({
+  watchId: z.string().min(1),
+  applyId: beisenGuidSchema,
+  candidateName: z.string().nullable(),
+  jobTitle: z.string().nullable(),
+  interviewEndTime: beisenAsiaShanghaiDateTimeSchema,
+  firstCheckAt: z.string().min(1),
+  secondCheckAt: z.string().min(1).nullable(),
+  checkCount: z.number().int().min(0).max(2),
+  state: beisenInterviewWatchStateSchema,
+  lastSummaryDigest: z.string().nullable(),
+  updatedAt: z.string().min(1)
 })

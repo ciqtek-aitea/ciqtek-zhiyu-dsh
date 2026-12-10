@@ -18,8 +18,15 @@ export type ChannelLockMode =
 
 export const ZHIYU_BROWSER_PARTITION = 'persist:dsh-recruit-zhiyu' as const
 
+export type BeisenBrowserChannelId = 'beisen'
+
+export const BEISEN_BROWSER_PARTITION = 'persist:dsh-recruit-beisen' as const
+
+export type BrowserPartitionChannelId = PlatformId | BeisenBrowserChannelId
+
 export type RecruitingBrowserPartition =
   | typeof ZHIYU_BROWSER_PARTITION
+  | typeof BEISEN_BROWSER_PARTITION
   | `persist:dsh-recruit-${PlatformId}`
 
 export interface ChannelDescriptor {
@@ -32,6 +39,18 @@ export interface ChannelDescriptor {
   homeUrl: string
   loginUrl: string
   description: string
+}
+
+export interface BeisenChannelDescriptor {
+  readonly channel: BeisenBrowserChannelId
+  readonly label: '北森'
+  readonly shortLabel: '北森'
+  readonly partition: typeof BEISEN_BROWSER_PARTITION
+  readonly allowedDomains: readonly ['italent.cn']
+  readonly availability: ChannelAvailability
+  readonly homeUrl: 'https://cloud.italent.cn/'
+  readonly loginUrl: 'https://cloud.italent.cn/'
+  readonly description: string
 }
 
 export interface ChannelQuotaSummary {
@@ -98,10 +117,19 @@ export interface BrowserCookieSnapshot {
   firstPartyDomain?: string
 }
 
+export interface DesktopBrowserBeisenIdentity {
+  readonly tenantId: number | null
+  readonly operatorUserId: number | null
+  readonly operatorName?: string | null
+  readonly rule?: readonly number[] | null
+  readonly hookOverride?: boolean
+}
+
 export interface BrowserSessionSnapshot {
   cookies: readonly BrowserCookieSnapshot[]
   userAgent: string
   url: string
+  beisenIdentity?: DesktopBrowserBeisenIdentity
 }
 
 export interface CandidateEvidence {
@@ -1091,4 +1119,202 @@ export interface MobileRelayPairResponse {
   hostId: string
   computerName: string
   gatewayEndpoint: string
+}
+
+/* ============================================================================
+   Beisen Phase 1: Personal Web Partition, Dual-Engine Status & Interview Loop
+   ============================================================================ */
+
+export interface BeisenNormalizedCookie {
+  name: string
+  value: string
+  domain: string
+  path: string
+  hostOnly: boolean
+  secure: boolean
+  httpOnly: boolean
+  expiresAt?: number
+  partitionKey?: {
+    topLevelSite: 'https://italent.cn' | 'https://cloud.italent.cn'
+    hasCrossSiteAncestor: false
+  }
+}
+
+export interface BeisenWebSessionFileData {
+  readonly schemaVersion: 1
+  readonly source: 'dsh_desktop_webview'
+  readonly hostFingerprint: string
+  readonly updatedAt: string
+  readonly origin: 'https://cloud.italent.cn'
+  readonly userAgent: string
+  readonly referer: string
+  readonly identity: {
+    readonly tenantId: number | null
+    readonly operatorUserId: number | null
+    readonly operatorName: string | null
+  }
+  readonly quarkRuntimeCheck: {
+    readonly rule: readonly number[] | null
+    readonly hookOverride: boolean
+  }
+  readonly cookies: readonly BeisenNormalizedCookie[]
+  readonly sha256: string
+}
+
+export type BeisenPersonalWebState = 'online' | 'expired' | 'logged_out' | 'quark_drift'
+
+export type BeisenPersonalWebErrorCode =
+  | 'BEISEN_WEB_AUTH_EXPIRED'
+  | 'BEISEN_WEB_IDENTITY_MISMATCH'
+  | 'BEISEN_WEB_QUARK_DRIFT'
+  | 'BEISEN_WEB_AUTO_NEXT_PHASE_BLOCKED'
+  | 'BEISEN_WEB_AMBIGUOUS_SCREENER'
+  | 'BEISEN_WEB_DUPLICATE_BLOCKED'
+  | 'BEISEN_WEB_OUTCOME_UNKNOWN'
+  | 'BEISEN_WEB_PREFLIGHT_FAILED'
+
+export interface BeisenPersonalWebStatus {
+  state: BeisenPersonalWebState
+  verified: boolean
+  busy: boolean
+  tenantId: number | null
+  operatorUserId: number | null
+  operatorName: string | null
+  cookieCount: number
+  lastSyncedAt: string | null
+  lastVerifiedAt: string | null
+  errorCode: BeisenPersonalWebErrorCode | string | null
+  remediation: string | null
+}
+
+export interface BeisenDualStatusResponse {
+  configured: boolean
+  registryReady: boolean
+  envFilePath: string
+  baseUrl: string
+  endpointCount: number
+  workflows: Record<string, number>
+  hitlProtectedActions: string[]
+  hardBlockedActions: string[]
+  tenantHints: {
+    timezone: string
+    dateTimeFormat: string
+    defaultApplicantInterviewTemplateCode: string
+    verifiedOfferTypeId?: string
+  }
+  personalWeb: BeisenPersonalWebStatus
+}
+
+export interface BeisenWebSyncRequest {
+  snapshot: BrowserSessionSnapshot
+  beisenIdentity?: DesktopBrowserBeisenIdentity
+  verifyLive?: boolean
+}
+
+export interface BeisenWebSyncResponse {
+  ok: boolean
+  synced: boolean
+  cookieCount: number
+  personalWeb: BeisenPersonalWebStatus
+}
+
+export interface BeisenWebVerifyResponse {
+  ok: boolean
+  personalWeb: BeisenPersonalWebStatus
+}
+
+export interface BeisenStatusSsePayload {
+  personalWeb: BeisenPersonalWebStatus
+  openApiConfigured: boolean
+  updatedAt: string
+}
+
+export interface BeisenScreenerCandidate {
+  userId: number
+  name: string
+  department: string | null
+  accountHint: string | null
+}
+
+export interface BeisenScreenerSearchResult {
+  ok: boolean
+  exactMatches: BeisenScreenerCandidate[]
+  candidates: BeisenScreenerCandidate[]
+  uniqueScreener: BeisenScreenerCandidate | null
+  ambiguous: boolean
+  errorCode: BeisenPersonalWebErrorCode | string | null
+  remediation: string | null
+}
+
+export type BeisenScreeningLedgerStatus = 'outcome_unknown' | 'response_received'
+
+export interface BeisenScreeningLedgerRecord {
+  operationId: string
+  attemptedAt: string
+  tenantId: number
+  applyId: string
+  screenerUserId: number
+  status: BeisenScreeningLedgerStatus
+  mode: 'dsh_beisen_web_protocol'
+  maximumAttempts: 1
+  http?: number
+  businessCode?: number | string | null
+  totalCount?: number | null
+  successCount?: number | null
+  updatedAt?: string
+}
+
+export type BeisenInterviewEvaluationConclusion = 'pass' | 'reject' | 'pending' | 'unknown'
+
+export interface BeisenInterviewInterviewerEvaluation {
+  interviewerId: string | number | null
+  interviewerName: string | null
+  conclusion: BeisenInterviewEvaluationConclusion
+  score: number | string | null
+  commentSummary: string | null
+  submittedAt: string | null
+  hasAttachmentFile: boolean
+  attachmentSummaries: string[]
+}
+
+export interface BeisenInterviewRoundSummary {
+  interviewId: string | number | null
+  interviewArrangementId: string | number | null
+  interviewScheduleId: string | number | null
+  round: number | string | null
+  startTime: string | null
+  endTime: string | null
+  interviewWay: string | null
+  status: string | null
+  applicantReplyStatus: string | null
+  signStatus: string | null
+  evaluations: BeisenInterviewInterviewerEvaluation[]
+  pendingEvaluationInterviewers: string[]
+}
+
+export interface BeisenInterviewSummary {
+  applyId: string
+  candidateName: string | null
+  jobTitle: string | null
+  checkedAt: string
+  overallConclusion: BeisenInterviewEvaluationConclusion
+  rounds: BeisenInterviewRoundSummary[]
+  allEvaluationsSubmitted: boolean
+  nextStepPrompt: string | null
+}
+
+export type BeisenInterviewWatchState = 'pending' | 'completed' | 'expired' | 'canceled'
+
+export interface BeisenInterviewWatchRecord {
+  watchId: string
+  applyId: string
+  candidateName: string | null
+  jobTitle: string | null
+  interviewEndTime: string
+  firstCheckAt: string
+  secondCheckAt: string | null
+  checkCount: number
+  state: BeisenInterviewWatchState
+  lastSummaryDigest: string | null
+  updatedAt: string
 }

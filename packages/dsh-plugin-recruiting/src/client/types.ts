@@ -1,4 +1,10 @@
 import type {
+  BeisenDualStatusResponse,
+  BeisenPersonalWebStatus,
+  BeisenStatusSsePayload,
+  BeisenWebSyncRequest,
+  BeisenWebSyncResponse,
+  BeisenWebVerifyResponse,
   BrowserSessionSnapshot,
   CandidateDecision,
   CaptureBatchListResponse,
@@ -271,6 +277,45 @@ export interface RecruitingApiClient {
   getMobileRelayStatus?: (verify?: boolean) => Promise<MobileRelayStatusView>
   issueMobileRelayPair?: () => Promise<MobileRelayPairResponse>
   revokeMobileRelayDevice?: (id: string) => Promise<MobileRelayStatusView>
+  getBeisenStatus?: (verify?: boolean) => Promise<BeisenDualStatusResponse>
+  syncBeisenWebSession?: (payload: BeisenWebSyncRequest) => Promise<BeisenWebSyncResponse>
+  verifyBeisenWebSession?: () => Promise<BeisenWebVerifyResponse>
+}
+
+export function parseBeisenStatusSsePayload(raw: string): BeisenStatusSsePayload | null {
+  try {
+    const parsed = JSON.parse(raw || '{}') as Partial<BeisenStatusSsePayload> | null
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null
+    const pw = parsed.personalWeb as Partial<BeisenPersonalWebStatus> | undefined
+    if (!pw || typeof pw !== 'object' || Array.isArray(pw)) return null
+    if (
+      pw.state !== 'online' &&
+      pw.state !== 'expired' &&
+      pw.state !== 'logged_out' &&
+      pw.state !== 'quark_drift'
+    ) {
+      return null
+    }
+    return {
+      personalWeb: {
+        state: pw.state,
+        verified: Boolean(pw.verified),
+        busy: Boolean(pw.busy),
+        tenantId: typeof pw.tenantId === 'number' ? pw.tenantId : null,
+        operatorUserId: typeof pw.operatorUserId === 'number' ? pw.operatorUserId : null,
+        operatorName: typeof pw.operatorName === 'string' && pw.operatorName.trim() ? pw.operatorName.trim() : null,
+        cookieCount: typeof pw.cookieCount === 'number' && Number.isFinite(pw.cookieCount) ? pw.cookieCount : 0,
+        lastSyncedAt: typeof pw.lastSyncedAt === 'string' ? pw.lastSyncedAt : null,
+        lastVerifiedAt: typeof pw.lastVerifiedAt === 'string' ? pw.lastVerifiedAt : null,
+        errorCode: typeof pw.errorCode === 'string' ? pw.errorCode : null,
+        remediation: typeof pw.remediation === 'string' ? pw.remediation : null
+      },
+      openApiConfigured: Boolean(parsed.openApiConfigured),
+      updatedAt: typeof parsed.updatedAt === 'string' ? parsed.updatedAt : new Date().toISOString()
+    }
+  } catch {
+    return null
+  }
 }
 
 async function fetchJsonEnvelope<T>(
@@ -636,6 +681,29 @@ export function createFetchRecruitingApiClient(
         {
           method: 'POST',
           body: JSON.stringify({ id })
+        }
+      ),
+    getBeisenStatus: (verify = false) =>
+      fetchJsonEnvelope<BeisenDualStatusResponse>(
+        fetchImpl,
+        `${prefix}/api/recruiting/beisen/status${verify ? '?verify=1' : ''}`
+      ),
+    syncBeisenWebSession: (payload) =>
+      fetchJsonEnvelope<BeisenWebSyncResponse>(
+        fetchImpl,
+        `${prefix}/api/recruiting/beisen/web/sync`,
+        {
+          method: 'POST',
+          body: JSON.stringify(payload)
+        }
+      ),
+    verifyBeisenWebSession: () =>
+      fetchJsonEnvelope<BeisenWebVerifyResponse>(
+        fetchImpl,
+        `${prefix}/api/recruiting/beisen/web/verify`,
+        {
+          method: 'POST',
+          body: '{}'
         }
       )
   }

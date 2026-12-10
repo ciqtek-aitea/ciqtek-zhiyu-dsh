@@ -1,6 +1,7 @@
 import { useCallback, useMemo, useState, type ComponentType, type ReactNode } from 'react'
 import { Briefcase, ClipboardCheck, Globe, PanelRight } from 'lucide-react'
 import type { PlatformId } from '../shared/types.js'
+import { BeisenBrowserTab } from './components/BeisenBrowserTab.js'
 import { ChannelBrowserTab } from './components/ChannelBrowserTab.js'
 import { RecruitingReviewTab } from './components/RecruitingReviewTab.js'
 import { ZhiyuPlatformTab } from './components/ZhiyuPlatformTab.js'
@@ -17,6 +18,7 @@ export const RECRUITING_CHANNEL_LIEPIN_PANEL_ID = 'recruiting-channel-liepin'
 export const RECRUITING_CHANNEL_BOSS_PANEL_ID = 'recruiting-channel-boss'
 export const RECRUITING_CHANNEL_ZHILIAN_PANEL_ID = 'recruiting-channel-zhilian'
 export const RECRUITING_CHANNEL_51JOB_PANEL_ID = 'recruiting-channel-51job'
+export const RECRUITING_CHANNEL_BEISEN_PANEL_ID = 'recruiting-channel-beisen'
 export const RECRUITING_REVIEW_PANEL_ID = 'recruiting-review'
 
 export const RECRUITING_ZHIYU_TAB_ID = '@ciqtek/dsh-plugin-recruiting:zhiyu'
@@ -265,6 +267,17 @@ function Sidebar51jobIcon(): ReactNode {
   )
 }
 
+function SidebarBeisenIcon(): ReactNode {
+  return (
+    <SidebarPlatformBadgeIcon
+      e2e="recruiting-channel-beisen-row"
+      title="北森 — 北森个人登录常驻浏览器与单向登录态同步"
+      badge="森"
+      fontSize={10.5}
+    />
+  )
+}
+
 /** 16x16 linear icon for AI recruiting review workbench (`stroke="currentColor"`). */
 function SidebarReviewIcon(): ReactNode {
   return (
@@ -443,6 +456,23 @@ function createMainChannelsTabBody(
   }
 }
 
+function createMainBeisenTabBody(
+  apiClient: RecruitingApiClient
+): ComponentType<DshSidebarTabBodyProps> {
+  return function RecruitingBeisenMainBody(): ReactNode {
+    const browserBridge = useMemo(() => getDshDesktopBrowserBridge(), [])
+
+    return (
+      <div
+        data-e2e={`recruiting-panel-${RECRUITING_CHANNEL_BEISEN_PANEL_ID}-main`}
+        className="dsh-recruiting-root h-full w-full overflow-hidden"
+      >
+        <BeisenBrowserTab apiClient={apiClient} browserBridge={browserBridge} />
+      </div>
+    )
+  }
+}
+
 const LEGACY_REDIRECT_PLATFORM_LINKS: ReadonlyArray<{
   readonly panelId: string
   readonly label: string
@@ -612,10 +642,11 @@ export function apply(ctx: DshClientContext): void {
     '51job',
     RECRUITING_CHANNEL_51JOB_PANEL_ID
   )
+  const mainBeisenBody = createMainBeisenTabBody(apiClient)
   const mainLegacyChannelsBody = createMainChannelsTabBody(apiClient)
   const mainReviewBody = createReviewTabBody(apiClient, navState, 'main')
 
-  // 1. Register 6 immediately visible left-sidebar entries + main panels (never blocked by session/sidebarRight)
+  // 1. Register 7 immediately visible left-sidebar entries + main panels (never blocked by session/sidebarRight)
   const leftEntries: ReadonlyArray<{
     readonly id: string
     readonly order: number
@@ -659,8 +690,15 @@ export function apply(ctx: DshClientContext): void {
       body: main51jobBody
     },
     {
-      id: RECRUITING_REVIEW_PANEL_ID,
+      id: RECRUITING_CHANNEL_BEISEN_PANEL_ID,
       order: 85,
+      label: '北森',
+      icon: SidebarBeisenIcon,
+      body: mainBeisenBody
+    },
+    {
+      id: RECRUITING_REVIEW_PANEL_ID,
+      order: 86,
       label: '招聘审阅台',
       icon: SidebarReviewIcon,
       body: mainReviewBody

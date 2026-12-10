@@ -28,6 +28,7 @@ import {
   inject as clientInject,
   name as clientName,
   RECRUITING_CHANNEL_51JOB_PANEL_ID,
+  RECRUITING_CHANNEL_BEISEN_PANEL_ID,
   RECRUITING_CHANNEL_BOSS_PANEL_ID,
   RECRUITING_CHANNEL_LIEPIN_PANEL_ID,
   RECRUITING_CHANNEL_ZHILIAN_PANEL_ID,
@@ -101,6 +102,10 @@ describe('DSH Cordis Host & Client Adapter', () => {
       'recruit_beisen_list_actions',
       'recruit_beisen_describe',
       'recruit_beisen_call',
+      'recruit_beisen_web_status',
+      'recruit_beisen_web_search_screener',
+      'recruit_beisen_web_screen_candidate',
+      'recruit_beisen_interview_summary',
       'recruit_dingtalk_ask_hm',
       'recruit_job_prompt_save',
       'recruit_zhiyu_reviewers',
@@ -116,6 +121,9 @@ describe('DSH Cordis Host & Client Adapter', () => {
         spec.name === 'recruit_workbench_import_resumes' ||
         spec.name === 'recruit_beisen_list_actions' ||
         spec.name === 'recruit_beisen_describe' ||
+        spec.name === 'recruit_beisen_web_status' ||
+        spec.name === 'recruit_beisen_web_search_screener' ||
+        spec.name === 'recruit_beisen_interview_summary' ||
         spec.name === 'recruit_zhiyu_reviewers'
       ) {
         expect(spec.isConcurrencySafe?.()).toBe(true)
@@ -145,7 +153,7 @@ describe('DSH Cordis Host & Client Adapter', () => {
     expect(attachmentsSpec?.description).not.toContain('attachment-info')
 
     const compiled = createRecruitingDshTools(host, fallbackTools)
-    expect(compiled).toHaveLength(35)
+    expect(compiled).toHaveLength(39)
     for (const tool of compiled) {
       expect(tool.output.schema).toHaveProperty('additionalProperties', false)
       const blocks = tool.output.render({}, { ok: true, roundId: 'r1', candidateCount: 0, filePath: '/tmp/x', grounding: {}, hasPrompt: false, matched: null, items: [], count: 0, platform: 'zhilian', batchId: null, importedCount: 0, skippedCount: 0, uids: [] })
@@ -358,7 +366,7 @@ describe('DSH Cordis Host & Client Adapter', () => {
       turnLockFallbackMs: 120
     })
 
-    expect(registeredTools.size).toBe(35)
+    expect(registeredTools.size).toBe(39)
     expect(guards).toHaveLength(1)
     expect(webRoutes).toHaveLength(1)
     expect(webRoutes[0]?.path).toBe('/api/recruiting')
@@ -653,6 +661,7 @@ describe('DSH Cordis Host & Client Adapter', () => {
       RECRUITING_CHANNEL_BOSS_PANEL_ID,
       RECRUITING_CHANNEL_ZHILIAN_PANEL_ID,
       RECRUITING_CHANNEL_51JOB_PANEL_ID,
+      RECRUITING_CHANNEL_BEISEN_PANEL_ID,
       RECRUITING_REVIEW_PANEL_ID,
       RECRUITING_CHANNELS_PANEL_ID
     ])
@@ -664,7 +673,8 @@ describe('DSH Cordis Host & Client Adapter', () => {
       { id: RECRUITING_CHANNEL_BOSS_PANEL_ID, order: 82, label: 'BOSS直聘' },
       { id: RECRUITING_CHANNEL_ZHILIAN_PANEL_ID, order: 83, label: '智联招聘' },
       { id: RECRUITING_CHANNEL_51JOB_PANEL_ID, order: 84, label: '前程无忧' },
-      { id: RECRUITING_REVIEW_PANEL_ID, order: 85, label: '招聘审阅台' }
+      { id: RECRUITING_CHANNEL_BEISEN_PANEL_ID, order: 85, label: '北森' },
+      { id: RECRUITING_REVIEW_PANEL_ID, order: 86, label: '招聘审阅台' }
     ])
     expect(deferredInjects).toEqual([['layout'], ['sidebarRight', 'sidebarRightTabs']])
   })
@@ -721,6 +731,7 @@ describe('DSH Cordis Host & Client Adapter', () => {
       RECRUITING_CHANNEL_BOSS_PANEL_ID,
       RECRUITING_CHANNEL_ZHILIAN_PANEL_ID,
       RECRUITING_CHANNEL_51JOB_PANEL_ID,
+      RECRUITING_CHANNEL_BEISEN_PANEL_ID,
       RECRUITING_REVIEW_PANEL_ID
     ])
     expect(registeredSlots.filter((s) => s.name === 'main').map((s) => s.key)).toEqual([
@@ -729,6 +740,7 @@ describe('DSH Cordis Host & Client Adapter', () => {
       RECRUITING_CHANNEL_BOSS_PANEL_ID,
       RECRUITING_CHANNEL_ZHILIAN_PANEL_ID,
       RECRUITING_CHANNEL_51JOB_PANEL_ID,
+      RECRUITING_CHANNEL_BEISEN_PANEL_ID,
       RECRUITING_REVIEW_PANEL_ID,
       RECRUITING_CHANNELS_PANEL_ID
     ])
