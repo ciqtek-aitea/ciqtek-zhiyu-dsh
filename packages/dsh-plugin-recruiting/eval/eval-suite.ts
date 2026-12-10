@@ -674,19 +674,33 @@ async function runE05(): Promise<EvalCaseResult> {
     passed += 1
 
     await coordinator.syncFromBrowserSnapshot('liepin', VALID_SNAPSHOT)
-    const allowedJobEnd = await evaluatePreExecuteGuard(
+    // Owner e1992 hard redline: all 4-platform Bot job writes (end/offline/online/publish/edit) must be hard-blocked!
+    checked += 1
+    const blockedJobEnd = await evaluatePreExecuteGuard(
       'bash',
       { command: 'recruit-liepin job end --job-id 87201815 --execute' },
       coordinator
     )
     assert(
-      allowedJobEnd.allowed &&
-        allowedJobEnd.acquiredLock &&
+      !blockedJobEnd.allowed && blockedJobEnd.code === 'BOT_JOB_WRITE_DISABLED',
+      'Shell Liepin job end must be hard-blocked by BOT_JOB_WRITE_DISABLED'
+    )
+    passed += 1
+
+    // Allowed sourcing write (greet) acquires auto_turn lock when channel is idle
+    const allowedGreet = await evaluatePreExecuteGuard(
+      'bash',
+      { command: 'recruit-liepin greet --input greet.json --execute' },
+      coordinator
+    )
+    assert(
+      allowedGreet.allowed &&
+        allowedGreet.acquiredLock &&
         coordinator.getStatus('liepin').state === 'ai_running' &&
         coordinator.getStatus('liepin').lockMode === 'auto_turn',
-      'Shell Liepin CLI write should be allowed and acquire auto_turn lock when channel is idle'
+      'Shell Liepin sourcing CLI write should be allowed and acquire auto_turn lock when channel is idle'
     )
-    await allowedJobEnd.release?.()
+    await allowedGreet.release?.()
 
     await coordinator.takeOverToHuman('liepin')
     checked += 1
