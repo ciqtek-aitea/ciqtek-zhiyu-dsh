@@ -59,6 +59,7 @@ export * from './services/beisen-service.js'
 export * from './services/mobile-relay-service.js'
 export * from './services/recruiting-mobile-bridge.js'
 export * from './services/qr-svg.js'
+export * from './services/account-resolver.js'
 export * from './services/channel-coordinator.js'
 export * from './services/zhiyu-client.js'
 export * from './services/zhiyu-push-service.js'
@@ -169,6 +170,9 @@ export function createRecruitingHostPlugin(
       '51job': createPlatformProtocolClient(cliRunner, '51job')
     }
   })
+  coordinator.setProtocolClientFactory((slot) =>
+    createPlatformProtocolClient(cliRunner, slot.platform, slot)
+  )
 
   const cliRuntimeManager = new CliRuntimeManager({
     configStore,

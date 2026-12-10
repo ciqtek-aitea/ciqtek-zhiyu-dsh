@@ -4,9 +4,20 @@ import { createHash, randomUUID } from 'node:crypto'
 import fs from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
-import type { PlatformId } from '../../shared/types.js'
+import {
+  DEFAULT_ACCOUNT_SLOT_ID,
+  makeChannelSlotKey
+} from '../../shared/channels.js'
+import type {
+  ChannelSlotKey,
+  PlatformId,
+  ResolvedChannelAccountSlot
+} from '../../shared/types.js'
 import { redactSecrets } from './secret-store.js'
 import { sniffAttachmentFormatFromFile } from './talent-pool-store.js'
+
+/** Opt-in per-slot isolated operations state directory injected ONLY for non-default secondary accounts. */
+export const RECRUITING_STATE_ROOT_ENV = 'RECRUITING_STATE_ROOT'
 
 /** Forced on all Bot CLI subprocesses to prevent self-clearing risk holds. */
 export const RECRUITING_DISALLOW_BOT_CLEAR_HOLD_ENV = 'RECRUITING_DISALLOW_BOT_CLEAR_HOLD'
@@ -2200,19 +2211,22 @@ export class NodeCliRunner {
   private hrWorkspace: string
   private sessionFilePath?: string
   private readonly platformSessionPaths = new Map<PlatformId, string>()
+  private readonly slotSessionPaths = new Map<ChannelSlotKey, string>()
+  private readonly slotConfigs = new Map<ChannelSlotKey, ResolvedChannelAccountSlot>()
+  private readonly slotContext = new AsyncLocalStorage<ResolvedChannelAccountSlot>()
   private readonly defaultTimeoutMs: number
   private readonly hasCustomDefaultTimeout: boolean
   private readonly minReadIntervalMs: number
   private readonly autoMarkReadEnabled: boolean
   private readonly autoMarkReadDedupMs: number
   private readonly executor: CommandExecutor
-  private readonly platformQueues = new Map<PlatformId, Promise<void>>()
-  private readonly platformQueueCounts = new Map<PlatformId, number>()
-  private readonly platformQueuedWaits = new Map<PlatformId, number>()
-  private readonly platformMutexContext = new AsyncLocalStorage<ReadonlySet<PlatformId>>()
+  private readonly platformQueues = new Map<ChannelSlotKey, Promise<void>>()
+  private readonly platformQueueCounts = new Map<ChannelSlotKey, number>()
+  private readonly platformQueuedWaits = new Map<ChannelSlotKey, number>()
+  private readonly platformMutexContext = new AsyncLocalStorage<ReadonlySet<ChannelSlotKey>>()
   private readonly pacingCheckedMtimeByPath = new Map<string, number>()
-  private readonly activeAbortControllers = new Map<PlatformId, AbortController>()
-  private readonly lastThrottledRunByPlatform = new Map<PlatformId, number>()
+  private readonly activeAbortControllers = new Map<ChannelSlotKey, AbortController>()
+  private readonly lastThrottledRunByPlatform = new Map<ChannelSlotKey, number>()
   private readonly inAutoMarkReadKeys = new Set<string>()
   private readonly lastAutoMarkReadAt = new Map<string, number>()
   private readonly zhilianAttachmentEvidenceMap = new Map<string, string>()
@@ -2250,6 +2264,70 @@ export class NodeCliRunner {
   private readonly bossConversationCache = new Map<string, Record<string, unknown>>()
   private readonly bossHistoryCache = new Map<string, Array<Record<string, unknown>>>()
 
+  registerAccountSlot(slot: ResolvedChannelAccountSlot): void {
+    this.slotConfigs.set(slot.slotKey, { ...slot })
+    if (slot.sessionPath) {
+      this.slotSessionPaths.set(slot.slotKey, path.resolve(expandHomeDir(slot.sessionPath)))
+    }
+  }
+
+  unregisterAccountSlot(slotKey: ChannelSlotKey): void {
+    this.slotConfigs.delete(slotKey)
+    this.slotSessionPaths.delete(slotKey)
+    this.abortActive(slotKey)
+  }
+
+  runWithAccountSlot<T>(
+    slot: ResolvedChannelAccountSlot,
+    task: () => Promise<T>
+  ): Promise<T> {
+    this.registerAccountSlot(slot)
+    return this.slotContext.run(slot, task)
+  }
+
+  resolveActiveSlot(
+    platform: PlatformId,
+    accountId?: string
+  ): ResolvedChannelAccountSlot | null {
+    if (accountId) {
+      return this.slotConfigs.get(makeChannelSlotKey(platform, accountId)) ?? null
+    }
+    const ctxSlot = this.slotContext.getStore()
+    if (ctxSlot && ctxSlot.platform === platform) {
+      return ctxSlot
+    }
+    return this.slotConfigs.get(makeChannelSlotKey(platform, DEFAULT_ACCOUNT_SLOT_ID)) ?? null
+  }
+
+  resolveActiveSlotKey(platform: PlatformId, accountId?: string): ChannelSlotKey {
+    if (accountId) {
+      return makeChannelSlotKey(platform, accountId)
+    }
+    const ctxSlot = this.slotContext.getStore()
+    if (ctxSlot && ctxSlot.platform === platform) {
+      return ctxSlot.slotKey
+    }
+    return makeChannelSlotKey(platform, DEFAULT_ACCOUNT_SLOT_ID)
+  }
+
+  private resolveEffectiveWorkspaceDir(
+    platform: PlatformId,
+    explicitWorkspaceDir?: string
+  ): string {
+    if (explicitWorkspaceDir) {
+      return path.resolve(expandHomeDir(explicitWorkspaceDir))
+    }
+    const activeSlot = this.resolveActiveSlot(platform)
+    if (activeSlot?.workspaceDir) {
+      return path.resolve(expandHomeDir(activeSlot.workspaceDir))
+    }
+    return this.hrWorkspace
+  }
+
+  private scopedCacheKey(platform: PlatformId, rawKey: string): string {
+    return `${this.resolveActiveSlotKey(platform)}::${rawKey}`
+  }
+
   private async persistZhilianArtifact(
     workspaceDir: string | undefined,
     kind: 'recommend' | 'search' | 'conversations' | 'resume' | 'history',
@@ -2257,9 +2335,7 @@ export class NodeCliRunner {
     meta?: { uid?: string; candidateRef?: string; jobNumber?: string }
   ): Promise<string | null> {
     if (this.executor !== defaultCommandExecutor || !data || typeof data !== 'object') return null
-    const targetWs = workspaceDir
-      ? path.resolve(expandHomeDir(workspaceDir))
-      : this.hrWorkspace
+    const targetWs = this.resolveEffectiveWorkspaceDir('zhilian', workspaceDir)
     const relDir = path.join('招聘档案', 'zhilian', 'runs', '_dsh-artifacts')
     const absDir = path.join(targetWs, relDir)
     await fs.mkdir(absDir, { recursive: true, mode: 0o700 }).catch(() => undefined)
@@ -2305,7 +2381,10 @@ export class NodeCliRunner {
         }
         for (const idVal of [cand.userMasterId, cand.userId, cand.resumeNumber]) {
           if (idVal !== undefined && idVal !== null && String(idVal).trim()) {
-            this.zhilianSourcingCache.set(String(idVal).trim(), entry)
+            this.zhilianSourcingCache.set(
+              this.scopedCacheKey('zhilian', String(idVal).trim()),
+              entry
+            )
           }
         }
       }
@@ -2322,12 +2401,12 @@ export class NodeCliRunner {
           typeof sess.resumeNumber === 'string' ? sess.resumeNumber.trim() : ''
         if (uid && sessionId) {
           const entry = { sourceFile: relFile, sourceIndex: i, jobNumber, sessionId }
-          this.zhilianConversationCache.set(uid, entry)
-          this.zhilianConversationCache.set(sessionId, entry)
-          this.zhilianResumeToUidCache.set(sessionId, uid)
+          this.zhilianConversationCache.set(this.scopedCacheKey('zhilian', uid), entry)
+          this.zhilianConversationCache.set(this.scopedCacheKey('zhilian', sessionId), entry)
+          this.zhilianResumeToUidCache.set(this.scopedCacheKey('zhilian', sessionId), uid)
         }
         if (uid && resumeNumber) {
-          this.zhilianResumeToUidCache.set(resumeNumber, uid)
+          this.zhilianResumeToUidCache.set(this.scopedCacheKey('zhilian', resumeNumber), uid)
         }
       }
     } else if (kind === 'resume') {
@@ -2338,13 +2417,19 @@ export class NodeCliRunner {
       const resolvedUid = String(userObj?.id ?? userObj?.userId ?? meta?.uid ?? '').trim()
       for (const idVal of [userObj?.id, userObj?.userId, meta?.uid, meta?.candidateRef]) {
         if (idVal !== undefined && idVal !== null && String(idVal).trim()) {
-          this.zhilianResumeFileCache.set(String(idVal).trim(), relFile)
+          this.zhilianResumeFileCache.set(
+            this.scopedCacheKey('zhilian', String(idVal).trim()),
+            relFile
+          )
         }
       }
       if (resolvedUid) {
         for (const alias of [meta?.candidateRef, userObj?.resumeNumber]) {
           if (typeof alias === 'string' && alias.trim()) {
-            this.zhilianResumeToUidCache.set(alias.trim(), resolvedUid)
+            this.zhilianResumeToUidCache.set(
+              this.scopedCacheKey('zhilian', alias.trim()),
+              resolvedUid
+            )
           }
         }
       }
@@ -2354,7 +2439,7 @@ export class NodeCliRunner {
         : []
       if (meta?.uid) {
         const trimmedUid = String(meta.uid).trim()
-        this.zhilianHistoryCache.set(trimmedUid, {
+        this.zhilianHistoryCache.set(this.scopedCacheKey('zhilian', trimmedUid), {
           historyFile: relFile,
           messages,
           cachedAt: Date.now()
@@ -2363,7 +2448,10 @@ export class NodeCliRunner {
           if (!msg || typeof msg !== 'object') continue
           const directAttId = msg.attachmentIdText ?? msg.attachmentId
           if (directAttId !== undefined && directAttId !== null && String(directAttId).trim()) {
-            this.zhilianAttachmentUidMap.set(String(directAttId).trim(), trimmedUid)
+            this.zhilianAttachmentUidMap.set(
+              this.scopedCacheKey('zhilian', String(directAttId).trim()),
+              trimmedUid
+            )
           }
           if (typeof msg.content === 'string' && msg.content.trim().startsWith('{')) {
             try {
@@ -2379,11 +2467,17 @@ export class NodeCliRunner {
                 parsed.attachmentIdText ??
                 parsed.attachmentId
               if (attVal !== undefined && attVal !== null && String(attVal).trim()) {
-                this.zhilianAttachmentUidMap.set(String(attVal).trim(), trimmedUid)
+                this.zhilianAttachmentUidMap.set(
+                  this.scopedCacheKey('zhilian', String(attVal).trim()),
+                  trimmedUid
+                )
               }
               const rnVal = inner.resumeNumber ?? parsed.resumeNumber
               if (typeof rnVal === 'string' && rnVal.trim()) {
-                this.zhilianResumeToUidCache.set(rnVal.trim(), trimmedUid)
+                this.zhilianResumeToUidCache.set(
+                  this.scopedCacheKey('zhilian', rnVal.trim()),
+                  trimmedUid
+                )
               }
             } catch {
               // Ignore non-JSON message content
@@ -2416,7 +2510,7 @@ export class NodeCliRunner {
         }
         for (const idVal of [card.uid, card.geekId, card.securityId, card.encryptGeekId]) {
           if (idVal !== undefined && idVal !== null && String(idVal).trim()) {
-            this.bossCandidateCache.set(String(idVal).trim(), entry)
+            this.bossCandidateCache.set(this.scopedCacheKey('boss', String(idVal).trim()), entry)
           }
         }
       }
@@ -2428,7 +2522,7 @@ export class NodeCliRunner {
         if (!c || typeof c !== 'object') continue
         for (const idVal of [c.uid, c.friendId, c.securityId, c.encryptUid]) {
           if (idVal !== undefined && idVal !== null && String(idVal).trim()) {
-            this.bossConversationCache.set(String(idVal).trim(), c)
+            this.bossConversationCache.set(this.scopedCacheKey('boss', String(idVal).trim()), c)
           }
         }
       }
@@ -2441,9 +2535,7 @@ export class NodeCliRunner {
     workspaceDir: string | undefined
   ): Promise<Record<string, unknown>> {
     const out: Record<string, unknown> = { ...rawInput }
-    const targetWs = workspaceDir
-      ? path.resolve(expandHomeDir(workspaceDir))
-      : this.hrWorkspace
+    const targetWs = this.resolveEffectiveWorkspaceDir('boss', workspaceDir)
 
     const readBossConfig = async (): Promise<Record<string, unknown> | null> => {
       if (this.executor !== defaultCommandExecutor) return null
@@ -2463,7 +2555,9 @@ export class NodeCliRunner {
           out.candidateRef ??
           ((out.candidate as Record<string, unknown> | undefined)?.securityId ?? '')
       ).trim()
-      const cached = lookupKey ? this.bossCandidateCache.get(lookupKey) : undefined
+      const cached = lookupKey
+        ? this.bossCandidateCache.get(this.scopedCacheKey('boss', lookupKey))
+        : undefined
       if (!out.candidate && cached) {
         out.candidate = cached.candidate
       }
@@ -2539,11 +2633,12 @@ export class NodeCliRunner {
       if (!out.candidate) {
         // Prefer conversation cache (always carries numeric `uid` + live conversation `securityId`), fallback to candidate cache
         let found: Record<string, unknown> | undefined = lookupKey
-          ? this.bossConversationCache.get(lookupKey) ?? this.bossCandidateCache.get(lookupKey)?.candidate
+          ? this.bossConversationCache.get(this.scopedCacheKey('boss', lookupKey)) ??
+            this.bossCandidateCache.get(this.scopedCacheKey('boss', lookupKey))?.candidate
           : undefined
         if (!found && lookupKey && this.executor === defaultCommandExecutor) {
           await this.channelConversations('boss', { pageSize: 100, workspaceDir })
-          found = this.bossConversationCache.get(lookupKey)
+          found = this.bossConversationCache.get(this.scopedCacheKey('boss', lookupKey))
         }
         if (found) {
           out.candidate = { ...found }
@@ -2572,7 +2667,7 @@ export class NodeCliRunner {
       if (!out.conversation) {
         const lookupUid = String(out.uid ?? out.candidateRef ?? '').trim()
         if (lookupUid) {
-          const cachedConv = this.bossConversationCache.get(lookupUid)
+          const cachedConv = this.bossConversationCache.get(this.scopedCacheKey('boss', lookupUid))
           out.conversation = cachedConv
             ? { uid: lookupUid, friendSource: Number(cachedConv.friendSource ?? 0) }
             : { uid: lookupUid, friendSource: 0 }
@@ -2608,7 +2703,7 @@ export class NodeCliRunner {
           if (Array.isArray(out.messageIds) && out.messageIds.length === 1 && /^\d+$/.test(String(out.messageIds[0]))) {
             throughMessageId = String(out.messageIds[0])
           } else if (expectedUserId) {
-            let messages = this.bossHistoryCache.get(peerUid)
+            let messages = this.bossHistoryCache.get(this.scopedCacheKey('boss', peerUid))
             if (!messages) {
               const histRes = await this.channelHistory('boss', {
                 uid: peerUid,
@@ -2705,9 +2800,7 @@ export class NodeCliRunner {
       rawInput.resumeNumber ?? candObj?.resumeNumber ?? rawInput.candidateRef ?? ''
     ).trim()
 
-    const targetWs = workspaceDir
-      ? path.resolve(expandHomeDir(workspaceDir))
-      : this.hrWorkspace
+    const targetWs = this.resolveEffectiveWorkspaceDir('zhilian', workspaceDir)
 
     // Read workspace config for accountId & contactLedger path
     let accountId = typeof rawInput.accountId === 'string' ? rawInput.accountId.trim() : ''
@@ -2766,15 +2859,17 @@ export class NodeCliRunner {
     if (!sourceFile || sourceIndex < 0) {
       if (subcommand === 'greet') {
         const hit =
-          this.zhilianSourcingCache.get(uid) ??
-          (resumeRef ? this.zhilianSourcingCache.get(resumeRef) : undefined)
+          this.zhilianSourcingCache.get(this.scopedCacheKey('zhilian', uid)) ??
+          (resumeRef
+            ? this.zhilianSourcingCache.get(this.scopedCacheKey('zhilian', resumeRef))
+            : undefined)
         if (hit) {
           sourceFile = hit.sourceFile
           sourceIndex = hit.sourceIndex
           if (!jobNumber) jobNumber = hit.jobNumber
         }
       } else {
-        let hit = this.zhilianConversationCache.get(uid)
+        let hit = this.zhilianConversationCache.get(this.scopedCacheKey('zhilian', uid))
         if (!hit) {
           await this.channelConversations('zhilian', {
             action: 'list',
@@ -2783,7 +2878,7 @@ export class NodeCliRunner {
             pageSize: 50,
             workspaceDir
           })
-          hit = this.zhilianConversationCache.get(uid)
+          hit = this.zhilianConversationCache.get(this.scopedCacheKey('zhilian', uid))
         }
         if (!hit) {
           await this.channelConversations('zhilian', {
@@ -2793,7 +2888,7 @@ export class NodeCliRunner {
             pageSize: 50,
             workspaceDir
           })
-          hit = this.zhilianConversationCache.get(uid)
+          hit = this.zhilianConversationCache.get(this.scopedCacheKey('zhilian', uid))
         }
         if (hit) {
           sourceFile = hit.sourceFile
@@ -2808,19 +2903,21 @@ export class NodeCliRunner {
 
     // Resolve evidence & candidate reply fingerprints (for follow-up / mark-read)
     let evidenceFile =
-      this.zhilianResumeFileCache.get(uid) ??
-      (resumeRef ? this.zhilianResumeFileCache.get(resumeRef) : undefined) ??
+      this.zhilianResumeFileCache.get(this.scopedCacheKey('zhilian', uid)) ??
+      (resumeRef
+        ? this.zhilianResumeFileCache.get(this.scopedCacheKey('zhilian', resumeRef))
+        : undefined) ??
       sourceFile
     let reviewedCandidateReplyFingerprints: string[] = []
 
     if (subcommand !== 'greet') {
-      const cachedHist = this.zhilianHistoryCache.get(uid)
+      const cachedHist = this.zhilianHistoryCache.get(this.scopedCacheKey('zhilian', uid))
       const isFreshHistory =
         cachedHist !== undefined && Date.now() - cachedHist.cachedAt < 15_000
       if (!isFreshHistory) {
         await this.channelHistory('zhilian', { uid, workspaceDir, skipAutoMarkRead: true })
       }
-      const hist = this.zhilianHistoryCache.get(uid)
+      const hist = this.zhilianHistoryCache.get(this.scopedCacheKey('zhilian', uid))
       if (hist) {
         evidenceFile = hist.historyFile
         reviewedCandidateReplyFingerprints = hist.messages
@@ -3096,8 +3193,8 @@ export class NodeCliRunner {
           resolvedUid = s
           break
         }
-        const convHit = this.bossConversationCache.get(s)
-        const candHit = this.bossCandidateCache.get(s)?.candidate
+        const convHit = this.bossConversationCache.get(this.scopedCacheKey('boss', s))
+        const candHit = this.bossCandidateCache.get(this.scopedCacheKey('boss', s))?.candidate
         const numericFromCache = firstNonEmpty([
           convHit?.uid,
           convHit?.friendId,
@@ -3153,9 +3250,15 @@ export class NodeCliRunner {
       ])
       const resolvedUid =
         directUid ||
-        (attachmentId ? this.zhilianAttachmentUidMap.get(attachmentId) ?? '' : '') ||
-        (resumeRef ? this.zhilianResumeToUidCache.get(resumeRef) ?? '' : '') ||
-        (sessionId ? this.zhilianResumeToUidCache.get(sessionId) ?? '' : '') ||
+        (attachmentId
+          ? this.zhilianAttachmentUidMap.get(this.scopedCacheKey('zhilian', attachmentId)) ?? ''
+          : '') ||
+        (resumeRef
+          ? this.zhilianResumeToUidCache.get(this.scopedCacheKey('zhilian', resumeRef)) ?? ''
+          : '') ||
+        (sessionId
+          ? this.zhilianResumeToUidCache.get(this.scopedCacheKey('zhilian', sessionId)) ?? ''
+          : '') ||
         (/^\d+$/.test(resumeRef) ? resumeRef : '')
       if (!resolvedUid) return null
       const jobNumber = firstNonEmpty([
@@ -3163,7 +3266,7 @@ export class NodeCliRunner {
         hints.jobId,
         inp.jobId,
         inpCand?.jobNumber,
-        this.zhilianConversationCache.get(resolvedUid)?.jobNumber
+        this.zhilianConversationCache.get(this.scopedCacheKey('zhilian', resolvedUid))?.jobNumber
       ])
       return {
         targetId: resolvedUid,
@@ -3231,13 +3334,14 @@ export class NodeCliRunner {
       data: primaryResult.data
     })
 
+    const activeSlotKey = this.resolveActiveSlotKey(platform)
     // Upstream command already confirmed mark-read in-band (e.g. Zhilian send/request-attachment, BOSS send-message)
     if (
       primaryResult.data?.markReadConfirmed === true ||
       primaryResult.data?.readOk === true
     ) {
       if (target) {
-        this.lastAutoMarkReadAt.set(`${platform}:${target.targetId}`, Date.now())
+        this.lastAutoMarkReadAt.set(`${activeSlotKey}:${target.targetId}`, Date.now())
       }
       return this.attachAutoMarkReadOutcome(primaryResult, {
         attempted: false,
@@ -3267,7 +3371,7 @@ export class NodeCliRunner {
       })
     }
 
-    const dedupKey = `${platform}:${target.targetId}`
+    const dedupKey = `${activeSlotKey}:${target.targetId}`
     if (this.inAutoMarkReadKeys.has(dedupKey)) {
       return primaryResult
     }
@@ -3290,7 +3394,7 @@ export class NodeCliRunner {
     // Avoid spawning doomed mark-read processes on real production CLI when history has 0 messages / 0 inbound messages
     if (this.executor === defaultCommandExecutor) {
       if (platform === 'zhilian' && hints.action === 'history') {
-        const cached = this.zhilianHistoryCache.get(target.targetId)
+        const cached = this.zhilianHistoryCache.get(this.scopedCacheKey('zhilian', target.targetId))
         if (cached && cached.messages.length === 0) {
           return this.attachAutoMarkReadOutcome(primaryResult, {
             attempted: false,
@@ -3301,8 +3405,9 @@ export class NodeCliRunner {
           })
         }
       }
-      if (platform === 'boss' && this.bossHistoryCache.has(target.targetId)) {
-        const cachedMsgs = this.bossHistoryCache.get(target.targetId) ?? []
+      if (platform === 'boss' && this.bossHistoryCache.has(this.scopedCacheKey('boss', target.targetId))) {
+        const cachedMsgs =
+          this.bossHistoryCache.get(this.scopedCacheKey('boss', target.targetId)) ?? []
         const hasInboundFromPeer = cachedMsgs.some(
           (m) => String((m.from as Record<string, unknown> | undefined)?.uid ?? '') === target.targetId
         )
@@ -3393,32 +3498,45 @@ export class NodeCliRunner {
     }
   }
 
-  setPlatformSessionPath(platform: PlatformId, filePath: string): void {
+  setPlatformSessionPath(platform: PlatformId, filePath: string, accountId?: string): void {
     const resolved = path.resolve(expandHomeDir(filePath))
-    this.platformSessionPaths.set(platform, resolved)
-    if (platform === 'liepin') {
-      this.sessionFilePath = resolved
+    const slotKey = makeChannelSlotKey(platform, accountId)
+    this.slotSessionPaths.set(slotKey, resolved)
+    if (!accountId || accountId === DEFAULT_ACCOUNT_SLOT_ID) {
+      this.platformSessionPaths.set(platform, resolved)
+      if (platform === 'liepin') {
+        this.sessionFilePath = resolved
+      }
     }
   }
 
-  getPlatformSessionPath(platform: PlatformId): string | undefined {
-    return this.platformSessionPaths.get(platform)
+  getPlatformSessionPath(platform: PlatformId, accountId?: string): string | undefined {
+    const slotKey = makeChannelSlotKey(platform, accountId)
+    return (
+      this.slotSessionPaths.get(slotKey) ??
+      (!accountId || accountId === DEFAULT_ACCOUNT_SLOT_ID
+        ? this.platformSessionPaths.get(platform)
+        : undefined)
+    )
   }
 
   getRecruitingSkillsPath(): string {
     return this.recruitingSkillsPath
   }
 
-  abortActive(platform?: PlatformId): void {
-    if (platform) {
-      const ctrl = this.activeAbortControllers.get(platform)
+  abortActive(platformOrSlot?: PlatformId | ChannelSlotKey, accountId?: string): void {
+    if (platformOrSlot) {
+      const slotKey: ChannelSlotKey = platformOrSlot.includes(':')
+        ? (platformOrSlot as ChannelSlotKey)
+        : makeChannelSlotKey(platformOrSlot as PlatformId, accountId)
+      const ctrl = this.activeAbortControllers.get(slotKey)
       ctrl?.abort()
-      this.activeAbortControllers.delete(platform)
+      this.activeAbortControllers.delete(slotKey)
       return
     }
-    for (const [p, ctrl] of this.activeAbortControllers.entries()) {
+    for (const [k, ctrl] of this.activeAbortControllers.entries()) {
       ctrl.abort()
-      this.activeAbortControllers.delete(p)
+      this.activeAbortControllers.delete(k)
     }
   }
 
@@ -3980,13 +4098,16 @@ export class NodeCliRunner {
       const isRelevanceSort = sortType === 'RELEVANCE' || sortType === '匹配优先'
       const sortMode = isComplexSort ? '综合排序' : isRelevanceSort ? '匹配优先' : sortType || '匹配优先'
       const complementarySort = isComplexSort ? '匹配优先' : '综合排序'
-      const streamKey = JSON.stringify([
-        jobId,
-        String(baseNormalized.keyword ?? ''),
-        Object.keys(filtersObj)
-          .sort()
-          .map((k) => [k, filtersObj[k]])
-      ])
+      const streamKey = this.scopedCacheKey(
+        'zhilian',
+        JSON.stringify([
+          jobId,
+          String(baseNormalized.keyword ?? ''),
+          Object.keys(filtersObj)
+            .sort()
+            .map((k) => [k, filtersObj[k]])
+        ])
+      )
       const prevCursor = this.zhilianSearchCursors.get(streamKey)
       let effectivePageNo = params.pageNo ?? 1
       if (params.resume === true && params.pageNo === undefined && prevCursor) {
@@ -4203,8 +4324,8 @@ export class NodeCliRunner {
           params.candidateRef ?? candidateObj.uid ?? candidateObj.geekId ?? rawInput.uid ?? ''
         ).trim()
         const cached = lookupKey
-          ? this.bossCandidateCache.get(lookupKey)?.candidate ??
-            this.bossConversationCache.get(lookupKey)
+          ? this.bossCandidateCache.get(this.scopedCacheKey('boss', lookupKey))?.candidate ??
+            this.bossConversationCache.get(this.scopedCacheKey('boss', lookupKey))
           : undefined
         if (cached) {
           candidateObj = { ...cached, ...candidateObj }
@@ -4389,7 +4510,10 @@ export class NodeCliRunner {
         timeoutMs: this.resolvePlatformTimeoutMs('boss', 180_000)
       })
       if (res.ok && targetUid && Array.isArray(res.data?.messages)) {
-        this.bossHistoryCache.set(targetUid, res.data.messages as Array<Record<string, unknown>>)
+        this.bossHistoryCache.set(
+          this.scopedCacheKey('boss', targetUid),
+          res.data.messages as Array<Record<string, unknown>>
+        )
       }
       return this.autoMarkConversationReadAfterChatAction('boss', res, {
         action: 'attachments',
@@ -4427,9 +4551,7 @@ export class NodeCliRunner {
       if (language !== undefined) payload.language = language
       if (attachmentId !== undefined) payload.attachmentId = String(attachmentId)
 
-      const targetWs = params.workspaceDir
-        ? path.resolve(expandHomeDir(params.workspaceDir))
-        : this.hrWorkspace
+      const targetWs = this.resolveEffectiveWorkspaceDir('zhilian', params.workspaceDir)
       const evidenceDir = path.join(targetWs, '招聘档案', 'zhilian', 'runs', '_dsh-evidence')
       if (this.executor === defaultCommandExecutor) {
         await fs.mkdir(evidenceDir, { recursive: true, mode: 0o700 }).catch(() => undefined)
@@ -4448,12 +4570,20 @@ export class NodeCliRunner {
           params.uid?.trim() ||
           (typeof raw.uid === 'string' && raw.uid.trim()) ||
           (typeof raw.userId === 'string' && raw.userId.trim()) ||
-          (resumeNumber ? this.zhilianResumeToUidCache.get(resumeNumber) : undefined) ||
+          (resumeNumber
+            ? this.zhilianResumeToUidCache.get(this.scopedCacheKey('zhilian', resumeNumber))
+            : undefined) ||
           ''
         if (payload.attachmentId) {
-          this.zhilianAttachmentEvidenceMap.set(String(payload.attachmentId), evidenceFile)
+          this.zhilianAttachmentEvidenceMap.set(
+            this.scopedCacheKey('zhilian', String(payload.attachmentId)),
+            evidenceFile
+          )
           if (resolvedUid) {
-            this.zhilianAttachmentUidMap.set(String(payload.attachmentId), resolvedUid)
+            this.zhilianAttachmentUidMap.set(
+              this.scopedCacheKey('zhilian', String(payload.attachmentId)),
+              resolvedUid
+            )
           }
         }
         const enriched: CliExecutionResult<Record<string, unknown>> = {
@@ -4763,7 +4893,10 @@ export class NodeCliRunner {
         timeoutMs: this.resolvePlatformTimeoutMs('boss', 120_000)
       })
       if (res.ok && targetUid && Array.isArray(res.data?.messages)) {
-        this.bossHistoryCache.set(targetUid, res.data.messages as Array<Record<string, unknown>>)
+        this.bossHistoryCache.set(
+          this.scopedCacheKey('boss', targetUid),
+          res.data.messages as Array<Record<string, unknown>>
+        )
       }
       return this.autoMarkConversationReadAfterChatAction('boss', res, {
         action: 'history',
@@ -4934,7 +5067,9 @@ export class NodeCliRunner {
               : ''
       const sourceEvidence =
         (typeof raw.sourceEvidence === 'string' && raw.sourceEvidence.trim()) ||
-        (attachmentId ? this.zhilianAttachmentEvidenceMap.get(attachmentId) : undefined) ||
+        (attachmentId
+          ? this.zhilianAttachmentEvidenceMap.get(this.scopedCacheKey('zhilian', attachmentId))
+          : undefined) ||
         ''
       const zlInput: Record<string, unknown> = {}
       if (sourceEvidence) zlInput.sourceEvidence = sourceEvidence
@@ -5333,28 +5468,37 @@ export class NodeCliRunner {
         data: res.data
       })
       if (target) {
-        this.lastAutoMarkReadAt.set(`${platform}:${target.targetId}`, Date.now())
+        this.lastAutoMarkReadAt.set(
+          `${this.resolveActiveSlotKey(platform)}:${target.targetId}`,
+          Date.now()
+        )
       }
     }
     return res
   }
 
   /**
-   * Per-platform global FIFO async mutex (re-entrant within the same async call chain via AsyncLocalStorage).
-   * Guarantees strict serialization for same-platform tool / CLI executions even when the LLM emits
-   * parallel tool calls in a single turn.
+   * Per-(platform, accountId) global FIFO async mutex (re-entrant within the same async call chain via AsyncLocalStorage).
+   * Guarantees strict serialization for same-account tool / CLI executions while allowing different accounts
+   * on the same platform to execute in parallel with zero contention.
    */
-  async runWithPlatformMutex<T>(platform: PlatformId, task: () => Promise<T>): Promise<T> {
+  async runWithPlatformMutex<T>(
+    platformOrSlot: PlatformId | ChannelSlotKey,
+    task: () => Promise<T>
+  ): Promise<T> {
+    const slotKey: ChannelSlotKey = platformOrSlot.includes(':')
+      ? (platformOrSlot as ChannelSlotKey)
+      : this.resolveActiveSlotKey(platformOrSlot as PlatformId)
     const held = this.platformMutexContext.getStore()
-    if (held?.has(platform)) {
+    if (held?.has(slotKey)) {
       return task()
     }
-    const prev = this.platformQueues.get(platform) ?? Promise.resolve()
-    const currentDepth = this.platformQueueCounts.get(platform) ?? 0
+    const prev = this.platformQueues.get(slotKey) ?? Promise.resolve()
+    const currentDepth = this.platformQueueCounts.get(slotKey) ?? 0
     if (currentDepth > 0) {
-      this.platformQueuedWaits.set(platform, (this.platformQueuedWaits.get(platform) ?? 0) + 1)
+      this.platformQueuedWaits.set(slotKey, (this.platformQueuedWaits.get(slotKey) ?? 0) + 1)
     }
-    this.platformQueueCounts.set(platform, currentDepth + 1)
+    this.platformQueueCounts.set(slotKey, currentDepth + 1)
     let releaseSelf!: () => void
     const selfDone = new Promise<void>((resolve) => {
       releaseSelf = resolve
@@ -5363,29 +5507,35 @@ export class NodeCliRunner {
       () => selfDone,
       () => selfDone
     )
-    this.platformQueues.set(platform, nextTail)
+    this.platformQueues.set(slotKey, nextTail)
 
     await prev
     const nextHeld = new Set(held ?? [])
-    nextHeld.add(platform)
+    nextHeld.add(slotKey)
     try {
       return await this.platformMutexContext.run(nextHeld, task)
     } finally {
-      const remaining = (this.platformQueueCounts.get(platform) ?? 1) - 1
+      const remaining = (this.platformQueueCounts.get(slotKey) ?? 1) - 1
       if (remaining <= 0) {
-        this.platformQueueCounts.delete(platform)
+        this.platformQueueCounts.delete(slotKey)
       } else {
-        this.platformQueueCounts.set(platform, remaining)
+        this.platformQueueCounts.set(slotKey, remaining)
       }
       releaseSelf()
-      if (this.platformQueues.get(platform) === nextTail) {
-        this.platformQueues.delete(platform)
+      if (this.platformQueues.get(slotKey) === nextTail) {
+        this.platformQueues.delete(slotKey)
       }
     }
   }
 
-  getPlatformMutexQueuedWaits(platform: PlatformId): number {
-    return this.platformQueuedWaits.get(platform) ?? 0
+  getPlatformMutexQueuedWaits(
+    platformOrSlot: PlatformId | ChannelSlotKey,
+    accountId?: string
+  ): number {
+    const slotKey: ChannelSlotKey = platformOrSlot.includes(':')
+      ? (platformOrSlot as ChannelSlotKey)
+      : makeChannelSlotKey(platformOrSlot as PlatformId, accountId)
+    return this.platformQueuedWaits.get(slotKey) ?? 0
   }
 
   private async ensureHumanLikeActionPacing(
@@ -5467,21 +5617,23 @@ export class NodeCliRunner {
     const allowHumanVerifiedClearHold =
       options.humanVerifiedClearHold === true && isClearHoldCommand
 
-    // Strict per-platform FIFO serial execution queue to guarantee single-account serialization
+    const activeSlot = this.resolveActiveSlot(platform)
+    const slotKey = activeSlot?.slotKey ?? makeChannelSlotKey(platform, DEFAULT_ACCOUNT_SLOT_ID)
+    const isSecondarySlot = Boolean(activeSlot && activeSlot.accountId !== DEFAULT_ACCOUNT_SLOT_ID)
+
+    // Strict per-(platform, accountId) FIFO serial execution queue to guarantee single-account serialization
     const runTask = async (): Promise<CliExecutionResult<T>> => {
       if (this.minReadIntervalMs > 0 && THROTTLED_READ_SUBCOMMANDS.has(first)) {
-        const lastAt = this.lastThrottledRunByPlatform.get(platform) ?? 0
+        const lastAt = this.lastThrottledRunByPlatform.get(slotKey) ?? 0
         const elapsed = Date.now() - lastAt
         if (lastAt > 0 && elapsed < this.minReadIntervalMs) {
           await new Promise((resolve) => setTimeout(resolve, this.minReadIntervalMs - elapsed))
         }
-        this.lastThrottledRunByPlatform.set(platform, Date.now())
+        this.lastThrottledRunByPlatform.set(slotKey, Date.now())
       }
 
       const startedAt = Date.now()
-      const targetWorkspace = options.workspaceDir
-        ? path.resolve(expandHomeDir(options.workspaceDir))
-        : this.hrWorkspace
+      const targetWorkspace = this.resolveEffectiveWorkspaceDir(platform, options.workspaceDir)
       await this.ensureHumanLikeActionPacing(platform, targetWorkspace)
       const cliEntry = await this.resolveCliEntryPath(platform)
 
@@ -5517,11 +5669,17 @@ export class NodeCliRunner {
         this.executor === defaultCommandExecutor
           ? await resolveNodeBinaryPath(this.nodeBinaryPath)
           : this.nodeBinaryPath
-      const explicitPlatformSessionPath = this.platformSessionPaths.get(platform)
+      const explicitPlatformSessionPath =
+        this.slotSessionPaths.get(slotKey) ??
+        activeSlot?.sessionPath ??
+        (!isSecondarySlot ? this.platformSessionPaths.get(platform) : undefined)
       const sessionExtraEnv: Record<string, string> = { ...(options.extraEnv ?? {}) }
+      if (isSecondarySlot && activeSlot?.stateRoot && !sessionExtraEnv[RECRUITING_STATE_ROOT_ENV]) {
+        sessionExtraEnv[RECRUITING_STATE_ROOT_ENV] = activeSlot.stateRoot
+      }
       if (platform === 'boss') {
         let bossSessionPath = explicitPlatformSessionPath
-        if (!bossSessionPath && !process.env.BOSS_SESSION_CACHE) {
+        if (!bossSessionPath && !isSecondarySlot && !process.env.BOSS_SESSION_CACHE) {
           const fallbackBoss = defaultPlatformSessionPath('boss')
           try {
             await fs.access(fallbackBoss)
@@ -5548,9 +5706,14 @@ export class NodeCliRunner {
         nodeBinaryPath: resolvedNodeBin,
         hrWorkspace: targetWorkspace,
         sessionFilePath:
-          platform === 'liepin' ? (explicitPlatformSessionPath ?? this.sessionFilePath) : undefined,
+          platform === 'liepin'
+            ? (explicitPlatformSessionPath ?? (!isSecondarySlot ? this.sessionFilePath : undefined))
+            : undefined,
         extraEnv: sessionExtraEnv
       })
+      if (!isSecondarySlot && !options.extraEnv?.[RECRUITING_STATE_ROOT_ENV]) {
+        delete env[RECRUITING_STATE_ROOT_ENV]
+      }
 
       // Hardening 1: Always force RECRUITING_DISALLOW_BOT_CLEAR_HOLD=1 and RECRUITING_DISALLOW_BOT_JOB_WRITE=1
       // on Bot CLI subprocesses. Only the dedicated HR UI recovery chain ("已确认账号正常，解除暂停并重试")
@@ -5565,7 +5728,7 @@ export class NodeCliRunner {
       }
 
       const abortController = new AbortController()
-      this.activeAbortControllers.set(platform, abortController)
+      this.activeAbortControllers.set(slotKey, abortController)
 
       try {
         const res = await this.executor({
@@ -5617,12 +5780,12 @@ export class NodeCliRunner {
           durationMs: Date.now() - startedAt
         }
       } finally {
-        if (this.activeAbortControllers.get(platform) === abortController) {
-          this.activeAbortControllers.delete(platform)
+        if (this.activeAbortControllers.get(slotKey) === abortController) {
+          this.activeAbortControllers.delete(slotKey)
         }
       }
     }
 
-    return this.runWithPlatformMutex(platform, runTask)
+    return this.runWithPlatformMutex(slotKey, runTask)
   }
 }

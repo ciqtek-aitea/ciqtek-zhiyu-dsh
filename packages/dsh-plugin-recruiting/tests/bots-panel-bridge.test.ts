@@ -630,11 +630,18 @@ describe('BotsPanel non-invasive Calibration Studio bridge (Plan A)', () => {
       new URL('../../../patches/dsh-desktop-recruiting-bridge.patch', import.meta.url)
     )
     const patchContent = await readFile(patchPath, 'utf8')
-    expect(patchContent).toContain('/^persist:dsh-recruit-(zhiyu|liepin|boss|zhilian|51job|beisen)$/')
+    expect(patchContent).toContain(
+      '/^persist:dsh-recruit-(zhiyu|beisen|(?:liepin|boss|zhilian|51job)(?:-[a-z0-9][a-z0-9-]{0,23})?)$/'
+    )
+    expect(patchContent).toContain(
+      '/^persist:dsh-recruit-(liepin|boss|zhilian|51job)-[a-z0-9][a-z0-9-]{0,23}$/'
+    )
     expect(patchContent).toContain("const COMMISSION_PERSISTENT_PARTITION = 'persist:dsh-commission'")
     expect(patchContent).toContain('isCommissionDownloadAllowed')
+    expect(patchContent).toContain('resolveRecruitSnapshotDomain')
+    expect(patchContent).toContain('clearPartition')
     expect(patchContent).not.toContain("'persist:dsh-commission':")
-    expect(patchContent).toContain("'persist:dsh-recruit-beisen': 'italent.cn'")
+    expect(patchContent).toContain("beisen: 'italent.cn'")
     expect(patchContent).toContain("const BEISEN_CLOUD_ORIGIN = 'https://cloud.italent.cn'")
     expect(patchContent).toContain('beisenIdentity?: DesktopBrowserBeisenIdentity')
     expect(patchContent).not.toMatch(/\bcookies\s*\.\s*set\b/)
@@ -675,8 +682,8 @@ describe('BotsPanel non-invasive Calibration Studio bridge (Plan A)', () => {
         botName: '销售提成专员',
         botTeam: null,
         recruitingToolsDenied: true,
-        deniedRecruitingToolCount: 39,
-        totalRecruitingToolCount: 39,
+        deniedRecruitingToolCount: 40,
+        totalRecruitingToolCount: 40,
         skillLinked: true
       },
       platform: {

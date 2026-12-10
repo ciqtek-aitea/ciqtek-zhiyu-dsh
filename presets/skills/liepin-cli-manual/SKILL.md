@@ -12,7 +12,8 @@ description: 猎聘（liepin）27 原生工具与 recruit-liepin CLI 精确参�
 ## 一、标准确定性执行流水线（收到任务即自主跑完，不反问）
 
 1. **核验身份与商业额度**：
-   - `recruit_channel_whoami({ platform: "liepin" })`（掉线/风控 0 重试秒停，指路 **Bots 左下角「猎聘」** 重新扫码）。
+1. **查账号与核验身份**：多账号场景先零网络调 `recruit_channel_accounts({ platform: "liepin" })` 核对各槽位备注名/实名与在线态；所有 `recruit_channel_*` / `recruit_liepin_*` 工具均支持可选 `account` 参数（槽位 ID、备注名或实名，省略时单账号自动走 `default`，多账号按岗位/候选人自动归属，写操作存在歧义时返回 `ACCOUNT_DISAMBIGUATION_REQUIRED` 需向 HR 确认）。
+   - `recruit_channel_whoami({ platform: "liepin" })`（掉线/风控 0 重试秒停，指路 **Bots 左下角「猎聘」** 重新扫码，单号故障不影响同平台其他在线账号）。
    - `recruit_channel_quota({ platform: "liepin" })`（**猎聘看完整简历会消耗商业额度，每次开始前必查余额**）。
 2. **定位职位与主画像**：
    - `recruit_channel_jobs({ platform: "liepin" })` → 获取真实 `jobId` 与 `jobPrompt`。
@@ -105,8 +106,8 @@ description: 猎聘（liepin）27 原生工具与 recruit-liepin CLI 精确参�
 
 ---
 
-## 三、单平台单线铁律、禁发岗红线与异常速查
-- **铁律 a（单平台单线铁律，严格对齐单会话 Codex 行为）**：猎聘同一账号一次只推进 **1 个岗位或 1 条操作线**（如先做完 A 岗搜索→读简历→打招呼，再做收件箱跟进或切 B 岗）；**严禁一轮内并行调用多个同平台工具**，严禁同时跑搜索+聊天或多岗并发，严禁使用 `&`/`xargs -P`/`parallel`/后台进程并发跑 CLI。
+## 三、同账号单线铁律、多账号隔离、禁发岗红线与异常速查
+- **铁律 a（同一账号单线串行、同平台不同账号完全独立可并行）**：猎聘**同一个账号**一次只推进 **1 个岗位或 1 条操作线**（如先做完 A 岗搜索→读简历→打招呼，再做收件箱跟进或切 B 岗）；**严禁一轮内对同一账号并行调用多个工具**，严禁同时跑搜索+聊天或多岗并发，严禁使用 `&`/`xargs -P`/`parallel`/后台进程并发跑同一账号 CLI。同平台不同账号拥有独立会话与锁，可安全并行调度，单号掉线/风控绝不拖垮其他在线账号。
 - **铁律 b（全面禁止岗位发布/上线/下架/修改/删除）**：当前已代码级硬禁用四平台一切岗位创建/建草稿、发布、上线、下架、修改、复制、重开与删除操作（仅保留只读查岗 `recruit_channel_jobs`）。用户提出此类请求时，必须直接明确拒绝并引导用户自行在猎聘官网或左侧内嵌「猎聘」页签手动发布/管理。
 - **铁律 c（多岗位/高配额必须单岗单轮小批次拆分）**：面对多岗位或高配额需求（如 13 岗各打招呼 20 次），必须拆为「单岗单轮小批次」：**单轮读简历 ≤ 15 份、打招呼 ≤ 10~15 人**，每轮完成后先向 HR 汇报再推进下一轮。
 - **铁律 d（风控/安全验证 0 重试硬停、严禁自解）**：遇 `ACCOUNT_ON_HOLD` / `LIEPIN_RISK_BLOCKED` / `PLATFORM_STOPPED` / `-1701` / `403` / `429` / 验证码或 24 小时限制，立即 **0 重试硬停**，**严禁尝试执行 `clear-hold` / `clear-stop`、删改 `platform-stop.json`、`account-sessions/*.state.json`、`last-request.json` 或操作 SQLite `holds` 表等任何自解命令**，引导 HR 在桌面端确认账号恢复后再手动解除。

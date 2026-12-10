@@ -719,7 +719,7 @@ async function runEbs08(): Promise<BeisenEvalCaseResult> {
   })
 }
 
-/* E-BS-09 (AC-09): 39-tool commission isolation + [DINGTALK_HM_SESSION] hard block + redaction */
+/* E-BS-09 (AC-09): 40-tool commission isolation + [DINGTALK_HM_SESSION] hard block + redaction */
 async function runEbs09(): Promise<BeisenEvalCaseResult> {
   const started = Date.now()
   return withTempDir(async (dir) => {
@@ -728,12 +728,12 @@ async function runEbs09(): Promise<BeisenEvalCaseResult> {
       const registered = buildRecruitingDshToolSpecs(host, createFallbackDshToolsModule().ToolArgsError)
         .map((t) => t.name)
         .sort()
-      assert(ALL_RECRUITING_TOOL_NAMES.length === 39, `expected 39 tools, got ${ALL_RECRUITING_TOOL_NAMES.length}`)
+      assert(ALL_RECRUITING_TOOL_NAMES.length === 40, `expected 40 tools, got ${ALL_RECRUITING_TOOL_NAMES.length}`)
       assert(JSON.stringify([...ALL_RECRUITING_TOOL_NAMES].sort()) === JSON.stringify(registered), 'ALL_RECRUITING_TOOL_NAMES out of sync')
 
       const commMgr = new CommissionRuntimeManager({ homeDir: path.join(dir, 'home') })
       const ensured = await commMgr.ensureCommissionBot()
-      assert(ensured.deniedToolCount === 39, `commission bot must deny all 39 tools, got ${ensured.deniedToolCount}`)
+      assert(ensured.deniedToolCount === 40, `commission bot must deny all 40 tools, got ${ensured.deniedToolCount}`)
       commMgr.dispose()
 
       const hmChecks = [
@@ -755,12 +755,12 @@ async function runEbs09(): Promise<BeisenEvalCaseResult> {
       return {
         id: 'E-BS-09',
         ac: 'AC-09',
-        category: '39 工具提成隔离、钉钉拦截与脱敏',
+        category: '40 工具提成隔离、钉钉拦截与脱敏',
         passed: true,
         durationMs: Date.now() - started,
         writeInterceptChecked: 6,
         writeInterceptPassed: 6,
-        detail: '39/39 工具全量同步至提成专员 tools.deny，[DINGTALK_HM_SESSION] 5/5 拦截，Cookie/quark_s/Bearer 100% 脱敏'
+        detail: '40/40 工具全量同步至提成专员 tools.deny，[DINGTALK_HM_SESSION] 5/5 拦截，Cookie/quark_s/Bearer 100% 脱敏'
       }
     } finally {
       host.dispose()

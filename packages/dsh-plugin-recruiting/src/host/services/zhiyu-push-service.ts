@@ -346,16 +346,39 @@ export class ZhiyuPushService {
 
   /**
    * Resolves the channel account name without hardcoding `'liepin-account'`:
-   * explicit account -> live verified coordinator accountName/accountId -> workspace channel config -> `${platform}-account`.
+   * explicit account -> candidate slot `平台 · 账号` (when multi-account / non-default slot) ->
+   * live verified coordinator accountName/accountId -> workspace channel config -> `${platform}-account`.
    */
-  async resolveChannelAccount(platform: PlatformId, explicitAccount?: string | null): Promise<string> {
+  async resolveChannelAccount(
+    platform: PlatformId,
+    explicitAccount?: string | null,
+    slotHint?: { accountId?: string | null; accountLabel?: string | null }
+  ): Promise<string> {
     const explicit = asNonEmptyStr(explicitAccount)
     if (explicit) return explicit
 
+    const hintAccountId = asNonEmptyStr(slotHint?.accountId)
+    const hintAccountLabel = asNonEmptyStr(slotHint?.accountLabel)
+    const isSecondaryHint = Boolean(hintAccountId && hintAccountId !== 'default')
+
     if (this.coordinator) {
-      const status = this.coordinator.getStatus(platform)
+      const slotStatuses = this.coordinator.getPlatformSlotStatuses(platform)
+      const isMultiAccount = slotStatuses.length > 1 || isSecondaryHint
+      const status = hintAccountId
+        ? this.coordinator.getStatus(platform, hintAccountId)
+        : this.coordinator.getStatus(platform)
+      const slotDisplayName =
+        asNonEmptyStr(status.accountName) ??
+        hintAccountLabel ??
+        asNonEmptyStr(status.accountLabel) ??
+        asNonEmptyStr(status.accountId)
+      if (isMultiAccount && slotDisplayName) {
+        return `${platformDisplayLabel(platform)} · ${slotDisplayName}`
+      }
       const fromCoord = asNonEmptyStr(status.accountName) ?? asNonEmptyStr(status.accountId)
       if (fromCoord) return fromCoord
+    } else if (isSecondaryHint && hintAccountLabel) {
+      return `${platformDisplayLabel(platform)} · ${hintAccountLabel}`
     }
 
     try {
@@ -808,7 +831,18 @@ export class ZhiyuPushService {
       inspections,
       existingRound
     })
-    const account = await this.resolveChannelAccount(input.platform, input.account)
+    const firstCandidateAccount = inspections
+      .map((i) => ({
+        accountId: i.profileDetail?.profile.accountId ?? i.existingRoundCandidate?.accountId ?? null,
+        accountLabel:
+          i.profileDetail?.profile.accountLabel ?? i.existingRoundCandidate?.accountLabel ?? null
+      }))
+      .find((a) => Boolean(a.accountId || a.accountLabel))
+    const account = await this.resolveChannelAccount(
+      input.platform,
+      input.account,
+      firstCandidateAccount
+    )
     const canonicalUids = inspections.map((i) => i.canonicalUid)
 
     try {
@@ -869,7 +903,18 @@ export class ZhiyuPushService {
         : initialInspections
 
     const canonicalUids = inspections.map((i) => i.canonicalUid)
-    const effectiveAccount = await this.resolveChannelAccount(input.platform, input.account)
+    const firstBotCandidateAccount = inspections
+      .map((i) => ({
+        accountId: i.profileDetail?.profile.accountId ?? i.existingRoundCandidate?.accountId ?? null,
+        accountLabel:
+          i.profileDetail?.profile.accountLabel ?? i.existingRoundCandidate?.accountLabel ?? null
+      }))
+      .find((a) => Boolean(a.accountId || a.accountLabel))
+    const effectiveAccount = await this.resolveChannelAccount(
+      input.platform,
+      input.account,
+      firstBotCandidateAccount
+    )
     const effectiveTitle =
       input.title?.trim() ||
       `${platformDisplayLabel(input.platform)}-${inferredJobTitle}-${effectiveRoundId}`

@@ -4,13 +4,27 @@ import fs from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import {
+  DEFAULT_ACCOUNT_SLOT_ID,
+  MAX_CHANNEL_ACCOUNT_SLOTS,
+  buildChannelSlotPartition,
+  isValidSecondaryAccountSlotId,
+  makeChannelSlotKey,
+  nextSecondaryAccountSlotId,
+  normalizeChannelAccountSlots
+} from '../../shared/channels.js'
+import {
+  channelAccountsConfigMapSchema,
   pushTransactionSchema,
   recruitingPluginConfigSchema,
   reviewRoundFileSchema
 } from '../../shared/schemas.js'
 import type {
+  ChannelAccountSlotConfig,
+  ChannelAccountsConfigMap,
+  PlatformId,
   PushTransaction,
   RecruitingPluginConfig,
+  ResolvedChannelAccountSlot,
   ReviewCandidate,
   ReviewRoundFile,
   RoundSummary
@@ -19,6 +33,7 @@ import {
   resolveActiveRecruitingSkillsPathSync,
   resolveBundledRecruitingSkillsPath
 } from './cli-runtime-manager.js'
+import { defaultPlatformSessionPath } from './node-cli-runner.js'
 
 export { resolveBundledRecruitingSkillsPath }
 
@@ -29,6 +44,17 @@ export interface ConfigStoreOptions {
   hrWorkspace?: string
   defaultRecruitingSkillsPath?: string
   defaultLiepinSessionPath?: string
+  /** Optional override for ~/.local/state (used in tests/evals to isolate slot state roots). */
+  platformStateRoot?: string
+}
+
+const ALL_PLATFORMS: readonly PlatformId[] = ['liepin', 'boss', 'zhilian', '51job']
+
+const PLATFORM_STATE_DIR_NAMES: Record<PlatformId, string> = {
+  liepin: 'liepin-operations',
+  boss: 'boss-operations',
+  zhilian: 'zhilian-operations',
+  '51job': '51job-operations'
 }
 
 const DEFAULT_ZHIYU_ORIGIN = process.env.ZHIYU_ORIGIN || 'https://zhiyu.ciqtek.com'
@@ -65,6 +91,7 @@ export class ConfigStore {
   private hrWorkspace: string
   private readonly defaultRecruitingSkillsPath: string
   private readonly defaultLiepinSessionPath: string
+  private readonly platformStateRoot?: string
   private readonly watchers = new Map<string, fsSync.FSWatcher>()
   private readonly debounceTimers = new Map<string, NodeJS.Timeout>()
   private readonly roundListeners = new Set<RoundChangeListener>()
@@ -81,6 +108,9 @@ export class ConfigStore {
     this.defaultLiepinSessionPath =
       options.defaultLiepinSessionPath ??
       path.join(os.homedir(), '.local', 'share', 'recruiting-skills', 'sessions', 'liepin.json')
+    this.platformStateRoot = options.platformStateRoot
+      ? path.resolve(options.platformStateRoot)
+      : undefined
     this.hydrateCachedPreferencesSync()
   }
 
@@ -202,7 +232,17 @@ export class ConfigStore {
         dispatcherSummaryOnly:
           typeof parsed.dispatcherSummaryOnly === 'boolean'
             ? parsed.dispatcherSummaryOnly
-            : defaults.dispatcherSummaryOnly
+            : defaults.dispatcherSummaryOnly,
+        ...(parsed.channelAccounts !== undefined
+          ? {
+              channelAccounts: channelAccountsConfigMapSchema.safeParse(parsed.channelAccounts)
+                .success
+                ? (channelAccountsConfigMapSchema.parse(
+                    parsed.channelAccounts
+                  ) as ChannelAccountsConfigMap)
+                : undefined
+            }
+          : {})
       }
       const validated = recruitingPluginConfigSchema.parse(merged)
       this.cachedDispatcherSummaryOnly = validated.dispatcherSummaryOnly
@@ -242,6 +282,245 @@ export class ConfigStore {
       await atomicWriteJson0600(this.getConfigPath(), saved)
     }
     return saved
+  }
+
+  resolveAccountSlotPaths(
+    platform: PlatformId,
+    slot: ChannelAccountSlotConfig,
+    config: Pick<RecruitingPluginConfig, 'hrWorkspace' | 'liepinSessionPath'>
+  ): ResolvedChannelAccountSlot {
+    const accountId = slot.accountId.trim() || DEFAULT_ACCOUNT_SLOT_ID
+    const isPrimary = accountId === DEFAULT_ACCOUNT_SLOT_ID
+    const partition = buildChannelSlotPartition(platform, accountId)
+    const slotKey = makeChannelSlotKey(platform, accountId)
+    if (isPrimary) {
+      return {
+        platform,
+        accountId: DEFAULT_ACCOUNT_SLOT_ID,
+        slotKey,
+        label: slot.label,
+        ...(slot.labelCustomized !== undefined ? { labelCustomized: slot.labelCustomized } : {}),
+        isDefault: Boolean(slot.isDefault),
+        createdAt: slot.createdAt,
+        partition,
+        workspaceDir: config.hrWorkspace,
+        sessionPath:
+          platform === 'liepin'
+            ? config.liepinSessionPath
+            : defaultPlatformSessionPath(platform),
+        stateRoot: undefined
+      }
+    }
+    const baseStateRoot = this.platformStateRoot ?? path.join(os.homedir(), '.local', 'state')
+    const stateRoot = path.join(baseStateRoot, PLATFORM_STATE_DIR_NAMES[platform], 'slots', accountId)
+    return {
+      platform,
+      accountId,
+      slotKey,
+      label: slot.label,
+      ...(slot.labelCustomized !== undefined ? { labelCustomized: slot.labelCustomized } : {}),
+      isDefault: Boolean(slot.isDefault),
+      createdAt: slot.createdAt,
+      partition,
+      workspaceDir: path.join(config.hrWorkspace, 'accounts', platform, accountId),
+      sessionPath: path.join(stateRoot, 'session.json'),
+      stateRoot
+    }
+  }
+
+  async listPlatformAccountSlots(platform: PlatformId): Promise<ResolvedChannelAccountSlot[]> {
+    const config = await this.getConfig()
+    const normalized = normalizeChannelAccountSlots(config.channelAccounts?.[platform])
+    return normalized.map((slot) => this.resolveAccountSlotPaths(platform, slot, config))
+  }
+
+  async listAllAccountSlots(): Promise<Record<PlatformId, ResolvedChannelAccountSlot[]>> {
+    const config = await this.getConfig()
+    const result = {} as Record<PlatformId, ResolvedChannelAccountSlot[]>
+    for (const platform of ALL_PLATFORMS) {
+      const normalized = normalizeChannelAccountSlots(config.channelAccounts?.[platform])
+      result[platform] = normalized.map((slot) =>
+        this.resolveAccountSlotPaths(platform, slot, config)
+      )
+    }
+    return result
+  }
+
+  listAllAccountSlotsSync(): Record<PlatformId, ResolvedChannelAccountSlot[]> {
+    const defaults = this.createDefaultConfig()
+    let channelAccounts: ChannelAccountsConfigMap | undefined
+    let hrWorkspace = defaults.hrWorkspace
+    let liepinSessionPath = defaults.liepinSessionPath
+    try {
+      const raw = fsSync.readFileSync(this.getConfigPath(), 'utf8')
+      const parsed = JSON.parse(raw) as Record<string, unknown>
+      if (typeof parsed.hrWorkspace === 'string' && parsed.hrWorkspace.trim()) {
+        hrWorkspace = parsed.hrWorkspace
+      }
+      if (typeof parsed.liepinSessionPath === 'string' && parsed.liepinSessionPath.trim()) {
+        liepinSessionPath = parsed.liepinSessionPath
+      }
+      if (parsed.channelAccounts !== undefined) {
+        const res = channelAccountsConfigMapSchema.safeParse(parsed.channelAccounts)
+        if (res.success) {
+          channelAccounts = res.data as ChannelAccountsConfigMap
+        }
+      }
+    } catch {
+      // Missing/unreadable config falls back to default single slots
+    }
+    const result = {} as Record<PlatformId, ResolvedChannelAccountSlot[]>
+    for (const platform of ALL_PLATFORMS) {
+      const normalized = normalizeChannelAccountSlots(channelAccounts?.[platform])
+      result[platform] = normalized.map((slot) =>
+        this.resolveAccountSlotPaths(platform, slot, { hrWorkspace, liepinSessionPath })
+      )
+    }
+    return result
+  }
+
+  async addChannelAccountSlot(
+    platform: PlatformId,
+    input: { label?: string; accountId?: string } = {}
+  ): Promise<ResolvedChannelAccountSlot> {
+    const config = await this.getConfig()
+    const currentSlots = normalizeChannelAccountSlots(config.channelAccounts?.[platform])
+    if (currentSlots.length >= MAX_CHANNEL_ACCOUNT_SLOTS) {
+      const err = new Error(
+        `ACCOUNT_SLOT_LIMIT_EXCEEDED: 单平台最多支持 ${MAX_CHANNEL_ACCOUNT_SLOTS} 个账号槽位`
+      ) as Error & { code?: string }
+      err.code = 'ACCOUNT_SLOT_LIMIT_EXCEEDED'
+      throw err
+    }
+
+    let accountId: string
+    if (typeof input.accountId === 'string' && input.accountId.trim()) {
+      accountId = input.accountId.trim()
+      if (!isValidSecondaryAccountSlotId(accountId)) {
+        const err = new Error(
+          `INVALID_ACCOUNT_SLOT_ID: 槽位 ID「${accountId}」不合法或为系统保留词`
+        ) as Error & { code?: string }
+        err.code = 'INVALID_ACCOUNT_SLOT_ID'
+        throw err
+      }
+      if (currentSlots.some((s) => s.accountId === accountId)) {
+        const err = new Error(
+          `ACCOUNT_SLOT_ALREADY_EXISTS: 槽位「${accountId}」已存在`
+        ) as Error & { code?: string }
+        err.code = 'ACCOUNT_SLOT_ALREADY_EXISTS'
+        throw err
+      }
+    } else {
+      accountId = nextSecondaryAccountSlotId(currentSlots)
+    }
+
+    const nextIndex = currentSlots.length + 1
+    const hasCustomLabel = typeof input.label === 'string' && input.label.trim().length > 0
+    const label = hasCustomLabel ? input.label!.trim().slice(0, 40) : `账号 ${nextIndex}`
+
+    const newSlot: ChannelAccountSlotConfig = {
+      accountId,
+      label,
+      labelCustomized: hasCustomLabel,
+      isDefault: false,
+      createdAt: new Date().toISOString()
+    }
+    const nextPlatformSlots = normalizeChannelAccountSlots([...currentSlots, newSlot])
+    const nextChannelAccounts: ChannelAccountsConfigMap = {
+      ...(config.channelAccounts ?? {}),
+      [platform]: nextPlatformSlots
+    }
+    const saved = await this.saveConfig({
+      ...config,
+      channelAccounts: nextChannelAccounts
+    })
+    const resolved = this.resolveAccountSlotPaths(platform, newSlot, saved)
+    await fs.mkdir(resolved.workspaceDir, { recursive: true, mode: 0o700 })
+    if (resolved.stateRoot) {
+      await fs.mkdir(resolved.stateRoot, { recursive: true, mode: 0o700 })
+    }
+    return resolved
+  }
+
+  async updateChannelAccountSlot(
+    platform: PlatformId,
+    accountId: string,
+    patch: { label?: string; isDefault?: boolean }
+  ): Promise<ResolvedChannelAccountSlot> {
+    const config = await this.getConfig()
+    const currentSlots = normalizeChannelAccountSlots(config.channelAccounts?.[platform])
+    const targetIdx = currentSlots.findIndex((s) => s.accountId === accountId)
+    if (targetIdx < 0) {
+      const err = new Error(`ACCOUNT_SLOT_NOT_FOUND: ${platform}:${accountId}`) as Error & {
+        code?: string
+      }
+      err.code = 'ACCOUNT_SLOT_NOT_FOUND'
+      throw err
+    }
+
+    const updatedSlots = currentSlots.map((slot, idx) => {
+      if (idx === targetIdx) {
+        return {
+          ...slot,
+          ...(typeof patch.label === 'string' && patch.label.trim()
+            ? { label: patch.label.trim().slice(0, 40), labelCustomized: true }
+            : {}),
+          ...(patch.isDefault === true ? { isDefault: true } : {})
+        }
+      }
+      return patch.isDefault === true ? { ...slot, isDefault: false } : slot
+    })
+
+    const normalized = normalizeChannelAccountSlots(updatedSlots)
+    const nextChannelAccounts: ChannelAccountsConfigMap = {
+      ...(config.channelAccounts ?? {}),
+      [platform]: normalized
+    }
+    const saved = await this.saveConfig({
+      ...config,
+      channelAccounts: nextChannelAccounts
+    })
+    const finalSlot = normalized.find((s) => s.accountId === accountId)!
+    return this.resolveAccountSlotPaths(platform, finalSlot, saved)
+  }
+
+  async removeChannelAccountSlot(
+    platform: PlatformId,
+    accountId: string
+  ): Promise<{ removed: ResolvedChannelAccountSlot; remaining: ResolvedChannelAccountSlot[] }> {
+    if (accountId === DEFAULT_ACCOUNT_SLOT_ID) {
+      const err = new Error('CANNOT_REMOVE_DEFAULT_ACCOUNT_SLOT: 不允许移除主账号默认槽位') as Error & {
+        code?: string
+      }
+      err.code = 'CANNOT_REMOVE_DEFAULT_ACCOUNT_SLOT'
+      throw err
+    }
+    const config = await this.getConfig()
+    const currentSlots = normalizeChannelAccountSlots(config.channelAccounts?.[platform])
+    const target = currentSlots.find((s) => s.accountId === accountId)
+    if (!target) {
+      const err = new Error(`ACCOUNT_SLOT_NOT_FOUND: ${platform}:${accountId}`) as Error & {
+        code?: string
+      }
+      err.code = 'ACCOUNT_SLOT_NOT_FOUND'
+      throw err
+    }
+
+    const removed = this.resolveAccountSlotPaths(platform, target, config)
+    const filtered = currentSlots.filter((s) => s.accountId !== accountId)
+    const normalized = normalizeChannelAccountSlots(filtered)
+    const nextChannelAccounts: ChannelAccountsConfigMap = {
+      ...(config.channelAccounts ?? {}),
+      [platform]: normalized
+    }
+    const saved = await this.saveConfig({
+      ...config,
+      channelAccounts: nextChannelAccounts
+    })
+    const remaining = normalized.map((slot) =>
+      this.resolveAccountSlotPaths(platform, slot, saved)
+    )
+    return { removed, remaining }
   }
 
   async readRound(roundId: string): Promise<ReviewRoundFile> {

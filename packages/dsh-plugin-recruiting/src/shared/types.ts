@@ -1,5 +1,36 @@
 export type PlatformId = 'liepin' | 'boss' | 'zhilian' | '51job'
 
+export const DEFAULT_ACCOUNT_SLOT_ID = 'default' as const
+export const MAX_CHANNEL_ACCOUNT_SLOTS = 5 as const
+
+export type ChannelSlotKey = `${PlatformId}:${string}`
+
+export interface ChannelAccountSlotConfig {
+  accountId: string
+  label: string
+  /** True once HR explicitly sets/renames the remark; false/undefined lets UI auto-display real login name. */
+  labelCustomized?: boolean
+  isDefault?: boolean
+  createdAt: string
+}
+
+export type ChannelAccountsConfigMap = Partial<Record<PlatformId, ChannelAccountSlotConfig[]>>
+
+export interface ResolvedChannelAccountSlot {
+  platform: PlatformId
+  accountId: string
+  slotKey: ChannelSlotKey
+  label: string
+  labelCustomized?: boolean
+  isDefault: boolean
+  createdAt: string
+  partition: string
+  workspaceDir: string
+  sessionPath: string
+  /** Undefined for `default` primary slot (never injects RECRUITING_STATE_ROOT). */
+  stateRoot?: string
+}
+
 export type ChannelAvailability = 'enabled' | 'planned'
 
 export type ChannelControlState =
@@ -36,6 +67,7 @@ export type RecruitingBrowserPartition =
   | typeof ZHIYU_BROWSER_PARTITION
   | typeof BEISEN_BROWSER_PARTITION
   | `persist:dsh-recruit-${PlatformId}`
+  | `persist:dsh-recruit-${PlatformId}-${string}`
 
 export interface ChannelDescriptor {
   platform: PlatformId
@@ -82,6 +114,16 @@ export interface ChannelWorkspaceWarning {
 
 export interface ChannelSessionStatus {
   platform: PlatformId
+  /** Slot ID within the platform ('default' | 'slot-2' | ...). */
+  slotId?: string
+  /** Composite key `${platform}:${slotId}`. */
+  slotKey?: ChannelSlotKey
+  /** User-configurable remark label for this slot. */
+  accountLabel?: string
+  /** Electron persistent partition for this slot. */
+  partition?: string
+  /** Whether this slot is the platform's default slot. */
+  isDefault?: boolean
   state: ChannelControlState
   accountName: string | null
   accountId: string | null
@@ -100,6 +142,30 @@ export interface ChannelSessionStatus {
   activeToolName?: string | null
   lockMode?: ChannelLockMode
   updatedAt: string
+}
+
+export interface ChannelAccountSlotStatusView {
+  platform: PlatformId
+  accountId: string
+  slotKey: ChannelSlotKey
+  label: string
+  labelCustomized?: boolean
+  isDefault: boolean
+  createdAt: string
+  partition: string
+  state: ChannelControlState
+  accountName: string | null
+  remoteAccountId: string | null
+  companyName: string | null
+  isAiRunning: boolean
+  hasHold: boolean
+  syncedJobCount?: number
+  status: ChannelSessionStatus
+}
+
+export interface ChannelAccountsListResponse {
+  byPlatform: Record<PlatformId, ChannelAccountSlotStatusView[]>
+  slots: ChannelAccountSlotStatusView[]
 }
 
 export interface BrowserCookieSnapshot {
@@ -222,6 +288,8 @@ export interface ReviewCandidate {
   jobKey?: string | null
   jobTitle?: string | null
   platform?: PlatformId
+  accountId?: string | null
+  accountLabel?: string | null
   sourcingChannel?: SourcingChannel | null
   evaluationCount?: number
   batchId?: string | null
@@ -249,6 +317,7 @@ export interface CaptureBatchChangeEvent {
   runningCount: number
   batchId?: string | null
   platform?: PlatformId
+  accountId?: string | null
   activityStage?: CaptureBatchActivityStage | null
 }
 
@@ -270,11 +339,15 @@ export interface CaptureBatchMember {
   sourcingChannel?: SourcingChannel | null
   hasArchivedOriginalResume: boolean
   attachmentVerified: boolean
+  accountId?: string | null
+  accountLabel?: string | null
 }
 
 export interface CaptureBatchRecord {
   batchId: string
   platform: PlatformId
+  accountId?: string | null
+  accountLabel?: string | null
   jobKey: string | null
   jobTitle: string | null
   roundId: string | null
@@ -290,6 +363,8 @@ export interface CaptureBatchView {
   batchId: string
   batchNumber: number
   platform: PlatformId
+  accountId?: string | null
+  accountLabel?: string | null
   jobTitle: string | null
   roundId: string | null
   source: CaptureBatchSource
@@ -469,6 +544,8 @@ export interface RecruitingPluginConfig {
   liepinSessionPath: string
   /** 是否强制由招聘总控 @zp 统一汇总回复（开启后禁止专员直接气泡回复用户，默认 true） */
   dispatcherSummaryOnly: boolean
+  /** 四平台多账号槽位配置（缺失时自动无损映射为每平台唯一 default 主槽位） */
+  channelAccounts?: ChannelAccountsConfigMap
 }
 
 export interface NormalizedCookie {
@@ -557,6 +634,8 @@ export interface PreExecuteGuardDecision {
   remediation?: string
   acquiredLock: boolean
   platform?: PlatformId
+  accountId?: string
+  slotKey?: ChannelSlotKey
   release?: () => Promise<void>
 }
 
@@ -704,6 +783,8 @@ export interface TalentPoolCandidateProfile {
   schemaVersion: 1
   uid: string
   platform: PlatformId
+  accountId?: string | null
+  accountLabel?: string | null
   candidateRef: string | null
   candidateId: string | null
   resumeId: string | null
@@ -742,6 +823,8 @@ export interface TalentPoolIndexEntry {
   uid: string
   dirName: string
   platform: PlatformId
+  accountId?: string | null
+  accountLabel?: string | null
   candidateRef: string | null
   candidateId: string | null
   resumeId: string | null
@@ -833,6 +916,9 @@ export interface ArchivedJobSnapshot {
   jobStatus: 'active' | 'offline'
   firstSeenAt: string
   lastSeenOnlineAt: string
+  accountId?: string | null
+  accountLabel?: string | null
+  accountName?: string | null
 }
 
 export interface JobPromptRevision {
@@ -858,6 +944,9 @@ export interface JobPromptRecord {
   version?: number
   revisions?: JobPromptRevision[]
   calibratedAt?: string | null
+  accountId?: string | null
+  accountLabel?: string | null
+  accountName?: string | null
   /** Master prompt before per-platform keyword assembly (populated on resolveForJob). */
   masterPrompt?: string
   /** Assembled prompt combining masterPrompt + target platform search keywords. */
@@ -878,6 +967,9 @@ export interface AvailableJobOption {
   lastSeenOnlineAt?: string | null
   calibrationStatus?: JobCalibrationStatus
   version?: number
+  accountId?: string | null
+  accountLabel?: string | null
+  accountName?: string | null
 }
 
 export interface JobPromptResolveResult {
@@ -887,6 +979,9 @@ export interface JobPromptResolveResult {
 
 export interface JobPromptPlatformSyncItem {
   platform: PlatformId
+  accountId?: string | null
+  accountLabel?: string | null
+  accountName?: string | null
   status: 'synced' | 'skipped' | 'failed'
   jobCount?: number
   reason?: string | null

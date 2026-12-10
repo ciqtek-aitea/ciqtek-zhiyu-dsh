@@ -1,13 +1,14 @@
-import type {
-  AvailableJobOption,
-  CalibrationFeedbackItem,
-  HumanCalibrationVerdict,
-  JobCalibrationStatus,
-  JobPromptPlatform,
-  JobPromptRecord,
-  PlatformId,
-  PlatformKeywordsMap,
-  ReviewCandidate
+import {
+  DEFAULT_ACCOUNT_SLOT_ID,
+  type AvailableJobOption,
+  type CalibrationFeedbackItem,
+  type HumanCalibrationVerdict,
+  type JobCalibrationStatus,
+  type JobPromptPlatform,
+  type JobPromptRecord,
+  type PlatformId,
+  type PlatformKeywordsMap,
+  type ReviewCandidate
 } from '../../shared/types.js'
 
 export interface DiffLine {
@@ -59,6 +60,8 @@ export type PlatformFilterValue = 'all' | PlatformId | 'manual'
 export type UnifiedJobPlatformState = 'active' | 'offline' | 'linked'
 
 export interface UnifiedJobEntry {
+  /** Unique entry identifier: equals `normTitle` for legacy single-account rows, or `${platform}@${accountId}::${normTitle}` when split per account (Plan A). */
+  entryKey: string
   normTitle: string
   jobTitle: string
   masterRecord: JobPromptRecord | null
@@ -69,12 +72,24 @@ export interface UnifiedJobEntry {
   syncedActivePlatforms: PlatformId[]
   /** Per-platform provenance state for synced/archived/linked badges */
   platformStatus: Partial<Record<PlatformId, UnifiedJobPlatformState>>
+  /** When non-null, this row represents an independent account-scoped JD (Plan A). */
+  scopedPlatform?: PlatformId | null
+  accountId?: string | null
+  accountLabel?: string | null
+  accountName?: string | null
+  jobId?: string | null
   /** True when the job was only created locally without any platform association */
   isManualOnly: boolean
   hasPrompt: boolean
   calibrationStatus: JobCalibrationStatus
   version: number
   updatedAt: string | null
+}
+
+export interface CalibrationAccountFilterOption {
+  accountId: string
+  label: string
+  count: number
 }
 
 export interface PlatformFilterCounts {
@@ -105,25 +120,103 @@ function mergePlatformState(
   return 'linked'
 }
 
+function normalizeAccountScope(accountId?: string | null): string {
+  const clean = typeof accountId === 'string' ? accountId.trim() : ''
+  return clean || DEFAULT_ACCOUNT_SLOT_ID
+}
+
+export function buildAccountScopedJobKey(
+  platform: PlatformId,
+  accountId: string | null | undefined,
+  jobId: string | null | undefined,
+  jobTitle: string
+): string {
+  const scope = normalizeAccountScope(accountId)
+  const cleanId = (jobId ?? '').trim()
+  const prefix = scope === DEFAULT_ACCOUNT_SLOT_ID ? platform : `${platform}@${scope}`
+  if (cleanId) {
+    return `${prefix}:${cleanId}`
+  }
+  const norm = normalizeCalibrationTitleKey(jobTitle)
+  const slug = norm
+    .replace(/[^a-z0-9\u4e00-\u9fa5._-]+/gi, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 48)
+  let hash = 0
+  for (let i = 0; i < norm.length; i += 1) {
+    hash = (hash * 31 + norm.charCodeAt(i)) >>> 0
+  }
+  return `${prefix}:title:${slug || 'job'}-${hash.toString(16).padStart(8, '0')}`
+}
+
+export function formatJobAccountDisplayName(entry: {
+  accountName?: string | null
+  accountLabel?: string | null
+  accountId?: string | null
+}): string {
+  const name = entry.accountName?.trim()
+  if (name) return name
+  const label = entry.accountLabel?.trim()
+  if (label) return label
+  const id = entry.accountId?.trim()
+  if (!id || id === DEFAULT_ACCOUNT_SLOT_ID) return '主账号'
+  return id
+}
+
 /**
- * Deduplicates and aggregates job prompts & availableJobs into unified job entries
- * (1 master prompt per normalized jobTitle), preserving deduplicated platforms in fixed
- * liepin/boss/zhilian/51job order and identifying purely manual local jobs.
+ * Deduplicates and aggregates job prompts & availableJobs into unified job entries.
+ *
+ * Plan A (multi-account JD independence):
+ * - Whenever a platform has >= 2 distinct accounts OR any non-default `accountId`,
+ *   each `(platform, accountId, normTitle)` becomes its own independent row so same-name
+ *   JDs across accounts NEVER merge or overwrite each other.
+ * - Single-account legacy data (only `default` or empty `accountId`) preserves exact
+ *   1-master-per-jobTitle aggregation (`entryKey === normTitle`).
  */
 export function aggregateUnifiedJobs(
   items: readonly JobPromptRecord[],
   availableJobs: readonly AvailableJobOption[]
 ): UnifiedJobEntry[] {
+  // Detect platforms that have multi-account or non-default account data
+  const accountsByPlatform = new Map<PlatformId, Set<string>>()
+  const multiAccountPlatforms = new Set<PlatformId>()
+  const trackPlatformAccount = (platform: JobPromptPlatform, accountId?: string | null) => {
+    if (!isSinglePlatformId(platform)) return
+    const acc = normalizeAccountScope(accountId)
+    let set = accountsByPlatform.get(platform)
+    if (!set) {
+      set = new Set<string>()
+      accountsByPlatform.set(platform, set)
+    }
+    set.add(acc)
+    if (acc !== DEFAULT_ACCOUNT_SLOT_ID || set.size > 1) {
+      multiAccountPlatforms.add(platform)
+    }
+  }
+  for (const item of items) trackPlatformAccount(item.platform, item.accountId)
+  for (const opt of availableJobs) trackPlatformAccount(opt.platform, opt.accountId)
+
   const map = new Map<string, UnifiedJobEntry>()
   const platformSets = new Map<string, Set<PlatformId>>()
 
-  const ensure = (jobTitle: string): UnifiedJobEntry | null => {
+  const ensure = (
+    jobTitle: string,
+    scope?: {
+      platform: PlatformId
+      accountId: string
+      accountLabel?: string | null
+      accountName?: string | null
+      jobId?: string | null
+    }
+  ): UnifiedJobEntry | null => {
     const clean = jobTitle.trim()
     if (!clean) return null
     const norm = normalizeCalibrationTitleKey(clean)
-    let entry = map.get(norm)
+    const entryKey = scope ? `${scope.platform}@${scope.accountId}::${norm}` : norm
+    let entry = map.get(entryKey)
     if (!entry) {
       entry = {
+        entryKey,
         normTitle: norm,
         jobTitle: clean,
         masterRecord: null,
@@ -131,20 +224,45 @@ export function aggregateUnifiedJobs(
         platforms: [],
         syncedActivePlatforms: [],
         platformStatus: {},
+        ...(scope
+          ? {
+              scopedPlatform: scope.platform,
+              accountId: scope.accountId,
+              accountLabel: scope.accountLabel ?? null,
+              accountName: scope.accountName ?? null,
+              jobId: scope.jobId ?? null
+            }
+          : {}),
         isManualOnly: true,
         hasPrompt: false,
         calibrationStatus: 'draft',
         version: 0,
         updatedAt: null
       }
-      map.set(norm, entry)
-      platformSets.set(norm, new Set<PlatformId>())
+      map.set(entryKey, entry)
+      platformSets.set(entryKey, new Set<PlatformId>())
+    } else if (scope) {
+      if (!entry.accountLabel && scope.accountLabel) entry.accountLabel = scope.accountLabel
+      if (!entry.accountName && scope.accountName) entry.accountName = scope.accountName
+      if (!entry.jobId && scope.jobId) entry.jobId = scope.jobId
     }
     return entry
   }
 
   for (const item of items) {
-    const entry = ensure(item.jobTitle)
+    const isScoped = isSinglePlatformId(item.platform) && multiAccountPlatforms.has(item.platform)
+    const entry = ensure(
+      item.jobTitle,
+      isScoped && isSinglePlatformId(item.platform)
+        ? {
+            platform: item.platform,
+            accountId: normalizeAccountScope(item.accountId),
+            accountLabel: item.accountLabel ?? null,
+            accountName: item.accountName ?? null,
+            jobId: item.jobId ?? null
+          }
+        : undefined
+    )
     if (!entry) continue
     if (item.platform === 'all') {
       if (
@@ -154,13 +272,20 @@ export function aggregateUnifiedJobs(
         entry.masterRecord = item
       }
     } else if (isSinglePlatformId(item.platform)) {
-      if (
+      if (isScoped) {
+        if (
+          !entry.masterRecord ||
+          Date.parse(item.updatedAt) >= Date.parse(entry.masterRecord.updatedAt)
+        ) {
+          entry.masterRecord = item
+        }
+      } else if (
         !entry.legacyRecord ||
         Date.parse(item.updatedAt) > Date.parse(entry.legacyRecord.updatedAt)
       ) {
         entry.legacyRecord = item
       }
-      platformSets.get(entry.normTitle)!.add(item.platform)
+      platformSets.get(entry.entryKey)!.add(item.platform)
       const state: UnifiedJobPlatformState =
         item.jobStatus === 'active'
           ? 'active'
@@ -175,10 +300,22 @@ export function aggregateUnifiedJobs(
   }
 
   for (const opt of availableJobs) {
-    const entry = ensure(opt.jobTitle)
+    const isScoped = isSinglePlatformId(opt.platform) && multiAccountPlatforms.has(opt.platform)
+    const entry = ensure(
+      opt.jobTitle,
+      isScoped && isSinglePlatformId(opt.platform)
+        ? {
+            platform: opt.platform,
+            accountId: normalizeAccountScope(opt.accountId),
+            accountLabel: opt.accountLabel ?? null,
+            accountName: opt.accountName ?? null,
+            jobId: opt.jobId ?? null
+          }
+        : undefined
+    )
     if (!entry) continue
     if (isSinglePlatformId(opt.platform)) {
-      platformSets.get(entry.normTitle)!.add(opt.platform)
+      platformSets.get(entry.entryKey)!.add(opt.platform)
       const state: UnifiedJobPlatformState =
         opt.jobStatus === 'active' ||
         opt.source === 'live_liepin' ||
@@ -195,7 +332,7 @@ export function aggregateUnifiedJobs(
   }
 
   for (const entry of map.values()) {
-    const pSet = platformSets.get(entry.normTitle)!
+    const pSet = platformSets.get(entry.entryKey)!
     entry.platforms = CALIBRATION_PLATFORMS.map((p) => p.id).filter((id) => pSet.has(id))
     entry.syncedActivePlatforms = entry.platforms.filter(
       (id) => entry.platformStatus[id] === 'active'
@@ -215,8 +352,48 @@ export function aggregateUnifiedJobs(
     if (a.hasPrompt !== b.hasPrompt) return a.hasPrompt ? -1 : 1
     const rDiff = rank(a.calibrationStatus) - rank(b.calibrationStatus)
     if (rDiff !== 0) return rDiff
-    return a.jobTitle.localeCompare(b.jobTitle, 'zh-CN')
+    const titleDiff = a.jobTitle.localeCompare(b.jobTitle, 'zh-CN')
+    if (titleDiff !== 0) return titleDiff
+    return (a.accountId ?? '').localeCompare(b.accountId ?? '', 'zh-CN')
   })
+}
+
+export function computeAccountFilterOptions(
+  jobs: readonly UnifiedJobEntry[],
+  platform: PlatformFilterValue
+): CalibrationAccountFilterOption[] {
+  if (!isSinglePlatformId(platform)) return []
+  const byAccount = new Map<string, CalibrationAccountFilterOption>()
+  for (const job of jobs) {
+    if (!job.platforms.includes(platform)) continue
+    if (job.scopedPlatform !== platform) continue
+    const accId = normalizeAccountScope(job.accountId)
+    const prev = byAccount.get(accId)
+    if (prev) {
+      prev.count += 1
+    } else {
+      byAccount.set(accId, {
+        accountId: accId,
+        label: formatJobAccountDisplayName(job),
+        count: 1
+      })
+    }
+  }
+  if (byAccount.size < 2) return []
+  return [...byAccount.values()].sort((a, b) => {
+    if (a.accountId === DEFAULT_ACCOUNT_SLOT_ID) return -1
+    if (b.accountId === DEFAULT_ACCOUNT_SLOT_ID) return 1
+    return a.label.localeCompare(b.label, 'zh-CN')
+  })
+}
+
+export function filterUnifiedJobsByAccount(
+  jobs: readonly UnifiedJobEntry[],
+  accountFilter: string
+): UnifiedJobEntry[] {
+  const clean = accountFilter.trim()
+  if (!clean || clean === 'all') return [...jobs]
+  return jobs.filter((j) => normalizeAccountScope(j.accountId) === clean)
 }
 
 export function computePlatformFilterCounts(
@@ -267,11 +444,13 @@ export function resolveSelectionAfterFilterChange(params: {
   }
   if (
     currentSelectedNormTitle &&
-    filteredJobs.some((j) => j.normTitle === currentSelectedNormTitle)
+    filteredJobs.some(
+      (j) => j.entryKey === currentSelectedNormTitle || j.normTitle === currentSelectedNormTitle
+    )
   ) {
     return currentSelectedNormTitle
   }
-  return filteredJobs[0]?.normTitle ?? currentSelectedNormTitle
+  return filteredJobs[0]?.entryKey ?? currentSelectedNormTitle
 }
 
 export function resolveSyncTargetForFilter(filter: PlatformFilterValue): PlatformId | 'all' {

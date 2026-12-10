@@ -32,10 +32,14 @@ import type {
 import {
   CALIBRATION_PLATFORMS,
   aggregateUnifiedJobs,
+  buildAccountScopedJobKey,
   calibrationStatusLabel,
+  computeAccountFilterOptions,
   computeLineDiff,
   computePlatformFilterCounts,
+  filterUnifiedJobsByAccount,
   filterUnifiedJobsByPlatform,
+  formatJobAccountDisplayName,
   mergePlatformKeywords,
   normalizeCalibrationTitleKey,
   parseKeywordsInput,
@@ -58,6 +62,7 @@ export interface CalibrationDiffDrawerProps {
   open: boolean
   initialTab?: 'master' | 'diff' | 'history'
   initialPlatformFilter?: PlatformFilterValue
+  initialAccountId?: string | null
   isDemoMode: boolean
   items: JobPromptRecord[]
   availableJobs: AvailableJobOption[]
@@ -68,7 +73,8 @@ export interface CalibrationDiffDrawerProps {
   liveSyncError: string | null
   liveSyncSummary?: string | null
   onSyncLiveJobs: (
-    platform?: PlatformId | 'all'
+    platform?: PlatformId | 'all',
+    accountId?: string
   ) => Promise<{ summary?: string | null; error?: string | null } | void>
   onSavePrompt: (jobKey: string, payload: SaveJobPromptPayload) => Promise<JobPromptRecord>
   onDeletePrompt: (jobKey: string) => Promise<void>
@@ -107,6 +113,7 @@ export function CalibrationDiffDrawer({
   open,
   initialTab = 'master',
   initialPlatformFilter = 'all',
+  initialAccountId = null,
   isDemoMode,
   items,
   availableJobs,
@@ -127,6 +134,7 @@ export function CalibrationDiffDrawer({
 }: CalibrationDiffDrawerProps) {
   const [activeTab, setActiveTab] = useState<'master' | 'diff' | 'history'>(initialTab)
   const [platformFilter, setPlatformFilter] = useState<PlatformFilterValue>(initialPlatformFilter)
+  const [accountFilter, setAccountFilter] = useState<string>('all')
   const [selectedNormTitle, setSelectedNormTitle] = useState<string | null>(null)
   const [addingManual, setAddingManual] = useState(false)
   const [manualTitle, setManualTitle] = useState('')
@@ -167,15 +175,30 @@ export function CalibrationDiffDrawer({
     [unifiedJobs]
   )
 
-  const filteredJobs = useMemo(
+  const platformFilteredJobs = useMemo(
     () => filterUnifiedJobsByPlatform(unifiedJobs, platformFilter),
     [unifiedJobs, platformFilter]
+  )
+
+  const accountFilterOptions = useMemo(
+    () => computeAccountFilterOptions(unifiedJobs, platformFilter),
+    [unifiedJobs, platformFilter]
+  )
+
+  const filteredJobs = useMemo(
+    () =>
+      accountFilterOptions.length >= 2
+        ? filterUnifiedJobsByAccount(platformFilteredJobs, accountFilter)
+        : platformFilteredJobs,
+    [platformFilteredJobs, accountFilterOptions.length, accountFilter]
   )
 
   // Look up selectedEntry across all unifiedJobs so switching platform filters NEVER drops unsaved edits
   const selectedEntry = useMemo(
     () =>
-      unifiedJobs.find((j) => j.normTitle === selectedNormTitle) ??
+      unifiedJobs.find(
+        (j) => j.entryKey === selectedNormTitle || j.normTitle === selectedNormTitle
+      ) ??
       filteredJobs[0] ??
       unifiedJobs[0] ??
       null,
@@ -186,7 +209,16 @@ export function CalibrationDiffDrawer({
   const activeJobTitle = addingManual
     ? manualTitle.trim()
     : selectedEntry?.jobTitle ?? initialJobTitle?.trim() ?? ''
-  const activeJobKey = selectedEntry?.masterRecord?.jobKey ?? buildMasterJobKey(activeJobTitle || 'job')
+  const activeJobKey =
+    activeRecord?.jobKey ??
+    (selectedEntry?.scopedPlatform
+      ? buildAccountScopedJobKey(
+          selectedEntry.scopedPlatform,
+          selectedEntry.accountId,
+          selectedEntry.jobId,
+          activeJobTitle || 'job'
+        )
+      : buildMasterJobKey(activeJobTitle || 'job'))
   const prevOpenRef = useRef(false)
   const lastSyncedRecordRef = useRef<string | null>(null)
 
@@ -212,7 +244,7 @@ export function CalibrationDiffDrawer({
       Boolean(
         !addingManual &&
           selectedEntry &&
-          !filteredJobs.some((j) => j.normTitle === selectedEntry.normTitle)
+          !filteredJobs.some((j) => j.entryKey === selectedEntry.entryKey)
       ),
     [addingManual, selectedEntry, filteredJobs]
   )
@@ -223,6 +255,7 @@ export function CalibrationDiffDrawer({
     if (!justOpened) return
     setActiveTab(initialTab)
     setPlatformFilter(initialPlatformFilter)
+    setAccountFilter(initialAccountId?.trim() || 'all')
     setErrorMsg(null)
     setInfoMsg(null)
     setDiffResult(null)
@@ -231,9 +264,21 @@ export function CalibrationDiffDrawer({
 
     if (initialJobTitle?.trim()) {
       const norm = normalizeCalibrationTitleKey(initialJobTitle)
-      const hit = unifiedJobs.find((j) => j.normTitle === norm)
+      const hit =
+        (initialAccountId?.trim()
+          ? unifiedJobs.find(
+              (j) =>
+                j.normTitle === norm &&
+                (j.accountId ?? 'default') === initialAccountId.trim() &&
+                (initialPlatformFilter === 'all' ||
+                  initialPlatformFilter === 'manual' ||
+                  j.scopedPlatform === initialPlatformFilter ||
+                  j.platforms.includes(initialPlatformFilter))
+            )
+          : undefined) ??
+        unifiedJobs.find((j) => j.normTitle === norm)
       if (hit) {
-        setSelectedNormTitle(hit.normTitle)
+        setSelectedNormTitle(hit.entryKey)
         setAddingManual(false)
       } else {
         setManualTitle(initialJobTitle.trim())
@@ -241,18 +286,22 @@ export function CalibrationDiffDrawer({
       }
     } else if (unifiedJobs.length > 0) {
       setSelectedNormTitle((prev) =>
-        prev && unifiedJobs.some((j) => j.normTitle === prev) ? prev : unifiedJobs[0]!.normTitle
+        prev && unifiedJobs.some((j) => j.entryKey === prev || j.normTitle === prev)
+          ? prev
+          : unifiedJobs[0]!.entryKey
       )
       setAddingManual(false)
     } else {
       setAddingManual(true)
     }
-  }, [open, initialTab, initialPlatformFilter, initialJobTitle, unifiedJobs])
+  }, [open, initialTab, initialPlatformFilter, initialAccountId, initialJobTitle, unifiedJobs])
 
   // Sync editor fields when selected job changes
   useEffect(() => {
     if (!open || addingManual) return
-    const syncStamp = activeRecord ? `${activeRecord.jobKey}@${activeRecord.updatedAt}` : `empty:${selectedEntry?.normTitle ?? ''}`
+    const syncStamp = activeRecord
+      ? `${activeRecord.jobKey}@${activeRecord.updatedAt}`
+      : `empty:${selectedEntry?.entryKey ?? ''}`
     if (lastSyncedRecordRef.current === syncStamp) return
     lastSyncedRecordRef.current = syncStamp
     setDraftPrompt(activeRecord?.prompt ?? '')
@@ -267,7 +316,7 @@ export function CalibrationDiffDrawer({
     setEditingDiffFinal(false)
     setErrorMsg(null)
     setInfoMsg(null)
-  }, [open, addingManual, activeRecord, selectedEntry?.normTitle])
+  }, [open, addingManual, activeRecord, selectedEntry?.entryKey])
 
   const currentPlatformKeywords = useMemo<PlatformKeywordsMap>(() => {
     const out: PlatformKeywordsMap = {}
@@ -323,10 +372,26 @@ export function CalibrationDiffDrawer({
     setErrorMsg(null)
     setInfoMsg(null)
     try {
-      const targetKey = buildMasterJobKey(title)
+      const isScopedAccountJob = Boolean(!addingManual && selectedEntry?.scopedPlatform)
+      const targetKey = isScopedAccountJob
+        ? activeRecord?.jobKey ??
+          buildAccountScopedJobKey(
+            selectedEntry!.scopedPlatform!,
+            selectedEntry!.accountId,
+            selectedEntry!.jobId,
+            title
+          )
+        : buildMasterJobKey(title)
       const saved = await onSavePrompt(targetKey, {
-        platform: 'all',
-        jobId: null,
+        platform: isScopedAccountJob ? selectedEntry!.scopedPlatform! : 'all',
+        ...(isScopedAccountJob
+          ? {
+              accountId: selectedEntry!.accountId ?? 'default',
+              accountLabel: selectedEntry!.accountLabel ?? null,
+              accountName: selectedEntry!.accountName ?? null,
+              jobId: selectedEntry!.jobId ?? null
+            }
+          : { jobId: null }),
         jobTitle: title,
         prompt: nextPrompt,
         platformKeywords: overrides?.platformKeywords ?? currentPlatformKeywords,
@@ -336,15 +401,22 @@ export function CalibrationDiffDrawer({
       })
       const wasManualCreate = addingManual
       setAddingManual(false)
-      setSelectedNormTitle(normalizeCalibrationTitleKey(saved.jobTitle))
+      setSelectedNormTitle(
+        isScopedAccountJob && selectedEntry
+          ? selectedEntry.entryKey
+          : normalizeCalibrationTitleKey(saved.jobTitle)
+      )
       if (wasManualCreate && platformFilter !== 'all' && platformFilter !== 'manual') {
         setPlatformFilter('all')
       }
       setDraftPrompt(saved.prompt)
       setDiffResult(null)
       setEditingDiffFinal(false)
+      const accountSuffix = isScopedAccountJob && selectedEntry
+        ? `（${PLATFORM_META_BY_ID[selectedEntry.scopedPlatform!].label}·${formatJobAccountDisplayName(selectedEntry)} 独立口径）`
+        : '（四平台 Bot 自动装配生效）'
       setInfoMsg(
-        `已保存「${saved.jobTitle}」通用主画像 v${saved.version ?? 1}（四平台 Bot 自动装配生效）`
+        `已保存「${saved.jobTitle}」岗位画像 v${saved.version ?? 1}${accountSuffix}`
       )
       return saved
     } catch (err) {
@@ -497,9 +569,24 @@ export function CalibrationDiffDrawer({
   const handleSelectPlatformFilter = (nextFilter: PlatformFilterValue) => {
     const nextFiltered = filterUnifiedJobsByPlatform(unifiedJobs, nextFilter)
     setPlatformFilter(nextFilter)
+    setAccountFilter('all')
     const nextSelected = resolveSelectionAfterFilterChange({
       filteredJobs: nextFiltered,
-      currentSelectedNormTitle: selectedEntry?.normTitle ?? selectedNormTitle,
+      currentSelectedNormTitle: selectedEntry?.entryKey ?? selectedNormTitle,
+      hasUnsavedEdits,
+      addingManual
+    })
+    if (nextSelected !== selectedNormTitle) {
+      setSelectedNormTitle(nextSelected)
+    }
+  }
+
+  const handleSelectAccountFilter = (nextAccountId: string) => {
+    setAccountFilter(nextAccountId)
+    const nextFiltered = filterUnifiedJobsByAccount(platformFilteredJobs, nextAccountId)
+    const nextSelected = resolveSelectionAfterFilterChange({
+      filteredJobs: nextFiltered,
+      currentSelectedNormTitle: selectedEntry?.entryKey ?? selectedNormTitle,
       hasUnsavedEdits,
       addingManual
     })
@@ -513,7 +600,9 @@ export function CalibrationDiffDrawer({
     setErrorMsg(null)
     setInfoMsg(null)
     try {
-      const res = await onSyncLiveJobs(target)
+      const scopedAccount =
+        target !== 'all' && accountFilter !== 'all' ? accountFilter : undefined
+      const res = await onSyncLiveJobs(target, scopedAccount)
       if (res && typeof res === 'object') {
         if (res.summary && liveSyncSummary === null) {
           setInfoMsg(res.summary)
@@ -663,6 +752,43 @@ export function CalibrationDiffDrawer({
               })}
             </div>
 
+            {/* Compact Secondary Account Filter Strip (only shown when selected platform has >= 2 accounts) */}
+            {accountFilterOptions.length >= 2 && syncTargetMeta && (
+              <div
+                className="flex shrink-0 flex-wrap items-center gap-1 border-b border-border-subtle bg-bg-canvas/50 px-2.5 py-1.5"
+                role="group"
+                aria-label="按账号筛选岗位"
+                data-testid="calibration-account-filter-strip"
+              >
+                <button
+                  type="button"
+                  aria-pressed={accountFilter === 'all'}
+                  data-testid="calibration-account-filter-all"
+                  onClick={() => handleSelectAccountFilter('all')}
+                  className={`er-cal-filter-pill ${accountFilter === 'all' ? 'is-active' : ''}`}
+                >
+                  <span>全部 {syncTargetMeta.label}</span>
+                  <span className="er-cal-filter-count">{platformFilteredJobs.length}</span>
+                </button>
+                {accountFilterOptions.map((acc) => {
+                  const active = accountFilter === acc.accountId
+                  return (
+                    <button
+                      key={acc.accountId}
+                      type="button"
+                      aria-pressed={active}
+                      data-testid={`calibration-account-filter-${acc.accountId}`}
+                      onClick={() => handleSelectAccountFilter(acc.accountId)}
+                      className={`er-cal-filter-pill ${active ? 'is-active' : ''}`}
+                    >
+                      <span>{acc.label}</span>
+                      <span className="er-cal-filter-count">{acc.count}</span>
+                    </button>
+                  )
+                })}
+              </div>
+            )}
+
             <div className="min-h-0 flex-1 space-y-1 overflow-y-auto p-2">
               {filteredJobs.length === 0 ? (
                 <div
@@ -701,15 +827,18 @@ export function CalibrationDiffDrawer({
                 </div>
               ) : (
                 filteredJobs.map((job) => {
-                  const isSelected = !addingManual && selectedEntry?.normTitle === job.normTitle
+                  const isSelected = !addingManual && selectedEntry?.entryKey === job.entryKey
+                  const scopedAccountDisplay = job.scopedPlatform
+                    ? formatJobAccountDisplayName(job)
+                    : null
                   return (
                     <button
-                      key={job.normTitle}
+                      key={job.entryKey}
                       type="button"
-                      data-testid={`calibration-job-card-${job.normTitle}`}
+                      data-testid={`calibration-job-card-${job.entryKey}`}
                       onClick={() => {
                         setAddingManual(false)
-                        setSelectedNormTitle(job.normTitle)
+                        setSelectedNormTitle(job.entryKey)
                       }}
                       className={`w-full rounded-lg border px-2.5 py-2 text-left transition-colors ${
                         isSelected
@@ -732,14 +861,18 @@ export function CalibrationDiffDrawer({
                           job.platforms.map((pid) => {
                             const meta = PLATFORM_META_BY_ID[pid]
                             const isActiveOnline = job.platformStatus[pid] === 'active'
+                            const badgeText =
+                              job.scopedPlatform === pid && scopedAccountDisplay
+                                ? `${meta.label}·${scopedAccountDisplay}`
+                                : meta.badge
                             return (
                               <span
                                 key={pid}
                                 data-testid={`job-platform-badge-${pid}`}
-                                title={`${meta.fullLabel}${isActiveOnline ? '（已同步在招）' : job.platformStatus[pid] === 'offline' ? '（已下架）' : ''}`}
+                                title={`${meta.fullLabel}${scopedAccountDisplay ? ` · ${scopedAccountDisplay}` : ''}${isActiveOnline ? '（已同步在招）' : job.platformStatus[pid] === 'offline' ? '（已下架）' : ''}`}
                                 className={`er-plat-badge er-plat-badge-${pid}`}
                               >
-                                {meta.badge}
+                                {badgeText}
                               </span>
                             )
                           })
@@ -880,7 +1013,9 @@ export function CalibrationDiffDrawer({
                                   key={pid}
                                   className={`er-plat-badge er-plat-badge-${pid}`}
                                 >
-                                  {PLATFORM_META_BY_ID[pid].badge}
+                                  {selectedEntry.scopedPlatform === pid
+                                    ? `${PLATFORM_META_BY_ID[pid].label}·${formatJobAccountDisplayName(selectedEntry)}`
+                                    : PLATFORM_META_BY_ID[pid].badge}
                                 </span>
                               ))
                             ) : (

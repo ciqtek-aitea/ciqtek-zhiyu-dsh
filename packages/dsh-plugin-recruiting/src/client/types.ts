@@ -8,6 +8,8 @@ import type {
   BrowserSessionSnapshot,
   CandidateDecision,
   CaptureBatchListResponse,
+  ChannelAccountSlotStatusView,
+  ChannelAccountsListResponse,
   ChannelDescriptor,
   ChannelSessionStatus,
   CommissionAuthFlowView,
@@ -31,6 +33,7 @@ import type {
   PlatformId,
   PlatformKeywordsMap,
   PushTransaction,
+  ResolvedChannelAccountSlot,
   ReviewRoundFile,
   RoundSummary,
   TalentPoolCandidateDetail,
@@ -60,11 +63,13 @@ export interface DesktopBrowserBridge {
     lease: DesktopBrowserLeaseId,
     allowedDomains: readonly string[]
   ) => Promise<BrowserSessionSnapshot>
+  clearPartition?: (partition: string) => Promise<void>
 }
 
 export interface RecruitingChannelsResponse {
   descriptors: ChannelDescriptor[]
   statuses: ChannelSessionStatus[]
+  slotStatuses?: ChannelSessionStatus[]
 }
 
 export interface PushBatchRequest {
@@ -72,7 +77,7 @@ export interface PushBatchRequest {
   platform: PlatformId
   candidateUids: string[]
   reviewerIds: string[]
-  account: string
+  account?: string
   title?: string
   jobTitle?: string
   reportMarkdown?: string
@@ -95,6 +100,7 @@ export interface TalentPoolQueryParams {
   q?: string
   decision?: 'all' | CandidateDecision
   platform?: 'all' | PlatformId
+  accountId?: string
   jobTitle?: string
   onlyWithOriginalResume?: boolean
   onlyWithAttachment?: boolean
@@ -103,6 +109,7 @@ export interface TalentPoolQueryParams {
 
 export interface JobPromptQueryParams {
   platform?: JobPromptPlatform
+  accountId?: string
   jobId?: string
   jobTitle?: string
   syncLive?: boolean
@@ -110,6 +117,9 @@ export interface JobPromptQueryParams {
 
 export interface SaveJobPromptPayload {
   platform?: JobPromptPlatform
+  accountId?: string | null
+  accountLabel?: string | null
+  accountName?: string | null
   jobId?: string | null
   jobTitle: string
   prompt: string
@@ -163,9 +173,28 @@ export interface CliUpdateResultView {
 export interface RecruitingApiClient {
   getHealth: () => Promise<DiagnosticReport>
   getChannels: () => Promise<RecruitingChannelsResponse>
+  listChannelAccounts?: () => Promise<ChannelAccountsListResponse>
+  createChannelAccount?: (
+    platform: PlatformId,
+    payload?: { label?: string; accountId?: string }
+  ) => Promise<ChannelAccountSlotStatusView>
+  updateChannelAccount?: (
+    platform: PlatformId,
+    accountId: string,
+    payload: { label?: string; isDefault?: boolean }
+  ) => Promise<ChannelAccountSlotStatusView>
+  deleteChannelAccount?: (
+    platform: PlatformId,
+    accountId: string
+  ) => Promise<{
+    removed: ResolvedChannelAccountSlot
+    partition: string
+    remainingCount: number
+  }>
   syncChannelSnapshot: (
     platform: PlatformId,
-    snapshot: BrowserSessionSnapshot
+    snapshot: BrowserSessionSnapshot,
+    accountId?: string
   ) => Promise<ChannelSessionStatus>
   switchChannelMode: (
     platform: PlatformId,
@@ -175,7 +204,8 @@ export interface RecruitingApiClient {
       | 'logged_out'
       | 'resume_after_intervention'
       | 'release_human_takeover',
-    reason?: string
+    reason?: string,
+    accountId?: string
   ) => Promise<ChannelSessionStatus>
   clearChannelStop?: (
     platform: PlatformId,
@@ -183,6 +213,7 @@ export interface RecruitingApiClient {
       confirmVerified?: boolean
       note?: string
       snapshot?: BrowserSessionSnapshot
+      accountId?: string
     }
   ) => Promise<{
     status: ChannelSessionStatus
@@ -230,7 +261,10 @@ export interface RecruitingApiClient {
   getTalentPoolCandidate?: (uid: string) => Promise<TalentPoolCandidateDetail>
   getTalentPoolAttachmentUrl?: (uid: string) => string
   listJobPrompts?: (params?: JobPromptQueryParams) => Promise<JobPromptListResponse>
-  syncJobPromptJobs?: (platform?: PlatformId | 'all') => Promise<JobPromptListResponse>
+  syncJobPromptJobs?: (
+    platform?: PlatformId | 'all',
+    accountId?: string
+  ) => Promise<JobPromptListResponse>
   saveJobPrompt?: (
     jobKey: string,
     payload: SaveJobPromptPayload
@@ -360,22 +394,65 @@ export function createFetchRecruitingApiClient(
     getHealth: () => fetchJsonEnvelope<DiagnosticReport>(fetchImpl, `${prefix}/api/recruiting/health`),
     getChannels: () =>
       fetchJsonEnvelope<RecruitingChannelsResponse>(fetchImpl, `${prefix}/api/recruiting/channels`),
-    syncChannelSnapshot: (platform, snapshot) =>
-      fetchJsonEnvelope<ChannelSessionStatus>(
+    listChannelAccounts: () =>
+      fetchJsonEnvelope<ChannelAccountsListResponse>(
         fetchImpl,
-        `${prefix}/api/recruiting/channels/${encodeURIComponent(platform)}/sync-snapshot`,
+        `${prefix}/api/recruiting/channels/accounts`
+      ),
+    createChannelAccount: (platform, payload = {}) =>
+      fetchJsonEnvelope<ChannelAccountSlotStatusView>(
+        fetchImpl,
+        `${prefix}/api/recruiting/channels/${encodeURIComponent(platform)}/accounts`,
         {
           method: 'POST',
-          body: JSON.stringify(snapshot)
+          body: JSON.stringify(payload)
         }
       ),
-    switchChannelMode: (platform, mode, reason) =>
+    updateChannelAccount: (platform, accountId, payload) =>
+      fetchJsonEnvelope<ChannelAccountSlotStatusView>(
+        fetchImpl,
+        `${prefix}/api/recruiting/channels/${encodeURIComponent(platform)}/accounts/${encodeURIComponent(accountId)}`,
+        {
+          method: 'PATCH',
+          body: JSON.stringify(payload)
+        }
+      ),
+    deleteChannelAccount: (platform, accountId) =>
+      fetchJsonEnvelope<{
+        removed: ResolvedChannelAccountSlot
+        partition: string
+        remainingCount: number
+      }>(
+        fetchImpl,
+        `${prefix}/api/recruiting/channels/${encodeURIComponent(platform)}/accounts/${encodeURIComponent(accountId)}`,
+        {
+          method: 'DELETE'
+        }
+      ),
+    syncChannelSnapshot: (platform, snapshot, accountId) =>
+      fetchJsonEnvelope<ChannelSessionStatus>(
+        fetchImpl,
+        `${prefix}/api/recruiting/channels/${encodeURIComponent(platform)}/sync-snapshot${
+          accountId && accountId !== 'default' ? `?accountId=${encodeURIComponent(accountId)}` : ''
+        }`,
+        {
+          method: 'POST',
+          body: JSON.stringify(
+            accountId && accountId !== 'default' ? { ...snapshot, accountId } : snapshot
+          )
+        }
+      ),
+    switchChannelMode: (platform, mode, reason, accountId) =>
       fetchJsonEnvelope<ChannelSessionStatus>(
         fetchImpl,
         `${prefix}/api/recruiting/channels/${encodeURIComponent(platform)}/mode`,
         {
           method: 'POST',
-          body: JSON.stringify({ mode, ...(reason ? { reason } : {}) })
+          body: JSON.stringify({
+            mode,
+            ...(reason ? { reason } : {}),
+            ...(accountId && accountId !== 'default' ? { accountId } : {})
+          })
         }
       ),
     clearChannelStop: (platform, options = {}) =>
@@ -475,6 +552,7 @@ export function createFetchRecruitingApiClient(
       if (params.q && params.q.trim()) qs.set('q', params.q.trim())
       if (params.decision && params.decision !== 'all') qs.set('decision', params.decision)
       if (params.platform && params.platform !== 'all') qs.set('platform', params.platform)
+      if (params.accountId && params.accountId.trim()) qs.set('accountId', params.accountId.trim())
       if (params.jobTitle && params.jobTitle !== 'all') qs.set('jobTitle', params.jobTitle)
       if (params.onlyWithOriginalResume) qs.set('onlyWithOriginalResume', '1')
       if (params.onlyWithAttachment) qs.set('onlyWithAttachment', '1')
@@ -500,6 +578,7 @@ export function createFetchRecruitingApiClient(
     listJobPrompts: (params = {}) => {
       const qs = new URLSearchParams()
       if (params.platform) qs.set('platform', params.platform)
+      if (params.accountId && params.accountId.trim()) qs.set('accountId', params.accountId.trim())
       if (params.jobId && params.jobId.trim()) qs.set('jobId', params.jobId.trim())
       if (params.jobTitle && params.jobTitle.trim()) qs.set('jobTitle', params.jobTitle.trim())
       if (params.syncLive) qs.set('syncLive', '1')
@@ -509,13 +588,16 @@ export function createFetchRecruitingApiClient(
         `${prefix}/api/recruiting/job-prompts${suffix}`
       )
     },
-    syncJobPromptJobs: (platform = 'all') =>
+    syncJobPromptJobs: (platform = 'all', accountId) =>
       fetchJsonEnvelope<JobPromptListResponse>(
         fetchImpl,
         `${prefix}/api/recruiting/job-prompts/sync-jobs`,
         {
           method: 'POST',
-          body: JSON.stringify({ platform })
+          body: JSON.stringify({
+            platform,
+            ...(accountId && accountId.trim() ? { accountId: accountId.trim() } : {})
+          })
         }
       ),
     saveJobPrompt: (jobKey, payload) =>

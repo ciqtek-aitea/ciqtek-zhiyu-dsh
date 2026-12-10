@@ -1,8 +1,8 @@
 diff --git a/apps/desktop/src/browser-guests.ts b/apps/desktop/src/browser-guests.ts
-index c3f0b10e..304f0dc5 100644
+index c3f0b10..0b23f8d 100644
 --- a/apps/desktop/src/browser-guests.ts
 +++ b/apps/desktop/src/browser-guests.ts
-@@ -1,9 +1,190 @@
+@@ -1,9 +1,202 @@
  /** Main-process ownership and fixed isolation policy for Sidebar webview guests. */
  import { randomUUID } from 'node:crypto'
 +import { join } from 'node:path'
@@ -25,7 +25,10 @@ index c3f0b10e..304f0dc5 100644
 +const COMMISSION_PERSISTENT_PARTITION = 'persist:dsh-commission'
 +const COMMISSION_ORIGIN = 'https://commission.ciqtek.com'
 +
-+const RECRUIT_PERSISTENT_PARTITION = /^persist:dsh-recruit-(zhiyu|liepin|boss|zhilian|51job|beisen)$/
++export const RECRUIT_PERSISTENT_PARTITION =
++  /^persist:dsh-recruit-(zhiyu|beisen|(?:liepin|boss|zhilian|51job)(?:-[a-z0-9][a-z0-9-]{0,23})?)$/
++export const RECRUIT_REMOVABLE_SLOT_PARTITION =
++  /^persist:dsh-recruit-(liepin|boss|zhilian|51job)-[a-z0-9][a-z0-9-]{0,23}$/
 +
 +function isPersistentIsolatedPartition(partition: string): boolean {
 +  return RECRUIT_PERSISTENT_PARTITION.test(partition) || partition === COMMISSION_PERSISTENT_PARTITION
@@ -51,12 +54,21 @@ index c3f0b10e..304f0dc5 100644
 +  return cleaned.length > 0 && cleaned.length <= 180 ? cleaned : 'commission-export'
 +}
 +
-+const RECRUIT_SNAPSHOT_PARTITION_DOMAINS: Readonly<Record<string, string>> = {
-+  'persist:dsh-recruit-liepin': 'liepin.com',
-+  'persist:dsh-recruit-boss': 'zhipin.com',
-+  'persist:dsh-recruit-zhilian': 'zhaopin.com',
-+  'persist:dsh-recruit-51job': '51job.com',
-+  'persist:dsh-recruit-beisen': 'italent.cn',
++const RECRUIT_PLATFORM_ROOT_DOMAINS: Readonly<Record<string, string>> = {
++  liepin: 'liepin.com',
++  boss: 'zhipin.com',
++  zhilian: 'zhaopin.com',
++  '51job': '51job.com',
++  beisen: 'italent.cn',
++}
++
++export function resolveRecruitSnapshotDomain(partition: string): string | undefined {
++  if (!RECRUIT_PERSISTENT_PARTITION.test(partition)) return undefined
++  const suffix = partition.slice('persist:dsh-recruit-'.length)
++  if (suffix === 'zhiyu') return undefined
++  if (suffix === 'beisen') return RECRUIT_PLATFORM_ROOT_DOMAINS.beisen
++  const match = /^(liepin|boss|zhilian|51job)(?:-[a-z0-9][a-z0-9-]{0,23})?$/.exec(suffix)
++  return match ? RECRUIT_PLATFORM_ROOT_DOMAINS[match[1]] : undefined
 +}
 +
 +/** Hardcoded, parameter-free, read-only metadata probe for cloud.italent.cn. Never reads storage or DOM secrets. */
@@ -194,7 +206,7 @@ index c3f0b10e..304f0dc5 100644
  interface GuestLease {
    readonly owner: WebContents
    readonly partition: string
-@@ -21,7 +202,8 @@ export class DesktopBrowserGuests {
+@@ -21,7 +214,8 @@ export class DesktopBrowserGuests {
    constructor(private readonly hostUrl: () => string | undefined) {}
  
    /**
@@ -204,7 +216,7 @@ index c3f0b10e..304f0dc5 100644
     * @param owner - authenticated primary application WebContents.
     * @param workspace - workspace identity received over IPC.
     * @returns opaque lease and the partition approved for it.
-@@ -32,8 +214,10 @@ export class DesktopBrowserGuests {
+@@ -32,8 +226,10 @@ export class DesktopBrowserGuests {
      }
      let partition = this.partitions.get(workspace)
      if (partition === undefined) {
@@ -217,7 +229,7 @@ index c3f0b10e..304f0dc5 100644
        this.partitions.set(workspace, partition)
      }
      const lease = randomUUID() as DesktopBrowserLeaseId
-@@ -41,6 +225,77 @@ export class DesktopBrowserGuests {
+@@ -41,6 +237,104 @@ export class DesktopBrowserGuests {
      return { lease, partition }
    }
  
@@ -238,7 +250,7 @@ index c3f0b10e..304f0dc5 100644
 +    const lease = this.leases.get(id as DesktopBrowserLeaseId)
 +    if (lease === undefined) throw new Error('desktop browser: unknown guest lease')
 +    if (lease.owner !== owner) throw new Error('desktop browser: guest belongs to another window')
-+    const rootDomain = RECRUIT_SNAPSHOT_PARTITION_DOMAINS[lease.partition]
++    const rootDomain = resolveRecruitSnapshotDomain(lease.partition)
 +    if (rootDomain === undefined) {
 +      throw new Error('desktop browser: partition is not allowed for session snapshot')
 +    }
@@ -292,10 +304,37 @@ index c3f0b10e..304f0dc5 100644
 +    }
 +  }
 +
++  /**
++   * Clear storage data and drop cached partition state for a removable non-default recruiting
++   * account slot partition that currently has no active guest lease.
++   * Hard-rejects default platform partitions, beisen, zhiyu, commission, and active leases.
++   * @param _owner - authenticated IPC sender.
++   * @param partition - persistent recruiting slot partition name.
++   */
++  async clearPartition(_owner: WebContents, partition: unknown): Promise<void> {
++    if (typeof partition !== 'string' || !RECRUIT_REMOVABLE_SLOT_PARTITION.test(partition)) {
++      throw new Error('desktop browser: partition is not removable')
++    }
++    for (const lease of this.leases.values()) {
++      if (lease.partition === partition) {
++        throw new Error('desktop browser: partition has an active guest lease')
++      }
++    }
++    const browserSession = session.fromPartition(partition)
++    if (typeof browserSession.clearStorageData === 'function') {
++      await browserSession.clearStorageData()
++    }
++    for (const [workspaceKey, mappedPartition] of this.partitions.entries()) {
++      if (mappedPartition === partition) {
++        this.partitions.delete(workspaceKey)
++      }
++    }
++  }
++
    /**
     * Release only a lease issued to this application window; workspace storage survives.
     * @param owner - authenticated IPC sender.
-@@ -90,6 +345,11 @@ export class DesktopBrowserGuests {
+@@ -90,6 +384,11 @@ export class DesktopBrowserGuests {
          devTools: !app.isPackaged,
        })
        params.httpreferrer = ''
@@ -307,7 +346,7 @@ index c3f0b10e..304f0dc5 100644
      })
      owner.on('did-attach-webview', (_event, guest) => {
        let attachedLease: DesktopBrowserLeaseId | undefined
-@@ -105,6 +365,10 @@ export class DesktopBrowserGuests {
+@@ -105,6 +404,10 @@ export class DesktopBrowserGuests {
          }
          lease.guest = guest
          attachedLease = id
@@ -318,7 +357,7 @@ index c3f0b10e..304f0dc5 100644
          lease.releaseInput = attachInput(guest, id)
          guest.once('destroyed', () => { lease.releaseInput?.(); this.leases.delete(id) })
        })
-@@ -138,12 +402,46 @@ export class DesktopBrowserGuests {
+@@ -138,12 +441,46 @@ export class DesktopBrowserGuests {
      owner.once('destroyed', releaseAll)
    }
  
@@ -368,19 +407,20 @@ index c3f0b10e..304f0dc5 100644
        const url = new URL(details.url)
        const network = ['http:', 'https:', 'ws:', 'wss:'].includes(url.protocol)
 diff --git a/apps/desktop/src/ipc.ts b/apps/desktop/src/ipc.ts
-index d763e90f..c54fa69b 100644
+index d763e90..6c2caa3 100644
 --- a/apps/desktop/src/ipc.ts
 +++ b/apps/desktop/src/ipc.ts
-@@ -26,6 +26,7 @@ export const DESKTOP_IPC = {
+@@ -26,6 +26,8 @@ export const DESKTOP_IPC = {
    bootFailed: 'dsh-desktop:boot-failed',
    browserAcquire: 'dsh-desktop:browser-acquire',
    browserRelease: 'dsh-desktop:browser-release',
 +  browserReadSessionSnapshot: 'dsh-desktop:browser-read-session-snapshot',
++  browserClearPartition: 'dsh-desktop:browser-clear-partition',
    browserOpenRequested: 'dsh-desktop:browser-open-requested',
    directoryPick: 'dsh-desktop:directory-pick',
    fileDragPrepare: 'dsh-desktop:file-drag-prepare',
 diff --git a/apps/desktop/src/main.ts b/apps/desktop/src/main.ts
-index 8453e33d..370fae2e 100644
+index 8453e33..bb41de2 100644
 --- a/apps/desktop/src/main.ts
 +++ b/apps/desktop/src/main.ts
 @@ -7,8 +7,9 @@ import { DesktopUpdateSettings, type DesktopUpdateConfigVersion } from './update
@@ -431,7 +471,7 @@ index 8453e33d..370fae2e 100644
        })
        if (backend.host !== undefined) await openInitialWindow()
        if (backend.host !== undefined) updateJournal?.action('workspace-ready')
-@@ -884,6 +910,10 @@ async function main(): Promise<void> {
+@@ -884,6 +910,14 @@ async function main(): Promise<void> {
      assertProductSender(event)
      return browserGuests.release(event.sender, lease)
    })
@@ -439,11 +479,15 @@ index 8453e33d..370fae2e 100644
 +    assertProductSender(event)
 +    return browserGuests.readSessionSnapshot(event.sender, lease, allowedDomains)
 +  })
++  ipcMain.handle(DESKTOP_IPC.browserClearPartition, (event, partition: unknown) => {
++    assertProductSender(event)
++    return browserGuests.clearPartition(event.sender, partition)
++  })
  
    session.defaultSession.webRequest.onBeforeSendHeaders({ urls: ['ws://127.0.0.1/*', 'wss://127.0.0.1/*'] }, (details, callback) => {
      if (hostUrl === undefined || hostCookie === undefined || details.webContentsId !== mainWindow?.webContents.id) {
 diff --git a/apps/desktop/src/preload-browser.ts b/apps/desktop/src/preload-browser.ts
-index fadf2f1c..c01ccda8 100644
+index fadf2f1..03d9e5e 100644
 --- a/apps/desktop/src/preload-browser.ts
 +++ b/apps/desktop/src/preload-browser.ts
 @@ -1,6 +1,10 @@
@@ -458,20 +502,21 @@ index fadf2f1c..c01ccda8 100644
  import { DESKTOP_IPC } from './ipc.ts'
  
  /** @returns browser operations that expose neither IPC nor Electron objects. */
-@@ -19,6 +23,8 @@ export function createDesktopBrowserBridge(): DesktopBrowserBridge {
+@@ -19,6 +23,9 @@ export function createDesktopBrowserBridge(): DesktopBrowserBridge {
    return {
      acquire: workspace => ipcRenderer.invoke(DESKTOP_IPC.browserAcquire, workspace) as ReturnType<DesktopBrowserBridge['acquire']>,
      release: lease => ipcRenderer.invoke(DESKTOP_IPC.browserRelease, lease) as Promise<void>,
 +    readSessionSnapshot: (lease, allowedDomains) =>
 +      ipcRenderer.invoke(DESKTOP_IPC.browserReadSessionSnapshot, lease, allowedDomains) as Promise<DesktopBrowserSessionSnapshot>,
++    clearPartition: partition => ipcRenderer.invoke(DESKTOP_IPC.browserClearPartition, partition) as Promise<void>,
      onOpenRequested(lease, listener) {
        let callbacks = listeners.get(lease)
        if (callbacks === undefined) { callbacks = new Set(); listeners.set(lease, callbacks) }
 diff --git a/packages/client/ui-sidebar-browser/src/types.ts b/packages/client/ui-sidebar-browser/src/types.ts
-index 932211e1..5fbd2ff2 100644
+index 932211e..e4d5d80 100644
 --- a/packages/client/ui-sidebar-browser/src/types.ts
 +++ b/packages/client/ui-sidebar-browser/src/types.ts
-@@ -16,12 +16,53 @@ export interface DesktopBrowserOpenRequest {
+@@ -16,12 +16,59 @@ export interface DesktopBrowserOpenRequest {
    readonly url: string
  }
  
@@ -522,6 +567,12 @@ index 932211e1..5fbd2ff2 100644
 +    lease: DesktopBrowserLeaseId,
 +    allowedDomains: readonly string[],
 +  ): Promise<DesktopBrowserSessionSnapshot>
++  /**
++   * Clear storage for an idle, removable non-default recruiting account slot partition.
++   * Hard-rejects default platform partitions, beisen, zhiyu, commission, and partitions with active leases.
++   * @param partition - persistent recruiting slot partition name.
++   */
++  clearPartition?(partition: string): Promise<void>
    /** @param lease - originating guest. @param listener - approved URL consumer. @returns unsubscribe callback. */
    onOpenRequested(lease: DesktopBrowserLeaseId, listener: (url: string) => void): () => void
  }

@@ -1479,4 +1479,189 @@ describe('EmbeddedRecruitingSuiteOverlay & 6-tab keep-alive / URL memory / Home 
     expect(riskNotice).not.toBeNull()
     expect(riskNotice?.textContent).toContain(ANTI_RISK_DEVICE_HYGIENE_NOTICE)
   })
+
+  it('supports multi-account slot switching with keepalive webviews, auto real-name display, independent AI lock, and confirmed partition cleanup', async () => {
+    const slot1Status = makeChannelStatus('boss', {
+      accountSlotId: 'default',
+      accountSlotLabel: '主账号',
+      slotKey: 'boss:default',
+      accountName: '陈锦',
+      accountId: 'boss-real-chenjin'
+    })
+    const slot2Status = makeChannelStatus('boss', {
+      accountSlotId: 'slot-2',
+      accountSlotLabel: '陈帆（招聘组）',
+      slotKey: 'boss:slot-2',
+      accountName: '陈帆',
+      accountId: 'boss-real-chenfan'
+    })
+
+    let slotsState = [
+      {
+        platform: 'boss' as const,
+        accountId: 'default',
+        slotKey: 'boss:default' as const,
+        label: '主账号',
+        labelCustomized: false,
+        isDefault: true,
+        createdAt: '2026-12-10T03:00:00Z',
+        partition: 'persist:dsh-recruit-boss',
+        state: 'human_gui' as const,
+        accountName: '陈锦',
+        remoteAccountId: 'boss-real-chenjin',
+        companyName: 'CIQTEK',
+        isAiRunning: false,
+        hasHold: false,
+        syncedJobCount: 2,
+        status: slot1Status
+      },
+      {
+        platform: 'boss' as const,
+        accountId: 'slot-2',
+        slotKey: 'boss:slot-2' as const,
+        label: '陈帆（招聘组）',
+        labelCustomized: true,
+        isDefault: false,
+        createdAt: '2026-12-10T03:01:00Z',
+        partition: 'persist:dsh-recruit-boss-slot-2',
+        state: 'human_gui' as const,
+        accountName: '陈帆',
+        remoteAccountId: 'boss-real-chenfan',
+        companyName: 'CIQTEK',
+        isAiRunning: false,
+        hasHold: false,
+        syncedJobCount: 1,
+        status: slot2Status
+      }
+    ]
+
+    const deleteChannelAccount = vi.fn(async (_platform: PlatformId, accountId: string) => {
+      slotsState = slotsState.filter((s) => s.accountId !== accountId)
+      return {
+        removed: {
+          platform: 'boss' as const,
+          accountId,
+          slotKey: `boss:${accountId}` as const,
+          label: '陈帆（招聘组）',
+          isDefault: false,
+          createdAt: '2026-12-10T03:01:00Z',
+          partition: `persist:dsh-recruit-boss-${accountId}`,
+          workspaceDir: '/tmp/boss/slot-2',
+          sessionPath: '/tmp/boss/slot-2/session.json'
+        },
+        partition: `persist:dsh-recruit-boss-${accountId}`,
+        remainingCount: slotsState.length
+      }
+    })
+
+    const { apiClient } = createMockApiClient({
+      channelStatuses: { boss: slot1Status }
+    })
+    ;(apiClient as unknown as Record<string, unknown>).listChannelAccounts = vi.fn(async () => ({
+      byPlatform: {
+        liepin: [],
+        boss: slotsState,
+        zhilian: [],
+        '51job': []
+      },
+      slots: slotsState
+    }))
+    ;(apiClient as unknown as Record<string, unknown>).createChannelAccount = vi.fn()
+    ;(apiClient as unknown as Record<string, unknown>).updateChannelAccount = vi.fn()
+    ;(apiClient as unknown as Record<string, unknown>).deleteChannelAccount = deleteChannelAccount
+
+    const { bridge } = createMockBrowserBridge()
+    const clearPartition = vi.fn(async () => ({ ok: true }))
+    bridge.clearPartition = clearPartition
+
+    await act(async () => {
+      root = createRoot(mountContainer as unknown as Element)
+      root.render(
+        createElement(ChannelBrowserTab, {
+          apiClient,
+          browserBridge: bridge,
+          isActive: true,
+          singlePlatform: 'boss'
+        })
+      )
+      await flushMicrotasks()
+      await flushMicrotasks()
+    })
+
+    // 1. Auto real-name display (Polish #4): default slot has labelCustomized=false -> renders real accountName "陈锦"
+    const pill1 = mountContainer!.querySelector('[data-testid="channel-account-pill-boss:default"]')
+    const pill2 = mountContainer!.querySelector('[data-testid="channel-account-pill-boss:slot-2"]')
+    expect(pill1?.textContent).toContain('陈锦')
+    expect(pill2?.textContent).toContain('陈帆（招聘组）')
+    expect(fakeWin.document.createdWebviews).toHaveLength(1)
+    expect(fakeWin.document.createdWebviews[0]?.getAttribute('partition')).toBe(
+      'persist:dsh-recruit-boss'
+    )
+
+    // 2. Switch to slot-2 -> mounts second webview with slot-2 partition while keeping slot-1 webview alive
+    await act(async () => {
+      pill2!.dispatchEvent(new FakeEvent('click', { bubbles: true }))
+      await flushMicrotasks()
+      await flushMicrotasks()
+    })
+    expect(fakeWin.document.createdWebviews).toHaveLength(2)
+    expect(fakeWin.document.createdWebviews[1]?.getAttribute('partition')).toBe(
+      'persist:dsh-recruit-boss-slot-2'
+    )
+
+    // 3. Emit SSE locking ONLY boss:default -> slot-2 remains completely unlocked!
+    const es = FakeEventSource.instances[FakeEventSource.instances.length - 1]
+    expect(es).toBeDefined()
+    await act(async () => {
+      es!.emit(
+        'status',
+        makeChannelStatus('boss', {
+          accountSlotId: 'default',
+          accountSlotLabel: '主账号',
+          slotKey: 'boss:default',
+          accountName: '陈锦',
+          state: 'ai_running',
+          officialViewLocked: true,
+          sessionTurnActive: true,
+          aiStartedAt: '2026-12-10T03:05:00Z'
+        })
+      )
+      await flushMicrotasks()
+    })
+
+    // Active pane is slot-2 -> no lock overlay on slot-2!
+    expect(mountContainer!.querySelector('[data-testid="boss:slot-2-ai-lock-overlay"]')).toBeNull()
+
+    // Switch back to default -> default pane displays lock overlay while slot-2 stays mounted in background
+    await act(async () => {
+      pill1!.dispatchEvent(new FakeEvent('click', { bubbles: true }))
+      await flushMicrotasks()
+    })
+    expect(mountContainer!.querySelector('[data-testid="boss-ai-lock-overlay"]')).not.toBeNull()
+    expect(fakeWin.document.createdWebviews).toHaveLength(2)
+
+    // 4. Switch to unlocked slot-2, click remove -> confirmation modal -> confirm removes slot & calls clearPartition
+    await act(async () => {
+      pill2!.dispatchEvent(new FakeEvent('click', { bubbles: true }))
+      await flushMicrotasks()
+    })
+    const removeBtn = mountContainer!.querySelector('[data-testid="remove-account-btn-boss:slot-2"]')
+    expect(removeBtn).not.toBeNull()
+    await act(async () => {
+      removeBtn!.dispatchEvent(new FakeEvent('click', { bubbles: true }))
+      await flushMicrotasks()
+    })
+    const confirmModal = mountContainer!.querySelector('[data-testid="remove-account-confirm-modal"]')
+    expect(confirmModal).not.toBeNull()
+    const confirmBtn = mountContainer!.querySelector('[data-testid="confirm-remove-account-btn"]')
+    expect(confirmBtn).not.toBeNull()
+    await act(async () => {
+      confirmBtn!.dispatchEvent(new FakeEvent('click', { bubbles: true }))
+      await flushMicrotasks()
+      await flushMicrotasks()
+      await new Promise((resolve) => setTimeout(resolve, 160))
+    })
+    expect(deleteChannelAccount).toHaveBeenCalledWith('boss', 'slot-2')
+    expect(clearPartition).toHaveBeenCalledWith('persist:dsh-recruit-boss-slot-2')
+  })
 })

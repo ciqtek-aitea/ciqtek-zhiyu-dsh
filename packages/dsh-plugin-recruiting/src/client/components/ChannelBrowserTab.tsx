@@ -2,20 +2,34 @@ import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react'
 import {
   AlertTriangle,
   Bot,
+  Check,
+  Edit3,
   Hand,
   Home,
   Info,
   Lock,
+  Plus,
   RefreshCw,
   ShieldAlert,
-  Sparkles
+  Sparkles,
+  Star,
+  Trash2,
+  X
 } from 'lucide-react'
-import { DEFAULT_CHANNEL_REGISTRY } from '../../shared/channels.js'
-import type {
-  BrowserSessionSnapshot,
-  ChannelDescriptor,
-  ChannelSessionStatus,
-  PlatformId
+import {
+  buildChannelSlotPartition,
+  DEFAULT_CHANNEL_REGISTRY,
+  makeChannelSlotKey
+} from '../../shared/channels.js'
+import {
+  DEFAULT_ACCOUNT_SLOT_ID,
+  MAX_CHANNEL_ACCOUNT_SLOTS,
+  type BrowserSessionSnapshot,
+  type ChannelAccountSlotStatusView,
+  type ChannelDescriptor,
+  type ChannelSessionStatus,
+  type ChannelSlotKey,
+  type PlatformId
 } from '../../shared/types.js'
 import {
   attachBrowserTabUrlMemory,
@@ -71,20 +85,28 @@ interface ChannelPaneActions {
 
 interface PersistentChannelWebviewPaneProps {
   descriptor: ChannelDescriptor
+  accountId: string
+  slotKey: ChannelSlotKey
+  slotLabel: string
+  partition: string
   visible: boolean
   status?: ChannelSessionStatus
   isAiLocked: boolean
   modeSwitching: boolean
   nowMs: number
   browserBridge?: DesktopBrowserBridge | null
-  onLeaseReady: (platform: PlatformId, lease: string | null) => void
-  onRegisterPaneActions: (platform: PlatformId, actions: ChannelPaneActions | null) => void
-  onTriggerAutoSync: (platform: PlatformId) => Promise<boolean>
-  onTakeOver: (platform: PlatformId) => Promise<void>
+  onLeaseReady: (slotKey: ChannelSlotKey, lease: string | null) => void
+  onRegisterPaneActions: (slotKey: ChannelSlotKey, actions: ChannelPaneActions | null) => void
+  onTriggerAutoSync: (platform: PlatformId, accountId: string) => Promise<boolean>
+  onTakeOver: (platform: PlatformId, accountId: string) => Promise<void>
 }
 
 function PersistentChannelWebviewPane({
   descriptor,
+  accountId,
+  slotKey,
+  slotLabel,
+  partition,
   visible,
   status,
   isAiLocked,
@@ -201,14 +223,14 @@ function PersistentChannelWebviewPane({
     let urlMemoryHandle: BrowserTabUrlMemoryHandle | null = null
 
     void browserBridge
-      .acquire(descriptor.partition)
+      .acquire(partition)
       .then((reservation) => {
         if (!mounted) {
           void browserBridge.release?.(reservation.lease)
           return
         }
         acquiredLease = reservation.lease
-        onLeaseReadyRef.current(descriptor.platform, reservation.lease)
+        onLeaseReadyRef.current(slotKey, reservation.lease)
 
         const webview = document.createElement('webview') as unknown as WebviewElementLike
         webview.dataset.sidebarBrowserFrame = 'webview'
@@ -229,7 +251,8 @@ function PersistentChannelWebviewPane({
           setWebviewState('ready')
           if (webview.loadURL) {
             const rememberedUrl = loadRememberedBrowserUrl(descriptor.platform, {
-              allowedDomains: allowedDomainsRef.current
+              allowedDomains: allowedDomainsRef.current,
+              accountId
             })
             const initialUrl = resolveChannelInitialUrl(
               {
@@ -256,17 +279,18 @@ function PersistentChannelWebviewPane({
             typeof browserBridge.readSessionSnapshot === 'function' &&
             !isAiLockedRef.current &&
             shouldTriggerAutoSync(statusRef.current),
-          onTriggerSync: () => onTriggerAutoSyncRef.current(descriptor.platform)
+          onTriggerSync: () => onTriggerAutoSyncRef.current(descriptor.platform, accountId)
         })
         autoSyncHandleRef.current = autoSyncHandle
 
         urlMemoryHandle = attachBrowserTabUrlMemory({
           channel: descriptor.platform,
+          accountId,
           webview,
           allowedDomains: allowedDomainsRef.current
         })
 
-        onRegisterPaneActionsRef.current(descriptor.platform, {
+        onRegisterPaneActionsRef.current(slotKey, {
           navigateHome: () => {
             if (!mounted || isAiLockedRef.current) return
             autoSyncHandleRef.current?.cancelPending()
@@ -290,7 +314,7 @@ function PersistentChannelWebviewPane({
 
     return () => {
       mounted = false
-      onRegisterPaneActionsRef.current(descriptor.platform, null)
+      onRegisterPaneActionsRef.current(slotKey, null)
       if (urlMemoryHandle) {
         urlMemoryHandle.dispose()
         urlMemoryHandle = null
@@ -313,21 +337,34 @@ function PersistentChannelWebviewPane({
       webviewRef.current = null
       if (acquiredLease) {
         void browserBridge.release?.(acquiredLease)
-        onLeaseReadyRef.current(descriptor.platform, null)
+        onLeaseReadyRef.current(slotKey, null)
       }
     }
   }, [
     browserBridge,
     descriptor.platform,
-    descriptor.partition,
+    accountId,
+    slotKey,
+    partition,
     descriptor.homeUrl,
     descriptor.loginUrl,
     descriptor.label
   ])
 
+  const isDefaultSlot = accountId === DEFAULT_ACCOUNT_SLOT_ID
+  const paneTestId = isDefaultSlot
+    ? `channel-pane-${descriptor.platform}`
+    : `channel-pane-${slotKey}`
+  const lockOverlayTestId = isDefaultSlot
+    ? descriptor.platform === 'liepin'
+      ? 'liepin-ai-lock-overlay'
+      : `${descriptor.platform}-ai-lock-overlay`
+    : `${slotKey}-ai-lock-overlay`
+
   return (
     <div
-      data-testid={`channel-pane-${descriptor.platform}`}
+      data-testid={paneTestId}
+      data-slot-key={slotKey}
       aria-hidden={!visible}
       inert={!visible}
       style={{
@@ -351,7 +388,7 @@ function PersistentChannelWebviewPane({
         <div className="flex h-full flex-col items-center justify-center p-6 text-center">
           <div className="max-w-md space-y-2.5 rounded-lg border border-border-default bg-bg-subtle p-5">
             <div className="text-[13.5px] font-semibold text-text-primary">
-              {descriptor.label}常驻官方浏览器（{descriptor.partition}）
+              {descriptor.label}常驻官方浏览器（{partition}）
             </div>
             {webviewError && (
               <div className="rounded border border-status-danger-border bg-status-danger-bg px-2.5 py-1.5 text-[11.5px] text-status-danger">
@@ -367,6 +404,7 @@ function PersistentChannelWebviewPane({
             </p>
             <div className="rounded-md border border-border-subtle bg-bg-canvas p-2.5 text-left text-[11.5px] text-text-secondary">
               <div>当前渠道状态：{controlStateLabel(status?.state ?? 'logged_out')}</div>
+              <div>当前账号槽位：{slotLabel}</div>
               {status?.accountName && (
                 <div className="mt-1">
                   已核{descriptor.shortLabel}账号：{status.accountName}
@@ -384,11 +422,8 @@ function PersistentChannelWebviewPane({
       {/* AI Running DOM Lock Overlay (Full-coverage z-30 barrier: blocks ALL human interaction without destroying webview!) */}
       {isAiLocked && (
         <div
-          data-testid={
-            descriptor.platform === 'liepin'
-              ? 'liepin-ai-lock-overlay'
-              : `${descriptor.platform}-ai-lock-overlay`
-          }
+          data-testid={lockOverlayTestId}
+          data-slot-key={slotKey}
           tabIndex={0}
           onMouseDown={(e) => {
             e.preventDefault()
@@ -413,11 +448,14 @@ function PersistentChannelWebviewPane({
             <div className="space-y-1">
               <div className="flex items-center justify-center gap-1.5 text-[14px] font-semibold text-text-primary">
                 <Lock className="h-3.5 w-3.5 shrink-0 text-accent-ai" />
-                <span>AI 正在托管操作{descriptor.label}（界面已锁定，防人机并发风控）</span>
+                <span>
+                  AI 正在托管操作{descriptor.label}
+                  {!isDefaultSlot ? ` · ${slotLabel}` : ''}（界面已锁定，防人机并发风控）
+                </span>
               </div>
               <p className="text-[12px] leading-relaxed text-text-secondary">
                 {status?.activeActionLabel ||
-                  `AI 正在串行执行${descriptor.label}寻聘任务，已临时锁定页面点击但保持浏览器常驻不销毁。`}
+                  `AI 正在串行执行${descriptor.label}寻聘任务，已临时锁定当前账号页面但保持浏览器常驻不销毁（不影响同平台其他账号操作）。`}
               </p>
             </div>
             <div className="font-mono tabular-nums rounded-md bg-bg-subtle py-1.5 text-[12px] text-accent-ai">
@@ -425,7 +463,11 @@ function PersistentChannelWebviewPane({
             </div>
             {status?.sessionTurnActive ? (
               <div
-                data-testid={`${descriptor.platform}-session-turn-locked-notice`}
+                data-testid={
+                  isDefaultSlot
+                    ? `${descriptor.platform}-session-turn-locked-notice`
+                    : `${slotKey}-session-turn-locked-notice`
+                }
                 className="rounded-md border border-accent-ai-border/70 bg-accent-ai-soft/70 px-3 py-2 text-[11.5px] font-medium text-accent-ai"
               >
                 AI 会话运行中，禁止人工接管 · 会话结束后将自动解除锁定恢复人工模式
@@ -435,7 +477,7 @@ function PersistentChannelWebviewPane({
                 type="button"
                 disabled={modeSwitching}
                 onMouseDown={(e) => e.stopPropagation()}
-                onClick={() => void onTakeOver(descriptor.platform)}
+                onClick={() => void onTakeOver(descriptor.platform, accountId)}
                 className="inline-flex h-[32px] items-center justify-center gap-1.5 rounded-md bg-action-primary-bg px-4 text-[12.5px] font-medium text-action-primary-text hover:bg-action-primary-hover disabled:opacity-50"
               >
                 <Hand className="h-3.5 w-3.5" />
@@ -447,6 +489,65 @@ function PersistentChannelWebviewPane({
       )}
     </div>
   )
+}
+
+function resolveSlotDisplayName(
+  slot: Pick<ChannelAccountSlotStatusView, 'label' | 'labelCustomized' | 'accountName'>,
+  status?: ChannelSessionStatus
+): string {
+  const realName = status?.accountName?.trim() || slot.accountName?.trim() || ''
+  if (slot.labelCustomized === true) {
+    return slot.label
+  }
+  return realName || slot.label
+}
+
+function synthesizeDefaultSlotView(
+  platform: PlatformId,
+  status?: ChannelSessionStatus
+): ChannelAccountSlotStatusView {
+  const slotKey = makeChannelSlotKey(platform, DEFAULT_ACCOUNT_SLOT_ID)
+  const partition = status?.partition || buildChannelSlotPartition(platform, DEFAULT_ACCOUNT_SLOT_ID)
+  const effectiveStatus: ChannelSessionStatus = status ?? {
+    platform,
+    slotId: DEFAULT_ACCOUNT_SLOT_ID,
+    slotKey,
+    accountLabel: '主账号',
+    partition,
+    isDefault: true,
+    state: 'logged_out',
+    accountName: null,
+    accountId: null,
+    companyName: null,
+    quotaSummary: null,
+    interventionReason: null,
+    interventionCode: null,
+    aiStartedAt: null,
+    lastSyncedAt: null,
+    officialViewLocked: false,
+    protocolAllowed: false,
+    sessionTurnActive: false,
+    updatedAt: new Date(0).toISOString()
+  }
+  return {
+    platform,
+    accountId: DEFAULT_ACCOUNT_SLOT_ID,
+    slotKey,
+    label: status?.accountLabel || '主账号',
+    isDefault: true,
+    createdAt: effectiveStatus.updatedAt,
+    partition,
+    state: effectiveStatus.state,
+    accountName: effectiveStatus.accountName,
+    remoteAccountId: effectiveStatus.accountId,
+    companyName: effectiveStatus.companyName,
+    isAiRunning:
+      effectiveStatus.state === 'ai_running' ||
+      effectiveStatus.state === 'syncing_to_ai' ||
+      effectiveStatus.state === 'pausing_ai',
+    hasHold: effectiveStatus.state === 'intervention_required',
+    status: effectiveStatus
+  }
 }
 
 export function ChannelBrowserTab({
@@ -462,27 +563,47 @@ export function ChannelBrowserTab({
     singlePlatform ?? initialPlatform
   )
   const activePlatform: PlatformId = singlePlatform ?? selectedPlatform
-  // NEVER preload `'liepin'` or any locked platform: only mount a platform's `<webview>`
-  // after channel statuses are loaded AND that platform is NOT AI-locked / active in a turn!
-  const [visitedPlatforms, setVisitedPlatforms] = useState<Set<PlatformId>>(
-    () => new Set<PlatformId>()
+  // NEVER preload any locked slot: only mount a slot's `<webview>`
+  // after channel statuses are loaded AND that slot is NOT AI-locked / active in a turn!
+  const [visitedSlots, setVisitedSlots] = useState<Set<ChannelSlotKey>>(
+    () => new Set<ChannelSlotKey>()
   )
   const [statusLoaded, setStatusLoaded] = useState(false)
   const [sseDegraded, setSseDegraded] = useState(false)
   const [descriptors, setDescriptors] = useState<readonly ChannelDescriptor[]>(
     DEFAULT_CHANNEL_REGISTRY
   )
-  const [statusMap, setStatusMap] = useState<Partial<Record<PlatformId, ChannelSessionStatus>>>({})
-  const [syncingPlatform, setSyncingPlatform] = useState<PlatformId | null>(null)
+  const [slotStatusMap, setSlotStatusMap] = useState<
+    Partial<Record<ChannelSlotKey, ChannelSessionStatus>>
+  >({})
+  const [slotsByPlatform, setSlotsByPlatform] = useState<
+    Partial<Record<PlatformId, ChannelAccountSlotStatusView[]>>
+  >({})
+  const [selectedAccountByPlatform, setSelectedAccountByPlatform] = useState<
+    Partial<Record<PlatformId, string>>
+  >({})
+  const [syncingSlotKey, setSyncingSlotKey] = useState<ChannelSlotKey | null>(null)
   const [modeSwitching, setModeSwitching] = useState(false)
   const [actionError, setActionError] = useState<string | null>(null)
-  const [autoSyncHints, setAutoSyncHints] = useState<Partial<Record<PlatformId, string | null>>>({})
+  const [autoSyncHints, setAutoSyncHints] = useState<Partial<Record<ChannelSlotKey, string | null>>>(
+    {}
+  )
   const [nowMs, setNowMs] = useState(() => Date.now())
 
-  const leasesRef = useRef<Partial<Record<PlatformId, string>>>({})
-  const paneActionsRef = useRef<Partial<Record<PlatformId, ChannelPaneActions>>>({})
-  const syncingSetRef = useRef<Set<PlatformId>>(new Set())
-  const statusMapRef = useRef<Partial<Record<PlatformId, ChannelSessionStatus>>>({})
+  // Lightweight inline slot CRUD states
+  const [addingAccount, setAddingAccount] = useState(false)
+  const [newAccountLabel, setNewAccountLabel] = useState('')
+  const [slotMutating, setSlotMutating] = useState(false)
+  const [renamingSlotKey, setRenamingSlotKey] = useState<ChannelSlotKey | null>(null)
+  const [renameDraft, setRenameDraft] = useState('')
+  const [confirmRemoveSlot, setConfirmRemoveSlot] = useState<ChannelAccountSlotStatusView | null>(
+    null
+  )
+
+  const leasesRef = useRef<Partial<Record<ChannelSlotKey, string>>>({})
+  const paneActionsRef = useRef<Partial<Record<ChannelSlotKey, ChannelPaneActions>>>({})
+  const syncingSetRef = useRef<Set<ChannelSlotKey>>(new Set())
+  const slotStatusMapRef = useRef<Partial<Record<ChannelSlotKey, ChannelSessionStatus>>>({})
   const isActiveRef = useRef(isActive)
   const wasActiveRef = useRef(isActive)
   const onChannelStatusChangedRef = useRef(onChannelStatusChanged)
@@ -496,18 +617,34 @@ export function ChannelBrowserTab({
   }, [onChannelStatusChanged])
 
   useEffect(() => {
-    statusMapRef.current = statusMap
-  }, [statusMap])
+    slotStatusMapRef.current = slotStatusMap
+  }, [slotStatusMap])
+
+  const getStatusKey = (st: ChannelSessionStatus): ChannelSlotKey =>
+    st.slotKey ?? makeChannelSlotKey(st.platform, st.slotId ?? DEFAULT_ACCOUNT_SLOT_ID)
 
   const refreshChannels = useCallback(async () => {
     try {
-      const res = await apiClient.getChannels()
-      if (res.descriptors?.length) setDescriptors(res.descriptors)
-      const nextMap: Partial<Record<PlatformId, ChannelSessionStatus>> = {}
-      for (const s of res.statuses) {
-        nextMap[s.platform] = s
+      const [channelsRes, accountsRes] = await Promise.all([
+        apiClient.getChannels(),
+        apiClient.listChannelAccounts ? apiClient.listChannelAccounts().catch(() => null) : Promise.resolve(null)
+      ])
+      if (channelsRes.descriptors?.length) setDescriptors(channelsRes.descriptors)
+      const nextMap: Partial<Record<ChannelSlotKey, ChannelSessionStatus>> = {}
+      const statusList =
+        Array.isArray(channelsRes.slotStatuses) && channelsRes.slotStatuses.length > 0
+          ? channelsRes.slotStatuses
+          : channelsRes.statuses
+      for (const s of statusList) {
+        nextMap[getStatusKey(s)] = s
       }
-      setStatusMap(nextMap)
+      if (accountsRes?.byPlatform) {
+        setSlotsByPlatform(accountsRes.byPlatform)
+        for (const view of accountsRes.slots ?? []) {
+          nextMap[view.slotKey] = view.status
+        }
+      }
+      setSlotStatusMap(nextMap)
     } catch {
       // Non-fatal in preview mode
     } finally {
@@ -519,6 +656,8 @@ export function ChannelBrowserTab({
     if (singlePlatform) return
     setSelectedPlatform(platform)
     setActionError(null)
+    setAddingAccount(false)
+    setRenamingSlotKey(null)
     void refreshChannels()
   }
 
@@ -546,16 +685,23 @@ export function ChannelBrowserTab({
         const parsed = JSON.parse(String(event.data || '{}')) as {
           descriptors?: ChannelDescriptor[]
           statuses?: ChannelSessionStatus[]
+          slotStatuses?: ChannelSessionStatus[]
         }
         if (parsed.descriptors?.length) {
           setDescriptors(parsed.descriptors)
         }
-        if (Array.isArray(parsed.statuses)) {
-          const nextMap: Partial<Record<PlatformId, ChannelSessionStatus>> = {}
-          for (const st of parsed.statuses) {
-            nextMap[st.platform] = st
+        const incomingStatuses =
+          Array.isArray(parsed.slotStatuses) && parsed.slotStatuses.length > 0
+            ? parsed.slotStatuses
+            : Array.isArray(parsed.statuses)
+              ? parsed.statuses
+              : null
+        if (incomingStatuses) {
+          const nextMap: Partial<Record<ChannelSlotKey, ChannelSessionStatus>> = {}
+          for (const st of incomingStatuses) {
+            nextMap[getStatusKey(st)] = st
           }
-          setStatusMap(nextMap)
+          setSlotStatusMap((prev) => ({ ...prev, ...nextMap }))
           setStatusLoaded(true)
         }
       } catch {
@@ -568,7 +714,8 @@ export function ChannelBrowserTab({
       try {
         const st = JSON.parse(String(event.data || '{}')) as ChannelSessionStatus
         if (!st?.platform) return
-        setStatusMap((prev) => ({ ...prev, [st.platform]: st }))
+        const key = getStatusKey(st)
+        setSlotStatusMap((prev) => ({ ...prev, [key]: st }))
         onChannelStatusChangedRef.current?.(st)
       } catch {
         // Ignore malformed SSE status event
@@ -634,17 +781,45 @@ export function ChannelBrowserTab({
     }
   }, [isActive, refreshChannels])
 
-  const isPlatformLocked = (st?: ChannelSessionStatus): boolean => isChannelLockedStatus(st)
+  const isSlotLocked = (st?: ChannelSessionStatus): boolean => isChannelLockedStatus(st)
 
-  const anyPlatformAiLocked = descriptors.some((d) => isPlatformLocked(statusMap[d.platform]))
-  const anySessionTurnActive = descriptors.some((d) => Boolean(statusMap[d.platform]?.sessionTurnActive))
+  const getPlatformSlots = useCallback(
+    (platform: PlatformId): ChannelAccountSlotStatusView[] => {
+      const configured = slotsByPlatform[platform]
+      if (configured && configured.length > 0) {
+        return configured.map((slot) => {
+          const live = slotStatusMap[slot.slotKey] ?? slot.status
+          return {
+            ...slot,
+            state: live.state,
+            accountName: live.accountName ?? slot.accountName,
+            remoteAccountId: live.accountId ?? slot.remoteAccountId,
+            companyName: live.companyName ?? slot.companyName,
+            isAiRunning:
+              live.state === 'ai_running' ||
+              live.state === 'syncing_to_ai' ||
+              live.state === 'pausing_ai',
+            hasHold: live.state === 'intervention_required',
+            status: live
+          }
+        })
+      }
+      const defaultKey = makeChannelSlotKey(platform, DEFAULT_ACCOUNT_SLOT_ID)
+      return [synthesizeDefaultSlotView(platform, slotStatusMap[defaultKey])]
+    },
+    [slotsByPlatform, slotStatusMap]
+  )
+
+  const allSlotStatuses = Object.values(slotStatusMap).filter(Boolean) as ChannelSessionStatus[]
+  const anySlotAiLocked = allSlotStatuses.some((st) => isSlotLocked(st))
+  const anySessionTurnActive = allSlotStatuses.some((st) => Boolean(st.sessionTurnActive))
 
   useEffect(() => {
-    if (!anyPlatformAiLocked || !isActive) return
+    if (!anySlotAiLocked || !isActive) return
     setNowMs(Date.now())
     const timer = setInterval(() => setNowMs(Date.now()), 1000)
     return () => clearInterval(timer)
-  }, [anyPlatformAiLocked, isActive])
+  }, [anySlotAiLocked, isActive])
 
   // Lightweight 1s insurance sync ONLY while this tab is active so hidden kept-alive tabs never spam polls
   useEffect(() => {
@@ -653,7 +828,7 @@ export function ChannelBrowserTab({
       typeof window !== 'undefined' &&
       (window.location?.protocol === 'dsh-app:' ||
         (typeof navigator !== 'undefined' && /Electron/i.test(navigator.userAgent)))
-    if (!anyPlatformAiLocked && !anySessionTurnActive && !isElectronProtocol) {
+    if (!anySlotAiLocked && !anySessionTurnActive && !isElectronProtocol) {
       return
     }
     const timer = setInterval(() => {
@@ -661,32 +836,37 @@ export function ChannelBrowserTab({
       void refreshChannels()
     }, 1000)
     return () => clearInterval(timer)
-  }, [isActive, anyPlatformAiLocked, anySessionTurnActive, refreshChannels])
+  }, [isActive, anySlotAiLocked, anySessionTurnActive, refreshChannels])
 
-  const handleLeaseReady = useCallback((platform: PlatformId, lease: string | null) => {
+  const handleLeaseReady = useCallback((slotKey: ChannelSlotKey, lease: string | null) => {
     if (lease) {
-      leasesRef.current[platform] = lease
+      leasesRef.current[slotKey] = lease
     } else {
-      delete leasesRef.current[platform]
+      delete leasesRef.current[slotKey]
     }
   }, [])
 
   const handleRegisterPaneActions = useCallback(
-    (platform: PlatformId, actions: ChannelPaneActions | null) => {
+    (slotKey: ChannelSlotKey, actions: ChannelPaneActions | null) => {
       if (actions) {
-        paneActionsRef.current[platform] = actions
+        paneActionsRef.current[slotKey] = actions
       } else {
-        delete paneActionsRef.current[platform]
+        delete paneActionsRef.current[slotKey]
       }
     },
     []
   )
 
   const performOneWaySyncSnapshot = useCallback(
-    async (platform: PlatformId, mode: 'manual' | 'auto'): Promise<boolean> => {
-      const st = statusMapRef.current[platform]
+    async (
+      platform: PlatformId,
+      mode: 'manual' | 'auto',
+      accountId: string = DEFAULT_ACCOUNT_SLOT_ID
+    ): Promise<boolean> => {
+      const slotKey = makeChannelSlotKey(platform, accountId)
+      const st = slotStatusMapRef.current[slotKey]
       if (
-        syncingSetRef.current.has(platform) ||
+        syncingSetRef.current.has(slotKey) ||
         isChannelLockedStatus(st) ||
         !shouldTriggerAutoSync(st)
       ) {
@@ -696,47 +876,53 @@ export function ChannelBrowserTab({
 
       const descriptor =
         descriptors.find((d) => d.platform === platform) ?? DEFAULT_CHANNEL_REGISTRY[0]
+      const partition = st?.partition || buildChannelSlotPartition(platform, accountId)
 
       if (mode === 'manual') {
         setActionError(null)
       }
 
-      syncingSetRef.current.add(platform)
-      setSyncingPlatform(platform)
+      syncingSetRef.current.add(slotKey)
+      setSyncingSlotKey(slotKey)
       try {
         if (!browserBridge?.readSessionSnapshot) {
           throw new Error(
             '当前环境未挂载 DSH Desktop readSessionSnapshot 桥接，请在二开版 DSH Desktop 中执行单向同步。'
           )
         }
-        const lease = leasesRef.current[platform] || descriptor.partition
+        const lease = leasesRef.current[slotKey] || partition
         const snapshot = await browserBridge.readSessionSnapshot(lease, descriptor.allowedDomains)
-        const nextStatus = await apiClient.syncChannelSnapshot(platform, snapshot)
-        setStatusMap((prev) => ({ ...prev, [platform]: nextStatus }))
-        setAutoSyncHints((prev) => ({ ...prev, [platform]: null }))
+        const nextStatus =
+          accountId !== DEFAULT_ACCOUNT_SLOT_ID
+            ? await apiClient.syncChannelSnapshot(platform, snapshot, accountId)
+            : await apiClient.syncChannelSnapshot(platform, snapshot)
+        setSlotStatusMap((prev) => ({ ...prev, [slotKey]: nextStatus }))
+        setAutoSyncHints((prev) => ({ ...prev, [slotKey]: null }))
         setActionError(null)
         onChannelStatusChangedRef.current?.(nextStatus)
         return nextStatus.state === 'human_gui' && Boolean(nextStatus.lastSyncedAt)
       } catch (err) {
+        const errCode = (err as { code?: string })?.code
         const message = (err as Error)?.message || `单向同步${descriptor.label}登录态失败`
-        if (mode === 'manual') {
+        if (mode === 'manual' || errCode === 'DUPLICATE_PLATFORM_ACCOUNT') {
           setActionError(message)
         } else if (isSilentAutoSyncError(err)) {
-          setAutoSyncHints((prev) => ({ ...prev, [platform]: null }))
+          setAutoSyncHints((prev) => ({ ...prev, [slotKey]: null }))
         } else {
-          setAutoSyncHints((prev) => ({ ...prev, [platform]: message }))
+          setAutoSyncHints((prev) => ({ ...prev, [slotKey]: message }))
         }
         return false
       } finally {
-        syncingSetRef.current.delete(platform)
-        setSyncingPlatform((curr) => (curr === platform ? null : curr))
+        syncingSetRef.current.delete(slotKey)
+        setSyncingSlotKey((curr) => (curr === slotKey ? null : curr))
       }
     },
     [apiClient, browserBridge, descriptors]
   )
 
-  const handleAutoSyncForPlatform = useCallback(
-    (platform: PlatformId): Promise<boolean> => performOneWaySyncSnapshot(platform, 'auto'),
+  const handleAutoSyncForSlot = useCallback(
+    (platform: PlatformId, accountId: string): Promise<boolean> =>
+      performOneWaySyncSnapshot(platform, 'auto', accountId),
     [performOneWaySyncSnapshot]
   )
 
@@ -751,52 +937,163 @@ export function ChannelBrowserTab({
 
   const activeDescriptor =
     visibleDescriptors.find((d) => d.platform === activePlatform) ?? visibleDescriptors[0]
-  const activeStatus = statusMap[activePlatform]
-  const activeIsAiLocked = isPlatformLocked(activeStatus)
+  const activePlatformSlots = getPlatformSlots(activePlatform)
+  const activeAccountId = (() => {
+    const selected = selectedAccountByPlatform[activePlatform]
+    if (selected && activePlatformSlots.some((s) => s.accountId === selected)) {
+      return selected
+    }
+    return (
+      activePlatformSlots.find((s) => s.isDefault)?.accountId ??
+      activePlatformSlots[0]?.accountId ??
+      DEFAULT_ACCOUNT_SLOT_ID
+    )
+  })()
+  const activeSlot =
+    activePlatformSlots.find((s) => s.accountId === activeAccountId) ?? activePlatformSlots[0]
+  const activeSlotKey = activeSlot.slotKey
+  const activeSlotDisplayName = resolveSlotDisplayName(activeSlot, slotStatusMap[activeSlotKey])
+  const activeStatus = slotStatusMap[activeSlotKey] ?? activeSlot.status
+  const activeIsAiLocked = isSlotLocked(activeStatus)
   const activeIsManualHumanTakeover =
     activeStatus?.state === 'human_gui' && activeStatus.lockMode === 'manual_human_takeover'
-  const activeSyncing = syncingPlatform === activePlatform
-  const activeAutoSyncHint = autoSyncHints[activePlatform] ?? null
+  const activeSyncing = syncingSlotKey === activeSlotKey
+  const activeAutoSyncHint = autoSyncHints[activeSlotKey] ?? null
   const activeSyncDisplay = formatChannelSyncStatus(
     activePlatform,
     activeStatus,
     activeSyncing,
     activeAutoSyncHint
   )
+  const hasMultipleSlotsOnActivePlatform = activePlatformSlots.length > 1
+  const canManageAccounts = Boolean(apiClient.createChannelAccount)
 
-  // Only mount a platform's `<webview>` once active, status has loaded, AND it is NOT locked by AI!
-  // If a platform was already mounted prior to locking, it stays in `visitedPlatforms` frozen behind z-30 overlay.
+  // Only mount a slot's `<webview>` once active, status has loaded, AND it is NOT locked by AI!
+  // If a slot was already mounted prior to locking, it stays in `visitedSlots` frozen behind z-30 overlay.
   useEffect(() => {
     if (!isActive || !statusLoaded || activeIsAiLocked) return
-    setVisitedPlatforms((prev) => {
-      if (prev.has(activePlatform)) return prev
+    setVisitedSlots((prev) => {
+      if (prev.has(activeSlotKey)) return prev
       const next = new Set(prev)
-      next.add(activePlatform)
+      next.add(activeSlotKey)
       return next
     })
-  }, [activePlatform, isActive, statusLoaded, activeIsAiLocked])
+  }, [activeSlotKey, isActive, statusLoaded, activeIsAiLocked])
+
+  const handleSelectAccountSlot = (platform: PlatformId, accountId: string) => {
+    setSelectedAccountByPlatform((prev) => ({ ...prev, [platform]: accountId }))
+    setActionError(null)
+    setRenamingSlotKey(null)
+  }
+
+  const handleCreateAccountSlot = async () => {
+    if (!apiClient.createChannelAccount || slotMutating) return
+    setSlotMutating(true)
+    setActionError(null)
+    try {
+      const label = newAccountLabel.trim() || undefined
+      const created = await apiClient.createChannelAccount(activePlatform, label ? { label } : {})
+      setAddingAccount(false)
+      setNewAccountLabel('')
+      await refreshChannels()
+      setSelectedAccountByPlatform((prev) => ({ ...prev, [activePlatform]: created.accountId }))
+    } catch (err) {
+      setActionError((err as Error).message || '添加账号槽位失败')
+    } finally {
+      setSlotMutating(false)
+    }
+  }
+
+  const handleRenameSlot = async (slot: ChannelAccountSlotStatusView) => {
+    const nextLabel = renameDraft.trim()
+    if (!apiClient.updateChannelAccount || !nextLabel || slotMutating) {
+      setRenamingSlotKey(null)
+      return
+    }
+    setSlotMutating(true)
+    setActionError(null)
+    try {
+      await apiClient.updateChannelAccount(slot.platform, slot.accountId, { label: nextLabel })
+      setRenamingSlotKey(null)
+      setRenameDraft('')
+      await refreshChannels()
+    } catch (err) {
+      setActionError((err as Error).message || '重命名账号失败')
+    } finally {
+      setSlotMutating(false)
+    }
+  }
+
+  const handleSetDefaultSlot = async (slot: ChannelAccountSlotStatusView) => {
+    if (!apiClient.updateChannelAccount || slot.isDefault || slotMutating) return
+    setSlotMutating(true)
+    setActionError(null)
+    try {
+      await apiClient.updateChannelAccount(slot.platform, slot.accountId, { isDefault: true })
+      await refreshChannels()
+    } catch (err) {
+      setActionError((err as Error).message || '设为默认账号失败')
+    } finally {
+      setSlotMutating(false)
+    }
+  }
+
+  const handleConfirmRemoveSlot = async () => {
+    const target = confirmRemoveSlot
+    if (!target || !apiClient.deleteChannelAccount || slotMutating) return
+    setSlotMutating(true)
+    setActionError(null)
+    try {
+      const res = await apiClient.deleteChannelAccount(target.platform, target.accountId)
+      setConfirmRemoveSlot(null)
+      setSelectedAccountByPlatform((prev) => ({
+        ...prev,
+        [target.platform]: DEFAULT_ACCOUNT_SLOT_ID
+      }))
+      setVisitedSlots((prev) => {
+        if (!prev.has(target.slotKey)) return prev
+        const next = new Set(prev)
+        next.delete(target.slotKey)
+        return next
+      })
+      clearRememberedBrowserUrl(target.platform, { accountId: target.accountId })
+      await refreshChannels()
+      if (browserBridge?.clearPartition && res.partition) {
+        // Defer one tick so unmounted webview finishes releasing its Electron guest lease first
+        setTimeout(() => {
+          void browserBridge.clearPartition?.(res.partition).catch(() => undefined)
+        }, 120)
+      }
+    } catch (err) {
+      setActionError((err as Error).message || '移除账号槽位失败')
+      setConfirmRemoveSlot(null)
+    } finally {
+      setSlotMutating(false)
+    }
+  }
 
   const handleGoHome = () => {
     if (activeIsAiLocked || activeStatus?.sessionTurnActive) return
     setActionError(null)
-    clearRememberedBrowserUrl(activePlatform)
-    paneActionsRef.current[activePlatform]?.navigateHome()
+    clearRememberedBrowserUrl(activePlatform, { accountId: activeAccountId })
+    paneActionsRef.current[activeSlotKey]?.navigateHome()
   }
 
   const handleTakeOver = useCallback(
-    async (platform: PlatformId) => {
+    async (platform: PlatformId, accountId: string = DEFAULT_ACCOUNT_SLOT_ID) => {
       if (modeSwitching) return
       const descriptor =
         descriptors.find((d) => d.platform === platform) ?? DEFAULT_CHANNEL_REGISTRY[0]
+      const slotKey = makeChannelSlotKey(platform, accountId)
       setModeSwitching(true)
       setActionError(null)
       try {
-        const nextStatus = await apiClient.switchChannelMode(
-          platform,
-          'human_gui',
-          `HR 点击立即人工接管，已暂停 AI 工具并解锁${descriptor.label}浏览器`
-        )
-        setStatusMap((prev) => ({ ...prev, [platform]: nextStatus }))
+        const reason = `HR 点击立即人工接管，已暂停 AI 工具并解锁${descriptor.label}浏览器`
+        const nextStatus =
+          accountId !== DEFAULT_ACCOUNT_SLOT_ID
+            ? await apiClient.switchChannelMode(platform, 'human_gui', reason, accountId)
+            : await apiClient.switchChannelMode(platform, 'human_gui', reason)
+        setSlotStatusMap((prev) => ({ ...prev, [slotKey]: nextStatus }))
         onChannelStatusChangedRef.current?.(nextStatus)
       } catch (err) {
         setActionError((err as Error).message || '立即人工接管失败')
@@ -813,15 +1110,22 @@ export function ChannelBrowserTab({
     setActionError(null)
     try {
       if (browserBridge?.readSessionSnapshot) {
-        const lease = leasesRef.current[activePlatform] || activeDescriptor.partition
+        const lease = leasesRef.current[activeSlotKey] || activeSlot.partition
         const snapshot = await browserBridge.readSessionSnapshot(
           lease,
           activeDescriptor.allowedDomains
         )
-        await apiClient.syncChannelSnapshot(activePlatform, snapshot)
+        if (activeAccountId !== DEFAULT_ACCOUNT_SLOT_ID) {
+          await apiClient.syncChannelSnapshot(activePlatform, snapshot, activeAccountId)
+        } else {
+          await apiClient.syncChannelSnapshot(activePlatform, snapshot)
+        }
       }
-      const nextStatus = await apiClient.switchChannelMode(activePlatform, 'ai_running')
-      setStatusMap((prev) => ({ ...prev, [activePlatform]: nextStatus }))
+      const nextStatus =
+        activeAccountId !== DEFAULT_ACCOUNT_SLOT_ID
+          ? await apiClient.switchChannelMode(activePlatform, 'ai_running', undefined, activeAccountId)
+          : await apiClient.switchChannelMode(activePlatform, 'ai_running')
+      setSlotStatusMap((prev) => ({ ...prev, [activeSlotKey]: nextStatus }))
       onChannelStatusChanged?.(nextStatus)
     } catch (err) {
       setActionError(
@@ -837,11 +1141,16 @@ export function ChannelBrowserTab({
     setModeSwitching(true)
     setActionError(null)
     try {
-      const nextStatus = await apiClient.switchChannelMode(
-        activePlatform,
-        'release_human_takeover'
-      )
-      setStatusMap((prev) => ({ ...prev, [activePlatform]: nextStatus }))
+      const nextStatus =
+        activeAccountId !== DEFAULT_ACCOUNT_SLOT_ID
+          ? await apiClient.switchChannelMode(
+              activePlatform,
+              'release_human_takeover',
+              undefined,
+              activeAccountId
+            )
+          : await apiClient.switchChannelMode(activePlatform, 'release_human_takeover')
+      setSlotStatusMap((prev) => ({ ...prev, [activeSlotKey]: nextStatus }))
       onChannelStatusChanged?.(nextStatus)
     } catch (err) {
       setActionError((err as Error).message || '恢复 AI 可用失败')
@@ -860,7 +1169,7 @@ export function ChannelBrowserTab({
       let snapshot: BrowserSessionSnapshot | undefined
       if (browserBridge?.readSessionSnapshot) {
         try {
-          const lease = leasesRef.current[activePlatform] || activeDescriptor.partition
+          const lease = leasesRef.current[activeSlotKey] || activeSlot.partition
           snapshot = await browserBridge.readSessionSnapshot(lease, activeDescriptor.allowedDomains)
         } catch {
           snapshot = undefined
@@ -869,14 +1178,18 @@ export function ChannelBrowserTab({
       if (apiClient.clearChannelStop) {
         const res = await apiClient.clearChannelStop(activePlatform, {
           confirmVerified: true,
-          snapshot
+          snapshot,
+          ...(activeAccountId !== DEFAULT_ACCOUNT_SLOT_ID ? { accountId: activeAccountId } : {})
         })
-        setStatusMap((prev) => ({ ...prev, [activePlatform]: res.status }))
-        setAutoSyncHints((prev) => ({ ...prev, [activePlatform]: null }))
+        setSlotStatusMap((prev) => ({ ...prev, [activeSlotKey]: res.status }))
+        setAutoSyncHints((prev) => ({ ...prev, [activeSlotKey]: null }))
         onChannelStatusChanged?.(res.status)
       } else if (snapshot) {
-        const nextStatus = await apiClient.syncChannelSnapshot(activePlatform, snapshot)
-        setStatusMap((prev) => ({ ...prev, [activePlatform]: nextStatus }))
+        const nextStatus =
+          activeAccountId !== DEFAULT_ACCOUNT_SLOT_ID
+            ? await apiClient.syncChannelSnapshot(activePlatform, snapshot, activeAccountId)
+            : await apiClient.syncChannelSnapshot(activePlatform, snapshot)
+        setSlotStatusMap((prev) => ({ ...prev, [activeSlotKey]: nextStatus }))
         onChannelStatusChanged?.(nextStatus)
       }
     } catch (err) {
@@ -893,7 +1206,7 @@ export function ChannelBrowserTab({
     try {
       let snapshot: BrowserSessionSnapshot | undefined
       if (browserBridge?.readSessionSnapshot) {
-        const lease = leasesRef.current[activePlatform] || activeDescriptor.partition
+        const lease = leasesRef.current[activeSlotKey] || activeSlot.partition
         snapshot = await browserBridge.readSessionSnapshot(
           lease,
           activeDescriptor.allowedDomains
@@ -907,16 +1220,26 @@ export function ChannelBrowserTab({
       if (isStopPause && apiClient.clearChannelStop) {
         await apiClient.clearChannelStop(activePlatform, {
           confirmVerified: true,
-          snapshot
+          snapshot,
+          ...(activeAccountId !== DEFAULT_ACCOUNT_SLOT_ID ? { accountId: activeAccountId } : {})
         })
       } else if (snapshot) {
-        await apiClient.syncChannelSnapshot(activePlatform, snapshot)
+        if (activeAccountId !== DEFAULT_ACCOUNT_SLOT_ID) {
+          await apiClient.syncChannelSnapshot(activePlatform, snapshot, activeAccountId)
+        } else {
+          await apiClient.syncChannelSnapshot(activePlatform, snapshot)
+        }
       }
-      const nextStatus = await apiClient.switchChannelMode(
-        activePlatform,
-        'resume_after_intervention'
-      )
-      setStatusMap((prev) => ({ ...prev, [activePlatform]: nextStatus }))
+      const nextStatus =
+        activeAccountId !== DEFAULT_ACCOUNT_SLOT_ID
+          ? await apiClient.switchChannelMode(
+              activePlatform,
+              'resume_after_intervention',
+              undefined,
+              activeAccountId
+            )
+          : await apiClient.switchChannelMode(activePlatform, 'resume_after_intervention')
+      setSlotStatusMap((prev) => ({ ...prev, [activeSlotKey]: nextStatus }))
       onChannelStatusChanged?.(nextStatus)
     } catch (err) {
       setActionError((err as Error).message || '恢复 AI 托管失败，请确认已完成安全验证或重登')
@@ -969,7 +1292,14 @@ export function ChannelBrowserTab({
           <div className="flex items-center gap-1">
             {visibleDescriptors.map((ch) => {
               const active = activePlatform === ch.platform
-              const st = statusMap[ch.platform]
+              const slotsForPlat = getPlatformSlots(ch.platform)
+              const selectedAccForPlat =
+                selectedAccountByPlatform[ch.platform] ??
+                slotsForPlat.find((s) => s.isDefault)?.accountId ??
+                DEFAULT_ACCOUNT_SLOT_ID
+              const st =
+                slotStatusMap[makeChannelSlotKey(ch.platform, selectedAccForPlat)] ??
+                slotsForPlat[0]?.status
               return (
                 <button
                   key={ch.platform}
@@ -1053,7 +1383,7 @@ export function ChannelBrowserTab({
               }
               onClick={() => {
                 if (activeStatus?.sessionTurnActive) return
-                void handleTakeOver(activePlatform)
+                void handleTakeOver(activePlatform, activeAccountId)
               }}
               className="inline-flex h-[24px] items-center gap-1 rounded-md bg-action-primary-bg px-2 text-[11px] font-medium text-action-primary-text hover:bg-action-primary-hover disabled:cursor-not-allowed disabled:opacity-50"
             >
@@ -1107,7 +1437,7 @@ export function ChannelBrowserTab({
             disabled={activeSyncing || activeIsAiLocked || Boolean(activeStatus?.sessionTurnActive)}
             onClick={() => {
               if (activeIsAiLocked || activeStatus?.sessionTurnActive) return
-              void performOneWaySyncSnapshot(activePlatform, 'manual')
+              void performOneWaySyncSnapshot(activePlatform, 'manual', activeAccountId)
             }}
             title={
               activeIsAiLocked || activeStatus?.sessionTurnActive
@@ -1124,13 +1454,264 @@ export function ChannelBrowserTab({
         </div>
       </div>
 
+      {/* Compact 34px Multi-Account Switcher Strip (high contrast in both light & dark themes) */}
+      <div
+        data-testid={`${activePlatform}-account-switcher`}
+        className="flex min-h-[34px] shrink-0 flex-wrap items-center justify-between gap-1.5 border-b border-border-default bg-bg-canvas px-2.5 py-1 text-[11.5px]"
+      >
+        <div className="flex flex-wrap items-center gap-1">
+          {activePlatformSlots.map((slot) => {
+            const isSelectedSlot = slot.accountId === activeAccountId
+            const st = slotStatusMap[slot.slotKey] ?? slot.status
+            const displayName = resolveSlotDisplayName(slot, st)
+            const locked = isSlotLocked(st)
+            const isVerifiedOnline =
+              st.state === 'human_gui' &&
+              (Boolean(st.accountName?.trim()) ||
+                Boolean(st.accountId?.trim()) ||
+                st.protocolAllowed === true)
+            const dotClass = locked
+              ? 'animate-pulse bg-accent-ai'
+              : st.state === 'intervention_required'
+                ? 'bg-status-warning'
+                : isVerifiedOnline
+                  ? 'bg-status-success'
+                  : 'bg-text-muted/60'
+            const isRenaming = renamingSlotKey === slot.slotKey
+
+            if (isRenaming) {
+              return (
+                <div
+                  key={slot.slotKey}
+                  className="inline-flex h-[24px] items-center gap-1 rounded-md border border-accent-ai bg-bg-subtle px-1.5"
+                >
+                  <input
+                    type="text"
+                    autoFocus
+                    maxLength={40}
+                    value={renameDraft}
+                    onChange={(e) => setRenameDraft(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter') void handleRenameSlot(slot)
+                      if (e.key === 'Escape') setRenamingSlotKey(null)
+                    }}
+                    placeholder="账号备注名"
+                    data-testid={`rename-account-input-${slot.slotKey}`}
+                    className="w-[104px] bg-transparent text-[11px] text-text-primary focus:outline-none"
+                  />
+                  <button
+                    type="button"
+                    disabled={slotMutating}
+                    onClick={() => void handleRenameSlot(slot)}
+                    title="保存备注名"
+                    className="text-status-success hover:opacity-80"
+                  >
+                    <Check className="h-3 w-3" />
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setRenamingSlotKey(null)}
+                    title="取消"
+                    className="text-text-muted hover:text-text-primary"
+                  >
+                    <X className="h-3 w-3" />
+                  </button>
+                </div>
+              )
+            }
+
+            return (
+              <div
+                key={slot.slotKey}
+                className={`inline-flex h-[24px] items-center rounded-md border transition-colors ${
+                  isSelectedSlot
+                    ? 'border-accent-ai-border bg-accent-ai-soft/70 text-text-primary font-medium'
+                    : 'border-border-subtle bg-bg-subtle text-text-secondary hover:bg-bg-hover hover:text-text-primary'
+                }`}
+              >
+                <button
+                  type="button"
+                  data-testid={`channel-account-pill-${slot.slotKey}`}
+                  onClick={() => handleSelectAccountSlot(activePlatform, slot.accountId)}
+                  title={`${activeDescriptor.label} · ${displayName}${
+                    st.accountName && st.accountName !== displayName ? `（实名：${st.accountName}）` : ''
+                  } · ${controlStateLabel(st.state)}`}
+                  className="inline-flex h-full items-center gap-1.5 px-2 text-[11px] whitespace-nowrap"
+                >
+                  <span className={`h-1.5 w-1.5 shrink-0 rounded-full ${dotClass}`} />
+                  <span className="max-w-[120px] truncate">{displayName}</span>
+                  {slot.isDefault && hasMultipleSlotsOnActivePlatform && (
+                    <span className="rounded bg-bg-canvas/80 px-1 text-[9.5px] text-text-muted">
+                      默认
+                    </span>
+                  )}
+                </button>
+                {isSelectedSlot && canManageAccounts && (
+                  <span className="inline-flex items-center gap-0.5 pr-1">
+                    <button
+                      type="button"
+                      data-testid={`rename-account-btn-${slot.slotKey}`}
+                      disabled={slotMutating}
+                      onClick={(e) => {
+                        e.stopPropagation()
+                        setRenamingSlotKey(slot.slotKey)
+                        setRenameDraft(slot.label)
+                      }}
+                      title="重命名账号备注"
+                      className="rounded p-0.5 text-text-muted hover:bg-bg-canvas hover:text-text-primary disabled:opacity-40"
+                    >
+                      <Edit3 className="h-2.5 w-2.5" />
+                    </button>
+                    {!slot.isDefault && hasMultipleSlotsOnActivePlatform && (
+                      <button
+                        type="button"
+                        data-testid={`set-default-account-btn-${slot.slotKey}`}
+                        disabled={slotMutating}
+                        onClick={(e) => {
+                          e.stopPropagation()
+                          void handleSetDefaultSlot(slot)
+                        }}
+                        title="设为该平台默认账号"
+                        className="rounded p-0.5 text-text-muted hover:bg-bg-canvas hover:text-accent-ai disabled:opacity-40"
+                      >
+                        <Star className="h-2.5 w-2.5" />
+                      </button>
+                    )}
+                    {slot.accountId !== DEFAULT_ACCOUNT_SLOT_ID && (
+                      <button
+                        type="button"
+                        data-testid={`remove-account-btn-${slot.slotKey}`}
+                        disabled={slotMutating || locked}
+                        onClick={(e) => {
+                          e.stopPropagation()
+                          if (locked) return
+                          setConfirmRemoveSlot(slot)
+                        }}
+                        title={locked ? 'AI 运行中，暂停后可移除' : '移除该副号槽位'}
+                        className="rounded p-0.5 text-text-muted hover:bg-status-danger-bg hover:text-status-danger disabled:cursor-not-allowed disabled:opacity-40"
+                      >
+                        <Trash2 className="h-2.5 w-2.5" />
+                      </button>
+                    )}
+                  </span>
+                )}
+              </div>
+            )
+          })}
+
+          {canManageAccounts &&
+            (addingAccount ? (
+              <div className="inline-flex h-[24px] items-center gap-1 rounded-md border border-accent-ai bg-bg-subtle px-1.5">
+                <input
+                  type="text"
+                  autoFocus
+                  maxLength={40}
+                  value={newAccountLabel}
+                  onChange={(e) => setNewAccountLabel(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter') void handleCreateAccountSlot()
+                    if (e.key === 'Escape') {
+                      setAddingAccount(false)
+                      setNewAccountLabel('')
+                    }
+                  }}
+                  placeholder="备注名（可选）"
+                  data-testid={`${activePlatform}-new-account-input`}
+                  className="w-[104px] bg-transparent text-[11px] text-text-primary focus:outline-none"
+                />
+                <button
+                  type="button"
+                  disabled={slotMutating}
+                  data-testid={`${activePlatform}-confirm-add-account-btn`}
+                  onClick={() => void handleCreateAccountSlot()}
+                  className="rounded bg-accent-ai px-1.5 py-0.5 text-[10px] font-medium text-white hover:opacity-90 disabled:opacity-50"
+                >
+                  创建
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setAddingAccount(false)
+                    setNewAccountLabel('')
+                  }}
+                  className="text-text-muted hover:text-text-primary"
+                >
+                  <X className="h-3 w-3" />
+                </button>
+              </div>
+            ) : (
+              <button
+                type="button"
+                data-testid={`${activePlatform}-add-account-btn`}
+                disabled={slotMutating || activePlatformSlots.length >= MAX_CHANNEL_ACCOUNT_SLOTS}
+                onClick={() => {
+                  setActionError(null)
+                  setAddingAccount(true)
+                  setNewAccountLabel('')
+                }}
+                title={
+                  activePlatformSlots.length >= MAX_CHANNEL_ACCOUNT_SLOTS
+                    ? `单平台最多支持 ${MAX_CHANNEL_ACCOUNT_SLOTS} 个独立账号`
+                    : `为${activeDescriptor.label}添加独立账号（独立浏览器 Cookie 分区与状态锁）`
+                }
+                className="inline-flex h-[24px] items-center gap-1 rounded-md border border-dashed border-border-default bg-bg-subtle px-2 text-[11px] text-text-secondary hover:border-accent-ai-border hover:bg-bg-hover hover:text-text-primary disabled:cursor-not-allowed disabled:opacity-45"
+              >
+                <Plus className="h-3 w-3" />
+                <span>添加账号</span>
+              </button>
+            ))}
+        </div>
+
+        {hasMultipleSlotsOnActivePlatform && (
+          <span className="text-[10.5px] text-text-muted">
+            {activePlatformSlots.length}/{MAX_CHANNEL_ACCOUNT_SLOTS} 个账号 · 独立分区互不干扰
+          </span>
+        )}
+      </div>
+
+      {/* Confirm Remove Secondary Account Modal */}
+      {confirmRemoveSlot && (
+        <div
+          data-testid="remove-account-confirm-modal"
+          className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-status-danger-border bg-status-danger-bg px-3 py-2 text-[11.5px] text-status-danger"
+        >
+          <div className="flex min-w-0 items-center gap-1.5">
+            <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
+            <span>
+              确认移除账号「{resolveSlotDisplayName(confirmRemoveSlot, slotStatusMap[confirmRemoveSlot.slotKey])}」？将清理该账号的浏览器登录态；历史留痕人才库与审阅记录会完整保留。
+            </span>
+          </div>
+          <div className="flex shrink-0 items-center gap-1.5">
+            <button
+              type="button"
+              disabled={slotMutating}
+              data-testid="confirm-remove-account-btn"
+              onClick={() => void handleConfirmRemoveSlot()}
+              className="rounded-md bg-status-danger px-2.5 py-1 text-[11px] font-medium text-white hover:opacity-90 disabled:opacity-50"
+            >
+              确认移除
+            </button>
+            <button
+              type="button"
+              disabled={slotMutating}
+              onClick={() => setConfirmRemoveSlot(null)}
+              className="rounded-md border border-border-default bg-bg-canvas px-2 py-1 text-[11px] text-text-primary hover:bg-bg-hover"
+            >
+              取消
+            </button>
+          </div>
+        </div>
+      )}
+
       {/* Manual Human Takeover Banner */}
       {activeIsManualHumanTakeover && (
         <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-status-warning-border bg-status-warning-bg/70 px-3 py-1.5 text-[11.5px] text-status-warning">
           <div className="flex min-w-0 items-center gap-1.5">
             <Hand className="h-3.5 w-3.5 shrink-0" />
             <span>
-              当前为人工独占接管状态：AI {activeDescriptor.label}工具已强互斥暂停（防人机并发风控）。操作完成后请点击「交由 AI 托管」或「恢复 AI 可用」。
+              当前为人工独占接管状态：AI {activeDescriptor.label}
+              {hasMultipleSlotsOnActivePlatform ? `（${activeSlotDisplayName}）` : ''}工具已强互斥暂停（防人机并发风控
+              {hasMultipleSlotsOnActivePlatform ? '，不影响同平台其他账号运行' : ''}）。操作完成后请点击「交由 AI 托管」或「恢复 AI 可用」。
             </span>
           </div>
         </div>
@@ -1143,11 +1724,13 @@ export function ChannelBrowserTab({
             <ShieldAlert className="mt-0.5 h-4 w-4 shrink-0" />
             <div className="min-w-0">
               <div className="font-semibold">
-                AI 协议工具已自动暂停并解锁{activeDescriptor.label}页 · 请人工完成验证或重登
+                AI 协议工具已自动暂停并解锁{activeDescriptor.label}
+                {hasMultipleSlotsOnActivePlatform ? ` · ${activeSlotDisplayName}` : ''}页 · 请人工完成验证或重登
+                {hasMultipleSlotsOnActivePlatform ? '（不影响同平台其他账号运行）' : ''}
               </div>
               <div className="mt-0.5 opacity-95">
                 {activeStatus.interventionReason ||
-                  `检测到${activeDescriptor.label}风控拦截或登录态失效，请在下方常驻页面处理完成后点击继续。`}
+                  `检测到${activeDescriptor.label}（${activeSlotDisplayName}）风控拦截或登录态失效，请在下方常驻页面处理完成后点击继续。`}
               </div>
               <div
                 data-testid={`${activePlatform}-risk-hygiene-notice`}
@@ -1192,7 +1775,11 @@ export function ChannelBrowserTab({
               <div className="min-w-0 flex-1">
                 <div className="font-medium text-text-primary">
                   {isStopPause
-                    ? `${activeDescriptor.label}安全暂停保护（已暂停自动访问）`
+                    ? `${activeDescriptor.label}${
+                        hasMultipleSlotsOnActivePlatform ? ` · ${activeSlotDisplayName}` : ''
+                      }安全暂停保护（已暂停自动访问${
+                        hasMultipleSlotsOnActivePlatform ? '，不影响同平台其他账号运行' : ''
+                      }）`
                     : `工作区配置提示（${warn.code}）`}
                 </div>
                 <div>{warn.message}</div>
@@ -1263,7 +1850,7 @@ export function ChannelBrowserTab({
           </span>
           <button
             type="button"
-            onClick={() => setAutoSyncHints((prev) => ({ ...prev, [activePlatform]: null }))}
+            onClick={() => setAutoSyncHints((prev) => ({ ...prev, [activeSlotKey]: null }))}
             className="shrink-0 text-[11px] underline"
           >
             关闭
@@ -1288,32 +1875,43 @@ export function ChannelBrowserTab({
         </div>
       )}
 
-      {/* Persistent Webview Stack (Lazy-Mounted ONLY when unlocked; NEVER mounts other platforms in singlePlatform mode or any locked platform's `<webview>`!) */}
+      {/* Persistent Webview Stack (Lazy-Mounted per slotKey ONLY when unlocked; non-collapsed keepalive across account switches!) */}
       <div className="relative min-h-0 flex-1 overflow-hidden">
-        {visibleDescriptors.map((ch) => {
-          if (!visitedPlatforms.has(ch.platform)) return null
-          const st = statusMap[ch.platform]
-          return (
-            <PersistentChannelWebviewPane
-              key={ch.platform}
-              descriptor={ch}
-              visible={activePlatform === ch.platform}
-              status={st}
-              isAiLocked={isPlatformLocked(st)}
-              modeSwitching={modeSwitching}
-              nowMs={nowMs}
-              browserBridge={browserBridge}
-              onLeaseReady={handleLeaseReady}
-              onRegisterPaneActions={handleRegisterPaneActions}
-              onTriggerAutoSync={handleAutoSyncForPlatform}
-              onTakeOver={handleTakeOver}
-            />
-          )
-        })}
+        {visibleDescriptors.flatMap((ch) =>
+          getPlatformSlots(ch.platform).map((slot) => {
+            if (!visitedSlots.has(slot.slotKey)) return null
+            const st = slotStatusMap[slot.slotKey] ?? slot.status
+            return (
+              <PersistentChannelWebviewPane
+                key={slot.slotKey}
+                descriptor={ch}
+                accountId={slot.accountId}
+                slotKey={slot.slotKey}
+                slotLabel={resolveSlotDisplayName(slot, st)}
+                partition={slot.partition}
+                visible={activePlatform === ch.platform && activeAccountId === slot.accountId}
+                status={st}
+                isAiLocked={isSlotLocked(st)}
+                modeSwitching={modeSwitching}
+                nowMs={nowMs}
+                browserBridge={browserBridge}
+                onLeaseReady={handleLeaseReady}
+                onRegisterPaneActions={handleRegisterPaneActions}
+                onTriggerAutoSync={handleAutoSyncForSlot}
+                onTakeOver={handleTakeOver}
+              />
+            )
+          })
+        )}
 
-        {!visitedPlatforms.has(activePlatform) && activeIsAiLocked && (
+        {!visitedSlots.has(activeSlotKey) && activeIsAiLocked && (
           <div
-            data-testid={`${activePlatform}-locked-unmounted-card`}
+            data-testid={
+              activeAccountId === DEFAULT_ACCOUNT_SLOT_ID
+                ? `${activePlatform}-locked-unmounted-card`
+                : `${activeSlotKey}-locked-unmounted-card`
+            }
+            data-slot-key={activeSlotKey}
             className="flex h-full w-full flex-col items-center justify-center bg-bg-canvas p-6 text-center select-none"
           >
             <div className="w-[420px] max-w-full space-y-3 rounded-[10px] border border-accent-ai-border bg-bg-elevated p-5 text-center shadow-lg">
@@ -1324,10 +1922,14 @@ export function ChannelBrowserTab({
               <div className="space-y-1.5">
                 <div className="flex items-center justify-center gap-1.5 text-[14px] font-semibold text-text-primary">
                   <Lock className="h-3.5 w-3.5 shrink-0 text-accent-ai" />
-                  <span>AI 会话正在执行任务并托管{activeDescriptor.label}</span>
+                  <span>
+                    AI 会话正在执行任务并托管{activeDescriptor.label}
+                    {hasMultipleSlotsOnActivePlatform ? ` · ${activeSlotDisplayName}` : ''}
+                  </span>
                 </div>
                 <p className="text-[12px] leading-relaxed text-text-secondary">
-                  AI 会话正在执行任务并托管该平台，当前已禁止打开或跳转页面，会话结束后自动恢复。
+                  AI 会话正在执行任务并托管当前账号，当前已禁止打开或跳转页面，会话结束后自动恢复
+                  {hasMultipleSlotsOnActivePlatform ? '（可切至上方其他账号继续正常操作）' : ''}。
                 </p>
               </div>
               <div className="font-mono tabular-nums rounded-md bg-bg-subtle py-1.5 text-[12px] text-accent-ai">
@@ -1335,7 +1937,11 @@ export function ChannelBrowserTab({
               </div>
               {activeStatus?.sessionTurnActive ? (
                 <div
-                  data-testid={`${activePlatform}-session-turn-locked-notice`}
+                  data-testid={
+                    activeAccountId === DEFAULT_ACCOUNT_SLOT_ID
+                      ? `${activePlatform}-session-turn-locked-notice`
+                      : `${activeSlotKey}-session-turn-locked-notice`
+                  }
                   className="rounded-md border border-accent-ai-border/70 bg-accent-ai-soft/70 px-3 py-2 text-[11.5px] font-medium text-accent-ai"
                 >
                   AI 会话运行中，禁止人工接管 · 会话结束后将自动解除锁定恢复人工模式
@@ -1344,7 +1950,7 @@ export function ChannelBrowserTab({
                 <button
                   type="button"
                   disabled={modeSwitching}
-                  onClick={() => void handleTakeOver(activePlatform)}
+                  onClick={() => void handleTakeOver(activePlatform, activeAccountId)}
                   className="inline-flex h-[32px] items-center justify-center gap-1.5 rounded-md bg-action-primary-bg px-4 text-[12.5px] font-medium text-action-primary-text hover:bg-action-primary-hover disabled:opacity-50"
                 >
                   <Hand className="h-3.5 w-3.5" />
@@ -1355,7 +1961,7 @@ export function ChannelBrowserTab({
           </div>
         )}
 
-        {!visitedPlatforms.has(activePlatform) && !activeIsAiLocked && !statusLoaded && (
+        {!visitedSlots.has(activeSlotKey) && !activeIsAiLocked && !statusLoaded && (
           <div className="flex h-full w-full items-center justify-center text-[12px] text-text-muted">
             正在核验{activeDescriptor.label}渠道状态…
           </div>

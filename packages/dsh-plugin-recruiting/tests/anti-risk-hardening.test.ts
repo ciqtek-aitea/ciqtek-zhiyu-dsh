@@ -672,8 +672,8 @@ describe('Item #144 Anti-Risk Hardening (Hold Bypass Guard + Env + Per-Platform 
       expect(decBLiepin.kind).toBe('deny')
       if (decBLiepin.kind === 'deny') {
         expect(decBLiepin.info?.code).toBe('CHANNEL_CONFLICT_ACTIVE_TASK')
-        expect(decBLiepin.reason).toContain('当前该平台正在执行另一项任务')
-        expect(decBLiepin.reason).toContain('为模仿人类单线操作与防风控，同一平台严禁交错执行')
+        expect(decBLiepin.reason).toContain('当前该账号正在执行另一项任务')
+        expect(decBLiepin.reason).toContain('同一账号严禁交错执行')
       }
 
       // Same Session B targeting a DIFFERENT platform (zhilian) IS allowed cleanly!
@@ -1315,8 +1315,8 @@ describe('Item #144 Anti-Risk Hardening (Hold Bypass Guard + Env + Per-Platform 
   })
 
   it('codifies single-lane Codex discipline, clear-stop/clear-hold ban, Zhilian cross-turn exhaustion, and e1992 job-write ban in RECRUITING_SYSTEM_PROMPT, presets/bots-team.json, and all 5 skill manuals', async () => {
-    expect(RECRUITING_SYSTEM_PROMPT).toContain('单平台单线铁律')
-    expect(RECRUITING_SYSTEM_PROMPT).toContain('严禁一轮内并行调用多个同平台工具')
+    expect(RECRUITING_SYSTEM_PROMPT).toContain('同一账号单线串行')
+    expect(RECRUITING_SYSTEM_PROMPT).toContain('严禁对同一账号并行调用多个工具')
     expect(RECRUITING_SYSTEM_PROMPT).toContain('clear-hold')
     expect(RECRUITING_SYSTEM_PROMPT).toContain('clear-stop')
     expect(RECRUITING_SYSTEM_PROMPT).toContain('全面禁止四平台岗位写操作')
@@ -1329,8 +1329,8 @@ describe('Item #144 Anti-Risk Hardening (Hold Bypass Guard + Env + Per-Platform 
       specialists: Array<{ handle: string; specificRules: string }>
     }
     for (const text of [botsTeam.primary.persona, botsTeam.commonRules]) {
-      expect(text).toContain('单平台单线铁律')
-      expect(text).toContain('严禁一轮内并行调用多个同平台工具')
+      expect(text).toMatch(/同(?:一)?账号单线/)
+      expect(text).toContain('严禁一轮内对同一账号并行调用多个工具')
       expect(text).toContain('严禁同时跑搜索+聊天')
       expect(text).toContain('clear-hold')
       expect(text).toContain('clear-stop')
@@ -1355,8 +1355,8 @@ describe('Item #144 Anti-Risk Hardening (Hold Bypass Guard + Env + Per-Platform 
         path.join(REPO_ROOT, 'presets', 'skills', skillDir, 'SKILL.md'),
         'utf8'
       )
-      expect(content).toContain('单平台单线铁律')
-      expect(content).toContain('严禁一轮内并行调用多个同平台工具')
+      expect(content).toContain('同一账号单线串行')
+      expect(content).toContain('严禁一轮内对同一账号并行调用多个工具')
       expect(content).toContain('严禁同时跑搜索+聊天')
       expect(content).toContain('≤ 15 份')
       expect(content).toContain('clear-hold')

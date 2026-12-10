@@ -78,6 +78,7 @@ import {
   formatBatchOptionLabel,
   formatBatchRelativeTime,
   formatCandidateCaptureTime,
+  formatCandidatePlatformAccountLabel,
   getCandidateCheckboxTooltip,
   hasVerifiedOriginalAttachment,
   isRunningBatch,
@@ -137,7 +138,7 @@ export interface ReviewWorkbenchProps {
   onExitDemoMode?: () => void
   onSyncTalentPool?: () => void
   configuredJobTitles?: ReadonlySet<string>
-  onOpenJobPromptForJob?: (jobTitle: string, platform?: PlatformId) => void
+  onOpenJobPromptForJob?: (jobTitle: string, platform?: PlatformId, accountId?: string | null) => void
   talentDetail?: TalentPoolCandidateDetail | null
   talentDetailLoading?: boolean
   talentDetailError?: string | null
@@ -158,7 +159,7 @@ export interface ReviewWorkbenchProps {
   activeRoundScope?: string
   onChangeRoundScope?: (scope: string) => void
   configuredPromptCount?: number
-  onOpenJobPrompts?: (jobTitle?: string | null, platform?: PlatformId) => void
+  onOpenJobPrompts?: (jobTitle?: string | null, platform?: PlatformId, accountId?: string | null) => void
   jobPromptItems?: readonly JobPromptRecord[]
   onOpenCalibrationDiff?: (jobTitle?: string | null) => void
   onHandoffToBot?: (jobTitle?: string | null, record?: JobPromptRecord | null) => void
@@ -444,6 +445,48 @@ export function ReviewWorkbench({
     [scopedUniqueCandidates]
   )
 
+  const multiAccountOptionsForPlatform = useMemo(() => {
+    if (filters.platform === 'all') return []
+    const map = new Map<string, { accountId: string; label: string; count: number }>()
+    for (const c of scopedUniqueCandidates) {
+      const plat = c.platform ?? fallbackPlatform
+      if (plat !== filters.platform) continue
+      const accId = (c.accountId ?? '').trim() || 'default'
+      const label = c.accountLabel?.trim() || (accId === 'default' ? '主账号' : accId)
+      const prev = map.get(accId)
+      if (prev) {
+        prev.count += 1
+        if (prev.label === accId && c.accountLabel?.trim()) {
+          prev.label = c.accountLabel.trim()
+        }
+      } else {
+        map.set(accId, { accountId: accId, label, count: 1 })
+      }
+    }
+    if (map.size < 2) return []
+    return [...map.values()].sort((a, b) => {
+      if (a.accountId === 'default') return -1
+      if (b.accountId === 'default') return 1
+      return a.label.localeCompare(b.label, 'zh-CN')
+    })
+  }, [scopedUniqueCandidates, filters.platform, fallbackPlatform])
+
+  const hasMultiAccountCandidates = useMemo(() => {
+    const byPlatform = new Map<PlatformId, Set<string>>()
+    for (const c of allUniqueCandidates) {
+      const plat = c.platform ?? fallbackPlatform
+      const accId = (c.accountId ?? '').trim() || 'default'
+      let set = byPlatform.get(plat)
+      if (!set) {
+        set = new Set<string>()
+        byPlatform.set(plat, set)
+      }
+      set.add(accId)
+      if (accId !== 'default' || set.size > 1) return true
+    }
+    return false
+  }, [allUniqueCandidates, fallbackPlatform])
+
   const filteredBatches = useMemo(
     () => filterCaptureBatches(scopedBatches, filters, fullTextMatchedUids),
     [scopedBatches, filters, fullTextMatchedUids]
@@ -479,6 +522,7 @@ export function ReviewWorkbench({
 
   const hasContentFilters =
     filters.platform !== 'all' ||
+    Boolean(filters.accountId && filters.accountId !== 'all') ||
     Boolean(filters.sourcingChannel && filters.sourcingChannel !== 'all') ||
     Boolean(filters.jobTitle && filters.jobTitle !== 'all') ||
     filters.decision !== 'all' ||
@@ -593,15 +637,15 @@ export function ReviewWorkbench({
   )
 
   const openJobPromptsForTarget = useCallback(
-    (jobTitle?: string | null, platform?: PlatformId) => {
+    (jobTitle?: string | null, platform?: PlatformId, accountId?: string | null) => {
       lastFocusTriggerRef.current =
         document.activeElement instanceof HTMLElement ? document.activeElement : null
       if (onOpenJobPrompts) {
-        onOpenJobPrompts(jobTitle ?? null, platform)
+        onOpenJobPrompts(jobTitle ?? null, platform, accountId)
         return
       }
       if (jobTitle && onOpenJobPromptForJob) {
-        onOpenJobPromptForJob(jobTitle, platform)
+        onOpenJobPromptForJob(jobTitle, platform, accountId)
       }
     },
     [onOpenJobPrompts, onOpenJobPromptForJob]
@@ -803,6 +847,7 @@ export function ReviewWorkbench({
   const resetAllFilters = () => {
     setFilters({
       platform: 'all',
+      accountId: 'all',
       sourcingChannel: 'all',
       jobTitle: 'all',
       decision: 'all',
@@ -1417,13 +1462,44 @@ export function ReviewWorkbench({
                     <button
                       key={pid}
                       type="button"
-                      onClick={() => setFilters((f) => ({ ...f, platform: pid }))}
+                      onClick={() => setFilters((f) => ({ ...f, platform: pid, accountId: 'all' }))}
                       className={`er-seg-btn ${filters.platform === pid ? 'is-active' : ''}`}
                     >
                       {label}
                     </button>
                   ))}
                 </div>
+
+                {/* Secondary Account Filter Strip (only when selected platform has >= 2 accounts) */}
+                {multiAccountOptionsForPlatform.length >= 2 && (
+                  <div
+                    className="er-source-filter-row"
+                    role="group"
+                    aria-label="按账号筛选候选人"
+                    data-testid="review-account-filter"
+                  >
+                    <span className="er-source-filter-label">账号</span>
+                    <button
+                      type="button"
+                      data-testid="review-account-filter-all"
+                      onClick={() => setFilters((f) => ({ ...f, accountId: 'all' }))}
+                      className={`er-source-filter-btn ${(filters.accountId ?? 'all') === 'all' ? 'is-active' : ''}`}
+                    >
+                      全部
+                    </button>
+                    {multiAccountOptionsForPlatform.map((acc) => (
+                      <button
+                        key={acc.accountId}
+                        type="button"
+                        data-testid={`review-account-filter-${acc.accountId}`}
+                        onClick={() => setFilters((f) => ({ ...f, accountId: acc.accountId }))}
+                        className={`er-source-filter-btn ${filters.accountId === acc.accountId ? 'is-active' : ''}`}
+                      >
+                        {acc.label}
+                      </button>
+                    ))}
+                  </div>
+                )}
 
                 {/* Decision Pills + Original Attachment Toggle */}
                 <div className="er-subfilter-row">
@@ -1774,9 +1850,19 @@ export function ReviewWorkbench({
                                         </button>
                                       )}
                                       <span className="er-cand-name">{c.name}</span>
-                                      {filters.platform === 'all' && (
-                                        <span className="er-cand-platform">
-                                          {platformShortLabel(candPlatform)}
+                                      {(filters.platform === 'all' ||
+                                        hasMultiAccountCandidates ||
+                                        Boolean(c.accountLabel) ||
+                                        Boolean(c.accountId && c.accountId !== 'default')) && (
+                                        <span
+                                          className="er-cand-platform"
+                                          data-testid="cand-platform-account-badge"
+                                        >
+                                          {formatCandidatePlatformAccountLabel(
+                                            candPlatform,
+                                            c.accountLabel ?? batch.accountLabel,
+                                            c.accountId ?? batch.accountId
+                                          )}
                                         </span>
                                       )}
                                       {sourcingChannelLabel(c.sourcingChannel) && (
@@ -1905,6 +1991,22 @@ export function ReviewWorkbench({
                   <div className="er-stage-header">
                     <div className="er-stage-identity">
                       <span className="er-stage-name">{activeCandidate.name}</span>
+                      {(hasMultiAccountCandidates ||
+                        Boolean(activeCandidate.accountLabel) ||
+                        Boolean(
+                          activeCandidate.accountId && activeCandidate.accountId !== 'default'
+                        )) && (
+                        <span
+                          className="er-cand-platform"
+                          data-testid="stage-platform-account-badge"
+                        >
+                          {formatCandidatePlatformAccountLabel(
+                            activePlatform,
+                            activeCandidate.accountLabel ?? activeBatch?.accountLabel,
+                            activeCandidate.accountId ?? activeBatch?.accountId
+                          )}
+                        </span>
+                      )}
                       {(activeCandidate.batchNumber ?? activeBatch?.batchNumber) && (
                         <span
                           className={`er-stage-batch-chip tabular-nums ${isRunningBatch(activeBatch) ? 'is-running' : ''}`}
@@ -2254,7 +2356,11 @@ export function ReviewWorkbench({
                         handleClickCitation(activeCandidate.uid, citeIndex)
                       }
                       onOpenJobPrompts={() =>
-                        openJobPromptsForTarget(activeCandidate.jobTitle ?? null, activePlatform)
+                        openJobPromptsForTarget(
+                          activeCandidate.jobTitle ?? null,
+                          activePlatform,
+                          activeCandidate.accountId ?? activeBatch?.accountId ?? null
+                        )
                       }
                     />
                   )}

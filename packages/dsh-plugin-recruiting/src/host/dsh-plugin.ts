@@ -3,8 +3,8 @@ import type { IncomingMessage, ServerResponse } from 'node:http'
 import { createRequire } from 'node:module'
 import path from 'node:path'
 import { pathToFileURL } from 'node:url'
-import { DEFAULT_CHANNEL_REGISTRY } from '../shared/channels.js'
-import type { PlatformId } from '../shared/types.js'
+import { makeChannelSlotKey } from '../shared/channels.js'
+import { DEFAULT_ACCOUNT_SLOT_ID, type ChannelSlotKey, type PlatformId } from '../shared/types.js'
 import {
   detectChannelMutexPlatform,
   detectShellPlatformCliInvocation,
@@ -35,6 +35,7 @@ import {
   buildCommissionIsolationSystemPrompt,
   evaluateCrossDomainBotMessageGuard
 } from './services/commission-isolation.js'
+import { createPlatformProtocolClient } from './services/channel-coordinator.js'
 import { classifyPlatformSignal, type CliExecutionResult } from './services/node-cli-runner.js'
 import {
   ingestResumeJsonFiles,
@@ -49,6 +50,7 @@ import {
 } from './services/zhilian-city-codes.js'
 import {
   attachmentsInputSchema,
+  channelAccountsInputSchema,
   channelAttachmentsInputSchema,
   channelControlledChatWriteInputSchema,
   channelConversationsInputSchema,
@@ -71,6 +73,7 @@ import {
   workbenchImportResumesInputSchema,
   zhiyuPushInputSchema,
   zhiyuReviewersInputSchema,
+  type ChannelAccountsToolResult,
   type JobPromptGetToolResult,
   type SaveReviewToolResult,
   type WorkbenchImportResumesToolResult
@@ -262,7 +265,7 @@ export interface DshToolsModuleLike {
  */
 const RECRUITING_SYSTEM_PROMPT_BASE = [
   '## 知遇 · AI 招聘工作台操作规范（四平台统一完整读写 + 附件原件自动入库 + 岗位提示词优先 + 先读全文再打招呼 + 分批增量落盘 + 审阅台强制关联 + 抗上下文膨胀 + 模式 B 受控直推知遇）',
-  '1. 四平台（猎聘 `liepin` / BOSS直聘 `boss` / 智联招聘 `zhilian` / 前程无忧 `51job`）与知遇/北森/钉钉已启用持久化内置浏览器与完整原生工具集（共 39 个工具，跨平台统一传 `platform: "liepin" | "boss" | "zhilian" | "51job"`）：只读与下载工具包括 `recruit_channel_whoami`、`recruit_channel_jobs`、`recruit_channel_quota`、`recruit_channel_recommend`、`recruit_channel_search`、`recruit_channel_inbox`、`recruit_channel_conversations`、`recruit_channel_history`、`recruit_channel_resume`、`recruit_channel_attachments`、`recruit_channel_download`、`recruit_channel_cursors`；受控沟通写工具包括 `recruit_channel_request_attachment`、`recruit_channel_send`、`recruit_channel_greet`、`recruit_channel_mark_read`（均默认 `execute: false` 预览，仅按用户明确指令传 `execute: true`）；审阅台与知遇工具包括 `recruit_round_save_review`、`recruit_job_prompt_get`、`recruit_job_prompt_save`、`recruit_workbench_import_resumes`、`recruit_zhiyu_reviewers`、`recruit_zhiyu_push`；北森双引擎工具包括官方 OpenAPI（`recruit_beisen_list_actions`、`recruit_beisen_describe`、`recruit_beisen_call`，已代码级硬封禁全部 Offer 写/发动作）+ 个人北森私有通道（`recruit_beisen_web_status`、`recruit_beisen_web_search_screener`、`recruit_beisen_web_screen_candidate`）+ 面试结果评价回读与巡检（`recruit_beisen_interview_summary`），以及钉钉/CLI 与原 8 个 `recruit_liepin_*` 兼容工具。',
+  '1. 四平台（猎聘 `liepin` / BOSS直聘 `boss` / 智联招聘 `zhilian` / 前程无忧 `51job`）与知遇/北森/钉钉已启用持久化内置浏览器与完整原生工具集（共 40 个工具，跨平台统一传 `platform: "liepin" | "boss" | "zhilian" | "51job"`，支持同平台多账号槽位并可通过可选参数 `account` 指定槽位 ID、备注名或登录人姓名）：只读与下载工具包括 `recruit_channel_accounts`、`recruit_channel_whoami`、`recruit_channel_jobs`、`recruit_channel_quota`、`recruit_channel_recommend`、`recruit_channel_search`、`recruit_channel_inbox`、`recruit_channel_conversations`、`recruit_channel_history`、`recruit_channel_resume`、`recruit_channel_attachments`、`recruit_channel_download`、`recruit_channel_cursors`；受控沟通写工具包括 `recruit_channel_request_attachment`、`recruit_channel_send`、`recruit_channel_greet`、`recruit_channel_mark_read`（均默认 `execute: false` 预览，仅按用户明确指令传 `execute: true`；同平台多账号且无唯一岗位/候选人归属时写操作会返回 `ACCOUNT_DISAMBIGUATION_REQUIRED`，必须向 HR 明确确认目标账号后再重试）；审阅台与知遇工具包括 `recruit_round_save_review`、`recruit_job_prompt_get`、`recruit_job_prompt_save`、`recruit_workbench_import_resumes`、`recruit_zhiyu_reviewers`、`recruit_zhiyu_push`；北森双引擎工具包括官方 OpenAPI（`recruit_beisen_list_actions`、`recruit_beisen_describe`、`recruit_beisen_call`，已代码级硬封禁全部 Offer 写/发动作）+ 个人北森私有通道（`recruit_beisen_web_status`、`recruit_beisen_web_search_screener`、`recruit_beisen_web_screen_candidate`）+ 面试结果评价回读与巡检（`recruit_beisen_interview_summary`），以及钉钉/CLI 与原 8 个 `recruit_liepin_*` 兼容工具。',
   '2. 遵循用户明确指令（附件简历 vs 在线简历）与会话默认自动标已读：严格按用户任务目标执行——若用户明确要求收集/导入「附件简历原件」（PDF/Word），先调用 `recruit_channel_attachments` 核查已收附件，再调用 `recruit_channel_download` 下载原件（自动校验 SHA-256 并无损入库到「招聘审阅台」解锁 PDF 原件视图与知遇推送），若用户要求向候选人索要附件则调用 `recruit_channel_request_attachment`；若用户要求抓取/审阅「在线简历」，则调用 `recruit_channel_resume`；绝不擅自拦截或替代用户指定的抓取类型。另：CLI 封装层已默认开启「处理聊天即自动标已读」——只要成功调用单会话聊天工具（`recruit_channel_history` / `recruit_channel_attachments` / `recruit_channel_download` / `recruit_channel_request_attachment` / `recruit_channel_send`），宿主机即像真人点进聊天窗口一样默认自动把该会话未读消息置为已读（猎聘/BOSS/智联自动生效并回传 `autoMarkRead`；前程无忧因上游 CLI 暂未暴露 `mark-read` 自动跳过不报错），无需用户提示也无需重复手动调用 `recruit_channel_mark_read`。',
   '3. 审阅台强制关联红线（严禁绕开原生工具）：无论从推荐、搜索还是未读沟通/会话列表（`recruit_channel_inbox` / `recruit_channel_conversations` / `recruit_channel_history`）抓简历或下载附件，1~20 人小批量严禁手写 bash/node 脚本绕开原生工具，必须直接调用 `recruit_channel_resume` / `recruit_channel_download`（可配 `recruit_round_save_review`），让右侧「招聘审阅台」实时展示转动圆圈「正在抓取简历 / 正在下载附件简历原件」并逐人入库；若超大批量确实通过脚本调用 `recruit-<platform>.mjs resume/download --out <dir>`，完成后必须调用 `recruit_workbench_import_resumes` 导入审阅台，绝不可仅输出 `.md`/`.csv` 文件。',
   '4. 抗上下文膨胀硬规范（严禁源码翻找）：所有推荐/搜索/未读沟通/会话/聊天记录/简历/附件工具返回均已显式标准化并精简上下文；查询搜索筛选项请直接调用 `recruit_channel_search({ platform, schemaOnly: true })`；`recruit_channel_conversations` 支持 `action: "schema" | "filters" | "count" | "search" | "quick-greetings"` 及智联聊天筛选参数（`tab`、`tag`、`unread`、`jobId`、`keyword`、`messageType`、`contact`、`messageTime`、`chatStatus`），查聊天筛选项直接调 `action: "schema"`（离线零网络）。严禁调用 Shell/bash/grep/cat/read 去翻阅或检索 `recruiting-skills` 仓库源码（如 `store.mjs`、`cli/*.mjs`、`operations.mjs`）来猜测 `candidateRef` 或内部字段！',
@@ -277,7 +280,7 @@ export function buildRecruitingSystemPrompt(dispatcherSummaryOnly: boolean): str
     ? '9. 总控统一回复模式（当前实时状态：已开启 —— 最高优先级，覆盖人设与技能里的默认表述）：每次调用 `bot_send_message` 派新任务给任何专员（哪怕只派 1 位）一律必须显式传入 `report_to: "me"`，禁止专员直接气泡回复用户；多路并行未齐前静默输出 `NO_REPLY`，收齐专员内部汇报后统一由招聘总控 `@zp` 用极简 HR 业务人话总结回复给用户。'
     : '9. 总控统一回复模式（当前实时状态：已关闭 —— 最高优先级，覆盖人设与技能里的默认表述）：用户已主动关闭「总控统一回复」，本次调用 `bot_send_message` 派新任务给任何专员时**禁止传 `report_to: "me"`**，必须省略 `report_to`（或显式传 `report_to: "thread"`），让对应专员完成后直接把结果回复在对话里，总控发完简短派单说明后结束本轮即可。'
   const antiRiskLine =
-    '10. 仿人类单线寻聘防风控与禁发岗铁律（代码级与手册双硬约束）：(a) 单平台单线铁律（严格对齐单会话 Codex 行为）：同一平台一次只推进 1 个岗位或 1 条操作线（如先做完 A 岗搜索→读简历→打招呼，再做收件箱跟进或切 B 岗），严禁一轮内并行调用多个同平台工具、严禁同时跑搜索+聊天或多岗并发、严禁使用 `&`/`xargs -P`/`parallel`/后台进程并发跑 CLI；(b) 面对多岗位或高配额需求（如 13 岗各打招呼 20 次），必须按「单岗单轮小批次」拆分（单轮读简历 ≤15 份、打招呼 ≤10~15 人），每轮完成后先向 HR 汇报再推进下一轮（智联“零遗漏硬见底”指跨轮断点续翻，单轮仍严守串行与合理批次节奏）；(c) 全面禁止四平台岗位写操作（e1992）：严禁 AI Bot 在猎聘、BOSS直聘、智联招聘、前程无忧执行任何岗位创建/建草稿、发布、上线、下架、修改、复制、重开或删除操作（仅允许只读查岗），若用户提出发岗/改岗/上下架请求必须明确拒绝并引导用户自行在对应招聘平台或左侧内嵌平台页签手动操作；(d) 触发任何风控/安全验证（`ACCOUNT_ON_HOLD` / `*_RISK_BLOCKED` / `*_PLATFORM_PAUSED` / `PLATFORM_STOPPED`）立即 0 重试硬停，严禁尝试任何 `clear-hold` / `clear-stop` / 删改 `platform-stop.json`、`account-sessions/*.state.json`、`last-request.json` 或操作 SQLite `holds` 等自解绕过命令，严禁写 bash `sleep` / `for` 循环脚本绕过原生工具节拍器。'
+    '10. 仿人类单账号单线寻聘防风控与禁发岗铁律（代码级与手册双硬约束）：(a) 同一账号单线串行、同平台不同账号完全独立可并行：同一个招聘账号（`platform:accountId`）一次只推进 1 个岗位或 1 条操作线（严禁对同一账号并行调用多个工具或并发跑搜索+聊天，严禁使用 `&`/`xargs -P`/`parallel`/后台进程并发跑同一账号 CLI），而同一平台的不同账号拥有完全独立的会话/锁/工作区，互不阻塞且可并行调度；(b) 面对多岗位或高配额需求（如 13 岗各打招呼 20 次），必须按「单岗单轮小批次」拆分（单轮读简历 ≤15 份、打招呼 ≤10~15 人），每轮完成后先向 HR 汇报再推进下一轮（智联“零遗漏硬见底”指跨轮断点续翻，单轮仍严守串行与合理批次节奏）；(c) 全面禁止四平台岗位写操作（e1992）：严禁 AI Bot 在猎聘、BOSS直聘、智联招聘、前程无忧执行任何岗位创建/建草稿、发布、上线、下架、修改、复制、重开或删除操作（仅允许只读查岗），若用户提出发岗/改岗/上下架请求必须明确拒绝并引导用户自行在对应招聘平台或左侧内嵌平台页签手动操作；(d) 触发任何风控/安全验证（`ACCOUNT_ON_HOLD` / `*_RISK_BLOCKED` / `*_PLATFORM_PAUSED` / `PLATFORM_STOPPED`）立即 0 重试硬停当前故障账号（不影响同平台其他正常账号），严禁尝试任何 `clear-hold` / `clear-stop` / 删改 `platform-stop.json`、`account-sessions/*.state.json`、`last-request.json` 或操作 SQLite `holds` 等自解绕过命令，严禁写 bash `sleep` / `for` 循环脚本绕过原生工具节拍器。'
   return [...RECRUITING_SYSTEM_PROMPT_BASE, modeLine, antiRiskLine].join('\n')
 }
 
@@ -504,6 +507,15 @@ const JOB_PROMPT_RECORD_SCHEMA: DshValueSchemaSpec = {
       type: 'string',
       enum: ['liepin', 'boss', 'zhilian', '51job', 'all'],
       required: true
+    },
+    accountId: {
+      oneOf: [{ type: 'string' }, { type: 'null' }]
+    },
+    accountLabel: {
+      oneOf: [{ type: 'string' }, { type: 'null' }]
+    },
+    accountName: {
+      oneOf: [{ type: 'string' }, { type: 'null' }]
     },
     jobId: {
       oneOf: [{ type: 'string' }, { type: 'null' }],
@@ -743,6 +755,9 @@ function formatLosslessJobPromptGetResult(res: JobPromptGetToolResult): DshJsonV
   const mapRecord = (r: NonNullable<JobPromptGetToolResult['matched']>): DshJsonValue => ({
     jobKey: r.jobKey,
     platform: r.platform,
+    ...(r.accountId !== undefined ? { accountId: r.accountId ?? null } : {}),
+    ...(r.accountLabel !== undefined ? { accountLabel: r.accountLabel ?? null } : {}),
+    ...(r.accountName !== undefined ? { accountName: r.accountName ?? null } : {}),
     jobId: r.jobId ?? null,
     jobTitle: r.jobTitle,
     prompt: r.prompt,
@@ -3559,19 +3574,94 @@ export function buildRecruitingDshToolSpecs(
     return formatLosslessCliResult(result)
   }
 
+  const ACCOUNT_PARAM_SPEC: DshParameterPropertySpec = {
+    type: 'string',
+    description:
+      '可选：指定目标账号槽位 ID（如 default / slot-2）、备注名或登录人实名；单账号可省略，多账号时可按岗位/候选人自动归属，写操作存在歧义时必须显式传入。'
+  }
+
   return [
+    {
+      name: 'recruit_channel_accounts',
+      description:
+        '本地零网络列出四平台（猎聘 / BOSS直聘 / 智联招聘 / 前程无忧）全部已配置账号槽位、备注名、登录人实名、在线/锁定/暂停状态、是否默认槽位与已同步在招岗数；不发网络请求、不占用渠道互斥锁。',
+      environment: 'independent',
+      timeoutMs: 15_000,
+      isConcurrencySafe: () => true,
+      parameters: {
+        platform: {
+          type: 'string',
+          enum: ['liepin', 'boss', 'zhilian', '51job'],
+          description: '可选：仅列出指定平台的账号槽位；省略时返回全部 4 平台。'
+        }
+      },
+      output: {
+        schema: {
+          type: 'object',
+          additionalProperties: false,
+          properties: {
+            ok: { type: 'boolean', required: true },
+            count: { type: 'integer', required: true },
+            onlineSlots: { type: 'integer', required: true },
+            slots: { type: 'json', required: true },
+            byPlatform: { type: 'json', required: true }
+          }
+        },
+        render: renderJsonText
+      },
+      execute: async (args, exec) => {
+        exec.signal.throwIfAborted()
+        const parsed = channelAccountsInputSchema.safeParse(args)
+        if (!parsed.success) {
+          throw new ToolArgsErrorCtor(
+            parsed.error.issues.map((i) => `${i.path.join('.')}: ${i.message}`)
+          )
+        }
+        const res = (await host.toolRegistry.invokeTool(
+          'recruit_channel_accounts',
+          parsed.data as Record<string, unknown>
+        )) as ChannelAccountsToolResult
+        const onlineSlots = res.slots.filter(
+          (s) => s.state !== 'logged_out' && s.state !== 'intervention_required'
+        ).length
+        return {
+          ok: true,
+          count: Math.trunc(res.count),
+          onlineSlots,
+          slots: toLosslessJson(res.slots),
+          byPlatform: toLosslessJson(res.byPlatform)
+        }
+      },
+      presentCall: (args) => ({
+        card: 'generic',
+        title: args.platform
+          ? `查询${platformNameZh(args.platform)}已配置账号槽位`
+          : '查询四平台全部账号槽位与登录状态',
+        kind: 'other',
+        rawInput: args
+      })
+    },
     {
       name: 'recruit_liepin_whoami',
       description: '只读查询当前猎聘登录账号与企业身份（自动执行人机互斥锁与单向 Cookie 同步）。',
       environment: 'independent',
       timeoutMs: 45_000,
       isConcurrencySafe: () => false,
-      parameters: {},
+      parameters: {
+        account: ACCOUNT_PARAM_SPEC
+      },
       output: {
         schema: CLI_RESULT_OUTPUT_SCHEMA,
         render: renderJsonText
       },
-      execute: async (_args, exec) => invokeCliTool('recruit_liepin_whoami', {}, exec),
+      execute: async (args, exec) =>
+        invokeCliTool(
+          'recruit_liepin_whoami',
+          typeof args.account === 'string' && args.account.trim()
+            ? { account: args.account.trim() }
+            : {},
+          exec
+        ),
       presentCall: (args) => ({
         card: 'generic',
         title: '猎聘账号身份核验 (whoami)',
@@ -3585,12 +3675,21 @@ export function buildRecruitingDshToolSpecs(
       environment: 'independent',
       timeoutMs: 45_000,
       isConcurrencySafe: () => false,
-      parameters: {},
+      parameters: {
+        account: ACCOUNT_PARAM_SPEC
+      },
       output: {
         schema: CLI_RESULT_OUTPUT_SCHEMA,
         render: renderChannelJobsCompact
       },
-      execute: async (_args, exec) => invokeCliTool('recruit_liepin_jobs', {}, exec),
+      execute: async (args, exec) =>
+        invokeCliTool(
+          'recruit_liepin_jobs',
+          typeof args.account === 'string' && args.account.trim()
+            ? { account: args.account.trim() }
+            : {},
+          exec
+        ),
       presentCall: (args) => ({
         card: 'generic',
         title: '猎聘在招职位查询 (jobs)',
@@ -3604,12 +3703,21 @@ export function buildRecruitingDshToolSpecs(
       environment: 'independent',
       timeoutMs: 45_000,
       isConcurrencySafe: () => false,
-      parameters: {},
+      parameters: {
+        account: ACCOUNT_PARAM_SPEC
+      },
       output: {
         schema: CLI_RESULT_OUTPUT_SCHEMA,
         render: renderChannelQuotaCompact
       },
-      execute: async (_args, exec) => invokeCliTool('recruit_liepin_quota', {}, exec),
+      execute: async (args, exec) =>
+        invokeCliTool(
+          'recruit_liepin_quota',
+          typeof args.account === 'string' && args.account.trim()
+            ? { account: args.account.trim() }
+            : {},
+          exec
+        ),
       presentCall: (args) => ({
         card: 'generic',
         title: '猎聘商业额度查询 (quota)',
@@ -3625,6 +3733,7 @@ export function buildRecruitingDshToolSpecs(
       timeoutMs: 90_000,
       isConcurrencySafe: () => false,
       parameters: {
+        account: ACCOUNT_PARAM_SPEC,
         jobId: {
           type: 'string',
           required: true,
@@ -3673,6 +3782,7 @@ export function buildRecruitingDshToolSpecs(
       timeoutMs: 90_000,
       isConcurrencySafe: () => false,
       parameters: {
+        account: ACCOUNT_PARAM_SPEC,
         jobId: {
           type: 'string',
           required: true,
@@ -3716,6 +3826,7 @@ export function buildRecruitingDshToolSpecs(
       timeoutMs: 90_000,
       isConcurrencySafe: () => false,
       parameters: {
+        account: ACCOUNT_PARAM_SPEC,
         input: {
           type: 'json',
           required: true,
@@ -3754,6 +3865,7 @@ export function buildRecruitingDshToolSpecs(
       timeoutMs: 90_000,
       isConcurrencySafe: () => false,
       parameters: {
+        account: ACCOUNT_PARAM_SPEC,
         candidateRef: {
           type: 'string',
           description: '可选：本地账本中的候选人引用 ID（lp_ 开头）；缺省时只读查询会话附件元数据列表。'
@@ -3893,6 +4005,7 @@ export function buildRecruitingDshToolSpecs(
           enum: ['liepin', 'boss', 'zhilian', '51job', 'all'],
           description: '可选：招聘平台标识（猎聘试点默认 liepin，传 all 或留空表示匹配全平台）。'
         },
+        account: ACCOUNT_PARAM_SPEC,
         jobId: {
           type: 'string',
           description: '可选：平台职位 ID（优先于岗位名称精准匹配）。'
@@ -3970,6 +4083,7 @@ export function buildRecruitingDshToolSpecs(
       timeoutMs: 15_000,
       isConcurrencySafe: () => true,
       parameters: {
+        account: ACCOUNT_PARAM_SPEC,
         jobId: {
           type: 'string',
           description: '可选：按猎聘职位 ID 过滤或重置游标。'
@@ -4051,7 +4165,8 @@ export function buildRecruitingDshToolSpecs(
           enum: ['liepin', 'boss', 'zhilian', '51job'],
           required: true,
           description: '目标招聘平台标识。'
-        }
+        },
+        account: ACCOUNT_PARAM_SPEC
       },
       output: {
         schema: CLI_RESULT_OUTPUT_SCHEMA,
@@ -4085,6 +4200,7 @@ export function buildRecruitingDshToolSpecs(
           required: true,
           description: '目标招聘平台标识。'
         },
+        account: ACCOUNT_PARAM_SPEC,
         page: {
           type: 'integer',
           description: '可选：页码（智联支持，默认 1）。'
@@ -4126,6 +4242,7 @@ export function buildRecruitingDshToolSpecs(
           required: true,
           description: '目标招聘平台标识。'
         },
+        account: ACCOUNT_PARAM_SPEC,
         candidateRef: {
           type: 'string',
           description: '可选：51job 核验单人权益时传入 candidateRef。'
@@ -4163,6 +4280,7 @@ export function buildRecruitingDshToolSpecs(
           required: true,
           description: '目标招聘平台标识。'
         },
+        account: ACCOUNT_PARAM_SPEC,
         jobId: {
           type: 'string',
           required: true,
@@ -4233,6 +4351,7 @@ export function buildRecruitingDshToolSpecs(
           required: true,
           description: '目标招聘平台标识。'
         },
+        account: ACCOUNT_PARAM_SPEC,
         jobId: {
           type: 'string',
           description: '在招职位 ID / jobNumber（schemaOnly=true 时可省略）。'
@@ -4306,6 +4425,7 @@ export function buildRecruitingDshToolSpecs(
           required: true,
           description: '目标招聘平台标识。'
         },
+        account: ACCOUNT_PARAM_SPEC,
         input: {
           type: 'json',
           description: '可选：平台简历查询载荷 JSON 对象（如 BOSS 的 candidate 对象、智联的 resumeNumber/resumeK/resumeT、猎聘/51job 的 requestId/jobId/candidateRef）。'
@@ -4359,6 +4479,7 @@ export function buildRecruitingDshToolSpecs(
           required: true,
           description: '目标招聘平台标识。'
         },
+        account: ACCOUNT_PARAM_SPEC,
         mode: {
           type: 'string',
           enum: ['attachments', 'conversations'],
@@ -4445,6 +4566,7 @@ export function buildRecruitingDshToolSpecs(
           required: true,
           description: '目标招聘平台标识。'
         },
+        account: ACCOUNT_PARAM_SPEC,
         jobId: {
           type: 'string',
           description: '可选：按职位 ID / jobNumber 筛选或重置游标。'
@@ -4525,6 +4647,7 @@ export function buildRecruitingDshToolSpecs(
           required: true,
           description: '目标招聘平台标识。'
         },
+        account: ACCOUNT_PARAM_SPEC,
         tab: {
           type: 'string',
           description: '可选：聊天顶部状态筛选（如 全部/新招呼/我发起对方未回复/沟通中/已约面/不合适/收藏/已获取电话/已获取微信 或 DEFAULT_*）。'
@@ -4677,6 +4800,7 @@ export function buildRecruitingDshToolSpecs(
           required: true,
           description: '目标招聘平台标识。'
         },
+        account: ACCOUNT_PARAM_SPEC,
         action: {
           type: 'string',
           enum: ['list', 'schema', 'filters', 'count', 'search', 'quick-greetings'],
@@ -4811,6 +4935,7 @@ export function buildRecruitingDshToolSpecs(
           required: true,
           description: '目标招聘平台标识。'
         },
+        account: ACCOUNT_PARAM_SPEC,
         input: {
           type: 'json',
           description: '可选：传给平台 CLI `history --input` 的完整参数（如 userId/sessionId/endTime 等）。'
@@ -4864,6 +4989,7 @@ export function buildRecruitingDshToolSpecs(
           required: true,
           description: '目标招聘平台标识。'
         },
+        account: ACCOUNT_PARAM_SPEC,
         input: {
           type: 'json',
           description: '可选：传给平台 CLI `download --input` 的下载载荷。'
@@ -4933,6 +5059,7 @@ export function buildRecruitingDshToolSpecs(
           required: true,
           description: '目标招聘平台标识。'
         },
+        account: ACCOUNT_PARAM_SPEC,
         input: {
           type: 'json',
           description: '可选：传给 CLI `request-attachment --input` 的候选人/会话载荷。'
@@ -4982,6 +5109,7 @@ export function buildRecruitingDshToolSpecs(
           required: true,
           description: '目标招聘平台标识。'
         },
+        account: ACCOUNT_PARAM_SPEC,
         input: {
           type: 'json',
           description: '可选：传给 CLI `send --input` 的消息与目标候选人载荷。'
@@ -5031,6 +5159,7 @@ export function buildRecruitingDshToolSpecs(
           required: true,
           description: '目标招聘平台标识。'
         },
+        account: ACCOUNT_PARAM_SPEC,
         input: {
           type: 'json',
           description: '可选：传给 CLI `greet --input` 的候选人/话术载荷（需含 candidateRef / uid）。'
@@ -5080,6 +5209,7 @@ export function buildRecruitingDshToolSpecs(
           required: true,
           description: '目标招聘平台标识。'
         },
+        account: ACCOUNT_PARAM_SPEC,
         input: {
           type: 'json',
           description: '可选：传给 CLI `mark-read --input` 的会话载荷。'
@@ -5959,6 +6089,16 @@ export function buildRecruitingDshToolSpecs(
         jobKey: {
           type: 'string',
           description: '可选既有岗位 jobKey（更新已有岗位画像时可传）。'
+        },
+        platform: {
+          type: 'string',
+          enum: ['liepin', 'boss', 'zhilian', '51job', 'all'],
+          description: '可选：归属平台（不传默认 all 共享主画像；绑定某平台某账号专属 JD 时传对应平台）。'
+        },
+        account: ACCOUNT_PARAM_SPEC,
+        jobId: {
+          type: 'string',
+          description: '可选：归属平台职位 ID（与 platform + account 配合精准区分不同账号同名 JD）。'
         }
       },
       output: {
@@ -5982,9 +6122,43 @@ export function buildRecruitingDshToolSpecs(
         if (!jobTitle || !promptText) {
           throw new ToolArgsErrorCtor(['jobTitle/prompt: 岗位名称与主画像内容均不能为空'])
         }
+        const platformArg: 'liepin' | 'boss' | 'zhilian' | '51job' | 'all' =
+          args.platform === 'liepin' ||
+          args.platform === 'boss' ||
+          args.platform === 'zhilian' ||
+          args.platform === '51job'
+            ? args.platform
+            : 'all'
+        const rawAccount = typeof args.account === 'string' ? args.account.trim() : ''
+        let resolvedAccountId: string | undefined
+        let resolvedAccountLabel: string | undefined
+        let resolvedAccountName: string | null | undefined
+        if (platformArg !== 'all' && rawAccount) {
+          const slots = await host.configStore.listPlatformAccountSlots(platformArg)
+          const lower = rawAccount.toLowerCase()
+          const matchedSlot =
+            slots.find((s) => s.accountId === rawAccount) ??
+            slots.find((s) => s.label.trim().toLowerCase() === lower) ??
+            slots.find((s) => {
+              const st = host.coordinator.getStatus(platformArg, s.accountId)
+              return Boolean(st.accountName && st.accountName.trim().toLowerCase() === lower)
+            })
+          if (matchedSlot) {
+            const st = host.coordinator.getStatus(platformArg, matchedSlot.accountId)
+            resolvedAccountId = matchedSlot.accountId
+            resolvedAccountLabel = matchedSlot.label
+            resolvedAccountName = st.accountName
+          } else {
+            resolvedAccountId = rawAccount
+          }
+        }
         const saved = await host.jobPromptStore.upsert({
           jobKey: typeof args.jobKey === 'string' && args.jobKey.trim() ? args.jobKey.trim() : undefined,
-          platform: 'all',
+          platform: platformArg,
+          ...(resolvedAccountId ? { accountId: resolvedAccountId } : {}),
+          ...(resolvedAccountLabel ? { accountLabel: resolvedAccountLabel } : {}),
+          ...(resolvedAccountName !== undefined ? { accountName: resolvedAccountName } : {}),
+          ...(typeof args.jobId === 'string' && args.jobId.trim() ? { jobId: args.jobId.trim() } : {}),
           jobTitle,
           prompt: promptText,
           platformKeywords:
@@ -6390,6 +6564,21 @@ export async function apply(
     }, 'recruiting: bind ctx.agents')
   })
 
+  // Always synchronize configured account slots synchronously so ctx.tools.guard registers in tick 0
+  try {
+    const allAccountSlots = host.configStore.listAllAccountSlotsSync()
+    for (const slotList of Object.values(allAccountSlots)) {
+      for (const slot of slotList) {
+        host.cliRunner.registerAccountSlot(slot)
+      }
+    }
+    host.coordinator.syncConfiguredAccountSlots(allAccountSlots, (slot) =>
+      createPlatformProtocolClient(host.cliRunner, slot.platform, slot)
+    )
+  } catch {
+    // Non-fatal; default slots remain active
+  }
+
   if (!config.skipStartupHydration) {
     // Resolve active 4-platform CLI cleanly (env -> user-updated -> valid saved config -> bundled vendor/recruiting-skills)
     // and auto-heal stale saved paths on fresh/migrated HR machines so CLI_NOT_FOUND never appears out of the box.
@@ -6549,13 +6738,17 @@ export async function apply(
     'recruiting.tools.guard'
   )
 
-  // 3. Multi-platform session lifecycle (`turn/start` -> 0ms lock all idle logged-in platforms, `turn/end` -> 0ms unconditional unlock)
-  //    + per-channel tool mutex + all-platform greet full-resume hard gate + risk circuit-breaker
+  // 3. Multi-account per-slot session lifecycle:
+  //    - `turn/start` NO LONGER blind-locks all 4 platforms; surgical GUI lock is acquired per-`(platform, accountId)`
+  //      only when a tool actually targets that slot, keeping sibling accounts 100% interactive.
+  //    - `turn/end` / abort / error releases ONLY the slots locked by that turn (or all auto_turn slots when idle).
+  //    + per-slot tool mutex + all-platform greet full-resume hard gate + per-slot risk circuit-breaker
   const turnLockFallbackMs = Math.max(50, config.turnLockFallbackMs ?? 60_000)
   const activeChannelCalls = new Map<
     string,
-    { platform: PlatformId; sessionId: string | null }
+    { platform: PlatformId; accountId: string; slotKey: ChannelSlotKey; sessionId: string | null }
   >()
+  const sessionLockedSlots = new Map<string, Set<ChannelSlotKey>>()
   const activeShellIngestors = new Map<
     string,
     {
@@ -6569,14 +6762,79 @@ export async function apply(
   let activeTurnSessionId: string | null = null
   let turnFallbackTimer: ReturnType<typeof setTimeout> | null = null
 
-  const enabledPlatforms = (): PlatformId[] =>
-    DEFAULT_CHANNEL_REGISTRY.filter((d) => d.availability === 'enabled').map((d) => d.platform)
+  const resolveTargetSlotForCall = (
+    platform: PlatformId,
+    args?: Record<string, unknown> | null
+  ): { accountId: string; slotKey: ChannelSlotKey } => {
+    const rawHint =
+      typeof args?.account === 'string' && args.account.trim()
+        ? args.account.trim()
+        : typeof args?.accountId === 'string' && args.accountId.trim()
+          ? args.accountId.trim()
+          : ''
+    const slots = host.coordinator.getPlatformAccountSlots(platform)
+    if (rawHint) {
+      const lower = rawHint.toLowerCase()
+      const byId = slots.find((s) => s.accountId === rawHint)
+      if (byId) return { accountId: byId.accountId, slotKey: byId.slotKey }
+      const byLabel = slots.find((s) => s.label.trim().toLowerCase() === lower)
+      if (byLabel) return { accountId: byLabel.accountId, slotKey: byLabel.slotKey }
+      const statuses = host.coordinator.getPlatformSlotStatuses(platform)
+      const byName = statuses.find(
+        (st) => st.accountName && st.accountName.trim().toLowerCase() === lower
+      )
+      if (byName?.slotId) {
+        return {
+          accountId: byName.slotId,
+          slotKey: makeChannelSlotKey(platform, byName.slotId)
+        }
+      }
+      return {
+        accountId: rawHint,
+        slotKey: makeChannelSlotKey(platform, rawHint)
+      }
+    }
+    const defaultSlot = slots.find((s) => s.isDefault) ?? slots[0]
+    const accountId = defaultSlot?.accountId ?? DEFAULT_ACCOUNT_SLOT_ID
+    return {
+      accountId,
+      slotKey: makeChannelSlotKey(platform, accountId)
+    }
+  }
 
-  const hasActiveCallForPlatform = (platform: PlatformId): boolean => {
+  const recordSessionSlotLock = (turnKey: string, slotKey: ChannelSlotKey) => {
+    let set = sessionLockedSlots.get(turnKey)
+    if (!set) {
+      set = new Set<ChannelSlotKey>()
+      sessionLockedSlots.set(turnKey, set)
+    }
+    set.add(slotKey)
+  }
+
+  const hasActiveCallForSlot = (slotKey: ChannelSlotKey): boolean => {
     for (const entry of activeChannelCalls.values()) {
-      if (entry.platform === platform) return true
+      if (entry.slotKey === slotKey) return true
     }
     return false
+  }
+
+  const isSlotLockedByOtherSession = (slotKey: ChannelSlotKey, ignoreTurnKey?: string): boolean => {
+    for (const [key, set] of sessionLockedSlots.entries()) {
+      if (ignoreTurnKey && key === ignoreTurnKey) continue
+      if (set.has(slotKey)) return true
+    }
+    return false
+  }
+
+  const releaseSessionLockedSlotsForTurn = (turnKey: string) => {
+    const locked = sessionLockedSlots.get(turnKey)
+    if (!locked) return
+    sessionLockedSlots.delete(turnKey)
+    for (const slotKey of locked) {
+      if (!hasActiveCallForSlot(slotKey) && !isSlotLockedByOtherSession(slotKey, turnKey)) {
+        host.coordinator.releaseSessionTurnLock(slotKey)
+      }
+    }
   }
 
   const clearTurnFallbackTimer = () => {
@@ -6589,20 +6847,26 @@ export async function apply(
   const releaseAllSessionTurnLocks = () => {
     clearTurnFallbackTimer()
     activeChannelCalls.clear()
+    sessionLockedSlots.clear()
     activeTurnSessionId = null
     host.coordinator.clearAllPlatformTasks()
-    for (const platform of enabledPlatforms()) {
-      host.coordinator.releaseSessionTurnLock(platform)
+    for (const st of host.coordinator.getAllSlotStatuses()) {
+      host.coordinator.releaseSessionTurnLock(
+        st.slotKey ?? makeChannelSlotKey(st.platform, st.slotId ?? DEFAULT_ACCOUNT_SLOT_ID)
+      )
     }
   }
 
   const releaseAutoTurnLockIfIdle = () => {
     clearTurnFallbackTimer()
     if (activeChannelCalls.size > 0 || activeSessionTurns.size > 0) return
+    sessionLockedSlots.clear()
     activeTurnSessionId = null
     host.coordinator.clearAllPlatformTasks()
-    for (const platform of enabledPlatforms()) {
-      host.coordinator.releaseSessionTurnLock(platform)
+    for (const st of host.coordinator.getAllSlotStatuses()) {
+      host.coordinator.releaseSessionTurnLock(
+        st.slotKey ?? makeChannelSlotKey(st.platform, st.slotId ?? DEFAULT_ACCOUNT_SLOT_ID)
+      )
     }
   }
 
@@ -6615,19 +6879,17 @@ export async function apply(
     turnFallbackTimer.unref?.()
   }
 
-  // Clear fallback timer whenever no enabled platform remains in auto_turn
+  // Clear fallback timer whenever no slot remains in auto_turn
   ctx.effect(
     () =>
       host.coordinator.subscribe(() => {
-        const anyAutoTurn = enabledPlatforms().some((p) => {
-          const st = host.coordinator.getStatus(p)
-          return st.state === 'ai_running' && st.lockMode === 'auto_turn'
-        })
+        const allStatuses = host.coordinator.getAllSlotStatuses()
+        const anyAutoTurn = allStatuses.some(
+          (st) => st.state === 'ai_running' && st.lockMode === 'auto_turn'
+        )
         if (!anyAutoTurn) {
           clearTurnFallbackTimer()
-          const anyAi = enabledPlatforms().some(
-            (p) => host.coordinator.getStatus(p).state === 'ai_running'
-          )
+          const anyAi = allStatuses.some((st) => st.state === 'ai_running')
           if (!anyAi) {
             activeTurnSessionId = null
           }
@@ -6728,15 +6990,18 @@ export async function apply(
           }
 
           const preMutexPlatform = detectChannelMutexPlatform(exec.name, rawArgsForGuard)
+          const preTargetSlot = preMutexPlatform
+            ? resolveTargetSlotForCall(preMutexPlatform, rawArgsForGuard)
+            : null
           const isShellCliPreExec =
             preMutexPlatform !== null &&
             detectShellPlatformCliInvocation(exec.name, rawArgsForGuard) !== null
-          if (preMutexPlatform && isShellCliPreExec && hasActiveCallForPlatform(preMutexPlatform)) {
+          if (preMutexPlatform && preTargetSlot && isShellCliPreExec && hasActiveCallForSlot(preTargetSlot.slotKey)) {
             const activeOtherCall = [...activeChannelCalls.entries()].some(
-              ([cid, entry]) => cid !== exec.callId && entry.platform === preMutexPlatform
+              ([cid, entry]) => cid !== exec.callId && entry.slotKey === preTargetSlot.slotKey
             )
             if (activeOtherCall) {
-              const reason = `风控安全红线：${preMutexPlatform} 平台当前已有操作正在执行，严禁并发拉起多个同平台 CLI 任务（禁止 Bot 并发执行多岗位/多操作，必须单平台单线串行）。`
+              const reason = `风控安全红线：${preTargetSlot.slotKey} 账号当前已有操作正在执行，严禁并发拉起多个同一账号 CLI 任务（同一账号必须单线串行，同平台不同账号可并行）。`
               ctx.logger?.warn?.(`[recruiting:single-lane-shell-block] ${reason}`)
               return {
                 kind: 'deny',
@@ -6750,11 +7015,11 @@ export async function apply(
             }
           }
 
-          if (preMutexPlatform && execSessionIdForGuard) {
-            const currentTask = host.coordinator.getActiveTask(preMutexPlatform)
+          if (preMutexPlatform && preTargetSlot && execSessionIdForGuard) {
+            const currentTask = host.coordinator.getActiveTask(preTargetSlot.slotKey)
             if (currentTask && currentTask.sessionId !== execSessionIdForGuard) {
               const conflictCheck = host.coordinator.tryAcquirePlatformTask(
-                preMutexPlatform,
+                preTargetSlot.slotKey,
                 execSessionIdForGuard
               )
               if (!conflictCheck.acquired) {
@@ -6771,18 +7036,20 @@ export async function apply(
             }
           }
 
-          const decision = preMutexPlatform
-            ? await host.coordinator.runWithPlatformMutex(
-                preMutexPlatform,
-                () =>
-                  evaluatePreExecuteGuard(exec.name, rawArgsForGuard, host.coordinator, {
-                    sessionId: execSessionIdForGuard
-                  }),
-                { label: `pre-execute:${exec.name}`, sessionId: execSessionIdForGuard }
-              )
-            : await evaluatePreExecuteGuard(exec.name, rawArgsForGuard, host.coordinator, {
-                sessionId: execSessionIdForGuard
-              })
+          const decision =
+            preMutexPlatform && preTargetSlot
+              ? await host.coordinator.runWithPlatformMutex(
+                  preTargetSlot.slotKey,
+                  () =>
+                    evaluatePreExecuteGuard(exec.name, rawArgsForGuard, host.coordinator, {
+                      sessionId: execSessionIdForGuard,
+                      accountId: preTargetSlot.accountId
+                    }),
+                  { label: `pre-execute:${exec.name}`, sessionId: execSessionIdForGuard }
+                )
+              : await evaluatePreExecuteGuard(exec.name, rawArgsForGuard, host.coordinator, {
+                  sessionId: execSessionIdForGuard
+                })
           if (!decision.allowed) {
             return {
               kind: 'deny',
@@ -6812,15 +7079,17 @@ export async function apply(
               targetPlat === 'liepin'
                 ? 'recruit_liepin_resume（execute: true）或 recruit_channel_resume'
                 : `recruit_channel_resume（platform: "${targetPlat}"${targetPlat === '51job' ? ', execute: true' : ''}）`
+            const targetSlotKeyForGreet =
+              preTargetSlot?.slotKey ?? makeChannelSlotKey(targetPlat, DEFAULT_ACCOUNT_SLOT_ID)
             const releaseToolOnlyLockIfNeeded = async () => {
               if (
                 activeSessionTurns.size === 0 &&
-                !hasActiveCallForPlatform(targetPlat)
+                !hasActiveCallForSlot(targetSlotKeyForGreet)
               ) {
                 if (decision.acquiredLock) {
                   await decision.release?.()
                 } else if (execSessionIdForGuard) {
-                  host.coordinator.releasePlatformTask(targetPlat, execSessionIdForGuard)
+                  host.coordinator.releasePlatformTask(targetSlotKeyForGreet, execSessionIdForGuard)
                 }
               }
             }
@@ -6873,31 +7142,45 @@ export async function apply(
           }
 
           const mutexPlatform = detectChannelMutexPlatform(exec.name, argObj)
-          if (mutexPlatform) {
+          const targetSlot = mutexPlatform
+            ? (preTargetSlot ?? resolveTargetSlotForCall(mutexPlatform, argObj))
+            : null
+          if (mutexPlatform && targetSlot) {
             clearTurnFallbackTimer()
             activeChannelCalls.set(exec.callId, {
               platform: mutexPlatform,
+              accountId: targetSlot.accountId,
+              slotKey: targetSlot.slotKey,
               sessionId: execSessionId
             })
             if (execSessionId) {
               activeTurnSessionId = execSessionId
-              host.captureBatchStore.bindPlatformSession(mutexPlatform, execSessionId)
+              host.captureBatchStore.bindPlatformSession(
+                mutexPlatform,
+                execSessionId,
+                targetSlot.accountId
+              )
             }
+            // Surgical per-slot GUI lock: lock ONLY the targeted (platform, accountId) slot!
             if (activeSessionTurns.size > 0) {
-              host.coordinator.acquireSessionTurnLock(mutexPlatform)
+              const lockOwnerKey = execSessionId ?? '__default__'
+              recordSessionSlotLock(lockOwnerKey, targetSlot.slotKey)
+              host.coordinator.acquireSessionTurnLock(targetSlot.slotKey, {
+                activeActionLabel: 'AI 正在操作当前账号，已自动锁定该账号官方页…'
+              })
             }
           }
 
           try {
             const downstream = await next()
-            if (downstream.kind !== 'allow' && mutexPlatform) {
+            if (downstream.kind !== 'allow' && mutexPlatform && targetSlot) {
               activeChannelCalls.delete(exec.callId)
               if (
                 execSessionId &&
                 !activeSessionTurns.has(execSessionId) &&
-                !hasActiveCallForPlatform(mutexPlatform)
+                !hasActiveCallForSlot(targetSlot.slotKey)
               ) {
-                host.coordinator.releasePlatformTask(mutexPlatform, execSessionId)
+                host.coordinator.releasePlatformTask(targetSlot.slotKey, execSessionId)
               }
               if (activeChannelCalls.size === 0 && activeSessionTurns.size === 0) {
                 releaseAutoTurnLockIfIdle()
@@ -6975,14 +7258,14 @@ export async function apply(
             }
             return downstream
           } catch (err) {
-            if (mutexPlatform) {
+            if (mutexPlatform && targetSlot) {
               activeChannelCalls.delete(exec.callId)
               if (
                 execSessionId &&
                 !activeSessionTurns.has(execSessionId) &&
-                !hasActiveCallForPlatform(mutexPlatform)
+                !hasActiveCallForSlot(targetSlot.slotKey)
               ) {
-                host.coordinator.releasePlatformTask(mutexPlatform, execSessionId)
+                host.coordinator.releasePlatformTask(targetSlot.slotKey, execSessionId)
               }
               if (activeChannelCalls.size === 0 && activeSessionTurns.size === 0) {
                 releaseAutoTurnLockIfIdle()
@@ -7004,19 +7287,30 @@ export async function apply(
         const resultPayload = listenerArgs[1]
         const trackedCall = callId ? activeChannelCalls.get(callId) : undefined
         const trackedPlatform = trackedCall?.platform
+        const trackedSlotKey = trackedCall?.slotKey
         const trackedSessionId = trackedCall?.sessionId ?? null
         const inferredPlatform =
           trackedPlatform ??
           (exec?.name ? detectChannelMutexPlatform(exec.name, exec.arguments) : null)
+        const inferredSlotKey: ChannelSlotKey | null =
+          trackedSlotKey ??
+          (inferredPlatform
+            ? resolveTargetSlotForCall(
+                inferredPlatform,
+                exec?.arguments && typeof exec.arguments === 'object'
+                  ? (exec.arguments as Record<string, unknown>)
+                  : undefined
+              ).slotKey
+            : null)
 
-        if (callId && trackedPlatform) {
+        if (callId && trackedPlatform && trackedSlotKey) {
           activeChannelCalls.delete(callId)
           if (
             trackedSessionId &&
             !activeSessionTurns.has(trackedSessionId) &&
-            !hasActiveCallForPlatform(trackedPlatform)
+            !hasActiveCallForSlot(trackedSlotKey)
           ) {
-            host.coordinator.releasePlatformTask(trackedPlatform, trackedSessionId)
+            host.coordinator.releasePlatformTask(trackedSlotKey, trackedSessionId)
           }
         }
 
@@ -7059,10 +7353,10 @@ export async function apply(
           if (hardCircuitStop) {
             void host.coordinator
               .enterInterventionRequired(
-                inferredPlatform,
+                inferredSlotKey ?? inferredPlatform,
                 sig.code || 'PLATFORM_RISK_OR_STOP',
                 sig.chineseReason ||
-                  '检测到平台风控验证、停止标记或写入未知态，已自动暂停 AI 协议工具并解锁官方页，请人工核查。',
+                  '检测到平台风控验证、停止标记或写入未知态，已自动暂停当前账号 AI 协议工具并解锁官方页（不影响同平台其他账号运行），请人工核查。',
                 'risk_or_auth'
               )
               .catch(() => undefined)
@@ -7070,17 +7364,17 @@ export async function apply(
           }
         }
 
-        if (!trackedPlatform) return
-        if (!hasActiveCallForPlatform(trackedPlatform)) {
-          const latest = host.coordinator.getStatus(trackedPlatform)
+        if (!trackedPlatform || !trackedSlotKey) return
+        if (!hasActiveCallForSlot(trackedSlotKey)) {
+          const latest = host.coordinator.getStatus(trackedSlotKey)
           if (latest.state === 'ai_running' && latest.lockMode === 'auto_turn') {
             if (activeSessionTurns.size > 0) {
-              host.coordinator.updateAiActivity(trackedPlatform, {
+              host.coordinator.updateAiActivity(trackedSlotKey, {
                 activeToolName: null,
                 activeActionLabel: 'AI 会话运行中，正在分析本轮结果…'
               })
             } else {
-              host.coordinator.updateAiActivity(trackedPlatform, {
+              host.coordinator.updateAiActivity(trackedSlotKey, {
                 activeToolName: null,
                 activeActionLabel: 'AI 正在分析本轮结果，保持浏览器锁定…'
               })
@@ -7111,13 +7405,8 @@ export async function apply(
           if (sessionId) activeTurnSessionId = sessionId
           host.captureBatchStore.beginTurn(turnKey, turnId)
           clearTurnFallbackTimer()
-
-          // 0ms synchronous, zero-network lock across all enabled idle logged-in platforms
-          for (const platform of enabledPlatforms()) {
-            host.coordinator.acquireSessionTurnLock(platform, {
-              activeActionLabel: 'AI 会话运行中，已自动接管并锁定浏览器…'
-            })
-          }
+          // Multi-account surgical locking: NEVER blind-lock all 4 platforms on turn/start.
+          // The targeted (platform, accountId) slot is locked on-demand when a tool actually invokes it.
           return
         }
 
@@ -7139,6 +7428,7 @@ export async function apply(
                 activeChannelCalls.delete(cid)
               }
             }
+            releaseSessionLockedSlotsForTurn(sessionId)
             host.captureBatchStore.endTurn(sessionId)
           } else {
             activeDingTalkHmSessions.clear()
@@ -7178,6 +7468,7 @@ export async function apply(
           activeChannelCalls.delete(cid)
         }
       }
+      releaseSessionLockedSlotsForTurn(sessionId)
       host.captureBatchStore.endTurn(sessionId)
     } else {
       activeDingTalkHmSessions.clear()
@@ -7308,7 +7599,8 @@ export async function apply(
     writeChunk(
       `event: snapshot\ndata: ${JSON.stringify({
         descriptors: host.coordinator.listChannels(),
-        statuses: host.coordinator.getAllStatuses()
+        statuses: host.coordinator.getAllStatuses(),
+        slotStatuses: host.coordinator.getAllSlotStatuses()
       })}\n\n`
     )
     void host.beisenService
@@ -7564,6 +7856,7 @@ export async function apply(
     () => () => {
       clearTurnFallbackTimer()
       activeChannelCalls.clear()
+      sessionLockedSlots.clear()
       for (const ingestor of activeShellIngestors.values()) {
         clearInterval(ingestor.timer)
         ingestor.activity.finishIfEphemeral()

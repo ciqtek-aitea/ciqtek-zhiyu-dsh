@@ -37,6 +37,7 @@ import {
   canSelectCandidateForPush,
   dedupeCandidatesByUid,
   groupCandidatesByRoundForPush,
+  platformDisplayLabel,
   type DeskThemeMode
 } from '../lib/review-utils.js'
 import type { RecruitingApiClient, SaveJobPromptPayload } from '../types.js'
@@ -122,6 +123,8 @@ function mapTalentEntryToUnifiedCandidate(entry: TalentPoolIndexEntry): ReviewCa
     jobKey: entry.latestJobKey ?? null,
     jobTitle: entry.latestJobTitle ?? null,
     platform: entry.platform,
+    ...(entry.accountId ? { accountId: entry.accountId } : {}),
+    ...(entry.accountLabel ? { accountLabel: entry.accountLabel } : {}),
     sourcingChannel: entry.sourcingChannel ?? null,
     evaluationCount: entry.evaluationCount
   }
@@ -141,7 +144,7 @@ function mapRoundToUnifiedCandidates(round: ReviewRoundFile): ReviewCandidate[] 
 export function RecruitingReviewTab({
   apiClient,
   isActive = true,
-  accountName = 'liepin-account',
+  accountName,
   onOpenZhiyuBatch,
   onFocusAiChat,
   onOpenExternalAttachment,
@@ -226,6 +229,8 @@ export function RecruitingReviewTab({
   const [demoJobPrompts, setDemoJobPrompts] = useState<JobPromptRecord[]>([])
   const [jobPromptsModalOpen, setJobPromptsModalOpen] = useState(false)
   const [jobPromptsInitialTab, setJobPromptsInitialTab] = useState<'master' | 'diff' | 'history'>('master')
+  const [jobPromptsInitialPlatform, setJobPromptsInitialPlatform] = useState<'all' | PlatformId>('all')
+  const [jobPromptsInitialAccountId, setJobPromptsInitialAccountId] = useState<string | null>(null)
   const [jobPromptsInitialTitle, setJobPromptsInitialTitle] = useState<string | null>(null)
   const [jobPromptsSyncingLive, setJobPromptsSyncingLive] = useState(false)
   const [jobPromptsLiveSyncError, setJobPromptsLiveSyncError] = useState<string | null>(null)
@@ -298,7 +303,7 @@ export function RecruitingReviewTab({
   }, [apiClient])
 
   const refreshJobPrompts = useCallback(
-    async (syncLive = false, syncPlatform?: PlatformId | 'all') => {
+    async (syncLive = false, syncPlatform?: PlatformId | 'all', syncAccountId?: string) => {
       if (!apiClient.listJobPrompts) return
       if (syncLive) {
         setJobPromptsSyncingLive(true)
@@ -309,7 +314,7 @@ export function RecruitingReviewTab({
         let syncSummary: string | null = null
         if (syncLive && apiClient.syncJobPromptJobs) {
           const target = syncPlatform ?? 'all'
-          const syncRes = await apiClient.syncJobPromptJobs(target)
+          const syncRes = await apiClient.syncJobPromptJobs(target, syncAccountId)
           syncErr = syncRes.liveSyncError ?? null
           syncSummary = syncRes.liveSyncSummary ?? null
           const fullRes = await apiClient.listJobPrompts({})
@@ -320,7 +325,13 @@ export function RecruitingReviewTab({
           return
         }
         const res = await apiClient.listJobPrompts(
-          syncLive ? { syncLive: true, ...(syncPlatform ? { platform: syncPlatform } : {}) } : {}
+          syncLive
+            ? {
+                syncLive: true,
+                ...(syncPlatform ? { platform: syncPlatform } : {}),
+                ...(syncAccountId ? { accountId: syncAccountId } : {})
+              }
+            : {}
         )
         setJobPromptItems(res.items)
         setAvailablePromptJobs(res.availableJobs)
@@ -821,12 +832,20 @@ export function RecruitingReviewTab({
     for (const group of pushRoundGroups) {
       const groupTitle =
         pushRoundGroups.length > 1 ? `${title} · ${group.jobTitle}` : title
+      const candWithAccount = group.candidates.find(
+        (c) => Boolean(c.accountLabel?.trim()) || (c.accountId && c.accountId !== 'default')
+      )
+      const resolvedGroupAccount =
+        accountName?.trim() ||
+        (candWithAccount
+          ? `${platformDisplayLabel(group.platform)} · ${candWithAccount.accountLabel?.trim() || candWithAccount.accountId}`
+          : undefined)
       await apiClient.pushZhiyuBatch({
         roundId: group.roundId,
         platform: group.platform,
         candidateUids: group.candidates.map((c) => c.uid),
         reviewerIds,
-        account: accountName,
+        ...(resolvedGroupAccount ? { account: resolvedGroupAccount } : {}),
         title: groupTitle,
         jobTitle: group.jobTitle,
         confirmedByUser: true
@@ -921,9 +940,16 @@ export function RecruitingReviewTab({
   }, [effectivePromptItems])
 
   const handleOpenJobPromptsModal = useCallback(
-    (jobTitle?: string | null, _platform?: PlatformId, tab: 'master' | 'diff' | 'history' = 'master') => {
+    (
+      jobTitle?: string | null,
+      platform?: PlatformId,
+      tab: 'master' | 'diff' | 'history' = 'master',
+      accountId?: string | null
+    ) => {
       captureFocusTrigger()
       setJobPromptsInitialTitle(jobTitle ?? null)
+      setJobPromptsInitialPlatform(platform ?? 'all')
+      setJobPromptsInitialAccountId(accountId ?? null)
       setJobPromptsInitialTab(tab)
       setJobPromptsLiveSyncError(null)
       setJobPromptsLiveSyncSummary(null)
@@ -935,13 +961,16 @@ export function RecruitingReviewTab({
     [demoRound, refreshJobPrompts]
   )
 
-  const handleSyncLiveJobPrompts = async (platform: PlatformId | 'all' = 'all') => {
+  const handleSyncLiveJobPrompts = async (
+    platform: PlatformId | 'all' = 'all',
+    accountId?: string
+  ) => {
     if (demoRound) {
       setJobPromptsLiveSyncSummary(null)
       setJobPromptsLiveSyncError('演练模式不发起真实平台网络同步，仅支持本地内存态配置演示。')
       return
     }
-    await refreshJobPrompts(true, platform)
+    await refreshJobPrompts(true, platform, accountId)
   }
 
   const handleSaveJobPrompt = async (
@@ -1217,14 +1246,16 @@ export function RecruitingReviewTab({
           onExitDemoMode={handleExitDemoMode}
           onSyncTalentPool={() => void handleSyncAndRefresh()}
           configuredJobTitles={configuredJobTitles}
-          onOpenJobPromptForJob={(jobTitle, platform) =>
-            handleOpenJobPromptsModal(jobTitle, platform)
+          onOpenJobPromptForJob={(jobTitle, platform, accountId) =>
+            handleOpenJobPromptsModal(jobTitle, platform, 'master', accountId)
           }
           rounds={demoRound ? [] : rounds}
           activeRoundScope={activeRoundScope}
           onChangeRoundScope={(scope) => setActiveRoundScope(scope)}
           configuredPromptCount={configuredPromptCount}
-          onOpenJobPrompts={(jobTitle, platform) => handleOpenJobPromptsModal(jobTitle, platform, 'master')}
+          onOpenJobPrompts={(jobTitle, platform, accountId) =>
+            handleOpenJobPromptsModal(jobTitle, platform, 'master', accountId)
+          }
           jobPromptItems={effectivePromptItems}
           onOpenCalibrationDiff={(jobTitle) => handleOpenJobPromptsModal(jobTitle, undefined, 'diff')}
           onHandoffToBot={(jobTitle, rec) => void handleHandoffToBot(jobTitle, rec)}
@@ -1308,6 +1339,8 @@ export function RecruitingReviewTab({
       <CalibrationDiffDrawer
         open={jobPromptsModalOpen}
         initialTab={jobPromptsInitialTab}
+        initialPlatformFilter={jobPromptsInitialPlatform}
+        initialAccountId={jobPromptsInitialAccountId}
         isDemoMode={Boolean(demoRound)}
         items={effectivePromptItems}
         availableJobs={effectiveAvailablePromptJobs}
@@ -1327,6 +1360,8 @@ export function RecruitingReviewTab({
         onClose={() => {
           setJobPromptsModalOpen(false)
           setJobPromptsInitialTitle(null)
+          setJobPromptsInitialPlatform('all')
+          setJobPromptsInitialAccountId(null)
           restoreFocusTrigger()
         }}
       />

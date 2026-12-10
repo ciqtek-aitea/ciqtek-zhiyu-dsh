@@ -2,7 +2,8 @@ import { AsyncLocalStorage } from 'node:async_hooks'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
-import type { PlatformId, PreExecuteGuardDecision } from '../shared/types.js'
+import { DEFAULT_ACCOUNT_SLOT_ID } from '../shared/channels.js'
+import type { ChannelSlotKey, PlatformId, PreExecuteGuardDecision } from '../shared/types.js'
 import type { ChannelSessionCoordinator } from './services/channel-coordinator.js'
 import type { CliExecutionResult } from './services/node-cli-runner.js'
 
@@ -31,6 +32,7 @@ export const LOCAL_READONLY_TOOLS = new Set([
   'recruit_job_prompt_get',
   'recruit_liepin_cursors',
   'recruit_channel_cursors',
+  'recruit_channel_accounts',
   'recruit_workbench_import_resumes'
 ])
 
@@ -1037,10 +1039,12 @@ export function evaluateSyncHardGuard(
 }
 
 export interface EvaluatePreExecuteGuardOptions {
-  /** Caller session/task ID used to enforce single-active-task exclusivity per platform. */
+  /** Caller session/task ID used to enforce single-active-task exclusivity per (platform, accountId). */
   sessionId?: string | null
-  /** Human-readable task label shown when another session/task tries to interleave on the same platform. */
+  /** Human-readable task label shown when another session/task tries to interleave on the same account. */
   taskLabel?: string
+  /** Resolved account slot ID for multi-account isolation ('default' | 'slot-2' | ...). */
+  accountId?: string | null
 }
 
 /**
@@ -1083,8 +1087,21 @@ export async function evaluatePreExecuteGuard(
   // Gate 3: Channel mutex enforcement for all 4 platforms (native `recruit_*` tools + Shell CLI network commands)
   const targetPlatform = detectChannelMutexPlatform(cleanToolName, args)
   if (targetPlatform) {
+    const resolvedTarget = coordinator.resolveSlotTarget(
+      targetPlatform,
+      options.accountId ??
+        (typeof args?.accountId === 'string' && args.accountId.trim()
+          ? args.accountId.trim()
+          : undefined)
+    )
+    const targetSlotKey: ChannelSlotKey = resolvedTarget.slotKey
+    const targetAccountId = resolvedTarget.slotId
     const label = platformLabel(targetPlatform)
-    const status = coordinator.getStatus(targetPlatform)
+    const status = coordinator.getStatus(targetSlotKey)
+    const accountDisplay =
+      status.accountLabel && status.slotId !== DEFAULT_ACCOUNT_SLOT_ID
+        ? `${label}（${status.accountName || status.accountLabel}）`
+        : label
     const isShellCli = detectShellPlatformCliInvocation(cleanToolName, args) !== null
     const actionLabel = isShellCli
       ? describeShellPlatformCliAction(targetPlatform, args)
@@ -1094,10 +1111,12 @@ export async function evaluatePreExecuteGuard(
       return {
         allowed: false,
         code: 'CHANNEL_NOT_LOGGED_IN',
-        reason: `${label}尚未登录，无法调用${label}工具或 CLI。请先在「招聘渠道」${label}页完成扫码登录并同步登录态。`,
-        remediation: `打开「招聘渠道」-> ${label}页 -> 扫码登录 -> 自动或手动完成单向同步登录态。`,
+        reason: `${accountDisplay}尚未登录，无法调用${label}工具或 CLI。请先在「招聘渠道」${label}页完成扫码登录并同步登录态。`,
+        remediation: `打开「招聘渠道」-> ${label}页 -> 选择对应账号 -> 扫码登录 -> 自动或手动完成单向同步登录态。`,
         acquiredLock: false,
-        platform: targetPlatform
+        platform: targetPlatform,
+        accountId: targetAccountId,
+        slotKey: targetSlotKey
       }
     }
 
@@ -1107,10 +1126,12 @@ export async function evaluatePreExecuteGuard(
         code: 'CHANNEL_INTERVENTION_REQUIRED',
         reason:
           status.interventionReason ||
-          `${label}当前处于风控验证或登录态失效待人工介入状态，已暂停 AI 协议工具。`,
-        remediation: `请在常驻${label}官方页完成安全验证或重新登录，确认页面正常后点击「处理完成，继续 AI」。`,
+          `${accountDisplay}当前处于风控验证或登录态失效待人工介入状态，已暂停 AI 协议工具。`,
+        remediation: `请在常驻${label}官方页切换到对应账号完成安全验证或重新登录，确认页面正常后点击「处理完成，继续 AI」（其他账号仍可正常使用）。`,
         acquiredLock: false,
-        platform: targetPlatform
+        platform: targetPlatform,
+        accountId: targetAccountId,
+        slotKey: targetSlotKey
       }
     }
 
@@ -1118,9 +1139,11 @@ export async function evaluatePreExecuteGuard(
       return {
         allowed: false,
         code: 'CHANNEL_TRANSITION_BUSY',
-        reason: `${label}渠道当前正处于状态切换中（${status.state}），请稍候再试。`,
+        reason: `${accountDisplay}渠道当前正处于状态切换中（${status.state}），请稍候再试。`,
         acquiredLock: false,
-        platform: targetPlatform
+        platform: targetPlatform,
+        accountId: targetAccountId,
+        slotKey: targetSlotKey
       }
     }
 
@@ -1128,11 +1151,13 @@ export async function evaluatePreExecuteGuard(
       return {
         allowed: false,
         code: 'CHANNEL_HUMAN_TAKEOVER_ACTIVE',
-        reason: `HR 正在人工接管${label}浏览器，请待 HR 点击「交由 AI 托管」或「恢复 AI 可用」后再试。`,
+        reason: `HR 正在人工接管${accountDisplay}浏览器，请待 HR 点击「交由 AI 托管」或「恢复 AI 可用」后再试。`,
         remediation:
           '请在「招聘渠道」顶栏点击「交由 AI 托管」或「恢复 AI 可用」释放人工接管态后重试。',
         acquiredLock: false,
-        platform: targetPlatform
+        platform: targetPlatform,
+        accountId: targetAccountId,
+        slotKey: targetSlotKey
       }
     }
 
@@ -1143,7 +1168,7 @@ export async function evaluatePreExecuteGuard(
     let newlyAcquiredTaskLease = false
     if (callerSessionId) {
       const taskAcquire = coordinator.tryAcquirePlatformTask(
-        targetPlatform,
+        targetSlotKey,
         callerSessionId,
         options.taskLabel ?? actionLabel
       )
@@ -1152,9 +1177,11 @@ export async function evaluatePreExecuteGuard(
           allowed: false,
           code: 'CHANNEL_CONFLICT_ACTIVE_TASK',
           reason: taskAcquire.reason,
-          remediation: `请等待${label}平台当前任务结束后再继续，同一平台严禁发岗与寻聘交错执行。`,
+          remediation: `请等待${accountDisplay}当前任务结束后再继续，同一账号严禁并发交错执行（同平台其他账号可独立并行）。`,
           acquiredLock: false,
-          platform: targetPlatform
+          platform: targetPlatform,
+          accountId: targetAccountId,
+          slotKey: targetSlotKey
         }
       }
       newlyAcquiredTaskLease = taskAcquire.newlyAcquired
@@ -1162,13 +1189,13 @@ export async function evaluatePreExecuteGuard(
 
     const releaseTaskLeaseIfOwned = () => {
       if (callerSessionId && newlyAcquiredTaskLease) {
-        coordinator.releasePlatformTask(targetPlatform, callerSessionId)
+        coordinator.releasePlatformTask(targetSlotKey, callerSessionId)
       }
     }
 
     if (status.state === 'human_gui') {
       try {
-        const nextStatus = await coordinator.enterAiMode(targetPlatform, {
+        const nextStatus = await coordinator.enterAiMode(targetSlotKey, {
           lockMode: 'auto_turn',
           activeToolName: cleanToolName,
           activeActionLabel: actionLabel
@@ -1184,22 +1211,26 @@ export async function evaluatePreExecuteGuard(
                 : 'CHANNEL_INTERVENTION_REQUIRED'),
             reason:
               nextStatus.interventionReason ||
-              `进入${label} AI 托管模式未通过会话校验，请先在${label}页核实登录或安全验证状态。`,
+              `进入${accountDisplay} AI 托管模式未通过会话校验，请先在${label}页核实登录或安全验证状态。`,
             acquiredLock: false,
-            platform: targetPlatform
+            platform: targetPlatform,
+            accountId: targetAccountId,
+            slotKey: targetSlotKey
           }
         }
         return {
           allowed: true,
           code: 'ALLOWED_LOCK_ACQUIRED',
-          reason: `已自动切入 AI 托管模式（锁定${label}人工交互并完成单向 Cookie 刷新）。`,
+          reason: `已自动切入 AI 托管模式（锁定${accountDisplay}人工交互并完成单向 Cookie 刷新）。`,
           acquiredLock: true,
           platform: targetPlatform,
+          accountId: targetAccountId,
+          slotKey: targetSlotKey,
           release: async () => {
             releaseTaskLeaseIfOwned()
-            const latest = coordinator.getStatus(targetPlatform)
+            const latest = coordinator.getStatus(targetSlotKey)
             if (latest.state === 'ai_running' && latest.lockMode === 'auto_turn') {
-              await coordinator.releaseToHumanAfterTask(targetPlatform)
+              await coordinator.releaseToHumanAfterTask(targetSlotKey)
             }
           }
         }
@@ -1209,24 +1240,28 @@ export async function evaluatePreExecuteGuard(
         return {
           allowed: false,
           code: errorObj.code || 'CHANNEL_ENTER_AI_FAILED',
-          reason: errorObj.message || `切换${label}至 AI 托管模式失败，请检查工作区与登录状态。`,
+          reason: errorObj.message || `切换${accountDisplay}至 AI 托管模式失败，请检查工作区与登录状态。`,
           acquiredLock: false,
-          platform: targetPlatform
+          platform: targetPlatform,
+          accountId: targetAccountId,
+          slotKey: targetSlotKey
         }
       }
     }
 
     // Already in `ai_running` -> update active tool label so live SSE reflects current action
-    coordinator.updateAiActivity(targetPlatform, {
+    coordinator.updateAiActivity(targetSlotKey, {
       activeToolName: cleanToolName,
       activeActionLabel: actionLabel
     })
     return {
       allowed: true,
       code: 'ALLOWED_ALREADY_LOCKED',
-      reason: `${label}已处于 AI 托管互斥锁保护中，允许执行${label}操作。`,
+      reason: `${accountDisplay}已处于 AI 托管互斥锁保护中，允许执行${label}操作。`,
       acquiredLock: false,
       platform: targetPlatform,
+      accountId: targetAccountId,
+      slotKey: targetSlotKey,
       release: async () => {
         releaseTaskLeaseIfOwned()
       }
@@ -1281,23 +1316,35 @@ export async function executeWithPreExecuteGuard<T>(
   }
 
   const targetPlatform = detectChannelMutexPlatform(cleanToolName, args)
+  const targetSlotKey: ChannelSlotKey | null = targetPlatform
+    ? coordinator.resolveSlotTarget(
+        targetPlatform,
+        effectiveOptions.accountId ??
+          (typeof args?.accountId === 'string' && args.accountId.trim()
+            ? args.accountId.trim()
+            : undefined)
+      ).slotKey
+    : null
   const callerSessionId =
     typeof effectiveOptions.sessionId === 'string' && effectiveOptions.sessionId.trim()
       ? effectiveOptions.sessionId.trim()
       : null
 
-  // Fail fast on cross-session contention on the same platform instead of waiting behind another session's mutex
-  if (targetPlatform && callerSessionId) {
-    const existingTask = coordinator.getActiveTask(targetPlatform)
+  // Fail fast on cross-session contention on the SAME (platform, accountId) slot;
+  // different accounts on the same platform execute independently in parallel!
+  if (targetPlatform && targetSlotKey && callerSessionId) {
+    const existingTask = coordinator.getActiveTask(targetSlotKey)
     if (existingTask && existingTask.sessionId !== callerSessionId) {
       const label = platformLabel(targetPlatform)
       throw new PreExecuteGuardBlockedError({
         allowed: false,
         code: 'CHANNEL_CONFLICT_ACTIVE_TASK',
-        reason: `当前该平台正在执行另一项任务（${label} · ${existingTask.taskLabel}），为模仿人类单线操作与防风控，同一平台严禁交错执行。请等待当前任务完成后再继续。`,
-        remediation: `请等待${label}平台当前任务结束后再继续，同一平台严禁多岗位或搜聊并发交错执行。`,
+        reason: `当前该账号正在执行另一项任务（${label} · ${existingTask.taskLabel}），为模仿人类单线操作与防风控，同一账号严禁交错执行。请等待当前任务完成后再继续。`,
+        remediation: `请等待${label}该账号当前任务结束后再继续（同平台其他账号可独立并行操作）。`,
         acquiredLock: false,
-        platform: targetPlatform
+        platform: targetPlatform,
+        accountId: effectiveOptions.accountId ?? DEFAULT_ACCOUNT_SLOT_ID,
+        slotKey: targetSlotKey
       })
     }
   }
@@ -1315,8 +1362,9 @@ export async function executeWithPreExecuteGuard<T>(
 
     try {
       const result = await run()
+      const decisionTarget = decision.slotKey ?? decision.platform
       if (
-        decision.platform &&
+        decisionTarget &&
         result &&
         typeof result === 'object' &&
         'signal' in (result as Record<string, unknown>)
@@ -1324,7 +1372,7 @@ export async function executeWithPreExecuteGuard<T>(
         const cliRes = result as unknown as CliExecutionResult
         if (cliRes.signal?.isRiskBlocked || cliRes.signal?.isAuthLost) {
           await coordinator.enterInterventionRequired(
-            decision.platform,
+            decisionTarget,
             cliRes.signal.code,
             cliRes.signal.chineseReason,
             'risk_or_auth'
@@ -1333,9 +1381,10 @@ export async function executeWithPreExecuteGuard<T>(
       }
       return { decision, result }
     } catch (err) {
-      if (decision.platform) {
+      const decisionTarget = decision.slotKey ?? decision.platform
+      if (decisionTarget) {
         const text = err instanceof Error ? err.message : String(err)
-        await coordinator.handleRuntimeSignal(decision.platform, text, 1)
+        await coordinator.handleRuntimeSignal(decisionTarget, text, 1)
       }
       throw err
     } finally {
@@ -1345,8 +1394,8 @@ export async function executeWithPreExecuteGuard<T>(
     }
   }
 
-  if (targetPlatform) {
-    return coordinator.runWithPlatformMutex(targetPlatform, executeGuarded, {
+  if (targetPlatform && targetSlotKey) {
+    return coordinator.runWithPlatformMutex(targetSlotKey, executeGuarded, {
       label: cleanToolName,
       sessionId: callerSessionId
     })

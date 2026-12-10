@@ -14,24 +14,33 @@ import {
   rollbackJobPromptInputSchema,
   upsertJobPromptInputSchema
 } from '../shared/schemas.js'
-import type {
-  CandidateDecision,
-  CaptureBatchListResponse,
-  CaptureBatchView,
-  JobPromptListResponse,
-  JobPromptPlatform,
-  JobPromptPlatformSyncItem,
-  PlatformId,
-  ReviewCandidate,
-  ReviewRoundFile,
-  SourcingChannel
+import { makeChannelSlotKey } from '../shared/channels.js'
+import {
+  DEFAULT_ACCOUNT_SLOT_ID,
+  type CandidateDecision,
+  type CaptureBatchListResponse,
+  type CaptureBatchView,
+  type ChannelAccountSlotStatusView,
+  type ChannelAccountsListResponse,
+  type ChannelSessionStatus,
+  type JobPromptListResponse,
+  type JobPromptPlatform,
+  type JobPromptPlatformSyncItem,
+  type PlatformId,
+  type ResolvedChannelAccountSlot,
+  type ReviewCandidate,
+  type ReviewRoundFile,
+  type SourcingChannel
 } from '../shared/types.js'
 import { executeWithPreExecuteGuard } from './guard-policy.js'
 import { CaptureBatchStore } from './services/capture-batch-store.js'
 import type { BeisenWorkflowService } from './services/beisen-service.js'
 import { BeisenWebProtocolError } from './services/beisen-web-quark.js'
 import type { DingTalkHmService } from './services/dingtalk-hm-service.js'
-import type { ChannelSessionCoordinator } from './services/channel-coordinator.js'
+import {
+  createPlatformProtocolClient,
+  type ChannelSessionCoordinator
+} from './services/channel-coordinator.js'
 import type { CliRuntimeManager } from './services/cli-runtime-manager.js'
 import {
   CommissionRuntimeError,
@@ -111,13 +120,27 @@ const channelModeBodySchema = z.object({
     'resume_after_intervention',
     'release_human_takeover'
   ]),
-  reason: z.string().optional()
+  reason: z.string().optional(),
+  accountId: z.string().min(1).max(32).optional()
 })
 
 const channelClearStopBodySchema = z.object({
   confirmVerified: z.boolean().optional(),
   note: z.string().max(300).optional(),
-  snapshot: browserSessionSnapshotSchema.optional()
+  snapshot: browserSessionSnapshotSchema.optional(),
+  accountId: z.string().min(1).max(32).optional()
+})
+
+const createAccountSlotBodySchema = z
+  .object({
+    label: z.string().min(1).max(40).optional(),
+    accountId: z.string().min(1).max(32).optional()
+  })
+  .default({})
+
+const updateAccountSlotBodySchema = z.object({
+  label: z.string().min(1).max(40).optional(),
+  isDefault: z.boolean().optional()
 })
 
 const zhiyuAuthStartBodySchema = z
@@ -260,7 +283,14 @@ export function mapErrorToResponse(err: unknown): HttpResponseLike {
   if (errorObj.message.startsWith('INVALID_JOB_KEY')) {
     return jsonError(400, 'INVALID_JOB_KEY', errorObj.message)
   }
-  if (code === 'ENOENT' || /NOT_FOUND/.test(errorObj.message)) {
+  if (
+    code === 'ACCOUNT_SLOT_LIMIT_EXCEEDED' ||
+    code === 'INVALID_ACCOUNT_SLOT_ID' ||
+    code === 'CANNOT_REMOVE_DEFAULT_ACCOUNT_SLOT'
+  ) {
+    return jsonError(400, code, errorObj.message)
+  }
+  if (code === 'ENOENT' || code === 'ACCOUNT_SLOT_NOT_FOUND' || /NOT_FOUND/.test(errorObj.message)) {
     return jsonError(404, code, errorObj.message)
   }
   if (
@@ -270,6 +300,9 @@ export function mapErrorToResponse(err: unknown): HttpResponseLike {
     code === 'CHANNEL_LOCKED_BY_AI_SESSION' ||
     code === 'CHANNEL_SESSION_TURN_ACTIVE' ||
     code === 'CHANNEL_CONFLICT_ACTIVE_TASK' ||
+    code === 'DUPLICATE_PLATFORM_ACCOUNT' ||
+    code === 'ACCOUNT_SLOT_AI_RUNNING' ||
+    code === 'ACCOUNT_SLOT_ALREADY_EXISTS' ||
     code === 'LOGIN_IDENTITY_MISMATCH' ||
     code === 'LIEPIN_COOKIES_INCOMPLETE' ||
     code === 'BOSS_COOKIES_INCOMPLETE' ||
@@ -560,6 +593,10 @@ export function filterAndProjectCaptureBatches(
       ? platformParam
       : null
 
+  const accountIdRaw = (query.accountId ?? '').trim()
+  const accountIdFilter =
+    accountIdRaw && accountIdRaw.toLowerCase() !== 'all' ? accountIdRaw : null
+
   const jobTitleRaw = (query.jobTitle ?? '').trim()
   const jobTitleFilter = jobTitleRaw && jobTitleRaw.toLowerCase() !== 'all' ? jobTitleRaw : null
 
@@ -586,7 +623,8 @@ export function filterAndProjectCaptureBatches(
     Number.isFinite(limitNum) && limitNum > 0 ? Math.min(200, Math.trunc(limitNum)) : null
 
   const hasNarrowingFilter = Boolean(
-    jobTitleFilter ||
+    accountIdFilter ||
+      jobTitleFilter ||
       sourceFilter ||
       hasOriginalFilter !== null ||
       calibrationFilter ||
@@ -606,6 +644,11 @@ export function filterAndProjectCaptureBatches(
     for (const c of batch.candidates) {
       const candPlatform = c.platform ?? batch.platform
       if (platformFilter && candPlatform !== platformFilter) continue
+
+      if (accountIdFilter) {
+        const candAccountId = (c.accountId ?? batch.accountId ?? DEFAULT_ACCOUNT_SLOT_ID).trim() || DEFAULT_ACCOUNT_SLOT_ID
+        if (candAccountId !== accountIdFilter) continue
+      }
 
       if (jobTitleFilter) {
         const candJob = (c.jobTitle ?? batch.jobTitle ?? '').trim()
@@ -889,7 +932,164 @@ export function createRecruitingHttpRouter(
             ok: true,
             data: {
               descriptors: coordinator.listChannels(),
-              statuses: coordinator.getAllStatuses()
+              statuses: coordinator.getAllStatuses(),
+              slotStatuses: coordinator.getAllSlotStatuses()
+            }
+          })
+        }
+
+        const buildSlotStatusView = (
+          slot: ResolvedChannelAccountSlot,
+          status: ChannelSessionStatus,
+          syncedJobCount?: number
+        ): ChannelAccountSlotStatusView => ({
+          platform: slot.platform,
+          accountId: slot.accountId,
+          slotKey: slot.slotKey,
+          label: slot.label,
+          ...(slot.labelCustomized !== undefined ? { labelCustomized: slot.labelCustomized } : {}),
+          isDefault: slot.isDefault,
+          createdAt: slot.createdAt,
+          partition: slot.partition,
+          state: status.state,
+          accountName: status.accountName,
+          remoteAccountId: status.accountId,
+          companyName: status.companyName,
+          isAiRunning:
+            status.state === 'ai_running' ||
+            status.state === 'syncing_to_ai' ||
+            status.state === 'pausing_ai',
+          hasHold: status.state === 'intervention_required',
+          ...(syncedJobCount !== undefined ? { syncedJobCount } : {}),
+          status
+        })
+
+        // 2b. GET /api/recruiting/channels/accounts
+        if (method === 'GET' && cleanPath === '/api/recruiting/channels/accounts') {
+          const allSlots = await configStore.listAllAccountSlots()
+          coordinator.syncConfiguredAccountSlots(
+            allSlots,
+            cliRunner ? (slot) => createPlatformProtocolClient(cliRunner, slot.platform, slot) : undefined
+          )
+          if (cliRunner) {
+            for (const list of Object.values(allSlots)) {
+              for (const slot of list) {
+                cliRunner.registerAccountSlot(slot)
+              }
+            }
+          }
+          const availableJobs = await jobPromptStore
+            .listAvailableJobs({ talentPoolStore })
+            .catch(() => [])
+          const byPlatform = {} as Record<PlatformId, ChannelAccountSlotStatusView[]>
+          const flatSlots: ChannelAccountSlotStatusView[] = []
+          for (const platform of ['liepin', 'boss', 'zhilian', '51job'] as const) {
+            const slotsForPlat = allSlots[platform] ?? []
+            const views: ChannelAccountSlotStatusView[] = slotsForPlat.map((slot) => {
+              const st = coordinator.getStatus(platform, slot.accountId)
+              const syncedJobCount = availableJobs.filter(
+                (j) =>
+                  j.platform === platform &&
+                  (j.accountId ?? DEFAULT_ACCOUNT_SLOT_ID) === slot.accountId &&
+                  j.jobStatus !== 'offline'
+              ).length
+              return buildSlotStatusView(slot, st, syncedJobCount)
+            })
+            byPlatform[platform] = views
+            flatSlots.push(...views)
+          }
+          const responsePayload: ChannelAccountsListResponse = {
+            byPlatform,
+            slots: flatSlots
+          }
+          return jsonOk({ ok: true, data: responsePayload, ...responsePayload })
+        }
+
+        // 2c. POST /api/recruiting/channels/:platform/accounts
+        const createAccountMatch = /^\/api\/recruiting\/channels\/([^/]+)\/accounts$/.exec(cleanPath)
+        if (method === 'POST' && createAccountMatch) {
+          const platform = parsePlatformParam(createAccountMatch[1])
+          const parsed = createAccountSlotBodySchema.parse(req.body ?? {})
+          const created = await configStore.addChannelAccountSlot(platform, parsed)
+          if (cliRunner) {
+            cliRunner.registerAccountSlot(created)
+          }
+          const status = coordinator.registerAccountSlot(
+            created,
+            cliRunner ? createPlatformProtocolClient(cliRunner, platform, created) : undefined
+          )
+          const view = buildSlotStatusView(created, status, 0)
+          return jsonOk({ ok: true, data: view, slot: view }, 201)
+        }
+
+        // 2d. PATCH /api/recruiting/channels/:platform/accounts/:accountId
+        const patchAccountMatch = /^\/api\/recruiting\/channels\/([^/]+)\/accounts\/([^/]+)$/.exec(
+          cleanPath
+        )
+        if (method === 'PATCH' && patchAccountMatch) {
+          const platform = parsePlatformParam(patchAccountMatch[1])
+          const accountId = decodeURIComponent(patchAccountMatch[2])
+          const parsed = updateAccountSlotBodySchema.parse(req.body ?? {})
+          const updated = await configStore.updateChannelAccountSlot(platform, accountId, parsed)
+          const allSlots = await configStore.listAllAccountSlots()
+          coordinator.syncConfiguredAccountSlots(
+            allSlots,
+            cliRunner ? (slot) => createPlatformProtocolClient(cliRunner, slot.platform, slot) : undefined
+          )
+          if (cliRunner) {
+            for (const slot of allSlots[platform] ?? []) {
+              cliRunner.registerAccountSlot(slot)
+            }
+          }
+          const status = coordinator.getStatus(platform, updated.accountId)
+          const view = buildSlotStatusView(updated, status)
+          return jsonOk({ ok: true, data: view, slot: view })
+        }
+
+        // 2e. DELETE /api/recruiting/channels/:platform/accounts/:accountId
+        const deleteAccountMatch = /^\/api\/recruiting\/channels\/([^/]+)\/accounts\/([^/]+)$/.exec(
+          cleanPath
+        )
+        if (method === 'DELETE' && deleteAccountMatch) {
+          const platform = parsePlatformParam(deleteAccountMatch[1])
+          const accountId = decodeURIComponent(deleteAccountMatch[2])
+          if (accountId === DEFAULT_ACCOUNT_SLOT_ID) {
+            return jsonError(
+              400,
+              'CANNOT_REMOVE_DEFAULT_ACCOUNT_SLOT',
+              '不允许移除主账号默认槽位。'
+            )
+          }
+          const currentStatus = coordinator.getStatus(platform, accountId)
+          if (
+            currentStatus.state === 'ai_running' ||
+            currentStatus.state === 'syncing_to_ai' ||
+            currentStatus.state === 'pausing_ai' ||
+            currentStatus.sessionTurnActive
+          ) {
+            return jsonError(
+              409,
+              'ACCOUNT_SLOT_AI_RUNNING',
+              `账号「${currentStatus.accountLabel ?? accountId}」正在执行 AI 任务，请先暂停后再移除。`
+            )
+          }
+          const { removed, remaining } = await configStore.removeChannelAccountSlot(
+            platform,
+            accountId
+          )
+          coordinator.unregisterAccountSlot(platform, accountId)
+          cliRunner?.unregisterAccountSlot(makeChannelSlotKey(platform, accountId))
+          // Refresh default flags on remaining slots
+          for (const slot of remaining) {
+            coordinator.registerAccountSlot(slot)
+            cliRunner?.registerAccountSlot(slot)
+          }
+          return jsonOk({
+            ok: true,
+            data: {
+              removed,
+              partition: removed.partition,
+              remainingCount: remaining.length
             }
           })
         }
@@ -899,8 +1099,28 @@ export function createRecruitingHttpRouter(
           /^\/api\/recruiting\/channels\/([^/]+)\/(?:sync-snapshot|sync-session)$/.exec(cleanPath)
         if (method === 'POST' && (syncMatch || cleanPath === '/api/recruiting/liepin/sync-session')) {
           const platform: PlatformId = syncMatch ? parsePlatformParam(syncMatch[1]) : 'liepin'
+          const rawBodyObj =
+            req.body && typeof req.body === 'object' && !Array.isArray(req.body)
+              ? (req.body as Record<string, unknown>)
+              : null
+          const accountId =
+            query.accountId?.trim() ||
+            (typeof rawBodyObj?.accountId === 'string' && rawBodyObj.accountId.trim()
+              ? rawBodyObj.accountId.trim()
+              : undefined)
           const snapshot = browserSessionSnapshotSchema.parse(req.body)
-          const status = await coordinator.syncFromBrowserSnapshot(platform, snapshot)
+          if (accountId && accountId !== DEFAULT_ACCOUNT_SLOT_ID) {
+            const slots = await configStore.listPlatformAccountSlots(platform)
+            const matchedSlot = slots.find((s) => s.accountId === accountId)
+            if (matchedSlot) {
+              cliRunner?.registerAccountSlot(matchedSlot)
+              coordinator.registerAccountSlot(
+                matchedSlot,
+                cliRunner ? createPlatformProtocolClient(cliRunner, platform, matchedSlot) : undefined
+              )
+            }
+          }
+          const status = await coordinator.syncFromBrowserSnapshot(platform, snapshot, accountId)
           return jsonOk({ ok: true, data: status })
         }
 
@@ -909,17 +1129,19 @@ export function createRecruitingHttpRouter(
         if (method === 'POST' && modeMatch) {
           const platform = parsePlatformParam(modeMatch[1])
           const parsed = channelModeBodySchema.parse(req.body)
+          const accountId = parsed.accountId ?? query.accountId?.trim() ?? undefined
           const status =
             parsed.mode === 'resume_after_intervention' || parsed.mode === 'ai_running'
-              ? await coordinator.enterAiMode(platform, { lockMode: 'manual_ai' })
+              ? await coordinator.enterAiMode(platform, { lockMode: 'manual_ai', accountId })
               : parsed.mode === 'human_gui'
                 ? await coordinator.takeOverToHuman(platform, {
                     reason: parsed.reason,
-                    manualTakeover: true
+                    manualTakeover: true,
+                    accountId
                   })
                 : parsed.mode === 'release_human_takeover'
-                  ? await coordinator.releaseHumanTakeover(platform)
-                  : await coordinator.switchMode(platform, parsed.mode)
+                  ? await coordinator.releaseHumanTakeover(platform, accountId)
+                  : await coordinator.switchMode(platform, parsed.mode, accountId)
           return jsonOk({ ok: true, data: status })
         }
 
@@ -935,9 +1157,11 @@ export function createRecruitingHttpRouter(
               '请先在官网确认账号状态正常后再解除平台安全暂停。'
             )
           }
+          const accountId = parsed.accountId ?? query.accountId?.trim() ?? undefined
           const result = await coordinator.clearPlatformStopAndVerify(platform, {
             note: parsed.note,
-            snapshot: parsed.snapshot
+            snapshot: parsed.snapshot,
+            accountId
           })
           return jsonOk({ ok: true, data: result })
         }
@@ -1101,6 +1325,7 @@ export function createRecruitingHttpRouter(
             q: query.q,
             decision,
             platform,
+            accountId: query.accountId?.trim() || undefined,
             jobTitle: query.jobTitle,
             onlyWithOriginalResume:
               query.onlyWithOriginalResume === '1' || query.onlyWithOriginalResume === 'true',
@@ -1250,8 +1475,9 @@ export function createRecruitingHttpRouter(
         const platformShortName = (p: PlatformId): string =>
           p === 'boss' ? 'BOSS' : p === 'zhilian' ? '智联' : p === '51job' ? '51job' : '猎聘'
 
-        const syncSinglePlatformLiveJobs = async (
-          syncPlatform: PlatformId
+        const syncSingleSlotLiveJobs = async (
+          syncPlatform: PlatformId,
+          slot: ResolvedChannelAccountSlot
         ): Promise<{ jobs: LiveJobDiscoveryItem[]; error: string | null }> => {
           const fullName = platformFullName(syncPlatform)
           if (!cliRunner) {
@@ -1260,22 +1486,42 @@ export function createRecruitingHttpRouter(
               error: `当前环境未启用${fullName} CLI，无法拉取在招职位，已回退展示本地岗位列表。`
             }
           }
+          const slotStatus = coordinator.getStatus(syncPlatform, slot.accountId)
           try {
             const toolName =
               syncPlatform === 'liepin' ? 'recruit_liepin_jobs' : 'recruit_channel_jobs'
-            const guardArgs = syncPlatform === 'liepin' ? {} : { platform: syncPlatform }
+            const guardArgs =
+              syncPlatform === 'liepin'
+                ? { ...(slot.accountId !== DEFAULT_ACCOUNT_SLOT_ID ? { account: slot.accountId } : {}) }
+                : {
+                    platform: syncPlatform,
+                    ...(slot.accountId !== DEFAULT_ACCOUNT_SLOT_ID ? { account: slot.accountId } : {})
+                  }
             const { result } = await executeWithPreExecuteGuard(
               toolName,
               guardArgs,
               coordinator,
               () =>
-                syncPlatform === 'liepin'
-                  ? cliRunner.jobs()
-                  : cliRunner.channelJobs(syncPlatform)
+                cliRunner.runWithAccountSlot(slot, () =>
+                  syncPlatform === 'liepin'
+                    ? cliRunner.jobs()
+                    : cliRunner.channelJobs(syncPlatform, { workspaceDir: slot.workspaceDir })
+                ),
+              { accountId: slot.accountId }
             )
             if (result.ok) {
-              const discovered = extractLivePlatformJobs(syncPlatform, result.data)
-              await jobPromptStore.reconcileLiveJobs(syncPlatform, discovered)
+              const rawDiscovered = extractLivePlatformJobs(syncPlatform, result.data)
+              const discovered: LiveJobDiscoveryItem[] = rawDiscovered.map((job) => ({
+                ...job,
+                accountId: slot.accountId,
+                accountLabel: slot.label,
+                ...(slotStatus.accountName ? { accountName: slotStatus.accountName } : {})
+              }))
+              await jobPromptStore.reconcileLiveJobs(syncPlatform, discovered, {
+                accountId: slot.accountId,
+                accountLabel: slot.label,
+                accountName: slotStatus.accountName
+              })
               return { jobs: discovered, error: null }
             }
             return {
@@ -1297,88 +1543,177 @@ export function createRecruitingHttpRouter(
         }
 
         const runLiveJobsSync = async (
-          target: JobPromptPlatform
+          target: JobPromptPlatform,
+          accountIdFilter?: string
         ): Promise<{
           liveJobs: LiveJobDiscoveryItem[]
           liveSyncError: string | null
           liveSyncSummary: string | null
           syncResults: JobPromptPlatformSyncItem[]
         }> => {
-          if (target !== 'all') {
-            const { jobs, error } = await syncSinglePlatformLiveJobs(target)
+          const allConfiguredSlots = await configStore.listAllAccountSlots()
+          const targetPlatforms: readonly PlatformId[] =
+            target === 'all' ? ALL_SYNC_PLATFORMS : [target]
+          if (
+            target !== 'all' &&
+            ((accountIdFilter && accountIdFilter.trim().length > 0) ||
+              (allConfiguredSlots[target]?.length ?? 1) <= 1)
+          ) {
+            const slots = allConfiguredSlots[target] ?? []
+            const chosen =
+              (accountIdFilter ? slots.find((s) => s.accountId === accountIdFilter) : slots[0]) ??
+              slots[0]
+            if (!chosen) {
+              return {
+                liveJobs: [],
+                liveSyncError: `未找到 ${platformShortName(target)} 目标账号槽位`,
+                liveSyncSummary: null,
+                syncResults: [
+                  {
+                    platform: target,
+                    accountId: accountIdFilter,
+                    status: 'failed',
+                    reason: '未找到账号槽位'
+                  }
+                ]
+              }
+            }
+            const status = coordinator.getStatus(target, chosen.accountId)
+            const { jobs, error } = await syncSingleSlotLiveJobs(target, chosen)
             const shortName = platformShortName(target)
+            const acctDisplay =
+              slots.length > 1 || chosen.accountId !== DEFAULT_ACCOUNT_SLOT_ID
+                ? `·${status.accountName || chosen.label}`
+                : ''
             if (error) {
               return {
                 liveJobs: [],
                 liveSyncError: error,
                 liveSyncSummary: null,
-                syncResults: [{ platform: target, status: 'failed', reason: error }]
+                syncResults: [
+                  {
+                    platform: target,
+                    ...(slots.length > 1 || chosen.accountId !== DEFAULT_ACCOUNT_SLOT_ID
+                      ? {
+                          accountId: chosen.accountId,
+                          accountLabel: chosen.label,
+                          accountName: status.accountName
+                        }
+                      : {}),
+                    status: 'failed',
+                    reason: error
+                  }
+                ]
               }
             }
             return {
               liveJobs: jobs,
               liveSyncError: null,
-              liveSyncSummary: `已同步 ${shortName} 共 ${jobs.length} 个在招岗`,
-              syncResults: [{ platform: target, status: 'synced', jobCount: jobs.length }]
+              liveSyncSummary: `已同步 ${shortName}${acctDisplay} 共 ${jobs.length} 个在招岗`,
+              syncResults: [
+                {
+                  platform: target,
+                  ...(slots.length > 1 || chosen.accountId !== DEFAULT_ACCOUNT_SLOT_ID
+                    ? {
+                        accountId: chosen.accountId,
+                        accountLabel: chosen.label,
+                        accountName: status.accountName
+                      }
+                    : {}),
+                  status: 'synced',
+                  jobCount: jobs.length
+                }
+              ]
             }
           }
 
           const allLiveJobs: LiveJobDiscoveryItem[] = []
           const syncResults: JobPromptPlatformSyncItem[] = []
-          const syncedItems: Array<{ platform: PlatformId; jobCount: number }> = []
-          const skippedItems: PlatformId[] = []
-          const failedItems: Array<{ platform: PlatformId; reason: string }> = []
+          const syncedItems: Array<{ label: string; jobCount: number }> = []
+          const skippedLabels: string[] = []
+          const failedItems: Array<{ label: string; reason: string }> = []
 
-          for (const p of ALL_SYNC_PLATFORMS) {
-            const status = coordinator.getStatus(p)
-            const isOnline =
-              status.state === 'ai_running' ||
-              (status.state === 'human_gui' && status.lockMode !== 'manual_human_takeover')
-            if (!isOnline) {
-              const reason =
-                status.state === 'logged_out'
-                  ? '未登录'
-                  : status.state === 'intervention_required'
-                    ? '待人工验证'
-                    : status.lockMode === 'manual_human_takeover'
-                      ? '人工接管中'
-                      : '状态切换中'
-              skippedItems.push(p)
-              syncResults.push({ platform: p, status: 'skipped', reason })
-              continue
-            }
-            const { jobs, error } = await syncSinglePlatformLiveJobs(p)
-            if (error) {
-              failedItems.push({ platform: p, reason: error })
-              syncResults.push({ platform: p, status: 'failed', reason: error })
-            } else {
-              allLiveJobs.push(...jobs)
-              syncedItems.push({ platform: p, jobCount: jobs.length })
-              syncResults.push({ platform: p, status: 'synced', jobCount: jobs.length })
+          for (const p of targetPlatforms) {
+            const slots = allConfiguredSlots[p] ?? []
+            const multiSlot = slots.length > 1
+            for (const slot of slots) {
+              if (accountIdFilter && slot.accountId !== accountIdFilter) continue
+              const status = coordinator.getStatus(p, slot.accountId)
+              const displayLabel = multiSlot
+                ? `${platformShortName(p)}·${status.accountName || slot.label}`
+                : platformShortName(p)
+              const isOnline =
+                status.state === 'ai_running' ||
+                (status.state === 'human_gui' && status.lockMode !== 'manual_human_takeover')
+              const accountSyncMeta =
+                multiSlot || slot.accountId !== DEFAULT_ACCOUNT_SLOT_ID
+                  ? {
+                      accountId: slot.accountId,
+                      accountLabel: slot.label,
+                      accountName: status.accountName
+                    }
+                  : {}
+              if (!isOnline) {
+                const reason =
+                  status.state === 'logged_out'
+                    ? '未登录'
+                    : status.state === 'intervention_required'
+                      ? '待人工验证'
+                      : status.lockMode === 'manual_human_takeover'
+                        ? '人工接管中'
+                        : '状态切换中'
+                skippedLabels.push(displayLabel)
+                syncResults.push({
+                  platform: p,
+                  ...accountSyncMeta,
+                  status: 'skipped',
+                  reason
+                })
+                continue
+              }
+              const { jobs, error } = await syncSingleSlotLiveJobs(p, slot)
+              if (error) {
+                failedItems.push({ label: displayLabel, reason: error })
+                syncResults.push({
+                  platform: p,
+                  ...accountSyncMeta,
+                  status: 'failed',
+                  reason: error
+                })
+              } else {
+                allLiveJobs.push(...jobs)
+                syncedItems.push({ label: displayLabel, jobCount: jobs.length })
+                syncResults.push({
+                  platform: p,
+                  ...accountSyncMeta,
+                  status: 'synced',
+                  jobCount: jobs.length
+                })
+              }
             }
           }
 
-          const skippedLabel = skippedItems.map(platformShortName).join('、')
+          const anyMultiSlot = targetPlatforms.some(
+            (p) => (allConfiguredSlots[p]?.length ?? 1) > 1
+          )
+          const skippedUnitLabel = anyMultiSlot ? '离线账号' : '离线平台'
+          const skippedLabel = skippedLabels.join('、')
           let liveSyncSummary: string | null = null
           if (syncedItems.length > 0) {
-            const syncedDesc = syncedItems
-              .map((s) => `${platformShortName(s.platform)}(${s.jobCount})`)
-              .join('、')
+            const syncedDesc = syncedItems.map((s) => `${s.label}(${s.jobCount})`).join('、')
             const totalJobs = syncedItems.reduce((sum, s) => sum + s.jobCount, 0)
             liveSyncSummary = `已同步 ${syncedDesc} 共 ${totalJobs} 个在招岗${
-              skippedLabel ? `；已跳过离线平台：${skippedLabel}` : ''
+              skippedLabel ? `；已跳过${skippedUnitLabel}：${skippedLabel}` : ''
             }`
           } else if (failedItems.length === 0) {
-            liveSyncSummary = `当前无在线招聘平台（已跳过离线平台：${skippedLabel || '全部'}），已保留本地岗位列表`
+            liveSyncSummary = `当前无在线招聘平台（已跳过${skippedUnitLabel}：${skippedLabel || '全部'}），已保留本地岗位列表`
           } else if (skippedLabel) {
-            liveSyncSummary = `已跳过离线平台：${skippedLabel}`
+            liveSyncSummary = `已跳过${skippedUnitLabel}：${skippedLabel}`
           }
 
           const liveSyncError =
             failedItems.length > 0
-              ? `部分平台同步失败：${failedItems
-                  .map((f) => `${platformShortName(f.platform)}（${f.reason}）`)
-                  .join('；')}`
+              ? `部分账号同步失败：${failedItems.map((f) => `${f.label}（${f.reason}）`).join('；')}`
               : null
 
           return {
@@ -1394,6 +1729,7 @@ export function createRecruitingHttpRouter(
           const platform: JobPromptPlatform | undefined = query.platform
             ? jobPromptPlatformSchema.parse(query.platform)
             : undefined
+          const accountId = query.accountId?.trim() || undefined
           const jobId = query.jobId?.trim() || undefined
           const jobTitle = query.jobTitle?.trim() || undefined
           const syncLive = query.syncLive === '1' || query.syncLive === 'true'
@@ -1405,23 +1741,24 @@ export function createRecruitingHttpRouter(
 
           if (syncLive) {
             const syncTarget: JobPromptPlatform = platform ?? 'liepin'
-            const syncOut = await runLiveJobsSync(syncTarget)
+            const syncOut = await runLiveJobsSync(syncTarget, accountId)
             liveJobs = syncOut.liveJobs
             liveSyncError = syncOut.liveSyncError
             liveSyncSummary = syncOut.liveSyncSummary
             syncResults = syncOut.syncResults
           }
 
-          const items = await jobPromptStore.list(platform)
+          const items = await jobPromptStore.list(platform, accountId)
           const availableJobs = await jobPromptStore.listAvailableJobs({
             talentPoolStore,
             liveJobs,
-            platform
+            platform,
+            accountId
           })
 
           const resolved =
             jobId || jobTitle
-              ? await jobPromptStore.resolveForJob({ platform, jobId, jobTitle })
+              ? await jobPromptStore.resolveForJob({ platform, accountId, jobId, jobTitle })
               : { hasPrompt: false, matched: null }
 
           const payload: JobPromptListResponse = {
@@ -1445,14 +1782,19 @@ export function createRecruitingHttpRouter(
           const syncTarget: JobPromptPlatform = bodyObj.platform
             ? jobPromptPlatformSchema.parse(bodyObj.platform)
             : 'all'
+          const accountId =
+            typeof bodyObj.accountId === 'string' && bodyObj.accountId.trim()
+              ? bodyObj.accountId.trim()
+              : undefined
 
-          const syncOut = await runLiveJobsSync(syncTarget)
+          const syncOut = await runLiveJobsSync(syncTarget, accountId)
           const listScope = syncTarget === 'all' ? undefined : syncTarget
-          const items = await jobPromptStore.list(listScope)
+          const items = await jobPromptStore.list(listScope, accountId)
           const availableJobs = await jobPromptStore.listAvailableJobs({
             talentPoolStore,
             liveJobs: syncOut.liveJobs,
-            platform: listScope
+            platform: listScope,
+            accountId
           })
           const payload: JobPromptListResponse = {
             items,
@@ -1498,6 +1840,9 @@ export function createRecruitingHttpRouter(
           const item = await jobPromptStore.upsert({
             jobKey,
             platform: parsed.platform,
+            accountId: parsed.accountId,
+            accountLabel: parsed.accountLabel,
+            accountName: parsed.accountName,
             jobId: parsed.jobId,
             jobTitle: parsed.jobTitle,
             prompt: parsed.prompt,

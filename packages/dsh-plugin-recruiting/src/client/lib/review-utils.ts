@@ -38,12 +38,26 @@ export interface RoundFilterOption {
 
 export interface ReviewFilterState {
   platform: 'all' | PlatformId
+  accountId?: string
   sourcingChannel?: 'all' | SourcingChannel
   jobTitle?: string
   decision: 'all' | CandidateDecision
   onlyWithAttachment: boolean
   onlyWithOriginalResume?: boolean
   searchQuery: string
+}
+
+export function formatCandidatePlatformAccountLabel(
+  platform: PlatformId,
+  accountLabel?: string | null,
+  accountId?: string | null
+): string {
+  const short = platformShortLabel(platform)
+  const label = typeof accountLabel === 'string' ? accountLabel.trim() : ''
+  if (label) return `${short} · ${label}`
+  const cleanId = typeof accountId === 'string' ? accountId.trim() : ''
+  if (cleanId && cleanId !== 'default') return `${short} · ${cleanId}`
+  return short
 }
 
 export interface ReviewRoundStats {
@@ -262,6 +276,12 @@ export function filterReviewCandidates(
     const candPlatform = c.platform ?? roundPlatform
     if (filters.platform !== 'all' && candPlatform !== filters.platform) {
       return false
+    }
+    if (filters.accountId && filters.accountId !== 'all') {
+      const candAccId = (c.accountId ?? '').trim() || 'default'
+      if (candAccId !== filters.accountId) {
+        return false
+      }
     }
     if (
       filters.sourcingChannel &&
@@ -794,6 +814,7 @@ export function filterCaptureBatches(
   const jobFilter = filters.jobTitle?.trim() || 'all'
   const hasNarrowingCandidateFilter =
     Boolean(filters.searchQuery.trim()) ||
+    Boolean(filters.accountId && filters.accountId !== 'all') ||
     Boolean(filters.sourcingChannel && filters.sourcingChannel !== 'all') ||
     filters.decision !== 'all' ||
     filters.onlyWithAttachment ||

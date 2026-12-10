@@ -11,6 +11,7 @@ import {
 } from '../shared/schemas.js'
 import type {
   CandidateDecision,
+  ChannelAccountSlotStatusView,
   JobPromptRecord,
   PlatformId,
   ReviewCandidate,
@@ -26,6 +27,11 @@ import {
   runWithPreExecuteGuardOptions,
   type EvaluatePreExecuteGuardOptions
 } from './guard-policy.js'
+import {
+  resolveChannelAccount,
+  type AccountResolverCandidateSummary,
+  type ResolvedAccountInfo
+} from './services/account-resolver.js'
 import { CaptureBatchStore } from './services/capture-batch-store.js'
 import type { ChannelSessionCoordinator } from './services/channel-coordinator.js'
 import type { ConfigStore } from './services/config-store.js'
@@ -59,11 +65,38 @@ export interface RecruitingToolsDependencies {
   zhiyuPushService?: ZhiyuPushService
 }
 
-export const whoamiInputSchema = z.object({}).strict().default({})
-export const jobsInputSchema = z.object({}).strict().default({})
-export const quotaInputSchema = z.object({}).strict().default({})
+const optionalAccountField = z.string().trim().min(1).max(80).optional()
+
+export interface ChannelAccountsToolResult {
+  ok: true
+  byPlatform: Partial<Record<PlatformId, ChannelAccountSlotStatusView[]>>
+  slots: Array<{
+    platform: PlatformId
+    accountId: string
+    slotKey: string
+    label: string
+    accountName: string | null
+    isDefault: boolean
+    state: string
+    isAiRunning: boolean
+    hasHold: boolean
+    syncedJobCount: number
+  }>
+  count: number
+}
+
+export const channelAccountsInputSchema = z
+  .object({
+    platform: platformIdSchema.optional()
+  })
+  .default({})
+
+export const whoamiInputSchema = z.object({ account: optionalAccountField }).strict().default({})
+export const jobsInputSchema = z.object({ account: optionalAccountField }).strict().default({})
+export const quotaInputSchema = z.object({ account: optionalAccountField }).strict().default({})
 
 export const recommendInputSchema = z.object({
+  account: optionalAccountField,
   jobId: z.string().min(1, '必须提供猎聘职位 jobId'),
   continuation: z.string().optional(),
   limit: z.number().int().min(1).max(30).optional(),
@@ -72,6 +105,7 @@ export const recommendInputSchema = z.object({
 })
 
 export const searchInputSchema = z.object({
+  account: optionalAccountField,
   jobId: z.string().min(1, '必须提供猎聘职位 jobId'),
   input: z.record(z.string(), z.unknown()).refine((obj) => Object.keys(obj).length > 0, {
     message: '必须提供已核平台搜索载荷 input 对象'
@@ -80,6 +114,7 @@ export const searchInputSchema = z.object({
 })
 
 export const resumeInputSchema = z.object({
+  account: optionalAccountField,
   input: z.record(z.string(), z.unknown()).refine((obj) => Object.keys(obj).length > 0, {
     message: '必须提供简历查询参数 input（含 requestId / jobId / candidateRef 等）'
   }),
@@ -87,6 +122,7 @@ export const resumeInputSchema = z.object({
 })
 
 export const attachmentsInputSchema = z.object({
+  account: optionalAccountField,
   candidateRef: z.string().min(1).optional(),
   attachmentMessageId: z.string().min(1).optional(),
   downloadInput: z.record(z.string(), z.unknown()).optional(),
@@ -96,6 +132,7 @@ export const attachmentsInputSchema = z.object({
 export const saveReviewInputSchema = z.object({
   roundId: z.string().min(1).max(120),
   platform: platformIdSchema.default('liepin'),
+  account: optionalAccountField,
   jobContext: jobContextSchema,
   candidates: z.array(reviewCandidateSchema).min(1),
   mergeMode: z.enum(['merge', 'replace']).optional().default('merge')
@@ -104,6 +141,7 @@ export const saveReviewInputSchema = z.object({
 export const jobPromptGetInputSchema = z
   .object({
     platform: jobPromptPlatformSchema.optional(),
+    account: optionalAccountField,
     jobId: z.string().trim().min(1).optional(),
     jobTitle: z.string().trim().min(1).optional()
   })
@@ -111,6 +149,7 @@ export const jobPromptGetInputSchema = z
 
 export const liepinCursorsInputSchema = z
   .object({
+    account: optionalAccountField,
     jobId: z.string().trim().min(1).optional(),
     channel: z.enum(['recommend', 'search']).optional(),
     reset: z.boolean().optional()
@@ -118,22 +157,26 @@ export const liepinCursorsInputSchema = z
   .default({})
 
 export const channelWhoamiInputSchema = z.object({
-  platform: platformIdSchema
+  platform: platformIdSchema,
+  account: optionalAccountField
 })
 
 export const channelJobsInputSchema = z.object({
   platform: platformIdSchema,
+  account: optionalAccountField,
   page: z.number().int().min(1).optional(),
   states: z.string().trim().min(1).optional()
 })
 
 export const channelQuotaInputSchema = z.object({
   platform: platformIdSchema,
+  account: optionalAccountField,
   candidateRef: z.string().trim().min(1).optional()
 })
 
 export const channelRecommendInputSchema = z.object({
   platform: platformIdSchema,
+  account: optionalAccountField,
   jobId: z.string().trim().min(1, '必须提供在招职位 jobId / jobNumber'),
   continuation: z.string().optional(),
   limit: z.number().int().min(1).max(50).optional(),
@@ -147,6 +190,7 @@ export const channelRecommendInputSchema = z.object({
 export const channelSearchInputSchema = z
   .object({
     platform: platformIdSchema,
+    account: optionalAccountField,
     jobId: z.string().trim().min(1).optional(),
     keyword: z.string().trim().min(1).optional(),
     input: z.record(z.string(), z.unknown()).optional(),
@@ -170,6 +214,7 @@ export const channelSearchInputSchema = z
 export const channelResumeInputSchema = z
   .object({
     platform: platformIdSchema,
+    account: optionalAccountField,
     input: z.record(z.string(), z.unknown()).optional(),
     candidateRef: z.string().trim().min(1).optional(),
     jobId: z.string().trim().min(1).optional(),
@@ -188,6 +233,7 @@ export const channelResumeInputSchema = z
 
 export const channelAttachmentsInputSchema = z.object({
   platform: platformIdSchema,
+  account: optionalAccountField,
   mode: z.enum(['attachments', 'conversations']).optional().default('attachments'),
   candidateRef: z.string().trim().min(1).optional(),
   uid: z.string().trim().min(1).optional(),
@@ -204,6 +250,7 @@ export const channelAttachmentsInputSchema = z.object({
 
 export const channelCursorsInputSchema = z.object({
   platform: platformIdSchema,
+  account: optionalAccountField,
   jobId: z.string().trim().min(1).optional(),
   channel: z.enum(['recommend', 'search']).optional(),
   reset: z.boolean().optional()
@@ -228,6 +275,7 @@ export const channelConversationsSearchDimensionSchema = z.enum([
 
 export const channelInboxInputSchema = z.object({
   platform: platformIdSchema,
+  account: optionalAccountField,
   tab: z.string().trim().min(1).optional(),
   tag: z.string().trim().min(1).optional(),
   tags: z.array(z.string().trim().min(1)).min(1).optional(),
@@ -244,6 +292,7 @@ export const channelInboxInputSchema = z.object({
 
 export const channelConversationsInputSchema = z.object({
   platform: platformIdSchema,
+  account: optionalAccountField,
   action: channelConversationsActionSchema.optional(),
   tab: z.string().trim().min(1).optional(),
   tag: z.string().trim().min(1).optional(),
@@ -267,6 +316,7 @@ export const channelConversationsInputSchema = z.object({
 
 export const channelHistoryInputSchema = z.object({
   platform: platformIdSchema,
+  account: optionalAccountField,
   input: z.record(z.string(), z.unknown()).optional(),
   candidateRef: z.string().trim().min(1).optional(),
   uid: z.string().trim().min(1).optional(),
@@ -275,6 +325,7 @@ export const channelHistoryInputSchema = z.object({
 
 export const channelDownloadInputSchema = z.object({
   platform: platformIdSchema,
+  account: optionalAccountField,
   input: z.record(z.string(), z.unknown()).optional(),
   uid: z.string().trim().min(1).optional(),
   candidateRef: z.string().trim().min(1).optional(),
@@ -287,6 +338,7 @@ export const channelDownloadInputSchema = z.object({
 
 export const channelControlledChatWriteInputSchema = z.object({
   platform: platformIdSchema,
+  account: optionalAccountField,
   input: z.record(z.string(), z.unknown()).optional(),
   execute: z.boolean().optional().default(false),
   requestId: z.string().trim().min(1).optional()
@@ -567,7 +619,8 @@ export function normalizePlatformCandidatePayload(
 async function attachPromptsToPlatformJobsPayload(
   platform: PlatformId,
   rawData: unknown,
-  jobPromptStore: JobPromptStore
+  jobPromptStore: JobPromptStore,
+  accountId?: string | null
 ): Promise<unknown> {
   if (!rawData || typeof rawData !== 'object') return rawData
 
@@ -604,7 +657,8 @@ async function attachPromptsToPlatformJobsPayload(
       const resolved = await jobPromptStore.resolveForJob({
         platform,
         jobId,
-        jobTitle
+        jobTitle,
+        accountId
       })
       if (resolved.hasPrompt && resolved.matched) {
         configuredMap.set(resolved.matched.jobKey, resolved.matched)
@@ -664,9 +718,10 @@ async function attachPromptsToPlatformJobsPayload(
 
 async function attachPromptsToLiepinJobsPayload(
   rawData: unknown,
-  jobPromptStore: JobPromptStore
+  jobPromptStore: JobPromptStore,
+  accountId?: string | null
 ): Promise<unknown> {
-  return attachPromptsToPlatformJobsPayload('liepin', rawData, jobPromptStore)
+  return attachPromptsToPlatformJobsPayload('liepin', rawData, jobPromptStore, accountId)
 }
 
 async function attachPromptToPlatformCandidatePayload(
@@ -674,7 +729,8 @@ async function attachPromptToPlatformCandidatePayload(
   rawData: unknown,
   jobPromptStore: JobPromptStore,
   jobId: string,
-  extra?: Record<string, unknown>
+  extra?: Record<string, unknown>,
+  accountId?: string | null
 ): Promise<unknown> {
   const normalized = normalizePlatformCandidatePayload(platform, rawData)
   const root = asPlainObject(normalized)
@@ -684,7 +740,8 @@ async function attachPromptToPlatformCandidatePayload(
   const resolved = await jobPromptStore.resolveForJob({
     platform,
     jobId,
-    jobTitle: titleHint
+    jobTitle: titleHint,
+    accountId
   })
 
   const jobPromptBlock =
@@ -720,9 +777,17 @@ async function attachPromptToLiepinCandidatePayload(
   rawData: unknown,
   jobPromptStore: JobPromptStore,
   jobId: string,
-  extra?: Record<string, unknown>
+  extra?: Record<string, unknown>,
+  accountId?: string | null
 ): Promise<unknown> {
-  return attachPromptToPlatformCandidatePayload('liepin', rawData, jobPromptStore, jobId, extra)
+  return attachPromptToPlatformCandidatePayload(
+    'liepin',
+    rawData,
+    jobPromptStore,
+    jobId,
+    extra,
+    accountId
+  )
 }
 
 export function createRecruitingToolRegistry(
@@ -746,19 +811,252 @@ export function createRecruitingToolRegistry(
         })
       : undefined)
 
+  const ALL_PLATFORMS_ORDER: readonly PlatformId[] = ['liepin', 'boss', 'zhilian', '51job']
+
+  const buildPlatformSlotViews = async (
+    platform: PlatformId
+  ): Promise<{
+    slots: Awaited<ReturnType<ConfigStore['listPlatformAccountSlots']>>
+    views: ChannelAccountSlotStatusView[]
+  }> => {
+    const slots = await configStore.listPlatformAccountSlots(platform)
+    const archivedJobs = await jobPromptStore.listArchivedJobs(platform).catch(() => [])
+    const views: ChannelAccountSlotStatusView[] = slots.map((slot) => {
+      const status = coordinator.getStatus(slot.slotKey)
+      const syncedJobCount = archivedJobs.filter(
+        (j) =>
+          j.platform === platform &&
+          j.jobStatus === 'active' &&
+          (j.accountId?.trim() || 'default') === slot.accountId
+      ).length
+      const hasHold =
+        status.state === 'intervention_required' ||
+        Boolean(status.workspaceWarning?.canClearStop)
+      return {
+        platform,
+        accountId: slot.accountId,
+        slotKey: slot.slotKey,
+        label: slot.label,
+        ...(slot.labelCustomized !== undefined ? { labelCustomized: slot.labelCustomized } : {}),
+        isDefault: slot.isDefault,
+        createdAt: slot.createdAt,
+        partition: slot.partition,
+        state: status.state,
+        accountName: status.accountName,
+        remoteAccountId: status.accountId,
+        companyName: status.companyName,
+        isAiRunning: status.state === 'ai_running' || status.state === 'syncing_to_ai',
+        hasHold,
+        syncedJobCount,
+        status
+      }
+    })
+    return { slots, views }
+  }
+
+  const findCandidateOwnerAccountIds = async (
+    platform: PlatformId,
+    candidateIds: ReadonlyArray<string | null | undefined>
+  ): Promise<string[]> => {
+    const cleanIds = candidateIds
+      .map((v) => (typeof v === 'string' ? v.trim() : ''))
+      .filter((v) => v.length > 0)
+    if (cleanIds.length === 0) return []
+    const owners = new Set<string>()
+    try {
+      const pool = await effectiveTalentPoolStore.listTalentPool({ platform })
+      for (const entry of pool.items) {
+        const matches = cleanIds.some(
+          (id) =>
+            entry.uid === id ||
+            entry.candidateRef === id ||
+            entry.candidateId === id ||
+            entry.resumeId === id
+        )
+        if (matches) {
+          owners.add(entry.accountId?.trim() || 'default')
+        }
+      }
+    } catch {
+      // Non-fatal fallback
+    }
+    if (owners.size === 0) {
+      try {
+        const batches = await effectiveCaptureBatchStore.listCaptureBatches()
+        for (const batch of batches.batches) {
+          if (batch.platform !== platform) continue
+          for (const cand of batch.candidates) {
+            if (cleanIds.includes(cand.uid)) {
+              owners.add(cand.accountId?.trim() || batch.accountId?.trim() || 'default')
+            }
+          }
+        }
+      } catch {
+        // Non-fatal fallback
+      }
+    }
+    return [...owners]
+  }
+
+  const resolveToolAccount = async (opts: {
+    platform: PlatformId
+    account?: string | null
+    jobId?: string | null
+    jobTitle?: string | null
+    candidateHints?: ReadonlyArray<string | null | undefined>
+    isWriteAction: boolean
+  }): Promise<ResolvedAccountInfo> => {
+    const { slots, views } = await buildPlatformSlotViews(opts.platform)
+    const syncedJobs =
+      opts.jobId || opts.jobTitle
+        ? await jobPromptStore.listArchivedJobs(opts.platform).catch(() => [])
+        : undefined
+    const candidateOwnerAccountIds =
+      !opts.account && slots.length > 1 && opts.candidateHints?.length
+        ? await findCandidateOwnerAccountIds(opts.platform, opts.candidateHints)
+        : undefined
+
+    const resolution = resolveChannelAccount({
+      platform: opts.platform,
+      account: opts.account,
+      jobId: opts.jobId,
+      jobTitle: opts.jobTitle,
+      candidateOwnerAccountIds,
+      isWriteAction: opts.isWriteAction,
+      slots,
+      statuses: views,
+      syncedJobs
+    })
+    if (!resolution.ok) {
+      const err = new PreExecuteGuardBlockedError({
+        allowed: false,
+        code: resolution.code,
+        reason: resolution.message,
+        remediation: resolution.remediation,
+        acquiredLock: false,
+        platform: opts.platform
+      }) as PreExecuteGuardBlockedError & {
+        onlineAccounts?: AccountResolverCandidateSummary[]
+        allAccounts?: AccountResolverCandidateSummary[]
+      }
+      err.onlineAccounts = resolution.onlineAccounts
+      err.allAccounts = resolution.allAccounts
+      throw err
+    }
+    cliRunner.registerAccountSlot(resolution.resolved.slot)
+    return resolution.resolved
+  }
+
+  const runForResolvedAccount = async <T>(
+    toolName: string,
+    rawArgs: Record<string, unknown>,
+    resolved: ResolvedAccountInfo,
+    fn: () => Promise<T>
+  ): Promise<{ result: T }> => {
+    const displayLabel = resolved.accountName || resolved.label
+    const wrapped = () =>
+      cliRunner.runWithAccountSlot(resolved.slot, () =>
+        executeWithPreExecuteGuard(
+          toolName,
+          { ...rawArgs, accountId: resolved.accountId },
+          coordinator,
+          fn,
+          { accountId: resolved.accountId }
+        )
+      )
+    const res = captureBatchStore
+      ? await captureBatchStore.runWithExecutionContext(
+          {
+            platform: resolved.platform,
+            accountId: resolved.accountId,
+            accountLabel: displayLabel
+          },
+          wrapped
+        )
+      : await wrapped()
+    return { result: res.result }
+  }
+
+  const formatAccountCliToolResult = <T>(
+    result: CliExecutionResult<T>,
+    resolved: ResolvedAccountInfo
+  ): Record<string, unknown> => {
+    const formatted = formatCliToolResult(result) as Record<string, unknown>
+    if (
+      resolved.resolvedBy === 'job_owner' ||
+      resolved.resolvedBy === 'candidate_owner' ||
+      resolved.accountId !== 'default' ||
+      resolved.resolvedBy === 'explicit_id' ||
+      resolved.resolvedBy === 'explicit_label' ||
+      resolved.resolvedBy === 'explicit_fuzzy'
+    ) {
+      formatted.resolvedAccount = {
+        platform: resolved.platform,
+        accountId: resolved.accountId,
+        slotKey: resolved.slotKey,
+        label: resolved.label,
+        accountName: resolved.accountName,
+        resolvedBy: resolved.resolvedBy
+      }
+    }
+    return formatted
+  }
+
+  const channelAccountsTool: RecruitingToolDefinition<z.infer<typeof channelAccountsInputSchema>> = {
+    name: 'recruit_channel_accounts',
+    description:
+      '本地零网络只读列出四平台（猎聘 / BOSS / 智联 / 51job）全部已配置账号槽位、备注名、登录人实名、在线状态、是否默认、AI 占用状态、风控暂停态与已同步在招岗数量，用于多账号派单前精准解析账号。',
+    readOnly: true,
+    inputSchema: channelAccountsInputSchema,
+    execute: async (input) => {
+      const targetPlatforms: readonly PlatformId[] = input.platform
+        ? [input.platform]
+        : ALL_PLATFORMS_ORDER
+      const byPlatform: Partial<Record<PlatformId, ChannelAccountSlotStatusView[]>> = {}
+      const slots: ChannelAccountSlotStatusView[] = []
+      for (const plat of targetPlatforms) {
+        const { views } = await buildPlatformSlotViews(plat)
+        byPlatform[plat] = views
+        slots.push(...views)
+      }
+      return {
+        ok: true,
+        byPlatform,
+        slots: slots.map((s) => ({
+          platform: s.platform,
+          accountId: s.accountId,
+          slotKey: s.slotKey,
+          label: s.label,
+          accountName: s.accountName,
+          isDefault: s.isDefault,
+          state: s.state,
+          isAiRunning: s.isAiRunning,
+          hasHold: s.hasHold,
+          syncedJobCount: s.syncedJobCount ?? 0
+        })),
+        count: slots.length
+      }
+    }
+  }
+
   const whoamiTool: RecruitingToolDefinition<z.infer<typeof whoamiInputSchema>> = {
     name: 'recruit_liepin_whoami',
     description: '只读查询当前猎聘登录账号与企业身份（自动执行人机互斥锁与单向 Cookie 同步）。',
     readOnly: true,
     inputSchema: whoamiInputSchema,
-    execute: async () => {
-      const { result } = await executeWithPreExecuteGuard(
+    execute: async (input) => {
+      const resolved = await resolveToolAccount({
+        platform: 'liepin',
+        account: input?.account,
+        isWriteAction: false
+      })
+      const { result } = await runForResolvedAccount(
         'recruit_liepin_whoami',
-        {},
-        coordinator,
+        (input ?? {}) as Record<string, unknown>,
+        resolved,
         () => cliRunner.whoami()
       )
-      return formatCliToolResult(result)
+      return formatAccountCliToolResult(result, resolved)
     }
   }
 
@@ -767,27 +1065,42 @@ export function createRecruitingToolRegistry(
     description: '只读拉取猎聘在招职位列表与已核账号/企业上下文（自动附带已配置的岗位提示词）。',
     readOnly: true,
     inputSchema: jobsInputSchema,
-    execute: async () => {
-      const { result } = await executeWithPreExecuteGuard(
+    execute: async (input) => {
+      const resolved = await resolveToolAccount({
+        platform: 'liepin',
+        account: input?.account,
+        isWriteAction: false
+      })
+      const { result } = await runForResolvedAccount(
         'recruit_liepin_jobs',
-        {},
-        coordinator,
+        (input ?? {}) as Record<string, unknown>,
+        resolved,
         () => cliRunner.jobs()
       )
       if (result.ok && result.data) {
+        const liveJobs = extractLivePlatformJobs('liepin', result.data)
         if (captureBatchStore) {
-          const liveJobs = extractLivePlatformJobs('liepin', result.data)
           for (const j of liveJobs) {
             captureBatchStore.rememberJobTitle('liepin', j.jobId, j.jobTitle)
           }
         }
+        if (liveJobs.length > 0) {
+          await jobPromptStore
+            .reconcileLiveJobs('liepin', liveJobs, {
+              accountId: resolved.accountId,
+              accountLabel: resolved.label,
+              accountName: resolved.accountName
+            })
+            .catch(() => undefined)
+        }
         const enrichedData = await attachPromptsToLiepinJobsPayload(
           result.data,
-          jobPromptStore
+          jobPromptStore,
+          resolved.accountId
         ).catch(() => result.data)
-        return formatCliToolResult({ ...result, data: enrichedData })
+        return formatAccountCliToolResult({ ...result, data: enrichedData }, resolved)
       }
-      return formatCliToolResult(result)
+      return formatAccountCliToolResult(result, resolved)
     }
   }
 
@@ -796,14 +1109,19 @@ export function createRecruitingToolRegistry(
     description: '只读查询猎聘商业权益额度（开聊点、简历查看额度与在招职位数）。',
     readOnly: true,
     inputSchema: quotaInputSchema,
-    execute: async () => {
-      const { result } = await executeWithPreExecuteGuard(
+    execute: async (input) => {
+      const resolved = await resolveToolAccount({
+        platform: 'liepin',
+        account: input?.account,
+        isWriteAction: false
+      })
+      const { result } = await runForResolvedAccount(
         'recruit_liepin_quota',
-        {},
-        coordinator,
+        (input ?? {}) as Record<string, unknown>,
+        resolved,
         () => cliRunner.quota()
       )
-      return formatCliToolResult(result)
+      return formatAccountCliToolResult(result, resolved)
     }
   }
 
@@ -814,12 +1132,21 @@ export function createRecruitingToolRegistry(
     readOnly: true,
     inputSchema: recommendInputSchema,
     execute: async (input) => {
+      const resolved = await resolveToolAccount({
+        platform: 'liepin',
+        account: input.account,
+        jobId: input.jobId,
+        jobTitle: extractJobTitleHint(input.extraInput),
+        isWriteAction: false
+      })
       const payload: Record<string, unknown> = { ...(input.extraInput ?? {}) }
       if (input.continuation) payload.continuation = input.continuation
       if (input.limit !== undefined) payload.limit = input.limit
 
       const activity = captureBatchStore?.beginSourcingActivity({
         platform: 'liepin',
+        accountId: resolved.accountId,
+        accountLabel: resolved.accountName || resolved.label,
         stage: 'browsing',
         label: '正在翻阅推荐名单',
         jobKey: input.jobId,
@@ -827,10 +1154,10 @@ export function createRecruitingToolRegistry(
         sourcingChannel: 'recommend'
       })
       try {
-        const { result } = await executeWithPreExecuteGuard(
+        const { result } = await runForResolvedAccount(
           'recruit_liepin_recommend',
           input as unknown as Record<string, unknown>,
-          coordinator,
+          resolved,
           () =>
             cliRunner.recommend({
               jobId: input.jobId,
@@ -843,7 +1170,8 @@ export function createRecruitingToolRegistry(
             result.data,
             jobPromptStore,
             input.jobId,
-            input.extraInput
+            input.extraInput,
+            resolved.accountId
           ).catch(() => result.data)
           const discoveredTitle = extractJobTitleHint(enrichedData) ?? extractJobTitleHint(result.data)
           captureBatchStore?.rememberSourcingChannelsFromPayload(
@@ -859,9 +1187,9 @@ export function createRecruitingToolRegistry(
               jobTitle: discoveredTitle
             })
           }
-          return formatCliToolResult({ ...result, data: enrichedData })
+          return formatAccountCliToolResult({ ...result, data: enrichedData }, resolved)
         }
-        return formatCliToolResult(result)
+        return formatAccountCliToolResult(result, resolved)
       } finally {
         activity?.finishIfEphemeral()
       }
@@ -875,8 +1203,17 @@ export function createRecruitingToolRegistry(
     readOnly: true,
     inputSchema: searchInputSchema,
     execute: async (input) => {
+      const resolved = await resolveToolAccount({
+        platform: 'liepin',
+        account: input.account,
+        jobId: input.jobId,
+        jobTitle: extractJobTitleHint(input.input),
+        isWriteAction: false
+      })
       const activity = captureBatchStore?.beginSourcingActivity({
         platform: 'liepin',
+        accountId: resolved.accountId,
+        accountLabel: resolved.accountName || resolved.label,
         stage: 'searching',
         label: '正在检索候选人',
         jobKey: input.jobId,
@@ -884,10 +1221,10 @@ export function createRecruitingToolRegistry(
         sourcingChannel: 'search'
       })
       try {
-        const { result } = await executeWithPreExecuteGuard(
+        const { result } = await runForResolvedAccount(
           'recruit_liepin_search',
           input as unknown as Record<string, unknown>,
-          coordinator,
+          resolved,
           () =>
             cliRunner.search({
               jobId: input.jobId,
@@ -900,7 +1237,8 @@ export function createRecruitingToolRegistry(
             result.data,
             jobPromptStore,
             input.jobId,
-            input.input
+            input.input,
+            resolved.accountId
           ).catch(() => result.data)
           const discoveredTitle = extractJobTitleHint(enrichedData) ?? extractJobTitleHint(result.data)
           captureBatchStore?.rememberSourcingChannelsFromPayload('liepin', enrichedData, 'search', {
@@ -914,9 +1252,9 @@ export function createRecruitingToolRegistry(
               jobTitle: discoveredTitle
             })
           }
-          return formatCliToolResult({ ...result, data: enrichedData })
+          return formatAccountCliToolResult({ ...result, data: enrichedData }, resolved)
         }
-        return formatCliToolResult(result)
+        return formatAccountCliToolResult(result, resolved)
       } finally {
         activity?.finishIfEphemeral()
       }
@@ -931,18 +1269,32 @@ export function createRecruitingToolRegistry(
     inputSchema: resumeInputSchema,
     execute: async (input) => {
       const rawInp = input.input
+      const resolved = await resolveToolAccount({
+        platform: 'liepin',
+        account: input.account,
+        jobId: typeof rawInp.jobId === 'string' ? rawInp.jobId : null,
+        jobTitle: extractJobTitleHint(rawInp),
+        candidateHints: [
+          typeof rawInp.candidateRef === 'string' ? rawInp.candidateRef : null,
+          typeof rawInp.uid === 'string' ? rawInp.uid : null
+        ],
+        isWriteAction: false
+      })
+      const displayLabel = resolved.accountName || resolved.label
       const activity = captureBatchStore?.beginSourcingActivity({
         platform: 'liepin',
+        accountId: resolved.accountId,
+        accountLabel: displayLabel,
         stage: 'capturing_resumes',
         label: '正在抓取简历',
         jobKey: typeof rawInp.jobId === 'string' ? rawInp.jobId : null,
         jobTitle: extractJobTitleHint(rawInp)
       })
       try {
-        const { result } = await executeWithPreExecuteGuard(
+        const { result } = await runForResolvedAccount(
           'recruit_liepin_resume',
           input as unknown as Record<string, unknown>,
-          coordinator,
+          resolved,
           () => cliRunner.resume({ input: input.input, execute: input.execute })
         )
         if (result.ok && result.data && talentPoolStore) {
@@ -959,6 +1311,8 @@ export function createRecruitingToolRegistry(
           const archived = await talentPoolStore
             .archiveOriginalResumeFromPayload(result.data, {
               platform: 'liepin',
+              accountId: resolved.accountId,
+              accountLabel: displayLabel,
               candidateRef: rawCandidateRef,
               requestId: typeof rawInp.requestId === 'string' ? rawInp.requestId : null,
               jobId: resolvedJobId,
@@ -979,6 +1333,8 @@ export function createRecruitingToolRegistry(
             await captureBatchStore
               .recordResumeCapture({
                 platform: 'liepin',
+                accountId: resolved.accountId,
+                accountLabel: displayLabel,
                 uid: archived.uid,
                 capturedAt: archived.archivedAt,
                 jobKey: archived.jobId ?? resolvedJobId,
@@ -989,7 +1345,7 @@ export function createRecruitingToolRegistry(
               .catch(() => undefined)
           }
         }
-        return formatCliToolResult(result)
+        return formatAccountCliToolResult(result, resolved)
       } finally {
         activity?.finishIfEphemeral()
       }
@@ -1003,16 +1359,24 @@ export function createRecruitingToolRegistry(
     readOnly: true,
     inputSchema: attachmentsInputSchema,
     execute: async (input) => {
+      const resolved = await resolveToolAccount({
+        platform: 'liepin',
+        account: input.account,
+        candidateHints: [input.candidateRef],
+        isWriteAction: false
+      })
       const activity = captureBatchStore?.beginSourcingActivity({
         platform: 'liepin',
+        accountId: resolved.accountId,
+        accountLabel: resolved.accountName || resolved.label,
         stage: 'checking_attachments',
         label: '正在核验原件附件'
       })
       try {
-        const { result } = await executeWithPreExecuteGuard(
+        const { result } = await runForResolvedAccount(
           'recruit_liepin_attachments',
           input as unknown as Record<string, unknown>,
-          coordinator,
+          resolved,
           async () => {
             const infoRes = await cliRunner.attachments({
               candidateRef: input.candidateRef,
@@ -1027,7 +1391,7 @@ export function createRecruitingToolRegistry(
             })
           }
         )
-        return formatCliToolResult(result)
+        return formatAccountCliToolResult(result, resolved)
       } finally {
         activity?.finishIfEphemeral()
       }
@@ -1166,13 +1530,29 @@ export function createRecruitingToolRegistry(
     readOnly: true,
     inputSchema: jobPromptGetInputSchema,
     execute: async (input) => {
+      let resolvedAccountId: string | undefined
+      if (input.account && input.platform && input.platform !== 'all') {
+        const resolvedAcc = await resolveToolAccount({
+          platform: input.platform,
+          account: input.account,
+          isWriteAction: false
+        })
+        resolvedAccountId = resolvedAcc.accountId
+      }
       const allItems = await jobPromptStore.list(input.platform)
-      const configuredItems = allItems.filter((item) => item.prompt.trim().length > 0)
+      const configuredItems = allItems.filter((item) => {
+        if (item.prompt.trim().length === 0) return false
+        if (resolvedAccountId && item.platform !== 'all') {
+          return (item.accountId?.trim() || 'default') === resolvedAccountId
+        }
+        return true
+      })
       if (input.jobId || input.jobTitle) {
         const resolved = await jobPromptStore.resolveForJob({
           platform: input.platform,
           jobId: input.jobId,
-          jobTitle: input.jobTitle
+          jobTitle: input.jobTitle,
+          accountId: resolvedAccountId
         })
         return {
           ok: true,
@@ -1199,10 +1579,16 @@ export function createRecruitingToolRegistry(
     readOnly: true,
     inputSchema: liepinCursorsInputSchema,
     execute: async (input) => {
-      const { result } = await executeWithPreExecuteGuard(
+      const resolved = await resolveToolAccount({
+        platform: 'liepin',
+        account: input.account,
+        jobId: input.jobId,
+        isWriteAction: false
+      })
+      const { result } = await runForResolvedAccount(
         'recruit_liepin_cursors',
         input as unknown as Record<string, unknown>,
-        coordinator,
+        resolved,
         () =>
           cliRunner.ledgerCursors({
             jobId: input.jobId,
@@ -1210,38 +1596,48 @@ export function createRecruitingToolRegistry(
             reset: input.reset
           })
       )
-      return formatCliToolResult(result)
+      return formatAccountCliToolResult(result, resolved)
     }
   }
 
   const channelWhoamiTool: RecruitingToolDefinition<z.infer<typeof channelWhoamiInputSchema>> = {
     name: 'recruit_channel_whoami',
     description:
-      '跨平台只读核验当前登录账号与企业身份（支持 liepin / boss / zhilian / 51job，自动执行渠道互斥锁与单向 Cookie 同步）。',
+      '跨平台只读核验当前登录账号与企业身份（支持 liepin / boss / zhilian / 51job，支持可选 account 参数指定账号槽位，自动执行账号级互斥锁与单向 Cookie 同步）。',
     readOnly: true,
     inputSchema: channelWhoamiInputSchema,
     execute: async (input) => {
-      const { result } = await executeWithPreExecuteGuard(
+      const resolved = await resolveToolAccount({
+        platform: input.platform,
+        account: input.account,
+        isWriteAction: false
+      })
+      const { result } = await runForResolvedAccount(
         'recruit_channel_whoami',
         input as unknown as Record<string, unknown>,
-        coordinator,
+        resolved,
         () => cliRunner.channelWhoami(input.platform)
       )
-      return formatCliToolResult(result)
+      return formatAccountCliToolResult(result, resolved)
     }
   }
 
   const channelJobsTool: RecruitingToolDefinition<z.infer<typeof channelJobsInputSchema>> = {
     name: 'recruit_channel_jobs',
     description:
-      '跨平台只读拉取在招职位列表（支持 liepin / boss / zhilian / 51job），自动同步在招/下架状态并附带「岗位提示词」。',
+      '跨平台只读拉取在招职位列表（支持 liepin / boss / zhilian / 51job，支持可选 account 参数指定账号），按账号独立同步在招/下架状态并附带该账号专属「岗位提示词」。',
     readOnly: true,
     inputSchema: channelJobsInputSchema,
     execute: async (input) => {
-      const { result } = await executeWithPreExecuteGuard(
+      const resolved = await resolveToolAccount({
+        platform: input.platform,
+        account: input.account,
+        isWriteAction: false
+      })
+      const { result } = await runForResolvedAccount(
         'recruit_channel_jobs',
         input as unknown as Record<string, unknown>,
-        coordinator,
+        resolved,
         () =>
           cliRunner.channelJobs(input.platform, {
             page: input.page,
@@ -1256,36 +1652,49 @@ export function createRecruitingToolRegistry(
               captureBatchStore.rememberJobTitle(input.platform, j.jobId, j.jobTitle)
             }
           }
-          await jobPromptStore.reconcileLiveJobs(input.platform, liveJobs).catch(() => undefined)
+          await jobPromptStore
+            .reconcileLiveJobs(input.platform, liveJobs, {
+              accountId: resolved.accountId,
+              accountLabel: resolved.label,
+              accountName: resolved.accountName
+            })
+            .catch(() => undefined)
         }
         const enrichedData = await attachPromptsToPlatformJobsPayload(
           input.platform,
           result.data,
-          jobPromptStore
+          jobPromptStore,
+          resolved.accountId
         ).catch(() => result.data)
-        return formatCliToolResult({ ...result, data: enrichedData })
+        return formatAccountCliToolResult({ ...result, data: enrichedData }, resolved)
       }
-      return formatCliToolResult(result)
+      return formatAccountCliToolResult(result, resolved)
     }
   }
 
   const channelQuotaTool: RecruitingToolDefinition<z.infer<typeof channelQuotaInputSchema>> = {
     name: 'recruit_channel_quota',
     description:
-      '跨平台只读查询商业权益额度（支持 liepin / boss / zhilian / 51job，51job 可选传 candidateRef 核验单人权益）。',
+      '跨平台只读查询商业权益额度（支持 liepin / boss / zhilian / 51job，支持可选 account 参数，51job 可选传 candidateRef 核验单人权益）。',
     readOnly: true,
     inputSchema: channelQuotaInputSchema,
     execute: async (input) => {
-      const { result } = await executeWithPreExecuteGuard(
+      const resolved = await resolveToolAccount({
+        platform: input.platform,
+        account: input.account,
+        candidateHints: [input.candidateRef],
+        isWriteAction: false
+      })
+      const { result } = await runForResolvedAccount(
         'recruit_channel_quota',
         input as unknown as Record<string, unknown>,
-        coordinator,
+        resolved,
         () =>
           cliRunner.channelQuota(input.platform, {
             candidateRef: input.candidateRef
           })
       )
-      return formatCliToolResult(result)
+      return formatAccountCliToolResult(result, resolved)
     }
   }
 
@@ -1294,12 +1703,22 @@ export function createRecruitingToolRegistry(
   > = {
     name: 'recruit_channel_recommend',
     description:
-      '跨平台只读拉取岗位推荐候选人（支持 liepin / boss / zhilian / 51job，自动附带岗位提示词并显式返回标准化 candidateRef/uid/platform 字段）。传 resume: true 时沿本地游标续翻下一页，末页返回 exhausted: true 且不发网络请求。',
+      '跨平台只读拉取岗位推荐候选人（支持 liepin / boss / zhilian / 51job 与可选 account 参数；自动附带岗位提示词并显式返回标准化 candidateRef/uid/platform 字段）。传 resume: true 时沿本地游标续翻下一页，末页返回 exhausted: true 且不发网络请求。',
     readOnly: true,
     inputSchema: channelRecommendInputSchema,
     execute: async (input) => {
+      const resolved = await resolveToolAccount({
+        platform: input.platform,
+        account: input.account,
+        jobId: input.jobId,
+        jobTitle: extractJobTitleHint(input.extraInput),
+        isWriteAction: false
+      })
+      const displayLabel = resolved.accountName || resolved.label
       const activity = captureBatchStore?.beginSourcingActivity({
         platform: input.platform,
+        accountId: resolved.accountId,
+        accountLabel: displayLabel,
         stage: 'browsing',
         label: '正在翻阅推荐名单',
         jobKey: input.jobId,
@@ -1307,10 +1726,10 @@ export function createRecruitingToolRegistry(
         sourcingChannel: 'recommend'
       })
       try {
-        const { result } = await executeWithPreExecuteGuard(
+        const { result } = await runForResolvedAccount(
           'recruit_channel_recommend',
           input as unknown as Record<string, unknown>,
-          coordinator,
+          resolved,
           () =>
             cliRunner.channelRecommend(input.platform, {
               jobId: input.jobId,
@@ -1329,7 +1748,8 @@ export function createRecruitingToolRegistry(
             result.data,
             jobPromptStore,
             input.jobId,
-            input.extraInput
+            input.extraInput,
+            resolved.accountId
           ).catch(() => result.data)
           const discoveredTitle = extractJobTitleHint(enrichedData) ?? extractJobTitleHint(result.data)
           captureBatchStore?.rememberSourcingChannelsFromPayload(
@@ -1345,9 +1765,9 @@ export function createRecruitingToolRegistry(
               jobTitle: discoveredTitle
             })
           }
-          return formatCliToolResult({ ...result, data: enrichedData })
+          return formatAccountCliToolResult({ ...result, data: enrichedData }, resolved)
         }
-        return formatCliToolResult(result)
+        return formatAccountCliToolResult(result, resolved)
       } finally {
         activity?.finishIfEphemeral()
       }
@@ -1357,15 +1777,25 @@ export function createRecruitingToolRegistry(
   const channelSearchTool: RecruitingToolDefinition<z.infer<typeof channelSearchInputSchema>> = {
     name: 'recruit_channel_search',
     description:
-      '跨平台只读条件搜索候选人（支持 liepin / boss / zhilian / 51job，自动附带岗位提示词并显式返回标准化 candidateRef/uid/platform 字段）。全岗位通用策略：每次只传 1 个独立特殊经验/核心技术短词（如「低温」「超导」「核磁」「STM32」），严禁多词拼接或混入硕士/校招/27届/工程师等泛词；智联默认全国、不限活跃、每页 50 条、匹配优先（硬见底后补跑综合排序去重，超 1000 切片，绝不因相关性低提前停翻）。传 schemaOnly: true 离线查白名单；传 resume: true 续翻下一页。',
+      '跨平台只读条件搜索候选人（支持 liepin / boss / zhilian / 51job 与可选 account 参数；自动附带岗位提示词并显式返回标准化 candidateRef/uid/platform 字段）。全岗位通用策略：每次只传 1 个独立特殊经验/核心技术短词（如「低温」「超导」「核磁」「STM32」），严禁多词拼接或混入硕士/校招/27届/工程师等泛词；智联默认全国、不限活跃、每页 50 条、匹配优先（硬见底后补跑综合排序去重，超 1000 切片，绝不因相关性低提前停翻）。传 schemaOnly: true 离线查白名单；传 resume: true 续翻下一页。',
     readOnly: true,
     inputSchema: channelSearchInputSchema,
     execute: async (input) => {
+      const resolved = await resolveToolAccount({
+        platform: input.platform,
+        account: input.account,
+        jobId: input.jobId,
+        jobTitle: extractJobTitleHint(input.input),
+        isWriteAction: false
+      })
+      const displayLabel = resolved.accountName || resolved.label
       const activity =
         input.schemaOnly === true
           ? undefined
           : captureBatchStore?.beginSourcingActivity({
               platform: input.platform,
+              accountId: resolved.accountId,
+              accountLabel: displayLabel,
               stage: 'searching',
               label: '正在检索候选人',
               jobKey: input.jobId ?? null,
@@ -1373,10 +1803,10 @@ export function createRecruitingToolRegistry(
               sourcingChannel: 'search'
             })
       try {
-        const { result } = await executeWithPreExecuteGuard(
+        const { result } = await runForResolvedAccount(
           'recruit_channel_search',
           input as unknown as Record<string, unknown>,
-          coordinator,
+          resolved,
           () =>
             cliRunner.channelSearch(input.platform, {
               jobId: input.jobId,
@@ -1396,7 +1826,8 @@ export function createRecruitingToolRegistry(
             result.data,
             jobPromptStore,
             input.jobId,
-            input.input
+            input.input,
+            resolved.accountId
           ).catch(() => result.data)
           const discoveredTitle = extractJobTitleHint(enrichedData) ?? extractJobTitleHint(result.data)
           captureBatchStore?.rememberSourcingChannelsFromPayload(
@@ -1412,9 +1843,9 @@ export function createRecruitingToolRegistry(
               jobTitle: discoveredTitle
             })
           }
-          return formatCliToolResult({ ...result, data: enrichedData })
+          return formatAccountCliToolResult({ ...result, data: enrichedData }, resolved)
         }
-        return formatCliToolResult(result)
+        return formatAccountCliToolResult(result, resolved)
       } finally {
         activity?.finishIfEphemeral()
       }
@@ -1424,7 +1855,7 @@ export function createRecruitingToolRegistry(
   const channelResumeTool: RecruitingToolDefinition<z.infer<typeof channelResumeInputSchema>> = {
     name: 'recruit_channel_resume',
     description:
-      '跨平台单人只读读取候选人完整在线简历全文（支持 liepin / boss / zhilian / 51job；严禁批量查看；打招呼前必读）。成功读取后自动 100% 无损归档至本地留痕人才库（按 platform:uid 隔离）并显式返回 candidateRef/uid/platform。',
+      '跨平台单人只读读取候选人完整在线简历全文（支持 liepin / boss / zhilian / 51job 与可选 account 参数；严禁批量查看；打招呼前必读）。成功读取后自动 100% 无损归档至本地留痕人才库并显式返回 candidateRef/uid/platform。',
     readOnly: true,
     inputSchema: channelResumeInputSchema,
     execute: async (input) => {
@@ -1448,18 +1879,29 @@ export function createRecruitingToolRegistry(
         cachedJobHint?.jobKey ??
         null
       const resolvedJobTitleHint = extractJobTitleHint(rawInp) ?? cachedJobHint?.jobTitle ?? null
+      const resolved = await resolveToolAccount({
+        platform: input.platform,
+        account: input.account,
+        jobId: resolvedJobKey,
+        jobTitle: resolvedJobTitleHint,
+        candidateHints: [preUidHint, preCandidateRef],
+        isWriteAction: false
+      })
+      const displayLabel = resolved.accountName || resolved.label
       const activity = captureBatchStore?.beginSourcingActivity({
         platform: input.platform,
+        accountId: resolved.accountId,
+        accountLabel: displayLabel,
         stage: 'capturing_resumes',
         label: '正在抓取简历',
         jobKey: resolvedJobKey,
         jobTitle: resolvedJobTitleHint
       })
       try {
-        const { result } = await executeWithPreExecuteGuard(
+        const { result } = await runForResolvedAccount(
           'recruit_channel_resume',
           input as unknown as Record<string, unknown>,
-          coordinator,
+          resolved,
           () =>
             cliRunner.channelResume(input.platform, {
               input: input.input,
@@ -1492,6 +1934,8 @@ export function createRecruitingToolRegistry(
             ? await talentPoolStore
                 .archiveOriginalResumeFromPayload(result.data, {
                   platform: input.platform,
+                  accountId: resolved.accountId,
+                  accountLabel: displayLabel,
                   uid: uidHint,
                   candidateRef,
                   requestId:
@@ -1530,6 +1974,8 @@ export function createRecruitingToolRegistry(
             await captureBatchStore
               .recordResumeCapture({
                 platform: input.platform,
+                accountId: resolved.accountId,
+                accountLabel: displayLabel,
                 uid: archived.uid,
                 capturedAt: archived.archivedAt,
                 jobKey: finalJobKey,
@@ -1572,9 +2018,9 @@ export function createRecruitingToolRegistry(
                     : {})
                 }
               : normalizedData
-          return formatCliToolResult({ ...result, data: enriched })
+          return formatAccountCliToolResult({ ...result, data: enriched }, resolved)
         }
-        return formatCliToolResult(result)
+        return formatAccountCliToolResult(result, resolved)
       } finally {
         activity?.finishIfEphemeral()
       }
@@ -1586,22 +2032,37 @@ export function createRecruitingToolRegistry(
   > = {
     name: 'recruit_channel_attachments',
     description:
-      '跨平台只读查询候选人本人附件原件元数据或会话列表（支持 liepin / boss / zhilian / 51job；mode="attachments" 查附件元数据，mode="conversations" 查会话列表，严禁扣点索要附件）。',
+      '跨平台只读查询候选人本人附件原件元数据或会话列表（支持 liepin / boss / zhilian / 51job 与可选 account 参数；mode="attachments" 查附件元数据，mode="conversations" 查会话列表，严禁扣点索要附件）。',
     readOnly: true,
     inputSchema: channelAttachmentsInputSchema,
     execute: async (input) => {
+      const resolved = await resolveToolAccount({
+        platform: input.platform,
+        account: input.account,
+        jobId: input.jobId,
+        jobTitle: extractJobTitleHint(input.input),
+        candidateHints: [
+          input.uid,
+          input.candidateRef,
+          readFirstNonEmptyString(input.input, ['uid', 'userId', 'candidateRef', 'resumeNumber'])
+        ],
+        isWriteAction: false
+      })
+      const displayLabel = resolved.accountName || resolved.label
       const activity = captureBatchStore?.beginSourcingActivity({
         platform: input.platform,
+        accountId: resolved.accountId,
+        accountLabel: displayLabel,
         stage: 'checking_attachments',
         label: '正在核验原件附件',
         jobKey: input.jobId ?? null,
         jobTitle: extractJobTitleHint(input.input)
       })
       try {
-        const { result } = await executeWithPreExecuteGuard(
+        const { result } = await runForResolvedAccount(
           'recruit_channel_attachments',
           input as unknown as Record<string, unknown>,
-          coordinator,
+          resolved,
           () =>
             cliRunner.channelAttachments(input.platform, {
               mode: input.mode,
@@ -1623,9 +2084,9 @@ export function createRecruitingToolRegistry(
             candidateRef: input.candidateRef ?? null,
             uid: input.uid ?? null
           })
-          return formatCliToolResult({ ...result, data: normalizedData })
+          return formatAccountCliToolResult({ ...result, data: normalizedData }, resolved)
         }
-        return formatCliToolResult(result)
+        return formatAccountCliToolResult(result, resolved)
       } finally {
         activity?.finishIfEphemeral()
       }
@@ -1635,14 +2096,20 @@ export function createRecruitingToolRegistry(
   const channelCursorsTool: RecruitingToolDefinition<z.infer<typeof channelCursorsInputSchema>> = {
     name: 'recruit_channel_cursors',
     description:
-      '跨平台本地零网络查询或重置断点续翻游标进度（支持 liepin / boss / zhilian / 51job，不发网络请求、不占用渠道互斥锁）。',
+      '跨平台本地零网络查询或重置断点续翻游标进度（支持 liepin / boss / zhilian / 51job 与可选 account 参数，不发网络请求、不占用渠道互斥锁）。',
     readOnly: true,
     inputSchema: channelCursorsInputSchema,
     execute: async (input) => {
-      const { result } = await executeWithPreExecuteGuard(
+      const resolved = await resolveToolAccount({
+        platform: input.platform,
+        account: input.account,
+        jobId: input.jobId,
+        isWriteAction: false
+      })
+      const { result } = await runForResolvedAccount(
         'recruit_channel_cursors',
         input as unknown as Record<string, unknown>,
-        coordinator,
+        resolved,
         () =>
           cliRunner.channelCursors(input.platform, {
             jobId: input.jobId,
@@ -1650,29 +2117,39 @@ export function createRecruitingToolRegistry(
             reset: input.reset
           })
       )
-      return formatCliToolResult(result)
+      return formatAccountCliToolResult(result, resolved)
     }
   }
 
   const channelInboxTool: RecruitingToolDefinition<z.infer<typeof channelInboxInputSchema>> = {
     name: 'recruit_channel_inbox',
     description:
-      '跨平台只读拉取未读沟通/收件箱候选人名单（支持 liepin / boss / zhilian / 51job，支持智联 tab/tag/tags/customLabel/jobId/contact/contacts/messageTime/chatStatus/before 筛选，自动执行渠道互斥锁与单向 Cookie 同步，触发审阅台实时状态并精简返回关键字段避免上下文膨胀）。',
+      '跨平台只读拉取未读沟通/收件箱候选人名单（支持 liepin / boss / zhilian / 51job 与可选 account 参数，支持智联 tab/tag/tags/customLabel/jobId/contact/contacts/messageTime/chatStatus/before 筛选，自动执行账号级互斥锁与单向 Cookie 同步）。',
     readOnly: true,
     inputSchema: channelInboxInputSchema,
     execute: async (input) => {
+      const resolved = await resolveToolAccount({
+        platform: input.platform,
+        account: input.account,
+        jobId: input.jobId ?? readFirstNonEmptyString(input.input, ['jobNumber', 'jobId']),
+        jobTitle: extractJobTitleHint(input.input),
+        isWriteAction: false
+      })
+      const displayLabel = resolved.accountName || resolved.label
       const activity = captureBatchStore?.beginSourcingActivity({
         platform: input.platform,
+        accountId: resolved.accountId,
+        accountLabel: displayLabel,
         stage: 'browsing',
         label: '正在查看未读沟通名单',
         jobKey: input.jobId ?? readFirstNonEmptyString(input.input, ['jobNumber', 'jobId']),
         jobTitle: extractJobTitleHint(input.input)
       })
       try {
-        const { result } = await executeWithPreExecuteGuard(
+        const { result } = await runForResolvedAccount(
           'recruit_channel_inbox',
           input as unknown as Record<string, unknown>,
-          coordinator,
+          resolved,
           () =>
             cliRunner.channelInbox(input.platform, {
               tab: input.tab,
@@ -1701,9 +2178,9 @@ export function createRecruitingToolRegistry(
               jobTitle: extractJobTitleHint(input.input)
             }
           )
-          return formatCliToolResult({ ...result, data: normalizedData })
+          return formatAccountCliToolResult({ ...result, data: normalizedData }, resolved)
         }
-        return formatCliToolResult(result)
+        return formatAccountCliToolResult(result, resolved)
       } finally {
         activity?.finishIfEphemeral()
       }
@@ -1754,11 +2231,21 @@ export function createRecruitingToolRegistry(
     inputSchema: channelConversationsInputSchema,
     execute: async (input) => {
       const action = input.action ?? 'list'
+      const resolved = await resolveToolAccount({
+        platform: input.platform,
+        account: input.account,
+        jobId: input.jobId ?? readFirstNonEmptyString(input.input, ['jobNumber', 'jobId']),
+        jobTitle: extractJobTitleHint(input.input),
+        isWriteAction: false
+      })
+      const displayLabel = resolved.accountName || resolved.label
       const activity =
         action === 'schema'
           ? undefined
           : captureBatchStore?.beginSourcingActivity({
               platform: input.platform,
+              accountId: resolved.accountId,
+              accountLabel: displayLabel,
               stage: 'browsing',
               label:
                 action === 'filters'
@@ -1774,10 +2261,10 @@ export function createRecruitingToolRegistry(
               jobTitle: extractJobTitleHint(input.input)
             })
       try {
-        const { result } = await executeWithPreExecuteGuard(
+        const { result } = await runForResolvedAccount(
           'recruit_channel_conversations',
           input as unknown as Record<string, unknown>,
-          coordinator,
+          resolved,
           () =>
             cliRunner.channelConversations(input.platform, {
               action: input.action,
@@ -1813,9 +2300,9 @@ export function createRecruitingToolRegistry(
               jobTitle: extractJobTitleHint(input.input)
             }
           )
-          return formatCliToolResult({ ...result, data: normalizedData })
+          return formatAccountCliToolResult({ ...result, data: normalizedData }, resolved)
         }
-        return formatCliToolResult(result)
+        return formatAccountCliToolResult(result, resolved)
       } finally {
         activity?.finishIfEphemeral()
       }
@@ -1825,14 +2312,25 @@ export function createRecruitingToolRegistry(
   const channelHistoryTool: RecruitingToolDefinition<z.infer<typeof channelHistoryInputSchema>> = {
     name: 'recruit_channel_history',
     description:
-      '跨平台拉取单个候选人的沟通聊天消息历史（支持 liepin / boss / zhilian / 51job，精简返回消息时间、发送方、正文、卡片与附件线索；成功后默认自动将该会话未读消息置为已读，猎聘/BOSS/智联生效，51job 自动跳过）。',
+      '跨平台拉取单个候选人的沟通聊天消息历史（支持 liepin / boss / zhilian / 51job 与可选 account 参数；未传 account 时自动反查候选人归属账号原号回聊）。',
     readOnly: true,
     inputSchema: channelHistoryInputSchema,
     execute: async (input) => {
-      const { result } = await executeWithPreExecuteGuard(
+      const resolved = await resolveToolAccount({
+        platform: input.platform,
+        account: input.account,
+        candidateHints: [
+          input.uid,
+          input.candidateRef,
+          input.sessionId,
+          readFirstNonEmptyString(input.input, ['uid', 'userId', 'candidateRef', 'resumeNumber', 'conversationId'])
+        ],
+        isWriteAction: false
+      })
+      const { result } = await runForResolvedAccount(
         'recruit_channel_history',
         input as unknown as Record<string, unknown>,
-        coordinator,
+        resolved,
         () =>
           cliRunner.channelHistory(input.platform, {
             input: input.input,
@@ -1841,7 +2339,7 @@ export function createRecruitingToolRegistry(
             sessionId: input.sessionId
           })
       )
-      return formatCliToolResult(result)
+      return formatAccountCliToolResult(result, resolved)
     }
   }
 
@@ -1918,18 +2416,33 @@ export function createRecruitingToolRegistry(
       const resolvedJobKey =
         input.jobKey ?? readFirstNonEmptyString(rawInp, ['jobKey', 'jobNumber', 'jobId'])
       const resolvedJobTitle = input.jobTitle ?? extractJobTitleHint(rawInp)
+      const resolved = await resolveToolAccount({
+        platform: input.platform,
+        account: input.account,
+        jobId: resolvedJobKey,
+        jobTitle: resolvedJobTitle,
+        candidateHints: [
+          input.uid,
+          input.candidateRef,
+          readFirstNonEmptyString(rawInp, ['uid', 'userId', 'candidateRef', 'resumeNumber', 'securityId'])
+        ],
+        isWriteAction: false
+      })
+      const displayLabel = resolved.accountName || resolved.label
       const activity = captureBatchStore?.beginSourcingActivity({
         platform: input.platform,
+        accountId: resolved.accountId,
+        accountLabel: displayLabel,
         stage: 'checking_attachments',
         label: '正在下载附件简历原件',
         jobKey: resolvedJobKey,
         jobTitle: resolvedJobTitle
       })
       try {
-        const { result } = await executeWithPreExecuteGuard(
+        const { result } = await runForResolvedAccount(
           'recruit_channel_download',
           input as unknown as Record<string, unknown>,
-          coordinator,
+          resolved,
           () =>
             cliRunner.channelDownload(input.platform, {
               input: input.input,
@@ -1975,7 +2488,7 @@ export function createRecruitingToolRegistry(
             try {
               const resolvedLocalPath = path.isAbsolute(downloaded.localPath)
                 ? downloaded.localPath
-                : path.resolve(configStore.getHrWorkspace(), downloaded.localPath)
+                : path.resolve(resolved.slot.workspaceDir || configStore.getHrWorkspace(), downloaded.localPath)
               const resolvedChannel =
                 captureBatchStore?.lookupSourcingChannel(
                   input.platform,
@@ -1984,6 +2497,8 @@ export function createRecruitingToolRegistry(
                 ) ?? 'im'
               const archivedRes = await effectivePool.archiveVerifiedOriginalAttachment({
                 platform: input.platform,
+                accountId: resolved.accountId,
+                accountLabel: displayLabel,
                 uid: resolvedUid,
                 localPath: resolvedLocalPath,
                 name: resolvedName,
@@ -1996,6 +2511,8 @@ export function createRecruitingToolRegistry(
                 await captureBatchStore
                   .recordAttachmentCapture({
                     platform: input.platform,
+                    accountId: resolved.accountId,
+                    accountLabel: displayLabel,
                     uid: archivedRes.uid,
                     capturedAt: archivedRes.attachment.archivedAt ?? new Date().toISOString(),
                     jobKey: resolvedJobKey,
@@ -2029,13 +2546,24 @@ export function createRecruitingToolRegistry(
             dataObj !== null
               ? { ...dataObj, workbenchArchived }
               : { result: result.data, workbenchArchived }
-          return formatCliToolResult({ ...result, data: enrichedData })
+          return formatAccountCliToolResult({ ...result, data: enrichedData }, resolved)
         }
-        return formatCliToolResult(result)
+        return formatAccountCliToolResult(result, resolved)
       } finally {
         activity?.finishIfEphemeral()
       }
     }
+  }
+
+  const extractWriteCandidateHints = (rawInp?: Record<string, unknown>): Array<string | null> => {
+    if (!rawInp) return []
+    const cand = asPlainObject(rawInp.candidate)
+    const conv = asPlainObject(rawInp.conversation)
+    return [
+      readFirstNonEmptyString(rawInp, ['uid', 'userId', 'candidateId', 'candidateRef', 'resumeNumber', 'securityId', 'conversationId']),
+      readFirstNonEmptyString(cand, ['uid', 'userId', 'geekId', 'candidateRef', 'resumeNumber', 'securityId']),
+      readFirstNonEmptyString(conv, ['uid', 'conversationId', 'sessionId'])
+    ]
   }
 
   const channelRequestAttachmentTool: RecruitingToolDefinition<
@@ -2043,14 +2571,22 @@ export function createRecruitingToolRegistry(
   > = {
     name: 'recruit_channel_request_attachment',
     description:
-      '跨平台受控写工具：向候选人索要本人附件简历原件（支持 liepin / boss / zhilian / 51job；默认 execute=false 离线预览，仅在明确传 execute: true 时真实执行，自动带幂等 requestId、互斥锁与退出码 4 未知态保护）。',
+      '跨平台受控写工具：向候选人索要本人附件简历原件（支持 liepin / boss / zhilian / 51job 与可选 account 参数；多账号无唯一归属时 0 网络硬拒确认；默认 execute=false 离线预览）。',
     readOnly: false,
     inputSchema: channelControlledChatWriteInputSchema,
     execute: async (input) => {
-      const { result } = await executeWithPreExecuteGuard(
+      const resolved = await resolveToolAccount({
+        platform: input.platform,
+        account: input.account,
+        jobId: readFirstNonEmptyString(input.input, ['jobId', 'jobNumber']),
+        jobTitle: extractJobTitleHint(input.input),
+        candidateHints: extractWriteCandidateHints(input.input),
+        isWriteAction: true
+      })
+      const { result } = await runForResolvedAccount(
         'recruit_channel_request_attachment',
         input as unknown as Record<string, unknown>,
-        coordinator,
+        resolved,
         () =>
           cliRunner.channelRequestAttachment(input.platform, {
             input: input.input,
@@ -2058,7 +2594,7 @@ export function createRecruitingToolRegistry(
             requestId: input.requestId
           })
       )
-      return formatCliToolResult(result)
+      return formatAccountCliToolResult(result, resolved)
     }
   }
 
@@ -2067,14 +2603,22 @@ export function createRecruitingToolRegistry(
   > = {
     name: 'recruit_channel_send',
     description:
-      '跨平台受控写工具：向沟通中候选人发送消息（支持 liepin / boss / zhilian / 51job；默认 execute=false 离线预览，仅在明确传 execute: true 时真实发送，自动带幂等 requestId、互斥锁与退出码 4 未知态保护）。',
+      '跨平台受控写工具：向沟通中候选人发送消息（支持 liepin / boss / zhilian / 51job 与可选 account 参数；多账号无唯一归属时 0 网络硬拒确认；默认 execute=false 离线预览）。',
     readOnly: false,
     inputSchema: channelControlledChatWriteInputSchema,
     execute: async (input) => {
-      const { result } = await executeWithPreExecuteGuard(
+      const resolved = await resolveToolAccount({
+        platform: input.platform,
+        account: input.account,
+        jobId: readFirstNonEmptyString(input.input, ['jobId', 'jobNumber']),
+        jobTitle: extractJobTitleHint(input.input),
+        candidateHints: extractWriteCandidateHints(input.input),
+        isWriteAction: true
+      })
+      const { result } = await runForResolvedAccount(
         'recruit_channel_send',
         input as unknown as Record<string, unknown>,
-        coordinator,
+        resolved,
         () =>
           cliRunner.channelSend(input.platform, {
             input: input.input,
@@ -2082,7 +2626,7 @@ export function createRecruitingToolRegistry(
             requestId: input.requestId
           })
       )
-      return formatCliToolResult(result)
+      return formatAccountCliToolResult(result, resolved)
     }
   }
 
@@ -2091,10 +2635,20 @@ export function createRecruitingToolRegistry(
   > = {
     name: 'recruit_channel_greet',
     description:
-      '跨平台受控写工具：向候选人发起打招呼（支持 liepin / boss / zhilian / 51job；默认 execute=false 离线预览，execute=true 时强制执行 Guardrail C 先读完整在线简历门禁，未归档完整在线简历一律硬拦截）。',
+      '跨平台受控写工具：向候选人发起打招呼（支持 liepin / boss / zhilian / 51job 与可选 account 参数；多账号无唯一归属时 0 网络硬拒确认；execute=true 强制先读完整在线简历门禁）。',
     readOnly: false,
     inputSchema: channelControlledChatWriteInputSchema,
     execute: async (input) => {
+      // Account resolution FIRST (0-network disambiguation before any write!)
+      const resolved = await resolveToolAccount({
+        platform: input.platform,
+        account: input.account,
+        jobId: readFirstNonEmptyString(input.input, ['jobId', 'jobNumber']),
+        jobTitle: extractJobTitleHint(input.input),
+        candidateHints: extractWriteCandidateHints(input.input),
+        isWriteAction: true
+      })
+
       // Guardrail C hard gate: when execute === true, EVERY target candidate MUST have a verified full online resume archived!
       if (input.execute === true) {
         const errorCode = fullResumeRequiredErrorCode(input.platform)
@@ -2142,7 +2696,6 @@ export function createRecruitingToolRegistry(
             }
           }
         } else {
-          // Single-candidate greet may include multiple aliases of the same person (e.g. Zhilian `uid` + `resumeNumber`)
           let matchedAnyAlias = false
           for (const ref of targetRefs) {
             const check = await effectivePool.hasVerifiedFullOnlineResume(input.platform, ref)
@@ -2163,10 +2716,10 @@ export function createRecruitingToolRegistry(
         }
       }
 
-      const { result } = await executeWithPreExecuteGuard(
+      const { result } = await runForResolvedAccount(
         'recruit_channel_greet',
         input as unknown as Record<string, unknown>,
-        coordinator,
+        resolved,
         () =>
           cliRunner.channelGreet(input.platform, {
             input: input.input,
@@ -2174,7 +2727,7 @@ export function createRecruitingToolRegistry(
             requestId: input.requestId
           })
       )
-      return formatCliToolResult(result)
+      return formatAccountCliToolResult(result, resolved)
     }
   }
 
@@ -2183,14 +2736,22 @@ export function createRecruitingToolRegistry(
   > = {
     name: 'recruit_channel_mark_read',
     description:
-      '跨平台受控写工具：显式将候选人未读沟通会话标记为已读（支持 liepin / boss / zhilian / 51job；默认 execute=false 离线预览；常规单会话聊天工具已默认自动标已读，仅需单独清未读红点时显式调用）。',
+      '跨平台受控写工具：显式将候选人未读沟通会话标记为已读（支持 liepin / boss / zhilian / 51job 与可选 account 参数；多账号无唯一归属时 0 网络硬拒确认）。',
     readOnly: false,
     inputSchema: channelControlledChatWriteInputSchema,
     execute: async (input) => {
-      const { result } = await executeWithPreExecuteGuard(
+      const resolved = await resolveToolAccount({
+        platform: input.platform,
+        account: input.account,
+        jobId: readFirstNonEmptyString(input.input, ['jobId', 'jobNumber']),
+        jobTitle: extractJobTitleHint(input.input),
+        candidateHints: extractWriteCandidateHints(input.input),
+        isWriteAction: true
+      })
+      const { result } = await runForResolvedAccount(
         'recruit_channel_mark_read',
         input as unknown as Record<string, unknown>,
-        coordinator,
+        resolved,
         () =>
           cliRunner.channelMarkRead(input.platform, {
             input: input.input,
@@ -2198,7 +2759,7 @@ export function createRecruitingToolRegistry(
             requestId: input.requestId
           })
       )
-      return formatCliToolResult(result)
+      return formatAccountCliToolResult(result, resolved)
     }
   }
 
@@ -2295,6 +2856,7 @@ export function createRecruitingToolRegistry(
     saveReviewTool,
     jobPromptGetTool,
     liepinCursorsTool,
+    channelAccountsTool,
     channelWhoamiTool,
     channelJobsTool,
     channelQuotaTool,

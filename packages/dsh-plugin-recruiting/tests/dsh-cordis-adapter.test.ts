@@ -72,6 +72,7 @@ describe('DSH Cordis Host & Client Adapter', () => {
     const fallbackTools = createFallbackDshToolsModule()
     const specs = buildRecruitingDshToolSpecs(host, fallbackTools.ToolArgsError)
     expect(specs.map((s) => s.name)).toEqual([
+      'recruit_channel_accounts',
       'recruit_liepin_whoami',
       'recruit_liepin_jobs',
       'recruit_liepin_quota',
@@ -116,6 +117,7 @@ describe('DSH Cordis Host & Client Adapter', () => {
     for (const spec of specs) {
       expect(spec.environment).toBe('independent')
       if (
+        spec.name === 'recruit_channel_accounts' ||
         spec.name === 'recruit_job_prompt_get' ||
         spec.name === 'recruit_liepin_cursors' ||
         spec.name === 'recruit_channel_cursors' ||
@@ -154,7 +156,7 @@ describe('DSH Cordis Host & Client Adapter', () => {
     expect(attachmentsSpec?.description).not.toContain('attachment-info')
 
     const compiled = createRecruitingDshTools(host, fallbackTools)
-    expect(compiled).toHaveLength(39)
+    expect(compiled).toHaveLength(40)
     for (const tool of compiled) {
       expect(tool.output.schema).toHaveProperty('additionalProperties', false)
       const blocks = tool.output.render({}, { ok: true, roundId: 'r1', candidateCount: 0, filePath: '/tmp/x', grounding: {}, hasPrompt: false, matched: null, items: [], count: 0, platform: 'zhilian', batchId: null, importedCount: 0, skippedCount: 0, uids: [] })
@@ -367,7 +369,7 @@ describe('DSH Cordis Host & Client Adapter', () => {
       turnLockFallbackMs: 120
     })
 
-    expect(registeredTools.size).toBe(39)
+    expect(registeredTools.size).toBe(40)
     expect(guards).toHaveLength(1)
     expect(webRoutes).toHaveLength(1)
     expect(webRoutes[0]?.path).toBe('/api/recruiting')
@@ -1017,23 +1019,27 @@ describe('DSH Cordis Host & Client Adapter', () => {
     }
     const signal = new AbortController().signal
 
-    // 1. `turn/start` immediately locks `human_gui` -> `ai_running` (`auto_turn`) and emits SSE!
+    // 1. `turn/start` does NOT blind-lock idle platforms (surgical multi-account locking);
+    //    locking happens ONLY on the targeted slot when a tool executes!
     expect((await getLiepinStatus()).state).toBe('human_gui')
     onSessionEvent({ id: 'turn-sess-1' }, { type: 'turn/start' })
     await new Promise((r) => setTimeout(r, 30))
-    const lockedOnStart = await getLiepinStatus()
-    expect(lockedOnStart.state).toBe('ai_running')
-    expect(lockedOnStart.lockMode).toBe('auto_turn')
-    expect(lockedOnStart.officialViewLocked).toBe(true)
-    expect(String(lockedOnStart.activeActionLabel)).toContain('AI 会话运行中')
-    expect(sseRes.getChunks().join('')).toContain('"state":"ai_running"')
+    expect((await getLiepinStatus()).state).toBe('human_gui')
 
-    // 2. Tool call inside active turn keeps lock well past turnLockFallbackMs (80ms) without premature unlock
+    // 2. Tool call inside active turn surgically locks `liepin:default` -> `ai_running` (`auto_turn`), emits SSE,
+    //    and keeps lock well past turnLockFallbackMs (80ms) until `turn/end`
     const quotaAllowed = (await preExec(
       { callId: 'call-in-turn-1', name: 'recruit_liepin_quota', arguments: {}, signal },
       async (): Promise<DshPreToolDecision> => ({ kind: 'allow' })
     )) as DshPreToolDecision
     expect(quotaAllowed.kind).toBe('allow')
+    const lockedOnTool = await getLiepinStatus()
+    expect(lockedOnTool.state).toBe('ai_running')
+    expect(lockedOnTool.lockMode).toBe('auto_turn')
+    expect(lockedOnTool.officialViewLocked).toBe(true)
+    expect(String(lockedOnTool.activeActionLabel)).toContain('猎聘')
+    expect(sseRes.getChunks().join('')).toContain('"state":"ai_running"')
+
     onResult({ callId: 'call-in-turn-1', name: 'recruit_liepin_quota', arguments: {}, signal })
     await new Promise((r) => setTimeout(r, 130))
     expect((await getLiepinStatus()).state).toBe('ai_running')
@@ -1171,6 +1177,16 @@ describe('DSH Cordis Host & Client Adapter', () => {
       { principal: { kind: 'owner' } }
     )
     onSessionEvent({ id: 'turn-sess-4' }, { type: 'turn/start' })
+    await preExec(
+      {
+        callId: 'call-dispose-lp-4',
+        name: 'recruit_liepin_quota',
+        arguments: {},
+        signal,
+        sessionId: 'turn-sess-4'
+      },
+      async (): Promise<DshPreToolDecision> => ({ kind: 'allow' })
+    )
     await new Promise((r) => setTimeout(r, 30))
     expect((await getLiepinStatus()).state).toBe('ai_running')
     onAgentDisposed({ id: 'turn-sess-4' })
@@ -1323,20 +1339,41 @@ describe('DSH Cordis Host & Client Adapter', () => {
     const preExec = eventListeners.get('tools/pre-execute')!
     const signal = new AbortController().signal
 
-    // 1. Fire `turn/start` -> 0ms synchronous lock across ALL 4 disk-hydrated platforms (liepin/boss/zhilian/51job) with ZERO network whoami calls!
+    // 1. Fire `turn/start` -> surgical multi-account locking: 0ms and ZERO blind lock on untouched platforms!
     onSessionEvent({ id: 'sess-zero-ms' }, { type: 'turn/start' })
     expect(whoamiCalls).toBe(0)
-
-    const duringTurn = await getStatuses()
+    const afterStart = await getStatuses()
     for (const p of ['liepin', 'boss', 'zhilian', '51job'] as const) {
-      expect(duringTurn[p]!.state).toBe('ai_running')
-      expect(duringTurn[p]!.lockMode).toBe('auto_turn')
-      expect(duringTurn[p]!.officialViewLocked).toBe(true)
-      expect(duringTurn[p]!.sessionTurnActive).toBe(true)
-      expect(duringTurn[p]!.aiStartedAt).not.toBeNull()
+      expect(afterStart[p]!.state).toBe('human_gui')
+      expect(afterStart[p]!.officialViewLocked).toBe(false)
     }
 
-    // 2. While session turn is active, manual takeover (`mode: 'human_gui'`) MUST be rejected with 409 CHANNEL_SESSION_TURN_ACTIVE!
+    // 2. Invoke a Zhilian tool (and keep it dangling without `tools/result`):
+    //    ONLY `zhilian` locks -> `ai_running` (`auto_turn`), while `liepin`/`boss`/`51job` stay 100% unlocked!
+    const preDecision = (await preExec(
+      {
+        callId: 'call-dangling-zl-1',
+        name: 'recruit_channel_quota',
+        arguments: { platform: 'zhilian' },
+        signal,
+        sessionId: 'sess-zero-ms'
+      },
+      async (): Promise<DshPreToolDecision> => ({ kind: 'allow' })
+    )) as DshPreToolDecision
+    expect(preDecision.kind).toBe('allow')
+
+    const duringTurn = await getStatuses()
+    expect(duringTurn.zhilian!.state).toBe('ai_running')
+    expect(duringTurn.zhilian!.lockMode).toBe('auto_turn')
+    expect(duringTurn.zhilian!.officialViewLocked).toBe(true)
+    expect(duringTurn.zhilian!.sessionTurnActive).toBe(true)
+    expect(duringTurn.zhilian!.aiStartedAt).not.toBeNull()
+    for (const untouched of ['liepin', 'boss', '51job'] as const) {
+      expect(duringTurn[untouched]!.state).toBe('human_gui')
+      expect(duringTurn[untouched]!.officialViewLocked).toBe(false)
+    }
+
+    // 3. While Zhilian slot is locked by active turn, manual takeover (`mode: 'human_gui'`) MUST be rejected with 409 CHANNEL_SESSION_TURN_ACTIVE!
     const blockedTakeover = mockRes()
     await webRoutes[0]!.handler(
       mockReq('/api/recruiting/channels/zhilian/mode', 'POST', { mode: 'human_gui' }),
@@ -1350,14 +1387,7 @@ describe('DSH Cordis Host & Client Adapter', () => {
     expect((await getStatuses()).zhilian!.state).toBe('ai_running')
     expect((await getStatuses()).zhilian!.sessionTurnActive).toBe(true)
 
-    // 3. Simulate a dangling tool call in `activeChannelCalls` that NEVER receives `tools/result`
-    const preDecision = (await preExec(
-      { callId: 'call-dangling-zl-1', name: 'recruit_channel_quota', arguments: { platform: 'zhilian' }, signal },
-      async (): Promise<DshPreToolDecision> => ({ kind: 'allow' })
-    )) as DshPreToolDecision
-    expect(preDecision.kind).toBe('allow')
-
-    // 4. Fire `turn/end` -> MUST unconditionally clear dangling activeChannelCalls & 0ms-release ALL 4 auto_turn channels!
+    // 4. Fire `turn/end` -> MUST unconditionally clear dangling activeChannelCalls & 0ms-release Zhilian auto_turn lock!
     onSessionEvent({ id: 'sess-zero-ms' }, { type: 'turn/end', outcome: 'completed' })
     const afterEnd = await getStatuses()
     for (const p of ['liepin', 'boss', 'zhilian', '51job'] as const) {
@@ -1385,8 +1415,18 @@ describe('DSH Cordis Host & Client Adapter', () => {
     expect(manualHumanRes.getStatus()).toBe(200)
     expect((await getStatuses()).zhilian!.state).toBe('human_gui')
 
-    // 6. `session/disposed` also unconditionally unlocks active turn
+    // 6. `session/disposed` also unconditionally unlocks active turn's locked slot
     onSessionEvent({ id: 'sess-dispose-1' }, { type: 'turn/start' })
+    await preExec(
+      {
+        callId: 'call-dispose-boss-1',
+        name: 'recruit_channel_quota',
+        arguments: { platform: 'boss' },
+        signal,
+        sessionId: 'sess-dispose-1'
+      },
+      async (): Promise<DshPreToolDecision> => ({ kind: 'allow' })
+    )
     expect((await getStatuses()).boss!.sessionTurnActive).toBe(true)
     onSessionDisposed({ id: 'sess-dispose-1' })
     expect((await getStatuses()).boss!.state).toBe('human_gui')

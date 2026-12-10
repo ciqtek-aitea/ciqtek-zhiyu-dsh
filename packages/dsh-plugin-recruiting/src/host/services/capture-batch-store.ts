@@ -2,6 +2,7 @@ import { AsyncLocalStorage } from 'node:async_hooks'
 import { createHash, randomUUID } from 'node:crypto'
 import fs from 'node:fs/promises'
 import path from 'node:path'
+import { makeChannelSlotKey } from '../../shared/channels.js'
 import {
   inferSourcingChannelFromIdentifier,
   normalizeSourcingChannel
@@ -17,6 +18,7 @@ import type {
   CaptureBatchMember,
   CaptureBatchRecord,
   CaptureBatchView,
+  ChannelSlotKey,
   HumanCalibrationVerdict,
   PlatformId,
   PushTransaction,
@@ -35,6 +37,8 @@ export interface CaptureBatchExecutionContext {
   sessionId?: string | null
   turnId?: string | null
   platform?: PlatformId | null
+  accountId?: string | null
+  accountLabel?: string | null
 }
 
 export interface CaptureBatchStoreOptions {
@@ -63,6 +67,8 @@ export interface RecordResumeCaptureInput {
   attachmentVerified?: boolean
   sessionId?: string | null
   turnId?: string | null
+  accountId?: string | null
+  accountLabel?: string | null
 }
 
 export interface RecordReviewBatchInput {
@@ -74,6 +80,8 @@ export interface RecordReviewBatchInput {
   capturedAt?: string | null
   sessionId?: string | null
   turnId?: string | null
+  accountId?: string | null
+  accountLabel?: string | null
 }
 
 export interface UpdateBatchMemberReviewInput {
@@ -99,6 +107,8 @@ export interface BeginSourcingActivityInput {
   sourcingChannel?: SourcingChannel | null
   sessionId?: string | null
   turnId?: string | null
+  accountId?: string | null
+  accountLabel?: string | null
 }
 
 export interface SourcingActivityHandle {
@@ -112,6 +122,8 @@ interface LiveBatchState {
   liveKey: string
   batchId: string
   platform: PlatformId
+  accountId?: string | null
+  accountLabel?: string | null
   sessionId: string
   turnId: string
   ephemeral: boolean
@@ -314,6 +326,8 @@ function cloneBatchRecord(batch: CaptureBatchRecord): CaptureBatchRecord {
 interface CanonicalCandidateData {
   uid: string
   platform: PlatformId
+  accountId?: string | null
+  accountLabel?: string | null
   name: string
   currentTitle?: string
   company?: string
@@ -380,7 +394,7 @@ export class CaptureBatchStore {
 
   private readonly executionContextStorage = new AsyncLocalStorage<CaptureBatchExecutionContext>()
   private readonly activeTurnsBySession = new Map<string, ActiveTurnContext>()
-  private readonly activeSessionByPlatform = new Map<PlatformId, string>()
+  private readonly activeSessionByPlatform = new Map<ChannelSlotKey, string>()
   private readonly ticketBatchIdByPlatform = new Map<string, string>()
   private lastActiveSessionId: string | null = null
   private readonly liveBatches = new Map<string, LiveBatchState>()
@@ -403,15 +417,21 @@ export class CaptureBatchStore {
     const merged: CaptureBatchExecutionContext = {
       sessionId: normalizeOptionalString(ctx.sessionId) ?? parent?.sessionId ?? null,
       turnId: normalizeOptionalString(ctx.turnId) ?? parent?.turnId ?? null,
-      platform: ctx.platform ?? parent?.platform ?? null
+      platform: ctx.platform ?? parent?.platform ?? null,
+      accountId: normalizeOptionalString(ctx.accountId) ?? parent?.accountId ?? null,
+      accountLabel: normalizeOptionalString(ctx.accountLabel) ?? parent?.accountLabel ?? null
     }
     return this.executionContextStorage.run(merged, fn)
   }
 
-  bindPlatformSession(platform: PlatformId, sessionId: string | null | undefined): void {
+  bindPlatformSession(
+    platform: PlatformId,
+    sessionId: string | null | undefined,
+    accountId?: string | null
+  ): void {
     const sid = normalizeOptionalString(sessionId)
     if (!sid) return
-    this.activeSessionByPlatform.set(platform, sid)
+    this.activeSessionByPlatform.set(makeChannelSlotKey(platform, accountId), sid)
   }
 
   rememberCandidateContext(
@@ -634,6 +654,7 @@ export class CaptureBatchStore {
   private emitChange(meta?: {
     batchId?: string | null
     platform?: PlatformId
+    accountId?: string | null
     activityStage?: CaptureBatchActivityStage | null
   }): void {
     if (this.listeners.size === 0) return
@@ -643,6 +664,7 @@ export class CaptureBatchStore {
       runningCount: this.liveBatches.size,
       ...(meta?.batchId !== undefined ? { batchId: meta.batchId } : {}),
       ...(meta?.platform !== undefined ? { platform: meta.platform } : {}),
+      ...(meta?.accountId !== undefined ? { accountId: meta.accountId } : {}),
       ...(meta?.activityStage !== undefined ? { activityStage: meta.activityStage } : {})
     }
     for (const listener of [...this.listeners]) {
@@ -678,11 +700,17 @@ export class CaptureBatchStore {
     return this.jobTitleCache.get(`${platform}:${cleanKey}`) ?? null
   }
 
-  private toLiveKey(sessionId: string, turnId: string, platform: PlatformId): string {
+  private toLiveKey(
+    sessionId: string,
+    turnId: string,
+    platform: PlatformId,
+    accountId?: string | null
+  ): string {
+    const slotKey = makeChannelSlotKey(platform, accountId)
     if (isTaskTicketSession(sessionId)) {
-      return `${sessionId}::ticket::${platform}`
+      return `${sessionId}::ticket::${slotKey}`
     }
-    return `${sessionId}::${turnId}::${platform}`
+    return `${sessionId}::${turnId}::${slotKey}`
   }
 
   /**
@@ -701,14 +729,19 @@ export class CaptureBatchStore {
       this.rememberJobTitle(platform, jobKey, jobTitle)
     }
 
-    const resolvedTurn = this.resolveEffectiveTurn(input.sessionId, input.turnId, platform)
+    const storeCtx = this.executionContextStorage.getStore()
+    const accountId = normalizeOptionalString(input.accountId) ?? storeCtx?.accountId ?? null
+    const accountLabel =
+      normalizeOptionalString(input.accountLabel) ?? storeCtx?.accountLabel ?? null
+    const slotKey = makeChannelSlotKey(platform, accountId)
+    const resolvedTurn = this.resolveEffectiveTurn(input.sessionId, input.turnId, platform, accountId)
     const ephemeral = !resolvedTurn.turnId
     const sessionId = resolvedTurn.sessionId ?? '__ad_hoc__'
     const turnId = resolvedTurn.turnId ?? `adhoc_${Date.now()}_${randomUUID().slice(0, 8)}`
     if (resolvedTurn.sessionId && resolvedTurn.sessionId !== '__default__') {
-      this.activeSessionByPlatform.set(platform, resolvedTurn.sessionId)
+      this.activeSessionByPlatform.set(slotKey, resolvedTurn.sessionId)
     }
-    const liveKey = this.toLiveKey(sessionId, turnId, platform)
+    const liveKey = this.toLiveKey(sessionId, turnId, platform, accountId)
 
     const existing = this.liveBatches.get(liveKey)
     if (existing) {
@@ -719,34 +752,44 @@ export class CaptureBatchStore {
       if (jobKey) existing.jobKey = jobKey
       if (jobTitle) existing.jobTitle = jobTitle
       if (roundId) existing.roundId = roundId
+      if (accountId && !existing.accountId) existing.accountId = accountId
+      if (accountLabel && !existing.accountLabel) existing.accountLabel = accountLabel
       existing.updatedAt = nowIso
       this.emitChange({
         batchId: existing.batchId,
         platform,
+        ...(accountId ? { accountId } : {}),
         activityStage: existing.activityStage
       })
       return {
         batchId: existing.batchId,
         finishIfEphemeral: () => {
           if (existing.ephemeral && this.liveBatches.delete(liveKey)) {
-            this.emitChange({ batchId: existing.batchId, platform, activityStage: null })
+            this.emitChange({
+              batchId: existing.batchId,
+              platform,
+              ...(accountId ? { accountId } : {}),
+              activityStage: null
+            })
           }
         }
       }
     }
 
     const reusedTicketBatchId = isTaskTicketSession(sessionId)
-      ? this.ticketBatchIdByPlatform.get(`${sessionId}::${platform}`) ?? null
+      ? this.ticketBatchIdByPlatform.get(`${sessionId}::${slotKey}`) ?? null
       : null
     const batchId = reusedTicketBatchId ?? createRealBatchId(platform, nowIso)
     if (isTaskTicketSession(sessionId)) {
-      this.ticketBatchIdByPlatform.set(`${sessionId}::${platform}`, batchId)
+      this.ticketBatchIdByPlatform.set(`${sessionId}::${slotKey}`, batchId)
     }
 
     const created: LiveBatchState = {
       liveKey,
       batchId,
       platform,
+      ...(accountId ? { accountId } : {}),
+      ...(accountLabel ? { accountLabel } : {}),
       sessionId,
       turnId,
       ephemeral,
@@ -956,7 +999,8 @@ export class CaptureBatchStore {
   private resolveEffectiveTurn(
     explicitSessionId?: string | null,
     explicitTurnId?: string | null,
-    platform?: PlatformId | null
+    platform?: PlatformId | null,
+    accountId?: string | null
   ): { sessionId: string | null; turnId: string | null } {
     const storeCtx = this.executionContextStorage.getStore()
     const explicitTid = normalizeOptionalString(explicitTurnId) ?? normalizeOptionalString(storeCtx?.turnId)
@@ -980,10 +1024,13 @@ export class CaptureBatchStore {
       }
       return { sessionId: explicitSid, turnId: null }
     }
-    // Next, prefer the session explicitly bound to this platform before global fallback
+    // Next, prefer the session explicitly bound to this (platform, accountId) slot before global fallback
     const effectivePlatform = platform ?? storeCtx?.platform ?? null
+    const effectiveAccountId = accountId ?? storeCtx?.accountId ?? null
     if (effectivePlatform) {
-      const platSid = this.activeSessionByPlatform.get(effectivePlatform)
+      const platSid =
+        this.activeSessionByPlatform.get(makeChannelSlotKey(effectivePlatform, effectiveAccountId)) ??
+        this.activeSessionByPlatform.get(makeChannelSlotKey(effectivePlatform))
       if (platSid) {
         const platTurn = this.activeTurnsBySession.get(platSid)
         if (platTurn) {
@@ -1012,7 +1059,17 @@ export class CaptureBatchStore {
    * - Outside a DSH turn: groups into a 15-minute sliding window per `(platform, jobTitle)`.
    */
   async recordResumeCapture(input: RecordResumeCaptureInput): Promise<CaptureBatchRecord> {
-    const resolvedCtx = this.resolveEffectiveTurn(input.sessionId, input.turnId, input.platform)
+    const storeCtx = this.executionContextStorage.getStore()
+    const accountId = normalizeOptionalString(input.accountId) ?? storeCtx?.accountId ?? null
+    const accountLabel =
+      normalizeOptionalString(input.accountLabel) ?? storeCtx?.accountLabel ?? null
+    const slotKey = makeChannelSlotKey(input.platform, accountId)
+    const resolvedCtx = this.resolveEffectiveTurn(
+      input.sessionId,
+      input.turnId,
+      input.platform,
+      accountId
+    )
     return this.runSerialized(async () => {
       const index = await this.readIndex()
       const capturedAt = normalizeOptionalString(input.capturedAt) ?? new Date().toISOString()
@@ -1035,17 +1092,20 @@ export class CaptureBatchStore {
       const activeLive =
         turnId || isTaskTicketSession(sessionId)
           ? this.liveBatches.get(
-              this.toLiveKey(sessionId ?? '__default__', turnId ?? 'ticket', platform)
+              this.toLiveKey(sessionId ?? '__default__', turnId ?? 'ticket', platform, accountId)
             )
           : undefined
+
+      const sameAccount = (bAcc?: string | null) =>
+        (normalizeOptionalString(bAcc) ?? 'default') === (accountId ?? 'default')
 
       let targetBatch: CaptureBatchRecord | undefined
 
       if (isTaskTicketSession(sessionId)) {
-        // Delegated task ticket: keep ALL captures across turns/interjections in ONE task batch!
         const ticketMatches = index.batches
           .filter((b) => {
             if (b.platform !== platform || b.sessionId !== sessionId) return false
+            if (!sameAccount(b.accountId)) return false
             if (roundId && b.roundId && b.roundId !== roundId) return false
             if (jobTitle && b.jobTitle && b.jobTitle !== jobTitle) return false
             return true
@@ -1057,15 +1117,16 @@ export class CaptureBatchStore {
         targetBatch = index.batches.find(
           (b) =>
             b.platform === platform &&
+            sameAccount(b.accountId) &&
             b.turnId === turnId &&
             (b.sessionId ?? '__default__') === (sessionId ?? '__default__')
         )
       }
       if (!targetBatch && !turnId) {
-        // Outside DSH turn: group into sliding window per (platform + jobTitle)
         const candidates = index.batches
           .filter((b) => {
             if (b.platform !== platform || b.turnId !== null) return false
+            if (!sameAccount(b.accountId)) return false
             const batchJob = normalizeOptionalString(b.jobTitle)
             if (jobTitle && batchJob && jobTitle !== batchJob) return false
             if (jobTitle !== batchJob && !(jobTitle === null || batchJob === null)) return false
@@ -1080,6 +1141,8 @@ export class CaptureBatchStore {
         targetBatch = {
           batchId: activeLive?.batchId ?? createRealBatchId(platform, capturedAt),
           platform,
+          ...(accountId ? { accountId } : {}),
+          ...(accountLabel ? { accountLabel } : {}),
           jobKey: jobKey ?? activeLive?.jobKey ?? null,
           jobTitle: jobTitle ?? activeLive?.jobTitle ?? null,
           roundId: roundId ?? activeLive?.roundId ?? null,
@@ -1092,6 +1155,8 @@ export class CaptureBatchStore {
         }
         index.batches.push(targetBatch)
       } else {
+        if (!targetBatch.accountId && accountId) targetBatch.accountId = accountId
+        if (!targetBatch.accountLabel && accountLabel) targetBatch.accountLabel = accountLabel
         if (!targetBatch.jobKey && (jobKey ?? activeLive?.jobKey)) {
           targetBatch.jobKey = jobKey ?? activeLive?.jobKey ?? null
         }
@@ -1107,7 +1172,7 @@ export class CaptureBatchStore {
       }
 
       if (isTaskTicketSession(sessionId)) {
-        this.ticketBatchIdByPlatform.set(`${sessionId}::${platform}`, targetBatch.batchId)
+        this.ticketBatchIdByPlatform.set(`${sessionId}::${slotKey}`, targetBatch.batchId)
       }
 
       if (activeLive) {
@@ -1522,6 +1587,8 @@ export class CaptureBatchStore {
       canonicalMap.set(key, {
         uid: entry.uid,
         platform: entry.platform,
+        ...(entry.accountId ? { accountId: entry.accountId } : {}),
+        ...(entry.accountLabel ? { accountLabel: entry.accountLabel } : {}),
         name: entry.name,
         currentTitle: entry.currentTitle ?? undefined,
         company: entry.company ?? undefined,
@@ -1967,6 +2034,15 @@ export class CaptureBatchStore {
           jobKey: member.jobKey ?? batch.jobKey ?? null,
           jobTitle: member.jobTitle ?? batch.jobTitle ?? null,
           platform: batch.platform,
+          ...((member.accountId ?? canonical?.accountId ?? batch.accountId)
+            ? { accountId: member.accountId ?? canonical?.accountId ?? batch.accountId ?? null }
+            : {}),
+          ...((member.accountLabel ?? canonical?.accountLabel ?? batch.accountLabel)
+            ? {
+                accountLabel:
+                  member.accountLabel ?? canonical?.accountLabel ?? batch.accountLabel ?? null
+              }
+            : {}),
           evaluationCount: Math.max(canonical?.evaluationCount ?? 0, occCount),
           batchId: batch.batchId,
           batchNumber,
@@ -1990,6 +2066,8 @@ export class CaptureBatchStore {
         batchId: batch.batchId,
         batchNumber,
         platform: batch.platform,
+        ...(batch.accountId ? { accountId: batch.accountId } : {}),
+        ...(batch.accountLabel ? { accountLabel: batch.accountLabel } : {}),
         jobTitle: batch.jobTitle,
         roundId: batch.roundId,
         source: batch.source,

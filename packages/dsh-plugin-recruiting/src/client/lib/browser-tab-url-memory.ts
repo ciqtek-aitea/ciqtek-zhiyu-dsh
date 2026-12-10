@@ -100,6 +100,7 @@ export interface BrowserUrlMemoryOptions {
   allowedDomains?: readonly string[]
   origin?: string
   storage?: StorageLike | null
+  accountId?: string | null
 }
 
 export interface BrowserUrlMemoryWebviewTarget {
@@ -124,8 +125,15 @@ export interface BrowserTabUrlMemoryHandle {
   dispose: () => void
 }
 
-export function getBrowserTabUrlStorageKey(channel: BrowserTabMemoryChannel): string {
-  return `${BROWSER_TAB_URL_MEMORY_PREFIX}${channel}`
+export function getBrowserTabUrlStorageKey(
+  channel: BrowserTabMemoryChannel,
+  accountId?: string | null
+): string {
+  const cleanAccount = typeof accountId === 'string' ? accountId.trim() : ''
+  if (!cleanAccount || cleanAccount === 'default') {
+    return `${BROWSER_TAB_URL_MEMORY_PREFIX}${channel}`
+  }
+  return `${BROWSER_TAB_URL_MEMORY_PREFIX}${channel}.${cleanAccount}`
 }
 
 function resolveDefaultStorage(explicit?: StorageLike | null): StorageLike | null {
@@ -305,7 +313,7 @@ export function saveRememberedBrowserUrl(
   const storage = resolveDefaultStorage(options?.storage)
   if (!storage) return safeUrl
   try {
-    const key = getBrowserTabUrlStorageKey(channel)
+    const key = getBrowserTabUrlStorageKey(channel, options?.accountId)
     if (storage.getItem(key) !== safeUrl) {
       storage.setItem(key, safeUrl)
     }
@@ -321,7 +329,7 @@ export function loadRememberedBrowserUrl(
 ): string | null {
   const storage = resolveDefaultStorage(options?.storage)
   if (!storage) return null
-  const key = getBrowserTabUrlStorageKey(channel)
+  const key = getBrowserTabUrlStorageKey(channel, options?.accountId)
   let raw: string | null = null
   try {
     raw = storage.getItem(key)
@@ -348,7 +356,7 @@ export function clearRememberedBrowserUrl(
   const storage = resolveDefaultStorage(options?.storage)
   if (!storage) return
   try {
-    storage.removeItem(getBrowserTabUrlStorageKey(channel))
+    storage.removeItem(getBrowserTabUrlStorageKey(channel, options?.accountId))
   } catch {
     // Ignore storage errors
   }
@@ -379,7 +387,7 @@ function readEventOrWebviewUrl(
 export function attachBrowserTabUrlMemory(
   options: AttachBrowserTabUrlMemoryOptions
 ): BrowserTabUrlMemoryHandle {
-  const { channel, webview, allowedDomains, origin, storage, onPersistedUrl } = options
+  const { channel, webview, allowedDomains, origin, storage, accountId, onPersistedUrl } = options
   let disposed = false
 
   const handleNavigation = (event: Event & WebviewNavigationEventLike) => {
@@ -390,7 +398,8 @@ export function attachBrowserTabUrlMemory(
     const saved = saveRememberedBrowserUrl(channel, url, {
       allowedDomains,
       origin,
-      storage
+      storage,
+      accountId
     })
     if (saved) {
       onPersistedUrl?.(saved)

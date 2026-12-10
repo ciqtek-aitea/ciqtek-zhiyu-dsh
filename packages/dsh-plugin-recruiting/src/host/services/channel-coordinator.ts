@@ -3,7 +3,14 @@ import { randomUUID } from 'node:crypto'
 import fs from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
-import { isChannelLockedStatus } from '../../shared/channels.js'
+import {
+  DEFAULT_ACCOUNT_SLOT_ID,
+  buildChannelSlotPartition,
+  isChannelLockedStatus,
+  makeChannelSlotKey,
+  normalizeSlotId,
+  parseChannelSlotKey
+} from '../../shared/channels.js'
 import { DEFAULT_CHANNEL_REGISTRY, getChannelDescriptor } from '../../shared/schemas.js'
 import type {
   BrowserSessionSnapshot,
@@ -13,9 +20,13 @@ import type {
   ChannelLockMode,
   ChannelQuotaSummary,
   ChannelSessionStatus,
+  ChannelSlotKey,
   ChannelWorkspaceWarning,
-  PlatformId
+  PlatformId,
+  ResolvedChannelAccountSlot
 } from '../../shared/types.js'
+
+export type ChannelTarget = PlatformId | ChannelSlotKey
 import {
   syncBrowserSessionToPlatformFile,
   syncBrowserSnapshotToPlatformFile,
@@ -107,12 +118,16 @@ export function isPlatformStopError(code?: string | null, message?: string | nul
 
 export function resolvePlatformStopPaths(
   platform: PlatformId,
-  stateRootOverride?: string | null
+  stateRootOverride?: string | null,
+  accountId?: string | null
 ): { stopFile: string; archiveDir: string } {
+  const slotId = normalizeSlotId(accountId)
   const stateRoot = stateRootOverride
     ? path.resolve(expandHomeDir(stateRootOverride))
     : path.join(os.homedir(), '.local', 'state')
-  const opDir = path.join(stateRoot, PLATFORM_STOP_DIR_NAMES[platform])
+  const baseOpDir = path.join(stateRoot, PLATFORM_STOP_DIR_NAMES[platform])
+  const opDir =
+    slotId !== DEFAULT_ACCOUNT_SLOT_ID ? path.join(baseOpDir, 'slots', slotId) : baseOpDir
   return {
     stopFile: path.join(opDir, 'platform-stop.json'),
     archiveDir: path.join(opDir, 'resolved-stops')
@@ -185,9 +200,25 @@ function collectBoundStatePaths(
 
 export async function resolvePlatformStopCandidatePaths(
   platform: PlatformId,
-  stateRootOverride?: string | null
+  stateRootOverride?: string | null,
+  accountId?: string | null,
+  explicitSlotStateRoot?: string | null
 ): Promise<Array<{ stopFile: string; archiveDir: string }>> {
-  const primary = resolvePlatformStopPaths(platform, stateRootOverride)
+  const slotId = normalizeSlotId(accountId)
+  // Secondary account slots are strictly isolated to their own slot stateRoot — NEVER read global or bound legacy stop files.
+  if (slotId !== DEFAULT_ACCOUNT_SLOT_ID) {
+    const slotDir = explicitSlotStateRoot
+      ? path.resolve(expandHomeDir(explicitSlotStateRoot))
+      : path.dirname(resolvePlatformStopPaths(platform, stateRootOverride, slotId).stopFile)
+    return [
+      {
+        stopFile: path.join(slotDir, 'platform-stop.json'),
+        archiveDir: path.join(slotDir, 'resolved-stops')
+      }
+    ]
+  }
+
+  const primary = resolvePlatformStopPaths(platform, stateRootOverride, DEFAULT_ACCOUNT_SLOT_ID)
   const candidates: Array<{ stopFile: string; archiveDir: string }> = [primary]
   const seen = new Set<string>([primary.stopFile])
 
@@ -282,9 +313,16 @@ async function inspectSinglePlatformStopFile(
 
 export async function inspectAllPlatformStopFiles(
   platform: PlatformId,
-  stateRootOverride?: string | null
+  stateRootOverride?: string | null,
+  accountId?: string | null,
+  explicitSlotStateRoot?: string | null
 ): Promise<PlatformStopInspection[]> {
-  const candidates = await resolvePlatformStopCandidatePaths(platform, stateRootOverride)
+  const candidates = await resolvePlatformStopCandidatePaths(
+    platform,
+    stateRootOverride,
+    accountId,
+    explicitSlotStateRoot
+  )
   const found: PlatformStopInspection[] = []
   for (const candidate of candidates) {
     const inspected = await inspectSinglePlatformStopFile(candidate.stopFile, candidate.archiveDir)
@@ -295,9 +333,16 @@ export async function inspectAllPlatformStopFiles(
 
 export async function inspectPlatformStopFile(
   platform: PlatformId,
-  stateRootOverride?: string | null
+  stateRootOverride?: string | null,
+  accountId?: string | null,
+  explicitSlotStateRoot?: string | null
 ): Promise<PlatformStopInspection | null> {
-  const all = await inspectAllPlatformStopFiles(platform, stateRootOverride)
+  const all = await inspectAllPlatformStopFiles(
+    platform,
+    stateRootOverride,
+    accountId,
+    explicitSlotStateRoot
+  )
   if (all.length === 0) return null
   // Prefer surfacing any non-session-expiry risk stop first so risk blocks are never masked
   return all.find((item) => !item.isSessionExpiryOnly) ?? all[0]
@@ -309,9 +354,16 @@ export async function archivePlatformStopFile(
     archivedBy: 'auto-relogin-sync' | 'hr-ui-confirmed'
     reason: string
     stateRootOverride?: string | null
+    accountId?: string | null
+    explicitSlotStateRoot?: string | null
   }
 ): Promise<{ archived: boolean; archivedPath: string | null; inspection: PlatformStopInspection | null }> {
-  const all = await inspectAllPlatformStopFiles(platform, options.stateRootOverride)
+  const all = await inspectAllPlatformStopFiles(
+    platform,
+    options.stateRootOverride,
+    options.accountId,
+    options.explicitSlotStateRoot
+  )
   if (all.length === 0) {
     return { archived: false, archivedPath: null, inspection: null }
   }
@@ -453,8 +505,8 @@ export interface EnsureLiepinWorkspaceResult {
 }
 
 export interface ChannelOfficialViewController {
-  setOfficialViewLocked: (platform: PlatformId, locked: boolean) => void
-  isOfficialViewAlive: (platform: PlatformId) => boolean
+  setOfficialViewLocked: (platform: PlatformId, locked: boolean, slotKey?: ChannelSlotKey) => void
+  isOfficialViewAlive: (platform: PlatformId, slotKey?: ChannelSlotKey) => boolean
 }
 
 export type ChannelStatusListener = (status: ChannelSessionStatus) => void
@@ -465,20 +517,27 @@ export interface ChannelCoordinatorOptions {
   hrWorkspace?: string
   recruitingSkillsPath?: string
   forbiddenRoots?: readonly string[]
-  browserSources?: Partial<Record<PlatformId, ReadOnlyBrowserSessionSource>>
-  protocolClients?: Partial<Record<PlatformId, ChannelProtocolClient>>
+  browserSources?: Partial<Record<PlatformId | ChannelSlotKey, ReadOnlyBrowserSessionSource>>
+  protocolClients?: Partial<Record<PlatformId | ChannelSlotKey, ChannelProtocolClient>>
+  protocolClientFactory?: (slot: ResolvedChannelAccountSlot) => ChannelProtocolClient
   officialViewController?: ChannelOfficialViewController
-  onAbortAiTasks?: (platform: PlatformId, reason: string) => Promise<void> | void
+  onAbortAiTasks?: (platform: PlatformId, reason: string, slotKey?: ChannelSlotKey) => Promise<void> | void
   fetchImpl?: typeof globalThis.fetch
   skip51jobTokenExchange?: boolean
   whoamiRetryDelayMs?: number
   platformStateRoot?: string
-  onPlatformSessionPathUpdated?: (platform: PlatformId, sessionPath: string) => void
+  onPlatformSessionPathUpdated?: (
+    platform: PlatformId,
+    sessionPath: string,
+    accountId?: string
+  ) => void
   onPlatformMutexQueued?: (event: PlatformMutexQueuedEvent) => void
 }
 
 export interface PlatformMutexQueuedEvent {
   platform: PlatformId
+  accountId?: string
+  slotKey?: ChannelSlotKey
   queueDepth: number
   label: string | null
   sessionId: string | null
@@ -488,6 +547,8 @@ export interface PlatformMutexQueuedEvent {
 
 export interface PlatformMutexDiagnostics {
   platform: PlatformId
+  accountId?: string
+  slotKey?: ChannelSlotKey
   queueDepth: number
   totalQueuedWaits: number
   lastQueuedAt: string | null
@@ -570,37 +631,62 @@ function platformDisplayName(platform: PlatformId): string {
 
 export function createPlatformProtocolClient(
   runner: NodeCliRunner,
-  platform: PlatformId
+  platform: PlatformId,
+  slot?: ResolvedChannelAccountSlot
 ): ChannelProtocolClient {
-  if (platform === 'liepin') {
+  if (!slot && platform === 'liepin') {
     return runner
   }
+  const wrap = <T>(fn: () => Promise<T>): Promise<T> =>
+    slot ? runner.runWithAccountSlot(slot, fn) : fn()
+  const ws = slot?.workspaceDir
+  if (platform === 'liepin') {
+    return {
+      whoami: () => wrap(() => runner.whoami()),
+      quota: () => wrap(() => runner.quota()),
+      jobs: () => wrap(() => runner.jobs()),
+      doctor: (workspaceDir?: string) => wrap(() => runner.doctor(workspaceDir ?? ws)),
+      workspaceInit: (workspaceDir?: string) => wrap(() => runner.workspaceInit(workspaceDir ?? ws)),
+      workspaceBind: (inputFilePath: string, workspaceDir?: string) =>
+        wrap(() => runner.workspaceBind(inputFilePath, workspaceDir ?? ws)),
+      workspaceClearHold: (
+        note: string,
+        workspaceDir?: string,
+        options?: { humanVerified?: boolean }
+      ) => wrap(() => runner.workspaceClearHold(note, workspaceDir ?? ws, options)),
+      abortActive: () => runner.abortActive(slot ? slot.slotKey : 'liepin')
+    }
+  }
   return {
-    whoami: () => runner.channelWhoami(platform),
-    quota: () => runner.channelQuota(platform),
-    jobs: () => runner.channelJobs(platform),
-    doctor: (workspaceDir?: string) => runner.channelDoctor(platform, workspaceDir),
-    workspaceInit: (workspaceDir?: string) => runner.channelWorkspaceInit(platform, workspaceDir),
+    whoami: () => wrap(() => runner.channelWhoami(platform, ws)),
+    quota: () => wrap(() => runner.channelQuota(platform, { workspaceDir: ws })),
+    jobs: () => wrap(() => runner.channelJobs(platform, { workspaceDir: ws })),
+    doctor: (workspaceDir?: string) => wrap(() => runner.channelDoctor(platform, workspaceDir ?? ws)),
+    workspaceInit: (workspaceDir?: string) =>
+      wrap(() => runner.channelWorkspaceInit(platform, workspaceDir ?? ws)),
     ...(platform === 'boss'
       ? {
           workspaceInitLedger: (workspaceDir?: string) =>
-            runner.channelWorkspaceInitLedger('boss', workspaceDir)
+            wrap(() => runner.channelWorkspaceInitLedger('boss', workspaceDir ?? ws))
         }
       : {}),
     ...(platform === 'zhilian'
       ? {
           ledgerMigrate: (workspaceDir?: string) =>
-            runner.channelLedgerMigrate('zhilian', workspaceDir)
+            wrap(() => runner.channelLedgerMigrate('zhilian', workspaceDir ?? ws))
         }
       : {}),
     workspaceBind: (inputFilePath: string, workspaceDir?: string) =>
-      runner.channelWorkspaceBind(platform, inputFilePath, workspaceDir),
+      wrap(() => runner.channelWorkspaceBind(platform, inputFilePath, workspaceDir ?? ws)),
     workspaceClearHold: (
       note: string,
       workspaceDir?: string,
       options?: { humanVerified?: boolean }
-    ) => runner.channelWorkspaceClearHold(platform, note, workspaceDir, options),
-    abortActive: () => runner.abortActive(platform)
+    ) =>
+      wrap(() =>
+        runner.channelWorkspaceClearHold(platform, note, workspaceDir ?? ws, options)
+      ),
+    abortActive: () => runner.abortActive(slot ? slot.slotKey : platform)
   }
 }
 
@@ -705,9 +791,24 @@ async function writeJsonFileAtomically0600(
   await fs.chmod(filePath, 0o600).catch(() => undefined)
 }
 
-function createInitialStatus(platform: PlatformId): ChannelSessionStatus {
+function createInitialStatus(
+  platform: PlatformId,
+  slot?: {
+    slotId?: string
+    label?: string
+    partition?: string
+    isDefault?: boolean
+  }
+): ChannelSessionStatus {
+  const slotId = normalizeSlotId(slot?.slotId)
+  const slotKey = makeChannelSlotKey(platform, slotId)
   return {
     platform,
+    slotId,
+    slotKey,
+    accountLabel: slot?.label ?? (slotId === DEFAULT_ACCOUNT_SLOT_ID ? '主账号' : slotId),
+    partition: slot?.partition ?? buildChannelSlotPartition(platform, slotId),
+    isDefault: slot?.isDefault ?? slotId === DEFAULT_ACCOUNT_SLOT_ID,
     state: 'logged_out',
     accountName: null,
     accountId: null,
@@ -754,45 +855,61 @@ function buildQuotaSummary(
 }
 
 export class ChannelSessionCoordinator {
-  private readonly statuses = new Map<PlatformId, ChannelSessionStatus>()
-  private readonly browserSources = new Map<PlatformId, ReadOnlyBrowserSessionSource>()
-  private readonly lastSnapshots = new Map<PlatformId, BrowserSessionSnapshot>()
-  private readonly hydratedDiskSessions = new Set<PlatformId>()
-  private readonly protocolClients = new Map<PlatformId, ChannelProtocolClient>()
+  private readonly slots = new Map<ChannelSlotKey, ResolvedChannelAccountSlot>()
+  private readonly statuses = new Map<ChannelSlotKey, ChannelSessionStatus>()
+  private readonly browserSources = new Map<ChannelSlotKey, ReadOnlyBrowserSessionSource>()
+  private readonly lastSnapshots = new Map<ChannelSlotKey, BrowserSessionSnapshot>()
+  private readonly hydratedDiskSessions = new Set<ChannelSlotKey>()
+  private readonly protocolClients = new Map<ChannelSlotKey, ChannelProtocolClient>()
+  private protocolClientFactory?: (slot: ResolvedChannelAccountSlot) => ChannelProtocolClient
   private readonly listeners = new Set<ChannelStatusListener>()
   private liepinSessionPath: string
-  private readonly platformSessionPaths = new Map<PlatformId, string>()
+  private readonly platformSessionPaths = new Map<ChannelSlotKey, string>()
   private hrWorkspace: string | null
   private recruitingSkillsPath: string | null
   private readonly forbiddenRoots: readonly string[]
   private officialViewController?: ChannelOfficialViewController
-  private onAbortAiTasks?: (platform: PlatformId, reason: string) => Promise<void> | void
+  private onAbortAiTasks?: (
+    platform: PlatformId,
+    reason: string,
+    slotKey?: ChannelSlotKey
+  ) => Promise<void> | void
   private readonly fetchImpl?: typeof globalThis.fetch
   private readonly skip51jobTokenExchange: boolean
   private readonly whoamiRetryDelayMs: number
   private readonly platformStateRoot: string | null
-  private readonly onPlatformSessionPathUpdated?: (platform: PlatformId, sessionPath: string) => void
+  private readonly onPlatformSessionPathUpdated?: (
+    platform: PlatformId,
+    sessionPath: string,
+    accountId?: string
+  ) => void
   private onPlatformMutexQueued?: (event: PlatformMutexQueuedEvent) => void
-  private readonly platformMutexTails = new Map<PlatformId, Promise<void>>()
-  private readonly platformMutexCounts = new Map<PlatformId, number>()
-  private readonly platformMutexQueuedWaits = new Map<PlatformId, number>()
-  private readonly platformMutexLastQueued = new Map<PlatformId, { at: string; label: string | null }>()
-  private readonly platformMutexContext = new AsyncLocalStorage<ReadonlySet<PlatformId>>()
-  private readonly activeTaskByPlatform = new Map<PlatformId, PlatformActiveTaskLease>()
+  private readonly platformMutexTails = new Map<ChannelSlotKey, Promise<void>>()
+  private readonly platformMutexCounts = new Map<ChannelSlotKey, number>()
+  private readonly platformMutexQueuedWaits = new Map<ChannelSlotKey, number>()
+  private readonly platformMutexLastQueued = new Map<
+    ChannelSlotKey,
+    { at: string; label: string | null }
+  >()
+  private readonly platformMutexContext = new AsyncLocalStorage<ReadonlySet<ChannelSlotKey>>()
+  private readonly activeTaskByPlatform = new Map<ChannelSlotKey, PlatformActiveTaskLease>()
 
   constructor(options: ChannelCoordinatorOptions) {
     this.liepinSessionPath = options.liepinSessionPath
-    this.platformSessionPaths.set('liepin', options.liepinSessionPath)
     this.platformSessionPaths.set(
-      'boss',
+      makeChannelSlotKey('liepin', DEFAULT_ACCOUNT_SLOT_ID),
+      options.liepinSessionPath
+    )
+    this.platformSessionPaths.set(
+      makeChannelSlotKey('boss', DEFAULT_ACCOUNT_SLOT_ID),
       options.platformSessionPaths?.boss ?? defaultPlatformSessionPath('boss')
     )
     this.platformSessionPaths.set(
-      'zhilian',
+      makeChannelSlotKey('zhilian', DEFAULT_ACCOUNT_SLOT_ID),
       options.platformSessionPaths?.zhilian ?? defaultPlatformSessionPath('zhilian')
     )
     this.platformSessionPaths.set(
-      '51job',
+      makeChannelSlotKey('51job', DEFAULT_ACCOUNT_SLOT_ID),
       options.platformSessionPaths?.['51job'] ?? defaultPlatformSessionPath('51job')
     )
     this.hrWorkspace = options.hrWorkspace ? path.resolve(expandHomeDir(options.hrWorkspace)) : null
@@ -813,28 +930,233 @@ export class ChannelSessionCoordinator {
       : null
     this.onPlatformSessionPathUpdated = options.onPlatformSessionPathUpdated
     this.onPlatformMutexQueued = options.onPlatformMutexQueued
+    this.protocolClientFactory = options.protocolClientFactory
 
+    const nowIso = new Date().toISOString()
     for (const descriptor of DEFAULT_CHANNEL_REGISTRY) {
-      this.statuses.set(descriptor.platform, createInitialStatus(descriptor.platform))
+      const slotKey = makeChannelSlotKey(descriptor.platform, DEFAULT_ACCOUNT_SLOT_ID)
+      const defaultSlot: ResolvedChannelAccountSlot = {
+        platform: descriptor.platform,
+        accountId: DEFAULT_ACCOUNT_SLOT_ID,
+        slotKey,
+        label: '主账号',
+        isDefault: true,
+        createdAt: nowIso,
+        partition: descriptor.partition,
+        workspaceDir: this.hrWorkspace ?? '',
+        sessionPath:
+          this.platformSessionPaths.get(slotKey) ?? defaultPlatformSessionPath(descriptor.platform),
+        stateRoot: undefined
+      }
+      this.slots.set(slotKey, defaultSlot)
+      this.statuses.set(
+        slotKey,
+        createInitialStatus(descriptor.platform, {
+          slotId: DEFAULT_ACCOUNT_SLOT_ID,
+          label: '主账号',
+          partition: descriptor.partition,
+          isDefault: true
+        })
+      )
     }
 
     if (options.browserSources) {
-      for (const [platform, source] of Object.entries(options.browserSources)) {
-        if (source) this.browserSources.set(platform as PlatformId, source)
+      for (const [key, source] of Object.entries(options.browserSources)) {
+        if (!source) continue
+        const resolved = this.resolveSlotTarget(key as ChannelTarget)
+        this.browserSources.set(resolved.slotKey, source)
       }
     }
     if (options.protocolClients) {
-      for (const [platform, client] of Object.entries(options.protocolClients)) {
-        if (client) this.protocolClients.set(platform as PlatformId, client)
+      for (const [key, client] of Object.entries(options.protocolClients)) {
+        if (!client) continue
+        const resolved = this.resolveSlotTarget(key as ChannelTarget)
+        this.protocolClients.set(resolved.slotKey, client)
       }
     }
+  }
+
+  private getDefaultSlotIdForPlatform(platform: PlatformId): string {
+    for (const slot of this.slots.values()) {
+      if (slot.platform === platform && slot.isDefault) {
+        return slot.accountId
+      }
+    }
+    return DEFAULT_ACCOUNT_SLOT_ID
+  }
+
+  resolveSlotTarget(
+    target: ChannelTarget,
+    accountId?: string | null
+  ): { platform: PlatformId; slotId: string; slotKey: ChannelSlotKey } {
+    if (typeof target === 'string' && target.includes(':')) {
+      const parsed = parseChannelSlotKey(target)
+      if (!parsed) {
+        throw new Error(`UNKNOWN_CHANNEL_SLOT: ${target}`)
+      }
+      return {
+        platform: parsed.platform,
+        slotId: parsed.accountId,
+        slotKey: makeChannelSlotKey(parsed.platform, parsed.accountId)
+      }
+    }
+    const platform = target as PlatformId
+    const slotId =
+      typeof accountId === 'string' && accountId.trim()
+        ? accountId.trim()
+        : this.getDefaultSlotIdForPlatform(platform)
+    return {
+      platform,
+      slotId,
+      slotKey: makeChannelSlotKey(platform, slotId)
+    }
+  }
+
+  private ensureSlotStatusInitialized(slotKey: ChannelSlotKey): ChannelSessionStatus {
+    const existing = this.statuses.get(slotKey)
+    if (existing) return existing
+    const parsed = parseChannelSlotKey(slotKey)
+    if (!parsed) {
+      throw new Error(`UNKNOWN_CHANNEL_SLOT: ${slotKey}`)
+    }
+    const slot = this.slots.get(slotKey)
+    const initial = createInitialStatus(parsed.platform, {
+      slotId: parsed.accountId,
+      label: slot?.label ?? (parsed.accountId === DEFAULT_ACCOUNT_SLOT_ID ? '主账号' : parsed.accountId),
+      partition: slot?.partition ?? buildChannelSlotPartition(parsed.platform, parsed.accountId),
+      isDefault: slot?.isDefault ?? parsed.accountId === DEFAULT_ACCOUNT_SLOT_ID
+    })
+    this.statuses.set(slotKey, initial)
+    return initial
+  }
+
+  setProtocolClientFactory(
+    factory: (slot: ResolvedChannelAccountSlot) => ChannelProtocolClient
+  ): void {
+    this.protocolClientFactory = factory
+  }
+
+  registerAccountSlot(
+    slot: ResolvedChannelAccountSlot,
+    protocolClient?: ChannelProtocolClient
+  ): ChannelSessionStatus {
+    this.slots.set(slot.slotKey, { ...slot })
+    if (slot.sessionPath) {
+      const resolvedPath = path.resolve(expandHomeDir(slot.sessionPath))
+      // Preserve explicit custom default-slot session paths (e.g. from plugin options/tests)
+      const isDefaultWithExistingPath =
+        slot.accountId === DEFAULT_ACCOUNT_SLOT_ID && this.platformSessionPaths.has(slot.slotKey)
+      if (!isDefaultWithExistingPath) {
+        this.platformSessionPaths.set(slot.slotKey, resolvedPath)
+        if (slot.platform === 'liepin' && slot.accountId === DEFAULT_ACCOUNT_SLOT_ID) {
+          this.liepinSessionPath = resolvedPath
+        }
+      }
+    }
+    if (protocolClient) {
+      this.protocolClients.set(slot.slotKey, protocolClient)
+    } else if (!this.protocolClients.has(slot.slotKey) && this.protocolClientFactory) {
+      this.protocolClients.set(slot.slotKey, this.protocolClientFactory(slot))
+    }
+
+    const prev = this.statuses.get(slot.slotKey)
+    if (!prev) {
+      const created = createInitialStatus(slot.platform, {
+        slotId: slot.accountId,
+        label: slot.label,
+        partition: slot.partition,
+        isDefault: slot.isDefault
+      })
+      this.statuses.set(slot.slotKey, created)
+      return { ...created }
+    }
+    const next: ChannelSessionStatus = {
+      ...prev,
+      slotId: slot.accountId,
+      slotKey: slot.slotKey,
+      accountLabel: slot.label,
+      partition: slot.partition,
+      isDefault: slot.isDefault
+    }
+    this.statuses.set(slot.slotKey, next)
+    return { ...next }
+  }
+
+  unregisterAccountSlot(platform: PlatformId, accountId: string): void {
+    if (accountId === DEFAULT_ACCOUNT_SLOT_ID) return
+    const slotKey = makeChannelSlotKey(platform, accountId)
+    this.protocolClients.get(slotKey)?.abortActive()
+    this.slots.delete(slotKey)
+    this.statuses.delete(slotKey)
+    this.browserSources.delete(slotKey)
+    this.lastSnapshots.delete(slotKey)
+    this.hydratedDiskSessions.delete(slotKey)
+    this.protocolClients.delete(slotKey)
+    this.platformSessionPaths.delete(slotKey)
+    this.activeTaskByPlatform.delete(slotKey)
+  }
+
+  syncConfiguredAccountSlots(
+    allSlots: Record<PlatformId, ResolvedChannelAccountSlot[]>,
+    protocolClientFactory?: (slot: ResolvedChannelAccountSlot) => ChannelProtocolClient
+  ): void {
+    if (protocolClientFactory) {
+      this.protocolClientFactory = protocolClientFactory
+    }
+    const activeKeys = new Set<ChannelSlotKey>()
+    for (const descriptor of DEFAULT_CHANNEL_REGISTRY) {
+      const list = allSlots[descriptor.platform] ?? []
+      for (const slot of list) {
+        activeKeys.add(slot.slotKey)
+        this.registerAccountSlot(slot)
+      }
+    }
+    for (const existingKey of [...this.slots.keys()]) {
+      if (!activeKeys.has(existingKey) && !existingKey.endsWith(`:${DEFAULT_ACCOUNT_SLOT_ID}`)) {
+        const parsed = parseChannelSlotKey(existingKey)
+        if (parsed) {
+          this.unregisterAccountSlot(parsed.platform, parsed.accountId)
+        }
+      }
+    }
+  }
+
+  getAccountSlot(platform: PlatformId, accountId?: string | null): ResolvedChannelAccountSlot | null {
+    const resolved = this.resolveSlotTarget(platform, accountId)
+    return this.slots.get(resolved.slotKey) ?? null
+  }
+
+  getPlatformAccountSlots(platform: PlatformId): ResolvedChannelAccountSlot[] {
+    return [...this.slots.values()].filter((s) => s.platform === platform)
+  }
+
+  getSlotWorkspaceDir(slotKey: ChannelSlotKey): string | null {
+    const slot = this.slots.get(slotKey)
+    if (slot && slot.accountId !== DEFAULT_ACCOUNT_SLOT_ID && slot.workspaceDir) {
+      return path.resolve(expandHomeDir(slot.workspaceDir))
+    }
+    return this.hrWorkspace
+  }
+
+  private getSlotStopOptions(slotKey: ChannelSlotKey): {
+    accountId: string
+    explicitSlotStateRoot: string | null
+  } {
+    const parsed = parseChannelSlotKey(slotKey)
+    const slot = this.slots.get(slotKey)
+    const accountId = parsed?.accountId ?? DEFAULT_ACCOUNT_SLOT_ID
+    const explicitSlotStateRoot =
+      accountId !== DEFAULT_ACCOUNT_SLOT_ID ? (slot?.stateRoot ?? null) : null
+    return { accountId, explicitSlotStateRoot }
   }
 
   setOfficialViewController(controller: ChannelOfficialViewController): void {
     this.officialViewController = controller
   }
 
-  setAbortAiTasksHook(hook: (platform: PlatformId, reason: string) => Promise<void> | void): void {
+  setAbortAiTasksHook(
+    hook: (platform: PlatformId, reason: string, slotKey?: ChannelSlotKey) => Promise<void> | void
+  ): void {
     this.onAbortAiTasks = hook
   }
 
@@ -842,38 +1164,66 @@ export class ChannelSessionCoordinator {
     this.onPlatformMutexQueued = hook
   }
 
-  registerBrowserSource(platform: PlatformId, source: ReadOnlyBrowserSessionSource): void {
-    this.browserSources.set(platform, source)
+  registerBrowserSource(
+    target: ChannelTarget,
+    source: ReadOnlyBrowserSessionSource,
+    accountId?: string
+  ): void {
+    const { slotKey } = this.resolveSlotTarget(target, accountId)
+    this.browserSources.set(slotKey, source)
   }
 
-  registerProtocolClient(platform: PlatformId, client: ChannelProtocolClient): void {
-    this.protocolClients.set(platform, client)
+  registerProtocolClient(
+    target: ChannelTarget,
+    client: ChannelProtocolClient,
+    accountId?: string
+  ): void {
+    const { slotKey } = this.resolveSlotTarget(target, accountId)
+    this.protocolClients.set(slotKey, client)
   }
 
-  updateLiepinSessionPath(sessionPath: string): void {
-    this.updatePlatformSessionPath('liepin', sessionPath)
+  updateLiepinSessionPath(sessionPath: string, accountId?: string): void {
+    this.updatePlatformSessionPath('liepin', sessionPath, accountId)
   }
 
-  getLiepinSessionPath(): string {
-    return this.liepinSessionPath
+  getLiepinSessionPath(accountId?: string): string {
+    return this.getPlatformSessionPath('liepin', accountId)
   }
 
-  updatePlatformSessionPath(platform: PlatformId, sessionPath: string): void {
+  updatePlatformSessionPath(
+    target: ChannelTarget,
+    sessionPath: string,
+    accountId?: string
+  ): void {
+    const { platform, slotId, slotKey } = this.resolveSlotTarget(target, accountId)
     const resolved = path.resolve(expandHomeDir(sessionPath))
-    this.platformSessionPaths.set(platform, resolved)
-    if (platform === 'liepin') {
+    this.platformSessionPaths.set(slotKey, resolved)
+    if (platform === 'liepin' && slotId === DEFAULT_ACCOUNT_SLOT_ID) {
       this.liepinSessionPath = resolved
     }
-    this.onPlatformSessionPathUpdated?.(platform, resolved)
+    this.onPlatformSessionPathUpdated?.(platform, resolved, slotId)
   }
 
-  getPlatformSessionPath(platform: PlatformId): string {
-    if (platform === 'liepin') return this.liepinSessionPath
-    return this.platformSessionPaths.get(platform) ?? defaultPlatformSessionPath(platform)
+  getPlatformSessionPath(target: ChannelTarget, accountId?: string): string {
+    const { platform, slotId, slotKey } = this.resolveSlotTarget(target, accountId)
+    if (platform === 'liepin' && slotId === DEFAULT_ACCOUNT_SLOT_ID) {
+      return this.platformSessionPaths.get(slotKey) ?? this.liepinSessionPath
+    }
+    const slot = this.slots.get(slotKey)
+    return (
+      this.platformSessionPaths.get(slotKey) ??
+      slot?.sessionPath ??
+      defaultPlatformSessionPath(platform)
+    )
   }
 
   updateHrWorkspace(workspaceDir: string): void {
     this.hrWorkspace = path.resolve(expandHomeDir(workspaceDir))
+    for (const [slotKey, slot] of this.slots.entries()) {
+      if (slot.accountId === DEFAULT_ACCOUNT_SLOT_ID) {
+        this.slots.set(slotKey, { ...slot, workspaceDir: this.hrWorkspace })
+      }
+    }
   }
 
   updateRecruitingSkillsPath(skillsPath: string): void {
@@ -886,8 +1236,12 @@ export class ChannelSessionCoordinator {
    * for the specified platform in the configured HR workspace (or default session path).
    * If present, transitions `logged_out` -> `human_gui` without writing any files or cookies.
    */
-  async hydrateFromExistingSession(platform: PlatformId = 'liepin'): Promise<boolean> {
-    const current = this.getStatus(platform)
+  async hydrateFromExistingSession(
+    target: ChannelTarget = 'liepin',
+    accountId?: string
+  ): Promise<boolean> {
+    const { platform, slotId, slotKey } = this.resolveSlotTarget(target, accountId)
+    const current = this.getStatus(slotKey)
     if (current.state !== 'logged_out') return true
 
     const candidatePaths: string[] = []
@@ -897,17 +1251,20 @@ export class ChannelSessionCoordinator {
       if (!candidatePaths.includes(resolved)) candidatePaths.push(resolved)
     }
 
-    if (this.hrWorkspace) {
+    const slotWorkspace = this.getSlotWorkspaceDir(slotKey)
+    if (slotWorkspace) {
       const fromConfig =
         platform === 'liepin'
-          ? await readSessionCacheFromWorkspaceConfig(this.hrWorkspace).catch(() => null)
-          : await readPlatformSessionCacheFromWorkspaceConfig(this.hrWorkspace, platform).catch(
+          ? await readSessionCacheFromWorkspaceConfig(slotWorkspace).catch(() => null)
+          : await readPlatformSessionCacheFromWorkspaceConfig(slotWorkspace, platform).catch(
               () => null
             )
       pushCandidate(fromConfig)
     }
-    pushCandidate(this.getPlatformSessionPath(platform))
-    pushCandidate(defaultPlatformSessionPath(platform))
+    pushCandidate(this.getPlatformSessionPath(slotKey))
+    if (slotId === DEFAULT_ACCOUNT_SLOT_ID) {
+      pushCandidate(defaultPlatformSessionPath(platform))
+    }
 
     for (const candidatePath of candidatePaths) {
       try {
@@ -945,11 +1302,11 @@ export class ChannelSessionCoordinator {
         if (!hasValidCookies) continue
 
         // Re-check state after async disk I/O so hydration NEVER overwrites an active lock or sync
-        if (this.getStatus(platform).state !== 'logged_out') return true
+        if (this.getStatus(slotKey).state !== 'logged_out') return true
 
-        this.updatePlatformSessionPath(platform, candidatePath)
-        this.hydratedDiskSessions.add(platform)
-        this.transition(platform, {
+        this.updatePlatformSessionPath(slotKey, candidatePath)
+        this.hydratedDiskSessions.add(slotKey)
+        this.transition(slotKey, {
           state: 'human_gui',
           officialViewLocked: false,
           protocolAllowed: false,
@@ -967,46 +1324,52 @@ export class ChannelSessionCoordinator {
   }
 
   /**
-   * Read-only startup hydration across all enabled platforms (`liepin` / `boss` / `zhilian` / `51job`).
-   * Guarantees every platform with an existing valid 0600 session file is hydrated to idle `human_gui`
-   * before any `turn/start` event arrives so all logged-in platforms lock consistently together.
+   * Read-only startup hydration across all enabled platforms and configured account slots.
    */
   async hydrateExistingSessionsFromDisk(): Promise<PlatformId[]> {
-    const enabled = DEFAULT_CHANNEL_REGISTRY.filter((ch) => ch.availability === 'enabled').map(
-      (ch) => ch.platform
-    )
+    const slotKeys = [...this.slots.keys()].filter((slotKey) => {
+      const parsed = parseChannelSlotKey(slotKey)
+      return parsed && getChannelDescriptor(parsed.platform).availability === 'enabled'
+    })
     const results = await Promise.all(
-      enabled.map(async (platform) => ({
-        platform,
-        hydrated: await this.hydrateFromExistingSession(platform).catch(() => false)
-      }))
+      slotKeys.map(async (slotKey) => {
+        const parsed = parseChannelSlotKey(slotKey)!
+        return {
+          platform: parsed.platform,
+          slotKey,
+          hydrated: await this.hydrateFromExistingSession(slotKey).catch(() => false)
+        }
+      })
     )
-    return results.filter((r) => r.hydrated).map((r) => r.platform)
+    const hydratedPlatforms = new Set<PlatformId>()
+    for (const r of results) {
+      if (r.hydrated) hydratedPlatforms.add(r.platform)
+    }
+    return [...hydratedPlatforms]
   }
 
   /**
-   * Read-only live verification for sessions hydrated from disk on startup.
-   * Ensures expired or invalidated on-disk sessions (such as an old BOSS session file)
-   * transition promptly to `logged_out` (with `interventionKind: 'auth'`) and emit
-   * `channel_status` SSE updates instead of falsely showing green online dots, while
-   * valid sessions populate verified `accountId`/`accountName`/`companyName`.
+   * Read-only live verification for sessions hydrated from disk on startup (across all slots).
    */
   async verifyHydratedSessionsLive(): Promise<PlatformId[]> {
     const candidates = [...this.hydratedDiskSessions]
     if (candidates.length === 0) return []
 
-    const verified: PlatformId[] = []
+    const verifiedPlatforms = new Set<PlatformId>()
     await Promise.all(
-      candidates.map(async (platform) => {
-        const initial = this.getStatus(platform)
+      candidates.map(async (slotKey) => {
+        const parsed = parseChannelSlotKey(slotKey)
+        if (!parsed) return
+        const { platform } = parsed
+        const initial = this.getStatus(slotKey)
         if (initial.state !== 'human_gui') return
         if (initial.accountId?.trim() || initial.accountName?.trim()) {
-          this.hydratedDiskSessions.delete(platform)
-          verified.push(platform)
+          this.hydratedDiskSessions.delete(slotKey)
+          verifiedPlatforms.add(platform)
           return
         }
 
-        const client = this.protocolClients.get(platform)
+        const client = this.protocolClients.get(slotKey)
         if (!client?.whoami) return
 
         let whoamiRes = await client.whoami().catch(() => null)
@@ -1018,11 +1381,11 @@ export class ChannelSessionCoordinator {
         }
 
         // Re-check latest state so async probe NEVER overwrites an active AI lock or manual sync
-        const latest = this.getStatus(platform)
+        const latest = this.getStatus(slotKey)
         if (latest.state !== 'human_gui') return
         if (latest.accountId?.trim() || latest.accountName?.trim()) {
-          this.hydratedDiskSessions.delete(platform)
-          verified.push(platform)
+          this.hydratedDiskSessions.delete(slotKey)
+          verifiedPlatforms.add(platform)
           return
         }
 
@@ -1032,9 +1395,7 @@ export class ChannelSessionCoordinator {
           const resolvedAccountName =
             identity.accountName ??
             (identity.accountId ? `${defaultLabel} (${identity.accountId})` : defaultLabel)
-          // Keep `hydratedDiskSessions` intact until an explicit live browser sync occurs,
-          // so `enterAiMode` can reuse the verified on-disk session file before `<webview>` mounts.
-          this.transition(platform, {
+          this.transition(slotKey, {
             state: 'human_gui',
             accountName: resolvedAccountName,
             accountId: identity.accountId,
@@ -1046,19 +1407,19 @@ export class ChannelSessionCoordinator {
             officialViewLocked: false,
             protocolAllowed: false
           })
-          verified.push(platform)
+          verifiedPlatforms.add(platform)
           return
         }
 
         if (isPlatformStopError(whoamiRes.errorCode || whoamiRes.signal.code, whoamiRes.errorMessage)) {
-          this.hydratedDiskSessions.delete(platform)
+          this.hydratedDiskSessions.delete(slotKey)
           const warning = await this.buildEnrichedWorkspaceWarning(
-            platform,
+            slotKey,
             whoamiRes.errorCode || whoamiRes.signal.code || 'PLATFORM_PAUSED',
             whoamiRes.errorMessage || whoamiRes.signal.chineseReason,
             whoamiRes.signal.remediation
           )
-          this.transition(platform, {
+          this.transition(slotKey, {
             state: 'logged_out',
             accountName: null,
             accountId: null,
@@ -1077,9 +1438,9 @@ export class ChannelSessionCoordinator {
         }
 
         if (whoamiRes.signal.isRiskBlocked) {
-          this.hydratedDiskSessions.delete(platform)
+          this.hydratedDiskSessions.delete(slotKey)
           this.enterInterventionRequired(
-            platform,
+            slotKey,
             whoamiRes.errorCode || whoamiRes.signal.code || 'RISK_BLOCKED',
             whoamiRes.errorMessage ||
               whoamiRes.signal.chineseReason ||
@@ -1090,8 +1451,8 @@ export class ChannelSessionCoordinator {
         }
 
         if (isUnauthenticatedWhoamiFailure(whoamiRes) || whoamiRes.signal.isAuthLost) {
-          this.hydratedDiskSessions.delete(platform)
-          this.transition(platform, {
+          this.hydratedDiskSessions.delete(slotKey)
+          this.transition(slotKey, {
             state: 'logged_out',
             accountName: null,
             accountId: null,
@@ -1112,7 +1473,7 @@ export class ChannelSessionCoordinator {
         }
       })
     )
-    return verified
+    return [...verifiedPlatforms]
   }
 
   /**
@@ -1122,16 +1483,16 @@ export class ChannelSessionCoordinator {
   async ensurePlatformWorkspaceReady(
     platform: PlatformId,
     workspaceDir?: string,
-    options: { autoBindIfSessionPresent?: boolean } = {}
+    options: { autoBindIfSessionPresent?: boolean; accountId?: string } = {}
   ): Promise<EnsureLiepinWorkspaceResult> {
     if (platform === 'liepin') {
       return this.ensureLiepinWorkspaceReady(workspaceDir, options)
     }
-
+    const { slotKey } = this.resolveSlotTarget(platform, options.accountId)
     const targetDir = workspaceDir
       ? path.resolve(expandHomeDir(workspaceDir))
-      : this.hrWorkspace
-    const client = this.protocolClients.get(platform)
+      : this.getSlotWorkspaceDir(slotKey)
+    const client = this.protocolClients.get(slotKey)
     let initializedNow = false
     let boundNow = false
     let doctorRes: CliExecutionResult<LiepinDoctorData> | null = null
@@ -1157,7 +1518,7 @@ export class ChannelSessionCoordinator {
           initializedNow: false,
           boundNow: false,
           configured: false,
-          sessionFilePath: this.getPlatformSessionPath(platform),
+          sessionFilePath: this.getPlatformSessionPath(slotKey),
           accountBound: null,
           expectedUserId: null,
           companyId: null,
@@ -1203,11 +1564,14 @@ export class ChannelSessionCoordinator {
     if (!resolvedSessionPath && targetDir) {
       resolvedSessionPath = await readPlatformSessionCacheFromWorkspaceConfig(targetDir, platform)
     }
-    const finalSessionPath = resolvedSessionPath
-      ? path.resolve(expandHomeDir(resolvedSessionPath))
-      : this.getPlatformSessionPath(platform)
-    if (resolvedSessionPath) {
-      this.updatePlatformSessionPath(platform, finalSessionPath)
+    const isSecondary = !slotKey.endsWith(`:${DEFAULT_ACCOUNT_SLOT_ID}`)
+    const finalSessionPath = isSecondary
+      ? this.getPlatformSessionPath(slotKey)
+      : resolvedSessionPath
+        ? path.resolve(expandHomeDir(resolvedSessionPath))
+        : this.getPlatformSessionPath(slotKey)
+    if (!isSecondary && resolvedSessionPath) {
+      this.updatePlatformSessionPath(slotKey, finalSessionPath)
     }
 
     // Zhilian: if workspace config already has a bound accountId but SQLite main ledger is not yet initialized,
@@ -1330,7 +1694,8 @@ export class ChannelSessionCoordinator {
   private async autoBindBossWorkspaceAfterWhoami(
     workspaceDir: string,
     identity: ExtractedWhoamiIdentity,
-    client: ChannelProtocolClient
+    client: ChannelProtocolClient,
+    sessionPathOverride?: string
   ): Promise<void> {
     const configPath = path.join(workspaceDir, '招聘配置', 'boss', '当前配置.json')
     const config = await readJsonObjectOrNull(configPath)
@@ -1352,7 +1717,7 @@ export class ChannelSessionCoordinator {
       )
     }
 
-    const sessionPath = this.getPlatformSessionPath('boss')
+    const sessionPath = sessionPathOverride ?? this.getPlatformSessionPath('boss')
     const runtimeObj =
       config.runtime && typeof config.runtime === 'object' && !Array.isArray(config.runtime)
         ? { ...(config.runtime as Record<string, unknown>) }
@@ -1506,7 +1871,8 @@ export class ChannelSessionCoordinator {
   private async autoBind51jobWorkspaceAfterWhoami(
     workspaceDir: string,
     identity: ExtractedWhoamiIdentity,
-    client: ChannelProtocolClient
+    client: ChannelProtocolClient,
+    sessionPathOverride?: string
   ): Promise<void> {
     const configPath = path.join(workspaceDir, '招聘配置', '51job', '当前配置.json')
     const config = await readJsonObjectOrNull(configPath)
@@ -1515,7 +1881,9 @@ export class ChannelSessionCoordinator {
     let verifiedAccountId = identity.accountId
     let verifiedCompanyId = identity.companyId
     if (!verifiedAccountId || !verifiedCompanyId) {
-      const sessionObj = await readJsonObjectOrNull(this.getPlatformSessionPath('51job'))
+      const sessionObj = await readJsonObjectOrNull(
+        sessionPathOverride ?? this.getPlatformSessionPath('51job')
+      )
       const sessionIdent =
         sessionObj?.identity &&
         typeof sessionObj.identity === 'object' &&
@@ -1583,12 +1951,14 @@ export class ChannelSessionCoordinator {
    */
   async ensureLiepinWorkspaceReady(
     workspaceDir?: string,
-    options: { autoBindIfSessionPresent?: boolean } = {}
+    options: { autoBindIfSessionPresent?: boolean; accountId?: string } = {}
   ): Promise<EnsureLiepinWorkspaceResult> {
+    const { slotKey, slotId } = this.resolveSlotTarget('liepin', options.accountId)
     const targetDir = workspaceDir
       ? path.resolve(expandHomeDir(workspaceDir))
-      : this.hrWorkspace
-    const client = this.protocolClients.get('liepin')
+      : this.getSlotWorkspaceDir(slotKey)
+    const client = this.protocolClients.get(slotKey)
+    const currentSessionPath = this.getPlatformSessionPath(slotKey)
 
     let initializedNow = false
     let boundNow = false
@@ -1603,7 +1973,7 @@ export class ChannelSessionCoordinator {
           initializedNow: false,
           boundNow: false,
           configured: false,
-          sessionFilePath: this.liepinSessionPath,
+          sessionFilePath: currentSessionPath,
           accountBound: null,
           expectedUserId: null,
           companyId: null,
@@ -1628,7 +1998,7 @@ export class ChannelSessionCoordinator {
             initializedNow: false,
             boundNow: false,
             configured: false,
-            sessionFilePath: this.liepinSessionPath,
+            sessionFilePath: currentSessionPath,
             accountBound: null,
             expectedUserId: null,
             companyId: null,
@@ -1655,12 +2025,15 @@ export class ChannelSessionCoordinator {
     if (!resolvedSessionPath && targetDir) {
       resolvedSessionPath = await readSessionCacheFromWorkspaceConfig(targetDir)
     }
-    const finalSessionPath = resolvedSessionPath
-      ? path.resolve(expandHomeDir(resolvedSessionPath))
-      : this.liepinSessionPath
+    const isSecondary = slotId !== DEFAULT_ACCOUNT_SLOT_ID
+    const finalSessionPath = isSecondary
+      ? currentSessionPath
+      : resolvedSessionPath
+        ? path.resolve(expandHomeDir(resolvedSessionPath))
+        : currentSessionPath
 
-    if (resolvedSessionPath) {
-      this.liepinSessionPath = finalSessionPath
+    if (!isSecondary && resolvedSessionPath) {
+      this.updatePlatformSessionPath(slotKey, finalSessionPath)
     }
 
     const shouldAutoBind =
@@ -1673,7 +2046,7 @@ export class ChannelSessionCoordinator {
       Boolean(client?.jobs && client?.workspaceBind)
 
     if (shouldAutoBind) {
-      const bindAttempt = await this.autoBindBlankLiepinWorkspace(targetDir ?? undefined)
+      const bindAttempt = await this.autoBindBlankLiepinWorkspace(targetDir ?? undefined, slotKey)
       if (bindAttempt.bound) {
         boundNow = true
         if (client?.doctor) {
@@ -1733,13 +2106,16 @@ export class ChannelSessionCoordinator {
     }
   }
 
-  private async autoBindBlankLiepinWorkspace(workspaceDir?: string): Promise<{
+  private async autoBindBlankLiepinWorkspace(
+    workspaceDir?: string,
+    slotKey: ChannelSlotKey = makeChannelSlotKey('liepin', DEFAULT_ACCOUNT_SLOT_ID)
+  ): Promise<{
     bound: boolean
     errorCode: string | null
     errorMessage: string | null
     remediation?: string
   }> {
-    const client = this.protocolClients.get('liepin')
+    const client = this.protocolClients.get(slotKey)
     if (!client?.jobs || !client?.workspaceBind) {
       return { bound: false, errorCode: null, errorMessage: null }
     }
@@ -1848,12 +2224,26 @@ export class ChannelSessionCoordinator {
     return [...DEFAULT_CHANNEL_REGISTRY]
   }
 
-  getStatus(platform: PlatformId): ChannelSessionStatus {
-    const status = this.statuses.get(platform)
-    if (!status) {
-      throw new Error(`UNKNOWN_PLATFORM: ${platform}`)
-    }
+  getStatus(target: ChannelTarget, accountId?: string): ChannelSessionStatus {
+    const { slotKey } = this.resolveSlotTarget(target, accountId)
+    const status = this.ensureSlotStatusInitialized(slotKey)
     return { ...status }
+  }
+
+  getPlatformSlotStatuses(platform: PlatformId): ChannelSessionStatus[] {
+    const registered = this.getPlatformAccountSlots(platform)
+    if (registered.length === 0) {
+      return [this.getStatus(platform, DEFAULT_ACCOUNT_SLOT_ID)]
+    }
+    return registered.map((slot) => this.getStatus(slot.slotKey))
+  }
+
+  getAllSlotStatuses(): ChannelSessionStatus[] {
+    const result: ChannelSessionStatus[] = []
+    for (const descriptor of DEFAULT_CHANNEL_REGISTRY) {
+      result.push(...this.getPlatformSlotStatuses(descriptor.platform))
+    }
+    return result
   }
 
   getAllStatuses(): ChannelSessionStatus[] {
@@ -1872,15 +2262,17 @@ export class ChannelSessionCoordinator {
   }
 
   updateAiActivity(
-    platform: PlatformId,
-    patch: { activeToolName?: string | null; activeActionLabel?: string | null }
+    target: ChannelTarget,
+    patch: { activeToolName?: string | null; activeActionLabel?: string | null },
+    accountId?: string
   ): ChannelSessionStatus {
+    const { platform, slotKey } = this.resolveSlotTarget(target, accountId)
     this.assertPlatformEnabled(platform)
-    const current = this.getStatus(platform)
+    const current = this.getStatus(slotKey)
     if (current.state !== 'ai_running' && current.state !== 'syncing_to_ai') {
       return current
     }
-    return this.transition(platform, {
+    return this.transition(slotKey, {
       ...(patch.activeToolName !== undefined ? { activeToolName: patch.activeToolName } : {}),
       ...(patch.activeActionLabel !== undefined
         ? { activeActionLabel: patch.activeActionLabel }
@@ -1892,20 +2284,22 @@ export class ChannelSessionCoordinator {
    * Hard mutex invariant:
    * Protocol/Agent network execution is ONLY allowed while in `ai_running`.
    */
-  assertProtocolExecutionAllowed(platform: PlatformId): void {
+  assertProtocolExecutionAllowed(target: ChannelTarget, accountId?: string): void {
+    const { platform, slotKey } = this.resolveSlotTarget(target, accountId)
     this.assertPlatformEnabled(platform)
-    const status = this.getStatus(platform)
+    const status = this.getStatus(slotKey)
     if (status.state !== 'ai_running' || !status.protocolAllowed) {
       const err = new Error(
-        `CHANNEL_PROTOCOL_LOCKED: ${platform} 当前处于 ${status.state}，禁止发起协议或 AI 寻聘网络任务。`
+        `CHANNEL_PROTOCOL_LOCKED: ${slotKey} 当前处于 ${status.state}，禁止发起协议或 AI 寻聘网络任务。`
       ) as Error & { code?: string }
       err.code = 'CHANNEL_PROTOCOL_LOCKED'
       throw err
     }
   }
 
-  private assertNotLockedByAiSession(platform: PlatformId): void {
-    const current = this.getStatus(platform)
+  private assertNotLockedByAiSession(target: ChannelTarget, accountId?: string): void {
+    const { slotKey } = this.resolveSlotTarget(target, accountId)
+    const current = this.getStatus(slotKey)
     if (
       current.state === 'ai_running' ||
       current.state === 'syncing_to_ai' ||
@@ -1914,7 +2308,7 @@ export class ChannelSessionCoordinator {
     ) {
       throw createCodedError(
         'CHANNEL_LOCKED_BY_AI_SESSION',
-        'AI 会话正在托管操作该平台，禁止同步或切换登录态，请等待会话结束后自动恢复'
+        'AI 会话正在托管操作该账号，禁止同步或切换登录态，请等待会话结束后自动恢复'
       )
     }
   }
@@ -1925,13 +2319,15 @@ export class ChannelSessionCoordinator {
    * caches it as a read-only source, and runs full sync + auto workspace init/bind + whoami/quota.
    */
   async syncFromBrowserSnapshot(
-    platform: PlatformId,
-    snapshot: BrowserSessionSnapshot
+    target: ChannelTarget,
+    snapshot: BrowserSessionSnapshot,
+    accountId?: string
   ): Promise<ChannelSessionStatus> {
+    const { platform, slotId, slotKey } = this.resolveSlotTarget(target, accountId)
     this.assertPlatformEnabled(platform)
-    this.assertNotLockedByAiSession(platform)
-    this.lastSnapshots.set(platform, snapshot)
-    return this.syncFromBrowserInHumanMode(platform, snapshot)
+    this.assertNotLockedByAiSession(slotKey)
+    this.lastSnapshots.set(slotKey, snapshot)
+    return this.syncFromBrowserInHumanMode(platform, snapshot, slotId)
   }
 
   /**
@@ -1939,27 +2335,32 @@ export class ChannelSessionCoordinator {
    * while keeping `human_gui` active.
    */
   async syncFromBrowserInHumanMode(
-    platform: PlatformId,
-    directSnapshot?: BrowserSessionSnapshot
+    target: ChannelTarget,
+    directSnapshot?: BrowserSessionSnapshot,
+    accountId?: string
   ): Promise<ChannelSessionStatus> {
+    const { platform, slotId, slotKey } = this.resolveSlotTarget(target, accountId)
     this.assertPlatformEnabled(platform)
-    this.assertNotLockedByAiSession(platform)
+    this.assertNotLockedByAiSession(slotKey)
+    const slotWorkspace = this.getSlotWorkspaceDir(slotKey)
 
     let wsReady: EnsureLiepinWorkspaceResult | null = null
     if (platform === 'liepin') {
-      wsReady = await this.ensureLiepinWorkspaceReady(undefined, {
-        autoBindIfSessionPresent: false
+      wsReady = await this.ensureLiepinWorkspaceReady(slotWorkspace ?? undefined, {
+        autoBindIfSessionPresent: false,
+        accountId: slotId
       })
     } else {
-      wsReady = await this.ensurePlatformWorkspaceReady(platform, undefined, {
-        autoBindIfSessionPresent: false
+      wsReady = await this.ensurePlatformWorkspaceReady(platform, slotWorkspace ?? undefined, {
+        autoBindIfSessionPresent: false,
+        accountId: slotId
       })
     }
 
-    const syncedAt = await this.performOneWayBrowserSync(platform, directSnapshot)
-    const client = this.protocolClients.get(platform)
+    const syncedAt = await this.performOneWayBrowserSync(slotKey, directSnapshot)
+    const client = this.protocolClients.get(slotKey)
     if (!client) {
-      return this.transition(platform, {
+      return this.transition(slotKey, {
         state: 'human_gui',
         lastSyncedAt: syncedAt,
         interventionKind: null,
@@ -1971,19 +2372,17 @@ export class ChannelSessionCoordinator {
       })
     }
 
-    // HR zero-terminal self-healing: when HR just synced a fresh browser session from the embedded
-    // official website, automatically archive stale session-expiry-only platform-stop.json latches
-    // (e.g. Zhilian 401 or BOSS_SESSION_INVALID). NEVER auto-clear risk/captcha/rate-limit stops!
-    await this.autoArchiveSessionExpiryStopOnRelogin(platform).catch(() => undefined)
+    // HR zero-terminal self-healing: only archives session-expiry-only stop files for THIS slot.
+    await this.autoArchiveSessionExpiryStopOnRelogin(slotKey).catch(() => undefined)
 
     if (wsReady?.errorCode) {
       const warning = await this.buildEnrichedWorkspaceWarning(
-        platform,
+        slotKey,
         wsReady.errorCode,
         wsReady.errorMessage || `${platformDisplayName(platform)}工作区或本地 CLI 环境待修复。`,
         wsReady.remediation
       )
-      return this.transition(platform, {
+      return this.transition(slotKey, {
         state: 'human_gui',
         interventionKind: null,
         interventionReason: null,
@@ -1994,21 +2393,20 @@ export class ChannelSessionCoordinator {
       })
     }
 
-    if (platform === 'boss' && this.hrWorkspace) {
+    if (platform === 'boss' && slotWorkspace) {
       await this.patchBossWorkspaceConfigBeforeWhoami(
-        this.hrWorkspace,
-        this.getPlatformSessionPath('boss')
+        slotWorkspace,
+        this.getPlatformSessionPath(slotKey)
       )
     }
 
     // Post-sync read-only doctor check: strictly whitelist-clear ONLY stale `LIEPIN_LOGIN_REQUIRED`
-    // holds when no platformStop is present; NEVER auto-clear risk/paid/unknown holds or touch unresolvedRequests.
     if (platform === 'liepin' && client.doctor) {
-      const postSyncDoctor = await client.doctor(this.hrWorkspace ?? undefined)
+      const postSyncDoctor = await client.doctor(slotWorkspace ?? undefined)
       const holdCheck = inspectDoctorHoldAndStop(postSyncDoctor.data)
       if (holdCheck.platformStopPresent) {
         return this.enterInterventionRequired(
-          platform,
+          slotKey,
           holdCheck.platformStopCode || 'PLATFORM_STOPPED',
           holdCheck.platformStopMessage ||
             '检测到本地平台级停止标记（platformStop），已保持人工介入拦截状态，严禁自动解除。',
@@ -2018,7 +2416,7 @@ export class ChannelSessionCoordinator {
       }
       if (holdCheck.holdCode && isRiskBlockingHoldCode(holdCheck.holdCode)) {
         return this.enterInterventionRequired(
-          platform,
+          slotKey,
           holdCheck.holdCode,
           holdCheck.holdMessage ||
             `猎聘账号存在风控暂停记录（${holdCheck.holdCode}），已保持人工介入拦截状态，严禁自动解除。`,
@@ -2031,17 +2429,14 @@ export class ChannelSessionCoordinator {
         AUTO_CLEARABLE_HOLD_CODES.has(holdCheck.holdCode) &&
         client.workspaceClearHold
       ) {
-        await client.workspaceClearHold(
-          AUTO_CLEAR_LOGIN_HOLD_NOTE,
-          this.hrWorkspace ?? undefined
-        )
+        await client.workspaceClearHold(AUTO_CLEAR_LOGIN_HOLD_NOTE, slotWorkspace ?? undefined)
       } else if (holdCheck.holdCode) {
         const warning = await this.buildEnrichedWorkspaceWarning(
-          platform,
+          slotKey,
           'ACCOUNT_ON_HOLD',
           holdCheck.holdMessage || `账号处于暂停状态（${holdCheck.holdCode}）。`
         )
-        return this.transition(platform, {
+        return this.transition(slotKey, {
           state: 'human_gui',
           lastSyncedAt: syncedAt,
           interventionKind: null,
@@ -2063,7 +2458,7 @@ export class ChannelSessionCoordinator {
       client.jobs &&
       client.workspaceBind
     ) {
-      const bindAttempt = await this.autoBindBlankLiepinWorkspace()
+      const bindAttempt = await this.autoBindBlankLiepinWorkspace(slotWorkspace ?? undefined, slotKey)
       if (bindAttempt.bound) {
         wsReady = { ...wsReady, accountBound: true, boundNow: true, ready: true }
       }
@@ -2076,7 +2471,7 @@ export class ChannelSessionCoordinator {
     }
     if (whoamiRes.signal.isRiskBlocked || whoamiRes.signal.isAuthLost) {
       return this.enterInterventionRequired(
-        platform,
+        slotKey,
         whoamiRes.signal.code,
         whoamiRes.signal.chineseReason,
         'risk_or_auth'
@@ -2084,12 +2479,12 @@ export class ChannelSessionCoordinator {
     }
     if (whoamiRes.signal.category === 'workspace_or_config') {
       const warning = await this.buildEnrichedWorkspaceWarning(
-        platform,
+        slotKey,
         whoamiRes.errorCode || whoamiRes.signal.code,
         whoamiRes.errorMessage || whoamiRes.signal.chineseReason,
         whoamiRes.signal.remediation
       )
-      return this.transition(platform, {
+      return this.transition(slotKey, {
         state: 'human_gui',
         interventionKind: null,
         interventionReason: null,
@@ -2102,7 +2497,7 @@ export class ChannelSessionCoordinator {
     }
     if (!whoamiRes.ok) {
       if (isUnauthenticatedWhoamiFailure(whoamiRes)) {
-        return this.transition(platform, {
+        return this.transition(slotKey, {
           state: 'logged_out',
           accountName: null,
           accountId: null,
@@ -2119,14 +2514,14 @@ export class ChannelSessionCoordinator {
         })
       }
       const warning = await this.buildEnrichedWorkspaceWarning(
-        platform,
+        slotKey,
         whoamiRes.errorCode || whoamiRes.signal.code || 'WHOAMI_FAILED',
         whoamiRes.errorMessage ||
           whoamiRes.signal.chineseReason ||
           `${platformDisplayName(platform)}身份核验失败，请稍后重试。`,
         whoamiRes.signal.remediation
       )
-      return this.transition(platform, {
+      return this.transition(slotKey, {
         state: 'human_gui',
         interventionKind: null,
         interventionReason: null,
@@ -2140,21 +2535,67 @@ export class ChannelSessionCoordinator {
 
     const whoamiIdentity = extractWhoamiIdentity(whoamiRes.data ?? {})
 
+    // Product polish #1: Duplicate real-account guard (DUPLICATE_PLATFORM_ACCOUNT).
+    // Prevent logging the same real platform account into two slots simultaneously (avoids mutual kick-out & serial-lock bypass).
+    if (whoamiIdentity.accountId) {
+      for (const [otherKey, otherStatus] of this.statuses.entries()) {
+        if (otherKey === slotKey) continue
+        if (otherStatus.platform !== platform) continue
+        if (otherStatus.state === 'logged_out') continue
+        if (otherStatus.accountId && otherStatus.accountId === whoamiIdentity.accountId) {
+          const otherDisplay =
+            otherStatus.accountName || otherStatus.accountLabel || otherStatus.slotId || otherKey
+          const dupMsg = `该${platformDisplayName(platform)}真实账号已在「${otherDisplay}」槽位登录，同一真实账号不能在两个槽位同时在线（避免互踢或破坏单号防风控串行锁）。请直接切换到「${otherDisplay}」使用，或在此槽位扫码登录其他账号。`
+          this.transition(slotKey, {
+            state: 'logged_out',
+            accountName: null,
+            accountId: null,
+            companyName: null,
+            quotaSummary: null,
+            lastSyncedAt: null,
+            interventionKind: null,
+            interventionReason: null,
+            interventionCode: null,
+            workspaceWarning: {
+              code: 'DUPLICATE_PLATFORM_ACCOUNT',
+              message: dupMsg,
+              remediation: `请切换到已在线的「${otherDisplay}」继续使用，或在当前页退出后扫码登录另一个${platformDisplayName(platform)}账号。`
+            },
+            aiStartedAt: null,
+            officialViewLocked: false,
+            protocolAllowed: false,
+            sessionTurnActive: false
+          })
+          throw createCodedError('DUPLICATE_PLATFORM_ACCOUNT', dupMsg)
+        }
+      }
+    }
+
     // Auto-bind blank workspace & strictly block cross-account mismatch for BOSS / Zhilian / 51job
-    if (this.hrWorkspace && platform !== 'liepin') {
+    if (slotWorkspace && platform !== 'liepin') {
       try {
         if (platform === 'boss') {
-          await this.autoBindBossWorkspaceAfterWhoami(this.hrWorkspace, whoamiIdentity, client)
+          await this.autoBindBossWorkspaceAfterWhoami(
+            slotWorkspace,
+            whoamiIdentity,
+            client,
+            this.getPlatformSessionPath(slotKey)
+          )
         } else if (platform === 'zhilian') {
           await this.autoBindZhilianWorkspaceAfterWhoami(
-            this.hrWorkspace,
-            this.getPlatformSessionPath('zhilian'),
+            slotWorkspace,
+            this.getPlatformSessionPath(slotKey),
             whoamiIdentity,
             client,
             { skipLedgerMigrate: wsReady?.ledgerMigrated === true }
           )
         } else if (platform === '51job') {
-          await this.autoBind51jobWorkspaceAfterWhoami(this.hrWorkspace, whoamiIdentity, client)
+          await this.autoBind51jobWorkspaceAfterWhoami(
+            slotWorkspace,
+            whoamiIdentity,
+            client,
+            this.getPlatformSessionPath(slotKey)
+          )
         }
         if (wsReady) {
           wsReady = { ...wsReady, accountBound: true, ready: true }
@@ -2169,9 +2610,9 @@ export class ChannelSessionCoordinator {
           remediation:
             code === 'LOGIN_IDENTITY_MISMATCH'
               ? `请在内置浏览器中切换回工作区原绑定${platformDisplayName(platform)}账号后重新同步，或更换独立工作区目录。`
-              : `请检查 ${this.hrWorkspace}/招聘配置/${platform}/当前配置.json 与本地 CLI 环境后重试。`
+              : `请检查 ${slotWorkspace}/招聘配置/${platform}/当前配置.json 与本地 CLI 环境后重试。`
         }
-        this.transition(platform, {
+        this.transition(slotKey, {
           state: code === 'LOGIN_IDENTITY_MISMATCH' ? 'logged_out' : 'human_gui',
           accountName: null,
           accountId: null,
@@ -2195,7 +2636,7 @@ export class ChannelSessionCoordinator {
     const resolvedAccountName =
       whoamiIdentity.accountName ??
       (whoamiIdentity.accountId ? `${defaultLabel} (${whoamiIdentity.accountId})` : defaultLabel)
-    const prevStatus = this.getStatus(platform)
+    const prevStatus = this.getStatus(slotKey)
     const preservedQuota =
       prevStatus.accountId &&
       whoamiIdentity.accountId &&
@@ -2203,8 +2644,8 @@ export class ChannelSessionCoordinator {
         ? null
         : prevStatus.quotaSummary
 
-    this.hydratedDiskSessions.delete(platform)
-    const syncedStatus = this.transition(platform, {
+    this.hydratedDiskSessions.delete(slotKey)
+    const syncedStatus = this.transition(slotKey, {
       state: 'human_gui',
       accountName: resolvedAccountName,
       accountId: whoamiIdentity.accountId,
@@ -2224,12 +2665,12 @@ export class ChannelSessionCoordinator {
       void client
         .quota()
         .then((quotaRes) => {
-          const latest = this.getStatus(platform)
+          const latest = this.getStatus(slotKey)
           if (isChannelLockedStatus(latest)) return
           if (latest.lastSyncedAt !== syncedAt) return
           const summary = buildQuotaSummary(quotaRes)
           if (!summary) return
-          this.transition(platform, { quotaSummary: summary })
+          this.transition(slotKey, { quotaSummary: summary })
         })
         .catch(() => {
           // Non-fatal background quota refresh
@@ -2240,22 +2681,22 @@ export class ChannelSessionCoordinator {
   }
 
   /**
-   * Transitions channel from `human_gui` (or resolved `intervention_required`) to `ai_running`:
-   * 1. Locks official <webview> interaction (never destroys it!)
-   * 2. Performs ONE-WAY read of latest browser cookies + UA to 0600 session file
-   * 3. Verifies via `whoami` (and `quota`)
-   * 4. Enables serial protocol execution for DSH tools
+   * Transitions a specific `(platform, accountId)` slot from `human_gui` to `ai_running`:
+   * Locks ONLY this slot's `<webview>` — never locks other accounts on the same platform!
    */
   async enterAiMode(
-    platform: PlatformId,
+    target: ChannelTarget,
     options: {
       lockMode?: Extract<ChannelLockMode, 'auto_turn' | 'manual_ai'>
       activeToolName?: string | null
       activeActionLabel?: string | null
+      accountId?: string
     } = {}
   ): Promise<ChannelSessionStatus> {
+    const { platform, slotId, slotKey } = this.resolveSlotTarget(target, options.accountId)
     this.assertPlatformEnabled(platform)
-    const current = this.getStatus(platform)
+    const slotWorkspace = this.getSlotWorkspaceDir(slotKey)
+    const current = this.getStatus(slotKey)
     const requestedLockMode: Extract<ChannelLockMode, 'auto_turn' | 'manual_ai'> =
       options.lockMode ?? 'manual_ai'
     const label = platformDisplayName(platform)
@@ -2283,7 +2724,7 @@ export class ChannelSessionCoordinator {
         (options.activeActionLabel !== undefined &&
           options.activeActionLabel !== current.activeActionLabel)
       ) {
-        return this.transition(platform, {
+        return this.transition(slotKey, {
           lockMode: nextLockMode,
           ...(options.activeToolName !== undefined
             ? { activeToolName: options.activeToolName }
@@ -2303,7 +2744,7 @@ export class ChannelSessionCoordinator {
       throw err
     }
 
-    this.transition(platform, {
+    this.transition(slotKey, {
       state: 'syncing_to_ai',
       officialViewLocked: true,
       protocolAllowed: false,
@@ -2321,19 +2762,21 @@ export class ChannelSessionCoordinator {
     let syncedAt: string
     try {
       if (platform === 'liepin') {
-        wsReady = await this.ensureLiepinWorkspaceReady(undefined, {
-          autoBindIfSessionPresent: false
+        wsReady = await this.ensureLiepinWorkspaceReady(slotWorkspace ?? undefined, {
+          autoBindIfSessionPresent: false,
+          accountId: slotId
         })
       } else {
-        wsReady = await this.ensurePlatformWorkspaceReady(platform, undefined, {
-          autoBindIfSessionPresent: false
+        wsReady = await this.ensurePlatformWorkspaceReady(platform, slotWorkspace ?? undefined, {
+          autoBindIfSessionPresent: false,
+          accountId: slotId
         })
       }
-      syncedAt = await this.performOneWayBrowserSync(platform)
+      syncedAt = await this.performOneWayBrowserSync(slotKey)
     } catch (err) {
       const code = (err as { code?: string }).code ?? `${platform.toUpperCase()}_SYNC_FAILED`
       if (COOKIES_INCOMPLETE_CODES.has(code)) {
-        this.transition(platform, {
+        this.transition(slotKey, {
           state: 'logged_out',
           accountName: null,
           accountId: null,
@@ -2347,7 +2790,7 @@ export class ChannelSessionCoordinator {
           protocolAllowed: false
         })
       } else {
-        this.transition(platform, {
+        this.transition(slotKey, {
           state: 'human_gui',
           aiStartedAt: null,
           activeToolName: null,
@@ -2366,7 +2809,7 @@ export class ChannelSessionCoordinator {
         message: wsReady.errorMessage || `${platformDisplayName(platform)}工作区或本地 CLI 环境待修复。`,
         remediation: wsReady.remediation
       }
-      this.transition(platform, {
+      this.transition(slotKey, {
         state: 'human_gui',
         aiStartedAt: null,
         activeToolName: null,
@@ -2381,14 +2824,14 @@ export class ChannelSessionCoordinator {
       throw err
     }
 
-    if (platform === 'boss' && this.hrWorkspace) {
+    if (platform === 'boss' && slotWorkspace) {
       await this.patchBossWorkspaceConfigBeforeWhoami(
-        this.hrWorkspace,
-        this.getPlatformSessionPath('boss')
+        slotWorkspace,
+        this.getPlatformSessionPath(slotKey)
       )
     }
 
-    const client = this.protocolClients.get(platform)
+    const client = this.protocolClients.get(slotKey)
     if (
       platform === 'liepin' &&
       wsReady?.configured &&
@@ -2398,7 +2841,7 @@ export class ChannelSessionCoordinator {
       client?.jobs &&
       client?.workspaceBind
     ) {
-      const bindAttempt = await this.autoBindBlankLiepinWorkspace()
+      const bindAttempt = await this.autoBindBlankLiepinWorkspace(slotWorkspace ?? undefined, slotKey)
       if (bindAttempt.bound) {
         wsReady = { ...wsReady, accountBound: true, boundNow: true, ready: true }
       }
@@ -2408,7 +2851,7 @@ export class ChannelSessionCoordinator {
       const whoamiRes = await client.whoami()
       if (whoamiRes.signal.isRiskBlocked || whoamiRes.signal.isAuthLost) {
         return this.enterInterventionRequired(
-          platform,
+          slotKey,
           whoamiRes.signal.code,
           whoamiRes.signal.chineseReason,
           'risk_or_auth'
@@ -2420,7 +2863,7 @@ export class ChannelSessionCoordinator {
           message: whoamiRes.errorMessage || whoamiRes.signal.chineseReason,
           remediation: whoamiRes.signal.remediation
         }
-        this.transition(platform, {
+        this.transition(slotKey, {
           state: 'human_gui',
           workspaceWarning: warning,
           officialViewLocked: false,
@@ -2431,7 +2874,7 @@ export class ChannelSessionCoordinator {
         throw err
       }
       if (!whoamiRes.ok) {
-        return this.transition(platform, {
+        return this.transition(slotKey, {
           state: 'logged_out',
           accountName: null,
           accountId: null,
@@ -2453,10 +2896,46 @@ export class ChannelSessionCoordinator {
       }
 
       const whoamiIdentity = extractWhoamiIdentity(whoamiRes.data ?? {})
+
+    // Product polish #1: Duplicate real-account guard (DUPLICATE_PLATFORM_ACCOUNT).
+    // Prevent logging the same real platform account into two slots simultaneously (avoids mutual kick-out & serial-lock bypass).
+    if (whoamiIdentity.accountId) {
+      for (const [otherKey, otherStatus] of this.statuses.entries()) {
+        if (otherKey === slotKey) continue
+        if (otherStatus.platform !== platform) continue
+        if (otherStatus.state === 'logged_out') continue
+        if (otherStatus.accountId && otherStatus.accountId === whoamiIdentity.accountId) {
+          const otherDisplay =
+            otherStatus.accountName || otherStatus.accountLabel || otherStatus.slotId || otherKey
+          const dupMsg = `该${platformDisplayName(platform)}真实账号已在「${otherDisplay}」槽位登录，同一真实账号不能在两个槽位同时在线（避免互踢或破坏单号防风控串行锁）。请直接切换到「${otherDisplay}」使用，或在此槽位扫码登录其他账号。`
+          this.transition(slotKey, {
+            state: 'logged_out',
+            accountName: null,
+            accountId: null,
+            companyName: null,
+            quotaSummary: null,
+            lastSyncedAt: null,
+            interventionKind: null,
+            interventionReason: null,
+            interventionCode: null,
+            workspaceWarning: {
+              code: 'DUPLICATE_PLATFORM_ACCOUNT',
+              message: dupMsg,
+              remediation: `请切换到已在线的「${otherDisplay}」继续使用，或在当前页退出后扫码登录另一个${platformDisplayName(platform)}账号。`
+            },
+            aiStartedAt: null,
+            officialViewLocked: false,
+            protocolAllowed: false,
+            sessionTurnActive: false
+          })
+          throw createCodedError('DUPLICATE_PLATFORM_ACCOUNT', dupMsg)
+        }
+      }
+    }
       const quotaRes =
         wsReady?.accountBound === false ? null : await client.quota().catch(() => null)
 
-      return this.transition(platform, {
+      return this.transition(slotKey, {
         state: 'ai_running',
         accountName: whoamiIdentity.accountName ?? current.accountName ?? `${label}账号`,
         accountId: whoamiIdentity.accountId ?? current.accountId,
@@ -2476,7 +2955,7 @@ export class ChannelSessionCoordinator {
       })
     }
 
-    return this.transition(platform, {
+    return this.transition(slotKey, {
       state: 'ai_running',
       lastSyncedAt: syncedAt,
       aiStartedAt: new Date().toISOString(),
@@ -2491,17 +2970,15 @@ export class ChannelSessionCoordinator {
   }
 
   /**
-   * 0ms synchronous, zero-network session-turn lock for `turn/start`.
-   * Immediately locks idle `human_gui` channels into `ai_running` (`auto_turn`, `sessionTurnActive: true`)
-   * and marks already-running channels with `sessionTurnActive: true` so SSE broadcasts instantaneously.
-   * NEVER overrides `logged_out`, `intervention_required`, or `manual_human_takeover`.
+   * 0ms synchronous, zero-network session-turn lock scoped strictly to one `(platform, accountId)` slot.
    */
   acquireSessionTurnLock(
-    platform: PlatformId,
-    options: { activeActionLabel?: string } = {}
+    target: ChannelTarget,
+    options: { activeActionLabel?: string; accountId?: string } = {}
   ): ChannelSessionStatus {
+    const { platform, slotKey } = this.resolveSlotTarget(target, options.accountId)
     this.assertPlatformEnabled(platform)
-    const current = this.getStatus(platform)
+    const current = this.getStatus(slotKey)
     if (
       current.state === 'logged_out' ||
       current.state === 'intervention_required' ||
@@ -2511,11 +2988,11 @@ export class ChannelSessionCoordinator {
     }
     if (current.state === 'ai_running') {
       if (current.sessionTurnActive) return current
-      return this.transition(platform, {
+      return this.transition(slotKey, {
         sessionTurnActive: true
       })
     }
-    return this.transition(platform, {
+    return this.transition(slotKey, {
       state: 'ai_running',
       lockMode: 'auto_turn',
       officialViewLocked: true,
@@ -2532,34 +3009,38 @@ export class ChannelSessionCoordinator {
   }
 
   /**
-   * Per-platform global FIFO async mutex (re-entrant within the same async context via AsyncLocalStorage).
-   * Ensures concurrent tool calls targeting the same platform are strictly serialized with zero overlap.
+   * Per-(platform, accountId) global FIFO async mutex (re-entrant within the same async context).
+   * Guarantees concurrent calls on the SAME account are strictly serialized, while DIFFERENT accounts
+   * on the same platform execute in parallel with zero lock contention.
    */
   async runWithPlatformMutex<T>(
-    platform: PlatformId,
+    target: ChannelTarget,
     task: () => Promise<T>,
-    meta?: { label?: string | null; sessionId?: string | null }
+    meta?: { label?: string | null; sessionId?: string | null; accountId?: string }
   ): Promise<T> {
+    const { platform, slotId, slotKey } = this.resolveSlotTarget(target, meta?.accountId)
     const held = this.platformMutexContext.getStore()
-    if (held?.has(platform)) {
+    if (held?.has(slotKey)) {
       return task()
     }
-    const prev = this.platformMutexTails.get(platform) ?? Promise.resolve()
-    const currentDepth = this.platformMutexCounts.get(platform) ?? 0
+    const prev = this.platformMutexTails.get(slotKey) ?? Promise.resolve()
+    const currentDepth = this.platformMutexCounts.get(slotKey) ?? 0
     const nextDepth = currentDepth + 1
-    this.platformMutexCounts.set(platform, nextDepth)
+    this.platformMutexCounts.set(slotKey, nextDepth)
     if (currentDepth > 0) {
       const queuedAt = new Date().toISOString()
       const cleanLabel = meta?.label?.trim() || null
       const cleanSessionId = meta?.sessionId?.trim() || null
       this.platformMutexQueuedWaits.set(
-        platform,
-        (this.platformMutexQueuedWaits.get(platform) ?? 0) + 1
+        slotKey,
+        (this.platformMutexQueuedWaits.get(slotKey) ?? 0) + 1
       )
-      this.platformMutexLastQueued.set(platform, { at: queuedAt, label: cleanLabel })
-      const message = `[recruiting:single-lane-mutex] 检测到同平台（${platformDisplayName(platform)}/${platform}）同会话并发调用（队列深度=${nextDepth}${cleanLabel ? `，操作=${cleanLabel}` : ''}），已自动按 FIFO 排成单线串行执行。`
+      this.platformMutexLastQueued.set(slotKey, { at: queuedAt, label: cleanLabel })
+      const message = `[recruiting:single-lane-mutex] 检测到同账号（${platformDisplayName(platform)}/${slotKey}）同会话并发调用（队列深度=${nextDepth}${cleanLabel ? `，操作=${cleanLabel}` : ''}），已自动按 FIFO 排成单线串行执行。`
       this.onPlatformMutexQueued?.({
         platform,
+        accountId: slotId,
+        slotKey,
         queueDepth: nextDepth,
         label: cleanLabel,
         sessionId: cleanSessionId,
@@ -2575,69 +3056,77 @@ export class ChannelSessionCoordinator {
       () => selfDone,
       () => selfDone
     )
-    this.platformMutexTails.set(platform, nextTail)
+    this.platformMutexTails.set(slotKey, nextTail)
 
     await prev
     const nextHeld = new Set(held ?? [])
-    nextHeld.add(platform)
+    nextHeld.add(slotKey)
     try {
       return await this.platformMutexContext.run(nextHeld, task)
     } finally {
-      const remaining = (this.platformMutexCounts.get(platform) ?? 1) - 1
+      const remaining = (this.platformMutexCounts.get(slotKey) ?? 1) - 1
       if (remaining <= 0) {
-        this.platformMutexCounts.delete(platform)
+        this.platformMutexCounts.delete(slotKey)
       } else {
-        this.platformMutexCounts.set(platform, remaining)
+        this.platformMutexCounts.set(slotKey, remaining)
       }
       releaseSelf()
-      if (this.platformMutexTails.get(platform) === nextTail) {
-        this.platformMutexTails.delete(platform)
+      if (this.platformMutexTails.get(slotKey) === nextTail) {
+        this.platformMutexTails.delete(slotKey)
       }
     }
   }
 
-  getPlatformMutexQueueDepth(platform: PlatformId): number {
-    return this.platformMutexCounts.get(platform) ?? 0
+  getPlatformMutexQueueDepth(target: ChannelTarget, accountId?: string): number {
+    const { slotKey } = this.resolveSlotTarget(target, accountId)
+    return this.platformMutexCounts.get(slotKey) ?? 0
   }
 
-  getPlatformMutexDiagnostics(platform: PlatformId): PlatformMutexDiagnostics {
-    const last = this.platformMutexLastQueued.get(platform)
+  getPlatformMutexDiagnostics(target: ChannelTarget, accountId?: string): PlatformMutexDiagnostics {
+    const { platform, slotId, slotKey } = this.resolveSlotTarget(target, accountId)
+    const last = this.platformMutexLastQueued.get(slotKey)
     return {
       platform,
-      queueDepth: this.platformMutexCounts.get(platform) ?? 0,
-      totalQueuedWaits: this.platformMutexQueuedWaits.get(platform) ?? 0,
+      accountId: slotId,
+      slotKey,
+      queueDepth: this.platformMutexCounts.get(slotKey) ?? 0,
+      totalQueuedWaits: this.platformMutexQueuedWaits.get(slotKey) ?? 0,
       lastQueuedAt: last?.at ?? null,
       lastQueuedLabel: last?.label ?? null
     }
   }
 
-  /** Returns the active task/session lease currently holding the platform, if any. */
-  getActiveTask(platform: PlatformId): PlatformActiveTaskLease | null {
-    const lease = this.activeTaskByPlatform.get(platform)
+  /** Returns the active task/session lease currently holding this `(platform, accountId)` slot, if any. */
+  getActiveTask(target: ChannelTarget, accountId?: string): PlatformActiveTaskLease | null {
+    const { slotKey } = this.resolveSlotTarget(target, accountId)
+    const lease = this.activeTaskByPlatform.get(slotKey)
     return lease ? { ...lease } : null
   }
 
   /**
-   * Enforces single-active-task exclusivity per platform across sessions/tasks.
-   * Re-entrant for the same `sessionId`; rejects a different session/task with clear anti-risk business guidance.
+   * Enforces single-active-task exclusivity per `(platform, accountId)` across sessions/tasks.
+   * Re-entrant for the same `sessionId`; rejects a different session/task on the SAME account,
+   * while allowing different accounts on the same platform to execute in parallel!
    */
   tryAcquirePlatformTask(
-    platform: PlatformId,
+    target: ChannelTarget,
     sessionId: string,
-    taskLabel?: string
+    taskLabel?: string,
+    accountId?: string
   ):
     | { acquired: true; newlyAcquired: boolean; lease: PlatformActiveTaskLease }
     | { acquired: false; holder: PlatformActiveTaskLease; reason: string } {
+    const { platform, slotKey } = this.resolveSlotTarget(target, accountId)
     const cleanSession = sessionId.trim()
     const cleanLabel = taskLabel?.trim() || `${platformDisplayName(platform)}操作任务`
-    const existing = this.activeTaskByPlatform.get(platform)
+    const existing = this.activeTaskByPlatform.get(slotKey)
     if (!existing) {
       const lease: PlatformActiveTaskLease = {
         sessionId: cleanSession,
         taskLabel: cleanLabel,
         acquiredAt: new Date().toISOString()
       }
-      this.activeTaskByPlatform.set(platform, lease)
+      this.activeTaskByPlatform.set(slotKey, lease)
       return { acquired: true, newlyAcquired: true, lease: { ...lease } }
     }
     if (existing.sessionId === cleanSession) {
@@ -2650,26 +3139,27 @@ export class ChannelSessionCoordinator {
     return {
       acquired: false,
       holder: { ...existing },
-      reason: `当前该平台正在执行另一项任务（${label} · ${existing.taskLabel}），为模仿人类单线操作与防风控，同一平台严禁交错执行。请等待当前任务完成后再继续。`
+      reason: `当前该账号正在执行另一项任务（${label} · ${existing.taskLabel}），为模仿人类单线操作与防风控，同一账号严禁交错执行。请等待当前任务完成后再继续（同平台其他账号可独立并行操作）。`
     }
   }
 
-  releasePlatformTask(platform: PlatformId, sessionId?: string): void {
+  releasePlatformTask(target: ChannelTarget, sessionId?: string, accountId?: string): void {
+    const { slotKey } = this.resolveSlotTarget(target, accountId)
     if (!sessionId) {
-      this.activeTaskByPlatform.delete(platform)
+      this.activeTaskByPlatform.delete(slotKey)
       return
     }
-    const existing = this.activeTaskByPlatform.get(platform)
+    const existing = this.activeTaskByPlatform.get(slotKey)
     if (existing && existing.sessionId === sessionId.trim()) {
-      this.activeTaskByPlatform.delete(platform)
+      this.activeTaskByPlatform.delete(slotKey)
     }
   }
 
   releaseAllPlatformTasksForSession(sessionId: string): void {
     const cleanSession = sessionId.trim()
-    for (const [platform, lease] of this.activeTaskByPlatform.entries()) {
+    for (const [slotKey, lease] of this.activeTaskByPlatform.entries()) {
       if (lease.sessionId === cleanSession) {
-        this.activeTaskByPlatform.delete(platform)
+        this.activeTaskByPlatform.delete(slotKey)
       }
     }
   }
@@ -2679,19 +3169,18 @@ export class ChannelSessionCoordinator {
   }
 
   /**
-   * 0ms synchronous, zero-network session-turn release for `turn/end` and session/agent disposal.
-   * Immediately clears `sessionTurnActive` and unlocks any `auto_turn` channel (both `ai_running`
-   * and `syncing_to_ai`) back to `human_gui` (`idle`), preserving `manual_ai` lock if HR set it explicitly.
+   * 0ms synchronous, zero-network session-turn release scoped to one `(platform, accountId)` slot.
    */
-  releaseSessionTurnLock(platform: PlatformId): ChannelSessionStatus {
+  releaseSessionTurnLock(target: ChannelTarget, accountId?: string): ChannelSessionStatus {
+    const { platform, slotKey } = this.resolveSlotTarget(target, accountId)
     this.assertPlatformEnabled(platform)
-    this.activeTaskByPlatform.delete(platform)
-    const current = this.getStatus(platform)
+    this.activeTaskByPlatform.delete(slotKey)
+    const current = this.getStatus(slotKey)
     if (
       (current.state === 'ai_running' || current.state === 'syncing_to_ai') &&
       current.lockMode === 'auto_turn'
     ) {
-      return this.transition(platform, {
+      return this.transition(slotKey, {
         state: 'human_gui',
         lockMode: 'idle',
         officialViewLocked: false,
@@ -2706,7 +3195,7 @@ export class ChannelSessionCoordinator {
       })
     }
     if (current.sessionTurnActive) {
-      return this.transition(platform, {
+      return this.transition(slotKey, {
         sessionTurnActive: false
       })
     }
@@ -2714,11 +3203,17 @@ export class ChannelSessionCoordinator {
   }
 
   async takeOverToHuman(
-    platform: PlatformId,
-    options: { abortAiTasks?: boolean; reason?: string; manualTakeover?: boolean } = {}
+    target: ChannelTarget,
+    options: {
+      abortAiTasks?: boolean
+      reason?: string
+      manualTakeover?: boolean
+      accountId?: string
+    } = {}
   ): Promise<ChannelSessionStatus> {
+    const { platform, slotKey } = this.resolveSlotTarget(target, options.accountId)
     this.assertPlatformEnabled(platform)
-    const current = this.getStatus(platform)
+    const current = this.getStatus(slotKey)
     if (current.sessionTurnActive && options.manualTakeover !== false) {
       throw createCodedError(
         'CHANNEL_SESSION_TURN_ACTIVE',
@@ -2730,12 +3225,12 @@ export class ChannelSessionCoordinator {
     }
 
     if (current.state === 'ai_running' || current.state === 'syncing_to_ai') {
-      this.transition(platform, {
+      this.transition(slotKey, {
         state: 'pausing_ai',
         officialViewLocked: true,
         protocolAllowed: false
       })
-      await this.pauseProtocolTools(platform, {
+      await this.pauseProtocolTools(slotKey, {
         abortAiTasks: options.abortAiTasks ?? true,
         reason: options.reason ?? '用户点击立即接管，已安全中止 AI 工具任务'
       })
@@ -2743,9 +3238,9 @@ export class ChannelSessionCoordinator {
 
     const nextLockMode: ChannelLockMode =
       options.manualTakeover === false ? 'idle' : 'manual_human_takeover'
-    this.activeTaskByPlatform.delete(platform)
+    this.activeTaskByPlatform.delete(slotKey)
 
-    return this.transition(platform, {
+    return this.transition(slotKey, {
       state: 'human_gui',
       aiStartedAt: null,
       activeToolName: null,
@@ -2760,13 +3255,17 @@ export class ChannelSessionCoordinator {
     })
   }
 
-  async releaseHumanTakeover(platform: PlatformId): Promise<ChannelSessionStatus> {
+  async releaseHumanTakeover(
+    target: ChannelTarget,
+    accountId?: string
+  ): Promise<ChannelSessionStatus> {
+    const { platform, slotKey } = this.resolveSlotTarget(target, accountId)
     this.assertPlatformEnabled(platform)
-    const current = this.getStatus(platform)
+    const current = this.getStatus(slotKey)
     if (current.state !== 'human_gui') {
       return current
     }
-    return this.transition(platform, {
+    return this.transition(slotKey, {
       lockMode: 'idle',
       activeToolName: null,
       activeActionLabel: null,
@@ -2775,28 +3274,33 @@ export class ChannelSessionCoordinator {
     })
   }
 
-  async releaseToHumanAfterTask(platform: PlatformId): Promise<ChannelSessionStatus> {
-    const current = this.getStatus(platform)
+  async releaseToHumanAfterTask(
+    target: ChannelTarget,
+    accountId?: string
+  ): Promise<ChannelSessionStatus> {
+    const { slotKey } = this.resolveSlotTarget(target, accountId)
+    const current = this.getStatus(slotKey)
     if (current.state !== 'ai_running' && current.state !== 'syncing_to_ai') {
       return current
     }
-    return this.takeOverToHuman(platform, { abortAiTasks: false, manualTakeover: false })
+    return this.takeOverToHuman(slotKey, { abortAiTasks: false, manualTakeover: false })
   }
 
   async enterInterventionRequired(
-    platform: PlatformId,
+    target: ChannelTarget,
     code: string,
     chineseReason: string,
     kind: ChannelInterventionKind = 'risk_or_auth',
-    options: { abortAiTasks?: boolean; lastSyncedAt?: string } = {}
+    options: { abortAiTasks?: boolean; lastSyncedAt?: string; accountId?: string } = {}
   ): Promise<ChannelSessionStatus> {
+    const { platform, slotKey } = this.resolveSlotTarget(target, options.accountId)
     this.assertPlatformEnabled(platform)
-    this.activeTaskByPlatform.delete(platform)
-    await this.pauseProtocolTools(platform, {
+    this.activeTaskByPlatform.delete(slotKey)
+    await this.pauseProtocolTools(slotKey, {
       abortAiTasks: options.abortAiTasks ?? true,
       reason: chineseReason
     })
-    return this.transition(platform, {
+    return this.transition(slotKey, {
       state: 'intervention_required',
       aiStartedAt: null,
       activeToolName: null,
@@ -2814,14 +3318,16 @@ export class ChannelSessionCoordinator {
   }
 
   async handleRuntimeSignal(
-    platform: PlatformId,
+    target: ChannelTarget,
     rawText: string,
-    exitCode = 1
+    exitCode = 1,
+    accountId?: string
   ): Promise<boolean> {
+    const { platform, slotKey } = this.resolveSlotTarget(target, accountId)
     const classification = classifyPlatformSignal(platform, rawText, exitCode, null)
     if (classification.isRiskBlocked || classification.isAuthLost) {
       await this.enterInterventionRequired(
-        platform,
+        slotKey,
         classification.code,
         classification.chineseReason
       )
@@ -2830,26 +3336,31 @@ export class ChannelSessionCoordinator {
     return false
   }
 
-  async runGuardedProtocolTask<T>(platform: PlatformId, task: () => Promise<T>): Promise<T> {
-    this.assertProtocolExecutionAllowed(platform)
+  async runGuardedProtocolTask<T>(
+    target: ChannelTarget,
+    task: () => Promise<T>,
+    accountId?: string
+  ): Promise<T> {
+    const { slotKey } = this.resolveSlotTarget(target, accountId)
+    this.assertProtocolExecutionAllowed(slotKey)
     try {
       const result = await task()
       if (result && typeof result === 'object' && 'signal' in result) {
         const cliRes = result as unknown as CliExecutionResult
         if (cliRes.signal?.isRiskBlocked || cliRes.signal?.isAuthLost) {
           await this.enterInterventionRequired(
-            platform,
+            slotKey,
             cliRes.signal.code,
             cliRes.signal.chineseReason
           )
         } else if (cliRes.signal?.category === 'workspace_or_config') {
           const warning = await this.buildEnrichedWorkspaceWarning(
-            platform,
+            slotKey,
             cliRes.errorCode || cliRes.signal.code,
             cliRes.errorMessage || cliRes.signal.chineseReason,
             cliRes.signal.remediation
           )
-          this.transition(platform, {
+          this.transition(slotKey, {
             workspaceWarning: warning
           })
         }
@@ -2857,33 +3368,49 @@ export class ChannelSessionCoordinator {
       return result
     } catch (err) {
       const text = err instanceof Error ? err.message : String(err)
-      await this.handleRuntimeSignal(platform, text, 1)
+      await this.handleRuntimeSignal(slotKey, text, 1)
       throw err
     }
   }
 
-  private async autoArchiveSessionExpiryStopOnRelogin(platform: PlatformId): Promise<boolean> {
-    const inspection = await inspectPlatformStopFile(platform, this.platformStateRoot)
+  private async autoArchiveSessionExpiryStopOnRelogin(target: ChannelTarget): Promise<boolean> {
+    const { platform, slotKey } = this.resolveSlotTarget(target)
+    const { accountId, explicitSlotStateRoot } = this.getSlotStopOptions(slotKey)
+    const inspection = await inspectPlatformStopFile(
+      platform,
+      this.platformStateRoot,
+      accountId,
+      explicitSlotStateRoot
+    )
     if (!inspection || !inspection.isSessionExpiryOnly) {
       return false
     }
     const res = await archivePlatformStopFile(platform, {
       archivedBy: 'auto-relogin-sync',
       reason: `HR 在内置浏览器重新登录${platformDisplayName(platform)}并单向同步最新会话后，自动归档历史会话过期停止记录`,
-      stateRootOverride: this.platformStateRoot
+      stateRootOverride: this.platformStateRoot,
+      accountId,
+      explicitSlotStateRoot
     })
     return res.archived
   }
 
   private async buildEnrichedWorkspaceWarning(
-    platform: PlatformId,
+    target: ChannelTarget,
     code: string,
     message: string,
     remediation?: string
   ): Promise<ChannelWorkspaceWarning> {
+    const { platform, slotKey } = this.resolveSlotTarget(target)
+    const { accountId, explicitSlotStateRoot } = this.getSlotStopOptions(slotKey)
     const stopHit = isPlatformStopError(code, message)
     const inspection = stopHit
-      ? await inspectPlatformStopFile(platform, this.platformStateRoot).catch(() => null)
+      ? await inspectPlatformStopFile(
+          platform,
+          this.platformStateRoot,
+          accountId,
+          explicitSlotStateRoot
+        ).catch(() => null)
       : null
     if (!stopHit && !inspection) {
       return { code, message, remediation }
@@ -2918,19 +3445,21 @@ export class ChannelSessionCoordinator {
   }
 
   /**
-   * HR one-click recovery from platform-stop.json pause:
-   * Archives the stop record with full audit metadata, optionally syncs fresh browser cookies,
-   * and immediately re-verifies identity so HR never needs terminal commands.
+   * HR one-click recovery from platform-stop.json pause (strictly scoped to one account slot).
    */
   async clearPlatformStopAndVerify(
-    platform: PlatformId,
+    target: ChannelTarget,
     options: {
       note?: string
       snapshot?: BrowserSessionSnapshot
+      accountId?: string
     } = {}
   ): Promise<{ status: ChannelSessionStatus; archived: boolean; archivedPath: string | null }> {
+    const { platform, slotKey } = this.resolveSlotTarget(target, options.accountId)
     this.assertPlatformEnabled(platform)
-    this.assertNotLockedByAiSession(platform)
+    this.assertNotLockedByAiSession(slotKey)
+    const { accountId, explicitSlotStateRoot } = this.getSlotStopOptions(slotKey)
+    const slotWorkspace = this.getSlotWorkspaceDir(slotKey)
 
     const label = platformDisplayName(platform)
     const reason =
@@ -2939,26 +3468,28 @@ export class ChannelSessionCoordinator {
     const archiveRes = await archivePlatformStopFile(platform, {
       archivedBy: 'hr-ui-confirmed',
       reason,
-      stateRootOverride: this.platformStateRoot
+      stateRootOverride: this.platformStateRoot,
+      accountId,
+      explicitSlotStateRoot
     })
 
-    const client = this.protocolClients.get(platform)
+    const client = this.protocolClients.get(slotKey)
     if (
       (platform === 'liepin' || platform === 'boss' || platform === 'zhilian') &&
       client?.workspaceClearHold
     ) {
       await client
-        .workspaceClearHold(reason, this.hrWorkspace ?? undefined, { humanVerified: true })
+        .workspaceClearHold(reason, slotWorkspace ?? undefined, { humanVerified: true })
         .catch(() => undefined)
     }
 
     if (options.snapshot) {
-      const status = await this.syncFromBrowserSnapshot(platform, options.snapshot)
+      const status = await this.syncFromBrowserSnapshot(slotKey, options.snapshot)
       return { status, archived: archiveRes.archived, archivedPath: archiveRes.archivedPath }
     }
 
     if (!client) {
-      const status = this.transition(platform, {
+      const status = this.transition(slotKey, {
         workspaceWarning: null,
         interventionKind: null,
         interventionCode: null,
@@ -2974,8 +3505,8 @@ export class ChannelSessionCoordinator {
       const resolvedAccountName =
         identity.accountName ??
         (identity.accountId ? `${defaultLabel} (${identity.accountId})` : defaultLabel)
-      const prev = this.getStatus(platform)
-      const status = this.transition(platform, {
+      const prev = this.getStatus(slotKey)
+      const status = this.transition(slotKey, {
         state: 'human_gui',
         accountName: resolvedAccountName,
         accountId: identity.accountId ?? prev.accountId,
@@ -2992,7 +3523,7 @@ export class ChannelSessionCoordinator {
     }
 
     if (isUnauthenticatedWhoamiFailure(whoamiRes)) {
-      const status = this.transition(platform, {
+      const status = this.transition(slotKey, {
         state: 'logged_out',
         accountName: null,
         accountId: null,
@@ -3012,7 +3543,7 @@ export class ChannelSessionCoordinator {
 
     if (whoamiRes.signal.isRiskBlocked || whoamiRes.signal.isAuthLost) {
       const status = await this.enterInterventionRequired(
-        platform,
+        slotKey,
         whoamiRes.signal.code,
         whoamiRes.signal.chineseReason,
         'risk_or_auth'
@@ -3021,12 +3552,12 @@ export class ChannelSessionCoordinator {
     }
 
     const warning = await this.buildEnrichedWorkspaceWarning(
-      platform,
+      slotKey,
       whoamiRes.errorCode || whoamiRes.signal.code || 'WHOAMI_FAILED',
       whoamiRes.errorMessage || whoamiRes.signal.chineseReason || `${label}身份核验失败，请稍后重试。`,
       whoamiRes.signal.remediation
     )
-    const status = this.transition(platform, {
+    const status = this.transition(slotKey, {
       state: 'human_gui',
       interventionKind: null,
       interventionCode: null,
@@ -3038,12 +3569,13 @@ export class ChannelSessionCoordinator {
     return { status, archived: archiveRes.archived, archivedPath: archiveRes.archivedPath }
   }
 
-  async logoutChannel(platform: PlatformId): Promise<ChannelSessionStatus> {
+  async logoutChannel(target: ChannelTarget, accountId?: string): Promise<ChannelSessionStatus> {
+    const { platform, slotKey } = this.resolveSlotTarget(target, accountId)
     this.assertPlatformEnabled(platform)
-    this.activeTaskByPlatform.delete(platform)
-    await this.pauseProtocolTools(platform)
-    this.lastSnapshots.delete(platform)
-    return this.transition(platform, {
+    this.activeTaskByPlatform.delete(slotKey)
+    await this.pauseProtocolTools(slotKey)
+    this.lastSnapshots.delete(slotKey)
+    return this.transition(slotKey, {
       state: 'logged_out',
       accountName: null,
       accountId: null,
@@ -3065,16 +3597,18 @@ export class ChannelSessionCoordinator {
   }
 
   async switchMode(
-    platform: PlatformId,
-    targetMode: Extract<ChannelControlState, 'human_gui' | 'ai_running' | 'logged_out'>
+    target: ChannelTarget,
+    targetMode: Extract<ChannelControlState, 'human_gui' | 'ai_running' | 'logged_out'>,
+    accountId?: string
   ): Promise<ChannelSessionStatus> {
+    const { slotKey } = this.resolveSlotTarget(target, accountId)
     if (targetMode === 'ai_running') {
-      return this.enterAiMode(platform)
+      return this.enterAiMode(slotKey)
     }
     if (targetMode === 'human_gui') {
-      return this.takeOverToHuman(platform)
+      return this.takeOverToHuman(slotKey)
     }
-    return this.logoutChannel(platform)
+    return this.logoutChannel(slotKey)
   }
 
   private assertPlatformEnabled(platform: PlatformId): void {
@@ -3089,10 +3623,11 @@ export class ChannelSessionCoordinator {
   }
 
   private async performOneWayBrowserSync(
-    platform: PlatformId,
+    target: ChannelTarget,
     directSnapshot?: BrowserSessionSnapshot
   ): Promise<string> {
-    const targetSessionPath = this.getPlatformSessionPath(platform)
+    const { platform, slotKey } = this.resolveSlotTarget(target)
+    const targetSessionPath = this.getPlatformSessionPath(slotKey)
     if (directSnapshot) {
       const result = await syncBrowserSnapshotToPlatformFile({
         platform,
@@ -3104,7 +3639,7 @@ export class ChannelSessionCoordinator {
       })
       return result.updatedAt
     }
-    const source = this.browserSources.get(platform)
+    const source = this.browserSources.get(slotKey)
     if (source) {
       const result = await syncBrowserSessionToPlatformFile({
         platform,
@@ -3116,7 +3651,7 @@ export class ChannelSessionCoordinator {
       })
       return result.updatedAt
     }
-    const cachedSnapshot = this.lastSnapshots.get(platform)
+    const cachedSnapshot = this.lastSnapshots.get(slotKey)
     if (cachedSnapshot) {
       const result = await syncBrowserSnapshotToPlatformFile({
         platform,
@@ -3128,17 +3663,17 @@ export class ChannelSessionCoordinator {
       })
       return result.updatedAt
     }
-    if (this.hydratedDiskSessions.has(platform)) {
+    if (this.hydratedDiskSessions.has(slotKey)) {
       try {
         const stat = await fs.stat(targetSessionPath)
         if (stat.isFile() && stat.size >= 20) {
           return stat.mtime.toISOString()
         }
       } catch {
-        this.hydratedDiskSessions.delete(platform)
+        this.hydratedDiskSessions.delete(slotKey)
       }
     }
-    const err = new Error(`BROWSER_SOURCE_NOT_REGISTERED: ${platform}`) as Error & {
+    const err = new Error(`BROWSER_SOURCE_NOT_REGISTERED: ${slotKey}`) as Error & {
       code?: string
     }
     err.code = 'BROWSER_SOURCE_NOT_REGISTERED'
@@ -3146,31 +3681,40 @@ export class ChannelSessionCoordinator {
   }
 
   private async pauseProtocolTools(
-    platform: PlatformId,
+    target: ChannelTarget,
     options: { abortAiTasks?: boolean; reason?: string } = {}
   ): Promise<void> {
-    this.protocolClients.get(platform)?.abortActive()
+    const { platform, slotKey } = this.resolveSlotTarget(target)
+    this.protocolClients.get(slotKey)?.abortActive()
     if (options.abortAiTasks !== false && this.onAbortAiTasks) {
       await this.onAbortAiTasks(
         platform,
-        options.reason || '已安全中止当前 AI 工具并释放猎聘控制权'
+        options.reason || '已安全中止当前 AI 工具并释放平台控制权',
+        slotKey
       )
     }
   }
 
   private transition(
-    platform: PlatformId,
+    target: ChannelTarget,
     patch: Partial<ChannelSessionStatus>
   ): ChannelSessionStatus {
-    const prev = this.getStatus(platform)
+    const { platform, slotId, slotKey } = this.resolveSlotTarget(target)
+    const prev = this.getStatus(slotKey)
+    const slot = this.slots.get(slotKey)
     const next: ChannelSessionStatus = {
       ...prev,
       ...patch,
       platform,
+      slotId,
+      slotKey,
+      accountLabel: slot?.label ?? prev.accountLabel ?? (slotId === DEFAULT_ACCOUNT_SLOT_ID ? '主账号' : slotId),
+      partition: slot?.partition ?? prev.partition ?? buildChannelSlotPartition(platform, slotId),
+      isDefault: slot?.isDefault ?? prev.isDefault ?? slotId === DEFAULT_ACCOUNT_SLOT_ID,
       updatedAt: new Date().toISOString()
     }
-    this.statuses.set(platform, next)
-    this.officialViewController?.setOfficialViewLocked(platform, next.officialViewLocked)
+    this.statuses.set(slotKey, next)
+    this.officialViewController?.setOfficialViewLocked(platform, next.officialViewLocked, slotKey)
     for (const listener of this.listeners) {
       listener({ ...next })
     }

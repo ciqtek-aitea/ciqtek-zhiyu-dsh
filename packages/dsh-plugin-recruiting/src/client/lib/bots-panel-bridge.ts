@@ -74,7 +74,7 @@ export type EmbeddedRecruitingView =
   | 'beisen'
   | 'commission'
 
-export type PlatformDotTone = 'online' | 'running' | 'offline'
+export type PlatformDotTone = 'online' | 'running' | 'paused_risk' | 'offline'
 
 export type CommissionDotTone = 'loading' | 'green' | 'amber' | 'red'
 
@@ -340,6 +340,75 @@ export function resolvePlatformDotTone(
     }
   }
   return 'offline'
+}
+
+/**
+ * Multi-account aggregated platform dot tone for the 4 fixed left-sidebar platform tiles.
+ * Priority: `running` (blue) > `paused_risk` (amber) > `online` (green) > `offline` (red).
+ */
+export function resolveAggregatedPlatformDotTone(
+  statuses: ReadonlyArray<
+    Pick<ChannelSessionStatus, 'state' | 'lastSyncedAt' | 'protocolAllowed'> & {
+      accountId?: string | null
+      accountName?: string | null
+    }
+  >
+): PlatformDotTone {
+  if (!statuses || statuses.length === 0) return 'offline'
+  let hasPausedRisk = false
+  let hasOnline = false
+  for (const st of statuses) {
+    if (st.state === 'ai_running' || st.state === 'syncing_to_ai' || st.state === 'pausing_ai') {
+      return 'running'
+    }
+    if (st.state === 'intervention_required') {
+      hasPausedRisk = true
+      continue
+    }
+    if (resolvePlatformDotTone(st) === 'online') {
+      hasOnline = true
+    }
+  }
+  if (hasPausedRisk) return 'paused_risk'
+  if (hasOnline) return 'online'
+  return 'offline'
+}
+
+export function formatAggregatedPlatformTooltip(
+  statuses: ReadonlyArray<
+    Pick<ChannelSessionStatus, 'state' | 'lastSyncedAt' | 'protocolAllowed' | 'accountLabel' | 'slotId'> & {
+      accountId?: string | null
+      accountName?: string | null
+    }
+  >
+): string {
+  if (!statuses || statuses.length <= 1) {
+    const single = statuses?.[0]
+    if (single?.state === 'intervention_required') return '待人工验证'
+    const tone = resolvePlatformDotTone(single)
+    return tone === 'running'
+      ? 'AI 运行中'
+      : tone === 'online'
+        ? '登录态正常'
+        : '登录已掉线或未登录，点击扫码'
+  }
+  const perSlot = statuses.map((st) => {
+    const label = st.accountName?.trim() || st.accountLabel?.trim() || st.slotId || '主账号'
+    const stateText =
+      st.state === 'ai_running' || st.state === 'syncing_to_ai' || st.state === 'pausing_ai'
+        ? 'AI执行中'
+        : st.state === 'intervention_required'
+          ? '待验证'
+          : resolvePlatformDotTone(st) === 'online'
+            ? '在线'
+            : '离线'
+    return `${label}(${stateText})`
+  })
+  const onlineCount = statuses.filter((st) => {
+    const t = resolvePlatformDotTone(st)
+    return t === 'online' || t === 'running'
+  }).length
+  return `${onlineCount}/${statuses.length} 在线 · ${perSlot.join('、')}`
 }
 
 export function resolveCommissionPlatformDotTone(
@@ -941,6 +1010,7 @@ export function installBotsPanelCalibrationBridge(
   let totalCandidateCount = 0
   let zhiyuAuthenticated: boolean | null = null
   const channelTones = new Map<PlatformId, PlatformDotTone>()
+  const channelSlotStatuses = new Map<PlatformId, Map<string, ChannelSessionStatus>>()
   let pollTimer: ReturnType<typeof setInterval> | null = null
   let sseSource: EventSource | null = null
 
@@ -1818,6 +1888,9 @@ export function installBotsPanelCalibrationBridge(
       } else if (tone === 'running') {
         dot.style.background = '#3b82f6'
         dot.style.opacity = '1'
+      } else if (tone === 'paused_risk') {
+        dot.style.background = '#f59e0b'
+        dot.style.opacity = '1'
       } else {
         dot.style.background = '#e5484d'
         dot.style.opacity = '0.95'
@@ -1832,13 +1905,22 @@ export function installBotsPanelCalibrationBridge(
       setDot('zhiyu', zhiyuAuthenticated ? 'online' : 'offline', zhiyuAuthenticated ? '已授权' : '未授权')
     }
     for (const p of ['liepin', 'boss', 'zhilian', '51job'] as const) {
-      const tone = channelTones.get(p) ?? 'offline'
+      const slotMap = channelSlotStatuses.get(p)
+      const slotList = slotMap ? [...slotMap.values()] : []
+      const tone =
+        slotList.length > 0
+          ? resolveAggregatedPlatformDotTone(slotList)
+          : (channelTones.get(p) ?? 'offline')
       const suffix =
-        tone === 'running'
-          ? 'AI 运行中'
-          : tone === 'online'
-            ? '登录态正常'
-            : '登录已掉线或未登录，点击扫码'
+        slotList.length > 0
+          ? formatAggregatedPlatformTooltip(slotList)
+          : tone === 'running'
+            ? 'AI 运行中'
+            : tone === 'paused_risk'
+              ? '待人工验证'
+              : tone === 'online'
+                ? '登录态正常'
+                : '登录已掉线或未登录，点击扫码'
       setDot(p, tone, suffix)
     }
 
@@ -1909,8 +1991,22 @@ export function installBotsPanelCalibrationBridge(
           .getChannels()
           .then((res) => {
             if (disposed) return
-            for (const st of res.statuses ?? []) {
-              channelTones.set(st.platform, resolvePlatformDotTone(st))
+            const list =
+              Array.isArray(res.slotStatuses) && res.slotStatuses.length > 0
+                ? res.slotStatuses
+                : (res.statuses ?? [])
+            const grouped = new Map<PlatformId, Map<string, ChannelSessionStatus>>()
+            for (const st of list) {
+              let perPlat = grouped.get(st.platform)
+              if (!perPlat) {
+                perPlat = new Map<string, ChannelSessionStatus>()
+                grouped.set(st.platform, perPlat)
+              }
+              perPlat.set(st.slotId ?? 'default', st)
+            }
+            for (const [plat, perPlat] of grouped.entries()) {
+              channelSlotStatuses.set(plat, perPlat)
+              channelTones.set(plat, resolveAggregatedPlatformDotTone([...perPlat.values()]))
             }
           })
           .catch(() => undefined)
@@ -2286,7 +2382,13 @@ export function installBotsPanelCalibrationBridge(
           renderBadgeAndDots()
         },
         onChannelStatusChanged: (st) => {
-          channelTones.set(st.platform, resolvePlatformDotTone(st))
+          let perPlat = channelSlotStatuses.get(st.platform)
+          if (!perPlat) {
+            perPlat = new Map<string, ChannelSessionStatus>()
+            channelSlotStatuses.set(st.platform, perPlat)
+          }
+          perPlat.set(st.slotId ?? 'default', st)
+          channelTones.set(st.platform, resolveAggregatedPlatformDotTone([...perPlat.values()]))
           renderBadgeAndDots()
         },
         onBeisenStatusChanged: (payload) => {

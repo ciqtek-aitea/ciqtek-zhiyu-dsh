@@ -56,12 +56,15 @@ export interface ArchiveOriginalResumeMeta {
   jobId?: string | null
   archivedAt?: string | null
   sourcingChannel?: SourcingChannel | null
+  accountId?: string | null
+  accountLabel?: string | null
 }
 
 export interface TalentPoolFilter {
   q?: string
   decision?: 'all' | CandidateDecision
   platform?: 'all' | PlatformId
+  accountId?: 'all' | string
   jobTitle?: string
   onlyWithOriginalResume?: boolean
   onlyWithAttachment?: boolean
@@ -92,6 +95,8 @@ export interface ArchiveVerifiedOriginalAttachmentInput {
   capturedAt?: string | null
   roundId?: string | null
   sourcingChannel?: SourcingChannel | null
+  accountId?: string | null
+  accountLabel?: string | null
 }
 
 export interface ArchiveVerifiedOriginalAttachmentResult {
@@ -102,8 +107,22 @@ export interface ArchiveVerifiedOriginalAttachmentResult {
 
 const KNOWN_PLATFORMS = new Set<PlatformId>(['liepin', 'boss', 'zhilian', '51job'])
 
-export function toPoolEntryKey(platform: PlatformId, uid: string): string {
+export function toPoolEntryKey(
+  platform: PlatformId,
+  uid: string,
+  accountId?: string | null
+): string {
   const cleanUid = uid.trim()
+  const cleanAccount = typeof accountId === 'string' ? accountId.trim() : ''
+  const isSecondary = cleanAccount.length > 0 && cleanAccount !== 'default'
+  if (isSecondary) {
+    const secondaryPrefix = `${platform}:${cleanAccount}:`
+    if (cleanUid.startsWith(secondaryPrefix)) return cleanUid
+    const stripped = cleanUid.startsWith(`${platform}:`)
+      ? cleanUid.slice(platform.length + 1)
+      : cleanUid
+    return `${secondaryPrefix}${stripped}`
+  }
   const prefix = `${platform}:`
   if (cleanUid.startsWith(prefix)) return cleanUid
   return `${prefix}${cleanUid}`
@@ -1094,6 +1113,8 @@ function buildIndexEntryFromProfile(
     uid: profile.uid,
     dirName,
     platform: profile.platform,
+    ...(profile.accountId ? { accountId: profile.accountId } : {}),
+    ...(profile.accountLabel ? { accountLabel: profile.accountLabel } : {}),
     candidateRef: profile.candidateRef,
     candidateId: profile.candidateId,
     resumeId: profile.resumeId,
@@ -1813,6 +1834,7 @@ export class TalentPoolStore {
     index: TalentPoolIndexFile,
     hints: {
       platform?: PlatformId
+      accountId?: string | null
       uid?: string | null
       candidateRef?: string | null
       candidateId?: string | null
@@ -1821,9 +1843,18 @@ export class TalentPoolStore {
     }
   ): string | null {
     const plat = hints.platform
-    const pairs = Object.entries(index.entries).filter(
-      ([, entry]) => !plat || entry.platform === plat
-    )
+    const requestedAccScope =
+      hints.accountId !== undefined
+        ? (typeof hints.accountId === 'string' && hints.accountId.trim() ? hints.accountId.trim() : 'default')
+        : null
+    const pairs = Object.entries(index.entries).filter(([, entry]) => {
+      if (plat && entry.platform !== plat) return false
+      if (requestedAccScope !== null) {
+        const entryAcc = entry.accountId?.trim() || 'default'
+        if (entryAcc !== requestedAccScope) return false
+      }
+      return true
+    })
 
     const findBestAliasMatch = (
       alias: string | null | undefined,
@@ -2076,18 +2107,26 @@ export class TalentPoolStore {
       }
 
       const index = await this.readIndex()
+      const incomingAccountId = asNonEmptyString(input.accountId)
+      const incomingAccountLabel = asNonEmptyString(input.accountLabel)
       const matchedKey = this.findMatchingEntryKeyInIndex(index, {
         platform,
+        accountId: incomingAccountId ?? undefined,
         uid: rawUid,
         name: asNonEmptyString(input.name)
       })
       const matchedEntry = matchedKey ? index.entries[matchedKey] : undefined
       const canonicalUid = matchedEntry?.uid ?? rawUid
-      const entryKey = toPoolEntryKey(platform, canonicalUid)
+      const resolvedAccountId = incomingAccountId ?? matchedEntry?.accountId ?? null
+      const entryKey = toPoolEntryKey(platform, canonicalUid, resolvedAccountId)
       const existingEntry = index.entries[entryKey] ?? matchedEntry
       const dirName =
         existingEntry?.dirName ??
-        toSafeTalentDirName(platform === 'liepin' ? canonicalUid : entryKey)
+        toSafeTalentDirName(
+          platform === 'liepin' && (!resolvedAccountId || resolvedAccountId === 'default')
+            ? canonicalUid
+            : entryKey
+        )
       const candidateDir = path.join(this.getRootDir(), 'candidates', dirName)
       await ensureDir0700(candidateDir)
 
@@ -2125,6 +2164,10 @@ export class TalentPoolStore {
         ? {
             ...existingProfile,
             platform,
+            ...(resolvedAccountId ? { accountId: resolvedAccountId } : {}),
+            ...(incomingAccountLabel ?? existingProfile.accountLabel
+              ? { accountLabel: incomingAccountLabel ?? existingProfile.accountLabel }
+              : {}),
             name:
               existingProfile.name &&
               existingProfile.name !== canonicalUid &&
@@ -2141,6 +2184,8 @@ export class TalentPoolStore {
             schemaVersion: 1,
             uid: canonicalUid,
             platform,
+            ...(resolvedAccountId ? { accountId: resolvedAccountId } : {}),
+            ...(incomingAccountLabel ? { accountLabel: incomingAccountLabel } : {}),
             candidateRef: null,
             candidateId: null,
             resumeId: null,
@@ -2244,8 +2289,11 @@ export class TalentPoolStore {
         ? extractStructuredOriginalResume(resumeDetailVo, intentionVo, resumeBrightRiskVo)
         : genericExtracted.structured
 
+    const metaAccountId = asNonEmptyString(meta.accountId)
+    const metaAccountLabel = asNonEmptyString(meta.accountLabel)
     const matchedKey = this.findMatchingEntryKeyInIndex(index, {
       platform,
+      accountId: metaAccountId ?? undefined,
       uid:
         asNonEmptyString(meta.uid) ??
         (encodeUsercId ? `user:${encodeUsercId}` : null) ??
@@ -2269,13 +2317,18 @@ export class TalentPoolStore {
 
     if (!canonicalUid) return null
 
-    const entryKey = toPoolEntryKey(platform, canonicalUid)
+    const resolvedAccountId = metaAccountId ?? matchedEntry?.accountId ?? null
+    const entryKey = toPoolEntryKey(platform, canonicalUid, resolvedAccountId)
     const directEntry = index.entries[entryKey]
     const stubEntry = matchedKey && matchedKey !== entryKey ? matchedEntry : undefined
     const existingEntry = directEntry ?? (matchedEntry?.uid === canonicalUid ? matchedEntry : undefined)
     const dirName =
       existingEntry?.dirName ??
-      toSafeTalentDirName(platform === 'liepin' ? canonicalUid : entryKey)
+      toSafeTalentDirName(
+        platform === 'liepin' && (!resolvedAccountId || resolvedAccountId === 'default')
+          ? canonicalUid
+          : entryKey
+      )
     const candidateDir = path.join(this.getRootDir(), 'candidates', dirName)
     await ensureDir0700(candidateDir)
 
@@ -2352,6 +2405,10 @@ export class TalentPoolStore {
       ? {
           ...existingProfile,
           platform,
+          ...(resolvedAccountId ? { accountId: resolvedAccountId } : {}),
+          ...(metaAccountLabel ?? existingProfile.accountLabel
+            ? { accountLabel: metaAccountLabel ?? existingProfile.accountLabel }
+            : {}),
           candidateRef: candidateRef ?? existingProfile.candidateRef,
           candidateId: candidateId ?? existingProfile.candidateId,
           resumeId: resumeId ?? existingProfile.resumeId,
@@ -2379,6 +2436,8 @@ export class TalentPoolStore {
           schemaVersion: 1,
           uid: canonicalUid,
           platform,
+          ...(resolvedAccountId ? { accountId: resolvedAccountId } : {}),
+          ...(metaAccountLabel ? { accountLabel: metaAccountLabel } : {}),
           candidateRef,
           candidateId,
           resumeId,
@@ -2662,14 +2721,21 @@ export class TalentPoolStore {
         candidate.uid ||
         existingEntry?.uid ||
         ''
-      const entryKey = toPoolEntryKey(candidatePlatform, uid)
+      const candidateAccountId = asNonEmptyString(candidate.accountId) ?? existingEntry?.accountId ?? null
+      const candidateAccountLabel =
+        asNonEmptyString(candidate.accountLabel) ?? existingEntry?.accountLabel ?? null
+      const entryKey = toPoolEntryKey(candidatePlatform, uid, candidateAccountId)
       const inferredAliasRef =
         candidate.uid && candidate.uid !== uid && !isCanonicalUserUid(candidate.uid)
           ? candidate.uid
           : null
       const dirName =
         existingEntry?.dirName ??
-        toSafeTalentDirName(candidatePlatform === 'liepin' ? uid : entryKey)
+        toSafeTalentDirName(
+          candidatePlatform === 'liepin' && (!candidateAccountId || candidateAccountId === 'default')
+            ? uid
+            : entryKey
+        )
       const candidateDir = path.join(this.getRootDir(), 'candidates', dirName)
       await ensureDir0700(candidateDir)
 
@@ -2730,6 +2796,8 @@ export class TalentPoolStore {
         schemaVersion: 1,
         uid,
         platform: round.platform,
+        ...(candidateAccountId ? { accountId: candidateAccountId } : {}),
+        ...(candidateAccountLabel ? { accountLabel: candidateAccountLabel } : {}),
         candidateRef:
           archivedResume?.candidateRef ?? existingProfile?.candidateRef ?? inferredAliasRef ?? null,
         candidateId: archivedResume?.candidateId ?? existingProfile?.candidateId ?? null,
@@ -2978,17 +3046,40 @@ export class TalentPoolStore {
       let roundsScanned = 0
       let candidatesUpdated = 0
 
-      // 1. Read-only SQLite ledger scan (zero network, graceful skip if missing)
-      const ledgerPath = this.getLedgerFilePath()
-      let ledgerExists = false
+      // 1. Read-only SQLite ledger scan across default workspace + all active secondary account workspaces
+      const ledgerTargets: Array<{
+        ledgerPath: string
+        accountId: string | null
+        accountLabel: string | null
+      }> = [{ ledgerPath: this.getLedgerFilePath(), accountId: null, accountLabel: null }]
       try {
-        const stat = await fs.stat(ledgerPath)
-        ledgerExists = stat.isFile()
+        const liepinSlots = await this.configStore.listPlatformAccountSlots('liepin')
+        for (const slot of liepinSlots) {
+          if (slot.accountId === 'default') continue
+          const slotLedger = path.join(slot.workspaceDir, '招聘档案', 'liepin', 'liepin-ledger.sqlite')
+          if (!ledgerTargets.some((t) => t.ledgerPath === slotLedger)) {
+            ledgerTargets.push({
+              ledgerPath: slotLedger,
+              accountId: slot.accountId,
+              accountLabel: slot.label
+            })
+          }
+        }
       } catch {
-        ledgerExists = false
+        // Fallback to primary ledger only
       }
 
-      if (ledgerExists) {
+      for (const target of ledgerTargets) {
+        const ledgerPath = target.ledgerPath
+        let ledgerExists = false
+        try {
+          const stat = await fs.stat(ledgerPath)
+          ledgerExists = stat.isFile()
+        } catch {
+          ledgerExists = false
+        }
+        if (!ledgerExists) continue
+
         ledgerFound = true
         let db: DatabaseSync | null = null
         try {
@@ -3010,7 +3101,6 @@ export class TalentPoolStore {
           ) => {
             if (!id || !channel) return
             const prev = liepinSourceById.get(id)
-            // Prefer discovery source (`recommend`/`search`) over follow-up `conversations` (`im`)
             if (!prev || (prev === 'im' && channel !== 'im')) {
               liepinSourceById.set(id, channel)
             }
@@ -3160,6 +3250,8 @@ export class TalentPoolStore {
               const archived = await this.archiveOriginalResumeUnlocked(index, resultObj, {
                 uid: resolvedUid,
                 platform: 'liepin',
+                accountId: target.accountId,
+                accountLabel: target.accountLabel,
                 candidateRef,
                 requestId: row.request_id,
                 jobId: asNonEmptyString(inputObj?.jobId) ?? asNonEmptyString(resultData.jobId),
@@ -3172,9 +3264,11 @@ export class TalentPoolStore {
             }
           }
 
-          // Backfill Liepin sourcingChannel onto existing index entries from liepin-ledger.sqlite
+          // Backfill Liepin sourcingChannel onto existing index entries matching this ledger's account scope
+          const targetAccScope = target.accountId ?? 'default'
           for (const [entryKey, entry] of Object.entries(index.entries)) {
             if (entry.platform !== 'liepin' || entry.sourcingChannel) continue
+            if ((entry.accountId?.trim() || 'default') !== targetAccScope) continue
             const matchedSource =
               liepinSourceById.get(entry.uid) ??
               (entry.candidateRef ? liepinSourceById.get(entry.candidateRef) : undefined) ??
@@ -3319,6 +3413,12 @@ export class TalentPoolStore {
     for (const entry of allEntries) {
       if (filter.platform && filter.platform !== 'all' && entry.platform !== filter.platform) {
         continue
+      }
+      if (filter.accountId && filter.accountId !== 'all') {
+        const entryAcc = entry.accountId?.trim() || 'default'
+        if (entryAcc !== filter.accountId) {
+          continue
+        }
       }
       if (filter.decision && filter.decision !== 'all' && entry.latestDecision !== filter.decision) {
         continue

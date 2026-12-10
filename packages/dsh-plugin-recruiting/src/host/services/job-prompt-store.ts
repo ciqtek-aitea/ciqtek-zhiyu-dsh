@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto'
 import fs from 'node:fs/promises'
 import path from 'node:path'
+import { DEFAULT_ACCOUNT_SLOT_ID } from '../../shared/channels.js'
 import { jobPromptFileSchema, upsertJobPromptInputSchema } from '../../shared/schemas.js'
 import type {
   ArchivedJobSnapshot,
@@ -31,6 +32,9 @@ export interface UpsertJobPromptParams {
   calibrationStatus?: JobCalibrationStatus
   revisionSummary?: string
   feedbackCount?: number
+  accountId?: string | null
+  accountLabel?: string | null
+  accountName?: string | null
 }
 
 const MAX_REVISIONS_PER_JOB = 15
@@ -110,12 +114,27 @@ export interface ResolveJobPromptQuery {
   platform?: JobPromptPlatform
   jobId?: string | null
   jobTitle?: string | null
+  accountId?: string | null
 }
 
 export interface LiveJobDiscoveryItem {
   platform?: JobPromptPlatform
   jobId?: string | null
   jobTitle: string
+  accountId?: string | null
+  accountLabel?: string | null
+  accountName?: string | null
+}
+
+export interface ReconcileLiveJobsOptions {
+  accountId?: string | null
+  accountLabel?: string | null
+  accountName?: string | null
+}
+
+export function normalizeJobAccountScope(accountId?: string | null): string {
+  const trimmed = typeof accountId === 'string' ? accountId.trim() : ''
+  return trimmed.length > 0 ? trimmed : DEFAULT_ACCOUNT_SLOT_ID
 }
 
 function asRecord(value: unknown): Record<string, unknown> | null {
@@ -240,11 +259,17 @@ export function normalizeJobTitleForMatch(title: string | null | undefined): str
 export function buildJobPromptKey(
   platform: JobPromptPlatform,
   jobId: string | null | undefined,
-  jobTitle: string
+  jobTitle: string,
+  accountId?: string | null
 ): string {
   const cleanId = (jobId ?? '').trim()
+  const accScope = normalizeJobAccountScope(accountId)
+  const scopedPrefix =
+    platform !== 'all' && accScope !== DEFAULT_ACCOUNT_SLOT_ID
+      ? `${platform}@${accScope}`
+      : platform
   if (cleanId) {
-    return `${platform}:${cleanId}`
+    return `${scopedPrefix}:${cleanId}`
   }
   const normalized = normalizeJobTitleForMatch(jobTitle)
   const slug = normalized
@@ -252,7 +277,7 @@ export function buildJobPromptKey(
     .replace(/^-+|-+$/g, '')
     .slice(0, 64)
   const hash = createHash('sha256').update(normalized || jobTitle).digest('hex').slice(0, 8)
-  return `${platform}:title:${slug || 'job'}-${hash}`
+  return `${scopedPrefix}:title:${slug || 'job'}-${hash}`
 }
 
 function sanitizeExplicitJobKey(rawKey: string): string {
@@ -349,11 +374,18 @@ export class JobPromptStore {
     await atomicWriteJson0600(this.getFilePath(), payload)
   }
 
-  async list(platform?: JobPromptPlatform): Promise<JobPromptRecord[]> {
+  async list(platform?: JobPromptPlatform, accountId?: string): Promise<JobPromptRecord[]> {
     const data = await this.readFile()
-    const items = platform
+    let items = platform
       ? data.items.filter((item) => platformMatches(item.platform, platform))
       : data.items
+    if (accountId && accountId.trim()) {
+      const targetScope = normalizeJobAccountScope(accountId)
+      items = items.filter(
+        (item) =>
+          item.platform === 'all' || normalizeJobAccountScope(item.accountId) === targetScope
+      )
+    }
     return [...items].sort((a, b) => Date.parse(b.updatedAt) - Date.parse(a.updatedAt))
   }
 
@@ -376,12 +408,19 @@ export class JobPromptStore {
       ...(params.platformKeywords !== undefined ? { platformKeywords: params.platformKeywords } : {}),
       ...(params.calibrationStatus !== undefined ? { calibrationStatus: params.calibrationStatus } : {}),
       ...(params.revisionSummary !== undefined ? { revisionSummary: params.revisionSummary } : {}),
-      ...(params.feedbackCount !== undefined ? { feedbackCount: params.feedbackCount } : {})
+      ...(params.feedbackCount !== undefined ? { feedbackCount: params.feedbackCount } : {}),
+      ...(params.accountId !== undefined ? { accountId: params.accountId } : {}),
+      ...(params.accountLabel !== undefined ? { accountLabel: params.accountLabel } : {}),
+      ...(params.accountName !== undefined ? { accountName: params.accountName } : {})
     })
+
+    const effectiveAccountId =
+      validated.platform === 'all' ? null : (validated.accountId ?? null)
+    const effectiveAccountScope = normalizeJobAccountScope(effectiveAccountId)
 
     const jobKey = params.jobKey?.trim()
       ? sanitizeExplicitJobKey(params.jobKey)
-      : buildJobPromptKey(validated.platform, validated.jobId, validated.jobTitle)
+      : buildJobPromptKey(validated.platform, validated.jobId, validated.jobTitle, effectiveAccountId)
 
     return this.runSerialized(async () => {
       const file = await this.readFile()
@@ -392,6 +431,7 @@ export class JobPromptStore {
         (arch) =>
           arch.jobKey === jobKey ||
           (arch.platform === validated.platform &&
+            normalizeJobAccountScope(arch.accountId) === effectiveAccountScope &&
             ((validated.jobId && arch.jobId === validated.jobId) ||
               (!validated.jobId && normalizeJobTitleForMatch(arch.jobTitle) === normTitle)))
       )
@@ -402,6 +442,24 @@ export class JobPromptStore {
           : matchingArchived?.jobStatus ?? 'unknown'
       const inheritedLastSeen =
         existingItem?.lastSeenOnlineAt ?? matchingArchived?.lastSeenOnlineAt ?? null
+      const resolvedAccountId =
+        validated.platform === 'all'
+          ? null
+          : (effectiveAccountId ?? existingItem?.accountId ?? matchingArchived?.accountId ?? null)
+      const resolvedAccountLabel =
+        validated.platform === 'all'
+          ? null
+          : (validated.accountLabel ??
+            existingItem?.accountLabel ??
+            matchingArchived?.accountLabel ??
+            null)
+      const resolvedAccountName =
+        validated.platform === 'all'
+          ? null
+          : (validated.accountName ??
+            existingItem?.accountName ??
+            matchingArchived?.accountName ??
+            null)
 
       const nextKeywords =
         params.platformKeywords !== undefined
@@ -481,7 +539,10 @@ export class JobPromptStore {
         calibrationStatus: nextCalibrationStatus,
         version: nextVersion,
         ...(nextRevisions.length > 0 ? { revisions: nextRevisions } : {}),
-        calibratedAt: nextCalibratedAt
+        calibratedAt: nextCalibratedAt,
+        ...(resolvedAccountId ? { accountId: resolvedAccountId } : {}),
+        ...(resolvedAccountLabel ? { accountLabel: resolvedAccountLabel } : {}),
+        ...(resolvedAccountName ? { accountName: resolvedAccountName } : {})
       }
 
       const nextItems = file.items.filter((item) => item.jobKey !== jobKey)
@@ -562,121 +623,201 @@ export class JobPromptStore {
   }
 
   /**
-   * Reconciles a freshly pulled live active job list for a platform against persisted `archivedJobs`
-   * and saved `items`.
-   * - Jobs present in `liveJobs` are marked `active` with `lastSeenOnlineAt = now` (NEVER overwriting `prompt`).
-   * - Previously known jobs of that platform absent from `liveJobs` are NEVER deleted; they are marked `offline`.
-   * - Previously `offline` jobs that reappear in `liveJobs` automatically transition back to `active`.
+   * Reconciles a freshly pulled live active job list strictly scoped by `(platform, accountId)`
+   * against persisted `archivedJobs` and saved `items`.
+   * - Syncing `boss:default` ONLY marks missing `boss:default` jobs offline; it NEVER marks
+   *   `boss:slot-2` jobs offline!
+   * - Persists `accountId`, `accountLabel`, `accountName` on every reconciled record.
    */
   async reconcileLiveJobs(
     platform: JobPromptPlatform,
-    liveJobs: readonly LiveJobDiscoveryItem[]
+    liveJobs: readonly LiveJobDiscoveryItem[],
+    options: ReconcileLiveJobsOptions = {}
   ): Promise<ReconcileLiveJobsResult> {
     return this.runSerialized(async () => {
       const file = await this.readFile()
       const nowIso = new Date().toISOString()
 
-      const cleanLive: Array<{ jobId: string | null; jobTitle: string; normTitle: string }> = []
-      const liveIds = new Set<string>()
-      const liveNormTitles = new Set<string>()
+      const hasExplicitOptionAccount =
+        typeof options.accountId === 'string' && options.accountId.trim().length > 0
+      const defaultTargetScope = normalizeJobAccountScope(options.accountId)
+
+      interface ScopedLiveBucket {
+        accountScope: string
+        accountLabel: string | null
+        accountName: string | null
+        jobs: Array<{
+          jobId: string | null
+          jobTitle: string
+          normTitle: string
+          accountLabel: string | null
+          accountName: string | null
+        }>
+        liveIds: Set<string>
+        liveNormTitles: Set<string>
+      }
+
+      const buckets = new Map<string, ScopedLiveBucket>()
+      const getOrCreateBucket = (
+        scope: string,
+        accountLabel?: string | null,
+        accountName?: string | null
+      ): ScopedLiveBucket => {
+        let bucket = buckets.get(scope)
+        if (!bucket) {
+          bucket = {
+            accountScope: scope,
+            accountLabel: accountLabel ?? null,
+            accountName: accountName ?? null,
+            jobs: [],
+            liveIds: new Set<string>(),
+            liveNormTitles: new Set<string>()
+          }
+          buckets.set(scope, bucket)
+        } else {
+          if (!bucket.accountLabel && accountLabel) bucket.accountLabel = accountLabel
+          if (!bucket.accountName && accountName) bucket.accountName = accountName
+        }
+        return bucket
+      }
+
+      if (hasExplicitOptionAccount || liveJobs.length === 0) {
+        getOrCreateBucket(defaultTargetScope, options.accountLabel ?? null, options.accountName ?? null)
+      }
 
       for (const live of liveJobs) {
         const cleanTitle = live.jobTitle.trim()
         const cleanId = (live.jobId ?? '').trim() || null
         if (!cleanTitle) continue
         const normTitle = normalizeJobTitleForMatch(cleanTitle)
-        cleanLive.push({ jobId: cleanId, jobTitle: cleanTitle, normTitle })
-        if (cleanId) liveIds.add(cleanId)
-        if (normTitle) liveNormTitles.add(normTitle)
+        const itemScope = hasExplicitOptionAccount
+          ? defaultTargetScope
+          : normalizeJobAccountScope(live.accountId)
+        const itemLabel = live.accountLabel ?? options.accountLabel ?? null
+        const itemName = live.accountName ?? options.accountName ?? null
+        const bucket = getOrCreateBucket(itemScope, itemLabel, itemName)
+        bucket.jobs.push({
+          jobId: cleanId,
+          jobTitle: cleanTitle,
+          normTitle,
+          accountLabel: itemLabel,
+          accountName: itemName
+        })
+        if (cleanId) bucket.liveIds.add(cleanId)
+        if (normTitle) bucket.liveNormTitles.add(normTitle)
       }
 
       const nextArchived: ArchivedJobSnapshot[] = file.archivedJobs.map((entry) => ({ ...entry }))
       const nextItems: JobPromptRecord[] = file.items.map((entry) => ({ ...entry }))
 
-      // 1. Mark all live jobs active in archivedJobs and update matching saved items without touching prompts
-      for (const live of cleanLive) {
-        const liveKey = buildJobPromptKey(platform, live.jobId, live.jobTitle)
+      for (const bucket of buckets.values()) {
+        const accScope = bucket.accountScope
+        // 1. Mark all live jobs active in archivedJobs and matching saved items strictly within (platform, accScope)
+        for (const live of bucket.jobs) {
+          const liveKey = buildJobPromptKey(platform, live.jobId, live.jobTitle, accScope)
 
-        // Match in archivedJobs
-        const archIdx = nextArchived.findIndex(
-          (a) =>
-            a.platform === platform &&
-            ((live.jobId && a.jobId === live.jobId) ||
-              (!a.jobId && normalizeJobTitleForMatch(a.jobTitle) === live.normTitle) ||
-              a.jobKey === liveKey)
-        )
-        if (archIdx >= 0) {
-          const prev = nextArchived[archIdx]
-          nextArchived[archIdx] = {
-            ...prev,
-            jobKey: live.jobId ? buildJobPromptKey(platform, live.jobId, live.jobTitle) : prev.jobKey,
-            jobId: live.jobId ?? prev.jobId,
-            jobTitle: live.jobTitle,
-            jobStatus: 'active',
-            lastSeenOnlineAt: nowIso
+          const archIdx = nextArchived.findIndex(
+            (a) =>
+              a.platform === platform &&
+              normalizeJobAccountScope(a.accountId) === accScope &&
+              ((live.jobId && a.jobId === live.jobId) ||
+                (!a.jobId && normalizeJobTitleForMatch(a.jobTitle) === live.normTitle) ||
+                a.jobKey === liveKey)
+          )
+          if (archIdx >= 0) {
+            const prev = nextArchived[archIdx]
+            nextArchived[archIdx] = {
+              ...prev,
+              jobKey: live.jobId
+                ? buildJobPromptKey(platform, live.jobId, live.jobTitle, accScope)
+                : prev.jobKey,
+              jobId: live.jobId ?? prev.jobId,
+              jobTitle: live.jobTitle,
+              jobStatus: 'active',
+              lastSeenOnlineAt: nowIso,
+              accountId: accScope,
+              ...(live.accountLabel ?? prev.accountLabel
+                ? { accountLabel: live.accountLabel ?? prev.accountLabel }
+                : {}),
+              ...(live.accountName ?? prev.accountName
+                ? { accountName: live.accountName ?? prev.accountName }
+                : {})
+            }
+          } else {
+            nextArchived.push({
+              jobKey: liveKey,
+              platform,
+              jobId: live.jobId,
+              jobTitle: live.jobTitle,
+              jobStatus: 'active',
+              firstSeenAt: nowIso,
+              lastSeenOnlineAt: nowIso,
+              accountId: accScope,
+              ...(live.accountLabel ? { accountLabel: live.accountLabel } : {}),
+              ...(live.accountName ? { accountName: live.accountName } : {})
+            })
           }
-        } else {
-          nextArchived.push({
-            jobKey: liveKey,
-            platform,
-            jobId: live.jobId,
-            jobTitle: live.jobTitle,
-            jobStatus: 'active',
-            firstSeenAt: nowIso,
-            lastSeenOnlineAt: nowIso
-          })
+
+          for (let i = 0; i < nextItems.length; i += 1) {
+            const item = nextItems[i]
+            if (item.platform !== platform) continue
+            if (normalizeJobAccountScope(item.accountId) !== accScope) continue
+            const matchedById = Boolean(live.jobId && item.jobId === live.jobId)
+            const matchedByTitleOnly =
+              !item.jobId && normalizeJobTitleForMatch(item.jobTitle) === live.normTitle
+            if (matchedById || matchedByTitleOnly) {
+              nextItems[i] = {
+                ...item,
+                jobId: item.jobId ?? live.jobId,
+                jobTitle: live.jobTitle,
+                jobStatus: 'active',
+                lastSeenOnlineAt: nowIso,
+                accountId: accScope,
+                ...(live.accountLabel ?? item.accountLabel
+                  ? { accountLabel: live.accountLabel ?? item.accountLabel }
+                  : {}),
+                ...(live.accountName ?? item.accountName
+                  ? { accountName: live.accountName ?? item.accountName }
+                  : {})
+              }
+            }
+          }
         }
 
-        // Match in saved items (preserve prompt & jobKey)
+        // 2. Mark archivedJobs of THIS (platform, accScope) missing from liveJobs as 'offline' (NEVER touch other accounts!)
+        for (let i = 0; i < nextArchived.length; i += 1) {
+          const entry = nextArchived[i]
+          if (entry.platform !== platform) continue
+          if (normalizeJobAccountScope(entry.accountId) !== accScope) continue
+          const stillLive = entry.jobId
+            ? bucket.liveIds.has(entry.jobId)
+            : bucket.liveNormTitles.has(normalizeJobTitleForMatch(entry.jobTitle))
+          if (!stillLive) {
+            nextArchived[i] = {
+              ...entry,
+              jobStatus: 'offline'
+            }
+          }
+        }
+
+        // 3. Mark saved items of THIS (platform, accScope) missing from liveJobs as 'offline' (NEVER touch other accounts!)
         for (let i = 0; i < nextItems.length; i += 1) {
           const item = nextItems[i]
           if (item.platform !== platform) continue
-          const matchedById = Boolean(live.jobId && item.jobId === live.jobId)
-          const matchedByTitleOnly =
-            !item.jobId && normalizeJobTitleForMatch(item.jobTitle) === live.normTitle
-          if (matchedById || matchedByTitleOnly) {
-            nextItems[i] = {
-              ...item,
-              jobId: item.jobId ?? live.jobId,
-              jobTitle: live.jobTitle,
-              jobStatus: 'active',
-              lastSeenOnlineAt: nowIso
+          if (normalizeJobAccountScope(item.accountId) !== accScope) continue
+          if (item.jobId) {
+            if (!bucket.liveIds.has(item.jobId)) {
+              nextItems[i] = {
+                ...item,
+                jobStatus: 'offline'
+              }
             }
-          }
-        }
-      }
-
-      // 2. Mark archivedJobs of this platform missing from liveJobs as 'offline' (NEVER delete)
-      for (let i = 0; i < nextArchived.length; i += 1) {
-        const entry = nextArchived[i]
-        if (entry.platform !== platform) continue
-        const stillLive = entry.jobId
-          ? liveIds.has(entry.jobId)
-          : liveNormTitles.has(normalizeJobTitleForMatch(entry.jobTitle))
-        if (!stillLive) {
-          nextArchived[i] = {
-            ...entry,
-            jobStatus: 'offline'
-          }
-        }
-      }
-
-      // 3. Mark saved items of this platform with jobId (or previously active) missing from liveJobs as 'offline' (NEVER delete)
-      for (let i = 0; i < nextItems.length; i += 1) {
-        const item = nextItems[i]
-        if (item.platform !== platform) continue
-        if (item.jobId) {
-          if (!liveIds.has(item.jobId)) {
-            nextItems[i] = {
-              ...item,
-              jobStatus: 'offline'
-            }
-          }
-        } else if (item.jobStatus === 'active') {
-          if (!liveNormTitles.has(normalizeJobTitleForMatch(item.jobTitle))) {
-            nextItems[i] = {
-              ...item,
-              jobStatus: 'offline'
+          } else if (item.jobStatus === 'active') {
+            if (!bucket.liveNormTitles.has(normalizeJobTitleForMatch(item.jobTitle))) {
+              nextItems[i] = {
+                ...item,
+                jobStatus: 'offline'
+              }
             }
           }
         }
@@ -689,11 +830,18 @@ export class JobPromptStore {
         archivedJobs: nextArchived
       })
 
+      const reconciledScopes = new Set(buckets.keys())
       const activeCount = nextArchived.filter(
-        (a) => a.platform === platform && a.jobStatus === 'active'
+        (a) =>
+          a.platform === platform &&
+          reconciledScopes.has(normalizeJobAccountScope(a.accountId)) &&
+          a.jobStatus === 'active'
       ).length
       const offlineCount = nextArchived.filter(
-        (a) => a.platform === platform && a.jobStatus === 'offline'
+        (a) =>
+          a.platform === platform &&
+          reconciledScopes.has(normalizeJobAccountScope(a.accountId)) &&
+          a.jobStatus === 'offline'
       ).length
 
       return {
@@ -705,10 +853,10 @@ export class JobPromptStore {
   }
 
   /**
-   * Resolves the best matching saved job prompt with strict priority:
-   * 1. Exact `(platform, jobId)` -> fallback `('all', jobId)`
-   * 2. Exact `(platform, normalizedJobTitle)` -> fallback `('all', normalizedJobTitle)`
-   * A record whose `prompt.trim() === ''` is treated as unconfigured (`hasPrompt: false`).
+   * Resolves the best matching saved job prompt with strict per-account isolation (Plan A):
+   * 1. Exact `(platform, accountId, jobId)` -> fallback `('all', jobId)`
+   * 2. Exact `(platform, accountId, normalizedJobTitle)` -> fallback `('all', normalizedJobTitle)`
+   * NEVER cross-reads another concrete account's JD on the same platform!
    */
   async resolveForJob(query: ResolveJobPromptQuery): Promise<JobPromptResolveResult> {
     const cleanId = (query.jobId ?? '').trim()
@@ -718,6 +866,7 @@ export class JobPromptStore {
     }
 
     const platform = query.platform
+    const targetAccScope = normalizeJobAccountScope(query.accountId)
     const items = await this.list()
 
     const pickValid = (candidate: JobPromptRecord | undefined): JobPromptResolveResult | null => {
@@ -728,12 +877,13 @@ export class JobPromptStore {
       return { hasPrompt: true, matched: assembleJobPromptForPlatform(candidate, platform) }
     }
 
-    // Priority 1: jobId exact match (platform-specific first, then 'all')
+    const matchesPlatformAccount = (item: JobPromptRecord): boolean =>
+      item.platform === platform && normalizeJobAccountScope(item.accountId) === targetAccScope
+
+    // Priority 1: jobId exact match (platform + accountId first, then shared 'all')
     if (cleanId) {
       if (platform && platform !== 'all') {
-        const exactPlatformId = items.find(
-          (i) => i.platform === platform && i.jobId === cleanId
-        )
+        const exactPlatformId = items.find((i) => matchesPlatformAccount(i) && i.jobId === cleanId)
         const picked = pickValid(exactPlatformId)
         if (picked) return picked
 
@@ -741,18 +891,22 @@ export class JobPromptStore {
         const pickedAll = pickValid(allPlatformId)
         if (pickedAll) return pickedAll
       } else {
-        const anyId = items.find((i) => i.jobId === cleanId)
+        const anyId = items.find(
+          (i) =>
+            i.jobId === cleanId &&
+            (query.accountId ? normalizeJobAccountScope(i.accountId) === targetAccScope || i.platform === 'all' : true)
+        )
         const picked = pickValid(anyId)
         if (picked) return picked
       }
     }
 
-    // Priority 2: normalized jobTitle exact match (platform-specific first, then 'all'; prefer title-only records when jobId differs)
+    // Priority 2: normalized jobTitle exact match (platform + accountId first, then shared 'all')
     if (normTitle) {
       if (platform && platform !== 'all') {
         const exactPlatformTitleOnly = items.find(
           (i) =>
-            i.platform === platform &&
+            matchesPlatformAccount(i) &&
             !i.jobId &&
             normalizeJobTitleForMatch(i.jobTitle) === normTitle
         )
@@ -760,7 +914,7 @@ export class JobPromptStore {
         if (pickedTitleOnly) return pickedTitleOnly
 
         const exactPlatformTitle = items.find(
-          (i) => i.platform === platform && normalizeJobTitleForMatch(i.jobTitle) === normTitle
+          (i) => matchesPlatformAccount(i) && normalizeJobTitleForMatch(i.jobTitle) === normTitle
         )
         const picked = pickValid(exactPlatformTitle)
         if (picked) return picked
@@ -781,12 +935,19 @@ export class JobPromptStore {
         if (pickedAll) return pickedAll
       } else {
         const anyTitleOnly = items.find(
-          (i) => !i.jobId && normalizeJobTitleForMatch(i.jobTitle) === normTitle
+          (i) =>
+            !i.jobId &&
+            normalizeJobTitleForMatch(i.jobTitle) === normTitle &&
+            (query.accountId ? normalizeJobAccountScope(i.accountId) === targetAccScope || i.platform === 'all' : true)
         )
         const pickedTitleOnly = pickValid(anyTitleOnly)
         if (pickedTitleOnly) return pickedTitleOnly
 
-        const anyTitle = items.find((i) => normalizeJobTitleForMatch(i.jobTitle) === normTitle)
+        const anyTitle = items.find(
+          (i) =>
+            normalizeJobTitleForMatch(i.jobTitle) === normTitle &&
+            (query.accountId ? normalizeJobAccountScope(i.accountId) === targetAccScope || i.platform === 'all' : true)
+        )
         const picked = pickValid(anyTitle)
         if (picked) return picked
       }
@@ -796,55 +957,69 @@ export class JobPromptStore {
   }
 
   /**
-   * Aggregates unique discoverable jobs across:
-   * 1. Saved job prompts (`source: 'saved'`)
-   * 2. Optional live Liepin active jobs (`source: 'live_liepin'`)
-   * 3. Archived historical synced jobs (`source: 'archived'`, retains offline jobs even without prompts)
-   * 4. Local TalentPoolStore evaluated jobs (`source: 'talent_pool'`)
-   *
-   * Ordering: `active` (configured prompts first) -> `unknown` -> `offline` (retained permanently).
+   * Aggregates unique discoverable jobs across saved prompts, live platform jobs, archived jobs,
+   * and local TalentPoolStore jobs — preserving strict per-account separation (Plan A).
    */
   async listAvailableJobs(
     options: {
       talentPoolStore?: TalentPoolStore
       liveJobs?: readonly LiveJobDiscoveryItem[]
       platform?: JobPromptPlatform
+      accountId?: string
     } = {}
   ): Promise<AvailableJobOption[]> {
     const file = await this.readFile()
-    const savedItems = options.platform
-      ? file.items.filter((item) => platformMatches(item.platform, options.platform))
-      : file.items
-    const archivedItems = options.platform
-      ? file.archivedJobs.filter((item) => platformMatches(item.platform, options.platform))
-      : file.archivedJobs
+    const filterAccountScope =
+      options.accountId && options.accountId.trim()
+        ? normalizeJobAccountScope(options.accountId)
+        : null
+    const savedItems = file.items.filter((item) => {
+      if (options.platform && !platformMatches(item.platform, options.platform)) return false
+      if (filterAccountScope && item.platform !== 'all') {
+        return normalizeJobAccountScope(item.accountId) === filterAccountScope
+      }
+      return true
+    })
+    const archivedItems = file.archivedJobs.filter((item) => {
+      if (options.platform && !platformMatches(item.platform, options.platform)) return false
+      if (filterAccountScope && item.platform !== 'all') {
+        return normalizeJobAccountScope(item.accountId) === filterAccountScope
+      }
+      return true
+    })
 
     const result: AvailableJobOption[] = []
-    const byPlatformId = new Map<string, AvailableJobOption>()
-    const byPlatformTitle = new Map<string, AvailableJobOption>()
+    const byScopedId = new Map<string, AvailableJobOption>()
+    const byScopedTitle = new Map<string, AvailableJobOption>()
+
+    const scopeOf = (platform: JobPromptPlatform, accountId?: string | null): string =>
+      platform === 'all' ? 'all' : `${platform}@${normalizeJobAccountScope(accountId)}`
 
     const registerKeys = (opt: AvailableJobOption) => {
+      const sc = scopeOf(opt.platform, opt.accountId)
       if (opt.jobId) {
-        byPlatformId.set(`${opt.platform}:${opt.jobId}`, opt)
+        byScopedId.set(`${sc}:${opt.jobId}`, opt)
       }
       const normTitle = normalizeJobTitleForMatch(opt.jobTitle)
       if (normTitle) {
-        byPlatformTitle.set(`${opt.platform}:${normTitle}`, opt)
+        byScopedTitle.set(`${sc}:${normTitle}`, opt)
       }
     }
 
     const findExisting = (
       platform: JobPromptPlatform,
+      accountId: string | null | undefined,
       jobId: string | null,
       jobTitle: string
     ): AvailableJobOption | undefined => {
+      const sc = scopeOf(platform, accountId)
       if (jobId) {
-        const exact = byPlatformId.get(`${platform}:${jobId}`)
+        const exact = byScopedId.get(`${sc}:${jobId}`)
         if (exact) return exact
       }
       const normTitle = normalizeJobTitleForMatch(jobTitle)
       if (normTitle) {
-        return byPlatformTitle.get(`${platform}:${normTitle}`)
+        return byScopedTitle.get(`${sc}:${normTitle}`)
       }
       return undefined
     }
@@ -862,13 +1037,16 @@ export class JobPromptStore {
         jobStatus: item.jobStatus ?? 'unknown',
         lastSeenOnlineAt: item.lastSeenOnlineAt ?? null,
         ...(item.calibrationStatus ? { calibrationStatus: item.calibrationStatus } : {}),
-        ...(item.version ? { version: item.version } : {})
+        ...(item.version ? { version: item.version } : {}),
+        ...(item.accountId ? { accountId: item.accountId } : {}),
+        ...(item.accountLabel ? { accountLabel: item.accountLabel } : {}),
+        ...(item.accountName ? { accountName: item.accountName } : {})
       }
       result.push(opt)
       registerKeys(opt)
     }
 
-    // 2. Live Liepin jobs (always active; merge jobId/status into saved entries without overwriting prompts)
+    // 2. Live platform jobs (always active; merge jobId/status into same-account saved entries without overwriting prompts)
     if (options.liveJobs?.length) {
       const nowIso = new Date().toISOString()
       for (const live of options.liveJobs) {
@@ -878,18 +1056,21 @@ export class JobPromptStore {
         const cleanId = (live.jobId ?? '').trim() || null
         if (!cleanTitle) continue
 
-        const existing = findExisting(platform, cleanId, cleanTitle)
+        const existing = findExisting(platform, live.accountId, cleanId, cleanTitle)
         if (existing) {
           if (!existing.jobId && cleanId) {
             existing.jobId = cleanId
-            byPlatformId.set(`${existing.platform}:${cleanId}`, existing)
+            byScopedId.set(`${scopeOf(existing.platform, existing.accountId)}:${cleanId}`, existing)
           }
           existing.jobStatus = 'active'
           existing.lastSeenOnlineAt = existing.lastSeenOnlineAt ?? nowIso
+          if (!existing.accountId && live.accountId) existing.accountId = live.accountId
+          if (!existing.accountLabel && live.accountLabel) existing.accountLabel = live.accountLabel
+          if (!existing.accountName && live.accountName) existing.accountName = live.accountName
           continue
         }
         const opt: AvailableJobOption = {
-          jobKey: buildJobPromptKey(platform, cleanId, cleanTitle),
+          jobKey: buildJobPromptKey(platform, cleanId, cleanTitle, live.accountId),
           platform,
           jobId: cleanId,
           jobTitle: cleanTitle,
@@ -897,7 +1078,10 @@ export class JobPromptStore {
           source: platform === 'liepin' ? 'live_liepin' : 'live_platform',
           updatedAt: null,
           jobStatus: 'active',
-          lastSeenOnlineAt: nowIso
+          lastSeenOnlineAt: nowIso,
+          ...(live.accountId ? { accountId: live.accountId } : {}),
+          ...(live.accountLabel ? { accountLabel: live.accountLabel } : {}),
+          ...(live.accountName ? { accountName: live.accountName } : {})
         }
         result.push(opt)
         registerKeys(opt)
@@ -906,11 +1090,11 @@ export class JobPromptStore {
 
     // 3. Archived historical synced jobs (retains offline jobs even when no prompt was ever saved)
     for (const arch of archivedItems) {
-      const existing = findExisting(arch.platform, arch.jobId, arch.jobTitle)
+      const existing = findExisting(arch.platform, arch.accountId, arch.jobId, arch.jobTitle)
       if (existing) {
         if (!existing.jobId && arch.jobId) {
           existing.jobId = arch.jobId
-          byPlatformId.set(`${existing.platform}:${arch.jobId}`, existing)
+          byScopedId.set(`${scopeOf(existing.platform, existing.accountId)}:${arch.jobId}`, existing)
         }
         if (!existing.jobStatus || existing.jobStatus === 'unknown') {
           existing.jobStatus = arch.jobStatus
@@ -918,6 +1102,9 @@ export class JobPromptStore {
         if (!existing.lastSeenOnlineAt && arch.lastSeenOnlineAt) {
           existing.lastSeenOnlineAt = arch.lastSeenOnlineAt
         }
+        if (!existing.accountId && arch.accountId) existing.accountId = arch.accountId
+        if (!existing.accountLabel && arch.accountLabel) existing.accountLabel = arch.accountLabel
+        if (!existing.accountName && arch.accountName) existing.accountName = arch.accountName
         continue
       }
       const opt: AvailableJobOption = {
@@ -929,7 +1116,10 @@ export class JobPromptStore {
         source: 'archived',
         updatedAt: null,
         jobStatus: arch.jobStatus,
-        lastSeenOnlineAt: arch.lastSeenOnlineAt
+        lastSeenOnlineAt: arch.lastSeenOnlineAt,
+        ...(arch.accountId ? { accountId: arch.accountId } : {}),
+        ...(arch.accountLabel ? { accountLabel: arch.accountLabel } : {}),
+        ...(arch.accountName ? { accountName: arch.accountName } : {})
       }
       result.push(opt)
       registerKeys(opt)
@@ -949,17 +1139,17 @@ export class JobPromptStore {
               : null
           if (!cleanTitle) continue
 
-          const existing = findExisting(platform, cleanId, cleanTitle)
+          const existing = findExisting(platform, entry.accountId, cleanId, cleanTitle)
           if (existing) {
             if (!existing.jobId && cleanId) {
               existing.jobId = cleanId
-              byPlatformId.set(`${existing.platform}:${cleanId}`, existing)
+              byScopedId.set(`${scopeOf(existing.platform, existing.accountId)}:${cleanId}`, existing)
             }
             continue
           }
 
           const opt: AvailableJobOption = {
-            jobKey: buildJobPromptKey(platform, cleanId, cleanTitle),
+            jobKey: buildJobPromptKey(platform, cleanId, cleanTitle, entry.accountId),
             platform,
             jobId: cleanId,
             jobTitle: cleanTitle,
@@ -967,7 +1157,9 @@ export class JobPromptStore {
             source: 'talent_pool',
             updatedAt: null,
             jobStatus: 'unknown',
-            lastSeenOnlineAt: null
+            lastSeenOnlineAt: null,
+            ...(entry.accountId ? { accountId: entry.accountId } : {}),
+            ...(entry.accountLabel ? { accountLabel: entry.accountLabel } : {})
           }
           result.push(opt)
           registerKeys(opt)

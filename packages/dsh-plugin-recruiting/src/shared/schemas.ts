@@ -1,10 +1,29 @@
 import { z } from 'zod'
 export {
+  ACCOUNT_SLOT_ID_PATTERN,
   BEISEN_CHANNEL_DESCRIPTOR,
+  DEFAULT_ACCOUNT_SLOT_ID,
   DEFAULT_CHANNEL_REGISTRY,
+  MAX_CHANNEL_ACCOUNT_SLOTS,
+  RECRUIT_PERSISTENT_PARTITION_PATTERN,
+  RECRUIT_REMOVABLE_SLOT_PARTITION_PATTERN,
+  RESERVED_ACCOUNT_SLOT_IDS,
+  buildChannelSlotPartition,
+  createDefaultAccountSlotConfig,
   getBeisenChannelDescriptor,
-  getChannelDescriptor
+  getChannelDescriptor,
+  isRemovableSlotPartition,
+  isValidAccountSlotId,
+  isValidSecondaryAccountSlotId,
+  makeChannelSlotKey,
+  nextSecondaryAccountSlotId,
+  normalizeChannelAccountSlots,
+  normalizeSlotId,
+  parseChannelSlotKey,
+  resolveRecruitSnapshotDomainForPartition
 } from './channels.js'
+
+import { isValidAccountSlotId, MAX_CHANNEL_ACCOUNT_SLOTS } from './channels.js'
 
 export const platformIdSchema = z.enum(['liepin', 'boss', 'zhilian', '51job'])
 
@@ -262,6 +281,8 @@ export const reviewCandidateSchema = z.object({
   humanVerdict: humanCalibrationVerdictSchema.optional(),
   calibrationNote: z.string().max(1_000).optional(),
   sourcingChannel: sourcingChannelSchema.nullable().optional(),
+  accountId: z.string().max(40).nullable().optional(),
+  accountLabel: z.string().max(80).nullable().optional(),
   attachment: candidateAttachmentSchema,
   pushState: candidatePushStateSchema,
   sourceEvidence: z.string().optional(),
@@ -351,6 +372,25 @@ export const diagnosticReportSchema = z.object({
   items: z.array(diagnosticItemSchema)
 })
 
+export const channelAccountSlotConfigSchema = z.object({
+  accountId: z.string().trim().min(1).max(24).refine(isValidAccountSlotId, {
+    message: '不合法的账号槽位 ID（仅允许 default 或小写字母/数字/连字符且不含保留词）'
+  }),
+  label: z.string().trim().min(1).max(40),
+  labelCustomized: z.boolean().optional(),
+  isDefault: z.boolean().optional(),
+  createdAt: z.string().min(1)
+})
+
+export const channelAccountsConfigMapSchema = z
+  .object({
+    liepin: z.array(channelAccountSlotConfigSchema).max(MAX_CHANNEL_ACCOUNT_SLOTS).optional(),
+    boss: z.array(channelAccountSlotConfigSchema).max(MAX_CHANNEL_ACCOUNT_SLOTS).optional(),
+    zhilian: z.array(channelAccountSlotConfigSchema).max(MAX_CHANNEL_ACCOUNT_SLOTS).optional(),
+    '51job': z.array(channelAccountSlotConfigSchema).max(MAX_CHANNEL_ACCOUNT_SLOTS).optional()
+  })
+  .optional()
+
 export const recruitingPluginConfigSchema = z.object({
   zhiyuOrigin: z.string().url(),
   hrWorkspace: z.string().min(1),
@@ -362,7 +402,8 @@ export const recruitingPluginConfigSchema = z.object({
   deviceId: z.string().min(1),
   deviceName: z.string().min(1),
   liepinSessionPath: z.string().min(1),
-  dispatcherSummaryOnly: z.boolean().default(true)
+  dispatcherSummaryOnly: z.boolean().default(true),
+  channelAccounts: channelAccountsConfigMapSchema
 })
 
 export const jobPromptPlatformSchema = z.enum(['liepin', 'boss', 'zhilian', '51job', 'all'])
@@ -376,7 +417,10 @@ export const archivedJobSnapshotSchema = z.object({
   jobTitle: z.string().min(1).max(200),
   jobStatus: z.enum(['active', 'offline']),
   firstSeenAt: z.string().min(1),
-  lastSeenOnlineAt: z.string().min(1)
+  lastSeenOnlineAt: z.string().min(1),
+  accountId: z.string().max(40).nullable().optional(),
+  accountLabel: z.string().max(80).nullable().optional(),
+  accountName: z.string().max(120).nullable().optional()
 })
 
 export const jobPromptRevisionSchema = z.object({
@@ -401,7 +445,10 @@ export const jobPromptRecordSchema = z.object({
   calibrationStatus: jobCalibrationStatusSchema.optional(),
   version: z.number().int().min(1).optional(),
   revisions: z.array(jobPromptRevisionSchema).max(25).optional(),
-  calibratedAt: z.string().nullable().optional()
+  calibratedAt: z.string().nullable().optional(),
+  accountId: z.string().max(40).nullable().optional(),
+  accountLabel: z.string().max(80).nullable().optional(),
+  accountName: z.string().max(120).nullable().optional()
 })
 
 export const jobPromptFileSchema = z.object({
@@ -422,7 +469,19 @@ export const upsertJobPromptInputSchema = z.object({
   platformKeywords: platformKeywordsMapSchema,
   calibrationStatus: jobCalibrationStatusSchema.optional(),
   revisionSummary: z.string().trim().max(500).optional(),
-  feedbackCount: z.number().int().nonnegative().optional()
+  feedbackCount: z.number().int().nonnegative().optional(),
+  accountId: z
+    .union([z.string().trim().min(1).max(40), z.literal(''), z.null()])
+    .optional()
+    .transform((v) => (typeof v === 'string' && v.trim() ? v.trim() : null)),
+  accountLabel: z
+    .union([z.string().trim().min(1).max(80), z.literal(''), z.null()])
+    .optional()
+    .transform((v) => (typeof v === 'string' && v.trim() ? v.trim() : null)),
+  accountName: z
+    .union([z.string().trim().min(1).max(120), z.literal(''), z.null()])
+    .optional()
+    .transform((v) => (typeof v === 'string' && v.trim() ? v.trim() : null))
 })
 
 export const rollbackJobPromptInputSchema = z.object({

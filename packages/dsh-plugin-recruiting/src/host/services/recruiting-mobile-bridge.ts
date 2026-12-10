@@ -412,6 +412,7 @@ export class RecruitingMobileBridge {
           q: query.q,
           decision,
           platform,
+          accountId: query.accountId?.trim() || undefined,
           jobTitle: query.jobTitle,
           onlyWithOriginalResume:
             query.onlyWithOriginalResume === '1' || query.onlyWithOriginalResume === 'true',

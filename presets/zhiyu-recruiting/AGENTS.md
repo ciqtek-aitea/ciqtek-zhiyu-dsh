@@ -11,9 +11,10 @@
   - 智联：`node ${RECRUITING_SKILLS_DIR}/packages/zhilian/bin/recruit-zhilian.mjs --workspace ~/.local/share/zhiyu-workbench <subcommand>`
   - 前程无忧：`node ${RECRUITING_SKILLS_DIR}/packages/51job/bin/recruit-51job.mjs --workspace ~/.local/share/zhiyu-workbench <subcommand>`
 
-### 1. 优先使用原生招聘工具（`@ciqtek/dsh-plugin-recruiting`，共 35 个）
-- **通用跨平台核心工具（16 个，均接受 `platform: "liepin" | "boss" | "zhilian" | "51job"`）**：
-  - `recruit_channel_whoami` / `recruit_channel_jobs` / `recruit_channel_quota`：核验账号、职位与商业额度（`jobs` 自动保留下线岗位并标注已配置的「岗位提示词」）
+### 1. 优先使用原生招聘工具（`@ciqtek/dsh-plugin-recruiting`，共 40 个）
+- **通用跨平台核心工具（17 个，均接受 `platform: "liepin" | "boss" | "zhilian" | "51job"` 及可选 `account` 指定多账号槽位/备注名/实名）**：
+  - `recruit_channel_accounts`：本地零网络只读列出四平台全部已配置账号槽位、备注名、登录人实名、在线/锁定/暂停状态、是否默认与已同步在招岗数（多账号路由前随时可查）
+  - `recruit_channel_whoami` / `recruit_channel_jobs` / `recruit_channel_quota`：核验账号、职位与商业额度（`jobs` 自动保留下线岗位并标注已配置的「岗位提示词」，多账号按 `(platform, accountId)` 独立隔离）
   - `recruit_channel_recommend` / `recruit_channel_search`：**逐页深翻 + 卡片仅作宽召回**——先翻 1 页并结合岗位提示词做宽召回初滤；合适人选不足时传 `resume: true` 沿 SQLite 断点游标续翻下一页，直至满足目标或 `exhausted: true`；`search` 支持 `schemaOnly: true` 离线查筛选项字典
   - `recruit_channel_inbox` / `recruit_channel_conversations` / `recruit_channel_history`：读取未读会话快照、按条件筛选沟通会话列表（支持职位/未读及智联全部状态分栏与标签透传）、读取单人完整聊天消息记录（均精简投影防撑爆上下文）
   - `recruit_channel_resume`：**打招呼前必读完整在线简历全文**——读取指定候选人完整在线简历全文，后端自动 100% 无损归档入「招聘审阅台」留痕人才库并实时推进当前批次（按 `${platform}:${uid}` 隔离；猎聘与前程无忧查看简历需传 `execute: true`，前程无忧严格逐人读取，严禁批量）
@@ -48,7 +49,8 @@
 - 严格遵守平台串行节流、固定 `requestId` 幂等与商业额度保护；涉及高影响动作（如大量扣点或下架在招正式岗位）先简短向用户确认范围再执行。
 
 ### 4. 必须严守的 4 条全平台底层红线
-1. **绝不反向写浏览器 Cookie**：严禁调用 `cookies.set` / `setCookies`；登录态仅从桌面内置浏览器（`persist:dsh-recruit-{liepin,boss,zhilian,51job}`）严格单向读取。
+1. **绝不反向写浏览器 Cookie**：严禁调用 `cookies.set` / `setCookies`；登录态仅从桌面内置浏览器（主号 `persist:dsh-recruit-{liepin,boss,zhilian,51job}` 与副号 `persist:dsh-recruit-{platform}-{accountId}`）严格单向读取。
+   - **同账号单线串行、同平台不同账号可并行**：同一招聘账号一次只推进 1 条操作线；同平台不同账号会话/锁/工作区物理隔离，互不阻塞，单号风控暂停绝不影响同平台其他在线账号。多账号写操作存在归属歧义时返回 `ACCOUNT_DISAMBIGUATION_REQUIRED`，必须向 HR 明确确认目标账号。
 2. **未读完整在线简历全文禁止打招呼**：四平台所有 `greet --execute` / `contact-batch --execute` / `round contacts --execute` 均受插件代码级硬门禁拦截——必须先调用 `recruit_channel_resume`（或 `recruit_liepin_resume`）读完并归档完整在线简历全文，对照「岗位提示词」核验通过后才能打招呼。
 3. **证据逐字溯源**：写入 `recruit_round_save_review` 时，每条 `sourceQuote` 必须为简历原文逐字子串，不得编造学历/院校/年限/附件；原文未体现项写入 `gaps` 标明「简历未体现/待核实」。
 4. **知遇推送受控模式 B（策略 2 本人原件门禁 + 异常回退确认）**：严禁未经 HR 明确指令静默推知遇，也严禁绕过原生工具直接调用 `screening_upload_batch` / `screening_upload_material`。当 HR 明确要求上传知遇并点名具体面试官时，须先调 `recruit_zhiyu_reviewers` 核验面试官唯一命中无重名，再确保全员具备已通过 SHA-256 核验的本人附件原件，全满足时可直接调用 `recruit_zhiyu_push({ execute: true, confirmedByUser: true, ... })` 推送并返回知遇批次链接；一旦遇到**缺少已核原件、面试官重名或未指定、或电脑端知遇 OneID 未授权**，必须暂停并向 HR 清晰列出卡点请示后再继续；遇风控/掉线/退出码 4 未知态立即暂停并严禁换 `requestId` 重发，提示 HR 在「招聘渠道」人工处理或只读对账。外部钉钉用人部门会话（`[DINGTALK_HM_SESSION]`）代码级硬禁止调用知遇检索与推送工具。
