@@ -3920,4 +3920,106 @@ class AppLocalizationsZh extends AppLocalizations {
 
   @override
   String get pushContinueCalibrationCta => '继续在「校准台」审阅';
+
+  @override
+  String get appUpdateRowTitle => '版本与更新';
+
+  @override
+  String get appUpdateChecking => '正在检查更新…';
+
+  @override
+  String appUpdateFoundBadge(String version) {
+    return '发现 v$version';
+  }
+
+  @override
+  String appUpdateUpToDate(String version) {
+    return '当前已是最新版本 $version';
+  }
+
+  @override
+  String get appUpdateCheckFailed => '检查更新失败，请稍后重试';
+
+  @override
+  String get appUpdateOptionalTitle => '发现新版本';
+
+  @override
+  String get appUpdateForceTitle => '需要升级后继续使用';
+
+  @override
+  String get appUpdateForceSubtitle => '当前版本过低，请先升级到最新版本。';
+
+  @override
+  String appUpdateVersionTransition(String current, String latest) {
+    return '$current → $latest';
+  }
+
+  @override
+  String appUpdateSizeLabel(String size) {
+    return '安装包大小：$size';
+  }
+
+  @override
+  String get appUpdateChangelogTitle => '更新内容';
+
+  @override
+  String get appUpdateDefaultChangelog => '包含稳定性优化与问题修复。';
+
+  @override
+  String get appUpdateNowBtn => '立即更新';
+
+  @override
+  String get appUpdateLaterBtn => '稍后再说';
+
+  @override
+  String get appUpdateRetryBtn => '重新尝试';
+
+  @override
+  String get appUpdateCancelDownloadBtn => '取消下载';
+
+  @override
+  String get appUpdateDownloading => '正在下载安装包…';
+
+  @override
+  String get appUpdateVerifying => '正在校验安装包完整性…';
+
+  @override
+  String get appUpdatePermissionHint =>
+      '请先在系统设置中允许 DSH Bots 安装应用，返回后点击下方「继续安装」即可免重下安装。';
+
+  @override
+  String get appUpdateOpenSettingsBtn => '前往系统设置授权';
+
+  @override
+  String get appUpdateContinueInstallBtn => '继续安装';
+
+  @override
+  String get appUpdateIosOtaHint => '已在后台触发系统安装，若未弹出请点「在 Safari 打开安装页」。';
+
+  @override
+  String get appUpdateIosOpenSafariBtn => '在 Safari 打开安装页';
+
+  @override
+  String get appUpdateIosTestFlightHint =>
+      '已跳转 TestFlight，请在 TestFlight 中点击更新。';
+
+  @override
+  String get appUpdateErrorChecksum => '安装包 SHA-256 校验失败，已自动清理损坏文件，请重新尝试。';
+
+  @override
+  String get appUpdateErrorNetwork => '网络连接异常，请检查网络后重试。';
+
+  @override
+  String get appUpdateErrorInstall => '无法调起系统安装器，请稍后重试。';
+
+  @override
+  String get appUpdateErrorLaunch => '无法打开安装链接，请稍后重试。';
+
+  @override
+  String appUpdateErrorGeneric(String detail) {
+    return '更新失败：$detail';
+  }
+
+  @override
+  String get appUpdateSignOutEscape => '退出账号';
 }

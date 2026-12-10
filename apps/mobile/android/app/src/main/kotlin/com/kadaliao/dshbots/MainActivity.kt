@@ -3,11 +3,13 @@ package com.kadaliao.dshbots
 import android.Manifest
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.net.Uri
 import android.os.Build
 import android.provider.Settings
 import androidx.core.app.ActivityCompat
 import androidx.core.app.NotificationManagerCompat
 import androidx.core.content.ContextCompat
+import androidx.core.content.FileProvider
 import com.google.android.gms.common.ConnectionResult
 import com.google.android.gms.common.GoogleApiAvailabilityLight
 import com.google.firebase.FirebaseApp
@@ -15,6 +17,7 @@ import com.google.firebase.messaging.FirebaseMessaging
 import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.MethodChannel
+import java.io.File
 
 /** The app's side of notifications on Android (`dshbots/push`, the same calls as ios/Runner/PushPlugin.swift). */
 class MainActivity : FlutterActivity() {
@@ -30,6 +33,7 @@ class MainActivity : FlutterActivity() {
     private var authLinkChannel: MethodChannel? = null
     private var launchAuthLink: String? = null
     private var dartListensAuthLink = false
+    private var appUpdateChannel: MethodChannel? = null
     private var pdfRendererPlugin: PdfRendererPlugin? = null
 
     @Suppress("UNCHECKED_CAST", "DEPRECATION")
@@ -107,6 +111,36 @@ class MainActivity : FlutterActivity() {
             }
         }
         PushService.ensureChannels(this)
+        appUpdateChannel = MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "dshbots/app_update").apply {
+            setMethodCallHandler { call, result ->
+                when (call.method) {
+                    "getInstalledVersion" -> result.success(installedVersionInfo())
+                    "canRequestPackageInstalls" -> {
+                        val allowed = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                            packageManager.canRequestPackageInstalls()
+                        } else {
+                            true
+                        }
+                        result.success(allowed)
+                    }
+                    "openInstallPermissionSettings" -> {
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                            val settingsIntent = Intent(
+                                Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                                Uri.parse("package:$packageName")
+                            ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                            startActivity(settingsIntent)
+                        }
+                        result.success(null)
+                    }
+                    "installApk" -> {
+                        val path = (call.arguments as? Map<*, *>)?.get("path") as? String
+                        result.success(installApk(path))
+                    }
+                    else -> result.notImplemented()
+                }
+            }
+        }
         pdfRendererPlugin?.dispose()
         pdfRendererPlugin = PdfRendererPlugin(flutterEngine.dartExecutor.binaryMessenger)
     }
@@ -154,5 +188,46 @@ class MainActivity : FlutterActivity() {
         }
         val route = routeOf(intent) ?: return
         if (dartListens) channel?.invokeMethod("tap", route) else launchRoute = route
+    }
+
+    @Suppress("DEPRECATION")
+    private fun installedVersionInfo(): Map<String, Any> {
+        val pkgInfo = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            packageManager.getPackageInfo(packageName, PackageManager.PackageInfoFlags.of(0))
+        } else {
+            packageManager.getPackageInfo(packageName, 0)
+        }
+        val buildNumber = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            pkgInfo.longVersionCode
+        } else {
+            pkgInfo.versionCode.toLong()
+        }
+        return mapOf(
+            "versionName" to (pkgInfo.versionName ?: ""),
+            "buildNumber" to buildNumber,
+            "bundleId" to packageName,
+            "platform" to "android",
+        )
+    }
+
+    private fun installApk(rawPath: String?): Boolean {
+        if (rawPath.isNullOrBlank()) return false
+        return try {
+            val allowedDir = File(cacheDir, "app_updates").canonicalFile
+            val targetFile = File(rawPath).canonicalFile
+            val allowedPrefix = allowedDir.path + File.separator
+            if (!targetFile.path.startsWith(allowedPrefix) || !targetFile.isFile) {
+                return false
+            }
+            val uri = FileProvider.getUriForFile(this, "$packageName.fileprovider", targetFile)
+            val installIntent = Intent(Intent.ACTION_VIEW).apply {
+                setDataAndType(uri, "application/vnd.android.package-archive")
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            startActivity(installIntent)
+            true
+        } catch (_: Exception) {
+            false
+        }
     }
 }

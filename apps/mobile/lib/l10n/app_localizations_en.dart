@@ -4156,4 +4156,114 @@ class AppLocalizationsEn extends AppLocalizations {
 
   @override
   String get pushContinueCalibrationCta => 'Continue calibrating';
+
+  @override
+  String get appUpdateRowTitle => 'Version & Updates';
+
+  @override
+  String get appUpdateChecking => 'Checking for updates…';
+
+  @override
+  String appUpdateFoundBadge(String version) {
+    return 'New v$version';
+  }
+
+  @override
+  String appUpdateUpToDate(String version) {
+    return 'You’re up to date ($version)';
+  }
+
+  @override
+  String get appUpdateCheckFailed =>
+      'Could not check for updates. Try again later.';
+
+  @override
+  String get appUpdateOptionalTitle => 'Update available';
+
+  @override
+  String get appUpdateForceTitle => 'Update required';
+
+  @override
+  String get appUpdateForceSubtitle =>
+      'This version is no longer supported. Please update to continue.';
+
+  @override
+  String appUpdateVersionTransition(String current, String latest) {
+    return '$current → $latest';
+  }
+
+  @override
+  String appUpdateSizeLabel(String size) {
+    return 'Package size: $size';
+  }
+
+  @override
+  String get appUpdateChangelogTitle => 'What’s new';
+
+  @override
+  String get appUpdateDefaultChangelog =>
+      'Includes stability improvements and bug fixes.';
+
+  @override
+  String get appUpdateNowBtn => 'Update now';
+
+  @override
+  String get appUpdateLaterBtn => 'Later';
+
+  @override
+  String get appUpdateRetryBtn => 'Try again';
+
+  @override
+  String get appUpdateCancelDownloadBtn => 'Cancel download';
+
+  @override
+  String get appUpdateDownloading => 'Downloading update…';
+
+  @override
+  String get appUpdateVerifying => 'Verifying package integrity…';
+
+  @override
+  String get appUpdatePermissionHint =>
+      'Allow DSH Bots to install unknown apps in system settings, then return and tap Continue install.';
+
+  @override
+  String get appUpdateOpenSettingsBtn => 'Open install settings';
+
+  @override
+  String get appUpdateContinueInstallBtn => 'Continue install';
+
+  @override
+  String get appUpdateIosOtaHint =>
+      'System installation has been triggered. If no prompt appeared, tap Open install page in Safari.';
+
+  @override
+  String get appUpdateIosOpenSafariBtn => 'Open install page in Safari';
+
+  @override
+  String get appUpdateIosTestFlightHint =>
+      'Opened TestFlight. Tap Update there to finish.';
+
+  @override
+  String get appUpdateErrorChecksum =>
+      'Package SHA-256 verification failed. The corrupted file was deleted; please try again.';
+
+  @override
+  String get appUpdateErrorNetwork =>
+      'Network error. Check your connection and try again.';
+
+  @override
+  String get appUpdateErrorInstall =>
+      'Could not launch the system installer. Please try again.';
+
+  @override
+  String get appUpdateErrorLaunch =>
+      'Could not open the install link. Please try again.';
+
+  @override
+  String appUpdateErrorGeneric(String detail) {
+    return 'Update failed: $detail';
+  }
+
+  @override
+  String get appUpdateSignOutEscape => 'Sign out';
 }

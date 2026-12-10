@@ -6937,6 +6937,186 @@ abstract class AppLocalizations {
   /// In en, this message translates to:
   /// **'Continue calibrating'**
   String get pushContinueCalibrationCta;
+
+  /// No description provided for @appUpdateRowTitle.
+  ///
+  /// In en, this message translates to:
+  /// **'Version & Updates'**
+  String get appUpdateRowTitle;
+
+  /// No description provided for @appUpdateChecking.
+  ///
+  /// In en, this message translates to:
+  /// **'Checking for updates…'**
+  String get appUpdateChecking;
+
+  /// No description provided for @appUpdateFoundBadge.
+  ///
+  /// In en, this message translates to:
+  /// **'New v{version}'**
+  String appUpdateFoundBadge(String version);
+
+  /// No description provided for @appUpdateUpToDate.
+  ///
+  /// In en, this message translates to:
+  /// **'You’re up to date ({version})'**
+  String appUpdateUpToDate(String version);
+
+  /// No description provided for @appUpdateCheckFailed.
+  ///
+  /// In en, this message translates to:
+  /// **'Could not check for updates. Try again later.'**
+  String get appUpdateCheckFailed;
+
+  /// No description provided for @appUpdateOptionalTitle.
+  ///
+  /// In en, this message translates to:
+  /// **'Update available'**
+  String get appUpdateOptionalTitle;
+
+  /// No description provided for @appUpdateForceTitle.
+  ///
+  /// In en, this message translates to:
+  /// **'Update required'**
+  String get appUpdateForceTitle;
+
+  /// No description provided for @appUpdateForceSubtitle.
+  ///
+  /// In en, this message translates to:
+  /// **'This version is no longer supported. Please update to continue.'**
+  String get appUpdateForceSubtitle;
+
+  /// No description provided for @appUpdateVersionTransition.
+  ///
+  /// In en, this message translates to:
+  /// **'{current} → {latest}'**
+  String appUpdateVersionTransition(String current, String latest);
+
+  /// No description provided for @appUpdateSizeLabel.
+  ///
+  /// In en, this message translates to:
+  /// **'Package size: {size}'**
+  String appUpdateSizeLabel(String size);
+
+  /// No description provided for @appUpdateChangelogTitle.
+  ///
+  /// In en, this message translates to:
+  /// **'What’s new'**
+  String get appUpdateChangelogTitle;
+
+  /// No description provided for @appUpdateDefaultChangelog.
+  ///
+  /// In en, this message translates to:
+  /// **'Includes stability improvements and bug fixes.'**
+  String get appUpdateDefaultChangelog;
+
+  /// No description provided for @appUpdateNowBtn.
+  ///
+  /// In en, this message translates to:
+  /// **'Update now'**
+  String get appUpdateNowBtn;
+
+  /// No description provided for @appUpdateLaterBtn.
+  ///
+  /// In en, this message translates to:
+  /// **'Later'**
+  String get appUpdateLaterBtn;
+
+  /// No description provided for @appUpdateRetryBtn.
+  ///
+  /// In en, this message translates to:
+  /// **'Try again'**
+  String get appUpdateRetryBtn;
+
+  /// No description provided for @appUpdateCancelDownloadBtn.
+  ///
+  /// In en, this message translates to:
+  /// **'Cancel download'**
+  String get appUpdateCancelDownloadBtn;
+
+  /// No description provided for @appUpdateDownloading.
+  ///
+  /// In en, this message translates to:
+  /// **'Downloading update…'**
+  String get appUpdateDownloading;
+
+  /// No description provided for @appUpdateVerifying.
+  ///
+  /// In en, this message translates to:
+  /// **'Verifying package integrity…'**
+  String get appUpdateVerifying;
+
+  /// No description provided for @appUpdatePermissionHint.
+  ///
+  /// In en, this message translates to:
+  /// **'Allow DSH Bots to install unknown apps in system settings, then return and tap Continue install.'**
+  String get appUpdatePermissionHint;
+
+  /// No description provided for @appUpdateOpenSettingsBtn.
+  ///
+  /// In en, this message translates to:
+  /// **'Open install settings'**
+  String get appUpdateOpenSettingsBtn;
+
+  /// No description provided for @appUpdateContinueInstallBtn.
+  ///
+  /// In en, this message translates to:
+  /// **'Continue install'**
+  String get appUpdateContinueInstallBtn;
+
+  /// No description provided for @appUpdateIosOtaHint.
+  ///
+  /// In en, this message translates to:
+  /// **'System installation has been triggered. If no prompt appeared, tap Open install page in Safari.'**
+  String get appUpdateIosOtaHint;
+
+  /// No description provided for @appUpdateIosOpenSafariBtn.
+  ///
+  /// In en, this message translates to:
+  /// **'Open install page in Safari'**
+  String get appUpdateIosOpenSafariBtn;
+
+  /// No description provided for @appUpdateIosTestFlightHint.
+  ///
+  /// In en, this message translates to:
+  /// **'Opened TestFlight. Tap Update there to finish.'**
+  String get appUpdateIosTestFlightHint;
+
+  /// No description provided for @appUpdateErrorChecksum.
+  ///
+  /// In en, this message translates to:
+  /// **'Package SHA-256 verification failed. The corrupted file was deleted; please try again.'**
+  String get appUpdateErrorChecksum;
+
+  /// No description provided for @appUpdateErrorNetwork.
+  ///
+  /// In en, this message translates to:
+  /// **'Network error. Check your connection and try again.'**
+  String get appUpdateErrorNetwork;
+
+  /// No description provided for @appUpdateErrorInstall.
+  ///
+  /// In en, this message translates to:
+  /// **'Could not launch the system installer. Please try again.'**
+  String get appUpdateErrorInstall;
+
+  /// No description provided for @appUpdateErrorLaunch.
+  ///
+  /// In en, this message translates to:
+  /// **'Could not open the install link. Please try again.'**
+  String get appUpdateErrorLaunch;
+
+  /// No description provided for @appUpdateErrorGeneric.
+  ///
+  /// In en, this message translates to:
+  /// **'Update failed: {detail}'**
+  String appUpdateErrorGeneric(String detail);
+
+  /// No description provided for @appUpdateSignOutEscape.
+  ///
+  /// In en, this message translates to:
+  /// **'Sign out'**
+  String get appUpdateSignOutEscape;
 }
 
 class _AppLocalizationsDelegate

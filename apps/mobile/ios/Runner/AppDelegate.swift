@@ -42,6 +42,40 @@ final class AuthLinkPlugin: NSObject, FlutterPlugin {
   }
 }
 
+/// Exposes installed app bundle metadata and platform update capabilities to Dart (`dshbots/app_update`).
+final class AppUpdatePlugin: NSObject, FlutterPlugin {
+  static func register(with registrar: FlutterPluginRegistrar) {
+    let plugin = AppUpdatePlugin()
+    let channel = FlutterMethodChannel(name: "dshbots/app_update", binaryMessenger: registrar.messenger())
+    registrar.addMethodCallDelegate(plugin, channel: channel)
+  }
+
+  func handle(_ call: FlutterMethodCall, result: @escaping FlutterResult) {
+    switch call.method {
+    case "getInstalledVersion":
+      let info = Bundle.main.infoDictionary
+      let versionName = (info?["CFBundleShortVersionString"] as? String) ?? ""
+      let rawBuild = (info?["CFBundleVersion"] as? String) ?? ""
+      let buildNumber = Int(rawBuild) ?? 0
+      let bundleId = Bundle.main.bundleIdentifier ?? ""
+      result([
+        "versionName": versionName,
+        "buildNumber": buildNumber,
+        "bundleId": bundleId,
+        "platform": "ios",
+      ])
+    case "canRequestPackageInstalls":
+      result(true)
+    case "openInstallPermissionSettings":
+      result(nil)
+    case "installApk":
+      result(false)
+    default:
+      result(FlutterMethodNotImplemented)
+    }
+  }
+}
+
 @main
 @objc class AppDelegate: FlutterAppDelegate, FlutterImplicitEngineDelegate {
   override func application(
@@ -78,6 +112,9 @@ final class AuthLinkPlugin: NSObject, FlutterPlugin {
     }
     if let registrar = engineBridge.pluginRegistry.registrar(forPlugin: "PdfRendererPlugin") {
       PdfRendererPlugin.register(with: registrar)
+    }
+    if let registrar = engineBridge.pluginRegistry.registrar(forPlugin: "AppUpdatePlugin") {
+      AppUpdatePlugin.register(with: registrar)
     }
   }
 }
