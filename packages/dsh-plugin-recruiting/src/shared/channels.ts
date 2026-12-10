@@ -1,4 +1,10 @@
-import type { ChannelDescriptor, ChannelSessionStatus, PlatformId } from './types.js'
+import {
+  BEISEN_BROWSER_PARTITION,
+  type BeisenChannelDescriptor,
+  type ChannelDescriptor,
+  type ChannelSessionStatus,
+  type PlatformId
+} from './types.js'
 
 export const DEFAULT_CHANNEL_REGISTRY: readonly ChannelDescriptor[] = Object.freeze([
   {
@@ -53,6 +59,22 @@ export function getChannelDescriptor(platform: PlatformId): ChannelDescriptor {
     throw new Error(`Unsupported platform: ${platform}`)
   }
   return found
+}
+
+export const BEISEN_CHANNEL_DESCRIPTOR: BeisenChannelDescriptor = Object.freeze({
+  channel: 'beisen',
+  label: '北森',
+  shortLabel: '北森',
+  partition: BEISEN_BROWSER_PARTITION,
+  allowedDomains: Object.freeze(['italent.cn'] as const),
+  availability: 'enabled',
+  homeUrl: 'https://cloud.italent.cn/',
+  loginUrl: 'https://cloud.italent.cn/',
+  description: '已启用：持久化分区 persist:dsh-recruit-beisen + 单向只读快照同步 + 个人业务筛选通道'
+})
+
+export function getBeisenChannelDescriptor(): BeisenChannelDescriptor {
+  return BEISEN_CHANNEL_DESCRIPTOR
 }
 
 export function isChannelLockedStatus(
