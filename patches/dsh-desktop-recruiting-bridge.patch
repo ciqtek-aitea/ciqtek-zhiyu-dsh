@@ -2,12 +2,13 @@ diff --git a/apps/desktop/src/browser-guests.ts b/apps/desktop/src/browser-guest
 index c3f0b10e..8e1b27d9 100644
 --- a/apps/desktop/src/browser-guests.ts
 +++ b/apps/desktop/src/browser-guests.ts
-@@ -1,9 +1,49 @@
+@@ -1,9 +1,162 @@
  /** Main-process ownership and fixed isolation policy for Sidebar webview guests. */
  import { randomUUID } from 'node:crypto'
  import { app, session, type BrowserWindow, type Session, type WebContents } from 'electron'
 -import type { DesktopBrowserLeaseId, DesktopBrowserOpenRequest, DesktopBrowserReservation } from '@deepseek-ai/dsh-client-ui-sidebar-browser/types'
 +import type {
++  DesktopBrowserBeisenIdentity,
 +  DesktopBrowserLeaseId,
 +  DesktopBrowserOpenRequest,
 +  DesktopBrowserReservation,
@@ -16,13 +17,125 @@ index c3f0b10e..8e1b27d9 100644
 +} from '@deepseek-ai/dsh-client-ui-sidebar-browser/types'
  import { DESKTOP_IPC } from './ipc.ts'
  
-+const RECRUIT_PERSISTENT_PARTITION = /^persist:dsh-recruit-(zhiyu|liepin|boss|zhilian|51job)$/
++const BEISEN_PERSISTENT_PARTITION = 'persist:dsh-recruit-beisen'
++const BEISEN_CLOUD_ORIGIN = 'https://cloud.italent.cn'
++const BEISEN_IDENTITY_PROBE_TIMEOUT_MS = 1500
++
++const RECRUIT_PERSISTENT_PARTITION = /^persist:dsh-recruit-(zhiyu|liepin|boss|zhilian|51job|beisen)$/
 +
 +const RECRUIT_SNAPSHOT_PARTITION_DOMAINS: Readonly<Record<string, string>> = {
 +  'persist:dsh-recruit-liepin': 'liepin.com',
 +  'persist:dsh-recruit-boss': 'zhipin.com',
 +  'persist:dsh-recruit-zhilian': 'zhaopin.com',
 +  'persist:dsh-recruit-51job': '51job.com',
++  'persist:dsh-recruit-beisen': 'italent.cn',
++}
++
++/** Hardcoded, parameter-free, read-only metadata probe for cloud.italent.cn. Never reads storage or DOM secrets. */
++const BEISEN_READONLY_IDENTITY_PROBE_SCRIPT = `(() => {
++  const toPosInt = (v) => {
++    const n = typeof v === 'number' ? v : (typeof v === 'string' && /^\\d+$/.test(v.trim()) ? Number(v.trim()) : NaN);
++    return Number.isSafeInteger(n) && n > 0 ? n : null;
++  };
++  const toName = (v) => {
++    if (typeof v !== 'string') return null;
++    const s = v.trim();
++    return s.length > 0 && s.length <= 120 ? s : null;
++  };
++  const w = globalThis;
++  const uxk = w && typeof w.__UX_K__ === 'object' && w.__UX_K__ !== null ? w.__UX_K__ : null;
++  const rawRule = uxk && Array.isArray(uxk.rule) ? uxk.rule : null;
++  const rule = rawRule && rawRule.length <= 16 && rawRule.every((x) => Number.isSafeInteger(x)) ? rawRule.slice() : null;
++  const hookOverride = Boolean(uxk && uxk.hookOverride);
++  const bs = w && typeof w.BSGlobal === 'object' && w.BSGlobal !== null ? w.BSGlobal : null;
++  const sources = [
++    bs,
++    bs && bs.loginUserInfo,
++    bs && bs.userInfo,
++    bs && bs.context,
++    w && w.__ITALENT_CONTEXT__,
++    w && w.__INITIAL_STATE__,
++    w && w.currentUser,
++    w && w.userInfo,
++    uxk,
++  ].filter((x) => x && typeof x === 'object');
++  let tenantId = null;
++  let operatorUserId = null;
++  let operatorName = null;
++  for (const src of sources) {
++    if (tenantId === null) tenantId = toPosInt(src.tenantId ?? src.tenant_id ?? src.TenantId ?? src.tid);
++    if (operatorUserId === null) operatorUserId = toPosInt(src.operatorUserId ?? src.userId ?? src.user_id ?? src.UserId ?? src.uid);
++    if (operatorName === null) operatorName = toName(src.operatorName ?? src.userName ?? src.UserName ?? src.realName ?? src.displayName ?? src.name ?? src.Name);
++  }
++  return { tenantId, operatorUserId, operatorName, rule, hookOverride };
++})()`
++
++function isBeisenCloudUrl(rawUrl: string): boolean {
++  try {
++    return new URL(rawUrl).origin === BEISEN_CLOUD_ORIGIN
++  } catch {
++    return false
++  }
++}
++
++function toPositiveSafeInt(value: unknown): number | null {
++  if (typeof value === 'number') {
++    return Number.isSafeInteger(value) && value > 0 ? value : null
++  }
++  if (typeof value === 'string' && /^\d+$/.test(value.trim())) {
++    const parsed = Number(value.trim())
++    return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : null
++  }
++  return null
++}
++
++function normalizeBeisenIdentity(raw: unknown): DesktopBrowserBeisenIdentity | undefined {
++  if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) return undefined
++  const obj = raw as Record<string, unknown>
++  const tenantId = toPositiveSafeInt(obj.tenantId)
++  const operatorUserId = toPositiveSafeInt(obj.operatorUserId)
++  const operatorName =
++    typeof obj.operatorName === 'string' && obj.operatorName.trim().length > 0 && obj.operatorName.trim().length <= 120
++      ? obj.operatorName.trim()
++      : null
++  const rule =
++    Array.isArray(obj.rule) &&
++    obj.rule.length <= 16 &&
++    obj.rule.every((item): item is number => typeof item === 'number' && Number.isSafeInteger(item))
++      ? [...obj.rule]
++      : null
++  const hookOverride = obj.hookOverride === true
++  if (tenantId === null && operatorUserId === null && operatorName === null && rule === null && !hookOverride) {
++    return undefined
++  }
++  return {
++    tenantId,
++    operatorUserId,
++    ...(operatorName !== null ? { operatorName } : {}),
++    rule,
++    hookOverride,
++  }
++}
++
++async function probeBeisenIdentityReadOnly(
++  guest: WebContents,
++  url: string,
++): Promise<DesktopBrowserBeisenIdentity | undefined> {
++  if (!isBeisenCloudUrl(url) || typeof guest.executeJavaScript !== 'function') return undefined
++  let timer: ReturnType<typeof setTimeout> | undefined
++  try {
++    const result = await Promise.race([
++      guest.executeJavaScript(BEISEN_READONLY_IDENTITY_PROBE_SCRIPT, false),
++      new Promise<undefined>((resolve) => {
++        timer = setTimeout(() => resolve(undefined), BEISEN_IDENTITY_PROBE_TIMEOUT_MS)
++      }),
++    ])
++    return normalizeBeisenIdentity(result)
++  } catch {
++    return undefined
++  } finally {
++    if (timer !== undefined) clearTimeout(timer)
++  }
 +}
 +
 +function normalizeDomain(value: string): string {
@@ -53,7 +166,7 @@ index c3f0b10e..8e1b27d9 100644
  interface GuestLease {
    readonly owner: WebContents
    readonly partition: string
-@@ -21,7 +61,8 @@ export class DesktopBrowserGuests {
+@@ -21,7 +174,8 @@ export class DesktopBrowserGuests {
    constructor(private readonly hostUrl: () => string | undefined) {}
  
    /**
@@ -63,7 +176,7 @@ index c3f0b10e..8e1b27d9 100644
     * @param owner - authenticated primary application WebContents.
     * @param workspace - workspace identity received over IPC.
     * @returns opaque lease and the partition approved for it.
-@@ -32,8 +73,10 @@ export class DesktopBrowserGuests {
+@@ -32,8 +186,10 @@ export class DesktopBrowserGuests {
      }
      let partition = this.partitions.get(workspace)
      if (partition === undefined) {
@@ -76,7 +189,7 @@ index c3f0b10e..8e1b27d9 100644
        this.partitions.set(workspace, partition)
      }
      const lease = randomUUID() as DesktopBrowserLeaseId
-@@ -41,6 +84,71 @@ export class DesktopBrowserGuests {
+@@ -41,6 +197,77 @@ export class DesktopBrowserGuests {
      return { lease, partition }
    }
  
@@ -138,17 +251,23 @@ index c3f0b10e..8e1b27d9 100644
 +    const activeGuest = lease.guest !== undefined && !lease.guest.isDestroyed() ? lease.guest : undefined
 +    const rawUserAgent = (typeof activeGuest?.getUserAgent === 'function' ? activeGuest.getUserAgent() : undefined)
 +      ?? (typeof browserSession.getUserAgent === 'function' ? browserSession.getUserAgent() : '')
++    const url = activeGuest !== undefined ? activeGuest.getURL() : ''
++    const beisenIdentity =
++      lease.partition === BEISEN_PERSISTENT_PARTITION && activeGuest !== undefined
++        ? await probeBeisenIdentityReadOnly(activeGuest, url)
++        : undefined
 +    return {
 +      cookies,
 +      userAgent: cleanRecruitUserAgent(rawUserAgent),
-+      url: activeGuest !== undefined ? activeGuest.getURL() : '',
++      url,
++      ...(beisenIdentity !== undefined ? { beisenIdentity } : {}),
 +    }
 +  }
 +
    /**
     * Release only a lease issued to this application window; workspace storage survives.
     * @param owner - authenticated IPC sender.
-@@ -90,6 +198,11 @@ export class DesktopBrowserGuests {
+@@ -90,6 +317,11 @@ export class DesktopBrowserGuests {
          devTools: !app.isPackaged,
        })
        params.httpreferrer = ''
@@ -160,7 +279,7 @@ index c3f0b10e..8e1b27d9 100644
      })
      owner.on('did-attach-webview', (_event, guest) => {
        let attachedLease: DesktopBrowserLeaseId | undefined
-@@ -105,6 +218,10 @@ export class DesktopBrowserGuests {
+@@ -105,6 +337,10 @@ export class DesktopBrowserGuests {
          }
          lease.guest = guest
          attachedLease = id
@@ -171,7 +290,7 @@ index c3f0b10e..8e1b27d9 100644
          lease.releaseInput = attachInput(guest, id)
          guest.once('destroyed', () => { lease.releaseInput?.(); this.leases.delete(id) })
        })
-@@ -138,7 +255,11 @@ export class DesktopBrowserGuests {
+@@ -138,7 +374,11 @@ export class DesktopBrowserGuests {
      owner.once('destroyed', releaseAll)
    }
  
@@ -288,7 +407,7 @@ diff --git a/packages/client/ui-sidebar-browser/src/types.ts b/packages/client/u
 index 932211e1..eb35eb32 100644
 --- a/packages/client/ui-sidebar-browser/src/types.ts
 +++ b/packages/client/ui-sidebar-browser/src/types.ts
-@@ -16,12 +16,43 @@ export interface DesktopBrowserOpenRequest {
+@@ -16,12 +16,53 @@ export interface DesktopBrowserOpenRequest {
    readonly url: string
  }
  
@@ -305,11 +424,21 @@ index 932211e1..eb35eb32 100644
 +  readonly partitionKey?: unknown
 +}
 +
++/** Minimal read-only Beisen identity and Quark runtime metadata probed from cloud.italent.cn. */
++export interface DesktopBrowserBeisenIdentity {
++  readonly tenantId: number | null
++  readonly operatorUserId: number | null
++  readonly operatorName?: string | null
++  readonly rule: readonly number[] | null
++  readonly hookOverride: boolean
++}
++
 +/** One-way, read-only session snapshot of a controlled recruiting browser guest. */
 +export interface DesktopBrowserSessionSnapshot {
 +  readonly cookies: readonly DesktopBrowserSessionCookie[]
 +  readonly userAgent: string
 +  readonly url: string
++  readonly beisenIdentity?: DesktopBrowserBeisenIdentity
 +}
 +
  /** Origin-scoped operations; no Electron objects or arbitrary IPC cross this interface. */

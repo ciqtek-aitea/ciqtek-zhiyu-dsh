@@ -1,17 +1,26 @@
 import { createElement, useEffect, useState } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
 import type {
+  BeisenDualStatusResponse,
+  BeisenPersonalWebStatus,
+  BeisenStatusSsePayload,
   CaptureBatchView,
   ChannelSessionStatus,
   CommissionStatusResponse,
   PlatformId
 } from '../../shared/types.js'
+import { BeisenBrowserTab } from '../components/BeisenBrowserTab.js'
+import { BeisenConnectionsPanel } from '../components/BeisenConnectionsPanel.js'
 import { ChannelBrowserTab } from '../components/ChannelBrowserTab.js'
 import { CommissionConnectionsPanel } from '../components/CommissionConnectionsPanel.js'
 import { MobileRelaySettingsCard } from '../components/MobileRelaySettingsCard.js'
 import { RecruitingReviewTab } from '../components/RecruitingReviewTab.js'
 import { ZhiyuPlatformTab } from '../components/ZhiyuPlatformTab.js'
-import type { DesktopBrowserBridge, RecruitingApiClient } from '../types.js'
+import {
+  parseBeisenStatusSsePayload,
+  type DesktopBrowserBridge,
+  type RecruitingApiClient
+} from '../types.js'
 
 export const BOTS_PANEL_SELECTOR = '[data-dsh-bots-panel]'
 export const BOTS_RAIL_SELECTOR = '[data-dsh-bots-rail]'
@@ -27,6 +36,8 @@ export const BOTS_CLI_UPDATE_ATTR = 'data-dsh-bots-recruiting-cli-update'
 export const BOTS_COMMISSION_HEADER_ATTR = 'data-dsh-bots-commission-header-status'
 export const BOTS_COMMISSION_CONNECTIONS_ATTR = 'data-dsh-bots-commission-connections'
 export const BOTS_COMMISSION_TEMPLATE_ATTR = 'data-dsh-bots-commission-template-chip'
+export const BOTS_BEISEN_HEADER_ATTR = 'data-dsh-bots-beisen-header-status'
+export const BOTS_BEISEN_CONNECTIONS_ATTR = 'data-dsh-bots-beisen-connections'
 export const BOTS_RAIL_HEAD_SELECTOR = '[data-dsh-bots-rail-head]'
 export const BOTS_WINDOW_DRAG_STRIP_ATTR = 'data-dsh-bots-window-drag-strip'
 const BOTS_DRAG_OWNED_ATTR = 'data-dsh-recruiting-drag-owned'
@@ -59,6 +70,7 @@ export type EmbeddedRecruitingView =
   | 'boss'
   | 'zhilian'
   | '51job'
+  | 'beisen'
 
 export type PlatformDotTone = 'online' | 'running' | 'offline'
 
@@ -115,6 +127,14 @@ const SUITE_TILE_SPECS: readonly SuiteTileSpec[] = [
     order: 8,
     badgeText: '51',
     badgeFontSize: 9.8
+  },
+  {
+    view: 'beisen',
+    label: '北森',
+    title: '北森 · 北森个人登录常驻浏览器与单向登录态同步',
+    order: 9,
+    badgeText: '森',
+    badgeFontSize: 10.5
   }
 ]
 
@@ -184,6 +204,73 @@ export function isCommissionBotDetail(detail: HTMLElement | null | undefined): b
   const headerText = (header.textContent ?? '').trim()
   if (headerText.includes('销售提成')) return true
   return false
+}
+
+/**
+ * Detects whether an active `[data-dsh-bots-detail]` container belongs to the Beisen
+ * Process Specialist (`@beisen` or display name containing `北森流程专员`).
+ */
+export function isBeisenBotDetail(detail: HTMLElement | null | undefined): boolean {
+  if (!detail || typeof detail.querySelector !== 'function') return false
+  const header = detail.querySelector('header') ?? detail
+  const monoSpans = Array.from(header.querySelectorAll<HTMLElement>('.dshb-mono'))
+  for (const span of monoSpans) {
+    const raw = (span.textContent ?? '').trim().toLowerCase()
+    if (raw === '@beisen') return true
+  }
+  const headerText = (header.textContent ?? '').trim()
+  if (headerText.includes('北森流程专员')) return true
+  return false
+}
+
+/**
+ * Maps a Beisen personal web session status to the strict 3-state nav dot tone:
+ * - `running` (blue): private protocol execution or sync in progress (`busy === true`)
+ * - `online` (green): ONLY when `state === 'online' && verified === true` (disk-only unverified stays red!)
+ * - `offline` (red): logged out, expired, quark drift, or unverified
+ */
+export function resolveBeisenDotTone(
+  status: Pick<BeisenPersonalWebStatus, 'state' | 'verified' | 'busy'> | null | undefined
+): PlatformDotTone {
+  if (!status) return 'offline'
+  if (status.busy === true) return 'running'
+  if (status.state === 'online' && status.verified === true) return 'online'
+  return 'offline'
+}
+
+export type BeisenHeaderDotTone = 'green' | 'amber' | 'red'
+
+/**
+ * Maps Beisen dual-engine status to compact header pill dot tones for `@beisen`.
+ */
+export function resolveBeisenHeaderDotTones(
+  status:
+    | {
+        configured?: boolean
+        registryReady?: boolean
+        personalWeb?: Pick<BeisenPersonalWebStatus, 'state' | 'verified' | 'busy'> | null
+      }
+    | null
+    | undefined
+): { openApi: BeisenHeaderDotTone; personalWeb: BeisenHeaderDotTone } {
+  const openApi: BeisenHeaderDotTone = !status
+    ? 'red'
+    : status.configured && status.registryReady !== false
+      ? 'green'
+      : status.configured
+        ? 'amber'
+        : 'red'
+  const pw = status?.personalWeb
+  const personalWeb: BeisenHeaderDotTone = !pw
+    ? 'red'
+    : pw.busy === true
+      ? 'amber'
+      : pw.state === 'online' && pw.verified === true
+        ? 'green'
+        : pw.state === 'quark_drift'
+          ? 'amber'
+          : 'red'
+  return { openApi, personalWeb }
 }
 
 /**
@@ -508,7 +595,8 @@ function EmbeddedRecruitingSuiteOverlay({
   subscribe,
   onOpenZhiyuBatch,
   onFocusAiChat,
-  onZhiyuAuthChanged
+  onZhiyuAuthChanged,
+  onBeisenStatusChanged
 }: {
   apiClient: RecruitingApiClient
   browserBridge: DesktopBrowserBridge | null
@@ -516,6 +604,7 @@ function EmbeddedRecruitingSuiteOverlay({
   onOpenZhiyuBatch: (batchId: string) => void
   onFocusAiChat: (prefillText?: string) => void
   onZhiyuAuthChanged: (authenticated: boolean) => void
+  onBeisenStatusChanged: (payload: BeisenStatusSsePayload) => void
 }) {
   const [state, setState] = useState<OverlayViewState>({
     activeView: 'none',
@@ -581,6 +670,13 @@ function EmbeddedRecruitingSuiteOverlay({
           apiClient,
           browserBridge,
           singlePlatform: active as PlatformId
+        })
+      : null,
+    active === 'beisen'
+      ? createElement(BeisenBrowserTab, {
+          apiClient,
+          browserBridge,
+          onBeisenStatusChanged
         })
       : null
   )
@@ -662,6 +758,16 @@ export function installBotsPanelCalibrationBridge(
   let commissionStatusCache: CommissionStatusResponse | null = null
   let commissionStatusFetching = false
   let commissionStatusLoadedAt = 0
+  let beisenHeaderButton: HTMLButtonElement | null = null
+  let beisenOpenApiDot: HTMLSpanElement | null = null
+  let beisenPersonalWebDot: HTMLSpanElement | null = null
+  let beisenConnectionsHost: HTMLDivElement | null = null
+  let beisenConnectionsRoot: Root | null = null
+  let beisenStatusCache: BeisenDualStatusResponse | null = null
+  let beisenPersonalWebCache: BeisenPersonalWebStatus | null = null
+  let beisenOpenApiConfigured: boolean | null = null
+  let beisenStatusFetching = false
+  let beisenStatusLoadedAt = 0
   let moreExpanded = readStoredMoreOpen()
   let overlayDiv: HTMLDivElement | null = null
   let reactRoot: Root | null = null
@@ -1107,6 +1213,200 @@ export function installBotsPanelCalibrationBridge(
     )
   }
 
+  const renderBeisenHeaderPill = () => {
+    if (!beisenHeaderButton || !beisenOpenApiDot || !beisenPersonalWebDot) return
+    const tones = resolveBeisenHeaderDotTones(
+      beisenStatusCache ??
+        (beisenPersonalWebCache || beisenOpenApiConfigured !== null
+          ? {
+              configured: beisenOpenApiConfigured ?? false,
+              registryReady: true,
+              personalWeb: beisenPersonalWebCache
+            }
+          : null)
+    )
+    const colorOf = (t: BeisenHeaderDotTone) =>
+      t === 'green' ? '#10b981' : t === 'amber' ? '#f59e0b' : '#ef4444'
+    beisenOpenApiDot.style.background = colorOf(tones.openApi)
+    beisenPersonalWebDot.style.background = colorOf(tones.personalWeb)
+    const pw = beisenStatusCache?.personalWeb ?? beisenPersonalWebCache
+    const openApiLabel =
+      tones.openApi === 'green'
+        ? '已连接'
+        : tones.openApi === 'amber'
+          ? '注册表未就绪'
+          : '未配置'
+    const personalLabel = pw?.busy
+      ? '协议执行中'
+      : pw?.state === 'online' && pw.verified
+        ? pw.operatorName
+          ? `已验明（${pw.operatorName}）`
+          : '已验明在线'
+        : pw?.state === 'quark_drift'
+          ? '签名策略漂移'
+          : pw?.state === 'expired'
+            ? '登录已过期'
+            : '未登录'
+    const nextTitle = `北森 OpenAPI：${openApiLabel} ｜ 北森个人登录：${personalLabel}（点击直达「连接」管理页）`
+    if (beisenHeaderButton.title !== nextTitle) {
+      beisenHeaderButton.title = nextTitle
+    }
+  }
+
+  const refreshBeisenStatus = (force = false) => {
+    if (!options.apiClient.getBeisenStatus || beisenStatusFetching) return
+    const nowMs = Date.now()
+    if (!force && beisenStatusLoadedAt > 0 && nowMs - beisenStatusLoadedAt < 15_000) {
+      return
+    }
+    beisenStatusFetching = true
+    void options.apiClient
+      .getBeisenStatus(false)
+      .then((st) => {
+        if (disposed) return
+        beisenStatusCache = st
+        beisenPersonalWebCache = st.personalWeb
+        beisenOpenApiConfigured = st.configured
+        beisenStatusLoadedAt = Date.now()
+        renderBadgeAndDots()
+        renderBeisenHeaderPill()
+      })
+      .catch(() => undefined)
+      .finally(() => {
+        beisenStatusFetching = false
+      })
+  }
+
+  const unmountBeisenConnectionsPanel = () => {
+    if (beisenConnectionsRoot) {
+      try {
+        beisenConnectionsRoot.unmount()
+      } catch {
+        // Ignore teardown errors
+      }
+      beisenConnectionsRoot = null
+    }
+    beisenConnectionsHost?.remove()
+    beisenConnectionsHost = null
+  }
+
+  /**
+   * Mounts compact dual status dots (`北森 OpenAPI` + `北森个人登录`) in `@beisen`'s header
+   * tablist bar and mounts `BeisenConnectionsPanel` inside its native「连接」tab
+   * (`[data-dsh-bots-connections]`).
+   */
+  const syncBeisenBotUi = (contentPane: HTMLElement | null) => {
+    const detail = contentPane?.querySelector<HTMLElement>('[data-dsh-bots-detail]') ?? null
+    const isBeisen = isBeisenBotDetail(detail)
+    if (!detail || !isBeisen) {
+      beisenHeaderButton?.remove()
+      beisenHeaderButton = null
+      beisenOpenApiDot = null
+      beisenPersonalWebDot = null
+      unmountBeisenConnectionsPanel()
+      return
+    }
+
+    // 1. Header dual status-dot pill
+    const tablist = detail.querySelector<HTMLElement>('header nav[role="tablist"]')
+    if (tablist) {
+      if (!beisenHeaderButton || beisenHeaderButton.parentElement !== tablist) {
+        beisenHeaderButton?.remove()
+        const btn = document.createElement('button')
+        btn.type = 'button'
+        btn.setAttribute(BOTS_BEISEN_HEADER_ATTR, 'true')
+        btn.style.marginLeft = 'auto'
+        btn.style.alignSelf = 'center'
+        btn.style.marginBottom = '6px'
+        btn.style.display = 'inline-flex'
+        btn.style.alignItems = 'center'
+        btn.style.gap = '10px'
+        btn.style.padding = '3px 10px'
+        btn.style.borderRadius = '999px'
+        btn.style.fontSize = '11.5px'
+        btn.style.fontWeight = '600'
+        btn.style.lineHeight = '1.3'
+        btn.style.cursor = 'pointer'
+        btn.style.whiteSpace = 'nowrap'
+        btn.style.flex = 'none'
+        btn.style.background = 'rgba(16, 185, 129, 0.1)'
+        btn.style.border = '1px solid rgba(16, 185, 129, 0.32)'
+        btn.style.color = 'var(--dshb-text, #eceff4)'
+        btn.style.setProperty('-webkit-app-region', 'no-drag')
+
+        const makeItem = (label: string, attr: string) => {
+          const wrap = document.createElement('span')
+          wrap.style.display = 'inline-flex'
+          wrap.style.alignItems = 'center'
+          wrap.style.gap = '5px'
+          wrap.style.pointerEvents = 'none'
+          const dot = document.createElement('span')
+          dot.setAttribute(attr, 'true')
+          dot.style.width = '7px'
+          dot.style.height = '7px'
+          dot.style.borderRadius = '999px'
+          dot.style.background = '#ef4444'
+          dot.style.display = 'inline-block'
+          const txt = document.createElement('span')
+          txt.textContent = label
+          wrap.append(dot, txt)
+          return { wrap, dot }
+        }
+
+        const openApiItem = makeItem('北森 OpenAPI', 'data-beisen-dot-openapi')
+        const personalWebItem = makeItem('北森个人登录', 'data-beisen-dot-personal-web')
+        btn.append(openApiItem.wrap, personalWebItem.wrap)
+        btn.addEventListener('click', (ev) => {
+          ev.stopPropagation()
+          const connTab = detail.querySelector<HTMLButtonElement>(
+            'button[data-dsh-bots-tab="connections"]'
+          )
+          connTab?.click()
+        })
+        tablist.append(btn)
+        beisenHeaderButton = btn
+        beisenOpenApiDot = openApiItem.dot
+        beisenPersonalWebDot = personalWebItem.dot
+        renderBeisenHeaderPill()
+        refreshBeisenStatus(false)
+      }
+    }
+
+    // 2. Native「连接」tab panel injection
+    const connContainer = detail.querySelector<HTMLElement>('[data-dsh-bots-connections]')
+    if (!connContainer) {
+      unmountBeisenConnectionsPanel()
+      return
+    }
+    const innerCol = (connContainer.firstElementChild as HTMLElement | null) ?? connContainer
+    if (beisenConnectionsHost && beisenConnectionsHost.parentElement === innerCol) {
+      return
+    }
+    unmountBeisenConnectionsPanel()
+    const hostDiv = document.createElement('div')
+    hostDiv.setAttribute(BOTS_BEISEN_CONNECTIONS_ATTR, 'true')
+    innerCol.prepend(hostDiv)
+    beisenConnectionsHost = hostDiv
+    beisenConnectionsRoot = createRoot(hostDiv)
+    beisenConnectionsRoot.render(
+      createElement(BeisenConnectionsPanel, {
+        apiClient: options.apiClient,
+        initialStatus: beisenStatusCache,
+        onStatusChange: (st) => {
+          beisenStatusCache = st
+          beisenPersonalWebCache = st.personalWeb
+          beisenOpenApiConfigured = st.configured
+          beisenStatusLoadedAt = Date.now()
+          renderBadgeAndDots()
+          renderBeisenHeaderPill()
+        },
+        onOpenBeisenLogin: () => {
+          setActiveView('beisen')
+        }
+      })
+    )
+  }
+
   /**
    * Injects a built-in「销售提成专员（内置模板）」chip into `@kadaliao/dsh-bots`'s `+ 新建 Bot`
    * modal next to the native persona chips (0 modification to `@kadaliao/dsh-bots`).
@@ -1366,6 +1666,19 @@ export function installBotsPanelCalibrationBridge(
             : '登录已掉线或未登录，点击扫码'
       setDot(p, tone, suffix)
     }
+
+    const beisenTone = resolveBeisenDotTone(beisenPersonalWebCache)
+    const beisenSuffix =
+      beisenTone === 'running'
+        ? '私有协议执行中'
+        : beisenTone === 'online'
+          ? beisenPersonalWebCache?.operatorName
+            ? `已验明在线 · ${beisenPersonalWebCache.operatorName}`
+            : '已验明在线'
+          : beisenPersonalWebCache?.state === 'quark_drift'
+            ? '签名策略漂移，请检查'
+            : '未登录或已过期，点击登录北森'
+    setDot('beisen', beisenTone, beisenSuffix)
   }
 
   const refreshLiveStatuses = async () => {
@@ -1412,8 +1725,26 @@ export function installBotsPanelCalibrationBridge(
       )
     }
 
+    if (options.apiClient.getBeisenStatus) {
+      tasks.push(
+        options.apiClient
+          .getBeisenStatus(false)
+          .then((st) => {
+            if (disposed) return
+            beisenStatusCache = st
+            beisenPersonalWebCache = st.personalWeb
+            beisenOpenApiConfigured = st.configured
+            beisenStatusLoadedAt = Date.now()
+          })
+          .catch(() => undefined)
+      )
+    }
+
     await Promise.all(tasks)
-    if (!disposed) renderBadgeAndDots()
+    if (!disposed) {
+      renderBadgeAndDots()
+      renderBeisenHeaderPill()
+    }
   }
 
   const setActiveView = (nextView: EmbeddedRecruitingView, zhiyuBatchId: string | null = null) => {
@@ -1486,6 +1817,11 @@ export function installBotsPanelCalibrationBridge(
     commissionHorizonDot = null
     commissionHeaderBadge = null
     unmountCommissionConnectionsPanel()
+    beisenHeaderButton?.remove()
+    beisenHeaderButton = null
+    beisenOpenApiDot = null
+    beisenPersonalWebDot = null
+    unmountBeisenConnectionsPanel()
     unmountMobileRelaySettingsCard()
     commissionTemplateButton?.remove()
     commissionTemplateButton = null
@@ -1513,6 +1849,7 @@ export function installBotsPanelCalibrationBridge(
       syncSettingsModalSummaryRow()
       syncSettingsModalMobileRelayCard()
       syncCommissionBotUi(contentPane)
+      syncBeisenBotUi(contentPane)
       syncNewBotCommissionTemplateChip()
       applyBotsPanelWindowDrag(panel, rail)
       return
@@ -1737,6 +2074,19 @@ export function installBotsPanelCalibrationBridge(
         onZhiyuAuthChanged: (authenticated) => {
           zhiyuAuthenticated = authenticated
           renderBadgeAndDots()
+        },
+        onBeisenStatusChanged: (payload) => {
+          beisenPersonalWebCache = payload.personalWeb
+          beisenOpenApiConfigured = payload.openApiConfigured
+          if (beisenStatusCache) {
+            beisenStatusCache = {
+              ...beisenStatusCache,
+              configured: payload.openApiConfigured,
+              personalWeb: payload.personalWeb
+            }
+          }
+          renderBadgeAndDots()
+          renderBeisenHeaderPill()
         }
       })
     )
@@ -1770,6 +2120,7 @@ export function installBotsPanelCalibrationBridge(
     syncSettingsModalSummaryRow()
     syncSettingsModalMobileRelayCard()
     syncCommissionBotUi(contentPane)
+    syncBeisenBotUi(contentPane)
     syncNewBotCommissionTemplateChip()
     refreshSummaryPref()
     void refreshLiveStatuses()
@@ -1818,7 +2169,7 @@ export function installBotsPanelCalibrationBridge(
     if (!el) return false
     return Boolean(
       el.closest(
-        `[${BOTS_SUMMARY_TOGGLE_ATTR}], [${BOTS_SUMMARY_SETTING_ATTR}], [${BOTS_MOBILE_RELAY_SETTING_ATTR}], [${BOTS_MORE_TOGGLE_ATTR}], [${BOTS_CLI_UPDATE_ATTR}], [${BOTS_CALIBRATION_PANE_ATTR}], [${BOTS_COMMISSION_HEADER_ATTR}], [${BOTS_COMMISSION_CONNECTIONS_ATTR}], [${BOTS_COMMISSION_TEMPLATE_ATTR}]`
+        `[${BOTS_SUMMARY_TOGGLE_ATTR}], [${BOTS_SUMMARY_SETTING_ATTR}], [${BOTS_MOBILE_RELAY_SETTING_ATTR}], [${BOTS_MORE_TOGGLE_ATTR}], [${BOTS_CLI_UPDATE_ATTR}], [${BOTS_CALIBRATION_PANE_ATTR}], [${BOTS_COMMISSION_HEADER_ATTR}], [${BOTS_COMMISSION_CONNECTIONS_ATTR}], [${BOTS_COMMISSION_TEMPLATE_ATTR}], [${BOTS_BEISEN_HEADER_ATTR}], [${BOTS_BEISEN_CONNECTIONS_ATTR}]`
       )
     )
   }
@@ -1849,6 +2200,24 @@ export function installBotsPanelCalibrationBridge(
       })
       es.addEventListener('channel_status', () => {
         void refreshLiveStatuses()
+      })
+      es.addEventListener('beisen_status', (event: Event) => {
+        const payload = parseBeisenStatusSsePayload(String((event as MessageEvent).data || '{}'))
+        if (!payload) {
+          void refreshLiveStatuses()
+          return
+        }
+        beisenPersonalWebCache = payload.personalWeb
+        beisenOpenApiConfigured = payload.openApiConfigured
+        if (beisenStatusCache) {
+          beisenStatusCache = {
+            ...beisenStatusCache,
+            configured: payload.openApiConfigured,
+            personalWeb: payload.personalWeb
+          }
+        }
+        renderBadgeAndDots()
+        renderBeisenHeaderPill()
       })
       sseSource = es
     } catch {
