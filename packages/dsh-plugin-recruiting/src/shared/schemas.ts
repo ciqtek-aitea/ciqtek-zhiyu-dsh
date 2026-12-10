@@ -482,8 +482,8 @@ export const beisenChannelDescriptorSchema = z.object({
   partition: z.literal('persist:dsh-recruit-beisen'),
   allowedDomains: z.tuple([z.literal('italent.cn')]),
   availability: channelAvailabilitySchema,
-  homeUrl: z.literal('https://cloud.italent.cn/'),
-  loginUrl: z.literal('https://cloud.italent.cn/'),
+  homeUrl: z.literal('https://www.italent.cn/'),
+  loginUrl: z.literal('https://www.italent.cn/Login'),
   description: z.string().min(1)
 })
 

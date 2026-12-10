@@ -68,8 +68,8 @@ export const BEISEN_CHANNEL_DESCRIPTOR: BeisenChannelDescriptor = Object.freeze(
   partition: BEISEN_BROWSER_PARTITION,
   allowedDomains: Object.freeze(['italent.cn'] as const),
   availability: 'enabled',
-  homeUrl: 'https://cloud.italent.cn/',
-  loginUrl: 'https://cloud.italent.cn/',
+  homeUrl: 'https://www.italent.cn/',
+  loginUrl: 'https://www.italent.cn/Login',
   description: '已启用：持久化分区 persist:dsh-recruit-beisen + 单向只读快照同步 + 个人业务筛选通道'
 })
 
