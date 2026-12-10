@@ -5,6 +5,7 @@ import 'package:dsh_bots/auth/oneid_auth.dart';
 import 'package:dsh_bots/core/computer.dart';
 import 'package:dsh_bots/state/providers.dart';
 import 'package:dsh_bots/ui/app.dart';
+import 'package:dsh_bots/ui/oneid_gate_page.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
@@ -28,6 +29,7 @@ class _FakeOneIdApi implements OneIdAuthApi {
   int meCalls = 0;
   int refreshCalls = 0;
   int exchangeCalls = 0;
+  Completer<OneIdRefreshResult>? pendingRefresh;
 
   OneIdMeResult nextMe = const OneIdMeResult(ok: false, statusCode: 401, reason: 'unauthorized');
   OneIdRefreshResult nextRefresh = const OneIdRefreshResult(ok: false, statusCode: 401, reason: 'unauthorized');
@@ -62,6 +64,9 @@ class _FakeOneIdApi implements OneIdAuthApi {
   @override
   Future<OneIdRefreshResult> refresh(String refreshToken) async {
     refreshCalls++;
+    if (pendingRefresh != null) {
+      return pendingRefresh!.future;
+    }
     return nextRefresh;
   }
 
@@ -87,6 +92,7 @@ void main() {
         oneIdAuthBaseUrlProvider.overrideWithValue('https://gw.example.com/dshbots-gw'),
         oneIdAuthApiProvider.overrideWithValue(api),
         oneIdAuthLinkProvider.overrideWithValue(links),
+        oneIdUseInAppWebViewProvider.overrideWithValue(false),
         oneIdUrlLauncherProvider.overrideWithValue((uri) async {
           launched.add(uri);
           return true;
@@ -271,5 +277,158 @@ void main() {
     expect(api.startModes, isEmpty);
 
     await tester.pumpWidget(const SizedBox());
+  });
+
+  test('Single-flight refreshIfNeeded deduplicates concurrent 401 refresh calls to prevent refresh_token_replayed', () async {
+    final store = await storeWith([]);
+    await store.write(OneIdAuthNotifier.accessTokenKey, 'stale-access');
+    await store.write(OneIdAuthNotifier.refreshTokenKey, 'shared-refresh-1');
+
+    final refreshCompleter = Completer<OneIdRefreshResult>();
+    final api = _FakeOneIdApi()
+      ..nextMe = const OneIdMeResult(
+        ok: true,
+        statusCode: 200,
+        user: OneIdUser(sub: 'emp-008', name: '陈工'),
+      )
+      ..pendingRefresh = refreshCompleter;
+
+    final container = ProviderContainer(
+      overrides: [
+        prefsProvider.overrideWithValue(store),
+        secretsProvider.overrideWithValue(store),
+        oneIdAuthBaseUrlProvider.overrideWithValue('https://gw.example.com/dshbots-gw'),
+        oneIdAuthApiProvider.overrideWithValue(api),
+        oneIdAuthLinkProvider.overrideWithValue(null),
+      ],
+    );
+    addTearDown(container.dispose);
+
+    // Trigger bootstrap and wait until authenticated.
+    container.read(oneIdAuthProvider);
+    await Future<void>.delayed(const Duration(milliseconds: 20));
+    expect(container.read(oneIdAuthProvider).status, OneIdAuthStatus.authenticated);
+
+    // Fire 5 concurrent refreshIfNeeded() calls simultaneously (simulating parallel 401 responses).
+    final notifier = container.read(oneIdAuthProvider.notifier);
+    final futures = List.generate(5, (_) => notifier.refreshIfNeeded());
+    await Future<void>.delayed(Duration.zero);
+
+    // Exactly ONE /auth/refresh HTTP call must be in flight!
+    expect(api.refreshCalls, 1);
+
+    refreshCompleter.complete(
+      const OneIdRefreshResult(
+        ok: true,
+        statusCode: 200,
+        accessToken: 'fresh-access-single-flight',
+        refreshToken: 'fresh-refresh-single-flight',
+        user: OneIdUser(sub: 'emp-008', name: '陈工'),
+      ),
+    );
+    final results = await Future.wait(futures);
+    expect(results, [true, true, true, true, true]);
+    expect(api.refreshCalls, 1);
+    expect(await store.read(OneIdAuthNotifier.accessTokenKey), 'fresh-access-single-flight');
+    expect(await store.read(OneIdAuthNotifier.refreshTokenKey), 'fresh-refresh-single-flight');
+  });
+
+  testWidgets('In-app WebView OneID login intercepts login_required & ok callbacks without launching external browser', (tester) async {
+    final store = await storeWith([]);
+    final api = _FakeOneIdApi();
+    final links = _FakeAuthLinkSource();
+    final externalLaunches = <Uri>[];
+    addTearDown(links.close);
+
+    void Function(Uri)? latestCallback;
+    bool? latestIsSilent;
+    Uri? latestUri;
+
+    await tester.pumpWidget(ProviderScope(
+      retry: (_, _) => null,
+      overrides: [
+        prefsProvider.overrideWithValue(store),
+        secretsProvider.overrideWithValue(store),
+        oneIdAuthBaseUrlProvider.overrideWithValue('https://gw.example.com/dshbots-gw'),
+        oneIdAuthApiProvider.overrideWithValue(api),
+        oneIdAuthLinkProvider.overrideWithValue(links),
+        oneIdUrlLauncherProvider.overrideWithValue((uri) async {
+          externalLaunches.add(uri);
+          return true;
+        }),
+        oneIdWebAuthBuilderProvider.overrideWithValue(
+          (
+            context, {
+            required initialUri,
+            required authBaseUrl,
+            required isSilent,
+            required onControllerReady,
+            required onCallbackUri,
+            required onProgressChanged,
+            required onLoadError,
+          }) {
+            latestUri = initialUri;
+            latestIsSilent = isSilent;
+            latestCallback = onCallbackUri;
+            return Center(child: Text('ONEID_WEBVIEW:${isSilent ? 'silent' : 'interactive'}'));
+          },
+        ),
+      ],
+      child: const DshBotsApp(),
+    ));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 50));
+
+    // 1. Cold start runs silent SSO inside hidden 1x1 WebView — NEVER launches external Safari/Chrome!
+    expect(api.startModes, ['silent']);
+    expect(externalLaunches, isEmpty);
+    expect(latestIsSilent, isTrue);
+    expect(latestUri?.queryParameters['mode'], 'silent');
+    expect(find.byKey(const Key('oneid_silent_webview_host')), findsOneWidget);
+
+    // 2. Intercepting dshbots://oneid?status=login_required returns cleanly to login button without looping.
+    latestCallback!.call(Uri.parse('dshbots://oneid?status=login_required'));
+    await tester.pumpAndSettle();
+    expect(api.startModes, ['silent']);
+    expect(find.byKey(const Key('oneid_silent_webview_host')), findsNothing);
+    expect(find.text('使用国仪 OneID（钉钉）登录'), findsOneWidget);
+
+    // 3. Tapping login opens the in-app interactive WebView panel (still zero external browser launch).
+    api.nextExchange = const OneIdExchangeResult(
+      status: 'authorized',
+      accessToken: 'webview-access-1',
+      refreshToken: 'webview-refresh-1',
+      user: OneIdUser(sub: 'emp-009', name: '赵工'),
+    );
+    await tester.tap(find.text('使用国仪 OneID（钉钉）登录'));
+    await tester.pumpAndSettle();
+    expect(api.startModes, ['silent', 'interactive']);
+    expect(externalLaunches, isEmpty);
+    expect(latestIsSilent, isFalse);
+    expect(find.byKey(const Key('oneid_interactive_webview_panel')), findsOneWidget);
+    expect(find.byKey(const Key('oneid_fallback_browser_btn')), findsOneWidget);
+
+    // 4. Intercepting dshbots://oneid?status=ok exchanges tokens and enters HomeShell.
+    latestCallback!.call(Uri.parse('dshbots://oneid?status=ok'));
+    await tester.pumpAndSettle();
+    expect(api.exchangeCalls, 1);
+    expect(await store.read(OneIdAuthNotifier.accessTokenKey), 'webview-access-1');
+    expect(find.text('Over SSH'), findsOneWidget);
+    expect(find.text('赵工'), findsOneWidget);
+
+    await tester.pumpWidget(const SizedBox());
+  });
+
+  test('isAllowedOneIdAuthWebUrl enforces strict HTTPS whitelist for gateway, IdP, and DingTalk OAuth domains', () {
+    final initUri = Uri.parse('https://oneid.ciqtek.com/oauth2/authorize');
+    const gw = 'https://zhiyu.ciqtek.com/dshbots-gw';
+
+    expect(isAllowedOneIdAuthWebUrl(Uri.parse('https://zhiyu.ciqtek.com/dshbots-gw/auth/oneid/callback'), authBaseUrl: gw, initialUri: initUri), isTrue);
+    expect(isAllowedOneIdAuthWebUrl(Uri.parse('https://oneid.ciqtek.com/login'), authBaseUrl: gw, initialUri: initUri), isTrue);
+    expect(isAllowedOneIdAuthWebUrl(Uri.parse('https://login.dingtalk.com/oauth2/auth'), authBaseUrl: gw, initialUri: initUri), isTrue);
+    expect(isAllowedOneIdAuthWebUrl(Uri.parse('https://evil.example.com/phish'), authBaseUrl: gw, initialUri: initUri), isFalse);
+    expect(isAllowedOneIdAuthWebUrl(Uri.parse('http://oneid.ciqtek.com/login'), authBaseUrl: gw, initialUri: initUri), isFalse);
+    expect(isOneIdCallbackUri(Uri.parse('dshbots://oneid?status=ok')), isTrue);
+    expect(isOneIdCallbackUri(Uri.parse('dshbots://other?status=ok')), isFalse);
   });
 }

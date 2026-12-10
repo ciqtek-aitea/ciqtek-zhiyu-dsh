@@ -28,6 +28,7 @@ class _FakePdfRenderer implements PdfPageRenderer {
   int renderCalls = 0;
   int closeCalls = 0;
   int pageCount = 2;
+  final List<double> seenScales = [];
 
   @override
   Future<PdfDocumentInfo> open(String path) async {
@@ -41,6 +42,7 @@ class _FakePdfRenderer implements PdfPageRenderer {
   @override
   Future<Uint8List> renderPage(String path, int pageIndex, {double scale = 2.0}) async {
     renderCalls++;
+    seenScales.add(scale);
     return _kTinyPng;
   }
 
@@ -386,6 +388,78 @@ void main() {
       await tester.tap(find.text('Back to online resume'));
       await settle(tester);
       expect(find.text('OPEN_WORD'), findsOneWidget);
+    });
+
+    testWidgets('PDF viewer renders at 2.5x scale with BoxFit.fill, supports double-tap 100%<->200% zoom, and clamps step zoom at 300%', (tester) async {
+      final tempDir = Directory.systemTemp.createTempSync('dsh_viewer_zoom_test_');
+      addTearDown(() {
+        if (tempDir.existsSync()) tempDir.deleteSync(recursive: true);
+      });
+      final cacheMgr = ResumeCacheManager(tempDirProvider: () async => tempDir);
+      addTearDown(cacheMgr.dispose);
+      final fakePdf = _FakePdfRenderer()..pageCount = 1;
+      final api = _StreamingAttachmentApi();
+      final recApi = RecruitingApi(api: api, cacheManager: cacheMgr);
+
+      const cand = RecruitingCandidateCard(
+        uid: 'lu_zoom',
+        name: '陆冰冰',
+        platform: 'liepin',
+        attachment: CandidateAttachmentInfo(
+          kind: 'original_attachment',
+          verified: true,
+          filename: '陆冰冰_简历.pdf',
+          mimeType: 'application/pdf',
+          sizeBytes: 1800000,
+          sha256: 'e4f91a8c2d079991',
+        ),
+      );
+
+      await tester.pumpWidget(ProviderScope(
+        retry: (_, _) => null,
+        overrides: [
+          resumeCacheManagerProvider.overrideWithValue(cacheMgr),
+          pdfPageRendererProvider.overrideWithValue(fakePdf),
+          recruitingApiProvider.overrideWithValue(recApi),
+        ],
+        child: MaterialApp(
+          theme: appTheme(Brightness.light),
+          localizationsDelegates: AppLocalizations.localizationsDelegates,
+          supportedLocales: AppLocalizations.supportedLocales,
+          home: const ResumeAttachmentViewerPage(candidate: cand),
+        ),
+      ));
+      await settle(tester);
+
+      // 1. HD scale 2.5 and edge-to-edge BoxFit.fill + double.infinity width.
+      expect(fakePdf.seenScales, [2.5]);
+      final renderedImg = tester.widget<Image>(find.byType(Image).first);
+      expect(renderedImg.fit, BoxFit.fill);
+      expect(renderedImg.width, double.infinity);
+      expect(find.text('100%'), findsOneWidget);
+
+      // 2. Double-tap zooms smoothly from 100% -> 200%, and second double-tap resets to 100%.
+      final surfaceCenter = tester.getCenter(find.byKey(const Key('viewer_double_tap_surface')));
+      await tester.tapAt(surfaceCenter);
+      await tester.pump(const Duration(milliseconds: 50));
+      await tester.tapAt(surfaceCenter);
+      await tester.pumpAndSettle();
+      expect(find.text('200%'), findsOneWidget);
+
+      await tester.tapAt(surfaceCenter);
+      await tester.pump(const Duration(milliseconds: 50));
+      await tester.tapAt(surfaceCenter);
+      await tester.pumpAndSettle();
+      expect(find.text('100%'), findsOneWidget);
+
+      // 3. Step zoom-in reaches 300% and clamps cleanly at 300%.
+      for (var i = 0; i < 10; i++) {
+        await tester.tap(find.byKey(const Key('viewer_zoom_in')));
+        await tester.pump();
+      }
+      expect(find.text('300%'), findsOneWidget);
+
+      await tester.pumpWidget(const SizedBox());
     });
   });
 }

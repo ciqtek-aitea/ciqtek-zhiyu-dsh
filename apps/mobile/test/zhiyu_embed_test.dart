@@ -247,4 +247,98 @@ void main() {
 
     await tester.pumpWidget(const SizedBox());
   });
+
+  testWidgets('RecruitingHubTab lazy-mounts ZhiyuEmbedView only on Zhiyu segment and keeps it alive afterwards', (tester) async {
+    const c = Computer(id: 'c1', name: 'HR Mac', kind: ComputerKind.tailscale, host: 'gw.example.com', port: 443);
+    final m = await storeWith([c]);
+    final api = FakeApi(sampleState());
+    api.gets['recruiting/batches'] = () => {'ok': true, 'data': {'batches': []}};
+    final fakeCtrl = _FakeZhiyuHostController();
+    var webHostCreateCount = 0;
+
+    tester.view.physicalSize = const Size(1170, 2532);
+    tester.view.devicePixelRatio = 3;
+    addTearDown(tester.view.reset);
+
+    await tester.pumpWidget(ProviderScope(
+      retry: (_, _) => null,
+      overrides: [
+        prefsProvider.overrideWithValue(m),
+        secretsProvider.overrideWithValue(m),
+        connectorProvider.overrideWithValue((computer, store) async => FakeLink(api)),
+        zhiyuWebUrlProvider.overrideWithValue('https://zhiyu.example.com/m/'),
+        zhiyuWebHostBuilderProvider.overrideWithValue(
+          (
+            context, {
+            required initialUri,
+            required configuredBase,
+            required onControllerReady,
+            required onUrlChanged,
+            required onProgressChanged,
+            required onBlockedNavigation,
+            required onLoadError,
+          }) {
+            return _CountingZhiyuHost(
+              onInit: () {
+                webHostCreateCount++;
+                onControllerReady(fakeCtrl);
+              },
+              label: 'LAZY_ZHIYU:${initialUri.toString()}',
+            );
+          },
+        ),
+      ],
+      child: const DshBotsApp(),
+    ));
+    await settle(tester);
+
+    // 1. Entering Tab 2 (Calibration) MUST NOT mount ZhiyuEmbedView or its WebView!
+    await tester.tap(find.text('Calibration'));
+    await settle(tester);
+    expect(find.byType(ZhiyuEmbedView), findsNothing);
+    expect(webHostCreateCount, 0);
+
+    // 2. Switching to Zhiyu mounts ZhiyuEmbedView with isVisible = true.
+    await tester.tap(find.text('Zhiyu'));
+    await settle(tester);
+    expect(find.byType(ZhiyuEmbedView), findsOneWidget);
+    expect(tester.widget<ZhiyuEmbedView>(find.byType(ZhiyuEmbedView)).isVisible, isTrue);
+    expect(webHostCreateCount, 1);
+
+    // 3. Switching back to Calibration keeps ZhiyuEmbedView alive in IndexedStack with isVisible = false.
+    await tester.tap(find.text('Calibration').first);
+    await settle(tester);
+    final hiddenFinder = find.byType(ZhiyuEmbedView, skipOffstage: false);
+    expect(hiddenFinder, findsOneWidget);
+    expect(tester.widget<ZhiyuEmbedView>(hiddenFinder).isVisible, isFalse);
+    expect(webHostCreateCount, 1);
+
+    // 4. Returning to Zhiyu reuses the already-mounted instance without recreating it.
+    await tester.tap(find.text('Zhiyu'));
+    await settle(tester);
+    expect(tester.widget<ZhiyuEmbedView>(find.byType(ZhiyuEmbedView)).isVisible, isTrue);
+    expect(webHostCreateCount, 1);
+
+    await tester.pumpWidget(const SizedBox());
+  });
+}
+
+class _CountingZhiyuHost extends StatefulWidget {
+  const _CountingZhiyuHost({required this.onInit, required this.label});
+  final VoidCallback onInit;
+  final String label;
+
+  @override
+  State<_CountingZhiyuHost> createState() => _CountingZhiyuHostState();
+}
+
+class _CountingZhiyuHostState extends State<_CountingZhiyuHost> {
+  @override
+  void initState() {
+    super.initState();
+    widget.onInit();
+  }
+
+  @override
+  Widget build(BuildContext context) => Center(child: Text(widget.label));
 }

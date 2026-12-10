@@ -119,9 +119,8 @@ final class PdfRendererPlugin: NSObject, FlutterPlugin {
           cg.setAllowsAntialiasing(true)
           cg.saveGState()
           cg.translateBy(x: 0, y: CGFloat(heightPx))
-          cg.scaleBy(x: 1.0, y: -1.0)
-          let transform = cgPage.getDrawingTransform(.cropBox, rect: renderRect, rotate: 0, preserveAspectRatio: true)
-          cg.concatenate(transform)
+          cg.scaleBy(x: CGFloat(widthPx) / pageW, y: -CGFloat(heightPx) / pageH)
+          cg.concatenate(page.transform(for: .cropBox))
           cg.drawPDFPage(cgPage)
           cg.restoreGState()
         }

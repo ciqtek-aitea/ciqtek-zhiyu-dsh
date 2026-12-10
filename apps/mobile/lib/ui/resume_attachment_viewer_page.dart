@@ -36,9 +36,13 @@ class ResumeAttachmentViewerPage extends ConsumerStatefulWidget {
   ConsumerState<ResumeAttachmentViewerPage> createState() => _ResumeAttachmentViewerPageState();
 }
 
-class _ResumeAttachmentViewerPageState extends ConsumerState<ResumeAttachmentViewerPage> {
+class _ResumeAttachmentViewerPageState extends ConsumerState<ResumeAttachmentViewerPage>
+    with SingleTickerProviderStateMixin {
   final ScrollController _scrollCtrl = ScrollController();
   final TransformationController _transformCtrl = TransformationController();
+  late final AnimationController _zoomAnimCtrl;
+  Animation<Matrix4>? _zoomAnim;
+  Offset? _doubleTapLocalPosition;
   late final AppLifecycleListener _lifecycle;
   late final PdfPageRenderer _pdfRenderer;
 
@@ -64,6 +68,15 @@ class _ResumeAttachmentViewerPageState extends ConsumerState<ResumeAttachmentVie
   void initState() {
     super.initState();
     _pdfRenderer = ref.read(pdfPageRendererProvider);
+    _zoomAnimCtrl = AnimationController(
+      vsync: this,
+      duration: const Duration(milliseconds: 200),
+    )..addListener(() {
+        final anim = _zoomAnim;
+        if (anim != null) {
+          _transformCtrl.value = anim.value;
+        }
+      });
     _lifecycle = AppLifecycleListener(
       onInactive: _showCurtain,
       onHide: _showCurtain,
@@ -113,6 +126,7 @@ class _ResumeAttachmentViewerPageState extends ConsumerState<ResumeAttachmentVie
     }
     unawaited(_closePdfHandle());
     _scrollCtrl.dispose();
+    _zoomAnimCtrl.dispose();
     _transformCtrl.removeListener(_syncZoomFromTransform);
     _transformCtrl.dispose();
     super.dispose();
@@ -221,18 +235,40 @@ class _ResumeAttachmentViewerPageState extends ConsumerState<ResumeAttachmentVie
   }
 
   void _stepZoom(int delta) {
-    final next = (_zoomPercent + delta).clamp(75, 200);
+    final next = (_zoomPercent + delta).clamp(75, 300);
     if (next == _zoomPercent) return;
+    _zoomAnimCtrl.stop();
     setState(() => _zoomPercent = next);
     final s = next / 100.0;
     _transformCtrl.value = Matrix4.diagonal3Values(s, s, 1.0);
+  }
+
+  void _handleDoubleTap(Size viewportSize) {
+    final Matrix4 target;
+    if (_zoomPercent > 110) {
+      target = Matrix4.identity();
+    } else {
+      const targetScale = 2.0;
+      final tapPos = _doubleTapLocalPosition ?? Offset(viewportSize.width / 2, viewportSize.height / 2);
+      final minTx = math.min(0.0, viewportSize.width * (1.0 - targetScale));
+      final minTy = math.min(0.0, viewportSize.height * (1.0 - targetScale));
+      final tx = (viewportSize.width / 2 - targetScale * tapPos.dx).clamp(minTx, 0.0);
+      final ty = (viewportSize.height / 2 - targetScale * tapPos.dy).clamp(minTy, 0.0);
+      target = Matrix4.diagonal3Values(targetScale, targetScale, 1.0)..setTranslationRaw(tx, ty, 0.0);
+    }
+    _zoomAnimCtrl.stop();
+    _zoomAnim = Matrix4Tween(
+      begin: _transformCtrl.value.clone(),
+      end: target,
+    ).animate(CurvedAnimation(parent: _zoomAnimCtrl, curve: Curves.easeOutCubic));
+    unawaited(_zoomAnimCtrl.forward(from: 0));
   }
 
   Future<Uint8List> _renderPage(int index) {
     final path = _cachedFile!.file.path;
     return _pageFutures.putIfAbsent(
       index,
-      () => ref.read(pdfPageRendererProvider).renderPage(path, index, scale: 2.0),
+      () => ref.read(pdfPageRendererProvider).renderPage(path, index, scale: 2.5),
     );
   }
 
@@ -517,23 +553,30 @@ class _ResumeAttachmentViewerPageState extends ConsumerState<ResumeAttachmentVie
     }
 
     if (_isImage) {
-      return InteractiveViewer(
-        transformationController: _transformCtrl,
-        minScale: 0.75,
-        maxScale: 4.0,
-        child: Center(
-          child: Padding(
-            padding: const EdgeInsets.all(12),
-            child: Image.file(
-              File(_cachedFile!.file.path),
-              fit: BoxFit.contain,
-              errorBuilder: (_, _, _) => _DarkInfoPanel(
-                icon: Icons.broken_image_outlined,
-                iconColor: const Color(0xFFFF6369),
-                title: l.viewerRenderFailed,
-                body: l.viewerBackToOnlineResume,
-                primaryLabel: l.viewerBackToOnlineResume,
-                onPrimary: () => Navigator.of(context).maybePop(),
+      return LayoutBuilder(
+        builder: (context, constraints) => GestureDetector(
+          key: const Key('viewer_double_tap_surface'),
+          onDoubleTapDown: (details) => _doubleTapLocalPosition = details.localPosition,
+          onDoubleTap: () => _handleDoubleTap(constraints.biggest),
+          child: InteractiveViewer(
+            transformationController: _transformCtrl,
+            minScale: 0.75,
+            maxScale: 4.0,
+            child: Center(
+              child: Padding(
+                padding: const EdgeInsets.all(12),
+                child: Image.file(
+                  File(_cachedFile!.file.path),
+                  fit: BoxFit.contain,
+                  errorBuilder: (_, _, _) => _DarkInfoPanel(
+                    icon: Icons.broken_image_outlined,
+                    iconColor: const Color(0xFFFF6369),
+                    title: l.viewerRenderFailed,
+                    body: l.viewerBackToOnlineResume,
+                    primaryLabel: l.viewerBackToOnlineResume,
+                    onPrimary: () => Navigator.of(context).maybePop(),
+                  ),
+                ),
               ),
             ),
           ),
@@ -542,51 +585,59 @@ class _ResumeAttachmentViewerPageState extends ConsumerState<ResumeAttachmentVie
     }
 
     final info = _pdfInfo!;
-    return InteractiveViewer(
-      transformationController: _transformCtrl,
-      minScale: 0.75,
-      maxScale: 3.5,
-      child: ListView.builder(
-        controller: _scrollCtrl,
-        padding: const EdgeInsets.fromLTRB(12, 14, 12, 32),
-        itemCount: info.pageCount,
-        itemBuilder: (context, index) {
-          final size = index < info.pages.length ? info.pages[index] : const PdfPageSize(width: 595, height: 842);
-          return Padding(
-            padding: const EdgeInsets.only(bottom: 14),
-            child: ClipRRect(
-              borderRadius: BorderRadius.circular(6),
-              child: AspectRatio(
-                aspectRatio: size.aspectRatio.clamp(0.4, 2.2),
-                child: ColoredBox(
-                  color: Colors.white,
-                  child: FutureBuilder<Uint8List>(
-                    future: _renderPage(index),
-                    builder: (context, snap) {
-                      if (snap.hasError) {
-                        return Center(
-                          child: Text(
-                            l.viewerRenderFailed,
-                            style: const TextStyle(color: Color(0xFF5E6470), fontSize: 13),
-                          ),
-                        );
-                      }
-                      final bytes = snap.data;
-                      if (bytes == null) {
-                        return const Center(child: CircularProgressIndicator(strokeWidth: 2));
-                      }
-                      return Image.memory(
-                        bytes,
-                        fit: BoxFit.contain,
-                        gaplessPlayback: true,
-                      );
-                    },
+    return LayoutBuilder(
+      builder: (context, constraints) => GestureDetector(
+        key: const Key('viewer_double_tap_surface'),
+        onDoubleTapDown: (details) => _doubleTapLocalPosition = details.localPosition,
+        onDoubleTap: () => _handleDoubleTap(constraints.biggest),
+        child: InteractiveViewer(
+          transformationController: _transformCtrl,
+          minScale: 0.75,
+          maxScale: 3.5,
+          child: ListView.builder(
+            controller: _scrollCtrl,
+            padding: const EdgeInsets.fromLTRB(8, 10, 8, 28),
+            itemCount: info.pageCount,
+            itemBuilder: (context, index) {
+              final size = index < info.pages.length ? info.pages[index] : const PdfPageSize(width: 595, height: 842);
+              return Padding(
+                padding: const EdgeInsets.only(bottom: 14),
+                child: ClipRRect(
+                  borderRadius: BorderRadius.circular(6),
+                  child: AspectRatio(
+                    aspectRatio: size.aspectRatio.clamp(0.4, 2.2),
+                    child: ColoredBox(
+                      color: Colors.white,
+                      child: FutureBuilder<Uint8List>(
+                        future: _renderPage(index),
+                        builder: (context, snap) {
+                          if (snap.hasError) {
+                            return Center(
+                              child: Text(
+                                l.viewerRenderFailed,
+                                style: const TextStyle(color: Color(0xFF5E6470), fontSize: 13),
+                              ),
+                            );
+                          }
+                          final bytes = snap.data;
+                          if (bytes == null) {
+                            return const Center(child: CircularProgressIndicator(strokeWidth: 2));
+                          }
+                          return Image.memory(
+                            bytes,
+                            width: double.infinity,
+                            fit: BoxFit.fill,
+                            gaplessPlayback: true,
+                          );
+                        },
+                      ),
+                    ),
                   ),
                 ),
-              ),
-            ),
-          );
-        },
+              );
+            },
+          ),
+        ),
       ),
     );
   }

@@ -39,6 +39,14 @@ final oneIdUrlLauncherProvider = Provider<OneIdUrlLauncher>(
   (ref) => (uri) => launchUrl(uri, mode: LaunchMode.externalApplication),
 );
 
+/// Enables in-app WebView OneID login so `oneid.ciqtek.com` SSO cookies populate the app's
+/// shared WebView cookie jar (eliminating duplicate login when entering Zhiyu).
+/// Override to `false` in tests covering the external system browser fallback flow.
+final oneIdUseInAppWebViewProvider = Provider<bool>((ref) => true);
+
+/// Timeout before an in-app silent SSO check falls back cleanly to the interactive login button.
+final oneIdSilentTimeoutProvider = Provider<Duration>((ref) => const Duration(seconds: 8));
+
 /// Authenticated CIQTEK OneID employee profile returned by the gateway BFF.
 class OneIdUser {
   const OneIdUser({required this.sub, required this.name, this.status = 'active'});
@@ -309,6 +317,8 @@ class OneIdAuthState {
     this.busy = false,
     this.silentAttempted = false,
     this.pendingAuthorizeUrl = '',
+    this.pendingMode = '',
+    this.usingExternalBrowser = false,
   });
 
   final OneIdAuthStatus status;
@@ -317,8 +327,21 @@ class OneIdAuthState {
   final bool busy;
   final bool silentAttempted;
   final String pendingAuthorizeUrl;
+  final String pendingMode;
+  final bool usingExternalBrowser;
 
   bool get isGateOpen => status == OneIdAuthStatus.disabled || status == OneIdAuthStatus.authenticated;
+
+  bool get isSilentWebViewPending =>
+      status == OneIdAuthStatus.checking &&
+      pendingAuthorizeUrl.isNotEmpty &&
+      pendingMode == 'silent' &&
+      !usingExternalBrowser;
+
+  bool get isInteractiveWebViewPending =>
+      status == OneIdAuthStatus.awaitingBrowser &&
+      pendingAuthorizeUrl.isNotEmpty &&
+      !usingExternalBrowser;
 
   OneIdAuthState copyWith({
     OneIdAuthStatus? status,
@@ -328,6 +351,8 @@ class OneIdAuthState {
     bool? busy,
     bool? silentAttempted,
     String? pendingAuthorizeUrl,
+    String? pendingMode,
+    bool? usingExternalBrowser,
   }) =>
       OneIdAuthState(
         status: status ?? this.status,
@@ -336,6 +361,8 @@ class OneIdAuthState {
         busy: busy ?? this.busy,
         silentAttempted: silentAttempted ?? this.silentAttempted,
         pendingAuthorizeUrl: pendingAuthorizeUrl ?? this.pendingAuthorizeUrl,
+        pendingMode: pendingMode ?? this.pendingMode,
+        usingExternalBrowser: usingExternalBrowser ?? this.usingExternalBrowser,
       );
 }
 
@@ -347,6 +374,8 @@ class OneIdAuthNotifier extends Notifier<OneIdAuthState> {
 
   StreamSubscription<Uri>? _linkSub;
   OneIdPendingLogin? _pending;
+  Timer? _silentTimeoutTimer;
+  Future<bool>? _refreshInFlight;
   bool _bootstrapped = false;
   bool _checkingPending = false;
 
@@ -357,10 +386,13 @@ class OneIdAuthNotifier extends Notifier<OneIdAuthState> {
   OneIdAuthState build() {
     final base = ref.watch(oneIdAuthBaseUrlProvider);
     ref.onDispose(() {
+      _cancelSilentTimer();
       unawaited(_linkSub?.cancel());
       _linkSub = null;
     });
+    _cancelSilentTimer();
     _pending = null;
+    _refreshInFlight = null;
     _bootstrapped = false;
     _checkingPending = false;
     if (base.isEmpty) {
@@ -369,6 +401,11 @@ class OneIdAuthNotifier extends Notifier<OneIdAuthState> {
     _linkSub = ref.read(oneIdAuthLinkProvider)?.links().listen(_onDeepLink);
     scheduleMicrotask(_bootstrap);
     return const OneIdAuthState(status: OneIdAuthStatus.checking);
+  }
+
+  void _cancelSilentTimer() {
+    _silentTimeoutTimer?.cancel();
+    _silentTimeoutTimer = null;
   }
 
   Future<void> _saveSession({
@@ -495,11 +532,16 @@ class OneIdAuthNotifier extends Notifier<OneIdAuthState> {
     final api = _api;
     if (api == null || !ref.mounted) return;
     final isSilent = mode == 'silent';
+    final useInAppWebView = ref.read(oneIdUseInAppWebViewProvider);
+    _cancelSilentTimer();
     state = state.copyWith(
       status: isSilent ? OneIdAuthStatus.checking : state.status,
       busy: true,
       message: '',
       silentAttempted: isSilent ? true : state.silentAttempted,
+      pendingAuthorizeUrl: '',
+      pendingMode: '',
+      usingExternalBrowser: false,
     );
     try {
       final pending = await api.start(mode: mode);
@@ -508,9 +550,47 @@ class OneIdAuthNotifier extends Notifier<OneIdAuthState> {
       final uri = Uri.tryParse(pending.authorizeUrl);
       if (uri == null) {
         _pending = null;
-        state = state.copyWith(status: OneIdAuthStatus.error, busy: false, message: '网关返回了无效的登录地址');
+        state = state.copyWith(
+          status: OneIdAuthStatus.error,
+          busy: false,
+          message: '网关返回了无效的登录地址',
+          pendingAuthorizeUrl: '',
+          pendingMode: '',
+          usingExternalBrowser: false,
+        );
         return;
       }
+
+      if (useInAppWebView) {
+        if (isSilent) {
+          final timeout = ref.read(oneIdSilentTimeoutProvider);
+          final pendingId = pending.loginId;
+          _silentTimeoutTimer = Timer(timeout, () {
+            if (!ref.mounted || _pending?.loginId != pendingId) return;
+            onSilentWebViewFallback();
+          });
+          state = state.copyWith(
+            status: OneIdAuthStatus.checking,
+            busy: false,
+            message: '',
+            silentAttempted: true,
+            pendingAuthorizeUrl: pending.authorizeUrl,
+            pendingMode: 'silent',
+            usingExternalBrowser: false,
+          );
+        } else {
+          state = state.copyWith(
+            status: OneIdAuthStatus.awaitingBrowser,
+            busy: false,
+            message: '',
+            pendingAuthorizeUrl: pending.authorizeUrl,
+            pendingMode: 'interactive',
+            usingExternalBrowser: false,
+          );
+        }
+        return;
+      }
+
       final launched = await ref.read(oneIdUrlLauncherProvider)(uri);
       if (!ref.mounted) return;
       if (!launched) {
@@ -520,6 +600,8 @@ class OneIdAuthNotifier extends Notifier<OneIdAuthState> {
           busy: false,
           message: isSilent ? '' : '无法打开系统浏览器，请重试',
           pendingAuthorizeUrl: '',
+          pendingMode: '',
+          usingExternalBrowser: false,
         );
         return;
       }
@@ -528,6 +610,8 @@ class OneIdAuthNotifier extends Notifier<OneIdAuthState> {
         busy: false,
         message: '',
         pendingAuthorizeUrl: pending.authorizeUrl,
+        pendingMode: pending.mode,
+        usingExternalBrowser: true,
       );
     } on OneIdApiException catch (e) {
       if (!ref.mounted) return;
@@ -537,6 +621,8 @@ class OneIdAuthNotifier extends Notifier<OneIdAuthState> {
         busy: false,
         message: isSilent ? '' : _humanReason(e.reason),
         pendingAuthorizeUrl: '',
+        pendingMode: '',
+        usingExternalBrowser: false,
       );
     } catch (_) {
       if (!ref.mounted) return;
@@ -546,18 +632,51 @@ class OneIdAuthNotifier extends Notifier<OneIdAuthState> {
         busy: false,
         message: isSilent ? '' : '无法连接认证网关，请检查网络后重试',
         pendingAuthorizeUrl: '',
+        pendingMode: '',
+        usingExternalBrowser: false,
       );
     }
+  }
+
+  /// Gracefully ends an in-app silent SSO check when it times out or hits a non-interactive error.
+  void onSilentWebViewFallback() {
+    _cancelSilentTimer();
+    if (_pending?.mode != 'silent') return;
+    _pending = null;
+    if (!ref.mounted) return;
+    state = state.copyWith(
+      status: OneIdAuthStatus.unauthenticated,
+      busy: false,
+      message: '',
+      silentAttempted: true,
+      pendingAuthorizeUrl: '',
+      pendingMode: '',
+      usingExternalBrowser: false,
+    );
   }
 
   Future<void> reopenPendingBrowser() async {
     final url = _pending?.authorizeUrl ?? '';
     final uri = Uri.tryParse(url);
     if (uri == null) return;
-    await ref.read(oneIdUrlLauncherProvider)(uri);
+    _cancelSilentTimer();
+    final launched = await ref.read(oneIdUrlLauncherProvider)(uri);
+    if (!ref.mounted) return;
+    if (launched) {
+      state = state.copyWith(
+        status: OneIdAuthStatus.awaitingBrowser,
+        usingExternalBrowser: true,
+        message: '',
+      );
+    } else {
+      state = state.copyWith(
+        message: '无法打开系统浏览器，请在当前页面继续登录或稍后重试',
+      );
+    }
   }
 
   void cancelPending() {
+    _cancelSilentTimer();
     _pending = null;
     if (!ref.mounted) return;
     state = state.copyWith(
@@ -565,12 +684,19 @@ class OneIdAuthNotifier extends Notifier<OneIdAuthState> {
       busy: false,
       message: '',
       pendingAuthorizeUrl: '',
+      pendingMode: '',
+      usingExternalBrowser: false,
     );
   }
 
-  void _onDeepLink(Uri uri) {
+  void _onDeepLink(Uri uri) => handleCallbackUri(uri);
+
+  /// Processes a `dshbots://oneid?status=...` callback intercepted by either the in-app WebView
+  /// or an OS deep link returning from the external browser / DingTalk app.
+  void handleCallbackUri(Uri uri) {
     if (!ref.mounted) return;
     if (uri.scheme.toLowerCase() != 'dshbots' || uri.host.toLowerCase() != 'oneid') return;
+    _cancelSilentTimer();
     final cbStatus = (uri.queryParameters['status'] ?? '').trim();
     if (cbStatus == 'login_required') {
       _pending = null;
@@ -580,6 +706,8 @@ class OneIdAuthNotifier extends Notifier<OneIdAuthState> {
         message: '',
         silentAttempted: true,
         pendingAuthorizeUrl: '',
+        pendingMode: '',
+        usingExternalBrowser: false,
       );
       return;
     }
@@ -604,6 +732,7 @@ class OneIdAuthNotifier extends Notifier<OneIdAuthState> {
       if (!ref.mounted) return;
       switch (r.status) {
         case 'authorized':
+          _cancelSilentTimer();
           _pending = null;
           if (r.accessToken != null && r.refreshToken != null && r.user != null) {
             await _saveSession(accessToken: r.accessToken!, refreshToken: r.refreshToken!, user: r.user!);
@@ -613,6 +742,8 @@ class OneIdAuthNotifier extends Notifier<OneIdAuthState> {
               busy: false,
               message: '',
               pendingAuthorizeUrl: '',
+              pendingMode: '',
+              usingExternalBrowser: false,
             );
           } else {
             state = state.copyWith(
@@ -620,9 +751,12 @@ class OneIdAuthNotifier extends Notifier<OneIdAuthState> {
               busy: false,
               message: _humanReason('invalid_exchange_payload'),
               pendingAuthorizeUrl: '',
+              pendingMode: '',
+              usingExternalBrowser: false,
             );
           }
         case 'login_required':
+          _cancelSilentTimer();
           _pending = null;
           state = state.copyWith(
             status: OneIdAuthStatus.unauthenticated,
@@ -630,24 +764,32 @@ class OneIdAuthNotifier extends Notifier<OneIdAuthState> {
             message: '',
             silentAttempted: true,
             pendingAuthorizeUrl: '',
+            pendingMode: '',
+            usingExternalBrowser: false,
           );
         case 'pending':
           state = state.copyWith(status: OneIdAuthStatus.awaitingBrowser, busy: false);
         case 'expired':
+          _cancelSilentTimer();
           _pending = null;
           state = state.copyWith(
             status: OneIdAuthStatus.error,
             busy: false,
             message: _humanReason('expired'),
             pendingAuthorizeUrl: '',
+            pendingMode: '',
+            usingExternalBrowser: false,
           );
         default:
+          _cancelSilentTimer();
           _pending = null;
           state = state.copyWith(
             status: OneIdAuthStatus.error,
             busy: false,
             message: _humanReason(r.reason),
             pendingAuthorizeUrl: '',
+            pendingMode: '',
+            usingExternalBrowser: false,
           );
       }
     } catch (_) {
@@ -669,9 +811,31 @@ class OneIdAuthNotifier extends Notifier<OneIdAuthState> {
     return token.isEmpty ? null : token;
   }
 
-  /// Attempts a single refresh-token exchange when a protected API returns `401 ONEID_SESSION_REQUIRED`.
+  /// Attempts a single-flight refresh-token exchange when a protected API returns `401 ONEID_SESSION_REQUIRED`.
+  /// Concurrent callers reuse the in-flight request to prevent `refresh_token_replayed` revocations.
   /// Returns `true` if a fresh session was obtained; otherwise clears OneID secrets & caches and returns `false`.
-  Future<bool> refreshIfNeeded() async {
+  Future<bool> refreshIfNeeded() {
+    final inFlight = _refreshInFlight;
+    if (inFlight != null) return inFlight;
+    final completer = Completer<bool>();
+    final future = completer.future;
+    _refreshInFlight = future;
+    unawaited(
+      _doRefreshIfNeeded().then(
+        (ok) {
+          if (identical(_refreshInFlight, future)) _refreshInFlight = null;
+          if (!completer.isCompleted) completer.complete(ok);
+        },
+        onError: (Object _, StackTrace _) {
+          if (identical(_refreshInFlight, future)) _refreshInFlight = null;
+          if (!completer.isCompleted) completer.complete(false);
+        },
+      ),
+    );
+    return future;
+  }
+
+  Future<bool> _doRefreshIfNeeded() async {
     final api = _api;
     if (api == null || !ref.mounted) return false;
     final refreshToken = (await _secrets.read(refreshTokenKey) ?? '').trim();
@@ -712,6 +876,7 @@ class OneIdAuthNotifier extends Notifier<OneIdAuthState> {
 
   /// Immediately clears OneID secrets, wipes sandbox resume cache & WebView session, and closes the login gate.
   Future<void> handleSessionRevoked({String message = '', bool asError = false}) async {
+    _cancelSilentTimer();
     await _clearOneIdSecrets();
     await _purgeSensitiveCaches();
     _pending = null;
@@ -738,6 +903,7 @@ class OneIdAuthNotifier extends Notifier<OneIdAuthState> {
   Future<void> logout({required bool global}) async {
     final api = _api;
     if (api == null || !ref.mounted) return;
+    _cancelSilentTimer();
     state = state.copyWith(busy: true, message: '');
     final accessToken = await _secrets.read(accessTokenKey);
     final refreshToken = await _secrets.read(refreshTokenKey);

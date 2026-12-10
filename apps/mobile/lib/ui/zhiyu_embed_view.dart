@@ -165,10 +165,12 @@ class _RealZhiyuWebHost extends StatefulWidget {
     required this.onProgressChanged,
     required this.onBlockedNavigation,
     required this.onLoadError,
+    this.isVisible = true,
   });
 
   final Uri initialUri;
   final Uri configuredBase;
+  final bool isVisible;
   final void Function(ZhiyuWebHostController controller) onControllerReady;
   final void Function(Uri url) onUrlChanged;
   final void Function(int progress) onProgressChanged;
@@ -208,10 +210,13 @@ class _RealZhiyuWebHostState extends State<_RealZhiyuWebHost> {
           onNavigationRequest: (req) {
             final uri = Uri.tryParse(req.url);
             if (uri != null && isAllowedDingTalkAuthLaunchUri(uri)) {
-              // Hand off DingTalk OAuth app-login deep link externally without blocking UX.
-              unawaited(
-                launchUrl(uri, mode: LaunchMode.externalApplication).catchError((_) => false),
-              );
+              // Hand off DingTalk OAuth app-login deep link externally ONLY when the Zhiyu
+              // WebView is actively visible; prevents background WebViews from hijacking foreground UX.
+              if (widget.isVisible) {
+                unawaited(
+                  launchUrl(uri, mode: LaunchMode.externalApplication).catchError((_) => false),
+                );
+              }
               return NavigationDecision.prevent;
             }
             if (uri == null || !isAllowedZhiyuNavigationUrl(uri, widget.configuredBase)) {
@@ -244,7 +249,9 @@ class _RealZhiyuWebHostState extends State<_RealZhiyuWebHost> {
 
 /// Screen 2: Embedded Zhiyu Mobile Workbench (24x7 direct HTTPS access, completely independent of HR desktop connection).
 class ZhiyuEmbedView extends ConsumerStatefulWidget {
-  const ZhiyuEmbedView({super.key});
+  const ZhiyuEmbedView({super.key, this.isVisible = true});
+
+  final bool isVisible;
 
   @override
   ConsumerState<ZhiyuEmbedView> createState() => _ZhiyuEmbedViewState();
@@ -433,35 +440,73 @@ class _ZhiyuEmbedViewState extends ConsumerState<ZhiyuEmbedView> {
                     unawaited(_hostController?.reload());
                   },
                 )
-              : builder(
-                  context,
-                  initialUri: initialUri,
-                  configuredBase: configuredBase,
-                  onControllerReady: (ctrl) {
-                    _hostController = ctrl;
-                    _activeZhiyuHostController = ctrl;
-                  },
-                  onUrlChanged: (url) {
-                    if (!mounted) return;
-                    setState(() => _currentUri = url);
-                  },
-                  onProgressChanged: (p) {
-                    if (!mounted) return;
-                    setState(() => _progress = p);
-                  },
-                  onBlockedNavigation: (blockedUri) {
-                    if (!mounted) return;
-                    ScaffoldMessenger.of(context)
-                      ..hideCurrentSnackBar()
-                      ..showSnackBar(
-                        SnackBar(content: Text(l.zhiyuBlockedExternal(blockedUri.host.isEmpty ? blockedUri.scheme : blockedUri.host))),
-                      );
-                  },
-                  onLoadError: (desc) {
-                    if (!mounted) return;
-                    setState(() => _loadError = desc);
-                  },
-                ),
+              : identical(builder, defaultZhiyuWebHostBuilder)
+                  ? _RealZhiyuWebHost(
+                      initialUri: initialUri,
+                      configuredBase: configuredBase,
+                      isVisible: widget.isVisible,
+                      onControllerReady: (ctrl) {
+                        _hostController = ctrl;
+                        _activeZhiyuHostController = ctrl;
+                      },
+                      onUrlChanged: (url) {
+                        if (!mounted) return;
+                        setState(() => _currentUri = url);
+                      },
+                      onProgressChanged: (p) {
+                        if (!mounted) return;
+                        setState(() => _progress = p);
+                      },
+                      onBlockedNavigation: (blockedUri) {
+                        if (!mounted) return;
+                        ScaffoldMessenger.of(context)
+                          ..hideCurrentSnackBar()
+                          ..showSnackBar(
+                            SnackBar(
+                              content: Text(
+                                l.zhiyuBlockedExternal(blockedUri.host.isEmpty ? blockedUri.scheme : blockedUri.host),
+                              ),
+                            ),
+                          );
+                      },
+                      onLoadError: (desc) {
+                        if (!mounted) return;
+                        setState(() => _loadError = desc);
+                      },
+                    )
+                  : builder(
+                      context,
+                      initialUri: initialUri,
+                      configuredBase: configuredBase,
+                      onControllerReady: (ctrl) {
+                        _hostController = ctrl;
+                        _activeZhiyuHostController = ctrl;
+                      },
+                      onUrlChanged: (url) {
+                        if (!mounted) return;
+                        setState(() => _currentUri = url);
+                      },
+                      onProgressChanged: (p) {
+                        if (!mounted) return;
+                        setState(() => _progress = p);
+                      },
+                      onBlockedNavigation: (blockedUri) {
+                        if (!mounted) return;
+                        ScaffoldMessenger.of(context)
+                          ..hideCurrentSnackBar()
+                          ..showSnackBar(
+                            SnackBar(
+                              content: Text(
+                                l.zhiyuBlockedExternal(blockedUri.host.isEmpty ? blockedUri.scheme : blockedUri.host),
+                              ),
+                            ),
+                          );
+                      },
+                      onLoadError: (desc) {
+                        if (!mounted) return;
+                        setState(() => _loadError = desc);
+                      },
+                    ),
         ),
       ],
     );

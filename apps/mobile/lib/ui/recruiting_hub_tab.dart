@@ -13,17 +13,29 @@ import 'zhiyu_embed_view.dart';
 ///
 /// Strictly NOT wrapped in [ConnectedTab], so the Zhiyu segment remains 24x7 usable even when the HR desktop
 /// computer is offline, asleep, or disconnected.
-class RecruitingHubTab extends ConsumerWidget {
+class RecruitingHubTab extends ConsumerStatefulWidget {
   const RecruitingHubTab({super.key});
 
   @override
-  Widget build(BuildContext context, WidgetRef ref) {
+  ConsumerState<RecruitingHubTab> createState() => _RecruitingHubTabState();
+}
+
+class _RecruitingHubTabState extends ConsumerState<RecruitingHubTab> {
+  bool _zhiyuMounted = false;
+
+  @override
+  Widget build(BuildContext context) {
     final l = AppLocalizations.of(context);
     final cs = Theme.of(context).colorScheme;
     final segment = ref.watch(recruitingSegmentProvider);
+    final targetBatch = ref.watch(zhiyuTargetBatchProvider);
     final unreviewed = ref.watch(recruitingUnreviewedCountProvider);
     final activeName = ref.watch(computersProvider.select((c) => c.value?.active?.name ?? ''));
     final isDark = Theme.of(context).brightness == Brightness.dark;
+
+    if (!_zhiyuMounted && (segment == RecruitingSegment.zhiyu || (targetBatch != null && targetBatch.isNotEmpty))) {
+      _zhiyuMounted = true;
+    }
 
     return SafeArea(
       bottom: false,
@@ -113,9 +125,12 @@ class RecruitingHubTab extends ConsumerWidget {
           Expanded(
             child: IndexedStack(
               index: segment == RecruitingSegment.calibration ? 0 : 1,
-              children: const [
-                RecruitingBatchesView(),
-                ZhiyuEmbedView(),
+              children: [
+                const RecruitingBatchesView(),
+                if (_zhiyuMounted)
+                  ZhiyuEmbedView(isVisible: segment == RecruitingSegment.zhiyu)
+                else
+                  const SizedBox.shrink(),
               ],
             ),
           ),
