@@ -17,6 +17,7 @@ function startMockOneId() {
   const codes = new Map();
   let userStatus = 'active';
   let badNonce = false;
+  let refreshUpstreamStatus = 200;
   let globalLogoutCalls = 0;
   let revokeCalls = 0;
   let baseUrl = '';
@@ -66,6 +67,9 @@ function startMockOneId() {
           return json(200, { access_token: access, id_token: idToken, refresh_token: 'oneid-rt-1', token_type: 'Bearer', expires_in: 900 });
         }
         if (grant === 'refresh_token') {
+          if (refreshUpstreamStatus >= 500) {
+            return json(refreshUpstreamStatus, { error: 'temporarily_unavailable' });
+          }
           if (form.get('refresh_token') !== 'oneid-rt-1' && form.get('refresh_token') !== 'oneid-rt-2') {
             return json(400, { error: 'invalid_grant' });
           }
@@ -103,6 +107,9 @@ function startMockOneId() {
     },
     setBadNonce(v) {
       badNonce = v;
+    },
+    setRefreshUpstreamStatus(code) {
+      refreshUpstreamStatus = code;
     },
     get counts() {
       return { globalLogoutCalls, revokeCalls };
@@ -277,6 +284,43 @@ test('O01-O05: OneID BFF login, JWKS RS256, nonce/PKCE, replay protection, disab
     })).json();
     assert.equal(lo2.ok, true);
     assert.equal(lo2.alreadyLoggedOut, true);
+
+    // O06: Transient OneID 503 during /auth/refresh MUST return 502 oneid_unavailable WITHOUT revoking session,
+    // and userinfo.status='enabled' MUST be accepted consistently by /auth/me & verifySessionAccessToken.
+    mockOneId.setUserStatus('enabled');
+    const sEn = await (await fetch(`${gwHttp}/auth/oneid/start`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}' })).json();
+    const uEn = new URL(sEn.authorizeUrl);
+    mockOneId.issueCode('code-enabled', { challenge: uEn.searchParams.get('code_challenge'), nonce: uEn.searchParams.get('nonce') });
+    await fetch(`${gwHttp}/auth/oneid/callback?state=${encodeURIComponent(uEn.searchParams.get('state'))}&code=code-enabled`, { redirect: 'manual' });
+    const sessEn = await (await fetch(`${gwHttp}/auth/oneid/exchange`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ loginId: sEn.loginId, pollToken: sEn.pollToken }),
+    })).json();
+    assert.equal(sessEn.status, 'authorized');
+    const meEn = await fetch(`${gwHttp}/auth/me`, { headers: { Authorization: `Bearer ${sessEn.accessToken}` } });
+    assert.equal(meEn.status, 200);
+    assert.equal(gw.oneidBff.verifySessionAccessToken(sessEn.accessToken).ok, true);
+
+    mockOneId.setRefreshUpstreamStatus(503);
+    const transientRef = await fetch(`${gwHttp}/auth/refresh`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ refreshToken: sessEn.refreshToken }),
+    });
+    assert.equal(transientRef.status, 502);
+    assert.equal((await transientRef.json()).reason, 'oneid_unavailable');
+
+    // Once OneID recovers, the SAME refreshToken succeeds without forcing re-login!
+    mockOneId.setRefreshUpstreamStatus(200);
+    const recoveredRef = await fetch(`${gwHttp}/auth/refresh`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ refreshToken: sessEn.refreshToken }),
+    });
+    assert.equal(recoveredRef.status, 200);
+    assert.equal((await recoveredRef.json()).ok, true);
+    mockOneId.setUserStatus('active');
   } finally {
     await gw.close();
     await mockOneId.close();

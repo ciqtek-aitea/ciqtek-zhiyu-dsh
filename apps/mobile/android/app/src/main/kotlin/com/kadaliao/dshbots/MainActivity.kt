@@ -7,6 +7,7 @@ import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
 import android.provider.Settings
+import android.webkit.CookieManager
 import androidx.core.app.ActivityCompat
 import androidx.core.app.NotificationManagerCompat
 import androidx.core.content.ContextCompat
@@ -49,6 +50,11 @@ class MainActivity : FlutterActivity() {
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
+        try {
+            CookieManager.getInstance().setAcceptCookie(true)
+        } catch (_: Exception) {
+            // Best-effort cookie manager initialization; WebView may be unavailable on headless test hosts.
+        }
         launchRoute = routeOf(intent)
         launchAuthLink = authLinkOf(intent)
         authLinkChannel = MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "dshbots/auth_link").apply {
@@ -141,9 +147,16 @@ class MainActivity : FlutterActivity() {
                         result.success(installApk(path))
                     }
                     "launchDingTalkUri" -> {
+                        flushWebViewCookies()
                         val url = (call.arguments as? String)
                             ?: (call.arguments as? Map<*, *>)?.get("url") as? String
                         result.success(launchDingTalkUri(url))
+                    }
+                    "enableWebViewCookies" -> {
+                        result.success(enableWebViewCookies())
+                    }
+                    "flushWebViewCookies" -> {
+                        result.success(flushWebViewCookies())
                     }
                     else -> result.notImplemented()
                 }
@@ -233,6 +246,26 @@ class MainActivity : FlutterActivity() {
                 addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
             }
             startActivity(installIntent)
+            true
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    private fun enableWebViewCookies(): Boolean {
+        return try {
+            val cm = CookieManager.getInstance()
+            cm.setAcceptCookie(true)
+            cm.flush()
+            true
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    private fun flushWebViewCookies(): Boolean {
+        return try {
+            CookieManager.getInstance().flush()
             true
         } catch (_: Exception) {
             false

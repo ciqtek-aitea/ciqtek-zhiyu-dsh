@@ -1,5 +1,6 @@
 import 'dart:async';
 
+import '../auth/oneid_auth.dart' show OneIdRefreshOutcome;
 import 'api.dart';
 import 'json.dart';
 import 'recruiting_models.dart';
@@ -51,6 +52,7 @@ class RecruitingApi {
     required this.cacheManager,
     this.readOneIdAccessToken,
     this.refreshOneIdSession,
+    this.refreshOneIdSessionWithOutcome,
     this.onOneIdSessionExpired,
     this.onDeviceUnauthorized,
   });
@@ -59,6 +61,7 @@ class RecruitingApi {
   final ResumeCacheManager cacheManager;
   final Future<String?> Function()? readOneIdAccessToken;
   final Future<bool> Function()? refreshOneIdSession;
+  final Future<OneIdRefreshOutcome> Function({String? failedAccessToken})? refreshOneIdSessionWithOutcome;
   final Future<void> Function()? onOneIdSessionExpired;
   final Future<void> Function()? onDeviceUnauthorized;
 
@@ -71,14 +74,15 @@ class RecruitingApi {
   }
 
   Future<T> _withOneIdRetry<T>(Future<T> Function(Map<String, String> headers) action) async {
-    var headers = await _authHeaders();
+    final headers = await _authHeaders();
+    final usedAccessToken = headers['x-oneid-access'];
     try {
       return await action(headers);
     } on ApiException catch (e) {
-      return _handleApiException(e, action, retried: false);
+      return _handleApiException(e, action, retried: false, failedAccessToken: usedAccessToken);
     } on RecruitingApiException catch (e) {
       if (e.kind == RecruitingErrorKind.oneIdSessionRequired) {
-        return _retryOneIdOrExpire(action, e);
+        return _retryOneIdOrExpire(action, e, failedAccessToken: usedAccessToken);
       }
       rethrow;
     }
@@ -86,10 +90,16 @@ class RecruitingApi {
 
   Future<T> _retryOneIdOrExpire<T>(
     Future<T> Function(Map<String, String> headers) action,
-    RecruitingApiException original,
-  ) async {
-    final refreshed = await (refreshOneIdSession?.call() ?? Future<bool>.value(false));
-    if (refreshed) {
+    RecruitingApiException original, {
+    String? failedAccessToken,
+  }) async {
+    final outcome = refreshOneIdSessionWithOutcome != null
+        ? await refreshOneIdSessionWithOutcome!(failedAccessToken: failedAccessToken)
+        : (await (refreshOneIdSession?.call() ?? Future<bool>.value(false))
+            ? OneIdRefreshOutcome.refreshed
+            : OneIdRefreshOutcome.revoked);
+
+    if (outcome == OneIdRefreshOutcome.refreshed) {
       final freshHeaders = await _authHeaders();
       try {
         return await action(freshHeaders);
@@ -103,8 +113,20 @@ class RecruitingApi {
         rethrow;
       }
     }
+
+    if (outcome == OneIdRefreshOutcome.transientError) {
+      // Preserve local OneID tokens & resume cache on transient network / 5xx refresh failures.
+      throw const RecruitingApiException(
+        kind: RecruitingErrorKind.unreachable,
+        code: 'ONEID_REFRESH_UNAVAILABLE',
+        message: '网络波动，暂无法刷新国仪 OneID 会话，请稍后重试',
+      );
+    }
+
     await cacheManager.purgeAll();
-    await onOneIdSessionExpired?.call();
+    if (refreshOneIdSessionWithOutcome == null) {
+      await onOneIdSessionExpired?.call();
+    }
     throw original;
   }
 
@@ -112,6 +134,7 @@ class RecruitingApi {
     ApiException e,
     Future<T> Function(Map<String, String> headers) action, {
     required bool retried,
+    String? failedAccessToken,
   }) async {
     final codeUpper = e.detail.trim().toUpperCase();
     if (e.failure == ApiFailure.unauthorized) {
@@ -130,7 +153,7 @@ class RecruitingApi {
           message: 'OneID 会话已过期或已停用，请重新登录',
           status: 401,
         );
-        if (!retried) return _retryOneIdOrExpire(action, err);
+        if (!retried) return _retryOneIdOrExpire(action, err, failedAccessToken: failedAccessToken);
         await cacheManager.purgeAll();
         await onOneIdSessionExpired?.call();
         throw err;

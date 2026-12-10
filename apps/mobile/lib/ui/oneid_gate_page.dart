@@ -6,6 +6,7 @@ import 'package:webview_flutter/webview_flutter.dart';
 
 import '../auth/oneid_auth.dart';
 import 'theme.dart';
+import 'webview_sso_helper.dart';
 import 'zhiyu_embed_view.dart';
 
 /// Returns true when [uri] is the mobile OneID callback deep link (`dshbots://oneid?...`).
@@ -43,6 +44,7 @@ bool isAllowedOneIdAuthWebUrl(
 /// Controller interface for the in-app OneID auth WebView (overridable in widget tests).
 abstract class OneIdWebAuthController {
   Future<void> reload();
+  Future<void> loadUrl(Uri uri);
 }
 
 typedef OneIdWebAuthBuilder = Widget Function(
@@ -87,6 +89,9 @@ class _WebViewOneIdAuthController implements OneIdWebAuthController {
 
   @override
   Future<void> reload() => _controller.reload();
+
+  @override
+  Future<void> loadUrl(Uri uri) => _controller.loadRequest(uri);
 }
 
 class _RealOneIdWebAuthHost extends StatefulWidget {
@@ -117,6 +122,8 @@ class _RealOneIdWebAuthHostState extends State<_RealOneIdWebAuthHost> {
   late final WebViewController _controller;
   String? _lastDingTalkLaunchUrl;
   DateTime? _lastDingTalkLaunchAt;
+  int _callbackRecoveryCount = 0;
+  bool _callbackDelivered = false;
 
   void _launchDingTalkOnce(Uri uri) {
     final raw = uri.toString();
@@ -128,21 +135,74 @@ class _RealOneIdWebAuthHostState extends State<_RealOneIdWebAuthHost> {
     }
     _lastDingTalkLaunchUrl = raw;
     _lastDingTalkLaunchAt = now;
-    unawaited(launchDingTalkAuthUri(uri));
+    unawaited(_flushAndLaunchDingTalk(uri));
+  }
+
+  Future<void> _flushAndLaunchDingTalk(Uri uri) async {
+    await flushWebViewCookies();
+    await launchDingTalkAuthUri(uri);
+  }
+
+  Future<void> _initAndLoad() async {
+    await configureWebViewCookies(_controller);
+    if (!mounted) return;
+    await _controller.loadRequest(widget.initialUri);
+  }
+
+  Future<void> _inspectCallbackPage(Uri uri) async {
+    if (!mounted) return;
+    try {
+      final raw = await _controller.runJavaScriptReturningResult(
+        'document.body ? document.body.innerText : ""',
+      );
+      if (!mounted) return;
+      final parsedErr = parseOneIdCallbackJsonError(raw);
+      if (parsedErr == null) return;
+      if (widget.isSilent) {
+        widget.onLoadError('login_required');
+        return;
+      }
+      if (parsedErr.isRecoverableTransactionError && _callbackRecoveryCount < 1) {
+        _callbackRecoveryCount++;
+        await configureWebViewCookies(_controller);
+        await flushWebViewCookies();
+        if (!mounted) return;
+        await _controller.loadRequest(widget.initialUri);
+        return;
+      }
+      widget.onLoadError(parsedErr.displayMessage);
+    } catch (_) {
+      // Ignore JS inspection errors on transient redirects.
+    }
+  }
+
+  Future<void> _flushAndDeliverCallback(Uri uri) async {
+    if (_callbackDelivered) return;
+    _callbackDelivered = true;
+    await flushWebViewCookies();
+    if (!mounted) return;
+    widget.onCallbackUri(uri);
   }
 
   @override
   void initState() {
     super.initState();
     // Uses the default shared WebView cookie jar (`WKWebsiteDataStore.default()` on iOS,
-    // `CookieManager.getInstance()` on Android) so `oneid.ciqtek.com` SSO cookies persist
-    // directly into `ZhiyuEmbedView` for 0-prompt silent sign-in.
+    // `CookieManager.getInstance()` on Android with 3rd-party cookies + flush enabled) so
+    // `oneid.ciqtek.com` SSO cookies persist directly into `ZhiyuEmbedView` for 0-prompt sign-in.
     _controller = WebViewController()
       ..setJavaScriptMode(JavaScriptMode.unrestricted)
       ..setNavigationDelegate(
         NavigationDelegate(
           onProgress: (p) => widget.onProgressChanged(p),
-          onPageFinished: (_) => widget.onProgressChanged(100),
+          onPageFinished: (url) {
+            widget.onProgressChanged(100);
+            unawaited(flushWebViewCookies());
+            final parsed = Uri.tryParse(url);
+            if (parsed != null && isOneIdAuthCallbackUri(parsed, authHost: widget.initialUri.host)) {
+              unawaited(_inspectCallbackPage(parsed));
+            }
+          },
           onWebResourceError: (err) {
             final rawUrl = (err.url ?? '').trim();
             final failingUrl = rawUrl.toLowerCase();
@@ -170,7 +230,7 @@ class _RealOneIdWebAuthHostState extends State<_RealOneIdWebAuthHost> {
             final uri = Uri.tryParse(req.url);
             if (uri == null) return NavigationDecision.prevent;
             if (isOneIdCallbackUri(uri)) {
-              widget.onCallbackUri(uri);
+              unawaited(_flushAndDeliverCallback(uri));
               return NavigationDecision.prevent;
             }
             if (isAllowedDingTalkAuthLaunchUri(uri)) {
@@ -195,7 +255,13 @@ class _RealOneIdWebAuthHostState extends State<_RealOneIdWebAuthHost> {
         ),
       );
     widget.onControllerReady(_WebViewOneIdAuthController(_controller));
-    unawaited(_controller.loadRequest(widget.initialUri));
+    unawaited(_initAndLoad());
+  }
+
+  @override
+  void dispose() {
+    unawaited(flushWebViewCookies());
+    super.dispose();
   }
 
   @override
@@ -351,65 +417,73 @@ class _OneIdLoginPageState extends ConsumerState<OneIdLoginPage> {
                     ),
                   ),
                 Expanded(
-                  child: _webError != null
-                      ? Center(
-                          child: Padding(
-                            padding: const EdgeInsets.all(24),
-                            child: Card(
-                              child: Padding(
-                                padding: const EdgeInsets.all(20),
-                                child: Column(
-                                  mainAxisSize: MainAxisSize.min,
-                                  children: [
-                                    Icon(Icons.wifi_off_rounded, size: 34, color: cs.error),
-                                    const SizedBox(height: 10),
-                                    Text('登录页面加载失败', style: tt.titleMedium),
-                                    const SizedBox(height: 6),
-                                    Text(
-                                      _webError!,
-                                      textAlign: TextAlign.center,
-                                      style: tt.bodySmall?.copyWith(color: cs.onSurfaceVariant),
-                                    ),
-                                    const SizedBox(height: 14),
-                                    Row(
-                                      mainAxisAlignment: MainAxisAlignment.center,
-                                      children: [
-                                        FilledButton(
-                                          onPressed: () {
-                                            setState(() => _webError = null);
-                                            unawaited(_webCtrl?.reload());
-                                          },
-                                          child: const Text('重试'),
-                                        ),
-                                        const SizedBox(width: 8),
-                                        OutlinedButton(
-                                          onPressed: () => unawaited(notifier.reopenPendingBrowser()),
-                                          child: const Text('改用系统浏览器'),
-                                        ),
-                                      ],
-                                    ),
-                                  ],
+                  child: Stack(
+                    fit: StackFit.expand,
+                    children: [
+                      webAuthBuilder(
+                        context,
+                        initialUri: authorizeUri,
+                        authBaseUrl: authBaseUrl,
+                        isSilent: false,
+                        onControllerReady: (ctrl) => _webCtrl = ctrl,
+                        onCallbackUri: (uri) => notifier.handleCallbackUri(uri, fromInAppWebView: true),
+                        onProgressChanged: (p) {
+                          if (!mounted) return;
+                          setState(() => _webProgress = p);
+                        },
+                        onLoadError: (desc) {
+                          if (!mounted) return;
+                          setState(() => _webError = desc);
+                        },
+                      ),
+                      if (_webError != null)
+                        ColoredBox(
+                          color: cs.surface,
+                          child: Center(
+                            child: Padding(
+                              padding: const EdgeInsets.all(24),
+                              child: Card(
+                                child: Padding(
+                                  padding: const EdgeInsets.all(20),
+                                  child: Column(
+                                    mainAxisSize: MainAxisSize.min,
+                                    children: [
+                                      Icon(Icons.wifi_off_rounded, size: 34, color: cs.error),
+                                      const SizedBox(height: 10),
+                                      Text('登录页面加载失败', style: tt.titleMedium),
+                                      const SizedBox(height: 6),
+                                      Text(
+                                        _webError!,
+                                        textAlign: TextAlign.center,
+                                        style: tt.bodySmall?.copyWith(color: cs.onSurfaceVariant),
+                                      ),
+                                      const SizedBox(height: 14),
+                                      Row(
+                                        mainAxisAlignment: MainAxisAlignment.center,
+                                        children: [
+                                          FilledButton(
+                                            onPressed: () {
+                                              setState(() => _webError = null);
+                                              unawaited(_webCtrl?.loadUrl(authorizeUri));
+                                            },
+                                            child: const Text('重试'),
+                                          ),
+                                          const SizedBox(width: 8),
+                                          OutlinedButton(
+                                            onPressed: () => unawaited(notifier.reopenPendingBrowser()),
+                                            child: const Text('改用系统浏览器'),
+                                          ),
+                                        ],
+                                      ),
+                                    ],
+                                  ),
                                 ),
                               ),
                             ),
                           ),
-                        )
-                      : webAuthBuilder(
-                          context,
-                          initialUri: authorizeUri,
-                          authBaseUrl: authBaseUrl,
-                          isSilent: false,
-                          onControllerReady: (ctrl) => _webCtrl = ctrl,
-                          onCallbackUri: notifier.handleCallbackUri,
-                          onProgressChanged: (p) {
-                            if (!mounted) return;
-                            setState(() => _webProgress = p);
-                          },
-                          onLoadError: (desc) {
-                            if (!mounted) return;
-                            setState(() => _webError = desc);
-                          },
                         ),
+                    ],
+                  ),
                 ),
               ],
             ),
@@ -574,7 +648,7 @@ class _OneIdLoginPageState extends ConsumerState<OneIdLoginPage> {
                       authBaseUrl: authBaseUrl,
                       isSilent: true,
                       onControllerReady: (_) {},
-                      onCallbackUri: notifier.handleCallbackUri,
+                      onCallbackUri: (uri) => notifier.handleCallbackUri(uri, fromInAppWebView: true),
                       onProgressChanged: (_) {},
                       onLoadError: (_) => notifier.onSilentWebViewFallback(),
                     ),

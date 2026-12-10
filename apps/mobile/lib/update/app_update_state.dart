@@ -42,6 +42,8 @@ final appUpdateApiProvider = Provider<AppUpdateApi?>((ref) {
     base,
     readOneIdAccessToken: () => ref.read(oneIdAuthProvider.notifier).readAccessToken(),
     refreshOneIdSession: () => ref.read(oneIdAuthProvider.notifier).refreshIfNeeded(),
+    refreshOneIdSessionForToken: ({String? failedAccessToken}) =>
+        ref.read(oneIdAuthProvider.notifier).refreshIfNeeded(failedAccessToken: failedAccessToken),
   );
 });
 

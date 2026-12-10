@@ -117,11 +117,24 @@ function bearerOf(req) {
   return m ? m[1] : '';
 }
 
+function isActiveUserStatus(status) {
+  const st = String(status ?? 'active').toLowerCase().trim();
+  return st === 'active' || st === 'enabled' || st === '';
+}
+
 function isUserActive(userinfo) {
   if (!userinfo || typeof userinfo !== 'object') return false;
   if (typeof userinfo.active === 'boolean' && !userinfo.active) return false;
-  const st = String(userinfo.status ?? 'active').toLowerCase();
-  return st === 'active' || st === 'enabled' || st === '';
+  return isActiveUserStatus(userinfo.status);
+}
+
+function isTransientUpstreamError(err) {
+  if (!err || typeof err !== 'object') return false;
+  if (err.transient === true) return true;
+  if (typeof err.status === 'number') {
+    return err.status >= 500 || err.status === 429;
+  }
+  return false;
 }
 
 function doneHtml(status = 'ok') {
@@ -303,10 +316,21 @@ export function createOneIdBff({
   async function fetchUserInfo(oneidAccessToken) {
     const disc = await getDiscovery();
     const userinfoEndpoint = disc.userinfo_endpoint || `${normalizedIssuer}/oauth2/userinfo`;
-    const res = await fetchImpl(userinfoEndpoint, {
-      headers: { Authorization: `Bearer ${oneidAccessToken}`, accept: 'application/json' },
-    });
-    if (!res.ok) throw new Error(`userinfo_failed_${res.status}`);
+    let res;
+    try {
+      res = await fetchImpl(userinfoEndpoint, {
+        headers: { Authorization: `Bearer ${oneidAccessToken}`, accept: 'application/json' },
+      });
+    } catch (cause) {
+      const err = new Error(`userinfo_network_error: ${cause?.message || cause}`);
+      err.transient = true;
+      throw err;
+    }
+    if (!res.ok) {
+      const err = new Error(`userinfo_failed_${res.status}`);
+      err.status = res.status;
+      throw err;
+    }
     return await res.json();
   }
 
@@ -342,18 +366,28 @@ export function createOneIdBff({
       refresh_token: oneidRefreshToken,
       client_id: clientId,
     });
-    const res = await fetchImpl(disc.token_endpoint, {
-      method: 'POST',
-      headers: {
-        Authorization: tokenAuthHeader(),
-        'content-type': 'application/x-www-form-urlencoded',
-        accept: 'application/json',
-      },
-      body: form.toString(),
-    });
+    let res;
+    try {
+      res = await fetchImpl(disc.token_endpoint, {
+        method: 'POST',
+        headers: {
+          Authorization: tokenAuthHeader(),
+          'content-type': 'application/x-www-form-urlencoded',
+          accept: 'application/json',
+        },
+        body: form.toString(),
+      });
+    } catch (cause) {
+      const err = new Error(`oneid_refresh_network_error: ${cause?.message || cause}`);
+      err.transient = true;
+      throw err;
+    }
     const data = await res.json().catch(() => ({}));
     if (!res.ok || !data.access_token) {
-      throw new Error(data.error || `oneid_refresh_failed_${res.status}`);
+      const err = new Error(data.error || `oneid_refresh_failed_${res.status}`);
+      err.status = res.status;
+      if (data.error) err.oauthError = data.error;
+      throw err;
     }
     return data;
   }
@@ -600,7 +634,7 @@ export function createOneIdBff({
       if (!session || session.revoked || now() > session.access_expires_at) {
         return sendJson(res, 401, { ok: false, reason: 'unauthorized' });
       }
-      if (String(session.user_status).toLowerCase() !== 'active') {
+      if (!isActiveUserStatus(session.user_status)) {
         q.revokeSession.run(now(), session.session_id);
         return sendJson(res, 403, { ok: false, reason: 'user_disabled' });
       }
@@ -679,6 +713,9 @@ export function createOneIdBff({
             }
           } catch (err) {
             logger?.warn?.(`[oneid] refresh failed: ${err?.message || err}`);
+            if (isTransientUpstreamError(err)) {
+              return sendJson(res, 502, { ok: false, reason: 'oneid_unavailable' });
+            }
             q.revokeSession.run(now(), latest.session_id);
             return sendJson(res, 401, { ok: false, reason: 'oneid_session_expired' });
           }
@@ -758,7 +795,7 @@ export function createOneIdBff({
     if (!session) return { ok: false, reason: 'invalid_session' };
     if (session.revoked) return { ok: false, reason: 'session_revoked' };
     if (now() > session.access_expires_at) return { ok: false, reason: 'session_expired' };
-    if (String(session.user_status ?? '').toLowerCase() !== 'active') {
+    if (!isActiveUserStatus(session.user_status)) {
       q.revokeSession.run(now(), session.session_id);
       return { ok: false, reason: 'user_disabled' };
     }

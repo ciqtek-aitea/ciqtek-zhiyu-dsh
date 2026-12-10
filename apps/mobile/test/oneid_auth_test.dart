@@ -30,6 +30,7 @@ class _FakeOneIdApi implements OneIdAuthApi {
   int refreshCalls = 0;
   int exchangeCalls = 0;
   Completer<OneIdRefreshResult>? pendingRefresh;
+  bool throwOnRefresh = false;
 
   OneIdMeResult nextMe = const OneIdMeResult(ok: false, statusCode: 401, reason: 'unauthorized');
   OneIdRefreshResult nextRefresh = const OneIdRefreshResult(ok: false, statusCode: 401, reason: 'unauthorized');
@@ -64,6 +65,9 @@ class _FakeOneIdApi implements OneIdAuthApi {
   @override
   Future<OneIdRefreshResult> refresh(String refreshToken) async {
     refreshCalls++;
+    if (throwOnRefresh) {
+      throw Exception('socket_closed');
+    }
     if (pendingRefresh != null) {
       return pendingRefresh!.future;
     }
@@ -430,5 +434,76 @@ void main() {
     expect(isAllowedOneIdAuthWebUrl(Uri.parse('http://oneid.ciqtek.com/login'), authBaseUrl: gw, initialUri: initUri), isFalse);
     expect(isOneIdCallbackUri(Uri.parse('dshbots://oneid?status=ok')), isTrue);
     expect(isOneIdCallbackUri(Uri.parse('dshbots://other?status=ok')), isFalse);
+  });
+
+  test('refreshSession skips duplicate /auth/refresh for stale failedAccessToken and preserves session on transient errors', () async {
+    final store = await storeWith([]);
+    await store.write(OneIdAuthNotifier.accessTokenKey, 'stale-access-1');
+    await store.write(OneIdAuthNotifier.refreshTokenKey, 'valid-refresh-1');
+
+    final api = _FakeOneIdApi()
+      ..nextMe = const OneIdMeResult(
+        ok: true,
+        statusCode: 200,
+        user: OneIdUser(sub: 'emp-010', name: '林工'),
+      )
+      ..nextRefresh = const OneIdRefreshResult(
+        ok: true,
+        statusCode: 200,
+        accessToken: 'fresh-access-2',
+        refreshToken: 'fresh-refresh-2',
+        user: OneIdUser(sub: 'emp-010', name: '林工'),
+      );
+
+    final container = ProviderContainer(
+      overrides: [
+        prefsProvider.overrideWithValue(store),
+        secretsProvider.overrideWithValue(store),
+        oneIdAuthBaseUrlProvider.overrideWithValue('https://gw.example.com/dshbots-gw'),
+        oneIdAuthApiProvider.overrideWithValue(api),
+        oneIdAuthLinkProvider.overrideWithValue(null),
+      ],
+    );
+    addTearDown(container.dispose);
+
+    container.read(oneIdAuthProvider);
+    await Future<void>.delayed(const Duration(milliseconds: 20));
+    expect(container.read(oneIdAuthProvider).status, OneIdAuthStatus.authenticated);
+
+    final notifier = container.read(oneIdAuthProvider.notifier);
+
+    // 1. First caller rotates stale-access-1 -> fresh-access-2.
+    final first = await notifier.refreshSession(failedAccessToken: 'stale-access-1');
+    expect(first, OneIdRefreshOutcome.refreshed);
+    expect(api.refreshCalls, 1);
+
+    // 2. Late caller arriving with already-rotated stale-access-1 reuses fresh-access-2 without a 2nd /auth/refresh!
+    final lateCaller = await notifier.refreshSession(failedAccessToken: 'stale-access-1');
+    expect(lateCaller, OneIdRefreshOutcome.refreshed);
+    expect(api.refreshCalls, 1);
+
+    // 3. Transient 502 / network failure MUST NOT revoke Keychain tokens or close the gate.
+    api.nextRefresh = const OneIdRefreshResult(ok: false, statusCode: 502, reason: 'oneid_unavailable');
+    final transient502 = await notifier.refreshSession(failedAccessToken: 'fresh-access-2');
+    expect(transient502, OneIdRefreshOutcome.transientError);
+    expect(container.read(oneIdAuthProvider).status, OneIdAuthStatus.authenticated);
+    expect(await store.read(OneIdAuthNotifier.accessTokenKey), 'fresh-access-2');
+    expect(await store.read(OneIdAuthNotifier.refreshTokenKey), 'fresh-refresh-2');
+
+    api.throwOnRefresh = true;
+    final transientNet = await notifier.refreshSession(failedAccessToken: 'fresh-access-2');
+    expect(transientNet, OneIdRefreshOutcome.transientError);
+    expect(container.read(oneIdAuthProvider).status, OneIdAuthStatus.authenticated);
+    expect(await store.read(OneIdAuthNotifier.refreshTokenKey), 'fresh-refresh-2');
+
+    // 4. Genuine 403 user_disabled revokes session cleanly as error state.
+    api
+      ..throwOnRefresh = false
+      ..nextRefresh = const OneIdRefreshResult(ok: false, statusCode: 403, reason: 'user_disabled');
+    final disabled = await notifier.refreshSession(failedAccessToken: 'fresh-access-2');
+    expect(disabled, OneIdRefreshOutcome.revoked);
+    expect(container.read(oneIdAuthProvider).status, OneIdAuthStatus.error);
+    expect(container.read(oneIdAuthProvider).message, contains('账号已停用'));
+    expect(await store.read(OneIdAuthNotifier.accessTokenKey), isNull);
   });
 }

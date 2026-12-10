@@ -1,6 +1,7 @@
 import Flutter
 import UIKit
 import UserNotifications
+import WebKit
 
 /// Bridges `dshbots://oneid?...` OAuth callback URLs from iOS (`AppDelegate` / `SceneDelegate`) to Dart (`dshbots/auth_link`).
 final class AuthLinkPlugin: NSObject, FlutterPlugin {
@@ -70,6 +71,14 @@ final class AppUpdatePlugin: NSObject, FlutterPlugin {
       result(nil)
     case "installApk":
       result(false)
+    case "flushWebViewCookies":
+      DispatchQueue.main.async {
+        WKWebsiteDataStore.default().httpCookieStore.getAllCookies { _ in
+          result(true)
+        }
+      }
+    case "enableWebViewCookies":
+      result(true)
     default:
       result(FlutterMethodNotImplemented)
     }
