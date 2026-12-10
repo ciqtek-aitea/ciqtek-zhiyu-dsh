@@ -8,6 +8,8 @@ import {
   isSilentBeisenAutoSyncError
 } from '../src/client/components/BeisenBrowserTab.js'
 import { BeisenConnectionsPanel } from '../src/client/components/BeisenConnectionsPanel.js'
+import { ChannelBrowserTab } from '../src/client/components/ChannelBrowserTab.js'
+import { ZhiyuPlatformTab } from '../src/client/components/ZhiyuPlatformTab.js'
 import {
   apply as applyClientPlugin,
   RECRUITING_CHANNEL_BEISEN_PANEL_ID,
@@ -17,6 +19,7 @@ import {
 import {
   applyBotsPanelWindowDrag,
   applyCollapsibleBotsNavLayout,
+  applyOverlayHostVisibility,
   BOTS_BEISEN_CONNECTIONS_ATTR,
   BOTS_BEISEN_HEADER_ATTR,
   BOTS_FOLDED_NATIVE_ATTRS,
@@ -485,6 +488,8 @@ describe('BotsPanel non-invasive Calibration Studio bridge (Plan A)', () => {
       })
     )
     expect(html).toContain('channel-single-header-beisen')
+    expect(html).toContain('beisen-home-btn')
+    expect(html).toContain('回首页')
     expect(html).toContain('同步并校验登录态')
     expect(html).toContain('重新登录北森')
     expect(html).toContain('王小北')
@@ -500,6 +505,46 @@ describe('BotsPanel non-invasive Calibration Studio bridge (Plan A)', () => {
     )
     expect(busyHtml).toContain('beisen-busy-lock-overlay')
     expect(busyHtml).toContain('北森私有协议执行中')
+    expect(busyHtml).toMatch(/data-testid="beisen-home-btn"[^>]*disabled/)
+  })
+
+  it('renders uniform Home buttons on Zhiyu and ChannelBrowserTab and keeps overlay host non-collapsing when hidden', () => {
+    const dummyClient = createFetchRecruitingApiClient('http://127.0.0.1:4100')
+
+    const zhiyuHtml = renderToStaticMarkup(
+      createElement(ZhiyuPlatformTab, { apiClient: dummyClient })
+    )
+    expect(zhiyuHtml).toContain('zhiyu-home-btn')
+    expect(zhiyuHtml).toContain('回首页')
+
+    const liepinHtml = renderToStaticMarkup(
+      createElement(ChannelBrowserTab, { apiClient: dummyClient, singlePlatform: 'liepin' })
+    )
+    expect(liepinHtml).toContain('liepin-home-btn')
+    expect(liepinHtml).toContain('回首页')
+
+    const attrs = new Map<string, string>()
+    const mockOverlay = {
+      style: { display: '', visibility: '', pointerEvents: '', zIndex: '' },
+      setAttribute: (k: string, v: string) => attrs.set(k, v),
+      removeAttribute: (k: string) => attrs.delete(k)
+    } as unknown as HTMLElement
+
+    applyOverlayHostVisibility(mockOverlay, false)
+    expect(mockOverlay.style.display).toBe('flex')
+    expect(mockOverlay.style.visibility).toBe('hidden')
+    expect(mockOverlay.style.pointerEvents).toBe('none')
+    expect(mockOverlay.style.zIndex).toBe('-1')
+    expect(attrs.get('aria-hidden')).toBe('true')
+    expect(attrs.has('inert')).toBe(true)
+
+    applyOverlayHostVisibility(mockOverlay, true)
+    expect(mockOverlay.style.display).toBe('flex')
+    expect(mockOverlay.style.visibility).toBe('visible')
+    expect(mockOverlay.style.pointerEvents).toBe('auto')
+    expect(mockOverlay.style.zIndex).toBe('30')
+    expect(attrs.get('aria-hidden')).toBe('false')
+    expect(attrs.has('inert')).toBe(false)
   })
 
   it('renders BeisenConnectionsPanel dual-engine cards with Offer hard-block shield badge and zero cookie leaks', () => {

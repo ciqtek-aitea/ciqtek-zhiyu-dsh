@@ -5,6 +5,12 @@ import {
   type ZhiyuAuthStatus,
   type ZhiyuDeviceAuthStartResult
 } from '../../shared/types.js'
+import {
+  attachBrowserTabUrlMemory,
+  clearRememberedBrowserUrl,
+  loadRememberedBrowserUrl,
+  type BrowserTabUrlMemoryHandle
+} from '../lib/browser-tab-url-memory.js'
 import type { DesktopBrowserBridge, RecruitingApiClient } from '../types.js'
 
 type DeviceAuthFlowStatus = 'idle' | 'pending' | 'approved' | 'expired' | 'denied' | 'error'
@@ -47,6 +53,7 @@ function stopSharedDevicePolling(): void {
 
 interface WebviewElementLike extends HTMLElement {
   src: string
+  getURL?: () => string
   reload?: () => void
   loadURL?: (url: string) => Promise<void> | void
 }
@@ -54,8 +61,10 @@ interface WebviewElementLike extends HTMLElement {
 export interface ZhiyuPlatformTabProps {
   apiClient: RecruitingApiClient
   browserBridge?: DesktopBrowserBridge | null
+  isActive?: boolean
   origin?: string
   targetBatchId?: string | null
+  targetBatchNonce?: number
   onAuthStatusChanged?: (status: ZhiyuAuthStatus) => void
   headerAction?: ReactNode
 }
@@ -65,13 +74,22 @@ const DEFAULT_ZHIYU_ORIGIN = 'https://zhiyu.ciqtek.com'
 export function ZhiyuPlatformTab({
   apiClient,
   browserBridge,
+  isActive = true,
   origin = DEFAULT_ZHIYU_ORIGIN,
   targetBatchId,
+  targetBatchNonce,
   onAuthStatusChanged,
   headerAction
 }: ZhiyuPlatformTabProps) {
   const normalizedOrigin = origin.replace(/\/+$/, '')
-  const [currentUrl, setCurrentUrl] = useState<string>(normalizedOrigin)
+  const initialUrl = (() => {
+    const trimmedBatchId = targetBatchId?.trim()
+    if (trimmedBatchId) {
+      return `${normalizedOrigin}/batches/${encodeURIComponent(trimmedBatchId)}`
+    }
+    return loadRememberedBrowserUrl('zhiyu', { origin: normalizedOrigin }) ?? normalizedOrigin
+  })()
+  const [currentUrl, setCurrentUrl] = useState<string>(initialUrl)
   const [authStatus, setAuthStatus] = useState<ZhiyuAuthStatus | null>(
     sharedDeviceAuth.authStatus
   )
@@ -81,8 +99,9 @@ export function ZhiyuPlatformTab({
   const webviewContainerRef = useRef<HTMLDivElement | null>(null)
   const webviewRef = useRef<WebviewElementLike | null>(null)
   const webviewReadyRef = useRef(false)
-  const pendingUrlRef = useRef<string>(normalizedOrigin)
+  const pendingUrlRef = useRef<string>(initialUrl)
   const leaseRef = useRef<string | null>(null)
+  const wasActiveRef = useRef(isActive)
   const onAuthStatusChangedRef = useRef(onAuthStatusChanged)
   onAuthStatusChangedRef.current = onAuthStatusChanged
   const [webviewState, setWebviewState] = useState<'idle' | 'ready' | 'fallback' | 'error'>('idle')
@@ -108,17 +127,25 @@ export function ZhiyuPlatformTab({
     try {
       const next = await apiClient.getZhiyuAuth(false)
       setAuthStatus(next)
-      onAuthStatusChanged?.(next)
+      onAuthStatusChangedRef.current?.(next)
     } catch {
       // Non-fatal in preview or offline mode
     } finally {
       setLoadingAuth(false)
     }
-  }, [apiClient, onAuthStatusChanged])
+  }, [apiClient])
 
   useEffect(() => {
     void refreshAuthStatus()
   }, [refreshAuthStatus])
+
+  useEffect(() => {
+    const becameActive = !wasActiveRef.current && isActive
+    wasActiveRef.current = isActive
+    if (becameActive) {
+      void refreshAuthStatus()
+    }
+  }, [isActive, refreshAuthStatus])
 
   const navigateWebview = useCallback((url: string) => {
     setCurrentUrl(url)
@@ -146,6 +173,8 @@ export function ZhiyuPlatformTab({
     let active = true
     let acquiredLease: string | null = null
     let mountedEl: WebviewElementLike | null = null
+    let onDomReadyRef: (() => void) | null = null
+    let urlMemoryHandle: BrowserTabUrlMemoryHandle | null = null
 
     void browserBridge
       .acquire(ZHIYU_BROWSER_PARTITION)
@@ -176,7 +205,15 @@ export function ZhiyuPlatformTab({
             void webview.loadURL(pendingUrlRef.current)
           }
         }
+        onDomReadyRef = onDomReady
         webview.addEventListener('dom-ready', onDomReady, { once: true })
+
+        urlMemoryHandle = attachBrowserTabUrlMemory({
+          channel: 'zhiyu',
+          webview,
+          origin: normalizedOrigin,
+          onPersistedUrl: (url) => setCurrentUrl(url)
+        })
 
         container.replaceChildren(webview)
         mountedEl = webview
@@ -191,7 +228,15 @@ export function ZhiyuPlatformTab({
     return () => {
       active = false
       webviewReadyRef.current = false
+      if (urlMemoryHandle) {
+        urlMemoryHandle.dispose()
+        urlMemoryHandle = null
+      }
       if (mountedEl) {
+        if (onDomReadyRef) {
+          mountedEl.removeEventListener('dom-ready', onDomReadyRef)
+          onDomReadyRef = null
+        }
         mountedEl.remove()
         mountedEl = null
       }
@@ -201,14 +246,16 @@ export function ZhiyuPlatformTab({
         if (leaseRef.current === acquiredLease) leaseRef.current = null
       }
     }
-  }, [browserBridge])
+  }, [browserBridge, normalizedOrigin])
 
   // Navigate directly to batch page when user clicks a pushed batch link in Review tab
+  // (works both on initial cold mount AND on subsequent jumps while kept alive)
   useEffect(() => {
-    if (!targetBatchId) return
-    const batchUrl = `${normalizedOrigin}/batches/${encodeURIComponent(targetBatchId)}`
+    const trimmedBatchId = targetBatchId?.trim()
+    if (!trimmedBatchId) return
+    const batchUrl = `${normalizedOrigin}/batches/${encodeURIComponent(trimmedBatchId)}`
     navigateWebview(batchUrl)
-  }, [targetBatchId, normalizedOrigin, navigateWebview])
+  }, [targetBatchId, targetBatchNonce, normalizedOrigin, navigateWebview])
 
   const startDeviceAuthFlow = useCallback(async () => {
     stopSharedDevicePolling()
@@ -336,6 +383,7 @@ export function ZhiyuPlatformTab({
   }
 
   const handleGoHome = () => {
+    clearRememberedBrowserUrl('zhiyu')
     navigateWebview(normalizedOrigin)
   }
 
@@ -349,11 +397,13 @@ export function ZhiyuPlatformTab({
         <div className="flex min-w-0 items-center gap-1.5">
           <button
             type="button"
+            data-testid="zhiyu-home-btn"
             onClick={handleGoHome}
-            title="返回知遇首页"
-            className="inline-flex h-[22px] w-[22px] shrink-0 items-center justify-center rounded text-text-secondary hover:bg-bg-hover hover:text-text-primary"
+            title="返回知遇默认首页并重置记忆页面"
+            className="inline-flex h-[24px] shrink-0 items-center gap-1 rounded-md border border-border-default bg-bg-canvas px-2 text-[11px] font-medium whitespace-nowrap text-text-secondary hover:bg-bg-hover hover:text-text-primary"
           >
-            <Home className="h-3.5 w-3.5" />
+            <Home className="h-3 w-3" />
+            <span>回首页</span>
           </button>
           <button
             type="button"

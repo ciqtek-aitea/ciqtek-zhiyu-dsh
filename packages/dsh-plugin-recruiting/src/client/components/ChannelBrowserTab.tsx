@@ -3,6 +3,7 @@ import {
   AlertTriangle,
   Bot,
   Hand,
+  Home,
   Info,
   Lock,
   RefreshCw,
@@ -16,6 +17,12 @@ import type {
   ChannelSessionStatus,
   PlatformId
 } from '../../shared/types.js'
+import {
+  attachBrowserTabUrlMemory,
+  clearRememberedBrowserUrl,
+  loadRememberedBrowserUrl,
+  type BrowserTabUrlMemoryHandle
+} from '../lib/browser-tab-url-memory.js'
 import {
   attachChannelWebviewAutoSync,
   DEFAULT_AUTO_SYNC_COOLDOWN_MS,
@@ -42,6 +49,7 @@ interface WebviewElementLike extends HTMLElement {
 export interface ChannelBrowserTabProps {
   apiClient: RecruitingApiClient
   browserBridge?: DesktopBrowserBridge | null
+  isActive?: boolean
   initialPlatform?: PlatformId
   /**
    * When set, locks this view exclusively to a single recruiting platform:
@@ -53,6 +61,10 @@ export interface ChannelBrowserTabProps {
   headerAction?: ReactNode
 }
 
+interface ChannelPaneActions {
+  navigateHome: () => void
+}
+
 interface PersistentChannelWebviewPaneProps {
   descriptor: ChannelDescriptor
   visible: boolean
@@ -62,6 +74,7 @@ interface PersistentChannelWebviewPaneProps {
   nowMs: number
   browserBridge?: DesktopBrowserBridge | null
   onLeaseReady: (platform: PlatformId, lease: string | null) => void
+  onRegisterPaneActions: (platform: PlatformId, actions: ChannelPaneActions | null) => void
   onTriggerAutoSync: (platform: PlatformId) => Promise<boolean>
   onTakeOver: (platform: PlatformId) => Promise<void>
 }
@@ -75,6 +88,7 @@ function PersistentChannelWebviewPane({
   nowMs,
   browserBridge,
   onLeaseReady,
+  onRegisterPaneActions,
   onTriggerAutoSync,
   onTakeOver
 }: PersistentChannelWebviewPaneProps) {
@@ -90,6 +104,9 @@ function PersistentChannelWebviewPane({
   )
   const onTriggerAutoSyncRef = useRef(onTriggerAutoSync)
   const onLeaseReadyRef = useRef(onLeaseReady)
+  const onRegisterPaneActionsRef = useRef(onRegisterPaneActions)
+  const allowedDomainsRef = useRef(descriptor.allowedDomains)
+  allowedDomainsRef.current = descriptor.allowedDomains
   const [webviewState, setWebviewState] = useState<'idle' | 'ready' | 'fallback' | 'error'>('idle')
   const [webviewError, setWebviewError] = useState<string | null>(null)
 
@@ -140,6 +157,10 @@ function PersistentChannelWebviewPane({
   }, [onLeaseReady])
 
   useEffect(() => {
+    onRegisterPaneActionsRef.current = onRegisterPaneActions
+  }, [onRegisterPaneActions])
+
+  useEffect(() => {
     isAiLockedRef.current = isAiLocked
     if (isAiLocked) {
       autoSyncHandleRef.current?.cancelPending()
@@ -173,6 +194,7 @@ function PersistentChannelWebviewPane({
     let mountedEl: WebviewElementLike | null = null
     let onDomReadyRef: (() => void) | null = null
     let autoSyncHandle: LiepinAutoSyncHandle | null = null
+    let urlMemoryHandle: BrowserTabUrlMemoryHandle | null = null
 
     void browserBridge
       .acquire(descriptor.partition)
@@ -202,13 +224,17 @@ function PersistentChannelWebviewPane({
           if (!mounted) return
           setWebviewState('ready')
           if (webview.loadURL) {
+            const rememberedUrl = loadRememberedBrowserUrl(descriptor.platform, {
+              allowedDomains: allowedDomainsRef.current
+            })
             const initialUrl = resolveChannelInitialUrl(
               {
                 platform: descriptor.platform,
                 homeUrl: descriptor.homeUrl,
                 loginUrl: descriptor.loginUrl
               },
-              statusRef.current
+              statusRef.current,
+              rememberedUrl
             )
             void webview.loadURL(initialUrl)
           }
@@ -230,6 +256,24 @@ function PersistentChannelWebviewPane({
         })
         autoSyncHandleRef.current = autoSyncHandle
 
+        urlMemoryHandle = attachBrowserTabUrlMemory({
+          channel: descriptor.platform,
+          webview,
+          allowedDomains: allowedDomainsRef.current
+        })
+
+        onRegisterPaneActionsRef.current(descriptor.platform, {
+          navigateHome: () => {
+            if (!mounted || isAiLockedRef.current) return
+            autoSyncHandleRef.current?.cancelPending()
+            if (webview.loadURL) {
+              void webview.loadURL(descriptor.homeUrl)
+            } else if (webview.reload) {
+              webview.reload()
+            }
+          }
+        })
+
         container.replaceChildren(webview)
         mountedEl = webview
         webviewRef.current = webview
@@ -242,6 +286,11 @@ function PersistentChannelWebviewPane({
 
     return () => {
       mounted = false
+      onRegisterPaneActionsRef.current(descriptor.platform, null)
+      if (urlMemoryHandle) {
+        urlMemoryHandle.dispose()
+        urlMemoryHandle = null
+      }
       if (autoSyncHandle) {
         autoSyncHandle.dispose()
         if (autoSyncHandleRef.current === autoSyncHandle) {
@@ -275,7 +324,20 @@ function PersistentChannelWebviewPane({
   return (
     <div
       data-testid={`channel-pane-${descriptor.platform}`}
-      className={`relative h-full w-full ${visible ? 'block' : 'hidden'}`}
+      aria-hidden={!visible}
+      inert={!visible}
+      style={{
+        position: 'absolute',
+        inset: 0,
+        display: 'flex',
+        flexDirection: 'column',
+        width: '100%',
+        height: '100%',
+        overflow: 'hidden',
+        visibility: visible ? 'visible' : 'hidden',
+        pointerEvents: visible ? 'auto' : 'none',
+        zIndex: visible ? 2 : 0
+      }}
     >
       <div
         ref={containerRef}
@@ -383,6 +445,7 @@ function PersistentChannelWebviewPane({
 export function ChannelBrowserTab({
   apiClient,
   browserBridge,
+  isActive = true,
   initialPlatform = 'liepin',
   singlePlatform,
   onChannelStatusChanged,
@@ -398,6 +461,7 @@ export function ChannelBrowserTab({
     () => new Set<PlatformId>()
   )
   const [statusLoaded, setStatusLoaded] = useState(false)
+  const [sseDegraded, setSseDegraded] = useState(false)
   const [descriptors, setDescriptors] = useState<readonly ChannelDescriptor[]>(
     DEFAULT_CHANNEL_REGISTRY
   )
@@ -409,9 +473,16 @@ export function ChannelBrowserTab({
   const [nowMs, setNowMs] = useState(() => Date.now())
 
   const leasesRef = useRef<Partial<Record<PlatformId, string>>>({})
+  const paneActionsRef = useRef<Partial<Record<PlatformId, ChannelPaneActions>>>({})
   const syncingSetRef = useRef<Set<PlatformId>>(new Set())
   const statusMapRef = useRef<Partial<Record<PlatformId, ChannelSessionStatus>>>({})
+  const isActiveRef = useRef(isActive)
+  const wasActiveRef = useRef(isActive)
   const onChannelStatusChangedRef = useRef(onChannelStatusChanged)
+
+  useEffect(() => {
+    isActiveRef.current = isActive
+  }, [isActive])
 
   useEffect(() => {
     onChannelStatusChangedRef.current = onChannelStatusChanged
@@ -444,48 +515,14 @@ export function ChannelBrowserTab({
     void refreshChannels()
   }
 
-  // Real-time SSE channel status subscription (`GET /api/recruiting/channels/events`) with 1s fallback polling when disconnected
+  // Real-time SSE channel status subscription stays live even when hidden so AI mutex lock & status dots stay synced
   useEffect(() => {
     void refreshChannels()
 
-    let fallbackTimer: ReturnType<typeof setInterval> | null = null
-    const startFallbackPolling = () => {
-      if (fallbackTimer !== null) return
-      fallbackTimer = setInterval(() => {
-        if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return
-        void refreshChannels()
-      }, 1000)
-    }
-    const stopFallbackPolling = () => {
-      if (fallbackTimer !== null) {
-        clearInterval(fallbackTimer)
-        fallbackTimer = null
-      }
-    }
-
-    const onVisibilityOrFocus = () => {
-      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return
-      void refreshChannels()
-    }
-    if (typeof window !== 'undefined') {
-      window.addEventListener('focus', onVisibilityOrFocus)
-    }
-    if (typeof document !== 'undefined') {
-      document.addEventListener('visibilitychange', onVisibilityOrFocus)
-    }
-
     const eventsUrl = apiClient.getChannelEventsUrl?.()
     if (typeof EventSource === 'undefined' || !eventsUrl) {
-      startFallbackPolling()
-      return () => {
-        stopFallbackPolling()
-        if (typeof window !== 'undefined') {
-          window.removeEventListener('focus', onVisibilityOrFocus)
-        }
-        if (typeof document !== 'undefined') {
-          document.removeEventListener('visibilitychange', onVisibilityOrFocus)
-        }
-      }
+      setSseDegraded(true)
+      return
     }
 
     let closed = false
@@ -493,7 +530,7 @@ export function ChannelBrowserTab({
 
     es.onopen = () => {
       if (closed) return
-      stopFallbackPolling()
+      setSseDegraded(false)
     }
 
     const onSnapshot = (event: MessageEvent) => {
@@ -536,24 +573,59 @@ export function ChannelBrowserTab({
 
     es.onerror = () => {
       if (closed) return
-      void refreshChannels()
-      startFallbackPolling()
+      setSseDegraded(true)
+      if (isActiveRef.current) {
+        void refreshChannels()
+      }
     }
 
     return () => {
       closed = true
-      stopFallbackPolling()
+      es.removeEventListener('snapshot', onSnapshot as EventListener)
+      es.removeEventListener('status', onStatus as EventListener)
+      es.close()
+    }
+  }, [apiClient, refreshChannels])
+
+  // Pause non-essential 1s fallback polling while inactive
+  useEffect(() => {
+    if (!isActive || !sseDegraded) return
+    const timer = setInterval(() => {
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return
+      void refreshChannels()
+    }, 1000)
+    return () => clearInterval(timer)
+  }, [isActive, sseDegraded, refreshChannels])
+
+  // Refresh once when tab becomes active again and listen to focus/visibility only while active
+  useEffect(() => {
+    const becameActive = !wasActiveRef.current && isActive
+    wasActiveRef.current = isActive
+    if (becameActive) {
+      setNowMs(Date.now())
+      void refreshChannels()
+    }
+    if (!isActive) return
+
+    const onVisibilityOrFocus = () => {
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return
+      void refreshChannels()
+    }
+    if (typeof window !== 'undefined') {
+      window.addEventListener('focus', onVisibilityOrFocus)
+    }
+    if (typeof document !== 'undefined') {
+      document.addEventListener('visibilitychange', onVisibilityOrFocus)
+    }
+    return () => {
       if (typeof window !== 'undefined') {
         window.removeEventListener('focus', onVisibilityOrFocus)
       }
       if (typeof document !== 'undefined') {
         document.removeEventListener('visibilitychange', onVisibilityOrFocus)
       }
-      es.removeEventListener('snapshot', onSnapshot as EventListener)
-      es.removeEventListener('status', onStatus as EventListener)
-      es.close()
     }
-  }, [apiClient, refreshChannels])
+  }, [isActive, refreshChannels])
 
   const isPlatformLocked = (st?: ChannelSessionStatus): boolean => isChannelLockedStatus(st)
 
@@ -561,14 +633,15 @@ export function ChannelBrowserTab({
   const anySessionTurnActive = descriptors.some((d) => Boolean(statusMap[d.platform]?.sessionTurnActive))
 
   useEffect(() => {
-    if (!anyPlatformAiLocked) return
+    if (!anyPlatformAiLocked || !isActive) return
+    setNowMs(Date.now())
     const timer = setInterval(() => setNowMs(Date.now()), 1000)
     return () => clearInterval(timer)
-  }, [anyPlatformAiLocked])
+  }, [anyPlatformAiLocked, isActive])
 
-  // Lightweight 1s insurance sync while any channel is locked/active or under Electron/dsh-app://
-  // so session start/end ALWAYS reflects within <= 1s even if a custom-protocol SSE stream stalls.
+  // Lightweight 1s insurance sync ONLY while this tab is active so hidden kept-alive tabs never spam polls
   useEffect(() => {
+    if (!isActive) return
     const isElectronProtocol =
       typeof window !== 'undefined' &&
       (window.location?.protocol === 'dsh-app:' ||
@@ -581,7 +654,7 @@ export function ChannelBrowserTab({
       void refreshChannels()
     }, 1000)
     return () => clearInterval(timer)
-  }, [anyPlatformAiLocked, anySessionTurnActive, refreshChannels])
+  }, [isActive, anyPlatformAiLocked, anySessionTurnActive, refreshChannels])
 
   const handleLeaseReady = useCallback((platform: PlatformId, lease: string | null) => {
     if (lease) {
@@ -590,6 +663,17 @@ export function ChannelBrowserTab({
       delete leasesRef.current[platform]
     }
   }, [])
+
+  const handleRegisterPaneActions = useCallback(
+    (platform: PlatformId, actions: ChannelPaneActions | null) => {
+      if (actions) {
+        paneActionsRef.current[platform] = actions
+      } else {
+        delete paneActionsRef.current[platform]
+      }
+    },
+    []
+  )
 
   const performOneWaySyncSnapshot = useCallback(
     async (platform: PlatformId, mode: 'manual' | 'auto'): Promise<boolean> => {
@@ -673,17 +757,24 @@ export function ChannelBrowserTab({
     activeAutoSyncHint
   )
 
-  // Only mount a platform's `<webview>` once status has loaded AND it is NOT locked by AI!
+  // Only mount a platform's `<webview>` once active, status has loaded, AND it is NOT locked by AI!
   // If a platform was already mounted prior to locking, it stays in `visitedPlatforms` frozen behind z-30 overlay.
   useEffect(() => {
-    if (!statusLoaded || activeIsAiLocked) return
+    if (!isActive || !statusLoaded || activeIsAiLocked) return
     setVisitedPlatforms((prev) => {
       if (prev.has(activePlatform)) return prev
       const next = new Set(prev)
       next.add(activePlatform)
       return next
     })
-  }, [activePlatform, statusLoaded, activeIsAiLocked])
+  }, [activePlatform, isActive, statusLoaded, activeIsAiLocked])
+
+  const handleGoHome = () => {
+    if (activeIsAiLocked || activeStatus?.sessionTurnActive) return
+    setActionError(null)
+    clearRememberedBrowserUrl(activePlatform)
+    paneActionsRef.current[activePlatform]?.navigateHome()
+  }
 
   const handleTakeOver = useCallback(
     async (platform: PlatformId) => {
@@ -990,6 +1081,22 @@ export function ChannelBrowserTab({
 
           <button
             type="button"
+            data-testid={`${activePlatform}-home-btn`}
+            disabled={activeIsAiLocked || Boolean(activeStatus?.sessionTurnActive)}
+            onClick={handleGoHome}
+            title={
+              activeIsAiLocked || activeStatus?.sessionTurnActive
+                ? 'AI 会话正在托管操作该平台，锁态下禁止跳转'
+                : `返回${activeDescriptor.label}默认首页并重置记忆页面`
+            }
+            className="inline-flex h-[24px] items-center gap-1 rounded-md border border-border-default bg-bg-canvas px-2 text-[11px] font-medium text-text-secondary hover:bg-bg-hover hover:text-text-primary disabled:cursor-not-allowed disabled:opacity-50"
+          >
+            <Home className="h-3 w-3" />
+            <span>回首页</span>
+          </button>
+
+          <button
+            type="button"
             disabled={activeSyncing || activeIsAiLocked || Boolean(activeStatus?.sessionTurnActive)}
             onClick={() => {
               if (activeIsAiLocked || activeStatus?.sessionTurnActive) return
@@ -1156,6 +1263,7 @@ export function ChannelBrowserTab({
               nowMs={nowMs}
               browserBridge={browserBridge}
               onLeaseReady={handleLeaseReady}
+              onRegisterPaneActions={handleRegisterPaneActions}
               onTriggerAutoSync={handleAutoSyncForPlatform}
               onTakeOver={handleTakeOver}
             />

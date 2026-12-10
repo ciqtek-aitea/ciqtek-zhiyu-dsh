@@ -584,18 +584,45 @@ function buildChevronSvg(expanded: boolean): SVGSVGElement {
   return svg
 }
 
-interface OverlayViewState {
+export interface OverlayViewState {
   activeView: EmbeddedRecruitingView
   zhiyuBatchId: string | null
+  zhiyuBatchNonce?: number
 }
 
-function EmbeddedRecruitingSuiteOverlay({
+export type KeepAliveEmbeddedView = Exclude<EmbeddedRecruitingView, 'none'>
+
+const KEEP_ALIVE_PLATFORM_VIEWS: readonly PlatformId[] = ['liepin', 'boss', 'zhilian', '51job']
+
+/**
+ * Applies non-collapsing visibility to the BotsPanel recruiting overlay host container.
+ *
+ * CRITICAL: Never switches the host container to `display: none` because doing so collapses
+ * mounted Electron `<webview>` guests to 0x0, causing SPAs (iTalent / BOSS / Liepin) to reflow,
+ * lose scroll positions, or reset open modals when switching back to Bot chat.
+ */
+export function applyOverlayHostVisibility(overlay: HTMLElement, isOpen: boolean): void {
+  overlay.style.display = 'flex'
+  overlay.style.visibility = isOpen ? 'visible' : 'hidden'
+  overlay.style.pointerEvents = isOpen ? 'auto' : 'none'
+  overlay.style.zIndex = isOpen ? '30' : '-1'
+  overlay.setAttribute('aria-hidden', isOpen ? 'false' : 'true')
+  overlay.setAttribute('data-overlay-open', isOpen ? 'true' : 'false')
+  if (isOpen) {
+    overlay.removeAttribute('inert')
+  } else {
+    overlay.setAttribute('inert', '')
+  }
+}
+
+export function EmbeddedRecruitingSuiteOverlay({
   apiClient,
   browserBridge,
   subscribe,
   onOpenZhiyuBatch,
   onFocusAiChat,
   onZhiyuAuthChanged,
+  onChannelStatusChanged,
   onBeisenStatusChanged
 }: {
   apiClient: RecruitingApiClient
@@ -604,81 +631,116 @@ function EmbeddedRecruitingSuiteOverlay({
   onOpenZhiyuBatch: (batchId: string) => void
   onFocusAiChat: (prefillText?: string) => void
   onZhiyuAuthChanged: (authenticated: boolean) => void
+  onChannelStatusChanged?: (status: ChannelSessionStatus) => void
   onBeisenStatusChanged: (payload: BeisenStatusSsePayload) => void
 }) {
   const [state, setState] = useState<OverlayViewState>({
     activeView: 'none',
-    zhiyuBatchId: null
+    zhiyuBatchId: null,
+    zhiyuBatchNonce: 0
   })
-  const [calibrationEverOpened, setCalibrationEverOpened] = useState(false)
+  const [openedViews, setOpenedViews] = useState<ReadonlySet<KeepAliveEmbeddedView>>(
+    () => new Set<KeepAliveEmbeddedView>()
+  )
 
   useEffect(() => {
     return subscribe((next) => {
       setState(next)
-      if (next.activeView === 'calibration') {
-        setCalibrationEverOpened(true)
+      if (next.activeView !== 'none') {
+        const openedView = next.activeView
+        setOpenedViews((prev) => {
+          if (prev.has(openedView)) return prev
+          const updated = new Set(prev)
+          updated.add(openedView)
+          return updated
+        })
       }
     })
   }, [subscribe])
 
   const active = state.activeView
-  const isPlatformView =
-    active === 'liepin' || active === 'boss' || active === 'zhilian' || active === '51job'
+
+  const renderKeepAliveLayer = (view: KeepAliveEmbeddedView, child: ReturnType<typeof createElement>) => {
+    if (!openedViews.has(view)) return null
+    const isPaneActive = active === view
+    return createElement(
+      'div',
+      {
+        key: view,
+        'data-keepalive-view': view,
+        'data-keepalive-active': isPaneActive ? 'true' : 'false',
+        'aria-hidden': isPaneActive ? false : true,
+        inert: !isPaneActive,
+        style: {
+          position: 'absolute',
+          inset: 0,
+          display: 'flex',
+          flexDirection: 'column',
+          width: '100%',
+          height: '100%',
+          overflow: 'hidden',
+          visibility: isPaneActive ? 'visible' : 'hidden',
+          pointerEvents: isPaneActive ? 'auto' : 'none',
+          zIndex: isPaneActive ? 2 : 0
+        }
+      },
+      child
+    )
+  }
 
   return createElement(
     'div',
     {
       className: 'h-full w-full overflow-hidden',
+      'data-testid': 'embedded-recruiting-suite-overlay',
       style: {
+        position: 'relative',
         width: '100%',
         height: '100%',
-        display: 'flex',
-        flexDirection: 'column',
         overflow: 'hidden'
       }
     },
-    calibrationEverOpened
-      ? createElement(
-          'div',
-          {
-            style: {
-              display: active === 'calibration' ? 'flex' : 'none',
-              width: '100%',
-              height: '100%',
-              overflow: 'hidden'
-            }
-          },
-          createElement(RecruitingReviewTab, {
-            apiClient,
-            isActive: active === 'calibration',
-            onOpenZhiyuBatch,
-            onFocusAiChat
-          })
-        )
-      : null,
-    active === 'zhiyu'
-      ? createElement(ZhiyuPlatformTab, {
+    renderKeepAliveLayer(
+      'calibration',
+      createElement(RecruitingReviewTab, {
+        apiClient,
+        isActive: active === 'calibration',
+        onOpenZhiyuBatch,
+        onFocusAiChat
+      })
+    ),
+    renderKeepAliveLayer(
+      'zhiyu',
+      createElement(ZhiyuPlatformTab, {
+        apiClient,
+        browserBridge,
+        isActive: active === 'zhiyu',
+        targetBatchId: state.zhiyuBatchId,
+        targetBatchNonce: state.zhiyuBatchNonce,
+        onAuthStatusChanged: (st) => onZhiyuAuthChanged(st.authenticated)
+      })
+    ),
+    ...KEEP_ALIVE_PLATFORM_VIEWS.map((platform) =>
+      renderKeepAliveLayer(
+        platform,
+        createElement(ChannelBrowserTab, {
           apiClient,
           browserBridge,
-          targetBatchId: state.zhiyuBatchId,
-          onAuthStatusChanged: (st) => onZhiyuAuthChanged(st.authenticated)
+          isActive: active === platform,
+          singlePlatform: platform,
+          onChannelStatusChanged
         })
-      : null,
-    isPlatformView
-      ? createElement(ChannelBrowserTab, {
-          key: active,
-          apiClient,
-          browserBridge,
-          singlePlatform: active as PlatformId
-        })
-      : null,
-    active === 'beisen'
-      ? createElement(BeisenBrowserTab, {
-          apiClient,
-          browserBridge,
-          onBeisenStatusChanged
-        })
-      : null
+      )
+    ),
+    renderKeepAliveLayer(
+      'beisen',
+      createElement(BeisenBrowserTab, {
+        apiClient,
+        browserBridge,
+        isActive: active === 'beisen',
+        onBeisenStatusChanged
+      })
+    )
   )
 }
 
@@ -773,7 +835,8 @@ export function installBotsPanelCalibrationBridge(
   let reactRoot: Root | null = null
   let railClickListener: ((ev: Event) => void) | null = null
 
-  let overlayState: OverlayViewState = { activeView: 'none', zhiyuBatchId: null }
+  let zhiyuBatchNonce = 0
+  let overlayState: OverlayViewState = { activeView: 'none', zhiyuBatchId: null, zhiyuBatchNonce: 0 }
   const overlayListeners = new Set<(state: OverlayViewState) => void>()
 
   let uncalibratedCount = 0
@@ -1748,10 +1811,21 @@ export function installBotsPanelCalibrationBridge(
   }
 
   const setActiveView = (nextView: EmbeddedRecruitingView, zhiyuBatchId: string | null = null) => {
-    overlayState = { activeView: nextView, zhiyuBatchId }
+    const normalizedBatchId =
+      nextView === 'zhiyu' && typeof zhiyuBatchId === 'string' && zhiyuBatchId.trim().length > 0
+        ? zhiyuBatchId.trim()
+        : null
+    if (normalizedBatchId) {
+      zhiyuBatchNonce += 1
+    }
+    overlayState = {
+      activeView: nextView,
+      zhiyuBatchId: normalizedBatchId,
+      zhiyuBatchNonce
+    }
     const isOpen = nextView !== 'none'
     if (overlayDiv) {
-      overlayDiv.style.display = isOpen ? 'flex' : 'none'
+      applyOverlayHostVisibility(overlayDiv, isOpen)
     }
     for (const [view, btn] of tileButtons.entries()) {
       btn.setAttribute('data-active', view === nextView ? 'true' : 'false')
@@ -1832,7 +1906,7 @@ export function installBotsPanelCalibrationBridge(
     mountedRail = null
     mountedNav = null
     mountedContentPane = null
-    overlayState = { activeView: 'none', zhiyuBatchId: null }
+    overlayState = { activeView: 'none', zhiyuBatchId: null, zhiyuBatchNonce: 0 }
   }
 
   const mountIntoPanel = (
@@ -2041,14 +2115,13 @@ export function installBotsPanelCalibrationBridge(
     }
     overlay.style.position = 'absolute'
     overlay.style.inset = '0'
-    overlay.style.zIndex = '30'
-    overlay.style.display = 'none'
     overlay.style.flexDirection = 'column'
     overlay.style.width = '100%'
     overlay.style.height = '100%'
     overlay.style.overflow = 'hidden'
     overlay.style.backgroundColor = 'var(--bg-canvas, #14171d)'
     overlay.style.color = 'var(--text-primary, #eceff4)'
+    applyOverlayHostVisibility(overlay, false)
     contentPane.append(overlay)
     overlayDiv = overlay
 
@@ -2075,6 +2148,10 @@ export function installBotsPanelCalibrationBridge(
           zhiyuAuthenticated = authenticated
           renderBadgeAndDots()
         },
+        onChannelStatusChanged: (st) => {
+          channelTones.set(st.platform, resolvePlatformDotTone(st))
+          renderBadgeAndDots()
+        },
         onBeisenStatusChanged: (payload) => {
           beisenPersonalWebCache = payload.personalWeb
           beisenOpenApiConfigured = payload.openApiConfigured
@@ -2091,7 +2168,7 @@ export function installBotsPanelCalibrationBridge(
       })
     )
 
-    // 4. Clicking any Bot row or native NavTile seamlessly closes our overlay (and releases any webview lease)
+    // 4. Clicking any Bot row or native NavTile hides our overlay while keeping opened views alive
     railClickListener = (ev: Event) => {
       const target = ev.target as Element | null
       if (!target) return

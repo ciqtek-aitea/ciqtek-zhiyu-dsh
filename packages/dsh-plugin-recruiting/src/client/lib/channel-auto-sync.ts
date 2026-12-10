@@ -157,10 +157,12 @@ export function resolveChannelInitialUrl(
         ChannelSessionStatus,
         'state' | 'interventionKind' | 'interventionCode' | 'interventionReason'
       > & { accountName?: string | null; accountId?: string | null })
-    | null
+    | null,
+  rememberedUrl?: string | null
 ): string {
+  const fallbackUrl = rememberedUrl?.trim() || descriptor.homeUrl
   if (!status) {
-    return descriptor.homeUrl
+    return fallbackUrl
   }
   if (isAuthExpiredChannelStatus(status)) {
     return descriptor.loginUrl || descriptor.homeUrl
@@ -173,7 +175,7 @@ export function resolveChannelInitialUrl(
   ) {
     return descriptor.loginUrl || descriptor.homeUrl
   }
-  return descriptor.homeUrl
+  return fallbackUrl
 }
 
 /**

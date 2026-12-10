@@ -1,10 +1,16 @@
 import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react'
-import { AlertTriangle, Bot, Lock, LogIn, RefreshCw, ShieldAlert } from 'lucide-react'
+import { AlertTriangle, Bot, Home, Lock, LogIn, RefreshCw, ShieldAlert } from 'lucide-react'
 import { BEISEN_CHANNEL_DESCRIPTOR } from '../../shared/channels.js'
 import type {
   BeisenPersonalWebStatus,
   BeisenStatusSsePayload
 } from '../../shared/types.js'
+import {
+  attachBrowserTabUrlMemory,
+  clearRememberedBrowserUrl,
+  loadRememberedBrowserUrl,
+  type BrowserTabUrlMemoryHandle
+} from '../lib/browser-tab-url-memory.js'
 import {
   DEFAULT_AUTO_SYNC_COOLDOWN_MS,
   DEFAULT_AUTO_SYNC_DEBOUNCE_MS,
@@ -35,6 +41,7 @@ interface BeisenAutoSyncHandle {
 export interface BeisenBrowserTabProps {
   apiClient: RecruitingApiClient
   browserBridge?: DesktopBrowserBridge | null
+  isActive?: boolean
   initialStatus?: BeisenPersonalWebStatus | null
   onBeisenStatusChanged?: (payload: BeisenStatusSsePayload) => void
   headerAction?: ReactNode
@@ -372,6 +379,7 @@ function attachBeisenWebviewAutoSync(options: {
 export function BeisenBrowserTab({
   apiClient,
   browserBridge,
+  isActive = true,
   initialStatus = null,
   onBeisenStatusChanged,
   headerAction
@@ -382,6 +390,7 @@ export function BeisenBrowserTab({
   const [syncing, setSyncing] = useState(false)
   const [actionError, setActionError] = useState<string | null>(null)
   const [autoSyncHint, setAutoSyncHint] = useState<string | null>(null)
+  const [sseDegraded, setSseDegraded] = useState(false)
   const [webviewState, setWebviewState] = useState<'idle' | 'ready' | 'fallback' | 'error'>('idle')
   const [webviewError, setWebviewError] = useState<string | null>(null)
 
@@ -391,10 +400,21 @@ export function BeisenBrowserTab({
   const autoSyncHandleRef = useRef<BeisenAutoSyncHandle | null>(null)
   const syncingRef = useRef(false)
   const isBusyRef = useRef(Boolean(initialStatus?.busy))
+  const isActiveRef = useRef(isActive)
+  const wasActiveRef = useRef(isActive)
+  const personalWebRef = useRef<BeisenPersonalWebStatus | null>(initialStatus)
   const openApiConfiguredRef = useRef(openApiConfigured)
   const prevStateRef = useRef<BeisenPersonalWebStatus['state'] | null>(initialStatus?.state ?? null)
   const redirectedForExpiredRef = useRef(false)
   const onBeisenStatusChangedRef = useRef(onBeisenStatusChanged)
+
+  useEffect(() => {
+    isActiveRef.current = isActive
+  }, [isActive])
+
+  useEffect(() => {
+    personalWebRef.current = personalWeb
+  }, [personalWeb])
 
   useEffect(() => {
     onBeisenStatusChangedRef.current = onBeisenStatusChanged
@@ -432,48 +452,14 @@ export function BeisenBrowserTab({
     }
   }, [apiClient, notifyStatus])
 
-  // Real-time SSE `event: beisen_status` subscription with visibility/focus refresh & fallback polling
+  // Real-time SSE `event: beisen_status` subscription stays live even when hidden so busy lock & status dots always sync
   useEffect(() => {
     void refreshStatus()
 
-    let fallbackTimer: ReturnType<typeof setInterval> | null = null
-    const startFallbackPolling = () => {
-      if (fallbackTimer !== null) return
-      fallbackTimer = setInterval(() => {
-        if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return
-        void refreshStatus()
-      }, 3_000)
-    }
-    const stopFallbackPolling = () => {
-      if (fallbackTimer !== null) {
-        clearInterval(fallbackTimer)
-        fallbackTimer = null
-      }
-    }
-
-    const onVisibilityOrFocus = () => {
-      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return
-      void refreshStatus()
-    }
-    if (typeof window !== 'undefined') {
-      window.addEventListener('focus', onVisibilityOrFocus)
-    }
-    if (typeof document !== 'undefined') {
-      document.addEventListener('visibilitychange', onVisibilityOrFocus)
-    }
-
     const eventsUrl = apiClient.getChannelEventsUrl?.()
     if (typeof EventSource === 'undefined' || !eventsUrl) {
-      startFallbackPolling()
-      return () => {
-        stopFallbackPolling()
-        if (typeof window !== 'undefined') {
-          window.removeEventListener('focus', onVisibilityOrFocus)
-        }
-        if (typeof document !== 'undefined') {
-          document.removeEventListener('visibilitychange', onVisibilityOrFocus)
-        }
-      }
+      setSseDegraded(true)
+      return
     }
 
     let closed = false
@@ -481,7 +467,7 @@ export function BeisenBrowserTab({
 
     es.onopen = () => {
       if (closed) return
-      stopFallbackPolling()
+      setSseDegraded(false)
     }
 
     const onBeisenStatus = (event: MessageEvent) => {
@@ -496,23 +482,57 @@ export function BeisenBrowserTab({
     es.addEventListener('beisen_status', onBeisenStatus as EventListener)
     es.onerror = () => {
       if (closed) return
-      void refreshStatus()
-      startFallbackPolling()
+      setSseDegraded(true)
+      if (isActiveRef.current) {
+        void refreshStatus()
+      }
     }
 
     return () => {
       closed = true
-      stopFallbackPolling()
+      es.removeEventListener('beisen_status', onBeisenStatus as EventListener)
+      es.close()
+    }
+  }, [apiClient, refreshStatus])
+
+  // Pause non-essential fallback polling while inactive to save resources
+  useEffect(() => {
+    if (!isActive || !sseDegraded) return
+    const timer = setInterval(() => {
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return
+      void refreshStatus()
+    }, 3_000)
+    return () => clearInterval(timer)
+  }, [isActive, sseDegraded, refreshStatus])
+
+  // Refresh once when switching back to active and track focus/visibility only while active
+  useEffect(() => {
+    const becameActive = !wasActiveRef.current && isActive
+    wasActiveRef.current = isActive
+    if (becameActive) {
+      void refreshStatus()
+    }
+    if (!isActive) return
+
+    const onVisibilityOrFocus = () => {
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return
+      void refreshStatus()
+    }
+    if (typeof window !== 'undefined') {
+      window.addEventListener('focus', onVisibilityOrFocus)
+    }
+    if (typeof document !== 'undefined') {
+      document.addEventListener('visibilitychange', onVisibilityOrFocus)
+    }
+    return () => {
       if (typeof window !== 'undefined') {
         window.removeEventListener('focus', onVisibilityOrFocus)
       }
       if (typeof document !== 'undefined') {
         document.removeEventListener('visibilitychange', onVisibilityOrFocus)
       }
-      es.removeEventListener('beisen_status', onBeisenStatus as EventListener)
-      es.close()
     }
-  }, [apiClient, refreshStatus])
+  }, [isActive, refreshStatus])
 
   // Apply pointer-events + inert barrier while private protocol is executing
   useEffect(() => {
@@ -637,6 +657,7 @@ export function BeisenBrowserTab({
     let mountedEl: WebviewElementLike | null = null
     let onDomReadyRef: (() => void) | null = null
     let autoSyncHandle: BeisenAutoSyncHandle | null = null
+    let urlMemoryHandle: BrowserTabUrlMemoryHandle | null = null
 
     void browserBridge
       .acquire(descriptor.partition)
@@ -666,7 +687,14 @@ export function BeisenBrowserTab({
           if (!mounted) return
           setWebviewState('ready')
           if (webview.loadURL) {
-            void webview.loadURL(descriptor.homeUrl)
+            const rememberedUrl = loadRememberedBrowserUrl('beisen', {
+              allowedDomains: descriptor.allowedDomains
+            })
+            const initialUrl =
+              personalWebRef.current?.state === 'expired'
+                ? descriptor.loginUrl
+                : (rememberedUrl ?? descriptor.homeUrl)
+            void webview.loadURL(initialUrl)
           }
         }
         onDomReadyRef = onDomReady
@@ -682,6 +710,12 @@ export function BeisenBrowserTab({
         })
         autoSyncHandleRef.current = autoSyncHandle
 
+        urlMemoryHandle = attachBrowserTabUrlMemory({
+          channel: 'beisen',
+          webview,
+          allowedDomains: descriptor.allowedDomains
+        })
+
         container.replaceChildren(webview)
         mountedEl = webview
         webviewRef.current = webview
@@ -694,6 +728,10 @@ export function BeisenBrowserTab({
 
     return () => {
       mounted = false
+      if (urlMemoryHandle) {
+        urlMemoryHandle.dispose()
+        urlMemoryHandle = null
+      }
       if (autoSyncHandle) {
         autoSyncHandle.dispose()
         if (autoSyncHandleRef.current === autoSyncHandle) {
@@ -717,7 +755,20 @@ export function BeisenBrowserTab({
         }
       }
     }
-  }, [browserBridge, descriptor.homeUrl, descriptor.partition])
+  }, [browserBridge, descriptor.allowedDomains, descriptor.homeUrl, descriptor.loginUrl, descriptor.partition])
+
+  const handleGoHome = () => {
+    if (isBusy) return
+    setActionError(null)
+    clearRememberedBrowserUrl('beisen')
+    autoSyncHandleRef.current?.cancelPending()
+    const el = webviewRef.current
+    if (el?.loadURL) {
+      void el.loadURL(descriptor.homeUrl)
+    } else if (el?.reload) {
+      el.reload()
+    }
+  }
 
   const handleRelogin = () => {
     if (isBusy) return
@@ -797,6 +848,22 @@ export function BeisenBrowserTab({
             />
             <span className="truncate">{syncDisplay.text}</span>
           </span>
+
+          <button
+            type="button"
+            data-testid="beisen-home-btn"
+            disabled={isBusy}
+            onClick={handleGoHome}
+            title={
+              isBusy
+                ? '北森私有协议执行中，锁态下禁止跳转'
+                : '返回北森默认首页并重置记忆页面'
+            }
+            className="inline-flex h-[24px] items-center gap-1 rounded-md border border-border-default bg-bg-canvas px-2 text-[11px] font-medium text-text-secondary hover:bg-bg-hover hover:text-text-primary disabled:cursor-not-allowed disabled:opacity-50"
+          >
+            <Home className="h-3 w-3" />
+            <span>回首页</span>
+          </button>
 
           <button
             type="button"
