@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:convert';
 
 import 'package:dsh_bots/auth/auth_link_channel.dart';
 import 'package:dsh_bots/auth/oneid_auth.dart';
@@ -8,6 +9,8 @@ import 'package:dsh_bots/ui/app.dart';
 import 'package:dsh_bots/ui/oneid_gate_page.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:http/http.dart' as http;
+import 'package:http/testing.dart';
 import 'package:material_ui/material_ui.dart';
 
 import 'support.dart';
@@ -29,12 +32,18 @@ class _FakeOneIdApi implements OneIdAuthApi {
   int meCalls = 0;
   int refreshCalls = 0;
   int exchangeCalls = 0;
+  int ssoTicketCalls = 0;
+  final List<({String accessToken, String returnTo})> ssoTicketRequests = [];
   Completer<OneIdRefreshResult>? pendingRefresh;
   bool throwOnRefresh = false;
+  bool throwOnSsoTicket = false;
+  final List<OneIdZhiyuSsoTicketResult> ssoTicketQueue = [];
 
   OneIdMeResult nextMe = const OneIdMeResult(ok: false, statusCode: 401, reason: 'unauthorized');
   OneIdRefreshResult nextRefresh = const OneIdRefreshResult(ok: false, statusCode: 401, reason: 'unauthorized');
   OneIdExchangeResult nextExchange = const OneIdExchangeResult(status: 'pending');
+  OneIdZhiyuSsoTicketResult nextSsoTicket =
+      const OneIdZhiyuSsoTicketResult(ok: false, statusCode: 501, reason: 'zhiyu_sso_not_configured');
   int _seq = 0;
 
   @override
@@ -72,6 +81,22 @@ class _FakeOneIdApi implements OneIdAuthApi {
       return pendingRefresh!.future;
     }
     return nextRefresh;
+  }
+
+  @override
+  Future<OneIdZhiyuSsoTicketResult> requestZhiyuSsoTicket({
+    required String accessToken,
+    String returnTo = '/m/',
+  }) async {
+    ssoTicketCalls++;
+    ssoTicketRequests.add((accessToken: accessToken, returnTo: returnTo));
+    if (throwOnSsoTicket) {
+      throw Exception('network_down');
+    }
+    if (ssoTicketQueue.isNotEmpty) {
+      return ssoTicketQueue.removeAt(0);
+    }
+    return nextSsoTicket;
   }
 
   @override
@@ -505,5 +530,126 @@ void main() {
     expect(container.read(oneIdAuthProvider).status, OneIdAuthStatus.error);
     expect(container.read(oneIdAuthProvider).message, contains('账号已停用'));
     expect(await store.read(OneIdAuthNotifier.accessTokenKey), isNull);
+  });
+
+  test('requestZhiyuSsoUrl handles 200, 401 single-flight refresh retry, 501 graceful null, and network errors without sign-out', () async {
+    final store = await storeWith([]);
+    await store.write(OneIdAuthNotifier.accessTokenKey, 'access-v1');
+    await store.write(OneIdAuthNotifier.refreshTokenKey, 'refresh-v1');
+
+    final api = _FakeOneIdApi()
+      ..nextMe = const OneIdMeResult(
+        ok: true,
+        statusCode: 200,
+        user: OneIdUser(sub: 'emp-020', name: '周工'),
+      )
+      ..nextRefresh = const OneIdRefreshResult(
+        ok: true,
+        statusCode: 200,
+        accessToken: 'access-v2',
+        refreshToken: 'refresh-v2',
+        user: OneIdUser(sub: 'emp-020', name: '周工'),
+      );
+
+    final container = ProviderContainer(
+      overrides: [
+        prefsProvider.overrideWithValue(store),
+        secretsProvider.overrideWithValue(store),
+        oneIdAuthBaseUrlProvider.overrideWithValue('https://gw.example.com/dshbots-gw'),
+        oneIdAuthApiProvider.overrideWithValue(api),
+        oneIdAuthLinkProvider.overrideWithValue(null),
+      ],
+    );
+    addTearDown(container.dispose);
+
+    container.read(oneIdAuthProvider);
+    await Future<void>.delayed(const Duration(milliseconds: 20));
+    expect(container.read(oneIdAuthProvider).status, OneIdAuthStatus.authenticated);
+
+    final notifier = container.read(oneIdAuthProvider.notifier);
+
+    // 1. 501 (not configured) returns null safely without refresh or logout.
+    api.nextSsoTicket = const OneIdZhiyuSsoTicketResult(
+      ok: false,
+      statusCode: 501,
+      reason: 'zhiyu_sso_not_configured',
+    );
+    expect(await notifier.requestZhiyuSsoUrl(), isNull);
+    expect(api.refreshCalls, 0);
+    expect(container.read(oneIdAuthProvider).status, OneIdAuthStatus.authenticated);
+
+    // 2. Network exception returns null safely without refresh or logout.
+    api.throwOnSsoTicket = true;
+    expect(await notifier.requestZhiyuSsoUrl(), isNull);
+    expect(api.refreshCalls, 0);
+    expect(container.read(oneIdAuthProvider).status, OneIdAuthStatus.authenticated);
+    api.throwOnSsoTicket = false;
+
+    // 3. 401 triggers single-flight refreshSession and retries once with refreshed Bearer token.
+    final expectedUri = Uri.parse('https://zhiyu.ciqtek.com/auth/oneid/mobile-sso?ticket=abc.def&return_to=%2Fm%2F%3Fbatch%3DZY-1');
+    api.ssoTicketQueue.addAll([
+      const OneIdZhiyuSsoTicketResult(ok: false, statusCode: 401, reason: 'session_expired'),
+      OneIdZhiyuSsoTicketResult(ok: true, statusCode: 200, url: expectedUri, expiresInSec: 30),
+    ]);
+    final resolved = await notifier.requestZhiyuSsoUrl(returnTo: '/m/?batch=ZY-1');
+    expect(resolved, expectedUri);
+    expect(api.refreshCalls, 1);
+    expect(api.ssoTicketRequests.last.accessToken, 'access-v2');
+    expect(api.ssoTicketRequests.last.returnTo, '/m/?batch=ZY-1');
+    expect(container.read(oneIdAuthProvider).status, OneIdAuthStatus.authenticated);
+
+    // 4. Unsafe returnTo falls back to /m/ on client side too.
+    api.nextSsoTicket = OneIdZhiyuSsoTicketResult(
+      ok: true,
+      statusCode: 200,
+      url: Uri.parse('https://zhiyu.ciqtek.com/auth/oneid/mobile-sso?ticket=t2.s2&return_to=%2Fm%2F'),
+      expiresInSec: 30,
+    );
+    final sanitized = await notifier.requestZhiyuSsoUrl(returnTo: '//evil.example.com');
+    expect(sanitized, isNotNull);
+    expect(api.ssoTicketRequests.last.returnTo, '/m/');
+  });
+
+  test('HttpOneIdAuthApi.requestZhiyuSsoTicket posts Bearer token and parses 200/501/non-HTTPS safely', () async {
+    final seenRequests = <http.Request>[];
+    final client = MockClient((req) async {
+      seenRequests.add(req);
+      if (req.headers['authorization'] == 'Bearer ok-token') {
+        return http.Response(
+          jsonEncode({
+            'url': 'https://zhiyu.ciqtek.com/auth/oneid/mobile-sso?ticket=p.s&return_to=%2Fm%2F',
+            'expiresInSec': 30,
+          }),
+          200,
+          headers: {'content-type': 'application/json', 'cache-control': 'no-store'},
+        );
+      }
+      if (req.headers['authorization'] == 'Bearer insecure-url') {
+        return http.Response(
+          jsonEncode({'url': 'http://zhiyu.ciqtek.com/auth/oneid/mobile-sso?ticket=p.s', 'expiresInSec': 30}),
+          200,
+        );
+      }
+      return http.Response(jsonEncode({'error': 'zhiyu_sso_not_configured'}), 501);
+    });
+
+    final httpApi = HttpOneIdAuthApi('https://gw.example.com/dshbots-gw/', client: client);
+    final ok = await httpApi.requestZhiyuSsoTicket(accessToken: 'ok-token', returnTo: '/m/?batch=B1');
+    expect(ok.ok, isTrue);
+    expect(ok.statusCode, 200);
+    expect(ok.expiresInSec, 30);
+    expect(ok.url.toString(), 'https://zhiyu.ciqtek.com/auth/oneid/mobile-sso?ticket=p.s&return_to=%2Fm%2F');
+    expect(seenRequests.first.method, 'POST');
+    expect(seenRequests.first.url.toString(), 'https://gw.example.com/dshbots-gw/auth/zhiyu-sso-ticket');
+    expect(jsonDecode(seenRequests.first.body), {'returnTo': '/m/?batch=B1'});
+
+    final notConfigured = await httpApi.requestZhiyuSsoTicket(accessToken: 'other');
+    expect(notConfigured.ok, isFalse);
+    expect(notConfigured.statusCode, 501);
+    expect(notConfigured.reason, 'zhiyu_sso_not_configured');
+
+    final rejectedHttp = await httpApi.requestZhiyuSsoTicket(accessToken: 'insecure-url');
+    expect(rejectedHttp.ok, isFalse);
+    expect(rejectedHttp.reason, 'invalid_sso_url');
   });
 }

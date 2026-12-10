@@ -19,6 +19,9 @@ services:
       ONEID_CLIENT_SECRET: ${ONEID_CLIENT_SECRET:-}
       ONEID_REDIRECT_URI: ${ONEID_REDIRECT_URI:-}
       ONEID_SESSION_SECRET: ${ONEID_SESSION_SECRET:-}
+      # 可选：移动端知遇 WebView 一次性 SSO 票据配置（留空时网关返回 501 优雅降级）
+      ZHIYU_MOBILE_SSO_SECRET: ${ZHIYU_MOBILE_SSO_SECRET:-}
+      ZHIYU_MOBILE_SSO_URL: ${ZHIYU_MOBILE_SSO_URL:-}
       # 可选：移动端应用内更新配置（APP_RELEASES_DIR 默认自动使用 /state/releases，复用既有 /state 卷）
       APP_RELEASES_DIR: ${APP_RELEASES_DIR:-}
       APP_UPDATE_TICKET_SECRET: ${APP_UPDATE_TICKET_SECRET:-}

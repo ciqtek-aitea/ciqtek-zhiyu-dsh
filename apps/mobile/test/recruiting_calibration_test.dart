@@ -609,5 +609,12 @@ class _TestOneIdAuthApi implements OneIdAuthApi {
       const OneIdRefreshResult(ok: false, statusCode: 401, reason: 'oneid_session_expired');
 
   @override
+  Future<OneIdZhiyuSsoTicketResult> requestZhiyuSsoTicket({
+    required String accessToken,
+    String returnTo = '/m/',
+  }) async =>
+      const OneIdZhiyuSsoTicketResult(ok: false, statusCode: 501, reason: 'zhiyu_sso_not_configured');
+
+  @override
   Future<void> logout({required String scope, String? accessToken, String? refreshToken}) async {}
 }

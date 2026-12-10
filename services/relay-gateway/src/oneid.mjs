@@ -2,6 +2,7 @@ import {
   createCipheriv,
   createDecipheriv,
   createHash,
+  createHmac,
   createPublicKey,
   hkdfSync,
   randomBytes,
@@ -14,6 +15,11 @@ const TX_TTL_MS = 5 * 60_000;
 const ACCESS_TTL_MS = 15 * 60_000;
 const CLOCK_SKEW_SEC = 30;
 const DEEP_LINK_BASE = 'dshbots://oneid';
+const DEFAULT_ZHIYU_MOBILE_SSO_URL = 'https://zhiyu.ciqtek.com/auth/oneid/mobile-sso';
+const ZHIYU_SSO_TICKET_TTL_SEC = 30;
+const ZHIYU_SSO_MIN_SECRET_LEN = 32;
+const DEFAULT_ZHIYU_RETURN_TO = '/m/';
+const CONTROL_CHAR_RE = /[\u0000-\u001f\u007f]/;
 
 const sha256Hex = (s) => createHash('sha256').update(String(s ?? '')).digest('hex');
 const b64u = (buf) => Buffer.from(buf).toString('base64url');
@@ -117,6 +123,43 @@ function bearerOf(req) {
   return m ? m[1] : '';
 }
 
+function extractSessionAccessToken(req) {
+  const xOneId = Array.isArray(req.headers['x-oneid-access'])
+    ? req.headers['x-oneid-access'][0]
+    : req.headers['x-oneid-access'];
+  if (typeof xOneId === 'string' && xOneId.trim()) {
+    return xOneId.trim();
+  }
+  return bearerOf(req);
+}
+
+function extractEmail(userinfo) {
+  return String(userinfo?.email ?? '').trim();
+}
+
+function extractEmployeeNo(userinfo) {
+  return String(
+    userinfo?.employeeNo ??
+      userinfo?.employee_no ??
+      userinfo?.jobNumber ??
+      userinfo?.job_number ??
+      userinfo?.empNo ??
+      userinfo?.employee_id ??
+      '',
+  ).trim();
+}
+
+function sanitizeZhiyuReturnTo(raw) {
+  if (typeof raw !== 'string') return DEFAULT_ZHIYU_RETURN_TO;
+  if (!raw.startsWith('/') || raw.startsWith('//') || raw.startsWith('/\\')) {
+    return DEFAULT_ZHIYU_RETURN_TO;
+  }
+  if (raw.length > 2048 || CONTROL_CHAR_RE.test(raw)) {
+    return DEFAULT_ZHIYU_RETURN_TO;
+  }
+  return raw;
+}
+
 function isActiveUserStatus(status) {
   const st = String(status ?? 'active').toLowerCase().trim();
   return st === 'active' || st === 'enabled' || st === '';
@@ -173,12 +216,20 @@ export function createOneIdBff({
   clientSecret,
   redirectUri,
   sessionSecret,
+  zhiyuMobileSsoSecret = '',
+  zhiyuMobileSsoUrl = '',
   fetchImpl = globalThis.fetch,
   now = () => Date.now(),
   logger = console,
 }) {
   const normalizedIssuer = String(issuer ?? '').replace(/\/+$/, '');
   const aesKey = deriveAesKey(sessionSecret || randomBytes(32).toString('hex'));
+  const normalizedZhiyuSsoSecret =
+    typeof zhiyuMobileSsoSecret === 'string' ? zhiyuMobileSsoSecret.trim() : '';
+  const resolvedZhiyuSsoUrl =
+    typeof zhiyuMobileSsoUrl === 'string' && zhiyuMobileSsoUrl.trim()
+      ? zhiyuMobileSsoUrl.trim()
+      : DEFAULT_ZHIYU_MOBILE_SSO_URL;
 
   db.exec(`
     CREATE TABLE IF NOT EXISTS oneid_transactions (
@@ -199,6 +250,8 @@ export function createOneIdBff({
       oneid_sub TEXT NOT NULL,
       oneid_sid TEXT,
       display_name TEXT NOT NULL,
+      email TEXT NOT NULL DEFAULT '',
+      employee_no TEXT NOT NULL DEFAULT '',
       user_status TEXT NOT NULL,
       access_token_hash TEXT UNIQUE NOT NULL,
       access_expires_at INTEGER NOT NULL,
@@ -211,6 +264,14 @@ export function createOneIdBff({
     );
     CREATE INDEX IF NOT EXISTS idx_mobile_sessions_prev_refresh ON mobile_sessions(previous_refresh_hash);
   `);
+
+  const sessionCols = new Set(db.prepare('PRAGMA table_info(mobile_sessions)').all().map((c) => c.name));
+  if (!sessionCols.has('email')) {
+    db.exec("ALTER TABLE mobile_sessions ADD COLUMN email TEXT NOT NULL DEFAULT ''");
+  }
+  if (!sessionCols.has('employee_no')) {
+    db.exec("ALTER TABLE mobile_sessions ADD COLUMN employee_no TEXT NOT NULL DEFAULT ''");
+  }
 
   const q = {
     insertTx: db.prepare(`
@@ -232,8 +293,8 @@ export function createOneIdBff({
     pruneTx: db.prepare('DELETE FROM oneid_transactions WHERE expires_at < ?'),
 
     insertSession: db.prepare(`
-      INSERT INTO mobile_sessions(session_id, oneid_sub, oneid_sid, display_name, user_status, access_token_hash, access_expires_at, refresh_token_hash, previous_refresh_hash, oneid_refresh_enc, oneid_access_enc, revoked, updated_at)
-      VALUES(?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, 0, ?)
+      INSERT INTO mobile_sessions(session_id, oneid_sub, oneid_sid, display_name, email, employee_no, user_status, access_token_hash, access_expires_at, refresh_token_hash, previous_refresh_hash, oneid_refresh_enc, oneid_access_enc, revoked, updated_at)
+      VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, 0, ?)
     `),
     getSessionById: db.prepare('SELECT * FROM mobile_sessions WHERE session_id = ?'),
     getSessionByAccess: db.prepare('SELECT * FROM mobile_sessions WHERE access_token_hash = ?'),
@@ -241,7 +302,7 @@ export function createOneIdBff({
     getSessionByPrevRefresh: db.prepare('SELECT * FROM mobile_sessions WHERE previous_refresh_hash = ?'),
     rotateSession: db.prepare(`
       UPDATE mobile_sessions
-      SET display_name = ?, user_status = ?, access_token_hash = ?, access_expires_at = ?,
+      SET display_name = ?, email = ?, employee_no = ?, user_status = ?, access_token_hash = ?, access_expires_at = ?,
           previous_refresh_hash = refresh_token_hash, refresh_token_hash = ?,
           oneid_refresh_enc = ?, oneid_access_enc = ?, updated_at = ?
       WHERE session_id = ? AND refresh_token_hash = ? AND revoked = 0
@@ -525,6 +586,8 @@ export function createOneIdBff({
         }
 
         const displayName = String(userinfo.name || userinfo.nickname || userinfo.preferred_username || accessClaims.sub).trim();
+        const email = extractEmail(userinfo);
+        const employeeNo = extractEmployeeNo(userinfo);
         const sessionId = randomUUID();
         const gwAccess = b64u(randomBytes(32));
         const gwRefresh = b64u(randomBytes(32));
@@ -536,6 +599,8 @@ export function createOneIdBff({
           accessClaims.sub,
           typeof accessClaims.sid === 'string' ? accessClaims.sid : null,
           displayName,
+          email,
+          employeeNo,
           String(userinfo.status || 'active'),
           sha256Hex(gwAccess),
           ts + ACCESS_TTL_MS,
@@ -690,6 +755,8 @@ export function createOneIdBff({
         let nextOneIdRefreshEnc = latest.oneid_refresh_enc;
         let nextOneIdAccessEnc = latest.oneid_access_enc;
         let nextDisplayName = latest.display_name;
+        let nextEmail = latest.email || '';
+        let nextEmployeeNo = latest.employee_no || '';
         let nextUserStatus = latest.user_status;
 
         const storedOneIdRefresh = decryptText(latest.oneid_refresh_enc, aesKey);
@@ -706,6 +773,8 @@ export function createOneIdBff({
               return sendJson(res, 403, { ok: false, reason: 'user_disabled' });
             }
             nextDisplayName = String(userinfo.name || userinfo.nickname || latest.display_name).trim();
+            nextEmail = extractEmail(userinfo) || nextEmail;
+            nextEmployeeNo = extractEmployeeNo(userinfo) || nextEmployeeNo;
             nextUserStatus = String(userinfo.status || 'active');
             nextOneIdAccessEnc = encryptText(refreshed.access_token, aesKey);
             if (refreshed.refresh_token) {
@@ -727,6 +796,8 @@ export function createOneIdBff({
         const nextAccessExpiresAt = ts + ACCESS_TTL_MS;
         const rotated = q.rotateSession.run(
           nextDisplayName,
+          nextEmail,
+          nextEmployeeNo,
           nextUserStatus,
           sha256Hex(nextAccess),
           nextAccessExpiresAt,
@@ -756,6 +827,48 @@ export function createOneIdBff({
         release();
         if (refreshLocks.get(session.session_id) === nextLock) refreshLocks.delete(session.session_id);
       }
+    }
+
+    if (pathname === '/auth/zhiyu-sso-ticket' && req.method === 'POST') {
+      const token = extractSessionAccessToken(req);
+      const verification = verifySessionAccessToken(token);
+      if (!verification.ok) {
+        const status = verification.reason === 'user_disabled' ? 403 : 401;
+        return sendJson(res, status, {
+          ok: false,
+          error: status === 403 ? 'user_disabled' : 'unauthorized',
+          reason: verification.reason,
+        });
+      }
+
+      if (normalizedZhiyuSsoSecret.length < ZHIYU_SSO_MIN_SECRET_LEN) {
+        return sendJson(res, 501, { error: 'zhiyu_sso_not_configured' });
+      }
+
+      const body = (await readJsonBody(req)) || {};
+      const returnTo = sanitizeZhiyuReturnTo(body.returnTo);
+      const nowSec = Math.floor(now() / 1000);
+      const payload = {
+        v: 1,
+        iss: 'dshbots-relay-gateway',
+        aud: 'ciqtek-zhiyu-web',
+        jti: randomBytes(16).toString('hex'),
+        iat: nowSec,
+        exp: nowSec + ZHIYU_SSO_TICKET_TTL_SEC,
+        sub: verification.sub,
+        name: verification.name || '',
+        email: verification.email || '',
+        employeeNo: verification.employeeNo || '',
+      };
+      const payloadB64 = Buffer.from(JSON.stringify(payload), 'utf8').toString('base64url');
+      const sigB64 = createHmac('sha256', normalizedZhiyuSsoSecret).update(payloadB64, 'utf8').digest('base64url');
+      const ticket = `${payloadB64}.${sigB64}`;
+      const ssoUrl = `${resolvedZhiyuSsoUrl}?ticket=${encodeURIComponent(ticket)}&return_to=${encodeURIComponent(returnTo)}`;
+
+      return sendJson(res, 200, {
+        url: ssoUrl,
+        expiresInSec: ZHIYU_SSO_TICKET_TTL_SEC,
+      });
     }
 
     if (pathname === '/auth/logout' && req.method === 'POST') {
@@ -803,6 +916,8 @@ export function createOneIdBff({
       ok: true,
       sub: session.oneid_sub,
       name: session.display_name,
+      email: session.email || '',
+      employeeNo: session.employee_no || '',
     };
   }
 

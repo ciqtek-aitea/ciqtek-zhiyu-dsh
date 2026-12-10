@@ -62,6 +62,8 @@ export function createGateway({
   dbPath = ':memory:',
   store: externalStore = null,
   oneid: oneidConfig = null,
+  zhiyuMobileSsoSecret = null,
+  zhiyuMobileSsoUrl = null,
   appReleasesDir = null,
   appUpdateTicketSecret = null,
   appUpdatePublicBaseUrl = null,
@@ -78,8 +80,16 @@ export function createGateway({
   const store = externalStore ?? new HostStore(dbPath);
   const ownsStore = !externalStore;
   const allowRate = createRateLimiter(rateLimitPerMin);
+  const resolvedZhiyuSsoSecret = oneidConfig?.zhiyuMobileSsoSecret ?? zhiyuMobileSsoSecret ?? '';
+  const resolvedZhiyuSsoUrl = oneidConfig?.zhiyuMobileSsoUrl ?? zhiyuMobileSsoUrl ?? '';
   const oneidBff = oneidConfig?.issuer && oneidConfig?.clientId && oneidConfig?.clientSecret
-    ? createOneIdBff({ db: store.db, ...oneidConfig, logger })
+    ? createOneIdBff({
+        db: store.db,
+        ...oneidConfig,
+        zhiyuMobileSsoSecret: resolvedZhiyuSsoSecret,
+        zhiyuMobileSsoUrl: resolvedZhiyuSsoUrl,
+        logger,
+      })
     : null;
 
   const resolvedReleasesDir =

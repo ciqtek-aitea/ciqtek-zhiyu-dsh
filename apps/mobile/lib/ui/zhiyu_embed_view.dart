@@ -238,6 +238,60 @@ Uri buildZhiyuTargetUri(Uri base, {String? batchId}) {
   return base.replace(queryParameters: nextParams);
 }
 
+/// Cooldown window between automatic Zhiyu one-time SSO recovery attempts to prevent redirect loops.
+const Duration kZhiyuSsoRecoveryCooldown = Duration(seconds: 15);
+
+/// Clock provider for Zhiyu SSO recovery cooldown (overridable in unit/widget tests).
+final zhiyuClockProvider = Provider<DateTime Function()>((ref) => DateTime.now);
+
+/// Extracts a safe relative `returnTo` path (e.g. `/m/` or `/m/?batch=ZY-1`) from a Zhiyu target URI.
+String buildZhiyuReturnToPath(Uri targetUri) {
+  final path = targetUri.path.isEmpty ? '/m/' : targetUri.path;
+  final full = targetUri.hasQuery ? '$path?${targetUri.query}' : path;
+  if (!full.startsWith('/') ||
+      full.startsWith('//') ||
+      full.startsWith(r'/\') ||
+      full.length > 2048 ||
+      RegExp(r'[\x00-\x1F\x7F]').hasMatch(full)) {
+    return '/m/';
+  }
+  return full;
+}
+
+/// Returns true when the embedded Zhiyu WebView redirected to an OneID login entry URL
+/// indicating that the Zhiyu web session is missing or naturally expired:
+/// - `https://oneid.ciqtek.com/oauth2/authorize`
+/// - `https://<configuredBase.host>/auth/oneid/start`
+bool isZhiyuSessionExpiredAuthUri(Uri uri, Uri configuredBase) {
+  if (uri.scheme.trim().toLowerCase() != 'https') return false;
+  final host = uri.host.trim().toLowerCase();
+  final path = uri.path.trim().toLowerCase();
+  if (host == 'oneid.ciqtek.com' &&
+      (path == '/oauth2/authorize' || path.startsWith('/oauth2/authorize/'))) {
+    return true;
+  }
+  final configuredHost = configuredBase.host.trim().toLowerCase();
+  if (configuredHost.isNotEmpty &&
+      host == configuredHost &&
+      (path == '/auth/oneid/start' || path.startsWith('/auth/oneid/start/'))) {
+    return true;
+  }
+  return false;
+}
+
+/// Formats a URI for the top address pill without ever exposing one-time SSO `ticket`/`token`/`code` query params.
+String formatZhiyuDisplayUrl(Uri uri) {
+  if (!uri.hasQuery) return '${uri.host}${uri.path}';
+  final hasSensitiveParam = uri.queryParameters.keys.any((k) {
+    final lower = k.toLowerCase();
+    return lower == 'ticket' || lower == 'token' || lower == 'code';
+  });
+  if (hasSensitiveParam) {
+    return '${uri.host}${uri.path}';
+  }
+  return '${uri.host}${uri.path}?${uri.query}';
+}
+
 /// Controller interface for the embedded Zhiyu web surface (implemented by [WebViewZhiyuHostController]
 /// in production and overridable in widget tests).
 abstract class ZhiyuWebHostController {
@@ -338,11 +392,15 @@ class _RealZhiyuWebHost extends StatefulWidget {
     required this.onProgressChanged,
     required this.onBlockedNavigation,
     required this.onLoadError,
+    this.fallbackUri,
+    this.extraAllowedHosts = const {},
     this.isVisible = true,
   });
 
   final Uri initialUri;
+  final Uri? fallbackUri;
   final Uri configuredBase;
+  final Set<String> extraAllowedHosts;
   final bool isVisible;
   final void Function(ZhiyuWebHostController controller) onControllerReady;
   final void Function(Uri url) onUrlChanged;
@@ -399,7 +457,7 @@ class _RealZhiyuWebHostState extends State<_RealZhiyuWebHost> {
         await configureWebViewCookies(_controller);
         await flushWebViewCookies();
         if (!mounted) return;
-        await _controller.loadRequest(widget.initialUri);
+        await _controller.loadRequest(widget.fallbackUri ?? widget.initialUri);
         return;
       }
       widget.onLoadError(parsedErr.displayMessage);
@@ -462,7 +520,12 @@ class _RealZhiyuWebHostState extends State<_RealZhiyuWebHost> {
             if (!req.isMainFrame && req.url.trim().toLowerCase() == 'about:blank') {
               return NavigationDecision.navigate;
             }
-            if (uri == null || !isAllowedZhiyuNavigationUrl(uri, widget.configuredBase)) {
+            if (uri == null ||
+                !isAllowedZhiyuNavigationUrl(
+                  uri,
+                  widget.configuredBase,
+                  extraAllowedHosts: widget.extraAllowedHosts,
+                )) {
               if (uri != null) widget.onBlockedNavigation(uri);
               return NavigationDecision.prevent;
             }
@@ -504,10 +567,146 @@ class ZhiyuEmbedView extends ConsumerStatefulWidget {
 class _ZhiyuEmbedViewState extends ConsumerState<ZhiyuEmbedView> {
   ZhiyuWebHostController? _hostController;
   Uri? _currentUri;
+  Uri? _resolvedInitialUri;
+  Uri? _fallbackHomeUri;
+  Set<String> _extraAllowedHosts = const {};
   int _progress = 0;
   String? _loadError;
   String? _activeBatchBanner;
   bool _sawAuthHost = false;
+  bool _resolvingInitialSso = false;
+  bool _ssoExchangeInFlight = false;
+  bool _usedMobileSso = false;
+  DateTime? _lastSsoAttemptAt;
+
+  @override
+  void initState() {
+    super.initState();
+    final rawUrl = ref.read(zhiyuWebUrlProvider);
+    final configuredBase = Uri.tryParse(rawUrl);
+    if (rawUrl.isEmpty || configuredBase == null || configuredBase.host.isEmpty) {
+      return;
+    }
+    final initialBatch = ref.read(zhiyuTargetBatchProvider);
+    if (initialBatch != null && initialBatch.isNotEmpty) {
+      _activeBatchBanner = initialBatch;
+    }
+    final targetUri = buildZhiyuTargetUri(configuredBase, batchId: initialBatch);
+    _fallbackHomeUri = targetUri;
+
+    final oneIdAuth = ref.read(oneIdAuthProvider);
+    if (oneIdAuth.status == OneIdAuthStatus.authenticated) {
+      _resolvingInitialSso = true;
+      unawaited(_resolveInitialSsoUri(targetUri, configuredBase));
+    } else {
+      _resolvedInitialUri = targetUri;
+    }
+  }
+
+  Future<void> _resolveInitialSsoUri(Uri targetUri, Uri configuredBase) async {
+    final now = ref.read(zhiyuClockProvider)();
+    _lastSsoAttemptAt = now;
+    _ssoExchangeInFlight = true;
+    Uri? ssoUri;
+    try {
+      final returnTo = buildZhiyuReturnToPath(targetUri);
+      ssoUri = await ref.read(oneIdAuthProvider.notifier).requestZhiyuSsoUrl(returnTo: returnTo);
+    } catch (_) {
+      ssoUri = null;
+    } finally {
+      _ssoExchangeInFlight = false;
+    }
+    if (!mounted) return;
+    final useSso = ssoUri != null && ssoUri.scheme.toLowerCase() == 'https' && ssoUri.host.isNotEmpty;
+    setState(() {
+      _resolvingInitialSso = false;
+      if (useSso) {
+        _usedMobileSso = true;
+        _resolvedInitialUri = ssoUri;
+        final ssoHost = ssoUri!.host.trim().toLowerCase();
+        if (ssoHost != configuredBase.host.trim().toLowerCase()) {
+          _extraAllowedHosts = {..._extraAllowedHosts, ssoHost};
+        }
+      } else {
+        _resolvedInitialUri = targetUri;
+      }
+    });
+  }
+
+  String _resolveRecoveryReturnTo(Uri triggerUri, Uri defaultTargetUri) {
+    final fromQuery =
+        (triggerUri.queryParameters['return_to'] ?? triggerUri.queryParameters['returnTo'] ?? '').trim();
+    if (fromQuery.startsWith('/') &&
+        !fromQuery.startsWith('//') &&
+        !fromQuery.startsWith(r'/\') &&
+        fromQuery.length <= 2048 &&
+        !RegExp(r'[\x00-\x1F\x7F]').hasMatch(fromQuery)) {
+      return fromQuery;
+    }
+    return buildZhiyuReturnToPath(defaultTargetUri);
+  }
+
+  Future<void> _maybeRecoverExpiredSession(
+    Uri triggerUri,
+    Uri configuredBase,
+    Uri defaultTargetUri,
+  ) async {
+    if (_ssoExchangeInFlight || !mounted) return;
+    if (ref.read(oneIdAuthProvider).status != OneIdAuthStatus.authenticated) return;
+
+    final now = ref.read(zhiyuClockProvider)();
+    if (_lastSsoAttemptAt != null && now.difference(_lastSsoAttemptAt!) < kZhiyuSsoRecoveryCooldown) {
+      return;
+    }
+
+    _lastSsoAttemptAt = now;
+    _ssoExchangeInFlight = true;
+    Uri? ssoUri;
+    try {
+      final returnTo = _resolveRecoveryReturnTo(triggerUri, defaultTargetUri);
+      ssoUri = await ref.read(oneIdAuthProvider.notifier).requestZhiyuSsoUrl(returnTo: returnTo);
+    } catch (_) {
+      ssoUri = null;
+    } finally {
+      _ssoExchangeInFlight = false;
+    }
+    if (!mounted || ssoUri == null) return;
+    if (ssoUri.scheme.toLowerCase() != 'https' || ssoUri.host.isEmpty) return;
+
+    final ssoHost = ssoUri.host.trim().toLowerCase();
+    if (ssoHost != configuredBase.host.trim().toLowerCase() && !_extraAllowedHosts.contains(ssoHost)) {
+      setState(() {
+        _extraAllowedHosts = {..._extraAllowedHosts, ssoHost};
+      });
+    }
+    _usedMobileSso = true;
+    await _hostController?.loadUrl(ssoUri);
+  }
+
+  void _handleUrlChanged(Uri url, Uri configuredBase, Uri defaultTargetUri) {
+    if (!mounted) return;
+    final hostLower = url.host.trim().toLowerCase();
+    final configuredHost = configuredBase.host.trim().toLowerCase();
+    final pathLower = url.path.trim().toLowerCase();
+
+    if (isZhiyuSessionExpiredAuthUri(url, configuredBase)) {
+      unawaited(_maybeRecoverExpiredSession(url, configuredBase, defaultTargetUri));
+    }
+
+    if (kZhiyuAuthAllowedHosts.contains(hostLower)) {
+      _sawAuthHost = true;
+    } else if ((_sawAuthHost || _usedMobileSso) &&
+        hostLower == configuredHost &&
+        !pathLower.startsWith('/auth/')) {
+      _sawAuthHost = false;
+      _usedMobileSso = false;
+      if (ref.read(oneIdAuthProvider).status == OneIdAuthStatus.authenticated &&
+          !ref.read(oneIdAuthProvider).webViewSsoSeeded) {
+        unawaited(ref.read(oneIdAuthProvider.notifier).markWebViewSsoSeeded());
+      }
+    }
+    setState(() => _currentUri = url);
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -546,8 +745,10 @@ class _ZhiyuEmbedViewState extends ConsumerState<ZhiyuEmbedView> {
     if (initialBatch != null && initialBatch.isNotEmpty && _activeBatchBanner == null) {
       _activeBatchBanner = initialBatch;
     }
-    final shownUri = _currentUri ?? initialUri;
-    final urlDisplay = '${shownUri.host}${shownUri.path}${shownUri.hasQuery ? '?${shownUri.query}' : ''}';
+    final fallbackHomeUri = _fallbackHomeUri ?? initialUri;
+    final effectiveInitialUri = _resolvedInitialUri ?? initialUri;
+    final shownUri = _currentUri ?? fallbackHomeUri;
+    final urlDisplay = formatZhiyuDisplayUrl(shownUri);
     final builder = ref.watch(zhiyuWebHostBuilderProvider);
     final oneIdAuth = ref.watch(oneIdAuthProvider);
     final onAuthHost = kZhiyuAuthAllowedHosts.contains(shownUri.host.trim().toLowerCase());
@@ -704,106 +905,90 @@ class _ZhiyuEmbedViewState extends ConsumerState<ZhiyuEmbedView> {
           child: Stack(
             fit: StackFit.expand,
             children: [
-              identical(builder, defaultZhiyuWebHostBuilder)
-                  ? _RealZhiyuWebHost(
-                      initialUri: initialUri,
-                      configuredBase: configuredBase,
-                      isVisible: widget.isVisible,
-                      onControllerReady: (ctrl) {
-                        _hostController = ctrl;
-                        _activeZhiyuHostController = ctrl;
-                      },
-                      onUrlChanged: (url) {
-                        if (!mounted) return;
-                        final hostLower = url.host.trim().toLowerCase();
-                        if (kZhiyuAuthAllowedHosts.contains(hostLower)) {
-                          _sawAuthHost = true;
-                        } else if (_sawAuthHost && hostLower == configuredBase.host.trim().toLowerCase()) {
-                          _sawAuthHost = false;
-                          if (ref.read(oneIdAuthProvider).status == OneIdAuthStatus.authenticated &&
-                              !ref.read(oneIdAuthProvider).webViewSsoSeeded) {
-                            unawaited(ref.read(oneIdAuthProvider.notifier).markWebViewSsoSeeded());
-                          }
-                        }
-                        setState(() => _currentUri = url);
-                      },
-                      onProgressChanged: (p) {
-                        if (!mounted) return;
-                        setState(() => _progress = p);
-                      },
-                      onBlockedNavigation: (blockedUri) {
-                        if (!mounted) return;
-                        ScaffoldMessenger.of(context)
-                          ..hideCurrentSnackBar()
-                          ..showSnackBar(
-                            SnackBar(
-                              content: Text(
-                                l.zhiyuBlockedExternal(blockedUri.host.isEmpty ? blockedUri.scheme : blockedUri.host),
+              if (_resolvingInitialSso)
+                const Center(
+                  key: Key('zhiyu_sso_loading'),
+                  child: CircularProgressIndicator(),
+                )
+              else
+                identical(builder, defaultZhiyuWebHostBuilder)
+                    ? _RealZhiyuWebHost(
+                        initialUri: effectiveInitialUri,
+                        fallbackUri: fallbackHomeUri,
+                        configuredBase: configuredBase,
+                        extraAllowedHosts: _extraAllowedHosts,
+                        isVisible: widget.isVisible,
+                        onControllerReady: (ctrl) {
+                          _hostController = ctrl;
+                          _activeZhiyuHostController = ctrl;
+                        },
+                        onUrlChanged: (url) => _handleUrlChanged(url, configuredBase, fallbackHomeUri),
+                        onProgressChanged: (p) {
+                          if (!mounted) return;
+                          setState(() => _progress = p);
+                        },
+                        onBlockedNavigation: (blockedUri) {
+                          if (!mounted) return;
+                          ScaffoldMessenger.of(context)
+                            ..hideCurrentSnackBar()
+                            ..showSnackBar(
+                              SnackBar(
+                                content: Text(
+                                  l.zhiyuBlockedExternal(blockedUri.host.isEmpty ? blockedUri.scheme : blockedUri.host),
+                                ),
                               ),
-                            ),
-                          );
-                      },
-                      onLoadError: (desc) {
-                        if (!mounted) return;
-                        setState(() => _loadError = desc);
-                      },
-                    )
-                  : builder(
-                      context,
-                      initialUri: initialUri,
-                      configuredBase: configuredBase,
-                      onControllerReady: (ctrl) {
-                        _hostController = ctrl;
-                        _activeZhiyuHostController = ctrl;
-                      },
-                      onUrlChanged: (url) {
-                        if (!mounted) return;
-                        final hostLower = url.host.trim().toLowerCase();
-                        if (kZhiyuAuthAllowedHosts.contains(hostLower)) {
-                          _sawAuthHost = true;
-                        } else if (_sawAuthHost && hostLower == configuredBase.host.trim().toLowerCase()) {
-                          _sawAuthHost = false;
-                          if (ref.read(oneIdAuthProvider).status == OneIdAuthStatus.authenticated &&
-                              !ref.read(oneIdAuthProvider).webViewSsoSeeded) {
-                            unawaited(ref.read(oneIdAuthProvider.notifier).markWebViewSsoSeeded());
-                          }
-                        }
-                        setState(() => _currentUri = url);
-                      },
-                      onProgressChanged: (p) {
-                        if (!mounted) return;
-                        setState(() => _progress = p);
-                      },
-                      onBlockedNavigation: (blockedUri) {
-                        if (!mounted) return;
-                        ScaffoldMessenger.of(context)
-                          ..hideCurrentSnackBar()
-                          ..showSnackBar(
-                            SnackBar(
-                              content: Text(
-                                l.zhiyuBlockedExternal(blockedUri.host.isEmpty ? blockedUri.scheme : blockedUri.host),
+                            );
+                        },
+                        onLoadError: (desc) {
+                          if (!mounted) return;
+                          setState(() => _loadError = desc);
+                        },
+                      )
+                    : builder(
+                        context,
+                        initialUri: effectiveInitialUri,
+                        configuredBase: configuredBase,
+                        onControllerReady: (ctrl) {
+                          _hostController = ctrl;
+                          _activeZhiyuHostController = ctrl;
+                        },
+                        onUrlChanged: (url) => _handleUrlChanged(url, configuredBase, fallbackHomeUri),
+                        onProgressChanged: (p) {
+                          if (!mounted) return;
+                          setState(() => _progress = p);
+                        },
+                        onBlockedNavigation: (blockedUri) {
+                          if (!mounted) return;
+                          ScaffoldMessenger.of(context)
+                            ..hideCurrentSnackBar()
+                            ..showSnackBar(
+                              SnackBar(
+                                content: Text(
+                                  l.zhiyuBlockedExternal(blockedUri.host.isEmpty ? blockedUri.scheme : blockedUri.host),
+                                ),
                               ),
-                            ),
-                          );
-                      },
-                      onLoadError: (desc) {
-                        if (!mounted) return;
-                        setState(() => _loadError = desc);
-                      },
-                    ),
+                            );
+                        },
+                        onLoadError: (desc) {
+                          if (!mounted) return;
+                          setState(() => _loadError = desc);
+                        },
+                      ),
               if (_loadError != null)
                 ColoredBox(
                   color: cs.surface,
                   child: _ZhiyuLoadErrorView(
                     message: _loadError!,
                     onRetry: () {
-                      final restartFromHome = _currentUri != null && isOneIdAuthCallbackUri(_currentUri!);
+                      final restartFromHome = _currentUri == null ||
+                          isOneIdAuthCallbackUri(_currentUri!) ||
+                          _currentUri!.path.trim().toLowerCase().contains('/auth/oneid/mobile-sso');
                       setState(() {
                         _loadError = null;
-                        if (restartFromHome) _currentUri = initialUri;
+                        if (restartFromHome) _currentUri = fallbackHomeUri;
                       });
                       if (restartFromHome) {
-                        unawaited(_hostController?.loadUrl(initialUri));
+                        unawaited(_hostController?.loadUrl(fallbackHomeUri));
                       } else {
                         unawaited(_hostController?.reload());
                       }
