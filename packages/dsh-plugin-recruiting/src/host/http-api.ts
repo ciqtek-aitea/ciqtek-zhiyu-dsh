@@ -1553,7 +1553,14 @@ export function createRecruitingHttpRouter(
           const parsed = beisenWebSyncRequestSchema.parse(req.body ?? {})
           try {
             const result = await deps.beisenService.webProtocol.syncFromBrowserSnapshot(parsed)
-            return jsonOk({ ...result, data: result })
+            return jsonOk({
+              ok: true,
+              data: result,
+              synced: result.synced,
+              verified: result.ok,
+              cookieCount: result.cookieCount,
+              personalWeb: result.personalWeb
+            })
           } catch (err) {
             if (err instanceof BeisenWebProtocolError) {
               return jsonError(400, err.code, err.message, {
@@ -1570,7 +1577,12 @@ export function createRecruitingHttpRouter(
             return jsonError(503, 'BEISEN_SERVICE_UNAVAILABLE', '当前环境未启用北森个人登录服务')
           }
           const result = await deps.beisenService.webProtocol.verifyLive()
-          return jsonOk({ ...result, data: result })
+          return jsonOk({
+            ok: true,
+            data: result,
+            verified: result.ok,
+            personalWeb: result.personalWeb
+          })
         }
 
         // 25. GET /api/recruiting/dingtalk/status

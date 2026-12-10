@@ -3,6 +3,9 @@ import fs from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
+import { createFetchRecruitingApiClient } from '../src/client/types.js'
+import { createRecruitingHostPlugin } from '../src/host/index.js'
+import { BEISEN_CHANNEL_DESCRIPTOR } from '../src/shared/channels.js'
 import {
   BeisenWebProtocolError,
   buildDefaultAgentPostscript,
@@ -14,6 +17,7 @@ import {
 } from '../src/host/services/beisen-web-quark.js'
 import {
   BeisenWebProtocolService,
+  parseBeisenPortalIdentityFromHtml,
   redactBeisenWebText
 } from '../src/host/services/beisen-web-protocol-service.js'
 import {
@@ -452,5 +456,149 @@ describe('BeisenWebProtocol: Quark Signer, One-Way Session Bridge & 6 Screening 
     expect(sanitized).not.toContain('Tita_PC=secret')
     expect(sanitized).not.toContain('tok_999')
     expect(createHash('sha256').update('ok').digest('hex')).toHaveLength(64)
+  })
+
+  it('uses valid non-404 iTalent URLs, resolves missing identity from iTalentHome portal cookies, and never throws HTTP 200 on expired sync/verify envelopes', async () => {
+    // 1. Valid universal iTalent URLs (never 404 https://cloud.italent.cn/)
+    expect(BEISEN_CHANNEL_DESCRIPTOR.homeUrl).toBe('https://www.italent.cn/')
+    expect(BEISEN_CHANNEL_DESCRIPTOR.loginUrl).toBe('https://www.italent.cn/Login')
+
+    // 2. HTML iTalentGlobal parser
+    const samplePortalHtml = `<script>var iTalentGlobal = {"userInfo":{"userId":${SYNTHETIC_OPERATOR_ID},"userName":"回归HR","email":"hr@example.com"},"tenantInfo":{"tenantId":${SYNTHETIC_TENANT_ID},"name":"示例租户"}};</script>`
+    expect(parseBeisenPortalIdentityFromHtml(samplePortalHtml)).toEqual({
+      tenantId: SYNTHETIC_TENANT_ID,
+      operatorUserId: SYNTHETIC_OPERATOR_ID,
+      operatorName: '回归HR'
+    })
+
+    const dir = await makeTempDir()
+    const sessionPath = path.join(dir, 'session.json')
+    const quark = createSyntheticQuarkResponses()
+    let portalRedirectsToLogin = false
+    let portalCalls = 0
+
+    const fetchMock = vi.fn(async (input: string | URL | Request) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+      if (url.includes('www.italent.cn/portal/iTalentHome')) {
+        portalCalls += 1
+        if (portalRedirectsToLogin) {
+          return new Response('', {
+            status: 302,
+            headers: { location: 'https://www.italent.cn/Login' }
+          })
+        }
+        return new Response(samplePortalHtml, {
+          status: 200,
+          headers: { 'content-type': 'text/html; charset=utf-8' }
+        })
+      }
+      if (url.includes('/quark/s/k')) {
+        return new Response(JSON.stringify({ code: 200, message: 'ok', data: quark.keyData }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' }
+        })
+      }
+      if (url.includes('/quark/s/tp')) {
+        return new Response(JSON.stringify({ code: 200, message: 'ok', data: quark.policyData }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' }
+        })
+      }
+      return new Response('{}', { status: 404 })
+    })
+
+    const svc = new BeisenWebProtocolService({
+      sessionFilePath: sessionPath,
+      ledgerDir: path.join(dir, 'ledger'),
+      legacyLedgerDir: path.join(dir, 'legacy-ledger'),
+      fetchImpl: fetchMock as unknown as typeof globalThis.fetch
+    })
+
+    // 3. Cookie-only snapshot (no beisenIdentity!) resolves identity via iTalentHome and turns GREEN
+    const cookieOnlySnapshot = {
+      url: 'https://www.italent.cn/portal/iTalentHome/',
+      userAgent: makeSnapshot().userAgent,
+      cookies: [
+        {
+          name: 'Tita_PC',
+          value: 'synthetic-valid-tita-cookie',
+          domain: '.italent.cn',
+          path: '/',
+          secure: true,
+          httpOnly: true
+        }
+      ]
+    }
+    const synced = await svc.syncFromBrowserSnapshot({
+      snapshot: cookieOnlySnapshot,
+      verifyLive: true
+    })
+    expect(synced.ok).toBe(true)
+    expect(synced.personalWeb.state).toBe('online')
+    expect(synced.personalWeb.verified).toBe(true)
+    expect(synced.personalWeb.busy).toBe(false)
+    expect(synced.personalWeb.tenantId).toBe(SYNTHETIC_TENANT_ID)
+    expect(synced.personalWeb.operatorUserId).toBe(SYNTHETIC_OPERATOR_ID)
+    expect(synced.personalWeb.operatorName).toBe('回归HR')
+    expect(portalCalls).toBe(1)
+
+    // Persisted 0600 file now caches resolved identity so subsequent verifyLive skips portal call
+    const persisted = await readBeisenWebSessionFile(sessionPath)
+    expect(persisted?.identity.tenantId).toBe(SYNTHETIC_TENANT_ID)
+    expect(persisted?.identity.operatorUserId).toBe(SYNTHETIC_OPERATOR_ID)
+
+    // 4. Portal 302 -> /Login stops with 0 retries & BEISEN_WEB_AUTH_EXPIRED
+    portalRedirectsToLogin = true
+    portalCalls = 0
+    const svcExpired = new BeisenWebProtocolService({
+      sessionFilePath: path.join(dir, 'session-expired.json'),
+      ledgerDir: path.join(dir, 'ledger'),
+      legacyLedgerDir: path.join(dir, 'legacy-ledger'),
+      fetchImpl: fetchMock as unknown as typeof globalThis.fetch
+    })
+    const expiredSync = await svcExpired.syncFromBrowserSnapshot({
+      snapshot: cookieOnlySnapshot,
+      verifyLive: true
+    })
+    expect(expiredSync.ok).toBe(false)
+    expect(expiredSync.personalWeb.state).toBe('expired')
+    expect(expiredSync.personalWeb.errorCode).toBe('BEISEN_WEB_AUTH_EXPIRED')
+    expect(portalCalls).toBe(1)
+
+    // 5. HTTP API client envelope never throws "HTTP 200" when /beisen/web/sync or /verify reports expired!
+    const host = createRecruitingHostPlugin({
+      hrWorkspace: path.join(dir, 'wb'),
+      fetchImpl: fetchMock as unknown as typeof globalThis.fetch
+    })
+    try {
+      const apiClient = createFetchRecruitingApiClient('', async (input, init) => {
+        const url = new URL(String(input), 'http://127.0.0.1')
+        const body = init?.body ? JSON.parse(String(init.body)) : undefined
+        const res = await host.httpRouter.handleRequest({
+          method: init?.method || 'GET',
+          path: url.pathname,
+          body
+        })
+        return new Response(JSON.stringify(res.body), {
+          status: res.status,
+          headers: { 'content-type': 'application/json' }
+        })
+      })
+
+      const clientSyncRes = await apiClient.syncBeisenWebSession!({
+        snapshot: cookieOnlySnapshot,
+        verifyLive: true
+      })
+      expect(clientSyncRes.synced).toBe(true)
+      expect(clientSyncRes.ok).toBe(false)
+      expect(clientSyncRes.personalWeb.state).toBe('expired')
+      expect(clientSyncRes.personalWeb.errorCode).toBe('BEISEN_WEB_AUTH_EXPIRED')
+
+      const clientVerifyRes = await apiClient.verifyBeisenWebSession!()
+      expect(clientVerifyRes.ok).toBe(false)
+      expect(clientVerifyRes.personalWeb.state).toBe('expired')
+    } finally {
+      host.dispose()
+    }
   })
 })

@@ -48,8 +48,8 @@ export interface BeisenChannelDescriptor {
   readonly partition: typeof BEISEN_BROWSER_PARTITION
   readonly allowedDomains: readonly ['italent.cn']
   readonly availability: ChannelAvailability
-  readonly homeUrl: 'https://cloud.italent.cn/'
-  readonly loginUrl: 'https://cloud.italent.cn/'
+  readonly homeUrl: 'https://www.italent.cn/'
+  readonly loginUrl: 'https://www.italent.cn/Login'
   readonly description: string
 }
 

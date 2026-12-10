@@ -47,6 +47,7 @@ import {
 import { redactSecrets } from './secret-store.js'
 
 const RECRUITMENT_V6_ROOT = '/mrest/Recruitment/RecruitmentV6/100000'
+export const BEISEN_PORTAL_HOME_URL = 'https://www.italent.cn/portal/iTalentHome/'
 
 export const BEISEN_WEB_ROUTES = Object.freeze({
   quarkKey: '/quark/s/k',
@@ -62,6 +63,65 @@ export const BEISEN_WEB_ROUTES = Object.freeze({
 type BusinessRouteKey = 'check' | 'page' | 'staff' | 'officer' | 'history' | 'create'
 
 const RELOGIN_REMEDIATION = '请前往知遇左侧「北森」页面重新登录本人北森账号，登录后将自动恢复在线状态。'
+
+export function parseBeisenPortalIdentityFromHtml(html: string): {
+  tenantId: number | null
+  operatorUserId: number | null
+  operatorName: string | null
+} {
+  if (!html || typeof html !== 'string') {
+    return { tenantId: null, operatorUserId: null, operatorName: null }
+  }
+
+  let tenantId: number | null = null
+  let operatorUserId: number | null = null
+  let operatorName: string | null = null
+
+  const toPosInt = (v: unknown): number | null => {
+    const n =
+      typeof v === 'number'
+        ? v
+        : typeof v === 'string' && /^\d+$/.test(v.trim())
+          ? Number(v.trim())
+          : NaN
+    return Number.isSafeInteger(n) && n > 0 ? n : null
+  }
+
+  // Primary: structured `iTalentGlobal = { "userInfo": { "userId": ..., "userName": ... }, "tenantInfo": { "tenantId": ... } }`
+  const tenantInfoMatch = /"tenantInfo"\s*:\s*\{[\s\S]{0,400}?"tenantId"\s*:\s*"?(\d{4,10})"?/i.exec(
+    html
+  )
+  if (tenantInfoMatch?.[1]) {
+    tenantId = toPosInt(tenantInfoMatch[1])
+  }
+  const userInfoMatch =
+    /"userInfo"\s*:\s*\{[\s\S]{0,400}?"userId"\s*:\s*"?(\d{4,12})"?/i.exec(html)
+  if (userInfoMatch?.[1]) {
+    operatorUserId = toPosInt(userInfoMatch[1])
+  }
+  const userNameMatch =
+    /"userInfo"\s*:\s*\{[\s\S]{0,400}?"userName"\s*:\s*"([^"\\]{1,120})"/i.exec(html)
+  if (userNameMatch?.[1]?.trim()) {
+    operatorName = userNameMatch[1].trim()
+  }
+
+  // Fallback for alternative BSGlobal bootstrap layouts
+  if (tenantId === null) {
+    const fallbackTid = /(?:tenant_?id|TenantId)["']?\s*[:=]\s*["']?(\d{4,10})["']?/i.exec(html)
+    if (fallbackTid?.[1]) tenantId = toPosInt(fallbackTid[1])
+  }
+  if (operatorUserId === null) {
+    const fallbackUid = /(?:user_?id|UserId)["']?\s*[:=]\s*["']?(\d{4,12})["']?/i.exec(html)
+    if (fallbackUid?.[1]) operatorUserId = toPosInt(fallbackUid[1])
+  }
+  if (operatorName === null) {
+    const fallbackName =
+      /(?:userName|UserName|realName|displayName)["']?\s*[:=]\s*["']([^"'\\]{1,80})["']/i.exec(html)
+    if (fallbackName?.[1]?.trim()) operatorName = fallbackName[1].trim()
+  }
+
+  return { tenantId, operatorUserId, operatorName }
+}
 
 export function redactBeisenWebText(input: string): string {
   return redactSecrets(input)
@@ -552,8 +612,144 @@ export class BeisenWebProtocolService {
     return { error: protocolErr, status: this.getStatus() }
   }
 
+  private async resolveIdentityFromPortal(
+    session: BeisenWebSessionFileData
+  ): Promise<BeisenWebSessionFileData> {
+    let activeSession = session
+    let currentUrl = new URL(BEISEN_PORTAL_HOME_URL)
+
+    for (let hop = 0; hop < 4; hop += 1) {
+      if (!isAllowedBeisenDomain(currentUrl.hostname)) {
+        throw new BeisenWebProtocolError(
+          'BEISEN_WEB_AUTH_EXPIRED',
+          '北森门户重定向至非 italent.cn 域，个人会话无效，已 0 重试秒停。',
+          RELOGIN_REMEDIATION
+        )
+      }
+
+      const cookieHeader = buildCookieHeader(activeSession.cookies, currentUrl, this.nowFn())
+      if (!cookieHeader) {
+        throw new BeisenWebProtocolError(
+          'BEISEN_WEB_AUTH_EXPIRED',
+          '当前缺少可用的 italent.cn 登录 Cookie，无法解析北森操作人身份。',
+          RELOGIN_REMEDIATION
+        )
+      }
+
+      let response: Response
+      try {
+        response = await this.fetchImpl(currentUrl.toString(), {
+          method: 'GET',
+          headers: {
+            accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+            'user-agent': activeSession.userAgent,
+            cookie: cookieHeader
+          },
+          redirect: 'manual',
+          signal: AbortSignal.timeout(this.timeoutMs)
+        })
+      } catch {
+        throw new BeisenWebProtocolError(
+          'BEISEN_WEB_AUTH_EXPIRED',
+          '北森门户身份探活请求超时或网络中断，请稍后重试。',
+          RELOGIN_REMEDIATION
+        )
+      }
+
+      const delta = applySetCookieDelta(activeSession.cookies, response, this.nowFn())
+      if (delta.changed) {
+        const updated = await updateBeisenWebSessionFileDelta(
+          this.sessionFilePath,
+          { cookies: delta.cookies },
+          { expectedHostFingerprint: this.hostFingerprint }
+        ).catch(() => null)
+        activeSession = updated ?? { ...activeSession, cookies: delta.cookies }
+      }
+
+      if (response.status === 401 || response.status === 403) {
+        throw new BeisenWebProtocolError(
+          'BEISEN_WEB_AUTH_EXPIRED',
+          `北森个人会话已过期（门户返回 HTTP ${response.status}），已 0 重试秒停。`,
+          RELOGIN_REMEDIATION
+        )
+      }
+
+      if (response.status >= 300 && response.status < 400) {
+        const loc = response.headers.get('location')
+        if (!loc) {
+          throw new BeisenWebProtocolError(
+            'BEISEN_WEB_AUTH_EXPIRED',
+            '北森门户重定向缺少目标地址，请重新登录北森。',
+            RELOGIN_REMEDIATION
+          )
+        }
+        const nextUrl = new URL(loc, currentUrl)
+        if (/\/login\b|\/errors\//i.test(nextUrl.pathname)) {
+          throw new BeisenWebProtocolError(
+            'BEISEN_WEB_AUTH_EXPIRED',
+            '北森个人会话已过期（门户跳转至登录页），已 0 重试秒停。',
+            RELOGIN_REMEDIATION
+          )
+        }
+        currentUrl = nextUrl
+        continue
+      }
+
+      if (!response.ok) {
+        throw new BeisenWebProtocolError(
+          'BEISEN_WEB_AUTH_EXPIRED',
+          `北森门户身份探活返回 HTTP ${response.status}，请重新登录北森。`,
+          RELOGIN_REMEDIATION
+        )
+      }
+
+      const html = await response.text()
+      const parsed = parseBeisenPortalIdentityFromHtml(html)
+      const resolvedTenantId = activeSession.identity.tenantId ?? parsed.tenantId
+      const resolvedOperatorUserId = activeSession.identity.operatorUserId ?? parsed.operatorUserId
+      const resolvedOperatorName = activeSession.identity.operatorName ?? parsed.operatorName
+
+      if (!resolvedTenantId || !resolvedOperatorUserId) {
+        throw new BeisenWebProtocolError(
+          'BEISEN_WEB_AUTH_EXPIRED',
+          '未能从北森门户页面解析出有效登录身份（tenantId / operatorUserId），请确认已登录本人北森账号。',
+          RELOGIN_REMEDIATION
+        )
+      }
+
+      const persisted = await updateBeisenWebSessionFileDelta(
+        this.sessionFilePath,
+        {
+          identity: {
+            tenantId: resolvedTenantId,
+            operatorUserId: resolvedOperatorUserId,
+            operatorName: resolvedOperatorName
+          }
+        },
+        { expectedHostFingerprint: this.hostFingerprint }
+      ).catch(() => null)
+
+      return (
+        persisted ?? {
+          ...activeSession,
+          identity: {
+            tenantId: resolvedTenantId,
+            operatorUserId: resolvedOperatorUserId,
+            operatorName: resolvedOperatorName
+          }
+        }
+      )
+    }
+
+    throw new BeisenWebProtocolError(
+      'BEISEN_WEB_AUTH_EXPIRED',
+      '北森门户重定向次数过多，未能确认登录身份，请重新登录。',
+      RELOGIN_REMEDIATION
+    )
+  }
+
   private async loadActiveSessionForProtocol(): Promise<BeisenWebSessionFileData> {
-    const session = await readBeisenWebSessionFile(this.sessionFilePath, {
+    let session = await readBeisenWebSessionFile(this.sessionFilePath, {
       expectedHostFingerprint: this.hostFingerprint
     })
     if (!session || session.cookies.length === 0) {
@@ -566,21 +762,17 @@ export class BeisenWebProtocolService {
 
     assertQuarkRuntimeHealthy(session.quarkRuntimeCheck)
 
-    const tenantId = session.identity.tenantId
-    const operatorUserId = session.identity.operatorUserId
-    if (
-      !tenantId ||
-      !Number.isSafeInteger(tenantId) ||
-      tenantId <= 0 ||
-      !operatorUserId ||
-      !Number.isSafeInteger(operatorUserId) ||
-      operatorUserId <= 0
-    ) {
-      throw new BeisenWebProtocolError(
-        'BEISEN_WEB_AUTH_EXPIRED',
-        '当前北森快照缺少已登录身份（tenantId / operatorUserId），请进入北森工作台页面完成登录后重试。',
-        RELOGIN_REMEDIATION
-      )
+    const hasValidTenant =
+      Boolean(session.identity.tenantId) &&
+      Number.isSafeInteger(session.identity.tenantId) &&
+      (session.identity.tenantId ?? 0) > 0
+    const hasValidOperator =
+      Boolean(session.identity.operatorUserId) &&
+      Number.isSafeInteger(session.identity.operatorUserId) &&
+      (session.identity.operatorUserId ?? 0) > 0
+
+    if (!hasValidTenant || !hasValidOperator) {
+      session = await this.resolveIdentityFromPortal(session)
     }
 
     return session

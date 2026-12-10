@@ -1,5 +1,6 @@
 import fsSync from 'node:fs'
 import fs from 'node:fs/promises'
+import os from 'node:os'
 import path from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import type {
@@ -424,8 +425,20 @@ export class BeisenWorkflowService {
     this.assetsDir = resolveBeisenAssetsDir(options.assetsDir)
     this.envOverride = options.envOverride
     this.fetchImpl = options.fetchImpl
+    const workbenchDir = this.configStore.getWorkbenchDir()
+    const isTempWorkspace = path
+      .resolve(workbenchDir)
+      .startsWith(`${path.resolve(os.tmpdir())}${path.sep}`)
+    const isolatedWebDir = isTempWorkspace ? path.join(workbenchDir, 'beisen-web') : null
     this.webProtocol = new BeisenWebProtocolService({
       fetchImpl: options.fetchImpl,
+      ...(isolatedWebDir
+        ? {
+            sessionFilePath: path.join(isolatedWebDir, 'session.json'),
+            ledgerDir: path.join(isolatedWebDir, 'screening-ledger'),
+            legacyLedgerDir: path.join(isolatedWebDir, 'legacy-screening-ledger')
+          }
+        : {}),
       ...(options.webProtocolOptions ?? {})
     })
     this.interviewReadback = new BeisenInterviewReadbackService({

@@ -228,7 +228,7 @@ function sanitizeBeisenReferer(rawUrl: string | undefined): string {
   if (!rawUrl || !rawUrl.trim()) return `${BEISEN_WEB_ORIGIN}/`
   try {
     const u = new URL(rawUrl)
-    if (u.origin === BEISEN_WEB_ORIGIN) {
+    if (u.origin === BEISEN_WEB_ORIGIN && !/^\/errors\//i.test(u.pathname || '')) {
       return `${BEISEN_WEB_ORIGIN}${u.pathname || '/'}`
     }
   } catch {

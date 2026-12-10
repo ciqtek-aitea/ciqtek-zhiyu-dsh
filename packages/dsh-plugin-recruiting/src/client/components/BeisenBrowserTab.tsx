@@ -41,7 +41,7 @@ export interface BeisenBrowserTabProps {
 }
 
 const BEISEN_LOGIN_HOST_RE = /^(?:login|passport|sso|auth|account)\.italent\.cn$/i
-const BEISEN_LOGIN_SEGMENT_RE = /(^|\/)(?:login|signin|passport|sso|oauth|auth|qrcode)(\/|$)/i
+const BEISEN_LOGIN_SEGMENT_RE = /(^|\/)(?:login|signin|passport|sso|oauth|auth|qrcode|errors)(\/|$)/i
 
 /**
  * Determines whether a navigated Beisen URL is eligible for automatic one-way
@@ -818,7 +818,7 @@ export function BeisenBrowserTab({
             data-testid="beisen-relogin-btn"
             disabled={isBusy}
             onClick={handleRelogin}
-            title="跳转到 https://cloud.italent.cn/ 重新登录北森账号"
+            title="跳转到 https://www.italent.cn/Login 重新登录北森账号"
             className="inline-flex h-[24px] items-center gap-1 rounded-md border border-border-default bg-bg-canvas px-2 text-[11px] font-medium text-text-secondary hover:bg-bg-hover hover:text-text-primary disabled:cursor-not-allowed disabled:opacity-50"
           >
             <LogIn className="h-3 w-3" />
