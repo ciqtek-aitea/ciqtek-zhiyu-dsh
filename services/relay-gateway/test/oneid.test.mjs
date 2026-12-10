@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { createHash, generateKeyPairSync, sign as cryptoSign } from 'node:crypto';
+import { createHash, createHmac, generateKeyPairSync, sign as cryptoSign } from 'node:crypto';
 import { createServer } from 'node:http';
 import test from 'node:test';
 import { createGateway } from '../src/gateway.mjs';
@@ -84,7 +84,13 @@ function startMockOneId() {
       return;
     }
     if (url.pathname === '/oauth2/userinfo') {
-      return json(200, { sub: 'u-1001', name: 'Alice CIQTEK', status: userStatus });
+      return json(200, {
+        sub: 'u-1001',
+        name: 'Alice CIQTEK',
+        email: 'alice@ciqtek.com',
+        employee_no: 'CQ0182',
+        status: userStatus,
+      });
     }
     if (url.pathname === '/oauth2/revoke') {
       revokeCalls += 1;
@@ -325,4 +331,169 @@ test('O01-O05: OneID BFF login, JWKS RS256, nonce/PKCE, replay protection, disab
     await gw.close();
     await mockOneId.close();
   }
+});
+
+async function completeMockLogin(gwHttp, mockOneId, code = 'code-sso') {
+  const start = await (await fetch(`${gwHttp}/auth/oneid/start`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ mode: 'interactive' }),
+  })).json();
+  const authUrl = new URL(start.authorizeUrl);
+  mockOneId.issueCode(code, {
+    challenge: authUrl.searchParams.get('code_challenge'),
+    nonce: authUrl.searchParams.get('nonce'),
+  });
+  await fetch(
+    `${gwHttp}/auth/oneid/callback?state=${encodeURIComponent(authUrl.searchParams.get('state'))}&code=${encodeURIComponent(code)}`,
+    { redirect: 'manual' },
+  );
+  return await (await fetch(`${gwHttp}/auth/oneid/exchange`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ loginId: start.loginId, pollToken: start.pollToken }),
+  })).json();
+}
+
+test('O07: POST /auth/zhiyu-sso-ticket issues 30s HMAC ticket, verifies auth/403/501, and sanitizes returnTo', async () => {
+  const mockOneId = startMockOneId();
+  const issuer = await mockOneId.listen();
+  const ssoSecret = 'test-zhiyu-mobile-sso-shared-secret-32bytes-ok';
+  const logLines = [];
+  const captureLogger = {
+    info: (m) => logLines.push(String(m)),
+    warn: (m) => logLines.push(String(m)),
+    error: (m) => logLines.push(String(m)),
+  };
+
+  const gw = createGateway({
+    dbPath: ':memory:',
+    heartbeatMs: 0,
+    logger: captureLogger,
+    zhiyuMobileSsoSecret: ssoSecret,
+    oneid: {
+      issuer,
+      appCode: 'ciqtek-zhiyu-dsh',
+      clientId: 'ciqtek-zhiyu-dsh-mobile',
+      clientSecret: 'test-client-secret-value',
+      redirectUri: 'https://gw.example.com/dshbots-gw/auth/oneid/callback',
+      sessionSecret: 'test-session-encryption-key',
+    },
+  });
+  const addr = await gw.listen(0, '127.0.0.1');
+  const gwHttp = `http://127.0.0.1:${addr.port}`;
+
+  try {
+    // 1. Unauthenticated requests -> 401
+    const noAuthRes = await fetch(`${gwHttp}/auth/zhiyu-sso-ticket`, { method: 'POST' });
+    assert.equal(noAuthRes.status, 401);
+    const badAuthRes = await fetch(`${gwHttp}/auth/zhiyu-sso-ticket`, {
+      method: 'POST',
+      headers: { Authorization: 'Bearer invalid-token' },
+    });
+    assert.equal(badAuthRes.status, 401);
+
+    // 2. Active session with Authorization: Bearer -> 200 + byte-exact HMAC ticket & Cache-Control: no-store
+    const sess = await completeMockLogin(gwHttp, mockOneId, 'code-sso-1');
+    const res = await fetch(`${gwHttp}/auth/zhiyu-sso-ticket`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${sess.accessToken}`,
+        'content-type': 'application/json',
+      },
+      body: JSON.stringify({ returnTo: '/m/?batch=ZY-2026' }),
+    });
+    assert.equal(res.status, 200);
+    assert.equal(res.headers.get('cache-control'), 'no-store');
+    const body = await res.json();
+    assert.equal(body.expiresInSec, 30);
+
+    const parsedUrl = new URL(body.url);
+    assert.equal(`${parsedUrl.origin}${parsedUrl.pathname}`, 'https://zhiyu.ciqtek.com/auth/oneid/mobile-sso');
+    assert.equal(parsedUrl.searchParams.get('return_to'), '/m/?batch=ZY-2026');
+
+    const ticket = parsedUrl.searchParams.get('ticket');
+    assert.ok(ticket && ticket.includes('.'));
+    const [payloadB64, sigB64] = ticket.split('.');
+    const expectedSig = createHmac('sha256', ssoSecret).update(payloadB64, 'utf8').digest('base64url');
+    assert.equal(sigB64, expectedSig);
+
+    const payload = JSON.parse(Buffer.from(payloadB64, 'base64url').toString('utf8'));
+    assert.equal(payload.v, 1);
+    assert.equal(payload.iss, 'dshbots-relay-gateway');
+    assert.equal(payload.aud, 'ciqtek-zhiyu-web');
+    assert.match(payload.jti, /^[0-9a-f]{32}$/);
+    assert.equal(payload.exp - payload.iat, 30);
+    assert.equal(payload.sub, 'u-1001');
+    assert.equal(payload.name, 'Alice CIQTEK');
+    assert.equal(payload.email, 'alice@ciqtek.com');
+    assert.equal(payload.employeeNo, 'CQ0182');
+
+    // 3. Also accepts X-OneID-Access header + invalid returnTo safely falls back to '/m/'
+    for (const badReturnTo of ['https://evil.example.com/phish', '//evil.example.com/x', '/\\evil.com', '/m/\r\nX-Inject: 1', '/m/\u0000x', 12345, '']) {
+      const r = await fetch(`${gwHttp}/auth/zhiyu-sso-ticket`, {
+        method: 'POST',
+        headers: {
+          'X-OneID-Access': sess.accessToken,
+          'content-type': 'application/json',
+        },
+        body: JSON.stringify({ returnTo: badReturnTo }),
+      });
+      assert.equal(r.status, 200);
+      const data = await r.json();
+      const u = new URL(data.url);
+      assert.equal(u.searchParams.get('return_to'), '/m/');
+      assert.notEqual(u.searchParams.get('ticket'), ticket);
+    }
+
+    // 4. Disabled/inactive user session -> 403 user_disabled
+    gw.store.db.prepare("UPDATE mobile_sessions SET user_status = 'disabled' WHERE oneid_sub = 'u-1001'").run();
+    const disabledRes = await fetch(`${gwHttp}/auth/zhiyu-sso-ticket`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${sess.accessToken}` },
+    });
+    assert.equal(disabledRes.status, 403);
+    const disabledBody = await disabledRes.json();
+    assert.equal(disabledBody.error, 'user_disabled');
+
+    // 5. Never logs secret or ticket
+    const joinedLogs = logLines.join('\n');
+    assert.equal(joinedLogs.includes(ssoSecret), false);
+    assert.equal(joinedLogs.includes(ticket), false);
+  } finally {
+    await gw.close();
+  }
+
+  // 6. Unconfigured or short (<32 chars) ZHIYU_MOBILE_SSO_SECRET returns 501 { error: 'zhiyu_sso_not_configured' }
+  for (const secretCandidate of ['', 'too-short-secret-31-chars-12345']) {
+    const gwUnconfigured = createGateway({
+      dbPath: ':memory:',
+      heartbeatMs: 0,
+      logger: silent,
+      zhiyuMobileSsoSecret: secretCandidate,
+      oneid: {
+        issuer,
+        appCode: 'ciqtek-zhiyu-dsh',
+        clientId: 'ciqtek-zhiyu-dsh-mobile',
+        clientSecret: 'test-client-secret-value',
+        redirectUri: 'https://gw.example.com/dshbots-gw/auth/oneid/callback',
+        sessionSecret: 'test-session-encryption-key',
+      },
+    });
+    const addrU = await gwUnconfigured.listen(0, '127.0.0.1');
+    const urlU = `http://127.0.0.1:${addrU.port}`;
+    try {
+      const sess = await completeMockLogin(urlU, mockOneId, `code-501-${secretCandidate.length}`);
+      const res501 = await fetch(`${urlU}/auth/zhiyu-sso-ticket`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${sess.accessToken}` },
+      });
+      assert.equal(res501.status, 501);
+      assert.deepEqual(await res501.json(), { error: 'zhiyu_sso_not_configured' });
+    } finally {
+      await gwUnconfigured.close();
+    }
+  }
+
+  await mockOneId.close();
 });

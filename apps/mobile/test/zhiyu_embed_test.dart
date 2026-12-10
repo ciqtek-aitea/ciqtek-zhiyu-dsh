@@ -40,6 +40,12 @@ class _FakeZhiyuHostController implements ZhiyuWebHostController {
 
 class _FakeOneIdApi implements OneIdAuthApi {
   final List<String> logoutScopes = [];
+  final List<({String accessToken, String returnTo})> ssoTicketRequests = [];
+  final List<OneIdZhiyuSsoTicketResult> ssoTicketQueue = [];
+  OneIdZhiyuSsoTicketResult nextSsoTicket =
+      const OneIdZhiyuSsoTicketResult(ok: false, statusCode: 501, reason: 'zhiyu_sso_not_configured');
+  OneIdRefreshResult nextRefresh = const OneIdRefreshResult(ok: false, statusCode: 401);
+  int refreshCalls = 0;
 
   @override
   Future<OneIdPendingLogin> start({required String mode}) => throw UnimplementedError();
@@ -52,8 +58,22 @@ class _FakeOneIdApi implements OneIdAuthApi {
       const OneIdMeResult(ok: true, statusCode: 200, user: OneIdUser(sub: 'emp-101', name: '张HR'));
 
   @override
-  Future<OneIdRefreshResult> refresh(String refreshToken) async =>
-      const OneIdRefreshResult(ok: false, statusCode: 401);
+  Future<OneIdRefreshResult> refresh(String refreshToken) async {
+    refreshCalls++;
+    return nextRefresh;
+  }
+
+  @override
+  Future<OneIdZhiyuSsoTicketResult> requestZhiyuSsoTicket({
+    required String accessToken,
+    String returnTo = '/m/',
+  }) async {
+    ssoTicketRequests.add((accessToken: accessToken, returnTo: returnTo));
+    if (ssoTicketQueue.isNotEmpty) {
+      return ssoTicketQueue.removeAt(0);
+    }
+    return nextSsoTicket;
+  }
 
   @override
   Future<void> logout({required String scope, String? accessToken, String? refreshToken}) async {
@@ -570,6 +590,296 @@ void main() {
       await settle(tester);
       expect(find.byKey(const Key('zhiyu_webview_sso_tip_banner')), findsNothing);
       expect(await store.read(OneIdAuthNotifier.webViewSsoSeededKey), '1');
+
+      await tester.pumpWidget(const SizedBox());
+    });
+  });
+
+  group('Zhiyu one-time mobile SSO ticket passthrough & expiry recovery', () {
+    test('isZhiyuSessionExpiredAuthUri and formatZhiyuDisplayUrl match spec & mask ticket', () {
+      final base = Uri.parse('https://zhiyu.ciqtek.com/m/');
+      expect(
+        isZhiyuSessionExpiredAuthUri(Uri.parse('https://oneid.ciqtek.com/oauth2/authorize?client_id=zy'), base),
+        isTrue,
+      );
+      expect(
+        isZhiyuSessionExpiredAuthUri(Uri.parse('https://zhiyu.ciqtek.com/auth/oneid/start?return_to=%2Fm%2F'), base),
+        isTrue,
+      );
+      expect(
+        isZhiyuSessionExpiredAuthUri(Uri.parse('https://oneid.ciqtek.com/auth/dingtalk/callback?code=1'), base),
+        isFalse,
+      );
+      expect(
+        isZhiyuSessionExpiredAuthUri(Uri.parse('https://zhiyu.ciqtek.com/auth/oneid/mobile-sso?ticket=a.b'), base),
+        isFalse,
+      );
+      expect(
+        isZhiyuSessionExpiredAuthUri(Uri.parse('https://evil.example.com/auth/oneid/start'), base),
+        isFalse,
+      );
+      expect(
+        formatZhiyuDisplayUrl(Uri.parse('https://zhiyu.ciqtek.com/auth/oneid/mobile-sso?ticket=secret.sig&return_to=%2Fm%2F')),
+        'zhiyu.ciqtek.com/auth/oneid/mobile-sso',
+      );
+      expect(
+        formatZhiyuDisplayUrl(Uri.parse('https://zhiyu.ciqtek.com/m/?batch=ZY-88')),
+        'zhiyu.ciqtek.com/m/?batch=ZY-88',
+      );
+    });
+
+    testWidgets('First-open Zhiyu prefers one-time SSO ticket URL and masks ticket in address pill', (tester) async {
+      const c = Computer(id: 'c1', name: 'HR Mac', kind: ComputerKind.tailscale, host: 'gw.example.com', port: 443);
+      final store = await storeWith([c]);
+      await store.write(OneIdAuthNotifier.accessTokenKey, 'active-token-1');
+      await store.write(OneIdAuthNotifier.refreshTokenKey, 'active-refresh-1');
+
+      final ssoUri = Uri.parse(
+        'https://zhiyu.example.com/auth/oneid/mobile-sso?ticket=eyJ2IjoxfQ.sig123&return_to=%2Fm%2F',
+      );
+      final oneIdApi = _FakeOneIdApi()
+        ..nextSsoTicket = OneIdZhiyuSsoTicketResult(ok: true, statusCode: 200, url: ssoUri, expiresInSec: 30);
+      final fakeCtrl = _FakeZhiyuHostController();
+      final fakeHarness = FakeApi(sampleState());
+      fakeHarness.gets['recruiting/batches'] = () => {'ok': true, 'data': {'batches': []}};
+
+      Uri? mountedInitialUri;
+      void Function(Uri)? emitUrlChanged;
+
+      tester.view.physicalSize = const Size(1170, 2532);
+      tester.view.devicePixelRatio = 3;
+      addTearDown(tester.view.reset);
+
+      await tester.pumpWidget(ProviderScope(
+        retry: (_, _) => null,
+        overrides: [
+          prefsProvider.overrideWithValue(store),
+          secretsProvider.overrideWithValue(store),
+          connectorProvider.overrideWithValue((computer, s) async => FakeLink(fakeHarness)),
+          oneIdAuthBaseUrlProvider.overrideWithValue('https://gw.example.com/dshbots-gw'),
+          oneIdAuthApiProvider.overrideWithValue(oneIdApi),
+          oneIdAuthLinkProvider.overrideWithValue(null),
+          zhiyuWebUrlProvider.overrideWithValue('https://zhiyu.example.com/m/'),
+          zhiyuWebHostBuilderProvider.overrideWithValue(
+            (
+              context, {
+              required initialUri,
+              required configuredBase,
+              required onControllerReady,
+              required onUrlChanged,
+              required onProgressChanged,
+              required onBlockedNavigation,
+              required onLoadError,
+            }) {
+              mountedInitialUri = initialUri;
+              onControllerReady(fakeCtrl);
+              emitUrlChanged = onUrlChanged;
+              return const Center(child: Text('ZHIYU_SSO_HOST'));
+            },
+          ),
+        ],
+        child: const DshBotsApp(),
+      ));
+      await settle(tester);
+
+      await tester.tap(find.text('Calibration'));
+      await settle(tester);
+      await tester.tap(find.text('Zhiyu'));
+      await settle(tester);
+
+      expect(oneIdApi.ssoTicketRequests.length, 1);
+      expect(oneIdApi.ssoTicketRequests.single.accessToken, 'active-token-1');
+      expect(oneIdApi.ssoTicketRequests.single.returnTo, '/m/');
+      expect(mountedInitialUri, ssoUri);
+      // Ticket query string MUST never be shown in the address bar pill.
+      expect(find.textContaining('eyJ2IjoxfQ'), findsNothing);
+
+      // Once Zhiyu drops cookie and redirects to /m/, webViewSsoSeeded is recorded.
+      emitUrlChanged!(Uri.parse('https://zhiyu.example.com/m/'));
+      await settle(tester);
+      expect(await store.read(OneIdAuthNotifier.webViewSsoSeededKey), '1');
+
+      await tester.pumpWidget(const SizedBox());
+    });
+
+    testWidgets('501 sso-not-configured gracefully falls back to direct /m/ without signing out', (tester) async {
+      const c = Computer(id: 'c1', name: 'HR Mac', kind: ComputerKind.tailscale, host: 'gw.example.com', port: 443);
+      final store = await storeWith([c]);
+      await store.write(OneIdAuthNotifier.accessTokenKey, 'active-token-501');
+      await store.write(OneIdAuthNotifier.refreshTokenKey, 'active-refresh-501');
+
+      final oneIdApi = _FakeOneIdApi()
+        ..nextSsoTicket = const OneIdZhiyuSsoTicketResult(
+          ok: false,
+          statusCode: 501,
+          reason: 'zhiyu_sso_not_configured',
+        );
+      final fakeCtrl = _FakeZhiyuHostController();
+      final fakeHarness = FakeApi(sampleState());
+      fakeHarness.gets['recruiting/batches'] = () => {'ok': true, 'data': {'batches': []}};
+
+      Uri? mountedInitialUri;
+
+      tester.view.physicalSize = const Size(1170, 2532);
+      tester.view.devicePixelRatio = 3;
+      addTearDown(tester.view.reset);
+
+      await tester.pumpWidget(ProviderScope(
+        retry: (_, _) => null,
+        overrides: [
+          prefsProvider.overrideWithValue(store),
+          secretsProvider.overrideWithValue(store),
+          connectorProvider.overrideWithValue((computer, s) async => FakeLink(fakeHarness)),
+          oneIdAuthBaseUrlProvider.overrideWithValue('https://gw.example.com/dshbots-gw'),
+          oneIdAuthApiProvider.overrideWithValue(oneIdApi),
+          oneIdAuthLinkProvider.overrideWithValue(null),
+          zhiyuWebUrlProvider.overrideWithValue('https://zhiyu.example.com/m/'),
+          zhiyuWebHostBuilderProvider.overrideWithValue(
+            (
+              context, {
+              required initialUri,
+              required configuredBase,
+              required onControllerReady,
+              required onUrlChanged,
+              required onProgressChanged,
+              required onBlockedNavigation,
+              required onLoadError,
+            }) {
+              mountedInitialUri = initialUri;
+              onControllerReady(fakeCtrl);
+              return const Center(child: Text('ZHIYU_501_FALLBACK'));
+            },
+          ),
+        ],
+        child: const DshBotsApp(),
+      ));
+      await settle(tester);
+
+      await tester.tap(find.text('Calibration'));
+      await settle(tester);
+      await tester.tap(find.text('Zhiyu'));
+      await settle(tester);
+
+      expect(oneIdApi.ssoTicketRequests.length, 1);
+      expect(oneIdApi.refreshCalls, 0);
+      expect(mountedInitialUri.toString(), 'https://zhiyu.example.com/m/');
+      expect(await store.read(OneIdAuthNotifier.accessTokenKey), 'active-token-501');
+
+      await tester.pumpWidget(const SizedBox());
+    });
+
+    testWidgets('401 on SSO ticket refreshes session once and retries; expired WebView session auto-renews with 15s anti-loop cooldown', (tester) async {
+      const c = Computer(id: 'c1', name: 'HR Mac', kind: ComputerKind.tailscale, host: 'gw.example.com', port: 443);
+      final store = await storeWith([c]);
+      await store.write(OneIdAuthNotifier.accessTokenKey, 'stale-token-1');
+      await store.write(OneIdAuthNotifier.refreshTokenKey, 'valid-refresh-1');
+
+      final ssoUri1 = Uri.parse('https://zhiyu.example.com/auth/oneid/mobile-sso?ticket=t1.s1&return_to=%2Fm%2F');
+      final ssoUri2 = Uri.parse('https://zhiyu.example.com/auth/oneid/mobile-sso?ticket=t2.s2&return_to=%2Fm%2F');
+      final ssoUri3 = Uri.parse(
+        'https://zhiyu.example.com/auth/oneid/mobile-sso?ticket=t3.s3&return_to=%2Fm%2F%3Fbatch%3DZY-9',
+      );
+
+      final oneIdApi = _FakeOneIdApi()
+        ..nextRefresh = const OneIdRefreshResult(
+          ok: true,
+          statusCode: 200,
+          accessToken: 'refreshed-token-2',
+          refreshToken: 'refreshed-refresh-2',
+          user: OneIdUser(sub: 'emp-101', name: '张HR'),
+        );
+      oneIdApi.ssoTicketQueue.addAll([
+        const OneIdZhiyuSsoTicketResult(ok: false, statusCode: 401, reason: 'session_expired'),
+        OneIdZhiyuSsoTicketResult(ok: true, statusCode: 200, url: ssoUri1, expiresInSec: 30),
+        OneIdZhiyuSsoTicketResult(ok: true, statusCode: 200, url: ssoUri2, expiresInSec: 30),
+        OneIdZhiyuSsoTicketResult(ok: true, statusCode: 200, url: ssoUri3, expiresInSec: 30),
+      ]);
+
+      var fakeNow = DateTime(2026, 12, 10, 12, 0, 0);
+      final fakeCtrl = _FakeZhiyuHostController();
+      final fakeHarness = FakeApi(sampleState());
+      fakeHarness.gets['recruiting/batches'] = () => {'ok': true, 'data': {'batches': []}};
+
+      Uri? mountedInitialUri;
+      void Function(Uri)? emitUrlChanged;
+
+      tester.view.physicalSize = const Size(1170, 2532);
+      tester.view.devicePixelRatio = 3;
+      addTearDown(tester.view.reset);
+
+      await tester.pumpWidget(ProviderScope(
+        retry: (_, _) => null,
+        overrides: [
+          prefsProvider.overrideWithValue(store),
+          secretsProvider.overrideWithValue(store),
+          connectorProvider.overrideWithValue((computer, s) async => FakeLink(fakeHarness)),
+          oneIdAuthBaseUrlProvider.overrideWithValue('https://gw.example.com/dshbots-gw'),
+          oneIdAuthApiProvider.overrideWithValue(oneIdApi),
+          oneIdAuthLinkProvider.overrideWithValue(null),
+          zhiyuClockProvider.overrideWithValue(() => fakeNow),
+          zhiyuWebUrlProvider.overrideWithValue('https://zhiyu.example.com/m/'),
+          zhiyuWebHostBuilderProvider.overrideWithValue(
+            (
+              context, {
+              required initialUri,
+              required configuredBase,
+              required onControllerReady,
+              required onUrlChanged,
+              required onProgressChanged,
+              required onBlockedNavigation,
+              required onLoadError,
+            }) {
+              mountedInitialUri = initialUri;
+              onControllerReady(fakeCtrl);
+              emitUrlChanged = onUrlChanged;
+              return const Center(child: Text('ZHIYU_RECOVERY_LOOP_GUARD'));
+            },
+          ),
+        ],
+        child: const DshBotsApp(),
+      ));
+      await settle(tester);
+
+      // 1. Initial open hits 401 -> refreshes token once -> retries with refreshed-token-2 -> mounts ssoUri1!
+      await tester.tap(find.text('Calibration'));
+      await settle(tester);
+      await tester.tap(find.text('Zhiyu'));
+      await settle(tester);
+
+      expect(oneIdApi.refreshCalls, 1);
+      expect(oneIdApi.ssoTicketRequests.length, 2);
+      expect(oneIdApi.ssoTicketRequests[0].accessToken, 'stale-token-1');
+      expect(oneIdApi.ssoTicketRequests[1].accessToken, 'refreshed-token-2');
+      expect(mountedInitialUri, ssoUri1);
+
+      // 2. Immediate redirect to oneid.ciqtek.com/oauth2/authorize within 15s cooldown MUST NOT loop!
+      fakeNow = fakeNow.add(const Duration(seconds: 5));
+      emitUrlChanged!(Uri.parse('https://oneid.ciqtek.com/oauth2/authorize?client_id=zy'));
+      await settle(tester);
+      expect(oneIdApi.ssoTicketRequests.length, 2);
+      expect(fakeCtrl.loaded, isEmpty);
+
+      // 3. After >=15s cooldown, session expiry redirect to oneid.ciqtek.com/oauth2/authorize silently recovers!
+      fakeNow = fakeNow.add(const Duration(seconds: 15));
+      emitUrlChanged!(Uri.parse('https://oneid.ciqtek.com/oauth2/authorize?client_id=zy'));
+      await settle(tester);
+      expect(oneIdApi.ssoTicketRequests.length, 3);
+      expect(fakeCtrl.loaded, [ssoUri2]);
+
+      // 4. Another immediate redirect to /auth/oneid/start within 15s cooldown is suppressed (anti-loop)!
+      fakeNow = fakeNow.add(const Duration(seconds: 10));
+      emitUrlChanged!(Uri.parse('https://zhiyu.example.com/auth/oneid/start?return_to=%2Fm%2F%3Fbatch%3DZY-9'));
+      await settle(tester);
+      expect(oneIdApi.ssoTicketRequests.length, 3);
+      expect(fakeCtrl.loaded, [ssoUri2]);
+
+      // 5. After another >=15s, /auth/oneid/start recovers and preserves return_to query param!
+      fakeNow = fakeNow.add(const Duration(seconds: 10));
+      emitUrlChanged!(Uri.parse('https://zhiyu.example.com/auth/oneid/start?return_to=%2Fm%2F%3Fbatch%3DZY-9'));
+      await settle(tester);
+      expect(oneIdApi.ssoTicketRequests.length, 4);
+      expect(oneIdApi.ssoTicketRequests.last.returnTo, '/m/?batch=ZY-9');
+      expect(fakeCtrl.loaded, [ssoUri2, ssoUri3]);
 
       await tester.pumpWidget(const SizedBox());
     });

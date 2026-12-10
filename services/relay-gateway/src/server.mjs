@@ -11,6 +11,8 @@ const maxStreamsPerHost = Number(process.env.GATEWAY_MAX_STREAMS_PER_HOST || 32)
 const appReleasesDir = process.env.APP_RELEASES_DIR || (dbPath !== ':memory:' ? join(dirname(dbPath), 'releases') : '');
 const appUpdateTicketSecret = process.env.APP_UPDATE_TICKET_SECRET || '';
 const appUpdatePublicBaseUrl = process.env.APP_UPDATE_PUBLIC_BASE_URL || '';
+const zhiyuMobileSsoSecret = process.env.ZHIYU_MOBILE_SSO_SECRET || '';
+const zhiyuMobileSsoUrl = process.env.ZHIYU_MOBILE_SSO_URL || '';
 
 const oneid = process.env.ONEID_CLIENT_SECRET
   ? {
@@ -26,6 +28,8 @@ const oneid = process.env.ONEID_CLIENT_SECRET
 const gw = createGateway({
   dbPath,
   oneid,
+  zhiyuMobileSsoSecret: zhiyuMobileSsoSecret || null,
+  zhiyuMobileSsoUrl: zhiyuMobileSsoUrl || null,
   appReleasesDir,
   appUpdateTicketSecret: appUpdateTicketSecret || null,
   appUpdatePublicBaseUrl: appUpdatePublicBaseUrl || null,

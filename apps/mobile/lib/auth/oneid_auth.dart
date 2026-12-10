@@ -127,12 +127,32 @@ class OneIdRefreshResult {
   final String reason;
 }
 
+class OneIdZhiyuSsoTicketResult {
+  const OneIdZhiyuSsoTicketResult({
+    required this.ok,
+    required this.statusCode,
+    this.url,
+    this.expiresInSec = 0,
+    this.reason = '',
+  });
+
+  final bool ok;
+  final int statusCode;
+  final Uri? url;
+  final int expiresInSec;
+  final String reason;
+}
+
 /// BFF HTTP contract for `services/relay-gateway/src/oneid.mjs`. Overridden in tests.
 abstract class OneIdAuthApi {
   Future<OneIdPendingLogin> start({required String mode});
   Future<OneIdExchangeResult> exchange({required String loginId, required String pollToken});
   Future<OneIdMeResult> me(String accessToken);
   Future<OneIdRefreshResult> refresh(String refreshToken);
+  Future<OneIdZhiyuSsoTicketResult> requestZhiyuSsoTicket({
+    required String accessToken,
+    String returnTo = '/m/',
+  });
   Future<void> logout({required String scope, String? accessToken, String? refreshToken});
 }
 
@@ -272,6 +292,48 @@ class HttpOneIdAuthApi implements OneIdAuthApi {
       }
     }
     return OneIdRefreshResult(ok: false, statusCode: res.statusCode, reason: jStr(body['reason']));
+  }
+
+  @override
+  Future<OneIdZhiyuSsoTicketResult> requestZhiyuSsoTicket({
+    required String accessToken,
+    String returnTo = '/m/',
+  }) async {
+    final res = await _client
+        .post(
+          _uri('/auth/zhiyu-sso-ticket'),
+          headers: {
+            'authorization': 'Bearer $accessToken',
+            'content-type': 'application/json',
+            'accept': 'application/json',
+          },
+          body: jsonEncode({'returnTo': returnTo}),
+        )
+        .timeout(_timeout);
+    final body = _decode(res.body);
+    if (res.statusCode == 200) {
+      final rawUrl = jStr(body['url']).trim();
+      final parsed = Uri.tryParse(rawUrl);
+      if (parsed != null && parsed.scheme.toLowerCase() == 'https' && parsed.host.isNotEmpty) {
+        return OneIdZhiyuSsoTicketResult(
+          ok: true,
+          statusCode: 200,
+          url: parsed,
+          expiresInSec: jInt(body['expiresInSec']),
+        );
+      }
+      return const OneIdZhiyuSsoTicketResult(
+        ok: false,
+        statusCode: 200,
+        reason: 'invalid_sso_url',
+      );
+    }
+    final err = jStr(body['error']);
+    return OneIdZhiyuSsoTicketResult(
+      ok: false,
+      statusCode: res.statusCode,
+      reason: err.isNotEmpty ? err : jStr(body['reason']),
+    );
   }
 
   @override
@@ -879,6 +941,62 @@ class OneIdAuthNotifier extends Notifier<OneIdAuthState> {
     if (state.status != OneIdAuthStatus.authenticated) return null;
     final token = (await _secrets.read(accessTokenKey) ?? '').trim();
     return token.isEmpty ? null : token;
+  }
+
+  String _sanitizeZhiyuReturnTo(String raw) {
+    final trimmed = raw.trim();
+    if (!trimmed.startsWith('/') || trimmed.startsWith('//') || trimmed.startsWith(r'/\')) {
+      return '/m/';
+    }
+    if (trimmed.length > 2048 || RegExp(r'[\x00-\x1F\x7F]').hasMatch(trimmed)) {
+      return '/m/';
+    }
+    return trimmed;
+  }
+
+  /// Exchanges the current gateway OneID session for a 30-second one-time Zhiyu mobile SSO URL.
+  ///
+  /// - On `401`, reuses single-flight [refreshSession] and retries once with the rotated access token.
+  /// - On `501` (not configured / open-source mode), `403`, unauthenticated state, or any network/parse
+  ///   error, returns `null` safely and NEVER signs the user out.
+  Future<Uri?> requestZhiyuSsoUrl({String returnTo = '/m/'}) async {
+    final api = _api;
+    if (api == null || !ref.mounted || state.status != OneIdAuthStatus.authenticated) {
+      return null;
+    }
+    final safeReturnTo = _sanitizeZhiyuReturnTo(returnTo);
+    final accessToken = await readAccessToken();
+    if (accessToken == null || !ref.mounted) return null;
+
+    try {
+      final first = await api.requestZhiyuSsoTicket(
+        accessToken: accessToken,
+        returnTo: safeReturnTo,
+      );
+      if (!ref.mounted) return null;
+      if (first.ok && first.url != null) {
+        return first.url;
+      }
+      if (first.statusCode == 401) {
+        final outcome = await refreshSession(failedAccessToken: accessToken);
+        if (!ref.mounted || outcome != OneIdRefreshOutcome.refreshed) {
+          return null;
+        }
+        final freshAccess = await readAccessToken();
+        if (freshAccess == null || !ref.mounted) return null;
+        final retried = await api.requestZhiyuSsoTicket(
+          accessToken: freshAccess,
+          returnTo: safeReturnTo,
+        );
+        if (!ref.mounted) return null;
+        if (retried.ok && retried.url != null) {
+          return retried.url;
+        }
+      }
+      return null;
+    } catch (_) {
+      return null;
+    }
   }
 
   /// Attempts a single-flight refresh-token exchange when a protected API returns `401 ONEID_SESSION_REQUIRED`.

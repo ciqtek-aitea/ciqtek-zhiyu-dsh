@@ -105,6 +105,13 @@ class _FakeOneIdAuthApi implements OneIdAuthApi {
       );
 
   @override
+  Future<OneIdZhiyuSsoTicketResult> requestZhiyuSsoTicket({
+    required String accessToken,
+    String returnTo = '/m/',
+  }) async =>
+      const OneIdZhiyuSsoTicketResult(ok: false, statusCode: 501, reason: 'zhiyu_sso_not_configured');
+
+  @override
   Future<void> logout({required String scope, String? accessToken, String? refreshToken}) async {
     logoutScopes.add(scope);
   }
