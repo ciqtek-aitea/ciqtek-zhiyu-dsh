@@ -6,8 +6,12 @@
  * assets bundled inside `DeepSeek Harness.app/Contents/Resources/bundled-recruiting-suite/`
  * (zero network, zero git clone, zero Node.js install, zero manual path config):
  *  1. Installs/refreshes `@ciqtek/dsh-plugin-recruiting` (with embedded 4-platform CLI + presets)
- *     and `@kadaliao/dsh-bots` into `<dshHome>/profiles/desktop/node_modules/`.
- *  2. Registers both plugins in `<dshHome>/profiles/desktop/package.json` (`dsh.profile.bundles`)
+ *     into `<dshHome>/profiles/desktop/.local-plugins/dsh-plugin-recruiting`, links
+ *     `<dshHome>/profiles/desktop/node_modules/@ciqtek/dsh-plugin-recruiting` to that local dir,
+ *     and installs `@kadaliao/dsh-bots` into `<dshHome>/profiles/desktop/node_modules/`.
+ *  2. Registers `@ciqtek/dsh-plugin-recruiting` via `"file:./.local-plugins/dsh-plugin-recruiting"`
+ *     (preventing DSH Plugin Market `pnpm` updates from hitting npm 404 and wiping `@kadaliao/dsh-bots`),
+ *     ensures both plugins are in `<dshHome>/profiles/desktop/package.json` (`dsh.profile.bundles`),
  *     and configures `@kadaliao/dsh-bots` workdir in `cordis.patch.yml` (preserving all user config
  *     and NEVER touching `.credentials.yaml`).
  *  3. Seeds `~/Documents/deepseek-harness/zhiyu-recruiting/AGENTS.md` (if absent).
@@ -92,13 +96,65 @@ function loadPresetSkills(presetsDir, skillDirs = []) {
   return loaded
 }
 
+const PLUGIN_PACKAGE_NAME = '@ciqtek/dsh-plugin-recruiting'
+const BOTS_PACKAGE_NAME = '@kadaliao/dsh-bots'
+const LOCAL_PLUGIN_REL_DIR = path.join('.local-plugins', 'dsh-plugin-recruiting')
+const LOCAL_PLUGIN_SPEC = 'file:./.local-plugins/dsh-plugin-recruiting'
+
 async function copyPackageClean(srcDir, dstDir) {
   await fs.rm(dstDir, { recursive: true, force: true })
   await fs.mkdir(path.dirname(dstDir), { recursive: true })
   await fs.cp(srcDir, dstDir, { recursive: true, verbatimSymlinks: true, force: true })
 }
 
-async function seedProfileManifest(profileDir, recruitingWorkdir, commissionWorkdir) {
+async function linkPackageClean(targetDir, linkPath) {
+  await fs.rm(linkPath, { recursive: true, force: true })
+  await fs.mkdir(path.dirname(linkPath), { recursive: true })
+  await fs.symlink(targetDir, linkPath, 'dir')
+}
+
+function isSymlinkTargeting(linkPath, targetDir) {
+  try {
+    const stat = fsSync.lstatSync(linkPath)
+    if (!stat.isSymbolicLink()) return false
+    return fsSync.realpathSync(linkPath) === fsSync.realpathSync(targetDir)
+  } catch {
+    return false
+  }
+}
+
+function hasUpToDateProfileManifest(profileDir) {
+  const pkgPath = path.join(profileDir, 'package.json')
+  if (!fsSync.existsSync(pkgPath)) return false
+  try {
+    const pkg = JSON.parse(fsSync.readFileSync(pkgPath, 'utf8'))
+    if (pkg?.dependencies?.[PLUGIN_PACKAGE_NAME] !== LOCAL_PLUGIN_SPEC) {
+      return false
+    }
+    const bundles = Array.isArray(pkg?.dsh?.profile?.bundles) ? pkg.dsh.profile.bundles : []
+    return bundles.includes(PLUGIN_PACKAGE_NAME) && bundles.includes(BOTS_PACKAGE_NAME)
+  } catch {
+    return false
+  }
+}
+
+function readPackageVersion(pkgDir) {
+  try {
+    const parsed = JSON.parse(fsSync.readFileSync(path.join(pkgDir, 'package.json'), 'utf8'))
+    return typeof parsed?.version === 'string' && parsed.version.trim()
+      ? parsed.version.trim()
+      : null
+  } catch {
+    return null
+  }
+}
+
+async function seedProfileManifest(
+  profileDir,
+  recruitingWorkdir,
+  commissionWorkdir,
+  bundledBotsVersion = null
+) {
   await fs.mkdir(profileDir, { recursive: true })
   const pkgPath = path.join(profileDir, 'package.json')
   let pkg = {
@@ -123,22 +179,26 @@ async function seedProfileManifest(profileDir, recruitingWorkdir, commissionWork
     }
   }
   pkg.dependencies = pkg.dependencies && typeof pkg.dependencies === 'object' ? pkg.dependencies : {}
-  if (!pkg.dependencies['@ciqtek/dsh-plugin-recruiting']) {
-    pkg.dependencies['@ciqtek/dsh-plugin-recruiting'] = '0.1.0'
-  }
-  if (!pkg.dependencies['@kadaliao/dsh-bots']) {
-    pkg.dependencies['@kadaliao/dsh-bots'] = '^0.24.1'
+  // Always pin the private recruiting plugin to the profile-local file: spec so DSH Plugin Market
+  // `pnpm` updates never try to fetch `@ciqtek/dsh-plugin-recruiting@0.1.0` from npmjs.org (404).
+  pkg.dependencies[PLUGIN_PACKAGE_NAME] = LOCAL_PLUGIN_SPEC
+  if (!pkg.dependencies[BOTS_PACKAGE_NAME]) {
+    pkg.dependencies[BOTS_PACKAGE_NAME] = bundledBotsVersion || '^0.24.2'
   }
   pkg.dsh = pkg.dsh && typeof pkg.dsh === 'object' ? pkg.dsh : {}
   pkg.dsh.profile = pkg.dsh.profile && typeof pkg.dsh.profile === 'object' ? pkg.dsh.profile : {}
   const bundles = Array.isArray(pkg.dsh.profile.bundles) ? [...pkg.dsh.profile.bundles] : []
-  for (const required of ['@ciqtek/dsh-plugin-recruiting', '@kadaliao/dsh-bots']) {
+  for (const required of [PLUGIN_PACKAGE_NAME, BOTS_PACKAGE_NAME]) {
     if (!bundles.includes(required)) {
       bundles.push(required)
     }
   }
   pkg.dsh.profile.bundles = bundles
-  await fs.writeFile(pkgPath, `${JSON.stringify(pkg, null, 2)}\n`, 'utf8')
+  await fs.writeFile(pkgPath, `${JSON.stringify(pkg, null, 2)}\n`, {
+    encoding: 'utf8',
+    mode: 0o600
+  })
+  await fs.chmod(pkgPath, 0o600).catch(() => undefined)
 
   // Ensure cordis.patch.yml sets bots workdir + isolated sales-commission per-bot workdirs
   const patchPath = path.join(profileDir, 'cordis.patch.yml')
@@ -604,16 +664,19 @@ async function main() {
     }
   }
 
+  const localPluginDir = path.join(profileDir, LOCAL_PLUGIN_REL_DIR)
   const installedPluginDir = path.join(nodeModulesDir, '@ciqtek', 'dsh-plugin-recruiting')
   const installedBotsDir = path.join(nodeModulesDir, '@kadaliao', 'dsh-bots')
-  const installedCliDir = path.join(installedPluginDir, 'vendor', 'recruiting-skills')
+  const installedCliDir = path.join(localPluginDir, 'vendor', 'recruiting-skills')
 
-  // Fast path: if already bootstrapped for this exact bundle build AND files exist, skip heavy copy (< 5ms)
+  // Fast path: if already bootstrapped for this exact bundle build AND local plugin layout + manifest are up to date, skip heavy copy (< 5ms)
   if (
     !opts.force &&
     fsSync.existsSync(stampPath) &&
-    fsSync.existsSync(path.join(installedPluginDir, 'dist', 'client.js')) &&
-    fsSync.existsSync(path.join(installedCliDir, 'packages', 'liepin', 'bin', 'recruit-liepin.mjs'))
+    fsSync.existsSync(path.join(localPluginDir, 'dist', 'client.js')) &&
+    fsSync.existsSync(path.join(installedCliDir, 'packages', 'liepin', 'bin', 'recruit-liepin.mjs')) &&
+    isSymlinkTargeting(installedPluginDir, localPluginDir) &&
+    hasUpToDateProfileManifest(profileDir)
   ) {
     try {
       const prev = JSON.parse(await fs.readFile(stampPath, 'utf8'))
@@ -633,7 +696,11 @@ async function main() {
     throw new Error(`Bundled plugin missing: ${srcPluginDir}`)
   }
 
-  await copyPackageClean(srcPluginDir, installedPluginDir)
+  // Place the physical plugin inside `<profileDir>/.local-plugins/dsh-plugin-recruiting` so Node ESM
+  // resolves `<profileDir>/node_modules/*` (e.g. `zod`) naturally from realpath, then symlink
+  // `node_modules/@ciqtek/dsh-plugin-recruiting` -> `<profileDir>/.local-plugins/dsh-plugin-recruiting`.
+  await copyPackageClean(srcPluginDir, localPluginDir)
+  await linkPackageClean(localPluginDir, installedPluginDir)
 
   // Install @kadaliao/dsh-bots if not already present (or if bundle provides it)
   if (fsSync.existsSync(srcBotsDir) && !fsSync.existsSync(path.join(installedBotsDir, 'package.json'))) {
@@ -657,10 +724,11 @@ async function main() {
 
   const recruitingWorkdir = path.join(opts.homeDir, 'Documents', 'deepseek-harness', 'zhiyu-recruiting')
   const commissionWorkdir = path.join(opts.homeDir, 'Documents', 'deepseek-harness', 'sales-commission')
-  await seedProfileManifest(profileDir, recruitingWorkdir, commissionWorkdir)
+  const bundledBotsVersion = fsSync.existsSync(srcBotsDir) ? readPackageVersion(srcBotsDir) : null
+  await seedProfileManifest(profileDir, recruitingWorkdir, commissionWorkdir, bundledBotsVersion)
 
-  const presetsDir = path.join(installedPluginDir, 'vendor', 'presets')
-  const allRecruitingTools = await resolveRecruitingToolDenyList(installedPluginDir)
+  const presetsDir = path.join(localPluginDir, 'vendor', 'presets')
+  const allRecruitingTools = await resolveRecruitingToolDenyList(localPluginDir)
   await seedBotsStoreIfAbsent(opts.dshHome, presetsDir, allRecruitingTools)
   await seedAgentsMd(recruitingWorkdir, presetsDir, installedCliDir)
   await seedCommissionWorkspace(commissionWorkdir, presetsDir)
@@ -669,7 +737,7 @@ async function main() {
   await installUpdateCliWrapper(
     opts.homeDir,
     opts.nodeBin,
-    path.join(installedPluginDir, 'bin', 'zhiyu-update-cli.mjs')
+    path.join(localPluginDir, 'bin', 'zhiyu-update-cli.mjs')
   )
 
   await fs.writeFile(

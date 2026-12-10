@@ -55,10 +55,24 @@ node scripts/bootstrap-hr-desktop.mjs \
 ```
 
 引导脚本将自动幂等完成：
-- 安装/更新 `@ciqtek/dsh-plugin-recruiting`（含内置四平台 CLI 与预设）与 `@kadaliao/dsh-bots`；
-- 写入 `package.json` 的 `dsh.profile.bundles` 与 `cordis.patch.yml`（保留用户已有配置）；
+- 将 `@ciqtek/dsh-plugin-recruiting`（含内置四平台 CLI 与预设）实体目录落盘至 `~/.dsh/profiles/desktop/.local-plugins/dsh-plugin-recruiting`（位于 profile 目录内部，确保 Node ESM 从真实路径向上一层自然解析 `~/.dsh/profiles/desktop/node_modules/` 下的 `zod` 等依赖），并将 `~/.dsh/profiles/desktop/node_modules/@ciqtek/dsh-plugin-recruiting` 创建为指向该本地目录的符号链接；同时安装/保留 `@kadaliao/dsh-bots`；
+- 将 `~/.dsh/profiles/desktop/package.json` 中的 `dependencies["@ciqtek/dsh-plugin-recruiting"]` 统一写入 `"file:./.local-plugins/dsh-plugin-recruiting"`（自动无损升级存量 `"0.1.0"`，彻底杜绝用户在 DSH 插件市场点更新时触发 `pnpm 404` 刷丢 `@kadaliao/dsh-bots`），确认 `dsh.profile.bundles` 同时包含 `@ciqtek/dsh-plugin-recruiting` 与 `@kadaliao/dsh-bots`（`0600` 权限保存），并写入 `cordis.patch.yml`（保留用户已有配置）；
 - 初始化招聘工作区 `AGENTS.md`、`~/.local/share/zhiyu-workbench/.workbench/config.json` 与 `~/.local/bin/zhiyu-update-cli`；
 - 写入 6 位招聘 Bot 及团队分组元数据。
+
+快速核验本地 `file:` 协议与符号链接（防止插件市场更新 404 回归）：
+
+```bash
+ls -ld "$HOME/.dsh/profiles/desktop/.local-plugins/dsh-plugin-recruiting" \
+       "$HOME/.dsh/profiles/desktop/node_modules/@ciqtek/dsh-plugin-recruiting"
+node -e '
+const fs = require("node:fs");
+const pkg = JSON.parse(fs.readFileSync(process.env.HOME + "/.dsh/profiles/desktop/package.json", "utf8"));
+console.log("recruiting dep:", pkg.dependencies?.["@ciqtek/dsh-plugin-recruiting"]);
+console.log("bots dep:", pkg.dependencies?.["@kadaliao/dsh-bots"]);
+console.log("bundles ok:", ["@ciqtek/dsh-plugin-recruiting", "@kadaliao/dsh-bots"].every((b) => (pkg.dsh?.profile?.bundles || []).includes(b)));
+'
+```
 
 ---
 

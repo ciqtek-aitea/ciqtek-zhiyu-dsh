@@ -64,6 +64,11 @@ done
 PLUGIN_DIR="$(cd "$PLUGIN_DIR" && pwd)"
 PROFILE_DIR="$DSH_HOME_DIR/profiles/$PROFILE_NAME"
 PLUGIN_NAME="@ciqtek/dsh-plugin-recruiting"
+BOTS_NAME="@kadaliao/dsh-bots"
+LOCAL_PLUGIN_REL=".local-plugins/dsh-plugin-recruiting"
+LOCAL_PLUGIN_SPEC="file:./$LOCAL_PLUGIN_REL"
+LOCAL_PLUGIN_DIR="$PROFILE_DIR/$LOCAL_PLUGIN_REL"
+INSTALLED_PKG_DIR="$PROFILE_DIR/node_modules/$PLUGIN_NAME"
 
 # Resolve Node 24+ (prefer verified nvm v24.14.1 from docs/dsh-extension-api-notes.md)
 if [[ -x "$HOME/.nvm/versions/node/v24.14.1/bin/node" ]]; then
@@ -73,19 +78,10 @@ else
   NODE_BIN="$(command -v node)"
 fi
 
-# Resolve pnpm (prefer DSH bundled pnpm.cjs 11.28.5 if available)
-DSH_PNPM_CJS="$HOME/.dsh/dsh-runtimes/dsh-primary-runtime/dependencies/pnpm/bin/pnpm.cjs"
-run_pnpm() {
-  if [[ -f "$DSH_PNPM_CJS" ]]; then
-    "$NODE_BIN" "$DSH_PNPM_CJS" "$@"
-  else
-    pnpm "$@"
-  fi
-}
-
 echo "[mount-plugin] Node: $("$NODE_BIN" -v) ($NODE_BIN)"
 echo "[mount-plugin] Plugin: $PLUGIN_DIR"
 echo "[mount-plugin] Target profile: $PROFILE_DIR"
+echo "[mount-plugin] Local plugin store: $LOCAL_PLUGIN_DIR"
 
 # 1. Build plugin artifacts (dist/index.js + dist/client.js + cordis.patch.yml)
 if [[ "$SKIP_BUILD" -eq 0 ]]; then
@@ -106,8 +102,9 @@ done
 
 if [[ "$DRY_RUN" -eq 1 ]]; then
   echo "[dry-run] Would ensure profile dir $PROFILE_DIR (without touching $DSH_HOME_DIR/.credentials.yaml)"
-  echo "[dry-run] Would install file:$PLUGIN_DIR into $PROFILE_DIR"
-  echo "[dry-run] Would add $PLUGIN_NAME to dsh.profile.bundles in $PROFILE_DIR/package.json"
+  echo "[dry-run] Would copy built plugin into $LOCAL_PLUGIN_DIR"
+  echo "[dry-run] Would symlink $INSTALLED_PKG_DIR -> $LOCAL_PLUGIN_DIR"
+  echo "[dry-run] Would set dependencies[\"$PLUGIN_NAME\"] = \"$LOCAL_PLUGIN_SPEC\" and ensure $PLUGIN_NAME + $BOTS_NAME in dsh.profile.bundles"
   exit 0
 fi
 
@@ -124,6 +121,7 @@ if [[ ! -f "$PROFILE_DIR/package.json" ]]; then
   "name": "dsh-profile-$PROFILE_NAME",
   "private": true,
   "version": "0.0.0",
+  "dependencies": {},
   "dsh": {
     "profile": {
       "bundles": $DEFAULT_BUNDLES
@@ -131,62 +129,78 @@ if [[ ! -f "$PROFILE_DIR/package.json" ]]; then
   }
 }
 EOF
+  chmod 600 "$PROFILE_DIR/package.json"
   echo "[mount-plugin] Initialized new profile manifest at $PROFILE_DIR/package.json"
 fi
 
-# 3. Install local plugin package into profile via pnpm (no --force: --force downloads all-platform optional binaries like @openai/codex-win32)
-echo "[mount-plugin] Installing $PLUGIN_NAME into $PROFILE_DIR..."
-(
-  cd "$PROFILE_DIR"
-  run_pnpm add "file:$PLUGIN_DIR" --ignore-scripts
-)
-
-# 3b. Refresh local package files without mutating pnpm CAFS hardlinks (unlink targets first, then copy fresh inodes)
-INSTALLED_PKG_DIR="$PROFILE_DIR/node_modules/$PLUGIN_NAME"
-if [[ ! -d "$INSTALLED_PKG_DIR" ]]; then
-  echo "[mount-plugin] ERROR: $INSTALLED_PKG_DIR not found after pnpm add" >&2
-  exit 1
-fi
-echo "[mount-plugin] Syncing freshly built files into $INSTALLED_PKG_DIR..."
-rm -rf "$INSTALLED_PKG_DIR/dist" "$INSTALLED_PKG_DIR/bin" "$INSTALLED_PKG_DIR/assets" "$INSTALLED_PKG_DIR/vendor" "$INSTALLED_PKG_DIR/package.json" "$INSTALLED_PKG_DIR/cordis.patch.yml" "$INSTALLED_PKG_DIR/src"
-cp -R "$PLUGIN_DIR/dist" "$INSTALLED_PKG_DIR/dist"
+# 3. Sync freshly built plugin into `<profileDir>/.local-plugins/dsh-plugin-recruiting` (self-contained
+#    inside profileDir so Node ESM naturally resolves `<profileDir>/node_modules/zod` from realpath,
+#    and DSH Plugin Market `pnpm` updates never hit npm 404 on private `@ciqtek/dsh-plugin-recruiting`).
+echo "[mount-plugin] Syncing freshly built files into $LOCAL_PLUGIN_DIR..."
+rm -rf "$LOCAL_PLUGIN_DIR"
+mkdir -p "$LOCAL_PLUGIN_DIR"
+cp -R "$PLUGIN_DIR/dist" "$LOCAL_PLUGIN_DIR/dist"
 if [[ -d "$PLUGIN_DIR/bin" ]]; then
-  cp -R "$PLUGIN_DIR/bin" "$INSTALLED_PKG_DIR/bin"
-  chmod +x "$INSTALLED_PKG_DIR/bin/"*.mjs 2>/dev/null || true
+  cp -R "$PLUGIN_DIR/bin" "$LOCAL_PLUGIN_DIR/bin"
+  chmod +x "$LOCAL_PLUGIN_DIR/bin/"*.mjs 2>/dev/null || true
 fi
 if [[ -d "$PLUGIN_DIR/assets" ]]; then
-  cp -R "$PLUGIN_DIR/assets" "$INSTALLED_PKG_DIR/assets"
+  cp -R "$PLUGIN_DIR/assets" "$LOCAL_PLUGIN_DIR/assets"
 fi
 if [[ -d "$PLUGIN_DIR/vendor" ]]; then
-  cp -R "$PLUGIN_DIR/vendor" "$INSTALLED_PKG_DIR/vendor"
+  cp -R "$PLUGIN_DIR/vendor" "$LOCAL_PLUGIN_DIR/vendor"
 fi
-cp "$PLUGIN_DIR/package.json" "$INSTALLED_PKG_DIR/package.json"
-cp "$PLUGIN_DIR/cordis.patch.yml" "$INSTALLED_PKG_DIR/cordis.patch.yml"
+cp "$PLUGIN_DIR/package.json" "$LOCAL_PLUGIN_DIR/package.json"
+cp "$PLUGIN_DIR/cordis.patch.yml" "$LOCAL_PLUGIN_DIR/cordis.patch.yml"
 if [[ -f "$PLUGIN_DIR/src/client/styles/tokens.css" ]]; then
-  mkdir -p "$INSTALLED_PKG_DIR/src/client/styles"
-  cp "$PLUGIN_DIR/src/client/styles/tokens.css" "$INSTALLED_PKG_DIR/src/client/styles/tokens.css"
+  mkdir -p "$LOCAL_PLUGIN_DIR/src/client/styles"
+  cp "$PLUGIN_DIR/src/client/styles/tokens.css" "$LOCAL_PLUGIN_DIR/src/client/styles/tokens.css"
+fi
+if [[ -f "$PLUGIN_DIR/src/client/styles/recruiting.css" ]]; then
+  mkdir -p "$LOCAL_PLUGIN_DIR/src/client/styles"
+  cp "$PLUGIN_DIR/src/client/styles/recruiting.css" "$LOCAL_PLUGIN_DIR/src/client/styles/recruiting.css"
 fi
 
-# 4. Idempotently add @ciqtek/dsh-plugin-recruiting to dsh.profile.bundles
+# 3b. Idempotently replace node_modules/@ciqtek/dsh-plugin-recruiting (old dir or old symlink) with symlink -> $LOCAL_PLUGIN_DIR
+rm -rf "$INSTALLED_PKG_DIR"
+mkdir -p "$(dirname "$INSTALLED_PKG_DIR")"
+ln -s "$LOCAL_PLUGIN_DIR" "$INSTALLED_PKG_DIR"
+
+# 3c. Ensure runtime dependency `zod` is present in `<profileDir>/node_modules/zod` if missing
+if [[ ! -d "$PROFILE_DIR/node_modules/zod" && -d "$PLUGIN_DIR/node_modules/zod" ]]; then
+  mkdir -p "$PROFILE_DIR/node_modules"
+  cp -R "$PLUGIN_DIR/node_modules/zod" "$PROFILE_DIR/node_modules/zod"
+fi
+
+# 4. Idempotently set file:./.local-plugins/dsh-plugin-recruiting and ensure both bundles in package.json (0600)
 "$NODE_BIN" -e '
 const fs = require("node:fs");
 const pkgPath = process.argv[1];
 const pluginName = process.argv[2];
+const botsName = process.argv[3];
+const localSpec = process.argv[4];
 const pkg = JSON.parse(fs.readFileSync(pkgPath, "utf8"));
+pkg.dependencies = pkg.dependencies && typeof pkg.dependencies === "object" ? pkg.dependencies : {};
+pkg.dependencies[pluginName] = localSpec;
 pkg.dsh = pkg.dsh && typeof pkg.dsh === "object" ? pkg.dsh : {};
 pkg.dsh.profile = pkg.dsh.profile && typeof pkg.dsh.profile === "object" ? pkg.dsh.profile : {};
 const bundles = Array.isArray(pkg.dsh.profile.bundles) ? [...pkg.dsh.profile.bundles] : [];
-if (!bundles.includes(pluginName)) {
-  bundles.push(pluginName);
-  pkg.dsh.profile.bundles = bundles;
-  fs.writeFileSync(pkgPath, JSON.stringify(pkg, null, 2) + "\n", "utf8");
-  console.log("[mount-plugin] Added " + pluginName + " to dsh.profile.bundles");
-} else {
-  console.log("[mount-plugin] " + pluginName + " already present in dsh.profile.bundles (idempotent)");
+for (const required of [pluginName, botsName]) {
+  if (!bundles.includes(required)) {
+    bundles.push(required);
+  }
 }
-' "$PROFILE_DIR/package.json" "$PLUGIN_NAME"
+pkg.dsh.profile.bundles = bundles;
+fs.writeFileSync(pkgPath, JSON.stringify(pkg, null, 2) + "\n", { encoding: "utf8", mode: 0o600 });
+fs.chmodSync(pkgPath, 0o600);
+console.log("[mount-plugin] Updated " + pkgPath + " (" + pluginName + " -> " + localSpec + ")");
+' "$PROFILE_DIR/package.json" "$PLUGIN_NAME" "$BOTS_NAME" "$LOCAL_PLUGIN_SPEC"
 
-# 5. Verify installation integrity (exact SHA-256 match prevents stale pnpm file: cache)
+# 5. Verify symlink & installation integrity (exact SHA-256 match prevents stale cache)
+if [[ ! -L "$INSTALLED_PKG_DIR" ]]; then
+  echo "[mount-plugin] ERROR: $INSTALLED_PKG_DIR is not a symlink" >&2
+  exit 1
+fi
 for rel_file in "dist/client.js" "dist/index.js" "package.json" "cordis.patch.yml"; do
   SRC_FILE="$PLUGIN_DIR/$rel_file"
   DST_FILE="$INSTALLED_PKG_DIR/$rel_file"
