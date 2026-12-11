@@ -4,6 +4,7 @@ import type {
   BeisenDualStatusResponse,
   BeisenPersonalWebStatus,
   BeisenStatusSsePayload,
+  BlockerAlertItem,
   CaptureBatchView,
   ChannelSessionStatus,
   CommissionStatusResponse,
@@ -33,6 +34,9 @@ export const BOTS_SUITE_TILE_ATTR = 'data-dsh-bots-recruiting-entry'
 export const BOTS_MORE_TOGGLE_ATTR = 'data-dsh-bots-recruiting-more-toggle'
 export const BOTS_SUMMARY_TOGGLE_ATTR = 'data-dsh-bots-recruiting-summary-toggle'
 export const BOTS_SUMMARY_SETTING_ATTR = 'data-dsh-bots-recruiting-summary-setting'
+export const BOTS_BLOCKER_BANNER_ATTR = 'data-dsh-bots-recruiting-blocker-banner'
+export const BOTS_ZP_BLOCKER_BADGE_ATTR = 'data-dsh-bots-recruiting-zp-blocker-badge'
+export const BOTS_BLOCKER_NOTIFY_SETTING_ATTR = 'data-dsh-bots-recruiting-blocker-notify-setting'
 export const BOTS_MOBILE_RELAY_SETTING_ATTR = 'data-dsh-bots-recruiting-mobile-relay'
 export const BOTS_CLI_UPDATE_ATTR = 'data-dsh-bots-recruiting-cli-update'
 export const BOTS_INCIDENT_REPORT_ATTR = 'data-dsh-bots-recruiting-incident-report'
@@ -967,10 +971,18 @@ export function installBotsPanelCalibrationBridge(
   let summaryHeaderLabel: HTMLSpanElement | null = null
   let summarySettingRow: HTMLDivElement | null = null
   let summarySettingButton: HTMLButtonElement | null = null
+  let blockerNotifySettingRow: HTMLDivElement | null = null
+  let blockerNotifySettingButton: HTMLButtonElement | null = null
+  let blockerBannerEl: HTMLDivElement | null = null
+  let zpBlockerBadgeSpan: HTMLSpanElement | null = null
   let dispatcherSummaryOnly = true
+  let blockerDesktopNotify = true
+  let blockerNotifySaving = false
   let summarySaving = false
   let summaryPrefLoaded = false
   let summaryLastError: string | null = null
+  const activeBlockers = new Map<string, BlockerAlertItem>()
+  const desktopNotifiedIds = new Set<string>()
   let cliUpdateButton: HTMLButtonElement | null = null
   let cliUpdating = false
   let cliStatusHint = '更新四平台 CLI'
@@ -1161,6 +1173,10 @@ export function installBotsPanelCalibrationBridge(
           summaryPrefLoaded = true
           renderAllSummaryToggles()
         }
+        if (typeof prefs?.blockerDesktopNotify === 'boolean' && !blockerNotifySaving) {
+          blockerDesktopNotify = prefs.blockerDesktopNotify
+          renderBlockerNotifyToggle()
+        }
       })
       .catch(() => undefined)
   }
@@ -1195,6 +1211,355 @@ export function installBotsPanelCalibrationBridge(
         summarySaving = false
         renderAllSummaryToggles()
       })
+  }
+
+  const renderBlockerNotifyToggle = () => {
+    if (!blockerNotifySettingButton) return
+    const checkedAttr = blockerDesktopNotify ? 'true' : 'false'
+    if (blockerNotifySettingButton.getAttribute('aria-checked') !== checkedAttr) {
+      blockerNotifySettingButton.setAttribute('aria-checked', checkedAttr)
+    }
+    blockerNotifySettingButton.disabled = blockerNotifySaving
+    const label = blockerNotifySaving ? '保存中…' : blockerDesktopNotify ? '已开启' : '已关闭'
+    if (blockerNotifySettingButton.textContent !== label) {
+      blockerNotifySettingButton.textContent = label
+    }
+    if (blockerDesktopNotify) {
+      blockerNotifySettingButton.style.background = 'rgba(48, 164, 108, 0.16)'
+      blockerNotifySettingButton.style.color = '#30a46c'
+      blockerNotifySettingButton.style.border = '1px solid rgba(48, 164, 108, 0.36)'
+    } else {
+      blockerNotifySettingButton.style.background = 'rgba(138, 144, 155, 0.14)'
+      blockerNotifySettingButton.style.color = 'var(--dshb-muted, #8a909b)'
+      blockerNotifySettingButton.style.border = '1px solid rgba(138, 144, 155, 0.28)'
+    }
+  }
+
+  const toggleBlockerDesktopNotify = () => {
+    if (blockerNotifySaving) return
+    const prev = blockerDesktopNotify
+    const next = !prev
+    blockerDesktopNotify = next
+    if (!options.apiClient.updatePreferences) {
+      renderBlockerNotifyToggle()
+      return
+    }
+    blockerNotifySaving = true
+    renderBlockerNotifyToggle()
+    void options.apiClient
+      .updatePreferences({ blockerDesktopNotify: next })
+      .then((saved) => {
+        if (disposed) return
+        blockerDesktopNotify = saved?.blockerDesktopNotify !== false
+      })
+      .catch(() => {
+        if (disposed) return
+        blockerDesktopNotify = prev
+      })
+      .finally(() => {
+        if (disposed) return
+        blockerNotifySaving = false
+        renderBlockerNotifyToggle()
+      })
+  }
+
+  const isWindowFocusedAndVisible = (): boolean => {
+    if (typeof document === 'undefined') return true
+    if (document.visibilityState === 'hidden') return false
+    if (typeof document.hasFocus === 'function' && !document.hasFocus()) return false
+    return true
+  }
+
+  const isUserActivelyViewingZpChat = (): boolean => {
+    if (!isWindowFocusedAndVisible()) return false
+    if (overlayState.activeView !== 'none') return false
+    const primaryBtn = findPrimaryBotRow(mountedRail)
+    return Boolean(primaryBtn && primaryBtn.getAttribute('data-active') === 'true')
+  }
+
+  const listUnackedBlockers = (): BlockerAlertItem[] =>
+    [...activeBlockers.values()]
+      .filter((item) => !item.resolvedAt && !item.acknowledgedAt)
+      .sort((a, b) => Date.parse(b.occurredAt) - Date.parse(a.occurredAt))
+
+  const acknowledgeAllBlockers = () => {
+    const at = new Date().toISOString()
+    let changed = false
+    for (const item of activeBlockers.values()) {
+      if (!item.resolvedAt && !item.acknowledgedAt) {
+        item.acknowledgedAt = at
+        changed = true
+      }
+    }
+    if (changed) {
+      renderBlockerAlertsUi()
+      void options.apiClient.ackBlockers?.({ all: true }).catch(() => undefined)
+    }
+  }
+
+  const triggerUnfocusedDesktopNotification = (alert: BlockerAlertItem) => {
+    if (!blockerDesktopNotify) return
+    if (isWindowFocusedAndVisible()) return
+    if (desktopNotifiedIds.has(alert.alertId)) return
+    const NotifCtor =
+      typeof window !== 'undefined'
+        ? (window as unknown as { Notification?: typeof Notification }).Notification
+        : undefined
+    if (typeof NotifCtor !== 'function') return
+    desktopNotifiedIds.add(alert.alertId)
+    if (desktopNotifiedIds.size > 200) {
+      const oldest = desktopNotifiedIds.values().next().value
+      if (oldest) desktopNotifiedIds.delete(oldest)
+    }
+    const spawn = () => {
+      try {
+        const notif = new NotifCtor('招聘总控 @zp 发来需处理提醒', {
+          body: `${alert.title} — 点击查看并处理`,
+          tag: alert.fingerprint
+        })
+        notif.onclick = () => {
+          try {
+            window.focus?.()
+          } catch {
+            // Ignore window focus restrictions
+          }
+          acknowledgeAllBlockers()
+          handleReturnToBotChat()
+        }
+      } catch {
+        // Silent downgrade to in-panel banner + red badge
+      }
+    }
+    try {
+      if (NotifCtor.permission === 'granted') {
+        spawn()
+      } else if (NotifCtor.permission === 'default' && typeof NotifCtor.requestPermission === 'function') {
+        void Promise.resolve(NotifCtor.requestPermission())
+          .then((perm) => {
+            if (!disposed && perm === 'granted' && !isWindowFocusedAndVisible()) {
+              spawn()
+            }
+          })
+          .catch(() => undefined)
+      }
+    } catch {
+      // Silent downgrade
+    }
+  }
+
+  const TARGET_VIEW_LABELS: Record<Exclude<EmbeddedRecruitingView, 'none'>, string> = {
+    calibration: '校准台',
+    zhiyu: '知遇',
+    liepin: '猎聘',
+    boss: 'BOSS',
+    zhilian: '智联',
+    '51job': '51job',
+    beisen: '北森',
+    commission: '提成'
+  }
+
+  const renderBlockerAlertsUi = () => {
+    const unacked = listUnackedBlockers()
+    const viewingZp = isUserActivelyViewingZpChat()
+    const hasUiFallback = unacked.some((item) => item.zpDeliveryMode === 'ui_fallback_only')
+
+    // 1. Left rail @zp row unread red badge
+    const primaryBtn = findPrimaryBotRow(mountedRail)
+    if (primaryBtn && unacked.length > 0 && !viewingZp) {
+      if (!zpBlockerBadgeSpan || zpBlockerBadgeSpan.parentElement !== primaryBtn) {
+        zpBlockerBadgeSpan?.remove()
+        const badge = document.createElement('span')
+        badge.setAttribute(BOTS_ZP_BLOCKER_BADGE_ATTR, 'true')
+        badge.style.flex = 'none'
+        badge.style.display = 'inline-flex'
+        badge.style.alignItems = 'center'
+        badge.style.justifyContent = 'center'
+        badge.style.minWidth = '18px'
+        badge.style.height = '18px'
+        badge.style.padding = '0 5px'
+        badge.style.borderRadius = '999px'
+        badge.style.background = '#e5484d'
+        badge.style.color = '#ffffff'
+        badge.style.fontSize = '10.5px'
+        badge.style.fontWeight = '700'
+        badge.style.lineHeight = '1'
+        badge.style.marginLeft = 'auto'
+        badge.style.boxShadow = '0 0 0 2px rgba(229, 72, 77, 0.22)'
+        primaryBtn.append(badge)
+        zpBlockerBadgeSpan = badge
+      }
+      const badgeText = unacked.length > 9 ? '9+' : String(unacked.length)
+      if (zpBlockerBadgeSpan.textContent !== badgeText) {
+        zpBlockerBadgeSpan.textContent = badgeText
+      }
+      zpBlockerBadgeSpan.title = `招聘总控 @zp 有 ${unacked.length} 条需处理提醒`
+    } else if (zpBlockerBadgeSpan) {
+      zpBlockerBadgeSpan.remove()
+      zpBlockerBadgeSpan = null
+    }
+
+    // 2. Non-intrusive top sticky banner inside mountedContentPane (zIndex: 45 > overlay zIndex: 30)
+    const shouldShowBanner = Boolean(mountedContentPane && unacked.length > 0 && (!viewingZp || hasUiFallback))
+    if (!shouldShowBanner) {
+      if (blockerBannerEl) {
+        blockerBannerEl.remove()
+        blockerBannerEl = null
+      }
+      return
+    }
+    const contentPane = mountedContentPane!
+    const topAlert = unacked[0]
+    if (!blockerBannerEl || blockerBannerEl.parentElement !== contentPane) {
+      blockerBannerEl?.remove()
+      const banner = document.createElement('div')
+      banner.setAttribute(BOTS_BLOCKER_BANNER_ATTR, 'true')
+      banner.setAttribute('role', 'status')
+      banner.style.position = 'absolute'
+      banner.style.top = '10px'
+      banner.style.left = '16px'
+      banner.style.right = '16px'
+      banner.style.zIndex = '45'
+      banner.style.display = 'flex'
+      banner.style.alignItems = 'center'
+      banner.style.gap = '10px'
+      banner.style.padding = '8px 12px'
+      banner.style.borderRadius = '10px'
+      banner.style.background = 'var(--dshb-layer1, #1f1b18)'
+      banner.style.border = '1px solid rgba(229, 72, 77, 0.55)'
+      banner.style.boxShadow = '0 6px 20px rgba(0, 0, 0, 0.22)'
+      banner.style.color = 'var(--dshb-primary, #f5f5f7)'
+      banner.style.fontSize = '12.5px'
+      banner.style.lineHeight = '1.4'
+      banner.style.setProperty('-webkit-app-region', 'no-drag')
+      contentPane.append(banner)
+      blockerBannerEl = banner
+    }
+
+    const digest = `${topAlert.alertId}:${unacked.length}:${topAlert.title}:${topAlert.targetView ?? ''}`
+    if (blockerBannerEl.getAttribute('data-alert-digest') === digest) {
+      return
+    }
+    blockerBannerEl.setAttribute('data-alert-digest', digest)
+    while (blockerBannerEl.firstChild) {
+      blockerBannerEl.removeChild(blockerBannerEl.firstChild)
+    }
+
+    const dot = document.createElement('span')
+    dot.style.width = '8px'
+    dot.style.height = '8px'
+    dot.style.borderRadius = '999px'
+    dot.style.background = '#e5484d'
+    dot.style.flex = 'none'
+
+    const textWrap = document.createElement('div')
+    textWrap.style.flex = '1'
+    textWrap.style.minWidth = '0'
+    textWrap.style.overflow = 'hidden'
+    textWrap.style.textOverflow = 'ellipsis'
+    textWrap.style.whiteSpace = 'nowrap'
+    const countSuffix = unacked.length > 1 ? `（共 ${unacked.length} 条）` : ''
+    textWrap.textContent = `招聘总控 @zp 发来需处理提醒：${topAlert.title}${countSuffix}`
+    textWrap.title = `${topAlert.summary}\n${topAlert.recommendedAction}`
+
+    const goZpBtn = document.createElement('button')
+    goZpBtn.type = 'button'
+    goZpBtn.setAttribute('data-dsh-bots-recruiting-blocker-open-zp', 'true')
+    goZpBtn.textContent = '查看 @zp'
+    goZpBtn.style.flex = 'none'
+    goZpBtn.style.padding = '4px 10px'
+    goZpBtn.style.borderRadius = '6px'
+    goZpBtn.style.border = 'none'
+    goZpBtn.style.background = '#e5484d'
+    goZpBtn.style.color = '#ffffff'
+    goZpBtn.style.fontSize = '11.5px'
+    goZpBtn.style.fontWeight = '600'
+    goZpBtn.style.cursor = 'pointer'
+    goZpBtn.addEventListener('click', (ev) => {
+      ev.stopPropagation()
+      acknowledgeAllBlockers()
+      handleReturnToBotChat()
+    })
+
+    blockerBannerEl.append(dot, textWrap, goZpBtn)
+
+    if (
+      topAlert.targetView &&
+      topAlert.targetView !== overlayState.activeView &&
+      topAlert.targetView in TARGET_VIEW_LABELS
+    ) {
+      const targetView = topAlert.targetView
+      const jumpBtn = document.createElement('button')
+      jumpBtn.type = 'button'
+      jumpBtn.setAttribute('data-dsh-bots-recruiting-blocker-jump-view', targetView)
+      jumpBtn.textContent = `去 ${TARGET_VIEW_LABELS[targetView]} 处理`
+      jumpBtn.style.flex = 'none'
+      jumpBtn.style.padding = '4px 9px'
+      jumpBtn.style.borderRadius = '6px'
+      jumpBtn.style.border = '1px solid rgba(229, 72, 77, 0.45)'
+      jumpBtn.style.background = 'transparent'
+      jumpBtn.style.color = 'inherit'
+      jumpBtn.style.fontSize = '11.5px'
+      jumpBtn.style.fontWeight = '600'
+      jumpBtn.style.cursor = 'pointer'
+      jumpBtn.addEventListener('click', (ev) => {
+        ev.stopPropagation()
+        setActiveView(targetView)
+      })
+      blockerBannerEl.append(jumpBtn)
+    }
+
+    const closeBtn = document.createElement('button')
+    closeBtn.type = 'button'
+    closeBtn.setAttribute('data-dsh-bots-recruiting-blocker-dismiss', 'true')
+    closeBtn.setAttribute('aria-label', '收起提醒')
+    closeBtn.textContent = '×'
+    closeBtn.style.flex = 'none'
+    closeBtn.style.width = '22px'
+    closeBtn.style.height = '22px'
+    closeBtn.style.borderRadius = '6px'
+    closeBtn.style.border = 'none'
+    closeBtn.style.background = 'transparent'
+    closeBtn.style.color = 'var(--dshb-muted, #8a909b)'
+    closeBtn.style.fontSize = '15px'
+    closeBtn.style.lineHeight = '1'
+    closeBtn.style.cursor = 'pointer'
+    closeBtn.addEventListener('click', (ev) => {
+      ev.stopPropagation()
+      acknowledgeAllBlockers()
+    })
+    blockerBannerEl.append(closeBtn)
+  }
+
+  const handleIncomingBlockerAlert = (alert: BlockerAlertItem, isInitialHydration = false) => {
+    if (!alert || typeof alert.alertId !== 'string' || alert.resolvedAt) return
+    const isNew = !activeBlockers.has(alert.alertId)
+    activeBlockers.set(alert.alertId, alert)
+    if (isUserActivelyViewingZpChat() && alert.zpDeliveryMode !== 'ui_fallback_only') {
+      alert.acknowledgedAt = new Date().toISOString()
+      void options.apiClient.ackBlockers?.({ alertId: alert.alertId }).catch(() => undefined)
+    }
+    renderBlockerAlertsUi()
+    if (isNew && !isInitialHydration && !alert.acknowledgedAt) {
+      triggerUnfocusedDesktopNotification(alert)
+    }
+  }
+
+  const handleResolvedBlockerEvent = (payload: { alertId?: string; fingerprint?: string }) => {
+    let changed = false
+    if (payload.alertId && activeBlockers.delete(payload.alertId)) {
+      changed = true
+    }
+    if (payload.fingerprint) {
+      for (const [id, item] of activeBlockers.entries()) {
+        if (item.fingerprint === payload.fingerprint) {
+          activeBlockers.delete(id)
+          changed = true
+        }
+      }
+    }
+    if (changed) {
+      renderBlockerAlertsUi()
+    }
   }
 
   /**
@@ -1751,12 +2116,21 @@ export function installBotsPanelCalibrationBridge(
       summarySettingRow?.remove()
       summarySettingRow = null
       summarySettingButton = null
+      blockerNotifySettingRow?.remove()
+      blockerNotifySettingRow = null
+      blockerNotifySettingButton = null
       return
     }
-    if (summarySettingRow && summarySettingRow.parentElement === chatSection) {
+    if (
+      summarySettingRow &&
+      summarySettingRow.parentElement === chatSection &&
+      blockerNotifySettingRow &&
+      blockerNotifySettingRow.parentElement === chatSection
+    ) {
       return
     }
     summarySettingRow?.remove()
+    blockerNotifySettingRow?.remove()
 
     const row = document.createElement('div')
     row.setAttribute(BOTS_SUMMARY_SETTING_ATTR, 'true')
@@ -1807,7 +2181,60 @@ export function installBotsPanelCalibrationBridge(
     chatSection.append(row)
     summarySettingRow = row
     summarySettingButton = toggleBtn
+
+    // Mirror「卡点切出桌面通知」right beneath「总控统一回复」
+    const notifyRow = document.createElement('div')
+    notifyRow.setAttribute(BOTS_BLOCKER_NOTIFY_SETTING_ATTR, 'true')
+    notifyRow.style.display = 'flex'
+    notifyRow.style.alignItems = 'center'
+    notifyRow.style.gap = '14px'
+    notifyRow.style.marginTop = '12px'
+    notifyRow.style.paddingTop = '12px'
+    notifyRow.style.borderTop = '1px solid var(--dshb-border1, rgba(255, 255, 255, 0.08))'
+
+    const notifyLeft = document.createElement('div')
+    notifyLeft.style.flex = '1'
+    notifyLeft.style.minWidth = '0'
+
+    const notifyTitle = document.createElement('div')
+    notifyTitle.textContent = '卡点切出桌面通知'
+    notifyTitle.style.fontWeight = '600'
+    notifyTitle.style.fontSize = '13px'
+
+    const notifyHint = document.createElement('div')
+    notifyHint.textContent =
+      '仅在您切换到其他应用（窗口失焦）且 @zp 发来需处理卡点提醒时弹出系统通知，在 DSH 内操作时不打扰。'
+    notifyHint.style.fontSize = '11.5px'
+    notifyHint.style.color = 'var(--dshb-faint, #8a909b)'
+    notifyHint.style.lineHeight = '1.5'
+    notifyHint.style.marginTop = '2px'
+
+    notifyLeft.append(notifyTitle, notifyHint)
+
+    const notifyToggleBtn = document.createElement('button')
+    notifyToggleBtn.type = 'button'
+    notifyToggleBtn.setAttribute('role', 'switch')
+    notifyToggleBtn.setAttribute('data-dsh-bots-recruiting-blocker-notify-btn', 'true')
+    notifyToggleBtn.style.flex = 'none'
+    notifyToggleBtn.style.padding = '4px 12px'
+    notifyToggleBtn.style.borderRadius = '999px'
+    notifyToggleBtn.style.fontSize = '12px'
+    notifyToggleBtn.style.fontWeight = '600'
+    notifyToggleBtn.style.cursor = 'pointer'
+    notifyToggleBtn.style.whiteSpace = 'nowrap'
+    notifyToggleBtn.style.setProperty('-webkit-app-region', 'no-drag')
+    notifyToggleBtn.addEventListener('click', (ev) => {
+      ev.stopPropagation()
+      toggleBlockerDesktopNotify()
+    })
+
+    notifyRow.append(notifyLeft, notifyToggleBtn)
+    chatSection.append(notifyRow)
+    blockerNotifySettingRow = notifyRow
+    blockerNotifySettingButton = notifyToggleBtn
+
     renderAllSummaryToggles()
+    renderBlockerNotifyToggle()
     refreshSummaryPref()
   }
 
@@ -2042,11 +2469,35 @@ export function installBotsPanelCalibrationBridge(
       tasks.push(refreshCommissionStatus(false))
     }
 
+    if (options.apiClient.getActiveBlockers) {
+      tasks.push(
+        options.apiClient
+          .getActiveBlockers()
+          .then((res) => {
+            if (disposed) return
+            const liveIds = new Set<string>()
+            for (const item of res?.items ?? []) {
+              if (!item.resolvedAt) {
+                liveIds.add(item.alertId)
+                handleIncomingBlockerAlert(item, true)
+              }
+            }
+            for (const existingId of [...activeBlockers.keys()]) {
+              if (!liveIds.has(existingId)) {
+                activeBlockers.delete(existingId)
+              }
+            }
+          })
+          .catch(() => undefined)
+      )
+    }
+
     await Promise.all(tasks)
     if (!disposed) {
       renderBadgeAndDots()
       renderBeisenHeaderPill()
       renderCommissionHeaderPill()
+      renderBlockerAlertsUi()
     }
   }
 
@@ -2071,6 +2522,7 @@ export function installBotsPanelCalibrationBridge(
       btn.setAttribute('data-active', view === nextView ? 'true' : 'false')
     }
     emitOverlayState()
+    renderBlockerAlertsUi()
     if (isOpen) {
       void refreshLiveStatuses()
     }
@@ -2123,6 +2575,13 @@ export function installBotsPanelCalibrationBridge(
     summarySettingRow?.remove()
     summarySettingRow = null
     summarySettingButton = null
+    blockerNotifySettingRow?.remove()
+    blockerNotifySettingRow = null
+    blockerNotifySettingButton = null
+    blockerBannerEl?.remove()
+    blockerBannerEl = null
+    zpBlockerBadgeSpan?.remove()
+    zpBlockerBadgeSpan = null
     cliUpdateButton?.remove()
     cliUpdateButton = null
     incidentReportButton?.remove()
@@ -2178,6 +2637,7 @@ export function installBotsPanelCalibrationBridge(
       syncCommissionBotUi(contentPane)
       syncBeisenBotUi(contentPane)
       syncNewBotCommissionTemplateChip()
+      renderBlockerAlertsUi()
       applyBotsPanelWindowDrag(panel, rail)
       return
     }
@@ -2551,6 +3011,14 @@ export function installBotsPanelCalibrationBridge(
           setActiveView('none')
         }
       }
+      const primaryBtn = findPrimaryBotRow(mountedRail)
+      if (primaryBtn && (target === primaryBtn || primaryBtn.contains(target))) {
+        acknowledgeAllBlockers()
+      } else {
+        window.setTimeout(() => {
+          if (!disposed) renderBlockerAlertsUi()
+        }, 0)
+      }
     }
     rail.addEventListener('click', railClickListener, true)
 
@@ -2563,6 +3031,7 @@ export function installBotsPanelCalibrationBridge(
     syncCommissionBotUi(contentPane)
     syncBeisenBotUi(contentPane)
     syncNewBotCommissionTemplateChip()
+    renderBlockerAlertsUi()
     refreshSummaryPref()
     void refreshLiveStatuses()
   }
@@ -2610,7 +3079,7 @@ export function installBotsPanelCalibrationBridge(
     if (!el) return false
     return Boolean(
       el.closest(
-        `[${BOTS_SUMMARY_TOGGLE_ATTR}], [${BOTS_SUMMARY_SETTING_ATTR}], [${BOTS_MOBILE_RELAY_SETTING_ATTR}], [${BOTS_MORE_TOGGLE_ATTR}], [${BOTS_CLI_UPDATE_ATTR}], [${BOTS_INCIDENT_REPORT_ATTR}], [${BOTS_INCIDENT_MODAL_ATTR}], [${BOTS_CALIBRATION_PANE_ATTR}], [${BOTS_COMMISSION_HEADER_ATTR}], [${BOTS_COMMISSION_CONNECTIONS_ATTR}], [${BOTS_COMMISSION_TEMPLATE_ATTR}], [${BOTS_BEISEN_HEADER_ATTR}], [${BOTS_BEISEN_CONNECTIONS_ATTR}]`
+        `[${BOTS_SUMMARY_TOGGLE_ATTR}], [${BOTS_SUMMARY_SETTING_ATTR}], [${BOTS_BLOCKER_BANNER_ATTR}], [${BOTS_ZP_BLOCKER_BADGE_ATTR}], [${BOTS_BLOCKER_NOTIFY_SETTING_ATTR}], [${BOTS_MOBILE_RELAY_SETTING_ATTR}], [${BOTS_MORE_TOGGLE_ATTR}], [${BOTS_CLI_UPDATE_ATTR}], [${BOTS_INCIDENT_REPORT_ATTR}], [${BOTS_INCIDENT_MODAL_ATTR}], [${BOTS_CALIBRATION_PANE_ATTR}], [${BOTS_COMMISSION_HEADER_ATTR}], [${BOTS_COMMISSION_CONNECTIONS_ATTR}], [${BOTS_COMMISSION_TEMPLATE_ATTR}], [${BOTS_BEISEN_HEADER_ATTR}], [${BOTS_BEISEN_CONNECTIONS_ATTR}]`
       )
     )
   }
@@ -2633,6 +3102,39 @@ export function installBotsPanelCalibrationBridge(
   if (eventsUrl && typeof EventSource !== 'undefined') {
     try {
       const es = new EventSource(eventsUrl)
+      es.addEventListener('snapshot', (event: Event) => {
+        try {
+          const snap = JSON.parse(String((event as MessageEvent).data || '{}')) as {
+            activeBlockers?: BlockerAlertItem[]
+          }
+          if (Array.isArray(snap?.activeBlockers)) {
+            for (const item of snap.activeBlockers) {
+              handleIncomingBlockerAlert(item, true)
+            }
+          }
+        } catch {
+          // Ignore malformed snapshot
+        }
+      })
+      es.addEventListener('blocker_alert', (event: Event) => {
+        try {
+          const item = JSON.parse(String((event as MessageEvent).data || '{}')) as BlockerAlertItem
+          handleIncomingBlockerAlert(item, false)
+        } catch {
+          // Ignore malformed blocker_alert payload
+        }
+      })
+      es.addEventListener('blocker_resolved', (event: Event) => {
+        try {
+          const payload = JSON.parse(String((event as MessageEvent).data || '{}')) as {
+            alertId?: string
+            fingerprint?: string
+          }
+          handleResolvedBlockerEvent(payload)
+        } catch {
+          // Ignore malformed blocker_resolved payload
+        }
+      })
       es.addEventListener('batch_update', () => {
         void refreshLiveStatuses()
       })
@@ -2672,6 +3174,11 @@ export function installBotsPanelCalibrationBridge(
   const handleWindowFocusOrVisible = () => {
     if (disposed || !mountedPanel) return
     if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return
+    if (isUserActivelyViewingZpChat()) {
+      acknowledgeAllBlockers()
+    } else {
+      renderBlockerAlertsUi()
+    }
     // Never re-trigger commission probes on window focus while keychain access is circuit-broken
     // (dismissing a macOS SecurityAgent modal itself returns focus to the Electron window).
     if (commissionStatusCache?.keychainGuard?.blocked) return

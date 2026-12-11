@@ -58,6 +58,7 @@ import {
   type LiveJobDiscoveryItem
 } from './services/job-prompt-store.js'
 import { IncidentReporter } from './services/incident-reporter.js'
+import type { SpecialistBlockerWatcher } from './services/specialist-blocker-watcher.js'
 import { MobileRelayError, MobileRelayService } from './services/mobile-relay-service.js'
 import type { CommandExecutor, NodeCliRunner } from './services/node-cli-runner.js'
 import { redactSecrets } from './services/secret-store.js'
@@ -107,6 +108,7 @@ export interface RecruitingHttpRouterDependencies {
   dingtalkHmService?: DingTalkHmService
   mobileRelayService?: MobileRelayService
   incidentReporter?: IncidentReporter
+  blockerWatcher?: SpecialistBlockerWatcher
   diagnosticsExecutor?: CommandExecutor
 }
 
@@ -1147,6 +1149,9 @@ export function createRecruitingHttpRouter(
                 : parsed.mode === 'release_human_takeover'
                   ? await coordinator.releaseHumanTakeover(platform, accountId)
                   : await coordinator.switchMode(platform, parsed.mode, accountId)
+          if (parsed.mode === 'resume_after_intervention' || parsed.mode === 'ai_running') {
+            deps.blockerWatcher?.markPlatformRecovered(platform, accountId)
+          }
           return jsonOk({ ok: true, data: status })
         }
 
@@ -1168,6 +1173,7 @@ export function createRecruitingHttpRouter(
             snapshot: parsed.snapshot,
             accountId
           })
+          deps.blockerWatcher?.markPlatformRecovered(platform, accountId)
           return jsonOk({ ok: true, data: result })
         }
 
@@ -1947,21 +1953,31 @@ export function createRecruitingHttpRouter(
 
         if (method === 'GET' && cleanPath === '/api/recruiting/preferences') {
           const cfg = await configStore.getConfig()
-          const prefs = { dispatcherSummaryOnly: cfg.dispatcherSummaryOnly }
+          const prefs = {
+            dispatcherSummaryOnly: cfg.dispatcherSummaryOnly,
+            blockerDesktopNotify: cfg.blockerDesktopNotify !== false
+          }
           return jsonOk({ ok: true, data: prefs, ...prefs })
         }
 
         if (method === 'PATCH' && cleanPath === '/api/recruiting/preferences') {
           const bodySchema = z.object({
-            dispatcherSummaryOnly: z.boolean().optional()
+            dispatcherSummaryOnly: z.boolean().optional(),
+            blockerDesktopNotify: z.boolean().optional()
           })
           const parsed = bodySchema.parse(req.body ?? {})
           const updated = await configStore.updateConfig({
             ...(parsed.dispatcherSummaryOnly !== undefined
               ? { dispatcherSummaryOnly: parsed.dispatcherSummaryOnly }
+              : {}),
+            ...(parsed.blockerDesktopNotify !== undefined
+              ? { blockerDesktopNotify: parsed.blockerDesktopNotify }
               : {})
           })
-          const prefs = { dispatcherSummaryOnly: updated.dispatcherSummaryOnly }
+          const prefs = {
+            dispatcherSummaryOnly: updated.dispatcherSummaryOnly,
+            blockerDesktopNotify: updated.blockerDesktopNotify !== false
+          }
           return jsonOk({ ok: true, data: prefs, ...prefs })
         }
 
@@ -2084,6 +2100,33 @@ export function createRecruitingHttpRouter(
           const parsed = bodySchema.parse(req.body ?? {})
           const result = await incidentReporter.reportManual(parsed)
           return jsonOk({ ok: true, data: result, ...result })
+        }
+
+        // 29. Active Specialist Blocker Alerts (`/api/recruiting/blockers/*`, owner-only)
+        if (method === 'GET' && cleanPath === '/api/recruiting/blockers/active') {
+          const items = deps.blockerWatcher?.listActiveAlerts() ?? []
+          return jsonOk({ ok: true, data: { items }, items })
+        }
+
+        if (method === 'POST' && cleanPath === '/api/recruiting/blockers/ack') {
+          const bodySchema = z
+            .object({
+              alertId: z.string().min(1).max(128).optional(),
+              all: z.boolean().optional()
+            })
+            .default({})
+          const parsed = bodySchema.parse(req.body ?? {})
+          const acknowledged =
+            parsed.all || !parsed.alertId
+              ? (deps.blockerWatcher?.ackAllAlerts() ?? 0)
+              : deps.blockerWatcher?.ackAlert(parsed.alertId)
+                ? 1
+                : 0
+          return jsonOk({
+            ok: true,
+            data: { acknowledged },
+            acknowledged
+          })
         }
 
         return jsonError(404, 'ROUTE_NOT_FOUND', `未匹配路由：${method} ${cleanPath}`)

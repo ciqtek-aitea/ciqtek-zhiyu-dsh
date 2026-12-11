@@ -546,6 +546,8 @@ export interface RecruitingPluginConfig {
   liepinSessionPath: string
   /** 是否强制由招聘总控 @zp 统一汇总回复（开启后禁止专员直接气泡回复用户，默认 true） */
   dispatcherSummaryOnly: boolean
+  /** 当 DSH 窗口失焦且存在 @zp 活跃卡点提醒时，是否弹出 macOS 原生系统通知（默认 true） */
+  blockerDesktopNotify?: boolean
   /** 四平台多账号槽位配置（缺失时自动无损映射为每平台唯一 default 主槽位） */
   channelAccounts?: ChannelAccountsConfigMap
 }
@@ -1444,3 +1446,65 @@ export interface BeisenInterviewWatchRecord {
   lastSummaryDigest: string | null
   updatedAt: string
 }
+
+export type BlockerSourceKind =
+  | 'ticket_blocked'
+  | 'ticket_question'
+  | 'ticket_failed'
+  | 'ticket_retry_warning'
+  | 'ticket_stalled'
+  | 'ticket_silent_text'
+  | 'tool_blocker'
+  | 'platform_stop'
+  | 'write_lock_stuck'
+
+export type BlockerSeverity = 'urgent' | 'action_required'
+
+export type BlockerTargetView =
+  | 'liepin'
+  | 'boss'
+  | 'zhilian'
+  | '51job'
+  | 'beisen'
+  | 'zhiyu'
+  | 'calibration'
+
+export type BlockerDeliveryMode =
+  | 'native_healthy'
+  | 'watcher_injected'
+  | 'ui_fallback_only'
+  | 'pending'
+
+export interface BlockerAlertItem {
+  alertId: string
+  fingerprint: string
+  source: BlockerSourceKind
+  severity: BlockerSeverity
+  platform: PlatformId | 'beisen' | 'zhiyu' | null
+  accountSlotId?: string | null
+  accountLabel?: string | null
+  specialistHandle?: string | null
+  ticketId?: string | null
+  errorCode?: string | null
+  title: string
+  summary: string
+  recommendedAction: string
+  targetView?: BlockerTargetView | null
+  occurredAt: string
+  acknowledgedAt?: string | null
+  resolvedAt?: string | null
+  zpNotifiedAt?: string | null
+  zpDeliveryMode: BlockerDeliveryMode
+}
+
+export type BlockerSseEvent =
+  | {
+      type: 'blocker_alert'
+      alert: BlockerAlertItem
+    }
+  | {
+      type: 'blocker_resolved'
+      alertId: string
+      fingerprint: string
+      resolvedAt: string
+    }

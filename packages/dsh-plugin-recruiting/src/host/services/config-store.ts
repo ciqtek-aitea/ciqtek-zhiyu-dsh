@@ -196,7 +196,8 @@ export class ConfigStore {
       deviceId: `dsh-wb-${randomUUID()}`,
       deviceName: hostname,
       liepinSessionPath: this.defaultLiepinSessionPath,
-      dispatcherSummaryOnly: true
+      dispatcherSummaryOnly: true,
+      blockerDesktopNotify: true
     }
   }
 
@@ -239,6 +240,10 @@ export class ConfigStore {
           typeof parsed.dispatcherSummaryOnly === 'boolean'
             ? parsed.dispatcherSummaryOnly
             : defaults.dispatcherSummaryOnly,
+        blockerDesktopNotify:
+          typeof parsed.blockerDesktopNotify === 'boolean'
+            ? parsed.blockerDesktopNotify
+            : defaults.blockerDesktopNotify,
         ...(parsed.channelAccounts !== undefined
           ? {
               channelAccounts: channelAccountsConfigMapSchema.safeParse(parsed.channelAccounts)

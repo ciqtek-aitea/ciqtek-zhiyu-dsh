@@ -23,6 +23,7 @@ import type {
   DshLlmServiceLike,
   DshSettingsServiceLike
 } from './services/job-prompt-generator.js'
+import type { DshSessionControllerLike } from './services/specialist-blocker-watcher.js'
 import type { SourcingActivityHandle } from './services/capture-batch-store.js'
 import type { BeisenWorkflowGroup } from './services/beisen-service.js'
 import { BeisenWebProtocolError } from './services/beisen-web-quark.js'
@@ -222,6 +223,7 @@ export interface DshCordisContext {
   readonly llm?: DshLlmServiceLike
   readonly settings?: DshSettingsServiceLike
   readonly agents?: DshAgentsServiceLike
+  readonly sessionController?: DshSessionControllerLike
   readonly logger?: {
     info?: (...args: unknown[]) => void
     warn?: (...args: unknown[]) => void
@@ -277,11 +279,13 @@ const RECRUITING_SYSTEM_PROMPT_BASE = [
 
 export function buildRecruitingSystemPrompt(dispatcherSummaryOnly: boolean): string {
   const modeLine = dispatcherSummaryOnly
-    ? '9. 总控统一回复模式（当前实时状态：已开启 —— 最高优先级，覆盖人设与技能里的默认表述）：每次调用 `bot_send_message` 派新任务给任何专员（哪怕只派 1 位）一律必须显式传入 `report_to: "me"`，禁止专员直接气泡回复用户；多路并行未齐前静默输出 `NO_REPLY`，收齐专员内部汇报后统一由招聘总控 `@zp` 用极简 HR 业务人话总结回复给用户。'
-    : '9. 总控统一回复模式（当前实时状态：已关闭 —— 最高优先级，覆盖人设与技能里的默认表述）：用户已主动关闭「总控统一回复」，本次调用 `bot_send_message` 派新任务给任何专员时**禁止传 `report_to: "me"`**，必须省略 `report_to`（或显式传 `report_to: "thread"`），让对应专员完成后直接把结果回复在对话里，总控发完简短派单说明后结束本轮即可。'
+    ? '9. 总控统一回复模式（当前实时状态：已开启 —— 最高优先级，覆盖人设与技能里的默认表述）：每次调用 `bot_send_message` 派新任务给任何专员（哪怕只派 1 位）一律必须显式传入 `report_to: "me"`，禁止专员直接气泡回复用户；常规 `progress` 与多路并行未齐时的部分 `done` 仍可静默输出 `NO_REPLY`，收齐后再统一由招聘总控 `@zp` 用极简 HR 业务人话总结回复给用户。**【卡点熔断特权（绝对高于等齐汇总，严禁输出 `NO_REPLY`）】**：凡收到任意专员的 `status: "blocked"`、`status: "question"`、任务失败/卡死、或系统注入的 `[URGENT_BLOCKER_ESCALATION]` 提醒（含任何平台风控/安全验证墙/登录态失效/写锁阻塞/额度耗尽/网络或工具失败/需用户拍板决策），**一律严禁输出 `NO_REPLY`、严禁等待其他并行专员跑完**！必须本轮秒级打断，立即在当前活跃主会话用 3~5 行醒目 HR 业务人话主动向用户发出独立提醒（写清：① 哪平台/哪账号出了什么卡点；② 已完成进度是否保底；③ 需要 HR 做什么操作，同时说明其他并行平台正常推进不受影响）。'
+    : '9. 总控统一回复模式（当前实时状态：已关闭 —— 最高优先级，覆盖人设与技能里的默认表述）：用户已主动关闭「总控统一回复」，本次调用 `bot_send_message` 派新任务给任何专员时**禁止传 `report_to: "me"`**，必须省略 `report_to`（或显式传 `report_to: "thread"`），让对应专员完成后直接把结果回复在对话里，总控发完简短派单说明后结束本轮即可。**【卡点熔断特权】**：凡收到系统注入的 `[URGENT_BLOCKER_ESCALATION]` 兜底卡点提醒或专员 `blocked`/`question`/任务失败汇报，总控仍须严禁输出 `NO_REPLY`，立即在当前活跃主会话用极简 HR 业务人话提醒用户。'
   const antiRiskLine =
     '10. 仿人类单账号单线寻聘防风控与禁发岗铁律（代码级与手册双硬约束）：(a) 同一账号单线串行、同平台不同账号完全独立可并行：同一个招聘账号（`platform:accountId`）一次只推进 1 个岗位或 1 条操作线（严禁对同一账号并行调用多个工具或并发跑搜索+聊天，严禁使用 `&`/`xargs -P`/`parallel`/后台进程并发跑同一账号 CLI），而同一平台的不同账号拥有完全独立的会话/锁/工作区，互不阻塞且可并行调度；(b) 面对多岗位或高配额需求（如 13 岗各打招呼 20 次），必须按「单岗单轮小批次」拆分（单轮读简历 ≤15 份、打招呼 ≤10~15 人），每轮完成后先向 HR 汇报再推进下一轮（智联“零遗漏硬见底”指跨轮断点续翻，单轮仍严守串行与合理批次节奏）；(c) 全面禁止四平台岗位写操作（e1992）：严禁 AI Bot 在猎聘、BOSS直聘、智联招聘、前程无忧执行任何岗位创建/建草稿、发布、上线、下架、修改、复制、重开或删除操作（仅允许只读查岗），若用户提出发岗/改岗/上下架请求必须明确拒绝并引导用户自行在对应招聘平台或左侧内嵌平台页签手动操作；(d) 触发任何风控/安全验证（`ACCOUNT_ON_HOLD` / `*_RISK_BLOCKED` / `*_PLATFORM_PAUSED` / `PLATFORM_STOPPED`）立即 0 重试硬停当前故障账号（不影响同平台其他正常账号），严禁尝试任何 `clear-hold` / `clear-stop` / 删改 `platform-stop.json`、`account-sessions/*.state.json`、`last-request.json` 或操作 SQLite `holds` 等自解绕过命令，严禁写 bash `sleep` / `for` 循环脚本绕过原生工具节拍器。'
-  return [...RECRUITING_SYSTEM_PROMPT_BASE, modeLine, antiRiskLine].join('\n')
+  const specialistBlockerLine =
+    '11. 子专员卡点即时上报铁律（绝不静默停摆、绝不只吐普通文本）：各平台子专员（`@boss` / `@zhilian` / `@liepin` / `@job51` / `@beisen`）在工单会话中执行任务时，凡遇任何平台风控（安全验证墙/滑块/验证码/限流/暂停锁）、平台琐事（登录态失效/残留写锁 `account.lock`/未决写操作/额度耗尽/工具报错/网络失败）或需要用户拍板的业务决策（多账号歧义/重名面试官/缺附件原件是否先推/北森 HITL-2 外发确认），一律立即 0 重试停手并第一时间调用 `bot_send_message`（省略 `to`，必传 `status: "blocked"` 或 `status: "question"`）向 `@zp` 汇报（3 要素：哪平台哪账号卡在哪 / 已完成进度保底 / 需要 HR 做什么）；工单会话纯文本任何人都看不到，严禁只输出纯文本结束回合！'
+  return [...RECRUITING_SYSTEM_PROMPT_BASE, modeLine, antiRiskLine, specialistBlockerLine].join('\n')
 }
 
 export const RECRUITING_SYSTEM_PROMPT = buildRecruitingSystemPrompt(true)
@@ -6672,6 +6676,13 @@ export function createRecruitingDshTools(
             errorName: errorObj?.name ?? null,
             details: errorObj?.details ?? errorObj?.cause
           })
+          host.blockerWatcher.observeToolOrCliBlocker({
+            sessionId,
+            toolName: spec.name,
+            platform: argPlat ?? null,
+            errorCode: errorObj?.code ?? (errorObj?.name === 'ToolArgsError' ? 'TOOL_ARGS_ERROR' : null),
+            errorMessage: errorObj?.message ?? String(err)
+          })
           throw err
         }
       }
@@ -6713,6 +6724,8 @@ export async function apply(
   let activeLlm: DshLlmServiceLike | null = null
   let activeSettings: DshSettingsServiceLike | null = null
   let activeAgents: DshAgentsServiceLike | null = null
+  let activeSessionController: DshSessionControllerLike | null = null
+  const activeDingTalkHmSessions = new Set<string>()
 
   const host = createRecruitingHostPlugin({
     ...config,
@@ -6724,7 +6737,13 @@ export async function apply(
     nodeBinaryPath: resolveDefaultNodeBinaryPath(config.nodeBinaryPath),
     getLlm: config.getLlm ?? (() => activeLlm),
     getSettings: config.getSettings ?? (() => activeSettings),
-    getAgents: config.getAgents ?? (() => activeAgents)
+    getAgents: config.getAgents ?? (() => activeAgents),
+    getSessionController: config.getSessionController ?? (() => activeSessionController),
+    blockerWatcherOptions: {
+      isDingTalkHmSession: (sid) => activeDingTalkHmSessions.has(sid),
+      logger: ctx.logger,
+      ...(config.blockerWatcherOptions ?? {})
+    }
   })
 
   host.coordinator.setPlatformMutexQueuedHook((event) => {
@@ -6763,6 +6782,17 @@ export async function apply(
         if (activeAgents === agents) activeAgents = null
       }
     }, 'recruiting: bind ctx.agents')
+  })
+
+  ctx.inject(['sessionController'], (ctrlCtx) => {
+    const controller = ctrlCtx.sessionController
+    if (!controller) return
+    ctrlCtx.effect(() => {
+      activeSessionController = controller
+      return () => {
+        if (activeSessionController === controller) activeSessionController = null
+      }
+    }, 'recruiting: bind ctx.sessionController')
   })
 
   // Always synchronize configured account slots synchronously so ctx.tools.guard registers in tick 0
@@ -6837,6 +6867,7 @@ export async function apply(
     host.beisenService.interviewReadback.startScheduler()
     ctx.effect(() => () => host.beisenService.dispose(), 'recruiting.beisen.scheduler')
     host.incidentReporter.start()
+    host.blockerWatcher.start()
     await host.talentPoolStore.hydrateFromLiepinLedgerAndRounds().catch(() => undefined)
   }
 
@@ -6853,7 +6884,6 @@ export async function apply(
 
   // 2. Register monotonic hard guard (`ctx.tools.guard`) — cannot be overridden by downstream plugins
   const domainResolver = host.commissionRuntimeManager.getDomainResolver()
-  const activeDingTalkHmSessions = new Set<string>()
 
   const isActiveDingTalkHmExec = (exec: DshToolExecution, sessionId: string | null): boolean => {
     if (sessionId && activeDingTalkHmSessions.has(sessionId)) return true
@@ -7571,8 +7601,22 @@ export async function apply(
                 'risk_or_auth'
               )
               .catch(() => undefined)
+            host.blockerWatcher.observeToolOrCliBlocker({
+              sessionId: trackedSessionId ?? extractSessionIdFromExec(exec),
+              toolName: exec?.name,
+              platform: inferredPlatform,
+              errorCode: sig.code || 'PLATFORM_RISK_OR_STOP',
+              errorMessage: sig.chineseReason || resultText.slice(0, 300)
+            })
             return
           }
+          host.blockerWatcher.observeToolOrCliBlocker({
+            sessionId: trackedSessionId ?? extractSessionIdFromExec(exec),
+            toolName: exec?.name,
+            platform: inferredPlatform,
+            errorCode: sig.code ?? (typeof resultObj?.errorCode === 'string' ? resultObj.errorCode : null),
+            errorMessage: sig.chineseReason || resultText.slice(0, 300)
+          })
         }
 
         if (!trackedPlatform || !trackedSlotKey) return
@@ -7610,6 +7654,13 @@ export async function apply(
         if (sessionId && domainResolver.isCommissionSession(sessionId)) {
           return
         }
+        const rawSessionEvent =
+          listenerArgs[1] && typeof listenerArgs[1] === 'object' && !Array.isArray(listenerArgs[1])
+            ? (listenerArgs[1] as Record<string, unknown>)
+            : listenerArgs[0] && typeof listenerArgs[0] === 'object' && !Array.isArray(listenerArgs[0])
+              ? (listenerArgs[0] as Record<string, unknown>)
+              : null
+        host.blockerWatcher.observeSessionEvent(sessionId, rawSessionEvent)
         if (eventType === 'turn/start') {
           const turnKey = sessionId ?? '__default__'
           activeSessionTurns.add(turnKey)
@@ -7726,7 +7777,17 @@ export async function apply(
   }
 
   ctx.effect(
-    () => ctx.on('agent/error', handleDisposedSession),
+    () =>
+      ctx.on('agent/error', (...listenerArgs: unknown[]) => {
+        const { sessionId } = extractSessionEventPayload(listenerArgs)
+        const first =
+          listenerArgs[0] && typeof listenerArgs[0] === 'object' && !Array.isArray(listenerArgs[0])
+            ? (listenerArgs[0] as Record<string, unknown>)
+            : null
+        const errPayload = first?.error ?? listenerArgs[1] ?? first
+        host.blockerWatcher.observeAgentError(sessionId, errPayload)
+        handleDisposedSession(...listenerArgs)
+      }),
     'recruiting.agent.error'
   )
 
@@ -7780,6 +7841,14 @@ export async function apply(
       writeChunk(`event: beisen_status\ndata: ${JSON.stringify(beisenPayload)}\n\n`)
     })
 
+    const unsubscribeBlockers = host.blockerWatcher.subscribe((blockerEvent) => {
+      if (blockerEvent.type === 'blocker_alert') {
+        writeChunk(`event: blocker_alert\ndata: ${JSON.stringify(blockerEvent.alert)}\n\n`)
+      } else {
+        writeChunk(`event: blocker_resolved\ndata: ${JSON.stringify(blockerEvent)}\n\n`)
+      }
+    })
+
     const heartbeat = setInterval(() => {
       host.captureBatchStore.pruneStaleLiveBatches()
       writeChunk(': ping\n\n')
@@ -7793,6 +7862,7 @@ export async function apply(
       unsubscribe()
       unsubscribeBatches()
       unsubscribeBeisen()
+      unsubscribeBlockers()
       activeSseCleanups.delete(cleanup)
       try {
         res.end()
@@ -7811,7 +7881,8 @@ export async function apply(
       `event: snapshot\ndata: ${JSON.stringify({
         descriptors: host.coordinator.listChannels(),
         statuses: host.coordinator.getAllStatuses(),
-        slotStatuses: host.coordinator.getAllSlotStatuses()
+        slotStatuses: host.coordinator.getAllSlotStatuses(),
+        activeBlockers: host.blockerWatcher.listActiveAlerts()
       })}\n\n`
     )
     void host.beisenService

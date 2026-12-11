@@ -112,3 +112,4 @@ description: 前程无忧（51job）27 原生工具与 recruit-51job CLI 精确�
 - **`FIFTYONEJOB_SESSION_EXPIRED`**：立刻停手，引导 HR 去 **Bots 左下角「51job」** 重新扫码。
 - **`FIFTYONEJOB_PAID_REQUIRED` / `FIFTYONEJOB_PERMISSION_REQUIRED`**：立刻停手并向总控如实说明，严禁强试。
 - **退出码 4（`FIFTYONEJOB_WRITE_UNKNOWN`）**：保留原 `requestId` 待只读对账，绝不换号重发；严禁静默推知遇。
+- **卡点即时上报铁律（绝不静默停摆）**：凡遇 `FIFTYONEJOB_RISK_BLOCKED`/验证码/风控暂停、`FIFTYONEJOB_SESSION_EXPIRED` 掉线、`FIFTYONEJOB_PAID_REQUIRED`/权限或额度受限、残留写锁 `account.lock`/未决写入、网络/工具报错或多账号归属歧义等需用户处理/决策的情况，**立即 0 重试停手并第一时间调用 `bot_send_message`（省略 `to`，必传 `status: "blocked"` 或 `status: "question"`）向 `@zp` 汇报**（写清：哪账号卡在哪 / 已完成进度保底 / 需 HR 做什么）；工单会话纯文本任何人都看不到，严禁只吐普通文本结束回合！

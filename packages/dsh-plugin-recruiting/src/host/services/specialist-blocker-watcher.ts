@@ -1,0 +1,1833 @@
+import { createHash, randomUUID } from 'node:crypto'
+import fsSync from 'node:fs'
+import fs from 'node:fs/promises'
+import os from 'node:os'
+import path from 'node:path'
+import type {
+  BlockerAlertItem,
+  BlockerSseEvent,
+  BlockerTargetView,
+  PlatformId
+} from '../../shared/types.js'
+import type { ConfigStore } from './config-store.js'
+import type { DshAgentsServiceLike } from './job-prompt-generator.js'
+
+export const BLOCKER_MESSAGE_ID_PREFIX = 'bots:report:recruiting-blocker-'
+export const BLOCKER_ESCALATION_MARKER = '[URGENT_BLOCKER_ESCALATION]'
+
+const ALL_PLATFORMS: readonly PlatformId[] = ['liepin', 'boss', 'zhilian', '51job']
+
+const PLATFORM_LABELS: Record<PlatformId | 'beisen' | 'zhiyu', string> = {
+  liepin: '猎聘',
+  boss: 'BOSS直聘',
+  zhilian: '智联招聘',
+  '51job': '前程无忧',
+  beisen: '北森',
+  zhiyu: '知遇'
+}
+
+const PLATFORM_STATE_DIR_NAMES: Record<PlatformId, string> = {
+  liepin: 'liepin-operations',
+  boss: 'boss-operations',
+  zhilian: 'zhilian-operations',
+  '51job': '51job-operations'
+}
+
+const RECRUITING_SPECIALIST_HANDLES = new Set([
+  'boss',
+  'zhilian',
+  'liepin',
+  'job51',
+  '51job',
+  'beisen'
+])
+
+const COMMISSION_HANDLE_RE = /commission|ticheng|提成/i
+const NO_REPLY_RE = /^[\s`*_"']*no[_ ]reply[\s`*_"'.!]*$/i
+
+const DEFAULT_TICKET_POLL_MS = 2_000
+const DEFAULT_PLATFORM_POLL_MS = 3_000
+const DEFAULT_GRACE_WINDOW_MS = 3_000
+const DEFAULT_HEALTHY_ROUTE_WATCH_MS = 10_000
+const DEFAULT_COOLDOWN_MS = 5 * 60_000
+const DEFAULT_STALE_LOCK_THRESHOLD_MS = 15_000
+const MAX_ACTIVE_ALERTS = 50
+
+const TRANSIENT_ERROR_CODES = new Set([
+  'ECONNREFUSED',
+  'ECONNRESET',
+  'ECONNABORTED',
+  'ETIMEDOUT',
+  'ESOCKETTIMEDOUT',
+  'EPIPE',
+  'EAI_AGAIN',
+  'ENETDOWN',
+  'ENETUNREACH',
+  'EHOSTDOWN',
+  'EHOSTUNREACH',
+  'ERR_STREAM_PREMATURE_CLOSE',
+  'UND_ERR_CONNECT_TIMEOUT',
+  'UND_ERR_HEADERS_TIMEOUT',
+  'UND_ERR_BODY_TIMEOUT',
+  'UND_ERR_SOCKET'
+])
+
+const NOT_TRANSIENT_TEXT_RE = /insufficient[_ ](?:quota|balance|funds)|billing|ENOTFOUND|\b401\b|\b403\b/i
+const TRANSIENT_TEXT_RE =
+  /\b(?:ECONNREFUSED|ECONNRESET|ECONNABORTED|ETIMEDOUT|ESOCKETTIMEDOUT|EPIPE|EAI_AGAIN|ENETDOWN|ENETUNREACH|EHOSTUNREACH|UND_ERR_[A-Z_]+)\b|connection (?:was )?(?:refused|reset|closed|aborted|timed out)|socket hang up|\btimed out\b|\btimeout\b|rate.?limit|too many requests|overloaded|service unavailable|bad gateway|gateway time-?out|internal server error|temporarily unavailable|fetch failed|network error|premature close|\b(?:408|429|500|502|503|504)\b/i
+
+const BENIGN_NON_BLOCKER_CODE_RE =
+  /^(?:BOT_JOB_WRITE_DISABLED|CHANNEL_CONFLICT_ACTIVE_TASK|BEISEN_OFFER_WRITE_HARD_BLOCKED|DISPATCHER_SUMMARY_ONLY_REQUIRES_REPORT_TO_ME|DISPATCHER_DIRECT_REPLY_FORBIDS_REPORT_TO_ME|DINGTALK_HM_ZHIYU_FORBIDDEN|DINGTALK_HM_BEISEN_FORBIDDEN|COMMISSION_CROSS_DOMAIN_FORBIDDEN|.*_FULL_RESUME_REQUIRED_BEFORE_GREET)$/i
+
+const ACTIONABLE_TOOL_BLOCKER_RE =
+  /\b(?:ACCOUNT_ON_HOLD|ACCOUNT_HOLD|ACCOUNT_ACTION_UNRESOLVED|ACCOUNT_LOCK_PRESENT|UNRESOLVED_REQUESTS|EXTERNAL_ACTION_UNKNOWN|ACCOUNT_DISAMBIGUATION_REQUIRED|PLATFORM_STOPPED|PLATFORM_PAUSED|RISK_VERIFICATION_REQUIRED|PLATFORM_LOGIN_REQUIRED|SESSION_EXPIRED|SESSION_INVALID|BEISEN_WEB_AUTH_EXPIRED|BEISEN_WEB_QUARK_DRIFT|ZHIYU_AUTH_REQUIRED|QUOTA_EXHAUSTED|[A-Z0-9_]+_RISK_BLOCKED|[A-Z0-9_]+_PLATFORM_PAUSED|[A-Z0-9_]+_ACCOUNT_RISK_PAUSED|[A-Z0-9_]+_SESSION_EXPIRED|[A-Z0-9_]+_PAID_REQUIRED|[A-Z0-9_]+_PERMISSION_REQUIRED|[A-Z0-9_]+_WRITE_UNKNOWN)\b/i
+
+const SILENT_TEXT_BLOCKER_RE =
+  /安全验证|验证码|滑块|风控|登录态(?:已)?失效|掉线|重新扫码|残留写锁|中断写操作|已自动暂停|暂停\s*AI|需要(?:你|您|主人|HR)(?:确认|拍板|扫码|过验证|处理|授权|解锁)|额度(?:不足|耗尽)|重名面试官|未完成知遇授权/
+
+const PLATFORM_STOP_RISK_RE =
+  /RISK|CAPTCHA|VERIFY|SECURITY|BLOCK|403|429|HOLD|RATE_LIMIT|ABNORMAL|LIMIT|风控|验证|滑块|封禁/i
+const PLATFORM_STOP_SESSION_EXPIRY_RE =
+  /SESSION|LOGIN|AUTH|EXPIRED|UNAUTHENTICATED|COOKIE|TOKEN|LOGGED_OUT|掉线|登录|失效|扫码/i
+
+export interface DshWakeableAgentLike {
+  readonly status?: string
+  readonly session?: { readonly id?: string }
+  followup?: (message: unknown) => unknown
+  steer?: (message: unknown) => unknown
+}
+
+export interface DshSessionControllerLike {
+  resolveAgent?: (
+    sessionId: string
+  ) => Promise<{ agent?: DshWakeableAgentLike; error?: unknown } | null | undefined>
+}
+
+export interface DispatcherDeliveryInput {
+  sessionId: string
+  messageId: string
+  text: string
+  alert: BlockerAlertItem
+}
+
+export type BlockerEventListener = (event: BlockerSseEvent) => void
+
+export interface SpecialistBlockerWatcherOptions {
+  configStore: ConfigStore
+  platformStateRoot?: string
+  botsCacheDir?: string
+  getAgents?: () => DshAgentsServiceLike | null | undefined
+  getSessionController?: () => DshSessionControllerLike | null | undefined
+  isCommissionSession?: (sessionId: string) => boolean
+  isDingTalkHmSession?: (sessionId: string) => boolean
+  deliverToDispatcher?: (input: DispatcherDeliveryInput) => Promise<boolean>
+  now?: () => number
+  isPidAlive?: (pid: number) => boolean
+  ticketPollIntervalMs?: number
+  platformPollIntervalMs?: number
+  graceWindowMs?: number
+  healthyRouteWatchMs?: number
+  cooldownMs?: number
+  staleLockThresholdMs?: number
+  logger?: {
+    info?: (...args: unknown[]) => void
+    warn?: (...args: unknown[]) => void
+  }
+}
+
+interface RawBotRecord {
+  id: string
+  handle: string
+  name: string
+  role: string
+  sessionId: string | null
+}
+
+interface RawTicketReport {
+  at: number
+  status: string
+  text: string
+}
+
+interface RawTicketRecord {
+  id: string
+  title: string
+  botId: string
+  sessionId: string | null
+  requester: {
+    kind?: string
+    sessionId?: string
+    botId?: string
+    ticketId?: string
+  }
+  origin: {
+    threadKey?: string
+    via?: string
+    who?: string
+  }
+  reports: RawTicketReport[]
+  ended?: {
+    at?: number
+    by?: string
+    outcome?: string
+  }
+  error?: string
+  retries: number
+  stalledAt: number
+  lastHumanAt: number
+  lastRequesterAt: number
+  archivedAt: number
+  updatedAt: number
+  createdAt: number
+}
+
+interface PendingHealthyWatch {
+  alertId: string
+  fingerprint: string
+  zpSessionId: string
+  ticketId: string
+  timer: ReturnType<typeof setTimeout>
+  retryAttempted: boolean
+  escalationText: string
+}
+
+interface TicketTurnTracker {
+  calledBotSendMessage: boolean
+  lastAssistantText: string
+}
+
+function defaultIsPidAlive(pid: number): boolean {
+  if (!Number.isInteger(pid) || pid <= 0) return false
+  try {
+    process.kill(pid, 0)
+    return true
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException)?.code
+    return code === 'EPERM'
+  }
+}
+
+function parseTimestampMs(raw: unknown): number {
+  if (typeof raw === 'number' && Number.isFinite(raw) && raw > 0) {
+    return raw > 1e12 ? raw : raw * 1000
+  }
+  if (typeof raw === 'string' && raw.trim()) {
+    const parsed = Date.parse(raw)
+    if (!Number.isNaN(parsed) && parsed > 0) return parsed
+  }
+  return 0
+}
+
+function clipText(raw: string, maxLen: number): string {
+  const clean = raw.replace(/\s+/g, ' ').trim()
+  if (clean.length <= maxLen) return clean
+  return `${clean.slice(0, Math.max(0, maxLen - 1)).trimEnd()}…`
+}
+
+function shortHash(value: string): string {
+  return createHash('sha256').update(value).digest('hex').slice(0, 12)
+}
+
+export function isNoReplyText(text: string): boolean {
+  return NO_REPLY_RE.test(String(text ?? ''))
+}
+
+export function isTransientBlockerError(error: unknown): boolean {
+  if (error == null) return false
+  if (typeof error === 'string') {
+    if (NOT_TRANSIENT_TEXT_RE.test(error)) return false
+    return TRANSIENT_TEXT_RE.test(error)
+  }
+  if (typeof error === 'object') {
+    const obj = error as Record<string, unknown>
+    const name = typeof obj.name === 'string' ? obj.name : ''
+    if (name === 'AbortError') return false
+    const code = typeof obj.code === 'string' ? obj.code.toUpperCase() : ''
+    const msg = typeof obj.message === 'string' ? obj.message : ''
+    const status = Number(obj.status ?? obj.statusCode)
+    if (NOT_TRANSIENT_TEXT_RE.test(`${code} ${msg}`)) return false
+    if (code && TRANSIENT_ERROR_CODES.has(code)) return true
+    if (Number.isInteger(status) && (status === 408 || status === 429 || (status >= 500 && status <= 599))) {
+      return true
+    }
+    if (msg && TRANSIENT_TEXT_RE.test(msg)) return true
+    if (obj.failure && isTransientBlockerError(obj.failure)) return true
+    if (obj.cause && isTransientBlockerError(obj.cause)) return true
+    if (obj.error && isTransientBlockerError(obj.error)) return true
+  }
+  return false
+}
+
+export function isEmptyResponseError(error: unknown, depth = 0): boolean {
+  if (!error || typeof error !== 'object' || depth > 4) return false
+  const obj = error as Record<string, unknown>
+  if (obj.code === 'EMPTY_RESPONSE') return true
+  return (
+    isEmptyResponseError(obj.failure, depth + 1) ||
+    isEmptyResponseError(obj.error, depth + 1) ||
+    isEmptyResponseError(obj.cause, depth + 1)
+  )
+}
+
+export function isTicketRouteHealthy(
+  ticket: Pick<RawTicketRecord, 'requester' | 'origin'>,
+  zpSessionId: string | null
+): boolean {
+  if (!zpSessionId) return false
+  if (ticket.requester?.sessionId !== zpSessionId) return false
+  const threadKey = (ticket.origin?.threadKey ?? '').trim()
+  if (!threadKey) return true
+  return threadKey === `panel:${zpSessionId}`
+}
+
+function handleToPlatform(handle: string | null | undefined): PlatformId | 'beisen' | null {
+  const clean = (handle ?? '').replace(/^@+/, '').trim().toLowerCase()
+  if (clean === 'boss') return 'boss'
+  if (clean === 'zhilian') return 'zhilian'
+  if (clean === 'liepin') return 'liepin'
+  if (clean === 'job51' || clean === '51job') return '51job'
+  if (clean === 'beisen') return 'beisen'
+  return null
+}
+
+function platformToTargetView(
+  platform: PlatformId | 'beisen' | 'zhiyu' | null
+): BlockerTargetView | null {
+  if (!platform) return null
+  return platform
+}
+
+function platformLabel(platform: PlatformId | 'beisen' | 'zhiyu' | null): string {
+  if (!platform) return '招聘专员'
+  return PLATFORM_LABELS[platform] ?? platform
+}
+
+function extractTextFromMessageContent(content: unknown): string {
+  if (typeof content === 'string') return content.trim()
+  if (!Array.isArray(content)) return ''
+  const parts: string[] = []
+  for (const block of content) {
+    if (block && typeof block === 'object') {
+      const rec = block as Record<string, unknown>
+      if (rec.type === 'text' && typeof rec.text === 'string' && rec.text.trim()) {
+        parts.push(rec.text.trim())
+      }
+    }
+  }
+  return parts.join('\n').trim()
+}
+
+function extractToolCallNamesFromContent(content: unknown): string[] {
+  if (!Array.isArray(content)) return []
+  const names: string[] = []
+  for (const block of content) {
+    if (block && typeof block === 'object') {
+      const rec = block as Record<string, unknown>
+      if (rec.type === 'tool-call') {
+        const name = String(rec.name ?? rec.toolName ?? '').trim()
+        if (name) names.push(name)
+      }
+    }
+  }
+  return names
+}
+
+function parseRawBots(raw: unknown): RawBotRecord[] {
+  if (!raw || typeof raw !== 'object') return []
+  const bots = (raw as { bots?: unknown }).bots
+  if (!Array.isArray(bots)) return []
+  const out: RawBotRecord[] = []
+  for (const item of bots) {
+    if (!item || typeof item !== 'object') continue
+    const rec = item as Record<string, unknown>
+    const id = typeof rec.id === 'string' ? rec.id.trim() : ''
+    const handle = typeof rec.handle === 'string' ? rec.handle.trim().toLowerCase() : ''
+    if (!id) continue
+    out.push({
+      id,
+      handle,
+      name: typeof rec.name === 'string' && rec.name.trim() ? rec.name.trim() : handle || id,
+      role: typeof rec.role === 'string' ? rec.role.trim().toLowerCase() : 'bot',
+      sessionId: typeof rec.sessionId === 'string' && rec.sessionId.trim() ? rec.sessionId.trim() : null
+    })
+  }
+  return out
+}
+
+function parseRawTickets(raw: unknown): RawTicketRecord[] {
+  if (!raw || typeof raw !== 'object') return []
+  const list = Array.isArray(raw)
+    ? raw
+    : Array.isArray((raw as { tickets?: unknown }).tickets)
+      ? ((raw as { tickets: unknown[] }).tickets)
+      : []
+  const out: RawTicketRecord[] = []
+  for (const item of list) {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) continue
+    const rec = item as Record<string, unknown>
+    const id = typeof rec.id === 'string' ? rec.id.trim() : ''
+    const botId = typeof rec.botId === 'string' ? rec.botId.trim() : ''
+    if (!id || !botId) continue
+    const reqObj =
+      rec.requester && typeof rec.requester === 'object'
+        ? (rec.requester as Record<string, unknown>)
+        : {}
+    const origObj =
+      rec.origin && typeof rec.origin === 'object' ? (rec.origin as Record<string, unknown>) : {}
+    const endedObj =
+      rec.ended && typeof rec.ended === 'object' ? (rec.ended as Record<string, unknown>) : null
+    const reports: RawTicketReport[] = Array.isArray(rec.reports)
+      ? rec.reports
+          .filter((r): r is Record<string, unknown> => Boolean(r && typeof r === 'object'))
+          .map((r) => ({
+            at: parseTimestampMs(r.at),
+            status: typeof r.status === 'string' ? r.status.trim().toLowerCase() : '',
+            text: typeof r.text === 'string' ? r.text.trim() : ''
+          }))
+          .filter((r) => Boolean(r.status))
+      : []
+    out.push({
+      id,
+      title: typeof rec.title === 'string' ? rec.title.trim() : '',
+      botId,
+      sessionId: typeof rec.sessionId === 'string' && rec.sessionId.trim() ? rec.sessionId.trim() : null,
+      requester: {
+        kind: typeof reqObj.kind === 'string' ? reqObj.kind : undefined,
+        sessionId: typeof reqObj.sessionId === 'string' ? reqObj.sessionId : undefined,
+        botId: typeof reqObj.botId === 'string' ? reqObj.botId : undefined,
+        ticketId: typeof reqObj.ticketId === 'string' ? reqObj.ticketId : undefined
+      },
+      origin: {
+        threadKey: typeof origObj.threadKey === 'string' ? origObj.threadKey : undefined,
+        via: typeof origObj.via === 'string' ? origObj.via : undefined,
+        who: typeof origObj.who === 'string' ? origObj.who : undefined
+      },
+      reports,
+      ...(endedObj
+        ? {
+            ended: {
+              at: parseTimestampMs(endedObj.at),
+              by: typeof endedObj.by === 'string' ? endedObj.by : undefined,
+              outcome: typeof endedObj.outcome === 'string' ? endedObj.outcome.trim().toLowerCase() : undefined
+            }
+          }
+        : {}),
+      ...(typeof rec.error === 'string' && rec.error.trim() ? { error: rec.error.trim() } : {}),
+      retries: typeof rec.retries === 'number' && Number.isInteger(rec.retries) ? rec.retries : 0,
+      stalledAt: parseTimestampMs(rec.stalledAt),
+      lastHumanAt: parseTimestampMs(rec.lastHumanAt),
+      lastRequesterAt: parseTimestampMs(rec.lastRequesterAt),
+      archivedAt: parseTimestampMs(rec.archivedAt),
+      updatedAt: parseTimestampMs(rec.updatedAt),
+      createdAt: parseTimestampMs(rec.createdAt)
+    })
+  }
+  return out
+}
+
+function classifyStopReason(parsed: Record<string, unknown> | null): {
+  code: string
+  isSessionExpiryOnly: boolean
+  title: string
+  recommendedAction: string
+} {
+  const errObj =
+    parsed?.error && typeof parsed.error === 'object'
+      ? (parsed.error as Record<string, unknown>)
+      : null
+  const rawCode =
+    (typeof parsed?.code === 'string' && parsed.code.trim()) ||
+    (typeof parsed?.signal === 'string' && parsed.signal.trim()) ||
+    (typeof errObj?.code === 'string' && errObj.code.trim()) ||
+    'PLATFORM_STOPPED'
+  const reasonText = `${rawCode} ${String(parsed?.reason ?? '')} ${String(parsed?.message ?? '')}`
+  const hasRisk = PLATFORM_STOP_RISK_RE.test(reasonText)
+  const hasExpiry = PLATFORM_STOP_SESSION_EXPIRY_RE.test(reasonText)
+  const isSessionExpiryOnly = !hasRisk && hasExpiry
+  return {
+    code: rawCode.slice(0, 64),
+    isSessionExpiryOnly,
+    title: isSessionExpiryOnly ? '登录态失效已暂停' : '触发安全验证/风控暂停',
+    recommendedAction: isSessionExpiryOnly
+      ? '请前往左侧对应平台页重新扫码登录，确认恢复后点击「处理完成，继续 AI」。'
+      : '请前往左侧对应平台页完成安全验证或核查页面状态，确认正常后点击「处理完成，继续 AI」。'
+  }
+}
+
+/**
+ * Host-side ≤5s fallback watcher ensuring every specialist blocker (blocked/question/failed/
+ * 2nd transient retry ~45s/platform-stop.json/account.lock/tool error/silent text leak) reaches
+ * `@zp`'s CURRENT active main home session via `agent.followup` (Zero-Patch to `@kadaliao/dsh-bots`),
+ * with deduplication, cooldown, anti-loop protection, auto-resolution, and SSE desktop alerts.
+ *
+ * Strictly decoupled from Item #182 `IncidentReporter` (which notifies ops/tech owner).
+ */
+export class SpecialistBlockerWatcher {
+  private readonly configStore: ConfigStore
+  private readonly explicitPlatformStateRoot?: string
+  private readonly botsCacheDir: string
+  private readonly getAgents?: () => DshAgentsServiceLike | null | undefined
+  private readonly getSessionController?: () => DshSessionControllerLike | null | undefined
+  private readonly isCommissionSession?: (sessionId: string) => boolean
+  private readonly isDingTalkHmSession?: (sessionId: string) => boolean
+  private readonly customDeliver?: (input: DispatcherDeliveryInput) => Promise<boolean>
+  private readonly now: () => number
+  private readonly isPidAlive: (pid: number) => boolean
+  private readonly ticketPollIntervalMs: number
+  private readonly platformPollIntervalMs: number
+  private readonly graceWindowMs: number
+  private readonly healthyRouteWatchMs: number
+  private readonly cooldownMs: number
+  private readonly staleLockThresholdMs: number
+  private readonly logger?: SpecialistBlockerWatcherOptions['logger']
+
+  private readonly startedAtMs: number
+  private readonly listeners = new Set<BlockerEventListener>()
+  private readonly activeAlerts = new Map<string, BlockerAlertItem>()
+  private readonly cooldownMap = new Map<string, number>()
+  private readonly graceTimers = new Map<string, ReturnType<typeof setTimeout>>()
+  private readonly healthyWatches = new Map<string, PendingHealthyWatch>()
+  private readonly seenTicketEventKeys = new Set<string>()
+  private readonly platformStopPresent = new Map<string, boolean>()
+  private readonly staleLockPresent = new Map<string, boolean>()
+  private readonly ticketTransientErrorCount = new Map<string, number>()
+  private readonly ticketTurnTrackers = new Map<string, TicketTurnTracker>()
+  private readonly recentSpecialistReportByPlatform = new Map<string, number>()
+  private readonly recentPlatformActivityAt = new Map<string, number>()
+  private readonly selfInjectedMessageIds = new Set<string>()
+
+  private cachedBotsMtimeMs = -1
+  private cachedBots: RawBotRecord[] = []
+  private lastTicketsMtimeMs = -1
+  private initializedBaseline = false
+  private ticketPollTimer: ReturnType<typeof setInterval> | null = null
+  private platformPollTimer: ReturnType<typeof setInterval> | null = null
+  private seqCounter = 0
+  private disposed = false
+
+  constructor(options: SpecialistBlockerWatcherOptions) {
+    this.configStore = options.configStore
+    this.explicitPlatformStateRoot = options.platformStateRoot
+    this.botsCacheDir =
+      options.botsCacheDir ?? path.join(os.homedir(), '.dsh', 'cache', 'bots')
+    this.getAgents = options.getAgents
+    this.getSessionController = options.getSessionController
+    this.isCommissionSession = options.isCommissionSession
+    this.isDingTalkHmSession = options.isDingTalkHmSession
+    this.customDeliver = options.deliverToDispatcher
+    this.now = options.now ?? Date.now
+    this.isPidAlive = options.isPidAlive ?? defaultIsPidAlive
+    this.ticketPollIntervalMs = options.ticketPollIntervalMs ?? DEFAULT_TICKET_POLL_MS
+    this.platformPollIntervalMs = options.platformPollIntervalMs ?? DEFAULT_PLATFORM_POLL_MS
+    this.graceWindowMs = options.graceWindowMs ?? DEFAULT_GRACE_WINDOW_MS
+    this.healthyRouteWatchMs = options.healthyRouteWatchMs ?? DEFAULT_HEALTHY_ROUTE_WATCH_MS
+    this.cooldownMs = options.cooldownMs ?? DEFAULT_COOLDOWN_MS
+    this.staleLockThresholdMs = options.staleLockThresholdMs ?? DEFAULT_STALE_LOCK_THRESHOLD_MS
+    this.logger = options.logger
+    this.startedAtMs = this.now()
+  }
+
+  private getPlatformStateRoot(): string {
+    return this.explicitPlatformStateRoot ?? path.join(os.homedir(), '.local', 'state')
+  }
+
+  private getBotsFilePath(): string {
+    return path.join(this.botsCacheDir, 'bots.json')
+  }
+
+  private getTicketsFilePath(): string {
+    return path.join(this.botsCacheDir, 'tickets.json')
+  }
+
+  private readBotsCachedSync(): RawBotRecord[] {
+    const filePath = this.getBotsFilePath()
+    try {
+      const stat = fsSync.statSync(filePath)
+      if (stat.mtimeMs === this.cachedBotsMtimeMs) {
+        return this.cachedBots
+      }
+      const raw = fsSync.readFileSync(filePath, 'utf8')
+      this.cachedBots = parseRawBots(JSON.parse(raw) as unknown)
+      this.cachedBotsMtimeMs = stat.mtimeMs
+      return this.cachedBots
+    } catch {
+      return this.cachedBots
+    }
+  }
+
+  resolveDispatcherBot(): RawBotRecord | null {
+    const bots = this.readBotsCachedSync()
+    const explicitZp = bots.find((b) => b.handle === 'zp')
+    if (explicitZp) return explicitZp
+    const primary = bots.find(
+      (b) => b.role === 'primary' && !COMMISSION_HANDLE_RE.test(`${b.handle} ${b.name}`)
+    )
+    return primary ?? null
+  }
+
+  private resolveBotById(botId: string): RawBotRecord | null {
+    const bots = this.readBotsCachedSync()
+    return bots.find((b) => b.id === botId) ?? null
+  }
+
+  private isRecruitingSpecialistBot(bot: RawBotRecord | null): boolean {
+    if (!bot) return false
+    if (COMMISSION_HANDLE_RE.test(`${bot.handle} ${bot.name}`)) return false
+    return RECRUITING_SPECIALIST_HANDLES.has(bot.handle)
+  }
+
+  subscribe(listener: BlockerEventListener): () => void {
+    this.listeners.add(listener)
+    return () => {
+      this.listeners.delete(listener)
+    }
+  }
+
+  private emit(event: BlockerSseEvent): void {
+    for (const listener of this.listeners) {
+      try {
+        listener(event)
+      } catch {
+        // Never allow subscriber errors to disrupt watcher
+      }
+    }
+  }
+
+  listActiveAlerts(): BlockerAlertItem[] {
+    return [...this.activeAlerts.values()]
+      .filter((item) => !item.resolvedAt)
+      .sort((a, b) => Date.parse(b.occurredAt) - Date.parse(a.occurredAt))
+  }
+
+  listUnacknowledgedAlerts(): BlockerAlertItem[] {
+    return this.listActiveAlerts().filter((item) => !item.acknowledgedAt)
+  }
+
+  ackAlert(alertId: string): boolean {
+    const item = this.activeAlerts.get(alertId)
+    if (!item) return false
+    if (!item.acknowledgedAt) {
+      item.acknowledgedAt = new Date(this.now()).toISOString()
+    }
+    return true
+  }
+
+  ackAllAlerts(): number {
+    const at = new Date(this.now()).toISOString()
+    let count = 0
+    for (const item of this.activeAlerts.values()) {
+      if (!item.resolvedAt && !item.acknowledgedAt) {
+        item.acknowledgedAt = at
+        count += 1
+      }
+    }
+    return count
+  }
+
+  private resolveAlertsMatching(predicate: (item: BlockerAlertItem) => boolean): void {
+    const resolvedAt = new Date(this.now()).toISOString()
+    for (const [id, item] of this.activeAlerts.entries()) {
+      if (item.resolvedAt) continue
+      if (!predicate(item)) continue
+      item.resolvedAt = resolvedAt
+      this.cooldownMap.delete(item.fingerprint)
+      const watch = this.healthyWatches.get(id)
+      if (watch) {
+        clearTimeout(watch.timer)
+        this.healthyWatches.delete(id)
+      }
+      this.emit({
+        type: 'blocker_resolved',
+        alertId: item.alertId,
+        fingerprint: item.fingerprint,
+        resolvedAt
+      })
+      this.activeAlerts.delete(id)
+    }
+  }
+
+  private upsertActiveAlert(alert: BlockerAlertItem): void {
+    // Deduplicate existing unresolved alert with same fingerprint
+    for (const [existingId, existing] of this.activeAlerts.entries()) {
+      if (!existing.resolvedAt && existing.fingerprint === alert.fingerprint) {
+        this.activeAlerts.delete(existingId)
+      }
+    }
+    this.activeAlerts.set(alert.alertId, alert)
+    if (this.activeAlerts.size > MAX_ACTIVE_ALERTS) {
+      const oldestKey = this.activeAlerts.keys().next().value
+      if (oldestKey) this.activeAlerts.delete(oldestKey)
+    }
+    this.emit({ type: 'blocker_alert', alert: { ...alert } })
+  }
+
+  private isInCooldown(fingerprint: string): boolean {
+    const lastAt = this.cooldownMap.get(fingerprint)
+    if (lastAt === undefined) return false
+    return this.now() - lastAt < this.cooldownMs
+  }
+
+  private markCooldown(fingerprint: string): void {
+    this.cooldownMap.set(fingerprint, this.now())
+  }
+
+  private buildEscalationPrompt(alert: BlockerAlertItem, extraNote?: string): string {
+    const platName = platformLabel(alert.platform)
+    const slotLabel =
+      alert.accountSlotId && alert.accountSlotId !== 'default'
+        ? ` · ${alert.accountLabel || alert.accountSlotId}`
+        : alert.accountLabel
+          ? ` · ${alert.accountLabel}`
+          : ''
+    const who = alert.specialistHandle ? `@${alert.specialistHandle}` : `${platName}专员`
+    const ticketSuffix = alert.ticketId ? `（工单 ${alert.ticketId}）` : ''
+    const lines = [
+      BLOCKER_ESCALATION_MARKER,
+      `来源专员：${who}${ticketSuffix}`,
+      `涉及渠道：${platName}${slotLabel}`,
+      `卡点摘要：${alert.summary}`,
+      `建议指引：${alert.recommendedAction}`,
+      ...(extraNote ? [`补充说明：${extraNote}`] : []),
+      '',
+      '【强制要求（卡点熔断特权）】',
+      '1. 严禁输出 NO_REPLY，严禁等待其他并行专员跑完！',
+      '2. 立即用 3~5 行极简 HR 业务人话直接回复用户（禁止吐出工具名、工单ID、底层错误码或工程词），明确说清：① 哪平台/哪账号出了什么卡点；② 已完成进度是否保底；③ 需要 HR 做什么操作（同时告知其他并行平台不受影响）。',
+      ...(alert.ticketId
+        ? [`3. 后续用户回复「已处理/继续」时，直接通过 bot_send_message(ticket: "${alert.ticketId}") 续跑该任务。`]
+        : [])
+    ]
+    return lines.join('\n')
+  }
+
+  private async deliverToDispatcherActiveSession(
+    alert: BlockerAlertItem,
+    escalationText: string
+  ): Promise<boolean> {
+    if (this.disposed) return false
+    const zpBot = this.resolveDispatcherBot()
+    const zpSessionId = zpBot?.sessionId ?? null
+    if (!zpSessionId) {
+      return false
+    }
+    this.seqCounter += 1
+    const messageId = `${BLOCKER_MESSAGE_ID_PREFIX}${shortHash(alert.fingerprint)}-${this.seqCounter}`
+    this.selfInjectedMessageIds.add(messageId)
+    if (this.selfInjectedMessageIds.size > 300) {
+      const oldest = this.selfInjectedMessageIds.values().next().value
+      if (oldest) this.selfInjectedMessageIds.delete(oldest)
+    }
+
+    if (this.customDeliver) {
+      try {
+        return await this.customDeliver({
+          sessionId: zpSessionId,
+          messageId,
+          text: escalationText,
+          alert
+        })
+      } catch (err) {
+        this.logger?.warn?.(
+          `[blocker-watcher] custom dispatcher delivery failed: ${err instanceof Error ? err.message : String(err)}`
+        )
+        return false
+      }
+    }
+
+    let agent: DshWakeableAgentLike | null = null
+    try {
+      const agentsSvc = this.getAgents?.() as
+        | (DshAgentsServiceLike & { get?: (id: string) => DshWakeableAgentLike | undefined })
+        | null
+        | undefined
+      agent = agentsSvc?.get?.(zpSessionId) ?? null
+      if (!agent) {
+        const controller = this.getSessionController?.()
+        const resolved = await controller?.resolveAgent?.(zpSessionId)
+        if (resolved && !('error' in resolved && resolved.error) && resolved.agent) {
+          agent = resolved.agent
+        }
+      }
+    } catch (err) {
+      this.logger?.warn?.(
+        `[blocker-watcher] failed to resolve @zp agent ${zpSessionId}: ${err instanceof Error ? err.message : String(err)}`
+      )
+      return false
+    }
+
+    if (!agent) {
+      return false
+    }
+
+    const message = Object.freeze({
+      id: messageId,
+      role: 'user',
+      content: Object.freeze([Object.freeze({ type: 'text', text: escalationText })]),
+      source: Object.freeze({ kind: 'agent-message', form: 'relay' })
+    })
+
+    try {
+      // Always prefer `followup` so this alert executes in its own clean turn without colliding with
+      // any external chat thread currently active on `@zp` (guarantees `replyPlan.mode === 'panel'`).
+      if (typeof agent.followup === 'function') {
+        agent.followup(message)
+        return true
+      }
+      if (typeof agent.steer === 'function') {
+        agent.steer(message)
+        return true
+      }
+      return false
+    } catch (err) {
+      this.logger?.warn?.(
+        `[blocker-watcher] failed to inject followup into @zp (${zpSessionId}): ${err instanceof Error ? err.message : String(err)}`
+      )
+      return false
+    }
+  }
+
+  private async escalateAlert(
+    alert: BlockerAlertItem,
+    options: { healthyNativeRoute?: boolean; extraNote?: string } = {}
+  ): Promise<void> {
+    if (this.disposed) return
+    if (this.isInCooldown(alert.fingerprint)) {
+      return
+    }
+    this.markCooldown(alert.fingerprint)
+
+    const escalationText = this.buildEscalationPrompt(alert, options.extraNote)
+    const zpBot = this.resolveDispatcherBot()
+    const zpSessionId = zpBot?.sessionId ?? null
+
+    if (options.healthyNativeRoute && zpSessionId && alert.ticketId) {
+      alert.zpDeliveryMode = 'pending'
+      this.upsertActiveAlert(alert)
+      const timer = setTimeout(() => {
+        void this.handleHealthyWatchTimeout(alert.alertId)
+      }, this.healthyRouteWatchMs)
+      timer.unref?.()
+      this.healthyWatches.set(alert.alertId, {
+        alertId: alert.alertId,
+        fingerprint: alert.fingerprint,
+        zpSessionId,
+        ticketId: alert.ticketId,
+        timer,
+        retryAttempted: false,
+        escalationText
+      })
+      return
+    }
+
+    const delivered = await this.deliverToDispatcherActiveSession(alert, escalationText)
+    alert.zpDeliveryMode = delivered ? 'watcher_injected' : 'ui_fallback_only'
+    if (delivered) {
+      alert.zpNotifiedAt = new Date(this.now()).toISOString()
+    }
+    this.upsertActiveAlert(alert)
+  }
+
+  private async handleHealthyWatchTimeout(alertId: string): Promise<void> {
+    const watch = this.healthyWatches.get(alertId)
+    if (!watch || this.disposed) return
+    clearTimeout(watch.timer)
+    this.healthyWatches.delete(alertId)
+    const alert = this.activeAlerts.get(alertId)
+    if (!alert || alert.resolvedAt) return
+    if (watch.retryAttempted) {
+      alert.zpDeliveryMode = 'ui_fallback_only'
+      this.upsertActiveAlert(alert)
+      return
+    }
+    watch.retryAttempted = true
+    const delivered = await this.deliverToDispatcherActiveSession(alert, watch.escalationText)
+    alert.zpDeliveryMode = delivered ? 'watcher_injected' : 'ui_fallback_only'
+    if (delivered) {
+      alert.zpNotifiedAt = new Date(this.now()).toISOString()
+    }
+    this.upsertActiveAlert(alert)
+  }
+
+  private scheduleGraceEscalation(
+    graceKey: string,
+    platformKey: string | null,
+    buildAlert: () => BlockerAlertItem
+  ): void {
+    if (this.disposed) return
+    const existing = this.graceTimers.get(graceKey)
+    if (existing) return
+    const scheduledAt = this.now()
+    const timer = setTimeout(() => {
+      this.graceTimers.delete(graceKey)
+      if (this.disposed) return
+      // Coalesce: if a specialist already submitted a blocked/question report for this platform
+      // during the 3s grace window, let the richer specialist report win.
+      if (platformKey) {
+        const recentAt = this.recentSpecialistReportByPlatform.get(platformKey) ?? 0
+        if (recentAt >= scheduledAt - 1_000) {
+          return
+        }
+      }
+      const alert = buildAlert()
+      void this.escalateAlert(alert, { healthyNativeRoute: false })
+    }, this.graceWindowMs)
+    timer.unref?.()
+    this.graceTimers.set(graceKey, timer)
+  }
+
+  private listMonitoredSlotDirs(): Array<{
+    platform: PlatformId
+    accountId: string
+    label: string
+    dir: string
+  }> {
+    const out: Array<{ platform: PlatformId; accountId: string; label: string; dir: string }> = []
+    const seenDirs = new Set<string>()
+    const root = this.getPlatformStateRoot()
+
+    // 1. Always include primary default platform operation directories
+    for (const platform of ALL_PLATFORMS) {
+      const dir = path.join(root, PLATFORM_STATE_DIR_NAMES[platform])
+      seenDirs.add(path.resolve(dir))
+      out.push({ platform, accountId: 'default', label: '', dir })
+    }
+
+    // 2. Include any multi-account secondary slot state directories configured in ConfigStore
+    try {
+      const allSlots = this.configStore.listAllAccountSlotsSync()
+      for (const platform of ALL_PLATFORMS) {
+        for (const slot of allSlots[platform] ?? []) {
+          const slotDir = path.dirname(slot.sessionPath)
+          const resolved = path.resolve(slotDir)
+          if (seenDirs.has(resolved)) {
+            if (slot.accountId === 'default' && slot.label) {
+              const existing = out.find(
+                (x) => x.platform === platform && x.accountId === 'default'
+              )
+              if (existing) existing.label = slot.label
+            }
+            continue
+          }
+          seenDirs.add(resolved)
+          out.push({
+            platform,
+            accountId: slot.accountId,
+            label: slot.label,
+            dir: slotDir
+          })
+        }
+      }
+    } catch {
+      // Non-fatal; default directories remain monitored
+    }
+
+    return out
+  }
+
+  private async inspectStopFile(stopPath: string): Promise<{
+    present: boolean
+    parsed: Record<string, unknown> | null
+  }> {
+    try {
+      const raw = await fs.readFile(stopPath, 'utf8')
+      let parsed: Record<string, unknown> | null = null
+      try {
+        const obj = JSON.parse(raw) as unknown
+        if (obj && typeof obj === 'object' && !Array.isArray(obj)) {
+          parsed = obj as Record<string, unknown>
+        }
+      } catch {
+        parsed = null
+      }
+      return { present: true, parsed }
+    } catch {
+      return { present: false, parsed: null }
+    }
+  }
+
+  private async inspectStaleLock(dir: string): Promise<{
+    stuck: boolean
+    lockFiles: string[]
+    deadPid: boolean
+  }> {
+    let entries: string[]
+    try {
+      entries = await fs.readdir(dir)
+    } catch {
+      return { stuck: false, lockFiles: [], deadPid: false }
+    }
+    const lockNames = entries.filter((name) => name === 'account.lock' || name.endsWith('.lock'))
+    if (lockNames.length === 0) {
+      return { stuck: false, lockFiles: [], deadPid: false }
+    }
+    const nowMs = this.now()
+    const stuckFiles: string[] = []
+    let anyDeadPid = false
+
+    for (const name of lockNames) {
+      const fullPath = path.join(dir, name)
+      try {
+        const stat = await fs.stat(fullPath)
+        const ageMs = nowMs - stat.mtimeMs
+        let deadPid = false
+        let hasPid = false
+        try {
+          const content = (await fs.readFile(fullPath, 'utf8')).trim()
+          let pid: number | null = null
+          if (/^\d+$/.test(content)) {
+            pid = Number(content)
+          } else if (content.startsWith('{')) {
+            const obj = JSON.parse(content) as { pid?: unknown }
+            if (typeof obj.pid === 'number' && Number.isInteger(obj.pid)) {
+              pid = obj.pid
+            }
+          }
+          if (pid !== null) {
+            hasPid = true
+            if (!this.isPidAlive(pid)) {
+              deadPid = true
+            }
+          }
+        } catch {
+          // Treat unreadable lock past threshold as stuck
+        }
+        if (deadPid) {
+          anyDeadPid = true
+          stuckFiles.push(name)
+        } else if (ageMs >= this.staleLockThresholdMs && !hasPid) {
+          stuckFiles.push(name)
+        }
+      } catch {
+        // Lock disappeared concurrently
+      }
+    }
+    return {
+      stuck: stuckFiles.length > 0,
+      lockFiles: stuckFiles,
+      deadPid: anyDeadPid
+    }
+  }
+
+  async initializeBaseline(): Promise<void> {
+    if (this.initializedBaseline || this.disposed) return
+    this.initializedBaseline = true
+
+    this.readBotsCachedSync()
+
+    // 1. Baseline existing tickets so startup never replays pre-existing blockers/failures
+    const ticketsPath = this.getTicketsFilePath()
+    try {
+      const stat = await fs.stat(ticketsPath)
+      this.lastTicketsMtimeMs = stat.mtimeMs
+      const raw = await fs.readFile(ticketsPath, 'utf8')
+      const tickets = parseRawTickets(JSON.parse(raw) as unknown)
+      for (const t of tickets) {
+        const last = t.reports.at(-1)
+        if (last && (last.status === 'blocked' || last.status === 'question')) {
+          this.seenTicketEventKeys.add(`ticket:${t.id}:${last.status}:${last.at}`)
+        }
+        if (t.ended?.outcome === 'failed') {
+          this.seenTicketEventKeys.add(`ticket:${t.id}:failed:${t.ended.at ?? t.updatedAt}`)
+        }
+        if (t.error) {
+          this.seenTicketEventKeys.add(`ticket:${t.id}:error:${shortHash(t.error)}`)
+        }
+        if (t.retries >= 2) {
+          this.seenTicketEventKeys.add(`ticket:${t.id}:retry2`)
+        }
+        if (t.stalledAt > 0) {
+          this.seenTicketEventKeys.add(`ticket:${t.id}:stalled:${t.stalledAt}`)
+        }
+      }
+    } catch {
+      // Missing tickets.json on startup is normal
+    }
+
+    // 2. Baseline existing platform-stop.json and stale locks across all slots
+    const slots = this.listMonitoredSlotDirs()
+    await Promise.all(
+      slots.map(async (slot) => {
+        const key = `${slot.platform}:${slot.accountId}`
+        const stop = await this.inspectStopFile(path.join(slot.dir, 'platform-stop.json'))
+        this.platformStopPresent.set(key, stop.present)
+        const lock = await this.inspectStaleLock(slot.dir)
+        this.staleLockPresent.set(key, lock.stuck)
+      })
+    )
+  }
+
+  /**
+   * Scans `tickets.json` (mtime-gated) for recruiting specialist blockers:
+   * - new unanswered `blocked` or `question` reports
+   * - permanent errors (`ended.outcome === 'failed'` or non-transient error)
+   * - 2nd transient retry (~45s early alert: `retries >= 2`)
+   * - `stalledAt` transitions
+   * Also auto-resolves active alerts whose ticket resumed working, was answered, or ended done/stopped.
+   */
+  async scanTicketsOnce(): Promise<void> {
+    if (this.disposed) return
+    if (!this.initializedBaseline) {
+      await this.initializeBaseline()
+    }
+    const ticketsPath = this.getTicketsFilePath()
+    let raw: string
+    try {
+      const stat = await fs.stat(ticketsPath)
+      if (stat.mtimeMs === this.lastTicketsMtimeMs) return
+      this.lastTicketsMtimeMs = stat.mtimeMs
+      raw = await fs.readFile(ticketsPath, 'utf8')
+    } catch {
+      return
+    }
+
+    let tickets: RawTicketRecord[]
+    try {
+      tickets = parseRawTickets(JSON.parse(raw) as unknown)
+    } catch {
+      return
+    }
+
+    const zpBot = this.resolveDispatcherBot()
+    const zpSessionId = zpBot?.sessionId ?? null
+    const nowMs = this.now()
+
+    for (const t of tickets) {
+      const worker = this.resolveBotById(t.botId)
+      if (!this.isRecruitingSpecialistBot(worker)) continue
+      if (t.sessionId && this.isCommissionSession?.(t.sessionId)) continue
+
+      const plat = handleToPlatform(worker?.handle)
+      const last = t.reports.at(-1)
+      const answeredAt = Math.max(t.lastHumanAt, t.lastRequesterAt)
+      const lastUnanswered = Boolean(last && answeredAt <= last.at)
+
+      // Auto-resolve check: if ticket resumed, got answered, or ended cleanly (done/stopped/archived)
+      const stillBlocked =
+        !t.archivedAt &&
+        (t.ended?.outcome === 'failed' ||
+          (!t.ended && last && (last.status === 'blocked' || last.status === 'question') && lastUnanswered) ||
+          (!t.ended && t.stalledAt > 0) ||
+          (!t.ended && t.retries >= 2 && Boolean(t.error)))
+
+      if (!stillBlocked) {
+        this.ticketTransientErrorCount.delete(t.id)
+        this.resolveAlertsMatching((a) => a.ticketId === t.id)
+        continue
+      }
+
+      const routeHealthy = isTicketRouteHealthy(t, zpSessionId)
+
+      // 1. Unanswered `blocked` or `question` report
+      if (!t.ended && last && (last.status === 'blocked' || last.status === 'question') && lastUnanswered) {
+        const eventKey = `ticket:${t.id}:${last.status}:${last.at}`
+        if (!this.seenTicketEventKeys.has(eventKey)) {
+          this.seenTicketEventKeys.add(eventKey)
+          if (last.at > 0 && last.at <= this.startedAtMs) continue
+          if (plat) {
+            this.recentSpecialistReportByPlatform.set(plat, nowMs)
+          }
+          const isQuestion = last.status === 'question'
+          const alert: BlockerAlertItem = {
+            alertId: `blk_${randomUUID().replace(/-/g, '').slice(0, 12)}`,
+            fingerprint: eventKey,
+            source: isQuestion ? 'ticket_question' : 'ticket_blocked',
+            severity: isQuestion ? 'action_required' : 'urgent',
+            platform: plat,
+            accountSlotId: null,
+            accountLabel: null,
+            specialistHandle: worker?.handle ?? null,
+            ticketId: t.id,
+            errorCode: isQuestion ? 'SPECIALIST_QUESTION' : 'SPECIALIST_BLOCKED',
+            title: isQuestion
+              ? `${platformLabel(plat)}需要您确认后继续`
+              : `${platformLabel(plat)}遇到卡点已暂停`,
+            summary: clipText(last.text || t.title || '专员上报需人工处理', 240),
+            recommendedAction: isQuestion
+              ? '请切回 @zp 对话确认决策，确认后专员将立即继续。'
+              : `请切回 @zp 查看卡点详情${plat ? `（或前往左侧「${platformLabel(plat)}」页处理）` : ''}。`,
+            targetView: platformToTargetView(plat),
+            occurredAt: new Date(last.at || nowMs).toISOString(),
+            acknowledgedAt: null,
+            resolvedAt: null,
+            zpNotifiedAt: null,
+            zpDeliveryMode: 'pending'
+          }
+          await this.escalateAlert(alert, {
+            healthyNativeRoute: routeHealthy,
+            extraNote: routeHealthy
+              ? undefined
+              : '该工单原属旧会话/旧子话题，已由系统自动切换至当前活跃主会话上报。'
+          })
+        }
+        continue
+      }
+
+      // 2. Permanent failure (`ended.outcome === 'failed'`)
+      if (t.ended?.outcome === 'failed') {
+        const endedAt = t.ended.at || t.updatedAt
+        const eventKey = `ticket:${t.id}:failed:${endedAt}`
+        if (!this.seenTicketEventKeys.has(eventKey)) {
+          this.seenTicketEventKeys.add(eventKey)
+          if (endedAt > 0 && endedAt <= this.startedAtMs) continue
+          if (t.error) {
+            this.seenTicketEventKeys.add(`ticket:${t.id}:error:${shortHash(t.error)}`)
+          }
+          const detail = t.error || '专员任务执行失败（网络/模型通道异常或进程中断）'
+          const alert: BlockerAlertItem = {
+            alertId: `blk_${randomUUID().replace(/-/g, '').slice(0, 12)}`,
+            fingerprint: eventKey,
+            source: 'ticket_failed',
+            severity: 'urgent',
+            platform: plat,
+            accountSlotId: null,
+            accountLabel: null,
+            specialistHandle: worker?.handle ?? null,
+            ticketId: t.id,
+            errorCode: 'TICKET_FAILED',
+            title: `${platformLabel(plat)}任务异常中断`,
+            summary: clipText(`${platformLabel(plat)}任务执行失败：${detail}`, 240),
+            recommendedAction: '请切回 @zp 查看异常详情并决定重试或稍后继续。',
+            targetView: platformToTargetView(plat),
+            occurredAt: new Date(endedAt || nowMs).toISOString(),
+            acknowledgedAt: null,
+            resolvedAt: null,
+            zpNotifiedAt: null,
+            zpDeliveryMode: 'pending'
+          }
+          await this.escalateAlert(alert, {
+            healthyNativeRoute: routeHealthy,
+            extraNote: routeHealthy
+              ? undefined
+              : '该失败工单原属旧会话/旧子话题，已由系统自动切换至当前活跃主会话上报。'
+          })
+        }
+        continue
+      }
+
+      // 3. Transient network retry 2nd failure (~45s early alert before 105s final fail)
+      if (!t.ended && t.retries >= 2 && t.error) {
+        const eventKey = `ticket:${t.id}:retry2`
+        if (!this.seenTicketEventKeys.has(eventKey)) {
+          this.seenTicketEventKeys.add(eventKey)
+          if (t.updatedAt > 0 && t.updatedAt <= this.startedAtMs) continue
+          const alert: BlockerAlertItem = {
+            alertId: `blk_${randomUUID().replace(/-/g, '').slice(0, 12)}`,
+            fingerprint: eventKey,
+            source: 'ticket_retry_warning',
+            severity: 'urgent',
+            platform: plat,
+            accountSlotId: null,
+            accountLabel: null,
+            specialistHandle: worker?.handle ?? null,
+            ticketId: t.id,
+            errorCode: 'TRANSIENT_RETRY_FAILED_TWICE',
+            title: `${platformLabel(plat)}网络连续重试失败`,
+            summary: clipText(
+              `${platformLabel(plat)}专员因网络/模型通道异常已连续重试 2 次失败（约 45 秒）：${t.error}`,
+              240
+            ),
+            recommendedAction: '系统正在做最后一次自动重试，您可先切回 @zp 了解情况或检查网络。',
+            targetView: platformToTargetView(plat),
+            occurredAt: new Date(t.updatedAt || nowMs).toISOString(),
+            acknowledgedAt: null,
+            resolvedAt: null,
+            zpNotifiedAt: null,
+            zpDeliveryMode: 'pending'
+          }
+          // Always inject directly into @zp current active main session (dsh-bots does NOT notify requester during retries!)
+          await this.escalateAlert(alert, { healthyNativeRoute: false })
+        }
+        continue
+      }
+
+      // 4. Stalled ticket
+      if (!t.ended && t.stalledAt > 0) {
+        const eventKey = `ticket:${t.id}:stalled:${t.stalledAt}`
+        if (!this.seenTicketEventKeys.has(eventKey)) {
+          this.seenTicketEventKeys.add(eventKey)
+          if (t.stalledAt <= this.startedAtMs) continue
+          const alert: BlockerAlertItem = {
+            alertId: `blk_${randomUUID().replace(/-/g, '').slice(0, 12)}`,
+            fingerprint: eventKey,
+            source: 'ticket_stalled',
+            severity: 'action_required',
+            platform: plat,
+            accountSlotId: null,
+            accountLabel: null,
+            specialistHandle: worker?.handle ?? null,
+            ticketId: t.id,
+            errorCode: 'TICKET_STALLED',
+            title: `${platformLabel(plat)}任务长时间无响应`,
+            summary: clipText(`${platformLabel(plat)}任务长时间未回传进展，可能已卡住。`, 240),
+            recommendedAction: '请切回 @zp 确认是否重试或停止该任务。',
+            targetView: platformToTargetView(plat),
+            occurredAt: new Date(t.stalledAt).toISOString(),
+            acknowledgedAt: null,
+            resolvedAt: null,
+            zpNotifiedAt: null,
+            zpDeliveryMode: 'pending'
+          }
+          await this.escalateAlert(alert, { healthyNativeRoute: routeHealthy })
+        }
+      }
+    }
+  }
+
+  /**
+   * Scans all configured slots' `platform-stop.json` and `account.lock` / `.lock` files.
+   * - Absent -> present triggers 3s grace fallback escalation to `@zp`
+   * - Present -> absent immediately resolves active alerts and resets cooldown
+   */
+  async scanPlatformFilesOnce(): Promise<void> {
+    if (this.disposed) return
+    if (!this.initializedBaseline) {
+      await this.initializeBaseline()
+    }
+    const slots = this.listMonitoredSlotDirs()
+    const nowMs = this.now()
+
+    for (const slot of slots) {
+      const slotKey = `${slot.platform}:${slot.accountId}`
+
+      // 1. platform-stop.json transition
+      const stop = await this.inspectStopFile(path.join(slot.dir, 'platform-stop.json'))
+      const wasStopPresent = this.platformStopPresent.get(slotKey) ?? false
+      this.platformStopPresent.set(slotKey, stop.present)
+
+      if (!wasStopPresent && stop.present) {
+        const classified = classifyStopReason(stop.parsed)
+        const fingerprint = `platform:${slotKey}:stop:${classified.isSessionExpiryOnly ? 'session' : 'risk'}`
+        this.scheduleGraceEscalation(`grace:stop:${slotKey}`, slot.platform, () => ({
+          alertId: `blk_${randomUUID().replace(/-/g, '').slice(0, 12)}`,
+          fingerprint,
+          source: 'platform_stop',
+          severity: 'urgent',
+          platform: slot.platform,
+          accountSlotId: slot.accountId,
+          accountLabel: slot.label || null,
+          specialistHandle: slot.platform === '51job' ? 'job51' : slot.platform,
+          ticketId: null,
+          errorCode: classified.code,
+          title: `${platformLabel(slot.platform)}${classified.title}`,
+          summary: `${platformLabel(slot.platform)}${slot.label ? `（${slot.label}）` : ''}已自动暂停 AI 操作（${classified.title}），待人工确认恢复。`,
+          recommendedAction: classified.recommendedAction,
+          targetView: slot.platform,
+          occurredAt: new Date(nowMs).toISOString(),
+          acknowledgedAt: null,
+          resolvedAt: null,
+          zpNotifiedAt: null,
+          zpDeliveryMode: 'pending'
+        }))
+      } else if (wasStopPresent && !stop.present) {
+        // User cleared platform-stop.json -> auto-resolve & reset cooldown immediately!
+        const timer = this.graceTimers.get(`grace:stop:${slotKey}`)
+        if (timer) {
+          clearTimeout(timer)
+          this.graceTimers.delete(`grace:stop:${slotKey}`)
+        }
+        this.resolveAlertsMatching(
+          (a) =>
+            a.platform === slot.platform &&
+            (a.source === 'platform_stop' || a.source === 'tool_blocker') &&
+            (a.accountSlotId == null || a.accountSlotId === slot.accountId)
+        )
+        this.cooldownMap.delete(`platform:${slotKey}:stop:risk`)
+        this.cooldownMap.delete(`platform:${slotKey}:stop:session`)
+      }
+
+      // 2. account.lock / stuck lock detection
+      const lock = await this.inspectStaleLock(slot.dir)
+      const wasLockStuck = this.staleLockPresent.get(slotKey) ?? false
+      this.staleLockPresent.set(slotKey, lock.stuck)
+
+      if (!wasLockStuck && lock.stuck) {
+        const fingerprint = `platform:${slotKey}:write_lock`
+        this.scheduleGraceEscalation(`grace:lock:${slotKey}`, slot.platform, () => ({
+          alertId: `blk_${randomUUID().replace(/-/g, '').slice(0, 12)}`,
+          fingerprint,
+          source: 'write_lock_stuck',
+          severity: 'urgent',
+          platform: slot.platform,
+          accountSlotId: slot.accountId,
+          accountLabel: slot.label || null,
+          specialistHandle: slot.platform === '51job' ? 'job51' : slot.platform,
+          ticketId: null,
+          errorCode: lock.deadPid ? 'STALE_WRITE_LOCK_DEAD_PID' : 'ACCOUNT_LOCK_PRESENT',
+          title: `${platformLabel(slot.platform)}出现残留写锁`,
+          summary: `${platformLabel(slot.platform)}${slot.label ? `（${slot.label}）` : ''}检测到未释放的写入保护锁，后续打招呼/索件操作已被暂停以防重复发送。`,
+          recommendedAction: `请前往左侧「${platformLabel(slot.platform)}」页运行一次本机诊断或确认连接状态以解除残留锁。`,
+          targetView: slot.platform,
+          occurredAt: new Date(nowMs).toISOString(),
+          acknowledgedAt: null,
+          resolvedAt: null,
+          zpNotifiedAt: null,
+          zpDeliveryMode: 'pending'
+        }))
+      } else if (wasLockStuck && !lock.stuck) {
+        const timer = this.graceTimers.get(`grace:lock:${slotKey}`)
+        if (timer) {
+          clearTimeout(timer)
+          this.graceTimers.delete(`grace:lock:${slotKey}`)
+        }
+        this.resolveAlertsMatching(
+          (a) =>
+            a.platform === slot.platform &&
+            a.source === 'write_lock_stuck' &&
+            (a.accountSlotId == null || a.accountSlotId === slot.accountId)
+        )
+        this.cooldownMap.delete(`platform:${slotKey}:write_lock`)
+      }
+    }
+  }
+
+  /**
+   * Real-time hook for `tools/result` or thrown tool/CLI errors.
+   * Uses a 3s grace window so if the specialist calls `bot_send_message(status: "blocked")`
+   * immediately, it coalesces cleanly instead of double-notifying `@zp`.
+   */
+  observeToolOrCliBlocker(params: {
+    sessionId?: string | null
+    toolName?: string
+    platform?: PlatformId | 'beisen' | 'zhiyu' | null
+    accountSlotId?: string | null
+    errorCode?: string | null
+    errorMessage?: string | null
+  }): void {
+    if (this.disposed) return
+    if (params.sessionId) {
+      if (this.isCommissionSession?.(params.sessionId)) return
+      if (this.isDingTalkHmSession?.(params.sessionId)) return
+    }
+    const rawCode = (params.errorCode ?? '').trim()
+    const rawMessage = (params.errorMessage ?? '').trim()
+    if (rawCode && BENIGN_NON_BLOCKER_CODE_RE.test(rawCode)) return
+
+    const combined = `${rawCode} ${rawMessage}`
+    const matched = ACTIONABLE_TOOL_BLOCKER_RE.exec(combined)
+    if (!matched) return
+
+    const detectedCode = (rawCode || matched[0]).toUpperCase()
+    if (BENIGN_NON_BLOCKER_CODE_RE.test(detectedCode)) return
+
+    const inferredPlatform: PlatformId | 'beisen' | 'zhiyu' | null =
+      params.platform ??
+      (/ZHIYU_/i.test(detectedCode)
+        ? 'zhiyu'
+        : /BEISEN_/i.test(detectedCode)
+          ? 'beisen'
+          : /BOSS_/i.test(detectedCode)
+            ? 'boss'
+            : /ZHILIAN_/i.test(detectedCode)
+              ? 'zhilian'
+              : /LIEPIN_/i.test(detectedCode)
+                ? 'liepin'
+                : /FIFTYONEJOB_|51JOB_/i.test(detectedCode)
+                  ? '51job'
+                  : null)
+
+    const nowMs = this.now()
+    if (inferredPlatform) {
+      this.recentPlatformActivityAt.set(inferredPlatform, nowMs)
+    }
+
+    const slotKey = `${inferredPlatform ?? 'general'}:${params.accountSlotId ?? 'default'}`
+    const isDecisionNeeded = /DISAMBIGUATION/i.test(detectedCode)
+    const isAuthIssue = /LOGIN|AUTH|SESSION_EXPIRED|SESSION_INVALID|ZHIYU_AUTH/i.test(detectedCode)
+    const isLockIssue = /LOCK|UNRESOLVED|EXTERNAL_ACTION_UNKNOWN|WRITE_UNKNOWN/i.test(detectedCode)
+    const isQuotaIssue = /QUOTA|PAID_REQUIRED/i.test(detectedCode)
+
+    const codeGroup = isDecisionNeeded
+      ? 'disambiguation'
+      : isAuthIssue
+        ? 'auth'
+        : isLockIssue
+          ? 'lock'
+          : isQuotaIssue
+            ? 'quota'
+            : 'risk'
+
+    const fingerprint = `platform:${slotKey}:tool:${codeGroup}`
+    const platName = platformLabel(inferredPlatform)
+    const title = isDecisionNeeded
+      ? `${platName}多账号需您指定`
+      : isAuthIssue
+        ? `${platName}登录/授权失效`
+        : isLockIssue
+          ? `${platName}存在未决写锁`
+          : isQuotaIssue
+            ? `${platName}额度或付费受限`
+            : `${platName}触发风控/安全验证`
+
+    const recommendedAction = isDecisionNeeded
+      ? '请切回 @zp 指定要使用的目标招聘账号后继续。'
+      : isAuthIssue
+        ? `请前往左侧「${platName}」页重新扫码登录或授权，完成后告诉 @zp 继续。`
+        : isLockIssue
+          ? `请前往左侧「${platName}」页核查连接/清锁，确认无重复发送后继续。`
+          : isQuotaIssue
+            ? `请切回 @zp 确认额度状态或调整推进策略。`
+            : `请前往左侧「${platName}」页完成安全验证后点击「处理完成，继续 AI」。`
+
+    const ticketIdMatch = params.sessionId ? /^ticket-(t[a-z0-9]{8})$/.exec(params.sessionId) : null
+
+    this.scheduleGraceEscalation(`grace:tool:${slotKey}:${codeGroup}`, inferredPlatform, () => ({
+      alertId: `blk_${randomUUID().replace(/-/g, '').slice(0, 12)}`,
+      fingerprint,
+      source: 'tool_blocker',
+      severity: isDecisionNeeded ? 'action_required' : 'urgent',
+      platform: inferredPlatform,
+      accountSlotId: params.accountSlotId ?? null,
+      accountLabel: null,
+      specialistHandle:
+        inferredPlatform === '51job'
+          ? 'job51'
+          : inferredPlatform && inferredPlatform !== 'zhiyu'
+            ? inferredPlatform
+            : null,
+      ticketId: ticketIdMatch?.[1] ?? null,
+      errorCode: detectedCode,
+      title,
+      summary: clipText(rawMessage || `${platName}执行受阻（${title}），已停止等待人工处理。`, 240),
+      recommendedAction,
+      targetView: platformToTargetView(inferredPlatform),
+      occurredAt: new Date(nowMs).toISOString(),
+      acknowledgedAt: null,
+      resolvedAt: null,
+      zpNotifiedAt: null,
+      zpDeliveryMode: 'pending'
+    }))
+  }
+
+  /**
+   * Real-time hook for `agent/error` events.
+   * - On recruiting specialist ticket sessions:
+   *   - Permanent errors (ENOTFOUND, 401, billing, etc.) escalate immediately (≤3s).
+   *   - Transient errors escalate early on the 2nd failure (~45s) instead of waiting 105s.
+   * - On `@zp`'s own active main session:
+   *   - Immediately falls back any pending healthy-route watches to `ui_fallback_only` so HR still sees the banner!
+   */
+  observeAgentError(sessionId: string | null, error: unknown): void {
+    if (this.disposed || !sessionId) return
+    if (this.isCommissionSession?.(sessionId) || this.isDingTalkHmSession?.(sessionId)) return
+    if (isEmptyResponseError(error)) return
+    if (error && typeof error === 'object' && (error as { name?: unknown }).name === 'AbortError') {
+      return
+    }
+
+    const zpBot = this.resolveDispatcherBot()
+    if (zpBot?.sessionId && sessionId === zpBot.sessionId) {
+      // @zp itself encountered an LLM/network error while a blocker watch was pending -> UI fallback immediately
+      for (const [alertId, watch] of this.healthyWatches.entries()) {
+        if (watch.zpSessionId !== sessionId) continue
+        clearTimeout(watch.timer)
+        this.healthyWatches.delete(alertId)
+        const alert = this.activeAlerts.get(alertId)
+        if (alert && !alert.resolvedAt) {
+          alert.zpDeliveryMode = 'ui_fallback_only'
+          this.upsertActiveAlert(alert)
+        }
+      }
+      return
+    }
+
+    const ticketMatch = /^ticket-(t[a-z0-9]{8})$/.exec(sessionId)
+    if (!ticketMatch) return
+    const ticketId = ticketMatch[1]
+
+    const errText =
+      typeof error === 'string'
+        ? error
+        : error && typeof error === 'object'
+          ? String(
+              (error as { failure?: { message?: unknown }; message?: unknown; code?: unknown })
+                .failure?.message ??
+                (error as { message?: unknown }).message ??
+                (error as { code?: unknown }).code ??
+                '模型或网络调用失败'
+            )
+          : '模型或网络调用失败'
+
+    const transient = isTransientBlockerError(error)
+    if (transient) {
+      const nextCount = (this.ticketTransientErrorCount.get(ticketId) ?? 0) + 1
+      this.ticketTransientErrorCount.set(ticketId, nextCount)
+      // Allow 1st transient retry (15s) to self-heal; alert early on 2nd failure (~45s)
+      if (nextCount < 2) return
+      const eventKey = `ticket:${ticketId}:retry2`
+      if (this.seenTicketEventKeys.has(eventKey)) return
+      this.seenTicketEventKeys.add(eventKey)
+      const alert: BlockerAlertItem = {
+        alertId: `blk_${randomUUID().replace(/-/g, '').slice(0, 12)}`,
+        fingerprint: eventKey,
+        source: 'ticket_retry_warning',
+        severity: 'urgent',
+        platform: null,
+        accountSlotId: null,
+        accountLabel: null,
+        specialistHandle: null,
+        ticketId,
+        errorCode: 'TRANSIENT_RETRY_FAILED_TWICE',
+        title: '专员网络连续重试失败',
+        summary: clipText(`子专员执行期间连续 2 次网络/模型调用失败（约 45 秒）：${errText}`, 240),
+        recommendedAction: '系统正在做最后一次重试，请切回 @zp 关注或稍后确认网络。',
+        targetView: null,
+        occurredAt: new Date(this.now()).toISOString(),
+        acknowledgedAt: null,
+        resolvedAt: null,
+        zpNotifiedAt: null,
+        zpDeliveryMode: 'pending'
+      }
+      void this.escalateAlert(alert, { healthyNativeRoute: false })
+      return
+    }
+
+    // Permanent / non-transient error -> escalate immediately without waiting
+    const eventKey = `ticket:${ticketId}:agent_error:${shortHash(errText)}`
+    if (this.seenTicketEventKeys.has(eventKey)) return
+    this.seenTicketEventKeys.add(eventKey)
+    const alert: BlockerAlertItem = {
+      alertId: `blk_${randomUUID().replace(/-/g, '').slice(0, 12)}`,
+      fingerprint: eventKey,
+      source: 'ticket_failed',
+      severity: 'urgent',
+      platform: null,
+      accountSlotId: null,
+      accountLabel: null,
+      specialistHandle: null,
+      ticketId,
+      errorCode: 'SPECIALIST_AGENT_ERROR',
+      title: '专员任务发生异常中断',
+      summary: clipText(`子专员执行发生异常已中断：${errText}`, 240),
+      recommendedAction: '请切回 @zp 查看详情，网络或通道恢复后可一键续跑。',
+      targetView: null,
+      occurredAt: new Date(this.now()).toISOString(),
+      acknowledgedAt: null,
+      resolvedAt: null,
+      zpNotifiedAt: null,
+      zpDeliveryMode: 'pending'
+    }
+    void this.escalateAlert(alert, { healthyNativeRoute: false })
+  }
+
+  /**
+   * Real-time hook for `session/event` payloads.
+   * 1. On `@zp` active main session: detects whether `@zp` properly replied to a healthy-route
+   *    blocker or swallowed it with `NO_REPLY` (immediately firing max-1 fallback wakeup).
+   * 2. On specialist ticket sessions: detects plain-text blocker leaks when the specialist ends
+   *    its turn without calling `bot_send_message`.
+   */
+  observeSessionEvent(sessionId: string | null, event: Record<string, unknown> | null): void {
+    if (this.disposed || !sessionId || !event) return
+    if (this.isCommissionSession?.(sessionId) || this.isDingTalkHmSession?.(sessionId)) return
+
+    const eventType = typeof event.type === 'string' ? event.type : ''
+    const data =
+      event.data && typeof event.data === 'object'
+        ? (event.data as Record<string, unknown>)
+        : null
+
+    // Anti-loop: ignore our own injected wake-up `user/message` events
+    if (eventType === 'user/message') {
+      const msgId = typeof data?.id === 'string' ? data.id : ''
+      if (
+        msgId.startsWith(BLOCKER_MESSAGE_ID_PREFIX) ||
+        this.selfInjectedMessageIds.has(msgId)
+      ) {
+        return
+      }
+      const text = extractTextFromMessageContent(data?.content)
+      if (text.includes(BLOCKER_ESCALATION_MARKER)) {
+        return
+      }
+    }
+
+    const zpBot = this.resolveDispatcherBot()
+    if (zpBot?.sessionId && sessionId === zpBot.sessionId) {
+      if (eventType === 'assistant/message') {
+        const msgObj =
+          data?.message && typeof data.message === 'object'
+            ? (data.message as Record<string, unknown>)
+            : null
+        const content = msgObj?.content
+        const toolCalls = extractToolCallNamesFromContent(content)
+        const text = extractTextFromMessageContent(content)
+        if (toolCalls.length === 0 && text) {
+          if (isNoReplyText(text)) {
+            // @zp swallowed a healthy-route blocker with NO_REPLY -> immediate single retry!
+            for (const [alertId, watch] of [...this.healthyWatches.entries()]) {
+              if (watch.zpSessionId !== sessionId) continue
+              void this.handleHealthyWatchTimeout(alertId)
+            }
+          } else {
+            // @zp emitted a genuine visible reply to the user in main chat!
+            for (const [alertId, watch] of [...this.healthyWatches.entries()]) {
+              if (watch.zpSessionId !== sessionId) continue
+              clearTimeout(watch.timer)
+              this.healthyWatches.delete(alertId)
+              const alert = this.activeAlerts.get(alertId)
+              if (alert && !alert.resolvedAt) {
+                alert.zpDeliveryMode = 'native_healthy'
+                alert.zpNotifiedAt = new Date(this.now()).toISOString()
+              }
+            }
+          }
+        }
+      }
+      return
+    }
+
+    // Track specialist ticket session turns for silent plain-text blocker leaks
+    const ticketMatch = /^ticket-(t[a-z0-9]{8})$/.exec(sessionId)
+    if (!ticketMatch) return
+    const ticketId = ticketMatch[1]
+
+    if (eventType === 'turn/start' || eventType === 'user/message') {
+      this.ticketTurnTrackers.set(ticketId, {
+        calledBotSendMessage: false,
+        lastAssistantText: ''
+      })
+      return
+    }
+
+    if (eventType === 'assistant/message') {
+      const tracker = this.ticketTurnTrackers.get(ticketId) ?? {
+        calledBotSendMessage: false,
+        lastAssistantText: ''
+      }
+      const msgObj =
+        data?.message && typeof data.message === 'object'
+          ? (data.message as Record<string, unknown>)
+          : null
+      const content = msgObj?.content
+      const toolCalls = extractToolCallNamesFromContent(content)
+      if (toolCalls.includes('bot_send_message')) {
+        tracker.calledBotSendMessage = true
+      }
+      const text = extractTextFromMessageContent(content)
+      if (text && !isNoReplyText(text)) {
+        tracker.lastAssistantText = text
+      }
+      this.ticketTurnTrackers.set(ticketId, tracker)
+      return
+    }
+
+    if (eventType === 'turn/end') {
+      const tracker = this.ticketTurnTrackers.get(ticketId)
+      this.ticketTurnTrackers.delete(ticketId)
+      const reasonKind =
+        data?.reason && typeof data.reason === 'object'
+          ? String((data.reason as Record<string, unknown>).kind ?? '')
+          : ''
+      if (
+        reasonKind === 'completed' &&
+        tracker &&
+        !tracker.calledBotSendMessage &&
+        tracker.lastAssistantText &&
+        SILENT_TEXT_BLOCKER_RE.test(tracker.lastAssistantText)
+      ) {
+        const fingerprint = `ticket:${ticketId}:silent_text:${shortHash(tracker.lastAssistantText.slice(0, 120))}`
+        if (this.seenTicketEventKeys.has(fingerprint)) return
+        this.seenTicketEventKeys.add(fingerprint)
+        const alert: BlockerAlertItem = {
+          alertId: `blk_${randomUUID().replace(/-/g, '').slice(0, 12)}`,
+          fingerprint,
+          source: 'ticket_silent_text',
+          severity: 'urgent',
+          platform: null,
+          accountSlotId: null,
+          accountLabel: null,
+          specialistHandle: null,
+          ticketId,
+          errorCode: 'SPECIALIST_SILENT_TEXT_BLOCKER',
+          title: '专员疑似遇阻未正式回报',
+          summary: clipText(tracker.lastAssistantText, 240),
+          recommendedAction: '请切回 @zp 查看卡点并决定下一步处理。',
+          targetView: null,
+          occurredAt: new Date(this.now()).toISOString(),
+          acknowledgedAt: null,
+          resolvedAt: null,
+          zpNotifiedAt: null,
+          zpDeliveryMode: 'pending'
+        }
+        void this.escalateAlert(alert, {
+          healthyNativeRoute: false,
+          extraNote: '该专员在工单会话输出了卡点说明但遗漏调用 bot_send_message，已由系统兜底转达。'
+        })
+      }
+    }
+  }
+
+  /**
+   * Notifies the watcher that a platform stop or lock was manually cleared by HR (e.g. via HTTP clear-stop).
+   */
+  markPlatformRecovered(platform: PlatformId, accountSlotId?: string | null): void {
+    const slotId = accountSlotId || 'default'
+    const slotKey = `${platform}:${slotId}`
+    this.platformStopPresent.set(slotKey, false)
+    this.staleLockPresent.set(slotKey, false)
+    for (const prefix of [`grace:stop:${slotKey}`, `grace:lock:${slotKey}`]) {
+      const timer = this.graceTimers.get(prefix)
+      if (timer) {
+        clearTimeout(timer)
+        this.graceTimers.delete(prefix)
+      }
+    }
+    this.resolveAlertsMatching(
+      (a) =>
+        a.platform === platform &&
+        (a.accountSlotId == null || a.accountSlotId === slotId)
+    )
+    this.cooldownMap.delete(`platform:${slotKey}:stop:risk`)
+    this.cooldownMap.delete(`platform:${slotKey}:stop:session`)
+    this.cooldownMap.delete(`platform:${slotKey}:write_lock`)
+  }
+
+  async scanOnce(): Promise<void> {
+    await Promise.all([this.scanTicketsOnce(), this.scanPlatformFilesOnce()])
+  }
+
+  start(): void {
+    if (this.disposed) return
+    void this.initializeBaseline().catch(() => undefined)
+    if (!this.ticketPollTimer && this.ticketPollIntervalMs > 0) {
+      this.ticketPollTimer = setInterval(() => {
+        void this.scanTicketsOnce().catch((err) => {
+          this.logger?.warn?.(
+            `[blocker-watcher] ticket scan error: ${err instanceof Error ? err.message : String(err)}`
+          )
+        })
+      }, this.ticketPollIntervalMs)
+      this.ticketPollTimer.unref?.()
+    }
+    if (!this.platformPollTimer && this.platformPollIntervalMs > 0) {
+      this.platformPollTimer = setInterval(() => {
+        void this.scanPlatformFilesOnce().catch((err) => {
+          this.logger?.warn?.(
+            `[blocker-watcher] platform scan error: ${err instanceof Error ? err.message : String(err)}`
+          )
+        })
+      }, this.platformPollIntervalMs)
+      this.platformPollTimer.unref?.()
+    }
+  }
+
+  dispose(): void {
+    this.disposed = true
+    if (this.ticketPollTimer) {
+      clearInterval(this.ticketPollTimer)
+      this.ticketPollTimer = null
+    }
+    if (this.platformPollTimer) {
+      clearInterval(this.platformPollTimer)
+      this.platformPollTimer = null
+    }
+    for (const timer of this.graceTimers.values()) {
+      clearTimeout(timer)
+    }
+    this.graceTimers.clear()
+    for (const watch of this.healthyWatches.values()) {
+      clearTimeout(watch.timer)
+    }
+    this.healthyWatches.clear()
+    this.listeners.clear()
+  }
+}
