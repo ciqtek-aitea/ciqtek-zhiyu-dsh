@@ -452,7 +452,8 @@ export const CLI_RESULT_OUTPUT_SCHEMA: DshValueSchemaSpec = {
       required: true
     },
     signal: { type: 'json', required: true },
-    durationMs: { type: 'integer', required: true }
+    durationMs: { type: 'integer', required: true },
+    errorMeta: { type: 'json' }
   }
 }
 
@@ -726,7 +727,8 @@ function formatLosslessCliResult(res: CliExecutionResult<unknown>): DshJsonValue
     errorCode: res.errorCode ?? null,
     errorMessage: res.errorMessage ?? null,
     signal: toLosslessJson(res.signal ?? null),
-    durationMs: Math.max(0, Math.round(res.durationMs ?? 0))
+    durationMs: Math.max(0, Math.round(res.durationMs ?? 0)),
+    ...(!res.ok && res.errorMeta ? { errorMeta: toLosslessJson(res.errorMeta) } : {})
   }
 }
 
@@ -3655,7 +3657,8 @@ export function buildRecruitingDshToolSpecs(
       name: 'recruit_liepin_whoami',
       description: '只读查询当前猎聘登录账号与企业身份（自动执行人机互斥锁与单向 Cookie 同步）。',
       environment: 'independent',
-      timeoutMs: 45_000,
+      // Covers 75s NodeCliRunner whoami budget without bloating to 300s (merge note #204: keep <= 90_000)
+      timeoutMs: 90_000,
       isConcurrencySafe: () => false,
       parameters: {
         account: ACCOUNT_PARAM_SPEC
@@ -4167,7 +4170,8 @@ export function buildRecruitingDshToolSpecs(
       description:
         '跨平台只读核验登录账号与企业身份（支持 liepin / boss / zhilian / 51job，自动执行渠道互斥锁与单向 Cookie 同步）。',
       environment: 'independent',
-      timeoutMs: 45_000,
+      // Covers 75s NodeCliRunner whoami budget without bloating to 300s (merge note #204: keep <= 90_000)
+      timeoutMs: 90_000,
       isConcurrencySafe: () => false,
       parameters: {
         platform: {

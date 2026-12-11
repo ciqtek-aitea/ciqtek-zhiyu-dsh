@@ -45,9 +45,11 @@ import {
   isAuthExpiredChannelStatus,
   isChannelLockedStatus,
   isSilentAutoSyncError,
+  isTransportAutoSyncError,
   resolveChannelInitialUrl,
   shouldAutoRedirectWebviewToLogin,
   shouldTriggerAutoSync,
+  type AutoSyncAttemptOutcome,
   type LiepinAutoSyncHandle
 } from '../lib/channel-auto-sync.js'
 import { controlStateLabel, formatElapsedTimer } from '../lib/review-utils.js'
@@ -97,7 +99,10 @@ interface PersistentChannelWebviewPaneProps {
   browserBridge?: DesktopBrowserBridge | null
   onLeaseReady: (slotKey: ChannelSlotKey, lease: string | null) => void
   onRegisterPaneActions: (slotKey: ChannelSlotKey, actions: ChannelPaneActions | null) => void
-  onTriggerAutoSync: (platform: PlatformId, accountId: string) => Promise<boolean>
+  onTriggerAutoSync: (
+    platform: PlatformId,
+    accountId: string
+  ) => Promise<AutoSyncAttemptOutcome>
   onTakeOver: (platform: PlatformId, accountId: string) => Promise<void>
 }
 
@@ -862,7 +867,7 @@ export function ChannelBrowserTab({
       platform: PlatformId,
       mode: 'manual' | 'auto',
       accountId: string = DEFAULT_ACCOUNT_SLOT_ID
-    ): Promise<boolean> => {
+    ): Promise<AutoSyncAttemptOutcome> => {
       const slotKey = makeChannelSlotKey(platform, accountId)
       const st = slotStatusMapRef.current[slotKey]
       if (
@@ -892,15 +897,31 @@ export function ChannelBrowserTab({
         }
         const lease = leasesRef.current[slotKey] || partition
         const snapshot = await browserBridge.readSessionSnapshot(lease, descriptor.allowedDomains)
+        const syncOpts = mode === 'auto' ? { mode: 'auto' as const } : undefined
         const nextStatus =
           accountId !== DEFAULT_ACCOUNT_SLOT_ID
-            ? await apiClient.syncChannelSnapshot(platform, snapshot, accountId)
-            : await apiClient.syncChannelSnapshot(platform, snapshot)
+            ? await apiClient.syncChannelSnapshot(platform, snapshot, accountId, syncOpts)
+            : await apiClient.syncChannelSnapshot(platform, snapshot, undefined, syncOpts)
         setSlotStatusMap((prev) => ({ ...prev, [slotKey]: nextStatus }))
-        setAutoSyncHints((prev) => ({ ...prev, [slotKey]: null }))
+        const transportWarn =
+          nextStatus.workspaceWarning && isTransportAutoSyncError(nextStatus.workspaceWarning)
+            ? nextStatus.workspaceWarning
+            : null
+        if (transportWarn) {
+          if (mode === 'auto') {
+            setAutoSyncHints((prev) => ({ ...prev, [slotKey]: transportWarn.message }))
+          }
+        } else {
+          setAutoSyncHints((prev) => ({ ...prev, [slotKey]: null }))
+        }
         setActionError(null)
         onChannelStatusChangedRef.current?.(nextStatus)
+        if (transportWarn) {
+          return 'cooldown'
+        }
         return nextStatus.state === 'human_gui' && Boolean(nextStatus.lastSyncedAt)
+          ? 'synced'
+          : 'retry'
       } catch (err) {
         const errCode = (err as { code?: string })?.code
         const message = (err as Error)?.message || `单向同步${descriptor.label}登录态失败`
@@ -911,7 +932,7 @@ export function ChannelBrowserTab({
         } else {
           setAutoSyncHints((prev) => ({ ...prev, [slotKey]: message }))
         }
-        return false
+        return isTransportAutoSyncError(err) ? 'cooldown' : 'retry'
       } finally {
         syncingSetRef.current.delete(slotKey)
         setSyncingSlotKey((curr) => (curr === slotKey ? null : curr))
@@ -921,7 +942,7 @@ export function ChannelBrowserTab({
   )
 
   const handleAutoSyncForSlot = useCallback(
-    (platform: PlatformId, accountId: string): Promise<boolean> =>
+    (platform: PlatformId, accountId: string): Promise<AutoSyncAttemptOutcome> =>
       performOneWaySyncSnapshot(platform, 'auto', accountId),
     [performOneWaySyncSnapshot]
   )

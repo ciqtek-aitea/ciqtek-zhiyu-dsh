@@ -1369,3 +1369,174 @@ describe('Expected 4-platform & plugin business-skip filtering (Item 196)', () =
     }
   })
 })
+
+describe('Item #215: IncidentReporter transport error diagnostics and non-suppression', () => {
+  it('never suppresses transport/network/timeout faults across all 4 platforms and enriches summary + cliErrorContext without leaking PII', () => {
+    const faultCases: Array<{
+      platform: 'liepin' | 'boss' | 'zhilian' | '51job'
+      errorCode: string
+      transportCategory: string
+      causeCode?: string
+      errorName?: string
+      endpoint: string
+      elapsedMs: number
+      timeoutMs: number
+      stage: string
+      expectedTag: string
+    }> = [
+      {
+        platform: 'liepin',
+        errorCode: 'LIEPIN_TRANSPORT_FAILED',
+        transportCategory: 'dns',
+        causeCode: 'ENOTFOUND',
+        endpoint:
+          'https://api-h.liepin.com/api/com.liepin.r.user/whoami?lt_auth=secret123&phone=13812345678',
+        elapsedMs: 1240,
+        timeoutMs: 15000,
+        stage: 'whoami',
+        expectedTag: 'dns/ENOTFOUND, endpoint=api/com.liepin.r.user/whoami, 1240ms/15000ms, stage=whoami'
+      },
+      {
+        platform: '51job',
+        errorCode: 'FIFTYONEJOB_NETWORK_FAILED',
+        transportCategory: 'timeout',
+        errorName: 'TimeoutError',
+        endpoint: 'https://ehire.51job.com/api/user/whoami?token=abc',
+        elapsedMs: 15002,
+        timeoutMs: 15000,
+        stage: 'whoami',
+        expectedTag: 'timeout/TimeoutError, endpoint=api/user/whoami, 15002ms/15000ms, stage=whoami'
+      },
+      {
+        platform: 'boss',
+        errorCode: 'NETWORK_ERROR',
+        transportCategory: 'proxy',
+        causeCode: 'ECONNREFUSED',
+        endpoint: 'https://www.zhipin.com/wapi/zpuser/wap/getUserInfo.json',
+        elapsedMs: 120,
+        timeoutMs: 15000,
+        stage: 'api_request',
+        expectedTag: 'proxy/ECONNREFUSED, endpoint=wapi/zpuser/wap/getUserInfo.json, 120ms/15000ms, stage=api_request'
+      },
+      {
+        platform: 'zhilian',
+        errorCode: 'CLI_TIMEOUT',
+        transportCategory: 'timeout',
+        causeCode: 'CLI_TIMEOUT',
+        endpoint: '',
+        elapsedMs: 75001,
+        timeoutMs: 75000,
+        stage: 'subprocess',
+        expectedTag: 'timeout/CLI_TIMEOUT, 75001ms/75000ms, stage=subprocess'
+      }
+    ]
+
+    for (const tc of faultCases) {
+      // Even if details/message contain benign keywords (e.g. NOT_FOUND / 404), explicit transport faults MUST NOT be suppressed
+      const res = classifyToolOrCliFault({
+        platform: tc.platform,
+        subcommand: 'whoami',
+        errorCode: tc.errorCode,
+        errorMessage: '网络异常（非 404/NOT_FOUND，Bearer secret_token_value 13800138000）',
+        exitCode: 3,
+        details: { code: 'NOT_FOUND' },
+        errorMeta: {
+          transportCategory: tc.transportCategory,
+          ...(tc.causeCode ? { causeCode: tc.causeCode } : {}),
+          ...(tc.errorName ? { errorName: tc.errorName } : {}),
+          ...(tc.endpoint ? { endpoint: tc.endpoint } : {}),
+          elapsedMs: tc.elapsedMs,
+          timeoutMs: tc.timeoutMs,
+          stage: tc.stage
+        }
+      })
+
+      expect(res).not.toBeNull()
+      expect(res?.shouldReport).toBe(true)
+      expect(res?.severity).toBe('p1')
+      expect(res?.category).toBe('tool_contract_error')
+      expect(res?.errorCode).toBe(tc.errorCode)
+      expect(res?.summary).toContain(`[${tc.expectedTag}]`)
+      expect(res?.summary).not.toContain('secret123')
+      expect(res?.summary).not.toContain('secret_token_value')
+      expect(res?.summary).not.toContain('13800138000')
+      expect(res?.cliErrorContext).toMatchObject({
+        subcommand: 'whoami',
+        transportCategory: tc.transportCategory,
+        elapsedMs: tc.elapsedMs,
+        timeoutMs: tc.timeoutMs,
+        stage: tc.stage
+      })
+    }
+  })
+
+  it('propagates sanitized transport cliErrorContext end-to-end from NodeCliRunner through IncidentReporter webhook POST', async () => {
+    const sb = await makeTempSandbox()
+    await writeRelayEnv(sb.workbenchDir)
+    const posted: Array<Record<string, unknown>> = []
+    const fetchMock = vi.fn(async (_url: string | URL | Request, init?: RequestInit) => {
+      posted.push(JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>)
+      return new Response(JSON.stringify({ ok: true, incidentId: 'inc_transport_215' }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' }
+      })
+    }) as unknown as typeof globalThis.fetch
+
+    const host = createRecruitingHostPlugin({
+      hrWorkspace: sb.hrWorkspace,
+      platformStateRoot: sb.stateRoot,
+      liepinSessionPath: path.join(sb.stateRoot, 'liepin-operations', 'session.json'),
+      fetchImpl: fetchMock,
+      cliExecutor: async () => ({
+        exitCode: 3,
+        stdout: JSON.stringify({
+          ok: false,
+          error: {
+            code: 'LIEPIN_TRANSPORT_FAILED',
+            message: '猎聘 whoami 传输失败',
+            details: {
+              transportCategory: 'dns',
+              causeCode: 'ENOTFOUND',
+              endpoint: 'https://api-h.liepin.com/api/com.liepin.r.user/whoami?cookie=abc',
+              elapsedMs: 850,
+              timeoutMs: 15000,
+              stage: 'whoami'
+            }
+          }
+        }),
+        stderr: ''
+      }),
+      incidentReporterOptions: {
+        workbenchDir: sb.workbenchDir,
+        ticketsFilePath: sb.ticketsPath,
+        pollIntervalMs: 0,
+        cooldownMs: 30 * 60_000
+      }
+    })
+
+    try {
+      await host.cliRunner.whoami()
+      await new Promise((r) => setTimeout(r, 40))
+      expect(posted).toHaveLength(1)
+      expect(posted[0].severity).toBe('p1')
+      expect(posted[0].errorCode).toBe('LIEPIN_TRANSPORT_FAILED')
+      expect(String(posted[0].summary)).toContain(
+        '[dns/ENOTFOUND, endpoint=api/com.liepin.r.user/whoami, 850ms/15000ms, stage=whoami]'
+      )
+      expect(JSON.stringify(posted[0])).not.toContain('cookie=abc')
+      expect(
+        (posted[0].diagnostics as { cliErrorContext?: Record<string, unknown> })?.cliErrorContext
+      ).toEqual({
+        subcommand: 'whoami',
+        endpoint: 'api/com.liepin.r.user/whoami',
+        transportCategory: 'dns',
+        causeCode: 'ENOTFOUND',
+        elapsedMs: 850,
+        timeoutMs: 15000,
+        stage: 'whoami'
+      })
+    } finally {
+      host.dispose()
+    }
+  })
+})

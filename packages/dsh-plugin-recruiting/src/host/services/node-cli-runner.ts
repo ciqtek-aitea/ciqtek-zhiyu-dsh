@@ -399,7 +399,23 @@ export interface CliErrorMeta {
   scope?: string | null
   status?: string | null
   retryPolicy?: string | null
+  transportCategory?: string | null
+  causeCode?: string | null
+  errorName?: string | null
+  elapsedMs?: number | null
+  timeoutMs?: number | null
+  stage?: string | null
+  syscall?: string | null
 }
+
+/**
+ * Default subprocess timeout budget for `whoami` (covers max ~45s Liepin actionPacing + 25s
+ * network budget + 5s overhead without false-killing legitimate paced calls on main).
+ * Merge note (#204): when merged with fix-item204-dsh's `resolveEffectiveTimeoutBudget()`,
+ * exempt `first === 'whoami'` from the 300s/360s static platform floor (use idle base 45_000ms
+ * dynamically renewed on stderr `action_pacing`/`human_break` progress events).
+ */
+export const DEFAULT_WHOAMI_TIMEOUT_MS = 75_000
 
 export interface CliExecutionResult<T = Record<string, unknown>> {
   ok: boolean
@@ -1027,6 +1043,128 @@ function sanitizeCliHttpStatus(raw: unknown): number | null {
   return null
 }
 
+const ALLOWED_TRANSPORT_CATEGORIES: ReadonlySet<string> = new Set([
+  'dns',
+  'timeout',
+  'connection_refused',
+  'connection_reset',
+  'tls',
+  'proxy',
+  'redirect',
+  'aborted',
+  'response_body',
+  'network'
+])
+
+const TRANSPORT_FAILURE_CODE_SET: ReadonlySet<string> = new Set([
+  'NETWORK_ERROR',
+  'TIMEOUT_ERR',
+  'CLI_TIMEOUT',
+  'LIEPIN_SSO_BOOTSTRAP_FAILED'
+])
+
+const TRANSPORT_FAILURE_CODE_RE = /_(?:TRANSPORT|NETWORK|RESPONSE)_FAILED$/i
+
+export function sanitizeCliTransportCategory(raw: unknown): string | null {
+  if (typeof raw !== 'string') return null
+  const normalized = raw.trim().toLowerCase()
+  return ALLOWED_TRANSPORT_CATEGORIES.has(normalized) ? normalized : null
+}
+
+export function sanitizeCliCauseCode(raw: unknown): string | null {
+  if (typeof raw !== 'string') return null
+  const trimmed = raw.trim()
+  return /^[A-Z][A-Z0-9_]{1,47}$/.test(trimmed) ? trimmed : null
+}
+
+export function sanitizeCliErrorName(raw: unknown): string | null {
+  if (typeof raw !== 'string') return null
+  const trimmed = raw.trim()
+  return /^[A-Za-z][A-Za-z0-9_]{1,39}$/.test(trimmed) ? trimmed : null
+}
+
+export function sanitizeCliSyscall(raw: unknown): string | null {
+  if (typeof raw !== 'string') return null
+  const trimmed = raw.trim().toLowerCase()
+  return /^[a-z][a-z0-9_]{1,23}$/.test(trimmed) ? trimmed : null
+}
+
+export function sanitizeCliNonNegativeInt(raw: unknown, maxVal = 3_600_000): number | null {
+  if (typeof raw === 'number' && Number.isFinite(raw) && raw >= 0) {
+    return Math.min(maxVal, Math.round(raw))
+  }
+  if (typeof raw === 'string' && /^\d{1,7}$/.test(raw.trim())) {
+    const num = Number(raw.trim())
+    if (Number.isFinite(num) && num >= 0) {
+      return Math.min(maxVal, Math.round(num))
+    }
+  }
+  return null
+}
+
+export function isTransportErrorCodeOrMeta(
+  code?: string | null,
+  errorMeta?: CliErrorMeta | null
+): boolean {
+  if (errorMeta?.transportCategory) return true
+  const upper = String(code ?? '').trim().toUpperCase()
+  if (!upper) return false
+  return TRANSPORT_FAILURE_CODE_SET.has(upper) || TRANSPORT_FAILURE_CODE_RE.test(upper)
+}
+
+export function formatSanitizedTransportTag(errorMeta?: CliErrorMeta | null): string | null {
+  if (!errorMeta) return null
+  const category = sanitizeCliTransportCategory(errorMeta.transportCategory)
+  const causeCode = sanitizeCliCauseCode(errorMeta.causeCode)
+  const errorName = sanitizeCliErrorName(errorMeta.errorName)
+  const stage = sanitizeCliShortToken(errorMeta.stage, 32)
+  const elapsedMs = sanitizeCliNonNegativeInt(errorMeta.elapsedMs)
+  const timeoutMs = sanitizeCliNonNegativeInt(errorMeta.timeoutMs)
+  const syscall = sanitizeCliSyscall(errorMeta.syscall)
+
+  if (
+    !category &&
+    !causeCode &&
+    !errorName &&
+    !stage &&
+    elapsedMs === null &&
+    timeoutMs === null &&
+    !syscall
+  ) {
+    return null
+  }
+
+  const parts: string[] = []
+  const causeOrName = causeCode ?? errorName
+  if (category && causeOrName) {
+    parts.push(`${category}/${causeOrName}`)
+  } else if (category) {
+    parts.push(category)
+  } else if (causeOrName) {
+    parts.push(causeOrName)
+  }
+
+  const endpoint = sanitizeCliEndpoint(errorMeta.endpoint)
+  if (endpoint) {
+    parts.push(`endpoint=${endpoint}`)
+  }
+  if (elapsedMs !== null && timeoutMs !== null) {
+    parts.push(`${elapsedMs}ms/${timeoutMs}ms`)
+  } else if (elapsedMs !== null) {
+    parts.push(`${elapsedMs}ms`)
+  } else if (timeoutMs !== null) {
+    parts.push(`timeout=${timeoutMs}ms`)
+  }
+  if (stage) {
+    parts.push(`stage=${stage}`)
+  }
+  if (syscall && !causeCode) {
+    parts.push(`syscall=${syscall}`)
+  }
+
+  return parts.length > 0 ? `[${parts.join(' · ')}]` : null
+}
+
 export function extractErrorFields(payload: Record<string, unknown> | null): {
   code: string | null
   message: string | null
@@ -1068,6 +1206,17 @@ export function extractErrorFields(payload: Record<string, unknown> | null): {
   const pickRaw = (key: string): unknown =>
     errorDetails?.[key] ?? errorObj?.[key] ?? topDetails?.[key] ?? payload[key]
 
+  const nestedCauseObj =
+    (errorDetails?.cause && typeof errorDetails.cause === 'object' && !Array.isArray(errorDetails.cause)
+      ? (errorDetails.cause as Record<string, unknown>)
+      : null) ??
+    (errorObj?.cause && typeof errorObj.cause === 'object' && !Array.isArray(errorObj.cause)
+      ? (errorObj.cause as Record<string, unknown>)
+      : null) ??
+    (topDetails?.cause && typeof topDetails.cause === 'object' && !Array.isArray(topDetails.cause)
+      ? (topDetails.cause as Record<string, unknown>)
+      : null)
+
   const endpoint = sanitizeCliEndpoint(pickRaw('endpoint'))
   const httpStatus = sanitizeCliHttpStatus(pickRaw('httpStatus'))
   const businessCode = sanitizeCliBusinessCode(pickRaw('businessCode'))
@@ -1075,6 +1224,13 @@ export function extractErrorFields(payload: Record<string, unknown> | null): {
   const scope = sanitizeCliShortToken(pickRaw('scope'), 32)
   const status = sanitizeCliShortToken(pickRaw('status'), 32)
   const retryPolicy = sanitizeCliShortToken(pickRaw('retryPolicy'), 32)
+  const transportCategory = sanitizeCliTransportCategory(pickRaw('transportCategory'))
+  const causeCode = sanitizeCliCauseCode(pickRaw('causeCode') ?? nestedCauseObj?.code)
+  const errorName = sanitizeCliErrorName(pickRaw('errorName') ?? nestedCauseObj?.name)
+  const elapsedMs = sanitizeCliNonNegativeInt(pickRaw('elapsedMs'))
+  const timeoutMs = sanitizeCliNonNegativeInt(pickRaw('timeoutMs'))
+  const stage = sanitizeCliShortToken(pickRaw('stage'), 32)
+  const syscall = sanitizeCliSyscall(pickRaw('syscall') ?? nestedCauseObj?.syscall)
 
   const errorMeta: CliErrorMeta = {}
   if (endpoint !== null) errorMeta.endpoint = endpoint
@@ -1084,6 +1240,13 @@ export function extractErrorFields(payload: Record<string, unknown> | null): {
   if (scope !== null) errorMeta.scope = scope
   if (status !== null) errorMeta.status = status
   if (retryPolicy !== null) errorMeta.retryPolicy = retryPolicy
+  if (transportCategory !== null) errorMeta.transportCategory = transportCategory
+  if (causeCode !== null) errorMeta.causeCode = causeCode
+  if (errorName !== null) errorMeta.errorName = errorName
+  if (elapsedMs !== null) errorMeta.elapsedMs = elapsedMs
+  if (timeoutMs !== null) errorMeta.timeoutMs = timeoutMs
+  if (stage !== null) errorMeta.stage = stage
+  if (syscall !== null) errorMeta.syscall = syscall
 
   return {
     code,
@@ -1108,7 +1271,10 @@ export function classifyLiepinSignal(
     normScope === 'candidate_item'
   const isExplicitBusinessFailure = /_BUSINESS_FAILURE$/i.test(upperPayloadCode)
 
-  if (exitCode === 4 || /WRITE_UNKNOWN|UNKNOWN_STATE/i.test(payloadCode ?? '')) {
+  if (
+    exitCode === 4 ||
+    /WRITE_UNKNOWN|UNKNOWN_STATE|LIEPIN_SSO_(?:HANDOFF_)?UNKNOWN/i.test(payloadCode ?? '')
+  ) {
     return {
       exitCode: 4,
       category: 'unknown_write_state',
@@ -1287,6 +1453,23 @@ export function classifyLiepinSignal(
       isAuthLost: false,
       code: payloadCode || 'BUSINESS_LIMIT',
       chineseReason: payloadMessage?.trim() || '当前候选人或会话暂不满足该操作条件。'
+    }
+  }
+
+  if (isTransportErrorCodeOrMeta(upperPayloadCode, errorMeta)) {
+    const transportTag = formatSanitizedTransportTag(errorMeta)
+    const baseMsg =
+      payloadMessage?.trim() || '猎聘网络或传输请求失败，请检查本机网络、DNS 或代理后重试。'
+    const chineseReason =
+      transportTag && !baseMsg.includes(transportTag) ? `${baseMsg} ${transportTag}` : baseMsg
+    return {
+      exitCode: exitCode || 1,
+      category: 'business_error',
+      kind: 'business_error',
+      isRiskBlocked: false,
+      isAuthLost: false,
+      code: payloadCode || 'LIEPIN_TRANSPORT_FAILED',
+      chineseReason
     }
   }
 
@@ -5187,8 +5370,18 @@ export class NodeCliRunner {
     return candidates[0]
   }
 
+  private resolveWhoamiTimeoutMs(): number {
+    // Merge note (#204): when merged with fix-item204-dsh's `resolveEffectiveTimeoutBudget()`,
+    // exempt `first === 'whoami'` from the 300s/360s static platform floor (idle base 45_000ms
+    // renewed via stderr pacing progress events).
+    if (this.hasCustomDefaultTimeout) return this.defaultTimeoutMs
+    return Math.min(this.defaultTimeoutMs, DEFAULT_WHOAMI_TIMEOUT_MS)
+  }
+
   async whoami(): Promise<CliExecutionResult<LiepinWhoamiData>> {
-    return this.runLiepinCommand<LiepinWhoamiData>(['whoami'])
+    return this.runLiepinCommand<LiepinWhoamiData>(['whoami'], {
+      timeoutMs: this.resolveWhoamiTimeoutMs()
+    })
   }
 
   async quota(): Promise<CliExecutionResult<LiepinQuotaData>> {
@@ -5372,7 +5565,10 @@ export class NodeCliRunner {
     platform: PlatformId,
     workspaceDir?: string
   ): Promise<CliExecutionResult<LiepinWhoamiData>> {
-    return this.runChannelCommand<LiepinWhoamiData>(platform, ['whoami'], { workspaceDir })
+    return this.runChannelCommand<LiepinWhoamiData>(platform, ['whoami'], {
+      workspaceDir,
+      timeoutMs: this.resolveWhoamiTimeoutMs()
+    })
   }
 
   private resolvePlatformTimeoutMs(platform: PlatformId, bossFloorMs: number): number | undefined {
@@ -7445,6 +7641,7 @@ export class NodeCliRunner {
 
       const abortController = new AbortController()
       this.activeAbortControllers.set(slotKey, abortController)
+      const effectiveTimeoutMs = options.timeoutMs ?? this.defaultTimeoutMs
 
       try {
         const res = await this.executor({
@@ -7452,7 +7649,7 @@ export class NodeCliRunner {
           args: fullArgs,
           cwd: targetWorkspace,
           env,
-          timeoutMs: options.timeoutMs ?? this.defaultTimeoutMs,
+          timeoutMs: effectiveTimeoutMs,
           signal: abortController.signal
         })
 
@@ -7471,6 +7668,15 @@ export class NodeCliRunner {
                 ...(details !== undefined ? { details } : {})
               }
             : null
+        const transportTag =
+          !ok && isTransportErrorCodeOrMeta(resolvedErrorCode, errorMeta)
+            ? formatSanitizedTransportTag(errorMeta)
+            : null
+        const rawErrorMsg = ok ? null : redactSecrets(message || signal.chineseReason)
+        const enrichedErrorMessage =
+          rawErrorMsg && transportTag && !rawErrorMsg.includes(transportTag)
+            ? `${rawErrorMsg} ${transportTag}`
+            : rawErrorMsg
 
         const execResult: CliExecutionResult<T> = {
           ok,
@@ -7478,7 +7684,7 @@ export class NodeCliRunner {
           category: signal.category,
           data: (payload?.data ?? (ok ? payload : fallbackErrorData)) as T | null,
           errorCode: resolvedErrorCode,
-          errorMessage: ok ? null : redactSecrets(message || signal.chineseReason),
+          errorMessage: enrichedErrorMessage,
           rawStdout: redactSecrets(res.stdout),
           rawStderr: redactSecrets(res.stderr),
           signal,
@@ -7494,23 +7700,43 @@ export class NodeCliRunner {
         const errorObj = err as Error & { code?: string }
         const isEnoent = errorObj.code === 'ENOENT'
         const normalizedCode = isEnoent ? 'NODE_NOT_FOUND' : errorObj.code || 'CLI_EXECUTION_ERROR'
+        const elapsedMs = Math.max(0, Date.now() - startedAt)
+        const catchErrorMeta: CliErrorMeta | undefined =
+          normalizedCode === 'CLI_TIMEOUT' || normalizedCode === 'CLI_ABORTED'
+            ? {
+                transportCategory: normalizedCode === 'CLI_ABORTED' ? 'aborted' : 'timeout',
+                causeCode: normalizedCode,
+                elapsedMs,
+                timeoutMs: Math.max(0, Math.round(effectiveTimeoutMs)),
+                stage: 'subprocess'
+              }
+            : undefined
         const message = redactSecrets(errorObj.message || normalizedCode)
         const signal = classifyPlatformSignal(platform, `${normalizedCode}: ${message}`, 1, {
           ok: false,
-          error: { code: normalizedCode, message }
+          error: {
+            code: normalizedCode,
+            message,
+            ...(catchErrorMeta ? { details: catchErrorMeta } : {})
+          }
         })
+        const catchTag = formatSanitizedTransportTag(catchErrorMeta)
+        const baseCatchMsg = signal.chineseReason || message
+        const errMessage =
+          catchTag && !baseCatchMsg.includes(catchTag) ? `${baseCatchMsg} ${catchTag}` : baseCatchMsg
         const errResult: CliExecutionResult<T> = {
           ok: false,
           exitCode: 1,
           category: signal.category,
           data: null,
           errorCode: normalizedCode,
-          errorMessage: signal.chineseReason || message,
+          errorMessage: errMessage,
           rawStdout: '',
           rawStderr: message,
           signal,
-          durationMs: Date.now() - startedAt,
-          subcommand: cliSubcommand
+          durationMs: elapsedMs,
+          subcommand: cliSubcommand,
+          ...(catchErrorMeta ? { errorMeta: catchErrorMeta } : {})
         }
         this.notifyExecutionObserver(platform, errResult)
         return errResult

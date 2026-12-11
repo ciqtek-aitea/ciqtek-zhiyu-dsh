@@ -1018,7 +1018,14 @@ export function createRecruitingHttpRouter(
               )
             }
           }
-          const status = await coordinator.syncFromBrowserSnapshot(platform, snapshot, accountId)
+          const isBackgroundAutoSync =
+            query.source === 'auto' ||
+            query.mode === 'auto' ||
+            rawBodyObj?.source === 'auto' ||
+            rawBodyObj?.mode === 'auto'
+          const status = await coordinator.syncFromBrowserSnapshot(platform, snapshot, accountId, {
+            background: isBackgroundAutoSync
+          })
           return jsonOk({ ok: true, data: status })
         }
 

@@ -897,3 +897,242 @@ describe('ChannelSessionCoordinator (4 platforms + DSH partitions + auto init/bi
     expect(emitted.some((e) => e.platform === 'liepin' && e.accountName === '朱鹏')).toBe(true)
   })
 })
+
+describe('Item #215: ChannelSessionCoordinator whoami single-flight, transport cooldown, and enterAiMode safeguard', () => {
+  const makeTransportErr = (
+    code: string,
+    transportCategory: string,
+    causeCode: string,
+    message = '网络请求失败'
+  ): CliExecutionResult<{ accountName?: string; accountId?: string }> => ({
+    ok: false,
+    exitCode: 3,
+    category: 'business_error',
+    data: null,
+    errorCode: code,
+    errorMessage: `${message} [${transportCategory}/${causeCode}]`,
+    rawStdout: '',
+    rawStderr: `${code}: ${causeCode}`,
+    signal: classifyLiepinSignal(`${code}: ${causeCode}`, 3, {
+      ok: false,
+      error: { code, message, details: { transportCategory, causeCode } }
+    }),
+    durationMs: 120,
+    errorMeta: {
+      transportCategory,
+      causeCode,
+      elapsedMs: 120,
+      timeoutMs: 15000,
+      stage: 'whoami'
+    }
+  })
+
+  it('coalesces concurrent background whoami probes via single-flight and cleans up in finally', async () => {
+    const dir = await makeTempDir()
+    const liepinSession = path.join(dir, 'liepin-session.json')
+    await fs.writeFile(liepinSession, JSON.stringify({ cookieJar: [{ name: 'lt_auth', value: 'v' }] }), 'utf8')
+
+    let resolveWhoami!: (v: CliExecutionResult<{ accountName?: string; accountId?: string }>) => void
+    const whoamiMock = vi.fn(
+      () =>
+        new Promise<CliExecutionResult<{ accountName?: string; accountId?: string }>>((resolve) => {
+          resolveWhoami = resolve
+        })
+    )
+
+    const coord = new ChannelSessionCoordinator({
+      liepinSessionPath: liepinSession,
+      platformSessionPaths: {
+        boss: path.join(dir, 'missing-boss.json'),
+        zhilian: path.join(dir, 'missing-zhilian.json'),
+        '51job': path.join(dir, 'missing-51job.json')
+      },
+      whoamiRetryDelayMs: 0,
+      protocolClients: {
+        liepin: {
+          whoami: whoamiMock,
+          quota: async () => okResult({}),
+          abortActive: vi.fn()
+        }
+      }
+    })
+
+    expect(await coord.hydrateFromExistingSession('liepin')).toBe(true)
+
+    const p1 = coord.verifyHydratedSessionsLive()
+    const p2 = coord.syncFromBrowserSnapshot('liepin', VALID_SNAPSHOT, undefined, {
+      background: true
+    })
+    // Wait briefly so p2 completes async session disk write and joins the in-flight whoami probe
+    await new Promise((r) => setTimeout(r, 40))
+    expect(whoamiMock).toHaveBeenCalledTimes(1)
+
+    resolveWhoami(okResult({ accountName: '张敏', accountId: 'lp-215' }))
+    await Promise.all([p1, p2])
+    expect(whoamiMock).toHaveBeenCalledTimes(1)
+    expect(coord.getStatus('liepin').accountId).toBe('lp-215')
+
+    // Subsequent manual sync after completion runs a fresh whoami (proving cleanup in finally)
+    whoamiMock.mockResolvedValueOnce(okResult({ accountName: '张敏', accountId: 'lp-215' }))
+    await coord.syncFromBrowserSnapshot('liepin', VALID_SNAPSHOT)
+    expect(whoamiMock).toHaveBeenCalledTimes(2)
+  })
+
+  it('skips 800ms blind retry on ENOTFOUND/CLI_TIMEOUT but retries once on transient ACCOUNT_BUSY', async () => {
+    const dir = await makeTempDir()
+    const dnsWhoami = vi.fn().mockResolvedValue(makeTransportErr('LIEPIN_TRANSPORT_FAILED', 'dns', 'ENOTFOUND'))
+    const coordDns = new ChannelSessionCoordinator({
+      liepinSessionPath: path.join(dir, 'lp-dns.json'),
+      whoamiRetryDelayMs: 0,
+      protocolClients: {
+        liepin: { whoami: dnsWhoami, quota: async () => okResult({}), abortActive: vi.fn() }
+      }
+    })
+    await coordDns.syncFromBrowserSnapshot('liepin', VALID_SNAPSHOT)
+    expect(dnsWhoami).toHaveBeenCalledTimes(1)
+
+    const timeoutWhoami = vi.fn().mockResolvedValue(makeTransportErr('CLI_TIMEOUT', 'timeout', 'CLI_TIMEOUT'))
+    const coordTimeout = new ChannelSessionCoordinator({
+      liepinSessionPath: path.join(dir, 'lp-timeout.json'),
+      whoamiRetryDelayMs: 0,
+      protocolClients: {
+        liepin: { whoami: timeoutWhoami, quota: async () => okResult({}), abortActive: vi.fn() }
+      }
+    })
+    await coordTimeout.syncFromBrowserSnapshot('liepin', VALID_SNAPSHOT)
+    expect(timeoutWhoami).toHaveBeenCalledTimes(1)
+
+    // Transient ACCOUNT_BUSY still retries once
+    const busyWhoami = vi
+      .fn()
+      .mockResolvedValueOnce({
+        ok: false,
+        exitCode: 3,
+        category: 'business_error',
+        data: null,
+        errorCode: 'ACCOUNT_BUSY',
+        errorMessage: 'ACCOUNT_BUSY: 账号锁被占用',
+        rawStdout: '',
+        rawStderr: 'ACCOUNT_BUSY',
+        signal: classifyLiepinSignal('ACCOUNT_BUSY', 3, { ok: false, error: { code: 'ACCOUNT_BUSY' } }),
+        durationMs: 10
+      })
+      .mockResolvedValueOnce(okResult({ accountName: '重试成功', accountId: 'lp-busy-ok' }))
+    const coordBusy = new ChannelSessionCoordinator({
+      liepinSessionPath: path.join(dir, 'lp-busy.json'),
+      whoamiRetryDelayMs: 0,
+      protocolClients: {
+        liepin: { whoami: busyWhoami, quota: async () => okResult({}), abortActive: vi.fn() }
+      }
+    })
+    const st = await coordBusy.syncFromBrowserSnapshot('liepin', VALID_SNAPSHOT)
+    expect(busyWhoami).toHaveBeenCalledTimes(2)
+    expect(st.accountName).toBe('重试成功')
+  })
+
+  it('applies background transport cooldown without blocking manual sync or clearPlatformStopAndVerify', async () => {
+    const dir = await makeTempDir()
+    let nowMs = 1_000_000
+    const whoamiMock = vi
+      .fn()
+      .mockResolvedValueOnce(makeTransportErr('LIEPIN_TRANSPORT_FAILED', 'dns', 'ENOTFOUND'))
+      .mockResolvedValueOnce(okResult({ accountName: '手动同步恢复', accountId: 'lp-manual' }))
+      .mockResolvedValueOnce(makeTransportErr('LIEPIN_TRANSPORT_FAILED', 'timeout', 'ETIMEDOUT'))
+      .mockResolvedValueOnce(okResult({ accountName: '解停恢复', accountId: 'lp-clear' }))
+
+    const coord = new ChannelSessionCoordinator({
+      liepinSessionPath: path.join(dir, 'lp-cd.json'),
+      platformStateRoot: dir,
+      whoamiRetryDelayMs: 0,
+      whoamiTransportCooldownMs: 15_000,
+      now: () => nowMs,
+      protocolClients: {
+        liepin: { whoami: whoamiMock, quota: async () => okResult({}), abortActive: vi.fn() }
+      }
+    })
+
+    // First background sync fails with DNS -> records cooldown
+    const st1 = await coord.syncFromBrowserSnapshot('liepin', VALID_SNAPSHOT, undefined, {
+      background: true
+    })
+    expect(whoamiMock).toHaveBeenCalledTimes(1)
+    expect(st1.workspaceWarning?.code).toBe('LIEPIN_TRANSPORT_FAILED')
+
+    // Second background sync 5s later is skipped by cooldown
+    nowMs += 5_000
+    const st2 = await coord.syncFromBrowserSnapshot('liepin', VALID_SNAPSHOT, undefined, {
+      background: true
+    })
+    expect(whoamiMock).toHaveBeenCalledTimes(1)
+    expect(st2.workspaceWarning?.code).toBe('LIEPIN_TRANSPORT_FAILED')
+
+    // Manual sync (background=false) is NEVER blocked by cooldown and clears cooldown on success
+    const stManual = await coord.syncFromBrowserSnapshot('liepin', VALID_SNAPSHOT)
+    expect(whoamiMock).toHaveBeenCalledTimes(2)
+    expect(stManual.accountName).toBe('手动同步恢复')
+
+    // Trigger another transport failure, then verify clearPlatformStopAndVerify is NEVER blocked by cooldown
+    await coord.syncFromBrowserSnapshot('liepin', VALID_SNAPSHOT, undefined, { background: true })
+    expect(whoamiMock).toHaveBeenCalledTimes(3)
+    const cleared = await coord.clearPlatformStopAndVerify('liepin')
+    expect(whoamiMock).toHaveBeenCalledTimes(4)
+    expect(cleared.status.accountName).toBe('解停恢复')
+  })
+
+  it('enterAiMode preserves human_gui + lastSyncedAt on transport error (does NOT demote to logged_out) while still demoting auth failures', async () => {
+    const dir = await makeTempDir()
+    const whoamiMock = vi
+      .fn()
+      .mockResolvedValueOnce(okResult({ accountName: '在线HR', accountId: 'lp-online' }))
+      .mockResolvedValueOnce(makeTransportErr('LIEPIN_TRANSPORT_FAILED', 'dns', 'ENOTFOUND'))
+      .mockResolvedValueOnce({
+        ok: false,
+        exitCode: 2,
+        category: 'business_error',
+        data: null,
+        errorCode: 'LIEPIN_COOKIES_INCOMPLETE',
+        errorMessage: '未登录，请重新扫码登录',
+        rawStdout: '',
+        rawStderr: 'LIEPIN_COOKIES_INCOMPLETE',
+        signal: {
+          exitCode: 2,
+          category: 'business_error',
+          kind: 'business_error',
+          isRiskBlocked: false,
+          isAuthLost: false,
+          code: 'LIEPIN_COOKIES_INCOMPLETE',
+          chineseReason: '未登录，请重新扫码登录'
+        },
+        durationMs: 10
+      })
+
+    const coord = new ChannelSessionCoordinator({
+      liepinSessionPath: path.join(dir, 'lp-enter.json'),
+      whoamiRetryDelayMs: 0,
+      protocolClients: {
+        liepin: { whoami: whoamiMock, quota: async () => okResult({}), abortActive: vi.fn() }
+      }
+    })
+
+    const synced = await coord.syncFromBrowserSnapshot('liepin', VALID_SNAPSHOT)
+    expect(synced.state).toBe('human_gui')
+    expect(synced.lastSyncedAt).toBeTruthy()
+    const originalSyncedAt = synced.lastSyncedAt
+
+    // Transport error during enterAiMode MUST throw coded error and preserve human_gui + lastSyncedAt + accountName
+    await expect(coord.enterAiMode('liepin')).rejects.toThrow(/LIEPIN_TRANSPORT_FAILED|网络请求失败/)
+    const afterTransport = coord.getStatus('liepin')
+    expect(afterTransport.state).toBe('human_gui')
+    expect(afterTransport.lastSyncedAt).toBe(originalSyncedAt)
+    expect(afterTransport.accountName).toBe('在线HR')
+    expect(afterTransport.accountId).toBe('lp-online')
+    expect(afterTransport.workspaceWarning?.code).toBe('LIEPIN_TRANSPORT_FAILED')
+    expect(afterTransport.officialViewLocked).toBe(false)
+    expect(afterTransport.protocolAllowed).toBe(false)
+
+    // Real unauthenticated whoami failure still demotes to logged_out
+    const afterUnauth = await coord.enterAiMode('liepin')
+    expect(afterUnauth.state).toBe('logged_out')
+    expect(afterUnauth.lastSyncedAt).toBeNull()
+  })
+})
