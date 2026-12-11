@@ -1757,6 +1757,107 @@ export class SpecialistBlockerWatcher {
   }
 
   /**
+   * Host-triggered auto-push failure escalation (Item #230, zero-silence):
+   * immediately notifies `@zp` active main session + broadcasts `blocker_alert` SSE
+   * (0s grace window, 5-min grouped cooldown, strict `@xs` / `[DINGTALK_HM_SESSION]` isolation).
+   */
+  reportAutoPushFailure(params: {
+    sessionId?: string | null
+    platform: PlatformId
+    accountSlotId?: string | null
+    accountLabel?: string | null
+    candidateUid: string
+    candidateName: string
+    jobKey?: string | null
+    jobTitle?: string | null
+    targetJobTitle?: string | null
+    errorCode?: string | null
+    errorMessage?: string | null
+    isUnknownLocked?: boolean
+  }): void {
+    if (this.disposed) return
+    if (params.sessionId) {
+      if (this.isCommissionSession?.(params.sessionId)) return
+      if (this.isDingTalkHmSession?.(params.sessionId)) return
+    }
+
+    const code = (params.errorCode ?? '').trim().toUpperCase() || 'ZHIYU_AUTO_PUSH_FAILED'
+    const isAuthError = code === 'ZHIYU_AUTH_REQUIRED'
+    const isUnknown = Boolean(
+      params.isUnknownLocked || code === 'ZHIYU_WRITE_UNKNOWN' || code === 'PUSH_LOCKED_UNKNOWN'
+    )
+    const jobLabel = (params.targetJobTitle || params.jobTitle || '定稿岗位').trim()
+    const candLabel = (params.candidateName || params.candidateUid).trim()
+    const platName = platformLabel(params.platform)
+    const rawDetail = (params.errorMessage ?? '').trim()
+
+    const fingerprint = isAuthError
+      ? 'zhiyu:auto_push:auth'
+      : isUnknown
+        ? `zhiyu:auto_push:unknown:${shortHash(`${params.platform}:${params.candidateUid}`)}`
+        : `zhiyu:auto_push:upstream:${shortHash(`${params.jobKey ?? jobLabel}:${code}`)}`
+
+    const title = isAuthError
+      ? '知遇未授权 · 自动推知遇暂停'
+      : isUnknown
+        ? `自动推知遇结果未知 · 需对账（${candLabel}）`
+        : `自动推知遇失败（${candLabel}）`
+
+    const summary = isAuthError
+      ? `定稿岗位「${jobLabel}」收到 ${platName} 候选人「${candLabel}」的已核验附件原件，但知遇 OneID 未授权导致自动发起筛选失败；附件原件已安全保留在校准台。`
+      : isUnknown
+        ? `定稿岗位「${jobLabel}」自动推送「${candLabel}」至知遇时返回未知态（退出码 4），已锁定原请求防止重复提交；附件原件已安全留在校准台。`
+        : clipText(
+            `定稿岗位「${jobLabel}」收到「${candLabel}」的已核验附件原件后自动推知遇失败${rawDetail ? `（${rawDetail}）` : ''}；附件原件已安全保留在校准台。`,
+            240
+          )
+
+    const recommendedAction = isAuthError
+      ? '请前往左侧「知遇」页完成一次 OneID 设备码授权，随后在校准台点击「自动推失败 · 一键重试」即可补推。'
+      : isUnknown
+        ? '请前往「校准台」对该候选人点击「状态未知 · 只读对账」核实知遇批次，严禁换单重发。'
+        : '附件原件已安全留痕，请前往「校准台」点击「自动推失败 · 一键重试」手动补推。'
+
+    const alert: BlockerAlertItem = {
+      alertId: `blk_${randomUUID().replace(/-/g, '').slice(0, 12)}`,
+      fingerprint,
+      source: 'auto_push_failed',
+      severity: isAuthError || isUnknown ? 'urgent' : 'action_required',
+      platform: 'zhiyu',
+      accountSlotId: params.accountSlotId ?? null,
+      accountLabel: params.accountLabel ?? null,
+      specialistHandle: null,
+      ticketId: null,
+      errorCode: code,
+      title,
+      summary,
+      recommendedAction,
+      targetView: isAuthError ? 'zhiyu' : 'calibration',
+      occurredAt: new Date(this.now()).toISOString(),
+      acknowledgedAt: null,
+      resolvedAt: null,
+      zpNotifiedAt: null,
+      zpDeliveryMode: 'pending'
+    }
+    void this.escalateAlert(alert, { healthyNativeRoute: false })
+  }
+
+  /**
+   * Resolves active Zhiyu auto-push failure banners & clears cooldown once Zhiyu auth/push recovers.
+   */
+  markZhiyuAutoPushRecovered(): void {
+    this.resolveAlertsMatching(
+      (a) => a.source === 'auto_push_failed' && a.errorCode !== 'PUSH_LOCKED_UNKNOWN' && a.errorCode !== 'ZHIYU_WRITE_UNKNOWN'
+    )
+    this.cooldownMap.delete('zhiyu:auto_push:auth')
+    for (const key of [...this.cooldownMap.keys()]) {
+      if (key.startsWith('zhiyu:auto_push:upstream:')) {
+        this.cooldownMap.delete(key)
+      }
+    }
+  }
+
+  /**
    * Notifies the watcher that a platform stop or lock was manually cleared by HR (e.g. via HTTP clear-stop).
    */
   markPlatformRecovered(platform: PlatformId, accountSlotId?: string | null): void {

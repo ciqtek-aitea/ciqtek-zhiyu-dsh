@@ -51,6 +51,8 @@ import {
 } from './services/zhilian-city-codes.js'
 import {
   attachmentsInputSchema,
+  calibrationGetInputSchema,
+  calibrationListInputSchema,
   channelAccountsInputSchema,
   channelAttachmentsInputSchema,
   channelControlledChatWriteInputSchema,
@@ -267,7 +269,7 @@ export interface DshToolsModuleLike {
  */
 const RECRUITING_SYSTEM_PROMPT_BASE = [
   '## 知遇 · AI 招聘工作台操作规范（四平台统一完整读写 + 附件原件自动入库 + 岗位提示词优先 + 先读全文再打招呼 + 分批增量落盘 + 审阅台强制关联 + 抗上下文膨胀 + 模式 B 受控直推知遇）',
-  '1. 四平台（猎聘 `liepin` / BOSS直聘 `boss` / 智联招聘 `zhilian` / 前程无忧 `51job`）与知遇/北森/钉钉已启用持久化内置浏览器与完整原生工具集（共 40 个工具，跨平台统一传 `platform: "liepin" | "boss" | "zhilian" | "51job"`，支持同平台多账号槽位并可通过可选参数 `account` 指定槽位 ID、备注名或登录人姓名）：只读与下载工具包括 `recruit_channel_accounts`、`recruit_channel_whoami`、`recruit_channel_jobs`、`recruit_channel_quota`、`recruit_channel_recommend`、`recruit_channel_search`、`recruit_channel_inbox`、`recruit_channel_conversations`、`recruit_channel_history`、`recruit_channel_resume`、`recruit_channel_attachments`、`recruit_channel_download`、`recruit_channel_cursors`；受控沟通写工具包括 `recruit_channel_request_attachment`、`recruit_channel_send`、`recruit_channel_greet`、`recruit_channel_mark_read`（均默认 `execute: false` 预览，仅按用户明确指令传 `execute: true`；同平台多账号且无唯一岗位/候选人归属时写操作会返回 `ACCOUNT_DISAMBIGUATION_REQUIRED`，必须向 HR 明确确认目标账号后再重试）；审阅台与知遇工具包括 `recruit_round_save_review`、`recruit_job_prompt_get`、`recruit_job_prompt_save`、`recruit_workbench_import_resumes`、`recruit_zhiyu_reviewers`、`recruit_zhiyu_push`；北森双引擎工具包括官方 OpenAPI（`recruit_beisen_list_actions`、`recruit_beisen_describe`、`recruit_beisen_call`，已代码级硬封禁全部 Offer 写/发动作）+ 个人北森私有通道（`recruit_beisen_web_status`、`recruit_beisen_web_search_screener`、`recruit_beisen_web_screen_candidate`）+ 面试结果评价回读与巡检（`recruit_beisen_interview_summary`），以及钉钉/CLI 与原 8 个 `recruit_liepin_*` 兼容工具。',
+  '1. 四平台（猎聘 `liepin` / BOSS直聘 `boss` / 智联招聘 `zhilian` / 前程无忧 `51job`）与知遇/北森/钉钉已启用持久化内置浏览器与完整原生工具集（共 42 个工具，跨平台统一传 `platform: "liepin" | "boss" | "zhilian" | "51job"`，支持同平台多账号槽位并可通过可选参数 `account` 指定槽位 ID、备注名或登录人姓名）：只读与下载工具包括 `recruit_channel_accounts`、`recruit_channel_whoami`、`recruit_channel_jobs`、`recruit_channel_quota`、`recruit_channel_recommend`、`recruit_channel_search`、`recruit_channel_inbox`、`recruit_channel_conversations`、`recruit_channel_history`、`recruit_channel_resume`、`recruit_channel_attachments`、`recruit_channel_download`、`recruit_channel_cursors`；受控沟通写工具包括 `recruit_channel_request_attachment`、`recruit_channel_send`、`recruit_channel_greet`、`recruit_channel_mark_read`（均默认 `execute: false` 预览，仅按用户明确指令传 `execute: true`；同平台多账号且无唯一岗位/候选人归属时写操作会返回 `ACCOUNT_DISAMBIGUATION_REQUIRED`，必须向 HR 明确确认目标账号后再重试）；审阅台与知遇工具包括 `recruit_calibration_list`、`recruit_calibration_get`、`recruit_round_save_review`、`recruit_job_prompt_get`、`recruit_job_prompt_save`、`recruit_workbench_import_resumes`、`recruit_zhiyu_reviewers`、`recruit_zhiyu_push`；北森双引擎工具包括官方 OpenAPI（`recruit_beisen_list_actions`、`recruit_beisen_describe`、`recruit_beisen_call`，已代码级硬封禁全部 Offer 写/发动作）+ 个人北森私有通道（`recruit_beisen_web_status`、`recruit_beisen_web_search_screener`、`recruit_beisen_web_screen_candidate`）+ 面试结果评价回读与巡检（`recruit_beisen_interview_summary`），以及钉钉/CLI 与原 8 个 `recruit_liepin_*` 兼容工具。',
   '2. 遵循用户明确指令（附件简历 vs 在线简历）与会话默认自动标已读：严格按用户任务目标执行——若用户明确要求收集/导入「附件简历原件」（PDF/Word），先调用 `recruit_channel_attachments` 核查已收附件，再调用 `recruit_channel_download` 下载原件（自动校验 SHA-256 并无损入库到「招聘审阅台」解锁 PDF 原件视图与知遇推送），若用户要求向候选人索要附件则调用 `recruit_channel_request_attachment`；若用户要求抓取/审阅「在线简历」，则调用 `recruit_channel_resume`；绝不擅自拦截或替代用户指定的抓取类型。另：CLI 封装层已默认开启「处理聊天即自动标已读」——只要成功调用单会话聊天工具（`recruit_channel_history` / `recruit_channel_attachments` / `recruit_channel_download` / `recruit_channel_request_attachment` / `recruit_channel_send`），宿主机即像真人点进聊天窗口一样默认自动把该会话未读消息置为已读（猎聘/BOSS/智联自动生效并回传 `autoMarkRead`；前程无忧因上游 CLI 暂未暴露 `mark-read` 自动跳过不报错），无需用户提示也无需重复手动调用 `recruit_channel_mark_read`。',
   '3. 审阅台强制关联红线（严禁绕开原生工具）：无论从推荐、搜索还是未读沟通/会话列表（`recruit_channel_inbox` / `recruit_channel_conversations` / `recruit_channel_history`）抓简历或下载附件，1~20 人小批量严禁手写 bash/node 脚本绕开原生工具，必须直接调用 `recruit_channel_resume` / `recruit_channel_download`（可配 `recruit_round_save_review`），让右侧「招聘审阅台」实时展示转动圆圈「正在抓取简历 / 正在下载附件简历原件」并逐人入库；若超大批量确实通过脚本调用 `recruit-<platform>.mjs resume/download --out <dir>`，完成后必须调用 `recruit_workbench_import_resumes` 导入审阅台，绝不可仅输出 `.md`/`.csv` 文件。',
   '4. 抗上下文膨胀硬规范（严禁源码翻找）：所有推荐/搜索/未读沟通/会话/聊天记录/简历/附件工具返回均已显式标准化并精简上下文；查询搜索筛选项请直接调用 `recruit_channel_search({ platform, schemaOnly: true })`；`recruit_channel_conversations` 支持 `action: "schema" | "filters" | "count" | "search" | "quick-greetings"` 及智联聊天筛选参数（`tab`、`tag`、`unread`、`jobId`、`keyword`、`messageType`、`contact`、`messageTime`、`chatStatus`），查聊天筛选项直接调 `action: "schema"`（离线零网络）。严禁调用 Shell/bash/grep/cat/read 去翻阅或检索 `recruiting-skills` 仓库源码（如 `store.mjs`、`cli/*.mjs`、`operations.mjs`）来猜测 `candidateRef` 或内部字段！',
@@ -285,7 +287,15 @@ export function buildRecruitingSystemPrompt(dispatcherSummaryOnly: boolean): str
     '10. 仿人类单账号单线寻聘防风控与禁发岗铁律（代码级与手册双硬约束）：(a) 同一账号单线串行、同平台不同账号完全独立可并行：同一个招聘账号（`platform:accountId`）一次只推进 1 个岗位或 1 条操作线（严禁对同一账号并行调用多个工具或并发跑搜索+聊天，严禁使用 `&`/`xargs -P`/`parallel`/后台进程并发跑同一账号 CLI），而同一平台的不同账号拥有完全独立的会话/锁/工作区，互不阻塞且可并行调度；(b) 面对多岗位或高配额需求（如 13 岗各打招呼 20 次），必须按「单岗单轮小批次」拆分（单轮读简历 ≤15 份、打招呼 ≤10~15 人），每轮完成后先向 HR 汇报再推进下一轮（智联“零遗漏硬见底”指跨轮断点续翻，单轮仍严守串行与合理批次节奏）；(c) 全面禁止四平台岗位写操作（e1992）：严禁 AI Bot 在猎聘、BOSS直聘、智联招聘、前程无忧执行任何岗位创建/建草稿、发布、上线、下架、修改、复制、重开或删除操作（仅允许只读查岗），若用户提出发岗/改岗/上下架请求必须明确拒绝并引导用户自行在对应招聘平台或左侧内嵌平台页签手动操作；(d) 触发任何风控/安全验证（`ACCOUNT_ON_HOLD` / `*_RISK_BLOCKED` / `*_PLATFORM_PAUSED` / `PLATFORM_STOPPED`）立即 0 重试硬停当前故障账号（不影响同平台其他正常账号），严禁尝试任何 `clear-hold` / `clear-stop` / 删改 `platform-stop.json`、`account-sessions/*.state.json`、`last-request.json` 或操作 SQLite `holds` 等自解绕过命令，严禁写 bash `sleep` / `for` 循环脚本绕过原生工具节拍器。'
   const specialistBlockerLine =
     '11. 子专员卡点即时上报铁律（绝不静默停摆、绝不只吐普通文本）：各平台子专员（`@boss` / `@zhilian` / `@liepin` / `@job51` / `@beisen`）在工单会话中执行任务时，凡遇任何平台风控（安全验证墙/滑块/验证码/限流/暂停锁）、平台琐事（登录态失效/残留写锁 `account.lock`/未决写操作/额度耗尽/工具报错/网络失败）或需要用户拍板的业务决策（多账号歧义/重名面试官/缺附件原件是否先推/北森 HITL-2 外发确认），一律立即 0 重试停手并第一时间调用 `bot_send_message`（省略 `to`，必传 `status: "blocked"` 或 `status: "question"`）向 `@zp` 汇报（3 要素：哪平台哪账号卡在哪 / 已完成进度保底 / 需要 HR 做什么）；工单会话纯文本任何人都看不到，严禁只输出纯文本结束回合！'
-  return [...RECRUITING_SYSTEM_PROMPT_BASE, modeLine, antiRiskLine, specialistBlockerLine].join('\n')
+  const northStarCalibrationLine =
+    '12. 审阅台准入、冷投递必评与定稿自动推知遇铁律（北极星极简闭环）：(a) **合适即打招呼再入审阅台，不打招呼的不进（主动寻聘推荐/搜索池）**：读完整在线简历（静默归档）→ 对照岗位 JD 初筛 → 合适则当场调用 `recruit_channel_greet(execute: true)` 打招呼并通过 `recruit_round_save_review` 保存 AI 评语自动进入前台审阅台；不合适则不打招呼、不进前台审阅台。新岗首次未定稿（`calibrationStatus !== "calibrated"`）时，仅提醒 HR 控制**首轮小批量（如先打 5~10 个招呼）**真刀真枪进审阅台校准 JD，严禁提供「只抓不打招呼堆满审阅台」的口子；(b) **主动沟通/冷投递 IM 附件必须全量评分入校准台**：所有主动沟通/冷投递发来附件原件的候选人，下载后 100% 自动入前台审阅台；若 `recruit_channel_download` 返回 `autoPushResult.skippedReason === "UNRATED_INBOUND_NEEDS_AI_SCREEN"`，必须调用 `recruit_calibration_get` 研读附件正文并对照岗位 JD 评分，调用 `recruit_round_save_review` 落盘（**无论高分低分都必须写入校准台留痕**；若该岗位已定稿并开启自动推知遇，判 `recommend` 时宿主机将自动发起知遇业务筛选，低分/`reject` 则留在审阅台供 HR 审阅，不打扰业务面试官）；(c) **定稿岗位宿主机自动推知遇防重推铁律**：当 `recruit_channel_download` / `recruit_round_save_review` / `recruit_channel_greet` 返回 `autoPushResult.doNotCallZhiyuPushAgain === true`（如 `status: "succeeded"`）时，**严禁再重复调用 `recruit_zhiyu_push`**，直接用极简 HR 人话汇报宿主机已自动发起知遇筛选（附面试官姓名与批次链接）；若返回 `status: "failed"`，清晰汇报失败原因并指引 HR 在校准台一键重试；(d) **审阅台简历深度分析/对比/出面试题（纯只读分析无需等待方案 B 二次确认）**：直接调用零网络只读工具 `recruit_calibration_list` + `recruit_calibration_get`（支持单人 `uid` 或最多 5 人 `uids`，自动返回完整在线简历全文、结构化分段、已核验 PDF/DOCX 附件正文与 AI/HR 评语）；(e) **校准台对外跟进方案 B 保守确认**：仅当 HR 要求对审阅台候选人执行外发平台写操作（如打招呼/索要附件简历/发消息）时，先调 `recruit_calibration_list` 查清原归属账号槽位、原件态与会话态，**先列简洁确认清单等 HR 明确回复「确认」后**再按原 `accountId` 槽位串行执行 `execute: true`！外部钉钉用人部门会话（`[DINGTALK_HM_SESSION]`）与销售提成 Bot（`@xs`）严禁调用 `recruit_calibration_list` / `recruit_calibration_get`。'
+  return [
+    ...RECRUITING_SYSTEM_PROMPT_BASE,
+    modeLine,
+    antiRiskLine,
+    specialistBlockerLine,
+    northStarCalibrationLine
+  ].join('\n')
 }
 
 export const RECRUITING_SYSTEM_PROMPT = buildRecruitingSystemPrompt(true)
@@ -347,6 +357,11 @@ export const DINGTALK_HM_FORBIDDEN_BEISEN_WEB_TOOLS = new Set([
   'recruit_beisen_web_screen_candidate'
 ])
 
+export const DINGTALK_HM_FORBIDDEN_CALIBRATION_TOOLS = new Set([
+  'recruit_calibration_list',
+  'recruit_calibration_get'
+])
+
 /**
  * Safe bounded-depth detector for the `[DINGTALK_HM_SESSION]` external Hiring Manager envelope
  * inside DSH `session/event` payloads or tool execution context objects.
@@ -397,6 +412,14 @@ export function evaluateDingTalkHmToolGuard(
       code: 'DINGTALK_HM_ZHIYU_FORBIDDEN',
       reason:
         '安全隔离红线：外部钉钉用人部门会话（[DINGTALK_HM_SESSION]）禁止调用知遇面试官检索与知遇推送工具；请由 HR 在知遇桌面/手机工作台内部对话中触发。'
+    }
+  }
+  if (DINGTALK_HM_FORBIDDEN_CALIBRATION_TOOLS.has(cleanName)) {
+    return {
+      allowed: false,
+      code: 'DINGTALK_HM_CALIBRATION_FORBIDDEN',
+      reason:
+        '安全隔离红线：外部钉钉用人部门会话（[DINGTALK_HM_SESSION]）禁止读取内部招聘校准台候选人池；请由 HR 在知遇桌面/手机工作台内部对话中查询。'
     }
   }
   if (DINGTALK_HM_FORBIDDEN_BEISEN_WEB_TOOLS.has(cleanName)) {
@@ -498,7 +521,8 @@ export const SAVE_REVIEW_OUTPUT_SCHEMA: DshValueSchemaSpec = {
           items: { type: 'string' }
         }
       }
-    }
+    },
+    autoPushResults: { type: 'json' }
   }
 }
 
@@ -528,7 +552,27 @@ const JOB_PROMPT_RECORD_SCHEMA: DshValueSchemaSpec = {
     },
     jobTitle: { type: 'string', required: true },
     prompt: { type: 'string', required: true },
-    updatedAt: { type: 'string', required: true }
+    updatedAt: { type: 'string', required: true },
+    calibrationStatus: {
+      type: 'string',
+      enum: ['draft', 'calibrating', 'calibrated']
+    },
+    version: { type: 'integer' },
+    autoPushSummary: {
+      oneOf: [
+        {
+          type: 'object',
+          additionalProperties: false,
+          properties: {
+            enabled: { type: 'boolean', required: true },
+            enabledAt: { oneOf: [{ type: 'string' }, { type: 'null' }], required: true },
+            recommendedJobTitle: { oneOf: [{ type: 'string' }, { type: 'null' }], required: true },
+            reviewerNames: { type: 'array', required: true, items: { type: 'string' } }
+          }
+        },
+        { type: 'null' }
+      ]
+    }
   }
 }
 
@@ -713,6 +757,81 @@ export const ZHIYU_PUSH_OUTPUT_SCHEMA: DshValueSchemaSpec = {
   }
 }
 
+/** Strict DSH ValueSchemaSpec for `recruit_calibration_list` output (explicit `additionalProperties: false`). */
+export const CALIBRATION_LIST_OUTPUT_SCHEMA: DshValueSchemaSpec = {
+  type: 'object',
+  additionalProperties: false,
+  properties: {
+    ok: { type: 'boolean', required: true },
+    totalMatched: { type: 'integer', required: true },
+    returnedCount: { type: 'integer', required: true },
+    items: {
+      type: 'array',
+      required: true,
+      items: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          uid: { type: 'string', required: true },
+          name: { type: 'string', required: true },
+          company: { oneOf: [{ type: 'string' }, { type: 'null' }], required: true },
+          jobTitle: { oneOf: [{ type: 'string' }, { type: 'null' }], required: true },
+          platform: { type: 'string', required: true },
+          accountId: { type: 'string', required: true },
+          accountLabel: { oneOf: [{ type: 'string' }, { type: 'null' }], required: true },
+          batchLabel: { type: 'string', required: true },
+          humanJudgment: {
+            type: 'string',
+            enum: ['suitable', 'unsuitable', 'unreviewed'],
+            required: true
+          },
+          calibrationNote: { oneOf: [{ type: 'string' }, { type: 'null' }], required: true },
+          hasVerifiedAttachment: { type: 'boolean', required: true },
+          resumeKind: {
+            type: 'string',
+            enum: ['attachment', 'online_only'],
+            required: true
+          },
+          attachmentArchivedAt: { oneOf: [{ type: 'string' }, { type: 'null' }], required: true },
+          pushStatus: { type: 'string', required: true },
+          pushMode: { oneOf: [{ type: 'string', enum: ['manual', 'auto'] }, { type: 'null' }], required: true },
+          autoPushedAt: { oneOf: [{ type: 'string' }, { type: 'null' }], required: true },
+          autoPushError: { oneOf: [{ type: 'string' }, { type: 'null' }], required: true },
+          sourcingChannel: { oneOf: [{ type: 'string' }, { type: 'null' }], required: true },
+          greetedAt: { oneOf: [{ type: 'string' }, { type: 'null' }], required: true },
+          followUpHandle: { type: 'json', required: true }
+        }
+      }
+    }
+  }
+}
+
+/** Strict DSH ValueSchemaSpec for `recruit_calibration_get` output (explicit `additionalProperties: false`). */
+export const CALIBRATION_GET_OUTPUT_SCHEMA: DshValueSchemaSpec = {
+  type: 'object',
+  additionalProperties: false,
+  properties: {
+    ok: { type: 'boolean', required: true },
+    code: { type: 'string' },
+    message: { type: 'string' },
+    returnedCount: { type: 'integer' },
+    missingUids: { type: 'array', items: { type: 'string' } },
+    items: { type: 'json' },
+    candidate: { type: 'json' },
+    resumeText: { type: 'string' },
+    resumeTruncated: { type: 'boolean' },
+    resumeTotalChars: { type: 'integer' },
+    structuredSections: { type: 'json' },
+    attachmentText: { oneOf: [{ type: 'string' }, { type: 'null' }] },
+    attachmentTextTruncated: { type: 'boolean' },
+    attachmentTextTotalChars: { type: 'integer' },
+    attachmentTextStatus: {
+      type: 'string',
+      enum: ['extracted', 'binary_or_scanned', 'image_only', 'none']
+    }
+  }
+}
+
 function toLosslessJson(value: unknown): DshJsonValue {
   if (value === undefined) return null
   return JSON.parse(JSON.stringify(value)) as DshJsonValue
@@ -753,22 +872,41 @@ function formatLosslessSaveReviewResult(res: SaveReviewToolResult): DshJsonValue
       totalQuotesMatched: Math.trunc(res.grounding.totalQuotesMatched),
       totalStrippedQuotes: Math.trunc(res.grounding.totalStrippedQuotes),
       downgradedUids: [...res.grounding.downgradedUids]
-    }
+    },
+    ...(res.autoPushResults && res.autoPushResults.length > 0
+      ? { autoPushResults: toLosslessJson(res.autoPushResults) }
+      : {})
   }
 }
 
 function formatLosslessJobPromptGetResult(res: JobPromptGetToolResult): DshJsonValue {
-  const mapRecord = (r: NonNullable<JobPromptGetToolResult['matched']>): DshJsonValue => ({
-    jobKey: r.jobKey,
-    platform: r.platform,
-    ...(r.accountId !== undefined ? { accountId: r.accountId ?? null } : {}),
-    ...(r.accountLabel !== undefined ? { accountLabel: r.accountLabel ?? null } : {}),
-    ...(r.accountName !== undefined ? { accountName: r.accountName ?? null } : {}),
-    jobId: r.jobId ?? null,
-    jobTitle: r.jobTitle,
-    prompt: r.prompt,
-    updatedAt: r.updatedAt
-  })
+  const mapRecord = (r: NonNullable<JobPromptGetToolResult['matched']>): DshJsonValue => {
+    const cfg = r.autoPushConfig
+    const autoPushSummary: DshJsonValue | undefined = cfg
+      ? {
+          enabled: Boolean(cfg.enabled),
+          enabledAt: cfg.enabledAt ?? null,
+          recommendedJobTitle: cfg.recommendedJobTitle ?? null,
+          reviewerNames: cfg.reviewerIds.map(
+            (id) => cfg.reviewerProfiles.find((p) => p.userId === id)?.name?.trim() || id
+          )
+        }
+      : undefined
+    return {
+      jobKey: r.jobKey,
+      platform: r.platform,
+      ...(r.accountId !== undefined ? { accountId: r.accountId ?? null } : {}),
+      ...(r.accountLabel !== undefined ? { accountLabel: r.accountLabel ?? null } : {}),
+      ...(r.accountName !== undefined ? { accountName: r.accountName ?? null } : {}),
+      jobId: r.jobId ?? null,
+      jobTitle: r.jobTitle,
+      prompt: r.prompt,
+      updatedAt: r.updatedAt,
+      ...(r.calibrationStatus ? { calibrationStatus: r.calibrationStatus } : {}),
+      ...(typeof r.version === 'number' ? { version: Math.trunc(r.version) } : {}),
+      ...(autoPushSummary !== undefined ? { autoPushSummary } : {})
+    }
+  }
   return {
     ok: true,
     hasPrompt: Boolean(res.hasPrompt),
@@ -3991,9 +4129,14 @@ export function buildRecruitingDshToolSpecs(
         if (!parsed.success) {
           throw new ToolArgsErrorCtor(parsed.error.issues.map((i) => `${i.path.join('.')}: ${i.message}`))
         }
+        const execSessionId = extractSessionIdFromExec(exec)
         const saved = (await host.toolRegistry.invokeTool(
           'recruit_round_save_review',
-          parsed.data as Record<string, unknown>
+          parsed.data as Record<string, unknown>,
+          {
+            ...(execSessionId ? { sessionId: execSessionId } : {}),
+            signal: exec.signal
+          }
         )) as SaveReviewToolResult
         return formatLosslessSaveReviewResult(saved)
       },
@@ -6509,6 +6652,129 @@ export function buildRecruitingDshToolSpecs(
         kind: 'other',
         rawInput: args
       })
+    },
+    {
+      name: 'recruit_calibration_list',
+      description:
+        '本地零网络只读查询前台「招聘校准台」可见候选人名单（按批次 #N/latest、岗位、平台、账号槽位、人工判定 suitable/unsuitable/unreviewed、是否有本人附件原件、来源渠道、姓名/公司检索），返回精简列表、原始归属账号槽位与轻量跟进句柄（不含完整简历正文）。外部钉钉会话与销售提成 Bot 禁止调用。',
+      environment: 'independent',
+      timeoutMs: 15_000,
+      isConcurrencySafe: () => true,
+      parameters: {
+        batch: {
+          type: 'string',
+          description: '可选批次筛选：如 "#32"、"32"、"latest" 或 batchId。'
+        },
+        jobTitle: {
+          type: 'string',
+          description: '可选岗位名称（精确或包含匹配）。'
+        },
+        platform: {
+          type: 'string',
+          enum: ['liepin', 'boss', 'zhilian', '51job'],
+          description: '可选招聘平台过滤。'
+        },
+        account: {
+          type: 'string',
+          description: '可选原账号槽位 ID、备注名或实名过滤。'
+        },
+        humanFilter: {
+          type: 'string',
+          enum: ['all', 'suitable', 'unsuitable', 'unreviewed'],
+          description: '可选人工判定筛选：all（全部）| suitable（认同/合适）| unsuitable（不合适）| unreviewed（未审）。'
+        },
+        hasOriginalAttachment: {
+          type: 'boolean',
+          description: '可选：true 仅看已有核验本人附件原件，false 仅看缺原件。'
+        },
+        sourcingChannel: {
+          type: 'string',
+          enum: ['recommend', 'search', 'im'],
+          description: '可选候选人来源渠道过滤。'
+        },
+        q: {
+          type: 'string',
+          description: '可选姓名、公司、职位、学校或纠偏备注关键词搜索。'
+        },
+        limit: {
+          type: 'integer',
+          description: '返回条数上限（默认 30，最大 100）。'
+        }
+      },
+      output: {
+        schema: CALIBRATION_LIST_OUTPUT_SCHEMA,
+        render: renderJsonText
+      },
+      execute: async (args) => {
+        const parsed = calibrationListInputSchema.safeParse(args)
+        if (!parsed.success) {
+          throw new ToolArgsErrorCtor(parsed.error.issues.map((i) => `${i.path.join('.')}: ${i.message}`))
+        }
+        const res = await host.toolRegistry.invokeTool(
+          'recruit_calibration_list',
+          parsed.data as Record<string, unknown>
+        )
+        return toLosslessJson(res)
+      },
+      presentCall: (args) => ({
+        card: 'generic',
+        title: `查询校准台候选人${args.batch ? ` (${String(args.batch)})` : ''}${args.humanFilter && args.humanFilter !== 'all' ? ` · ${String(args.humanFilter)}` : ''}`,
+        kind: 'other',
+        rawInput: args
+      })
+    },
+    {
+      name: 'recruit_calibration_get',
+      description:
+        '本地零网络只读读取校准台单个或最多 5 位候选人的完整分析档案（结构化摘要、完整在线简历全文、结构化分段、已核验 PDF/DOCX 附件正文、AI 评语/证据、HR 判定与纠偏备注、原始归属账号槽位与跟进句柄），用于深度分析、生成面试题或横向对比；纯只读分析免二次确认。外部钉钉会话与销售提成 Bot 禁止调用。',
+      environment: 'independent',
+      timeoutMs: 15_000,
+      isConcurrencySafe: () => true,
+      parameters: {
+        uid: {
+          type: 'string',
+          description: '单个目标候选人 UID（来自 recruit_calibration_list；与 uids 二选一）。'
+        },
+        uids: {
+          type: 'array',
+          items: { type: 'string' },
+          description: '可选最多 5 位候选人 UID 列表（用于横向对比分析，自动按人数分配字符预算）。'
+        },
+        platform: {
+          type: 'string',
+          enum: ['liepin', 'boss', 'zhilian', '51job'],
+          description: '可选招聘平台提示。'
+        },
+        maxTextChars: {
+          type: 'integer',
+          description: '单人简历/附件正文最大字符数（默认 12000，范围 500~24000）。'
+        }
+      },
+      output: {
+        schema: CALIBRATION_GET_OUTPUT_SCHEMA,
+        render: renderJsonText
+      },
+      execute: async (args) => {
+        const parsed = calibrationGetInputSchema.safeParse(args)
+        if (!parsed.success) {
+          throw new ToolArgsErrorCtor(parsed.error.issues.map((i) => `${i.path.join('.')}: ${i.message}`))
+        }
+        const res = await host.toolRegistry.invokeTool(
+          'recruit_calibration_get',
+          parsed.data as Record<string, unknown>
+        )
+        return toLosslessJson(res)
+      },
+      presentCall: (args) => ({
+        card: 'generic',
+        title: `读取校准台简历详情：${
+          Array.isArray(args.uids) && args.uids.length > 0
+            ? `${args.uids.length} 位候选人对比`
+            : String(args.uid ?? '')
+        }`,
+        kind: 'other',
+        rawInput: args
+      })
     }
   ]
 }
@@ -6927,6 +7193,21 @@ export async function apply(
               name: 'RecruitingPolicyError',
               code: hmGuardDecision.code,
               reason: hmGuardDecision.reason
+            }
+          }
+        }
+
+        // Runtime defense-in-depth: Sales Commission Bot (@xs / commission) is NEVER allowed
+        // to invoke any recruiting tool even on hot-mount before `setup-recruiting-bots.mjs` runs.
+        if (callerDomain === 'commission' && exec.name.trim().startsWith('recruit_')) {
+          const reason =
+            '安全隔离红线：销售提成 Bot（@xs）禁止调用任何招聘与校准台工具；请切换到招聘总控 @zp 或对应招聘专员。'
+          return {
+            reason,
+            info: {
+              name: 'CommissionIsolationError',
+              code: 'COMMISSION_RECRUITING_TOOL_FORBIDDEN',
+              reason
             }
           }
         }
@@ -7466,6 +7747,8 @@ export async function apply(
                       paths: shellInspection.watchPaths,
                       talentPoolStore: host.talentPoolStore,
                       captureBatchStore: host.captureBatchStore,
+                      autoZhiyuPushService: host.autoZhiyuPushService,
+                      sessionId: execSessionId,
                       jobTitle: shellInspection.jobTitleHint ?? undefined,
                       sinceMs: startedAtMs - 2000,
                       alreadyIngestedKeys: ingestedKeys
@@ -7492,6 +7775,8 @@ export async function apply(
                       paths: shellInspection.watchPaths,
                       talentPoolStore: host.talentPoolStore,
                       captureBatchStore: host.captureBatchStore,
+                      autoZhiyuPushService: host.autoZhiyuPushService,
+                      sessionId: execSessionId,
                       jobTitle: shellInspection.jobTitleHint ?? undefined,
                       sinceMs: startedAtMs - 2000,
                       alreadyIngestedKeys: ingestedKeys

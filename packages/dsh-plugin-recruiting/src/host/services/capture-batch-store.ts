@@ -4,6 +4,10 @@ import fs from 'node:fs/promises'
 import path from 'node:path'
 import { makeChannelSlotKey } from '../../shared/channels.js'
 import {
+  classifyHumanJudgment,
+  isVisibleInCalibrationWorkbench
+} from '../../shared/calibration-semantics.js'
+import {
   inferSourcingChannelFromIdentifier,
   normalizeSourcingChannel
 } from '../../shared/schemas.js'
@@ -63,8 +67,12 @@ export interface RecordResumeCaptureInput {
   jobTitle?: string | null
   sourcingChannel?: SourcingChannel | null
   preserveExistingSourcingChannel?: boolean
+  greeted?: boolean
+  greetedAt?: string | null
   hasArchivedOriginalResume?: boolean
   attachmentVerified?: boolean
+  /** When true, ensures newly arrived attachments surface in a fresh top-of-list IM batch instead of coalescing into an older non-IM/review batch. */
+  surfaceInFreshImBatch?: boolean
   sessionId?: string | null
   turnId?: string | null
   accountId?: string | null
@@ -230,11 +238,17 @@ function mergeCanonicalPushState(
   if (incRank < curRank) {
     return current
   }
-  // Same rank: prefer state with batchId or requestId or reconciledAt
+  // Same rank: prefer state with batchId, requestId, pushMode, or timestamps
   const curScore =
-    (current.batchId ? 4 : 0) + (current.requestId ? 2 : 0) + (current.reconciledAt ? 1 : 0)
+    (current.batchId ? 8 : 0) +
+    (current.requestId ? 4 : 0) +
+    (current.pushMode ? 2 : 0) +
+    (current.reconciledAt || current.autoPushedAt || current.autoPushAttemptedAt ? 1 : 0)
   const incScore =
-    (incoming.batchId ? 4 : 0) + (incoming.requestId ? 2 : 0) + (incoming.reconciledAt ? 1 : 0)
+    (incoming.batchId ? 8 : 0) +
+    (incoming.requestId ? 4 : 0) +
+    (incoming.pushMode ? 2 : 0) +
+    (incoming.reconciledAt || incoming.autoPushedAt || incoming.autoPushAttemptedAt ? 1 : 0)
   return incScore > curScore ? { ...incoming } : current
 }
 
@@ -246,7 +260,8 @@ function buildCanonicalAttachmentFromPool(entry: TalentPoolIndexEntry): Candidat
     sha256: entry.attachmentSha256 ?? null,
     filename: entry.attachmentFilename ?? null,
     sizeLabel: formatSizeLabel(entry.attachmentSizeBytes),
-    reason: entry.attachmentReason ?? null
+    reason: entry.attachmentReason ?? null,
+    ...(entry.attachmentArchivedAt ? { archivedAt: entry.attachmentArchivedAt } : {})
   }
 }
 
@@ -278,7 +293,10 @@ function mergeCanonicalAttachment(
       filename: current.filename ?? incoming.filename,
       sizeLabel: current.sizeLabel ?? incoming.sizeLabel,
       sourceUrl: current.sourceUrl ?? incoming.sourceUrl,
-      reason: current.reason ?? incoming.reason
+      reason: current.reason ?? incoming.reason,
+      ...(current.archivedAt ?? incoming.archivedAt
+        ? { archivedAt: current.archivedAt ?? incoming.archivedAt ?? null }
+        : {})
     }
   }
   return {
@@ -355,6 +373,10 @@ interface CanonicalCandidateData {
   latestHumanVerdict?: HumanCalibrationVerdict | null
   latestCalibrationNote?: string | null
   sourcingChannel?: SourcingChannel | null
+  greeted?: boolean
+  greetedAt?: string | null
+  greetedAccountId?: string | null
+  greetedAccountLabel?: string | null
   fallbackCapturedAt: string
 }
 
@@ -1127,6 +1149,17 @@ export class CaptureBatchStore {
           .filter((b) => {
             if (b.platform !== platform || b.turnId !== null) return false
             if (!sameAccount(b.accountId)) return false
+            if (input.surfaceInFreshImBatch) {
+              // Newly returned attachments must NOT coalesce back into an older review/recommend batch;
+              // only coalesce into an active roundless IM attachment-arrival batch within the window.
+              if (b.roundId !== null) return false
+              if (
+                b.members.length === 0 ||
+                !b.members.every((m) => m.attachmentVerified === true && m.sourcingChannel === 'im')
+              ) {
+                return false
+              }
+            }
             const batchJob = normalizeOptionalString(b.jobTitle)
             if (jobTitle && batchJob && jobTitle !== batchJob) return false
             if (jobTitle !== batchJob && !(jobTitle === null || batchJob === null)) return false
@@ -1137,6 +1170,7 @@ export class CaptureBatchStore {
         targetBatch = candidates[0]
       }
 
+      const createdNewBatch = !targetBatch
       if (!targetBatch) {
         targetBatch = {
           batchId: activeLive?.batchId ?? createRealBatchId(platform, capturedAt),
@@ -1187,6 +1221,10 @@ export class CaptureBatchStore {
       }
 
       const existingIdx = targetBatch.members.findIndex((m) => m.uid === uid)
+      const effectiveMemberChannel: SourcingChannel | null =
+        createdNewBatch && input.surfaceInFreshImBatch && input.sourcingChannel === 'im'
+          ? 'im'
+          : resolvedChannel
       if (existingIdx >= 0) {
         const prev = targetBatch.members[existingIdx]!
         const mergedChannel = mergeSourcingChannel(
@@ -1202,6 +1240,10 @@ export class CaptureBatchStore {
           jobKey: prev.jobKey ?? jobKey,
           jobTitle: prev.jobTitle ?? jobTitle,
           ...(mergedChannel ? { sourcingChannel: mergedChannel } : {}),
+          ...(prev.greeted || input.greeted ? { greeted: true } : {}),
+          ...(prev.greetedAt ?? input.greetedAt
+            ? { greetedAt: prev.greetedAt ?? input.greetedAt ?? null }
+            : {}),
           hasArchivedOriginalResume:
             prev.hasArchivedOriginalResume || (input.hasArchivedOriginalResume ?? true),
           attachmentVerified: prev.attachmentVerified || (input.attachmentVerified ?? false)
@@ -1219,7 +1261,9 @@ export class CaptureBatchStore {
           evidence: [],
           gaps: [],
           draftReason: null,
-          ...(resolvedChannel ? { sourcingChannel: resolvedChannel } : {}),
+          ...(effectiveMemberChannel ? { sourcingChannel: effectiveMemberChannel } : {}),
+          ...(input.greeted ? { greeted: true } : {}),
+          ...(input.greetedAt ? { greetedAt: input.greetedAt } : {}),
           hasArchivedOriginalResume: input.hasArchivedOriginalResume ?? true,
           attachmentVerified: input.attachmentVerified ?? false
         })
@@ -1244,7 +1288,8 @@ export class CaptureBatchStore {
     return this.recordResumeCapture({
       ...input,
       sourcingChannel: input.sourcingChannel ?? 'im',
-      preserveExistingSourcingChannel: input.preserveExistingSourcingChannel ?? true,
+      preserveExistingSourcingChannel: input.preserveExistingSourcingChannel ?? false,
+      surfaceInFreshImBatch: input.surfaceInFreshImBatch ?? true,
       hasArchivedOriginalResume: input.hasArchivedOriginalResume ?? false,
       attachmentVerified: true
     })
@@ -1518,7 +1563,10 @@ export class CaptureBatchStore {
    * 4. Assigns chronological `batchNumber` (1..N, oldest=1, newest=N), `isLatest`, and per-candidate
    *    `occurrenceCount` / `occurrenceIndex`, returning batches sorted newest-first.
    */
-  async listCaptureBatches(): Promise<CaptureBatchListResponse> {
+  async listCaptureBatches(
+    options: { includeAllArchived?: boolean } = {}
+  ): Promise<CaptureBatchListResponse> {
+    const includeAllArchived = options.includeAllArchived ?? false
     this.pruneStaleLiveBatches()
     await this.talentPoolStore.ensureHydratedOnce()
     // Drain any in-flight serialized batch writes before taking a consistent snapshot
@@ -1526,7 +1574,7 @@ export class CaptureBatchStore {
 
     const [persistedIndex, poolResponse, roundSummaries, pushTransactions] = await Promise.all([
       this.readIndex(),
-      this.talentPoolStore.listTalentPool({}),
+      this.talentPoolStore.listTalentPool({ foregroundOnly: false }),
       this.configStore.listRounds().catch(() => []),
       this.configStore.listPushTransactions().catch(() => [] as PushTransaction[])
     ])
@@ -1619,6 +1667,10 @@ export class CaptureBatchStore {
           normalizeSourcingChannel(entry.sourcingChannel) ??
           inferSourcingChannelFromIdentifier(entry.latestRoundId) ??
           null,
+        ...(entry.greeted ? { greeted: true } : {}),
+        ...(entry.greetedAt ? { greetedAt: entry.greetedAt } : {}),
+        ...(entry.greetedAccountId ? { greetedAccountId: entry.greetedAccountId } : {}),
+        ...(entry.greetedAccountLabel ? { greetedAccountLabel: entry.greetedAccountLabel } : {}),
         fallbackCapturedAt: fallbackTs
       })
     }
@@ -1723,7 +1775,17 @@ export class CaptureBatchStore {
         requestId: tx.requestId,
         batchId: tx.batchId,
         reconciledAt: tx.reconciledAt,
-        lastError: tx.lastError
+        lastError: tx.lastError,
+        ...(tx.pushMode ? { pushMode: tx.pushMode } : {}),
+        ...(tx.pushMode === 'auto' && txStatus === 'succeeded'
+          ? { autoPushedAt: tx.updatedAt }
+          : {}),
+        ...(tx.pushMode === 'auto' && txStatus === 'failed'
+          ? {
+              autoPushAttemptedAt: tx.updatedAt,
+              autoPushError: tx.lastError
+            }
+          : {})
       }
       for (const uid of tx.candidateUids) {
         const key = resolveCanonicalKey(tx.platform, uid)
@@ -1792,6 +1854,19 @@ export class CaptureBatchStore {
     >()
     for (const [key, canonical] of canonicalMap.entries()) {
       if (coveredCanonicalKeys.has(key)) continue
+      if (
+        !includeAllArchived &&
+        !isVisibleInCalibrationWorkbench({
+          greeted: canonical.greeted,
+          greetedAt: canonical.greetedAt,
+          sourcingChannel: canonical.sourcingChannel,
+          attachment: canonical.attachment,
+          humanVerdict: canonical.latestHumanVerdict,
+          pushState: canonical.pushState
+        })
+      ) {
+        continue
+      }
       const roundKey = normalizeOptionalString(canonical.latestRoundId) ?? '__unassigned__'
       const groupKey = `${canonical.platform}::${roundKey}`
       const group = uncoveredGroups.get(groupKey)
@@ -1876,6 +1951,8 @@ export class CaptureBatchStore {
             ? { calibrationNote: item.latestCalibrationNote }
             : {}),
           ...(item.sourcingChannel ? { sourcingChannel: item.sourcingChannel } : {}),
+          ...(item.greeted ? { greeted: true } : {}),
+          ...(item.greetedAt ? { greetedAt: item.greetedAt } : {}),
           hasArchivedOriginalResume: item.hasArchivedOriginalResume,
           attachmentVerified: item.attachment.kind === 'original_attachment' && item.attachment.verified
         }))
@@ -1953,6 +2030,10 @@ export class CaptureBatchStore {
           evidence: primary.evidence.length > 0 ? primary.evidence : secondary.evidence,
           gaps: primary.gaps.length > 0 ? primary.gaps : secondary.gaps,
           sourcingChannel: primary.sourcingChannel ?? secondary.sourcingChannel,
+          ...(prev.greeted || member.greeted ? { greeted: true } : {}),
+          ...(prev.greetedAt ?? member.greetedAt
+            ? { greetedAt: prev.greetedAt ?? member.greetedAt ?? null }
+            : {}),
           hasArchivedOriginalResume:
             prev.hasArchivedOriginalResume || member.hasArchivedOriginalResume,
           attachmentVerified: prev.attachmentVerified || member.attachmentVerified
@@ -1981,7 +2062,14 @@ export class CaptureBatchStore {
           ? { ...canonical.pushState }
           : { status: 'not_pushed', requestId: null, batchId: null }
 
-        const isUnscored = member.score === null && member.evidence.length === 0
+        const memberUnscored = member.score === null && member.evidence.length === 0
+        const inheritCanonicalReview =
+          memberUnscored &&
+          Boolean(
+            canonical &&
+              (canonical.latestScore !== null || canonical.latestEvidence.length > 0)
+          )
+        const isUnscored = memberUnscored && !inheritCanonicalReview
         const defaultSummary =
           attachment.verified && !hasOriginalResume
             ? '已归档本人附件原件（待 AI 评分）'
@@ -1989,24 +2077,51 @@ export class CaptureBatchStore {
               ? '已归档在线简历（待 AI 评分）'
               : '已归档留痕候选人'
 
+        const resolvedAiDecision = member.aiDecision ?? canonical?.latestAiDecision ?? undefined
+        const resolvedHumanVerdict = member.humanVerdict ?? canonical?.latestHumanVerdict ?? undefined
+        const resolvedDecision =
+          member.decision ?? (inheritCanonicalReview ? canonical?.latestDecision : null) ?? 'review'
+        const resolvedScore =
+          member.score ?? (inheritCanonicalReview ? canonical?.latestScore : null) ?? 0
+        const resolvedEvidence =
+          member.evidence.length > 0
+            ? member.evidence.map((e) => ({ ...e }))
+            : inheritCanonicalReview && canonical
+              ? canonical.latestEvidence.map((e) => ({ ...e }))
+              : []
+        const resolvedGaps =
+          member.gaps.length > 0
+            ? [...member.gaps]
+            : inheritCanonicalReview && canonical
+              ? [...canonical.latestGaps]
+              : []
+        const resolvedSummary =
+          member.summary ??
+          (inheritCanonicalReview ? canonical?.latestSummary : null) ??
+          (isUnscored ? defaultSummary : '已归档留痕候选人')
+        const resolvedDraftReason =
+          member.draftReason ?? (inheritCanonicalReview ? canonical?.latestDraftReason : null) ?? ''
+        const resolvedGreeted = Boolean(member.greeted || canonical?.greeted || member.greetedAt || canonical?.greetedAt)
+        const resolvedGreetedAt = member.greetedAt ?? canonical?.greetedAt ?? null
+
         return {
           uid: member.uid,
           name: canonical?.name || member.uid,
-          decision: member.decision ?? 'review',
-          score: member.score ?? 0,
-          summary: member.summary ?? (isUnscored ? defaultSummary : '已归档留痕候选人'),
-          evidence: member.evidence.map((e) => ({ ...e })),
-          gaps: [...member.gaps],
-          draftReason: member.draftReason ?? '',
-          ...((member.aiDecision ?? canonical?.latestAiDecision)
-            ? { aiDecision: (member.aiDecision ?? canonical?.latestAiDecision) ?? undefined }
-            : {}),
-          ...((member.humanVerdict ?? canonical?.latestHumanVerdict)
-            ? {
-                humanVerdict:
-                  (member.humanVerdict ?? canonical?.latestHumanVerdict) ?? undefined
-              }
-            : {}),
+          decision: resolvedDecision,
+          score: resolvedScore,
+          summary: resolvedSummary,
+          evidence: resolvedEvidence,
+          gaps: resolvedGaps,
+          draftReason: resolvedDraftReason,
+          ...(resolvedAiDecision ? { aiDecision: resolvedAiDecision } : {}),
+          ...(resolvedHumanVerdict ? { humanVerdict: resolvedHumanVerdict } : {}),
+          humanJudgment: classifyHumanJudgment({
+            humanVerdict: resolvedHumanVerdict,
+            aiDecision: resolvedAiDecision,
+            decision: resolvedDecision,
+            score: resolvedScore,
+            evidence: resolvedEvidence
+          }),
           ...((member.calibrationNote ?? canonical?.latestCalibrationNote) != null
             ? {
                 calibrationNote:
@@ -2018,6 +2133,10 @@ export class CaptureBatchStore {
             normalizeSourcingChannel(canonical?.sourcingChannel) ??
             inferSourcingChannelFromIdentifier(member.roundId ?? batch.roundId) ??
             null,
+          ...(resolvedGreeted ? { greeted: true } : {}),
+          ...(resolvedGreetedAt ? { greetedAt: resolvedGreetedAt } : {}),
+          ...(canonical?.greetedAccountId ? { greetedAccountId: canonical.greetedAccountId } : {}),
+          ...(canonical?.greetedAccountLabel ? { greetedAccountLabel: canonical.greetedAccountLabel } : {}),
           attachment,
           pushState,
           currentTitle: canonical?.currentTitle,
@@ -2030,9 +2149,12 @@ export class CaptureBatchStore {
           originalResumeSha256: canonical?.originalResumeSha256 ?? null,
           originalResumeCharCount: canonical?.originalResumeCharCount ?? null,
           originalResumeArchivedAt: canonical?.originalResumeArchivedAt ?? null,
-          roundId: member.roundId ?? batch.roundId ?? null,
-          jobKey: member.jobKey ?? batch.jobKey ?? null,
-          jobTitle: member.jobTitle ?? batch.jobTitle ?? null,
+          roundId:
+            member.roundId ??
+            batch.roundId ??
+            (inheritCanonicalReview ? canonical?.latestRoundId ?? null : null),
+          jobKey: member.jobKey ?? batch.jobKey ?? canonical?.latestJobKey ?? null,
+          jobTitle: member.jobTitle ?? batch.jobTitle ?? canonical?.latestJobTitle ?? null,
           platform: batch.platform,
           ...((member.accountId ?? canonical?.accountId ?? batch.accountId)
             ? { accountId: member.accountId ?? canonical?.accountId ?? batch.accountId ?? null }

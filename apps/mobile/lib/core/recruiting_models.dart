@@ -135,6 +135,10 @@ class CandidatePushStateInfo {
     this.batchId,
     this.reconciledAt,
     this.lastError,
+    this.pushMode,
+    this.autoPushedAt,
+    this.autoPushError,
+    this.autoPushErrorCode,
   });
 
   final String status;
@@ -142,10 +146,16 @@ class CandidatePushStateInfo {
   final String? batchId;
   final String? reconciledAt;
   final String? lastError;
+  final String? pushMode;
+  final String? autoPushedAt;
+  final String? autoPushError;
+  final String? autoPushErrorCode;
 
   bool get isSucceeded => status == 'succeeded';
   bool get isUnknownLocked => status == 'unknown';
   bool get isPushing => status == 'pushing';
+  bool get isAutoPushed => isSucceeded && pushMode == 'auto';
+  bool get isAutoPushFailed => status == 'failed' && pushMode == 'auto';
 
   CandidatePushStateInfo copyWith({
     String? status,
@@ -153,6 +163,10 @@ class CandidatePushStateInfo {
     String? batchId,
     String? reconciledAt,
     String? lastError,
+    String? pushMode,
+    String? autoPushedAt,
+    String? autoPushError,
+    String? autoPushErrorCode,
   }) =>
       CandidatePushStateInfo(
         status: status ?? this.status,
@@ -160,6 +174,10 @@ class CandidatePushStateInfo {
         batchId: batchId ?? this.batchId,
         reconciledAt: reconciledAt ?? this.reconciledAt,
         lastError: lastError ?? this.lastError,
+        pushMode: pushMode ?? this.pushMode,
+        autoPushedAt: autoPushedAt ?? this.autoPushedAt,
+        autoPushError: autoPushError ?? this.autoPushError,
+        autoPushErrorCode: autoPushErrorCode ?? this.autoPushErrorCode,
       );
 
   static CandidatePushStateInfo parse(Object? raw) {
@@ -170,15 +188,26 @@ class CandidatePushStateInfo {
     final batchId = jStr(m['batchId']).trim();
     final reconciledAt = jStr(m['reconciledAt']).trim();
     final lastError = jStr(m['lastError']).trim();
+    final pushMode = jStr(m['pushMode']).trim();
+    final autoPushedAt = jStr(m['autoPushedAt']).trim();
+    final autoPushError = jStr(m['autoPushError']).trim();
+    final autoPushErrorCode = jStr(m['autoPushErrorCode']).trim();
     return CandidatePushStateInfo(
       status: status.isEmpty ? 'not_pushed' : status,
       requestId: requestId.isEmpty ? null : requestId,
       batchId: batchId.isEmpty ? null : batchId,
       reconciledAt: reconciledAt.isEmpty ? null : reconciledAt,
       lastError: lastError.isEmpty ? null : lastError,
+      pushMode: pushMode.isEmpty ? null : pushMode,
+      autoPushedAt: autoPushedAt.isEmpty ? null : autoPushedAt,
+      autoPushError: autoPushError.isEmpty ? null : autoPushError,
+      autoPushErrorCode: autoPushErrorCode.isEmpty ? null : autoPushErrorCode,
     );
   }
 }
+
+/// Unified 3-state human judgment bucket mirroring TypeScript `classifyHumanJudgment()`.
+enum HumanJudgmentCategory { suitable, unsuitable, unreviewed }
 
 /// Candidate summary card shown in calibration batch lists.
 class RecruitingCandidateCard {
@@ -211,6 +240,7 @@ class RecruitingCandidateCard {
     this.city,
     this.hasArchivedOriginalResume = false,
     this.capturedAt,
+    this.greetedAt,
     this.sourceEvidence,
   });
 
@@ -248,14 +278,30 @@ class RecruitingCandidateCard {
   final String? city;
   final bool hasArchivedOriginalResume;
   final String? capturedAt;
+  final String? greetedAt;
   final String? sourceEvidence;
 
   String get effectiveAiDecision => (aiDecision ?? decision ?? '').trim();
-  bool get isAiRejected => effectiveAiDecision == 'reject';
+  bool get isUnrated => (score == null || score! <= 0) && evidence.isEmpty;
+  bool get isAiRejected => !isUnrated && effectiveAiDecision == 'reject';
   bool get isUnreviewed => humanVerdict == 'unreviewed' || humanVerdict.isEmpty;
   bool get isAligned => humanVerdict == 'aligned';
   bool get isRejectedByHuman => humanVerdict == 'false_positive';
   bool get isRescued => humanVerdict == 'false_negative';
+
+  /// Unified 1:1 mirror of `classifyHumanJudgment()` in `calibration-semantics.ts`:
+  /// - `suitable`: `false_negative` OR (`aligned` when unrated OR AI origin != 'reject')
+  /// - `unsuitable`: `false_positive` OR (`aligned` when AI-rated AND AI origin == 'reject')
+  /// - `unreviewed`: `unreviewed` / empty
+  HumanJudgmentCategory get humanJudgment {
+    if (isUnreviewed) return HumanJudgmentCategory.unreviewed;
+    if (isRescued) return HumanJudgmentCategory.suitable;
+    if (isRejectedByHuman) return HumanJudgmentCategory.unsuitable;
+    if (isUnrated) return HumanJudgmentCategory.suitable;
+    return effectiveAiDecision == 'reject'
+        ? HumanJudgmentCategory.unsuitable
+        : HumanJudgmentCategory.suitable;
+  }
 
   /// Whether Strategy 2 allows initiating push to Zhiyu.
   bool get canPushToZhiyu =>
@@ -303,6 +349,7 @@ class RecruitingCandidateCard {
         city: city,
         hasArchivedOriginalResume: hasArchivedOriginalResume,
         capturedAt: capturedAt,
+        greetedAt: greetedAt,
         sourceEvidence: sourceEvidence,
       );
 
@@ -402,6 +449,7 @@ class RecruitingCandidateCard {
       city: optStr('city'),
       hasArchivedOriginalResume: jTrue(m['hasArchivedOriginalResume']) || jTrue(m['hasOriginalResume']),
       capturedAt: optStr('capturedAt') ?? optStr('updatedAt'),
+      greetedAt: optStr('greetedAt'),
       sourceEvidence: optStr('sourceEvidence'),
     );
   }

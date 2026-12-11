@@ -19,11 +19,12 @@ description: 前程无忧（51job）27 原生工具与 recruit-51job CLI 精确�
 3. **推荐 / 搜索宽召回（只读列表）**：
    - 优先 `recruit_channel_recommend` 扫推荐人才，或 `recruit_channel_search` 按关键词与白名单字段搜索；
    - 翻下一页传 `resume: true`（沿 SQLite 游标自动续翻，末页会离线返回 `exhausted: true`）。
-4. **卡片严格初滤 → 绝对串行逐人读全文（51job 最严铁律！）**：
+4. **卡片严格初滤 → 绝对串行逐人读全文 → 合适即打招呼再入「校准台」**：
    - **严禁并发读取多个候选人简历，严禁调用任何批量看简历动作**（CLI `resume-batch` 已永久禁用）。
-   - 先靠卡片（学历、年限、近期公司/职位、城市）精选高匹配候选人，再**逐个串行**调用 `recruit_channel_resume({ platform: "51job", candidateRef, jobId, execute: true })`。
-5. **自动落盘入「校准台」**：
-   - 每读完 **3~5 位** 立即调用 `recruit_round_save_review({ platform: "51job", roundId, jobContext, mergeMode: "merge", candidates: [...] })`（逐字 `sourceQuote` + 缺失项进 `gaps`）。
+   - 先靠卡片精选高匹配候选人，再**逐个串行**调用 `recruit_channel_resume({ platform: "51job", candidateRef, jobId, execute: true })`（静默归档）；
+   - 确认合适后当场调 `recruit_channel_greet(execute: true)` 打招呼（自动进入前台校准台），并每 **3~5 位** 调用 `recruit_round_save_review({ platform: "51job", roundId, jobContext, mergeMode: "merge", candidates: [...] })`（逐字 `sourceQuote` + 缺失项进 `gaps`）；不合适的不打招呼、不进前台。新岗未定稿时提醒首轮小批量（5~10 个招呼）进台校准。
+5. **校准台跟进方案 B 确认**：
+   - 若 HR 要求跟进校准台候选人（索要附件/发消息），先调 `recruit_calibration_list` 查清原 `accountId` 与原件/会话态，列简洁确认清单等 HR 回「确认」后再按原账号 `execute: true` 执行。
 
 ---
 

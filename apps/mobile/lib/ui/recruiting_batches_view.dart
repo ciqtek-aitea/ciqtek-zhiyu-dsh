@@ -323,9 +323,10 @@ class _FilterHeader extends StatelessWidget {
               scrollDirection: Axis.horizontal,
               children: [
                 _FilterPill(
+                  key: const Key('filter_chip_unreviewed'),
                   label: unreviewedCount > 0
-                      ? '${l.recruitingFilterPending} $unreviewedCount'
-                      : l.recruitingFilterPending,
+                      ? '${zh ? '未审' : 'Unreviewed'} $unreviewedCount'
+                      : (zh ? '未审' : 'Unreviewed'),
                   active: filter.quick == RecruitingQuickFilter.uncalibrated,
                   onTap: () => onChanged(filter.copyWith(
                     quick: filter.quick == RecruitingQuickFilter.uncalibrated
@@ -345,7 +346,8 @@ class _FilterHeader extends StatelessWidget {
                 ),
                 const SizedBox(width: 6),
                 _FilterPill(
-                  label: l.recruitingFilterAgreed,
+                  key: const Key('filter_chip_suitable'),
+                  label: zh ? '认同' : 'Suitable',
                   active: filter.quick == RecruitingQuickFilter.agreed,
                   onTap: () => onChanged(filter.copyWith(
                     quick: filter.quick == RecruitingQuickFilter.agreed
@@ -355,7 +357,8 @@ class _FilterHeader extends StatelessWidget {
                 ),
                 const SizedBox(width: 6),
                 _FilterPill(
-                  label: l.recruitingFilterRejected,
+                  key: const Key('filter_chip_unsuitable'),
+                  label: zh ? '不合适' : 'Unsuitable',
                   active: filter.quick == RecruitingQuickFilter.rejected,
                   onTap: () => onChanged(filter.copyWith(
                     quick: filter.quick == RecruitingQuickFilter.rejected
@@ -410,6 +413,7 @@ class _ChipDivider extends StatelessWidget {
 
 class _FilterPill extends StatelessWidget {
   const _FilterPill({
+    super.key,
     required this.label,
     required this.active,
     required this.onTap,
@@ -771,6 +775,7 @@ class RecruitingStatusBadge extends StatelessWidget {
     final cs = Theme.of(context).colorScheme;
     final isDark = Theme.of(context).brightness == Brightness.dark;
 
+    final zh = Localizations.localeOf(context).languageCode == 'zh';
     Color bg;
     Color fg;
     String text;
@@ -778,10 +783,18 @@ class RecruitingStatusBadge extends StatelessWidget {
       bg = isDark ? const Color(0x26F5A524) : const Color(0xFFFEF4E2);
       fg = isDark ? const Color(0xFFFCD34D) : const Color(0xFF9A5B06);
       text = l.recruitingBadgeUnknownLocked;
+    } else if (candidate.pushState.isAutoPushed) {
+      bg = isDark ? const Color(0x2434D399) : const Color(0xFFE7F7EE);
+      fg = isDark ? const Color(0xFF6EE7B7) : const Color(0xFF15733D);
+      text = zh ? '已自动推知遇' : 'Auto-pushed';
     } else if (candidate.pushState.isSucceeded) {
       bg = cs.primaryContainer;
       fg = cs.onPrimaryContainer;
       text = l.recruitingBadgePushed;
+    } else if (candidate.pushState.isAutoPushFailed) {
+      bg = cs.errorContainer;
+      fg = cs.onErrorContainer;
+      text = zh ? '自动推失败' : 'Auto-push failed';
     } else if (candidate.isAligned) {
       bg = isDark ? const Color(0x2434D399) : const Color(0xFFE7F7EE);
       fg = isDark ? const Color(0xFF6EE7B7) : const Color(0xFF15733D);

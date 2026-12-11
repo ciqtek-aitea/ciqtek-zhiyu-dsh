@@ -64,7 +64,8 @@ function makeRawZhilianResumeJson(opts: {
     request: {
       userId: opts.uid,
       jobNumber: opts.jobNumber,
-      resumeNumber: opts.resumeNumber
+      resumeNumber: opts.resumeNumber,
+      context: 'im'
     },
     response: {
       code: 200,

@@ -21,11 +21,12 @@ description: 猎聘（liepin）27 原生工具与 recruit-liepin CLI 精确参�
 3. **推荐 / 搜索宽召回（只读不扣点）**：
    - 优先 `recruit_channel_recommend` 或 `recruit_channel_search` 拉取 1 页卡片列表；
    - 翻下一页必须传 `resume: true`（沿本地游标续翻），绝不手动传 `curPage: 1`。
-4. **卡片严格初滤 → 精挑读全文（控点核心！）**：
+4. **卡片严格初滤 → 精挑读全文（控点核心！）→ 合适即打招呼再入「校准台」**：
    - 先根据列表卡片摘要（公司、职位、学历、年限、活跃度）剔除明显不匹配人选；
-   - 仅对高匹配人选调用 `recruit_channel_resume({ platform: "liepin", candidateRef, jobId, execute: true })` 读取完整在线简历原文。
-5. **自动落盘入「校准台」**：
-   - 每读完 **3~5 位** 立即调用 `recruit_round_save_review({ platform: "liepin", roundId, jobContext, mergeMode: "merge", candidates: [...] })`（`sourceQuote` 必须为原文逐字子串，缺失项写 `gaps`）。
+   - 仅对高匹配人选调用 `recruit_channel_resume({ platform: "liepin", candidateRef, jobId, execute: true })` 读取完整在线简历原文（静默归档）；
+   - 审完确认合适后当场调 `recruit_channel_greet(execute: true)` 打招呼（自动进入前台校准台），并每 **3~5 位** 调用 `recruit_round_save_review({ platform: "liepin", roundId, jobContext, mergeMode: "merge", candidates: [...] })`（逐字 `sourceQuote` + 缺失项进 `gaps`）；不合适的不打招呼、不进前台。新岗未定稿时提醒首轮小批量（5~10 个招呼）进台校准。
+5. **校准台跟进方案 B 确认**：
+   - 若 HR 要求跟进校准台候选人（索要附件/发消息），先调 `recruit_calibration_list` 查清原 `accountId` 与原件/会话态，列简洁确认清单等 HR 回「确认」后再按原账号 `execute: true` 执行。
 
 ---
 

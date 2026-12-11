@@ -310,8 +310,8 @@ describe('CaptureBatchStore & Automatic Per-Turn Multi-Batch History', () => {
     await configStore.writeRound(legacyRound)
     await talentPoolStore.recordRoundEvaluations(legacyRound)
 
-    const firstPass = await captureBatchStore.listCaptureBatches()
-    const secondPass = await captureBatchStore.listCaptureBatches()
+    const firstPass = await captureBatchStore.listCaptureBatches({ includeAllArchived: true })
+    const secondPass = await captureBatchStore.listCaptureBatches({ includeAllArchived: true })
 
     // Expect 3 legacy_inferred batches:
     // #3 (newest): zhilian legacy-zhilian-r1 (2 candidates)
@@ -501,7 +501,8 @@ describe('CaptureBatchStore & Automatic Per-Turn Multi-Batch History', () => {
       expect(data).toEqual({
         batches: [],
         totalUniqueCandidates: 0,
-        totalBatchEntries: 0
+        totalBatchEntries: 0,
+        humanCounts: { suitable: 0, unsuitable: 0, unreviewed: 0 }
       })
     } finally {
       host.dispose()
@@ -557,6 +558,13 @@ describe('CaptureBatchStore & Automatic Per-Turn Multi-Batch History', () => {
           return {
             exitCode: 0,
             stdout: JSON.stringify({ ok: true, data: { items: [] } }),
+            stderr: ''
+          }
+        }
+        if (sub === 'greet') {
+          return {
+            exitCode: 0,
+            stdout: JSON.stringify({ ok: true, data: { greeted: true } }),
             stderr: ''
           }
         }
@@ -647,20 +655,42 @@ describe('CaptureBatchStore & Automatic Per-Turn Multi-Batch History', () => {
     expect(snapBrowsing.batches[0]!.activityStage).toBe('browsing')
     expect(snapBrowsing.batches[0]!.candidateCount).toBe(0)
 
+    // Pillar 1 North-Star: `recruit_liepin_resume` silently archives to TalentPoolStore without polluting
+    // foreground batch candidates; calling `recruit_channel_greet(execute: true)` promotes them live (0 -> 1 -> 2)!
     await registry.invokeTool('recruit_liepin_resume', {
       input: { candidateRef: 'ref-a', jobId: 'job-ai-01' },
+      execute: true
+    })
+    const snapSilent1 = await captureBatchStore.listCaptureBatches()
+    expect(snapSilent1.batches).toHaveLength(1)
+    expect(snapSilent1.batches[0]!.batchId).toBe(liveBatchId)
+    expect(snapSilent1.batches[0]!.status).toBe('running')
+    expect(snapSilent1.batches[0]!.activityStage).toBe('capturing_resumes')
+    expect(snapSilent1.batches[0]!.activityLabel).toBe('正在抓取简历')
+    expect(snapSilent1.batches[0]!.candidateCount).toBe(0)
+
+    await registry.invokeTool('recruit_channel_greet', {
+      platform: 'liepin',
+      candidateRef: 'ref-a',
+      jobId: 'job-ai-01',
+      greetingText: '您好，看到您的多智能体经验很契合，方便聊聊吗？',
       execute: true
     })
     const snapResume1 = await captureBatchStore.listCaptureBatches()
     expect(snapResume1.batches).toHaveLength(1)
     expect(snapResume1.batches[0]!.batchId).toBe(liveBatchId)
     expect(snapResume1.batches[0]!.status).toBe('running')
-    expect(snapResume1.batches[0]!.activityStage).toBe('capturing_resumes')
-    expect(snapResume1.batches[0]!.activityLabel).toBe('正在抓取简历')
     expect(snapResume1.batches[0]!.candidateCount).toBe(1)
 
     await registry.invokeTool('recruit_liepin_resume', {
       input: { candidateRef: 'ref-b', jobId: 'job-ai-01' },
+      execute: true
+    })
+    await registry.invokeTool('recruit_channel_greet', {
+      platform: 'liepin',
+      candidateRef: 'ref-b',
+      jobId: 'job-ai-01',
+      greetingText: '您好，看到您的知识库架构经验很契合，方便聊聊吗？',
       execute: true
     })
     const snapResume2 = await captureBatchStore.listCaptureBatches()

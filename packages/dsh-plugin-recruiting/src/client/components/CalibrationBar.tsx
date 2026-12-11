@@ -11,6 +11,7 @@ import {
   calibrationStatusLabel,
   type CalibrationMetrics
 } from '../lib/calibration-utils.js'
+import { isUnratedCandidate } from '../lib/review-utils.js'
 
 export interface CalibrationTopStripProps {
   jobTitle: string | null
@@ -159,7 +160,9 @@ export function CandidateCalibrationBar({
 
   if (readOnly) return null
 
-  const aiOrigin: CandidateDecision = c.aiDecision ?? c.decision
+  const unrated = isUnratedCandidate(c)
+  const aiOrigin: CandidateDecision = unrated ? 'review' : (c.aiDecision ?? c.decision)
+  const isAiRejected = !unrated && aiOrigin === 'reject'
   const currentVerdict: HumanCalibrationVerdict = c.humanVerdict ?? 'unreviewed'
 
   const applyVerdict = (verdict: Exclude<HumanCalibrationVerdict, 'unreviewed'>, customNote?: string) => {
@@ -169,7 +172,9 @@ export function CandidateCalibrationBar({
         ? 'reject'
         : verdict === 'false_negative'
           ? 'recommend'
-          : aiOrigin
+          : unrated
+            ? 'recommend'
+            : aiOrigin
     onCalibrate({
       aiDecision: aiOrigin,
       humanVerdict: verdict,
@@ -235,7 +240,13 @@ export function CandidateCalibrationBar({
             type="button"
             data-testid="verdict-aligned-btn"
             onClick={() => applyVerdict('aligned')}
-            title="认同 AI 当前筛选判断"
+            title={
+              unrated
+                ? '标记该候选人合适'
+                : isAiRejected
+                  ? '认同 AI 的淘汰判断'
+                  : '认同 AI 当前筛选判断'
+            }
             className={`inline-flex items-center gap-1 rounded-md border px-2 py-1 text-[11.5px] font-medium transition-colors ${
               currentVerdict === 'aligned'
                 ? 'border-emerald-500/50 bg-emerald-500/15 text-emerald-400'
@@ -243,13 +254,17 @@ export function CandidateCalibrationBar({
             }`}
           >
             <ThumbsUp className="h-3 w-3" />
-            <span>认同 AI</span>
+            <span>{unrated ? '合适' : isAiRejected ? '认同淘汰' : '认同 AI'}</span>
           </button>
           <button
             type="button"
             data-testid="verdict-fp-btn"
             onClick={() => applyVerdict('false_positive')}
-            title="标记为不合适（AI 误报，记入画像纠偏样本）"
+            title={
+              unrated
+                ? '标记该候选人不合适'
+                : '标记为不合适（AI 误报，记入画像纠偏样本）'
+            }
             className={`inline-flex items-center gap-1 rounded-md border px-2 py-1 text-[11.5px] font-medium transition-colors ${
               currentVerdict === 'false_positive'
                 ? 'border-rose-500/50 bg-rose-500/15 text-rose-400'
@@ -259,20 +274,22 @@ export function CandidateCalibrationBar({
             <ThumbsDown className="h-3 w-3" />
             <span>不合适</span>
           </button>
-          <button
-            type="button"
-            data-testid="verdict-fn-btn"
-            onClick={() => applyVerdict('false_negative')}
-            title="标记为捞回（AI 漏报，记入画像纠偏样本）"
-            className={`inline-flex items-center gap-1 rounded-md border px-2 py-1 text-[11.5px] font-medium transition-colors ${
-              currentVerdict === 'false_negative'
-                ? 'border-amber-500/50 bg-amber-500/15 text-amber-400'
-                : 'border-border-default bg-bg-canvas text-text-secondary hover:border-amber-500/40'
-            }`}
-          >
-            <UserCheck className="h-3 w-3" />
-            <span>捞回</span>
-          </button>
+          {!unrated && (
+            <button
+              type="button"
+              data-testid="verdict-fn-btn"
+              onClick={() => applyVerdict('false_negative')}
+              title="标记为捞回（AI 漏报，记入画像纠偏样本）"
+              className={`inline-flex items-center gap-1 rounded-md border px-2 py-1 text-[11.5px] font-medium transition-colors ${
+                currentVerdict === 'false_negative'
+                  ? 'border-amber-500/50 bg-amber-500/15 text-amber-400'
+                  : 'border-border-default bg-bg-canvas text-text-secondary hover:border-amber-500/40'
+              }`}
+            >
+              <UserCheck className="h-3 w-3" />
+              <span>捞回</span>
+            </button>
+          )}
         </div>
 
         <div className="flex min-w-0 flex-1 items-center gap-1.5">

@@ -7,6 +7,7 @@ import 'package:dsh_bots/core/api.dart';
 import 'package:dsh_bots/core/computer.dart';
 import 'package:dsh_bots/core/pdf_renderer.dart';
 import 'package:dsh_bots/core/recruiting_api.dart';
+import 'package:dsh_bots/core/recruiting_models.dart';
 import 'package:dsh_bots/core/resume_cache_manager.dart';
 import 'package:dsh_bots/state/providers.dart';
 import 'package:dsh_bots/state/recruiting_state.dart';
@@ -798,6 +799,274 @@ void main() {
     await tester.tap(find.text('Calibration'));
     await settle(tester);
     expect(fakePdf.closeCalls, 2);
+
+    await tester.pumpWidget(const SizedBox());
+  });
+
+  testWidgets('Item #223 Pillar 2: AI-reject + aligned classifies as unsuitable, unified 未审/认同/不合适 chips filter accurately, and unrated resume shows 合适/不合适', (tester) async {
+    // 1. Pure semantic regression: AI reject + aligned MUST map to unsuitable (fixing legacy bug!)
+    const aiRejectAligned = RecruitingCandidateCard(
+      uid: 'c-rej-aligned',
+      name: '淘汰认同甲',
+      platform: 'liepin',
+      decision: 'reject',
+      aiDecision: 'reject',
+      score: 30,
+      evidence: [CandidateEvidence(claim: '方向不符', sourceQuote: '无光学背景')],
+      humanVerdict: 'aligned',
+    );
+    expect(aiRejectAligned.humanJudgment, HumanJudgmentCategory.unsuitable);
+    expect(
+      const RecruitingFilter(quick: RecruitingQuickFilter.agreed).matches(aiRejectAligned),
+      isFalse,
+    );
+    expect(
+      const RecruitingFilter(quick: RecruitingQuickFilter.rejected).matches(aiRejectAligned),
+      isTrue,
+    );
+
+    const unratedSuitable = RecruitingCandidateCard(
+      uid: 'c-unrated-ok',
+      name: '未评合适乙',
+      platform: 'zhilian',
+      decision: 'recommend',
+      aiDecision: 'review',
+      score: null,
+      humanVerdict: 'aligned',
+    );
+    expect(unratedSuitable.isUnrated, isTrue);
+    expect(unratedSuitable.humanJudgment, HumanJudgmentCategory.suitable);
+    expect(
+      const RecruitingFilter(quick: RecruitingQuickFilter.agreed).matches(unratedSuitable),
+      isTrue,
+    );
+
+    // 2. Widget check: unrated online resume displays ✓ Suitable / ✕ Reject (and NO Rescue button),
+    //    and unified filter chips filter AI-reject + aligned under Unsuitable rather than Suitable.
+    final (api, _, _) = await _pumpRecruitingApp(
+      tester,
+      logicalSize: const Size(680, 860),
+      batchesResponder: () => {
+        'ok': true,
+        'data': {
+          'batches': [
+            {
+              'batchId': 'b-223',
+              'batchNumber': 20,
+              'platform': 'liepin',
+              'jobTitle': '激光器研发工程师',
+              'candidateCount': 3,
+              'isLatest': true,
+              'status': 'completed',
+              'candidates': [
+                {
+                  'uid': 'c-rej-aligned',
+                  'name': '淘汰认同甲',
+                  'platform': 'liepin',
+                  'jobTitle': '激光器研发工程师',
+                  'decision': 'reject',
+                  'aiDecision': 'reject',
+                  'score': 30,
+                  'evidence': [
+                    {'claim': '方向不符', 'sourceQuote': '无光学背景'},
+                  ],
+                  'humanVerdict': 'aligned',
+                },
+                {
+                  'uid': 'c-suit-ok',
+                  'name': '认同合适丙',
+                  'platform': 'liepin',
+                  'jobTitle': '激光器研发工程师',
+                  'decision': 'recommend',
+                  'aiDecision': 'recommend',
+                  'score': 90,
+                  'evidence': [
+                    {'claim': '激光器', 'sourceQuote': '主导 532nm 激光器'},
+                  ],
+                  'humanVerdict': 'aligned',
+                },
+                {
+                  'uid': 'c-unrated-new',
+                  'name': '未评在线丁',
+                  'platform': 'zhilian',
+                  'jobTitle': '激光器研发工程师',
+                  'score': null,
+                  'humanVerdict': 'unreviewed',
+                  'hasArchivedOriginalResume': true,
+                },
+              ],
+            },
+          ],
+          'totalUniqueCandidates': 3,
+          'totalBatchEntries': 3,
+          'unreviewedCount': 1,
+          'jobs': ['激光器研发工程师'],
+        },
+      },
+    );
+    api.gets['recruiting/talent-pool/c-unrated-new'] = () {
+      final detail = _sampleCandidateDetail(
+        'c-unrated-new',
+        '未评在线丁',
+        roundId: null,
+        decision: null,
+        score: null,
+        hasAtt: false,
+      );
+      final data = Map<String, Object?>.from(detail['data']! as Map);
+      final profile = Map<String, Object?>.from(data['profile']! as Map);
+      profile['evaluations'] = <Object?>[];
+      data['profile'] = profile;
+      detail['data'] = data;
+      return detail;
+    };
+
+    // Tap Suitable chip -> shows 认同合适丙, hides 淘汰认同甲 (AI-reject + aligned) & 未评在线丁
+    await tester.tap(find.byKey(const Key('filter_chip_suitable')));
+    await settle(tester);
+    expect(find.text('认同合适丙'), findsOneWidget);
+    expect(find.text('淘汰认同甲'), findsNothing);
+    expect(find.text('未评在线丁'), findsNothing);
+
+    // Tap Unsuitable chip -> shows 淘汰认同甲!
+    await tester.tap(find.byKey(const Key('filter_chip_unsuitable')));
+    await settle(tester);
+    expect(find.text('淘汰认同甲'), findsOneWidget);
+    expect(find.text('认同合适丙'), findsNothing);
+
+    // Tap Unreviewed chip -> shows 未评在线丁, open detail -> shows ✓ Suitable & ✕ Reject (no Rescue!)
+    await tester.tap(find.byKey(const Key('filter_chip_unreviewed')));
+    await settle(tester);
+    expect(find.text('未评在线丁'), findsOneWidget);
+    await tester.tap(find.text('未评在线丁'));
+    await settle(tester);
+    expect(find.byKey(const Key('dock_agree_btn')), findsOneWidget);
+    expect(find.text('✓ Suitable'), findsOneWidget);
+    expect(find.byKey(const Key('dock_reject_btn')), findsOneWidget);
+    expect(find.byKey(const Key('dock_rescue_btn')), findsNothing);
+
+    await tester.pumpWidget(const SizedBox());
+  });
+
+  testWidgets('Item #230: parses pushMode=auto (succeeded/failed) & displays Auto-pushed / Auto-push failed badges cleanly', (tester) async {
+    // 1. Model parsing unit assertions (including backward compatibility when pushMode is omitted)
+    final legacyPushed = CandidatePushStateInfo.parse({
+      'status': 'succeeded',
+      'batchId': 'b-legacy',
+      'requestId': 'req-legacy',
+    });
+    expect(legacyPushed.isSucceeded, isTrue);
+    expect(legacyPushed.isAutoPushed, isFalse);
+    expect(legacyPushed.isAutoPushFailed, isFalse);
+
+    final autoPushed = CandidatePushStateInfo.parse({
+      'status': 'succeeded',
+      'batchId': 'zy-auto-1',
+      'requestId': 'dsh-auto-push-boss-1',
+      'pushMode': 'auto',
+      'autoPushedAt': '2026-12-11T10:30:00.000Z',
+    });
+    expect(autoPushed.isAutoPushed, isTrue);
+    expect(autoPushed.autoPushedAt, '2026-12-11T10:30:00.000Z');
+
+    final autoFailed = CandidatePushStateInfo.parse({
+      'status': 'failed',
+      'requestId': 'dsh-auto-push-boss-2',
+      'pushMode': 'auto',
+      'autoPushError': '知遇未授权',
+      'autoPushErrorCode': 'ZHIYU_AUTH_REQUIRED',
+    });
+    expect(autoFailed.isAutoPushFailed, isTrue);
+    expect(autoFailed.autoPushError, '知遇未授权');
+    expect(autoFailed.autoPushErrorCode, 'ZHIYU_AUTH_REQUIRED');
+
+    // 2. UI badge rendering in batch list & detail dock
+    final (api, _, _) = await _pumpRecruitingApp(
+      tester,
+      logicalSize: const Size(680, 860),
+      batchesResponder: () => {
+        'ok': true,
+        'data': {
+          'batches': [
+            {
+              'batchId': 'b-230',
+              'batchNumber': 30,
+              'platform': 'boss',
+              'jobTitle': '光学工程师',
+              'roundId': 'r_230',
+              'candidateCount': 2,
+              'isLatest': true,
+              'status': 'completed',
+              'candidates': [
+                {
+                  'uid': 'c-auto-ok',
+                  'name': '自动推成功甲',
+                  'platform': 'boss',
+                  'jobTitle': '光学工程师',
+                  'roundId': 'r_230',
+                  'decision': 'recommend',
+                  'score': 92,
+                  'humanVerdict': 'unreviewed',
+                  'attachment': {
+                    'kind': 'original_attachment',
+                    'verified': true,
+                    'filename': 'a.pdf',
+                    'mimeType': 'application/pdf',
+                  },
+                  'pushState': {
+                    'status': 'succeeded',
+                    'batchId': 'zy-auto-1',
+                    'pushMode': 'auto',
+                    'autoPushedAt': '2026-12-11T10:30:00.000Z',
+                  },
+                },
+                {
+                  'uid': 'c-auto-fail',
+                  'name': '自动推失败乙',
+                  'platform': 'boss',
+                  'jobTitle': '光学工程师',
+                  'roundId': 'r_230',
+                  'decision': 'recommend',
+                  'score': 88,
+                  'humanVerdict': 'unreviewed',
+                  'attachment': {
+                    'kind': 'original_attachment',
+                    'verified': true,
+                    'filename': 'b.pdf',
+                    'mimeType': 'application/pdf',
+                  },
+                  'pushState': {
+                    'status': 'failed',
+                    'pushMode': 'auto',
+                    'autoPushError': '知遇未授权',
+                    'autoPushErrorCode': 'ZHIYU_AUTH_REQUIRED',
+                  },
+                },
+              ],
+            },
+          ],
+          'totalUniqueCandidates': 2,
+          'totalBatchEntries': 2,
+          'unreviewedCount': 2,
+          'jobs': ['光学工程师'],
+        },
+      },
+    );
+    api.gets['recruiting/talent-pool/c-auto-fail'] = () => _sampleCandidateDetail(
+          'c-auto-fail',
+          '自动推失败乙',
+          roundId: 'r_230',
+          decision: 'recommend',
+          score: 88,
+          hasAtt: true,
+        );
+
+    expect(find.text('Auto-pushed'), findsOneWidget);
+    expect(find.text('Auto-push failed'), findsOneWidget);
+
+    await tester.tap(find.text('自动推失败乙'));
+    await settle(tester);
+    expect(find.text('Retry push'), findsOneWidget);
 
     await tester.pumpWidget(const SizedBox());
   });

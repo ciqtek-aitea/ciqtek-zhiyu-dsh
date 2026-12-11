@@ -4,6 +4,7 @@ import path from 'node:path'
 import type {
   CandidatePushState,
   CandidatePushStatus,
+  JobAutoPushReviewerSnapshot,
   PlatformId,
   ReviewCandidate,
   ReviewRoundFile,
@@ -12,8 +13,10 @@ import type {
 import type { CaptureBatchStore } from './capture-batch-store.js'
 import type { ChannelSessionCoordinator } from './channel-coordinator.js'
 import type { ConfigStore } from './config-store.js'
+import type { SpecialistBlockerWatcher } from './specialist-blocker-watcher.js'
 import type { TalentPoolStore } from './talent-pool-store.js'
 import {
+  normalizeJobTitleForComparison,
   validateAndReadOriginalAttachment,
   ZhiyuClientError,
   type PushBatchResult,
@@ -29,6 +32,23 @@ export interface ZhiyuPushServiceDependencies {
   captureBatchStore: CaptureBatchStore
   zhiyuClient: ZhiyuClient
   coordinator?: ChannelSessionCoordinator
+  blockerWatcher?: SpecialistBlockerWatcher
+}
+
+export interface AutoPushExecuteInput {
+  platform: PlatformId
+  candidateUid: string
+  accountId?: string | null
+  accountLabel?: string | null
+  roundId?: string | null
+  jobKey: string
+  jobTitle: string
+  enabledAt: string
+  recommendedJobTitle?: string | null
+  recommendedJobKey?: string | null
+  reviewerIds: string[]
+  reviewerProfiles?: readonly JobAutoPushReviewerSnapshot[]
+  attachmentSha256: string
 }
 
 export interface ZhiyuReviewerSummary {
@@ -231,6 +251,29 @@ export function buildDeterministicPushRequestId(params: {
   return `dsh-bot-push-${params.platform}-${hash}`
 }
 
+export function buildDeterministicAutoPushRequestId(params: {
+  platform: PlatformId
+  canonicalUid: string
+  attachmentSha256: string
+  jobKey: string
+  targetJobTitle: string
+  reviewerIds: readonly string[]
+}): string {
+  const normalizedRevs = [
+    ...new Set(params.reviewerIds.map((r) => r.trim()).filter(Boolean))
+  ].sort()
+  const payload = JSON.stringify({
+    platform: params.platform,
+    canonicalUid: params.canonicalUid.trim(),
+    attachmentSha256: params.attachmentSha256.trim().toLowerCase(),
+    jobKey: params.jobKey.trim(),
+    targetJobNorm: normalizeJobTitleForComparison(params.targetJobTitle),
+    reviewerIds: normalizedRevs
+  })
+  const hash = createHash('sha256').update(payload).digest('hex').slice(0, 16)
+  return `dsh-auto-push-${params.platform}-${hash}`
+}
+
 function platformDisplayLabel(platform: PlatformId): string {
   switch (platform) {
     case 'liepin':
@@ -280,9 +323,15 @@ function mergePushStates(states: ReadonlyArray<CandidatePushState | null | undef
     }
     if (incRank === curRank) {
       const curScore =
-        (best.batchId ? 4 : 0) + (best.requestId ? 2 : 0) + (best.reconciledAt ? 1 : 0)
+        (best.batchId ? 8 : 0) +
+        (best.requestId ? 4 : 0) +
+        (best.pushMode ? 2 : 0) +
+        (best.reconciledAt || best.autoPushedAt || best.autoPushAttemptedAt ? 1 : 0)
       const incScore =
-        (state.batchId ? 4 : 0) + (state.requestId ? 2 : 0) + (state.reconciledAt ? 1 : 0)
+        (state.batchId ? 8 : 0) +
+        (state.requestId ? 4 : 0) +
+        (state.pushMode ? 2 : 0) +
+        (state.reconciledAt || state.autoPushedAt || state.autoPushAttemptedAt ? 1 : 0)
       if (incScore > curScore) {
         best = { ...state }
       }
@@ -346,6 +395,10 @@ export class ZhiyuPushService {
   private readonly captureBatchStore: CaptureBatchStore
   private readonly zhiyuClient: ZhiyuClient
   private readonly coordinator?: ChannelSessionCoordinator
+  private readonly blockerWatcher?: SpecialistBlockerWatcher
+  /** Per-canonical-UID single-flight lock queue preventing concurrent download/auto/manual/Bot push races. */
+  private readonly uidLockQueues = new Map<string, Promise<void>>()
+  private readonly activeUidLocks = new Set<string>()
 
   constructor(deps: ZhiyuPushServiceDependencies) {
     this.configStore = deps.configStore
@@ -353,6 +406,62 @@ export class ZhiyuPushService {
     this.captureBatchStore = deps.captureBatchStore
     this.zhiyuClient = deps.zhiyuClient
     this.coordinator = deps.coordinator
+    this.blockerWatcher = deps.blockerWatcher
+  }
+
+  private async resolveLockKeys(
+    platform: PlatformId,
+    rawUids: readonly string[]
+  ): Promise<string[]> {
+    const keys = new Set<string>()
+    for (const rawUid of rawUids) {
+      const trimmed = rawUid.trim()
+      if (!trimmed) continue
+      const bareUid = stripPlatformPrefix(trimmed, platform)
+      const detail = await this.talentPoolStore
+        .getTalentPoolCandidate(bareUid, platform)
+        .catch(() => null)
+      const canonicalUid = detail?.profile.uid?.trim() || bareUid
+      keys.add(`${platform}:${canonicalUid}`)
+    }
+    return [...keys].sort()
+  }
+
+  isUidPushInFlight(platform: PlatformId, canonicalUid: string): boolean {
+    return this.activeUidLocks.has(`${platform}:${canonicalUid.trim()}`)
+  }
+
+  private async withUidLocks<T>(lockKeys: readonly string[], task: () => Promise<T>): Promise<T> {
+    const uniqueSorted = [...new Set(lockKeys.filter(Boolean))].sort()
+    if (uniqueSorted.length === 0) {
+      return task()
+    }
+    const releases: Array<() => void> = []
+    for (const key of uniqueSorted) {
+      const prev = this.uidLockQueues.get(key) ?? Promise.resolve()
+      let release!: () => void
+      const next = new Promise<void>((resolve) => {
+        release = resolve
+      })
+      const chained = prev.then(() => next)
+      this.uidLockQueues.set(key, chained)
+      await prev
+      this.activeUidLocks.add(key)
+      releases.push(() => {
+        this.activeUidLocks.delete(key)
+        if (this.uidLockQueues.get(key) === chained) {
+          this.uidLockQueues.delete(key)
+        }
+        release()
+      })
+    }
+    try {
+      return await task()
+    } finally {
+      for (let i = releases.length - 1; i >= 0; i -= 1) {
+        releases[i]!()
+      }
+    }
   }
 
   /**
@@ -556,7 +665,14 @@ export class ZhiyuPushService {
           requestId: tx.requestId,
           batchId: tx.batchId,
           reconciledAt: tx.reconciledAt,
-          lastError: tx.lastError
+          lastError: tx.lastError,
+          ...(tx.pushMode ? { pushMode: tx.pushMode } : {}),
+          ...(tx.pushMode === 'auto' && txStatus === 'succeeded'
+            ? { autoPushedAt: tx.updatedAt }
+            : {}),
+          ...(tx.pushMode === 'auto' && txStatus === 'failed'
+            ? { autoPushAttemptedAt: tx.updatedAt, autoPushError: tx.lastError }
+            : {})
         })
       }
 
@@ -845,6 +961,11 @@ export class ZhiyuPushService {
    * direct-push round materialization, dynamic platform account resolution, and post-push store sync.
    */
   async executePushForHttp(input: HttpPushBatchInput): Promise<PushBatchResult> {
+    const lockKeys = await this.resolveLockKeys(input.platform, input.candidateUids)
+    return this.withUidLocks(lockKeys, () => this.executePushForHttpUnlocked(input))
+  }
+
+  private async executePushForHttpUnlocked(input: HttpPushBatchInput): Promise<PushBatchResult> {
     const explicitRoundId = input.roundId?.trim() || ''
     const existingExplicitRound = explicitRoundId
       ? await this.configStore.readRoundIfExists(explicitRoundId).catch(() => null)
@@ -906,19 +1027,192 @@ export class ZhiyuPushService {
         recommendedJobTitle: input.recommendedJobTitle,
         recommendedJobKey: input.recommendedJobKey
       })
-      if (result.transaction.status === 'succeeded' && input.reviewerProfiles?.length) {
-        const selectedIdSet = new Set(input.reviewerIds.map((id) => id.trim()).filter(Boolean))
-        const matchedProfiles = input.reviewerProfiles.filter((r) =>
-          selectedIdSet.has(r.userId.trim())
-        )
-        if (matchedProfiles.length > 0) {
-          await this.configStore.recordRecentReviewers(matchedProfiles).catch(() => undefined)
+      if (result.transaction.status === 'succeeded') {
+        this.blockerWatcher?.markZhiyuAutoPushRecovered()
+        if (input.reviewerProfiles?.length) {
+          const selectedIdSet = new Set(input.reviewerIds.map((id) => id.trim()).filter(Boolean))
+          const matchedProfiles = input.reviewerProfiles.filter((r) =>
+            selectedIdSet.has(r.userId.trim())
+          )
+          if (matchedProfiles.length > 0) {
+            await this.configStore.recordRecentReviewers(matchedProfiles).catch(() => undefined)
+          }
         }
       }
       return result
     } finally {
       await this.syncPostPushStores(resolvedRoundId, input.platform)
     }
+  }
+
+  /**
+   * Host-only deterministic automatic push execution for Finalized-JD auto-push (Item #230).
+   * Acquires per-canonical-UID single-flight lock (non-blocking fast-fail if already pushing),
+   * enforces Strategy 2 SHA-256 original attachment & idempotency gates, invokes `ZhiyuClient.pushBatch`
+   * with `pushMode: 'auto'` and Beijing same-day smart auto-append, and syncs TalentPool + CaptureBatch + SSE.
+   */
+  async executeAutoPush(input: AutoPushExecuteInput): Promise<{
+    result: PushBatchResult
+    canonicalUid: string
+    requestId: string
+    roundId: string
+    account: string
+  }> {
+    const lockKeys = await this.resolveLockKeys(input.platform, [input.candidateUid])
+    if (lockKeys.some((k) => this.activeUidLocks.has(k))) {
+      throw new ZhiyuClientError(
+        'PUSH_IN_PROGRESS',
+        '该候选人正在推送知遇中，已跳过并发重复触发。'
+      )
+    }
+
+    return this.withUidLocks(lockKeys, async () => {
+      const uniqueReviewerIds = [
+        ...new Set(input.reviewerIds.map((r) => r.trim()).filter(Boolean))
+      ]
+      if (uniqueReviewerIds.length === 0) {
+        throw new ZhiyuClientError('NO_REVIEWERS_SELECTED', '未绑定默认知遇业务面试官')
+      }
+
+      const explicitRoundId = input.roundId?.trim() || ''
+      const existingExplicitRound = explicitRoundId
+        ? await this.configStore.readRoundIfExists(explicitRoundId).catch(() => null)
+        : null
+      const initialInspections = await this.inspectCandidates(
+        input.platform,
+        [input.candidateUid],
+        existingExplicitRound
+      )
+      const firstInsp = initialInspections[0]
+      if (!firstInsp) {
+        throw new ZhiyuClientError('CANDIDATE_NOT_FOUND', `未找到候选人：${input.candidateUid}`)
+      }
+      if (firstInsp.pushState.status === 'succeeded') {
+        throw new ZhiyuClientError(
+          'CANDIDATE_ALREADY_PUSHED',
+          `候选人「${firstInsp.name}」已推送至知遇（批次 ${firstInsp.pushState.batchId ?? '已记录'}）。`,
+          { requestId: firstInsp.pushState.requestId ?? undefined }
+        )
+      }
+      if (firstInsp.pushState.status === 'unknown') {
+        throw new ZhiyuClientError(
+          'PUSH_LOCKED_UNKNOWN',
+          firstInsp.pushState.lastError ||
+            `候选人「${firstInsp.name}」处于推送未知态（退出码 4），已锁定禁止重发。`,
+          { exitCode: 4, requestId: firstInsp.pushState.requestId ?? undefined }
+        )
+      }
+      if (firstInsp.pushState.status === 'pushing') {
+        throw new ZhiyuClientError(
+          'PUSH_IN_PROGRESS',
+          `候选人「${firstInsp.name}」正在推送知遇中。`,
+          { requestId: firstInsp.pushState.requestId ?? undefined }
+        )
+      }
+      if (!firstInsp.verifiedOriginal) {
+        throw new ZhiyuClientError(
+          firstInsp.missingCode || 'ORIGINAL_ATTACHMENT_REQUIRED',
+          firstInsp.missingReason || `候选人「${firstInsp.name}」缺少已核验的本人附件原件。`
+        )
+      }
+
+      const authStatus = await this.zhiyuClient.getAuthStatus(false)
+      if (!authStatus.authenticated) {
+        throw new ZhiyuClientError(
+          'ZHIYU_AUTH_REQUIRED',
+          authStatus.error || ZHIYU_AUTH_REQUIRED_BOT_MESSAGE,
+          { status: 401 }
+        )
+      }
+
+      const sourceJobTitle =
+        input.jobTitle.trim() ||
+        existingExplicitRound?.jobContext.title?.trim() ||
+        firstInsp.jobTitle?.trim() ||
+        '招聘筛选'
+      const effectiveTargetJobTitle =
+        input.recommendedJobTitle?.trim() || sourceJobTitle
+      const resolvedRoundId =
+        explicitRoundId || buildDirectPushRoundId(input.platform, sourceJobTitle)
+      const existingRound =
+        resolvedRoundId === explicitRoundId
+          ? existingExplicitRound
+          : await this.configStore.readRoundIfExists(resolvedRoundId).catch(() => null)
+      const inspections =
+        resolvedRoundId === explicitRoundId
+          ? initialInspections
+          : await this.inspectCandidates(input.platform, [firstInsp.canonicalUid], existingRound)
+
+      await this.materializeRoundForPush({
+        roundId: resolvedRoundId,
+        platform: input.platform,
+        jobTitle: sourceJobTitle,
+        inspections,
+        existingRound
+      })
+
+      const slotHint = {
+        accountId:
+          input.accountId ??
+          firstInsp.profileDetail?.profile.accountId ??
+          firstInsp.existingRoundCandidate?.accountId ??
+          null,
+        accountLabel:
+          input.accountLabel ??
+          firstInsp.profileDetail?.profile.accountLabel ??
+          firstInsp.existingRoundCandidate?.accountLabel ??
+          null
+      }
+      const account = await this.resolveChannelAccount(input.platform, null, slotHint)
+      const requestId = buildDeterministicAutoPushRequestId({
+        platform: input.platform,
+        canonicalUid: firstInsp.canonicalUid,
+        attachmentSha256: input.attachmentSha256 || firstInsp.verifiedOriginal.sha256,
+        jobKey: input.jobKey,
+        targetJobTitle: effectiveTargetJobTitle,
+        reviewerIds: uniqueReviewerIds
+      })
+
+      try {
+        const result = await this.zhiyuClient.pushBatch({
+          roundId: resolvedRoundId,
+          platform: input.platform,
+          candidateUids: [firstInsp.canonicalUid],
+          reviewerIds: uniqueReviewerIds,
+          account,
+          confirmedByUser: true,
+          requestId,
+          recommendedJobTitle: input.recommendedJobTitle?.trim() || undefined,
+          recommendedJobKey: input.recommendedJobKey?.trim() || undefined,
+          pushMode: 'auto',
+          autoPushAuthorization: {
+            jobKey: input.jobKey,
+            enabledAt: input.enabledAt
+          }
+        })
+        if (result.transaction.status === 'succeeded') {
+          this.blockerWatcher?.markZhiyuAutoPushRecovered()
+          if (input.reviewerProfiles?.length) {
+            const selectedIdSet = new Set(uniqueReviewerIds)
+            const matchedProfiles = input.reviewerProfiles.filter((r) =>
+              selectedIdSet.has(r.userId.trim())
+            )
+            if (matchedProfiles.length > 0) {
+              await this.configStore.recordRecentReviewers(matchedProfiles).catch(() => undefined)
+            }
+          }
+        }
+        return {
+          result,
+          canonicalUid: firstInsp.canonicalUid,
+          requestId,
+          roundId: resolvedRoundId,
+          account
+        }
+      } finally {
+        await this.syncPostPushStores(resolvedRoundId, input.platform)
+      }
+    })
   }
 
   /**
@@ -929,6 +1223,16 @@ export class ZhiyuPushService {
    *   before executing the unified Strategy 2 push and syncing `TalentPoolStore` + `CaptureBatchStore` + SSE.
    */
   async previewOrExecuteBotPush(input: BotPushBatchInput): Promise<BotPushBatchResult> {
+    if (input.execute === true) {
+      const lockKeys = await this.resolveLockKeys(input.platform, input.candidateUids)
+      return this.withUidLocks(lockKeys, () => this.previewOrExecuteBotPushUnlocked(input))
+    }
+    return this.previewOrExecuteBotPushUnlocked(input)
+  }
+
+  private async previewOrExecuteBotPushUnlocked(
+    input: BotPushBatchInput
+  ): Promise<BotPushBatchResult> {
     const uniqueReviewerIds = [
       ...new Set(input.reviewerIds.map((r) => r.trim()).filter(Boolean))
     ]
@@ -1272,6 +1576,9 @@ export class ZhiyuPushService {
         recommendedJobTitle: input.recommendedJobTitle,
         recommendedJobKey: input.recommendedJobKey
       })
+      if (pushed.transaction.status === 'succeeded') {
+        this.blockerWatcher?.markZhiyuAutoPushRecovered()
+      }
       return {
         ...basePayload,
         title: pushed.transaction.title,

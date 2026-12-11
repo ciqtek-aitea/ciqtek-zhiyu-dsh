@@ -229,6 +229,14 @@ describe('Sourcing Channel Tagging, Unassigned Calibration & Task-Scoped Batch S
         input: { candidateRef: 'lp_sea_01' },
         execute: true
       })
+      // Pillar 1: search online resume stays silently archived until greeted -> greeting promotes & preserves `search`
+      await registry.invokeTool('recruit_channel_greet', {
+        platform: 'liepin',
+        candidateRef: 'lp_sea_01',
+        jobId: 'job-hw',
+        greetingText: '您好，看到您的硬件 EMC 经验很契合，方便聊聊吗？',
+        execute: true
+      })
       await registry.invokeTool('recruit_channel_resume', {
         platform: 'liepin',
         input: { candidateRef: 'lp_im_01' },

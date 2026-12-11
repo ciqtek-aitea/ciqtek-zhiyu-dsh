@@ -6,6 +6,7 @@ import type {
   ArchivedOriginalResume,
   CandidateAttachment,
   CandidateDecision,
+  CandidateFollowUpHandle,
   CandidatePushState,
   CandidateResumeBlock,
   HumanCalibrationVerdict,
@@ -31,6 +32,12 @@ import type {
   TalentPoolSyncResult
 } from '../../shared/types.js'
 import {
+  classifyHumanJudgment,
+  isUnratedCandidateLike,
+  isVisibleInCalibrationWorkbench,
+  type HumanFilterValue
+} from '../../shared/calibration-semantics.js'
+import {
   extractSourcingChannelFromResumePayload,
   inferSourcingChannelFromIdentifier,
   normalizeSourcingChannel
@@ -54,20 +61,37 @@ export interface ArchiveOriginalResumeMeta {
   candidateRef?: string | null
   requestId?: string | null
   jobId?: string | null
+  jobTitle?: string | null
   archivedAt?: string | null
   sourcingChannel?: SourcingChannel | null
   accountId?: string | null
   accountLabel?: string | null
+  contactMeta?: CandidateFollowUpHandle | null
 }
 
 export interface TalentPoolFilter {
   q?: string
   decision?: 'all' | CandidateDecision
+  humanFilter?: HumanFilterValue
+  foregroundOnly?: boolean
   platform?: 'all' | PlatformId
   accountId?: 'all' | string
   jobTitle?: string
   onlyWithOriginalResume?: boolean
   onlyWithAttachment?: boolean
+}
+
+export interface RecordCandidateGreetedInput {
+  platform: PlatformId
+  uidHints: ReadonlyArray<string | null | undefined>
+  accountId?: string | null
+  accountLabel?: string | null
+  greetedAt?: string | null
+  jobId?: string | null
+  jobTitle?: string | null
+  sourcingChannel?: SourcingChannel | null
+  contactMeta?: CandidateFollowUpHandle | null
+  name?: string | null
 }
 
 export interface ResolvedArchivedAttachment {
@@ -103,6 +127,13 @@ export interface ArchiveVerifiedOriginalAttachmentResult {
   uid: string
   platform: PlatformId
   attachment: TalentPoolArchivedAttachment
+  /** True when a brand-new verified attachment SHA-256 was archived; false when an identical already-archived SHA-256 was re-ingested. */
+  isNewAttachment: boolean
+  jobKey?: string | null
+  jobTitle?: string | null
+  greeted?: boolean
+  greetedAt?: string | null
+  hasOriginalResume?: boolean
 }
 
 const KNOWN_PLATFORMS = new Set<PlatformId>(['liepin', 'boss', 'zhilian', '51job'])
@@ -1104,11 +1135,75 @@ function extractSectionsFromCompleteness(
   return sections
 }
 
+function mergeContactMeta(
+  prev?: CandidateFollowUpHandle | null,
+  next?: CandidateFollowUpHandle | null
+): CandidateFollowUpHandle | null {
+  if (!prev && !next) return null
+  const boss =
+    prev?.boss || next?.boss
+      ? {
+          numericUid: next?.boss?.numericUid ?? prev?.boss?.numericUid ?? null,
+          securityId: next?.boss?.securityId ?? prev?.boss?.securityId ?? null,
+          friendSource: next?.boss?.friendSource ?? prev?.boss?.friendSource ?? null
+        }
+      : undefined
+  const zhilian =
+    prev?.zhilian || next?.zhilian
+      ? {
+          userId: next?.zhilian?.userId ?? prev?.zhilian?.userId ?? null,
+          resumeNumber: next?.zhilian?.resumeNumber ?? prev?.zhilian?.resumeNumber ?? null,
+          jobNumber: next?.zhilian?.jobNumber ?? prev?.zhilian?.jobNumber ?? null
+        }
+      : undefined
+  return {
+    candidateRef: next?.candidateRef ?? prev?.candidateRef ?? null,
+    jobId: next?.jobId ?? prev?.jobId ?? null,
+    ...(boss ? { boss } : {}),
+    ...(zhilian ? { zhilian } : {})
+  }
+}
+
+function mergeProfilePushState(
+  a: CandidatePushState | null | undefined,
+  b: CandidatePushState | null | undefined
+): CandidatePushState | null {
+  if (!a) return b ? { ...b } : null
+  if (!b) return { ...a }
+  const rank = (s: CandidatePushState['status']): number => {
+    if (s === 'succeeded') return 5
+    if (s === 'unknown') return 4
+    if (s === 'pushing') return 3
+    if (s === 'failed') return 2
+    return 1
+  }
+  const rankA = rank(a.status)
+  const rankB = rank(b.status)
+  if (rankB > rankA) return { ...b }
+  if (rankA > rankB) return { ...a }
+  const score = (st: CandidatePushState): number =>
+    (st.batchId ? 8 : 0) +
+    (st.requestId ? 4 : 0) +
+    (st.pushMode ? 2 : 0) +
+    (st.autoPushedAt || st.autoPushAttemptedAt || st.reconciledAt ? 1 : 0)
+  return score(b) > score(a) ? { ...b } : { ...a }
+}
+
 function buildIndexEntryFromProfile(
   profile: TalentPoolCandidateProfile,
   dirName: string
 ): TalentPoolIndexEntry {
   const latestEval = profile.evaluations[0]
+  const latestHumanVerdict = latestEval?.humanVerdict ?? profile.latestHumanVerdict ?? null
+  const latestAiDecision = latestEval?.aiDecision ?? profile.latestAiDecision ?? null
+  const latestEvidence = latestEval ? latestEval.evidence.map((e) => ({ ...e })) : []
+  const humanJudgment = classifyHumanJudgment({
+    humanVerdict: latestHumanVerdict,
+    aiDecision: latestAiDecision,
+    decision: profile.latestDecision,
+    score: profile.latestScore,
+    evidence: latestEvidence
+  })
   return {
     uid: profile.uid,
     dirName,
@@ -1127,26 +1222,28 @@ function buildIndexEntryFromProfile(
     salary: profile.salary,
     latestDecision: profile.latestDecision,
     latestScore: profile.latestScore,
-    latestJobKey: latestEval?.jobKey ?? null,
+    latestJobKey: latestEval?.jobKey ?? profile.latestJobKey ?? profile.contactMeta?.jobId ?? null,
     latestJobTitle: profile.latestJobTitle,
     latestRoundId: profile.latestRoundId,
     latestSummary: profile.latestSummary,
-    latestEvidence: latestEval ? latestEval.evidence.map((e) => ({ ...e })) : [],
+    latestEvidence,
     latestGaps: latestEval ? [...latestEval.gaps] : [],
     latestDraftReason: latestEval?.draftReason ?? profile.latestDraftReason ?? null,
-    latestAiDecision: latestEval?.aiDecision ?? profile.latestAiDecision ?? null,
-    latestHumanVerdict: latestEval?.humanVerdict ?? profile.latestHumanVerdict ?? null,
+    latestAiDecision,
+    latestHumanVerdict,
     latestCalibrationNote: latestEval?.calibrationNote ?? profile.latestCalibrationNote ?? null,
+    humanJudgment,
     sourcingChannel:
       profile.sourcingChannel ??
       latestEval?.sourcingChannel ??
       inferSourcingChannelFromIdentifier(profile.latestRoundId) ??
       null,
-    latestPushState: latestEval
-      ? { ...latestEval.pushState }
-      : profile.latestPushState
-        ? { ...profile.latestPushState }
-        : null,
+    ...(profile.greeted ? { greeted: true } : {}),
+    ...(profile.greetedAt ? { greetedAt: profile.greetedAt } : {}),
+    ...(profile.greetedAccountId ? { greetedAccountId: profile.greetedAccountId } : {}),
+    ...(profile.greetedAccountLabel ? { greetedAccountLabel: profile.greetedAccountLabel } : {}),
+    ...(profile.contactMeta ? { contactMeta: profile.contactMeta } : {}),
+    latestPushState: mergeProfilePushState(latestEval?.pushState, profile.latestPushState),
     evaluationCount: profile.evaluationCount,
     hasOriginalResume: profile.hasOriginalResume,
     originalResumeSha256: profile.originalResumeSha256,
@@ -1159,7 +1256,9 @@ function buildIndexEntryFromProfile(
     attachmentLocalPath: profile.attachment.localPath,
     attachmentSizeBytes: profile.attachment.sizeBytes,
     attachmentReason: profile.attachment.reason ?? null,
-    latestPushStatus: profile.latestPushState?.status ?? null,
+    attachmentArchivedAt: profile.attachment.archivedAt ?? null,
+    latestPushStatus:
+      mergeProfilePushState(latestEval?.pushState, profile.latestPushState)?.status ?? null,
     firstSeenAt: profile.firstSeenAt,
     lastEvaluatedAt: profile.lastEvaluatedAt,
     updatedAt: profile.updatedAt
@@ -2021,7 +2120,15 @@ export class TalentPoolStore {
           await atomicWriteBuffer0600(archivedPath, bytes)
         }
 
-        const archivedAt = new Date().toISOString()
+        // Historical backlog watermark protection: re-archiving the EXACT same verified SHA-256
+        // MUST preserve its original `archivedAt` timestamp so old attachments can NEVER bypass `enabledAt`!
+        const isSameVerifiedSha = Boolean(
+          existing?.verified &&
+            existing.sha256 &&
+            existing.sha256.trim().toLowerCase() === actualSha256.toLowerCase() &&
+            existing.archivedAt
+        )
+        const archivedAt = isSameVerifiedSha ? existing!.archivedAt! : new Date().toISOString()
         return {
           kind: 'original_attachment',
           verified: true,
@@ -2142,6 +2249,10 @@ export class TalentPoolStore {
       await ensureDir0700(candidateDir)
 
       const existingProfile = await this.readProfileByDir(dirName)
+      const prevVerifiedSha =
+        existingProfile?.attachment?.verified && existingProfile.attachment.sha256
+          ? existingProfile.attachment.sha256.trim().toLowerCase()
+          : null
       const archivedAttachment = await this.archiveAttachmentIfVerified(
         canonicalUid,
         dirName,
@@ -2154,6 +2265,8 @@ export class TalentPoolStore {
         },
         existingProfile?.attachment
       )
+      const isNewAttachment =
+        !prevVerifiedSha || prevVerifiedSha !== actualSha256.trim().toLowerCase()
       if (!archivedAttachment.verified) {
         const err = new Error(
           archivedAttachment.reason || 'ATTACHMENT_ARCHIVE_FAILED: 附件原件核验归档失败'
@@ -2165,6 +2278,7 @@ export class TalentPoolStore {
       const nowIso = new Date().toISOString()
       const capturedAt = asNonEmptyString(input.capturedAt) ?? nowIso
       const incomingName = asNonEmptyString(input.name)
+      const incomingJobKey = asNonEmptyString(input.jobKey)
       const incomingJobTitle = asNonEmptyString(input.jobTitle)
       const incomingRoundId = asNonEmptyString(input.roundId)
       const incomingSourcingChannel =
@@ -2185,6 +2299,7 @@ export class TalentPoolStore {
               !isResumeTitlePlaceholder(existingProfile.name)
                 ? existingProfile.name
                 : incomingName ?? existingProfile.name ?? canonicalUid,
+            latestJobKey: existingProfile.latestJobKey ?? incomingJobKey ?? null,
             latestJobTitle: existingProfile.latestJobTitle ?? incomingJobTitle,
             latestRoundId: existingProfile.latestRoundId ?? incomingRoundId,
             sourcingChannel: existingProfile.sourcingChannel ?? incomingSourcingChannel ?? null,
@@ -2212,6 +2327,7 @@ export class TalentPoolStore {
             salary: null,
             latestDecision: null,
             latestScore: null,
+            latestJobKey: incomingJobKey ?? null,
             latestJobTitle: incomingJobTitle,
             latestRoundId: incomingRoundId,
             latestSummary: null,
@@ -2237,8 +2353,73 @@ export class TalentPoolStore {
       return {
         uid: canonicalUid,
         platform,
-        attachment: archivedAttachment
+        attachment: archivedAttachment,
+        isNewAttachment,
+        jobKey: profile.latestJobKey ?? null,
+        jobTitle: profile.latestJobTitle ?? null,
+        greeted: Boolean(profile.greeted),
+        greetedAt: profile.greetedAt ?? null,
+        hasOriginalResume: profile.hasOriginalResume
       }
+    })
+  }
+
+  /**
+   * Persists canonical `pushState` (e.g., pre-push auto-push failures like `ZHIYU_AUTH_REQUIRED`
+   * before a round exists, or status updates) directly into `profile.json` and `index.json`.
+   * Never downgrades `succeeded` or exit-code-4 `unknown` states.
+   */
+  async recordCandidatePushState(params: {
+    platform: PlatformId
+    uid: string
+    accountId?: string | null
+    pushState: CandidatePushState
+  }): Promise<TalentPoolCandidateProfile | null> {
+    return this.runSerialized(async () => {
+      const index = await this.readIndex()
+      const matchedKey = this.findMatchingEntryKeyInIndex(index, {
+        platform: params.platform,
+        accountId: asNonEmptyString(params.accountId) ?? undefined,
+        uid: params.uid.trim()
+      })
+      if (!matchedKey) return null
+      const entry = index.entries[matchedKey]
+      if (!entry) return null
+      const existingProfile = await this.readProfileByDir(entry.dirName)
+      if (!existingProfile) return null
+
+      const existingState = existingProfile.latestPushState
+      // Never overwrite succeeded or exit-code-4 locked unknown with a lower-priority state
+      if (
+        existingState &&
+        (existingState.status === 'succeeded' || existingState.status === 'unknown') &&
+        params.pushState.status !== 'succeeded' &&
+        params.pushState.status !== 'unknown'
+      ) {
+        return existingProfile
+      }
+
+      const nextPushState: CandidatePushState = { ...params.pushState }
+      const nextEvaluations = existingProfile.evaluations.map((ev, idx) =>
+        idx === 0
+          ? {
+              ...ev,
+              pushState: mergeProfilePushState(ev.pushState, nextPushState) ?? nextPushState
+            }
+          : ev
+      )
+      const nowIso = new Date().toISOString()
+      const updatedProfile: TalentPoolCandidateProfile = {
+        ...existingProfile,
+        latestPushState: nextPushState,
+        evaluations: nextEvaluations,
+        updatedAt: nowIso
+      }
+      const candidateDir = path.join(this.getRootDir(), 'candidates', entry.dirName)
+      await atomicWriteJson0600(path.join(candidateDir, 'profile.json'), updatedProfile)
+      index.entries[matchedKey] = buildIndexEntryFromProfile(updatedProfile, entry.dirName)
+      await this.writeIndex(index)
+      return updatedProfile
     })
   }
 
@@ -2428,6 +2609,34 @@ export class TalentPoolStore {
       existingProfile?.sourcingChannel ??
       stubProfile?.sourcingChannel ??
       null
+    const inferredContactMeta: CandidateFollowUpHandle = {
+      candidateRef: candidateRef ?? null,
+      jobId: jobId ?? null,
+      ...(platform === 'boss'
+        ? {
+            boss: {
+              numericUid: bossStableNumericUid ?? (/^\d+$/.test(canonicalUid) ? canonicalUid : null),
+              securityId:
+                candidateRef && !/^\d+$/.test(candidateRef) ? candidateRef : null,
+              friendSource: null
+            }
+          }
+        : {}),
+      ...(platform === 'zhilian'
+        ? {
+            zhilian: {
+              userId: canonicalUid,
+              resumeNumber: candidateRef ?? resumeId ?? null,
+              jobNumber: jobId ?? null
+            }
+          }
+        : {})
+    }
+    const mergedContactMeta = mergeContactMeta(
+      mergeContactMeta(stubProfile?.contactMeta, existingProfile?.contactMeta),
+      mergeContactMeta(inferredContactMeta, meta.contactMeta)
+    )
+    const metaJobTitle = asNonEmptyString(meta.jobTitle)
     let profile: TalentPoolCandidateProfile = existingProfile
       ? {
           ...existingProfile,
@@ -2452,7 +2661,10 @@ export class TalentPoolStore {
           currentTitle: structured.baseInfo.title ?? existingProfile.currentTitle,
           company: structured.baseInfo.company ?? existingProfile.company,
           salary: structured.baseInfo.salary ?? existingProfile.salary,
+          latestJobKey: jobId ?? existingProfile.latestJobKey ?? null,
+          latestJobTitle: existingProfile.latestJobTitle ?? metaJobTitle ?? null,
           sourcingChannel: resolvedSourcingChannel,
+          ...(mergedContactMeta ? { contactMeta: mergedContactMeta } : {}),
           hasOriginalResume: true,
           originalResumeSha256: responseSha256,
           originalResumeCharCount: fullText.length,
@@ -2478,11 +2690,13 @@ export class TalentPoolStore {
           salary: structured.baseInfo.salary,
           latestDecision: null,
           latestScore: null,
-          latestJobTitle: null,
+          latestJobKey: jobId ?? null,
+          latestJobTitle: metaJobTitle ?? null,
           latestRoundId: null,
           latestSummary: null,
           latestDraftReason: null,
           sourcingChannel: resolvedSourcingChannel,
+          ...(mergedContactMeta ? { contactMeta: mergedContactMeta } : {}),
           latestPushState: null,
           evaluationCount: 0,
           evaluations: [],
@@ -2618,6 +2832,7 @@ export class TalentPoolStore {
       salary: canonical.salary ?? stub.salary,
       latestDecision: latestEval?.decision ?? canonical.latestDecision ?? stub.latestDecision,
       latestScore: latestEval?.score ?? canonical.latestScore ?? stub.latestScore,
+      latestJobKey: latestEval?.jobKey ?? canonical.latestJobKey ?? stub.latestJobKey ?? null,
       latestJobTitle: latestEval?.jobTitle ?? canonical.latestJobTitle ?? stub.latestJobTitle,
       latestRoundId: latestEval?.roundId ?? canonical.latestRoundId ?? stub.latestRoundId,
       latestSummary: latestEval?.summary ?? canonical.latestSummary ?? stub.latestSummary,
@@ -2633,6 +2848,19 @@ export class TalentPoolStore {
         stub.latestCalibrationNote ??
         null,
       sourcingChannel: pickSourcingChannel(canonical.sourcingChannel, stub.sourcingChannel),
+      ...(canonical.greeted || stub.greeted ? { greeted: true } : {}),
+      ...(canonical.greetedAt || stub.greetedAt
+        ? { greetedAt: canonical.greetedAt ?? stub.greetedAt ?? null }
+        : {}),
+      ...(canonical.greetedAccountId || stub.greetedAccountId
+        ? { greetedAccountId: canonical.greetedAccountId ?? stub.greetedAccountId ?? null }
+        : {}),
+      ...(canonical.greetedAccountLabel || stub.greetedAccountLabel
+        ? { greetedAccountLabel: canonical.greetedAccountLabel ?? stub.greetedAccountLabel ?? null }
+        : {}),
+      ...(canonical.contactMeta || stub.contactMeta
+        ? { contactMeta: mergeContactMeta(stub.contactMeta, canonical.contactMeta) }
+        : {}),
       latestPushState: pickPushState(
         pickPushState(canonical.latestPushState, stub.latestPushState),
         latestEval?.pushState
@@ -2860,6 +3088,7 @@ export class TalentPoolStore {
           null,
         latestDecision: latestEval.decision,
         latestScore: latestEval.score,
+        latestJobKey: latestEval.jobKey ?? existingProfile?.latestJobKey ?? null,
         latestJobTitle: latestEval.jobTitle,
         latestRoundId: latestEval.roundId,
         latestSummary: latestEval.summary,
@@ -2871,7 +3100,19 @@ export class TalentPoolStore {
             ? latestEval.calibrationNote
             : existingProfile?.latestCalibrationNote ?? null,
         sourcingChannel: resolvedSourcingChannel,
-        latestPushState: { ...latestEval.pushState },
+        ...(existingProfile?.greeted ? { greeted: true } : {}),
+        ...(existingProfile?.greetedAt ? { greetedAt: existingProfile.greetedAt } : {}),
+        ...(existingProfile?.greetedAccountId
+          ? { greetedAccountId: existingProfile.greetedAccountId }
+          : {}),
+        ...(existingProfile?.greetedAccountLabel
+          ? { greetedAccountLabel: existingProfile.greetedAccountLabel }
+          : {}),
+        ...(existingProfile?.contactMeta ? { contactMeta: existingProfile.contactMeta } : {}),
+        latestPushState: mergeProfilePushState(
+          existingProfile?.latestPushState,
+          latestEval.pushState
+        ),
         evaluationCount: mergedEvaluations.length,
         evaluations: mergedEvaluations,
         hasOriginalResume,
@@ -2887,10 +3128,30 @@ export class TalentPoolStore {
       await atomicWriteJson0600(path.join(candidateDir, 'profile.json'), profile)
       index.entries[entryKey] = buildIndexEntryFromProfile(profile, dirName)
 
+      const hydratedAttachment: CandidateAttachment =
+        archivedAttachment.kind === 'original_attachment' && archivedAttachment.verified
+          ? {
+              kind: 'original_attachment',
+              verified: true,
+              localPath:
+                archivedAttachment.archivedPath ??
+                archivedAttachment.localPath ??
+                candidate.attachment.localPath ??
+                null,
+              sha256: archivedAttachment.sha256 ?? candidate.attachment.sha256 ?? null,
+              filename: archivedAttachment.filename ?? candidate.attachment.filename ?? null,
+              ...(archivedAttachment.reason !== undefined
+                ? { reason: archivedAttachment.reason }
+                : {})
+            }
+          : candidate.attachment
+
       enrichedCandidates.push({
         ...candidate,
         platform: candidatePlatform,
         ...(resolvedSourcingChannel ? { sourcingChannel: resolvedSourcingChannel } : {}),
+        attachment: hydratedAttachment,
+        pushState: profile.latestPushState ?? candidate.pushState,
         hasArchivedOriginalResume: hasOriginalResume,
         originalResumeSha256,
         originalResumeCharCount,
@@ -2947,13 +3208,21 @@ export class TalentPoolStore {
       })
 
       const prevDecision = existingProfile.latestDecision ?? 'review'
+      const unrated = isUnratedCandidateLike({
+        score: existingProfile.latestScore,
+        evidence: existingProfile.evaluations[0]?.evidence ?? []
+      })
+      const nextAiDecision = unrated
+        ? patch.aiDecision === 'reject'
+          ? 'review'
+          : (patch.aiDecision ?? existingProfile.latestAiDecision ?? 'review')
+        : (patch.aiDecision ?? existingProfile.latestAiDecision ?? prevDecision)
       const nextProfile: TalentPoolCandidateProfile = {
         ...existingProfile,
         latestDecision: patch.decision ?? existingProfile.latestDecision,
         latestDraftReason:
           patch.draftReason !== undefined ? patch.draftReason : existingProfile.latestDraftReason,
-        latestAiDecision:
-          patch.aiDecision ?? existingProfile.latestAiDecision ?? prevDecision,
+        latestAiDecision: nextAiDecision,
         latestHumanVerdict:
           patch.humanVerdict !== undefined
             ? patch.humanVerdict
@@ -2969,6 +3238,136 @@ export class TalentPoolStore {
       await atomicWriteJson0600(path.join(candidateDir, 'profile.json'), nextProfile)
       const nextEntry = buildIndexEntryFromProfile(nextProfile, dirName)
       index.entries[matchedKey] = nextEntry
+      await this.writeIndex(index)
+      return nextEntry
+    })
+  }
+
+  /**
+   * Marks a candidate as explicitly greeted (`greeted: true`, `greetedAt`, `greetedAccountId`)
+   * in `profile.json` and `index.json` so they are promoted into the foreground Calibration Workbench.
+   */
+  async recordCandidateGreeted(
+    input: RecordCandidateGreetedInput
+  ): Promise<TalentPoolIndexEntry | null> {
+    return this.runSerialized(async () => {
+      const index = await this.readIndex()
+      const cleanHints = input.uidHints
+        .map((h) => (typeof h === 'string' ? h.trim() : ''))
+        .filter((h) => h.length > 0)
+      if (cleanHints.length === 0) return null
+
+      const platform = input.platform
+      const accountId = asNonEmptyString(input.accountId)
+      const accountLabel = asNonEmptyString(input.accountLabel)
+      const greetedAt = asNonEmptyString(input.greetedAt) ?? new Date().toISOString()
+      const jobId = asNonEmptyString(input.jobId)
+      const jobTitle = asNonEmptyString(input.jobTitle)
+      const sourcingChannel = normalizeSourcingChannel(input.sourcingChannel)
+
+      let matchedKey: string | null = null
+      for (const hint of cleanHints) {
+        const key = this.findMatchingEntryKeyInIndex(index, {
+          platform,
+          accountId: accountId ?? undefined,
+          uid: hint,
+          candidateRef: hint,
+          candidateId: hint,
+          resumeId: hint
+        })
+        if (key) {
+          matchedKey = key
+          break
+        }
+      }
+
+      const nowIso = new Date().toISOString()
+      if (matchedKey && index.entries[matchedKey]) {
+        const existingEntry = index.entries[matchedKey]!
+        const existingProfile = await this.readProfileByDir(existingEntry.dirName)
+        if (existingProfile) {
+          const mergedMeta = mergeContactMeta(existingProfile.contactMeta, {
+            ...(input.contactMeta ?? {}),
+            ...(jobId ? { jobId } : {})
+          })
+          const nextProfile: TalentPoolCandidateProfile = {
+            ...existingProfile,
+            ...(accountId && !existingProfile.accountId ? { accountId } : {}),
+            ...(accountLabel && !existingProfile.accountLabel ? { accountLabel } : {}),
+            ...(jobId && !existingProfile.latestJobKey ? { latestJobKey: jobId } : {}),
+            ...(jobTitle && !existingProfile.latestJobTitle ? { latestJobTitle: jobTitle } : {}),
+            ...(sourcingChannel && !existingProfile.sourcingChannel ? { sourcingChannel } : {}),
+            greeted: true,
+            greetedAt: existingProfile.greetedAt ?? greetedAt,
+            greetedAccountId: accountId ?? existingProfile.greetedAccountId ?? existingProfile.accountId ?? 'default',
+            greetedAccountLabel: accountLabel ?? existingProfile.greetedAccountLabel ?? existingProfile.accountLabel ?? null,
+            ...(mergedMeta ? { contactMeta: mergedMeta } : {}),
+            updatedAt: nowIso
+          }
+          const candidateDir = path.join(this.getRootDir(), 'candidates', existingEntry.dirName)
+          await ensureDir0700(candidateDir)
+          await atomicWriteJson0600(path.join(candidateDir, 'profile.json'), nextProfile)
+          const nextEntry = buildIndexEntryFromProfile(nextProfile, existingEntry.dirName)
+          index.entries[matchedKey] = nextEntry
+          await this.writeIndex(index)
+          return nextEntry
+        }
+      }
+
+      const canonicalUid = cleanHints[0]!
+      const entryKey = toPoolEntryKey(platform, canonicalUid, accountId)
+      const dirName = toSafeTalentDirName(
+        platform === 'liepin' && (!accountId || accountId === 'default')
+          ? canonicalUid
+          : entryKey
+      )
+      const candidateDir = path.join(this.getRootDir(), 'candidates', dirName)
+      await ensureDir0700(candidateDir)
+      const profile: TalentPoolCandidateProfile = {
+        schemaVersion: 1,
+        uid: canonicalUid,
+        platform,
+        ...(accountId ? { accountId } : {}),
+        ...(accountLabel ? { accountLabel } : {}),
+        candidateRef: input.contactMeta?.candidateRef ?? cleanHints[1] ?? canonicalUid,
+        candidateId: null,
+        resumeId: null,
+        encodeUsercId: null,
+        name: asNonEmptyString(input.name) ?? canonicalUid,
+        city: null,
+        education: null,
+        experienceYears: null,
+        currentTitle: null,
+        company: null,
+        salary: null,
+        latestDecision: null,
+        latestScore: null,
+        latestJobKey: jobId ?? null,
+        latestJobTitle: jobTitle ?? null,
+        latestRoundId: null,
+        latestSummary: null,
+        latestDraftReason: null,
+        sourcingChannel: sourcingChannel ?? null,
+        greeted: true,
+        greetedAt,
+        greetedAccountId: accountId ?? 'default',
+        greetedAccountLabel: accountLabel ?? null,
+        ...(input.contactMeta ? { contactMeta: input.contactMeta } : {}),
+        latestPushState: null,
+        evaluationCount: 0,
+        evaluations: [],
+        hasOriginalResume: false,
+        originalResumeSha256: null,
+        originalResumeCharCount: null,
+        originalResumeArchivedAt: null,
+        attachment: emptyArchivedAttachment(),
+        firstSeenAt: greetedAt,
+        lastEvaluatedAt: greetedAt,
+        updatedAt: nowIso
+      }
+      await atomicWriteJson0600(path.join(candidateDir, 'profile.json'), profile)
+      const nextEntry = buildIndexEntryFromProfile(profile, dirName)
+      index.entries[entryKey] = nextEntry
       await this.writeIndex(index)
       return nextEntry
     })
@@ -3202,6 +3601,7 @@ export class TalentPoolStore {
           }
 
           if (tableSet.has('actions')) {
+            const greetedAtById = new Map<string, string>()
             const actionRows = db
               .prepare(
                 "SELECT request_id, input, budget, status, result, created_at, updated_at FROM actions WHERE status = 'confirmed' ORDER BY updated_at ASC"
@@ -3234,6 +3634,26 @@ export class TalentPoolStore {
 
               const inputKind = asNonEmptyString(inputObj?.kind)?.toLowerCase()
               const resultData = asRecord(resultObj.data) ?? resultObj
+              if (inputKind === 'greet' || row.budget === 'greet') {
+                const greetTs = row.updated_at || row.created_at
+                for (const idVal of [
+                  asNonEmptyString(inputObj?.candidateRef),
+                  asNonEmptyString(inputObj?.uid),
+                  asNonEmptyString(resultData.candidateRef),
+                  asNonEmptyString(resultData.uid),
+                  asNonEmptyString(resultData.candidateId),
+                  asNonEmptyString(resultData.resumeId)
+                ]) {
+                  if (idVal && greetTs && !greetedAtById.has(idVal)) {
+                    greetedAtById.set(idVal, greetTs)
+                    const mappedUid = refToUid.get(idVal) ?? candidateIdToUid.get(idVal) ?? resumeIdToUid.get(idVal)
+                    if (mappedUid && !greetedAtById.has(mappedUid)) {
+                      greetedAtById.set(mappedUid, greetTs)
+                    }
+                  }
+                }
+                continue
+              }
               const detailObj = asRecord(resultData.detail)
               const hasResumePayload = Boolean(
                 detailObj?.resumeDetailVo || resultData.completeness
@@ -3287,6 +3707,34 @@ export class TalentPoolStore {
               })
               if (archived) {
                 ledgerResumesArchived += 1
+              }
+            }
+
+            // Backfill confirmed Liepin greet timestamps from ledger actions onto matching profiles
+            if (greetedAtById.size > 0) {
+              const targetAccScope = target.accountId ?? 'default'
+              for (const [entryKey, entry] of Object.entries(index.entries)) {
+                if (entry.platform !== 'liepin' || entry.greeted) continue
+                if ((entry.accountId?.trim() || 'default') !== targetAccScope) continue
+                const greetedTs =
+                  greetedAtById.get(entry.uid) ??
+                  (entry.candidateRef ? greetedAtById.get(entry.candidateRef) : undefined) ??
+                  (entry.candidateId ? greetedAtById.get(entry.candidateId) : undefined) ??
+                  (entry.resumeId ? greetedAtById.get(entry.resumeId) : undefined) ??
+                  null
+                if (!greetedTs) continue
+                const profile = await this.readProfileByDir(entry.dirName)
+                if (!profile) continue
+                const updatedProfile: TalentPoolCandidateProfile = {
+                  ...profile,
+                  greeted: true,
+                  greetedAt: profile.greetedAt ?? greetedTs,
+                  greetedAccountId: profile.greetedAccountId ?? target.accountId ?? 'default',
+                  greetedAccountLabel: profile.greetedAccountLabel ?? target.accountLabel ?? null
+                }
+                const candidateDir = path.join(this.getRootDir(), 'candidates', entry.dirName)
+                await atomicWriteJson0600(path.join(candidateDir, 'profile.json'), updatedProfile)
+                index.entries[entryKey] = buildIndexEntryFromProfile(updatedProfile, entry.dirName)
               }
             }
           }
@@ -3438,6 +3886,9 @@ export class TalentPoolStore {
 
     const filtered: TalentPoolIndexEntry[] = []
     for (const entry of allEntries) {
+      if (filter.foregroundOnly && !isVisibleInCalibrationWorkbench(entry)) {
+        continue
+      }
       if (filter.platform && filter.platform !== 'all' && entry.platform !== filter.platform) {
         continue
       }
@@ -3449,6 +3900,12 @@ export class TalentPoolStore {
       }
       if (filter.decision && filter.decision !== 'all' && entry.latestDecision !== filter.decision) {
         continue
+      }
+      if (filter.humanFilter && filter.humanFilter !== 'all') {
+        const judgment = classifyHumanJudgment(entry)
+        if (judgment !== filter.humanFilter) {
+          continue
+        }
       }
       if (jobTitleFilter && jobTitleFilter !== 'all') {
         const entryJob = entry.latestJobTitle?.trim() || ''

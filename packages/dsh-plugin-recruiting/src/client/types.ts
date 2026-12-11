@@ -20,6 +20,7 @@ import type {
   CommissionStatusResponse,
   DiagnosticReport,
   HumanCalibrationVerdict,
+  JobAutoPushReviewerSnapshot,
   JobCalibrationStatus,
   JobPromptCalibrateRequest,
   JobPromptCalibrateResponse,
@@ -123,6 +124,14 @@ export interface JobPromptQueryParams {
   syncLive?: boolean
 }
 
+export interface SaveJobAutoPushConfigPayload {
+  enabled: boolean
+  recommendedJobTitle?: string | null
+  recommendedJobKey?: string | null
+  reviewerIds: string[]
+  reviewerProfiles?: JobAutoPushReviewerSnapshot[]
+}
+
 export interface SaveJobPromptPayload {
   platform?: JobPromptPlatform
   accountId?: string | null
@@ -135,6 +144,8 @@ export interface SaveJobPromptPayload {
   calibrationStatus?: JobCalibrationStatus
   revisionSummary?: string
   feedbackCount?: number
+  handedOverAt?: string | null
+  autoPushConfig?: SaveJobAutoPushConfigPayload | null
 }
 
 export interface RecruitingPreferencesView {

@@ -43,8 +43,10 @@ import {
 import type { RecruitingApiClient, SaveJobPromptPayload } from '../types.js'
 import {
   AttachmentPreviewModal,
+  FinalizationHandoverModal,
   PushPreviewModal,
   UnknownReconcileModal,
+  type FinalizationHandoverSavePayload,
   type PushPreviewConfirmOptions
 } from './Modals.js'
 import { ReviewWorkbench } from './ReviewWorkbench.js'
@@ -212,6 +214,10 @@ export function RecruitingReviewTab({
 
   const [pushModalOpen, setPushModalOpen] = useState(false)
   const [pushOverrideUids, setPushOverrideUids] = useState<string[] | null>(null)
+  const [handoverModalTarget, setHandoverModalTarget] = useState<{
+    jobTitle: string
+    record: JobPromptRecord | null
+  } | null>(null)
   const [zhiyuAuthReady, setZhiyuAuthReady] = useState<boolean | null>(null)
   const [reconcileCandidate, setReconcileCandidate] = useState<ReviewCandidate | null>(null)
   const [attachmentCandidate, setAttachmentCandidate] = useState<ReviewCandidate | null>(null)
@@ -783,14 +789,14 @@ export function RecruitingReviewTab({
       .catch(() => setZhiyuAuthReady(null))
   }, [apiClient, demoRound])
 
-  // Auto-recheck Zhiyu auth every 2.5s while PushPreviewModal is open & unauthorized
+  // Auto-recheck Zhiyu auth every 2.5s while PushPreviewModal or FinalizationHandoverModal is open & unauthorized
   // so background device-code approval unlocks reviewer search immediately!
   useEffect(() => {
-    if (!pushModalOpen || demoRound || zhiyuAuthReady === true) return
+    if ((!pushModalOpen && !handoverModalTarget) || demoRound || zhiyuAuthReady === true) return
     refreshZhiyuAuthReady()
     const timer = window.setInterval(refreshZhiyuAuthReady, 2500)
     return () => window.clearInterval(timer)
-  }, [pushModalOpen, demoRound, zhiyuAuthReady, refreshZhiyuAuthReady])
+  }, [pushModalOpen, handoverModalTarget, demoRound, zhiyuAuthReady, refreshZhiyuAuthReady])
 
   const handleConfirmPush = async (
     reviewerIds: string[],
@@ -1005,29 +1011,73 @@ export function RecruitingReviewTab({
   ): Promise<JobPromptRecord> => {
     if (demoRound || !apiClient.saveJobPrompt) {
       const prevExisting = demoJobPrompts.find((p) => p.jobKey === jobKey)
-      const nextVersion = (prevExisting?.version ?? 0) + 1
       const nowIso = new Date().toISOString()
+      const contentChanged =
+        !prevExisting ||
+        prevExisting.prompt !== payload.prompt ||
+        JSON.stringify(prevExisting.platformKeywords ?? null) !==
+          JSON.stringify(payload.platformKeywords ?? null)
+      const nextVersion = prevExisting
+        ? contentChanged
+          ? (prevExisting.version ?? 1) + 1
+          : Math.max(1, prevExisting.version ?? 1)
+        : 1
+      const nextAutoPushConfig =
+        payload.autoPushConfig === undefined
+          ? prevExisting?.autoPushConfig
+          : payload.autoPushConfig === null
+            ? null
+            : {
+                enabled: payload.autoPushConfig.enabled,
+                enabledAt: payload.autoPushConfig.enabled
+                  ? prevExisting?.autoPushConfig?.enabled && prevExisting.autoPushConfig.enabledAt
+                    ? prevExisting.autoPushConfig.enabledAt
+                    : nowIso
+                  : null,
+                recommendedJobTitle: payload.autoPushConfig.recommendedJobTitle ?? null,
+                recommendedJobKey: payload.autoPushConfig.recommendedJobKey ?? null,
+                reviewerIds: payload.autoPushConfig.reviewerIds,
+                reviewerProfiles: payload.autoPushConfig.reviewerProfiles ?? [],
+                updatedAt: nowIso
+              }
       const record: JobPromptRecord = {
         jobKey,
-        platform: payload.platform ?? 'all',
-        jobId: payload.jobId ?? null,
+        platform: payload.platform ?? prevExisting?.platform ?? 'all',
+        jobId: payload.jobId !== undefined ? payload.jobId : prevExisting?.jobId ?? null,
         jobTitle: payload.jobTitle.trim(),
         prompt: payload.prompt,
         updatedAt: nowIso,
         ...(payload.platformKeywords ? { platformKeywords: payload.platformKeywords } : {}),
-        calibrationStatus: payload.calibrationStatus ?? 'calibrating',
+        calibrationStatus: payload.calibrationStatus ?? prevExisting?.calibrationStatus ?? 'calibrating',
         version: nextVersion,
-        revisions: [
-          {
-            version: nextVersion,
-            prompt: payload.prompt,
-            ...(payload.platformKeywords ? { platformKeywords: payload.platformKeywords } : {}),
-            summary: payload.revisionSummary ?? `保存主画像 v${nextVersion}`,
-            feedbackCount: payload.feedbackCount ?? 0,
-            createdAt: nowIso
-          },
-          ...(prevExisting?.revisions ?? [])
-        ].slice(0, 15)
+        ...(payload.handedOverAt !== undefined
+          ? { handedOverAt: payload.handedOverAt }
+          : prevExisting?.handedOverAt !== undefined
+            ? { handedOverAt: prevExisting.handedOverAt }
+            : {}),
+        ...(nextAutoPushConfig !== undefined ? { autoPushConfig: nextAutoPushConfig } : {}),
+        ...(payload.accountId ?? prevExisting?.accountId
+          ? { accountId: payload.accountId ?? prevExisting?.accountId }
+          : {}),
+        ...(payload.accountLabel ?? prevExisting?.accountLabel
+          ? { accountLabel: payload.accountLabel ?? prevExisting?.accountLabel }
+          : {}),
+        ...(payload.accountName ?? prevExisting?.accountName
+          ? { accountName: payload.accountName ?? prevExisting?.accountName }
+          : {}),
+        revisions: contentChanged
+          ? [
+              {
+                version: nextVersion,
+                prompt: payload.prompt,
+                ...(payload.platformKeywords ? { platformKeywords: payload.platformKeywords } : {}),
+                summary: payload.revisionSummary ?? `保存主画像 v${nextVersion}`,
+                feedbackCount: payload.feedbackCount ?? 0,
+                createdAt: nowIso
+              },
+              ...(prevExisting?.revisions ?? [])
+            ].slice(0, 15)
+          : prevExisting?.revisions
       }
       setDemoJobPrompts((prev) => [record, ...prev.filter((p) => p.jobKey !== jobKey)])
       return record
@@ -1172,22 +1222,76 @@ export function RecruitingReviewTab({
     record?: JobPromptRecord | null
   ) => {
     const title = (jobTitle ?? activeCalibrationJobTitle ?? '').trim() || '当前岗位'
-    let finalRecord = record ?? null
-    if (finalRecord && finalRecord.calibrationStatus !== 'calibrated') {
-      try {
-        finalRecord = await handleSaveJobPrompt(finalRecord.jobKey, {
-          platform: 'all',
-          jobId: null,
-          jobTitle: finalRecord.jobTitle,
-          prompt: finalRecord.prompt,
-          platformKeywords: finalRecord.platformKeywords,
-          calibrationStatus: 'calibrated',
-          revisionSummary: '定稿放行并移交 Bot 常态寻聘'
-        })
-      } catch {
-        // Non-blocking: still generate handoff command
+    const resolvedRecord =
+      record ??
+      effectivePromptItems.find(
+        (p) =>
+          p.platform === 'all' &&
+          p.jobTitle.trim().replace(/\s+/g, ' ').toLowerCase() ===
+            title.trim().replace(/\s+/g, ' ').toLowerCase()
+      ) ??
+      effectivePromptItems.find(
+        (p) =>
+          p.jobTitle.trim().replace(/\s+/g, ' ').toLowerCase() ===
+          title.trim().replace(/\s+/g, ' ').toLowerCase()
+      ) ??
+      null
+    captureFocusTrigger()
+    setHandoverModalTarget({ jobTitle: title, record: resolvedRecord })
+    if (!demoRound) {
+      void apiClient
+        .getZhiyuAuth(false)
+        .then((st) => setZhiyuAuthReady(Boolean(st.authenticated)))
+        .catch(() => setZhiyuAuthReady(null))
+      if (availablePromptJobs.length === 0) {
+        void refreshJobPrompts(false)
       }
     }
+  }
+
+  const handleConfirmHandoverModal = async (payload: FinalizationHandoverSavePayload) => {
+    if (!handoverModalTarget) return
+    const title = handoverModalTarget.jobTitle
+    let finalRecord = handoverModalTarget.record
+    const nowIso = new Date().toISOString()
+
+    if (finalRecord) {
+      finalRecord = await handleSaveJobPrompt(finalRecord.jobKey, {
+        platform: finalRecord.platform,
+        jobId: finalRecord.jobId,
+        accountId: finalRecord.accountId ?? null,
+        accountLabel: finalRecord.accountLabel ?? null,
+        accountName: finalRecord.accountName ?? null,
+        jobTitle: finalRecord.jobTitle,
+        prompt: finalRecord.prompt,
+        platformKeywords: finalRecord.platformKeywords,
+        calibrationStatus: 'calibrated',
+        handedOverAt: nowIso,
+        autoPushConfig: {
+          enabled: payload.enabled,
+          recommendedJobTitle: payload.recommendedJobTitle,
+          recommendedJobKey: payload.recommendedJobKey,
+          reviewerIds: payload.reviewerIds,
+          reviewerProfiles: payload.reviewerProfiles
+        },
+        revisionSummary: payload.enabled
+          ? '定稿放行并开启收到已验证附件原件自动推知遇'
+          : '定稿放行（人工审阅模式）'
+      })
+    }
+
+    setHandoverModalTarget(null)
+    restoreFocusTrigger()
+
+    if (!payload.notifyBot) {
+      setSyncMessage(
+        payload.enabled
+          ? `已保存「${title}」自动推知遇设置（${payload.reviewerIds.length} 位默认面试官，仅对开启后新原件生效）。`
+          : `已将「${title}」切回人工审阅模式（关闭自动推知遇）。`
+      )
+      return
+    }
+
     const cmd = buildBotHandoffCommand({
       jobTitle: title,
       record: finalRecord,
@@ -1195,7 +1299,11 @@ export function RecruitingReviewTab({
     })
     try {
       await navigator.clipboard?.writeText(cmd)
-      setSyncMessage(`已定稿「${title}」并切换至 @zp 聊天框（口令已预填并复制）。`)
+      setSyncMessage(
+        payload.enabled
+          ? `已定稿「${title}」并开启自动推知遇，已切换至 @zp 聊天框（口令已预填并复制）。`
+          : `已定稿「${title}」并切换至 @zp 聊天框（口令已预填并复制）。`
+      )
     } catch {
       setSyncMessage(`已定稿「${title}」：${cmd}`)
     }
@@ -1203,8 +1311,45 @@ export function RecruitingReviewTab({
   }
 
   const primaryPushGroup = pushRoundGroups[0]
+  const pushModalAutoPrefill = useMemo(() => {
+    if (!primaryPushGroup) return null
+    const normTitle = primaryPushGroup.jobTitle.trim().replace(/\s+/g, ' ').toLowerCase()
+    if (!normTitle) return null
+    const matched =
+      effectivePromptItems.find(
+        (p) =>
+          p.platform === primaryPushGroup.platform &&
+          p.jobTitle.trim().replace(/\s+/g, ' ').toLowerCase() === normTitle &&
+          (p.autoPushConfig?.reviewerProfiles?.length ?? 0) > 0
+      ) ??
+      effectivePromptItems.find(
+        (p) =>
+          p.platform === 'all' &&
+          p.jobTitle.trim().replace(/\s+/g, ' ').toLowerCase() === normTitle &&
+          (p.autoPushConfig?.reviewerProfiles?.length ?? 0) > 0
+      ) ??
+      effectivePromptItems.find(
+        (p) =>
+          p.jobTitle.trim().replace(/\s+/g, ' ').toLowerCase() === normTitle &&
+          (p.autoPushConfig?.reviewerProfiles?.length ?? 0) > 0
+      )
+    if (!matched?.autoPushConfig) return null
+    const isAutoPushRetry = pushCandidates.some(
+      (c) => c.pushState.status === 'failed' && c.pushState.pushMode === 'auto'
+    )
+    if (!isAutoPushRetry) return null
+    return {
+      recommendedJobTitle: matched.autoPushConfig.recommendedJobTitle ?? null,
+      recommendedJobKey: matched.autoPushConfig.recommendedJobKey ?? null,
+      reviewers: matched.autoPushConfig.reviewerProfiles.map((r) => ({ ...r }))
+    }
+  }, [primaryPushGroup, effectivePromptItems, pushCandidates])
   const anyModalOpen = Boolean(
-    pushModalOpen || reconcileCandidate || attachmentCandidate || jobPromptsModalOpen
+    pushModalOpen ||
+      handoverModalTarget ||
+      reconcileCandidate ||
+      attachmentCandidate ||
+      jobPromptsModalOpen
   )
   const dataErTheme = deskThemeMode === 'light' ? 'light' : 'dark'
   const dataErPaper = deskThemeMode === 'dark-tinted' ? 'tinted' : 'warm'
@@ -1314,6 +1459,9 @@ export function RecruitingReviewTab({
           candidates={pushCandidates}
           roundGroups={pushRoundGroups}
           availableJobOptions={effectiveAvailablePromptJobs}
+          initialRecommendedJobTitle={pushModalAutoPrefill?.recommendedJobTitle ?? null}
+          initialRecommendedJobKey={pushModalAutoPrefill?.recommendedJobKey ?? null}
+          initialReviewers={pushModalAutoPrefill?.reviewers}
           zhiyuAuthenticated={demoRound ? true : zhiyuAuthReady}
           onRefreshZhiyuAuth={refreshZhiyuAuthReady}
           onOpenZhiyuAuth={
@@ -1334,6 +1482,30 @@ export function RecruitingReviewTab({
           }}
         />
       )}
+
+      <FinalizationHandoverModal
+        open={Boolean(handoverModalTarget)}
+        isDemoMode={Boolean(demoRound)}
+        jobTitle={handoverModalTarget?.jobTitle ?? activeCalibrationJobTitle ?? '当前岗位'}
+        record={handoverModalTarget?.record ?? null}
+        availableJobOptions={effectiveAvailablePromptJobs}
+        zhiyuAuthenticated={demoRound ? true : zhiyuAuthReady}
+        onRefreshZhiyuAuth={refreshZhiyuAuthReady}
+        onOpenZhiyuAuth={
+          onOpenZhiyuBatch
+            ? () => {
+                setHandoverModalTarget(null)
+                onOpenZhiyuBatch('')
+              }
+            : undefined
+        }
+        onSearchReviewers={handleSearchReviewers}
+        onConfirmHandover={handleConfirmHandoverModal}
+        onClose={() => {
+          setHandoverModalTarget(null)
+          restoreFocusTrigger()
+        }}
+      />
 
       <UnknownReconcileModal
         open={Boolean(reconcileCandidate)}

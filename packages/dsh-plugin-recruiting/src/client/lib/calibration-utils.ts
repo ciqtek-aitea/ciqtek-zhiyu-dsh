@@ -717,5 +717,15 @@ export function buildBotHandoffCommand(params: {
     params.metrics && params.metrics.agreementRate !== null
       ? `（本轮校准 ${params.metrics.calibratedCount} 人，AI-HR 一致率 ${params.metrics.agreementRate}%）`
       : ''
-  return `@zp 岗位「${title}」的通用主 JD 画像已完成校准定稿（${versionTag}）${ratePart}。请先调用 recruit_job_prompt_get 读取该岗位最新定稿主画像与各平台补充检索关键词，随后协调四平台寻聘专员按定稿口径开展常态寻聘，优先筛选高匹配候选人并把汇总与推荐理由发给我。`
+  const autoCfg = params.record?.autoPushConfig
+  let autoPushPart = ''
+  if (autoCfg?.enabled && autoCfg.reviewerIds.length > 0) {
+    const reviewerNames = autoCfg.reviewerIds.map(
+      (id) => autoCfg.reviewerProfiles.find((p) => p.userId === id)?.name?.trim() || id
+    )
+    const targetJob = autoCfg.recommendedJobTitle?.trim() || title
+    const targetJobSuffix = targetJob !== title ? `（推荐目标岗：${targetJob}）` : ''
+    autoPushPart = `本岗位已开启「收到已验证附件原件自动发起知遇业务筛选」${targetJobSuffix}（默认业务面试官：${reviewerNames.join('、')}）；后续收到新附件原件且满足初筛条件时由宿主机自动推送知遇（无需重复调用推知遇），冷投递未评级附件请正常研读评分全量入校准台。`
+  }
+  return `@zp 岗位「${title}」的通用主 JD 画像已完成校准定稿（${versionTag}）${ratePart}。${autoPushPart}请先调用 recruit_job_prompt_get 读取该岗位最新定稿主画像与各平台补充检索关键词，随后协调四平台寻聘专员按定稿口径开展常态寻聘，优先筛选高匹配候选人并把汇总与推荐理由发给我。`
 }

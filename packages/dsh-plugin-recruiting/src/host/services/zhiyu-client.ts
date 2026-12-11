@@ -2,6 +2,7 @@ import { createHash, randomUUID } from 'node:crypto'
 import fs from 'node:fs/promises'
 import os from 'node:os'
 import type {
+  CandidatePushMode,
   PlatformId,
   PushTransaction,
   ReviewCandidate,
@@ -19,6 +20,7 @@ import { maskSecret, type SecretStore } from './secret-store.js'
 const MAX_ATTACHMENT_BYTES = 30 * 1024 * 1024 // 30MB
 const DEFAULT_TIMEOUT_MS = 60_000
 export const DEFAULT_APPEND_REVISION_REASON = '同日同轮校准台补充推送候选人'
+export const DEFAULT_AUTO_PUSH_APPEND_REVISION_REASON = '定稿岗位当日新收附件自动追加推送'
 
 const BEIJING_ISO_DATE_FORMATTER = new Intl.DateTimeFormat('en-CA', {
   timeZone: 'Asia/Shanghai',
@@ -130,6 +132,21 @@ export interface ZhiyuClientOptions {
   deviceInfoProvider?: () => Promise<UploaderDeviceInfo> | UploaderDeviceInfo
 }
 
+function sortedStringArraysEqual(
+  a: readonly string[] | null | undefined,
+  b: readonly string[] | null | undefined
+): boolean {
+  const normA = [...new Set((a ?? []).map((v) => v.trim()).filter(Boolean))].sort()
+  const normB = [...new Set((b ?? []).map((v) => v.trim()).filter(Boolean))].sort()
+  if (normA.length !== normB.length) return false
+  return normA.every((val, idx) => val === normB[idx])
+}
+
+export interface AutoPushAuthorization {
+  jobKey: string
+  enabledAt: string
+}
+
 export interface PushBatchParams {
   roundId: string
   platform: PlatformId
@@ -144,6 +161,8 @@ export interface PushBatchParams {
   revisionReason?: string
   recommendedJobTitle?: string
   recommendedJobKey?: string
+  pushMode?: CandidatePushMode
+  autoPushAuthorization?: AutoPushAuthorization
 }
 
 export interface PushBatchResult {
@@ -710,10 +729,22 @@ export class ZhiyuClient {
       )
     }
 
+    const isAutoPush = params.pushMode === 'auto'
+    const autoPushJobKey = isAutoPush ? params.autoPushAuthorization?.jobKey?.trim() || null : null
+    if (isAutoPush && (!autoPushJobKey || !params.autoPushAuthorization?.enabledAt?.trim())) {
+      throw new ZhiyuClientError(
+        'AUTO_PUSH_AUTHORIZATION_REQUIRED',
+        '自动推送知遇必须携带已定稿岗位的自动推授权凭证（jobKey 与 enabledAt）。'
+      )
+    }
+
     const platformCn = platformDisplayLabelCn(params.platform)
+    const todayBeijingCompact = formatBeijingCompactDate(nowDate)
     const defaultTitle =
       params.title?.trim() ||
-      `${params.platform === 'liepin' ? '猎聘' : params.platform}-${effectiveJobTitle}-${round.roundId}`
+      (isAutoPush
+        ? `${platformCn}-${effectiveJobTitle}-自动推-${todayBeijingCompact}`
+        : `${params.platform === 'liepin' ? '猎聘' : params.platform}-${effectiveJobTitle}-${round.roundId}`)
     const requestIdTail8 = extractSafeRequestIdTail8(requestId)
 
     let sourceRunId: string
@@ -731,8 +762,53 @@ export class ZhiyuClient {
       resolvedRevisionReason = resolvedAppendTo
         ? existingTx.revisionReason?.trim() ||
           explicitRevisionReason ||
-          DEFAULT_APPEND_REVISION_REASON
+          (isAutoPush ? DEFAULT_AUTO_PUSH_APPEND_REVISION_REASON : DEFAULT_APPEND_REVISION_REASON)
         : null
+    } else if (isAutoPush && !explicitAppendTo) {
+      // Finalized-JD Auto-Push: Beijing same-day smart auto-append when ALL 6 keys match
+      // (platform, account, pushMode==='auto', autoPushJobKey, normalized target job title, sorted reviewerIds);
+      // automatically splits into a fresh batch on new Beijing day or changed reviewers / target job.
+      const allTransactions = await this.configStore.listPushTransactions().catch(() => [])
+      const todayBeijingDate = formatBeijingIsoDate(nowDate)
+      const effectiveTargetNorm = normalizeJobTitleForComparison(effectiveJobTitle)
+      const sameDayAutoSucceeded = allTransactions.find((item) => {
+        if (item.status !== 'succeeded' || !item.batchId?.trim()) return false
+        if (item.platform !== params.platform) return false
+        if (item.account !== account) return false
+        if (item.pushMode !== 'auto') return false
+        if ((item.autoPushJobKey ?? null) !== autoPushJobKey) return false
+        const itemTargetNorm = normalizeJobTitleForComparison(
+          item.recommendedJobTitle ?? item.sourceJobTitle ?? ''
+        )
+        if (itemTargetNorm !== effectiveTargetNorm) return false
+        if (!sortedStringArraysEqual(item.reviewerIds, uniqueReviewerIds)) return false
+        return formatBeijingIsoDate(item.createdAt || item.updatedAt) === todayBeijingDate
+      })
+      if (sameDayAutoSucceeded?.batchId) {
+        resolvedAppendTo = sameDayAutoSucceeded.batchId
+        resolvedRevisionReason =
+          explicitRevisionReason || DEFAULT_AUTO_PUSH_APPEND_REVISION_REASON
+        sourceBatchId = sameDayAutoSucceeded.sourceBatchId
+        sourceRunId = sameDayAutoSucceeded.sourceRunId
+        title = sameDayAutoSucceeded.title
+      } else if (isCrossJob) {
+        resolvedAppendTo = null
+        resolvedRevisionReason = null
+        sourceRunId = buildCrossJobDerivedSourceRunId(
+          round.roundId,
+          effectiveJobKey,
+          requestId,
+          nowDate
+        )
+        sourceBatchId = `${params.platform}-${sourceRunId}`
+        title = defaultTitle
+      } else {
+        resolvedAppendTo = null
+        resolvedRevisionReason = null
+        sourceRunId = buildDatedDerivedSourceRunId(round.roundId, requestId, nowDate)
+        sourceBatchId = `${params.platform}-${sourceRunId}`
+        title = defaultTitle
+      }
     } else if (isCrossJob) {
       // Cross-job recommendation: NEVER append into original job's batch; derive dedicated -xjob- sourceRunId
       resolvedAppendTo = null
@@ -766,7 +842,7 @@ export class ZhiyuClient {
       title = defaultTitle
     } else {
       // Real sourcing round: auto-append within the same Beijing calendar day; auto-split across days
-      // Strictly exclude cross-job transactions so normal pushes never append into a cross-job batch
+      // Strictly exclude cross-job and auto-push transactions so manual pushes never collide with them
       const allTransactions = await this.configStore.listPushTransactions().catch(() => [])
       const roundJobNorm = normalizeJobTitleForComparison(round.jobContext.title)
       const matchingSucceeded = allTransactions.filter(
@@ -776,6 +852,7 @@ export class ZhiyuClient {
           item.platform === params.platform &&
           item.roundId === round.roundId &&
           item.account === account &&
+          item.pushMode !== 'auto' &&
           item.isCrossJob !== true &&
           (!item.recommendedJobTitle ||
             normalizeJobTitleForComparison(item.recommendedJobTitle) === roundJobNorm)
@@ -802,6 +879,7 @@ export class ZhiyuClient {
       }
     }
 
+    const effectivePushMode: CandidatePushMode = isAutoPush ? 'auto' : 'manual'
     const tx: PushTransaction = {
       requestId,
       platform: params.platform,
@@ -817,7 +895,15 @@ export class ZhiyuClient {
             recommendedJobTitle: effectiveJobTitle,
             effectiveJobContextKey: effectiveJobKey
           }
-        : {}),
+        : isAutoPush
+          ? {
+              sourceJobTitle,
+              recommendedJobTitle: effectiveJobTitle,
+              effectiveJobContextKey: effectiveJobKey
+            }
+          : {}),
+      pushMode: effectivePushMode,
+      ...(autoPushJobKey ? { autoPushJobKey } : {}),
       title,
       account,
       candidateUids: selectedCandidates.map((c) => c.uid),
@@ -839,7 +925,9 @@ export class ZhiyuClient {
           status: 'pushing',
           requestId,
           batchId: null,
-          lastError: null
+          lastError: null,
+          pushMode: effectivePushMode,
+          ...(isAutoPush ? { autoPushAttemptedAt: now } : {})
         }
       })
     }
@@ -859,10 +947,12 @@ export class ZhiyuClient {
       }
     } catch (err) {
       const errorMsg = (err as Error).message
+      const errCode = err instanceof ZhiyuClientError ? err.code : 'ZHIYU_MATERIAL_UPLOAD_FAILED'
+      const failedAt = new Date().toISOString()
       tx.status = 'failed'
       tx.locked = false
       tx.lastError = errorMsg
-      tx.updatedAt = new Date().toISOString()
+      tx.updatedAt = failedAt
       await this.configStore.savePushTransaction(tx)
       for (const candidate of selectedCandidates) {
         await this.configStore.updateCandidate(round.roundId, candidate.uid, {
@@ -870,7 +960,15 @@ export class ZhiyuClient {
             status: 'failed',
             requestId,
             batchId: null,
-            lastError: errorMsg
+            lastError: errorMsg,
+            pushMode: effectivePushMode,
+            ...(isAutoPush
+              ? {
+                  autoPushAttemptedAt: failedAt,
+                  autoPushError: errorMsg,
+                  autoPushErrorCode: errCode
+                }
+              : {})
           }
         })
       }
@@ -974,7 +1072,12 @@ export class ZhiyuClient {
             requestId,
             batchId,
             reconciledAt: null,
-            lastError: null
+            lastError: null,
+            pushMode: effectivePushMode,
+            autoPushedAt: isAutoPush ? completedAt : null,
+            autoPushAttemptedAt: isAutoPush ? completedAt : null,
+            autoPushError: null,
+            autoPushErrorCode: null
           }
         })
       }
@@ -1008,7 +1111,15 @@ export class ZhiyuClient {
               status: 'unknown',
               requestId,
               batchId: null,
-              lastError: zhiyuErr.message
+              lastError: zhiyuErr.message,
+              pushMode: effectivePushMode,
+              ...(isAutoPush
+                ? {
+                    autoPushAttemptedAt: updatedAt,
+                    autoPushError: zhiyuErr.message,
+                    autoPushErrorCode: zhiyuErr.code
+                  }
+                : {})
             }
           })
         }
@@ -1025,7 +1136,15 @@ export class ZhiyuClient {
               status: 'failed',
               requestId,
               batchId: null,
-              lastError: zhiyuErr.message
+              lastError: zhiyuErr.message,
+              pushMode: effectivePushMode,
+              ...(isAutoPush
+                ? {
+                    autoPushAttemptedAt: updatedAt,
+                    autoPushError: zhiyuErr.message,
+                    autoPushErrorCode: zhiyuErr.code
+                  }
+                : {})
             }
           })
         }
@@ -1121,7 +1240,11 @@ export class ZhiyuClient {
             requestId: tx.requestId,
             batchId: matchedBatch.batchId,
             reconciledAt,
-            lastError: null
+            lastError: null,
+            ...(tx.pushMode ? { pushMode: tx.pushMode } : {}),
+            ...(tx.pushMode === 'auto' ? { autoPushedAt: reconciledAt } : {}),
+            autoPushError: null,
+            autoPushErrorCode: null
           }
         })
         .catch(() => undefined)

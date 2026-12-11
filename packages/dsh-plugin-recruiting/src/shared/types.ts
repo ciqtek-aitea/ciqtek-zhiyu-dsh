@@ -220,6 +220,7 @@ export interface CandidateAttachment {
   reason?: string | null
   sizeLabel?: string | null
   sourceUrl?: string | null
+  archivedAt?: string | null
 }
 
 export type CandidatePushStatus =
@@ -229,12 +230,19 @@ export type CandidatePushStatus =
   | 'unknown'
   | 'failed'
 
+export type CandidatePushMode = 'manual' | 'auto'
+
 export interface CandidatePushState {
   status: CandidatePushStatus
   requestId: string | null
   batchId: string | null
   reconciledAt?: string | null
   lastError?: string | null
+  pushMode?: CandidatePushMode | null
+  autoPushedAt?: string | null
+  autoPushAttemptedAt?: string | null
+  autoPushError?: string | null
+  autoPushErrorCode?: string | null
 }
 
 export type CandidateDecision = 'recommend' | 'review' | 'reject'
@@ -291,6 +299,11 @@ export interface ReviewCandidate {
   accountId?: string | null
   accountLabel?: string | null
   sourcingChannel?: SourcingChannel | null
+  greeted?: boolean
+  greetedAt?: string | null
+  greetedAccountId?: string | null
+  greetedAccountLabel?: string | null
+  humanJudgment?: 'suitable' | 'unsuitable' | 'unreviewed'
   evaluationCount?: number
   batchId?: string | null
   batchNumber?: number | null
@@ -337,6 +350,8 @@ export interface CaptureBatchMember {
   humanVerdict?: HumanCalibrationVerdict | null
   calibrationNote?: string | null
   sourcingChannel?: SourcingChannel | null
+  greeted?: boolean
+  greetedAt?: string | null
   hasArchivedOriginalResume: boolean
   attachmentVerified: boolean
   accountId?: string | null
@@ -391,6 +406,11 @@ export interface CaptureBatchListResponse {
   totalUniqueCandidates: number
   totalBatchEntries: number
   unreviewedCount?: number
+  humanCounts?: {
+    suitable: number
+    unsuitable: number
+    unreviewed: number
+  }
   jobs?: string[]
   recommendedJobOptions?: RecommendedJobOption[]
 }
@@ -443,6 +463,8 @@ export interface PushTransaction {
   sourceJobTitle?: string | null
   recommendedJobTitle?: string | null
   effectiveJobContextKey?: string | null
+  pushMode?: CandidatePushMode | null
+  autoPushJobKey?: string | null
   title: string
   account: string
   candidateUids: string[]
@@ -806,6 +828,21 @@ export interface ArchivedOriginalResume {
   completeness: Record<string, unknown> | null
 }
 
+export interface CandidateFollowUpHandle {
+  candidateRef?: string | null
+  jobId?: string | null
+  boss?: {
+    numericUid?: string | null
+    securityId?: string | null
+    friendSource?: number | null
+  }
+  zhilian?: {
+    userId?: string | null
+    resumeNumber?: string | null
+    jobNumber?: string | null
+  }
+}
+
 export interface TalentPoolCandidateProfile {
   schemaVersion: 1
   uid: string
@@ -825,6 +862,7 @@ export interface TalentPoolCandidateProfile {
   salary: string | null
   latestDecision: CandidateDecision | null
   latestScore: number | null
+  latestJobKey?: string | null
   latestJobTitle: string | null
   latestRoundId: string | null
   latestSummary: string | null
@@ -833,6 +871,11 @@ export interface TalentPoolCandidateProfile {
   latestHumanVerdict?: HumanCalibrationVerdict | null
   latestCalibrationNote?: string | null
   sourcingChannel?: SourcingChannel | null
+  greeted?: boolean
+  greetedAt?: string | null
+  greetedAccountId?: string | null
+  greetedAccountLabel?: string | null
+  contactMeta?: CandidateFollowUpHandle | null
   latestPushState: CandidatePushState | null
   evaluationCount: number
   evaluations: TalentPoolEvaluationRecord[]
@@ -874,7 +917,13 @@ export interface TalentPoolIndexEntry {
   latestAiDecision?: CandidateDecision | null
   latestHumanVerdict?: HumanCalibrationVerdict | null
   latestCalibrationNote?: string | null
+  humanJudgment?: 'suitable' | 'unsuitable' | 'unreviewed'
   sourcingChannel?: SourcingChannel | null
+  greeted?: boolean
+  greetedAt?: string | null
+  greetedAccountId?: string | null
+  greetedAccountLabel?: string | null
+  contactMeta?: CandidateFollowUpHandle | null
   latestPushState?: CandidatePushState | null
   evaluationCount: number
   hasOriginalResume: boolean
@@ -887,6 +936,7 @@ export interface TalentPoolIndexEntry {
   attachmentLocalPath?: string | null
   attachmentSizeBytes?: number | null
   attachmentReason?: string | null
+  attachmentArchivedAt?: string | null
   latestPushStatus: CandidatePushStatus | null
   firstSeenAt: string
   lastEvaluatedAt: string
@@ -957,6 +1007,64 @@ export interface JobPromptRevision {
   createdAt: string
 }
 
+export interface JobAutoPushReviewerSnapshot {
+  userId: string
+  name: string
+  department: string
+  title: string
+  employeeNo: string
+}
+
+export interface JobAutoPushConfig {
+  enabled: boolean
+  /** Server-stamped ISO watermark when enabled turned ON; historical attachments archived before this are NEVER auto-pushed. */
+  enabledAt: string | null
+  /** Optional Zhiyu target job title override; null/empty means using the JD's own jobTitle. */
+  recommendedJobTitle?: string | null
+  recommendedJobKey?: string | null
+  reviewerIds: string[]
+  reviewerProfiles: JobAutoPushReviewerSnapshot[]
+  updatedAt: string
+}
+
+export type AutoPushSkippedReason =
+  | 'FORBIDDEN_SESSION_CONTEXT'
+  | 'JOB_NOT_FOUND'
+  | 'JOB_NOT_FINALIZED'
+  | 'AUTO_PUSH_DISABLED'
+  | 'NO_DEFAULT_REVIEWERS'
+  | 'MISSING_VERIFIED_ATTACHMENT'
+  | 'HISTORICAL_ATTACHMENT_BEFORE_WATERMARK'
+  | 'HUMAN_VETOED_UNSUITABLE'
+  | 'AI_REJECTED'
+  | 'UNRATED_INBOUND_NEEDS_AI_SCREEN'
+  | 'ALREADY_PUSHED'
+  | 'PUSH_IN_PROGRESS'
+  | 'PUSH_LOCKED_UNKNOWN'
+  | 'RECENT_AUTO_PUSH_FAILED'
+
+export interface AutoPushAttemptResult {
+  attempted: boolean
+  status: 'succeeded' | 'failed' | 'unknown' | 'skipped'
+  uid: string
+  platform: PlatformId
+  skippedReason?: AutoPushSkippedReason | null
+  jobKey?: string | null
+  jobTitle?: string | null
+  recommendedJobTitle?: string | null
+  reviewerIds?: string[]
+  reviewerNames?: string[]
+  requestId?: string | null
+  batchId?: string | null
+  batchUrl?: string | null
+  autoPushedAt?: string | null
+  errorCode?: string | null
+  errorMessage?: string | null
+  nextAction?: string | null
+  /** True when the host already succeeded or locked/in-flight so the Bot MUST NOT call `recruit_zhiyu_push` again. */
+  doNotCallZhiyuPushAgain: boolean
+}
+
 export interface JobPromptRecord {
   jobKey: string
   platform: JobPromptPlatform
@@ -971,6 +1079,8 @@ export interface JobPromptRecord {
   version?: number
   revisions?: JobPromptRevision[]
   calibratedAt?: string | null
+  handedOverAt?: string | null
+  autoPushConfig?: JobAutoPushConfig | null
   accountId?: string | null
   accountLabel?: string | null
   accountName?: string | null
@@ -994,6 +1104,7 @@ export interface AvailableJobOption {
   lastSeenOnlineAt?: string | null
   calibrationStatus?: JobCalibrationStatus
   version?: number
+  autoPushEnabled?: boolean
   accountId?: string | null
   accountLabel?: string | null
   accountName?: string | null
@@ -1480,6 +1591,7 @@ export type BlockerSourceKind =
   | 'tool_blocker'
   | 'platform_stop'
   | 'write_lock_stuck'
+  | 'auto_push_failed'
 
 export type BlockerSeverity = 'urgent' | 'action_required'
 
