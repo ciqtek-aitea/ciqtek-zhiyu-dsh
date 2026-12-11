@@ -1548,8 +1548,8 @@ export function ReviewWorkbench({
                   </div>
                 )}
 
-                {/* Row 3: AI Decision Filter Row (全部 | 推荐 | 待核 | 排除) */}
-                <div className="er-subfilter-row">
+                {/* Row 2: AI Decision Pills + Single Right-Aligned Original Attachment Toggle */}
+                <div className="er-subfilter-row" data-testid="subfilter-row">
                   <div
                     className="er-decision-pills"
                     role="group"
@@ -1575,55 +1575,31 @@ export function ReviewWorkbench({
                       </button>
                     ))}
                   </div>
-                </div>
 
-                {/* Compact Attachment Status Filter Row (原件：全部 | 有原件 | 仅在线) */}
-                <div
-                  className="er-source-filter-row"
-                  role="group"
-                  aria-label="按原件状态筛选"
-                  data-testid="attachment-filter-row"
-                >
-                  <span className="er-source-filter-label whitespace-nowrap shrink-0">原件</span>
-                  {(
-                    [
-                      ['all', '全部', 'att-filter-all', '显示全部候选人（含原件与仅在线简历）'],
-                      [
-                        'has_attachment',
-                        '有原件',
-                        'att-filter-has',
-                        '仅显示已核验本人附件原件的候选人'
-                      ],
-                      [
-                        'online_only',
-                        '仅在线',
-                        'att-filter-online',
-                        '仅显示暂未收到附件原件的在线简历候选人'
-                      ]
-                    ] as const
-                  ).map(([attKey, label, testId, title]) => {
-                    const effectiveAtt = filters.onlyWithAttachment
-                      ? 'has_attachment'
-                      : (filters.attachmentFilter ?? 'all')
-                    return (
-                      <button
-                        key={attKey}
-                        type="button"
-                        data-testid={testId}
-                        title={title}
-                        onClick={() =>
-                          setFilters((f) => ({
-                            ...f,
-                            attachmentFilter: attKey,
-                            onlyWithAttachment: attKey === 'has_attachment'
-                          }))
+                  <button
+                    type="button"
+                    data-testid="att-filter-has"
+                    aria-pressed={
+                      filters.attachmentFilter === 'has_attachment' || filters.onlyWithAttachment
+                    }
+                    onClick={() =>
+                      setFilters((f) => {
+                        const isCurrentlyOnly =
+                          f.attachmentFilter === 'has_attachment' || f.onlyWithAttachment
+                        const next = isCurrentlyOnly ? 'all' : 'has_attachment'
+                        return {
+                          ...f,
+                          attachmentFilter: next,
+                          onlyWithAttachment: next === 'has_attachment'
                         }
-                        className={`er-source-filter-btn whitespace-nowrap shrink-0 ${effectiveAtt === attKey ? 'is-active' : ''}`}
-                      >
-                        {label}
-                      </button>
-                    )
-                  })}
+                      })
+                    }
+                    title="仅显示已核验本人附件原件的候选人"
+                    className={`er-att-toggle ml-auto whitespace-nowrap shrink-0 ${filters.attachmentFilter === 'has_attachment' || filters.onlyWithAttachment ? 'is-active' : ''}`}
+                  >
+                    <Paperclip className="h-3 w-3 shrink-0" />
+                    <span>有原件</span>
+                  </button>
                 </div>
 
                 {/* Compact Sourcing Channel Filter Row (推荐池 / 搜索 / 主动沟通) */}

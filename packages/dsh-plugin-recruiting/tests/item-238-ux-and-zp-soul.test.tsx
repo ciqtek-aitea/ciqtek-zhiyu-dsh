@@ -92,8 +92,8 @@ function makeSampleCandidate(): ReviewCandidate {
 // ---------------------------------------------------------------------------
 // 1. Calibration Workbench Left Sidebar Filter Layout
 // ---------------------------------------------------------------------------
-describe('Item #238-1: Calibration sidebar Row 3 & Attachment row layout', () => {
-  it('separates AI decision row from attachment row and enforces whitespace-nowrap shrink-0 across all filter rows', () => {
+describe('Item #238-1: Calibration sidebar 4-row filter layout with single right-aligned 有原件 toggle', () => {
+  it('keeps all 4 rows directly visible, places single 📎 有原件 toggle ml-auto on AI decision row, removes extra 原件 row, and enforces whitespace-nowrap shrink-0', () => {
     const sampleCandidate = makeSampleCandidate()
     const sampleBatch: CaptureBatchView = {
       batchId: 'batch-238',
@@ -140,8 +140,14 @@ describe('Item #238-1: Calibration sidebar Row 3 & Attachment row layout', () =>
       })
     )
 
-    // Row 3 (AI decision) must ONLY contain 全部 | 推荐 | 待核 | 排除 (no attachment buttons)
-    const decisionRowMatch = html.match(
+    // Subfilter row holds AI decision pills (全部 | 推荐 | 待核 | 排除) + single right-aligned 📎 有原件 toggle
+    const subfilterRowMatch = html.match(
+      /<div[^>]*data-testid="subfilter-row"[^>]*>([\s\S]*?)<\/div>\s*<div[^>]*data-testid="source-channel-filter"/
+    )
+    expect(subfilterRowMatch).not.toBeNull()
+    const subfilterRowHtml = subfilterRowMatch![1] ?? ''
+
+    const decisionRowMatch = subfilterRowHtml.match(
       /<div[^>]*data-testid="decision-filter-row"[^>]*>([\s\S]*?)<\/div>/
     )
     expect(decisionRowMatch).not.toBeNull()
@@ -150,46 +156,58 @@ describe('Item #238-1: Calibration sidebar Row 3 & Attachment row layout', () =>
     expect(decisionRowHtml).toContain('推荐')
     expect(decisionRowHtml).toContain('待核')
     expect(decisionRowHtml).toContain('排除')
-    expect(decisionRowHtml).not.toContain('有原件')
-    expect(decisionRowHtml).not.toContain('仅在线')
 
-    // Dedicated single-line Attachment filter row matching 来源 / 人工 style
-    const attRowMatch = html.match(
-      /<div[^>]*data-testid="attachment-filter-row"[^>]*>([\s\S]*?)<\/div>/
+    // Single compact 📎 有原件 toggle button right-aligned (ml-auto) on the same subfilter row
+    const attToggleMatch = subfilterRowHtml.match(
+      /<button[^>]*data-testid="att-filter-has"[^>]*>([\s\S]*?)<\/button>/
     )
-    expect(attRowMatch).not.toBeNull()
-    expect(attRowMatch![0]).toContain('er-source-filter-row')
-    const attRowHtml = attRowMatch![1] ?? ''
-    expect(attRowHtml).toContain('>原件<')
-    expect(attRowHtml).toContain('data-testid="att-filter-all"')
-    expect(attRowHtml).toContain('data-testid="att-filter-has"')
-    expect(attRowHtml).toContain('data-testid="att-filter-online"')
-    expect(attRowHtml).toContain('>全部<')
-    expect(attRowHtml).toContain('>有原件<')
-    expect(attRowHtml).toContain('>仅在线<')
+    expect(attToggleMatch).not.toBeNull()
+    expect(attToggleMatch![0]).toContain('er-att-toggle')
+    expect(attToggleMatch![0]).toContain('ml-auto')
+    expect(attToggleMatch![0]).toContain('whitespace-nowrap')
+    expect(attToggleMatch![0]).toContain('shrink-0')
+    expect(attToggleMatch![1]).toContain('<svg')
+    expect(attToggleMatch![1]).toContain('>有原件<')
 
-    // Attachment row appears after decision row and before source row
+    // Extra 原件 (全部 | 有原件 | 仅在线) row is completely removed from the sidebar
+    expect(html).not.toContain('data-testid="attachment-filter-row"')
+    expect(html).not.toContain('data-testid="att-filter-all"')
+    expect(html).not.toContain('data-testid="att-filter-online"')
+
+    // All 4 rows remain directly visible in exact order: 平台 -> 全部/推荐/待核/排除 + 有原件 -> 来源 -> 人工
+    const platIdx = html.indexOf('aria-label="按渠道筛选"')
     const decIdx = html.indexOf('data-testid="decision-filter-row"')
-    const attIdx = html.indexOf('data-testid="attachment-filter-row"')
+    const attIdx = html.indexOf('data-testid="att-filter-has"')
     const srcIdx = html.indexOf('data-testid="source-channel-filter"')
     const humIdx = html.indexOf('data-testid="human-filter-row"')
-    expect(decIdx).toBeGreaterThan(-1)
+    expect(platIdx).toBeGreaterThan(-1)
+    expect(decIdx).toBeGreaterThan(platIdx)
     expect(attIdx).toBeGreaterThan(decIdx)
     expect(srcIdx).toBeGreaterThan(attIdx)
     expect(humIdx).toBeGreaterThan(srcIdx)
 
-    // Every filter label & button across Platform, Decision, Attachment, Source, Human has whitespace-nowrap shrink-0
-    const filterSection = html.slice(html.indexOf('aria-label="按渠道筛选"'), humIdx + 1200)
+    // Filter section must not contain 仅在线
+    const metaIdx = html.indexOf('er-rail-meta')
+    expect(metaIdx).toBeGreaterThan(humIdx)
+    const filterSection = html.slice(platIdx, metaIdx)
+    expect(filterSection).not.toContain('仅在线')
+
+    // Every filter label & button across all 4 rows has whitespace-nowrap shrink-0
     const buttonTags = filterSection.match(/<button[^>]*>/g) ?? []
-    expect(buttonTags.length).toBeGreaterThanOrEqual(17)
+    expect(buttonTags.length).toBe(18)
     for (const tag of buttonTags) {
-      if (tag.includes('er-seg-btn') || tag.includes('er-mini-pill') || tag.includes('er-source-filter-btn')) {
+      if (
+        tag.includes('er-seg-btn') ||
+        tag.includes('er-mini-pill') ||
+        tag.includes('er-att-toggle') ||
+        tag.includes('er-source-filter-btn')
+      ) {
         expect(tag).toContain('whitespace-nowrap')
         expect(tag).toContain('shrink-0')
       }
     }
     const labelSpans = filterSection.match(/<span[^>]*er-source-filter-label[^>]*>/g) ?? []
-    expect(labelSpans.length).toBeGreaterThanOrEqual(3)
+    expect(labelSpans.length).toBe(2)
     for (const spanTag of labelSpans) {
       expect(spanTag).toContain('whitespace-nowrap')
       expect(spanTag).toContain('shrink-0')
