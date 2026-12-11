@@ -284,7 +284,10 @@ export interface RecruitingApiClient {
   updatePreferences?: (
     patch: Partial<RecruitingPreferencesView>
   ) => Promise<RecruitingPreferencesView>
-  getCommissionStatus?: (verify?: boolean) => Promise<CommissionStatusResponse>
+  getCommissionStatus?: (
+    verify?: boolean,
+    options?: { force?: boolean }
+  ) => Promise<CommissionStatusResponse>
   startCommissionAuth?: (opts?: {
     label?: string
     openBrowser?: boolean
@@ -665,10 +668,10 @@ export function createFetchRecruitingApiClient(
           body: JSON.stringify(patch)
         }
       ),
-    getCommissionStatus: (verify = true) =>
+    getCommissionStatus: (verify = true, options?: { force?: boolean }) =>
       fetchJsonEnvelope<CommissionStatusResponse>(
         fetchImpl,
-        `${prefix}/api/recruiting/commission/status?verify=${verify ? '1' : '0'}`
+        `${prefix}/api/recruiting/commission/status?verify=${verify ? '1' : '0'}${options?.force ? '&force=1' : ''}`
       ),
     startCommissionAuth: (opts = {}) =>
       fetchJsonEnvelope<CommissionAuthFlowView>(

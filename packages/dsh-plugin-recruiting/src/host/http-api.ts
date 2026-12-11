@@ -1973,7 +1973,8 @@ export function createRecruitingHttpRouter(
 
           if (method === 'GET' && cleanPath === '/api/recruiting/commission/status') {
             const verify = req.query?.verify !== '0' && req.query?.verify !== 'false'
-            const status = await mgr.getStatus(verify)
+            const forceRefresh = req.query?.force === '1' || req.query?.force === 'true'
+            const status = await mgr.getStatus(verify, { forceRefresh })
             return jsonOk({ ok: true, data: status, ...status })
           }
 

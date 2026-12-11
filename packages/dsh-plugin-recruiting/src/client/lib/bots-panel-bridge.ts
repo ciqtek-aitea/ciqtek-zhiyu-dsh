@@ -1290,10 +1290,13 @@ export function installBotsPanelCalibrationBridge(
       return Promise.resolve()
     }
     const nowMs = Date.now()
-    if (!force && commissionStatusLoadedAt > 0 && nowMs - commissionStatusLoadedAt < 12_000) {
+    const throttleMs = commissionStatusCache?.keychainGuard?.blocked ? 60_000 : 12_000
+    if (!force && commissionStatusLoadedAt > 0 && nowMs - commissionStatusLoadedAt < throttleMs) {
       return Promise.resolve()
     }
     commissionStatusFetching = true
+    // Background/passive refreshes NEVER pass `{ force: true }` so the host reuses its
+    // in-memory credential cache and keychain circuit breaker without spawning uv/python3.12.
     return options.apiClient
       .getCommissionStatus(true)
       .then((st) => {
@@ -1308,8 +1311,8 @@ export function installBotsPanelCalibrationBridge(
       .catch((err) => {
         if (disposed) return
         commissionStatusLastError = err instanceof Error ? err.message : String(err)
-        // Keep previously known valid cache if present and do NOT advance commissionStatusLoadedAt
-        // so the next poll or window focus retries immediately.
+        // Throttle error retries so transient failures never storm the host on focus/poll.
+        commissionStatusLoadedAt = Date.now()
         renderCommissionHeaderPill()
         renderBadgeAndDots()
       })
@@ -2029,7 +2032,7 @@ export function installBotsPanelCalibrationBridge(
     }
 
     if (options.apiClient.getCommissionStatus) {
-      tasks.push(refreshCommissionStatus(true))
+      tasks.push(refreshCommissionStatus(false))
     }
 
     await Promise.all(tasks)
@@ -2555,10 +2558,13 @@ export function installBotsPanelCalibrationBridge(
   const handleWindowFocusOrVisible = () => {
     if (disposed || !mountedPanel) return
     if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return
+    // Never re-trigger commission probes on window focus while keychain access is circuit-broken
+    // (dismissing a macOS SecurityAgent modal itself returns focus to the Electron window).
+    if (commissionStatusCache?.keychainGuard?.blocked) return
     const nowMs = Date.now()
-    if (nowMs - lastFocusRefreshAt < 3_000) return
+    if (nowMs - lastFocusRefreshAt < 15_000) return
     lastFocusRefreshAt = nowMs
-    void refreshCommissionStatus(true)
+    void refreshCommissionStatus(false)
   }
   window.addEventListener('focus', handleWindowFocusOrVisible)
   document.addEventListener('visibilitychange', handleWindowFocusOrVisible)

@@ -11,6 +11,7 @@ import type {
   CommissionConnectionTone,
   CommissionHorizonLoginFlowView,
   CommissionHorizonStatusView,
+  CommissionKeychainGuardView,
   CommissionPlatformStatusView,
   CommissionPythonRuntimeView,
   CommissionSkillBundleStatusView,
@@ -43,6 +44,12 @@ const DEVICE_FLOW_DEFAULT_EXPIRES_SEC = 300
 const HORIZON_LOGIN_TIMEOUT_MS = 305_000
 const HTTP_TIMEOUT_MS = 10_000
 const DOWNLOAD_TIMEOUT_MS = 120_000
+const PASSIVE_KEYRING_TIMEOUT_MS = 6_000
+const INTERACTIVE_KEYRING_TIMEOUT_MS = 15_000
+const KEYCHAIN_CIRCUIT_BREAKER_COOLDOWN_MS = 10 * 60 * 1000
+const RUNTIME_MISSING_CACHE_TTL_MS = 5 * 60 * 1000
+const KEYCHAIN_BLOCKED_UI_HINT =
+  '系统钥匙串未解锁或已拒绝读取，已暂停后台自动检测；请解锁钥匙串后点击「刷新状态」重试'
 
 const WORKSPACE_SUBDIRS = ['exports', 'drafts', 'reports', 'ledgers'] as const
 
@@ -83,7 +90,7 @@ const FALLBACK_COMMISSION_AGENTS_MD = `# 销售提成专属持续工作区（Sal
 `
 
 const KEYRING_HELPER_PY = `
-import json, sys
+import ctypes, json, sys
 
 try:
     import keyring
@@ -91,13 +98,61 @@ except Exception as exc:
     print(json.dumps({"ok": False, "code": "keyring_unavailable", "message": str(exc)}, ensure_ascii=False))
     sys.exit(2)
 
+def _prepare_macos_non_interactive():
+    if sys.platform != "darwin":
+        return None
+    try:
+        sec = ctypes.cdll.LoadLibrary("/System/Library/Frameworks/Security.framework/Security")
+        set_ui = sec.SecKeychainSetUserInteractionAllowed
+        set_ui.argtypes = [ctypes.c_bool]
+        set_ui.restype = ctypes.c_int32
+        set_ui(False)
+        try:
+            copy_default = sec.SecKeychainCopyDefault
+            copy_default.argtypes = [ctypes.POINTER(ctypes.c_void_p)]
+            copy_default.restype = ctypes.c_int32
+            get_status = sec.SecKeychainGetStatus
+            get_status.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint32)]
+            get_status.restype = ctypes.c_int32
+            kc = ctypes.c_void_p()
+            if copy_default(ctypes.byref(kc)) == 0 and kc.value:
+                try:
+                    st = ctypes.c_uint32(0)
+                    if get_status(kc, ctypes.byref(st)) == 0 and (st.value & 1) == 0:
+                        return "keychain_locked"
+                finally:
+                    try:
+                        cf = ctypes.cdll.LoadLibrary("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation")
+                        cf.CFRelease.argtypes = [ctypes.c_void_p]
+                        cf.CFRelease(kc)
+                    except Exception:
+                        pass
+        except Exception:
+            pass
+    except Exception:
+        pass
+    return None
+
+def _classify_keyring_error(exc):
+    msg = str(exc)
+    low = msg.lower()
+    if any(tok in low for tok in ("-25308", "interaction not allowed", "errsecinteractionnotallowed", "-25293", "errsecauthfailed", "-128", "user canceled", "errsecusercanceled", "keyringlocked", "locked", "denied")):
+        return "keychain_interaction_required"
+    return "keyring_error"
+
 try:
     req = json.loads(sys.stdin.read() or "{}")
     action = req.get("action")
     service = str(req.get("service") or "")
     account = str(req.get("account") or "")
+    non_interactive = bool(req.get("nonInteractive"))
     if not service or not account:
         raise ValueError("missing service or account")
+    if non_interactive and action == "get":
+        lock_code = _prepare_macos_non_interactive()
+        if lock_code:
+            print(json.dumps({"ok": False, "code": lock_code, "message": "macOS login keychain is locked"}, ensure_ascii=False))
+            sys.exit(3)
     if action == "get":
         raw = keyring.get_password(service, account)
         print(json.dumps({"ok": True, "value": raw}, ensure_ascii=False))
@@ -115,7 +170,7 @@ try:
     else:
         raise ValueError(f"unsupported action: {action}")
 except Exception as exc:
-    print(json.dumps({"ok": False, "code": "keyring_error", "message": str(exc)}, ensure_ascii=False))
+    print(json.dumps({"ok": False, "code": _classify_keyring_error(exc), "message": str(exc)}, ensure_ascii=False))
     sys.exit(1)
 `
 
@@ -163,6 +218,78 @@ interface PrefetchedCommissionCredential {
   loaded: true
   cred: StoredCommissionKeyringEntry | null
   error?: unknown
+  keychainBlocked?: boolean
+}
+
+interface CachedCommissionCredentialEntry {
+  loadedAt: number
+  cred: StoredCommissionKeyringEntry | null
+}
+
+interface CachedHorizonStatusSnapshot {
+  loadedAt: number
+  scriptInstalled: boolean
+  clientId: string
+  authorized: boolean
+  absoluteExpiresAt: string | null
+  accessExpiresAt: number | null
+  persistent: boolean
+}
+
+interface KeychainCircuitBreakerState {
+  trippedAt: number
+  expiresAt: number
+  code: string
+  reason: string
+}
+
+export interface CommissionGetStatusOptions {
+  forceRefresh?: boolean
+}
+
+function classifyKeychainAccessFailure(err: unknown): {
+  isKeychainFailure: boolean
+  code: string
+  reason: string
+} {
+  const rawCode = err instanceof CommissionRuntimeError ? err.code : ''
+  const rawMsg = err instanceof Error ? redactSecrets(err.message) : String(err)
+  const low = rawMsg.toLowerCase()
+  const knownCodes = new Set([
+    'COMMAND_TIMEOUT',
+    'KEYCHAIN_LOCKED',
+    'KEYCHAIN_INTERACTION_REQUIRED',
+    'KEYRING_READ_FAILED'
+  ])
+  if (knownCodes.has(rawCode)) {
+    return { isKeychainFailure: true, code: rawCode, reason: rawMsg }
+  }
+  const patterns = [
+    'keychain_locked',
+    'keychain_interaction_required',
+    'errsecinteractionnotallowed',
+    '-25308',
+    '-25293',
+    '-128',
+    'errsecauthfailed',
+    'errsecusercanceled',
+    'user interaction is not allowed',
+    'keychain is locked',
+    "can't get password from keychain",
+    'keyringlocked',
+    'keyring_error',
+    'seckeychain',
+    '执行超时',
+    '钥匙串'
+  ]
+  if (patterns.some((p) => low.includes(p))) {
+    return {
+      isKeychainFailure: true,
+      code: rawCode || 'KEYCHAIN_ACCESS_DENIED',
+      reason: rawMsg
+    }
+  }
+  return { isKeychainFailure: false, code: rawCode || 'UNKNOWN_ERROR', reason: rawMsg }
 }
 
 export interface CommissionCommandResult {
@@ -244,6 +371,8 @@ export interface CommissionRuntimeManagerOptions {
   openExternalUrl?: (url: string) => Promise<void>
   openDirectoryInOs?: (dirPath: string) => Promise<void>
   pollIntervalMs?: number
+  keychainCooldownMs?: number
+  passiveKeyringTimeoutMs?: number
   now?: () => number
 }
 
@@ -297,24 +426,42 @@ function defaultCommandExecutor(
   } = {}
 ): Promise<CommissionCommandResult> {
   return new Promise((resolve, reject) => {
+    const useProcessGroup = process.platform !== 'win32'
     const child = spawn(command, [...args], {
       cwd: options.cwd,
       env: { ...process.env, ...(options.env ?? {}) },
-      stdio: ['pipe', 'pipe', 'pipe']
+      stdio: ['pipe', 'pipe', 'pipe'],
+      ...(useProcessGroup ? { detached: true } : {})
     })
     let stdout = ''
     let stderr = ''
     let settled = false
+    let killTimer: ReturnType<typeof setTimeout> | null = null
+    const terminateChild = (signal: NodeJS.Signals) => {
+      if (useProcessGroup && typeof child.pid === 'number' && child.pid > 0) {
+        try {
+          process.kill(-child.pid, signal)
+          return
+        } catch {
+          // fallback to direct child signal
+        }
+      }
+      try {
+        child.kill(signal)
+      } catch {
+        // ignore
+      }
+    }
     const timer =
       options.timeoutMs && options.timeoutMs > 0
         ? setTimeout(() => {
             if (settled) return
             settled = true
-            try {
-              child.kill('SIGTERM')
-            } catch {
-              // ignore
-            }
+            terminateChild('SIGTERM')
+            killTimer = setTimeout(() => {
+              terminateChild('SIGKILL')
+            }, 1_500)
+            killTimer.unref?.()
             reject(new CommissionRuntimeError('COMMAND_TIMEOUT', `执行超时：${command}`, 504))
           }, options.timeoutMs)
         : null
@@ -329,12 +476,14 @@ function defaultCommandExecutor(
       stderr += chunk
     })
     child.on('error', (err) => {
+      if (killTimer) clearTimeout(killTimer)
       if (settled) return
       settled = true
       if (timer) clearTimeout(timer)
       reject(err)
     })
     child.on('close', (code) => {
+      if (killTimer) clearTimeout(killTimer)
       if (settled) return
       settled = true
       if (timer) clearTimeout(timer)
@@ -432,10 +581,19 @@ export class CommissionRuntimeManager {
   private readonly openExternalUrl: (url: string) => Promise<void>
   private readonly openDirectoryInOs: (dirPath: string) => Promise<void>
   private readonly pollIntervalMs: number
+  private readonly keychainCooldownMs: number
+  private readonly passiveKeyringTimeoutMs: number
   private readonly now: () => number
   private readonly domainResolver: BotsDomainResolver
 
   private cachedRuntime: { checkedAt: number; view: CommissionPythonRuntimeView } | null = null
+  private runtimeDetectInFlight: Promise<CommissionPythonRuntimeView> | null = null
+  private cachedCommissionCred: CachedCommissionCredentialEntry | null = null
+  private commissionCredInFlight: Promise<StoredCommissionKeyringEntry | null> | null = null
+  private cachedHorizonSnapshot: CachedHorizonStatusSnapshot | null = null
+  private horizonProbeInFlight: Promise<CachedHorizonStatusSnapshot> | null = null
+  private keychainBreaker: KeychainCircuitBreakerState | null = null
+  private statusInFlight = new Map<string, Promise<CommissionStatusResponse>>()
   private activeAuthFlow: CommissionAuthFlowView | null = null
   private activeAuthAbort: AbortController | null = null
   private activeHorizonFlow: CommissionHorizonLoginFlowView | null = null
@@ -462,8 +620,81 @@ export class CommissionRuntimeManager {
     this.openExternalUrl = options.openExternalUrl ?? defaultOpenExternalUrl
     this.openDirectoryInOs = options.openDirectoryInOs ?? defaultOpenDirectoryInOs
     this.pollIntervalMs = Math.max(20, options.pollIntervalMs ?? DEVICE_FLOW_POLL_INTERVAL_MS)
+    this.keychainCooldownMs = Math.max(
+      1_000,
+      options.keychainCooldownMs ?? KEYCHAIN_CIRCUIT_BREAKER_COOLDOWN_MS
+    )
+    this.passiveKeyringTimeoutMs = Math.max(
+      500,
+      options.passiveKeyringTimeoutMs ?? PASSIVE_KEYRING_TIMEOUT_MS
+    )
     this.now = options.now ?? Date.now
     this.domainResolver = new BotsDomainResolver({ dshHome: this.dshHome })
+  }
+
+  private getActiveKeychainBreaker(nowMs = this.now()): KeychainCircuitBreakerState | null {
+    if (!this.keychainBreaker) return null
+    if (nowMs >= this.keychainBreaker.expiresAt) {
+      this.keychainBreaker = null
+      return null
+    }
+    return this.keychainBreaker
+  }
+
+  private tripKeychainBreaker(code: string, reason: string): void {
+    const nowMs = this.now()
+    this.keychainBreaker = {
+      trippedAt: nowMs,
+      expiresAt: nowMs + this.keychainCooldownMs,
+      code,
+      reason: redactSecrets(reason)
+    }
+  }
+
+  private clearKeychainBreaker(): void {
+    this.keychainBreaker = null
+  }
+
+  private invalidateCredentialCache(
+    options: {
+      commission?: boolean
+      horizon?: boolean
+      runtime?: boolean
+      clearBreaker?: boolean
+    } = {}
+  ): void {
+    if (options.commission !== false) {
+      this.cachedCommissionCred = null
+    }
+    if (options.horizon !== false) {
+      this.cachedHorizonSnapshot = null
+    }
+    if (options.runtime) {
+      this.cachedRuntime = null
+    }
+    if (options.clearBreaker !== false) {
+      this.keychainBreaker = null
+    }
+  }
+
+  private buildKeychainGuardView(nowMs = this.now()): CommissionKeychainGuardView {
+    const breaker = this.getActiveKeychainBreaker(nowMs)
+    if (!breaker) {
+      return {
+        blocked: false,
+        code: null,
+        reason: null,
+        trippedAt: null,
+        retryAfter: null
+      }
+    }
+    return {
+      blocked: true,
+      code: breaker.code,
+      reason: breaker.reason,
+      trippedAt: new Date(breaker.trippedAt).toISOString(),
+      retryAfter: new Date(breaker.expiresAt).toISOString()
+    }
   }
 
   getDomainResolver(): BotsDomainResolver {
@@ -497,11 +728,77 @@ export class CommissionRuntimeManager {
 
   async detectPythonRuntime(force = false): Promise<CommissionPythonRuntimeView> {
     const nowMs = this.now()
-    if (!force && this.cachedRuntime && nowMs - this.cachedRuntime.checkedAt < 30_000) {
-      return this.cachedRuntime.view
+    if (!force && this.cachedRuntime) {
+      if (
+        this.cachedRuntime.view.available ||
+        nowMs - this.cachedRuntime.checkedAt < RUNTIME_MISSING_CACHE_TTL_MS
+      ) {
+        return this.cachedRuntime.view
+      }
     }
 
+    if (this.runtimeDetectInFlight) {
+      if (!force) {
+        return this.runtimeDetectInFlight
+      }
+      await this.runtimeDetectInFlight.catch(() => undefined)
+    }
+
+    const run = this.probePythonRuntime()
+    this.runtimeDetectInFlight = run
+    try {
+      return await run
+    } finally {
+      if (this.runtimeDetectInFlight === run) {
+        this.runtimeDetectInFlight = null
+      }
+    }
+  }
+
+  private async probePythonRuntime(): Promise<CommissionPythonRuntimeView> {
+    const nowMs = this.now()
     const env = buildPythonPathEnv(this.homeDir)
+    const probePythonBinary = async (pyCmd: string): Promise<CommissionPythonRuntimeView | null> => {
+      if (pyCmd !== 'python3.12' && pyCmd !== 'python3' && !fsSync.existsSync(pyCmd)) return null
+      try {
+        const res = await this.commandExecutor(
+          pyCmd,
+          [
+            '-c',
+            'import sys, keyring; assert sys.version_info >= (3, 12); print(f"{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}")'
+          ],
+          { timeoutMs: 8_000, env }
+        )
+        if (res.exitCode === 0) {
+          const ver = res.stdout.trim().split(/\r?\n/).pop()?.trim() || '3.12+'
+          const view: CommissionPythonRuntimeView = {
+            available: true,
+            mode: 'python',
+            command: pyCmd,
+            pythonVersion: ver,
+            hasKeyring: true,
+            detail: `使用固定 Python ${ver} + keyring 运行时`
+          }
+          this.cachedRuntime = { checkedAt: nowMs, view }
+          return view
+        }
+      } catch {
+        // try next candidate
+      }
+      return null
+    }
+
+    // Prefer dedicated fixed commission Python binaries first (avoids ephemeral uv build/venv binary ACL churn on macOS).
+    const dedicatedPyCandidates = [
+      process.env.DSH_COMMISSION_PYTHON_BIN,
+      path.join(this.homeDir, '.local', 'share', 'zhiyu-commission', 'venv', 'bin', 'python')
+    ].filter((v): v is string => Boolean(v && v.trim()))
+
+    for (const pyCmd of dedicatedPyCandidates) {
+      const hit = await probePythonBinary(pyCmd)
+      if (hit) return hit
+    }
+
     const pluginVendorUv = path.resolve(__dirname, '../../../vendor/commission-runtime/uv')
     const uvCandidates = [
       process.env.DSH_COMMISSION_UV_BIN,
@@ -549,9 +846,7 @@ export class CommissionRuntimeManager {
       }
     }
 
-    const pyCandidates = [
-      process.env.DSH_COMMISSION_PYTHON_BIN,
-      path.join(this.homeDir, '.local', 'share', 'zhiyu-commission', 'venv', 'bin', 'python'),
+    const fallbackPyCandidates = [
       path.join(this.homeDir, '.local', 'bin', 'python3.12'),
       '/opt/homebrew/bin/python3.12',
       '/usr/local/bin/python3.12',
@@ -559,33 +854,9 @@ export class CommissionRuntimeManager {
       'python3'
     ].filter((v): v is string => Boolean(v && v.trim()))
 
-    for (const pyCmd of pyCandidates) {
-      if (pyCmd !== 'python3.12' && pyCmd !== 'python3' && !fsSync.existsSync(pyCmd)) continue
-      try {
-        const res = await this.commandExecutor(
-          pyCmd,
-          [
-            '-c',
-            'import sys, keyring; assert sys.version_info >= (3, 12); print(f"{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}")'
-          ],
-          { timeoutMs: 8_000, env }
-        )
-        if (res.exitCode === 0) {
-          const ver = res.stdout.trim().split(/\r?\n/).pop()?.trim() || '3.12+'
-          const view: CommissionPythonRuntimeView = {
-            available: true,
-            mode: 'python',
-            command: pyCmd,
-            pythonVersion: ver,
-            hasKeyring: true,
-            detail: `使用 Python ${ver} + keyring 运行时`
-          }
-          this.cachedRuntime = { checkedAt: nowMs, view }
-          return view
-        }
-      } catch {
-        // try next candidate
-      }
+    for (const pyCmd of fallbackPyCandidates) {
+      const hit = await probePythonBinary(pyCmd)
+      if (hit) return hit
     }
 
     const missing: CommissionPythonRuntimeView = {
@@ -659,21 +930,41 @@ export class CommissionRuntimeManager {
   private async keyringGet(
     runtime: CommissionPythonRuntimeView,
     service: string,
-    account: string
+    account: string,
+    options: { nonInteractive?: boolean; timeoutMs?: number } = {}
   ): Promise<string | null> {
-    const res = await this.runInlinePython(runtime, KEYRING_HELPER_PY, {
-      action: 'get',
-      service,
-      account
-    })
-    const parsed = parseJsonSafe<{ ok?: boolean; value?: string | null; message?: string }>(
-      res.stdout.trim()
+    const nonInteractive = Boolean(options.nonInteractive)
+    const timeoutMs =
+      options.timeoutMs ??
+      (nonInteractive ? this.passiveKeyringTimeoutMs : INTERACTIVE_KEYRING_TIMEOUT_MS)
+    const res = await this.runInlinePython(
+      runtime,
+      KEYRING_HELPER_PY,
+      {
+        action: 'get',
+        service,
+        account,
+        nonInteractive
+      },
+      timeoutMs
     )
+    const parsed = parseJsonSafe<{
+      ok?: boolean
+      code?: string
+      value?: string | null
+      message?: string
+    }>(res.stdout.trim())
     if (res.exitCode !== 0 || !parsed?.ok) {
+      const errCode =
+        parsed?.code === 'keychain_locked'
+          ? 'KEYCHAIN_LOCKED'
+          : parsed?.code === 'keychain_interaction_required'
+            ? 'KEYCHAIN_INTERACTION_REQUIRED'
+            : 'KEYRING_READ_FAILED'
       throw new CommissionRuntimeError(
-        'KEYRING_READ_FAILED',
+        errCode,
         `读取系统钥匙串失败：${parsed?.message || res.stderr.trim() || `exit ${res.exitCode}`}`,
-        500
+        errCode === 'KEYRING_READ_FAILED' ? 500 : 423
       )
     }
     return typeof parsed.value === 'string' && parsed.value.length > 0 ? parsed.value : null
@@ -725,7 +1016,8 @@ export class CommissionRuntimeManager {
   }
 
   private async readCommissionCredential(
-    runtime: CommissionPythonRuntimeView
+    runtime: CommissionPythonRuntimeView,
+    options: { interactive?: boolean; forceRefresh?: boolean } = {}
   ): Promise<StoredCommissionKeyringEntry | null> {
     const envToken = process.env.COMMISSION_AGENT_TOKEN?.trim()
     if (envToken) {
@@ -738,37 +1030,83 @@ export class CommissionRuntimeManager {
         token: envToken
       }
     }
-    const raw = await this.keyringGet(runtime, COMMISSION_KEYRING_SERVICE, this.origin)
-    if (!raw) return null
-    const parsed = parseJsonSafe<Record<string, unknown>>(raw)
-    if (parsed && typeof parsed.token === 'string' && parsed.token.trim()) {
-      return {
-        authorizedAt: typeof parsed.authorizedAt === 'string' ? parsed.authorizedAt : null,
-        expiresAt: typeof parsed.expiresAt === 'string' ? parsed.expiresAt : null,
-        label: typeof parsed.label === 'string' ? parsed.label : null,
-        origin: typeof parsed.origin === 'string' ? parsed.origin : this.origin,
-        owner: typeof parsed.owner === 'string' ? parsed.owner : null,
-        token: parsed.token.trim()
+
+    const interactive = Boolean(options.interactive)
+    const forceRefresh = Boolean(options.forceRefresh)
+
+    if (!forceRefresh && this.cachedCommissionCred) {
+      return this.cachedCommissionCred.cred
+    }
+
+    if (!interactive && !forceRefresh) {
+      const breaker = this.getActiveKeychainBreaker()
+      if (breaker) {
+        throw new CommissionRuntimeError(breaker.code, breaker.reason, 423)
       }
     }
-    // Defensive fallback if an older/external tool stored a raw token string
-    if (raw.trim().length >= 16 && !raw.trim().startsWith('{')) {
-      return {
-        authorizedAt: null,
-        expiresAt: null,
-        label: null,
-        origin: this.origin,
-        owner: null,
-        token: raw.trim()
+
+    if (this.commissionCredInFlight) {
+      if (!forceRefresh) {
+        return this.commissionCredInFlight
+      }
+      await this.commissionCredInFlight.catch(() => undefined)
+    }
+
+    const probe = (async (): Promise<StoredCommissionKeyringEntry | null> => {
+      try {
+        const raw = await this.keyringGet(runtime, COMMISSION_KEYRING_SERVICE, this.origin, {
+          nonInteractive: !interactive
+        })
+        let entry: StoredCommissionKeyringEntry | null = null
+        if (raw) {
+          const parsed = parseJsonSafe<Record<string, unknown>>(raw)
+          if (parsed && typeof parsed.token === 'string' && parsed.token.trim()) {
+            entry = {
+              authorizedAt: typeof parsed.authorizedAt === 'string' ? parsed.authorizedAt : null,
+              expiresAt: typeof parsed.expiresAt === 'string' ? parsed.expiresAt : null,
+              label: typeof parsed.label === 'string' ? parsed.label : null,
+              origin: typeof parsed.origin === 'string' ? parsed.origin : this.origin,
+              owner: typeof parsed.owner === 'string' ? parsed.owner : null,
+              token: parsed.token.trim()
+            }
+          } else if (raw.trim().length >= 16 && !raw.trim().startsWith('{')) {
+            // Defensive fallback if an older/external tool stored a raw token string
+            entry = {
+              authorizedAt: null,
+              expiresAt: null,
+              label: null,
+              origin: this.origin,
+              owner: null,
+              token: raw.trim()
+            }
+          }
+        }
+        this.cachedCommissionCred = { loadedAt: this.now(), cred: entry }
+        return entry
+      } catch (err) {
+        const failure = classifyKeychainAccessFailure(err)
+        if (failure.isKeychainFailure) {
+          this.tripKeychainBreaker(failure.code, failure.reason)
+        }
+        throw err
+      }
+    })()
+
+    this.commissionCredInFlight = probe
+    try {
+      return await probe
+    } finally {
+      if (this.commissionCredInFlight === probe) {
+        this.commissionCredInFlight = null
       }
     }
-    return null
   }
 
   private async writeCommissionCredential(
     runtime: CommissionPythonRuntimeView,
     entry: { token: string; owner: string | null; expiresAt: string | null; label?: string }
   ): Promise<void> {
+    this.clearKeychainBreaker()
     const hostname = os.hostname().slice(0, 36)
     const payload = {
       authorizedAt: formatLocalNaiveIso(this.now()),
@@ -781,6 +1119,7 @@ export class CommissionRuntimeManager {
     // Sorted keys + compact UTF-8 JSON matching `commission_platform.py` byte-for-byte
     const serialized = JSON.stringify(payload)
     await this.keyringSet(runtime, COMMISSION_KEYRING_SERVICE, this.origin, serialized)
+    this.invalidateCredentialCache({ commission: true, horizon: false, clearBreaker: true })
   }
 
   // --------------------------------------------------------------------------
@@ -1010,11 +1349,12 @@ export class CommissionRuntimeManager {
         cred = await this.readCommissionCredential(runtime)
       }
     } catch (err) {
-      const msg = err instanceof Error ? redactSecrets(err.message) : String(err)
+      const failure = classifyKeychainAccessFailure(err)
+      const isBlocked = Boolean(prefetchedCred?.keychainBlocked) || failure.isKeychainFailure
       return {
         origin: this.origin,
         state: 'error',
-        tone: 'red',
+        tone: isBlocked ? 'amber' : 'red',
         connected: false,
         ownerName: null,
         userId: null,
@@ -1025,8 +1365,8 @@ export class CommissionRuntimeManager {
         daysRemaining: null,
         authorizedAt: null,
         remoteVerified: false,
-        remoteError: msg,
-        message: `读取系统钥匙串失败：${msg}`,
+        remoteError: failure.reason,
+        message: isBlocked ? KEYCHAIN_BLOCKED_UI_HINT : `读取系统钥匙串失败：${failure.reason}`,
         activeAuthFlow: this.activeAuthFlow
       }
     }
@@ -1223,6 +1563,7 @@ export class CommissionRuntimeManager {
   async startPlatformAuth(
     options: { label?: string; openBrowser?: boolean } = {}
   ): Promise<CommissionAuthFlowView> {
+    this.clearKeychainBreaker()
     const runtime = await this.detectPythonRuntime()
     if (!runtime.available) {
       throw new CommissionRuntimeError('PYTHON_RUNTIME_MISSING', runtime.detail, 503)
@@ -1408,11 +1749,13 @@ export class CommissionRuntimeManager {
 
   async logoutPlatform(): Promise<{ cleared: boolean }> {
     this.cancelPlatformAuth()
+    this.clearKeychainBreaker()
     const runtime = await this.detectPythonRuntime()
     if (!runtime.available) {
       throw new CommissionRuntimeError('PYTHON_RUNTIME_MISSING', runtime.detail, 503)
     }
     const deleted = await this.keyringDelete(runtime, COMMISSION_KEYRING_SERVICE, this.origin)
+    this.invalidateCredentialCache({ commission: true, horizon: false, clearBreaker: true })
     this.activeAuthFlow = null
     return { cleared: deleted }
   }
@@ -1447,8 +1790,78 @@ export class CommissionRuntimeManager {
     return { scriptPath, manifestPath, exists, clientId }
   }
 
+  private buildHorizonStatusFromSnapshot(
+    snapshot: CachedHorizonStatusSnapshot,
+    nowMs: number
+  ): CommissionHorizonStatusView {
+    if (!snapshot.authorized) {
+      return {
+        origin: this.horizonOrigin,
+        clientId: snapshot.clientId,
+        state: 'disconnected',
+        tone: 'red',
+        connected: false,
+        scriptInstalled: snapshot.scriptInstalled,
+        absoluteExpiresAt: null,
+        accessExpiresAt: null,
+        daysRemaining: null,
+        persistent: false,
+        message: snapshot.scriptInstalled
+          ? '尚未连接 Horizon，点击「连接 Horizon」完成授权后即可只读取数'
+          : '尚未连接 Horizon（请先授权销售提成中台并拉取一体化技能包后再连接）',
+        activeLoginFlow: this.activeHorizonFlow
+      }
+    }
+
+    // Per contract: evaluate overall authorization strictly by `absolute_expires_at`
+    // (short-lived `access_expires_at` auto-refreshes on next business call).
+    const days = computeDaysRemaining(snapshot.absoluteExpiresAt, nowMs)
+    const isExpired = days !== null && days <= 0
+    const isExpiring = !isExpired && days !== null && days <= EXPIRING_SOON_DAYS
+    const tone: CommissionConnectionTone = isExpired ? 'red' : isExpiring ? 'amber' : 'green'
+
+    return {
+      origin: this.horizonOrigin,
+      clientId: snapshot.clientId,
+      state: isExpired ? 'expired' : isExpiring ? 'expiring_soon' : 'connected',
+      tone,
+      connected: !isExpired,
+      scriptInstalled: snapshot.scriptInstalled,
+      absoluteExpiresAt: snapshot.absoluteExpiresAt,
+      accessExpiresAt: snapshot.accessExpiresAt,
+      daysRemaining: days,
+      persistent: snapshot.persistent,
+      message: isExpired
+        ? 'Horizon 授权已到期，请点击「重新授权」'
+        : isExpiring
+          ? `Horizon 已连接，授权将于 ${days} 天内到期，建议及时续签`
+          : `Horizon 已连接${days !== null ? `（剩余 ${days} 天）` : ''}`,
+      activeLoginFlow: this.activeHorizonFlow
+    }
+  }
+
+  private buildHorizonKeychainBlockedStatus(
+    horizonPaths: ReturnType<CommissionRuntimeManager['getHorizonScriptPaths']>
+  ): CommissionHorizonStatusView {
+    return {
+      origin: this.horizonOrigin,
+      clientId: horizonPaths.clientId,
+      state: 'error',
+      tone: 'amber',
+      connected: false,
+      scriptInstalled: horizonPaths.exists,
+      absoluteExpiresAt: null,
+      accessExpiresAt: null,
+      daysRemaining: null,
+      persistent: false,
+      message: KEYCHAIN_BLOCKED_UI_HINT,
+      activeLoginFlow: this.activeHorizonFlow
+    }
+  }
+
   async getHorizonStatus(
-    runtime: CommissionPythonRuntimeView
+    runtime: CommissionPythonRuntimeView,
+    options: { interactive?: boolean; forceRefresh?: boolean } = {}
   ): Promise<CommissionHorizonStatusView> {
     const horizonPaths = this.getHorizonScriptPaths()
     if (!runtime.available) {
@@ -1469,7 +1882,52 @@ export class CommissionRuntimeManager {
     }
 
     const nowMs = this.now()
-    try {
+    const interactive = Boolean(options.interactive)
+    const forceRefresh = Boolean(options.forceRefresh)
+
+    if (
+      !forceRefresh &&
+      this.cachedHorizonSnapshot &&
+      this.cachedHorizonSnapshot.scriptInstalled === horizonPaths.exists &&
+      this.cachedHorizonSnapshot.clientId === horizonPaths.clientId
+    ) {
+      return this.buildHorizonStatusFromSnapshot(this.cachedHorizonSnapshot, nowMs)
+    }
+
+    if (!interactive && !forceRefresh && this.getActiveKeychainBreaker(nowMs)) {
+      return this.buildHorizonKeychainBlockedStatus(horizonPaths)
+    }
+
+    if (this.horizonProbeInFlight) {
+      if (!forceRefresh) {
+        try {
+          const snap = await this.horizonProbeInFlight
+          return this.buildHorizonStatusFromSnapshot(snap, this.now())
+        } catch (err) {
+          const failure = classifyKeychainAccessFailure(err)
+          return failure.isKeychainFailure
+            ? this.buildHorizonKeychainBlockedStatus(horizonPaths)
+            : {
+                origin: this.horizonOrigin,
+                clientId: horizonPaths.clientId,
+                state: 'error',
+                tone: 'red',
+                connected: false,
+                scriptInstalled: horizonPaths.exists,
+                absoluteExpiresAt: null,
+                accessExpiresAt: null,
+                daysRemaining: null,
+                persistent: false,
+                message: `Horizon 连接态检查异常：${failure.reason}`,
+                activeLoginFlow: this.activeHorizonFlow
+              }
+        }
+      }
+      await this.horizonProbeInFlight.catch(() => undefined)
+    }
+
+    const timeoutMs = interactive ? INTERACTIVE_KEYRING_TIMEOUT_MS : this.passiveKeyringTimeoutMs
+    const probe = (async (): Promise<CachedHorizonStatusSnapshot> => {
       let authorized = false
       let absoluteExpiresAt: string | null = null
       let accessExpiresAt: number | null = null
@@ -1477,7 +1935,12 @@ export class CommissionRuntimeManager {
 
       if (horizonPaths.exists) {
         // Strictly invoke unmodified `horizon_runtime.py auth status` (pure local keyring read, 0 network)
-        const res = await this.runSkillScript(runtime, horizonPaths.scriptPath, ['auth', 'status'])
+        const res = await this.runSkillScript(
+          runtime,
+          horizonPaths.scriptPath,
+          ['auth', 'status'],
+          timeoutMs
+        )
         const parsed = parseJsonSafe<{
           status?: string
           authorized?: boolean
@@ -1506,7 +1969,10 @@ export class CommissionRuntimeManager {
         persistent = Boolean(parsed?.persistent)
       } else {
         // Fallback read-only keyring inspection when Skill bundle is not yet downloaded
-        const raw = await this.keyringGet(runtime, HORIZON_KEYRING_SERVICE, horizonPaths.clientId)
+        const raw = await this.keyringGet(runtime, HORIZON_KEYRING_SERVICE, horizonPaths.clientId, {
+          nonInteractive: !interactive,
+          timeoutMs
+        })
         if (raw) {
           const parsed = parseJsonSafe<StoredHorizonKeyringEntry>(raw)
           if (parsed && (parsed.access_token || parsed.refresh_token)) {
@@ -1524,52 +1990,29 @@ export class CommissionRuntimeManager {
         }
       }
 
-      if (!authorized) {
-        return {
-          origin: this.horizonOrigin,
-          clientId: horizonPaths.clientId,
-          state: 'disconnected',
-          tone: 'red',
-          connected: false,
-          scriptInstalled: horizonPaths.exists,
-          absoluteExpiresAt: null,
-          accessExpiresAt: null,
-          daysRemaining: null,
-          persistent: false,
-          message: horizonPaths.exists
-            ? '尚未连接 Horizon，点击「连接 Horizon」完成授权后即可只读取数'
-            : '尚未连接 Horizon（请先授权销售提成中台并拉取一体化技能包后再连接）',
-          activeLoginFlow: this.activeHorizonFlow
-        }
-      }
-
-      // Per contract: evaluate overall authorization strictly by `absolute_expires_at`
-      // (short-lived `access_expires_at` auto-refreshes on next business call).
-      const days = computeDaysRemaining(absoluteExpiresAt, nowMs)
-      const isExpired = days !== null && days <= 0
-      const isExpiring = !isExpired && days !== null && days <= EXPIRING_SOON_DAYS
-      const tone: CommissionConnectionTone = isExpired ? 'red' : isExpiring ? 'amber' : 'green'
-
-      return {
-        origin: this.horizonOrigin,
-        clientId: horizonPaths.clientId,
-        state: isExpired ? 'expired' : isExpiring ? 'expiring_soon' : 'connected',
-        tone,
-        connected: !isExpired,
+      const snapshot: CachedHorizonStatusSnapshot = {
+        loadedAt: this.now(),
         scriptInstalled: horizonPaths.exists,
+        clientId: horizonPaths.clientId,
+        authorized,
         absoluteExpiresAt,
         accessExpiresAt,
-        daysRemaining: days,
-        persistent,
-        message: isExpired
-          ? 'Horizon 授权已到期，请点击「重新授权」'
-          : isExpiring
-            ? `Horizon 已连接，授权将于 ${days} 天内到期，建议及时续签`
-            : `Horizon 已连接${days !== null ? `（剩余 ${days} 天）` : ''}`,
-        activeLoginFlow: this.activeHorizonFlow
+        persistent
       }
+      this.cachedHorizonSnapshot = snapshot
+      return snapshot
+    })()
+
+    this.horizonProbeInFlight = probe
+    try {
+      const snapshot = await probe
+      return this.buildHorizonStatusFromSnapshot(snapshot, this.now())
     } catch (err) {
-      const msg = err instanceof Error ? redactSecrets(err.message) : String(err)
+      const failure = classifyKeychainAccessFailure(err)
+      if (failure.isKeychainFailure) {
+        this.tripKeychainBreaker(failure.code, failure.reason)
+        return this.buildHorizonKeychainBlockedStatus(horizonPaths)
+      }
       return {
         origin: this.horizonOrigin,
         clientId: horizonPaths.clientId,
@@ -1581,13 +2024,18 @@ export class CommissionRuntimeManager {
         accessExpiresAt: null,
         daysRemaining: null,
         persistent: false,
-        message: `Horizon 连接态检查异常：${msg}`,
+        message: `Horizon 连接态检查异常：${failure.reason}`,
         activeLoginFlow: this.activeHorizonFlow
+      }
+    } finally {
+      if (this.horizonProbeInFlight === probe) {
+        this.horizonProbeInFlight = null
       }
     }
   }
 
   async startHorizonLogin(): Promise<CommissionHorizonLoginFlowView> {
+    this.clearKeychainBreaker()
     const runtime = await this.detectPythonRuntime()
     if (!runtime.available || !runtime.command) {
       throw new CommissionRuntimeError('PYTHON_RUNTIME_MISSING', runtime.detail, 503)
@@ -1625,6 +2073,7 @@ export class CommissionRuntimeManager {
           if (this.activeHorizonFlow?.flowId !== flow.flowId) return
           const parsed = parseJsonSafe<{ status?: string; message?: string }>(res.stdout.trim())
           if (res.exitCode === 0 && parsed?.status !== 'error') {
+            this.invalidateCredentialCache({ commission: false, horizon: true, clearBreaker: true })
             this.activeHorizonFlow = {
               ...flow,
               state: 'approved',
@@ -1690,6 +2139,7 @@ export class CommissionRuntimeManager {
       }
       const parsed = parseJsonSafe<{ status?: string; message?: string }>(stdout.trim())
       if (code === 0 && parsed?.status !== 'error') {
+        this.invalidateCredentialCache({ commission: false, horizon: true, clearBreaker: true })
         this.activeHorizonFlow = {
           ...flow,
           state: 'approved',
@@ -1743,6 +2193,7 @@ export class CommissionRuntimeManager {
 
   async logoutHorizon(): Promise<{ cleared: boolean }> {
     this.cancelHorizonLogin()
+    this.clearKeychainBreaker()
     const runtime = await this.detectPythonRuntime()
     if (!runtime.available) {
       throw new CommissionRuntimeError('PYTHON_RUNTIME_MISSING', runtime.detail, 503)
@@ -1757,10 +2208,12 @@ export class CommissionRuntimeManager {
           500
         )
       }
+      this.invalidateCredentialCache({ commission: false, horizon: true, clearBreaker: true })
       this.activeHorizonFlow = null
       return { cleared: true }
     }
     const deleted = await this.keyringDelete(runtime, HORIZON_KEYRING_SERVICE, horizonPaths.clientId)
+    this.invalidateCredentialCache({ commission: false, horizon: true, clearBreaker: true })
     this.activeHorizonFlow = null
     return { cleared: deleted }
   }
@@ -1924,12 +2377,13 @@ export class CommissionRuntimeManager {
   }
 
   private async executeSkillBundleUpdate(): Promise<CommissionSkillUpdateResult> {
+    this.clearKeychainBreaker()
     const runtime = await this.detectPythonRuntime()
     if (!runtime.available) {
       throw new CommissionRuntimeError('PYTHON_RUNTIME_MISSING', runtime.detail, 503)
     }
 
-    const cred = await this.readCommissionCredential(runtime)
+    const cred = await this.readCommissionCredential(runtime, { interactive: true })
     if (!cred) {
       throw new CommissionRuntimeError(
         'COMMISSION_AUTH_REQUIRED',
@@ -2164,6 +2618,7 @@ export class CommissionRuntimeManager {
       }
 
       // 6. Best-effort link skill onto existing Commission Bot if present
+      this.invalidateCredentialCache({ commission: false, horizon: true, clearBreaker: true })
       let botSkillLinked = false
       const existingBot = this.domainResolver.findPrimaryCommissionBot()
       if (existingBot) {
@@ -2498,33 +2953,154 @@ export class CommissionRuntimeManager {
   // 8. Unified Status Snapshot (`GET /api/recruiting/commission/status`)
   // --------------------------------------------------------------------------
 
-  async getStatus(verifyRemote = true): Promise<CommissionStatusResponse> {
-    const runtime = await this.detectPythonRuntime()
+  async getStatus(
+    verifyRemote = true,
+    options: CommissionGetStatusOptions = {}
+  ): Promise<CommissionStatusResponse> {
+    const forceRefresh = Boolean(options.forceRefresh)
+    const flightKey = `${verifyRemote ? 'verify' : 'local'}:${forceRefresh ? 'force' : 'passive'}`
+    const existingFlight = this.statusInFlight.get(flightKey)
+    if (existingFlight) {
+      return existingFlight
+    }
+
+    const run = this.computeStatus(verifyRemote, forceRefresh)
+    this.statusInFlight.set(flightKey, run)
+    try {
+      return await run
+    } finally {
+      if (this.statusInFlight.get(flightKey) === run) {
+        this.statusInFlight.delete(flightKey)
+      }
+    }
+  }
+
+  private async computeStatus(
+    verifyRemote: boolean,
+    forceRefresh: boolean
+  ): Promise<CommissionStatusResponse> {
+    if (forceRefresh) {
+      // Wait for any in-flight passive probes to settle before starting fresh forced probes so
+      // overlapping uv/python3.12 subprocesses can never pile up.
+      const pendingProbes: Array<Promise<unknown>> = []
+      if (this.runtimeDetectInFlight) pendingProbes.push(this.runtimeDetectInFlight)
+      if (this.commissionCredInFlight) pendingProbes.push(this.commissionCredInFlight)
+      if (this.horizonProbeInFlight) pendingProbes.push(this.horizonProbeInFlight)
+      if (pendingProbes.length > 0) {
+        await Promise.allSettled(pendingProbes)
+      }
+      this.invalidateCredentialCache({
+        commission: true,
+        horizon: true,
+        runtime: true,
+        clearBreaker: true
+      })
+    }
+
+    const nowMs = this.now()
+    const envToken = process.env.COMMISSION_AGENT_TOKEN?.trim()
+    const activeBreaker = !forceRefresh ? this.getActiveKeychainBreaker(nowMs) : null
+
+    // Fast-path when the keychain circuit breaker is open and we have no cached commission credential:
+    // return a clean non-blocking degraded status immediately with ZERO subprocess spawns.
+    if (activeBreaker && !this.cachedCommissionCred && !envToken) {
+      const runtime: CommissionPythonRuntimeView = this.cachedRuntime?.view ?? {
+        available: true,
+        mode: 'uv',
+        command: null,
+        pythonVersion: null,
+        hasKeyring: true,
+        detail: KEYCHAIN_BLOCKED_UI_HINT
+      }
+      const horizonPaths = this.getHorizonScriptPaths()
+      const platform: CommissionPlatformStatusView = {
+        origin: this.origin,
+        state: 'error',
+        tone: 'amber',
+        connected: false,
+        ownerName: null,
+        userId: null,
+        role: null,
+        deviceId: null,
+        departments: [],
+        expiresAt: null,
+        daysRemaining: null,
+        authorizedAt: null,
+        remoteVerified: false,
+        remoteError: activeBreaker.reason,
+        message: KEYCHAIN_BLOCKED_UI_HINT,
+        activeAuthFlow: this.activeAuthFlow
+      }
+      const horizon = this.buildHorizonKeychainBlockedStatus(horizonPaths)
+      const skill = await this.getSkillBundleStatus(runtime, false)
+      const workspace = this.getWorkspaceIsolationStatus()
+      return {
+        checkedAt: new Date(nowMs).toISOString(),
+        runtime,
+        workspace,
+        platform,
+        horizon,
+        skill,
+        keychainGuard: this.buildKeychainGuardView(nowMs),
+        fromCache: true
+      }
+    }
+
+    const hadCachedCred = !forceRefresh && Boolean(this.cachedCommissionCred || envToken)
+    const horizonPaths = this.getHorizonScriptPaths()
+    const hadCachedHorizon =
+      !forceRefresh &&
+      Boolean(
+        this.cachedHorizonSnapshot &&
+          this.cachedHorizonSnapshot.scriptInstalled === horizonPaths.exists &&
+          this.cachedHorizonSnapshot.clientId === horizonPaths.clientId
+      )
+
+    const runtime = await this.detectPythonRuntime(forceRefresh)
     // Read the commission keyring credential ONCE and share it between platform verification
     // and skill-bundle metadata lookup to avoid redundant concurrent `uv` subprocess spawns.
     let prefetchedCred: PrefetchedCommissionCredential | undefined
     if (runtime.available) {
       try {
-        const cred = await this.readCommissionCredential(runtime)
+        const cred = await this.readCommissionCredential(runtime, {
+          interactive: forceRefresh,
+          forceRefresh
+        })
         prefetchedCred = { loaded: true, cred }
       } catch (error) {
-        prefetchedCred = { loaded: true, cred: null, error }
+        const failure = classifyKeychainAccessFailure(error)
+        prefetchedCred = {
+          loaded: true,
+          cred: null,
+          error,
+          keychainBlocked: failure.isKeychainFailure
+        }
       }
     }
+
+    const breakerTrippedByCommission = Boolean(this.getActiveKeychainBreaker(this.now()))
     const [platform, horizon, skill] = await Promise.all([
       this.getPlatformStatus(runtime, verifyRemote, prefetchedCred),
-      this.getHorizonStatus(runtime),
+      breakerTrippedByCommission && !hadCachedHorizon
+        ? Promise.resolve(this.buildHorizonKeychainBlockedStatus(horizonPaths))
+        : this.getHorizonStatus(runtime, {
+            interactive: forceRefresh,
+            forceRefresh
+          }),
       this.getSkillBundleStatus(runtime, verifyRemote, prefetchedCred)
     ])
     const workspace = this.getWorkspaceIsolationStatus()
+    const finalNow = this.now()
 
     return {
-      checkedAt: new Date(this.now()).toISOString(),
+      checkedAt: new Date(finalNow).toISOString(),
       runtime,
       workspace,
       platform,
       horizon,
-      skill
+      skill,
+      keychainGuard: this.buildKeychainGuardView(finalNow),
+      fromCache: hadCachedCred && (hadCachedHorizon || breakerTrippedByCommission)
     }
   }
 }

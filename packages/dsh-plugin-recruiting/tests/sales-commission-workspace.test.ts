@@ -1023,4 +1023,429 @@ describe('Sales Commission Specialist: 4-Layer Isolation, Dedicated File Workspa
 
     mgr.dispose()
   })
+
+  it('caches keyring/horizon/runtime across repeated 25s passive polls and single-flight deduplicates concurrent probes', async () => {
+    const tmpHome = await makeTempDir('comm-cache-dedup-')
+    const dshHome = path.join(tmpHome, '.dsh')
+    const skillDir = path.join(dshHome, 'skills', DEFAULT_COMMISSION_SKILL_NAME)
+    await fs.mkdir(path.join(skillDir, 'scripts'), { recursive: true })
+    await fs.writeFile(
+      path.join(skillDir, 'SKILL.md'),
+      '---\nname: sales-commission-ai-rules\nversion: 1.3.0\n---\n',
+      'utf8'
+    )
+    await fs.writeFile(path.join(skillDir, 'scripts', 'horizon_runtime.py'), '# stub\n', 'utf8')
+    await fs.writeFile(
+      path.join(skillDir, 'scripts', 'horizon_runtime.manifest.json'),
+      JSON.stringify({ client_id: HORIZON_DEFAULT_CLIENT_ID }),
+      'utf8'
+    )
+
+    const keyringStore = new Map<string, string>([
+      [
+        `${COMMISSION_KEYRING_SERVICE}::${DEFAULT_COMMISSION_ORIGIN}`,
+        JSON.stringify({
+          authorizedAt: '2026-12-10T10:00:00',
+          expiresAt: '2027-03-10T10:00:00+08:00',
+          label: 'test',
+          origin: DEFAULT_COMMISSION_ORIGIN,
+          owner: '朱鹏',
+          token: 'tok_hr_cached_001'
+        })
+      ]
+    ])
+
+    let nowMs = Date.parse('2026-12-11T08:00:00Z')
+    const recorded: Array<{ cmd: string; args: readonly string[]; stdin?: string }> = []
+    const base = createFakeKeyringAndPythonExecutor({
+      keyringStore,
+      horizonStatusPayload: {
+        status: 'ok',
+        authorized: true,
+        absolute_expires_at: '2027-02-10T10:00:00+08:00',
+        persistent: true
+      }
+    })
+    const delayedExecutor: CommissionCommandExecutor = async (cmd, args, opts) => {
+      recorded.push({ cmd, args, stdin: opts?.stdin })
+      await new Promise((r) => setTimeout(r, 25))
+      return base.executor(cmd, args, opts)
+    }
+
+    const fakeFetch: typeof globalThis.fetch = async (input) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+      if (url.endsWith('/api/agent/identity')) {
+        return new Response(
+          JSON.stringify({
+            id: 'u1',
+            name: '朱鹏',
+            role: 'hr',
+            device: 'd1',
+            departments: ['电镜'],
+            expiresAt: '2027-03-10T10:00:00+08:00'
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } }
+        )
+      }
+      if (url.endsWith('/api/skill-bundle/meta')) {
+        return new Response(
+          JSON.stringify({ available: true, version: '1.3.0', sha256: 'a'.repeat(64) }),
+          { status: 200, headers: { 'content-type': 'application/json' } }
+        )
+      }
+      return new Response('not found', { status: 404 })
+    }
+
+    const host = createRecruitingHostPlugin({
+      hrWorkspace: path.join(tmpHome, 'wb'),
+      liepinSessionPath: path.join(tmpHome, 'liepin.json'),
+      cliExecutor: vi.fn(),
+      commissionOptions: {
+        homeDir: tmpHome,
+        dshHome,
+        commandExecutor: delayedExecutor,
+        fetchImpl: fakeFetch,
+        now: () => nowMs
+      }
+    })
+
+    // 1. Fire 8 concurrent passive status calls (mixed verify=1 and verify=0) -> single-flight deduplicated!
+    const concurrentResults = await Promise.all([
+      ...Array.from({ length: 6 }, () =>
+        host.httpRouter.handleRequest({
+          method: 'GET',
+          path: '/api/recruiting/commission/status',
+          query: { verify: '1' }
+        })
+      ),
+      ...Array.from({ length: 2 }, () =>
+        host.httpRouter.handleRequest({
+          method: 'GET',
+          path: '/api/recruiting/commission/status',
+          query: { verify: '0' }
+        })
+      )
+    ])
+    for (const res of concurrentResults) {
+      expect(res.status).toBe(200)
+      const data = (res.body as { data: CommissionStatusResponse }).data
+      expect(data.platform.connected).toBe(true)
+      expect(data.horizon.connected).toBe(true)
+      expect(data.keychainGuard?.blocked).toBe(false)
+    }
+
+    const countRuntime = () => recorded.filter((c) => c.args.some((a) => a.includes('sys.version_info'))).length
+    const countKeyringGet = () =>
+      recorded.filter((c) => c.args.some((a) => a.includes('keyring.get_password'))).length
+    const countHorizon = () =>
+      recorded.filter((c) => c.args.some((a) => a.includes('horizon_runtime.py'))).length
+
+    expect(countRuntime()).toBe(1)
+    expect(countKeyringGet()).toBe(1)
+    expect(countHorizon()).toBe(1)
+
+    // Verify passive keyring read explicitly requested nonInteractive: true
+    const firstKeyringCall = recorded.find((c) => c.args.some((a) => a.includes('keyring.get_password')))
+    expect(JSON.parse(firstKeyringCall?.stdin || '{}').nonInteractive).toBe(true)
+
+    // 2. Simulate 12 consecutive 25-second passive polls (5 minutes elapsed) -> ZERO new subprocesses!
+    const totalBeforePolls = recorded.length
+    for (let i = 0; i < 12; i += 1) {
+      nowMs += 25_000
+      const pollRes = await host.httpRouter.handleRequest({
+        method: 'GET',
+        path: '/api/recruiting/commission/status',
+        query: { verify: i % 2 === 0 ? '1' : '0' }
+      })
+      expect(pollRes.status).toBe(200)
+      const data = (pollRes.body as { data: CommissionStatusResponse }).data
+      expect(data.fromCache).toBe(true)
+      expect(data.platform.connected).toBe(true)
+      expect(data.horizon.connected).toBe(true)
+    }
+    expect(recorded.length).toBe(totalBeforePolls)
+    expect(countRuntime()).toBe(1)
+    expect(countKeyringGet()).toBe(1)
+    expect(countHorizon()).toBe(1)
+
+    host.dispose()
+  })
+
+  it('trips keychain circuit breaker on lock/denial/timeout with ZERO subprocess retries during cooldown, and recovers on explicit force=1 / authorize / logout', async () => {
+    const tmpHome = await makeTempDir('comm-breaker-')
+    const dshHome = path.join(tmpHome, '.dsh')
+    const skillDir = path.join(dshHome, 'skills', DEFAULT_COMMISSION_SKILL_NAME)
+    await fs.mkdir(path.join(skillDir, 'scripts'), { recursive: true })
+    await fs.writeFile(
+      path.join(skillDir, 'SKILL.md'),
+      '---\nname: sales-commission-ai-rules\nversion: 1.3.0\n---\n',
+      'utf8'
+    )
+    await fs.writeFile(path.join(skillDir, 'scripts', 'horizon_runtime.py'), '# stub\n', 'utf8')
+    await fs.writeFile(
+      path.join(skillDir, 'scripts', 'horizon_runtime.manifest.json'),
+      JSON.stringify({ client_id: HORIZON_DEFAULT_CLIENT_ID }),
+      'utf8'
+    )
+
+    const keyringStore = new Map<string, string>([
+      [
+        `${COMMISSION_KEYRING_SERVICE}::${DEFAULT_COMMISSION_ORIGIN}`,
+        JSON.stringify({
+          authorizedAt: '2026-12-10T10:00:00',
+          expiresAt: '2027-03-10T10:00:00+08:00',
+          label: 'test',
+          origin: DEFAULT_COMMISSION_ORIGIN,
+          owner: '朱鹏',
+          token: 'tok_hr_recovered_001'
+        })
+      ]
+    ])
+
+    let nowMs = Date.parse('2026-12-11T08:00:00Z')
+    let keychainMode: 'locked' | 'timeout_horizon' | 'ok' = 'locked'
+    const recorded: Array<{ cmd: string; args: readonly string[]; stdin?: string }> = []
+    const base = createFakeKeyringAndPythonExecutor({
+      keyringStore,
+      horizonStatusPayload: {
+        status: 'ok',
+        authorized: true,
+        absolute_expires_at: '2027-02-10T10:00:00+08:00',
+        persistent: true
+      }
+    })
+
+    const faultExecutor: CommissionCommandExecutor = async (cmd, args, opts) => {
+      recorded.push({ cmd, args, stdin: opts?.stdin })
+      if (args.some((a) => a.includes('keyring.get_password'))) {
+        const req = JSON.parse(opts?.stdin || '{}') as { action?: string }
+        if (req.action === 'get' && keychainMode === 'locked') {
+          return {
+            exitCode: 3,
+            stdout: JSON.stringify({
+              ok: false,
+              code: 'keychain_interaction_required',
+              message: '(-25308, User interaction is not allowed)'
+            }),
+            stderr: ''
+          }
+        }
+      }
+      if (args.some((a) => a.includes('horizon_runtime.py')) && args.includes('status')) {
+        if (keychainMode === 'timeout_horizon') {
+          throw new CommissionRuntimeError('COMMAND_TIMEOUT', '执行超时：uv', 504)
+        }
+      }
+      return base.executor(cmd, args, opts)
+    }
+
+    let devicePollTicks = 0
+    const fakeFetch: typeof globalThis.fetch = async (input) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+      if (url.endsWith('/api/agent/identity')) {
+        return new Response(
+          JSON.stringify({
+            id: 'u1',
+            name: '朱鹏',
+            role: 'hr',
+            device: 'd1',
+            departments: ['电镜'],
+            expiresAt: '2027-03-10T10:00:00+08:00'
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } }
+        )
+      }
+      if (url.endsWith('/api/skill-bundle/meta')) {
+        return new Response(
+          JSON.stringify({ available: true, version: '1.3.0', sha256: 'a'.repeat(64) }),
+          { status: 200, headers: { 'content-type': 'application/json' } }
+        )
+      }
+      if (url.endsWith('/api/device/start')) {
+        return new Response(
+          JSON.stringify({ device: 'dev_reauth', code: 'REAUTH1234', expiresIn: 300 }),
+          { status: 200, headers: { 'content-type': 'application/json' } }
+        )
+      }
+      if (url.endsWith('/api/device/poll')) {
+        devicePollTicks += 1
+        return new Response(
+          JSON.stringify({
+            state: 'approved',
+            token: `tok_hr_reauth_${devicePollTicks}`,
+            owner: '朱鹏',
+            expiresAt: '2027-03-15T10:00:00+08:00'
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } }
+        )
+      }
+      return new Response('not found', { status: 404 })
+    }
+
+    const host = createRecruitingHostPlugin({
+      hrWorkspace: path.join(tmpHome, 'wb'),
+      liepinSessionPath: path.join(tmpHome, 'liepin.json'),
+      cliExecutor: vi.fn(),
+      commissionOptions: {
+        homeDir: tmpHome,
+        dshHome,
+        commandExecutor: faultExecutor,
+        fetchImpl: fakeFetch,
+        openExternalUrl: async () => undefined,
+        pollIntervalMs: 20,
+        keychainCooldownMs: 10 * 60 * 1000,
+        now: () => nowMs
+      }
+    })
+
+    // 1. First passive poll hits keychain lock/denial -> trips breaker and skips horizon_runtime.py
+    const blockedRes = await host.httpRouter.handleRequest({
+      method: 'GET',
+      path: '/api/recruiting/commission/status',
+      query: { verify: '1' }
+    })
+    expect(blockedRes.status).toBe(200)
+    const blockedData = (blockedRes.body as { data: CommissionStatusResponse }).data
+    expect(blockedData.keychainGuard?.blocked).toBe(true)
+    expect(blockedData.platform.state).toBe('error')
+    expect(blockedData.platform.tone).toBe('amber')
+    expect(blockedData.platform.message).toContain('系统钥匙串未解锁或已拒绝读取')
+    expect(blockedData.horizon.state).toBe('error')
+    expect(blockedData.horizon.tone).toBe('amber')
+    expect(recorded.filter((c) => c.args.some((a) => a.includes('horizon_runtime.py')))).toHaveLength(0)
+
+    // Render UI components in keychain-blocked state to verify clear Chinese hint & retry action
+    const panelHtml = renderToStaticMarkup(
+      createElement(CommissionConnectionsPanel, {
+        apiClient: {} as RecruitingApiClient,
+        initialStatus: blockedData
+      })
+    )
+    expect(panelHtml).toContain('钥匙串待解锁')
+    expect(panelHtml).toContain('刷新重试')
+    const tabHtml = renderToStaticMarkup(
+      createElement(CommissionPlatformTab, {
+        apiClient: {} as RecruitingApiClient,
+        initialStatus: blockedData
+      })
+    )
+    expect(tabHtml).toContain('钥匙串待解锁')
+
+    // 2. Subsequent passive 25s polls during 10-minute cooldown invoke ZERO subprocesses (even after keychain is unlocked!)
+    keychainMode = 'ok'
+    const countAfterTrip = recorded.length
+    for (let i = 0; i < 8; i += 1) {
+      nowMs += 25_000
+      const pollRes = await host.httpRouter.handleRequest({
+        method: 'GET',
+        path: '/api/recruiting/commission/status',
+        query: { verify: '1' }
+      })
+      const pollData = (pollRes.body as { data: CommissionStatusResponse }).data
+      expect(pollData.keychainGuard?.blocked).toBe(true)
+      expect(pollData.fromCache).toBe(true)
+    }
+    expect(recorded.length).toBe(countAfterTrip)
+
+    // 3. Explicit manual force refresh (`?force=1`) immediately clears breaker & cache and passes nonInteractive: false
+    const forcedRes = await host.httpRouter.handleRequest({
+      method: 'GET',
+      path: '/api/recruiting/commission/status',
+      query: { verify: '1', force: '1' }
+    })
+    const forcedData = (forcedRes.body as { data: CommissionStatusResponse }).data
+    expect(forcedData.keychainGuard?.blocked).toBe(false)
+    expect(forcedData.platform.connected).toBe(true)
+    expect(forcedData.horizon.connected).toBe(true)
+    const forcedKeyringCall = [...recorded]
+      .reverse()
+      .find((c) => c.args.some((a) => a.includes('keyring.get_password')))
+    expect(JSON.parse(forcedKeyringCall?.stdin || '{}').nonInteractive).toBe(false)
+
+    // 4. Logout immediately invalidates cache so next passive poll reflects disconnected cleanly
+    const logoutRes = await host.httpRouter.handleRequest({
+      method: 'POST',
+      path: '/api/recruiting/commission/auth/logout',
+      body: {}
+    })
+    expect(logoutRes.status).toBe(200)
+    const afterLogoutRes = await host.httpRouter.handleRequest({
+      method: 'GET',
+      path: '/api/recruiting/commission/status',
+      query: { verify: '1' }
+    })
+    const afterLogoutData = (afterLogoutRes.body as { data: CommissionStatusResponse }).data
+    expect(afterLogoutData.platform.state).toBe('disconnected')
+    expect(afterLogoutData.platform.connected).toBe(false)
+
+    // 5. Timeout on Horizon trips breaker; subsequent passive polls spawn ZERO subprocesses until cooldown expires
+    keychainMode = 'timeout_horizon'
+    const timeoutRes = await host.httpRouter.handleRequest({
+      method: 'GET',
+      path: '/api/recruiting/commission/status',
+      query: { verify: '1', force: '1' }
+    })
+    const timeoutData = (timeoutRes.body as { data: CommissionStatusResponse }).data
+    expect(timeoutData.keychainGuard?.blocked).toBe(true)
+    expect(timeoutData.horizon.state).toBe('error')
+    expect(timeoutData.horizon.tone).toBe('amber')
+
+    const countAfterHorizonTimeout = recorded.length
+    nowMs += 25_000
+    const duringCooldownRes = await host.httpRouter.handleRequest({
+      method: 'GET',
+      path: '/api/recruiting/commission/status',
+      query: { verify: '1' }
+    })
+    expect((duringCooldownRes.body as { data: CommissionStatusResponse }).data.keychainGuard?.blocked).toBe(true)
+    expect(recorded.length).toBe(countAfterHorizonTimeout)
+
+    // 6. Explicit Authorize immediately clears breaker and invalidates cache on approval
+    keychainMode = 'ok'
+    const authRes = await host.httpRouter.handleRequest({
+      method: 'POST',
+      path: '/api/recruiting/commission/auth/start',
+      body: { openBrowser: false }
+    })
+    expect(authRes.status).toBe(200)
+    await new Promise((r) => setTimeout(r, 80))
+
+    const afterAuthRes = await host.httpRouter.handleRequest({
+      method: 'GET',
+      path: '/api/recruiting/commission/status',
+      query: { verify: '1' }
+    })
+    const afterAuthData = (afterAuthRes.body as { data: CommissionStatusResponse }).data
+    expect(afterAuthData.keychainGuard?.blocked).toBe(false)
+    expect(afterAuthData.platform.connected).toBe(true)
+    expect(afterAuthData.horizon.connected).toBe(true)
+
+    host.dispose()
+  })
+
+  it('prefers dedicated fixed commission venv Python binary over uv when present to avoid ephemeral ACL churn', async () => {
+    const tmpHome = await makeTempDir('comm-fixed-venv-')
+    const dshHome = path.join(tmpHome, '.dsh')
+    const fixedPy = path.join(tmpHome, '.local', 'share', 'zhiyu-commission', 'venv', 'bin', 'python')
+    await fs.mkdir(path.dirname(fixedPy), { recursive: true })
+    await fs.writeFile(fixedPy, '#!/bin/sh\n', 'utf8')
+
+    const keyringStore = new Map<string, string>()
+    const { executor, recordedCommands } = createFakeKeyringAndPythonExecutor({ keyringStore })
+    const mgr = new CommissionRuntimeManager({
+      homeDir: tmpHome,
+      dshHome,
+      commandExecutor: executor,
+      fetchImpl: async () => new Response('{}', { status: 200 })
+    })
+
+    const runtime = await mgr.detectPythonRuntime()
+    expect(runtime.available).toBe(true)
+    expect(runtime.mode).toBe('python')
+    expect(runtime.command).toBe(fixedPy)
+    expect(recordedCommands).toHaveLength(1)
+    expect(recordedCommands[0].cmd).toBe(fixedPy)
+
+    mgr.dispose()
+  })
 })

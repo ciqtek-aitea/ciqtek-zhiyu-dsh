@@ -130,11 +130,14 @@ export function CommissionPlatformTab({
   }, [])
 
   const refreshStatus = useCallback(
-    async (verify = true) => {
+    async (verify = true, force = false) => {
       if (!apiClient.getCommissionStatus) return
       setLoadingStatus(true)
       try {
-        const next = await apiClient.getCommissionStatus(verify)
+        const next = await apiClient.getCommissionStatus(
+          verify,
+          force ? { force: true } : undefined
+        )
         setStatus(next)
         onStatusChangedRef.current?.(next)
       } catch {
@@ -464,6 +467,27 @@ export function CommissionPlatformTab({
                 <span className="hidden opacity-85 lg:inline">· 长期有效</span>
               ) : null}
             </span>
+          ) : status?.keychainGuard?.blocked || platform?.state === 'error' ? (
+            <button
+              type="button"
+              data-testid="commission-auth-badge"
+              onClick={() => void refreshStatus(true, true)}
+              disabled={loadingStatus}
+              className="inline-flex items-center gap-1 rounded bg-status-warning-bg px-1.5 py-0.5 text-[10.5px] font-medium whitespace-nowrap text-status-warning hover:opacity-90 disabled:opacity-60"
+              title={
+                platform?.message ??
+                '系统钥匙串未解锁或已拒绝读取，点击重新检测'
+              }
+            >
+              <ShieldCheck className="h-3 w-3" />
+              <span>
+                {loadingStatus
+                  ? '重试中…'
+                  : status?.keychainGuard?.blocked
+                    ? '钥匙串待解锁 · 点刷新'
+                    : '凭据检测异常 · 点刷新'}
+              </span>
+            </button>
           ) : (
             <span
               data-testid="commission-auth-badge"

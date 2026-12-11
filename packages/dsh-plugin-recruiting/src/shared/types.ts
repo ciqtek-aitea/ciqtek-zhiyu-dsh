@@ -1166,6 +1166,14 @@ export interface CommissionWorkspaceIsolationView {
   skillLinked: boolean
 }
 
+export interface CommissionKeychainGuardView {
+  blocked: boolean
+  code: string | null
+  reason: string | null
+  trippedAt: string | null
+  retryAfter: string | null
+}
+
 export interface CommissionStatusResponse {
   checkedAt: string
   runtime: CommissionPythonRuntimeView
@@ -1173,6 +1181,8 @@ export interface CommissionStatusResponse {
   platform: CommissionPlatformStatusView
   horizon: CommissionHorizonStatusView
   skill: CommissionSkillBundleStatusView
+  keychainGuard?: CommissionKeychainGuardView
+  fromCache?: boolean
 }
 
 export interface CommissionSkillUpdateResult {

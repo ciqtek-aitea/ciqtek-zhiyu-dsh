@@ -124,10 +124,13 @@ export function CommissionConnectionsPanel({
   const [notice, setNotice] = useState<{ kind: 'ok' | 'err'; text: string } | null>(null)
 
   const refresh = useCallback(
-    async (verify = true) => {
+    async (verify = true, force = false) => {
       if (!apiClient.getCommissionStatus) return
       try {
-        const next = await apiClient.getCommissionStatus(verify)
+        const next = await apiClient.getCommissionStatus(
+          verify,
+          force ? { force: true } : undefined
+        )
         setStatus(next)
         onStatusChange?.(next)
       } catch (err) {
@@ -189,6 +192,8 @@ export function CommissionConnectionsPanel({
   const skill = status?.skill
   const runtime = status?.runtime
 
+  const keychainBlocked = Boolean(status?.keychainGuard?.blocked)
+
   const platformLabel =
     status?.platform.state === 'connected'
       ? '已连接'
@@ -200,7 +205,11 @@ export function CommissionConnectionsPanel({
             ? '无 HR 权限'
             : status?.platform.state === 'revoked'
               ? '已失效'
-              : '未连接'
+              : status?.platform.state === 'error'
+                ? keychainBlocked
+                  ? '钥匙串待解锁'
+                  : '检测异常'
+                : '未连接'
 
   const horizonLabel =
     status?.horizon.state === 'connected'
@@ -209,7 +218,11 @@ export function CommissionConnectionsPanel({
         ? `即将到期（剩 ${status.horizon.daysRemaining ?? 0} 天）`
         : status?.horizon.state === 'expired'
           ? '已过期'
-          : '未连接'
+          : status?.horizon.state === 'error'
+            ? keychainBlocked
+              ? '钥匙串待解锁'
+              : '检测异常'
+            : '未连接'
 
   const needsIsolationUpgrade =
     Boolean(ws) &&
@@ -262,12 +275,49 @@ export function CommissionConnectionsPanel({
           type="button"
           style={secondaryBtnStyle}
           disabled={Boolean(busyAction)}
-          onClick={() => void runAction('refresh', () => refresh(true))}
+          onClick={() => void runAction('refresh', () => refresh(true, true))}
           data-commission-refresh="true"
         >
           {loading || busyAction === 'refresh' ? '检测中…' : '刷新状态'}
         </button>
       </div>
+
+      {keychainBlocked ? (
+        <div
+          data-commission-keychain-guard="true"
+          style={{
+            padding: '10px 12px',
+            borderRadius: 9,
+            fontSize: 12,
+            lineHeight: 1.5,
+            background: 'rgba(245, 158, 11, 0.12)',
+            border: '1px solid rgba(245, 158, 11, 0.38)',
+            color: '#f59e0b',
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'space-between',
+            gap: 10,
+            flexWrap: 'wrap'
+          }}
+        >
+          <span>
+            系统钥匙串未解锁或已拒绝读取，已暂停后台自动检测以免反复弹窗。请在解锁系统钥匙串后点击右侧按钮重试。
+          </span>
+          <button
+            type="button"
+            style={{
+              ...secondaryBtnStyle,
+              borderColor: 'rgba(245, 158, 11, 0.5)',
+              color: '#f59e0b'
+            }}
+            disabled={Boolean(busyAction)}
+            onClick={() => void runAction('refresh', () => refresh(true, true))}
+            data-commission-keychain-retry="true"
+          >
+            {busyAction === 'refresh' ? '重试中…' : '刷新重试'}
+          </button>
+        </div>
+      ) : null}
 
       {notice ? (
         <div
@@ -684,7 +734,7 @@ export function CommissionConnectionsPanel({
               type="button"
               style={secondaryBtnStyle}
               disabled={Boolean(busyAction)}
-              onClick={() => void runAction('check-skill', () => refresh(true))}
+              onClick={() => void runAction('check-skill', () => refresh(true, true))}
               data-commission-skill-check="true"
             >
               {busyAction === 'check-skill' ? '检查中…' : '检查更新'}
