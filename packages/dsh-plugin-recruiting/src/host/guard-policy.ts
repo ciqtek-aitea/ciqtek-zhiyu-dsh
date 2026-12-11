@@ -612,6 +612,8 @@ export type PlatformGreetExecuteTarget =
       platform: PlatformId
       candidateRef: string | null
       candidateRefs?: string[]
+      /** Per-candidate alias groups: each inner array holds aliases for ONE target candidate. */
+      candidateGroups?: string[][]
       parseError?: string
     }
 
@@ -685,52 +687,93 @@ function expandTildePath(rawPath: string): string {
   return trimmed
 }
 
-function extractRefsFromObject(obj: Record<string, unknown>): string[] {
-  const refs: string[] = []
-  const pushStr = (v: unknown) => {
-    if (typeof v === 'string' && v.trim()) refs.push(v.trim())
-    else if (typeof v === 'number' && Number.isFinite(v)) refs.push(String(v))
+function parsePlainObjectOrJsonString(value: unknown): Record<string, unknown> | null {
+  if (value && typeof value === 'object' && !Array.isArray(value)) {
+    return value as Record<string, unknown>
   }
-  const inspectCandidateObj = (cand: Record<string, unknown>) => {
-    pushStr(
-      cand.candidateRef ??
-        cand.uid ??
-        cand.rawUid ??
-        cand.geekId ??
-        cand.securityId ??
-        cand.resumeNumber
-    )
-  }
-
-  inspectCandidateObj(obj)
-  for (const nestedKey of ['input', 'candidate', 'plan'] as const) {
-    const nested = obj[nestedKey]
-    if (nested && typeof nested === 'object' && !Array.isArray(nested)) {
-      inspectCandidateObj(nested as Record<string, unknown>)
-    }
-  }
-  for (const arrKey of ['candidates', 'items', 'contacts', 'actions', 'entries'] as const) {
-    const arr = obj[arrKey]
-    if (Array.isArray(arr)) {
-      for (const item of arr) {
-        if (item && typeof item === 'object' && !Array.isArray(item)) {
-          const itemObj = item as Record<string, unknown>
-          if (itemObj.candidate && typeof itemObj.candidate === 'object' && !Array.isArray(itemObj.candidate)) {
-            inspectCandidateObj(itemObj.candidate as Record<string, unknown>)
-          } else {
-            inspectCandidateObj(itemObj)
-          }
+  if (typeof value === 'string') {
+    const trimmed = value.trim()
+    if (trimmed.startsWith('{') && trimmed.endsWith('}')) {
+      try {
+        const parsed = JSON.parse(trimmed) as unknown
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+          return parsed as Record<string, unknown>
         }
+      } catch {
+        return null
       }
     }
   }
-  return [...new Set(refs)]
+  return null
+}
+
+function collectCandidateAliases(cand: Record<string, unknown>): string[] {
+  const aliases: string[] = []
+  const pushStr = (v: unknown) => {
+    if (typeof v === 'string' && v.trim()) aliases.push(v.trim())
+    else if (typeof v === 'number' && Number.isFinite(v)) aliases.push(String(v))
+  }
+  pushStr(cand.candidateRef)
+  pushStr(cand.uid)
+  pushStr(cand.rawUid)
+  pushStr(cand.userId)
+  pushStr(cand.geekId)
+  pushStr(cand.encryptGeekId)
+  pushStr(cand.securityId)
+  pushStr(cand.resumeNumber)
+  return [...new Set(aliases)]
+}
+
+function extractCandidateGroupsFromObject(obj: Record<string, unknown>): string[][] {
+  const containerObjects: Record<string, unknown>[] = [obj]
+  for (const nestedKey of ['input', 'plan'] as const) {
+    const parsedNested = parsePlainObjectOrJsonString(obj[nestedKey])
+    if (parsedNested) containerObjects.push(parsedNested)
+  }
+
+  const batchGroups: string[][] = []
+  for (const container of containerObjects) {
+    for (const arrKey of ['candidates', 'items', 'contacts', 'actions', 'entries'] as const) {
+      const arr = container[arrKey]
+      if (!Array.isArray(arr) || arr.length === 0) continue
+      for (const item of arr) {
+        const itemObj = parsePlainObjectOrJsonString(item)
+        if (!itemObj) continue
+        const nestedCand = parsePlainObjectOrJsonString(itemObj.candidate)
+        const group = [
+          ...collectCandidateAliases(itemObj),
+          ...(nestedCand ? collectCandidateAliases(nestedCand) : [])
+        ]
+        const deduped = [...new Set(group)]
+        if (deduped.length > 0) batchGroups.push(deduped)
+      }
+    }
+  }
+  if (batchGroups.length > 0) {
+    return batchGroups
+  }
+
+  const singleAliases: string[] = []
+  for (const container of containerObjects) {
+    singleAliases.push(...collectCandidateAliases(container))
+    const nestedCand = parsePlainObjectOrJsonString(container.candidate)
+    if (nestedCand) {
+      singleAliases.push(...collectCandidateAliases(nestedCand))
+    }
+  }
+  const dedupedSingle = [...new Set(singleAliases)]
+  return dedupedSingle.length > 0 ? [dedupedSingle] : []
 }
 
 function readCandidateRefsFromJsonFile(
   rawFilePath: string,
   baseDir?: string
-): { candidateRef: string | null; candidateRefs?: string[]; parseError?: string } {
+): {
+  candidateRef: string | null
+  candidateRefs?: string[]
+  candidateGroups?: string[][]
+  parseError?: string
+} {
   const cleaned = rawFilePath.trim()
   if (!cleaned || hasDynamicShellSyntax(cleaned)) {
     return { candidateRef: null, parseError: '含动态变量或无法静态解析的 --input/--plan 路径' }
@@ -749,14 +792,15 @@ function readCandidateRefsFromJsonFile(
     if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
       return { candidateRef: null, parseError: `输入 JSON 根结构无效：${cleaned}` }
     }
-    const refs = extractRefsFromObject(parsed as Record<string, unknown>)
+    const groups = extractCandidateGroupsFromObject(parsed as Record<string, unknown>)
+    const refs = [...new Set(groups.flat())]
     if (refs.length === 0) {
       return {
         candidateRef: null,
         parseError: `输入 JSON 文件缺少 candidateRef/uid/securityId/resumeNumber 字段：${cleaned}`
       }
     }
-    return { candidateRef: refs[0], candidateRefs: refs }
+    return { candidateRef: refs[0], candidateRefs: refs, candidateGroups: groups }
   } catch {
     return { candidateRef: null, parseError: `无法读取或解析输入文件：${cleaned}` }
   }
@@ -793,9 +837,16 @@ export function extractPlatformGreetExecuteTarget(
           ? (String(argObj?.platform) as PlatformId)
           : 'liepin'
         : (rawPlat as PlatformId)
-    const refs = argObj ? extractRefsFromObject(argObj) : []
+    const groups = argObj ? extractCandidateGroupsFromObject(argObj) : []
+    const refs = [...new Set(groups.flat())]
     if (refs.length > 0) {
-      return { isGreetExecute: true, platform, candidateRef: refs[0], candidateRefs: refs }
+      return {
+        isGreetExecute: true,
+        platform,
+        candidateRef: refs[0],
+        candidateRefs: refs,
+        candidateGroups: groups
+      }
     }
     return {
       isGreetExecute: true,
@@ -909,7 +960,8 @@ export function extractPlatformGreetExecuteTarget(
         isGreetExecute: true,
         platform: segPlatform,
         candidateRef: cleanRef,
-        candidateRefs: [cleanRef]
+        candidateRefs: [cleanRef],
+        candidateGroups: [[cleanRef]]
       }
     }
 
@@ -920,7 +972,8 @@ export function extractPlatformGreetExecuteTarget(
           isGreetExecute: true,
           platform: segPlatform,
           candidateRef: fromFile.candidateRef,
-          candidateRefs: fromFile.candidateRefs
+          candidateRefs: fromFile.candidateRefs,
+          candidateGroups: fromFile.candidateGroups
         }
       }
       fallbackError = fromFile.parseError

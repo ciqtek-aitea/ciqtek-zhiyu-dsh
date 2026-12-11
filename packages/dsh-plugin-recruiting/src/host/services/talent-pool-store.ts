@@ -1212,6 +1212,7 @@ function extractGenericPlatformResume(
   structured: OriginalResumeStructured
   fullText: string
   uidHint: string | null
+  candidateIdHint: string | null
   candidateRefHint: string | null
   resumeIdHint: string | null
   sourceLabel: string
@@ -1617,11 +1618,20 @@ function extractGenericPlatformResume(
     asNonEmptyString(innerData.userId) ??
     asNonEmptyString(detailObj?.uid) ??
     asNonEmptyString(detailObj?.userId) ??
+    asNonEmptyString(baseSource?.userId) ??
+    asNonEmptyString(baseSource?.geekId) ??
+    asNonEmptyString(baseSource?.uid) ??
     asNonEmptyString(detailObj?.resumeNumber) ??
     asNonEmptyString(detailObj?.number) ??
     asNonEmptyString(detailObj?.securityId) ??
     asNonEmptyString(userObj?.id) ??
     null
+  const candidateIdHint =
+    asNonEmptyString(baseSource?.encryptGeekId) ??
+    asNonEmptyString(detailObj?.encryptGeekId) ??
+    asNonEmptyString(innerData.encryptGeekId) ??
+    asNonEmptyString(baseSource?.userId) ??
+    uidHint
   const candidateRefHint =
     asNonEmptyString(innerData.candidateRef) ??
     asNonEmptyString(innerData.securityId) ??
@@ -1642,6 +1652,7 @@ function extractGenericPlatformResume(
     structured,
     fullText,
     uidHint,
+    candidateIdHint,
     candidateRefHint,
     resumeIdHint,
     sourceLabel: asNonEmptyString(innerData.source) ?? `${platform}-online-resume`
@@ -2273,7 +2284,10 @@ export class TalentPoolStore {
 
     const encodeUsercId = asNonEmptyString(resumeDetailVo?.encodeUsercId)
     const candidateId =
-      asNonEmptyString(innerData.candidateId) ?? genericExtracted?.uidHint ?? null
+      asNonEmptyString(innerData.candidateId) ??
+      genericExtracted?.candidateIdHint ??
+      genericExtracted?.uidHint ??
+      null
     const resumeId =
       asNonEmptyString(innerData.resumeId) ??
       asNonEmptyString(resumeDetailVo?.resId) ??
@@ -2291,12 +2305,22 @@ export class TalentPoolStore {
 
     const metaAccountId = asNonEmptyString(meta.accountId)
     const metaAccountLabel = asNonEmptyString(meta.accountLabel)
+    const bossStableNumericUid =
+      platform === 'boss' && genericExtracted?.uidHint && /^\d+$/.test(genericExtracted.uidHint)
+        ? genericExtracted.uidHint
+        : null
+    const rawMetaUid = asNonEmptyString(meta.uid)
+    const effectiveMetaUid =
+      platform === 'boss' && rawMetaUid && !/^\d+$/.test(rawMetaUid) && bossStableNumericUid
+        ? bossStableNumericUid
+        : rawMetaUid
     const matchedKey = this.findMatchingEntryKeyInIndex(index, {
       platform,
       accountId: metaAccountId ?? undefined,
       uid:
-        asNonEmptyString(meta.uid) ??
+        effectiveMetaUid ??
         (encodeUsercId ? `user:${encodeUsercId}` : null) ??
+        bossStableNumericUid ??
         genericExtracted?.uidHint ??
         null,
       candidateRef,
@@ -2307,8 +2331,11 @@ export class TalentPoolStore {
     const matchedEntry = matchedKey ? index.entries[matchedKey] : undefined
 
     const canonicalUid =
-      asNonEmptyString(meta.uid) ??
+      effectiveMetaUid ??
       (encodeUsercId ? `user:${encodeUsercId}` : null) ??
+      (platform === 'boss' && bossStableNumericUid
+        ? bossStableNumericUid
+        : matchedEntry?.uid ?? candidateRef ?? genericExtracted?.uidHint) ??
       matchedEntry?.uid ??
       candidateRef ??
       genericExtracted?.uidHint ??
@@ -3680,6 +3707,23 @@ export class TalentPoolStore {
         profile.resumeId === bareTarget
       ) {
         return entry
+      }
+      // Legacy BOSS archives saved ephemeral securityId as uid before geekBaseInfo.userId/encryptGeekId extraction.
+      // Check archived original-resume.json geekBaseInfo aliases so rotated securityId tokens remain recognized.
+      if (entry.platform === 'boss') {
+        const archivedResume = await this.readOriginalResumeByDir(entry.dirName)
+        const rdv = asRecord(archivedResume?.resumeDetailVo)
+        const bossResume = asRecord(rdv?.resume) ?? rdv
+        const gbi = asRecord(bossResume?.geekBaseInfo)
+        const legacyUserId = asNonEmptyString(gbi?.userId) ?? asNonEmptyString(gbi?.geekId)
+        const legacyEncryptGeekId = asNonEmptyString(gbi?.encryptGeekId)
+        if (
+          (legacyUserId && (legacyUserId === bareTarget || legacyUserId === target)) ||
+          (legacyEncryptGeekId &&
+            (legacyEncryptGeekId === bareTarget || legacyEncryptGeekId === target))
+        ) {
+          return entry
+        }
       }
     }
 

@@ -67,6 +67,31 @@ export interface RecruitingToolsDependencies {
 
 const optionalAccountField = z.string().trim().min(1).max(80).optional()
 
+const optionalIdStringField = z
+  .union([z.string(), z.number().finite()])
+  .transform((v) => String(v).trim())
+  .pipe(z.string().min(1))
+  .optional()
+
+const optionalJsonObjectField = z.preprocess((raw) => {
+  if (raw === undefined || raw === null) return undefined
+  if (typeof raw === 'string') {
+    const trimmed = raw.trim()
+    if (!trimmed) return undefined
+    if (trimmed.startsWith('{') && trimmed.endsWith('}')) {
+      try {
+        const parsed = JSON.parse(trimmed) as unknown
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+          return parsed
+        }
+      } catch {
+        return raw
+      }
+    }
+  }
+  return raw
+}, z.record(z.string(), z.unknown()).optional())
+
 export interface ChannelAccountsToolResult {
   ok: true
   byPlatform: Partial<Record<PlatformId, ChannelAccountSlotStatusView[]>>
@@ -184,7 +209,7 @@ export const channelRecommendInputSchema = z.object({
   startPage: z.number().int().min(1).max(1000).optional(),
   pageNo: z.number().int().min(0).max(1000).optional(),
   resume: z.boolean().optional(),
-  extraInput: z.record(z.string(), z.unknown()).optional()
+  extraInput: optionalJsonObjectField
 })
 
 export const channelSearchInputSchema = z
@@ -193,7 +218,7 @@ export const channelSearchInputSchema = z
     account: optionalAccountField,
     jobId: z.string().trim().min(1).optional(),
     keyword: z.string().trim().min(1).optional(),
-    input: z.record(z.string(), z.unknown()).optional(),
+    input: optionalJsonObjectField,
     limit: z.number().int().min(1).max(50).optional(),
     maxPages: z.number().int().min(1).max(20).optional(),
     startPage: z.number().int().min(1).max(1000).optional(),
@@ -215,7 +240,7 @@ export const channelResumeInputSchema = z
   .object({
     platform: platformIdSchema,
     account: optionalAccountField,
-    input: z.record(z.string(), z.unknown()).optional(),
+    input: optionalJsonObjectField,
     candidateRef: z.string().trim().min(1).optional(),
     jobId: z.string().trim().min(1).optional(),
     requestId: z.string().trim().min(1).optional(),
@@ -236,15 +261,15 @@ export const channelAttachmentsInputSchema = z.object({
   account: optionalAccountField,
   mode: z.enum(['attachments', 'conversations']).optional().default('attachments'),
   candidateRef: z.string().trim().min(1).optional(),
-  uid: z.string().trim().min(1).optional(),
+  uid: optionalIdStringField,
   jobId: z.string().trim().min(1).optional(),
   attachmentMessageId: z.string().trim().min(1).optional(),
   src: z.number().int().min(0).max(100).optional(),
   limit: z.number().int().min(1).max(1000).optional(),
   offset: z.number().int().min(0).optional(),
   maxPages: z.number().int().min(1).max(100).optional(),
-  input: z.record(z.string(), z.unknown()).optional(),
-  downloadInput: z.record(z.string(), z.unknown()).optional(),
+  input: optionalJsonObjectField,
+  downloadInput: optionalJsonObjectField,
   executeDownload: z.boolean().optional().default(false)
 })
 
@@ -286,7 +311,7 @@ export const channelInboxInputSchema = z.object({
   messageTime: z.string().trim().min(1).optional(),
   chatStatus: z.array(z.string().trim().min(1)).min(1).optional(),
   before: z.string().trim().min(1).optional(),
-  input: z.record(z.string(), z.unknown()).optional(),
+  input: optionalJsonObjectField,
   resume: z.boolean().optional()
 })
 
@@ -310,24 +335,24 @@ export const channelConversationsInputSchema = z.object({
   days: z.number().int().min(1).max(90).optional(),
   page: z.number().int().min(1).max(1000).optional(),
   pageSize: z.number().int().min(1).max(50).optional(),
-  input: z.record(z.string(), z.unknown()).optional(),
+  input: optionalJsonObjectField,
   resume: z.boolean().optional()
 })
 
 export const channelHistoryInputSchema = z.object({
   platform: platformIdSchema,
   account: optionalAccountField,
-  input: z.record(z.string(), z.unknown()).optional(),
+  input: optionalJsonObjectField,
   candidateRef: z.string().trim().min(1).optional(),
-  uid: z.string().trim().min(1).optional(),
+  uid: optionalIdStringField,
   sessionId: z.string().trim().min(1).optional()
 })
 
 export const channelDownloadInputSchema = z.object({
   platform: platformIdSchema,
   account: optionalAccountField,
-  input: z.record(z.string(), z.unknown()).optional(),
-  uid: z.string().trim().min(1).optional(),
+  input: optionalJsonObjectField,
+  uid: optionalIdStringField,
   candidateRef: z.string().trim().min(1).optional(),
   name: z.string().trim().min(1).optional(),
   jobKey: z.string().trim().min(1).optional(),
@@ -339,9 +364,34 @@ export const channelDownloadInputSchema = z.object({
 export const channelControlledChatWriteInputSchema = z.object({
   platform: platformIdSchema,
   account: optionalAccountField,
-  input: z.record(z.string(), z.unknown()).optional(),
+  input: optionalJsonObjectField,
   execute: z.boolean().optional().default(false),
-  requestId: z.string().trim().min(1).optional()
+  preflight: z.boolean().optional().default(false),
+  requestId: z.string().trim().min(1).optional(),
+  // Optional top-level convenience fields (merged cleanly into `input` across all 4 platforms)
+  source: z.enum(['recommend', 'search']).optional(),
+  candidate: optionalJsonObjectField,
+  conversation: optionalJsonObjectField,
+  candidateRef: z.string().trim().min(1).optional(),
+  uid: optionalIdStringField,
+  securityId: z.string().trim().min(1).optional(),
+  jobId: z.string().trim().min(1).optional(),
+  encryptJobId: z.string().trim().min(1).optional(),
+  jobName: z.string().trim().min(1).optional(),
+  expectId: z.string().trim().min(1).optional(),
+  lid: z.string().trim().min(1).optional(),
+  suid: z.string().trim().min(1).optional(),
+  geekSource: z.number().int().min(0).max(100).optional(),
+  friendSource: z.number().int().min(0).max(100).optional(),
+  message: z.string().trim().min(1).optional(),
+  template: z.string().trim().min(1).optional(),
+  greetingText: z.string().trim().min(1).optional(),
+  text: z.string().trim().min(1).optional(),
+  searchChatBudgetRemaining: z.number().int().min(0).max(100000).optional(),
+  dailyTargetUsed: z.number().int().min(1).max(100000).optional(),
+  messageIds: z.array(z.union([z.string(), z.number()]).transform((v) => String(v).trim())).optional(),
+  reason: z.string().trim().min(1).optional(),
+  handledEvidence: z.string().trim().min(1).optional()
 })
 
 export const workbenchImportResumesInputSchema = z.object({
@@ -1990,10 +2040,14 @@ export function createRecruitingToolRegistry(
             candidateRef: archived?.candidateRef ?? candidateRef,
             uid: archived?.uid ?? uidHint
           })
+          const bossResumeObj = asPlainObject(asPlainObject(result.data)?.resume)
+          const bossGbi = asPlainObject(bossResumeObj?.geekBaseInfo)
+          const bossEncryptGeekId = readFirstNonEmptyString(bossGbi, ['encryptGeekId'])
           const enriched =
             normalizedData && typeof normalizedData === 'object' && !Array.isArray(normalizedData)
               ? {
                   ...(normalizedData as Record<string, unknown>),
+                  ...(bossEncryptGeekId ? { encryptGeekId: bossEncryptGeekId } : {}),
                   ...(archived
                     ? {
                         uid: archived.uid,
@@ -2555,13 +2609,58 @@ export function createRecruitingToolRegistry(
     }
   }
 
+  const mergeControlledChatWriteInput = (
+    parsed: z.infer<typeof channelControlledChatWriteInputSchema>
+  ): Record<string, unknown> | undefined => {
+    const base: Record<string, unknown> = { ...(parsed.input ?? {}) }
+    if (parsed.candidate) {
+      const existingCand = asPlainObject(base.candidate)
+      base.candidate = existingCand ? { ...parsed.candidate, ...existingCand } : { ...parsed.candidate }
+    }
+    if (parsed.conversation) {
+      const existingConv = asPlainObject(base.conversation)
+      base.conversation = existingConv
+        ? { ...parsed.conversation, ...existingConv }
+        : { ...parsed.conversation }
+    }
+    const topScalarPairs: ReadonlyArray<[string, unknown]> = [
+      ['source', parsed.source],
+      ['candidateRef', parsed.candidateRef],
+      ['uid', parsed.uid],
+      ['securityId', parsed.securityId],
+      ['jobId', parsed.jobId],
+      ['encryptJobId', parsed.encryptJobId],
+      ['jobName', parsed.jobName],
+      ['expectId', parsed.expectId],
+      ['lid', parsed.lid],
+      ['suid', parsed.suid],
+      ['geekSource', parsed.geekSource],
+      ['friendSource', parsed.friendSource],
+      ['message', parsed.message],
+      ['template', parsed.template],
+      ['greetingText', parsed.greetingText],
+      ['text', parsed.text],
+      ['searchChatBudgetRemaining', parsed.searchChatBudgetRemaining],
+      ['dailyTargetUsed', parsed.dailyTargetUsed],
+      ['messageIds', parsed.messageIds],
+      ['reason', parsed.reason],
+      ['handledEvidence', parsed.handledEvidence]
+    ]
+    for (const [k, v] of topScalarPairs) {
+      if (v !== undefined && base[k] === undefined) {
+        base[k] = v
+      }
+    }
+    return Object.keys(base).length > 0 ? base : undefined
+  }
+
   const extractWriteCandidateHints = (rawInp?: Record<string, unknown>): Array<string | null> => {
     if (!rawInp) return []
     const cand = asPlainObject(rawInp.candidate)
     const conv = asPlainObject(rawInp.conversation)
     return [
       readFirstNonEmptyString(rawInp, ['uid', 'userId', 'candidateId', 'candidateRef', 'resumeNumber', 'securityId', 'conversationId']),
-      readFirstNonEmptyString(cand, ['uid', 'userId', 'geekId', 'candidateRef', 'resumeNumber', 'securityId']),
+      readFirstNonEmptyString(cand, ['uid', 'userId', 'geekId', 'encryptGeekId', 'candidateRef', 'resumeNumber', 'securityId']),
       readFirstNonEmptyString(conv, ['uid', 'conversationId', 'sessionId'])
     ]
   }
@@ -2575,22 +2674,24 @@ export function createRecruitingToolRegistry(
     readOnly: false,
     inputSchema: channelControlledChatWriteInputSchema,
     execute: async (input) => {
+      const effectiveInput = mergeControlledChatWriteInput(input)
       const resolved = await resolveToolAccount({
         platform: input.platform,
         account: input.account,
-        jobId: readFirstNonEmptyString(input.input, ['jobId', 'jobNumber']),
-        jobTitle: extractJobTitleHint(input.input),
-        candidateHints: extractWriteCandidateHints(input.input),
+        jobId: readFirstNonEmptyString(effectiveInput, ['jobId', 'jobNumber', 'encryptJobId']),
+        jobTitle: extractJobTitleHint(effectiveInput),
+        candidateHints: extractWriteCandidateHints(effectiveInput),
         isWriteAction: true
       })
       const { result } = await runForResolvedAccount(
         'recruit_channel_request_attachment',
-        input as unknown as Record<string, unknown>,
+        { ...(input as unknown as Record<string, unknown>), input: effectiveInput },
         resolved,
         () =>
           cliRunner.channelRequestAttachment(input.platform, {
-            input: input.input,
+            input: effectiveInput,
             execute: input.execute,
+            preflight: input.preflight,
             requestId: input.requestId
           })
       )
@@ -2607,22 +2708,24 @@ export function createRecruitingToolRegistry(
     readOnly: false,
     inputSchema: channelControlledChatWriteInputSchema,
     execute: async (input) => {
+      const effectiveInput = mergeControlledChatWriteInput(input)
       const resolved = await resolveToolAccount({
         platform: input.platform,
         account: input.account,
-        jobId: readFirstNonEmptyString(input.input, ['jobId', 'jobNumber']),
-        jobTitle: extractJobTitleHint(input.input),
-        candidateHints: extractWriteCandidateHints(input.input),
+        jobId: readFirstNonEmptyString(effectiveInput, ['jobId', 'jobNumber', 'encryptJobId']),
+        jobTitle: extractJobTitleHint(effectiveInput),
+        candidateHints: extractWriteCandidateHints(effectiveInput),
         isWriteAction: true
       })
       const { result } = await runForResolvedAccount(
         'recruit_channel_send',
-        input as unknown as Record<string, unknown>,
+        { ...(input as unknown as Record<string, unknown>), input: effectiveInput },
         resolved,
         () =>
           cliRunner.channelSend(input.platform, {
-            input: input.input,
+            input: effectiveInput,
             execute: input.execute,
+            preflight: input.preflight,
             requestId: input.requestId
           })
       )
@@ -2639,65 +2742,52 @@ export function createRecruitingToolRegistry(
     readOnly: false,
     inputSchema: channelControlledChatWriteInputSchema,
     execute: async (input) => {
+      const effectiveInput = mergeControlledChatWriteInput(input)
+      const effectiveArgs = {
+        ...(input as unknown as Record<string, unknown>),
+        input: effectiveInput
+      }
       // Account resolution FIRST (0-network disambiguation before any write!)
       const resolved = await resolveToolAccount({
         platform: input.platform,
         account: input.account,
-        jobId: readFirstNonEmptyString(input.input, ['jobId', 'jobNumber']),
-        jobTitle: extractJobTitleHint(input.input),
-        candidateHints: extractWriteCandidateHints(input.input),
+        jobId:
+          readFirstNonEmptyString(effectiveInput, ['jobId', 'jobNumber', 'encryptJobId']) ??
+          readFirstNonEmptyString(asPlainObject(effectiveInput?.candidate), ['encryptJobId', 'jobId']),
+        jobTitle: extractJobTitleHint(effectiveInput),
+        candidateHints: extractWriteCandidateHints(effectiveInput),
         isWriteAction: true
       })
 
       // Guardrail C hard gate: when execute === true, EVERY target candidate MUST have a verified full online resume archived!
       if (input.execute === true) {
         const errorCode = fullResumeRequiredErrorCode(input.platform)
-        const greetTarget = extractPlatformGreetExecuteTarget(
-          'recruit_channel_greet',
-          input as unknown as Record<string, unknown>
-        )
-        const targetRefs =
-          greetTarget.isGreetExecute && greetTarget.candidateRefs && greetTarget.candidateRefs.length > 0
-            ? greetTarget.candidateRefs
-            : greetTarget.isGreetExecute && greetTarget.candidateRef
-              ? [greetTarget.candidateRef]
-              : []
+        const greetTarget = extractPlatformGreetExecuteTarget('recruit_channel_greet', effectiveArgs)
+        const candidateGroups =
+          greetTarget.isGreetExecute &&
+          greetTarget.candidateGroups &&
+          greetTarget.candidateGroups.length > 0
+            ? greetTarget.candidateGroups
+            : greetTarget.isGreetExecute && greetTarget.candidateRefs && greetTarget.candidateRefs.length > 0
+              ? [greetTarget.candidateRefs]
+              : greetTarget.isGreetExecute && greetTarget.candidateRef
+                ? [[greetTarget.candidateRef]]
+                : []
 
-        if (targetRefs.length === 0) {
+        if (candidateGroups.length === 0) {
           throw new PreExecuteGuardBlockedError({
             allowed: false,
             code: errorCode,
-            reason: `严禁仅凭卡片摘要打招呼：无法解析本次 ${input.platform} 打招呼的目标候选人标识（请提供 candidateRef / uid / resumeNumber），请先调用 recruit_channel_resume 读取完整在线简历后再执行打招呼。`,
+            reason: `严禁仅凭卡片摘要打招呼：无法解析本次 ${input.platform} 打招呼的目标候选人标识（请提供 candidateRef / uid / securityId / resumeNumber），请先调用 recruit_channel_resume 读取完整在线简历后再执行打招呼。`,
             acquiredLock: false,
             platform: input.platform
           })
         }
 
         const effectivePool = talentPoolStore ?? new TalentPoolStore({ configStore })
-        const rawInp = input.input ?? {}
-        const isMultiCandidateBatch =
-          Array.isArray(rawInp.candidates) ||
-          Array.isArray(rawInp.items) ||
-          Array.isArray(rawInp.contacts) ||
-          Array.isArray(rawInp.actions) ||
-          Array.isArray(rawInp.entries)
-
-        if (isMultiCandidateBatch) {
-          for (const ref of targetRefs) {
-            const check = await effectivePool.hasVerifiedFullOnlineResume(input.platform, ref)
-            if (!check.hasFullResume) {
-              throw new PreExecuteGuardBlockedError({
-                allowed: false,
-                code: errorCode,
-                reason: `严禁仅凭卡片摘要打招呼：${input.platform} 候选人 ${ref} 尚未读取并归档完整在线简历全文，请先调用 recruit_channel_resume 读取完整在线简历后再执行打招呼。`,
-                acquiredLock: false,
-                platform: input.platform
-              })
-            }
-          }
-        } else {
+        for (const group of candidateGroups) {
           let matchedAnyAlias = false
-          for (const ref of targetRefs) {
+          for (const ref of group) {
             const check = await effectivePool.hasVerifiedFullOnlineResume(input.platform, ref)
             if (check.hasFullResume) {
               matchedAnyAlias = true
@@ -2708,7 +2798,7 @@ export function createRecruitingToolRegistry(
             throw new PreExecuteGuardBlockedError({
               allowed: false,
               code: errorCode,
-              reason: `严禁仅凭卡片摘要打招呼：${input.platform} 候选人 ${targetRefs[0]} 尚未读取并归档完整在线简历全文，请先调用 recruit_channel_resume 读取完整在线简历后再执行打招呼。`,
+              reason: `严禁仅凭卡片摘要打招呼：${input.platform} 候选人 ${group[0]} 尚未读取并归档完整在线简历全文，请先调用 recruit_channel_resume 读取完整在线简历后再执行打招呼。`,
               acquiredLock: false,
               platform: input.platform
             })
@@ -2718,12 +2808,13 @@ export function createRecruitingToolRegistry(
 
       const { result } = await runForResolvedAccount(
         'recruit_channel_greet',
-        input as unknown as Record<string, unknown>,
+        effectiveArgs,
         resolved,
         () =>
           cliRunner.channelGreet(input.platform, {
-            input: input.input,
+            input: effectiveInput,
             execute: input.execute,
+            preflight: input.preflight,
             requestId: input.requestId
           })
       )
@@ -2740,22 +2831,24 @@ export function createRecruitingToolRegistry(
     readOnly: false,
     inputSchema: channelControlledChatWriteInputSchema,
     execute: async (input) => {
+      const effectiveInput = mergeControlledChatWriteInput(input)
       const resolved = await resolveToolAccount({
         platform: input.platform,
         account: input.account,
-        jobId: readFirstNonEmptyString(input.input, ['jobId', 'jobNumber']),
-        jobTitle: extractJobTitleHint(input.input),
-        candidateHints: extractWriteCandidateHints(input.input),
+        jobId: readFirstNonEmptyString(effectiveInput, ['jobId', 'jobNumber', 'encryptJobId']),
+        jobTitle: extractJobTitleHint(effectiveInput),
+        candidateHints: extractWriteCandidateHints(effectiveInput),
         isWriteAction: true
       })
       const { result } = await runForResolvedAccount(
         'recruit_channel_mark_read',
-        input as unknown as Record<string, unknown>,
+        { ...(input as unknown as Record<string, unknown>), input: effectiveInput },
         resolved,
         () =>
           cliRunner.channelMarkRead(input.platform, {
-            input: input.input,
+            input: effectiveInput,
             execute: input.execute,
+            preflight: input.preflight,
             requestId: input.requestId
           })
       )

@@ -2944,11 +2944,16 @@ function projectSingleCandidateItem(
     { outKey: 'resumeT', aliases: ['resumeT'] },
     { outKey: 'encryptUserId', aliases: ['encryptUserId'] },
     { outKey: 'encryptExpectId', aliases: ['encryptExpectId'] },
+    { outKey: 'expectId', aliases: ['expectId'] },
     { outKey: 'securityId', aliases: ['securityId'] },
     { outKey: 'encryptJobId', aliases: ['encryptJobId'] },
     { outKey: 'lid', aliases: ['lid'] },
+    { outKey: 'suid', aliases: ['suid'] },
     { outKey: 'geekId', aliases: ['geekId'] },
     { outKey: 'encryptGeekId', aliases: ['encryptGeekId'] },
+    { outKey: 'geekSource', aliases: ['geekSource'] },
+    { outKey: 'friendSource', aliases: ['friendSource'] },
+    { outKey: 'searchChatCardCostCount', aliases: ['searchChatCardCostCount'] },
     { outKey: 't', aliases: ['t'] },
     { outKey: 'k', aliases: ['k'] },
     { outKey: 'id', aliases: ['id'] },
@@ -3472,6 +3477,7 @@ export function buildRecruitingDshToolSpecs(
     const uid = dataObj.uid ? String(dataObj.uid) : null
     const candidateRef = dataObj.candidateRef ? String(dataObj.candidateRef) : null
     const resumeId = dataObj.resumeId ? String(dataObj.resumeId) : null
+    const encryptGeekId = dataObj.encryptGeekId ? String(dataObj.encryptGeekId) : null
     const responseObj =
       dataObj.response && typeof dataObj.response === 'object' && !Array.isArray(dataObj.response)
         ? (dataObj.response as Record<string, unknown>)
@@ -3510,7 +3516,7 @@ export function buildRecruitingDshToolSpecs(
 
     const headerLines = [
       `【在线简历已读取 · platform=${platform}${candidateName ? ` · ${candidateName}` : ''}】`,
-      `标识：uid=${uid ?? '-'} | candidateRef=${candidateRef ?? '-'}${resumeId ? ` | resumeId=${resumeId}` : ''}`,
+      `标识：uid=${uid ?? '-'} | candidateRef=${candidateRef ?? '-'}${encryptGeekId ? ` | encryptGeekId=${encryptGeekId}` : ''}${resumeId ? ` | resumeId=${resumeId}` : ''}`,
       archivedObj
         ? `留痕归档：已无损归档至本地人才库（${String(archivedObj.charCount ?? 0)} 字，sha256=${String(archivedObj.sha256 ?? '').slice(0, 12)}…），已满足打招呼前读全文门禁。`
         : '提示：如需执行打招呼，请确保已传 execute=true 读取并归档完整在线简历。'
@@ -4311,7 +4317,8 @@ export function buildRecruitingDshToolSpecs(
           description: '传 true 时沿本地已保存游标自动续翻下一页。'
         },
         extraInput: {
-          type: 'json',
+          type: 'object',
+          additionalProperties: true,
           description: '可选：附加平台过滤条件 JSON 对象。'
         }
       },
@@ -4362,7 +4369,8 @@ export function buildRecruitingDshToolSpecs(
             '可选：搜索关键词。全岗位通用策略：每次只传 1 个独立特殊经验/核心技术短词（如「低温」「超导」「核磁」「真空」「STM32」），严禁多词拼接或混入硕士/校招/27届/工程师等泛词；智联默认全国、不限活跃、每页 50 条、sort="匹配优先"（硬见底后请补跑 sort="综合排序" 去重并集，绝不因相关性低提前停翻）。'
         },
         input: {
-          type: 'json',
+          type: 'object',
+          additionalProperties: true,
           description:
             '可选：平台搜索条件 JSON 对象。智联筛选项（如 education/educations/schoolTypes/schoolNatures/isUnified/expectedCityIds/workYears/activeTime/sort）可放 filters 内或平铺传入，宿主机均会自动规范化归入 filters（智联默认 expectedCityIds=[]、activeTime="不限"、sort="匹配优先"）。'
         },
@@ -4427,7 +4435,8 @@ export function buildRecruitingDshToolSpecs(
         },
         account: ACCOUNT_PARAM_SPEC,
         input: {
-          type: 'json',
+          type: 'object',
+          additionalProperties: true,
           description: '可选：平台简历查询载荷 JSON 对象（如 BOSS 的 candidate 对象、智联的 resumeNumber/resumeK/resumeT、猎聘/51job 的 requestId/jobId/candidateRef）。'
         },
         candidateRef: {
@@ -4518,12 +4527,14 @@ export function buildRecruitingDshToolSpecs(
           description: '可选：BOSS 附件历史最大翻页数。'
         },
         input: {
-          type: 'json',
-          description: '可选：附加平台 JSON 参数（如智联 attachments/conversations 输入）。'
+          type: 'object',
+          additionalProperties: true,
+          description: '可选：附加平台 JSON 参数对象（如智联 attachments/conversations 输入）。'
         },
         downloadInput: {
-          type: 'json',
-          description: '可选：猎聘本人原件下载载荷。'
+          type: 'object',
+          additionalProperties: true,
+          description: '可选：猎聘本人原件下载载荷对象。'
         },
         executeDownload: {
           type: 'boolean',
@@ -4692,7 +4703,8 @@ export function buildRecruitingDshToolSpecs(
           description: '可选：此前 inbox 快照路径，用于对比新增/已读离开的变化。'
         },
         input: {
-          type: 'json',
+          type: 'object',
+          additionalProperties: true,
           description: '可选：兼容传给平台 CLI `inbox --input` 的筛选载荷对象。'
         },
         resume: {
@@ -4875,8 +4887,9 @@ export function buildRecruitingDshToolSpecs(
           description: '可选：每页条数（1~50）。'
         },
         input: {
-          type: 'json',
-          description: '可选：兼容会话列表筛选参数载荷（jobNumber/pageNo/pageSize/withUnread/tab/tag/keyword/filters 等）。'
+          type: 'object',
+          additionalProperties: true,
+          description: '可选：兼容会话列表筛选参数载荷对象（jobNumber/pageNo/pageSize/withUnread/tab/tag/keyword/filters 等）。'
         },
         resume: {
           type: 'boolean',
@@ -4937,8 +4950,9 @@ export function buildRecruitingDshToolSpecs(
         },
         account: ACCOUNT_PARAM_SPEC,
         input: {
-          type: 'json',
-          description: '可选：传给平台 CLI `history --input` 的完整参数（如 userId/sessionId/endTime 等）。'
+          type: 'object',
+          additionalProperties: true,
+          description: '可选：传给平台 CLI `history --input` 的完整参数对象（如 userId/sessionId/endTime/src/friendSource 等）。'
         },
         candidateRef: {
           type: 'string',
@@ -4991,8 +5005,9 @@ export function buildRecruitingDshToolSpecs(
         },
         account: ACCOUNT_PARAM_SPEC,
         input: {
-          type: 'json',
-          description: '可选：传给平台 CLI `download --input` 的下载载荷。'
+          type: 'object',
+          additionalProperties: true,
+          description: '可选：传给平台 CLI `download --input` 的下载载荷对象。'
         },
         uid: {
           type: 'string',
@@ -5061,8 +5076,39 @@ export function buildRecruitingDshToolSpecs(
         },
         account: ACCOUNT_PARAM_SPEC,
         input: {
-          type: 'json',
-          description: '可选：传给 CLI `request-attachment --input` 的候选人/会话载荷。'
+          type: 'object',
+          additionalProperties: true,
+          description:
+            '可选：传给 CLI `request-attachment --input` 的 JSON 对象载荷（如 BOSS `{ candidate: { uid, securityId, friendSource } }` 或简化 `{ uid }`）。'
+        },
+        candidate: {
+          type: 'object',
+          additionalProperties: true,
+          description: '可选：候选人对象（BOSS 支持 `{ uid, securityId, friendSource }`）。'
+        },
+        uid: {
+          type: 'string',
+          description: '可选：候选人平台数字 UID（BOSS 推荐直接传纯数字 uid，宿主机自动补全 securityId 与 friendSource）。'
+        },
+        candidateRef: {
+          type: 'string',
+          description: '可选：候选人 candidateRef / securityId / resumeNumber。'
+        },
+        securityId: {
+          type: 'string',
+          description: '可选：BOSS 会话/卡片 securityId 令牌。'
+        },
+        friendSource: {
+          type: 'integer',
+          description: '可选：BOSS 联系人 friendSource（默认 0）。'
+        },
+        message: {
+          type: 'string',
+          description: '可选：附带索要话术（智联/猎聘/51job 支持）。'
+        },
+        preflight: {
+          type: 'boolean',
+          description: '可选：BOSS 传 true 且 execute=false 时执行在线只读预检（--preflight）。'
         },
         execute: {
           type: 'boolean',
@@ -5111,8 +5157,35 @@ export function buildRecruitingDshToolSpecs(
         },
         account: ACCOUNT_PARAM_SPEC,
         input: {
-          type: 'json',
-          description: '可选：传给 CLI `send --input` 的消息与目标候选人载荷。'
+          type: 'object',
+          additionalProperties: true,
+          description:
+            '可选：传给 CLI `send --input` 的 JSON 对象载荷（如 BOSS `{ conversation: { uid, friendSource }, message }` 或简化 `{ uid, message }`）。'
+        },
+        conversation: {
+          type: 'object',
+          additionalProperties: true,
+          description: '可选：会话对象（BOSS 支持 `{ uid, friendSource }`）。'
+        },
+        uid: {
+          type: 'string',
+          description: '可选：候选人平台数字 UID。'
+        },
+        candidateRef: {
+          type: 'string',
+          description: '可选：候选人 candidateRef / resumeNumber。'
+        },
+        friendSource: {
+          type: 'integer',
+          description: '可选：BOSS 联系人 friendSource（默认 0）。'
+        },
+        message: {
+          type: 'string',
+          description: '可选：要发送的消息正文。'
+        },
+        preflight: {
+          type: 'boolean',
+          description: '可选：BOSS 传 true 且 execute=false 时执行在线只读预检（--preflight）。'
         },
         execute: {
           type: 'boolean',
@@ -5161,8 +5234,81 @@ export function buildRecruitingDshToolSpecs(
         },
         account: ACCOUNT_PARAM_SPEC,
         input: {
-          type: 'json',
-          description: '可选：传给 CLI `greet --input` 的候选人/话术载荷（需含 candidateRef / uid）。'
+          type: 'object',
+          additionalProperties: true,
+          description:
+            '可选：传给 CLI `greet --input` 的 JSON 对象载荷（如 BOSS `{ source: "recommend", candidate: { uid, securityId, encryptJobId, expectId, geekSource }, jobName, template }` 或 `{ securityId, message }`）。'
+        },
+        source: {
+          type: 'string',
+          enum: ['recommend', 'search'],
+          description: '可选：候选人发现渠道（recommend 推荐池 / search 搜索页；BOSS/智联使用）。'
+        },
+        candidate: {
+          type: 'object',
+          additionalProperties: true,
+          description:
+            '可选：候选人对象（BOSS 支持 `{ uid, geekId, securityId, encryptJobId, expectId, lid, geekSource, name }`；宿主机也会自动与推荐/搜索缓存补齐合并）。'
+        },
+        candidateRef: {
+          type: 'string',
+          description: '可选：候选人 candidateRef / securityId / resumeNumber。'
+        },
+        uid: {
+          type: 'string',
+          description: '可选：候选人平台数字 UID（BOSS 推荐同步传入以核验简历归档与防止推荐卡缺 UID）。'
+        },
+        securityId: {
+          type: 'string',
+          description: '可选：BOSS 推荐/搜索卡片 securityId 令牌。'
+        },
+        jobId: {
+          type: 'string',
+          description: '可选：职位 ID / jobNumber / encryptJobId。'
+        },
+        encryptJobId: {
+          type: 'string',
+          description: '可选：BOSS 加密职位 ID（encryptJobId）。'
+        },
+        jobName: {
+          type: 'string',
+          description: '可选：岗位名称（BOSS recommend 打招呼需要；也可由宿主机自动从岗位配置补齐）。'
+        },
+        expectId: {
+          type: 'string',
+          description: '可选：BOSS 推荐卡片 expectId。'
+        },
+        lid: {
+          type: 'string',
+          description: '可选：BOSS 推荐卡片 lid。'
+        },
+        geekSource: {
+          type: 'integer',
+          description: '可选：BOSS 推荐卡片 geekSource（默认 0）。'
+        },
+        message: {
+          type: 'string',
+          description: '可选：打招呼开场白正文（BOSS recommend 自动映射为 template；search 自动剥离）。'
+        },
+        template: {
+          type: 'string',
+          description: '可选：BOSS recommend 打招呼开场白模板。'
+        },
+        greetingText: {
+          type: 'string',
+          description: '可选：猎聘/智联/51job 打招呼话术。'
+        },
+        searchChatBudgetRemaining: {
+          type: 'integer',
+          description: '可选：BOSS search 搜索畅聊卡本轮剩余预算。'
+        },
+        dailyTargetUsed: {
+          type: 'integer',
+          description: '可选：BOSS 当日沟通额度目标上限。'
+        },
+        preflight: {
+          type: 'boolean',
+          description: '可选：BOSS 传 true 且 execute=false 时执行在线只读预检（--preflight）。'
         },
         execute: {
           type: 'boolean',
@@ -5211,8 +5357,34 @@ export function buildRecruitingDshToolSpecs(
         },
         account: ACCOUNT_PARAM_SPEC,
         input: {
-          type: 'json',
-          description: '可选：传给 CLI `mark-read --input` 的会话载荷。'
+          type: 'object',
+          additionalProperties: true,
+          description: '可选：传给 CLI `mark-read --input` 的会话载荷对象。'
+        },
+        conversation: {
+          type: 'object',
+          additionalProperties: true,
+          description: '可选：会话对象（BOSS 支持 `{ uid, friendSource }`）。'
+        },
+        uid: {
+          type: 'string',
+          description: '可选：候选人平台数字 UID。'
+        },
+        candidateRef: {
+          type: 'string',
+          description: '可选：候选人 candidateRef / resumeNumber。'
+        },
+        friendSource: {
+          type: 'integer',
+          description: '可选：BOSS 联系人 friendSource（默认 0）。'
+        },
+        reason: {
+          type: 'string',
+          description: '可选：已读处理说明（BOSS 自动生成 handledEvidence 使用）。'
+        },
+        preflight: {
+          type: 'boolean',
+          description: '可选：BOSS 传 true 且 execute=false 时执行在线只读预检（--preflight）。'
         },
         execute: {
           type: 'boolean',
@@ -7094,14 +7266,16 @@ export async function apply(
               }
             }
 
-            const targetRefs =
-              greetTarget.candidateRefs && greetTarget.candidateRefs.length > 0
-                ? greetTarget.candidateRefs
-                : greetTarget.candidateRef
-                  ? [greetTarget.candidateRef]
-                  : []
+            const candidateGroups =
+              greetTarget.candidateGroups && greetTarget.candidateGroups.length > 0
+                ? greetTarget.candidateGroups
+                : greetTarget.candidateRefs && greetTarget.candidateRefs.length > 0
+                  ? [greetTarget.candidateRefs]
+                  : greetTarget.candidateRef
+                    ? [[greetTarget.candidateRef]]
+                    : []
 
-            if (targetRefs.length === 0) {
+            if (candidateGroups.length === 0) {
               await releaseToolOnlyLockIfNeeded()
               const reason = `严禁仅凭卡片摘要打招呼：无法解析本次 ${targetPlat} 打招呼执行命令的目标候选人标识（${greetTarget.parseError || '请显式传入 --candidate-ref/--uid 或可读的 --input/--plan JSON 文件'}）。请先调用 ${resumeToolHint} 读取候选人在线简历全部内容并按「岗位提示词」初筛确认匹配后，再执行打招呼。`
               return {
@@ -7115,14 +7289,21 @@ export async function apply(
               }
             }
 
-            for (const ref of targetRefs) {
-              const resumeCheck = await host.talentPoolStore.hasVerifiedFullOnlineResume(
-                targetPlat,
-                ref
-              )
-              if (!resumeCheck.hasFullResume) {
+            for (const group of candidateGroups) {
+              let matchedAnyAlias = false
+              for (const ref of group) {
+                const resumeCheck = await host.talentPoolStore.hasVerifiedFullOnlineResume(
+                  targetPlat,
+                  ref
+                )
+                if (resumeCheck.hasFullResume) {
+                  matchedAnyAlias = true
+                  break
+                }
+              }
+              if (!matchedAnyAlias) {
                 await releaseToolOnlyLockIfNeeded()
-                const reason = `严禁仅凭卡片摘要打招呼：${targetPlat} 候选人 ${ref} 尚未读取完整在线简历全文。请先调用 ${resumeToolHint} 读取该候选人在线简历全部内容并按「岗位提示词」初筛确认匹配后，再执行打招呼。`
+                const reason = `严禁仅凭卡片摘要打招呼：${targetPlat} 候选人 ${group[0]} 尚未读取完整在线简历全文。请先调用 ${resumeToolHint} 读取该候选人在线简历全部内容并按「岗位提示词」初筛确认匹配后，再执行打招呼。`
                 return {
                   kind: 'deny',
                   reason,
