@@ -6,7 +6,14 @@ import { createElement } from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { afterEach, describe, expect, it } from 'vitest'
 import { WebviewNavControls } from '../src/client/components/MultiPageWebviewStack.js'
-import { ReviewWorkbench } from '../src/client/components/ReviewWorkbench.js'
+import {
+  ReviewWorkbench,
+  toggleOriginalAttachmentFilter
+} from '../src/client/components/ReviewWorkbench.js'
+import {
+  filterCaptureBatches,
+  type ReviewFilterState
+} from '../src/client/lib/review-utils.js'
 import {
   BOTS_PANEL_FULLWIDTH_ATTR,
   BOTS_RAIL_COLLAPSED_ATTR
@@ -92,8 +99,8 @@ function makeSampleCandidate(): ReviewCandidate {
 // ---------------------------------------------------------------------------
 // 1. Calibration Workbench Left Sidebar Filter Layout
 // ---------------------------------------------------------------------------
-describe('Item #238-1: Calibration sidebar 4-row filter layout with single right-aligned 有原件 toggle', () => {
-  it('keeps all 4 rows directly visible, places single 📎 有原件 toggle ml-auto on AI decision row, removes extra 原件 row, and enforces whitespace-nowrap shrink-0', () => {
+describe('Item #238-1: Calibration sidebar 4-row filter layout (Search + 有原件 on Row 1, AI decision row removed)', () => {
+  it('places 📎 有原件 beside the search bar on Row 1, deletes the AI decision filter row, keeps 平台/来源/人工 rows visible with whitespace-nowrap shrink-0, and preserves card AI badges', async () => {
     const sampleCandidate = makeSampleCandidate()
     const sampleBatch: CaptureBatchView = {
       batchId: 'batch-238',
@@ -140,65 +147,74 @@ describe('Item #238-1: Calibration sidebar 4-row filter layout with single right
       })
     )
 
-    // Subfilter row holds AI decision pills (全部 | 推荐 | 待核 | 排除) + single right-aligned 📎 有原件 toggle
-    const subfilterRowMatch = html.match(
-      /<div[^>]*data-testid="subfilter-row"[^>]*>([\s\S]*?)<\/div>\s*<div[^>]*data-testid="source-channel-filter"/
+    // Row 1 holds Search input (flex-1 min-w-0) + single compact 📎 有原件 toggle side-by-side
+    const row1Match = html.match(
+      /<div[^>]*data-testid="search-and-att-row"[^>]*>([\s\S]*?)<\/div>\s*<div[^>]*class="er-platform-strip"/
     )
-    expect(subfilterRowMatch).not.toBeNull()
-    const subfilterRowHtml = subfilterRowMatch![1] ?? ''
+    expect(row1Match).not.toBeNull()
+    expect(row1Match![0]).toContain('flex items-center gap-1.5')
+    const row1Html = row1Match![1] ?? ''
+    expect(row1Html).toContain('er-search-box flex-1 min-w-0')
+    expect(row1Html).toContain('aria-label="搜索候选人"')
 
-    const decisionRowMatch = subfilterRowHtml.match(
-      /<div[^>]*data-testid="decision-filter-row"[^>]*>([\s\S]*?)<\/div>/
-    )
-    expect(decisionRowMatch).not.toBeNull()
-    const decisionRowHtml = decisionRowMatch![1] ?? ''
-    expect(decisionRowHtml).toContain('全部')
-    expect(decisionRowHtml).toContain('推荐')
-    expect(decisionRowHtml).toContain('待核')
-    expect(decisionRowHtml).toContain('排除')
-
-    // Single compact 📎 有原件 toggle button right-aligned (ml-auto) on the same subfilter row
-    const attToggleMatch = subfilterRowHtml.match(
+    const attToggleMatch = row1Html.match(
       /<button[^>]*data-testid="att-filter-has"[^>]*>([\s\S]*?)<\/button>/
     )
     expect(attToggleMatch).not.toBeNull()
     expect(attToggleMatch![0]).toContain('er-att-toggle')
-    expect(attToggleMatch![0]).toContain('ml-auto')
-    expect(attToggleMatch![0]).toContain('whitespace-nowrap')
     expect(attToggleMatch![0]).toContain('shrink-0')
+    expect(attToggleMatch![0]).toContain('whitespace-nowrap')
+    expect(attToggleMatch![0]).toContain('aria-pressed="false"')
     expect(attToggleMatch![1]).toContain('<svg')
     expect(attToggleMatch![1]).toContain('>有原件<')
 
-    // Extra 原件 (全部 | 有原件 | 仅在线) row is completely removed from the sidebar
+    // AI decision filter row (全部 | 推荐 | 待核 | 排除) and extra 原件 row are completely removed
+    expect(html).not.toContain('data-testid="decision-filter-row"')
+    expect(html).not.toContain('data-testid="subfilter-row"')
+    expect(html).not.toContain('data-testid="decision-filter-recommend"')
+    expect(html).not.toContain('data-testid="decision-filter-review"')
+    expect(html).not.toContain('data-testid="decision-filter-reject"')
+    expect(html).not.toContain('aria-label="按 AI 结论筛选"')
     expect(html).not.toContain('data-testid="attachment-filter-row"')
     expect(html).not.toContain('data-testid="att-filter-all"')
     expect(html).not.toContain('data-testid="att-filter-online"')
 
-    // All 4 rows remain directly visible in exact order: 平台 -> 全部/推荐/待核/排除 + 有原件 -> 来源 -> 人工
-    const platIdx = html.indexOf('aria-label="按渠道筛选"')
-    const decIdx = html.indexOf('data-testid="decision-filter-row"')
+    // All 4 rows remain directly visible in exact order: Search+有原件 -> 平台 -> 来源 -> 人工
+    const row1Idx = html.indexOf('data-testid="search-and-att-row"')
     const attIdx = html.indexOf('data-testid="att-filter-has"')
+    const platIdx = html.indexOf('aria-label="按渠道筛选"')
     const srcIdx = html.indexOf('data-testid="source-channel-filter"')
     const humIdx = html.indexOf('data-testid="human-filter-row"')
-    expect(platIdx).toBeGreaterThan(-1)
-    expect(decIdx).toBeGreaterThan(platIdx)
-    expect(attIdx).toBeGreaterThan(decIdx)
-    expect(srcIdx).toBeGreaterThan(attIdx)
+    expect(row1Idx).toBeGreaterThan(-1)
+    expect(attIdx).toBeGreaterThan(row1Idx)
+    expect(platIdx).toBeGreaterThan(attIdx)
+    expect(srcIdx).toBeGreaterThan(platIdx)
     expect(humIdx).toBeGreaterThan(srcIdx)
 
-    // Filter section must not contain 仅在线
+    // Filter controls section contains no 推荐/待核/排除 decision pills and no 仅在线
     const metaIdx = html.indexOf('er-rail-meta')
     expect(metaIdx).toBeGreaterThan(humIdx)
-    const filterSection = html.slice(platIdx, metaIdx)
+    const filterSection = html.slice(row1Idx, metaIdx)
+    expect(filterSection).not.toContain('待核')
+    expect(filterSection).not.toContain('排除')
     expect(filterSection).not.toContain('仅在线')
+    expect(filterSection).toContain('猎聘')
+    expect(filterSection).toContain('BOSS')
+    expect(filterSection).toContain('智联')
+    expect(filterSection).toContain('51job')
+    expect(filterSection).toContain('推荐池')
+    expect(filterSection).toContain('搜索')
+    expect(filterSection).toContain('主动沟通')
+    expect(filterSection).toContain('认同')
+    expect(filterSection).toContain('不合适')
+    expect(filterSection).toContain('未审')
 
     // Every filter label & button across all 4 rows has whitespace-nowrap shrink-0
     const buttonTags = filterSection.match(/<button[^>]*>/g) ?? []
-    expect(buttonTags.length).toBe(18)
+    expect(buttonTags.length).toBe(14)
     for (const tag of buttonTags) {
       if (
         tag.includes('er-seg-btn') ||
-        tag.includes('er-mini-pill') ||
         tag.includes('er-att-toggle') ||
         tag.includes('er-source-filter-btn')
       ) {
@@ -212,6 +228,87 @@ describe('Item #238-1: Calibration sidebar 4-row filter layout with single right
       expect(spanTag).toContain('whitespace-nowrap')
       expect(spanTag).toContain('shrink-0')
     }
+
+    // Candidate card AI score/decision badge remains intact
+    const candidateSection = html.slice(metaIdx)
+    expect(candidateSection).toContain('陈明远')
+    expect(candidateSection).toContain('88')
+
+    // CSS aligns .er-att-toggle height & border-radius identically with .er-search-input
+    const css = await fs.readFile(
+      path.join(REPO_ROOT, 'packages', 'dsh-plugin-recruiting', 'src', 'client', 'styles', 'recruiting.css'),
+      'utf8'
+    )
+    const searchInputRule = css.match(/\.dsh-recruiting-root \.er-search-input \{([\s\S]*?)\}/)?.[1] ?? ''
+    const attToggleRule = css.match(/\.dsh-recruiting-root \.er-att-toggle \{([\s\S]*?)\}/)?.[1] ?? ''
+    expect(searchInputRule).toContain('height: 30px;')
+    expect(searchInputRule).toContain('border-radius: var(--radius-sm);')
+    expect(attToggleRule).toContain('height: 30px;')
+    expect(attToggleRule).toContain('border-radius: var(--radius-sm);')
+  })
+
+  it('toggles 📎 有原件 cleanly between all and verified original attachments only', () => {
+    const withOriginal = makeSampleCandidate()
+    const onlineOnly: ReviewCandidate = {
+      ...makeSampleCandidate(),
+      uid: 'cand-238-online',
+      name: '林致远',
+      attachment: {
+        kind: 'online_card',
+        verified: false,
+        localPath: null,
+        sha256: null,
+        filename: null
+      }
+    }
+    const batch: CaptureBatchView = {
+      batchId: 'batch-238-toggle',
+      batchNumber: 1,
+      platform: 'liepin',
+      jobTitle: '光学工程师',
+      roundId: 'round-238',
+      source: 'ai_turn',
+      createdAt: '2026-12-11T10:00:00.000Z',
+      updatedAt: '2026-12-11T10:00:00.000Z',
+      candidateCount: 2,
+      isLatest: true,
+      candidates: [withOriginal, onlineOnly]
+    }
+
+    const initialFilters: ReviewFilterState = {
+      platform: 'all',
+      sourcingChannel: 'all',
+      jobTitle: 'all',
+      decision: 'all',
+      humanFilter: 'all',
+      attachmentFilter: 'all',
+      onlyWithAttachment: false,
+      onlyWithOriginalResume: false,
+      searchQuery: ''
+    }
+
+    // Default: both candidates visible
+    expect(filterCaptureBatches([batch], initialFilters)[0]?.candidates.map((c) => c.uid)).toEqual([
+      'cand-238-1',
+      'cand-238-online'
+    ])
+
+    // 1st click: only verified original attachments
+    const onlyFilters = toggleOriginalAttachmentFilter(initialFilters)
+    expect(onlyFilters.attachmentFilter).toBe('has_attachment')
+    expect(onlyFilters.onlyWithAttachment).toBe(true)
+    expect(filterCaptureBatches([batch], onlyFilters)[0]?.candidates.map((c) => c.uid)).toEqual([
+      'cand-238-1'
+    ])
+
+    // 2nd click: toggles back to all
+    const restoredFilters = toggleOriginalAttachmentFilter(onlyFilters)
+    expect(restoredFilters.attachmentFilter).toBe('all')
+    expect(restoredFilters.onlyWithAttachment).toBe(false)
+    expect(filterCaptureBatches([batch], restoredFilters)[0]?.candidates.map((c) => c.uid)).toEqual([
+      'cand-238-1',
+      'cand-238-online'
+    ])
   })
 })
 

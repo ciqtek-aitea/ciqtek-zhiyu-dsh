@@ -247,6 +247,16 @@ function isEditableElement(target: EventTarget | null): boolean {
   return false
 }
 
+export function toggleOriginalAttachmentFilter(prev: ReviewFilterState): ReviewFilterState {
+  const isCurrentlyOnly = prev.attachmentFilter === 'has_attachment' || prev.onlyWithAttachment
+  const next = isCurrentlyOnly ? 'all' : 'has_attachment'
+  return {
+    ...prev,
+    attachmentFilter: next,
+    onlyWithAttachment: next === 'has_attachment'
+  }
+}
+
 export function ReviewWorkbench({
   round = null,
   candidates: directCandidates,
@@ -493,7 +503,7 @@ export function ReviewWorkbench({
   const humanFilterBaseCandidates = useMemo(() => {
     const baseBatches = filterCaptureBatches(
       scopedBatches,
-      { ...filters, humanFilter: 'all' },
+      { ...filters, decision: 'all', humanFilter: 'all' },
       fullTextMatchedUids
     )
     return dedupeCandidatesByUid(baseBatches.flatMap((b) => b.candidates))
@@ -505,7 +515,7 @@ export function ReviewWorkbench({
   )
 
   const filteredBatches = useMemo(
-    () => filterCaptureBatches(scopedBatches, filters, fullTextMatchedUids),
+    () => filterCaptureBatches(scopedBatches, { ...filters, decision: 'all' }, fullTextMatchedUids),
     [scopedBatches, filters, fullTextMatchedUids]
   )
 
@@ -542,7 +552,6 @@ export function ReviewWorkbench({
     Boolean(filters.accountId && filters.accountId !== 'all') ||
     Boolean(filters.sourcingChannel && filters.sourcingChannel !== 'all') ||
     Boolean(filters.jobTitle && filters.jobTitle !== 'all') ||
-    filters.decision !== 'all' ||
     Boolean(filters.humanFilter && filters.humanFilter !== 'all') ||
     Boolean(filters.attachmentFilter && filters.attachmentFilter !== 'all') ||
     filters.onlyWithAttachment ||
@@ -1461,41 +1470,57 @@ export function ReviewWorkbench({
               aria-label="候选人筛选与名单"
             >
               <div className="er-rail-controls">
-                {/* Search Input (/ or ⌘K) */}
-                <div className="er-search-box">
-                  <Search className="er-search-icon h-3.5 w-3.5" />
-                  <input
-                    ref={searchInputRef}
-                    type="text"
-                    value={filters.searchQuery}
-                    onChange={(e) => {
-                      const next = e.target.value
-                      setFilters((f) => ({ ...f, searchQuery: next }))
-                      onSearchQueryChange?.(next)
-                    }}
-                    placeholder="搜姓名、公司、技能或简历原文…"
-                    aria-label="搜索候选人"
-                    className="er-search-input"
-                  />
-                  {filters.searchQuery ? (
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setFilters((f) => ({ ...f, searchQuery: '' }))
-                        onSearchQueryChange?.('')
+                {/* Row 1: Search Input (/ or ⌘K) + Single Compact Original Attachment Toggle */}
+                <div className="er-search-row flex items-center gap-1.5" data-testid="search-and-att-row">
+                  <div className="er-search-box flex-1 min-w-0">
+                    <Search className="er-search-icon h-3.5 w-3.5" />
+                    <input
+                      ref={searchInputRef}
+                      type="text"
+                      value={filters.searchQuery}
+                      onChange={(e) => {
+                        const next = e.target.value
+                        setFilters((f) => ({ ...f, searchQuery: next }))
+                        onSearchQueryChange?.(next)
                       }}
-                      title="清空搜索"
-                      aria-label="清空搜索"
-                      className="er-search-clear"
-                    >
-                      <X className="h-3 w-3" />
-                    </button>
-                  ) : (
-                    <span className="er-kbd er-search-hint">/</span>
-                  )}
+                      placeholder="搜姓名、公司、技能或简历原文…"
+                      aria-label="搜索候选人"
+                      className="er-search-input"
+                    />
+                    {filters.searchQuery ? (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setFilters((f) => ({ ...f, searchQuery: '' }))
+                          onSearchQueryChange?.('')
+                        }}
+                        title="清空搜索"
+                        aria-label="清空搜索"
+                        className="er-search-clear"
+                      >
+                        <X className="h-3 w-3" />
+                      </button>
+                    ) : (
+                      <span className="er-kbd er-search-hint">/</span>
+                    )}
+                  </div>
+
+                  <button
+                    type="button"
+                    data-testid="att-filter-has"
+                    aria-pressed={
+                      filters.attachmentFilter === 'has_attachment' || filters.onlyWithAttachment
+                    }
+                    onClick={() => setFilters(toggleOriginalAttachmentFilter)}
+                    title="仅显示已核验本人附件原件的候选人"
+                    className={`er-att-toggle shrink-0 whitespace-nowrap ${filters.attachmentFilter === 'has_attachment' || filters.onlyWithAttachment ? 'is-active' : ''}`}
+                  >
+                    <Paperclip className="h-3 w-3 shrink-0" />
+                    <span>有原件</span>
+                  </button>
                 </div>
 
-                {/* 4-Platform Light Segmented Strip */}
+                {/* Row 2: 4-Platform Light Segmented Strip */}
                 <div className="er-platform-strip" role="group" aria-label="按渠道筛选">
                   {(
                     [
@@ -1548,61 +1573,7 @@ export function ReviewWorkbench({
                   </div>
                 )}
 
-                {/* Row 2: AI Decision Pills + Single Right-Aligned Original Attachment Toggle */}
-                <div className="er-subfilter-row" data-testid="subfilter-row">
-                  <div
-                    className="er-decision-pills"
-                    role="group"
-                    aria-label="按 AI 结论筛选"
-                    data-testid="decision-filter-row"
-                  >
-                    {(
-                      [
-                        ['all', '全部'],
-                        ['recommend', '推荐'],
-                        ['review', '待核'],
-                        ['reject', '排除']
-                      ] as const
-                    ).map(([dec, label]) => (
-                      <button
-                        key={dec}
-                        type="button"
-                        data-testid={`decision-filter-${dec}`}
-                        onClick={() => setFilters((f) => ({ ...f, decision: dec }))}
-                        className={`er-mini-pill whitespace-nowrap shrink-0 ${filters.decision === dec ? 'is-active' : ''}`}
-                      >
-                        {label}
-                      </button>
-                    ))}
-                  </div>
-
-                  <button
-                    type="button"
-                    data-testid="att-filter-has"
-                    aria-pressed={
-                      filters.attachmentFilter === 'has_attachment' || filters.onlyWithAttachment
-                    }
-                    onClick={() =>
-                      setFilters((f) => {
-                        const isCurrentlyOnly =
-                          f.attachmentFilter === 'has_attachment' || f.onlyWithAttachment
-                        const next = isCurrentlyOnly ? 'all' : 'has_attachment'
-                        return {
-                          ...f,
-                          attachmentFilter: next,
-                          onlyWithAttachment: next === 'has_attachment'
-                        }
-                      })
-                    }
-                    title="仅显示已核验本人附件原件的候选人"
-                    className={`er-att-toggle ml-auto whitespace-nowrap shrink-0 ${filters.attachmentFilter === 'has_attachment' || filters.onlyWithAttachment ? 'is-active' : ''}`}
-                  >
-                    <Paperclip className="h-3 w-3 shrink-0" />
-                    <span>有原件</span>
-                  </button>
-                </div>
-
-                {/* Compact Sourcing Channel Filter Row (推荐池 / 搜索 / 主动沟通) */}
+                {/* Row 3: Compact Sourcing Channel Filter Row (推荐池 / 搜索 / 主动沟通) */}
                 <div
                   className="er-source-filter-row"
                   role="group"
