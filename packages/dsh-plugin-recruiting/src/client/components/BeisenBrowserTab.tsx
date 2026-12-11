@@ -8,8 +8,7 @@ import type {
 import {
   attachBrowserTabUrlMemory,
   clearRememberedBrowserUrl,
-  loadRememberedBrowserUrl,
-  type BrowserTabUrlMemoryHandle
+  loadRememberedBrowserUrl
 } from '../lib/browser-tab-url-memory.js'
 import {
   DEFAULT_AUTO_SYNC_COOLDOWN_MS,
@@ -24,13 +23,14 @@ import {
   type DesktopBrowserBridge,
   type RecruitingApiClient
 } from '../types.js'
-
-interface WebviewElementLike extends HTMLElement {
-  src: string
-  getURL?: () => string
-  reload?: () => void
-  loadURL?: (url: string) => Promise<void> | void
-}
+import {
+  EMPTY_MULTI_PAGE_NAV_STATE,
+  MultiPageWebviewStack,
+  WebviewNavControls,
+  type MultiPageNavState,
+  type MultiPageWebviewHandle,
+  type WebviewElementLike
+} from './MultiPageWebviewStack.js'
 
 interface BeisenAutoSyncHandle {
   cancelPending: () => void
@@ -392,10 +392,9 @@ export function BeisenBrowserTab({
   const [autoSyncHint, setAutoSyncHint] = useState<string | null>(null)
   const [sseDegraded, setSseDegraded] = useState(false)
   const [webviewState, setWebviewState] = useState<'idle' | 'ready' | 'fallback' | 'error'>('idle')
-  const [webviewError, setWebviewError] = useState<string | null>(null)
+  const [navState, setNavState] = useState<MultiPageNavState>(EMPTY_MULTI_PAGE_NAV_STATE)
 
-  const containerRef = useRef<HTMLDivElement | null>(null)
-  const webviewRef = useRef<WebviewElementLike | null>(null)
+  const stackHandleRef = useRef<MultiPageWebviewHandle | null>(null)
   const leaseRef = useRef<string | null>(null)
   const autoSyncHandleRef = useRef<BeisenAutoSyncHandle | null>(null)
   const syncingRef = useRef(false)
@@ -534,19 +533,11 @@ export function BeisenBrowserTab({
     }
   }, [isActive, refreshStatus])
 
-  // Apply pointer-events + inert barrier while private protocol is executing
+  // Cancel pending auto-sync while private protocol is executing
   useEffect(() => {
     isBusyRef.current = isBusy
     if (isBusy) {
       autoSyncHandleRef.current?.cancelPending()
-    }
-    const el = webviewRef.current
-    if (!el) return
-    el.style.pointerEvents = isBusy ? 'none' : 'auto'
-    if (isBusy) {
-      el.setAttribute('inert', '')
-    } else {
-      el.removeAttribute('inert')
     }
   }, [isBusy])
 
@@ -566,7 +557,7 @@ export function BeisenBrowserTab({
     if (!transitionedToExpired || redirectedForExpiredRef.current || webviewState !== 'ready' || isBusy) {
       return
     }
-    const el = webviewRef.current
+    const el = stackHandleRef.current?.getPrimaryWebview()
     if (!el?.loadURL) return
     const currentUrl = resolveWebviewUrl(el)
     if (
@@ -575,7 +566,7 @@ export function BeisenBrowserTab({
     ) {
       redirectedForExpiredRef.current = true
       autoSyncHandleRef.current?.cancelPending()
-      void el.loadURL(descriptor.loginUrl)
+      stackHandleRef.current?.navigatePrimary(descriptor.loginUrl, { focusPrimary: true })
     }
   }, [personalWeb?.state, personalWeb?.verified, webviewState, isBusy, descriptor.loginUrl])
 
@@ -598,7 +589,10 @@ export function BeisenBrowserTab({
       }
       try {
         if (browserBridge?.readSessionSnapshot && apiClient.syncBeisenWebSession) {
-          const lease = leaseRef.current || descriptor.partition
+          const lease =
+            stackHandleRef.current?.getBestLeaseForSnapshot('https://cloud.italent.cn') ||
+            leaseRef.current ||
+            descriptor.partition
           const snapshot = await browserBridge.readSessionSnapshot(lease, descriptor.allowedDomains)
           const res = await apiClient.syncBeisenWebSession({
             snapshot,
@@ -645,149 +639,74 @@ export function BeisenBrowserTab({
     performSyncAndVerifyRef.current = performSyncAndVerify
   }, [performSyncAndVerify])
 
-  // Mount persistent `<webview partition="persist:dsh-recruit-beisen">` with strict lease management
-  useEffect(() => {
-    const isElectronEnv =
-      typeof window !== 'undefined' &&
-      typeof navigator !== 'undefined' &&
-      /Electron/i.test(navigator.userAgent)
+  const resolveInitialUrl = useCallback(() => {
+    const rememberedUrl = loadRememberedBrowserUrl('beisen', {
+      allowedDomains: descriptor.allowedDomains
+    })
+    return personalWebRef.current?.state === 'expired'
+      ? descriptor.loginUrl
+      : (rememberedUrl ?? descriptor.homeUrl)
+  }, [descriptor.allowedDomains, descriptor.homeUrl, descriptor.loginUrl])
 
-    if (!isElectronEnv || !browserBridge?.acquire) {
-      setWebviewState('fallback')
-      return
-    }
-
-    const container = containerRef.current
-    if (!container) return
-
-    let mounted = true
-    let acquiredLease: string | null = null
-    let mountedEl: WebviewElementLike | null = null
-    let onDomReadyRef: (() => void) | null = null
-    let autoSyncHandle: BeisenAutoSyncHandle | null = null
-    let urlMemoryHandle: BrowserTabUrlMemoryHandle | null = null
-
-    void browserBridge
-      .acquire(descriptor.partition)
-      .then((reservation) => {
-        if (!mounted) {
-          void browserBridge.release?.(reservation.lease)
-          return
-        }
-        acquiredLease = reservation.lease
-        leaseRef.current = reservation.lease
-
-        const webview = document.createElement('webview') as unknown as WebviewElementLike
-        webview.dataset.sidebarBrowserFrame = 'webview'
-        webview.setAttribute('name', reservation.lease)
-        webview.setAttribute('partition', reservation.partition)
-        webview.setAttribute('allowpopups', '')
-        webview.setAttribute('src', `about:blank#${reservation.lease}`)
-        webview.style.width = '100%'
-        webview.style.height = '100%'
-        webview.style.border = 'none'
-        webview.style.pointerEvents = isBusyRef.current ? 'none' : 'auto'
-        if (isBusyRef.current) {
-          webview.setAttribute('inert', '')
-        }
-
-        const onDomReady = () => {
-          if (!mounted) return
-          setWebviewState('ready')
-          if (webview.loadURL) {
-            const rememberedUrl = loadRememberedBrowserUrl('beisen', {
-              allowedDomains: descriptor.allowedDomains
-            })
-            const initialUrl =
-              personalWebRef.current?.state === 'expired'
-                ? descriptor.loginUrl
-                : (rememberedUrl ?? descriptor.homeUrl)
-            void webview.loadURL(initialUrl)
-          }
-        }
-        onDomReadyRef = onDomReady
-        webview.addEventListener('dom-ready', onDomReady, { once: true })
-
-        autoSyncHandle = attachBeisenWebviewAutoSync({
-          webview,
-          canSync: () =>
-            mounted &&
-            typeof browserBridge.readSessionSnapshot === 'function' &&
-            !isBusyRef.current,
-          onTriggerSync: () => performSyncAndVerifyRef.current('auto')
-        })
-        autoSyncHandleRef.current = autoSyncHandle
-
-        urlMemoryHandle = attachBrowserTabUrlMemory({
-          channel: 'beisen',
-          webview,
-          allowedDomains: descriptor.allowedDomains
-        })
-
-        container.replaceChildren(webview)
-        mountedEl = webview
-        webviewRef.current = webview
+  const handlePrimaryWebviewAttached = useCallback(
+    (webview: WebviewElementLike) => {
+      let active = true
+      const autoSyncHandle = attachBeisenWebviewAutoSync({
+        webview,
+        canSync: () =>
+          active &&
+          typeof browserBridge?.readSessionSnapshot === 'function' &&
+          !isBusyRef.current,
+        onTriggerSync: () => performSyncAndVerifyRef.current('auto')
       })
-      .catch((err: unknown) => {
-        if (!mounted) return
-        setWebviewState('error')
-        setWebviewError((err as Error)?.message || '初始化北森持久化浏览器失败')
+      autoSyncHandleRef.current = autoSyncHandle
+
+      const urlMemoryHandle = attachBrowserTabUrlMemory({
+        channel: 'beisen',
+        webview,
+        allowedDomains: descriptor.allowedDomains
       })
 
-    return () => {
-      mounted = false
-      if (urlMemoryHandle) {
+      return () => {
+        active = false
         urlMemoryHandle.dispose()
-        urlMemoryHandle = null
-      }
-      if (autoSyncHandle) {
         autoSyncHandle.dispose()
         if (autoSyncHandleRef.current === autoSyncHandle) {
           autoSyncHandleRef.current = null
         }
-        autoSyncHandle = null
       }
-      if (mountedEl) {
-        if (onDomReadyRef) {
-          mountedEl.removeEventListener('dom-ready', onDomReadyRef)
-          onDomReadyRef = null
-        }
-        mountedEl.remove()
-        mountedEl = null
-      }
-      webviewRef.current = null
-      if (acquiredLease) {
-        void browserBridge.release?.(acquiredLease)
-        if (leaseRef.current === acquiredLease) {
-          leaseRef.current = null
-        }
-      }
-    }
-  }, [browserBridge, descriptor.allowedDomains, descriptor.homeUrl, descriptor.loginUrl, descriptor.partition])
+    },
+    [browserBridge, descriptor.allowedDomains]
+  )
+
+  const handlePrimaryLeaseChange = useCallback((lease: string | null) => {
+    leaseRef.current = lease
+  }, [])
+
+  const handlePrimaryStateChange = useCallback(
+    (nextState: 'idle' | 'ready' | 'fallback' | 'error') => {
+      setWebviewState(nextState)
+    },
+    []
+  )
+
+  const handleStackReady = useCallback((handle: MultiPageWebviewHandle | null) => {
+    stackHandleRef.current = handle
+  }, [])
 
   const handleGoHome = () => {
     if (isBusy) return
     setActionError(null)
     clearRememberedBrowserUrl('beisen')
     autoSyncHandleRef.current?.cancelPending()
-    const el = webviewRef.current
-    if (el?.loadURL) {
-      void el.loadURL(descriptor.homeUrl)
-    } else if (el?.reload) {
-      el.reload()
-    }
+    stackHandleRef.current?.navigatePrimary(descriptor.homeUrl, { focusPrimary: true })
   }
 
   const handleRelogin = () => {
     if (isBusy) return
     setActionError(null)
     autoSyncHandleRef.current?.cancelPending()
-    const el = webviewRef.current
-    if (el?.loadURL) {
-      void el.loadURL(descriptor.loginUrl)
-    } else if (el?.reload) {
-      el.reload()
-    }
+    stackHandleRef.current?.navigatePrimary(descriptor.loginUrl, { focusPrimary: true })
   }
 
   const isVerifiedOnline = personalWeb?.state === 'online' && personalWeb.verified === true
@@ -856,6 +775,15 @@ export function BeisenBrowserTab({
             />
             <span className="truncate">{syncDisplay.text}</span>
           </span>
+
+          <WebviewNavControls
+            testIdPrefix="beisen"
+            navState={navState}
+            disabled={isBusy}
+            onGoBack={() => stackHandleRef.current?.goBack()}
+            onGoForward={() => stackHandleRef.current?.goForward()}
+            onReload={() => stackHandleRef.current?.reload()}
+          />
 
           <button
             type="button"
@@ -974,40 +902,49 @@ export function BeisenBrowserTab({
         data-testid="channel-pane-beisen"
         className="relative min-h-0 flex-1 overflow-hidden"
       >
-        <div
-          ref={containerRef}
-          className={`h-full w-full ${webviewState === 'fallback' || webviewState === 'error' ? 'hidden' : 'block'}`}
-        />
-
-        {(webviewState === 'fallback' || webviewState === 'error') && (
-          <div className="flex h-full flex-col items-center justify-center p-6 text-center">
-            <div className="max-w-md space-y-2.5 rounded-lg border border-border-default bg-bg-subtle p-5">
-              <div className="text-[13.5px] font-semibold text-text-primary">
-                {descriptor.label}常驻个人浏览器（{descriptor.partition}）
-              </div>
-              {webviewError && (
-                <div className="rounded border border-status-danger-border bg-status-danger-bg px-2.5 py-1.5 text-[11.5px] text-status-danger">
-                  {webviewError}
+        <MultiPageWebviewStack
+          partition={descriptor.partition}
+          primaryTabLabel="北森主页面"
+          browserBridge={browserBridge}
+          resolveInitialUrl={resolveInitialUrl}
+          onPrimaryWebviewAttached={handlePrimaryWebviewAttached}
+          onPrimaryLeaseChange={handlePrimaryLeaseChange}
+          onPrimaryStateChange={handlePrimaryStateChange}
+          onNavStateChange={setNavState}
+          onHandleReady={handleStackReady}
+          isLocked={isBusy}
+          testIdPrefix="beisen"
+          errorFallbackMessage="初始化北森持久化浏览器失败"
+          renderFallback={({ error }) => (
+            <div className="flex h-full flex-col items-center justify-center p-6 text-center">
+              <div className="max-w-md space-y-2.5 rounded-lg border border-border-default bg-bg-subtle p-5">
+                <div className="text-[13.5px] font-semibold text-text-primary">
+                  {descriptor.label}常驻个人浏览器（{descriptor.partition}）
                 </div>
-              )}
-              <p className="text-[12px] leading-relaxed text-text-secondary">
-                在二开版 DeepSeek Harness Desktop 中此处常驻保活{' '}
-                <code className="font-mono text-[11px]">&lt;webview&gt;</code> 访问{' '}
-                <span className="font-mono">{descriptor.homeUrl}</span>
-                ；登录后重启不掉线，通过严格单向只读{' '}
-                <code className="font-mono text-[11px]">readSessionSnapshot</code> 同步个人会话供
-                @beisen 执行业务筛选。
-              </p>
-              <div className="rounded-md border border-border-subtle bg-bg-canvas p-2.5 text-left text-[11.5px] text-text-secondary">
-                <div>当前会话状态：{beisenStateBadgeLabel(personalWeb)}</div>
-                {personalWeb?.operatorName && (
-                  <div className="mt-1">已验明操作人：{personalWeb.operatorName}</div>
+                {error && (
+                  <div className="rounded border border-status-danger-border bg-status-danger-bg px-2.5 py-1.5 text-[11.5px] text-status-danger">
+                    {error}
+                  </div>
                 )}
-                <div className="mt-1">域名白名单：{descriptor.allowedDomains.join(', ')}</div>
+                <p className="text-[12px] leading-relaxed text-text-secondary">
+                  在二开版 DeepSeek Harness Desktop 中此处常驻保活{' '}
+                  <code className="font-mono text-[11px]">&lt;webview&gt;</code> 访问{' '}
+                  <span className="font-mono">{descriptor.homeUrl}</span>
+                  ；登录后重启不掉线，通过严格单向只读{' '}
+                  <code className="font-mono text-[11px]">readSessionSnapshot</code> 同步个人会话供
+                  @beisen 执行业务筛选。
+                </p>
+                <div className="rounded-md border border-border-subtle bg-bg-canvas p-2.5 text-left text-[11.5px] text-text-secondary">
+                  <div>当前会话状态：{beisenStateBadgeLabel(personalWeb)}</div>
+                  {personalWeb?.operatorName && (
+                    <div className="mt-1">已验明操作人：{personalWeb.operatorName}</div>
+                  )}
+                  <div className="mt-1">域名白名单：{descriptor.allowedDomains.join(', ')}</div>
+                </div>
               </div>
             </div>
-          </div>
-        )}
+          )}
+        />
 
         {/* Private Protocol Execution Mutex Lock Overlay (Full-coverage z-30 barrier) */}
         {isBusy && (

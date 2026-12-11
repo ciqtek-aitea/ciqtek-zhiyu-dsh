@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react'
-import { CheckCircle2, ExternalLink, Home, KeyRound, LogOut, RefreshCw, ShieldCheck, X } from 'lucide-react'
+import { CheckCircle2, ExternalLink, Home, KeyRound, LogOut, ShieldCheck, X } from 'lucide-react'
 import {
   ZHIYU_BROWSER_PARTITION,
   type ZhiyuAuthStatus,
@@ -8,10 +8,17 @@ import {
 import {
   attachBrowserTabUrlMemory,
   clearRememberedBrowserUrl,
-  loadRememberedBrowserUrl,
-  type BrowserTabUrlMemoryHandle
+  loadRememberedBrowserUrl
 } from '../lib/browser-tab-url-memory.js'
 import type { DesktopBrowserBridge, RecruitingApiClient } from '../types.js'
+import {
+  EMPTY_MULTI_PAGE_NAV_STATE,
+  MultiPageWebviewStack,
+  WebviewNavControls,
+  type MultiPageNavState,
+  type MultiPageWebviewHandle,
+  type WebviewElementLike
+} from './MultiPageWebviewStack.js'
 
 type DeviceAuthFlowStatus = 'idle' | 'pending' | 'approved' | 'expired' | 'denied' | 'error'
 
@@ -49,13 +56,6 @@ function stopSharedDevicePolling(): void {
     clearTimeout(sharedPollTimer)
     sharedPollTimer = null
   }
-}
-
-interface WebviewElementLike extends HTMLElement {
-  src: string
-  getURL?: () => string
-  reload?: () => void
-  loadURL?: (url: string) => Promise<void> | void
 }
 
 export interface ZhiyuPlatformTabProps {
@@ -96,16 +96,12 @@ export function ZhiyuPlatformTab({
   const [loadingAuth, setLoadingAuth] = useState(false)
   const [deviceState, setDeviceState] = useState<SharedDeviceAuthState>(sharedDeviceAuth)
 
-  const webviewContainerRef = useRef<HTMLDivElement | null>(null)
-  const webviewRef = useRef<WebviewElementLike | null>(null)
-  const webviewReadyRef = useRef(false)
+  const stackHandleRef = useRef<MultiPageWebviewHandle | null>(null)
   const pendingUrlRef = useRef<string>(initialUrl)
-  const leaseRef = useRef<string | null>(null)
   const wasActiveRef = useRef(isActive)
   const onAuthStatusChangedRef = useRef(onAuthStatusChanged)
   onAuthStatusChangedRef.current = onAuthStatusChanged
-  const [webviewState, setWebviewState] = useState<'idle' | 'ready' | 'fallback' | 'error'>('idle')
-  const [webviewError, setWebviewError] = useState<string | null>(null)
+  const [navState, setNavState] = useState<MultiPageNavState>(EMPTY_MULTI_PAGE_NAV_STATE)
 
   useEffect(() => {
     const onChange = (next: SharedDeviceAuthState) => {
@@ -150,103 +146,29 @@ export function ZhiyuPlatformTab({
   const navigateWebview = useCallback((url: string) => {
     setCurrentUrl(url)
     pendingUrlRef.current = url
-    if (webviewReadyRef.current && webviewRef.current?.loadURL) {
-      void webviewRef.current.loadURL(url)
-    }
+    stackHandleRef.current?.navigatePrimary(url, { focusPrimary: true })
   }, [])
 
-  // Acquire persistent partition lease and mount Electron `<webview>` using DSH `about:blank#<lease>` protocol
-  useEffect(() => {
-    const isElectronEnv =
-      typeof window !== 'undefined' &&
-      typeof navigator !== 'undefined' &&
-      /Electron/i.test(navigator.userAgent)
+  const resolveInitialUrl = useCallback(() => pendingUrlRef.current, [])
 
-    if (!isElectronEnv || !browserBridge?.acquire) {
-      setWebviewState('fallback')
-      return
-    }
-
-    const container = webviewContainerRef.current
-    if (!container) return
-
-    let active = true
-    let acquiredLease: string | null = null
-    let mountedEl: WebviewElementLike | null = null
-    let onDomReadyRef: (() => void) | null = null
-    let urlMemoryHandle: BrowserTabUrlMemoryHandle | null = null
-
-    void browserBridge
-      .acquire(ZHIYU_BROWSER_PARTITION)
-      .then((reservation) => {
-        if (!active) {
-          void browserBridge.release?.(reservation.lease)
-          return
-        }
-        acquiredLease = reservation.lease
-        leaseRef.current = reservation.lease
-        webviewReadyRef.current = false
-
-        const webview = document.createElement('webview') as unknown as WebviewElementLike
-        webview.dataset.sidebarBrowserFrame = 'webview'
-        webview.setAttribute('name', reservation.lease)
-        webview.setAttribute('partition', reservation.partition)
-        webview.setAttribute('allowpopups', '')
-        webview.setAttribute('src', `about:blank#${reservation.lease}`)
-        webview.style.width = '100%'
-        webview.style.height = '100%'
-        webview.style.border = 'none'
-
-        const onDomReady = () => {
-          if (!active) return
-          webviewReadyRef.current = true
-          setWebviewState('ready')
-          if (webview.loadURL) {
-            void webview.loadURL(pendingUrlRef.current)
-          }
-        }
-        onDomReadyRef = onDomReady
-        webview.addEventListener('dom-ready', onDomReady, { once: true })
-
-        urlMemoryHandle = attachBrowserTabUrlMemory({
-          channel: 'zhiyu',
-          webview,
-          origin: normalizedOrigin,
-          onPersistedUrl: (url) => setCurrentUrl(url)
-        })
-
-        container.replaceChildren(webview)
-        mountedEl = webview
-        webviewRef.current = webview
+  const handlePrimaryWebviewAttached = useCallback(
+    (webview: WebviewElementLike) => {
+      const urlMemoryHandle = attachBrowserTabUrlMemory({
+        channel: 'zhiyu',
+        webview,
+        origin: normalizedOrigin,
+        onPersistedUrl: (url) => setCurrentUrl(url)
       })
-      .catch((err: unknown) => {
-        if (!active) return
-        setWebviewState('error')
-        setWebviewError((err as Error)?.message || '初始化知遇持久化浏览器失败')
-      })
-
-    return () => {
-      active = false
-      webviewReadyRef.current = false
-      if (urlMemoryHandle) {
+      return () => {
         urlMemoryHandle.dispose()
-        urlMemoryHandle = null
       }
-      if (mountedEl) {
-        if (onDomReadyRef) {
-          mountedEl.removeEventListener('dom-ready', onDomReadyRef)
-          onDomReadyRef = null
-        }
-        mountedEl.remove()
-        mountedEl = null
-      }
-      webviewRef.current = null
-      if (acquiredLease) {
-        void browserBridge.release?.(acquiredLease)
-        if (leaseRef.current === acquiredLease) leaseRef.current = null
-      }
-    }
-  }, [browserBridge, normalizedOrigin])
+    },
+    [normalizedOrigin]
+  )
+
+  const handleStackReady = useCallback((handle: MultiPageWebviewHandle | null) => {
+    stackHandleRef.current = handle
+  }, [])
 
   // Navigate directly to batch page when user clicks a pushed batch link in Review tab
   // (works both on initial cold mount AND on subsequent jumps while kept alive)
@@ -376,12 +298,6 @@ export function ZhiyuPlatformTab({
     await refreshAuthStatus()
   }
 
-  const handleReload = () => {
-    if (webviewRef.current?.reload) {
-      webviewRef.current.reload()
-    }
-  }
-
   const handleGoHome = () => {
     clearRememberedBrowserUrl('zhiyu')
     navigateWebview(normalizedOrigin)
@@ -395,6 +311,13 @@ export function ZhiyuPlatformTab({
         className="flex h-[34px] shrink-0 items-center justify-between gap-2 border-b border-border-default bg-bg-subtle px-2.5 text-[11.5px]"
       >
         <div className="flex min-w-0 items-center gap-1.5">
+          <WebviewNavControls
+            testIdPrefix="zhiyu"
+            navState={navState}
+            onGoBack={() => stackHandleRef.current?.goBack()}
+            onGoForward={() => stackHandleRef.current?.goForward()}
+            onReload={() => stackHandleRef.current?.reload()}
+          />
           <button
             type="button"
             data-testid="zhiyu-home-btn"
@@ -404,14 +327,6 @@ export function ZhiyuPlatformTab({
           >
             <Home className="h-3 w-3" />
             <span>回首页</span>
-          </button>
-          <button
-            type="button"
-            onClick={handleReload}
-            title="刷新知遇页面"
-            className="inline-flex h-[22px] w-[22px] shrink-0 items-center justify-center rounded text-text-secondary hover:bg-bg-hover hover:text-text-primary"
-          >
-            <RefreshCw className="h-3 w-3" />
           </button>
           <span className="truncate font-medium text-text-primary">知遇平台</span>
           <span className="font-mono hidden rounded bg-bg-inset px-1.5 py-0.5 text-[10px] text-text-muted md:inline">
@@ -561,34 +476,41 @@ export function ZhiyuPlatformTab({
 
       {/* Persistent Webview Container (`persist:dsh-recruit-zhiyu`) */}
       <div className="relative min-h-0 flex-1 overflow-hidden bg-bg-canvas">
-        <div
-          ref={webviewContainerRef}
-          className={`h-full w-full ${webviewState === 'fallback' || webviewState === 'error' ? 'hidden' : 'block'}`}
-        />
-        {(webviewState === 'fallback' || webviewState === 'error') && (
-          <div className="flex h-full flex-col items-center justify-center p-6 text-center">
-            <div className="max-w-md space-y-2.5 rounded-lg border border-border-default bg-bg-subtle p-5">
-              <div className="text-[13.5px] font-semibold text-text-primary">
-                知遇平台持久化浏览器（{ZHIYU_BROWSER_PARTITION}）
-              </div>
-              {webviewError && (
-                <div className="rounded border border-status-danger-border bg-status-danger-bg px-2.5 py-1.5 text-[11.5px] text-status-danger">
-                  {webviewError}
+        <MultiPageWebviewStack
+          partition={ZHIYU_BROWSER_PARTITION}
+          primaryTabLabel="知遇主页面"
+          browserBridge={browserBridge}
+          resolveInitialUrl={resolveInitialUrl}
+          onPrimaryWebviewAttached={handlePrimaryWebviewAttached}
+          onNavStateChange={setNavState}
+          onHandleReady={handleStackReady}
+          testIdPrefix="zhiyu"
+          errorFallbackMessage="初始化知遇持久化浏览器失败"
+          renderFallback={({ error }) => (
+            <div className="flex h-full flex-col items-center justify-center p-6 text-center">
+              <div className="max-w-md space-y-2.5 rounded-lg border border-border-default bg-bg-subtle p-5">
+                <div className="text-[13.5px] font-semibold text-text-primary">
+                  知遇平台持久化浏览器（{ZHIYU_BROWSER_PARTITION}）
                 </div>
-              )}
-              <p className="text-[12px] leading-relaxed text-text-secondary">
-                在二开版 DeepSeek Harness Desktop 中此处直接挂载 Electron{' '}
-                <code className="font-mono text-[11px]">&lt;webview&gt;</code> 访问{' '}
-                <span className="font-mono">{currentUrl}</span>，完整支持 OneID OIDC
-                登录保活与原件 PDF 预览。
-              </p>
-              <div className="text-[11px] text-text-muted">
-                请先在知遇完成 OneID 登录，再点击右上角「设备码授权」保存个人{' '}
-                <code className="font-mono">sk_screening_*</code> 凭据。
+                {error && (
+                  <div className="rounded border border-status-danger-border bg-status-danger-bg px-2.5 py-1.5 text-[11.5px] text-status-danger">
+                    {error}
+                  </div>
+                )}
+                <p className="text-[12px] leading-relaxed text-text-secondary">
+                  在二开版 DeepSeek Harness Desktop 中此处直接挂载 Electron{' '}
+                  <code className="font-mono text-[11px]">&lt;webview&gt;</code> 访问{' '}
+                  <span className="font-mono">{currentUrl}</span>，完整支持 OneID OIDC
+                  登录保活与原件 PDF 预览。
+                </p>
+                <div className="text-[11px] text-text-muted">
+                  请先在知遇完成 OneID 登录，再点击右上角「设备码授权」保存个人{' '}
+                  <code className="font-mono">sk_screening_*</code> 凭据。
+                </div>
               </div>
             </div>
-          </div>
-        )}
+          )}
+        />
       </div>
     </div>
   )

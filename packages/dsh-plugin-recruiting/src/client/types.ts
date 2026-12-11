@@ -50,6 +50,13 @@ import type {
 
 export type DesktopBrowserLeaseId = string
 
+export type DesktopBrowserOpenRequestedPayload =
+  | string
+  | {
+      readonly lease?: DesktopBrowserLeaseId
+      readonly url: string
+    }
+
 /**
  * Abstract bridge matching DSH Desktop's `window.dshDesktop.browser` API.
  * Strictly read-only: NEVER defines or accepts any reverse cookie writer.
@@ -65,6 +72,11 @@ export interface DesktopBrowserBridge {
     allowedDomains: readonly string[]
   ) => Promise<BrowserSessionSnapshot>
   clearPartition?: (partition: string) => Promise<void>
+  onOpenRequested?: (
+    lease: DesktopBrowserLeaseId,
+    listener: (request: DesktopBrowserOpenRequestedPayload) => void
+  ) => () => void
+  setPartitionLocked?: (partition: string, locked: boolean) => Promise<void>
 }
 
 export interface RecruitingChannelsResponse {

@@ -34,8 +34,7 @@ import {
 import {
   attachBrowserTabUrlMemory,
   clearRememberedBrowserUrl,
-  loadRememberedBrowserUrl,
-  type BrowserTabUrlMemoryHandle
+  loadRememberedBrowserUrl
 } from '../lib/browser-tab-url-memory.js'
 import {
   attachChannelWebviewAutoSync,
@@ -54,17 +53,18 @@ import {
 } from '../lib/channel-auto-sync.js'
 import { controlStateLabel, formatElapsedTimer } from '../lib/review-utils.js'
 import type { DesktopBrowserBridge, RecruitingApiClient } from '../types.js'
+import {
+  EMPTY_MULTI_PAGE_NAV_STATE,
+  MultiPageWebviewStack,
+  WebviewNavControls,
+  type MultiPageNavState,
+  type MultiPageWebviewHandle,
+  type WebviewElementLike
+} from './MultiPageWebviewStack.js'
 
 /** Restrained cross-device & 24h-cooldown anti-risk reminder shown in ChannelBrowserTab banners and status tips. */
 export const ANTI_RISK_DEVICE_HYGIENE_NOTICE =
   '建议一机一号专用，切勿在多台电脑短时间切换同一招聘账号；若平台显示 24 小时限制请静待倒计时归零，切勿反复点重试。'
-
-interface WebviewElementLike extends HTMLElement {
-  src: string
-  getURL?: () => string
-  reload?: () => void
-  loadURL?: (url: string) => Promise<void> | void
-}
 
 export interface ChannelBrowserTabProps {
   apiClient: RecruitingApiClient
@@ -83,6 +83,9 @@ export interface ChannelBrowserTabProps {
 
 interface ChannelPaneActions {
   navigateHome: () => void
+  goBack: () => void
+  goForward: () => void
+  reload: () => void
 }
 
 interface PersistentChannelWebviewPaneProps {
@@ -99,6 +102,7 @@ interface PersistentChannelWebviewPaneProps {
   browserBridge?: DesktopBrowserBridge | null
   onLeaseReady: (slotKey: ChannelSlotKey, lease: string | null) => void
   onRegisterPaneActions: (slotKey: ChannelSlotKey, actions: ChannelPaneActions | null) => void
+  onNavStateChange: (slotKey: ChannelSlotKey, navState: MultiPageNavState) => void
   onTriggerAutoSync: (
     platform: PlatformId,
     accountId: string
@@ -120,11 +124,11 @@ function PersistentChannelWebviewPane({
   browserBridge,
   onLeaseReady,
   onRegisterPaneActions,
+  onNavStateChange,
   onTriggerAutoSync,
   onTakeOver
 }: PersistentChannelWebviewPaneProps) {
-  const containerRef = useRef<HTMLDivElement | null>(null)
-  const webviewRef = useRef<WebviewElementLike | null>(null)
+  const stackHandleRef = useRef<MultiPageWebviewHandle | null>(null)
   const autoSyncHandleRef = useRef<LiepinAutoSyncHandle | null>(null)
   const isAiLockedRef = useRef(isAiLocked)
   const statusRef = useRef(status)
@@ -136,10 +140,10 @@ function PersistentChannelWebviewPane({
   const onTriggerAutoSyncRef = useRef(onTriggerAutoSync)
   const onLeaseReadyRef = useRef(onLeaseReady)
   const onRegisterPaneActionsRef = useRef(onRegisterPaneActions)
+  const onNavStateChangeRef = useRef(onNavStateChange)
   const allowedDomainsRef = useRef(descriptor.allowedDomains)
   allowedDomainsRef.current = descriptor.allowedDomains
   const [webviewState, setWebviewState] = useState<'idle' | 'ready' | 'fallback' | 'error'>('idle')
-  const [webviewError, setWebviewError] = useState<string | null>(null)
 
   useEffect(() => {
     statusRef.current = status
@@ -164,7 +168,7 @@ function PersistentChannelWebviewPane({
     if (redirectedForAuthEpisodeRef.current || webviewState !== 'ready' || isAiLocked) {
       return
     }
-    const el = webviewRef.current
+    const el = stackHandleRef.current?.getPrimaryWebview()
     if (!el?.loadURL) return
     let currentUrl = ''
     try {
@@ -175,7 +179,7 @@ function PersistentChannelWebviewPane({
     if (shouldAutoRedirectWebviewToLogin(descriptor, prevStatus, status, currentUrl)) {
       redirectedForAuthEpisodeRef.current = true
       autoSyncHandleRef.current?.cancelPending()
-      void el.loadURL(descriptor.loginUrl)
+      stackHandleRef.current?.navigatePrimary(descriptor.loginUrl, { focusPrimary: true })
     }
   }, [status, descriptor, isAiLocked, webviewState])
 
@@ -192,169 +196,109 @@ function PersistentChannelWebviewPane({
   }, [onRegisterPaneActions])
 
   useEffect(() => {
+    onNavStateChangeRef.current = onNavStateChange
+  }, [onNavStateChange])
+
+  useEffect(() => {
     isAiLockedRef.current = isAiLocked
     if (isAiLocked) {
       autoSyncHandleRef.current?.cancelPending()
     }
-    const el = webviewRef.current
-    if (!el) return
-    el.style.pointerEvents = isAiLocked ? 'none' : 'auto'
-    if (isAiLocked) {
-      el.setAttribute('inert', '')
-    } else {
-      el.removeAttribute('inert')
-    }
   }, [isAiLocked])
 
-  useEffect(() => {
-    const isElectronEnv =
-      typeof window !== 'undefined' &&
-      typeof navigator !== 'undefined' &&
-      /Electron/i.test(navigator.userAgent)
+  const resolveInitialUrl = useCallback(() => {
+    const rememberedUrl = loadRememberedBrowserUrl(descriptor.platform, {
+      allowedDomains: allowedDomainsRef.current,
+      accountId
+    })
+    return resolveChannelInitialUrl(
+      {
+        platform: descriptor.platform,
+        homeUrl: descriptor.homeUrl,
+        loginUrl: descriptor.loginUrl
+      },
+      statusRef.current,
+      rememberedUrl
+    )
+  }, [descriptor.platform, descriptor.homeUrl, descriptor.loginUrl, accountId])
 
-    if (!isElectronEnv || !browserBridge?.acquire) {
-      setWebviewState('fallback')
-      return
-    }
-
-    const container = containerRef.current
-    if (!container) return
-
-    let mounted = true
-    let acquiredLease: string | null = null
-    let mountedEl: WebviewElementLike | null = null
-    let onDomReadyRef: (() => void) | null = null
-    let autoSyncHandle: LiepinAutoSyncHandle | null = null
-    let urlMemoryHandle: BrowserTabUrlMemoryHandle | null = null
-
-    void browserBridge
-      .acquire(partition)
-      .then((reservation) => {
-        if (!mounted) {
-          void browserBridge.release?.(reservation.lease)
-          return
-        }
-        acquiredLease = reservation.lease
-        onLeaseReadyRef.current(slotKey, reservation.lease)
-
-        const webview = document.createElement('webview') as unknown as WebviewElementLike
-        webview.dataset.sidebarBrowserFrame = 'webview'
-        webview.setAttribute('name', reservation.lease)
-        webview.setAttribute('partition', reservation.partition)
-        webview.setAttribute('allowpopups', '')
-        webview.setAttribute('src', `about:blank#${reservation.lease}`)
-        webview.style.width = '100%'
-        webview.style.height = '100%'
-        webview.style.border = 'none'
-        webview.style.pointerEvents = isAiLockedRef.current ? 'none' : 'auto'
-        if (isAiLockedRef.current) {
-          webview.setAttribute('inert', '')
-        }
-
-        const onDomReady = () => {
-          if (!mounted) return
-          setWebviewState('ready')
-          if (webview.loadURL) {
-            const rememberedUrl = loadRememberedBrowserUrl(descriptor.platform, {
-              allowedDomains: allowedDomainsRef.current,
-              accountId
-            })
-            const initialUrl = resolveChannelInitialUrl(
-              {
-                platform: descriptor.platform,
-                homeUrl: descriptor.homeUrl,
-                loginUrl: descriptor.loginUrl
-              },
-              statusRef.current,
-              rememberedUrl
-            )
-            void webview.loadURL(initialUrl)
-          }
-        }
-        onDomReadyRef = onDomReady
-        webview.addEventListener('dom-ready', onDomReady, { once: true })
-
-        autoSyncHandle = attachChannelWebviewAutoSync({
-          platform: descriptor.platform,
-          webview,
-          debounceMs: DEFAULT_AUTO_SYNC_DEBOUNCE_MS,
-          cooldownMs: DEFAULT_AUTO_SYNC_COOLDOWN_MS,
-          canSync: () =>
-            mounted &&
-            typeof browserBridge.readSessionSnapshot === 'function' &&
-            !isAiLockedRef.current &&
-            shouldTriggerAutoSync(statusRef.current),
-          onTriggerSync: () => onTriggerAutoSyncRef.current(descriptor.platform, accountId)
-        })
-        autoSyncHandleRef.current = autoSyncHandle
-
-        urlMemoryHandle = attachBrowserTabUrlMemory({
-          channel: descriptor.platform,
-          accountId,
-          webview,
-          allowedDomains: allowedDomainsRef.current
-        })
-
-        onRegisterPaneActionsRef.current(slotKey, {
-          navigateHome: () => {
-            if (!mounted || isAiLockedRef.current) return
-            autoSyncHandleRef.current?.cancelPending()
-            if (webview.loadURL) {
-              void webview.loadURL(descriptor.homeUrl)
-            } else if (webview.reload) {
-              webview.reload()
-            }
-          }
-        })
-
-        container.replaceChildren(webview)
-        mountedEl = webview
-        webviewRef.current = webview
+  const handlePrimaryWebviewAttached = useCallback(
+    (webview: WebviewElementLike) => {
+      let active = true
+      const autoSyncHandle = attachChannelWebviewAutoSync({
+        platform: descriptor.platform,
+        webview,
+        debounceMs: DEFAULT_AUTO_SYNC_DEBOUNCE_MS,
+        cooldownMs: DEFAULT_AUTO_SYNC_COOLDOWN_MS,
+        canSync: () =>
+          active &&
+          typeof browserBridge?.readSessionSnapshot === 'function' &&
+          !isAiLockedRef.current &&
+          shouldTriggerAutoSync(statusRef.current),
+        onTriggerSync: () => onTriggerAutoSyncRef.current(descriptor.platform, accountId)
       })
-      .catch((err: unknown) => {
-        if (!mounted) return
-        setWebviewState('error')
-        setWebviewError((err as Error)?.message || `初始化${descriptor.label}持久化浏览器失败`)
+      autoSyncHandleRef.current = autoSyncHandle
+
+      const urlMemoryHandle = attachBrowserTabUrlMemory({
+        channel: descriptor.platform,
+        accountId,
+        webview,
+        allowedDomains: allowedDomainsRef.current
       })
 
-    return () => {
-      mounted = false
-      onRegisterPaneActionsRef.current(slotKey, null)
-      if (urlMemoryHandle) {
+      return () => {
+        active = false
         urlMemoryHandle.dispose()
-        urlMemoryHandle = null
-      }
-      if (autoSyncHandle) {
         autoSyncHandle.dispose()
         if (autoSyncHandleRef.current === autoSyncHandle) {
           autoSyncHandleRef.current = null
         }
-        autoSyncHandle = null
       }
-      if (mountedEl) {
-        if (onDomReadyRef) {
-          mountedEl.removeEventListener('dom-ready', onDomReadyRef)
-          onDomReadyRef = null
-        }
-        mountedEl.remove()
-        mountedEl = null
+    },
+    [browserBridge, descriptor.platform, accountId]
+  )
+
+  const handlePrimaryLeaseChange = useCallback(
+    (lease: string | null) => {
+      onLeaseReadyRef.current(slotKey, lease)
+    },
+    [slotKey]
+  )
+
+  const handlePrimaryStateChange = useCallback(
+    (nextState: 'idle' | 'ready' | 'fallback' | 'error') => {
+      setWebviewState(nextState)
+    },
+    []
+  )
+
+  const handleNavStateChange = useCallback(
+    (nextNav: MultiPageNavState) => {
+      onNavStateChangeRef.current(slotKey, nextNav)
+    },
+    [slotKey]
+  )
+
+  const handleStackReady = useCallback(
+    (handle: MultiPageWebviewHandle | null) => {
+      stackHandleRef.current = handle
+      if (handle) {
+        onRegisterPaneActionsRef.current(slotKey, {
+          navigateHome: () => {
+            if (isAiLockedRef.current) return
+            autoSyncHandleRef.current?.cancelPending()
+            handle.navigatePrimary(descriptor.homeUrl, { focusPrimary: true })
+          },
+          goBack: () => handle.goBack(),
+          goForward: () => handle.goForward(),
+          reload: () => handle.reload()
+        })
+      } else {
+        onRegisterPaneActionsRef.current(slotKey, null)
       }
-      webviewRef.current = null
-      if (acquiredLease) {
-        void browserBridge.release?.(acquiredLease)
-        onLeaseReadyRef.current(slotKey, null)
-      }
-    }
-  }, [
-    browserBridge,
-    descriptor.platform,
-    accountId,
-    slotKey,
-    partition,
-    descriptor.homeUrl,
-    descriptor.loginUrl,
-    descriptor.label
-  ])
+    },
+    [slotKey, descriptor.homeUrl]
+  )
 
   const isDefaultSlot = accountId === DEFAULT_ACCOUNT_SLOT_ID
   const paneTestId = isDefaultSlot
@@ -365,6 +309,7 @@ function PersistentChannelWebviewPane({
       ? 'liepin-ai-lock-overlay'
       : `${descriptor.platform}-ai-lock-overlay`
     : `${slotKey}-ai-lock-overlay`
+  const stackTestIdPrefix = isDefaultSlot ? descriptor.platform : slotKey
 
   return (
     <div
@@ -385,44 +330,54 @@ function PersistentChannelWebviewPane({
         zIndex: visible ? 2 : 0
       }}
     >
-      <div
-        ref={containerRef}
-        className={`h-full w-full ${webviewState === 'fallback' || webviewState === 'error' ? 'hidden' : 'block'}`}
-      />
-      {(webviewState === 'fallback' || webviewState === 'error') && (
-        <div className="flex h-full flex-col items-center justify-center p-6 text-center">
-          <div className="max-w-md space-y-2.5 rounded-lg border border-border-default bg-bg-subtle p-5">
-            <div className="text-[13.5px] font-semibold text-text-primary">
-              {descriptor.label}常驻官方浏览器（{partition}）
-            </div>
-            {webviewError && (
-              <div className="rounded border border-status-danger-border bg-status-danger-bg px-2.5 py-1.5 text-[11.5px] text-status-danger">
-                {webviewError}
+      <MultiPageWebviewStack
+        partition={partition}
+        primaryTabLabel={`${descriptor.shortLabel}主页面`}
+        browserBridge={browserBridge}
+        resolveInitialUrl={resolveInitialUrl}
+        onPrimaryWebviewAttached={handlePrimaryWebviewAttached}
+        onPrimaryLeaseChange={handlePrimaryLeaseChange}
+        onPrimaryStateChange={handlePrimaryStateChange}
+        onNavStateChange={handleNavStateChange}
+        onHandleReady={handleStackReady}
+        isLocked={isAiLocked}
+        testIdPrefix={stackTestIdPrefix}
+        errorFallbackMessage={`初始化${descriptor.label}持久化浏览器失败`}
+        renderFallback={({ error }) => (
+          <div className="flex h-full flex-col items-center justify-center p-6 text-center">
+            <div className="max-w-md space-y-2.5 rounded-lg border border-border-default bg-bg-subtle p-5">
+              <div className="text-[13.5px] font-semibold text-text-primary">
+                {descriptor.label}常驻官方浏览器（{partition}）
               </div>
-            )}
-            <p className="text-[12px] leading-relaxed text-text-secondary">
-              在二开版 DeepSeek Harness Desktop 中此处常驻保活{' '}
-              <code className="font-mono text-[11px]">&lt;webview&gt;</code> 访问{' '}
-              <span className="font-mono">{resolveChannelInitialUrl(descriptor, status)}</span>
-              ；扫码登录后重启不掉线，通过严格单向只读{' '}
-              <code className="font-mono text-[11px]">readSessionSnapshot</code> 同步登录态。
-            </p>
-            <div className="rounded-md border border-border-subtle bg-bg-canvas p-2.5 text-left text-[11.5px] text-text-secondary">
-              <div>当前渠道状态：{controlStateLabel(status?.state ?? 'logged_out')}</div>
-              <div>当前账号槽位：{slotLabel}</div>
-              {status?.accountName && (
-                <div className="mt-1">
-                  已核{descriptor.shortLabel}账号：{status.accountName}
+              {error && (
+                <div className="rounded border border-status-danger-border bg-status-danger-bg px-2.5 py-1.5 text-[11.5px] text-status-danger">
+                  {error}
                 </div>
               )}
-              <div className="mt-1">域名白名单：{descriptor.allowedDomains.join(', ')}</div>
-              <div className="mt-1.5 text-[11px] text-text-muted">
-                {ANTI_RISK_DEVICE_HYGIENE_NOTICE}
+              <p className="text-[12px] leading-relaxed text-text-secondary">
+                在二开版 DeepSeek Harness Desktop 中此处常驻保活{' '}
+                <code className="font-mono text-[11px]">&lt;webview&gt;</code> 访问{' '}
+                <span className="font-mono">{resolveChannelInitialUrl(descriptor, status)}</span>
+                ；扫码登录后重启不掉线，通过严格单向只读{' '}
+                <code className="font-mono text-[11px]">readSessionSnapshot</code> 同步登录态。
+              </p>
+              <div className="rounded-md border border-border-subtle bg-bg-canvas p-2.5 text-left text-[11.5px] text-text-secondary">
+                <div>当前渠道状态：{controlStateLabel(status?.state ?? 'logged_out')}</div>
+                <div>当前账号槽位：{slotLabel}</div>
+                {status?.accountName && (
+                  <div className="mt-1">
+                    已核{descriptor.shortLabel}账号：{status.accountName}
+                  </div>
+                )}
+                <div className="mt-1">域名白名单：{descriptor.allowedDomains.join(', ')}</div>
+                <div className="mt-1.5 text-[11px] text-text-muted">
+                  {ANTI_RISK_DEVICE_HYGIENE_NOTICE}
+                </div>
               </div>
             </div>
           </div>
-        </div>
-      )}
+        )}
+      />
 
       {/* AI Running DOM Lock Overlay (Full-coverage z-30 barrier: blocks ALL human interaction without destroying webview!) */}
       {isAiLocked && (
@@ -591,6 +546,9 @@ export function ChannelBrowserTab({
   const [modeSwitching, setModeSwitching] = useState(false)
   const [actionError, setActionError] = useState<string | null>(null)
   const [autoSyncHints, setAutoSyncHints] = useState<Partial<Record<ChannelSlotKey, string | null>>>(
+    {}
+  )
+  const [navStateBySlot, setNavStateBySlot] = useState<Partial<Record<ChannelSlotKey, MultiPageNavState>>>(
     {}
   )
   const [nowMs, setNowMs] = useState(() => Date.now())
@@ -858,6 +816,26 @@ export function ChannelBrowserTab({
       } else {
         delete paneActionsRef.current[slotKey]
       }
+    },
+    []
+  )
+
+  const handlePaneNavStateChange = useCallback(
+    (slotKey: ChannelSlotKey, navState: MultiPageNavState) => {
+      setNavStateBySlot((prev) => {
+        const cur = prev[slotKey]
+        if (
+          cur &&
+          cur.canGoBack === navState.canGoBack &&
+          cur.canGoForward === navState.canGoForward &&
+          cur.isLoading === navState.isLoading &&
+          cur.subTabCount === navState.subTabCount &&
+          cur.activeTabId === navState.activeTabId
+        ) {
+          return prev
+        }
+        return { ...prev, [slotKey]: navState }
+      })
     },
     []
   )
@@ -1437,6 +1415,15 @@ export function ChannelBrowserTab({
             </>
           ) : null}
 
+          <WebviewNavControls
+            testIdPrefix={activePlatform}
+            navState={navStateBySlot[activeSlotKey] ?? EMPTY_MULTI_PAGE_NAV_STATE}
+            disabled={activeIsAiLocked || Boolean(activeStatus?.sessionTurnActive)}
+            onGoBack={() => paneActionsRef.current[activeSlotKey]?.goBack()}
+            onGoForward={() => paneActionsRef.current[activeSlotKey]?.goForward()}
+            onReload={() => paneActionsRef.current[activeSlotKey]?.reload()}
+          />
+
           <button
             type="button"
             data-testid={`${activePlatform}-home-btn`}
@@ -1918,6 +1905,7 @@ export function ChannelBrowserTab({
                 browserBridge={browserBridge}
                 onLeaseReady={handleLeaseReady}
                 onRegisterPaneActions={handleRegisterPaneActions}
+                onNavStateChange={handlePaneNavStateChange}
                 onTriggerAutoSync={handleAutoSyncForSlot}
                 onTakeOver={handleTakeOver}
               />
