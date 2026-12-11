@@ -67,6 +67,8 @@ export interface HttpPushBatchInput {
   reportMarkdown?: string
   confirmedByUser: boolean
   requestId?: string
+  appendTo?: string
+  revisionReason?: string
 }
 
 export interface BotPushBatchInput {
@@ -79,6 +81,8 @@ export interface BotPushBatchInput {
   account?: string
   reportMarkdown?: string
   requestId?: string
+  appendTo?: string
+  revisionReason?: string
   execute?: boolean
   confirmedByUser?: boolean
 }
@@ -678,13 +682,14 @@ export class ZhiyuPushService {
       const existingIdx = updatedExistingCandidates.findIndex((c) => c.uid === item.canonicalUid)
       if (existingIdx >= 0) {
         const current = updatedExistingCandidates[existingIdx]!
+        let nextCandidate = current
         // Refresh attachment if the round didn't have a verified original yet, but TalentPool now does
         if (
           (current.attachment.kind !== 'original_attachment' || !current.attachment.verified) &&
           item.resolvedAttachment
         ) {
-          updatedExistingCandidates[existingIdx] = {
-            ...current,
+          nextCandidate = {
+            ...nextCandidate,
             attachment: {
               kind: 'original_attachment',
               verified: true,
@@ -695,6 +700,20 @@ export class ZhiyuPushService {
           }
           mutatedExisting = true
         }
+        // Preserve authoritative succeeded / unknown / pushing locks from TalentPool / PushTransactions
+        if (
+          (item.pushState.status === 'succeeded' ||
+            item.pushState.status === 'unknown' ||
+            item.pushState.status === 'pushing') &&
+          pushStatusRank(item.pushState.status) > pushStatusRank(nextCandidate.pushState.status)
+        ) {
+          nextCandidate = {
+            ...nextCandidate,
+            pushState: { ...item.pushState }
+          }
+          mutatedExisting = true
+        }
+        updatedExistingCandidates[existingIdx] = nextCandidate
         continue
       }
 
@@ -855,7 +874,9 @@ export class ZhiyuPushService {
         title: input.title,
         reportMarkdown: input.reportMarkdown,
         confirmedByUser: input.confirmedByUser,
-        requestId: input.requestId
+        requestId: input.requestId,
+        appendTo: input.appendTo,
+        revisionReason: input.revisionReason
       })
     } finally {
       await this.syncPostPushStores(resolvedRoundId, input.platform)
@@ -1206,10 +1227,13 @@ export class ZhiyuPushService {
         title: effectiveTitle,
         reportMarkdown: input.reportMarkdown,
         confirmedByUser: true,
-        requestId: effectiveRequestId
+        requestId: effectiveRequestId,
+        appendTo: input.appendTo,
+        revisionReason: input.revisionReason
       })
       return {
         ...basePayload,
+        title: pushed.transaction.title,
         ok: true,
         mode: 'pushed',
         code: null,

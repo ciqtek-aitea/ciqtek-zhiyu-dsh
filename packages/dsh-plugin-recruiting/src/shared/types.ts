@@ -428,6 +428,8 @@ export interface PushTransaction {
   roundId: string
   sourceBatchId: string
   sourceRunId: string
+  appendTo?: string | null
+  revisionReason?: string | null
   title: string
   account: string
   candidateUids: string[]

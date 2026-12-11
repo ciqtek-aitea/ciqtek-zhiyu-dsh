@@ -422,6 +422,8 @@ export const zhiyuPushInputSchema = z.object({
   account: z.string().trim().min(1).max(120).optional(),
   reportMarkdown: z.string().optional(),
   requestId: z.string().trim().min(1).max(160).optional(),
+  appendTo: z.string().trim().min(1).max(200).optional(),
+  revisionReason: z.string().trim().min(1).max(5000).optional(),
   execute: z.boolean().optional().default(false),
   confirmedByUser: z.boolean().optional().default(false)
 })
@@ -2932,6 +2934,8 @@ export function createRecruitingToolRegistry(
         account: input.account,
         reportMarkdown: input.reportMarkdown,
         requestId: input.requestId,
+        appendTo: input.appendTo,
+        revisionReason: input.revisionReason,
         execute: input.execute,
         confirmedByUser: input.confirmedByUser
       })

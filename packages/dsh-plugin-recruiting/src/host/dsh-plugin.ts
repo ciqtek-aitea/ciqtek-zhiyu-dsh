@@ -6456,6 +6456,14 @@ export function buildRecruitingDshToolSpecs(
           type: 'string',
           description: '可选固定幂等键；省略时自动按候选人+面试官+轮次生成确定性幂等键，遇退出码 4 未知态严禁换键重发。'
         },
+        appendTo: {
+          type: 'string',
+          description: '可选目标知遇批次 ID；真实寻聘轮次同日补推会自动填充，也可显式指定。'
+        },
+        revisionReason: {
+          type: 'string',
+          description: '可选补充批次原因说明（appendTo 时有效，默认「同日同轮校准台补充推送候选人」）。'
+        },
         execute: {
           type: 'boolean',
           description: '是否真实执行知遇写入（默认 false 仅预览，0 网络写入；模式 B 执行传 true）。'

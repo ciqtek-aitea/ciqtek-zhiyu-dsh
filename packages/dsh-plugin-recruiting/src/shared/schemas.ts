@@ -322,6 +322,8 @@ export const pushTransactionSchema = z.object({
   roundId: z.string().min(1),
   sourceBatchId: z.string().min(1),
   sourceRunId: z.string().min(1),
+  appendTo: z.string().min(1).nullable().optional(),
+  revisionReason: z.string().min(1).nullable().optional(),
   title: z.string().min(1),
   account: z.string().min(1),
   candidateUids: z.array(z.string().min(1)).min(1),

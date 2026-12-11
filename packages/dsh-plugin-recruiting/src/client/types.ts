@@ -83,6 +83,8 @@ export interface PushBatchRequest {
   reportMarkdown?: string
   confirmedByUser: boolean
   requestId?: string
+  appendTo?: string
+  revisionReason?: string
 }
 
 export interface PushBatchResponse {

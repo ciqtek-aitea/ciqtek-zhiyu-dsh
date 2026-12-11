@@ -18,6 +18,46 @@ import { maskSecret, type SecretStore } from './secret-store.js'
 
 const MAX_ATTACHMENT_BYTES = 30 * 1024 * 1024 // 30MB
 const DEFAULT_TIMEOUT_MS = 60_000
+export const DEFAULT_APPEND_REVISION_REASON = '同日同轮校准台补充推送候选人'
+
+const BEIJING_ISO_DATE_FORMATTER = new Intl.DateTimeFormat('en-CA', {
+  timeZone: 'Asia/Shanghai',
+  year: 'numeric',
+  month: '2-digit',
+  day: '2-digit'
+})
+
+export function isDirectPushRoundId(roundId: string): boolean {
+  return roundId.trim().startsWith('direct-push-')
+}
+
+export function formatBeijingIsoDate(input: Date | string | number): string | null {
+  const date = input instanceof Date ? input : new Date(input)
+  if (!Number.isFinite(date.getTime())) return null
+  return BEIJING_ISO_DATE_FORMATTER.format(date)
+}
+
+export function formatBeijingCompactDate(input: Date | string | number): string {
+  const iso = formatBeijingIsoDate(input) ?? BEIJING_ISO_DATE_FORMATTER.format(new Date())
+  return iso.replace(/-/g, '')
+}
+
+export function extractSafeRequestIdTail8(requestId: string): string {
+  const cleaned = requestId.replace(/[^A-Za-z0-9]/g, '')
+  if (cleaned.length >= 8) return cleaned.slice(-8)
+  if (cleaned.length > 0) return cleaned
+  return createHash('sha256').update(requestId).digest('hex').slice(0, 8)
+}
+
+export function buildDatedDerivedSourceRunId(
+  roundId: string,
+  requestId: string,
+  now: Date = new Date()
+): string {
+  const beijingYYYYMMDD = formatBeijingCompactDate(now)
+  const requestIdTail8 = extractSafeRequestIdTail8(requestId)
+  return `${roundId}-${beijingYYYYMMDD}-${requestIdTail8}`
+}
 
 export class ZhiyuClientError extends Error {
   readonly code: string
@@ -58,6 +98,8 @@ export interface PushBatchParams {
   reportMarkdown?: string
   confirmedByUser: boolean
   requestId?: string
+  appendTo?: string
+  revisionReason?: string
 }
 
 export interface PushBatchResult {
@@ -579,12 +621,85 @@ export class ZhiyuClient {
       )
     }
 
-    const now = new Date().toISOString()
-    const sourceRunId = round.roundId
-    const sourceBatchId = `${params.platform}-${round.roundId}-${requestId.slice(-8)}`
-    const title =
+    const nowDate = new Date()
+    const now = nowDate.toISOString()
+    const account = params.account?.trim() || `${params.platform}-account`
+    const isDirectPush = isDirectPushRoundId(round.roundId)
+    const explicitAppendTo = params.appendTo?.trim() || null
+    const explicitRevisionReason = params.revisionReason?.trim() || null
+    const defaultTitle =
       params.title?.trim() ||
       `${params.platform === 'liepin' ? '猎聘' : params.platform}-${round.jobContext.title}-${round.roundId}`
+    const requestIdTail8 = extractSafeRequestIdTail8(requestId)
+
+    let sourceRunId: string
+    let sourceBatchId: string
+    let title: string
+    let resolvedAppendTo: string | null = null
+    let resolvedRevisionReason: string | null = null
+
+    if (existingTx) {
+      // Exact same requestId retry: preserve persisted sourceRunId/sourceBatchId/title/appendTo for idempotency
+      sourceRunId = existingTx.sourceRunId
+      sourceBatchId = existingTx.sourceBatchId
+      title = existingTx.title
+      resolvedAppendTo = existingTx.appendTo?.trim() || null
+      resolvedRevisionReason = resolvedAppendTo
+        ? existingTx.revisionReason?.trim() ||
+          explicitRevisionReason ||
+          DEFAULT_APPEND_REVISION_REASON
+        : null
+    } else if (explicitAppendTo) {
+      const allTransactions = await this.configStore.listPushTransactions().catch(() => [])
+      const parentTx = allTransactions.find(
+        (item) =>
+          item.status === 'succeeded' &&
+          item.batchId === explicitAppendTo &&
+          item.platform === params.platform
+      )
+      resolvedAppendTo = explicitAppendTo
+      resolvedRevisionReason = explicitRevisionReason || DEFAULT_APPEND_REVISION_REASON
+      sourceRunId = parentTx?.sourceRunId ?? round.roundId
+      sourceBatchId =
+        parentTx?.sourceBatchId ?? `${params.platform}-${round.roundId}-${requestIdTail8}`
+      title = parentTx?.title ?? defaultTitle
+    } else if (isDirectPush) {
+      // Synthetic direct-push round: derive unique dated sourceRunId per new push request
+      sourceRunId = buildDatedDerivedSourceRunId(round.roundId, requestId, nowDate)
+      sourceBatchId = `${params.platform}-${sourceRunId}`
+      title = defaultTitle
+    } else {
+      // Real sourcing round: auto-append within the same Beijing calendar day; auto-split across days
+      const allTransactions = await this.configStore.listPushTransactions().catch(() => [])
+      const matchingSucceeded = allTransactions.filter(
+        (item) =>
+          item.status === 'succeeded' &&
+          Boolean(item.batchId && item.batchId.trim()) &&
+          item.platform === params.platform &&
+          item.roundId === round.roundId &&
+          item.account === account
+      )
+      const todayBeijingDate = formatBeijingIsoDate(nowDate)
+      const sameDaySucceeded = matchingSucceeded.find(
+        (item) => formatBeijingIsoDate(item.createdAt || item.updatedAt) === todayBeijingDate
+      )
+      if (sameDaySucceeded?.batchId) {
+        resolvedAppendTo = sameDaySucceeded.batchId
+        resolvedRevisionReason = explicitRevisionReason || DEFAULT_APPEND_REVISION_REASON
+        sourceBatchId = sameDaySucceeded.sourceBatchId
+        sourceRunId = sameDaySucceeded.sourceRunId
+        title = sameDaySucceeded.title
+      } else if (matchingSucceeded.length > 0) {
+        // Cross-day guard: never append back into a historical date batch
+        sourceRunId = buildDatedDerivedSourceRunId(round.roundId, requestId, nowDate)
+        sourceBatchId = `${params.platform}-${sourceRunId}`
+        title = defaultTitle
+      } else {
+        sourceRunId = round.roundId
+        sourceBatchId = `${params.platform}-${round.roundId}-${requestIdTail8}`
+        title = defaultTitle
+      }
+    }
 
     const tx: PushTransaction = {
       requestId,
@@ -592,8 +707,10 @@ export class ZhiyuClient {
       roundId: round.roundId,
       sourceBatchId,
       sourceRunId,
+      appendTo: resolvedAppendTo,
+      ...(resolvedRevisionReason ? { revisionReason: resolvedRevisionReason } : {}),
       title,
-      account: params.account?.trim() || `${params.platform}-account`,
+      account,
       candidateUids: selectedCandidates.map((c) => c.uid),
       reviewerIds: uniqueReviewerIds,
       materialIds: existingTx?.materialIds ? { ...existingTx.materialIds } : {},
@@ -685,6 +802,7 @@ export class ZhiyuClient {
 
     const batchPayload = {
       requestId,
+      ...(resolvedAppendTo ? { appendTo: resolvedAppendTo } : {}),
       batch: {
         sourceBatchId,
         sourceRunId,
@@ -702,6 +820,9 @@ export class ZhiyuClient {
             : {})
         },
         reportMarkdown,
+        ...(resolvedAppendTo && resolvedRevisionReason
+          ? { revisionReason: resolvedRevisionReason }
+          : {}),
         reviewerIds: uniqueReviewerIds,
         candidates: batchCandidates
       }
