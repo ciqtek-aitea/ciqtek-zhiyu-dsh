@@ -170,3 +170,4 @@ description: 智联招聘（zhilian）27 原生工具与 recruit-zhilian CLI 精
 - **`UNKNOWN_INPUT_FIELD` / `UNSUPPORTED_FILTER_FIELD`**：立刻调用 `recruit_channel_search({ platform: "zhilian", schemaOnly: true })` 对照白名单修正，严禁继续盲试。
 - **退出码 4（写入结果未知）**：绝不换 `requestId` 重发，立刻上报总控待只读对账。
 - **知遇推送**：严禁静默调用任何知遇上传接口；所有候选人统一落盘「校准台」，由 HR 核验本人原件后一键推送。
+- **卡点即时上报铁律（绝不静默停摆）**：凡遇风控/安全验证、频控限流、登录态失效、残留写锁 `account.lock`/未决写入、额度耗尽、网络/工具报错或多账号归属歧义等需用户处理/决策的情况，**立即 0 重试停手并第一时间调用 `bot_send_message`（省略 `to`，必传 `status: "blocked"` 或 `status: "question"`）向 `@zp` 汇报**（写清：哪账号卡在哪 / 已完成进度保底 / 需 HR 做什么）；工单会话纯文本任何人都看不到，严禁只吐普通文本结束回合！

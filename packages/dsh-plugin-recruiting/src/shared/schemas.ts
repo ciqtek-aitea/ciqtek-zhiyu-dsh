@@ -405,6 +405,7 @@ export const recruitingPluginConfigSchema = z.object({
   deviceName: z.string().min(1),
   liepinSessionPath: z.string().min(1),
   dispatcherSummaryOnly: z.boolean().default(true),
+  blockerDesktopNotify: z.boolean().default(true),
   channelAccounts: channelAccountsConfigMapSchema
 })
 

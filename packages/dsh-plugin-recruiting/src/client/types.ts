@@ -5,6 +5,7 @@ import type {
   BeisenWebSyncRequest,
   BeisenWebSyncResponse,
   BeisenWebVerifyResponse,
+  BlockerAlertItem,
   BrowserSessionSnapshot,
   CandidateDecision,
   CaptureBatchListResponse,
@@ -133,6 +134,7 @@ export interface SaveJobPromptPayload {
 
 export interface RecruitingPreferencesView {
   dispatcherSummaryOnly: boolean
+  blockerDesktopNotify?: boolean
 }
 
 export interface CliStatusView {
@@ -334,6 +336,8 @@ export interface RecruitingApiClient {
   syncBeisenWebSession?: (payload: BeisenWebSyncRequest) => Promise<BeisenWebSyncResponse>
   verifyBeisenWebSession?: () => Promise<BeisenWebVerifyResponse>
   reportIncident?: (payload?: IncidentReportRequest) => Promise<IncidentReportResponse>
+  getActiveBlockers?: () => Promise<{ items: BlockerAlertItem[] }>
+  ackBlockers?: (payload?: { alertId?: string; all?: boolean }) => Promise<{ acknowledged: number }>
 }
 
 export function parseBeisenStatusSsePayload(raw: string): BeisenStatusSsePayload | null {
@@ -812,6 +816,20 @@ export function createFetchRecruitingApiClient(
       fetchJsonEnvelope<IncidentReportResponse>(
         fetchImpl,
         `${prefix}/api/recruiting/incidents/report`,
+        {
+          method: 'POST',
+          body: JSON.stringify(payload)
+        }
+      ),
+    getActiveBlockers: () =>
+      fetchJsonEnvelope<{ items: BlockerAlertItem[] }>(
+        fetchImpl,
+        `${prefix}/api/recruiting/blockers/active`
+      ),
+    ackBlockers: (payload = {}) =>
+      fetchJsonEnvelope<{ acknowledged: number }>(
+        fetchImpl,
+        `${prefix}/api/recruiting/blockers/ack`,
         {
           method: 'POST',
           body: JSON.stringify(payload)

@@ -28,6 +28,11 @@ import {
   type DshSettingsServiceLike
 } from './services/job-prompt-generator.js'
 import { IncidentReporter, type IncidentReporterOptions } from './services/incident-reporter.js'
+import {
+  SpecialistBlockerWatcher,
+  type DshSessionControllerLike,
+  type SpecialistBlockerWatcherOptions
+} from './services/specialist-blocker-watcher.js'
 import { JobPromptStore } from './services/job-prompt-store.js'
 import { MobileRelayService } from './services/mobile-relay-service.js'
 import {
@@ -63,6 +68,7 @@ export * from './services/commission-runtime.js'
 export * from './services/beisen-service.js'
 export * from './services/mobile-relay-service.js'
 export * from './services/incident-reporter.js'
+export * from './services/specialist-blocker-watcher.js'
 export * from './services/recruiting-mobile-bridge.js'
 export * from './services/qr-svg.js'
 export * from './services/account-resolver.js'
@@ -90,6 +96,7 @@ export interface CreateRecruitingHostPluginOptions {
   getLlm?: () => DshLlmServiceLike | null | undefined
   getSettings?: () => DshSettingsServiceLike | null | undefined
   getAgents?: () => DshAgentsServiceLike | null | undefined
+  getSessionController?: () => DshSessionControllerLike | null | undefined
   jobPromptCustomGenerator?: CustomJobPromptGeneratorFn
   jobPromptGenerateTimeoutMs?: number
   commissionOptions?: CommissionRuntimeManagerOptions
@@ -99,6 +106,8 @@ export interface CreateRecruitingHostPluginOptions {
   mobileBridgeWorkbenchDir?: string
   /** Optional overrides for `IncidentReporter` (e.g. custom fetch/tickets path in tests). */
   incidentReporterOptions?: Partial<Omit<IncidentReporterOptions, 'configStore'>>
+  /** Optional overrides for `SpecialistBlockerWatcher` (e.g. custom botsCacheDir/deliver callback in tests). */
+  blockerWatcherOptions?: Partial<Omit<SpecialistBlockerWatcherOptions, 'configStore'>>
 }
 
 export interface RecruitingHostPlugin {
@@ -116,6 +125,7 @@ export interface RecruitingHostPlugin {
   readonly dingtalkHmService: DingTalkHmService
   readonly mobileRelayService: MobileRelayService
   readonly incidentReporter: IncidentReporter
+  readonly blockerWatcher: SpecialistBlockerWatcher
   readonly mobileBridge: RecruitingMobileBridge
   readonly coordinator: ChannelSessionCoordinator
   readonly zhiyuClient: ZhiyuClient
@@ -233,6 +243,15 @@ export function createRecruitingHostPlugin(
     ...(options.incidentReporterOptions ?? {})
   })
 
+  const blockerWatcher = new SpecialistBlockerWatcher({
+    configStore,
+    platformStateRoot: options.platformStateRoot,
+    getAgents: options.getAgents,
+    getSessionController: options.getSessionController,
+    isCommissionSession: (sid) => commissionRuntimeManager.getDomainResolver().isCommissionSession(sid),
+    ...(options.blockerWatcherOptions ?? {})
+  })
+
   cliRunner.setExecutionObserver(({ platform, result }) => {
     if (result.ok) return
     incidentReporter.reportToolOrCliFailure({
@@ -240,6 +259,11 @@ export function createRecruitingHostPlugin(
       errorCode: result.errorCode,
       errorMessage: result.errorMessage,
       exitCode: result.exitCode
+    })
+    blockerWatcher.observeToolOrCliBlocker({
+      platform,
+      errorCode: result.errorCode,
+      errorMessage: result.errorMessage
     })
   })
 
@@ -296,6 +320,7 @@ export function createRecruitingHostPlugin(
     dingtalkHmService,
     mobileRelayService,
     incidentReporter,
+    blockerWatcher,
     diagnosticsExecutor: options.cliExecutor
   })
 
@@ -324,6 +349,7 @@ export function createRecruitingHostPlugin(
     dingtalkHmService,
     mobileRelayService,
     incidentReporter,
+    blockerWatcher,
     mobileBridge,
     coordinator,
     zhiyuClient,
@@ -341,6 +367,7 @@ export function createRecruitingHostPlugin(
         executor: options.cliExecutor
       }),
     dispose: () => {
+      blockerWatcher.dispose()
       incidentReporter.dispose()
       cliRunner.abortActive()
       commissionRuntimeManager.dispose()
