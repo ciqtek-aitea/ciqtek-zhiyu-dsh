@@ -11,6 +11,8 @@ import {
 import { createRecruitingHostPlugin } from '../src/host/index.js'
 import { ConfigStore } from '../src/host/services/config-store.js'
 import {
+  BENIGN_NON_FAULT_CODES,
+  EXPECTED_BUSINESS_SKIP_CODES,
   INCIDENT_MAX_PAYLOAD_BYTES,
   IncidentReporter,
   classifyToolOrCliFault,
@@ -678,6 +680,440 @@ describe('Manual report HTTP API, offline fallback queue, CLI observer, UI modal
     expect(os.homedir().startsWith(sandboxRoot!)).toBe(true)
     if (originalHome) {
       expect(os.homedir()).not.toBe(originalHome)
+    }
+  })
+})
+
+describe('Expected 4-platform & plugin business-skip filtering (Item 196)', () => {
+  it('suppresses Zhilian CANDIDATE_NOT_OPEN_FOR_SOCIAL_ROLE and other Zhilian expected business skips from P1 auto alerts', () => {
+    const zhilianSkips = [
+      'CANDIDATE_NOT_OPEN_FOR_SOCIAL_ROLE',
+      'ALREADY_CONTACTED_OR_DECLINED',
+      'ATTACHMENT_ALREADY_REQUESTED',
+      'MESSAGE_ALREADY_SENT',
+      'NO_APPLICABLE_COMMUNICATION_RIGHTS',
+      'OWNED_SEARCH_CARD_REQUIRED',
+      'FIXED_PEOPLE_CAP',
+      'ROUND_BUDGET_EXCEEDED',
+      'ROUND_BUDGET_LIMIT',
+      'ROUND_BUDGET_INSUFFICIENT_REMAINING',
+      'ROLE_PAID_SEARCH_NOT_AUTHORIZED',
+      'EXPLICIT_EXISTING_SEARCH_CARD_AUTHORIZATION_REQUIRED',
+      'RECOMMENDATION_CONTACT_STOP',
+      'CANDIDATE_REPLY_REQUIRES_REVIEW',
+      'ATTACHMENT_UNAVAILABLE',
+      'JOB_NOT_ONLINE',
+      'EXISTING_SESSION_REQUIRED',
+      'ROUND_ALREADY_COMPLETED',
+      'ROLE_EDUCATION_NOT_MET',
+      'ROLE_FORMAL_EXPERIENCE_REQUIRED'
+    ]
+
+    for (const code of zhilianSkips) {
+      expect(EXPECTED_BUSINESS_SKIP_CODES.has(code)).toBe(true)
+      expect(BENIGN_NON_FAULT_CODES.has(code)).toBe(true)
+      expect(
+        classifyToolOrCliFault({
+          platform: 'zhilian',
+          errorCode: code,
+          errorMessage: `智联命令执行失败（${code}）`,
+          exitCode: 3
+        })
+      ).toBeNull()
+    }
+    expect(
+      classifyToolOrCliFault({
+        platform: 'zhilian',
+        errorCode: 'SESSION_ROTATED_REIMPORT_REQUIRED',
+        errorMessage: '智联会话令牌已轮换，请重新执行 login 刷新会话文件',
+        exitCode: 3
+      })
+    ).toBeNull()
+  })
+
+  it('suppresses BOSS, Liepin, 51job, and plugin-internal expected business skips from P1 auto alerts', () => {
+    const crossPlatformSkips: Array<{ platform: 'boss' | 'liepin' | '51job' | null; code: string }> = [
+      // BOSS
+      { platform: 'boss', code: 'CANDIDATE_ALREADY_CONTACTED_IN_PRIMARY_LEDGER' },
+      { platform: 'boss', code: 'QUOTA_EXHAUSTED' },
+      { platform: 'boss', code: 'QUOTA_INSUFFICIENT_FOR_CANDIDATE' },
+      { platform: 'boss', code: 'TASK_DAILY_TARGET_REACHED' },
+      { platform: 'boss', code: 'TASK_SEARCH_CHAT_BUDGET_EXCEEDED' },
+      { platform: 'boss', code: 'CANDIDATE_OUTSIDE_WORKSPACE_ROLES' },
+      { platform: 'boss', code: 'WORKSPACE_SEARCH_BUDGET_OR_ROLE_DISABLED' },
+      { platform: 'boss', code: 'CANDIDATE_ATTACHMENT_ALREADY_SENT' },
+      { platform: 'boss', code: 'RESUME_REQUEST_ALREADY_RECORDED' },
+      { platform: 'boss', code: 'PENDING_RESUME_OFFER_NOT_FOUND' },
+      { platform: 'boss', code: 'CANDIDATE_RESUME_OFFER_REQUIRES_ACCEPT' },
+      // Liepin
+      { platform: 'liepin', code: 'LIEPIN_PAID_GATE' },
+      { platform: 'liepin', code: 'LIEPIN_PAID_REQUIRED' },
+      { platform: 'liepin', code: 'LIEPIN_RESUME_QUOTA_EXHAUSTED' },
+      { platform: 'liepin', code: 'FREE_CHAT_PERMISSION_UNVERIFIED' },
+      { platform: 'liepin', code: 'EXISTING_CONVERSATION_REQUIRED' },
+      { platform: 'liepin', code: 'CONVERSATION_EVIDENCE_REQUIRED' },
+      { platform: 'liepin', code: 'LIEPIN_ATTACHMENT_REQUEST_UNAVAILABLE' },
+      { platform: 'liepin', code: 'JOB_NOT_ACTIVE' },
+      { platform: 'liepin', code: 'LOCAL_BUDGET_EXHAUSTED' },
+      { platform: 'liepin', code: 'BUDGET_EXHAUSTED' },
+      { platform: 'liepin', code: 'BUDGET_NOT_AUTHORIZED' },
+      { platform: 'liepin', code: 'ACTION_AUTHORIZATION_REQUIRED' },
+      { platform: 'liepin', code: 'SHORTLIST_DUPLICATE' },
+      { platform: 'liepin', code: 'LIEPIN_SESSION_EXPIRED' },
+      // 51job
+      { platform: '51job', code: 'FIFTYONEJOB_PAID_REQUIRED' },
+      { platform: '51job', code: 'FIFTYONEJOB_FREE_CHAT_UNVERIFIED' },
+      { platform: '51job', code: 'FIFTYONEJOB_COLLEAGUE_CHAT_REVIEW_REQUIRED' },
+      { platform: '51job', code: 'FIFTYONEJOB_EXISTING_CHAT_REQUIRED' },
+      { platform: '51job', code: 'FIFTYONEJOB_CHAT_OPEN_NOT_REQUIRED' },
+      { platform: '51job', code: 'FIFTYONEJOB_SESSION_EXPIRED' },
+      { platform: '51job', code: 'FIFTYONEJOB_LOGIN_EXPIRED' },
+      // Plugin-internal business/policy guards
+      { platform: null, code: 'COMMISSION_CROSS_DOMAIN_BLOCKED' },
+      { platform: null, code: 'DUPLICATE_PLATFORM_ACCOUNT' },
+      { platform: null, code: 'ACCOUNT_AMBIGUOUS_MATCH' },
+      { platform: null, code: 'CHANNEL_NOT_LOGGED_IN' },
+      { platform: null, code: 'CHANNEL_TRANSITION_BUSY' },
+      { platform: null, code: 'CHANNEL_HUMAN_TAKEOVER_ACTIVE' },
+      { platform: null, code: 'CHANNEL_INTERVENTION_REQUIRED' },
+      { platform: null, code: 'CHANNEL_NOT_ENABLED' },
+      { platform: null, code: 'ALREADY_PUSHED' },
+      { platform: null, code: 'CANDIDATE_ALREADY_PUSHED' },
+      { platform: null, code: 'USER_CONFIRMATION_REQUIRED' },
+      { platform: null, code: 'ORIGINAL_ATTACHMENT_REQUIRED' },
+      { platform: null, code: 'BEISEN_HITL_CONFIRMATION_REQUIRED' },
+      { platform: null, code: 'BEISEN_HITL_NOTICE_CONFIRMATION_REQUIRED' },
+      { platform: null, code: 'BEISEN_WEB_AUTH_EXPIRED' }
+    ]
+
+    for (const item of crossPlatformSkips) {
+      expect(
+        classifyToolOrCliFault({
+          platform: item.platform,
+          errorCode: item.code,
+          errorMessage: `expected business skip: ${item.code}`,
+          exitCode: 3
+        })
+      ).toBeNull()
+    }
+  })
+
+  it('extracts skip codes safely from structured details, hyphenated BOSS reasons, and error messages without false positives', () => {
+    // 1. Nested `details.code` / `details.errorCode` / `details.reason`
+    expect(
+      classifyToolOrCliFault({
+        platform: 'zhilian',
+        errorCode: 'ACTION_BLOCKED',
+        errorMessage: '前置校验拦截',
+        exitCode: 3,
+        details: { error: { details: { code: 'CANDIDATE_NOT_OPEN_FOR_SOCIAL_ROLE' } } }
+      })
+    ).toBeNull()
+
+    expect(
+      classifyToolOrCliFault({
+        platform: 'boss',
+        errorCode: 'BATCH_ACTION_BLOCKED',
+        errorMessage: '执行被前置检查阻止',
+        exitCode: 3,
+        details: { data: { reason: 'candidate-already-contacted-in-primary-ledger' } }
+      })
+    ).toBeNull()
+
+    expect(
+      classifyToolOrCliFault({
+        platform: '51job',
+        errorCode: null,
+        errorMessage: 'blocked',
+        exitCode: 3,
+        details: { errorCode: 'FIFTYONEJOB_COLLEAGUE_CHAT_REVIEW_REQUIRED' }
+      })
+    ).toBeNull()
+
+    // 2. Skip code only present in error text (uppercase code or hyphenated BOSS slug)
+    expect(
+      classifyToolOrCliFault({
+        platform: 'zhilian',
+        errorCode: null,
+        errorMessage: 'Error: CANDIDATE_NOT_OPEN_FOR_SOCIAL_ROLE (在校生不开放社招)',
+        exitCode: 3
+      })
+    ).toBeNull()
+
+    expect(
+      classifyToolOrCliFault({
+        platform: 'boss',
+        errorCode: 'PREFLIGHT_BLOCKED',
+        errorMessage: '预检拦截: resume-request-already-recorded',
+        exitCode: 3
+      })
+    ).toBeNull()
+
+    // 3. Anti-false-positive: genuine faults MUST NEVER be swallowed by benign words or skip codes in text
+    const toolArgsWithSkipText = classifyToolOrCliFault({
+      toolName: 'recruit_channel_greet',
+      errorName: 'ToolArgsError',
+      errorMessage: 'candidate: CANDIDATE_NOT_OPEN_FOR_SOCIAL_ROLE is invalid'
+    })
+    expect(toolArgsWithSkipText?.category).toBe('tool_contract_error')
+    expect(toolArgsWithSkipText?.errorCode).toBe('TOOL_ARGS_ERROR')
+
+    const jsCrashWithBenignWord = classifyToolOrCliFault({
+      toolName: 'recruit_channel_search',
+      errorName: 'TypeError',
+      errorMessage: "Cannot read properties of undefined (reading 'cancelled')"
+    })
+    expect(jsCrashWithBenignWord?.category).toBe('tool_contract_error')
+
+    const networkFaultWithSkipText = classifyToolOrCliFault({
+      platform: 'zhilian',
+      errorCode: 'ENOTFOUND',
+      errorMessage: 'getaddrinfo ENOTFOUND rd6.zhaopin.com after CANDIDATE_NOT_OPEN_FOR_SOCIAL_ROLE',
+      exitCode: 1
+    })
+    expect(networkFaultWithSkipText?.category).toBe('tool_contract_error')
+    expect(networkFaultWithSkipText?.errorCode).toBe('ENOTFOUND')
+
+    const bareNumber404InMsg = classifyToolOrCliFault({
+      platform: 'boss',
+      errorCode: 'INTERNAL_ERROR',
+      errorMessage: 'unexpected crash after scanning 404 items',
+      exitCode: 1
+    })
+    expect(bareNumber404InMsg?.category).toBe('tool_contract_error')
+    expect(bareNumber404InMsg?.errorCode).toBe('INTERNAL_ERROR')
+
+    // 4. Exit code 4 (universal unknown external write outcome) MUST NEVER be suppressed
+    const unknownWriteColleague = classifyToolOrCliFault({
+      platform: '51job',
+      errorCode: 'FIFTYONEJOB_COLLEAGUE_CHAT_REVIEW_REQUIRED',
+      errorMessage: '首聊确认后出现同事沟通记录，未发送招呼语',
+      exitCode: 4
+    })
+    expect(unknownWriteColleague?.category).toBe('tool_contract_error')
+    expect(unknownWriteColleague?.severity).toBe('p1')
+    expect(unknownWriteColleague?.errorCode).toBe('FIFTYONEJOB_COLLEAGUE_CHAT_REVIEW_REQUIRED')
+  })
+
+  it('intentionally retains P1 alerts for boundary platform rejections, capability mismatches, security redlines, and unknown faults', () => {
+    const retainedBoundaryCodes: Array<{ platform: 'zhilian' | 'boss' | 'liepin' | '51job' | null; code: string; exitCode: number }> = [
+      // Boundary codes in Zhilian NEVER_RETRY_BLOCKED & API failures
+      { platform: 'zhilian', code: 'PLATFORM_REJECTED', exitCode: 3 },
+      { platform: 'zhilian', code: 'ZHILIAN_BUSINESS_FAILURE', exitCode: 3 },
+      { platform: 'zhilian', code: 'CAPABILITY_UNAVAILABLE', exitCode: 3 },
+      { platform: 'zhilian', code: 'NON_JSON_RESPONSE', exitCode: 1 },
+      // BOSS boundary & protocol faults
+      { platform: 'boss', code: 'BOSS_COMMUNICATION_BLOCKED', exitCode: 3 },
+      { platform: 'boss', code: 'BOSS_CHAT_SESSION_COEXISTENCE_UNVERIFIED', exitCode: 3 },
+      { platform: 'boss', code: 'RESUME_REQUEST_PREFLIGHT_REJECTED', exitCode: 3 },
+      { platform: 'boss', code: 'QUOTA_UNAVAILABLE', exitCode: 3 },
+      { platform: 'boss', code: 'CAPABILITY_UNAVAILABLE', exitCode: 3 },
+      { platform: 'boss', code: 'SESSION_REQUIRED', exitCode: 3 },
+      // Liepin boundary & protocol drift
+      { platform: 'liepin', code: 'LIEPIN_REJECTED', exitCode: 3 },
+      { platform: 'liepin', code: 'LIEPIN_PROTOCOL_UNVERIFIED', exitCode: 3 },
+      { platform: 'liepin', code: 'LIEPIN_QUOTA_UNVERIFIED', exitCode: 1 },
+      { platform: 'liepin', code: 'CAPABILITY_UNAVAILABLE', exitCode: 3 },
+      // 51job boundary & permission/protocol faults
+      { platform: '51job', code: 'FIFTYONEJOB_PERMISSION_REQUIRED', exitCode: 3 },
+      { platform: '51job', code: 'FIFTYONEJOB_REJECTED', exitCode: 3 },
+      { platform: '51job', code: 'FIFTYONEJOB_PROTOCOL_UNVERIFIED', exitCode: 3 },
+      { platform: '51job', code: 'FIFTYONEJOB_EXISTING_CHAT_UNVERIFIED', exitCode: 3 },
+      { platform: '51job', code: 'CAPABILITY_UNAVAILABLE', exitCode: 3 },
+      // Anti-risk / security redline violations & unknown errors
+      { platform: 'zhilian', code: 'BOT_CLEAR_HOLD_FORBIDDEN', exitCode: 3 },
+      { platform: null, code: 'FORBIDDEN_PLATFORM_STOP_TAMPER', exitCode: 1 },
+      { platform: null, code: 'FORBIDDEN_CONCURRENT_PLATFORM_CLI', exitCode: 1 },
+      { platform: 'zhilian', code: 'UNKNOWN_CONTRACT_BUG_XYZ', exitCode: 1 },
+      { platform: 'boss', code: 'INTERNAL_ERROR', exitCode: 1 }
+    ]
+
+    for (const item of retainedBoundaryCodes) {
+      expect(isBenignNonFaultError(item.code, '')).toBe(false)
+      const fault = classifyToolOrCliFault({
+        platform: item.platform,
+        errorCode: item.code,
+        errorMessage: `failure: ${item.code}`,
+        exitCode: item.exitCode
+      })
+      expect(fault).not.toBeNull()
+      expect(fault?.category).toBe('tool_contract_error')
+      expect(fault?.severity).toBe('p1')
+      expect(fault?.errorCode).toBe(item.code)
+    }
+  })
+
+  it('preserves business CLI errorCode unchanged while suppressing auto P1 alert for Zhilian CANDIDATE_NOT_OPEN_FOR_SOCIAL_ROLE and still reporting PLATFORM_REJECTED', async () => {
+    const sb = await makeTempSandbox()
+    await writeRelayEnv(sb.workbenchDir)
+    const posted: Array<Record<string, unknown>> = []
+    const fetchMock = vi.fn(async (_url: string | URL | Request, init?: RequestInit) => {
+      posted.push(JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>)
+      return new Response(JSON.stringify({ ok: true, incidentId: 'inc_cli_zhilian' }), { status: 200 })
+    })
+
+    let scenario: 'student_skip' | 'nested_details_skip' | 'platform_rejected' = 'student_skip'
+    const cliExecutor = vi.fn(async () => {
+      if (scenario === 'student_skip') {
+        return {
+          exitCode: 3,
+          stdout: JSON.stringify({
+            ok: false,
+            status: 'blocked',
+            platform: 'zhilian',
+            command: 'greet',
+            data: null,
+            error: {
+              code: 'CANDIDATE_NOT_OPEN_FOR_SOCIAL_ROLE',
+              message: '智联命令执行失败（CANDIDATE_NOT_OPEN_FOR_SOCIAL_ROLE）'
+            },
+            retryPolicy: 'never'
+          }),
+          stderr: ''
+        }
+      }
+      if (scenario === 'nested_details_skip') {
+        return {
+          exitCode: 3,
+          stdout: JSON.stringify({
+            ok: false,
+            status: 'blocked',
+            platform: 'zhilian',
+            command: 'greet',
+            data: null,
+            error: {
+              code: 'ACTION_BLOCKED',
+              message: '前置校验未通过',
+              details: { code: 'CANDIDATE_NOT_OPEN_FOR_SOCIAL_ROLE' }
+            },
+            retryPolicy: 'never'
+          }),
+          stderr: ''
+        }
+      }
+      return {
+        exitCode: 3,
+        stdout: JSON.stringify({
+          ok: false,
+          status: 'blocked',
+          platform: 'zhilian',
+          command: 'greet',
+          data: { outcome: 'platform-rejected' },
+          error: {
+            code: 'PLATFORM_REJECTED',
+            message: '平台拒绝了本次沟通请求（未发送成功，账号锁已释放）'
+          },
+          retryPolicy: 'never'
+        }),
+        stderr: ''
+      }
+    })
+
+    const host = createRecruitingHostPlugin({
+      hrWorkspace: sb.hrWorkspace,
+      platformStateRoot: sb.stateRoot,
+      fetchImpl: fetchMock as unknown as typeof fetch,
+      cliExecutor,
+      incidentReporterOptions: {
+        ticketsFilePath: sb.ticketsPath
+      }
+    })
+
+    try {
+      // 1. Expected business skip: business result still exposes exact errorCode, 0 auto-incidents sent
+      scenario = 'student_skip'
+      const skipRes = await host.cliRunner.channelWhoami('zhilian')
+      expect(skipRes.ok).toBe(false)
+      expect(skipRes.errorCode).toBe('CANDIDATE_NOT_OPEN_FOR_SOCIAL_ROLE')
+      await new Promise((r) => setTimeout(r, 40))
+      expect(posted).toHaveLength(0)
+
+      // 2. Nested details.code skip: also suppressed from auto P1 alert
+      scenario = 'nested_details_skip'
+      const nestedRes = await host.cliRunner.channelWhoami('zhilian')
+      expect(nestedRes.ok).toBe(false)
+      expect(nestedRes.errorCode).toBe('ACTION_BLOCKED')
+      await new Promise((r) => setTimeout(r, 40))
+      expect(posted).toHaveLength(0)
+
+      // 3. Intentionally-retained boundary code PLATFORM_REJECTED -> still triggers P1 tool_contract_error
+      scenario = 'platform_rejected'
+      const rejectedRes = await host.cliRunner.channelWhoami('zhilian')
+      expect(rejectedRes.ok).toBe(false)
+      expect(rejectedRes.errorCode).toBe('PLATFORM_REJECTED')
+      await new Promise((r) => setTimeout(r, 40))
+      expect(posted).toHaveLength(1)
+      expect(posted[0].category).toBe('tool_contract_error')
+      expect(posted[0].severity).toBe('p1')
+      expect(posted[0].platform).toBe('zhilian')
+      expect(posted[0].errorCode).toBe('PLATFORM_REJECTED')
+    } finally {
+      host.dispose()
+    }
+  })
+
+  it('Trigger 2 tickets.json watcher suppresses expected business-skip tickets while still alerting on genuine network/contract failures', async () => {
+    const sb = await makeTempSandbox()
+    await writeRelayEnv(sb.workbenchDir)
+    let nowMs = Date.parse('2026-12-11T08:00:00Z')
+
+    const posted: Array<Record<string, unknown>> = []
+    const fetchMock = vi.fn(async (_url: string | URL | Request, init?: RequestInit) => {
+      posted.push(JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>)
+      return new Response(JSON.stringify({ ok: true, incidentId: 'inc_tkt_skip' }), { status: 200 })
+    })
+
+    const reporter = new IncidentReporter({
+      configStore: sb.configStore,
+      workbenchDir: sb.workbenchDir,
+      platformStateRoot: sb.stateRoot,
+      ticketsFilePath: sb.ticketsPath,
+      fetchImpl: fetchMock as unknown as typeof fetch,
+      now: () => nowMs
+    })
+
+    try {
+      await reporter.initializeBaseline()
+      nowMs += 5_000
+      await fs.writeFile(
+        sb.ticketsPath,
+        JSON.stringify({
+          version: 1,
+          tickets: [
+            {
+              id: 'tkt_zhilian_student',
+              updatedAt: nowMs,
+              ended: true,
+              error: 'CANDIDATE_NOT_OPEN_FOR_SOCIAL_ROLE: 在校生候选人跳过'
+            },
+            {
+              id: 'tkt_boss_dup',
+              updatedAt: nowMs,
+              ended: true,
+              error: {
+                code: 'BATCH_ACTION_BLOCKED',
+                message: '已拦截',
+                details: { reason: 'candidate-already-contacted-in-primary-ledger' }
+              }
+            },
+            {
+              id: 'tkt_real_dns',
+              updatedAt: nowMs,
+              ended: true,
+              error: 'Connection error.: getaddrinfo ENOTFOUND open.bigmodel.cn'
+            }
+          ]
+        })
+      )
+      const futureTime = new Date(Date.now() + 2_000)
+      await fs.utimes(sb.ticketsPath, futureTime, futureTime)
+
+      await reporter.scanOnce()
+      expect(posted).toHaveLength(1)
+      expect(posted[0].category).toBe('bot_task_failed')
+      expect(posted[0].errorCode).toBe('ENOTFOUND')
+    } finally {
+      reporter.dispose()
     }
   })
 })

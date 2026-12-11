@@ -33,6 +33,7 @@ import { MobileRelayService } from './services/mobile-relay-service.js'
 import {
   NodeCliRunner,
   defaultPlatformSessionPath,
+  parseLastJsonObject,
   type CommandExecutor
 } from './services/node-cli-runner.js'
 import { RecruitingMobileBridge } from './services/recruiting-mobile-bridge.js'
@@ -235,11 +236,23 @@ export function createRecruitingHostPlugin(
 
   cliRunner.setExecutionObserver(({ platform, result }) => {
     if (result.ok) return
+    const parsedEnvelope =
+      parseLastJsonObject(result.rawStdout) ?? parseLastJsonObject(result.rawStderr)
+    const failureDetails =
+      parsedEnvelope || result.data
+        ? {
+            ...(parsedEnvelope?.error && typeof parsedEnvelope.error === 'object'
+              ? { error: parsedEnvelope.error }
+              : {}),
+            ...(result.data && typeof result.data === 'object' ? { data: result.data } : {})
+          }
+        : undefined
     incidentReporter.reportToolOrCliFailure({
       platform,
       errorCode: result.errorCode,
       errorMessage: result.errorMessage,
-      exitCode: result.exitCode
+      exitCode: result.exitCode,
+      details: failureDetails
     })
   })
 

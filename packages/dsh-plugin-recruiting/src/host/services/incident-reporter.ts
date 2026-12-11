@@ -124,8 +124,104 @@ const PLATFORM_STOP_RISK_RE =
 const PLATFORM_STOP_SESSION_EXPIRY_RE =
   /BOSS_SESSION_INVALID|ZHILIAN_SESSION_INVALID|SESSION_ROTATED_REIMPORT_REQUIRED|SESSION_INVALID|SESSION_EXPIRED|LOGIN_REQUIRED|AUTH_REQUIRED|AUTH_EXPIRED|UNAUTHORIZED|TOKEN_EXPIRED/i
 
-/** Normal policy guards, busy waits, and expected auth/404 statuses that must NEVER spam alerts. */
-const BENIGN_NON_FAULT_CODES = new Set([
+/**
+ * Expected business skips, dedup/opt-out blocks, quota/budget limits, and normal policy guards
+ * across the 4 recruiting platforms (`zhilian`, `boss`, `liepin`, `51job`) and the recruiting
+ * plugin itself. These represent normal business outcomes and MUST NOT trigger automatic P1
+ * `tool_contract_error` incidents.
+ *
+ * Boundary codes intentionally NOT exempted (remain alerted):
+ * - Platform/API rejections & protocol drift: `PLATFORM_REJECTED`, `ZHILIAN_BUSINESS_FAILURE`,
+ *   `LIEPIN_REJECTED`, `FIFTYONEJOB_REJECTED`, `LIEPIN_PROTOCOL_UNVERIFIED`,
+ *   `FIFTYONEJOB_PROTOCOL_UNVERIFIED`, `FIFTYONEJOB_PERMISSION_REQUIRED`,
+ *   `BOSS_COMMUNICATION_BLOCKED`, `BOSS_CHAT_SESSION_COEXISTENCE_UNVERIFIED`,
+ *   `RESUME_REQUEST_PREFLIGHT_REJECTED`, `QUOTA_UNAVAILABLE`
+ * - CLI/tool contract & runtime faults: `CAPABILITY_UNAVAILABLE`, `TOOL_ARGS_ERROR`,
+ *   `CLI_NOT_FOUND`, `NODE_NOT_FOUND`, `CLI_EXECUTION_ERROR`, `NON_JSON_RESPONSE`, `INTERNAL_ERROR`
+ * - Unknown writes & locks (`exitCode === 4` is never suppressed): `WRITE_OUTCOME_UNKNOWN`,
+ *   `EXTERNAL_ACTION_UNKNOWN`, `UNRESOLVED_REQUESTS`, `ACCOUNT_ACTION_UNRESOLVED`, `PUSH_LOCKED_UNKNOWN`
+ * - Anti-risk / security redline violations: `FORBIDDEN_BOT_CLEAR_HOLD`, `BOT_CLEAR_HOLD_FORBIDDEN`,
+ *   `FORBIDDEN_PLATFORM_STOP_TAMPER`, `FORBIDDEN_PLATFORM_STATE_TAMPER`,
+ *   `FORBIDDEN_SQLITE_HOLDS_TAMPER`, `FORBIDDEN_CONCURRENT_PLATFORM_CLI`,
+ *   `FORBIDDEN_ZHIYU_WRITE_TOOL`, `FORBIDDEN_REVERSE_COOKIE_WRITE`
+ */
+export const EXPECTED_BUSINESS_SKIP_CODES: ReadonlySet<string> = new Set([
+  // --- Zhilian (packages/zhilian) ---
+  'CANDIDATE_NOT_OPEN_FOR_SOCIAL_ROLE',
+  'ALREADY_CONTACTED_OR_DECLINED',
+  'ATTACHMENT_ALREADY_REQUESTED',
+  'MESSAGE_ALREADY_SENT',
+  'NO_APPLICABLE_COMMUNICATION_RIGHTS',
+  'OWNED_SEARCH_CARD_REQUIRED',
+  'FIXED_PEOPLE_CAP',
+  'ROUND_BUDGET_EXCEEDED',
+  'ROUND_BUDGET_LIMIT',
+  'ROUND_BUDGET_INSUFFICIENT_REMAINING',
+  'ROLE_PAID_SEARCH_NOT_AUTHORIZED',
+  'EXPLICIT_EXISTING_SEARCH_CARD_AUTHORIZATION_REQUIRED',
+  'RECOMMENDATION_CONTACT_STOP',
+  'CANDIDATE_REPLY_REQUIRES_REVIEW',
+  'ATTACHMENT_UNAVAILABLE',
+  'JOB_NOT_ONLINE',
+  'EXISTING_SESSION_REQUIRED',
+  'ROUND_ALREADY_COMPLETED',
+  'ROLE_EDUCATION_NOT_MET',
+  'ROLE_FORMAL_EXPERIENCE_REQUIRED',
+
+  // --- BOSS (packages/boss; reasonToCode converts hyphenated reasons to UPPER_SNAKE_CASE) ---
+  'CANDIDATE_ALREADY_CONTACTED_IN_PRIMARY_LEDGER',
+  'QUOTA_EXHAUSTED',
+  'QUOTA_INSUFFICIENT_FOR_CANDIDATE',
+  'TASK_DAILY_TARGET_REACHED',
+  'TASK_SEARCH_CHAT_BUDGET_EXCEEDED',
+  'CANDIDATE_OUTSIDE_WORKSPACE_ROLES',
+  'WORKSPACE_SEARCH_BUDGET_OR_ROLE_DISABLED',
+  'CANDIDATE_ATTACHMENT_ALREADY_SENT',
+  'RESUME_REQUEST_ALREADY_RECORDED',
+  'PENDING_RESUME_OFFER_NOT_FOUND',
+  'CANDIDATE_RESUME_OFFER_REQUIRES_ACCEPT',
+
+  // --- Liepin (packages/liepin) ---
+  'LIEPIN_PAID_GATE',
+  'LIEPIN_PAID_REQUIRED',
+  'LIEPIN_RESUME_QUOTA_EXHAUSTED',
+  'FREE_CHAT_PERMISSION_UNVERIFIED',
+  'EXISTING_CONVERSATION_REQUIRED',
+  'CONVERSATION_EVIDENCE_REQUIRED',
+  'LIEPIN_ATTACHMENT_REQUEST_UNAVAILABLE',
+  'JOB_NOT_ACTIVE',
+  'LOCAL_BUDGET_EXHAUSTED',
+  'BUDGET_EXHAUSTED',
+  'BUDGET_NOT_AUTHORIZED',
+  'ACTION_AUTHORIZATION_REQUIRED',
+  'SHORTLIST_DUPLICATE',
+
+  // --- 51job (packages/51job; also shares EXISTING_CONVERSATION_REQUIRED / JOB_NOT_ACTIVE / LOCAL_BUDGET_EXHAUSTED / BUDGET_NOT_AUTHORIZED / ACTION_AUTHORIZATION_REQUIRED) ---
+  'FIFTYONEJOB_PAID_REQUIRED',
+  'FIFTYONEJOB_FREE_CHAT_UNVERIFIED',
+  'FIFTYONEJOB_COLLEAGUE_CHAT_REVIEW_REQUIRED',
+  'FIFTYONEJOB_EXISTING_CHAT_REQUIRED',
+  'FIFTYONEJOB_CHAT_OPEN_NOT_REQUIRED',
+
+  // --- Plugin-internal business/policy guards (packages/dsh-plugin-recruiting) ---
+  'COMMISSION_CROSS_DOMAIN_BLOCKED',
+  'DUPLICATE_PLATFORM_ACCOUNT',
+  'ACCOUNT_AMBIGUOUS_MATCH',
+  'CHANNEL_NOT_LOGGED_IN',
+  'CHANNEL_TRANSITION_BUSY',
+  'CHANNEL_HUMAN_TAKEOVER_ACTIVE',
+  'CHANNEL_INTERVENTION_REQUIRED',
+  'CHANNEL_NOT_ENABLED',
+  'ALREADY_PUSHED',
+  'CANDIDATE_ALREADY_PUSHED',
+  'USER_CONFIRMATION_REQUIRED',
+  'ORIGINAL_ATTACHMENT_REQUIRED',
+  'BEISEN_HITL_CONFIRMATION_REQUIRED',
+  'BEISEN_HITL_NOTICE_CONFIRMATION_REQUIRED'
+])
+
+/** Normal policy guards, busy waits, expected business skips, and expected auth/404 statuses that must NEVER spam alerts. */
+export const BENIGN_NON_FAULT_CODES: ReadonlySet<string> = new Set([
   'BOT_JOB_WRITE_DISABLED',
   'CHANNEL_CONFLICT_ACTIVE_TASK',
   'DISPATCHER_SUMMARY_ONLY_REQUIRES_REPORT_TO_ME',
@@ -142,17 +238,55 @@ const BENIGN_NON_FAULT_CODES = new Set([
   '404',
   'ABORTED',
   'CANCELLED',
+  'OPERATION_ABORTED',
+  'CLI_ABORTED',
   'LIEPIN_LOGIN_REQUIRED',
+  'LIEPIN_SESSION_EXPIRED',
   'BOSS_SESSION_INVALID',
   'ZHILIAN_SESSION_INVALID',
+  'SESSION_ROTATED_REIMPORT_REQUIRED',
+  'FIFTYONEJOB_SESSION_EXPIRED',
+  'FIFTYONEJOB_LOGIN_EXPIRED',
+  'BEISEN_WEB_AUTH_EXPIRED',
   'LOGIN_REQUIRED',
   'SESSION_EXPIRED',
   'AUTH_REQUIRED',
-  'NO_DATA'
+  'LOGIN_QR_PENDING',
+  'LOGIN_QR_EXPIRED',
+  'LOGIN_TIMEOUT',
+  'LOGIN_CANCELLED',
+  'LOGIN_NOT_CONFIRMED',
+  'QR_LOGIN_PENDING',
+  'QR_LOGIN_EXPIRED',
+  'QR_LOGIN_TIMEOUT',
+  'QR_LOGIN_NOT_CONFIRMED',
+  'NO_DATA',
+  ...EXPECTED_BUSINESS_SKIP_CODES
 ])
 
 const BENIGN_NON_FAULT_RE =
   /FULL_RESUME_REQUIRED_BEFORE_GREET|BOT_JOB_WRITE_DISABLED|CHANNEL_CONFLICT_ACTIVE_TASK|ACCOUNT_DISAMBIGUATION_REQUIRED/i
+
+const STRUCTURED_CODE_LEAF_KEYS = new Set([
+  'code',
+  'errorCode',
+  'error_code',
+  'reason',
+  'blockReason',
+  'stopSignal'
+])
+
+const STRUCTURED_CODE_CONTAINER_KEYS = new Set([
+  'error',
+  'details',
+  'data',
+  'cause',
+  'preflight',
+  'result'
+])
+
+const MAX_STRUCTURED_CODE_DEPTH = 4
+const MAX_STRUCTURED_CODE_KEYS = 40
 
 const WRITE_LOCK_CODES = new Set([
   'UNRESOLVED_REQUESTS',
@@ -307,14 +441,108 @@ export function sanitizeIncidentPayload<T>(payload: T): T {
   return cleaned as T
 }
 
-export function isBenignNonFaultError(code?: string | null, message?: string | null): boolean {
-  const normCode = String(code ?? '')
-    .trim()
-    .toUpperCase()
+function normalizeErrorCodeToken(raw: unknown): string {
+  if (typeof raw !== 'string') return ''
+  const trimmed = raw.trim()
+  if (!trimmed || trimmed.length > 120) return ''
+  if (!/^[A-Za-z0-9]+(?:[_-][A-Za-z0-9]+)*$/.test(trimmed)) return ''
+  return trimmed.replace(/-/g, '_').toUpperCase()
+}
+
+function extractMultiSegmentCodesFromText(text: string): string[] {
+  if (!text) return []
+  const out = new Set<string>()
+  // Strict uppercase UPPER_SNAKE_CASE error codes (at least 2 segments, bounded)
+  const upperRe = /(?<![A-Za-z0-9_])([A-Z0-9]+(?:_[A-Z0-9]+)+)(?![A-Za-z0-9_])/g
+  for (const match of text.matchAll(upperRe)) {
+    if (match[1]) out.add(match[1])
+  }
+  // Hyphenated lowercase reason slugs (e.g. BOSS `candidate-already-contacted-in-primary-ledger`)
+  const slugRe = /(?<![a-z0-9-])([a-z0-9]+(?:-[a-z0-9]+)+)(?![a-z0-9-])/g
+  for (const match of text.matchAll(slugRe)) {
+    if (match[1]) out.add(match[1].replace(/-/g, '_').toUpperCase())
+  }
+  return [...out]
+}
+
+function extractStructuredErrorCodes(details: unknown): string[] {
+  const found = new Set<string>()
+  const seen = new WeakSet<object>()
+  const visit = (node: unknown, depth: number) => {
+    if (depth > MAX_STRUCTURED_CODE_DEPTH || !node) return
+    if (typeof node === 'string') {
+      const direct = normalizeErrorCodeToken(node)
+      if (direct) found.add(direct)
+      for (const token of extractMultiSegmentCodesFromText(node)) {
+        found.add(token)
+      }
+      return
+    }
+    if (typeof node !== 'object') return
+    if (seen.has(node)) return
+    seen.add(node)
+    if (Array.isArray(node)) {
+      const limit = Math.min(node.length, 10)
+      for (let i = 0; i < limit; i += 1) {
+        visit(node[i], depth + 1)
+      }
+      return
+    }
+    let inspected = 0
+    for (const [k, v] of Object.entries(node as Record<string, unknown>)) {
+      if (inspected >= MAX_STRUCTURED_CODE_KEYS) break
+      inspected += 1
+      if (STRUCTURED_CODE_LEAF_KEYS.has(k) && typeof v === 'string') {
+        const direct = normalizeErrorCodeToken(v)
+        if (direct) found.add(direct)
+        for (const token of extractMultiSegmentCodesFromText(v)) {
+          found.add(token)
+        }
+      } else if (STRUCTURED_CODE_CONTAINER_KEYS.has(k) && v && typeof v === 'object') {
+        visit(v, depth + 1)
+      }
+    }
+  }
+  visit(details, 0)
+  return [...found]
+}
+
+function isExplicitGenuineFaultOrLockCode(code: string): boolean {
+  return Boolean(code) && (GENUINE_CLI_FAULT_CODES.has(code) || WRITE_LOCK_CODES.has(code))
+}
+
+export function isBenignNonFaultError(
+  code?: string | null,
+  message?: string | null,
+  details?: unknown
+): boolean {
+  const rawCode = String(code ?? '').trim()
+  const normCode = normalizeErrorCodeToken(rawCode) || rawCode.toUpperCase()
   const msg = String(message ?? '')
+
+  // Explicit genuine fault / write-lock codes must never be swallowed by benign text in messages or details
+  if (isExplicitGenuineFaultOrLockCode(normCode)) {
+    return false
+  }
+
   if (normCode && BENIGN_NON_FAULT_CODES.has(normCode)) return true
-  if (BENIGN_NON_FAULT_RE.test(normCode) || BENIGN_NON_FAULT_RE.test(msg)) return true
-  if (/\b404\b/.test(normCode) || /HTTP\s+404\b/i.test(msg)) return true
+  if (BENIGN_NON_FAULT_RE.test(normCode) || /\b404\b/.test(normCode)) return true
+
+  // Check structured details (e.g. `details.code`, `details.errorCode`, `details.reason`, nested `error.details`)
+  if (details !== undefined && details !== null) {
+    for (const structuredCode of extractStructuredErrorCodes(details)) {
+      if (isExplicitGenuineFaultOrLockCode(structuredCode)) continue
+      if (BENIGN_NON_FAULT_CODES.has(structuredCode) || BENIGN_NON_FAULT_RE.test(structuredCode)) {
+        return true
+      }
+    }
+  }
+
+  if (BENIGN_NON_FAULT_RE.test(msg) || /HTTP\s+404\b/i.test(msg)) return true
+  for (const token of extractMultiSegmentCodesFromText(msg)) {
+    if (EXPECTED_BUSINESS_SKIP_CODES.has(token)) return true
+  }
+
   return false
 }
 
@@ -325,6 +553,7 @@ export function classifyToolOrCliFault(params: {
   errorMessage?: string | null
   errorName?: string | null
   exitCode?: number | null
+  details?: unknown
 }): {
   shouldReport: boolean
   category: Exclude<IncidentCategory, 'manual_feedback'>
@@ -333,15 +562,11 @@ export function classifyToolOrCliFault(params: {
   summary: string
 } | null {
   const rawCode = String(params.errorCode ?? '').trim()
-  const upperCode = rawCode.toUpperCase()
+  const upperCode = normalizeErrorCodeToken(rawCode) || rawCode.toUpperCase()
   const rawMsg = String(params.errorMessage ?? '')
   const errName = String(params.errorName ?? '')
 
-  if (isBenignNonFaultError(rawCode, rawMsg)) {
-    return null
-  }
-
-  // ToolArgsError is always a genuine contract fault
+  // ToolArgsError is always a genuine contract fault (never suppressed by message/details text)
   if (errName === 'ToolArgsError' || upperCode === 'TOOL_ARGS_ERROR') {
     return {
       shouldReport: true,
@@ -355,7 +580,7 @@ export function classifyToolOrCliFault(params: {
     }
   }
 
-  // Write lock / unresolved request stuck
+  // Write lock / unresolved request stuck takes precedence over benign skip matching
   if (WRITE_LOCK_CODES.has(upperCode) || WRITE_LOCK_RE.test(rawMsg)) {
     const matchedCode = WRITE_LOCK_CODES.has(upperCode)
       ? upperCode
@@ -380,6 +605,14 @@ export function classifyToolOrCliFault(params: {
     }
   }
 
+  // JS runtime errors (TypeError / RangeError) are genuine faults; exitCode === 4 is universal
+  // 4-platform unknown write state and must NEVER be suppressed as an expected business skip.
+  const isJsRuntimeCrash = errName === 'TypeError' || errName === 'RangeError'
+  const isUnknownWriteExit = params.exitCode === 4
+  if (!isJsRuntimeCrash && !isUnknownWriteExit && isBenignNonFaultError(rawCode, rawMsg, params.details)) {
+    return null
+  }
+
   // Network / DNS / CLI runtime / unexpected non-zero exit
   const isNetworkCode =
     GENUINE_CLI_FAULT_CODES.has(upperCode) ||
@@ -387,12 +620,11 @@ export function classifyToolOrCliFault(params: {
   const isUnexpectedExit =
     typeof params.exitCode === 'number' &&
     params.exitCode !== 0 &&
-    !isBenignNonFaultError(rawCode, rawMsg) &&
     !/RISK_BLOCKED|PLATFORM_PAUSED|PLATFORM_STOPPED|ACCOUNT_ON_HOLD|RATE_LIMIT/i.test(
       `${upperCode} ${rawMsg}`
     )
 
-  if (isNetworkCode || isUnexpectedExit || errName === 'TypeError' || errName === 'RangeError') {
+  if (isNetworkCode || isUnexpectedExit || isJsRuntimeCrash) {
     const derivedCode =
       upperCode ||
       (/\b(ENOTFOUND|ECONNREFUSED|ETIMEDOUT|ECONNRESET)\b/i.exec(rawMsg)?.[1]?.toUpperCase() ??
@@ -443,6 +675,7 @@ interface NormalizedTicketRecord {
   failed: boolean
   errorCode: string | null
   errorSummary: string | null
+  errorDetails?: unknown
   updatedAtMs: number
 }
 
@@ -497,7 +730,10 @@ function extractTicketsFromJson(raw: unknown): NormalizedTicketRecord[] {
       rec.error && typeof rec.error === 'object' ? (rec.error as Record<string, unknown>) : null
     const stringError = typeof rec.error === 'string' ? rec.error.trim() : ''
     const failureReason = typeof rec.failureReason === 'string' ? rec.failureReason.trim() : ''
-    const objErrorCode = typeof errObj?.code === 'string' ? errObj.code.trim() : ''
+    const objErrorCode =
+      (typeof errObj?.code === 'string' && errObj.code.trim()) ||
+      (typeof errObj?.errorCode === 'string' && errObj.errorCode.trim()) ||
+      ''
     const objErrorMessage = typeof errObj?.message === 'string' ? errObj.message.trim() : ''
     const explicitCode =
       (typeof rec.errorCode === 'string' && rec.errorCode.trim()) ||
@@ -509,6 +745,7 @@ function extractTicketsFromJson(raw: unknown): NormalizedTicketRecord[] {
     const hasNonEmptyError = Boolean(stringError || failureReason || objErrorCode || objErrorMessage)
     const failed = status === 'failed' || status === 'error' || hasNonEmptyError
     const rawErrCode = explicitCode || (rawDetail ? deriveTicketErrorCode(rawDetail) : null)
+    const errorDetails = errObj?.details ?? rec.details ?? (errObj ?? undefined)
     const updatedAtMs = Math.max(
       parseTimestampMs(rec.failedAt),
       parseTimestampMs(rec.lastEventAt),
@@ -522,6 +759,7 @@ function extractTicketsFromJson(raw: unknown): NormalizedTicketRecord[] {
       failed,
       errorCode: rawErrCode ? sanitizeIncidentString(rawErrCode, 64) : null,
       errorSummary: rawDetail ? sanitizeIncidentString(rawDetail, 240) : null,
+      ...(errorDetails !== undefined ? { errorDetails } : {}),
       updatedAtMs
     })
   }
@@ -859,7 +1097,7 @@ export class IncidentReporter {
 
   /**
    * Passive hook for CLI execution results or thrown tool errors.
-   * Filters out benign guards / busy waits / 404 checks.
+   * Filters out benign guards / expected business skips / busy waits / 404 checks.
    */
   reportToolOrCliFailure(params: {
     toolName?: string
@@ -868,6 +1106,7 @@ export class IncidentReporter {
     errorMessage?: string | null
     errorName?: string | null
     exitCode?: number | null
+    details?: unknown
   }): void {
     const classified = classifyToolOrCliFault(params)
     if (!classified) return
@@ -1000,7 +1239,7 @@ export class IncidentReporter {
             continue
           }
           const code = t.errorCode || 'BOT_TASK_FAILED'
-          if (isBenignNonFaultError(code, t.errorSummary || code)) continue
+          if (isBenignNonFaultError(code, t.errorSummary || code, t.errorDetails)) continue
           const detailSuffix =
             t.errorSummary && t.errorSummary !== code ? `: ${t.errorSummary}` : ''
           await this.reportAuto({

@@ -6655,13 +6655,22 @@ export function createRecruitingDshTools(
             () => originalExecute(args, exec)
           )
         } catch (err) {
-          const errorObj = err as Error & { code?: string }
+          const errorObj = err as Error & {
+            code?: string
+            errorCode?: string
+            details?: unknown
+            cause?: unknown
+          }
           host.incidentReporter.reportToolOrCliFailure({
             toolName: spec.name,
             platform: argPlat ?? null,
-            errorCode: errorObj?.code ?? (errorObj?.name === 'ToolArgsError' ? 'TOOL_ARGS_ERROR' : null),
+            errorCode:
+              errorObj?.code ??
+              errorObj?.errorCode ??
+              (errorObj?.name === 'ToolArgsError' ? 'TOOL_ARGS_ERROR' : null),
             errorMessage: errorObj?.message ?? String(err),
-            errorName: errorObj?.name ?? null
+            errorName: errorObj?.name ?? null,
+            details: errorObj?.details ?? errorObj?.cause
           })
           throw err
         }
