@@ -176,6 +176,7 @@ export interface ReviewWorkbenchProps {
   deskThemeMode?: DeskThemeMode
   onChangeDeskThemeMode?: (mode: DeskThemeMode) => void
   anyModalOpen?: boolean
+  initialFilters?: Partial<ReviewFilterState>
 }
 
 const DESK_THEME_STORAGE_KEY = 'dsh-recruiting:desk-theme-mode'
@@ -257,6 +258,30 @@ export function toggleOriginalAttachmentFilter(prev: ReviewFilterState): ReviewF
   }
 }
 
+export function selectVisibleRunningBatches(
+  batches: readonly CaptureBatchView[],
+  platformFilter: PlatformId | 'all'
+): CaptureBatchView[] {
+  return batches.filter(
+    (b) => isRunningBatch(b) && (platformFilter === 'all' || b.platform === platformFilter)
+  )
+}
+
+export function clearNarrowingFiltersForRunningBatch(prev: ReviewFilterState): ReviewFilterState {
+  return {
+    ...prev,
+    accountId: 'all',
+    sourcingChannel: 'all',
+    jobTitle: 'all',
+    decision: 'all',
+    humanFilter: 'all',
+    attachmentFilter: 'all',
+    onlyWithAttachment: false,
+    onlyWithOriginalResume: false,
+    searchQuery: ''
+  }
+}
+
 export function ReviewWorkbench({
   round = null,
   candidates: directCandidates,
@@ -317,7 +342,8 @@ export function ReviewWorkbench({
   headerAction,
   deskThemeMode: controlledThemeMode,
   onChangeDeskThemeMode,
-  anyModalOpen = false
+  anyModalOpen = false,
+  initialFilters
 }: ReviewWorkbenchProps) {
   const [internalThemeMode, setInternalThemeMode] = useState<DeskThemeMode>(readStoredDeskTheme)
   const themeMode = controlledThemeMode ?? internalThemeMode
@@ -373,7 +399,7 @@ export function ReviewWorkbench({
     [onChangeBatchScope, onChangeRoundScope]
   )
 
-  const [filters, setFilters] = useState<ReviewFilterState>({
+  const [filters, setFilters] = useState<ReviewFilterState>(() => ({
     platform: 'all',
     sourcingChannel: 'all',
     jobTitle: 'all',
@@ -382,8 +408,9 @@ export function ReviewWorkbench({
     attachmentFilter: 'all',
     onlyWithAttachment: false,
     onlyWithOriginalResume: false,
-    searchQuery: ''
-  })
+    searchQuery: '',
+    ...initialFilters
+  }))
 
   // Reading stage local UI state
   const [docModeByUid, setDocModeByUid] = useState<Record<string, WorkbenchDocMode>>({})
@@ -520,10 +547,11 @@ export function ReviewWorkbench({
   )
 
   const runningBatches = useMemo(
-    () => filteredBatches.filter((b) => isRunningBatch(b)),
-    [filteredBatches]
+    () => selectVisibleRunningBatches(effectiveBatches, filters.platform),
+    [effectiveBatches, filters.platform]
   )
   const primaryRunningBatch = runningBatches[0] ?? null
+  const extraRunningBatchCount = Math.max(0, runningBatches.length - 1)
 
   const filteredEntries = useMemo(
     () =>
@@ -1664,16 +1692,26 @@ export function ReviewWorkbench({
                 </div>
               </div>
 
-              {/* Show jump indicator ONLY when running batch has 0 candidates yet OR isn't already at top of list (avoids double blue box) */}
+              {/* Show jump indicator ONLY when primaryRunningBatch isn't already at top of filteredBatches (e.g. hidden by 📎 有原件 / 未审 / 来源 / search / batchScope) — avoids duplicate blue boxes */}
               {primaryRunningBatch &&
-                (primaryRunningBatch.candidates.length === 0 ||
-                  filteredBatches[0]?.batchId !== primaryRunningBatch.batchId) && (
+                filteredBatches[0]?.batchId !== primaryRunningBatch.batchId && (
                 <button
                   type="button"
                   data-testid="rail-running-batch-pill"
                   className="er-live-running-bar"
                   onClick={() => {
-                    if (
+                    const isHiddenInFiltered = !filteredBatches.some(
+                      (b) => b.batchId === primaryRunningBatch.batchId
+                    )
+                    if (isHiddenInFiltered) {
+                      setFilters((prev) => clearNarrowingFiltersForRunningBatch(prev))
+                      if (filters.searchQuery.trim()) {
+                        onSearchQueryChange?.('')
+                      }
+                      if (effectiveBatchScope !== 'all') {
+                        handleBatchScopeChange('all')
+                      }
+                    } else if (
                       effectiveBatchScope !== 'all' &&
                       effectiveBatchScope !== primaryRunningBatch.batchId
                     ) {
@@ -1693,13 +1731,14 @@ export function ReviewWorkbench({
                       })
                     })
                   }}
-                  title={`当前第 ${primaryRunningBatch.batchNumber} 批正在运行（${platformShortLabel(primaryRunningBatch.platform)} · ${primaryRunningBatch.activityLabel || '正在抓取简历'}），点击跳转并展开`}
+                  title={`当前第 ${primaryRunningBatch.batchNumber} 批正在运行（${platformShortLabel(primaryRunningBatch.platform)} · ${primaryRunningBatch.activityLabel || '正在抓取简历'}${extraRunningBatchCount > 0 ? `，另有 ${extraRunningBatchCount} 个进行中批次` : ''}），点击跳转并展开`}
                 >
                   <Loader2 className="er-batch-spinner h-3 w-3 animate-spin" />
                   <span className="er-live-running-label">
                     {platformShortLabel(primaryRunningBatch.platform)} ·{' '}
                     {primaryRunningBatch.activityLabel || '正在抓取简历'} · #
                     {primaryRunningBatch.batchNumber}
+                    {extraRunningBatchCount > 0 ? ` (+${extraRunningBatchCount})` : ''}
                   </span>
                   <span className="er-live-running-count tabular-nums">
                     已抓 {primaryRunningBatch.candidates.length} 人
@@ -1766,11 +1805,13 @@ export function ReviewWorkbench({
                             <span className="er-batch-num tabular-nums">#{batch.batchNumber}</span>
                             {isRunning ? (
                               <span
-                                className="er-batch-running-pill"
+                                className="er-batch-running-pill min-w-0"
                                 data-testid={`batch-running-badge-${batch.batchNumber}`}
                               >
-                                <Loader2 className="er-batch-spinner h-3 w-3 animate-spin" />
-                                <span>{runningLabel}</span>
+                                <Loader2 className="er-batch-spinner h-3 w-3 shrink-0 animate-spin" />
+                                <span className="er-batch-running-label min-w-0 truncate">
+                                  {runningLabel}
+                                </span>
                               </span>
                             ) : (
                               <>
@@ -1788,7 +1829,7 @@ export function ReviewWorkbench({
                               </span>
                             )}
                             {!isRunning && <span className="er-batch-job">{batchJobLabel}</span>}
-                            <span className="er-batch-count tabular-nums">
+                            <span className="er-batch-count shrink-0 whitespace-nowrap tabular-nums">
                               {isRunning
                                 ? `${batch.candidates.length}人`
                                 : `(${batch.candidates.length})`}
@@ -1797,7 +1838,7 @@ export function ReviewWorkbench({
 
                           <button
                             type="button"
-                            className="er-batch-scope-btn"
+                            className="er-batch-scope-btn shrink-0 whitespace-nowrap"
                             onClick={(e) => {
                               e.stopPropagation()
                               handleBatchScopeChange(isScopedToThisBatch ? 'all' : batch.batchId)
@@ -1808,18 +1849,9 @@ export function ReviewWorkbench({
                           </button>
                         </div>
 
-                        {expanded && (
+                        {expanded && batch.candidates.length > 0 && (
                           <div className="er-batch-group-body">
-                            {isRunning && batch.candidates.length === 0 ? (
-                              <div
-                                className="er-batch-running-empty"
-                                data-testid={`batch-running-placeholder-${batch.batchNumber}`}
-                              >
-                                <Loader2 className="er-batch-spinner h-3.5 w-3.5 animate-spin" />
-                                <span>{runningLabel}，抓到的候选人将实时出现在本批次…</span>
-                              </div>
-                            ) : (
-                              batch.candidates.map((c) => {
+                            {batch.candidates.map((c) => {
                               const candPlatform = c.platform ?? batch.platform ?? fallbackPlatform
                               const entryKey = toBatchEntryKey(batch.batchId, c.uid)
                               const isActive = activeEntryKey === entryKey
@@ -2051,8 +2083,7 @@ export function ReviewWorkbench({
                                   </div>
                                 </div>
                               )
-                            })
-                            )}
+                            })}
                           </div>
                         )}
                       </section>

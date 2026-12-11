@@ -646,4 +646,101 @@ describe('Sourcing Channel Tagging, Unassigned Calibration & Task-Scoped Batch S
     expect(byUid.get('user:lp1')).toBe('search')
     expect(byUid.get('user:lp2')).toBe('im')
   })
+
+  it('activates live running batch indicator during recruit_channel_greet(execute: true) and cleans up ephemeral state afterward', async () => {
+    const dir = await makeTempDir()
+    const configStore = new ConfigStore({ hrWorkspace: dir })
+    const talentPoolStore = new TalentPoolStore({ configStore })
+    const captureBatchStore = new CaptureBatchStore({ configStore, talentPoolStore })
+
+    let runningCountDuringExecute = 0
+    let runningLabelDuringExecute: string | null = null
+    let runningStageDuringExecute: string | null = null
+    let runningCountDuringPreview = -1
+
+    const cliRunner = new NodeCliRunner({
+      recruitingSkillsPath: '/tmp/mock-skills',
+      hrWorkspace: dir,
+      executor: async ({ args }) => {
+        const sub = args[1]
+        if (sub === 'whoami') {
+          return {
+            exitCode: 0,
+            stdout: JSON.stringify({ ok: true, data: { accountName: 'HR', accountId: 'a1' } }),
+            stderr: ''
+          }
+        }
+        if (sub === 'greet') {
+          const isExec = args.includes('--execute')
+          const snapshot = await captureBatchStore.listCaptureBatches()
+          const running = snapshot.batches.filter((b) => b.status === 'running')
+          if (isExec) {
+            runningCountDuringExecute = captureBatchStore.getRunningBatchCount()
+            runningLabelDuringExecute = running[0]?.activityLabel ?? null
+            runningStageDuringExecute = running[0]?.activityStage ?? null
+          } else {
+            runningCountDuringPreview = captureBatchStore.getRunningBatchCount()
+          }
+          return {
+            exitCode: 0,
+            stdout: JSON.stringify({
+              ok: true,
+              data: {
+                greeted: isExec,
+                candidate: { uid: 'user:greet_live_1', name: '打招呼测试人选' }
+              }
+            }),
+            stderr: ''
+          }
+        }
+        return { exitCode: 0, stdout: JSON.stringify({ ok: true, data: {} }), stderr: '' }
+      }
+    })
+
+    const coordinator = new ChannelSessionCoordinator({
+      liepinSessionPath: path.join(dir, 'sessions', 'liepin.json'),
+      platformStateRoot: path.join(dir, 'state'),
+      hrWorkspace: dir,
+      protocolClients: { liepin: cliRunner }
+    })
+    await coordinator.syncFromBrowserSnapshot('liepin', VALID_LIEPIN_SNAPSHOT)
+
+    // Pre-archive full online resume so Guardrail C allows greet(execute: true)
+    await talentPoolStore.archiveOriginalResumeFromPayload(
+      makeLiepinResumePayload('greet_live_1', '打招呼测试人选', '量子仪器', '光学系统研发'),
+      { platform: 'liepin', sourcingChannel: 'recommend', jobTitle: '光学工程师' }
+    )
+
+    const registry = createRecruitingToolRegistry({
+      configStore,
+      talentPoolStore,
+      captureBatchStore,
+      coordinator,
+      cliRunner
+    })
+
+    // Preview (`execute: false`) must NOT trigger a live running sourcing batch
+    await registry.invokeTool('recruit_channel_greet', {
+      platform: 'liepin',
+      candidateRef: 'user:greet_live_1',
+      jobId: 'job-opt-1',
+      greetingText: '您好，方便沟通光学工程师岗位吗？',
+      execute: false
+    })
+    expect(runningCountDuringPreview).toBe(0)
+    expect(captureBatchStore.getRunningBatchCount()).toBe(0)
+
+    // Real greet (`execute: true`) MUST start live running activity while CLI runs and clean up ephemeral state in finally
+    await registry.invokeTool('recruit_channel_greet', {
+      platform: 'liepin',
+      candidateRef: 'user:greet_live_1',
+      jobId: 'job-opt-1',
+      greetingText: '您好，方便沟通光学工程师岗位吗？',
+      execute: true
+    })
+    expect(runningCountDuringExecute).toBe(1)
+    expect(runningStageDuringExecute).toBe('capturing_resumes')
+    expect(runningLabelDuringExecute).toBe('正在打招呼并入审阅台')
+    expect(captureBatchStore.getRunningBatchCount()).toBe(0)
+  })
 })

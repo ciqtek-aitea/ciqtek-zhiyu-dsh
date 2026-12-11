@@ -4,7 +4,12 @@ import { fileURLToPath } from 'node:url'
 import { createElement } from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { describe, expect, it } from 'vitest'
-import { ReviewWorkbench, type ReviewWorkbenchProps } from '../src/client/components/ReviewWorkbench.js'
+import {
+  clearNarrowingFiltersForRunningBatch,
+  ReviewWorkbench,
+  selectVisibleRunningBatches,
+  type ReviewWorkbenchProps
+} from '../src/client/components/ReviewWorkbench.js'
 import { createDemoBatches } from '../src/client/lib/demo-data.js'
 import {
   buildFallbackCaptureBatches,
@@ -820,7 +825,8 @@ describe('ReviewWorkbench Editorial Reading Desk pure helpers', () => {
       })
     ).toHaveLength(0)
 
-    // 1. Running batch with 0 candidates -> never shows full empty state, renders spinner + placeholder!
+    // 1. Running batch with 0 candidates at top of filteredBatches -> strictly ONE single crisp running row (#1 header),
+    //    NO duplicate top `rail-running-batch-pill` and NO redundant dashed `batch-running-placeholder-*` box!
     const htmlZero = renderToStaticMarkup(
       createElement(ReviewWorkbench, {
         ...baseProps,
@@ -828,13 +834,97 @@ describe('ReviewWorkbench Editorial Reading Desk pure helpers', () => {
       })
     )
     expect(htmlZero).not.toContain('当前私有工作区暂无已评审候选人')
-    expect(htmlZero).toContain('data-testid="rail-running-batch-pill"')
+    expect(htmlZero).not.toContain('data-testid="rail-running-batch-pill"')
     expect(htmlZero).toContain('data-testid="batch-running-badge-1"')
-    expect(htmlZero).toContain('data-testid="batch-running-placeholder-1"')
+    expect(htmlZero).not.toContain('data-testid="batch-running-placeholder-1"')
+    expect(htmlZero).not.toContain('er-batch-running-empty')
+    expect(htmlZero).toContain('er-batch-running-label min-w-0 truncate')
+    expect(htmlZero).toContain('er-batch-count shrink-0 whitespace-nowrap tabular-nums')
+    expect(htmlZero).toContain('er-batch-scope-btn shrink-0 whitespace-nowrap')
     expect(htmlZero).toContain('正在抓取简历')
     expect(htmlZero).toContain('er-batch-spinner')
     expect(htmlZero).toContain('animate-spin')
-    expect(htmlZero).toContain('抓到的候选人将实时出现在本批次')
+
+    // 1b. When 📎 有原件 (`onlyWithAttachment`) or 人工: 未审 (`humanFilter: 'unreviewed'`) hides the 0-candidate running batch
+    //     from filteredBatches, `rail-running-batch-pill` MUST STILL render (strictly 1 indicator, zero duplicate header)!
+    const htmlOnlyAtt = renderToStaticMarkup(
+      createElement(ReviewWorkbench, {
+        ...baseProps,
+        batches: [emptyRunningBatch],
+        initialFilters: { onlyWithAttachment: true, attachmentFilter: 'has_attachment' }
+      })
+    )
+    expect(htmlOnlyAtt).toContain('data-testid="rail-running-batch-pill"')
+    expect(htmlOnlyAtt).not.toContain('data-testid="batch-running-badge-1"')
+    expect(htmlOnlyAtt).toContain('智联 · 正在抓取简历 · #1')
+
+    const htmlUnreviewed = renderToStaticMarkup(
+      createElement(ReviewWorkbench, {
+        ...baseProps,
+        batches: [emptyRunningBatch],
+        initialFilters: { humanFilter: 'unreviewed' }
+      })
+    )
+    expect(htmlUnreviewed).toContain('data-testid="rail-running-batch-pill"')
+    expect(htmlUnreviewed).not.toContain('data-testid="batch-running-badge-1"')
+
+    // 1c. Platform filter still scopes `rail-running-batch-pill` cleanly, and concurrent running batches show `(+N)` suffix
+    const liepinRunningBatch: CaptureBatchView = {
+      ...emptyRunningBatch,
+      batchId: 'live-b-13',
+      batchNumber: 13,
+      platform: 'liepin',
+      activityLabel: '正在打招呼并入审阅台'
+    }
+    const htmlPlatformMismatch = renderToStaticMarkup(
+      createElement(ReviewWorkbench, {
+        ...baseProps,
+        batches: [liepinRunningBatch],
+        initialFilters: { platform: 'boss', onlyWithAttachment: true, attachmentFilter: 'has_attachment' }
+      })
+    )
+    expect(htmlPlatformMismatch).not.toContain('data-testid="rail-running-batch-pill"')
+
+    const htmlConcurrent = renderToStaticMarkup(
+      createElement(ReviewWorkbench, {
+        ...baseProps,
+        batches: [liepinRunningBatch, emptyRunningBatch],
+        initialFilters: { platform: 'all', onlyWithAttachment: true, attachmentFilter: 'has_attachment' }
+      })
+    )
+    expect(htmlConcurrent).toContain('data-testid="rail-running-batch-pill"')
+    expect(htmlConcurrent).toContain('猎聘 · 正在打招呼并入审阅台 · #13 (+1)')
+    expect(selectVisibleRunningBatches([liepinRunningBatch, emptyRunningBatch], 'liepin')).toHaveLength(1)
+    expect(selectVisibleRunningBatches([liepinRunningBatch, emptyRunningBatch], 'all')).toHaveLength(2)
+
+    // 1d. Clicking `rail-running-batch-pill` clears narrowing candidate filters (preserving platform) so the running batch is revealed
+    const narrowedFilters = {
+      platform: 'liepin' as const,
+      accountId: 'acc-1',
+      sourcingChannel: 'recommend' as const,
+      jobTitle: 'AI效率经理',
+      decision: 'recommend' as const,
+      humanFilter: 'unreviewed' as const,
+      attachmentFilter: 'has_attachment' as const,
+      onlyWithAttachment: true,
+      onlyWithOriginalResume: true,
+      searchQuery: '激光'
+    }
+    expect(filterCaptureBatches([liepinRunningBatch], narrowedFilters)).toHaveLength(0)
+    const clearedFilters = clearNarrowingFiltersForRunningBatch(narrowedFilters)
+    expect(clearedFilters).toEqual({
+      platform: 'liepin',
+      accountId: 'all',
+      sourcingChannel: 'all',
+      jobTitle: 'all',
+      decision: 'all',
+      humanFilter: 'all',
+      attachmentFilter: 'all',
+      onlyWithAttachment: false,
+      onlyWithOriginalResume: false,
+      searchQuery: ''
+    })
+    expect(filterCaptureBatches([liepinRunningBatch], clearedFilters)).toHaveLength(1)
 
     // 2. Running batch with freshly captured unrated candidate -> live spinning capturing indicator + stage running provenance
     const liveWithCand: CaptureBatchView = {

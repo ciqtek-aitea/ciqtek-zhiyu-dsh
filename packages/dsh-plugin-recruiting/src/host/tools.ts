@@ -2977,24 +2977,49 @@ export function createRecruitingToolRegistry(
         }
       }
 
-      const { result } = await runForResolvedAccount(
-        'recruit_channel_greet',
-        effectiveArgs,
-        resolved,
-        () =>
-          cliRunner.channelGreet(input.platform, {
-            input: effectiveInput,
-            execute: input.execute,
-            preflight: input.preflight,
-            requestId: input.requestId
-          })
-      )
-      // Pillar 1 North-Star Promotion: on real greet success, persist `greeted: true` + `greetedAt`
-      // in TalentPoolStore and promote immediately into the foreground Calibration Workbench batch.
-      if (input.execute === true && result.ok) {
-        const nowIso = new Date().toISOString()
-        const displayLabel = resolved.accountName || resolved.label
-        const candObj = asPlainObject(effectiveInput?.candidate)
+      const displayLabel = resolved.accountName || resolved.label
+      const greetCandObjHint = asPlainObject(effectiveInput?.candidate)
+      const greetCandidateHints = extractWriteCandidateHints(effectiveInput)
+      const cachedGreetJobCtx =
+        captureBatchStore && greetCandidateHints.length > 0
+          ? captureBatchStore.lookupCandidateJobContext(input.platform, ...greetCandidateHints)
+          : { jobKey: null, jobTitle: null }
+      const greetJobKeyHint =
+        readFirstNonEmptyString(effectiveInput, ['jobId', 'jobNumber', 'encryptJobId']) ??
+        readFirstNonEmptyString(greetCandObjHint, ['encryptJobId', 'jobId', 'jobNumber']) ??
+        cachedGreetJobCtx.jobKey
+      const greetJobTitleHint =
+        extractJobTitleHint(effectiveInput) ?? cachedGreetJobCtx.jobTitle
+      const activity =
+        input.execute === true
+          ? captureBatchStore?.beginSourcingActivity({
+              platform: input.platform,
+              accountId: resolved.accountId,
+              accountLabel: displayLabel,
+              stage: 'capturing_resumes',
+              label: '正在打招呼并入审阅台',
+              jobKey: greetJobKeyHint,
+              jobTitle: greetJobTitleHint
+            })
+          : undefined
+      try {
+        const { result } = await runForResolvedAccount(
+          'recruit_channel_greet',
+          effectiveArgs,
+          resolved,
+          () =>
+            cliRunner.channelGreet(input.platform, {
+              input: effectiveInput,
+              execute: input.execute,
+              preflight: input.preflight,
+              requestId: input.requestId
+            })
+        )
+        // Pillar 1 North-Star Promotion: on real greet success, persist `greeted: true` + `greetedAt`
+        // in TalentPoolStore and promote immediately into the foreground Calibration Workbench batch.
+        if (input.execute === true && result.ok) {
+          const nowIso = new Date().toISOString()
+          const candObj = greetCandObjHint
         const resData = asPlainObject(result.data)
         const resCand = asPlainObject(resData?.candidate)
         const uidHints = [
@@ -3135,6 +3160,9 @@ export function createRecruitingToolRegistry(
         }
       }
       return formatAccountCliToolResult(result, resolved)
+      } finally {
+        activity?.finishIfEphemeral()
+      }
     }
   }
 
