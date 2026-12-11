@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from 'node:async_hooks'
 import path from 'node:path'
 import { z } from 'zod'
 import {
@@ -14,6 +15,7 @@ import {
   reviewRoundFileSchema
 } from '../shared/schemas.js'
 import type {
+  AutoPushAttemptResult,
   CandidateDecision,
   CandidateFollowUpHandle,
   ChannelAccountSlotStatusView,
@@ -38,6 +40,7 @@ import {
   type ResolvedAccountInfo
 } from './services/account-resolver.js'
 import { extractLocalAttachmentText } from './services/attachment-text-extractor.js'
+import { AutoZhiyuPushService } from './services/auto-zhiyu-push-service.js'
 import { CaptureBatchStore } from './services/capture-batch-store.js'
 import type { ChannelSessionCoordinator } from './services/channel-coordinator.js'
 import type { ConfigStore } from './services/config-store.js'
@@ -69,6 +72,7 @@ export interface RecruitingToolsDependencies {
   jobPromptStore?: JobPromptStore
   zhiyuClient?: ZhiyuClient
   zhiyuPushService?: ZhiyuPushService
+  autoZhiyuPushService?: AutoZhiyuPushService
 }
 
 const optionalAccountField = z.string().trim().min(1).max(80).optional()
@@ -505,12 +509,17 @@ export interface SaveReviewToolResult {
     totalStrippedQuotes: number
     downgradedUids: string[]
   }
+  autoPushResults?: AutoPushAttemptResult[]
 }
 
 export interface InvokeToolOptions extends EvaluatePreExecuteGuardOptions {
   /** Optional outer AbortSignal (e.g. from DSH tool execution context) propagated to NodeCliRunner. */
   signal?: AbortSignal
+  /** Explicit flag marking external DingTalk HM / commission sessions that must never trigger auto-push. */
+  forbiddenAutoPushSession?: boolean
 }
+
+const ambientInvokeToolOptions = new AsyncLocalStorage<InvokeToolOptions>()
 
 export interface RecruitingToolRegistry {
   readonly tools: readonly RecruitingToolDefinition<unknown, unknown>[]
@@ -906,6 +915,16 @@ export function createRecruitingToolRegistry(
           captureBatchStore: effectiveCaptureBatchStore,
           zhiyuClient,
           coordinator
+        })
+      : undefined)
+  const autoZhiyuPushService =
+    deps.autoZhiyuPushService ??
+    (zhiyuPushService
+      ? new AutoZhiyuPushService({
+          jobPromptStore,
+          talentPoolStore: effectiveTalentPoolStore,
+          captureBatchStore: effectiveCaptureBatchStore,
+          zhiyuPushService
         })
       : undefined)
 
@@ -1595,6 +1614,36 @@ export function createRecruitingToolRegistry(
             })
             .catch(() => undefined)
         }
+        const autoPushResults: AutoPushAttemptResult[] = []
+        if (autoZhiyuPushService) {
+          const invokeOpts = ambientInvokeToolOptions.getStore()
+          const enrichedByUid = new Map((enrichedSavedCandidates ?? []).map((c) => [c.uid, c]))
+          for (const batchCand of dedupedBatch) {
+            const effectiveCand = enrichedByUid.get(batchCand.uid) ?? batchCand
+            if (effectiveCand.decision !== 'recommend') continue
+            const hasVerifiedAtt =
+              effectiveCand.attachment.kind === 'original_attachment' &&
+              effectiveCand.attachment.verified === true
+            if (!hasVerifiedAtt) continue
+            const pushRes = await autoZhiyuPushService
+              .maybeAutoPushCandidate({
+                platform: saved.platform,
+                uid: effectiveCand.uid,
+                accountId: effectiveCand.accountId ?? null,
+                accountLabel: effectiveCand.accountLabel ?? null,
+                jobKey: effectiveCand.jobKey ?? saved.jobContext.key ?? null,
+                jobTitle: effectiveCand.jobTitle ?? saved.jobContext.title ?? null,
+                roundId: saved.roundId,
+                trigger: 'review_saved',
+                sessionId: invokeOpts?.sessionId ?? null,
+                forbiddenSession: invokeOpts?.forbiddenAutoPushSession
+              })
+              .catch(() => null)
+            if (pushRes && (pushRes.attempted || pushRes.doNotCallZhiyuPushAgain)) {
+              autoPushResults.push(pushRes)
+            }
+          }
+        }
         return {
           ok: true,
           roundId: saved.roundId,
@@ -1614,7 +1663,8 @@ export function createRecruitingToolRegistry(
             totalQuotesMatched: grounding.totalQuotesMatched,
             totalStrippedQuotes: grounding.totalStrippedQuotes,
             downgradedUids: grounding.downgradedUids
-          }
+          },
+          ...(autoPushResults.length > 0 ? { autoPushResults } : {})
         }
       } finally {
         activity?.finishIfEphemeral()
@@ -2613,6 +2663,7 @@ export function createRecruitingToolRegistry(
             readFirstNonEmptyString(rawInp, ['name', 'candidateName', 'userName']) ??
             readFirstNonEmptyString(dataObj, ['name', 'candidateName', 'userName'])
 
+          let autoPushResult: AutoPushAttemptResult | null = null
           let workbenchArchived: {
             archived: boolean
             uid: string | null
@@ -2679,6 +2730,23 @@ export function createRecruitingToolRegistry(
                 sha256: archivedRes.attachment.sha256,
                 verified: archivedRes.attachment.verified
               }
+              if (autoZhiyuPushService) {
+                const invokeOpts = ambientInvokeToolOptions.getStore()
+                autoPushResult = await autoZhiyuPushService
+                  .maybeAutoPushCandidate({
+                    platform: input.platform,
+                    uid: archivedRes.uid,
+                    accountId: resolved.accountId,
+                    accountLabel: displayLabel,
+                    jobKey: resolvedJobKey ?? archivedRes.jobKey ?? null,
+                    jobTitle: resolvedJobTitle ?? archivedRes.jobTitle ?? null,
+                    trigger: 'attachment_archived',
+                    isNewAttachment: archivedRes.isNewAttachment,
+                    sessionId: invokeOpts?.sessionId ?? null,
+                    forbiddenSession: invokeOpts?.forbiddenAutoPushSession
+                  })
+                  .catch(() => null)
+              }
             } catch (archErr) {
               workbenchArchived = {
                 archived: false,
@@ -2693,8 +2761,16 @@ export function createRecruitingToolRegistry(
 
           const enrichedData =
             dataObj !== null
-              ? { ...dataObj, workbenchArchived }
-              : { result: result.data, workbenchArchived }
+              ? {
+                  ...dataObj,
+                  workbenchArchived,
+                  ...(autoPushResult ? { autoPushResult } : {})
+                }
+              : {
+                  result: result.data,
+                  workbenchArchived,
+                  ...(autoPushResult ? { autoPushResult } : {})
+                }
           return formatAccountCliToolResult({ ...result, data: enrichedData }, resolved)
         }
         return formatAccountCliToolResult(result, resolved)
@@ -3006,12 +3082,14 @@ export function createRecruitingToolRegistry(
             : null
 
         const targetUid = greetedEntry?.uid ?? uidHints[0]
+        const finalJobCtx =
+          captureBatchStore && targetUid
+            ? captureBatchStore.lookupCandidateJobContext(input.platform, targetUid, ...uidHints)
+            : { jobKey: null, jobTitle: null }
+        const resolvedGreetJobKey = greetedEntry?.latestJobKey ?? greetJobId ?? finalJobCtx.jobKey
+        const resolvedGreetJobTitle =
+          greetedEntry?.latestJobTitle ?? greetJobTitle ?? finalJobCtx.jobTitle
         if (captureBatchStore && targetUid) {
-          const finalJobCtx = captureBatchStore.lookupCandidateJobContext(
-            input.platform,
-            targetUid,
-            ...uidHints
-          )
           await captureBatchStore
             .recordResumeCapture({
               platform: input.platform,
@@ -3019,8 +3097,8 @@ export function createRecruitingToolRegistry(
               accountLabel: displayLabel,
               uid: targetUid,
               capturedAt: nowIso,
-              jobKey: greetedEntry?.latestJobKey ?? greetJobId ?? finalJobCtx.jobKey,
-              jobTitle: greetedEntry?.latestJobTitle ?? greetJobTitle ?? finalJobCtx.jobTitle,
+              jobKey: resolvedGreetJobKey,
+              jobTitle: resolvedGreetJobTitle,
               sourcingChannel: greetedEntry?.sourcingChannel ?? greetSourcingChannel,
               hasArchivedOriginalResume: greetedEntry?.hasOriginalResume ?? true,
               attachmentVerified: greetedEntry?.attachmentVerified ?? false,
@@ -3028,6 +3106,32 @@ export function createRecruitingToolRegistry(
               greetedAt: greetedEntry?.greetedAt ?? nowIso
             })
             .catch(() => undefined)
+        }
+        // Trigger 3: If candidate already has a verified original attachment archived after `enabledAt`,
+        // greeting confirms positive AI screening -> evaluate deterministic auto-push.
+        if (autoZhiyuPushService && targetUid && greetedEntry?.attachmentVerified) {
+          const invokeOpts = ambientInvokeToolOptions.getStore()
+          const greetAutoPush = await autoZhiyuPushService
+            .maybeAutoPushCandidate({
+              platform: input.platform,
+              uid: targetUid,
+              accountId: resolved.accountId,
+              accountLabel: displayLabel,
+              jobKey: resolvedGreetJobKey,
+              jobTitle: resolvedGreetJobTitle,
+              trigger: 'candidate_greeted',
+              sessionId: invokeOpts?.sessionId ?? null,
+              forbiddenSession: invokeOpts?.forbiddenAutoPushSession
+            })
+            .catch(() => null)
+          if (greetAutoPush && (greetAutoPush.attempted || greetAutoPush.doNotCallZhiyuPushAgain)) {
+            const baseObj = asPlainObject(result.data)
+            const enrichedGreetData =
+              baseObj !== null
+                ? { ...baseObj, autoPushResult: greetAutoPush }
+                : { result: result.data, autoPushResult: greetAutoPush }
+            return formatAccountCliToolResult({ ...result, data: enrichedGreetData }, resolved)
+          }
         }
       }
       return formatAccountCliToolResult(result, resolved)
@@ -3342,6 +3446,9 @@ export function createRecruitingToolRegistry(
             resumeKind,
             attachmentArchivedAt,
             pushStatus: c.pushState.status,
+            pushMode: c.pushState.pushMode ?? null,
+            autoPushedAt: c.pushState.autoPushedAt ?? null,
+            autoPushError: c.pushState.autoPushError ?? null,
             sourcingChannel: c.sourcingChannel ?? null,
             greetedAt: c.greetedAt ?? poolItem?.greetedAt ?? null,
             followUpHandle
@@ -3511,6 +3618,9 @@ export function createRecruitingToolRegistry(
           attachmentFilename: resolvedAttFilename,
           attachmentKind: attExtracted.kind,
           pushStatus: profile.latestPushState?.status ?? 'not_pushed',
+          pushMode: profile.latestPushState?.pushMode ?? null,
+          autoPushedAt: profile.latestPushState?.autoPushedAt ?? null,
+          autoPushError: profile.latestPushState?.autoPushError ?? null,
           sourcingChannel: profile.sourcingChannel ?? null,
           greetedAt: profile.greetedAt ?? null,
           followUpHandle
@@ -3631,7 +3741,10 @@ export function createRecruitingToolRegistry(
         const parsedArgs = tool.inputSchema.parse(rawArgs)
         return tool.execute(parsedArgs)
       }
-      const runWithOptions = () => runWithPreExecuteGuardOptions(options, runInvocation)
+      const runWithOptions = () =>
+        ambientInvokeToolOptions.run(options ?? {}, () =>
+          runWithPreExecuteGuardOptions(options, runInvocation)
+        )
       return typeof cliRunner?.runWithAbortSignal === 'function'
         ? cliRunner.runWithAbortSignal(options?.signal, runWithOptions)
         : runWithOptions()

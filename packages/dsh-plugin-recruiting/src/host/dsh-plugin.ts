@@ -288,7 +288,7 @@ export function buildRecruitingSystemPrompt(dispatcherSummaryOnly: boolean): str
   const specialistBlockerLine =
     '11. 子专员卡点即时上报铁律（绝不静默停摆、绝不只吐普通文本）：各平台子专员（`@boss` / `@zhilian` / `@liepin` / `@job51` / `@beisen`）在工单会话中执行任务时，凡遇任何平台风控（安全验证墙/滑块/验证码/限流/暂停锁）、平台琐事（登录态失效/残留写锁 `account.lock`/未决写操作/额度耗尽/工具报错/网络失败）或需要用户拍板的业务决策（多账号歧义/重名面试官/缺附件原件是否先推/北森 HITL-2 外发确认），一律立即 0 重试停手并第一时间调用 `bot_send_message`（省略 `to`，必传 `status: "blocked"` 或 `status: "question"`）向 `@zp` 汇报（3 要素：哪平台哪账号卡在哪 / 已完成进度保底 / 需要 HR 做什么）；工单会话纯文本任何人都看不到，严禁只输出纯文本结束回合！'
   const northStarCalibrationLine =
-    '12. 审阅台准入、深度研读与跟进铁律（北极星极简闭环）：(a) **合适即打招呼再入审阅台，不打招呼的不进**：主动寻聘推荐/搜索池时，默认全链路为「读完整在线简历（静默归档）→ 对照岗位 JD 初筛 → 合适则当场调用 `recruit_channel_greet(execute: true)` 打招呼并通过 `recruit_round_save_review` 保存 AI 评语自动进入前台审阅台；不合适则不打招呼、不进前台审阅台」。新岗首次未定稿（`calibrationStatus !== "calibrated"`）时，仅提醒 HR 控制**首轮小批量（如先打 5~10 个招呼）**真刀真枪进审阅台校准 JD，严禁提供「只抓不打招呼堆满审阅台」的口子；(b) **审阅台简历深度分析/对比/出面试题（纯只读直跑，免二次确认）**：当 HR 要求深度分析、总结、横向对比 2~5 位审阅台候选人或生成针对性面试题时，直接调用零网络只读工具 `recruit_calibration_list` + `recruit_calibration_get`（支持单人 `uid` 或最多 5 人 `uids`，自动返回完整在线简历全文、结构化分段、已核验 PDF/DOCX 附件正文与 AI/HR 评语），**纯只读分析无需等待方案 B 二次确认**；(c) **校准台对外跟进方案 B 保守确认**：仅当 HR 要求对审阅台候选人执行外发平台写操作（如打招呼/索要附件简历/发消息）时，必须先调 `recruit_calibration_list` 查清原归属账号槽位、原件态与会话态，**先列简洁确认清单等 HR 明确回复「确认」后**再按原 `accountId` 槽位串行执行 `execute: true`！外部钉钉用人部门会话（`[DINGTALK_HM_SESSION]`）与销售提成 Bot（`@xs`）严禁调用 `recruit_calibration_list` / `recruit_calibration_get`。'
+    '12. 审阅台准入、冷投递必评与定稿自动推知遇铁律（北极星极简闭环）：(a) **合适即打招呼再入审阅台，不打招呼的不进（主动寻聘推荐/搜索池）**：读完整在线简历（静默归档）→ 对照岗位 JD 初筛 → 合适则当场调用 `recruit_channel_greet(execute: true)` 打招呼并通过 `recruit_round_save_review` 保存 AI 评语自动进入前台审阅台；不合适则不打招呼、不进前台审阅台。新岗首次未定稿（`calibrationStatus !== "calibrated"`）时，仅提醒 HR 控制**首轮小批量（如先打 5~10 个招呼）**真刀真枪进审阅台校准 JD，严禁提供「只抓不打招呼堆满审阅台」的口子；(b) **主动沟通/冷投递 IM 附件必须全量评分入校准台**：所有主动沟通/冷投递发来附件原件的候选人，下载后 100% 自动入前台审阅台；若 `recruit_channel_download` 返回 `autoPushResult.skippedReason === "UNRATED_INBOUND_NEEDS_AI_SCREEN"`，必须调用 `recruit_calibration_get` 研读附件正文并对照岗位 JD 评分，调用 `recruit_round_save_review` 落盘（**无论高分低分都必须写入校准台留痕**；若该岗位已定稿并开启自动推知遇，判 `recommend` 时宿主机将自动发起知遇业务筛选，低分/`reject` 则留在审阅台供 HR 审阅，不打扰业务面试官）；(c) **定稿岗位宿主机自动推知遇防重推铁律**：当 `recruit_channel_download` / `recruit_round_save_review` / `recruit_channel_greet` 返回 `autoPushResult.doNotCallZhiyuPushAgain === true`（如 `status: "succeeded"`）时，**严禁再重复调用 `recruit_zhiyu_push`**，直接用极简 HR 人话汇报宿主机已自动发起知遇筛选（附面试官姓名与批次链接）；若返回 `status: "failed"`，清晰汇报失败原因并指引 HR 在校准台一键重试；(d) **审阅台简历深度分析/对比/出面试题（纯只读分析无需等待方案 B 二次确认）**：直接调用零网络只读工具 `recruit_calibration_list` + `recruit_calibration_get`（支持单人 `uid` 或最多 5 人 `uids`，自动返回完整在线简历全文、结构化分段、已核验 PDF/DOCX 附件正文与 AI/HR 评语）；(e) **校准台对外跟进方案 B 保守确认**：仅当 HR 要求对审阅台候选人执行外发平台写操作（如打招呼/索要附件简历/发消息）时，先调 `recruit_calibration_list` 查清原归属账号槽位、原件态与会话态，**先列简洁确认清单等 HR 明确回复「确认」后**再按原 `accountId` 槽位串行执行 `execute: true`！外部钉钉用人部门会话（`[DINGTALK_HM_SESSION]`）与销售提成 Bot（`@xs`）严禁调用 `recruit_calibration_list` / `recruit_calibration_get`。'
   return [
     ...RECRUITING_SYSTEM_PROMPT_BASE,
     modeLine,
@@ -521,7 +521,8 @@ export const SAVE_REVIEW_OUTPUT_SCHEMA: DshValueSchemaSpec = {
           items: { type: 'string' }
         }
       }
-    }
+    },
+    autoPushResults: { type: 'json' }
   }
 }
 
@@ -551,7 +552,27 @@ const JOB_PROMPT_RECORD_SCHEMA: DshValueSchemaSpec = {
     },
     jobTitle: { type: 'string', required: true },
     prompt: { type: 'string', required: true },
-    updatedAt: { type: 'string', required: true }
+    updatedAt: { type: 'string', required: true },
+    calibrationStatus: {
+      type: 'string',
+      enum: ['draft', 'calibrating', 'calibrated']
+    },
+    version: { type: 'integer' },
+    autoPushSummary: {
+      oneOf: [
+        {
+          type: 'object',
+          additionalProperties: false,
+          properties: {
+            enabled: { type: 'boolean', required: true },
+            enabledAt: { oneOf: [{ type: 'string' }, { type: 'null' }], required: true },
+            recommendedJobTitle: { oneOf: [{ type: 'string' }, { type: 'null' }], required: true },
+            reviewerNames: { type: 'array', required: true, items: { type: 'string' } }
+          }
+        },
+        { type: 'null' }
+      ]
+    }
   }
 }
 
@@ -773,6 +794,9 @@ export const CALIBRATION_LIST_OUTPUT_SCHEMA: DshValueSchemaSpec = {
           },
           attachmentArchivedAt: { oneOf: [{ type: 'string' }, { type: 'null' }], required: true },
           pushStatus: { type: 'string', required: true },
+          pushMode: { oneOf: [{ type: 'string', enum: ['manual', 'auto'] }, { type: 'null' }], required: true },
+          autoPushedAt: { oneOf: [{ type: 'string' }, { type: 'null' }], required: true },
+          autoPushError: { oneOf: [{ type: 'string' }, { type: 'null' }], required: true },
           sourcingChannel: { oneOf: [{ type: 'string' }, { type: 'null' }], required: true },
           greetedAt: { oneOf: [{ type: 'string' }, { type: 'null' }], required: true },
           followUpHandle: { type: 'json', required: true }
@@ -848,22 +872,41 @@ function formatLosslessSaveReviewResult(res: SaveReviewToolResult): DshJsonValue
       totalQuotesMatched: Math.trunc(res.grounding.totalQuotesMatched),
       totalStrippedQuotes: Math.trunc(res.grounding.totalStrippedQuotes),
       downgradedUids: [...res.grounding.downgradedUids]
-    }
+    },
+    ...(res.autoPushResults && res.autoPushResults.length > 0
+      ? { autoPushResults: toLosslessJson(res.autoPushResults) }
+      : {})
   }
 }
 
 function formatLosslessJobPromptGetResult(res: JobPromptGetToolResult): DshJsonValue {
-  const mapRecord = (r: NonNullable<JobPromptGetToolResult['matched']>): DshJsonValue => ({
-    jobKey: r.jobKey,
-    platform: r.platform,
-    ...(r.accountId !== undefined ? { accountId: r.accountId ?? null } : {}),
-    ...(r.accountLabel !== undefined ? { accountLabel: r.accountLabel ?? null } : {}),
-    ...(r.accountName !== undefined ? { accountName: r.accountName ?? null } : {}),
-    jobId: r.jobId ?? null,
-    jobTitle: r.jobTitle,
-    prompt: r.prompt,
-    updatedAt: r.updatedAt
-  })
+  const mapRecord = (r: NonNullable<JobPromptGetToolResult['matched']>): DshJsonValue => {
+    const cfg = r.autoPushConfig
+    const autoPushSummary: DshJsonValue | undefined = cfg
+      ? {
+          enabled: Boolean(cfg.enabled),
+          enabledAt: cfg.enabledAt ?? null,
+          recommendedJobTitle: cfg.recommendedJobTitle ?? null,
+          reviewerNames: cfg.reviewerIds.map(
+            (id) => cfg.reviewerProfiles.find((p) => p.userId === id)?.name?.trim() || id
+          )
+        }
+      : undefined
+    return {
+      jobKey: r.jobKey,
+      platform: r.platform,
+      ...(r.accountId !== undefined ? { accountId: r.accountId ?? null } : {}),
+      ...(r.accountLabel !== undefined ? { accountLabel: r.accountLabel ?? null } : {}),
+      ...(r.accountName !== undefined ? { accountName: r.accountName ?? null } : {}),
+      jobId: r.jobId ?? null,
+      jobTitle: r.jobTitle,
+      prompt: r.prompt,
+      updatedAt: r.updatedAt,
+      ...(r.calibrationStatus ? { calibrationStatus: r.calibrationStatus } : {}),
+      ...(typeof r.version === 'number' ? { version: Math.trunc(r.version) } : {}),
+      ...(autoPushSummary !== undefined ? { autoPushSummary } : {})
+    }
+  }
   return {
     ok: true,
     hasPrompt: Boolean(res.hasPrompt),
@@ -4086,9 +4129,14 @@ export function buildRecruitingDshToolSpecs(
         if (!parsed.success) {
           throw new ToolArgsErrorCtor(parsed.error.issues.map((i) => `${i.path.join('.')}: ${i.message}`))
         }
+        const execSessionId = extractSessionIdFromExec(exec)
         const saved = (await host.toolRegistry.invokeTool(
           'recruit_round_save_review',
-          parsed.data as Record<string, unknown>
+          parsed.data as Record<string, unknown>,
+          {
+            ...(execSessionId ? { sessionId: execSessionId } : {}),
+            signal: exec.signal
+          }
         )) as SaveReviewToolResult
         return formatLosslessSaveReviewResult(saved)
       },
@@ -7699,6 +7747,8 @@ export async function apply(
                       paths: shellInspection.watchPaths,
                       talentPoolStore: host.talentPoolStore,
                       captureBatchStore: host.captureBatchStore,
+                      autoZhiyuPushService: host.autoZhiyuPushService,
+                      sessionId: execSessionId,
                       jobTitle: shellInspection.jobTitleHint ?? undefined,
                       sinceMs: startedAtMs - 2000,
                       alreadyIngestedKeys: ingestedKeys
@@ -7725,6 +7775,8 @@ export async function apply(
                       paths: shellInspection.watchPaths,
                       talentPoolStore: host.talentPoolStore,
                       captureBatchStore: host.captureBatchStore,
+                      autoZhiyuPushService: host.autoZhiyuPushService,
+                      sessionId: execSessionId,
                       jobTitle: shellInspection.jobTitleHint ?? undefined,
                       sinceMs: startedAtMs - 2000,
                       alreadyIngestedKeys: ingestedKeys

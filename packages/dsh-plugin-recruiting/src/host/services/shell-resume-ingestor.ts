@@ -4,6 +4,7 @@ import fs from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import type { CaptureBatchActivityStage, PlatformId } from '../../shared/types.js'
+import type { AutoZhiyuPushService } from './auto-zhiyu-push-service.js'
 import type { CaptureBatchStore } from './capture-batch-store.js'
 import type { TalentPoolStore } from './talent-pool-store.js'
 
@@ -21,6 +22,8 @@ export interface IngestResumeJsonFilesInput {
   paths: readonly string[]
   talentPoolStore: TalentPoolStore
   captureBatchStore: CaptureBatchStore
+  autoZhiyuPushService?: AutoZhiyuPushService
+  sessionId?: string | null
   jobTitle?: string | null
   roundId?: string | null
   sinceMs?: number | null
@@ -806,6 +809,8 @@ export async function ingestResumeJsonFiles(
     paths,
     talentPoolStore,
     captureBatchStore,
+    autoZhiyuPushService,
+    sessionId,
     jobTitle: explicitJobTitle,
     roundId,
     sinceMs,
@@ -896,6 +901,20 @@ export async function ingestResumeJsonFiles(
         attachmentVerified: true,
         ...computeImportTurnMeta(filePath)
       })
+      if (autoZhiyuPushService) {
+        await autoZhiyuPushService
+          .maybeAutoPushCandidate({
+            platform,
+            uid: archivedAtt.uid,
+            jobKey: resolvedJobId ?? archivedAtt.jobKey ?? null,
+            jobTitle: resolvedJobTitle ?? archivedAtt.jobTitle ?? null,
+            roundId: asNonEmptyString(roundId),
+            trigger: 'attachment_archived',
+            isNewAttachment: archivedAtt.isNewAttachment,
+            sessionId: sessionId ?? null
+          })
+          .catch(() => undefined)
+      }
       alreadyIngestedKeys?.add(dedupeKey)
       lastBatchId = batch.batchId
       importedCount += 1
@@ -956,6 +975,20 @@ export async function ingestResumeJsonFiles(
             attachmentVerified: true,
             ...computeImportTurnMeta(filePath)
           })
+          if (autoZhiyuPushService) {
+            await autoZhiyuPushService
+              .maybeAutoPushCandidate({
+                platform,
+                uid: archivedAtt.uid,
+                jobKey: resolvedJobId ?? archivedAtt.jobKey ?? null,
+                jobTitle: resolvedJobTitle ?? archivedAtt.jobTitle ?? null,
+                roundId: asNonEmptyString(roundId),
+                trigger: 'attachment_archived',
+                isNewAttachment: archivedAtt.isNewAttachment,
+                sessionId: sessionId ?? null
+              })
+              .catch(() => undefined)
+          }
           alreadyIngestedKeys?.add(dedupeKey)
           lastBatchId = batch.batchId
           importedCount += 1

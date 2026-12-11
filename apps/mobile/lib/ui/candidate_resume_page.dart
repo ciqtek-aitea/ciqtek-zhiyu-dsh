@@ -1651,10 +1651,18 @@ class _BottomCalibrationDock extends StatelessWidget {
       pushBg = warnBg;
       pushFg = warnFg;
       pushLabel = l.dockPushUnknown;
+    } else if (candidate.pushState.isAutoPushed) {
+      pushBg = successBg;
+      pushFg = successFg;
+      pushLabel = zh ? '已自动推知遇' : 'Auto-pushed';
     } else if (candidate.pushState.isSucceeded) {
       pushBg = successBg;
       pushFg = successFg;
       pushLabel = l.dockPushOpenBatch;
+    } else if (candidate.pushState.isAutoPushFailed && candidate.attachment.hasVerifiedOriginal) {
+      pushBg = warnBg;
+      pushFg = warnFg;
+      pushLabel = zh ? '自动推失败·重试' : 'Retry push';
     } else if (candidate.attachment.hasVerifiedOriginal) {
       pushBg = cs.primary;
       pushFg = cs.onPrimary;

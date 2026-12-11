@@ -775,6 +775,7 @@ class RecruitingStatusBadge extends StatelessWidget {
     final cs = Theme.of(context).colorScheme;
     final isDark = Theme.of(context).brightness == Brightness.dark;
 
+    final zh = Localizations.localeOf(context).languageCode == 'zh';
     Color bg;
     Color fg;
     String text;
@@ -782,10 +783,18 @@ class RecruitingStatusBadge extends StatelessWidget {
       bg = isDark ? const Color(0x26F5A524) : const Color(0xFFFEF4E2);
       fg = isDark ? const Color(0xFFFCD34D) : const Color(0xFF9A5B06);
       text = l.recruitingBadgeUnknownLocked;
+    } else if (candidate.pushState.isAutoPushed) {
+      bg = isDark ? const Color(0x2434D399) : const Color(0xFFE7F7EE);
+      fg = isDark ? const Color(0xFF6EE7B7) : const Color(0xFF15733D);
+      text = zh ? '已自动推知遇' : 'Auto-pushed';
     } else if (candidate.pushState.isSucceeded) {
       bg = cs.primaryContainer;
       fg = cs.onPrimaryContainer;
       text = l.recruitingBadgePushed;
+    } else if (candidate.pushState.isAutoPushFailed) {
+      bg = cs.errorContainer;
+      fg = cs.onErrorContainer;
+      text = zh ? '自动推失败' : 'Auto-push failed';
     } else if (candidate.isAligned) {
       bg = isDark ? const Color(0x2434D399) : const Color(0xFFE7F7EE);
       fg = isDark ? const Color(0xFF6EE7B7) : const Color(0xFF15733D);

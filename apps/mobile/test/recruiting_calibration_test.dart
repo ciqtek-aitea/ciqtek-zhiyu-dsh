@@ -947,6 +947,129 @@ void main() {
 
     await tester.pumpWidget(const SizedBox());
   });
+
+  testWidgets('Item #230: parses pushMode=auto (succeeded/failed) & displays Auto-pushed / Auto-push failed badges cleanly', (tester) async {
+    // 1. Model parsing unit assertions (including backward compatibility when pushMode is omitted)
+    final legacyPushed = CandidatePushStateInfo.parse({
+      'status': 'succeeded',
+      'batchId': 'b-legacy',
+      'requestId': 'req-legacy',
+    });
+    expect(legacyPushed.isSucceeded, isTrue);
+    expect(legacyPushed.isAutoPushed, isFalse);
+    expect(legacyPushed.isAutoPushFailed, isFalse);
+
+    final autoPushed = CandidatePushStateInfo.parse({
+      'status': 'succeeded',
+      'batchId': 'zy-auto-1',
+      'requestId': 'dsh-auto-push-boss-1',
+      'pushMode': 'auto',
+      'autoPushedAt': '2026-12-11T10:30:00.000Z',
+    });
+    expect(autoPushed.isAutoPushed, isTrue);
+    expect(autoPushed.autoPushedAt, '2026-12-11T10:30:00.000Z');
+
+    final autoFailed = CandidatePushStateInfo.parse({
+      'status': 'failed',
+      'requestId': 'dsh-auto-push-boss-2',
+      'pushMode': 'auto',
+      'autoPushError': '知遇未授权',
+      'autoPushErrorCode': 'ZHIYU_AUTH_REQUIRED',
+    });
+    expect(autoFailed.isAutoPushFailed, isTrue);
+    expect(autoFailed.autoPushError, '知遇未授权');
+    expect(autoFailed.autoPushErrorCode, 'ZHIYU_AUTH_REQUIRED');
+
+    // 2. UI badge rendering in batch list & detail dock
+    final (api, _, _) = await _pumpRecruitingApp(
+      tester,
+      logicalSize: const Size(680, 860),
+      batchesResponder: () => {
+        'ok': true,
+        'data': {
+          'batches': [
+            {
+              'batchId': 'b-230',
+              'batchNumber': 30,
+              'platform': 'boss',
+              'jobTitle': '光学工程师',
+              'roundId': 'r_230',
+              'candidateCount': 2,
+              'isLatest': true,
+              'status': 'completed',
+              'candidates': [
+                {
+                  'uid': 'c-auto-ok',
+                  'name': '自动推成功甲',
+                  'platform': 'boss',
+                  'jobTitle': '光学工程师',
+                  'roundId': 'r_230',
+                  'decision': 'recommend',
+                  'score': 92,
+                  'humanVerdict': 'unreviewed',
+                  'attachment': {
+                    'kind': 'original_attachment',
+                    'verified': true,
+                    'filename': 'a.pdf',
+                    'mimeType': 'application/pdf',
+                  },
+                  'pushState': {
+                    'status': 'succeeded',
+                    'batchId': 'zy-auto-1',
+                    'pushMode': 'auto',
+                    'autoPushedAt': '2026-12-11T10:30:00.000Z',
+                  },
+                },
+                {
+                  'uid': 'c-auto-fail',
+                  'name': '自动推失败乙',
+                  'platform': 'boss',
+                  'jobTitle': '光学工程师',
+                  'roundId': 'r_230',
+                  'decision': 'recommend',
+                  'score': 88,
+                  'humanVerdict': 'unreviewed',
+                  'attachment': {
+                    'kind': 'original_attachment',
+                    'verified': true,
+                    'filename': 'b.pdf',
+                    'mimeType': 'application/pdf',
+                  },
+                  'pushState': {
+                    'status': 'failed',
+                    'pushMode': 'auto',
+                    'autoPushError': '知遇未授权',
+                    'autoPushErrorCode': 'ZHIYU_AUTH_REQUIRED',
+                  },
+                },
+              ],
+            },
+          ],
+          'totalUniqueCandidates': 2,
+          'totalBatchEntries': 2,
+          'unreviewedCount': 2,
+          'jobs': ['光学工程师'],
+        },
+      },
+    );
+    api.gets['recruiting/talent-pool/c-auto-fail'] = () => _sampleCandidateDetail(
+          'c-auto-fail',
+          '自动推失败乙',
+          roundId: 'r_230',
+          decision: 'recommend',
+          score: 88,
+          hasAtt: true,
+        );
+
+    expect(find.text('Auto-pushed'), findsOneWidget);
+    expect(find.text('Auto-push failed'), findsOneWidget);
+
+    await tester.tap(find.text('自动推失败乙'));
+    await settle(tester);
+    expect(find.text('Retry push'), findsOneWidget);
+
+    await tester.pumpWidget(const SizedBox());
+  });
 }
 
 class _TestOneIdAuthApi implements OneIdAuthApi {

@@ -7,6 +7,7 @@ import {
   type RecruitingHttpRouter
 } from './http-api.js'
 import { CaptureBatchStore } from './services/capture-batch-store.js'
+import { AutoZhiyuPushService } from './services/auto-zhiyu-push-service.js'
 import { BeisenWorkflowService } from './services/beisen-service.js'
 import { DingTalkHmService } from './services/dingtalk-hm-service.js'
 import {
@@ -131,6 +132,7 @@ export interface RecruitingHostPlugin {
   readonly coordinator: ChannelSessionCoordinator
   readonly zhiyuClient: ZhiyuClient
   readonly zhiyuPushService: ZhiyuPushService
+  readonly autoZhiyuPushService: AutoZhiyuPushService
   readonly toolRegistry: RecruitingToolRegistry
   readonly httpRouter: RecruitingHttpRouter
   readonly nodeHttpHandler: ReturnType<typeof createNodeHttpHandler>
@@ -297,7 +299,17 @@ export function createRecruitingHostPlugin(
     talentPoolStore,
     captureBatchStore,
     zhiyuClient,
-    coordinator
+    coordinator,
+    blockerWatcher
+  })
+  const autoZhiyuPushService = new AutoZhiyuPushService({
+    jobPromptStore,
+    talentPoolStore,
+    captureBatchStore,
+    zhiyuPushService,
+    blockerWatcher,
+    isCommissionSession: (sid) => commissionRuntimeManager.getDomainResolver().isCommissionSession(sid),
+    isDingTalkHmSession: options.blockerWatcherOptions?.isDingTalkHmSession
   })
   const jobPromptGenerator = new JobPromptGenerator({
     talentPoolStore,
@@ -316,7 +328,8 @@ export function createRecruitingHostPlugin(
     captureBatchStore,
     jobPromptStore,
     zhiyuClient,
-    zhiyuPushService
+    zhiyuPushService,
+    autoZhiyuPushService
   })
 
   const httpRouter = createRecruitingHttpRouter({
@@ -371,6 +384,7 @@ export function createRecruitingHostPlugin(
     coordinator,
     zhiyuClient,
     zhiyuPushService,
+    autoZhiyuPushService,
     toolRegistry,
     httpRouter,
     nodeHttpHandler,

@@ -238,11 +238,17 @@ function mergeCanonicalPushState(
   if (incRank < curRank) {
     return current
   }
-  // Same rank: prefer state with batchId or requestId or reconciledAt
+  // Same rank: prefer state with batchId, requestId, pushMode, or timestamps
   const curScore =
-    (current.batchId ? 4 : 0) + (current.requestId ? 2 : 0) + (current.reconciledAt ? 1 : 0)
+    (current.batchId ? 8 : 0) +
+    (current.requestId ? 4 : 0) +
+    (current.pushMode ? 2 : 0) +
+    (current.reconciledAt || current.autoPushedAt || current.autoPushAttemptedAt ? 1 : 0)
   const incScore =
-    (incoming.batchId ? 4 : 0) + (incoming.requestId ? 2 : 0) + (incoming.reconciledAt ? 1 : 0)
+    (incoming.batchId ? 8 : 0) +
+    (incoming.requestId ? 4 : 0) +
+    (incoming.pushMode ? 2 : 0) +
+    (incoming.reconciledAt || incoming.autoPushedAt || incoming.autoPushAttemptedAt ? 1 : 0)
   return incScore > curScore ? { ...incoming } : current
 }
 
@@ -1769,7 +1775,17 @@ export class CaptureBatchStore {
         requestId: tx.requestId,
         batchId: tx.batchId,
         reconciledAt: tx.reconciledAt,
-        lastError: tx.lastError
+        lastError: tx.lastError,
+        ...(tx.pushMode ? { pushMode: tx.pushMode } : {}),
+        ...(tx.pushMode === 'auto' && txStatus === 'succeeded'
+          ? { autoPushedAt: tx.updatedAt }
+          : {}),
+        ...(tx.pushMode === 'auto' && txStatus === 'failed'
+          ? {
+              autoPushAttemptedAt: tx.updatedAt,
+              autoPushError: tx.lastError
+            }
+          : {})
       }
       for (const uid of tx.candidateUids) {
         const key = resolveCanonicalKey(tx.platform, uid)

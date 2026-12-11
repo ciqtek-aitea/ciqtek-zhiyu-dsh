@@ -306,6 +306,12 @@ export function mapErrorToResponse(err: unknown): HttpResponseLike {
   if (errorObj.message.startsWith('INVALID_JOB_KEY')) {
     return jsonError(400, 'INVALID_JOB_KEY', errorObj.message)
   }
+  if (errorObj.message.startsWith('AUTO_PUSH_REQUIRES_CALIBRATED_JOB')) {
+    return jsonError(400, 'AUTO_PUSH_REQUIRES_CALIBRATED_JOB', errorObj.message)
+  }
+  if (errorObj.message.startsWith('AUTO_PUSH_REVIEWER_REQUIRED')) {
+    return jsonError(400, 'AUTO_PUSH_REVIEWER_REQUIRED', errorObj.message)
+  }
   if (
     code === 'ACCOUNT_SLOT_LIMIT_EXCEEDED' ||
     code === 'INVALID_ACCOUNT_SLOT_ID' ||
@@ -1820,7 +1826,9 @@ export function createRecruitingHttpRouter(
             platformKeywords: parsed.platformKeywords,
             calibrationStatus: parsed.calibrationStatus,
             revisionSummary: parsed.revisionSummary,
-            feedbackCount: parsed.feedbackCount
+            feedbackCount: parsed.feedbackCount,
+            handedOverAt: parsed.handedOverAt,
+            autoPushConfig: parsed.autoPushConfig
           })
           return jsonOk({ ok: true, data: { item }, item })
         }

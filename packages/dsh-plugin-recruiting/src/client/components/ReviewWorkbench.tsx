@@ -1031,22 +1031,48 @@ export function ReviewWorkbench({
                 {showCalibrationTopActions ? 'JD 校准台' : '招聘审阅台'}
               </span>
               {showCalibrationTopActions ? (
-                <span
-                  data-testid="topbar-calibration-kpi"
-                  className={`rounded px-1.5 py-0.5 text-[10.5px] font-medium whitespace-nowrap ${
-                    calStatus === 'calibrated'
-                      ? 'bg-emerald-500/15 text-emerald-400'
-                      : calStatus === 'calibrating'
-                        ? 'bg-amber-500/15 text-amber-400'
-                        : 'bg-bg-inset text-text-muted'
-                  }`}
-                  title={`已校准 ${calMetrics.calibratedCount}/${calMetrics.total}${calMetrics.agreementRate !== null ? ` · 一致率 ${calMetrics.agreementRate}%` : ''}`}
-                >
-                  {calibrationStatusLabel(calStatus)}
-                  {calMetrics.agreementRate !== null
-                    ? ` · ${calMetrics.agreementRate}%`
-                    : ` · ${calMetrics.calibratedCount}/${calMetrics.total}`}
-                </span>
+                calStatus === 'calibrated' && onHandoffToBot ? (
+                  <button
+                    type="button"
+                    data-testid="topbar-calibration-kpi"
+                    onClick={() => onHandoffToBot(focusJobTitle, matchedPromptRecord)}
+                    className={`rounded px-1.5 py-0.5 text-[10.5px] font-medium whitespace-nowrap transition-opacity hover:opacity-85 ${
+                      matchedPromptRecord?.autoPushConfig?.enabled
+                        ? 'border border-emerald-500/40 bg-emerald-500/15 text-emerald-400'
+                        : 'bg-emerald-500/15 text-emerald-400'
+                    }`}
+                    title={
+                      matchedPromptRecord?.autoPushConfig?.enabled
+                        ? `已定稿并开启自动推知遇（${matchedPromptRecord.autoPushConfig.reviewerIds.length} 位默认面试官）· 点击修改或一键关闭`
+                        : `已定稿（已校准 ${calMetrics.calibratedCount}/${calMetrics.total}）· 点击配置自动推知遇`
+                    }
+                  >
+                    {matchedPromptRecord?.autoPushConfig?.enabled
+                      ? `已定稿 · 自动推知遇 (${matchedPromptRecord.autoPushConfig.reviewerIds.length})`
+                      : `${calibrationStatusLabel(calStatus)}${
+                          calMetrics.agreementRate !== null
+                            ? ` · ${calMetrics.agreementRate}%`
+                            : ` · ${calMetrics.calibratedCount}/${calMetrics.total}`
+                        }`}
+                  </button>
+                ) : (
+                  <span
+                    data-testid="topbar-calibration-kpi"
+                    className={`rounded px-1.5 py-0.5 text-[10.5px] font-medium whitespace-nowrap ${
+                      calStatus === 'calibrated'
+                        ? 'bg-emerald-500/15 text-emerald-400'
+                        : calStatus === 'calibrating'
+                          ? 'bg-amber-500/15 text-amber-400'
+                          : 'bg-bg-inset text-text-muted'
+                    }`}
+                    title={`已校准 ${calMetrics.calibratedCount}/${calMetrics.total}${calMetrics.agreementRate !== null ? ` · 一致率 ${calMetrics.agreementRate}%` : ''}`}
+                  >
+                    {calibrationStatusLabel(calStatus)}
+                    {calMetrics.agreementRate !== null
+                      ? ` · ${calMetrics.agreementRate}%`
+                      : ` · ${calMetrics.calibratedCount}/${calMetrics.total}`}
+                  </span>
+                )
               ) : (
                 <span className="er-brand-count">
                   {isDemo ? '演练样例' : `${totalUniqueCandidateCount} 人`}
@@ -1855,8 +1881,38 @@ export function ReviewWorkbench({
                                   <span className="er-cand-doc-hint is-unknown">● 待对账</span>
                                 )
                               } else if (c.pushState.status === 'succeeded') {
+                                docHint =
+                                  c.pushState.pushMode === 'auto' ? (
+                                    <span
+                                      className="er-cand-doc-hint is-pushed"
+                                      data-testid="cand-auto-pushed-badge"
+                                      title={
+                                        c.pushState.autoPushedAt
+                                          ? `定稿岗位自动推知遇于 ${c.pushState.autoPushedAt}`
+                                          : '定稿岗位已自动推知遇'
+                                      }
+                                    >
+                                      ✓ 已自动推知遇
+                                    </span>
+                                  ) : (
+                                    <span className="er-cand-doc-hint is-pushed">✓ 已推知遇</span>
+                                  )
+                              } else if (
+                                c.pushState.status === 'failed' &&
+                                c.pushState.pushMode === 'auto'
+                              ) {
                                 docHint = (
-                                  <span className="er-cand-doc-hint is-pushed">✓ 已推知遇</span>
+                                  <span
+                                    className="er-cand-doc-hint is-unknown"
+                                    data-testid="cand-auto-push-failed-badge"
+                                    title={
+                                      c.pushState.autoPushError ||
+                                      c.pushState.lastError ||
+                                      '自动推知遇失败，点开可一键手动重试'
+                                    }
+                                  >
+                                    ⚠ 自动推失败
+                                  </span>
                                 )
                               } else if (attKind === 'pdf') {
                                 docHint = (
@@ -2382,13 +2438,21 @@ export function ReviewWorkbench({
                             className="er-btn er-btn-sm er-btn-success-ghost"
                           >
                             <Check className="h-3 w-3" />
-                            <span>已推知遇</span>
+                            <span>
+                              {activeCandidate.pushState.pushMode === 'auto'
+                                ? '已自动推知遇'
+                                : '已推知遇'}
+                            </span>
                             <ExternalLink className="h-3 w-3" />
                           </button>
                         ) : (
                           <span className="er-btn er-btn-sm er-btn-success-ghost">
                             <Check className="h-3 w-3" />
-                            <span>已推知遇</span>
+                            <span>
+                              {activeCandidate.pushState.pushMode === 'auto'
+                                ? '已自动推知遇'
+                                : '已推知遇'}
+                            </span>
                           </span>
                         )
                       ) : activePrimaryAction === 'pushing' ? (
@@ -2400,11 +2464,35 @@ export function ReviewWorkbench({
                         <button
                           type="button"
                           data-testid="stage-push-btn"
+                          data-auto-push-retry={
+                            activeCandidate.pushState.status === 'failed' &&
+                            activeCandidate.pushState.pushMode === 'auto'
+                              ? 'true'
+                              : undefined
+                          }
                           onClick={() => onOpenPushPreview([activeCandidate.uid])}
-                          className="er-btn er-btn-sm er-btn-primary"
+                          title={
+                            activeCandidate.pushState.status === 'failed' &&
+                            activeCandidate.pushState.pushMode === 'auto'
+                              ? activeCandidate.pushState.autoPushError ||
+                                activeCandidate.pushState.lastError ||
+                                '自动推知遇失败，点击一键预填重试'
+                              : undefined
+                          }
+                          className={`er-btn er-btn-sm ${
+                            activeCandidate.pushState.status === 'failed' &&
+                            activeCandidate.pushState.pushMode === 'auto'
+                              ? 'er-btn-danger-lock'
+                              : 'er-btn-primary'
+                          }`}
                         >
                           <Send className="h-3 w-3" />
-                          <span>推知遇</span>
+                          <span>
+                            {activeCandidate.pushState.status === 'failed' &&
+                            activeCandidate.pushState.pushMode === 'auto'
+                              ? '自动推失败 · 一键重试'
+                              : '推知遇'}
+                          </span>
                         </button>
                       ) : (
                         <div className="er-policy-gate-wrap">
@@ -2431,6 +2519,44 @@ export function ReviewWorkbench({
                       )}
                     </div>
                   </div>
+
+                  {/* 1b. Auto-push failure inline banner (1-click retry + auth shortcut) */}
+                  {activeCandidate.pushState.status === 'failed' &&
+                    activeCandidate.pushState.pushMode === 'auto' && (
+                      <div
+                        data-testid="stage-auto-push-failed-banner"
+                        className="flex flex-wrap items-center justify-between gap-2 border-b border-status-warning-border bg-status-warning-bg/80 px-4 py-1.5 text-[11.5px] text-status-warning"
+                      >
+                        <div className="min-w-0 truncate">
+                          <strong>自动推知遇失败：</strong>
+                          <span>
+                            {activeCandidate.pushState.autoPushError ||
+                              activeCandidate.pushState.lastError ||
+                              '推送请求未成功，附件原件已安全保留在校准台'}
+                          </span>
+                        </div>
+                        <div className="flex shrink-0 items-center gap-1.5">
+                          {activeCandidate.pushState.autoPushErrorCode === 'ZHIYU_AUTH_REQUIRED' && (
+                            <button
+                              type="button"
+                              data-testid="stage-auto-push-auth-btn"
+                              onClick={() => onOpenZhiyuBatch('')}
+                              className="rounded border border-status-warning-border bg-bg-canvas px-2 py-0.5 text-[11px] font-medium text-text-primary hover:bg-bg-hover"
+                            >
+                              去「知遇」页授权
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            data-testid="stage-auto-push-retry-banner-btn"
+                            onClick={() => onOpenPushPreview([activeCandidate.uid])}
+                            className="rounded bg-action-primary-bg px-2 py-0.5 text-[11px] font-medium text-action-primary-text hover:bg-action-primary-hover"
+                          >
+                            一键重试
+                          </button>
+                        </div>
+                      </div>
+                    )}
 
                   {/* 2. On-Demand Expandable AI Evidence & Override Drawer (0px when collapsed) */}
                   {aiExpanded && (

@@ -6,6 +6,8 @@ import { jobPromptFileSchema, upsertJobPromptInputSchema } from '../../shared/sc
 import type {
   ArchivedJobSnapshot,
   AvailableJobOption,
+  JobAutoPushConfig,
+  JobAutoPushReviewerSnapshot,
   JobCalibrationStatus,
   JobPromptLifecycleStatus,
   JobPromptPlatform,
@@ -22,6 +24,14 @@ export interface JobPromptStoreOptions {
   configStore: ConfigStore
 }
 
+export interface UpsertJobAutoPushConfigInput {
+  enabled: boolean
+  recommendedJobTitle?: string | null
+  recommendedJobKey?: string | null
+  reviewerIds: string[]
+  reviewerProfiles?: JobAutoPushReviewerSnapshot[]
+}
+
 export interface UpsertJobPromptParams {
   jobKey?: string | null
   platform?: JobPromptPlatform
@@ -32,6 +42,8 @@ export interface UpsertJobPromptParams {
   calibrationStatus?: JobCalibrationStatus
   revisionSummary?: string
   feedbackCount?: number
+  handedOverAt?: string | null
+  autoPushConfig?: UpsertJobAutoPushConfigInput | null
   accountId?: string | null
   accountLabel?: string | null
   accountName?: string | null
@@ -409,6 +421,8 @@ export class JobPromptStore {
       ...(params.calibrationStatus !== undefined ? { calibrationStatus: params.calibrationStatus } : {}),
       ...(params.revisionSummary !== undefined ? { revisionSummary: params.revisionSummary } : {}),
       ...(params.feedbackCount !== undefined ? { feedbackCount: params.feedbackCount } : {}),
+      ...(params.handedOverAt !== undefined ? { handedOverAt: params.handedOverAt } : {}),
+      ...(params.autoPushConfig !== undefined ? { autoPushConfig: params.autoPushConfig } : {}),
       ...(params.accountId !== undefined ? { accountId: params.accountId } : {}),
       ...(params.accountLabel !== undefined ? { accountLabel: params.accountLabel } : {}),
       ...(params.accountName !== undefined ? { accountName: params.accountName } : {})
@@ -526,6 +540,94 @@ export class JobPromptStore {
             : nowIso
           : existingItem?.calibratedAt ?? null
 
+      const nextHandedOverAt =
+        validated.handedOverAt !== undefined
+          ? validated.handedOverAt
+          : existingItem?.handedOverAt ?? null
+
+      let nextAutoPushConfig: JobAutoPushConfig | null | undefined = existingItem?.autoPushConfig
+      if (params.autoPushConfig === null) {
+        nextAutoPushConfig = null
+      } else if (validated.autoPushConfig) {
+        const incomingCfg = validated.autoPushConfig
+        const dedupReviewerIds = [
+          ...new Set(incomingCfg.reviewerIds.map((id) => id.trim()).filter(Boolean))
+        ].slice(0, 20)
+        const profileById = new Map<string, JobAutoPushReviewerSnapshot>()
+        for (const prevProfile of existingItem?.autoPushConfig?.reviewerProfiles ?? []) {
+          if (prevProfile.userId.trim()) {
+            profileById.set(prevProfile.userId.trim(), prevProfile)
+          }
+        }
+        for (const incomingProfile of incomingCfg.reviewerProfiles ?? []) {
+          const uid = incomingProfile.userId.trim()
+          if (uid) {
+            profileById.set(uid, {
+              userId: uid,
+              name: incomingProfile.name.trim() || uid,
+              department: incomingProfile.department.trim(),
+              title: incomingProfile.title.trim(),
+              employeeNo: incomingProfile.employeeNo.trim()
+            })
+          }
+        }
+        const alignedProfiles: JobAutoPushReviewerSnapshot[] = dedupReviewerIds.map(
+          (id) =>
+            profileById.get(id) ?? {
+              userId: id,
+              name: id,
+              department: '',
+              title: '',
+              employeeNo: ''
+            }
+        )
+
+        if (incomingCfg.enabled) {
+          if (nextCalibrationStatus !== 'calibrated') {
+            const err = new Error(
+              'AUTO_PUSH_REQUIRES_CALIBRATED_JOB: 仅已完成校准定稿的岗位可开启自动推知遇'
+            ) as Error & { code?: string }
+            err.code = 'AUTO_PUSH_REQUIRES_CALIBRATED_JOB'
+            throw err
+          }
+          if (dedupReviewerIds.length < 1) {
+            const err = new Error(
+              'AUTO_PUSH_REVIEWER_REQUIRED: 开启自动推知遇至少需要绑定 1 位知遇业务面试官'
+            ) as Error & { code?: string }
+            err.code = 'AUTO_PUSH_REVIEWER_REQUIRED'
+            throw err
+          }
+        }
+
+        const wasEnabled = Boolean(
+          existingItem?.autoPushConfig?.enabled && existingItem.autoPushConfig.enabledAt
+        )
+        // Server-stamped watermark: NEVER allow client to backdate `enabledAt`!
+        const nextEnabledAt = incomingCfg.enabled
+          ? wasEnabled
+            ? existingItem!.autoPushConfig!.enabledAt
+            : nowIso
+          : null
+
+        nextAutoPushConfig = {
+          enabled: incomingCfg.enabled,
+          enabledAt: nextEnabledAt,
+          recommendedJobTitle: incomingCfg.recommendedJobTitle ?? null,
+          recommendedJobKey: incomingCfg.recommendedJobKey ?? null,
+          reviewerIds: dedupReviewerIds,
+          reviewerProfiles: alignedProfiles,
+          updatedAt: nowIso
+        }
+      } else if (nextAutoPushConfig?.enabled && nextCalibrationStatus !== 'calibrated') {
+        // Downgrading out of calibrated auto-disables auto-push while preserving bound reviewers/target job
+        nextAutoPushConfig = {
+          ...nextAutoPushConfig,
+          enabled: false,
+          enabledAt: null,
+          updatedAt: nowIso
+        }
+      }
+
       const record: JobPromptRecord = {
         jobKey,
         platform: validated.platform,
@@ -540,6 +642,8 @@ export class JobPromptStore {
         version: nextVersion,
         ...(nextRevisions.length > 0 ? { revisions: nextRevisions } : {}),
         calibratedAt: nextCalibratedAt,
+        ...(nextHandedOverAt !== null ? { handedOverAt: nextHandedOverAt } : {}),
+        ...(nextAutoPushConfig !== undefined ? { autoPushConfig: nextAutoPushConfig } : {}),
         ...(resolvedAccountId ? { accountId: resolvedAccountId } : {}),
         ...(resolvedAccountLabel ? { accountLabel: resolvedAccountLabel } : {}),
         ...(resolvedAccountName ? { accountName: resolvedAccountName } : {})
@@ -1038,6 +1142,11 @@ export class JobPromptStore {
         lastSeenOnlineAt: item.lastSeenOnlineAt ?? null,
         ...(item.calibrationStatus ? { calibrationStatus: item.calibrationStatus } : {}),
         ...(item.version ? { version: item.version } : {}),
+        ...(item.calibrationStatus === 'calibrated' &&
+        item.autoPushConfig?.enabled &&
+        item.autoPushConfig.reviewerIds.length > 0
+          ? { autoPushEnabled: true }
+          : {}),
         ...(item.accountId ? { accountId: item.accountId } : {}),
         ...(item.accountLabel ? { accountLabel: item.accountLabel } : {}),
         ...(item.accountName ? { accountName: item.accountName } : {})

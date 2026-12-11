@@ -230,12 +230,19 @@ export type CandidatePushStatus =
   | 'unknown'
   | 'failed'
 
+export type CandidatePushMode = 'manual' | 'auto'
+
 export interface CandidatePushState {
   status: CandidatePushStatus
   requestId: string | null
   batchId: string | null
   reconciledAt?: string | null
   lastError?: string | null
+  pushMode?: CandidatePushMode | null
+  autoPushedAt?: string | null
+  autoPushAttemptedAt?: string | null
+  autoPushError?: string | null
+  autoPushErrorCode?: string | null
 }
 
 export type CandidateDecision = 'recommend' | 'review' | 'reject'
@@ -456,6 +463,8 @@ export interface PushTransaction {
   sourceJobTitle?: string | null
   recommendedJobTitle?: string | null
   effectiveJobContextKey?: string | null
+  pushMode?: CandidatePushMode | null
+  autoPushJobKey?: string | null
   title: string
   account: string
   candidateUids: string[]
@@ -998,6 +1007,64 @@ export interface JobPromptRevision {
   createdAt: string
 }
 
+export interface JobAutoPushReviewerSnapshot {
+  userId: string
+  name: string
+  department: string
+  title: string
+  employeeNo: string
+}
+
+export interface JobAutoPushConfig {
+  enabled: boolean
+  /** Server-stamped ISO watermark when enabled turned ON; historical attachments archived before this are NEVER auto-pushed. */
+  enabledAt: string | null
+  /** Optional Zhiyu target job title override; null/empty means using the JD's own jobTitle. */
+  recommendedJobTitle?: string | null
+  recommendedJobKey?: string | null
+  reviewerIds: string[]
+  reviewerProfiles: JobAutoPushReviewerSnapshot[]
+  updatedAt: string
+}
+
+export type AutoPushSkippedReason =
+  | 'FORBIDDEN_SESSION_CONTEXT'
+  | 'JOB_NOT_FOUND'
+  | 'JOB_NOT_FINALIZED'
+  | 'AUTO_PUSH_DISABLED'
+  | 'NO_DEFAULT_REVIEWERS'
+  | 'MISSING_VERIFIED_ATTACHMENT'
+  | 'HISTORICAL_ATTACHMENT_BEFORE_WATERMARK'
+  | 'HUMAN_VETOED_UNSUITABLE'
+  | 'AI_REJECTED'
+  | 'UNRATED_INBOUND_NEEDS_AI_SCREEN'
+  | 'ALREADY_PUSHED'
+  | 'PUSH_IN_PROGRESS'
+  | 'PUSH_LOCKED_UNKNOWN'
+  | 'RECENT_AUTO_PUSH_FAILED'
+
+export interface AutoPushAttemptResult {
+  attempted: boolean
+  status: 'succeeded' | 'failed' | 'unknown' | 'skipped'
+  uid: string
+  platform: PlatformId
+  skippedReason?: AutoPushSkippedReason | null
+  jobKey?: string | null
+  jobTitle?: string | null
+  recommendedJobTitle?: string | null
+  reviewerIds?: string[]
+  reviewerNames?: string[]
+  requestId?: string | null
+  batchId?: string | null
+  batchUrl?: string | null
+  autoPushedAt?: string | null
+  errorCode?: string | null
+  errorMessage?: string | null
+  nextAction?: string | null
+  /** True when the host already succeeded or locked/in-flight so the Bot MUST NOT call `recruit_zhiyu_push` again. */
+  doNotCallZhiyuPushAgain: boolean
+}
+
 export interface JobPromptRecord {
   jobKey: string
   platform: JobPromptPlatform
@@ -1012,6 +1079,8 @@ export interface JobPromptRecord {
   version?: number
   revisions?: JobPromptRevision[]
   calibratedAt?: string | null
+  handedOverAt?: string | null
+  autoPushConfig?: JobAutoPushConfig | null
   accountId?: string | null
   accountLabel?: string | null
   accountName?: string | null
@@ -1035,6 +1104,7 @@ export interface AvailableJobOption {
   lastSeenOnlineAt?: string | null
   calibrationStatus?: JobCalibrationStatus
   version?: number
+  autoPushEnabled?: boolean
   accountId?: string | null
   accountLabel?: string | null
   accountName?: string | null
@@ -1521,6 +1591,7 @@ export type BlockerSourceKind =
   | 'tool_blocker'
   | 'platform_stop'
   | 'write_lock_stuck'
+  | 'auto_push_failed'
 
 export type BlockerSeverity = 'urgent' | 'action_required'
 

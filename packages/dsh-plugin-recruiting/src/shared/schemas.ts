@@ -111,12 +111,19 @@ export const candidateAttachmentSchema = z.object({
   sourceUrl: z.string().nullable().optional()
 })
 
+export const candidatePushModeSchema = z.enum(['manual', 'auto'])
+
 export const candidatePushStateSchema = z.object({
   status: z.enum(['not_pushed', 'pushing', 'succeeded', 'unknown', 'failed']),
   requestId: z.string().min(1).nullable(),
   batchId: z.string().min(1).nullable(),
   reconciledAt: z.string().nullable().optional(),
-  lastError: z.string().nullable().optional()
+  lastError: z.string().nullable().optional(),
+  pushMode: candidatePushModeSchema.nullable().optional(),
+  autoPushedAt: z.string().nullable().optional(),
+  autoPushAttemptedAt: z.string().nullable().optional(),
+  autoPushError: z.string().nullable().optional(),
+  autoPushErrorCode: z.string().nullable().optional()
 })
 
 export const candidateResumeBlockSchema = z.object({
@@ -328,6 +335,8 @@ export const pushTransactionSchema = z.object({
   sourceJobTitle: z.string().min(1).max(200).nullable().optional(),
   recommendedJobTitle: z.string().min(1).max(200).nullable().optional(),
   effectiveJobContextKey: z.string().min(1).max(200).nullable().optional(),
+  pushMode: candidatePushModeSchema.nullable().optional(),
+  autoPushJobKey: z.string().min(1).max(200).nullable().optional(),
   title: z.string().min(1),
   account: z.string().min(1),
   candidateUids: z.array(z.string().min(1)).min(1),
@@ -463,6 +472,43 @@ export const jobPromptRevisionSchema = z.object({
   createdAt: z.string().min(1)
 })
 
+export const jobAutoPushReviewerSnapshotSchema = z.object({
+  userId: z.string().trim().min(1).max(120),
+  name: z.string().trim().min(1).max(120),
+  department: z.string().max(160).optional().default(''),
+  title: z.string().max(160).optional().default(''),
+  employeeNo: z.string().max(64).optional().default('')
+})
+
+export const jobAutoPushConfigSchema = z.object({
+  enabled: z.boolean(),
+  enabledAt: z.string().nullable().optional().default(null),
+  recommendedJobTitle: z
+    .union([z.string().trim().min(1).max(200), z.literal(''), z.null()])
+    .optional()
+    .transform((v) => (typeof v === 'string' && v.trim() ? v.trim() : null)),
+  recommendedJobKey: z
+    .union([z.string().trim().min(1).max(200), z.literal(''), z.null()])
+    .optional()
+    .refine(
+      (v) =>
+        !v ||
+        (!v.includes('\0') && !v.includes('..') && !v.includes('/') && !v.includes('\\')),
+      { message: 'recommendedJobKey 包含非法路径字符' }
+    )
+    .transform((v) => (typeof v === 'string' && v.trim() ? v.trim() : null)),
+  reviewerIds: z.array(z.string().trim().min(1).max(120)).max(20).default([]),
+  reviewerProfiles: z.array(jobAutoPushReviewerSnapshotSchema).max(20).default([]),
+  updatedAt: z.string().min(1).optional()
+})
+
+export const jobAutoPushConfigInputSchema = jobAutoPushConfigSchema.refine(
+  (cfg) => !cfg.enabled || cfg.reviewerIds.length >= 1,
+  {
+    message: '开启自动推知遇至少需要绑定 1 位知遇业务面试官'
+  }
+)
+
 export const jobPromptRecordSchema = z.object({
   jobKey: z.string().min(1).max(200),
   platform: jobPromptPlatformSchema,
@@ -477,6 +523,14 @@ export const jobPromptRecordSchema = z.object({
   version: z.number().int().min(1).optional(),
   revisions: z.array(jobPromptRevisionSchema).max(25).optional(),
   calibratedAt: z.string().nullable().optional(),
+  handedOverAt: z.string().nullable().optional(),
+  autoPushConfig: jobAutoPushConfigSchema
+    .transform((cfg) => ({
+      ...cfg,
+      updatedAt: cfg.updatedAt ?? new Date(0).toISOString()
+    }))
+    .nullable()
+    .optional(),
   accountId: z.string().max(40).nullable().optional(),
   accountLabel: z.string().max(80).nullable().optional(),
   accountName: z.string().max(120).nullable().optional()
@@ -501,6 +555,8 @@ export const upsertJobPromptInputSchema = z.object({
   calibrationStatus: jobCalibrationStatusSchema.optional(),
   revisionSummary: z.string().trim().max(500).optional(),
   feedbackCount: z.number().int().nonnegative().optional(),
+  handedOverAt: z.string().nullable().optional(),
+  autoPushConfig: jobAutoPushConfigInputSchema.nullable().optional(),
   accountId: z
     .union([z.string().trim().min(1).max(40), z.literal(''), z.null()])
     .optional()

@@ -127,6 +127,8 @@ export interface ArchiveVerifiedOriginalAttachmentResult {
   uid: string
   platform: PlatformId
   attachment: TalentPoolArchivedAttachment
+  /** True when a brand-new verified attachment SHA-256 was archived; false when an identical already-archived SHA-256 was re-ingested. */
+  isNewAttachment: boolean
   jobKey?: string | null
   jobTitle?: string | null
   greeted?: boolean
@@ -1162,6 +1164,31 @@ function mergeContactMeta(
   }
 }
 
+function mergeProfilePushState(
+  a: CandidatePushState | null | undefined,
+  b: CandidatePushState | null | undefined
+): CandidatePushState | null {
+  if (!a) return b ? { ...b } : null
+  if (!b) return { ...a }
+  const rank = (s: CandidatePushState['status']): number => {
+    if (s === 'succeeded') return 5
+    if (s === 'unknown') return 4
+    if (s === 'pushing') return 3
+    if (s === 'failed') return 2
+    return 1
+  }
+  const rankA = rank(a.status)
+  const rankB = rank(b.status)
+  if (rankB > rankA) return { ...b }
+  if (rankA > rankB) return { ...a }
+  const score = (st: CandidatePushState): number =>
+    (st.batchId ? 8 : 0) +
+    (st.requestId ? 4 : 0) +
+    (st.pushMode ? 2 : 0) +
+    (st.autoPushedAt || st.autoPushAttemptedAt || st.reconciledAt ? 1 : 0)
+  return score(b) > score(a) ? { ...b } : { ...a }
+}
+
 function buildIndexEntryFromProfile(
   profile: TalentPoolCandidateProfile,
   dirName: string
@@ -1216,11 +1243,7 @@ function buildIndexEntryFromProfile(
     ...(profile.greetedAccountId ? { greetedAccountId: profile.greetedAccountId } : {}),
     ...(profile.greetedAccountLabel ? { greetedAccountLabel: profile.greetedAccountLabel } : {}),
     ...(profile.contactMeta ? { contactMeta: profile.contactMeta } : {}),
-    latestPushState: latestEval
-      ? { ...latestEval.pushState }
-      : profile.latestPushState
-        ? { ...profile.latestPushState }
-        : null,
+    latestPushState: mergeProfilePushState(latestEval?.pushState, profile.latestPushState),
     evaluationCount: profile.evaluationCount,
     hasOriginalResume: profile.hasOriginalResume,
     originalResumeSha256: profile.originalResumeSha256,
@@ -1234,7 +1257,8 @@ function buildIndexEntryFromProfile(
     attachmentSizeBytes: profile.attachment.sizeBytes,
     attachmentReason: profile.attachment.reason ?? null,
     attachmentArchivedAt: profile.attachment.archivedAt ?? null,
-    latestPushStatus: profile.latestPushState?.status ?? null,
+    latestPushStatus:
+      mergeProfilePushState(latestEval?.pushState, profile.latestPushState)?.status ?? null,
     firstSeenAt: profile.firstSeenAt,
     lastEvaluatedAt: profile.lastEvaluatedAt,
     updatedAt: profile.updatedAt
@@ -2096,7 +2120,15 @@ export class TalentPoolStore {
           await atomicWriteBuffer0600(archivedPath, bytes)
         }
 
-        const archivedAt = new Date().toISOString()
+        // Historical backlog watermark protection: re-archiving the EXACT same verified SHA-256
+        // MUST preserve its original `archivedAt` timestamp so old attachments can NEVER bypass `enabledAt`!
+        const isSameVerifiedSha = Boolean(
+          existing?.verified &&
+            existing.sha256 &&
+            existing.sha256.trim().toLowerCase() === actualSha256.toLowerCase() &&
+            existing.archivedAt
+        )
+        const archivedAt = isSameVerifiedSha ? existing!.archivedAt! : new Date().toISOString()
         return {
           kind: 'original_attachment',
           verified: true,
@@ -2217,6 +2249,10 @@ export class TalentPoolStore {
       await ensureDir0700(candidateDir)
 
       const existingProfile = await this.readProfileByDir(dirName)
+      const prevVerifiedSha =
+        existingProfile?.attachment?.verified && existingProfile.attachment.sha256
+          ? existingProfile.attachment.sha256.trim().toLowerCase()
+          : null
       const archivedAttachment = await this.archiveAttachmentIfVerified(
         canonicalUid,
         dirName,
@@ -2229,6 +2265,8 @@ export class TalentPoolStore {
         },
         existingProfile?.attachment
       )
+      const isNewAttachment =
+        !prevVerifiedSha || prevVerifiedSha !== actualSha256.trim().toLowerCase()
       if (!archivedAttachment.verified) {
         const err = new Error(
           archivedAttachment.reason || 'ATTACHMENT_ARCHIVE_FAILED: 附件原件核验归档失败'
@@ -2316,12 +2354,72 @@ export class TalentPoolStore {
         uid: canonicalUid,
         platform,
         attachment: archivedAttachment,
+        isNewAttachment,
         jobKey: profile.latestJobKey ?? null,
         jobTitle: profile.latestJobTitle ?? null,
         greeted: Boolean(profile.greeted),
         greetedAt: profile.greetedAt ?? null,
         hasOriginalResume: profile.hasOriginalResume
       }
+    })
+  }
+
+  /**
+   * Persists canonical `pushState` (e.g., pre-push auto-push failures like `ZHIYU_AUTH_REQUIRED`
+   * before a round exists, or status updates) directly into `profile.json` and `index.json`.
+   * Never downgrades `succeeded` or exit-code-4 `unknown` states.
+   */
+  async recordCandidatePushState(params: {
+    platform: PlatformId
+    uid: string
+    accountId?: string | null
+    pushState: CandidatePushState
+  }): Promise<TalentPoolCandidateProfile | null> {
+    return this.runSerialized(async () => {
+      const index = await this.readIndex()
+      const matchedKey = this.findMatchingEntryKeyInIndex(index, {
+        platform: params.platform,
+        accountId: asNonEmptyString(params.accountId) ?? undefined,
+        uid: params.uid.trim()
+      })
+      if (!matchedKey) return null
+      const entry = index.entries[matchedKey]
+      if (!entry) return null
+      const existingProfile = await this.readProfileByDir(entry.dirName)
+      if (!existingProfile) return null
+
+      const existingState = existingProfile.latestPushState
+      // Never overwrite succeeded or exit-code-4 locked unknown with a lower-priority state
+      if (
+        existingState &&
+        (existingState.status === 'succeeded' || existingState.status === 'unknown') &&
+        params.pushState.status !== 'succeeded' &&
+        params.pushState.status !== 'unknown'
+      ) {
+        return existingProfile
+      }
+
+      const nextPushState: CandidatePushState = { ...params.pushState }
+      const nextEvaluations = existingProfile.evaluations.map((ev, idx) =>
+        idx === 0
+          ? {
+              ...ev,
+              pushState: mergeProfilePushState(ev.pushState, nextPushState) ?? nextPushState
+            }
+          : ev
+      )
+      const nowIso = new Date().toISOString()
+      const updatedProfile: TalentPoolCandidateProfile = {
+        ...existingProfile,
+        latestPushState: nextPushState,
+        evaluations: nextEvaluations,
+        updatedAt: nowIso
+      }
+      const candidateDir = path.join(this.getRootDir(), 'candidates', entry.dirName)
+      await atomicWriteJson0600(path.join(candidateDir, 'profile.json'), updatedProfile)
+      index.entries[matchedKey] = buildIndexEntryFromProfile(updatedProfile, entry.dirName)
+      await this.writeIndex(index)
+      return updatedProfile
     })
   }
 
@@ -3011,7 +3109,10 @@ export class TalentPoolStore {
           ? { greetedAccountLabel: existingProfile.greetedAccountLabel }
           : {}),
         ...(existingProfile?.contactMeta ? { contactMeta: existingProfile.contactMeta } : {}),
-        latestPushState: { ...latestEval.pushState },
+        latestPushState: mergeProfilePushState(
+          existingProfile?.latestPushState,
+          latestEval.pushState
+        ),
         evaluationCount: mergedEvaluations.length,
         evaluations: mergedEvaluations,
         hasOriginalResume,
@@ -3027,10 +3128,30 @@ export class TalentPoolStore {
       await atomicWriteJson0600(path.join(candidateDir, 'profile.json'), profile)
       index.entries[entryKey] = buildIndexEntryFromProfile(profile, dirName)
 
+      const hydratedAttachment: CandidateAttachment =
+        archivedAttachment.kind === 'original_attachment' && archivedAttachment.verified
+          ? {
+              kind: 'original_attachment',
+              verified: true,
+              localPath:
+                archivedAttachment.archivedPath ??
+                archivedAttachment.localPath ??
+                candidate.attachment.localPath ??
+                null,
+              sha256: archivedAttachment.sha256 ?? candidate.attachment.sha256 ?? null,
+              filename: archivedAttachment.filename ?? candidate.attachment.filename ?? null,
+              ...(archivedAttachment.reason !== undefined
+                ? { reason: archivedAttachment.reason }
+                : {})
+            }
+          : candidate.attachment
+
       enrichedCandidates.push({
         ...candidate,
         platform: candidatePlatform,
         ...(resolvedSourcingChannel ? { sourcingChannel: resolvedSourcingChannel } : {}),
+        attachment: hydratedAttachment,
+        pushState: profile.latestPushState ?? candidate.pushState,
         hasArchivedOriginalResume: hasOriginalResume,
         originalResumeSha256,
         originalResumeCharCount,
