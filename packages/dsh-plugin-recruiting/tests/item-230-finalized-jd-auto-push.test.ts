@@ -1029,7 +1029,12 @@ describe('Item #230: Finalized-JD Automatic Push to Zhiyu Screening', () => {
       hrWorkspace: dir,
       platformStateRoot: path.join(dir, 'state'),
       zhiyuOrigin: 'https://zhiyu.example.com',
-      fetchImpl: mockZhiyu.fetchImpl
+      fetchImpl: mockZhiyu.fetchImpl,
+      cliExecutor: async () => ({
+        exitCode: 0,
+        stdout: JSON.stringify({ ok: true, data: { ok: true } }),
+        stderr: ''
+      })
     })
     await seedZhiyuAuth(host.secretStore)
     await host.coordinator.syncFromBrowserSnapshot('boss', VALID_BOSS_SNAPSHOT)
@@ -1217,6 +1222,11 @@ describe('Item #230: Finalized-JD Automatic Push to Zhiyu Screening', () => {
       platformStateRoot: path.join(dir, 'state'),
       zhiyuOrigin: 'https://zhiyu.example.com',
       fetchImpl: wrappedFetch,
+      cliExecutor: async () => ({
+        exitCode: 0,
+        stdout: JSON.stringify({ ok: true, data: { ok: true } }),
+        stderr: ''
+      }),
       blockerWatcherOptions: {
         botsCacheDir,
         isDingTalkHmSession: (sid) => sid === 'sess-dingtalk-hm',
