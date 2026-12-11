@@ -144,6 +144,17 @@ export function isRecruitingBotRecord(bot: DshBotStoreRecord | null | undefined)
   return false
 }
 
+export function isDispatcherBotRecord(bot: DshBotStoreRecord | null | undefined): boolean {
+  if (!bot || isCommissionBotRecord(bot)) return false
+  const handle = String(bot.handle ?? '')
+    .trim()
+    .replace(/^@+/, '')
+    .toLowerCase()
+  if (handle === 'zp') return true
+  if (bot.role === 'primary' && isRecruitingBotRecord(bot)) return true
+  return false
+}
+
 export function classifyBotDomain(bot: DshBotStoreRecord | null | undefined): BotBusinessDomain {
   if (!bot) return 'unknown'
   if (isCommissionBotRecord(bot)) return 'commission'
@@ -313,6 +324,11 @@ export class BotsDomainResolver {
 
   isCommissionSession(sessionId: string | null | undefined): boolean {
     return this.resolveSessionDomain(sessionId) === 'commission'
+  }
+
+  isDispatcherSession(sessionId: string | null | undefined): boolean {
+    const bot = this.resolveBotForSession(sessionId)
+    return isDispatcherBotRecord(bot)
   }
 
   resolveTargetDomain(rawTarget: string | null | undefined): BotBusinessDomain {

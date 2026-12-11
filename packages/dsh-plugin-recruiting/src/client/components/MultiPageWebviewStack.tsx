@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react'
-import { ArrowLeft, ArrowRight, RotateCw, X } from 'lucide-react'
+import { ArrowLeft, ArrowRight, Maximize2, Minimize2, RotateCw, X } from 'lucide-react'
+import { formatWebviewZoomLabel } from '../lib/embedded-viewport-controls.js'
 import type { DesktopBrowserBridge, DesktopBrowserOpenRequestedPayload } from '../types.js'
 
 export const MAX_SUB_TABS = 6
@@ -16,6 +17,7 @@ export interface WebviewElementLike extends HTMLElement {
   reload?: () => void
   isLoading?: () => boolean
   loadURL?: (url: string) => Promise<void> | void
+  setZoomFactor?: (factor: number) => void
 }
 
 export interface MultiPageNavState {
@@ -140,11 +142,25 @@ function readSafeBool(fn?: () => boolean): boolean {
   }
 }
 
+function applySafeWebviewZoom(webview: WebviewElementLike | null, zoomFactor?: number): void {
+  if (!webview || typeof webview.setZoomFactor !== 'function') return
+  const normalized =
+    typeof zoomFactor === 'number' && Number.isFinite(zoomFactor) && zoomFactor > 0
+      ? zoomFactor
+      : 1
+  try {
+    webview.setZoomFactor(normalized)
+  } catch {
+    // Ignore when Electron guest webContents is not yet attached
+  }
+}
+
 interface ManagedWebviewLayerProps {
   readonly tab: TabEntry
   readonly partition: string
   readonly visible: boolean
   readonly isLocked: boolean
+  readonly zoomFactor?: number
   readonly browserBridge?: DesktopBrowserBridge | null
   readonly resolveInitialUrl: () => string
   readonly onWebviewAttached?: (webview: WebviewElementLike, lease: string) => (() => void) | void
@@ -160,6 +176,7 @@ function ManagedWebviewLayer({
   partition,
   visible,
   isLocked,
+  zoomFactor = 1,
   browserBridge,
   resolveInitialUrl,
   onWebviewAttached,
@@ -172,6 +189,8 @@ function ManagedWebviewLayer({
   const containerRef = useRef<HTMLDivElement | null>(null)
   const webviewRef = useRef<WebviewElementLike | null>(null)
   const isLockedRef = useRef(isLocked)
+  const zoomFactorRef = useRef(zoomFactor)
+  zoomFactorRef.current = zoomFactor
   const resolveInitialUrlRef = useRef(resolveInitialUrl)
   const onWebviewAttachedRef = useRef(onWebviewAttached)
   const onRuntimeUpdatedRef = useRef(onRuntimeUpdated)
@@ -199,6 +218,11 @@ function ManagedWebviewLayer({
       el.removeAttribute('inert')
     }
   }, [isLocked])
+
+  useEffect(() => {
+    zoomFactorRef.current = zoomFactor
+    applySafeWebviewZoom(webviewRef.current, zoomFactor)
+  }, [zoomFactor])
 
   useEffect(() => {
     if (!isElectronRenderer() || !browserBridge?.acquire) {
@@ -285,6 +309,7 @@ function ManagedWebviewLayer({
 
         const onDomReady = () => {
           if (!mounted) return
+          applySafeWebviewZoom(webview, zoomFactorRef.current)
           onRuntimeUpdatedRef.current(tab.id, { ready: true })
           if (tab.isPrimary) {
             onPrimaryStateChangeRef.current?.('ready', null)
@@ -295,6 +320,11 @@ function ManagedWebviewLayer({
           }
         }
 
+        const onDomReadyZoom = () => {
+          if (!mounted) return
+          applySafeWebviewZoom(webview, zoomFactorRef.current)
+        }
+
         const onDidNavigate = (ev: Event) => {
           const navEv = ev as Event & { url?: string; isMainFrame?: boolean }
           if (navEv.isMainFrame === false) return
@@ -302,6 +332,7 @@ function ManagedWebviewLayer({
         }
 
         const onDidFinishLoad = () => {
+          applySafeWebviewZoom(webview, zoomFactorRef.current)
           syncNavSnapshot(undefined, true)
         }
 
@@ -321,6 +352,7 @@ function ManagedWebviewLayer({
         }
 
         bindListener(webview, 'dom-ready', onDomReady, { once: true })
+        bindListener(webview, 'dom-ready', onDomReadyZoom)
         bindListener(webview, 'did-navigate', onDidNavigate)
         bindListener(webview, 'did-navigate-in-page', onDidNavigate)
         bindListener(webview, 'did-finish-load', onDidFinishLoad)
@@ -348,6 +380,7 @@ function ManagedWebviewLayer({
         container.replaceChildren(webview)
         mountedEl = webview
         webviewRef.current = webview
+        applySafeWebviewZoom(webview, zoomFactorRef.current)
         onRuntimeUpdatedRef.current(tab.id, {
           webview,
           lease: reservation.lease,
@@ -437,6 +470,7 @@ export interface MultiPageWebviewStackProps {
   readonly onNavStateChange?: (state: MultiPageNavState) => void
   readonly onHandleReady?: (handle: MultiPageWebviewHandle | null) => void
   readonly isLocked?: boolean
+  readonly zoomFactor?: number
   readonly shouldOpenInPlace?: (url: string) => boolean
   readonly renderFallback?: (info: {
     state: 'fallback' | 'error'
@@ -457,6 +491,7 @@ export function MultiPageWebviewStack({
   onNavStateChange,
   onHandleReady,
   isLocked = false,
+  zoomFactor = 1,
   shouldOpenInPlace,
   renderFallback,
   errorFallbackMessage,
@@ -782,6 +817,7 @@ export function MultiPageWebviewStack({
               partition={partition}
               visible={tab.id === activeTabId}
               isLocked={isLocked}
+              zoomFactor={zoomFactor}
               browserBridge={browserBridge}
               resolveInitialUrl={resolveInitialUrl}
               onWebviewAttached={tab.isPrimary ? onPrimaryWebviewAttached : undefined}
@@ -810,17 +846,29 @@ export interface WebviewNavControlsProps {
   readonly onGoBack: () => void
   readonly onGoForward: () => void
   readonly onReload: () => void
+  readonly zoomFactor?: number
+  readonly onCycleZoom?: () => void
+  readonly fullWidth?: boolean
+  readonly onToggleFullWidth?: () => void
 }
 
-/** Compact Back / Forward / Reload icon controls placed inline beside existing Home button (0px added height). */
+/** Compact Back / Forward / Reload + optional Zoom & Full-Width Focus controls (0px added height). */
 export function WebviewNavControls({
   testIdPrefix,
   navState,
   disabled = false,
   onGoBack,
   onGoForward,
-  onReload
+  onReload,
+  zoomFactor,
+  onCycleZoom,
+  fullWidth = false,
+  onToggleFullWidth
 }: WebviewNavControlsProps) {
+  const effectiveZoom = typeof zoomFactor === 'number' ? zoomFactor : 1
+  const zoomLabel = formatWebviewZoomLabel(effectiveZoom)
+  const isZoomed = Math.abs(effectiveZoom - 1) > 0.001
+
   return (
     <span className="inline-flex shrink-0 items-center gap-0.5">
       <button
@@ -853,6 +901,45 @@ export function WebviewNavControls({
       >
         <RotateCw className={`h-3 w-3 ${navState.isLoading ? 'animate-spin' : ''}`} />
       </button>
+      {onCycleZoom && (
+        <button
+          type="button"
+          data-testid={`${testIdPrefix}-zoom-btn`}
+          onClick={onCycleZoom}
+          title="切换页面缩放（小屏适配：100%/90%/85%/75%）"
+          className={`inline-flex h-[24px] shrink-0 items-center justify-center rounded-md border px-1.5 text-[11px] font-medium tabular-nums whitespace-nowrap transition-colors ${
+            isZoomed
+              ? 'border-accent-ai-border bg-accent-ai-soft text-accent-ai'
+              : 'border-border-default bg-bg-canvas text-text-secondary hover:bg-bg-hover hover:text-text-primary'
+          }`}
+        >
+          {zoomLabel}
+        </button>
+      )}
+      {onToggleFullWidth && (
+        <button
+          type="button"
+          data-testid={`${testIdPrefix}-fullwidth-btn`}
+          onClick={onToggleFullWidth}
+          title={
+            fullWidth
+              ? '恢复左侧 Bots 侧边栏'
+              : '收起左侧 Bots 侧边栏，进入全宽专注模式（+260px 小屏适配）'
+          }
+          className={`inline-flex h-[24px] shrink-0 items-center gap-1 rounded-md border px-2 text-[11px] font-medium whitespace-nowrap transition-colors ${
+            fullWidth
+              ? 'border-accent-ai-border bg-accent-ai-soft text-accent-ai'
+              : 'border-border-default bg-bg-canvas text-text-secondary hover:bg-bg-hover hover:text-text-primary'
+          }`}
+        >
+          {fullWidth ? (
+            <Minimize2 className="h-3 w-3 shrink-0" />
+          ) : (
+            <Maximize2 className="h-3 w-3 shrink-0" />
+          )}
+          <span>{fullWidth ? '恢复侧栏' : '全宽'}</span>
+        </button>
+      )}
     </span>
   )
 }

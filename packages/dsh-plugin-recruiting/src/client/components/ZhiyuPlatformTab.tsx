@@ -10,6 +10,10 @@ import {
   clearRememberedBrowserUrl,
   loadRememberedBrowserUrl
 } from '../lib/browser-tab-url-memory.js'
+import {
+  useEmbeddedFullWidth,
+  useWebviewZoomFactor
+} from '../lib/embedded-viewport-controls.js'
 import type { DesktopBrowserBridge, RecruitingApiClient } from '../types.js'
 import {
   EMPTY_MULTI_PAGE_NAV_STATE,
@@ -102,6 +106,8 @@ export function ZhiyuPlatformTab({
   const onAuthStatusChangedRef = useRef(onAuthStatusChanged)
   onAuthStatusChangedRef.current = onAuthStatusChanged
   const [navState, setNavState] = useState<MultiPageNavState>(EMPTY_MULTI_PAGE_NAV_STATE)
+  const { zoomFactor, cycleZoom } = useWebviewZoomFactor('zhiyu')
+  const { fullWidth, toggleFullWidth } = useEmbeddedFullWidth()
 
   useEffect(() => {
     const onChange = (next: SharedDeviceAuthState) => {
@@ -317,6 +323,10 @@ export function ZhiyuPlatformTab({
             onGoBack={() => stackHandleRef.current?.goBack()}
             onGoForward={() => stackHandleRef.current?.goForward()}
             onReload={() => stackHandleRef.current?.reload()}
+            zoomFactor={zoomFactor}
+            onCycleZoom={cycleZoom}
+            fullWidth={fullWidth}
+            onToggleFullWidth={toggleFullWidth}
           />
           <button
             type="button"
@@ -484,6 +494,7 @@ export function ZhiyuPlatformTab({
           onPrimaryWebviewAttached={handlePrimaryWebviewAttached}
           onNavStateChange={setNavState}
           onHandleReady={handleStackReady}
+          zoomFactor={zoomFactor}
           testIdPrefix="zhiyu"
           errorFallbackMessage="初始化知遇持久化浏览器失败"
           renderFallback={({ error }) => (

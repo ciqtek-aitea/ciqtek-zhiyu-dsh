@@ -29,7 +29,14 @@ const CHANNEL_EXCLUDED_HOST_RES: Readonly<Partial<Record<BrowserTabMemoryChannel
  * Supports optional file extensions such as `.aspx`, `.html`, `.htm`, `.jsp`, `.php`.
  */
 const GENERIC_EXCLUDED_SEGMENT_RE =
-  /(?:^|\/)(?:login|signin|sign-in|sign_in|logout|signout|passport|sso|oauth|oauth2|oidc|auth|authorize|callback|qrcode|qr-login|device|device-auth|activate|mainlogin|verify|verification|captcha|slider|verify-slider|geetest|security|safe|safecheck|risk|challenge|anti-spam|antispam|human-verify|check-human|block|blocked|forbidden|error|errors|400|401|403|404|500|502|503|504|not-found|notfound|unavailable|maintenance|expired)(?:\.[a-z0-9]+)?(?:\/|$)/i
+  /(?:^|\/)(?:login|signin|sign-in|sign_in|logout|signout|passport|sso|oauth|oauth2|oidc|auth|authorize|callback|cas|ticket|qrcode|qr-login|device|device-auth|activate|mainlogin|verify|verification|captcha|slider|verify-slider|geetest|security|safe|safecheck|risk|challenge|anti-spam|antispam|human-verify|check-human|block|blocked|forbidden|error|errors|400|401|403|404|500|502|503|504|not-found|notfound|unavailable|maintenance|expired)(?:\.[a-z0-9]+)?(?:\/|$)/i
+
+/**
+ * Explicit SSO/OAuth/CAS callback path patterns that carry ephemeral tickets/codes
+ * and must NEVER be persisted or restored across cold starts.
+ */
+const EPHEMERAL_AUTH_CALLBACK_PATH_RE =
+  /(?:^|\/)(?:sso|oauth|oauth2|oidc|callback|auth\/callback|login\/callback|passport\/login|cas\/login|ticket)(?:\.[a-z0-9]+)?(?:\/|$)/i
 
 const CHANNEL_EXCLUDED_SEGMENT_RES: Readonly<Partial<Record<BrowserTabMemoryChannel, RegExp>>> = {
   liepin: /(?:^|\/)account(?:\.[a-z0-9]+)?(?:\/|$)/i,
@@ -84,6 +91,7 @@ const SENSITIVE_PARAM_EXACT_SET = new Set<string>([
   'sign',
   'auth',
   'st',
+  'lt',
   'tgt'
 ])
 
@@ -195,7 +203,49 @@ export function hasSensitiveQueryParams(rawUrlOrParsed: string | URL): boolean {
     for (const [key, value] of hashParams.entries()) {
       if (isSensitiveParamEntry(key, value)) return true
     }
+  } else if (parsed.hash.includes('=')) {
+    const rawHashParams = parsed.hash.replace(/^#!?\/?/, '')
+    const hashParams = new URLSearchParams(rawHashParams)
+    for (const [key, value] of hashParams.entries()) {
+      if (isSensitiveParamEntry(key, value)) return true
+    }
   }
+
+  return false
+}
+
+/**
+ * Pure validator that detects ephemeral / one-time SSO, CAS, OAuth, or ticket callback URLs
+ * (e.g., Liepin `?ticket=...` that triggers `ticket无效` on next cold start).
+ *
+ * Returns `true` when the URL contains ephemeral auth query/hash parameters
+ * (`ticket`, `st`, `code`, `token`, `access_token`, `id_token`, `auth_token`, `sso_token`,
+ * `nonce`, `state`, `sig`, `signature`, `lt`, `cas_ticket`, etc.) or SSO/OAuth callback paths
+ * (`/sso`, `/oauth`, `/callback`, `/auth/callback`, `/login/callback`, `/passport/login`,
+ * `/cas/login`, `/ticket`).
+ */
+export function isEphemeralAuthCallbackUrl(
+  rawUrlOrParsed: string | URL | null | undefined
+): boolean {
+  if (!rawUrlOrParsed) return false
+  let parsed: URL
+  if (typeof rawUrlOrParsed === 'string') {
+    const trimmed = rawUrlOrParsed.trim()
+    if (!trimmed) return false
+    try {
+      parsed = new URL(trimmed)
+    } catch {
+      return false
+    }
+  } else {
+    parsed = rawUrlOrParsed
+  }
+
+  if (hasSensitiveQueryParams(parsed)) return true
+  if (EPHEMERAL_AUTH_CALLBACK_PATH_RE.test(parsed.pathname)) return true
+
+  const hashPath = parsed.hash.replace(/^#!?/, '').split('?')[0] || ''
+  if (hashPath && EPHEMERAL_AUTH_CALLBACK_PATH_RE.test(hashPath)) return true
 
   return false
 }
@@ -290,7 +340,7 @@ export function sanitizePersistableBrowserUrl(
     if (channelSegRe?.test(hashPath)) return null
   }
 
-  if (hasSensitiveQueryParams(parsed)) return null
+  if (isEphemeralAuthCallbackUrl(parsed)) return null
 
   return parsed.toString()
 }

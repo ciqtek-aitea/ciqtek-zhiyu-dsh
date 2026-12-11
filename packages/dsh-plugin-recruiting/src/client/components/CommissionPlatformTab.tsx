@@ -18,6 +18,10 @@ import {
   clearRememberedBrowserUrl,
   loadRememberedBrowserUrl
 } from '../lib/browser-tab-url-memory.js'
+import {
+  useEmbeddedFullWidth,
+  useWebviewZoomFactor
+} from '../lib/embedded-viewport-controls.js'
 import type { DesktopBrowserBridge, RecruitingApiClient } from '../types.js'
 import {
   EMPTY_MULTI_PAGE_NAV_STATE,
@@ -132,6 +136,8 @@ export function CommissionPlatformTab({
   const onStatusChangedRef = useRef(onStatusChanged)
   onStatusChangedRef.current = onStatusChanged
   const [navState, setNavState] = useState<MultiPageNavState>(EMPTY_MULTI_PAGE_NAV_STATE)
+  const { zoomFactor, cycleZoom } = useWebviewZoomFactor('commission')
+  const { fullWidth, toggleFullWidth } = useEmbeddedFullWidth()
 
   useEffect(() => {
     const onChange = (next: SharedCommissionAuthState) => {
@@ -363,6 +369,10 @@ export function CommissionPlatformTab({
             onGoBack={() => stackHandleRef.current?.goBack()}
             onGoForward={() => stackHandleRef.current?.goForward()}
             onReload={() => stackHandleRef.current?.reload()}
+            zoomFactor={zoomFactor}
+            onCycleZoom={cycleZoom}
+            fullWidth={fullWidth}
+            onToggleFullWidth={toggleFullWidth}
           />
           <button
             type="button"
@@ -615,6 +625,7 @@ export function CommissionPlatformTab({
           onNavStateChange={setNavState}
           onHandleReady={handleStackReady}
           shouldOpenInPlace={shouldOpenCommissionUrlInPlace}
+          zoomFactor={zoomFactor}
           testIdPrefix="commission"
           errorFallbackMessage="初始化销售提成中台独立持久化浏览器失败"
           renderFallback={({ error }) => (

@@ -1510,7 +1510,7 @@ export function ReviewWorkbench({
                       key={pid}
                       type="button"
                       onClick={() => setFilters((f) => ({ ...f, platform: pid, accountId: 'all' }))}
-                      className={`er-seg-btn ${filters.platform === pid ? 'is-active' : ''}`}
+                      className={`er-seg-btn whitespace-nowrap shrink-0 ${filters.platform === pid ? 'is-active' : ''}`}
                     >
                       {label}
                     </button>
@@ -1525,12 +1525,12 @@ export function ReviewWorkbench({
                     aria-label="按账号筛选候选人"
                     data-testid="review-account-filter"
                   >
-                    <span className="er-source-filter-label">账号</span>
+                    <span className="er-source-filter-label whitespace-nowrap shrink-0">账号</span>
                     <button
                       type="button"
                       data-testid="review-account-filter-all"
                       onClick={() => setFilters((f) => ({ ...f, accountId: 'all' }))}
-                      className={`er-source-filter-btn ${(filters.accountId ?? 'all') === 'all' ? 'is-active' : ''}`}
+                      className={`er-source-filter-btn whitespace-nowrap shrink-0 ${(filters.accountId ?? 'all') === 'all' ? 'is-active' : ''}`}
                     >
                       全部
                     </button>
@@ -1540,7 +1540,7 @@ export function ReviewWorkbench({
                         type="button"
                         data-testid={`review-account-filter-${acc.accountId}`}
                         onClick={() => setFilters((f) => ({ ...f, accountId: acc.accountId }))}
-                        className={`er-source-filter-btn ${filters.accountId === acc.accountId ? 'is-active' : ''}`}
+                        className={`er-source-filter-btn whitespace-nowrap shrink-0 ${filters.accountId === acc.accountId ? 'is-active' : ''}`}
                       >
                         {acc.label}
                       </button>
@@ -1548,9 +1548,14 @@ export function ReviewWorkbench({
                   </div>
                 )}
 
-                {/* Decision Pills + Original Attachment Toggle */}
+                {/* Row 3: AI Decision Filter Row (全部 | 推荐 | 待核 | 排除) */}
                 <div className="er-subfilter-row">
-                  <div className="er-decision-pills" role="group" aria-label="按 AI 结论筛选">
+                  <div
+                    className="er-decision-pills"
+                    role="group"
+                    aria-label="按 AI 结论筛选"
+                    data-testid="decision-filter-row"
+                  >
                     {(
                       [
                         ['all', '全部'],
@@ -1562,53 +1567,63 @@ export function ReviewWorkbench({
                       <button
                         key={dec}
                         type="button"
+                        data-testid={`decision-filter-${dec}`}
                         onClick={() => setFilters((f) => ({ ...f, decision: dec }))}
-                        className={`er-mini-pill ${filters.decision === dec ? 'is-active' : ''}`}
+                        className={`er-mini-pill whitespace-nowrap shrink-0 ${filters.decision === dec ? 'is-active' : ''}`}
                       >
                         {label}
                       </button>
                     ))}
                   </div>
+                </div>
 
-                  <div className="flex items-center gap-1" role="group" aria-label="按原件状态筛选">
-                    <button
-                      type="button"
-                      data-testid="att-filter-has"
-                      onClick={() =>
-                        setFilters((f) => {
-                          const next = f.attachmentFilter === 'has_attachment' ? 'all' : 'has_attachment'
-                          return {
+                {/* Compact Attachment Status Filter Row (原件：全部 | 有原件 | 仅在线) */}
+                <div
+                  className="er-source-filter-row"
+                  role="group"
+                  aria-label="按原件状态筛选"
+                  data-testid="attachment-filter-row"
+                >
+                  <span className="er-source-filter-label whitespace-nowrap shrink-0">原件</span>
+                  {(
+                    [
+                      ['all', '全部', 'att-filter-all', '显示全部候选人（含原件与仅在线简历）'],
+                      [
+                        'has_attachment',
+                        '有原件',
+                        'att-filter-has',
+                        '仅显示已核验本人附件原件的候选人'
+                      ],
+                      [
+                        'online_only',
+                        '仅在线',
+                        'att-filter-online',
+                        '仅显示暂未收到附件原件的在线简历候选人'
+                      ]
+                    ] as const
+                  ).map(([attKey, label, testId, title]) => {
+                    const effectiveAtt = filters.onlyWithAttachment
+                      ? 'has_attachment'
+                      : (filters.attachmentFilter ?? 'all')
+                    return (
+                      <button
+                        key={attKey}
+                        type="button"
+                        data-testid={testId}
+                        title={title}
+                        onClick={() =>
+                          setFilters((f) => ({
                             ...f,
-                            attachmentFilter: next,
-                            onlyWithAttachment: next === 'has_attachment'
-                          }
-                        })
-                      }
-                      title="仅显示已核验本人附件原件的候选人"
-                      className={`er-att-toggle ${filters.attachmentFilter === 'has_attachment' || filters.onlyWithAttachment ? 'is-active' : ''}`}
-                    >
-                      <Paperclip className="h-3 w-3" />
-                      <span>有原件</span>
-                    </button>
-                    <button
-                      type="button"
-                      data-testid="att-filter-online"
-                      onClick={() =>
-                        setFilters((f) => {
-                          const next = f.attachmentFilter === 'online_only' ? 'all' : 'online_only'
-                          return {
-                            ...f,
-                            attachmentFilter: next,
-                            onlyWithAttachment: false
-                          }
-                        })
-                      }
-                      title="仅显示暂未收到附件原件的在线简历候选人"
-                      className={`er-att-toggle ${filters.attachmentFilter === 'online_only' ? 'is-active' : ''}`}
-                    >
-                      <span>仅在线</span>
-                    </button>
-                  </div>
+                            attachmentFilter: attKey,
+                            onlyWithAttachment: attKey === 'has_attachment'
+                          }))
+                        }
+                        className={`er-source-filter-btn whitespace-nowrap shrink-0 ${effectiveAtt === attKey ? 'is-active' : ''}`}
+                      >
+                        {label}
+                      </button>
+                    )
+                  })}
                 </div>
 
                 {/* Compact Sourcing Channel Filter Row (推荐池 / 搜索 / 主动沟通) */}
@@ -1618,7 +1633,7 @@ export function ReviewWorkbench({
                   aria-label="按候选人来源筛选"
                   data-testid="source-channel-filter"
                 >
-                  <span className="er-source-filter-label">来源</span>
+                  <span className="er-source-filter-label whitespace-nowrap shrink-0">来源</span>
                   {(
                     [
                       ['all', '全部'],
@@ -1632,7 +1647,7 @@ export function ReviewWorkbench({
                       type="button"
                       data-testid={`source-filter-${srcKey}`}
                       onClick={() => setFilters((f) => ({ ...f, sourcingChannel: srcKey }))}
-                      className={`er-source-filter-btn ${(filters.sourcingChannel ?? 'all') === srcKey ? 'is-active' : ''}`}
+                      className={`er-source-filter-btn whitespace-nowrap shrink-0 ${(filters.sourcingChannel ?? 'all') === srcKey ? 'is-active' : ''}`}
                     >
                       {label}
                     </button>
@@ -1646,7 +1661,7 @@ export function ReviewWorkbench({
                   aria-label="按人工筛选"
                   data-testid="human-filter-row"
                 >
-                  <span className="er-source-filter-label">人工</span>
+                  <span className="er-source-filter-label whitespace-nowrap shrink-0">人工</span>
                   {(
                     [
                       ['all', '全部', humanFilterCounts.all],
@@ -1660,7 +1675,7 @@ export function ReviewWorkbench({
                       type="button"
                       data-testid={`human-filter-${hKey}`}
                       onClick={() => setFilters((f) => ({ ...f, humanFilter: hKey }))}
-                      className={`er-source-filter-btn ${(filters.humanFilter ?? 'all') === hKey ? 'is-active' : ''}`}
+                      className={`er-source-filter-btn whitespace-nowrap shrink-0 ${(filters.humanFilter ?? 'all') === hKey ? 'is-active' : ''}`}
                     >
                       {label}
                       {hKey !== 'all' && count > 0 ? ` ${count}` : ''}

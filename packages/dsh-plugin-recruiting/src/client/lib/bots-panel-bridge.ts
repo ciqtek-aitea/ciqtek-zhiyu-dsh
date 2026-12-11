@@ -24,6 +24,25 @@ import {
   type DesktopBrowserBridge,
   type RecruitingApiClient
 } from '../types.js'
+import {
+  applyEmbeddedFullWidthToPanel,
+  BOTS_PANEL_FULLWIDTH_ATTR,
+  BOTS_RAIL_COLLAPSED_ATTR,
+  getEmbeddedFullWidth,
+  setEmbeddedFullWidth,
+  subscribeEmbeddedFullWidth,
+  toggleEmbeddedFullWidth
+} from './embedded-viewport-controls.js'
+
+export {
+  applyEmbeddedFullWidthToPanel,
+  BOTS_PANEL_FULLWIDTH_ATTR,
+  BOTS_RAIL_COLLAPSED_ATTR,
+  getEmbeddedFullWidth,
+  setEmbeddedFullWidth,
+  subscribeEmbeddedFullWidth,
+  toggleEmbeddedFullWidth
+}
 
 export const BOTS_PANEL_SELECTOR = '[data-dsh-bots-panel]'
 export const BOTS_RAIL_SELECTOR = '[data-dsh-bots-rail]'
@@ -2501,6 +2520,21 @@ export function installBotsPanelCalibrationBridge(
     }
   }
 
+  const syncFullWidthDom = () => {
+    const allowFullWidth =
+      overlayState.activeView !== 'none' && overlayState.activeView !== 'calibration'
+    const effective = allowFullWidth && getEmbeddedFullWidth()
+    if (!allowFullWidth && getEmbeddedFullWidth()) {
+      setEmbeddedFullWidth(false)
+    }
+    applyEmbeddedFullWidthToPanel(mountedPanel, mountedRail, effective)
+  }
+
+  const unsubscribeFullWidth = subscribeEmbeddedFullWidth(() => {
+    if (disposed) return
+    syncFullWidthDom()
+  })
+
   const setActiveView = (nextView: EmbeddedRecruitingView, zhiyuBatchId: string | null = null) => {
     const normalizedBatchId =
       nextView === 'zhiyu' && typeof zhiyuBatchId === 'string' && zhiyuBatchId.trim().length > 0
@@ -2515,6 +2549,14 @@ export function installBotsPanelCalibrationBridge(
       zhiyuBatchNonce
     }
     const isOpen = nextView !== 'none'
+    if (nextView === 'none' || nextView === 'calibration') {
+      if (getEmbeddedFullWidth()) {
+        setEmbeddedFullWidth(false)
+      }
+      applyEmbeddedFullWidthToPanel(mountedPanel, mountedRail, false)
+    } else {
+      syncFullWidthDom()
+    }
     if (overlayDiv) {
       applyOverlayHostVisibility(overlayDiv, isOpen)
     }
@@ -2542,6 +2584,10 @@ export function installBotsPanelCalibrationBridge(
   }
 
   const unmountFromPanel = () => {
+    applyEmbeddedFullWidthToPanel(mountedPanel, mountedRail, false)
+    if (getEmbeddedFullWidth()) {
+      setEmbeddedFullWidth(false)
+    }
     if (mountedRail && railClickListener) {
       mountedRail.removeEventListener('click', railClickListener, true)
     }
@@ -2639,6 +2685,7 @@ export function installBotsPanelCalibrationBridge(
       syncNewBotCommissionTemplateChip()
       renderBlockerAlertsUi()
       applyBotsPanelWindowDrag(panel, rail)
+      syncFullWidthDom()
       return
     }
     unmountFromPanel()
@@ -2647,6 +2694,7 @@ export function installBotsPanelCalibrationBridge(
     mountedNav = nav
     mountedContentPane = contentPane
     applyBotsPanelWindowDrag(panel, rail)
+    syncFullWidthDom()
 
     // 1. Inject 6 recruiting tiles (`校准台`, `知遇`, `猎聘`, `BOSS`, `智联`, `51job`) into the 2×4 grid
     for (const spec of SUITE_TILE_SPECS) {
@@ -3194,6 +3242,7 @@ export function installBotsPanelCalibrationBridge(
 
   return () => {
     disposed = true
+    unsubscribeFullWidth()
     window.removeEventListener('focus', handleWindowFocusOrVisible)
     document.removeEventListener('visibilitychange', handleWindowFocusOrVisible)
     observer?.disconnect()

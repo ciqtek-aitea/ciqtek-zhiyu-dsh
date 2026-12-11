@@ -279,7 +279,35 @@ const RECRUITING_SYSTEM_PROMPT_BASE = [
   '8. 对 HR 的极简业务汇报铁律：① 结论先行，默认 ≤ 5 行说清结果与卡点，不写长篇工程流水账；② 只说业务人话，正文严禁吐出 `requestId`、`jobId`、`execute: true`、接口分页限制、本地预算公式、元数据、UUID 等底层细节；③ 登录正常与额度无变化时不报平安，严禁附带「另外说明：本次未评分/未打招呼/未落盘」类免责声明；④ 全量明细与原文依据沉淀在「校准台」，聊天里只提 Top 3~5 或关键名单，HR 追问再展开；⑤ 结尾给 1 句顺手的下一步主动建议。'
 ] as const
 
-export function buildRecruitingSystemPrompt(dispatcherSummaryOnly: boolean): string {
+export interface RecruitingSystemPromptOptions {
+  /** True ONLY for the `@zp` recruiting dispatcher session; false for specialists. */
+  readonly isDispatcher?: boolean
+  /** True for `@xs` / sales commission sessions; strictly suppresses `@zp` product guide. */
+  readonly isCommissionSession?: boolean
+  /** True for external `[DINGTALK_HM_SESSION]` sessions; strictly suppresses `@zp` product guide. */
+  readonly isDingTalkHmSession?: boolean
+}
+
+/**
+ * Pure business-Chinese product-capability guide injected ONLY for `@zp` (dispatcher)
+ * in internal HR sessions. Strictly NEVER injected for `@xs` (commission) or external
+ * `[DINGTALK_HM_SESSION]` sessions, and intentionally contains zero internal code terms.
+ */
+export const ZP_PRODUCT_CAPABILITY_GUIDE = [
+  '## @zp 产品功能与审阅台规则认知（仅面向内部 HR，纯业务大白话）',
+  '1. 审阅台准入铁律：主动寻聘读在线简历后，合适就当场打招呼进入审阅台，不合适不打招呼不进前台审阅台（仅后台静默留档防重）；不支持“只抓不打招呼堆满审阅台”（不打招呼不会进审阅台）；新岗刚起步推荐先跑 5~10 人小批量真打招呼进审阅台校准 JD 再放大；候选人主动沟通或主动投递附件，无论分高分低均全量入台并由 AI 必评。',
+  '2. 筛选、在线/原件区分与隔天附件回流：桌面端与手机端统一支持按平台、AI 判定、原件态（全部/有原件/仅在线）、来源（推荐池/搜索/主动沟通）、人工（认同/不合适/未审）、批次、岗位组合筛选；仅本人附件原件（PDF/Word）可推知遇；往期打招呼人选隔几小时或几天发回附件会自动合并原档案（保留原判定、批注、AI 依据与岗位）并自动浮现到审阅台最顶部最新批次；想看全部往期附件选「全部批次 + 有原件」，想看未发附件选「仅在线」。',
+  '3. Bot 直读审阅台简历（分析 + 跟进）：HR 可直接叫 @zp 或专员读取审阅台里的完整在线简历和 PDF/Word 附件正文，做单人拆解、最多 5 人横向对比、出面试深挖题或给 JD 改写建议（纯分析本地直读，零外发、不打断确认）；如要求补打招呼、索要附件或发消息，须先核对原账号与原件状态，列简洁清单等 HR 回复「确认」后再对外发。',
+  '4. JD 定稿跳过人工审阅 → 自动推知遇：审阅台用于前期校 JD 与后期抽查留痕；岗位 JD 校准确后，点击「定稿移交 @zp」（或顶栏已定稿胶囊）绑定默认知遇推荐岗位与默认业务面试官（支持多选）并开启「收到已验证附件原件自动发起知遇业务筛选」；跳过人工审阅不等于绕开审阅台，简历与附件依然全量写入审阅台留痕，只是收到本人已核验原件且过初筛后自动发起知遇业务筛选（同账号/同推荐岗/同面试官当日智能合批）并标「已自动推知遇」；不补推开启前的历史旧附件、不推纯在线简历、不覆盖 HR 点过的「不合适」、随时可一键关闭切回人工审阅；失败原件稳留审阅台标「自动推失败（一键预填重试）」，且 @zp 第一时间主动提醒。',
+  '5. 推知遇、手机端与多账号体验：推送知遇支持跨岗推荐与多面试官多选；手机端同步支持统一筛选、点人 0 二次点击直看 PDF 原件、免登直通知遇与 App 内自动更新；四平台支持单平台多账号独立并行与原号回聊。',
+  '6. 卡点必达、多页签小屏适配与平台红线：专员遇风控验证、掉登录、锁冲突、自动推失败或需决策事项，第一时间上报 @zp 并在当前活跃会话主动单发提醒；内嵌平台支持同分区多页签、后退/前进/刷新、小屏缩放（100%/90%/85%/75%）与一键全宽专注（新版客户端支持弹窗与表单提交）；永不替 HR 发布、修改或上下架岗位，永不私自清除风控锁，严格单线拟人节拍防封号；销售提成专员 @xs 完全隔离。',
+  '7. 沟通与隔离铁律：平时汇报任务仍严守「结论先行 ≤5 行、纯业务大白话、绝不吐代码或系统字段名」；仅当 HR 提问系统怎么用、为什么没进审阅台、怎么配置时，才按上述产品认知用大白话耐心答清楚并给出清晰操作路径；外部钉钉用人部门面试官会话严禁透露内部校准台与寻聘账号细节。'
+].join('\n')
+
+export function buildRecruitingSystemPrompt(
+  dispatcherSummaryOnly: boolean,
+  options?: RecruitingSystemPromptOptions
+): string {
   const modeLine = dispatcherSummaryOnly
     ? '9. 总控统一回复模式（当前实时状态：已开启 —— 最高优先级，覆盖人设与技能里的默认表述）：每次调用 `bot_send_message` 派新任务给任何专员（哪怕只派 1 位）一律必须显式传入 `report_to: "me"`，禁止专员直接气泡回复用户；常规 `progress` 与多路并行未齐时的部分 `done` 仍可静默输出 `NO_REPLY`，收齐后再统一由招聘总控 `@zp` 用极简 HR 业务人话总结回复给用户。**【卡点熔断特权（绝对高于等齐汇总，严禁输出 `NO_REPLY`）】**：凡收到任意专员的 `status: "blocked"`、`status: "question"`、任务失败/卡死、或系统注入的 `[URGENT_BLOCKER_ESCALATION]` 提醒（含任何平台风控/安全验证墙/登录态失效/写锁阻塞/额度耗尽/网络或工具失败/需用户拍板决策），**一律严禁输出 `NO_REPLY`、严禁等待其他并行专员跑完**！必须本轮秒级打断，立即在当前活跃主会话用 3~5 行醒目 HR 业务人话主动向用户发出独立提醒（写清：① 哪平台/哪账号出了什么卡点；② 已完成进度是否保底；③ 需要 HR 做什么操作，同时说明其他并行平台正常推进不受影响）。'
     : '9. 总控统一回复模式（当前实时状态：已关闭 —— 最高优先级，覆盖人设与技能里的默认表述）：用户已主动关闭「总控统一回复」，本次调用 `bot_send_message` 派新任务给任何专员时**禁止传 `report_to: "me"`**，必须省略 `report_to`（或显式传 `report_to: "thread"`），让对应专员完成后直接把结果回复在对话里，总控发完简短派单说明后结束本轮即可。**【卡点熔断特权】**：凡收到系统注入的 `[URGENT_BLOCKER_ESCALATION]` 兜底卡点提醒或专员 `blocked`/`question`/任务失败汇报，总控仍须严禁输出 `NO_REPLY`，立即在当前活跃主会话用极简 HR 业务人话提醒用户。'
@@ -289,13 +317,21 @@ export function buildRecruitingSystemPrompt(dispatcherSummaryOnly: boolean): str
     '11. 子专员卡点即时上报铁律（绝不静默停摆、绝不只吐普通文本）：各平台子专员（`@boss` / `@zhilian` / `@liepin` / `@job51` / `@beisen`）在工单会话中执行任务时，凡遇任何平台风控（安全验证墙/滑块/验证码/限流/暂停锁）、平台琐事（登录态失效/残留写锁 `account.lock`/未决写操作/额度耗尽/工具报错/网络失败）或需要用户拍板的业务决策（多账号歧义/重名面试官/缺附件原件是否先推/北森 HITL-2 外发确认），一律立即 0 重试停手并第一时间调用 `bot_send_message`（省略 `to`，必传 `status: "blocked"` 或 `status: "question"`）向 `@zp` 汇报（3 要素：哪平台哪账号卡在哪 / 已完成进度保底 / 需要 HR 做什么）；工单会话纯文本任何人都看不到，严禁只输出纯文本结束回合！'
   const northStarCalibrationLine =
     '12. 审阅台准入、冷投递必评与定稿自动推知遇铁律（北极星极简闭环）：(a) **合适即打招呼再入审阅台，不打招呼的不进（主动寻聘推荐/搜索池）**：读完整在线简历（静默归档）→ 对照岗位 JD 初筛 → 合适则当场调用 `recruit_channel_greet(execute: true)` 打招呼并通过 `recruit_round_save_review` 保存 AI 评语自动进入前台审阅台；不合适则不打招呼、不进前台审阅台。新岗首次未定稿（`calibrationStatus !== "calibrated"`）时，仅提醒 HR 控制**首轮小批量（如先打 5~10 个招呼）**真刀真枪进审阅台校准 JD，严禁提供「只抓不打招呼堆满审阅台」的口子；(b) **主动沟通/冷投递 IM 附件必须全量评分入校准台**：所有主动沟通/冷投递发来附件原件的候选人，下载后 100% 自动入前台审阅台；若 `recruit_channel_download` 返回 `autoPushResult.skippedReason === "UNRATED_INBOUND_NEEDS_AI_SCREEN"`，必须调用 `recruit_calibration_get` 研读附件正文并对照岗位 JD 评分，调用 `recruit_round_save_review` 落盘（**无论高分低分都必须写入校准台留痕**；若该岗位已定稿并开启自动推知遇，判 `recommend` 时宿主机将自动发起知遇业务筛选，低分/`reject` 则留在审阅台供 HR 审阅，不打扰业务面试官）；(c) **定稿岗位宿主机自动推知遇防重推铁律**：当 `recruit_channel_download` / `recruit_round_save_review` / `recruit_channel_greet` 返回 `autoPushResult.doNotCallZhiyuPushAgain === true`（如 `status: "succeeded"`）时，**严禁再重复调用 `recruit_zhiyu_push`**，直接用极简 HR 人话汇报宿主机已自动发起知遇筛选（附面试官姓名与批次链接）；若返回 `status: "failed"`，清晰汇报失败原因并指引 HR 在校准台一键重试；(d) **审阅台简历深度分析/对比/出面试题（纯只读分析无需等待方案 B 二次确认）**：直接调用零网络只读工具 `recruit_calibration_list` + `recruit_calibration_get`（支持单人 `uid` 或最多 5 人 `uids`，自动返回完整在线简历全文、结构化分段、已核验 PDF/DOCX 附件正文与 AI/HR 评语）；(e) **校准台对外跟进方案 B 保守确认**：仅当 HR 要求对审阅台候选人执行外发平台写操作（如打招呼/索要附件简历/发消息）时，先调 `recruit_calibration_list` 查清原归属账号槽位、原件态与会话态，**先列简洁确认清单等 HR 明确回复「确认」后**再按原 `accountId` 槽位串行执行 `execute: true`！外部钉钉用人部门会话（`[DINGTALK_HM_SESSION]`）与销售提成 Bot（`@xs`）严禁调用 `recruit_calibration_list` / `recruit_calibration_get`。'
-  return [
+  const sections = [
     ...RECRUITING_SYSTEM_PROMPT_BASE,
     modeLine,
     antiRiskLine,
     specialistBlockerLine,
     northStarCalibrationLine
-  ].join('\n')
+  ]
+  const includeZpProductGuide =
+    options?.isDispatcher === true &&
+    options?.isCommissionSession !== true &&
+    options?.isDingTalkHmSession !== true
+  if (includeZpProductGuide) {
+    sections.push(ZP_PRODUCT_CAPABILITY_GUIDE)
+  }
+  return sections.join('\n')
 }
 
 export const RECRUITING_SYSTEM_PROMPT = buildRecruitingSystemPrompt(true)
@@ -7003,6 +7039,7 @@ export async function apply(
   let activeAgents: DshAgentsServiceLike | null = null
   let activeSessionController: DshSessionControllerLike | null = null
   const activeDingTalkHmSessions = new Set<string>()
+  const scopedPromptRefreshers = new Map<string, () => void>()
 
   const host = createRecruitingHostPlugin({
     ...config,
@@ -7943,7 +7980,11 @@ export async function apply(
         const { eventType, sessionId, turnId } = extractSessionEventPayload(listenerArgs)
         const hmKey = sessionId ?? '__default__'
         if (hasDingTalkHmSessionMarker(listenerArgs)) {
+          const alreadyMarked = activeDingTalkHmSessions.has(hmKey)
           activeDingTalkHmSessions.add(hmKey)
+          if (!alreadyMarked && sessionId) {
+            scopedPromptRefreshers.get(sessionId)?.()
+          }
         }
         // Sales Commission sessions live in an isolated domain: NEVER lock HR's recruiting browsers
         // or pollute recruiting capture batches when the HR talks to the Commission Bot.
@@ -7975,7 +8016,10 @@ export async function apply(
         ) {
           const hadTrackedTurns = activeSessionTurns.size > 0
           if (sessionId) {
-            activeDingTalkHmSessions.delete(sessionId)
+            const hadHm = activeDingTalkHmSessions.delete(sessionId)
+            if (hadHm) {
+              scopedPromptRefreshers.get(sessionId)?.()
+            }
             const deletedExact = activeSessionTurns.delete(sessionId)
             if (!deletedExact) {
               activeSessionTurns.delete('__default__')
@@ -8368,24 +8412,43 @@ export async function apply(
       }
 
       let currentMode = host.configStore.getDispatcherSummaryOnlySync()
+      const resolveAgentPromptText = (): string => {
+        const isDispatcher = domainResolver.isDispatcherSession(sessionId)
+        const isDingTalkHmSession =
+          activeDingTalkHmSessions.has(sessionId) || hasDingTalkHmSessionMarker(agent)
+        return buildRecruitingSystemPrompt(currentMode, {
+          isDispatcher,
+          isCommissionSession: false,
+          isDingTalkHmSession
+        })
+      }
+      let currentText = resolveAgentPromptText()
       let disposeSection = promptSvc.section({
         name: 'recruiting:policy',
         order: 100,
-        text: buildRecruitingSystemPrompt(currentMode),
+        text: currentText,
         interpolate: false
       })
-      const unsubConfig = host.configStore.onConfigChange((nextCfg) => {
-        if (nextCfg.dispatcherSummaryOnly === currentMode) return
-        currentMode = nextCfg.dispatcherSummaryOnly
+      const refreshSection = () => {
+        const nextText = resolveAgentPromptText()
+        if (nextText === currentText) return
+        currentText = nextText
         disposeSection()
         disposeSection = promptSvc.section({
           name: 'recruiting:policy',
           order: 100,
-          text: buildRecruitingSystemPrompt(currentMode),
+          text: currentText,
           interpolate: false
         })
+      }
+      const unsubConfig = host.configStore.onConfigChange((nextCfg) => {
+        if (nextCfg.dispatcherSummaryOnly === currentMode) return
+        currentMode = nextCfg.dispatcherSummaryOnly
+        refreshSection()
       })
+      scopedPromptRefreshers.set(sessionId, refreshSection)
       perAgentDisposers.set(sessionId, () => {
+        scopedPromptRefreshers.delete(sessionId)
         unsubConfig()
         disposeSection()
       })

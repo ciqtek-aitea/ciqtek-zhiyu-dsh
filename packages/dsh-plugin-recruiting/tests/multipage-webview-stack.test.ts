@@ -274,6 +274,7 @@ class FakeElement extends FakeNode {
   goBack?: ReturnType<typeof vi.fn>
   goForward?: ReturnType<typeof vi.fn>
   clearHistory?: ReturnType<typeof vi.fn>
+  setZoomFactor?: ReturnType<typeof vi.fn>
   isLoading?: () => boolean
 
   constructor(tagName: string, ownerDocument: FakeDocument, namespaceURI = 'http://www.w3.org/1999/xhtml') {
@@ -318,6 +319,7 @@ class FakeElement extends FakeNode {
         return Promise.resolve()
       })
       this.reload = vi.fn()
+      this.setZoomFactor = vi.fn()
       this.getURL = () => this.currentUrl
       this.getTitle = () => this.currentTitle
       this.canGoBack = () => this.historyIndex > 0
@@ -1075,11 +1077,76 @@ describe('MultiPageWebviewStack & 7-platform multi-page navigation', () => {
       expect(mountContainer!.querySelector(`[data-testid="${prefix}-back-btn"]`)).not.toBeNull()
       expect(mountContainer!.querySelector(`[data-testid="${prefix}-forward-btn"]`)).not.toBeNull()
       expect(mountContainer!.querySelector(`[data-testid="${prefix}-reload-btn"]`)).not.toBeNull()
+      expect(mountContainer!.querySelector(`[data-testid="${prefix}-zoom-btn"]`)).not.toBeNull()
+      expect(mountContainer!.querySelector(`[data-testid="${prefix}-fullwidth-btn"]`)).not.toBeNull()
       await act(async () => {
         root!.unmount()
         await flushMicrotasks()
       })
       root = null
     }
+  })
+
+  it('applies setZoomFactor on mount, dom-ready, did-finish-load, and zoomFactor change across primary and sub-tabs', async () => {
+    const { bridge, emitOpenRequested } = createInteractiveBrowserBridge()
+    await act(async () => {
+      root = createRoot(mountContainer as unknown as Element)
+      root.render(
+        createElement(MultiPageWebviewStack, {
+          partition: 'persist:dsh-recruit-liepin',
+          primaryTabLabel: '猎聘主页面',
+          browserBridge: bridge,
+          resolveInitialUrl: () => 'https://lpt.liepin.com/recommend',
+          zoomFactor: 0.85,
+          testIdPrefix: 'liepin'
+        })
+      )
+      await flushMicrotasks()
+    })
+
+    const primaryWv = fakeWin.document.createdWebviews[0]!
+    expect(primaryWv.setZoomFactor).toHaveBeenCalledWith(0.85)
+
+    primaryWv.setZoomFactor!.mockClear()
+    await act(async () => {
+      primaryWv.dispatchEvent(new FakeEvent('dom-ready'))
+      await flushMicrotasks()
+    })
+    expect(primaryWv.setZoomFactor).toHaveBeenCalledWith(0.85)
+
+    primaryWv.setZoomFactor!.mockClear()
+    await act(async () => {
+      primaryWv.dispatchEvent(new FakeEvent('did-finish-load'))
+      await flushMicrotasks()
+    })
+    expect(primaryWv.setZoomFactor).toHaveBeenCalledWith(0.85)
+
+    // Open a sub-tab -> zoom applies to sub-tab as well
+    await act(async () => {
+      emitOpenRequested('lease-1', 'https://lpt.liepin.com/resume/238')
+      await flushMicrotasks()
+    })
+    expect(fakeWin.document.createdWebviews).toHaveLength(2)
+    const subWv = fakeWin.document.createdWebviews[1]!
+    expect(subWv.setZoomFactor).toHaveBeenCalledWith(0.85)
+
+    // Update zoomFactor prop -> BOTH primary and sub-tab update immediately
+    primaryWv.setZoomFactor!.mockClear()
+    subWv.setZoomFactor!.mockClear()
+    await act(async () => {
+      root!.render(
+        createElement(MultiPageWebviewStack, {
+          partition: 'persist:dsh-recruit-liepin',
+          primaryTabLabel: '猎聘主页面',
+          browserBridge: bridge,
+          resolveInitialUrl: () => 'https://lpt.liepin.com/recommend',
+          zoomFactor: 0.75,
+          testIdPrefix: 'liepin'
+        })
+      )
+      await flushMicrotasks()
+    })
+    expect(primaryWv.setZoomFactor).toHaveBeenCalledWith(0.75)
+    expect(subWv.setZoomFactor).toHaveBeenCalledWith(0.75)
   })
 })

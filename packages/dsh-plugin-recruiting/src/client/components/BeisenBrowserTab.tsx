@@ -19,6 +19,10 @@ import {
   type WebviewNavigationEventLike
 } from '../lib/channel-auto-sync.js'
 import {
+  useEmbeddedFullWidth,
+  useWebviewZoomFactor
+} from '../lib/embedded-viewport-controls.js'
+import {
   parseBeisenStatusSsePayload,
   type DesktopBrowserBridge,
   type RecruitingApiClient
@@ -393,6 +397,8 @@ export function BeisenBrowserTab({
   const [sseDegraded, setSseDegraded] = useState(false)
   const [webviewState, setWebviewState] = useState<'idle' | 'ready' | 'fallback' | 'error'>('idle')
   const [navState, setNavState] = useState<MultiPageNavState>(EMPTY_MULTI_PAGE_NAV_STATE)
+  const { zoomFactor, cycleZoom } = useWebviewZoomFactor('beisen')
+  const { fullWidth, toggleFullWidth } = useEmbeddedFullWidth()
 
   const stackHandleRef = useRef<MultiPageWebviewHandle | null>(null)
   const leaseRef = useRef<string | null>(null)
@@ -783,6 +789,10 @@ export function BeisenBrowserTab({
             onGoBack={() => stackHandleRef.current?.goBack()}
             onGoForward={() => stackHandleRef.current?.goForward()}
             onReload={() => stackHandleRef.current?.reload()}
+            zoomFactor={zoomFactor}
+            onCycleZoom={cycleZoom}
+            fullWidth={fullWidth}
+            onToggleFullWidth={toggleFullWidth}
           />
 
           <button
@@ -913,6 +923,7 @@ export function BeisenBrowserTab({
           onNavStateChange={setNavState}
           onHandleReady={handleStackReady}
           isLocked={isBusy}
+          zoomFactor={zoomFactor}
           testIdPrefix="beisen"
           errorFallbackMessage="初始化北森持久化浏览器失败"
           renderFallback={({ error }) => (

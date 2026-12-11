@@ -52,6 +52,13 @@ import {
   type LiepinAutoSyncHandle
 } from '../lib/channel-auto-sync.js'
 import { controlStateLabel, formatElapsedTimer } from '../lib/review-utils.js'
+import {
+  cycleWebviewZoomFactor,
+  loadWebviewZoomFactor,
+  saveWebviewZoomFactor,
+  useEmbeddedFullWidth,
+  type WebviewZoomFactor
+} from '../lib/embedded-viewport-controls.js'
 import type { DesktopBrowserBridge, RecruitingApiClient } from '../types.js'
 import {
   EMPTY_MULTI_PAGE_NAV_STATE,
@@ -97,6 +104,7 @@ interface PersistentChannelWebviewPaneProps {
   visible: boolean
   status?: ChannelSessionStatus
   isAiLocked: boolean
+  zoomFactor?: number
   modeSwitching: boolean
   nowMs: number
   browserBridge?: DesktopBrowserBridge | null
@@ -119,6 +127,7 @@ function PersistentChannelWebviewPane({
   visible,
   status,
   isAiLocked,
+  zoomFactor = 1,
   modeSwitching,
   nowMs,
   browserBridge,
@@ -341,6 +350,7 @@ function PersistentChannelWebviewPane({
         onNavStateChange={handleNavStateChange}
         onHandleReady={handleStackReady}
         isLocked={isAiLocked}
+        zoomFactor={zoomFactor}
         testIdPrefix={stackTestIdPrefix}
         errorFallbackMessage={`初始化${descriptor.label}持久化浏览器失败`}
         renderFallback={({ error }) => (
@@ -551,6 +561,20 @@ export function ChannelBrowserTab({
   const [navStateBySlot, setNavStateBySlot] = useState<Partial<Record<ChannelSlotKey, MultiPageNavState>>>(
     {}
   )
+  const [zoomByPlatform, setZoomByPlatform] = useState<Record<PlatformId, WebviewZoomFactor>>(() => ({
+    liepin: loadWebviewZoomFactor('liepin'),
+    boss: loadWebviewZoomFactor('boss'),
+    zhilian: loadWebviewZoomFactor('zhilian'),
+    '51job': loadWebviewZoomFactor('51job')
+  }))
+  const { fullWidth, toggleFullWidth } = useEmbeddedFullWidth()
+  const handleCyclePlatformZoom = useCallback(() => {
+    setZoomByPlatform((prev) => {
+      const next = cycleWebviewZoomFactor(prev[activePlatform] ?? 1)
+      const saved = saveWebviewZoomFactor(activePlatform, next)
+      return { ...prev, [activePlatform]: saved }
+    })
+  }, [activePlatform])
   const [nowMs, setNowMs] = useState(() => Date.now())
 
   // Lightweight inline slot CRUD states
@@ -1422,6 +1446,10 @@ export function ChannelBrowserTab({
             onGoBack={() => paneActionsRef.current[activeSlotKey]?.goBack()}
             onGoForward={() => paneActionsRef.current[activeSlotKey]?.goForward()}
             onReload={() => paneActionsRef.current[activeSlotKey]?.reload()}
+            zoomFactor={zoomByPlatform[activePlatform]}
+            onCycleZoom={handleCyclePlatformZoom}
+            fullWidth={fullWidth}
+            onToggleFullWidth={toggleFullWidth}
           />
 
           <button
@@ -1900,6 +1928,7 @@ export function ChannelBrowserTab({
                 visible={activePlatform === ch.platform && activeAccountId === slot.accountId}
                 status={st}
                 isAiLocked={isSlotLocked(st)}
+                zoomFactor={zoomByPlatform[ch.platform]}
                 modeSwitching={modeSwitching}
                 nowMs={nowMs}
                 browserBridge={browserBridge}
