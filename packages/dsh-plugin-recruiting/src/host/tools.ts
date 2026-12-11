@@ -2826,11 +2826,12 @@ export function createRecruitingToolRegistry(
                   readFirstNonEmptyString(rawInp, ['candidateRef']) ||
                   currentDetail?.profile.candidateRef ||
                   undefined
+                const rawLatestJobKey = currentDetail?.profile.latestJobKey?.trim() || ''
                 const hydrateJobId =
-                  resolvedJobKey ||
-                  currentDetail?.profile.latestJobKey ||
-                  currentDetail?.originalResume?.jobId ||
-                  undefined
+                  (resolvedJobKey && !resolvedJobKey.includes(':') ? resolvedJobKey : undefined) ||
+                  currentDetail?.originalResume?.jobId?.trim() ||
+                  currentDetail?.profile.contactMeta?.jobId?.trim() ||
+                  (rawLatestJobKey && !rawLatestJobKey.includes(':') ? rawLatestJobKey : undefined)
 
                 // Step A: Hydrate unlocked `resume-view` (omitting `roundId` to bypass stale pre-unlock SQLite cache)
                 try {

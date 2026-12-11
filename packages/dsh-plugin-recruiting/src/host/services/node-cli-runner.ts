@@ -7305,37 +7305,14 @@ export class NodeCliRunner {
     const shouldExecute = params.execute !== false
     const effectiveRequestId =
       params.requestId?.trim() || (shouldExecute ? `exp_${randomUUID()}` : undefined)
-    const inputPayload: Record<string, unknown> = {
-      format,
-      ...(params.candidateRef?.trim() ? { candidateRef: params.candidateRef.trim() } : {}),
-      ...(params.resumeId?.trim() ? { resumeId: params.resumeId.trim() } : {}),
-      ...(params.jobId?.trim() ? { jobId: params.jobId.trim() } : {}),
-      ...(params.applyId?.trim() ? { applyId: params.applyId.trim() } : {}),
-      ...(effectiveRequestId ? { requestId: effectiveRequestId } : {})
-    }
-    const buildArgs = (inputFile?: string): string[] => {
-      const args = ['export-online-resume', '--format', format]
-      if (inputFile) {
-        args.push('--input', inputFile)
-      } else {
-        if (params.candidateRef?.trim()) args.push('--candidate-ref', params.candidateRef.trim())
-        if (params.resumeId?.trim()) args.push('--resume-id', params.resumeId.trim())
-        if (params.jobId?.trim()) args.push('--job-id', params.jobId.trim())
-        if (effectiveRequestId) args.push('--request-id', effectiveRequestId)
-      }
-      if (shouldExecute) args.push('--execute')
-      return args
-    }
-    if (params.applyId?.trim()) {
-      return withTempJsonInputFile('dsh-lp-export', inputPayload, (filePath) =>
-        this.runChannelCommand<Record<string, unknown>>('liepin', buildArgs(filePath), {
-          workspaceDir: params.workspaceDir,
-          timeoutMs: this.resolvePlatformTimeoutMs('liepin', 60_000),
-          signal: params.signal
-        })
-      )
-    }
-    return this.runChannelCommand<Record<string, unknown>>('liepin', buildArgs(), {
+    const args = ['export-online-resume', '--format', format]
+    if (params.candidateRef?.trim()) args.push('--candidate-ref', params.candidateRef.trim())
+    if (params.resumeId?.trim()) args.push('--resume-id', params.resumeId.trim())
+    if (params.jobId?.trim()) args.push('--job-id', params.jobId.trim())
+    if (params.applyId?.trim()) args.push('--apply-id', params.applyId.trim())
+    if (effectiveRequestId) args.push('--request-id', effectiveRequestId)
+    if (shouldExecute) args.push('--execute')
+    return this.runChannelCommand<Record<string, unknown>>('liepin', args, {
       workspaceDir: params.workspaceDir,
       timeoutMs: this.resolvePlatformTimeoutMs('liepin', 60_000),
       signal: params.signal

@@ -1489,10 +1489,11 @@ export function createRecruitingHttpRouter(
             detail.originalResume?.resumeId?.trim() ||
             detail.profile.resumeId?.trim() ||
             undefined
+          const rawLatestJobKey = detail.profile.latestJobKey?.trim() || ''
           const jobId =
-            detail.profile.latestJobKey?.trim() ||
             detail.originalResume?.jobId?.trim() ||
-            undefined
+            detail.profile.contactMeta?.jobId?.trim() ||
+            (rawLatestJobKey && !rawLatestJobKey.includes(':') ? rawLatestJobKey : undefined)
           if (!candidateRef && !resumeId) {
             return jsonError(
               400,
@@ -1509,18 +1510,32 @@ export function createRecruitingHttpRouter(
             liepinSlots[0] ??
             null
           const workspaceDir = matchedSlot?.workspaceDir || configStore.getHrWorkspace()
-          const runExport = () =>
-            deps.cliRunner!.exportLiepinOnlineResume({
-              candidateRef,
-              resumeId,
-              jobId,
-              format: requestedFormat,
-              workspaceDir
-            })
-          const cliRes =
-            matchedSlot && typeof deps.cliRunner.runWithAccountSlot === 'function'
-              ? await deps.cliRunner.runWithAccountSlot(matchedSlot, runExport)
-              : await runExport()
+          const execWithSlot = (opts: {
+            candidateRef?: string
+            resumeId?: string
+            jobId?: string
+          }) => {
+            const runExport = () =>
+              deps.cliRunner!.exportLiepinOnlineResume({
+                ...opts,
+                format: requestedFormat,
+                workspaceDir
+              })
+            return matchedSlot && typeof deps.cliRunner!.runWithAccountSlot === 'function'
+              ? deps.cliRunner!.runWithAccountSlot(matchedSlot, runExport)
+              : runExport()
+          }
+          let cliRes = await execWithSlot({ candidateRef, resumeId, jobId })
+          if (
+            !cliRes.ok &&
+            candidateRef &&
+            resumeId &&
+            (cliRes.errorCode === 'CANDIDATE_NOT_FOUND' ||
+              cliRes.errorCode === 'CANDIDATE_SCOPE_MISMATCH' ||
+              cliRes.errorCode === 'CANDIDATE_JOB_MISMATCH')
+          ) {
+            cliRes = await execWithSlot({ resumeId, jobId })
+          }
           if (!cliRes.ok || !cliRes.data) {
             const code = cliRes.errorCode || 'ONLINE_EXPORT_FAILED'
             const status = code === 'LIEPIN_ONLINE_EXPORT_UNAVAILABLE' ? 409 : 502
