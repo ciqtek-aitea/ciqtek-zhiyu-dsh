@@ -279,10 +279,11 @@ describe('4-platform strict CLI flag & contract alignment', () => {
     const origEnv = process.env.BOSS_SESSION_CACHE
     delete process.env.BOSS_SESSION_CACHE
     let capturedEnv: NodeJS.ProcessEnv | null = null
+    const tempHrWorkspace = await fs.mkdtemp(path.join(os.tmpdir(), 'dsh-boss-env-'))
     try {
       const runner = new NodeCliRunner({
         recruitingSkillsPath: '/tmp/mock-skills',
-        hrWorkspace: await fs.mkdtemp(path.join(os.tmpdir(), 'dsh-boss-env-')),
+        hrWorkspace: tempHrWorkspace,
         executor: async ({ env }) => {
           capturedEnv = env
           return { exitCode: 0, stdout: JSON.stringify({ ok: true, data: {} }), stderr: '' }
@@ -304,6 +305,7 @@ describe('4-platform strict CLI flag & contract alignment', () => {
         expect(capturedEnv?.BOSS_SESSION_CACHE).toBeUndefined()
       }
     } finally {
+      await fs.rm(tempHrWorkspace, { recursive: true, force: true }).catch(() => undefined)
       if (origEnv !== undefined) process.env.BOSS_SESSION_CACHE = origEnv
     }
   })

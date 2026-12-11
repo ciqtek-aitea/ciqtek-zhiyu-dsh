@@ -199,6 +199,7 @@ describe('Sourcing Channel Tagging, Unassigned Calibration & Task-Scoped Batch S
 
     const coordinator = new ChannelSessionCoordinator({
       liepinSessionPath: path.join(dir, 'sessions', 'liepin.json'),
+      platformStateRoot: path.join(dir, 'state'),
       hrWorkspace: dir,
       protocolClients: { liepin: cliRunner }
     })
@@ -382,7 +383,10 @@ describe('Sourcing Channel Tagging, Unassigned Calibration & Task-Scoped Batch S
 
     const coordinator = new ChannelSessionCoordinator({
       liepinSessionPath: path.join(dir, 'sessions', 'liepin.json'),
-      zhilianSessionPath: path.join(dir, 'sessions', 'zhilian.json'),
+      platformSessionPaths: {
+        zhilian: path.join(dir, 'sessions', 'zhilian.json')
+      },
+      platformStateRoot: path.join(dir, 'state'),
       hrWorkspace: dir,
       protocolClients: { liepin: cliRunner, zhilian: cliRunner }
     })

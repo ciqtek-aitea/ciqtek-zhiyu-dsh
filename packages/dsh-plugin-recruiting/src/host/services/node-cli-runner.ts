@@ -733,16 +733,33 @@ export function expandHomeDir(filePath: string): string {
   return trimmed
 }
 
-export function defaultPlatformSessionPath(platform: PlatformId): string {
+export interface DefaultPlatformSessionPathOptions {
+  homeDir?: string
+  stateBaseDir?: string
+}
+
+export function defaultPlatformStateRoot(homeDir?: string): string {
+  const baseHome = homeDir ? path.resolve(expandHomeDir(homeDir)) : os.homedir()
+  return path.join(baseHome, '.local', 'state')
+}
+
+export function defaultPlatformSessionPath(
+  platform: PlatformId,
+  options?: DefaultPlatformSessionPathOptions
+): string {
+  const baseHome = options?.homeDir ? path.resolve(expandHomeDir(options.homeDir)) : os.homedir()
+  const stateBase = options?.stateBaseDir
+    ? path.resolve(expandHomeDir(options.stateBaseDir))
+    : path.join(baseHome, '.local', 'state')
   switch (platform) {
     case 'liepin':
-      return path.join(os.homedir(), '.local', 'share', 'recruiting-skills', 'sessions', 'liepin.json')
+      return path.join(baseHome, '.local', 'share', 'recruiting-skills', 'sessions', 'liepin.json')
     case 'boss':
-      return path.join(os.homedir(), '.local', 'state', 'boss-operations', 'session.json')
+      return path.join(stateBase, 'boss-operations', 'session.json')
     case 'zhilian':
-      return path.join(os.homedir(), '.local', 'state', 'zhilian-operations', 'session.json')
+      return path.join(stateBase, 'zhilian-operations', 'session.json')
     case '51job':
-      return path.join(os.homedir(), '.local', 'share', 'recruiting-skills', 'sessions', '51job.json')
+      return path.join(baseHome, '.local', 'share', 'recruiting-skills', 'sessions', '51job.json')
   }
 }
 

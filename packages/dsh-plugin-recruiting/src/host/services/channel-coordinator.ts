@@ -895,22 +895,30 @@ export class ChannelSessionCoordinator {
   private readonly activeTaskByPlatform = new Map<ChannelSlotKey, PlatformActiveTaskLease>()
 
   constructor(options: ChannelCoordinatorOptions) {
+    this.platformStateRoot = options.platformStateRoot
+      ? path.resolve(expandHomeDir(options.platformStateRoot))
+      : null
+    const defaultSessionOpts = this.platformStateRoot
+      ? { stateBaseDir: this.platformStateRoot }
+      : undefined
     this.liepinSessionPath = options.liepinSessionPath
     this.platformSessionPaths.set(
       makeChannelSlotKey('liepin', DEFAULT_ACCOUNT_SLOT_ID),
-      options.liepinSessionPath
+      options.platformSessionPaths?.liepin ?? options.liepinSessionPath
     )
     this.platformSessionPaths.set(
       makeChannelSlotKey('boss', DEFAULT_ACCOUNT_SLOT_ID),
-      options.platformSessionPaths?.boss ?? defaultPlatformSessionPath('boss')
+      options.platformSessionPaths?.boss ?? defaultPlatformSessionPath('boss', defaultSessionOpts)
     )
     this.platformSessionPaths.set(
       makeChannelSlotKey('zhilian', DEFAULT_ACCOUNT_SLOT_ID),
-      options.platformSessionPaths?.zhilian ?? defaultPlatformSessionPath('zhilian')
+      options.platformSessionPaths?.zhilian ??
+        defaultPlatformSessionPath('zhilian', defaultSessionOpts)
     )
     this.platformSessionPaths.set(
       makeChannelSlotKey('51job', DEFAULT_ACCOUNT_SLOT_ID),
-      options.platformSessionPaths?.['51job'] ?? defaultPlatformSessionPath('51job')
+      options.platformSessionPaths?.['51job'] ??
+        defaultPlatformSessionPath('51job', defaultSessionOpts)
     )
     this.hrWorkspace = options.hrWorkspace ? path.resolve(expandHomeDir(options.hrWorkspace)) : null
     this.recruitingSkillsPath = options.recruitingSkillsPath
@@ -925,9 +933,6 @@ export class ChannelSessionCoordinator {
       typeof options.whoamiRetryDelayMs === 'number' && options.whoamiRetryDelayMs >= 0
         ? options.whoamiRetryDelayMs
         : DEFAULT_WHOAMI_RETRY_DELAY_MS
-    this.platformStateRoot = options.platformStateRoot
-      ? path.resolve(expandHomeDir(options.platformStateRoot))
-      : null
     this.onPlatformSessionPathUpdated = options.onPlatformSessionPathUpdated
     this.onPlatformMutexQueued = options.onPlatformMutexQueued
     this.protocolClientFactory = options.protocolClientFactory
@@ -945,7 +950,8 @@ export class ChannelSessionCoordinator {
         partition: descriptor.partition,
         workspaceDir: this.hrWorkspace ?? '',
         sessionPath:
-          this.platformSessionPaths.get(slotKey) ?? defaultPlatformSessionPath(descriptor.platform),
+          this.platformSessionPaths.get(slotKey) ??
+          defaultPlatformSessionPath(descriptor.platform, defaultSessionOpts),
         stateRoot: undefined
       }
       this.slots.set(slotKey, defaultSlot)
@@ -1213,7 +1219,10 @@ export class ChannelSessionCoordinator {
     return (
       this.platformSessionPaths.get(slotKey) ??
       slot?.sessionPath ??
-      defaultPlatformSessionPath(platform)
+      defaultPlatformSessionPath(
+        platform,
+        this.platformStateRoot ? { stateBaseDir: this.platformStateRoot } : undefined
+      )
     )
   }
 
@@ -1263,7 +1272,12 @@ export class ChannelSessionCoordinator {
     }
     pushCandidate(this.getPlatformSessionPath(slotKey))
     if (slotId === DEFAULT_ACCOUNT_SLOT_ID) {
-      pushCandidate(defaultPlatformSessionPath(platform))
+      pushCandidate(
+        defaultPlatformSessionPath(
+          platform,
+          this.platformStateRoot ? { stateBaseDir: this.platformStateRoot } : undefined
+        )
+      )
     }
 
     for (const candidatePath of candidatePaths) {

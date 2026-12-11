@@ -336,6 +336,7 @@ describe('Multi-Platform Unified Tools, TalentPool Isolation, JobPrompts Sync, a
     const host = createRecruitingHostPlugin({
       hrWorkspace: dir,
       liepinSessionPath: path.join(sessionsDir, 'liepin.json'),
+      platformStateRoot: path.join(dir, 'state'),
       platformSessionPaths: {
         boss: path.join(sessionsDir, 'boss.json'),
         zhilian: path.join(sessionsDir, 'zhilian.json'),
@@ -820,6 +821,7 @@ describe('Post-Sync Auto Workspace Init & Account Binding (BOSS / Zhilian / 51jo
     const host = createRecruitingHostPlugin({
       hrWorkspace,
       recruitingSkillsPath: fakeSkillsDir,
+      platformStateRoot: path.join(dir, 'state'),
       platformSessionPaths: { boss: bossSessionPath },
       cliExecutor
     })
@@ -968,6 +970,7 @@ describe('Post-Sync Auto Workspace Init & Account Binding (BOSS / Zhilian / 51jo
 
     const host = createRecruitingHostPlugin({
       hrWorkspace,
+      platformStateRoot: path.join(dir, 'state'),
       platformSessionPaths: { zhilian: zlSessionPath },
       cliExecutor
     })
@@ -1147,6 +1150,10 @@ describe('Post-Sync Auto Workspace Init & Account Binding (BOSS / Zhilian / 51jo
 
     const host = createRecruitingHostPlugin({
       hrWorkspace,
+      platformStateRoot: path.join(dir, 'state'),
+      platformSessionPaths: {
+        '51job': path.join(dir, 'sessions', '51job-default.json')
+      },
       skip51jobTokenExchange: true,
       cliExecutor
     })
@@ -1274,7 +1281,13 @@ describe('Post-Sync Auto Workspace Init & Account Binding (BOSS / Zhilian / 51jo
 
     const host = createRecruitingHostPlugin({
       hrWorkspace: dir,
-      platformSessionPaths: { boss: bossSessionPath },
+      liepinSessionPath: path.join(dir, 'liepin-session.json'),
+      platformStateRoot: path.join(dir, 'state'),
+      platformSessionPaths: {
+        boss: bossSessionPath,
+        zhilian: path.join(dir, 'zhilian-session.json'),
+        '51job': path.join(dir, '51job-session.json')
+      },
       cliExecutor
     })
 
@@ -1435,6 +1448,7 @@ describe('Post-Sync Auto Workspace Init & Account Binding (BOSS / Zhilian / 51jo
 
     const host = createRecruitingHostPlugin({
       hrWorkspace: dir,
+      platformStateRoot: path.join(dir, 'state'),
       platformSessionPaths: { zhilian: path.join(dir, 'zhilian.json') },
       cliExecutor: async ({ args }) => {
         const cmd = args[1]

@@ -462,6 +462,7 @@ describe('Item #144 Anti-Risk Hardening (Hold Bypass Guard + Env + Per-Platform 
     const coordinator = new ChannelSessionCoordinator({
       liepinSessionPath: path.join(dir, 'liepin.json'),
       platformSessionPaths: { zhilian: path.join(dir, 'zhilian.json') },
+      platformStateRoot: path.join(dir, 'state'),
       hrWorkspace: dir,
       whoamiRetryDelayMs: 0,
       protocolClients: {
@@ -598,6 +599,12 @@ describe('Item #144 Anti-Risk Hardening (Hold Bypass Guard + Env + Per-Platform 
     await applyHostPlugin(fakeCtx, {
       hrWorkspace: dir,
       liepinSessionPath: path.join(dir, 'liepin.json'),
+      platformStateRoot: path.join(dir, 'state'),
+      platformSessionPaths: {
+        boss: path.join(dir, 'boss.json'),
+        zhilian: path.join(dir, 'zhilian.json'),
+        '51job': path.join(dir, '51job.json')
+      },
       recruitingSkillsPath: path.join(dir, 'skills'),
       skipStartupHydration: true,
       verifyStartupSessionsLive: false,
@@ -1143,6 +1150,7 @@ describe('Item #144 Anti-Risk Hardening (Hold Bypass Guard + Env + Per-Platform 
     const coordinator = new ChannelSessionCoordinator({
       liepinSessionPath: path.join(dir, 'liepin.json'),
       platformSessionPaths: { boss: path.join(dir, 'boss.json') },
+      platformStateRoot: path.join(dir, 'state'),
       whoamiRetryDelayMs: 0,
       onPlatformMutexQueued: (evt) => queuedEvents.push(evt),
       protocolClients: {

@@ -46,6 +46,8 @@ export interface ConfigStoreOptions {
   defaultLiepinSessionPath?: string
   /** Optional override for ~/.local/state (used in tests/evals to isolate slot state roots). */
   platformStateRoot?: string
+  /** Optional overrides for primary default-slot session paths (used in tests/evals). */
+  platformSessionPaths?: Partial<Record<PlatformId, string>>
 }
 
 const ALL_PLATFORMS: readonly PlatformId[] = ['liepin', 'boss', 'zhilian', '51job']
@@ -92,6 +94,7 @@ export class ConfigStore {
   private readonly defaultRecruitingSkillsPath: string
   private readonly defaultLiepinSessionPath: string
   private readonly platformStateRoot?: string
+  private readonly platformSessionPaths?: Partial<Record<PlatformId, string>>
   private readonly watchers = new Map<string, fsSync.FSWatcher>()
   private readonly debounceTimers = new Map<string, NodeJS.Timeout>()
   private readonly roundListeners = new Set<RoundChangeListener>()
@@ -110,6 +113,9 @@ export class ConfigStore {
       path.join(os.homedir(), '.local', 'share', 'recruiting-skills', 'sessions', 'liepin.json')
     this.platformStateRoot = options.platformStateRoot
       ? path.resolve(options.platformStateRoot)
+      : undefined
+    this.platformSessionPaths = options.platformSessionPaths
+      ? { ...options.platformSessionPaths }
       : undefined
     this.hydrateCachedPreferencesSync()
   }
@@ -294,6 +300,7 @@ export class ConfigStore {
     const partition = buildChannelSlotPartition(platform, accountId)
     const slotKey = makeChannelSlotKey(platform, accountId)
     if (isPrimary) {
+      const explicitSessionPath = this.platformSessionPaths?.[platform]
       return {
         platform,
         accountId: DEFAULT_ACCOUNT_SLOT_ID,
@@ -304,10 +311,14 @@ export class ConfigStore {
         createdAt: slot.createdAt,
         partition,
         workspaceDir: config.hrWorkspace,
-        sessionPath:
-          platform === 'liepin'
+        sessionPath: explicitSessionPath
+          ? path.resolve(explicitSessionPath)
+          : platform === 'liepin'
             ? config.liepinSessionPath
-            : defaultPlatformSessionPath(platform),
+            : defaultPlatformSessionPath(
+                platform,
+                this.platformStateRoot ? { stateBaseDir: this.platformStateRoot } : undefined
+              ),
         stateRoot: undefined
       }
     }

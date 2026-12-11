@@ -29,7 +29,11 @@ import {
 } from './services/job-prompt-generator.js'
 import { JobPromptStore } from './services/job-prompt-store.js'
 import { MobileRelayService } from './services/mobile-relay-service.js'
-import { NodeCliRunner, type CommandExecutor } from './services/node-cli-runner.js'
+import {
+  NodeCliRunner,
+  defaultPlatformSessionPath,
+  type CommandExecutor
+} from './services/node-cli-runner.js'
 import { RecruitingMobileBridge } from './services/recruiting-mobile-bridge.js'
 import { SecretStore, type SecretStoreOptions } from './services/secret-store.js'
 import { TalentPoolStore } from './services/talent-pool-store.js'
@@ -70,6 +74,8 @@ export interface CreateRecruitingHostPluginOptions {
   recruitingSkillsPath?: string
   liepinSessionPath?: string
   platformSessionPaths?: Partial<Record<'liepin' | 'boss' | 'zhilian' | '51job', string>>
+  /** Optional override for ~/.local/state (used in tests/evals to isolate platform & slot state roots). */
+  platformStateRoot?: string
   zhiyuOrigin?: string
   nodeBinaryPath?: string
   minReadIntervalMs?: number
@@ -126,10 +132,20 @@ export interface RecruitingHostPlugin {
 export function createRecruitingHostPlugin(
   options: CreateRecruitingHostPluginOptions = {}
 ): RecruitingHostPlugin {
+  const effectivePlatformSessionPaths = options.platformStateRoot
+    ? {
+        boss: defaultPlatformSessionPath('boss', { stateBaseDir: options.platformStateRoot }),
+        zhilian: defaultPlatformSessionPath('zhilian', { stateBaseDir: options.platformStateRoot }),
+        ...(options.platformSessionPaths ?? {})
+      }
+    : options.platformSessionPaths
+
   const configStore = new ConfigStore({
     hrWorkspace: options.hrWorkspace,
     defaultRecruitingSkillsPath: options.recruitingSkillsPath,
-    defaultLiepinSessionPath: options.liepinSessionPath
+    defaultLiepinSessionPath: options.liepinSessionPath,
+    platformStateRoot: options.platformStateRoot,
+    platformSessionPaths: effectivePlatformSessionPaths
   })
 
   const defaults = configStore.createDefaultConfig()
@@ -147,14 +163,15 @@ export function createRecruitingHostPlugin(
     recruitingSkillsPath: options.recruitingSkillsPath ?? defaults.recruitingSkillsPath,
     hrWorkspace: configStore.getHrWorkspace(),
     sessionFilePath: options.liepinSessionPath ?? defaults.liepinSessionPath,
-    platformSessionPaths: options.platformSessionPaths,
+    platformSessionPaths: effectivePlatformSessionPaths,
     minReadIntervalMs: options.minReadIntervalMs ?? 0,
     executor: options.cliExecutor
   })
 
   const coordinator = new ChannelSessionCoordinator({
     liepinSessionPath: options.liepinSessionPath ?? defaults.liepinSessionPath,
-    platformSessionPaths: options.platformSessionPaths,
+    platformSessionPaths: effectivePlatformSessionPaths,
+    platformStateRoot: options.platformStateRoot,
     hrWorkspace: configStore.getHrWorkspace(),
     recruitingSkillsPath: options.recruitingSkillsPath ?? defaults.recruitingSkillsPath,
     forbiddenRoots: options.forbiddenRoots,

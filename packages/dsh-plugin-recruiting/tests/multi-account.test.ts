@@ -47,6 +47,21 @@ async function makeTempDir(prefix = 'dsh-multi-account-'): Promise<string> {
   return dir
 }
 
+function makeIsolatedPluginPaths(dir: string) {
+  const stateRoot = path.join(dir, 'state')
+  const sessionsDir = path.join(dir, 'sessions')
+  return {
+    liepinSessionPath: path.join(sessionsDir, 'liepin.json'),
+    platformStateRoot: stateRoot,
+    platformSessionPaths: {
+      liepin: path.join(sessionsDir, 'liepin.json'),
+      boss: path.join(stateRoot, 'boss-operations', 'session.json'),
+      zhilian: path.join(stateRoot, 'zhilian-operations', 'session.json'),
+      '51job': path.join(sessionsDir, '51job.json')
+    }
+  }
+}
+
 afterEach(async () => {
   while (tempDirs.length > 0) {
     const dir = tempDirs.pop()!
@@ -217,6 +232,7 @@ describe('M3: Slot CRUD HTTP API, DUPLICATE_PLATFORM_ACCOUNT, AccountResolver & 
     const plugin = createRecruitingHostPlugin({
       hrWorkspace: dir,
       recruitingSkillsPath: skillsDir,
+      ...makeIsolatedPluginPaths(dir),
       secretStoreOptions: { mode: 'memory' },
       cliExecutor: async ({ args }) => {
         if (args[0] === '-v') return { exitCode: 0, stdout: 'v24.14.1', stderr: '' }
@@ -361,6 +377,7 @@ describe('M3: Slot CRUD HTTP API, DUPLICATE_PLATFORM_ACCOUNT, AccountResolver & 
     const plugin = createRecruitingHostPlugin({
       hrWorkspace: dir,
       recruitingSkillsPath: skillsDir,
+      ...makeIsolatedPluginPaths(dir),
       secretStoreOptions: { mode: 'memory' },
       cliExecutor: async ({ args }) => {
         if (args[0] === '-v') return { exitCode: 0, stdout: 'v24.14.1', stderr: '' }
@@ -476,6 +493,7 @@ describe('M3: Slot CRUD HTTP API, DUPLICATE_PLATFORM_ACCOUNT, AccountResolver & 
     const plugin = createRecruitingHostPlugin({
       hrWorkspace: dir,
       recruitingSkillsPath: skillsDir,
+      ...makeIsolatedPluginPaths(dir),
       secretStoreOptions: { mode: 'memory' },
       cliExecutor: async ({ args, env }) => {
         if (args[0] === '-v') return { exitCode: 0, stdout: 'v24.14.1', stderr: '' }
@@ -581,6 +599,7 @@ describe('M3: Slot CRUD HTTP API, DUPLICATE_PLATFORM_ACCOUNT, AccountResolver & 
     const plugin = createRecruitingHostPlugin({
       hrWorkspace: dir,
       recruitingSkillsPath: skillsDir,
+      ...makeIsolatedPluginPaths(dir),
       secretStoreOptions: { mode: 'memory' },
       fetchImpl: async (input, init) => {
         const url = String(input)
@@ -690,7 +709,13 @@ describe('M3: Slot CRUD HTTP API, DUPLICATE_PLATFORM_ACCOUNT, AccountResolver & 
 describe('Plan A: Per-Account Independent JD Isolation (Backend JobPromptStore & Frontend calibration-utils)', () => {
   it('isolates same-titled "销售经理" jobs across boss:default (陈锦) and boss:slot-2 (陈帆) during live sync, upsert, resolveForJob, and calibration row aggregation', async () => {
     const dir = await makeTempDir()
-    const configStore = new ConfigStore({ hrWorkspace: dir })
+    const isolated = makeIsolatedPluginPaths(dir)
+    const configStore = new ConfigStore({
+      hrWorkspace: dir,
+      defaultLiepinSessionPath: isolated.liepinSessionPath,
+      platformStateRoot: isolated.platformStateRoot,
+      platformSessionPaths: isolated.platformSessionPaths
+    })
     await configStore.addChannelAccountSlot('boss', { accountId: 'slot-2', label: '陈帆' })
     const jobPromptStore = new JobPromptStore({ configStore })
 
@@ -821,7 +846,13 @@ describe('Plan A: Per-Account Independent JD Isolation (Backend JobPromptStore &
 describe('M3 & M4: TalentPoolStore multi-workspace ledgers, bots-panel-bridge, URL memory & review labels', () => {
   it('isolates secondary account pool keys and hydrates Liepin SQLite ledgers from both primary and secondary slot workspaces', async () => {
     const dir = await makeTempDir()
-    const configStore = new ConfigStore({ hrWorkspace: dir })
+    const isolated = makeIsolatedPluginPaths(dir)
+    const configStore = new ConfigStore({
+      hrWorkspace: dir,
+      defaultLiepinSessionPath: isolated.liepinSessionPath,
+      platformStateRoot: isolated.platformStateRoot,
+      platformSessionPaths: isolated.platformSessionPaths
+    })
     const slot2 = await configStore.addChannelAccountSlot('liepin', {
       accountId: 'slot-2',
       label: '猎聘副号'

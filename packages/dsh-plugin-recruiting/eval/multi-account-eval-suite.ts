@@ -85,6 +85,21 @@ function makeFakeCookieSnapshot(platform: PlatformId, token: string) {
   }
 }
 
+function makeIsolatedEvalPaths(dir: string) {
+  const stateRoot = path.join(dir, 'state')
+  const sessionsDir = path.join(dir, 'sessions')
+  return {
+    liepinSessionPath: path.join(sessionsDir, 'liepin.json'),
+    platformStateRoot: stateRoot,
+    platformSessionPaths: {
+      liepin: path.join(sessionsDir, 'liepin.json'),
+      boss: path.join(stateRoot, 'boss-operations', 'session.json'),
+      zhilian: path.join(stateRoot, 'zhilian-operations', 'session.json'),
+      '51job': path.join(sessionsDir, '51job.json')
+    }
+  }
+}
+
 /* E-MA-01: Legacy single-account zero-loss migration */
 async function runEma01(): Promise<MultiAccountEvalCaseResult> {
   const started = Date.now()
@@ -92,7 +107,12 @@ async function runEma01(): Promise<MultiAccountEvalCaseResult> {
     const capturedEnvs: Array<Record<string, string | undefined>> = []
     const host = createRecruitingHostPlugin({
       hrWorkspace: path.join(dir, 'hr-ws'),
+      ...makeIsolatedEvalPaths(dir),
       liepinSessionPath: path.join(dir, 'legacy-liepin.json'),
+      platformSessionPaths: {
+        ...makeIsolatedEvalPaths(dir).platformSessionPaths,
+        liepin: path.join(dir, 'legacy-liepin.json')
+      },
       recruitingSkillsPath: path.join(dir, 'skills'),
       cliExecutor: async (req) => {
         capturedEnvs.push({ ...(req.env ?? {}) })
@@ -208,6 +228,7 @@ async function runEma03(): Promise<MultiAccountEvalCaseResult> {
     const host = createRecruitingHostPlugin({
       hrWorkspace: path.join(dir, 'hr-ws'),
       recruitingSkillsPath: path.join(dir, 'skills'),
+      ...makeIsolatedEvalPaths(dir),
       cliExecutor: async (req): Promise<CommandExecutionResult> => {
         const isSlot2 = Boolean(req.env?.[RECRUITING_STATE_ROOT_ENV])
         if (req.args.includes('whoami')) {
@@ -301,6 +322,7 @@ async function runEma04(): Promise<MultiAccountEvalCaseResult> {
     const host = createRecruitingHostPlugin({
       hrWorkspace: path.join(dir, 'hr-ws'),
       recruitingSkillsPath: path.join(dir, 'skills'),
+      ...makeIsolatedEvalPaths(dir),
       cliExecutor: async (req): Promise<CommandExecutionResult> => {
         const isSlot2 = Boolean(req.env?.[RECRUITING_STATE_ROOT_ENV])
         if (req.args.includes('whoami')) {
@@ -387,6 +409,7 @@ async function runEma05(): Promise<MultiAccountEvalCaseResult> {
     const host = createRecruitingHostPlugin({
       hrWorkspace: path.join(dir, 'hr-ws'),
       recruitingSkillsPath: path.join(dir, 'skills'),
+      ...makeIsolatedEvalPaths(dir),
       cliExecutor: async () => ({
         exitCode: 0,
         stdout: JSON.stringify({
@@ -442,6 +465,7 @@ async function runEma06(): Promise<MultiAccountEvalCaseResult> {
     const host = createRecruitingHostPlugin({
       hrWorkspace: path.join(dir, 'hr-ws'),
       recruitingSkillsPath: path.join(dir, 'skills'),
+      ...makeIsolatedEvalPaths(dir),
       cliExecutor: async (req) => {
         const isSlot2 = Boolean(req.env?.[RECRUITING_STATE_ROOT_ENV])
         return {
@@ -604,6 +628,7 @@ async function runEma07(): Promise<MultiAccountEvalCaseResult> {
     const host = createRecruitingHostPlugin({
       hrWorkspace: path.join(dir, 'hr-ws'),
       recruitingSkillsPath: path.join(dir, 'skills'),
+      ...makeIsolatedEvalPaths(dir),
       cliExecutor: async (req) => {
         const script = req.args[0] ?? ''
         const plat = script.includes('boss')
@@ -670,7 +695,10 @@ async function runEma07(): Promise<MultiAccountEvalCaseResult> {
 async function runEma08(): Promise<MultiAccountEvalCaseResult> {
   const started = Date.now()
   return withTempDir(async (dir) => {
-    const host = createRecruitingHostPlugin({ hrWorkspace: path.join(dir, 'wb') })
+    const host = createRecruitingHostPlugin({
+      hrWorkspace: path.join(dir, 'wb'),
+      ...makeIsolatedEvalPaths(dir)
+    })
     try {
       const registered = buildRecruitingDshToolSpecs(host, createFallbackDshToolsModule().ToolArgsError)
         .map((t) => t.name)
