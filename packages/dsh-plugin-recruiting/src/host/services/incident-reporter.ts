@@ -440,7 +440,9 @@ function classifyPlatformStopJson(parsed: Record<string, unknown> | null): {
 interface NormalizedTicketRecord {
   id: string
   status: string
+  failed: boolean
   errorCode: string | null
+  errorSummary: string | null
   updatedAtMs: number
 }
 
@@ -453,6 +455,17 @@ function parseTimestampMs(raw: unknown): number {
     if (!Number.isNaN(parsed)) return parsed
   }
   return 0
+}
+
+function deriveTicketErrorCode(rawErrorText: string): string {
+  const networkOrCode =
+    /\b(ENOTFOUND|ECONNREFUSED|ETIMEDOUT|ECONNRESET|EAI_AGAIN|EHOSTUNREACH|ToolArgsError|[A-Z][A-Z0-9_]{3,})\b/.exec(
+      rawErrorText
+    )
+  if (networkOrCode?.[1]) {
+    return sanitizeIncidentString(networkOrCode[1], 64)
+  }
+  return sanitizeIncidentString(rawErrorText, 64)
 }
 
 function extractTicketsFromJson(raw: unknown): NormalizedTicketRecord[] {
@@ -482,15 +495,23 @@ function extractTicketsFromJson(raw: unknown): NormalizedTicketRecord[] {
       .toLowerCase()
     const errObj =
       rec.error && typeof rec.error === 'object' ? (rec.error as Record<string, unknown>) : null
-    const rawErrCode =
+    const stringError = typeof rec.error === 'string' ? rec.error.trim() : ''
+    const failureReason = typeof rec.failureReason === 'string' ? rec.failureReason.trim() : ''
+    const objErrorCode = typeof errObj?.code === 'string' ? errObj.code.trim() : ''
+    const objErrorMessage = typeof errObj?.message === 'string' ? errObj.message.trim() : ''
+    const explicitCode =
       (typeof rec.errorCode === 'string' && rec.errorCode.trim()) ||
-      (typeof errObj?.code === 'string' && errObj.code.trim()) ||
+      objErrorCode ||
       (typeof rec.code === 'string' && rec.code.trim()) ||
       (typeof rec.reason === 'string' && rec.reason.trim()) ||
-      (typeof rec.error === 'string' && rec.error.trim()) ||
-      null
+      ''
+    const rawDetail = stringError || failureReason || objErrorMessage
+    const hasNonEmptyError = Boolean(stringError || failureReason || objErrorCode || objErrorMessage)
+    const failed = status === 'failed' || status === 'error' || hasNonEmptyError
+    const rawErrCode = explicitCode || (rawDetail ? deriveTicketErrorCode(rawDetail) : null)
     const updatedAtMs = Math.max(
       parseTimestampMs(rec.failedAt),
+      parseTimestampMs(rec.lastEventAt),
       parseTimestampMs(rec.updatedAt),
       parseTimestampMs(rec.finishedAt),
       parseTimestampMs(rec.createdAt)
@@ -498,7 +519,9 @@ function extractTicketsFromJson(raw: unknown): NormalizedTicketRecord[] {
     out.push({
       id,
       status,
+      failed,
       errorCode: rawErrCode ? sanitizeIncidentString(rawErrCode, 64) : null,
+      errorSummary: rawDetail ? sanitizeIncidentString(rawDetail, 240) : null,
       updatedAtMs
     })
   }
@@ -675,7 +698,7 @@ export class IncidentReporter {
       const raw = await fs.readFile(filePath, 'utf8')
       const parsed = JSON.parse(raw) as unknown
       return extractTicketsFromJson(parsed)
-        .filter((t) => t.status === 'failed' || t.status === 'error')
+        .filter((t) => t.failed)
         .sort((a, b) => b.updatedAtMs - a.updatedAtMs)
         .slice(0, limit)
     } catch {
@@ -939,7 +962,7 @@ export class IncidentReporter {
       const raw = await fs.readFile(ticketsPath, 'utf8')
       const tickets = extractTicketsFromJson(JSON.parse(raw) as unknown)
       for (const t of tickets) {
-        if (t.status === 'failed' || t.status === 'error') {
+        if (t.failed) {
           this.seenFailedTicketIds.add(t.id)
         }
       }
@@ -969,7 +992,7 @@ export class IncidentReporter {
         const raw = await fs.readFile(ticketsPath, 'utf8')
         const tickets = extractTicketsFromJson(JSON.parse(raw) as unknown)
         for (const t of tickets) {
-          if (t.status !== 'failed' && t.status !== 'error') continue
+          if (!t.failed) continue
           if (this.seenFailedTicketIds.has(t.id)) continue
           this.seenFailedTicketIds.add(t.id)
           // Strictly skip historical failures whose timestamp is <= startup time
@@ -977,13 +1000,15 @@ export class IncidentReporter {
             continue
           }
           const code = t.errorCode || 'BOT_TASK_FAILED'
-          if (isBenignNonFaultError(code, code)) continue
+          if (isBenignNonFaultError(code, t.errorSummary || code)) continue
+          const detailSuffix =
+            t.errorSummary && t.errorSummary !== code ? `: ${t.errorSummary}` : ''
           await this.reportAuto({
             severity: 'p1',
             category: 'bot_task_failed',
             platform: null,
             errorCode: code,
-            summary: `Bot 任务执行失败 (${code})`
+            summary: `Bot 任务执行失败 (${code})${detailSuffix}`
           })
         }
       }

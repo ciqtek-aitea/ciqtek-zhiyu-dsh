@@ -271,6 +271,117 @@ describe('IncidentReporter 4 automatic triggers, cooldown & historical non-repla
     }
   })
 
+  it('Trigger 2b: detects real DSH tickets.json shape ({ version, tickets, threads }) with error/failureReason and no status key while preserving historical high-water mark', async () => {
+    const sb = await makeTempSandbox()
+    await writeRelayEnv(sb.workbenchDir)
+    let nowMs = Date.parse('2026-12-11T06:00:00Z')
+
+    // Pre-existing historical failed ticket in real DSH shape (no `status` key, only `error` string)
+    await fs.writeFile(
+      sb.ticketsPath,
+      JSON.stringify({
+        version: 1,
+        tickets: [
+          {
+            id: 't716ec9eg_old',
+            botId: 'bot-mxekn3z5vcyvf',
+            createdAt: nowMs - 120_000,
+            updatedAt: nowMs - 60_000,
+            ended: true,
+            error: 'Connection error.: getaddrinfo ENOTFOUND open.bigmodel.cn'
+          }
+        ],
+        threads: {}
+      })
+    )
+
+    const posted: Array<Record<string, unknown>> = []
+    const fetchMock = vi.fn(async (_url: string | URL | Request, init?: RequestInit) => {
+      posted.push(JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>)
+      return new Response(JSON.stringify({ ok: true, incidentId: 'inc_real_tkt' }), { status: 200 })
+    })
+
+    const reporter = new IncidentReporter({
+      configStore: sb.configStore,
+      workbenchDir: sb.workbenchDir,
+      platformStateRoot: sb.stateRoot,
+      ticketsFilePath: sb.ticketsPath,
+      fetchImpl: fetchMock as unknown as typeof fetch,
+      now: () => nowMs
+    })
+
+    try {
+      await reporter.initializeBaseline()
+      await reporter.scanOnce()
+      // Historical failed ticket must NEVER be replayed
+      expect(posted).toHaveLength(0)
+
+      // Diagnostics snapshot should also recognize the failed ticket without a status key
+      const diag = await reporter.collectSanitizedDiagnostics()
+      expect(diag.recentFailedTicketCodes).toContain('ENOTFOUND')
+
+      // New post-startup failed tickets in real DSH shape (one with `error`, one with `failureReason`, neither has `status`)
+      nowMs += 10_000
+      await fs.writeFile(
+        sb.ticketsPath,
+        JSON.stringify({
+          version: 1,
+          tickets: [
+            {
+              id: 't716ec9eg_old',
+              botId: 'bot-mxekn3z5vcyvf',
+              createdAt: nowMs - 130_000,
+              updatedAt: nowMs - 70_000,
+              ended: true,
+              error: 'Connection error.: getaddrinfo ENOTFOUND open.bigmodel.cn'
+            },
+            {
+              id: 't716ec9eg_new',
+              botId: 'bot-mxekn3z5vcyvf',
+              createdAt: nowMs - 2_000,
+              updatedAt: nowMs,
+              ended: true,
+              error: 'Connection error.: getaddrinfo ENOTFOUND open.bigmodel.cn'
+            },
+            {
+              id: 't999_reason',
+              botId: 'bot-mxekn3z70pt4l',
+              createdAt: nowMs - 1_000,
+              updatedAt: nowMs,
+              ended: true,
+              failureReason: 'upstream ECONNREFUSED 127.0.0.1:4178'
+            },
+            {
+              id: 't_ok_running',
+              botId: 'bot-mxekn3z70pt4l',
+              createdAt: nowMs - 500,
+              updatedAt: nowMs,
+              ended: false
+            }
+          ],
+          threads: {}
+        })
+      )
+      const futureTime = new Date(Date.now() + 2_000)
+      await fs.utimes(sb.ticketsPath, futureTime, futureTime)
+
+      await reporter.scanOnce()
+      expect(posted).toHaveLength(2)
+      const dnsEvt = posted.find((p) => p.errorCode === 'ENOTFOUND')
+      const refEvt = posted.find((p) => p.errorCode === 'ECONNREFUSED')
+      expect(dnsEvt?.category).toBe('bot_task_failed')
+      expect(String(dnsEvt?.summary)).toContain('ENOTFOUND')
+      expect(refEvt?.category).toBe('bot_task_failed')
+      expect(String(refEvt?.summary)).toContain('ECONNREFUSED')
+
+      // Re-scanning does not replay
+      await reporter.scanOnce()
+      expect(posted).toHaveLength(2)
+    } finally {
+      reporter.dispose()
+    }
+  })
+
   it('Trigger 3 & 4: platform-stop absent->present distinguishes p0 risk vs p1 session invalid; stale dead-PID lock fires write_lock_stuck', async () => {
     const sb = await makeTempSandbox()
     await writeRelayEnv(sb.workbenchDir)
