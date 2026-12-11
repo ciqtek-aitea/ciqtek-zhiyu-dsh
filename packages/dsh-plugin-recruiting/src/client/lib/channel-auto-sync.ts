@@ -22,6 +22,8 @@ export interface AutoSyncWebviewTarget {
   ) => void
 }
 
+export type AutoSyncAttemptOutcome = boolean | void | 'synced' | 'retry' | 'cooldown'
+
 export interface AttachLiepinAutoSyncOptions {
   webview: AutoSyncWebviewTarget
   debounceMs?: number
@@ -29,7 +31,7 @@ export interface AttachLiepinAutoSyncOptions {
   retryDelaysMs?: readonly number[]
   now?: () => number
   canSync: () => boolean
-  onTriggerSync: (url: string) => Promise<boolean | void> | boolean | void
+  onTriggerSync: (url: string) => Promise<AutoSyncAttemptOutcome> | AutoSyncAttemptOutcome
 }
 
 export interface LiepinAutoSyncHandle {
@@ -269,6 +271,27 @@ export function isSilentAutoSyncError(err: unknown): boolean {
   )
 }
 
+const TRANSPORT_AUTO_SYNC_CODE_RE =
+  /^(?:[A-Z0-9_]+_(?:TRANSPORT|NETWORK|RESPONSE)_FAILED|CLI_TIMEOUT|TIMEOUT_ERR|NETWORK_ERROR|FETCH_FAILED|ENOTFOUND|EAI_AGAIN|ECONNREFUSED|ECONNRESET|ETIMEDOUT|ACCOUNT_BUSY|ACCOUNT_LOCKED|LOCK_BUSY|LIEPIN_SSO_BOOTSTRAP_FAILED)$/i
+
+const TRANSPORT_AUTO_SYNC_MSG_RE =
+  /\b(?:ENOTFOUND|EAI_AGAIN|ECONNREFUSED|ECONNRESET|ETIMEDOUT|CLI_TIMEOUT|TIMEOUT_ERR|ACCOUNT_BUSY|TRANSPORT_FAILED|NETWORK_FAILED|TimeoutError)\b|fetch failed|network error|timed?\s*out|网络(?:异常|错误|超时)|请求超时|代理/i
+
+export function isTransportAutoSyncError(errOrWarning: unknown): boolean {
+  const obj = errOrWarning as { code?: unknown; errorCode?: unknown; message?: unknown } | null | undefined
+  const code =
+    typeof obj?.code === 'string'
+      ? obj.code.trim()
+      : typeof obj?.errorCode === 'string'
+        ? obj.errorCode.trim()
+        : ''
+  if (code && TRANSPORT_AUTO_SYNC_CODE_RE.test(code)) {
+    return true
+  }
+  const message = typeof obj?.message === 'string' ? obj.message : ''
+  return Boolean(message && TRANSPORT_AUTO_SYNC_MSG_RE.test(message))
+}
+
 export function formatSyncTimeHms(isoString: string | null | undefined): string | null {
   if (!isoString) return null
   const date = new Date(isoString)
@@ -482,12 +505,18 @@ export function attachChannelWebviewAutoSync(
 
     inFlight = true
     activeUrlKey = latestKey
-    let succeeded = false
+    let outcome: 'synced' | 'retry' | 'cooldown' = 'retry'
     try {
       const result = await onTriggerSync(targetUrl)
-      succeeded = result !== false
-    } catch {
-      succeeded = false
+      if (result === 'cooldown') {
+        outcome = 'cooldown'
+      } else if (result === 'retry' || result === false) {
+        outcome = 'retry'
+      } else {
+        outcome = 'synced'
+      }
+    } catch (err) {
+      outcome = isTransportAutoSyncError(err) ? 'cooldown' : 'retry'
     } finally {
       inFlight = false
       activeUrlKey = null
@@ -495,7 +524,7 @@ export function attachChannelWebviewAutoSync(
 
     if (disposed || generation !== navigationGeneration) return
 
-    if (succeeded) {
+    if (outcome === 'synced' || outcome === 'cooldown') {
       lastSyncAttemptByUrl.set(latestKey, now())
       if (retryTimer !== null) {
         clearTimeout(retryTimer)
@@ -504,7 +533,7 @@ export function attachChannelWebviewAutoSync(
       return
     }
 
-    // Do NOT record same-URL cooldown on failure / incomplete-cookie / logged-out state;
+    // Do NOT record same-URL cooldown on incomplete-cookie / logged-out state;
     // schedule bounded retries in case the SPA writes auth cookies shortly after load.
     scheduleRetry(targetUrl, generation, retryIndex)
   }

@@ -10,6 +10,7 @@ import {
   isAutoSyncEligibleChannelUrl,
   isAutoSyncEligibleLiepinUrl,
   isSilentAutoSyncError,
+  isTransportAutoSyncError,
   resolveChannelInitialUrl,
   shouldAutoRedirectWebviewToLogin,
   shouldTriggerAutoSync,
@@ -577,5 +578,103 @@ describe('channel-auto-sync (Liepin webview one-way auto sync)', () => {
     expect(
       shouldAutoRedirectWebviewToLogin(boss, loggedOut, loggedOut, 'https://www.zhipin.com/web/chat/recommend')
     ).toBe(false)
+  })
+})
+
+describe('Item #215: client auto-sync transport-failure cooldown vs incomplete-cookie retries', () => {
+  beforeEach(() => {
+    vi.useFakeTimers()
+    vi.setSystemTime(new Date('2026-12-11T16:30:00+08:00'))
+  })
+
+  afterEach(() => {
+    vi.useRealTimers()
+  })
+
+  it('classifies transport/network/timeout/busy errors distinctly from incomplete-cookie errors', () => {
+    expect(isTransportAutoSyncError({ code: 'LIEPIN_TRANSPORT_FAILED', message: '网络异常' })).toBe(true)
+    expect(isTransportAutoSyncError({ code: 'FIFTYONEJOB_NETWORK_FAILED', message: 'timeout' })).toBe(true)
+    expect(isTransportAutoSyncError({ code: 'CLI_TIMEOUT', message: 'CLI_TIMEOUT' })).toBe(true)
+    expect(isTransportAutoSyncError({ code: 'ACCOUNT_BUSY', message: '账号锁被占用' })).toBe(true)
+    expect(isTransportAutoSyncError(new Error('getaddrinfo ENOTFOUND api-h.liepin.com'))).toBe(true)
+
+    expect(isTransportAutoSyncError({ code: 'LIEPIN_COOKIES_INCOMPLETE', message: '缺少核心 Cookie' })).toBe(
+      false
+    )
+    expect(isTransportAutoSyncError({ code: 'AUTH_REQUIRED', message: '未登录' })).toBe(false)
+  })
+
+  it('records cooldown and skips [2s, 4s, 8s] retry storm on transport failure while keeping incomplete-cookie retries', async () => {
+    const webview = new FakeWebview()
+    const onTriggerTransportCooldown = vi.fn().mockResolvedValue('cooldown' as const)
+
+    const h1 = attachChannelWebviewAutoSync({
+      platform: 'liepin',
+      webview,
+      debounceMs: 800,
+      cooldownMs: 15_000,
+      canSync: () => true,
+      onTriggerSync: onTriggerTransportCooldown
+    })
+
+    webview.currentUrl = 'https://lpt.liepin.com/recommend'
+    webview.emit('did-finish-load')
+    await vi.advanceTimersByTimeAsync(800)
+    expect(onTriggerTransportCooldown).toHaveBeenCalledTimes(1)
+
+    // Advancing through [2s, 4s, 8s] MUST NOT fire any retries
+    await vi.advanceTimersByTimeAsync(14_000)
+    expect(onTriggerTransportCooldown).toHaveBeenCalledTimes(1)
+
+    // Re-emitting same URL within 15s cooldown is also suppressed
+    webview.emit('did-finish-load')
+    await vi.advanceTimersByTimeAsync(800)
+    expect(onTriggerTransportCooldown).toHaveBeenCalledTimes(1)
+    h1.dispose()
+
+    // Thrown transport error also triggers cooldown (zero retry storm)
+    const webview2 = new FakeWebview()
+    const transportErr = Object.assign(new Error('getaddrinfo ENOTFOUND api-h.liepin.com'), {
+      code: 'LIEPIN_TRANSPORT_FAILED'
+    })
+    const onTriggerTransportThrow = vi.fn().mockRejectedValue(transportErr)
+    const h2 = attachChannelWebviewAutoSync({
+      platform: 'liepin',
+      webview: webview2,
+      debounceMs: 800,
+      cooldownMs: 15_000,
+      canSync: () => true,
+      onTriggerSync: onTriggerTransportThrow
+    })
+    webview2.currentUrl = 'https://lpt.liepin.com/recommend'
+    webview2.emit('did-finish-load')
+    await vi.advanceTimersByTimeAsync(800)
+    expect(onTriggerTransportThrow).toHaveBeenCalledTimes(1)
+    await vi.advanceTimersByTimeAsync(14_000)
+    expect(onTriggerTransportThrow).toHaveBeenCalledTimes(1)
+    h2.dispose()
+
+    // Incomplete-cookie failure ('retry' / false) STILL performs bounded [2s, 4s, 8s] retries
+    const webview3 = new FakeWebview()
+    const onTriggerIncomplete = vi.fn().mockResolvedValue('retry' as const)
+    const h3 = attachChannelWebviewAutoSync({
+      platform: 'liepin',
+      webview: webview3,
+      debounceMs: 800,
+      cooldownMs: 15_000,
+      canSync: () => true,
+      onTriggerSync: onTriggerIncomplete
+    })
+    webview3.currentUrl = 'https://lpt.liepin.com/recommend'
+    webview3.emit('did-finish-load')
+    await vi.advanceTimersByTimeAsync(800)
+    expect(onTriggerIncomplete).toHaveBeenCalledTimes(1)
+    await vi.advanceTimersByTimeAsync(2_000)
+    expect(onTriggerIncomplete).toHaveBeenCalledTimes(2)
+    await vi.advanceTimersByTimeAsync(4_000)
+    expect(onTriggerIncomplete).toHaveBeenCalledTimes(3)
+    await vi.advanceTimersByTimeAsync(8_000)
+    expect(onTriggerIncomplete).toHaveBeenCalledTimes(4)
+    h3.dispose()
   })
 })

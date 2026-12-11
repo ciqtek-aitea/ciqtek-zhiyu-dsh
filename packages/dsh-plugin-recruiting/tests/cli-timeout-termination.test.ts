@@ -4,9 +4,11 @@ import os from 'node:os'
 import path from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import {
+  DEFAULT_WHOAMI_TIMEOUT_MS,
   NodeCliRunner,
   parseLastJsonObject,
   parsePacingProgressLine,
+  WHOAMI_MAX_TIMEOUT_MS,
   type CommandExecutor
 } from '../src/host/services/node-cli-runner.js'
 
@@ -386,5 +388,105 @@ setInterval(() => {}, 1000);
     })
     await customRunner.channelMarkRead('liepin', { execute: true, input: { candidateRef: 'c1' } })
     expect(observed[0]?.timeoutMs).toBe(250)
+  })
+
+  it('exempts whoami from 300s/360s static platform floors (45s idle baseline, 240s pacing ceiling) across all 4 platforms', async () => {
+    const dir = await makeTempDir('dsh-whoami-budget-exempt-')
+    const observed: Array<{
+      cmd: string
+      timeoutMs: number
+      maxTimeoutMs?: number
+    }> = []
+    const recordingExecutor: CommandExecutor = async ({ args, timeoutMs, maxTimeoutMs }) => {
+      observed.push({
+        cmd: `${path.basename(args[0] ?? '')}:${args[1] ?? ''}`,
+        timeoutMs,
+        maxTimeoutMs
+      })
+      return { exitCode: 0, stdout: JSON.stringify({ ok: true, data: { loggedIn: true } }), stderr: '' }
+    }
+
+    const runner = new NodeCliRunner({
+      recruitingSkillsPath: dir,
+      hrWorkspace: dir,
+      executor: recordingExecutor
+    })
+
+    await runner.whoami()
+    await runner.channelWhoami('liepin')
+    await runner.channelWhoami('51job')
+    await runner.channelWhoami('boss')
+    await runner.channelWhoami('zhilian')
+    // Direct runChannelCommand without explicit timeoutMs must ALSO exempt whoami from 300s/360s floor
+    await runner.runChannelCommand('liepin', ['whoami'])
+    await runner.runChannelCommand('51job', ['whoami'])
+
+    expect(DEFAULT_WHOAMI_TIMEOUT_MS).toBe(45_000)
+    expect(WHOAMI_MAX_TIMEOUT_MS).toBe(240_000)
+    expect(observed.length).toBe(7)
+    for (const entry of observed) {
+      expect(entry.timeoutMs, `${entry.cmd} idle timeoutMs`).toBe(45_000)
+      expect(entry.maxTimeoutMs, `${entry.cmd} maxTimeoutMs`).toBe(240_000)
+    }
+  })
+
+  it('times out a silently hung whoami at its idle baseline while dynamically renewing whoami on stderr human_break progress', async () => {
+    const dir = await makeTempDir('dsh-whoami-silent-vs-paced-')
+
+    // (a) Silent hung whoami must time out cleanly at idle baseline (NOT hang for 300s)
+    await createFakePlatformCli(
+      dir,
+      'liepin',
+      `
+setInterval(() => {}, 1000);
+`
+    )
+    const hungRunner = new NodeCliRunner({
+      nodeBinaryPath: process.execPath,
+      recruitingSkillsPath: dir,
+      hrWorkspace: dir,
+      defaultTimeoutMs: 180,
+      maxTimeoutMs: 2_000,
+      gracefulKillMs: 200
+    })
+
+    const hungStarted = Date.now()
+    const hungRes = await hungRunner.whoami()
+    const hungElapsed = Date.now() - hungStarted
+    expect(hungRes.ok).toBe(false)
+    expect(hungRes.errorCode).toBe('CLI_TIMEOUT')
+    expect(hungRes.errorMeta).toMatchObject({
+      transportCategory: 'timeout',
+      causeCode: 'CLI_TIMEOUT',
+      timeoutMs: 180,
+      stage: 'subprocess'
+    })
+    expect(hungElapsed).toBeLessThan(1_500)
+
+    // (b) whoami emitting stderr human_break progress must dynamically renew past idle baseline and succeed
+    await createFakePlatformCli(
+      dir,
+      'liepin',
+      `
+process.stderr.write(JSON.stringify({
+  event: 'progress',
+  kind: 'human_break',
+  platform: 'liepin',
+  action: 'whoami',
+  waitMs: 600,
+  plannedMs: 600,
+  phase: 'before_http',
+  at: new Date().toISOString()
+}) + '\\n');
+setTimeout(() => {
+  process.stdout.write(JSON.stringify({ ok: true, data: { accountName: 'PacedWhoamiOk', loggedIn: true } }) + '\\n');
+  process.exit(0);
+}, 380);
+`
+    )
+
+    const pacedRes = await hungRunner.whoami()
+    expect(pacedRes.ok).toBe(true)
+    expect(pacedRes.data).toMatchObject({ accountName: 'PacedWhoamiOk', loggedIn: true })
   })
 })

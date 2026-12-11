@@ -217,7 +217,8 @@ export interface RecruitingApiClient {
   syncChannelSnapshot: (
     platform: PlatformId,
     snapshot: BrowserSessionSnapshot,
-    accountId?: string
+    accountId?: string,
+    options?: { mode?: 'manual' | 'auto' }
   ) => Promise<ChannelSessionStatus>
   switchChannelMode: (
     platform: PlatformId,
@@ -458,19 +459,22 @@ export function createFetchRecruitingApiClient(
           method: 'DELETE'
         }
       ),
-    syncChannelSnapshot: (platform, snapshot, accountId) =>
-      fetchJsonEnvelope<ChannelSessionStatus>(
+    syncChannelSnapshot: (platform, snapshot, accountId, options) => {
+      const qs = new URLSearchParams()
+      if (accountId && accountId !== 'default') qs.set('accountId', accountId)
+      if (options?.mode === 'auto') qs.set('source', 'auto')
+      const querySuffix = qs.toString() ? `?${qs.toString()}` : ''
+      return fetchJsonEnvelope<ChannelSessionStatus>(
         fetchImpl,
-        `${prefix}/api/recruiting/channels/${encodeURIComponent(platform)}/sync-snapshot${
-          accountId && accountId !== 'default' ? `?accountId=${encodeURIComponent(accountId)}` : ''
-        }`,
+        `${prefix}/api/recruiting/channels/${encodeURIComponent(platform)}/sync-snapshot${querySuffix}`,
         {
           method: 'POST',
           body: JSON.stringify(
             accountId && accountId !== 'default' ? { ...snapshot, accountId } : snapshot
           )
         }
-      ),
+      )
+    },
     switchChannelMode: (platform, mode, reason, accountId) =>
       fetchJsonEnvelope<ChannelSessionStatus>(
         fetchImpl,

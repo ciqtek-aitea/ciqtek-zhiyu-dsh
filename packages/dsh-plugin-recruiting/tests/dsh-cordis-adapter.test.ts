@@ -1511,8 +1511,9 @@ describe('DSH Cordis Host & Client Adapter', () => {
         expect(byName.get(name)?.timeoutMs, `${name} timeoutMs`).toBeGreaterThanOrEqual(750_000)
       }
 
+      // #215 invariant: whoami defineTool timeoutMs MUST remain at 90_000ms (never bloated to 300_000ms)
       for (const name of ['recruit_channel_whoami', 'recruit_liepin_whoami']) {
-        expect(byName.get(name)?.timeoutMs, `${name} timeoutMs`).toBeGreaterThanOrEqual(300_000)
+        expect(byName.get(name)?.timeoutMs, `${name} timeoutMs`).toBe(90_000)
       }
 
       // Put liepin slot into human_gui directly (zero network calls) so pre-execute guard allows mark_read

@@ -6,7 +6,14 @@ import path from 'node:path'
 import type { PlatformId } from '../../shared/types.js'
 import type { ConfigStore } from './config-store.js'
 import { normalizeRelayPublicBaseUrl } from './mobile-relay-service.js'
-import { sanitizeCliEndpoint, type CliErrorMeta } from './node-cli-runner.js'
+import {
+  sanitizeCliCauseCode,
+  sanitizeCliEndpoint,
+  sanitizeCliErrorName,
+  sanitizeCliNonNegativeInt,
+  sanitizeCliTransportCategory,
+  type CliErrorMeta
+} from './node-cli-runner.js'
 
 export type IncidentSource = 'auto' | 'manual'
 export type IncidentSeverity = 'p0' | 'p1' | 'info'
@@ -29,6 +36,12 @@ export interface SanitizedCliErrorContext {
   httpStatus?: number
   businessCode?: string | number
   scope?: string
+  transportCategory?: string
+  causeCode?: string
+  errorName?: string
+  elapsedMs?: number
+  timeoutMs?: number
+  stage?: string
 }
 
 export interface PlatformLockDiagSummary {
@@ -465,6 +478,10 @@ const GENUINE_CLI_FAULT_CODES = new Set([
   'ECONNREFUSED',
   'ETIMEDOUT',
   'ECONNRESET',
+  'CLI_TIMEOUT',
+  'NETWORK_ERROR',
+  'TIMEOUT_ERR',
+  'LIEPIN_SSO_BOOTSTRAP_FAILED',
   'CLI_NOT_FOUND',
   'NODE_NOT_FOUND',
   'CLI_EXECUTION_ERROR',
@@ -473,6 +490,8 @@ const GENUINE_CLI_FAULT_CODES = new Set([
   'TOOL_EXECUTION_ERROR',
   'GUARD_BLOCKED'
 ])
+
+const TRANSPORT_CLI_FAULT_CODE_RE = /_(?:TRANSPORT|NETWORK|RESPONSE)_FAILED$/i
 
 interface RelayHostCredentials {
   publicBaseUrl: string
@@ -669,7 +688,12 @@ function extractStructuredErrorCodes(details: unknown): string[] {
 }
 
 function isExplicitGenuineFaultOrLockCode(code: string): boolean {
-  return Boolean(code) && (GENUINE_CLI_FAULT_CODES.has(code) || WRITE_LOCK_CODES.has(code))
+  return (
+    Boolean(code) &&
+    (GENUINE_CLI_FAULT_CODES.has(code) ||
+      WRITE_LOCK_CODES.has(code) ||
+      TRANSPORT_CLI_FAULT_CODE_RE.test(code))
+  )
 }
 
 function buildSanitizedCliErrorContext(params: {
@@ -707,6 +731,23 @@ function buildSanitizedCliErrorContext(params: {
         .replace(/[^A-Za-z0-9_.-]/g, '')
         .slice(0, 32)
       if (cleanScope) ctx.scope = cleanScope
+    }
+    const transportCategory = sanitizeCliTransportCategory(meta.transportCategory)
+    if (transportCategory) ctx.transportCategory = transportCategory
+    const causeCode = sanitizeCliCauseCode(meta.causeCode)
+    if (causeCode) ctx.causeCode = causeCode
+    const errorName = sanitizeCliErrorName(meta.errorName)
+    if (errorName) ctx.errorName = errorName
+    const elapsedMs = sanitizeCliNonNegativeInt(meta.elapsedMs)
+    if (elapsedMs !== null) ctx.elapsedMs = elapsedMs
+    const timeoutMs = sanitizeCliNonNegativeInt(meta.timeoutMs)
+    if (timeoutMs !== null) ctx.timeoutMs = timeoutMs
+    if (typeof meta.stage === 'string' && meta.stage.trim()) {
+      const cleanStage = meta.stage
+        .trim()
+        .replace(/[^A-Za-z0-9_.-]/g, '')
+        .slice(0, 32)
+      if (cleanStage) ctx.stage = cleanStage
     }
   }
   return Object.keys(ctx).length > 0 ? ctx : undefined
@@ -849,6 +890,8 @@ export function classifyToolOrCliFault(params: {
   // Network / DNS / CLI runtime / unexpected non-zero exit
   const isNetworkCode =
     GENUINE_CLI_FAULT_CODES.has(upperCode) ||
+    TRANSPORT_CLI_FAULT_CODE_RE.test(upperCode) ||
+    Boolean(cliErrorContext?.transportCategory) ||
     /\b(?:ENOTFOUND|ECONNREFUSED|ETIMEDOUT|ECONNRESET)\b/i.test(rawMsg)
   const isUnexpectedExit =
     typeof params.exitCode === 'number' &&
@@ -863,11 +906,30 @@ export function classifyToolOrCliFault(params: {
       (/\b(ENOTFOUND|ECONNREFUSED|ETIMEDOUT|ECONNRESET)\b/i.exec(rawMsg)?.[1]?.toUpperCase() ??
         (typeof params.exitCode === 'number' ? `CLI_EXIT_${params.exitCode}` : 'TOOL_EXECUTION_ERROR'))
     const ctxParts: string[] = []
+    const transportCause = cliErrorContext?.causeCode ?? cliErrorContext?.errorName
+    if (cliErrorContext?.transportCategory && transportCause) {
+      ctxParts.push(`${cliErrorContext.transportCategory}/${transportCause}`)
+    } else if (cliErrorContext?.transportCategory) {
+      ctxParts.push(cliErrorContext.transportCategory)
+    } else if (transportCause) {
+      ctxParts.push(transportCause)
+    }
     if (cliErrorContext?.endpoint) ctxParts.push(`endpoint=${cliErrorContext.endpoint}`)
     if (typeof cliErrorContext?.httpStatus === 'number') ctxParts.push(`http=${cliErrorContext.httpStatus}`)
     if (cliErrorContext?.businessCode !== undefined) {
       ctxParts.push(`bizCode=${cliErrorContext.businessCode}`)
     }
+    if (
+      typeof cliErrorContext?.elapsedMs === 'number' &&
+      typeof cliErrorContext?.timeoutMs === 'number'
+    ) {
+      ctxParts.push(`${cliErrorContext.elapsedMs}ms/${cliErrorContext.timeoutMs}ms`)
+    } else if (typeof cliErrorContext?.elapsedMs === 'number') {
+      ctxParts.push(`${cliErrorContext.elapsedMs}ms`)
+    } else if (typeof cliErrorContext?.timeoutMs === 'number') {
+      ctxParts.push(`timeout=${cliErrorContext.timeoutMs}ms`)
+    }
+    if (cliErrorContext?.stage) ctxParts.push(`stage=${cliErrorContext.stage}`)
     const ctxTag = ctxParts.length > 0 ? ` [${ctxParts.join(', ')}]` : ''
     const cleanBizMsg =
       typeof params.errorMeta?.businessMessage === 'string' && params.errorMeta.businessMessage.trim()

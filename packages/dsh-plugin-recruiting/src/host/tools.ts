@@ -508,7 +508,8 @@ function formatCliToolResult<T>(res: CliExecutionResult<T>) {
     errorCode: res.errorCode,
     errorMessage: res.errorMessage,
     signal: res.signal,
-    durationMs: res.durationMs
+    durationMs: res.durationMs,
+    ...(!res.ok && res.errorMeta ? { errorMeta: res.errorMeta } : {})
   }
 }
 

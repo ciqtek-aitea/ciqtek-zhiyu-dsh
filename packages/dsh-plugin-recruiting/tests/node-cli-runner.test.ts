@@ -1,8 +1,19 @@
-import { describe, expect, it } from 'vitest'
+import fs from 'node:fs/promises'
+import os from 'node:os'
+import path from 'node:path'
+import { describe, expect, it, vi } from 'vitest'
+import {
+  buildRecruitingDshToolSpecs,
+  createFallbackDshToolsModule,
+  createRecruitingHostPlugin
+} from '../src/index.js'
 import {
   classifyLiepinSignal,
   classifyPlatformSignal,
+  DEFAULT_WHOAMI_TIMEOUT_MS,
+  WHOAMI_MAX_TIMEOUT_MS,
   extractErrorFields,
+  formatSanitizedTransportTag,
   NodeCliRunner,
   type CommandExecutor
 } from '../src/host/services/node-cli-runner.js'
@@ -412,5 +423,336 @@ describe('NodeCliRunner (error separation + doctor + read commands + serial queu
         businessCode: 562
       }
     })
+  })
+})
+
+describe('Item #215: NodeCliRunner transport errorMeta, exitCode-3 classification, and whoami timeout budget', () => {
+  it('extractErrorFields extracts and strictly sanitizes transport metadata across all 4 platforms', () => {
+    const payload = {
+      ok: false,
+      error: {
+        code: 'LIEPIN_TRANSPORT_FAILED',
+        message: '猎聘请求网络失败',
+        details: {
+          transportCategory: 'DNS',
+          causeCode: 'ENOTFOUND',
+          errorName: 'TypeError',
+          endpoint:
+            'https://user:pass@api-h.liepin.com/api/com.liepin.r.user/9876543210/whoami?token=secret_abc#frag',
+          method: 'POST',
+          stage: 'whoami',
+          timeoutMs: 15000,
+          elapsedMs: 1240.4,
+          syscall: 'getaddrinfo',
+          cookie: 'lt_auth=topsecret',
+          rawHeaders: { Authorization: 'Bearer super-secret' }
+        }
+      }
+    }
+
+    const extracted = extractErrorFields(payload)
+    expect(extracted.errorMeta).toEqual({
+      endpoint: 'api/com.liepin.r.user/:id/whoami',
+      transportCategory: 'dns',
+      causeCode: 'ENOTFOUND',
+      errorName: 'TypeError',
+      elapsedMs: 1240,
+      timeoutMs: 15000,
+      stage: 'whoami',
+      syscall: 'getaddrinfo'
+    })
+    const serialized = JSON.stringify(extracted.errorMeta)
+    expect(serialized).not.toContain('secret_abc')
+    expect(serialized).not.toContain('user:pass')
+    expect(serialized).not.toContain('topsecret')
+    expect(serialized).not.toContain('9876543210')
+
+    expect(formatSanitizedTransportTag(extracted.errorMeta)).toBe(
+      '[dns/ENOTFOUND · endpoint=api/com.liepin.r.user/:id/whoami · 1240ms/15000ms · stage=whoami]'
+    )
+
+    // Fallback to nested cause.code / cause.name / cause.syscall and reject non-allowlisted values
+    const nestedPayload = {
+      ok: false,
+      error: {
+        code: 'FIFTYONEJOB_NETWORK_FAILED',
+        message: '网络异常',
+        details: {
+          transportCategory: 'not_allowed_cat',
+          cause: {
+            code: 'UND_ERR_CONNECT_TIMEOUT',
+            name: 'TimeoutError',
+            syscall: 'connect'
+          },
+          elapsedMs: -50,
+          timeoutMs: '25000'
+        }
+      }
+    }
+    const nested = extractErrorFields(nestedPayload)
+    expect(nested.errorMeta).toEqual({
+      causeCode: 'UND_ERR_CONNECT_TIMEOUT',
+      errorName: 'TimeoutError',
+      timeoutMs: 25000,
+      syscall: 'connect'
+    })
+    expect(formatSanitizedTransportTag(nested.errorMeta)).toBe(
+      '[UND_ERR_CONNECT_TIMEOUT · timeout=25000ms]'
+    )
+  })
+
+  it('classifies exitCode-3 transport failures as business_error (NOT workspace_or_config) while keeping exitCode-4 WRITE_UNKNOWN as unknown_write_state', () => {
+    const transportCases: Array<{
+      platform: 'liepin' | 'boss' | 'zhilian' | '51job'
+      code: string
+      transportCategory: string
+      causeCode: string
+    }> = [
+      {
+        platform: 'liepin',
+        code: 'LIEPIN_TRANSPORT_FAILED',
+        transportCategory: 'dns',
+        causeCode: 'ENOTFOUND'
+      },
+      {
+        platform: '51job',
+        code: 'FIFTYONEJOB_NETWORK_FAILED',
+        transportCategory: 'timeout',
+        causeCode: 'ETIMEDOUT'
+      },
+      {
+        platform: 'boss',
+        code: 'BOSS_TRANSPORT_FAILED',
+        transportCategory: 'proxy',
+        causeCode: 'ECONNREFUSED'
+      },
+      {
+        platform: 'zhilian',
+        code: 'ZHILIAN_TRANSPORT_FAILED',
+        transportCategory: 'tls',
+        causeCode: 'ERR_TLS_CERT_ALTNAME_INVALID'
+      },
+      {
+        platform: 'liepin',
+        code: 'LIEPIN_SSO_BOOTSTRAP_FAILED',
+        transportCategory: 'timeout',
+        causeCode: 'UND_ERR_CONNECT_TIMEOUT'
+      },
+      {
+        platform: 'boss',
+        code: 'NETWORK_ERROR',
+        transportCategory: 'network',
+        causeCode: 'ECONNRESET'
+      },
+      {
+        platform: 'zhilian',
+        code: 'TIMEOUT_ERR',
+        transportCategory: 'timeout',
+        causeCode: 'ETIMEDOUT'
+      }
+    ]
+
+    for (const tc of transportCases) {
+      const payload = {
+        ok: false,
+        error: {
+          code: tc.code,
+          message: '网络请求失败',
+          details: {
+            transportCategory: tc.transportCategory,
+            causeCode: tc.causeCode,
+            endpoint: 'https://api.example.com/v1/whoami?cookie=abc',
+            elapsedMs: 1200,
+            timeoutMs: 15000,
+            stage: 'whoami'
+          }
+        }
+      }
+      const sig = classifyPlatformSignal(tc.platform, JSON.stringify(payload), 3, payload)
+      expect(sig.category).toBe('business_error')
+      expect(sig.kind).toBe('business_error')
+      expect(sig.isRiskBlocked).toBe(false)
+      expect(sig.isAuthLost).toBe(false)
+      expect(sig.code).toBe(tc.code)
+      expect(sig.chineseReason).toContain(`[${tc.transportCategory}/${tc.causeCode}`)
+      expect(sig.chineseReason).not.toContain('cookie=abc')
+    }
+
+    // exitCode=4 & *_WRITE_UNKNOWN / LIEPIN_SSO_UNKNOWN / LIEPIN_SSO_HANDOFF_UNKNOWN stay unknown_write_state
+    for (const code of [
+      'LIEPIN_WRITE_UNKNOWN',
+      'BOSS_WRITE_UNKNOWN',
+      'ZHILIAN_WRITE_UNKNOWN',
+      'FIFTYONEJOB_WRITE_UNKNOWN',
+      'LIEPIN_SSO_UNKNOWN',
+      'LIEPIN_SSO_HANDOFF_UNKNOWN'
+    ]) {
+      const payload = {
+        ok: false,
+        error: {
+          code,
+          message: '写入结果未知',
+          details: { transportCategory: 'timeout', causeCode: 'ETIMEDOUT' }
+        }
+      }
+      const sig = classifyPlatformSignal('liepin', JSON.stringify(payload), 4, payload)
+      expect(sig.category).toBe('unknown_write_state')
+      expect(sig.exitCode).toBe(4)
+    }
+  })
+
+  it('attaches structured errorMeta on subprocess CLI_TIMEOUT and CLI_ABORTED and enforces 45s whoami idle baseline with 240s pacing ceiling', async () => {
+    const observedTimeouts: Array<{ sub: string; timeoutMs: number; maxTimeoutMs?: number }> = []
+    const timeoutExec: CommandExecutor = async ({ args, timeoutMs, maxTimeoutMs }) => {
+      observedTimeouts.push({ sub: args[1] ?? '', timeoutMs, maxTimeoutMs })
+      if (args[1] === 'whoami') {
+        throw Object.assign(new Error('CLI_TIMEOUT'), { code: 'CLI_TIMEOUT' })
+      }
+      throw Object.assign(new Error('CLI_ABORTED'), { code: 'CLI_ABORTED' })
+    }
+
+    const runner = new NodeCliRunner({
+      hrWorkspace: '/tmp/hr-ws-item215',
+      recruitingSkillsPath: '/tmp/skills-item215',
+      executor: timeoutExec
+    })
+
+    const whoRes = await runner.whoami()
+    expect(whoRes.ok).toBe(false)
+    expect(whoRes.errorCode).toBe('CLI_TIMEOUT')
+    expect(whoRes.errorMeta).toMatchObject({
+      transportCategory: 'timeout',
+      causeCode: 'CLI_TIMEOUT',
+      timeoutMs: DEFAULT_WHOAMI_TIMEOUT_MS,
+      stage: 'subprocess'
+    })
+    expect(whoRes.errorMessage).toContain('[timeout/CLI_TIMEOUT')
+    expect(observedTimeouts[0]).toEqual({
+      sub: 'whoami',
+      timeoutMs: 45_000,
+      maxTimeoutMs: WHOAMI_MAX_TIMEOUT_MS
+    })
+
+    for (const plat of ['boss', 'zhilian', '51job'] as const) {
+      const r = await runner.channelWhoami(plat)
+      expect(r.errorMeta?.timeoutMs).toBe(45_000)
+      expect(r.errorMeta?.stage).toBe('subprocess')
+    }
+    for (const obs of observedTimeouts.slice(1, 4)) {
+      expect(obs).toEqual({
+        sub: 'whoami',
+        timeoutMs: 45_000,
+        maxTimeoutMs: 240_000
+      })
+    }
+
+    const abortRes = await runner.jobs()
+    expect(abortRes.errorCode).toBe('CLI_ABORTED')
+    expect(abortRes.errorMeta).toMatchObject({
+      transportCategory: 'aborted',
+      causeCode: 'CLI_ABORTED',
+      timeoutMs: 300_000,
+      stage: 'subprocess'
+    })
+    expect(abortRes.errorMessage).toContain('[aborted/CLI_ABORTED')
+  })
+
+  it('surfaces sanitized errorMeta on tool results and sets recruit_*_whoami defineTool timeoutMs to 90_000', async () => {
+    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'dsh-item215-tool-'))
+    try {
+      const mockExec: CommandExecutor = async () => ({
+        exitCode: 3,
+        stdout: JSON.stringify({
+          ok: false,
+          error: {
+            code: 'LIEPIN_TRANSPORT_FAILED',
+            message: '猎聘请求失败',
+            details: {
+              transportCategory: 'dns',
+              causeCode: 'ENOTFOUND',
+              endpoint: 'https://api-h.liepin.com/api/com.liepin.r.user/whoami?wt2=secret',
+              elapsedMs: 920,
+              timeoutMs: 15000,
+              stage: 'whoami'
+            }
+          }
+        }),
+        stderr: ''
+      })
+      const host = createRecruitingHostPlugin({
+        hrWorkspace: tmpDir,
+        liepinSessionPath: path.join(tmpDir, 'liepin.json'),
+        cliExecutor: mockExec
+      })
+      try {
+        const specs = buildRecruitingDshToolSpecs(host, createFallbackDshToolsModule().ToolArgsError)
+        const liepinWhoSpec = specs.find((s) => s.name === 'recruit_liepin_whoami')
+        const channelWhoSpec = specs.find((s) => s.name === 'recruit_channel_whoami')
+        expect(liepinWhoSpec?.timeoutMs).toBe(90_000)
+        expect(channelWhoSpec?.timeoutMs).toBe(90_000)
+
+        // Put slot in ai_running so recruit_channel_whoami invokes cliRunner directly
+        const okWho = {
+          ok: true as const,
+          exitCode: 0,
+          category: 'success' as const,
+          data: { accountName: '测试账号', accountId: 'acc-1' },
+          errorCode: null,
+          errorMessage: null,
+          rawStdout: '{}',
+          rawStderr: '',
+          signal: classifyLiepinSignal('{}', 0, { ok: true }),
+          durationMs: 1
+        }
+        host.coordinator.registerProtocolClient('liepin', {
+          whoami: async () => okWho,
+          quota: async () => ({ ...okWho, data: {} }),
+          abortActive: vi.fn()
+        })
+        await host.coordinator.syncFromBrowserSnapshot('liepin', {
+          url: 'https://lpt.liepin.com/recommend',
+          cookies: [
+            {
+              name: 'UniqueKey',
+              value: 'uk-item215',
+              domain: '.liepin.com',
+              path: '/',
+              secure: true,
+              httpOnly: true
+            },
+            {
+              name: 'XSRF-TOKEN',
+              value: 'xsrf-item215',
+              domain: 'lpt.liepin.com',
+              path: '/',
+              hostOnly: true,
+              secure: true,
+              httpOnly: false
+            }
+          ]
+        })
+        await host.coordinator.enterAiMode('liepin', { lockMode: 'manual_ai' })
+
+        const toolOut = (await host.toolRegistry.invokeTool('recruit_channel_whoami', {
+          platform: 'liepin'
+        })) as Record<string, unknown>
+        expect(toolOut.ok).toBe(false)
+        expect(toolOut.errorCode).toBe('LIEPIN_TRANSPORT_FAILED')
+        expect(toolOut.errorMessage).toContain('[dns/ENOTFOUND')
+        expect(toolOut.errorMessage).not.toContain('wt2=secret')
+        expect(toolOut.errorMeta).toMatchObject({
+          transportCategory: 'dns',
+          causeCode: 'ENOTFOUND',
+          endpoint: 'api/com.liepin.r.user/whoami',
+          elapsedMs: 920,
+          timeoutMs: 15000,
+          stage: 'whoami'
+        })
+      } finally {
+        host.dispose()
+      }
+    } finally {
+      await fs.rm(tmpDir, { recursive: true, force: true })
+    }
   })
 })

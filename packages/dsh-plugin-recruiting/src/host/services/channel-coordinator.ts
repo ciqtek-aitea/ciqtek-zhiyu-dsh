@@ -36,6 +36,7 @@ import {
   classifyPlatformSignal,
   defaultPlatformSessionPath,
   expandHomeDir,
+  isTransportErrorCodeOrMeta,
   readPlatformSessionCacheFromWorkspaceConfig,
   readSessionCacheFromWorkspaceConfig,
   upgradeLegacyWorkspaceActionPacing,
@@ -525,6 +526,8 @@ export interface ChannelCoordinatorOptions {
   fetchImpl?: typeof globalThis.fetch
   skip51jobTokenExchange?: boolean
   whoamiRetryDelayMs?: number
+  whoamiTransportCooldownMs?: number
+  now?: () => number
   platformStateRoot?: string
   onPlatformSessionPathUpdated?: (
     platform: PlatformId,
@@ -556,6 +559,21 @@ export interface PlatformMutexDiagnostics {
 }
 
 const DEFAULT_WHOAMI_RETRY_DELAY_MS = 800
+export const DEFAULT_WHOAMI_TRANSPORT_COOLDOWN_MS = 15_000
+
+const PERSISTENT_WHOAMI_TRANSPORT_CATEGORIES: ReadonlySet<string> = new Set([
+  'dns',
+  'timeout',
+  'proxy',
+  'tls',
+  'connection_refused'
+])
+
+const PERSISTENT_WHOAMI_TRANSPORT_CODE_RE =
+  /^(?:ENOTFOUND|EAI_AGAIN|ECONNREFUSED|CLI_TIMEOUT|TIMEOUT_ERR|ETIMEDOUT|UND_ERR_CONNECT_TIMEOUT|UND_ERR_HEADERS_TIMEOUT)$/i
+
+const PERSISTENT_WHOAMI_TRANSPORT_TEXT_RE =
+  /\b(?:ENOTFOUND|EAI_AGAIN|ECONNREFUSED|CLI_TIMEOUT|TIMEOUT_ERR)\b/i
 
 const TRANSIENT_WHOAMI_CODE_RE =
   /^(?:ACCOUNT_BUSY|ACCOUNT_LOCKED|SQLITE_BUSY|DATABASE_LOCKED|LOCK_BUSY|EBUSY|CLI_TIMEOUT|CLI_ABORTED|ETIMEDOUT|ECONNRESET|ECONNREFUSED|ENOTFOUND|EAI_AGAIN|EPIPE|EHOSTUNREACH|ENETUNREACH|FETCH_FAILED|NETWORK_ERROR|UND_ERR_CONNECT_TIMEOUT|UND_ERR_HEADERS_TIMEOUT|UND_ERR_SOCKET)$/i
@@ -574,8 +592,51 @@ function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms))
 }
 
+export function isPersistentWhoamiTransportFailure(
+  res: CliExecutionResult<LiepinWhoamiData>
+): boolean {
+  if (res.ok || res.signal.isRiskBlocked || res.signal.isAuthLost) return false
+  const category = res.errorMeta?.transportCategory?.trim().toLowerCase() ?? ''
+  if (category && PERSISTENT_WHOAMI_TRANSPORT_CATEGORIES.has(category)) {
+    return true
+  }
+  const causeCode = res.errorMeta?.causeCode?.trim() ?? ''
+  if (causeCode && PERSISTENT_WHOAMI_TRANSPORT_CODE_RE.test(causeCode)) {
+    return true
+  }
+  const codes = [res.errorCode, res.signal.code].filter(
+    (v): v is string => typeof v === 'string' && v.trim().length > 0
+  )
+  if (codes.some((c) => PERSISTENT_WHOAMI_TRANSPORT_CODE_RE.test(c.trim()))) {
+    return true
+  }
+  const combined = [
+    res.errorCode,
+    res.errorMessage,
+    res.signal.code,
+    res.signal.chineseReason,
+    res.rawStderr,
+    res.rawStdout
+  ]
+    .filter((v): v is string => typeof v === 'string' && v.trim().length > 0)
+    .join('\n')
+  if (PERSISTENT_WHOAMI_TRANSPORT_TEXT_RE.test(combined)) {
+    return true
+  }
+  if (
+    isTransportErrorCodeOrMeta(res.errorCode || res.signal.code, res.errorMeta) &&
+    !category &&
+    /timed?\s*out|请求超时|getaddrinfo/i.test(combined)
+  ) {
+    return true
+  }
+  return false
+}
+
 function isTransientWhoamiFailure(res: CliExecutionResult<LiepinWhoamiData>): boolean {
   if (res.ok || res.signal.isRiskBlocked || res.signal.isAuthLost) return false
+  // Do NOT blindly retry persistent DNS/timeout/proxy/TLS/refused failures after 800ms
+  if (isPersistentWhoamiTransportFailure(res)) return false
   const codes = [res.errorCode, res.signal.code].filter(
     (v): v is string => typeof v === 'string' && v.trim().length > 0
   )
@@ -877,6 +938,16 @@ export class ChannelSessionCoordinator {
   private readonly fetchImpl?: typeof globalThis.fetch
   private readonly skip51jobTokenExchange: boolean
   private readonly whoamiRetryDelayMs: number
+  private readonly whoamiTransportCooldownMs: number
+  private readonly now: () => number
+  private readonly inFlightWhoamiProbe = new Map<
+    ChannelSlotKey,
+    Promise<CliExecutionResult<LiepinWhoamiData>>
+  >()
+  private readonly lastWhoamiTransportFailureAt = new Map<
+    ChannelSlotKey,
+    { at: number; errorCode: string; errorMessage: string; remediation?: string }
+  >()
   private readonly platformStateRoot: string | null
   private readonly onPlatformSessionPathUpdated?: (
     platform: PlatformId,
@@ -933,6 +1004,12 @@ export class ChannelSessionCoordinator {
       typeof options.whoamiRetryDelayMs === 'number' && options.whoamiRetryDelayMs >= 0
         ? options.whoamiRetryDelayMs
         : DEFAULT_WHOAMI_RETRY_DELAY_MS
+    this.whoamiTransportCooldownMs =
+      typeof options.whoamiTransportCooldownMs === 'number' &&
+      options.whoamiTransportCooldownMs >= 0
+        ? options.whoamiTransportCooldownMs
+        : DEFAULT_WHOAMI_TRANSPORT_COOLDOWN_MS
+    this.now = options.now ?? Date.now
     this.onPlatformSessionPathUpdated = options.onPlatformSessionPathUpdated
     this.onPlatformMutexQueued = options.onPlatformMutexQueued
     this.protocolClientFactory = options.protocolClientFactory
@@ -1362,6 +1439,70 @@ export class ChannelSessionCoordinator {
     return [...hydratedPlatforms]
   }
 
+  private getActiveTransportCooldown(
+    slotKey: ChannelSlotKey
+  ): { at: number; errorCode: string; errorMessage: string; remediation?: string } | null {
+    if (this.whoamiTransportCooldownMs <= 0) return null
+    const entry = this.lastWhoamiTransportFailureAt.get(slotKey)
+    if (!entry) return null
+    if (this.now() - entry.at < this.whoamiTransportCooldownMs) {
+      return entry
+    }
+    this.lastWhoamiTransportFailureAt.delete(slotKey)
+    return null
+  }
+
+  private recordWhoamiTransportFailure(
+    slotKey: ChannelSlotKey,
+    platform: PlatformId,
+    res: CliExecutionResult<LiepinWhoamiData>
+  ): void {
+    if (this.whoamiTransportCooldownMs <= 0) return
+    this.lastWhoamiTransportFailureAt.set(slotKey, {
+      at: this.now(),
+      errorCode: res.errorCode || res.signal.code || 'WHOAMI_TRANSPORT_FAILED',
+      errorMessage:
+        res.errorMessage ||
+        res.signal.chineseReason ||
+        `${platformDisplayName(platform)}身份核验网络异常，请稍后重试。`,
+      remediation: res.signal.remediation
+    })
+  }
+
+  private runCoalescedWhoamiProbe(
+    slotKey: ChannelSlotKey,
+    platform: PlatformId,
+    client: ChannelProtocolClient
+  ): Promise<CliExecutionResult<LiepinWhoamiData>> {
+    const existing = this.inFlightWhoamiProbe.get(slotKey)
+    if (existing) return existing
+
+    const probePromise = (async (): Promise<CliExecutionResult<LiepinWhoamiData>> => {
+      let whoamiRes = await client.whoami()
+      if (!whoamiRes.ok && isTransientWhoamiFailure(whoamiRes)) {
+        await sleep(this.whoamiRetryDelayMs)
+        whoamiRes = await client.whoami()
+      }
+      if (whoamiRes.ok) {
+        this.lastWhoamiTransportFailureAt.delete(slotKey)
+      } else if (
+        isPersistentWhoamiTransportFailure(whoamiRes) ||
+        isTransportErrorCodeOrMeta(whoamiRes.errorCode || whoamiRes.signal.code, whoamiRes.errorMeta)
+      ) {
+        this.recordWhoamiTransportFailure(slotKey, platform, whoamiRes)
+      }
+      return whoamiRes
+    })()
+
+    this.inFlightWhoamiProbe.set(slotKey, probePromise)
+    void probePromise.finally(() => {
+      if (this.inFlightWhoamiProbe.get(slotKey) === probePromise) {
+        this.inFlightWhoamiProbe.delete(slotKey)
+      }
+    })
+    return probePromise
+  }
+
   /**
    * Read-only live verification for sessions hydrated from disk on startup (across all slots).
    */
@@ -1385,14 +1526,14 @@ export class ChannelSessionCoordinator {
 
         const client = this.protocolClients.get(slotKey)
         if (!client?.whoami) return
-
-        let whoamiRes = await client.whoami().catch(() => null)
-        if (!whoamiRes) return
-        if (!whoamiRes.ok && isTransientWhoamiFailure(whoamiRes)) {
-          await sleep(this.whoamiRetryDelayMs)
-          whoamiRes = await client.whoami().catch(() => null)
-          if (!whoamiRes) return
+        if (!this.inFlightWhoamiProbe.has(slotKey) && this.getActiveTransportCooldown(slotKey)) {
+          return
         }
+
+        const whoamiRes = await this.runCoalescedWhoamiProbe(slotKey, platform, client).catch(
+          () => null
+        )
+        if (!whoamiRes) return
 
         // Re-check latest state so async probe NEVER overwrites an active AI lock or manual sync
         const latest = this.getStatus(slotKey)
@@ -2335,13 +2476,14 @@ export class ChannelSessionCoordinator {
   async syncFromBrowserSnapshot(
     target: ChannelTarget,
     snapshot: BrowserSessionSnapshot,
-    accountId?: string
+    accountId?: string,
+    options: { background?: boolean } = {}
   ): Promise<ChannelSessionStatus> {
     const { platform, slotId, slotKey } = this.resolveSlotTarget(target, accountId)
     this.assertPlatformEnabled(platform)
     this.assertNotLockedByAiSession(slotKey)
     this.lastSnapshots.set(slotKey, snapshot)
-    return this.syncFromBrowserInHumanMode(platform, snapshot, slotId)
+    return this.syncFromBrowserInHumanMode(platform, snapshot, slotId, options)
   }
 
   /**
@@ -2351,7 +2493,8 @@ export class ChannelSessionCoordinator {
   async syncFromBrowserInHumanMode(
     target: ChannelTarget,
     directSnapshot?: BrowserSessionSnapshot,
-    accountId?: string
+    accountId?: string,
+    options: { background?: boolean } = {}
   ): Promise<ChannelSessionStatus> {
     const { platform, slotId, slotKey } = this.resolveSlotTarget(target, accountId)
     this.assertPlatformEnabled(platform)
@@ -2478,11 +2621,30 @@ export class ChannelSessionCoordinator {
       }
     }
 
-    let whoamiRes = await client.whoami()
-    if (!whoamiRes.ok && isTransientWhoamiFailure(whoamiRes)) {
-      await sleep(this.whoamiRetryDelayMs)
-      whoamiRes = await client.whoami()
+    const activeCooldown =
+      options.background === true && !this.inFlightWhoamiProbe.has(slotKey)
+        ? this.getActiveTransportCooldown(slotKey)
+        : null
+    if (activeCooldown) {
+      const warning = await this.buildEnrichedWorkspaceWarning(
+        slotKey,
+        activeCooldown.errorCode,
+        activeCooldown.errorMessage,
+        activeCooldown.remediation
+      )
+      return this.transition(slotKey, {
+        state: 'human_gui',
+        interventionKind: null,
+        interventionReason: null,
+        interventionCode: null,
+        workspaceWarning: warning,
+        aiStartedAt: null,
+        officialViewLocked: false,
+        protocolAllowed: false
+      })
     }
+
+    const whoamiRes = await this.runCoalescedWhoamiProbe(slotKey, platform, client)
     if (whoamiRes.signal.isRiskBlocked || whoamiRes.signal.isAuthLost) {
       return this.enterInterventionRequired(
         slotKey,
@@ -2888,13 +3050,44 @@ export class ChannelSessionCoordinator {
         throw err
       }
       if (!whoamiRes.ok) {
-        return this.transition(slotKey, {
-          state: 'logged_out',
-          accountName: null,
-          accountId: null,
-          companyName: null,
-          quotaSummary: null,
-          lastSyncedAt: null,
+        if (isUnauthenticatedWhoamiFailure(whoamiRes)) {
+          return this.transition(slotKey, {
+            state: 'logged_out',
+            accountName: null,
+            accountId: null,
+            companyName: null,
+            quotaSummary: null,
+            lastSyncedAt: null,
+            aiStartedAt: null,
+            activeToolName: null,
+            activeActionLabel: null,
+            lockMode: 'idle',
+            interventionKind: null,
+            interventionReason: null,
+            interventionCode: null,
+            workspaceWarning: null,
+            officialViewLocked: false,
+            protocolAllowed: false,
+            sessionTurnActive: false
+          })
+        }
+        if (
+          isPersistentWhoamiTransportFailure(whoamiRes) ||
+          isTransportErrorCodeOrMeta(whoamiRes.errorCode || whoamiRes.signal.code, whoamiRes.errorMeta)
+        ) {
+          this.recordWhoamiTransportFailure(slotKey, platform, whoamiRes)
+        }
+        const warning = await this.buildEnrichedWorkspaceWarning(
+          slotKey,
+          whoamiRes.errorCode || whoamiRes.signal.code || 'WHOAMI_FAILED',
+          whoamiRes.errorMessage ||
+            whoamiRes.signal.chineseReason ||
+            `${platformDisplayName(platform)}身份核验失败，请稍后重试。`,
+          whoamiRes.signal.remediation
+        )
+        // Preserve existing lastSyncedAt & account identity on transport/lock failures (do NOT demote to logged_out)
+        this.transition(slotKey, {
+          state: 'human_gui',
           aiStartedAt: null,
           activeToolName: null,
           activeActionLabel: null,
@@ -2902,12 +3095,13 @@ export class ChannelSessionCoordinator {
           interventionKind: null,
           interventionReason: null,
           interventionCode: null,
-          workspaceWarning: null,
+          workspaceWarning: warning,
           officialViewLocked: false,
-          protocolAllowed: false,
-          sessionTurnActive: false
+          protocolAllowed: false
         })
+        throw createCodedError(warning.code, warning.message)
       }
+      this.lastWhoamiTransportFailureAt.delete(slotKey)
 
       const whoamiIdentity = extractWhoamiIdentity(whoamiRes.data ?? {})
 
@@ -3512,6 +3706,7 @@ export class ChannelSessionCoordinator {
       return { status, archived: archiveRes.archived, archivedPath: archiveRes.archivedPath }
     }
 
+    this.lastWhoamiTransportFailureAt.delete(slotKey)
     const whoamiRes = await client.whoami()
     if (whoamiRes.ok) {
       const identity = extractWhoamiIdentity(whoamiRes.data ?? {})
