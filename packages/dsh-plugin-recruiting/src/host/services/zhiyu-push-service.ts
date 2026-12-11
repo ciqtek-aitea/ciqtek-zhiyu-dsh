@@ -61,9 +61,14 @@ export interface HttpPushBatchInput {
   platform: PlatformId
   candidateUids: string[]
   reviewerIds: string[]
+  reviewerProfiles?: ReadonlyArray<
+    Pick<ZhiyuReviewer, 'userId' | 'name' | 'department' | 'title' | 'employeeNo'>
+  >
   account?: string
   title?: string
   jobTitle?: string
+  recommendedJobTitle?: string
+  recommendedJobKey?: string
   reportMarkdown?: string
   confirmedByUser: boolean
   requestId?: string
@@ -77,6 +82,8 @@ export interface BotPushBatchInput {
   reviewerIds: string[]
   roundId?: string
   jobTitle?: string
+  recommendedJobTitle?: string
+  recommendedJobKey?: string
   title?: string
   account?: string
   reportMarkdown?: string
@@ -407,7 +414,26 @@ export class ZhiyuPushService {
    * Read-only reviewer lookup for HTTP API (preserves legacy `ZhiyuReviewer[]` response and error propagation).
    */
   async searchReviewersForHttp(query: string, page = 1): Promise<ZhiyuReviewer[]> {
-    return this.zhiyuClient.listReviewers({ query, page })
+    const res = await this.searchReviewersWithSourceForHttp(query, page)
+    return res.reviewers
+  }
+
+  /**
+   * Read-only reviewer lookup for HTTP / Mobile Bridge:
+   * - Non-empty query -> live Zhiyu OneID directory search (`source: 'search'`)
+   * - Empty query -> local recent reviewers shared by desktop & mobile (`source: 'recent'`)
+   */
+  async searchReviewersWithSourceForHttp(
+    query: string,
+    page = 1
+  ): Promise<{ reviewers: ZhiyuReviewer[]; source: 'search' | 'recent' }> {
+    const trimmed = query.trim()
+    if (!trimmed) {
+      const recent = await this.configStore.readRecentReviewers(12).catch(() => [])
+      return { reviewers: recent, source: 'recent' }
+    }
+    const reviewers = await this.zhiyuClient.listReviewers({ query: trimmed, page })
+    return { reviewers, source: 'search' }
   }
 
   /**
@@ -865,7 +891,7 @@ export class ZhiyuPushService {
     const canonicalUids = inspections.map((i) => i.canonicalUid)
 
     try {
-      return await this.zhiyuClient.pushBatch({
+      const result = await this.zhiyuClient.pushBatch({
         roundId: resolvedRoundId,
         platform: input.platform,
         candidateUids: canonicalUids.length > 0 ? canonicalUids : input.candidateUids,
@@ -876,8 +902,20 @@ export class ZhiyuPushService {
         confirmedByUser: input.confirmedByUser,
         requestId: input.requestId,
         appendTo: input.appendTo,
-        revisionReason: input.revisionReason
+        revisionReason: input.revisionReason,
+        recommendedJobTitle: input.recommendedJobTitle,
+        recommendedJobKey: input.recommendedJobKey
       })
+      if (result.transaction.status === 'succeeded' && input.reviewerProfiles?.length) {
+        const selectedIdSet = new Set(input.reviewerIds.map((id) => id.trim()).filter(Boolean))
+        const matchedProfiles = input.reviewerProfiles.filter((r) =>
+          selectedIdSet.has(r.userId.trim())
+        )
+        if (matchedProfiles.length > 0) {
+          await this.configStore.recordRecentReviewers(matchedProfiles).catch(() => undefined)
+        }
+      }
+      return result
     } finally {
       await this.syncPostPushStores(resolvedRoundId, input.platform)
     }
@@ -936,9 +974,10 @@ export class ZhiyuPushService {
       input.account,
       firstBotCandidateAccount
     )
+    const effectiveTargetJobTitle = input.recommendedJobTitle?.trim() || inferredJobTitle
     const effectiveTitle =
       input.title?.trim() ||
-      `${platformDisplayLabel(input.platform)}-${inferredJobTitle}-${effectiveRoundId}`
+      `${platformDisplayLabel(input.platform)}-${effectiveTargetJobTitle}-${effectiveRoundId}`
     const effectiveRequestId =
       input.requestId?.trim() ||
       buildDeterministicPushRequestId({
@@ -1229,7 +1268,9 @@ export class ZhiyuPushService {
         confirmedByUser: true,
         requestId: effectiveRequestId,
         appendTo: input.appendTo,
-        revisionReason: input.revisionReason
+        revisionReason: input.revisionReason,
+        recommendedJobTitle: input.recommendedJobTitle,
+        recommendedJobKey: input.recommendedJobKey
       })
       return {
         ...basePayload,

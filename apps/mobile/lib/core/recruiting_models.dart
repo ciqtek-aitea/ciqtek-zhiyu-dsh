@@ -496,6 +496,40 @@ class RecruitingBatch {
   }
 }
 
+/// Autocomplete job option returned by `GET /__dsh_bots/recruiting/batches` (`recommendedJobOptions`).
+class RecommendedJobOption {
+  const RecommendedJobOption({
+    required this.jobTitle,
+    this.jobKey,
+    this.jobStatus = 'unknown',
+    this.hasPrompt = false,
+    this.source = '',
+  });
+
+  final String jobTitle;
+  final String? jobKey;
+  final String jobStatus;
+  final bool hasPrompt;
+  final String source;
+
+  bool get isActive => jobStatus == 'active';
+
+  static RecommendedJobOption? parse(Object? raw) {
+    final m = jMap(raw);
+    final title = jStr(m['jobTitle']).trim();
+    if (title.isEmpty) return null;
+    final key = jStr(m['jobKey']).trim();
+    final status = jStr(m['jobStatus']).trim();
+    return RecommendedJobOption(
+      jobTitle: title,
+      jobKey: key.isEmpty ? null : key,
+      jobStatus: status.isEmpty ? 'unknown' : status,
+      hasPrompt: jTrue(m['hasPrompt']),
+      source: jStr(m['source']).trim(),
+    );
+  }
+}
+
 /// Top-level response of `GET /__dsh_bots/recruiting/batches`.
 class RecruitingBatchesResponse {
   const RecruitingBatchesResponse({
@@ -504,6 +538,7 @@ class RecruitingBatchesResponse {
     this.totalBatchEntries = 0,
     this.unreviewedCount = 0,
     this.jobs = const [],
+    this.recommendedJobOptions = const [],
   });
 
   final List<RecruitingBatch> batches;
@@ -511,11 +546,13 @@ class RecruitingBatchesResponse {
   final int totalBatchEntries;
   final int unreviewedCount;
   final List<String> jobs;
+  final List<RecommendedJobOption> recommendedJobOptions;
 
   RecruitingBatchesResponse copyWith({
     List<RecruitingBatch>? batches,
     int? unreviewedCount,
     List<String>? jobs,
+    List<RecommendedJobOption>? recommendedJobOptions,
   }) =>
       RecruitingBatchesResponse(
         batches: batches ?? this.batches,
@@ -523,6 +560,7 @@ class RecruitingBatchesResponse {
         totalBatchEntries: totalBatchEntries,
         unreviewedCount: unreviewedCount ?? this.unreviewedCount,
         jobs: jobs ?? this.jobs,
+        recommendedJobOptions: recommendedJobOptions ?? this.recommendedJobOptions,
       );
 
   static RecruitingBatchesResponse parse(Object? raw) {
@@ -545,6 +583,12 @@ class RecruitingBatchesResponse {
     }
     final rawJobs = jStrings(data['jobs']).where((j) => j.trim().isNotEmpty).toList();
     final jobs = rawJobs.isNotEmpty ? rawJobs : (derivedJobs.toList()..sort());
+    final parsedOptions = <RecommendedJobOption>[
+      for (final item in jList(data['recommendedJobOptions'])) ?RecommendedJobOption.parse(item),
+    ];
+    final effectiveRecommendedOptions = parsedOptions.isNotEmpty
+        ? parsedOptions
+        : [for (final j in jobs) RecommendedJobOption(jobTitle: j, source: 'batches')];
     final unreviewed = data['unreviewedCount'] is num ? (data['unreviewedCount'] as num).toInt() : computedUnreviewed;
     return RecruitingBatchesResponse(
       batches: batches,
@@ -552,6 +596,7 @@ class RecruitingBatchesResponse {
       totalBatchEntries: data['totalBatchEntries'] is num ? (data['totalBatchEntries'] as num).toInt() : batches.fold(0, (s, b) => s + b.candidates.length),
       unreviewedCount: unreviewed,
       jobs: jobs,
+      recommendedJobOptions: effectiveRecommendedOptions,
     );
   }
 }
@@ -1136,40 +1181,73 @@ class ZhiyuReviewer {
   }
 }
 
+class ZhiyuReviewersResponse {
+  const ZhiyuReviewersResponse({
+    required this.reviewers,
+    this.source = 'search',
+  });
+
+  final List<ZhiyuReviewer> reviewers;
+  final String source;
+
+  bool get isRecent => source == 'recent';
+}
+
 class ZhiyuPushRequest {
   const ZhiyuPushRequest({
-    required this.roundId,
+    this.roundId,
     required this.platform,
     required this.candidateUids,
     required this.reviewerIds,
+    this.reviewerProfiles = const [],
     required this.confirmedByUser,
     required this.requestId,
     this.title,
     this.jobTitle,
+    this.recommendedJobTitle,
+    this.recommendedJobKey,
     this.reportMarkdown,
     this.account,
   });
 
-  final String roundId;
+  final String? roundId;
   final String platform;
   final List<String> candidateUids;
   final List<String> reviewerIds;
+  final List<ZhiyuReviewer> reviewerProfiles;
   final bool confirmedByUser;
   final String requestId;
   final String? title;
   final String? jobTitle;
+  final String? recommendedJobTitle;
+  final String? recommendedJobKey;
   final String? reportMarkdown;
   final String? account;
 
   Map<String, Object?> toJson() => {
-        'roundId': roundId,
+        'roundId': (roundId != null && roundId!.trim().isNotEmpty) ? roundId!.trim() : null,
         'platform': platform,
         'candidateUids': candidateUids,
         'reviewerIds': reviewerIds,
+        if (reviewerProfiles.isNotEmpty)
+          'reviewerProfiles': [
+            for (final r in reviewerProfiles)
+              {
+                'userId': r.userId,
+                'name': r.name,
+                'department': r.department,
+                'title': r.title,
+                'employeeNo': r.employeeNo,
+              },
+          ],
         'confirmedByUser': confirmedByUser,
         'requestId': requestId,
         if (title != null && title!.trim().isNotEmpty) 'title': title!.trim(),
         if (jobTitle != null && jobTitle!.trim().isNotEmpty) 'jobTitle': jobTitle!.trim(),
+        if (recommendedJobTitle != null && recommendedJobTitle!.trim().isNotEmpty)
+          'recommendedJobTitle': recommendedJobTitle!.trim(),
+        if (recommendedJobKey != null && recommendedJobKey!.trim().isNotEmpty)
+          'recommendedJobKey': recommendedJobKey!.trim(),
         if (reportMarkdown != null && reportMarkdown!.trim().isNotEmpty) 'reportMarkdown': reportMarkdown!.trim(),
         if (account != null && account!.trim().isNotEmpty) 'account': account!.trim(),
       };

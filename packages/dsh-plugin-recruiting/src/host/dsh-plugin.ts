@@ -6444,6 +6444,14 @@ export function buildRecruitingDshToolSpecs(
           type: 'string',
           description: '可选岗位名称（用于直推轮次与知遇批次标题）。'
         },
+        recommendedJobTitle: {
+          type: 'string',
+          description: '可选跨岗推荐目标岗位名称；与原筛出岗位不同时仅改写发往知遇的岗位上下文并独立建批附来源溯源，不修改本地轮次。'
+        },
+        recommendedJobKey: {
+          type: 'string',
+          description: '可选跨岗推荐目标岗位 key（省略时自动按平台与目标岗位确定性派生）。'
+        },
         title: {
           type: 'string',
           description: '可选自定义知遇批次标题。'

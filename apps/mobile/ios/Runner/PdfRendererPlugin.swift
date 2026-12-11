@@ -67,13 +67,7 @@ final class PdfRendererPlugin: NSObject, FlutterPlugin {
 
       queue.async { [weak self] in
         guard let self else { return }
-        let doc: PDFDocument
-        if let cached = self.documents[path] {
-          doc = cached
-        } else if let opened = PDFDocument(url: URL(fileURLWithPath: path)) {
-          self.documents[path] = opened
-          doc = opened
-        } else {
+        guard let doc = self.documents[path] else {
           DispatchQueue.main.async {
             result(FlutterError(code: "NOT_OPEN", message: "PDF document is not open", details: nil))
           }

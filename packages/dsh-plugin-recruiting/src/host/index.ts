@@ -344,6 +344,8 @@ export function createRecruitingHostPlugin(
     talentPoolStore,
     captureBatchStore,
     zhiyuClient,
+    zhiyuPushService,
+    jobPromptStore,
     workbenchDir: options.mobileBridgeWorkbenchDir
   })
 

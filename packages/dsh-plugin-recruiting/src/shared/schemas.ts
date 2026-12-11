@@ -324,6 +324,10 @@ export const pushTransactionSchema = z.object({
   sourceRunId: z.string().min(1),
   appendTo: z.string().min(1).nullable().optional(),
   revisionReason: z.string().min(1).nullable().optional(),
+  isCrossJob: z.boolean().optional(),
+  sourceJobTitle: z.string().min(1).max(200).nullable().optional(),
+  recommendedJobTitle: z.string().min(1).max(200).nullable().optional(),
+  effectiveJobContextKey: z.string().min(1).max(200).nullable().optional(),
   title: z.string().min(1),
   account: z.string().min(1),
   candidateUids: z.array(z.string().min(1)).min(1),
@@ -345,6 +349,30 @@ export const zhiyuReviewerSchema = z.object({
   title: z.string(),
   employeeNo: z.string(),
   status: z.string().optional()
+})
+
+export const zhiyuReviewerProfileSnapshotSchema = z.object({
+  userId: z.string().trim().min(1).max(120),
+  name: z.string().trim().min(1).max(120),
+  department: z.string().max(160).optional().default(''),
+  title: z.string().max(160).optional().default(''),
+  employeeNo: z.string().max(64).optional().default('')
+})
+
+export const recentReviewerRecordSchema = z.object({
+  userId: z.string().min(1).max(120),
+  name: z.string().min(1).max(120),
+  department: z.string().max(160),
+  title: z.string().max(160),
+  employeeNo: z.string().max(64),
+  lastUsedAt: z.string().min(1),
+  useCount: z.number().int().positive()
+})
+
+export const recentReviewersFileSchema = z.object({
+  version: z.literal(1),
+  updatedAt: z.string().min(1),
+  items: z.array(recentReviewerRecordSchema).max(50)
 })
 
 export const zhiyuAuthStatusSchema = z.object({

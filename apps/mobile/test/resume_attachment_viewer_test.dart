@@ -10,6 +10,7 @@ import 'package:dsh_bots/core/recruiting_models.dart';
 import 'package:dsh_bots/core/resume_cache_manager.dart';
 import 'package:dsh_bots/l10n/app_localizations.dart';
 import 'package:dsh_bots/state/recruiting_state.dart';
+import 'package:dsh_bots/ui/attachment_reader_controller.dart';
 import 'package:dsh_bots/ui/resume_attachment_viewer_page.dart';
 import 'package:dsh_bots/ui/theme.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -461,5 +462,149 @@ void main() {
 
       await tester.pumpWidget(const SizedBox());
     });
+
+    test('Item #193 A3: AttachmentReaderController enforces 5-page LRU cap and prevents handle leaks on rapid candidate switch races', () async {
+      final tempDir = await Directory.systemTemp.createTemp('dsh_lru_race_');
+      addTearDown(() async {
+        if (await tempDir.exists()) await tempDir.delete(recursive: true);
+      });
+      final cacheMgr = ResumeCacheManager(tempDirProvider: () async => tempDir);
+      addTearDown(cacheMgr.dispose);
+
+      final api = _StreamingAttachmentApi();
+      final recApi = RecruitingApi(api: api, cacheManager: cacheMgr);
+
+      // 1. 12-page PDF: requesting 9 pages strictly caps resident LRU cache at <= 5 pages.
+      final lruPdf = _FakePdfRenderer()..pageCount = 12;
+      final ctrl = AttachmentReaderController(pdfRenderer: lruPdf, maxCachedPages: 5);
+      final candA = RecruitingCandidateCard(
+        uid: 'lru-a',
+        name: '多页候选人A',
+        platform: 'liepin',
+        attachment: const CandidateAttachmentInfo(
+          kind: 'original_attachment',
+          verified: true,
+          filename: 'a.pdf',
+          mimeType: 'application/pdf',
+          sizeBytes: 2048,
+          sha256: 'sha-lru-a',
+        ),
+      );
+      await ctrl.loadCandidate(
+        candidate: candA,
+        api: recApi,
+        actorSub: 'emp-1',
+        computerId: 'comp-1',
+        droppedErrorMessage: 'dropped',
+        downloadFailedFallback: 'failed',
+      );
+      for (var p = 0; p < 9; p++) {
+        ctrl.setCurrentPage(p + 1);
+        await ctrl.requestPage(p);
+        expect(ctrl.cachedPageCount, lessThanOrEqualTo(5));
+      }
+      expect(ctrl.cachedPageCount, 5);
+
+      // 2. Rapid switch race: while candB's open() is still pending, user switches to candC ->
+      // late open(candB) MUST immediately trigger compensating close(candB), leaving only candC open!
+      final delayedOpenB = Completer<PdfDocumentInfo>();
+      final opened = <String>[];
+      final closed = <String>[];
+      final racePdf = _RacePdfRenderer(
+        onOpen: (path) {
+          opened.add(path);
+          if (opened.length == 1) return delayedOpenB.future;
+          return Future.value(
+            const PdfDocumentInfo(pageCount: 1, pages: [PdfPageSize(width: 595, height: 842)]),
+          );
+        },
+        onClose: (path) async => closed.add(path),
+      );
+      final raceCtrl = AttachmentReaderController(pdfRenderer: racePdf);
+      final candB = RecruitingCandidateCard(
+        uid: 'race-b',
+        name: '竞态B',
+        platform: 'liepin',
+        attachment: const CandidateAttachmentInfo(
+          kind: 'original_attachment',
+          verified: true,
+          filename: 'b.pdf',
+          mimeType: 'application/pdf',
+          sizeBytes: 512,
+          sha256: 'sha-race-b',
+        ),
+      );
+      final candC = RecruitingCandidateCard(
+        uid: 'race-c',
+        name: '竞态C',
+        platform: 'liepin',
+        attachment: const CandidateAttachmentInfo(
+          kind: 'original_attachment',
+          verified: true,
+          filename: 'c.pdf',
+          mimeType: 'application/pdf',
+          sizeBytes: 512,
+          sha256: 'sha-race-c',
+        ),
+      );
+
+      final loadB = raceCtrl.loadCandidate(
+        candidate: candB,
+        api: recApi,
+        actorSub: 'emp-1',
+        computerId: 'comp-1',
+        droppedErrorMessage: 'dropped',
+        downloadFailedFallback: 'failed',
+      );
+      // Wait until candB reaches pdfRenderer.open()
+      while (opened.isEmpty) {
+        await Future<void>.delayed(const Duration(milliseconds: 5));
+      }
+      final pathB = opened.first;
+
+      // Immediately switch to candC before candB's open() completes!
+      await raceCtrl.loadCandidate(
+        candidate: candC,
+        api: recApi,
+        actorSub: 'emp-1',
+        computerId: 'comp-1',
+        droppedErrorMessage: 'dropped',
+        downloadFailedFallback: 'failed',
+      );
+      final pathC = raceCtrl.openPdfPath!;
+      expect(pathC, isNot(pathB));
+
+      // Now candB's stale open() resolves -> MUST immediately close(pathB) and keep pathC active!
+      delayedOpenB.complete(
+        const PdfDocumentInfo(pageCount: 2, pages: [PdfPageSize(width: 595, height: 842), PdfPageSize(width: 595, height: 842)]),
+      );
+      await loadB;
+      await Future<void>.delayed(const Duration(milliseconds: 10));
+
+      expect(closed, contains(pathB));
+      expect(raceCtrl.openPdfPath, pathC);
+
+      raceCtrl.dispose();
+      ctrl.dispose();
+      await Future<void>.delayed(const Duration(milliseconds: 10));
+      expect(closed, contains(pathC));
+      expect(opened.length, closed.length);
+    });
   });
+}
+
+class _RacePdfRenderer implements PdfPageRenderer {
+  _RacePdfRenderer({required this.onOpen, required this.onClose});
+
+  final Future<PdfDocumentInfo> Function(String path) onOpen;
+  final Future<void> Function(String path) onClose;
+
+  @override
+  Future<PdfDocumentInfo> open(String path) => onOpen(path);
+
+  @override
+  Future<Uint8List> renderPage(String path, int pageIndex, {double scale = 2.0}) async => _kTinyPng;
+
+  @override
+  Future<void> close(String path) => onClose(path);
 }

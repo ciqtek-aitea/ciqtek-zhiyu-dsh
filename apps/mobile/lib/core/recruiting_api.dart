@@ -504,7 +504,7 @@ class RecruitingApi {
   }
 
   /// 8. `GET /__dsh_bots/recruiting/zhiyu/reviewers?q=&page=`
-  Future<List<ZhiyuReviewer>> searchZhiyuReviewers({String q = '', int page = 1}) =>
+  Future<ZhiyuReviewersResponse> searchZhiyuReviewersWithMeta({String q = '', int page = 1}) =>
       _withOneIdRetry((headers) async {
         final params = <String, String>{
           if (q.trim().isNotEmpty) 'q': q.trim(),
@@ -515,10 +515,20 @@ class RecruitingApi {
         final okMap = await _assertJsonOk(raw);
         final data = okMap['data'] is Map ? jMap(okMap['data']) : okMap;
         final listRaw = data['reviewers'] ?? data['items'];
-        return [
-          for (final item in jList(listRaw)) ?ZhiyuReviewer.parse(item),
-        ];
+        final rawSource = jStr(data['source']).trim();
+        final source = rawSource.isNotEmpty ? rawSource : (q.trim().isEmpty ? 'recent' : 'search');
+        return ZhiyuReviewersResponse(
+          reviewers: [
+            for (final item in jList(listRaw)) ?ZhiyuReviewer.parse(item),
+          ],
+          source: source,
+        );
       });
+
+  Future<List<ZhiyuReviewer>> searchZhiyuReviewers({String q = '', int page = 1}) async {
+    final res = await searchZhiyuReviewersWithMeta(q: q, page: page);
+    return res.reviewers;
+  }
 
   /// 9. `POST /__dsh_bots/recruiting/zhiyu/push`
   Future<ZhiyuPushResult> pushToZhiyu(ZhiyuPushRequest req) =>

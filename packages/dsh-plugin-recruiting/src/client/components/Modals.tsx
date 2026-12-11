@@ -1,6 +1,7 @@
-import { useEffect, useState } from 'react'
-import { ExternalLink, FileText, KeyRound, Search, ShieldAlert, X } from 'lucide-react'
+import { useEffect, useMemo, useRef, useState } from 'react'
+import { Briefcase, ChevronDown, ExternalLink, FileText, KeyRound, RotateCcw, Search, ShieldAlert, Users, X } from 'lucide-react'
 import type {
+  AvailableJobOption,
   OpenAttachmentPreview,
   PlatformId,
   ReviewCandidate,
@@ -14,8 +15,104 @@ import {
   type PushRoundGroup
 } from '../lib/review-utils.js'
 
+const MAX_SELECTED_REVIEWERS = 20
+
+export interface PushPreviewConfirmOptions {
+  recommendedJobTitle?: string
+  recommendedJobKey?: string
+  reviewerProfiles?: ZhiyuReviewer[]
+}
+
+export interface RecommendedJobSuggestionItem {
+  jobTitle: string
+  jobKey?: string | null
+  jobStatus?: 'active' | 'offline' | 'unknown'
+  hasPrompt?: boolean
+}
+
+export function normalizePushJobTitle(title: string | null | undefined): string {
+  return (title ?? '').trim().replace(/\s+/g, ' ').toLowerCase()
+}
+
+export function isCrossJobRecommendationTitle(
+  sourceJobTitle: string,
+  recommendedJobTitle: string,
+  isMultiRound = false
+): boolean {
+  const cleanRec = recommendedJobTitle.trim()
+  if (!cleanRec) return false
+  if (isMultiRound) return true
+  return normalizePushJobTitle(cleanRec) !== normalizePushJobTitle(sourceJobTitle)
+}
+
+export function buildDefaultPushBatchTitle(params: {
+  platform: PlatformId
+  sourceJobTitle: string
+  roundId: string
+  isMultiRound: boolean
+  recommendedJobTitle?: string
+}): string {
+  const platLabel = platformDisplayLabel(params.platform)
+  const cleanRec = (params.recommendedJobTitle ?? '').trim()
+  if (params.isMultiRound) {
+    return cleanRec ? `${platLabel}-${cleanRec}-跨岗批量推荐` : `${platLabel}-跨岗位批量推送`
+  }
+  const effectiveTitle = cleanRec || params.sourceJobTitle
+  return `${platLabel}-${effectiveTitle}-${params.roundId}`
+}
+
+export function buildRecommendedJobSuggestions(
+  options: readonly AvailableJobOption[] | undefined,
+  extraTitles: readonly string[] = []
+): RecommendedJobSuggestionItem[] {
+  const byNorm = new Map<string, RecommendedJobSuggestionItem>()
+  for (const opt of options ?? []) {
+    const title = opt.jobTitle.trim()
+    const norm = normalizePushJobTitle(title)
+    if (!norm) continue
+    const existing = byNorm.get(norm)
+    if (!existing) {
+      byNorm.set(norm, {
+        jobTitle: title,
+        jobKey: opt.jobKey ?? null,
+        jobStatus: opt.jobStatus ?? 'unknown',
+        hasPrompt: Boolean(opt.hasPrompt)
+      })
+    } else {
+      if (existing.jobStatus !== 'active' && opt.jobStatus === 'active') {
+        existing.jobStatus = 'active'
+      }
+      if (!existing.hasPrompt && opt.hasPrompt) {
+        existing.hasPrompt = true
+      }
+      if (!existing.jobKey && opt.jobKey) {
+        existing.jobKey = opt.jobKey
+      }
+    }
+  }
+  for (const raw of extraTitles) {
+    const title = raw.trim()
+    const norm = normalizePushJobTitle(title)
+    if (!norm || byNorm.has(norm)) continue
+    byNorm.set(norm, {
+      jobTitle: title,
+      jobKey: null,
+      jobStatus: 'unknown',
+      hasPrompt: false
+    })
+  }
+  const statusRank = (s?: 'active' | 'offline' | 'unknown'): number =>
+    s === 'active' ? 0 : s === 'offline' ? 2 : 1
+  return [...byNorm.values()].sort((a, b) => {
+    const sr = statusRank(a.jobStatus) - statusRank(b.jobStatus)
+    if (sr !== 0) return sr
+    if (Boolean(a.hasPrompt) !== Boolean(b.hasPrompt)) return a.hasPrompt ? -1 : 1
+    return a.jobTitle.localeCompare(b.jobTitle, 'zh-CN')
+  })
+}
+
 /* =========================================================
-   1. PUSH PREVIEW MODAL (Same-Name OneID Disambiguation + Submit Lock)
+   1. PUSH PREVIEW MODAL (Cross-Job + Multi-Reviewer + Submit Lock)
    ========================================================= */
 export interface PushPreviewModalProps {
   open: boolean
@@ -25,11 +122,16 @@ export interface PushPreviewModalProps {
   jobTitle: string
   candidates: ReviewCandidate[]
   roundGroups?: PushRoundGroup[]
+  availableJobOptions?: AvailableJobOption[]
   zhiyuAuthenticated?: boolean | null
   onOpenZhiyuAuth?: () => void
   onRefreshZhiyuAuth?: () => void
   onSearchReviewers: (query: string) => Promise<ZhiyuReviewer[]>
-  onConfirmPush: (reviewerIds: string[], title: string) => Promise<void>
+  onConfirmPush: (
+    reviewerIds: string[],
+    title: string,
+    options?: PushPreviewConfirmOptions
+  ) => Promise<void>
   onClose: () => void
 }
 
@@ -41,6 +143,7 @@ export function PushPreviewModal({
   jobTitle,
   candidates,
   roundGroups,
+  availableJobOptions,
   zhiyuAuthenticated = null,
   onOpenZhiyuAuth,
   onRefreshZhiyuAuth,
@@ -49,51 +152,119 @@ export function PushPreviewModal({
   onClose
 }: PushPreviewModalProps) {
   const isMultiRound = Boolean(roundGroups && roundGroups.length > 1)
-  const defaultTitle = isMultiRound
-    ? `${platformDisplayLabel(platform)}-跨岗位批量推送`
-    : `${platformDisplayLabel(platform)}-${jobTitle}-${roundId}`
+  const initialRecommendedJob = isMultiRound ? '' : jobTitle
+  const initialDefaultTitle = buildDefaultPushBatchTitle({
+    platform,
+    sourceJobTitle: jobTitle,
+    roundId,
+    isMultiRound,
+    recommendedJobTitle: initialRecommendedJob
+  })
+
+  const [recommendedJobTitle, setRecommendedJobTitle] = useState(initialRecommendedJob)
+  const [recommendedJobKey, setRecommendedJobKey] = useState<string | undefined>(undefined)
+  const [jobDropdownOpen, setJobDropdownOpen] = useState(false)
+  const [titleManuallyEdited, setTitleManuallyEdited] = useState(false)
+  const [batchTitle, setBatchTitle] = useState(initialDefaultTitle)
+
   const [reviewerQuery, setReviewerQuery] = useState('')
   const [reviewers, setReviewers] = useState<ZhiyuReviewer[]>([])
   const [searching, setSearching] = useState(false)
   const [searchError, setSearchError] = useState<{ code?: string; message: string } | null>(null)
-  const [selectedReviewerIds, setSelectedReviewerIds] = useState<Set<string>>(new Set())
-  const [batchTitle, setBatchTitle] = useState(defaultTitle)
+  const [selectedReviewers, setSelectedReviewers] = useState<Map<string, ZhiyuReviewer>>(
+    () => new Map()
+  )
   const [submitting, setSubmitting] = useState(false)
   const [errorMsg, setErrorMsg] = useState<string | null>(null)
 
-  useEffect(() => {
-    if (!open) return
-    setBatchTitle(defaultTitle)
-    setErrorMsg(null)
-    setSearchError(null)
-    setSubmitting(false)
-    if (isDemoMode) {
-      setReviewerQuery('张伟')
-      void onSearchReviewers('张伟').then(setReviewers)
+  const searchSeqRef = useRef(0)
+  const jobComboRef = useRef<HTMLDivElement | null>(null)
+
+  const allJobSuggestions = useMemo(() => {
+    const extras = [
+      jobTitle,
+      ...(roundGroups?.map((g) => g.jobTitle) ?? []),
+      ...candidates.map((c) => c.jobTitle ?? '')
+    ]
+    return buildRecommendedJobSuggestions(availableJobOptions, extras)
+  }, [availableJobOptions, jobTitle, roundGroups, candidates])
+
+  const filteredJobSuggestions = useMemo(() => {
+    const q = normalizePushJobTitle(recommendedJobTitle)
+    if (!q) return allJobSuggestions.slice(0, 8)
+    const exactOrContains = allJobSuggestions.filter((item) =>
+      normalizePushJobTitle(item.jobTitle).includes(q)
+    )
+    // If input exactly matches source jobTitle on initial focus, still show all options so HR can pick another job quickly
+    if (
+      !isMultiRound &&
+      q === normalizePushJobTitle(jobTitle) &&
+      exactOrContains.length <= 1
+    ) {
+      return allJobSuggestions.slice(0, 8)
     }
-  }, [open, defaultTitle, isDemoMode, onSearchReviewers])
+    return exactOrContains.slice(0, 8)
+  }, [allJobSuggestions, recommendedJobTitle, isMultiRound, jobTitle])
+
+  const isCrossJob = isCrossJobRecommendationTitle(jobTitle, recommendedJobTitle, isMultiRound)
+  const selectedReviewerList = useMemo(() => [...selectedReviewers.values()], [selectedReviewers])
 
   useEffect(() => {
     if (!open) return
-    const q = reviewerQuery.trim()
-    if (!q) {
+    const nextRec = isMultiRound ? '' : jobTitle
+    setRecommendedJobTitle(nextRec)
+    setRecommendedJobKey(undefined)
+    setJobDropdownOpen(false)
+    setTitleManuallyEdited(false)
+    setBatchTitle(
+      buildDefaultPushBatchTitle({
+        platform,
+        sourceJobTitle: jobTitle,
+        roundId,
+        isMultiRound,
+        recommendedJobTitle: nextRec
+      })
+    )
+    setReviewerQuery('')
+    setSelectedReviewers(new Map())
+    setErrorMsg(null)
+    setSearchError(null)
+    setSubmitting(false)
+  }, [open, platform, jobTitle, roundId, isMultiRound])
+
+  useEffect(() => {
+    if (!open || !jobDropdownOpen) return
+    const onPointerDown = (e: MouseEvent) => {
+      if (jobComboRef.current && !jobComboRef.current.contains(e.target as Node)) {
+        setJobDropdownOpen(false)
+      }
+    }
+    document.addEventListener('mousedown', onPointerDown)
+    return () => document.removeEventListener('mousedown', onPointerDown)
+  }, [open, jobDropdownOpen])
+
+  useEffect(() => {
+    if (!open) return
+    if (!isDemoMode && zhiyuAuthenticated === false) {
       setReviewers([])
-      setSearchError(null)
+      setSearching(false)
       return
     }
-    let cancelled = false
+    const q = reviewerQuery.trim()
+    const seq = ++searchSeqRef.current
     setSearching(true)
     setSearchError(null)
+    const delayMs = q ? 200 : 0
     const timer = setTimeout(() => {
       void onSearchReviewers(q)
         .then((list) => {
-          if (!cancelled) {
+          if (searchSeqRef.current === seq) {
             setReviewers(list)
             setSearchError(null)
           }
         })
         .catch((err) => {
-          if (!cancelled) {
+          if (searchSeqRef.current === seq) {
             const e = err as Error & { code?: string; status?: number }
             setReviewers([])
             setSearchError({
@@ -103,44 +274,110 @@ export function PushPreviewModal({
           }
         })
         .finally(() => {
-          if (!cancelled) setSearching(false)
+          if (searchSeqRef.current === seq) setSearching(false)
         })
-    }, 200)
+    }, delayMs)
     return () => {
-      cancelled = true
       clearTimeout(timer)
     }
-  }, [open, reviewerQuery, onSearchReviewers])
+  }, [open, reviewerQuery, isDemoMode, zhiyuAuthenticated, onSearchReviewers])
 
   useEffect(() => {
     if (!open) return
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape' && !submitting) {
+        if (jobDropdownOpen) {
+          e.preventDefault()
+          setJobDropdownOpen(false)
+          return
+        }
         e.preventDefault()
         onClose()
       }
     }
     window.addEventListener('keydown', onKeyDown)
     return () => window.removeEventListener('keydown', onKeyDown)
-  }, [open, submitting, onClose])
+  }, [open, submitting, jobDropdownOpen, onClose])
 
   if (!open) return null
 
-  const toggleReviewer = (userId: string) => {
-    setSelectedReviewerIds((prev) => {
-      const next = new Set(prev)
-      if (next.has(userId)) next.delete(userId)
-      else next.add(userId)
+  const updateRecommendedJob = (nextTitle: string, nextKey?: string | null) => {
+    setRecommendedJobTitle(nextTitle)
+    setRecommendedJobKey(nextKey?.trim() || undefined)
+    if (!titleManuallyEdited) {
+      setBatchTitle(
+        buildDefaultPushBatchTitle({
+          platform,
+          sourceJobTitle: jobTitle,
+          roundId,
+          isMultiRound,
+          recommendedJobTitle: nextTitle
+        })
+      )
+    }
+  }
+
+  const handleResetRecommendedJob = () => {
+    const fallback = isMultiRound ? '' : jobTitle
+    setRecommendedJobTitle(fallback)
+    setRecommendedJobKey(undefined)
+    setJobDropdownOpen(false)
+    if (!titleManuallyEdited) {
+      setBatchTitle(
+        buildDefaultPushBatchTitle({
+          platform,
+          sourceJobTitle: jobTitle,
+          roundId,
+          isMultiRound,
+          recommendedJobTitle: fallback
+        })
+      )
+    }
+  }
+
+  const toggleReviewer = (reviewer: ZhiyuReviewer) => {
+    setSelectedReviewers((prev) => {
+      const next = new Map(prev)
+      if (next.has(reviewer.userId)) {
+        next.delete(reviewer.userId)
+      } else {
+        if (next.size >= MAX_SELECTED_REVIEWERS) return prev
+        next.set(reviewer.userId, reviewer)
+      }
+      return next
+    })
+  }
+
+  const removeReviewer = (userId: string) => {
+    setSelectedReviewers((prev) => {
+      if (!prev.has(userId)) return prev
+      const next = new Map(prev)
+      next.delete(userId)
       return next
     })
   }
 
   const handleSubmit = async () => {
-    if (submitting || candidates.length === 0 || selectedReviewerIds.size === 0) return
+    if (submitting || candidates.length === 0 || selectedReviewers.size === 0) return
     setSubmitting(true)
     setErrorMsg(null)
     try {
-      await onConfirmPush([...selectedReviewerIds], batchTitle.trim())
+      const cleanRecTitle = recommendedJobTitle.trim()
+      const matchedSuggestion = cleanRecTitle
+        ? allJobSuggestions.find(
+            (s) => normalizePushJobTitle(s.jobTitle) === normalizePushJobTitle(cleanRecTitle)
+          )
+        : undefined
+      const effectiveKey = recommendedJobKey || matchedSuggestion?.jobKey || undefined
+      await onConfirmPush(
+        selectedReviewerList.map((r) => r.userId),
+        batchTitle.trim(),
+        {
+          ...(isCrossJob ? { recommendedJobTitle: cleanRecTitle } : {}),
+          ...(isCrossJob && effectiveKey ? { recommendedJobKey: effectiveKey } : {}),
+          reviewerProfiles: selectedReviewerList
+        }
+      )
     } catch (err) {
       setErrorMsg((err as Error).message || '推送知遇失败')
     } finally {
@@ -179,24 +416,152 @@ export function PushPreviewModal({
         </div>
 
         <div className="flex flex-1 flex-col gap-3.5 overflow-y-auto px-4 py-3.5">
-          <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
-            <label className="flex flex-col gap-1 text-[11px] text-text-muted sm:col-span-2">
-              <span>知遇筛选批次标题</span>
+          {/* A1: Recommended Job Title Combobox + Linked Batch Title */}
+          <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+            <div ref={jobComboRef} className="relative flex flex-col gap-1 text-[11px] text-text-muted">
+              <div className="flex items-center justify-between gap-1.5">
+                <span className="inline-flex items-center gap-1 font-medium text-text-secondary">
+                  <Briefcase className="h-3 w-3" />
+                  <span>推荐目标岗位（支持跨岗推荐）</span>
+                </span>
+                {isCrossJob ? (
+                  <button
+                    type="button"
+                    data-testid="reset-recommended-job-btn"
+                    disabled={submitting}
+                    onClick={handleResetRecommendedJob}
+                    className="inline-flex items-center gap-0.5 text-[10.5px] font-medium text-accent-ai hover:underline"
+                  >
+                    <RotateCcw className="h-2.5 w-2.5" />
+                    <span>恢复原岗</span>
+                  </button>
+                ) : (
+                  <span className="text-[10.5px] text-text-muted">
+                    {isMultiRound ? '留空保各人原岗' : '默认原筛出岗位'}
+                  </span>
+                )}
+              </div>
+              <div className="relative">
+                <input
+                  type="text"
+                  data-testid="recommended-job-input"
+                  value={recommendedJobTitle}
+                  onFocus={() => setJobDropdownOpen(true)}
+                  onChange={(e) => {
+                    updateRecommendedJob(e.target.value, undefined)
+                    setJobDropdownOpen(true)
+                  }}
+                  disabled={submitting}
+                  placeholder={
+                    isMultiRound
+                      ? '留空按原岗分批，或输入统一目标岗位跨岗推荐…'
+                      : '输入或选择在招/已配置岗位…'
+                  }
+                  className={`h-[30px] w-full rounded-md border bg-bg-canvas pr-7 pl-2.5 text-[12px] text-text-primary outline-none focus:border-text-secondary ${
+                    isCrossJob ? 'border-accent-ai-border' : 'border-border-default'
+                  }`}
+                />
+                <button
+                  type="button"
+                  tabIndex={-1}
+                  disabled={submitting}
+                  aria-label="展开岗位联想列表"
+                  onClick={() => setJobDropdownOpen((v) => !v)}
+                  className="absolute top-1/2 right-1 inline-flex h-[22px] w-[22px] -translate-y-1/2 items-center justify-center rounded text-text-muted hover:bg-bg-hover hover:text-text-primary"
+                >
+                  <ChevronDown className="h-3.5 w-3.5" />
+                </button>
+              </div>
+              {jobDropdownOpen && filteredJobSuggestions.length > 0 && (
+                <div
+                  data-testid="recommended-job-suggestions"
+                  className="absolute top-full right-0 left-0 z-20 mt-1 max-h-[180px] overflow-y-auto rounded-md border border-border-strong bg-bg-elevated py-1 shadow-lg"
+                >
+                  {filteredJobSuggestions.map((opt) => {
+                    const selected =
+                      normalizePushJobTitle(opt.jobTitle) ===
+                      normalizePushJobTitle(recommendedJobTitle)
+                    return (
+                      <button
+                        key={opt.jobKey || opt.jobTitle}
+                        type="button"
+                        onMouseDown={(e) => {
+                          e.preventDefault()
+                          updateRecommendedJob(opt.jobTitle, opt.jobKey)
+                          setJobDropdownOpen(false)
+                        }}
+                        className={`flex w-full items-center justify-between gap-2 px-2.5 py-1.5 text-left text-[12px] ${
+                          selected
+                            ? 'bg-bg-row-selected font-medium text-text-primary'
+                            : 'text-text-primary hover:bg-bg-hover'
+                        }`}
+                      >
+                        <span className="truncate">{opt.jobTitle}</span>
+                        <span className="flex shrink-0 items-center gap-1">
+                          {opt.jobStatus === 'active' && (
+                            <span className="rounded bg-status-success-bg px-1 py-0 text-[10px] text-status-success">
+                              在招
+                            </span>
+                          )}
+                          {opt.hasPrompt && (
+                            <span className="rounded border border-border-default bg-bg-inset px-1 py-0 text-[10px] text-text-secondary">
+                              已配画像
+                            </span>
+                          )}
+                        </span>
+                      </button>
+                    )
+                  })}
+                </div>
+              )}
+            </div>
+
+            <label className="flex flex-col gap-1 text-[11px] text-text-muted">
+              <div className="flex items-center justify-between gap-1.5">
+                <span className="font-medium text-text-secondary">知遇筛选批次标题</span>
+                {titleManuallyEdited && (
+                  <span className="text-[10.5px] text-text-muted">已保留手动修改</span>
+                )}
+              </div>
               <input
                 type="text"
+                data-testid="push-batch-title-input"
                 value={batchTitle}
-                onChange={(e) => setBatchTitle(e.target.value)}
+                onChange={(e) => {
+                  setTitleManuallyEdited(true)
+                  setBatchTitle(e.target.value)
+                }}
                 disabled={submitting}
-                className="h-[28px] rounded-md border border-border-default bg-bg-canvas px-2.5 text-[12px] text-text-primary outline-none focus:border-text-secondary"
+                className="h-[30px] rounded-md border border-border-default bg-bg-canvas px-2.5 text-[12px] text-text-primary outline-none focus:border-text-secondary"
               />
             </label>
-            <div className="flex flex-col gap-1 text-[11px] text-text-muted">
-              <span>岗位与轮次</span>
-              <div className="font-mono flex h-[28px] items-center truncate rounded-md border border-border-subtle bg-bg-inset px-2 text-[11px] text-text-secondary">
-                {isMultiRound ? `跨 ${roundGroups?.length ?? 0} 个轮次（自动分批）` : roundId}
-              </div>
-            </div>
           </div>
+
+          <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-border-subtle bg-bg-inset px-2.5 py-1.5 text-[11px] text-text-secondary">
+            <span>
+              原来源轮次：
+              <strong className="font-mono font-medium text-text-primary">
+                {isMultiRound ? `跨 ${roundGroups?.length ?? 0} 个轮次（自动分批）` : roundId}
+              </strong>
+            </span>
+            {!isMultiRound && (
+              <span>
+                原筛出岗位：<strong className="font-medium text-text-primary">{jobTitle}</strong>
+              </span>
+            )}
+          </div>
+
+          {isCrossJob && (
+            <div
+              data-testid="cross-job-traceability-banner"
+              className="rounded-md border border-accent-ai-border bg-accent-ai-soft/70 px-3 py-2 text-[11.5px] text-text-primary"
+            >
+              <strong>跨岗推荐模式</strong>：原「
+              {isMultiRound ? '各候选人原岗' : jobTitle}」→ 推荐至「
+              <strong>{recommendedJobTitle.trim()}</strong>
+              」；将自动创建独立知遇批次并在推荐报告与理由中附原平台来源岗位溯源，不修改本地原轮次。
+            </div>
+          )}
 
           {isMultiRound && roundGroups && (
             <div className="rounded-md border border-accent-ai-border bg-accent-ai-soft/60 px-3 py-2 text-[11.5px] text-text-primary">
@@ -265,23 +630,102 @@ export function PushPreviewModal({
             </div>
           </div>
 
+          {/* A2: Multi-Reviewer Selection with Pinned Selected Chips Bar */}
           <div>
-            <div className="mb-1.5 flex items-center justify-between text-[11px] font-semibold tracking-wide text-text-muted uppercase">
-              <span>2. 检索并指定知遇业务面试官（严格绑定 OneID · 同名强区分）</span>
+            <div className="mb-1.5 flex items-center justify-between gap-2 text-[11px] font-semibold tracking-wide text-text-muted uppercase">
+              <span className="inline-flex items-center gap-1.5">
+                <Users className="h-3.5 w-3.5" />
+                <span>2. 检索并指定知遇业务面试官（支持多选联合筛选 · 同名强区分）</span>
+              </span>
               <span className="font-normal text-status-warning normal-case">
-                请核对部门、职位、工号与 OneID
+                可连续搜索添加多位（最多 {MAX_SELECTED_REVIEWERS} 位）
               </span>
             </div>
+
+            {/* Pinned Selected Reviewers Chip Bar */}
+            <div
+              data-testid="selected-reviewers-bar"
+              className={`mb-2 rounded-md border px-2.5 py-2 ${
+                selectedReviewerList.length > 0
+                  ? 'border-accent-ai-border bg-accent-ai-soft/50'
+                  : 'border-dashed border-border-default bg-bg-inset/70'
+              }`}
+            >
+              <div className="flex items-center justify-between gap-2 text-[11px]">
+                <span className="font-semibold text-text-primary">
+                  已选面试官 ({selectedReviewerList.length})
+                </span>
+                {selectedReviewerList.length >= 2 && (
+                  <button
+                    type="button"
+                    data-testid="clear-all-reviewers-btn"
+                    disabled={submitting}
+                    onClick={() => setSelectedReviewers(new Map())}
+                    className="text-[11px] text-text-secondary hover:text-status-danger hover:underline"
+                  >
+                    清空全部
+                  </button>
+                )}
+              </div>
+              {selectedReviewerList.length === 0 ? (
+                <div className="mt-1 text-[11px] text-text-muted">
+                  尚未选择面试官 — 支持点选下方常用推荐，或连续搜索多位姓名累加勾选（切词搜索不丢失已选）
+                </div>
+              ) : (
+                <div className="mt-1.5 flex flex-wrap gap-1.5">
+                  {selectedReviewerList.map((r) => {
+                    const meta = [r.department, r.employeeNo].filter(Boolean).join(' · ')
+                    return (
+                      <span
+                        key={r.userId}
+                        data-testid={`selected-reviewer-chip-${r.userId}`}
+                        title={`${r.name}${r.title ? ` · ${r.title}` : ''} · OneID: ${formatOneIdShort(r.userId)}`}
+                        className="inline-flex max-w-full items-center gap-1 rounded-full border border-accent-ai-border bg-bg-canvas py-0.5 pr-1 pl-2 text-[11.5px] text-text-primary"
+                      >
+                        <strong className="shrink-0 font-semibold">{r.name}</strong>
+                        {meta && (
+                          <span className="truncate text-[10.5px] text-text-secondary">{meta}</span>
+                        )}
+                        <button
+                          type="button"
+                          data-testid={`remove-reviewer-${r.userId}`}
+                          disabled={submitting}
+                          aria-label={`移除面试官 ${r.name}`}
+                          onClick={() => removeReviewer(r.userId)}
+                          className="inline-flex h-4 w-4 shrink-0 items-center justify-center rounded-full text-text-muted hover:bg-bg-hover hover:text-status-danger"
+                        >
+                          <X className="h-3 w-3" />
+                        </button>
+                      </span>
+                    )
+                  })}
+                </div>
+              )}
+            </div>
+
             <div className="relative mb-1.5">
               <Search className="pointer-events-none absolute top-1/2 left-2.5 h-3.5 w-3.5 -translate-y-1/2 text-text-muted" />
               <input
                 type="text"
+                data-testid="reviewer-search-input"
                 value={reviewerQuery}
                 onChange={(e) => setReviewerQuery(e.target.value)}
                 disabled={submitting}
-                placeholder="输入姓名 / 部门 / 工号检索真实 OneID 面试官…"
-                className="h-[30px] w-full rounded-md border border-border-default bg-bg-canvas pr-3 pl-8 text-[12px] text-text-primary outline-none focus:border-text-secondary"
+                placeholder="输入姓名 / 部门 / 工号连续检索多位 OneID 面试官…"
+                className="h-[30px] w-full rounded-md border border-border-default bg-bg-canvas pr-8 pl-8 text-[12px] text-text-primary outline-none focus:border-text-secondary"
               />
+              {reviewerQuery.length > 0 && (
+                <button
+                  type="button"
+                  data-testid="clear-reviewer-query-btn"
+                  disabled={submitting}
+                  aria-label="清空面试官搜索词"
+                  onClick={() => setReviewerQuery('')}
+                  className="absolute top-1/2 right-1.5 inline-flex h-[20px] w-[20px] -translate-y-1/2 items-center justify-center rounded text-text-muted hover:bg-bg-hover hover:text-text-primary"
+                >
+                  <X className="h-3.5 w-3.5" />
+                </button>
+              )}
             </div>
 
             {!isDemoMode &&
@@ -340,47 +784,55 @@ export function PushPreviewModal({
                 <div className="p-3 text-center text-[11.5px] text-text-muted">
                   {reviewerQuery.trim()
                     ? '未找到匹配面试官，请尝试其他姓名或工号'
-                    : '请输入面试官姓名（如“张伟”“陈帆”）发起 OneID 检索'}
+                    : '输入面试官姓名、部门或工号发起 OneID 检索（支持连续搜索累加多位面试官）'}
                 </div>
               ) : (
-                reviewers.map((r) => {
-                  const picked = selectedReviewerIds.has(r.userId)
-                  return (
-                    <div
-                      key={r.userId}
-                      onClick={() => !submitting && toggleReviewer(r.userId)}
-                      className={`flex cursor-pointer items-center justify-between gap-2.5 border-b border-border-subtle px-2.5 py-2 last:border-b-0 ${
-                        picked ? 'bg-bg-row-selected' : 'hover:bg-bg-hover'
-                      }`}
-                    >
-                      <div className="flex min-w-0 items-center gap-2">
-                        <input
-                          type="checkbox"
-                          checked={picked}
-                          disabled={submitting}
-                          onChange={() => toggleReviewer(r.userId)}
-                          onClick={(e) => e.stopPropagation()}
-                          className="h-3.5 w-3.5 accent-action-primary-bg"
-                        />
-                        <div className="min-w-0">
-                          <div className="flex flex-wrap items-center gap-1.5 text-[12.5px] font-semibold text-text-primary">
-                            <span>{r.name}</span>
-                            <span className="rounded border border-border-default px-1.5 py-0 text-[10.5px] font-normal text-text-secondary">
-                              {r.department || '未标注部门'}
-                            </span>
-                          </div>
-                          <div className="text-[11px] text-text-secondary">
-                            {r.title || '面试官'} · 工号{' '}
-                            <span className="font-mono tabular-nums">{r.employeeNo || '—'}</span>
+                <>
+                  {!reviewerQuery.trim() && (
+                    <div className="border-b border-border-subtle bg-bg-subtle px-2.5 py-1 text-[10.5px] font-medium text-text-muted">
+                      {isDemoMode ? '常用演练面试官（可直接多选）' : '最近常用面试官（可直接点选或输入检索更多）'}
+                    </div>
+                  )}
+                  {reviewers.map((r) => {
+                    const picked = selectedReviewers.has(r.userId)
+                    return (
+                      <div
+                        key={r.userId}
+                        data-testid={`reviewer-option-${r.userId}`}
+                        onClick={() => !submitting && toggleReviewer(r)}
+                        className={`flex cursor-pointer items-center justify-between gap-2.5 border-b border-border-subtle px-2.5 py-2 last:border-b-0 ${
+                          picked ? 'bg-bg-row-selected' : 'hover:bg-bg-hover'
+                        }`}
+                      >
+                        <div className="flex min-w-0 items-center gap-2">
+                          <input
+                            type="checkbox"
+                            checked={picked}
+                            disabled={submitting}
+                            onChange={() => toggleReviewer(r)}
+                            onClick={(e) => e.stopPropagation()}
+                            className="h-3.5 w-3.5 accent-action-primary-bg"
+                          />
+                          <div className="min-w-0">
+                            <div className="flex flex-wrap items-center gap-1.5 text-[12.5px] font-semibold text-text-primary">
+                              <span>{r.name}</span>
+                              <span className="rounded border border-border-default px-1.5 py-0 text-[10.5px] font-normal text-text-secondary">
+                                {r.department || '未标注部门'}
+                              </span>
+                            </div>
+                            <div className="text-[11px] text-text-secondary">
+                              {r.title || '面试官'} · 工号{' '}
+                              <span className="font-mono tabular-nums">{r.employeeNo || '—'}</span>
+                            </div>
                           </div>
                         </div>
+                        <span className="font-mono tabular-nums shrink-0 text-[10.5px] text-text-muted">
+                          OneID: {formatOneIdShort(r.userId)}
+                        </span>
                       </div>
-                      <span className="font-mono tabular-nums shrink-0 text-[10.5px] text-text-muted">
-                        OneID: {formatOneIdShort(r.userId)}
-                      </span>
-                    </div>
-                  )
-                })
+                    )
+                  })}
+                </>
               )}
             </div>
           </div>
@@ -394,7 +846,7 @@ export function PushPreviewModal({
 
         <div className="flex items-center justify-between gap-3 border-t border-border-default bg-bg-subtle px-4 py-2.5">
           <span className="min-w-0 flex-1 text-[11.5px] leading-snug text-text-muted">
-            确认后将写入知遇平台并触发业务面试官筛选提醒（携带固定 Idempotency-Key 防重发）
+            确认后将写入知遇平台并触发所选业务面试官筛选提醒（携带固定 Idempotency-Key 防重发）
           </span>
           <div className="flex shrink-0 items-center gap-2">
             <button
@@ -407,11 +859,16 @@ export function PushPreviewModal({
             </button>
             <button
               type="button"
-              disabled={submitting || candidates.length === 0 || selectedReviewerIds.size === 0}
+              data-testid="confirm-push-zhiyu-btn"
+              disabled={submitting || candidates.length === 0 || selectedReviewers.size === 0}
               onClick={() => void handleSubmit()}
               className="h-[28px] rounded-md bg-action-primary-bg px-3 text-[12px] font-medium text-action-primary-text hover:bg-action-primary-hover"
             >
-              {submitting ? '正在提交知遇…' : `确认推送至知遇（${candidates.length} 人）`}
+              {submitting
+                ? '正在提交知遇…'
+                : selectedReviewers.size > 0
+                  ? `确认推送至知遇（${candidates.length} 人 · ${selectedReviewers.size} 位面试官）`
+                  : `确认推送至知遇（${candidates.length} 人）`}
             </button>
           </div>
         </div>

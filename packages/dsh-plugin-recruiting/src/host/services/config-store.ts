@@ -15,6 +15,7 @@ import {
 import {
   channelAccountsConfigMapSchema,
   pushTransactionSchema,
+  recentReviewersFileSchema,
   recruitingPluginConfigSchema,
   reviewRoundFileSchema
 } from '../../shared/schemas.js'
@@ -23,11 +24,13 @@ import type {
   ChannelAccountsConfigMap,
   PlatformId,
   PushTransaction,
+  RecentReviewerRecord,
   RecruitingPluginConfig,
   ResolvedChannelAccountSlot,
   ReviewCandidate,
   ReviewRoundFile,
-  RoundSummary
+  RoundSummary,
+  ZhiyuReviewer
 } from '../../shared/types.js'
 import {
   resolveActiveRecruitingSkillsPathSync,
@@ -181,6 +184,10 @@ export class ConfigStore {
   getPushTransactionPath(requestId: string): string {
     const safeRequestId = sanitizeSegment(requestId, 'request_id')
     return path.join(this.getPushTransactionsDir(), `${safeRequestId}.json`)
+  }
+
+  getRecentReviewersPath(): string {
+    return path.join(this.getWorkbenchDir(), 'recent-reviewers.json')
   }
 
   createDefaultConfig(): RecruitingPluginConfig {
@@ -738,6 +745,74 @@ export class ConfigStore {
     }
     transactions.sort((a, b) => Date.parse(b.updatedAt) - Date.parse(a.updatedAt))
     return transactions
+  }
+
+  async readRecentReviewers(limit = 12): Promise<ZhiyuReviewer[]> {
+    const filePath = this.getRecentReviewersPath()
+    try {
+      const raw = await fs.readFile(filePath, 'utf8')
+      const parsed = recentReviewersFileSchema.parse(JSON.parse(raw))
+      const sorted = [...parsed.items].sort(
+        (a, b) => b.useCount - a.useCount || Date.parse(b.lastUsedAt) - Date.parse(a.lastUsedAt)
+      )
+      const cap = Math.max(1, Math.min(30, Math.trunc(limit)))
+      return sorted.slice(0, cap).map((r) => ({
+        userId: r.userId,
+        name: r.name,
+        department: r.department,
+        title: r.title,
+        employeeNo: r.employeeNo
+      }))
+    } catch {
+      return []
+    }
+  }
+
+  async recordRecentReviewers(
+    reviewers: ReadonlyArray<Pick<ZhiyuReviewer, 'userId' | 'name' | 'department' | 'title' | 'employeeNo'>>
+  ): Promise<RecentReviewerRecord[]> {
+    const valid = reviewers.filter((r) => r.userId.trim().length > 0 && r.name.trim().length > 0)
+    if (valid.length === 0) return []
+    const filePath = this.getRecentReviewersPath()
+    let existingItems: RecentReviewerRecord[] = []
+    try {
+      const raw = await fs.readFile(filePath, 'utf8')
+      const parsed = recentReviewersFileSchema.parse(JSON.parse(raw))
+      existingItems = parsed.items
+    } catch {
+      existingItems = []
+    }
+
+    const byId = new Map<string, RecentReviewerRecord>()
+    for (const item of existingItems) {
+      byId.set(item.userId, { ...item })
+    }
+    const nowIso = new Date().toISOString()
+    for (const r of valid) {
+      const uid = r.userId.trim().slice(0, 120)
+      const name = r.name.trim().slice(0, 120)
+      const prev = byId.get(uid)
+      byId.set(uid, {
+        userId: uid,
+        name,
+        department: (r.department ?? '').trim().slice(0, 160) || prev?.department || '',
+        title: (r.title ?? '').trim().slice(0, 160) || prev?.title || '',
+        employeeNo: (r.employeeNo ?? '').trim().slice(0, 64) || prev?.employeeNo || '',
+        lastUsedAt: nowIso,
+        useCount: (prev?.useCount ?? 0) + 1
+      })
+    }
+
+    const merged = [...byId.values()]
+      .sort((a, b) => Date.parse(b.lastUsedAt) - Date.parse(a.lastUsedAt))
+      .slice(0, 30)
+    const validated = recentReviewersFileSchema.parse({
+      version: 1,
+      updatedAt: nowIso,
+      items: merged
+    })
+    await atomicWriteJson0600(filePath, validated)
+    return validated.items
   }
 
   private emitRoundChange(round: ReviewRoundFile): void {

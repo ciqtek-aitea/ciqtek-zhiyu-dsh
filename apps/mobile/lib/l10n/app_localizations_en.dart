@@ -4275,4 +4275,64 @@ class AppLocalizationsEn extends AppLocalizations {
 
   @override
   String get appUpdateSignOutEscape => 'Sign out';
+
+  @override
+  String get pushRecommendedJobLabel =>
+      'Target recommended job (cross-job supported)';
+
+  @override
+  String get pushRecommendedJobHint =>
+      'Type or pick an active / configured job…';
+
+  @override
+  String get pushCrossJobBadge => 'Cross-job';
+
+  @override
+  String get pushResetOriginalJob => 'Reset job';
+
+  @override
+  String pushCrossJobHint(String from, String to) {
+    return 'From “$from” → “$to”; creates a new Zhiyu batch with source traceability';
+  }
+
+  @override
+  String get pushTitleManualKept => 'Custom title kept';
+
+  @override
+  String get pushJobStatusActive => 'Active';
+
+  @override
+  String get pushCrossJobAutoNoteHint =>
+      'Source platform & original job traceability will be appended automatically';
+
+  @override
+  String get pushSelectedReviewersEmptyHint =>
+      'None selected — search repeatedly to add multiple reviewers';
+
+  @override
+  String get pushRecentReviewersHeader => 'Recent reviewers (multi-select)';
+
+  @override
+  String get pushReviewerSearchGuide =>
+      'Search by name, dept, or employee no (multi-select supported)';
+
+  @override
+  String get pushClearAllReviewers => 'Clear';
+
+  @override
+  String pushConfirmBtnWithReviewers(int count) {
+    return 'Confirm push ($count reviewers)';
+  }
+
+  @override
+  String get detailTabAttachment => 'Original';
+
+  @override
+  String get detailTabTextAi => 'Text & AI';
+
+  @override
+  String get detailOnlineOnlyTag => 'Online only';
+
+  @override
+  String get detailSwitchToTextAi => 'View Text & AI summary';
 }

@@ -337,6 +337,7 @@ class RecruitingBatchesState {
     this.computerId = '',
     this.batches = const [],
     this.jobs = const [],
+    this.recommendedJobOptions = const [],
     this.unreviewedCount = 0,
     this.loading = false,
     this.loadedOnce = false,
@@ -349,6 +350,7 @@ class RecruitingBatchesState {
   final String computerId;
   final List<RecruitingBatch> batches;
   final List<String> jobs;
+  final List<RecommendedJobOption> recommendedJobOptions;
   final int unreviewedCount;
   final bool loading;
   final bool loadedOnce;
@@ -381,6 +383,7 @@ class RecruitingBatchesState {
     String? computerId,
     List<RecruitingBatch>? batches,
     List<String>? jobs,
+    List<RecommendedJobOption>? recommendedJobOptions,
     int? unreviewedCount,
     bool? loading,
     bool? loadedOnce,
@@ -394,6 +397,7 @@ class RecruitingBatchesState {
         computerId: computerId ?? this.computerId,
         batches: batches ?? this.batches,
         jobs: jobs ?? this.jobs,
+        recommendedJobOptions: recommendedJobOptions ?? this.recommendedJobOptions,
         unreviewedCount: unreviewedCount ?? this.unreviewedCount,
         loading: loading ?? this.loading,
         loadedOnce: loadedOnce ?? this.loadedOnce,
@@ -435,6 +439,7 @@ class RecruitingBatchesNotifier extends Notifier<RecruitingBatchesState> {
         computerId: computerId,
         batches: res.batches,
         jobs: res.jobs,
+        recommendedJobOptions: res.recommendedJobOptions,
         unreviewedCount: res.unreviewedCount,
         loading: false,
         loadedOnce: true,

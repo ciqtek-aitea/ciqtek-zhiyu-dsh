@@ -378,12 +378,21 @@ export interface CaptureBatchView {
   candidates: ReviewCandidate[]
 }
 
+export interface RecommendedJobOption {
+  jobTitle: string
+  jobKey?: string | null
+  jobStatus?: 'active' | 'offline' | 'unknown'
+  hasPrompt?: boolean
+  source?: string
+}
+
 export interface CaptureBatchListResponse {
   batches: CaptureBatchView[]
   totalUniqueCandidates: number
   totalBatchEntries: number
   unreviewedCount?: number
   jobs?: string[]
+  recommendedJobOptions?: RecommendedJobOption[]
 }
 
 export interface JobContext {
@@ -430,6 +439,10 @@ export interface PushTransaction {
   sourceRunId: string
   appendTo?: string | null
   revisionReason?: string | null
+  isCrossJob?: boolean
+  sourceJobTitle?: string | null
+  recommendedJobTitle?: string | null
+  effectiveJobContextKey?: string | null
   title: string
   account: string
   candidateUids: string[]
@@ -484,6 +497,16 @@ export interface ZhiyuReviewer {
   title: string
   employeeNo: string
   status?: string
+}
+
+export interface RecentReviewerRecord {
+  userId: string
+  name: string
+  department: string
+  title: string
+  employeeNo: string
+  lastUsedAt: string
+  useCount: number
 }
 
 export interface ZhiyuBatchSummary {

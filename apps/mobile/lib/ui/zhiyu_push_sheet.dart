@@ -10,6 +10,7 @@ import '../l10n/app_localizations.dart';
 import '../state/recruiting_state.dart';
 
 int _pushRequestSeq = 0;
+const int _kMaxSelectedReviewers = 20;
 
 /// Allocates a fresh unique idempotency `requestId` for each new Push-to-Zhiyu confirmation sheet.
 String generateZhiyuPushRequestId(String uid) {
@@ -17,6 +18,9 @@ String generateZhiyuPushRequestId(String uid) {
   final ts = appNow().millisecondsSinceEpoch;
   return 'mob-$ts-$_pushRequestSeq-${uid.replaceAll(RegExp(r'[^A-Za-z0-9_-]'), '')}';
 }
+
+String _normalizeJobTitle(String? title) =>
+    (title ?? '').trim().replaceAll(RegExp(r'\s+'), ' ').toLowerCase();
 
 /// Opens Sheet 2: 22px rounded BottomSheet for Strategy 2 Push-to-Zhiyu human confirmation.
 ///
@@ -48,21 +52,45 @@ class ZhiyuPushSheet extends ConsumerStatefulWidget {
 
 class _ZhiyuPushSheetState extends ConsumerState<ZhiyuPushSheet> {
   late final String _requestId;
+  late final String _sourceJobTitle;
+  late final String _dateTag;
+  late final TextEditingController _recommendedJobCtrl;
   late final TextEditingController _titleCtrl;
   late final TextEditingController _noteCtrl;
   final TextEditingController _searchCtrl = TextEditingController();
+  final FocusNode _jobFocusNode = FocusNode();
+
+  String? _recommendedJobKey;
+  bool _showJobSuggestions = false;
+  bool _titleManuallyEdited = false;
+  bool _syncingTitleProgrammatically = false;
 
   Timer? _debounce;
+  int _searchSeq = 0;
   bool _loadingReviewers = true;
   bool _zhiyuAuthRequired = false;
   String? _reviewerError;
+  String _reviewersSource = 'recent';
   List<ZhiyuReviewer> _reviewers = const [];
-  final Set<String> _selectedReviewerIds = {};
+  final Map<String, ZhiyuReviewer> _selectedReviewers = <String, ZhiyuReviewer>{};
 
   bool _submitting = false;
   bool _unknownLocked = false;
   String? _submitError;
   String? _successBatchId;
+
+  bool get _isCrossJob {
+    final cleanRec = _recommendedJobCtrl.text.trim();
+    if (cleanRec.isEmpty) return false;
+    return _normalizeJobTitle(cleanRec) != _normalizeJobTitle(_sourceJobTitle);
+  }
+
+  String _buildAutoBatchTitle(String targetJob) {
+    final job = targetJob.trim().isNotEmpty
+        ? targetJob.trim()
+        : (_sourceJobTitle.isNotEmpty ? _sourceJobTitle : '招聘筛选');
+    return '$job · $_dateTag 手机推荐';
+  }
 
   @override
   void initState() {
@@ -72,28 +100,66 @@ class _ZhiyuPushSheetState extends ConsumerState<ZhiyuPushSheet> {
     final now = appNow();
     final mm = now.month.toString().padLeft(2, '0');
     final dd = now.day.toString().padLeft(2, '0');
-    final job = (widget.candidate.jobTitle ?? '').isNotEmpty ? widget.candidate.jobTitle! : '招聘筛选';
-    _titleCtrl = TextEditingController(text: '$job · $mm-$dd 手机推荐');
+    _dateTag = '$mm-$dd';
+    _sourceJobTitle = (widget.candidate.jobTitle ?? '').trim();
+    _recommendedJobCtrl = TextEditingController(text: _sourceJobTitle);
+    _titleCtrl = TextEditingController(text: _buildAutoBatchTitle(_sourceJobTitle));
     _noteCtrl = TextEditingController(
       text: widget.candidate.summary.isNotEmpty
           ? '${widget.candidate.name}：${widget.candidate.summary}'
           : widget.candidate.draftReason,
     );
+    _jobFocusNode.addListener(() {
+      if (!mounted) return;
+      if (_jobFocusNode.hasFocus && !_showJobSuggestions) {
+        setState(() => _showJobSuggestions = true);
+      }
+    });
     unawaited(_searchReviewers(''));
   }
 
   @override
   void dispose() {
     _debounce?.cancel();
+    _jobFocusNode.dispose();
+    _recommendedJobCtrl.dispose();
     _titleCtrl.dispose();
     _noteCtrl.dispose();
     _searchCtrl.dispose();
     super.dispose();
   }
 
+  void _onRecommendedJobChanged(String value, {String? jobKey, bool closeSuggestions = false}) {
+    _recommendedJobKey = jobKey?.trim().isNotEmpty == true ? jobKey!.trim() : null;
+    if (!_titleManuallyEdited) {
+      _syncingTitleProgrammatically = true;
+      final nextTitle = _buildAutoBatchTitle(value);
+      _titleCtrl.value = TextEditingValue(
+        text: nextTitle,
+        selection: TextSelection.collapsed(offset: nextTitle.length),
+      );
+      _syncingTitleProgrammatically = false;
+    }
+    setState(() {
+      if (closeSuggestions) {
+        _showJobSuggestions = false;
+      } else {
+        _showJobSuggestions = true;
+      }
+    });
+  }
+
+  void _resetRecommendedJob() {
+    _recommendedJobCtrl.value = TextEditingValue(
+      text: _sourceJobTitle,
+      selection: TextSelection.collapsed(offset: _sourceJobTitle.length),
+    );
+    _onRecommendedJobChanged(_sourceJobTitle, jobKey: null, closeSuggestions: true);
+  }
+
   void _onSearchChanged(String value) {
     _debounce?.cancel();
-    _debounce = Timer(const Duration(milliseconds: 280), () {
+    _debounce = Timer(const Duration(milliseconds: 240), () {
       unawaited(_searchReviewers(value));
     });
   }
@@ -101,21 +167,23 @@ class _ZhiyuPushSheetState extends ConsumerState<ZhiyuPushSheet> {
   Future<void> _searchReviewers(String query) async {
     final api = ref.read(recruitingApiProvider);
     if (api == null) return;
+    final seq = ++_searchSeq;
     setState(() {
       _loadingReviewers = true;
       _zhiyuAuthRequired = false;
       _reviewerError = null;
     });
     try {
-      final list = await api.searchZhiyuReviewers(q: query.trim());
-      if (!mounted) return;
+      final res = await api.searchZhiyuReviewersWithMeta(q: query.trim());
+      if (!mounted || seq != _searchSeq) return;
       setState(() {
-        _reviewers = list;
+        _reviewers = res.reviewers;
+        _reviewersSource = res.source;
         _loadingReviewers = false;
         _zhiyuAuthRequired = false;
       });
     } on RecruitingApiException catch (e) {
-      if (!mounted) return;
+      if (!mounted || seq != _searchSeq) return;
       setState(() {
         _loadingReviewers = false;
         if (e.kind == RecruitingErrorKind.zhiyuAuthRequired) {
@@ -126,7 +194,7 @@ class _ZhiyuPushSheetState extends ConsumerState<ZhiyuPushSheet> {
         }
       });
     } catch (e) {
-      if (!mounted) return;
+      if (!mounted || seq != _searchSeq) return;
       setState(() {
         _loadingReviewers = false;
         _reviewerError = '$e';
@@ -134,8 +202,45 @@ class _ZhiyuPushSheetState extends ConsumerState<ZhiyuPushSheet> {
     }
   }
 
+  void _toggleReviewer(ZhiyuReviewer reviewer) {
+    setState(() {
+      if (_selectedReviewers.containsKey(reviewer.userId)) {
+        _selectedReviewers.remove(reviewer.userId);
+      } else if (_selectedReviewers.length < _kMaxSelectedReviewers) {
+        _selectedReviewers[reviewer.userId] = reviewer;
+      }
+    });
+  }
+
+  void _removeReviewer(String userId) {
+    if (!_selectedReviewers.containsKey(userId)) return;
+    setState(() => _selectedReviewers.remove(userId));
+  }
+
+  List<RecommendedJobOption> _filteredJobSuggestions(List<RecommendedJobOption> all) {
+    final dedup = <String, RecommendedJobOption>{};
+    for (final opt in all) {
+      final norm = _normalizeJobTitle(opt.jobTitle);
+      if (norm.isNotEmpty && !dedup.containsKey(norm)) {
+        dedup[norm] = opt;
+      }
+    }
+    if (_sourceJobTitle.isNotEmpty) {
+      final srcNorm = _normalizeJobTitle(_sourceJobTitle);
+      dedup.putIfAbsent(srcNorm, () => RecommendedJobOption(jobTitle: _sourceJobTitle));
+    }
+    final list = dedup.values.toList(growable: false);
+    final q = _normalizeJobTitle(_recommendedJobCtrl.text);
+    if (q.isEmpty) return list.take(6).toList(growable: false);
+    final matched = list.where((o) => _normalizeJobTitle(o.jobTitle).contains(q)).toList(growable: false);
+    if (q == _normalizeJobTitle(_sourceJobTitle) && matched.length <= 1) {
+      return list.take(6).toList(growable: false);
+    }
+    return matched.take(6).toList(growable: false);
+  }
+
   Future<void> _confirmPush() async {
-    if (_submitting || _unknownLocked || _selectedReviewerIds.isEmpty) return;
+    if (_submitting || _unknownLocked || _selectedReviewers.isEmpty) return;
     final api = ref.read(recruitingApiProvider);
     final l = AppLocalizations.of(context);
     if (api == null) {
@@ -149,10 +254,21 @@ class _ZhiyuPushSheetState extends ConsumerState<ZhiyuPushSheet> {
     });
 
     final cand = widget.candidate;
-    final sanitizedUid = cand.uid.replaceAll(RegExp(r'[^A-Za-z0-9._-]'), '-');
-    final effectiveRoundId = (cand.roundId != null && cand.roundId!.trim().isNotEmpty)
-        ? cand.roundId!.trim()
-        : 'mobile-direct-${sanitizedUid.isEmpty ? 'candidate' : sanitizedUid}';
+    final effectiveRoundId =
+        (cand.roundId != null && cand.roundId!.trim().isNotEmpty) ? cand.roundId!.trim() : null;
+    final cleanRecJob = _recommendedJobCtrl.text.trim();
+    final crossJob = _isCrossJob;
+    final allOpts = ref.read(recruitingBatchesProvider).recommendedJobOptions;
+    String? resolvedRecKey = _recommendedJobKey;
+    if (crossJob && (resolvedRecKey == null || resolvedRecKey.isEmpty)) {
+      for (final opt in allOpts) {
+        if (_normalizeJobTitle(opt.jobTitle) == _normalizeJobTitle(cleanRecJob) &&
+            (opt.jobKey ?? '').isNotEmpty) {
+          resolvedRecKey = opt.jobKey;
+          break;
+        }
+      }
+    }
 
     try {
       final result = await api.pushToZhiyu(
@@ -160,11 +276,14 @@ class _ZhiyuPushSheetState extends ConsumerState<ZhiyuPushSheet> {
           roundId: effectiveRoundId,
           platform: cand.platform,
           candidateUids: [cand.uid],
-          reviewerIds: _selectedReviewerIds.toList(),
+          reviewerIds: _selectedReviewers.keys.toList(growable: false),
+          reviewerProfiles: _selectedReviewers.values.toList(growable: false),
           confirmedByUser: true,
           requestId: _requestId,
           title: _titleCtrl.text.trim(),
           jobTitle: cand.jobTitle,
+          recommendedJobTitle: crossJob ? cleanRecJob : null,
+          recommendedJobKey: crossJob ? resolvedRecKey : null,
           reportMarkdown: _noteCtrl.text.trim(),
         ),
       );
@@ -310,7 +429,14 @@ class _ZhiyuPushSheetState extends ConsumerState<ZhiyuPushSheet> {
     }
 
     final att = widget.candidate.attachment;
-    final maxBodyHeight = MediaQuery.of(context).size.height * 0.72;
+    final maxBodyHeight = MediaQuery.of(context).size.height * 0.78;
+    final batchesState = ref.watch(recruitingBatchesProvider);
+    final allJobOptions = batchesState.recommendedJobOptions.isNotEmpty
+        ? batchesState.recommendedJobOptions
+        : [for (final j in batchesState.jobs) RecommendedJobOption(jobTitle: j)];
+    final jobSuggestions = _filteredJobSuggestions(allJobOptions);
+    final isCrossJob = _isCrossJob;
+    final selectedList = _selectedReviewers.values.toList(growable: false);
 
     return Padding(
       padding: EdgeInsets.only(bottom: bottomInset),
@@ -427,20 +553,180 @@ class _ZhiyuPushSheetState extends ConsumerState<ZhiyuPushSheet> {
                         ),
                       ),
                     ] else ...[
-                      // Editable Batch Title
-                      Text(
-                        l.pushBatchTitleLabel,
-                        style: TextStyle(fontSize: 12, fontWeight: FontWeight.w600, color: cs.onSurfaceVariant),
+                      // A1: Editable Recommended Job Title + Autocomplete Suggestions
+                      Row(
+                        children: [
+                          Expanded(
+                            child: Text(
+                              l.pushRecommendedJobLabel,
+                              style: TextStyle(fontSize: 12, fontWeight: FontWeight.w600, color: cs.onSurfaceVariant),
+                            ),
+                          ),
+                          if (isCrossJob) ...[
+                            Container(
+                              padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+                              decoration: BoxDecoration(
+                                color: cs.primaryContainer,
+                                borderRadius: BorderRadius.circular(6),
+                              ),
+                              child: Text(
+                                l.pushCrossJobBadge,
+                                style: TextStyle(fontSize: 10.5, fontWeight: FontWeight.w700, color: cs.onPrimaryContainer),
+                              ),
+                            ),
+                            const SizedBox(width: 6),
+                            InkWell(
+                              key: const Key('push_reset_job_btn'),
+                              borderRadius: BorderRadius.circular(6),
+                              onTap: (_submitting || _unknownLocked) ? null : _resetRecommendedJob,
+                              child: Padding(
+                                padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 2),
+                                child: Text(
+                                  l.pushResetOriginalJob,
+                                  style: TextStyle(fontSize: 11.5, fontWeight: FontWeight.w600, color: cs.primary),
+                                ),
+                              ),
+                            ),
+                          ],
+                        ],
                       ),
                       const SizedBox(height: 5),
                       TextField(
+                        key: const Key('push_recommended_job_field'),
+                        controller: _recommendedJobCtrl,
+                        focusNode: _jobFocusNode,
+                        enabled: !_submitting && !_unknownLocked,
+                        onChanged: (v) => _onRecommendedJobChanged(v),
+                        decoration: InputDecoration(
+                          hintText: l.pushRecommendedJobHint,
+                          fillColor: cs.surfaceContainerLow,
+                          suffixIcon: IconButton(
+                            icon: Icon(
+                              _showJobSuggestions ? Icons.keyboard_arrow_up_rounded : Icons.keyboard_arrow_down_rounded,
+                              size: 18,
+                              color: cs.outline,
+                            ),
+                            onPressed: (_submitting || _unknownLocked)
+                                ? null
+                                : () => setState(() => _showJobSuggestions = !_showJobSuggestions),
+                          ),
+                        ),
+                      ),
+                      if (_showJobSuggestions && jobSuggestions.isNotEmpty) ...[
+                        const SizedBox(height: 6),
+                        Container(
+                          key: const Key('push_job_suggestions_list'),
+                          decoration: BoxDecoration(
+                            color: cs.surfaceContainerLowest,
+                            borderRadius: BorderRadius.circular(10),
+                            border: Border.all(color: cs.outlineVariant),
+                          ),
+                          child: Column(
+                            children: [
+                              for (var i = 0; i < jobSuggestions.length; i++) ...[
+                                if (i > 0) Divider(height: 1, color: cs.outlineVariant.withValues(alpha: 0.5)),
+                                InkWell(
+                                  onTap: (_submitting || _unknownLocked)
+                                      ? null
+                                      : () {
+                                          final picked = jobSuggestions[i];
+                                          _recommendedJobCtrl.value = TextEditingValue(
+                                            text: picked.jobTitle,
+                                            selection: TextSelection.collapsed(offset: picked.jobTitle.length),
+                                          );
+                                          _jobFocusNode.unfocus();
+                                          _onRecommendedJobChanged(
+                                            picked.jobTitle,
+                                            jobKey: picked.jobKey,
+                                            closeSuggestions: true,
+                                          );
+                                        },
+                                  child: Padding(
+                                    padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 9),
+                                    child: Row(
+                                      children: [
+                                        Expanded(
+                                          child: Text(
+                                            jobSuggestions[i].jobTitle,
+                                            maxLines: 1,
+                                            overflow: TextOverflow.ellipsis,
+                                            style: TextStyle(fontSize: 13, color: cs.onSurface),
+                                          ),
+                                        ),
+                                        if (jobSuggestions[i].isActive) ...[
+                                          const SizedBox(width: 6),
+                                          Container(
+                                            padding: const EdgeInsets.symmetric(horizontal: 5, vertical: 1),
+                                            decoration: BoxDecoration(
+                                              color: successBg,
+                                              borderRadius: BorderRadius.circular(4),
+                                            ),
+                                            child: Text(
+                                              l.pushJobStatusActive,
+                                              style: TextStyle(fontSize: 10, fontWeight: FontWeight.w600, color: successFg),
+                                            ),
+                                          ),
+                                        ],
+                                      ],
+                                    ),
+                                  ),
+                                ),
+                              ],
+                            ],
+                          ),
+                        ),
+                      ],
+                      if (isCrossJob) ...[
+                        const SizedBox(height: 6),
+                        Container(
+                          key: const Key('push_cross_job_banner'),
+                          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 7),
+                          decoration: BoxDecoration(
+                            color: cs.primaryContainer.withValues(alpha: 0.6),
+                            borderRadius: BorderRadius.circular(8),
+                          ),
+                          child: Text(
+                            l.pushCrossJobHint(
+                              _sourceJobTitle.isNotEmpty ? _sourceJobTitle : '招聘筛选',
+                              _recommendedJobCtrl.text.trim(),
+                            ),
+                            style: TextStyle(fontSize: 11.5, color: cs.onPrimaryContainer, height: 1.4),
+                          ),
+                        ),
+                      ],
+                      const SizedBox(height: 12),
+
+                      // Editable Batch Title (auto-linked unless manually edited)
+                      Row(
+                        children: [
+                          Expanded(
+                            child: Text(
+                              l.pushBatchTitleLabel,
+                              style: TextStyle(fontSize: 12, fontWeight: FontWeight.w600, color: cs.onSurfaceVariant),
+                            ),
+                          ),
+                          if (_titleManuallyEdited)
+                            Text(
+                              l.pushTitleManualKept,
+                              style: TextStyle(fontSize: 11, color: cs.outline),
+                            ),
+                        ],
+                      ),
+                      const SizedBox(height: 5),
+                      TextField(
+                        key: const Key('push_batch_title_field'),
                         controller: _titleCtrl,
                         enabled: !_submitting && !_unknownLocked,
+                        onChanged: (_) {
+                          if (!_syncingTitleProgrammatically && !_titleManuallyEdited) {
+                            setState(() => _titleManuallyEdited = true);
+                          }
+                        },
                         decoration: InputDecoration(fillColor: cs.surfaceContainerLow),
                       ),
                       const SizedBox(height: 12),
 
-                      // Real OneID Reviewer Search & Multi-select
+                      // A2: Real OneID Reviewer Multi-Select + Pinned Selected Chips Bar
                       Row(
                         children: [
                           Expanded(
@@ -450,7 +736,7 @@ class _ZhiyuPushSheetState extends ConsumerState<ZhiyuPushSheet> {
                             ),
                           ),
                           Text(
-                            l.pushSelectedReviewersCount(_selectedReviewerIds.length),
+                            l.pushSelectedReviewersCount(_selectedReviewers.length),
                             style: TextStyle(
                               fontSize: 11.5,
                               fontWeight: FontWeight.w600,
@@ -461,13 +747,100 @@ class _ZhiyuPushSheetState extends ConsumerState<ZhiyuPushSheet> {
                         ],
                       ),
                       const SizedBox(height: 6),
+
+                      // Pinned Selected Reviewers Chip Bar (never lost when changing search keyword!)
+                      Container(
+                        key: const Key('push_selected_reviewers_bar'),
+                        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+                        decoration: BoxDecoration(
+                          color: selectedList.isNotEmpty
+                              ? cs.primaryContainer.withValues(alpha: 0.45)
+                              : cs.surfaceContainerLow,
+                          borderRadius: BorderRadius.circular(10),
+                          border: Border.all(
+                            color: selectedList.isNotEmpty
+                                ? cs.primary.withValues(alpha: 0.35)
+                                : cs.outlineVariant,
+                          ),
+                        ),
+                        child: selectedList.isEmpty
+                            ? Text(
+                                l.pushSelectedReviewersEmptyHint,
+                                style: TextStyle(fontSize: 11.5, color: cs.onSurfaceVariant),
+                              )
+                            : Column(
+                                crossAxisAlignment: CrossAxisAlignment.start,
+                                children: [
+                                  if (selectedList.length >= 2)
+                                    Padding(
+                                      padding: const EdgeInsets.only(bottom: 6),
+                                      child: Row(
+                                        children: [
+                                          Expanded(
+                                            child: Text(
+                                              l.pushSelectedReviewersCount(selectedList.length),
+                                              style: TextStyle(
+                                                fontSize: 11.5,
+                                                fontWeight: FontWeight.w700,
+                                                color: cs.primary,
+                                              ),
+                                            ),
+                                          ),
+                                          InkWell(
+                                            key: const Key('push_clear_all_reviewers_btn'),
+                                            onTap: (_submitting || _unknownLocked)
+                                                ? null
+                                                : () => setState(() => _selectedReviewers.clear()),
+                                            child: Text(
+                                              l.pushClearAllReviewers,
+                                              style: TextStyle(fontSize: 11.5, color: cs.error, fontWeight: FontWeight.w600),
+                                            ),
+                                          ),
+                                        ],
+                                      ),
+                                    ),
+                                  Wrap(
+                                    spacing: 6,
+                                    runSpacing: 6,
+                                    children: [
+                                      for (final r in selectedList)
+                                        _SelectedReviewerChip(
+                                          key: Key('push_selected_chip_${r.userId}'),
+                                          reviewer: r,
+                                          enabled: !_submitting && !_unknownLocked,
+                                          onRemove: () => _removeReviewer(r.userId),
+                                        ),
+                                    ],
+                                  ),
+                                ],
+                              ),
+                      ),
+                      const SizedBox(height: 8),
+
                       TextField(
+                        key: const Key('push_reviewer_search_field'),
                         controller: _searchCtrl,
                         enabled: !_submitting && !_unknownLocked,
-                        onChanged: _onSearchChanged,
+                        onChanged: (v) {
+                          setState(() {});
+                          _onSearchChanged(v);
+                        },
                         decoration: InputDecoration(
                           hintText: l.pushReviewerSearchHint,
                           prefixIcon: Icon(Icons.search_rounded, size: 18, color: cs.outline),
+                          suffixIcon: _searchCtrl.text.isNotEmpty
+                              ? IconButton(
+                                  key: const Key('push_clear_reviewer_search_btn'),
+                                  icon: Icon(Icons.close_rounded, size: 17, color: cs.outline),
+                                  onPressed: (_submitting || _unknownLocked)
+                                      ? null
+                                      : () {
+                                          _searchCtrl.clear();
+                                          setState(() {});
+                                          unawaited(_searchReviewers(''));
+                                        },
+                                )
+                              : null,
                           fillColor: cs.surfaceContainerLow,
                         ),
                       ),
@@ -494,30 +867,31 @@ class _ZhiyuPushSheetState extends ConsumerState<ZhiyuPushSheet> {
                         Padding(
                           padding: const EdgeInsets.symmetric(vertical: 10),
                           child: Text(
-                            l.pushNoReviewersMatched,
+                            _searchCtrl.text.trim().isEmpty ? l.pushReviewerSearchGuide : l.pushNoReviewersMatched,
                             style: TextStyle(fontSize: 12.5, color: cs.onSurfaceVariant),
                             textAlign: TextAlign.center,
                           ),
                         )
                       else
                         Column(
+                          crossAxisAlignment: CrossAxisAlignment.stretch,
                           children: [
+                            if (_searchCtrl.text.trim().isEmpty && _reviewersSource == 'recent')
+                              Padding(
+                                padding: const EdgeInsets.only(bottom: 6),
+                                child: Text(
+                                  l.pushRecentReviewersHeader,
+                                  style: TextStyle(fontSize: 11, fontWeight: FontWeight.w600, color: cs.onSurfaceVariant),
+                                ),
+                              ),
                             for (final r in _reviewers)
                               Padding(
                                 padding: const EdgeInsets.only(bottom: 6),
                                 child: _ReviewerOptionTile(
                                   reviewer: r,
-                                  selected: _selectedReviewerIds.contains(r.userId),
+                                  selected: _selectedReviewers.containsKey(r.userId),
                                   enabled: !_submitting && !_unknownLocked,
-                                  onTap: () {
-                                    setState(() {
-                                      if (_selectedReviewerIds.contains(r.userId)) {
-                                        _selectedReviewerIds.remove(r.userId);
-                                      } else {
-                                        _selectedReviewerIds.add(r.userId);
-                                      }
-                                    });
-                                  },
+                                  onTap: () => _toggleReviewer(r),
                                 ),
                               ),
                           ],
@@ -537,6 +911,13 @@ class _ZhiyuPushSheetState extends ConsumerState<ZhiyuPushSheet> {
                         maxLines: 4,
                         decoration: InputDecoration(fillColor: cs.surfaceContainerLow),
                       ),
+                      if (isCrossJob) ...[
+                        const SizedBox(height: 4),
+                        Text(
+                          l.pushCrossJobAutoNoteHint,
+                          style: TextStyle(fontSize: 11, color: cs.onSurfaceVariant),
+                        ),
+                      ],
                     ],
 
                     if (_submitError != null) ...[
@@ -577,14 +958,80 @@ class _ZhiyuPushSheetState extends ConsumerState<ZhiyuPushSheet> {
                     )
                   : FilledButton(
                       key: const Key('push_confirm_btn'),
-                      onPressed: (_submitting || _selectedReviewerIds.isEmpty) ? null : () => unawaited(_confirmPush()),
+                      onPressed: (_submitting || _selectedReviewers.isEmpty) ? null : () => unawaited(_confirmPush()),
                       child: _submitting
                           ? const SizedBox(width: 18, height: 18, child: CircularProgressIndicator(strokeWidth: 2))
-                          : Text(l.pushConfirmBtn),
+                          : Text(
+                              _selectedReviewers.length > 1
+                                  ? l.pushConfirmBtnWithReviewers(_selectedReviewers.length)
+                                  : l.pushConfirmBtn,
+                            ),
                     ),
             ),
           ],
         ),
+      ),
+    );
+  }
+}
+
+class _SelectedReviewerChip extends StatelessWidget {
+  const _SelectedReviewerChip({
+    super.key,
+    required this.reviewer,
+    required this.enabled,
+    required this.onRemove,
+  });
+
+  final ZhiyuReviewer reviewer;
+  final bool enabled;
+  final VoidCallback onRemove;
+
+  @override
+  Widget build(BuildContext context) {
+    final cs = Theme.of(context).colorScheme;
+    final meta = [
+      if (reviewer.department.isNotEmpty) reviewer.department,
+      if (reviewer.employeeNo.isNotEmpty) reviewer.employeeNo,
+    ].join(' · ');
+
+    return Container(
+      padding: const EdgeInsets.fromLTRB(9, 4, 4, 4),
+      decoration: BoxDecoration(
+        color: cs.surfaceContainerLowest,
+        borderRadius: BorderRadius.circular(999),
+        border: Border.all(color: cs.primary.withValues(alpha: 0.45)),
+      ),
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Text(
+            reviewer.name,
+            style: TextStyle(fontSize: 12, fontWeight: FontWeight.w700, color: cs.onSurface),
+          ),
+          if (meta.isNotEmpty) ...[
+            const SizedBox(width: 4),
+            ConstrainedBox(
+              constraints: const BoxConstraints(maxWidth: 140),
+              child: Text(
+                meta,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: TextStyle(fontSize: 11, color: cs.onSurfaceVariant),
+              ),
+            ),
+          ],
+          const SizedBox(width: 2),
+          InkWell(
+            key: Key('push_remove_reviewer_${reviewer.userId}'),
+            borderRadius: BorderRadius.circular(999),
+            onTap: enabled ? onRemove : null,
+            child: Padding(
+              padding: const EdgeInsets.all(2),
+              child: Icon(Icons.close_rounded, size: 14, color: cs.onSurfaceVariant),
+            ),
+          ),
+        ],
       ),
     );
   }
