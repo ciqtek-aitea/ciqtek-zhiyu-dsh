@@ -680,4 +680,226 @@ describe('Manual report HTTP API, offline fallback queue, CLI observer, UI modal
       expect(os.homedir()).not.toBe(originalHome)
     }
   })
+
+  it('scans locks across all 4 platforms (account-sessions, BOSS 64-hex, Zhilian bound dirs, multi-account slots), excludes non-lock files, handles dir locks safely, and exposes zero-PII lockSummary', async () => {
+    const sb = await makeTempSandbox()
+    await writeRelayEnv(sb.workbenchDir)
+    const nowMs = Date.parse('2026-12-11T08:00:00Z')
+    const oldTime = new Date(nowMs - 240_000)
+    const freshTime = new Date(nowMs - 15_000)
+
+    const hashA = 'a'.repeat(64)
+    const hashB = 'b'.repeat(64)
+    const bossHexDir = 'c'.repeat(64)
+
+    // 1. Liepin: account-sessions/<hash>.lock (dead PID, old) + non-lock files to ignore + secondary slot-2 lock
+    const lpSessions = path.join(sb.stateRoot, 'liepin-operations', 'account-sessions')
+    const lpSlot2Sessions = path.join(
+      sb.stateRoot,
+      'liepin-operations',
+      'slots',
+      'slot-2',
+      'account-sessions'
+    )
+    await fs.mkdir(lpSessions, { recursive: true })
+    await fs.mkdir(lpSlot2Sessions, { recursive: true })
+    const lpLock1 = path.join(lpSessions, `${hashA}.lock`)
+    await fs.writeFile(lpLock1, JSON.stringify({ pid: 77701 }))
+    await fs.utimes(lpLock1, oldTime, oldTime)
+    await fs.writeFile(path.join(lpSessions, `${hashA}.lock.failed.json`), '{"ok":false}')
+    await fs.writeFile(path.join(lpSessions, `${hashA}.state.json`), '{"state":"ok"}')
+    await fs.writeFile(path.join(lpSessions, `${hashA}.reclaim.lock`), JSON.stringify({ pid: 77702 }))
+    const lpSlotLock = path.join(lpSlot2Sessions, `${hashB}.lock`)
+    await fs.writeFile(lpSlotLock, JSON.stringify({ pid: 77703 }))
+    await fs.utimes(lpSlotLock, oldTime, oldTime)
+
+    // 2. 51job: account-sessions/<hash>.lock (alive PID, fresh) + non-lock artifacts to ignore
+    const j51Sessions = path.join(sb.stateRoot, '51job-operations', 'account-sessions')
+    await fs.mkdir(j51Sessions, { recursive: true })
+    const j51Lock = path.join(j51Sessions, `${hashA}.lock`)
+    await fs.writeFile(j51Lock, JSON.stringify({ pid: 99991 }))
+    await fs.utimes(j51Lock, freshTime, freshTime)
+    await fs.writeFile(path.join(j51Sessions, `${hashA}.lock.reconciled.json`), '{}')
+    await fs.writeFile(path.join(j51Sessions, `${hashA}.mark-read-intent.json`), '{}')
+
+    // 3. BOSS: account-sessions/<hash>.lock (dead PID, old) + <64-hex>/account.lock (alive PID)
+    const bossSessions = path.join(sb.stateRoot, 'boss-operations', 'account-sessions')
+    const bossJournalDir = path.join(sb.stateRoot, 'boss-operations', bossHexDir)
+    await fs.mkdir(bossSessions, { recursive: true })
+    await fs.mkdir(bossJournalDir, { recursive: true })
+    const bossSessLock = path.join(bossSessions, `${hashA}.lock`)
+    await fs.writeFile(bossSessLock, JSON.stringify({ pid: 77704 }))
+    await fs.utimes(bossSessLock, oldTime, oldTime)
+    const bossHexLock = path.join(bossJournalDir, 'account.lock')
+    await fs.writeFile(bossHexLock, JSON.stringify({ pid: 99991 }))
+    await fs.utimes(bossHexLock, freshTime, freshTime)
+
+    // 4. Zhilian: directory-based account.lock with alive PID (no EISDIR crash!) + bound dir via account-state-bindings.json (dead PID, old)
+    const zlDir = path.join(sb.stateRoot, 'zhilian-operations')
+    const zlDirLock = path.join(zlDir, 'account.lock')
+    const zlBoundDir = path.join(zlDir, 'accounts', 'acct-01')
+    await fs.mkdir(zlDirLock, { recursive: true })
+    await fs.mkdir(zlBoundDir, { recursive: true })
+    await fs.writeFile(path.join(zlDirLock, 'owner.json'), JSON.stringify({ pid: 99991 }))
+    await fs.utimes(zlDirLock, oldTime, oldTime)
+    await fs.writeFile(
+      path.join(zlDir, 'account-state-bindings.json'),
+      JSON.stringify({ bindings: [{ stateDir: zlBoundDir }] })
+    )
+    const zlBoundLock = path.join(zlBoundDir, 'account.lock')
+    await fs.writeFile(zlBoundLock, JSON.stringify({ pid: 77705 }))
+    await fs.utimes(zlBoundLock, oldTime, oldTime)
+
+    const posted: Array<Record<string, unknown>> = []
+    const fetchMock = vi.fn(async (_url: string | URL | Request, init?: RequestInit) => {
+      posted.push(JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>)
+      return new Response(JSON.stringify({ ok: true, incidentId: 'inc_locks' }), { status: 200 })
+    })
+
+    const alivePids = new Set<number>([99991])
+    const reporter = new IncidentReporter({
+      configStore: sb.configStore,
+      workbenchDir: sb.workbenchDir,
+      platformStateRoot: sb.stateRoot,
+      ticketsFilePath: sb.ticketsPath,
+      fetchImpl: fetchMock as unknown as typeof fetch,
+      now: () => nowMs,
+      staleLockThresholdMs: 120_000,
+      isPidAlive: (pid) => alivePids.has(pid)
+    })
+
+    try {
+      const diag = await reporter.collectSanitizedDiagnostics()
+      expect(diag.lockPresence).toEqual({
+        liepin: true,
+        boss: true,
+        zhilian: true,
+        '51job': true
+      })
+      expect(diag.lockCounts).toEqual({
+        liepin: 2,
+        boss: 2,
+        zhilian: 2,
+        '51job': 1
+      })
+      expect(diag.lockSummary?.liepin).toEqual({
+        activeCount: 2,
+        deadPidCount: 2,
+        staleCount: 2,
+        oldestLockAgeSec: 240
+      })
+      expect(diag.lockSummary?.['51job']).toEqual({
+        activeCount: 1,
+        deadPidCount: 0,
+        staleCount: 0,
+        oldestLockAgeSec: 15
+      })
+      expect(diag.lockSummary?.boss).toEqual({
+        activeCount: 2,
+        deadPidCount: 1,
+        staleCount: 1,
+        oldestLockAgeSec: 240
+      })
+      expect(diag.lockSummary?.zhilian).toEqual({
+        activeCount: 2,
+        deadPidCount: 1,
+        staleCount: 1,
+        oldestLockAgeSec: 240
+      })
+
+      await reporter.scanOnce()
+      // liepin, boss, zhilian each have stale dead-PID locks; 51job has only alive lock
+      expect(posted).toHaveLength(3)
+      for (const evt of posted) {
+        expect(evt.category).toBe('write_lock_stuck')
+        expect(evt.errorCode).toBe('STALE_WRITE_LOCK')
+        const rawJson = JSON.stringify(evt)
+        // Zero absolute filesystem paths or username paths in payload
+        expect(rawJson).not.toContain(sb.root)
+        expect(rawJson).not.toMatch(/\/Users\/[^/]+\//)
+      }
+      const lpEvt = posted.find((p) => p.platform === 'liepin')
+      expect(String(lpEvt?.summary)).toContain(`account-sessions/${hashA.slice(0, 12)}.lock`)
+      expect(String(lpEvt?.summary)).toContain(
+        `slots/slot-2/account-sessions/${hashB.slice(0, 12)}.lock`
+      )
+      expect(String(lpEvt?.summary)).not.toContain('[REDACTED_BLOB]')
+    } finally {
+      reporter.dispose()
+    }
+  })
+
+  it('classifies ACCOUNT_BUSY / ACCOUNT_LOCKED / LOCK_BUSY / STALE_ACCOUNT_LOCK as write_lock_stuck (p1) and attaches real account-sessions lock diagnostics', async () => {
+    for (const code of ['ACCOUNT_BUSY', 'ACCOUNT_LOCKED', 'LOCK_BUSY', 'STALE_ACCOUNT_LOCK']) {
+      const fault = classifyToolOrCliFault({
+        platform: 'liepin',
+        errorCode: code,
+        errorMessage: `${code}: another process holds lock`,
+        exitCode: 1
+      })
+      expect(fault?.category).toBe('write_lock_stuck')
+      expect(fault?.severity).toBe('p1')
+      expect(fault?.errorCode).toBe(code)
+    }
+
+    const sb = await makeTempSandbox()
+    await writeRelayEnv(sb.workbenchDir)
+    const lpSessions = path.join(sb.stateRoot, 'liepin-operations', 'account-sessions')
+    await fs.mkdir(lpSessions, { recursive: true })
+    const hash = 'd'.repeat(64)
+    await fs.writeFile(path.join(lpSessions, `${hash}.lock`), JSON.stringify({ pid: 999999 }))
+
+    const posted: Array<Record<string, unknown>> = []
+    const fetchMock = vi.fn(async (_url: string | URL | Request, init?: RequestInit) => {
+      posted.push(JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>)
+      return new Response(JSON.stringify({ ok: true, incidentId: 'inc_busy_1' }), { status: 200 })
+    })
+
+    const cliExecutor = vi.fn(async () => ({
+      exitCode: 1,
+      stdout: JSON.stringify({
+        ok: false,
+        error: { code: 'ACCOUNT_BUSY', message: '账号锁被占用，请稍后重试' }
+      }),
+      stderr: ''
+    }))
+
+    const host = createRecruitingHostPlugin({
+      hrWorkspace: sb.hrWorkspace,
+      platformStateRoot: sb.stateRoot,
+      fetchImpl: fetchMock as unknown as typeof fetch,
+      cliExecutor,
+      incidentReporterOptions: {
+        ticketsFilePath: sb.ticketsPath,
+        isPidAlive: () => false
+      }
+    })
+
+    try {
+      const res = await host.cliRunner.channelMarkRead('liepin', {
+        execute: true,
+        input: { candidateRef: 'lp_1' }
+      })
+      expect(res.ok).toBe(false)
+      expect(res.errorCode).toBe('ACCOUNT_BUSY')
+      await new Promise((r) => setTimeout(r, 50))
+      expect(posted).toHaveLength(1)
+      expect(posted[0].category).toBe('write_lock_stuck')
+      expect(posted[0].severity).toBe('p1')
+      expect(posted[0].platform).toBe('liepin')
+      expect(posted[0].errorCode).toBe('ACCOUNT_BUSY')
+      const diag = posted[0].diagnostics as {
+        lockPresence: Record<string, boolean>
+        lockCounts: Record<string, number>
+        lockSummary: Record<string, { activeCount: number; deadPidCount: number }>
+      }
+      expect(diag.lockPresence.liepin).toBe(true)
+      expect(diag.lockCounts.liepin).toBe(1)
+      expect(diag.lockSummary.liepin.activeCount).toBe(1)
+      expect(diag.lockSummary.liepin.deadPidCount).toBe(1)
+      expect(JSON.stringify(posted[0])).not.toContain(sb.root)
+    } finally {
+      host.dispose()
+    }
+  })
 })

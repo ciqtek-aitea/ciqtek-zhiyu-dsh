@@ -896,4 +896,65 @@ describe('ChannelSessionCoordinator (4 platforms + DSH partitions + auto init/bi
     expect(emitted.some((e) => e.platform === 'boss' && e.state === 'logged_out')).toBe(true)
     expect(emitted.some((e) => e.platform === 'liepin' && e.accountName === '朱鹏')).toBe(true)
   })
+
+  it('treats ACCOUNT_BUSY during whoami as transient (retries and preserves human_gui instead of demoting to logged_out)', async () => {
+    const dir = await makeTempDir()
+    const lpSession = path.join(dir, 'liepin-busy.json')
+    await fs.writeFile(
+      lpSession,
+      JSON.stringify({ cookieHeader: 'UniqueKey=abc; XSRF-TOKEN=xyz' }),
+      'utf8'
+    )
+
+    let attempts = 0
+    const whoamiBusySpy = vi.fn(async () => {
+      attempts += 1
+      const payload = {
+        ok: false,
+        error: { code: 'ACCOUNT_BUSY', message: '账号操作锁被占用，请稍后重试' }
+      }
+      return {
+        ok: false,
+        exitCode: 1,
+        category: 'business_error' as const,
+        data: null,
+        errorCode: 'ACCOUNT_BUSY',
+        errorMessage: '账号操作锁被占用，请稍后重试',
+        rawStdout: JSON.stringify(payload),
+        rawStderr: '',
+        signal: classifyLiepinSignal(JSON.stringify(payload), 1, payload),
+        durationMs: 5
+      }
+    })
+
+    const coord = new ChannelSessionCoordinator({
+      liepinSessionPath: lpSession,
+      whoamiRetryDelayMs: 5,
+      protocolClients: {
+        liepin: {
+          whoami: whoamiBusySpy,
+          quota: async () => okResult({}),
+          abortActive: vi.fn()
+        }
+      }
+    })
+
+    expect(await coord.hydrateFromExistingSession('liepin')).toBe(true)
+    const synced = await coord.syncFromBrowserSnapshot('liepin', {
+      url: 'https://lpt.liepin.com/dashboard',
+      userAgent: 'Mozilla/5.0 Chrome/134.0.0.0 Safari/537.36',
+      cookies: [
+        { name: 'UniqueKey', value: 'abc', domain: '.liepin.com', secure: true },
+        { name: 'XSRF-TOKEN', value: 'xyz', domain: '.liepin.com', secure: true }
+      ]
+    })
+
+    expect(attempts).toBe(2)
+    expect(synced.state).toBe('human_gui')
+    expect(synced.workspaceWarning).toEqual(
+      expect.objectContaining({
+        code: 'ACCOUNT_BUSY'
+      })
+    )
+  })
 })

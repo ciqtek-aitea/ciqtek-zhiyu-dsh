@@ -415,6 +415,8 @@ export type CommandExecutor = (params: {
   cwd: string
   env: NodeJS.ProcessEnv
   timeoutMs: number
+  maxTimeoutMs?: number
+  gracefulKillMs?: number
   signal?: AbortSignal
 }) => Promise<SpawnResult>
 
@@ -443,6 +445,8 @@ export interface NodeCliRunnerOptions {
   sessionFilePath?: string
   platformSessionPaths?: Partial<Record<PlatformId, string>>
   defaultTimeoutMs?: number
+  maxTimeoutMs?: number
+  gracefulKillMs?: number
   minReadIntervalMs?: number
   /**
    * 只要处理过候选人单人会话（history / attachments / download / request-attachment / send），
@@ -883,13 +887,95 @@ export function parseLiepinDoctorData(payload: Record<string, unknown> | null): 
   }
 }
 
-export function parseLastJsonObject(stdout: string): Record<string, unknown> | null {
+export type PacingProgressKind = 'human_break' | 'action_pacing' | 'request_pacing'
+
+export interface ParsedPacingProgress {
+  kind: PacingProgressKind
+  waitMs: number
+  plannedMs?: number
+  platform?: string
+  action?: string | null
+  phase?: string
+}
+
+const PACING_PROGRESS_KINDS: ReadonlySet<string> = new Set<PacingProgressKind>([
+  'human_break',
+  'action_pacing',
+  'request_pacing'
+])
+
+export const DEFAULT_GRACEFUL_KILL_MS = 5_000
+export const MAX_SINGLE_PACING_WAIT_EXTENSION_MS = 300_000
+export const DEFAULT_MAX_CLI_TIMEOUT_MS = 480_000
+
+const PLATFORM_MAX_TIMEOUT_MS: Readonly<Record<PlatformId, number>> = {
+  liepin: 480_000,
+  '51job': 720_000,
+  boss: 600_000,
+  zhilian: 480_000
+}
+
+const ZHILIAN_PACED_WRITE_OR_MULTI_SUBCOMMANDS = new Set([
+  'send',
+  'greet',
+  'request-attachment',
+  'mark-read',
+  'communication',
+  'recommend',
+  'search',
+  'resume',
+  'attachments',
+  'download',
+  'inbox',
+  'conversations',
+  'history'
+])
+
+export function isProgressNoticeObject(obj: Record<string, unknown>): boolean {
+  return obj.event === 'progress'
+}
+
+export function parsePacingProgressLine(rawLine: string): ParsedPacingProgress | null {
+  const trimmed = rawLine.trim()
+  if (!trimmed.startsWith('{') || !trimmed.endsWith('}')) return null
+  try {
+    const parsed = JSON.parse(trimmed) as unknown
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null
+    const rec = parsed as Record<string, unknown>
+    if (rec.event !== 'progress') return null
+    if (typeof rec.kind !== 'string' || !PACING_PROGRESS_KINDS.has(rec.kind)) return null
+    const waitMs = rec.waitMs
+    if (typeof waitMs !== 'number' || !Number.isFinite(waitMs) || waitMs <= 0) return null
+    return {
+      kind: rec.kind as PacingProgressKind,
+      waitMs,
+      ...(typeof rec.plannedMs === 'number' && Number.isFinite(rec.plannedMs)
+        ? { plannedMs: rec.plannedMs }
+        : {}),
+      ...(typeof rec.platform === 'string' ? { platform: rec.platform } : {}),
+      ...(typeof rec.action === 'string' || rec.action === null ? { action: rec.action } : {}),
+      ...(typeof rec.phase === 'string' ? { phase: rec.phase } : {})
+    }
+  } catch {
+    return null
+  }
+}
+
+export function parseLastJsonObject(
+  stdout: string,
+  options: { ignoreProgressEvents?: boolean } = {}
+): Record<string, unknown> | null {
+  const ignoreProgress = options.ignoreProgressEvents ?? true
   const trimmed = stdout.trim()
   if (!trimmed) return null
   try {
     const direct = JSON.parse(trimmed) as unknown
     if (direct && typeof direct === 'object' && !Array.isArray(direct)) {
-      return direct as Record<string, unknown>
+      const rec = direct as Record<string, unknown>
+      if (!ignoreProgress || !isProgressNoticeObject(rec)) {
+        return rec
+      }
+      return null
     }
   } catch {
     // Fall through to line-by-line reverse scan
@@ -903,7 +989,11 @@ export function parseLastJsonObject(stdout: string): Record<string, unknown> | n
     try {
       const parsed = JSON.parse(lines[i]) as unknown
       if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-        return parsed as Record<string, unknown>
+        const rec = parsed as Record<string, unknown>
+        if (ignoreProgress && isProgressNoticeObject(rec)) {
+          continue
+        }
+        return rec
       }
     } catch {
       // Keep scanning
@@ -1101,23 +1191,74 @@ export const defaultCommandExecutor: CommandExecutor = ({
   cwd,
   env,
   timeoutMs,
+  maxTimeoutMs,
+  gracefulKillMs,
   signal
 }) => {
   return new Promise<SpawnResult>((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(Object.assign(new Error('CLI_ABORTED'), { code: 'CLI_ABORTED' }))
+      return
+    }
+
+    const startedAt = Date.now()
+    const baseTimeoutMs = Math.max(1, timeoutMs)
+    const effectiveMaxTimeoutMs = Math.max(
+      baseTimeoutMs,
+      maxTimeoutMs ?? DEFAULT_MAX_CLI_TIMEOUT_MS
+    )
+    const effectiveGraceMs = Math.max(0, gracefulKillMs ?? DEFAULT_GRACEFUL_KILL_MS)
+    const useProcessGroup = process.platform !== 'win32'
+
     const child = spawn(binary, args, {
       cwd,
       env,
-      stdio: ['ignore', 'pipe', 'pipe']
+      stdio: ['ignore', 'pipe', 'pipe'],
+      ...(useProcessGroup ? { detached: true } : {})
     })
 
     let stdout = ''
     let stderr = ''
+    let stderrLineBuf = ''
     let settled = false
+    let terminating = false
+    let terminalError: Error | null = null
+    let currentDeadlineAt = startedAt + baseTimeoutMs
+    let timeoutTimer: ReturnType<typeof setTimeout> | null = null
+    let graceTimer: ReturnType<typeof setTimeout> | null = null
+    let hardSettleTimer: ReturnType<typeof setTimeout> | null = null
+
+    const killProcessTree = (sig: NodeJS.Signals) => {
+      if (useProcessGroup && typeof child.pid === 'number' && child.pid > 0) {
+        try {
+          process.kill(-child.pid, sig)
+          return
+        } catch {
+          // Fallback to direct child signal (e.g. ESRCH / non-leader)
+        }
+      }
+      try {
+        child.kill(sig)
+      } catch {
+        // Child already exited
+      }
+    }
 
     const finish = (err: Error | null, result?: SpawnResult) => {
       if (settled) return
       settled = true
-      clearTimeout(timer)
+      if (timeoutTimer) {
+        clearTimeout(timeoutTimer)
+        timeoutTimer = null
+      }
+      if (graceTimer) {
+        clearTimeout(graceTimer)
+        graceTimer = null
+      }
+      if (hardSettleTimer) {
+        clearTimeout(hardSettleTimer)
+        hardSettleTimer = null
+      }
       signal?.removeEventListener('abort', onAbort)
       if (err) {
         reject(err)
@@ -1126,32 +1267,92 @@ export const defaultCommandExecutor: CommandExecutor = ({
       }
     }
 
+    const beginTermination = (err: Error) => {
+      if (settled || terminating) return
+      terminating = true
+      terminalError = err
+      if (timeoutTimer) {
+        clearTimeout(timeoutTimer)
+        timeoutTimer = null
+      }
+      if (child.exitCode !== null || child.signalCode !== null) {
+        finish(err)
+        return
+      }
+      killProcessTree('SIGTERM')
+      graceTimer = setTimeout(() => {
+        graceTimer = null
+        if (!settled) {
+          killProcessTree('SIGKILL')
+        }
+      }, effectiveGraceMs)
+      graceTimer.unref?.()
+      hardSettleTimer = setTimeout(() => {
+        hardSettleTimer = null
+        if (!settled) {
+          killProcessTree('SIGKILL')
+          finish(err)
+        }
+      }, effectiveGraceMs + 1_500)
+      hardSettleTimer.unref?.()
+    }
+
+    const armTimeoutTimer = () => {
+      if (settled || terminating) return
+      if (timeoutTimer) clearTimeout(timeoutTimer)
+      const delay = Math.max(1, currentDeadlineAt - Date.now())
+      timeoutTimer = setTimeout(() => {
+        beginTermination(Object.assign(new Error('CLI_TIMEOUT'), { code: 'CLI_TIMEOUT' }))
+      }, delay)
+    }
+
+    const handleStderrLine = (rawLine: string) => {
+      const progress = parsePacingProgressLine(rawLine)
+      if (!progress) return
+      const clampedWaitMs = Math.min(progress.waitMs, MAX_SINGLE_PACING_WAIT_EXTENSION_MS)
+      const candidateDeadline = Date.now() + clampedWaitMs + baseTimeoutMs
+      const nextDeadlineAt = Math.min(startedAt + effectiveMaxTimeoutMs, candidateDeadline)
+      if (nextDeadlineAt > currentDeadlineAt) {
+        currentDeadlineAt = nextDeadlineAt
+        armTimeoutTimer()
+      }
+    }
+
     const onAbort = () => {
-      child.kill('SIGTERM')
-      finish(Object.assign(new Error('CLI_ABORTED'), { code: 'CLI_ABORTED' }))
+      beginTermination(Object.assign(new Error('CLI_ABORTED'), { code: 'CLI_ABORTED' }))
     }
 
-    if (signal?.aborted) {
-      onAbort()
-      return
-    }
     signal?.addEventListener('abort', onAbort, { once: true })
-
-    const timer = setTimeout(() => {
-      child.kill('SIGTERM')
-      finish(Object.assign(new Error('CLI_TIMEOUT'), { code: 'CLI_TIMEOUT' }))
-    }, timeoutMs)
+    armTimeoutTimer()
 
     child.stdout.on('data', (chunk: Buffer) => {
       stdout += chunk.toString('utf8')
     })
     child.stderr.on('data', (chunk: Buffer) => {
-      stderr += chunk.toString('utf8')
+      const text = chunk.toString('utf8')
+      stderr += text
+      if (!settled && !terminating) {
+        stderrLineBuf += text
+        let nlIdx = stderrLineBuf.indexOf('\n')
+        while (nlIdx !== -1) {
+          const line = stderrLineBuf.slice(0, nlIdx)
+          stderrLineBuf = stderrLineBuf.slice(nlIdx + 1)
+          handleStderrLine(line)
+          nlIdx = stderrLineBuf.indexOf('\n')
+        }
+        if (stderrLineBuf.length > 64 * 1024) {
+          stderrLineBuf = stderrLineBuf.slice(-4096)
+        }
+      }
     })
     child.on('error', (err) => {
-      finish(err)
+      finish(terminalError ?? err)
     })
     child.on('close', (code) => {
+      if (terminalError) {
+        finish(terminalError)
+        return
+      }
       finish(null, { exitCode: code ?? 1, stdout, stderr })
     })
   })
@@ -2231,7 +2432,10 @@ export class NodeCliRunner {
   private readonly slotSessionPaths = new Map<ChannelSlotKey, string>()
   private readonly slotConfigs = new Map<ChannelSlotKey, ResolvedChannelAccountSlot>()
   private readonly slotContext = new AsyncLocalStorage<ResolvedChannelAccountSlot>()
+  private readonly callerSignalContext = new AsyncLocalStorage<AbortSignal>()
   private readonly defaultTimeoutMs: number
+  private readonly explicitMaxTimeoutMs?: number
+  private readonly gracefulKillMs: number
   private readonly hasCustomDefaultTimeout: boolean
   private readonly minReadIntervalMs: number
   private readonly autoMarkReadEnabled: boolean
@@ -2321,6 +2525,16 @@ export class NodeCliRunner {
   ): Promise<T> {
     this.registerAccountSlot(slot)
     return this.slotContext.run(slot, task)
+  }
+
+  runWithAbortSignal<T>(
+    signal: AbortSignal | undefined,
+    task: () => Promise<T>
+  ): Promise<T> {
+    if (!signal) return task()
+    const existing = this.callerSignalContext.getStore()
+    const combined = existing ? AbortSignal.any([existing, signal]) : signal
+    return this.callerSignalContext.run(combined, task)
   }
 
   resolveActiveSlot(
@@ -3792,6 +4006,8 @@ export class NodeCliRunner {
     }
     this.hasCustomDefaultTimeout = options.defaultTimeoutMs !== undefined
     this.defaultTimeoutMs = options.defaultTimeoutMs ?? 120_000
+    this.explicitMaxTimeoutMs = options.maxTimeoutMs
+    this.gracefulKillMs = options.gracefulKillMs ?? DEFAULT_GRACEFUL_KILL_MS
     this.minReadIntervalMs = options.minReadIntervalMs ?? 0
     this.executor = options.executor ?? defaultCommandExecutor
     this.autoMarkReadEnabled = options.autoMarkRead ?? this.executor === defaultCommandExecutor
@@ -4437,6 +4653,38 @@ export class NodeCliRunner {
     if (platform !== 'boss') return undefined
     if (this.hasCustomDefaultTimeout) return this.defaultTimeoutMs
     return Math.max(this.defaultTimeoutMs, bossFloorMs)
+  }
+
+  private resolveEffectiveTimeoutBudget(
+    platform: PlatformId,
+    subArgs: string[],
+    explicitTimeoutMs?: number
+  ): { timeoutMs: number; maxTimeoutMs: number } {
+    if (this.hasCustomDefaultTimeout) {
+      const base = explicitTimeoutMs ?? this.defaultTimeoutMs
+      const maxTimeoutMs =
+        this.explicitMaxTimeoutMs !== undefined
+          ? Math.max(base, this.explicitMaxTimeoutMs)
+          : Math.max(base, PLATFORM_MAX_TIMEOUT_MS[platform])
+      return { timeoutMs: base, maxTimeoutMs }
+    }
+
+    const first = (subArgs[0] ?? '').trim().toLowerCase()
+    let platformFloorMs = this.defaultTimeoutMs
+    if (platform === 'liepin') {
+      platformFloorMs = 300_000
+    } else if (platform === '51job') {
+      platformFloorMs = 360_000
+    } else if (platform === 'zhilian') {
+      platformFloorMs = ZHILIAN_PACED_WRITE_OR_MULTI_SUBCOMMANDS.has(first) ? 180_000 : 120_000
+    }
+
+    const timeoutMs = Math.max(this.defaultTimeoutMs, explicitTimeoutMs ?? 0, platformFloorMs)
+    const maxTimeoutMs =
+      this.explicitMaxTimeoutMs !== undefined
+        ? Math.max(timeoutMs, this.explicitMaxTimeoutMs)
+        : Math.max(timeoutMs, PLATFORM_MAX_TIMEOUT_MS[platform])
+    return { timeoutMs, maxTimeoutMs }
   }
 
   async channelQuota(
@@ -6306,6 +6554,9 @@ export class NodeCliRunner {
     subArgs: string[],
     options: {
       timeoutMs?: number
+      maxTimeoutMs?: number
+      gracefulKillMs?: number
+      signal?: AbortSignal
       workspaceDir?: string
       extraEnv?: Record<string, string>
       skipWorkspaceFlag?: boolean
@@ -6459,8 +6710,18 @@ export class NodeCliRunner {
         delete env[RECRUITING_HUMAN_VERIFIED_CLEAR_HOLD_ENV]
       }
 
+      const callerSignal = options.signal ?? this.callerSignalContext.getStore()
       const abortController = new AbortController()
       this.activeAbortControllers.set(slotKey, abortController)
+      const effectiveSignal = callerSignal
+        ? AbortSignal.any([abortController.signal, callerSignal])
+        : abortController.signal
+      const budget = this.resolveEffectiveTimeoutBudget(platform, subArgs, options.timeoutMs)
+      const effectiveMaxTimeoutMs =
+        options.maxTimeoutMs !== undefined
+          ? Math.max(budget.timeoutMs, options.maxTimeoutMs)
+          : budget.maxTimeoutMs
+      const effectiveGracefulKillMs = options.gracefulKillMs ?? this.gracefulKillMs
 
       try {
         const res = await this.executor({
@@ -6468,11 +6729,15 @@ export class NodeCliRunner {
           args: fullArgs,
           cwd: targetWorkspace,
           env,
-          timeoutMs: options.timeoutMs ?? this.defaultTimeoutMs,
-          signal: abortController.signal
+          timeoutMs: budget.timeoutMs,
+          maxTimeoutMs: effectiveMaxTimeoutMs,
+          gracefulKillMs: effectiveGracefulKillMs,
+          signal: effectiveSignal
         })
 
-        const payload = parseLastJsonObject(res.stdout) ?? parseLastJsonObject(res.stderr)
+        const payload =
+          parseLastJsonObject(res.stdout) ??
+          parseLastJsonObject(res.stderr, { ignoreProgressEvents: true })
         const combined = `${res.stdout}\n${res.stderr}`
         const signal = classifyPlatformSignal(platform, combined, res.exitCode, payload)
         const { code, message } = extractErrorFields(payload)

@@ -1434,4 +1434,120 @@ describe('DSH Cordis Host & Client Adapter', () => {
 
     for (const d of disposers) d()
   })
+
+  it('declares pacing-aligned outer defineTool.timeoutMs budgets and propagates exec.signal into NodeCliRunner', async () => {
+    const observedSignals: Array<AbortSignal | undefined> = []
+    let releaseExec!: () => void
+    const execStarted = new Promise<void>((resolve) => {
+      releaseExec = resolve
+    })
+
+    const host = createRecruitingHostPlugin({
+      hrWorkspace: tmpDir,
+      cliExecutor: async ({ args, signal }) => {
+        if (!args.includes('mark-read')) {
+          return {
+            exitCode: 0,
+            stdout: JSON.stringify({
+              ok: true,
+              data: {
+                configured: true,
+                ready: true,
+                accountBound: true,
+                accountName: 'SignalTester',
+                accountId: 'lp-sig-1',
+                issues: []
+              }
+            }),
+            stderr: ''
+          }
+        }
+        observedSignals.push(signal)
+        releaseExec()
+        if (signal?.aborted) {
+          throw Object.assign(new Error('CLI_ABORTED'), { code: 'CLI_ABORTED' })
+        }
+        return await new Promise((_resolve, reject) => {
+          signal?.addEventListener(
+            'abort',
+            () => reject(Object.assign(new Error('CLI_ABORTED'), { code: 'CLI_ABORTED' })),
+            { once: true }
+          )
+        })
+      }
+    })
+
+    try {
+      const tools = createRecruitingDshTools(host, createFallbackDshToolsModule())
+      const byName = new Map(tools.map((t) => [t.name, t]))
+
+      for (const name of [
+        'recruit_channel_history',
+        'recruit_channel_download',
+        'recruit_channel_request_attachment',
+        'recruit_channel_send',
+        'recruit_channel_attachments',
+        'recruit_liepin_attachments'
+      ]) {
+        expect(byName.get(name)?.timeoutMs, `${name} timeoutMs`).toBeGreaterThanOrEqual(780_000)
+      }
+
+      for (const name of [
+        'recruit_channel_mark_read',
+        'recruit_channel_greet',
+        'recruit_channel_inbox',
+        'recruit_channel_conversations',
+        'recruit_channel_recommend',
+        'recruit_channel_search',
+        'recruit_channel_resume',
+        'recruit_channel_quota',
+        'recruit_channel_jobs',
+        'recruit_liepin_jobs',
+        'recruit_liepin_quota',
+        'recruit_liepin_recommend',
+        'recruit_liepin_search',
+        'recruit_liepin_resume'
+      ]) {
+        expect(byName.get(name)?.timeoutMs, `${name} timeoutMs`).toBeGreaterThanOrEqual(750_000)
+      }
+
+      for (const name of ['recruit_channel_whoami', 'recruit_liepin_whoami']) {
+        expect(byName.get(name)?.timeoutMs, `${name} timeoutMs`).toBeGreaterThanOrEqual(300_000)
+      }
+
+      // Put liepin slot into human_gui directly (zero network calls) so pre-execute guard allows mark_read
+      const lpSession = path.join(tmpDir, 'liepin-sig.json')
+      await fs.writeFile(
+        lpSession,
+        JSON.stringify({ cookieHeader: 'UniqueKey=uk-sig-1; XSRF-TOKEN=xsrf-sig-1' }),
+        'utf8'
+      )
+      host.coordinator.updatePlatformSessionPath('liepin', lpSession)
+      await host.coordinator.hydrateFromExistingSession('liepin')
+
+      const ac = new AbortController()
+      const markReadTool = byName.get('recruit_channel_mark_read')!
+      const callPromise = markReadTool.execute(
+        { platform: 'liepin', execute: true, candidateRef: 'lp_sig_1' },
+        {
+          callId: 'call-sig-prop-1',
+          name: 'recruit_channel_mark_read',
+          arguments: { platform: 'liepin', execute: true },
+          signal: ac.signal
+        }
+      )
+
+      await execStarted
+      expect(observedSignals.length).toBeGreaterThan(0)
+      expect(observedSignals[observedSignals.length - 1]?.aborted).toBe(false)
+
+      ac.abort(new Error('OUTER_TOOL_TIMEOUT'))
+      const out = (await callPromise) as { ok: boolean; errorCode: string | null }
+      expect(out.ok).toBe(false)
+      expect(out.errorCode).toBe('CLI_ABORTED')
+      expect(observedSignals[observedSignals.length - 1]?.aborted).toBe(true)
+    } finally {
+      host.dispose()
+    }
+  })
 })

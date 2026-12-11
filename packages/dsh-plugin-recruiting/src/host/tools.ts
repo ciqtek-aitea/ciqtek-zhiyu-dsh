@@ -467,6 +467,11 @@ export interface SaveReviewToolResult {
   }
 }
 
+export interface InvokeToolOptions extends EvaluatePreExecuteGuardOptions {
+  /** Optional outer AbortSignal (e.g. from DSH tool execution context) propagated to NodeCliRunner. */
+  signal?: AbortSignal
+}
+
 export interface RecruitingToolRegistry {
   readonly tools: readonly RecruitingToolDefinition<unknown, unknown>[]
   listTools: () => Array<{
@@ -479,7 +484,7 @@ export interface RecruitingToolRegistry {
   invokeTool: (
     name: string,
     rawArgs?: Record<string, unknown>,
-    options?: EvaluatePreExecuteGuardOptions
+    options?: InvokeToolOptions
   ) => Promise<unknown>
 }
 
@@ -2993,7 +2998,7 @@ export function createRecruitingToolRegistry(
     invokeTool: async (
       name: string,
       rawArgs: Record<string, unknown> = {},
-      options?: EvaluatePreExecuteGuardOptions
+      options?: InvokeToolOptions
     ) => {
       const runInvocation = async () => {
         const tool = toolMap.get(name)
@@ -3010,7 +3015,10 @@ export function createRecruitingToolRegistry(
         const parsedArgs = tool.inputSchema.parse(rawArgs)
         return tool.execute(parsedArgs)
       }
-      return runWithPreExecuteGuardOptions(options, runInvocation)
+      const runWithOptions = () => runWithPreExecuteGuardOptions(options, runInvocation)
+      return typeof cliRunner?.runWithAbortSignal === 'function'
+        ? cliRunner.runWithAbortSignal(options?.signal, runWithOptions)
+        : runWithOptions()
     }
   }
 }
