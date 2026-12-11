@@ -391,6 +391,16 @@ export interface LiepinSignalClassification {
   remediation?: string
 }
 
+export interface CliErrorMeta {
+  endpoint?: string | null
+  httpStatus?: number | null
+  businessCode?: string | number | null
+  businessMessage?: string | null
+  scope?: string | null
+  status?: string | null
+  retryPolicy?: string | null
+}
+
 export interface CliExecutionResult<T = Record<string, unknown>> {
   ok: boolean
   exitCode: number
@@ -402,6 +412,8 @@ export interface CliExecutionResult<T = Record<string, unknown>> {
   rawStderr: string
   signal: LiepinSignalClassification
   durationMs: number
+  subcommand?: string
+  errorMeta?: CliErrorMeta
 }
 
 export interface SpawnResult {
@@ -913,16 +925,128 @@ export function parseLastJsonObject(stdout: string): Record<string, unknown> | n
   return null
 }
 
-function extractErrorFields(payload: Record<string, unknown> | null): {
+const CANDIDATE_BUSINESS_LIMIT_CODES = new Set([
+  'SESSION_HISTORY_UNAVAILABLE',
+  'EXISTING_SESSION_REQUIRED',
+  'ATTACHMENT_UNAVAILABLE',
+  'CHAT_NOT_FOUND',
+  'CONVERSATION_NOT_FOUND',
+  'RESUME_UNAVAILABLE',
+  'CANDIDATE_UNAVAILABLE'
+])
+
+export function sanitizeCliEndpoint(raw: unknown): string | null {
+  if (typeof raw !== 'string') return null
+  let text = raw.trim()
+  if (!text) return null
+  if (/^https?:\/\//i.test(text)) {
+    try {
+      const parsed = new URL(text)
+      text = parsed.pathname
+    } catch {
+      text = text.replace(/^https?:\/\/[^/?#]+/i, '')
+    }
+  }
+  text = text.split(/[?#]/, 1)[0] ?? ''
+  text = text.replace(/^\/+/, '')
+  text = text.replace(/\d{8,}/g, ':id')
+  text = text.replace(/[^A-Za-z0-9_./:-]/g, '')
+  text = text.replace(/\/{2,}/g, '/')
+  if (text.length > 80) {
+    text = text.slice(0, 80)
+  }
+  return text || null
+}
+
+function sanitizeCliBusinessCode(raw: unknown): string | number | null {
+  if (typeof raw === 'number') {
+    return Number.isFinite(raw) ? raw : null
+  }
+  if (typeof raw === 'string') {
+    const cleaned = redactSecrets(raw)
+      .replace(/[\r\n\t]+/g, ' ')
+      .trim()
+      .replace(/[^A-Za-z0-9_.:-]/g, '')
+      .slice(0, 32)
+    return cleaned || null
+  }
+  return null
+}
+
+function sanitizeCliBusinessMessage(raw: unknown): string | null {
+  if (typeof raw !== 'string') return null
+  let text = redactSecrets(raw)
+    .replace(/[\r\n\t]+/g, ' ')
+    .replace(/\s{2,}/g, ' ')
+    .trim()
+  if (!text) return null
+  text = text.replace(/\bBasic\s+[A-Za-z0-9+/=]{8,}/gi, 'Basic [REDACTED]')
+  text = text.replace(
+    /\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{4,}\b/g,
+    '[REDACTED_JWT]'
+  )
+  text = text.replace(
+    /\b(?:gh[po]_[A-Za-z0-9]{16,}|xox[a-z]-[A-Za-z0-9-]{10,})\b/gi,
+    '[REDACTED_TOKEN]'
+  )
+  text = text.replace(
+    /(?<![A-Za-z0-9_])(?:wt2|bst|stoken|__zp_stoken__|JSESSIONID|sessionid|cookie|token|secret|password)\s*[=:]\s*[^\s;,，。]+/gi,
+    '[REDACTED_CREDENTIAL]'
+  )
+  text = text.replace(
+    /\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b/g,
+    '[REDACTED_EMAIL]'
+  )
+  text = text.replace(/(?<!\d)1[3-9]\d{9}(?!\d)/g, '[REDACTED_PHONE]')
+  text = text.replace(
+    /(?<![A-Za-z0-9/_-])[A-Za-z0-9+/=_-]{80,}(?![A-Za-z0-9/_-])/g,
+    '[REDACTED_BLOB]'
+  )
+  if (text.length > 160) {
+    text = `${text.slice(0, 157)}...`
+  }
+  return text || null
+}
+
+function sanitizeCliShortToken(raw: unknown, maxLen = 48): string | null {
+  if (typeof raw !== 'string') return null
+  const cleaned = raw
+    .trim()
+    .replace(/[^A-Za-z0-9_.:-]/g, '')
+    .slice(0, maxLen)
+  return cleaned || null
+}
+
+function sanitizeCliHttpStatus(raw: unknown): number | null {
+  if (typeof raw === 'number' && Number.isFinite(raw) && Number.isInteger(raw)) {
+    return raw
+  }
+  if (typeof raw === 'string' && /^\d{3}$/.test(raw.trim())) {
+    return Number(raw.trim())
+  }
+  return null
+}
+
+export function extractErrorFields(payload: Record<string, unknown> | null): {
   code: string | null
   message: string | null
   details?: unknown
+  errorMeta?: CliErrorMeta
 } {
   if (!payload) return { code: null, message: null }
   const errorObj =
     payload.error && typeof payload.error === 'object' && !Array.isArray(payload.error)
       ? (payload.error as Record<string, unknown>)
       : null
+  const errorDetails =
+    errorObj?.details && typeof errorObj.details === 'object' && !Array.isArray(errorObj.details)
+      ? (errorObj.details as Record<string, unknown>)
+      : null
+  const topDetails =
+    payload.details && typeof payload.details === 'object' && !Array.isArray(payload.details)
+      ? (payload.details as Record<string, unknown>)
+      : null
+
   const code =
     typeof errorObj?.code === 'string'
       ? errorObj.code
@@ -940,7 +1064,33 @@ function extractErrorFields(payload: Record<string, unknown> | null): {
           ? payload.message
           : null
   const details = errorObj?.details !== undefined ? errorObj.details : payload.details
-  return details !== undefined ? { code, message, details } : { code, message }
+
+  const pickRaw = (key: string): unknown =>
+    errorDetails?.[key] ?? errorObj?.[key] ?? topDetails?.[key] ?? payload[key]
+
+  const endpoint = sanitizeCliEndpoint(pickRaw('endpoint'))
+  const httpStatus = sanitizeCliHttpStatus(pickRaw('httpStatus'))
+  const businessCode = sanitizeCliBusinessCode(pickRaw('businessCode'))
+  const businessMessage = sanitizeCliBusinessMessage(pickRaw('businessMessage'))
+  const scope = sanitizeCliShortToken(pickRaw('scope'), 32)
+  const status = sanitizeCliShortToken(pickRaw('status'), 32)
+  const retryPolicy = sanitizeCliShortToken(pickRaw('retryPolicy'), 32)
+
+  const errorMeta: CliErrorMeta = {}
+  if (endpoint !== null) errorMeta.endpoint = endpoint
+  if (httpStatus !== null) errorMeta.httpStatus = httpStatus
+  if (businessCode !== null) errorMeta.businessCode = businessCode
+  if (businessMessage !== null) errorMeta.businessMessage = businessMessage
+  if (scope !== null) errorMeta.scope = scope
+  if (status !== null) errorMeta.status = status
+  if (retryPolicy !== null) errorMeta.retryPolicy = retryPolicy
+
+  return {
+    code,
+    message,
+    ...(details !== undefined ? { details } : {}),
+    ...(Object.keys(errorMeta).length > 0 ? { errorMeta } : {})
+  }
 }
 
 export function classifyLiepinSignal(
@@ -948,8 +1098,15 @@ export function classifyLiepinSignal(
   exitCode: number,
   payload: Record<string, unknown> | null = null
 ): LiepinSignalClassification {
-  const { code: payloadCode, message: payloadMessage } = extractErrorFields(payload)
+  const { code: payloadCode, message: payloadMessage, errorMeta } = extractErrorFields(payload)
   const inspectText = [combinedText, payloadCode ?? '', payloadMessage ?? ''].join('\n')
+  const upperPayloadCode = (payloadCode ?? '').trim().toUpperCase()
+  const normScope = (errorMeta?.scope ?? '').trim().toLowerCase()
+  const isCandidateBusinessLimit =
+    CANDIDATE_BUSINESS_LIMIT_CODES.has(upperPayloadCode) ||
+    normScope === 'candidate_session' ||
+    normScope === 'candidate_item'
+  const isExplicitBusinessFailure = /_BUSINESS_FAILURE$/i.test(upperPayloadCode)
 
   if (exitCode === 4 || /WRITE_UNKNOWN|UNKNOWN_STATE/i.test(payloadCode ?? '')) {
     return {
@@ -965,17 +1122,20 @@ export function classifyLiepinSignal(
 
   // Strictly classify workspace/config/environment blockers BEFORE risk/auth checks.
   // Never misreport WORKSPACE_NOT_INITIALIZED / ACCOUNT_BINDING_REQUIRED / ACCOUNT_ON_HOLD / ACCOUNT_ACTION_UNRESOLVED as 403/risk control!
-  for (const wsPattern of WORKSPACE_OR_CONFIG_PATTERNS) {
-    if (wsPattern.regex.test(payloadCode ?? '') || wsPattern.regex.test(inspectText)) {
-      return {
-        exitCode: exitCode === 0 ? 3 : exitCode,
-        category: 'workspace_or_config',
-        kind: 'workspace_or_config',
-        isRiskBlocked: false,
-        isAuthLost: false,
-        code: payloadCode || wsPattern.code,
-        chineseReason: payloadMessage?.trim() || wsPattern.fallbackMessage,
-        remediation: wsPattern.remediation
+  // Skip workspace/config regex matching when payload explicitly carries a per-candidate/per-session business limit code/scope.
+  if (!isCandidateBusinessLimit) {
+    for (const wsPattern of WORKSPACE_OR_CONFIG_PATTERNS) {
+      if (wsPattern.regex.test(payloadCode ?? '') || wsPattern.regex.test(inspectText)) {
+        return {
+          exitCode: exitCode === 0 ? 3 : exitCode,
+          category: 'workspace_or_config',
+          kind: 'workspace_or_config',
+          isRiskBlocked: false,
+          isAuthLost: false,
+          code: payloadCode || wsPattern.code,
+          chineseReason: payloadMessage?.trim() || wsPattern.fallbackMessage,
+          remediation: wsPattern.remediation
+        }
       }
     }
   }
@@ -1115,6 +1275,18 @@ export function classifyLiepinSignal(
       isAuthLost: false,
       code: 'OK',
       chineseReason: '执行成功'
+    }
+  }
+
+  if (isCandidateBusinessLimit || isExplicitBusinessFailure) {
+    return {
+      exitCode: exitCode || 3,
+      category: 'business_error',
+      kind: 'business_error',
+      isRiskBlocked: false,
+      isAuthLost: false,
+      code: payloadCode || 'BUSINESS_LIMIT',
+      chineseReason: payloadMessage?.trim() || '当前候选人或会话暂不满足该操作条件。'
     }
   }
 
@@ -2414,12 +2586,12 @@ export class NodeCliRunner {
   private readonly bossHistoryCache = new Map<string, Array<Record<string, unknown>>>()
   private readonly bossDiskCacheLoadedWorkspaces = new Set<string>()
   private executionObserver:
-    | ((event: { platform: PlatformId; result: CliExecutionResult<unknown> }) => void)
+    | ((event: { platform: PlatformId; subcommand?: string; result: CliExecutionResult<unknown> }) => void)
     | null = null
 
   setExecutionObserver(
     observer:
-      | ((event: { platform: PlatformId; result: CliExecutionResult<unknown> }) => void)
+      | ((event: { platform: PlatformId; subcommand?: string; result: CliExecutionResult<unknown> }) => void)
       | null
   ): void {
     this.executionObserver = observer
@@ -2428,7 +2600,7 @@ export class NodeCliRunner {
   private notifyExecutionObserver(platform: PlatformId, result: CliExecutionResult<unknown>): void {
     if (!this.executionObserver) return
     try {
-      this.executionObserver({ platform, result })
+      this.executionObserver({ platform, subcommand: result.subcommand, result })
     } catch {
       // Telemetry observer must never disrupt CLI execution
     }
@@ -7126,6 +7298,7 @@ export class NodeCliRunner {
     const first = (subArgs[0] ?? '').trim().toLowerCase()
     const second = (subArgs[1] ?? '').trim().toLowerCase()
     const composite = second ? `${first}-${second}` : first
+    const cliSubcommand = second && !second.startsWith('-') ? `${first} ${second}` : first
     if (BOT_JOB_WRITE_SUBCOMMANDS.has(first) || BOT_JOB_WRITE_SUBCOMMANDS.has(composite)) {
       const err = new Error(
         `BOT_JOB_WRITE_DISABLED: ${BOT_JOB_WRITE_DISABLED_MESSAGE}（${subArgs.join(' ')}）`
@@ -7196,7 +7369,8 @@ export class NodeCliRunner {
             rawStdout: '',
             rawStderr: msg,
             signal,
-            durationMs: Date.now() - startedAt
+            durationMs: Date.now() - startedAt,
+            subcommand: cliSubcommand
           }
           this.notifyExecutionObserver(platform, notFoundResult)
           return notFoundResult
@@ -7285,7 +7459,7 @@ export class NodeCliRunner {
         const payload = parseLastJsonObject(res.stdout) ?? parseLastJsonObject(res.stderr)
         const combined = `${res.stdout}\n${res.stderr}`
         const signal = classifyPlatformSignal(platform, combined, res.exitCode, payload)
-        const { code, message, details } = extractErrorFields(payload)
+        const { code, message, details, errorMeta } = extractErrorFields(payload)
         const ok = signal.category === 'success'
         const resolvedErrorCode = ok ? null : code || signal.code
         const fallbackErrorData =
@@ -7308,7 +7482,9 @@ export class NodeCliRunner {
           rawStdout: redactSecrets(res.stdout),
           rawStderr: redactSecrets(res.stderr),
           signal,
-          durationMs: Date.now() - startedAt
+          durationMs: Date.now() - startedAt,
+          subcommand: cliSubcommand,
+          ...(!ok && errorMeta ? { errorMeta } : {})
         }
         if (!execResult.ok) {
           this.notifyExecutionObserver(platform, execResult)
@@ -7333,7 +7509,8 @@ export class NodeCliRunner {
           rawStdout: '',
           rawStderr: message,
           signal,
-          durationMs: Date.now() - startedAt
+          durationMs: Date.now() - startedAt,
+          subcommand: cliSubcommand
         }
         this.notifyExecutionObserver(platform, errResult)
         return errResult

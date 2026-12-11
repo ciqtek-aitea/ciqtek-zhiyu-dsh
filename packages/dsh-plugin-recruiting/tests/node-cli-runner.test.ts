@@ -1,6 +1,8 @@
 import { describe, expect, it } from 'vitest'
 import {
   classifyLiepinSignal,
+  classifyPlatformSignal,
+  extractErrorFields,
   NodeCliRunner,
   type CommandExecutor
 } from '../src/host/services/node-cli-runner.js'
@@ -257,5 +259,158 @@ describe('NodeCliRunner (error separation + doctor + read commands + serial queu
     ]) {
       await expect(runner.runLiepinCommand(jobWriteArgs)).rejects.toThrow('BOT_JOB_WRITE_DISABLED')
     }
+  })
+
+  it('extractErrorFields extracts sanitized errorMeta and redacts PII/tokens/query params/long numeric IDs', () => {
+    const fakeJwt =
+      'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJ1c2VyIjoiaHIifQ.dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk'
+    const payload = {
+      ok: false,
+      status: 'blocked',
+      retryPolicy: 'never',
+      error: {
+        code: 'ZHILIAN_BUSINESS_FAILURE',
+        message: '智联接口返回业务失败（未触发平台停止记录）',
+        details: {
+          scope: 'platform',
+          endpoint:
+            'https://ihr.zhaopin.com/api/im/1234567890/getSessionMsgs?userMasterId=9876543210&token=secret123#frag',
+          httpStatus: 200,
+          businessCode: 500,
+          businessMessage: `上游异常\n请联系 13812345678 或 hr@ciqtek.com，Bearer topSecretVal987，wt2=secretwt2，JWT ${fakeJwt}`
+        }
+      }
+    }
+
+    const extracted = extractErrorFields(payload)
+    expect(extracted.code).toBe('ZHILIAN_BUSINESS_FAILURE')
+    expect(extracted.errorMeta).toEqual({
+      endpoint: 'api/im/:id/getSessionMsgs',
+      httpStatus: 200,
+      businessCode: 500,
+      businessMessage: expect.any(String),
+      scope: 'platform',
+      status: 'blocked',
+      retryPolicy: 'never'
+    })
+    const bizMsg = extracted.errorMeta?.businessMessage ?? ''
+    expect(bizMsg).not.toContain('\n')
+    expect(bizMsg).not.toContain('13812345678')
+    expect(bizMsg).not.toContain('hr@ciqtek.com')
+    expect(bizMsg).not.toContain('topSecretVal987')
+    expect(bizMsg).not.toContain('secretwt2')
+    expect(bizMsg).not.toContain(fakeJwt)
+    expect(bizMsg.length).toBeLessThanOrEqual(160)
+  })
+
+  it('classifies exit-3 candidate/session business limits as business_error (NOT workspace_or_config) while preserving workspace_or_config and risk signals', async () => {
+    const sessionUnavailablePayload = {
+      ok: false,
+      status: 'blocked',
+      retryPolicy: 'never',
+      nextAction: 'recruit-zhilian conversations --workspace /tmp/ws',
+      error: {
+        code: 'SESSION_HISTORY_UNAVAILABLE',
+        message: '该候选人暂无智联沟通会话，缺少历史会话记录',
+        details: {
+          scope: 'candidate_session',
+          endpoint: 'im/getSessionMsgs',
+          httpStatus: 200,
+          businessCode: 562,
+          businessMessage: '会话不存在'
+        }
+      }
+    }
+    const sig1 = classifyPlatformSignal(
+      'zhilian',
+      JSON.stringify(sessionUnavailablePayload),
+      3,
+      sessionUnavailablePayload
+    )
+    expect(sig1.category).toBe('business_error')
+    expect(sig1.kind).toBe('business_error')
+    expect(sig1.code).toBe('SESSION_HISTORY_UNAVAILABLE')
+    expect(sig1.isRiskBlocked).toBe(false)
+    expect(sig1.isAuthLost).toBe(false)
+
+    for (const code of ['EXISTING_SESSION_REQUIRED', 'ATTACHMENT_UNAVAILABLE'] as const) {
+      const p = {
+        ok: false,
+        status: 'blocked',
+        error: { code, message: '单候选人业务限制' }
+      }
+      const sig = classifyPlatformSignal('zhilian', JSON.stringify(p), 3, p)
+      expect(sig.category).toBe('business_error')
+      expect(sig.code).toBe(code)
+    }
+
+    const scopedItemPayload = {
+      ok: false,
+      status: 'blocked',
+      error: {
+        code: 'CUSTOM_PER_ITEM_DENIED',
+        message: '单条简历不可查看',
+        details: { scope: 'candidate_item', endpoint: 'resume/detail', httpStatus: 200, businessCode: 410 }
+      }
+    }
+    const sigScoped = classifyPlatformSignal('zhilian', JSON.stringify(scopedItemPayload), 3, scopedItemPayload)
+    expect(sigScoped.category).toBe('business_error')
+
+    // Genuine workspace/config exit-3 errors remain workspace_or_config
+    const genuineWorkspace = classifyPlatformSignal(
+      'zhilian',
+      JSON.stringify({ ok: false, error: { code: 'UNKNOWN_INPUT_FIELD', message: '不支持的字段 uid' } }),
+      3,
+      { ok: false, error: { code: 'UNKNOWN_INPUT_FIELD', message: '不支持的字段 uid' } }
+    )
+    expect(genuineWorkspace.category).toBe('workspace_or_config')
+
+    // Real risk/platform-stop signals remain risk_blocked
+    const paused = classifyPlatformSignal(
+      'zhilian',
+      JSON.stringify({ ok: false, error: { code: 'ZHILIAN_PLATFORM_PAUSED', message: '平台急停' } }),
+      3,
+      { ok: false, error: { code: 'ZHILIAN_PLATFORM_PAUSED', message: '平台急停' } }
+    )
+    expect(paused.category).toBe('risk_blocked')
+    expect(paused.isRiskBlocked).toBe(true)
+
+    // Verify NodeCliRunner propagates subcommand + errorMeta to executionObserver and returns business_error
+    const observed: Array<{ platform: string; subcommand?: string; errorMeta?: unknown }> = []
+    const runner = new NodeCliRunner({
+      recruitingSkillsPath: '/tmp/mock-skills',
+      hrWorkspace: '/tmp/ws',
+      executor: async () => ({
+        exitCode: 3,
+        stdout: JSON.stringify(sessionUnavailablePayload),
+        stderr: ''
+      })
+    })
+    runner.setExecutionObserver(({ platform, subcommand, result }) => {
+      observed.push({ platform, subcommand, errorMeta: result.errorMeta })
+    })
+
+    const histRes = await runner.channelHistory('zhilian', { uid: '1234567890' })
+    expect(histRes.ok).toBe(false)
+    expect(histRes.category).toBe('business_error')
+    expect(histRes.errorCode).toBe('SESSION_HISTORY_UNAVAILABLE')
+    expect(histRes.subcommand).toBe('history')
+    expect(histRes.errorMeta).toMatchObject({
+      scope: 'candidate_session',
+      endpoint: 'im/getSessionMsgs',
+      httpStatus: 200,
+      businessCode: 562
+    })
+    expect(observed).toHaveLength(1)
+    expect(observed[0]).toMatchObject({
+      platform: 'zhilian',
+      subcommand: 'history',
+      errorMeta: {
+        scope: 'candidate_session',
+        endpoint: 'im/getSessionMsgs',
+        httpStatus: 200,
+        businessCode: 562
+      }
+    })
   })
 })

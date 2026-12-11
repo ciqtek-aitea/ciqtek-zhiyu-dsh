@@ -253,7 +253,7 @@ export function createRecruitingHostPlugin(
     ...(options.blockerWatcherOptions ?? {})
   })
 
-  cliRunner.setExecutionObserver(({ platform, result }) => {
+  cliRunner.setExecutionObserver(({ platform, subcommand, result }) => {
     if (result.ok) return
     const parsedEnvelope =
       parseLastJsonObject(result.rawStdout) ?? parseLastJsonObject(result.rawStderr)
@@ -268,10 +268,12 @@ export function createRecruitingHostPlugin(
         : undefined
     incidentReporter.reportToolOrCliFailure({
       platform,
+      subcommand: subcommand ?? result.subcommand,
       errorCode: result.errorCode,
       errorMessage: result.errorMessage,
       exitCode: result.exitCode,
-      details: failureDetails
+      details: failureDetails,
+      errorMeta: result.errorMeta
     })
     blockerWatcher.observeToolOrCliBlocker({
       platform,

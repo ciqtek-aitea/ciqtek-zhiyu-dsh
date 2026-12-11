@@ -6,6 +6,7 @@ import path from 'node:path'
 import type { PlatformId } from '../../shared/types.js'
 import type { ConfigStore } from './config-store.js'
 import { normalizeRelayPublicBaseUrl } from './mobile-relay-service.js'
+import { sanitizeCliEndpoint, type CliErrorMeta } from './node-cli-runner.js'
 
 export type IncidentSource = 'auto' | 'manual'
 export type IncidentSeverity = 'p0' | 'p1' | 'info'
@@ -22,6 +23,14 @@ export interface PlatformStopDiagSummary {
   isSessionExpiryOnly: boolean
 }
 
+export interface SanitizedCliErrorContext {
+  subcommand?: string
+  endpoint?: string
+  httpStatus?: number
+  businessCode?: string | number
+  scope?: string
+}
+
 export interface SanitizedIncidentDiagnostics {
   appVersion: string | null
   pluginVersion: string
@@ -30,6 +39,7 @@ export interface SanitizedIncidentDiagnostics {
   lockPresence: Record<PlatformId, boolean>
   recentFailedTicketCodes: string[]
   relayConfigured: boolean
+  cliErrorContext?: SanitizedCliErrorContext
 }
 
 export interface IncidentReportPayload {
@@ -52,6 +62,8 @@ export interface AutoIncidentInput {
   errorCode?: string | null
   summary: string
   includeDiagnostics?: boolean
+  cliErrorContext?: SanitizedCliErrorContext
+  cooldownKeySuffix?: string | null
 }
 
 export interface ManualIncidentReportInput {
@@ -164,6 +176,7 @@ export const EXPECTED_BUSINESS_SKIP_CODES: ReadonlySet<string> = new Set([
   'ATTACHMENT_UNAVAILABLE',
   'JOB_NOT_ONLINE',
   'EXISTING_SESSION_REQUIRED',
+  'SESSION_HISTORY_UNAVAILABLE',
   'ROUND_ALREADY_COMPLETED',
   'ROLE_EDUCATION_NOT_MET',
   'ROLE_FORMAL_EXPERIENCE_REQUIRED',
@@ -234,6 +247,14 @@ export const BENIGN_NON_FAULT_CODES: ReadonlySet<string> = new Set([
   'NOT_FOUND',
   'ROUTE_NOT_FOUND',
   'CANDIDATE_NOT_FOUND',
+  'SESSION_HISTORY_UNAVAILABLE',
+  'EXISTING_SESSION_REQUIRED',
+  'ATTACHMENT_UNAVAILABLE',
+  'CHAT_NOT_FOUND',
+  'SESSION_NOT_FOUND',
+  'CONVERSATION_NOT_FOUND',
+  'RESUME_UNAVAILABLE',
+  'CANDIDATE_UNAVAILABLE',
   'HTTP_404',
   '404',
   'ABORTED',
@@ -511,10 +532,51 @@ function isExplicitGenuineFaultOrLockCode(code: string): boolean {
   return Boolean(code) && (GENUINE_CLI_FAULT_CODES.has(code) || WRITE_LOCK_CODES.has(code))
 }
 
+function buildSanitizedCliErrorContext(params: {
+  subcommand?: string | null
+  errorMeta?: CliErrorMeta | null
+}): SanitizedCliErrorContext | undefined {
+  const ctx: SanitizedCliErrorContext = {}
+  if (typeof params.subcommand === 'string' && params.subcommand.trim()) {
+    const cleanSub = params.subcommand
+      .trim()
+      .replace(/[^A-Za-z0-9_\s-]/g, '')
+      .replace(/\s+/g, ' ')
+      .slice(0, 48)
+    if (cleanSub) ctx.subcommand = cleanSub
+  }
+  const meta = params.errorMeta
+  if (meta) {
+    const endpoint = sanitizeCliEndpoint(meta.endpoint)
+    if (endpoint) ctx.endpoint = endpoint
+    if (typeof meta.httpStatus === 'number' && Number.isFinite(meta.httpStatus)) {
+      ctx.httpStatus = Math.trunc(meta.httpStatus)
+    }
+    if (typeof meta.businessCode === 'number' && Number.isFinite(meta.businessCode)) {
+      ctx.businessCode = meta.businessCode
+    } else if (typeof meta.businessCode === 'string' && meta.businessCode.trim()) {
+      const cleanBiz = sanitizeIncidentString(meta.businessCode.trim(), 32).replace(
+        /[^A-Za-z0-9_.:-]/g,
+        ''
+      )
+      if (cleanBiz) ctx.businessCode = cleanBiz
+    }
+    if (typeof meta.scope === 'string' && meta.scope.trim()) {
+      const cleanScope = meta.scope
+        .trim()
+        .replace(/[^A-Za-z0-9_.-]/g, '')
+        .slice(0, 32)
+      if (cleanScope) ctx.scope = cleanScope
+    }
+  }
+  return Object.keys(ctx).length > 0 ? ctx : undefined
+}
+
 export function isBenignNonFaultError(
   code?: string | null,
   message?: string | null,
-  details?: unknown
+  details?: unknown,
+  errorMeta?: CliErrorMeta | null
 ): boolean {
   const rawCode = String(code ?? '').trim()
   const normCode = normalizeErrorCodeToken(rawCode) || rawCode.toUpperCase()
@@ -525,8 +587,25 @@ export function isBenignNonFaultError(
     return false
   }
 
+  const normScope = String(errorMeta?.scope ?? '')
+    .trim()
+    .toLowerCase()
+  if (normScope === 'candidate_session' || normScope === 'candidate_item') return true
+
   if (normCode && BENIGN_NON_FAULT_CODES.has(normCode)) return true
   if (BENIGN_NON_FAULT_RE.test(normCode) || /\b404\b/.test(normCode)) return true
+
+  // Rolling-upgrade defense-in-depth: suppress old-CLI ZHILIAN_BUSINESS_FAILURE for im/getSessionMsgs code 562
+  if (normCode === 'ZHILIAN_BUSINESS_FAILURE' && errorMeta) {
+    const endpoint = sanitizeCliEndpoint(errorMeta.endpoint)
+    const bizCode =
+      errorMeta.businessCode !== undefined && errorMeta.businessCode !== null
+        ? String(errorMeta.businessCode).trim()
+        : ''
+    if (endpoint === 'im/getSessionMsgs' && bizCode === '562') {
+      return true
+    }
+  }
 
   // Check structured details (e.g. `details.code`, `details.errorCode`, `details.reason`, nested `error.details`)
   if (details !== undefined && details !== null) {
@@ -548,23 +627,32 @@ export function isBenignNonFaultError(
 
 export function classifyToolOrCliFault(params: {
   toolName?: string
+  subcommand?: string | null
   platform?: PlatformId | null
   errorCode?: string | null
   errorMessage?: string | null
   errorName?: string | null
   exitCode?: number | null
   details?: unknown
+  errorMeta?: CliErrorMeta | null
 }): {
   shouldReport: boolean
   category: Exclude<IncidentCategory, 'manual_feedback'>
   severity: IncidentSeverity
   errorCode: string
   summary: string
+  cliErrorContext?: SanitizedCliErrorContext
+  cooldownKeySuffix?: string | null
 } | null {
   const rawCode = String(params.errorCode ?? '').trim()
   const upperCode = normalizeErrorCodeToken(rawCode) || rawCode.toUpperCase()
   const rawMsg = String(params.errorMessage ?? '')
   const errName = String(params.errorName ?? '')
+
+  const cliErrorContext = buildSanitizedCliErrorContext({
+    subcommand: params.subcommand,
+    errorMeta: params.errorMeta
+  })
 
   // ToolArgsError is always a genuine contract fault (never suppressed by message/details text)
   if (errName === 'ToolArgsError' || upperCode === 'TOOL_ARGS_ERROR') {
@@ -576,7 +664,8 @@ export function classifyToolOrCliFault(params: {
       summary: sanitizeIncidentString(
         `工具参数契约报错${params.toolName ? ` (${params.toolName})` : ''}: ${rawMsg || 'ToolArgsError'}`,
         300
-      )
+      ),
+      ...(cliErrorContext ? { cliErrorContext } : {})
     }
   }
 
@@ -601,7 +690,8 @@ export function classifyToolOrCliFault(params: {
       summary: sanitizeIncidentString(
         `平台写锁或未决写入异常 (${params.platform ?? 'unknown'} / ${matchedCode}): ${rawMsg || matchedCode}`,
         300
-      )
+      ),
+      ...(cliErrorContext ? { cliErrorContext } : {})
     }
   }
 
@@ -609,7 +699,11 @@ export function classifyToolOrCliFault(params: {
   // 4-platform unknown write state and must NEVER be suppressed as an expected business skip.
   const isJsRuntimeCrash = errName === 'TypeError' || errName === 'RangeError'
   const isUnknownWriteExit = params.exitCode === 4
-  if (!isJsRuntimeCrash && !isUnknownWriteExit && isBenignNonFaultError(rawCode, rawMsg, params.details)) {
+  if (
+    !isJsRuntimeCrash &&
+    !isUnknownWriteExit &&
+    isBenignNonFaultError(rawCode, rawMsg, params.details, params.errorMeta)
+  ) {
     return null
   }
 
@@ -629,15 +723,38 @@ export function classifyToolOrCliFault(params: {
       upperCode ||
       (/\b(ENOTFOUND|ECONNREFUSED|ETIMEDOUT|ECONNRESET)\b/i.exec(rawMsg)?.[1]?.toUpperCase() ??
         (typeof params.exitCode === 'number' ? `CLI_EXIT_${params.exitCode}` : 'TOOL_EXECUTION_ERROR'))
+    const ctxParts: string[] = []
+    if (cliErrorContext?.endpoint) ctxParts.push(`endpoint=${cliErrorContext.endpoint}`)
+    if (typeof cliErrorContext?.httpStatus === 'number') ctxParts.push(`http=${cliErrorContext.httpStatus}`)
+    if (cliErrorContext?.businessCode !== undefined) {
+      ctxParts.push(`bizCode=${cliErrorContext.businessCode}`)
+    }
+    const ctxTag = ctxParts.length > 0 ? ` [${ctxParts.join(', ')}]` : ''
+    const cleanBizMsg =
+      typeof params.errorMeta?.businessMessage === 'string' && params.errorMeta.businessMessage.trim()
+        ? sanitizeIncidentString(params.errorMeta.businessMessage.trim(), 120)
+        : ''
+    const bizMsgSuffix = cleanBizMsg && !rawMsg.includes(cleanBizMsg) ? ` (${cleanBizMsg})` : ''
+    const labelPart = params.toolName
+      ? ` (${params.toolName})`
+      : cliErrorContext?.subcommand
+        ? ` (${cliErrorContext.subcommand})`
+        : ''
+    const cooldownKeySuffix =
+      derivedCode.endsWith('_BUSINESS_FAILURE') && cliErrorContext?.businessCode !== undefined
+        ? `biz:${cliErrorContext.businessCode}${cliErrorContext.endpoint ? `:${cliErrorContext.endpoint}` : ''}`
+        : null
     return {
       shouldReport: true,
       category: 'tool_contract_error',
       severity: 'p1',
       errorCode: derivedCode,
       summary: sanitizeIncidentString(
-        `工具/CLI 执行异常${params.toolName ? ` (${params.toolName})` : ''}${params.platform ? ` [${params.platform}]` : ''}: ${derivedCode} ${rawMsg}`,
+        `工具/CLI 执行异常${labelPart}${params.platform ? ` [${params.platform}]` : ''}${ctxTag}: ${derivedCode} ${rawMsg}${bizMsgSuffix}`,
         300
-      )
+      ),
+      ...(cliErrorContext ? { cliErrorContext } : {}),
+      ...(cooldownKeySuffix ? { cooldownKeySuffix } : {})
     }
   }
 
@@ -1058,7 +1175,7 @@ export class IncidentReporter {
     if (this.disposed) return { sent: false, reason: 'disposed' }
     try {
       const nowMs = this.now()
-      const fingerprint = `${input.category}:${input.platform ?? 'none'}:${input.errorCode ?? 'unknown'}`
+      const fingerprint = `${input.category}:${input.platform ?? 'none'}:${input.errorCode ?? 'unknown'}${input.cooldownKeySuffix ? `:${input.cooldownKeySuffix}` : ''}`
       const lastAt = this.cooldownMap.get(fingerprint)
       if (lastAt !== undefined && nowMs - lastAt < this.cooldownMs) {
         return { sent: false, deduplicated: true, reason: 'cooldown' }
@@ -1066,8 +1183,12 @@ export class IncidentReporter {
       // Set cooldown eagerly to prevent concurrent bursts
       this.cooldownMap.set(fingerprint, nowMs)
 
-      const diagnostics =
+      const baseDiagnostics =
         input.includeDiagnostics !== false ? await this.collectSanitizedDiagnostics() : undefined
+      const diagnostics =
+        baseDiagnostics && input.cliErrorContext
+          ? { ...baseDiagnostics, cliErrorContext: input.cliErrorContext }
+          : baseDiagnostics
 
       const payload: IncidentReportPayload = sanitizeIncidentPayload({
         schemaVersion: 1,
@@ -1101,12 +1222,14 @@ export class IncidentReporter {
    */
   reportToolOrCliFailure(params: {
     toolName?: string
+    subcommand?: string | null
     platform?: PlatformId | null
     errorCode?: string | null
     errorMessage?: string | null
     errorName?: string | null
     exitCode?: number | null
     details?: unknown
+    errorMeta?: CliErrorMeta | null
   }): void {
     const classified = classifyToolOrCliFault(params)
     if (!classified) return
@@ -1115,7 +1238,9 @@ export class IncidentReporter {
       category: classified.category,
       platform: params.platform ?? null,
       errorCode: classified.errorCode,
-      summary: classified.summary
+      summary: classified.summary,
+      ...(classified.cliErrorContext ? { cliErrorContext: classified.cliErrorContext } : {}),
+      ...(classified.cooldownKeySuffix ? { cooldownKeySuffix: classified.cooldownKeySuffix } : {})
     })
   }
 

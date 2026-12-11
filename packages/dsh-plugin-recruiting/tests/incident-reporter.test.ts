@@ -198,6 +198,125 @@ describe('IncidentReporter 4 automatic triggers, cooldown & historical non-repla
     })
     expect(dnsFault?.category).toBe('tool_contract_error')
     expect(dnsFault?.errorCode).toBe('ENOTFOUND')
+
+    // Per-candidate / per-session business limits MUST NOT fire P1 tool_contract_error
+    expect(
+      classifyToolOrCliFault({
+        platform: 'zhilian',
+        subcommand: 'history',
+        errorCode: 'SESSION_HISTORY_UNAVAILABLE',
+        errorMessage: '该候选人暂无沟通会话',
+        exitCode: 3,
+        errorMeta: {
+          scope: 'candidate_session',
+          endpoint: 'im/getSessionMsgs',
+          httpStatus: 200,
+          businessCode: 562
+        }
+      })
+    ).toBeNull()
+    expect(
+      classifyToolOrCliFault({
+        platform: 'zhilian',
+        errorCode: 'ATTACHMENT_UNAVAILABLE',
+        exitCode: 3
+      })
+    ).toBeNull()
+    expect(
+      classifyToolOrCliFault({
+        platform: 'zhilian',
+        errorCode: 'EXISTING_SESSION_REQUIRED',
+        exitCode: 3
+      })
+    ).toBeNull()
+    expect(
+      classifyToolOrCliFault({
+        platform: 'boss',
+        errorCode: 'ANY_ITEM_LIMIT',
+        exitCode: 3,
+        errorMeta: { scope: 'candidate_item', endpoint: 'resume/detail', httpStatus: 200, businessCode: 404 }
+      })
+    ).toBeNull()
+
+    // Rolling-upgrade defense-in-depth: old ZHILIAN_BUSINESS_FAILURE + im/getSessionMsgs + 562
+    expect(
+      classifyToolOrCliFault({
+        platform: 'zhilian',
+        errorCode: 'ZHILIAN_BUSINESS_FAILURE',
+        errorMessage: '智联接口返回业务失败（未触发平台停止记录）',
+        exitCode: 3,
+        errorMeta: {
+          endpoint: 'im/getSessionMsgs',
+          httpStatus: 200,
+          businessCode: 562
+        }
+      })
+    ).toBeNull()
+
+    // Unrecognized ZHILIAN_BUSINESS_FAILURE MUST STILL fire P1 tool_contract_error with sanitized context
+    const biz500 = classifyToolOrCliFault({
+      platform: 'zhilian',
+      subcommand: 'history',
+      errorCode: 'ZHILIAN_BUSINESS_FAILURE',
+      errorMessage: '智联接口返回业务失败（未触发平台停止记录）',
+      exitCode: 3,
+      errorMeta: {
+        endpoint: 'https://ihr.zhaopin.com/im/getSessionMsgs?uid=1234567890&token=secret999',
+        httpStatus: 200,
+        businessCode: 500,
+        businessMessage: '内部异常 13800138000 hr@ciqtek.com Bearer topSecret123'
+      }
+    })
+    expect(biz500?.category).toBe('tool_contract_error')
+    expect(biz500?.severity).toBe('p1')
+    expect(biz500?.errorCode).toBe('ZHILIAN_BUSINESS_FAILURE')
+    expect(biz500?.summary).toContain('[endpoint=im/getSessionMsgs, http=200, bizCode=500]')
+    expect(biz500?.summary).not.toContain('secret999')
+    expect(biz500?.summary).not.toContain('13800138000')
+    expect(biz500?.summary).not.toContain('hr@ciqtek.com')
+    expect(biz500?.summary).not.toContain('topSecret123')
+    expect(biz500?.cliErrorContext).toEqual({
+      subcommand: 'history',
+      endpoint: 'im/getSessionMsgs',
+      httpStatus: 200,
+      businessCode: 500
+    })
+
+    // Different endpoint with code 562 MUST STILL fire P1
+    const jobList562 = classifyToolOrCliFault({
+      platform: 'zhilian',
+      errorCode: 'ZHILIAN_BUSINESS_FAILURE',
+      exitCode: 3,
+      errorMeta: { endpoint: 'job/list', httpStatus: 200, businessCode: 562 }
+    })
+    expect(jobList562?.category).toBe('tool_contract_error')
+    expect(jobList562?.severity).toBe('p1')
+
+    // ZHILIAN_BUSINESS_FAILURE with no errorMeta MUST STILL fire P1
+    const noMetaBiz = classifyToolOrCliFault({
+      platform: 'zhilian',
+      errorCode: 'ZHILIAN_BUSINESS_FAILURE',
+      errorMessage: '智联接口返回业务失败（未触发平台停止记录）',
+      exitCode: 3
+    })
+    expect(noMetaBiz?.category).toBe('tool_contract_error')
+    expect(noMetaBiz?.severity).toBe('p1')
+
+    // Real risk/platform-stop errors stay excluded from tool_contract_error
+    expect(
+      classifyToolOrCliFault({
+        platform: 'zhilian',
+        errorCode: 'ZHILIAN_PLATFORM_PAUSED',
+        exitCode: 3
+      })
+    ).toBeNull()
+    expect(
+      classifyToolOrCliFault({
+        platform: 'zhilian',
+        errorCode: 'RISK_BLOCKED',
+        exitCode: 3
+      })
+    ).toBeNull()
   })
 
   it('Trigger 2: tickets.json watcher never replays pre-existing failed tickets and fires only on new post-startup failures', async () => {
@@ -668,6 +787,139 @@ describe('Manual report HTTP API, offline fallback queue, CLI observer, UI modal
       expect(posted[0].platform).toBe('boss')
       expect(posted[0].errorCode).toBe('UNRESOLVED_REQUESTS')
       expect(posted[0].severity).toBe('p0')
+    } finally {
+      host.dispose()
+    }
+  })
+
+  it('suppresses P1 incidents for Zhilian SESSION_HISTORY_UNAVAILABLE / rolling-upgrade 562 while reporting unrecognized ZHILIAN_BUSINESS_FAILURE with sanitized diagnostics and per-code cooldown', async () => {
+    const sb = await makeTempSandbox()
+    await writeRelayEnv(sb.workbenchDir)
+    const posted: Array<Record<string, unknown>> = []
+    const fetchMock = vi.fn(async (_url: string | URL | Request, init?: RequestInit) => {
+      posted.push(JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>)
+      return new Response(JSON.stringify({ ok: true, incidentId: 'inc_zl' }), { status: 200 })
+    })
+
+    let nextStdout = ''
+    const cliExecutor = vi.fn(async () => ({
+      exitCode: 3,
+      stdout: nextStdout,
+      stderr: ''
+    }))
+
+    const host = createRecruitingHostPlugin({
+      hrWorkspace: sb.hrWorkspace,
+      platformStateRoot: sb.stateRoot,
+      fetchImpl: fetchMock as unknown as typeof fetch,
+      cliExecutor,
+      incidentReporterOptions: {
+        ticketsFilePath: sb.ticketsPath
+      }
+    })
+
+    try {
+      // 1. New contract SESSION_HISTORY_UNAVAILABLE (scope: candidate_session) -> NO P1 incident
+      nextStdout = JSON.stringify({
+        ok: false,
+        status: 'blocked',
+        retryPolicy: 'never',
+        error: {
+          code: 'SESSION_HISTORY_UNAVAILABLE',
+          message: '该候选人暂无沟通会话',
+          details: {
+            scope: 'candidate_session',
+            endpoint: 'im/getSessionMsgs',
+            httpStatus: 200,
+            businessCode: 562
+          }
+        }
+      })
+      const r1 = await host.cliRunner.channelHistory('zhilian', { uid: '1000000001' })
+      expect(r1.ok).toBe(false)
+      expect(r1.category).toBe('business_error')
+
+      // 2. Rolling-upgrade defense-in-depth: ZHILIAN_BUSINESS_FAILURE + im/getSessionMsgs + 562 -> NO P1 incident
+      nextStdout = JSON.stringify({
+        ok: false,
+        status: 'blocked',
+        retryPolicy: 'never',
+        error: {
+          code: 'ZHILIAN_BUSINESS_FAILURE',
+          message: '智联接口返回业务失败（未触发平台停止记录）',
+          details: {
+            endpoint: 'im/getSessionMsgs',
+            httpStatus: 200,
+            businessCode: 562
+          }
+        }
+      })
+      const r2 = await host.cliRunner.channelHistory('zhilian', { uid: '1000000002' })
+      expect(r2.ok).toBe(false)
+
+      await new Promise((r) => setTimeout(r, 40))
+      expect(posted).toHaveLength(0)
+
+      // 3. Unrecognized ZHILIAN_BUSINESS_FAILURE (code 500) -> FIRES P1 with sanitized endpoint & diagnostics.cliErrorContext
+      nextStdout = JSON.stringify({
+        ok: false,
+        status: 'blocked',
+        retryPolicy: 'never',
+        error: {
+          code: 'ZHILIAN_BUSINESS_FAILURE',
+          message: '智联接口返回业务失败（未触发平台停止记录）',
+          details: {
+            endpoint: 'https://ihr.zhaopin.com/im/getSessionMsgs?userMasterId=1234567890&token=secretTok',
+            httpStatus: 200,
+            businessCode: 500,
+            businessMessage: '系统繁忙 13900139000'
+          }
+        }
+      })
+      await host.cliRunner.channelHistory('zhilian', { uid: '1000000003' })
+      await new Promise((r) => setTimeout(r, 40))
+      expect(posted).toHaveLength(1)
+      expect(posted[0].category).toBe('tool_contract_error')
+      expect(posted[0].severity).toBe('p1')
+      expect(posted[0].errorCode).toBe('ZHILIAN_BUSINESS_FAILURE')
+      expect(String(posted[0].summary)).toContain('[endpoint=im/getSessionMsgs, http=200, bizCode=500]')
+      expect(JSON.stringify(posted[0])).not.toContain('secretTok')
+      expect(JSON.stringify(posted[0])).not.toContain('13900139000')
+      expect(
+        (posted[0].diagnostics as { cliErrorContext?: Record<string, unknown> })?.cliErrorContext
+      ).toEqual({
+        subcommand: 'history',
+        endpoint: 'im/getSessionMsgs',
+        httpStatus: 200,
+        businessCode: 500
+      })
+
+      // 4. Distinct unknown businessCode (job/list code 562) within 30 min -> NOT swallowed by code 500 cooldown
+      nextStdout = JSON.stringify({
+        ok: false,
+        status: 'blocked',
+        retryPolicy: 'never',
+        error: {
+          code: 'ZHILIAN_BUSINESS_FAILURE',
+          message: '智联接口返回业务失败（未触发平台停止记录）',
+          details: {
+            endpoint: 'job/list',
+            httpStatus: 200,
+            businessCode: 562
+          }
+        }
+      })
+      await host.cliRunner.channelJobs('zhilian')
+      await new Promise((r) => setTimeout(r, 40))
+      expect(posted).toHaveLength(2)
+      expect(
+        (posted[1].diagnostics as { cliErrorContext?: Record<string, unknown> })?.cliErrorContext
+      ).toEqual({
+        subcommand: 'jobs',
+        endpoint: 'job/list',
+        httpStatus: 200,
+        businessCode: 562
+      })
     } finally {
       host.dispose()
     }
