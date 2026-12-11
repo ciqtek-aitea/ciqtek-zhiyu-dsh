@@ -1,9 +1,15 @@
 import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react'
 import { ArrowLeft, ArrowRight, Maximize2, Minimize2, RotateCw, X } from 'lucide-react'
 import { formatWebviewZoomLabel } from '../lib/embedded-viewport-controls.js'
-import type { DesktopBrowserBridge, DesktopBrowserOpenRequestedPayload } from '../types.js'
+import type {
+  DesktopBrowserBridge,
+  DesktopBrowserDownloadDonePayload,
+  DesktopBrowserDownloadStartedPayload,
+  DesktopBrowserOpenRequestedPayload
+} from '../types.js'
 
 export const MAX_SUB_TABS = 6
+const BLANK_DOWNLOAD_FALLBACK_CLOSE_MS = 10 * 60 * 1000
 
 export interface WebviewElementLike extends HTMLElement {
   src: string
@@ -54,6 +60,8 @@ interface TabEntry {
   readonly id: string
   readonly isPrimary: boolean
   readonly initialUrl?: string
+  readonly openedFromTabId?: string
+  readonly pendingDownloadClose?: boolean
   readonly title: string
   readonly url: string
 }
@@ -62,6 +70,7 @@ interface TabRuntime {
   webview: WebviewElementLike | null
   lease: string | null
   ready: boolean
+  hasCommittedRealDocument: boolean
   canGoBack: boolean
   canGoForward: boolean
   isLoading: boolean
@@ -167,6 +176,15 @@ interface ManagedWebviewLayerProps {
   readonly onRuntimeUpdated: (tabId: string, patch: Partial<TabRuntime>) => void
   readonly onTitleOrUrlChanged: (tabId: string, next: { title?: string; url?: string }) => void
   readonly onOpenRequested: (url: string) => void
+  readonly onBlankDownloadStarted: (
+    tabId: string,
+    payload: DesktopBrowserDownloadStartedPayload
+  ) => void
+  readonly onBlankDownloadDone: (
+    tabId: string,
+    payload: DesktopBrowserDownloadDonePayload
+  ) => void
+  readonly onRealDocumentCommitted: (tabId: string) => void
   readonly onPrimaryStateChange?: (state: 'idle' | 'ready' | 'fallback' | 'error', error?: string | null) => void
   readonly errorFallbackMessage?: string
 }
@@ -183,6 +201,9 @@ function ManagedWebviewLayer({
   onRuntimeUpdated,
   onTitleOrUrlChanged,
   onOpenRequested,
+  onBlankDownloadStarted,
+  onBlankDownloadDone,
+  onRealDocumentCommitted,
   onPrimaryStateChange,
   errorFallbackMessage
 }: ManagedWebviewLayerProps) {
@@ -196,6 +217,9 @@ function ManagedWebviewLayer({
   const onRuntimeUpdatedRef = useRef(onRuntimeUpdated)
   const onTitleOrUrlChangedRef = useRef(onTitleOrUrlChanged)
   const onOpenRequestedRef = useRef(onOpenRequested)
+  const onBlankDownloadStartedRef = useRef(onBlankDownloadStarted)
+  const onBlankDownloadDoneRef = useRef(onBlankDownloadDone)
+  const onRealDocumentCommittedRef = useRef(onRealDocumentCommitted)
   const onPrimaryStateChangeRef = useRef(onPrimaryStateChange)
   const errorFallbackMessageRef = useRef(errorFallbackMessage)
 
@@ -204,6 +228,9 @@ function ManagedWebviewLayer({
   onRuntimeUpdatedRef.current = onRuntimeUpdated
   onTitleOrUrlChangedRef.current = onTitleOrUrlChanged
   onOpenRequestedRef.current = onOpenRequested
+  onBlankDownloadStartedRef.current = onBlankDownloadStarted
+  onBlankDownloadDoneRef.current = onBlankDownloadDone
+  onRealDocumentCommittedRef.current = onRealDocumentCommitted
   onPrimaryStateChangeRef.current = onPrimaryStateChange
   errorFallbackMessageRef.current = errorFallbackMessage
 
@@ -239,8 +266,11 @@ function ManagedWebviewLayer({
     let acquiredLease: string | null = null
     let mountedEl: WebviewElementLike | null = null
     let unsubscribeOpen: (() => void) | null = null
+    let unsubscribeDownloadStarted: (() => void) | null = null
+    let unsubscribeDownloadDone: (() => void) | null = null
     let attachedDisposer: (() => void) | null = null
     let clearedBootstrapHistory = false
+    let committedRealDoc = false
 
     const listenersToClean: Array<{ type: string; fn: (ev: Event) => void }> = []
     const bindListener = (
@@ -281,6 +311,10 @@ function ManagedWebviewLayer({
           if (!mounted) return
           const liveUrl = (eventUrl && eventUrl.trim()) || readSafeWebviewUrl(webview)
           const isRealDoc = Boolean(liveUrl && !liveUrl.startsWith('about:'))
+          if (committed && isRealDoc && !committedRealDoc) {
+            committedRealDoc = true
+            onRealDocumentCommittedRef.current(tab.id)
+          }
           if (committed && isRealDoc && !clearedBootstrapHistory) {
             clearedBootstrapHistory = true
             try {
@@ -296,6 +330,7 @@ function ManagedWebviewLayer({
             canGoBack,
             canGoForward,
             isLoading,
+            ...(committedRealDoc ? { hasCommittedRealDocument: true } : {}),
             ...(isRealDoc ? { url: liveUrl } : {})
           })
           if (isRealDoc) {
@@ -369,6 +404,21 @@ function ManagedWebviewLayer({
             }
           })
         }
+        if (typeof browserBridge.onDownloadStarted === 'function') {
+          unsubscribeDownloadStarted = browserBridge.onDownloadStarted(
+            reservation.lease,
+            (payload) => {
+              if (!mounted) return
+              onBlankDownloadStartedRef.current(tab.id, payload)
+            }
+          )
+        }
+        if (typeof browserBridge.onDownloadDone === 'function') {
+          unsubscribeDownloadDone = browserBridge.onDownloadDone(reservation.lease, (payload) => {
+            if (!mounted) return
+            onBlankDownloadDoneRef.current(tab.id, payload)
+          })
+        }
 
         if (tab.isPrimary && onWebviewAttachedRef.current) {
           const maybeDispose = onWebviewAttachedRef.current(webview, reservation.lease)
@@ -403,6 +453,14 @@ function ManagedWebviewLayer({
       if (unsubscribeOpen) {
         unsubscribeOpen()
         unsubscribeOpen = null
+      }
+      if (unsubscribeDownloadStarted) {
+        unsubscribeDownloadStarted()
+        unsubscribeDownloadStarted = null
+      }
+      if (unsubscribeDownloadDone) {
+        unsubscribeDownloadDone()
+        unsubscribeDownloadDone = null
       }
       if (attachedDisposer) {
         attachedDisposer()
@@ -580,6 +638,7 @@ export function MultiPageWebviewStack({
         webview: null,
         lease: null,
         ready: false,
+        hasCommittedRealDocument: false,
         canGoBack: false,
         canGoForward: false,
         isLoading: false,
@@ -649,10 +708,12 @@ export function MultiPageWebviewStack({
 
     subTabSeqRef.current += 1
     const nextId = `sub-${subTabSeqRef.current}`
+    const openedFromTabId = activeTabIdRef.current || 'primary'
     const nextTab: TabEntry = {
       id: nextId,
       isPrimary: false,
       initialUrl: url,
+      openedFromTabId,
       title: fallbackTitleFromUrl(url),
       url
     }
@@ -669,22 +730,119 @@ export function MultiPageWebviewStack({
     setActiveTabId(nextId)
   }, [])
 
-  const handleCloseSubTab = useCallback((tabId: string) => {
-    if (isLockedRef.current || tabId === 'primary') return
-    runtimesRef.current.delete(tabId)
-    setTabs((prev) => {
-      const idx = prev.findIndex((t) => t.id === tabId)
-      if (idx <= 0) return prev
-      const nextTabs = prev.filter((t) => t.id !== tabId)
-      if (activeTabIdRef.current === tabId) {
-        const fallbackTab = nextTabs[Math.max(0, idx - 1)] ?? nextTabs[0]
-        if (fallbackTab) {
-          setActiveTabId(fallbackTab.id)
-        }
-      }
-      return nextTabs
-    })
+  const pendingDownloadTimersRef = useRef<Map<string, ReturnType<typeof setTimeout>>>(new Map())
+
+  const clearPendingDownloadTimer = useCallback((tabId: string) => {
+    const timer = pendingDownloadTimersRef.current.get(tabId)
+    if (timer !== undefined) {
+      clearTimeout(timer)
+      pendingDownloadTimersRef.current.delete(tabId)
+    }
   }, [])
+
+  useEffect(() => {
+    const timers = pendingDownloadTimersRef.current
+    return () => {
+      for (const timer of timers.values()) {
+        clearTimeout(timer)
+      }
+      timers.clear()
+    }
+  }, [])
+
+  const removeSubTabNow = useCallback(
+    (tabId: string) => {
+      if (tabId === 'primary') return
+      clearPendingDownloadTimer(tabId)
+      runtimesRef.current.delete(tabId)
+      setTabs((prev) => {
+        const idx = prev.findIndex((t) => t.id === tabId)
+        if (idx <= 0) return prev
+        const closingTab = prev[idx]
+        const nextTabs = prev.filter((t) => t.id !== tabId)
+        if (activeTabIdRef.current === tabId) {
+          const preferred =
+            closingTab?.openedFromTabId &&
+            nextTabs.some((t) => t.id === closingTab.openedFromTabId && !t.pendingDownloadClose)
+              ? closingTab.openedFromTabId
+              : undefined
+          const fallbackTab =
+            (preferred ? nextTabs.find((t) => t.id === preferred) : undefined) ??
+            nextTabs[Math.max(0, idx - 1)] ??
+            nextTabs[0]
+          if (fallbackTab) {
+            setActiveTabId(fallbackTab.id)
+          }
+        }
+        return nextTabs
+      })
+    },
+    [clearPendingDownloadTimer]
+  )
+
+  const handleCloseSubTab = useCallback(
+    (tabId: string) => {
+      if (isLockedRef.current || tabId === 'primary') return
+      removeSubTabNow(tabId)
+    },
+    [removeSubTabNow]
+  )
+
+  const handleBlankDownloadStarted = useCallback(
+    (tabId: string, payload: DesktopBrowserDownloadStartedPayload) => {
+      if (tabId === 'primary' || !payload.isBlankGuest) return
+      const rt = runtimesRef.current.get(tabId)
+      if (rt?.hasCommittedRealDocument) return
+      const tab = tabsRef.current.find((t) => t.id === tabId)
+      if (!tab || tab.isPrimary) return
+
+      setTabs((prev) =>
+        prev.map((t) => (t.id === tabId ? { ...t, pendingDownloadClose: true } : t))
+      )
+      if (activeTabIdRef.current === tabId) {
+        const returnTarget =
+          tab.openedFromTabId &&
+          tabsRef.current.some(
+            (t) => t.id === tab.openedFromTabId && t.id !== tabId && !t.pendingDownloadClose
+          )
+            ? tab.openedFromTabId
+            : 'primary'
+        setActiveTabId(returnTarget)
+      }
+      clearPendingDownloadTimer(tabId)
+      const fallbackTimer = setTimeout(() => {
+        const latestRt = runtimesRef.current.get(tabId)
+        if (!latestRt?.hasCommittedRealDocument) {
+          removeSubTabNow(tabId)
+        }
+      }, BLANK_DOWNLOAD_FALLBACK_CLOSE_MS)
+      pendingDownloadTimersRef.current.set(tabId, fallbackTimer)
+    },
+    [clearPendingDownloadTimer, removeSubTabNow]
+  )
+
+  const handleBlankDownloadDone = useCallback(
+    (tabId: string, payload: DesktopBrowserDownloadDonePayload) => {
+      if (tabId === 'primary' || !payload.isBlankGuest) return
+      const rt = runtimesRef.current.get(tabId)
+      if (rt?.hasCommittedRealDocument) return
+      const tab = tabsRef.current.find((t) => t.id === tabId)
+      if (!tab || tab.isPrimary || !tab.pendingDownloadClose) return
+      removeSubTabNow(tabId)
+    },
+    [removeSubTabNow]
+  )
+
+  const handleRealDocumentCommitted = useCallback(
+    (tabId: string) => {
+      clearPendingDownloadTimer(tabId)
+      setTabs((prev) => {
+        if (!prev.some((t) => t.id === tabId && t.pendingDownloadClose)) return prev
+        return prev.map((t) => (t.id === tabId ? { ...t, pendingDownloadClose: false } : t))
+      })
+    },
+    [clearPendingDownloadTimer]
+  )
 
   // Expose imperative handle to parent tab component
   useEffect(() => {
@@ -748,8 +906,9 @@ export function MultiPageWebviewStack({
     }
   }, [partition])
 
+  const visibleTabs = tabs.filter((t) => t.isPrimary || !t.pendingDownloadClose)
   const showFallback = primaryState === 'fallback' || primaryState === 'error'
-  const showSubTabStrip = !showFallback && tabs.length > 1
+  const showSubTabStrip = !showFallback && visibleTabs.length > 1
 
   return (
     <div className="flex h-full min-h-0 w-full flex-col overflow-hidden">
@@ -759,7 +918,7 @@ export function MultiPageWebviewStack({
           data-testid={`${testIdPrefix}-subtab-strip`}
           className="flex h-[28px] shrink-0 items-center gap-1 overflow-x-auto border-b border-border-default bg-bg-subtle px-2 text-[11px]"
         >
-          {tabs.map((tab) => {
+          {visibleTabs.map((tab) => {
             const isSelected = tab.id === activeTabId
             const displayTitle = tab.isPrimary ? primaryTabLabel : tab.title || fallbackTitleFromUrl(tab.url)
             return (
@@ -824,6 +983,9 @@ export function MultiPageWebviewStack({
               onRuntimeUpdated={handleRuntimeUpdated}
               onTitleOrUrlChanged={handleTitleOrUrlChanged}
               onOpenRequested={handleOpenRequested}
+              onBlankDownloadStarted={handleBlankDownloadStarted}
+              onBlankDownloadDone={handleBlankDownloadDone}
+              onRealDocumentCommitted={handleRealDocumentCommitted}
               onPrimaryStateChange={tab.isPrimary ? handlePrimaryState : undefined}
               errorFallbackMessage={errorFallbackMessage}
             />

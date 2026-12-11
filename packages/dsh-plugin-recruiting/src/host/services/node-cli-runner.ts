@@ -7286,6 +7286,62 @@ export class NodeCliRunner {
     return res
   }
 
+  /**
+   * Invokes `recruit-liepin export-online-resume` (read-only, 0 points) to download Liepin's official
+   * Word/PDF online-resume export via `can-export` -> `sphinx.generate-doc` -> `tdoss.liepin.com`.
+   */
+  async exportLiepinOnlineResume(params: {
+    candidateRef?: string
+    resumeId?: string
+    jobId?: string
+    applyId?: string
+    format?: 'pdf' | 'word'
+    requestId?: string
+    execute?: boolean
+    workspaceDir?: string
+    signal?: AbortSignal
+  }): Promise<CliExecutionResult<Record<string, unknown>>> {
+    const format: 'pdf' | 'word' = params.format === 'word' ? 'word' : 'pdf'
+    const shouldExecute = params.execute !== false
+    const effectiveRequestId =
+      params.requestId?.trim() || (shouldExecute ? `exp_${randomUUID()}` : undefined)
+    const inputPayload: Record<string, unknown> = {
+      format,
+      ...(params.candidateRef?.trim() ? { candidateRef: params.candidateRef.trim() } : {}),
+      ...(params.resumeId?.trim() ? { resumeId: params.resumeId.trim() } : {}),
+      ...(params.jobId?.trim() ? { jobId: params.jobId.trim() } : {}),
+      ...(params.applyId?.trim() ? { applyId: params.applyId.trim() } : {}),
+      ...(effectiveRequestId ? { requestId: effectiveRequestId } : {})
+    }
+    const buildArgs = (inputFile?: string): string[] => {
+      const args = ['export-online-resume', '--format', format]
+      if (inputFile) {
+        args.push('--input', inputFile)
+      } else {
+        if (params.candidateRef?.trim()) args.push('--candidate-ref', params.candidateRef.trim())
+        if (params.resumeId?.trim()) args.push('--resume-id', params.resumeId.trim())
+        if (params.jobId?.trim()) args.push('--job-id', params.jobId.trim())
+        if (effectiveRequestId) args.push('--request-id', effectiveRequestId)
+      }
+      if (shouldExecute) args.push('--execute')
+      return args
+    }
+    if (params.applyId?.trim()) {
+      return withTempJsonInputFile('dsh-lp-export', inputPayload, (filePath) =>
+        this.runChannelCommand<Record<string, unknown>>('liepin', buildArgs(filePath), {
+          workspaceDir: params.workspaceDir,
+          timeoutMs: this.resolvePlatformTimeoutMs('liepin', 60_000),
+          signal: params.signal
+        })
+      )
+    }
+    return this.runChannelCommand<Record<string, unknown>>('liepin', buildArgs(), {
+      workspaceDir: params.workspaceDir,
+      timeoutMs: this.resolvePlatformTimeoutMs('liepin', 60_000),
+      signal: params.signal
+    })
+  }
+
   private async runControlledChatWrite(
     platform: PlatformId,
     subcommand: 'request-attachment' | 'send' | 'greet' | 'mark-read',

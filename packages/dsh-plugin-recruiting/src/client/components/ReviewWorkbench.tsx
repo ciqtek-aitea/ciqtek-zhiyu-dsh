@@ -25,9 +25,11 @@ import {
   List,
   Loader2,
   Lock,
+  Mail,
   Maximize2,
   Moon,
   Paperclip,
+  Phone,
   RefreshCw,
   Search,
   Send,
@@ -48,12 +50,14 @@ import type {
   DiagnosticReport,
   HumanCalibrationVerdict,
   JobPromptRecord,
+  LiepinOnlineExportFormat,
   PlatformId,
   ReviewCandidate,
   ReviewRoundFile,
   RoundSummary,
   TalentPoolArchivedAttachment,
-  TalentPoolCandidateDetail
+  TalentPoolCandidateDetail,
+  TalentPoolOnlineResumeExport
 } from '../../shared/types.js'
 import {
   QUICK_CALIBRATION_REASONS,
@@ -145,6 +149,11 @@ export interface ReviewWorkbenchProps {
   talentDetailError?: string | null
   onRetryTalentDetail?: () => void
   attachmentDownloadUrl?: string | null
+  onlineExportDownloadUrl?: string | null
+  onExportOnlineResume?: (
+    uid: string,
+    format?: LiepinOnlineExportFormat
+  ) => Promise<TalentPoolOnlineResumeExport | null>
   // Optional timeline capture batches (newest-first, multi-batch history)
   batches?: readonly CaptureBatchView[]
   activeBatchScope?: string
@@ -318,6 +327,8 @@ export function ReviewWorkbench({
   talentDetailError = null,
   onRetryTalentDetail,
   attachmentDownloadUrl,
+  onlineExportDownloadUrl,
+  onExportOnlineResume,
   batches: batchesProp,
   activeBatchScope: controlledBatchScope,
   onChangeBatchScope,
@@ -421,6 +432,9 @@ export function ReviewWorkbench({
   const [pdfZoom, setPdfZoom] = useState(100)
   const [fitWidth, setFitWidth] = useState(false)
   const [copiedFullText, setCopiedFullText] = useState(false)
+  const [copiedContactKey, setCopiedContactKey] = useState<'phone' | 'email' | 'wechat' | null>(null)
+  const [exportingOnlineResume, setExportingOnlineResume] = useState(false)
+  const [exportOnlineError, setExportOnlineError] = useState<string | null>(null)
   const [railDrawerOpen, setRailDrawerOpen] = useState(false)
   const [fullscreenPdfOpen, setFullscreenPdfOpen] = useState(false)
 
@@ -641,6 +655,31 @@ export function ReviewWorkbench({
     activeTalentDetail?.profile.attachment ?? null
   const activeOriginalResume: ArchivedOriginalResume | null =
     activeTalentDetail?.originalResume ?? null
+  const activeOnlineResumeExport: TalentPoolOnlineResumeExport | null =
+    activeTalentDetail?.profile.onlineResumeExport?.kind === 'platform_online_export' &&
+    activeTalentDetail.profile.onlineResumeExport.verified
+      ? activeTalentDetail.profile.onlineResumeExport
+      : null
+  const activeUnlockedContact = useMemo(() => {
+    const prof = activeTalentDetail?.profile.unlockedContact
+    const base = activeOriginalResume?.structured.baseInfo
+    const phone = prof?.phone?.trim() || base?.phone?.trim() || null
+    const email = prof?.email?.trim() || base?.email?.trim() || null
+    const wechat = prof?.wechat?.trim() || base?.wechat?.trim() || null
+    if (!phone && !email && !wechat) return null
+    return {
+      phone,
+      email,
+      wechat,
+      phoneVerified: prof?.phoneVerified ?? base?.phoneVerified ?? null,
+      emailVerified: prof?.emailVerified ?? base?.emailVerified ?? null
+    }
+  }, [activeTalentDetail, activeOriginalResume])
+
+  useEffect(() => {
+    setExportOnlineError(null)
+    setCopiedContactKey(null)
+  }, [activeCandidateUid])
 
   // Sync active candidate selection up to host tab so `talentDetail` & `attachmentDownloadUrl` load automatically
   useEffect(() => {
@@ -946,6 +985,19 @@ export function ReviewWorkbench({
     ? resolvePrimaryPushAction(activeCandidate, activeArchivedAttachment)
     : 'locked_readonly'
 
+  const handleCopyContact = useCallback(async (key: 'phone' | 'email' | 'wechat', value: string) => {
+    if (!value) return
+    try {
+      await navigator.clipboard.writeText(value)
+      setCopiedContactKey(key)
+      window.setTimeout(() => {
+        setCopiedContactKey((cur) => (cur === key ? null : cur))
+      }, 1500)
+    } catch {
+      // Clipboard may be unavailable in restricted contexts
+    }
+  }, [])
+
   const handleCopyFullText = async () => {
     if (!activeCandidate) return
     const text = buildFallbackRawText(activeCandidate, activePlatform, activeOriginalResume)
@@ -987,6 +1039,31 @@ export function ReviewWorkbench({
     },
     []
   )
+
+  const handleTriggerOnlineResumeExport = useCallback(async () => {
+    if (!activeCandidate || !onExportOnlineResume || exportingOnlineResume) return
+    setExportingOnlineResume(true)
+    setExportOnlineError(null)
+    try {
+      const exported = await onExportOnlineResume(activeCandidate.uid, 'pdf')
+      if (exported?.verified && onlineExportDownloadUrl) {
+        void handleDownloadAttachment(
+          onlineExportDownloadUrl,
+          exported.filename || 'online-resume.pdf'
+        )
+      }
+    } catch (err) {
+      setExportOnlineError(err instanceof Error ? err.message : '导出在线简历失败')
+    } finally {
+      setExportingOnlineResume(false)
+    }
+  }, [
+    activeCandidate,
+    onExportOnlineResume,
+    exportingOnlineResume,
+    onlineExportDownloadUrl,
+    handleDownloadAttachment
+  ])
 
   const handleOpenPdfNewWindow = () => {
     if (!activeCandidate) return
@@ -2643,6 +2720,84 @@ export function ReviewWorkbench({
                           {activeAttachmentSize ? ` · ${activeAttachmentSize}` : ''}
                         </span>
                       )}
+
+                      {activeUnlockedContact && (
+                        <div
+                          data-testid="stage-unlocked-contact-bar"
+                          className="inline-flex min-w-0 flex-wrap items-center gap-1.5"
+                        >
+                          {activeUnlockedContact.phone && (
+                            <button
+                              type="button"
+                              data-testid="contact-copy-phone-btn"
+                              onClick={() =>
+                                void handleCopyContact('phone', activeUnlockedContact.phone!)
+                              }
+                              title="点击复制已解锁手机号"
+                              className="inline-flex h-[22px] items-center gap-1 rounded border border-border-default bg-bg-canvas px-1.5 text-[11px] font-medium text-text-primary hover:bg-bg-hover"
+                            >
+                              <Phone className="h-3 w-3 shrink-0 text-accent-ai" />
+                              <span className="font-mono">{activeUnlockedContact.phone}</span>
+                              {copiedContactKey === 'phone' ? (
+                                <Check className="h-3 w-3 text-status-success" />
+                              ) : (
+                                <Copy className="h-2.5 w-2.5 text-text-muted" />
+                              )}
+                            </button>
+                          )}
+                          {activeUnlockedContact.email && (
+                            <button
+                              type="button"
+                              data-testid="contact-copy-email-btn"
+                              onClick={() =>
+                                void handleCopyContact('email', activeUnlockedContact.email!)
+                              }
+                              title={
+                                activeUnlockedContact.emailVerified
+                                  ? '点击复制已验证邮箱'
+                                  : '点击复制邮箱'
+                              }
+                              className="inline-flex h-[22px] max-w-[220px] items-center gap-1 rounded border border-border-default bg-bg-canvas px-1.5 text-[11px] text-text-primary hover:bg-bg-hover"
+                            >
+                              <Mail className="h-3 w-3 shrink-0 text-accent-ai" />
+                              <span className="truncate font-mono">
+                                {activeUnlockedContact.email}
+                              </span>
+                              {activeUnlockedContact.emailVerified && (
+                                <CheckCircle2
+                                  className="h-3 w-3 shrink-0 text-status-success"
+                                  aria-label="已验证邮箱"
+                                />
+                              )}
+                              {copiedContactKey === 'email' ? (
+                                <Check className="h-3 w-3 shrink-0 text-status-success" />
+                              ) : (
+                                <Copy className="h-2.5 w-2.5 shrink-0 text-text-muted" />
+                              )}
+                            </button>
+                          )}
+                          {activeUnlockedContact.wechat && (
+                            <button
+                              type="button"
+                              data-testid="contact-copy-wechat-btn"
+                              onClick={() =>
+                                void handleCopyContact('wechat', activeUnlockedContact.wechat!)
+                              }
+                              title="点击复制微信号"
+                              className="inline-flex h-[22px] max-w-[160px] items-center gap-1 rounded border border-border-default bg-bg-canvas px-1.5 text-[11px] text-text-primary hover:bg-bg-hover"
+                            >
+                              <span className="truncate font-mono">
+                                微信 {activeUnlockedContact.wechat}
+                              </span>
+                              {copiedContactKey === 'wechat' ? (
+                                <Check className="h-3 w-3 shrink-0 text-status-success" />
+                              ) : (
+                                <Copy className="h-2.5 w-2.5 shrink-0 text-text-muted" />
+                              )}
+                            </button>
+                          )}
+                        </div>
+                      )}
                     </div>
 
                     <div className="er-doc-bar-right">
@@ -2739,6 +2894,49 @@ export function ReviewWorkbench({
                               {themeMode === 'dark-warm' ? '暖白纸面' : '暗色纸面'}
                             </button>
                           )}
+                          {activeDocMode === 'resume' &&
+                            (activeOnlineResumeExport && onlineExportDownloadUrl ? (
+                              <button
+                                type="button"
+                                data-testid="download-online-export-btn"
+                                onClick={() =>
+                                  void handleDownloadAttachment(
+                                    onlineExportDownloadUrl,
+                                    activeOnlineResumeExport.filename ||
+                                      `online-resume.${activeOnlineResumeExport.format === 'word' ? 'docx' : 'pdf'}`
+                                  )
+                                }
+                                title="下载猎聘官方导出的在线简历（仅用于内部审阅，不替代本人原件推送知遇）"
+                                className="er-btn er-btn-sm er-btn-outline"
+                              >
+                                <Download className="h-3 w-3" />
+                                <span>
+                                  下载在线简历 (
+                                  {activeOnlineResumeExport.format === 'word' ? 'Word' : 'PDF'})
+                                </span>
+                              </button>
+                            ) : activePlatform === 'liepin' &&
+                              !isDemoMode &&
+                              onExportOnlineResume ? (
+                              <button
+                                type="button"
+                                data-testid="trigger-online-export-btn"
+                                disabled={exportingOnlineResume}
+                                onClick={() => void handleTriggerOnlineResumeExport()}
+                                title={
+                                  exportOnlineError ||
+                                  '按需调用猎聘官方保存接口导出在线简历 PDF（零点数）'
+                                }
+                                className="er-btn er-btn-sm er-btn-outline"
+                              >
+                                {exportingOnlineResume ? (
+                                  <Loader2 className="h-3 w-3 animate-spin" />
+                                ) : (
+                                  <Download className="h-3 w-3" />
+                                )}
+                                <span>{exportingOnlineResume ? '导出中…' : '导出在线简历'}</span>
+                              </button>
+                            ) : null)}
                           <button
                             type="button"
                             onClick={() => void handleCopyFullText()}
@@ -3592,6 +3790,21 @@ function EditorialOnlineResumePaper({
               {b.salary && (
                 <span className="font-normal text-[var(--paper-ink-muted)]">{b.salary}</span>
               )}
+            </div>
+          )}
+          {(b.phone || b.email || b.wechat) && (
+            <div
+              data-testid="paper-unlocked-contact-row"
+              className="er-paper-meta-row mt-1.5 text-[12px] text-[var(--paper-ink)]"
+            >
+              {b.phone && <span className="font-mono">手机：{b.phone}</span>}
+              {b.email && (
+                <span className="font-mono">
+                  邮箱：{b.email}
+                  {b.emailVerified ? ' ✓' : ''}
+                </span>
+              )}
+              {b.wechat && <span className="font-mono">微信：{b.wechat}</span>}
             </div>
           )}
         </div>

@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto'
 import fsSync from 'node:fs'
 import fs from 'node:fs/promises'
 import type { IncomingMessage, ServerResponse } from 'node:http'
+import path from 'node:path'
 import { z } from 'zod'
 import {
   beisenWebSyncRequestSchema,
@@ -23,6 +24,7 @@ import {
 } from '../shared/calibration-semantics.js'
 import {
   DEFAULT_ACCOUNT_SLOT_ID,
+  DEFAULT_LIEPIN_ONLINE_EXPORT_FORMAT,
   type CandidateDecision,
   type CaptureBatchListResponse,
   type CaptureBatchView,
@@ -32,12 +34,14 @@ import {
   type JobPromptListResponse,
   type JobPromptPlatform,
   type JobPromptPlatformSyncItem,
+  type LiepinOnlineExportFormat,
   type PlatformId,
   type ResolvedChannelAccountSlot,
   type ReviewCandidate,
   type SourcingChannel
 } from '../shared/types.js'
 import { executeWithPreExecuteGuard } from './guard-policy.js'
+import { extractLocalAttachmentText } from './services/attachment-text-extractor.js'
 import { CaptureBatchStore } from './services/capture-batch-store.js'
 import type { BeisenWorkflowService } from './services/beisen-service.js'
 import { BeisenWebProtocolError } from './services/beisen-web-quark.js'
@@ -354,6 +358,22 @@ function buildInlineContentDisposition(filename: string): string {
   const encodedUtf8 = encodeURIComponent(filename)
   return `inline; filename="${asciiFallback}"; filename*=UTF-8''${encodedUtf8}`
 }
+
+function buildAttachmentContentDisposition(filename: string): string {
+  const asciiFallback =
+    filename
+      .replace(/[^\x20-\x7e]/g, '_')
+      .replace(/["\\]/g, '_')
+      .trim() || 'online-resume'
+  const encodedUtf8 = encodeURIComponent(filename)
+  return `attachment; filename="${asciiFallback}"; filename*=UTF-8''${encodedUtf8}`
+}
+
+const exportOnlineResumeBodySchema = z
+  .object({
+    format: z.enum(['pdf', 'word']).optional()
+  })
+  .default({})
 
 function stableShortHashHex(input: string): string {
   let hash = 0x811c9dc5
@@ -1402,6 +1422,169 @@ export function createRecruitingHttpRouter(
             })
             .catch(() => undefined)
           return jsonOk({ ok: true, data: updatedEntry })
+        }
+
+        // 15c. GET /api/recruiting/talent-pool/:uid/online-export (strictly isolated from candidate attachments)
+        const talentOnlineExportMatch =
+          /^\/api\/recruiting\/talent-pool\/([^/]+)\/online-export$/.exec(cleanPath)
+        if (method === 'GET' && talentOnlineExportMatch) {
+          const uid = decodeURIComponent(talentOnlineExportMatch[1])
+          const platformParam = query.platform
+          const platformHint: PlatformId | undefined =
+            platformParam === 'liepin' ||
+            platformParam === 'boss' ||
+            platformParam === 'zhilian' ||
+            platformParam === '51job'
+              ? platformParam
+              : undefined
+          const resolvedExport = await talentPoolStore.resolveArchivedOnlineResumeExport(
+            uid,
+            platformHint
+          )
+          if (!resolvedExport) {
+            return jsonError(
+              404,
+              'ONLINE_EXPORT_NOT_FOUND',
+              '该候选人尚未归档官方导出的在线简历文件，可点击「导出在线简历」按需生成。'
+            )
+          }
+          return {
+            status: 200,
+            headers: {
+              'content-type': resolvedExport.mimeType,
+              'content-disposition': buildAttachmentContentDisposition(resolvedExport.filename),
+              'cache-control': 'private, no-store',
+              'x-content-type-options': 'nosniff',
+              ...(resolvedExport.sha256 ? { 'x-attachment-sha256': resolvedExport.sha256 } : {})
+            },
+            body: null,
+            streamAttachment: resolvedExport
+          }
+        }
+
+        // 15d. POST /api/recruiting/talent-pool/:uid/export-online-resume (on-demand Liepin official Word/PDF export)
+        const talentTriggerExportMatch =
+          /^\/api\/recruiting\/talent-pool\/([^/]+)\/export-online-resume$/.exec(cleanPath)
+        if (method === 'POST' && talentTriggerExportMatch) {
+          const uid = decodeURIComponent(talentTriggerExportMatch[1])
+          const body = exportOnlineResumeBodySchema.parse(req.body ?? {})
+          const requestedFormat: LiepinOnlineExportFormat =
+            body.format ?? DEFAULT_LIEPIN_ONLINE_EXPORT_FORMAT
+          const detail = await talentPoolStore.getTalentPoolCandidate(uid)
+          if (!detail) {
+            return jsonError(404, 'TALENT_NOT_FOUND', `留痕人才库中未找到候选人：${uid}`)
+          }
+          if (detail.profile.platform !== 'liepin') {
+            return jsonError(
+              400,
+              'ONLINE_EXPORT_PLATFORM_UNSUPPORTED',
+              '当前仅猎聘支持官方在线简历 PDF/Word 旁路导出。'
+            )
+          }
+          if (!deps.cliRunner) {
+            return jsonError(503, 'CLI_RUNNER_UNAVAILABLE', '当前宿主未启用平台 CLI 运行器。')
+          }
+          const candidateRef = detail.profile.candidateRef?.trim() || undefined
+          const resumeId =
+            detail.originalResume?.resumeId?.trim() ||
+            detail.profile.resumeId?.trim() ||
+            undefined
+          const jobId =
+            detail.profile.latestJobKey?.trim() ||
+            detail.originalResume?.jobId?.trim() ||
+            undefined
+          if (!candidateRef && !resumeId) {
+            return jsonError(
+              400,
+              'ONLINE_EXPORT_ROUTE_MISSING',
+              '该猎聘候选人缺少可核实的 candidateRef 或 resumeId，无法导出官方在线简历。'
+            )
+          }
+          const liepinSlots = await configStore.listPlatformAccountSlots('liepin').catch(() => [])
+          const matchedSlot =
+            (detail.profile.accountId
+              ? liepinSlots.find((s) => s.accountId === detail.profile.accountId)
+              : undefined) ??
+            liepinSlots.find((s) => s.isDefault) ??
+            liepinSlots[0] ??
+            null
+          const workspaceDir = matchedSlot?.workspaceDir || configStore.getHrWorkspace()
+          const runExport = () =>
+            deps.cliRunner!.exportLiepinOnlineResume({
+              candidateRef,
+              resumeId,
+              jobId,
+              format: requestedFormat,
+              workspaceDir
+            })
+          const cliRes =
+            matchedSlot && typeof deps.cliRunner.runWithAccountSlot === 'function'
+              ? await deps.cliRunner.runWithAccountSlot(matchedSlot, runExport)
+              : await runExport()
+          if (!cliRes.ok || !cliRes.data) {
+            const code = cliRes.errorCode || 'ONLINE_EXPORT_FAILED'
+            const status = code === 'LIEPIN_ONLINE_EXPORT_UNAVAILABLE' ? 409 : 502
+            return jsonError(
+              status,
+              code,
+              cliRes.errorMessage || '导出猎聘官方在线简历失败，请确认猎聘登录态及账号版本权限。'
+            )
+          }
+          const rootData = cliRes.data as Record<string, unknown>
+          const nestedData =
+            rootData.data && typeof rootData.data === 'object' && !Array.isArray(rootData.data)
+              ? (rootData.data as Record<string, unknown>)
+              : rootData
+          const rawFilePath =
+            (typeof nestedData.file === 'string' && nestedData.file.trim()) ||
+            (typeof nestedData.savedPath === 'string' && nestedData.savedPath.trim()) ||
+            (typeof rootData.file === 'string' && rootData.file.trim()) ||
+            (typeof rootData.savedPath === 'string' && rootData.savedPath.trim()) ||
+            ''
+          if (!rawFilePath) {
+            return jsonError(502, 'ONLINE_EXPORT_FILE_MISSING', '猎聘导出回执缺少有效本地文件路径。')
+          }
+          const resolvedLocalPath = path.isAbsolute(rawFilePath)
+            ? rawFilePath
+            : path.resolve(workspaceDir, rawFilePath)
+          const suggestedFilename =
+            (typeof nestedData.suggestedFilename === 'string' &&
+              nestedData.suggestedFilename.trim()) ||
+            (typeof nestedData.filename === 'string' && nestedData.filename.trim()) ||
+            path.basename(resolvedLocalPath)
+          const probe = await extractLocalAttachmentText({
+            filePath: resolvedLocalPath,
+            filename: suggestedFilename,
+            mimeType: requestedFormat === 'pdf' ? 'application/pdf' : undefined,
+            maxChars: 16_000
+          }).catch(() => null)
+          const compactProbe = probe?.text ? probe.text.replace(/[\s\u00a0-]+/g, '') : ''
+          const containsContactInfo =
+            probe?.text && probe.text.trim()
+              ? /(?<!\d)1[3-9]\d{9}(?!\d)/.test(compactProbe) ||
+                /[^\s@*]+@[^\s@*]+\.[a-zA-Z]{2,}/.test(probe.text)
+              : null
+          const archivedExport = await talentPoolStore.archiveOnlineResumeExport({
+            platform: 'liepin',
+            uid: detail.profile.uid,
+            localPath: resolvedLocalPath,
+            format: requestedFormat,
+            filename: suggestedFilename,
+            sourceResumeSha256:
+              detail.originalResume?.responseSha256 ??
+              detail.profile.originalResumeSha256 ??
+              null,
+            containsContactInfo,
+            accountId: detail.profile.accountId ?? matchedSlot?.accountId ?? null,
+            accountLabel: detail.profile.accountLabel ?? matchedSlot?.label ?? null
+          })
+          return jsonOk({
+            ok: true,
+            data: {
+              uid: archivedExport.uid,
+              onlineResumeExport: archivedExport.onlineResumeExport
+            }
+          })
         }
 
         // 16. GET /api/recruiting/talent-pool/:uid

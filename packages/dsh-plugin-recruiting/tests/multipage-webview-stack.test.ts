@@ -16,6 +16,8 @@ import {
 import { ZhiyuPlatformTab } from '../src/client/components/ZhiyuPlatformTab.js'
 import type {
   DesktopBrowserBridge,
+  DesktopBrowserDownloadDonePayload,
+  DesktopBrowserDownloadStartedPayload,
   DesktopBrowserOpenRequestedPayload,
   RecruitingApiClient
 } from '../src/client/types.js'
@@ -557,6 +559,14 @@ function createInteractiveBrowserBridge(options: { includeSetPartitionLocked?: b
   const activeLeases = new Map<string, string>()
   const releasedLeases: string[] = []
   const openListeners = new Map<string, Set<(payload: DesktopBrowserOpenRequestedPayload) => void>>()
+  const downloadStartListeners = new Map<
+    string,
+    Set<(payload: DesktopBrowserDownloadStartedPayload) => void>
+  >()
+  const downloadDoneListeners = new Map<
+    string,
+    Set<(payload: DesktopBrowserDownloadDonePayload) => void>
+  >()
   const setPartitionLocked = vi.fn(async () => undefined)
 
   const acquire = vi.fn(async (workspace: string) => {
@@ -570,6 +580,8 @@ function createInteractiveBrowserBridge(options: { includeSetPartitionLocked?: b
     releasedLeases.push(lease)
     activeLeases.delete(lease)
     openListeners.delete(lease)
+    downloadStartListeners.delete(lease)
+    downloadDoneListeners.delete(lease)
   })
 
   const onOpenRequested = vi.fn(
@@ -593,6 +605,48 @@ function createInteractiveBrowserBridge(options: { includeSetPartitionLocked?: b
     for (const fn of [...bucket]) fn(payload)
   }
 
+  const onDownloadStarted = vi.fn(
+    (lease: string, listener: (payload: DesktopBrowserDownloadStartedPayload) => void) => {
+      let bucket = downloadStartListeners.get(lease)
+      if (!bucket) {
+        bucket = new Set()
+        downloadStartListeners.set(lease, bucket)
+      }
+      bucket.add(listener)
+      return () => {
+        bucket?.delete(listener)
+        if (bucket && bucket.size === 0) downloadStartListeners.delete(lease)
+      }
+    }
+  )
+
+  const onDownloadDone = vi.fn(
+    (lease: string, listener: (payload: DesktopBrowserDownloadDonePayload) => void) => {
+      let bucket = downloadDoneListeners.get(lease)
+      if (!bucket) {
+        bucket = new Set()
+        downloadDoneListeners.set(lease, bucket)
+      }
+      bucket.add(listener)
+      return () => {
+        bucket?.delete(listener)
+        if (bucket && bucket.size === 0) downloadDoneListeners.delete(lease)
+      }
+    }
+  )
+
+  const emitDownloadStarted = (payload: DesktopBrowserDownloadStartedPayload) => {
+    const bucket = downloadStartListeners.get(payload.lease)
+    if (!bucket) return
+    for (const fn of [...bucket]) fn(payload)
+  }
+
+  const emitDownloadDone = (payload: DesktopBrowserDownloadDonePayload) => {
+    const bucket = downloadDoneListeners.get(payload.lease)
+    if (!bucket) return
+    for (const fn of [...bucket]) fn(payload)
+  }
+
   const bridge: DesktopBrowserBridge = {
     acquire,
     release,
@@ -602,6 +656,8 @@ function createInteractiveBrowserBridge(options: { includeSetPartitionLocked?: b
       url: ''
     })),
     onOpenRequested,
+    onDownloadStarted,
+    onDownloadDone,
     ...(options.includeSetPartitionLocked !== false ? { setPartitionLocked } : {})
   }
 
@@ -609,6 +665,8 @@ function createInteractiveBrowserBridge(options: { includeSetPartitionLocked?: b
     bridge,
     acquire,
     release,
+    emitDownloadStarted,
+    emitDownloadDone,
     activeLeases,
     releasedLeases,
     setPartitionLocked,
@@ -1148,5 +1206,94 @@ describe('MultiPageWebviewStack & 7-platform multi-page navigation', () => {
     })
     expect(primaryWv.setZoomFactor).toHaveBeenCalledWith(0.75)
     expect(subWv.setZoomFactor).toHaveBeenCalledWith(0.75)
+  })
+
+  it('auto-returns focus and closes blank download sub-tabs on done, while preserving sub-tabs that committed a real HTML page', async () => {
+    const { bridge, release, emitOpenRequested, emitDownloadStarted, emitDownloadDone } =
+      createInteractiveBrowserBridge()
+    await act(async () => {
+      root = createRoot(mountContainer as unknown as Element)
+      root.render(
+        createElement(MultiPageWebviewStack, {
+          partition: 'persist:dsh-recruit-liepin',
+          primaryTabLabel: '猎聘主页面',
+          browserBridge: bridge,
+          resolveInitialUrl: () => 'https://lpt.liepin.com/recommend',
+          testIdPrefix: 'liepin'
+        })
+      )
+      await flushMicrotasks()
+    })
+
+    // 1. Open a real resume detail sub-tab (lease-2) and commit a real HTML document
+    await act(async () => {
+      emitOpenRequested('lease-1', 'https://lpt.liepin.com/resume/showresumedetail?resIdEncode=r1')
+      await flushMicrotasks()
+    })
+    const resumeSubWv = fakeWin.document.createdWebviews[1]!
+    await act(async () => {
+      resumeSubWv.dispatchEvent(new FakeEvent('dom-ready'))
+      resumeSubWv.dispatchEvent(
+        new FakeEvent('did-navigate', {
+          isMainFrame: true,
+          url: 'https://lpt.liepin.com/resume/showresumedetail?resIdEncode=r1'
+        })
+      )
+      await flushMicrotasks()
+    })
+    expect(mountContainer!.querySelector('[data-testid="liepin-subtab-sub-1"]')).not.toBeNull()
+
+    // 2. From that resume sub-tab, Liepin clicks "保存" -> opens blank tdoss.liepin.com download sub-tab (lease-3)
+    await act(async () => {
+      emitOpenRequested('lease-2', 'https://tdoss.liepin.com/o/8QovBu123?sign=abc&download=1')
+      await flushMicrotasks()
+    })
+    expect(mountContainer!.querySelector('[data-testid="liepin-subtab-sub-2"]')).not.toBeNull()
+
+    // 3. Download starts on blank sub-2 (lease-3) -> hides sub-2 pill and immediately returns focus to sub-1 WITHOUT destroying webview yet
+    await act(async () => {
+      emitDownloadStarted({
+        lease: 'lease-3',
+        url: 'https://tdoss.liepin.com/o/8QovBu123?sign=abc&download=1',
+        filename: '在线简历.pdf',
+        isBlankGuest: true
+      })
+      await flushMicrotasks()
+    })
+    expect(mountContainer!.querySelector('[data-testid="liepin-subtab-sub-2"]')).toBeNull()
+    expect(
+      mountContainer!.querySelector('[data-testid="liepin-subtab-sub-1"]')?.getAttribute('data-active')
+    ).toBe('true')
+    expect(release).not.toHaveBeenCalledWith('lease-3')
+
+    // 4. Download finishes -> sub-2 is cleanly unmounted and lease-3 is released
+    await act(async () => {
+      emitDownloadDone({
+        lease: 'lease-3',
+        state: 'completed',
+        isBlankGuest: true
+      })
+      await flushMicrotasks()
+    })
+    expect(release).toHaveBeenCalledWith('lease-3')
+    expect(mountContainer!.querySelector('[data-testid="liepin-subtab-sub-1"]')).not.toBeNull()
+
+    // 5. Download initiated directly inside the already-committed real HTML sub-tab (lease-2) MUST NOT close sub-1
+    await act(async () => {
+      emitDownloadStarted({
+        lease: 'lease-2',
+        url: 'https://tdoss.liepin.com/o/direct.pdf',
+        filename: 'direct.pdf',
+        isBlankGuest: false
+      })
+      emitDownloadDone({
+        lease: 'lease-2',
+        state: 'completed',
+        isBlankGuest: false
+      })
+      await flushMicrotasks()
+    })
+    expect(release).not.toHaveBeenCalledWith('lease-2')
+    expect(mountContainer!.querySelector('[data-testid="liepin-subtab-sub-1"]')).not.toBeNull()
   })
 })

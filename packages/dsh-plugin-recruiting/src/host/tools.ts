@@ -14,15 +14,17 @@ import {
   reviewCandidateSchema,
   reviewRoundFileSchema
 } from '../shared/schemas.js'
-import type {
-  AutoPushAttemptResult,
-  CandidateDecision,
-  CandidateFollowUpHandle,
-  ChannelAccountSlotStatusView,
-  JobPromptRecord,
-  PlatformId,
-  ReviewCandidate,
-  ReviewRoundFile
+import {
+  DEFAULT_LIEPIN_ONLINE_EXPORT_FORMAT,
+  type AutoPushAttemptResult,
+  type CandidateDecision,
+  type CandidateFollowUpHandle,
+  type ChannelAccountSlotStatusView,
+  type JobPromptRecord,
+  type LiepinOnlineExportFormat,
+  type PlatformId,
+  type ReviewCandidate,
+  type ReviewRoundFile
 } from '../shared/types.js'
 import { enforceRoundGrounding } from './grounding.js'
 import {
@@ -47,13 +49,76 @@ import type { ConfigStore } from './services/config-store.js'
 import { extractLivePlatformJobs, JobPromptStore } from './services/job-prompt-store.js'
 import type { CliExecutionResult, NodeCliRunner } from './services/node-cli-runner.js'
 import { ingestResumeJsonFiles } from './services/shell-resume-ingestor.js'
-import { TalentPoolStore } from './services/talent-pool-store.js'
+import {
+  extractUnmaskedEmail,
+  extractUnmaskedPhone,
+  needsUnlockedOnlineResumeRefresh,
+  TalentPoolStore
+} from './services/talent-pool-store.js'
 import type { ZhiyuClient } from './services/zhiyu-client.js'
 import {
   ZhiyuPushService,
   type BotListReviewersResult,
   type BotPushBatchResult
 } from './services/zhiyu-push-service.js'
+
+const POST_DOWNLOAD_HYDRATION_TIMEOUT_MS = 45_000
+
+function withSoftTimeout<T>(promise: Promise<T>, timeoutMs: number, label: string): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined
+  return Promise.race([
+    promise.finally(() => {
+      if (timer !== undefined) clearTimeout(timer)
+    }),
+    new Promise<T>((_resolve, reject) => {
+      timer = setTimeout(() => {
+        const err = new Error(`${label}_TIMEOUT`) as Error & { code?: string }
+        err.code = `${label}_TIMEOUT`
+        reject(err)
+      }, timeoutMs)
+    })
+  ])
+}
+
+function detectContactPresenceInText(text: string | null | undefined): boolean | null {
+  if (typeof text !== 'string' || !text.trim()) return null
+  const compact = text.replace(/[\s\u00a0-]+/g, '')
+  const hasPhone = /(?<!\d)1[3-9]\d{9}(?!\d)/.test(compact)
+  const hasEmail = /[^\s@*]+@[^\s@*]+\.[a-zA-Z]{2,}/.test(text)
+  return hasPhone || hasEmail
+}
+
+function extractExportedOnlineResumeFile(data: unknown): {
+  localPath: string
+  filename: string | null
+  format: LiepinOnlineExportFormat
+} | null {
+  const root =
+    data && typeof data === 'object' && !Array.isArray(data)
+      ? (data as Record<string, unknown>)
+      : null
+  if (!root) return null
+  const nested =
+    root.data && typeof root.data === 'object' && !Array.isArray(root.data)
+      ? (root.data as Record<string, unknown>)
+      : root
+  const rawPath =
+    (typeof nested.file === 'string' && nested.file.trim()) ||
+    (typeof nested.savedPath === 'string' && nested.savedPath.trim()) ||
+    (typeof root.file === 'string' && root.file.trim()) ||
+    (typeof root.savedPath === 'string' && root.savedPath.trim()) ||
+    ''
+  if (!rawPath) return null
+  const rawFilename =
+    (typeof nested.suggestedFilename === 'string' && nested.suggestedFilename.trim()) ||
+    (typeof nested.filename === 'string' && nested.filename.trim()) ||
+    (typeof root.suggestedFilename === 'string' && root.suggestedFilename.trim()) ||
+    (typeof root.filename === 'string' && root.filename.trim()) ||
+    null
+  const rawFmt = nested.format ?? root.format
+  const format: LiepinOnlineExportFormat = rawFmt === 'word' ? 'word' : DEFAULT_LIEPIN_ONLINE_EXPORT_FORMAT
+  return { localPath: rawPath, filename: rawFilename, format }
+}
 
 export interface RecruitingToolDefinition<TOutputInput = Record<string, unknown>, TOutput = unknown> {
   name: string
@@ -2664,6 +2729,24 @@ export function createRecruitingToolRegistry(
             readFirstNonEmptyString(dataObj, ['name', 'candidateName', 'userName'])
 
           let autoPushResult: AutoPushAttemptResult | null = null
+          let onlineResumeHydration: {
+            attempted: boolean
+            ok: boolean
+            hasUnlockedPhone: boolean
+            hasUnlockedEmail: boolean
+            mobileType: number | null
+            skippedReason?: string
+            errorCode?: string
+          } | null = null
+          let onlineResumeExportHydration: {
+            attempted: boolean
+            ok: boolean
+            format: LiepinOnlineExportFormat
+            sha256?: string | null
+            containsContactInfo?: boolean | null
+            skippedReason?: string
+            errorCode?: string
+          } | null = null
           let workbenchArchived: {
             archived: boolean
             uid: string | null
@@ -2730,6 +2813,227 @@ export function createRecruitingToolRegistry(
                 sha256: archivedRes.attachment.sha256,
                 verified: archivedRes.attachment.verified
               }
+
+              // Item #242 Parts 2 & 3 (Liepin only): Best-effort unlocked online-resume hydration + official PDF/Word sidecar export.
+              // Wrapped in independent try/catch with soft timeouts so ANY failure NEVER blocks attachment archive or auto Zhiyu push.
+              if (input.platform === 'liepin' && input.execute !== false) {
+                const candidateWorkspaceDir = resolved.slot.workspaceDir || configStore.getHrWorkspace()
+                let currentDetail = await effectivePool
+                  .getTalentPoolCandidate(archivedRes.uid, 'liepin')
+                  .catch(() => null)
+                const hydrateCandidateRef =
+                  input.candidateRef?.trim() ||
+                  readFirstNonEmptyString(rawInp, ['candidateRef']) ||
+                  currentDetail?.profile.candidateRef ||
+                  undefined
+                const hydrateJobId =
+                  resolvedJobKey ||
+                  currentDetail?.profile.latestJobKey ||
+                  currentDetail?.originalResume?.jobId ||
+                  undefined
+
+                // Step A: Hydrate unlocked `resume-view` (omitting `roundId` to bypass stale pre-unlock SQLite cache)
+                try {
+                  if (!needsUnlockedOnlineResumeRefresh(currentDetail)) {
+                    const existingContact = currentDetail?.profile.unlockedContact
+                    onlineResumeHydration = {
+                      attempted: false,
+                      ok: true,
+                      hasUnlockedPhone: Boolean(extractUnmaskedPhone(existingContact?.phone)),
+                      hasUnlockedEmail: Boolean(extractUnmaskedEmail(existingContact?.email)),
+                      mobileType: existingContact?.mobileType ?? null,
+                      skippedReason: 'already_hydrated_with_contact'
+                    }
+                  } else if (!hydrateCandidateRef || !hydrateJobId) {
+                    onlineResumeHydration = {
+                      attempted: false,
+                      ok: false,
+                      hasUnlockedPhone: false,
+                      hasUnlockedEmail: false,
+                      mobileType: null,
+                      skippedReason: 'missing_route_for_resume_refresh'
+                    }
+                  } else {
+                    const resumeRes = await withSoftTimeout(
+                      cliRunner.channelResume('liepin', {
+                        candidateRef: hydrateCandidateRef,
+                        jobId: hydrateJobId,
+                        requestId: `post-dl-resume-${archivedRes.uid.replace(/[^a-zA-Z0-9._-]/g, '_')}-${Date.now()}`,
+                        execute: true,
+                        workspaceDir: candidateWorkspaceDir
+                      }),
+                      POST_DOWNLOAD_HYDRATION_TIMEOUT_MS,
+                      'LIEPIN_ONLINE_RESUME_HYDRATION'
+                    )
+                    if (resumeRes.ok && resumeRes.data) {
+                      await effectivePool.archiveOriginalResumeFromPayload(resumeRes.data, {
+                        uid: archivedRes.uid,
+                        platform: 'liepin',
+                        candidateRef: hydrateCandidateRef,
+                        jobId: hydrateJobId,
+                        jobTitle: resolvedJobTitle ?? archivedRes.jobTitle ?? null,
+                        accountId: resolved.accountId,
+                        accountLabel: displayLabel,
+                        sourcingChannel: 'im'
+                      })
+                      currentDetail = await effectivePool
+                        .getTalentPoolCandidate(archivedRes.uid, 'liepin')
+                        .catch(() => currentDetail)
+                      if (captureBatchStore) {
+                        await captureBatchStore
+                          .recordAttachmentCapture({
+                            platform: 'liepin',
+                            accountId: resolved.accountId,
+                            accountLabel: displayLabel,
+                            uid: archivedRes.uid,
+                            capturedAt: archivedRes.attachment.archivedAt ?? new Date().toISOString(),
+                            jobKey: hydrateJobId,
+                            jobTitle: resolvedJobTitle ?? archivedRes.jobTitle ?? null,
+                            sourcingChannel: 'im',
+                            preserveExistingSourcingChannel: true,
+                            surfaceInFreshImBatch: false,
+                            greeted: archivedRes.greeted ?? false,
+                            greetedAt: archivedRes.greetedAt ?? null,
+                            hasArchivedOriginalResume: true,
+                            attachmentVerified: true
+                          })
+                          .catch(() => undefined)
+                      }
+                      const refreshedContact = currentDetail?.profile.unlockedContact
+                      onlineResumeHydration = {
+                        attempted: true,
+                        ok: true,
+                        hasUnlockedPhone: Boolean(extractUnmaskedPhone(refreshedContact?.phone)),
+                        hasUnlockedEmail: Boolean(extractUnmaskedEmail(refreshedContact?.email)),
+                        mobileType: refreshedContact?.mobileType ?? null
+                      }
+                    } else {
+                      onlineResumeHydration = {
+                        attempted: true,
+                        ok: false,
+                        hasUnlockedPhone: false,
+                        hasUnlockedEmail: false,
+                        mobileType: null,
+                        errorCode: resumeRes.errorCode ?? 'RESUME_HYDRATION_FAILED'
+                      }
+                    }
+                  }
+                } catch (hydrateErr) {
+                  const errCode =
+                    hydrateErr && typeof hydrateErr === 'object' && 'code' in hydrateErr
+                      ? String((hydrateErr as { code?: unknown }).code || 'RESUME_HYDRATION_ERROR')
+                      : 'RESUME_HYDRATION_ERROR'
+                  onlineResumeHydration = {
+                    attempted: true,
+                    ok: false,
+                    hasUnlockedPhone: false,
+                    hasUnlockedEmail: false,
+                    mobileType: null,
+                    errorCode: errCode
+                  }
+                }
+
+                // Step B: Official Liepin online-resume export sidecar (Part 3 P0; strictly isolated from `attachment`)
+                try {
+                  const defaultFmt: LiepinOnlineExportFormat = DEFAULT_LIEPIN_ONLINE_EXPORT_FORMAT
+                  const latestResumeSha =
+                    currentDetail?.originalResume?.responseSha256 ??
+                    currentDetail?.profile.originalResumeSha256 ??
+                    null
+                  const existingExport = currentDetail?.profile.onlineResumeExport
+                  const exportResumeId =
+                    currentDetail?.originalResume?.resumeId ??
+                    currentDetail?.profile.resumeId ??
+                    undefined
+                  if (
+                    existingExport?.kind === 'platform_online_export' &&
+                    existingExport.verified &&
+                    existingExport.format === defaultFmt &&
+                    latestResumeSha &&
+                    existingExport.sourceResumeSha256 === latestResumeSha
+                  ) {
+                    onlineResumeExportHydration = {
+                      attempted: false,
+                      ok: true,
+                      format: defaultFmt,
+                      sha256: existingExport.sha256,
+                      containsContactInfo: existingExport.containsContactInfo ?? null,
+                      skippedReason: 'already_exported_for_current_resume'
+                    }
+                  } else if (!hydrateCandidateRef && !exportResumeId) {
+                    onlineResumeExportHydration = {
+                      attempted: false,
+                      ok: false,
+                      format: defaultFmt,
+                      skippedReason: 'missing_route_for_online_export'
+                    }
+                  } else {
+                    const exportRes = await withSoftTimeout(
+                      cliRunner.exportLiepinOnlineResume({
+                        candidateRef: hydrateCandidateRef,
+                        resumeId: exportResumeId,
+                        jobId: hydrateJobId,
+                        format: defaultFmt,
+                        workspaceDir: candidateWorkspaceDir
+                      }),
+                      POST_DOWNLOAD_HYDRATION_TIMEOUT_MS,
+                      'LIEPIN_ONLINE_EXPORT'
+                    )
+                    const exportedFile = exportRes.ok
+                      ? extractExportedOnlineResumeFile(exportRes.data)
+                      : null
+                    if (exportRes.ok && exportedFile) {
+                      const resolvedExportPath = path.isAbsolute(exportedFile.localPath)
+                        ? exportedFile.localPath
+                        : path.resolve(candidateWorkspaceDir, exportedFile.localPath)
+                      const extractedProbe = await extractLocalAttachmentText({
+                        filePath: resolvedExportPath,
+                        filename: exportedFile.filename ?? path.basename(resolvedExportPath),
+                        mimeType: exportedFile.format === 'pdf' ? 'application/pdf' : undefined,
+                        maxChars: 16_000
+                      }).catch(() => null)
+                      const containsContactInfo = detectContactPresenceInText(extractedProbe?.text)
+                      const savedExport = await effectivePool.archiveOnlineResumeExport({
+                        platform: 'liepin',
+                        uid: archivedRes.uid,
+                        localPath: resolvedExportPath,
+                        format: exportedFile.format,
+                        filename: exportedFile.filename,
+                        sourceResumeSha256: latestResumeSha,
+                        containsContactInfo,
+                        accountId: resolved.accountId,
+                        accountLabel: displayLabel
+                      })
+                      onlineResumeExportHydration = {
+                        attempted: true,
+                        ok: true,
+                        format: savedExport.onlineResumeExport.format,
+                        sha256: savedExport.onlineResumeExport.sha256,
+                        containsContactInfo: savedExport.onlineResumeExport.containsContactInfo ?? null
+                      }
+                    } else {
+                      onlineResumeExportHydration = {
+                        attempted: true,
+                        ok: false,
+                        format: defaultFmt,
+                        errorCode: exportRes.errorCode ?? 'ONLINE_EXPORT_FAILED'
+                      }
+                    }
+                  }
+                } catch (exportErr) {
+                  const errCode =
+                    exportErr && typeof exportErr === 'object' && 'code' in exportErr
+                      ? String((exportErr as { code?: unknown }).code || 'ONLINE_EXPORT_ERROR')
+                      : 'ONLINE_EXPORT_ERROR'
+                  onlineResumeExportHydration = {
+                    attempted: true,
+                    ok: false,
+                    format: DEFAULT_LIEPIN_ONLINE_EXPORT_FORMAT,
+                    errorCode: errCode
+                  }
+                }
+              }
+
               if (autoZhiyuPushService) {
                 const invokeOpts = ambientInvokeToolOptions.getStore()
                 autoPushResult = await autoZhiyuPushService
@@ -2764,11 +3068,15 @@ export function createRecruitingToolRegistry(
               ? {
                   ...dataObj,
                   workbenchArchived,
+                  ...(onlineResumeHydration ? { onlineResumeHydration } : {}),
+                  ...(onlineResumeExportHydration ? { onlineResumeExportHydration } : {}),
                   ...(autoPushResult ? { autoPushResult } : {})
                 }
               : {
                   result: result.data,
                   workbenchArchived,
+                  ...(onlineResumeHydration ? { onlineResumeHydration } : {}),
+                  ...(onlineResumeExportHydration ? { onlineResumeExportHydration } : {}),
                   ...(autoPushResult ? { autoPushResult } : {})
                 }
           return formatAccountCliToolResult({ ...result, data: enrichedData }, resolved)
@@ -3645,6 +3953,40 @@ export function createRecruitingToolRegistry(
           hasVerifiedAttachment,
           attachmentFilename: resolvedAttFilename,
           attachmentKind: attExtracted.kind,
+          unlockedContact: profile.unlockedContact
+            ? {
+                phone: profile.unlockedContact.phone ?? null,
+                email: profile.unlockedContact.email ?? null,
+                wechat: profile.unlockedContact.wechat ?? null,
+                phoneVerified: profile.unlockedContact.phoneVerified ?? null,
+                emailVerified: profile.unlockedContact.emailVerified ?? null,
+                mobileType: profile.unlockedContact.mobileType ?? null,
+                capturedAt: profile.unlockedContact.capturedAt
+              }
+            : null,
+          onlineResumeExport:
+            profile.onlineResumeExport?.kind === 'platform_online_export' &&
+            profile.onlineResumeExport.verified
+              ? {
+                  archived: true,
+                  format: profile.onlineResumeExport.format,
+                  filename: profile.onlineResumeExport.filename,
+                  localPath:
+                    profile.onlineResumeExport.archivedPath ??
+                    profile.onlineResumeExport.localPath,
+                  sha256: profile.onlineResumeExport.sha256,
+                  archivedAt: profile.onlineResumeExport.archivedAt,
+                  containsContactInfo: profile.onlineResumeExport.containsContactInfo ?? null
+                }
+              : {
+                  archived: false,
+                  format: null,
+                  filename: null,
+                  localPath: null,
+                  sha256: null,
+                  archivedAt: null,
+                  containsContactInfo: null
+                },
           pushStatus: profile.latestPushState?.status ?? 'not_pushed',
           pushMode: profile.latestPushState?.pushMode ?? null,
           autoPushedAt: profile.latestPushState?.autoPushedAt ?? null,

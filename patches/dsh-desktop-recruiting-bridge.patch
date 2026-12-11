@@ -1,8 +1,8 @@
 diff --git a/apps/desktop/src/browser-guests.ts b/apps/desktop/src/browser-guests.ts
-index c3f0b10e..299267e4 100644
+index c3f0b10e..0352ad53 100644
 --- a/apps/desktop/src/browser-guests.ts
 +++ b/apps/desktop/src/browser-guests.ts
-@@ -1,9 +1,203 @@
+@@ -1,9 +1,390 @@
  /** Main-process ownership and fixed isolation policy for Sidebar webview guests. */
  import { randomUUID } from 'node:crypto'
 +import { join } from 'node:path'
@@ -10,6 +10,8 @@ index c3f0b10e..299267e4 100644
 -import type { DesktopBrowserLeaseId, DesktopBrowserOpenRequest, DesktopBrowserReservation } from '@deepseek-ai/dsh-client-ui-sidebar-browser/types'
 +import type {
 +  DesktopBrowserBeisenIdentity,
++  DesktopBrowserDownloadDoneEvent,
++  DesktopBrowserDownloadStartedEvent,
 +  DesktopBrowserLeaseId,
 +  DesktopBrowserOpenRequest,
 +  DesktopBrowserReservation,
@@ -50,9 +52,194 @@ index c3f0b10e..299267e4 100644
 +  return isCommissionOriginUrl(itemUrl)
 +}
 +
-+function sanitizeDownloadFilename(rawName: string): string {
++interface PartitionDownloadPolicy {
++  readonly httpsDomains?: readonly string[]
++  readonly exactHttpsHosts?: readonly string[]
++  readonly blobDomains?: readonly string[]
++  readonly exactBlobHosts?: readonly string[]
++  readonly dialogTitle: string
++  readonly fallbackFilename: string
++}
++
++const PARTITION_DOWNLOAD_POLICIES: Readonly<Record<string, PartitionDownloadPolicy>> = {
++  commission: {
++    exactHttpsHosts: ['commission.ciqtek.com'],
++    exactBlobHosts: ['commission.ciqtek.com'],
++    dialogTitle: '保存销售提成中台导出文件',
++    fallbackFilename: 'commission-export',
++  },
++  liepin: {
++    httpsDomains: ['liepin.com', 'lietou-static.com'],
++    blobDomains: ['liepin.com'],
++    dialogTitle: '保存猎聘导出文件',
++    fallbackFilename: 'liepin-export',
++  },
++  boss: {
++    httpsDomains: ['zhipin.com', 'bosszhipin.com'],
++    blobDomains: ['zhipin.com'],
++    dialogTitle: '保存 BOSS 直聘导出文件',
++    fallbackFilename: 'boss-export',
++  },
++  zhilian: {
++    httpsDomains: ['zhaopin.com', 'zhaopin.cn', 'zhaopin.com.cn'],
++    blobDomains: ['zhaopin.com', 'zhaopin.cn'],
++    dialogTitle: '保存智联招聘导出文件',
++    fallbackFilename: 'zhilian-export',
++  },
++  '51job': {
++    httpsDomains: ['51job.com', '51jobcdn.com'],
++    blobDomains: ['51job.com'],
++    dialogTitle: '保存前程无忧导出文件',
++    fallbackFilename: '51job-export',
++  },
++  beisen: {
++    httpsDomains: ['italent.cn', 'beisen.com', 'beisencdn.com'],
++    blobDomains: ['italent.cn', 'beisen.com'],
++    dialogTitle: '保存北森导出文件',
++    fallbackFilename: 'beisen-export',
++  },
++  zhiyu: {
++    exactHttpsHosts: ['zhiyu.ciqtek.com'],
++    exactBlobHosts: ['zhiyu.ciqtek.com'],
++    dialogTitle: '保存知遇导出文件',
++    fallbackFilename: 'zhiyu-export',
++  },
++}
++
++const BLOCKED_DOWNLOAD_EXTENSIONS = new Set<string>([
++  '.app',
++  '.dmg',
++  '.pkg',
++  '.mpkg',
++  '.command',
++  '.sh',
++  '.zsh',
++  '.bash',
++  '.exe',
++  '.msi',
++  '.bat',
++  '.cmd',
++  '.com',
++  '.scr',
++  '.ps1',
++  '.vbs',
++  '.js',
++  '.mjs',
++  '.cjs',
++  '.jar',
++  '.workflow',
++  '.scpt',
++  '.applescript',
++  '.mobileconfig',
++  '.plist',
++])
++
++function resolvePartitionDownloadPolicy(partition: string): PartitionDownloadPolicy | undefined {
++  if (partition === COMMISSION_PERSISTENT_PARTITION) return PARTITION_DOWNLOAD_POLICIES.commission
++  if (!RECRUIT_PERSISTENT_PARTITION.test(partition)) return undefined
++  const suffix = partition.slice('persist:dsh-recruit-'.length)
++  if (suffix === 'zhiyu') return PARTITION_DOWNLOAD_POLICIES.zhiyu
++  if (suffix === 'beisen') return PARTITION_DOWNLOAD_POLICIES.beisen
++  const match = /^(liepin|boss|zhilian|51job)(?:-[a-z0-9][a-z0-9-]{0,23})?$/.exec(suffix)
++  return match?.[1] ? PARTITION_DOWNLOAD_POLICIES[match[1]] : undefined
++}
++
++export function isBlankDownloadGuestUrl(rawUrl: string): boolean {
++  const trimmed = rawUrl.trim()
++  return trimmed === '' || /^about:blank(?:#.*)?$/i.test(trimmed)
++}
++
++function hasBlockedExtension(candidateName: string): boolean {
++  const cleaned = candidateName.trim().replace(/[\s.]+$/g, '').toLowerCase()
++  const dotIdx = cleaned.lastIndexOf('.')
++  if (dotIdx <= 0) return false
++  return BLOCKED_DOWNLOAD_EXTENSIONS.has(cleaned.slice(dotIdx))
++}
++
++export function isBlockedDownloadFilename(filename: string, itemUrl = '', urlChain: readonly string[] = []): boolean {
++  if (filename && hasBlockedExtension(filename)) return true
++  const urlsToCheck = [itemUrl, ...urlChain]
++  for (const raw of urlsToCheck) {
++    if (!raw) continue
++    const target = /^blob:/i.test(raw) ? raw.slice(5) : raw
++    try {
++      const parsed = new URL(target)
++      const lastSeg = parsed.pathname.split('/').filter(Boolean).pop() ?? ''
++      let decoded = lastSeg
++      try {
++        decoded = decodeURIComponent(lastSeg)
++      } catch {
++        // Keep raw segment if percent-encoding is malformed
++      }
++      if (hasBlockedExtension(decoded)) return true
++    } catch {
++      // Unparseable URL is rejected by allowlist check
++    }
++  }
++  return false
++}
++
++function matchesPolicyHttpsUrl(rawUrl: string, policy: PartitionDownloadPolicy): boolean {
++  try {
++    const parsed = new URL(rawUrl)
++    if (parsed.protocol !== 'https:' || parsed.port !== '' || parsed.username !== '' || parsed.password !== '') {
++      return false
++    }
++    const host = parsed.hostname.toLowerCase()
++    if (policy.exactHttpsHosts?.some(exact => host === exact)) return true
++    if (policy.httpsDomains?.some(domain => matchesDomainSuffix(host, domain))) return true
++    return false
++  } catch {
++    return false
++  }
++}
++
++function matchesPolicyItemUrl(rawUrl: string, policy: PartitionDownloadPolicy): boolean {
++  if (!rawUrl) return false
++  if (/^blob:/i.test(rawUrl)) {
++    const inner = rawUrl.slice(5)
++    try {
++      const parsed = new URL(inner)
++      if (parsed.protocol !== 'https:' || parsed.port !== '' || parsed.username !== '' || parsed.password !== '') {
++        return false
++      }
++      const host = parsed.hostname.toLowerCase()
++      if (policy.exactBlobHosts?.some(exact => host === exact)) return true
++      if (policy.blobDomains?.some(domain => matchesDomainSuffix(host, domain))) return true
++      return false
++    } catch {
++      return false
++    }
++  }
++  return matchesPolicyHttpsUrl(rawUrl, policy)
++}
++
++export function isPartitionDownloadAllowed(
++  partition: string,
++  pageUrl: string,
++  itemUrl: string,
++  urlChain: readonly string[] = [],
++): boolean {
++  const policy = resolvePartitionDownloadPolicy(partition)
++  if (policy === undefined) return false
++  if (!itemUrl) return false
++  if (partition === COMMISSION_PERSISTENT_PARTITION) {
++    if (!isCommissionDownloadAllowed(pageUrl, itemUrl)) return false
++  } else {
++    if (!isBlankDownloadGuestUrl(pageUrl) && !matchesPolicyHttpsUrl(pageUrl, policy)) {
++      return false
++    }
++    if (!matchesPolicyItemUrl(itemUrl, policy)) return false
++  }
++  for (const hop of urlChain) {
++    if (hop && !matchesPolicyItemUrl(hop, policy)) return false
++  }
++  return true
++}
++
++function sanitizeDownloadFilename(rawName: string, fallback = 'export-file'): string {
 +  const cleaned = rawName.replace(/[\\/:\0\r\n]+/g, '_').replace(/^\.+/, '').trim()
-+  return cleaned.length > 0 && cleaned.length <= 180 ? cleaned : 'commission-export'
++  return cleaned.length > 0 && cleaned.length <= 180 ? cleaned : fallback
 +}
 +
 +const RECRUIT_PLATFORM_ROOT_DOMAINS: Readonly<Record<string, string>> = {
@@ -207,12 +394,14 @@ index c3f0b10e..299267e4 100644
  interface GuestLease {
    readonly owner: WebContents
    readonly partition: string
-@@ -16,12 +210,15 @@ interface GuestLease {
+@@ -16,12 +397,17 @@ interface GuestLease {
  export class DesktopBrowserGuests {
    private readonly partitions = new Map<string, string>()
    private readonly leases = new Map<DesktopBrowserLeaseId, GuestLease>()
 +  private readonly lockedPartitions = new Set<string>()
 +  private readonly partitionPopups = new Map<string, Set<BrowserWindow>>()
++  private readonly popupByWebContents = new WeakMap<WebContents, BrowserWindow>()
++  private readonly popupCommittedRealDoc = new WeakMap<WebContents, boolean>()
  
    /** @param hostUrl - current authenticated DSH Host, which guests cannot request. */
    constructor(private readonly hostUrl: () => string | undefined) {}
@@ -224,7 +413,7 @@ index c3f0b10e..299267e4 100644
     * @param owner - authenticated primary application WebContents.
     * @param workspace - workspace identity received over IPC.
     * @returns opaque lease and the partition approved for it.
-@@ -32,8 +229,10 @@ export class DesktopBrowserGuests {
+@@ -32,8 +418,10 @@ export class DesktopBrowserGuests {
      }
      let partition = this.partitions.get(workspace)
      if (partition === undefined) {
@@ -237,7 +426,7 @@ index c3f0b10e..299267e4 100644
        this.partitions.set(workspace, partition)
      }
      const lease = randomUUID() as DesktopBrowserLeaseId
-@@ -41,6 +240,133 @@ export class DesktopBrowserGuests {
+@@ -41,6 +429,133 @@ export class DesktopBrowserGuests {
      return { lease, partition }
    }
  
@@ -371,7 +560,7 @@ index c3f0b10e..299267e4 100644
    /**
     * Release only a lease issued to this application window; workspace storage survives.
     * @param owner - authenticated IPC sender.
-@@ -90,6 +416,11 @@ export class DesktopBrowserGuests {
+@@ -90,6 +605,11 @@ export class DesktopBrowserGuests {
          devTools: !app.isPackaged,
        })
        params.httpreferrer = ''
@@ -383,7 +572,7 @@ index c3f0b10e..299267e4 100644
      })
      owner.on('did-attach-webview', (_event, guest) => {
        let attachedLease: DesktopBrowserLeaseId | undefined
-@@ -105,17 +436,18 @@ export class DesktopBrowserGuests {
+@@ -105,17 +625,18 @@ export class DesktopBrowserGuests {
          }
          lease.guest = guest
          attachedLease = id
@@ -410,7 +599,7 @@ index c3f0b10e..299267e4 100644
        })
        guest.on('will-frame-navigate', (event) => {
          if (event.isMainFrame && !this.allowedNavigation(event.url)) event.preventDefault()
-@@ -127,8 +459,15 @@ export class DesktopBrowserGuests {
+@@ -127,8 +648,15 @@ export class DesktopBrowserGuests {
        guest.on('login', (event, _details, _authInfo, callback) => { event.preventDefault(); callback() })
      })
      const releaseAll = (): void => {
@@ -427,7 +616,7 @@ index c3f0b10e..299267e4 100644
        }
      }
      owner.on('did-start-navigation', (_event, _url, inPlace, mainFrame) => {
-@@ -138,12 +477,46 @@ export class DesktopBrowserGuests {
+@@ -138,12 +666,105 @@ export class DesktopBrowserGuests {
      owner.once('destroyed', releaseAll)
    }
  
@@ -442,17 +631,29 @@ index c3f0b10e..299267e4 100644
      browserSession.setDevicePermissionHandler(() => false)
      browserSession.setDisplayMediaRequestHandler((_request, callback) => { callback({}) })
 -    browserSession.on('will-download', (event) => { event.preventDefault() })
-+    if (partition === COMMISSION_PERSISTENT_PARTITION) {
++    const downloadPolicy = resolvePartitionDownloadPolicy(partition)
++    if (downloadPolicy !== undefined) {
 +      browserSession.on('will-download', (event, item, webContents) => {
-+        const pageUrl = typeof webContents?.getURL === 'function' ? webContents.getURL() : ''
-+        const itemUrl = typeof item?.getURL === 'function' ? item.getURL() : ''
-+        if (!isCommissionDownloadAllowed(pageUrl, itemUrl)) {
++        if (this.lockedPartitions.has(partition)) {
 +          event.preventDefault()
 +          return
 +        }
-+        const safeName = sanitizeDownloadFilename(
-+          typeof item?.getFilename === 'function' ? item.getFilename() : 'commission-export'
-+        )
++        const pageUrl = typeof webContents?.getURL === 'function' ? webContents.getURL() : ''
++        const itemUrl = typeof item?.getURL === 'function' ? item.getURL() : ''
++        const urlChain =
++          typeof (item as { getURLChain?: () => string[] })?.getURLChain === 'function'
++            ? (item as { getURLChain: () => string[] }).getURLChain()
++            : []
++        const rawFilename = typeof item?.getFilename === 'function' ? item.getFilename() : ''
++        if (
++          !isPartitionDownloadAllowed(partition, pageUrl, itemUrl, urlChain) ||
++          isBlockedDownloadFilename(rawFilename, itemUrl, urlChain) ||
++          this.isAnyDownloadUrlOnApplicationHost(itemUrl, urlChain)
++        ) {
++          event.preventDefault()
++          return
++        }
++        const safeName = sanitizeDownloadFilename(rawFilename, downloadPolicy.fallbackFilename)
 +        let defaultPath = safeName
 +        if (typeof app.getPath === 'function') {
 +          try {
@@ -464,10 +665,57 @@ index c3f0b10e..299267e4 100644
 +        }
 +        if (typeof item?.setSaveDialogOptions === 'function') {
 +          item.setSaveDialogOptions({
-+            title: '保存销售提成中台导出文件',
++            title: downloadPolicy.dialogTitle,
 +            defaultPath,
-+            buttonLabel: '保存'
++            buttonLabel: '保存',
 +          })
++        }
++
++        const isBlankGuest = isBlankDownloadGuestUrl(pageUrl)
++        // Branch A: Download initiated inside a managed <webview> lease -> notify renderer for seamless focus-return + blank sub-tab cleanup
++        const leaseMatch = this.findLeaseByGuest(webContents)
++        if (leaseMatch !== undefined && !leaseMatch.lease.owner.isDestroyed()) {
++          const startedPayload: DesktopBrowserDownloadStartedEvent = {
++            lease: leaseMatch.leaseId,
++            url: itemUrl,
++            filename: safeName,
++            isBlankGuest,
++          }
++          leaseMatch.lease.owner.send(DESKTOP_IPC.browserDownloadStarted, startedPayload)
++          if (typeof (item as { once?: unknown })?.once === 'function') {
++            item.once('done', (_doneEvent, state) => {
++              if (leaseMatch.lease.owner.isDestroyed()) return
++              const normalizedState: DesktopBrowserDownloadDoneEvent['state'] =
++                state === 'completed' || state === 'cancelled' || state === 'interrupted'
++                  ? state
++                  : 'interrupted'
++              const donePayload: DesktopBrowserDownloadDoneEvent = {
++                lease: leaseMatch.leaseId,
++                state: normalizedState,
++                isBlankGuest,
++              }
++              leaseMatch.lease.owner.send(DESKTOP_IPC.browserDownloadDone, donePayload)
++            })
++          }
++          return
++        }
++
++        // Branch B: Download initiated inside a blank child BrowserWindow popup -> hide immediately and destroy on done
++        const childPopup = webContents ? this.popupByWebContents.get(webContents) : undefined
++        const popupCommitted = webContents ? this.popupCommittedRealDoc.get(webContents) === true : false
++        if (childPopup !== undefined && isBlankGuest && !popupCommitted) {
++          try {
++            if (typeof childPopup.hide === 'function') childPopup.hide()
++          } catch {
++            // Ignore hide errors on closing popups
++          }
++          if (typeof (item as { once?: unknown })?.once === 'function') {
++            item.once('done', () => {
++              this.closePopupWindow(childPopup)
++            })
++          } else {
++            this.closePopupWindow(childPopup)
++          }
 +        }
 +      })
 +    } else {
@@ -476,7 +724,7 @@ index c3f0b10e..299267e4 100644
      browserSession.webRequest.onBeforeRequest((details, callback) => {
        const url = new URL(details.url)
        const network = ['http:', 'https:', 'ws:', 'wss:'].includes(url.protocol)
-@@ -153,6 +526,174 @@ export class DesktopBrowserGuests {
+@@ -153,6 +774,209 @@ export class DesktopBrowserGuests {
      })
    }
  
@@ -625,6 +873,16 @@ index c3f0b10e..299267e4 100644
 +      })
 +
 +      const childContents = childWindow.webContents
++      this.popupByWebContents.set(childContents, childWindow)
++      this.popupCommittedRealDoc.set(childContents, false)
++      const markChildCommitted = (navUrl?: string): void => {
++        const live = (typeof navUrl === 'string' && navUrl.trim()) || (typeof childContents.getURL === 'function' ? childContents.getURL() : '')
++        if (live && !isBlankDownloadGuestUrl(live)) {
++          this.popupCommittedRealDoc.set(childContents, true)
++        }
++      }
++      childContents.on('did-navigate', (_ev, url) => { markChildCommitted(url) })
++      childContents.on('did-finish-load', () => { markChildCommitted() })
 +      if (typeof childContents.setUserAgent === 'function') {
 +        const rawUa = typeof childContents.getUserAgent === 'function' ? childContents.getUserAgent() : ''
 +        childContents.setUserAgent(cleanRecruitUserAgent(rawUa))
@@ -648,10 +906,35 @@ index c3f0b10e..299267e4 100644
 +    })
 +  }
 +
++  private findLeaseByGuest(
++    webContents: WebContents | undefined,
++  ): { readonly leaseId: DesktopBrowserLeaseId; readonly lease: GuestLease } | undefined {
++    if (webContents === undefined) return undefined
++    for (const [leaseId, lease] of this.leases.entries()) {
++      if (lease.guest === webContents) {
++        return { leaseId, lease }
++      }
++    }
++    return undefined
++  }
++
++  private isAnyDownloadUrlOnApplicationHost(itemUrl: string, urlChain: readonly string[]): boolean {
++    for (const raw of [itemUrl, ...urlChain]) {
++      if (!raw) continue
++      const inner = /^blob:/i.test(raw) ? raw.slice(5) : raw
++      try {
++        if (this.isApplicationHost(new URL(inner))) return true
++      } catch {
++        return true
++      }
++    }
++    return false
++  }
++
    private allowedNavigation(value: string): boolean {
      if (!URL.canParse(value)) return false
      const url = new URL(value)
-@@ -160,6 +701,16 @@ export class DesktopBrowserGuests {
+@@ -160,6 +984,16 @@ export class DesktopBrowserGuests {
        && !this.isApplicationHost(url)
    }
  
@@ -669,10 +952,10 @@ index c3f0b10e..299267e4 100644
      const value = this.hostUrl()
      if (value === undefined) return false
 diff --git a/apps/desktop/src/ipc.ts b/apps/desktop/src/ipc.ts
-index d763e90f..7c685c58 100644
+index d763e90f..c6af7649 100644
 --- a/apps/desktop/src/ipc.ts
 +++ b/apps/desktop/src/ipc.ts
-@@ -26,6 +26,9 @@ export const DESKTOP_IPC = {
+@@ -26,7 +26,12 @@ export const DESKTOP_IPC = {
    bootFailed: 'dsh-desktop:boot-failed',
    browserAcquire: 'dsh-desktop:browser-acquire',
    browserRelease: 'dsh-desktop:browser-release',
@@ -680,8 +963,11 @@ index d763e90f..7c685c58 100644
 +  browserClearPartition: 'dsh-desktop:browser-clear-partition',
 +  browserSetPartitionLocked: 'dsh-desktop:browser-set-partition-locked',
    browserOpenRequested: 'dsh-desktop:browser-open-requested',
++  browserDownloadStarted: 'dsh-desktop:browser-download-started',
++  browserDownloadDone: 'dsh-desktop:browser-download-done',
    directoryPick: 'dsh-desktop:directory-pick',
    fileDragPrepare: 'dsh-desktop:file-drag-prepare',
+   fileDragCancel: 'dsh-desktop:file-drag-cancel',
 diff --git a/apps/desktop/src/main.ts b/apps/desktop/src/main.ts
 index 8453e33d..ed79efa7 100644
 --- a/apps/desktop/src/main.ts
@@ -755,22 +1041,80 @@ index 8453e33d..ed79efa7 100644
    session.defaultSession.webRequest.onBeforeSendHeaders({ urls: ['ws://127.0.0.1/*', 'wss://127.0.0.1/*'] }, (details, callback) => {
      if (hostUrl === undefined || hostCookie === undefined || details.webContentsId !== mainWindow?.webContents.id) {
 diff --git a/apps/desktop/src/preload-browser.ts b/apps/desktop/src/preload-browser.ts
-index fadf2f1c..00a23be7 100644
+index fadf2f1c..11faa3d0 100644
 --- a/apps/desktop/src/preload-browser.ts
 +++ b/apps/desktop/src/preload-browser.ts
-@@ -1,6 +1,10 @@
+@@ -1,11 +1,25 @@
  /** Lease-scoped browser operations and one main-process event subscription per window. */
  import { ipcRenderer } from 'electron'
 -import type { DesktopBrowserBridge, DesktopBrowserLeaseId } from '@deepseek-ai/dsh-client-ui-sidebar-browser/types'
 +import type {
 +  DesktopBrowserBridge,
++  DesktopBrowserDownloadDoneEvent,
++  DesktopBrowserDownloadStartedEvent,
 +  DesktopBrowserLeaseId,
 +  DesktopBrowserSessionSnapshot,
 +} from '@deepseek-ai/dsh-client-ui-sidebar-browser/types'
  import { DESKTOP_IPC } from './ipc.ts'
  
  /** @returns browser operations that expose neither IPC nor Electron objects. */
-@@ -19,6 +23,11 @@ export function createDesktopBrowserBridge(): DesktopBrowserBridge {
+ export function createDesktopBrowserBridge(): DesktopBrowserBridge {
+   const listeners = new Map<DesktopBrowserLeaseId, Set<(url: string) => void>>()
++  const downloadStartListeners = new Map<
++    DesktopBrowserLeaseId,
++    Set<(event: DesktopBrowserDownloadStartedEvent) => void>
++  >()
++  const downloadDoneListeners = new Map<
++    DesktopBrowserLeaseId,
++    Set<(event: DesktopBrowserDownloadDoneEvent) => void>
++  >()
+   ipcRenderer.on(DESKTOP_IPC.browserOpenRequested, (_event, request: unknown) => {
+     if (typeof request !== 'object' || request === null || !('lease' in request) || !('url' in request)
+       || typeof request.lease !== 'string' || typeof request.url !== 'string') return
+@@ -16,9 +30,54 @@ export function createDesktopBrowserBridge(): DesktopBrowserBridge {
+       catch (error) { console.error('Desktop browser link handler failed', error) }
+     }
+   })
++  ipcRenderer.on(DESKTOP_IPC.browserDownloadStarted, (_event, payload: unknown) => {
++    if (
++      typeof payload !== 'object' ||
++      payload === null ||
++      !('lease' in payload) ||
++      !('url' in payload) ||
++      !('filename' in payload) ||
++      !('isBlankGuest' in payload) ||
++      typeof payload.lease !== 'string' ||
++      typeof payload.url !== 'string' ||
++      typeof payload.filename !== 'string' ||
++      typeof payload.isBlankGuest !== 'boolean'
++    ) return
++    const typed = payload as DesktopBrowserDownloadStartedEvent
++    const callbacks = downloadStartListeners.get(typed.lease)
++    if (callbacks === undefined) return
++    for (const callback of [...callbacks]) {
++      try { callback(typed) }
++      catch (error) { console.error('Desktop browser download-started handler failed', error) }
++    }
++  })
++  ipcRenderer.on(DESKTOP_IPC.browserDownloadDone, (_event, payload: unknown) => {
++    if (
++      typeof payload !== 'object' ||
++      payload === null ||
++      !('lease' in payload) ||
++      !('state' in payload) ||
++      !('isBlankGuest' in payload) ||
++      typeof payload.lease !== 'string' ||
++      typeof payload.isBlankGuest !== 'boolean' ||
++      (payload.state !== 'completed' && payload.state !== 'cancelled' && payload.state !== 'interrupted')
++    ) return
++    const typed = payload as DesktopBrowserDownloadDoneEvent
++    const callbacks = downloadDoneListeners.get(typed.lease)
++    if (callbacks === undefined) return
++    for (const callback of [...callbacks]) {
++      try { callback(typed) }
++      catch (error) { console.error('Desktop browser download-done handler failed', error) }
++    }
++  })
    return {
      acquire: workspace => ipcRenderer.invoke(DESKTOP_IPC.browserAcquire, workspace) as ReturnType<DesktopBrowserBridge['acquire']>,
      release: lease => ipcRenderer.invoke(DESKTOP_IPC.browserRelease, lease) as Promise<void>,
@@ -782,12 +1126,40 @@ index fadf2f1c..00a23be7 100644
      onOpenRequested(lease, listener) {
        let callbacks = listeners.get(lease)
        if (callbacks === undefined) { callbacks = new Set(); listeners.set(lease, callbacks) }
+@@ -28,5 +87,27 @@ export function createDesktopBrowserBridge(): DesktopBrowserBridge {
+         if (callbacks.size === 0 && listeners.get(lease) === callbacks) listeners.delete(lease)
+       }
+     },
++    onDownloadStarted(lease, listener) {
++      let callbacks = downloadStartListeners.get(lease)
++      if (callbacks === undefined) { callbacks = new Set(); downloadStartListeners.set(lease, callbacks) }
++      callbacks.add(listener)
++      return () => {
++        callbacks.delete(listener)
++        if (callbacks.size === 0 && downloadStartListeners.get(lease) === callbacks) {
++          downloadStartListeners.delete(lease)
++        }
++      }
++    },
++    onDownloadDone(lease, listener) {
++      let callbacks = downloadDoneListeners.get(lease)
++      if (callbacks === undefined) { callbacks = new Set(); downloadDoneListeners.set(lease, callbacks) }
++      callbacks.add(listener)
++      return () => {
++        callbacks.delete(listener)
++        if (callbacks.size === 0 && downloadDoneListeners.get(lease) === callbacks) {
++          downloadDoneListeners.delete(lease)
++        }
++      }
++    },
+   }
+ }
 diff --git a/apps/desktop/tests/browser-guests.spec.ts b/apps/desktop/tests/browser-guests.spec.ts
 new file mode 100644
-index 00000000..35899b24
+index 00000000..d1c0a93c
 --- /dev/null
 +++ b/apps/desktop/tests/browser-guests.spec.ts
-@@ -0,0 +1,729 @@
+@@ -0,0 +1,895 @@
 +import { EventEmitter } from 'node:events'
 +import { readFileSync } from 'node:fs'
 +import { resolve } from 'node:path'
@@ -874,7 +1246,10 @@ index 00000000..35899b24
 +const {
 +  DesktopBrowserGuests,
 +  cleanRecruitUserAgent,
++  isBlankDownloadGuestUrl,
++  isBlockedDownloadFilename,
 +  isCommissionDownloadAllowed,
++  isPartitionDownloadAllowed,
 +  resolveRecruitSnapshotDomain,
 +} = await import('../src/browser-guests.ts')
 +const { createDesktopBrowserBridge } = await import('../src/preload-browser.ts')
@@ -1095,6 +1470,8 @@ index 00000000..35899b24
 +    expect(Object.keys(bridge).sort()).toEqual([
 +      'acquire',
 +      'clearPartition',
++      'onDownloadDone',
++      'onDownloadStarted',
 +      'onOpenRequested',
 +      'readSessionSnapshot',
 +      'release',
@@ -1177,13 +1554,174 @@ index 00000000..35899b24
 +    expect(denyEv.preventDefault).toHaveBeenCalledTimes(1)
 +    expect(denyItem.setSaveDialogOptions).not.toHaveBeenCalled()
 +
-+    // Recruiting partitions MUST continue to unconditionally block all downloads
-+    guests.acquire(owner, 'persist:dsh-recruit-zhiyu')
-+    const zhiyuSession = sessions.get('persist:dsh-recruit-zhiyu')!
-+    const zhiyuDownloadCall = zhiyuSession.on.mock.calls.find(c => c[0] === 'will-download')
-+    const zhiyuEv = { preventDefault: vi.fn() }
-+    ;(zhiyuDownloadCall![1] as (ev: { preventDefault: () => void }) => void)(zhiyuEv)
-+    expect(zhiyuEv.preventDefault).toHaveBeenCalledTimes(1)
++    // Ephemeral non-whitelisted partitions MUST continue to unconditionally block all downloads
++    const ephemeral = guests.acquire(owner, 'workspace-ephemeral')
++    const ephemeralSession = sessions.get(ephemeral.partition)!
++    const ephemeralDownloadCall = ephemeralSession.on.mock.calls.find(c => c[0] === 'will-download')
++    const ephemeralEv = { preventDefault: vi.fn() }
++    ;(ephemeralDownloadCall![1] as (ev: { preventDefault: () => void }) => void)(ephemeralEv)
++    expect(ephemeralEv.preventDefault).toHaveBeenCalledTimes(1)
++  })
++
++  it('enforces strict per-partition will-download allowlist across all 7 embedded partitions + multi-account slots, blank about:blank#<lease> guests, redirect chains, executable blocklist, and AI lock', () => {
++    expect(isBlankDownloadGuestUrl('')).toBe(true)
++    expect(isBlankDownloadGuestUrl('about:blank')).toBe(true)
++    expect(isBlankDownloadGuestUrl('about:blank#lease-1234')).toBe(true)
++    expect(isBlankDownloadGuestUrl('https://lpt.liepin.com/resume/1')).toBe(false)
++
++    // Executable/installer extensions blocked across both filename & item URL
++    for (const bad of ['payload.dmg', 'install.pkg', 'run.sh', 'script.mjs', 'tool.exe', 'evil.App', 'cfg.mobileconfig']) {
++      expect(isBlockedDownloadFilename(bad, 'https://tdoss.liepin.com/o/file')).toBe(true)
++    }
++    expect(isBlockedDownloadFilename('resume.pdf', 'https://tdoss.liepin.com/o/malware.dmg')).toBe(true)
++    expect(isBlockedDownloadFilename('候选人简历.pdf', 'https://tdoss.liepin.com/o/8QovBu123?download=1')).toBe(false)
++    expect(isBlockedDownloadFilename('候选人简历.docx', 'https://tdoss.liepin.com/o/8QovBu123?download=1')).toBe(false)
++
++    // Allowlist across all 7 partitions + multi-account slots (including blank about:blank#<lease> landing tab!)
++    const allowedCases: Array<[string, string, string, string[]?]> = [
++      ['persist:dsh-recruit-liepin', 'about:blank#sub-lease-1', 'https://tdoss.liepin.com/o/8QovBu123?sign=abc&download=1'],
++      ['persist:dsh-recruit-liepin-slot-2', 'https://lpt.liepin.com/resume/show', 'https://tdoss.liepin.com/o/8QovBu123&download=1'],
++      ['persist:dsh-recruit-liepin', 'https://lpt.liepin.com/resume/show', 'blob:https://lpt.liepin.com/uuid-1'],
++      ['persist:dsh-recruit-boss', 'https://www.zhipin.com/web/chat/index', 'https://m.zhipin.com/wflow/zpgeek/download/preview4boss?encryptParam=x'],
++      ['persist:dsh-recruit-boss-chenfan', 'about:blank#slot', 'https://img.bosszhipin.com/files/resume.pdf'],
++      ['persist:dsh-recruit-zhilian', 'https://rd6.zhaopin.com/app/im', 'https://file.zhaopin.cn/resume/1.pdf'],
++      ['persist:dsh-recruit-zhilian-hr-2', 'about:blank#s2', 'https://rd6.zhaopin.com/api/export.docx'],
++      ['persist:dsh-recruit-51job', 'https://ehire.51job.com/im', 'https://ehirej.51job.com/resumeattach/file?id=1'],
++      ['persist:dsh-recruit-51job-east', 'about:blank#s3', 'https://fccdn.51jobcdn.com/resume/1.pdf'],
++      ['persist:dsh-recruit-beisen', 'https://cloud.italent.cn/recruit', 'https://cdn.beisencdn.com/export/list.xlsx'],
++      ['persist:dsh-recruit-zhiyu', 'https://zhiyu.ciqtek.com/batch/1', 'https://zhiyu.ciqtek.com/api/export/1.pdf'],
++      ['persist:dsh-recruit-zhiyu', 'https://zhiyu.ciqtek.com/batch/1', 'blob:https://zhiyu.ciqtek.com/uuid-2'],
++    ]
++    for (const [partition, pageUrl, itemUrl, chain] of allowedCases) {
++      expect(isPartitionDownloadAllowed(partition, pageUrl, itemUrl, chain)).toBe(true)
++    }
++
++    // Cross-partition, 3rd-party, redirect-chain escape, credentialed, http:, and non-exact zhiyu host MUST be denied
++    const deniedCases: Array<[string, string, string, string[]?]> = [
++      ['persist:dsh-recruit-liepin', 'about:blank#sub', 'https://evil.example.com/resume.pdf'],
++      ['persist:dsh-recruit-liepin', 'https://lpt.liepin.com/resume', 'https://m.zhipin.com/resume.pdf'],
++      ['persist:dsh-recruit-liepin', 'https://evil.example.com/phish', 'https://tdoss.liepin.com/o/1.pdf'],
++      ['persist:dsh-recruit-liepin', 'about:blank#sub', 'https://tdoss.liepin.com/o/1.pdf', ['https://tdoss.liepin.com/o/1.pdf', 'https://evil.example.com/hop.pdf']],
++      ['persist:dsh-recruit-liepin', 'about:blank#sub', 'http://tdoss.liepin.com/o/1.pdf'],
++      ['persist:dsh-recruit-liepin', 'about:blank#sub', 'https://user:pass@tdoss.liepin.com/o/1.pdf'],
++      ['persist:dsh-recruit-zhiyu', 'https://zhiyu.ciqtek.com/', 'https://evil.zhiyu.ciqtek.com/1.pdf'],
++      ['persist:dsh-recruit-boss', 'https://www.zhipin.com/', 'blob:https://evil.example.com/1'],
++      ['workspace-ordinary', 'about:blank', 'https://tdoss.liepin.com/o/1.pdf'],
++    ]
++    for (const [partition, pageUrl, itemUrl, chain] of deniedCases) {
++      expect(isPartitionDownloadAllowed(partition, pageUrl, itemUrl, chain)).toBe(false)
++    }
++
++    // Live handler checks: Branch A (<webview> blank sub-tab IPC lifecycle) + AI lock + executable rejection + Branch B (blank popup auto-hide/close)
++    const guests = new DesktopBrowserGuests(() => 'http://127.0.0.1:3080')
++    const { owner, emitter, window } = createMockOwner()
++    guests.bind(window, () => () => {})
++
++    const liepinRes = guests.acquire(owner, 'persist:dsh-recruit-liepin')
++    const { guest: subGuest, emitter: subEmitter } = createMockGuest(`about:blank#${liepinRes.lease}`)
++    emitter.emit('did-attach-webview', {}, subGuest)
++    subEmitter.emit('dom-ready')
++
++    const liepinSession = sessions.get('persist:dsh-recruit-liepin')!
++    const willDownloadCall = liepinSession.on.mock.calls.find(c => c[0] === 'will-download')
++    expect(willDownloadCall).toBeDefined()
++    const handler = willDownloadCall![1] as (
++      ev: { preventDefault: () => void },
++      item: EventEmitter & { getURL: () => string; getURLChain: () => string[]; getFilename: () => string; setSaveDialogOptions: (opts: unknown) => void },
++      wc: WebContents,
++    ) => void
++
++    // 1. Blank sub-tab download from tdoss.liepin.com -> allowed, Save dialog set, emits started & done IPC
++    const ev1 = { preventDefault: vi.fn() }
++    const item1 = Object.assign(new EventEmitter(), {
++      getURL: () => 'https://tdoss.liepin.com/o/8QovBu123?sign=x&download=1',
++      getURLChain: () => ['https://tdoss.liepin.com/o/8QovBu123?sign=x&download=1'],
++      getFilename: () => '候选人在线简历.pdf',
++      setSaveDialogOptions: vi.fn(),
++    })
++    handler(ev1, item1, subGuest)
++    expect(ev1.preventDefault).not.toHaveBeenCalled()
++    expect(item1.setSaveDialogOptions).toHaveBeenCalledWith(expect.objectContaining({ title: '保存猎聘导出文件' }))
++    expect(owner.send).toHaveBeenCalledWith(DESKTOP_IPC.browserDownloadStarted, {
++      lease: liepinRes.lease,
++      url: 'https://tdoss.liepin.com/o/8QovBu123?sign=x&download=1',
++      filename: '候选人在线简历.pdf',
++      isBlankGuest: true,
++    })
++    item1.emit('done', {}, 'completed')
++    expect(owner.send).toHaveBeenCalledWith(DESKTOP_IPC.browserDownloadDone, {
++      lease: liepinRes.lease,
++      state: 'completed',
++      isBlankGuest: true,
++    })
++
++    // 2. Blocked executable extension (.dmg) even on tdoss.liepin.com -> denied
++    const evDmg = { preventDefault: vi.fn() }
++    const itemDmg = Object.assign(new EventEmitter(), {
++      getURL: () => 'https://tdoss.liepin.com/o/fake.dmg',
++      getURLChain: () => ['https://tdoss.liepin.com/o/fake.dmg'],
++      getFilename: () => 'fake.dmg',
++      setSaveDialogOptions: vi.fn(),
++    })
++    handler(evDmg, itemDmg, subGuest)
++    expect(evDmg.preventDefault).toHaveBeenCalledTimes(1)
++    expect(itemDmg.setSaveDialogOptions).not.toHaveBeenCalled()
++
++    // 3. AI locked partition -> denied even for valid tdoss PDF
++    guests.setPartitionLocked(owner, 'persist:dsh-recruit-liepin', true)
++    const evLocked = { preventDefault: vi.fn() }
++    handler(evLocked, item1, subGuest)
++    expect(evLocked.preventDefault).toHaveBeenCalledTimes(1)
++    guests.setPartitionLocked(owner, 'persist:dsh-recruit-liepin', false)
++
++    // 4. Branch B: Blank child BrowserWindow popup -> hide immediately on start, destroy on done
++    const childContents = createMockGuest('about:blank')
++    let popupClosed = false
++    const popupWin = Object.assign(new EventEmitter(), {
++      webContents: childContents.guest,
++      hide: vi.fn(),
++      isDestroyed: vi.fn(() => popupClosed),
++      destroy: vi.fn(() => { popupClosed = true; popupWin.emit('closed') }),
++      close: vi.fn(() => { popupClosed = true; popupWin.emit('closed') }),
++    })
++    subEmitter.emit('did-create-window', popupWin as unknown as BrowserWindow)
++    const evPop = { preventDefault: vi.fn() }
++    const itemPop = Object.assign(new EventEmitter(), {
++      getURL: () => 'https://tdoss.liepin.com/o/8QovBu999?download=1',
++      getURLChain: () => ['https://tdoss.liepin.com/o/8QovBu999?download=1'],
++      getFilename: () => '导出.docx',
++      setSaveDialogOptions: vi.fn(),
++    })
++    handler(evPop, itemPop, childContents.guest)
++    expect(evPop.preventDefault).not.toHaveBeenCalled()
++    expect(popupWin.hide).toHaveBeenCalledTimes(1)
++    expect(popupWin.destroy).not.toHaveBeenCalled()
++    itemPop.emit('done', {}, 'completed')
++    expect(popupWin.destroy).toHaveBeenCalledTimes(1)
++
++    // 5. Non-blank child BrowserWindow popup (already navigated to real HTML page) -> NOT hidden or closed on download
++    const realChildContents = createMockGuest('https://lpt.liepin.com/resume/detail')
++    const realPopupWin = Object.assign(new EventEmitter(), {
++      webContents: realChildContents.guest,
++      hide: vi.fn(),
++      isDestroyed: vi.fn(() => false),
++      destroy: vi.fn(),
++      close: vi.fn(),
++    })
++    subEmitter.emit('did-create-window', realPopupWin as unknown as BrowserWindow)
++    realChildContents.emitter.emit('did-navigate', {}, 'https://lpt.liepin.com/resume/detail')
++    const evRealPop = { preventDefault: vi.fn() }
++    const itemRealPop = Object.assign(new EventEmitter(), {
++      getURL: () => 'https://tdoss.liepin.com/o/8QovBu777?download=1',
++      getURLChain: () => ['https://tdoss.liepin.com/o/8QovBu777?download=1'],
++      getFilename: () => '导出.pdf',
++      setSaveDialogOptions: vi.fn(),
++    })
++    handler(evRealPop, itemRealPop, realChildContents.guest)
++    expect(evRealPop.preventDefault).not.toHaveBeenCalled()
++    expect(realPopupWin.hide).not.toHaveBeenCalled()
++    itemRealPop.emit('done', {}, 'completed')
++    expect(realPopupWin.destroy).not.toHaveBeenCalled()
 +  })
 +
 +  it('supports multi-account persistent slot partitions, dynamic snapshot domain resolution, and safe browserClearPartition guards', async () => {
@@ -1518,13 +2056,28 @@ index 00000000..35899b24
 +  })
 +})
 diff --git a/packages/client/ui-sidebar-browser/src/types.ts b/packages/client/ui-sidebar-browser/src/types.ts
-index 932211e1..f476d2a3 100644
+index 932211e1..f4d09114 100644
 --- a/packages/client/ui-sidebar-browser/src/types.ts
 +++ b/packages/client/ui-sidebar-browser/src/types.ts
-@@ -16,12 +16,66 @@ export interface DesktopBrowserOpenRequest {
+@@ -16,12 +16,91 @@ export interface DesktopBrowserOpenRequest {
    readonly url: string
  }
  
++/** Read-only notification when an allowed download starts in a guest lease. */
++export interface DesktopBrowserDownloadStartedEvent {
++  readonly lease: DesktopBrowserLeaseId
++  readonly url: string
++  readonly filename: string
++  readonly isBlankGuest: boolean
++}
++
++/** Read-only notification when a tracked guest download finishes, cancels, or is interrupted. */
++export interface DesktopBrowserDownloadDoneEvent {
++  readonly lease: DesktopBrowserLeaseId
++  readonly state: 'completed' | 'cancelled' | 'interrupted'
++  readonly isBlankGuest: boolean
++}
++
 +/** One read-only cookie entry captured from a controlled persistent recruiting partition. */
 +export interface DesktopBrowserSessionCookie {
 +  readonly name: string
@@ -1587,4 +2140,14 @@ index 932211e1..f476d2a3 100644
 +  setPartitionLocked?(partition: string, locked: boolean): Promise<void>
    /** @param lease - originating guest. @param listener - approved URL consumer. @returns unsubscribe callback. */
    onOpenRequested(lease: DesktopBrowserLeaseId, listener: (url: string) => void): () => void
++  /** @param lease - originating guest. @param listener - download start consumer. @returns unsubscribe callback. */
++  onDownloadStarted?(
++    lease: DesktopBrowserLeaseId,
++    listener: (event: DesktopBrowserDownloadStartedEvent) => void,
++  ): () => void
++  /** @param lease - originating guest. @param listener - download completion consumer. @returns unsubscribe callback. */
++  onDownloadDone?(
++    lease: DesktopBrowserLeaseId,
++    listener: (event: DesktopBrowserDownloadDoneEvent) => void,
++  ): () => void
  }

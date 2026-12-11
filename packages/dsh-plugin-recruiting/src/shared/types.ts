@@ -708,6 +708,37 @@ export interface TalentPoolEvaluationRecord {
   evaluatedAt: string
 }
 
+export type LiepinOnlineExportFormat = 'pdf' | 'word'
+
+export const DEFAULT_LIEPIN_ONLINE_EXPORT_FORMAT: LiepinOnlineExportFormat = 'pdf'
+
+export interface CandidateUnlockedContact {
+  phone?: string | null
+  email?: string | null
+  wechat?: string | null
+  phoneVerified?: boolean | null
+  emailVerified?: boolean | null
+  mobileType?: number | null
+  source: 'platform_online_resume'
+  capturedAt: string
+}
+
+export interface TalentPoolOnlineResumeExport {
+  kind: 'platform_online_export'
+  format: LiepinOnlineExportFormat
+  verified: boolean
+  filename: string | null
+  localPath: string | null
+  archivedPath: string | null
+  sha256: string | null
+  sizeBytes: number | null
+  mimeType: string | null
+  source: 'liepin_sphinx_generate_doc'
+  archivedAt: string | null
+  sourceResumeSha256: string | null
+  containsContactInfo?: boolean | null
+}
+
 export interface TalentPoolArchivedAttachment {
   kind: 'original_attachment' | 'none'
   verified: boolean
@@ -741,6 +772,12 @@ export interface OriginalResumeBaseInfo {
   workYears: string | null
   workStatus: string | null
   refreshDate: string | null
+  phone?: string | null
+  email?: string | null
+  wechat?: string | null
+  phoneVerified?: boolean | null
+  emailVerified?: boolean | null
+  mobileType?: number | null
 }
 
 export interface OriginalResumeJobWant {
@@ -883,6 +920,8 @@ export interface TalentPoolCandidateProfile {
   originalResumeSha256: string | null
   originalResumeCharCount: number | null
   originalResumeArchivedAt: string | null
+  unlockedContact?: CandidateUnlockedContact | null
+  onlineResumeExport?: TalentPoolOnlineResumeExport | null
   attachment: TalentPoolArchivedAttachment
   firstSeenAt: string
   lastEvaluatedAt: string
@@ -930,6 +969,10 @@ export interface TalentPoolIndexEntry {
   originalResumeSha256: string | null
   originalResumeCharCount: number | null
   originalResumeArchivedAt: string | null
+  /** Boolean-only contact presence flags (strictly zero plaintext PII in index.json / bulk lists). */
+  hasUnlockedPhone?: boolean
+  hasUnlockedEmail?: boolean
+  hasOnlineResumeExport?: boolean
   attachmentVerified: boolean
   attachmentFilename: string | null
   attachmentSha256: string | null

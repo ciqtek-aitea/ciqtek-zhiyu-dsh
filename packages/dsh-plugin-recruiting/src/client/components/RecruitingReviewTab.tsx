@@ -912,6 +912,33 @@ export function RecruitingReviewTab({
     return apiClient.getTalentPoolAttachmentUrl(activeCandidateUid)
   }, [activeCandidateUid, apiClient, demoRound])
 
+  const activeOnlineExportUrl = useMemo(() => {
+    if (!activeCandidateUid || !apiClient.getTalentPoolOnlineExportUrl || demoRound) return null
+    return apiClient.getTalentPoolOnlineExportUrl(activeCandidateUid)
+  }, [activeCandidateUid, apiClient, demoRound])
+
+  const handleExportOnlineResume = useCallback(
+    async (uid: string, format?: 'pdf' | 'word') => {
+      if (!apiClient.exportTalentPoolOnlineResume || demoRound) return null
+      const res = await apiClient.exportTalentPoolOnlineResume(uid, { format })
+      detailCacheRef.current.delete(uid)
+      setTalentDetail((prev) =>
+        prev && prev.profile.uid === uid
+          ? {
+              ...prev,
+              profile: {
+                ...prev.profile,
+                onlineResumeExport: res.onlineResumeExport
+              }
+            }
+          : prev
+      )
+      setTalentDetailRetryNonce((n) => n + 1)
+      return res.onlineResumeExport
+    },
+    [apiClient, demoRound]
+  )
+
   const effectivePromptItems = useMemo(
     () => (demoRound ? demoJobPrompts : jobPromptItems),
     [demoRound, demoJobPrompts, jobPromptItems]
@@ -1390,6 +1417,12 @@ export function RecruitingReviewTab({
             }
           }}
           attachmentDownloadUrl={activeAttachmentDownloadUrl}
+          onlineExportDownloadUrl={activeOnlineExportUrl}
+          onExportOnlineResume={
+            apiClient.exportTalentPoolOnlineResume && !demoRound
+              ? handleExportOnlineResume
+              : undefined
+          }
           onOpenInspector={handleOpenInspector}
           onCloseInspector={() => setInspectorOpen(false)}
           onChangeInspectorTab={setInspectorTab}

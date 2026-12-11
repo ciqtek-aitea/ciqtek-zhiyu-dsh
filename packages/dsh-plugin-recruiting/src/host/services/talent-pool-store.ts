@@ -9,7 +9,9 @@ import type {
   CandidateFollowUpHandle,
   CandidatePushState,
   CandidateResumeBlock,
+  CandidateUnlockedContact,
   HumanCalibrationVerdict,
+  LiepinOnlineExportFormat,
   OriginalResumeBaseInfo,
   OriginalResumeEduItem,
   OriginalResumeJobWant,
@@ -28,6 +30,7 @@ import type {
   TalentPoolIndexEntry,
   TalentPoolJobCount,
   TalentPoolListResponse,
+  TalentPoolOnlineResumeExport,
   TalentPoolStats,
   TalentPoolSyncResult
 } from '../../shared/types.js'
@@ -134,6 +137,33 @@ export interface ArchiveVerifiedOriginalAttachmentResult {
   greeted?: boolean
   greetedAt?: string | null
   hasOriginalResume?: boolean
+}
+
+export interface ArchiveOnlineResumeExportInput {
+  platform: PlatformId
+  uid: string
+  localPath: string
+  format: LiepinOnlineExportFormat
+  filename?: string | null
+  sourceResumeSha256?: string | null
+  containsContactInfo?: boolean | null
+  accountId?: string | null
+  accountLabel?: string | null
+}
+
+export interface ArchiveOnlineResumeExportResult {
+  uid: string
+  platform: PlatformId
+  onlineResumeExport: TalentPoolOnlineResumeExport
+}
+
+export interface ResolvedArchivedOnlineResumeExport {
+  filePath: string
+  filename: string
+  mimeType: string
+  sha256: string
+  sizeBytes: number
+  format: LiepinOnlineExportFormat
 }
 
 const KNOWN_PLATFORMS = new Set<PlatformId>(['liepin', 'boss', 'zhilian', '51job'])
@@ -682,12 +712,222 @@ function extractBrightRiskItems(raw: unknown): string[] {
   return out
 }
 
+export function extractUnmaskedPhone(...candidates: unknown[]): string | null {
+  for (const raw of candidates) {
+    const str = asNonEmptyString(raw)
+    if (!str || str.includes('*')) continue
+    const compact = str.replace(/[\s\u00a0-]+/g, '')
+    if (/^(?:\+?86)?1[3-9]\d{9}$/.test(compact)) {
+      return compact.replace(/^\+?86/, '')
+    }
+    if (/^0\d{2,3}\d{7,8}$/.test(compact)) {
+      return compact
+    }
+  }
+  return null
+}
+
+export function extractUnmaskedEmail(...candidates: unknown[]): string | null {
+  for (const raw of candidates) {
+    const str = asNonEmptyString(raw)
+    if (!str || str.length > 160 || str.includes('*') || /\s/.test(str)) continue
+    if (/^[^\s@*]+@[^\s@*]+\.[a-zA-Z]{2,}$/.test(str)) {
+      return str
+    }
+  }
+  return null
+}
+
+export function extractUnmaskedWechat(...candidates: unknown[]): string | null {
+  for (const raw of candidates) {
+    const str = asNonEmptyString(raw)
+    if (!str || str.length < 4 || str.length > 64 || str.includes('*') || /\s/.test(str)) continue
+    if (/^(?:未填写|未知|保密|暂无|无|none|null|n\/a)$/i.test(str)) continue
+    return str
+  }
+  return null
+}
+
+function parseOptionalBooleanFlag(value: unknown): boolean | null {
+  if (typeof value === 'boolean') return value
+  if (value === 1 || value === '1' || value === 'true') return true
+  if (value === 0 || value === '0' || value === 'false') return false
+  return null
+}
+
+function parseOptionalInt(value: unknown): number | null {
+  if (typeof value === 'number' && Number.isInteger(value)) return value
+  if (typeof value === 'string' && /^-?\d+$/.test(value.trim())) {
+    const n = Number(value.trim())
+    return Number.isSafeInteger(n) ? n : null
+  }
+  return null
+}
+
+function deriveUnlockedContactFromBaseInfo(
+  baseInfo: OriginalResumeBaseInfo | null | undefined,
+  capturedAt: string
+): CandidateUnlockedContact | null {
+  if (!baseInfo) return null
+  const phone = extractUnmaskedPhone(baseInfo.phone)
+  const email = extractUnmaskedEmail(baseInfo.email)
+  const wechat = extractUnmaskedWechat(baseInfo.wechat)
+  if (!phone && !email && !wechat) return null
+  return {
+    ...(phone ? { phone } : {}),
+    ...(email ? { email } : {}),
+    ...(wechat ? { wechat } : {}),
+    ...(baseInfo.phoneVerified !== undefined && baseInfo.phoneVerified !== null
+      ? { phoneVerified: baseInfo.phoneVerified }
+      : {}),
+    ...(baseInfo.emailVerified !== undefined && baseInfo.emailVerified !== null
+      ? { emailVerified: baseInfo.emailVerified }
+      : {}),
+    ...(baseInfo.mobileType !== undefined && baseInfo.mobileType !== null
+      ? { mobileType: baseInfo.mobileType }
+      : {}),
+    source: 'platform_online_resume',
+    capturedAt
+  }
+}
+
+function mergeUnlockedContact(
+  existing: CandidateUnlockedContact | null | undefined,
+  incoming: CandidateUnlockedContact | null | undefined
+): CandidateUnlockedContact | null {
+  if (!existing && !incoming) return null
+  const phone = extractUnmaskedPhone(incoming?.phone, existing?.phone)
+  const email = extractUnmaskedEmail(incoming?.email, existing?.email)
+  const wechat = extractUnmaskedWechat(incoming?.wechat, existing?.wechat)
+  if (!phone && !email && !wechat) return null
+  return {
+    ...(phone ? { phone } : {}),
+    ...(email ? { email } : {}),
+    ...(wechat ? { wechat } : {}),
+    ...(incoming?.phoneVerified !== undefined
+      ? { phoneVerified: incoming.phoneVerified }
+      : existing?.phoneVerified !== undefined
+        ? { phoneVerified: existing.phoneVerified }
+        : {}),
+    ...(incoming?.emailVerified !== undefined
+      ? { emailVerified: incoming.emailVerified }
+      : existing?.emailVerified !== undefined
+        ? { emailVerified: existing.emailVerified }
+        : {}),
+    ...(incoming?.mobileType !== undefined
+      ? { mobileType: incoming.mobileType }
+      : existing?.mobileType !== undefined
+        ? { mobileType: existing.mobileType }
+        : {}),
+    source: 'platform_online_resume',
+    capturedAt: incoming?.capturedAt ?? existing?.capturedAt ?? new Date().toISOString()
+  }
+}
+
+function extractRawContactPatch(
+  platform: PlatformId,
+  resumeDetailVo: Record<string, unknown> | null | undefined
+): Partial<OriginalResumeBaseInfo> | null {
+  if (!resumeDetailVo) return null
+  if (platform === 'liepin') {
+    const baseObj = asRecord(resumeDetailVo.baseInfo)
+    if (!baseObj) return null
+    const mobileType = parseOptionalInt(baseObj.mobileType)
+    const allowMobile = mobileType === 3 || (mobileType !== 0 && mobileType !== 1 && mobileType !== 2)
+    const phone = allowMobile ? extractUnmaskedPhone(baseObj.realMobile, baseObj.mobile) : null
+    const email = extractUnmaskedEmail(baseObj.email)
+    const phoneVerified = parseOptionalBooleanFlag(baseObj.verifyMobile)
+    const emailVerified = parseOptionalBooleanFlag(baseObj.verifyEmail)
+    if (!phone && !email && mobileType === null && phoneVerified === null && emailVerified === null) {
+      return null
+    }
+    return {
+      ...(phone ? { phone } : {}),
+      ...(email ? { email } : {}),
+      ...(phoneVerified !== null ? { phoneVerified } : {}),
+      ...(emailVerified !== null ? { emailVerified } : {}),
+      ...(mobileType !== null ? { mobileType } : {})
+    }
+  }
+  const responseObj = asRecord(resumeDetailVo.response)
+  const responseData = asRecord(responseObj?.data) ?? asRecord(resumeDetailVo.data) ?? resumeDetailVo
+  const userObj = asRecord(responseData?.user) ?? asRecord(resumeDetailVo.user)
+  const resumeObj = asRecord(responseData?.resume) ?? asRecord(resumeDetailVo.resume) ?? responseData
+  const baseSource =
+    asRecord(resumeObj?.baseInfo) ??
+    asRecord(resumeObj?.geekBaseInfo) ??
+    asRecord(resumeObj?.userInfo) ??
+    resumeObj
+  const phone = extractUnmaskedPhone(
+    userObj?.phone,
+    userObj?.mobile,
+    baseSource?.phone,
+    baseSource?.mobile,
+    baseSource?.mobilephone,
+    resumeObj?.phone,
+    resumeObj?.mobile,
+    responseData?.phone,
+    responseData?.mobile
+  )
+  const email = extractUnmaskedEmail(
+    userObj?.email,
+    baseSource?.email,
+    resumeObj?.email,
+    responseData?.email
+  )
+  const wechat = extractUnmaskedWechat(
+    userObj?.wechat,
+    userObj?.weixin,
+    baseSource?.wechat,
+    baseSource?.weixin,
+    resumeObj?.wechat,
+    resumeObj?.weixin
+  )
+  const phoneVerified = parseOptionalBooleanFlag(userObj?.unlockedPhone ?? baseSource?.phoneVerified)
+  if (!phone && !email && !wechat && phoneVerified === null) return null
+  return {
+    ...(phone ? { phone } : {}),
+    ...(email ? { email } : {}),
+    ...(wechat ? { wechat } : {}),
+    ...(phoneVerified !== null ? { phoneVerified } : {})
+  }
+}
+
+export function needsUnlockedOnlineResumeRefresh(detail: TalentPoolCandidateDetail | null): boolean {
+  if (!detail?.originalResume) return true
+  if (detail.profile.platform !== 'liepin') return false
+  const contact =
+    detail.profile.unlockedContact ??
+    deriveUnlockedContactFromBaseInfo(
+      detail.originalResume.structured.baseInfo,
+      detail.originalResume.archivedAt
+    )
+  const hasPhone = Boolean(extractUnmaskedPhone(contact?.phone))
+  const hasEmail = Boolean(extractUnmaskedEmail(contact?.email))
+  const mobileType =
+    contact?.mobileType ??
+    detail.originalResume.structured.baseInfo.mobileType ??
+    parseOptionalInt(asRecord(detail.originalResume.resumeDetailVo?.baseInfo)?.mobileType)
+  if (mobileType === 3) return false
+  if (hasPhone && hasEmail) return false
+  return true
+}
+
 export function extractStructuredOriginalResume(
   resumeDetailVo: Record<string, unknown> | null,
   intentionVo: Record<string, unknown> | null,
   resumeBrightRiskVo: Record<string, unknown> | null
 ): OriginalResumeStructured {
   const baseObj = asRecord(resumeDetailVo?.baseInfo)
+  const mobileType = parseOptionalInt(baseObj?.mobileType)
+  const allowLiepinMobile =
+    mobileType === 3 || (mobileType !== 0 && mobileType !== 1 && mobileType !== 2)
+  const phone = allowLiepinMobile
+    ? extractUnmaskedPhone(baseObj?.realMobile, baseObj?.mobile)
+    : null
+  const email = extractUnmaskedEmail(baseObj?.email)
+  const phoneVerified = parseOptionalBooleanFlag(baseObj?.verifyMobile)
+  const emailVerified = parseOptionalBooleanFlag(baseObj?.verifyEmail)
   const baseInfo: OriginalResumeBaseInfo = {
     name: asNonEmptyString(baseObj?.name),
     sex: asNonEmptyString(baseObj?.sexName),
@@ -699,7 +939,12 @@ export function extractStructuredOriginalResume(
     salary: asNonEmptyString(baseObj?.salaryShow),
     workYears: asNonEmptyString(baseObj?.workYearsDescr),
     workStatus: asNonEmptyString(baseObj?.workStatusName),
-    refreshDate: asNonEmptyString(resumeDetailVo?.refreshDate)
+    refreshDate: asNonEmptyString(resumeDetailVo?.refreshDate),
+    ...(phone ? { phone } : {}),
+    ...(email ? { email } : {}),
+    ...(phoneVerified !== null ? { phoneVerified } : {}),
+    ...(emailVerified !== null ? { emailVerified } : {}),
+    ...(mobileType !== null ? { mobileType } : {})
   }
 
   const jobWants: OriginalResumeJobWant[] = []
@@ -1249,6 +1494,12 @@ function buildIndexEntryFromProfile(
     originalResumeSha256: profile.originalResumeSha256,
     originalResumeCharCount: profile.originalResumeCharCount,
     originalResumeArchivedAt: profile.originalResumeArchivedAt,
+    hasUnlockedPhone: Boolean(extractUnmaskedPhone(profile.unlockedContact?.phone)),
+    hasUnlockedEmail: Boolean(extractUnmaskedEmail(profile.unlockedContact?.email)),
+    hasOnlineResumeExport: Boolean(
+      profile.onlineResumeExport?.kind === 'platform_online_export' &&
+        profile.onlineResumeExport.verified === true
+    ),
     attachmentVerified:
       profile.attachment.kind === 'original_attachment' && profile.attachment.verified,
     attachmentFilename: profile.attachment.filename,
@@ -1659,6 +1910,35 @@ function extractGenericPlatformResume(
     asNonEmptyString(baseSource?.advantage) ??
     null
 
+  const genericPhone = extractUnmaskedPhone(
+    userObj?.phone,
+    userObj?.mobile,
+    baseSource?.phone,
+    baseSource?.mobile,
+    baseSource?.mobilephone,
+    detailObj?.phone,
+    detailObj?.mobile,
+    responseData?.phone,
+    responseData?.mobile
+  )
+  const genericEmail = extractUnmaskedEmail(
+    userObj?.email,
+    baseSource?.email,
+    detailObj?.email,
+    responseData?.email
+  )
+  const genericWechat = extractUnmaskedWechat(
+    userObj?.wechat,
+    userObj?.weixin,
+    baseSource?.wechat,
+    baseSource?.weixin,
+    detailObj?.wechat,
+    detailObj?.weixin
+  )
+  const genericPhoneVerified = parseOptionalBooleanFlag(
+    userObj?.unlockedPhone ?? baseSource?.phoneVerified
+  )
+
   const structured: OriginalResumeStructured = {
     baseInfo: {
       name,
@@ -1686,7 +1966,11 @@ function extractGenericPlatformResume(
         asNonEmptyString(baseSource?.applyStatusDesc) ??
         asNonEmptyString(detailObj?.careerStateLabel),
       refreshDate:
-        formatEpochOrDatePoint(detailObj?.refreshDate ?? detailObj?.updatedAt ?? detailObj?.modifyTime, false)
+        formatEpochOrDatePoint(detailObj?.refreshDate ?? detailObj?.updatedAt ?? detailObj?.modifyTime, false),
+      ...(genericPhone ? { phone: genericPhone } : {}),
+      ...(genericEmail ? { email: genericEmail } : {}),
+      ...(genericWechat ? { wechat: genericWechat } : {}),
+      ...(genericPhoneVerified !== null ? { phoneVerified: genericPhoneVerified } : {})
     },
     jobWants,
     eduExperiences,
@@ -2637,6 +2921,11 @@ export class TalentPoolStore {
       mergeContactMeta(inferredContactMeta, meta.contactMeta)
     )
     const metaJobTitle = asNonEmptyString(meta.jobTitle)
+    const derivedUnlockedContact = deriveUnlockedContactFromBaseInfo(structured.baseInfo, archivedAt)
+    const mergedUnlockedContact = mergeUnlockedContact(
+      mergeUnlockedContact(stubProfile?.unlockedContact, existingProfile?.unlockedContact),
+      derivedUnlockedContact
+    )
     let profile: TalentPoolCandidateProfile = existingProfile
       ? {
           ...existingProfile,
@@ -2665,6 +2954,7 @@ export class TalentPoolStore {
           latestJobTitle: existingProfile.latestJobTitle ?? metaJobTitle ?? null,
           sourcingChannel: resolvedSourcingChannel,
           ...(mergedContactMeta ? { contactMeta: mergedContactMeta } : {}),
+          ...(mergedUnlockedContact ? { unlockedContact: mergedUnlockedContact } : {}),
           hasOriginalResume: true,
           originalResumeSha256: responseSha256,
           originalResumeCharCount: fullText.length,
@@ -2697,6 +2987,7 @@ export class TalentPoolStore {
           latestDraftReason: null,
           sourcingChannel: resolvedSourcingChannel,
           ...(mergedContactMeta ? { contactMeta: mergedContactMeta } : {}),
+          ...(mergedUnlockedContact ? { unlockedContact: mergedUnlockedContact } : {}),
           latestPushState: null,
           evaluationCount: 0,
           evaluations: [],
@@ -2861,6 +3152,14 @@ export class TalentPoolStore {
       ...(canonical.contactMeta || stub.contactMeta
         ? { contactMeta: mergeContactMeta(stub.contactMeta, canonical.contactMeta) }
         : {}),
+      ...(canonical.unlockedContact || stub.unlockedContact
+        ? { unlockedContact: mergeUnlockedContact(stub.unlockedContact, canonical.unlockedContact) }
+        : {}),
+      ...(canonical.onlineResumeExport?.verified
+        ? { onlineResumeExport: canonical.onlineResumeExport }
+        : stub.onlineResumeExport?.verified
+          ? { onlineResumeExport: stub.onlineResumeExport }
+          : {}),
       latestPushState: pickPushState(
         pickPushState(canonical.latestPushState, stub.latestPushState),
         latestEval?.pushState
@@ -4101,19 +4400,73 @@ export class TalentPoolStore {
     let normalizedProfile: TalentPoolCandidateProfile = repairedAtt
       ? { ...profile, attachment: repairedAtt }
       : profile
+    let normalizedOriginalResume = originalResume
+    if (normalizedOriginalResume) {
+      // Zero-network read-time backfill for legacy archived resumes (e.g. Zhilian user.phone/email or Liepin baseInfo)
+      const rawContact = extractRawContactPatch(
+        normalizedProfile.platform,
+        normalizedOriginalResume.resumeDetailVo
+      )
+      if (rawContact) {
+        const mergedBaseInfo: OriginalResumeBaseInfo = {
+          ...normalizedOriginalResume.structured.baseInfo,
+          ...(!normalizedOriginalResume.structured.baseInfo.phone && rawContact.phone
+            ? { phone: rawContact.phone }
+            : {}),
+          ...(!normalizedOriginalResume.structured.baseInfo.email && rawContact.email
+            ? { email: rawContact.email }
+            : {}),
+          ...(!normalizedOriginalResume.structured.baseInfo.wechat && rawContact.wechat
+            ? { wechat: rawContact.wechat }
+            : {}),
+          ...(normalizedOriginalResume.structured.baseInfo.phoneVerified === undefined &&
+          rawContact.phoneVerified !== undefined
+            ? { phoneVerified: rawContact.phoneVerified }
+            : {}),
+          ...(normalizedOriginalResume.structured.baseInfo.emailVerified === undefined &&
+          rawContact.emailVerified !== undefined
+            ? { emailVerified: rawContact.emailVerified }
+            : {}),
+          ...(normalizedOriginalResume.structured.baseInfo.mobileType === undefined &&
+          rawContact.mobileType !== undefined
+            ? { mobileType: rawContact.mobileType }
+            : {})
+        }
+        normalizedOriginalResume = {
+          ...normalizedOriginalResume,
+          structured: {
+            ...normalizedOriginalResume.structured,
+            baseInfo: mergedBaseInfo
+          }
+        }
+      }
+      const backfilledContact = mergeUnlockedContact(
+        normalizedProfile.unlockedContact,
+        deriveUnlockedContactFromBaseInfo(
+          normalizedOriginalResume.structured.baseInfo,
+          normalizedOriginalResume.archivedAt
+        )
+      )
+      if (backfilledContact) {
+        normalizedProfile = {
+          ...normalizedProfile,
+          unlockedContact: backfilledContact
+        }
+      }
+    }
     if (
       normalizedProfile.platform === 'zhilian' &&
-      originalResume?.structured.baseInfo.city &&
+      normalizedOriginalResume?.structured.baseInfo.city &&
       (!normalizedProfile.city || isNumericZhilianCityCode(normalizedProfile.city))
     ) {
       normalizedProfile = {
         ...normalizedProfile,
-        city: originalResume.structured.baseInfo.city
+        city: normalizedOriginalResume.structured.baseInfo.city
       }
     }
     return {
       profile: normalizedProfile,
-      originalResume
+      originalResume: normalizedOriginalResume
     }
   }
 
@@ -4461,5 +4814,223 @@ export class TalentPoolStore {
     }
 
     return null
+  }
+
+  /**
+   * Archives a platform official online-resume export file (e.g. Liepin `sphinx.generate-doc` PDF/Word)
+   * into a physically isolated `candidates/<dir>/online-export/` directory under `profile.onlineResumeExport`.
+   * STRICT STRATEGY 2 REDLINE: NEVER writes to `profile.attachment` or `attachments/`.
+   */
+  async archiveOnlineResumeExport(
+    input: ArchiveOnlineResumeExportInput
+  ): Promise<ArchiveOnlineResumeExportResult> {
+    return this.runSerialized(async () => {
+      const rawLocal = input.localPath.trim()
+      if (!rawLocal || !path.isAbsolute(rawLocal) || rawLocal.includes('\0')) {
+        const err = new Error('ONLINE_EXPORT_PATH_INVALID: 导出文件路径必须为有效绝对路径') as Error & {
+          code?: string
+        }
+        err.code = 'ONLINE_EXPORT_PATH_INVALID'
+        throw err
+      }
+      const lstat = await fs.lstat(rawLocal)
+      if (lstat.isSymbolicLink() || !lstat.isFile()) {
+        const err = new Error('ONLINE_EXPORT_FILE_INVALID: 导出文件路径不是有效普通文件') as Error & {
+          code?: string
+        }
+        err.code = 'ONLINE_EXPORT_FILE_INVALID'
+        throw err
+      }
+      const bytes = await fs.readFile(rawLocal)
+      if (bytes.byteLength === 0) {
+        const err = new Error('ONLINE_EXPORT_FILE_EMPTY: 导出的在线简历为空文件') as Error & {
+          code?: string
+        }
+        err.code = 'ONLINE_EXPORT_FILE_EMPTY'
+        throw err
+      }
+      const sniffed = detectAttachmentFormatFromBytes(bytes)
+      const validFormat =
+        input.format === 'pdf'
+          ? sniffed?.ext === '.pdf'
+          : sniffed?.ext === '.docx' || sniffed?.ext === '.doc'
+      if (!validFormat || !sniffed) {
+        const err = new Error(
+          `ONLINE_EXPORT_FORMAT_MISMATCH: 导出文件魔数与期望格式 (${input.format}) 不符`
+        ) as Error & { code?: string }
+        err.code = 'ONLINE_EXPORT_FORMAT_MISMATCH'
+        throw err
+      }
+
+      const sha256 = createHash('sha256').update(bytes).digest('hex')
+      const { filename: safeFilename, mimeType } = normalizeAttachmentFilenameWithSniffedFormat(
+        asNonEmptyString(input.filename) ?? path.basename(rawLocal),
+        bytes
+      )
+      const platform = input.platform
+      const rawUid = input.uid.trim()
+      if (!rawUid) {
+        const err = new Error('ONLINE_EXPORT_UID_REQUIRED: 缺少候选人 uid') as Error & {
+          code?: string
+        }
+        err.code = 'ONLINE_EXPORT_UID_REQUIRED'
+        throw err
+      }
+
+      const index = await this.readIndex()
+      const incomingAccountId = asNonEmptyString(input.accountId)
+      const matchedKey = this.findMatchingEntryKeyInIndex(index, {
+        platform,
+        accountId: incomingAccountId ?? undefined,
+        uid: rawUid
+      })
+      const matchedEntry = matchedKey ? index.entries[matchedKey] : undefined
+      const canonicalUid = matchedEntry?.uid ?? rawUid
+      const resolvedAccountId = incomingAccountId ?? matchedEntry?.accountId ?? null
+      const entryKey = toPoolEntryKey(platform, canonicalUid, resolvedAccountId)
+      const existingEntry = index.entries[entryKey] ?? matchedEntry
+      const dirName =
+        existingEntry?.dirName ??
+        toSafeTalentDirName(
+          platform === 'liepin' && (!resolvedAccountId || resolvedAccountId === 'default')
+            ? canonicalUid
+            : entryKey
+        )
+      const candidateDir = path.join(this.getRootDir(), 'candidates', dirName)
+      const exportDir = path.join(candidateDir, 'online-export')
+      await ensureDir0700(exportDir)
+
+      const targetPath = path.join(exportDir, `${sha256.slice(0, 16)}__${safeFilename}`)
+      if (!isPathInsideDirectory(targetPath, exportDir)) {
+        const err = new Error('ONLINE_EXPORT_PATH_UNSAFE: 导出目标路径非法') as Error & {
+          code?: string
+        }
+        err.code = 'ONLINE_EXPORT_PATH_UNSAFE'
+        throw err
+      }
+      await atomicWriteBuffer0600(targetPath, bytes)
+
+      const nowIso = new Date().toISOString()
+      const existingProfile = await this.readProfileByDir(dirName)
+      const onlineResumeExport: TalentPoolOnlineResumeExport = {
+        kind: 'platform_online_export',
+        format: input.format,
+        verified: true,
+        filename: safeFilename,
+        localPath: rawLocal,
+        archivedPath: targetPath,
+        sha256,
+        sizeBytes: bytes.byteLength,
+        mimeType,
+        source: 'liepin_sphinx_generate_doc',
+        archivedAt: nowIso,
+        sourceResumeSha256:
+          asNonEmptyString(input.sourceResumeSha256) ??
+          existingProfile?.originalResumeSha256 ??
+          null,
+        ...(typeof input.containsContactInfo === 'boolean'
+          ? { containsContactInfo: input.containsContactInfo }
+          : {})
+      }
+
+      const profile: TalentPoolCandidateProfile = existingProfile
+        ? {
+            ...existingProfile,
+            onlineResumeExport,
+            updatedAt: nowIso
+          }
+        : {
+            schemaVersion: 1,
+            uid: canonicalUid,
+            platform,
+            ...(resolvedAccountId ? { accountId: resolvedAccountId } : {}),
+            ...(asNonEmptyString(input.accountLabel)
+              ? { accountLabel: asNonEmptyString(input.accountLabel) }
+              : {}),
+            candidateRef: null,
+            candidateId: null,
+            resumeId: null,
+            encodeUsercId: canonicalUid.startsWith('user:')
+              ? canonicalUid.slice('user:'.length)
+              : null,
+            name: canonicalUid,
+            city: null,
+            education: null,
+            experienceYears: null,
+            currentTitle: null,
+            company: null,
+            salary: null,
+            latestDecision: null,
+            latestScore: null,
+            latestJobKey: null,
+            latestJobTitle: null,
+            latestRoundId: null,
+            latestSummary: null,
+            latestDraftReason: null,
+            latestPushState: null,
+            evaluationCount: 0,
+            evaluations: [],
+            hasOriginalResume: false,
+            originalResumeSha256: null,
+            originalResumeCharCount: null,
+            originalResumeArchivedAt: null,
+            onlineResumeExport,
+            attachment: emptyArchivedAttachment(),
+            firstSeenAt: nowIso,
+            lastEvaluatedAt: nowIso,
+            updatedAt: nowIso
+          }
+
+      await atomicWriteJson0600(path.join(candidateDir, 'profile.json'), profile)
+      index.entries[entryKey] = buildIndexEntryFromProfile(profile, dirName)
+      await this.writeIndex(index)
+
+      return {
+        uid: canonicalUid,
+        platform,
+        onlineResumeExport
+      }
+    })
+  }
+
+  /**
+   * Resolves ONLY a physically isolated `candidates/<dir>/online-export/` file.
+   * Never falls back to `attachments/`. Rejects symlinks and path traversal.
+   */
+  async resolveArchivedOnlineResumeExport(
+    uid: string,
+    platform?: PlatformId
+  ): Promise<ResolvedArchivedOnlineResumeExport | null> {
+    await this.ensureHydratedOnce()
+    const index = await this.readIndex()
+    const entry = this.resolveIndexEntry(index, uid, platform)
+    const dirName = entry?.dirName ?? toSafeTalentDirName(uid)
+    const profile = await this.readProfileByDir(dirName)
+    const exp = profile?.onlineResumeExport
+    if (!profile || !exp || exp.kind !== 'platform_online_export' || !exp.verified || !exp.archivedPath) {
+      return null
+    }
+
+    const candidateExportDir = path.join(this.getRootDir(), 'candidates', dirName, 'online-export')
+    const resolved = path.resolve(exp.archivedPath)
+    if (!isPathInsideDirectory(resolved, candidateExportDir)) {
+      return null
+    }
+    try {
+      const lstat = await fs.lstat(resolved)
+      if (lstat.isSymbolicLink() || !lstat.isFile()) return null
+      const filename = sanitizeAttachmentFilename(exp.filename || path.basename(resolved))
+      const mimeType = exp.mimeType || inferMimeTypeFromFilename(filename)
+      return {
+        filePath: resolved,
+        filename,
+        mimeType,
+        sha256: exp.sha256 || '',
+        sizeBytes: lstat.size,
+        format: exp.format
+      }
+    } catch {
+      return null
+    }
   }
 }

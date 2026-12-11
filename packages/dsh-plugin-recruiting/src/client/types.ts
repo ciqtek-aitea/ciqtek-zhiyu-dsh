@@ -41,7 +41,9 @@ import type {
   TalentPoolCandidateDetail,
   TalentPoolIndexEntry,
   TalentPoolListResponse,
+  TalentPoolOnlineResumeExport,
   TalentPoolSyncResult,
+  LiepinOnlineExportFormat,
   ZhiyuAuthStatus,
   ZhiyuBatchSummary,
   ZhiyuDeviceAuthPollResult,
@@ -57,6 +59,19 @@ export type DesktopBrowserOpenRequestedPayload =
       readonly lease?: DesktopBrowserLeaseId
       readonly url: string
     }
+
+export interface DesktopBrowserDownloadStartedPayload {
+  readonly lease: DesktopBrowserLeaseId
+  readonly url: string
+  readonly filename: string
+  readonly isBlankGuest: boolean
+}
+
+export interface DesktopBrowserDownloadDonePayload {
+  readonly lease: DesktopBrowserLeaseId
+  readonly state: 'completed' | 'cancelled' | 'interrupted'
+  readonly isBlankGuest: boolean
+}
 
 /**
  * Abstract bridge matching DSH Desktop's `window.dshDesktop.browser` API.
@@ -76,6 +91,14 @@ export interface DesktopBrowserBridge {
   onOpenRequested?: (
     lease: DesktopBrowserLeaseId,
     listener: (request: DesktopBrowserOpenRequestedPayload) => void
+  ) => () => void
+  onDownloadStarted?: (
+    lease: DesktopBrowserLeaseId,
+    listener: (event: DesktopBrowserDownloadStartedPayload) => void
+  ) => () => void
+  onDownloadDone?: (
+    lease: DesktopBrowserLeaseId,
+    listener: (event: DesktopBrowserDownloadDonePayload) => void
   ) => () => void
   setPartitionLocked?: (partition: string, locked: boolean) => Promise<void>
 }
@@ -307,6 +330,14 @@ export interface RecruitingApiClient {
   syncTalentPool?: () => Promise<TalentPoolSyncResult>
   getTalentPoolCandidate?: (uid: string) => Promise<TalentPoolCandidateDetail>
   getTalentPoolAttachmentUrl?: (uid: string) => string
+  getTalentPoolOnlineExportUrl?: (uid: string) => string
+  exportTalentPoolOnlineResume?: (
+    uid: string,
+    options?: { format?: LiepinOnlineExportFormat }
+  ) => Promise<{
+    uid: string
+    onlineResumeExport: TalentPoolOnlineResumeExport
+  }>
   listJobPrompts?: (params?: JobPromptQueryParams) => Promise<JobPromptListResponse>
   syncJobPromptJobs?: (
     platform?: PlatformId | 'all',
@@ -631,6 +662,20 @@ export function createFetchRecruitingApiClient(
       ),
     getTalentPoolAttachmentUrl: (uid) =>
       `${prefix}/api/recruiting/talent-pool/${encodeURIComponent(uid)}/attachment`,
+    getTalentPoolOnlineExportUrl: (uid) =>
+      `${prefix}/api/recruiting/talent-pool/${encodeURIComponent(uid)}/online-export`,
+    exportTalentPoolOnlineResume: (uid, options = {}) =>
+      fetchJsonEnvelope<{
+        uid: string
+        onlineResumeExport: TalentPoolOnlineResumeExport
+      }>(
+        fetchImpl,
+        `${prefix}/api/recruiting/talent-pool/${encodeURIComponent(uid)}/export-online-resume`,
+        {
+          method: 'POST',
+          body: JSON.stringify(options.format ? { format: options.format } : {})
+        }
+      ),
     listJobPrompts: (params = {}) => {
       const qs = new URLSearchParams()
       if (params.platform) qs.set('platform', params.platform)
