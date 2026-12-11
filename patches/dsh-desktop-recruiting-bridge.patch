@@ -1,8 +1,8 @@
 diff --git a/apps/desktop/src/browser-guests.ts b/apps/desktop/src/browser-guests.ts
-index c3f0b10e..98e2ff73 100644
+index c3f0b10e..299267e4 100644
 --- a/apps/desktop/src/browser-guests.ts
 +++ b/apps/desktop/src/browser-guests.ts
-@@ -1,9 +1,202 @@
+@@ -1,9 +1,203 @@
  /** Main-process ownership and fixed isolation policy for Sidebar webview guests. */
  import { randomUUID } from 'node:crypto'
 +import { join } from 'node:path'
@@ -24,6 +24,7 @@ index c3f0b10e..98e2ff73 100644
 +
 +const COMMISSION_PERSISTENT_PARTITION = 'persist:dsh-commission'
 +const COMMISSION_ORIGIN = 'https://commission.ciqtek.com'
++const MAX_PARTITION_POPUPS = 6
 +
 +export const RECRUIT_PERSISTENT_PARTITION =
 +  /^persist:dsh-recruit-(zhiyu|beisen|(?:liepin|boss|zhilian|51job)(?:-[a-z0-9][a-z0-9-]{0,23})?)$/
@@ -206,7 +207,14 @@ index c3f0b10e..98e2ff73 100644
  interface GuestLease {
    readonly owner: WebContents
    readonly partition: string
-@@ -21,7 +214,8 @@ export class DesktopBrowserGuests {
+@@ -16,12 +210,15 @@ interface GuestLease {
+ export class DesktopBrowserGuests {
+   private readonly partitions = new Map<string, string>()
+   private readonly leases = new Map<DesktopBrowserLeaseId, GuestLease>()
++  private readonly lockedPartitions = new Set<string>()
++  private readonly partitionPopups = new Map<string, Set<BrowserWindow>>()
+ 
+   /** @param hostUrl - current authenticated DSH Host, which guests cannot request. */
    constructor(private readonly hostUrl: () => string | undefined) {}
  
    /**
@@ -216,7 +224,7 @@ index c3f0b10e..98e2ff73 100644
     * @param owner - authenticated primary application WebContents.
     * @param workspace - workspace identity received over IPC.
     * @returns opaque lease and the partition approved for it.
-@@ -32,8 +226,10 @@ export class DesktopBrowserGuests {
+@@ -32,8 +229,10 @@ export class DesktopBrowserGuests {
      }
      let partition = this.partitions.get(workspace)
      if (partition === undefined) {
@@ -229,7 +237,7 @@ index c3f0b10e..98e2ff73 100644
        this.partitions.set(workspace, partition)
      }
      const lease = randomUUID() as DesktopBrowserLeaseId
-@@ -41,6 +237,104 @@ export class DesktopBrowserGuests {
+@@ -41,6 +240,133 @@ export class DesktopBrowserGuests {
      return { lease, partition }
    }
  
@@ -320,6 +328,8 @@ index c3f0b10e..98e2ff73 100644
 +        throw new Error('desktop browser: partition has an active guest lease')
 +      }
 +    }
++    this.closePartitionPopups(partition)
++    this.lockedPartitions.delete(partition)
 +    const browserSession = session.fromPartition(partition)
 +    if (typeof browserSession.clearStorageData === 'function') {
 +      await browserSession.clearStorageData()
@@ -331,10 +341,37 @@ index c3f0b10e..98e2ff73 100644
 +    }
 +  }
 +
++  /**
++   * Lock or unlock a whitelisted persistent recruiting/commission partition.
++   * When locked, denies all new-window requests and immediately closes any open child popup windows.
++   */
++  setPartitionLocked(_owner: WebContents, partition: unknown, locked: unknown): void {
++    if (typeof partition !== 'string' || !isPersistentIsolatedPartition(partition)) {
++      throw new Error('desktop browser: partition is not allowed for lock control')
++    }
++    if (typeof locked !== 'boolean') {
++      throw new Error('desktop browser: locked must be a boolean')
++    }
++    if (locked) {
++      this.lockedPartitions.add(partition)
++      this.closePartitionPopups(partition)
++    } else {
++      this.lockedPartitions.delete(partition)
++    }
++  }
++
++  /** Close all tracked child popup windows across all partitions cleanly on shutdown. */
++  dispose(): void {
++    for (const partition of [...this.partitionPopups.keys()]) {
++      this.closePartitionPopups(partition)
++    }
++    this.lockedPartitions.clear()
++  }
++
    /**
     * Release only a lease issued to this application window; workspace storage survives.
     * @param owner - authenticated IPC sender.
-@@ -90,6 +384,11 @@ export class DesktopBrowserGuests {
+@@ -90,6 +416,11 @@ export class DesktopBrowserGuests {
          devTools: !app.isPackaged,
        })
        params.httpreferrer = ''
@@ -346,7 +383,7 @@ index c3f0b10e..98e2ff73 100644
      })
      owner.on('did-attach-webview', (_event, guest) => {
        let attachedLease: DesktopBrowserLeaseId | undefined
-@@ -105,6 +404,10 @@ export class DesktopBrowserGuests {
+@@ -105,17 +436,18 @@ export class DesktopBrowserGuests {
          }
          lease.guest = guest
          attachedLease = id
@@ -357,7 +394,40 @@ index c3f0b10e..98e2ff73 100644
          lease.releaseInput = attachInput(guest, id)
          guest.once('destroyed', () => { lease.releaseInput?.(); this.leases.delete(id) })
        })
-@@ -138,12 +441,46 @@ export class DesktopBrowserGuests {
+-      guest.setWindowOpenHandler(({ url, postBody }) => {
+-        const lease = attachedLease === undefined ? undefined : this.leases.get(attachedLease)
+-        if (attachedLease !== undefined && lease?.guest === guest && lease.owner === owner && !owner.isDestroyed()
+-          && postBody === undefined && this.allowedNavigation(url)) {
+-          const request: DesktopBrowserOpenRequest = { lease: attachedLease, url: new URL(url).href }
+-          owner.send(DESKTOP_IPC.browserOpenRequested, request)
+-        }
+-        return { action: 'deny' }
++      this.installWindowOpenPolicy(guest, () => {
++        if (attachedLease === undefined) return undefined
++        const lease = this.leases.get(attachedLease)
++        if (lease === undefined || lease.guest !== guest || lease.owner !== owner) return undefined
++        return { owner, leaseId: attachedLease, partition: lease.partition }
+       })
+       guest.on('will-frame-navigate', (event) => {
+         if (event.isMainFrame && !this.allowedNavigation(event.url)) event.preventDefault()
+@@ -127,8 +459,15 @@ export class DesktopBrowserGuests {
+       guest.on('login', (event, _details, _authInfo, callback) => { event.preventDefault(); callback() })
+     })
+     const releaseAll = (): void => {
++      const releasedPartitions = new Set<string>()
+       for (const [id, lease] of this.leases) {
+-        if (lease.owner === owner) void this.release(owner, id).catch((error: unknown) => { console.error(error) })
++        if (lease.owner === owner) {
++          releasedPartitions.add(lease.partition)
++          void this.release(owner, id).catch((error: unknown) => { console.error(error) })
++        }
++      }
++      for (const partition of releasedPartitions) {
++        this.closePartitionPopups(partition)
+       }
+     }
+     owner.on('did-start-navigation', (_event, _url, inPlace, mainFrame) => {
+@@ -138,12 +477,46 @@ export class DesktopBrowserGuests {
      owner.once('destroyed', releaseAll)
    }
  
@@ -406,21 +476,214 @@ index c3f0b10e..98e2ff73 100644
      browserSession.webRequest.onBeforeRequest((details, callback) => {
        const url = new URL(details.url)
        const network = ['http:', 'https:', 'ws:', 'wss:'].includes(url.protocol)
+@@ -153,6 +526,174 @@ export class DesktopBrowserGuests {
+     })
+   }
+ 
++  private closePopupWindow(popup: BrowserWindow): void {
++    try {
++      if (typeof popup.isDestroyed === 'function' && popup.isDestroyed()) return
++      if (typeof popup.destroy === 'function') {
++        popup.destroy()
++      } else if (typeof popup.close === 'function') {
++        popup.close()
++      }
++    } catch {
++      // Ignore cleanup errors on already-closing child windows
++    }
++  }
++
++  private closePartitionPopups(partition: string): void {
++    const popups = this.partitionPopups.get(partition)
++    if (popups === undefined) return
++    this.partitionPopups.delete(partition)
++    for (const popup of [...popups]) {
++      this.closePopupWindow(popup)
++    }
++  }
++
++  private resolveActiveLeaseForPartition(
++    owner: WebContents,
++    partition: string,
++    preferredLeaseId?: DesktopBrowserLeaseId,
++  ): DesktopBrowserLeaseId | undefined {
++    if (preferredLeaseId !== undefined) {
++      const preferred = this.leases.get(preferredLeaseId)
++      if (
++        preferred !== undefined &&
++        preferred.owner === owner &&
++        preferred.partition === partition &&
++        preferred.guest !== undefined &&
++        !preferred.guest.isDestroyed()
++      ) {
++        return preferredLeaseId
++      }
++    }
++    for (const [id, lease] of this.leases.entries()) {
++      if (
++        lease.owner === owner &&
++        lease.partition === partition &&
++        lease.guest !== undefined &&
++        !lease.guest.isDestroyed()
++      ) {
++        return id
++      }
++    }
++    return undefined
++  }
++
++  private installWindowOpenPolicy(
++    contents: WebContents,
++    getContext: () => { readonly owner: WebContents; readonly leaseId: DesktopBrowserLeaseId; readonly partition: string } | undefined,
++  ): void {
++    contents.setWindowOpenHandler(({ url, disposition, postBody }) => {
++      const ctx = getContext()
++      if (ctx === undefined || ctx.owner.isDestroyed()) {
++        return { action: 'deny' }
++      }
++      if (this.lockedPartitions.has(ctx.partition)) {
++        return { action: 'deny' }
++      }
++      // Case 1: Standard GET new-tab links -> forward to renderer in-platform sub-tab strip.
++      if (postBody === undefined && disposition !== 'new-window' && this.allowedNavigation(url)) {
++        const targetLease = this.resolveActiveLeaseForPartition(ctx.owner, ctx.partition, ctx.leaseId)
++        if (targetLease !== undefined) {
++          const request: DesktopBrowserOpenRequest = { lease: targetLease, url: new URL(url).href }
++          ctx.owner.send(DESKTOP_IPC.browserOpenRequested, request)
++        }
++        return { action: 'deny' }
++      }
++      // Case 2: Native same-partition child BrowserWindow for POST, about:blank/window.opener, blob:, or explicit new-window.
++      if (!isPersistentIsolatedPartition(ctx.partition)) {
++        return { action: 'deny' }
++      }
++      const existingPopups = this.partitionPopups.get(ctx.partition)
++      if (existingPopups !== undefined && existingPopups.size >= MAX_PARTITION_POPUPS) {
++        return { action: 'deny' }
++      }
++      const isPostTargetBlank = postBody !== undefined && this.allowedNavigation(url)
++      const isBlankOpenerPopup = url === '' || url === 'about:blank'
++      const isBlobPopup = this.allowedBlobUrl(url)
++      const isExplicitNewWindow = disposition === 'new-window' && this.allowedNavigation(url)
++      if (isPostTargetBlank || isBlankOpenerPopup || isBlobPopup || isExplicitNewWindow) {
++        return {
++          action: 'allow',
++          overrideBrowserWindowOptions: {
++            width: 1180,
++            height: 780,
++            modal: false,
++            autoHideMenuBar: true,
++            webPreferences: {
++              session: session.fromPartition(ctx.partition),
++              partition: ctx.partition,
++              nodeIntegration: false,
++              nodeIntegrationInWorker: false,
++              nodeIntegrationInSubFrames: false,
++              contextIsolation: true,
++              sandbox: true,
++              webSecurity: true,
++              allowRunningInsecureContent: false,
++              webviewTag: false,
++              plugins: false,
++              navigateOnDragDrop: false,
++              disableDialogs: false,
++              devTools: !app.isPackaged,
++            },
++          },
++        }
++      }
++      return { action: 'deny' }
++    })
++
++    contents.on('did-create-window', (childWindow: BrowserWindow) => {
++      const ctx = getContext()
++      if (
++        ctx === undefined ||
++        ctx.owner.isDestroyed() ||
++        !isPersistentIsolatedPartition(ctx.partition) ||
++        this.lockedPartitions.has(ctx.partition)
++      ) {
++        this.closePopupWindow(childWindow)
++        return
++      }
++      let popups = this.partitionPopups.get(ctx.partition)
++      if (popups !== undefined && popups.size >= MAX_PARTITION_POPUPS) {
++        this.closePopupWindow(childWindow)
++        return
++      }
++      if (popups === undefined) {
++        popups = new Set<BrowserWindow>()
++        this.partitionPopups.set(ctx.partition, popups)
++      }
++      popups.add(childWindow)
++      const trackedSet = popups
++      childWindow.once('closed', () => {
++        trackedSet.delete(childWindow)
++        if (trackedSet.size === 0 && this.partitionPopups.get(ctx.partition) === trackedSet) {
++          this.partitionPopups.delete(ctx.partition)
++        }
++      })
++
++      const childContents = childWindow.webContents
++      if (typeof childContents.setUserAgent === 'function') {
++        const rawUa = typeof childContents.getUserAgent === 'function' ? childContents.getUserAgent() : ''
++        childContents.setUserAgent(cleanRecruitUserAgent(rawUa))
++      }
++      childContents.on('will-navigate', (event, url) => {
++        if (!this.allowedChildNavigation(url)) event.preventDefault()
++      })
++      childContents.on('will-frame-navigate', (event) => {
++        if (event.isMainFrame && !this.allowedChildNavigation(event.url)) event.preventDefault()
++      })
++      childContents.on('will-redirect', (event, url, _inPlace, mainFrame) => {
++        if (mainFrame && !this.allowedChildNavigation(url)) event.preventDefault()
++      })
++      childContents.on('will-attach-webview', (event) => { event.preventDefault() })
++      childContents.on('login', (event, _details, _authInfo, callback) => { event.preventDefault(); callback() })
++      this.installWindowOpenPolicy(childContents, () => ({
++        owner: ctx.owner,
++        leaseId: ctx.leaseId,
++        partition: ctx.partition,
++      }))
++    })
++  }
++
+   private allowedNavigation(value: string): boolean {
+     if (!URL.canParse(value)) return false
+     const url = new URL(value)
+@@ -160,6 +701,16 @@ export class DesktopBrowserGuests {
+       && !this.isApplicationHost(url)
+   }
+ 
++  private allowedBlobUrl(value: string): boolean {
++    if (!/^blob:/i.test(value)) return false
++    const inner = value.slice(5)
++    return this.allowedNavigation(inner)
++  }
++
++  private allowedChildNavigation(value: string): boolean {
++    return value === 'about:blank' || this.allowedNavigation(value) || this.allowedBlobUrl(value)
++  }
++
+   private isApplicationHost(url: URL): boolean {
+     const value = this.hostUrl()
+     if (value === undefined) return false
 diff --git a/apps/desktop/src/ipc.ts b/apps/desktop/src/ipc.ts
-index d763e90f..6c2caa32 100644
+index d763e90f..7c685c58 100644
 --- a/apps/desktop/src/ipc.ts
 +++ b/apps/desktop/src/ipc.ts
-@@ -26,6 +26,8 @@ export const DESKTOP_IPC = {
+@@ -26,6 +26,9 @@ export const DESKTOP_IPC = {
    bootFailed: 'dsh-desktop:boot-failed',
    browserAcquire: 'dsh-desktop:browser-acquire',
    browserRelease: 'dsh-desktop:browser-release',
 +  browserReadSessionSnapshot: 'dsh-desktop:browser-read-session-snapshot',
 +  browserClearPartition: 'dsh-desktop:browser-clear-partition',
++  browserSetPartitionLocked: 'dsh-desktop:browser-set-partition-locked',
    browserOpenRequested: 'dsh-desktop:browser-open-requested',
    directoryPick: 'dsh-desktop:directory-pick',
    fileDragPrepare: 'dsh-desktop:file-drag-prepare',
 diff --git a/apps/desktop/src/main.ts b/apps/desktop/src/main.ts
-index 8453e33d..bb41de21 100644
+index 8453e33d..ed79efa7 100644
 --- a/apps/desktop/src/main.ts
 +++ b/apps/desktop/src/main.ts
 @@ -7,8 +7,9 @@ import { DesktopUpdateSettings, type DesktopUpdateConfigVersion } from './update
@@ -471,7 +734,7 @@ index 8453e33d..bb41de21 100644
        })
        if (backend.host !== undefined) await openInitialWindow()
        if (backend.host !== undefined) updateJournal?.action('workspace-ready')
-@@ -884,6 +910,14 @@ async function main(): Promise<void> {
+@@ -884,6 +910,19 @@ async function main(): Promise<void> {
      assertProductSender(event)
      return browserGuests.release(event.sender, lease)
    })
@@ -483,11 +746,16 @@ index 8453e33d..bb41de21 100644
 +    assertProductSender(event)
 +    return browserGuests.clearPartition(event.sender, partition)
 +  })
++  ipcMain.handle(DESKTOP_IPC.browserSetPartitionLocked, (event, partition: unknown, locked: unknown) => {
++    assertProductSender(event)
++    return browserGuests.setPartitionLocked(event.sender, partition, locked)
++  })
++  app.on('will-quit', () => { browserGuests.dispose() })
  
    session.defaultSession.webRequest.onBeforeSendHeaders({ urls: ['ws://127.0.0.1/*', 'wss://127.0.0.1/*'] }, (details, callback) => {
      if (hostUrl === undefined || hostCookie === undefined || details.webContentsId !== mainWindow?.webContents.id) {
 diff --git a/apps/desktop/src/preload-browser.ts b/apps/desktop/src/preload-browser.ts
-index fadf2f1c..03d9e5ed 100644
+index fadf2f1c..00a23be7 100644
 --- a/apps/desktop/src/preload-browser.ts
 +++ b/apps/desktop/src/preload-browser.ts
 @@ -1,6 +1,10 @@
@@ -502,22 +770,24 @@ index fadf2f1c..03d9e5ed 100644
  import { DESKTOP_IPC } from './ipc.ts'
  
  /** @returns browser operations that expose neither IPC nor Electron objects. */
-@@ -19,6 +23,9 @@ export function createDesktopBrowserBridge(): DesktopBrowserBridge {
+@@ -19,6 +23,11 @@ export function createDesktopBrowserBridge(): DesktopBrowserBridge {
    return {
      acquire: workspace => ipcRenderer.invoke(DESKTOP_IPC.browserAcquire, workspace) as ReturnType<DesktopBrowserBridge['acquire']>,
      release: lease => ipcRenderer.invoke(DESKTOP_IPC.browserRelease, lease) as Promise<void>,
 +    readSessionSnapshot: (lease, allowedDomains) =>
 +      ipcRenderer.invoke(DESKTOP_IPC.browserReadSessionSnapshot, lease, allowedDomains) as Promise<DesktopBrowserSessionSnapshot>,
 +    clearPartition: partition => ipcRenderer.invoke(DESKTOP_IPC.browserClearPartition, partition) as Promise<void>,
++    setPartitionLocked: (partition, locked) =>
++      ipcRenderer.invoke(DESKTOP_IPC.browserSetPartitionLocked, partition, locked) as Promise<void>,
      onOpenRequested(lease, listener) {
        let callbacks = listeners.get(lease)
        if (callbacks === undefined) { callbacks = new Set(); listeners.set(lease, callbacks) }
 diff --git a/apps/desktop/tests/browser-guests.spec.ts b/apps/desktop/tests/browser-guests.spec.ts
 new file mode 100644
-index 00000000..8f2d8e82
+index 00000000..35899b24
 --- /dev/null
 +++ b/apps/desktop/tests/browser-guests.spec.ts
-@@ -0,0 +1,466 @@
+@@ -0,0 +1,729 @@
 +import { EventEmitter } from 'node:events'
 +import { readFileSync } from 'node:fs'
 +import { resolve } from 'node:path'
@@ -828,6 +1098,7 @@ index 00000000..8f2d8e82
 +      'onOpenRequested',
 +      'readSessionSnapshot',
 +      'release',
++      'setPartitionLocked',
 +    ])
 +    expect(Object.values(DESKTOP_IPC).some(channel => /cookie.*set|write.*cookie/i.test(channel))).toBe(false)
 +
@@ -845,6 +1116,14 @@ index 00000000..8f2d8e82
 +    expect(ipcRendererMock.invoke).toHaveBeenCalledWith(
 +      DESKTOP_IPC.browserClearPartition,
 +      'persist:dsh-recruit-boss-slot-2',
++    )
++
++    ipcRendererMock.invoke.mockResolvedValueOnce(undefined)
++    await bridge.setPartitionLocked?.('persist:dsh-recruit-liepin', true)
++    expect(ipcRendererMock.invoke).toHaveBeenCalledWith(
++      DESKTOP_IPC.browserSetPartitionLocked,
++      'persist:dsh-recruit-liepin',
++      true,
 +    )
 +
 +    const cookieWriteRegex = new RegExp(['cookies', 'set\\b'].join('\\.'))
@@ -983,12 +1262,266 @@ index 00000000..8f2d8e82
 +      await expect(guests.clearPartition(owner, protectedPartition)).rejects.toThrow(/not removable/)
 +    }
 +  })
++
++  it('smart-routes GET links to onOpenRequested while allowing same-partition hardened popups for POST, about:blank/window.opener, blob:, and new-window with cap=6 and recursive hardening', async () => {
++    const guests = new DesktopBrowserGuests(() => 'http://127.0.0.1:3080')
++    const { owner, emitter, window } = createMockOwner()
++    guests.bind(window, () => () => {})
++
++    const res = guests.acquire(owner, 'persist:dsh-recruit-liepin')
++    const { guest, emitter: guestEmitter } = createMockGuest(`about:blank#${res.lease}`)
++    emitter.emit('did-attach-webview', {}, guest)
++    guestEmitter.emit('dom-ready')
++
++    const openHandler = guestEmitter.setWindowOpenHandler.mock.calls[0]?.[0] as (details: {
++      url: string
++      disposition?: string
++      postBody?: unknown
++    }) => { action: string; overrideBrowserWindowOptions?: Record<string, unknown> }
++    expect(typeof openHandler).toBe('function')
++
++    // Case 1: Standard GET target=_blank -> forwarded to renderer via browserOpenRequested and denied natively
++    const getResult = openHandler({ url: 'https://lpt.liepin.com/resume/123', disposition: 'foreground-tab' })
++    expect(getResult).toEqual({ action: 'deny' })
++    expect(owner.send).toHaveBeenCalledWith(DESKTOP_IPC.browserOpenRequested, {
++      lease: res.lease,
++      url: 'https://lpt.liepin.com/resume/123',
++    })
++    ;(owner.send as ReturnType<typeof vi.fn>).mockClear()
++
++    // Case 2a: POST <form target="_blank"> -> allowed as same-partition hardened BrowserWindow
++    const postResult = openHandler({
++      url: 'https://lpt.liepin.com/export/preview',
++      disposition: 'foreground-tab',
++      postBody: { contentType: 'application/x-www-form-urlencoded', data: [] },
++    })
++    expect(postResult.action).toBe('allow')
++    const postOpts = postResult.overrideBrowserWindowOptions as {
++      width: number
++      height: number
++      modal: boolean
++      autoHideMenuBar: boolean
++      webPreferences: Record<string, unknown>
++    }
++    expect(postOpts.width).toBe(1180)
++    expect(postOpts.height).toBe(780)
++    expect(postOpts.modal).toBe(false)
++    expect(postOpts.autoHideMenuBar).toBe(true)
++    expect(postOpts.webPreferences.session).toBe(sessions.get('persist:dsh-recruit-liepin'))
++    expect(postOpts.webPreferences.partition).toBe('persist:dsh-recruit-liepin')
++    expect(postOpts.webPreferences.nodeIntegration).toBe(false)
++    expect(postOpts.webPreferences.contextIsolation).toBe(true)
++    expect(postOpts.webPreferences.sandbox).toBe(true)
++    expect(postOpts.webPreferences.webSecurity).toBe(true)
++    expect(postOpts.webPreferences.webviewTag).toBe(false)
++    expect(postOpts.webPreferences.plugins).toBe(false)
++    expect(postOpts.webPreferences.navigateOnDragDrop).toBe(false)
++    expect(owner.send).not.toHaveBeenCalled()
++
++    // Case 2b: window.open("", "_blank") / about:blank (window.opener) -> allowed
++    expect(openHandler({ url: '', disposition: 'foreground-tab' }).action).toBe('allow')
++    expect(openHandler({ url: 'about:blank', disposition: 'foreground-tab' }).action).toBe('allow')
++
++    // Case 2c: blob:https:// / blob:http:// -> allowed; blob:file:// / blob:hostUrl / credentials -> denied
++    expect(openHandler({ url: 'blob:https://lpt.liepin.com/550e8400-e29b-41d4-a716-446655440000' }).action).toBe('allow')
++    expect(openHandler({ url: 'blob:http://example.com/abc' }).action).toBe('allow')
++    expect(openHandler({ url: 'blob:file:///etc/passwd' }).action).toBe('deny')
++    expect(openHandler({ url: 'blob:http://127.0.0.1:3080/internal-blob' }).action).toBe('deny')
++    expect(openHandler({ url: 'blob:https://user:pass@lpt.liepin.com/abc' }).action).toBe('deny')
++
++    // Case 2d: disposition === 'new-window' with allowed URL -> allowed
++    expect(openHandler({ url: 'https://passport.liepin.com/oauth', disposition: 'new-window' }).action).toBe('allow')
++    expect(owner.send).not.toHaveBeenCalled()
++
++    // Forbidden URLs ALWAYS denied across all dispositions/postBody
++    for (const forbidden of [
++      'file:///etc/passwd',
++      'javascript:alert(1)',
++      'data:text/html,<h1>hi</h1>',
++      'http://127.0.0.1:3080/api/recruiting/health',
++      'https://user:pass@lpt.liepin.com/secret',
++    ]) {
++      expect(openHandler({ url: forbidden, disposition: 'new-window' }).action).toBe('deny')
++      expect(openHandler({ url: forbidden, disposition: 'foreground-tab' }).action).toBe('deny')
++      expect(openHandler({ url: forbidden, postBody: { contentType: 'text/plain', data: [] } }).action).toBe('deny')
++    }
++    expect(owner.send).not.toHaveBeenCalled()
++
++    // Helper to create mock child BrowserWindow for did-create-window
++    const createMockChildWindow = () => {
++      let winDestroyed = false
++      const childContents = createMockGuest('about:blank')
++      const childWin = Object.assign(new EventEmitter(), {
++        webContents: childContents.guest,
++        isDestroyed: vi.fn(() => winDestroyed),
++        destroy: vi.fn(() => {
++          if (winDestroyed) return
++          winDestroyed = true
++          childWin.emit('closed')
++        }),
++        close: vi.fn(() => {
++          if (winDestroyed) return
++          winDestroyed = true
++          childWin.emit('closed')
++        }),
++      })
++      return { childWin: childWin as unknown as BrowserWindow, childEmitter: childWin, childContents }
++    }
++
++    // Track 6 popups -> cap = 6 enforced on 7th, recursive hardening verified on childWindow
++    const created: Array<ReturnType<typeof createMockChildWindow>> = []
++    for (let i = 0; i < 6; i += 1) {
++      const popup = createMockChildWindow()
++      created.push(popup)
++      guestEmitter.emit('did-create-window', popup.childWin)
++    }
++    // 7th popup attempt denied by cap=6
++    expect(openHandler({ url: 'about:blank', disposition: 'foreground-tab' }).action).toBe('deny')
++    // Even if a 7th did-create-window races in, it is immediately closed
++    const racingSeventh = createMockChildWindow()
++    guestEmitter.emit('did-create-window', racingSeventh.childWin)
++    expect(racingSeventh.childEmitter.destroy).toHaveBeenCalledTimes(1)
++
++    // Verify child window #0 received clean Chrome UA, navigation guards, and recursive window open policy
++    const firstChild = created[0]!.childContents.emitter
++    expect(firstChild.setUserAgent).toHaveBeenCalledWith(
++      'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/142.0.7444.52 Safari/537.36',
++    )
++    const allowNavEv = { preventDefault: vi.fn() }
++    firstChild.emit('will-navigate', allowNavEv, 'https://lpt.liepin.com/candidate/1')
++    expect(allowNavEv.preventDefault).not.toHaveBeenCalled()
++    const allowBlobNavEv = { preventDefault: vi.fn() }
++    firstChild.emit('will-navigate', allowBlobNavEv, 'blob:https://lpt.liepin.com/uuid-1')
++    expect(allowBlobNavEv.preventDefault).not.toHaveBeenCalled()
++    const denyFileNavEv = { preventDefault: vi.fn() }
++    firstChild.emit('will-navigate', denyFileNavEv, 'file:///etc/passwd')
++    expect(denyFileNavEv.preventDefault).toHaveBeenCalledTimes(1)
++    const denyHostRedirectEv = { preventDefault: vi.fn() }
++    firstChild.emit('will-redirect', denyHostRedirectEv, 'http://127.0.0.1:3080/api', false, true)
++    expect(denyHostRedirectEv.preventDefault).toHaveBeenCalledTimes(1)
++    const denyWebviewEv = { preventDefault: vi.fn() }
++    firstChild.emit('will-attach-webview', denyWebviewEv)
++    expect(denyWebviewEv.preventDefault).toHaveBeenCalledTimes(1)
++
++    // Recursive policy on child window: GET links still forward to renderer sub-tab strip, cap=6 still enforced
++    const nestedOpenHandler = firstChild.setWindowOpenHandler.mock.calls[0]?.[0] as typeof openHandler
++    expect(typeof nestedOpenHandler).toBe('function')
++    expect(nestedOpenHandler({ url: 'https://lpt.liepin.com/nested-link', disposition: 'foreground-tab' })).toEqual({
++      action: 'deny',
++    })
++    expect(owner.send).toHaveBeenCalledWith(DESKTOP_IPC.browserOpenRequested, {
++      lease: res.lease,
++      url: 'https://lpt.liepin.com/nested-link',
++    })
++    // Cap=6 still blocks nested popup while 6 are open
++    expect(nestedOpenHandler({ url: 'about:blank', disposition: 'foreground-tab' }).action).toBe('deny')
++
++    // Closing one popup frees a slot under cap=6
++    created[5]!.childEmitter.emit('closed')
++    expect(openHandler({ url: 'about:blank', disposition: 'foreground-tab' }).action).toBe('allow')
++
++    // Ephemeral non-recruiting partition keeps strict deny for native popups
++    const ephemeral = guests.acquire(owner, 'workspace-ordinary')
++    const { guest: ephGuest, emitter: ephEmitter } = createMockGuest(`about:blank#${ephemeral.lease}`)
++    emitter.emit('did-attach-webview', {}, ephGuest)
++    ephEmitter.emit('dom-ready')
++    const ephOpenHandler = ephEmitter.setWindowOpenHandler.mock.calls[0]?.[0] as typeof openHandler
++    expect(ephOpenHandler({ url: 'about:blank', disposition: 'foreground-tab' }).action).toBe('deny')
++    expect(ephOpenHandler({ url: 'https://example.com', disposition: 'new-window' }).action).toBe('deny')
++  })
++
++  it('enforces setPartitionLocked(true) by denying all new-window opens and closing open popups, and cleans up popups on clearPartition and dispose', async () => {
++    const guests = new DesktopBrowserGuests(() => 'http://127.0.0.1:3080')
++    const { owner, emitter, window } = createMockOwner()
++    guests.bind(window, () => () => {})
++
++    // Rejects invalid partitions or non-boolean lock flags
++    expect(() => guests.setPartitionLocked(owner, 'persist:dsh-recruit-evil', true)).toThrow(/not allowed/)
++    expect(() => guests.setPartitionLocked(owner, 'workspace-ordinary', true)).toThrow(/not allowed/)
++    expect(() => guests.setPartitionLocked(owner, 'persist:dsh-recruit-liepin', 'yes')).toThrow(/boolean/)
++
++    const liepin = guests.acquire(owner, 'persist:dsh-recruit-liepin')
++    const { guest, emitter: guestEmitter } = createMockGuest(`about:blank#${liepin.lease}`)
++    emitter.emit('did-attach-webview', {}, guest)
++    guestEmitter.emit('dom-ready')
++    const openHandler = guestEmitter.setWindowOpenHandler.mock.calls[0]?.[0] as (details: {
++      url: string
++      disposition?: string
++      postBody?: unknown
++    }) => { action: string }
++
++    const makePopup = () => {
++      let winDestroyed = false
++      const child = createMockGuest('about:blank')
++      const win = Object.assign(new EventEmitter(), {
++        webContents: child.guest,
++        isDestroyed: vi.fn(() => winDestroyed),
++        destroy: vi.fn(() => {
++          if (winDestroyed) return
++          winDestroyed = true
++          win.emit('closed')
++        }),
++        close: vi.fn(() => {
++          if (winDestroyed) return
++          winDestroyed = true
++          win.emit('closed')
++        }),
++      })
++      return { win: win as unknown as BrowserWindow, emitter: win }
++    }
++
++    const p1 = makePopup()
++    const p2 = makePopup()
++    guestEmitter.emit('did-create-window', p1.win)
++    guestEmitter.emit('did-create-window', p2.win)
++
++    // Locking partition immediately closes all open popups AND denies GET + popup opens
++    guests.setPartitionLocked(owner, 'persist:dsh-recruit-liepin', true)
++    expect(p1.emitter.destroy).toHaveBeenCalledTimes(1)
++    expect(p2.emitter.destroy).toHaveBeenCalledTimes(1)
++
++    ;(owner.send as ReturnType<typeof vi.fn>).mockClear()
++    expect(openHandler({ url: 'https://lpt.liepin.com/resume/999', disposition: 'foreground-tab' })).toEqual({
++      action: 'deny',
++    })
++    expect(owner.send).not.toHaveBeenCalled()
++    expect(openHandler({ url: 'about:blank', disposition: 'foreground-tab' })).toEqual({ action: 'deny' })
++    expect(openHandler({ url: 'https://lpt.liepin.com/oauth', disposition: 'new-window' })).toEqual({ action: 'deny' })
++
++    // Unlocking restores normal GET forwarding & popup allow
++    guests.setPartitionLocked(owner, 'persist:dsh-recruit-liepin', false)
++    expect(openHandler({ url: 'https://lpt.liepin.com/resume/999', disposition: 'foreground-tab' })).toEqual({
++      action: 'deny',
++    })
++    expect(owner.send).toHaveBeenCalledWith(DESKTOP_IPC.browserOpenRequested, {
++      lease: liepin.lease,
++      url: 'https://lpt.liepin.com/resume/999',
++    })
++    expect(openHandler({ url: 'about:blank', disposition: 'foreground-tab' }).action).toBe('allow')
++
++    // clearPartition closes tracked popups on removable secondary slot before clearing storage
++    const slot2 = guests.acquire(owner, 'persist:dsh-recruit-boss-slot-2')
++    const { guest: s2Guest, emitter: s2Emitter } = createMockGuest(`about:blank#${slot2.lease}`)
++    emitter.emit('did-attach-webview', {}, s2Guest)
++    s2Emitter.emit('dom-ready')
++    const s2Popup = makePopup()
++    s2Emitter.emit('did-create-window', s2Popup.win)
++    await guests.release(owner, slot2.lease)
++    await guests.clearPartition(owner, 'persist:dsh-recruit-boss-slot-2')
++    expect(s2Popup.emitter.destroy).toHaveBeenCalledTimes(1)
++
++    // dispose() closes remaining popups across all partitions cleanly
++    const p3 = makePopup()
++    guestEmitter.emit('did-create-window', p3.win)
++    guests.dispose()
++    expect(p3.emitter.destroy).toHaveBeenCalledTimes(1)
++  })
 +})
 diff --git a/packages/client/ui-sidebar-browser/src/types.ts b/packages/client/ui-sidebar-browser/src/types.ts
-index 932211e1..e4d5d80a 100644
+index 932211e1..f476d2a3 100644
 --- a/packages/client/ui-sidebar-browser/src/types.ts
 +++ b/packages/client/ui-sidebar-browser/src/types.ts
-@@ -16,12 +16,59 @@ export interface DesktopBrowserOpenRequest {
+@@ -16,12 +16,66 @@ export interface DesktopBrowserOpenRequest {
    readonly url: string
  }
  
@@ -1045,6 +1578,13 @@ index 932211e1..e4d5d80a 100644
 +   * @param partition - persistent recruiting slot partition name.
 +   */
 +  clearPartition?(partition: string): Promise<void>
++  /**
++   * Lock or unlock a persistent recruiting/commission partition in the main process.
++   * When locked, denies all new-window requests and immediately closes any open child popup windows.
++   * @param partition - persistent recruiting/beisen/zhiyu/commission partition name.
++   * @param locked - whether AI currently holds the exclusive platform mutex.
++   */
++  setPartitionLocked?(partition: string, locked: boolean): Promise<void>
    /** @param lease - originating guest. @param listener - approved URL consumer. @returns unsubscribe callback. */
    onOpenRequested(lease: DesktopBrowserLeaseId, listener: (url: string) => void): () => void
  }
