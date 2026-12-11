@@ -385,6 +385,7 @@ export interface LiepinSignalClassification {
   kind: LiepinErrorKind
   isRiskBlocked: boolean
   isAuthLost: boolean
+  retryable?: boolean
   code: string
   chineseReason: string
   remediation?: string
@@ -915,6 +916,7 @@ export function parseLastJsonObject(stdout: string): Record<string, unknown> | n
 function extractErrorFields(payload: Record<string, unknown> | null): {
   code: string | null
   message: string | null
+  details?: unknown
 } {
   if (!payload) return { code: null, message: null }
   const errorObj =
@@ -924,16 +926,21 @@ function extractErrorFields(payload: Record<string, unknown> | null): {
   const code =
     typeof errorObj?.code === 'string'
       ? errorObj.code
-      : typeof payload.code === 'string'
-        ? payload.code
-        : null
+      : typeof payload.errorCode === 'string'
+        ? payload.errorCode
+        : typeof payload.code === 'string'
+          ? payload.code
+          : null
   const message =
     typeof errorObj?.message === 'string'
       ? errorObj.message
-      : typeof payload.message === 'string'
-        ? payload.message
-        : null
-  return { code, message }
+      : typeof payload.errorMessage === 'string'
+        ? payload.errorMessage
+        : typeof payload.message === 'string'
+          ? payload.message
+          : null
+  const details = errorObj?.details !== undefined ? errorObj.details : payload.details
+  return details !== undefined ? { code, message, details } : { code, message }
 }
 
 export function classifyLiepinSignal(
@@ -1038,6 +1045,47 @@ export function classifyLiepinSignal(
       isAuthLost: false,
       code: 'PARTIAL_OK',
       chineseReason: '已按上限返回当前页结果（可继续翻页）'
+    }
+  }
+
+  // Classify explicit argument/context contract errors BEFORE exitCode=2 auth_required fallback
+  // so CLI `INVALID_ARGUMENT` or plugin-side context blocks never misclassify as auth loss or trigger blind retries.
+  const isContractArgError =
+    payloadCode === 'INVALID_ARGUMENT' ||
+    payloadCode === 'ZHILIAN_GREET_CONTEXT_MISSING' ||
+    payloadCode === 'ZHILIAN_CONTACT_CONTEXT_MISSING' ||
+    /\b(?:INVALID_ARGUMENT|ZHILIAN_GREET_CONTEXT_MISSING|ZHILIAN_CONTACT_CONTEXT_MISSING)\b/.test(
+      inspectText
+    )
+  if (isContractArgError && payload?.ok !== true) {
+    const resolvedCode =
+      payloadCode ||
+      /\b(ZHILIAN_GREET_CONTEXT_MISSING|ZHILIAN_CONTACT_CONTEXT_MISSING|INVALID_ARGUMENT)\b/.exec(
+        inspectText
+      )?.[1] ||
+      'INVALID_ARGUMENT'
+    const isZhilianContextMissing =
+      resolvedCode === 'ZHILIAN_GREET_CONTEXT_MISSING' ||
+      resolvedCode === 'ZHILIAN_CONTACT_CONTEXT_MISSING'
+    const fallbackReason = isZhilianContextMissing
+      ? '缺少必需的智联候选人上下文，已由插件直接拦截（未启动 CLI）；请勿重复重试，请先刷新寻源或会话上下文。'
+      : '参数或前置上下文不符合平台 CLI 契约（INVALID_ARGUMENT），请勿以相同参数重复重试。'
+    const remediation =
+      resolvedCode === 'ZHILIAN_GREET_CONTEXT_MISSING'
+        ? '请勿重复调用 recruit_channel_greet 重试；请先对该岗位执行一次推荐池（recruit_channel_recommend）或搜索（recruit_channel_search）刷新该候选人的寻源上下文后再发起打招呼。'
+        : resolvedCode === 'ZHILIAN_CONTACT_CONTEXT_MISSING'
+          ? '请勿以相同参数重复重试；请先刷新智联沟通会话列表（recruit_channel_conversations）后再发起操作。'
+          : '请勿以相同参数重复重试；请检查缺失或无效的参数字段，或先刷新推荐池/搜索/会话上下文后再发起操作。'
+    return {
+      exitCode: exitCode === 0 ? 1 : exitCode,
+      category: 'business_error',
+      kind: 'business_error',
+      isRiskBlocked: false,
+      isAuthLost: false,
+      retryable: false,
+      code: resolvedCode,
+      chineseReason: payloadMessage?.trim() || fallbackReason,
+      remediation
     }
   }
 
@@ -2222,6 +2270,92 @@ export function classifyPlatformSignal(
   }
 }
 
+const ZHILIAN_SOURCING_CACHE_MAX_ENTRIES = 1000
+const ZHILIAN_SOURCING_CACHE_TTL_MS = 30 * 24 * 60 * 60 * 1000
+const ZHILIAN_ARTIFACT_RECOVERY_MAX_FILES = 120
+const ZHILIAN_ARTIFACT_RECOVERY_MAX_BYTES = 16 * 1024 * 1024
+
+interface ZhilianSourcingCacheEntry {
+  sourceFile: string
+  sourceIndex: number
+  jobNumber: string
+  api: 'recommend' | 'search'
+  uid?: string
+  resumeNumber?: string
+  updatedAt: string
+}
+
+type HydrateZhilianContactResult =
+  | { ok: true; payload: Record<string, unknown> }
+  | {
+      ok: false
+      errorCode: 'ZHILIAN_GREET_CONTEXT_MISSING' | 'ZHILIAN_CONTACT_CONTEXT_MISSING'
+      errorMessage: string
+      remediation: string
+      missingFields: string[]
+      diagnostics: Record<string, unknown>
+    }
+
+function extractZhilianSourcingCandidateIds(cand: Record<string, unknown>): {
+  uid: string
+  resumeNumber: string
+  keys: string[]
+} {
+  const userObj = isPlainRecord(cand.user) ? cand.user : null
+  const resumeObj = isPlainRecord(cand.resume) ? cand.resume : null
+  const readClean = (val: unknown): string => {
+    if (val === undefined || val === null) return ''
+    return String(val).trim()
+  }
+  const uidCandidates = [
+    cand.userMasterId,
+    cand.userId,
+    cand.uid,
+    userObj?.userMasterId,
+    userObj?.userId,
+    userObj?.id
+  ]
+    .map(readClean)
+    .filter(Boolean)
+  const resumeCandidates = [
+    cand.resumeNumber,
+    cand.resumeId,
+    cand.number,
+    resumeObj?.resumeNumber,
+    resumeObj?.number
+  ]
+    .map(readClean)
+    .filter(Boolean)
+  const extraCandidates = [cand.candidateRef].map(readClean).filter(Boolean)
+  const keys = [...new Set([...uidCandidates, ...resumeCandidates, ...extraCandidates])]
+  return {
+    uid: uidCandidates[0] ?? '',
+    resumeNumber: resumeCandidates[0] ?? '',
+    keys
+  }
+}
+
+function extractZhilianSourcingListAndJob(
+  parsed: Record<string, unknown>
+): { list: Array<Record<string, unknown>>; jobNumber: string } {
+  const resp = isPlainRecord(parsed.response) ? parsed.response : null
+  const respData = isPlainRecord(resp?.data)
+    ? resp.data
+    : isPlainRecord(parsed.data)
+      ? parsed.data
+      : null
+  const rawList = Array.isArray(respData?.list)
+    ? respData.list
+    : Array.isArray(parsed.list)
+      ? parsed.list
+      : []
+  const list = rawList.filter((item): item is Record<string, unknown> => isPlainRecord(item))
+  const reqObj = isPlainRecord(parsed.request) ? parsed.request : null
+  const scopeObj = isPlainRecord(reqObj?.scope) ? reqObj.scope : null
+  const jobNumber = String(scopeObj?.jobNumber ?? reqObj?.jobNumber ?? parsed.jobNumber ?? '').trim()
+  return { list, jobNumber }
+}
+
 export class NodeCliRunner {
   private nodeBinaryPath: string
   private recruitingSkillsPath: string
@@ -2249,10 +2383,8 @@ export class NodeCliRunner {
   private readonly zhilianAttachmentEvidenceMap = new Map<string, string>()
   private readonly zhilianAttachmentUidMap = new Map<string, string>()
   private readonly zhilianResumeToUidCache = new Map<string, string>()
-  private readonly zhilianSourcingCache = new Map<
-    string,
-    { sourceFile: string; sourceIndex: number; jobNumber: string; api: 'recommend' | 'search' }
-  >()
+  private readonly zhilianSourcingCache = new Map<string, ZhilianSourcingCacheEntry>()
+  private readonly zhilianDiskCacheLoadedWorkspaces = new Set<string>()
   private readonly zhilianConversationCache = new Map<
     string,
     { sourceFile: string; sourceIndex: number; jobNumber: string; sessionId: string }
@@ -2366,6 +2498,442 @@ export class NodeCliRunner {
     return `${this.resolveActiveSlotKey(platform)}::${rawKey}`
   }
 
+  private zhilianSafeSlotSegment(): string {
+    const activeSlot = this.resolveActiveSlot('zhilian')
+    const slotId = activeSlot?.accountId?.trim() || DEFAULT_ACCOUNT_SLOT_ID
+    return slotId.replace(/[^a-zA-Z0-9_-]/g, '_') || DEFAULT_ACCOUNT_SLOT_ID
+  }
+
+  private zhilianArtifactRelDir(targetWs: string): string {
+    const activeSlot = this.resolveActiveSlot('zhilian')
+    const isSharedSecondaryWorkspace = Boolean(
+      activeSlot &&
+        activeSlot.accountId !== DEFAULT_ACCOUNT_SLOT_ID &&
+        path.resolve(targetWs) === path.resolve(this.hrWorkspace)
+    )
+    if (isSharedSecondaryWorkspace) {
+      return path.join('招聘档案', 'zhilian', 'runs', '_dsh-artifacts', 'slots', this.zhilianSafeSlotSegment())
+    }
+    return path.join('招聘档案', 'zhilian', 'runs', '_dsh-artifacts')
+  }
+
+  private zhilianSourcingDiskCachePath(workspaceDir?: string): string {
+    const targetWs = this.resolveEffectiveWorkspaceDir('zhilian', workspaceDir)
+    const activeSlot = this.resolveActiveSlot('zhilian')
+    const slotId = activeSlot?.accountId?.trim() || DEFAULT_ACCOUNT_SLOT_ID
+    const filename =
+      slotId === DEFAULT_ACCOUNT_SLOT_ID
+        ? '_dsh-zhilian-sourcing-cache.json'
+        : `_dsh-zhilian-sourcing-cache-${this.zhilianSafeSlotSegment()}.json`
+    return path.join(targetWs, '招聘档案', 'zhilian', 'runs', filename)
+  }
+
+  private resolveZhilianStateRootForCache(): string | null {
+    const activeSlot = this.resolveActiveSlot('zhilian')
+    if (activeSlot?.stateRoot && activeSlot.stateRoot.trim()) {
+      return path.resolve(expandHomeDir(activeSlot.stateRoot))
+    }
+    return null
+  }
+
+  private async ensureZhilianSourcingDiskCacheLoaded(workspaceDir?: string): Promise<void> {
+    if (this.executor !== defaultCommandExecutor) return
+    const slotKey = this.resolveActiveSlotKey('zhilian')
+    const expectedStateRoot = this.resolveZhilianStateRootForCache()
+    const cachePath = this.zhilianSourcingDiskCachePath(workspaceDir)
+    const scopeKey = `${slotKey}:${expectedStateRoot ?? ''}:${cachePath}`
+    if (this.zhilianDiskCacheLoadedWorkspaces.has(scopeKey)) return
+    this.zhilianDiskCacheLoadedWorkspaces.add(scopeKey)
+    try {
+      const raw = await fs.readFile(cachePath, 'utf8')
+      const parsed = JSON.parse(raw) as unknown
+      if (!isPlainRecord(parsed)) return
+      if (typeof parsed.slotKey === 'string' && parsed.slotKey.trim() && parsed.slotKey !== slotKey) {
+        return
+      }
+      const fileStateRoot =
+        typeof parsed.stateRoot === 'string' && parsed.stateRoot.trim()
+          ? path.resolve(expandHomeDir(parsed.stateRoot))
+          : null
+      if (fileStateRoot !== expectedStateRoot) {
+        return
+      }
+      const now = Date.now()
+      const entries = Array.isArray(parsed.entries) ? parsed.entries : []
+      for (const item of entries) {
+        if (!isPlainRecord(item)) continue
+        const sourceFile = typeof item.sourceFile === 'string' ? item.sourceFile.trim() : ''
+        const sourceIndex =
+          typeof item.sourceIndex === 'number' && Number.isInteger(item.sourceIndex)
+            ? item.sourceIndex
+            : -1
+        const jobNumber = typeof item.jobNumber === 'string' ? item.jobNumber.trim() : ''
+        const api: 'recommend' | 'search' = item.api === 'search' ? 'search' : 'recommend'
+        const updatedAt =
+          typeof item.updatedAt === 'string' && item.updatedAt.trim()
+            ? item.updatedAt.trim()
+            : new Date(now).toISOString()
+        const updatedMs = Date.parse(updatedAt)
+        if (!sourceFile || sourceIndex < 0) continue
+        if (Number.isFinite(updatedMs) && now - updatedMs > ZHILIAN_SOURCING_CACHE_TTL_MS) {
+          continue
+        }
+        const uid = typeof item.uid === 'string' && item.uid.trim() ? item.uid.trim() : undefined
+        const resumeNumber =
+          typeof item.resumeNumber === 'string' && item.resumeNumber.trim()
+            ? item.resumeNumber.trim()
+            : undefined
+        const entry: ZhilianSourcingCacheEntry = {
+          sourceFile,
+          sourceIndex,
+          jobNumber,
+          api,
+          ...(uid ? { uid } : {}),
+          ...(resumeNumber ? { resumeNumber } : {}),
+          updatedAt
+        }
+        const rawKeys = Array.isArray(item.keys) ? item.keys : []
+        const allKeys = new Set<string>()
+        for (const k of [...rawKeys, uid, resumeNumber]) {
+          if (k !== undefined && k !== null && String(k).trim()) {
+            allKeys.add(String(k).trim())
+          }
+        }
+        for (const key of allKeys) {
+          const scoped = this.scopedCacheKey('zhilian', key)
+          if (!this.zhilianSourcingCache.has(scoped)) {
+            this.zhilianSourcingCache.set(scoped, entry)
+          }
+        }
+      }
+    } catch {
+      // Cache file does not exist yet or is unreadable; ignore cleanly
+    }
+  }
+
+  private async persistZhilianSourcingDiskCache(workspaceDir?: string): Promise<void> {
+    if (this.executor !== defaultCommandExecutor) return
+    await this.ensureZhilianSourcingDiskCacheLoaded(workspaceDir)
+    const slotKey = this.resolveActiveSlotKey('zhilian')
+    const slotPrefix = `${slotKey}::`
+    const cachePath = this.zhilianSourcingDiskCachePath(workspaceDir)
+    const expectedStateRoot = this.resolveZhilianStateRootForCache()
+    const now = Date.now()
+
+    const grouped = new Map<
+      string,
+      { entry: ZhilianSourcingCacheEntry; keys: Set<string>; updatedMs: number }
+    >()
+    for (const [scopedKey, entry] of this.zhilianSourcingCache.entries()) {
+      if (!scopedKey.startsWith(slotPrefix)) continue
+      const rawKey = scopedKey.slice(slotPrefix.length).trim()
+      if (!rawKey || !entry.sourceFile || entry.sourceIndex < 0) continue
+      const updatedMs = Date.parse(entry.updatedAt)
+      if (Number.isFinite(updatedMs) && now - updatedMs > ZHILIAN_SOURCING_CACHE_TTL_MS) {
+        this.zhilianSourcingCache.delete(scopedKey)
+        continue
+      }
+      const dedupKey = `${entry.sourceFile}#${entry.sourceIndex}#${entry.jobNumber}#${entry.api}`
+      const existing = grouped.get(dedupKey)
+      if (existing) {
+        existing.keys.add(rawKey)
+        if (entry.uid) existing.keys.add(entry.uid)
+        if (entry.resumeNumber) existing.keys.add(entry.resumeNumber)
+        if (Number.isFinite(updatedMs) && updatedMs > existing.updatedMs) {
+          existing.entry = entry
+          existing.updatedMs = updatedMs
+        }
+      } else {
+        const keys = new Set<string>([rawKey])
+        if (entry.uid) keys.add(entry.uid)
+        if (entry.resumeNumber) keys.add(entry.resumeNumber)
+        grouped.set(dedupKey, {
+          entry,
+          keys,
+          updatedMs: Number.isFinite(updatedMs) ? updatedMs : now
+        })
+      }
+    }
+
+    const sorted = [...grouped.values()]
+      .sort((a, b) => a.updatedMs - b.updatedMs)
+      .slice(-ZHILIAN_SOURCING_CACHE_MAX_ENTRIES)
+      .map(({ entry, keys }) => ({
+        keys: [...keys],
+        ...(entry.uid ? { uid: entry.uid } : {}),
+        ...(entry.resumeNumber ? { resumeNumber: entry.resumeNumber } : {}),
+        sourceFile: entry.sourceFile,
+        sourceIndex: entry.sourceIndex,
+        jobNumber: entry.jobNumber,
+        api: entry.api,
+        updatedAt: entry.updatedAt
+      }))
+
+    try {
+      await writeJsonFileAtomically0600(cachePath, {
+        version: 1,
+        slotKey,
+        stateRoot: expectedStateRoot,
+        updatedAt: new Date(now).toISOString(),
+        entries: sorted
+      })
+    } catch {
+      // Non-fatal best-effort cache persistence
+    }
+  }
+
+  private resolveWorkspaceFilePath(targetWs: string, filePath: string): string {
+    const trimmed = filePath.trim()
+    return path.isAbsolute(trimmed) ? path.resolve(trimmed) : path.resolve(targetWs, trimmed)
+  }
+
+  private async isExistingRegularFile(absPath: string): Promise<boolean> {
+    try {
+      const stat = await fs.stat(absPath)
+      return stat.isFile() && stat.size <= ZHILIAN_ARTIFACT_RECOVERY_MAX_BYTES
+    } catch {
+      return false
+    }
+  }
+
+  private async verifyZhilianSourcingFileEntry(
+    targetWs: string,
+    candidateKeySet: ReadonlySet<string>,
+    entry: { sourceFile: string; sourceIndex: number; jobNumber: string; api?: 'recommend' | 'search' },
+    preferredJobNumber?: string
+  ): Promise<
+    | {
+        valid: true
+        sourceFile: string
+        sourceIndex: number
+        jobNumber: string
+        api: 'recommend' | 'search'
+        uid: string
+        resumeNumber: string
+        keys: string[]
+      }
+    | { valid: false; reason: 'missing_file' | 'invalid_json' | 'index_mismatch' | 'missing_job_number' }
+  > {
+    const absFile = this.resolveWorkspaceFilePath(targetWs, entry.sourceFile)
+    if (!(await this.isExistingRegularFile(absFile))) {
+      return { valid: false, reason: 'missing_file' }
+    }
+    let parsed: unknown
+    try {
+      parsed = JSON.parse(await fs.readFile(absFile, 'utf8'))
+    } catch {
+      return { valid: false, reason: 'invalid_json' }
+    }
+    if (!isPlainRecord(parsed)) {
+      return { valid: false, reason: 'invalid_json' }
+    }
+    const { list, jobNumber: fileJobNumber } = extractZhilianSourcingListAndJob(parsed)
+    if (entry.sourceIndex < 0 || entry.sourceIndex >= list.length) {
+      return { valid: false, reason: 'index_mismatch' }
+    }
+    const cand = list[entry.sourceIndex]
+    const extracted = extractZhilianSourcingCandidateIds(cand)
+    const matched = extracted.keys.some((k) => candidateKeySet.has(k))
+    if (!matched) {
+      return { valid: false, reason: 'index_mismatch' }
+    }
+    const effectiveJobNumber = (preferredJobNumber || entry.jobNumber || fileJobNumber).trim()
+    if (!effectiveJobNumber) {
+      return { valid: false, reason: 'missing_job_number' }
+    }
+    const inferredApi: 'recommend' | 'search' =
+      entry.api ?? (/^search/i.test(path.basename(absFile)) ? 'search' : 'recommend')
+    return {
+      valid: true,
+      sourceFile: entry.sourceFile,
+      sourceIndex: entry.sourceIndex,
+      jobNumber: effectiveJobNumber,
+      api: inferredApi,
+      uid: extracted.uid,
+      resumeNumber: extracted.resumeNumber,
+      keys: extracted.keys
+    }
+  }
+
+  private invalidateZhilianSourcingEntriesForSourceFile(sourceFile: string): boolean {
+    const slotPrefix = `${this.resolveActiveSlotKey('zhilian')}::`
+    let removed = false
+    for (const [scopedKey, entry] of this.zhilianSourcingCache.entries()) {
+      if (!scopedKey.startsWith(slotPrefix)) continue
+      if (entry.sourceFile === sourceFile) {
+        this.zhilianSourcingCache.delete(scopedKey)
+        removed = true
+      }
+    }
+    return removed
+  }
+
+  private async recoverZhilianSourcingContextFromDisk(
+    targetWs: string,
+    workspaceDir: string | undefined,
+    candidateKeySet: ReadonlySet<string>,
+    options?: {
+      preferredApi?: 'recommend' | 'search'
+      preferredJobNumber?: string
+    }
+  ): Promise<{
+    sourceFile: string
+    sourceIndex: number
+    jobNumber: string
+    api: 'recommend' | 'search'
+    uid: string
+    resumeNumber: string
+  } | null> {
+    if (candidateKeySet.size === 0) return null
+    const artifactRelDir = this.zhilianArtifactRelDir(targetWs)
+    const artifactAbsDir = path.join(targetWs, artifactRelDir)
+    const runsAbsDir = path.join(targetWs, '招聘档案', 'zhilian', 'runs')
+    const isSharedSecondaryWorkspace =
+      artifactRelDir !== path.join('招聘档案', 'zhilian', 'runs', '_dsh-artifacts')
+
+    const candidateDirs = isSharedSecondaryWorkspace
+      ? [artifactAbsDir]
+      : [artifactAbsDir, runsAbsDir]
+
+    const discoveredFiles: Array<{
+      absPath: string
+      relPath: string
+      mtimeMs: number
+      api: 'recommend' | 'search'
+    }> = []
+    const seenAbs = new Set<string>()
+
+    for (const dir of candidateDirs) {
+      let entries: string[]
+      try {
+        entries = await fs.readdir(dir)
+      } catch {
+        continue
+      }
+      for (const name of entries) {
+        const lower = name.toLowerCase()
+        if (!lower.endsWith('.json')) continue
+        if (lower.startsWith('_dsh-') || lower.endsWith('.plan.json')) continue
+        const isRecommend = lower.startsWith('recommend-') || lower === 'recommend.json' || lower.startsWith('recommend_')
+        const isSearch = lower.startsWith('search-') || lower === 'search.json' || lower.startsWith('search_')
+        if (!isRecommend && !isSearch) continue
+        const absPath = path.join(dir, name)
+        if (seenAbs.has(absPath)) continue
+        seenAbs.add(absPath)
+        try {
+          const stat = await fs.stat(absPath)
+          if (!stat.isFile() || stat.size <= 0 || stat.size > ZHILIAN_ARTIFACT_RECOVERY_MAX_BYTES) {
+            continue
+          }
+          discoveredFiles.push({
+            absPath,
+            relPath: path.relative(targetWs, absPath),
+            mtimeMs: stat.mtimeMs,
+            api: isSearch ? 'search' : 'recommend'
+          })
+        } catch {
+          // Skip transient/unreadable files
+        }
+      }
+    }
+
+    if (discoveredFiles.length === 0) return null
+
+    // Sort newest first; prefer matching api first when caller explicitly specified source
+    discoveredFiles.sort((a, b) => {
+      if (options?.preferredApi) {
+        const aPref = a.api === options.preferredApi ? 0 : 1
+        const bPref = b.api === options.preferredApi ? 0 : 1
+        if (aPref !== bPref) return aPref - bPref
+      }
+      return b.mtimeMs - a.mtimeMs
+    })
+
+    const boundedFiles = discoveredFiles.slice(0, ZHILIAN_ARTIFACT_RECOVERY_MAX_FILES)
+    let fallbackMatch: {
+      sourceFile: string
+      sourceIndex: number
+      jobNumber: string
+      api: 'recommend' | 'search'
+      uid: string
+      resumeNumber: string
+      keys: string[]
+      priority: number
+    } | null = null
+
+    for (const file of boundedFiles) {
+      let parsed: unknown
+      try {
+        parsed = JSON.parse(await fs.readFile(file.absPath, 'utf8'))
+      } catch {
+        continue
+      }
+      if (!isPlainRecord(parsed)) continue
+      const { list, jobNumber: fileJobNumber } = extractZhilianSourcingListAndJob(parsed)
+      if (list.length === 0) continue
+
+      for (let i = 0; i < list.length; i += 1) {
+        const cand = list[i]
+        const extracted = extractZhilianSourcingCandidateIds(cand)
+        if (!extracted.keys.some((k) => candidateKeySet.has(k))) continue
+
+        const candJobNumber = String(cand.jobNumber ?? '').trim()
+        const resolvedFileJob = fileJobNumber || candJobNumber
+        const preferredJob = options?.preferredJobNumber?.trim() || ''
+        const effectiveJobNumber = preferredJob || resolvedFileJob
+        if (!effectiveJobNumber) continue
+
+        const apiMatches = !options?.preferredApi || file.api === options.preferredApi
+        const jobMatches =
+          !preferredJob || !resolvedFileJob || resolvedFileJob === preferredJob
+        const priority = apiMatches && jobMatches ? 1 : jobMatches ? 2 : 3
+
+        if (!fallbackMatch || priority < fallbackMatch.priority) {
+          fallbackMatch = {
+            sourceFile: file.relPath,
+            sourceIndex: i,
+            jobNumber: effectiveJobNumber,
+            api: file.api,
+            uid: extracted.uid,
+            resumeNumber: extracted.resumeNumber,
+            keys: extracted.keys,
+            priority
+          }
+        }
+        if (priority === 1) break
+      }
+      if (fallbackMatch?.priority === 1) break
+    }
+
+    if (!fallbackMatch) return null
+
+    // Warm in-memory + disk cache so follow-up calls are instant O(1) hits
+    const nowIso = new Date().toISOString()
+    const cacheEntry: ZhilianSourcingCacheEntry = {
+      sourceFile: fallbackMatch.sourceFile,
+      sourceIndex: fallbackMatch.sourceIndex,
+      jobNumber: fallbackMatch.jobNumber,
+      api: fallbackMatch.api,
+      ...(fallbackMatch.uid ? { uid: fallbackMatch.uid } : {}),
+      ...(fallbackMatch.resumeNumber ? { resumeNumber: fallbackMatch.resumeNumber } : {}),
+      updatedAt: nowIso
+    }
+    const warmKeys = new Set<string>([...fallbackMatch.keys, ...candidateKeySet])
+    for (const key of warmKeys) {
+      this.zhilianSourcingCache.set(this.scopedCacheKey('zhilian', key), cacheEntry)
+    }
+    await this.persistZhilianSourcingDiskCache(workspaceDir)
+
+    return {
+      sourceFile: fallbackMatch.sourceFile,
+      sourceIndex: fallbackMatch.sourceIndex,
+      jobNumber: fallbackMatch.jobNumber,
+      api: fallbackMatch.api,
+      uid: fallbackMatch.uid,
+      resumeNumber: fallbackMatch.resumeNumber
+    }
+  }
+
   private async persistZhilianArtifact(
     workspaceDir: string | undefined,
     kind: 'recommend' | 'search' | 'conversations' | 'resume' | 'history',
@@ -2374,7 +2942,7 @@ export class NodeCliRunner {
   ): Promise<string | null> {
     if (this.executor !== defaultCommandExecutor || !data || typeof data !== 'object') return null
     const targetWs = this.resolveEffectiveWorkspaceDir('zhilian', workspaceDir)
-    const relDir = path.join('招聘档案', 'zhilian', 'runs', '_dsh-artifacts')
+    const relDir = this.zhilianArtifactRelDir(targetWs)
     const absDir = path.join(targetWs, relDir)
     await fs.mkdir(absDir, { recursive: true, mode: 0o700 }).catch(() => undefined)
     const filename = `${kind}-${randomUUID().slice(0, 12)}.json`
@@ -2395,36 +2963,32 @@ export class NodeCliRunner {
         : null
     const respData = resp?.data
 
-    if ((kind === 'recommend' || kind === 'search') && respData && typeof respData === 'object') {
-      const list = Array.isArray((respData as Record<string, unknown>).list)
-        ? ((respData as Record<string, unknown>).list as Array<Record<string, unknown>>)
-        : []
-      const reqObj =
-        data.request && typeof data.request === 'object'
-          ? (data.request as Record<string, unknown>)
-          : null
-      const scopeObj =
-        reqObj?.scope && typeof reqObj.scope === 'object'
-          ? (reqObj.scope as Record<string, unknown>)
-          : null
-      const jobNumber = String(scopeObj?.jobNumber ?? meta?.jobNumber ?? '').trim()
+    if (kind === 'recommend' || kind === 'search') {
+      const { list, jobNumber: parsedJobNumber } = extractZhilianSourcingListAndJob(data)
+      const jobNumber = String(parsedJobNumber || meta?.jobNumber || '').trim()
+      const nowIso = new Date().toISOString()
+      let indexedCount = 0
       for (let i = 0; i < list.length; i += 1) {
         const cand = list[i]
-        if (!cand || typeof cand !== 'object') continue
-        const entry = {
+        const extracted = extractZhilianSourcingCandidateIds(cand)
+        if (extracted.keys.length === 0) continue
+        const candJobNumber = jobNumber || String(cand.jobNumber ?? '').trim()
+        const entry: ZhilianSourcingCacheEntry = {
           sourceFile: relFile,
           sourceIndex: i,
-          jobNumber,
-          api: kind
+          jobNumber: candJobNumber,
+          api: kind,
+          ...(extracted.uid ? { uid: extracted.uid } : {}),
+          ...(extracted.resumeNumber ? { resumeNumber: extracted.resumeNumber } : {}),
+          updatedAt: nowIso
         }
-        for (const idVal of [cand.userMasterId, cand.userId, cand.resumeNumber]) {
-          if (idVal !== undefined && idVal !== null && String(idVal).trim()) {
-            this.zhilianSourcingCache.set(
-              this.scopedCacheKey('zhilian', String(idVal).trim()),
-              entry
-            )
-          }
+        for (const key of extracted.keys) {
+          this.zhilianSourcingCache.set(this.scopedCacheKey('zhilian', key), entry)
+          indexedCount += 1
         }
+      }
+      if (indexedCount > 0) {
+        await this.persistZhilianSourcingDiskCache(workspaceDir)
       }
     } else if (kind === 'conversations' && Array.isArray(respData)) {
       for (let i = 0; i < respData.length; i += 1) {
@@ -3449,36 +4013,279 @@ export class NodeCliRunner {
     rawInput: Record<string, unknown>,
     effectiveRequestId: string | undefined,
     workspaceDir: string | undefined
-  ): Promise<Record<string, unknown>> {
-    // Preserve full explicit Zhilian contact payloads (and stay untouched under mocked test executors)
-    if (
-      this.executor !== defaultCommandExecutor ||
-      (typeof rawInput.sourceFile === 'string' && typeof rawInput.reviewFile === 'string')
-    ) {
-      return rawInput
+  ): Promise<HydrateZhilianContactResult> {
+    // Stay untouched under mocked test executors (preserving CLI argument contract unit tests)
+    if (this.executor !== defaultCommandExecutor) {
+      return { ok: true, payload: rawInput }
+    }
+
+    const targetWs = this.resolveEffectiveWorkspaceDir('zhilian', workspaceDir)
+    const slotKey = this.resolveActiveSlotKey('zhilian')
+
+    // Backward compatibility: preserve full explicit Zhilian contact payloads when both sourceFile & reviewFile exist on disk
+    const explicitSourceFile = typeof rawInput.sourceFile === 'string' ? rawInput.sourceFile.trim() : ''
+    const explicitReviewFile = typeof rawInput.reviewFile === 'string' ? rawInput.reviewFile.trim() : ''
+    let staleSourceFileDetected = false
+    if (explicitSourceFile && explicitReviewFile) {
+      const explicitSourceAbs = this.resolveWorkspaceFilePath(targetWs, explicitSourceFile)
+      const explicitReviewAbs = this.resolveWorkspaceFilePath(targetWs, explicitReviewFile)
+      const [sourceExists, reviewExists] = await Promise.all([
+        this.isExistingRegularFile(explicitSourceAbs),
+        this.isExistingRegularFile(explicitReviewAbs)
+      ])
+      const explicitIdxValid =
+        rawInput.sourceIndex === undefined ||
+        (typeof rawInput.sourceIndex === 'number' &&
+          Number.isInteger(rawInput.sourceIndex) &&
+          rawInput.sourceIndex >= 0)
+      if (sourceExists && reviewExists && explicitIdxValid) {
+        return { ok: true, payload: rawInput }
+      }
+      if (!sourceExists) {
+        staleSourceFileDetected = true
+      }
     }
 
     const candObj =
       rawInput.candidate && typeof rawInput.candidate === 'object' && !Array.isArray(rawInput.candidate)
         ? (rawInput.candidate as Record<string, unknown>)
         : null
-    const uid = String(
-      rawInput.uid ??
-        rawInput.userId ??
-        candObj?.userId ??
-        candObj?.userMasterId ??
-        rawInput.candidateRef ??
-        ''
+    const explicitUid = String(
+      rawInput.uid ?? rawInput.userId ?? candObj?.userId ?? candObj?.userMasterId ?? candObj?.uid ?? ''
     ).trim()
-    if (!uid) return rawInput
-
     const resumeRef = String(
-      rawInput.resumeNumber ?? candObj?.resumeNumber ?? rawInput.candidateRef ?? ''
+      rawInput.resumeNumber ?? candObj?.resumeNumber ?? rawInput.candidateRef ?? candObj?.candidateRef ?? ''
+    ).trim()
+    let uid = explicitUid || resumeRef
+
+    const buildBlockedResult = (
+      missingFields: string[],
+      extraDiagnostics: Record<string, unknown> = {}
+    ): HydrateZhilianContactResult => {
+      const candidateLabel = [explicitUid, resumeRef].filter(Boolean).join(' / ') || '未指定候选人'
+      if (subcommand === 'greet') {
+        const staleNote = staleSourceFileDetected
+          ? '（检测到原缓存或入参指向的寻源产物文件已从磁盘删除，已自动失效并尝试本地产物兜底恢复，仍未找到有效记录）'
+          : ''
+        const remediation =
+          '请勿重复调用 recruit_channel_greet 重试；请先对该岗位执行一次推荐池（recruit_channel_recommend）或搜索（recruit_channel_search）刷新该候选人的寻源上下文后再发起打招呼。'
+        return {
+          ok: false,
+          errorCode: 'ZHILIAN_GREET_CONTEXT_MISSING',
+          errorMessage: `智联打招呼前置寻源上下文缺失（缺少有效 ${missingFields.join(' / ')}）：当前候选人（${candidateLabel}）的智联寻源上下文在内存缓存、持久化缓存与本地寻源产物目录中均未命中${staleNote}，常见于桌面端重启后或原寻源产物已清理。已由插件直接拦截（未启动 CLI）。${remediation}`,
+          remediation,
+          missingFields,
+          diagnostics: {
+            slotKey,
+            uid: uid || null,
+            candidateRef: resumeRef || null,
+            staleSourceFileDetected,
+            ...extraDiagnostics
+          }
+        }
+      }
+      const remediation =
+        '请勿以相同参数重复重试；请先调用 recruit_channel_conversations 刷新智联会话列表后再发起操作。'
+      return {
+        ok: false,
+        errorCode: 'ZHILIAN_CONTACT_CONTEXT_MISSING',
+        errorMessage: `智联沟通前置上下文缺失（缺少有效 ${missingFields.join(' / ')}）：当前候选人（${candidateLabel}）未能匹配到有效的会话或账号上下文。已由插件直接拦截（未启动 CLI）。${remediation}`,
+        remediation,
+        missingFields,
+        diagnostics: {
+          slotKey,
+          uid: uid || null,
+          candidateRef: resumeRef || null,
+          staleSourceFileDetected,
+          ...extraDiagnostics
+        }
+      }
+    }
+
+    if (!uid) {
+      return buildBlockedResult(['uid', 'sourceFile', 'sourceIndex', 'jobNumber'])
+    }
+
+    // Build all lookup keys for candidate matching (including resumeNumber <-> uid aliases)
+    const candidateKeys = new Set<string>()
+    for (const rawKey of [
+      explicitUid,
+      resumeRef,
+      rawInput.candidateRef,
+      candObj?.userId,
+      candObj?.userMasterId,
+      candObj?.uid,
+      candObj?.resumeNumber,
+      candObj?.candidateRef
+    ]) {
+      if (rawKey !== undefined && rawKey !== null && String(rawKey).trim()) {
+        const cleaned = String(rawKey).trim()
+        candidateKeys.add(cleaned)
+        const mappedUid = this.zhilianResumeToUidCache.get(this.scopedCacheKey('zhilian', cleaned))
+        if (mappedUid) candidateKeys.add(mappedUid)
+      }
+    }
+
+    const preferredSource =
+      rawInput.source === 'recommend' || rawInput.source === 'search' ? rawInput.source : undefined
+
+    // Step 1 (Local-only, 0 CLI calls for greet): resolve & verify sourceFile + sourceIndex + jobNumber
+    let sourceFile = explicitSourceFile
+    let sourceIndex =
+      typeof rawInput.sourceIndex === 'number' && Number.isInteger(rawInput.sourceIndex)
+        ? rawInput.sourceIndex
+        : -1
+    let jobNumber = String(
+      rawInput.jobNumber ?? rawInput.jobId ?? candObj?.jobNumber ?? candObj?.jobId ?? ''
     ).trim()
 
-    const targetWs = this.resolveEffectiveWorkspaceDir('zhilian', workspaceDir)
+    // Validate explicit sourceFile if caller provided one without reviewFile
+    if (sourceFile) {
+      const explicitAbs = this.resolveWorkspaceFilePath(targetWs, sourceFile)
+      if (!(await this.isExistingRegularFile(explicitAbs))) {
+        staleSourceFileDetected = true
+        sourceFile = ''
+        sourceIndex = -1
+      } else if (subcommand === 'greet' && sourceIndex >= 0) {
+        // Verify index bounds if it's a standard sourcing JSON with list[]
+        try {
+          const parsed = JSON.parse(await fs.readFile(explicitAbs, 'utf8')) as unknown
+          if (isPlainRecord(parsed)) {
+            const { list, jobNumber: fileJob } = extractZhilianSourcingListAndJob(parsed)
+            if (list.length > 0 && sourceIndex >= list.length) {
+              staleSourceFileDetected = true
+              sourceFile = ''
+              sourceIndex = -1
+            } else if (!jobNumber && fileJob) {
+              jobNumber = fileJob
+            }
+          }
+        } catch {
+          staleSourceFileDetected = true
+          sourceFile = ''
+          sourceIndex = -1
+        }
+      }
+    }
 
-    // Read workspace config for accountId & contactLedger path
+    if (!sourceFile || sourceIndex < 0) {
+      if (subcommand === 'greet') {
+        // 1a. Hydrate disk-persisted sourcing cache into memory (slot-isolated)
+        await this.ensureZhilianSourcingDiskCacheLoaded(workspaceDir)
+
+        // 1b. Look up in memory/persisted cache across all candidate keys & verify file exists on disk
+        const cacheHits: ZhilianSourcingCacheEntry[] = []
+        const seenHitFiles = new Set<string>()
+        for (const key of candidateKeys) {
+          const hit = this.zhilianSourcingCache.get(this.scopedCacheKey('zhilian', key))
+          if (!hit) continue
+          const sig = `${hit.sourceFile}#${hit.sourceIndex}`
+          if (seenHitFiles.has(sig)) continue
+          seenHitFiles.add(sig)
+          cacheHits.push(hit)
+        }
+        cacheHits.sort((a, b) => {
+          if (preferredSource) {
+            const aPref = a.api === preferredSource ? 0 : 1
+            const bPref = b.api === preferredSource ? 0 : 1
+            if (aPref !== bPref) return aPref - bPref
+          }
+          return Date.parse(b.updatedAt) - Date.parse(a.updatedAt)
+        })
+
+        let cacheMutated = false
+        for (const hit of cacheHits) {
+          const verified = await this.verifyZhilianSourcingFileEntry(
+            targetWs,
+            candidateKeys,
+            hit,
+            jobNumber || undefined
+          )
+          if (verified.valid) {
+            sourceFile = verified.sourceFile
+            sourceIndex = verified.sourceIndex
+            if (!jobNumber) jobNumber = verified.jobNumber
+            if (!explicitUid && verified.uid) uid = verified.uid
+            break
+          }
+          if (verified.reason === 'missing_file' || verified.reason === 'invalid_json') {
+            staleSourceFileDetected = true
+            if (this.invalidateZhilianSourcingEntriesForSourceFile(hit.sourceFile)) {
+              cacheMutated = true
+            }
+          }
+        }
+
+        // 1c. Cold-cache / pre-upgrade legacy fallback: bounded read-only scan of slot's sourcing artifacts on disk
+        if (!sourceFile || sourceIndex < 0 || !jobNumber) {
+          const recovered = await this.recoverZhilianSourcingContextFromDisk(
+            targetWs,
+            workspaceDir,
+            candidateKeys,
+            {
+              preferredApi: preferredSource,
+              preferredJobNumber: jobNumber || undefined
+            }
+          )
+          if (recovered) {
+            sourceFile = recovered.sourceFile
+            sourceIndex = recovered.sourceIndex
+            if (!jobNumber) jobNumber = recovered.jobNumber
+            if (!explicitUid && recovered.uid) uid = recovered.uid
+            cacheMutated = false // recoverZhilianSourcingContextFromDisk already persisted
+          }
+        }
+
+        if (cacheMutated) {
+          await this.persistZhilianSourcingDiskCache(workspaceDir)
+        }
+      } else {
+        let hit = this.zhilianConversationCache.get(this.scopedCacheKey('zhilian', uid))
+        if (hit && !(await this.isExistingRegularFile(this.resolveWorkspaceFilePath(targetWs, hit.sourceFile)))) {
+          staleSourceFileDetected = true
+          this.zhilianConversationCache.delete(this.scopedCacheKey('zhilian', uid))
+          hit = undefined
+        }
+        if (!hit) {
+          await this.channelConversations('zhilian', {
+            action: 'list',
+            tab: '全部',
+            page: 1,
+            pageSize: 50,
+            workspaceDir
+          })
+          hit = this.zhilianConversationCache.get(this.scopedCacheKey('zhilian', uid))
+        }
+        if (!hit) {
+          await this.channelConversations('zhilian', {
+            action: 'list',
+            unread: true,
+            page: 1,
+            pageSize: 50,
+            workspaceDir
+          })
+          hit = this.zhilianConversationCache.get(this.scopedCacheKey('zhilian', uid))
+        }
+        if (hit && (await this.isExistingRegularFile(this.resolveWorkspaceFilePath(targetWs, hit.sourceFile)))) {
+          sourceFile = hit.sourceFile
+          sourceIndex = hit.sourceIndex
+          if (!jobNumber) jobNumber = hit.jobNumber
+        }
+      }
+    }
+
+    if (!sourceFile || sourceIndex < 0 || !jobNumber) {
+      const missingFields: string[] = []
+      if (!sourceFile) missingFields.push('sourceFile')
+      if (sourceIndex < 0) missingFields.push('sourceIndex')
+      if (!jobNumber) missingFields.push('jobNumber')
+      return buildBlockedResult(missingFields, {
+        requestedJobId: jobNumber || null,
+        requestedSource: preferredSource ?? null
+      })
+    }
+
+    // Step 2: Read workspace config for accountId & contactLedger path (only AFTER valid sourcing context is confirmed!)
     let accountId = typeof rawInput.accountId === 'string' ? rawInput.accountId.trim() : ''
     let contactLedgerRel = path.join('招聘档案', 'zhilian', '沟通台账.json')
     let fraction = 0.3
@@ -3510,7 +4317,13 @@ export class NodeCliRunner {
           : null
       accountId = String(ident?.userId ?? whoRes.data?.accountId ?? whoRes.data?.userId ?? '').trim()
     }
-    if (!accountId) return rawInput
+    if (!accountId) {
+      return buildBlockedResult(['accountId'], {
+        sourceFile,
+        sourceIndex,
+        jobNumber
+      })
+    }
 
     // Ensure contact ledger JSON exists inside workspace
     const contactLedgerAbs = path.resolve(targetWs, contactLedgerRel)
@@ -3525,58 +4338,6 @@ export class NodeCliRunner {
       )
     }
 
-    // Resolve sourceFile + sourceIndex + jobNumber
-    let sourceFile = typeof rawInput.sourceFile === 'string' ? rawInput.sourceFile.trim() : ''
-    let sourceIndex = typeof rawInput.sourceIndex === 'number' ? rawInput.sourceIndex : -1
-    let jobNumber = String(
-      rawInput.jobNumber ?? rawInput.jobId ?? candObj?.jobNumber ?? ''
-    ).trim()
-
-    if (!sourceFile || sourceIndex < 0) {
-      if (subcommand === 'greet') {
-        const hit =
-          this.zhilianSourcingCache.get(this.scopedCacheKey('zhilian', uid)) ??
-          (resumeRef
-            ? this.zhilianSourcingCache.get(this.scopedCacheKey('zhilian', resumeRef))
-            : undefined)
-        if (hit) {
-          sourceFile = hit.sourceFile
-          sourceIndex = hit.sourceIndex
-          if (!jobNumber) jobNumber = hit.jobNumber
-        }
-      } else {
-        let hit = this.zhilianConversationCache.get(this.scopedCacheKey('zhilian', uid))
-        if (!hit) {
-          await this.channelConversations('zhilian', {
-            action: 'list',
-            tab: '全部',
-            page: 1,
-            pageSize: 50,
-            workspaceDir
-          })
-          hit = this.zhilianConversationCache.get(this.scopedCacheKey('zhilian', uid))
-        }
-        if (!hit) {
-          await this.channelConversations('zhilian', {
-            action: 'list',
-            unread: true,
-            page: 1,
-            pageSize: 50,
-            workspaceDir
-          })
-          hit = this.zhilianConversationCache.get(this.scopedCacheKey('zhilian', uid))
-        }
-        if (hit) {
-          sourceFile = hit.sourceFile
-          sourceIndex = hit.sourceIndex
-          if (!jobNumber) jobNumber = hit.jobNumber
-        }
-      }
-    }
-    if (!sourceFile || sourceIndex < 0 || !jobNumber) {
-      return rawInput
-    }
-
     // Resolve evidence & candidate reply fingerprints (for follow-up / mark-read)
     let evidenceFile =
       this.zhilianResumeFileCache.get(this.scopedCacheKey('zhilian', uid)) ??
@@ -3584,6 +4345,12 @@ export class NodeCliRunner {
         ? this.zhilianResumeFileCache.get(this.scopedCacheKey('zhilian', resumeRef))
         : undefined) ??
       sourceFile
+    if (
+      evidenceFile !== sourceFile &&
+      !(await this.isExistingRegularFile(this.resolveWorkspaceFilePath(targetWs, evidenceFile)))
+    ) {
+      evidenceFile = sourceFile
+    }
     let reviewedCandidateReplyFingerprints: string[] = []
 
     if (subcommand !== 'greet') {
@@ -3759,21 +4526,24 @@ export class NodeCliRunner {
     }
 
     return {
-      action: zhilianAction,
-      accountId,
-      uid,
-      jobNumber,
-      roleKey,
-      sourceFile,
-      sourceIndex,
-      reviewFile: reviewRel,
-      contactLedgerFile: contactLedgerRel,
-      ...(roundBudgetRel ? { roundBudgetFile: roundBudgetRel } : {}),
-      ...(subcommand !== 'mark-read' ? { message } : {}),
-      ...(rawInput.paymentMode ? { paymentMode: rawInput.paymentMode } : {}),
-      ...(rawInput.existingSearchCardAuthorized === true
-        ? { existingSearchCardAuthorized: true }
-        : {})
+      ok: true,
+      payload: {
+        action: zhilianAction,
+        accountId,
+        uid,
+        jobNumber,
+        roleKey,
+        sourceFile,
+        sourceIndex,
+        reviewFile: reviewRel,
+        contactLedgerFile: contactLedgerRel,
+        ...(roundBudgetRel ? { roundBudgetFile: roundBudgetRel } : {}),
+        ...(subcommand !== 'mark-read' ? { message } : {}),
+        ...(rawInput.paymentMode ? { paymentMode: rawInput.paymentMode } : {}),
+        ...(rawInput.existingSearchCardAuthorized === true
+          ? { existingSearchCardAuthorized: true }
+          : {})
+      }
     }
   }
 
@@ -5933,6 +6703,42 @@ export class NodeCliRunner {
       const existingPlan =
         typeof rawInput.plan === 'string' && rawInput.plan.trim() ? rawInput.plan.trim() : null
 
+      const buildZhilianHydrationBlockedResult = (
+        blocked: Extract<HydrateZhilianContactResult, { ok: false }>
+      ): CliExecutionResult<Record<string, unknown>> => {
+        const signal: LiepinSignalClassification = {
+          exitCode: 1,
+          category: 'business_error',
+          kind: 'business_error',
+          isRiskBlocked: false,
+          isAuthLost: false,
+          retryable: false,
+          code: blocked.errorCode,
+          chineseReason: blocked.errorMessage,
+          remediation: blocked.remediation
+        }
+        return {
+          ok: false,
+          exitCode: 1,
+          category: 'business_error',
+          data: {
+            retryable: false,
+            platform: 'zhilian',
+            action: subcommand,
+            errorCode: blocked.errorCode,
+            missingFields: blocked.missingFields,
+            remediation: blocked.remediation,
+            ...blocked.diagnostics
+          },
+          errorCode: blocked.errorCode,
+          errorMessage: blocked.errorMessage,
+          rawStdout: '',
+          rawStderr: blocked.errorMessage,
+          signal,
+          durationMs: 0
+        }
+      }
+
       if (params.execute !== true) {
         if (existingPlan) {
           return this.runChannelCommand<Record<string, unknown>>(
@@ -5950,9 +6756,12 @@ export class NodeCliRunner {
           undefined,
           params.workspaceDir
         )
-        const hasInput = Object.keys(hydrated).length > 0
+        if (!hydrated.ok) {
+          return buildZhilianHydrationBlockedResult(hydrated)
+        }
+        const hasInput = Object.keys(hydrated.payload).length > 0
         if (hasInput) {
-          return withTempJsonInputFile(`dsh-zhilian-${subcommand}`, hydrated, (filePath) =>
+          return withTempJsonInputFile(`dsh-zhilian-${subcommand}`, hydrated.payload, (filePath) =>
             this.runChannelCommand<Record<string, unknown>>(
               'zhilian',
               [...cmdTokens, '--input', filePath],
@@ -5987,9 +6796,10 @@ export class NodeCliRunner {
         effectiveRequestId,
         params.workspaceDir
       )
-      const targetWs = params.workspaceDir
-        ? path.resolve(expandHomeDir(params.workspaceDir))
-        : this.hrWorkspace
+      if (!hydrated.ok) {
+        return buildZhilianHydrationBlockedResult(hydrated)
+      }
+      const targetWs = this.resolveEffectiveWorkspaceDir('zhilian', params.workspaceDir)
       const planDir = path.join(targetWs, '招聘档案', 'zhilian', 'runs', '_dsh-plans')
       if (this.executor === defaultCommandExecutor) {
         await fs.mkdir(planDir, { recursive: true, mode: 0o700 }).catch(() => undefined)
@@ -5998,7 +6808,7 @@ export class NodeCliRunner {
 
       const planRes = await withTempJsonInputFile(
         `dsh-zhilian-${subcommand}`,
-        hydrated,
+        hydrated.payload,
         (filePath) =>
           this.runChannelCommand<Record<string, unknown>>(
             'zhilian',
@@ -6475,15 +7285,25 @@ export class NodeCliRunner {
         const payload = parseLastJsonObject(res.stdout) ?? parseLastJsonObject(res.stderr)
         const combined = `${res.stdout}\n${res.stderr}`
         const signal = classifyPlatformSignal(platform, combined, res.exitCode, payload)
-        const { code, message } = extractErrorFields(payload)
+        const { code, message, details } = extractErrorFields(payload)
         const ok = signal.category === 'success'
+        const resolvedErrorCode = ok ? null : code || signal.code
+        const fallbackErrorData =
+          !ok && payload?.data === undefined && signal.retryable === false
+            ? {
+                retryable: false,
+                errorCode: resolvedErrorCode,
+                ...(signal.remediation ? { remediation: signal.remediation } : {}),
+                ...(details !== undefined ? { details } : {})
+              }
+            : null
 
         const execResult: CliExecutionResult<T> = {
           ok,
           exitCode: res.exitCode,
           category: signal.category,
-          data: (payload?.data ?? (ok ? payload : null)) as T | null,
-          errorCode: ok ? null : code || signal.code,
+          data: (payload?.data ?? (ok ? payload : fallbackErrorData)) as T | null,
+          errorCode: resolvedErrorCode,
           errorMessage: ok ? null : redactSecrets(message || signal.chineseReason),
           rawStdout: redactSecrets(res.stdout),
           rawStderr: redactSecrets(res.stderr),
