@@ -418,6 +418,17 @@ export const zhiyuPushInputSchema = z.object({
     .max(20, '单次最多指定 20 位面试官'),
   roundId: z.string().trim().min(1).max(120).optional(),
   jobTitle: z.string().trim().min(1).max(200).optional(),
+  recommendedJobTitle: z.string().trim().min(1).max(200).optional(),
+  recommendedJobKey: z
+    .string()
+    .trim()
+    .min(1)
+    .max(200)
+    .refine(
+      (v) => !v.includes('\0') && !v.includes('..') && !v.includes('/') && !v.includes('\\'),
+      { message: 'recommendedJobKey 包含非法路径字符' }
+    )
+    .optional(),
   title: z.string().trim().min(1).max(200).optional(),
   account: z.string().trim().min(1).max(120).optional(),
   reportMarkdown: z.string().optional(),
@@ -2930,6 +2941,8 @@ export function createRecruitingToolRegistry(
         reviewerIds: input.reviewerIds,
         roundId: input.roundId,
         jobTitle: input.jobTitle,
+        recommendedJobTitle: input.recommendedJobTitle,
+        recommendedJobKey: input.recommendedJobKey,
         title: input.title,
         account: input.account,
         reportMarkdown: input.reportMarkdown,

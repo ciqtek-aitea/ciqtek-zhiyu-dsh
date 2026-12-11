@@ -3,7 +3,11 @@ import fsSync from 'node:fs'
 import fs from 'node:fs/promises'
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http'
 import path from 'node:path'
-import type { CandidateDecision, PlatformId } from '../../shared/types.js'
+import type {
+  CandidateDecision,
+  PlatformId,
+  RecommendedJobOption
+} from '../../shared/types.js'
 import {
   executeZhiyuPush,
   filterAndProjectCaptureBatches,
@@ -16,8 +20,10 @@ import {
 } from '../http-api.js'
 import type { CaptureBatchStore } from './capture-batch-store.js'
 import type { ConfigStore } from './config-store.js'
+import { JobPromptStore, normalizeJobTitleForMatch } from './job-prompt-store.js'
 import type { TalentPoolStore } from './talent-pool-store.js'
 import { ZhiyuClientError, type ZhiyuClient } from './zhiyu-client.js'
+import { ZhiyuPushService } from './zhiyu-push-service.js'
 
 const MAX_JSON_BODY_BYTES = 1024 * 1024 // 1MB
 const BRIDGE_VERSION = 1 as const
@@ -40,6 +46,7 @@ export interface MobileCalibrationAuditEntry {
   roundId: string | null
   resultCode: string
   batchId: string | null
+  isCrossJob?: boolean
 }
 
 export interface RecruitingMobileBridgeOptions {
@@ -47,6 +54,8 @@ export interface RecruitingMobileBridgeOptions {
   talentPoolStore: TalentPoolStore
   captureBatchStore: CaptureBatchStore
   zhiyuClient: ZhiyuClient
+  zhiyuPushService?: ZhiyuPushService
+  jobPromptStore?: JobPromptStore
   workbenchDir?: string
   logger?: {
     info?: (...args: unknown[]) => void
@@ -151,6 +160,8 @@ export class RecruitingMobileBridge {
   private readonly talentPoolStore: TalentPoolStore
   private readonly captureBatchStore: CaptureBatchStore
   private readonly zhiyuClient: ZhiyuClient
+  private readonly zhiyuPushService: ZhiyuPushService
+  private readonly jobPromptStore: JobPromptStore
   private readonly explicitWorkbenchDir?: string
   private readonly logger?: RecruitingMobileBridgeOptions['logger']
 
@@ -169,6 +180,15 @@ export class RecruitingMobileBridge {
     this.talentPoolStore = options.talentPoolStore
     this.captureBatchStore = options.captureBatchStore
     this.zhiyuClient = options.zhiyuClient
+    this.zhiyuPushService =
+      options.zhiyuPushService ??
+      new ZhiyuPushService({
+        configStore: options.configStore,
+        talentPoolStore: options.talentPoolStore,
+        captureBatchStore: options.captureBatchStore,
+        zhiyuClient: options.zhiyuClient
+      })
+    this.jobPromptStore = options.jobPromptStore ?? new JobPromptStore({ configStore: options.configStore })
     this.explicitWorkbenchDir = options.workbenchDir
     this.logger = options.logger
   }
@@ -318,7 +338,8 @@ export class RecruitingMobileBridge {
       uid: entry.uid ? entry.uid.slice(0, 256) : null,
       roundId: entry.roundId ? entry.roundId.slice(0, 160) : null,
       resultCode: entry.resultCode.slice(0, 80),
-      batchId: entry.batchId ? entry.batchId.slice(0, 160) : null
+      batchId: entry.batchId ? entry.batchId.slice(0, 160) : null,
+      ...(entry.isCrossJob !== undefined ? { isCrossJob: Boolean(entry.isCrossJob) } : {})
     }
     const line = `${JSON.stringify(sanitized)}\n`
     const filePath = this.getAuditLogPath()
@@ -391,7 +412,17 @@ export class RecruitingMobileBridge {
         const projected = filterAndProjectCaptureBatches(list, query, {
           stripRawResumeText: true
         })
-        writeHttpResponseLike(res, jsonOk({ ok: true, data: projected }))
+        const recommendedJobOptions = await this.buildRecommendedJobOptions(projected.jobs)
+        writeHttpResponseLike(
+          res,
+          jsonOk({
+            ok: true,
+            data: {
+              ...projected,
+              recommendedJobOptions
+            }
+          })
+        )
         return
       }
 
@@ -639,8 +670,9 @@ export class RecruitingMobileBridge {
         }
         const q = (query.q ?? '').trim()
         const page = query.page ? Math.max(1, Number(query.page) || 1) : 1
-        const reviewers = await this.zhiyuClient.searchReviewers(q, page)
-        writeHttpResponseLike(res, jsonOk({ ok: true, data: { reviewers } }))
+        const { reviewers, source } =
+          await this.zhiyuPushService.searchReviewersWithSourceForHttp(q, page)
+        writeHttpResponseLike(res, jsonOk({ ok: true, data: { reviewers, source } }))
         return
       }
 
@@ -662,7 +694,8 @@ export class RecruitingMobileBridge {
               configStore: this.configStore,
               talentPoolStore: this.talentPoolStore,
               captureBatchStore: this.captureBatchStore,
-              zhiyuClient: this.zhiyuClient
+              zhiyuClient: this.zhiyuClient,
+              zhiyuPushService: this.zhiyuPushService
             },
             body
           )
@@ -674,7 +707,8 @@ export class RecruitingMobileBridge {
             uid: candidateUids.join(','),
             roundId: resolvedRoundId,
             resultCode: 'ok',
-            batchId: result.transaction.batchId
+            batchId: result.transaction.batchId,
+            isCrossJob: Boolean(result.transaction.isCrossJob)
           })
           writeHttpResponseLike(res, jsonOk({ ok: true, data: result }))
         } catch (err) {
@@ -702,6 +736,64 @@ export class RecruitingMobileBridge {
     } catch (err) {
       writeHttpResponseLike(res, mapErrorToResponse(err))
     }
+  }
+
+  private async buildRecommendedJobOptions(
+    batchJobs: readonly string[]
+  ): Promise<RecommendedJobOption[]> {
+    const available = await this.jobPromptStore
+      .listAvailableJobs({ talentPoolStore: this.talentPoolStore })
+      .catch(() => [])
+    const byNormTitle = new Map<string, RecommendedJobOption>()
+    for (const opt of available) {
+      const title = opt.jobTitle.trim()
+      if (!title) continue
+      const norm = normalizeJobTitleForMatch(title)
+      if (!norm) continue
+      const existing = byNormTitle.get(norm)
+      if (!existing) {
+        byNormTitle.set(norm, {
+          jobTitle: title,
+          jobKey: opt.jobKey ?? null,
+          jobStatus: opt.jobStatus ?? 'unknown',
+          hasPrompt: Boolean(opt.hasPrompt),
+          source: opt.source
+        })
+      } else {
+        if (existing.jobStatus !== 'active' && opt.jobStatus === 'active') {
+          existing.jobStatus = 'active'
+        }
+        if (!existing.hasPrompt && opt.hasPrompt) {
+          existing.hasPrompt = true
+        }
+        if (!existing.jobKey && opt.jobKey) {
+          existing.jobKey = opt.jobKey
+        }
+      }
+    }
+    for (const rawTitle of batchJobs) {
+      const title = rawTitle.trim()
+      if (!title) continue
+      const norm = normalizeJobTitleForMatch(title)
+      if (!norm || byNormTitle.has(norm)) continue
+      byNormTitle.set(norm, {
+        jobTitle: title,
+        jobKey: null,
+        jobStatus: 'unknown',
+        hasPrompt: false,
+        source: 'batches'
+      })
+    }
+    const statusRank = (s?: RecommendedJobOption['jobStatus']): number =>
+      s === 'active' ? 0 : s === 'offline' ? 2 : 1
+    return [...byNormTitle.values()]
+      .sort((a, b) => {
+        const sr = statusRank(a.jobStatus) - statusRank(b.jobStatus)
+        if (sr !== 0) return sr
+        if (Boolean(a.hasPrompt) !== Boolean(b.hasPrompt)) return a.hasPrompt ? -1 : 1
+        return a.jobTitle.localeCompare(b.jobTitle, 'zh-CN')
+      })
+      .slice(0, 100)
   }
 
   private async parseJsonBodyOrRespondError(

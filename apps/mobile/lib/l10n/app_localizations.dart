@@ -7135,6 +7135,108 @@ abstract class AppLocalizations {
   /// In en, this message translates to:
   /// **'Sign out'**
   String get appUpdateSignOutEscape;
+
+  /// No description provided for @pushRecommendedJobLabel.
+  ///
+  /// In en, this message translates to:
+  /// **'Target recommended job (cross-job supported)'**
+  String get pushRecommendedJobLabel;
+
+  /// No description provided for @pushRecommendedJobHint.
+  ///
+  /// In en, this message translates to:
+  /// **'Type or pick an active / configured job…'**
+  String get pushRecommendedJobHint;
+
+  /// No description provided for @pushCrossJobBadge.
+  ///
+  /// In en, this message translates to:
+  /// **'Cross-job'**
+  String get pushCrossJobBadge;
+
+  /// No description provided for @pushResetOriginalJob.
+  ///
+  /// In en, this message translates to:
+  /// **'Reset job'**
+  String get pushResetOriginalJob;
+
+  /// No description provided for @pushCrossJobHint.
+  ///
+  /// In en, this message translates to:
+  /// **'From “{from}” → “{to}”; creates a new Zhiyu batch with source traceability'**
+  String pushCrossJobHint(String from, String to);
+
+  /// No description provided for @pushTitleManualKept.
+  ///
+  /// In en, this message translates to:
+  /// **'Custom title kept'**
+  String get pushTitleManualKept;
+
+  /// No description provided for @pushJobStatusActive.
+  ///
+  /// In en, this message translates to:
+  /// **'Active'**
+  String get pushJobStatusActive;
+
+  /// No description provided for @pushCrossJobAutoNoteHint.
+  ///
+  /// In en, this message translates to:
+  /// **'Source platform & original job traceability will be appended automatically'**
+  String get pushCrossJobAutoNoteHint;
+
+  /// No description provided for @pushSelectedReviewersEmptyHint.
+  ///
+  /// In en, this message translates to:
+  /// **'None selected — search repeatedly to add multiple reviewers'**
+  String get pushSelectedReviewersEmptyHint;
+
+  /// No description provided for @pushRecentReviewersHeader.
+  ///
+  /// In en, this message translates to:
+  /// **'Recent reviewers (multi-select)'**
+  String get pushRecentReviewersHeader;
+
+  /// No description provided for @pushReviewerSearchGuide.
+  ///
+  /// In en, this message translates to:
+  /// **'Search by name, dept, or employee no (multi-select supported)'**
+  String get pushReviewerSearchGuide;
+
+  /// No description provided for @pushClearAllReviewers.
+  ///
+  /// In en, this message translates to:
+  /// **'Clear'**
+  String get pushClearAllReviewers;
+
+  /// No description provided for @pushConfirmBtnWithReviewers.
+  ///
+  /// In en, this message translates to:
+  /// **'Confirm push ({count} reviewers)'**
+  String pushConfirmBtnWithReviewers(int count);
+
+  /// No description provided for @detailTabAttachment.
+  ///
+  /// In en, this message translates to:
+  /// **'Original'**
+  String get detailTabAttachment;
+
+  /// No description provided for @detailTabTextAi.
+  ///
+  /// In en, this message translates to:
+  /// **'Text & AI'**
+  String get detailTabTextAi;
+
+  /// No description provided for @detailOnlineOnlyTag.
+  ///
+  /// In en, this message translates to:
+  /// **'Online only'**
+  String get detailOnlineOnlyTag;
+
+  /// No description provided for @detailSwitchToTextAi.
+  ///
+  /// In en, this message translates to:
+  /// **'View Text & AI summary'**
+  String get detailSwitchToTextAi;
 }
 
 class _AppLocalizationsDelegate

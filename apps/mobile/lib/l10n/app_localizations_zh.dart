@@ -4031,4 +4031,59 @@ class AppLocalizationsZh extends AppLocalizations {
 
   @override
   String get appUpdateSignOutEscape => '退出账号';
+
+  @override
+  String get pushRecommendedJobLabel => '推荐目标岗位（支持跨岗推荐）';
+
+  @override
+  String get pushRecommendedJobHint => '输入或选择在招/已配置岗位…';
+
+  @override
+  String get pushCrossJobBadge => '跨岗推荐';
+
+  @override
+  String get pushResetOriginalJob => '恢复原岗';
+
+  @override
+  String pushCrossJobHint(String from, String to) {
+    return '原「$from」→「$to」，将自动新建独立知遇批次并附来源溯源';
+  }
+
+  @override
+  String get pushTitleManualKept => '已保留手动修改';
+
+  @override
+  String get pushJobStatusActive => '在招';
+
+  @override
+  String get pushCrossJobAutoNoteHint => '提交时将自动在末尾附加原平台与原岗位溯源备注';
+
+  @override
+  String get pushSelectedReviewersEmptyHint => '尚未选择 — 支持连续搜索累加多位面试官共同筛选';
+
+  @override
+  String get pushRecentReviewersHeader => '最近常用面试官（可直接多选）';
+
+  @override
+  String get pushReviewerSearchGuide => '输入姓名、部门或工号检索（支持连续搜索累加多位）';
+
+  @override
+  String get pushClearAllReviewers => '清空';
+
+  @override
+  String pushConfirmBtnWithReviewers(int count) {
+    return '确认推送至知遇（$count 位面试官）';
+  }
+
+  @override
+  String get detailTabAttachment => '附件原件';
+
+  @override
+  String get detailTabTextAi => '文本与AI';
+
+  @override
+  String get detailOnlineOnlyTag => '仅在线简历';
+
+  @override
+  String get detailSwitchToTextAi => '查看文本与AI摘要';
 }

@@ -12,7 +12,8 @@ import {
   jobPromptPlatformSchema,
   platformIdSchema,
   rollbackJobPromptInputSchema,
-  upsertJobPromptInputSchema
+  upsertJobPromptInputSchema,
+  zhiyuReviewerProfileSnapshotSchema
 } from '../shared/schemas.js'
 import { makeChannelSlotKey } from '../shared/channels.js'
 import {
@@ -29,7 +30,6 @@ import {
   type PlatformId,
   type ResolvedChannelAccountSlot,
   type ReviewCandidate,
-  type ReviewRoundFile,
   type SourcingChannel
 } from '../shared/types.js'
 import { executeWithPreExecuteGuard } from './guard-policy.js'
@@ -170,9 +170,21 @@ export const pushBatchBodySchema = z.object({
   platform: platformIdSchema.default('liepin'),
   candidateUids: z.array(z.string().min(1)).min(1),
   reviewerIds: z.array(z.string().min(1)).min(1),
+  reviewerProfiles: z.array(zhiyuReviewerProfileSnapshotSchema).max(20).optional(),
   account: z.string().min(1).optional(),
   title: z.string().optional(),
   jobTitle: z.string().min(1).max(200).optional(),
+  recommendedJobTitle: z.string().trim().min(1).max(200).optional(),
+  recommendedJobKey: z
+    .string()
+    .trim()
+    .min(1)
+    .max(200)
+    .refine(
+      (v) => !v.includes('\0') && !v.includes('..') && !v.includes('/') && !v.includes('\\'),
+      { message: 'recommendedJobKey 包含非法路径字符' }
+    )
+    .optional(),
   reportMarkdown: z.string().optional(),
   confirmedByUser: z.boolean(),
   requestId: z.string().min(1).optional(),
@@ -739,151 +751,30 @@ export async function executeZhiyuPush(
     talentPoolStore: TalentPoolStore
     captureBatchStore: CaptureBatchStore
     zhiyuClient: ZhiyuClient
+    zhiyuPushService?: ZhiyuPushService
   },
   rawBody: unknown
-): Promise<{ result: PushBatchResult; resolvedRoundId: string; platform: PlatformId; candidateUids: string[] }> {
+): Promise<{
+  result: PushBatchResult
+  resolvedRoundId: string
+  platform: PlatformId
+  candidateUids: string[]
+}> {
   const parsed = pushBatchBodySchema.parse(rawBody)
-  const { configStore, talentPoolStore, captureBatchStore, zhiyuClient } = deps
-
-  let inferredJobTitle = parsed.jobTitle?.trim() || ''
-  let resolvedRoundId = (parsed.roundId ?? '').trim()
-
-  if (!resolvedRoundId) {
-    if (!inferredJobTitle) {
-      for (const targetUid of parsed.candidateUids) {
-        const detail = await talentPoolStore
-          .getTalentPoolCandidate(targetUid, parsed.platform)
-          .catch(() => null)
-        if (detail?.profile.latestJobTitle) {
-          inferredJobTitle = detail.profile.latestJobTitle
-          break
-        }
-      }
-    }
-    resolvedRoundId = buildHostDirectPushRoundId(parsed.platform, inferredJobTitle || null)
-  }
-
-  // Support direct push for verified-attachment candidates captured via IM / ledger (`roundId === null`):
-  // materialize missing candidates into `resolvedRoundId` from TalentPoolStore while strictly keeping
-  // all Strategy 2 hard gates (genuine verified original attachment file + SHA-256 + pushState locks)
-  // AND preserving any existing `humanVerdict` / `calibrationNote` without tampering.
-  const existingRound = await configStore.readRoundIfExists(resolvedRoundId).catch(() => null)
-  const existingUidSet = new Set((existingRound?.candidates ?? []).map((c) => c.uid))
-  const missingUids = parsed.candidateUids.filter((u) => !existingUidSet.has(u))
-  if (missingUids.length > 0) {
-    const materializedCandidates: ReviewRoundFile['candidates'] = []
-    if (!inferredJobTitle && existingRound?.jobContext.title) {
-      inferredJobTitle = existingRound.jobContext.title
-    }
-    for (const targetUid of missingUids) {
-      const detail = await talentPoolStore
-        .getTalentPoolCandidate(targetUid, parsed.platform)
-        .catch(() => null)
-      if (!detail) continue
-      const resolvedAtt = await talentPoolStore
-        .resolveArchivedAttachment(targetUid, parsed.platform)
-        .catch(() => null)
-      const profile = detail.profile
-      if (!inferredJobTitle && profile.latestJobTitle) {
-        inferredJobTitle = profile.latestJobTitle
-      }
-      const attachment = resolvedAtt
-        ? {
-            kind: 'original_attachment' as const,
-            verified: true,
-            localPath: resolvedAtt.filePath,
-            sha256: resolvedAtt.sha256,
-            filename: resolvedAtt.filename,
-            sizeBytes: resolvedAtt.sizeBytes
-          }
-        : {
-            kind: 'none' as const,
-            verified: false,
-            localPath: null,
-            sha256: null,
-            filename: null
-          }
-      const preservedPushState = profile.latestPushState
-        ? { ...profile.latestPushState }
-        : { status: 'not_pushed' as const, requestId: null, batchId: null }
-      materializedCandidates.push({
-        uid: targetUid,
-        name: profile.name || targetUid,
-        platform: parsed.platform,
-        decision: profile.latestDecision ?? 'recommend',
-        score: profile.latestScore ?? 0,
-        summary:
-          profile.latestSummary || '已归档本人附件原件（HR 审阅原件确认直推知遇）',
-        evidence: [],
-        gaps: [],
-        draftReason:
-          profile.latestCalibrationNote ||
-          profile.latestDraftReason ||
-          'HR 已审阅本人原始附件并确认推荐推送知遇',
-        ...(profile.latestAiDecision ? { aiDecision: profile.latestAiDecision } : {}),
-        ...(profile.latestHumanVerdict ? { humanVerdict: profile.latestHumanVerdict } : {}),
-        ...(profile.latestCalibrationNote != null
-          ? { calibrationNote: profile.latestCalibrationNote }
-          : {}),
-        sourcingChannel: profile.sourcingChannel ?? 'im',
-        attachment,
-        pushState: preservedPushState,
-        ...(profile.currentTitle ? { currentTitle: profile.currentTitle } : {}),
-        ...(profile.company ? { company: profile.company } : {}),
-        ...(profile.salary ? { salary: profile.salary } : {}),
-        ...(profile.experienceYears ? { experienceYears: profile.experienceYears } : {}),
-        ...(profile.education ? { education: profile.education } : {}),
-        ...(profile.city ? { city: profile.city } : {}),
-        hasArchivedOriginalResume: profile.hasOriginalResume,
-        originalResumeSha256: profile.originalResumeSha256,
-        originalResumeCharCount: profile.originalResumeCharCount,
-        originalResumeArchivedAt: profile.originalResumeArchivedAt,
-        roundId: resolvedRoundId,
-        jobTitle: profile.latestJobTitle ?? (inferredJobTitle || '招聘筛选')
-      })
-    }
-
-    if (materializedCandidates.length > 0) {
-      const effectiveJobTitle = inferredJobTitle || '招聘筛选'
-      const nextRound: ReviewRoundFile = existingRound
-        ? {
-            ...existingRound,
-            updatedAt: new Date().toISOString(),
-            candidates: [...existingRound.candidates, ...materializedCandidates]
-          }
-        : {
-            schemaVersion: 1,
-            platform: parsed.platform,
-            roundId: resolvedRoundId,
-            jobContext: {
-              key: resolvedRoundId,
-              title: effectiveJobTitle
-            },
-            updatedAt: new Date().toISOString(),
-            candidates: materializedCandidates
-          }
-      await configStore.writeRound(nextRound)
-    }
-  }
-
-  try {
-    const result = await zhiyuClient.pushBatch({
-      ...parsed,
-      account: parsed.account?.trim() || `${parsed.platform}-account`,
-      roundId: resolvedRoundId
+  const service =
+    deps.zhiyuPushService ??
+    new ZhiyuPushService({
+      configStore: deps.configStore,
+      talentPoolStore: deps.talentPoolStore,
+      captureBatchStore: deps.captureBatchStore,
+      zhiyuClient: deps.zhiyuClient
     })
-    return {
-      result,
-      resolvedRoundId,
-      platform: parsed.platform,
-      candidateUids: parsed.candidateUids
-    }
-  } finally {
-    const latestRound = await configStore.readRoundIfExists(resolvedRoundId).catch(() => null)
-    if (latestRound) {
-      await talentPoolStore.recordRoundEvaluations(latestRound).catch(() => undefined)
-    }
-    captureBatchStore.notifyExternalChange(parsed.platform)
+  const result = await service.executePushForHttp(parsed)
+  return {
+    result,
+    resolvedRoundId: result.transaction.roundId,
+    platform: parsed.platform,
+    candidateUids: result.transaction.candidateUids
   }
 }
 
@@ -1210,8 +1101,11 @@ export function createRecruitingHttpRouter(
           }
           const q = (query.q ?? '').trim()
           const page = query.page ? Math.max(1, Number(query.page) || 1) : 1
-          const reviewers = await zhiyuPushService.searchReviewersForHttp(q, page)
-          return jsonOk({ ok: true, data: { reviewers } })
+          const { reviewers, source } = await zhiyuPushService.searchReviewersWithSourceForHttp(
+            q,
+            page
+          )
+          return jsonOk({ ok: true, data: { reviewers, source } })
         }
 
         // 10. GET /api/recruiting/rounds

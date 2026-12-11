@@ -1,13 +1,17 @@
+import 'dart:convert';
 import 'dart:io';
+import 'dart:typed_data';
 
 import 'package:dsh_bots/auth/oneid_auth.dart';
 import 'package:dsh_bots/core/api.dart';
 import 'package:dsh_bots/core/computer.dart';
+import 'package:dsh_bots/core/pdf_renderer.dart';
 import 'package:dsh_bots/core/recruiting_api.dart';
 import 'package:dsh_bots/core/resume_cache_manager.dart';
 import 'package:dsh_bots/state/providers.dart';
 import 'package:dsh_bots/state/recruiting_state.dart';
 import 'package:dsh_bots/ui/app.dart';
+import 'package:dsh_bots/ui/embedded_attachment_reader.dart';
 import 'package:dsh_bots/ui/zhiyu_embed_view.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -15,11 +19,77 @@ import 'package:material_ui/material_ui.dart';
 
 import 'support.dart';
 
+final Uint8List _kCalibrationTinyPng = base64Decode(
+  'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+ip1sAAAAASUVORK5CYII=',
+);
+
+class _FakeCalibrationPdfRenderer implements PdfPageRenderer {
+  int openCalls = 0;
+  int renderCalls = 0;
+  int closeCalls = 0;
+  final List<String> openedPaths = [];
+  final List<String> closedPaths = [];
+
+  @override
+  Future<PdfDocumentInfo> open(String path) async {
+    openCalls++;
+    openedPaths.add(path);
+    return const PdfDocumentInfo(
+      pageCount: 2,
+      pages: [PdfPageSize(width: 595, height: 842), PdfPageSize(width: 595, height: 842)],
+    );
+  }
+
+  @override
+  Future<Uint8List> renderPage(String path, int pageIndex, {double scale = 2.0}) async {
+    renderCalls++;
+    return _kCalibrationTinyPng;
+  }
+
+  @override
+  Future<void> close(String path) async {
+    closeCalls++;
+    closedPaths.add(path);
+  }
+}
+
+class _CalibrationFakeApi extends FakeApi {
+  _CalibrationFakeApi() : super(sampleState());
+
+  @override
+  Future<StreamedAnswer> open(
+    String path, {
+    Future<void>? abort,
+    String accept = '*/*',
+    Map<String, String> extra = const {},
+  }) async {
+    if (!path.startsWith('recruiting/')) {
+      return super.open(path, abort: abort, accept: accept, extra: extra);
+    }
+    final bytes = utf8.encode('%PDF-1.7-$path');
+    return StreamedAnswer(
+      status: 200,
+      headers: {
+        'etag': '"etag-$path"',
+        'content-type': 'application/pdf',
+        'content-length': '${bytes.length}',
+        'x-attachment-sha256': 'sha-$path',
+      },
+      body: Stream.value(bytes),
+    );
+  }
+}
+
 Map<String, Object?> _sampleBatchesPayload() => {
       'ok': true,
       'data': {
         'unreviewedCount': 4,
         'jobs': ['高级硬件工程师', 'AI效率经理'],
+        'recommendedJobOptions': [
+          {'jobTitle': '精密机械工程师', 'jobKey': 'liepin:job-mech-99', 'jobStatus': 'active', 'hasPrompt': true, 'source': 'saved'},
+          {'jobTitle': '高级硬件工程师', 'jobKey': 'liepin:job-hw-01', 'jobStatus': 'active', 'hasPrompt': true, 'source': 'saved'},
+          {'jobTitle': 'AI效率经理', 'jobKey': 'zhilian:job-ai-02', 'jobStatus': 'unknown', 'hasPrompt': false, 'source': 'batches'},
+        ],
         'batches': [
           {
             'batchId': 'b12',
@@ -217,14 +287,21 @@ class _NoopZhiyuCtrl implements ZhiyuWebHostController {
   Future<void> reload() async {}
 }
 
-Future<(FakeApi, _NoopZhiyuCtrl)> _pumpRecruitingApp(
+Future<(FakeApi, _NoopZhiyuCtrl, _FakeCalibrationPdfRenderer)> _pumpRecruitingApp(
   WidgetTester tester, {
   Size logicalSize = const Size(390, 844),
   Map<String, Object?> Function()? batchesResponder,
 }) async {
   const c = Computer(id: 'c1', name: '传感 Neo', kind: ComputerKind.tailscale, host: 'gw.example.com', port: 443);
   final m = await storeWith([c]);
-  final api = FakeApi(sampleState());
+  final api = _CalibrationFakeApi();
+  final fakePdf = _FakeCalibrationPdfRenderer();
+  final tempDir = Directory.systemTemp.createTempSync('dsh_cal_test_');
+  addTearDown(() {
+    if (tempDir.existsSync()) tempDir.deleteSync(recursive: true);
+  });
+  final cacheMgr = ResumeCacheManager(tempDirProvider: () async => tempDir);
+  addTearDown(cacheMgr.dispose);
   api.gets['recruiting/batches'] = batchesResponder ?? _sampleBatchesPayload;
   api.gets['recruiting/talent-pool/lu'] = () => _sampleCandidateDetail('lu', '陆冰冰', roundId: 'r_12', decision: 'recommend', score: 86);
   api.gets['recruiting/talent-pool/hu'] = () => _sampleCandidateDetail('hu', '胡先生', roundId: 'r_11', decision: 'recommend', score: 84, hasAtt: false);
@@ -242,6 +319,8 @@ Future<(FakeApi, _NoopZhiyuCtrl)> _pumpRecruitingApp(
     overrides: [
       prefsProvider.overrideWithValue(m),
       secretsProvider.overrideWithValue(m),
+      resumeCacheManagerProvider.overrideWithValue(cacheMgr),
+      pdfPageRendererProvider.overrideWithValue(fakePdf),
       connectorProvider.overrideWithValue((computer, store) async => FakeLink(api)),
       zhiyuWebUrlProvider.overrideWithValue('https://zhiyu.example.com/m/'),
       zhiyuWebHostBuilderProvider.overrideWithValue(
@@ -267,7 +346,7 @@ Future<(FakeApi, _NoopZhiyuCtrl)> _pumpRecruitingApp(
   // Switch to Tab 2 (Calibration)
   await tester.tap(find.text('Calibration'));
   await settle(tester);
-  return (api, zhiyuCtrl);
+  return (api, zhiyuCtrl, fakePdf);
 }
 
 void main() {
@@ -287,8 +366,18 @@ void main() {
     expect(find.text('赵未评'), findsOneWidget);
     expect(find.text('胡先生'), findsNothing);
 
-    // Open detail on 360px screen -> zero overflow & structured online resume visible
+    // A3: Open detail on 360px screen -> 0 extra taps directly opens embedded PDF attachment with zero overflow!
     await tester.tap(find.text('陆冰冰'));
+    await settle(tester);
+    expect(tester.takeException(), isNull);
+    expect(find.byType(EmbeddedAttachmentReader), findsOneWidget);
+    expect(find.byKey(const Key('resume_watermark_layer')), findsOneWidget);
+    expect(find.byKey(const Key('detail_prev_btn')), findsOneWidget);
+    expect(find.byKey(const Key('detail_next_btn')), findsOneWidget);
+    expect(find.byKey(const Key('dock_agree_btn')), findsOneWidget);
+
+    // Tap lightweight tab switcher to Text & AI -> structured online resume visible with zero overflow
+    await tester.tap(find.byKey(const Key('detail_tab_text_ai')));
     await settle(tester);
     expect(tester.takeException(), isNull);
     expect(find.text('合肥工业大学'), findsOneWidget);
@@ -298,7 +387,7 @@ void main() {
   });
 
   testWidgets('Calibration routes roundId != null to rounds PATCH, roundId == null to talent-pool PATCH, and switches AI-reject buttons to Agree AI / Rescue', (tester) async {
-    final (api, _) = await _pumpRecruitingApp(tester);
+    final (api, _, _) = await _pumpRecruitingApp(tester);
 
     // 1. roundId != null & AI reject (廖女士) -> bottom dock shows "✓ Agree AI" and "↺ Rescue"
     await tester.tap(find.text('廖女士'));
@@ -334,7 +423,7 @@ void main() {
   });
 
   testWidgets('Strategy 2 push gates: locked without original, ZHIYU_AUTH_REQUIRED guide, push decouples from humanVerdict & deep-links to Zhiyu batch, exit code 4 locks', (tester) async {
-    final (api, zhiyuCtrl) = await _pumpRecruitingApp(tester);
+    final (api, zhiyuCtrl, _) = await _pumpRecruitingApp(tester);
 
     // 1. Candidate without original attachment (胡先生): Push button is locked and never opens sheet
     await tester.tap(find.text('胡先生'));
@@ -389,6 +478,8 @@ void main() {
             'requestId': body['requestId'],
           },
         };
+    await tester.ensureVisible(find.text('CQ0182'));
+    await settle(tester);
     await tester.tap(find.text('CQ0182'));
     await settle(tester);
     await tester.tap(find.byKey(const Key('push_confirm_btn')));
@@ -434,6 +525,8 @@ void main() {
           },
         };
     await tester.tap(find.byKey(const Key('dock_push_btn')));
+    await settle(tester);
+    await tester.ensureVisible(find.text('CQ0182'));
     await settle(tester);
     await tester.tap(find.text('CQ0182'));
     await settle(tester);
@@ -585,6 +678,128 @@ void main() {
     expect(batchesState.error, isNull);
     expect(batchesState.batches, isNotEmpty);
     expect(batchesCallCount, 2);
+  });
+
+  testWidgets('Item #193 A1+A2: PushSheet cross-job autocomplete, auto-linked title, multi-reviewer pinned chips across searches', (tester) async {
+    final (api, _, _) = await _pumpRecruitingApp(tester);
+
+    // Open direct candidate 赵未评 (roundId == null, verified PDF)
+    await tester.tap(find.text('赵未评'));
+    await settle(tester);
+    expect(find.byType(EmbeddedAttachmentReader), findsOneWidget);
+
+    // Provide recent reviewers on empty q, and different results on keyword searches
+    api.gets['recruiting/zhiyu/reviewers'] = () => {
+          'ok': true,
+          'data': {
+            'source': 'recent',
+            'reviewers': [
+              {'userId': 'u_cq0182', 'name': '王磊', 'department': '量子计算研发部', 'title': '高级经理', 'employeeNo': 'CQ0182'},
+            ],
+          },
+        };
+
+    await tester.tap(find.byKey(const Key('dock_push_btn')));
+    await settle(tester);
+
+    // A1: Default recommended job is prefilled with 高级硬件工程师; pick 精密机械工程师 from suggestions
+    final jobField = tester.widget<TextField>(find.byKey(const Key('push_recommended_job_field')));
+    expect(jobField.controller?.text, '高级硬件工程师');
+    await tester.tap(find.byKey(const Key('push_recommended_job_field')));
+    await settle(tester);
+    expect(find.byKey(const Key('push_job_suggestions_list')), findsOneWidget);
+    await tester.tap(find.text('精密机械工程师').first);
+    await settle(tester);
+
+    // Batch title automatically synced to new target job & cross-job banner visible!
+    final titleField = tester.widget<TextField>(find.byKey(const Key('push_batch_title_field')));
+    expect(titleField.controller?.text, contains('精密机械工程师'));
+    expect(find.byKey(const Key('push_cross_job_banner')), findsOneWidget);
+
+    // Manual title edit is preserved if recommended job changes again
+    await tester.enterText(find.byKey(const Key('push_batch_title_field')), '自定义精密机械特推批次');
+    await settle(tester);
+    await tester.enterText(find.byKey(const Key('push_recommended_job_field')), '系统架构师');
+    await settle(tester);
+    expect(titleField.controller?.text, '自定义精密机械特推批次');
+
+    // A2: Select reviewer 1 (王磊) from recent list, then search another keyword for reviewer 2 (陈帆)
+    await tester.ensureVisible(find.text('CQ0182'));
+    await settle(tester);
+    await tester.tap(find.text('CQ0182'));
+    await settle(tester);
+    expect(find.byKey(const Key('push_selected_chip_u_cq0182')), findsOneWidget);
+
+    api.gets['recruiting/zhiyu/reviewers'] = () => {
+          'ok': true,
+          'data': {
+            'source': 'search',
+            'reviewers': [
+              {'userId': 'u_cq0511', 'name': '陈帆', 'department': '系统架构部', 'title': '总监', 'employeeNo': 'CQ0511'},
+            ],
+          },
+        };
+    await tester.ensureVisible(find.byKey(const Key('push_reviewer_search_field')));
+    await tester.enterText(find.byKey(const Key('push_reviewer_search_field')), '陈帆');
+    await tester.pump(const Duration(milliseconds: 320));
+    await settle(tester);
+
+    await tester.ensureVisible(find.text('CQ0511'));
+    await settle(tester);
+    await tester.tap(find.text('CQ0511'));
+    await settle(tester);
+
+    // Both reviewers remain pinned in selected bar even though 王磊 is no longer in search results!
+    expect(find.byKey(const Key('push_selected_chip_u_cq0182')), findsOneWidget);
+    expect(find.byKey(const Key('push_selected_chip_u_cq0511')), findsOneWidget);
+
+    // Submit push and verify cross-job fields + both reviewerIds + roundId=null!
+    api.answers['recruiting/zhiyu/push'] = (body) => {
+          'ok': true,
+          'data': {'status': 'succeeded', 'batchId': 'ZY-XJOB-193', 'requestId': body['requestId']},
+        };
+    await tester.tap(find.byKey(const Key('push_confirm_btn')));
+    await settle(tester);
+
+    final pushPost = api.posts.lastWhere((p) => p.$1 == 'recruiting/zhiyu/push');
+    expect(pushPost.$2['roundId'], isNull);
+    expect(pushPost.$2['recommendedJobTitle'], '系统架构师');
+    expect(pushPost.$2['title'], '自定义精密机械特推批次');
+    expect(pushPost.$2['reviewerIds'], ['u_cq0182', 'u_cq0511']);
+    expect((pushPost.$2['reviewerProfiles'] as List).length, 2);
+
+    await tester.pumpWidget(const SizedBox());
+  });
+
+  testWidgets('Item #193 A3: Switching between PDF and online-only candidates cleanly releases PDF handles & adapts default view', (tester) async {
+    final (_, _, fakePdf) = await _pumpRecruitingApp(tester);
+
+    // 1. Tap 陆冰冰 (verified PDF) -> opens directly in attachment view (0 extra taps)
+    await tester.tap(find.text('陆冰冰'));
+    await settle(tester);
+    expect(find.byType(EmbeddedAttachmentReader), findsOneWidget);
+    expect(fakePdf.openCalls, 1);
+    expect(fakePdf.closeCalls, 0);
+
+    // 2. Tap Next -> 胡先生 (no original attachment) -> releases PDF handle & gracefully falls back to online resume!
+    await tester.tap(find.byKey(const Key('detail_next_btn')));
+    await settle(tester);
+    expect(fakePdf.closeCalls, 1);
+    expect(find.byType(EmbeddedAttachmentReader), findsNothing);
+    expect(find.byKey(const Key('detail_online_only_badge')), findsOneWidget);
+
+    // 3. Tap Prev -> 陆冰冰 -> automatically re-enters attachment view!
+    await tester.tap(find.byKey(const Key('detail_prev_btn')));
+    await settle(tester);
+    expect(find.byType(EmbeddedAttachmentReader), findsOneWidget);
+    expect(fakePdf.openCalls, 2);
+
+    // 4. Exit page -> closes remaining PDF handle (0 leaked native handles!)
+    await tester.tap(find.text('Calibration'));
+    await settle(tester);
+    expect(fakePdf.closeCalls, 2);
+
+    await tester.pumpWidget(const SizedBox());
   });
 }
 

@@ -135,10 +135,8 @@ class PdfRendererPlugin(messenger: BinaryMessenger) : MethodChannel.MethodCallHa
     }
 
     private fun renderPageLocked(path: String, pageIndex: Int, scale: Double): ByteArray {
-        val openDoc = docs[path] ?: run {
-            openLocked(path)
-            docs[path] ?: throw IllegalStateException("PDF document is not open")
-        }
+        val openDoc = docs[path]
+            ?: throw IllegalStateException("NOT_OPEN: PDF document is not open")
         val renderer = openDoc.renderer
         if (pageIndex < 0 || pageIndex >= renderer.pageCount) {
             throw IndexOutOfBoundsException("Page index out of bounds: $pageIndex")

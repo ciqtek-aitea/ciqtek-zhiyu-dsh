@@ -2954,5 +2954,39 @@
       }
     }
   },
-  "appUpdateSignOutEscape": "Sign out"
+  "appUpdateSignOutEscape": "Sign out",
+  "pushRecommendedJobLabel": "Target recommended job (cross-job supported)",
+  "pushRecommendedJobHint": "Type or pick an active / configured job…",
+  "pushCrossJobBadge": "Cross-job",
+  "pushResetOriginalJob": "Reset job",
+  "pushCrossJobHint": "From “{from}” → “{to}”; creates a new Zhiyu batch with source traceability",
+  "@pushCrossJobHint": {
+    "placeholders": {
+      "from": {
+        "type": "String"
+      },
+      "to": {
+        "type": "String"
+      }
+    }
+  },
+  "pushTitleManualKept": "Custom title kept",
+  "pushJobStatusActive": "Active",
+  "pushCrossJobAutoNoteHint": "Source platform & original job traceability will be appended automatically",
+  "pushSelectedReviewersEmptyHint": "None selected — search repeatedly to add multiple reviewers",
+  "pushRecentReviewersHeader": "Recent reviewers (multi-select)",
+  "pushReviewerSearchGuide": "Search by name, dept, or employee no (multi-select supported)",
+  "pushClearAllReviewers": "Clear",
+  "pushConfirmBtnWithReviewers": "Confirm push ({count} reviewers)",
+  "@pushConfirmBtnWithReviewers": {
+    "placeholders": {
+      "count": {
+        "type": "int"
+      }
+    }
+  },
+  "detailTabAttachment": "Original",
+  "detailTabTextAi": "Text & AI",
+  "detailOnlineOnlyTag": "Online only",
+  "detailSwitchToTextAi": "View Text & AI summary"
 }

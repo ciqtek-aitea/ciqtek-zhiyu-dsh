@@ -28,7 +28,49 @@ const BEIJING_ISO_DATE_FORMATTER = new Intl.DateTimeFormat('en-CA', {
 })
 
 export function isDirectPushRoundId(roundId: string): boolean {
-  return roundId.trim().startsWith('direct-push-')
+  const trimmed = roundId.trim()
+  return trimmed.startsWith('direct-push-') || trimmed.startsWith('mobile-direct-')
+}
+
+export function normalizeJobTitleForComparison(title: string | null | undefined): string {
+  return (title ?? '').trim().replace(/\s+/g, ' ').toLowerCase()
+}
+
+export function buildCrossJobContextKey(
+  platform: PlatformId,
+  recommendedJobTitle: string
+): string {
+  const norm = normalizeJobTitleForComparison(recommendedJobTitle)
+  const hash12 = createHash('sha256')
+    .update(norm || recommendedJobTitle.trim())
+    .digest('hex')
+    .slice(0, 12)
+  return `xjob-${platform}-${hash12}`
+}
+
+export function buildCrossJobDerivedSourceRunId(
+  roundId: string,
+  effectiveContextKey: string,
+  requestId: string,
+  now: Date = new Date()
+): string {
+  const jobHash8 = createHash('sha256').update(effectiveContextKey).digest('hex').slice(0, 8)
+  const beijingYYYYMMDD = formatBeijingCompactDate(now)
+  const requestIdTail8 = extractSafeRequestIdTail8(requestId)
+  return `${roundId}-xjob-${jobHash8}-${beijingYYYYMMDD}-${requestIdTail8}`
+}
+
+function platformDisplayLabelCn(platform: PlatformId): string {
+  switch (platform) {
+    case 'liepin':
+      return '猎聘'
+    case 'boss':
+      return 'BOSS直聘'
+    case 'zhilian':
+      return '智联招聘'
+    case '51job':
+      return '前程无忧'
+  }
 }
 
 export function formatBeijingIsoDate(input: Date | string | number): string | null {
@@ -100,6 +142,8 @@ export interface PushBatchParams {
   requestId?: string
   appendTo?: string
   revisionReason?: string
+  recommendedJobTitle?: string
+  recommendedJobKey?: string
 }
 
 export interface PushBatchResult {
@@ -627,9 +671,49 @@ export class ZhiyuClient {
     const isDirectPush = isDirectPushRoundId(round.roundId)
     const explicitAppendTo = params.appendTo?.trim() || null
     const explicitRevisionReason = params.revisionReason?.trim() || null
+    const sourceJobTitle =
+      round.jobContext.title?.trim() ||
+      selectedCandidates.find((c) => c.jobTitle?.trim())?.jobTitle?.trim() ||
+      '招聘筛选'
+    const requestedRecommendedTitle = (
+      existingTx?.recommendedJobTitle ??
+      params.recommendedJobTitle ??
+      ''
+    ).trim()
+    const isCrossJob = Boolean(
+      existingTx
+        ? existingTx.isCrossJob === true
+        : requestedRecommendedTitle &&
+            normalizeJobTitleForComparison(requestedRecommendedTitle) !==
+              normalizeJobTitleForComparison(sourceJobTitle)
+    )
+    const effectiveJobTitle = isCrossJob ? requestedRecommendedTitle : round.jobContext.title
+    const explicitRecommendedKey = params.recommendedJobKey?.trim() || ''
+    const effectiveJobKey = isCrossJob
+      ? existingTx?.effectiveJobContextKey?.trim() ||
+        explicitRecommendedKey ||
+        buildCrossJobContextKey(params.platform, effectiveJobTitle)
+      : round.jobContext.key
+    const effectiveJobContext = {
+      key: effectiveJobKey,
+      title: effectiveJobTitle,
+      ...(round.jobContext.recruitmentType
+        ? { recruitmentType: round.jobContext.recruitmentType }
+        : {})
+    }
+
+    if (!existingTx && isCrossJob && explicitAppendTo) {
+      throw new ZhiyuClientError(
+        'CROSS_JOB_APPEND_FORBIDDEN',
+        '跨岗推荐禁止追加至原岗位批次，请以独立新批推送。',
+        { status: 400, requestId }
+      )
+    }
+
+    const platformCn = platformDisplayLabelCn(params.platform)
     const defaultTitle =
       params.title?.trim() ||
-      `${params.platform === 'liepin' ? '猎聘' : params.platform}-${round.jobContext.title}-${round.roundId}`
+      `${params.platform === 'liepin' ? '猎聘' : params.platform}-${effectiveJobTitle}-${round.roundId}`
     const requestIdTail8 = extractSafeRequestIdTail8(requestId)
 
     let sourceRunId: string
@@ -649,6 +733,18 @@ export class ZhiyuClient {
           explicitRevisionReason ||
           DEFAULT_APPEND_REVISION_REASON
         : null
+    } else if (isCrossJob) {
+      // Cross-job recommendation: NEVER append into original job's batch; derive dedicated -xjob- sourceRunId
+      resolvedAppendTo = null
+      resolvedRevisionReason = null
+      sourceRunId = buildCrossJobDerivedSourceRunId(
+        round.roundId,
+        effectiveJobKey,
+        requestId,
+        nowDate
+      )
+      sourceBatchId = `${params.platform}-${sourceRunId}`
+      title = defaultTitle
     } else if (explicitAppendTo) {
       const allTransactions = await this.configStore.listPushTransactions().catch(() => [])
       const parentTx = allTransactions.find(
@@ -670,14 +766,19 @@ export class ZhiyuClient {
       title = defaultTitle
     } else {
       // Real sourcing round: auto-append within the same Beijing calendar day; auto-split across days
+      // Strictly exclude cross-job transactions so normal pushes never append into a cross-job batch
       const allTransactions = await this.configStore.listPushTransactions().catch(() => [])
+      const roundJobNorm = normalizeJobTitleForComparison(round.jobContext.title)
       const matchingSucceeded = allTransactions.filter(
         (item) =>
           item.status === 'succeeded' &&
           Boolean(item.batchId && item.batchId.trim()) &&
           item.platform === params.platform &&
           item.roundId === round.roundId &&
-          item.account === account
+          item.account === account &&
+          item.isCrossJob !== true &&
+          (!item.recommendedJobTitle ||
+            normalizeJobTitleForComparison(item.recommendedJobTitle) === roundJobNorm)
       )
       const todayBeijingDate = formatBeijingIsoDate(nowDate)
       const sameDaySucceeded = matchingSucceeded.find(
@@ -709,6 +810,14 @@ export class ZhiyuClient {
       sourceRunId,
       appendTo: resolvedAppendTo,
       ...(resolvedRevisionReason ? { revisionReason: resolvedRevisionReason } : {}),
+      ...(isCrossJob
+        ? {
+            isCrossJob: true,
+            sourceJobTitle,
+            recommendedJobTitle: effectiveJobTitle,
+            effectiveJobContextKey: effectiveJobKey
+          }
+        : {}),
       title,
       account,
       candidateUids: selectedCandidates.map((c) => c.uid),
@@ -770,8 +879,18 @@ export class ZhiyuClient {
 
     // Step 2: Build strict upload batch payload (Hard Gate 2: NEVER include chatContacts)
     const uploaderDevice = await this.resolveUploaderDevice()
-    const reportMarkdown =
-      params.reportMarkdown?.trim() || this.buildDefaultReportMarkdown(round, selectedCandidates)
+    const rawCustomReport = params.reportMarkdown?.trim()
+    let reportMarkdown =
+      rawCustomReport ||
+      this.buildDefaultReportMarkdown(round, selectedCandidates, {
+        effectiveContext: effectiveJobContext,
+        isCrossJob,
+        sourceJobTitle,
+        platformLabel: platformCn
+      })
+    if (isCrossJob && rawCustomReport && !rawCustomReport.includes('【跨岗推荐溯源】')) {
+      reportMarkdown = `${rawCustomReport}\n\n> 【跨岗推荐溯源】原平台：${platformCn}｜原筛出岗位：${sourceJobTitle} → 推荐目标岗位：${effectiveJobContext.title}`
+    }
 
     const batchCandidates = selectedCandidates.map((candidate) => {
       const materialId = tx.materialIds[candidate.uid]
@@ -779,20 +898,22 @@ export class ZhiyuClient {
         candidate.sourceEvidence?.trim() ||
         candidate.evidence.map((e) => `${e.claim}（原文：${e.sourceQuote}）`).join('；') ||
         candidate.summary
+      const baseReason = (candidate.draftReason || candidate.summary || '符合岗位要求').trim()
+      let finalReason = baseReason.slice(0, 10000)
+      if (isCrossJob && !baseReason.includes('【跨岗来源：')) {
+        const candSourceJob = candidate.jobTitle?.trim() || sourceJobTitle
+        const suffix = ` 【跨岗来源：原${platformCn}「${candSourceJob}」岗位筛出，跨岗推荐至「${effectiveJobContext.title}」】`
+        const maxBaseLen = Math.max(0, 10000 - suffix.length)
+        finalReason = `${baseReason.slice(0, maxBaseLen)}${suffix}`
+      }
       const payloadCandidate = {
         uid: candidate.uid,
         name: candidate.name,
         materialId,
         visualReviewed: true as const,
         sourceEvidence: evidenceText.slice(0, 5000),
-        reason: (candidate.draftReason || candidate.summary || '符合岗位要求').slice(0, 10000),
-        context: {
-          key: round.jobContext.key,
-          title: round.jobContext.title,
-          ...(round.jobContext.recruitmentType
-            ? { recruitmentType: round.jobContext.recruitmentType }
-            : {})
-        }
+        reason: finalReason,
+        context: { ...effectiveJobContext }
       }
       if ('chatContacts' in payloadCandidate) {
         throw new ZhiyuClientError('FORBIDDEN_CHAT_CONTACTS', '禁止在猎聘批次中传递 chatContacts')
@@ -812,13 +933,7 @@ export class ZhiyuClient {
         deviceId: uploaderDevice.id,
         deviceName: uploaderDevice.computerName,
         uploaderDevice,
-        context: {
-          key: round.jobContext.key,
-          title: round.jobContext.title,
-          ...(round.jobContext.recruitmentType
-            ? { recruitmentType: round.jobContext.recruitmentType }
-            : {})
-        },
+        context: { ...effectiveJobContext },
         reportMarkdown,
         ...(resolvedAppendTo && resolvedRevisionReason
           ? { revisionReason: resolvedRevisionReason }
@@ -1074,12 +1189,30 @@ export class ZhiyuClient {
 
   private buildDefaultReportMarkdown(
     round: ReviewRoundFile,
-    candidates: ReviewCandidate[]
+    candidates: ReviewCandidate[],
+    options?: {
+      effectiveContext?: { key: string; title: string }
+      isCrossJob?: boolean
+      sourceJobTitle?: string
+      platformLabel?: string
+    }
   ): string {
+    const targetTitle = options?.effectiveContext?.title ?? round.jobContext.title
+    const targetKey = options?.effectiveContext?.key ?? round.jobContext.key
+    const isCrossJob = Boolean(options?.isCrossJob)
+    const sourceJobTitle = options?.sourceJobTitle ?? round.jobContext.title
+    const platformLabel = options?.platformLabel ?? platformDisplayLabelCn(round.platform)
     const lines = [
       `# ${round.platform.toUpperCase()} 寻聘初筛批次（${round.roundId}）`,
       '',
-      `- 岗位：${round.jobContext.title}（${round.jobContext.key}）`,
+      isCrossJob
+        ? `- 推荐目标岗位：${targetTitle}（${targetKey}）`
+        : `- 岗位：${targetTitle}（${targetKey}）`,
+      ...(isCrossJob
+        ? [
+            `- 【跨岗推荐溯源】原渠道「${platformLabel}」筛出岗位为「${sourceJobTitle}」，经 HR 评估跨岗推荐至「${targetTitle}」`
+          ]
+        : []),
       `- 拟推送人数：${candidates.length}`,
       `- 附件策略：严格本人原件模式（已核 SHA-256）`,
       '',

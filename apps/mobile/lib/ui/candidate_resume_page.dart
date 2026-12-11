@@ -3,15 +3,36 @@ import 'dart:async';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:material_ui/material_ui.dart';
 
+import '../auth/oneid_auth.dart';
+import '../core/clock.dart';
+import '../core/pdf_renderer.dart';
 import '../core/recruiting_api.dart';
 import '../core/recruiting_models.dart';
+import '../core/resume_cache_manager.dart';
 import '../l10n/app_localizations.dart';
+import '../state/providers.dart';
 import '../state/recruiting_state.dart';
+import 'attachment_reader_controller.dart';
 import 'calibration_reason_sheet.dart';
+import 'embedded_attachment_reader.dart';
 import 'recruiting_batches_view.dart';
 import 'resume_attachment_viewer_page.dart';
 import 'theme.dart';
 import 'zhiyu_push_sheet.dart';
+
+/// Viewing mode inside [CandidateResumePage]:
+/// - [attachment]: zero-extra-tap embedded original PDF / image viewer (default when verified original exists)
+/// - [textAndAi]: structured online resume + AI screening conclusion & evidence citations
+enum CandidateDetailMode { attachment, textAndAi }
+
+/// Whether [att] can be rendered inline inside [CandidateResumePage] with zero extra taps.
+bool hasInlineViewableOriginal(CandidateAttachmentInfo att) =>
+    att.hasVerifiedOriginal &&
+    (att.displayKind == AttachmentDisplayKind.pdf || att.displayKind == AttachmentDisplayKind.image);
+
+/// Smart default view aligned with desktop `resolveSmartDefaultDocMode`.
+CandidateDetailMode resolveDefaultMobileDetailMode(CandidateAttachmentInfo att) =>
+    hasInlineViewableOriginal(att) ? CandidateDetailMode.attachment : CandidateDetailMode.textAndAi;
 
 /// Screen 3: Candidate Detail & Full Structured Online Resume (Resume-First).
 ///
@@ -32,7 +53,12 @@ class CandidateResumePage extends ConsumerStatefulWidget {
 
 class _CandidateResumePageState extends ConsumerState<CandidateResumePage> {
   final ScrollController _scrollCtrl = ScrollController();
+  late final AttachmentReaderController _readerCtrl;
+  late final AppLifecycleListener _lifecycle;
   late String _uid;
+  late CandidateDetailMode _mode;
+  bool _userToggledMode = false;
+  bool _privacyCurtain = false;
   List<String> _sessionQueueUids = const [];
   RecruitingCandidateDetail? _detail;
   bool _loadingDetail = false;
@@ -48,19 +74,85 @@ class _CandidateResumePageState extends ConsumerState<CandidateResumePage> {
   void initState() {
     super.initState();
     _uid = widget.initialUid;
+    _readerCtrl = AttachmentReaderController(
+      pdfRenderer: ref.read(pdfPageRendererProvider),
+    );
+    _lifecycle = AppLifecycleListener(
+      onInactive: _showCurtainIfAttachment,
+      onHide: _showCurtainIfAttachment,
+      onPause: _showCurtainIfAttachment,
+      onResume: _onAppResumed,
+    );
     // P1-1: Snapshot the active filtered candidate queue on entry so calibrating a
     // "待校准" candidate never drops them from the Prev/Next stepper mid-review.
-    final initialQueue = ref.read(recruitingBatchesProvider).filteredCandidates.map((c) => c.uid).toList();
+    final listState = ref.read(recruitingBatchesProvider);
+    final initialQueue = listState.filteredCandidates.map((c) => c.uid).toList();
     if (initialQueue.contains(_uid)) {
       _sessionQueueUids = initialQueue;
     }
-    unawaited(_fetchDetail(_uid, fallback: widget.initialCard));
+    final seedCandidate = listState.findCandidate(_uid) ?? widget.initialCard;
+    _mode = seedCandidate != null
+        ? resolveDefaultMobileDetailMode(seedCandidate.attachment)
+        : CandidateDetailMode.textAndAi;
+    if (_mode == CandidateDetailMode.attachment && seedCandidate != null) {
+      unawaited(_loadAttachmentFor(seedCandidate));
+    }
+    unawaited(_fetchDetail(_uid, fallback: seedCandidate));
   }
 
   @override
   void dispose() {
+    _lifecycle.dispose();
+    _readerCtrl.dispose();
     _scrollCtrl.dispose();
     super.dispose();
+  }
+
+  void _showCurtainIfAttachment() {
+    if (!mounted || _privacyCurtain || _mode != CandidateDetailMode.attachment) return;
+    setState(() => _privacyCurtain = true);
+  }
+
+  Future<void> _onAppResumed() async {
+    if (!mounted) return;
+    final purged = await ref.read(resumeCacheManagerProvider).onAppResumed();
+    if (!mounted) return;
+    if (_privacyCurtain) {
+      setState(() => _privacyCurtain = false);
+    }
+    if (purged) {
+      await _readerCtrl.releaseCurrentDocument(clearCachedFile: true);
+      if (!mounted) return;
+      final cand = _effectiveCandidate(ref.read(recruitingBatchesProvider));
+      if (_mode == CandidateDetailMode.attachment && hasInlineViewableOriginal(cand.attachment)) {
+        unawaited(_loadAttachmentFor(cand, forceReload: true));
+      }
+    }
+  }
+
+  Future<void> _loadAttachmentFor(RecruitingCandidateCard cand, {bool forceReload = false}) async {
+    final api = ref.read(recruitingApiProvider);
+    final actorSub = ref.read(oneIdAuthProvider).user?.sub ?? 'local';
+    final computerId = ref.read(computersProvider).value?.activeId ?? 'default';
+    await _readerCtrl.loadCandidate(
+      candidate: cand,
+      api: api,
+      actorSub: actorSub,
+      computerId: computerId,
+      droppedErrorMessage: '连接已断开',
+      downloadFailedFallback: '原件加载失败',
+      forceReload: forceReload,
+    );
+  }
+
+  String _watermarkLabel(BuildContext context) {
+    final userName =
+        ref.watch(oneIdAuthProvider).user?.name ?? AppLocalizations.of(context).viewerWatermarkDefaultUser;
+    final now = appNow();
+    final y = now.year.toString().padLeft(4, '0');
+    final m = now.month.toString().padLeft(2, '0');
+    final d = now.day.toString().padLeft(2, '0');
+    return '$userName · $y-$m-$d';
   }
 
   RecruitingCandidateCard _effectiveCandidate(RecruitingBatchesState listState) {
@@ -96,10 +188,20 @@ class _CandidateResumePageState extends ConsumerState<CandidateResumePage> {
     try {
       final d = await api.getCandidateDetail(uid, platform: fallback?.platform, fallback: fallback);
       if (!mounted || seq != _loadSeq) return;
+      final shouldUpgradeToAttachment =
+          !_userToggledMode &&
+          _mode != CandidateDetailMode.attachment &&
+          hasInlineViewableOriginal(d.candidate.attachment);
       setState(() {
         _detail = d;
         _loadingDetail = false;
+        if (shouldUpgradeToAttachment) {
+          _mode = CandidateDetailMode.attachment;
+        }
       });
+      if (shouldUpgradeToAttachment) {
+        unawaited(_loadAttachmentFor(d.candidate));
+      }
     } on RecruitingApiException catch (e) {
       if (!mounted || seq != _loadSeq) return;
       setState(() {
@@ -116,9 +218,33 @@ class _CandidateResumePageState extends ConsumerState<CandidateResumePage> {
   }
 
   void _switchTo(RecruitingCandidateCard target) {
-    setState(() => _uid = target.uid);
+    final nextMode = resolveDefaultMobileDetailMode(target.attachment);
+    setState(() {
+      _uid = target.uid;
+      _userToggledMode = false;
+      _mode = nextMode;
+    });
     if (_scrollCtrl.hasClients) _scrollCtrl.jumpTo(0);
+    if (nextMode == CandidateDetailMode.attachment) {
+      unawaited(_loadAttachmentFor(target));
+    } else {
+      // Immediately release previous candidate's PDF handle & decoded pages when switching to text-only candidate.
+      unawaited(_readerCtrl.releaseCurrentDocument(clearCachedFile: true));
+    }
     unawaited(_fetchDetail(target.uid, fallback: target));
+  }
+
+  void _setMode(CandidateDetailMode next, RecruitingCandidateCard cand) {
+    if (next == CandidateDetailMode.attachment && !hasInlineViewableOriginal(cand.attachment)) {
+      return;
+    }
+    setState(() {
+      _userToggledMode = true;
+      _mode = next;
+    });
+    if (next == CandidateDetailMode.attachment) {
+      unawaited(_loadAttachmentFor(cand));
+    }
   }
 
   void _jumpToCitation(int index) {
@@ -274,169 +400,326 @@ class _CandidateResumePageState extends ConsumerState<CandidateResumePage> {
     final hasNext = idx >= 0 && idx < candidates.length - 1;
     final cand = _effectiveCandidate(listState);
     final orig = _detail?.originalResume;
+    final canViewInlineOriginal = hasInlineViewableOriginal(cand.attachment);
+    final showingAttachment = _mode == CandidateDetailMode.attachment && canViewInlineOriginal;
 
     return Scaffold(
       backgroundColor: cs.surface,
-      body: Column(
+      body: Stack(
         children: [
-          // 50px top bar: Back + N/M + Prev / Next candidate step buttons
-          SafeArea(
-            bottom: false,
-            child: Container(
-              height: 50,
-              padding: const EdgeInsets.symmetric(horizontal: 8),
-              decoration: BoxDecoration(
-                color: cs.surface,
-                border: Border(bottom: BorderSide(color: cs.outlineVariant, width: 0.5)),
+          Column(
+            children: [
+              // 50px top bar: Back + N/M + Prev / Next candidate step buttons
+              SafeArea(
+                bottom: false,
+                child: Container(
+                  height: 48,
+                  padding: const EdgeInsets.symmetric(horizontal: 8),
+                  decoration: BoxDecoration(
+                    color: cs.surface,
+                    border: Border(bottom: BorderSide(color: cs.outlineVariant, width: 0.5)),
+                  ),
+                  child: Row(
+                    children: [
+                      Flexible(
+                        child: InkWell(
+                          borderRadius: BorderRadius.circular(10),
+                          onTap: () => Navigator.of(context).maybePop(),
+                          child: Padding(
+                            padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 6),
+                            child: Row(
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                Icon(Icons.chevron_left_rounded, size: 22, color: cs.primary),
+                                Flexible(
+                                  child: Text(
+                                    l.tabCalibration,
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: TextStyle(fontSize: 13.5, fontWeight: FontWeight.w600, color: cs.primary),
+                                  ),
+                                ),
+                              ],
+                            ),
+                          ),
+                        ),
+                      ),
+                      if (idx >= 0)
+                        Padding(
+                          padding: const EdgeInsets.symmetric(horizontal: 6),
+                          child: Text(
+                            '${idx + 1}/${candidates.length}',
+                            style: TextStyle(
+                              fontSize: 12,
+                              fontWeight: FontWeight.w600,
+                              color: cs.onSurfaceVariant,
+                              fontFeatures: const [FontFeature.tabularFigures()],
+                            ),
+                          ),
+                        ),
+                      const Spacer(),
+                      _StepButton(
+                        key: const Key('detail_prev_btn'),
+                        label: l.detailPrevCandidate,
+                        enabled: hasPrev,
+                        onTap: hasPrev ? () => _switchTo(candidates[idx - 1]) : null,
+                      ),
+                      const SizedBox(width: 4),
+                      _StepButton(
+                        key: const Key('detail_next_btn'),
+                        label: l.detailNextCandidate,
+                        enabled: hasNext,
+                        onTap: hasNext ? () => _switchTo(candidates[idx + 1]) : null,
+                      ),
+                    ],
+                  ),
+                ),
               ),
-              child: Row(
-                children: [
-                  Flexible(
-                    child: InkWell(
-                      borderRadius: BorderRadius.circular(10),
-                      onTap: () => Navigator.of(context).maybePop(),
-                      child: Padding(
-                        padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 6),
-                        child: Row(
-                          mainAxisSize: MainAxisSize.min,
-                          children: [
-                            Icon(Icons.chevron_left_rounded, size: 22, color: cs.primary),
+
+              // Compact candidate header + lightweight segmented switcher (附件原件 | 文本与AI)
+              Container(
+                key: const Key('detail_mode_bar'),
+                height: 42,
+                padding: const EdgeInsets.symmetric(horizontal: 10),
+                decoration: BoxDecoration(
+                  color: cs.surface,
+                  border: Border(bottom: BorderSide(color: cs.outlineVariant, width: 0.5)),
+                ),
+                child: Row(
+                  children: [
+                    Expanded(
+                      child: Row(
+                        children: [
+                          Flexible(
+                            flex: 2,
+                            child: Text(
+                              cand.name,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: TextStyle(fontSize: 13.5, fontWeight: FontWeight.w700, color: cs.onSurface),
+                            ),
+                          ),
+                          if (cand.score != null || (cand.decision ?? '').isNotEmpty) ...[
+                            const SizedBox(width: 5),
                             Flexible(
-                              child: Text(
-                                l.tabCalibration,
-                                maxLines: 1,
-                                overflow: TextOverflow.ellipsis,
-                                style: TextStyle(fontSize: 13.5, fontWeight: FontWeight.w600, color: cs.primary),
-                              ),
+                              flex: 2,
+                              child: RecruitingScorePill(score: cand.score, decision: cand.decision),
                             ),
                           ],
-                        ),
-                      ),
-                    ),
-                  ),
-                  if (idx >= 0)
-                    Padding(
-                      padding: const EdgeInsets.symmetric(horizontal: 6),
-                      child: Text(
-                        '${idx + 1}/${candidates.length}',
-                        style: TextStyle(
-                          fontSize: 12,
-                          fontWeight: FontWeight.w600,
-                          color: cs.onSurfaceVariant,
-                          fontFeatures: const [FontFeature.tabularFigures()],
-                        ),
-                      ),
-                    ),
-                  const Spacer(),
-                  _StepButton(
-                    label: l.detailPrevCandidate,
-                    enabled: hasPrev,
-                    onTap: hasPrev ? () => _switchTo(candidates[idx - 1]) : null,
-                  ),
-                  const SizedBox(width: 4),
-                  _StepButton(
-                    label: l.detailNextCandidate,
-                    enabled: hasNext,
-                    onTap: hasNext ? () => _switchTo(candidates[idx + 1]) : null,
-                  ),
-                ],
-              ),
-            ),
-          ),
-
-          // Scrollable Resume-First Content
-          Expanded(
-            child: ListView(
-              controller: _scrollCtrl,
-              padding: const EdgeInsets.fromLTRB(14, 12, 14, 28),
-              children: [
-                // Identity & Source Hero
-                _IdentityHero(candidate: cand, zh: zh),
-                const SizedBox(height: 12),
-
-                // Original Attachment Entry Card (or restrained 1-line caption)
-                _AttachmentEntryCard(
-                  candidate: cand,
-                  onOpen: () => unawaited(
-                    Navigator.of(context).push(
-                      MaterialPageRoute<void>(
-                        builder: (_) => ResumeAttachmentViewerPage(candidate: cand),
-                      ),
-                    ),
-                  ),
-                ),
-                const SizedBox(height: 12),
-
-                // Collapsible AI Screening Conclusion & Evidence Citations Card
-                _AiConclusionCard(
-                  candidate: cand,
-                  expanded: _aiExpanded,
-                  onToggle: () => setState(() => _aiExpanded = !_aiExpanded),
-                  onTapCitation: _jumpToCitation,
-                ),
-                const SizedBox(height: 12),
-
-                // Full Structured Online Resume (or plain text graceful degradation)
-                if (_loadingDetail && _detail == null)
-                  Card(
-                    child: Padding(
-                      padding: const EdgeInsets.all(24),
-                      child: Row(
-                        mainAxisAlignment: MainAxisAlignment.center,
-                        children: [
-                          const SizedBox(width: 18, height: 18, child: CircularProgressIndicator(strokeWidth: 2)),
-                          const SizedBox(width: 10),
-                          Text(l.loading, style: TextStyle(color: cs.onSurfaceVariant)),
                         ],
                       ),
                     ),
-                  )
-                else if (_detailError != null && _detail == null)
-                  Card(
-                    child: Padding(
-                      padding: const EdgeInsets.all(18),
-                      child: Column(
-                        children: [
-                          Text(_detailError!, style: TextStyle(color: cs.error, fontSize: 13)),
-                          const SizedBox(height: 10),
-                          OutlinedButton(
-                            onPressed: () => unawaited(_fetchDetail(_uid, fallback: cand)),
-                            child: Text(l.retry),
+                    const SizedBox(width: 6),
+                    if (canViewInlineOriginal)
+                      ConstrainedBox(
+                        constraints: const BoxConstraints(maxWidth: 168),
+                        child: FittedBox(
+                          fit: BoxFit.scaleDown,
+                          child: Container(
+                            padding: const EdgeInsets.all(2),
+                            decoration: BoxDecoration(
+                              color: cs.surfaceContainerHigh,
+                              borderRadius: BorderRadius.circular(999),
+                            ),
+                            child: Row(
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                _ModeSegmentChip(
+                                  key: const Key('detail_tab_attachment'),
+                                  label: l.detailTabAttachment,
+                                  active: showingAttachment,
+                                  onTap: () => _setMode(CandidateDetailMode.attachment, cand),
+                                ),
+                                const SizedBox(width: 2),
+                                _ModeSegmentChip(
+                                  key: const Key('detail_tab_text_ai'),
+                                  label: l.detailTabTextAi,
+                                  active: !showingAttachment,
+                                  onTap: () => _setMode(CandidateDetailMode.textAndAi, cand),
+                                ),
+                              ],
+                            ),
                           ),
+                        ),
+                      )
+                    else
+                      Container(
+                        key: const Key('detail_online_only_badge'),
+                        padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+                        decoration: BoxDecoration(
+                          color: cs.surfaceContainer,
+                          borderRadius: BorderRadius.circular(999),
+                        ),
+                        child: Text(
+                          l.detailOnlineOnlyTag,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: TextStyle(fontSize: 11, fontWeight: FontWeight.w500, color: cs.onSurfaceVariant),
+                        ),
+                      ),
+                  ],
+                ),
+              ),
+
+              // Main Surface: Embedded Original Attachment (default when verified PDF/image) OR Online Resume + AI Summary
+              Expanded(
+                child: showingAttachment
+                    ? EmbeddedAttachmentReader(
+                        key: ValueKey('embedded-reader-${cand.uid}'),
+                        controller: _readerCtrl,
+                        candidate: cand,
+                        watermarkText: _watermarkLabel(context),
+                        fallbackActionLabel: l.detailSwitchToTextAi,
+                        showSecurityStrip: true,
+                        showFloatingControls: true,
+                        onRetry: () => unawaited(_loadAttachmentFor(cand, forceReload: true)),
+                        onCancelOrFallback: () => _setMode(CandidateDetailMode.textAndAi, cand),
+                      )
+                    : ListView(
+                        controller: _scrollCtrl,
+                        padding: const EdgeInsets.fromLTRB(14, 12, 14, 28),
+                        children: [
+                          // Identity & Source Hero
+                          _IdentityHero(candidate: cand, zh: zh),
+                          const SizedBox(height: 12),
+
+                          // Original Attachment Entry Card (switches inline for PDF/image, or opens anti-leak notice for Word)
+                          _AttachmentEntryCard(
+                            candidate: cand,
+                            onOpen: () {
+                              if (canViewInlineOriginal) {
+                                _setMode(CandidateDetailMode.attachment, cand);
+                              } else {
+                                unawaited(
+                                  Navigator.of(context).push(
+                                    MaterialPageRoute<void>(
+                                      builder: (_) => ResumeAttachmentViewerPage(candidate: cand),
+                                    ),
+                                  ),
+                                );
+                              }
+                            },
+                          ),
+                          const SizedBox(height: 12),
+
+                          // Collapsible AI Screening Conclusion & Evidence Citations Card
+                          _AiConclusionCard(
+                            candidate: cand,
+                            expanded: _aiExpanded,
+                            onToggle: () => setState(() => _aiExpanded = !_aiExpanded),
+                            onTapCitation: _jumpToCitation,
+                          ),
+                          const SizedBox(height: 12),
+
+                          // Full Structured Online Resume (or plain text graceful degradation)
+                          if (_loadingDetail && _detail == null)
+                            Card(
+                              child: Padding(
+                                padding: const EdgeInsets.all(24),
+                                child: Row(
+                                  mainAxisAlignment: MainAxisAlignment.center,
+                                  children: [
+                                    const SizedBox(width: 18, height: 18, child: CircularProgressIndicator(strokeWidth: 2)),
+                                    const SizedBox(width: 10),
+                                    Text(l.loading, style: TextStyle(color: cs.onSurfaceVariant)),
+                                  ],
+                                ),
+                              ),
+                            )
+                          else if (_detailError != null && _detail == null)
+                            Card(
+                              child: Padding(
+                                padding: const EdgeInsets.all(18),
+                                child: Column(
+                                  children: [
+                                    Text(_detailError!, style: TextStyle(color: cs.error, fontSize: 13)),
+                                    const SizedBox(height: 10),
+                                    OutlinedButton(
+                                      onPressed: () => unawaited(_fetchDetail(_uid, fallback: cand)),
+                                      child: Text(l.retry),
+                                    ),
+                                  ],
+                                ),
+                              ),
+                            )
+                          else
+                            _OnlineResumeCard(
+                              candidate: cand,
+                              originalResume: orig,
+                              rawResumeText: _detail?.rawResumeText ?? '',
+                              evidence: cand.evidence,
+                              highlightedEvidenceIdx: _highlightedEvidenceIdx,
+                              citeKeys: _citeKeys,
+                            ),
                         ],
                       ),
-                    ),
-                  )
-                else
-                  _OnlineResumeCard(
-                    candidate: cand,
-                    originalResume: orig,
-                    rawResumeText: _detail?.rawResumeText ?? '',
-                    evidence: cand.evidence,
-                    highlightedEvidenceIdx: _highlightedEvidenceIdx,
-                    citeKeys: _citeKeys,
-                  ),
-              ],
-            ),
+              ),
+
+              // Fixed Bottom Rapid Calibration & Push Dock (always visible in BOTH attachment & text modes)
+              _BottomCalibrationDock(
+                candidate: cand,
+                submittingAgree: _submittingAgree,
+                onAgree: () => unawaited(_submitAgree(cand)),
+                onReject: () => unawaited(_openReasonSheet(cand, isRescue: false)),
+                onRescue: () => unawaited(_openReasonSheet(cand, isRescue: true)),
+                onPush: () => unawaited(_onTapPush(cand)),
+              ),
+            ],
           ),
 
-          // Fixed Bottom Rapid Calibration & Push Dock
-          _BottomCalibrationDock(
-            candidate: cand,
-            submittingAgree: _submittingAgree,
-            onAgree: () => unawaited(_submitAgree(cand)),
-            onReject: () => unawaited(_openReasonSheet(cand, isRescue: false)),
-            onRescue: () => unawaited(_openReasonSheet(cand, isRescue: true)),
-            onPush: () => unawaited(_onTapPush(cand)),
-          ),
+          // Full-screen solid privacy curtain shielding sensitive original resume in app switcher
+          if (_privacyCurtain && showingAttachment)
+            Positioned.fill(
+              key: const Key('resume_privacy_curtain'),
+              child: ResumePrivacyCurtainOverlay(label: l.viewerPrivacyCurtainText),
+            ),
         ],
       ),
     );
   }
 }
 
+class _ModeSegmentChip extends StatelessWidget {
+  const _ModeSegmentChip({
+    super.key,
+    required this.label,
+    required this.active,
+    required this.onTap,
+  });
+
+  final String label;
+  final bool active;
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    final cs = Theme.of(context).colorScheme;
+    return Material(
+      color: active ? cs.surfaceContainerLowest : Colors.transparent,
+      borderRadius: BorderRadius.circular(999),
+      child: InkWell(
+        borderRadius: BorderRadius.circular(999),
+        onTap: onTap,
+        child: Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 4),
+          child: Text(
+            label,
+            maxLines: 1,
+            softWrap: false,
+            style: TextStyle(
+              fontSize: 11.5,
+              fontWeight: active ? FontWeight.w700 : FontWeight.w500,
+              color: active ? cs.primary : cs.onSurfaceVariant,
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
 class _StepButton extends StatelessWidget {
-  const _StepButton({required this.label, required this.enabled, this.onTap});
+  const _StepButton({super.key, required this.label, required this.enabled, this.onTap});
 
   final String label;
   final bool enabled;

@@ -73,13 +73,18 @@ export interface RecruitingChannelsResponse {
 }
 
 export interface PushBatchRequest {
-  roundId: string
+  roundId?: string | null
   platform: PlatformId
   candidateUids: string[]
   reviewerIds: string[]
+  reviewerProfiles?: Array<
+    Pick<ZhiyuReviewer, 'userId' | 'name' | 'department' | 'title' | 'employeeNo'>
+  >
   account?: string
   title?: string
   jobTitle?: string
+  recommendedJobTitle?: string
+  recommendedJobKey?: string
   reportMarkdown?: string
   confirmedByUser: boolean
   requestId?: string

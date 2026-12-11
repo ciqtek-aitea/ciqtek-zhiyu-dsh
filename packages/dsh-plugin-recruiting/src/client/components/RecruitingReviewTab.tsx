@@ -44,7 +44,8 @@ import type { RecruitingApiClient, SaveJobPromptPayload } from '../types.js'
 import {
   AttachmentPreviewModal,
   PushPreviewModal,
-  UnknownReconcileModal
+  UnknownReconcileModal,
+  type PushPreviewConfirmOptions
 } from './Modals.js'
 import { ReviewWorkbench } from './ReviewWorkbench.js'
 
@@ -761,6 +762,7 @@ export function RecruitingReviewTab({
     async (query: string): Promise<ZhiyuReviewer[]> => {
       if (demoRound) {
         const q = query.trim().toLowerCase()
+        if (!q) return DEMO_REVIEWERS
         return DEMO_REVIEWERS.filter(
           (r) =>
             r.name.toLowerCase().includes(q) ||
@@ -790,7 +792,11 @@ export function RecruitingReviewTab({
     return () => window.clearInterval(timer)
   }, [pushModalOpen, demoRound, zhiyuAuthReady, refreshZhiyuAuthReady])
 
-  const handleConfirmPush = async (reviewerIds: string[], title: string) => {
+  const handleConfirmPush = async (
+    reviewerIds: string[],
+    title: string,
+    options?: PushPreviewConfirmOptions
+  ) => {
     if (pushCandidates.length === 0) return
     const uids = pushCandidates.map((c) => c.uid)
     if (demoRound) {
@@ -828,10 +834,24 @@ export function RecruitingReviewTab({
       return
     }
 
+    const cleanRecommendedJobTitle = options?.recommendedJobTitle?.trim() || undefined
+    const cleanRecommendedJobKey = options?.recommendedJobKey?.trim() || undefined
+    const reviewerProfiles = options?.reviewerProfiles?.map((r) => ({
+      userId: r.userId,
+      name: r.name,
+      department: r.department,
+      title: r.title,
+      employeeNo: r.employeeNo
+    }))
+
     // Group strictly by roundId so cross-job selections NEVER mix candidates into a wrong roundId
     for (const group of pushRoundGroups) {
       const groupTitle =
-        pushRoundGroups.length > 1 ? `${title} · ${group.jobTitle}` : title
+        pushRoundGroups.length > 1
+          ? cleanRecommendedJobTitle
+            ? `${title} · 原${group.jobTitle}`
+            : `${title} · ${group.jobTitle}`
+          : title
       const candWithAccount = group.candidates.find(
         (c) => Boolean(c.accountLabel?.trim()) || (c.accountId && c.accountId !== 'default')
       )
@@ -846,9 +866,14 @@ export function RecruitingReviewTab({
         platform: group.platform,
         candidateUids: group.candidates.map((c) => c.uid),
         reviewerIds,
+        ...(reviewerProfiles?.length ? { reviewerProfiles } : {}),
         ...(resolvedGroupAccount ? { account: resolvedGroupAccount } : {}),
         title: groupTitle,
         jobTitle: group.jobTitle,
+        ...(cleanRecommendedJobTitle ? { recommendedJobTitle: cleanRecommendedJobTitle } : {}),
+        ...(cleanRecommendedJobTitle && cleanRecommendedJobKey
+          ? { recommendedJobKey: cleanRecommendedJobKey }
+          : {}),
         confirmedByUser: true
       })
     }
@@ -1234,6 +1259,9 @@ export function RecruitingReviewTab({
                 .getZhiyuAuth(false)
                 .then((st) => setZhiyuAuthReady(Boolean(st.authenticated)))
                 .catch(() => setZhiyuAuthReady(null))
+              if (availablePromptJobs.length === 0) {
+                void refreshJobPrompts(false)
+              }
             }
           }}
           onOpenUnknownReconcile={(cand) => {
@@ -1285,6 +1313,7 @@ export function RecruitingReviewTab({
           jobTitle={primaryPushGroup.jobTitle}
           candidates={pushCandidates}
           roundGroups={pushRoundGroups}
+          availableJobOptions={effectiveAvailablePromptJobs}
           zhiyuAuthenticated={demoRound ? true : zhiyuAuthReady}
           onRefreshZhiyuAuth={refreshZhiyuAuthReady}
           onOpenZhiyuAuth={

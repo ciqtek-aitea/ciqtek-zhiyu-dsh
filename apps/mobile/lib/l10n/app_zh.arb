@@ -1172,5 +1172,22 @@
   "appUpdateErrorInstall": "无法调起系统安装器，请稍后重试。",
   "appUpdateErrorLaunch": "无法打开安装链接，请稍后重试。",
   "appUpdateErrorGeneric": "更新失败：{detail}",
-  "appUpdateSignOutEscape": "退出账号"
+  "appUpdateSignOutEscape": "退出账号",
+  "pushRecommendedJobLabel": "推荐目标岗位（支持跨岗推荐）",
+  "pushRecommendedJobHint": "输入或选择在招/已配置岗位…",
+  "pushCrossJobBadge": "跨岗推荐",
+  "pushResetOriginalJob": "恢复原岗",
+  "pushCrossJobHint": "原「{from}」→「{to}」，将自动新建独立知遇批次并附来源溯源",
+  "pushTitleManualKept": "已保留手动修改",
+  "pushJobStatusActive": "在招",
+  "pushCrossJobAutoNoteHint": "提交时将自动在末尾附加原平台与原岗位溯源备注",
+  "pushSelectedReviewersEmptyHint": "尚未选择 — 支持连续搜索累加多位面试官共同筛选",
+  "pushRecentReviewersHeader": "最近常用面试官（可直接多选）",
+  "pushReviewerSearchGuide": "输入姓名、部门或工号检索（支持连续搜索累加多位）",
+  "pushClearAllReviewers": "清空",
+  "pushConfirmBtnWithReviewers": "确认推送至知遇（{count} 位面试官）",
+  "detailTabAttachment": "附件原件",
+  "detailTabTextAi": "文本与AI",
+  "detailOnlineOnlyTag": "仅在线简历",
+  "detailSwitchToTextAi": "查看文本与AI摘要"
 }
