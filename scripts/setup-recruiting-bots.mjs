@@ -108,6 +108,7 @@ const FALLBACK_ALL_RECRUITING_TOOL_NAMES = [
   'recruit_round_save_review',
   'recruit_job_prompt_get',
   'recruit_workbench_import_resumes',
+  'recruit_channel_accounts',
   'recruit_channel_whoami',
   'recruit_channel_jobs',
   'recruit_channel_quota',
@@ -136,6 +137,8 @@ const FALLBACK_ALL_RECRUITING_TOOL_NAMES = [
   'recruit_job_prompt_save',
   'recruit_zhiyu_reviewers',
   'recruit_zhiyu_push',
+  'recruit_calibration_list',
+  'recruit_calibration_get',
 ];
 
 function isCommissionBotRecord(bot) {

@@ -220,6 +220,7 @@ export interface CandidateAttachment {
   reason?: string | null
   sizeLabel?: string | null
   sourceUrl?: string | null
+  archivedAt?: string | null
 }
 
 export type CandidatePushStatus =
@@ -291,6 +292,11 @@ export interface ReviewCandidate {
   accountId?: string | null
   accountLabel?: string | null
   sourcingChannel?: SourcingChannel | null
+  greeted?: boolean
+  greetedAt?: string | null
+  greetedAccountId?: string | null
+  greetedAccountLabel?: string | null
+  humanJudgment?: 'suitable' | 'unsuitable' | 'unreviewed'
   evaluationCount?: number
   batchId?: string | null
   batchNumber?: number | null
@@ -337,6 +343,8 @@ export interface CaptureBatchMember {
   humanVerdict?: HumanCalibrationVerdict | null
   calibrationNote?: string | null
   sourcingChannel?: SourcingChannel | null
+  greeted?: boolean
+  greetedAt?: string | null
   hasArchivedOriginalResume: boolean
   attachmentVerified: boolean
   accountId?: string | null
@@ -391,6 +399,11 @@ export interface CaptureBatchListResponse {
   totalUniqueCandidates: number
   totalBatchEntries: number
   unreviewedCount?: number
+  humanCounts?: {
+    suitable: number
+    unsuitable: number
+    unreviewed: number
+  }
   jobs?: string[]
   recommendedJobOptions?: RecommendedJobOption[]
 }
@@ -806,6 +819,21 @@ export interface ArchivedOriginalResume {
   completeness: Record<string, unknown> | null
 }
 
+export interface CandidateFollowUpHandle {
+  candidateRef?: string | null
+  jobId?: string | null
+  boss?: {
+    numericUid?: string | null
+    securityId?: string | null
+    friendSource?: number | null
+  }
+  zhilian?: {
+    userId?: string | null
+    resumeNumber?: string | null
+    jobNumber?: string | null
+  }
+}
+
 export interface TalentPoolCandidateProfile {
   schemaVersion: 1
   uid: string
@@ -825,6 +853,7 @@ export interface TalentPoolCandidateProfile {
   salary: string | null
   latestDecision: CandidateDecision | null
   latestScore: number | null
+  latestJobKey?: string | null
   latestJobTitle: string | null
   latestRoundId: string | null
   latestSummary: string | null
@@ -833,6 +862,11 @@ export interface TalentPoolCandidateProfile {
   latestHumanVerdict?: HumanCalibrationVerdict | null
   latestCalibrationNote?: string | null
   sourcingChannel?: SourcingChannel | null
+  greeted?: boolean
+  greetedAt?: string | null
+  greetedAccountId?: string | null
+  greetedAccountLabel?: string | null
+  contactMeta?: CandidateFollowUpHandle | null
   latestPushState: CandidatePushState | null
   evaluationCount: number
   evaluations: TalentPoolEvaluationRecord[]
@@ -874,7 +908,13 @@ export interface TalentPoolIndexEntry {
   latestAiDecision?: CandidateDecision | null
   latestHumanVerdict?: HumanCalibrationVerdict | null
   latestCalibrationNote?: string | null
+  humanJudgment?: 'suitable' | 'unsuitable' | 'unreviewed'
   sourcingChannel?: SourcingChannel | null
+  greeted?: boolean
+  greetedAt?: string | null
+  greetedAccountId?: string | null
+  greetedAccountLabel?: string | null
+  contactMeta?: CandidateFollowUpHandle | null
   latestPushState?: CandidatePushState | null
   evaluationCount: number
   hasOriginalResume: boolean
@@ -887,6 +927,7 @@ export interface TalentPoolIndexEntry {
   attachmentLocalPath?: string | null
   attachmentSizeBytes?: number | null
   attachmentReason?: string | null
+  attachmentArchivedAt?: string | null
   latestPushStatus: CandidatePushStatus | null
   firstSeenAt: string
   lastEvaluatedAt: string

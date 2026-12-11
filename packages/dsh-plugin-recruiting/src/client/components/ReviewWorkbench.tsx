@@ -67,6 +67,7 @@ import {
   buildFallbackCaptureBatches,
   canSelectCandidateForPush,
   computeDefaultExpandedBatchIds,
+  computeHumanFilterCounts,
   computeJobTitleOptions,
   computeSelectionSummary,
   countUniqueCandidatesInBatches,
@@ -367,6 +368,8 @@ export function ReviewWorkbench({
     sourcingChannel: 'all',
     jobTitle: 'all',
     decision: 'all',
+    humanFilter: 'all',
+    attachmentFilter: 'all',
     onlyWithAttachment: false,
     onlyWithOriginalResume: false,
     searchQuery: ''
@@ -487,6 +490,20 @@ export function ReviewWorkbench({
     return false
   }, [allUniqueCandidates, fallbackPlatform])
 
+  const humanFilterBaseCandidates = useMemo(() => {
+    const baseBatches = filterCaptureBatches(
+      scopedBatches,
+      { ...filters, humanFilter: 'all' },
+      fullTextMatchedUids
+    )
+    return dedupeCandidatesByUid(baseBatches.flatMap((b) => b.candidates))
+  }, [scopedBatches, filters, fullTextMatchedUids])
+
+  const humanFilterCounts = useMemo(
+    () => computeHumanFilterCounts(humanFilterBaseCandidates),
+    [humanFilterBaseCandidates]
+  )
+
   const filteredBatches = useMemo(
     () => filterCaptureBatches(scopedBatches, filters, fullTextMatchedUids),
     [scopedBatches, filters, fullTextMatchedUids]
@@ -526,6 +543,8 @@ export function ReviewWorkbench({
     Boolean(filters.sourcingChannel && filters.sourcingChannel !== 'all') ||
     Boolean(filters.jobTitle && filters.jobTitle !== 'all') ||
     filters.decision !== 'all' ||
+    Boolean(filters.humanFilter && filters.humanFilter !== 'all') ||
+    Boolean(filters.attachmentFilter && filters.attachmentFilter !== 'all') ||
     filters.onlyWithAttachment ||
     Boolean(filters.searchQuery.trim())
 
@@ -851,6 +870,8 @@ export function ReviewWorkbench({
       sourcingChannel: 'all',
       jobTitle: 'all',
       decision: 'all',
+      humanFilter: 'all',
+      attachmentFilter: 'all',
       onlyWithAttachment: false,
       onlyWithOriginalResume: false,
       searchQuery: ''
@@ -1523,17 +1544,45 @@ export function ReviewWorkbench({
                     ))}
                   </div>
 
-                  <button
-                    type="button"
-                    onClick={() =>
-                      setFilters((f) => ({ ...f, onlyWithAttachment: !f.onlyWithAttachment }))
-                    }
-                    title="仅显示已核验本人附件原件的候选人"
-                    className={`er-att-toggle ${filters.onlyWithAttachment ? 'is-active' : ''}`}
-                  >
-                    <Paperclip className="h-3 w-3" />
-                    <span>有原件</span>
-                  </button>
+                  <div className="flex items-center gap-1" role="group" aria-label="按原件状态筛选">
+                    <button
+                      type="button"
+                      data-testid="att-filter-has"
+                      onClick={() =>
+                        setFilters((f) => {
+                          const next = f.attachmentFilter === 'has_attachment' ? 'all' : 'has_attachment'
+                          return {
+                            ...f,
+                            attachmentFilter: next,
+                            onlyWithAttachment: next === 'has_attachment'
+                          }
+                        })
+                      }
+                      title="仅显示已核验本人附件原件的候选人"
+                      className={`er-att-toggle ${filters.attachmentFilter === 'has_attachment' || filters.onlyWithAttachment ? 'is-active' : ''}`}
+                    >
+                      <Paperclip className="h-3 w-3" />
+                      <span>有原件</span>
+                    </button>
+                    <button
+                      type="button"
+                      data-testid="att-filter-online"
+                      onClick={() =>
+                        setFilters((f) => {
+                          const next = f.attachmentFilter === 'online_only' ? 'all' : 'online_only'
+                          return {
+                            ...f,
+                            attachmentFilter: next,
+                            onlyWithAttachment: false
+                          }
+                        })
+                      }
+                      title="仅显示暂未收到附件原件的在线简历候选人"
+                      className={`er-att-toggle ${filters.attachmentFilter === 'online_only' ? 'is-active' : ''}`}
+                    >
+                      <span>仅在线</span>
+                    </button>
+                  </div>
                 </div>
 
                 {/* Compact Sourcing Channel Filter Row (推荐池 / 搜索 / 主动沟通) */}
@@ -1560,6 +1609,35 @@ export function ReviewWorkbench({
                       className={`er-source-filter-btn ${(filters.sourcingChannel ?? 'all') === srcKey ? 'is-active' : ''}`}
                     >
                       {label}
+                    </button>
+                  ))}
+                </div>
+
+                {/* Compact Human Judgment Filter Row (人工：全部 | 认同 | 不合适 | 未审) */}
+                <div
+                  className="er-source-filter-row"
+                  role="group"
+                  aria-label="按人工筛选"
+                  data-testid="human-filter-row"
+                >
+                  <span className="er-source-filter-label">人工</span>
+                  {(
+                    [
+                      ['all', '全部', humanFilterCounts.all],
+                      ['suitable', '认同', humanFilterCounts.suitable],
+                      ['unsuitable', '不合适', humanFilterCounts.unsuitable],
+                      ['unreviewed', '未审', humanFilterCounts.unreviewed]
+                    ] as const
+                  ).map(([hKey, label, count]) => (
+                    <button
+                      key={hKey}
+                      type="button"
+                      data-testid={`human-filter-${hKey}`}
+                      onClick={() => setFilters((f) => ({ ...f, humanFilter: hKey }))}
+                      className={`er-source-filter-btn ${(filters.humanFilter ?? 'all') === hKey ? 'is-active' : ''}`}
+                    >
+                      {label}
+                      {hKey !== 'all' && count > 0 ? ` ${count}` : ''}
                     </button>
                   ))}
                 </div>
@@ -2073,6 +2151,12 @@ export function ReviewWorkbench({
                         const activeBatchTarget =
                           activeBatch?.batchId ?? activeCandidate.batchId ?? null
 
+                        const isUnratedActive = isUnratedCandidate(activeCandidate)
+                        const effectiveAiOrigin: CandidateDecision = isUnratedActive
+                          ? 'review'
+                          : aiOrigin
+                        const isAiRejectedEffective = !isUnratedActive && effectiveAiOrigin === 'reject'
+
                         const applyQuickVerdict = (
                           verdict: Exclude<HumanCalibrationVerdict, 'unreviewed'>,
                           noteOverride?: string
@@ -2087,11 +2171,13 @@ export function ReviewWorkbench({
                               ? 'reject'
                               : verdict === 'false_negative'
                                 ? 'recommend'
-                                : aiOrigin
+                                : isUnratedActive
+                                  ? 'recommend'
+                                  : effectiveAiOrigin
                           onUpdateCandidate(
                             activeCandidate.uid,
                             {
-                              aiDecision: aiOrigin,
+                              aiDecision: effectiveAiOrigin,
                               humanVerdict: verdict,
                               decision: nextDecision,
                               calibrationNote: nextNote,
@@ -2111,11 +2197,19 @@ export function ReviewWorkbench({
                                   applyQuickVerdict('aligned')
                                   setQuickCalPopoverOpen(false)
                                 }}
-                                title="认同 AI 筛选结果"
+                                title={
+                                  isUnratedActive
+                                    ? '标记该候选人合适'
+                                    : isAiRejectedEffective
+                                      ? '认同 AI 的淘汰判断'
+                                      : '认同 AI 筛选结果'
+                                }
                                 className={`er-quick-cal-btn ${isAligned ? 'is-aligned' : ''}`}
                               >
                                 <ThumbsUp className="h-3 w-3" />
-                                <span>认同</span>
+                                <span>
+                                  {isUnratedActive ? '合适' : isAiRejectedEffective ? '认同淘汰' : '认同'}
+                                </span>
                               </button>
                               <button
                                 type="button"
@@ -2127,30 +2221,35 @@ export function ReviewWorkbench({
                                     activeCandidate.draftReason ??
                                     ''
                                   setQuickCalNote(existingNote)
-                                  applyQuickVerdict(mismatchVerdict, existingNote)
+                                  applyQuickVerdict(
+                                    isAiRejectedEffective ? 'false_negative' : 'false_positive',
+                                    existingNote
+                                  )
                                   setQuickCalPopoverOpen((open) =>
                                     isMismatchActive ? !open : true
                                   )
                                 }}
                                 title={
-                                  isAiRejected
-                                    ? '捞回被 AI 排除的候选人，并记入画像优化样本'
-                                    : '标记该候选人不合适，并记入画像优化样本'
+                                  isUnratedActive
+                                    ? '标记该候选人不合适'
+                                    : isAiRejectedEffective
+                                      ? '捞回被 AI 排除的候选人，并记入画像优化样本'
+                                      : '标记该候选人不合适，并记入画像优化样本'
                                 }
                                 className={`er-quick-cal-btn ${
                                   isMismatchActive
-                                    ? isAiRejected
+                                    ? isAiRejectedEffective
                                       ? 'is-salvage'
                                       : 'is-unsuitable'
                                     : ''
                                 }`}
                               >
-                                {isAiRejected ? (
+                                {isAiRejectedEffective ? (
                                   <UserCheck className="h-3 w-3" />
                                 ) : (
                                   <ThumbsDown className="h-3 w-3" />
                                 )}
-                                <span>{isAiRejected ? '捞回' : '不合适'}</span>
+                                <span>{isAiRejectedEffective ? '捞回' : '不合适'}</span>
                               </button>
                             </div>
 

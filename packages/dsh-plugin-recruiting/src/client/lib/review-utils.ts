@@ -1,3 +1,7 @@
+import {
+  classifyHumanJudgment,
+  type HumanFilterValue
+} from '../../shared/calibration-semantics.js'
 import type {
   CandidateDecision,
   CandidateEvidence,
@@ -36,15 +40,42 @@ export interface RoundFilterOption {
   count: number
 }
 
+export type AttachmentFilterValue = 'all' | 'has_attachment' | 'online_only'
+
 export interface ReviewFilterState {
   platform: 'all' | PlatformId
   accountId?: string
   sourcingChannel?: 'all' | SourcingChannel
   jobTitle?: string
   decision: 'all' | CandidateDecision
+  humanFilter?: HumanFilterValue
+  attachmentFilter?: AttachmentFilterValue
   onlyWithAttachment: boolean
   onlyWithOriginalResume?: boolean
   searchQuery: string
+}
+
+export interface HumanFilterCounts {
+  all: number
+  suitable: number
+  unsuitable: number
+  unreviewed: number
+}
+
+export function computeHumanFilterCounts(
+  candidates: readonly ReviewCandidate[]
+): HumanFilterCounts {
+  const counts: HumanFilterCounts = {
+    all: candidates.length,
+    suitable: 0,
+    unsuitable: 0,
+    unreviewed: 0
+  }
+  for (const c of candidates) {
+    const j = classifyHumanJudgment(c)
+    counts[j] += 1
+  }
+  return counts
 }
 
 export function formatCandidatePlatformAccountLabel(
@@ -297,9 +328,20 @@ export function filterReviewCandidates(
       return false
     }
     if (
-      filters.onlyWithAttachment &&
-      !(c.attachment.kind === 'original_attachment' && c.attachment.verified)
+      filters.humanFilter &&
+      filters.humanFilter !== 'all' &&
+      classifyHumanJudgment(c) !== filters.humanFilter
     ) {
+      return false
+    }
+    const hasVerifiedAttachment =
+      c.attachment.kind === 'original_attachment' && c.attachment.verified
+    const effectiveAttFilter: AttachmentFilterValue =
+      filters.attachmentFilter ?? (filters.onlyWithAttachment ? 'has_attachment' : 'all')
+    if (effectiveAttFilter === 'has_attachment' && !hasVerifiedAttachment) {
+      return false
+    }
+    if (effectiveAttFilter === 'online_only' && hasVerifiedAttachment) {
       return false
     }
     if (filters.onlyWithOriginalResume && !c.hasArchivedOriginalResume) {
@@ -817,6 +859,7 @@ export function filterCaptureBatches(
     Boolean(filters.accountId && filters.accountId !== 'all') ||
     Boolean(filters.sourcingChannel && filters.sourcingChannel !== 'all') ||
     filters.decision !== 'all' ||
+    Boolean(filters.humanFilter && filters.humanFilter !== 'all') ||
     filters.onlyWithAttachment ||
     Boolean(filters.onlyWithOriginalResume)
 

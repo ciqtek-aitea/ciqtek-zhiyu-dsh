@@ -299,13 +299,13 @@ class RecruitingFilter {
       case RecruitingQuickFilter.all:
         break;
       case RecruitingQuickFilter.uncalibrated:
-        if (!c.isUnreviewed) return false;
+        if (c.humanJudgment != HumanJudgmentCategory.unreviewed) return false;
       case RecruitingQuickFilter.onlyOriginal:
         if (!c.attachment.hasVerifiedOriginal) return false;
       case RecruitingQuickFilter.agreed:
-        if (!c.isAligned && !c.isRescued) return false;
+        if (c.humanJudgment != HumanJudgmentCategory.suitable) return false;
       case RecruitingQuickFilter.rejected:
-        if (!c.isRejectedByHuman) return false;
+        if (c.humanJudgment != HumanJudgmentCategory.unsuitable) return false;
     }
     final needle = q.trim().toLowerCase();
     if (needle.isNotEmpty) {

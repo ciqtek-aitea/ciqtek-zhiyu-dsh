@@ -24,11 +24,11 @@ description: 智联招聘（zhilian）27 原生工具与 recruit-zhilian CLI 精
    - **绝不因相关性降低提前停翻（跨轮断点续翻）**：对同一关键词传 `resume: true`（或递增 `pageNo`）**跨轮断点续翻**直至 **硬见底（`hardExhausted: true` / 返回 0 人 / `pageNo * 50 >= totalCount`）**；**单轮内仍必须严守单平台单线串行与合理批次节奏**（严禁一轮内并行调多个搜索或搜聊并发）；
    - **双排序互补补漏**：该词在 `匹配优先` 硬见底后，再以同词跑 `sort: "综合排序"` 通道（实测两者交集仅 ~23%，综合排序可补捞 ~40% 跨专业真对口人选），全程按 `uid` 自动去重；
    - **触顶 1000 条自动切片**：若任一通道 `hit1000Cap: true`（`foundTotal > 1000`），按 **学历 → 工作年限 → 活跃时间** 逐级切片拆成 `< 1000` 子池，逐片扫到硬见底，绝不放弃 1000 之后的人！
-5. **读完整简历全文**：
-   - 列表卡片只做宽召回初筛，凡可能达标或准备入台的候选人，必须调用 `recruit_channel_resume` 读取完整在线简历原文（`resumeText`）。
-6. **自动落盘入「校准台」**：
-   - 每读完 **3~5 位** 候选人立即调用 `recruit_round_save_review({ platform: "zhilian", roundId, jobContext, mergeMode: "merge", candidates: [...] })`。
-   - 每条 `evidence[].sourceQuote` 必须是刚刚读到的简历原文**逐字子串**；简历未写明（如缺本科院校/年限）写入 `gaps`，绝不脑补。
+5. **读完整简历全文 → 合适即打招呼再入「校准台」（不打招呼不进前台）**：
+   - 列表卡片只做宽召回初筛，凡可能达标人选先调 `recruit_channel_resume` 读取完整在线简历原文（静默归档）。
+   - 对照岗位 JD 确认合适后当场调 `recruit_channel_greet(execute: true)` 打招呼（自动进入前台校准台），并每 **3~5 位** 调用 `recruit_round_save_review({ platform: "zhilian", roundId, jobContext, mergeMode: "merge", candidates: [...] })`（逐字 `sourceQuote` + 缺失项进 `gaps`）；不合适的不打招呼、不进前台。新岗未定稿时提醒首轮小批量（5~10 个招呼）进台校准，不堆未打招呼噪声。
+6. **校准台跟进方案 B 确认**：
+   - 若 HR 要求跟进校准台候选人（索要附件/发消息），先调 `recruit_calibration_list` 查清原 `accountId` 与会话/原件态，列简洁确认清单等 HR 回「确认」后再按原账号 `execute: true` 执行。
 
 ---
 

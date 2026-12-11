@@ -17,6 +17,11 @@ import {
 } from '../shared/schemas.js'
 import { makeChannelSlotKey } from '../shared/channels.js'
 import {
+  classifyHumanJudgment,
+  isVisibleInCalibrationWorkbench,
+  type HumanFilterValue
+} from '../shared/calibration-semantics.js'
+import {
   DEFAULT_ACCOUNT_SLOT_ID,
   type CandidateDecision,
   type CaptureBatchListResponse,
@@ -573,29 +578,44 @@ function stripCandidateRawResumeText(candidate: ReviewCandidate): ReviewCandidat
 export function filterAndProjectCaptureBatches(
   list: CaptureBatchListResponse,
   query: Record<string, string | undefined> = {},
-  options: { stripRawResumeText?: boolean } = {}
-): CaptureBatchListResponse & { unreviewedCount: number; jobs: string[] } {
+  options: { stripRawResumeText?: boolean; includeAllArchived?: boolean } = {}
+): CaptureBatchListResponse & {
+  unreviewedCount: number
+  humanCounts: { suitable: number; unsuitable: number; unreviewed: number }
+  jobs: string[]
+} {
   const stripRaw = options.stripRawResumeText ?? true
+  const includeAllArchived = options.includeAllArchived ?? false
 
-  // Compute global `jobs` dropdown options & `unreviewedCount` badge across all batches
+  // Compute global `jobs` dropdown options, `unreviewedCount`, and `humanCounts` across foreground-visible batches
   const jobCounts = new Map<string, number>()
   const unreviewedKeys = new Set<string>()
+  const humanJudgmentByKey = new Map<string, 'suitable' | 'unsuitable' | 'unreviewed'>()
   for (const batch of list.batches) {
     const batchJob = batch.jobTitle?.trim()
-    if (batchJob && batch.candidates.length === 0) {
+    if (batchJob && batch.candidates.length === 0 && batch.status === 'running') {
       jobCounts.set(batchJob, jobCounts.get(batchJob) ?? 0)
     }
     for (const c of batch.candidates) {
+      if (!includeAllArchived && !isVisibleInCalibrationWorkbench(c)) continue
       const jt = (c.jobTitle ?? batch.jobTitle ?? '').trim()
       if (jt) {
         jobCounts.set(jt, (jobCounts.get(jt) ?? 0) + 1)
       }
-      const verdict = c.humanVerdict
-      if (!verdict || verdict === 'unreviewed') {
-        const plat = c.platform ?? batch.platform
-        unreviewedKeys.add(`${plat}:${c.uid}`)
+      const plat = c.platform ?? batch.platform
+      const key = `${plat}:${c.uid}`
+      const judgment = classifyHumanJudgment(c)
+      if (!humanJudgmentByKey.has(key)) {
+        humanJudgmentByKey.set(key, judgment)
+      }
+      if (judgment === 'unreviewed') {
+        unreviewedKeys.add(key)
       }
     }
+  }
+  const humanCounts = { suitable: 0, unsuitable: 0, unreviewed: 0 }
+  for (const j of humanJudgmentByKey.values()) {
+    humanCounts[j] += 1
   }
   const jobs = [...jobCounts.entries()]
     .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0], 'zh-CN'))
@@ -630,6 +650,14 @@ export function filterAndProjectCaptureBatches(
         ? false
         : null
 
+  const humanFilterRaw = (query.humanFilter ?? '').trim().toLowerCase()
+  const humanFilter: Exclude<HumanFilterValue, 'all'> | null =
+    humanFilterRaw === 'suitable' ||
+    humanFilterRaw === 'unsuitable' ||
+    humanFilterRaw === 'unreviewed'
+      ? humanFilterRaw
+      : null
+
   const calibrationRaw = (query.calibration ?? '').trim().toLowerCase()
   const calibrationFilter =
     calibrationRaw && calibrationRaw !== 'all' ? calibrationRaw : null
@@ -645,6 +673,7 @@ export function filterAndProjectCaptureBatches(
       jobTitleFilter ||
       sourceFilter ||
       hasOriginalFilter !== null ||
+      humanFilter ||
       calibrationFilter ||
       searchQ
   )
@@ -660,6 +689,8 @@ export function filterAndProjectCaptureBatches(
 
     const matchedCandidates: ReviewCandidate[] = []
     for (const c of batch.candidates) {
+      if (!includeAllArchived && !isVisibleInCalibrationWorkbench(c)) continue
+
       const candPlatform = c.platform ?? batch.platform
       if (platformFilter && candPlatform !== platformFilter) continue
 
@@ -681,14 +712,25 @@ export function filterAndProjectCaptureBatches(
         if (hasVerifiedOriginal !== hasOriginalFilter) continue
       }
 
+      const judgment = classifyHumanJudgment(c)
+      if (humanFilter && judgment !== humanFilter) {
+        continue
+      }
+
       if (calibrationFilter) {
         const verdict = c.humanVerdict ?? 'unreviewed'
         if (calibrationFilter === 'unreviewed' || calibrationFilter === 'pending') {
-          if (verdict !== 'unreviewed') continue
+          if (judgment !== 'unreviewed') continue
         } else if (calibrationFilter === 'reviewed') {
-          if (verdict === 'unreviewed') continue
-        } else if (calibrationFilter === 'rejected' || calibrationFilter === 'mismatch') {
-          if (verdict !== 'false_positive') continue
+          if (judgment === 'unreviewed') continue
+        } else if (calibrationFilter === 'suitable' || calibrationFilter === 'agreed') {
+          if (judgment !== 'suitable') continue
+        } else if (
+          calibrationFilter === 'unsuitable' ||
+          calibrationFilter === 'rejected' ||
+          calibrationFilter === 'mismatch'
+        ) {
+          if (judgment !== 'unsuitable') continue
         } else if (verdict !== calibrationFilter) {
           continue
         }
@@ -715,7 +757,8 @@ export function filterAndProjectCaptureBatches(
         if (!haystack.includes(searchQ)) continue
       }
 
-      const projected = stripRaw ? stripCandidateRawResumeText(c) : c
+      const projected = stripRaw ? stripCandidateRawResumeText(c) : { ...c }
+      projected.humanJudgment = judgment
       matchedCandidates.push(projected)
       uniqueFilteredKeys.add(`${candPlatform}:${c.uid}`)
     }
@@ -743,6 +786,7 @@ export function filterAndProjectCaptureBatches(
     totalUniqueCandidates: uniqueFilteredKeys.size,
     totalBatchEntries,
     unreviewedCount,
+    humanCounts,
     jobs
   }
 }
@@ -1193,9 +1237,12 @@ export function createRecruitingHttpRouter(
 
         // 12b. GET /api/recruiting/batches
         if (method === 'GET' && cleanPath === '/api/recruiting/batches') {
-          const batches = await captureBatchStore.listCaptureBatches()
+          const includeAllArchived =
+            query.includeArchived === '1' || query.includeArchived === 'true'
+          const batches = await captureBatchStore.listCaptureBatches({ includeAllArchived })
           const projected = filterAndProjectCaptureBatches(batches, query, {
-            stripRawResumeText: true
+            stripRawResumeText: true,
+            includeAllArchived
           })
           const hasFilterQuery = Object.values(query).some(
             (v) => typeof v === 'string' && v.trim().length > 0
@@ -1206,7 +1253,8 @@ export function createRecruitingHttpRouter(
               data: {
                 batches: projected.batches,
                 totalUniqueCandidates: projected.totalUniqueCandidates,
-                totalBatchEntries: projected.totalBatchEntries
+                totalBatchEntries: projected.totalBatchEntries,
+                humanCounts: projected.humanCounts
               }
             })
           }
@@ -1225,6 +1273,13 @@ export function createRecruitingHttpRouter(
             decisionParam === 'reject'
               ? decisionParam
               : 'all'
+          const humanParam = (query.humanFilter ?? '').trim().toLowerCase()
+          const humanFilter: HumanFilterValue =
+            humanParam === 'suitable' ||
+            humanParam === 'unsuitable' ||
+            humanParam === 'unreviewed'
+              ? humanParam
+              : 'all'
           const platformParam = query.platform
           const platform: 'all' | PlatformId =
             platformParam === 'liepin' ||
@@ -1233,9 +1288,13 @@ export function createRecruitingHttpRouter(
             platformParam === '51job'
               ? platformParam
               : 'all'
+          const includeArchived =
+            query.includeArchived === '1' || query.includeArchived === 'true'
           const list = await talentPoolStore.listTalentPool({
             q: query.q,
             decision,
+            humanFilter,
+            foregroundOnly: !includeArchived,
             platform,
             accountId: query.accountId?.trim() || undefined,
             jobTitle: query.jobTitle,

@@ -272,7 +272,11 @@ class _CandidateResumePageState extends ConsumerState<CandidateResumePage> {
     if (api == null) return;
 
     setState(() => _submittingAgree = true);
-    final note = cand.isAiRejected ? l.calDefaultAgreeRejectNote : l.calDefaultAgreeNote;
+    final zh = Localizations.localeOf(context).languageCode == 'zh';
+    final isUnrated = cand.isUnrated;
+    final note = isUnrated
+        ? (zh ? '人工标记合适' : 'Marked suitable')
+        : (cand.isAiRejected ? l.calDefaultAgreeRejectNote : l.calDefaultAgreeNote);
     try {
       await api.calibrateCandidate(
         uid: cand.uid,
@@ -280,7 +284,10 @@ class _CandidateResumePageState extends ConsumerState<CandidateResumePage> {
         req: CalibrationUpdateRequest(
           humanVerdict: 'aligned',
           calibrationNote: note,
-          aiDecision: cand.effectiveAiDecision.isEmpty ? null : cand.effectiveAiDecision,
+          decision: isUnrated ? 'recommend' : null,
+          aiDecision: isUnrated
+              ? 'review'
+              : (cand.effectiveAiDecision.isEmpty ? null : cand.effectiveAiDecision),
           platform: cand.platform,
           batchId: cand.batchId,
         ),
@@ -1630,6 +1637,8 @@ class _BottomCalibrationDock extends StatelessWidget {
     final warnBg = isDark ? const Color(0x26F5A524) : const Color(0xFFFEF4E2);
     final warnFg = isDark ? const Color(0xFFFCD34D) : const Color(0xFF9A5B06);
 
+    final zh = Localizations.localeOf(context).languageCode == 'zh';
+    final isUnrated = candidate.isUnrated;
     final isAiReject = candidate.isAiRejected;
     final agreeActive = candidate.isAligned;
     final rejectActive = candidate.isRejectedByHuman;
@@ -1671,7 +1680,9 @@ class _BottomCalibrationDock extends StatelessWidget {
                 flex: 10,
                 child: _DockActionButton(
                   key: const Key('dock_agree_btn'),
-                  label: isAiReject ? l.dockAgreeAi : l.dockAgree,
+                  label: isUnrated
+                      ? (zh ? '✓ 合适' : '✓ Suitable')
+                      : (isAiReject ? l.dockAgreeAi : l.dockAgree),
                   background: agreeActive ? successBg : cs.surfaceContainer,
                   foreground: agreeActive ? successFg : cs.onSurface,
                   borderColor: agreeActive ? successFg.withValues(alpha: 0.35) : cs.outlineVariant,

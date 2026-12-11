@@ -438,10 +438,21 @@ export class RecruitingMobileBridge {
           decisionParam === 'reject'
             ? decisionParam
             : 'all'
+        const humanParam = (query.humanFilter ?? '').trim().toLowerCase()
+        const humanFilter =
+          humanParam === 'suitable' ||
+          humanParam === 'unsuitable' ||
+          humanParam === 'unreviewed'
+            ? humanParam
+            : 'all'
+        const includeArchived =
+          query.includeArchived === '1' || query.includeArchived === 'true'
         const platform = parsePlatformHint(query.platform) ?? 'all'
         const list = await this.talentPoolStore.listTalentPool({
           q: query.q,
           decision,
+          humanFilter,
+          foregroundOnly: !includeArchived,
           platform,
           accountId: query.accountId?.trim() || undefined,
           jobTitle: query.jobTitle,

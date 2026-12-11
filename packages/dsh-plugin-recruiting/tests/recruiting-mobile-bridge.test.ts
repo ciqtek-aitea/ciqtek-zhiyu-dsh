@@ -288,6 +288,12 @@ describe('RecruitingMobileBridge (E-MC-01, E-MC-02, E-MC-04, E-MC-05)', () => {
     }
     await plugin.configStore.writeRound(round)
     await plugin.talentPoolStore.recordRoundEvaluations(round)
+    await plugin.talentPoolStore.recordCandidateGreeted({
+      platform: 'liepin',
+      uidHints: ['user:abc1234567890', 'lp_alias_999'],
+      jobId: round.jobContext.key,
+      jobTitle: round.jobContext.title
+    })
     await plugin.captureBatchStore.recordReviewBatch({
       platform: 'liepin',
       roundId: round.roundId,

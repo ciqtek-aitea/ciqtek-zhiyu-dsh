@@ -118,7 +118,10 @@ class _CalibrationReasonSheetState extends ConsumerState<CalibrationReasonSheet>
         req: CalibrationUpdateRequest(
           humanVerdict: humanVerdict,
           calibrationNote: note,
-          aiDecision: widget.candidate.effectiveAiDecision.isEmpty ? null : widget.candidate.effectiveAiDecision,
+          decision: widget.isRescue ? 'recommend' : 'reject',
+          aiDecision: widget.candidate.isUnrated
+              ? 'review'
+              : (widget.candidate.effectiveAiDecision.isEmpty ? null : widget.candidate.effectiveAiDecision),
           platform: widget.candidate.platform,
           batchId: widget.candidate.batchId,
         ),

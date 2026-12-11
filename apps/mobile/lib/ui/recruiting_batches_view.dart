@@ -323,9 +323,10 @@ class _FilterHeader extends StatelessWidget {
               scrollDirection: Axis.horizontal,
               children: [
                 _FilterPill(
+                  key: const Key('filter_chip_unreviewed'),
                   label: unreviewedCount > 0
-                      ? '${l.recruitingFilterPending} $unreviewedCount'
-                      : l.recruitingFilterPending,
+                      ? '${zh ? '未审' : 'Unreviewed'} $unreviewedCount'
+                      : (zh ? '未审' : 'Unreviewed'),
                   active: filter.quick == RecruitingQuickFilter.uncalibrated,
                   onTap: () => onChanged(filter.copyWith(
                     quick: filter.quick == RecruitingQuickFilter.uncalibrated
@@ -345,7 +346,8 @@ class _FilterHeader extends StatelessWidget {
                 ),
                 const SizedBox(width: 6),
                 _FilterPill(
-                  label: l.recruitingFilterAgreed,
+                  key: const Key('filter_chip_suitable'),
+                  label: zh ? '认同' : 'Suitable',
                   active: filter.quick == RecruitingQuickFilter.agreed,
                   onTap: () => onChanged(filter.copyWith(
                     quick: filter.quick == RecruitingQuickFilter.agreed
@@ -355,7 +357,8 @@ class _FilterHeader extends StatelessWidget {
                 ),
                 const SizedBox(width: 6),
                 _FilterPill(
-                  label: l.recruitingFilterRejected,
+                  key: const Key('filter_chip_unsuitable'),
+                  label: zh ? '不合适' : 'Unsuitable',
                   active: filter.quick == RecruitingQuickFilter.rejected,
                   onTap: () => onChanged(filter.copyWith(
                     quick: filter.quick == RecruitingQuickFilter.rejected
@@ -410,6 +413,7 @@ class _ChipDivider extends StatelessWidget {
 
 class _FilterPill extends StatelessWidget {
   const _FilterPill({
+    super.key,
     required this.label,
     required this.active,
     required this.onTap,

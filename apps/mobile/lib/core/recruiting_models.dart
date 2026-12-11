@@ -180,6 +180,9 @@ class CandidatePushStateInfo {
   }
 }
 
+/// Unified 3-state human judgment bucket mirroring TypeScript `classifyHumanJudgment()`.
+enum HumanJudgmentCategory { suitable, unsuitable, unreviewed }
+
 /// Candidate summary card shown in calibration batch lists.
 class RecruitingCandidateCard {
   const RecruitingCandidateCard({
@@ -211,6 +214,7 @@ class RecruitingCandidateCard {
     this.city,
     this.hasArchivedOriginalResume = false,
     this.capturedAt,
+    this.greetedAt,
     this.sourceEvidence,
   });
 
@@ -248,14 +252,30 @@ class RecruitingCandidateCard {
   final String? city;
   final bool hasArchivedOriginalResume;
   final String? capturedAt;
+  final String? greetedAt;
   final String? sourceEvidence;
 
   String get effectiveAiDecision => (aiDecision ?? decision ?? '').trim();
-  bool get isAiRejected => effectiveAiDecision == 'reject';
+  bool get isUnrated => (score == null || score! <= 0) && evidence.isEmpty;
+  bool get isAiRejected => !isUnrated && effectiveAiDecision == 'reject';
   bool get isUnreviewed => humanVerdict == 'unreviewed' || humanVerdict.isEmpty;
   bool get isAligned => humanVerdict == 'aligned';
   bool get isRejectedByHuman => humanVerdict == 'false_positive';
   bool get isRescued => humanVerdict == 'false_negative';
+
+  /// Unified 1:1 mirror of `classifyHumanJudgment()` in `calibration-semantics.ts`:
+  /// - `suitable`: `false_negative` OR (`aligned` when unrated OR AI origin != 'reject')
+  /// - `unsuitable`: `false_positive` OR (`aligned` when AI-rated AND AI origin == 'reject')
+  /// - `unreviewed`: `unreviewed` / empty
+  HumanJudgmentCategory get humanJudgment {
+    if (isUnreviewed) return HumanJudgmentCategory.unreviewed;
+    if (isRescued) return HumanJudgmentCategory.suitable;
+    if (isRejectedByHuman) return HumanJudgmentCategory.unsuitable;
+    if (isUnrated) return HumanJudgmentCategory.suitable;
+    return effectiveAiDecision == 'reject'
+        ? HumanJudgmentCategory.unsuitable
+        : HumanJudgmentCategory.suitable;
+  }
 
   /// Whether Strategy 2 allows initiating push to Zhiyu.
   bool get canPushToZhiyu =>
@@ -303,6 +323,7 @@ class RecruitingCandidateCard {
         city: city,
         hasArchivedOriginalResume: hasArchivedOriginalResume,
         capturedAt: capturedAt,
+        greetedAt: greetedAt,
         sourceEvidence: sourceEvidence,
       );
 
@@ -402,6 +423,7 @@ class RecruitingCandidateCard {
       city: optStr('city'),
       hasArchivedOriginalResume: jTrue(m['hasArchivedOriginalResume']) || jTrue(m['hasOriginalResume']),
       capturedAt: optStr('capturedAt') ?? optStr('updatedAt'),
+      greetedAt: optStr('greetedAt'),
       sourceEvidence: optStr('sourceEvidence'),
     );
   }
