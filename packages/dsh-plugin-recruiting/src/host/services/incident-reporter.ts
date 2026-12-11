@@ -31,12 +31,20 @@ export interface SanitizedCliErrorContext {
   scope?: string
 }
 
+export interface PlatformLockDiagSummary {
+  activeCount: number
+  deadPidCount: number
+  staleCount: number
+  oldestLockAgeSec: number | null
+}
+
 export interface SanitizedIncidentDiagnostics {
   appVersion: string | null
   pluginVersion: string
   platformStops: Record<PlatformId, PlatformStopDiagSummary>
   lockCounts: Record<PlatformId, number>
   lockPresence: Record<PlatformId, boolean>
+  lockSummary?: Record<PlatformId, PlatformLockDiagSummary>
   recentFailedTicketCodes: string[]
   relayConfigured: boolean
   cliErrorContext?: SanitizedCliErrorContext
@@ -314,11 +322,143 @@ const WRITE_LOCK_CODES = new Set([
   'ACCOUNT_LOCK_PRESENT',
   'EXTERNAL_ACTION_UNKNOWN',
   'WRITE_LOCK_STUCK',
-  'STALE_WRITE_LOCK'
+  'STALE_WRITE_LOCK',
+  'ACCOUNT_BUSY',
+  'ACCOUNT_LOCKED',
+  'LOCK_BUSY',
+  'STALE_ACCOUNT_LOCK'
 ])
 
 const WRITE_LOCK_RE =
-  /UNRESOLVED_REQUESTS|ACCOUNT_LOCK_PRESENT|EXTERNAL_ACTION_UNKNOWN|WRITE_LOCK_STUCK/i
+  /\b(?:UNRESOLVED_REQUESTS|ACCOUNT_LOCK_PRESENT|EXTERNAL_ACTION_UNKNOWN|WRITE_LOCK_STUCK|STALE_WRITE_LOCK|ACCOUNT_BUSY|ACCOUNT_LOCKED|LOCK_BUSY|STALE_ACCOUNT_LOCK)\b/i
+
+const HEX64_DIR_RE = /^[a-f0-9]{64}$/i
+const HEX64_LOCK_PREFIX_RE = /^([a-f0-9]{12})[a-f0-9]{52}(\..+)$/i
+
+function formatRedactedLockSegment(segment: string): string {
+  if (HEX64_DIR_RE.test(segment)) {
+    return segment.slice(0, 12)
+  }
+  const m = HEX64_LOCK_PREFIX_RE.exec(segment)
+  if (m) {
+    return `${m[1]}${m[2]}`
+  }
+  return segment
+}
+
+const BOUND_STATE_DIR_KEYS = new Set([
+  'stateDir',
+  'accountStateDir',
+  'dir',
+  'stateRoot',
+  'rootDir',
+  'baseDir',
+  'path'
+])
+
+function expandHomeDirLocal(filePath: string): string {
+  const trimmed = filePath.trim()
+  if (trimmed === '~') return os.homedir()
+  if (trimmed.startsWith('~/') || trimmed.startsWith('~\\')) {
+    return path.join(os.homedir(), trimmed.slice(2))
+  }
+  return trimmed
+}
+
+function isValidLockEntryName(name: string): boolean {
+  if (!name.endsWith('.lock')) return false
+  if (name.endsWith('.reclaim.lock')) return false
+  return true
+}
+
+function extractPidFromLockContent(content: string): number | null {
+  const trimmed = content.trim()
+  if (!trimmed) return null
+  if (/^\d+$/.test(trimmed)) {
+    const num = Number(trimmed)
+    return Number.isInteger(num) && num > 0 ? num : null
+  }
+  if (trimmed.startsWith('{')) {
+    try {
+      const parsed = JSON.parse(trimmed) as { pid?: unknown; ownerPid?: unknown }
+      if (typeof parsed?.pid === 'number' && Number.isInteger(parsed.pid) && parsed.pid > 0) {
+        return parsed.pid
+      }
+      if (
+        typeof parsed?.ownerPid === 'number' &&
+        Number.isInteger(parsed.ownerPid) &&
+        parsed.ownerPid > 0
+      ) {
+        return parsed.ownerPid
+      }
+    } catch {
+      return null
+    }
+  }
+  return null
+}
+
+function collectZhilianBoundStateDirs(
+  value: unknown,
+  baseOpDir: string,
+  acc: string[],
+  seen: Set<string>,
+  depth = 0
+): void {
+  if (depth > 5 || value == null) return
+  const registerRawPath = (rawPath: string) => {
+    const trimmed = rawPath.trim()
+    if (!trimmed) return
+    const expanded = expandHomeDirLocal(trimmed)
+    const resolved = path.isAbsolute(expanded)
+      ? path.resolve(expanded)
+      : path.resolve(baseOpDir, expanded)
+    const dirPath =
+      path.basename(resolved).toLowerCase() === 'platform-stop.json' ||
+      resolved.endsWith('.lock') ||
+      resolved.endsWith('.json')
+        ? path.dirname(resolved)
+        : resolved
+    if (!seen.has(dirPath)) {
+      seen.add(dirPath)
+      acc.push(dirPath)
+    }
+  }
+
+  if (typeof value === 'string') {
+    if (
+      value.includes('/') ||
+      value.includes('\\') ||
+      value.startsWith('~') ||
+      value.startsWith('.')
+    ) {
+      registerRawPath(value)
+    }
+    return
+  }
+  if (Array.isArray(value)) {
+    for (const item of value) {
+      collectZhilianBoundStateDirs(item, baseOpDir, acc, seen, depth + 1)
+    }
+    return
+  }
+  if (typeof value === 'object') {
+    for (const [key, nested] of Object.entries(value as Record<string, unknown>)) {
+      if (typeof nested === 'string') {
+        if (BOUND_STATE_DIR_KEYS.has(key)) {
+          registerRawPath(nested)
+        } else if (
+          depth <= 2 &&
+          (nested.includes('/') || nested.includes('\\') || nested.startsWith('~'))
+        ) {
+          registerRawPath(nested)
+        }
+      } else if (nested && typeof nested === 'object') {
+        collectZhilianBoundStateDirs(nested, baseOpDir, acc, seen, depth + 1)
+      }
+    }
+  }
+}
 
 const GENUINE_CLI_FAULT_CODES = new Set([
   'ENOTFOUND',
@@ -669,15 +809,14 @@ export function classifyToolOrCliFault(params: {
     }
   }
 
-  // Write lock / unresolved request stuck takes precedence over benign skip matching
+  // Write lock / unresolved request / account busy contention takes precedence over benign skip matching
   if (WRITE_LOCK_CODES.has(upperCode) || WRITE_LOCK_RE.test(rawMsg)) {
+    const msgCodeMatch = WRITE_LOCK_RE.exec(rawMsg)?.[0]?.toUpperCase() ?? null
     const matchedCode = WRITE_LOCK_CODES.has(upperCode)
       ? upperCode
-      : /UNRESOLVED_REQUESTS/i.test(rawMsg)
-        ? 'UNRESOLVED_REQUESTS'
-        : /EXTERNAL_ACTION_UNKNOWN/i.test(rawMsg)
-          ? 'EXTERNAL_ACTION_UNKNOWN'
-          : 'ACCOUNT_LOCK_PRESENT'
+      : msgCodeMatch && WRITE_LOCK_CODES.has(msgCodeMatch)
+        ? msgCodeMatch
+        : 'ACCOUNT_LOCK_PRESENT'
     const severity: IncidentSeverity =
       matchedCode === 'UNRESOLVED_REQUESTS' || matchedCode === 'EXTERNAL_ACTION_UNKNOWN'
         ? 'p0'
@@ -996,55 +1135,225 @@ export class IncidentReporter {
     }
   }
 
-  private async inspectPlatformLocks(platform: PlatformId): Promise<{
-    count: number
-    staleLockFiles: string[]
-  }> {
-    const opDir = path.join(this.getPlatformStateRoot(), PLATFORM_STATE_DIR_NAMES[platform])
-    let entries: string[]
-    try {
-      entries = await fs.readdir(opDir)
-    } catch {
-      return { count: 0, staleLockFiles: [] }
+  private async collectPlatformLockStateDirs(
+    platform: PlatformId
+  ): Promise<Array<{ dir: string; labelPrefix: string }>> {
+    const primaryOpDir = path.resolve(
+      this.getPlatformStateRoot(),
+      PLATFORM_STATE_DIR_NAMES[platform]
+    )
+    const dirs: Array<{ dir: string; labelPrefix: string }> = []
+    const seen = new Set<string>()
+    const addDir = (rawDir: string, labelPrefix: string) => {
+      const resolved = path.resolve(expandHomeDirLocal(rawDir))
+      if (seen.has(resolved)) return
+      seen.add(resolved)
+      dirs.push({ dir: resolved, labelPrefix })
     }
-    const lockNames = entries.filter((name) => name.endsWith('.lock') || name === 'account.lock')
-    const staleLockFiles: string[] = []
-    const nowMs = this.now()
 
-    for (const name of lockNames) {
-      const fullPath = path.join(opDir, name)
-      try {
-        const stat = await fs.stat(fullPath)
-        if (nowMs - stat.mtimeMs < this.staleLockThresholdMs) {
-          continue
+    addDir(primaryOpDir, '')
+
+    // Secondary multi-account slots configured in ConfigStore
+    try {
+      const allSlots = this.configStore.listAllAccountSlotsSync()
+      for (const slot of allSlots[platform] ?? []) {
+        if (slot.stateRoot) {
+          addDir(slot.stateRoot, `slots/${slot.accountId}`)
         }
-        let deadPid = true
+      }
+    } catch {
+      // Non-fatal: fallback to filesystem slots/ discovery below
+    }
+
+    // Fallback filesystem discovery under `<opDir>/slots/<slotId>/`
+    try {
+      const slotsParent = path.join(primaryOpDir, 'slots')
+      const parentStat = await fs.lstat(slotsParent)
+      if (!parentStat.isSymbolicLink() && parentStat.isDirectory()) {
+        const slotEntries = await fs.readdir(slotsParent, { withFileTypes: true })
+        for (const entry of slotEntries) {
+          if (entry.isSymbolicLink() || !entry.isDirectory()) continue
+          addDir(path.join(slotsParent, entry.name), `slots/${entry.name}`)
+        }
+      }
+    } catch {
+      // Missing slots/ dir is normal on single-account setups
+    }
+
+    // BOSS explicit env override (only when explicit test platformStateRoot is not overriding)
+    if (
+      platform === 'boss' &&
+      !this.explicitPlatformStateRoot &&
+      process.env.BOSS_OPERATIONS_STATE_DIR?.trim()
+    ) {
+      addDir(process.env.BOSS_OPERATIONS_STATE_DIR, 'env-boss-state')
+    }
+
+    // Zhilian per-account bound state directories from `account-state-bindings.json`
+    if (platform === 'zhilian') {
+      const baseDirsSnapshot = [...dirs]
+      for (const base of baseDirsSnapshot) {
+        const bindingsFile = path.join(base.dir, 'account-state-bindings.json')
         try {
-          const content = await fs.readFile(fullPath, 'utf8')
-          const trimmed = content.trim()
-          let pid: number | null = null
-          if (/^\d+$/.test(trimmed)) {
-            pid = Number(trimmed)
-          } else if (trimmed.startsWith('{')) {
-            const parsed = JSON.parse(trimmed) as { pid?: unknown }
-            if (typeof parsed?.pid === 'number' && Number.isInteger(parsed.pid)) {
-              pid = parsed.pid
-            }
-          }
-          if (pid !== null && this.isPidAlive(pid)) {
-            deadPid = false
+          const bStat = await fs.lstat(bindingsFile)
+          if (bStat.isSymbolicLink() || !bStat.isFile()) continue
+          const raw = await fs.readFile(bindingsFile, 'utf8')
+          const parsed = JSON.parse(raw) as unknown
+          const boundDirs: string[] = []
+          const boundSeen = new Set<string>()
+          collectZhilianBoundStateDirs(parsed, base.dir, boundDirs, boundSeen)
+          for (const boundDir of boundDirs) {
+            const safeBaseName = path.basename(boundDir) || 'bound'
+            const prefix = base.labelPrefix
+              ? `${base.labelPrefix}/bound/${safeBaseName}`
+              : `bound/${safeBaseName}`
+            addDir(boundDir, prefix)
           }
         } catch {
-          // Unreadable lock older than threshold is treated as stale
+          // Missing or invalid account-state-bindings.json is normal
         }
-        if (deadPid) {
-          staleLockFiles.push(name)
+      }
+    }
+
+    return dirs
+  }
+
+  private async inspectPlatformLocks(platform: PlatformId): Promise<{
+    count: number
+    deadPidCount: number
+    staleLockFiles: string[]
+    oldestLockAgeSec: number | null
+  }> {
+    const stateDirs = await this.collectPlatformLockStateDirs(platform)
+    const lockTargets: Array<{ fullPath: string; redactedLabel: string }> = []
+    const seenLockPaths = new Set<string>()
+
+    const registerLockTarget = (fullPath: string, redactedLabel: string) => {
+      const resolved = path.resolve(fullPath)
+      if (seenLockPaths.has(resolved)) return
+      seenLockPaths.add(resolved)
+      lockTargets.push({ fullPath: resolved, redactedLabel })
+    }
+
+    const scanDirForLocks = async (
+      dirPath: string,
+      relPrefix: string,
+      scanBossHexSubdirs = false
+    ) => {
+      let dirStat: fsSync.Stats
+      try {
+        dirStat = await fs.lstat(dirPath)
+      } catch {
+        return
+      }
+      if (dirStat.isSymbolicLink() || !dirStat.isDirectory()) return
+
+      let entries: fsSync.Dirent[]
+      try {
+        entries = await fs.readdir(dirPath, { withFileTypes: true })
+      } catch {
+        return
+      }
+      for (const entry of entries) {
+        if (entry.isSymbolicLink()) continue
+        const entryPath = path.join(dirPath, entry.name)
+        if (isValidLockEntryName(entry.name)) {
+          const shortName = formatRedactedLockSegment(entry.name)
+          const label = relPrefix ? `${relPrefix}/${shortName}` : shortName
+          registerLockTarget(entryPath, label)
+          continue
+        }
+        if (scanBossHexSubdirs && entry.isDirectory() && HEX64_DIR_RE.test(entry.name)) {
+          const bossAccountLock = path.join(entryPath, 'account.lock')
+          try {
+            const lockStat = await fs.lstat(bossAccountLock)
+            if (!lockStat.isSymbolicLink()) {
+              const shortDir = formatRedactedLockSegment(entry.name)
+              const label = relPrefix
+                ? `${relPrefix}/${shortDir}/account.lock`
+                : `${shortDir}/account.lock`
+              registerLockTarget(bossAccountLock, label)
+            }
+          } catch {
+            // No account.lock in this hex subdir
+          }
+        }
+      }
+    }
+
+    for (const candidate of stateDirs) {
+      await scanDirForLocks(candidate.dir, candidate.labelPrefix, platform === 'boss')
+      const sessionsPrefix = candidate.labelPrefix
+        ? `${candidate.labelPrefix}/account-sessions`
+        : 'account-sessions'
+      await scanDirForLocks(path.join(candidate.dir, 'account-sessions'), sessionsPrefix, false)
+    }
+
+    const staleLockFiles: string[] = []
+    const nowMs = this.now()
+    let activeCount = 0
+    let deadPidCount = 0
+    let oldestAgeMs: number | null = null
+
+    for (const target of lockTargets) {
+      try {
+        const stat = await fs.lstat(target.fullPath)
+        if (stat.isSymbolicLink()) continue
+        activeCount += 1
+        const ageMs = Math.max(0, nowMs - stat.mtimeMs)
+        if (oldestAgeMs === null || ageMs > oldestAgeMs) {
+          oldestAgeMs = ageMs
+        }
+
+        let parsedPid: number | null = null
+        if (stat.isDirectory()) {
+          for (const metaName of ['owner.json', 'lock.json', 'pid']) {
+            const metaPath = path.join(target.fullPath, metaName)
+            try {
+              const mStat = await fs.lstat(metaPath)
+              if (mStat.isSymbolicLink() || !mStat.isFile()) continue
+              const content = await fs.readFile(metaPath, 'utf8')
+              const candidatePid = extractPidFromLockContent(content)
+              if (candidatePid !== null) {
+                parsedPid = candidatePid
+                break
+              }
+            } catch {
+              // Probe next candidate metadata file
+            }
+          }
+        } else if (stat.isFile()) {
+          try {
+            const content = await fs.readFile(target.fullPath, 'utf8')
+            parsedPid = extractPidFromLockContent(content)
+          } catch {
+            parsedPid = null
+          }
+        }
+
+        let isDeadOrUnreadable = true
+        if (parsedPid !== null) {
+          if (this.isPidAlive(parsedPid)) {
+            isDeadOrUnreadable = false
+          } else {
+            deadPidCount += 1
+          }
+        }
+
+        if (isDeadOrUnreadable && ageMs >= this.staleLockThresholdMs) {
+          staleLockFiles.push(target.redactedLabel)
         }
       } catch {
         // Lock disappeared concurrently
       }
     }
-    return { count: lockNames.length, staleLockFiles }
+
+    return {
+      count: activeCount,
+      deadPidCount,
+      staleLockFiles,
+      oldestLockAgeSec: oldestAgeMs === null ? null : Math.floor(oldestAgeMs / 1000)
+    }
   }
 
   private async readRecentFailedTickets(limit = 5): Promise<NormalizedTicketRecord[]> {
@@ -1068,6 +1377,7 @@ export class IncidentReporter {
     const platformStops = {} as Record<PlatformId, PlatformStopDiagSummary>
     const lockCounts = {} as Record<PlatformId, number>
     const lockPresence = {} as Record<PlatformId, boolean>
+    const lockSummary = {} as Record<PlatformId, PlatformLockDiagSummary>
 
     await Promise.all(
       ALL_PLATFORMS.map(async (plat) => {
@@ -1082,6 +1392,12 @@ export class IncidentReporter {
         }
         lockCounts[plat] = locks.count
         lockPresence[plat] = locks.count > 0
+        lockSummary[plat] = {
+          activeCount: locks.count,
+          deadPidCount: locks.deadPidCount,
+          staleCount: locks.staleLockFiles.length,
+          oldestLockAgeSec: locks.oldestLockAgeSec
+        }
       })
     )
 
@@ -1095,6 +1411,7 @@ export class IncidentReporter {
       platformStops,
       lockCounts,
       lockPresence,
+      lockSummary,
       recentFailedTicketCodes,
       relayConfigured
     })
@@ -1399,12 +1716,14 @@ export class IncidentReporter {
 
       const locks = await this.inspectPlatformLocks(plat)
       if (locks.staleLockFiles.length > 0) {
+        const preview = locks.staleLockFiles.slice(0, 5).join(', ')
+        const extra = locks.staleLockFiles.length > 5 ? ` 等 ${locks.staleLockFiles.length} 个` : ''
         await this.reportAuto({
           severity: 'p1',
           category: 'write_lock_stuck',
           platform: plat,
           errorCode: 'STALE_WRITE_LOCK',
-          summary: `平台 ${plat} 检测到残留死锁文件 (${locks.staleLockFiles.join(', ')})`
+          summary: `平台 ${plat} 检测到残留死锁文件 (${preview}${extra})`
         })
       }
     }

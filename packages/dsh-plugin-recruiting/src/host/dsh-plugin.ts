@@ -3576,11 +3576,10 @@ export function buildRecruitingDshToolSpecs(
   ): Promise<DshJsonValue> => {
     exec.signal.throwIfAborted()
     const execSessionId = extractSessionIdFromExec(exec)
-    const result = (await host.toolRegistry.invokeTool(
-      toolName,
-      rawArgs,
-      execSessionId ? { sessionId: execSessionId } : undefined
-    )) as CliExecutionResult<unknown>
+    const result = (await host.toolRegistry.invokeTool(toolName, rawArgs, {
+      ...(execSessionId ? { sessionId: execSessionId } : {}),
+      signal: exec.signal
+    })) as CliExecutionResult<unknown>
     return formatLosslessCliResult(result)
   }
 
@@ -3655,7 +3654,7 @@ export function buildRecruitingDshToolSpecs(
       name: 'recruit_liepin_whoami',
       description: '只读查询当前猎聘登录账号与企业身份（自动执行人机互斥锁与单向 Cookie 同步）。',
       environment: 'independent',
-      timeoutMs: 45_000,
+      timeoutMs: 300_000,
       isConcurrencySafe: () => false,
       parameters: {
         account: ACCOUNT_PARAM_SPEC
@@ -3683,7 +3682,7 @@ export function buildRecruitingDshToolSpecs(
       name: 'recruit_liepin_jobs',
       description: '只读拉取猎聘在招职位列表与已核账号/企业上下文（自动附带已配置的岗位提示词）。',
       environment: 'independent',
-      timeoutMs: 45_000,
+      timeoutMs: 750_000,
       isConcurrencySafe: () => false,
       parameters: {
         account: ACCOUNT_PARAM_SPEC
@@ -3711,7 +3710,7 @@ export function buildRecruitingDshToolSpecs(
       name: 'recruit_liepin_quota',
       description: '只读查询猎聘商业权益额度（开聊点、简历查看额度与在招职位数）。',
       environment: 'independent',
-      timeoutMs: 45_000,
+      timeoutMs: 750_000,
       isConcurrencySafe: () => false,
       parameters: {
         account: ACCOUNT_PARAM_SPEC
@@ -3740,7 +3739,7 @@ export function buildRecruitingDshToolSpecs(
       description:
         '按职位 ID 只读拉取一批猎聘推荐候选人（单账号串行与 15s 节流保护，自动附带岗位提示词与翻页游标进度）。传 resume: true 时沿 SQLite 已保存游标自动续翻下一页，到达末页自动返回 exhausted: true 且不发网络请求。',
       environment: 'independent',
-      timeoutMs: 90_000,
+      timeoutMs: 750_000,
       isConcurrencySafe: () => false,
       parameters: {
         account: ACCOUNT_PARAM_SPEC,
@@ -3789,7 +3788,7 @@ export function buildRecruitingDshToolSpecs(
       description:
         '使用已核平台搜索载荷在猎聘只读检索候选人（单账号串行与 15s 节流保护，自动附带岗位提示词与翻页游标进度）。首页检索 input 示例：{"keywords":"硬件工程师","curPage":0,"keysRelation":"","eduLevelTzCode":"040"}（注意字段为 keywords 而非 keyword，curPage 固定为 0）；逐页续翻推荐传同一筛选条件（不含 curPage / continuation）并加 resume: true，CLI 自动沿 SQLite 游标续翻下一页，末页返回 exhausted: true 且不发网络请求；若手动续页仅传 {"continuation":"<上一页 continuation>"}，切勿与 keywords 或筛选条件混传。',
       environment: 'independent',
-      timeoutMs: 90_000,
+      timeoutMs: 750_000,
       isConcurrencySafe: () => false,
       parameters: {
         account: ACCOUNT_PARAM_SPEC,
@@ -3833,7 +3832,7 @@ export function buildRecruitingDshToolSpecs(
       description:
         '只读查看猎聘候选人在线简历详情（默认 execute=false 零网络预览；传 execute=true 联网读取并受本地 view 预算上限控制）。注意：execute=true 需要工作区 authorization 包含 resume 权限，未授权时返回 ACTION_AUTHORIZATION_REQUIRED，必须如实汇报并严禁擅自绕过或修改授权。',
       environment: 'independent',
-      timeoutMs: 90_000,
+      timeoutMs: 750_000,
       isConcurrencySafe: () => false,
       parameters: {
         account: ACCOUNT_PARAM_SPEC,
@@ -3872,7 +3871,7 @@ export function buildRecruitingDshToolSpecs(
       description:
         '只读查看猎聘候选人会话附件元数据快照（底层命令 recruit-liepin attachments，严格只读、绝不扣点索要附件），并可按需下载已收到的本人原件（download）核验 SHA-256。',
       environment: 'independent',
-      timeoutMs: 90_000,
+      timeoutMs: 780_000,
       isConcurrencySafe: () => false,
       parameters: {
         account: ACCOUNT_PARAM_SPEC,
@@ -4167,7 +4166,7 @@ export function buildRecruitingDshToolSpecs(
       description:
         '跨平台只读核验登录账号与企业身份（支持 liepin / boss / zhilian / 51job，自动执行渠道互斥锁与单向 Cookie 同步）。',
       environment: 'independent',
-      timeoutMs: 45_000,
+      timeoutMs: 300_000,
       isConcurrencySafe: () => false,
       parameters: {
         platform: {
@@ -4201,7 +4200,7 @@ export function buildRecruitingDshToolSpecs(
       description:
         '跨平台只读拉取在招职位列表（支持 liepin / boss / zhilian / 51job），自动同步在招/下架状态并附带「岗位提示词」。',
       environment: 'independent',
-      timeoutMs: 330_000,
+      timeoutMs: 750_000,
       isConcurrencySafe: () => false,
       parameters: {
         platform: {
@@ -4243,7 +4242,7 @@ export function buildRecruitingDshToolSpecs(
       description:
         '跨平台只读查询商业权益额度（支持 liepin / boss / zhilian / 51job，51job 可选传 candidateRef 核验单人权益）。',
       environment: 'independent',
-      timeoutMs: 210_000,
+      timeoutMs: 750_000,
       isConcurrencySafe: () => false,
       parameters: {
         platform: {
@@ -4281,7 +4280,7 @@ export function buildRecruitingDshToolSpecs(
       description:
         '跨平台只读拉取岗位推荐候选人（支持 liepin / boss / zhilian / 51job，自动附带岗位提示词与标准化 candidateRef/uid/platform）。传 resume: true 时沿本地游标续翻下一页，末页返回 exhausted: true 且不发网络请求。',
       environment: 'independent',
-      timeoutMs: 210_000,
+      timeoutMs: 750_000,
       isConcurrencySafe: () => false,
       parameters: {
         platform: {
@@ -4353,7 +4352,7 @@ export function buildRecruitingDshToolSpecs(
       description:
         '跨平台只读条件搜索候选人（支持 liepin / boss / zhilian / 51job，自动附带岗位提示词与标准化 candidateRef/uid/platform）。传 schemaOnly: true 时零网络返回平台筛选字段白名单与字典，禁止翻源码猜测字段。',
       environment: 'independent',
-      timeoutMs: 210_000,
+      timeoutMs: 750_000,
       isConcurrencySafe: () => false,
       parameters: {
         platform: {
@@ -4428,7 +4427,7 @@ export function buildRecruitingDshToolSpecs(
       description:
         '跨平台单人只读读取候选人完整在线简历全文（支持 liepin / boss / zhilian / 51job；严禁批量查看；打招呼前必读）。成功后自动 100% 无损归档至本地留痕人才库并精简渲染输出防止上下文膨胀。',
       environment: 'independent',
-      timeoutMs: 210_000,
+      timeoutMs: 750_000,
       isConcurrencySafe: () => false,
       parameters: {
         platform: {
@@ -4483,7 +4482,7 @@ export function buildRecruitingDshToolSpecs(
       description:
         '跨平台只读查询候选人本人附件原件元数据或会话列表（支持 liepin / boss / zhilian / 51job；严禁扣点索要附件）。',
       environment: 'independent',
-      timeoutMs: 210_000,
+      timeoutMs: 780_000,
       isConcurrencySafe: () => false,
       parameters: {
         platform: {
@@ -4653,7 +4652,7 @@ export function buildRecruitingDshToolSpecs(
       description:
         '跨平台只读拉取未读沟通/收件箱候选人名单（支持 liepin / boss / zhilian / 51job；智联支持 tab/tag/tags/customLabel/jobId/contact/contacts/messageTime/chatStatus/before 筛选；自动执行渠道互斥锁与单向 Cookie 同步，触发审阅台实时状态并精简返回关键字段避免上下文膨胀）。严禁绕开本工具与 recruit_channel_resume 写脚本抓小批量未读简历。',
       environment: 'independent',
-      timeoutMs: 180_000,
+      timeoutMs: 750_000,
       isConcurrencySafe: () => false,
       parameters: {
         platform: {
@@ -4807,7 +4806,7 @@ export function buildRecruitingDshToolSpecs(
       description:
         '跨平台只读拉取沟通会话列表及智联配套聊天筛选能力（支持 liepin / boss / zhilian / 51job；支持 action: "list" | "schema" | "filters" | "count" | "search" | "quick-greetings"，其中 schema 为离线零网络查询；支持 tab/tag/tags/customLabel/unread/jobId/keyword/dimension/messageType/contact/contacts/messageTime/chatStatus/days/page/pageSize 与兼容 input 载荷）。',
       environment: 'independent',
-      timeoutMs: 180_000,
+      timeoutMs: 750_000,
       isConcurrencySafe: () => false,
       parameters: {
         platform: {
@@ -4943,7 +4942,7 @@ export function buildRecruitingDshToolSpecs(
       description:
         '跨平台拉取单个候选人沟通聊天记录窗口（支持 liepin / boss / zhilian / 51job，精简返回消息时间、发送方、正文、卡片与附件线索；成功后 CLI 封装层默认自动将该会话未读消息标记为已读，猎聘/BOSS/智联生效，51job 自动跳过）。',
       environment: 'independent',
-      timeoutMs: 120_000,
+      timeoutMs: 780_000,
       isConcurrencySafe: () => false,
       parameters: {
         platform: {
@@ -4998,7 +4997,7 @@ export function buildRecruitingDshToolSpecs(
       description:
         '跨平台下载候选人本人附件简历原件（PDF/Word），自动核验真实 SHA-256 与 MIME 类型并无损归档至「招聘审阅台」留痕人才库与当前批次（自动解锁 PDF 原件优先预览与策略 2 知遇推送门禁）。',
       environment: 'independent',
-      timeoutMs: 180_000,
+      timeoutMs: 780_000,
       isConcurrencySafe: () => false,
       parameters: {
         platform: {
@@ -5069,7 +5068,7 @@ export function buildRecruitingDshToolSpecs(
       description:
         '跨平台受控写工具：向候选人索要本人附件简历原件（默认 execute=false 离线预览；传 execute: true 真实执行，带幂等 requestId、互斥锁与退出码 4 保护）。',
       environment: 'independent',
-      timeoutMs: 180_000,
+      timeoutMs: 780_000,
       isConcurrencySafe: () => false,
       parameters: {
         platform: {
@@ -5150,7 +5149,7 @@ export function buildRecruitingDshToolSpecs(
       description:
         '跨平台受控写工具：向候选人发送沟通消息（默认 execute=false 离线预览；传 execute: true 真实发送，带幂等 requestId、互斥锁与退出码 4 保护）。',
       environment: 'independent',
-      timeoutMs: 180_000,
+      timeoutMs: 780_000,
       isConcurrencySafe: () => false,
       parameters: {
         platform: {
@@ -5227,7 +5226,7 @@ export function buildRecruitingDshToolSpecs(
       description:
         '跨平台受控写工具：向候选人发起打招呼（默认 execute=false 离线预览；execute=true 强制执行 Guardrail C 先读完整在线简历门禁，未归档完整在线简历一律硬拦截）。',
       environment: 'independent',
-      timeoutMs: 180_000,
+      timeoutMs: 750_000,
       isConcurrencySafe: () => false,
       parameters: {
         platform: {
@@ -5350,7 +5349,7 @@ export function buildRecruitingDshToolSpecs(
       description:
         '跨平台受控写工具：显式将未读沟通会话标记为已读（默认 execute=false 离线预览；传 execute: true 真实执行；注意常规处理单人聊天如 history/attachments/download/send/request-attachment 时宿主机已默认自动标已读，仅在需单独清红点时调用）。',
       environment: 'independent',
-      timeoutMs: 180_000,
+      timeoutMs: 750_000,
       isConcurrencySafe: () => false,
       parameters: {
         platform: {
