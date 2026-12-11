@@ -57,6 +57,7 @@ import {
   JobPromptStore,
   type LiveJobDiscoveryItem
 } from './services/job-prompt-store.js'
+import { IncidentReporter } from './services/incident-reporter.js'
 import { MobileRelayError, MobileRelayService } from './services/mobile-relay-service.js'
 import type { CommandExecutor, NodeCliRunner } from './services/node-cli-runner.js'
 import { redactSecrets } from './services/secret-store.js'
@@ -105,6 +106,7 @@ export interface RecruitingHttpRouterDependencies {
   beisenService?: BeisenWorkflowService
   dingtalkHmService?: DingTalkHmService
   mobileRelayService?: MobileRelayService
+  incidentReporter?: IncidentReporter
   diagnosticsExecutor?: CommandExecutor
 }
 
@@ -894,6 +896,7 @@ export function createRecruitingHttpRouter(
   const jobPromptGenerator =
     deps.jobPromptGenerator ?? new JobPromptGenerator({ talentPoolStore })
   const mobileRelayService = deps.mobileRelayService ?? new MobileRelayService({ configStore })
+  const incidentReporter = deps.incidentReporter ?? new IncidentReporter({ configStore })
   const zhiyuPushService =
     deps.zhiyuPushService ??
     new ZhiyuPushService({
@@ -2064,6 +2067,21 @@ export function createRecruitingHttpRouter(
             const status = await mobileRelayService.revokeDevice(parsed.id)
             return jsonOk({ ok: true, data: status, ...status })
           }
+        }
+
+        // 28. Manual One-Click Incident Report (`/api/recruiting/incidents/report`, owner-only)
+        if (method === 'POST' && cleanPath === '/api/recruiting/incidents/report') {
+          const bodySchema = z
+            .object({
+              category: z.string().max(64).optional(),
+              tag: z.string().max(64).optional(),
+              userNote: z.string().max(1_000).optional(),
+              includeDiagnostics: z.boolean().optional()
+            })
+            .default({})
+          const parsed = bodySchema.parse(req.body ?? {})
+          const result = await incidentReporter.reportManual(parsed)
+          return jsonOk({ ok: true, data: result, ...result })
         }
 
         return jsonError(404, 'ROUTE_NOT_FOUND', `未匹配路由：${method} ${cleanPath}`)

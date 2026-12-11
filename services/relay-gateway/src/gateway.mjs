@@ -3,6 +3,7 @@ import { createServer } from 'node:http';
 import { dirname, join } from 'node:path';
 import { WebSocketServer } from 'ws';
 import { createAppUpdateHandler } from './app-update.mjs';
+import { createIncidentManager } from './incidents.mjs';
 import { createOneIdBff } from './oneid.mjs';
 import {
   clientIp,
@@ -70,6 +71,18 @@ export function createGateway({
   appUpdateTicketTtlMs = 5 * 60_000,
   appUpdateRateLimitPerMin = 30,
   appUpdateNow = undefined,
+  incidentWebhookUrl = process.env.ORCA_INCIDENT_WEBHOOK_URL || '',
+  incidentAdminToken = process.env.INCIDENT_ADMIN_TOKEN || '',
+  incidentCooldownMs = undefined,
+  incidentRateLimitPerMin = undefined,
+  incidentMaxBodyBytes = undefined,
+  hostOfflineGraceMs = undefined,
+  incidentActiveHours = undefined,
+  incidentActiveHoursTimeZone = undefined,
+  incidentWebhookTimeoutMs = undefined,
+  incidentWebhookRetryDelayMs = undefined,
+  incidentFetch = undefined,
+  incidentNow = undefined,
   maxBodyBytes = DEFAULT_MAX_BODY,
   maxResponseBytes = DEFAULT_MAX_RESPONSE_BYTES,
   rateLimitPerMin = DEFAULT_RATE_LIMIT,
@@ -120,6 +133,27 @@ export function createGateway({
   /** @type {Map<string, { ws: import('ws').WebSocket, alive: boolean, inflight: Map<string, { res: import('node:http').ServerResponse, started: boolean, bytesWritten: number }> }>} */
   const sessions = new Map();
 
+  const incidentManager = createIncidentManager({
+    store,
+    webhookUrl: incidentWebhookUrl,
+    adminToken: incidentAdminToken,
+    ...(incidentCooldownMs !== undefined ? { cooldownMs: incidentCooldownMs } : {}),
+    ...(incidentRateLimitPerMin !== undefined ? { rateLimitPerMin: incidentRateLimitPerMin } : {}),
+    ...(incidentMaxBodyBytes !== undefined ? { maxBodyBytes: incidentMaxBodyBytes } : {}),
+    ...(hostOfflineGraceMs !== undefined ? { hostOfflineGraceMs } : {}),
+    ...(incidentActiveHours !== undefined ? { activeHours: incidentActiveHours } : {}),
+    ...(incidentActiveHoursTimeZone !== undefined ? { activeHoursTimeZone: incidentActiveHoursTimeZone } : {}),
+    ...(incidentWebhookTimeoutMs !== undefined ? { webhookTimeoutMs: incidentWebhookTimeoutMs } : {}),
+    ...(incidentWebhookRetryDelayMs !== undefined ? { webhookRetryDelayMs: incidentWebhookRetryDelayMs } : {}),
+    ...(typeof incidentFetch === 'function' ? { fetchImpl: incidentFetch } : {}),
+    ...(typeof incidentNow === 'function' ? { now: incidentNow } : {}),
+    isHostOnline: (id) => {
+      const s = sessions.get(id);
+      return Boolean(s && s.ws.readyState === s.ws.OPEN);
+    },
+    logger,
+  });
+
   function sendFrame(ws, obj) {
     if (ws.readyState === ws.OPEN) {
       ws.send(JSON.stringify(obj));
@@ -140,6 +174,7 @@ export function createGateway({
   }
 
   function disconnectHost(hostId, code = 4003, reason = 'revoked') {
+    incidentManager.cancelOfflineTimer(hostId);
     const s = sessions.get(hostId);
     if (!s) return false;
     sessions.delete(hostId);
@@ -166,6 +201,7 @@ export function createGateway({
     const session = { ws, alive: true, inflight: new Map() };
     sessions.set(hostId, session);
     store.touch(hostId);
+    incidentManager.onHostConnected(hostId);
     logger?.info?.(`[gateway] host connected: ${hostId} (online=${sessions.size})`);
 
     ws.on('pong', () => {
@@ -231,6 +267,7 @@ export function createGateway({
       if (sessions.get(hostId) === session) {
         sessions.delete(hostId);
         failAllInflight(session);
+        incidentManager.onHostDisconnected(hostId);
         logger?.info?.(`[gateway] host disconnected: ${hostId} (online=${sessions.size})`);
       }
     });
@@ -239,6 +276,7 @@ export function createGateway({
       if (sessions.get(hostId) === session) {
         sessions.delete(hostId);
         failAllInflight(session);
+        incidentManager.onHostDisconnected(hostId);
       }
     });
   });
@@ -249,6 +287,7 @@ export function createGateway({
           if (!session.alive) {
             sessions.delete(hostId);
             failAllInflight(session, 503, 'host_timeout');
+            incidentManager.onHostDisconnected(hostId);
             try {
               session.ws.terminate();
             } catch {}
@@ -297,6 +336,20 @@ export function createGateway({
         })
         .catch((err) => {
           logger?.error?.(`[app-update] unhandled error: ${err?.message || err}`);
+          if (!res.headersSent) sendJson(res, 500, { ok: false, reason: 'internal_error' });
+        });
+      return;
+    }
+
+    if (pathname.startsWith('/incidents/')) {
+      Promise.resolve(incidentManager.handle(req, res, pathname, url))
+        .then((handled) => {
+          if (handled === false && !res.headersSent) {
+            sendJson(res, 404, { ok: false, reason: 'not_found' });
+          }
+        })
+        .catch((err) => {
+          logger?.error?.(`[incidents] unhandled error: ${err?.message || err}`);
           if (!res.headersSent) sendJson(res, 500, { ok: false, reason: 'internal_error' });
         });
       return;
@@ -439,6 +492,7 @@ export function createGateway({
     sessions,
     oneidBff,
     appUpdateHandler,
+    incidentManager,
     disconnectHost,
     async listen(port = 18788, host = '127.0.0.1') {
       await new Promise((resolve, reject) => {
@@ -451,6 +505,7 @@ export function createGateway({
       return server.address();
     },
     async close() {
+      incidentManager.close();
       if (heartbeatTimer) clearInterval(heartbeatTimer);
       for (const hostId of [...sessions.keys()]) disconnectHost(hostId, 1001, 'shutdown');
       await new Promise((resolve) => wss.close(() => resolve()));

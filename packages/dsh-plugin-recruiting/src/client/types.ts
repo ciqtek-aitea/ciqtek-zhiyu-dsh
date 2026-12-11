@@ -170,6 +170,20 @@ export interface CliUpdateResultView {
   durationMs: number
 }
 
+export interface IncidentReportRequest {
+  category?: string
+  tag?: string
+  userNote?: string
+  includeDiagnostics?: boolean
+}
+
+export interface IncidentReportResponse {
+  delivered: boolean
+  queuedLocally: boolean
+  incidentId: string | null
+  message: string
+}
+
 export interface RecruitingApiClient {
   getHealth: () => Promise<DiagnosticReport>
   getChannels: () => Promise<RecruitingChannelsResponse>
@@ -317,6 +331,7 @@ export interface RecruitingApiClient {
   getBeisenStatus?: (verify?: boolean) => Promise<BeisenDualStatusResponse>
   syncBeisenWebSession?: (payload: BeisenWebSyncRequest) => Promise<BeisenWebSyncResponse>
   verifyBeisenWebSession?: () => Promise<BeisenWebVerifyResponse>
+  reportIncident?: (payload?: IncidentReportRequest) => Promise<IncidentReportResponse>
 }
 
 export function parseBeisenStatusSsePayload(raw: string): BeisenStatusSsePayload | null {
@@ -789,6 +804,15 @@ export function createFetchRecruitingApiClient(
         {
           method: 'POST',
           body: '{}'
+        }
+      ),
+    reportIncident: (payload = {}) =>
+      fetchJsonEnvelope<IncidentReportResponse>(
+        fetchImpl,
+        `${prefix}/api/recruiting/incidents/report`,
+        {
+          method: 'POST',
+          body: JSON.stringify(payload)
         }
       )
   }

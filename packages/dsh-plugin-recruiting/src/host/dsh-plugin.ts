@@ -6641,10 +6641,22 @@ export function createRecruitingDshTools(
         if (sessionId && argPlat) {
           host.captureBatchStore.bindPlatformSession(argPlat, sessionId)
         }
-        return host.captureBatchStore.runWithExecutionContext(
-          { sessionId, platform: argPlat },
-          () => originalExecute(args, exec)
-        )
+        try {
+          return await host.captureBatchStore.runWithExecutionContext(
+            { sessionId, platform: argPlat },
+            () => originalExecute(args, exec)
+          )
+        } catch (err) {
+          const errorObj = err as Error & { code?: string }
+          host.incidentReporter.reportToolOrCliFailure({
+            toolName: spec.name,
+            platform: argPlat ?? null,
+            errorCode: errorObj?.code ?? (errorObj?.name === 'ToolArgsError' ? 'TOOL_ARGS_ERROR' : null),
+            errorMessage: errorObj?.message ?? String(err),
+            errorName: errorObj?.name ?? null
+          })
+          throw err
+        }
       }
     })
   })
@@ -6807,6 +6819,7 @@ export async function apply(
     }
     host.beisenService.interviewReadback.startScheduler()
     ctx.effect(() => () => host.beisenService.dispose(), 'recruiting.beisen.scheduler')
+    host.incidentReporter.start()
     await host.talentPoolStore.hydrateFromLiepinLedgerAndRounds().catch(() => undefined)
   }
 

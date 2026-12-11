@@ -27,6 +27,7 @@ import {
   type DshLlmServiceLike,
   type DshSettingsServiceLike
 } from './services/job-prompt-generator.js'
+import { IncidentReporter, type IncidentReporterOptions } from './services/incident-reporter.js'
 import { JobPromptStore } from './services/job-prompt-store.js'
 import { MobileRelayService } from './services/mobile-relay-service.js'
 import {
@@ -61,6 +62,7 @@ export * from './services/commission-isolation.js'
 export * from './services/commission-runtime.js'
 export * from './services/beisen-service.js'
 export * from './services/mobile-relay-service.js'
+export * from './services/incident-reporter.js'
 export * from './services/recruiting-mobile-bridge.js'
 export * from './services/qr-svg.js'
 export * from './services/account-resolver.js'
@@ -95,6 +97,8 @@ export interface CreateRecruitingHostPluginOptions {
   skipMobileBridge?: boolean
   /** Custom directory for `recruiting-mobile.json` and `mobile-calibration-audit.jsonl` (defaults to `<hrWorkspace>/.workbench`). */
   mobileBridgeWorkbenchDir?: string
+  /** Optional overrides for `IncidentReporter` (e.g. custom fetch/tickets path in tests). */
+  incidentReporterOptions?: Partial<Omit<IncidentReporterOptions, 'configStore'>>
 }
 
 export interface RecruitingHostPlugin {
@@ -111,6 +115,7 @@ export interface RecruitingHostPlugin {
   readonly beisenService: BeisenWorkflowService
   readonly dingtalkHmService: DingTalkHmService
   readonly mobileRelayService: MobileRelayService
+  readonly incidentReporter: IncidentReporter
   readonly mobileBridge: RecruitingMobileBridge
   readonly coordinator: ChannelSessionCoordinator
   readonly zhiyuClient: ZhiyuClient
@@ -221,6 +226,23 @@ export function createRecruitingHostPlugin(
     fetchImpl: options.fetchImpl
   })
 
+  const incidentReporter = new IncidentReporter({
+    configStore,
+    platformStateRoot: options.platformStateRoot,
+    fetchImpl: options.fetchImpl,
+    ...(options.incidentReporterOptions ?? {})
+  })
+
+  cliRunner.setExecutionObserver(({ platform, result }) => {
+    if (result.ok) return
+    incidentReporter.reportToolOrCliFailure({
+      platform,
+      errorCode: result.errorCode,
+      errorMessage: result.errorMessage,
+      exitCode: result.exitCode
+    })
+  })
+
   const zhiyuClient = new ZhiyuClient({
     origin: options.zhiyuOrigin ?? defaults.zhiyuOrigin,
     secretStore,
@@ -273,6 +295,7 @@ export function createRecruitingHostPlugin(
     beisenService,
     dingtalkHmService,
     mobileRelayService,
+    incidentReporter,
     diagnosticsExecutor: options.cliExecutor
   })
 
@@ -300,6 +323,7 @@ export function createRecruitingHostPlugin(
     beisenService,
     dingtalkHmService,
     mobileRelayService,
+    incidentReporter,
     mobileBridge,
     coordinator,
     zhiyuClient,
@@ -317,6 +341,7 @@ export function createRecruitingHostPlugin(
         executor: options.cliExecutor
       }),
     dispose: () => {
+      incidentReporter.dispose()
       cliRunner.abortActive()
       commissionRuntimeManager.dispose()
       configStore.closeWatchers()

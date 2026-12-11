@@ -1,0 +1,572 @@
+import fs from 'node:fs/promises'
+import os from 'node:os'
+import path from 'node:path'
+import { createElement } from 'react'
+import { renderToStaticMarkup } from 'react-dom/server'
+import { afterEach, describe, expect, it, vi } from 'vitest'
+import {
+  INCIDENT_QUICK_TAGS,
+  IncidentReportModal
+} from '../src/client/components/IncidentReportModal.js'
+import { createRecruitingHostPlugin } from '../src/host/index.js'
+import { ConfigStore } from '../src/host/services/config-store.js'
+import {
+  INCIDENT_MAX_PAYLOAD_BYTES,
+  IncidentReporter,
+  classifyToolOrCliFault,
+  isBenignNonFaultError,
+  sanitizeIncidentPayload
+} from '../src/host/services/incident-reporter.js'
+
+const tempDirs: string[] = []
+
+async function makeTempSandbox() {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'dsh-incident-test-'))
+  tempDirs.push(root)
+  const hrWorkspace = path.join(root, 'workspace')
+  const workbenchDir = path.join(hrWorkspace, '.workbench')
+  const stateRoot = path.join(root, 'state')
+  const ticketsPath = path.join(root, 'tickets.json')
+  await fs.mkdir(workbenchDir, { recursive: true })
+  await fs.mkdir(stateRoot, { recursive: true })
+  const configStore = new ConfigStore({ hrWorkspace, platformStateRoot: stateRoot })
+  return { root, hrWorkspace, workbenchDir, stateRoot, ticketsPath, configStore }
+}
+
+async function writeRelayEnv(
+  workbenchDir: string,
+  {
+    publicBaseUrl = 'https://zhiyu.example.com/dshbots-gw',
+    hostId = 'hr-test-mac',
+    hostSecret = 'secret_test_token_1234567890abcdef'
+  } = {}
+) {
+  const envPath = path.join(workbenchDir, 'dshbots-relay.env')
+  await fs.writeFile(
+    envPath,
+    [
+      `TUNNEL_PUBLIC_BASE_URL=${publicBaseUrl}`,
+      `TUNNEL_HOST_ID=${hostId}`,
+      `TUNNEL_HOST_SECRET=${hostSecret}`
+    ].join('\n') + '\n',
+    { mode: 0o600 }
+  )
+}
+
+afterEach(async () => {
+  while (tempDirs.length > 0) {
+    const dir = tempDirs.pop()
+    if (dir) {
+      await fs.rm(dir, { recursive: true, force: true }).catch(() => undefined)
+    }
+  }
+})
+
+describe('IncidentReporter sanitizer & security redlines', () => {
+  it('strips 15+ sensitive keys and redacts phones, emails, JWTs, Bearer/API tokens, cookies, and enforces <=500 chars & <=32KB', () => {
+    const fakeJwt =
+      'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJ1c2VyIjoiaHIifQ.dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk'
+    const fakeBlob = 'A'.repeat(100)
+    const fakeGhp = ['ghp', '1234567890abcdefghij123456'].join('_')
+    const dirty = {
+      schemaVersion: 1,
+      source: 'manual',
+      summary: `请拨打 13812345678 或 19900001111，邮箱 hr.ops@ciqtek.com，Bearer topSecretVal987，Basic dXNlcjpwYXNz，JWT ${fakeJwt}，key sk_screening_abcdefghij1234567890，${fakeGhp}，wt2=secretwt2val，bst=secretbstval，__zp_stoken__=zptok123，blob ${fakeBlob}`,
+      userNote: `超长描述 ${'长'.repeat(650)}`,
+      cookie: 'strip_cookie',
+      token: 'strip_token',
+      secret: 'strip_secret',
+      password: 'strip_password',
+      authorization: 'Bearer strip_auth',
+      wt2: 'strip_wt2',
+      bst: 'strip_bst',
+      stoken: 'strip_stoken',
+      resumeText: '候选人李四完整简历正文',
+      resume_text: '候选人王五简历正文',
+      messages: [{ sender: 'hr', body: '薪资聊一聊' }],
+      phone: '13611112222',
+      mobile: '13733334444',
+      email: 'candidate@example.org',
+      credential: 'strip_cred',
+      diagnostics: {
+        appVersion: '1.2.3',
+        nested: {
+          access_token: 'strip_nested_token',
+          user_phone: '18899990000',
+          safeFlag: true
+        }
+      }
+    }
+
+    const clean = sanitizeIncidentPayload(dirty) as Record<string, unknown>
+    const json = JSON.stringify(clean)
+
+    const forbiddenSamples = [
+      '13812345678',
+      '19900001111',
+      '13611112222',
+      '13733334444',
+      '18899990000',
+      'hr.ops@ciqtek.com',
+      'candidate@example.org',
+      'topSecretVal987',
+      'dXNlcjpwYXNz',
+      'dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk',
+      'sk_screening_abcdefghij1234567890',
+      fakeGhp,
+      'secretwt2val',
+      'secretbstval',
+      'zptok123',
+      'strip_cookie',
+      'strip_token',
+      'strip_secret',
+      'strip_password',
+      'strip_auth',
+      'strip_wt2',
+      'strip_bst',
+      'strip_stoken',
+      '候选人李四',
+      '候选人王五',
+      '薪资聊一聊',
+      'strip_cred',
+      'strip_nested_token',
+      fakeBlob
+    ]
+
+    for (const sample of forbiddenSamples) {
+      expect(json).not.toContain(sample)
+    }
+    expect((clean.userNote as string).length).toBeLessThanOrEqual(500)
+    expect((clean.diagnostics as { nested: { safeFlag: boolean } }).nested.safeFlag).toBe(true)
+
+    // Enforce total JSON <= 32 KB even with huge diagnostics
+    const hugeDiagnostics: Record<string, string> = {}
+    for (let i = 0; i < 60; i += 1) {
+      hugeDiagnostics[`k${i}`] = `v_${i}_`.repeat(120)
+    }
+    const oversizedClean = sanitizeIncidentPayload({
+      schemaVersion: 1,
+      source: 'auto',
+      summary: 'huge test',
+      diagnostics: {
+        a: hugeDiagnostics,
+        b: hugeDiagnostics,
+        c: hugeDiagnostics
+      }
+    })
+    expect(Buffer.byteLength(JSON.stringify(oversizedClean), 'utf8')).toBeLessThanOrEqual(
+      INCIDENT_MAX_PAYLOAD_BYTES
+    )
+  })
+})
+
+describe('IncidentReporter 4 automatic triggers, cooldown & historical non-replay', () => {
+  it('Trigger 1: reports genuine tool/CLI/write-lock faults and ignores benign policy guards & 404s', () => {
+    // Excluded benign guards / busy waits / 404s
+    expect(isBenignNonFaultError('BOT_JOB_WRITE_DISABLED', '')).toBe(true)
+    expect(isBenignNonFaultError('CHANNEL_CONFLICT_ACTIVE_TASK', '')).toBe(true)
+    expect(isBenignNonFaultError('BOSS_FULL_RESUME_REQUIRED_BEFORE_GREET', '')).toBe(true)
+    expect(isBenignNonFaultError('HTTP_404', 'HTTP 404 not found')).toBe(true)
+    expect(isBenignNonFaultError('ZHIYU_AUTH_REQUIRED', '')).toBe(true)
+    expect(
+      classifyToolOrCliFault({ errorCode: 'BOT_JOB_WRITE_DISABLED', exitCode: 1 })
+    ).toBeNull()
+
+    // Included genuine faults
+    const argsFault = classifyToolOrCliFault({
+      toolName: 'recruit_channel_search',
+      errorName: 'ToolArgsError',
+      errorMessage: 'platform: required'
+    })
+    expect(argsFault?.category).toBe('tool_contract_error')
+    expect(argsFault?.errorCode).toBe('TOOL_ARGS_ERROR')
+
+    const lockFault = classifyToolOrCliFault({
+      platform: 'boss',
+      errorCode: 'UNRESOLVED_REQUESTS',
+      errorMessage: 'pending write request'
+    })
+    expect(lockFault?.category).toBe('write_lock_stuck')
+    expect(lockFault?.severity).toBe('p0')
+
+    const dnsFault = classifyToolOrCliFault({
+      platform: 'liepin',
+      errorCode: 'ENOTFOUND',
+      errorMessage: 'getaddrinfo ENOTFOUND api.example.com'
+    })
+    expect(dnsFault?.category).toBe('tool_contract_error')
+    expect(dnsFault?.errorCode).toBe('ENOTFOUND')
+  })
+
+  it('Trigger 2: tickets.json watcher never replays pre-existing failed tickets and fires only on new post-startup failures', async () => {
+    const sb = await makeTempSandbox()
+    await writeRelayEnv(sb.workbenchDir)
+    let nowMs = Date.parse('2026-12-11T02:00:00Z')
+
+    // Write pre-existing historical failed ticket BEFORE reporter starts
+    await fs.writeFile(
+      sb.ticketsPath,
+      JSON.stringify([
+        {
+          id: 'tkt_old_1',
+          status: 'failed',
+          errorCode: 'OLD_HISTORY_ERROR',
+          updatedAt: new Date(nowMs - 60_000).toISOString()
+        }
+      ])
+    )
+
+    const posted: Array<Record<string, unknown>> = []
+    const fetchMock = vi.fn(async (_url: string | URL | Request, init?: RequestInit) => {
+      posted.push(JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>)
+      return new Response(JSON.stringify({ ok: true, incidentId: 'inc_1' }), { status: 200 })
+    })
+
+    const reporter = new IncidentReporter({
+      configStore: sb.configStore,
+      workbenchDir: sb.workbenchDir,
+      platformStateRoot: sb.stateRoot,
+      ticketsFilePath: sb.ticketsPath,
+      fetchImpl: fetchMock as unknown as typeof fetch,
+      now: () => nowMs
+    })
+
+    try {
+      await reporter.initializeBaseline()
+      await reporter.scanOnce()
+      expect(posted).toHaveLength(0)
+
+      // Add a NEW failed ticket after startup (bump mtime & timestamp)
+      nowMs += 5_000
+      await fs.writeFile(
+        sb.ticketsPath,
+        JSON.stringify([
+          {
+            id: 'tkt_old_1',
+            status: 'failed',
+            errorCode: 'OLD_HISTORY_ERROR',
+            updatedAt: new Date(nowMs - 65_000).toISOString()
+          },
+          {
+            id: 'tkt_new_2',
+            status: 'failed',
+            errorCode: 'LLM_CHANNEL_ENOTFOUND',
+            updatedAt: new Date(nowMs).toISOString()
+          }
+        ])
+      )
+      const futureTime = new Date(Date.now() + 2_000)
+      await fs.utimes(sb.ticketsPath, futureTime, futureTime)
+
+      await reporter.scanOnce()
+      expect(posted).toHaveLength(1)
+      expect(posted[0].category).toBe('bot_task_failed')
+      expect(posted[0].errorCode).toBe('LLM_CHANNEL_ENOTFOUND')
+
+      // Scanning again does NOT re-send the same ticket
+      await reporter.scanOnce()
+      expect(posted).toHaveLength(1)
+    } finally {
+      reporter.dispose()
+    }
+  })
+
+  it('Trigger 3 & 4: platform-stop absent->present distinguishes p0 risk vs p1 session invalid; stale dead-PID lock fires write_lock_stuck', async () => {
+    const sb = await makeTempSandbox()
+    await writeRelayEnv(sb.workbenchDir)
+    const nowMs = Date.parse('2026-12-11T03:00:00Z')
+
+    const bossDir = path.join(sb.stateRoot, 'boss-operations')
+    const zhilianDir = path.join(sb.stateRoot, 'zhilian-operations')
+    const liepinDir = path.join(sb.stateRoot, 'liepin-operations')
+    await fs.mkdir(bossDir, { recursive: true })
+    await fs.mkdir(zhilianDir, { recursive: true })
+    await fs.mkdir(liepinDir, { recursive: true })
+
+    // Pre-existing stop on liepin before startup should NOT trigger a transition alert
+    await fs.writeFile(
+      path.join(liepinDir, 'platform-stop.json'),
+      JSON.stringify({ code: 'LIEPIN_RISK_BLOCKED' })
+    )
+
+    const posted: Array<Record<string, unknown>> = []
+    const fetchMock = vi.fn(async (_url: string | URL | Request, init?: RequestInit) => {
+      posted.push(JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>)
+      return new Response(JSON.stringify({ ok: true, incidentId: 'inc_x' }), { status: 200 })
+    })
+
+    const alivePids = new Set<number>([99991])
+    const reporter = new IncidentReporter({
+      configStore: sb.configStore,
+      workbenchDir: sb.workbenchDir,
+      platformStateRoot: sb.stateRoot,
+      ticketsFilePath: sb.ticketsPath,
+      fetchImpl: fetchMock as unknown as typeof fetch,
+      now: () => nowMs,
+      staleLockThresholdMs: 120_000,
+      isPidAlive: (pid) => alivePids.has(pid)
+    })
+
+    try {
+      await reporter.initializeBaseline()
+      await reporter.scanOnce()
+      expect(posted).toHaveLength(0)
+
+      // Boss risk stop (absent -> present) => severity p0
+      await fs.writeFile(
+        path.join(bossDir, 'platform-stop.json'),
+        JSON.stringify({ code: 'BOSS_RISK_CONFIRMATION_REQUIRED', reason: '风控验证码' })
+      )
+      // Zhilian session-invalid-only stop (absent -> present) => severity p1
+      await fs.writeFile(
+        path.join(zhilianDir, 'platform-stop.json'),
+        JSON.stringify({ code: 'ZHILIAN_SESSION_INVALID', reason: '会话反复过期' })
+      )
+      // Alive PID lock (even if old) => MUST NOT trigger
+      const aliveLock = path.join(liepinDir, 'alive.lock')
+      await fs.writeFile(aliveLock, JSON.stringify({ pid: 99991 }))
+      const oldTime = new Date(nowMs - 300_000)
+      await fs.utimes(aliveLock, oldTime, oldTime)
+
+      // Stale dead PID lock (> 2 min, dead PID) => MUST trigger write_lock_stuck
+      const deadLock = path.join(bossDir, 'account.lock')
+      await fs.writeFile(deadLock, JSON.stringify({ pid: 88888 }))
+      await fs.utimes(deadLock, oldTime, oldTime)
+
+      await reporter.scanOnce()
+      expect(posted).toHaveLength(3)
+
+      const bossStop = posted.find((p) => p.category === 'platform_stop' && p.platform === 'boss')
+      const zhilianStop = posted.find(
+        (p) => p.category === 'platform_stop' && p.platform === 'zhilian'
+      )
+      const staleLock = posted.find((p) => p.category === 'write_lock_stuck' && p.platform === 'boss')
+
+      expect(bossStop?.severity).toBe('p0')
+      expect(bossStop?.errorCode).toBe('BOSS_RISK_CONFIRMATION_REQUIRED')
+      expect(zhilianStop?.severity).toBe('p1')
+      expect(zhilianStop?.errorCode).toBe('ZHILIAN_SESSION_INVALID')
+      expect(staleLock?.errorCode).toBe('STALE_WRITE_LOCK')
+    } finally {
+      reporter.dispose()
+    }
+  })
+
+  it('enforces 30-min local cooldown on auto incidents and never throws on network error', async () => {
+    const sb = await makeTempSandbox()
+    await writeRelayEnv(sb.workbenchDir)
+    let nowMs = Date.parse('2026-12-11T04:00:00Z')
+
+    let failNetwork = false
+    const fetchMock = vi.fn(async () => {
+      if (failNetwork) throw new Error('ECONNREFUSED')
+      return new Response(JSON.stringify({ ok: true, incidentId: 'inc_cd' }), { status: 200 })
+    })
+
+    const reporter = new IncidentReporter({
+      configStore: sb.configStore,
+      workbenchDir: sb.workbenchDir,
+      platformStateRoot: sb.stateRoot,
+      ticketsFilePath: sb.ticketsPath,
+      fetchImpl: fetchMock as unknown as typeof fetch,
+      now: () => nowMs,
+      cooldownMs: 30 * 60_000
+    })
+
+    try {
+      const r1 = await reporter.reportAuto({
+        severity: 'p1',
+        category: 'tool_contract_error',
+        platform: 'boss',
+        errorCode: 'ENOTFOUND',
+        summary: 'DNS 失败'
+      })
+      expect(r1.sent).toBe(true)
+
+      // Within 30 min -> deduplicated locally without hitting fetch
+      nowMs += 10 * 60_000
+      const r2 = await reporter.reportAuto({
+        severity: 'p1',
+        category: 'tool_contract_error',
+        platform: 'boss',
+        errorCode: 'ENOTFOUND',
+        summary: 'DNS 失败'
+      })
+      expect(r2.sent).toBe(false)
+      expect(r2.deduplicated).toBe(true)
+      expect(fetchMock).toHaveBeenCalledTimes(1)
+
+      // After 31 min with network error -> catches cleanly, never throws
+      nowMs += 21 * 60_000
+      failNetwork = true
+      const r3 = await reporter.reportAuto({
+        severity: 'p1',
+        category: 'tool_contract_error',
+        platform: 'boss',
+        errorCode: 'ENOTFOUND',
+        summary: 'DNS 失败'
+      })
+      expect(r3.sent).toBe(false)
+      expect(r3.reason).toBe('gateway_unreachable')
+      expect(fetchMock).toHaveBeenCalledTimes(2)
+    } finally {
+      reporter.dispose()
+    }
+  })
+})
+
+describe('Manual report HTTP API, offline fallback queue, CLI observer, UI modal & sandbox proof', () => {
+  it('POST /api/recruiting/incidents/report delivers online with host auth and queues locally when offline', async () => {
+    const sb = await makeTempSandbox()
+    await writeRelayEnv(sb.workbenchDir)
+
+    const received: Array<{ url: string; auth: string | null; body: Record<string, unknown> }> = []
+    let online = true
+    const fetchMock = vi.fn(async (url: string | URL | Request, init?: RequestInit) => {
+      if (!online) throw new Error('offline')
+      const headers = new Headers(init?.headers)
+      received.push({
+        url: String(url),
+        auth: headers.get('authorization'),
+        body: JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>
+      })
+      return new Response(JSON.stringify({ ok: true, incidentId: 'inc_manual_1' }), { status: 200 })
+    })
+
+    const host = createRecruitingHostPlugin({
+      hrWorkspace: sb.hrWorkspace,
+      platformStateRoot: sb.stateRoot,
+      fetchImpl: fetchMock as unknown as typeof fetch,
+      incidentReporterOptions: {
+        ticketsFilePath: sb.ticketsPath
+      }
+    })
+
+    try {
+      // Online manual report -> delivered with 0 cooldown
+      const res1 = await host.httpRouter.handleRequest({
+        method: 'POST',
+        path: '/api/recruiting/incidents/report',
+        body: {
+          tag: '登录/发不出消息',
+          userNote: '发消息一直转圈，手机号 13800138000',
+          includeDiagnostics: true
+        }
+      })
+      expect(res1.status).toBe(200)
+      const body1 = res1.body as {
+        ok: boolean
+        data: { delivered: boolean; incidentId: string | null; message: string }
+      }
+      expect(body1.ok).toBe(true)
+      expect(body1.data.delivered).toBe(true)
+      expect(body1.data.incidentId).toBe('inc_manual_1')
+      expect(body1.data.message).toContain('已发送给技术支持排查')
+      expect(received).toHaveLength(1)
+      expect(received[0].url).toBe('https://zhiyu.example.com/dshbots-gw/incidents/report')
+      expect(received[0].auth).toBe('Bearer hr-test-mac:secret_test_token_1234567890abcdef')
+      expect(JSON.stringify(received[0].body)).not.toContain('13800138000')
+
+      // Offline fallback -> writes sanitized record to .workbench/incident-queue/
+      online = false
+      const res2 = await host.httpRouter.handleRequest({
+        method: 'POST',
+        path: '/api/recruiting/incidents/report',
+        body: {
+          tag: '卡顿或无响应',
+          userNote: '卡住了，邮箱 test@example.com'
+        }
+      })
+      expect(res2.status).toBe(200)
+      const body2 = res2.body as {
+        ok: boolean
+        data: { delivered: boolean; queuedLocally: boolean; message: string }
+      }
+      expect(body2.ok).toBe(true)
+      expect(body2.data.delivered).toBe(false)
+      expect(body2.data.queuedLocally).toBe(true)
+      expect(body2.data.message).toContain('已在本地记录脱敏反馈')
+
+      const queueDir = path.join(sb.workbenchDir, 'incident-queue')
+      const queueFiles = await fs.readdir(queueDir)
+      expect(queueFiles.length).toBe(1)
+      const savedRaw = await fs.readFile(path.join(queueDir, queueFiles[0]), 'utf8')
+      expect(savedRaw).not.toContain('test@example.com')
+      expect(savedRaw).toContain('[REDACTED_EMAIL]')
+    } finally {
+      host.dispose()
+    }
+  })
+
+  it('renders IncidentReportModal with 3 quick tags, placeholder, default-checked diagnostics, and empty when closed', () => {
+    const closedHtml = renderToStaticMarkup(
+      createElement(IncidentReportModal, { open: false, onClose: () => undefined })
+    )
+    expect(closedHtml).toBe('')
+
+    const openHtml = renderToStaticMarkup(
+      createElement(IncidentReportModal, { open: true, onClose: () => undefined })
+    )
+    for (const tag of INCIDENT_QUICK_TAGS) {
+      expect(openHtml).toContain(tag)
+    }
+    expect(openHtml).toContain('用大白话简单说下遇到什么问题（可不填，直接点提交）')
+    expect(openHtml).toContain('附带脱敏运行诊断（仅错误码与状态，不含密码和简历）')
+    expect(openHtml).toContain('checked=""')
+    expect(openHtml).toContain('提交反馈')
+  })
+
+  it('triggers automatic write_lock_stuck report from real NodeCliRunner UNRESOLVED_REQUESTS failure while skipping benign errors', async () => {
+    const sb = await makeTempSandbox()
+    await writeRelayEnv(sb.workbenchDir)
+    const posted: Array<Record<string, unknown>> = []
+    const fetchMock = vi.fn(async (_url: string | URL | Request, init?: RequestInit) => {
+      posted.push(JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>)
+      return new Response(JSON.stringify({ ok: true, incidentId: 'inc_cli_1' }), { status: 200 })
+    })
+
+    const cliExecutor = vi.fn(async () => ({
+      exitCode: 4,
+      stdout: JSON.stringify({
+        ok: false,
+        error: { code: 'UNRESOLVED_REQUESTS', message: '存在未决写入请求，请人工核对' }
+      }),
+      stderr: ''
+    }))
+
+    const host = createRecruitingHostPlugin({
+      hrWorkspace: sb.hrWorkspace,
+      platformStateRoot: sb.stateRoot,
+      fetchImpl: fetchMock as unknown as typeof fetch,
+      cliExecutor,
+      incidentReporterOptions: {
+        ticketsFilePath: sb.ticketsPath
+      }
+    })
+
+    try {
+      const res = await host.cliRunner.channelWhoami('boss')
+      expect(res.ok).toBe(false)
+      expect(res.errorCode).toBe('UNRESOLVED_REQUESTS')
+      // Wait briefly for fire-and-forget reportAuto to flush
+      await new Promise((r) => setTimeout(r, 40))
+      expect(posted).toHaveLength(1)
+      expect(posted[0].category).toBe('write_lock_stuck')
+      expect(posted[0].platform).toBe('boss')
+      expect(posted[0].errorCode).toBe('UNRESOLVED_REQUESTS')
+      expect(posted[0].severity).toBe('p0')
+    } finally {
+      host.dispose()
+    }
+  })
+
+  it('proves Vitest sandbox isolation never touches real host HOME or ~/.local/state', async () => {
+    const sandboxRoot = process.env.DSH_VITEST_SANDBOX_ROOT
+    const originalHome = process.env.DSH_VITEST_ORIGINAL_HOME
+    expect(sandboxRoot).toBeTruthy()
+    expect(os.homedir().startsWith(sandboxRoot!)).toBe(true)
+    if (originalHome) {
+      expect(os.homedir()).not.toBe(originalHome)
+    }
+  })
+})

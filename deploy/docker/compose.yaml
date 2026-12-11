@@ -26,6 +26,11 @@ services:
       APP_RELEASES_DIR: ${APP_RELEASES_DIR:-}
       APP_UPDATE_TICKET_SECRET: ${APP_UPDATE_TICKET_SECRET:-}
       APP_UPDATE_PUBLIC_BASE_URL: ${APP_UPDATE_PUBLIC_BASE_URL:-}
+      # 可选：知遇故障哨兵 Orca Webhook 与主机离线监控配置（切勿硬编码密钥，仅通过 0600 env 注入）
+      ORCA_INCIDENT_WEBHOOK_URL: ${ORCA_INCIDENT_WEBHOOK_URL:-}
+      INCIDENT_HOST_OFFLINE_GRACE_MS: ${INCIDENT_HOST_OFFLINE_GRACE_MS:-}
+      INCIDENT_ACTIVE_HOURS: ${INCIDENT_ACTIVE_HOURS:-}
+      INCIDENT_ADMIN_TOKEN: ${INCIDENT_ADMIN_TOKEN:-}
     volumes:
       - ../../services/relay-gateway:/app:ro
       - /data/dshbots-gateway:/state

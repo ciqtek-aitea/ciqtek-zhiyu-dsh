@@ -1,0 +1,1046 @@
+import { randomUUID } from 'node:crypto'
+import fsSync from 'node:fs'
+import fs from 'node:fs/promises'
+import os from 'node:os'
+import path from 'node:path'
+import type { PlatformId } from '../../shared/types.js'
+import type { ConfigStore } from './config-store.js'
+import { normalizeRelayPublicBaseUrl } from './mobile-relay-service.js'
+
+export type IncidentSource = 'auto' | 'manual'
+export type IncidentSeverity = 'p0' | 'p1' | 'info'
+export type IncidentCategory =
+  | 'bot_task_failed'
+  | 'tool_contract_error'
+  | 'write_lock_stuck'
+  | 'platform_stop'
+  | 'manual_feedback'
+
+export interface PlatformStopDiagSummary {
+  present: boolean
+  code: string | null
+  isSessionExpiryOnly: boolean
+}
+
+export interface SanitizedIncidentDiagnostics {
+  appVersion: string | null
+  pluginVersion: string
+  platformStops: Record<PlatformId, PlatformStopDiagSummary>
+  lockCounts: Record<PlatformId, number>
+  lockPresence: Record<PlatformId, boolean>
+  recentFailedTicketCodes: string[]
+  relayConfigured: boolean
+}
+
+export interface IncidentReportPayload {
+  schemaVersion: 1
+  source: IncidentSource
+  severity: IncidentSeverity
+  category: IncidentCategory
+  platform?: PlatformId | null
+  errorCode?: string | null
+  summary: string
+  userNote?: string | null
+  occurredAt: string
+  diagnostics?: SanitizedIncidentDiagnostics
+}
+
+export interface AutoIncidentInput {
+  severity: IncidentSeverity
+  category: Exclude<IncidentCategory, 'manual_feedback'>
+  platform?: PlatformId | null
+  errorCode?: string | null
+  summary: string
+  includeDiagnostics?: boolean
+}
+
+export interface ManualIncidentReportInput {
+  category?: string
+  tag?: string
+  userNote?: string
+  includeDiagnostics?: boolean
+}
+
+export interface ManualIncidentReportResult {
+  delivered: boolean
+  queuedLocally: boolean
+  incidentId: string | null
+  message: string
+}
+
+export interface AutoIncidentReportResult {
+  sent: boolean
+  deduplicated?: boolean
+  reason?: string
+}
+
+export interface IncidentReporterOptions {
+  configStore: ConfigStore
+  workbenchDir?: string
+  platformStateRoot?: string
+  ticketsFilePath?: string
+  pluginVersion?: string
+  appVersion?: string | null
+  fetchImpl?: typeof globalThis.fetch
+  now?: () => number
+  cooldownMs?: number
+  requestTimeoutMs?: number
+  pollIntervalMs?: number
+  staleLockThresholdMs?: number
+  isPidAlive?: (pid: number) => boolean
+  logger?: {
+    info?: (...args: unknown[]) => void
+    warn?: (...args: unknown[]) => void
+    error?: (...args: unknown[]) => void
+  }
+}
+
+export const INCIDENT_MAX_PAYLOAD_BYTES = 32 * 1024
+export const DEFAULT_INCIDENT_COOLDOWN_MS = 30 * 60_000
+export const DEFAULT_INCIDENT_TIMEOUT_MS = 5_000
+export const DEFAULT_INCIDENT_POLL_MS = 30_000
+export const DEFAULT_STALE_LOCK_THRESHOLD_MS = 2 * 60_000
+
+const ALL_PLATFORMS: readonly PlatformId[] = ['liepin', 'boss', 'zhilian', '51job']
+
+const PLATFORM_STATE_DIR_NAMES: Record<PlatformId, string> = {
+  liepin: 'liepin-operations',
+  boss: 'boss-operations',
+  zhilian: 'zhilian-operations',
+  '51job': '51job-operations'
+}
+
+const SENSITIVE_KEY_RE =
+  /cookie|token|secret|password|authorization|wt2|bst|stoken|resumeText|resume_text|messages|phone|mobile|email|credential/i
+
+const MAX_STRING_LEN = 500
+const MAX_SANITIZE_DEPTH = 8
+const MAX_COLLECTION_ITEMS = 60
+const MAX_LOCAL_QUEUE_FILES = 50
+
+const PLATFORM_STOP_RISK_RE =
+  /CAPTCHA|VERIFY|SLIDER|RISK|FORBIDDEN|RATE_LIMIT|TOO_MANY|BAN|SUSPEND|BLOCK|RESTRICT|FROZEN|BUDGET|QUOTA|ACCOUNT_ABNORMAL|MANUAL_STOP|USER_STOP|\b403\b|\b429\b|验证码|风控|限流|封禁|受限|异常/i
+
+const PLATFORM_STOP_SESSION_EXPIRY_RE =
+  /BOSS_SESSION_INVALID|ZHILIAN_SESSION_INVALID|SESSION_ROTATED_REIMPORT_REQUIRED|SESSION_INVALID|SESSION_EXPIRED|LOGIN_REQUIRED|AUTH_REQUIRED|AUTH_EXPIRED|UNAUTHORIZED|TOKEN_EXPIRED/i
+
+/** Normal policy guards, busy waits, and expected auth/404 statuses that must NEVER spam alerts. */
+const BENIGN_NON_FAULT_CODES = new Set([
+  'BOT_JOB_WRITE_DISABLED',
+  'CHANNEL_CONFLICT_ACTIVE_TASK',
+  'DISPATCHER_SUMMARY_ONLY_REQUIRES_REPORT_TO_ME',
+  'DISPATCHER_DIRECT_REPLY_FORBIDS_REPORT_TO_ME',
+  'DINGTALK_HM_ZHIYU_FORBIDDEN',
+  'DINGTALK_HM_BEISEN_FORBIDDEN',
+  'COMMISSION_DOMAIN_ISOLATION',
+  'ACCOUNT_DISAMBIGUATION_REQUIRED',
+  'ZHIYU_AUTH_REQUIRED',
+  'NOT_FOUND',
+  'ROUTE_NOT_FOUND',
+  'CANDIDATE_NOT_FOUND',
+  'HTTP_404',
+  '404',
+  'ABORTED',
+  'CANCELLED',
+  'LIEPIN_LOGIN_REQUIRED',
+  'BOSS_SESSION_INVALID',
+  'ZHILIAN_SESSION_INVALID',
+  'LOGIN_REQUIRED',
+  'SESSION_EXPIRED',
+  'AUTH_REQUIRED',
+  'NO_DATA'
+])
+
+const BENIGN_NON_FAULT_RE =
+  /FULL_RESUME_REQUIRED_BEFORE_GREET|BOT_JOB_WRITE_DISABLED|CHANNEL_CONFLICT_ACTIVE_TASK|ACCOUNT_DISAMBIGUATION_REQUIRED/i
+
+const WRITE_LOCK_CODES = new Set([
+  'UNRESOLVED_REQUESTS',
+  'ACCOUNT_LOCK_PRESENT',
+  'EXTERNAL_ACTION_UNKNOWN',
+  'WRITE_LOCK_STUCK',
+  'STALE_WRITE_LOCK'
+])
+
+const WRITE_LOCK_RE =
+  /UNRESOLVED_REQUESTS|ACCOUNT_LOCK_PRESENT|EXTERNAL_ACTION_UNKNOWN|WRITE_LOCK_STUCK/i
+
+const GENUINE_CLI_FAULT_CODES = new Set([
+  'ENOTFOUND',
+  'ECONNREFUSED',
+  'ETIMEDOUT',
+  'ECONNRESET',
+  'CLI_NOT_FOUND',
+  'NODE_NOT_FOUND',
+  'CLI_EXECUTION_ERROR',
+  'CAPABILITY_UNAVAILABLE',
+  'TOOL_ARGS_ERROR',
+  'TOOL_EXECUTION_ERROR',
+  'GUARD_BLOCKED'
+])
+
+interface RelayHostCredentials {
+  publicBaseUrl: string
+  hostId: string
+  hostSecret: string
+}
+
+function parseSimpleEnvFile(raw: string): Record<string, string> {
+  const out: Record<string, string> = {}
+  for (const rawLine of raw.split(/\r?\n/)) {
+    const line = rawLine.trim()
+    if (!line || line.startsWith('#')) continue
+    const normalized = line.startsWith('export ') ? line.slice(7).trim() : line
+    const eq = normalized.indexOf('=')
+    if (eq <= 0) continue
+    const key = normalized.slice(0, eq).trim()
+    let val = normalized.slice(eq + 1).trim()
+    if (
+      (val.startsWith('"') && val.endsWith('"')) ||
+      (val.startsWith("'") && val.endsWith("'"))
+    ) {
+      val = val.slice(1, -1)
+    }
+    out[key] = val
+  }
+  return out
+}
+
+function defaultIsPidAlive(pid: number): boolean {
+  if (!Number.isInteger(pid) || pid <= 0) return false
+  try {
+    process.kill(pid, 0)
+    return true
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException)?.code
+    // EPERM means process exists but owned by another user; ESRCH means dead
+    return code === 'EPERM'
+  }
+}
+
+export function sanitizeIncidentString(raw: unknown, maxLen = MAX_STRING_LEN): string {
+  let text = String(raw ?? '')
+  text = text.replace(/\bBearer\s+[A-Za-z0-9._~+/=-]{6,}/gi, 'Bearer [REDACTED]')
+  text = text.replace(/\bBasic\s+[A-Za-z0-9+/=]{8,}/gi, 'Basic [REDACTED]')
+  text = text.replace(
+    /\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{4,}\b/g,
+    '[REDACTED_JWT]'
+  )
+  text = text.replace(
+    /\b(?:sk_screening_[A-Za-z0-9_-]{8,}|sk-[A-Za-z0-9_-]{16,}|gh[po]_[A-Za-z0-9]{16,}|xox[a-z]-[A-Za-z0-9-]{10,})\b/gi,
+    '[REDACTED_TOKEN]'
+  )
+  text = text.replace(
+    /(?<![A-Za-z0-9_])(?:wt2|bst|stoken|__zp_stoken__|JSESSIONID|sessionid|cookie|token|secret|password)\s*[=:]\s*[^\s;,，。]+/gi,
+    '[REDACTED_CREDENTIAL]'
+  )
+  text = text.replace(
+    /\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b/g,
+    '[REDACTED_EMAIL]'
+  )
+  text = text.replace(/(?<!\d)1[3-9]\d{9}(?!\d)/g, '[REDACTED_PHONE]')
+  text = text.replace(
+    /(?<![A-Za-z0-9/_-])[A-Za-z0-9+/=_-]{80,}(?![A-Za-z0-9/_-])/g,
+    '[REDACTED_BLOB]'
+  )
+  if (text.length > maxLen) {
+    text = `${text.slice(0, Math.max(0, maxLen - 3))}...`
+  }
+  return text
+}
+
+function sanitizeNode(value: unknown, depth: number, seen: WeakSet<object>): unknown {
+  if (value === null || value === undefined) return null
+  if (typeof value === 'string') return sanitizeIncidentString(value, MAX_STRING_LEN)
+  if (typeof value === 'number') return Number.isFinite(value) ? value : null
+  if (typeof value === 'boolean') return value
+  if (depth >= MAX_SANITIZE_DEPTH) return '[TRUNCATED]'
+  if (typeof value !== 'object') return null
+  if (seen.has(value)) return '[CIRCULAR]'
+  seen.add(value)
+
+  if (Array.isArray(value)) {
+    const out: unknown[] = []
+    const limit = Math.min(value.length, MAX_COLLECTION_ITEMS)
+    for (let i = 0; i < limit; i += 1) {
+      out.push(sanitizeNode(value[i], depth + 1, seen))
+    }
+    return out
+  }
+
+  const out: Record<string, unknown> = {}
+  let count = 0
+  for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+    if (count >= MAX_COLLECTION_ITEMS) break
+    const normalizedKey = k.replace(/[-_]/g, '')
+    if (SENSITIVE_KEY_RE.test(k) || SENSITIVE_KEY_RE.test(normalizedKey)) {
+      continue
+    }
+    if (v === undefined) continue
+    out[k] = sanitizeNode(v, depth + 1, seen)
+    count += 1
+  }
+  return out
+}
+
+export function sanitizeIncidentPayload<T>(payload: T): T {
+  const cleaned = sanitizeNode(payload, 0, new WeakSet())
+  if (cleaned && typeof cleaned === 'object' && !Array.isArray(cleaned)) {
+    const obj = cleaned as Record<string, unknown>
+    let serialized = JSON.stringify(obj)
+    if (Buffer.byteLength(serialized, 'utf8') > INCIDENT_MAX_PAYLOAD_BYTES) {
+      // Trim diagnostics first if payload somehow exceeds 32 KB
+      if (obj.diagnostics && typeof obj.diagnostics === 'object') {
+        obj.diagnostics = { truncated: true }
+        serialized = JSON.stringify(obj)
+      }
+      if (Buffer.byteLength(serialized, 'utf8') > INCIDENT_MAX_PAYLOAD_BYTES) {
+        if (typeof obj.userNote === 'string') {
+          obj.userNote = sanitizeIncidentString(obj.userNote, 200)
+        }
+        if (typeof obj.summary === 'string') {
+          obj.summary = sanitizeIncidentString(obj.summary, 200)
+        }
+      }
+    }
+  }
+  return cleaned as T
+}
+
+export function isBenignNonFaultError(code?: string | null, message?: string | null): boolean {
+  const normCode = String(code ?? '')
+    .trim()
+    .toUpperCase()
+  const msg = String(message ?? '')
+  if (normCode && BENIGN_NON_FAULT_CODES.has(normCode)) return true
+  if (BENIGN_NON_FAULT_RE.test(normCode) || BENIGN_NON_FAULT_RE.test(msg)) return true
+  if (/\b404\b/.test(normCode) || /HTTP\s+404\b/i.test(msg)) return true
+  return false
+}
+
+export function classifyToolOrCliFault(params: {
+  toolName?: string
+  platform?: PlatformId | null
+  errorCode?: string | null
+  errorMessage?: string | null
+  errorName?: string | null
+  exitCode?: number | null
+}): {
+  shouldReport: boolean
+  category: Exclude<IncidentCategory, 'manual_feedback'>
+  severity: IncidentSeverity
+  errorCode: string
+  summary: string
+} | null {
+  const rawCode = String(params.errorCode ?? '').trim()
+  const upperCode = rawCode.toUpperCase()
+  const rawMsg = String(params.errorMessage ?? '')
+  const errName = String(params.errorName ?? '')
+
+  if (isBenignNonFaultError(rawCode, rawMsg)) {
+    return null
+  }
+
+  // ToolArgsError is always a genuine contract fault
+  if (errName === 'ToolArgsError' || upperCode === 'TOOL_ARGS_ERROR') {
+    return {
+      shouldReport: true,
+      category: 'tool_contract_error',
+      severity: 'p1',
+      errorCode: 'TOOL_ARGS_ERROR',
+      summary: sanitizeIncidentString(
+        `工具参数契约报错${params.toolName ? ` (${params.toolName})` : ''}: ${rawMsg || 'ToolArgsError'}`,
+        300
+      )
+    }
+  }
+
+  // Write lock / unresolved request stuck
+  if (WRITE_LOCK_CODES.has(upperCode) || WRITE_LOCK_RE.test(rawMsg)) {
+    const matchedCode = WRITE_LOCK_CODES.has(upperCode)
+      ? upperCode
+      : /UNRESOLVED_REQUESTS/i.test(rawMsg)
+        ? 'UNRESOLVED_REQUESTS'
+        : /EXTERNAL_ACTION_UNKNOWN/i.test(rawMsg)
+          ? 'EXTERNAL_ACTION_UNKNOWN'
+          : 'ACCOUNT_LOCK_PRESENT'
+    const severity: IncidentSeverity =
+      matchedCode === 'UNRESOLVED_REQUESTS' || matchedCode === 'EXTERNAL_ACTION_UNKNOWN'
+        ? 'p0'
+        : 'p1'
+    return {
+      shouldReport: true,
+      category: 'write_lock_stuck',
+      severity,
+      errorCode: matchedCode,
+      summary: sanitizeIncidentString(
+        `平台写锁或未决写入异常 (${params.platform ?? 'unknown'} / ${matchedCode}): ${rawMsg || matchedCode}`,
+        300
+      )
+    }
+  }
+
+  // Network / DNS / CLI runtime / unexpected non-zero exit
+  const isNetworkCode =
+    GENUINE_CLI_FAULT_CODES.has(upperCode) ||
+    /\b(?:ENOTFOUND|ECONNREFUSED|ETIMEDOUT|ECONNRESET)\b/i.test(rawMsg)
+  const isUnexpectedExit =
+    typeof params.exitCode === 'number' &&
+    params.exitCode !== 0 &&
+    !isBenignNonFaultError(rawCode, rawMsg) &&
+    !/RISK_BLOCKED|PLATFORM_PAUSED|PLATFORM_STOPPED|ACCOUNT_ON_HOLD|RATE_LIMIT/i.test(
+      `${upperCode} ${rawMsg}`
+    )
+
+  if (isNetworkCode || isUnexpectedExit || errName === 'TypeError' || errName === 'RangeError') {
+    const derivedCode =
+      upperCode ||
+      (/\b(ENOTFOUND|ECONNREFUSED|ETIMEDOUT|ECONNRESET)\b/i.exec(rawMsg)?.[1]?.toUpperCase() ??
+        (typeof params.exitCode === 'number' ? `CLI_EXIT_${params.exitCode}` : 'TOOL_EXECUTION_ERROR'))
+    return {
+      shouldReport: true,
+      category: 'tool_contract_error',
+      severity: 'p1',
+      errorCode: derivedCode,
+      summary: sanitizeIncidentString(
+        `工具/CLI 执行异常${params.toolName ? ` (${params.toolName})` : ''}${params.platform ? ` [${params.platform}]` : ''}: ${derivedCode} ${rawMsg}`,
+        300
+      )
+    }
+  }
+
+  return null
+}
+
+function classifyPlatformStopJson(parsed: Record<string, unknown> | null): {
+  code: string
+  isSessionExpiryOnly: boolean
+  severity: IncidentSeverity
+} {
+  const errObj =
+    parsed?.error && typeof parsed.error === 'object'
+      ? (parsed.error as Record<string, unknown>)
+      : null
+  const rawCode =
+    (typeof parsed?.code === 'string' && parsed.code.trim()) ||
+    (typeof parsed?.signal === 'string' && parsed.signal.trim()) ||
+    (typeof errObj?.code === 'string' && errObj.code.trim()) ||
+    'PLATFORM_STOPPED'
+  const combined = `${rawCode} ${String(parsed?.reason ?? '')} ${String(parsed?.message ?? '')}`
+  const hasRisk = PLATFORM_STOP_RISK_RE.test(combined)
+  const hasSessionExpiry = PLATFORM_STOP_SESSION_EXPIRY_RE.test(combined)
+  const isSessionExpiryOnly = !hasRisk && hasSessionExpiry
+  return {
+    code: sanitizeIncidentString(rawCode, 64),
+    isSessionExpiryOnly,
+    severity: isSessionExpiryOnly ? 'p1' : 'p0'
+  }
+}
+
+interface NormalizedTicketRecord {
+  id: string
+  status: string
+  errorCode: string | null
+  updatedAtMs: number
+}
+
+function parseTimestampMs(raw: unknown): number {
+  if (typeof raw === 'number' && Number.isFinite(raw)) {
+    return raw > 1e12 ? raw : raw * 1000
+  }
+  if (typeof raw === 'string' && raw.trim()) {
+    const parsed = Date.parse(raw)
+    if (!Number.isNaN(parsed)) return parsed
+  }
+  return 0
+}
+
+function extractTicketsFromJson(raw: unknown): NormalizedTicketRecord[] {
+  const list: unknown[] = []
+  if (Array.isArray(raw)) {
+    list.push(...raw)
+  } else if (raw && typeof raw === 'object') {
+    const obj = raw as Record<string, unknown>
+    if (Array.isArray(obj.tickets)) list.push(...obj.tickets)
+    else if (Array.isArray(obj.items)) list.push(...obj.items)
+    else {
+      for (const [k, v] of Object.entries(obj)) {
+        if (v && typeof v === 'object' && !Array.isArray(v)) {
+          list.push({ id: k, ...(v as Record<string, unknown>) })
+        }
+      }
+    }
+  }
+  const out: NormalizedTicketRecord[] = []
+  for (const item of list) {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) continue
+    const rec = item as Record<string, unknown>
+    const id = String(rec.id ?? rec.ticketId ?? rec.key ?? '').trim()
+    if (!id) continue
+    const status = String(rec.status ?? rec.state ?? '')
+      .trim()
+      .toLowerCase()
+    const errObj =
+      rec.error && typeof rec.error === 'object' ? (rec.error as Record<string, unknown>) : null
+    const rawErrCode =
+      (typeof rec.errorCode === 'string' && rec.errorCode.trim()) ||
+      (typeof errObj?.code === 'string' && errObj.code.trim()) ||
+      (typeof rec.code === 'string' && rec.code.trim()) ||
+      (typeof rec.reason === 'string' && rec.reason.trim()) ||
+      (typeof rec.error === 'string' && rec.error.trim()) ||
+      null
+    const updatedAtMs = Math.max(
+      parseTimestampMs(rec.failedAt),
+      parseTimestampMs(rec.updatedAt),
+      parseTimestampMs(rec.finishedAt),
+      parseTimestampMs(rec.createdAt)
+    )
+    out.push({
+      id,
+      status,
+      errorCode: rawErrCode ? sanitizeIncidentString(rawErrCode, 64) : null,
+      updatedAtMs
+    })
+  }
+  return out
+}
+
+export class IncidentReporter {
+  private readonly configStore: ConfigStore
+  private readonly explicitWorkbenchDir?: string
+  private readonly explicitPlatformStateRoot?: string
+  private readonly explicitTicketsFilePath?: string
+  private readonly pluginVersion: string
+  private readonly appVersion: string | null
+  private readonly fetchImpl: typeof globalThis.fetch
+  private readonly now: () => number
+  private readonly cooldownMs: number
+  private readonly requestTimeoutMs: number
+  private readonly pollIntervalMs: number
+  private readonly staleLockThresholdMs: number
+  private readonly isPidAlive: (pid: number) => boolean
+  private readonly logger?: IncidentReporterOptions['logger']
+
+  private readonly startedAtMs: number
+  private readonly cooldownMap = new Map<string, number>()
+  private readonly seenFailedTicketIds = new Set<string>()
+  private readonly platformStopPresent = new Map<PlatformId, boolean>()
+  private lastTicketsMtimeMs = -1
+  private initializedBaseline = false
+  private pollTimer: ReturnType<typeof setInterval> | null = null
+  private disposed = false
+
+  constructor(options: IncidentReporterOptions) {
+    this.configStore = options.configStore
+    this.explicitWorkbenchDir = options.workbenchDir
+    this.explicitPlatformStateRoot = options.platformStateRoot
+    this.explicitTicketsFilePath = options.ticketsFilePath
+    this.pluginVersion = options.pluginVersion ?? '0.1.0'
+    this.appVersion = options.appVersion ?? process.env.DSH_APP_VERSION ?? null
+    this.fetchImpl = options.fetchImpl ?? globalThis.fetch
+    this.now = options.now ?? Date.now
+    this.cooldownMs = options.cooldownMs ?? DEFAULT_INCIDENT_COOLDOWN_MS
+    this.requestTimeoutMs = options.requestTimeoutMs ?? DEFAULT_INCIDENT_TIMEOUT_MS
+    this.pollIntervalMs = options.pollIntervalMs ?? DEFAULT_INCIDENT_POLL_MS
+    this.staleLockThresholdMs = options.staleLockThresholdMs ?? DEFAULT_STALE_LOCK_THRESHOLD_MS
+    this.isPidAlive = options.isPidAlive ?? defaultIsPidAlive
+    this.logger = options.logger
+    this.startedAtMs = this.now()
+  }
+
+  private getWorkbenchDir(): string {
+    return this.explicitWorkbenchDir ?? this.configStore.getWorkbenchDir()
+  }
+
+  private getPlatformStateRoot(): string {
+    return this.explicitPlatformStateRoot ?? path.join(os.homedir(), '.local', 'state')
+  }
+
+  private getTicketsFilePath(): string {
+    return this.explicitTicketsFilePath ?? path.join(os.homedir(), '.dsh', 'cache', 'bots', 'tickets.json')
+  }
+
+  private readRelayCredentials(): RelayHostCredentials | null {
+    const envPath = path.join(this.getWorkbenchDir(), 'dshbots-relay.env')
+    if (!fsSync.existsSync(envPath)) return null
+    try {
+      const parsed = parseSimpleEnvFile(fsSync.readFileSync(envPath, 'utf8'))
+      const hostId = (parsed.TUNNEL_HOST_ID || parsed.RELAY_HOST_ID || '').trim().toLowerCase()
+      const hostSecret = (parsed.TUNNEL_HOST_SECRET || parsed.RELAY_HOST_SECRET || '').trim()
+      const publicBaseUrl = normalizeRelayPublicBaseUrl(parsed.TUNNEL_PUBLIC_BASE_URL ?? '', hostId)
+      if (!hostId || !hostSecret || !publicBaseUrl) return null
+      return { hostId, hostSecret, publicBaseUrl }
+    } catch {
+      return null
+    }
+  }
+
+  private getPlatformStopPath(platform: PlatformId): string {
+    return path.join(
+      this.getPlatformStateRoot(),
+      PLATFORM_STATE_DIR_NAMES[platform],
+      'platform-stop.json'
+    )
+  }
+
+  private async inspectPlatformStop(platform: PlatformId): Promise<{
+    present: boolean
+    code: string | null
+    isSessionExpiryOnly: boolean
+    severity: IncidentSeverity
+  }> {
+    const stopPath = this.getPlatformStopPath(platform)
+    try {
+      const raw = await fs.readFile(stopPath, 'utf8')
+      let parsed: Record<string, unknown> | null = null
+      try {
+        const obj = JSON.parse(raw) as unknown
+        if (obj && typeof obj === 'object' && !Array.isArray(obj)) {
+          parsed = obj as Record<string, unknown>
+        }
+      } catch {
+        parsed = null
+      }
+      const classified = classifyPlatformStopJson(parsed)
+      return {
+        present: true,
+        code: classified.code,
+        isSessionExpiryOnly: classified.isSessionExpiryOnly,
+        severity: classified.severity
+      }
+    } catch {
+      return {
+        present: false,
+        code: null,
+        isSessionExpiryOnly: false,
+        severity: 'p1'
+      }
+    }
+  }
+
+  private async inspectPlatformLocks(platform: PlatformId): Promise<{
+    count: number
+    staleLockFiles: string[]
+  }> {
+    const opDir = path.join(this.getPlatformStateRoot(), PLATFORM_STATE_DIR_NAMES[platform])
+    let entries: string[]
+    try {
+      entries = await fs.readdir(opDir)
+    } catch {
+      return { count: 0, staleLockFiles: [] }
+    }
+    const lockNames = entries.filter((name) => name.endsWith('.lock') || name === 'account.lock')
+    const staleLockFiles: string[] = []
+    const nowMs = this.now()
+
+    for (const name of lockNames) {
+      const fullPath = path.join(opDir, name)
+      try {
+        const stat = await fs.stat(fullPath)
+        if (nowMs - stat.mtimeMs < this.staleLockThresholdMs) {
+          continue
+        }
+        let deadPid = true
+        try {
+          const content = await fs.readFile(fullPath, 'utf8')
+          const trimmed = content.trim()
+          let pid: number | null = null
+          if (/^\d+$/.test(trimmed)) {
+            pid = Number(trimmed)
+          } else if (trimmed.startsWith('{')) {
+            const parsed = JSON.parse(trimmed) as { pid?: unknown }
+            if (typeof parsed?.pid === 'number' && Number.isInteger(parsed.pid)) {
+              pid = parsed.pid
+            }
+          }
+          if (pid !== null && this.isPidAlive(pid)) {
+            deadPid = false
+          }
+        } catch {
+          // Unreadable lock older than threshold is treated as stale
+        }
+        if (deadPid) {
+          staleLockFiles.push(name)
+        }
+      } catch {
+        // Lock disappeared concurrently
+      }
+    }
+    return { count: lockNames.length, staleLockFiles }
+  }
+
+  private async readRecentFailedTickets(limit = 5): Promise<NormalizedTicketRecord[]> {
+    const filePath = this.getTicketsFilePath()
+    try {
+      const raw = await fs.readFile(filePath, 'utf8')
+      const parsed = JSON.parse(raw) as unknown
+      return extractTicketsFromJson(parsed)
+        .filter((t) => t.status === 'failed' || t.status === 'error')
+        .sort((a, b) => b.updatedAtMs - a.updatedAtMs)
+        .slice(0, limit)
+    } catch {
+      return []
+    }
+  }
+
+  /**
+   * 100% local read-only sanitized diagnostics snapshot (zero Keychain, zero platform network calls).
+   */
+  async collectSanitizedDiagnostics(): Promise<SanitizedIncidentDiagnostics> {
+    const platformStops = {} as Record<PlatformId, PlatformStopDiagSummary>
+    const lockCounts = {} as Record<PlatformId, number>
+    const lockPresence = {} as Record<PlatformId, boolean>
+
+    await Promise.all(
+      ALL_PLATFORMS.map(async (plat) => {
+        const [stop, locks] = await Promise.all([
+          this.inspectPlatformStop(plat),
+          this.inspectPlatformLocks(plat)
+        ])
+        platformStops[plat] = {
+          present: stop.present,
+          code: stop.code,
+          isSessionExpiryOnly: stop.isSessionExpiryOnly
+        }
+        lockCounts[plat] = locks.count
+        lockPresence[plat] = locks.count > 0
+      })
+    )
+
+    const failedTickets = await this.readRecentFailedTickets(5)
+    const recentFailedTicketCodes = failedTickets.map((t) => t.errorCode || 'BOT_TASK_FAILED')
+    const relayConfigured = Boolean(this.readRelayCredentials())
+
+    return sanitizeIncidentPayload({
+      appVersion: this.appVersion,
+      pluginVersion: this.pluginVersion,
+      platformStops,
+      lockCounts,
+      lockPresence,
+      recentFailedTicketCodes,
+      relayConfigured
+    })
+  }
+
+  private async postToGateway(
+    payload: IncidentReportPayload
+  ): Promise<{ ok: boolean; incidentId: string | null; reason?: string }> {
+    const creds = this.readRelayCredentials()
+    if (!creds) {
+      return { ok: false, incidentId: null, reason: 'relay_not_configured' }
+    }
+    const sanitized = sanitizeIncidentPayload(payload)
+    const url = `${creds.publicBaseUrl}/incidents/report`
+    const controller = new AbortController()
+    const timer = setTimeout(() => controller.abort(), this.requestTimeoutMs)
+    timer.unref?.()
+    try {
+      const res = await this.fetchImpl(url, {
+        method: 'POST',
+        headers: {
+          authorization: `Bearer ${creds.hostId}:${creds.hostSecret}`,
+          'content-type': 'application/json; charset=utf-8'
+        },
+        body: JSON.stringify(sanitized),
+        signal: controller.signal
+      })
+      if (!res.ok) {
+        return { ok: false, incidentId: null, reason: `gateway_http_${res.status}` }
+      }
+      let body: Record<string, unknown> | null = null
+      try {
+        body = (await res.json()) as Record<string, unknown>
+      } catch {
+        body = null
+      }
+      const incidentId = typeof body?.incidentId === 'string' ? body.incidentId : null
+      return { ok: true, incidentId }
+    } catch {
+      return { ok: false, incidentId: null, reason: 'gateway_unreachable' }
+    } finally {
+      clearTimeout(timer)
+    }
+  }
+
+  private async enqueueOfflineFallback(payload: IncidentReportPayload): Promise<string> {
+    const queueDir = path.join(this.getWorkbenchDir(), 'incident-queue')
+    await fs.mkdir(queueDir, { recursive: true, mode: 0o700 })
+    const localId = `local_${randomUUID().replace(/-/g, '').slice(0, 12)}`
+    const filename = `${this.now()}-${localId}.json`
+    const target = path.join(queueDir, filename)
+    const sanitized = sanitizeIncidentPayload({ ...payload, localId })
+    await fs.writeFile(target, `${JSON.stringify(sanitized, null, 2)}\n`, {
+      encoding: 'utf8',
+      mode: 0o600
+    })
+    await fs.chmod(target, 0o600).catch(() => undefined)
+    // Trim oldest queue files if exceeding cap
+    try {
+      const files = (await fs.readdir(queueDir)).filter((f) => f.endsWith('.json')).sort()
+      if (files.length > MAX_LOCAL_QUEUE_FILES) {
+        const toDelete = files.slice(0, files.length - MAX_LOCAL_QUEUE_FILES)
+        await Promise.all(
+          toDelete.map((f) => fs.unlink(path.join(queueDir, f)).catch(() => undefined))
+        )
+      }
+    } catch {
+      // Ignore cleanup errors
+    }
+    return localId
+  }
+
+  /**
+   * Non-blocking fire-and-forget automatic incident report with 30-min local cooldown dedup.
+   * Never throws or disrupts recruiting execution.
+   */
+  async reportAuto(input: AutoIncidentInput): Promise<AutoIncidentReportResult> {
+    if (this.disposed) return { sent: false, reason: 'disposed' }
+    try {
+      const nowMs = this.now()
+      const fingerprint = `${input.category}:${input.platform ?? 'none'}:${input.errorCode ?? 'unknown'}`
+      const lastAt = this.cooldownMap.get(fingerprint)
+      if (lastAt !== undefined && nowMs - lastAt < this.cooldownMs) {
+        return { sent: false, deduplicated: true, reason: 'cooldown' }
+      }
+      // Set cooldown eagerly to prevent concurrent bursts
+      this.cooldownMap.set(fingerprint, nowMs)
+
+      const diagnostics =
+        input.includeDiagnostics !== false ? await this.collectSanitizedDiagnostics() : undefined
+
+      const payload: IncidentReportPayload = sanitizeIncidentPayload({
+        schemaVersion: 1,
+        source: 'auto',
+        severity: input.severity,
+        category: input.category,
+        platform: input.platform ?? null,
+        errorCode: input.errorCode ?? null,
+        summary: sanitizeIncidentString(input.summary, 400),
+        occurredAt: new Date(nowMs).toISOString(),
+        ...(diagnostics ? { diagnostics } : {})
+      })
+
+      const res = await this.postToGateway(payload)
+      if (!res.ok) {
+        return { sent: false, reason: res.reason }
+      }
+      return { sent: true }
+    } catch {
+      return { sent: false, reason: 'unexpected_error' }
+    }
+  }
+
+  notifyAuto(input: AutoIncidentInput): void {
+    void this.reportAuto(input).catch(() => undefined)
+  }
+
+  /**
+   * Passive hook for CLI execution results or thrown tool errors.
+   * Filters out benign guards / busy waits / 404 checks.
+   */
+  reportToolOrCliFailure(params: {
+    toolName?: string
+    platform?: PlatformId | null
+    errorCode?: string | null
+    errorMessage?: string | null
+    errorName?: string | null
+    exitCode?: number | null
+  }): void {
+    const classified = classifyToolOrCliFault(params)
+    if (!classified) return
+    this.notifyAuto({
+      severity: classified.severity,
+      category: classified.category,
+      platform: params.platform ?? null,
+      errorCode: classified.errorCode,
+      summary: classified.summary
+    })
+  }
+
+  /**
+   * Manual one-click HR feedback report (0 cooldown; offline fallback queue on failure).
+   */
+  async reportManual(input: ManualIncidentReportInput = {}): Promise<ManualIncidentReportResult> {
+    const nowMs = this.now()
+    const tag = typeof input.tag === 'string' && input.tag.trim() ? sanitizeIncidentString(input.tag.trim(), 64) : ''
+    const rawCategory =
+      typeof input.category === 'string' && input.category.trim()
+        ? sanitizeIncidentString(input.category.trim(), 64)
+        : ''
+    const userNote =
+      typeof input.userNote === 'string' && input.userNote.trim()
+        ? sanitizeIncidentString(input.userNote.trim(), 500)
+        : null
+    const summaryPrefix = tag || rawCategory || '一键报障'
+    const summary = sanitizeIncidentString(
+      userNote ? `HR 报障 [${summaryPrefix}]：${userNote}` : `HR 一键报障 [${summaryPrefix}]`,
+      400
+    )
+
+    const diagnostics =
+      input.includeDiagnostics !== false ? await this.collectSanitizedDiagnostics() : undefined
+
+    const payload: IncidentReportPayload = sanitizeIncidentPayload({
+      schemaVersion: 1,
+      source: 'manual',
+      severity: 'p1',
+      category: 'manual_feedback',
+      platform: null,
+      errorCode: tag ? `MANUAL_${tag}` : 'MANUAL_FEEDBACK',
+      summary,
+      userNote,
+      occurredAt: new Date(nowMs).toISOString(),
+      ...(diagnostics ? { diagnostics } : {})
+    })
+
+    const res = await this.postToGateway(payload)
+    if (res.ok) {
+      return {
+        delivered: true,
+        queuedLocally: false,
+        incidentId: res.incidentId,
+        message: '已发送给技术支持排查，感谢反馈'
+      }
+    }
+
+    let localId: string | null = null
+    try {
+      localId = await this.enqueueOfflineFallback(payload)
+    } catch {
+      localId = null
+    }
+    return {
+      delivered: false,
+      queuedLocally: Boolean(localId),
+      incidentId: localId,
+      message: '当前暂未连上公网中继，已在本地记录脱敏反馈，技术支持稍后可协助排查'
+    }
+  }
+
+  /**
+   * Captures initial baseline for platform-stop.json and tickets.json so startup never replays
+   * pre-existing historical failures or pre-existing stop files.
+   */
+  async initializeBaseline(): Promise<void> {
+    if (this.initializedBaseline || this.disposed) return
+    this.initializedBaseline = true
+
+    await Promise.all(
+      ALL_PLATFORMS.map(async (plat) => {
+        const stop = await this.inspectPlatformStop(plat)
+        this.platformStopPresent.set(plat, stop.present)
+      })
+    )
+
+    const ticketsPath = this.getTicketsFilePath()
+    try {
+      const stat = await fs.stat(ticketsPath)
+      this.lastTicketsMtimeMs = stat.mtimeMs
+      const raw = await fs.readFile(ticketsPath, 'utf8')
+      const tickets = extractTicketsFromJson(JSON.parse(raw) as unknown)
+      for (const t of tickets) {
+        if (t.status === 'failed' || t.status === 'error') {
+          this.seenFailedTicketIds.add(t.id)
+        }
+      }
+    } catch {
+      // Missing tickets.json on startup is normal
+    }
+  }
+
+  /**
+   * Runs one passive scan cycle across:
+   * - Trigger 2: new failed Bot tickets in tickets.json (created/updated after startup)
+   * - Trigger 3: platform-stop.json absent -> present transitions across 4 platforms
+   * - Trigger 4: stale dead-PID write locks (> 2 min) across 4 platforms
+   */
+  async scanOnce(): Promise<void> {
+    if (this.disposed) return
+    if (!this.initializedBaseline) {
+      await this.initializeBaseline()
+    }
+
+    // Trigger 2: passive tickets.json check (mtime-gated)
+    const ticketsPath = this.getTicketsFilePath()
+    try {
+      const stat = await fs.stat(ticketsPath)
+      if (stat.mtimeMs !== this.lastTicketsMtimeMs) {
+        this.lastTicketsMtimeMs = stat.mtimeMs
+        const raw = await fs.readFile(ticketsPath, 'utf8')
+        const tickets = extractTicketsFromJson(JSON.parse(raw) as unknown)
+        for (const t of tickets) {
+          if (t.status !== 'failed' && t.status !== 'error') continue
+          if (this.seenFailedTicketIds.has(t.id)) continue
+          this.seenFailedTicketIds.add(t.id)
+          // Strictly skip historical failures whose timestamp is <= startup time
+          if (t.updatedAtMs > 0 && t.updatedAtMs <= this.startedAtMs) {
+            continue
+          }
+          const code = t.errorCode || 'BOT_TASK_FAILED'
+          if (isBenignNonFaultError(code, code)) continue
+          await this.reportAuto({
+            severity: 'p1',
+            category: 'bot_task_failed',
+            platform: null,
+            errorCode: code,
+            summary: `Bot 任务执行失败 (${code})`
+          })
+        }
+      }
+    } catch {
+      // Missing or invalid tickets.json is non-fatal
+    }
+
+    // Trigger 3 & Trigger 4: platform-stop transitions + stale dead-PID locks
+    for (const plat of ALL_PLATFORMS) {
+      const stop = await this.inspectPlatformStop(plat)
+      const wasPresent = this.platformStopPresent.get(plat) ?? false
+      this.platformStopPresent.set(plat, stop.present)
+      if (!wasPresent && stop.present) {
+        await this.reportAuto({
+          severity: stop.severity,
+          category: 'platform_stop',
+          platform: plat,
+          errorCode: stop.code || 'PLATFORM_STOPPED',
+          summary: stop.isSessionExpiryOnly
+            ? `平台 ${plat} 因会话反复失效触发停止锁 (${stop.code || 'SESSION_INVALID'})`
+            : `平台 ${plat} 触发风控暂停保护 (${stop.code || 'PLATFORM_STOPPED'})`
+        })
+      }
+
+      const locks = await this.inspectPlatformLocks(plat)
+      if (locks.staleLockFiles.length > 0) {
+        await this.reportAuto({
+          severity: 'p1',
+          category: 'write_lock_stuck',
+          platform: plat,
+          errorCode: 'STALE_WRITE_LOCK',
+          summary: `平台 ${plat} 检测到残留死锁文件 (${locks.staleLockFiles.join(', ')})`
+        })
+      }
+    }
+  }
+
+  start(): void {
+    if (this.disposed || this.pollTimer) return
+    void this.initializeBaseline().catch(() => undefined)
+    if (this.pollIntervalMs > 0) {
+      this.pollTimer = setInterval(() => {
+        void this.scanOnce().catch((err) => {
+          this.logger?.warn?.(
+            `[incident-reporter] passive scan error: ${err instanceof Error ? err.message : String(err)}`
+          )
+        })
+      }, this.pollIntervalMs)
+      this.pollTimer.unref?.()
+    }
+  }
+
+  dispose(): void {
+    this.disposed = true
+    if (this.pollTimer) {
+      clearInterval(this.pollTimer)
+      this.pollTimer = null
+    }
+  }
+}

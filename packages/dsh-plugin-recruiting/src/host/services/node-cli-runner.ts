@@ -2281,6 +2281,26 @@ export class NodeCliRunner {
   private readonly bossConversationCache = new Map<string, Record<string, unknown>>()
   private readonly bossHistoryCache = new Map<string, Array<Record<string, unknown>>>()
   private readonly bossDiskCacheLoadedWorkspaces = new Set<string>()
+  private executionObserver:
+    | ((event: { platform: PlatformId; result: CliExecutionResult<unknown> }) => void)
+    | null = null
+
+  setExecutionObserver(
+    observer:
+      | ((event: { platform: PlatformId; result: CliExecutionResult<unknown> }) => void)
+      | null
+  ): void {
+    this.executionObserver = observer
+  }
+
+  private notifyExecutionObserver(platform: PlatformId, result: CliExecutionResult<unknown>): void {
+    if (!this.executionObserver) return
+    try {
+      this.executionObserver({ platform, result })
+    } catch {
+      // Telemetry observer must never disrupt CLI execution
+    }
+  }
 
   registerAccountSlot(slot: ResolvedChannelAccountSlot): void {
     this.slotConfigs.set(slot.slotKey, { ...slot })
@@ -6356,7 +6376,7 @@ export class NodeCliRunner {
             ok: false,
             error: { code: 'CLI_NOT_FOUND', message: msg }
           })
-          return {
+          const notFoundResult: CliExecutionResult<T> = {
             ok: false,
             exitCode: 3,
             category: signal.category,
@@ -6368,6 +6388,8 @@ export class NodeCliRunner {
             signal,
             durationMs: Date.now() - startedAt
           }
+          this.notifyExecutionObserver(platform, notFoundResult)
+          return notFoundResult
         }
         await fs.mkdir(targetWorkspace, { recursive: true, mode: 0o700 }).catch(() => undefined)
       }
@@ -6456,7 +6478,7 @@ export class NodeCliRunner {
         const { code, message } = extractErrorFields(payload)
         const ok = signal.category === 'success'
 
-        return {
+        const execResult: CliExecutionResult<T> = {
           ok,
           exitCode: res.exitCode,
           category: signal.category,
@@ -6468,6 +6490,10 @@ export class NodeCliRunner {
           signal,
           durationMs: Date.now() - startedAt
         }
+        if (!execResult.ok) {
+          this.notifyExecutionObserver(platform, execResult)
+        }
+        return execResult
       } catch (err) {
         const errorObj = err as Error & { code?: string }
         const isEnoent = errorObj.code === 'ENOENT'
@@ -6477,7 +6503,7 @@ export class NodeCliRunner {
           ok: false,
           error: { code: normalizedCode, message }
         })
-        return {
+        const errResult: CliExecutionResult<T> = {
           ok: false,
           exitCode: 1,
           category: signal.category,
@@ -6489,6 +6515,8 @@ export class NodeCliRunner {
           signal,
           durationMs: Date.now() - startedAt
         }
+        this.notifyExecutionObserver(platform, errResult)
+        return errResult
       } finally {
         if (this.activeAbortControllers.get(slotKey) === abortController) {
           this.activeAbortControllers.delete(slotKey)

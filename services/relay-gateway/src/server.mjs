@@ -13,6 +13,12 @@ const appUpdateTicketSecret = process.env.APP_UPDATE_TICKET_SECRET || '';
 const appUpdatePublicBaseUrl = process.env.APP_UPDATE_PUBLIC_BASE_URL || '';
 const zhiyuMobileSsoSecret = process.env.ZHIYU_MOBILE_SSO_SECRET || '';
 const zhiyuMobileSsoUrl = process.env.ZHIYU_MOBILE_SSO_URL || '';
+const incidentWebhookUrl = process.env.ORCA_INCIDENT_WEBHOOK_URL || '';
+const incidentAdminToken = process.env.INCIDENT_ADMIN_TOKEN || '';
+const hostOfflineGraceMs = process.env.INCIDENT_HOST_OFFLINE_GRACE_MS !== undefined
+  ? Number(process.env.INCIDENT_HOST_OFFLINE_GRACE_MS)
+  : undefined;
+const incidentActiveHours = process.env.INCIDENT_ACTIVE_HOURS || undefined;
 
 const oneid = process.env.ONEID_CLIENT_SECRET
   ? {
@@ -33,12 +39,16 @@ const gw = createGateway({
   appReleasesDir,
   appUpdateTicketSecret: appUpdateTicketSecret || null,
   appUpdatePublicBaseUrl: appUpdatePublicBaseUrl || null,
+  incidentWebhookUrl,
+  incidentAdminToken,
+  ...(hostOfflineGraceMs !== undefined ? { hostOfflineGraceMs } : {}),
+  ...(incidentActiveHours !== undefined ? { incidentActiveHours } : {}),
   maxBodyBytes,
   rateLimitPerMin,
   maxStreamsPerHost,
 });
 await gw.listen(port, host);
-console.log(`[gateway] listening on http://${host}:${port} (db=${dbPath}, oneid=${Boolean(oneid)}, releasesDir=${appReleasesDir || 'none'})`);
+console.log(`[gateway] listening on http://${host}:${port} (db=${dbPath}, oneid=${Boolean(oneid)}, releasesDir=${appReleasesDir || 'none'}, incidentsWebhook=${Boolean(incidentWebhookUrl)})`);
 
 const shutdown = async () => {
   console.log('[gateway] shutting down...');

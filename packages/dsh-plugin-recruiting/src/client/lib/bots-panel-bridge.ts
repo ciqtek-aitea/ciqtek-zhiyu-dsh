@@ -14,6 +14,7 @@ import { BeisenConnectionsPanel } from '../components/BeisenConnectionsPanel.js'
 import { ChannelBrowserTab } from '../components/ChannelBrowserTab.js'
 import { CommissionConnectionsPanel } from '../components/CommissionConnectionsPanel.js'
 import { CommissionPlatformTab } from '../components/CommissionPlatformTab.js'
+import { IncidentReportModal } from '../components/IncidentReportModal.js'
 import { MobileRelaySettingsCard } from '../components/MobileRelaySettingsCard.js'
 import { RecruitingReviewTab } from '../components/RecruitingReviewTab.js'
 import { ZhiyuPlatformTab } from '../components/ZhiyuPlatformTab.js'
@@ -34,6 +35,8 @@ export const BOTS_SUMMARY_TOGGLE_ATTR = 'data-dsh-bots-recruiting-summary-toggle
 export const BOTS_SUMMARY_SETTING_ATTR = 'data-dsh-bots-recruiting-summary-setting'
 export const BOTS_MOBILE_RELAY_SETTING_ATTR = 'data-dsh-bots-recruiting-mobile-relay'
 export const BOTS_CLI_UPDATE_ATTR = 'data-dsh-bots-recruiting-cli-update'
+export const BOTS_INCIDENT_REPORT_ATTR = 'data-dsh-bots-recruiting-incident-report'
+export const BOTS_INCIDENT_MODAL_ATTR = 'data-dsh-bots-recruiting-incident-modal'
 export const BOTS_COMMISSION_HEADER_ATTR = 'data-dsh-bots-commission-header-status'
 export const BOTS_COMMISSION_CONNECTIONS_ATTR = 'data-dsh-bots-commission-connections'
 export const BOTS_COMMISSION_TEMPLATE_ATTR = 'data-dsh-bots-commission-template-chip'
@@ -971,6 +974,10 @@ export function installBotsPanelCalibrationBridge(
   let cliUpdateButton: HTMLButtonElement | null = null
   let cliUpdating = false
   let cliStatusHint = '更新四平台 CLI'
+  let incidentReportButton: HTMLButtonElement | null = null
+  let incidentModalHost: HTMLDivElement | null = null
+  let incidentModalRoot: Root | null = null
+  let incidentModalOpen = false
   let commissionHeaderButton: HTMLButtonElement | null = null
   let commissionPlatformDot: HTMLSpanElement | null = null
   let commissionHorizonDot: HTMLSpanElement | null = null
@@ -2118,6 +2125,19 @@ export function installBotsPanelCalibrationBridge(
     summarySettingButton = null
     cliUpdateButton?.remove()
     cliUpdateButton = null
+    incidentReportButton?.remove()
+    incidentReportButton = null
+    if (incidentModalRoot) {
+      try {
+        incidentModalRoot.unmount()
+      } catch {
+        // Ignore React unmount errors during host teardown
+      }
+      incidentModalRoot = null
+    }
+    incidentModalHost?.remove()
+    incidentModalHost = null
+    incidentModalOpen = false
     commissionHeaderButton?.remove()
     commissionHeaderButton = null
     commissionPlatformDot = null
@@ -2330,6 +2350,94 @@ export function installBotsPanelCalibrationBridge(
     refreshCliBtnMeta()
     updateMoreToggleUi()
 
+    // 2c. Compact one-click「报障反馈」utility entry in sidebar footer (always reachable, zero clutter)
+    const syncIncidentModalTheme = (hostEl: HTMLDivElement) => {
+      try {
+        const bg = window.getComputedStyle?.(panel)?.backgroundColor ?? ''
+        const m = bg.match(/rgba?\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)/)
+        if (m) {
+          const lum = 0.299 * Number(m[1]) + 0.587 * Number(m[2]) + 0.114 * Number(m[3])
+          hostEl.setAttribute('data-theme', lum < 128 ? 'dark' : 'light')
+        }
+      } catch {
+        // Ignore computed style errors in jsdom
+      }
+    }
+
+    const renderIncidentModal = (open: boolean) => {
+      incidentModalOpen = open
+      if (!open && !incidentModalRoot) return
+      if (!incidentModalHost) {
+        const modalHost = document.createElement('div')
+        modalHost.setAttribute(BOTS_INCIDENT_MODAL_ATTR, 'true')
+        modalHost.className = 'dsh-recruiting-root'
+        syncIncidentModalTheme(modalHost)
+        panel.append(modalHost)
+        incidentModalHost = modalHost
+        incidentModalRoot = createRoot(modalHost)
+      } else {
+        syncIncidentModalTheme(incidentModalHost)
+      }
+      incidentModalRoot?.render(
+        createElement(IncidentReportModal, {
+          open: incidentModalOpen,
+          apiClient: options.apiClient,
+          onClose: () => renderIncidentModal(false)
+        })
+      )
+    }
+
+    const incidentBtn = document.createElement('button')
+    incidentBtn.type = 'button'
+    incidentBtn.className = 'dshb-row'
+    incidentBtn.setAttribute(BOTS_INCIDENT_REPORT_ATTR, 'true')
+    incidentBtn.setAttribute('aria-label', '报障反馈')
+    incidentBtn.style.gridColumn = '1 / -1'
+    incidentBtn.style.order = '18'
+    incidentBtn.style.padding = '4px 8px'
+    incidentBtn.style.minHeight = '26px'
+    incidentBtn.style.fontSize = '11px'
+    incidentBtn.style.color = 'var(--dshb-muted, #8a909b)'
+    incidentBtn.style.display = 'flex'
+    incidentBtn.style.alignItems = 'center'
+    incidentBtn.style.gap = '6px'
+    incidentBtn.title = '遇到卡顿、登录或发消息异常？一键脱敏反馈给技术支持'
+    const incidentIconWrap = document.createElement('span')
+    incidentIconWrap.style.display = 'inline-flex'
+    incidentIconWrap.style.flex = 'none'
+    const ns = 'http://www.w3.org/2000/svg'
+    const lifeSvg = document.createElementNS(ns, 'svg')
+    lifeSvg.setAttribute('width', '13')
+    lifeSvg.setAttribute('height', '13')
+    lifeSvg.setAttribute('viewBox', '0 0 24 24')
+    lifeSvg.setAttribute('fill', 'none')
+    lifeSvg.setAttribute('stroke', 'currentColor')
+    lifeSvg.setAttribute('stroke-width', '1.8')
+    lifeSvg.setAttribute('stroke-linecap', 'round')
+    lifeSvg.setAttribute('stroke-linejoin', 'round')
+    lifeSvg.setAttribute('aria-hidden', 'true')
+    const cOuter = document.createElementNS(ns, 'circle')
+    cOuter.setAttribute('cx', '12')
+    cOuter.setAttribute('cy', '12')
+    cOuter.setAttribute('r', '9')
+    const cInner = document.createElementNS(ns, 'circle')
+    cInner.setAttribute('cx', '12')
+    cInner.setAttribute('cy', '12')
+    cInner.setAttribute('r', '3.5')
+    const l1 = document.createElementNS(ns, 'path')
+    l1.setAttribute('d', 'm4.93 4.93 4.24 4.24M14.83 14.83l4.24 4.24M14.83 9.17l4.24-4.24M4.93 19.07l4.24-4.24')
+    lifeSvg.append(cOuter, cInner, l1)
+    incidentIconWrap.append(lifeSvg)
+    const incidentLabel = document.createElement('span')
+    incidentLabel.textContent = '报障反馈'
+    incidentBtn.append(incidentIconWrap, incidentLabel)
+    incidentBtn.addEventListener('click', (ev) => {
+      ev.stopPropagation()
+      renderIncidentModal(true)
+    })
+    nav.append(incidentBtn)
+    incidentReportButton = incidentBtn
+
     // 3. Right-pane embedded Recruiting Suite overlay (zero React conflict with BotsPanel)
     const computedPos = window.getComputedStyle?.(contentPane)?.position
     if (!computedPos || computedPos === 'static') {
@@ -2428,6 +2536,12 @@ export function installBotsPanelCalibrationBridge(
       if (cliUpdateButton && (target === cliUpdateButton || cliUpdateButton.contains(target))) {
         return
       }
+      if (
+        incidentReportButton &&
+        (target === incidentReportButton || incidentReportButton.contains(target))
+      ) {
+        return
+      }
       for (const btn of tileButtons.values()) {
         if (target === btn || btn.contains(target)) return
       }
@@ -2496,7 +2610,7 @@ export function installBotsPanelCalibrationBridge(
     if (!el) return false
     return Boolean(
       el.closest(
-        `[${BOTS_SUMMARY_TOGGLE_ATTR}], [${BOTS_SUMMARY_SETTING_ATTR}], [${BOTS_MOBILE_RELAY_SETTING_ATTR}], [${BOTS_MORE_TOGGLE_ATTR}], [${BOTS_CLI_UPDATE_ATTR}], [${BOTS_CALIBRATION_PANE_ATTR}], [${BOTS_COMMISSION_HEADER_ATTR}], [${BOTS_COMMISSION_CONNECTIONS_ATTR}], [${BOTS_COMMISSION_TEMPLATE_ATTR}], [${BOTS_BEISEN_HEADER_ATTR}], [${BOTS_BEISEN_CONNECTIONS_ATTR}]`
+        `[${BOTS_SUMMARY_TOGGLE_ATTR}], [${BOTS_SUMMARY_SETTING_ATTR}], [${BOTS_MOBILE_RELAY_SETTING_ATTR}], [${BOTS_MORE_TOGGLE_ATTR}], [${BOTS_CLI_UPDATE_ATTR}], [${BOTS_INCIDENT_REPORT_ATTR}], [${BOTS_INCIDENT_MODAL_ATTR}], [${BOTS_CALIBRATION_PANE_ATTR}], [${BOTS_COMMISSION_HEADER_ATTR}], [${BOTS_COMMISSION_CONNECTIONS_ATTR}], [${BOTS_COMMISSION_TEMPLATE_ATTR}], [${BOTS_BEISEN_HEADER_ATTR}], [${BOTS_BEISEN_CONNECTIONS_ATTR}]`
       )
     )
   }
