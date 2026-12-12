@@ -14,6 +14,7 @@ import {
   formatOneIdShort,
   platformDisplayLabel,
   platformShortLabel,
+  resolveManualPushFileSourceKind,
   type PushRoundGroup
 } from '../lib/review-utils.js'
 
@@ -848,55 +849,102 @@ export function PushPreviewModal({
             </div>
           )}
 
-          <div>
-            <div className="mb-1.5 flex items-center justify-between text-[11px] font-semibold tracking-wide text-text-muted uppercase">
-              <span>1. 待推送候选人清单（均已通过本人原件 SHA-256 核验）</span>
-              <span className="font-mono tabular-nums normal-case">{candidates.length} 人</span>
-            </div>
-            <div className="overflow-hidden rounded-md border border-border-default">
-              <table className="w-full border-collapse text-left text-[12px]">
-                <thead className="bg-bg-subtle text-[11px] text-text-muted">
-                  <tr>
-                    <th className="border-b border-border-subtle px-2.5 py-1.5">候选人</th>
-                    <th className="border-b border-border-subtle px-2.5 py-1.5">渠道</th>
-                    <th className="border-b border-border-subtle px-2.5 py-1.5">本人原件核验</th>
-                    <th className="border-b border-border-subtle px-2.5 py-1.5">推荐理由预览</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {candidates.map((c) => (
-                    <tr key={c.uid} className="border-b border-border-subtle last:border-b-0">
-                      <td className="px-2.5 py-2 whitespace-nowrap">
-                        <strong>{c.name}</strong> ·{' '}
-                        {c.score <= 0 && c.evidence.length === 0 ? (
-                          <span className="rounded bg-bg-inset px-1.5 py-0.5 text-[10.5px] text-text-secondary">
-                            原件直推
-                          </span>
-                        ) : (
-                          <span className="font-mono tabular-nums">{c.score}分</span>
-                        )}
-                      </td>
-                      <td className="px-2.5 py-2">
-                        <span className="rounded border border-border-subtle bg-bg-inset px-1 py-0.5 text-[10px]">
-                          {platformShortLabel(c.platform ?? platform)}
-                        </span>
-                      </td>
-                      <td className="px-2.5 py-2">
-                        <span className="font-mono rounded bg-status-success-bg px-1.5 py-0.5 text-[10.5px] text-status-success">
-                          ✓ {c.attachment.sha256?.slice(0, 8)}
-                        </span>
-                      </td>
-                      <td className="max-w-[240px] truncate px-2.5 py-2 text-text-secondary">
-                        {c.draftReason?.trim() ||
-                          c.calibrationNote?.trim() ||
-                          'HR 已审阅本人附件原件并确认直推知遇'}
-                      </td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
-          </div>
+          {(() => {
+            const officialExportCount = candidates.filter(
+              (c) => resolveManualPushFileSourceKind(c) === 'platform_online_export'
+            ).length
+            return (
+              <div>
+                {officialExportCount > 0 && (
+                  <div
+                    data-testid="push-modal-official-export-disclosure"
+                    className="mb-2 rounded-md border border-status-warning-border bg-status-warning-bg px-3 py-2 text-[11.5px] text-status-warning"
+                  >
+                    <strong>文件来源明确声明：</strong>
+                    本次推送包含 {officialExportCount}{' '}
+                    位使用「<strong>智联官方 PDF（非候选人本人上传附件）</strong>」的候选人；系统将在知遇批次报告与候选人推荐理由中明确标明来源，绝不冒充本人附件原件。
+                  </div>
+                )}
+                <div className="mb-1.5 flex items-center justify-between text-[11px] font-semibold tracking-wide text-text-muted uppercase">
+                  <span>
+                    {officialExportCount > 0
+                      ? '1. 待推送候选人清单（本人原件 / 智联官方 PDF，均已核 SHA-256）'
+                      : '1. 待推送候选人清单（均已通过本人原件 SHA-256 核验）'}
+                  </span>
+                  <span className="font-mono tabular-nums normal-case">{candidates.length} 人</span>
+                </div>
+                <div className="overflow-hidden rounded-md border border-border-default">
+                  <table className="w-full border-collapse text-left text-[12px]">
+                    <thead className="bg-bg-subtle text-[11px] text-text-muted">
+                      <tr>
+                        <th className="border-b border-border-subtle px-2.5 py-1.5">候选人</th>
+                        <th className="border-b border-border-subtle px-2.5 py-1.5">渠道</th>
+                        <th className="border-b border-border-subtle px-2.5 py-1.5">
+                          {officialExportCount > 0 ? '文件来源与核验' : '本人原件核验'}
+                        </th>
+                        <th className="border-b border-border-subtle px-2.5 py-1.5">推荐理由预览</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {candidates.map((c) => {
+                        const sourceKind = resolveManualPushFileSourceKind(c)
+                        const isOfficialExport = sourceKind === 'platform_online_export'
+                        const displaySha = isOfficialExport
+                          ? c.onlineResumeExport?.sha256?.slice(0, 8)
+                          : c.attachment.sha256?.slice(0, 8)
+                        return (
+                          <tr key={c.uid} className="border-b border-border-subtle last:border-b-0">
+                            <td className="px-2.5 py-2 whitespace-nowrap">
+                              <strong>{c.name}</strong> ·{' '}
+                              {c.score <= 0 && c.evidence.length === 0 ? (
+                                <span className="rounded bg-bg-inset px-1.5 py-0.5 text-[10.5px] text-text-secondary">
+                                  {isOfficialExport ? '官方PDF直推' : '原件直推'}
+                                </span>
+                              ) : (
+                                <span className="font-mono tabular-nums">{c.score}分</span>
+                              )}
+                            </td>
+                            <td className="px-2.5 py-2">
+                              <span className="rounded border border-border-subtle bg-bg-inset px-1 py-0.5 text-[10px]">
+                                {platformShortLabel(c.platform ?? platform)}
+                              </span>
+                            </td>
+                            <td className="px-2.5 py-2">
+                              {isOfficialExport ? (
+                                <div className="flex flex-col items-start gap-0.5">
+                                  <span
+                                    data-testid="push-source-badge-official-export"
+                                    className="font-mono rounded border border-status-warning-border bg-status-warning-bg px-1.5 py-0.5 text-[10.5px] text-status-warning"
+                                  >
+                                    智联官方 PDF · {displaySha || '已核'}
+                                  </span>
+                                  <span className="text-[10px] text-text-muted">非本人上传附件</span>
+                                </div>
+                              ) : (
+                                <span
+                                  data-testid="push-source-badge-original"
+                                  className="font-mono rounded bg-status-success-bg px-1.5 py-0.5 text-[10.5px] text-status-success"
+                                >
+                                  ✓ 本人原件 · {displaySha}
+                                </span>
+                              )}
+                            </td>
+                            <td className="max-w-[240px] truncate px-2.5 py-2 text-text-secondary">
+                              {c.draftReason?.trim() ||
+                                c.calibrationNote?.trim() ||
+                                (isOfficialExport
+                                  ? 'HR 已审阅智联官方导出 PDF 并确认手动直推知遇（非本人上传附件）'
+                                  : 'HR 已审阅本人附件原件并确认直推知遇')}
+                            </td>
+                          </tr>
+                        )
+                      })}
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+            )
+          })()}
 
           {/* A2: Multi-Reviewer Selection with Pinned Selected Chips Bar */}
           <ZhiyuReviewerMultiPicker

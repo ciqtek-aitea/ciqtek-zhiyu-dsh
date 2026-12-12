@@ -1448,11 +1448,15 @@ export function createRecruitingHttpRouter(
               '该候选人尚未归档官方导出的在线简历文件，可点击「导出在线简历」按需生成。'
             )
           }
+          const wantInline =
+            query.disposition === 'inline' && resolvedExport.mimeType === 'application/pdf'
           return {
             status: 200,
             headers: {
               'content-type': resolvedExport.mimeType,
-              'content-disposition': buildAttachmentContentDisposition(resolvedExport.filename),
+              'content-disposition': wantInline
+                ? buildInlineContentDisposition(resolvedExport.filename)
+                : buildAttachmentContentDisposition(resolvedExport.filename),
               'cache-control': 'private, no-store',
               'x-content-type-options': 'nosniff',
               ...(resolvedExport.sha256 ? { 'x-attachment-sha256': resolvedExport.sha256 } : {})
@@ -1462,28 +1466,202 @@ export function createRecruitingHttpRouter(
           }
         }
 
-        // 15d. POST /api/recruiting/talent-pool/:uid/export-online-resume (on-demand Liepin official Word/PDF export)
+        // 15d. POST /api/recruiting/talent-pool/:uid/export-online-resume (on-demand Liepin / Zhilian official export)
         const talentTriggerExportMatch =
           /^\/api\/recruiting\/talent-pool\/([^/]+)\/export-online-resume$/.exec(cleanPath)
         if (method === 'POST' && talentTriggerExportMatch) {
           const uid = decodeURIComponent(talentTriggerExportMatch[1])
           const body = exportOnlineResumeBodySchema.parse(req.body ?? {})
-          const requestedFormat: LiepinOnlineExportFormat =
-            body.format ?? DEFAULT_LIEPIN_ONLINE_EXPORT_FORMAT
           const detail = await talentPoolStore.getTalentPoolCandidate(uid)
           if (!detail) {
             return jsonError(404, 'TALENT_NOT_FOUND', `留痕人才库中未找到候选人：${uid}`)
           }
-          if (detail.profile.platform !== 'liepin') {
+          const targetPlatform = detail.profile.platform
+          if (targetPlatform !== 'liepin' && targetPlatform !== 'zhilian') {
             return jsonError(
               400,
               'ONLINE_EXPORT_PLATFORM_UNSUPPORTED',
-              '当前仅猎聘支持官方在线简历 PDF/Word 旁路导出。'
+              '当前仅智联招聘与猎聘支持官方在线简历旁路导出。'
             )
           }
           if (!deps.cliRunner) {
             return jsonError(503, 'CLI_RUNNER_UNAVAILABLE', '当前宿主未启用平台 CLI 运行器。')
           }
+
+          if (targetPlatform === 'zhilian') {
+            const slots = await configStore.listPlatformAccountSlots('zhilian').catch(() => [])
+            const matchedSlot =
+              (detail.profile.accountId
+                ? slots.find((s) => s.accountId === detail.profile.accountId)
+                : undefined) ??
+              slots.find((s) => s.isDefault) ??
+              slots[0] ??
+              null
+            const workspaceDir = matchedSlot?.workspaceDir || configStore.getHrWorkspace()
+
+            const asObj = (v: unknown): Record<string, unknown> | null =>
+              v && typeof v === 'object' && !Array.isArray(v) ? (v as Record<string, unknown>) : null
+            const pickStr = (obj: Record<string, unknown> | null, keys: readonly string[]): string | undefined => {
+              if (!obj) return undefined
+              for (const k of keys) {
+                const val = obj[k]
+                if (typeof val === 'string' && val.trim()) return val.trim()
+              }
+              return undefined
+            }
+            const origVo = asObj(detail.originalResume?.resumeDetailVo)
+            const origReqBody = asObj(asObj(origVo?.request)?.body)
+            const origRespData = asObj(asObj(origVo?.response)?.data)
+            const origRespCand = asObj(origRespData?.candidate)
+            const origRespJob = asObj(origRespData?.job)
+            const origRespResume = asObj(origRespData?.resume)
+            const zlMeta = detail.profile.contactMeta?.zhilian
+            const rawLatestJobKey = detail.profile.latestJobKey?.trim() || ''
+
+            let jobNumber =
+              pickStr(origReqBody, ['jobNumber']) ||
+              pickStr(origRespCand, ['jobNumber']) ||
+              pickStr(origRespJob, ['jobNumber']) ||
+              zlMeta?.jobNumber?.trim() ||
+              detail.originalResume?.jobId?.trim() ||
+              detail.profile.contactMeta?.jobId?.trim() ||
+              (rawLatestJobKey && !rawLatestJobKey.includes(':') ? rawLatestJobKey : undefined)
+            let resumeNumber =
+              pickStr(origReqBody, ['resumeNumber']) ||
+              pickStr(origRespResume, ['resumeNumber', 'number']) ||
+              zlMeta?.resumeNumber?.trim() ||
+              detail.originalResume?.resumeId?.trim() ||
+              detail.profile.resumeId?.trim() ||
+              detail.profile.candidateRef?.trim() ||
+              undefined
+            let resumeLanguage: string | number =
+              (typeof origReqBody?.resumeLanguage === 'string' && origReqBody.resumeLanguage.trim()) ||
+              (typeof origReqBody?.resumeLanguage === 'number' ? origReqBody.resumeLanguage : null) ||
+              (typeof origRespResume?.language === 'number' || typeof origRespResume?.language === 'string'
+                ? origRespResume.language
+                : null) ||
+              '1'
+
+            if ((!jobNumber || !resumeNumber) && typeof deps.cliRunner.lookupZhilianResumeRouteHint === 'function') {
+              const cached = await deps.cliRunner
+                .lookupZhilianResumeRouteHint({
+                  hints: [
+                    detail.profile.uid,
+                    zlMeta?.resumeNumber,
+                    zlMeta?.userId,
+                    detail.profile.candidateRef,
+                    detail.profile.resumeId
+                  ],
+                  workspaceDir
+                })
+                .catch(() => null)
+              if (!jobNumber && cached?.jobNumber) jobNumber = cached.jobNumber
+              if (!resumeNumber && cached?.resumeNumber) resumeNumber = cached.resumeNumber
+              if (cached?.resumeLanguage) resumeLanguage = cached.resumeLanguage
+            }
+
+            if (!jobNumber || !resumeNumber) {
+              return jsonError(
+                400,
+                'ONLINE_EXPORT_ROUTE_MISSING',
+                '该智联候选人缺少可核实的 jobNumber 或 resumeNumber，无法导出智联官方 PDF。'
+              )
+            }
+
+            const runExport = () =>
+              deps.cliRunner!.exportZhilianOnlineResume({
+                jobNumber,
+                resumeNumber,
+                resumeLanguage,
+                enterScene: 'RECOMMEND_TAB',
+                format: 'pdf',
+                workspaceDir
+              })
+            const cliRes =
+              matchedSlot && typeof deps.cliRunner.runWithAccountSlot === 'function'
+                ? await deps.cliRunner.runWithAccountSlot(matchedSlot, runExport)
+                : await runExport()
+            if (!cliRes.ok || !cliRes.data) {
+              const code = cliRes.errorCode || 'ONLINE_EXPORT_FAILED'
+              const status =
+                code === 'ZHILIAN_ONLINE_EXPORT_UNAVAILABLE' || code === 'ZHILIAN_PLATFORM_PAUSED'
+                  ? 409
+                  : 502
+              return jsonError(
+                status,
+                code,
+                cliRes.errorMessage || '导出智联官方 PDF 失败，请确认智联登录态正常后重试。'
+              )
+            }
+            const rootData = cliRes.data as Record<string, unknown>
+            const nestedData =
+              rootData.data && typeof rootData.data === 'object' && !Array.isArray(rootData.data)
+                ? (rootData.data as Record<string, unknown>)
+                : rootData
+            const rawFilePath =
+              (typeof nestedData.file === 'string' && nestedData.file.trim()) ||
+              (typeof nestedData.saved === 'string' && nestedData.saved.trim()) ||
+              (typeof nestedData.savedPath === 'string' && nestedData.savedPath.trim()) ||
+              (typeof nestedData.outputFile === 'string' && nestedData.outputFile.trim()) ||
+              (typeof rootData.file === 'string' && rootData.file.trim()) ||
+              (typeof rootData.saved === 'string' && rootData.saved.trim()) ||
+              (typeof rootData.savedPath === 'string' && rootData.savedPath.trim()) ||
+              (typeof rootData.outputFile === 'string' && rootData.outputFile.trim()) ||
+              ''
+            if (!rawFilePath) {
+              return jsonError(502, 'ONLINE_EXPORT_FILE_MISSING', '智联导出回执缺少有效本地文件路径。')
+            }
+            const resolvedLocalPath = path.isAbsolute(rawFilePath)
+              ? rawFilePath
+              : path.resolve(workspaceDir, rawFilePath)
+            const suggestedFilename =
+              (typeof nestedData.suggestedFilename === 'string' &&
+                nestedData.suggestedFilename.trim()) ||
+              (typeof nestedData.filename === 'string' && nestedData.filename.trim()) ||
+              path.basename(resolvedLocalPath)
+            const probe = await extractLocalAttachmentText({
+              filePath: resolvedLocalPath,
+              filename: suggestedFilename,
+              mimeType: 'application/pdf',
+              maxChars: 16_000
+            }).catch(() => null)
+            const compactProbe = probe?.text ? probe.text.replace(/[\s\u00a0-]+/g, '') : ''
+            const containsContactInfo =
+              probe?.text && probe.text.trim()
+                ? /(?<!\d)1[3-9]\d{9}(?!\d)/.test(compactProbe) ||
+                  /[^\s@*]+@[^\s@*]+\.[a-zA-Z]{2,}/.test(probe.text)
+                : null
+            const archivedExport = await talentPoolStore.archiveOnlineResumeExport({
+              platform: 'zhilian',
+              uid: detail.profile.uid,
+              localPath: resolvedLocalPath,
+              format: 'pdf',
+              source: 'zhilian_official_save_local',
+              filename: suggestedFilename,
+              sourceResumeSha256:
+                detail.originalResume?.responseSha256 ??
+                detail.profile.originalResumeSha256 ??
+                null,
+              containsContactInfo,
+              accountId: detail.profile.accountId ?? matchedSlot?.accountId ?? null,
+              accountLabel: detail.profile.accountLabel ?? matchedSlot?.label ?? null
+            })
+            captureBatchStore.notifyExternalChange('zhilian')
+            const onlineExportContactUrls = await talentPoolStore
+              .extractArchivedZhilianOnlineExportContactUrls(archivedExport.uid)
+              .catch(() => [])
+            return jsonOk({
+              ok: true,
+              data: {
+                uid: archivedExport.uid,
+                onlineResumeExport: archivedExport.onlineResumeExport,
+                ...(onlineExportContactUrls.length > 0 ? { onlineExportContactUrls } : {})
+              }
+            })
+          }
+
+          const requestedFormat: LiepinOnlineExportFormat =
+            body.format ?? DEFAULT_LIEPIN_ONLINE_EXPORT_FORMAT
           const candidateRef = detail.profile.candidateRef?.trim() || undefined
           const resumeId =
             detail.originalResume?.resumeId?.trim() ||
@@ -1618,7 +1796,24 @@ export function createRecruitingHttpRouter(
           if (!detail) {
             return jsonError(404, 'TALENT_NOT_FOUND', `留痕人才库中未找到候选人：${uid}`)
           }
-          return jsonOk({ ok: true, data: detail })
+          let responseDetail = detail
+          if (
+            detail.profile.platform === 'zhilian' &&
+            detail.profile.onlineResumeExport?.kind === 'platform_online_export' &&
+            detail.profile.onlineResumeExport.verified === true &&
+            detail.profile.onlineResumeExport.format === 'pdf'
+          ) {
+            const contactUrls = await talentPoolStore
+              .extractArchivedZhilianOnlineExportContactUrls(detail.profile.uid)
+              .catch(() => [])
+            if (contactUrls.length > 0) {
+              responseDetail = {
+                ...detail,
+                onlineExportContactUrls: contactUrls
+              }
+            }
+          }
+          return jsonOk({ ok: true, data: responseDetail })
         }
 
         // 17. POST /api/recruiting/zhiyu/push

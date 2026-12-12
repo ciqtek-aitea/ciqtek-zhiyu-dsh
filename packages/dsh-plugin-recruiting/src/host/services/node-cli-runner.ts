@@ -7437,6 +7437,50 @@ export class NodeCliRunner {
     })
   }
 
+  /**
+   * Invokes `recruit-zhilian export-online-resume` (read-only, 0 quota) to download Zhilian's official
+   * online-resume PDF via `resume/createExportTask` -> `resume/saveLocal/getFile` -> `encryptedstorage-storage.zhaopin.com`.
+   */
+  async exportZhilianOnlineResume(params: {
+    jobNumber: string
+    resumeNumber: string
+    resumeLanguage?: string | number
+    enterScene?: 'RECOMMEND_TAB' | 'IM_SESSION'
+    format?: 'pdf'
+    requestId?: string
+    execute?: boolean
+    workspaceDir?: string
+    signal?: AbortSignal
+  }): Promise<CliExecutionResult<Record<string, unknown>>> {
+    const jobNumber = params.jobNumber.trim()
+    const resumeNumber = params.resumeNumber.trim()
+    const resumeLanguage = String(params.resumeLanguage ?? '1').trim() || '1'
+    const enterScene = params.enterScene === 'IM_SESSION' ? 'IM_SESSION' : 'RECOMMEND_TAB'
+    const shouldExecute = params.execute !== false
+    const effectiveRequestId =
+      params.requestId?.trim() || (shouldExecute ? `zl_exp_${randomUUID()}` : undefined)
+    const args = [
+      'export-online-resume',
+      '--job-number',
+      jobNumber,
+      '--resume-number',
+      resumeNumber,
+      '--resume-language',
+      resumeLanguage,
+      '--enter-scene',
+      enterScene,
+      '--format',
+      'pdf'
+    ]
+    if (effectiveRequestId) args.push('--request-id', effectiveRequestId)
+    if (shouldExecute) args.push('--execute')
+    return this.runChannelCommand<Record<string, unknown>>('zhilian', args, {
+      workspaceDir: params.workspaceDir,
+      timeoutMs: this.resolvePlatformTimeoutMs('zhilian', 60_000),
+      signal: params.signal
+    })
+  }
+
   private async runControlledChatWrite(
     platform: PlatformId,
     subcommand: 'request-attachment' | 'send' | 'greet' | 'mark-read',

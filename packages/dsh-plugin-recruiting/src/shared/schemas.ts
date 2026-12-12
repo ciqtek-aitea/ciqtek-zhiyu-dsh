@@ -113,6 +113,28 @@ export const candidateAttachmentSchema = z.object({
 
 export const candidatePushModeSchema = z.enum(['manual', 'auto'])
 
+export const pushMaterialSourceKindSchema = z.enum([
+  'original_attachment',
+  'platform_online_export'
+])
+
+export const onlineResumeExportSourceSchema = z.enum([
+  'liepin_sphinx_generate_doc',
+  'zhilian_official_save_local'
+])
+
+export const reviewCandidateOnlineResumeExportSchema = z.object({
+  kind: z.literal('platform_online_export'),
+  format: z.enum(['pdf', 'word']),
+  verified: z.boolean(),
+  sha256: z.string().min(1).nullable(),
+  filename: z.string().min(1).nullable(),
+  sizeBytes: z.number().int().nonnegative().nullable().optional(),
+  source: onlineResumeExportSourceSchema.nullable().optional(),
+  archivedAt: z.string().nullable().optional(),
+  localPath: z.string().min(1).nullable().optional()
+})
+
 export const candidatePushStateSchema = z.object({
   status: z.enum(['not_pushed', 'pushing', 'succeeded', 'unknown', 'failed']),
   requestId: z.string().min(1).nullable(),
@@ -120,6 +142,7 @@ export const candidatePushStateSchema = z.object({
   reconciledAt: z.string().nullable().optional(),
   lastError: z.string().nullable().optional(),
   pushMode: candidatePushModeSchema.nullable().optional(),
+  fileSourceKind: pushMaterialSourceKindSchema.nullable().optional(),
   autoPushedAt: z.string().nullable().optional(),
   autoPushAttemptedAt: z.string().nullable().optional(),
   autoPushError: z.string().nullable().optional(),
@@ -291,6 +314,7 @@ export const reviewCandidateSchema = z.object({
   accountId: z.string().max(40).nullable().optional(),
   accountLabel: z.string().max(80).nullable().optional(),
   attachment: candidateAttachmentSchema,
+  onlineResumeExport: reviewCandidateOnlineResumeExportSchema.nullable().optional(),
   pushState: candidatePushStateSchema,
   sourceEvidence: z.string().optional(),
   currentTitle: z.string().optional(),
@@ -342,6 +366,7 @@ export const pushTransactionSchema = z.object({
   candidateUids: z.array(z.string().min(1)).min(1),
   reviewerIds: z.array(z.string().min(1)).min(1),
   materialIds: z.record(z.string(), z.string()),
+  materialSourceKinds: z.record(z.string(), pushMaterialSourceKindSchema).optional(),
   status: z.enum(['pending', 'pushing', 'succeeded', 'unknown', 'failed']),
   batchId: z.string().min(1).nullable(),
   locked: z.boolean(),

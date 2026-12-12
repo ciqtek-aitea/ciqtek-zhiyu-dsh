@@ -171,7 +171,7 @@ export class AutoZhiyuPushService {
     })
     const targetJobTitle = autoCfg.recommendedJobTitle?.trim() || matchedJob.jobTitle
 
-    // G2: Strategy 2 verified original attachment hard gate (NEVER online-only)
+    // G2: Strategy 2 verified original attachment hard gate (NEVER online-only or platform_online_export for ANY platform, incl. Zhilian)
     const hasVerifiedOriginal = Boolean(
       profile.attachment?.kind === 'original_attachment' &&
         profile.attachment.verified === true &&

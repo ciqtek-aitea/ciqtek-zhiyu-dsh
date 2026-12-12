@@ -4,6 +4,7 @@ import os from 'node:os'
 import type {
   CandidatePushMode,
   PlatformId,
+  PushMaterialSourceKind,
   PushTransaction,
   ReviewCandidate,
   ReviewRoundFile,
@@ -21,6 +22,8 @@ const MAX_ATTACHMENT_BYTES = 30 * 1024 * 1024 // 30MB
 const DEFAULT_TIMEOUT_MS = 60_000
 export const DEFAULT_APPEND_REVISION_REASON = '同日同轮校准台补充推送候选人'
 export const DEFAULT_AUTO_PUSH_APPEND_REVISION_REASON = '定稿岗位当日新收附件自动追加推送'
+export const ZHILIAN_OFFICIAL_EXPORT_REASON_TAG =
+  '【简历文件来源：智联官方导出 PDF（非候选人本人上传附件）】'
 
 const BEIJING_ISO_DATE_FORMATTER = new Intl.DateTimeFormat('en-CA', {
   timeZone: 'Asia/Shanghai',
@@ -163,6 +166,11 @@ export interface PushBatchParams {
   recommendedJobKey?: string
   pushMode?: CandidatePushMode
   autoPushAuthorization?: AutoPushAuthorization
+  /**
+   * Controlled manual-push-only opt-in for Zhilian official exported PDF when no candidate-uploaded
+   * original attachment exists. ALWAYS ignored/forced false when `pushMode === 'auto'` or `platform !== 'zhilian'`.
+   */
+  allowZhilianOfficialExport?: boolean
 }
 
 export interface PushBatchResult {
@@ -334,6 +342,108 @@ export async function validateAndReadOriginalAttachment(
     base64: bytes.toString('base64'),
     filename: att.filename,
     sha256: actualSha
+  }
+}
+
+export interface ValidatedPushMaterial {
+  bytes: Buffer
+  base64: string
+  filename: string
+  sha256: string
+  fileSourceKind: PushMaterialSourceKind
+}
+
+/**
+ * Controlled push material validator (Item #251):
+ * - Priority 1 (all platforms, manual + auto): verified candidate-uploaded original attachment (`original_attachment`).
+ * - Priority 2 (manual push ONLY, `platform === 'zhilian'` ONLY, `allowZhilianOfficialExport === true`):
+ *   verified Zhilian official exported PDF (`onlineResumeExport` with `source === 'zhilian_official_save_local'`,
+ *   `format === 'pdf'`, non-symlink, 1B..30MB, `%PDF-` magic header, real SHA-256 match).
+ * - Liepin / BOSS / 51job and ALL auto-push calls strictly reject `platform_online_export`.
+ */
+export async function validateAndReadPushMaterial(
+  candidate: ReviewCandidate,
+  options: { allowZhilianOfficialExport: boolean }
+): Promise<ValidatedPushMaterial> {
+  if (candidate.attachment?.kind === 'original_attachment' && candidate.attachment.verified === true) {
+    const orig = await validateAndReadOriginalAttachment(candidate)
+    return {
+      ...orig,
+      fileSourceKind: 'original_attachment'
+    }
+  }
+
+  const exp = candidate.onlineResumeExport
+  const eligibleZhilianOfficialPdf =
+    options.allowZhilianOfficialExport === true &&
+    candidate.platform === 'zhilian' &&
+    exp?.kind === 'platform_online_export' &&
+    exp.verified === true &&
+    exp.format === 'pdf' &&
+    exp.source === 'zhilian_official_save_local'
+
+  if (!eligibleZhilianOfficialPdf || !exp) {
+    throw new ZhiyuClientError(
+      'ORIGINAL_ATTACHMENT_REQUIRED',
+      `候选人「${candidate.name}」缺少已核验的本人附件原件，策略 2（严格原件模式）禁止推送知遇。`
+    )
+  }
+
+  if (!exp.localPath || !exp.filename || !exp.sha256) {
+    throw new ZhiyuClientError(
+      'ONLINE_EXPORT_METADATA_INCOMPLETE',
+      `候选人「${candidate.name}」智联官方导出 PDF 元数据不完整（缺少路径、文件名或 SHA-256），禁止推送知遇。`
+    )
+  }
+
+  let lstat: Awaited<ReturnType<typeof fs.lstat>>
+  try {
+    lstat = await fs.lstat(exp.localPath)
+  } catch {
+    throw new ZhiyuClientError(
+      'ATTACHMENT_UNREADABLE',
+      `候选人「${candidate.name}」智联官方导出 PDF 不可读取：${exp.filename}`
+    )
+  }
+
+  if (lstat.isSymbolicLink() || !lstat.isFile() || lstat.size < 1 || lstat.size > MAX_ATTACHMENT_BYTES) {
+    throw new ZhiyuClientError(
+      'ATTACHMENT_SIZE_INVALID',
+      `候选人「${candidate.name}」智联官方导出 PDF 大小或文件类型不合法（需为 1B ~ 30MB 普通文件）。`
+    )
+  }
+
+  let bytes: Buffer
+  try {
+    bytes = await fs.readFile(exp.localPath)
+  } catch {
+    throw new ZhiyuClientError(
+      'ATTACHMENT_UNREADABLE',
+      `候选人「${candidate.name}」读取智联官方导出 PDF 失败：${exp.filename}`
+    )
+  }
+
+  if (bytes.byteLength < 5 || bytes.subarray(0, 5).toString('latin1') !== '%PDF-') {
+    throw new ZhiyuClientError(
+      'ONLINE_EXPORT_FORMAT_INVALID',
+      `候选人「${candidate.name}」智联官方导出文件魔数不是有效 PDF，已阻断推送。`
+    )
+  }
+
+  const actualSha = createHash('sha256').update(bytes).digest('hex')
+  if (actualSha.toLowerCase() !== exp.sha256.toLowerCase()) {
+    throw new ZhiyuClientError(
+      'ATTACHMENT_SHA256_MISMATCH',
+      `候选人「${candidate.name}」智联官方导出 PDF SHA-256 校验不一致，已阻断推送以防错传或篡改。`
+    )
+  }
+
+  return {
+    bytes,
+    base64: bytes.toString('base64'),
+    filename: exp.filename,
+    sha256: actualSha,
+    fileSourceKind: 'platform_online_export'
   }
 }
 
@@ -664,14 +774,32 @@ export class ZhiyuClient {
     const round = await this.configStore.readRound(params.roundId)
     const selectedCandidates = this.resolveAndGuardSelectedCandidates(round, params.candidateUids)
 
-    // Hard Gate 1: Validate every candidate's original attachment BEFORE any network write
-    const verifiedMaterials = new Map<
-      string,
-      { bytes: Buffer; base64: string; filename: string; sha256: string }
-    >()
+    const isAutoPush = params.pushMode === 'auto'
+    // Layer 3 Defense: Finalized-JD auto-push NEVER allows `platform_online_export` for ANY platform.
+    const effectiveAllowZhilianOfficialExport =
+      !isAutoPush &&
+      params.platform === 'zhilian' &&
+      params.allowZhilianOfficialExport === true
+
+    // Hard Gate 1: Validate every candidate's push material BEFORE any network write
+    const verifiedMaterials = new Map<string, ValidatedPushMaterial>()
+    const materialSourceKinds: Record<string, PushMaterialSourceKind> = {}
     for (const candidate of selectedCandidates) {
-      const material = await validateAndReadOriginalAttachment(candidate)
+      const candidateWithPlatform: ReviewCandidate = {
+        ...candidate,
+        platform: candidate.platform ?? params.platform
+      }
+      const material = await validateAndReadPushMaterial(candidateWithPlatform, {
+        allowZhilianOfficialExport: effectiveAllowZhilianOfficialExport
+      })
+      if (isAutoPush && material.fileSourceKind !== 'original_attachment') {
+        throw new ZhiyuClientError(
+          'ORIGINAL_ATTACHMENT_REQUIRED',
+          `自动推送知遇严格仅允许候选人本人附件原件，已阻断「${candidate.name}」。`
+        )
+      }
       verifiedMaterials.set(candidate.uid, material)
+      materialSourceKinds[candidate.uid] = material.fileSourceKind
     }
 
     const requestId = params.requestId?.trim() || `dsh-push-${randomUUID()}`
@@ -729,7 +857,6 @@ export class ZhiyuClient {
       )
     }
 
-    const isAutoPush = params.pushMode === 'auto'
     const autoPushJobKey = isAutoPush ? params.autoPushAuthorization?.jobKey?.trim() || null : null
     if (isAutoPush && (!autoPushJobKey || !params.autoPushAuthorization?.enabledAt?.trim())) {
       throw new ZhiyuClientError(
@@ -909,6 +1036,10 @@ export class ZhiyuClient {
       candidateUids: selectedCandidates.map((c) => c.uid),
       reviewerIds: uniqueReviewerIds,
       materialIds: existingTx?.materialIds ? { ...existingTx.materialIds } : {},
+      materialSourceKinds: {
+        ...(existingTx?.materialSourceKinds ?? {}),
+        ...materialSourceKinds
+      },
       status: 'pushing',
       batchId: null,
       locked: true,
@@ -920,6 +1051,7 @@ export class ZhiyuClient {
     await this.configStore.savePushTransaction(tx)
 
     for (const candidate of selectedCandidates) {
+      const fileSourceKind = materialSourceKinds[candidate.uid] ?? 'original_attachment'
       await this.configStore.updateCandidate(round.roundId, candidate.uid, {
         pushState: {
           status: 'pushing',
@@ -927,6 +1059,7 @@ export class ZhiyuClient {
           batchId: null,
           lastError: null,
           pushMode: effectivePushMode,
+          fileSourceKind,
           ...(isAutoPush ? { autoPushAttemptedAt: now } : {})
         }
       })
@@ -978,20 +1111,32 @@ export class ZhiyuClient {
     // Step 2: Build strict upload batch payload (Hard Gate 2: NEVER include chatContacts)
     const uploaderDevice = await this.resolveUploaderDevice()
     const rawCustomReport = params.reportMarkdown?.trim()
+    const hasPlatformOnlineExport = Object.values(materialSourceKinds).some(
+      (kind) => kind === 'platform_online_export'
+    )
     let reportMarkdown =
       rawCustomReport ||
       this.buildDefaultReportMarkdown(round, selectedCandidates, {
         effectiveContext: effectiveJobContext,
         isCrossJob,
         sourceJobTitle,
-        platformLabel: platformCn
+        platformLabel: platformCn,
+        materialSourceKinds
       })
     if (isCrossJob && rawCustomReport && !rawCustomReport.includes('【跨岗推荐溯源】')) {
       reportMarkdown = `${rawCustomReport}\n\n> 【跨岗推荐溯源】原平台：${platformCn}｜原筛出岗位：${sourceJobTitle} → 推荐目标岗位：${effectiveJobContext.title}`
     }
+    if (
+      hasPlatformOnlineExport &&
+      rawCustomReport &&
+      !rawCustomReport.includes('智联官方导出 PDF')
+    ) {
+      reportMarkdown = `${reportMarkdown}\n\n> 【附件来源说明】本批次包含智联官方导出 PDF（非候选人本人上传附件），具体来源已在各候选人推荐理由中标明。`
+    }
 
     const batchCandidates = selectedCandidates.map((candidate) => {
       const materialId = tx.materialIds[candidate.uid]
+      const fileSourceKind = materialSourceKinds[candidate.uid] ?? 'original_attachment'
       const evidenceText =
         candidate.sourceEvidence?.trim() ||
         candidate.evidence.map((e) => `${e.claim}（原文：${e.sourceQuote}）`).join('；') ||
@@ -1002,7 +1147,15 @@ export class ZhiyuClient {
         const candSourceJob = candidate.jobTitle?.trim() || sourceJobTitle
         const suffix = ` 【跨岗来源：原${platformCn}「${candSourceJob}」岗位筛出，跨岗推荐至「${effectiveJobContext.title}」】`
         const maxBaseLen = Math.max(0, 10000 - suffix.length)
-        finalReason = `${baseReason.slice(0, maxBaseLen)}${suffix}`
+        finalReason = `${finalReason.slice(0, maxBaseLen)}${suffix}`
+      }
+      if (
+        fileSourceKind === 'platform_online_export' &&
+        !finalReason.includes(ZHILIAN_OFFICIAL_EXPORT_REASON_TAG)
+      ) {
+        const suffix = ` ${ZHILIAN_OFFICIAL_EXPORT_REASON_TAG}`
+        const maxBaseLen = Math.max(0, 10000 - suffix.length)
+        finalReason = `${finalReason.slice(0, maxBaseLen)}${suffix}`
       }
       const payloadCandidate = {
         uid: candidate.uid,
@@ -1066,6 +1219,7 @@ export class ZhiyuClient {
       await this.configStore.savePushTransaction(tx)
 
       for (const candidate of selectedCandidates) {
+        const fileSourceKind = materialSourceKinds[candidate.uid] ?? 'original_attachment'
         await this.configStore.updateCandidate(round.roundId, candidate.uid, {
           pushState: {
             status: 'succeeded',
@@ -1074,6 +1228,7 @@ export class ZhiyuClient {
             reconciledAt: null,
             lastError: null,
             pushMode: effectivePushMode,
+            fileSourceKind,
             autoPushedAt: isAutoPush ? completedAt : null,
             autoPushAttemptedAt: isAutoPush ? completedAt : null,
             autoPushError: null,
@@ -1106,6 +1261,7 @@ export class ZhiyuClient {
         await this.configStore.savePushTransaction(tx)
 
         for (const candidate of selectedCandidates) {
+          const fileSourceKind = materialSourceKinds[candidate.uid] ?? 'original_attachment'
           await this.configStore.updateCandidate(round.roundId, candidate.uid, {
             pushState: {
               status: 'unknown',
@@ -1113,6 +1269,7 @@ export class ZhiyuClient {
               batchId: null,
               lastError: zhiyuErr.message,
               pushMode: effectivePushMode,
+              fileSourceKind,
               ...(isAutoPush
                 ? {
                     autoPushAttemptedAt: updatedAt,
@@ -1318,6 +1475,7 @@ export class ZhiyuClient {
       isCrossJob?: boolean
       sourceJobTitle?: string
       platformLabel?: string
+      materialSourceKinds?: Record<string, PushMaterialSourceKind>
     }
   ): string {
     const targetTitle = options?.effectiveContext?.title ?? round.jobContext.title
@@ -1325,6 +1483,17 @@ export class ZhiyuClient {
     const isCrossJob = Boolean(options?.isCrossJob)
     const sourceJobTitle = options?.sourceJobTitle ?? round.jobContext.title
     const platformLabel = options?.platformLabel ?? platformDisplayLabelCn(round.platform)
+    const sourceKinds = options?.materialSourceKinds ?? {}
+    const officialExportCount = candidates.filter(
+      (c) => sourceKinds[c.uid] === 'platform_online_export'
+    ).length
+    const originalCount = candidates.length - officialExportCount
+    const policyLine =
+      officialExportCount === 0
+        ? `- 附件策略：严格本人原件模式（已核 SHA-256）`
+        : originalCount === 0
+          ? `- 附件策略：智联官方导出 PDF（非候选人本人上传附件，已核 SHA-256）`
+          : `- 附件策略：混合来源（本人原件 ${originalCount} 人 + 智联官方导出 PDF ${officialExportCount} 人，均已核 SHA-256 并逐人标明来源）`
     const lines = [
       `# ${round.platform.toUpperCase()} 寻聘初筛批次（${round.roundId}）`,
       '',
@@ -1337,12 +1506,16 @@ export class ZhiyuClient {
           ]
         : []),
       `- 拟推送人数：${candidates.length}`,
-      `- 附件策略：严格本人原件模式（已核 SHA-256）`,
+      policyLine,
       '',
       '## 候选人摘要',
-      ...candidates.map(
-        (c, i) => `${i + 1}. **${c.name}**（评分 ${c.score}）：${c.draftReason || c.summary}`
-      )
+      ...candidates.map((c, i) => {
+        const sourceTag =
+          sourceKinds[c.uid] === 'platform_online_export'
+            ? '【文件来源：智联官方 PDF（非本人上传附件）】'
+            : ''
+        return `${i + 1}. **${c.name}**（评分 ${c.score}）${sourceTag}：${c.draftReason || c.summary}`
+      })
     ]
     return lines.join('\n')
   }

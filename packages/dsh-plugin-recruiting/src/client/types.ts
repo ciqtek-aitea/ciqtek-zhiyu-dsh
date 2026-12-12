@@ -337,6 +337,7 @@ export interface RecruitingApiClient {
   ) => Promise<{
     uid: string
     onlineResumeExport: TalentPoolOnlineResumeExport
+    onlineExportContactUrls?: string[]
   }>
   listJobPrompts?: (params?: JobPromptQueryParams) => Promise<JobPromptListResponse>
   syncJobPromptJobs?: (
@@ -668,6 +669,7 @@ export function createFetchRecruitingApiClient(
       fetchJsonEnvelope<{
         uid: string
         onlineResumeExport: TalentPoolOnlineResumeExport
+        onlineExportContactUrls?: string[]
       }>(
         fetchImpl,
         `${prefix}/api/recruiting/talent-pool/${encodeURIComponent(uid)}/export-online-resume`,

@@ -27,6 +27,7 @@ import type {
   PlatformId,
   PushTransaction,
   ReviewCandidate,
+  ReviewCandidateOnlineResumeExport,
   ReviewRoundFile,
   SourcingChannel,
   TalentPoolIndexEntry
@@ -252,6 +253,33 @@ function mergeCanonicalPushState(
   return incScore > curScore ? { ...incoming } : current
 }
 
+function buildCanonicalOnlineResumeExportFromPool(
+  entry: TalentPoolIndexEntry
+): ReviewCandidateOnlineResumeExport | null {
+  if (!entry.hasOnlineResumeExport || !entry.onlineResumeExportFormat) return null
+  return {
+    kind: 'platform_online_export',
+    format: entry.onlineResumeExportFormat,
+    verified: true,
+    sha256: entry.onlineResumeExportSha256 ?? null,
+    filename: entry.onlineResumeExportFilename ?? null,
+    sizeBytes: entry.onlineResumeExportSizeBytes ?? null,
+    source: entry.onlineResumeExportSource ?? null,
+    archivedAt: entry.onlineResumeExportArchivedAt ?? null
+  }
+}
+
+function mergeCanonicalOnlineResumeExport(
+  current: ReviewCandidateOnlineResumeExport | null | undefined,
+  incoming: ReviewCandidateOnlineResumeExport | null | undefined
+): ReviewCandidateOnlineResumeExport | null {
+  if (!incoming || !incoming.verified) return current ?? null
+  if (!current || !current.verified) return { ...incoming }
+  const curAt = parseTimestampMs(current.archivedAt)
+  const incAt = parseTimestampMs(incoming.archivedAt)
+  return incAt > curAt ? { ...incoming } : { ...current }
+}
+
 function buildCanonicalAttachmentFromPool(entry: TalentPoolIndexEntry): CandidateAttachment {
   return {
     kind: entry.attachmentVerified ? 'original_attachment' : 'none',
@@ -434,6 +462,7 @@ interface CanonicalCandidateData {
   originalResumeCharCount: number | null
   originalResumeArchivedAt: string | null
   attachment: CandidateAttachment
+  onlineResumeExport?: ReviewCandidateOnlineResumeExport | null
   pushState: CandidatePushState
   evaluationCount: number
   latestRoundId: string | null
@@ -1733,6 +1762,7 @@ export class CaptureBatchStore {
         originalResumeCharCount: entry.originalResumeCharCount ?? null,
         originalResumeArchivedAt: entry.originalResumeArchivedAt ?? null,
         attachment: buildCanonicalAttachmentFromPool(entry),
+        onlineResumeExport: buildCanonicalOnlineResumeExportFromPool(entry),
         pushState: entryPushState,
         evaluationCount: entry.evaluationCount,
         latestRoundId: entry.latestRoundId ?? null,
@@ -1775,6 +1805,10 @@ export class CaptureBatchStore {
         if (existing) {
           existing.pushState = mergeCanonicalPushState(existing.pushState, cand.pushState)
           existing.attachment = mergeCanonicalAttachment(existing.attachment, cand.attachment)
+          existing.onlineResumeExport = mergeCanonicalOnlineResumeExport(
+            existing.onlineResumeExport,
+            cand.onlineResumeExport
+          )
           existing.name = existing.name || cand.name
           existing.currentTitle = existing.currentTitle ?? cand.currentTitle
           existing.company = existing.company ?? cand.company
@@ -1826,6 +1860,7 @@ export class CaptureBatchStore {
             originalResumeCharCount: cand.originalResumeCharCount ?? null,
             originalResumeArchivedAt: cand.originalResumeArchivedAt ?? null,
             attachment: { ...cand.attachment },
+            ...(cand.onlineResumeExport ? { onlineResumeExport: { ...cand.onlineResumeExport } } : {}),
             pushState: { ...cand.pushState },
             evaluationCount: cand.evaluationCount ?? 1,
             latestRoundId: cand.roundId ?? round.roundId,
@@ -2227,6 +2262,9 @@ export class CaptureBatchStore {
           ...(canonical?.greetedAccountId ? { greetedAccountId: canonical.greetedAccountId } : {}),
           ...(canonical?.greetedAccountLabel ? { greetedAccountLabel: canonical.greetedAccountLabel } : {}),
           attachment,
+          ...(canonical?.onlineResumeExport
+            ? { onlineResumeExport: { ...canonical.onlineResumeExport } }
+            : {}),
           pushState,
           currentTitle: canonical?.currentTitle,
           company: canonical?.company,

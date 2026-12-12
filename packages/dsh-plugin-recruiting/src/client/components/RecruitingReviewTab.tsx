@@ -929,7 +929,10 @@ export function RecruitingReviewTab({
               profile: {
                 ...prev.profile,
                 onlineResumeExport: res.onlineResumeExport
-              }
+              },
+              ...(res.onlineExportContactUrls
+                ? { onlineExportContactUrls: res.onlineExportContactUrls }
+                : {})
             }
           : prev
       )
@@ -1418,6 +1421,7 @@ export function RecruitingReviewTab({
           }}
           attachmentDownloadUrl={activeAttachmentDownloadUrl}
           onlineExportDownloadUrl={activeOnlineExportUrl}
+          onOpenExternalAttachment={onOpenExternalAttachment}
           onExportOnlineResume={
             apiClient.exportTalentPoolOnlineResume && !demoRound
               ? handleExportOnlineResume

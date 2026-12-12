@@ -9,15 +9,18 @@ import type {
   ChannelControlState,
   ChannelDescriptor,
   PlatformId,
+  PushMaterialSourceKind,
   ReviewCandidate,
+  ReviewCandidateOnlineResumeExport,
   RoundSummary,
   SourcingChannel,
   TalentPoolArchivedAttachment,
-  TalentPoolCandidateDetail
+  TalentPoolCandidateDetail,
+  TalentPoolOnlineResumeExport
 } from '../../shared/types.js'
 
 export type AttachmentFileKind = 'pdf' | 'word' | 'image' | 'other' | 'none'
-export type WorkbenchDocMode = 'pdf' | 'resume' | 'raw'
+export type WorkbenchDocMode = 'pdf' | 'online_pdf' | 'resume' | 'raw'
 export type DeskThemeMode = 'dark-warm' | 'dark-tinted' | 'light'
 
 export type PrimaryPushActionKind =
@@ -202,23 +205,75 @@ export function controlStateRailBadge(state: ChannelControlState): string {
   }
 }
 
+type OnlineExportLike =
+  | TalentPoolOnlineResumeExport
+  | ReviewCandidateOnlineResumeExport
+  | null
+  | undefined
+
 /**
- * Policy 2 Hard Gate:
- * Only candidates with a verified original attachment AND `not_pushed` (or explicitly `failed`)
- * can be selected for pushing to Zhiyu (including direct IM / ledger-archived candidates without
- * an explicit AI review round yet — backend materializes a direct-push round on confirmation).
- * `unknown` (exit code 4) and `succeeded` are strictly locked.
+ * Checks whether a Zhilian candidate has a verified Zhilian official exported PDF eligible for
+ * controlled manual 1-click Zhiyu push (Item #251). Strictly false for Liepin, BOSS, and 51job.
  */
-export function canSelectCandidateForPush(candidate: ReviewCandidate): boolean {
-  const hasVerifiedOriginal =
-    candidate.attachment.kind === 'original_attachment' && candidate.attachment.verified === true
-  if (!hasVerifiedOriginal) return false
+export function isZhilianOfficialExportPushable(
+  candidate: ReviewCandidate,
+  onlineExport?: OnlineExportLike
+): boolean {
+  if (candidate.platform !== 'zhilian') return false
+  const exp = onlineExport ?? candidate.onlineResumeExport
+  if (!exp || exp.kind !== 'platform_online_export' || exp.verified !== true) return false
+  if (exp.format !== 'pdf') return false
+  if (exp.source && exp.source !== 'zhilian_official_save_local') return false
+  return true
+}
+
+/**
+ * Resolves the manual Zhiyu push material source kind for a candidate:
+ * - Priority 1 (all platforms): verified candidate-uploaded original attachment (`original_attachment`)
+ * - Priority 2 (Zhilian manual push ONLY): verified Zhilian official exported PDF (`platform_online_export`)
+ * - Otherwise `null` (blocked; Liepin / BOSS / 51job never allow `platform_online_export`).
+ */
+export function resolveManualPushFileSourceKind(
+  candidate: ReviewCandidate,
+  archivedAttachment?: TalentPoolArchivedAttachment | null,
+  onlineExport?: OnlineExportLike
+): PushMaterialSourceKind | null {
+  if (hasVerifiedOriginalAttachment(candidate, archivedAttachment)) {
+    return 'original_attachment'
+  }
+  if (isZhilianOfficialExportPushable(candidate, onlineExport)) {
+    return 'platform_online_export'
+  }
+  return null
+}
+
+/**
+ * Policy 2 Hard Gate + Item #251 Controlled Manual Zhilian Official PDF Push:
+ * - All platforms: verified original attachment (`original_attachment`) -> selectable
+ * - Zhilian ONLY: when no original attachment exists, verified Zhilian official exported PDF -> selectable for manual push
+ * - Liepin / BOSS / 51job: strictly original attachment only
+ * - `unknown` (exit code 4), `pushing`, and `succeeded` are strictly locked.
+ */
+export function canSelectCandidateForPush(
+  candidate: ReviewCandidate,
+  archivedAttachment?: TalentPoolArchivedAttachment | null,
+  onlineExport?: OnlineExportLike
+): boolean {
+  const sourceKind = resolveManualPushFileSourceKind(candidate, archivedAttachment, onlineExport)
+  if (!sourceKind) return false
   return candidate.pushState.status === 'not_pushed' || candidate.pushState.status === 'failed'
 }
 
-export function getCandidateCheckboxTooltip(candidate: ReviewCandidate): string {
-  if (candidate.attachment.kind !== 'original_attachment' || !candidate.attachment.verified) {
-    return '缺少本人附件原件，暂不可推送知遇（策略 2）'
+export function getCandidateCheckboxTooltip(
+  candidate: ReviewCandidate,
+  archivedAttachment?: TalentPoolArchivedAttachment | null,
+  onlineExport?: OnlineExportLike
+): string {
+  const sourceKind = resolveManualPushFileSourceKind(candidate, archivedAttachment, onlineExport)
+  if (!sourceKind) {
+    return candidate.platform === 'zhilian'
+      ? '缺少本人附件原件或智联官方 PDF，暂不可推送知遇（可先导出智联官方 PDF 或索要本人附件）'
+      : '缺少本人附件原件，暂不可推送知遇（策略 2）'
   }
   if (candidate.pushState.status === 'unknown') {
     return '推送状态未知（退出码 4），已锁定原请求 ID，仅允许只读对账'
@@ -228,6 +283,9 @@ export function getCandidateCheckboxTooltip(candidate: ReviewCandidate): string 
   }
   if (candidate.pushState.status === 'pushing') {
     return '正在推送知遇中'
+  }
+  if (sourceKind === 'platform_online_export') {
+    return '勾选加入知遇手动推送清单（将使用智联官方导出 PDF，非本人上传附件）'
   }
   return '勾选加入知遇推送清单'
 }
@@ -527,41 +585,60 @@ export function detectAttachmentFileKind(
   return 'other'
 }
 
+export function hasVerifiedOnlinePdfExport(
+  candidate: ReviewCandidate,
+  onlineExport?: OnlineExportLike
+): boolean {
+  const exp = onlineExport ?? candidate.onlineResumeExport
+  return Boolean(exp && exp.kind === 'platform_online_export' && exp.verified === true && exp.format === 'pdf')
+}
+
 /**
  * Resume-First smart default document view:
- * - Verified original attachment (PDF / Word / other) -> 'pdf' (original attachment primary view)
- * - Online resume only -> 'resume' (A4 Editorial Paper Online Resume)
+ * - Priority 1: Verified original attachment (PDF / Word / image / other) -> 'pdf'
+ * - Priority 2 (Zhilian only): Verified Zhilian official exported PDF -> 'online_pdf'
+ * - Default: Online resume -> 'resume' (A4 Editorial Paper Online Resume)
  */
 export function resolveSmartDefaultDocMode(
   candidate: ReviewCandidate,
-  archivedAttachment?: TalentPoolArchivedAttachment | null
-): 'pdf' | 'resume' {
-  return hasVerifiedOriginalAttachment(candidate, archivedAttachment) ? 'pdf' : 'resume'
+  archivedAttachment?: TalentPoolArchivedAttachment | null,
+  onlineExport?: OnlineExportLike
+): 'pdf' | 'online_pdf' | 'resume' {
+  if (hasVerifiedOriginalAttachment(candidate, archivedAttachment)) return 'pdf'
+  if (isZhilianOfficialExportPushable(candidate, onlineExport)) return 'online_pdf'
+  return 'resume'
 }
 
 export function resolveEffectiveDocMode(
   candidate: ReviewCandidate,
   requestedMode: WorkbenchDocMode | null | undefined,
-  archivedAttachment?: TalentPoolArchivedAttachment | null
+  archivedAttachment?: TalentPoolArchivedAttachment | null,
+  onlineExport?: OnlineExportLike
 ): WorkbenchDocMode {
   if (requestedMode === 'raw') return 'raw'
   if (requestedMode === 'resume') return 'resume'
   if (requestedMode === 'pdf') {
-    return hasVerifiedOriginalAttachment(candidate, archivedAttachment) ? 'pdf' : 'resume'
+    return hasVerifiedOriginalAttachment(candidate, archivedAttachment)
+      ? 'pdf'
+      : resolveSmartDefaultDocMode(candidate, archivedAttachment, onlineExport)
   }
-  return resolveSmartDefaultDocMode(candidate, archivedAttachment)
+  if (requestedMode === 'online_pdf') {
+    return hasVerifiedOnlinePdfExport(candidate, onlineExport) ? 'online_pdf' : 'resume'
+  }
+  return resolveSmartDefaultDocMode(candidate, archivedAttachment, onlineExport)
 }
 
 /**
  * Resolves the primary CTA state in the Stage Header:
  * - Exit-code-4 `unknown` ALWAYS locks to `unknown_reconcile` (NEVER allows resend)
  * - `succeeded` links to existing Zhiyu batch
- * - Verified original attachment enables `push_ready`
- * - Missing verified original attachment stays softly locked (`locked_no_attachment`)
+ * - Verified original attachment (all platforms) OR verified Zhilian official PDF (manual push only) enables `push_ready`
+ * - Missing eligible file stays softly locked (`locked_no_attachment`)
  */
 export function resolvePrimaryPushAction(
   candidate: ReviewCandidate,
-  archivedAttachment?: TalentPoolArchivedAttachment | null
+  archivedAttachment?: TalentPoolArchivedAttachment | null,
+  onlineExport?: OnlineExportLike
 ): PrimaryPushActionKind {
   if (candidate.pushState.status === 'unknown') {
     return 'unknown_reconcile'
@@ -572,7 +649,7 @@ export function resolvePrimaryPushAction(
   if (candidate.pushState.status === 'pushing') {
     return 'pushing'
   }
-  if (hasVerifiedOriginalAttachment(candidate, archivedAttachment)) {
+  if (resolveManualPushFileSourceKind(candidate, archivedAttachment, onlineExport) !== null) {
     return 'push_ready'
   }
   return 'locked_no_attachment'

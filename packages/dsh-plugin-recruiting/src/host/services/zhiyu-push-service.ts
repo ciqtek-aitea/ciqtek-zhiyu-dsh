@@ -6,7 +6,9 @@ import type {
   CandidatePushStatus,
   JobAutoPushReviewerSnapshot,
   PlatformId,
+  PushMaterialSourceKind,
   ReviewCandidate,
+  ReviewCandidateOnlineResumeExport,
   ReviewRoundFile,
   ZhiyuReviewer
 } from '../../shared/types.js'
@@ -17,7 +19,7 @@ import type { SpecialistBlockerWatcher } from './specialist-blocker-watcher.js'
 import type { TalentPoolStore } from './talent-pool-store.js'
 import {
   normalizeJobTitleForComparison,
-  validateAndReadOriginalAttachment,
+  validateAndReadPushMaterial,
   ZhiyuClientError,
   type PushBatchResult,
   type ZhiyuClient
@@ -122,6 +124,7 @@ export interface BotPushReadyCandidate {
   sha256: string
   sizeBytes: number
   pushStatus: CandidatePushStatus
+  fileSourceKind: PushMaterialSourceKind
 }
 
 export interface BotPushMissingOriginalCandidate {
@@ -192,11 +195,13 @@ interface ResolvedCandidateInspection {
   existingRoundCandidate: ReviewCandidate | null
   profileDetail: Awaited<ReturnType<TalentPoolStore['getTalentPoolCandidate']>>
   resolvedAttachment: Awaited<ReturnType<TalentPoolStore['resolveArchivedAttachment']>>
+  resolvedOnlineExport: Awaited<ReturnType<TalentPoolStore['resolveArchivedOnlineResumeExport']>>
   verifiedOriginal: {
     filename: string
     sha256: string
     sizeBytes: number
     localPath: string
+    fileSourceKind: PushMaterialSourceKind
   } | null
   missingReason: string | null
   missingCode: string | null
@@ -604,8 +609,11 @@ export class ZhiyuPushService {
   private async inspectCandidates(
     platform: PlatformId,
     rawCandidateUids: readonly string[],
-    existingRound: ReviewRoundFile | null
+    existingRound: ReviewRoundFile | null,
+    options: { allowZhilianOfficialExport?: boolean } = {}
   ): Promise<ResolvedCandidateInspection[]> {
+    const allowZhilianOfficialExport =
+      options.allowZhilianOfficialExport === true && platform === 'zhilian'
     const allTransactions = await this.configStore.listPushTransactions().catch(() => [])
     const results: ResolvedCandidateInspection[] = []
     const seenCanonical = new Set<string>()
@@ -654,6 +662,16 @@ export class ZhiyuPushService {
               .catch(() => null)
           : null)
 
+      const resolvedOnlineExport =
+        (await this.talentPoolStore
+          .resolveArchivedOnlineResumeExport(canonicalUid, platform)
+          .catch(() => null)) ??
+        (bareUid !== canonicalUid
+          ? await this.talentPoolStore
+              .resolveArchivedOnlineResumeExport(bareUid, platform)
+              .catch(() => null)
+          : null)
+
       // Merge canonical pushState across round, TalentPoolStore, and all PushTransactions
       const txPushStates: CandidatePushState[] = []
       for (const tx of allTransactions) {
@@ -688,14 +706,43 @@ export class ZhiyuPushService {
         detail?.profile.latestJobTitle?.trim() ||
         null
 
-      // Build effective candidate attachment for real Strategy 2 validation (file existence + 1B..30MB + real SHA-256)
+      // Build effective candidate material for real Strategy 2 + controlled Zhilian official PDF validation
+      const zhilianOfficialExportMirror: ReviewCandidateOnlineResumeExport | null =
+        platform === 'zhilian' &&
+        resolvedOnlineExport &&
+        resolvedOnlineExport.format === 'pdf' &&
+        detail?.profile.onlineResumeExport?.kind === 'platform_online_export' &&
+        detail.profile.onlineResumeExport.verified === true &&
+        detail.profile.onlineResumeExport.source === 'zhilian_official_save_local'
+          ? {
+              kind: 'platform_online_export',
+              format: 'pdf',
+              verified: true,
+              localPath: resolvedOnlineExport.filePath,
+              sha256: resolvedOnlineExport.sha256 || detail.profile.onlineResumeExport.sha256,
+              filename: resolvedOnlineExport.filename || detail.profile.onlineResumeExport.filename,
+              sizeBytes: resolvedOnlineExport.sizeBytes,
+              source: 'zhilian_official_save_local',
+              archivedAt: detail.profile.onlineResumeExport.archivedAt
+            }
+          : existingRoundCandidate?.onlineResumeExport?.kind === 'platform_online_export' &&
+              existingRoundCandidate.onlineResumeExport.verified === true &&
+              existingRoundCandidate.onlineResumeExport.format === 'pdf' &&
+              existingRoundCandidate.onlineResumeExport.source === 'zhilian_official_save_local' &&
+              platform === 'zhilian'
+            ? { ...existingRoundCandidate.onlineResumeExport }
+            : null
+
       let candidateForValidation: ReviewCandidate | null = null
       if (
         existingRoundCandidate &&
         existingRoundCandidate.attachment.kind === 'original_attachment' &&
         existingRoundCandidate.attachment.verified === true
       ) {
-        candidateForValidation = existingRoundCandidate
+        candidateForValidation = {
+          ...existingRoundCandidate,
+          platform
+        }
       } else if (resolvedAttachment) {
         candidateForValidation = {
           uid: canonicalUid,
@@ -714,6 +761,7 @@ export class ZhiyuPushService {
             sha256: resolvedAttachment.sha256,
             filename: resolvedAttachment.filename
           },
+          ...(zhilianOfficialExportMirror ? { onlineResumeExport: zhilianOfficialExportMirror } : {}),
           pushState
         }
       } else if (
@@ -737,6 +785,29 @@ export class ZhiyuPushService {
             sha256: detail.profile.attachment.sha256,
             filename: detail.profile.attachment.filename
           },
+          ...(zhilianOfficialExportMirror ? { onlineResumeExport: zhilianOfficialExportMirror } : {}),
+          pushState
+        }
+      } else if (allowZhilianOfficialExport && zhilianOfficialExportMirror) {
+        // Priority 2 (manual push ONLY, Zhilian ONLY): keep `attachment` strictly `none`, pass verified official PDF separately
+        candidateForValidation = {
+          uid: canonicalUid,
+          name: displayName,
+          platform: 'zhilian',
+          decision: existingRoundCandidate?.decision ?? detail?.profile.latestDecision ?? 'recommend',
+          score: existingRoundCandidate?.score ?? detail?.profile.latestScore ?? 0,
+          summary: existingRoundCandidate?.summary ?? detail?.profile.latestSummary ?? '',
+          evidence: existingRoundCandidate?.evidence ?? [],
+          gaps: existingRoundCandidate?.gaps ?? [],
+          draftReason: existingRoundCandidate?.draftReason ?? detail?.profile.latestDraftReason ?? '',
+          attachment: {
+            kind: 'none',
+            verified: false,
+            localPath: null,
+            sha256: null,
+            filename: null
+          },
+          onlineResumeExport: zhilianOfficialExportMirror,
           pushState
         }
       }
@@ -758,12 +829,19 @@ export class ZhiyuPushService {
           : `候选人「${displayName}」缺少已核验的本人附件原件，需先向候选人索要并下载归档原件。`
       } else {
         try {
-          const validated = await validateAndReadOriginalAttachment(candidateForValidation)
+          const validated = await validateAndReadPushMaterial(candidateForValidation, {
+            allowZhilianOfficialExport
+          })
+          const materialPath =
+            validated.fileSourceKind === 'original_attachment'
+              ? candidateForValidation.attachment.localPath!
+              : candidateForValidation.onlineResumeExport!.localPath!
           verifiedOriginal = {
             filename: validated.filename,
             sha256: validated.sha256,
             sizeBytes: validated.bytes.byteLength,
-            localPath: candidateForValidation.attachment.localPath!
+            localPath: materialPath,
+            fileSourceKind: validated.fileSourceKind
           }
         } catch (err) {
           if (err instanceof ZhiyuClientError) {
@@ -787,6 +865,7 @@ export class ZhiyuPushService {
         existingRoundCandidate,
         profileDetail: detail,
         resolvedAttachment,
+        resolvedOnlineExport,
         verifiedOriginal,
         missingReason,
         missingCode,
@@ -842,6 +921,31 @@ export class ZhiyuPushService {
           }
           mutatedExisting = true
         }
+        // Refresh isolated onlineResumeExport mirror without EVER mutating `attachment`
+        const profileExp = item.profileDetail?.profile.onlineResumeExport
+        if (
+          item.resolvedOnlineExport &&
+          profileExp?.kind === 'platform_online_export' &&
+          profileExp.verified === true &&
+          (nextCandidate.onlineResumeExport?.sha256 !== item.resolvedOnlineExport.sha256 ||
+            nextCandidate.onlineResumeExport?.localPath !== item.resolvedOnlineExport.filePath)
+        ) {
+          nextCandidate = {
+            ...nextCandidate,
+            onlineResumeExport: {
+              kind: 'platform_online_export',
+              format: item.resolvedOnlineExport.format,
+              verified: true,
+              localPath: item.resolvedOnlineExport.filePath,
+              sha256: item.resolvedOnlineExport.sha256 || profileExp.sha256,
+              filename: item.resolvedOnlineExport.filename || profileExp.filename,
+              sizeBytes: item.resolvedOnlineExport.sizeBytes,
+              source: profileExp.source,
+              archivedAt: profileExp.archivedAt
+            }
+          }
+          mutatedExisting = true
+        }
         // Preserve authoritative succeeded / unknown / pushing locks from TalentPool / PushTransactions
         if (
           (item.pushState.status === 'succeeded' ||
@@ -878,6 +982,24 @@ export class ZhiyuPushService {
             filename: null
           }
 
+      const profileExp = profile.onlineResumeExport
+      const materializedOnlineExport: ReviewCandidateOnlineResumeExport | undefined =
+        item.resolvedOnlineExport &&
+        profileExp?.kind === 'platform_online_export' &&
+        profileExp.verified === true
+          ? {
+              kind: 'platform_online_export',
+              format: item.resolvedOnlineExport.format,
+              verified: true,
+              localPath: item.resolvedOnlineExport.filePath,
+              sha256: item.resolvedOnlineExport.sha256 || profileExp.sha256,
+              filename: item.resolvedOnlineExport.filename || profileExp.filename,
+              sizeBytes: item.resolvedOnlineExport.sizeBytes,
+              source: profileExp.source,
+              archivedAt: profileExp.archivedAt
+            }
+          : undefined
+
       const preservedPushState =
         item.pushState.status !== 'not_pushed'
           ? { ...item.pushState }
@@ -885,19 +1007,31 @@ export class ZhiyuPushService {
             ? { ...profile.latestPushState }
             : { status: 'not_pushed' as const, requestId: null, batchId: null }
 
+      const isZhilianOfficialExportOnly =
+        !item.resolvedAttachment &&
+        platform === 'zhilian' &&
+        materializedOnlineExport?.format === 'pdf' &&
+        materializedOnlineExport.source === 'zhilian_official_save_local'
+
       materializedNewCandidates.push({
         uid: item.canonicalUid,
         name: profile.name || item.canonicalUid,
         platform,
         decision: profile.latestDecision ?? 'recommend',
         score: profile.latestScore ?? 0,
-        summary: profile.latestSummary || '已归档本人附件原件（HR 审阅原件确认直推知遇）',
+        summary:
+          profile.latestSummary ||
+          (isZhilianOfficialExportOnly
+            ? '已归档智联官方导出 PDF（HR 审阅后手动直推知遇，非候选人本人上传附件）'
+            : '已归档本人附件原件（HR 审阅原件确认直推知遇）'),
         evidence: [],
         gaps: [],
         draftReason:
           profile.latestCalibrationNote ||
           profile.latestDraftReason ||
-          'HR 已审阅本人原始附件并确认推荐推送知遇',
+          (isZhilianOfficialExportOnly
+            ? 'HR 已审阅智联官方导出 PDF 并确认手动推送知遇（非候选人本人上传附件）'
+            : 'HR 已审阅本人原始附件并确认推荐推送知遇'),
         ...(profile.latestAiDecision ? { aiDecision: profile.latestAiDecision } : {}),
         ...(profile.latestHumanVerdict ? { humanVerdict: profile.latestHumanVerdict } : {}),
         ...(profile.latestCalibrationNote != null
@@ -905,6 +1039,7 @@ export class ZhiyuPushService {
           : {}),
         sourcingChannel: profile.sourcingChannel ?? 'im',
         attachment,
+        ...(materializedOnlineExport ? { onlineResumeExport: materializedOnlineExport } : {}),
         pushState: preservedPushState,
         ...(profile.currentTitle ? { currentTitle: profile.currentTitle } : {}),
         ...(profile.company ? { company: profile.company } : {}),
@@ -970,10 +1105,12 @@ export class ZhiyuPushService {
     const existingExplicitRound = explicitRoundId
       ? await this.configStore.readRoundIfExists(explicitRoundId).catch(() => null)
       : null
+    const allowZhilianOfficialExport = input.platform === 'zhilian'
     const initialInspections = await this.inspectCandidates(
       input.platform,
       input.candidateUids,
-      existingExplicitRound
+      existingExplicitRound,
+      { allowZhilianOfficialExport }
     )
     const inferredJobTitle =
       input.jobTitle?.trim() ||
@@ -989,7 +1126,9 @@ export class ZhiyuPushService {
     const inspections =
       resolvedRoundId === explicitRoundId
         ? initialInspections
-        : await this.inspectCandidates(input.platform, input.candidateUids, existingRound)
+        : await this.inspectCandidates(input.platform, input.candidateUids, existingRound, {
+            allowZhilianOfficialExport
+          })
     await this.materializeRoundForPush({
       roundId: resolvedRoundId,
       platform: input.platform,
@@ -1025,7 +1164,8 @@ export class ZhiyuPushService {
         appendTo: input.appendTo,
         revisionReason: input.revisionReason,
         recommendedJobTitle: input.recommendedJobTitle,
-        recommendedJobKey: input.recommendedJobKey
+        recommendedJobKey: input.recommendedJobKey,
+        allowZhilianOfficialExport
       })
       if (result.transaction.status === 'succeeded') {
         this.blockerWatcher?.markZhiyuAutoPushRecovered()
@@ -1078,10 +1218,12 @@ export class ZhiyuPushService {
       const existingExplicitRound = explicitRoundId
         ? await this.configStore.readRoundIfExists(explicitRoundId).catch(() => null)
         : null
+      // Layer 2 Defense: executeAutoPush strictly rejects `platform_online_export` for ALL platforms.
       const initialInspections = await this.inspectCandidates(
         input.platform,
         [input.candidateUid],
-        existingExplicitRound
+        existingExplicitRound,
+        { allowZhilianOfficialExport: false }
       )
       const firstInsp = initialInspections[0]
       if (!firstInsp) {
@@ -1141,7 +1283,9 @@ export class ZhiyuPushService {
       const inspections =
         resolvedRoundId === explicitRoundId
           ? initialInspections
-          : await this.inspectCandidates(input.platform, [firstInsp.canonicalUid], existingRound)
+          : await this.inspectCandidates(input.platform, [firstInsp.canonicalUid], existingRound, {
+              allowZhilianOfficialExport: false
+            })
 
       await this.materializeRoundForPush({
         roundId: resolvedRoundId,
@@ -1185,6 +1329,7 @@ export class ZhiyuPushService {
           recommendedJobTitle: input.recommendedJobTitle?.trim() || undefined,
           recommendedJobKey: input.recommendedJobKey?.trim() || undefined,
           pushMode: 'auto',
+          allowZhilianOfficialExport: false,
           autoPushAuthorization: {
             jobKey: input.jobKey,
             enabledAt: input.enabledAt
@@ -1241,10 +1386,12 @@ export class ZhiyuPushService {
       ? await this.configStore.readRoundIfExists(explicitRoundId).catch(() => null)
       : null
 
+    const allowZhilianOfficialExport = input.platform === 'zhilian'
     const initialInspections = await this.inspectCandidates(
       input.platform,
       input.candidateUids,
-      existingExplicitRound
+      existingExplicitRound,
+      { allowZhilianOfficialExport }
     )
 
     const inferredJobTitle =
@@ -1262,7 +1409,9 @@ export class ZhiyuPushService {
 
     const inspections =
       existingRound && !existingExplicitRound
-        ? await this.inspectCandidates(input.platform, input.candidateUids, existingRound)
+        ? await this.inspectCandidates(input.platform, input.candidateUids, existingRound, {
+            allowZhilianOfficialExport
+          })
         : initialInspections
 
     const canonicalUids = inspections.map((i) => i.canonicalUid)
@@ -1339,7 +1488,8 @@ export class ZhiyuPushService {
             filename: item.verifiedOriginal.filename,
             sha256: item.verifiedOriginal.sha256,
             sizeBytes: item.verifiedOriginal.sizeBytes,
-            pushStatus: item.pushState.status
+            pushStatus: item.pushState.status,
+            fileSourceKind: item.verifiedOriginal.fileSourceKind
           })
         }
       } else {
@@ -1380,8 +1530,14 @@ export class ZhiyuPushService {
     }
 
     // 1. Preview mode (default execute: false -> 0 network writes, 0 disk writes)
+    const officialExportReadyCount = readyCandidates.filter(
+      (c) => c.fileSourceKind === 'platform_online_export'
+    ).length
     if (input.execute !== true) {
-      let nextStep = '所有候选人均具备已核验本人原件，确认后传 execute: true 且 confirmedByUser: true 即可推送知遇。'
+      let nextStep =
+        officialExportReadyCount > 0
+          ? `待推名单包含 ${officialExportReadyCount} 位使用「智联官方导出 PDF（非候选人本人上传附件）」的候选人；请向 HR 明确说明文件来源，获确认后传 execute: true 且 confirmedByUser: true 即可推送知遇。`
+          : '所有候选人均具备已核验本人原件，确认后传 execute: true 且 confirmedByUser: true 即可推送知遇。'
       if (!authStatus.authenticated) {
         nextStep = ZHIYU_AUTH_REQUIRED_BOT_MESSAGE
       } else if (lockedUnknownCandidates.length > 0) {
@@ -1394,12 +1550,16 @@ export class ZhiyuPushService {
       } else if (alreadyPushedCandidates.length > 0) {
         nextStep = '部分或全部候选人已推送至知遇，请勿重复提交；可直接复用既有批次链接。'
       }
+      const sourceNote =
+        officialExportReadyCount > 0
+          ? `（其中 ${officialExportReadyCount} 人使用智联官方导出 PDF，非本人上传附件）`
+          : ''
       return {
         ...basePayload,
         ok: true,
         mode: 'preview',
         code: null,
-        message: `推送预览完成：就绪 ${readyCandidates.length} 人，缺原件 ${missingOriginalCandidates.length} 人，已推送 ${alreadyPushedCandidates.length} 人，未知态锁定 ${lockedUnknownCandidates.length} 人。`,
+        message: `推送预览完成：就绪 ${readyCandidates.length} 人${sourceNote}，缺原件 ${missingOriginalCandidates.length} 人，已推送 ${alreadyPushedCandidates.length} 人，未知态锁定 ${lockedUnknownCandidates.length} 人。`,
         exitCode: null,
         idempotent: false,
         batchId: alreadyPushedCandidates[0]?.batchId ?? null,
@@ -1574,7 +1734,8 @@ export class ZhiyuPushService {
         appendTo: input.appendTo,
         revisionReason: input.revisionReason,
         recommendedJobTitle: input.recommendedJobTitle,
-        recommendedJobKey: input.recommendedJobKey
+        recommendedJobKey: input.recommendedJobKey,
+        allowZhilianOfficialExport
       })
       if (pushed.transaction.status === 'succeeded') {
         this.blockerWatcher?.markZhiyuAutoPushRecovered()

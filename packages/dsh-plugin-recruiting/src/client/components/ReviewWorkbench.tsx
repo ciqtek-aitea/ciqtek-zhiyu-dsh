@@ -85,6 +85,7 @@ import {
   formatCandidateCaptureTime,
   formatCandidatePlatformAccountLabel,
   getCandidateCheckboxTooltip,
+  hasVerifiedOnlinePdfExport,
   hasVerifiedOriginalAttachment,
   isRunningBatch,
   isUnratedCandidate,
@@ -92,6 +93,7 @@ import {
   platformDisplayLabel,
   platformShortLabel,
   resolveEffectiveDocMode,
+  resolveManualPushFileSourceKind,
   resolvePrimaryPushAction,
   resolveSmartDefaultDocMode,
   sourcingChannelLabel,
@@ -150,6 +152,7 @@ export interface ReviewWorkbenchProps {
   onRetryTalentDetail?: () => void
   attachmentDownloadUrl?: string | null
   onlineExportDownloadUrl?: string | null
+  onOpenExternalAttachment?: (localPath: string) => void
   onExportOnlineResume?: (
     uid: string,
     format?: LiepinOnlineExportFormat
@@ -328,6 +331,7 @@ export function ReviewWorkbench({
   onRetryTalentDetail,
   attachmentDownloadUrl,
   onlineExportDownloadUrl,
+  onOpenExternalAttachment,
   onExportOnlineResume,
   batches: batchesProp,
   activeBatchScope: controlledBatchScope,
@@ -433,6 +437,7 @@ export function ReviewWorkbench({
   const [fitWidth, setFitWidth] = useState(false)
   const [copiedFullText, setCopiedFullText] = useState(false)
   const [copiedContactKey, setCopiedContactKey] = useState<'phone' | 'email' | 'wechat' | null>(null)
+  const [copiedExportLink, setCopiedExportLink] = useState(false)
   const [exportingOnlineResume, setExportingOnlineResume] = useState(false)
   const [exportOnlineError, setExportOnlineError] = useState<string | null>(null)
   const [railDrawerOpen, setRailDrawerOpen] = useState(false)
@@ -696,11 +701,44 @@ export function ReviewWorkbench({
     activeTalentDetail?.profile.attachment ?? null
   const activeOriginalResume: ArchivedOriginalResume | null =
     activeTalentDetail?.originalResume ?? null
-  const activeOnlineResumeExport: TalentPoolOnlineResumeExport | null =
-    activeTalentDetail?.profile.onlineResumeExport?.kind === 'platform_online_export' &&
-    activeTalentDetail.profile.onlineResumeExport.verified
-      ? activeTalentDetail.profile.onlineResumeExport
-      : null
+  const activeOnlineResumeExport: TalentPoolOnlineResumeExport | null = useMemo(() => {
+    if (
+      activeTalentDetail?.profile.onlineResumeExport?.kind === 'platform_online_export' &&
+      activeTalentDetail.profile.onlineResumeExport.verified
+    ) {
+      return activeTalentDetail.profile.onlineResumeExport
+    }
+    if (
+      activeCandidate?.onlineResumeExport?.kind === 'platform_online_export' &&
+      activeCandidate.onlineResumeExport.verified
+    ) {
+      return {
+        kind: 'platform_online_export',
+        format: activeCandidate.onlineResumeExport.format,
+        verified: true,
+        filename: activeCandidate.onlineResumeExport.filename,
+        localPath: activeCandidate.onlineResumeExport.localPath ?? null,
+        archivedPath: null,
+        sha256: activeCandidate.onlineResumeExport.sha256,
+        sizeBytes: activeCandidate.onlineResumeExport.sizeBytes ?? null,
+        mimeType: activeCandidate.onlineResumeExport.format === 'pdf' ? 'application/pdf' : null,
+        source:
+          activeCandidate.onlineResumeExport.source ??
+          (activeCandidate.platform === 'zhilian'
+            ? 'zhilian_official_save_local'
+            : 'liepin_sphinx_generate_doc'),
+        archivedAt: activeCandidate.onlineResumeExport.archivedAt ?? null,
+        sourceResumeSha256: null
+      }
+    }
+    return null
+  }, [activeTalentDetail, activeCandidate])
+  const activeOnlineExportContactUrls: readonly string[] =
+    activeTalentDetail?.onlineExportContactUrls ?? []
+  const onlineExportInlineUrl: string | null = useMemo(() => {
+    if (!onlineExportDownloadUrl) return null
+    return `${onlineExportDownloadUrl}${onlineExportDownloadUrl.includes('?') ? '&' : '?'}disposition=inline`
+  }, [onlineExportDownloadUrl])
   const activeUnlockedContact = useMemo(() => {
     const prof = activeTalentDetail?.profile.unlockedContact
     const base = activeOriginalResume?.structured.baseInfo
@@ -720,6 +758,7 @@ export function ReviewWorkbench({
   useEffect(() => {
     setExportOnlineError(null)
     setCopiedContactKey(null)
+    setCopiedExportLink(false)
   }, [activeCandidateUid])
 
   // Sync active candidate selection up to host tab so `talentDetail` & `attachmentDownloadUrl` load automatically
@@ -730,7 +769,8 @@ export function ReviewWorkbench({
       controlledActiveBatchId !== undefined &&
       activeEntry.batch.batchId !== controlledActiveBatchId
     if (uidMismatch || batchMismatch) {
-      const smartTab = resolveSmartDefaultDocMode(activeEntry.candidate, null)
+      const smartMode = resolveSmartDefaultDocMode(activeEntry.candidate, null)
+      const smartTab: 'pdf' | 'resume' = smartMode === 'pdf' ? 'pdf' : 'resume'
       if (onSelectCandidateEntry) {
         onSelectCandidateEntry(activeEntry.batch.batchId, activeEntry.candidate.uid, smartTab)
       } else {
@@ -748,7 +788,8 @@ export function ReviewWorkbench({
   // Select candidate entry helper (preserves composite batchId::uid, auto-expands batch, resets scroll + zoom)
   const selectCandidateEntry = useCallback(
     (batchId: string, candidate: ReviewCandidate) => {
-      const smartTab = resolveSmartDefaultDocMode(candidate, null)
+      const smartMode = resolveSmartDefaultDocMode(candidate, null)
+      const smartTab: 'pdf' | 'resume' = smartMode === 'pdf' ? 'pdf' : 'resume'
       setPdfZoom(100)
       setFitWidth(false)
       setFullscreenPdfOpen(false)
@@ -792,9 +833,10 @@ export function ReviewWorkbench({
     return resolveEffectiveDocMode(
       activeCandidate,
       docModeByUid[activeCandidate.uid],
-      activeArchivedAttachment
+      activeArchivedAttachment,
+      activeOnlineResumeExport
     )
-  }, [activeCandidate, docModeByUid, activeArchivedAttachment])
+  }, [activeCandidate, docModeByUid, activeArchivedAttachment, activeOnlineResumeExport])
 
   const handleSetDocMode = useCallback(
     (mode: WorkbenchDocMode) => {
@@ -1010,6 +1052,16 @@ export function ReviewWorkbench({
   const activeHasVerifiedAttachment = activeCandidate
     ? hasVerifiedOriginalAttachment(activeCandidate, activeArchivedAttachment)
     : false
+  const activeHasOnlinePdfExport = activeCandidate
+    ? hasVerifiedOnlinePdfExport(activeCandidate, activeOnlineResumeExport)
+    : false
+  const activeManualPushSourceKind = activeCandidate
+    ? resolveManualPushFileSourceKind(
+        activeCandidate,
+        activeArchivedAttachment,
+        activeOnlineResumeExport
+      )
+    : null
   const activeAttachmentKind: AttachmentFileKind = activeCandidate
     ? detectAttachmentFileKind(activeCandidate, activeArchivedAttachment)
     : 'none'
@@ -1023,7 +1075,11 @@ export function ReviewWorkbench({
     null
   const activeReadOnly = activeCandidate ? activeCandidate.roundId === null : false
   const activePrimaryAction = activeCandidate
-    ? resolvePrimaryPushAction(activeCandidate, activeArchivedAttachment)
+    ? resolvePrimaryPushAction(
+        activeCandidate,
+        activeArchivedAttachment,
+        activeOnlineResumeExport
+      )
     : 'locked_readonly'
 
   const handleCopyContact = useCallback(async (key: 'phone' | 'email' | 'wechat', value: string) => {
@@ -1081,17 +1137,32 @@ export function ReviewWorkbench({
     []
   )
 
+  const handleCopyExportContactUrl = useCallback(async (url: string) => {
+    if (!url) return
+    try {
+      await navigator.clipboard.writeText(url)
+      setCopiedExportLink(true)
+      window.setTimeout(() => setCopiedExportLink(false), 1800)
+    } catch {
+      // Clipboard may be unavailable in restricted contexts
+    }
+  }, [])
+
   const handleTriggerOnlineResumeExport = useCallback(async () => {
     if (!activeCandidate || !onExportOnlineResume || exportingOnlineResume) return
     setExportingOnlineResume(true)
     setExportOnlineError(null)
     try {
       const exported = await onExportOnlineResume(activeCandidate.uid, 'pdf')
-      if (exported?.verified && onlineExportDownloadUrl) {
-        void handleDownloadAttachment(
-          onlineExportDownloadUrl,
-          exported.filename || 'online-resume.pdf'
-        )
+      if (exported?.verified) {
+        if (activePlatform === 'zhilian' && exported.format === 'pdf') {
+          setDocModeByUid((prev) => ({ ...prev, [activeCandidate.uid]: 'online_pdf' }))
+        } else if (onlineExportDownloadUrl) {
+          void handleDownloadAttachment(
+            onlineExportDownloadUrl,
+            exported.filename || 'online-resume.pdf'
+          )
+        }
       }
     } catch (err) {
       setExportOnlineError(err instanceof Error ? err.message : '导出在线简历失败')
@@ -1100,6 +1171,7 @@ export function ReviewWorkbench({
     }
   }, [
     activeCandidate,
+    activePlatform,
     onExportOnlineResume,
     exportingOnlineResume,
     onlineExportDownloadUrl,
@@ -2597,6 +2669,7 @@ export function ReviewWorkbench({
                               ? 'true'
                               : undefined
                           }
+                          data-push-source-kind={activeManualPushSourceKind ?? undefined}
                           onClick={() => onOpenPushPreview([activeCandidate.uid])}
                           title={
                             activeCandidate.pushState.status === 'failed' &&
@@ -2604,7 +2677,9 @@ export function ReviewWorkbench({
                               ? activeCandidate.pushState.autoPushError ||
                                 activeCandidate.pushState.lastError ||
                                 '自动推知遇失败，点击一键预填重试'
-                              : undefined
+                              : activeManualPushSourceKind === 'platform_online_export'
+                                ? '将使用智联官方导出 PDF 手动推送知遇（非候选人本人上传附件；如后续收到本人附件将自动优先本人原件）'
+                                : undefined
                           }
                           className={`er-btn er-btn-sm ${
                             activeCandidate.pushState.status === 'failed' &&
@@ -2618,7 +2693,9 @@ export function ReviewWorkbench({
                             {activeCandidate.pushState.status === 'failed' &&
                             activeCandidate.pushState.pushMode === 'auto'
                               ? '自动推失败 · 一键重试'
-                              : '推知遇'}
+                              : activeManualPushSourceKind === 'platform_online_export'
+                                ? '推知遇 · 官方PDF'
+                                : '推知遇'}
                           </span>
                         </button>
                       ) : (
@@ -2740,6 +2817,24 @@ export function ReviewWorkbench({
                                     ? '原件图片'
                                     : '原件'}
                             </span>
+                          </button>
+                        )}
+                        {activeHasOnlinePdfExport && (
+                          <button
+                            type="button"
+                            role="tab"
+                            aria-selected={activeDocMode === 'online_pdf'}
+                            data-testid="doc-mode-online-pdf"
+                            onClick={() => handleSetDocMode('online_pdf')}
+                            className={`er-doc-seg-btn ${activeDocMode === 'online_pdf' ? 'is-active' : ''}`}
+                            title={
+                              activePlatform === 'zhilian'
+                                ? '查看智联官方导出的在线简历 PDF（含虚拟号/联系入口，非本人上传附件）'
+                                : '查看平台官方导出的在线简历 PDF（非本人上传附件）'
+                            }
+                          >
+                            <FileText className="h-3 w-3" />
+                            <span>{activePlatform === 'zhilian' ? '智联官方 PDF' : '官方 PDF'}</span>
                           </button>
                         )}
                         <button
@@ -2935,6 +3030,105 @@ export function ReviewWorkbench({
                             </button>
                           )}
                         </>
+                      ) : activeDocMode === 'online_pdf' && activeHasOnlinePdfExport && activeOnlineResumeExport ? (
+                        <>
+                          <div className="er-zoom-group" aria-label="官方 PDF 缩放控制">
+                            <button
+                              type="button"
+                              className="er-zoom-btn"
+                              disabled={pdfZoom <= 75 && !fitWidth}
+                              onClick={() => {
+                                setFitWidth(false)
+                                setPdfZoom((z) => Math.max(75, z - 10))
+                              }}
+                              title="缩小"
+                              aria-label="缩小官方 PDF"
+                            >
+                              −
+                            </button>
+                            <span className="er-zoom-label">
+                              {fitWidth ? '适应' : `${pdfZoom}%`}
+                            </span>
+                            <button
+                              type="button"
+                              className="er-zoom-btn"
+                              disabled={pdfZoom >= 140 && !fitWidth}
+                              onClick={() => {
+                                setFitWidth(false)
+                                setPdfZoom((z) => Math.min(140, z + 10))
+                              }}
+                              title="放大"
+                              aria-label="放大官方 PDF"
+                            >
+                              +
+                            </button>
+                          </div>
+                          <button
+                            type="button"
+                            onClick={() => setFitWidth((v) => !v)}
+                            className={`er-btn er-btn-sm ${fitWidth ? 'er-btn-ai-soft' : 'er-btn-ghost'}`}
+                          >
+                            适应页宽
+                          </button>
+                          {activeOnlineExportContactUrls.length > 0 && (
+                            <button
+                              type="button"
+                              data-testid="copy-zhilian-contact-link-btn"
+                              onClick={() =>
+                                void handleCopyExportContactUrl(activeOnlineExportContactUrls[0]!)
+                              }
+                              title="复制 PDF 内提取的智联联系链接（zhaopin.com 域名白名单）"
+                              className="er-btn er-btn-sm er-btn-ghost"
+                            >
+                              {copiedExportLink ? (
+                                <>
+                                  <Check className="h-3 w-3 text-status-success" />
+                                  <span>已复制链接</span>
+                                </>
+                              ) : (
+                                <>
+                                  <Copy className="h-3 w-3" />
+                                  <span>复制智联联系链接</span>
+                                </>
+                              )}
+                            </button>
+                          )}
+                          {onOpenExternalAttachment && activeOnlineResumeExport.archivedPath && (
+                            <button
+                              type="button"
+                              data-testid="open-online-export-external-btn"
+                              onClick={() =>
+                                onOpenExternalAttachment(activeOnlineResumeExport.archivedPath!)
+                              }
+                              title="在 macOS 系统预览中打开该 PDF（支持直接点击 PDF 内外部链接）"
+                              className="er-btn er-btn-sm er-btn-ghost"
+                            >
+                              <ExternalLink className="h-3 w-3" />
+                              <span>系统预览打开</span>
+                            </button>
+                          )}
+                          {onlineExportDownloadUrl && (
+                            <button
+                              type="button"
+                              data-testid="download-online-export-pdf-btn"
+                              onClick={() =>
+                                void handleDownloadAttachment(
+                                  onlineExportDownloadUrl,
+                                  activeOnlineResumeExport.filename ||
+                                    (activePlatform === 'zhilian'
+                                      ? 'zhilian-official-resume.pdf'
+                                      : 'online-resume.pdf')
+                                )
+                              }
+                              className="er-btn er-btn-sm er-btn-outline"
+                            >
+                              <Download className="h-3 w-3" />
+                              <span>
+                                {activePlatform === 'zhilian' ? '下载智联官方 PDF' : '下载官方 PDF'}
+                              </span>
+                            </button>
+                          )}
+                        </>
                       ) : (
                         <>
                           {themeMode !== 'light' && (
@@ -2963,16 +3157,21 @@ export function ReviewWorkbench({
                                       `online-resume.${activeOnlineResumeExport.format === 'word' ? 'docx' : 'pdf'}`
                                   )
                                 }
-                                title="下载猎聘官方导出的在线简历（仅用于内部审阅，不替代本人原件推送知遇）"
+                                title={
+                                  activePlatform === 'zhilian'
+                                    ? '下载智联官方导出的在线简历 PDF（非本人上传附件）'
+                                    : '下载猎聘官方导出的在线简历（仅用于内部审阅，不替代本人原件推送知遇）'
+                                }
                                 className="er-btn er-btn-sm er-btn-outline"
                               >
                                 <Download className="h-3 w-3" />
                                 <span>
-                                  下载在线简历 (
-                                  {activeOnlineResumeExport.format === 'word' ? 'Word' : 'PDF'})
+                                  {activePlatform === 'zhilian'
+                                    ? '下载智联官方 PDF'
+                                    : `下载在线简历 (${activeOnlineResumeExport.format === 'word' ? 'Word' : 'PDF'})`}
                                 </span>
                               </button>
-                            ) : activePlatform === 'liepin' &&
+                            ) : (activePlatform === 'liepin' || activePlatform === 'zhilian') &&
                               !isDemoMode &&
                               onExportOnlineResume ? (
                               <button
@@ -2982,7 +3181,9 @@ export function ReviewWorkbench({
                                 onClick={() => void handleTriggerOnlineResumeExport()}
                                 title={
                                   exportOnlineError ||
-                                  '按需调用猎聘官方保存接口导出在线简历 PDF（零点数）'
+                                  (activePlatform === 'zhilian'
+                                    ? '按需调用智联官方导出接口生成 PDF（零权益消耗，含联系入口）'
+                                    : '按需调用猎聘官方保存接口导出在线简历 PDF（零点数）')
                                 }
                                 className="er-btn er-btn-sm er-btn-outline"
                               >
@@ -2991,7 +3192,13 @@ export function ReviewWorkbench({
                                 ) : (
                                   <Download className="h-3 w-3" />
                                 )}
-                                <span>{exportingOnlineResume ? '导出中…' : '导出在线简历'}</span>
+                                <span>
+                                  {exportingOnlineResume
+                                    ? '导出中…'
+                                    : activePlatform === 'zhilian'
+                                      ? '导出智联官方 PDF'
+                                      : '导出在线简历'}
+                                </span>
                               </button>
                             ) : null)}
                           <button
@@ -3036,6 +3243,49 @@ export function ReviewWorkbench({
                         onOpenFullscreen={handleOpenPdfNewWindow}
                         onDownloadAttachment={handleDownloadAttachment}
                       />
+                    ) : activeDocMode === 'online_pdf' &&
+                      activeHasOnlinePdfExport &&
+                      activeOnlineResumeExport ? (
+                      <div className="flex flex-col gap-2" data-testid="online-export-pdf-viewer">
+                        <div
+                          data-testid="online-export-non-original-banner"
+                          className="mx-auto flex w-full max-w-[816px] flex-wrap items-center justify-between gap-2 rounded-md border border-status-warning-border bg-status-warning-bg/80 px-3 py-1.5 text-[11.5px] text-status-warning"
+                        >
+                          <div className="min-w-0">
+                            <strong>
+                              {activePlatform === 'zhilian'
+                                ? '智联官方导出 PDF（含智联联系/扫码入口 · 非候选人本人上传附件）'
+                                : '平台官方导出 PDF（非候选人本人上传附件）'}
+                            </strong>
+                            <span className="ml-1.5 opacity-90">
+                              如 PDF 内链接无法直接跳转或提示登录，请点击「
+                              {activePlatform === 'zhilian' ? '下载智联官方 PDF' : '下载官方 PDF'}
+                              」在系统预览打开，或前往左侧「{platformDisplayLabel(activePlatform)}」页查看联系。
+                            </span>
+                          </div>
+                        </div>
+                        {onlineExportInlineUrl ? (
+                          <div className="er-pdf-frame-shell">
+                            <iframe
+                              data-testid="online-export-pdf-iframe"
+                              src={onlineExportInlineUrl}
+                              title={activeOnlineResumeExport.filename || '智联官方 PDF'}
+                              className="er-pdf-iframe"
+                              style={{
+                                width: fitWidth ? '100%' : `${Math.round(816 * (pdfZoom / 100))}px`,
+                                maxWidth: fitWidth ? '100%' : pdfZoom <= 100 ? '100%' : 'none',
+                                height: `${Math.max(Math.round(980 * (pdfZoom / 100)), 680)}px`
+                              }}
+                            />
+                          </div>
+                        ) : (
+                          <div className="er-attachment-card">
+                            <p className="text-[12.5px] text-[var(--paper-ink-secondary)]">
+                              官方 PDF 已归档（{activeOnlineResumeExport.filename || 'online-resume.pdf'}），当前预览地址暂不可用，请切换「在线简历」阅读。
+                            </p>
+                          </div>
+                        )}
+                      </div>
                     ) : activeDocMode === 'raw' ? (
                       <pre className={`er-raw-fulltext ${fitWidth ? 'is-fit-width' : ''}`}>
                         <CitedText

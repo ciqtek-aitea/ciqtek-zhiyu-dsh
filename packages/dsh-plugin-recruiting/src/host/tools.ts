@@ -106,9 +106,13 @@ function extractExportedOnlineResumeFile(data: unknown): {
       : root
   const rawPath =
     (typeof nested.file === 'string' && nested.file.trim()) ||
+    (typeof nested.saved === 'string' && nested.saved.trim()) ||
     (typeof nested.savedPath === 'string' && nested.savedPath.trim()) ||
+    (typeof nested.outputFile === 'string' && nested.outputFile.trim()) ||
     (typeof root.file === 'string' && root.file.trim()) ||
+    (typeof root.saved === 'string' && root.saved.trim()) ||
     (typeof root.savedPath === 'string' && root.savedPath.trim()) ||
+    (typeof root.outputFile === 'string' && root.outputFile.trim()) ||
     ''
   if (!rawPath) return null
   const rawFilename =
@@ -1363,6 +1367,276 @@ export function createRecruitingToolRegistry(
 ): RecruitingToolRegistry {
   const { cliRunner, coordinator, configStore, talentPoolStore, captureBatchStore, zhiyuClient } =
     deps
+
+  // Item #251: Workbench-Entry-Only Zhilian official PDF auto-export state (scoped per tools instance)
+  const DEFAULT_ZHILIAN_AUTO_EXPORT_DAILY_CAP = 40
+  const zhilianInFlightExports = new Map<string, Promise<void>>()
+  const zhilianDailyAutoExportCounts = new Map<string, number>()
+  const beijingDayFmt = new Intl.DateTimeFormat('en-CA', {
+    timeZone: 'Asia/Shanghai',
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit'
+  })
+
+  const resolveZhilianAutoExportDailyCap = (): number => {
+    const raw = process.env.DSH_ZHILIAN_AUTO_EXPORT_DAILY_CAP
+    if (raw === undefined || raw.trim() === '') return DEFAULT_ZHILIAN_AUTO_EXPORT_DAILY_CAP
+    const parsed = Number.parseInt(raw.trim(), 10)
+    if (!Number.isFinite(parsed)) return DEFAULT_ZHILIAN_AUTO_EXPORT_DAILY_CAP
+    return Math.max(0, parsed)
+  }
+
+  interface ZhilianAutoExportResult {
+    attempted: boolean
+    ok: boolean
+    format: 'pdf'
+    sha256?: string | null
+    containsContactInfo?: boolean | null
+    skippedReason?: string
+    errorCode?: string
+  }
+
+  /**
+   * Best-effort 1-time official Zhilian PDF export triggered STRICTLY on Calibration Workbench entry
+   * (greeted / active IM resume / attachment arrived). NEVER invoked on mass sourcing/search scans.
+   * Failures NEVER block greeting, IM archiving, attachment archiving, or AutoZhiyuPushService.
+   */
+  const maybeAutoExportZhilianOfficialPdf = async (params: {
+    uid: string
+    resolved: ResolvedAccountInfo
+    displayLabel: string
+    rawInput?: Record<string, unknown> | null
+    jobKeyHint?: string | null
+    resumeNumberHint?: string | null
+    resumeLanguageHint?: string | number | null
+    enterScene?: 'RECOMMEND_TAB' | 'IM_SESSION'
+  }): Promise<ZhilianAutoExportResult> => {
+    const { uid, resolved, displayLabel } = params
+    if (typeof cliRunner.exportZhilianOnlineResume !== 'function') {
+      return { attempted: false, ok: false, format: 'pdf', skippedReason: 'cli_runner_unsupported' }
+    }
+
+    const dailyCap = resolveZhilianAutoExportDailyCap()
+    if (dailyCap <= 0) {
+      return { attempted: false, ok: false, format: 'pdf', skippedReason: 'daily_auto_cap_disabled' }
+    }
+
+    const slotStatus = coordinator.getStatus(resolved.slot.slotKey)
+    if (
+      slotStatus.state === 'intervention_required' ||
+      Boolean(slotStatus.workspaceWarning?.canClearStop) ||
+      Boolean(slotStatus.interventionKind)
+    ) {
+      return {
+        attempted: false,
+        ok: false,
+        format: 'pdf',
+        skippedReason: 'account_paused_or_intervention'
+      }
+    }
+
+    const effectivePool = talentPoolStore ?? new TalentPoolStore({ configStore })
+    const currentDetail = await effectivePool
+      .getTalentPoolCandidate(uid, 'zhilian')
+      .catch(() => null)
+    const canonicalUid = currentDetail?.profile.uid ?? uid
+
+    const existingExport = currentDetail?.profile.onlineResumeExport
+    if (
+      existingExport?.kind === 'platform_online_export' &&
+      existingExport.verified === true &&
+      existingExport.format === 'pdf'
+    ) {
+      return {
+        attempted: false,
+        ok: true,
+        format: 'pdf',
+        sha256: existingExport.sha256,
+        containsContactInfo: existingExport.containsContactInfo ?? null,
+        skippedReason: 'already_exported'
+      }
+    }
+
+    const accountScope = resolved.accountId || 'default'
+    const dailyKey = `${accountScope}::${beijingDayFmt.format(new Date())}`
+    const currentDailyCount = zhilianDailyAutoExportCounts.get(dailyKey) ?? 0
+    if (currentDailyCount >= dailyCap) {
+      return {
+        attempted: false,
+        ok: false,
+        format: 'pdf',
+        skippedReason: 'daily_auto_cap_reached'
+      }
+    }
+
+    const flightKey = `${accountScope}::${canonicalUid}`
+    if (zhilianInFlightExports.has(flightKey)) {
+      return {
+        attempted: false,
+        ok: true,
+        format: 'pdf',
+        skippedReason: 'already_in_flight'
+      }
+    }
+
+    const rawInp = params.rawInput ?? {}
+    const candObj = asPlainObject(rawInp.candidate)
+    const origVo = asPlainObject(currentDetail?.originalResume?.resumeDetailVo)
+    const origReqBody = asPlainObject(asPlainObject(origVo?.request)?.body)
+    const origRespData = asPlainObject(asPlainObject(origVo?.response)?.data)
+    const origRespCand = asPlainObject(origRespData?.candidate)
+    const origRespJob = asPlainObject(origRespData?.job)
+    const origRespResume = asPlainObject(origRespData?.resume)
+    const zlMeta = currentDetail?.profile.contactMeta?.zhilian
+    const candidateWorkspaceDir = resolved.slot.workspaceDir || configStore.getHrWorkspace()
+
+    let jobNumber =
+      readRawNonCompositeJobId(
+        params.jobKeyHint,
+        readFirstNonEmptyString(rawInp, ['jobNumber', 'jobId']),
+        readFirstNonEmptyString(candObj, ['jobNumber', 'jobId']),
+        readFirstNonEmptyString(origReqBody, ['jobNumber']),
+        readFirstNonEmptyString(origRespCand, ['jobNumber']),
+        readFirstNonEmptyString(origRespJob, ['jobNumber']),
+        zlMeta?.jobNumber,
+        currentDetail?.originalResume?.jobId,
+        currentDetail?.profile.contactMeta?.jobId,
+        currentDetail?.profile.latestJobKey
+      ) ?? undefined
+    let resumeNumber =
+      params.resumeNumberHint?.trim() ||
+      readFirstNonEmptyString(rawInp, ['resumeNumber']) ||
+      readFirstNonEmptyString(candObj, ['resumeNumber']) ||
+      readFirstNonEmptyString(origReqBody, ['resumeNumber']) ||
+      readFirstNonEmptyString(origRespResume, ['resumeNumber', 'number']) ||
+      zlMeta?.resumeNumber?.trim() ||
+      currentDetail?.originalResume?.resumeId?.trim() ||
+      currentDetail?.profile.resumeId?.trim() ||
+      currentDetail?.profile.candidateRef?.trim() ||
+      undefined
+    const rawLang =
+      params.resumeLanguageHint ??
+      rawInp.resumeLanguage ??
+      rawInp.language ??
+      candObj?.resumeLanguage ??
+      origReqBody?.resumeLanguage ??
+      origRespResume?.language ??
+      '1'
+    let resumeLanguage: string | number =
+      typeof rawLang === 'number' || (typeof rawLang === 'string' && rawLang.trim()) ? rawLang : '1'
+
+    if ((!jobNumber || !resumeNumber) && typeof cliRunner.lookupZhilianResumeRouteHint === 'function') {
+      const cached = await cliRunner
+        .lookupZhilianResumeRouteHint({
+          hints: [
+            canonicalUid,
+            uid,
+            params.resumeNumberHint,
+            zlMeta?.resumeNumber,
+            zlMeta?.userId,
+            currentDetail?.profile.candidateRef,
+            currentDetail?.profile.resumeId
+          ],
+          workspaceDir: candidateWorkspaceDir
+        })
+        .catch(() => null)
+      if (!jobNumber && cached?.jobNumber) jobNumber = cached.jobNumber
+      if (!resumeNumber && cached?.resumeNumber) resumeNumber = cached.resumeNumber
+      if (cached?.resumeLanguage) resumeLanguage = cached.resumeLanguage
+    }
+
+    if (!jobNumber || !resumeNumber) {
+      return {
+        attempted: false,
+        ok: false,
+        format: 'pdf',
+        skippedReason: 'missing_route_for_online_export'
+      }
+    }
+
+    let releaseFlight!: () => void
+    const flightPromise = new Promise<void>((resolve) => {
+      releaseFlight = resolve
+    })
+    zhilianInFlightExports.set(flightKey, flightPromise)
+    try {
+      const runExport = () =>
+        cliRunner.exportZhilianOnlineResume({
+          jobNumber: jobNumber!,
+          resumeNumber: resumeNumber!,
+          resumeLanguage,
+          enterScene: params.enterScene ?? 'RECOMMEND_TAB',
+          format: 'pdf',
+          workspaceDir: candidateWorkspaceDir
+        })
+      const exportRes = await withSoftTimeout(
+        typeof cliRunner.runWithAccountSlot === 'function'
+          ? cliRunner.runWithAccountSlot(resolved.slot, runExport)
+          : runExport(),
+        POST_DOWNLOAD_HYDRATION_TIMEOUT_MS,
+        'ZHILIAN_ONLINE_EXPORT'
+      )
+      const exportedFile = exportRes.ok ? extractExportedOnlineResumeFile(exportRes.data) : null
+      if (!exportRes.ok || !exportedFile) {
+        return {
+          attempted: true,
+          ok: false,
+          format: 'pdf',
+          errorCode: exportRes.errorCode ?? 'ONLINE_EXPORT_FAILED'
+        }
+      }
+      const resolvedExportPath = path.isAbsolute(exportedFile.localPath)
+        ? exportedFile.localPath
+        : path.resolve(candidateWorkspaceDir, exportedFile.localPath)
+      const extractedProbe = await extractLocalAttachmentText({
+        filePath: resolvedExportPath,
+        filename: exportedFile.filename ?? path.basename(resolvedExportPath),
+        mimeType: 'application/pdf',
+        maxChars: 16_000
+      }).catch(() => null)
+      const containsContactInfo = detectContactPresenceInText(extractedProbe?.text)
+      const latestResumeSha =
+        currentDetail?.originalResume?.responseSha256 ??
+        currentDetail?.profile.originalResumeSha256 ??
+        null
+      const savedExport = await effectivePool.archiveOnlineResumeExport({
+        platform: 'zhilian',
+        uid: canonicalUid,
+        localPath: resolvedExportPath,
+        format: 'pdf',
+        source: 'zhilian_official_save_local',
+        filename: exportedFile.filename,
+        sourceResumeSha256: latestResumeSha,
+        containsContactInfo,
+        accountId: resolved.accountId,
+        accountLabel: displayLabel
+      })
+      zhilianDailyAutoExportCounts.set(dailyKey, (zhilianDailyAutoExportCounts.get(dailyKey) ?? 0) + 1)
+      captureBatchStore?.notifyExternalChange('zhilian')
+      return {
+        attempted: true,
+        ok: true,
+        format: 'pdf',
+        sha256: savedExport.onlineResumeExport.sha256,
+        containsContactInfo: savedExport.onlineResumeExport.containsContactInfo ?? null
+      }
+    } catch (exportErr) {
+      const errCode =
+        exportErr && typeof exportErr === 'object' && 'code' in exportErr
+          ? String((exportErr as { code?: unknown }).code || 'ONLINE_EXPORT_ERROR')
+          : 'ONLINE_EXPORT_ERROR'
+      return {
+        attempted: true,
+        ok: false,
+        format: 'pdf',
+        errorCode: errCode
+      }
+    } finally {
+      zhilianInFlightExports.delete(flightKey)
+      releaseFlight()
+    }
+  }
   const jobPromptStore = deps.jobPromptStore ?? new JobPromptStore({ configStore })
   const effectiveTalentPoolStore = talentPoolStore ?? new TalentPoolStore({ configStore })
   const effectiveCaptureBatchStore =
@@ -2635,6 +2909,18 @@ export function createRecruitingToolRegistry(
                   hasArchivedOriginalResume: true
                 })
                 .catch(() => undefined)
+              // Item #251 Hook 2 (Workbench-Entry-Only): active IM Zhilian candidate enters foreground Workbench -> 1-time official PDF export
+              if (input.platform === 'zhilian') {
+                await maybeAutoExportZhilianOfficialPdf({
+                  uid: archived.uid,
+                  resolved,
+                  displayLabel,
+                  rawInput: rawInp,
+                  jobKeyHint: finalJobKey,
+                  resumeNumberHint: candidateRef ?? archived.candidateRef ?? null,
+                  enterScene: 'RECOMMEND_TAB'
+                }).catch(() => undefined)
+              }
             }
           }
 
@@ -3332,7 +3618,7 @@ export function createRecruitingToolRegistry(
                   }
                 }
 
-                // Step B (Liepin only): Official Liepin online-resume export sidecar (Part 3 P0; strictly isolated from `attachment`)
+                // Step B (Liepin & Zhilian): Official platform online-resume export sidecar (strictly isolated from `attachment`)
                 if (input.platform === 'liepin') {
                   const hydrateCandidateRef =
                     hydrationRoute?.archiveCandidateRef ||
@@ -3439,15 +3725,32 @@ export function createRecruitingToolRegistry(
                       exportErr && typeof exportErr === 'object' && 'code' in exportErr
                         ? String((exportErr as { code?: unknown }).code || 'ONLINE_EXPORT_ERROR')
                         : 'ONLINE_EXPORT_ERROR'
-                    onlineResumeExportHydration = {
+                      onlineResumeExportHydration = {
+                        attempted: true,
+                        ok: false,
+                        format: DEFAULT_LIEPIN_ONLINE_EXPORT_FORMAT,
+                        errorCode: errCode
+                      }
+                    }
+                  } else if (input.platform === 'zhilian') {
+                    // Item #251 Hook 3 (Workbench-Entry-Only): attachment-arrived Zhilian candidate -> best-effort 1-time official PDF export
+                    // Completely independent from Priority 1 original attachment archive & AutoZhiyuPushService.
+                    onlineResumeExportHydration = await maybeAutoExportZhilianOfficialPdf({
+                      uid: archivedRes.uid,
+                      resolved,
+                      displayLabel,
+                      rawInput: rawInp,
+                      jobKeyHint: hydrationRoute?.archiveJobId ?? resolvedJobKey ?? archivedRes.jobKey ?? null,
+                      resumeNumberHint: hydrationRoute?.archiveCandidateRef ?? input.candidateRef ?? null,
+                      enterScene: 'RECOMMEND_TAB'
+                    }).catch(() => ({
                       attempted: true,
                       ok: false,
-                      format: DEFAULT_LIEPIN_ONLINE_EXPORT_FORMAT,
-                      errorCode: errCode
-                    }
+                      format: 'pdf' as const,
+                      errorCode: 'ONLINE_EXPORT_ERROR'
+                    }))
                   }
                 }
-              }
 
               if (autoZhiyuPushService) {
                 const invokeOpts = ambientInvokeToolOptions.getStore()
@@ -3855,11 +4158,25 @@ export function createRecruitingToolRegistry(
             })
             .catch(() => undefined)
         }
+        // Item #251 Hook 1 (Workbench-Entry-Only): greeted Zhilian candidate enters foreground Workbench -> 1-time official PDF export
+        let zhilianGreetExport: ZhilianAutoExportResult | null = null
+        if (input.platform === 'zhilian' && targetUid) {
+          zhilianGreetExport = await maybeAutoExportZhilianOfficialPdf({
+            uid: targetUid,
+            resolved,
+            displayLabel,
+            rawInput: effectiveInput,
+            jobKeyHint: resolvedGreetJobKey,
+            resumeNumberHint: greetContactMeta.zhilian?.resumeNumber ?? greetCandidateRef,
+            enterScene: 'RECOMMEND_TAB'
+          }).catch(() => null)
+        }
         // Trigger 3: If candidate already has a verified original attachment archived after `enabledAt`,
         // greeting confirms positive AI screening -> evaluate deterministic auto-push.
+        let greetAutoPushResult: AutoPushAttemptResult | null = null
         if (autoZhiyuPushService && targetUid && greetedEntry?.attachmentVerified) {
           const invokeOpts = ambientInvokeToolOptions.getStore()
-          const greetAutoPush = await autoZhiyuPushService
+          greetAutoPushResult = await autoZhiyuPushService
             .maybeAutoPushCandidate({
               platform: input.platform,
               uid: targetUid,
@@ -3872,14 +4189,26 @@ export function createRecruitingToolRegistry(
               forbiddenSession: invokeOpts?.forbiddenAutoPushSession
             })
             .catch(() => null)
-          if (greetAutoPush && (greetAutoPush.attempted || greetAutoPush.doNotCallZhiyuPushAgain)) {
-            const baseObj = asPlainObject(result.data)
-            const enrichedGreetData =
-              baseObj !== null
-                ? { ...baseObj, autoPushResult: greetAutoPush }
-                : { result: result.data, autoPushResult: greetAutoPush }
-            return formatAccountCliToolResult({ ...result, data: enrichedGreetData }, resolved)
-          }
+        }
+        const includeGreetAutoPush = Boolean(
+          greetAutoPushResult &&
+            (greetAutoPushResult.attempted || greetAutoPushResult.doNotCallZhiyuPushAgain)
+        )
+        if (includeGreetAutoPush || zhilianGreetExport) {
+          const baseObj = asPlainObject(result.data)
+          const enrichedGreetData =
+            baseObj !== null
+              ? {
+                  ...baseObj,
+                  ...(zhilianGreetExport ? { onlineResumeExportHydration: zhilianGreetExport } : {}),
+                  ...(includeGreetAutoPush ? { autoPushResult: greetAutoPushResult } : {})
+                }
+              : {
+                  result: result.data,
+                  ...(zhilianGreetExport ? { onlineResumeExportHydration: zhilianGreetExport } : {}),
+                  ...(includeGreetAutoPush ? { autoPushResult: greetAutoPushResult } : {})
+                }
+          return formatAccountCliToolResult({ ...result, data: enrichedGreetData }, resolved)
         }
       }
       return formatAccountCliToolResult(result, resolved)

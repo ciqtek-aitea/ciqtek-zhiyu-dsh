@@ -2,6 +2,7 @@ import { createHash, randomUUID } from 'node:crypto'
 import fs from 'node:fs/promises'
 import path from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
+import zlib from 'node:zlib'
 import type {
   ArchivedOriginalResume,
   CandidateAttachment,
@@ -12,6 +13,7 @@ import type {
   CandidateUnlockedContact,
   HumanCalibrationVerdict,
   LiepinOnlineExportFormat,
+  OnlineResumeExportSource,
   OriginalResumeBaseInfo,
   OriginalResumeEduItem,
   OriginalResumeJobWant,
@@ -144,6 +146,7 @@ export interface ArchiveOnlineResumeExportInput {
   uid: string
   localPath: string
   format: LiepinOnlineExportFormat
+  source?: OnlineResumeExportSource
   filename?: string | null
   sourceResumeSha256?: string | null
   containsContactInfo?: boolean | null
@@ -1663,6 +1666,17 @@ function buildIndexEntryFromProfile(
       profile.onlineResumeExport?.kind === 'platform_online_export' &&
         profile.onlineResumeExport.verified === true
     ),
+    ...(profile.onlineResumeExport?.kind === 'platform_online_export' &&
+    profile.onlineResumeExport.verified === true
+      ? {
+          onlineResumeExportFormat: profile.onlineResumeExport.format,
+          onlineResumeExportSha256: profile.onlineResumeExport.sha256 ?? null,
+          onlineResumeExportFilename: profile.onlineResumeExport.filename ?? null,
+          onlineResumeExportSource: profile.onlineResumeExport.source,
+          onlineResumeExportSizeBytes: profile.onlineResumeExport.sizeBytes ?? null,
+          onlineResumeExportArchivedAt: profile.onlineResumeExport.archivedAt ?? null
+        }
+      : {}),
     attachmentVerified:
       profile.attachment.kind === 'original_attachment' && profile.attachment.verified,
     attachmentFilename: profile.attachment.filename,
@@ -5282,6 +5296,9 @@ export class TalentPoolStore {
 
       const nowIso = new Date().toISOString()
       const existingProfile = await this.readProfileByDir(dirName)
+      const resolvedSource: OnlineResumeExportSource =
+        input.source ??
+        (platform === 'zhilian' ? 'zhilian_official_save_local' : 'liepin_sphinx_generate_doc')
       const onlineResumeExport: TalentPoolOnlineResumeExport = {
         kind: 'platform_online_export',
         format: input.format,
@@ -5292,7 +5309,7 @@ export class TalentPoolStore {
         sha256,
         sizeBytes: bytes.byteLength,
         mimeType,
-        source: 'liepin_sphinx_generate_doc',
+        source: resolvedSource,
         archivedAt: nowIso,
         sourceResumeSha256:
           asNonEmptyString(input.sourceResumeSha256) ??
@@ -5403,4 +5420,115 @@ export class TalentPoolStore {
       return null
     }
   }
+
+  /**
+   * Local-only read-only helper extracting allowlisted `https://*.zhaopin.com` / `https://*.zhaopin.cn`
+   * `/URI` contact/action links from an archived Zhilian official PDF.
+   * NEVER persisted in `index.json` or logs, and NEVER exposed to Bot / `[DINGTALK_HM_SESSION]` / `@xs` tools.
+   */
+  async extractArchivedZhilianOnlineExportContactUrls(uid: string): Promise<string[]> {
+    const resolved = await this.resolveArchivedOnlineResumeExport(uid, 'zhilian')
+    if (!resolved || resolved.format !== 'pdf' || resolved.mimeType !== 'application/pdf') {
+      return []
+    }
+    try {
+      const bytes = await fs.readFile(resolved.filePath)
+      return extractAllowlistedZhaopinPdfContactUrls(bytes)
+    } catch {
+      return []
+    }
+  }
+}
+
+const ALLOWED_ZHAOPIN_PDF_LINK_SUFFIXES = ['zhaopin.com', 'zhaopin.cn'] as const
+
+function isAllowedZhaopinContactUrl(raw: string): string | null {
+  const trimmed = raw.trim()
+  if (!trimmed || trimmed.length > 2000) return null
+  try {
+    const parsed = new URL(trimmed)
+    if (parsed.protocol !== 'https:' || parsed.username || parsed.password || parsed.port) {
+      return null
+    }
+    const host = parsed.hostname.toLowerCase()
+    const allowed = ALLOWED_ZHAOPIN_PDF_LINK_SUFFIXES.some(
+      (suffix) => host === suffix || host.endsWith(`.${suffix}`)
+    )
+    return allowed ? parsed.href : null
+  } catch {
+    return null
+  }
+}
+
+/**
+ * Pure read-only PDF `/URI` extractor returning strictly allowlisted `https://*.zhaopin.com` /
+ * `https://*.zhaopin.cn` links (deduped, capped at 4) for local HR desktop convenience.
+ */
+export function extractAllowlistedZhaopinPdfContactUrls(bytes: Buffer): string[] {
+  if (!Buffer.isBuffer(bytes) || bytes.byteLength < 5) return []
+  if (bytes.subarray(0, 5).toString('latin1') !== '%PDF-') return []
+
+  const found: string[] = []
+  const seen = new Set<string>()
+  const addRaw = (raw: string) => {
+    if (found.length >= 4) return
+    const normalized = isAllowedZhaopinContactUrl(raw)
+    if (normalized && !seen.has(normalized)) {
+      seen.add(normalized)
+      found.push(normalized)
+    }
+  }
+  const scanText = (text: string) => {
+    for (const m of text.matchAll(/\/URI\s*\(([^)]{1,2000})\)/g)) {
+      const unescaped = (m[1] ?? '').replace(/\\([()\\])/g, '$1')
+      addRaw(unescaped)
+      if (found.length >= 4) return
+    }
+    for (const m of text.matchAll(/\/URI\s*<([0-9a-fA-F]{2,4000})>/g)) {
+      try {
+        addRaw(Buffer.from(m[1] ?? '', 'hex').toString('utf8'))
+      } catch {
+        // Ignore malformed hex string
+      }
+      if (found.length >= 4) return
+    }
+  }
+
+  scanText(bytes.toString('latin1'))
+  if (found.length >= 4) return found
+
+  // Scan FlateDecode object streams (bounded to avoid decompression bombs)
+  const streamToken = Buffer.from('stream')
+  const endStreamToken = Buffer.from('endstream')
+  let pos = 0
+  let streamsScanned = 0
+  while (pos < bytes.length && streamsScanned < 64 && found.length < 4) {
+    const sIdx = bytes.indexOf(streamToken, pos)
+    if (sIdx === -1) break
+    let dataStart = sIdx + 6
+    if (bytes[dataStart] === 0x0d && bytes[dataStart + 1] === 0x0a) dataStart += 2
+    else if (bytes[dataStart] === 0x0a) dataStart += 1
+    else {
+      pos = dataStart
+      continue
+    }
+    const eIdx = bytes.indexOf(endStreamToken, dataStart)
+    if (eIdx === -1) break
+    let slice = bytes.subarray(dataStart, eIdx)
+    while (slice.length > 0 && (slice[slice.length - 1] === 0x0a || slice[slice.length - 1] === 0x0d)) {
+      slice = slice.subarray(0, slice.length - 1)
+    }
+    streamsScanned += 1
+    if (slice.length > 0 && slice.length <= 2 * 1024 * 1024) {
+      try {
+        const inflated = zlib.inflateSync(slice, { maxOutputLength: 4 * 1024 * 1024 })
+        scanText(inflated.toString('latin1'))
+      } catch {
+        // Ignore non-FlateDecode streams
+      }
+    }
+    pos = eIdx + 9
+  }
+
+  return found
 }

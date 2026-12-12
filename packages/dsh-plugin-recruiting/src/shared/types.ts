@@ -232,6 +232,24 @@ export type CandidatePushStatus =
 
 export type CandidatePushMode = 'manual' | 'auto'
 
+export type PushMaterialSourceKind = 'original_attachment' | 'platform_online_export'
+
+export type OnlineResumeExportSource =
+  | 'liepin_sphinx_generate_doc'
+  | 'zhilian_official_save_local'
+
+export interface ReviewCandidateOnlineResumeExport {
+  kind: 'platform_online_export'
+  format: LiepinOnlineExportFormat
+  verified: boolean
+  sha256: string | null
+  filename: string | null
+  sizeBytes?: number | null
+  source?: OnlineResumeExportSource | null
+  archivedAt?: string | null
+  localPath?: string | null
+}
+
 export interface CandidatePushState {
   status: CandidatePushStatus
   requestId: string | null
@@ -239,6 +257,7 @@ export interface CandidatePushState {
   reconciledAt?: string | null
   lastError?: string | null
   pushMode?: CandidatePushMode | null
+  fileSourceKind?: PushMaterialSourceKind | null
   autoPushedAt?: string | null
   autoPushAttemptedAt?: string | null
   autoPushError?: string | null
@@ -278,6 +297,7 @@ export interface ReviewCandidate {
   humanVerdict?: HumanCalibrationVerdict
   calibrationNote?: string
   attachment: CandidateAttachment
+  onlineResumeExport?: ReviewCandidateOnlineResumeExport | null
   pushState: CandidatePushState
   sourceEvidence?: string
   currentTitle?: string
@@ -470,6 +490,7 @@ export interface PushTransaction {
   candidateUids: string[]
   reviewerIds: string[]
   materialIds: Record<string, string>
+  materialSourceKinds?: Record<string, PushMaterialSourceKind>
   status: PushTransactionStatus
   batchId: string | null
   locked: boolean
@@ -733,7 +754,7 @@ export interface TalentPoolOnlineResumeExport {
   sha256: string | null
   sizeBytes: number | null
   mimeType: string | null
-  source: 'liepin_sphinx_generate_doc'
+  source: OnlineResumeExportSource
   archivedAt: string | null
   sourceResumeSha256: string | null
   containsContactInfo?: boolean | null
@@ -973,6 +994,12 @@ export interface TalentPoolIndexEntry {
   hasUnlockedPhone?: boolean
   hasUnlockedEmail?: boolean
   hasOnlineResumeExport?: boolean
+  onlineResumeExportFormat?: LiepinOnlineExportFormat | null
+  onlineResumeExportSha256?: string | null
+  onlineResumeExportFilename?: string | null
+  onlineResumeExportSource?: OnlineResumeExportSource | null
+  onlineResumeExportSizeBytes?: number | null
+  onlineResumeExportArchivedAt?: string | null
   attachmentVerified: boolean
   attachmentFilename: string | null
   attachmentSha256: string | null
@@ -1013,6 +1040,11 @@ export interface TalentPoolListResponse {
 export interface TalentPoolCandidateDetail {
   profile: TalentPoolCandidateProfile
   originalResume: ArchivedOriginalResume | null
+  /**
+   * Transient, strictly local authenticated HR desktop-only allowlisted zhaopin contact/action URLs
+   * extracted on demand from an archived Zhilian official PDF. NEVER persisted to disk or exposed to Bot tools.
+   */
+  onlineExportContactUrls?: string[]
 }
 
 export interface TalentPoolSyncResult {
