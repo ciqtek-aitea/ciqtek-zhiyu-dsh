@@ -154,24 +154,276 @@ const optionalIdStringField = z
   .pipe(z.string().min(1))
   .optional()
 
+function parseJsonStringIfWrapped(raw: unknown): unknown {
+  let current: unknown = raw
+  for (let depth = 0; depth < 2; depth += 1) {
+    if (typeof current !== 'string') break
+    const trimmed = current.trim()
+    if (
+      (trimmed.startsWith('{') && trimmed.endsWith('}')) ||
+      (trimmed.startsWith('[') && trimmed.endsWith(']'))
+    ) {
+      try {
+        current = JSON.parse(trimmed) as unknown
+      } catch {
+        break
+      }
+    } else {
+      break
+    }
+  }
+  return current
+}
+
 const optionalJsonObjectField = z.preprocess((raw) => {
   if (raw === undefined || raw === null) return undefined
-  if (typeof raw === 'string') {
-    const trimmed = raw.trim()
-    if (!trimmed) return undefined
-    if (trimmed.startsWith('{') && trimmed.endsWith('}')) {
-      try {
-        const parsed = JSON.parse(trimmed) as unknown
-        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-          return parsed
-        }
-      } catch {
-        return raw
-      }
-    }
+  if (typeof raw === 'string' && !raw.trim()) return undefined
+  const parsed = parseJsonStringIfWrapped(raw)
+  if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+    return parsed
   }
   return raw
 }, z.record(z.string(), z.unknown()).optional())
+
+const requiredJsonObjectField = (emptyMessage: string) =>
+  z.preprocess(
+    (raw) => parseJsonStringIfWrapped(raw),
+    z.record(z.string(), z.unknown()).refine((obj) => Object.keys(obj).length > 0, {
+      message: emptyMessage
+    })
+  )
+
+const REVIEW_PLACEHOLDER_VALUES = new Set(['', 'n/a', 'na', 'none', 'null', 'undefined', '-', 't'])
+
+function cleanOptionalReviewString(raw: unknown): string | null {
+  if (typeof raw !== 'string') return null
+  const trimmed = raw.trim()
+  if (!trimmed) return null
+  if (REVIEW_PLACEHOLDER_VALUES.has(trimmed.toLowerCase())) return null
+  return trimmed
+}
+
+function normalizeReviewDecision(raw: unknown): unknown {
+  if (typeof raw !== 'string') return raw
+  const v = raw.trim().toLowerCase()
+  if (v === 'recommend' || v === 'review' || v === 'reject') return v
+  if (v === 'hold' || v === 'maybe' || v === 'pending' || v === 'borderline' || v === '待核' || v === '待定') {
+    return 'review'
+  }
+  if (v === 'pass' || v === 'strong_recommend' || v === '推荐') return 'recommend'
+  if (v === 'fail' || v === 'no' || v === '淘汰' || v === '不合适') return 'reject'
+  return raw
+}
+
+function normalizeReviewJobContextInput(raw: unknown): unknown {
+  const parsed = parseJsonStringIfWrapped(raw)
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return parsed
+  const obj = parsed as Record<string, unknown>
+  const title = typeof obj.title === 'string' ? obj.title.trim() : ''
+  const rawKey = typeof obj.key === 'string' ? obj.key.trim() : ''
+  const rawJobId =
+    typeof obj.jobId === 'string'
+      ? obj.jobId.trim()
+      : typeof obj.jobId === 'number' && Number.isFinite(obj.jobId)
+        ? String(obj.jobId)
+        : typeof obj.jobNumber === 'string'
+          ? obj.jobNumber.trim()
+          : ''
+  const effectiveKey = rawKey || rawJobId || title
+  const next: Record<string, unknown> = {
+    ...obj,
+    ...(effectiveKey ? { key: effectiveKey } : {}),
+    ...(title ? { title } : {})
+  }
+  if (
+    next.recruitmentType !== undefined &&
+    next.recruitmentType !== 'social' &&
+    next.recruitmentType !== 'campus' &&
+    next.recruitmentType !== 'unknown'
+  ) {
+    delete next.recruitmentType
+  }
+  return next
+}
+
+function normalizeReviewAttachmentInput(raw: unknown): Record<string, unknown> {
+  const defaultAttachment = {
+    kind: 'none',
+    verified: false,
+    localPath: null,
+    sha256: null,
+    filename: null
+  }
+  const parsed = parseJsonStringIfWrapped(raw)
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    return defaultAttachment
+  }
+  const obj = parsed as Record<string, unknown>
+  const rawKind = typeof obj.kind === 'string' ? obj.kind.trim().toLowerCase() : ''
+  let kind: 'original_attachment' | 'none' = 'none'
+  if (
+    rawKind === 'original_attachment' ||
+    rawKind === 'pdf' ||
+    rawKind === 'word' ||
+    rawKind === 'doc' ||
+    rawKind === 'docx' ||
+    rawKind === 'file' ||
+    rawKind === 'attachment' ||
+    rawKind === 'resume_pdf'
+  ) {
+    kind = 'original_attachment'
+  } else if (
+    rawKind === 'none' ||
+    rawKind === 'online_resume' ||
+    rawKind === 'online' ||
+    rawKind === ''
+  ) {
+    kind = 'none'
+  }
+  const localPath = cleanOptionalReviewString(obj.localPath)
+  const rawSha = cleanOptionalReviewString(obj.sha256)
+  const sha256 = rawSha && /^[a-f0-9]{64}$/i.test(rawSha) ? rawSha.toLowerCase() : null
+  const filename = cleanOptionalReviewString(obj.filename)
+  const verified =
+    kind === 'original_attachment' && Boolean(obj.verified === true) && Boolean(sha256) && Boolean(localPath)
+  return {
+    kind,
+    verified,
+    localPath: kind === 'original_attachment' ? localPath : null,
+    sha256: kind === 'original_attachment' ? sha256 : null,
+    filename: kind === 'original_attachment' ? filename : null,
+    ...(typeof obj.reason === 'string' ? { reason: obj.reason } : {}),
+    ...(typeof obj.sizeLabel === 'string' ? { sizeLabel: obj.sizeLabel } : {}),
+    ...(typeof obj.sourceUrl === 'string' ? { sourceUrl: obj.sourceUrl } : {})
+  }
+}
+
+function normalizeReviewPushStateInput(raw: unknown): Record<string, unknown> {
+  const defaultPushState = {
+    status: 'not_pushed',
+    requestId: null,
+    batchId: null
+  }
+  const parsed = parseJsonStringIfWrapped(raw)
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    return defaultPushState
+  }
+  const obj = parsed as Record<string, unknown>
+  const validStatuses = new Set(['not_pushed', 'pushing', 'succeeded', 'unknown', 'failed'])
+  const status =
+    typeof obj.status === 'string' && validStatuses.has(obj.status.trim())
+      ? obj.status.trim()
+      : 'not_pushed'
+  return {
+    ...obj,
+    status,
+    requestId: cleanOptionalReviewString(obj.requestId),
+    batchId: cleanOptionalReviewString(obj.batchId)
+  }
+}
+
+function normalizeReviewCandidateInput(raw: unknown): unknown {
+  const parsed = parseJsonStringIfWrapped(raw)
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return parsed
+  const obj = parsed as Record<string, unknown>
+  const summary = typeof obj.summary === 'string' ? obj.summary : ''
+  const draftReason =
+    typeof obj.draftReason === 'string' && obj.draftReason.trim().length > 0
+      ? obj.draftReason
+      : summary
+
+  // Coerce score from numeric string and clamp 0..100
+  let score: unknown = obj.score
+  if (typeof score === 'string' && score.trim() !== '') {
+    const n = Number(score.trim())
+    if (Number.isFinite(n)) score = n
+  }
+  if (typeof score === 'number' && Number.isFinite(score)) {
+    score = Math.max(0, Math.min(100, score))
+  }
+
+  // Normalize evidence array (`field`/`point` -> `claim`)
+  const rawEvidence = parseJsonStringIfWrapped(obj.evidence)
+  const evidence = Array.isArray(rawEvidence)
+    ? rawEvidence.map((item) => {
+        const parsedItem = parseJsonStringIfWrapped(item)
+        if (!parsedItem || typeof parsedItem !== 'object' || Array.isArray(parsedItem)) {
+          return parsedItem
+        }
+        const evObj = parsedItem as Record<string, unknown>
+        const claim =
+          (typeof evObj.claim === 'string' && evObj.claim.trim()) ||
+          (typeof evObj.field === 'string' && evObj.field.trim()) ||
+          (typeof evObj.point === 'string' && evObj.point.trim()) ||
+          ''
+        const sourceQuote =
+          (typeof evObj.sourceQuote === 'string' && evObj.sourceQuote) ||
+          (typeof evObj.quote === 'string' && evObj.quote) ||
+          ''
+        return { claim, sourceQuote }
+      })
+    : rawEvidence === undefined || rawEvidence === null
+      ? []
+      : rawEvidence
+
+  // Normalize gaps array
+  const rawGaps = parseJsonStringIfWrapped(obj.gaps)
+  const gaps =
+    rawGaps === undefined || rawGaps === null
+      ? []
+      : typeof rawGaps === 'string'
+        ? rawGaps.trim()
+          ? [rawGaps.trim()]
+          : []
+        : Array.isArray(rawGaps)
+          ? rawGaps.map((g) => (typeof g === 'string' ? g : String(g ?? ''))).filter((g) => g.trim().length > 0)
+          : rawGaps
+
+  const coerceOptionalString = (v: unknown): string | undefined => {
+    if (typeof v === 'string') return v
+    if (typeof v === 'number' && Number.isFinite(v)) return String(v)
+    return undefined
+  }
+
+  const normalizedChannel =
+    obj.sourcingChannel === undefined || obj.sourcingChannel === null
+      ? obj.sourcingChannel
+      : normalizeSourcingChannel(obj.sourcingChannel) ?? undefined
+
+  return {
+    ...obj,
+    uid:
+      typeof obj.uid === 'number' && Number.isFinite(obj.uid)
+        ? String(obj.uid)
+        : typeof obj.uid === 'string'
+          ? obj.uid.trim()
+          : obj.uid,
+    decision: normalizeReviewDecision(obj.decision),
+    score,
+    summary,
+    draftReason,
+    evidence,
+    gaps,
+    ...(normalizedChannel !== undefined ? { sourcingChannel: normalizedChannel } : {}),
+    ...(obj.experienceYears !== undefined
+      ? { experienceYears: coerceOptionalString(obj.experienceYears) }
+      : {}),
+    ...(obj.salary !== undefined ? { salary: coerceOptionalString(obj.salary) } : {}),
+    attachment: normalizeReviewAttachmentInput(obj.attachment),
+    pushState: normalizeReviewPushStateInput(obj.pushState)
+  }
+}
+
+const saveReviewJobContextInputSchema = z.preprocess(
+  normalizeReviewJobContextInput,
+  jobContextSchema
+)
+
+const saveReviewCandidatesInputSchema = z.preprocess((raw) => {
+  const parsed = parseJsonStringIfWrapped(raw)
+  if (!Array.isArray(parsed)) return parsed
+  return parsed.map((item) => normalizeReviewCandidateInput(item))
+}, z.array(reviewCandidateSchema).min(1))
 
 export interface ChannelAccountsToolResult {
   ok: true
@@ -207,23 +459,19 @@ export const recommendInputSchema = z.object({
   continuation: z.string().optional(),
   limit: z.number().int().min(1).max(30).optional(),
   resume: z.boolean().optional(),
-  extraInput: z.record(z.string(), z.unknown()).optional()
+  extraInput: optionalJsonObjectField
 })
 
 export const searchInputSchema = z.object({
   account: optionalAccountField,
   jobId: z.string().min(1, '必须提供猎聘职位 jobId'),
-  input: z.record(z.string(), z.unknown()).refine((obj) => Object.keys(obj).length > 0, {
-    message: '必须提供已核平台搜索载荷 input 对象'
-  }),
+  input: requiredJsonObjectField('必须提供已核平台搜索载荷 input 对象'),
   resume: z.boolean().optional()
 })
 
 export const resumeInputSchema = z.object({
   account: optionalAccountField,
-  input: z.record(z.string(), z.unknown()).refine((obj) => Object.keys(obj).length > 0, {
-    message: '必须提供简历查询参数 input（含 requestId / jobId / candidateRef 等）'
-  }),
+  input: requiredJsonObjectField('必须提供简历查询参数 input（含 requestId / jobId / candidateRef 等）'),
   execute: z.boolean().optional().default(false)
 })
 
@@ -231,7 +479,7 @@ export const attachmentsInputSchema = z.object({
   account: optionalAccountField,
   candidateRef: z.string().min(1).optional(),
   attachmentMessageId: z.string().min(1).optional(),
-  downloadInput: z.record(z.string(), z.unknown()).optional(),
+  downloadInput: optionalJsonObjectField,
   executeDownload: z.boolean().optional().default(false)
 })
 
@@ -239,8 +487,8 @@ export const saveReviewInputSchema = z.object({
   roundId: z.string().min(1).max(120),
   platform: platformIdSchema.default('liepin'),
   account: optionalAccountField,
-  jobContext: jobContextSchema,
-  candidates: z.array(reviewCandidateSchema).min(1),
+  jobContext: saveReviewJobContextInputSchema,
+  candidates: saveReviewCandidatesInputSchema,
   mergeMode: z.enum(['merge', 'replace']).optional().default('merge')
 })
 
@@ -517,7 +765,8 @@ export const zhiyuPushInputSchema = z.object({
   appendTo: z.string().trim().min(1).max(200).optional(),
   revisionReason: z.string().trim().min(1).max(5000).optional(),
   execute: z.boolean().optional().default(false),
-  confirmedByUser: z.boolean().optional().default(false)
+  confirmedByUser: z.boolean().optional().default(false),
+  allowCrossPlatformDuplicatePush: z.boolean().optional().default(false)
 })
 
 export const calibrationListInputSchema = z.object({
@@ -2260,7 +2509,7 @@ export function createRecruitingToolRegistry(
   > = {
     name: 'recruit_round_save_review',
     description:
-      '将结构化 AI 初筛结果经 Zod Schema 校验、原文 sourceQuote 逐字溯源及缺项防幻觉校验后落盘至 .workbench/rounds/<roundId>/review-candidates.json。默认 mergeMode="merge" 按 uid 增量合并进同 roundId（不覆盖同轮已保存候选人，并保留已核原件与推送状态）；每次调用最多落盘 5 位候选人（建议 3–5 人/批分批保存），严禁一次性塞入 10–20 人导致模型输出 token 截断；优先只落盘已调用 recruit_liepin_resume 读取完整在线简历全文的候选人。后端自动挂载本地已拉取的 100% 完整原始在线简历并永久写入留痕人才库，绝不自动推送知遇。',
+      '将结构化 AI 初筛结果经 Zod Schema 校验、原文 sourceQuote 逐字溯源及缺项防幻觉校验后落盘至 .workbench/rounds/<roundId>/review-candidates.json。默认 mergeMode="merge" 按 uid 增量合并进同 roundId（不覆盖同轮已保存候选人，并保留已核原件与推送状态）；每次调用最多落盘 5 位候选人（建议 3–5 人/批分批保存），严禁一次性塞入 10–20 人导致模型输出 token 截断；优先只落盘已调用 recruit_channel_resume 读取完整在线简历全文或已下载本人附件原件的候选人。attachment 与 pushState 可省略，后端自动挂载本地已拉取的 100% 完整原始在线简历、已核本人原件与真实推送状态并永久写入留痕人才库。',
     readOnly: false,
     inputSchema: saveReviewInputSchema,
     execute: async (input) => {
@@ -4333,7 +4582,8 @@ export function createRecruitingToolRegistry(
         appendTo: input.appendTo,
         revisionReason: input.revisionReason,
         execute: input.execute,
-        confirmedByUser: input.confirmedByUser
+        confirmedByUser: input.confirmedByUser,
+        allowCrossPlatformDuplicatePush: input.allowCrossPlatformDuplicatePush
       })
     }
   }

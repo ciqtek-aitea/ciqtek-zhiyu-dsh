@@ -4,6 +4,9 @@ import path from 'node:path'
 import type {
   CandidatePushState,
   CandidatePushStatus,
+  CrossPlatformAlreadyPushedWarning,
+  CrossPlatformPushDuplicateSummary,
+  InBatchDuplicateWarning,
   JobAutoPushReviewerSnapshot,
   PlatformId,
   PushMaterialSourceKind,
@@ -12,6 +15,10 @@ import type {
   ReviewRoundFile,
   ZhiyuReviewer
 } from '../../shared/types.js'
+import {
+  evaluateCrossPlatformPair,
+  formatCrossPlatformMatchByLabels
+} from '../../shared/dedup-semantics.js'
 import type { CaptureBatchStore } from './capture-batch-store.js'
 import type { ChannelSessionCoordinator } from './channel-coordinator.js'
 import type { ConfigStore } from './config-store.js'
@@ -96,6 +103,7 @@ export interface HttpPushBatchInput {
   requestId?: string
   appendTo?: string
   revisionReason?: string
+  allowCrossPlatformDuplicatePush?: boolean
 }
 
 export interface BotPushBatchInput {
@@ -114,6 +122,7 @@ export interface BotPushBatchInput {
   revisionReason?: string
   execute?: boolean
   confirmedByUser?: boolean
+  allowCrossPlatformDuplicatePush?: boolean
 }
 
 export interface BotPushReadyCandidate {
@@ -182,6 +191,7 @@ export interface BotPushBatchResult {
   lockedUnknownCandidates: BotPushLockedUnknownCandidate[]
   inProgressCandidates: BotPushInProgressCandidate[]
   alreadyPushedCandidates: BotPushAlreadyPushedCandidate[]
+  crossPlatformDuplicateWarnings?: CrossPlatformPushDuplicateSummary
   nextStep: string
 }
 
@@ -1091,6 +1101,270 @@ export class ZhiyuPushService {
   }
 
   /**
+   * Inspects a batch of push candidates (single-platform or multi-platform) against:
+   * (a) cross-platform peers already pushed/pushing/unknown on Zhiyu (`alreadyPushedOnPlatforms` for confirmed,
+   *     `nameOnlyWarnings` for unmasked same-name without contact conflict);
+   * (b) intra-batch cross-platform duplicates (`inBatchDuplicates`, marking confirmed duplicates with
+   *     `autoDeduplicated: true, skippedReason: 'CROSS_PLATFORM_DUPLICATE_IN_BATCH'` while keeping
+   *     Priority-1 original_attachment / newer copy).
+   */
+  async inspectCrossPlatformPushDuplicates(
+    items: ReadonlyArray<{
+      platform: PlatformId
+      uid: string
+      name: string
+      phoneHash?: string | null
+      emailHash?: string | null
+      attachmentSha256?: string | null
+      fileSourceKind?: PushMaterialSourceKind | null
+      capturedAtMs?: number
+    }>
+  ): Promise<{
+    summary: CrossPlatformPushDuplicateSummary
+    skippedDuplicateKeys: Set<string>
+  }> {
+    const alreadyPushedOnPlatforms: CrossPlatformAlreadyPushedWarning[] = []
+    const inBatchDuplicates: InBatchDuplicateWarning[] = []
+    const nameOnlyWarnings: CrossPlatformAlreadyPushedWarning[] = []
+    const skippedDuplicateKeys = new Set<string>()
+
+    const poolAll = await this.talentPoolStore
+      .listTalentPool({ foregroundOnly: false })
+      .catch(() => null)
+    const poolItems = poolAll?.items ?? []
+
+    // (a) Check each item against already-pushed / pushing / unknown peers on OTHER platforms
+    for (const item of items) {
+      for (const peer of poolItems) {
+        if (peer.platform === item.platform) continue
+        const peerPushStatus = peer.latestPushState?.status ?? peer.latestPushStatus ?? 'not_pushed'
+        if (
+          peerPushStatus !== 'succeeded' &&
+          peerPushStatus !== 'pushing' &&
+          peerPushStatus !== 'unknown'
+        ) {
+          continue
+        }
+        const pairEval = evaluateCrossPlatformPair(
+          {
+            platform: item.platform,
+            uid: item.uid,
+            name: item.name,
+            phoneHash: item.phoneHash ?? null,
+            emailHash: item.emailHash ?? null,
+            attachmentSha256: item.attachmentSha256 ?? null
+          },
+          {
+            platform: peer.platform,
+            uid: peer.uid,
+            name: peer.name,
+            phoneHash: peer.phoneHash ?? null,
+            emailHash: peer.emailHash ?? null,
+            attachmentSha256: peer.attachmentVerified ? peer.attachmentSha256 : null
+          }
+        )
+        if (!pairEval) continue
+        const warning: CrossPlatformAlreadyPushedWarning = {
+          uid: item.uid,
+          name: item.name,
+          platform: item.platform,
+          peerPlatform: peer.platform,
+          peerUid: peer.uid,
+          peerName: peer.name,
+          peerPushStatus,
+          peerBatchId: peer.latestPushState?.batchId ?? null,
+          confidence: pairEval.confidence,
+          matchBy: pairEval.matchBy
+        }
+        if (pairEval.confidence === 'confirmed') {
+          alreadyPushedOnPlatforms.push(warning)
+        } else {
+          nameOnlyWarnings.push(warning)
+        }
+      }
+    }
+
+    // (b) Check intra-batch cross-platform duplicates (and auto-deduplicate confirmed pairs)
+    const priorityRank = (it: (typeof items)[number], idx: number): number => {
+      const sourceRank = it.fileSourceKind === 'original_attachment' ? 2 : 1
+      return sourceRank * 1e15 + (it.capturedAtMs ?? 0) - idx
+    }
+    for (let i = 0; i < items.length; i += 1) {
+      const a = items[i]!
+      const aKey = `${a.platform}:${a.uid}`
+      if (skippedDuplicateKeys.has(aKey)) continue
+      for (let j = i + 1; j < items.length; j += 1) {
+        const b = items[j]!
+        const bKey = `${b.platform}:${b.uid}`
+        if (a.platform === b.platform || skippedDuplicateKeys.has(bKey)) continue
+        const pairEval = evaluateCrossPlatformPair(
+          {
+            platform: a.platform,
+            uid: a.uid,
+            name: a.name,
+            phoneHash: a.phoneHash ?? null,
+            emailHash: a.emailHash ?? null,
+            attachmentSha256: a.attachmentSha256 ?? null
+          },
+          {
+            platform: b.platform,
+            uid: b.uid,
+            name: b.name,
+            phoneHash: b.phoneHash ?? null,
+            emailHash: b.emailHash ?? null,
+            attachmentSha256: b.attachmentSha256 ?? null
+          }
+        )
+        if (!pairEval) continue
+        if (pairEval.confidence === 'confirmed') {
+          const keepA = priorityRank(a, i) >= priorityRank(b, j)
+          const kept = keepA ? a : b
+          const dup = keepA ? b : a
+          skippedDuplicateKeys.add(`${dup.platform}:${dup.uid}`)
+          inBatchDuplicates.push({
+            keptUid: kept.uid,
+            keptPlatform: kept.platform,
+            keptName: kept.name,
+            duplicateUid: dup.uid,
+            duplicatePlatform: dup.platform,
+            duplicateName: dup.name,
+            confidence: 'confirmed',
+            matchBy: pairEval.matchBy,
+            autoDeduplicated: true,
+            skippedReason: 'CROSS_PLATFORM_DUPLICATE_IN_BATCH'
+          })
+          if (!keepA) break
+        } else {
+          inBatchDuplicates.push({
+            keptUid: a.uid,
+            keptPlatform: a.platform,
+            keptName: a.name,
+            duplicateUid: b.uid,
+            duplicatePlatform: b.platform,
+            duplicateName: b.name,
+            confidence: 'name_only',
+            matchBy: pairEval.matchBy,
+            autoDeduplicated: false,
+            skippedReason: null
+          })
+          nameOnlyWarnings.push({
+            uid: a.uid,
+            name: a.name,
+            platform: a.platform,
+            peerPlatform: b.platform,
+            peerUid: b.uid,
+            peerName: b.name,
+            peerPushStatus: 'not_pushed',
+            peerBatchId: null,
+            confidence: 'name_only',
+            matchBy: pairEval.matchBy
+          })
+        }
+      }
+    }
+
+    return {
+      summary: {
+        alreadyPushedOnPlatforms,
+        inBatchDuplicates,
+        nameOnlyWarnings
+      },
+      skippedDuplicateKeys
+    }
+  }
+
+  /**
+   * Executes a multi-platform batch push with automatic pre-push deduplication of confirmed
+   * cross-platform duplicates within the same selection (uploading only the kept Priority-1 copy).
+   */
+  async executeMultiPlatformPushForHttp(
+    groups: ReadonlyArray<HttpPushBatchInput>
+  ): Promise<{
+    results: PushBatchResult[]
+    duplicateSummary: CrossPlatformPushDuplicateSummary
+    skippedCandidates: Array<{ platform: PlatformId; uid: string; skippedReason: 'CROSS_PLATFORM_DUPLICATE_IN_BATCH' }>
+  }> {
+    const inspectedGroups: Array<{
+      group: HttpPushBatchInput
+      inspections: ResolvedCandidateInspection[]
+    }> = []
+    const flatItems: Array<{
+      platform: PlatformId
+      uid: string
+      name: string
+      phoneHash?: string | null
+      emailHash?: string | null
+      attachmentSha256?: string | null
+      fileSourceKind?: PushMaterialSourceKind | null
+      capturedAtMs?: number
+    }> = []
+
+    for (const group of groups) {
+      const explicitRoundId = group.roundId?.trim() || ''
+      const existingExplicitRound = explicitRoundId
+        ? await this.configStore.readRoundIfExists(explicitRoundId).catch(() => null)
+        : null
+      const inspections = await this.inspectCandidates(
+        group.platform,
+        group.candidateUids,
+        existingExplicitRound,
+        { allowZhilianOfficialExport: group.platform === 'zhilian' }
+      )
+      inspectedGroups.push({ group, inspections })
+      for (const insp of inspections) {
+        flatItems.push({
+          platform: group.platform,
+          uid: insp.canonicalUid,
+          name: insp.name,
+          phoneHash: insp.profileDetail?.profile.phoneHash ?? null,
+          emailHash: insp.profileDetail?.profile.emailHash ?? null,
+          attachmentSha256:
+            insp.verifiedOriginal?.fileSourceKind === 'original_attachment'
+              ? insp.verifiedOriginal.sha256
+              : insp.profileDetail?.profile.attachment?.verified
+                ? insp.profileDetail.profile.attachment.sha256
+                : null,
+          fileSourceKind: insp.verifiedOriginal?.fileSourceKind ?? null,
+          capturedAtMs: Date.parse(insp.profileDetail?.profile.updatedAt ?? '') || 0
+        })
+      }
+    }
+
+    const { summary, skippedDuplicateKeys } =
+      await this.inspectCrossPlatformPushDuplicates(flatItems)
+    const skippedCandidates: Array<{
+      platform: PlatformId
+      uid: string
+      skippedReason: 'CROSS_PLATFORM_DUPLICATE_IN_BATCH'
+    }> = []
+    const results: PushBatchResult[] = []
+
+    for (const { group, inspections } of inspectedGroups) {
+      const keptUids: string[] = []
+      for (const insp of inspections) {
+        const key = `${group.platform}:${insp.canonicalUid}`
+        if (skippedDuplicateKeys.has(key)) {
+          skippedCandidates.push({
+            platform: group.platform,
+            uid: insp.canonicalUid,
+            skippedReason: 'CROSS_PLATFORM_DUPLICATE_IN_BATCH'
+          })
+          continue
+        }
+        keptUids.push(insp.canonicalUid)
+      }
+      if (keptUids.length === 0) continue
+      const res = await this.executePushForHttp({
+        ...group,
+        candidateUids: keptUids
+      })
+      results.push(res)
+    }
+
+    return { results, duplicateSummary: summary, skippedCandidates }
+  }
+
+  /**
    * Core HTTP endpoint orchestration (`POST /api/recruiting/zhiyu/push`):
    * preserves exact HTTP error semantics (`ZhiyuClientError`) while sharing alias normalization,
    * direct-push round materialization, dynamic platform account resolution, and post-push store sync.
@@ -1129,6 +1403,41 @@ export class ZhiyuPushService {
         : await this.inspectCandidates(input.platform, input.candidateUids, existingRound, {
             allowZhilianOfficialExport
           })
+
+    // Pre-push cross-platform duplicate guard (block confirmed already-pushed unless explicitly acknowledged)
+    const crossCheck = await this.inspectCrossPlatformPushDuplicates(
+      inspections.map((insp) => ({
+        platform: input.platform,
+        uid: insp.canonicalUid,
+        name: insp.name,
+        phoneHash: insp.profileDetail?.profile.phoneHash ?? null,
+        emailHash: insp.profileDetail?.profile.emailHash ?? null,
+        attachmentSha256:
+          insp.verifiedOriginal?.fileSourceKind === 'original_attachment'
+            ? insp.verifiedOriginal.sha256
+            : insp.profileDetail?.profile.attachment?.verified
+              ? insp.profileDetail.profile.attachment.sha256
+              : null,
+        fileSourceKind: insp.verifiedOriginal?.fileSourceKind ?? null,
+        capturedAtMs: Date.parse(insp.profileDetail?.profile.updatedAt ?? '') || 0
+      }))
+    )
+    if (
+      crossCheck.summary.alreadyPushedOnPlatforms.length > 0 &&
+      input.allowCrossPlatformDuplicatePush !== true
+    ) {
+      const desc = crossCheck.summary.alreadyPushedOnPlatforms
+        .map(
+          (w) =>
+            `${w.name}（已在 ${w.peerPlatform} 推送知遇，命中：${formatCrossPlatformMatchByLabels(w.matchBy).join('/')}）`
+        )
+        .join('；')
+      throw new ZhiyuClientError(
+        'CROSS_PLATFORM_ALREADY_PUSHED',
+        `检测到跨平台重复候选人已推送过知遇，已自动阻断防重复上传：${desc}。如确需重复推送，请显式确认 allowCrossPlatformDuplicatePush=true。`
+      )
+    }
+
     await this.materializeRoundForPush({
       roundId: resolvedRoundId,
       platform: input.platform,
@@ -1504,12 +1813,34 @@ export class ZhiyuPushService {
       }
     }
 
+    const crossCheck = await this.inspectCrossPlatformPushDuplicates(
+      inspections.map((insp) => ({
+        platform: input.platform,
+        uid: insp.canonicalUid,
+        name: insp.name,
+        phoneHash: insp.profileDetail?.profile.phoneHash ?? null,
+        emailHash: insp.profileDetail?.profile.emailHash ?? null,
+        attachmentSha256:
+          insp.verifiedOriginal?.fileSourceKind === 'original_attachment'
+            ? insp.verifiedOriginal.sha256
+            : insp.profileDetail?.profile.attachment?.verified
+              ? insp.profileDetail.profile.attachment.sha256
+              : null,
+        fileSourceKind: insp.verifiedOriginal?.fileSourceKind ?? null,
+        capturedAtMs: Date.parse(insp.profileDetail?.profile.updatedAt ?? '') || 0
+      }))
+    )
+    const crossPlatformDuplicateWarnings = crossCheck.summary
+    const hasConfirmedCrossPlatformAlreadyPushed =
+      crossPlatformDuplicateWarnings.alreadyPushedOnPlatforms.length > 0
+
     const canExecute =
       authStatus.authenticated &&
       missingOriginalCandidates.length === 0 &&
       lockedUnknownCandidates.length === 0 &&
       inProgressCandidates.length === 0 &&
       alreadyPushedCandidates.length === 0 &&
+      (!hasConfirmedCrossPlatformAlreadyPushed || input.allowCrossPlatformDuplicatePush === true) &&
       readyCandidates.length > 0
 
     const basePayload = {
@@ -1526,7 +1857,8 @@ export class ZhiyuPushService {
       missingOriginalCandidates,
       lockedUnknownCandidates,
       inProgressCandidates,
-      alreadyPushedCandidates
+      alreadyPushedCandidates,
+      crossPlatformDuplicateWarnings
     }
 
     // 1. Preview mode (default execute: false -> 0 network writes, 0 disk writes)
@@ -1549,17 +1881,35 @@ export class ZhiyuPushService {
             : '全部待推候选人均缺少已核验的本人附件原件，请先向候选人索要并下载归档原件后再推知遇。'
       } else if (alreadyPushedCandidates.length > 0) {
         nextStep = '部分或全部候选人已推送至知遇，请勿重复提交；可直接复用既有批次链接。'
+      } else if (hasConfirmedCrossPlatformAlreadyPushed) {
+        const dupDesc = crossPlatformDuplicateWarnings.alreadyPushedOnPlatforms
+          .map(
+            (w) =>
+              `${w.name}（已在 ${w.peerPlatform} 推过知遇，命中：${formatCrossPlatformMatchByLabels(w.matchBy).join('/')}）`
+          )
+          .join('；')
+        nextStep = `检测到跨平台重复已推知遇：${dupDesc}。请先提醒 HR 核实；如确实需要跨平台重复推送，请获 HR 明确确认后传 allowCrossPlatformDuplicatePush: true。`
+      } else if (crossPlatformDuplicateWarnings.nameOnlyWarnings.length > 0) {
+        const nameDesc = crossPlatformDuplicateWarnings.nameOnlyWarnings
+          .map((w) => `${w.name}（与 ${w.peerPlatform} 候选人同名）`)
+          .join('、')
+        nextStep = `跨平台同名提醒（不阻断）：${nameDesc}，请提示 HR 核对是否为同一人后再确认推送。`
       }
       const sourceNote =
         officialExportReadyCount > 0
           ? `（其中 ${officialExportReadyCount} 人使用智联官方导出 PDF，非本人上传附件）`
+          : ''
+      const crossNote = hasConfirmedCrossPlatformAlreadyPushed
+        ? `，跨平台已推警告 ${crossPlatformDuplicateWarnings.alreadyPushedOnPlatforms.length} 人`
+        : crossPlatformDuplicateWarnings.nameOnlyWarnings.length > 0
+          ? `，跨平台同名提醒 ${crossPlatformDuplicateWarnings.nameOnlyWarnings.length} 人`
           : ''
       return {
         ...basePayload,
         ok: true,
         mode: 'preview',
         code: null,
-        message: `推送预览完成：就绪 ${readyCandidates.length} 人${sourceNote}，缺原件 ${missingOriginalCandidates.length} 人，已推送 ${alreadyPushedCandidates.length} 人，未知态锁定 ${lockedUnknownCandidates.length} 人。`,
+        message: `推送预览完成：就绪 ${readyCandidates.length} 人${sourceNote}，缺原件 ${missingOriginalCandidates.length} 人，已推送 ${alreadyPushedCandidates.length} 人，未知态锁定 ${lockedUnknownCandidates.length} 人${crossNote}。`,
         exitCode: null,
         idempotent: false,
         batchId: alreadyPushedCandidates[0]?.batchId ?? null,
@@ -1672,6 +2022,31 @@ export class ZhiyuPushService {
         batchId: alreadyPushedCandidates[0]?.batchId ?? null,
         batchUrl: alreadyPushedCandidates[0]?.batchUrl ?? null,
         nextStep: '请告知 HR 上述候选人已推送及既有批次编号；如仅需推送其余未推人选，请剔除已推候选人后重试。'
+      }
+    }
+
+    if (
+      hasConfirmedCrossPlatformAlreadyPushed &&
+      input.allowCrossPlatformDuplicatePush !== true
+    ) {
+      const summary = crossPlatformDuplicateWarnings.alreadyPushedOnPlatforms
+        .map(
+          (w) =>
+            `${w.name}（已在 ${w.peerPlatform} 推送知遇${w.peerBatchId ? `，批次 ${w.peerBatchId}` : ''}，命中：${formatCrossPlatformMatchByLabels(w.matchBy).join('/')}）`
+        )
+        .join('；')
+      return {
+        ...basePayload,
+        ok: false,
+        mode: 'blocked',
+        code: 'CROSS_PLATFORM_ALREADY_PUSHED',
+        message: `检测到跨平台重复候选人已在其他平台推过知遇，已自动阻断防重复提交：${summary}。`,
+        exitCode: null,
+        idempotent: false,
+        batchId: crossPlatformDuplicateWarnings.alreadyPushedOnPlatforms[0]?.peerBatchId ?? null,
+        batchUrl: null,
+        nextStep:
+          '请先向 HR 提醒上述跨平台重复已推记录；若 HR 核实后明确要求重复推送，可传 allowCrossPlatformDuplicatePush: true 后重试。'
       }
     }
 

@@ -284,6 +284,54 @@ export interface CandidateResumeBlock {
   detail: string
 }
 
+export type CrossPlatformDuplicateMatchBy = 'phone' | 'email' | 'attachment' | 'name'
+
+export type CrossPlatformDuplicateConfidence = 'confirmed' | 'name_only'
+
+export interface CrossPlatformDuplicateMatch {
+  platform: PlatformId
+  uid: string
+  name: string
+  batchId: string | null
+  batchNumber: number | null
+  jobTitle: string | null
+  pushStatus: CandidatePushStatus
+  confidence: CrossPlatformDuplicateConfidence
+  matchBy: CrossPlatformDuplicateMatchBy[]
+}
+
+export interface CrossPlatformAlreadyPushedWarning {
+  uid: string
+  name: string
+  platform: PlatformId
+  peerPlatform: PlatformId
+  peerUid: string
+  peerName: string
+  peerPushStatus: CandidatePushStatus
+  peerBatchId: string | null
+  confidence: CrossPlatformDuplicateConfidence
+  matchBy: CrossPlatformDuplicateMatchBy[]
+}
+
+export interface InBatchDuplicateWarning {
+  keptUid: string
+  keptPlatform: PlatformId
+  keptName: string
+  duplicateUid: string
+  duplicatePlatform: PlatformId
+  duplicateName: string
+  confidence: CrossPlatformDuplicateConfidence
+  matchBy: CrossPlatformDuplicateMatchBy[]
+  autoDeduplicated: boolean
+  skippedReason: 'CROSS_PLATFORM_DUPLICATE_IN_BATCH' | null
+}
+
+export interface CrossPlatformPushDuplicateSummary {
+  alreadyPushedOnPlatforms: CrossPlatformAlreadyPushedWarning[]
+  inBatchDuplicates: InBatchDuplicateWarning[]
+  nameOnlyWarnings: CrossPlatformAlreadyPushedWarning[]
+}
+
 export interface ReviewCandidate {
   uid: string
   name: string
@@ -330,6 +378,8 @@ export interface ReviewCandidate {
   capturedAt?: string | null
   occurrenceCount?: number
   occurrenceIndex?: number
+  priorBatchNumbers?: number[]
+  crossPlatformDuplicates?: CrossPlatformDuplicateMatch[]
 }
 
 export type CaptureBatchSource = 'ai_turn' | 'review_round' | 'legacy_inferred'
@@ -911,6 +961,12 @@ export interface TalentPoolCandidateProfile {
   candidateId: string | null
   resumeId: string | null
   encodeUsercId: string | null
+  /** Historical aliases (e.g. rotated BOSS securityId / encryptGeekId / Zhilian resumeNumber & userId). */
+  aliases?: string[]
+  /** Non-reversible SHA-256 of normalized unmasked phone (never plaintext PII). */
+  phoneHash?: string | null
+  /** Non-reversible SHA-256 of normalized lowercased email (never plaintext PII). */
+  emailHash?: string | null
   name: string
   city: string | null
   education: string | null
@@ -958,6 +1014,12 @@ export interface TalentPoolIndexEntry {
   candidateRef: string | null
   candidateId: string | null
   resumeId: string | null
+  /** Historical aliases for same-platform dedup & lookup. */
+  aliases?: string[]
+  /** Non-reversible SHA-256 of normalized unmasked phone (STRICTLY ZERO plaintext PII in index.json). */
+  phoneHash?: string | null
+  /** Non-reversible SHA-256 of normalized lowercased email (STRICTLY ZERO plaintext PII in index.json). */
+  emailHash?: string | null
   name: string
   city: string | null
   education: string | null
@@ -1114,6 +1176,7 @@ export type AutoPushSkippedReason =
   | 'AI_REJECTED'
   | 'UNRATED_INBOUND_NEEDS_AI_SCREEN'
   | 'ALREADY_PUSHED'
+  | 'CROSS_PLATFORM_ALREADY_PUSHED'
   | 'PUSH_IN_PROGRESS'
   | 'PUSH_LOCKED_UNKNOWN'
   | 'RECENT_AUTO_PUSH_FAILED'

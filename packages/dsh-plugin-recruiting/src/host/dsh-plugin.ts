@@ -789,6 +789,7 @@ export const ZHIYU_PUSH_OUTPUT_SCHEMA: DshValueSchemaSpec = {
         }
       }
     },
+    crossPlatformDuplicateWarnings: { type: 'json' },
     nextStep: { type: 'string', required: true }
   }
 }
@@ -1613,7 +1614,7 @@ export function assertExplicitAdditionalProperties(
   }
 }
 
-function compileValueSpecToJsonSchema(spec: DshValueSchemaSpec): Record<string, unknown> {
+export function compileValueSpecToJsonSchema(spec: DshValueSchemaSpec): Record<string, unknown> {
   assertExplicitAdditionalProperties(spec)
   if ('oneOf' in spec) {
     return {
@@ -3938,7 +3939,8 @@ export function buildRecruitingDshToolSpecs(
           description: '传 true 时沿 SQLite 已保存游标自动续翻下一页，到达末页自动返回 exhausted: true 且不发网络请求。'
         },
         extraInput: {
-          type: 'json',
+          type: 'object',
+          additionalProperties: true,
           description: '附加已核平台过滤字段（可选 JSON 对象）。'
         }
       },
@@ -3975,7 +3977,8 @@ export function buildRecruitingDshToolSpecs(
           description: '工作区已配置的猎聘在招职位 ID（来自 recruit_liepin_jobs）。'
         },
         input: {
-          type: 'json',
+          type: 'object',
+          additionalProperties: true,
           required: true,
           description:
             '平台搜索条件 JSON 对象。首页示例：{"keywords":"硬件工程师","curPage":0,"keysRelation":"","eduLevelTzCode":"040"}（字段为 keywords 而非 keyword，curPage 固定为 0，支持 activeStatus、workyears 等平台字段）；传 resume: true 自动续翻时传相同筛选条件（不带 curPage / continuation）。'
@@ -4014,7 +4017,8 @@ export function buildRecruitingDshToolSpecs(
       parameters: {
         account: ACCOUNT_PARAM_SPEC,
         input: {
-          type: 'json',
+          type: 'object',
+          additionalProperties: true,
           required: true,
           description:
             '简历查询载荷 JSON 对象，示例：{"requestId":"req-001","jobId":"<职位ID>","candidateRef":"lp_xxx","roundId":"<可选轮次ID>"}。同轮同岗已核快照直接复用不再联网。'
@@ -4061,7 +4065,8 @@ export function buildRecruitingDshToolSpecs(
           description: '可选：附件所在的会话消息 ID，仅查该条消息的附件快照。'
         },
         downloadInput: {
-          type: 'json',
+          type: 'object',
+          additionalProperties: true,
           description: '可选：本人原件下载载荷 JSON 对象（仅下载已收到原件，绝不发起索要）。'
         },
         executeDownload: {
@@ -4094,7 +4099,7 @@ export function buildRecruitingDshToolSpecs(
     {
       name: 'recruit_round_save_review',
       description:
-        '将结构化 AI 初筛结果经 Zod Schema 校验、原文 sourceQuote 逐字溯源及缺项防幻觉校验后落盘至 .workbench/rounds/<roundId>/review-candidates.json。默认按 uid 增量合并落盘（mergeMode="merge"），绝不覆盖同轮已保存候选人；每次调用最多落盘 5 位候选人（建议 3–5 人/批分批保存），严禁一次性塞入 10–20 人导致模型输出 token 上限截断！优先只落盘已调用 recruit_liepin_resume 读取完整在线简历全文的候选人（不要为未读全文的普通卡片逐人手抄引文浪费 token）。后端会自动挂载本地已拉取的 100% 完整原始在线简历，并将本轮候选人永久持久化写入跨轮次留痕人才库，绝不自动推送知遇。',
+        '将结构化 AI 初筛结果经 Zod Schema 校验、原文 sourceQuote 逐字溯源及缺项防幻觉校验后落盘至 .workbench/rounds/<roundId>/review-candidates.json。默认按 uid 增量合并落盘（mergeMode="merge"），绝不覆盖同轮已保存候选人；每次调用最多落盘 5 位候选人（建议 3–5 人/批分批保存），严禁一次性塞入 10–20 人导致模型输出 token 上限截断！优先只落盘已调用 recruit_channel_resume 读取完整在线简历全文或已下载本人附件原件的候选人。attachment 与 pushState 均为可选，宿主机自动从本地留痕人才库挂载已核本人原件与真实推送状态（切勿伪造占位值）；已定稿并开启自动推知遇的岗位判 recommend 且具已核原件时由宿主机自动受控推送，未开启则绝不自动推送。',
       environment: 'independent',
       timeoutMs: 30_000,
       isConcurrencySafe: () => false,
@@ -4109,17 +4114,125 @@ export function buildRecruitingDshToolSpecs(
           enum: ['liepin', 'boss', 'zhilian', '51job'],
           description: '来源招聘平台（默认 liepin）。'
         },
+        account: ACCOUNT_PARAM_SPEC,
         jobContext: {
-          type: 'json',
+          type: 'object',
+          additionalProperties: true,
           required: true,
-          description: '职位上下文对象（含 jobId、title、city、requirements 等）。'
+          description:
+            '职位上下文对象（必填 title 与 key；若仅传 jobId 将自动回退为 key，可选 requirements、recruitmentType）。',
+          properties: {
+            key: {
+              type: 'string',
+              description: '岗位唯一标识 key（推荐使用平台 jobId/jobNumber 或岗位提示词 jobKey；省略时自动回退 jobId 或 title）。'
+            },
+            jobId: {
+              type: 'string',
+              description: '可选：平台职位 ID（未传 key 时自动回退为 key）。'
+            },
+            title: {
+              type: 'string',
+              required: true,
+              description: '目标岗位名称。'
+            },
+            requirements: {
+              type: 'string',
+              description: '可选：本轮评审核心岗位要求摘要。'
+            },
+            recruitmentType: {
+              type: 'string',
+              enum: ['social', 'campus', 'unknown'],
+              description: '可选：社招/校招分类。'
+            }
+          }
         },
         candidates: {
           type: 'array',
           required: true,
-          items: { type: 'json' },
           description:
-            '结构化候选人初筛结果数组（含 evidence[].sourceQuote 原文摘录、gaps 与可选 sourcingChannel: "recommend"|"search"|"im"）。建议每批 3–5 人（最多 5 人/批），优先仅落盘已读完整在线简历的候选人；多次调用同 roundId 会自动按 uid 增量合并。'
+            '结构化候选人初筛结果数组（建议每批 3–5 人，最多 5 人/批；多次调用同 roundId 按 uid 增量合并）。attachment 与 pushState 均可省略，由宿主机自动从磁盘回填。',
+          items: {
+            type: 'object',
+            additionalProperties: true,
+            properties: {
+              uid: {
+                type: 'string',
+                required: true,
+                description: '候选人唯一 ID（来自 recruit_channel_resume / recruit_calibration_list 等工具返回）。'
+              },
+              name: {
+                type: 'string',
+                required: true,
+                description: '候选人姓名。'
+              },
+              decision: {
+                type: 'string',
+                required: true,
+                enum: ['recommend', 'review', 'reject'],
+                description: 'AI 初筛结论：recommend（推荐）、review（待核）、reject（淘汰）。'
+              },
+              score: {
+                type: 'number',
+                required: true,
+                description: 'AI 综合匹配分（0~100）。'
+              },
+              summary: {
+                type: 'string',
+                required: true,
+                description: '一句话核心初筛结论摘要。'
+              },
+              evidence: {
+                type: 'array',
+                description: '逐字溯源证据列表（每条 sourceQuote 必须是简历原文逐字子串）。',
+                items: {
+                  type: 'object',
+                  additionalProperties: true,
+                  properties: {
+                    claim: {
+                      type: 'string',
+                      required: true,
+                      description: '命中的岗位要点或能力结论。'
+                    },
+                    sourceQuote: {
+                      type: 'string',
+                      required: true,
+                      description: '简历原文中的逐字摘录片段。'
+                    }
+                  }
+                }
+              },
+              gaps: {
+                type: 'array',
+                description: '缺项、风险点或简历未体现的待核项列表（无缺项可传 []）。',
+                items: { type: 'string' }
+              },
+              draftReason: {
+                type: 'string',
+                description: '可选：推荐/待核理由草稿（省略时自动沿用 summary）。'
+              },
+              sourcingChannel: {
+                type: 'string',
+                enum: ['recommend', 'search', 'im'],
+                description: '可选：来源渠道（recommend/search/im）。'
+              },
+              currentTitle: { type: 'string', description: '可选：当前/最近职位。' },
+              company: { type: 'string', description: '可选：当前/最近公司。' },
+              salary: { type: 'string', description: '可选：期望薪资。' },
+              experienceYears: { type: 'string', description: '可选：工作年限。' },
+              education: { type: 'string', description: '可选：学历/毕业院校。' },
+              city: { type: 'string', description: '可选：所在城市。' },
+              attachment: {
+                type: 'object',
+                additionalProperties: true,
+                description: '可选（建议省略）：宿主机自动从留痕人才库挂载已核本人原件，请勿传伪造占位值。'
+              },
+              pushState: {
+                type: 'object',
+                additionalProperties: true,
+                description: '可选（建议省略）：宿主机自动保留真实知遇推送状态，请勿传伪造占位值。'
+              }
+            }
+          }
         },
         mergeMode: {
           type: 'string',
@@ -6321,7 +6434,8 @@ export function buildRecruitingDshToolSpecs(
           description: '发送类型：dm（单聊用人部门 staffId）或 group（群聊 openConversationId）。'
         },
         staffIds: {
-          type: 'json',
+          type: 'array',
+          items: { type: 'string' },
           description: '单聊接收人钉钉 staffId 数组（targetType=dm 时必填）。'
         },
         openConversationId: {
@@ -6334,7 +6448,8 @@ export function buildRecruitingDshToolSpecs(
           description: '目标岗位名称（用于标题、防刷冷却与回复自动关联）。'
         },
         questions: {
-          type: 'json',
+          type: 'array',
+          items: { type: 'string' },
           required: true,
           description: '需要用人部门确认的关键问题字符串数组（建议 2~4 条简洁核心问题）。'
         },
@@ -6375,15 +6490,26 @@ export function buildRecruitingDshToolSpecs(
         if (!jobTitle) {
           throw new ToolArgsErrorCtor(['jobTitle: 岗位名称不能为空'])
         }
-        const questions = Array.isArray(args.questions)
-          ? args.questions.map((q) => String(q ?? '').trim()).filter(Boolean)
-          : []
+        const parseStringArrayArg = (raw: unknown): string[] => {
+          let val = raw
+          if (typeof val === 'string') {
+            const trimmed = val.trim()
+            if (trimmed.startsWith('[') && trimmed.endsWith(']')) {
+              try {
+                val = JSON.parse(trimmed) as unknown
+              } catch {
+                // fall through
+              }
+            }
+          }
+          return Array.isArray(val) ? val.map((q) => String(q ?? '').trim()).filter(Boolean) : []
+        }
+        const questions = parseStringArrayArg(args.questions)
         if (questions.length === 0) {
           throw new ToolArgsErrorCtor(['questions: 请提供至少 1 条追问问题数组'])
         }
-        const staffIds = Array.isArray(args.staffIds)
-          ? args.staffIds.map((s) => String(s ?? '').trim()).filter(Boolean)
-          : undefined
+        const parsedStaffIds = parseStringArrayArg(args.staffIds)
+        const staffIds = parsedStaffIds.length > 0 ? parsedStaffIds : undefined
         const res = await host.dingtalkHmService.askHiringManager({
           targetType,
           staffIds,
@@ -6431,7 +6557,8 @@ export function buildRecruitingDshToolSpecs(
           description: '结构化岗位主画像全文（硬门槛、加分项、排除项、薪资/地点与核验要点）。'
         },
         platformKeywords: {
-          type: 'json',
+          type: 'object',
+          additionalProperties: true,
           description:
             '可选四平台极简检索词映射，如 { "liepin": [...], "boss": [...], "zhilian": [...], "51job": [...] }。'
         },
@@ -6519,12 +6646,22 @@ export function buildRecruitingDshToolSpecs(
           ...(typeof args.jobId === 'string' && args.jobId.trim() ? { jobId: args.jobId.trim() } : {}),
           jobTitle,
           prompt: promptText,
-          platformKeywords:
-            args.platformKeywords &&
-            typeof args.platformKeywords === 'object' &&
-            !Array.isArray(args.platformKeywords)
-              ? (args.platformKeywords as Record<string, string[]>)
-              : undefined,
+          platformKeywords: (() => {
+            let rawPk: unknown = args.platformKeywords
+            if (typeof rawPk === 'string') {
+              const trimmed = rawPk.trim()
+              if (trimmed.startsWith('{') && trimmed.endsWith('}')) {
+                try {
+                  rawPk = JSON.parse(trimmed) as unknown
+                } catch {
+                  rawPk = undefined
+                }
+              }
+            }
+            return rawPk && typeof rawPk === 'object' && !Array.isArray(rawPk)
+              ? (rawPk as Record<string, string[]>)
+              : undefined
+          })(),
           calibrationStatus:
             args.calibrationStatus === 'draft' ||
             args.calibrationStatus === 'calibrating' ||
@@ -6665,6 +6802,10 @@ export function buildRecruitingDshToolSpecs(
         confirmedByUser: {
           type: 'boolean',
           description: '当 execute=true 时必填 true，代表 HR 已在对话中明确指示上传知遇或确认过推送预览。'
+        },
+        allowCrossPlatformDuplicatePush: {
+          type: 'boolean',
+          description: '可选（默认 false）：当候选人命中跨平台已推知遇强匹配（同手机/同邮箱/同简历）时默认阻断；仅在 HR 明确核实并要求重复推送时传 true。'
         }
       },
       output: {

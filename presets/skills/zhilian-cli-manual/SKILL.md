@@ -26,7 +26,18 @@ description: 智联招聘（zhilian）27 原生工具与 recruit-zhilian CLI 精
    - **触顶 1000 条自动切片**：若任一通道 `hit1000Cap: true`（`foundTotal > 1000`），按 **学历 → 工作年限 → 活跃时间** 逐级切片拆成 `< 1000` 子池，逐片扫到硬见底，绝不放弃 1000 之后的人！
 5. **读完整简历全文 → 合适即打招呼再入「校准台」（不打招呼不进前台）**：
    - 列表卡片只做宽召回初筛，凡可能达标人选先调 `recruit_channel_resume` 读取完整在线简历原文（静默归档）。
-   - 对照岗位 JD 确认合适后当场调 `recruit_channel_greet(execute: true)` 打招呼（自动进入前台校准台），并每 **3~5 位** 调用 `recruit_round_save_review({ platform: "zhilian", roundId, jobContext, mergeMode: "merge", candidates: [...] })`（逐字 `sourceQuote` + 缺失项进 `gaps`）；不合适的不打招呼、不进前台。新岗未定稿时提醒首轮小批量（5~10 个招呼）进台校准，不堆未打招呼噪声。
+   - 对照岗位 JD 确认合适后当场调 `recruit_channel_greet(execute: true)` 打招呼（自动进入前台校准台），并每 **3~5 位** 调用 `recruit_round_save_review`（逐字 `sourceQuote` + 缺失项进 `gaps`；**`attachment` 与 `pushState` 均省略，由宿主机自动从本地留痕库回填，切勿手写占位值**）；不合适的不打招呼、不进前台。新岗未定稿时提醒首轮小批量（5~10 个招呼）进台校准，不堆未打招呼噪声。
+   ```json
+   {
+     "platform": "zhilian",
+     "roundId": "zhilian-<jobSlug>-<yyyymmdd>",
+     "mergeMode": "merge",
+     "jobContext": { "key": "<jobNumber>", "title": "<岗位名>", "requirements": "<核心硬门槛>" },
+     "candidates": [
+       { "uid": "<uid>", "name": "<姓名>", "decision": "recommend", "score": 82, "summary": "<一句话结论>", "evidence": [{ "claim": "<要点>", "sourceQuote": "<简历原文逐字子串>" }], "gaps": ["<待核项>"], "draftReason": "<推荐理由>" }
+     ]
+   }
+   ```
 6. **校准台跟进方案 B 确认**：
    - 若 HR 要求跟进校准台候选人（索要附件/发消息），先调 `recruit_calibration_list` 查清原 `accountId` 与会话/原件态，列简洁确认清单等 HR 回「确认」后再按原账号 `execute: true` 执行。
 

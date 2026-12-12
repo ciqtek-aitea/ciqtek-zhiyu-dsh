@@ -200,7 +200,8 @@ export const pushBatchBodySchema = z.object({
   confirmedByUser: z.boolean(),
   requestId: z.string().min(1).optional(),
   appendTo: z.string().min(1).max(200).optional(),
-  revisionReason: z.string().min(1).max(5000).optional()
+  revisionReason: z.string().min(1).max(5000).optional(),
+  allowCrossPlatformDuplicatePush: z.boolean().optional().default(false)
 })
 
 const reconcileBodySchema = z.object({

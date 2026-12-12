@@ -43,6 +43,12 @@ import {
   type HumanFilterValue
 } from '../../shared/calibration-semantics.js'
 import {
+  isValidPositiveNumericId,
+  mergeAliasLists,
+  namesExplicitlyConflict,
+  sameNamespaceExplicitUidsConflict
+} from '../../shared/dedup-semantics.js'
+import {
   extractSourcingChannelFromResumePayload,
   inferSourcingChannelFromIdentifier,
   normalizeSourcingChannel
@@ -739,6 +745,117 @@ export function extractUnmaskedEmail(...candidates: unknown[]): string | null {
     }
   }
   return null
+}
+
+export function computePhoneHash(...candidates: unknown[]): string | null {
+  const clean = extractUnmaskedPhone(...candidates)
+  if (!clean) return null
+  return createHash('sha256').update(clean).digest('hex')
+}
+
+export function computeEmailHash(...candidates: unknown[]): string | null {
+  const clean = extractUnmaskedEmail(...candidates)
+  if (!clean) return null
+  return createHash('sha256').update(clean.trim().toLowerCase()).digest('hex')
+}
+
+interface ExtractedPlatformIdentityBackfill {
+  stableNumericUid: string | null
+  encryptGeekId: string | null
+  candidateId: string | null
+  resumeId: string | null
+  resumeNumber: string | null
+  aliases: string[]
+}
+
+function extractPlatformIdentityAliasesFromResumeDetail(
+  platform: PlatformId,
+  rdv: Record<string, unknown> | null | undefined
+): ExtractedPlatformIdentityBackfill {
+  if (!rdv) {
+    return {
+      stableNumericUid: null,
+      encryptGeekId: null,
+      candidateId: null,
+      resumeId: null,
+      resumeNumber: null,
+      aliases: []
+    }
+  }
+  const aliases: string[] = []
+  let stableNumericUid: string | null = null
+  let encryptGeekId: string | null = null
+  let candidateId: string | null = null
+  let resumeId: string | null = null
+  let resumeNumber: string | null = null
+
+  if (platform === 'boss') {
+    const bossResume = asRecord(rdv.resume) ?? rdv
+    const gbi =
+      asRecord(bossResume?.geekBaseInfo) ??
+      asRecord(asRecord(rdv.geekDetail)?.geekBaseInfo) ??
+      asRecord(rdv.geekBaseInfo)
+    const rawUserId =
+      asNonEmptyString(gbi?.userId) ??
+      asNonEmptyString(gbi?.geekId) ??
+      asNonEmptyString(gbi?.uid) ??
+      asNonEmptyString(rdv.userId) ??
+      asNonEmptyString(rdv.geekId)
+    if (isValidPositiveNumericId(rawUserId)) {
+      stableNumericUid = rawUserId!.trim()
+      aliases.push(stableNumericUid)
+    }
+    encryptGeekId =
+      asNonEmptyString(gbi?.encryptGeekId) ??
+      asNonEmptyString(bossResume?.encryptGeekId) ??
+      asNonEmptyString(rdv.encryptGeekId) ??
+      null
+    if (encryptGeekId) {
+      candidateId = encryptGeekId
+      aliases.push(encryptGeekId)
+    }
+    const secId = asNonEmptyString(rdv.securityId) ?? asNonEmptyString(rdv.candidateRef)
+    if (secId) aliases.push(secId)
+  } else if (platform === 'zhilian') {
+    const respData = asRecord(asRecord(rdv.response)?.data) ?? asRecord(rdv.data) ?? rdv
+    const userObj = asRecord(respData?.user)
+    const candObj = asRecord(respData?.candidate)
+    const resumeObj = asRecord(respData?.resume)
+    const reqBody = asRecord(asRecord(rdv.request)?.body)
+
+    const rawUserId =
+      asNonEmptyString(userObj?.id) ??
+      asNonEmptyString(candObj?.userId) ??
+      asNonEmptyString(respData?.userId)
+    if (isValidPositiveNumericId(rawUserId)) {
+      stableNumericUid = rawUserId!.trim()
+      candidateId = stableNumericUid
+      aliases.push(stableNumericUid)
+    }
+    const rawResumeId =
+      asNonEmptyString(resumeObj?.id) ?? asNonEmptyString(respData?.resumeId)
+    if (rawResumeId && rawResumeId !== '0') {
+      resumeId = rawResumeId
+      aliases.push(rawResumeId)
+    }
+    resumeNumber =
+      asNonEmptyString(reqBody?.resumeNumber) ??
+      asNonEmptyString(respData?.resumeNumber) ??
+      asNonEmptyString(rdv.resumeNumber) ??
+      asNonEmptyString(rdv.candidateRef) ??
+      asNonEmptyString(rdv.uid) ??
+      null
+    if (resumeNumber && resumeNumber !== '0') aliases.push(resumeNumber)
+  }
+
+  return {
+    stableNumericUid,
+    encryptGeekId,
+    candidateId,
+    resumeId,
+    resumeNumber,
+    aliases: mergeAliasLists(aliases)
+  }
 }
 
 export function extractUnmaskedWechat(...candidates: unknown[]): string | null {
@@ -1615,6 +1732,16 @@ function buildIndexEntryFromProfile(
     score: profile.latestScore,
     evidence: latestEvidence
   })
+  const mergedAliases = mergeAliasLists(
+    profile.aliases,
+    profile.candidateRef,
+    profile.candidateId,
+    profile.resumeId
+  ).filter((a) => a !== profile.uid)
+  const resolvedPhoneHash =
+    profile.phoneHash ?? computePhoneHash(profile.unlockedContact?.phone)
+  const resolvedEmailHash =
+    profile.emailHash ?? computeEmailHash(profile.unlockedContact?.email)
   return {
     uid: profile.uid,
     dirName,
@@ -1624,6 +1751,9 @@ function buildIndexEntryFromProfile(
     candidateRef: profile.candidateRef,
     candidateId: profile.candidateId,
     resumeId: profile.resumeId,
+    ...(mergedAliases.length > 0 ? { aliases: mergedAliases } : {}),
+    ...(resolvedPhoneHash ? { phoneHash: resolvedPhoneHash } : {}),
+    ...(resolvedEmailHash ? { emailHash: resolvedEmailHash } : {}),
     name: profile.name,
     city: profile.city,
     education: profile.education,
@@ -1742,6 +1872,9 @@ function extractGenericPlatformResume(
   candidateIdHint: string | null
   candidateRefHint: string | null
   resumeIdHint: string | null
+  aliasesHint: string[]
+  bossStableNumericUid: string | null
+  bossEncryptGeekId: string | null
   sourceLabel: string
 } | null {
   const responseObj = asRecord(innerData.response)
@@ -2212,27 +2345,62 @@ function extractGenericPlatformResume(
     return null
   }
 
-  const uidHint =
-    asNonEmptyString(innerData.uid) ??
-    asNonEmptyString(innerData.rawUid) ??
-    asNonEmptyString(innerData.geekId) ??
-    asNonEmptyString(innerData.userId) ??
-    asNonEmptyString(detailObj?.uid) ??
-    asNonEmptyString(detailObj?.userId) ??
-    asNonEmptyString(baseSource?.userId) ??
-    asNonEmptyString(baseSource?.geekId) ??
-    asNonEmptyString(baseSource?.uid) ??
-    asNonEmptyString(detailObj?.resumeNumber) ??
-    asNonEmptyString(detailObj?.number) ??
-    asNonEmptyString(detailObj?.securityId) ??
-    asNonEmptyString(userObj?.id) ??
-    null
-  const candidateIdHint =
+  const bossPositiveNumericId =
+    [
+      innerData.uid,
+      innerData.rawUid,
+      innerData.geekId,
+      innerData.userId,
+      detailObj?.uid,
+      detailObj?.userId,
+      baseSource?.userId,
+      baseSource?.geekId,
+      baseSource?.uid
+    ]
+      .map((v) => asNonEmptyString(v))
+      .find((v) => isValidPositiveNumericId(v)) ?? null
+  const bossEncryptGeekId =
     asNonEmptyString(baseSource?.encryptGeekId) ??
     asNonEmptyString(detailObj?.encryptGeekId) ??
     asNonEmptyString(innerData.encryptGeekId) ??
-    asNonEmptyString(baseSource?.userId) ??
-    uidHint
+    null
+  const rdvIdentity = extractPlatformIdentityAliasesFromResumeDetail(platform, innerData)
+
+  const uidHint =
+    platform === 'boss'
+      ? bossPositiveNumericId ??
+        bossEncryptGeekId ??
+        asNonEmptyString(detailObj?.securityId) ??
+        asNonEmptyString(innerData.securityId) ??
+        null
+      : [
+          asNonEmptyString(innerData.uid),
+          asNonEmptyString(innerData.rawUid),
+          asNonEmptyString(innerData.geekId),
+          asNonEmptyString(innerData.userId),
+          asNonEmptyString(detailObj?.uid),
+          asNonEmptyString(detailObj?.userId),
+          asNonEmptyString(baseSource?.userId),
+          asNonEmptyString(baseSource?.geekId),
+          asNonEmptyString(baseSource?.uid),
+          asNonEmptyString(detailObj?.resumeNumber),
+          asNonEmptyString(detailObj?.number),
+          asNonEmptyString(detailObj?.securityId),
+          asNonEmptyString(userObj?.id),
+          rdvIdentity.resumeNumber,
+          rdvIdentity.stableNumericUid
+        ].find((v) => Boolean(v && v !== '0')) ?? null
+  const candidateIdHint =
+    platform === 'boss'
+      ? bossEncryptGeekId ?? bossPositiveNumericId ?? null
+      : platform === 'zhilian'
+        ? rdvIdentity.candidateId ??
+          (isValidPositiveNumericId(userObj?.id) ? asNonEmptyString(userObj?.id) : null) ??
+          (isValidPositiveNumericId(baseSource?.userId) ? asNonEmptyString(baseSource?.userId) : null) ??
+          null
+        : bossEncryptGeekId ??
+          (isValidPositiveNumericId(baseSource?.userId) ? asNonEmptyString(baseSource?.userId) : null) ??
+          uidHint
   const candidateRefHint =
     asNonEmptyString(innerData.candidateRef) ??
     asNonEmptyString(innerData.securityId) ??
@@ -2241,13 +2409,24 @@ function extractGenericPlatformResume(
     asNonEmptyString(detailObj?.securityId) ??
     asNonEmptyString(detailObj?.resumeNumber) ??
     asNonEmptyString(detailObj?.number) ??
+    rdvIdentity.resumeNumber ??
     null
   const resumeIdHint =
     asNonEmptyString(innerData.resumeId) ??
     asNonEmptyString(detailObj?.resumeId) ??
+    rdvIdentity.resumeId ??
     asNonEmptyString(detailObj?.resumeNumber) ??
     asNonEmptyString(detailObj?.number) ??
     null
+  const aliasesHint = mergeAliasLists(
+    rdvIdentity.aliases,
+    bossPositiveNumericId,
+    bossEncryptGeekId,
+    uidHint,
+    candidateIdHint,
+    candidateRefHint,
+    resumeIdHint
+  )
 
   return {
     structured,
@@ -2256,6 +2435,9 @@ function extractGenericPlatformResume(
     candidateIdHint,
     candidateRefHint,
     resumeIdHint,
+    aliasesHint,
+    bossStableNumericUid: bossPositiveNumericId,
+    bossEncryptGeekId,
     sourceLabel: asNonEmptyString(innerData.source) ?? `${platform}-online-resume`
   }
 }
@@ -2592,6 +2774,11 @@ export class TalentPoolStore {
       candidateRef?: string | null
       candidateId?: string | null
       resumeId?: string | null
+      aliases?: readonly string[]
+      attachmentSha256?: string | null
+      originalResumeSha256?: string | null
+      phoneHash?: string | null
+      emailHash?: string | null
       name?: string | null
     }
   ): string | null {
@@ -2609,21 +2796,7 @@ export class TalentPoolStore {
       return true
     })
 
-    const findBestAliasMatch = (
-      alias: string | null | undefined,
-      allowCanonicalTargets: boolean
-    ): string | null => {
-      const trimmed = alias?.trim()
-      if (!trimmed) return null
-      const matches = pairs.filter(([, e]) => {
-        if (!allowCanonicalTargets && isCanonicalUserUid(e.uid)) return false
-        return (
-          e.uid === trimmed ||
-          e.candidateRef === trimmed ||
-          e.candidateId === trimmed ||
-          e.resumeId === trimmed
-        )
-      })
+    const rankMatchedEntries = (matches: Array<[string, TalentPoolIndexEntry]>): string | null => {
       if (matches.length === 0) return null
       matches.sort((a, b) => {
         const origDiff = Number(b[1].hasOriginalResume) - Number(a[1].hasOriginalResume)
@@ -2633,8 +2806,73 @@ export class TalentPoolStore {
       return matches[0]![0]
     }
 
+    const findBestAliasMatch = (
+      alias: string | null | undefined,
+      allowCanonicalTargets: boolean
+    ): string | null => {
+      const trimmed = alias?.trim()
+      if (!trimmed || trimmed === '0') return null
+      const matches = pairs.filter(([, e]) => {
+        if (!allowCanonicalTargets && isCanonicalUserUid(e.uid)) return false
+        return (
+          e.uid === trimmed ||
+          e.candidateRef === trimmed ||
+          e.candidateId === trimmed ||
+          e.resumeId === trimmed ||
+          Boolean(e.aliases?.includes(trimmed))
+        )
+      })
+      return rankMatchedEntries(matches)
+    }
+
+    const findByCryptographicContent = (): string | null => {
+      const contentCompatible = (e: TalentPoolIndexEntry): boolean => {
+        if (namesExplicitlyConflict(hints.name, e.name)) return false
+        if (sameNamespaceExplicitUidsConflict(plat ?? e.platform, hints.uid, e.uid)) return false
+        return true
+      }
+      const attSha = hints.attachmentSha256?.trim().toLowerCase()
+      if (attSha && /^[a-f0-9]{64}$/i.test(attSha)) {
+        const attMatches = pairs.filter(
+          ([, e]) =>
+            e.attachmentVerified &&
+            e.attachmentSha256?.trim().toLowerCase() === attSha &&
+            contentCompatible(e)
+        )
+        const best = rankMatchedEntries(attMatches)
+        if (best) return best
+      }
+      const origSha = hints.originalResumeSha256?.trim().toLowerCase()
+      if (origSha && /^[a-f0-9]{64}$/i.test(origSha)) {
+        const origMatches = pairs.filter(
+          ([, e]) =>
+            e.originalResumeSha256?.trim().toLowerCase() === origSha &&
+            contentCompatible(e)
+        )
+        const best = rankMatchedEntries(origMatches)
+        if (best) return best
+      }
+      const phoneHash = hints.phoneHash?.trim().toLowerCase()
+      if (phoneHash && /^[a-f0-9]{64}$/i.test(phoneHash)) {
+        const phoneMatches = pairs.filter(
+          ([, e]) => e.phoneHash?.trim().toLowerCase() === phoneHash
+        )
+        const best = rankMatchedEntries(phoneMatches)
+        if (best) return best
+      }
+      const emailHash = hints.emailHash?.trim().toLowerCase()
+      if (emailHash && /^[a-f0-9]{64}$/i.test(emailHash)) {
+        const emailMatches = pairs.filter(
+          ([, e]) => e.emailHash?.trim().toLowerCase() === emailHash
+        )
+        const best = rankMatchedEntries(emailMatches)
+        if (best) return best
+      }
+      return null
+    }
+
     let directStubKey: string | null = null
-    if (hints.uid) {
+    if (hints.uid && hints.uid.trim() !== '0') {
       let directKey: string | null = null
       if (index.entries[hints.uid] && (!plat || index.entries[hints.uid].platform === plat)) {
         directKey = hints.uid
@@ -2666,10 +2904,14 @@ export class TalentPoolStore {
       if (stubByCid) return stubByCid
       const stubByRid = findBestAliasMatch(hints.resumeId, false)
       if (stubByRid) return stubByRid
+      for (const alias of hints.aliases ?? []) {
+        const stubByAlias = findBestAliasMatch(alias, false)
+        if (stubByAlias) return stubByAlias
+      }
       return directStubKey
     }
 
-    if (hints.uid) {
+    if (hints.uid && hints.uid.trim() !== '0') {
       const byUidOrAlias = findBestAliasMatch(hints.uid, true)
       if (byUidOrAlias) return byUidOrAlias
     }
@@ -2681,6 +2923,12 @@ export class TalentPoolStore {
     if (byCid) return byCid
     const byRid = findBestAliasMatch(hints.resumeId, true)
     if (byRid) return byRid
+    for (const alias of hints.aliases ?? []) {
+      const byAlias = findBestAliasMatch(alias, true)
+      if (byAlias) return byAlias
+    }
+    const byContent = findByCryptographicContent()
+    if (byContent) return byContent
     // Name-only fallback is STRICTLY forbidden whenever an explicit uid or candidateRef is provided
     // and the existing entry has a conflicting uid or candidateRef (prevents cross-person overwrite!).
     if (
@@ -2874,6 +3122,7 @@ export class TalentPoolStore {
         platform,
         accountId: incomingAccountId ?? undefined,
         uid: rawUid,
+        attachmentSha256: actualSha256,
         name: asNonEmptyString(input.name)
       })
       const matchedEntry = matchedKey ? index.entries[matchedKey] : undefined
@@ -2928,6 +3177,10 @@ export class TalentPoolStore {
         normalizeSourcingChannel(input.sourcingChannel) ??
         inferSourcingChannelFromIdentifier(incomingRoundId)
 
+      const mergedAliases = mergeAliasLists(
+        existingProfile?.aliases,
+        rawUid !== canonicalUid ? rawUid : null
+      ).filter((a) => a !== canonicalUid)
       const profile: TalentPoolCandidateProfile = existingProfile
         ? {
             ...existingProfile,
@@ -2936,6 +3189,7 @@ export class TalentPoolStore {
             ...(incomingAccountLabel ?? existingProfile.accountLabel
               ? { accountLabel: incomingAccountLabel ?? existingProfile.accountLabel }
               : {}),
+            ...(mergedAliases.length > 0 ? { aliases: mergedAliases } : {}),
             name:
               existingProfile.name &&
               existingProfile.name !== canonicalUid &&
@@ -3130,14 +3384,64 @@ export class TalentPoolStore {
     const metaAccountId = asNonEmptyString(meta.accountId)
     const metaAccountLabel = asNonEmptyString(meta.accountLabel)
     const bossStableNumericUid =
-      platform === 'boss' && genericExtracted?.uidHint && /^\d+$/.test(genericExtracted.uidHint)
-        ? genericExtracted.uidHint
-        : null
+      platform === 'boss' &&
+      genericExtracted?.bossStableNumericUid &&
+      isValidPositiveNumericId(genericExtracted.bossStableNumericUid)
+        ? genericExtracted.bossStableNumericUid
+        : platform === 'boss' &&
+            genericExtracted?.uidHint &&
+            isValidPositiveNumericId(genericExtracted.uidHint)
+          ? genericExtracted.uidHint
+          : null
+    const bossEncryptGeekId =
+      platform === 'boss' ? genericExtracted?.bossEncryptGeekId ?? null : null
     const rawMetaUid = asNonEmptyString(meta.uid)
+    const rawMetaUidIsInvalidOrEphemeralBoss =
+      platform === 'boss' &&
+      Boolean(
+        rawMetaUid &&
+          (rawMetaUid === '0' || (!isValidPositiveNumericId(rawMetaUid) && rawMetaUid.length > 64))
+      )
     const effectiveMetaUid =
-      platform === 'boss' && rawMetaUid && !/^\d+$/.test(rawMetaUid) && bossStableNumericUid
-        ? bossStableNumericUid
-        : rawMetaUid
+      platform === 'boss' && (rawMetaUidIsInvalidOrEphemeralBoss || (rawMetaUid && !isValidPositiveNumericId(rawMetaUid)))
+        ? bossStableNumericUid ?? bossEncryptGeekId ?? (rawMetaUid === '0' ? null : rawMetaUid)
+        : rawMetaUid === '0' && platform === 'boss'
+          ? bossStableNumericUid ?? bossEncryptGeekId ?? null
+          : rawMetaUid
+
+    const rawCompletenessText =
+      typeof completeness?.text === 'string' && completeness.text.trim().length > 0
+        ? completeness.text
+        : null
+    const fullText =
+      rawCompletenessText ?? genericExtracted?.fullText ?? buildFullTextFromStructured(structured)
+    if (!fullText.trim()) return null
+
+    const responseSha256 =
+      asNonEmptyString(completeness?.responseSha256) ??
+      createHash('sha256')
+        .update(JSON.stringify({ platform, resumeDetailVo, completeness, fullText }))
+        .digest('hex')
+    const archivedAt = asNonEmptyString(meta.archivedAt) ?? new Date().toISOString()
+    const derivedUnlockedContact = deriveUnlockedContactFromBaseInfo(structured.baseInfo, archivedAt)
+    const incomingPhoneHash = computePhoneHash(
+      derivedUnlockedContact?.phone,
+      structured.baseInfo.phone
+    )
+    const incomingEmailHash = computeEmailHash(
+      derivedUnlockedContact?.email,
+      structured.baseInfo.email
+    )
+    const incomingAliases = mergeAliasLists(
+      genericExtracted?.aliasesHint,
+      rawMetaUid && rawMetaUid !== '0' ? rawMetaUid : null,
+      candidateRef,
+      candidateId,
+      resumeId,
+      bossStableNumericUid,
+      bossEncryptGeekId
+    )
+
     const matchedKey = this.findMatchingEntryKeyInIndex(index, {
       platform,
       accountId: metaAccountId ?? undefined,
@@ -3145,28 +3449,45 @@ export class TalentPoolStore {
         effectiveMetaUid ??
         (encodeUsercId ? `user:${encodeUsercId}` : null) ??
         bossStableNumericUid ??
+        bossEncryptGeekId ??
         genericExtracted?.uidHint ??
         null,
       candidateRef,
       candidateId,
       resumeId,
+      aliases: incomingAliases,
+      originalResumeSha256: responseSha256,
+      phoneHash: incomingPhoneHash,
+      emailHash: incomingEmailHash,
       name: structured.baseInfo.name
     })
     const matchedEntry = matchedKey ? index.entries[matchedKey] : undefined
 
+    const matchedUidIsUsable =
+      Boolean(matchedEntry?.uid) &&
+      !(
+        platform === 'boss' &&
+        (matchedEntry!.uid === '0' ||
+          (!isValidPositiveNumericId(matchedEntry!.uid) &&
+            matchedEntry!.uid.length > 64 &&
+            Boolean(bossStableNumericUid || bossEncryptGeekId)))
+      )
+
     const canonicalUid =
       effectiveMetaUid ??
       (encodeUsercId ? `user:${encodeUsercId}` : null) ??
-      (platform === 'boss' && bossStableNumericUid
-        ? bossStableNumericUid
-        : matchedEntry?.uid ?? candidateRef ?? genericExtracted?.uidHint) ??
-      matchedEntry?.uid ??
+      (platform === 'boss' && (bossStableNumericUid ?? bossEncryptGeekId)
+        ? bossStableNumericUid ?? bossEncryptGeekId
+        : (matchedUidIsUsable ? matchedEntry?.uid : null) ??
+          candidateRef ??
+          genericExtracted?.uidHint) ??
+      (matchedUidIsUsable ? matchedEntry?.uid : null) ??
       candidateRef ??
       genericExtracted?.uidHint ??
       candidateId ??
       resumeId
 
-    if (!canonicalUid) return null
+    if (!canonicalUid || (platform === 'boss' && canonicalUid === '0')) return null
 
     const resolvedAccountId = metaAccountId ?? matchedEntry?.accountId ?? null
     const entryKey = toPoolEntryKey(platform, canonicalUid, resolvedAccountId)
@@ -3183,25 +3504,11 @@ export class TalentPoolStore {
     const candidateDir = path.join(this.getRootDir(), 'candidates', dirName)
     await ensureDir0700(candidateDir)
 
-    const rawCompletenessText =
-      typeof completeness?.text === 'string' && completeness.text.trim().length > 0
-        ? completeness.text
-        : null
-    const fullText =
-      rawCompletenessText ?? genericExtracted?.fullText ?? buildFullTextFromStructured(structured)
-    if (!fullText.trim()) return null
-
     const completenessSections = extractSectionsFromCompleteness(completeness)
     const sections =
       completenessSections.length > 0
         ? completenessSections
         : buildSectionsFromStructured(structured, { platform })
-    const responseSha256 =
-      asNonEmptyString(completeness?.responseSha256) ??
-      createHash('sha256')
-        .update(JSON.stringify({ platform, resumeDetailVo, completeness, fullText }))
-        .digest('hex')
-    const archivedAt = asNonEmptyString(meta.archivedAt) ?? new Date().toISOString()
 
     const archived: ArchivedOriginalResume = {
       schemaVersion: 1,
@@ -3280,11 +3587,28 @@ export class TalentPoolStore {
       mergeContactMeta(inferredContactMeta, meta.contactMeta)
     )
     const metaJobTitle = asNonEmptyString(meta.jobTitle)
-    const derivedUnlockedContact = deriveUnlockedContactFromBaseInfo(structured.baseInfo, archivedAt)
     const mergedUnlockedContact = mergeUnlockedContact(
       mergeUnlockedContact(stubProfile?.unlockedContact, existingProfile?.unlockedContact),
       derivedUnlockedContact
     )
+    const profileAliases = mergeAliasLists(
+      existingProfile?.aliases,
+      stubProfile?.aliases,
+      incomingAliases,
+      stubProfile?.uid && stubProfile.uid !== canonicalUid ? stubProfile.uid : null
+    ).filter((a) => a !== canonicalUid)
+    const resolvedPhoneHash =
+      incomingPhoneHash ??
+      computePhoneHash(mergedUnlockedContact?.phone) ??
+      existingProfile?.phoneHash ??
+      stubProfile?.phoneHash ??
+      null
+    const resolvedEmailHash =
+      incomingEmailHash ??
+      computeEmailHash(mergedUnlockedContact?.email) ??
+      existingProfile?.emailHash ??
+      stubProfile?.emailHash ??
+      null
     let profile: TalentPoolCandidateProfile = existingProfile
       ? {
           ...existingProfile,
@@ -3297,6 +3621,9 @@ export class TalentPoolStore {
           candidateId: candidateId ?? existingProfile.candidateId,
           resumeId: resumeId ?? existingProfile.resumeId,
           encodeUsercId: encodeUsercId ?? existingProfile.encodeUsercId,
+          ...(profileAliases.length > 0 ? { aliases: profileAliases } : {}),
+          ...(resolvedPhoneHash ? { phoneHash: resolvedPhoneHash } : {}),
+          ...(resolvedEmailHash ? { emailHash: resolvedEmailHash } : {}),
           name:
             existingProfile.name &&
             existingProfile.name !== canonicalUid &&
@@ -3330,6 +3657,9 @@ export class TalentPoolStore {
           candidateId,
           resumeId,
           encodeUsercId,
+          ...(profileAliases.length > 0 ? { aliases: profileAliases } : {}),
+          ...(resolvedPhoneHash ? { phoneHash: resolvedPhoneHash } : {}),
+          ...(resolvedEmailHash ? { emailHash: resolvedEmailHash } : {}),
           name: structured.baseInfo.name ?? canonicalUid,
           city: structured.baseInfo.city,
           education: eduSummary,
@@ -3361,7 +3691,12 @@ export class TalentPoolStore {
         }
 
     if (stubProfile) {
-      profile = await this.mergeStubProfileIntoCanonicalUnlocked(dirName, profile, stubProfile)
+      profile = await this.mergeStubProfileIntoCanonicalUnlocked(
+        dirName,
+        profile,
+        stubProfile,
+        stubEntry?.dirName
+      )
     }
 
     await atomicWriteJson0600(path.join(candidateDir, 'profile.json'), profile)
@@ -3375,7 +3710,8 @@ export class TalentPoolStore {
   private async mergeStubProfileIntoCanonicalUnlocked(
     canonicalDirName: string,
     canonical: TalentPoolCandidateProfile,
-    stub: TalentPoolCandidateProfile
+    stub: TalentPoolCandidateProfile,
+    stubDirName?: string | null
   ): Promise<TalentPoolCandidateProfile> {
     const evalByRound = new Map<string, TalentPoolEvaluationRecord>()
     for (const ev of [...stub.evaluations, ...canonical.evaluations]) {
@@ -3394,6 +3730,46 @@ export class TalentPoolStore {
       (a, b) => (Date.parse(b.evaluatedAt) || 0) - (Date.parse(a.evaluatedAt) || 0)
     )
     const latestEval = mergedEvaluations[0] ?? null
+
+    // Copy original-resume.json from stub if canonical doesn't have one yet
+    let mergedHasOriginalResume = Boolean(canonical.hasOriginalResume)
+    let mergedOriginalResumeSha256 = canonical.originalResumeSha256 ?? null
+    let mergedOriginalResumeCharCount = canonical.originalResumeCharCount ?? null
+    let mergedOriginalResumeArchivedAt = canonical.originalResumeArchivedAt ?? null
+    if (!mergedHasOriginalResume && stub.hasOriginalResume) {
+      if (stubDirName && stubDirName !== canonicalDirName) {
+        const stubOrigPath = path.join(
+          this.getRootDir(),
+          'candidates',
+          stubDirName,
+          'original-resume.json'
+        )
+        const targetDir = path.join(this.getRootDir(), 'candidates', canonicalDirName)
+        const targetOrigPath = path.join(targetDir, 'original-resume.json')
+        try {
+          const origRaw = await fs.readFile(stubOrigPath, 'utf8')
+          const origObj = JSON.parse(origRaw) as Record<string, unknown>
+          origObj.uid = canonical.uid
+          await ensureDir0700(targetDir)
+          await atomicWriteJson0600(targetOrigPath, origObj)
+          mergedHasOriginalResume = true
+          mergedOriginalResumeSha256 = stub.originalResumeSha256 ?? mergedOriginalResumeSha256
+          mergedOriginalResumeCharCount =
+            stub.originalResumeCharCount ?? mergedOriginalResumeCharCount
+          mergedOriginalResumeArchivedAt =
+            stub.originalResumeArchivedAt ?? mergedOriginalResumeArchivedAt
+        } catch {
+          // Keep existing canonical state if stub original-resume.json is unreadable
+        }
+      } else {
+        mergedHasOriginalResume = true
+        mergedOriginalResumeSha256 = stub.originalResumeSha256 ?? mergedOriginalResumeSha256
+        mergedOriginalResumeCharCount =
+          stub.originalResumeCharCount ?? mergedOriginalResumeCharCount
+        mergedOriginalResumeArchivedAt =
+          stub.originalResumeArchivedAt ?? mergedOriginalResumeArchivedAt
+      }
+    }
 
     let mergedAttachment = canonical.attachment
     if (
@@ -3423,6 +3799,41 @@ export class TalentPoolStore {
       mergedAttachment = {
         ...stub.attachment,
         archivedPath
+      }
+    }
+
+    let mergedOnlineResumeExport = canonical.onlineResumeExport?.verified
+      ? canonical.onlineResumeExport
+      : stub.onlineResumeExport?.verified
+        ? stub.onlineResumeExport
+        : undefined
+    if (
+      !canonical.onlineResumeExport?.verified &&
+      stub.onlineResumeExport?.verified &&
+      stub.onlineResumeExport.archivedPath
+    ) {
+      const canonicalExportDir = path.join(
+        this.getRootDir(),
+        'candidates',
+        canonicalDirName,
+        'online-export'
+      )
+      let nextExportPath = stub.onlineResumeExport.archivedPath
+      if (!isPathInsideDirectory(nextExportPath, canonicalExportDir)) {
+        try {
+          await ensureDir0700(canonicalExportDir)
+          const safeName = path.basename(nextExportPath)
+          const targetPath = path.join(canonicalExportDir, safeName)
+          const buf = await fs.readFile(nextExportPath)
+          await fs.writeFile(targetPath, buf, { mode: 0o600 })
+          nextExportPath = targetPath
+        } catch {
+          // Keep original archivedPath if copy fails
+        }
+      }
+      mergedOnlineResumeExport = {
+        ...stub.onlineResumeExport,
+        archivedPath: nextExportPath
       }
     }
 
@@ -3463,11 +3874,40 @@ export class TalentPoolStore {
       latestEval ? Date.parse(latestEval.evaluatedAt) || 0 : 0
     )
 
+    const mergedUnlockedContact =
+      canonical.unlockedContact || stub.unlockedContact
+        ? mergeUnlockedContact(stub.unlockedContact, canonical.unlockedContact)
+        : undefined
+    const mergedAliases = mergeAliasLists(
+      canonical.aliases,
+      stub.aliases,
+      canonical.candidateRef,
+      canonical.candidateId,
+      canonical.resumeId,
+      stub.uid !== canonical.uid ? stub.uid : null,
+      stub.candidateRef,
+      stub.candidateId,
+      stub.resumeId
+    ).filter((a) => a !== canonical.uid)
+    const mergedPhoneHash =
+      canonical.phoneHash ??
+      stub.phoneHash ??
+      computePhoneHash(mergedUnlockedContact?.phone) ??
+      null
+    const mergedEmailHash =
+      canonical.emailHash ??
+      stub.emailHash ??
+      computeEmailHash(mergedUnlockedContact?.email) ??
+      null
+
     return {
       ...canonical,
       candidateRef: canonical.candidateRef ?? stub.candidateRef ?? inferredAliasRef,
       candidateId: canonical.candidateId ?? stub.candidateId,
       resumeId: canonical.resumeId ?? stub.resumeId,
+      ...(mergedAliases.length > 0 ? { aliases: mergedAliases } : {}),
+      ...(mergedPhoneHash ? { phoneHash: mergedPhoneHash } : {}),
+      ...(mergedEmailHash ? { emailHash: mergedEmailHash } : {}),
       name:
         canonical.name &&
         canonical.name !== canonical.uid &&
@@ -3511,20 +3951,18 @@ export class TalentPoolStore {
       ...(canonical.contactMeta || stub.contactMeta
         ? { contactMeta: mergeContactMeta(stub.contactMeta, canonical.contactMeta) }
         : {}),
-      ...(canonical.unlockedContact || stub.unlockedContact
-        ? { unlockedContact: mergeUnlockedContact(stub.unlockedContact, canonical.unlockedContact) }
-        : {}),
-      ...(canonical.onlineResumeExport?.verified
-        ? { onlineResumeExport: canonical.onlineResumeExport }
-        : stub.onlineResumeExport?.verified
-          ? { onlineResumeExport: stub.onlineResumeExport }
-          : {}),
+      ...(mergedUnlockedContact ? { unlockedContact: mergedUnlockedContact } : {}),
+      ...(mergedOnlineResumeExport ? { onlineResumeExport: mergedOnlineResumeExport } : {}),
       latestPushState: pickPushState(
         pickPushState(canonical.latestPushState, stub.latestPushState),
         latestEval?.pushState
       ),
       evaluationCount: mergedEvaluations.length,
       evaluations: mergedEvaluations,
+      hasOriginalResume: mergedHasOriginalResume,
+      originalResumeSha256: mergedOriginalResumeSha256,
+      originalResumeCharCount: mergedOriginalResumeCharCount,
+      originalResumeArchivedAt: mergedOriginalResumeArchivedAt,
       attachment: mergedAttachment,
       firstSeenAt:
         firstSeenMs < Number.MAX_SAFE_INTEGER
@@ -3535,61 +3973,423 @@ export class TalentPoolStore {
     }
   }
 
-  /**
-   * Idempotently merges any split non-canonical alias stubs (e.g. `liepin:lp_*` created before
-   * ledger hydration) into their canonical `user:*` / full-resume entry so the talent pool and
-   * calibration workbench never show duplicate or summary-only Liepin candidates.
-   */
-  private async consolidateAliasEntriesUnlocked(index: TalentPoolIndexFile): Promise<boolean> {
-    const aliasToCanonical = new Map<string, string>()
-    const entries = Object.entries(index.entries)
+  private async createDedupPreMigrationBackupUnlocked(): Promise<string | null> {
+    const workbenchDir = this.configStore.getWorkbenchDir()
+    const stamp = new Date().toISOString().replace(/[:.]/g, '-')
+    const backupDir = path.join(workbenchDir, 'backups', `dedup-pre-migration-${stamp}`)
+    const filesToCopy: Array<{ src: string; destName: string }> = [
+      { src: this.getIndexFilePath(), destName: 'talent-pool-index.json' },
+      { src: path.join(workbenchDir, 'batches', 'index.json'), destName: 'batches-index.json' }
+    ]
+    let copiedAny = false
+    for (const item of filesToCopy) {
+      try {
+        const content = await fs.readFile(item.src)
+        if (!copiedAny) {
+          await ensureDir0700(backupDir)
+          copiedAny = true
+        }
+        await fs.writeFile(path.join(backupDir, item.destName), content, { mode: 0o600 })
+      } catch {
+        // Source file may not exist yet in fresh workspaces
+      }
+    }
+    return copiedAny ? backupDir : null
+  }
 
-    // Prioritize canonical `user:*` and full-resume entries as merge targets
-    const sortedTargets = [...entries].sort((a, b) => {
-      const origDiff = Number(b[1].hasOriginalResume) - Number(a[1].hasOriginalResume)
-      if (origDiff !== 0) return origDiff
-      return Number(isCanonicalUserUid(b[1].uid)) - Number(isCanonicalUserUid(a[1].uid))
-    })
-
-    for (const [key, entry] of sortedTargets) {
-      if (!entry.hasOriginalResume && !isCanonicalUserUid(entry.uid)) continue
-      for (const alias of [entry.candidateRef, entry.candidateId, entry.resumeId]) {
-        const trimmed = alias?.trim()
-        if (!trimmed || trimmed === entry.uid) continue
-        const aliasKey = toPoolEntryKey(entry.platform, trimmed)
-        if (aliasKey !== key && !aliasToCanonical.has(aliasKey)) {
-          aliasToCanonical.set(aliasKey, key)
+  private async rewriteMergedUidsInBatchesIndexUnlocked(
+    uidRedirectMap: ReadonlyMap<string, string>
+  ): Promise<void> {
+    if (uidRedirectMap.size === 0) return
+    const batchesIndexPath = path.join(this.configStore.getWorkbenchDir(), 'batches', 'index.json')
+    const raw = await readJsonFileIfExists<{
+      schemaVersion: 1
+      updatedAt: string
+      batches: Array<{
+        platform: PlatformId
+        members: Array<{ uid: string; [key: string]: unknown }>
+        [key: string]: unknown
+      }>
+    }>(batchesIndexPath)
+    if (!raw || !Array.isArray(raw.batches)) return
+    let changed = false
+    for (const batch of raw.batches) {
+      if (!Array.isArray(batch.members)) continue
+      for (const member of batch.members) {
+        const redirectKey = `${batch.platform}:${member.uid}`
+        const targetUid = uidRedirectMap.get(redirectKey)
+        if (targetUid && targetUid !== member.uid) {
+          member.uid = targetUid
+          changed = true
         }
       }
     }
+    if (changed) {
+      raw.updatedAt = new Date().toISOString()
+      await atomicWriteJson0600(batchesIndexPath, raw)
+    }
+  }
+
+  /**
+   * Idempotently backfills missing aliases/contact hashes from local `original-resume.json` / `profile.json`,
+   * repairs legacy BOSS `uid="0"` & ephemeral 748-char `securityId` UIDs, and merges any same-platform
+   * split duplicates (by alias tokens, `attachment.sha256`, `originalResumeSha256`, `phoneHash`, or `emailHash`)
+   * with a non-destructive pre-migration backup under `.workbench/backups/dedup-pre-migration-<ts>/`.
+   */
+  private async consolidateAliasEntriesUnlocked(index: TalentPoolIndexFile): Promise<boolean> {
+    let backupCreated = false
+    const ensureBackupBeforeMutation = async () => {
+      if (backupCreated) return
+      backupCreated = true
+      await this.createDedupPreMigrationBackupUnlocked().catch(() => undefined)
+    }
 
     let consolidated = false
-    for (const [stubKey, canonicalKey] of aliasToCanonical.entries()) {
-      const stubEntry = index.entries[stubKey]
-      const canonicalEntry = index.entries[canonicalKey]
-      if (!stubEntry || !canonicalEntry || stubKey === canonicalKey) continue
-      // Never merge two distinct canonical `user:*` identities
-      if (isCanonicalUserUid(stubEntry.uid) && stubEntry.uid !== canonicalEntry.uid) continue
+    const uidRedirectMap = new Map<string, string>()
 
-      const canonicalProfile = await this.readProfileByDir(canonicalEntry.dirName)
-      const stubProfile =
-        stubEntry.dirName !== canonicalEntry.dirName
-          ? await this.readProfileByDir(stubEntry.dirName)
-          : null
+    // Phase A: Zero-network backfill of aliases, contact hashes, and legacy BOSS UID promotion
+    const snapshotKeys = Object.keys(index.entries)
+    for (const key of snapshotKeys) {
+      const entry = index.entries[key]
+      if (!entry) continue
+      const needsBossPromotion =
+        entry.platform === 'boss' &&
+        (entry.uid === '0' || (!isValidPositiveNumericId(entry.uid) && entry.uid.length > 64))
+      const needsZhilianBackfill =
+        entry.platform === 'zhilian' &&
+        entry.hasOriginalResume &&
+        (!entry.candidateId || !entry.resumeId)
+      const needsContactHashBackfill =
+        entry.hasOriginalResume && !entry.phoneHash && !entry.emailHash
+      const needsUnlockedHashBackfill =
+        (entry.hasUnlockedPhone && !entry.phoneHash) ||
+        (entry.hasUnlockedEmail && !entry.emailHash)
 
-      if (canonicalProfile && stubProfile) {
-        const merged = await this.mergeStubProfileIntoCanonicalUnlocked(
-          canonicalEntry.dirName,
-          canonicalProfile,
-          stubProfile
-        )
-        const canonicalDir = path.join(this.getRootDir(), 'candidates', canonicalEntry.dirName)
-        await ensureDir0700(canonicalDir)
-        await atomicWriteJson0600(path.join(canonicalDir, 'profile.json'), merged)
-        index.entries[canonicalKey] = buildIndexEntryFromProfile(merged, canonicalEntry.dirName)
+      if (
+        !needsBossPromotion &&
+        !needsZhilianBackfill &&
+        !needsContactHashBackfill &&
+        !needsUnlockedHashBackfill
+      ) {
+        continue
       }
-      delete index.entries[stubKey]
+
+      const profile = await this.readProfileByDir(entry.dirName)
+      if (!profile) continue
+      const orig = entry.hasOriginalResume
+        ? await this.readOriginalResumeByDir(entry.dirName)
+        : null
+      const idBackfill = extractPlatformIdentityAliasesFromResumeDetail(
+        entry.platform,
+        orig?.resumeDetailVo
+      )
+      const nextPhoneHash =
+        profile.phoneHash ??
+        computePhoneHash(profile.unlockedContact?.phone, orig?.structured?.baseInfo?.phone) ??
+        null
+      const nextEmailHash =
+        profile.emailHash ??
+        computeEmailHash(profile.unlockedContact?.email, orig?.structured?.baseInfo?.email) ??
+        null
+
+      let promotedUid = profile.uid
+      if (needsBossPromotion) {
+        const bossCandidateUid =
+          idBackfill.stableNumericUid ??
+          idBackfill.encryptGeekId ??
+          (profile.candidateId && profile.candidateId !== '0' && profile.candidateId.length <= 64
+            ? profile.candidateId
+            : null)
+        if (bossCandidateUid && bossCandidateUid !== profile.uid) {
+          promotedUid = bossCandidateUid
+        }
+      }
+
+      const nextCandidateId = profile.candidateId ?? idBackfill.candidateId ?? null
+      const nextResumeId = profile.resumeId ?? idBackfill.resumeId ?? null
+      const nextAliases = mergeAliasLists(
+        profile.aliases,
+        idBackfill.aliases,
+        profile.uid !== promotedUid && profile.uid !== '0' ? profile.uid : null,
+        profile.candidateRef,
+        nextCandidateId,
+        nextResumeId
+      ).filter((a) => a !== promotedUid)
+
+      const aliasListChanged =
+        nextAliases.length !== (profile.aliases?.length ?? 0) ||
+        nextAliases.some((a, i) => profile.aliases?.[i] !== a)
+      const profileChanged =
+        promotedUid !== profile.uid ||
+        nextCandidateId !== profile.candidateId ||
+        nextResumeId !== profile.resumeId ||
+        nextPhoneHash !== (profile.phoneHash ?? null) ||
+        nextEmailHash !== (profile.emailHash ?? null) ||
+        aliasListChanged
+
+      if (!profileChanged) continue
+
+      await ensureBackupBeforeMutation()
+
+      const updatedProfile: TalentPoolCandidateProfile = {
+        ...profile,
+        uid: promotedUid,
+        candidateId: nextCandidateId,
+        resumeId: nextResumeId,
+        ...(nextAliases.length > 0 ? { aliases: nextAliases } : {}),
+        ...(nextPhoneHash ? { phoneHash: nextPhoneHash } : {}),
+        ...(nextEmailHash ? { emailHash: nextEmailHash } : {}),
+        updatedAt: new Date().toISOString()
+      }
+
+      if (promotedUid !== profile.uid) {
+        const oldUid = profile.uid
+        const targetKey = toPoolEntryKey(entry.platform, promotedUid, entry.accountId)
+        const existingTargetEntry = index.entries[targetKey]
+        if (existingTargetEntry && targetKey !== key) {
+          const targetProfile = await this.readProfileByDir(existingTargetEntry.dirName)
+          if (targetProfile) {
+            const merged = await this.mergeStubProfileIntoCanonicalUnlocked(
+              existingTargetEntry.dirName,
+              targetProfile,
+              updatedProfile,
+              entry.dirName
+            )
+            const targetDir = path.join(
+              this.getRootDir(),
+              'candidates',
+              existingTargetEntry.dirName
+            )
+            await ensureDir0700(targetDir)
+            await atomicWriteJson0600(path.join(targetDir, 'profile.json'), merged)
+            index.entries[targetKey] = buildIndexEntryFromProfile(
+              merged,
+              existingTargetEntry.dirName
+            )
+          }
+          delete index.entries[key]
+        } else {
+          const candidateDir = path.join(this.getRootDir(), 'candidates', entry.dirName)
+          await ensureDir0700(candidateDir)
+          await atomicWriteJson0600(path.join(candidateDir, 'profile.json'), updatedProfile)
+          if (orig) {
+            await atomicWriteJson0600(path.join(candidateDir, 'original-resume.json'), {
+              ...orig,
+              uid: promotedUid
+            })
+          }
+          delete index.entries[key]
+          index.entries[targetKey] = buildIndexEntryFromProfile(updatedProfile, entry.dirName)
+        }
+        uidRedirectMap.set(`${entry.platform}:${oldUid}`, promotedUid)
+      } else {
+        const candidateDir = path.join(this.getRootDir(), 'candidates', entry.dirName)
+        await ensureDir0700(candidateDir)
+        await atomicWriteJson0600(path.join(candidateDir, 'profile.json'), updatedProfile)
+        index.entries[key] = buildIndexEntryFromProfile(updatedProfile, entry.dirName)
+      }
       consolidated = true
+    }
+
+    // Phase B: Same-platform + account-scoped union-find clustering across aliases & cryptographic content hashes
+    const entries = Object.entries(index.entries)
+    if (entries.length < 2) {
+      if (uidRedirectMap.size > 0) {
+        await this.rewriteMergedUidsInBatchesIndexUnlocked(uidRedirectMap)
+      }
+      return consolidated
+    }
+
+    const parent = new Map<string, string>()
+    const findRoot = (k: string): string => {
+      let cur = k
+      while (parent.get(cur) !== cur) {
+        cur = parent.get(cur)!
+      }
+      let walker = k
+      while (parent.get(walker) !== cur) {
+        const next = parent.get(walker)!
+        parent.set(walker, cur)
+        walker = next
+      }
+      return cur
+    }
+    const unionKeys = (a: string, b: string) => {
+      const ra = findRoot(a)
+      const rb = findRoot(b)
+      if (ra !== rb) parent.set(rb, ra)
+    }
+
+    for (const [k] of entries) parent.set(k, k)
+
+    const tokenOwners = new Map<string, string>()
+    const bindToken = (scope: string, token: string | null | undefined, entryKey: string) => {
+      const trimmed = token?.trim()
+      if (!trimmed || trimmed === '0') return
+      const fullToken = `${scope}::${trimmed}`
+      const owner = tokenOwners.get(fullToken)
+      if (!owner) {
+        tokenOwners.set(fullToken, entryKey)
+        return
+      }
+      if (owner === entryKey) return
+      const ownerEntry = index.entries[owner]
+      const curEntry = index.entries[entryKey]
+      if (!ownerEntry || !curEntry) return
+      // Never cross-link two distinct canonical Liepin `user:*` identities by alias token alone
+      if (
+        isCanonicalUserUid(ownerEntry.uid) &&
+        isCanonicalUserUid(curEntry.uid) &&
+        ownerEntry.uid !== curEntry.uid
+      ) {
+        return
+      }
+      unionKeys(owner, entryKey)
+    }
+
+    const contentOwners = new Map<string, string>()
+    const bindContentHash = (
+      scope: string,
+      kind: 'att' | 'orig' | 'phone' | 'email',
+      hash: string | null | undefined,
+      entryKey: string
+    ) => {
+      const clean = hash?.trim().toLowerCase()
+      if (!clean || !/^[a-f0-9]{64}$/i.test(clean)) return
+      const fullKey = `${scope}::${kind}::${clean}`
+      const owner = contentOwners.get(fullKey)
+      if (!owner) {
+        contentOwners.set(fullKey, entryKey)
+        return
+      }
+      if (owner !== entryKey) {
+        const ownerEntry = index.entries[owner]
+        const curEntry = index.entries[entryKey]
+        if (
+          (kind === 'att' || kind === 'orig') &&
+          ownerEntry &&
+          curEntry &&
+          (namesExplicitlyConflict(ownerEntry.name, curEntry.name) ||
+            sameNamespaceExplicitUidsConflict(ownerEntry.platform, ownerEntry.uid, curEntry.uid))
+        ) {
+          return
+        }
+        unionKeys(owner, entryKey)
+      }
+    }
+
+    for (const [key, entry] of entries) {
+      const acc = entry.accountId?.trim() || 'default'
+      const scope = `${entry.platform}::${acc}`
+      bindToken(scope, entry.uid, key)
+      bindToken(scope, entry.candidateRef, key)
+      bindToken(scope, entry.candidateId, key)
+      bindToken(scope, entry.resumeId, key)
+      for (const alias of entry.aliases ?? []) {
+        bindToken(scope, alias, key)
+      }
+      if (entry.attachmentVerified && entry.attachmentSha256) {
+        bindContentHash(scope, 'att', entry.attachmentSha256, key)
+      }
+      if (entry.originalResumeSha256) {
+        bindContentHash(scope, 'orig', entry.originalResumeSha256, key)
+      }
+      if (entry.phoneHash) {
+        bindContentHash(scope, 'phone', entry.phoneHash, key)
+      }
+      if (entry.emailHash) {
+        bindContentHash(scope, 'email', entry.emailHash, key)
+      }
+    }
+
+    const clusters = new Map<string, string[]>()
+    for (const [key] of entries) {
+      const root = findRoot(key)
+      const list = clusters.get(root)
+      if (list) list.push(key)
+      else clusters.set(root, [key])
+    }
+
+    const pushStatusPriority = (status: string | null | undefined): number => {
+      if (status === 'unknown') return 5
+      if (status === 'succeeded') return 4
+      if (status === 'pushing') return 3
+      if (status === 'failed') return 2
+      return 1
+    }
+    const uidStabilityScore = (entry: TalentPoolIndexEntry): number => {
+      if (entry.uid === '0') return 0
+      if (entry.platform === 'boss') {
+        if (isValidPositiveNumericId(entry.uid)) return 3
+        if (entry.uid.length <= 64) return 2
+        return 1
+      }
+      if (isCanonicalUserUid(entry.uid)) return 4
+      if (entry.platform === 'zhilian') {
+        if (entry.uid.length === 32) return 3
+        if (isValidPositiveNumericId(entry.uid)) return 2
+        return 1
+      }
+      return 2
+    }
+
+    for (const clusterKeys of clusters.values()) {
+      if (clusterKeys.length < 2) continue
+      const sortedCluster = [...clusterKeys].sort((ka, kb) => {
+        const a = index.entries[ka]!
+        const b = index.entries[kb]!
+        const stabDiff = uidStabilityScore(b) - uidStabilityScore(a)
+        if (stabDiff !== 0) return stabDiff
+        const pushDiff =
+          pushStatusPriority(b.latestPushState?.status ?? b.latestPushStatus) -
+          pushStatusPriority(a.latestPushState?.status ?? a.latestPushStatus)
+        if (pushDiff !== 0) return pushDiff
+        const origDiff = Number(b.hasOriginalResume) - Number(a.hasOriginalResume)
+        if (origDiff !== 0) return origDiff
+        const attDiff = Number(b.attachmentVerified) - Number(a.attachmentVerified)
+        if (attDiff !== 0) return attDiff
+        return b.evaluationCount - a.evaluationCount
+      })
+
+      const canonicalKey = sortedCluster[0]!
+      const canonicalEntry = index.entries[canonicalKey]
+      if (!canonicalEntry) continue
+      let canonicalProfile = await this.readProfileByDir(canonicalEntry.dirName)
+      if (!canonicalProfile) continue
+
+      await ensureBackupBeforeMutation()
+
+      for (const stubKey of sortedCluster.slice(1)) {
+        const stubEntry = index.entries[stubKey]
+        if (!stubEntry || stubKey === canonicalKey) continue
+        const stubProfile =
+          stubEntry.dirName !== canonicalEntry.dirName
+            ? await this.readProfileByDir(stubEntry.dirName)
+            : null
+        if (stubProfile) {
+          canonicalProfile = await this.mergeStubProfileIntoCanonicalUnlocked(
+            canonicalEntry.dirName,
+            canonicalProfile,
+            stubProfile,
+            stubEntry.dirName
+          )
+        }
+        uidRedirectMap.set(`${stubEntry.platform}:${stubEntry.uid}`, canonicalEntry.uid)
+        delete index.entries[stubKey]
+        consolidated = true
+      }
+
+      const canonicalDir = path.join(this.getRootDir(), 'candidates', canonicalEntry.dirName)
+      await ensureDir0700(canonicalDir)
+      await atomicWriteJson0600(path.join(canonicalDir, 'profile.json'), canonicalProfile)
+      index.entries[canonicalKey] = buildIndexEntryFromProfile(
+        canonicalProfile,
+        canonicalEntry.dirName
+      )
+    }
+
+    if (uidRedirectMap.size > 0) {
+      await this.rewriteMergedUidsInBatchesIndexUnlocked(uidRedirectMap)
     }
 
     return consolidated
@@ -3718,6 +4518,9 @@ export class TalentPoolStore {
         encodeUsercId:
           existingProfile?.encodeUsercId ??
           (uid.startsWith('user:') ? uid.slice('user:'.length) : null),
+        ...(existingProfile?.aliases?.length ? { aliases: existingProfile.aliases } : {}),
+        ...(existingProfile?.phoneHash ? { phoneHash: existingProfile.phoneHash } : {}),
+        ...(existingProfile?.emailHash ? { emailHash: existingProfile.emailHash } : {}),
         name: candidate.name || existingProfile?.name || uid,
         city: candidate.city ?? existingProfile?.city ?? archivedResume?.structured.baseInfo.city ?? null,
         education:
@@ -3767,6 +4570,12 @@ export class TalentPoolStore {
           ? { greetedAccountLabel: existingProfile.greetedAccountLabel }
           : {}),
         ...(existingProfile?.contactMeta ? { contactMeta: existingProfile.contactMeta } : {}),
+        ...(existingProfile?.unlockedContact
+          ? { unlockedContact: existingProfile.unlockedContact }
+          : {}),
+        ...(existingProfile?.onlineResumeExport
+          ? { onlineResumeExport: existingProfile.onlineResumeExport }
+          : {}),
         latestPushState: mergeProfilePushState(
           existingProfile?.latestPushState,
           latestEval.pushState
@@ -3910,9 +4719,14 @@ export class TalentPoolStore {
   ): Promise<TalentPoolIndexEntry | null> {
     return this.runSerialized(async () => {
       const index = await this.readIndex()
-      const cleanHints = input.uidHints
-        .map((h) => (typeof h === 'string' ? h.trim() : ''))
-        .filter((h) => h.length > 0)
+      const cleanHints = mergeAliasLists(
+        input.uidHints,
+        input.contactMeta?.candidateRef,
+        input.contactMeta?.zhilian?.resumeNumber,
+        input.contactMeta?.zhilian?.userId,
+        input.contactMeta?.boss?.numericUid,
+        input.contactMeta?.boss?.securityId
+      )
       if (cleanHints.length === 0) return null
 
       const platform = input.platform
@@ -3948,6 +4762,10 @@ export class TalentPoolStore {
             ...(input.contactMeta ?? {}),
             ...(jobId ? { jobId } : {})
           })
+          const mergedAliases = mergeAliasLists(
+            existingProfile.aliases,
+            cleanHints
+          ).filter((a) => a !== existingProfile.uid)
           const nextProfile: TalentPoolCandidateProfile = {
             ...existingProfile,
             ...(accountId && !existingProfile.accountId ? { accountId } : {}),
@@ -3955,6 +4773,7 @@ export class TalentPoolStore {
             ...(jobId && !existingProfile.latestJobKey ? { latestJobKey: jobId } : {}),
             ...(jobTitle && !existingProfile.latestJobTitle ? { latestJobTitle: jobTitle } : {}),
             ...(sourcingChannel && !existingProfile.sourcingChannel ? { sourcingChannel } : {}),
+            ...(mergedAliases.length > 0 ? { aliases: mergedAliases } : {}),
             greeted: true,
             greetedAt: existingProfile.greetedAt ?? greetedAt,
             greetedAccountId: accountId ?? existingProfile.greetedAccountId ?? existingProfile.accountId ?? 'default',
@@ -3991,6 +4810,9 @@ export class TalentPoolStore {
         candidateId: null,
         resumeId: null,
         encodeUsercId: null,
+        ...(cleanHints.filter((a) => a !== canonicalUid).length > 0
+          ? { aliases: cleanHints.filter((a) => a !== canonicalUid) }
+          : {}),
         name: asNonEmptyString(input.name) ?? canonicalUid,
         city: null,
         education: null,
@@ -4060,10 +4882,27 @@ export class TalentPoolStore {
         normalizeSourcingChannel(candidate.sourcingChannel) ??
         entry?.sourcingChannel ??
         undefined
+      // Hydrate verified disk attachment & monotonic pushState so omitting attachment/pushState in save_review
+      // NEVER downgrades or strips real host-archived state!
+      const hydratedAttachment: CandidateAttachment =
+        entry?.attachmentVerified && entry.attachmentSha256 && entry.attachmentLocalPath
+          ? {
+              kind: 'original_attachment',
+              verified: true,
+              localPath: entry.attachmentLocalPath,
+              sha256: entry.attachmentSha256,
+              filename: entry.attachmentFilename ?? candidate.attachment.filename ?? null,
+              ...(entry.attachmentReason !== undefined ? { reason: entry.attachmentReason } : {})
+            }
+          : candidate.attachment
+      const hydratedPushState: CandidatePushState =
+        mergeProfilePushState(entry?.latestPushState, candidate.pushState) ?? candidate.pushState
       if (!entry || !entry.hasOriginalResume) {
         out.push({
           ...candidate,
           uid: resolvedUid,
+          attachment: hydratedAttachment,
+          pushState: hydratedPushState,
           ...(resolvedSourcingChannel ? { sourcingChannel: resolvedSourcingChannel } : {}),
           hasArchivedOriginalResume: Boolean(candidate.hasArchivedOriginalResume),
           originalResumeSha256: candidate.originalResumeSha256 ?? null,
@@ -4094,6 +4933,8 @@ export class TalentPoolStore {
       out.push({
         ...candidate,
         uid: resolvedUid,
+        attachment: hydratedAttachment,
+        pushState: hydratedPushState,
         ...(resolvedSourcingChannel ? { sourcingChannel: resolvedSourcingChannel } : {}),
         ...(rawResumeText !== undefined ? { rawResumeText } : {}),
         ...(resumeBlocks !== undefined ? { resumeBlocks } : {}),
@@ -4674,7 +5515,9 @@ export class TalentPoolStore {
         entry.candidateRef === split.uid ||
         entry.candidateRef === trimmed ||
         entry.candidateId === split.uid ||
-        entry.resumeId === split.uid
+        entry.resumeId === split.uid ||
+        Boolean(entry.aliases?.includes(split.uid)) ||
+        Boolean(entry.aliases?.includes(trimmed))
       ) {
         candidates.push(entry)
       }

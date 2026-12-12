@@ -11,6 +11,9 @@ import type {
   ZhiyuReviewer
 } from '../../shared/types.js'
 import {
+  formatCrossPlatformMatchByLabels
+} from '../../shared/dedup-semantics.js'
+import {
   formatOneIdShort,
   platformDisplayLabel,
   platformShortLabel,
@@ -24,6 +27,8 @@ export interface PushPreviewConfirmOptions {
   recommendedJobTitle?: string
   recommendedJobKey?: string
   reviewerProfiles?: ZhiyuReviewer[]
+  selectedCandidates?: Array<{ platform: PlatformId; uid: string }>
+  allowCrossPlatformDuplicatePush?: boolean
 }
 
 export interface RecommendedJobSuggestionItem {
@@ -498,6 +503,140 @@ export function PushPreviewModal({
 
   const jobComboRef = useRef<HTMLDivElement | null>(null)
 
+  // Pre-push cross-platform duplicate analysis (Beisen-aligned: contact/attachment confirmed + unmasked full-name reminder)
+  const prePushAnalysis = useMemo(() => {
+    const keyOf = (c: ReviewCandidate) => `${c.platform ?? platform}:${c.uid}`
+    const confirmedAlreadyPushedByKey = new Map<
+      string,
+      { peerPlatform: PlatformId; matchBy: string[]; peerPushStatus: string }
+    >()
+    const nameOnlyReminderByKey = new Map<string, { peerPlatform: PlatformId; inBatch: boolean }>()
+    const inBatchAutoDedupByKey = new Map<
+      string,
+      { keptPlatform: PlatformId; keptUid: string; matchBy: string[] }
+    >()
+
+    const candByKey = new Map<string, ReviewCandidate>()
+    for (const c of candidates) candByKey.set(keyOf(c), c)
+
+    // 1. Detect cross-platform already-pushed peers & name-only reminders
+    for (const c of candidates) {
+      const k = keyOf(c)
+      for (const dup of c.crossPlatformDuplicates ?? []) {
+        const peerPushed =
+          dup.pushStatus === 'succeeded' ||
+          dup.pushStatus === 'pushing' ||
+          dup.pushStatus === 'unknown'
+        if (dup.confidence === 'confirmed' && peerPushed && !confirmedAlreadyPushedByKey.has(k)) {
+          confirmedAlreadyPushedByKey.set(k, {
+            peerPlatform: dup.platform,
+            matchBy: formatCrossPlatformMatchByLabels(dup.matchBy),
+            peerPushStatus: dup.pushStatus
+          })
+        } else if (dup.confidence === 'name_only' && !nameOnlyReminderByKey.has(k)) {
+          nameOnlyReminderByKey.set(k, {
+            peerPlatform: dup.platform,
+            inBatch: candByKey.has(`${dup.platform}:${dup.uid}`)
+          })
+        }
+      }
+    }
+
+    // 2. Detect intra-batch cross-platform duplicates (confirmed -> auto-deduplicate redundant copy; name_only -> reminder)
+    const priorityRank = (c: ReviewCandidate, idx: number): number => {
+      const srcRank = resolveManualPushFileSourceKind(c) === 'original_attachment' ? 2 : 1
+      const ts = Date.parse(c.capturedAt ?? '') || 0
+      return srcRank * 1e15 + ts - idx
+    }
+    const skippedKeys = new Set<string>()
+    for (let i = 0; i < candidates.length; i += 1) {
+      const a = candidates[i]!
+      const ak = keyOf(a)
+      const aPlat = a.platform ?? platform
+      if (skippedKeys.has(ak)) continue
+      for (let j = i + 1; j < candidates.length; j += 1) {
+        const b = candidates[j]!
+        const bk = keyOf(b)
+        const bPlat = b.platform ?? platform
+        if (aPlat === bPlat || skippedKeys.has(bk)) continue
+        const linked = (a.crossPlatformDuplicates ?? []).find(
+          (d) => d.platform === bPlat && d.uid === b.uid
+        )
+        const sameAttSha =
+          a.attachment.kind === 'original_attachment' &&
+          a.attachment.verified &&
+          a.attachment.sha256 &&
+          b.attachment.kind === 'original_attachment' &&
+          b.attachment.verified &&
+          b.attachment.sha256 &&
+          a.attachment.sha256.toLowerCase() === b.attachment.sha256.toLowerCase()
+        if (linked?.confidence === 'confirmed' || sameAttSha) {
+          const keepA = priorityRank(a, i) >= priorityRank(b, j)
+          const kept = keepA ? a : b
+          const dup = keepA ? b : a
+          const dupKey = keyOf(dup)
+          skippedKeys.add(dupKey)
+          inBatchAutoDedupByKey.set(dupKey, {
+            keptPlatform: kept.platform ?? platform,
+            keptUid: kept.uid,
+            matchBy: linked
+              ? formatCrossPlatformMatchByLabels(linked.matchBy)
+              : ['同简历']
+          })
+          if (!keepA) break
+        } else if (linked?.confidence === 'name_only') {
+          if (!nameOnlyReminderByKey.has(ak)) {
+            nameOnlyReminderByKey.set(ak, { peerPlatform: bPlat, inBatch: true })
+          }
+          if (!nameOnlyReminderByKey.has(bk)) {
+            nameOnlyReminderByKey.set(bk, { peerPlatform: aPlat, inBatch: true })
+          }
+        }
+      }
+    }
+
+    const defaultChecked = new Set<string>()
+    for (const c of candidates) {
+      const k = keyOf(c)
+      if (confirmedAlreadyPushedByKey.has(k) || inBatchAutoDedupByKey.has(k)) continue
+      defaultChecked.add(k)
+    }
+
+    return {
+      keyOf,
+      confirmedAlreadyPushedByKey,
+      nameOnlyReminderByKey,
+      inBatchAutoDedupByKey,
+      defaultChecked
+    }
+  }, [candidates, platform])
+
+  const [includedKeys, setIncludedKeys] = useState<Set<string>>(
+    () => new Set(prePushAnalysis.defaultChecked)
+  )
+
+  useEffect(() => {
+    setIncludedKeys(new Set(prePushAnalysis.defaultChecked))
+  }, [prePushAnalysis.defaultChecked])
+
+  const activeCandidates = useMemo(
+    () => candidates.filter((c) => includedKeys.has(prePushAnalysis.keyOf(c))),
+    [candidates, includedKeys, prePushAnalysis]
+  )
+
+  const hasOptedInConfirmedAlreadyPushed = useMemo(
+    () =>
+      activeCandidates.some((c) =>
+        prePushAnalysis.confirmedAlreadyPushedByKey.has(prePushAnalysis.keyOf(c))
+      ),
+    [activeCandidates, prePushAnalysis]
+  )
+
+  const hasAnyDuplicateWarning =
+    prePushAnalysis.confirmedAlreadyPushedByKey.size > 0 ||
+    prePushAnalysis.inBatchAutoDedupByKey.size > 0 ||
+    prePushAnalysis.nameOnlyReminderByKey.size > 0
+
   const allJobSuggestions = useMemo(() => {
     const extras = [
       jobTitle,
@@ -627,7 +766,7 @@ export function PushPreviewModal({
   }
 
   const handleSubmit = async () => {
-    if (submitting || candidates.length === 0 || selectedReviewers.size === 0) return
+    if (submitting || activeCandidates.length === 0 || selectedReviewers.size === 0) return
     setSubmitting(true)
     setErrorMsg(null)
     try {
@@ -644,7 +783,12 @@ export function PushPreviewModal({
         {
           ...(isCrossJob ? { recommendedJobTitle: cleanRecTitle } : {}),
           ...(isCrossJob && effectiveKey ? { recommendedJobKey: effectiveKey } : {}),
-          reviewerProfiles: selectedReviewerList
+          reviewerProfiles: selectedReviewerList,
+          selectedCandidates: activeCandidates.map((c) => ({
+            platform: c.platform ?? platform,
+            uid: c.uid
+          })),
+          ...(hasOptedInConfirmedAlreadyPushed ? { allowCrossPlatformDuplicatePush: true } : {})
         }
       )
     } catch (err) {
@@ -849,8 +993,36 @@ export function PushPreviewModal({
             </div>
           )}
 
+          {hasAnyDuplicateWarning && (
+            <div
+              data-testid="push-modal-dup-summary-banner"
+              className="flex flex-col gap-1 rounded-md border border-status-warning-border bg-status-warning-bg px-3 py-2 text-[11.5px] text-status-warning"
+            >
+              <strong>推送前去重与跨平台重复提醒：</strong>
+              {prePushAnalysis.confirmedAlreadyPushedByKey.size > 0 && (
+                <div>
+                  • <strong>{prePushAnalysis.confirmedAlreadyPushedByKey.size} 人</strong>
+                  已在其他平台推过知遇（强匹配：同手机/同邮箱/同简历），<strong>默认已取消勾选</strong>
+                  防重复上传；若确需重推请手动勾选对应行。
+                </div>
+              )}
+              {prePushAnalysis.inBatchAutoDedupByKey.size > 0 && (
+                <div>
+                  • <strong>{prePushAnalysis.inBatchAutoDedupByKey.size} 份</strong>
+                  本批内跨平台重复简历已自动去重（默认仅保留 1 份优先版本上传）。
+                </div>
+              )}
+              {prePushAnalysis.nameOnlyReminderByKey.size > 0 && (
+                <div>
+                  • <strong>{prePushAnalysis.nameOnlyReminderByKey.size} 人</strong>
+                  命中跨平台同名提醒（尚未核验联系方式，不阻断推送，请核对是否为同一人）。
+                </div>
+              )}
+            </div>
+          )}
+
           {(() => {
-            const officialExportCount = candidates.filter(
+            const officialExportCount = activeCandidates.filter(
               (c) => resolveManualPushFileSourceKind(c) === 'platform_online_export'
             ).length
             return (
@@ -871,12 +1043,19 @@ export function PushPreviewModal({
                       ? '1. 待推送候选人清单（本人原件 / 智联官方 PDF，均已核 SHA-256）'
                       : '1. 待推送候选人清单（均已通过本人原件 SHA-256 核验）'}
                   </span>
-                  <span className="font-mono tabular-nums normal-case">{candidates.length} 人</span>
+                  <span className="font-mono tabular-nums normal-case">
+                    将推送 {activeCandidates.length} / {candidates.length} 人
+                  </span>
                 </div>
                 <div className="overflow-hidden rounded-md border border-border-default">
                   <table className="w-full border-collapse text-left text-[12px]">
                     <thead className="bg-bg-subtle text-[11px] text-text-muted">
                       <tr>
+                        {hasAnyDuplicateWarning && (
+                          <th className="w-[34px] border-b border-border-subtle px-2 py-1.5 text-center">
+                            推送
+                          </th>
+                        )}
                         <th className="border-b border-border-subtle px-2.5 py-1.5">候选人</th>
                         <th className="border-b border-border-subtle px-2.5 py-1.5">渠道</th>
                         <th className="border-b border-border-subtle px-2.5 py-1.5">
@@ -887,22 +1066,85 @@ export function PushPreviewModal({
                     </thead>
                     <tbody>
                       {candidates.map((c) => {
+                        const rowKey = prePushAnalysis.keyOf(c)
+                        const isIncluded = includedKeys.has(rowKey)
+                        const alreadyPushedWarn =
+                          prePushAnalysis.confirmedAlreadyPushedByKey.get(rowKey)
+                        const inBatchDupWarn = prePushAnalysis.inBatchAutoDedupByKey.get(rowKey)
+                        const nameOnlyWarn = prePushAnalysis.nameOnlyReminderByKey.get(rowKey)
                         const sourceKind = resolveManualPushFileSourceKind(c)
                         const isOfficialExport = sourceKind === 'platform_online_export'
                         const displaySha = isOfficialExport
                           ? c.onlineResumeExport?.sha256?.slice(0, 8)
                           : c.attachment.sha256?.slice(0, 8)
                         return (
-                          <tr key={c.uid} className="border-b border-border-subtle last:border-b-0">
+                          <tr
+                            key={rowKey}
+                            className={`border-b border-border-subtle last:border-b-0 ${
+                              !isIncluded ? 'bg-bg-subtle/60 opacity-65' : ''
+                            }`}
+                          >
+                            {hasAnyDuplicateWarning && (
+                              <td className="px-2 py-2 text-center">
+                                <input
+                                  type="checkbox"
+                                  data-testid={`push-modal-include-checkbox-${c.uid}`}
+                                  aria-label={`确认推送 ${c.name}`}
+                                  checked={isIncluded}
+                                  disabled={submitting}
+                                  onChange={(e) => {
+                                    const checked = e.target.checked
+                                    setIncludedKeys((prev) => {
+                                      const next = new Set(prev)
+                                      if (checked) next.add(rowKey)
+                                      else next.delete(rowKey)
+                                      return next
+                                    })
+                                  }}
+                                />
+                              </td>
+                            )}
                             <td className="px-2.5 py-2 whitespace-nowrap">
-                              <strong>{c.name}</strong> ·{' '}
-                              {c.score <= 0 && c.evidence.length === 0 ? (
-                                <span className="rounded bg-bg-inset px-1.5 py-0.5 text-[10.5px] text-text-secondary">
-                                  {isOfficialExport ? '官方PDF直推' : '原件直推'}
-                                </span>
-                              ) : (
-                                <span className="font-mono tabular-nums">{c.score}分</span>
-                              )}
+                              <div className="flex flex-col gap-0.5">
+                                <div>
+                                  <strong>{c.name}</strong> ·{' '}
+                                  {c.score <= 0 && c.evidence.length === 0 ? (
+                                    <span className="rounded bg-bg-inset px-1.5 py-0.5 text-[10.5px] text-text-secondary">
+                                      {isOfficialExport ? '官方PDF直推' : '原件直推'}
+                                    </span>
+                                  ) : (
+                                    <span className="font-mono tabular-nums">{c.score}分</span>
+                                  )}
+                                </div>
+                                {alreadyPushedWarn && (
+                                  <span
+                                    data-testid="push-modal-cross-pushed-badge"
+                                    className="inline-block w-fit rounded border border-status-danger-border bg-status-danger-bg px-1.5 py-0.5 text-[10px] font-medium text-status-danger"
+                                  >
+                                    ⚠️ 已在 {platformShortLabel(alreadyPushedWarn.peerPlatform)}{' '}
+                                    推过知遇（{alreadyPushedWarn.matchBy.join('/')}）
+                                  </span>
+                                )}
+                                {inBatchDupWarn && (
+                                  <span
+                                    data-testid="push-modal-inbatch-dedup-badge"
+                                    className="inline-block w-fit rounded border border-status-warning-border bg-status-warning-bg px-1.5 py-0.5 text-[10px] font-medium text-status-warning"
+                                  >
+                                    已自动去重（保留{' '}
+                                    {platformShortLabel(inBatchDupWarn.keptPlatform)} 版本 ·{' '}
+                                    {inBatchDupWarn.matchBy.join('/')}）
+                                  </span>
+                                )}
+                                {!alreadyPushedWarn && !inBatchDupWarn && nameOnlyWarn && (
+                                  <span
+                                    data-testid="push-modal-name-only-badge"
+                                    className="inline-block w-fit rounded border border-border-default bg-bg-inset px-1.5 py-0.5 text-[10px] font-medium text-text-secondary"
+                                  >
+                                    同名提醒 · 与 {platformShortLabel(nameOnlyWarn.peerPlatform)}{' '}
+                                    {nameOnlyWarn.inBatch ? '本批候选人' : '已推候选人'}同名（请核对）
+                                  </span>
+                                )}
+                              </div>
                             </td>
                             <td className="px-2.5 py-2">
                               <span className="rounded border border-border-subtle bg-bg-inset px-1 py-0.5 text-[10px]">
@@ -982,15 +1224,15 @@ export function PushPreviewModal({
             <button
               type="button"
               data-testid="confirm-push-zhiyu-btn"
-              disabled={submitting || candidates.length === 0 || selectedReviewers.size === 0}
+              disabled={submitting || activeCandidates.length === 0 || selectedReviewers.size === 0}
               onClick={() => void handleSubmit()}
               className="h-[28px] rounded-md bg-action-primary-bg px-3 text-[12px] font-medium text-action-primary-text hover:bg-action-primary-hover"
             >
               {submitting
                 ? '正在提交知遇…'
                 : selectedReviewers.size > 0
-                  ? `确认推送至知遇（${candidates.length} 人 · ${selectedReviewers.size} 位面试官）`
-                  : `确认推送至知遇（${candidates.length} 人）`}
+                  ? `确认推送至知遇（${activeCandidates.length} 人 · ${selectedReviewers.size} 位面试官）`
+                  : `确认推送至知遇（${activeCandidates.length} 人）`}
             </button>
           </div>
         </div>

@@ -870,9 +870,15 @@ describe('Item #223 North-Star Simplified Design (3 Pillars)', () => {
       expect(topCand.greeted).toBe(true)
       expect(topCand.greetedAt).toBeTruthy()
 
+      // Item #253 Category A (`latest_wins`): `user:late01` is now shown ONLY ONCE in the newest batch
+      // (zero duplicate row in `olderBatch`), while `all_occurrences` still preserves historical provenance.
       const olderBatch = afterData.batches[1]!
-      const olderLate = olderBatch.candidates.find((c) => c.uid === 'user:late01')!
-      expect(olderLate.attachment.verified).toBe(true)
+      expect(olderBatch.candidates.find((c) => c.uid === 'user:late01')).toBeUndefined()
+      const allOccData = await plugin.captureBatchStore.listCaptureBatches({
+        dedupeMode: 'all_occurrences'
+      })
+      const olderAllOccLate = allOccData.batches[1]!.candidates.find((c) => c.uid === 'user:late01')!
+      expect(olderAllOccLate.attachment.verified).toBe(true)
 
       // Verify HTTP `hasOriginal=1` / `hasOriginal=0` filters
       const httpHasOrig = await plugin.httpRouter.handleRequest({

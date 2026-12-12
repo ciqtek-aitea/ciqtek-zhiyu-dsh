@@ -2,6 +2,7 @@ import {
   classifyHumanJudgment,
   isUnratedCandidateLike
 } from '../../shared/calibration-semantics.js'
+import { evaluateCrossPlatformPair } from '../../shared/dedup-semantics.js'
 import type {
   AutoPushAttemptResult,
   AutoPushSkippedReason,
@@ -313,6 +314,56 @@ export class AutoZhiyuPushService {
         doNotCallZhiyuPushAgain: true
       })
     }
+    // G6b: Cross-platform confirmed already-pushed hard block (0 override — never double-push same person across platforms!)
+    const poolAll = await this.talentPoolStore
+      .listTalentPool({ foregroundOnly: false })
+      .catch(() => null)
+    if (poolAll) {
+      const curFingerprint = {
+        platform: input.platform,
+        uid: canonicalUid,
+        name: profile.name,
+        phoneHash: profile.phoneHash ?? null,
+        emailHash: profile.emailHash ?? null,
+        attachmentSha256:
+          profile.attachment.kind === 'original_attachment' && profile.attachment.verified
+            ? profile.attachment.sha256
+            : null
+      }
+      for (const peer of poolAll.items) {
+        if (peer.platform === input.platform) continue
+        const peerPushStatus = peer.latestPushState?.status ?? peer.latestPushStatus ?? 'not_pushed'
+        if (
+          peerPushStatus !== 'succeeded' &&
+          peerPushStatus !== 'pushing' &&
+          peerPushStatus !== 'unknown'
+        ) {
+          continue
+        }
+        const pairEval = evaluateCrossPlatformPair(curFingerprint, {
+          platform: peer.platform,
+          uid: peer.uid,
+          name: peer.name,
+          phoneHash: peer.phoneHash ?? null,
+          emailHash: peer.emailHash ?? null,
+          attachmentSha256: peer.attachmentVerified ? peer.attachmentSha256 : null
+        })
+        if (pairEval?.confidence === 'confirmed') {
+          return buildSkippedResult(input, 'CROSS_PLATFORM_ALREADY_PUSHED', {
+            uid: canonicalUid,
+            jobKey: matchedJob.jobKey,
+            jobTitle: matchedJob.jobTitle,
+            recommendedJobTitle: targetJobTitle,
+            reviewerIds,
+            reviewerNames,
+            requestId: peer.latestPushState?.requestId ?? null,
+            batchId: peer.latestPushState?.batchId ?? null,
+            doNotCallZhiyuPushAgain: true
+          })
+        }
+      }
+    }
+
     // Avoid infinite retry loops on non-attachment triggers if an auto-push already failed for this candidate
     if (
       currentPushState?.status === 'failed' &&

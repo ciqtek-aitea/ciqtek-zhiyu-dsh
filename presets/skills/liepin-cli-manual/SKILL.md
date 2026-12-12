@@ -24,7 +24,18 @@ description: 猎聘（liepin）27 原生工具与 recruit-liepin CLI 精确参�
 4. **卡片严格初滤 → 精挑读全文（控点核心！）→ 合适即打招呼再入「校准台」**：
    - 先根据列表卡片摘要（公司、职位、学历、年限、活跃度）剔除明显不匹配人选；
    - 仅对高匹配人选调用 `recruit_channel_resume({ platform: "liepin", candidateRef, jobId, execute: true })` 读取完整在线简历原文（静默归档）；
-   - 审完确认合适后当场调 `recruit_channel_greet(execute: true)` 打招呼（自动进入前台校准台），并每 **3~5 位** 调用 `recruit_round_save_review({ platform: "liepin", roundId, jobContext, mergeMode: "merge", candidates: [...] })`（逐字 `sourceQuote` + 缺失项进 `gaps`）；不合适的不打招呼、不进前台。新岗未定稿时提醒首轮小批量（5~10 个招呼）进台校准。
+   - 审完确认合适后当场调 `recruit_channel_greet(execute: true)` 打招呼（自动进入前台校准台），并每 **3~5 位** 调用 `recruit_round_save_review`（逐字 `sourceQuote` + 缺失项进 `gaps`；**`attachment` 与 `pushState` 均省略，由宿主机自动从本地留痕库回填，切勿手写占位值**）；不合适的不打招呼、不进前台。新岗未定稿时提醒首轮小批量（5~10 个招呼）进台校准。
+   ```json
+   {
+     "platform": "liepin",
+     "roundId": "liepin-<jobSlug>-<yyyymmdd>",
+     "mergeMode": "merge",
+     "jobContext": { "key": "<jobId>", "title": "<岗位名>", "requirements": "<核心硬门槛>" },
+     "candidates": [
+       { "uid": "<uid>", "name": "<姓名>", "decision": "recommend", "score": 82, "summary": "<一句话结论>", "evidence": [{ "claim": "<要点>", "sourceQuote": "<简历原文逐字子串>" }], "gaps": ["<待核项>"], "draftReason": "<推荐理由>" }
+     ]
+   }
+   ```
 5. **校准台跟进方案 B 确认**：
    - 若 HR 要求跟进校准台候选人（索要附件/发消息），先调 `recruit_calibration_list` 查清原 `accountId` 与原件/会话态，列简洁确认清单等 HR 回「确认」后再按原账号 `execute: true` 执行。
 

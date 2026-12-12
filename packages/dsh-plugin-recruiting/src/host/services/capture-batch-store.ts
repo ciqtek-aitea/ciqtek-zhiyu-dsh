@@ -7,6 +7,7 @@ import {
   classifyHumanJudgment,
   isVisibleInCalibrationWorkbench
 } from '../../shared/calibration-semantics.js'
+import { evaluateCrossPlatformPair } from '../../shared/dedup-semantics.js'
 import {
   inferSourcingChannelFromIdentifier,
   normalizeSourcingChannel
@@ -23,6 +24,7 @@ import type {
   CaptureBatchRecord,
   CaptureBatchView,
   ChannelSlotKey,
+  CrossPlatformDuplicateMatch,
   HumanCalibrationVerdict,
   PlatformId,
   PushTransaction,
@@ -482,6 +484,8 @@ interface CanonicalCandidateData {
   greetedAt?: string | null
   greetedAccountId?: string | null
   greetedAccountLabel?: string | null
+  phoneHash?: string | null
+  emailHash?: string | null
   fallbackCapturedAt: string
 }
 
@@ -1677,9 +1681,13 @@ export class CaptureBatchStore {
    *    `occurrenceCount` / `occurrenceIndex`, returning batches sorted newest-first.
    */
   async listCaptureBatches(
-    options: { includeAllArchived?: boolean } = {}
+    options: {
+      includeAllArchived?: boolean
+      dedupeMode?: 'latest_wins' | 'all_occurrences'
+    } = {}
   ): Promise<CaptureBatchListResponse> {
     const includeAllArchived = options.includeAllArchived ?? false
+    const dedupeMode = options.dedupeMode ?? 'latest_wins'
     this.pruneStaleLiveBatches()
     await this.talentPoolStore.ensureHydratedOnce()
     // Drain any in-flight serialized batch writes before taking a consistent snapshot
@@ -1732,6 +1740,9 @@ export class CaptureBatchStore {
       registerPoolAlias(entry.platform, entry.candidateRef, key)
       registerPoolAlias(entry.platform, entry.candidateId, key)
       registerPoolAlias(entry.platform, entry.resumeId, key)
+      for (const alias of entry.aliases ?? []) {
+        registerPoolAlias(entry.platform, alias, key)
+      }
       const fallbackTs =
         entry.originalResumeArchivedAt ??
         entry.lastEvaluatedAt ??
@@ -1785,6 +1796,8 @@ export class CaptureBatchStore {
         ...(entry.greetedAt ? { greetedAt: entry.greetedAt } : {}),
         ...(entry.greetedAccountId ? { greetedAccountId: entry.greetedAccountId } : {}),
         ...(entry.greetedAccountLabel ? { greetedAccountLabel: entry.greetedAccountLabel } : {}),
+        ...(entry.phoneHash ? { phoneHash: entry.phoneHash } : {}),
+        ...(entry.emailHash ? { emailHash: entry.emailHash } : {}),
         fallbackCapturedAt: fallbackTs
       })
     }
@@ -2112,21 +2125,22 @@ export class CaptureBatchStore {
     })
 
     const totalOccurrences = new Map<string, number>()
-    for (const batch of allBatchesChronological) {
-      const seenInBatch = new Set<string>()
-      for (const member of batch.members) {
-        const key = resolveCanonicalKey(batch.platform, member.uid)
-        if (!seenInBatch.has(key)) {
-          seenInBatch.add(key)
-          totalOccurrences.set(key, (totalOccurrences.get(key) ?? 0) + 1)
-        }
+    const occurrenceBatchIndices = new Map<string, number[]>()
+    const mergedProvenanceByKey = new Map<
+      string,
+      {
+        greeted: boolean
+        greetedAt: string | null
+        hasArchivedOriginalResume: boolean
+        attachmentVerified: boolean
+        sourcingChannel: SourcingChannel | null
+        humanVerdict: HumanCalibrationVerdict | undefined
+        calibrationNote: string | null | undefined
       }
-    }
+    >()
 
-    const runningOccurrenceIndex = new Map<string, number>()
-    const hydratedViews: CaptureBatchView[] = allBatchesChronological.map((batch, idx) => {
-      const batchNumber = idx + 1
-      // Collapse any alias duplicates within the same batch (e.g. `lp_*` + `user:*` for the same person)
+    // Pre-collapse intra-batch alias duplicates and track chronological occurrences per canonical key
+    const collapsedBatches = allBatchesChronological.map((batch, idx) => {
       const mergedMembersByKey = new Map<string, CaptureBatchMember>()
       const memberOrder: string[] = []
       for (const member of batch.members) {
@@ -2135,49 +2149,123 @@ export class CaptureBatchStore {
         if (!prev) {
           memberOrder.push(key)
           mergedMembersByKey.set(key, member)
-          continue
+        } else {
+          const prevRated = prev.score !== null || prev.evidence.length > 0
+          const curRated = member.score !== null || member.evidence.length > 0
+          const primary = curRated && !prevRated ? member : prev
+          const secondary = primary === member ? prev : member
+          mergedMembersByKey.set(key, {
+            ...secondary,
+            ...primary,
+            capturedAt:
+              parseTimestampMs(member.capturedAt) >= parseTimestampMs(prev.capturedAt)
+                ? member.capturedAt
+                : prev.capturedAt,
+            roundId: primary.roundId ?? secondary.roundId,
+            jobKey: primary.jobKey ?? secondary.jobKey,
+            jobTitle: primary.jobTitle ?? secondary.jobTitle,
+            evidence: primary.evidence.length > 0 ? primary.evidence : secondary.evidence,
+            gaps: primary.gaps.length > 0 ? primary.gaps : secondary.gaps,
+            sourcingChannel: primary.sourcingChannel ?? secondary.sourcingChannel,
+            ...(prev.greeted || member.greeted ? { greeted: true } : {}),
+            ...(prev.greetedAt ?? member.greetedAt
+              ? { greetedAt: prev.greetedAt ?? member.greetedAt ?? null }
+              : {}),
+            hasArchivedOriginalResume:
+              prev.hasArchivedOriginalResume || member.hasArchivedOriginalResume,
+            attachmentVerified: prev.attachmentVerified || member.attachmentVerified
+          })
         }
-        const prevRated = prev.score !== null || prev.evidence.length > 0
-        const curRated = member.score !== null || member.evidence.length > 0
-        const primary = curRated && !prevRated ? member : prev
-        const secondary = primary === member ? prev : member
-        mergedMembersByKey.set(key, {
-          ...secondary,
-          ...primary,
-          capturedAt:
-            parseTimestampMs(member.capturedAt) >= parseTimestampMs(prev.capturedAt)
-              ? member.capturedAt
-              : prev.capturedAt,
-          roundId: primary.roundId ?? secondary.roundId,
-          jobKey: primary.jobKey ?? secondary.jobKey,
-          jobTitle: primary.jobTitle ?? secondary.jobTitle,
-          evidence: primary.evidence.length > 0 ? primary.evidence : secondary.evidence,
-          gaps: primary.gaps.length > 0 ? primary.gaps : secondary.gaps,
-          sourcingChannel: primary.sourcingChannel ?? secondary.sourcingChannel,
-          ...(prev.greeted || member.greeted ? { greeted: true } : {}),
-          ...(prev.greetedAt ?? member.greetedAt
-            ? { greetedAt: prev.greetedAt ?? member.greetedAt ?? null }
-            : {}),
-          hasArchivedOriginalResume:
-            prev.hasArchivedOriginalResume || member.hasArchivedOriginalResume,
-          attachmentVerified: prev.attachmentVerified || member.attachmentVerified
-        })
       }
 
-      const candidates: ReviewCandidate[] = memberOrder.map((key) => {
+      for (const key of memberOrder) {
+        const member = mergedMembersByKey.get(key)!
+        totalOccurrences.set(key, (totalOccurrences.get(key) ?? 0) + 1)
+        const idxList = occurrenceBatchIndices.get(key)
+        if (idxList) idxList.push(idx)
+        else occurrenceBatchIndices.set(key, [idx])
+
+        const prevProv = mergedProvenanceByKey.get(key)
+        const memberChannel = normalizeSourcingChannel(member.sourcingChannel)
+        const memberVerdict =
+          member.humanVerdict && member.humanVerdict !== 'unreviewed'
+            ? member.humanVerdict
+            : undefined
+        if (!prevProv) {
+          mergedProvenanceByKey.set(key, {
+            greeted: Boolean(member.greeted || member.greetedAt),
+            greetedAt: member.greetedAt ?? null,
+            hasArchivedOriginalResume: Boolean(member.hasArchivedOriginalResume),
+            attachmentVerified: Boolean(member.attachmentVerified),
+            sourcingChannel: memberChannel,
+            humanVerdict: memberVerdict,
+            calibrationNote: member.calibrationNote
+          })
+        } else {
+          prevProv.greeted = prevProv.greeted || Boolean(member.greeted || member.greetedAt)
+          prevProv.greetedAt = prevProv.greetedAt ?? member.greetedAt ?? null
+          prevProv.hasArchivedOriginalResume =
+            prevProv.hasArchivedOriginalResume || Boolean(member.hasArchivedOriginalResume)
+          prevProv.attachmentVerified =
+            prevProv.attachmentVerified || Boolean(member.attachmentVerified)
+          if (memberChannel) {
+            prevProv.sourcingChannel = mergeSourcingChannel(prevProv.sourcingChannel, memberChannel, false)
+          }
+          if (memberVerdict) prevProv.humanVerdict = memberVerdict
+          if (member.calibrationNote !== undefined) prevProv.calibrationNote = member.calibrationNote
+        }
+      }
+
+      return { batch, memberOrder, mergedMembersByKey }
+    })
+
+    const runningOccurrenceIndex = new Map<string, number>()
+    const rawHydratedViews: CaptureBatchView[] = []
+
+    for (let idx = 0; idx < collapsedBatches.length; idx += 1) {
+      const { batch, memberOrder, mergedMembersByKey } = collapsedBatches[idx]!
+      const isRunning = liveByBatchId.has(batch.batchId)
+      const visibleKeys =
+        dedupeMode === 'latest_wins'
+          ? memberOrder.filter((key) => {
+              const occs = occurrenceBatchIndices.get(key)
+              return !occs || occs[occs.length - 1] === idx
+            })
+          : memberOrder
+
+      if (dedupeMode === 'latest_wins' && visibleKeys.length === 0 && !isRunning) {
+        continue
+      }
+
+      const rawBatchNumber = idx + 1
+      const candidates: ReviewCandidate[] = visibleKeys.map((key) => {
         const member = mergedMembersByKey.get(key)!
         const canonical = canonicalMap.get(key)
-        const nextOccIdx = (runningOccurrenceIndex.get(key) ?? 0) + 1
-        runningOccurrenceIndex.set(key, nextOccIdx)
+        const prov = dedupeMode === 'latest_wins' ? mergedProvenanceByKey.get(key) : undefined
+        const occIndices = occurrenceBatchIndices.get(key) ?? [idx]
         const occCount = totalOccurrences.get(key) ?? 1
+        const nextOccIdx =
+          dedupeMode === 'latest_wins'
+            ? occCount
+            : (runningOccurrenceIndex.get(key) ?? 0) + 1
+        if (dedupeMode !== 'latest_wins') {
+          runningOccurrenceIndex.set(key, nextOccIdx)
+        }
+        const priorBatchNumbers =
+          occIndices.length > 1 ? occIndices.slice(0, -1).map((i) => i + 1) : undefined
 
+        const resolvedUid = canonical?.uid ?? member.uid
         const hasOriginalResume =
-          (canonical?.hasArchivedOriginalResume ?? false) || member.hasArchivedOriginalResume
+          (canonical?.hasArchivedOriginalResume ?? false) ||
+          member.hasArchivedOriginalResume ||
+          Boolean(prov?.hasArchivedOriginalResume)
+        const attachmentVerifiedFlag =
+          member.attachmentVerified || Boolean(prov?.attachmentVerified)
         const attachment: CandidateAttachment = canonical?.attachment
           ? { ...canonical.attachment }
           : {
-              kind: member.attachmentVerified ? 'original_attachment' : 'none',
-              verified: member.attachmentVerified,
+              kind: attachmentVerifiedFlag ? 'original_attachment' : 'none',
+              verified: attachmentVerifiedFlag,
               localPath: null,
               sha256: null,
               filename: null
@@ -2202,7 +2290,14 @@ export class CaptureBatchStore {
               : '已归档留痕候选人'
 
         const resolvedAiDecision = member.aiDecision ?? canonical?.latestAiDecision ?? undefined
-        const resolvedHumanVerdict = member.humanVerdict ?? canonical?.latestHumanVerdict ?? undefined
+        const resolvedHumanVerdict =
+          (member.humanVerdict && member.humanVerdict !== 'unreviewed'
+            ? member.humanVerdict
+            : undefined) ??
+          prov?.humanVerdict ??
+          canonical?.latestHumanVerdict ??
+          member.humanVerdict ??
+          undefined
         const resolvedDecision =
           member.decision ?? (inheritCanonicalReview ? canonical?.latestDecision : null) ?? 'review'
         const resolvedScore =
@@ -2225,12 +2320,22 @@ export class CaptureBatchStore {
           (isUnscored ? defaultSummary : '已归档留痕候选人')
         const resolvedDraftReason =
           member.draftReason ?? (inheritCanonicalReview ? canonical?.latestDraftReason : null) ?? ''
-        const resolvedGreeted = Boolean(member.greeted || canonical?.greeted || member.greetedAt || canonical?.greetedAt)
-        const resolvedGreetedAt = member.greetedAt ?? canonical?.greetedAt ?? null
+        const resolvedGreeted = Boolean(
+          member.greeted ||
+            prov?.greeted ||
+            canonical?.greeted ||
+            member.greetedAt ||
+            prov?.greetedAt ||
+            canonical?.greetedAt
+        )
+        const resolvedGreetedAt =
+          member.greetedAt ?? prov?.greetedAt ?? canonical?.greetedAt ?? null
+        const resolvedCalibrationNote =
+          member.calibrationNote ?? prov?.calibrationNote ?? canonical?.latestCalibrationNote
 
         return {
-          uid: member.uid,
-          name: canonical?.name || member.uid,
+          uid: member.uid === '0' && resolvedUid !== '0' ? resolvedUid : member.uid,
+          name: canonical?.name || resolvedUid,
           decision: resolvedDecision,
           score: resolvedScore,
           summary: resolvedSummary,
@@ -2246,14 +2351,12 @@ export class CaptureBatchStore {
             score: resolvedScore,
             evidence: resolvedEvidence
           }),
-          ...((member.calibrationNote ?? canonical?.latestCalibrationNote) != null
-            ? {
-                calibrationNote:
-                  (member.calibrationNote ?? canonical?.latestCalibrationNote) ?? ''
-              }
+          ...(resolvedCalibrationNote != null
+            ? { calibrationNote: resolvedCalibrationNote ?? '' }
             : {}),
           sourcingChannel:
             normalizeSourcingChannel(member.sourcingChannel) ??
+            prov?.sourcingChannel ??
             normalizeSourcingChannel(canonical?.sourcingChannel) ??
             inferSourcingChannelFromIdentifier(member.roundId ?? batch.roundId) ??
             null,
@@ -2294,10 +2397,11 @@ export class CaptureBatchStore {
             : {}),
           evaluationCount: Math.max(canonical?.evaluationCount ?? 0, occCount),
           batchId: batch.batchId,
-          batchNumber,
+          batchNumber: rawBatchNumber,
           capturedAt: member.capturedAt,
           occurrenceCount: occCount,
-          occurrenceIndex: nextOccIdx
+          occurrenceIndex: nextOccIdx,
+          ...(priorBatchNumbers && priorBatchNumbers.length > 0 ? { priorBatchNumbers } : {})
         }
       })
 
@@ -2311,9 +2415,9 @@ export class CaptureBatchStore {
       })
 
       const liveMeta = liveByBatchId.get(batch.batchId)
-      return {
+      rawHydratedViews.push({
         batchId: batch.batchId,
-        batchNumber,
+        batchNumber: rawBatchNumber,
         platform: batch.platform,
         ...(batch.accountId ? { accountId: batch.accountId } : {}),
         ...(batch.accountLabel ? { accountLabel: batch.accountLabel } : {}),
@@ -2328,8 +2432,120 @@ export class CaptureBatchStore {
         activityStage: liveMeta ? liveMeta.activityStage : null,
         activityLabel: liveMeta ? liveMeta.activityLabel : null,
         candidates
+      })
+    }
+
+    // Re-number surviving visible batches sequentially (1..M) so auto-hidden empty superseded batches leave no #N gaps
+    const hydratedViews: CaptureBatchView[] = rawHydratedViews.map((view, idx) => {
+      const seqNum = idx + 1
+      for (const c of view.candidates) {
+        c.batchNumber = seqNum
       }
+      return { ...view, batchNumber: seqNum }
     })
+
+    // 4b. Category C: Beisen-aligned cross-platform duplicate reminder (NEVER merges across platforms!)
+    //     Detects confirmed contact/attachment hash matches & unmasked full-name matches across distinct platforms.
+    interface CrossPlatformRowRef {
+      key: string
+      platform: PlatformId
+      uid: string
+      name: string
+      phoneHash: string | null
+      emailHash: string | null
+      attachmentSha256: string | null
+      batchId: string
+      batchNumber: number
+      jobTitle: string | null
+      pushStatus: CandidatePushStatus
+      candidates: ReviewCandidate[]
+    }
+    const visibleByCanonicalKey = new Map<string, CrossPlatformRowRef>()
+    for (const view of hydratedViews) {
+      for (const cand of view.candidates) {
+        const plat = cand.platform ?? view.platform
+        const ck = resolveCanonicalKey(plat, cand.uid)
+        const existing = visibleByCanonicalKey.get(ck)
+        if (existing) {
+          existing.candidates.push(cand)
+          existing.batchId = view.batchId
+          existing.batchNumber = view.batchNumber
+        } else {
+          const canon = canonicalMap.get(ck)
+          visibleByCanonicalKey.set(ck, {
+            key: ck,
+            platform: plat,
+            uid: cand.uid,
+            name: cand.name,
+            phoneHash: canon?.phoneHash ?? null,
+            emailHash: canon?.emailHash ?? null,
+            attachmentSha256:
+              cand.attachment.kind === 'original_attachment' && cand.attachment.verified
+                ? cand.attachment.sha256
+                : null,
+            batchId: view.batchId,
+            batchNumber: view.batchNumber,
+            jobTitle: cand.jobTitle ?? view.jobTitle ?? null,
+            pushStatus: cand.pushState.status,
+            candidates: [cand]
+          })
+        }
+      }
+    }
+    const visibleList = [...visibleByCanonicalKey.values()]
+    const crossMatchesByKey = new Map<string, CrossPlatformDuplicateMatch[]>()
+    const addCrossMatch = (targetKey: string, match: CrossPlatformDuplicateMatch) => {
+      const list = crossMatchesByKey.get(targetKey)
+      if (list) list.push(match)
+      else crossMatchesByKey.set(targetKey, [match])
+    }
+    for (let i = 0; i < visibleList.length; i += 1) {
+      const a = visibleList[i]!
+      for (let j = i + 1; j < visibleList.length; j += 1) {
+        const b = visibleList[j]!
+        if (a.platform === b.platform) continue
+        const evalRes = evaluateCrossPlatformPair(a, b)
+        if (!evalRes) continue
+        addCrossMatch(a.key, {
+          platform: b.platform,
+          uid: b.uid,
+          name: b.name,
+          batchId: b.batchId,
+          batchNumber: b.batchNumber,
+          jobTitle: b.jobTitle,
+          pushStatus: b.pushStatus,
+          confidence: evalRes.confidence,
+          matchBy: evalRes.matchBy
+        })
+        addCrossMatch(b.key, {
+          platform: a.platform,
+          uid: a.uid,
+          name: a.name,
+          batchId: a.batchId,
+          batchNumber: a.batchNumber,
+          jobTitle: a.jobTitle,
+          pushStatus: a.pushStatus,
+          confidence: evalRes.confidence,
+          matchBy: evalRes.matchBy
+        })
+      }
+    }
+    const rankCrossMatch = (m: CrossPlatformDuplicateMatch): number => {
+      const confRank = m.confidence === 'confirmed' ? 10 : 0
+      const pushRank =
+        m.pushStatus === 'succeeded' || m.pushStatus === 'unknown' || m.pushStatus === 'pushing'
+          ? 5
+          : 0
+      return confRank + pushRank
+    }
+    for (const [ck, matches] of crossMatchesByKey.entries()) {
+      matches.sort((x, y) => rankCrossMatch(y) - rankCrossMatch(x))
+      const rowRef = visibleByCanonicalKey.get(ck)
+      if (!rowRef) continue
+      for (const cand of rowRef.candidates) {
+        cand.crossPlatformDuplicates = matches
+      }
+    }
 
     // 5. Reverse chronological order -> newest-first (updatedAt DESC, createdAt DESC, batchNumber DESC)
     hydratedViews.reverse()

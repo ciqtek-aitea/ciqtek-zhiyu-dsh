@@ -233,10 +233,10 @@ describe('CaptureBatchStore & Automatic Per-Turn Multi-Batch History', () => {
 
     const res = await captureBatchStore.listCaptureBatches()
 
-    // Expect 2 distinct batches sorted newest-first, even though roundId was identical!
+    // Expect 2 distinct batches sorted newest-first, with latest_wins deduplication (each person appears once in newest batch!)
     expect(res.batches).toHaveLength(2)
     expect(res.totalUniqueCandidates).toBe(3)
-    expect(res.totalBatchEntries).toBe(4)
+    expect(res.totalBatchEntries).toBe(3)
 
     const [newest, older] = res.batches
     expect(newest.batchNumber).toBe(2)
@@ -248,19 +248,23 @@ describe('CaptureBatchStore & Automatic Per-Turn Multi-Batch History', () => {
     expect(older.batchNumber).toBe(1)
     expect(older.isLatest).toBe(false)
     expect(older.source).toBe('ai_turn')
-    expect(older.candidateCount).toBe(2)
-    expect(older.candidates.map((c) => c.uid)).toEqual(['user:u2', 'user:u1'])
+    expect(older.candidateCount).toBe(1)
+    expect(older.candidates.map((c) => c.uid)).toEqual(['user:u2'])
 
-    // Verify repeat candidate `user:u1` retains separate historical snapshots in each batch
+    // Verify repeat candidate `user:u1` appears ONLY in newest batch while preserving provenance (`occurrenceCount: 2`, `priorBatchNumbers: [1]`)
     const u1Newest = newest.candidates.find((c) => c.uid === 'user:u1')!
-    const u1Older = older.candidates.find((c) => c.uid === 'user:u1')!
     expect(u1Newest.score).toBe(95)
     expect(u1Newest.decision).toBe('recommend')
     expect(u1Newest.summary).toContain('第2批复筛')
     expect(u1Newest.occurrenceCount).toBe(2)
     expect(u1Newest.occurrenceIndex).toBe(2)
+    expect(u1Newest.priorBatchNumbers).toEqual([1])
     expect(u1Newest.hasArchivedOriginalResume).toBe(true)
 
+    // Verify explicit `dedupeMode: 'all_occurrences'` still exposes full historical multi-batch occurrences
+    const allOcc = await captureBatchStore.listCaptureBatches({ dedupeMode: 'all_occurrences' })
+    expect(allOcc.totalBatchEntries).toBe(4)
+    const u1Older = allOcc.batches[1]!.candidates.find((c) => c.uid === 'user:u1')!
     expect(u1Older.score).toBe(82)
     expect(u1Older.decision).toBe('review')
     expect(u1Older.summary).toContain('第1批初筛')
@@ -430,11 +434,16 @@ describe('CaptureBatchStore & Automatic Per-Turn Multi-Batch History', () => {
     const httpResp1 = await router.handleRequest({ method: 'GET', path: '/api/recruiting/batches' })
     expect(httpResp1.status).toBe(200)
     const list1 = (httpResp1.body as { ok: true; data: CaptureBatchListResponse }).data
-    expect(list1.batches).toHaveLength(2)
+    // Under latest_wins default, cand-x appears once in newest batch (empty superseded batch hidden)
+    expect(list1.batches).toHaveLength(1)
     expect(list1.batches[0]!.candidates[0]!.pushState.status).toBe('unknown')
     expect(list1.batches[0]!.candidates[0]!.pushState.requestId).toBe('req_exit4_shared')
-    expect(list1.batches[1]!.candidates[0]!.pushState.status).toBe('unknown')
-    expect(list1.batches[1]!.candidates[0]!.pushState.requestId).toBe('req_exit4_shared')
+    // Under all_occurrences, BOTH historical batches share the unknown lock!
+    const allOcc1 = await captureBatchStore.listCaptureBatches({ dedupeMode: 'all_occurrences' })
+    expect(allOcc1.batches).toHaveLength(2)
+    expect(allOcc1.batches[0]!.candidates[0]!.pushState.status).toBe('unknown')
+    expect(allOcc1.batches[1]!.candidates[0]!.pushState.status).toBe('unknown')
+    expect(allOcc1.batches[1]!.candidates[0]!.pushState.requestId).toBe('req_exit4_shared')
 
     // 2. HR edits decision/draftReason on Batch #2 via PATCH -> Batch #2 updates, Batch #1 historical snapshot & unknown lock preserved!
     const patchResp = await router.handleRequest({
@@ -454,9 +463,10 @@ describe('CaptureBatchStore & Automatic Per-Turn Multi-Batch History', () => {
     expect(list2.batches[0]!.candidates[0]!.draftReason).toBe('HR 复核暂缓')
     expect(list2.batches[0]!.candidates[0]!.pushState.status).toBe('unknown')
     // Batch #1 historical snapshot unchanged!
-    expect(list2.batches[1]!.candidates[0]!.decision).toBe('review')
-    expect(list2.batches[1]!.candidates[0]!.score).toBe(80)
-    expect(list2.batches[1]!.candidates[0]!.pushState.status).toBe('unknown')
+    const allOcc2 = await captureBatchStore.listCaptureBatches({ dedupeMode: 'all_occurrences' })
+    expect(allOcc2.batches[1]!.candidates[0]!.decision).toBe('review')
+    expect(allOcc2.batches[1]!.candidates[0]!.score).toBe(80)
+    expect(allOcc2.batches[1]!.candidates[0]!.pushState.status).toBe('unknown')
 
     // 3. Reconciled to `succeeded` -> BOTH batches immediately reflect `succeeded` + `ZY-BATCH-99`!
     await configStore.savePushTransaction({
@@ -483,8 +493,10 @@ describe('CaptureBatchStore & Automatic Per-Turn Multi-Batch History', () => {
     const list3 = (httpResp3.body as { ok: true; data: CaptureBatchListResponse }).data
     expect(list3.batches[0]!.candidates[0]!.pushState.status).toBe('succeeded')
     expect(list3.batches[0]!.candidates[0]!.pushState.batchId).toBe('ZY-BATCH-99')
-    expect(list3.batches[1]!.candidates[0]!.pushState.status).toBe('succeeded')
-    expect(list3.batches[1]!.candidates[0]!.pushState.batchId).toBe('ZY-BATCH-99')
+    const allOcc3 = await captureBatchStore.listCaptureBatches({ dedupeMode: 'all_occurrences' })
+    expect(allOcc3.batches[0]!.candidates[0]!.pushState.status).toBe('succeeded')
+    expect(allOcc3.batches[1]!.candidates[0]!.pushState.status).toBe('succeeded')
+    expect(allOcc3.batches[1]!.candidates[0]!.pushState.batchId).toBe('ZY-BATCH-99')
   })
 
   it('wires captureBatchStore into createRecruitingHostPlugin facade cleanly', async () => {

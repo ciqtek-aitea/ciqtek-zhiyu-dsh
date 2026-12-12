@@ -42,6 +42,9 @@ import {
   X,
   XCircle
 } from 'lucide-react'
+import {
+  formatCrossPlatformMatchByLabels
+} from '../../shared/dedup-semantics.js'
 import type {
   ArchivedOriginalResume,
   CandidateDecision,
@@ -806,6 +809,52 @@ export function ReviewWorkbench({
       }
     },
     [onSelectCandidateEntry, onOpenInspector]
+  )
+
+  const jumpToCrossPlatformPeer = useCallback(
+    (peerPlatform: PlatformId, peerUid: string, peerBatchId: string | null) => {
+      // Clear restrictive filters so the peer candidate card is guaranteed visible
+      setFilters((prev) => ({
+        ...prev,
+        ...(prev.platform !== 'all' && prev.platform !== peerPlatform ? { platform: 'all' } : {}),
+        ...(prev.accountId && prev.accountId !== 'all' ? { accountId: 'all' } : {}),
+        ...(prev.searchQuery.trim() ? { searchQuery: '' } : {}),
+        ...(prev.humanFilter && prev.humanFilter !== 'all' ? { humanFilter: 'all' } : {}),
+        ...(prev.jobTitle && prev.jobTitle !== 'all' ? { jobTitle: 'all' } : {})
+      }))
+      if (effectiveBatchScope !== 'all' && (!peerBatchId || effectiveBatchScope !== peerBatchId)) {
+        handleBatchScopeChange('all')
+      }
+      let targetBatchId = peerBatchId
+      let targetCandidate: ReviewCandidate | undefined
+      for (const b of effectiveBatches) {
+        const hit = b.candidates.find(
+          (cand) => cand.uid === peerUid && (cand.platform ?? b.platform) === peerPlatform
+        )
+        if (hit) {
+          targetBatchId = b.batchId
+          targetCandidate = hit
+          break
+        }
+      }
+      if (targetCandidate && targetBatchId) {
+        selectCandidateEntry(targetBatchId, targetCandidate)
+      } else if (targetBatchId && onSelectCandidateEntry) {
+        setBatchExpandOverrides((prev) => ({ ...prev, [targetBatchId!]: true }))
+        setLocalActiveBatchId(targetBatchId)
+        onSelectCandidateEntry(targetBatchId, peerUid, 'resume')
+      } else {
+        onOpenInspector(peerUid, 'resume')
+      }
+    },
+    [
+      effectiveBatchScope,
+      effectiveBatches,
+      handleBatchScopeChange,
+      onOpenInspector,
+      onSelectCandidateEntry,
+      selectCandidateEntry
+    ]
   )
 
   const openJobPromptsForTarget = useCallback(
@@ -2194,11 +2243,48 @@ export function ReviewWorkbench({
                                       {(c.occurrenceCount ?? 1) > 1 && (
                                         <span
                                           className="er-cand-repeat-pill tabular-nums"
-                                          title={`该候选人共出现在 ${c.occurrenceCount} 个批次中（当前为第 ${c.occurrenceIndex ?? 1} 次抓取快照）`}
+                                          title={`该候选人共出现在 ${c.occurrenceCount} 个批次中（当前为最新第 ${c.occurrenceIndex ?? 1} 次快照）`}
                                         >
                                           第{c.occurrenceIndex ?? 1}/{c.occurrenceCount}批
                                         </span>
                                       )}
+                                      {c.crossPlatformDuplicates &&
+                                        c.crossPlatformDuplicates.length > 0 &&
+                                        (() => {
+                                          const primaryDup = c.crossPlatformDuplicates[0]!
+                                          const peerPlatLabel = platformShortLabel(primaryDup.platform)
+                                          const peerPushed =
+                                            primaryDup.pushStatus === 'succeeded' ||
+                                            primaryDup.pushStatus === 'pushing' ||
+                                            primaryDup.pushStatus === 'unknown'
+                                          const matchLabels = formatCrossPlatformMatchByLabels(
+                                            primaryDup.matchBy
+                                          ).join('/')
+                                          if (primaryDup.confidence === 'confirmed') {
+                                            return (
+                                              <span
+                                                data-testid="cand-cross-dup-pill"
+                                                data-confidence="confirmed"
+                                                className="shrink-0 rounded border border-status-warning-border bg-status-warning-bg px-1 py-0.5 text-[9.5px] font-medium text-status-warning"
+                                                title={`跨平台重复候选人：与${peerPlatLabel}命中${matchLabels}${peerPushed ? '（对方已推知遇）' : ''}`}
+                                              >
+                                                {peerPushed
+                                                  ? `已在${peerPlatLabel}推知遇`
+                                                  : `跨平台重复 · ${peerPlatLabel}`}
+                                              </span>
+                                            )
+                                          }
+                                          return (
+                                            <span
+                                              data-testid="cand-cross-dup-pill"
+                                              data-confidence="name_only"
+                                              className="shrink-0 rounded border border-border-default bg-bg-inset px-1 py-0.5 text-[9.5px] font-medium text-text-secondary"
+                                              title={`跨平台同名提醒：与${peerPlatLabel}候选人同名（尚未核验联系方式，请人工确认）`}
+                                            >
+                                              同名提醒 · {peerPlatLabel}
+                                            </span>
+                                          )
+                                        })()}
                                     </div>
 
                                     {unrated ? (
@@ -2745,6 +2831,67 @@ export function ReviewWorkbench({
                         </div>
                       </div>
                     )}
+
+                  {/* 1c. Cross-platform duplicate reminder strip (Beisen-aligned: contact + unmasked full name; 0px when no match) */}
+                  {activeCandidate.crossPlatformDuplicates &&
+                    activeCandidate.crossPlatformDuplicates.length > 0 &&
+                    (() => {
+                      const hasConfirmed = activeCandidate.crossPlatformDuplicates.some(
+                        (d) => d.confidence === 'confirmed'
+                      )
+                      return (
+                        <div
+                          data-testid="stage-cross-dup-banner"
+                          data-confidence={hasConfirmed ? 'confirmed' : 'name_only'}
+                          className={`flex flex-wrap items-center justify-between gap-2 border-b px-4 py-1.5 text-[11.5px] ${
+                            hasConfirmed
+                              ? 'border-status-warning-border bg-status-warning-bg/80 text-status-warning'
+                              : 'border-border-default bg-bg-subtle text-text-secondary'
+                          }`}
+                        >
+                          <div className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1">
+                            <strong className="shrink-0">
+                              {hasConfirmed ? '跨平台重复提醒：' : '跨平台同名提醒：'}
+                            </strong>
+                            {activeCandidate.crossPlatformDuplicates.map((dup) => {
+                              const platLabel = platformShortLabel(dup.platform)
+                              const criteria = formatCrossPlatformMatchByLabels(dup.matchBy).join('/')
+                              const pushLabel =
+                                dup.pushStatus === 'succeeded'
+                                  ? '已推知遇'
+                                  : dup.pushStatus === 'pushing'
+                                    ? '推送中'
+                                    : dup.pushStatus === 'unknown'
+                                      ? '推知遇待对账'
+                                      : '未推送'
+                              return (
+                                <span
+                                  key={`${dup.platform}:${dup.uid}`}
+                                  className="inline-flex items-center gap-1.5"
+                                >
+                                  <span>
+                                    {platLabel}（{criteria} · {pushLabel}
+                                    {dup.batchNumber ? ` · #${dup.batchNumber}` : ''}）
+                                  </span>
+                                  <button
+                                    type="button"
+                                    data-testid="jump-cross-dup-btn"
+                                    data-peer-platform={dup.platform}
+                                    data-peer-uid={dup.uid}
+                                    onClick={() =>
+                                      jumpToCrossPlatformPeer(dup.platform, dup.uid, dup.batchId)
+                                    }
+                                    className="rounded border border-current/30 bg-bg-canvas/80 px-1.5 py-0.5 text-[10.5px] font-medium text-text-primary hover:bg-bg-hover"
+                                  >
+                                    查看{platLabel}简历
+                                  </button>
+                                </span>
+                              )
+                            })}
+                          </div>
+                        </div>
+                      )
+                    })()}
 
                   {/* 2. On-Demand Expandable AI Evidence & Override Drawer (0px when collapsed) */}
                   {aiExpanded && (

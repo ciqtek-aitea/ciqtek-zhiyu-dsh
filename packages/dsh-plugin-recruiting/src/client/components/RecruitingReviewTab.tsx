@@ -850,10 +850,25 @@ export function RecruitingReviewTab({
       employeeNo: r.employeeNo
     }))
 
+    const selectedPairSet = options?.selectedCandidates
+      ? new Set(options.selectedCandidates.map((item) => `${item.platform}:${item.uid}`))
+      : null
+    const filteredRoundGroups = pushRoundGroups
+      .map((group) => ({
+        ...group,
+        candidates: selectedPairSet
+          ? group.candidates.filter((c) =>
+              selectedPairSet.has(`${c.platform ?? group.platform}:${c.uid}`)
+            )
+          : group.candidates
+      }))
+      .filter((group) => group.candidates.length > 0)
+    if (filteredRoundGroups.length === 0) return
+
     // Group strictly by roundId so cross-job selections NEVER mix candidates into a wrong roundId
-    for (const group of pushRoundGroups) {
+    for (const group of filteredRoundGroups) {
       const groupTitle =
-        pushRoundGroups.length > 1
+        filteredRoundGroups.length > 1
           ? cleanRecommendedJobTitle
             ? `${title} · 原${group.jobTitle}`
             : `${title} · ${group.jobTitle}`
@@ -879,6 +894,9 @@ export function RecruitingReviewTab({
         ...(cleanRecommendedJobTitle ? { recommendedJobTitle: cleanRecommendedJobTitle } : {}),
         ...(cleanRecommendedJobTitle && cleanRecommendedJobKey
           ? { recommendedJobKey: cleanRecommendedJobKey }
+          : {}),
+        ...(options?.allowCrossPlatformDuplicatePush
+          ? { allowCrossPlatformDuplicatePush: true }
           : {}),
         confirmedByUser: true
       })

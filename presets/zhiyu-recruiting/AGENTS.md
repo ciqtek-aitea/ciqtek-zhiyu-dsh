@@ -24,7 +24,7 @@
 - **猎聘兼容工具（8 个）**：`recruit_liepin_whoami` / `jobs` / `quota` / `recommend` / `search` / `resume` / `attachments` / `cursors` 与跨平台工具保持完全兼容。
 - **跨平台共享审阅、知遇推送与导入工具（5 个）**：
   - `recruit_job_prompt_get`：**岗位提示词优先**——对任意平台任意岗位做推荐、搜索、简历评审或落盘前，优先读取 HR 在「招聘审阅台」保存的该岗位专属「岗位提示词」（或核对 `jobs` / `recommend` / `search` 自动挂载的 `jobPrompt`），严格以此为准。
-  - `recruit_round_save_review`：**默认按 `uid` 增量合并分批落盘（防超输出 token 上限）**——同轮次多次调用不会覆盖之前已保存的候选人；**每次调用最多落盘 5 位候选人（建议 3–5 人/批）**，严禁一次性塞入 10–20 人导致输出截断，优先只落盘已读取完整在线简历全文的候选人。
+  - `recruit_round_save_review`：**默认按 `uid` 增量合并分批落盘（防超输出 token 上限）**——同轮次多次调用不会覆盖之前已保存的候选人；**每次调用最多落盘 5 位候选人（建议 3–5 人/批）**，严禁一次性塞入 10–20 人导致输出截断，优先只落盘已读取完整在线简历全文或已下载本人附件原件的候选人。最小入参只需 `{ platform, roundId, mergeMode: "merge", jobContext: { key, title, requirements }, candidates: [{ uid, name, decision, score, summary, evidence: [{ claim, sourceQuote }], gaps, draftReason }] }`，**`attachment` 与 `pushState` 均省略，由宿主机自动从留痕人才库回填，切勿手写占位值**。
   - `recruit_workbench_import_resumes`：**外部抓取目录离线入库**——支持导入在线简历 JSON 及已下载的 PDF/Word 附件原件与下载回执，无损归档入「招聘审阅台」归批留痕。
   - `recruit_zhiyu_reviewers`：**只读检索知遇业务面试官**——复用本机知遇 OneID 设备码 Token 检索真实面试官 ID、部门、职级与工号，明确返回 `uniqueMatch` / `ambiguous`（未授权返回 `ZHIYU_AUTH_REQUIRED`）。
   - `recruit_zhiyu_push`：**受控推送知遇发起业务筛选（模式 B）**——默认 `execute: false` 仅做策略 2 原件核验预览（0 网络写入）；仅在 HR 明确指令上传知遇、点名面试官唯一命中且全员具备已核本人原件时传 `execute: true` 与 `confirmedByUser: true` 执行直推，自动同步校准台状态并广播 SSE。

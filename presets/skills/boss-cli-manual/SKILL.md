@@ -21,7 +21,18 @@ description: BOSS直聘（boss）27 原生工具与 recruit-boss CLI 精确参�
    - 收件跟进：调用 `recruit_channel_inbox` / `recruit_channel_conversations` 拉取未读或最新会话，优先把已发附件的牛人原件 `attachments → download` 归档入校准台（严禁与主动搜索在同一轮内并发调用）。
 4. **读完整在线简历全文 → 合适即打招呼再入「校准台」（不打招呼不进前台）**：
    - 列表卡片仅用于初筛与去重；初筛与打招呼前必须调 `recruit_channel_resume` 读取完整 `resumeText`（静默归档至人才库）。
-   - 对照岗位 JD 确认合适后，当场调 `recruit_channel_greet(execute: true)` 打招呼（自动晋升进入前台校准台），并每 **3~5 位** 调用 `recruit_round_save_review({ platform: "boss", roundId, jobContext, mergeMode: "merge", candidates: [...] })`（逐字 `sourceQuote` + 缺失项进 `gaps`）；不合适的不打招呼、不进前台校准台。新岗未定稿时提醒首轮小批量（先打 5~10 个招呼）进台校准，不堆未打招呼噪声。
+   - 对照岗位 JD 确认合适后，当场调 `recruit_channel_greet(execute: true)` 打招呼（自动晋升进入前台校准台），并每 **3~5 位** 调用 `recruit_round_save_review`（逐字 `sourceQuote` + 缺失项进 `gaps`；**`attachment` 与 `pushState` 均省略，由宿主机自动从本地留痕库回填，切勿手写占位值**）；不合适的不打招呼、不进前台校准台。新岗未定稿时提醒首轮小批量（先打 5~10 个招呼）进台校准，不堆未打招呼噪声。
+   ```json
+   {
+     "platform": "boss",
+     "roundId": "boss-<jobSlug>-<yyyymmdd>",
+     "mergeMode": "merge",
+     "jobContext": { "key": "<jobId>", "title": "<岗位名>", "requirements": "<核心硬门槛>" },
+     "candidates": [
+       { "uid": "<uid>", "name": "<姓名>", "decision": "recommend", "score": 82, "summary": "<一句话结论>", "evidence": [{ "claim": "<要点>", "sourceQuote": "<简历原文逐字子串>" }], "gaps": ["<待核项>"], "draftReason": "<推荐理由>" }
+     ]
+   }
+   ```
 5. **校准台跟进方案 B 确认**：
    - 若 HR 要求跟进校准台里的人（如索要附件/发消息），先调 `recruit_calibration_list` 查清原 `accountId` 与原件/会话态，列简洁确认清单等 HR 回「确认」后再按原账号 `execute: true` 执行。
 

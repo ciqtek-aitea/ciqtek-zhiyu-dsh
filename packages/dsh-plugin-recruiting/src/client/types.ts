@@ -127,6 +127,7 @@ export interface PushBatchRequest {
   requestId?: string
   appendTo?: string
   revisionReason?: string
+  allowCrossPlatformDuplicatePush?: boolean
 }
 
 export interface PushBatchResponse {
