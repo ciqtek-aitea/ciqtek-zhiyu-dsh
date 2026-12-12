@@ -2170,7 +2170,10 @@ export class ZhiyuPushService {
           mode: 'blocked',
           code: err.code,
           message: err.message,
-          exitCode: err.exitCode ?? null,
+          exitCode:
+            typeof err.exitCode === 'number' && Number.isFinite(err.exitCode)
+              ? Math.trunc(err.exitCode)
+              : null,
           idempotent: false,
           batchId: null,
           batchUrl: null,

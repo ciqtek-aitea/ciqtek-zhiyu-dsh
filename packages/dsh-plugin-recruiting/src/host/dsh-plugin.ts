@@ -725,7 +725,12 @@ export const ZHIYU_PUSH_OUTPUT_SCHEMA: DshValueSchemaSpec = {
           filename: { type: 'string', required: true },
           sha256: { type: 'string', required: true },
           sizeBytes: { type: 'integer', required: true },
-          pushStatus: { type: 'string', required: true }
+          pushStatus: { type: 'string', required: true },
+          fileSourceKind: {
+            type: 'string',
+            enum: ['original_attachment', 'platform_online_export'],
+            required: true
+          }
         }
       }
     },
@@ -875,16 +880,27 @@ function toLosslessJson(value: unknown): DshJsonValue {
 }
 
 function formatLosslessCliResult(res: CliExecutionResult<unknown>): DshJsonValue {
+  const ok = Boolean(res.ok)
+  const exitCode =
+    typeof res.exitCode === 'number' && Number.isFinite(res.exitCode)
+      ? Math.trunc(res.exitCode)
+      : ok
+        ? 0
+        : 1
+  const durationMs =
+    typeof res.durationMs === 'number' && Number.isFinite(res.durationMs)
+      ? Math.max(0, Math.round(res.durationMs))
+      : 0
   return {
-    ok: Boolean(res.ok),
-    exitCode: Math.trunc(res.exitCode),
+    ok,
+    exitCode,
     category: String(res.category),
     data: toLosslessJson(res.data ?? null),
     errorCode: res.errorCode ?? null,
     errorMessage: res.errorMessage ?? null,
     signal: toLosslessJson(res.signal ?? null),
-    durationMs: Math.max(0, Math.round(res.durationMs ?? 0)),
-    ...(!res.ok && res.errorMeta ? { errorMeta: toLosslessJson(res.errorMeta) } : {})
+    durationMs,
+    ...(!ok && res.errorMeta ? { errorMeta: toLosslessJson(res.errorMeta) } : {})
   }
 }
 
@@ -924,8 +940,8 @@ function formatLosslessJobPromptGetResult(res: JobPromptGetToolResult): DshJsonV
           enabled: Boolean(cfg.enabled),
           enabledAt: cfg.enabledAt ?? null,
           recommendedJobTitle: cfg.recommendedJobTitle ?? null,
-          reviewerNames: cfg.reviewerIds.map(
-            (id) => cfg.reviewerProfiles.find((p) => p.userId === id)?.name?.trim() || id
+          reviewerNames: (cfg.reviewerIds ?? []).map(
+            (id) => (cfg.reviewerProfiles ?? []).find((p) => p.userId === id)?.name?.trim() || id
           )
         }
       : undefined
@@ -940,7 +956,9 @@ function formatLosslessJobPromptGetResult(res: JobPromptGetToolResult): DshJsonV
       prompt: r.prompt,
       updatedAt: r.updatedAt,
       ...(r.calibrationStatus ? { calibrationStatus: r.calibrationStatus } : {}),
-      ...(typeof r.version === 'number' ? { version: Math.trunc(r.version) } : {}),
+      ...(typeof r.version === 'number' && Number.isFinite(r.version)
+        ? { version: Math.trunc(r.version) }
+        : {}),
       ...(autoPushSummary !== undefined ? { autoPushSummary } : {})
     }
   }
