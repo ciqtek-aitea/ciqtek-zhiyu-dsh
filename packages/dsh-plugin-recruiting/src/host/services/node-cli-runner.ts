@@ -7287,6 +7287,124 @@ export class NodeCliRunner {
   }
 
   /**
+   * Read-only cache lookup for BOSS resume routing hints (`securityId`, `encryptUid`, `encryptJobId`, etc.)
+   * used by post-download hydration when the download call only carried numeric `uid`. Zero network calls.
+   */
+  async lookupBossResumeRouteHint(
+    hints: readonly (string | null | undefined)[],
+    workspaceDir?: string
+  ): Promise<Record<string, unknown> | null> {
+    await this.ensureBossDiskCacheLoaded(workspaceDir)
+    let fallback: Record<string, unknown> | null = null
+    for (const raw of hints) {
+      const key = typeof raw === 'string' ? raw.trim() : ''
+      if (!key) continue
+      const scoped = this.scopedCacheKey('boss', key)
+      const candidates = [
+        this.bossCandidateCache.get(scoped)?.candidate,
+        this.bossConversationCache.get(scoped)
+      ]
+      for (const hit of candidates) {
+        if (!hit || !isPlainRecord(hit)) continue
+        if (typeof hit.securityId === 'string' && hit.securityId.trim()) {
+          return { ...hit }
+        }
+        if (!fallback) fallback = { ...hit }
+      }
+    }
+    return fallback
+  }
+
+  /**
+   * Read-only cache/evidence lookup for Zhilian resume routing hints (`resumeNumber`, `jobNumber`,
+   * `resumeLanguage`, `resumeK`, `resumeT`) used by post-download hydration. Zero network calls.
+   */
+  async lookupZhilianResumeRouteHint(params: {
+    hints: readonly (string | null | undefined)[]
+    attachmentId?: string | null
+    sourceEvidence?: string | null
+    workspaceDir?: string
+  }): Promise<{
+    resumeNumber?: string
+    jobNumber?: string
+    resumeLanguage?: string | number
+    resumeK?: string
+    resumeT?: string
+  } | null> {
+    let resumeNumber: string | undefined
+    let jobNumber: string | undefined
+    let resumeLanguage: string | number | undefined
+    let resumeK: string | undefined
+    let resumeT: string | undefined
+
+    const cleanStr = (v: unknown): string | undefined =>
+      typeof v === 'string' && v.trim() ? v.trim() : undefined
+
+    // 1. Check attachment sourceEvidence JSON (written by `recruit-zhilian attachments`)
+    const attId = cleanStr(params.attachmentId)
+    const evidencePath =
+      cleanStr(params.sourceEvidence) ??
+      (attId ? this.zhilianAttachmentEvidenceMap.get(this.scopedCacheKey('zhilian', attId)) : undefined)
+    if (evidencePath) {
+      try {
+        const rawText = await fs.readFile(evidencePath, 'utf8')
+        const parsed = JSON.parse(rawText) as unknown
+        const reqBody =
+          isPlainRecord(parsed) && isPlainRecord(parsed.request) && isPlainRecord(parsed.request.body)
+            ? parsed.request.body
+            : null
+        if (reqBody) {
+          resumeNumber = resumeNumber ?? cleanStr(reqBody.resumeNumber)
+          jobNumber = jobNumber ?? cleanStr(reqBody.jobNumber)
+          if (
+            resumeLanguage === undefined &&
+            (typeof reqBody.language === 'number' || typeof reqBody.language === 'string')
+          ) {
+            resumeLanguage = reqBody.language
+          }
+          if (
+            resumeLanguage === undefined &&
+            (typeof reqBody.resumeLanguage === 'number' || typeof reqBody.resumeLanguage === 'string')
+          ) {
+            resumeLanguage = reqBody.resumeLanguage
+          }
+        }
+      } catch {
+        // Ignore missing/unreadable evidence file
+      }
+    }
+
+    // 2. Check in-memory + disk Zhilian sourcing & conversation caches
+    await this.ensureZhilianSourcingDiskCacheLoaded(params.workspaceDir)
+    for (const raw of params.hints) {
+      const key = cleanStr(raw)
+      if (!key) continue
+      const scoped = this.scopedCacheKey('zhilian', key)
+      const sourcing = this.zhilianSourcingCache.get(scoped)
+      if (sourcing) {
+        resumeNumber = resumeNumber ?? cleanStr(sourcing.resumeNumber)
+        jobNumber = jobNumber ?? cleanStr(sourcing.jobNumber)
+      }
+      const conv = this.zhilianConversationCache.get(scoped)
+      if (conv) {
+        jobNumber = jobNumber ?? cleanStr(conv.jobNumber)
+      }
+      if (resumeNumber && jobNumber) break
+    }
+
+    if (!resumeNumber && !jobNumber && resumeLanguage === undefined && !resumeK && !resumeT) {
+      return null
+    }
+    return {
+      ...(resumeNumber ? { resumeNumber } : {}),
+      ...(jobNumber ? { jobNumber } : {}),
+      ...(resumeLanguage !== undefined ? { resumeLanguage } : {}),
+      ...(resumeK ? { resumeK } : {}),
+      ...(resumeT ? { resumeT } : {})
+    }
+  }
+
+  /**
    * Invokes `recruit-liepin export-online-resume` (read-only, 0 points) to download Liepin's official
    * Word/PDF online-resume export via `can-export` -> `sphinx.generate-doc` -> `tdoss.liepin.com`.
    */

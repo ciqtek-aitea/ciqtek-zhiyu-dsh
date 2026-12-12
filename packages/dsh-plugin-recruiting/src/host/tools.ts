@@ -24,7 +24,8 @@ import {
   type LiepinOnlineExportFormat,
   type PlatformId,
   type ReviewCandidate,
-  type ReviewRoundFile
+  type ReviewRoundFile,
+  type TalentPoolCandidateDetail
 } from '../shared/types.js'
 import { enforceRoundGrounding } from './grounding.js'
 import {
@@ -52,6 +53,7 @@ import { ingestResumeJsonFiles } from './services/shell-resume-ingestor.js'
 import {
   extractUnmaskedEmail,
   extractUnmaskedPhone,
+  extractUnmaskedWechat,
   needsUnlockedOnlineResumeRefresh,
   TalentPoolStore
 } from './services/talent-pool-store.js'
@@ -960,6 +962,400 @@ async function attachPromptToLiepinCandidatePayload(
     extra,
     accountId
   )
+}
+
+interface PostDownloadResumeHydrationRoute {
+  channelResumeParams: {
+    input?: Record<string, unknown>
+    candidateRef?: string
+    jobId?: string
+    requestId?: string
+    execute?: boolean
+    workspaceDir?: string
+  }
+  archiveCandidateRef?: string
+  archiveJobId?: string
+  contactMeta?: CandidateFollowUpHandle
+}
+
+function readRawNonCompositeJobId(...values: ReadonlyArray<string | null | undefined>): string | undefined {
+  for (const val of values) {
+    if (typeof val !== 'string') continue
+    const trimmed = val.trim()
+    if (trimmed && !trimmed.includes(':')) return trimmed
+  }
+  return undefined
+}
+
+function readNonNumericRef(...values: ReadonlyArray<string | null | undefined>): string | undefined {
+  for (const val of values) {
+    if (typeof val !== 'string') continue
+    const trimmed = val.trim()
+    if (trimmed && !/^\d+$/.test(trimmed)) return trimmed
+  }
+  return undefined
+}
+
+function readNumericId(...values: ReadonlyArray<unknown>): string | undefined {
+  for (const val of values) {
+    if (typeof val === 'number' && Number.isSafeInteger(val) && val > 0) {
+      return String(val)
+    }
+    if (typeof val === 'string') {
+      const trimmed = val.trim()
+      if (/^\d+$/.test(trimmed)) return trimmed
+    }
+  }
+  return undefined
+}
+
+async function resolvePostDownloadResumeHydrationRoute(params: {
+  platform: PlatformId
+  archivedUid: string
+  input: z.infer<typeof channelDownloadInputSchema>
+  rawInp: Record<string, unknown>
+  dataObj: Record<string, unknown> | null
+  resolvedJobKey: string | null
+  currentDetail: TalentPoolCandidateDetail | null
+  candidateWorkspaceDir: string
+  cliRunner: NodeCliRunner
+}): Promise<PostDownloadResumeHydrationRoute | null> {
+  const {
+    platform,
+    archivedUid,
+    input,
+    rawInp,
+    dataObj,
+    resolvedJobKey,
+    currentDetail,
+    candidateWorkspaceDir,
+    cliRunner
+  } = params
+  const safeUid = archivedUid.replace(/[^a-zA-Z0-9._-]/g, '_')
+  const profile = currentDetail?.profile
+  const origResume = currentDetail?.originalResume
+  const origVo = asPlainObject(origResume?.resumeDetailVo)
+
+  if (platform === 'liepin') {
+    const hydrateCandidateRef =
+      input.candidateRef?.trim() ||
+      readFirstNonEmptyString(rawInp, ['candidateRef']) ||
+      profile?.candidateRef?.trim() ||
+      profile?.contactMeta?.candidateRef?.trim() ||
+      origResume?.candidateRef?.trim() ||
+      undefined
+    const hydrateJobId = readRawNonCompositeJobId(
+      resolvedJobKey,
+      origResume?.jobId,
+      profile?.contactMeta?.jobId,
+      profile?.latestJobKey
+    )
+    if (!hydrateCandidateRef || !hydrateJobId) return null
+    return {
+      channelResumeParams: {
+        candidateRef: hydrateCandidateRef,
+        jobId: hydrateJobId,
+        requestId: `post-dl-resume-${safeUid}-${Date.now()}`,
+        execute: true,
+        workspaceDir: candidateWorkspaceDir
+      },
+      archiveCandidateRef: hydrateCandidateRef,
+      archiveJobId: hydrateJobId,
+      contactMeta: {
+        candidateRef: hydrateCandidateRef,
+        jobId: hydrateJobId
+      }
+    }
+  }
+
+  if (platform === 'boss') {
+    const rawCand = asPlainObject(rawInp.candidate)
+    const rawConv = asPlainObject(rawInp.conversation)
+    const origInnerResume = asPlainObject(origVo?.resume) ?? origVo
+    const origContact = asPlainObject(origInnerResume?.contact)
+    const origGbi = asPlainObject(origInnerResume?.geekBaseInfo)
+    const bossMeta = profile?.contactMeta?.boss
+
+    const numericUid = readNumericId(
+      input.uid,
+      rawInp.uid,
+      rawInp.rawUid,
+      rawInp.geekId,
+      rawInp.userId,
+      rawCand?.uid,
+      rawCand?.rawUid,
+      rawCand?.geekId,
+      rawCand?.userId,
+      rawConv?.uid,
+      rawConv?.friendId,
+      rawConv?.geekId,
+      bossMeta?.numericUid,
+      archivedUid,
+      origGbi?.userId,
+      origGbi?.geekId
+    )
+    const directSecurityId =
+      readFirstNonEmptyString(rawInp, ['securityId']) ??
+      readFirstNonEmptyString(rawCand, ['securityId']) ??
+      readFirstNonEmptyString(rawConv, ['securityId']) ??
+      readNonNumericRef(
+        input.candidateRef,
+        readFirstNonEmptyString(rawInp, ['candidateRef']),
+        bossMeta?.securityId,
+        profile?.contactMeta?.candidateRef,
+        profile?.candidateRef && profile.candidateRef !== archivedUid
+          ? profile.candidateRef
+          : undefined,
+        readFirstNonEmptyString(origVo, ['securityId']),
+        readFirstNonEmptyString(origContact, ['securityId']),
+        readFirstNonEmptyString(origInnerResume, ['securityId'])
+      )
+    const cachedBoss =
+      typeof cliRunner.lookupBossResumeRouteHint === 'function'
+        ? await cliRunner
+            .lookupBossResumeRouteHint(
+              [
+                directSecurityId,
+                numericUid,
+                archivedUid,
+                input.uid,
+                input.candidateRef,
+                profile?.candidateRef,
+                bossMeta?.securityId,
+                bossMeta?.numericUid
+              ],
+              candidateWorkspaceDir
+            )
+            .catch(() => null)
+        : null
+    const cachedBossObj = asPlainObject(cachedBoss)
+    const securityId =
+      directSecurityId ?? readFirstNonEmptyString(cachedBossObj, ['securityId']) ?? undefined
+    if (!securityId) return null
+
+    const encryptUid =
+      readFirstNonEmptyString(rawInp, ['encryptUid', 'encryptGeekId']) ??
+      readFirstNonEmptyString(rawCand, ['encryptUid', 'encryptGeekId']) ??
+      readFirstNonEmptyString(rawConv, ['encryptUid', 'encryptGeekId']) ??
+      readFirstNonEmptyString(origVo, ['encryptUid', 'encryptGeekId']) ??
+      readFirstNonEmptyString(origContact, ['encryptUid', 'encryptGeekId']) ??
+      readFirstNonEmptyString(cachedBossObj, ['encryptUid', 'encryptGeekId']) ??
+      undefined
+    const expectId =
+      readFirstNonEmptyString(rawInp, ['expectId']) ??
+      readFirstNonEmptyString(rawCand, ['expectId']) ??
+      readFirstNonEmptyString(rawConv, ['expectId']) ??
+      readFirstNonEmptyString(origContact, ['expectId']) ??
+      readFirstNonEmptyString(cachedBossObj, ['expectId']) ??
+      undefined
+    const encryptJobId = readRawNonCompositeJobId(
+      readFirstNonEmptyString(rawInp, ['encryptJobId', 'jobId']),
+      readFirstNonEmptyString(rawCand, ['encryptJobId', 'jobId']),
+      readFirstNonEmptyString(rawConv, ['encryptJobId', 'jobId']),
+      resolvedJobKey,
+      origResume?.jobId,
+      profile?.contactMeta?.jobId,
+      profile?.latestJobKey,
+      readFirstNonEmptyString(origContact, ['encryptJobId']),
+      readFirstNonEmptyString(cachedBossObj, ['encryptJobId', 'jobId'])
+    )
+    const lid =
+      readFirstNonEmptyString(rawInp, ['lid']) ??
+      readFirstNonEmptyString(rawCand, ['lid']) ??
+      readFirstNonEmptyString(rawConv, ['lid']) ??
+      readFirstNonEmptyString(cachedBossObj, ['lid']) ??
+      undefined
+    const suid =
+      readFirstNonEmptyString(rawInp, ['suid']) ??
+      readFirstNonEmptyString(rawCand, ['suid']) ??
+      readFirstNonEmptyString(cachedBossObj, ['suid']) ??
+      undefined
+
+    const bossCandidate: Record<string, unknown> = {
+      ...(cachedBossObj ?? {}),
+      securityId,
+      ...(numericUid ? { uid: numericUid, geekId: numericUid } : {}),
+      ...(encryptUid ? { encryptUid, encryptGeekId: encryptUid } : {}),
+      ...(expectId ? { expectId } : {}),
+      ...(encryptJobId ? { encryptJobId } : {}),
+      ...(lid ? { lid } : {}),
+      ...(suid ? { suid } : {})
+    }
+    const friendSourceRaw =
+      rawInp.friendSource ??
+      rawInp.src ??
+      rawConv?.friendSource ??
+      rawCand?.friendSource ??
+      bossMeta?.friendSource
+    const friendSource =
+      typeof friendSourceRaw === 'number' && Number.isFinite(friendSourceRaw)
+        ? friendSourceRaw
+        : null
+
+    return {
+      channelResumeParams: {
+        input: { candidate: bossCandidate },
+        candidateRef: securityId,
+        ...(encryptJobId ? { jobId: encryptJobId } : {}),
+        workspaceDir: candidateWorkspaceDir
+      },
+      archiveCandidateRef: securityId,
+      archiveJobId: encryptJobId,
+      contactMeta: {
+        candidateRef: securityId,
+        jobId: encryptJobId ?? null,
+        boss: {
+          numericUid: numericUid ?? null,
+          securityId,
+          friendSource
+        }
+      }
+    }
+  }
+
+  if (platform === 'zhilian') {
+    const origReqBody = asPlainObject(asPlainObject(origVo?.request)?.body)
+    const origRespResume = asPlainObject(asPlainObject(asPlainObject(origVo?.response)?.data)?.resume)
+    const zlMeta = profile?.contactMeta?.zhilian
+    const cachedZl =
+      typeof cliRunner.lookupZhilianResumeRouteHint === 'function'
+        ? await cliRunner
+            .lookupZhilianResumeRouteHint({
+              hints: [
+                archivedUid,
+                input.uid,
+                input.candidateRef,
+                readFirstNonEmptyString(rawInp, ['resumeNumber', 'candidateRef', 'uid', 'userId']),
+                zlMeta?.resumeNumber,
+                zlMeta?.userId,
+                profile?.candidateRef,
+                profile?.resumeId
+              ],
+              attachmentId:
+                readFirstNonEmptyString(rawInp, [
+                  'attachmentIdText',
+                  'attachmentId',
+                  'attachmentMessageId'
+                ]) ?? readFirstNonEmptyString(dataObj, ['attachmentId']),
+              sourceEvidence:
+                readFirstNonEmptyString(rawInp, ['sourceEvidence']) ??
+                readFirstNonEmptyString(dataObj, ['sourceEvidence']),
+              workspaceDir: candidateWorkspaceDir
+            })
+            .catch(() => null)
+        : null
+
+    const resumeNumber =
+      readFirstNonEmptyString(rawInp, ['resumeNumber']) ??
+      input.candidateRef?.trim() ??
+      readFirstNonEmptyString(rawInp, ['candidateRef']) ??
+      zlMeta?.resumeNumber?.trim() ??
+      profile?.contactMeta?.candidateRef?.trim() ??
+      profile?.resumeId?.trim() ??
+      profile?.candidateRef?.trim() ??
+      origResume?.resumeId?.trim() ??
+      readFirstNonEmptyString(origReqBody, ['resumeNumber']) ??
+      readFirstNonEmptyString(origRespResume, ['resumeNumber', 'number']) ??
+      cachedZl?.resumeNumber ??
+      undefined
+    const jobNumber = readRawNonCompositeJobId(
+      readFirstNonEmptyString(rawInp, ['jobNumber', 'jobId']),
+      resolvedJobKey,
+      zlMeta?.jobNumber,
+      profile?.contactMeta?.jobId,
+      origResume?.jobId,
+      profile?.latestJobKey,
+      readFirstNonEmptyString(origReqBody, ['jobNumber']),
+      cachedZl?.jobNumber
+    )
+    if (!resumeNumber || !jobNumber) return null
+
+    const rawLang =
+      rawInp.resumeLanguage ??
+      rawInp.language ??
+      origReqBody?.resumeLanguage ??
+      origRespResume?.language ??
+      cachedZl?.resumeLanguage ??
+      1
+    const resumeLanguage =
+      typeof rawLang === 'number' || (typeof rawLang === 'string' && rawLang.trim())
+        ? rawLang
+        : 1
+    const resumeK =
+      readFirstNonEmptyString(rawInp, ['resumeK', 'k']) ??
+      readFirstNonEmptyString(origReqBody, ['k', 'resumeK']) ??
+      cachedZl?.resumeK ??
+      undefined
+    const resumeT =
+      readFirstNonEmptyString(rawInp, ['resumeT', 't']) ??
+      readFirstNonEmptyString(origReqBody, ['t', 'resumeT']) ??
+      cachedZl?.resumeT ??
+      undefined
+    const rawContext = readFirstNonEmptyString(rawInp, ['context'])
+    const context =
+      rawContext === 'im' || rawContext === 'recommend' || rawContext === 'search'
+        ? rawContext
+        : 'im'
+
+    return {
+      channelResumeParams: {
+        candidateRef: resumeNumber,
+        jobId: jobNumber,
+        input: {
+          jobNumber,
+          resumeNumber,
+          resumeLanguage,
+          ...(resumeK ? { resumeK } : {}),
+          ...(resumeT ? { resumeT } : {}),
+          context
+        },
+        workspaceDir: candidateWorkspaceDir
+      },
+      archiveCandidateRef: resumeNumber,
+      archiveJobId: jobNumber,
+      contactMeta: {
+        candidateRef: resumeNumber,
+        jobId: jobNumber,
+        zhilian: {
+          userId: zlMeta?.userId ?? archivedUid,
+          resumeNumber,
+          jobNumber
+        }
+      }
+    }
+  }
+
+  // 51job: single-candidate `resume` with fresh `requestId` + `execute: true`, strictly omitting `roundId`
+  const hydrateCandidateRef =
+    input.candidateRef?.trim() ||
+    readFirstNonEmptyString(rawInp, ['candidateRef']) ||
+    profile?.candidateRef?.trim() ||
+    profile?.contactMeta?.candidateRef?.trim() ||
+    origResume?.candidateRef?.trim() ||
+    undefined
+  const hydrateJobId = readRawNonCompositeJobId(
+    resolvedJobKey,
+    readFirstNonEmptyString(rawInp, ['jobId']),
+    origResume?.jobId,
+    profile?.contactMeta?.jobId,
+    profile?.latestJobKey
+  )
+  if (!hydrateCandidateRef || !hydrateJobId) return null
+  return {
+    channelResumeParams: {
+      candidateRef: hydrateCandidateRef,
+      jobId: hydrateJobId,
+      requestId: `post-dl-resume-${safeUid}-${Date.now()}`,
+      execute: true,
+      workspaceDir: candidateWorkspaceDir
+    },
+    archiveCandidateRef: hydrateCandidateRef,
+    archiveJobId: hydrateJobId,
+    contactMeta: {
+      candidateRef: hydrateCandidateRef,
+      jobId: hydrateJobId
+    }
+  }
 }
 
 export function createRecruitingToolRegistry(
@@ -2734,6 +3130,7 @@ export function createRecruitingToolRegistry(
             ok: boolean
             hasUnlockedPhone: boolean
             hasUnlockedEmail: boolean
+            hasUnlockedWechat: boolean
             mobileType: number | null
             skippedReason?: string
             errorCode?: string
@@ -2814,26 +3211,27 @@ export function createRecruitingToolRegistry(
                 verified: archivedRes.attachment.verified
               }
 
-              // Item #242 Parts 2 & 3 (Liepin only): Best-effort unlocked online-resume hydration + official PDF/Word sidecar export.
-              // Wrapped in independent try/catch with soft timeouts so ANY failure NEVER blocks attachment archive or auto Zhiyu push.
-              if (input.platform === 'liepin' && input.execute !== false) {
+              // Item #244 (All 4 platforms): Best-effort unlocked online-resume hydration after attachment archive;
+              // Part 3 official PDF/Word sidecar export remains Liepin-only.
+              // Wrapped in independent try/catch with 45s soft timeouts so ANY failure NEVER blocks attachment archive or auto Zhiyu push.
+              if (input.execute !== false) {
                 const candidateWorkspaceDir = resolved.slot.workspaceDir || configStore.getHrWorkspace()
                 let currentDetail = await effectivePool
-                  .getTalentPoolCandidate(archivedRes.uid, 'liepin')
+                  .getTalentPoolCandidate(archivedRes.uid, input.platform)
                   .catch(() => null)
-                const hydrateCandidateRef =
-                  input.candidateRef?.trim() ||
-                  readFirstNonEmptyString(rawInp, ['candidateRef']) ||
-                  currentDetail?.profile.candidateRef ||
-                  undefined
-                const rawLatestJobKey = currentDetail?.profile.latestJobKey?.trim() || ''
-                const hydrateJobId =
-                  (resolvedJobKey && !resolvedJobKey.includes(':') ? resolvedJobKey : undefined) ||
-                  currentDetail?.originalResume?.jobId?.trim() ||
-                  currentDetail?.profile.contactMeta?.jobId?.trim() ||
-                  (rawLatestJobKey && !rawLatestJobKey.includes(':') ? rawLatestJobKey : undefined)
+                const hydrationRoute = await resolvePostDownloadResumeHydrationRoute({
+                  platform: input.platform,
+                  archivedUid: archivedRes.uid,
+                  input,
+                  rawInp,
+                  dataObj,
+                  resolvedJobKey: resolvedJobKey ?? null,
+                  currentDetail,
+                  candidateWorkspaceDir,
+                  cliRunner
+                }).catch(() => null)
 
-                // Step A: Hydrate unlocked `resume-view` (omitting `roundId` to bypass stale pre-unlock SQLite cache)
+                // Step A (All 4 platforms): Hydrate unlocked online resume once when missing or lacking unlocked contact
                 try {
                   if (!needsUnlockedOnlineResumeRefresh(currentDetail)) {
                     const existingContact = currentDetail?.profile.unlockedContact
@@ -2842,53 +3240,50 @@ export function createRecruitingToolRegistry(
                       ok: true,
                       hasUnlockedPhone: Boolean(extractUnmaskedPhone(existingContact?.phone)),
                       hasUnlockedEmail: Boolean(extractUnmaskedEmail(existingContact?.email)),
+                      hasUnlockedWechat: Boolean(extractUnmaskedWechat(existingContact?.wechat)),
                       mobileType: existingContact?.mobileType ?? null,
                       skippedReason: 'already_hydrated_with_contact'
                     }
-                  } else if (!hydrateCandidateRef || !hydrateJobId) {
+                  } else if (!hydrationRoute) {
                     onlineResumeHydration = {
                       attempted: false,
                       ok: false,
                       hasUnlockedPhone: false,
                       hasUnlockedEmail: false,
+                      hasUnlockedWechat: false,
                       mobileType: null,
                       skippedReason: 'missing_route_for_resume_refresh'
                     }
                   } else {
                     const resumeRes = await withSoftTimeout(
-                      cliRunner.channelResume('liepin', {
-                        candidateRef: hydrateCandidateRef,
-                        jobId: hydrateJobId,
-                        requestId: `post-dl-resume-${archivedRes.uid.replace(/[^a-zA-Z0-9._-]/g, '_')}-${Date.now()}`,
-                        execute: true,
-                        workspaceDir: candidateWorkspaceDir
-                      }),
+                      cliRunner.channelResume(input.platform, hydrationRoute.channelResumeParams),
                       POST_DOWNLOAD_HYDRATION_TIMEOUT_MS,
-                      'LIEPIN_ONLINE_RESUME_HYDRATION'
+                      `${input.platform.toUpperCase()}_ONLINE_RESUME_HYDRATION`
                     )
                     if (resumeRes.ok && resumeRes.data) {
                       await effectivePool.archiveOriginalResumeFromPayload(resumeRes.data, {
                         uid: archivedRes.uid,
-                        platform: 'liepin',
-                        candidateRef: hydrateCandidateRef,
-                        jobId: hydrateJobId,
+                        platform: input.platform,
+                        candidateRef: hydrationRoute.archiveCandidateRef,
+                        jobId: hydrationRoute.archiveJobId,
                         jobTitle: resolvedJobTitle ?? archivedRes.jobTitle ?? null,
                         accountId: resolved.accountId,
                         accountLabel: displayLabel,
-                        sourcingChannel: 'im'
+                        sourcingChannel: 'im',
+                        ...(hydrationRoute.contactMeta ? { contactMeta: hydrationRoute.contactMeta } : {})
                       })
                       currentDetail = await effectivePool
-                        .getTalentPoolCandidate(archivedRes.uid, 'liepin')
+                        .getTalentPoolCandidate(archivedRes.uid, input.platform)
                         .catch(() => currentDetail)
                       if (captureBatchStore) {
                         await captureBatchStore
                           .recordAttachmentCapture({
-                            platform: 'liepin',
+                            platform: input.platform,
                             accountId: resolved.accountId,
                             accountLabel: displayLabel,
                             uid: archivedRes.uid,
                             capturedAt: archivedRes.attachment.archivedAt ?? new Date().toISOString(),
-                            jobKey: hydrateJobId,
+                            jobKey: hydrationRoute.archiveJobId ?? resolvedJobKey ?? archivedRes.jobKey ?? null,
                             jobTitle: resolvedJobTitle ?? archivedRes.jobTitle ?? null,
                             sourcingChannel: 'im',
                             preserveExistingSourcingChannel: true,
@@ -2906,6 +3301,7 @@ export function createRecruitingToolRegistry(
                         ok: true,
                         hasUnlockedPhone: Boolean(extractUnmaskedPhone(refreshedContact?.phone)),
                         hasUnlockedEmail: Boolean(extractUnmaskedEmail(refreshedContact?.email)),
+                        hasUnlockedWechat: Boolean(extractUnmaskedWechat(refreshedContact?.wechat)),
                         mobileType: refreshedContact?.mobileType ?? null
                       }
                     } else {
@@ -2914,6 +3310,7 @@ export function createRecruitingToolRegistry(
                         ok: false,
                         hasUnlockedPhone: false,
                         hasUnlockedEmail: false,
+                        hasUnlockedWechat: false,
                         mobileType: null,
                         errorCode: resumeRes.errorCode ?? 'RESUME_HYDRATION_FAILED'
                       }
@@ -2929,108 +3326,125 @@ export function createRecruitingToolRegistry(
                     ok: false,
                     hasUnlockedPhone: false,
                     hasUnlockedEmail: false,
+                    hasUnlockedWechat: false,
                     mobileType: null,
                     errorCode: errCode
                   }
                 }
 
-                // Step B: Official Liepin online-resume export sidecar (Part 3 P0; strictly isolated from `attachment`)
-                try {
-                  const defaultFmt: LiepinOnlineExportFormat = DEFAULT_LIEPIN_ONLINE_EXPORT_FORMAT
-                  const latestResumeSha =
-                    currentDetail?.originalResume?.responseSha256 ??
-                    currentDetail?.profile.originalResumeSha256 ??
-                    null
-                  const existingExport = currentDetail?.profile.onlineResumeExport
-                  const exportResumeId =
-                    currentDetail?.originalResume?.resumeId ??
-                    currentDetail?.profile.resumeId ??
+                // Step B (Liepin only): Official Liepin online-resume export sidecar (Part 3 P0; strictly isolated from `attachment`)
+                if (input.platform === 'liepin') {
+                  const hydrateCandidateRef =
+                    hydrationRoute?.archiveCandidateRef ||
+                    input.candidateRef?.trim() ||
+                    readFirstNonEmptyString(rawInp, ['candidateRef']) ||
+                    currentDetail?.profile.candidateRef ||
                     undefined
-                  if (
-                    existingExport?.kind === 'platform_online_export' &&
-                    existingExport.verified &&
-                    existingExport.format === defaultFmt &&
-                    latestResumeSha &&
-                    existingExport.sourceResumeSha256 === latestResumeSha
-                  ) {
-                    onlineResumeExportHydration = {
-                      attempted: false,
-                      ok: true,
-                      format: defaultFmt,
-                      sha256: existingExport.sha256,
-                      containsContactInfo: existingExport.containsContactInfo ?? null,
-                      skippedReason: 'already_exported_for_current_resume'
-                    }
-                  } else if (!hydrateCandidateRef && !exportResumeId) {
-                    onlineResumeExportHydration = {
-                      attempted: false,
-                      ok: false,
-                      format: defaultFmt,
-                      skippedReason: 'missing_route_for_online_export'
-                    }
-                  } else {
-                    const exportRes = await withSoftTimeout(
-                      cliRunner.exportLiepinOnlineResume({
-                        candidateRef: hydrateCandidateRef,
-                        resumeId: exportResumeId,
-                        jobId: hydrateJobId,
-                        format: defaultFmt,
-                        workspaceDir: candidateWorkspaceDir
-                      }),
-                      POST_DOWNLOAD_HYDRATION_TIMEOUT_MS,
-                      'LIEPIN_ONLINE_EXPORT'
+                  const hydrateJobId =
+                    hydrationRoute?.archiveJobId ||
+                    readRawNonCompositeJobId(
+                      resolvedJobKey,
+                      currentDetail?.originalResume?.jobId,
+                      currentDetail?.profile.contactMeta?.jobId,
+                      currentDetail?.profile.latestJobKey
                     )
-                    const exportedFile = exportRes.ok
-                      ? extractExportedOnlineResumeFile(exportRes.data)
-                      : null
-                    if (exportRes.ok && exportedFile) {
-                      const resolvedExportPath = path.isAbsolute(exportedFile.localPath)
-                        ? exportedFile.localPath
-                        : path.resolve(candidateWorkspaceDir, exportedFile.localPath)
-                      const extractedProbe = await extractLocalAttachmentText({
-                        filePath: resolvedExportPath,
-                        filename: exportedFile.filename ?? path.basename(resolvedExportPath),
-                        mimeType: exportedFile.format === 'pdf' ? 'application/pdf' : undefined,
-                        maxChars: 16_000
-                      }).catch(() => null)
-                      const containsContactInfo = detectContactPresenceInText(extractedProbe?.text)
-                      const savedExport = await effectivePool.archiveOnlineResumeExport({
-                        platform: 'liepin',
-                        uid: archivedRes.uid,
-                        localPath: resolvedExportPath,
-                        format: exportedFile.format,
-                        filename: exportedFile.filename,
-                        sourceResumeSha256: latestResumeSha,
-                        containsContactInfo,
-                        accountId: resolved.accountId,
-                        accountLabel: displayLabel
-                      })
+                  try {
+                    const defaultFmt: LiepinOnlineExportFormat = DEFAULT_LIEPIN_ONLINE_EXPORT_FORMAT
+                    const latestResumeSha =
+                      currentDetail?.originalResume?.responseSha256 ??
+                      currentDetail?.profile.originalResumeSha256 ??
+                      null
+                    const existingExport = currentDetail?.profile.onlineResumeExport
+                    const exportResumeId =
+                      currentDetail?.originalResume?.resumeId ??
+                      currentDetail?.profile.resumeId ??
+                      undefined
+                    if (
+                      existingExport?.kind === 'platform_online_export' &&
+                      existingExport.verified &&
+                      existingExport.format === defaultFmt &&
+                      latestResumeSha &&
+                      existingExport.sourceResumeSha256 === latestResumeSha
+                    ) {
                       onlineResumeExportHydration = {
-                        attempted: true,
+                        attempted: false,
                         ok: true,
-                        format: savedExport.onlineResumeExport.format,
-                        sha256: savedExport.onlineResumeExport.sha256,
-                        containsContactInfo: savedExport.onlineResumeExport.containsContactInfo ?? null
+                        format: defaultFmt,
+                        sha256: existingExport.sha256,
+                        containsContactInfo: existingExport.containsContactInfo ?? null,
+                        skippedReason: 'already_exported_for_current_resume'
                       }
-                    } else {
+                    } else if (!hydrateCandidateRef && !exportResumeId) {
                       onlineResumeExportHydration = {
-                        attempted: true,
+                        attempted: false,
                         ok: false,
                         format: defaultFmt,
-                        errorCode: exportRes.errorCode ?? 'ONLINE_EXPORT_FAILED'
+                        skippedReason: 'missing_route_for_online_export'
+                      }
+                    } else {
+                      const exportRes = await withSoftTimeout(
+                        cliRunner.exportLiepinOnlineResume({
+                          candidateRef: hydrateCandidateRef,
+                          resumeId: exportResumeId,
+                          jobId: hydrateJobId,
+                          format: defaultFmt,
+                          workspaceDir: candidateWorkspaceDir
+                        }),
+                        POST_DOWNLOAD_HYDRATION_TIMEOUT_MS,
+                        'LIEPIN_ONLINE_EXPORT'
+                      )
+                      const exportedFile = exportRes.ok
+                        ? extractExportedOnlineResumeFile(exportRes.data)
+                        : null
+                      if (exportRes.ok && exportedFile) {
+                        const resolvedExportPath = path.isAbsolute(exportedFile.localPath)
+                          ? exportedFile.localPath
+                          : path.resolve(candidateWorkspaceDir, exportedFile.localPath)
+                        const extractedProbe = await extractLocalAttachmentText({
+                          filePath: resolvedExportPath,
+                          filename: exportedFile.filename ?? path.basename(resolvedExportPath),
+                          mimeType: exportedFile.format === 'pdf' ? 'application/pdf' : undefined,
+                          maxChars: 16_000
+                        }).catch(() => null)
+                        const containsContactInfo = detectContactPresenceInText(extractedProbe?.text)
+                        const savedExport = await effectivePool.archiveOnlineResumeExport({
+                          platform: 'liepin',
+                          uid: archivedRes.uid,
+                          localPath: resolvedExportPath,
+                          format: exportedFile.format,
+                          filename: exportedFile.filename,
+                          sourceResumeSha256: latestResumeSha,
+                          containsContactInfo,
+                          accountId: resolved.accountId,
+                          accountLabel: displayLabel
+                        })
+                        onlineResumeExportHydration = {
+                          attempted: true,
+                          ok: true,
+                          format: savedExport.onlineResumeExport.format,
+                          sha256: savedExport.onlineResumeExport.sha256,
+                          containsContactInfo: savedExport.onlineResumeExport.containsContactInfo ?? null
+                        }
+                      } else {
+                        onlineResumeExportHydration = {
+                          attempted: true,
+                          ok: false,
+                          format: defaultFmt,
+                          errorCode: exportRes.errorCode ?? 'ONLINE_EXPORT_FAILED'
+                        }
                       }
                     }
-                  }
-                } catch (exportErr) {
-                  const errCode =
-                    exportErr && typeof exportErr === 'object' && 'code' in exportErr
-                      ? String((exportErr as { code?: unknown }).code || 'ONLINE_EXPORT_ERROR')
-                      : 'ONLINE_EXPORT_ERROR'
-                  onlineResumeExportHydration = {
-                    attempted: true,
-                    ok: false,
-                    format: DEFAULT_LIEPIN_ONLINE_EXPORT_FORMAT,
-                    errorCode: errCode
+                  } catch (exportErr) {
+                    const errCode =
+                      exportErr && typeof exportErr === 'object' && 'code' in exportErr
+                        ? String((exportErr as { code?: unknown }).code || 'ONLINE_EXPORT_ERROR')
+                        : 'ONLINE_EXPORT_ERROR'
+                    onlineResumeExportHydration = {
+                      attempted: true,
+                      ok: false,
+                      format: DEFAULT_LIEPIN_ONLINE_EXPORT_FORMAT,
+                      errorCode: errCode
+                    }
                   }
                 }
               }

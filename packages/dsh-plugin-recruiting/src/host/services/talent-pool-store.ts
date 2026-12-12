@@ -824,7 +824,55 @@ function mergeUnlockedContact(
   }
 }
 
-function extractRawContactPatch(
+function extractContactFromSocialList(
+  rawList: unknown
+): { phone: string | null; email: string | null; wechat: string | null } {
+  let phone: string | null = null
+  let email: string | null = null
+  let wechat: string | null = null
+  if (!Array.isArray(rawList)) return { phone, email, wechat }
+  for (const item of rawList) {
+    if (typeof item === 'string') {
+      if (!email) email = extractUnmaskedEmail(item)
+      if (!phone) phone = extractUnmaskedPhone(item)
+      continue
+    }
+    const obj = asRecord(item)
+    if (!obj) continue
+    const label = [
+      asNonEmptyString(obj.type),
+      asNonEmptyString(obj.typeName),
+      asNonEmptyString(obj.name),
+      asNonEmptyString(obj.label)
+    ]
+      .filter(Boolean)
+      .join(' ')
+      .toLowerCase()
+    const val = obj.value ?? obj.account ?? obj.content ?? obj.text ?? obj.number
+    if (!phone) {
+      phone = extractUnmaskedPhone(
+        obj.phone,
+        obj.mobile,
+        obj.mobilephone,
+        /phone|mobile|手机|电话/.test(label) ? val : null
+      )
+    }
+    if (!email) {
+      email = extractUnmaskedEmail(obj.email, /mail|邮箱/.test(label) ? val : null, val)
+    }
+    if (!wechat) {
+      wechat = extractUnmaskedWechat(
+        obj.wechat,
+        obj.weixin,
+        obj.wx,
+        /wechat|weixin|wx|微信/.test(label) ? val : null
+      )
+    }
+  }
+  return { phone, email, wechat }
+}
+
+export function extractUnlockedContactFieldsFromResumeDetail(
   platform: PlatformId,
   resumeDetailVo: Record<string, unknown> | null | undefined
 ): Partial<OriginalResumeBaseInfo> | null {
@@ -849,67 +897,175 @@ function extractRawContactPatch(
       ...(mobileType !== null ? { mobileType } : {})
     }
   }
+
   const responseObj = asRecord(resumeDetailVo.response)
   const responseData = asRecord(responseObj?.data) ?? asRecord(resumeDetailVo.data) ?? resumeDetailVo
-  const userObj = asRecord(responseData?.user) ?? asRecord(resumeDetailVo.user)
-  const resumeObj = asRecord(responseData?.resume) ?? asRecord(resumeDetailVo.resume) ?? responseData
-  const baseSource =
-    asRecord(resumeObj?.baseInfo) ??
-    asRecord(resumeObj?.geekBaseInfo) ??
-    asRecord(resumeObj?.userInfo) ??
-    resumeObj
-  const phone = extractUnmaskedPhone(
-    userObj?.phone,
-    userObj?.mobile,
-    baseSource?.phone,
-    baseSource?.mobile,
-    baseSource?.mobilephone,
-    resumeObj?.phone,
-    resumeObj?.mobile,
-    responseData?.phone,
-    responseData?.mobile
+  const detailObj =
+    asRecord(responseData?.detail) ??
+    asRecord(resumeDetailVo.detail) ??
+    asRecord(responseData?.geekDetail) ??
+    asRecord(resumeDetailVo.geekDetail) ??
+    null
+  const resumeObj =
+    asRecord(detailObj?.resume) ??
+    asRecord(responseData?.resume) ??
+    asRecord(resumeDetailVo.resume) ??
+    detailObj ??
+    responseData
+  const geekDetailObj =
+    asRecord(resumeObj?.geekDetail) ??
+    asRecord(detailObj?.geekDetail) ??
+    asRecord(responseData?.geekDetail) ??
+    null
+  const userObj =
+    asRecord(responseData?.user) ??
+    asRecord(detailObj?.user) ??
+    asRecord(resumeObj?.user) ??
+    asRecord(resumeDetailVo.user) ??
+    null
+  const candidateObj =
+    asRecord(detailObj?.candidate) ??
+    asRecord(resumeObj?.candidate) ??
+    asRecord(responseData?.candidate) ??
+    null
+
+  // Collect all candidate base/contact containers across BOSS (`geekBaseInfo`, `geekDetail`, `contactInfo`),
+  // Zhilian (`user`, `resume`), and 51job (`detail.baseInfo`, lowercase `detail.baseinfo`, `contact`).
+  const containers: Array<Record<string, unknown>> = []
+  const pushIfObj = (val: unknown) => {
+    const rec = asRecord(val)
+    if (rec && !containers.includes(rec)) containers.push(rec)
+  }
+  pushIfObj(userObj)
+  pushIfObj(resumeObj?.baseInfo)
+  pushIfObj(resumeObj?.baseinfo)
+  pushIfObj(resumeObj?.geekBaseInfo)
+  pushIfObj(resumeObj?.userInfo)
+  pushIfObj(resumeObj?.contactInfo)
+  pushIfObj(resumeObj?.contact)
+  pushIfObj(geekDetailObj?.geekBaseInfo)
+  pushIfObj(geekDetailObj?.baseInfo)
+  pushIfObj(geekDetailObj?.contactInfo)
+  pushIfObj(geekDetailObj?.contact)
+  pushIfObj(geekDetailObj)
+  pushIfObj(detailObj?.baseInfo)
+  pushIfObj(detailObj?.baseinfo)
+  pushIfObj(detailObj?.geekBaseInfo)
+  pushIfObj(detailObj?.contactInfo)
+  pushIfObj(detailObj?.contact)
+  pushIfObj(asRecord(detailObj?.baseInfo)?.contact)
+  pushIfObj(asRecord(detailObj?.baseinfo)?.contact)
+  pushIfObj(asRecord(resumeObj?.baseInfo)?.contact)
+  pushIfObj(asRecord(resumeObj?.baseinfo)?.contact)
+  pushIfObj(candidateObj)
+  pushIfObj(resumeObj)
+  pushIfObj(detailObj)
+  pushIfObj(responseData)
+  pushIfObj(resumeDetailVo)
+
+  const phoneCandidates: unknown[] = []
+  const emailCandidates: unknown[] = []
+  const wechatCandidates: unknown[] = []
+  let phoneVerified: boolean | null = null
+  let emailVerified: boolean | null = null
+
+  for (const c of containers) {
+    // Zhilian `user.unlockedPhone` can be either a plaintext phone number string OR a boolean flag.
+    phoneCandidates.push(
+      c.unlockedPhone,
+      c.realMobile,
+      c.phone,
+      c.mobile,
+      c.mobilephone,
+      c.mobilePhone,
+      c.telephone,
+      c.tel,
+      c.sensitivePhone
+    )
+    emailCandidates.push(c.email, c.mail, c.emailAddress)
+    wechatCandidates.push(c.wechat, c.weixin, c.wx, c.wechatId, c.weixinId, c.wxNumber)
+    if (phoneVerified === null) {
+      const flag = parseOptionalBooleanFlag(c.phoneVerified ?? c.verifyMobile ?? c.unlockedPhone)
+      if (flag !== null) {
+        phoneVerified = flag
+      } else if (extractUnmaskedPhone(c.unlockedPhone)) {
+        phoneVerified = true
+      }
+    }
+    if (emailVerified === null) {
+      const flag = parseOptionalBooleanFlag(c.emailVerified ?? c.verifyEmail)
+      if (flag !== null) emailVerified = flag
+    }
+  }
+
+  const socialContacts = extractContactFromSocialList(
+    resumeObj?.geekSocialContactList ??
+      geekDetailObj?.geekSocialContactList ??
+      detailObj?.geekSocialContactList ??
+      resumeObj?.socialContacts ??
+      detailObj?.socialContacts
   )
-  const email = extractUnmaskedEmail(
-    userObj?.email,
-    baseSource?.email,
-    resumeObj?.email,
-    responseData?.email
-  )
-  const wechat = extractUnmaskedWechat(
-    userObj?.wechat,
-    userObj?.weixin,
-    baseSource?.wechat,
-    baseSource?.weixin,
-    resumeObj?.wechat,
-    resumeObj?.weixin
-  )
-  const phoneVerified = parseOptionalBooleanFlag(userObj?.unlockedPhone ?? baseSource?.phoneVerified)
-  if (!phone && !email && !wechat && phoneVerified === null) return null
+
+  const phone = extractUnmaskedPhone(...phoneCandidates, socialContacts.phone)
+  const email = extractUnmaskedEmail(...emailCandidates, socialContacts.email)
+  const wechat = extractUnmaskedWechat(...wechatCandidates, socialContacts.wechat)
+
+  if (!phone && !email && !wechat && phoneVerified === null && emailVerified === null) {
+    return null
+  }
   return {
     ...(phone ? { phone } : {}),
     ...(email ? { email } : {}),
     ...(wechat ? { wechat } : {}),
-    ...(phoneVerified !== null ? { phoneVerified } : {})
+    ...(phoneVerified !== null ? { phoneVerified } : {}),
+    ...(emailVerified !== null ? { emailVerified } : {})
   }
 }
 
 export function needsUnlockedOnlineResumeRefresh(detail: TalentPoolCandidateDetail | null): boolean {
   if (!detail?.originalResume) return true
-  if (detail.profile.platform !== 'liepin') return false
-  const contact =
-    detail.profile.unlockedContact ??
-    deriveUnlockedContactFromBaseInfo(
-      detail.originalResume.structured.baseInfo,
-      detail.originalResume.archivedAt
-    )
+  const platform = detail.profile.platform
+  if (
+    platform !== 'liepin' &&
+    platform !== 'boss' &&
+    platform !== 'zhilian' &&
+    platform !== '51job'
+  ) {
+    return false
+  }
+  const derivedFromBaseInfo = deriveUnlockedContactFromBaseInfo(
+    detail.originalResume.structured.baseInfo,
+    detail.originalResume.archivedAt
+  )
+  const rawPatch = extractUnlockedContactFieldsFromResumeDetail(
+    platform,
+    detail.originalResume.resumeDetailVo
+  )
+  const derivedFromRaw = rawPatch
+    ? deriveUnlockedContactFromBaseInfo(
+        rawPatch as OriginalResumeBaseInfo,
+        detail.originalResume.archivedAt
+      )
+    : null
+  const contact = mergeUnlockedContact(
+    mergeUnlockedContact(derivedFromRaw, derivedFromBaseInfo),
+    detail.profile.unlockedContact
+  )
   const hasPhone = Boolean(extractUnmaskedPhone(contact?.phone))
   const hasEmail = Boolean(extractUnmaskedEmail(contact?.email))
-  const mobileType =
-    contact?.mobileType ??
-    detail.originalResume.structured.baseInfo.mobileType ??
-    parseOptionalInt(asRecord(detail.originalResume.resumeDetailVo?.baseInfo)?.mobileType)
-  if (mobileType === 3) return false
-  if (hasPhone && hasEmail) return false
+  const hasWechat = Boolean(extractUnmaskedWechat(contact?.wechat))
+  if (platform === 'liepin') {
+    const mobileType =
+      contact?.mobileType ??
+      detail.originalResume.structured.baseInfo.mobileType ??
+      rawPatch?.mobileType ??
+      parseOptionalInt(asRecord(detail.originalResume.resumeDetailVo?.baseInfo)?.mobileType)
+    if (mobileType === 3) return false
+    if (hasPhone && hasEmail) return false
+    return true
+  }
+  // BOSS / Zhilian / 51job: skip extra network call if any unmasked contact is already captured
+  if (hasPhone || hasEmail || hasWechat) return false
   return true
 }
 
@@ -1601,6 +1757,7 @@ function extractGenericPlatformResume(
 
   const baseSource =
     asRecord(detailObj?.baseInfo) ??
+    asRecord(detailObj?.baseinfo) ??
     asRecord(detailObj?.geekBaseInfo) ??
     asRecord(detailObj?.userInfo) ??
     candidateObj ??
@@ -1910,34 +2067,12 @@ function extractGenericPlatformResume(
     asNonEmptyString(baseSource?.advantage) ??
     null
 
-  const genericPhone = extractUnmaskedPhone(
-    userObj?.phone,
-    userObj?.mobile,
-    baseSource?.phone,
-    baseSource?.mobile,
-    baseSource?.mobilephone,
-    detailObj?.phone,
-    detailObj?.mobile,
-    responseData?.phone,
-    responseData?.mobile
-  )
-  const genericEmail = extractUnmaskedEmail(
-    userObj?.email,
-    baseSource?.email,
-    detailObj?.email,
-    responseData?.email
-  )
-  const genericWechat = extractUnmaskedWechat(
-    userObj?.wechat,
-    userObj?.weixin,
-    baseSource?.wechat,
-    baseSource?.weixin,
-    detailObj?.wechat,
-    detailObj?.weixin
-  )
-  const genericPhoneVerified = parseOptionalBooleanFlag(
-    userObj?.unlockedPhone ?? baseSource?.phoneVerified
-  )
+  const extractedContact = extractUnlockedContactFieldsFromResumeDetail(platform, innerData)
+  const genericPhone = extractedContact?.phone ?? null
+  const genericEmail = extractedContact?.email ?? null
+  const genericWechat = extractedContact?.wechat ?? null
+  const genericPhoneVerified = extractedContact?.phoneVerified ?? null
+  const genericEmailVerified = extractedContact?.emailVerified ?? null
 
   const structured: OriginalResumeStructured = {
     baseInfo: {
@@ -1970,7 +2105,8 @@ function extractGenericPlatformResume(
       ...(genericPhone ? { phone: genericPhone } : {}),
       ...(genericEmail ? { email: genericEmail } : {}),
       ...(genericWechat ? { wechat: genericWechat } : {}),
-      ...(genericPhoneVerified !== null ? { phoneVerified: genericPhoneVerified } : {})
+      ...(genericPhoneVerified !== null ? { phoneVerified: genericPhoneVerified } : {}),
+      ...(genericEmailVerified !== null ? { emailVerified: genericEmailVerified } : {})
     },
     jobWants,
     eduExperiences,
@@ -4403,7 +4539,7 @@ export class TalentPoolStore {
     let normalizedOriginalResume = originalResume
     if (normalizedOriginalResume) {
       // Zero-network read-time backfill for legacy archived resumes (e.g. Zhilian user.phone/email or Liepin baseInfo)
-      const rawContact = extractRawContactPatch(
+      const rawContact = extractUnlockedContactFieldsFromResumeDetail(
         normalizedProfile.platform,
         normalizedOriginalResume.resumeDetailVo
       )
