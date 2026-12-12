@@ -564,7 +564,7 @@ function makeCandidate(overrides: Partial<ReviewCandidate> & { uid: string; name
 describe('Item #248 Bug A: CaptureBatchStore unique batchId allocation and disk self-heal', () => {
   it('allocates distinct batchIds when same-turn multi-job captures share an active live batch', async () => {
     const rootDir = await makeTempDir()
-    const configStore = new ConfigStore({ rootDir })
+    const configStore = new ConfigStore({ hrWorkspace: rootDir })
     const talentPoolStore = new TalentPoolStore({ rootDir, configStore })
     const batchStore = new CaptureBatchStore({ rootDir, talentPoolStore, configStore })
 
@@ -646,7 +646,7 @@ describe('Item #248 Bug A: CaptureBatchStore unique batchId allocation and disk 
 
   it('non-destructively self-heals pre-corrupted index.json with duplicate batchIds and persists repaired file', async () => {
     const rootDir = await makeTempDir()
-    const configStore = new ConfigStore({ rootDir })
+    const configStore = new ConfigStore({ hrWorkspace: rootDir })
     const talentPoolStore = new TalentPoolStore({ rootDir, configStore })
     const batchStore = new CaptureBatchStore({ rootDir, talentPoolStore, configStore })
 

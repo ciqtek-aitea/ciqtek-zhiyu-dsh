@@ -17,7 +17,7 @@ import { createRecruitingHttpRouter } from '../src/host/http-api.js'
 import { AutoZhiyuPushService } from '../src/host/services/auto-zhiyu-push-service.js'
 import { CaptureBatchStore } from '../src/host/services/capture-batch-store.js'
 import { ChannelSessionCoordinator } from '../src/host/services/channel-coordinator.js'
-import { ConfigStore } from '../src/host/services/config-store.js'
+import { ConfigStore, type ConfigStoreOptions } from '../src/host/services/config-store.js'
 import {
   classifyToolOrCliFault,
   EXPECTED_BUSINESS_SKIP_CODES
@@ -529,7 +529,7 @@ describe('Item #251 — Zhilian Official PDF Export, Workbench Preview & Control
 
   it('V9 + V10 + V11 + V12: enforces Priority 1 original > Priority 2 Zhilian manual official PDF (with audit tags), 3-layer AutoZhiyuPushService hard block, and Liepin strict block', async () => {
     const tmpDir = await createTmpDir('dsh-item251-push-')
-    const configStore = new ConfigStore(tmpDir)
+    const configStore = new ConfigStore({ hrWorkspace: tmpDir })
     const talentPoolStore = new TalentPoolStore({ configStore })
     const captureBatchStore = new CaptureBatchStore({ configStore, talentPoolStore })
     const jobPromptStore = new JobPromptStore({ configStore })
@@ -880,7 +880,7 @@ describe('Item #251 — Zhilian Official PDF Export, Workbench Preview & Control
       onlineExportContactUrls: ['https://rd6.zhaopin.com/app/im/contact-demo']
     }
 
-    // 1. Zhilian candidate with verified official PDF renders inline PDF iframe + non-original banner + download/copy/external actions + enabled push CTA
+    // 1. Zhilian candidate with verified official PDF renders clean inline PDF iframe WITHOUT warning banner or official download/link/preview toolbar buttons, while keeping enabled push CTA
     const zlPdfHtml = renderToStaticMarkup(
       createElement(ReviewWorkbench, {
         candidates: [zlOfficialCandidate],
@@ -910,16 +910,16 @@ describe('Item #251 — Zhilian Official PDF Export, Workbench Preview & Control
     )
     expect(zlPdfHtml).toContain('data-testid="doc-mode-online-pdf"')
     expect(zlPdfHtml).toContain('智联官方 PDF')
-    expect(zlPdfHtml).toContain('data-testid="online-export-non-original-banner"')
     expect(zlPdfHtml).toContain('data-testid="online-export-pdf-iframe"')
     expect(zlPdfHtml).toContain('/api/recruiting/talent-pool/zl_ui_1/online-export?disposition=inline')
-    expect(zlPdfHtml).toContain('data-testid="download-online-export-pdf-btn"')
-    expect(zlPdfHtml).toContain('data-testid="copy-zhilian-contact-link-btn"')
-    expect(zlPdfHtml).toContain('data-testid="open-online-export-external-btn"')
+    expect(zlPdfHtml).not.toContain('data-testid="online-export-non-original-banner"')
+    expect(zlPdfHtml).not.toContain('data-testid="download-online-export-pdf-btn"')
+    expect(zlPdfHtml).not.toContain('data-testid="copy-zhilian-contact-link-btn"')
+    expect(zlPdfHtml).not.toContain('data-testid="open-online-export-external-btn"')
     expect(zlPdfHtml).toContain('data-testid="stage-push-btn"')
     expect(zlPdfHtml).toContain('data-push-source-kind="platform_online_export"')
 
-    // 2. Legacy Zhilian candidate without official PDF renders 1-click backfill button & locked push
+    // 2. Legacy Zhilian candidate without official PDF renders clean resume tab WITHOUT official export/download entry & keeps locked push
     const legacyZlCandidate: ReviewCandidate = {
       ...zlOfficialCandidate,
       uid: 'zl_legacy_1',
@@ -949,8 +949,9 @@ describe('Item #251 — Zhilian Official PDF Export, Workbench Preview & Control
         onExportOnlineResume: async () => null
       })
     )
-    expect(legacyHtml).toContain('data-testid="trigger-online-export-btn"')
-    expect(legacyHtml).toContain('导出智联官方 PDF')
+    expect(legacyHtml).not.toContain('data-testid="trigger-online-export-btn"')
+    expect(legacyHtml).not.toContain('data-testid="download-online-export-btn"')
+    expect(legacyHtml).not.toContain('导出智联官方 PDF')
     expect(legacyHtml).toContain('data-testid="stage-push-locked-btn"')
 
     // 3. PushPreviewModal explicitly distinguishes original attachment vs Zhilian official PDF + top disclosure banner
@@ -1028,5 +1029,14 @@ describe('Item #251 — Zhilian Official PDF Export, Workbench Preview & Control
     expect(pausedSignal.category).toBe('risk_blocked')
     expect(pausedSignal.isRiskBlocked).toBe(true)
     expect(pausedSignal.code).toBe('ZHILIAN_PLATFORM_PAUSED')
+  })
+
+  it('Item #252 ConfigStore sandbox guard: rejects non-object constructor arguments and non-tmp hrWorkspace inside VITEST', () => {
+    expect(() => new ConfigStore('/tmp/wrong' as unknown as ConfigStoreOptions)).toThrow(TypeError)
+    expect(() => new ConfigStore(null as unknown as ConfigStoreOptions)).toThrow(TypeError)
+    expect(() => new ConfigStore([] as unknown as ConfigStoreOptions)).toThrow(TypeError)
+    expect(() => new ConfigStore({ hrWorkspace: '/non-tmp-vitest-guard-workspace' })).toThrow(
+      /Refusing to access non-tmp hrWorkspace inside VITEST/
+    )
   })
 })

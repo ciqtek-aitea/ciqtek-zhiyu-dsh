@@ -92,6 +92,34 @@ async function atomicWriteJson0600(filePath: string, data: unknown): Promise<voi
   }
 }
 
+function resolveRealpathSync(targetPath: string): string {
+  const resolved = path.resolve(targetPath)
+  try {
+    return fsSync.realpathSync(resolved)
+  } catch {
+    const suffix: string[] = []
+    let current = resolved
+    while (true) {
+      const parent = path.dirname(current)
+      if (parent === current) return resolved
+      suffix.unshift(path.basename(current))
+      current = parent
+      try {
+        const realAncestor = fsSync.realpathSync(current)
+        return path.join(realAncestor, ...suffix)
+      } catch {
+        // Keep walking up
+      }
+    }
+  }
+}
+
+function isInsideDirSync(candidatePath: string, parentDir: string): boolean {
+  const realParent = resolveRealpathSync(parentDir)
+  const realCandidate = resolveRealpathSync(candidatePath)
+  return realCandidate === realParent || realCandidate.startsWith(`${realParent}${path.sep}`)
+}
+
 export class ConfigStore {
   private hrWorkspace: string
   private readonly defaultRecruitingSkillsPath: string
@@ -105,8 +133,19 @@ export class ConfigStore {
   private cachedDispatcherSummaryOnly = true
 
   constructor(options: ConfigStoreOptions = {}) {
+    if (
+      options !== undefined &&
+      (typeof options !== 'object' || options === null || Array.isArray(options))
+    ) {
+      throw new TypeError('ConfigStore requires an options object ({ hrWorkspace, ... })')
+    }
     this.hrWorkspace =
       options.hrWorkspace ?? path.join(os.homedir(), '.local', 'share', 'zhiyu-workbench')
+    if (process.env.VITEST === 'true' && !isInsideDirSync(this.hrWorkspace, os.tmpdir())) {
+      throw new Error(
+        `[ConfigStore] Refusing to access non-tmp hrWorkspace inside VITEST: ${this.hrWorkspace}`
+      )
+    }
     this.defaultRecruitingSkillsPath = resolveActiveRecruitingSkillsPathSync({
       explicitPath: options.defaultRecruitingSkillsPath,
       hrWorkspace: this.hrWorkspace
