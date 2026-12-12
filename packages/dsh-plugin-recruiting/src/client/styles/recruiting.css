@@ -954,23 +954,33 @@
   min-width: 0;
 }
 .dsh-recruiting-root .er-cand-check {
-  width: 14px;
+  box-sizing: border-box;
+  width: 0;
+  min-width: 0;
   height: 14px;
+  padding: 0;
+  margin-right: -6px;
   border-radius: 4px;
-  border: 1px solid var(--border-strong);
+  border: 0 solid var(--border-strong);
   display: inline-flex;
   align-items: center;
   justify-content: center;
   flex-shrink: 0;
   opacity: 0;
-  transition: opacity 120ms ease, background-color 120ms ease, border-color 120ms ease;
+  overflow: hidden;
+  pointer-events: none;
+  transition: width 120ms ease, margin-right 120ms ease, opacity 120ms ease, background-color 120ms ease, border-color 120ms ease;
   background: var(--bg-surface);
 }
 .dsh-recruiting-root .er-cand-item:hover .er-cand-check,
 .dsh-recruiting-root .er-cand-item:focus-within .er-cand-check,
 .dsh-recruiting-root .er-cand-check.is-checked,
 .dsh-recruiting-root .er-candidate-list.is-batch-active .er-cand-check {
+  width: 14px;
+  border-width: 1px;
+  margin-right: 0;
   opacity: 1;
+  pointer-events: auto;
 }
 .dsh-recruiting-root .er-cand-check.is-checked {
   background: var(--accent-ai);

@@ -599,25 +599,66 @@ export function ReviewWorkbench({
     filters.onlyWithAttachment ||
     Boolean(filters.searchQuery.trim())
 
+  const filterExpansionSignature = useMemo(
+    () =>
+      JSON.stringify([
+        filters.platform,
+        filters.accountId ?? 'all',
+        filters.sourcingChannel ?? 'all',
+        filters.jobTitle ?? 'all',
+        filters.humanFilter ?? 'all',
+        filters.attachmentFilter ?? 'all',
+        Boolean(filters.onlyWithAttachment),
+        filters.searchQuery.trim(),
+        effectiveBatchScope
+      ]),
+    [
+      filters.platform,
+      filters.accountId,
+      filters.sourcingChannel,
+      filters.jobTitle,
+      filters.humanFilter,
+      filters.attachmentFilter,
+      filters.onlyWithAttachment,
+      filters.searchQuery,
+      effectiveBatchScope
+    ]
+  )
+
+  const prevFilterExpansionSignatureRef = useRef<string>(filterExpansionSignature)
+  useEffect(() => {
+    if (prevFilterExpansionSignatureRef.current !== filterExpansionSignature) {
+      prevFilterExpansionSignatureRef.current = filterExpansionSignature
+      setBatchExpandOverrides({})
+    }
+  }, [filterExpansionSignature])
+
+  const getDefaultBatchExpanded = useCallback(
+    (batchId: string): boolean =>
+      hasContentFilters || effectiveBatchScope !== 'all'
+        ? true
+        : defaultExpandedBatchIds.has(batchId),
+    [hasContentFilters, effectiveBatchScope, defaultExpandedBatchIds]
+  )
+
   const isBatchExpanded = useCallback(
     (batchId: string): boolean => {
-      if (hasContentFilters || effectiveBatchScope !== 'all') return true
       const override = batchExpandOverrides[batchId]
       if (override !== undefined) return override
-      return defaultExpandedBatchIds.has(batchId)
+      return getDefaultBatchExpanded(batchId)
     },
-    [hasContentFilters, effectiveBatchScope, batchExpandOverrides, defaultExpandedBatchIds]
+    [batchExpandOverrides, getDefaultBatchExpanded]
   )
 
   const toggleBatchExpanded = useCallback(
     (batchId: string) => {
       setBatchExpandOverrides((prev) => {
         const current =
-          prev[batchId] !== undefined ? prev[batchId] : defaultExpandedBatchIds.has(batchId)
+          prev[batchId] !== undefined ? prev[batchId] : getDefaultBatchExpanded(batchId)
         return { ...prev, [batchId]: !current }
       })
     },
-    [defaultExpandedBatchIds]
+    [getDefaultBatchExpanded]
   )
 
   const selectionSummary = useMemo(
@@ -1223,11 +1264,20 @@ export function ReviewWorkbench({
                   <option value="all">
                     全部抓取批次 ({effectiveBatches.length} 批 · {totalUniqueCandidateCount} 人)
                   </option>
-                  {effectiveBatches.map((batch) => (
-                    <option key={batch.batchId} value={batch.batchId}>
-                      {formatBatchOptionLabel(batch)}
-                    </option>
-                  ))}
+                  {(() => {
+                    const seenBatchOptionKeys = new Set<string>()
+                    return effectiveBatches.map((batch, batchIdx) => {
+                      const optKey = seenBatchOptionKeys.has(batch.batchId)
+                        ? `${batch.batchId}__${batch.batchNumber}_${batchIdx}`
+                        : batch.batchId
+                      seenBatchOptionKeys.add(optKey)
+                      return (
+                        <option key={optKey} value={batch.batchId}>
+                          {formatBatchOptionLabel(batch)}
+                        </option>
+                      )
+                    })
+                  })()}
                 </select>
               </>
             )}
@@ -1842,20 +1892,26 @@ export function ReviewWorkbench({
                     </button>
                   </div>
                 ) : (
-                  filteredBatches.map((batch) => {
-                    const expanded = isBatchExpanded(batch.batchId)
-                    const isRunning = isRunningBatch(batch)
-                    const runningLabel = batch.activityLabel?.trim() || '正在抓取简历'
-                    const batchTimeLabel = formatBatchRelativeTime(
-                      batch.updatedAt || batch.createdAt
-                    )
-                    const batchJobLabel = batch.jobTitle?.trim() || '在线简历抓取'
-                    const isScopedToThisBatch = effectiveBatchScope === batch.batchId
+                  (() => {
+                    const seenBatchRenderKeys = new Set<string>()
+                    return filteredBatches.map((batch, batchIdx) => {
+                      const batchRenderKey = seenBatchRenderKeys.has(batch.batchId)
+                        ? `${batch.batchId}__${batch.batchNumber}_${batchIdx}`
+                        : batch.batchId
+                      seenBatchRenderKeys.add(batchRenderKey)
+                      const expanded = isBatchExpanded(batch.batchId)
+                      const isRunning = isRunningBatch(batch)
+                      const runningLabel = batch.activityLabel?.trim() || '正在抓取简历'
+                      const batchTimeLabel = formatBatchRelativeTime(
+                        batch.updatedAt || batch.createdAt
+                      )
+                      const batchJobLabel = batch.jobTitle?.trim() || '在线简历抓取'
+                      const isScopedToThisBatch = effectiveBatchScope === batch.batchId
 
-                    return (
-                      <section
-                        key={batch.batchId}
-                        className={`er-batch-group ${expanded ? 'is-expanded' : 'is-collapsed'} ${isRunning ? 'is-running' : ''}`}
+                      return (
+                        <section
+                          key={batchRenderKey}
+                          className={`er-batch-group ${expanded ? 'is-expanded' : 'is-collapsed'} ${isRunning ? 'is-running' : ''}`}
                         data-batch-id={batch.batchId}
                         data-batch-status={isRunning ? 'running' : 'completed'}
                         data-testid={`batch-group-${batch.batchNumber}`}
@@ -2166,6 +2222,7 @@ export function ReviewWorkbench({
                       </section>
                     )
                   })
+                  })()
                 )}
               </div>
             </aside>

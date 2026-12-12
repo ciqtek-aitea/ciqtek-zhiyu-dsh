@@ -341,6 +341,82 @@ function cloneBatchRecord(batch: CaptureBatchRecord): CaptureBatchRecord {
   }
 }
 
+export function allocateUniqueBatchId(
+  index: CaptureBatchIndexFile,
+  platform: PlatformId,
+  capturedAt: string,
+  preferredBatchId?: string | null
+): string {
+  const existingIds = new Set(index.batches.map((b) => b.batchId))
+  const preferred = normalizeOptionalString(preferredBatchId)
+  if (preferred && !existingIds.has(preferred)) {
+    return preferred
+  }
+  let candidate = createRealBatchId(platform, capturedAt)
+  while (existingIds.has(candidate)) {
+    candidate = createRealBatchId(platform, capturedAt)
+  }
+  return candidate
+}
+
+export function deduplicateBatchIds(index: CaptureBatchIndexFile): {
+  repaired: boolean
+  index: CaptureBatchIndexFile
+} {
+  const reservedIds = new Set<string>(
+    index.batches
+      .map((b) => normalizeOptionalString(b.batchId))
+      .filter((id): id is string => id !== null)
+  )
+  const seenIds = new Set<string>()
+  const dupCounters = new Map<string, number>()
+  let repaired = false
+
+  const batches = index.batches.map((rawBatch) => {
+    const batch = cloneBatchRecord(rawBatch)
+    const baseId = normalizeOptionalString(batch.batchId)
+    if (!baseId) {
+      repaired = true
+      let generated = createRealBatchId(batch.platform, batch.createdAt || batch.updatedAt)
+      while (reservedIds.has(generated) || seenIds.has(generated)) {
+        generated = createRealBatchId(batch.platform, batch.createdAt || batch.updatedAt)
+      }
+      batch.batchId = generated
+      reservedIds.add(generated)
+      seenIds.add(generated)
+      return batch
+    }
+
+    if (!seenIds.has(baseId)) {
+      batch.batchId = baseId
+      seenIds.add(baseId)
+      return batch
+    }
+
+    repaired = true
+    let suffix = (dupCounters.get(baseId) ?? 1) + 1
+    let nextId = `${baseId}__dup_${suffix}`
+    while (reservedIds.has(nextId) || seenIds.has(nextId)) {
+      suffix += 1
+      nextId = `${baseId}__dup_${suffix}`
+    }
+    dupCounters.set(baseId, suffix)
+    batch.batchId = nextId
+    reservedIds.add(nextId)
+    seenIds.add(nextId)
+    return batch
+  })
+
+  return {
+    repaired,
+    index: {
+      schemaVersion: 1,
+      updatedAt: index.updatedAt ?? null,
+      batches
+    }
+  }
+}
+
 interface CanonicalCandidateData {
   uid: string
   platform: PlatformId
@@ -1000,11 +1076,16 @@ export class CaptureBatchStore {
   private async readIndex(): Promise<CaptureBatchIndexFile> {
     const existing = await readJsonFileIfExists<CaptureBatchIndexFile>(this.getIndexPath())
     if (existing && existing.schemaVersion === 1 && Array.isArray(existing.batches)) {
-      return {
-        schemaVersion: 1,
-        updatedAt: existing.updatedAt ?? null,
-        batches: existing.batches.map(cloneBatchRecord)
+      const { repaired, index } = deduplicateBatchIds(existing)
+      if (repaired) {
+        const healed: CaptureBatchIndexFile = {
+          ...index,
+          updatedAt: new Date().toISOString()
+        }
+        await atomicWriteJson0600(this.getIndexPath(), healed).catch(() => undefined)
+        return healed
       }
+      return index
     }
     return {
       schemaVersion: 1,
@@ -1014,8 +1095,11 @@ export class CaptureBatchStore {
   }
 
   private async writeIndex(index: CaptureBatchIndexFile): Promise<void> {
-    index.updatedAt = new Date().toISOString()
-    await atomicWriteJson0600(this.getIndexPath(), index)
+    const { index: deduped } = deduplicateBatchIds(index)
+    deduped.updatedAt = new Date().toISOString()
+    index.batches = deduped.batches
+    index.updatedAt = deduped.updatedAt
+    await atomicWriteJson0600(this.getIndexPath(), deduped)
   }
 
   private resolveEffectiveTurn(
@@ -1173,7 +1257,7 @@ export class CaptureBatchStore {
       const createdNewBatch = !targetBatch
       if (!targetBatch) {
         targetBatch = {
-          batchId: activeLive?.batchId ?? createRealBatchId(platform, capturedAt),
+          batchId: allocateUniqueBatchId(index, platform, capturedAt, activeLive?.batchId),
           platform,
           ...(accountId ? { accountId } : {}),
           ...(accountLabel ? { accountLabel } : {}),
@@ -1379,7 +1463,7 @@ export class CaptureBatchStore {
 
       if (!targetBatch) {
         targetBatch = {
-          batchId: activeLive?.batchId ?? createRealBatchId(platform, capturedAt),
+          batchId: allocateUniqueBatchId(index, platform, capturedAt, activeLive?.batchId),
           platform,
           jobKey: jobKey ?? activeLive?.jobKey ?? null,
           jobTitle: jobTitle ?? activeLive?.jobTitle ?? null,
@@ -1976,7 +2060,12 @@ export class CaptureBatchStore {
     // 4. Combine & sort oldest-first to compute chronological `batchNumber` (1..N) and occurrence counts
     // Keep active `'running'` batches at the end of chronological order so reversing places them at the TOP
     // with the highest `batchNumber === N` and `isLatest === true`.
-    const allBatchesChronological = [...realBatches, ...legacyBatches].sort((a, b) => {
+    const { index: dedupedCombinedIndex } = deduplicateBatchIds({
+      schemaVersion: 1,
+      updatedAt: persistedIndex.updatedAt,
+      batches: [...realBatches, ...legacyBatches]
+    })
+    const allBatchesChronological = dedupedCombinedIndex.batches.sort((a, b) => {
       const aRunning = liveByBatchId.has(a.batchId) ? 1 : 0
       const bRunning = liveByBatchId.has(b.batchId) ? 1 : 0
       if (aRunning !== bRunning) return aRunning - bRunning
