@@ -1606,7 +1606,7 @@ export function createRecruitingToolRegistry(
         localPath: resolvedExportPath,
         format: 'pdf',
         source: 'zhilian_official_save_local',
-        filename: exportedFile.filename,
+        filename: exportedFile.filename ?? path.basename(resolvedExportPath),
         sourceResumeSha256: latestResumeSha,
         containsContactInfo,
         accountId: resolved.accountId,

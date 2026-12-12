@@ -628,7 +628,13 @@ const CONTROLLED_CHAT_WRITE_SUBCOMMANDS = new Set([
   'communication-mark-read'
 ])
 
-const THROTTLED_READ_SUBCOMMANDS = new Set(['recommend', 'search', 'resume', 'download'])
+const THROTTLED_READ_SUBCOMMANDS = new Set([
+  'recommend',
+  'search',
+  'resume',
+  'download',
+  'export-online-resume'
+])
 
 const WORKSPACE_OR_CONFIG_PATTERNS: ReadonlyArray<{
   code: string
@@ -955,6 +961,7 @@ const ZHILIAN_PACED_WRITE_OR_MULTI_SUBCOMMANDS = new Set([
   'resume',
   'attachments',
   'download',
+  'export-online-resume',
   'inbox',
   'conversations',
   'history'
@@ -1035,6 +1042,11 @@ const CANDIDATE_BUSINESS_LIMIT_CODES = new Set([
   'SESSION_HISTORY_UNAVAILABLE',
   'EXISTING_SESSION_REQUIRED',
   'ATTACHMENT_UNAVAILABLE',
+  'ZHILIAN_ONLINE_EXPORT_UNAVAILABLE',
+  'ZHILIAN_ONLINE_EXPORT_TIMEOUT',
+  'ZHILIAN_ONLINE_EXPORT_INVALID',
+  'LIEPIN_ONLINE_EXPORT_UNAVAILABLE',
+  'LIEPIN_ONLINE_EXPORT_INVALID',
   'CHAT_NOT_FOUND',
   'CONVERSATION_NOT_FOUND',
   'RESUME_UNAVAILABLE',

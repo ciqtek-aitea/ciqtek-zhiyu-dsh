@@ -18,8 +18,16 @@ import { AutoZhiyuPushService } from '../src/host/services/auto-zhiyu-push-servi
 import { CaptureBatchStore } from '../src/host/services/capture-batch-store.js'
 import { ChannelSessionCoordinator } from '../src/host/services/channel-coordinator.js'
 import { ConfigStore } from '../src/host/services/config-store.js'
+import {
+  classifyToolOrCliFault,
+  EXPECTED_BUSINESS_SKIP_CODES
+} from '../src/host/services/incident-reporter.js'
 import { JobPromptStore } from '../src/host/services/job-prompt-store.js'
-import type { CliExecutionResult, NodeCliRunner } from '../src/host/services/node-cli-runner.js'
+import {
+  classifyPlatformSignal,
+  type CliExecutionResult,
+  type NodeCliRunner
+} from '../src/host/services/node-cli-runner.js'
 import type { SecretStore } from '../src/host/services/secret-store.js'
 import {
   extractAllowlistedZhaopinPdfContactUrls,
@@ -978,5 +986,47 @@ describe('Item #251 — Zhilian Official PDF Export, Workbench Preview & Control
     expect(modalHtml).toContain('data-testid="push-source-badge-official-export"')
     expect(modalHtml).toContain('智联官方 PDF · abcdef12')
     expect(modalHtml).toContain('非本人上传附件')
+  })
+
+  it('V14: cross-repo Zhilian online-export error contract avoids false holds & false P1 incidents while preserving ZHILIAN_PLATFORM_PAUSED', () => {
+    for (const [code, exitCode] of [
+      ['ZHILIAN_ONLINE_EXPORT_UNAVAILABLE', 3],
+      ['ZHILIAN_ONLINE_EXPORT_TIMEOUT', 1],
+      ['ZHILIAN_ONLINE_EXPORT_INVALID', 1]
+    ] as const) {
+      expect(EXPECTED_BUSINESS_SKIP_CODES.has(code)).toBe(true)
+
+      const signal = classifyPlatformSignal('zhilian', `${code}: candidate export failed`, exitCode, {
+        ok: false,
+        status: exitCode === 3 ? 'blocked' : 'failed',
+        error: { code, message: '当前候选人暂不支持导出智联官方 PDF' }
+      })
+      expect(signal.category).toBe('business_error')
+      expect(signal.isRiskBlocked).toBe(false)
+      expect(signal.isAuthLost).toBe(false)
+      expect(signal.code).toBe(code)
+
+      // Even without details.scope, non-hold export unavailability/timeout/invalid must NEVER fire P1 incidents
+      const fault = classifyToolOrCliFault({
+        toolName: 'recruit_channel_resume',
+        subcommand: 'export-online-resume',
+        platform: 'zhilian',
+        errorCode: code,
+        errorMessage: '当前候选人暂不支持导出智联官方 PDF',
+        exitCode
+      })
+      expect(fault).toBeNull()
+    }
+
+    // ZHILIAN_PLATFORM_PAUSED remains a real risk/platform-stop signal (never suppressed as a benign skip)
+    expect(EXPECTED_BUSINESS_SKIP_CODES.has('ZHILIAN_PLATFORM_PAUSED')).toBe(false)
+    const pausedSignal = classifyPlatformSignal('zhilian', 'ZHILIAN_PLATFORM_PAUSED: 平台急停', 3, {
+      ok: false,
+      status: 'blocked',
+      error: { code: 'ZHILIAN_PLATFORM_PAUSED', message: '检测到智联全局平台急停记录' }
+    })
+    expect(pausedSignal.category).toBe('risk_blocked')
+    expect(pausedSignal.isRiskBlocked).toBe(true)
+    expect(pausedSignal.code).toBe('ZHILIAN_PLATFORM_PAUSED')
   })
 })

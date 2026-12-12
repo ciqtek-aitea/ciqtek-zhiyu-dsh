@@ -1586,7 +1586,9 @@ export function createRecruitingHttpRouter(
               const status =
                 code === 'ZHILIAN_ONLINE_EXPORT_UNAVAILABLE' || code === 'ZHILIAN_PLATFORM_PAUSED'
                   ? 409
-                  : 502
+                  : code === 'ZHILIAN_ONLINE_EXPORT_TIMEOUT'
+                    ? 504
+                    : 502
               return jsonError(
                 status,
                 code,
