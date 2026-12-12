@@ -1400,7 +1400,8 @@ function extractZhilianCareerStateLabel(payload: Record<string, unknown> | null)
 }
 
 function buildSectionsFromStructured(
-  structured: OriginalResumeStructured
+  structured: OriginalResumeStructured,
+  options?: { platform?: PlatformId }
 ): OriginalResumeSection[] {
   const sections: OriginalResumeSection[] = []
   const b = structured.baseInfo
@@ -1508,7 +1509,13 @@ function buildSectionsFromStructured(
     sections.push({ id: 'languages', title: '语言能力', text: structured.languages.join('、') })
   }
   if (structured.additionalInfo) {
-    sections.push({ id: 'additionalInfo', title: '附加信息', text: structured.additionalInfo })
+    const isBossWasmBody =
+      options?.platform === 'boss' && structured.workExperiences.every((w) => !w.duty)
+    sections.push({
+      id: 'additionalInfo',
+      title: isBossWasmBody ? '在线简历完整正文' : '附加信息',
+      text: structured.additionalInfo
+    })
   }
   return sections
 }
@@ -1747,6 +1754,8 @@ function extractGenericPlatformResume(
 
   const explicitText =
     (typeof completeness?.text === 'string' && completeness.text.trim()) ||
+    (typeof detailObj?.onlineResumeText === 'string' && detailObj.onlineResumeText.trim()) ||
+    (typeof innerData.onlineResumeText === 'string' && innerData.onlineResumeText.trim()) ||
     (typeof innerData.resumeText === 'string' && innerData.resumeText.trim()) ||
     (typeof innerData.fullText === 'string' && innerData.fullText.trim()) ||
     (typeof innerData.text === 'string' && innerData.text.trim()) ||
@@ -1865,6 +1874,7 @@ function extractGenericPlatformResume(
   const rawEdus =
     (Array.isArray(detailObj?.eduExperiences) && detailObj.eduExperiences) ||
     (Array.isArray(detailObj?.eduExpList) && detailObj.eduExpList) ||
+    (Array.isArray(detailObj?.geekEduExpList) && detailObj.geekEduExpList) ||
     (Array.isArray(detailObj?.educations) && detailObj.educations) ||
     (Array.isArray(detailObj?.educationExperiences) && detailObj.educationExperiences) ||
     []
@@ -1877,8 +1887,8 @@ function extractGenericPlatformResume(
       asNonEmptyString(obj.timeLabel) ??
       asNonEmptyString(obj.period) ??
       formatPeriod(
-        obj.beginTime ?? obj.startDate ?? obj.startTime ?? obj.startShow,
-        obj.endTime ?? obj.endDate ?? obj.endShow,
+        obj.beginTime ?? obj.startDate ?? obj.startDateDesc ?? obj.startTime ?? obj.startShow,
+        obj.endTime ?? obj.endDate ?? obj.endDateDesc ?? obj.endShow,
         obj.eduTimeSpan
       )
     eduExperiences.push({
@@ -1911,6 +1921,7 @@ function extractGenericPlatformResume(
   const rawWorks =
     (Array.isArray(detailObj?.workExperiences) && detailObj.workExperiences) ||
     (Array.isArray(detailObj?.workExpList) && detailObj.workExpList) ||
+    (Array.isArray(detailObj?.geekWorkExpList) && detailObj.geekWorkExpList) ||
     (Array.isArray(detailObj?.works) && detailObj.works) ||
     []
   const workExperiences: OriginalResumeWorkItem[] = []
@@ -1922,9 +1933,18 @@ function extractGenericPlatformResume(
       asNonEmptyString(obj.timeLabel) ??
       asNonEmptyString(obj.period) ??
       formatPeriod(
-        obj.beginTime ?? obj.startDate ?? obj.startTime ?? obj.startShow,
-        obj.endTime ?? obj.endDate ?? obj.endShow,
-        obj.timespan
+        obj.beginTime ??
+          obj.startDate ??
+          obj.startYearMonStr ??
+          obj.startDateDesc ??
+          obj.startTime ??
+          obj.startShow,
+        obj.endTime ??
+          obj.endDate ??
+          obj.endYearMonStr ??
+          obj.endDateDesc ??
+          obj.endShow,
+        obj.timespan ?? obj.workYearDesc
       )
     workExperiences.push({
       company:
@@ -1940,7 +1960,10 @@ function extractGenericPlatformResume(
         asNonEmptyString(obj.title) ??
         asNonEmptyString(obj.jobTypeLabel),
       period: periodLabel,
-      duration: asNonEmptyString(obj.duration) ?? asNonEmptyString(obj.timespan),
+      duration:
+        asNonEmptyString(obj.duration) ??
+        asNonEmptyString(obj.timespan) ??
+        asNonEmptyString(obj.workYearDesc),
       industry:
         asNonEmptyString(obj.industryLabel) ??
         asNonEmptyString(obj.industryName) ??
@@ -1962,6 +1985,7 @@ function extractGenericPlatformResume(
   const rawProjects =
     (Array.isArray(detailObj?.projectExperiences) && detailObj.projectExperiences) ||
     (Array.isArray(detailObj?.projectExpList) && detailObj.projectExpList) ||
+    (Array.isArray(detailObj?.geekProjExpList) && detailObj.geekProjExpList) ||
     (Array.isArray(detailObj?.projects) && detailObj.projects) ||
     []
   const projectExperiences: OriginalResumeProjectItem[] = []
@@ -1973,19 +1997,34 @@ function extractGenericPlatformResume(
       asNonEmptyString(obj.projectTimeLabel) ??
       asNonEmptyString(obj.period) ??
       formatPeriod(
-        obj.beginTime ?? obj.startDate ?? obj.startTime ?? obj.startShow,
-        obj.endTime ?? obj.endDate ?? obj.endShow,
-        obj.timespan
+        obj.beginTime ??
+          obj.startDate ??
+          obj.startDateDesc ??
+          obj.startYearMonStr ??
+          obj.startTime ??
+          obj.startShow,
+        obj.endTime ??
+          obj.endDate ??
+          obj.endDateDesc ??
+          obj.endYearMonStr ??
+          obj.endShow,
+        obj.timespan ?? obj.workYearDesc
       )
     projectExperiences.push({
       name: asNonEmptyString(obj.name) ?? asNonEmptyString(obj.projectName) ?? '未命名项目',
-      role: asNonEmptyString(obj.role) ?? asNonEmptyString(obj.title),
+      role:
+        asNonEmptyString(obj.role) ??
+        asNonEmptyString(obj.roleName) ??
+        asNonEmptyString(obj.title),
       company:
         asNonEmptyString(obj.orgName) ??
         asNonEmptyString(obj.companyName) ??
         asNonEmptyString(obj.company),
       period: periodLabel,
-      duration: asNonEmptyString(obj.duration) ?? asNonEmptyString(obj.timespan),
+      duration:
+        asNonEmptyString(obj.duration) ??
+        asNonEmptyString(obj.timespan) ??
+        asNonEmptyString(obj.workYearDesc),
       descr:
         (typeof obj.description === 'string' && obj.description.trim()) ||
         (typeof obj.descr === 'string' && obj.descr.trim()) ||
@@ -2026,8 +2065,8 @@ function extractGenericPlatformResume(
         asNonEmptyString(userObj?.livingCity) ??
         asNonEmptyString(userObj?.cityName) ??
         asNonEmptyString(userObj?.city) ??
-        asNonEmptyString(baseSource?.city) ??
         asNonEmptyString(baseSource?.cityName) ??
+        asNonEmptyString(baseSource?.city) ??
         asNonEmptyString(baseSource?.dqName) ??
         asNonEmptyString(baseSource?.livingCity) ??
         asNonEmptyString(detailObj?.preferredCityName) ??
@@ -2049,6 +2088,7 @@ function extractGenericPlatformResume(
     userObj?.workYearsLabel,
     userObj?.workYears,
     baseSource?.workYearsDescr,
+    baseSource?.workYearDesc,
     baseSource?.workYears,
     baseSource?.workYear
   )
@@ -2066,6 +2106,42 @@ function extractGenericPlatformResume(
     asNonEmptyString(responseData?.selfEvaluation) ??
     asNonEmptyString(baseSource?.advantage) ??
     null
+
+  const rawAge = asNonEmptyString(userObj?.age ?? baseSource?.age ?? baseSource?.ageDesc)
+  const normalizedAge = rawAge ? rawAge.replace(/岁+$/, '').trim() || rawAge : null
+  const activeTimeDesc = asNonEmptyString(baseSource?.activeTimeDesc)
+  const workStatus =
+    asNonEmptyString(userObj?.careerStateLabel) ??
+    asNonEmptyString(userObj?.workStatusLabel) ??
+    asNonEmptyString(baseSource?.careerStateLabel) ??
+    asNonEmptyString(baseSource?.workStatusLabel) ??
+    asNonEmptyString(baseSource?.workStatus) ??
+    asNonEmptyString(baseSource?.applyStatusDesc) ??
+    asNonEmptyString(detailObj?.careerStateLabel) ??
+    activeTimeDesc
+  const refreshDate =
+    formatEpochOrDatePoint(
+      detailObj?.refreshDate ?? detailObj?.updatedAt ?? detailObj?.modifyTime,
+      false
+    ) ?? (workStatus !== activeTimeDesc ? activeTimeDesc : null)
+
+  const hasDetailedWorkDuty = workExperiences.some((w) => Boolean(w.duty && w.duty.trim()))
+  const hasDetailedProjectText = projectExperiences.some((p) =>
+    Boolean(
+      (p.descr && p.descr.trim()) ||
+        (p.duty && p.duty.trim()) ||
+        (p.achievement && p.achievement.trim())
+    )
+  )
+  let additionalInfo = asNonEmptyString(detailObj?.additionalInfo)
+  if (
+    explicitText &&
+    !additionalInfo &&
+    ((platform === 'boss' && !hasDetailedWorkDuty) ||
+      (!selfDescr && !hasDetailedWorkDuty && !hasDetailedProjectText))
+  ) {
+    additionalInfo = explicitText
+  }
 
   const extractedContact = extractUnlockedContactFieldsFromResumeDetail(platform, innerData)
   const genericPhone = extractedContact?.phone ?? null
@@ -2085,23 +2161,15 @@ function extractGenericPlatformResume(
         baseSource?.sex,
         baseSource?.gender
       ),
-      age: asNonEmptyString(userObj?.age ?? baseSource?.age),
+      age: normalizedAge,
       city,
       company,
       title,
       industry: asNonEmptyString(baseSource?.industry) ?? latestWork?.industry ?? null,
       salary,
       workYears,
-      workStatus:
-        asNonEmptyString(userObj?.careerStateLabel) ??
-        asNonEmptyString(userObj?.workStatusLabel) ??
-        asNonEmptyString(baseSource?.careerStateLabel) ??
-        asNonEmptyString(baseSource?.workStatusLabel) ??
-        asNonEmptyString(baseSource?.workStatus) ??
-        asNonEmptyString(baseSource?.applyStatusDesc) ??
-        asNonEmptyString(detailObj?.careerStateLabel),
-      refreshDate:
-        formatEpochOrDatePoint(detailObj?.refreshDate ?? detailObj?.updatedAt ?? detailObj?.modifyTime, false),
+      workStatus,
+      refreshDate,
       ...(genericPhone ? { phone: genericPhone } : {}),
       ...(genericEmail ? { email: genericEmail } : {}),
       ...(genericWechat ? { wechat: genericWechat } : {}),
@@ -2115,7 +2183,7 @@ function extractGenericPlatformResume(
     languages: asStringArray(detailObj?.languages),
     tags: asStringArray(detailObj?.tags ?? detailObj?.skills),
     selfDescr,
-    additionalInfo: asNonEmptyString(detailObj?.additionalInfo),
+    additionalInfo,
     credentialNames: asStringArray(detailObj?.certificates ?? detailObj?.credentialNames),
     researchExperiences: [],
     paperAchievements: [],
@@ -2238,10 +2306,151 @@ export function rehydrateArchivedZhilianResumeIfNeeded(
   const fullText = builtText || rederived.fullText
   if (!fullText.trim()) return archived
 
-  const sections = buildSectionsFromStructured(rederived.structured)
+  const sections = buildSectionsFromStructured(rederived.structured, { platform: 'zhilian' })
   return {
     ...archived,
     structured: rederived.structured,
+    sections,
+    fullText,
+    charCount: fullText.length
+  }
+}
+
+function extractBossDetailRecord(detailVo: Record<string, unknown>): Record<string, unknown> {
+  const responseObj = asRecord(detailVo.response)
+  const responseData = asRecord(responseObj?.data)
+  return (
+    asRecord(detailVo.detail) ??
+    asRecord(detailVo.resume) ??
+    asRecord(detailVo.geekDetail) ??
+    asRecord(responseData?.detail) ??
+    asRecord(responseData?.resume) ??
+    responseData ??
+    detailVo
+  )
+}
+
+function needsBossResumeRehydration(archived: ArchivedOriginalResume): boolean {
+  if (archived.platform !== 'boss') return false
+  const detailVo = asRecord(archived.resumeDetailVo)
+  if (!detailVo) return false
+
+  const detailObj = extractBossDetailRecord(detailVo)
+  const structured = archived.structured
+
+  const rawWorks = Array.isArray(detailObj.geekWorkExpList) ? detailObj.geekWorkExpList : []
+  const rawEdus = Array.isArray(detailObj.geekEduExpList) ? detailObj.geekEduExpList : []
+  const rawProjs = Array.isArray(detailObj.geekProjExpList) ? detailObj.geekProjExpList : []
+
+  if (rawWorks.length > 0 && (structured?.workExperiences?.length ?? 0) === 0) {
+    return true
+  }
+  if (rawEdus.length > 0 && (structured?.eduExperiences?.length ?? 0) === 0) {
+    return true
+  }
+  if (rawProjs.length > 0 && (structured?.projectExperiences?.length ?? 0) === 0) {
+    return true
+  }
+
+  const rawOnlineText =
+    (typeof detailObj.onlineResumeText === 'string' && detailObj.onlineResumeText.trim()) ||
+    (typeof detailVo.onlineResumeText === 'string' && detailVo.onlineResumeText.trim()) ||
+    (typeof detailVo.resumeText === 'string' && detailVo.resumeText.trim()) ||
+    (typeof detailObj.resumeText === 'string' && detailObj.resumeText.trim()) ||
+    (typeof archived.fullText === 'string' && archived.fullText.trim()) ||
+    null
+
+  const hasWorkDuty = (structured?.workExperiences ?? []).some((w) =>
+    Boolean(w.duty && w.duty.trim())
+  )
+  if (rawOnlineText && !structured?.additionalInfo && !hasWorkDuty) {
+    return true
+  }
+
+  return false
+}
+
+/**
+ * Safely re-derives `structured`, `sections`, `fullText`, and `charCount` in memory from a legacy
+ * archived BOSS `original-resume.json` carrying `resumeDetailVo` (with `geekWorkExpList`,
+ * `geekEduExpList`, `geekProjExpList`, and WASM-decoded `onlineResumeText`/`resumeText`) with ZERO
+ * network calls while keeping all provenance/audit metadata and unlocked contacts strictly intact.
+ */
+export function rehydrateArchivedBossResumeIfNeeded(
+  archived: ArchivedOriginalResume
+): ArchivedOriginalResume {
+  if (!needsBossResumeRehydration(archived)) return archived
+  const detailVo = asRecord(archived.resumeDetailVo)
+  if (!detailVo) return archived
+
+  const rederived = extractGenericPlatformResume(
+    'boss',
+    detailVo,
+    asRecord(archived.completeness)
+  )
+  if (!rederived) return archived
+
+  const prevBase = archived.structured?.baseInfo
+  const nextBase = rederived.structured.baseInfo
+  const mergedBaseInfo: OriginalResumeBaseInfo = {
+    ...nextBase,
+    name: nextBase.name ?? prevBase?.name ?? null,
+    sex: nextBase.sex ?? prevBase?.sex ?? null,
+    age: nextBase.age ?? prevBase?.age ?? null,
+    city: nextBase.city ?? prevBase?.city ?? null,
+    company: nextBase.company ?? prevBase?.company ?? null,
+    title: nextBase.title ?? prevBase?.title ?? null,
+    industry: nextBase.industry ?? prevBase?.industry ?? null,
+    salary: nextBase.salary ?? prevBase?.salary ?? null,
+    workYears: nextBase.workYears ?? prevBase?.workYears ?? null,
+    workStatus: nextBase.workStatus ?? prevBase?.workStatus ?? null,
+    refreshDate: nextBase.refreshDate ?? prevBase?.refreshDate ?? null,
+    ...((nextBase.phone ?? prevBase?.phone) ? { phone: nextBase.phone ?? prevBase?.phone } : {}),
+    ...((nextBase.email ?? prevBase?.email) ? { email: nextBase.email ?? prevBase?.email } : {}),
+    ...((nextBase.wechat ?? prevBase?.wechat)
+      ? { wechat: nextBase.wechat ?? prevBase?.wechat }
+      : {}),
+    ...(nextBase.phoneVerified !== undefined
+      ? { phoneVerified: nextBase.phoneVerified }
+      : prevBase?.phoneVerified !== undefined
+        ? { phoneVerified: prevBase.phoneVerified }
+        : {}),
+    ...(nextBase.emailVerified !== undefined
+      ? { emailVerified: nextBase.emailVerified }
+      : prevBase?.emailVerified !== undefined
+        ? { emailVerified: prevBase.emailVerified }
+        : {}),
+    ...(nextBase.mobileType !== undefined
+      ? { mobileType: nextBase.mobileType }
+      : prevBase?.mobileType !== undefined
+        ? { mobileType: prevBase.mobileType }
+        : {})
+  }
+
+  const hasRederivedWorkDuty = rederived.structured.workExperiences.some((w) =>
+    Boolean(w.duty && w.duty.trim())
+  )
+  const fallbackOnlineText =
+    !hasRederivedWorkDuty && typeof archived.fullText === 'string' && archived.fullText.trim()
+      ? archived.fullText.trim()
+      : null
+  const mergedStructured: OriginalResumeStructured = {
+    ...rederived.structured,
+    baseInfo: mergedBaseInfo,
+    additionalInfo:
+      rederived.structured.additionalInfo ??
+      archived.structured?.additionalInfo ??
+      fallbackOnlineText
+  }
+
+  const fullText =
+    rederived.fullText || archived.fullText || buildFullTextFromStructured(mergedStructured)
+  if (!fullText.trim()) return archived
+
+  const sections = buildSectionsFromStructured(mergedStructured, { platform: 'boss' })
+  return {
+    ...archived,
+    structured: mergedStructured,
     sections,
     fullText,
     charCount: fullText.length
@@ -2331,7 +2540,7 @@ export class TalentPoolStore {
     const resumePath = path.join(this.getRootDir(), 'candidates', dirName, 'original-resume.json')
     const archived = await readJsonFileIfExists<ArchivedOriginalResume>(resumePath)
     if (!archived) return null
-    return rehydrateArchivedZhilianResumeIfNeeded(archived)
+    return rehydrateArchivedBossResumeIfNeeded(rehydrateArchivedZhilianResumeIfNeeded(archived))
   }
 
   async readOriginalResume(
@@ -2972,7 +3181,7 @@ export class TalentPoolStore {
     const sections =
       completenessSections.length > 0
         ? completenessSections
-        : buildSectionsFromStructured(structured)
+        : buildSectionsFromStructured(structured, { platform })
     const responseSha256 =
       asNonEmptyString(completeness?.responseSha256) ??
       createHash('sha256')
@@ -4598,6 +4807,31 @@ export class TalentPoolStore {
       normalizedProfile = {
         ...normalizedProfile,
         city: normalizedOriginalResume.structured.baseInfo.city
+      }
+    }
+    if (normalizedProfile.platform === 'boss' && normalizedOriginalResume) {
+      const bossBase = normalizedOriginalResume.structured.baseInfo
+      const bossEdu = summarizeEducationFromStructured(normalizedOriginalResume.structured)
+      const nextCompany = normalizedProfile.company ?? bossBase.company ?? null
+      const nextTitle = normalizedProfile.currentTitle ?? bossBase.title ?? null
+      const nextEducation = normalizedProfile.education ?? bossEdu ?? null
+      const nextWorkYears = normalizedProfile.experienceYears ?? bossBase.workYears ?? null
+      const nextCity = normalizedProfile.city ?? bossBase.city ?? null
+      if (
+        nextCompany !== normalizedProfile.company ||
+        nextTitle !== normalizedProfile.currentTitle ||
+        nextEducation !== normalizedProfile.education ||
+        nextWorkYears !== normalizedProfile.experienceYears ||
+        nextCity !== normalizedProfile.city
+      ) {
+        normalizedProfile = {
+          ...normalizedProfile,
+          company: nextCompany,
+          currentTitle: nextTitle,
+          education: nextEducation,
+          experienceYears: nextWorkYears,
+          city: nextCity
+        }
       }
     }
     return {

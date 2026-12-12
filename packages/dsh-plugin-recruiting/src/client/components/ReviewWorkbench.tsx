@@ -3815,6 +3815,30 @@ function EditorialOnlineResumePaper({
   const s = originalResume.structured
   const b = s.baseInfo
   const firstWant = s.jobWants[0] ?? null
+  const isBossWasmBodyInAdditionalInfo =
+    platform === 'boss' &&
+    Boolean(s.additionalInfo) &&
+    s.workExperiences.every((w) => !w.duty)
+  const hasOtherSkillsOrSelfInfo = Boolean(
+    s.selfDescr ||
+      s.tags.length > 0 ||
+      s.languages.length > 0 ||
+      s.credentialNames.length > 0 ||
+      s.researchExperiences.length > 0 ||
+      s.paperAchievements.length > 0
+  )
+  const hasAnyStructuredBodySection = Boolean(
+    s.jobWants.length > 0 ||
+      s.intentionSummary ||
+      s.brights.length > 0 ||
+      s.risks.length > 0 ||
+      s.eduExperiences.length > 0 ||
+      s.workExperiences.length > 0 ||
+      s.projectExperiences.length > 0 ||
+      hasOtherSkillsOrSelfInfo ||
+      s.additionalInfo
+  )
+  const trimmedFullText = originalResume.fullText?.trim() ?? ''
 
   return (
     <article
@@ -4119,13 +4143,8 @@ function EditorialOnlineResumePaper({
       )}
 
       {/* 7. 技能与自我评价（含语言、证书、科研、论文与附加信息） */}
-      {(s.selfDescr ||
-        s.tags.length > 0 ||
-        s.languages.length > 0 ||
-        s.credentialNames.length > 0 ||
-        s.researchExperiences.length > 0 ||
-        s.paperAchievements.length > 0 ||
-        s.additionalInfo) && (
+      {(hasOtherSkillsOrSelfInfo ||
+        (Boolean(s.additionalInfo) && !isBossWasmBodyInAdditionalInfo)) && (
         <section className="er-paper-section">
           <div className="er-paper-section-title">
             <span>专业技能与自我评价</span>
@@ -4191,8 +4210,8 @@ function EditorialOnlineResumePaper({
                 ))}
               </div>
             )}
-            {s.additionalInfo && (
-              <div>
+            {s.additionalInfo && !isBossWasmBodyInAdditionalInfo && (
+              <div className="whitespace-pre-wrap">
                 <span className="er-paper-label">附加信息：</span>
                 <CitedText
                   text={s.additionalInfo}
@@ -4201,6 +4220,46 @@ function EditorialOnlineResumePaper({
                 />
               </div>
             )}
+          </div>
+        </section>
+      )}
+
+      {/* 8. BOSS 在线简历 WASM 完整正文 */}
+      {isBossWasmBodyInAdditionalInfo && s.additionalInfo && (
+        <section
+          className="er-paper-section"
+          data-testid="boss-wasm-online-resume-section"
+        >
+          <div className="er-paper-section-title">
+            <span>在线简历完整正文（WASM 还原）</span>
+            <span className="er-paper-section-count">原文不截断</span>
+          </div>
+          <div className="er-paper-body whitespace-pre-wrap">
+            <CitedText
+              text={s.additionalInfo}
+              evidence={c.evidence}
+              activeCitationIndex={activeCitationIndex}
+            />
+          </div>
+        </section>
+      )}
+
+      {/* 9. 通用空卡片兜底：任何平台若结构化正文区块全空但 fullText 非空，必渲染完整正文 */}
+      {!hasAnyStructuredBodySection && trimmedFullText.length > 0 && (
+        <section
+          className="er-paper-section"
+          data-testid="online-resume-fulltext-fallback-section"
+        >
+          <div className="er-paper-section-title">
+            <span>在线简历完整正文</span>
+            <span className="er-paper-section-count">原文不截断</span>
+          </div>
+          <div className="er-paper-body whitespace-pre-wrap">
+            <CitedText
+              text={originalResume.fullText}
+              evidence={c.evidence}
+              activeCitationIndex={activeCitationIndex}
+            />
           </div>
         </section>
       )}
