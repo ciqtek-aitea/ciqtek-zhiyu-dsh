@@ -496,7 +496,7 @@ export interface ChannelProtocolClient {
     jobNumber?: string
     settle?: 'confirmed-not-sent' | 'confirmed-sent' | 'confirmed-accepted' | 'abandoned-no-retry'
     reason?: string
-    evidence?: string
+    evidence?: string | Record<string, unknown>
     execute?: boolean
     workspaceDir?: string
   }) => Promise<CliExecutionResult<Record<string, unknown>>>
@@ -839,7 +839,14 @@ function extractReconcileEvidenceFromPayload(
 
   let confirmed: boolean | null = null
   for (const src of sources) {
-    for (const boolKey of ['confirmed', 'sent', 'matched', 'messageSent', 'delivered'] as const) {
+    for (const boolKey of [
+      'confirmed',
+      'effectConfirmed',
+      'sent',
+      'matched',
+      'messageSent',
+      'delivered'
+    ] as const) {
       if (typeof src[boolKey] === 'boolean') {
         confirmed = src[boolKey] as boolean
         break
@@ -852,6 +859,7 @@ function extractReconcileEvidenceFromPayload(
       const norm = raw.trim().toLowerCase()
       if (
         norm === 'confirmed' ||
+        norm === 'confirmed_success' ||
         norm === 'confirmed-sent' ||
         norm === 'confirmed_sent' ||
         norm === 'sent' ||
@@ -4340,12 +4348,22 @@ export class ChannelSessionCoordinator {
         }
       }
 
-      // Audited Execution on BOSS: invoke native CLI `--settle <disposition> --reason ... --evidence ... --execute`
+      // Audited Execution on BOSS: invoke native CLI `--settle <disposition> --reason ... --evidence <json-file> --execute`
       const auditReason =
         options.reason?.trim() ||
         options.note?.trim() ||
         `DSH 二步核实结案（${confirmDisposition}）：已通过只读对账核验（pidAlive=false，hasSubmission=${String(targetHasSubmission)}，confirmed=${String(parsedProof.confirmed)}）`
-      const auditEvidence = `reconcile_verified:requestId=${targetRequestId ?? 'unknown'},operation=${targetOperation ?? 'unknown'},pidAlive=${String(targetPidAlive)},hasSubmission=${String(targetHasSubmission)},confirmed=${String(parsedProof.confirmed)},historyCount=${String(parsedProof.historyCount)}`
+      const auditEvidenceObj: Record<string, unknown> = {
+        source: 'dsh-reconcile-stale-lock',
+        requestId: targetRequestId,
+        operation: targetOperation,
+        pidAlive: targetPidAlive,
+        hasSubmission: targetHasSubmission,
+        confirmed: parsedProof.confirmed,
+        historyCount: parsedProof.historyCount,
+        verifiedAt: new Date(this.now()).toISOString()
+      }
+      const auditEvidenceSummary = `reconcile_verified:requestId=${targetRequestId ?? 'unknown'},operation=${targetOperation ?? 'unknown'},pidAlive=${String(targetPidAlive)},hasSubmission=${String(targetHasSubmission)},confirmed=${String(parsedProof.confirmed)},historyCount=${String(parsedProof.historyCount)}`
 
       let settleRes: CliExecutionResult<Record<string, unknown>> | null = null
       if (targetRequestId && client?.reconcile) {
@@ -4353,7 +4371,7 @@ export class ChannelSessionCoordinator {
           requestId: targetRequestId,
           settle: confirmDisposition,
           reason: auditReason,
-          evidence: auditEvidence,
+          evidence: auditEvidenceObj,
           execute: true,
           workspaceDir: slotWorkspace ?? undefined
         })
@@ -4393,7 +4411,7 @@ export class ChannelSessionCoordinator {
           pid: targetPid,
           pidAlive: targetPidAlive,
           hasSubmission: targetHasSubmission,
-          reason: `${auditReason} [${auditEvidence}]`,
+          reason: `${auditReason} [${auditEvidenceSummary}]`,
           archivedBy: `dsh-confirmed-settle:${confirmDisposition}`
         })
       }

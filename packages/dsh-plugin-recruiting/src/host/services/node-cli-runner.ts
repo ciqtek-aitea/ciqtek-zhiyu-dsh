@@ -1172,6 +1172,7 @@ export async function loadOptionalZhilianJobRoleKeyMap(
   }
   const pathsObj = isPlainRecord(cfg?.paths) ? cfg.paths : null
   const rolesFileRel =
+    (typeof cfg?.rolesFile === 'string' && cfg.rolesFile.trim()) ||
     (typeof pathsObj?.rolesFile === 'string' && pathsObj.rolesFile.trim()) ||
     (typeof pathsObj?.roleRegistry === 'string' && pathsObj.roleRegistry.trim()) ||
     path.join('招聘配置', 'zhilian', '岗位登记.json')
@@ -1226,7 +1227,8 @@ export const CANDIDATE_BUSINESS_LIMIT_CODES: ReadonlySet<string> = new Set([
   'CANDIDATE_HISTORY_IDENTITY_UNVERIFIED',
   'FIFTYONEJOB_CHAT_IDENTITY_UNVERIFIED',
   'LIEPIN_JOB_IDENTITY_FORBIDDEN',
-  'CANDIDATE_NOT_OPEN_FOR_SOCIAL_ROLE'
+  'CANDIDATE_NOT_OPEN_FOR_SOCIAL_ROLE',
+  'OPERATION_ABORTED'
 ])
 
 export function sanitizeCliEndpoint(raw: unknown): string | null {
@@ -8359,7 +8361,7 @@ export class NodeCliRunner {
       jobNumber?: string
       settle?: 'confirmed-not-sent' | 'confirmed-sent' | 'confirmed-accepted' | 'abandoned-no-retry'
       reason?: string
-      evidence?: string
+      evidence?: string | Record<string, unknown>
       execute?: boolean
       workspaceDir?: string
     }
@@ -8371,22 +8373,35 @@ export class NodeCliRunner {
     if (platform === 'zhilian' && params.jobNumber?.trim()) {
       args.push('--job-number', params.jobNumber.trim())
     }
+    const runOpts = {
+      workspaceDir: params.workspaceDir,
+      timeoutMs: this.resolvePlatformTimeoutMs(platform, 120_000)
+    }
     if (platform === 'boss' && params.settle) {
       args.push('--settle', params.settle)
       if (params.reason?.trim()) {
         args.push('--reason', params.reason.trim())
       }
-      if (params.evidence?.trim()) {
+      if (params.evidence && typeof params.evidence === 'object' && !Array.isArray(params.evidence)) {
+        const settleArgs = [...args]
+        return withTempJsonInputFile(
+          'dsh-boss-reconcile-evidence',
+          params.evidence,
+          (evidencePath) => {
+            const finalArgs = [...settleArgs, '--evidence', evidencePath]
+            if (params.execute === true) finalArgs.push('--execute')
+            return this.runChannelCommand<Record<string, unknown>>(platform, finalArgs, runOpts)
+          }
+        )
+      }
+      if (typeof params.evidence === 'string' && params.evidence.trim()) {
         args.push('--evidence', params.evidence.trim())
       }
       if (params.execute === true) {
         args.push('--execute')
       }
     }
-    return this.runChannelCommand<Record<string, unknown>>(platform, args, {
-      workspaceDir: params.workspaceDir,
-      timeoutMs: this.resolvePlatformTimeoutMs(platform, 120_000)
-    })
+    return this.runChannelCommand<Record<string, unknown>>(platform, args, runOpts)
   }
 
   async channelRequestAttachment(

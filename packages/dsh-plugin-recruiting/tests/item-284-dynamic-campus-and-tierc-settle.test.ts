@@ -239,8 +239,8 @@ describe('Item #284 Phase 2B: Dynamic 4-Platform Job Metadata, Zero-Static-Confi
       })
       await writeJson(path.join(ws, '招聘配置', 'zhilian', '当前配置.json'), {
         accountId: 'zl_acc_legacy_01',
+        rolesFile: '招聘配置/zhilian/岗位登记.json',
         paths: {
-          rolesFile: '招聘配置/zhilian/岗位登记.json',
           contactLedger: '招聘档案/zhilian/沟通台账.json'
         },
         roleInputs: {
@@ -354,6 +354,23 @@ describe('Item #284 Phase 2B: Dynamic 4-Platform Job Metadata, Zero-Static-Confi
       expect(sigFallback.category).toBe('business_error')
       expect(sigFallback.isRiskBlocked).toBe(false)
       expect(sigFallback.isAuthLost).toBe(false)
+
+      // OPERATION_ABORTED (pre-HTTP notSent abort from BOSS/Zhilian) must also classify cleanly as business_error
+      for (const platform of ['boss', 'zhilian'] as const) {
+        const abortPayload = {
+          ok: false,
+          status: 'failed',
+          error: {
+            code: 'OPERATION_ABORTED',
+            message: '操作在发出外部请求前已收到中断信号并安全取消（账号锁已释放）'
+          }
+        }
+        const abortSig = classifyPlatformSignal(platform, JSON.stringify(abortPayload), 1, abortPayload)
+        expect(abortSig.category).toBe('business_error')
+        expect(abortSig.isRiskBlocked).toBe(false)
+        expect(abortSig.isAuthLost).toBe(false)
+        expect(abortSig.code).toBe('OPERATION_ABORTED')
+      }
     })
   })
 
@@ -555,6 +572,8 @@ describe('Item #284 Phase 2B: Dynamic 4-Platform Job Metadata, Zero-Static-Confi
       let mockReadOnlyConfirmed: boolean = false
       let mockHistoryCount: number = 0
 
+      let capturedEvidenceJson: Record<string, unknown> | null = null
+
       const plugin = createRecruitingHostPlugin({
         hrWorkspace: ws,
         recruitingSkillsPath: skillsDir,
@@ -567,6 +586,11 @@ describe('Item #284 Phase 2B: Dynamic 4-Platform Job Metadata, Zero-Static-Confi
           const subArgs = args.slice(1)
           cliCalls.push({ platform: plat, args: subArgs })
           const isSettle = subArgs.includes('--settle')
+          const evIdx = subArgs.indexOf('--evidence')
+          if (evIdx >= 0 && subArgs[evIdx + 1]) {
+            const rawEv = await fs.readFile(subArgs[evIdx + 1]!, 'utf8')
+            capturedEvidenceJson = JSON.parse(rawEv) as Record<string, unknown>
+          }
           return {
             exitCode: 0,
             stdout: JSON.stringify({
@@ -759,6 +783,16 @@ describe('Item #284 Phase 2B: Dynamic 4-Platform Job Metadata, Zero-Static-Confi
           '--execute'
         ])
       )
+      // Cross-repo contract (boss/cli/platform.mjs:525): --evidence MUST be a readable JSON object file
+      expect(capturedEvidenceJson).toMatchObject({
+        source: 'dsh-reconcile-stale-lock',
+        requestId: 'req_tierc_sent_1',
+        operation: 'greet',
+        pidAlive: false,
+        hasSubmission: false,
+        confirmed: false,
+        historyCount: 0
+      })
       await expect(fs.access(lockPath)).rejects.toThrow()
       expect(settleData.archivedPath).toContain(`${path.sep}resolved${path.sep}`)
       await expect(fs.access(settleData.archivedPath!)).resolves.toBeUndefined()
