@@ -811,8 +811,13 @@ export class BeisenWebProtocolService {
     session: BeisenWebSessionFileData,
     url: URL,
     method: 'GET' | 'POST',
-    body?: unknown
-  ): Promise<{ http: number; raw: unknown; session: BeisenWebSessionFileData }> {
+    body?: unknown,
+    rawOptions?: {
+      rawWireBody?: string
+      contentType?: string
+      allowNon2xx?: boolean
+    }
+  ): Promise<{ http: number; ok: boolean; raw: unknown; session: BeisenWebSessionFileData }> {
     if (url.origin !== BEISEN_WEB_ORIGIN) {
       throw new BeisenWebProtocolError(
         'BEISEN_WEB_PREFLIGHT_FAILED',
@@ -841,9 +846,12 @@ export class BeisenWebProtocolService {
     }
 
     let serializedBody: string | undefined
-    if (body !== undefined) {
-      headers['content-type'] = 'application/json'
-      serializedBody = JSON.stringify(body)
+    if (rawOptions?.rawWireBody !== undefined) {
+      headers['content-type'] = rawOptions.contentType ?? 'application/json'
+      serializedBody = rawOptions.rawWireBody
+    } else if (body !== undefined) {
+      headers['content-type'] = rawOptions?.contentType ?? 'application/json'
+      serializedBody = typeof body === 'string' ? body : JSON.stringify(body)
     }
 
     let response: Response
@@ -907,14 +915,23 @@ export class BeisenWebProtocolService {
       )
     }
 
-    if (!response.ok) {
+    if (!rawOptions?.allowNon2xx && !response.ok) {
+      const obj = raw && typeof raw === 'object' ? (raw as Record<string, unknown>) : null
+      const serverMsg =
+        typeof obj?.message === 'string' && obj.message.trim()
+          ? obj.message.trim()
+          : typeof obj?.Message === 'string' && obj.Message.trim()
+            ? obj.Message.trim()
+            : ''
       throw new BeisenWebProtocolError(
         'BEISEN_WEB_PREFLIGHT_FAILED',
-        `北森私有接口返回 HTTP ${response.status}。`
+        serverMsg
+          ? `北森私有接口返回 HTTP ${response.status}：${redactBeisenWebText(serverMsg)}`
+          : `北森私有接口返回 HTTP ${response.status}。`
       )
     }
 
-    return { http: response.status, raw, session: activeSession }
+    return { http: response.status, ok: response.ok, raw, session: activeSession }
   }
 
   private async refreshQuarkPolicy(
@@ -1659,5 +1676,98 @@ export class BeisenWebProtocolService {
         throw error
       }
     })
+  }
+
+  /**
+   * Controlled serial-locked signed request transport for Offer personal-web protocol operations.
+   * Reuses the same 0600 session loader, RAM Quark policy cache, and status broadcaster.
+   */
+  async withControlledSerialLock<T>(
+    fn: (context: {
+      readonly session: BeisenWebSessionFileData
+      readonly signedCall: (options: {
+        routePath: string
+        method?: 'GET' | 'POST'
+        app?: 'Recruitment' | 'TenantBase'
+        query?: Record<string, string | number | boolean>
+        wireBody?: string
+        contentType?: string
+        allowNon2xx?: boolean
+      }) => Promise<{ http: number; ok: boolean; raw: unknown; session: BeisenWebSessionFileData }>
+    }) => Promise<T>,
+    options?: { broadcastBusy?: boolean }
+  ): Promise<T> {
+    return this.withSerialLock(async () => {
+      try {
+        let activeSession = await this.loadActiveSessionForProtocol()
+        const signedCall = async (req: {
+          routePath: string
+          method?: 'GET' | 'POST'
+          app?: 'Recruitment' | 'TenantBase'
+          query?: Record<string, string | number | boolean>
+          wireBody?: string
+          contentType?: string
+          allowNon2xx?: boolean
+        }) => {
+          const method = req.method ?? 'GET'
+          const app = req.app ?? 'Recruitment'
+          const refreshed = await this.refreshQuarkPolicy(activeSession)
+          activeSession = refreshed.session
+
+          const url = new URL(req.routePath, BEISEN_WEB_ORIGIN)
+          for (const [k, v] of Object.entries(req.query ?? {})) {
+            url.searchParams.set(k, String(v))
+          }
+          if (!url.searchParams.has('shadow_context')) {
+            url.searchParams.set('shadow_context', '{appModel:"italent",uppid:""}')
+          }
+          if (method === 'GET' && !url.searchParams.has('__t')) {
+            url.searchParams.set('__t', String(this.nowFn()))
+          }
+          if (!url.searchParams.has('_qsrcapp')) {
+            url.searchParams.set('_qsrcapp', app)
+          }
+
+          const signature = signQuarkRequest({
+            userid: activeSession.identity.operatorUserId!,
+            tenantid: activeSession.identity.tenantId!,
+            tablePatch: refreshed.policy,
+            uri: url.pathname,
+            search: url.searchParams,
+            body: req.wireBody,
+            rule: activeSession.quarkRuntimeCheck.rule,
+            hookOverride: activeSession.quarkRuntimeCheck.hookOverride
+          })
+          url.searchParams.set('quark_s', signature)
+
+          const res = await this.executeRawHttp(activeSession, url, method, undefined, {
+            rawWireBody: req.wireBody,
+            contentType: req.contentType,
+            allowNon2xx: req.allowNon2xx
+          })
+          activeSession = res.session
+
+          const nowIso = new Date(this.nowFn()).toISOString()
+          this.updateStatus({
+            state: 'online',
+            verified: true,
+            tenantId: activeSession.identity.tenantId,
+            operatorUserId: activeSession.identity.operatorUserId,
+            operatorName: activeSession.identity.operatorName,
+            cookieCount: activeSession.cookies.length,
+            lastSyncedAt: activeSession.updatedAt,
+            lastVerifiedAt: nowIso,
+            errorCode: null,
+            remediation: null
+          })
+          return res
+        }
+
+        return await fn({ session: activeSession, signedCall })
+      } catch (err) {
+        const { error } = this.classifyAndApplyFailureStatus(err)
+        throw error
+      }
+    }, options)
   }
 }

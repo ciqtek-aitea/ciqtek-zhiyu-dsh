@@ -17,6 +17,7 @@ import {
   BeisenWebProtocolService,
   type BeisenWebProtocolServiceOptions
 } from './beisen-web-protocol-service.js'
+import { BeisenOfferProtocolService } from './beisen-offer-protocol-service.js'
 import type { ConfigStore } from './config-store.js'
 import { getPluginPackageRoot } from './cli-runtime-manager.js'
 import { redactSecrets } from './secret-store.js'
@@ -136,7 +137,7 @@ export const HARD_BLOCKED_BEISEN_ACTIONS = new Set<string>([
 ])
 
 export const BEISEN_OFFER_WRITE_HARD_BLOCKED_REASON =
-  'Phase 1 安全红线：已代码级硬封禁通过北森官方 OpenAPI 创建、修改或发送 Offer（避免 userId=100 锁死不可见、417 异常及绕过审批链风险）。Offer 仅允许只读状态追踪，正式发 Offer 请在北森网页端操作。'
+  '安全红线：已代码级永久硬封禁通过北森官方 OpenAPI 创建、修改或发送 Offer（避免 userId=100 锁死不可见、417 异常及绕过审批链风险）。请改用个人登录态 Offer 工具（recruit_beisen_offer_*）在本人北森会话下按 Tier 1/Tier 2 HITL 流程操作。'
 
 export function isHardBlockedBeisenAction(
   endpoint: Pick<BeisenRegistryEndpoint, 'action' | 'write'> & {
@@ -566,6 +567,7 @@ export class BeisenWorkflowService {
   private workflowModPromise: Promise<WorkflowApiModule> | null = null
   private recruitmentModPromise: Promise<RecruitmentApiModule> | null = null
   readonly webProtocol: BeisenWebProtocolService
+  readonly offerWeb: BeisenOfferProtocolService
   readonly interviewReadback: BeisenInterviewReadbackService
 
   constructor(options: BeisenServiceOptions) {
@@ -590,6 +592,10 @@ export class BeisenWorkflowService {
           }
         : {}),
       ...(options.webProtocolOptions ?? {})
+    })
+    this.offerWeb = new BeisenOfferProtocolService({
+      webProtocol: this.webProtocol,
+      ...(isolatedWebDir ? { ledgerDir: path.join(isolatedWebDir, 'offer-ledger') } : {})
     })
     this.interviewReadback = new BeisenInterviewReadbackService({
       caller: this,

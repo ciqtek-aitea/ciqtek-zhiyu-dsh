@@ -1570,6 +1570,24 @@ export type BeisenPersonalWebErrorCode =
   | 'BEISEN_WEB_DUPLICATE_BLOCKED'
   | 'BEISEN_WEB_OUTCOME_UNKNOWN'
   | 'BEISEN_WEB_PREFLIGHT_FAILED'
+  | 'BEISEN_OFFER_TIER2_CONFIRM_REQUIRED'
+  | 'BEISEN_OFFER_CONFIRM_HASH_MISMATCH'
+  | 'BEISEN_OFFER_APPROVAL_NOT_PASSED'
+  | 'BEISEN_OFFER_SCHOOL_FK_INVALID'
+  | 'BEISEN_OFFER_DELETE_NON_DRAFT_BLOCKED'
+
+export type BeisenOfferTypeKey = 'social' | 'campus' | 'intern' | 'parttime'
+
+export type BeisenOfferTier2Action =
+  | 'submit_approval'
+  | 'revoke_approval'
+  | 'urge_approval'
+  | 'transfer_approval'
+  | 'send_offer'
+  | 'resend_offer'
+  | 'void_offer'
+  | 'transfer_offer_status'
+  | 'enter_official_hire'
 
 export interface BeisenPersonalWebStatus {
   state: BeisenPersonalWebState

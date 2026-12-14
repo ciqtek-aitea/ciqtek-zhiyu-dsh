@@ -1,25 +1,30 @@
 ---
 name: beisen-flow-manual
-description: 北森（Beisen）Phase 1 双引擎招聘流程手册（官方 OpenAPI 查重/日历/固定时段约面与评价回读 + 个人登录态私有引擎业务筛选 + Offer 写入代码级硬封禁 + HITL-2 人工确认红线）。专供「北森流程专员（@beisen）」使用。
+description: 北森（Beisen）双引擎招聘流程手册（官方 OpenAPI 查重/日历/固定时段约面与评价回读 + 个人登录态私有引擎业务筛选与 4 类 Offer 全生命周期 + 官方 OpenAPI Offer 写永久硬封禁 + HITL-2 双确认红线）。专供「北森流程专员（@beisen）」使用。
 ---
 
-# 北森双引擎招聘流程手册（`@beisen` Phase 1 专用）
+# 北森双引擎招聘流程手册（`@beisen` 专用）
 
-> **核心原则**：所有北森操作一律通过 DSH 注册的 **7 个北森原生工具**执行，严禁手写 bash/node 脚本访问北森接口、严禁读取或回显 Cookie/Token/签名 URL、严禁绕过双引擎边界。
+> **核心原则**：所有北森操作一律通过 DSH 注册的 **12 个北森原生工具**执行，严禁手写 bash/node 脚本访问北森接口、严禁读取或回显 Cookie/Token/签名 URL、严禁绕过双引擎边界。
 
 ---
 
-## 一、双引擎工具路由矩阵（7 个原生工具）
+## 一、双引擎工具路由矩阵（12 个原生工具）
 
 | 引擎 | 工具名 | 核心职责 |
 |---|---|---|
-| **官方 OpenAPI** (`https://openapi.italent.cn`) | `recruit_beisen_list_actions` | 检索 181 官方接口清单（Offer 写动作已标 `blocked: true`） |
+| **官方 OpenAPI** (`https://openapi.italent.cn`) | `recruit_beisen_list_actions` | 检索 181 官方接口清单（OpenAPI Offer 写动作永久标 `blocked: true`） |
 | **官方 OpenAPI** | `recruit_beisen_describe` | 写操作前核对精确字段契约与 HITL 级别 |
-| **官方 OpenAPI** | `recruit_beisen_call` | 执行查重/申请详情、面试官日历（`GetByOwnerAndTime`）、固定时段约面（`ArrangeSingleInterview`）、Offer/待入职**只读**查询 |
+| **官方 OpenAPI** | `recruit_beisen_call` | 执行查重/申请详情、面试官日历（`GetByOwnerAndTime`）、固定时段约面（`ArrangeSingleInterview`）、待入职**只读**查询 |
 | **官方 OpenAPI + 本地巡检** | `recruit_beisen_interview_summary` | 聚合回读面试安排、候选人接受/签到、面试官评价与评语附件脱敏摘要，支持 `+2h` 轻量定时巡检 |
 | **个人登录态私有引擎** (`https://cloud.italent.cn`) | `recruit_beisen_web_status` | 验明 DSH「北森」分区单向快照与实时 Quark 会话在线态 |
 | **个人登录态私有引擎** | `recruit_beisen_web_search_screener` | 调用 `GetUsersByKeywordWithoutAuth` 按姓名解析唯一 `screenerUserId`（重名暂停消歧） |
 | **个人登录态私有引擎** | `recruit_beisen_web_screen_candidate` | 编排业务筛选 `preflight` / `submit` / `history`（含 4 项预检、`O_EXCL` 防重账本与双通道回读） |
+| **个人登录态私有引擎 · Offer** | `recruit_beisen_offer_meta` | 只读查询 CoreHR `TenantBase.Offer` 模式能力、社招/校招/实习/兼职入职 4 类动态表单必填项、实时枚举与邮件/PDF 模板 |
+| **个人登录态私有引擎 · Offer** | `recruit_beisen_offer_list` | 只读查询候选人 Offer 列表（`OfferTableList`）、单条脱敏详情（核验 `CreatedBy === 当前HR`）、沟通与审批记录 |
+| **个人登录态私有引擎 · Offer** | `recruit_beisen_offer_draft` | Tier 1 草稿 Offer 创建（`CreateDeletedOffer → Offer/add`）、编辑（`Offer/Update`）、删除（`Offer/delete`），默认 `execute: false` 预览缺口/Diff |
+| **个人登录态私有引擎 · Offer** | `recruit_beisen_offer_preview` | Tier 1 只读零外发预览：函件变量翻译（`SendOfferTranslateFormData`）、PDF 预览（严禁暴露签名 URL）、只读审批人预测（`StartProcessBeforePrediction`） |
+| **个人登录态私有引擎 · Offer** | `recruit_beisen_offer_action` | **Tier 2 HITL-2 强制双确认**：提交/撤回/催办/转交审批、正式发放/重发 Offer（强校验审批通过）、作废、状态转移（接受/拒绝）、进入正式录用 |
 
 ---
 
@@ -71,13 +76,18 @@ description: 北森（Beisen）Phase 1 双引擎招聘流程手册（官方 Open
 
 1. **一键聚合回读**：调用 `recruit_beisen_interview_summary({ action: "read", applyId })`，工具自动聚合 `GetInterviewsByApplyId` + `GetEvaluationsByInterviewId` + `GetInterviewEvaluationFile` 并强脱敏（绝不输出临时签名 URL、手机号、身份证或银行卡号）。
 2. **通过后主动收尾**：若面试结论为**通过**，用简洁人话汇报结论与评语要点，并主动询问 HR：「该候选人本轮面试已通过，是否需要安排下一轮面试，或进入线下谈薪与后续北森网页 Offer 流程？」
-3. **Offer 与待入职边界**：仅允许通过 `GetOfferIdsByApplyIds`、`GetOfferInfos`、`GetStaffIds`、`GetStaffInfos` 做**只读进度查询**；严禁尝试调用任何官方 OpenAPI Offer 写/发接口，正式创建/提审/发送 Offer 引导 HR 在北森网页端手工操作（或待 Phase 2 个人态接口接入）。
+3. **Offer 全生命周期与待入职边界**：
+   - **严禁调用官方 OpenAPI Offer 写/发接口**（`BEISEN_OFFER_WRITE_HARD_BLOCKED` 永久硬封禁）；
+   - **全部个人态 Offer 操作一律通过 5 个 `recruit_beisen_offer_*` 工具完成**：
+     1. 先调 `recruit_beisen_offer_list({ action: "list_by_apply", applyId, applicantId })` 与 `recruit_beisen_offer_meta({ action: "form_schema", offerType })` 查清现状与 4 类 Offer 必填缺口（`social` 社招 / `campus` 校招 / `intern` 实习 / `parttime` 兼职入职；普通新增 `OfferSource="2"` 严禁填 `SchoolOffer`）；
+     2. **Tier 1 草稿与预览**：先 `recruit_beisen_offer_draft({ action: "create", ..., execute: false })` 核对缺口，齐全后传 `execute: true` + `purpose` 建草稿并核验 `CreatedBy === 当前HR`，可迭代 `update` / `delete`（仅限未提审草稿），并调 `recruit_beisen_offer_preview` 查看函件变量、PDF 预览元信息与只读审批人预测；
+     3. **Tier 2 HITL-2 强制双确认**：对提交审批（`submit_approval`）、撤回/催办/转交审批、正式发放/重发 Offer（`send_offer`/`resend_offer`，代码层硬校验审批已通过，绝不绕审）、作废（`void_offer`）、状态转移（`transfer_offer_status`）或进入正式录用（`enter_official_hire`），**必须先以 `execute: false` 调用 `recruit_beisen_offer_action` 输出结构化确认卡片与 16 位 `confirmationHash`**，待 HR 明确回复确认后再同时传 `execute: true, confirmedByUser: true, confirmationHash` 提交，超时返回 `BEISEN_WEB_OUTCOME_UNKNOWN` 严禁重试，立即只读回读核对。
 
 ---
 
 ## 四、本期明确不做边界（切勿越界）
 
 - **知遇筛选通过 → 自动导入北森**：留待独立规划项（Item #127），本期严禁静默或自动把知遇通过候选人导入北森。
-- **候选人多时段自主约面（BS-21）与个人态发 Offer**：留待 Phase 2。
-- **删除候选人档案 / 错投申请 / Offer 草稿**：北森无删除接口，仅人工在北森网页操作。
+- **候选人多时段自主约面（BS-21）**：留待后续规划。
+- **删除候选人档案 / 错投申请**：仅人工在北森网页操作；个人态 Offer 删除仅允许删除未审批草稿（已审/已发走作废流程）。
 - **卡点即时上报铁律（绝不静默停摆）**：凡遇北森个人登录态过期（`BEISEN_WEB_AUTH_EXPIRED`）、Quark 签名漂移（`BEISEN_WEB_QUARK_DRIFT`）、OpenAPI 鉴权/网络/工具报错、筛选官重名歧义、或需 HR 拍板的 HITL-2 外发确认（真发面试邀约邮件/短信、正式 Entry 入职等），**一律立即 0 重试停手并第一时间调用 `bot_send_message`（省略 `to`，必传 `status: "blocked"` 或 `status: "question"`）向 `@zp` 汇报**（写清：卡点原因 / 已完成进度保底 / 需 HR 确认或处理的动作）；工单会话纯文本任何人都看不到，严禁只吐普通文本结束回合！

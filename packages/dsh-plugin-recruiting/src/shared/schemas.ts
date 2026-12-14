@@ -803,3 +803,17 @@ export const beisenInterviewWatchRecordSchema = z.object({
   lastSummaryDigest: z.string().nullable(),
   updatedAt: z.string().min(1)
 })
+
+export const beisenOfferTypeSchema = z.enum(['social', 'campus', 'intern', 'parttime'])
+
+export const beisenOfferTier2ActionSchema = z.enum([
+  'submit_approval',
+  'revoke_approval',
+  'urge_approval',
+  'transfer_approval',
+  'send_offer',
+  'resend_offer',
+  'void_offer',
+  'transfer_offer_status',
+  'enter_official_hire'
+])

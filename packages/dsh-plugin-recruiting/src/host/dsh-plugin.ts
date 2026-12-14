@@ -390,7 +390,12 @@ export const DINGTALK_HM_FORBIDDEN_ZHIYU_TOOLS = new Set([
 export const DINGTALK_HM_FORBIDDEN_BEISEN_WEB_TOOLS = new Set([
   'recruit_beisen_web_status',
   'recruit_beisen_web_search_screener',
-  'recruit_beisen_web_screen_candidate'
+  'recruit_beisen_web_screen_candidate',
+  'recruit_beisen_offer_meta',
+  'recruit_beisen_offer_list',
+  'recruit_beisen_offer_draft',
+  'recruit_beisen_offer_preview',
+  'recruit_beisen_offer_action'
 ])
 
 export const DINGTALK_HM_FORBIDDEN_CALIBRATION_TOOLS = new Set([
@@ -6307,6 +6312,641 @@ export function buildRecruitingDshToolSpecs(
       presentCall: (args) => ({
         card: 'generic',
         title: `北森个人通道业务筛选（${String(args.mode ?? 'preflight')}）`,
+        kind: 'other',
+        rawInput: args
+      })
+    },
+    {
+      name: 'recruit_beisen_offer_meta',
+      description:
+        '通过北森个人登录态只读查询 Offer 模块能力与元数据（action: page_info | form_schema | enums | templates | print_templates），支持社招/校招/实习/兼职入职 4 类 Offer 动态表单必填项与租户实时枚举。',
+      environment: 'independent',
+      timeoutMs: 30_000,
+      isConcurrencySafe: () => true,
+      parameters: {
+        action: {
+          type: 'string',
+          enum: ['page_info', 'form_schema', 'enums', 'templates', 'print_templates'],
+          required: true,
+          description: '只读元数据动作类型。'
+        },
+        offerType: {
+          type: 'string',
+          enum: ['social', 'campus', 'intern', 'parttime'],
+          description: 'form_schema 时指定 Offer 类型（social=社招/campus=校招/intern=实习/parttime=兼职入职，默认 intern）。'
+        },
+        applyId: {
+          type: 'string',
+          description: '可选：申请单 GUID（form_schema 时传入可预读候选人预填字段）。'
+        },
+        applicantId: {
+          type: 'string',
+          description: '可选：候选人 GUID。'
+        }
+      },
+      output: {
+        schema: {
+          type: 'object',
+          additionalProperties: false,
+          properties: {
+            ok: { type: 'boolean', required: true },
+            action: { type: 'string', required: true },
+            blockedCode: { oneOf: [{ type: 'string' }, { type: 'null' }], required: true },
+            blockedReason: { oneOf: [{ type: 'string' }, { type: 'null' }], required: true },
+            data: { type: 'json', required: true }
+          }
+        },
+        render: renderJsonText
+      },
+      execute: async (args) => {
+        const action = String(args.action ?? '').trim() as
+          | 'page_info'
+          | 'form_schema'
+          | 'enums'
+          | 'templates'
+          | 'print_templates'
+        try {
+          const res = await host.beisenService.offerWeb.getMeta({
+            action,
+            offerType: typeof args.offerType === 'string' ? args.offerType : undefined,
+            applyId: typeof args.applyId === 'string' ? args.applyId : undefined,
+            applicantId: typeof args.applicantId === 'string' ? args.applicantId : undefined
+          })
+          return {
+            ok: true,
+            action,
+            blockedCode: null,
+            blockedReason: null,
+            data: JSON.parse(JSON.stringify(res)) as DshJsonValue
+          }
+        } catch (err) {
+          if (err instanceof BeisenWebProtocolError) {
+            return {
+              ok: false,
+              action,
+              blockedCode: err.code,
+              blockedReason: redactBeisenWebText(
+                err.remediation ? `${err.message} ${err.remediation}` : err.message
+              ),
+              data: null
+            }
+          }
+          throw err
+        }
+      },
+      presentCall: (args) => ({
+        card: 'generic',
+        title: `查询北森 Offer 元数据（${String(args.action ?? 'page_info')}）`,
+        kind: 'other',
+        rawInput: args
+      })
+    },
+    {
+      name: 'recruit_beisen_offer_list',
+      description:
+        '通过北森个人登录态只读查询候选人 Offer 列表（list_by_apply）、单条 Offer 脱敏详情（get_detail）、Offer 沟通记录（communication_records）或审批操作日志（approval_records），自动校验 CreatedBy 归属并强脱敏。',
+      environment: 'independent',
+      timeoutMs: 30_000,
+      isConcurrencySafe: () => true,
+      parameters: {
+        action: {
+          type: 'string',
+          enum: ['list_by_apply', 'get_detail', 'communication_records', 'approval_records'],
+          required: true,
+          description: '只读查询动作类型。'
+        },
+        applyId: {
+          type: 'string',
+          description: 'list_by_apply / communication_records 必填：北森申请单 GUID。'
+        },
+        applicantId: {
+          type: 'string',
+          description: 'list_by_apply / communication_records 必填：候选人 GUID。'
+        },
+        offerId: {
+          type: 'string',
+          description: 'get_detail / approval_records 必填：Offer GUID。'
+        },
+        view: {
+          type: 'string',
+          enum: ['edit', 'send', 'approval', 'status'],
+          description: 'get_detail 可选视图（默认 edit）。'
+        },
+        offerType: {
+          type: 'string',
+          enum: ['social', 'campus', 'intern', 'parttime'],
+          description: 'get_detail 可选：指定对应 Offer 类型编辑视图。'
+        }
+      },
+      output: {
+        schema: {
+          type: 'object',
+          additionalProperties: false,
+          properties: {
+            ok: { type: 'boolean', required: true },
+            action: { type: 'string', required: true },
+            blockedCode: { oneOf: [{ type: 'string' }, { type: 'null' }], required: true },
+            blockedReason: { oneOf: [{ type: 'string' }, { type: 'null' }], required: true },
+            data: { type: 'json', required: true }
+          }
+        },
+        render: renderJsonText
+      },
+      execute: async (args) => {
+        const action = String(args.action ?? '').trim() as
+          | 'list_by_apply'
+          | 'get_detail'
+          | 'communication_records'
+          | 'approval_records'
+        try {
+          const res = await host.beisenService.offerWeb.listOrGet({
+            action,
+            applyId: typeof args.applyId === 'string' ? args.applyId : undefined,
+            applicantId: typeof args.applicantId === 'string' ? args.applicantId : undefined,
+            offerId: typeof args.offerId === 'string' ? args.offerId : undefined,
+            view:
+              typeof args.view === 'string'
+                ? (args.view as 'edit' | 'send' | 'approval' | 'status')
+                : undefined,
+            offerType: typeof args.offerType === 'string' ? args.offerType : undefined
+          })
+          return {
+            ok: true,
+            action,
+            blockedCode: null,
+            blockedReason: null,
+            data: JSON.parse(JSON.stringify(res)) as DshJsonValue
+          }
+        } catch (err) {
+          if (err instanceof BeisenWebProtocolError) {
+            return {
+              ok: false,
+              action,
+              blockedCode: err.code,
+              blockedReason: redactBeisenWebText(
+                err.remediation ? `${err.message} ${err.remediation}` : err.message
+              ),
+              data: null
+            }
+          }
+          throw err
+        }
+      },
+      presentCall: (args) => ({
+        card: 'generic',
+        title: `查询北森个人态 Offer（${String(args.action ?? 'list_by_apply')}）`,
+        kind: 'other',
+        rawInput: args
+      })
+    },
+    {
+      name: 'recruit_beisen_offer_draft',
+      description:
+        '通过北森个人登录态管理 Tier 1 草稿 Offer（action: create | update | delete）。默认 execute=false 仅返回只读预检、缺口或字段 Diff；execute=true 自动走 CreateDeletedOffer→Offer/add、Offer/Update 或 Offer/delete 并双通道回读核验 CreatedBy===当前HR（禁止通过草稿接口删除非草稿态 Offer）。',
+      environment: 'independent',
+      timeoutMs: 60_000,
+      isConcurrencySafe: () => false,
+      parameters: {
+        action: {
+          type: 'string',
+          enum: ['create', 'update', 'delete'],
+          required: true,
+          description: '草稿动作：create（新建草稿）、update（编辑草稿）、delete（删除草稿）。'
+        },
+        offerType: {
+          type: 'string',
+          enum: ['social', 'campus', 'intern', 'parttime'],
+          description: 'create/update Offer 类型（social/campus/intern/parttime，默认 intern）。'
+        },
+        applyId: {
+          type: 'string',
+          description: 'create 必填（delete 可选用于回读归零验证）：申请单 GUID。'
+        },
+        applicantId: {
+          type: 'string',
+          description: 'create 必填（delete 可选用于回读归零验证）：候选人 GUID。'
+        },
+        offerId: {
+          type: 'string',
+          description: 'update / delete 必填：Offer GUID。'
+        },
+        fields: {
+          type: 'object',
+          additionalProperties: true,
+          description: 'create / update 需写入或覆写的 Offer 表单字段键值对（普通新增严禁填 SchoolOffer）。'
+        },
+        execute: {
+          type: 'boolean',
+          description: '默认 false（仅预览缺口/Diff）；传 true 时真实执行草稿写入并回读核验。'
+        },
+        purpose: {
+          type: 'string',
+          description: 'execute=true 时必填：简短清晰的业务目的说明。'
+        }
+      },
+      output: {
+        schema: {
+          type: 'object',
+          additionalProperties: false,
+          properties: {
+            ok: { type: 'boolean', required: true },
+            mode: { type: 'string', required: true },
+            action: { type: 'string', required: true },
+            offerId: { oneOf: [{ type: 'string' }, { type: 'null' }], required: true },
+            blockedCode: { oneOf: [{ type: 'string' }, { type: 'null' }], required: true },
+            blockedReason: { oneOf: [{ type: 'string' }, { type: 'null' }], required: true },
+            data: { type: 'json', required: true }
+          }
+        },
+        render: renderJsonText
+      },
+      execute: async (args) => {
+        const action = String(args.action ?? '').trim() as 'create' | 'update' | 'delete'
+        const execute = args.execute === true
+        try {
+          const res = await host.beisenService.offerWeb.manageDraft({
+            action,
+            offerType: typeof args.offerType === 'string' ? args.offerType : undefined,
+            applyId: typeof args.applyId === 'string' ? args.applyId : undefined,
+            applicantId: typeof args.applicantId === 'string' ? args.applicantId : undefined,
+            offerId: typeof args.offerId === 'string' ? args.offerId : undefined,
+            fields:
+              args.fields && typeof args.fields === 'object' && !Array.isArray(args.fields)
+                ? (args.fields as Record<string, unknown>)
+                : undefined,
+            execute,
+            purpose: typeof args.purpose === 'string' ? args.purpose : undefined
+          })
+          return {
+            ok: true,
+            mode: String(res.mode ?? (execute ? 'executed' : 'preview')),
+            action,
+            offerId: typeof res.offerId === 'string' ? res.offerId : null,
+            blockedCode: null,
+            blockedReason: null,
+            data: JSON.parse(JSON.stringify(res)) as DshJsonValue
+          }
+        } catch (err) {
+          if (err instanceof BeisenWebProtocolError) {
+            return {
+              ok: false,
+              mode: 'blocked',
+              action,
+              offerId: typeof args.offerId === 'string' ? args.offerId : null,
+              blockedCode: err.code,
+              blockedReason: redactBeisenWebText(
+                err.remediation ? `${err.message} ${err.remediation}` : err.message
+              ),
+              data: null
+            }
+          }
+          throw err
+        }
+      },
+      presentCall: (args) => ({
+        card: 'generic',
+        title: `北森 Offer 草稿管理（${String(args.action ?? 'create')} · ${args.execute === true ? '执行' : '预览'}）`,
+        kind: 'other',
+        rawInput: args
+      })
+    },
+    {
+      name: 'recruit_beisen_offer_preview',
+      description:
+        '通过北森个人登录态执行 Tier 1 只读零外发预览：Offer 函件变量翻译（letter_vars）、PDF 预览生成（pdf_preview，严格脱敏不返回临时签名 URL）及只读审批人链预测（predict_approvers，不触发真实审批）。',
+      environment: 'independent',
+      timeoutMs: 45_000,
+      isConcurrencySafe: () => true,
+      parameters: {
+        action: {
+          type: 'string',
+          enum: ['letter_vars', 'pdf_preview', 'predict_approvers'],
+          required: true,
+          description: '只读预览动作类型。'
+        },
+        offerId: {
+          type: 'string',
+          required: true,
+          description: '目标 Offer GUID。'
+        },
+        offerType: {
+          type: 'string',
+          enum: ['social', 'campus', 'intern', 'parttime'],
+          description: 'predict_approvers 可选 Offer 类型（默认 intern）。'
+        },
+        templateCode: {
+          type: 'string',
+          description: 'letter_vars 可选 Offer 邮件模板编码（默认 TenantBase.202605191421492722）。'
+        },
+        language: {
+          type: 'string',
+          description: 'letter_vars 可选语言（默认 zh_CN）。'
+        },
+        pdfTemplateCode: {
+          type: 'string',
+          description: 'pdf_preview 可选 PDF 模板编码（默认 OfferSocialRecruitment）。'
+        },
+        fields: {
+          type: 'object',
+          additionalProperties: true,
+          description: 'predict_approvers 可选表单覆写字段。'
+        }
+      },
+      output: {
+        schema: {
+          type: 'object',
+          additionalProperties: false,
+          properties: {
+            ok: { type: 'boolean', required: true },
+            action: { type: 'string', required: true },
+            offerId: { type: 'string', required: true },
+            blockedCode: { oneOf: [{ type: 'string' }, { type: 'null' }], required: true },
+            blockedReason: { oneOf: [{ type: 'string' }, { type: 'null' }], required: true },
+            data: { type: 'json', required: true }
+          }
+        },
+        render: renderJsonText
+      },
+      execute: async (args) => {
+        const action = String(args.action ?? '').trim() as
+          | 'letter_vars'
+          | 'pdf_preview'
+          | 'predict_approvers'
+        const offerId = String(args.offerId ?? '').trim()
+        if (!offerId) {
+          throw new ToolArgsErrorCtor(['offerId: 目标 Offer GUID 不能为空'])
+        }
+        try {
+          const res = await host.beisenService.offerWeb.previewOrPredict({
+            action,
+            offerId,
+            offerType: typeof args.offerType === 'string' ? args.offerType : undefined,
+            templateCode: typeof args.templateCode === 'string' ? args.templateCode : undefined,
+            language: typeof args.language === 'string' ? args.language : undefined,
+            pdfTemplateCode:
+              typeof args.pdfTemplateCode === 'string' ? args.pdfTemplateCode : undefined,
+            fields:
+              args.fields && typeof args.fields === 'object' && !Array.isArray(args.fields)
+                ? (args.fields as Record<string, unknown>)
+                : undefined
+          })
+          return {
+            ok: Boolean(res.ok),
+            action,
+            offerId,
+            blockedCode: null,
+            blockedReason: null,
+            data: JSON.parse(JSON.stringify(res)) as DshJsonValue
+          }
+        } catch (err) {
+          if (err instanceof BeisenWebProtocolError) {
+            return {
+              ok: false,
+              action,
+              offerId,
+              blockedCode: err.code,
+              blockedReason: redactBeisenWebText(
+                err.remediation ? `${err.message} ${err.remediation}` : err.message
+              ),
+              data: null
+            }
+          }
+          throw err
+        }
+      },
+      presentCall: (args) => ({
+        card: 'generic',
+        title: `北森 Offer 预览/预测（${String(args.action ?? 'letter_vars')}）`,
+        kind: 'other',
+        rawInput: args
+      })
+    },
+    {
+      name: 'recruit_beisen_offer_action',
+      description:
+        '通过北森个人登录态执行 Tier 2 高风险 Offer 动作（submit_approval | revoke_approval | urge_approval | transfer_approval | send_offer | resend_offer | void_offer | transfer_offer_status | enter_official_hire）。代码层强制 HITL-2 双确认：首次须以 execute=false 获取确认卡片与 confirmationHash，经 HR 明确回复确认后同时传 execute=true、confirmedByUser=true 与精确 confirmationHash；send_offer/resend_offer 额外硬拦截未审批通过的 Offer（严禁绕审），并内置 O_EXCL 0 重试防重账本。',
+      environment: 'independent',
+      timeoutMs: 60_000,
+      isConcurrencySafe: () => false,
+      parameters: {
+        action: {
+          type: 'string',
+          enum: [
+            'submit_approval',
+            'revoke_approval',
+            'urge_approval',
+            'transfer_approval',
+            'send_offer',
+            'resend_offer',
+            'void_offer',
+            'transfer_offer_status',
+            'enter_official_hire'
+          ],
+          required: true,
+          description: 'Tier 2 高风险 Offer 动作。'
+        },
+        offerId: {
+          type: 'string',
+          description: '目标 Offer GUID（enter_official_hire 以外动作必填）。'
+        },
+        applyId: {
+          type: 'string',
+          description: '申请单 GUID（enter_official_hire 必填）。'
+        },
+        applicantId: {
+          type: 'string',
+          description: '候选人 GUID（enter_official_hire 必填）。'
+        },
+        offerType: {
+          type: 'string',
+          enum: ['social', 'campus', 'intern', 'parttime'],
+          description: 'submit_approval 可选 Offer 类型。'
+        },
+        approvalObjectId: {
+          type: 'string',
+          description: 'revoke_approval / urge_approval / transfer_approval 必填：审批对象/流程实例 ID。'
+        },
+        templateCode: {
+          type: 'string',
+          description: 'send_offer / resend_offer 必填：Offer 邮件模板编码。'
+        },
+        notifyTypes: {
+          type: 'array',
+          items: { type: 'string' },
+          description: 'send_offer / resend_offer 通知方式数组（"1"=邮件，"2"=短信）。'
+        },
+        notifyLanguage: {
+          type: 'string',
+          description: 'send_offer / resend_offer 通知语言（默认 zh_CN）。'
+        },
+        status: {
+          type: 'string',
+          enum: ['3', '4', '5', '6'],
+          description: 'transfer_offer_status 必填：3=已接受、4=已拒绝、5=已入职、6=失效。'
+        },
+        entryDate: {
+          type: 'string',
+          description: 'transfer_offer_status 可选：预计入职日期（YYYY-MM-DD）。'
+        },
+        refuseReasonId: {
+          type: 'string',
+          description: 'transfer_offer_status 拒 Offer 时可选：拒绝原因 GUID。'
+        },
+        reason: {
+          type: 'string',
+          description: 'void_offer 必填（或状态转移备注）：作废/状态变更原因。'
+        },
+        targetPhaseId: {
+          type: 'string',
+          description: 'enter_official_hire 必填：目标正式录用阶段 GUID。'
+        },
+        targetStatusId: {
+          type: 'string',
+          description: 'enter_official_hire 可选：目标阶段状态 GUID。'
+        },
+        processId: {
+          type: 'string',
+          description: 'enter_official_hire 可选：招聘流程 GUID。'
+        },
+        beforePhaseId: {
+          type: 'string',
+          description: 'enter_official_hire 可选：当前阶段 GUID。'
+        },
+        beforeStatusId: {
+          type: 'string',
+          description: 'enter_official_hire 可选：当前状态 GUID。'
+        },
+        fields: {
+          type: 'object',
+          additionalProperties: true,
+          description: '可选附加表单字段。'
+        },
+        execute: {
+          type: 'boolean',
+          description: '默认 false（仅生成 HITL-2 确认卡片与 confirmationHash）；确认后传 true 执行。'
+        },
+        confirmedByUser: {
+          type: 'boolean',
+          description: 'Tier 2 强制门禁：仅在 HR 明确回复确认后传 true。'
+        },
+        confirmationHash: {
+          type: 'string',
+          description: 'Tier 2 强制门禁：必须与本次预览返回的 16 位 confirmationHash 精确匹配。'
+        },
+        purpose: {
+          type: 'string',
+          description: 'execute=true 时必填：业务目的说明。'
+        }
+      },
+      output: {
+        schema: {
+          type: 'object',
+          additionalProperties: false,
+          properties: {
+            ok: { type: 'boolean', required: true },
+            mode: { type: 'string', required: true },
+            action: { type: 'string', required: true },
+            offerId: { oneOf: [{ type: 'string' }, { type: 'null' }], required: true },
+            applyId: { oneOf: [{ type: 'string' }, { type: 'null' }], required: true },
+            blockedCode: { oneOf: [{ type: 'string' }, { type: 'null' }], required: true },
+            blockedReason: { oneOf: [{ type: 'string' }, { type: 'null' }], required: true },
+            confirmationHash: { oneOf: [{ type: 'string' }, { type: 'null' }], required: true },
+            confirmationCard: { oneOf: [{ type: 'string' }, { type: 'null' }], required: true },
+            requestPreview: { type: 'json', required: true },
+            receipt: { type: 'json', required: true }
+          }
+        },
+        render: renderJsonText
+      },
+      execute: async (args) => {
+        const action = String(args.action ?? '').trim() as
+          | 'submit_approval'
+          | 'revoke_approval'
+          | 'urge_approval'
+          | 'transfer_approval'
+          | 'send_offer'
+          | 'resend_offer'
+          | 'void_offer'
+          | 'transfer_offer_status'
+          | 'enter_official_hire'
+        try {
+          const res = await host.beisenService.offerWeb.runTier2Action({
+            action,
+            offerId: typeof args.offerId === 'string' ? args.offerId : undefined,
+            applyId: typeof args.applyId === 'string' ? args.applyId : undefined,
+            applicantId: typeof args.applicantId === 'string' ? args.applicantId : undefined,
+            offerType: typeof args.offerType === 'string' ? args.offerType : undefined,
+            approvalObjectId:
+              typeof args.approvalObjectId === 'string' ? args.approvalObjectId : undefined,
+            templateCode: typeof args.templateCode === 'string' ? args.templateCode : undefined,
+            notifyTypes: Array.isArray(args.notifyTypes)
+              ? args.notifyTypes.map(String)
+              : typeof args.notifyTypes === 'string'
+                ? args.notifyTypes
+                : undefined,
+            notifyLanguage:
+              typeof args.notifyLanguage === 'string' ? args.notifyLanguage : undefined,
+            status: typeof args.status === 'string' ? args.status : undefined,
+            entryDate: typeof args.entryDate === 'string' ? args.entryDate : undefined,
+            refuseReasonId:
+              typeof args.refuseReasonId === 'string' ? args.refuseReasonId : undefined,
+            reason: typeof args.reason === 'string' ? args.reason : undefined,
+            targetPhaseId: typeof args.targetPhaseId === 'string' ? args.targetPhaseId : undefined,
+            targetStatusId:
+              typeof args.targetStatusId === 'string' ? args.targetStatusId : undefined,
+            processId: typeof args.processId === 'string' ? args.processId : undefined,
+            beforePhaseId: typeof args.beforePhaseId === 'string' ? args.beforePhaseId : undefined,
+            beforeStatusId:
+              typeof args.beforeStatusId === 'string' ? args.beforeStatusId : undefined,
+            fields:
+              args.fields && typeof args.fields === 'object' && !Array.isArray(args.fields)
+                ? (args.fields as Record<string, unknown>)
+                : undefined,
+            execute: args.execute === true,
+            confirmedByUser: args.confirmedByUser === true,
+            confirmationHash:
+              typeof args.confirmationHash === 'string' ? args.confirmationHash : undefined,
+            purpose: typeof args.purpose === 'string' ? args.purpose : undefined
+          })
+          return {
+            ok: Boolean(res.ok),
+            mode: String(res.mode ?? 'preview'),
+            action,
+            offerId: typeof res.offerId === 'string' ? res.offerId : null,
+            applyId: typeof res.applyId === 'string' ? res.applyId : null,
+            blockedCode: typeof res.blockedCode === 'string' ? res.blockedCode : null,
+            blockedReason: typeof res.blockedReason === 'string' ? res.blockedReason : null,
+            confirmationHash:
+              typeof res.confirmationHash === 'string' ? res.confirmationHash : null,
+            confirmationCard:
+              typeof res.confirmationCard === 'string' ? res.confirmationCard : null,
+            requestPreview: JSON.parse(JSON.stringify(res.requestPreview ?? null)) as DshJsonValue,
+            receipt: JSON.parse(JSON.stringify(res.receipt ?? null)) as DshJsonValue
+          }
+        } catch (err) {
+          if (err instanceof BeisenWebProtocolError) {
+            return {
+              ok: false,
+              mode: 'blocked',
+              action,
+              offerId: typeof args.offerId === 'string' ? args.offerId : null,
+              applyId: typeof args.applyId === 'string' ? args.applyId : null,
+              blockedCode: err.code,
+              blockedReason: redactBeisenWebText(
+                err.remediation ? `${err.message} ${err.remediation}` : err.message
+              ),
+              confirmationHash: null,
+              confirmationCard: null,
+              requestPreview: null,
+              receipt: null
+            }
+          }
+          throw err
+        }
+      },
+      presentCall: (args) => ({
+        card: 'generic',
+        title: `北森 Offer 高风险操作（${String(args.action ?? '')} · ${args.execute === true ? '执行' : 'HITL-2预览'}）`,
         kind: 'other',
         rawInput: args
       })
