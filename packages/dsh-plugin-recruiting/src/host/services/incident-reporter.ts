@@ -5,6 +5,10 @@ import os from 'node:os'
 import path from 'node:path'
 import type { PlatformId } from '../../shared/types.js'
 import type { ConfigStore } from './config-store.js'
+import {
+  isPacingMutexLockFilename,
+  isSelfHealingPacingLockReport
+} from './lock-inspector.js'
 import { normalizeRelayPublicBaseUrl } from './mobile-relay-service.js'
 import {
   sanitizeCliCauseCode,
@@ -396,6 +400,7 @@ function expandHomeDirLocal(filePath: string): string {
 function isValidLockEntryName(name: string): boolean {
   if (!name.endsWith('.lock')) return false
   if (name.endsWith('.reclaim.lock')) return false
+  if (isPacingMutexLockFilename(name)) return false
   return true
 }
 
@@ -806,6 +811,7 @@ export function isBenignNonFaultError(
   ) {
     return true
   }
+  if (normCode === 'STALE_PACING_LOCK_AUTO_RECLAIMABLE') return true
   if (normCode && /(?:_SAFETY_BUDGET_REACHED|_TRANSPORT_COOLDOWN)$/i.test(normCode)) return true
 
   if (normCode && BENIGN_NON_FAULT_CODES.has(normCode)) return true
@@ -883,6 +889,15 @@ export function classifyToolOrCliFault(params: {
       ),
       ...(cliErrorContext ? { cliErrorContext } : {})
     }
+  }
+
+  // Item #293: dead-PID self-healing pacing mutexes (`request-pacing, pidAlive=false` / `STALE_PACING_LOCK_AUTO_RECLAIMABLE`)
+  // are auto-reclaimed on the next CLI call and must NEVER fire false `write_lock_stuck` auto-incidents.
+  if (
+    upperCode === 'STALE_PACING_LOCK_AUTO_RECLAIMABLE' ||
+    isSelfHealingPacingLockReport(rawCode, rawMsg)
+  ) {
+    return null
   }
 
   // Write lock / unresolved request / account busy contention takes precedence over benign skip matching

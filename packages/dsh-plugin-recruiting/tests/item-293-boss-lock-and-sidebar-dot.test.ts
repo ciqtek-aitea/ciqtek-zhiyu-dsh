@@ -11,6 +11,12 @@ import {
 } from '../src/client/lib/bots-panel-bridge.js'
 import { createRecruitingHostPlugin } from '../src/host/index.js'
 import { ConfigStore } from '../src/host/services/config-store.js'
+import { runRecruitingDiagnostics } from '../src/host/services/diagnostics.js'
+import {
+  classifyToolOrCliFault,
+  IncidentReporter,
+  isBenignNonFaultError
+} from '../src/host/services/incident-reporter.js'
 import {
   inspectSlotLocksAndIntents,
   isPacingMutexLockFilename,
@@ -20,6 +26,8 @@ import {
   AUTO_MARK_READ_PACING_MAX_TIMEOUT_MS,
   DEFAULT_AUTO_MARK_READ_TIMEOUT_MS,
   NodeCliRunner,
+  parseLiepinDoctorData,
+  parsePacingProgressLine,
   type CommandExecutor
 } from '../src/host/services/node-cli-runner.js'
 import { SpecialistBlockerWatcher } from '../src/host/services/specialist-blocker-watcher.js'
@@ -606,5 +614,176 @@ describe('Item #293 P1: Left sidebar platform dot reflects active write-lock, st
     )
     expect(multiTooltip).toContain('主号HR(残留写锁)')
     expect(multiTooltip).toContain('副号HR(在线)')
+  })
+})
+
+describe('Item #293 Phase 2C: cross-repo contract parity with recruiting-skills @ f779e8874ce2', () => {
+  it('handles Phase 2A boss doctor warnings (STALE_PACING_LOCK_AUTO_RECLAIMABLE) + locks list with 0 false incidents or diagnostics failures', async () => {
+    const root = await makeTempDir('dsh-293-phase2c-doctor-')
+    const stateRoot = path.join(root, 'state')
+    const skillsDir = path.join(root, 'skills')
+    await fs.mkdir(path.join(skillsDir, 'packages', 'liepin', 'bin'), { recursive: true })
+    await fs.writeFile(path.join(skillsDir, 'packages', 'liepin', 'bin', 'recruit-liepin.mjs'), '// mock\n')
+
+    // 1. Place an aged (>5 min) dead .last-request.json.lock in boss-operations/account-sessions/
+    const bossSessions = path.join(stateRoot, 'boss-operations', 'account-sessions')
+    const pacingLockPath = path.join(bossSessions, `${'9'.repeat(64)}.last-request.json.lock`)
+    await writeJson(pacingLockPath, {
+      pid: 84528,
+      hostname: 'test-host',
+      token: 'tok-stale',
+      startedAt: '2026-12-14T05:00:00.000Z'
+    })
+    const oldDate = new Date(Date.now() - 10 * 60_000)
+    await fs.utimes(pacingLockPath, oldDate, oldDate)
+
+    // 2. IncidentReporter must ignore .last-request.json.lock (0 staleLockFiles, 0 write_lock_stuck auto-incidents)
+    const posted: Array<Record<string, unknown>> = []
+    const cfgStore = new ConfigStore({ hrWorkspace: path.join(root, 'ws'), platformStateRoot: stateRoot })
+    const reporter = new IncidentReporter({
+      configStore: cfgStore,
+      workbenchDir: path.join(root, 'wb'),
+      platformStateRoot: stateRoot,
+      isPidAlive: () => false,
+      staleLockThresholdMs: 60_000,
+      fetchImpl: (async (_url: unknown, init?: { body?: string }) => {
+        if (init?.body) posted.push(JSON.parse(init.body) as Record<string, unknown>)
+        return new Response(JSON.stringify({ ok: true, id: 'inc-1' }), { status: 200 })
+      }) as typeof globalThis.fetch
+    })
+    await reporter.scanOnce()
+    const diagSnap = await reporter.collectSanitizedDiagnostics()
+    expect(diagSnap.lockCounts.boss).toBe(0)
+    expect(diagSnap.lockPresence.boss).toBe(false)
+    expect(posted).toHaveLength(0)
+
+    // 3. classifyToolOrCliFault & isBenignNonFaultError must suppress STALE_PACING_LOCK_AUTO_RECLAIMABLE and dead request-pacing reports
+    expect(isBenignNonFaultError('STALE_PACING_LOCK_AUTO_RECLAIMABLE', 'auto reclaimable')).toBe(true)
+    expect(
+      classifyToolOrCliFault({
+        platform: 'boss',
+        errorCode: 'STALE_PACING_LOCK_AUTO_RECLAIMABLE',
+        errorMessage: '检测到 1 个已退出进程的节流锁（request-pacing, pid=84528, pidAlive=false）'
+      })
+    ).toBeNull()
+    expect(
+      classifyToolOrCliFault({
+        platform: 'boss',
+        errorCode: 'ACCOUNT_LOCK_PRESENT',
+        errorMessage: '存在 1 个活动或未清理的锁（request-pacing, pidAlive=false）'
+      })
+    ).toBeNull()
+
+    // 4. parseLiepinDoctorData preserves Phase 2A doctor warnings separately from issues (issues stays empty!)
+    const bossDoctorPayload = {
+      ok: true,
+      status: 'succeeded',
+      command: 'doctor',
+      data: {
+        workspace: { configured: true, workspaceId: 'ws-boss', configFile: '/tmp/ws/config.json' },
+        account: { bound: true, expectedUserId: '10001' },
+        session: { present: true, file: '/tmp/session.json' },
+        locks: [
+          {
+            kind: 'request-pacing',
+            file: pacingLockPath,
+            pid: 84528,
+            alive: false
+          }
+        ],
+        unresolvedRequests: [],
+        ready: true,
+        issues: [],
+        warnings: [
+          {
+            code: 'STALE_PACING_LOCK_AUTO_RECLAIMABLE',
+            message:
+              '检测到 1 个已退出进程的节流锁（request-pacing, pid=84528, pidAlive=false），无未决外部写入；下次请求将自动回收，不阻塞写操作',
+            kind: 'request-pacing',
+            pid: 84528,
+            pidAlive: false,
+            autoReclaimable: true,
+            count: 1
+          }
+        ]
+      }
+    }
+    const parsedDoctor = parseLiepinDoctorData(bossDoctorPayload)
+    expect(parsedDoctor.ready).toBe(true)
+    expect(parsedDoctor.issues).toHaveLength(0)
+    expect(parsedDoctor.warnings).toHaveLength(1)
+    expect(parsedDoctor.warnings?.[0]).toMatchObject({
+      code: 'STALE_PACING_LOCK_AUTO_RECLAIMABLE',
+      kind: 'request-pacing',
+      pid: 84528,
+      pidAlive: false,
+      autoReclaimable: true,
+      count: 1
+    })
+
+    // 5. runRecruitingDiagnostics passes BOSS cleanly when doctor returns STALE_PACING_LOCK_AUTO_RECLAIMABLE + dead pacing lock in data.locks
+    const plugin = createRecruitingHostPlugin({
+      hrWorkspace: path.join(root, 'ws'),
+      recruitingSkillsPath: skillsDir,
+      platformStateRoot: stateRoot,
+      liepinSessionPath: path.join(stateRoot, 'liepin-operations', 'session.json'),
+      secretStoreOptions: { mode: 'memory' },
+      cliExecutor: async ({ args }) => {
+        if (args.includes('doctor')) {
+          return { exitCode: 0, stdout: JSON.stringify(bossDoctorPayload), stderr: '' }
+        }
+        return { exitCode: 0, stdout: JSON.stringify({ ok: true, data: {} }), stderr: '' }
+      }
+    })
+    const diag = await runRecruitingDiagnostics({
+      configStore: plugin.configStore,
+      zhiyuClient: plugin.zhiyuClient,
+      channelCoordinator: plugin.coordinator,
+      cliRunner: plugin.cliRunner,
+      executor: async () => ({ exitCode: 0, stdout: 'v24.14.1\n', stderr: '' })
+    })
+    const bossDiag = diag.items.find((i) => i.id === 'boss')
+    expect(bossDiag?.status).toBe('pass')
+    plugin.dispose()
+  })
+
+  it('parses exact BOSS and Zhilian request_pacing stderr progress JSON emitted by recruiting-skills', () => {
+    const bossLine = JSON.stringify({
+      event: 'progress',
+      kind: 'request_pacing',
+      platform: 'boss',
+      action: 'mark-read',
+      waitMs: 7420,
+      plannedMs: 8000,
+      phase: 'before_http',
+      at: '2026-12-14T13:10:00.000Z'
+    })
+    const zhilianLine = JSON.stringify({
+      event: 'progress',
+      kind: 'request_pacing',
+      platform: 'zhilian',
+      action: null,
+      waitMs: 2150,
+      plannedMs: 2500,
+      phase: 'before_http',
+      at: '2026-12-14T13:10:01.000Z'
+    })
+
+    expect(parsePacingProgressLine(bossLine)).toEqual({
+      kind: 'request_pacing',
+      platform: 'boss',
+      action: 'mark-read',
+      waitMs: 7420,
+      plannedMs: 8000,
+      phase: 'before_http'
+    })
+    expect(parsePacingProgressLine(zhilianLine)).toEqual({
+      kind: 'request_pacing',
+      platform: 'zhilian',
+      action: null,
+      waitMs: 2150,
+      plannedMs: 2500,
+      phase: 'before_http'
+    })
   })
 })

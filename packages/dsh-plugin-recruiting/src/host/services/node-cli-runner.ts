@@ -663,6 +663,16 @@ export interface LiepinDoctorIssue {
   nextAction?: string | null
 }
 
+export interface LiepinDoctorWarning {
+  code: string
+  message: string
+  kind?: string | null
+  pid?: number | null
+  pidAlive?: boolean | null
+  autoReclaimable?: boolean
+  count?: number | null
+}
+
 export interface LiepinAccountHoldInfo {
   code: string | null
   message?: string | null
@@ -691,6 +701,7 @@ export interface LiepinDoctorData {
   platformStop?: LiepinPlatformStopInfo | null
   ready: boolean
   issues: LiepinDoctorIssue[]
+  warnings?: LiepinDoctorWarning[]
   raw: Record<string, unknown> | null
 }
 
@@ -1027,6 +1038,25 @@ export function parseLiepinDoctorData(payload: Record<string, unknown> | null): 
     }
   }
 
+  const rawWarnings = Array.isArray(raw?.warnings) ? raw.warnings : []
+  const warnings: LiepinDoctorWarning[] = []
+  for (const item of rawWarnings) {
+    if (item && typeof item === 'object' && !Array.isArray(item)) {
+      const obj = item as Record<string, unknown>
+      if (typeof obj.code === 'string' && obj.code.trim()) {
+        warnings.push({
+          code: obj.code.trim(),
+          message: typeof obj.message === 'string' ? obj.message : obj.code.trim(),
+          kind: typeof obj.kind === 'string' ? obj.kind : null,
+          pid: typeof obj.pid === 'number' && Number.isInteger(obj.pid) ? obj.pid : null,
+          pidAlive: typeof obj.pidAlive === 'boolean' ? obj.pidAlive : null,
+          autoReclaimable: obj.autoReclaimable === true,
+          count: typeof obj.count === 'number' && Number.isInteger(obj.count) ? obj.count : null
+        })
+      }
+    }
+  }
+
   const rawHold =
     accObj?.hold && typeof accObj.hold === 'object' && !Array.isArray(accObj.hold)
       ? (accObj.hold as Record<string, unknown>)
@@ -1070,6 +1100,7 @@ export function parseLiepinDoctorData(payload: Record<string, unknown> | null): 
     platformStop,
     ready: Boolean(raw?.ready),
     issues,
+    ...(warnings.length > 0 ? { warnings } : {}),
     raw: raw ?? null
   }
 }
