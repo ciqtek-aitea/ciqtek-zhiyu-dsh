@@ -109,6 +109,9 @@ function formatUpstreamDiagnosticChips(
   if (details.hasSecInterceptHeader === true) {
     chips.push({ label: '安全拦截头', value: '命中' })
   }
+  if (Array.isArray(details.setCookieNames) && details.setCookieNames.length > 0) {
+    chips.push({ label: 'Set-Cookie 键', value: details.setCookieNames.join(', ') })
+  }
   if (details.businessMsgSnippet) {
     chips.push({ label: '上游提示', value: details.businessMsgSnippet })
   }

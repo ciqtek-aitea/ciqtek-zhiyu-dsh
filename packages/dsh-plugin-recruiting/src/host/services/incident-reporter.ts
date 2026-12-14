@@ -797,6 +797,16 @@ export function isBenignNonFaultError(
     .trim()
     .toLowerCase()
   if (normScope === 'candidate_session' || normScope === 'candidate_item') return true
+  if (errorMeta?.isSafetyCooldown === true) return true
+  if (
+    details &&
+    typeof details === 'object' &&
+    !Array.isArray(details) &&
+    (details as Record<string, unknown>).isSafetyCooldown === true
+  ) {
+    return true
+  }
+  if (normCode && /(?:_SAFETY_BUDGET_REACHED|_TRANSPORT_COOLDOWN)$/i.test(normCode)) return true
 
   if (normCode && BENIGN_NON_FAULT_CODES.has(normCode)) return true
   if (BENIGN_NON_FAULT_RE.test(normCode) || /\b404\b/.test(normCode)) return true

@@ -36,7 +36,9 @@ import {
   HUMAN_LIKE_ACTION_PACING_DEFAULT,
   isProtectiveCooldownCode,
   LIEPIN_AUTO_MARK_READ_MAX_TIMEOUT_MS,
+  LIEPIN_PACING_ACTIONS,
   NodeCliRunner,
+  parsePacingProgressLine,
   upgradeLegacyWorkspaceActionPacing,
   type AutoMarkReadOutcome,
   type CliExecutionResult,
@@ -524,7 +526,12 @@ describe('Item #290 Phase 2B: Systemic Anti-Ban Hardening', () => {
         greet: { mode: 'random', minMs: 35_000, maxMs: 70_000 },
         'job-online': { mode: 'random', minMs: 30_000, maxMs: 60_000 }
       })
-      expect(builtByAction.greet).toEqual({ mode: 'random', minMs: 35_000, maxMs: 70_000 })
+      expect(builtByAction.greet).toEqual({
+        mode: 'random',
+        minMs: 35_000,
+        maxMs: 70_000,
+        serial: true
+      })
       expect(builtByAction['job-online']).toBeUndefined()
       expect(builtByAction['request-attachment']).toEqual(
         HUMAN_LIKE_ACTION_PACING_DEFAULT.byAction['request-attachment']
@@ -569,11 +576,17 @@ describe('Item #290 Phase 2B: Systemic Anti-Ban Hardening', () => {
         }
       }
       expect(after.pacing.actionPacing.byAction).toBeUndefined()
-      expect(after.pacing.byAction.greet).toEqual({ mode: 'random', minMs: 38_000, maxMs: 72_000 })
+      expect(after.pacing.byAction.greet).toEqual({
+        mode: 'random',
+        minMs: 38_000,
+        maxMs: 72_000,
+        serial: true
+      })
       expect(after.pacing.byAction['request-attachment']).toEqual({
         mode: 'random',
         minMs: 28_000,
-        maxMs: 58_000
+        maxMs: 58_000,
+        serial: true
       })
       expect(after.pacing.byAction['illegal-key']).toBeUndefined()
       expect(after.pacing.byAction.send).toEqual(HUMAN_LIKE_ACTION_PACING_DEFAULT.byAction.send)
@@ -767,6 +780,343 @@ describe('Item #290 Phase 2B: Systemic Anti-Ban Hardening', () => {
         createElement(ChannelBrowserTab, { apiClient: dummyClient, singlePlatform: 'boss' })
       )
       expect(html).not.toContain('<webview')
+    })
+  })
+
+  describe('Phase 2C Cross-Repo Contract Parity (recruiting-skills @ ce23b007022a)', () => {
+    it('parses Liepin sub_request_pacing and post_clear_cooldown stderr progress events for timeout renewal', () => {
+      const subReq = parsePacingProgressLine(
+        JSON.stringify({
+          event: 'progress',
+          kind: 'sub_request_pacing',
+          waitMs: 2800,
+          plannedMs: 2800,
+          action: 'resume',
+          phase: 'between_http'
+        })
+      )
+      expect(subReq).toMatchObject({
+        kind: 'sub_request_pacing',
+        waitMs: 2800,
+        plannedMs: 2800,
+        action: 'resume',
+        phase: 'between_http'
+      })
+
+      const postClear = parsePacingProgressLine(
+        JSON.stringify({
+          event: 'progress',
+          kind: 'post_clear_cooldown',
+          waitMs: 18_500,
+          plannedMs: 18_500,
+          action: 'whoami',
+          phase: 'before_http'
+        })
+      )
+      expect(postClear).toMatchObject({
+        kind: 'post_clear_cooldown',
+        waitMs: 18_500,
+        plannedMs: 18_500,
+        action: 'whoami',
+        phase: 'before_http'
+      })
+    })
+
+    it('validates upgraded and migrated Liepin pacing.byAction 1:1 against workspace-contract.schema.json (serial: true + legal action keys)', async () => {
+      // Every entry in LIEPIN_PACING_ACTIONS must be in the bundled Liepin workspace-contract.schema.json whitelist (no illegal "favorite")
+      expect((LIEPIN_PACING_ACTIONS as ReadonlySet<string>).has('favorite')).toBe(false)
+      expect((LIEPIN_PACING_ACTIONS as ReadonlySet<string>).has('favorite-groups')).toBe(true)
+      expect((LIEPIN_PACING_ACTIONS as ReadonlySet<string>).has('favorite-add')).toBe(true)
+      expect((LIEPIN_PACING_ACTIONS as ReadonlySet<string>).has('favorite-remove')).toBe(true)
+
+      const dir = await makeTempDir('dsh-290-schema-parity-')
+      const cfgPath = path.join(dir, '招聘配置', 'liepin', '当前配置.json')
+      await fs.mkdir(path.dirname(cfgPath), { recursive: true })
+      await fs.writeFile(
+        cfgPath,
+        JSON.stringify(
+          {
+            schemaVersion: 1,
+            platform: 'liepin',
+            workspaceId: 'ws-290-schema',
+            account: { expectedUserId: 'u-1', companyId: 'c-1', imId: 'im-1' },
+            positions: [],
+            budgets: { view: 10, greet: 10, send: 10, request: 10, collect: 10 },
+            authorization: null,
+            paths: {
+              dataRoot: '招聘档案/liepin',
+              downloads: '招聘档案/liepin/原件',
+              reports: '招聘档案/liepin/报告'
+            },
+            sessionCache: path.join(dir, 'liepin-session.json'),
+            pacing: {
+              actionPacing: {
+                mode: 'fixed',
+                intervalMs: 15000,
+                byAction: {
+                  greet: { mode: 'random', minMs: 42000, maxMs: 78000 },
+                  favorite: { mode: 'random', minMs: 20000, maxMs: 40000 }
+                }
+              }
+            }
+          },
+          null,
+          2
+        ),
+        'utf8'
+      )
+
+      const res = await upgradeLegacyWorkspaceActionPacing(dir, 'liepin')
+      expect(res.upgraded).toBe(true)
+      const upgraded = JSON.parse(await fs.readFile(cfgPath, 'utf8')) as {
+        pacing: {
+          actionPacing: Record<string, unknown>
+          byAction: Record<string, Record<string, unknown>>
+        }
+      }
+      expect(upgraded.pacing.actionPacing.serial).toBe(true)
+      expect(upgraded.pacing.actionPacing.byAction).toBeUndefined()
+      expect(upgraded.pacing.byAction.favorite).toBeUndefined()
+      expect(upgraded.pacing.byAction.greet).toEqual({
+        mode: 'random',
+        minMs: 42000,
+        maxMs: 78000,
+        serial: true
+      })
+
+      // Load real bundled workspace-contract.schema.json & runtime readWorkspace/checkWorkspace when bundled vendor exists
+      const schemaPath = path.resolve(
+        process.cwd(),
+        'vendor/recruiting-skills/packages/liepin/schemas/workspace-contract.schema.json'
+      )
+      const hasBundledSchema = await fs
+        .access(schemaPath)
+        .then(() => true)
+        .catch(() => false)
+      if (hasBundledSchema) {
+        const schema = JSON.parse(await fs.readFile(schemaPath, 'utf8')) as {
+          properties: {
+            pacing: {
+              properties: {
+                byAction: {
+                  propertyNames: { enum: string[] }
+                }
+              }
+            }
+          }
+        }
+        const allowedSchemaActions = new Set(
+          schema.properties.pacing.properties.byAction.propertyNames.enum
+        )
+        for (const action of LIEPIN_PACING_ACTIONS) {
+          expect(allowedSchemaActions.has(action)).toBe(true)
+        }
+        for (const [action, rule] of Object.entries(upgraded.pacing.byAction)) {
+          expect(allowedSchemaActions.has(action)).toBe(true)
+          expect(rule.mode).toBe('random')
+          expect(rule.serial).toBe(true)
+          expect(typeof rule.minMs).toBe('number')
+          expect(typeof rule.maxMs).toBe('number')
+        }
+        const workspaceModPath = path.resolve(
+          process.cwd(),
+          'vendor/recruiting-skills/packages/liepin/scripts/workspace.mjs'
+        )
+        const wsMod = (await import(workspaceModPath)) as {
+          readWorkspace: (opts: { root: string }) => Promise<Record<string, unknown>>
+          checkWorkspace: (opts: { root: string }) => Promise<{
+            platform: string
+            pacing: { byAction: Record<string, unknown> }
+          }>
+        }
+        const loadedCfg = await wsMod.readWorkspace({ root: dir })
+        expect(loadedCfg.platform).toBe('liepin')
+        const checked = await wsMod.checkWorkspace({ root: dir })
+        expect(checked.platform).toBe('liepin')
+        expect(checked.pacing.byAction.greet).toBeTruthy()
+        expect(checked.pacing.byAction.favorite).toBeUndefined()
+      } else {
+        for (const rule of Object.values(upgraded.pacing.byAction)) {
+          expect(rule.mode).toBe('random')
+          expect(rule.serial).toBe(true)
+          expect(typeof rule.minMs).toBe('number')
+          expect(typeof rule.maxMs).toBe('number')
+        }
+      }
+    })
+
+    it('extracts full envelope details (setCookieNames, non-numeric flag, safety budget telemetry) and hold.diagnostics parity', async () => {
+      // 1. LIEPIN_REJECTED envelope with setCookieNames & boolean/string flag
+      const rejectedPayload = {
+        ok: false,
+        status: 'failed',
+        error: {
+          code: 'LIEPIN_REJECTED',
+          message: 'Upstream rejected request',
+          details: {
+            httpStatus: 200,
+            endpoint: '/api/com.liepin.h.im.send-msg',
+            flag: '0',
+            businessCode: '40003',
+            businessMsgSnippet: '访问异常，请稍后再试',
+            hasSecInterceptHeader: true,
+            setCookieNames: ['__tlog', 'UniqueKey', 'acw_tc']
+          }
+        }
+      }
+      const extracted = extractErrorFields(rejectedPayload)
+      expect(extracted.errorMeta?.httpStatus).toBe(200)
+      expect(extracted.errorMeta?.endpoint).toBe('api/com.liepin.h.im.send-msg')
+      expect(extracted.errorMeta?.flag).toBe('0')
+      expect(extracted.errorMeta?.businessCode).toBe('40003')
+      expect(extracted.errorMeta?.hasSecInterceptHeader).toBe(true)
+      expect(extracted.errorMeta?.setCookieNames).toEqual(['__tlog', 'UniqueKey', 'acw_tc'])
+
+      // 2. LIEPIN_SAFETY_BUDGET_REACHED envelope (exitCode 3 + full safety-budget details)
+      const budgetPayload = {
+        ok: false,
+        status: 'blocked',
+        error: {
+          code: 'LIEPIN_SAFETY_BUDGET_REACHED',
+          message: '安全限流',
+          details: {
+            reason: 'http_per_10min',
+            window: '10m',
+            limit: 18,
+            observed: 18,
+            retryAfterMs: 360_000,
+            cooldownUntil: '2026-12-14T20:15:00.000Z',
+            isSafetyCooldown: true
+          }
+        }
+      }
+      const budgetFields = extractErrorFields(budgetPayload)
+      expect(budgetFields.errorMeta?.reason).toBe('http_per_10min')
+      expect(budgetFields.errorMeta?.window).toBe('10m')
+      expect(budgetFields.errorMeta?.limit).toBe(18)
+      expect(budgetFields.errorMeta?.observed).toBe(18)
+      expect(budgetFields.errorMeta?.retryAfterMs).toBe(360_000)
+      expect(budgetFields.errorMeta?.cooldownUntil).toBe('2026-12-14T20:15:00.000Z')
+      expect(budgetFields.errorMeta?.isSafetyCooldown).toBe(true)
+
+      const budgetSignal = classifyPlatformSignal('liepin', '', 3, budgetPayload)
+      expect(budgetSignal.isRiskBlocked).toBe(false)
+      expect(budgetSignal.category).toBe('business_error')
+      expect(budgetSignal.chineseReason).toContain('10m 18/18')
+      expect(budgetSignal.chineseReason).toContain('2026-12-14T20:15:00.000Z')
+
+      // Cross-platform safety cooldown & isSafetyCooldown flag never generate incident faults
+      expect(isProtectiveCooldownCode('BOSS_SAFETY_BUDGET_REACHED')).toBe(true)
+      expect(isProtectiveCooldownCode('ZHILIAN_TRANSPORT_COOLDOWN')).toBe(true)
+      expect(isProtectiveCooldownCode('CUSTOM_CODE', { isSafetyCooldown: true })).toBe(true)
+      expect(
+        isBenignNonFaultError('BOSS_SAFETY_BUDGET_REACHED', 'safety budget', { isSafetyCooldown: true })
+      ).toBe(true)
+      expect(
+        classifyToolOrCliFault({
+          platform: 'liepin',
+          errorCode: 'LIEPIN_SAFETY_BUDGET_REACHED',
+          errorMessage: '安全限流',
+          exitCode: 3,
+          details: budgetPayload.error.details,
+          errorMeta: budgetFields.errorMeta
+        })
+      ).toBeNull()
+
+      // 3. Coordinator reads `state.hold.diagnostics` (matching recruiting-core/operations.mjs) and syncs CLI `postClearCooldownUntil`
+      const dir = await makeTempDir('dsh-290-hold-diag-')
+      const stateRoot = path.join(dir, 'state')
+      const clockMs = Date.parse('2026-12-14T12:00:00.000Z')
+      const cliUntilIso = '2026-12-14T12:00:28.000Z'
+      const clearArgsSeen: string[][] = []
+      const runner = new NodeCliRunner({
+        recruitingSkillsPath: path.join(dir, 'skills'),
+        hrWorkspace: dir,
+        executor: async ({ args }) => {
+          if (args.includes('clear-hold')) {
+            clearArgsSeen.push(args)
+            return {
+              exitCode: 0,
+              stdout: JSON.stringify({
+                ok: true,
+                data: {
+                  status: 'cleared',
+                  cleared: true,
+                  postClearCooldownMs: 28_000,
+                  postClearCooldownUntil: cliUntilIso
+                }
+              }),
+              stderr: ''
+            }
+          }
+          if (args.includes('doctor')) {
+            return {
+              exitCode: 0,
+              stdout: JSON.stringify({
+                ok: true,
+                data: {
+                  account: {
+                    hold: {
+                      code: 'LIEPIN_REJECTED',
+                      at: '2026-12-14T11:55:00.000Z',
+                      diagnostics: {
+                        httpStatus: 200,
+                        endpoint: '/api/com.liepin.h.im.send-msg',
+                        businessCode: '40003',
+                        businessMsgSnippet: '访问异常，请稍后再试',
+                        hasSecInterceptHeader: true,
+                        setCookieNames: ['acw_tc']
+                      }
+                    }
+                  }
+                }
+              }),
+              stderr: ''
+            }
+          }
+          return { exitCode: 0, stdout: '{"ok":true,"data":{}}', stderr: '' }
+        }
+      })
+
+      const coordinator = new ChannelSessionCoordinator({
+        liepinSessionPath: path.join(dir, 'liepin.json'),
+        platformStateRoot: stateRoot,
+        hrWorkspace: dir,
+        now: () => clockMs,
+        sleep: async () => undefined,
+        postClearCooldownRangeMs: [15_000, 15_000],
+        protocolClients: {
+          liepin: createPlatformProtocolClient(runner, 'liepin'),
+          '51job': createPlatformProtocolClient(runner, '51job')
+        }
+      })
+
+      // Doctor surfaces state.hold.diagnostics into interventionDetails
+      const syncStatus = await coordinator.syncFromBrowserSnapshot('liepin', VALID_LIEPIN_SNAPSHOT)
+      expect(syncStatus.state).toBe('intervention_required')
+      expect(syncStatus.interventionCode).toBe('LIEPIN_REJECTED')
+      expect(syncStatus.interventionDetails).toMatchObject({
+        httpStatus: 200,
+        endpoint: '/api/com.liepin.h.im.send-msg',
+        businessCode: '40003',
+        hasSecInterceptHeader: true,
+        setCookieNames: ['acw_tc']
+      })
+
+      // clearPlatformStopAndVerify passes --human-verified AND honors CLI's later postClearCooldownUntil (28s > local 15s)
+      const cleared = await coordinator.clearPlatformStopAndVerify('liepin', {
+        note: 'HR 已核验'
+      })
+      expect(clearArgsSeen.some((a) => a.includes('--human-verified'))).toBe(true)
+      expect(cleared.postClearCooldownUntil).toBe(cliUntilIso)
+      expect(coordinator.getPostClearCooldownRemainingMs('liepin')).toBe(28_000)
+
+      // 51job clearPlatformStopAndVerify also invokes workspace clear-hold --human-verified
+      clearArgsSeen.length = 0
+      await coordinator.clearPlatformStopAndVerify('51job', { note: 'HR 已核验 51job' })
+      expect(clearArgsSeen.some((a) => a.includes('clear-hold') && a.includes('--human-verified'))).toBe(
+        true
+      )
     })
   })
 })

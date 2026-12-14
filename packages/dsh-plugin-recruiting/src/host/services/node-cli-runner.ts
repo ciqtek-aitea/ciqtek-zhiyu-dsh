@@ -26,15 +26,28 @@ export const RECRUITING_HUMAN_VERIFIED_CLEAR_HOLD_ENV = 'RECRUITING_HUMAN_VERIFI
 /** Forced on all Bot CLI subprocesses to disable 4-platform job publish/online/offline/edit/delete (e1992). */
 export const RECRUITING_DISALLOW_BOT_JOB_WRITE_ENV = 'RECRUITING_DISALLOW_BOT_JOB_WRITE'
 
-/** Official Liepin CLI pacing `byAction` whitelist (never write illegal keys like `job-online`/`job-offline`/`job-create`). */
+/** Official Liepin CLI pacing `byAction` whitelist (aligned 1:1 with workspace-contract.schema.json; never write illegal keys like `favorite`/`job-online`/`job-offline`/`job-create`). */
 export const LIEPIN_PACING_ACTIONS = new Set([
+  'whoami',
+  'jobs',
+  'quota',
+  'recommend',
+  'search',
   'resume',
+  'conversations',
+  'history',
+  'attachment-info',
   'greet',
   'send',
+  'mark-read',
   'request-attachment',
   'download',
-  'mark-read',
-  'favorite',
+  'export-online-resume',
+  'reconcile',
+  'workspace-bind',
+  'favorite-groups',
+  'favorite-add',
+  'favorite-remove',
   'job-create-draft',
   'job-publish-draft',
   'job-edit',
@@ -49,14 +62,14 @@ export const HUMAN_LIKE_ACTION_PACING_DEFAULT = {
   serial: true,
   from: 'action-started',
   byAction: {
-    resume: { mode: 'random', minMs: 20_000, maxMs: 45_000 },
-    greet: { mode: 'random', minMs: 30_000, maxMs: 65_000 },
-    send: { mode: 'random', minMs: 25_000, maxMs: 55_000 },
-    'request-attachment': { mode: 'random', minMs: 25_000, maxMs: 55_000 },
-    'job-create-draft': { mode: 'random', minMs: 35_000, maxMs: 75_000 },
-    'job-publish-draft': { mode: 'random', minMs: 35_000, maxMs: 75_000 },
-    'job-edit': { mode: 'random', minMs: 30_000, maxMs: 65_000 },
-    'job-end': { mode: 'random', minMs: 30_000, maxMs: 65_000 }
+    resume: { mode: 'random', minMs: 20_000, maxMs: 45_000, serial: true },
+    greet: { mode: 'random', minMs: 30_000, maxMs: 65_000, serial: true },
+    send: { mode: 'random', minMs: 25_000, maxMs: 55_000, serial: true },
+    'request-attachment': { mode: 'random', minMs: 25_000, maxMs: 55_000, serial: true },
+    'job-create-draft': { mode: 'random', minMs: 35_000, maxMs: 75_000, serial: true },
+    'job-publish-draft': { mode: 'random', minMs: 35_000, maxMs: 75_000, serial: true },
+    'job-edit': { mode: 'random', minMs: 30_000, maxMs: 65_000, serial: true },
+    'job-end': { mode: 'random', minMs: 30_000, maxMs: 65_000, serial: true }
   }
 } as const
 
@@ -124,7 +137,7 @@ export function buildHumanLikeLiepinByAction(
     for (const [action, rawRule] of Object.entries(source)) {
       if (!isAllowedLiepinPacingAction(action)) continue
       if (isPlainRecord(rawRule) && !isLegacyFixed15000ActionPacing(rawRule)) {
-        mergedByAction[action] = { ...rawRule }
+        mergedByAction[action] = { ...rawRule, serial: true }
       }
     }
   }
@@ -167,7 +180,12 @@ function sanitizeLiepinByActionMap(
       changed = true
       continue
     }
-    cleanedByAction[action] = rule
+    if (isPlainRecord(rule) && rule.serial !== true) {
+      cleanedByAction[action] = { ...rule, serial: true }
+      changed = true
+    } else {
+      cleanedByAction[action] = rule
+    }
   }
   return {
     sanitized: changed ? cleanedByAction : existing,
@@ -466,12 +484,21 @@ export interface LiepinSignalClassification {
 export interface CliErrorMeta {
   endpoint?: string | null
   httpStatus?: number | null
-  flag?: number | null
+  flag?: number | string | boolean | null
   businessCode?: string | number | null
   businessMessage?: string | null
   businessMsgSnippet?: string | null
   hasSecInterceptHeader?: boolean | null
+  setCookieNames?: string[] | null
   cooldownUntil?: string | null
+  reason?: string | null
+  window?: string | null
+  limit?: number | null
+  observed?: number | null
+  retryAfterMs?: number | null
+  isSafetyCooldown?: boolean | null
+  postClearCooldownMs?: number | null
+  postClearCooldownUntil?: string | null
   scope?: string | null
   status?: string | null
   retryPolicy?: string | null
@@ -1044,7 +1071,15 @@ export function parseLiepinDoctorData(payload: Record<string, unknown> | null): 
   }
 }
 
-export type PacingProgressKind = 'human_break' | 'action_pacing' | 'request_pacing'
+export type PacingProgressKind =
+  | 'human_break'
+  | 'action_pacing'
+  | 'request_pacing'
+  | 'sub_request_pacing'
+  | 'post_clear_cooldown'
+  | 'global_pacing'
+  | 'intra_request_pacing'
+  | 'cooldown'
 
 export interface ParsedPacingProgress {
   kind: PacingProgressKind
@@ -1059,6 +1094,8 @@ const PACING_PROGRESS_KINDS: ReadonlySet<string> = new Set<string>([
   'human_break',
   'action_pacing',
   'request_pacing',
+  'sub_request_pacing',
+  'post_clear_cooldown',
   'global_pacing',
   'intra_request_pacing',
   'cooldown'
@@ -1473,18 +1510,24 @@ export const PROTECTIVE_COOLDOWN_CODES: ReadonlySet<string> = new Set([
   'LIEPIN_TRANSPORT_COOLDOWN'
 ])
 
-export function isProtectiveCooldownCode(code?: string | null): boolean {
+const PROTECTIVE_COOLDOWN_CODE_RE = /(?:_SAFETY_BUDGET_REACHED|_TRANSPORT_COOLDOWN)$/i
+
+export function isProtectiveCooldownCode(
+  code?: string | null,
+  errorMeta?: CliErrorMeta | null
+): boolean {
+  if (errorMeta?.isSafetyCooldown === true) return true
   const upper = String(code ?? '').trim().toUpperCase()
-  return Boolean(upper && PROTECTIVE_COOLDOWN_CODES.has(upper))
+  return Boolean(upper && (PROTECTIVE_COOLDOWN_CODES.has(upper) || PROTECTIVE_COOLDOWN_CODE_RE.test(upper)))
 }
 
 export function isTransportErrorCodeOrMeta(
   code?: string | null,
   errorMeta?: CliErrorMeta | null
 ): boolean {
-  const upper = String(code ?? '').trim().toUpperCase()
-  if (upper && PROTECTIVE_COOLDOWN_CODES.has(upper)) return false
+  if (isProtectiveCooldownCode(code, errorMeta)) return false
   if (errorMeta?.transportCategory) return true
+  const upper = String(code ?? '').trim().toUpperCase()
   if (!upper) return false
   return TRANSPORT_FAILURE_CODE_SET.has(upper) || TRANSPORT_FAILURE_CODE_RE.test(upper)
 }
@@ -1622,7 +1665,11 @@ export function extractErrorFields(payload: Record<string, unknown> | null): {
   const flag =
     typeof rawFlag === 'number' && Number.isFinite(rawFlag) && Number.isInteger(rawFlag)
       ? rawFlag
-      : null
+      : typeof rawFlag === 'boolean'
+        ? rawFlag
+        : typeof rawFlag === 'string' && rawFlag.trim()
+          ? sanitizeCliShortToken(rawFlag, 32)
+          : null
   const businessCode = sanitizeCliBusinessCode(pickRaw('businessCode'))
   const businessMessage = sanitizeCliBusinessMessage(pickRaw('businessMessage'))
   const rawMsgSnippet = sanitizeCliBusinessMessage(
@@ -1635,11 +1682,31 @@ export function extractErrorFields(payload: Record<string, unknown> | null): {
   const rawHasSecIntercept = pickRaw('hasSecInterceptHeader')
   const hasSecInterceptHeader =
     typeof rawHasSecIntercept === 'boolean' ? rawHasSecIntercept : null
+  const rawSetCookieNames = pickRaw('setCookieNames')
+  const setCookieNames = Array.isArray(rawSetCookieNames)
+    ? rawSetCookieNames
+        .map((name) => sanitizeCliShortToken(name, 48))
+        .filter((name): name is string => Boolean(name))
+        .slice(0, 8)
+    : null
   const rawCooldownUntil =
     pickRaw('cooldownUntil') ?? pickRaw('resumeAt') ?? pickRaw('pausedUntil')
   const cooldownUntil =
     typeof rawCooldownUntil === 'string' && rawCooldownUntil.trim()
       ? rawCooldownUntil.trim().slice(0, 64)
+      : null
+  const reason = sanitizeCliShortToken(pickRaw('reason'), 64)
+  const windowName = sanitizeCliShortToken(pickRaw('window'), 32)
+  const limit = sanitizeCliNonNegativeInt(pickRaw('limit'), 1_000_000)
+  const observed = sanitizeCliNonNegativeInt(pickRaw('observed'), 1_000_000)
+  const retryAfterMs = sanitizeCliNonNegativeInt(pickRaw('retryAfterMs'), 86_400_000)
+  const rawIsSafetyCooldown = pickRaw('isSafetyCooldown')
+  const isSafetyCooldown = typeof rawIsSafetyCooldown === 'boolean' ? rawIsSafetyCooldown : null
+  const postClearCooldownMs = sanitizeCliNonNegativeInt(pickRaw('postClearCooldownMs'), 300_000)
+  const rawPostClearUntil = pickRaw('postClearCooldownUntil')
+  const postClearCooldownUntil =
+    typeof rawPostClearUntil === 'string' && rawPostClearUntil.trim()
+      ? rawPostClearUntil.trim().slice(0, 64)
       : null
   const scope = sanitizeCliShortToken(pickRaw('scope'), 32)
   const status = sanitizeCliShortToken(pickRaw('status'), 32)
@@ -1701,7 +1768,16 @@ export function extractErrorFields(payload: Record<string, unknown> | null): {
   if (businessMessage !== null) errorMeta.businessMessage = businessMessage
   if (businessMsgSnippet !== null) errorMeta.businessMsgSnippet = businessMsgSnippet
   if (hasSecInterceptHeader !== null) errorMeta.hasSecInterceptHeader = hasSecInterceptHeader
+  if (setCookieNames && setCookieNames.length > 0) errorMeta.setCookieNames = setCookieNames
   if (cooldownUntil !== null) errorMeta.cooldownUntil = cooldownUntil
+  if (reason !== null) errorMeta.reason = reason
+  if (windowName !== null) errorMeta.window = windowName
+  if (limit !== null) errorMeta.limit = limit
+  if (observed !== null) errorMeta.observed = observed
+  if (retryAfterMs !== null) errorMeta.retryAfterMs = retryAfterMs
+  if (isSafetyCooldown !== null) errorMeta.isSafetyCooldown = isSafetyCooldown
+  if (postClearCooldownMs !== null) errorMeta.postClearCooldownMs = postClearCooldownMs
+  if (postClearCooldownUntil !== null) errorMeta.postClearCooldownUntil = postClearCooldownUntil
   if (scope !== null) errorMeta.scope = scope
   if (status !== null) errorMeta.status = status
   if (retryPolicy !== null) errorMeta.retryPolicy = retryPolicy
@@ -1800,18 +1876,25 @@ export function classifyLiepinSignal(
   }
 
   // Item #290: Classify protective anti-ban cooldown codes cleanly BEFORE workspace/risk patterns.
-  // Never misclassify LIEPIN_SAFETY_BUDGET_REACHED / LIEPIN_TRANSPORT_COOLDOWN as risk_blocked or workspace_or_config!
-  const matchedProtectiveCooldownCode = PROTECTIVE_COOLDOWN_CODES.has(upperPayloadCode)
-    ? upperPayloadCode
-    : (/\b(LIEPIN_SAFETY_BUDGET_REACHED|LIEPIN_TRANSPORT_COOLDOWN)\b/i
+  // Never misclassify *_SAFETY_BUDGET_REACHED / *_TRANSPORT_COOLDOWN (or isSafetyCooldown: true) as risk_blocked or workspace_or_config!
+  const matchedProtectiveCooldownCode = isProtectiveCooldownCode(upperPayloadCode, errorMeta)
+    ? upperPayloadCode || `${platCodePrefix}_SAFETY_BUDGET_REACHED`
+    : (/\b([A-Z0-9]+_(?:SAFETY_BUDGET_REACHED|TRANSPORT_COOLDOWN))\b/i
         .exec(inspectText)?.[1]
         ?.toUpperCase() ?? '')
   if (matchedProtectiveCooldownCode) {
     const cooldownUntilLabel = errorMeta?.cooldownUntil?.trim() || ''
-    const isBudget = matchedProtectiveCooldownCode === 'LIEPIN_SAFETY_BUDGET_REACHED'
+    const isBudget = /_SAFETY_BUDGET_REACHED$/i.test(matchedProtectiveCooldownCode)
+    const quotaTag =
+      errorMeta?.observed !== undefined &&
+      errorMeta?.observed !== null &&
+      errorMeta?.limit !== undefined &&
+      errorMeta?.limit !== null
+        ? `（${errorMeta.window ? `${errorMeta.window} ` : ''}${errorMeta.observed}/${errorMeta.limit}）`
+        : ''
     const baseChinese = isBudget
-      ? `已触发防封安全限流保护${cooldownUntilLabel ? `，自动暂停至 ${cooldownUntilLabel}` : '，已自动暂停本窗口访问'}（保护账号安全，非封号，到期自动恢复）。`
-      : `已触发连续超时冷静保护${cooldownUntilLabel ? `，自动暂停至 ${cooldownUntilLabel}` : '，已自动进入冷静期'}（防止网络抖动或高频脉冲撞墙，到期自动恢复）。`
+      ? `已触发防封安全限流保护${quotaTag}${cooldownUntilLabel ? `，自动暂停至 ${cooldownUntilLabel}` : '，已自动暂停本窗口访问'}（保护账号安全，非封号，到期自动恢复）。`
+      : `已触发连续超时冷静保护${quotaTag}${cooldownUntilLabel ? `，自动暂停至 ${cooldownUntilLabel}` : '，已自动进入冷静期'}（防止网络抖动或高频脉冲撞墙，到期自动恢复）。`
     return {
       exitCode: exitCode === 0 ? 1 : exitCode,
       category: 'business_error',
@@ -6510,13 +6593,13 @@ export class NodeCliRunner {
     workspaceDir?: string,
     options: { humanVerified?: boolean } = {}
   ): Promise<CliExecutionResult<Record<string, unknown>>> {
-    return this.runLiepinCommand<Record<string, unknown>>(
-      ['workspace', 'clear-hold', '--note', note, '--execute'],
-      {
-        workspaceDir,
-        humanVerifiedClearHold: options.humanVerified === true
-      }
-    )
+    const args = ['workspace', 'clear-hold', '--note', note]
+    if (options.humanVerified === true) args.push('--human-verified')
+    args.push('--execute')
+    return this.runLiepinCommand<Record<string, unknown>>(args, {
+      workspaceDir,
+      humanVerifiedClearHold: options.humanVerified === true
+    })
   }
 
   async doctor(workspaceDir?: string): Promise<CliExecutionResult<LiepinDoctorData>> {
@@ -6837,14 +6920,13 @@ export class NodeCliRunner {
     workspaceDir?: string,
     options: { humanVerified?: boolean } = {}
   ): Promise<CliExecutionResult<Record<string, unknown>>> {
-    const res = await this.runChannelCommand<Record<string, unknown>>(
-      platform,
-      ['workspace', 'clear-hold', '--note', note, '--execute'],
-      {
-        workspaceDir,
-        humanVerifiedClearHold: options.humanVerified === true
-      }
-    )
+    const clearHoldArgs = ['workspace', 'clear-hold', '--note', note]
+    if (options.humanVerified === true) clearHoldArgs.push('--human-verified')
+    clearHoldArgs.push('--execute')
+    const res = await this.runChannelCommand<Record<string, unknown>>(platform, clearHoldArgs, {
+      workspaceDir,
+      humanVerifiedClearHold: options.humanVerified === true
+    })
     if (
       !res.ok &&
       (platform === 'boss' || platform === 'zhilian') &&
@@ -6852,14 +6934,13 @@ export class NodeCliRunner {
         `${res.errorCode ?? ''} ${res.errorMessage ?? ''} ${res.rawStderr} ${res.rawStdout}`
       )
     ) {
-      return this.runChannelCommand<Record<string, unknown>>(
-        platform,
-        ['workspace', 'clear-stop', '--note', note, '--execute'],
-        {
-          workspaceDir,
-          humanVerifiedClearHold: options.humanVerified === true
-        }
-      )
+      const clearStopArgs = ['workspace', 'clear-stop', '--note', note]
+      if (options.humanVerified === true) clearStopArgs.push('--human-verified')
+      clearStopArgs.push('--execute')
+      return this.runChannelCommand<Record<string, unknown>>(platform, clearStopArgs, {
+        workspaceDir,
+        humanVerifiedClearHold: options.humanVerified === true
+      })
     }
     return res
   }

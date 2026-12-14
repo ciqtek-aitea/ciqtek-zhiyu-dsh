@@ -144,7 +144,11 @@ function sanitizeUpstreamDetails(
     rec.details && typeof rec.details === 'object' && !Array.isArray(rec.details)
       ? (rec.details as Record<string, unknown>)
       : null
-  const pick = (k: string): unknown => nestedDetails?.[k] ?? rec[k]
+  const nestedDiagnostics =
+    rec.diagnostics && typeof rec.diagnostics === 'object' && !Array.isArray(rec.diagnostics)
+      ? (rec.diagnostics as Record<string, unknown>)
+      : null
+  const pick = (k: string): unknown => nestedDetails?.[k] ?? nestedDiagnostics?.[k] ?? rec[k]
 
   const out: ChannelUpstreamErrorDetails = {}
   const rawHttp = pick('httpStatus') ?? pick('statusCode')
@@ -160,6 +164,10 @@ function sanitizeUpstreamDetails(
   const rawFlag = pick('flag')
   if (typeof rawFlag === 'number' && Number.isInteger(rawFlag)) {
     out.flag = rawFlag
+  } else if (typeof rawFlag === 'boolean') {
+    out.flag = rawFlag
+  } else if (typeof rawFlag === 'string' && rawFlag.trim()) {
+    out.flag = rawFlag.trim().replace(/[^A-Za-z0-9_.:-]/g, '').slice(0, 32) || undefined
   }
   const rawBizCode = pick('businessCode')
   if (typeof rawBizCode === 'number' && Number.isFinite(rawBizCode)) {
@@ -183,9 +191,47 @@ function sanitizeUpstreamDetails(
   if (typeof rawSec === 'boolean') {
     out.hasSecInterceptHeader = rawSec
   }
+  const rawSetCookieNames = pick('setCookieNames')
+  if (Array.isArray(rawSetCookieNames)) {
+    const names = rawSetCookieNames
+      .map((item) =>
+        typeof item === 'string' ? item.trim().replace(/[^A-Za-z0-9_.:-]/g, '').slice(0, 48) : ''
+      )
+      .filter(Boolean)
+      .slice(0, 8)
+    if (names.length > 0) {
+      out.setCookieNames = names
+    }
+  }
   const rawCooldown = pick('cooldownUntil') ?? pick('resumeAt') ?? pick('pausedUntil')
   if (typeof rawCooldown === 'string' && rawCooldown.trim()) {
     out.cooldownUntil = rawCooldown.trim().slice(0, 64)
+  }
+  const rawReason = pick('reason')
+  if (typeof rawReason === 'string' && rawReason.trim()) {
+    const cleanReason = rawReason.trim().replace(/[^A-Za-z0-9_.:-]/g, '').slice(0, 64)
+    if (cleanReason) out.reason = cleanReason
+  }
+  const rawWindow = pick('window')
+  if (typeof rawWindow === 'string' && rawWindow.trim()) {
+    const cleanWindow = rawWindow.trim().replace(/[^A-Za-z0-9_.:-]/g, '').slice(0, 32)
+    if (cleanWindow) out.window = cleanWindow
+  }
+  const rawLimit = pick('limit')
+  if (typeof rawLimit === 'number' && Number.isFinite(rawLimit) && rawLimit >= 0) {
+    out.limit = Math.round(rawLimit)
+  }
+  const rawObserved = pick('observed')
+  if (typeof rawObserved === 'number' && Number.isFinite(rawObserved) && rawObserved >= 0) {
+    out.observed = Math.round(rawObserved)
+  }
+  const rawRetryAfter = pick('retryAfterMs')
+  if (typeof rawRetryAfter === 'number' && Number.isFinite(rawRetryAfter) && rawRetryAfter >= 0) {
+    out.retryAfterMs = Math.round(rawRetryAfter)
+  }
+  const rawIsSafety = pick('isSafetyCooldown')
+  if (typeof rawIsSafety === 'boolean') {
+    out.isSafetyCooldown = rawIsSafety
   }
   return Object.keys(out).length > 0 ? out : null
 }
@@ -4261,18 +4307,30 @@ export class ChannelSessionCoordinator {
     )
 
     const client = this.protocolClients.get(slotKey)
+    let cliPostClearUntilMs = 0
     if (
-      (platform === 'liepin' || platform === 'boss' || platform === 'zhilian') &&
+      (platform === 'liepin' || platform === 'boss' || platform === 'zhilian' || platform === '51job') &&
       client?.workspaceClearHold
     ) {
-      await client
+      const clearRes = await client
         .workspaceClearHold(reason, slotWorkspace ?? undefined, { humanVerified: true })
         .catch(() => undefined)
+      const rawCliUntil =
+        clearRes?.data && typeof clearRes.data === 'object' && !Array.isArray(clearRes.data)
+          ? (clearRes.data as Record<string, unknown>).postClearCooldownUntil
+          : undefined
+      if (typeof rawCliUntil === 'string' && rawCliUntil.trim()) {
+        const parsedMs = Date.parse(rawCliUntil.trim())
+        if (Number.isFinite(parsedMs) && parsedMs > this.now()) {
+          cliPostClearUntilMs = parsedMs
+        }
+      }
     }
 
     // Item #290 P1-2: After clearing a risk hold, NEVER auto-fire `whoami` 386ms later!
-    // Enforce a 15~30s silent `postClearCooldownUntil` before allowing any probe/action on this slot.
-    if (isRiskClear) {
+    // Enforce a 15~30s silent `postClearCooldownUntil` (synced with CLI's persisted timestamp when present)
+    // before allowing any probe/action on this slot.
+    if (isRiskClear || cliPostClearUntilMs > this.now()) {
       let syncedAt = prevStatus.lastSyncedAt
       if (options.snapshot) {
         this.lastSnapshots.set(slotKey, options.snapshot)
@@ -4280,8 +4338,9 @@ export class ChannelSessionCoordinator {
           () => prevStatus.lastSyncedAt
         )
       }
-      const cooldownMs = pickRandomInRangeMs(this.postClearCooldownRangeMs)
-      const cooldownUntilMs = cooldownMs > 0 ? this.now() + cooldownMs : 0
+      const cooldownMs = isRiskClear ? pickRandomInRangeMs(this.postClearCooldownRangeMs) : 0
+      const localCooldownUntilMs = cooldownMs > 0 ? this.now() + cooldownMs : 0
+      const cooldownUntilMs = Math.max(localCooldownUntilMs, cliPostClearUntilMs)
       const postClearCooldownUntil =
         cooldownUntilMs > 0 ? new Date(cooldownUntilMs).toISOString() : null
       if (cooldownUntilMs > 0) {

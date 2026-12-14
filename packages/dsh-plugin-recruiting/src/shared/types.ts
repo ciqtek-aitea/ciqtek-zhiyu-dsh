@@ -107,11 +107,18 @@ export type ChannelInterventionKind = 'risk_or_auth' | 'workspace_or_config'
 export interface ChannelUpstreamErrorDetails {
   httpStatus?: number | null
   endpoint?: string | null
-  flag?: number | null
+  flag?: number | string | boolean | null
   businessCode?: string | number | null
   businessMsgSnippet?: string | null
   hasSecInterceptHeader?: boolean | null
+  setCookieNames?: string[] | null
   cooldownUntil?: string | null
+  reason?: string | null
+  window?: string | null
+  limit?: number | null
+  observed?: number | null
+  retryAfterMs?: number | null
+  isSafetyCooldown?: boolean | null
 }
 
 export interface ChannelWorkspaceWarning {

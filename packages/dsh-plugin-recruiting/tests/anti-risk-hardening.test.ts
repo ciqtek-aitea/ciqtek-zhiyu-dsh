@@ -894,8 +894,8 @@ describe('Item #144 Anti-Risk Hardening (Hold Bypass Guard + Env + Per-Platform 
       HUMAN_LIKE_ACTION_PACING_DEFAULT.byAction['job-publish-draft']
     )
     expect(lpByAction.resume).toEqual(HUMAN_LIKE_ACTION_PACING_DEFAULT.byAction.resume)
-    // User's custom random greet rule was preserved
-    expect(lpByAction.greet).toEqual({ mode: 'random', minMs: 40000, maxMs: 80000 })
+    // User's custom random greet rule was preserved and normalized with schema-required `serial: true`
+    expect(lpByAction.greet).toEqual({ mode: 'random', minMs: 40000, maxMs: 80000, serial: true })
 
     // Re-running on upgraded Liepin returns already_random and does not modify
     const lpSecond = await upgradeLegacyWorkspaceActionPacing(dir, 'liepin')
