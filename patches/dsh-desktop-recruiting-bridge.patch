@@ -1,8 +1,8 @@
 diff --git a/apps/desktop/src/browser-guests.ts b/apps/desktop/src/browser-guests.ts
-index c3f0b10e..0352ad53 100644
+index c3f0b10e..fb751047 100644
 --- a/apps/desktop/src/browser-guests.ts
 +++ b/apps/desktop/src/browser-guests.ts
-@@ -1,9 +1,390 @@
+@@ -1,9 +1,436 @@
  /** Main-process ownership and fixed isolation policy for Sidebar webview guests. */
  import { randomUUID } from 'node:crypto'
 +import { join } from 'node:path'
@@ -27,6 +27,52 @@ index c3f0b10e..0352ad53 100644
 +const COMMISSION_PERSISTENT_PARTITION = 'persist:dsh-commission'
 +const COMMISSION_ORIGIN = 'https://commission.ciqtek.com'
 +const MAX_PARTITION_POPUPS = 6
++
++export const BUILTIN_PDF_VIEWER_EXTENSION_ID = 'mhjfbmdgcfjbbpaeojofohoefgiehjai'
++export const CHROME_INTERNAL_RESOURCES_HOST = 'resources'
++const NETWORK_REQUEST_PROTOCOLS = new Set(['http:', 'https:', 'ws:', 'wss:'])
++const INERT_LOCAL_REQUEST_PROTOCOLS = new Set(['about:', 'data:', 'blob:'])
++
++/**
++ * Narrowly allows Chromium's built-in PDF Viewer (`PdfOopif`) assets inside managed `<webview>`
++ * sessions via exact parsed `URL` protocol + hostname matching, while blocking all other
++ * `chrome://`, `chrome-extension://`, `file://`, `devtools://`, and non-allowlisted schemes.
++ */
++export function isAllowedBrowserGuestRequestUrl(
++  rawUrl: string,
++  isApplicationHost?: (url: URL) => boolean,
++): boolean {
++  let parsed: URL
++  try {
++    parsed = new URL(rawUrl)
++  } catch {
++    return false
++  }
++  if (NETWORK_REQUEST_PROTOCOLS.has(parsed.protocol)) {
++    if (parsed.username !== '' || parsed.password !== '') return false
++    if (isApplicationHost?.(parsed)) return false
++    return true
++  }
++  if (INERT_LOCAL_REQUEST_PROTOCOLS.has(parsed.protocol)) {
++    return true
++  }
++  if (parsed.username !== '' || parsed.password !== '' || parsed.port !== '') {
++    return false
++  }
++  if (
++    parsed.protocol === 'chrome-extension:' &&
++    parsed.hostname === BUILTIN_PDF_VIEWER_EXTENSION_ID
++  ) {
++    return true
++  }
++  if (
++    parsed.protocol === 'chrome:' &&
++    parsed.hostname === CHROME_INTERNAL_RESOURCES_HOST
++  ) {
++    return true
++  }
++  return false
++}
 +
 +export const RECRUIT_PERSISTENT_PARTITION =
 +  /^persist:dsh-recruit-(zhiyu|beisen|(?:liepin|boss|zhilian|51job)(?:-[a-z0-9][a-z0-9-]{0,23})?)$/
@@ -394,7 +440,7 @@ index c3f0b10e..0352ad53 100644
  interface GuestLease {
    readonly owner: WebContents
    readonly partition: string
-@@ -16,12 +397,17 @@ interface GuestLease {
+@@ -16,12 +443,17 @@ interface GuestLease {
  export class DesktopBrowserGuests {
    private readonly partitions = new Map<string, string>()
    private readonly leases = new Map<DesktopBrowserLeaseId, GuestLease>()
@@ -413,7 +459,7 @@ index c3f0b10e..0352ad53 100644
     * @param owner - authenticated primary application WebContents.
     * @param workspace - workspace identity received over IPC.
     * @returns opaque lease and the partition approved for it.
-@@ -32,8 +418,10 @@ export class DesktopBrowserGuests {
+@@ -32,8 +464,10 @@ export class DesktopBrowserGuests {
      }
      let partition = this.partitions.get(workspace)
      if (partition === undefined) {
@@ -426,7 +472,7 @@ index c3f0b10e..0352ad53 100644
        this.partitions.set(workspace, partition)
      }
      const lease = randomUUID() as DesktopBrowserLeaseId
-@@ -41,6 +429,133 @@ export class DesktopBrowserGuests {
+@@ -41,6 +475,133 @@ export class DesktopBrowserGuests {
      return { lease, partition }
    }
  
@@ -560,7 +606,7 @@ index c3f0b10e..0352ad53 100644
    /**
     * Release only a lease issued to this application window; workspace storage survives.
     * @param owner - authenticated IPC sender.
-@@ -90,6 +605,11 @@ export class DesktopBrowserGuests {
+@@ -90,6 +651,11 @@ export class DesktopBrowserGuests {
          devTools: !app.isPackaged,
        })
        params.httpreferrer = ''
@@ -572,7 +618,7 @@ index c3f0b10e..0352ad53 100644
      })
      owner.on('did-attach-webview', (_event, guest) => {
        let attachedLease: DesktopBrowserLeaseId | undefined
-@@ -105,17 +625,18 @@ export class DesktopBrowserGuests {
+@@ -105,17 +671,18 @@ export class DesktopBrowserGuests {
          }
          lease.guest = guest
          attachedLease = id
@@ -599,7 +645,7 @@ index c3f0b10e..0352ad53 100644
        })
        guest.on('will-frame-navigate', (event) => {
          if (event.isMainFrame && !this.allowedNavigation(event.url)) event.preventDefault()
-@@ -127,8 +648,15 @@ export class DesktopBrowserGuests {
+@@ -127,8 +694,15 @@ export class DesktopBrowserGuests {
        guest.on('login', (event, _details, _authInfo, callback) => { event.preventDefault(); callback() })
      })
      const releaseAll = (): void => {
@@ -616,7 +662,7 @@ index c3f0b10e..0352ad53 100644
        }
      }
      owner.on('did-start-navigation', (_event, _url, inPlace, mainFrame) => {
-@@ -138,12 +666,105 @@ export class DesktopBrowserGuests {
+@@ -138,21 +712,315 @@ export class DesktopBrowserGuests {
      owner.once('destroyed', releaseAll)
    }
  
@@ -722,12 +768,17 @@ index c3f0b10e..0352ad53 100644
 +      browserSession.on('will-download', (event) => { event.preventDefault() })
 +    }
      browserSession.webRequest.onBeforeRequest((details, callback) => {
-       const url = new URL(details.url)
-       const network = ['http:', 'https:', 'ws:', 'wss:'].includes(url.protocol)
-@@ -153,6 +774,209 @@ export class DesktopBrowserGuests {
-     })
-   }
- 
+-      const url = new URL(details.url)
+-      const network = ['http:', 'https:', 'ws:', 'wss:'].includes(url.protocol)
+-      callback({ cancel: network
+-        ? url.username !== '' || url.password !== '' || this.isApplicationHost(url)
+-        : !['about:', 'data:', 'blob:'].includes(url.protocol) })
++      callback({
++        cancel: !isAllowedBrowserGuestRequestUrl(details.url, (url) => this.isApplicationHost(url)),
++      })
++    })
++  }
++
 +  private closePopupWindow(popup: BrowserWindow): void {
 +    try {
 +      if (typeof popup.isDestroyed === 'function' && popup.isDestroyed()) return
@@ -903,9 +954,9 @@ index c3f0b10e..0352ad53 100644
 +        leaseId: ctx.leaseId,
 +        partition: ctx.partition,
 +      }))
-+    })
-+  }
-+
+     })
+   }
+ 
 +  private findLeaseByGuest(
 +    webContents: WebContents | undefined,
 +  ): { readonly leaseId: DesktopBrowserLeaseId; readonly lease: GuestLease } | undefined {
@@ -934,7 +985,7 @@ index c3f0b10e..0352ad53 100644
    private allowedNavigation(value: string): boolean {
      if (!URL.canParse(value)) return false
      const url = new URL(value)
-@@ -160,6 +984,16 @@ export class DesktopBrowserGuests {
+@@ -160,6 +1028,16 @@ export class DesktopBrowserGuests {
        && !this.isApplicationHost(url)
    }
  
@@ -1156,10 +1207,10 @@ index fadf2f1c..11faa3d0 100644
  }
 diff --git a/apps/desktop/tests/browser-guests.spec.ts b/apps/desktop/tests/browser-guests.spec.ts
 new file mode 100644
-index 00000000..d1c0a93c
+index 00000000..7fd70669
 --- /dev/null
 +++ b/apps/desktop/tests/browser-guests.spec.ts
-@@ -0,0 +1,895 @@
+@@ -0,0 +1,969 @@
 +import { EventEmitter } from 'node:events'
 +import { readFileSync } from 'node:fs'
 +import { resolve } from 'node:path'
@@ -1246,6 +1297,7 @@ index 00000000..d1c0a93c
 +const {
 +  DesktopBrowserGuests,
 +  cleanRecruitUserAgent,
++  isAllowedBrowserGuestRequestUrl,
 +  isBlankDownloadGuestUrl,
 +  isBlockedDownloadFilename,
 +  isCommissionDownloadAllowed,
@@ -2053,6 +2105,79 @@ index 00000000..d1c0a93c
 +    guestEmitter.emit('did-create-window', p3.win)
 +    guests.dispose()
 +    expect(p3.emitter.destroy).toHaveBeenCalledTimes(1)
++  })
++
++  it('narrowly allowlists built-in Chromium PDF viewer URLs in onBeforeRequest while blocking spoofed and unrelated schemes', () => {
++    const allowedUrls = [
++      'http://example.com/doc.pdf',
++      'https://zhiyu.ciqtek.com/api/resumes/1/original',
++      'ws://example.com/socket',
++      'wss://zhiyu.ciqtek.com/ws',
++      'about:blank',
++      'about:blank#lease-1',
++      'data:application/pdf;base64,JVBERi0=',
++      'blob:https://zhiyu.ciqtek.com/pdf-object-id',
++      'chrome-extension://mhjfbmdgcfjbbpaeojofohoefgiehjai/index.html',
++      'chrome-extension://mhjfbmdgcfjbbpaeojofohoefgiehjai/pdf_viewer_wrapper.js',
++      'chrome://resources/cr_elements/cr_shared_vars.css',
++      'chrome://resources/js/load_time_data.js',
++    ]
++    for (const url of allowedUrls) {
++      expect(isAllowedBrowserGuestRequestUrl(url), `expected allow for ${url}`).toBe(true)
++    }
++
++    const blockedUrls = [
++      'chrome-extension://mhjfbmdgcfjbbpaeojofohoefgiehjai.evil/x',
++      'chrome-extension://mhjfbmdgcfjbbpaeojofohoefgiehjai-evil/x',
++      'chrome-extension://otherextensionid/index.html',
++      'chrome-extension://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/index.html',
++      'chrome-extension://user@mhjfbmdgcfjbbpaeojofohoefgiehjai/index.html',
++      'chrome-extension://mhjfbmdgcfjbbpaeojofohoefgiehjai:8080/index.html',
++      'chrome-extension:mhjfbmdgcfjbbpaeojofohoefgiehjai/index.html',
++      'chrome-extension://mhjfbmdgcfjbbpaeojofohoefgiehjai\\@evil.com/x',
++      'chrome://settings/',
++      'chrome://extensions/',
++      'chrome://resources.evil/x',
++      'chrome://resources-evil/x',
++      'chrome://resources@evil/x',
++      'chrome://user@resources/x',
++      'chrome://resources:8080/x',
++      'chrome:resources/x',
++      'file:///etc/passwd',
++      'devtools://devtools/bundled/inspector.html',
++      'javascript:alert(1)',
++      'https://user:pass@zhiyu.ciqtek.com/secret',
++      'http://user@example.com/',
++      '',
++      'not-a-valid-url',
++    ]
++    for (const url of blockedUrls) {
++      expect(isAllowedBrowserGuestRequestUrl(url), `expected block for ${url}`).toBe(false)
++    }
++
++    const guests = new DesktopBrowserGuests(() => 'http://127.0.0.1:3080')
++    const { owner } = createMockOwner()
++    guests.acquire(owner, 'persist:dsh-recruit-zhiyu')
++    const zhiyuSession = sessions.get('persist:dsh-recruit-zhiyu')!
++    expect(zhiyuSession.webRequest.onBeforeRequest).toHaveBeenCalledTimes(1)
++    const onBeforeRequest = zhiyuSession.webRequest.onBeforeRequest.mock.calls[0]?.[0] as (
++      details: { url: string },
++      callback: (response: { cancel: boolean }) => void,
++    ) => void
++
++    const evaluate = (url: string): boolean => {
++      const cb = vi.fn()
++      onBeforeRequest({ url }, cb)
++      expect(cb).toHaveBeenCalledTimes(1)
++      return (cb.mock.calls[0]?.[0] as { cancel: boolean }).cancel
++    }
++
++    for (const url of allowedUrls) {
++      expect(evaluate(url), `expected onBeforeRequest cancel=false for ${url}`).toBe(false)
++    }
++    for (const url of [...blockedUrls, 'http://127.0.0.1:3080/api/internal', 'http://localhost:3080/health']) {
++      expect(evaluate(url), `expected onBeforeRequest cancel=true for ${url}`).toBe(true)
++    }
 +  })
 +})
 diff --git a/packages/client/ui-sidebar-browser/src/types.ts b/packages/client/ui-sidebar-browser/src/types.ts
