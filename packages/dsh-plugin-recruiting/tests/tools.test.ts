@@ -101,6 +101,7 @@ describe('DSH Recruiting Tools (10 standard read-only/save tools)', () => {
       'recruit_channel_history',
       'recruit_channel_download',
       'recruit_channel_request_attachment',
+      'recruit_channel_accept_attachment',
       'recruit_channel_send',
       'recruit_channel_greet',
       'recruit_channel_mark_read',

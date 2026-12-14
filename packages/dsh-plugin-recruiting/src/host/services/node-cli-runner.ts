@@ -478,7 +478,7 @@ export interface NodeCliRunnerOptions {
   gracefulKillMs?: number
   minReadIntervalMs?: number
   /**
-   * 只要处理过候选人单人会话（history / attachments / download / request-attachment / send），
+   * 只要处理过候选人单人会话（history / attachments / download / request-attachment / accept-attachment / send），
    * 默认像真人点进聊天窗口一样自动将该会话未读消息标记为已读（无需用户提示）。
    * 生产环境（默认 executor）默认开启；使用自定义 mock executor 的单测默认关闭，除非显式传 `true`。
    */
@@ -624,6 +624,7 @@ const CONTROLLED_CHAT_WRITE_SUBCOMMANDS = new Set([
   'send',
   'send-message',
   'request-attachment',
+  'accept-attachment',
   'mark-read',
   'communication-mark-read'
 ])
@@ -4004,7 +4005,7 @@ export class NodeCliRunner {
   }
 
   private async hydrateBossWriteInput(
-    subcommand: 'request-attachment' | 'send' | 'greet' | 'mark-read',
+    subcommand: 'request-attachment' | 'accept-attachment' | 'send' | 'greet' | 'mark-read',
     rawInput: Record<string, unknown>,
     workspaceDir: string | undefined
   ): Promise<Record<string, unknown>> {
@@ -4287,7 +4288,7 @@ export class NodeCliRunner {
       return out
     }
 
-    if (subcommand === 'request-attachment') {
+    if (subcommand === 'request-attachment' || subcommand === 'accept-attachment') {
       const existingCand = isPlainRecord(out.candidate) ? out.candidate : null
       const convObj = isPlainRecord(out.conversation) ? out.conversation : null
       const lookupKeys = [
@@ -5340,7 +5341,7 @@ export class NodeCliRunner {
     platform: PlatformId,
     primaryResult: CliExecutionResult<Record<string, unknown>>,
     hints: {
-      action: 'history' | 'attachments' | 'download' | 'request-attachment' | 'send'
+      action: 'history' | 'attachments' | 'download' | 'request-attachment' | 'accept-attachment' | 'send'
       candidateRef?: string
       uid?: string
       sessionId?: string
@@ -7495,7 +7496,7 @@ export class NodeCliRunner {
 
   private async runControlledChatWrite(
     platform: PlatformId,
-    subcommand: 'request-attachment' | 'send' | 'greet' | 'mark-read',
+    subcommand: 'request-attachment' | 'accept-attachment' | 'send' | 'greet' | 'mark-read',
     params: {
       input?: Record<string, unknown>
       execute?: boolean
@@ -7504,6 +7505,42 @@ export class NodeCliRunner {
       workspaceDir?: string
     } = {}
   ): Promise<CliExecutionResult<Record<string, unknown>>> {
+    if (subcommand === 'accept-attachment' && platform !== 'boss') {
+      const msg = `平台 ${platform} 不支持 accept-attachment，该工具仅适用于 BOSS直聘（platform: "boss"）。`
+      const signal: LiepinSignalClassification = {
+        exitCode: 3,
+        category: 'business_error',
+        kind: 'business_error',
+        isRiskBlocked: false,
+        isAuthLost: false,
+        retryable: false,
+        code: 'BOSS_ONLY_OPERATION',
+        chineseReason: msg,
+        remediation:
+          'recruit_channel_accept_attachment 仅用于 BOSS直聘接受候选人主动发来的附件简历邀请；其他平台请直接使用 recruit_channel_attachments 与 recruit_channel_download。'
+      }
+      return {
+        ok: false,
+        exitCode: 3,
+        category: signal.category,
+        data: {
+          retryable: false,
+          platform,
+          action: 'accept-attachment',
+          errorCode: 'BOSS_ONLY_OPERATION',
+          supportedPlatforms: ['boss'],
+          remediation: signal.remediation
+        },
+        errorCode: 'BOSS_ONLY_OPERATION',
+        errorMessage: msg,
+        rawStdout: '',
+        rawStderr: msg,
+        signal,
+        durationMs: 0,
+        subcommand: 'accept-attachment'
+      }
+    }
+
     if (platform === '51job' && subcommand === 'mark-read') {
       const msg = '前程无忧（51job）CLI 不支持 mark-read 命令。'
       const signal = classifyPlatformSignal('51job', `CAPABILITY_UNAVAILABLE: ${msg}`, 3, {
@@ -7533,8 +7570,9 @@ export class NodeCliRunner {
     // - Preview (`execute !== true`) MUST NOT pass `--request-id`
     // - Execute (`execute === true`) requires `--plan PLAN.json --execute --request-id ID`
     if (platform === 'zhilian') {
+      const zhilianSubcommand = subcommand as 'request-attachment' | 'send' | 'greet' | 'mark-read'
       const cmdTokens =
-        subcommand === 'mark-read' ? ['communication', 'mark-read'] : [subcommand]
+        zhilianSubcommand === 'mark-read' ? ['communication', 'mark-read'] : [zhilianSubcommand]
       const rawInput = params.input ?? {}
       const existingPlan =
         typeof rawInput.plan === 'string' && rawInput.plan.trim() ? rawInput.plan.trim() : null
@@ -7560,7 +7598,7 @@ export class NodeCliRunner {
           data: {
             retryable: false,
             platform: 'zhilian',
-            action: subcommand,
+            action: zhilianSubcommand,
             errorCode: blocked.errorCode,
             missingFields: blocked.missingFields,
             remediation: blocked.remediation,
@@ -7587,7 +7625,7 @@ export class NodeCliRunner {
           )
         }
         const hydrated = await this.hydrateZhilianContactInput(
-          subcommand,
+          zhilianSubcommand,
           rawInput,
           undefined,
           params.workspaceDir
@@ -7597,15 +7635,18 @@ export class NodeCliRunner {
         }
         const hasInput = Object.keys(hydrated.payload).length > 0
         if (hasInput) {
-          return withTempJsonInputFile(`dsh-zhilian-${subcommand}`, hydrated.payload, (filePath) =>
-            this.runChannelCommand<Record<string, unknown>>(
-              'zhilian',
-              [...cmdTokens, '--input', filePath],
-              {
-                workspaceDir: params.workspaceDir,
-                allowControlledChatWrite: true
-              }
-            )
+          return withTempJsonInputFile(
+            `dsh-zhilian-${zhilianSubcommand}`,
+            hydrated.payload,
+            (filePath) =>
+              this.runChannelCommand<Record<string, unknown>>(
+                'zhilian',
+                [...cmdTokens, '--input', filePath],
+                {
+                  workspaceDir: params.workspaceDir,
+                  allowControlledChatWrite: true
+                }
+              )
           )
         }
         return this.runChannelCommand<Record<string, unknown>>('zhilian', cmdTokens, {
@@ -7627,7 +7668,7 @@ export class NodeCliRunner {
       }
 
       const hydrated = await this.hydrateZhilianContactInput(
-        subcommand,
+        zhilianSubcommand,
         rawInput,
         effectiveRequestId,
         params.workspaceDir
@@ -7640,10 +7681,10 @@ export class NodeCliRunner {
       if (this.executor === defaultCommandExecutor) {
         await fs.mkdir(planDir, { recursive: true, mode: 0o700 }).catch(() => undefined)
       }
-      const planFile = path.join(planDir, `${subcommand}-${effectiveRequestId}.plan.json`)
+      const planFile = path.join(planDir, `${zhilianSubcommand}-${effectiveRequestId}.plan.json`)
 
       const planRes = await withTempJsonInputFile(
-        `dsh-zhilian-${subcommand}`,
+        `dsh-zhilian-${zhilianSubcommand}`,
         hydrated.payload,
         (filePath) =>
           this.runChannelCommand<Record<string, unknown>>(
@@ -7783,6 +7824,29 @@ export class NodeCliRunner {
     if (params.execute === true) {
       return this.autoMarkConversationReadAfterChatAction(platform, res, {
         action: 'request-attachment',
+        input: params.input,
+        workspaceDir: params.workspaceDir,
+        skipAutoMarkRead: params.skipAutoMarkRead
+      })
+    }
+    return res
+  }
+
+  async channelAcceptAttachment(
+    platform: PlatformId,
+    params: {
+      input?: Record<string, unknown>
+      execute?: boolean
+      preflight?: boolean
+      requestId?: string
+      workspaceDir?: string
+      skipAutoMarkRead?: boolean
+    } = {}
+  ): Promise<CliExecutionResult<Record<string, unknown>>> {
+    const res = await this.runControlledChatWrite(platform, 'accept-attachment', params)
+    if (platform === 'boss' && params.execute === true) {
+      return this.autoMarkConversationReadAfterChatAction(platform, res, {
+        action: 'accept-attachment',
         input: params.input,
         workspaceDir: params.workspaceDir,
         skipAutoMarkRead: params.skipAutoMarkRead

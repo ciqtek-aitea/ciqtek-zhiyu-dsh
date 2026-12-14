@@ -11,15 +11,15 @@
   - 智联：`node ${RECRUITING_SKILLS_DIR}/packages/zhilian/bin/recruit-zhilian.mjs --workspace ~/.local/share/zhiyu-workbench <subcommand>`
   - 前程无忧：`node ${RECRUITING_SKILLS_DIR}/packages/51job/bin/recruit-51job.mjs --workspace ~/.local/share/zhiyu-workbench <subcommand>`
 
-### 1. 优先使用原生招聘工具（`@ciqtek/dsh-plugin-recruiting`，共 42 个）
-- **通用跨平台核心工具（17 个，均接受 `platform: "liepin" | "boss" | "zhilian" | "51job"` 及可选 `account` 指定多账号槽位/备注名/实名）**：
+### 1. 优先使用原生招聘工具（`@ciqtek/dsh-plugin-recruiting`，共 43 个）
+- **通用跨平台核心工具（18 个，均接受 `platform: "liepin" | "boss" | "zhilian" | "51job"` 及可选 `account` 指定多账号槽位/备注名/实名）**：
   - `recruit_channel_accounts`：本地零网络只读列出四平台全部已配置账号槽位、备注名、登录人实名、在线/锁定/暂停状态、是否默认与已同步在招岗数（多账号路由前随时可查）
   - `recruit_channel_whoami` / `recruit_channel_jobs` / `recruit_channel_quota`：核验账号、职位与商业额度（`jobs` 自动保留下线岗位并标注已配置的「岗位提示词」，多账号按 `(platform, accountId)` 独立隔离）
   - `recruit_channel_recommend` / `recruit_channel_search`：**逐页深翻 + 卡片仅作宽召回**——先翻 1 页并结合岗位提示词做宽召回初滤；合适人选不足时传 `resume: true` 沿 SQLite 断点游标续翻下一页，直至满足目标或 `exhausted: true`；`search` 支持 `schemaOnly: true` 离线查筛选项字典
   - `recruit_channel_inbox` / `recruit_channel_conversations` / `recruit_channel_history`：读取未读会话快照、按条件筛选沟通会话列表（支持职位/未读及智联全部状态分栏与标签透传）、读取单人完整聊天消息记录（均精简投影防撑爆上下文）
   - `recruit_channel_resume`：**打招呼前必读完整在线简历全文**——读取指定候选人完整在线简历全文，后端自动 100% 无损归档入「招聘审阅台」留痕人才库并实时推进当前批次（按 `${platform}:${uid}` 隔离；猎聘与前程无忧查看简历需传 `execute: true`，前程无忧严格逐人读取，严禁批量）
   - `recruit_channel_attachments` / `recruit_channel_download`：查询附件原件元数据，以及**下载候选人本人 PDF/Word 附件简历原件**并自动校验 SHA-256 与文件完整性、归档为 `original_attachment/verified=true` 实时推入「招聘审阅台」（审阅台自动优先直出原件 PDF 并解锁知遇推送）
-  - `recruit_channel_request_attachment` / `recruit_channel_send` / `recruit_channel_greet` / `recruit_channel_mark_read`：聊天受控写操作原生工具（默认安全预览，`execute: true` 执行；全程受通道互斥锁、固定 `requestId` 幂等与退出码 4 保护；`recruit_channel_greet` 严格执行“先读完整在线简历全文”代码级硬门禁）
+  - `recruit_channel_request_attachment` / `recruit_channel_accept_attachment`（BOSS专用） / `recruit_channel_send` / `recruit_channel_greet` / `recruit_channel_mark_read`：聊天受控写操作原生工具（默认安全预览，`execute: true` 执行；全程受通道互斥锁、固定 `requestId` 幂等与退出码 4 保护；`recruit_channel_greet` 严格执行“先读完整在线简历全文”代码级硬门禁）
   - `recruit_channel_cursors`：本地零网络查看或重置（`reset: true`）各岗位/渠道的 SQLite 翻页游标进度
 - **猎聘兼容工具（8 个）**：`recruit_liepin_whoami` / `jobs` / `quota` / `recommend` / `search` / `resume` / `attachments` / `cursors` 与跨平台工具保持完全兼容。
 - **跨平台共享审阅、知遇推送与导入工具（5 个）**：
@@ -30,7 +30,7 @@
   - `recruit_zhiyu_push`：**受控推送知遇发起业务筛选（模式 B）**——默认 `execute: false` 仅做策略 2 原件核验预览（0 网络写入）；仅在 HR 明确指令上传知遇、点名面试官唯一命中且全员具备已核本人原件时传 `execute: true` 与 `confirmedByUser: true` 执行直推，自动同步校准台状态并广播 SSE。
 
 ### 1.5 审阅台强制关联红线（严禁绕开原生工具抓简历）
-- 严格遵循用户指令：用户要求收集**附件简历原件**时，调用 `recruit_channel_attachments` → `recruit_channel_download`（或按需 `recruit_channel_request_attachment`）自动校验并归档 PDF/Word 原件入台；用户要求抓**在线简历**时调用 `recruit_channel_resume`；
+- 严格遵循用户指令：用户要求收集**附件简历原件**时，调用 `recruit_channel_attachments` →（BOSS 如有候选人主动发来的待接受邀请先调 `recruit_channel_accept_attachment`）→ `recruit_channel_download`（或按需 `recruit_channel_request_attachment`）自动校验并归档 PDF/Word 原件入台；用户要求抓**在线简历**时调用 `recruit_channel_resume`；
 - 1~20 人小批量抓取**严禁手写 bash/node 脚本绕开原生工具**，让右侧「招聘审阅台」实时出现转动圆圈「正在抓取简历 / 正在下载附件简历原件」批次并逐人入库；超大批量使用脚本抓取后必须通过 `recruit_workbench_import_resumes` 导入审阅台，绝不可只导出 `.md`/`.csv` 文件。
 
 ### 1.6 全岗位通用智联零遗漏寻访策略（适用任意现有与未来新岗位，纯按一轮一轮推进）
@@ -45,7 +45,7 @@
 - 若单条长会话持续多轮深挖导致上下文占用过高，优先按轮次分批落盘后新开干净会话继续（所有已读简历、翻页游标与评审结论均持久化在本地账本，新会话零丢失）。
 
 ### 3. 四平台受控沟通写操作与禁发岗红线
-- 支持通过对应平台原生工具执行合法寻聘沟通操作（`greet`、`send`、`request-attachment`、`download`、`mark-read`）；
+- 支持通过对应平台原生工具执行合法寻聘沟通操作（`greet`、`send`、`request-attachment`、`accept-attachment`、`download`、`mark-read`）；
 - **全面禁止四平台岗位写操作**：猎聘、BOSS直聘、智联招聘、前程无忧仅允许只读查岗（`jobs`），严禁创建/建草稿、发布、上线、下架、修改、复制、重开或删除岗位，凡此类请求一律明确拒绝并引导 HR 在对应招聘平台或左侧内嵌平台页签手动操作；
 - 严格遵守单账号单线串行节流、固定 `requestId` 幂等、商业额度保护与永不私自清风控锁红线；对审阅台候选人执行外发跟进前先核对原账号与原件态并列简洁清单等 HR 回「确认」。
 

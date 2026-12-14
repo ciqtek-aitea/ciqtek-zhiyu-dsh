@@ -554,7 +554,7 @@ describe('Item #244 — Four-Platform Post-Download Hydration & Unlocked Contact
   })
 
   it('auto-hydrates Zhilian and 51job online resumes after attachment download, degrades gracefully on CLI failure without blocking autoZhiyuPushService, and preserves security invariants', async () => {
-    expect(ALL_RECRUITING_TOOL_NAMES).toHaveLength(42)
+    expect(ALL_RECRUITING_TOOL_NAMES).toHaveLength(43)
     expect(evaluateDingTalkHmToolGuard('recruit_calibration_get', true).allowed).toBe(false)
     expect(evaluateDingTalkHmToolGuard('recruit_calibration_get', false).allowed).toBe(true)
 

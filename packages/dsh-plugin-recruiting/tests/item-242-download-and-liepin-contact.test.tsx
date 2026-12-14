@@ -302,8 +302,8 @@ describe('Item #242 — Unlocked Contact Extraction, Post-Download Liepin Hydrat
     ).rejects.toThrow()
   })
 
-  it('auto-hydrates Liepin unlocked resume-view (omitting roundId) + official PDF export after recruit_channel_download, degrades gracefully on export failure, and exposes plaintext contact to local HR recruit_calibration_get while keeping @xs 42/42 unchanged', async () => {
-    expect(ALL_RECRUITING_TOOL_NAMES).toHaveLength(42)
+  it('auto-hydrates Liepin unlocked resume-view (omitting roundId) + official PDF export after recruit_channel_download, degrades gracefully on export failure, and exposes plaintext contact to local HR recruit_calibration_get while keeping @xs 43/43 unchanged', async () => {
+    expect(ALL_RECRUITING_TOOL_NAMES).toHaveLength(43)
     expect(ALL_RECRUITING_TOOL_NAMES).toContain('recruit_calibration_get')
     expect(evaluateDingTalkHmToolGuard('recruit_calibration_get', true).allowed).toBe(false)
     expect(evaluateDingTalkHmToolGuard('recruit_calibration_get', false).allowed).toBe(true)

@@ -525,8 +525,8 @@ describe('Item #223 North-Star Simplified Design (3 Pillars)', () => {
   })
 
   it('Pillar 3 Security: blocks @xs (42-tool static deny + runtime ctx.tools.guard) and [DINGTALK_HM_SESSION] on calibration tools, and verifies North-Star prompt rules', async () => {
-    // 1. Static tool list is strictly 42 tools and includes both calibration tools
-    expect(ALL_RECRUITING_TOOL_NAMES).toHaveLength(42)
+    // 1. Static tool list is strictly 43 tools and includes both calibration tools
+    expect(ALL_RECRUITING_TOOL_NAMES).toHaveLength(43)
     expect(ALL_RECRUITING_TOOL_NAMES).toContain('recruit_calibration_list')
     expect(ALL_RECRUITING_TOOL_NAMES).toContain('recruit_calibration_get')
 
@@ -594,7 +594,7 @@ describe('Item #223 North-Star Simplified Design (3 Pillars)', () => {
         skipStartupHydration: true,
         dshToolsModule: createFallbackDshToolsModule()
       })
-      expect(registeredTools.size).toBe(42)
+      expect(registeredTools.size).toBe(43)
       expect(registeredGuard).not.toBeNull()
 
       const xsBlockedList = registeredGuard!({
@@ -620,7 +620,7 @@ describe('Item #223 North-Star Simplified Design (3 Pillars)', () => {
 
     // 4. North-Star prompt assertions
     const prompt = buildRecruitingSystemPrompt(true)
-    expect(RECRUITING_SYSTEM_PROMPT).toContain('共 42 个工具')
+    expect(RECRUITING_SYSTEM_PROMPT).toContain('共 43 个工具')
     expect(prompt).toContain('合适即打招呼再入审阅台，不打招呼的不进')
     expect(prompt).toContain('5~10 个招呼')
     expect(prompt).toContain('recruit_calibration_list')

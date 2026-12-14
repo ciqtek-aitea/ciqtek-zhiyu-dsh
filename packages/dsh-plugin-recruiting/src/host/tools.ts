@@ -6,6 +6,7 @@ import {
   isVisibleInCalibrationWorkbench
 } from '../shared/calibration-semantics.js'
 import {
+  channelAcceptAttachmentInputSchema,
   inferSourcingChannelFromIdentifier,
   jobContextSchema,
   jobPromptPlatformSchema,
@@ -14,6 +15,7 @@ import {
   reviewCandidateSchema,
   reviewRoundFileSchema
 } from '../shared/schemas.js'
+export { channelAcceptAttachmentInputSchema } from '../shared/schemas.js'
 import {
   DEFAULT_LIEPIN_ONLINE_EXPORT_FORMAT,
   type AutoPushAttemptResult,
@@ -4145,6 +4147,51 @@ export function createRecruitingToolRegistry(
     }
   }
 
+  const channelAcceptAttachmentTool: RecruitingToolDefinition<
+    z.infer<typeof channelAcceptAttachmentInputSchema>
+  > = {
+    name: 'recruit_channel_accept_attachment',
+    description:
+      'BOSS直聘受控写工具：接受候选人主动发来的附件简历邀请（仅支持 platform: "boss"，其他平台 0 进程返回 BOSS_ONLY_OPERATION；多账号无唯一归属时 0 网络硬拒确认；默认 execute=false 离线预览，传 execute: true 真实执行，接受后立即调用 recruit_channel_download 下载原件入台）。',
+    readOnly: false,
+    inputSchema: channelAcceptAttachmentInputSchema,
+    execute: async (input) => {
+      const effectiveInput = mergeControlledChatWriteInput(
+        input as unknown as z.infer<typeof channelControlledChatWriteInputSchema>
+      )
+      if (input.platform !== 'boss') {
+        const rejected = await cliRunner.channelAcceptAttachment(input.platform, {
+          input: effectiveInput,
+          execute: input.execute,
+          preflight: input.preflight,
+          requestId: input.requestId
+        })
+        return formatCliToolResult(rejected)
+      }
+      const resolved = await resolveToolAccount({
+        platform: 'boss',
+        account: input.account,
+        jobId: readFirstNonEmptyString(effectiveInput, ['jobId', 'jobNumber', 'encryptJobId']),
+        jobTitle: extractJobTitleHint(effectiveInput),
+        candidateHints: extractWriteCandidateHints(effectiveInput),
+        isWriteAction: true
+      })
+      const { result } = await runForResolvedAccount(
+        'recruit_channel_accept_attachment',
+        { ...(input as unknown as Record<string, unknown>), input: effectiveInput },
+        resolved,
+        () =>
+          cliRunner.channelAcceptAttachment('boss', {
+            input: effectiveInput,
+            execute: input.execute,
+            preflight: input.preflight,
+            requestId: input.requestId
+          })
+      )
+      return formatAccountCliToolResult(result, resolved)
+    }
+  }
+
   const channelSendTool: RecruitingToolDefinition<
     z.infer<typeof channelControlledChatWriteInputSchema>
   > = {
@@ -5061,6 +5108,7 @@ export function createRecruitingToolRegistry(
     channelHistoryTool,
     channelDownloadTool,
     channelRequestAttachmentTool,
+    channelAcceptAttachmentTool,
     channelSendTool,
     channelGreetTool,
     channelMarkReadTool,
