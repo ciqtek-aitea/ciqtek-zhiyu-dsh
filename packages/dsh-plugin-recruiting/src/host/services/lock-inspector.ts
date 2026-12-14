@@ -1,0 +1,664 @@
+import type fsSync from 'node:fs'
+import fs from 'node:fs/promises'
+import path from 'node:path'
+import type { PlatformId } from '../../shared/types.js'
+
+export const HEX64_DIR_RE = /^[a-f0-9]{64}$/i
+const HEX64_LOCK_PREFIX_RE = /^([a-f0-9]{12})[a-f0-9]{52}(\..+)$/i
+
+export const IDEMPOTENT_READ_STATE_OPERATIONS = new Set([
+  'mark-read',
+  'communication-mark-read'
+])
+
+export const WRITE_LOCK_ERROR_CODES = new Set([
+  'WRITE_LOCK_PRESENT',
+  'UNRESOLVED_REQUESTS',
+  'UNRESOLVED_REQUEST_INTENT',
+  'ACCOUNT_LOCK_PRESENT',
+  'ACCOUNT_LOCK_UNRESOLVED',
+  'ACCOUNT_ACTION_UNRESOLVED',
+  'STALE_WRITE_LOCK_DEAD_PID',
+  'STALE_WRITE_LOCK',
+  'WRITE_LOCK_STUCK',
+  'EXTERNAL_ACTION_UNKNOWN',
+  'ACCOUNT_BUSY',
+  'ACCOUNT_LOCKED',
+  'LOCK_BUSY',
+  'STALE_ACCOUNT_LOCK'
+])
+
+export const WRITE_LOCK_ERROR_RE =
+  /\b(?:WRITE_LOCK_PRESENT|UNRESOLVED_REQUESTS|UNRESOLVED_REQUEST_INTENT|ACCOUNT_LOCK_PRESENT|ACCOUNT_LOCK_UNRESOLVED|ACCOUNT_ACTION_UNRESOLVED|STALE_WRITE_LOCK_DEAD_PID|STALE_WRITE_LOCK|WRITE_LOCK_STUCK|EXTERNAL_ACTION_UNKNOWN|ACCOUNT_BUSY|ACCOUNT_LOCKED|LOCK_BUSY|STALE_ACCOUNT_LOCK)\b/i
+
+export interface InspectedLockRecord {
+  lockPath: string
+  displayPath: string
+  lockDir: string
+  requestId: string | null
+  operation: string | null
+  pid: number | null
+  pidAlive: boolean | null
+  hasSubmission: boolean
+  receiptOutcome: string | null
+  definitiveNoEffect: boolean
+  intentStatus: string | null
+  startedAt: string | null
+  ageMs: number
+  stale: boolean
+  suppressedIdempotentMarkRead: boolean
+}
+
+export interface InspectedUnresolvedIntent {
+  sourcePath: string
+  displayPath: string
+  lockDir: string
+  requestId: string
+  operation: string | null
+  status: string | null
+  hasSubmission: boolean
+  definitiveNoEffect: boolean
+  idempotentMarkRead: boolean
+}
+
+export interface SlotLockInspectionResult {
+  locks: InspectedLockRecord[]
+  /** Actionable stale locks (dead PID or aged PID-less), excluding dead-PID idempotent mark-read locks. */
+  staleLocks: InspectedLockRecord[]
+  /** Verified dead-PID idempotent mark-read locks suppressed from urgent blocker escalation. */
+  suppressedMarkReadLocks: InspectedLockRecord[]
+  /** Locks currently owned by a live PID. */
+  activePidLocks: InspectedLockRecord[]
+  /** Non-mark-read unresolved intents on disk. */
+  unresolvedIntents: InspectedUnresolvedIntent[]
+  /** All unresolved intents on disk (including legacy mark-read). */
+  allUnresolvedIntents: InspectedUnresolvedIntent[]
+}
+
+export function isIdempotentReadStateOperation(op?: string | null): boolean {
+  if (!op) return false
+  return IDEMPOTENT_READ_STATE_OPERATIONS.has(op.trim().toLowerCase())
+}
+
+export function isWriteLockErrorCode(code?: string | null, message?: string | null): boolean {
+  const upper = (code ?? '').trim().toUpperCase()
+  if (upper && WRITE_LOCK_ERROR_CODES.has(upper)) return true
+  const combined = `${code ?? ''} ${message ?? ''}`
+  return WRITE_LOCK_ERROR_RE.test(combined)
+}
+
+export function defaultIsPidAlive(pid: number): boolean {
+  if (!Number.isInteger(pid) || pid <= 0) return false
+  try {
+    process.kill(pid, 0)
+    return true
+  } catch (err) {
+    return (err as NodeJS.ErrnoException)?.code === 'EPERM'
+  }
+}
+
+function redactSegment(segment: string): string {
+  if (HEX64_DIR_RE.test(segment)) {
+    return segment.slice(0, 12)
+  }
+  const m = HEX64_LOCK_PREFIX_RE.exec(segment)
+  if (m) {
+    return `${m[1]}${m[2]}`
+  }
+  return segment
+}
+
+function isValidLockFilename(name: string): boolean {
+  if (!name.endsWith('.lock')) return false
+  if (name.endsWith('.reclaim.lock')) return false
+  return true
+}
+
+function sanitizeSafeToken(value: unknown, maxLen = 120): string | null {
+  if (typeof value !== 'string') return null
+  const trimmed = value.trim()
+  if (!trimmed || trimmed.length > maxLen) return null
+  // Restrict to safe identifier characters (no PII prose)
+  if (!/^[a-zA-Z0-9._:@/-]+$/.test(trimmed)) return null
+  return trimmed
+}
+
+function sanitizeIsoTimestamp(value: unknown): string | null {
+  if (typeof value !== 'string') return null
+  const trimmed = value.trim()
+  if (!trimmed || trimmed.length > 48) return null
+  if (!/^\d{4}-\d{2}-\d{2}T[\d:.+-Z]+$/.test(trimmed)) return null
+  return trimmed
+}
+
+async function readJsonSafe(filePath: string): Promise<Record<string, unknown> | null> {
+  try {
+    const stat = await fs.lstat(filePath)
+    if (stat.isSymbolicLink() || !stat.isFile()) return null
+    const raw = await fs.readFile(filePath, 'utf8')
+    const parsed = JSON.parse(raw) as unknown
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      return parsed as Record<string, unknown>
+    }
+    return null
+  } catch {
+    return null
+  }
+}
+
+async function fileExistsNonSymlink(filePath: string): Promise<boolean> {
+  try {
+    const stat = await fs.lstat(filePath)
+    return !stat.isSymbolicLink() && stat.isFile()
+  } catch {
+    return false
+  }
+}
+
+function parseLockContent(raw: string): {
+  pid: number | null
+  requestId: string | null
+  operation: string | null
+  startedAt: string | null
+} {
+  const trimmed = raw.trim()
+  if (!trimmed) {
+    return { pid: null, requestId: null, operation: null, startedAt: null }
+  }
+  if (/^\d+$/.test(trimmed)) {
+    const num = Number(trimmed)
+    return {
+      pid: Number.isInteger(num) && num > 0 ? num : null,
+      requestId: null,
+      operation: null,
+      startedAt: null
+    }
+  }
+  if (trimmed.startsWith('{')) {
+    try {
+      const parsed = JSON.parse(trimmed) as Record<string, unknown>
+      const rawPid = parsed.pid ?? parsed.ownerPid
+      const pid =
+        typeof rawPid === 'number' && Number.isInteger(rawPid) && rawPid > 0 ? rawPid : null
+      const requestId = sanitizeSafeToken(parsed.requestId ?? parsed.reqId)
+      const operation = sanitizeSafeToken(
+        parsed.operation ?? parsed.action ?? parsed.kind ?? parsed.mode
+      )
+      const startedAt = sanitizeIsoTimestamp(parsed.startedAt ?? parsed.at ?? parsed.createdAt)
+      return { pid, requestId, operation, startedAt }
+    } catch {
+      return { pid: null, requestId: null, operation: null, startedAt: null }
+    }
+  }
+  return { pid: null, requestId: null, operation: null, startedAt: null }
+}
+
+const UNRESOLVED_INTENT_STATUSES = new Set([
+  'prepared',
+  'dispatching',
+  'unknown',
+  'submitted',
+  'submitted_or_unknown'
+])
+
+export async function inspectSlotLocksAndIntents(
+  dir: string,
+  options: {
+    platform?: PlatformId
+    now?: () => number
+    isPidAlive?: (pid: number) => boolean
+    staleLockThresholdMs?: number
+  } = {}
+): Promise<SlotLockInspectionResult> {
+  const empty: SlotLockInspectionResult = {
+    locks: [],
+    staleLocks: [],
+    suppressedMarkReadLocks: [],
+    activePidLocks: [],
+    unresolvedIntents: [],
+    allUnresolvedIntents: []
+  }
+
+  let rootStat: fsSync.Stats
+  try {
+    rootStat = await fs.lstat(dir)
+  } catch {
+    return empty
+  }
+  if (rootStat.isSymbolicLink() || !rootStat.isDirectory()) {
+    return empty
+  }
+
+  const nowMs = (options.now ?? Date.now)()
+  const checkPidAlive = options.isPidAlive ?? defaultIsPidAlive
+  const staleLockThresholdMs = options.staleLockThresholdMs ?? 15_000
+
+  const discoveredLocks: Array<{ lockPath: string; displayPath: string; lockDir: string }> = []
+  const seenLockPaths = new Set<string>()
+  const hexSubdirs: Array<{ fullPath: string; shortLabel: string }> = []
+
+  const registerLock = (lockPath: string, displayPath: string, lockDir: string): void => {
+    const resolved = path.resolve(lockPath)
+    if (seenLockPaths.has(resolved)) return
+    seenLockPaths.add(resolved)
+    discoveredLocks.push({ lockPath: resolved, displayPath, lockDir: path.resolve(lockDir) })
+  }
+
+  let entries: fsSync.Dirent[]
+  try {
+    entries = await fs.readdir(dir, { withFileTypes: true })
+  } catch {
+    return empty
+  }
+
+  for (const entry of entries) {
+    if (entry.isSymbolicLink()) continue
+    const fullPath = path.join(dir, entry.name)
+    if (isValidLockFilename(entry.name)) {
+      registerLock(fullPath, redactSegment(entry.name), dir)
+      continue
+    }
+    // Scan BOSS per-account hashed journal subdirectories (<64-hex>/account.lock)
+    if (entry.isDirectory() && HEX64_DIR_RE.test(entry.name)) {
+      const shortDir = redactSegment(entry.name)
+      hexSubdirs.push({ fullPath, shortLabel: shortDir })
+      const subLockPath = path.join(fullPath, 'account.lock')
+      try {
+        const subStat = await fs.lstat(subLockPath)
+        if (!subStat.isSymbolicLink()) {
+          registerLock(subLockPath, `${shortDir}/account.lock`, fullPath)
+        }
+      } catch {
+        // No account.lock in this hashed journal directory
+      }
+    }
+  }
+
+  // Also scan account-sessions/*.lock (Liepin / 51job / BOSS session locks)
+  const sessionsDir = path.join(dir, 'account-sessions')
+  try {
+    const sStat = await fs.lstat(sessionsDir)
+    if (!sStat.isSymbolicLink() && sStat.isDirectory()) {
+      const sEntries = await fs.readdir(sessionsDir, { withFileTypes: true })
+      for (const entry of sEntries) {
+        if (entry.isSymbolicLink()) continue
+        if (isValidLockFilename(entry.name)) {
+          registerLock(
+            path.join(sessionsDir, entry.name),
+            `account-sessions/${redactSegment(entry.name)}`,
+            sessionsDir
+          )
+        }
+      }
+    }
+  } catch {
+    // account-sessions directory absent
+  }
+
+  const locks: InspectedLockRecord[] = []
+  const matchedIntentRequestIds = new Set<string>()
+
+  for (const target of discoveredLocks) {
+    try {
+      const stat = await fs.lstat(target.lockPath)
+      if (stat.isSymbolicLink()) continue
+      const ageMs = Math.max(0, nowMs - stat.mtimeMs)
+
+      let rawContent = ''
+      if (stat.isDirectory()) {
+        for (const metaName of ['owner.json', 'lock.json', 'pid']) {
+          const metaPath = path.join(target.lockPath, metaName)
+          try {
+            const mStat = await fs.lstat(metaPath)
+            if (mStat.isSymbolicLink() || !mStat.isFile()) continue
+            rawContent = await fs.readFile(metaPath, 'utf8')
+            if (rawContent.trim()) break
+          } catch {
+            // Try next metadata file
+          }
+        }
+      } else if (stat.isFile()) {
+        rawContent = await fs.readFile(target.lockPath, 'utf8').catch(() => '')
+      }
+
+      const parsedLock = parseLockContent(rawContent)
+      const pid = parsedLock.pid
+      const pidAlive = pid !== null ? checkPidAlive(pid) : null
+      const requestId = parsedLock.requestId
+      let operation = parsedLock.operation
+      let hasSubmission = false
+      let receiptOutcome: string | null = null
+      let definitiveNoEffect = false
+      let intentStatus: string | null = null
+
+      if (requestId) {
+        matchedIntentRequestIds.add(requestId)
+        // 1. Inspect BOSS-style sibling <requestId>.intent.json / .submission.json / .receipt.json
+        const intentObj = await readJsonSafe(path.join(target.lockDir, `${requestId}.intent.json`))
+        if (intentObj) {
+          operation =
+            operation ??
+            sanitizeSafeToken(intentObj.operation ?? intentObj.action ?? intentObj.kind)
+          intentStatus = sanitizeSafeToken(intentObj.status)
+          if (intentObj.definitiveNoEffect === true) definitiveNoEffect = true
+        }
+
+        const subExists = await fileExistsNonSymlink(
+          path.join(target.lockDir, `${requestId}.submission.json`)
+        )
+        if (subExists) {
+          hasSubmission = true
+        }
+
+        const receiptObj = await readJsonSafe(
+          path.join(target.lockDir, `${requestId}.receipt.json`)
+        )
+        if (receiptObj) {
+          operation =
+            operation ??
+            sanitizeSafeToken(receiptObj.operation ?? receiptObj.action ?? receiptObj.kind)
+          receiptOutcome = sanitizeSafeToken(receiptObj.outcome ?? receiptObj.status)
+          if (receiptObj.definitiveNoEffect === true) definitiveNoEffect = true
+          if (receiptObj.hasSubmission === true || receiptObj.submissionRecorded === true) {
+            hasSubmission = true
+          }
+        }
+
+        // 2. Inspect Zhilian-style requests/<requestId>.json
+        const zhilianIntentObj = await readJsonSafe(
+          path.join(target.lockDir, 'requests', `${requestId}.json`)
+        )
+        if (zhilianIntentObj) {
+          operation =
+            operation ??
+            sanitizeSafeToken(
+              zhilianIntentObj.action ?? zhilianIntentObj.operation ?? zhilianIntentObj.kind
+            )
+          intentStatus = intentStatus ?? sanitizeSafeToken(zhilianIntentObj.status)
+          if (zhilianIntentObj.definitiveNoEffect === true) definitiveNoEffect = true
+          if (
+            zhilianIntentObj.hasSubmission === true ||
+            ((intentStatus === 'submitted' || intentStatus === 'submitted_or_unknown') &&
+              !isIdempotentReadStateOperation(operation))
+          ) {
+            hasSubmission = true
+          }
+        }
+      }
+
+      const stale = pidAlive === false || (pid === null && ageMs >= staleLockThresholdMs)
+      const suppressedIdempotentMarkRead =
+        stale && pidAlive === false && isIdempotentReadStateOperation(operation)
+
+      locks.push({
+        lockPath: target.lockPath,
+        displayPath: target.displayPath,
+        lockDir: target.lockDir,
+        requestId,
+        operation,
+        pid,
+        pidAlive,
+        hasSubmission,
+        receiptOutcome,
+        definitiveNoEffect,
+        intentStatus,
+        startedAt: parsedLock.startedAt,
+        ageMs,
+        stale,
+        suppressedIdempotentMarkRead
+      })
+    } catch {
+      // Lock file removed concurrently
+    }
+  }
+
+  const allUnresolvedIntents: InspectedUnresolvedIntent[] = []
+  const seenIntentIds = new Set<string>()
+
+  // 1. Liepin / 51job account-sessions/*.state.json intents
+  try {
+    const sStat = await fs.lstat(sessionsDir)
+    if (!sStat.isSymbolicLink() && sStat.isDirectory()) {
+      const sEntries = await fs.readdir(sessionsDir, { withFileTypes: true })
+      for (const entry of sEntries) {
+        if (entry.isSymbolicLink() || !entry.isFile() || !entry.name.endsWith('.state.json')) {
+          continue
+        }
+        const statePath = path.join(sessionsDir, entry.name)
+        const stateObj = await readJsonSafe(statePath)
+        const intentsObj =
+          stateObj?.intents &&
+          typeof stateObj.intents === 'object' &&
+          !Array.isArray(stateObj.intents)
+            ? (stateObj.intents as Record<string, unknown>)
+            : null
+        if (!intentsObj) continue
+        for (const [reqKey, rawIntent] of Object.entries(intentsObj)) {
+          if (!rawIntent || typeof rawIntent !== 'object' || Array.isArray(rawIntent)) continue
+          const intent = rawIntent as Record<string, unknown>
+          const status = sanitizeSafeToken(intent.status)
+          if (!status || !UNRESOLVED_INTENT_STATUSES.has(status.toLowerCase())) continue
+          const requestId = sanitizeSafeToken(intent.requestId ?? reqKey)
+          if (!requestId || seenIntentIds.has(requestId)) continue
+          seenIntentIds.add(requestId)
+          const operation = sanitizeSafeToken(intent.kind ?? intent.operation ?? intent.action)
+          const idempotentMarkRead = isIdempotentReadStateOperation(operation)
+          allUnresolvedIntents.push({
+            sourcePath: statePath,
+            displayPath: `account-sessions/${redactSegment(entry.name)}`,
+            lockDir: sessionsDir,
+            requestId,
+            operation,
+            status,
+            hasSubmission: status.toLowerCase() !== 'prepared' && !idempotentMarkRead,
+            definitiveNoEffect: intent.definitiveNoEffect === true,
+            idempotentMarkRead
+          })
+        }
+      }
+    }
+  } catch {
+    // Non-fatal
+  }
+
+  // 2. Zhilian requests/<id>.json unresolved intents
+  const requestsDir = path.join(dir, 'requests')
+  try {
+    const rStat = await fs.lstat(requestsDir)
+    if (!rStat.isSymbolicLink() && rStat.isDirectory()) {
+      const rEntries = await fs.readdir(requestsDir, { withFileTypes: true })
+      for (const entry of rEntries) {
+        if (entry.isSymbolicLink() || !entry.isFile() || !entry.name.endsWith('.json')) continue
+        const reqPath = path.join(requestsDir, entry.name)
+        const intent = await readJsonSafe(reqPath)
+        if (!intent) continue
+        const status = sanitizeSafeToken(intent.status)
+        if (!status || !UNRESOLVED_INTENT_STATUSES.has(status.toLowerCase())) continue
+        const fallbackId = entry.name.replace(/\.json$/i, '')
+        const requestId = sanitizeSafeToken(intent.requestId ?? fallbackId)
+        if (!requestId || seenIntentIds.has(requestId)) continue
+        seenIntentIds.add(requestId)
+        const operation = sanitizeSafeToken(intent.action ?? intent.operation ?? intent.kind)
+        const idempotentMarkRead = isIdempotentReadStateOperation(operation)
+        allUnresolvedIntents.push({
+          sourcePath: reqPath,
+          displayPath: `requests/${entry.name}`,
+          lockDir: dir,
+          requestId,
+          operation,
+          status,
+          hasSubmission:
+            intent.hasSubmission === true ||
+            (status.toLowerCase() !== 'prepared' && !idempotentMarkRead),
+          definitiveNoEffect: intent.definitiveNoEffect === true,
+          idempotentMarkRead
+        })
+      }
+    }
+  } catch {
+    // Non-fatal
+  }
+
+  // 3. BOSS <64-hex>/*.intent.json unresolved journal entries (even if lock file was absent)
+  for (const subdir of hexSubdirs) {
+    try {
+      const subEntries = await fs.readdir(subdir.fullPath, { withFileTypes: true })
+      for (const entry of subEntries) {
+        if (entry.isSymbolicLink() || !entry.isFile() || !entry.name.endsWith('.intent.json')) {
+          continue
+        }
+        const requestId = sanitizeSafeToken(entry.name.replace(/\.intent\.json$/i, ''))
+        if (!requestId || seenIntentIds.has(requestId)) continue
+        const intentPath = path.join(subdir.fullPath, entry.name)
+        const intent = await readJsonSafe(intentPath)
+        if (!intent) continue
+        const receipt = await readJsonSafe(path.join(subdir.fullPath, `${requestId}.receipt.json`))
+        const receiptOutcome = sanitizeSafeToken(receipt?.outcome ?? receipt?.status)
+        const definitiveNoEffect =
+          receipt?.definitiveNoEffect === true || intent.definitiveNoEffect === true
+        // Skip terminal receipts (succeeded / blocked / failure with definitiveNoEffect / settled)
+        if (
+          receipt &&
+          receiptOutcome &&
+          receiptOutcome.toLowerCase() !== 'unknown' &&
+          receiptOutcome.toLowerCase() !== 'submitted' &&
+          receiptOutcome.toLowerCase() !== 'dispatching' &&
+          receiptOutcome.toLowerCase() !== 'prepared'
+        ) {
+          continue
+        }
+        if (receipt && definitiveNoEffect) continue
+        const operation = sanitizeSafeToken(
+          intent.operation ?? intent.action ?? receipt?.operation
+        )
+        const idempotentMarkRead = isIdempotentReadStateOperation(operation)
+        const hasSubmission =
+          (await fileExistsNonSymlink(path.join(subdir.fullPath, `${requestId}.submission.json`))) ||
+          receipt?.hasSubmission === true ||
+          receipt?.submissionRecorded === true
+        const status = sanitizeSafeToken(receiptOutcome ?? intent.status) ?? (receipt ? 'unknown' : 'prepared')
+        // Only record as unresolved if there is an unknown receipt OR a matching lock OR an orphaned pre-receipt intent
+        if (!receipt && !matchedIntentRequestIds.has(requestId) && status !== 'prepared') {
+          continue
+        }
+        seenIntentIds.add(requestId)
+        allUnresolvedIntents.push({
+          sourcePath: intentPath,
+          displayPath: `${subdir.shortLabel}/${entry.name}`,
+          lockDir: subdir.fullPath,
+          requestId,
+          operation,
+          status,
+          hasSubmission,
+          definitiveNoEffect,
+          idempotentMarkRead
+        })
+      }
+    } catch {
+      // Non-fatal
+    }
+  }
+
+  const staleLocks = locks.filter((l) => l.stale && !l.suppressedIdempotentMarkRead)
+  const suppressedMarkReadLocks = locks.filter((l) => l.suppressedIdempotentMarkRead)
+  const activePidLocks = locks.filter((l) => l.pidAlive === true)
+  const unresolvedIntents = allUnresolvedIntents.filter((i) => !i.idempotentMarkRead)
+
+  return {
+    locks,
+    staleLocks,
+    suppressedMarkReadLocks,
+    activePidLocks,
+    unresolvedIntents,
+    allUnresolvedIntents
+  }
+}
+
+export function formatLockTelemetrySummary(lock: {
+  operation?: string | null
+  requestId?: string | null
+  pid?: number | null
+  pidAlive?: boolean | null
+  hasSubmission?: boolean | null
+  receiptOutcome?: string | null
+}): string {
+  const parts: string[] = []
+  parts.push(`操作=${lock.operation || '未知'}`)
+  if (lock.requestId) {
+    parts.push(`requestId=${lock.requestId}`)
+  }
+  if (lock.pidAlive === false) {
+    parts.push(`进程存活=否${lock.pid ? `(PID ${lock.pid})` : ''}`)
+  } else if (lock.pidAlive === true) {
+    parts.push(`进程存活=是${lock.pid ? `(PID ${lock.pid})` : ''}`)
+  } else if (lock.pid) {
+    parts.push(`PID=${lock.pid}`)
+  }
+  if (typeof lock.hasSubmission === 'boolean') {
+    parts.push(`提交证据=${lock.hasSubmission ? '有' : '无'}(hasSubmission=${lock.hasSubmission})`)
+  }
+  if (lock.receiptOutcome) {
+    parts.push(`receipt=${lock.receiptOutcome}`)
+  }
+  return parts.join('，')
+}
+
+export async function archiveLockFileToResolved(
+  lockPath: string,
+  metadata: {
+    requestId?: string | null
+    operation?: string | null
+    pid?: number | null
+    pidAlive?: boolean | null
+    hasSubmission?: boolean
+    reason: string
+    archivedBy: string
+  }
+): Promise<string | null> {
+  try {
+    const stat = await fs.lstat(lockPath)
+    if (stat.isSymbolicLink()) return null
+    const lockDir = path.dirname(lockPath)
+    const resolvedDir = path.join(lockDir, 'resolved')
+    await fs.mkdir(resolvedDir, { recursive: true, mode: 0o700 })
+
+    let originalContent: unknown = null
+    if (stat.isFile()) {
+      const raw = await fs.readFile(lockPath, 'utf8').catch(() => '')
+      try {
+        originalContent = raw.trim().startsWith('{') ? JSON.parse(raw) : raw.trim()
+      } catch {
+        originalContent = raw.trim()
+      }
+    }
+
+    const safeReq = (metadata.requestId || 'lock').replace(/[^a-zA-Z0-9._-]/g, '_').slice(0, 80)
+    const stamp = new Date().toISOString().replace(/[:.]/g, '-')
+    const archivePath = path.join(resolvedDir, `${safeReq}.dsh-lock-archived-${stamp}.json`)
+    const archivePayload = {
+      archivedAt: new Date().toISOString(),
+      archivedBy: metadata.archivedBy,
+      reason: metadata.reason,
+      requestId: metadata.requestId ?? null,
+      operation: metadata.operation ?? null,
+      pid: metadata.pid ?? null,
+      pidAlive: metadata.pidAlive ?? null,
+      hasSubmission: metadata.hasSubmission ?? false,
+      lockFileName: path.basename(lockPath),
+      originalLock: originalContent
+    }
+    await fs.writeFile(archivePath, `${JSON.stringify(archivePayload, null, 2)}\n`, {
+      encoding: 'utf8',
+      mode: 0o600
+    })
+
+    if (stat.isDirectory()) {
+      await fs.rm(lockPath, { recursive: true, force: true })
+    } else {
+      await fs.unlink(lockPath)
+    }
+    return archivePath
+  } catch {
+    return null
+  }
+}

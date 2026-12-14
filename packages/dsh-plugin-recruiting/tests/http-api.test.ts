@@ -203,13 +203,13 @@ describe('Host HTTP API (/api/recruiting/*)', () => {
     expect(pollRes.status).toBe(200)
     expect((pollRes.body as { data: { status: string } }).data.status).toBe('approved')
 
-    // 5. Health (all 4 items pass now!)
+    // 5. Health (all 7 items pass now across node + CLI + zhiyu + all 4 recruiting platforms!)
     const healthRes = await httpRouter.handleRequest({
       method: 'GET',
       path: '/api/recruiting/health'
     })
     expect(healthRes.status).toBe(200)
-    expect((healthRes.body as { data: { allPassed: boolean; items: unknown[] } }).data.items).toHaveLength(4)
+    expect((healthRes.body as { data: { allPassed: boolean; items: unknown[] } }).data.items).toHaveLength(7)
     expect((healthRes.body as { data: { allPassed: boolean } }).data.allPassed).toBe(true)
 
     // 6. Reviewers search

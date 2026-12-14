@@ -9046,20 +9046,38 @@ export async function apply(
 
         // Guard B circuit-breaker: inspect Shell / native CLI result for risk, auth loss, platform stop, hold, or exit code 4
         if (inferredPlatform && resultPayload !== undefined) {
-          const resultText =
-            typeof resultPayload === 'string'
-              ? resultPayload
-              : (() => {
-                  try {
-                    return JSON.stringify(resultPayload)
-                  } catch {
-                    return String(resultPayload)
-                  }
-                })()
           const resultObj =
             resultPayload && typeof resultPayload === 'object' && !Array.isArray(resultPayload)
               ? (resultPayload as Record<string, unknown>)
               : null
+          // Strip best-effort `autoMarkRead` metadata from succeeded primary results so an
+          // autoMarkRead timeout/error never triggers Guard B circuit-breaker or blocker alerts!
+          const sanitizedPayloadForGuard =
+            resultObj &&
+            resultObj.ok === true &&
+            resultObj.data &&
+            typeof resultObj.data === 'object' &&
+            !Array.isArray(resultObj.data) &&
+            'autoMarkRead' in (resultObj.data as Record<string, unknown>)
+              ? {
+                  ...resultObj,
+                  data: Object.fromEntries(
+                    Object.entries(resultObj.data as Record<string, unknown>).filter(
+                      ([k]) => k !== 'autoMarkRead'
+                    )
+                  )
+                }
+              : resultPayload
+          const resultText =
+            typeof sanitizedPayloadForGuard === 'string'
+              ? sanitizedPayloadForGuard
+              : (() => {
+                  try {
+                    return JSON.stringify(sanitizedPayloadForGuard)
+                  } catch {
+                    return String(sanitizedPayloadForGuard)
+                  }
+                })()
           const exitCode =
             typeof resultObj?.exitCode === 'number'
               ? resultObj.exitCode

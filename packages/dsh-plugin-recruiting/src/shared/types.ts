@@ -110,6 +110,37 @@ export interface ChannelWorkspaceWarning {
   canClearStop?: boolean
   stopReasonSummary?: string
   stopObservedAt?: string | null
+  canReconcileStaleLock?: boolean
+  lockOperation?: string | null
+  lockRequestId?: string | null
+  lockPidAlive?: boolean | null
+  lockHasSubmission?: boolean | null
+}
+
+export interface ChannelReconcileStaleLockResult {
+  action: 'no_stale_lock' | 'settled_offline' | 'read_only_reconcile_only' | 'settle_failed'
+  cleared: boolean
+  refusedAutoClear: boolean
+  reasonCode: string
+  message: string
+  platform: PlatformId
+  accountId: string
+  lock?: {
+    displayPath?: string
+    requestId: string | null
+    operation: string | null
+    pid: number | null
+    pidAlive: boolean | null
+    hasSubmission: boolean
+    receiptOutcome: string | null
+    intentStatus: string | null
+  } | null
+  archivedPath?: string | null
+  reconcileOk?: boolean
+  reconcileErrorCode?: string | null
+  reconcileErrorMessage?: string | null
+  verification?: Record<string, unknown> | null
+  status: ChannelSessionStatus
 }
 
 export interface ChannelSessionStatus {
@@ -623,7 +654,14 @@ export interface UploaderDeviceInfo {
   os: string
 }
 
-export type DiagnosticCheckId = 'node' | 'liepin_cli' | 'zhiyu' | 'liepin'
+export type DiagnosticCheckId =
+  | 'node'
+  | 'liepin_cli'
+  | 'zhiyu'
+  | 'liepin'
+  | 'boss'
+  | 'zhilian'
+  | '51job'
 
 export interface DiagnosticItem {
   id: DiagnosticCheckId

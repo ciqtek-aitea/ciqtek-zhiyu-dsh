@@ -19,12 +19,21 @@ import type {
   ChannelInterventionKind,
   ChannelLockMode,
   ChannelQuotaSummary,
+  ChannelReconcileStaleLockResult,
   ChannelSessionStatus,
   ChannelSlotKey,
   ChannelWorkspaceWarning,
   PlatformId,
   ResolvedChannelAccountSlot
 } from '../../shared/types.js'
+import {
+  archiveLockFileToResolved,
+  defaultIsPidAlive,
+  formatLockTelemetrySummary,
+  inspectSlotLocksAndIntents,
+  isIdempotentReadStateOperation,
+  isWriteLockErrorCode
+} from './lock-inspector.js'
 
 export type ChannelTarget = PlatformId | ChannelSlotKey
 import {
@@ -479,6 +488,15 @@ export interface ChannelProtocolClient {
     workspaceDir?: string,
     options?: { humanVerified?: boolean }
   ) => Promise<CliExecutionResult<Record<string, unknown>>>
+  reconcile?: (params: {
+    requestId: string
+    messageId?: string
+    jobNumber?: string
+    settle?: 'confirmed-not-sent' | 'confirmed-sent' | 'confirmed-accepted' | 'abandoned-no-retry'
+    reason?: string
+    execute?: boolean
+    workspaceDir?: string
+  }) => Promise<CliExecutionResult<Record<string, unknown>>>
   abortActive: () => void
 }
 
@@ -528,6 +546,7 @@ export interface ChannelCoordinatorOptions {
   whoamiRetryDelayMs?: number
   whoamiTransportCooldownMs?: number
   now?: () => number
+  isPidAlive?: (pid: number) => boolean
   platformStateRoot?: string
   onPlatformSessionPathUpdated?: (
     platform: PlatformId,
@@ -715,6 +734,13 @@ export function createPlatformProtocolClient(
         workspaceDir?: string,
         options?: { humanVerified?: boolean }
       ) => wrap(() => runner.workspaceClearHold(note, workspaceDir ?? ws, options)),
+      reconcile: (params) =>
+        wrap(() =>
+          runner.channelReconcile('liepin', {
+            ...params,
+            workspaceDir: params.workspaceDir ?? ws
+          })
+        ),
       abortActive: () => runner.abortActive(slot ? slot.slotKey : 'liepin')
     }
   }
@@ -746,6 +772,13 @@ export function createPlatformProtocolClient(
     ) =>
       wrap(() =>
         runner.channelWorkspaceClearHold(platform, note, workspaceDir ?? ws, options)
+      ),
+    reconcile: (params) =>
+      wrap(() =>
+        runner.channelReconcile(platform, {
+          ...params,
+          workspaceDir: params.workspaceDir ?? ws
+        })
       ),
     abortActive: () => runner.abortActive(slot ? slot.slotKey : platform)
   }
@@ -940,6 +973,7 @@ export class ChannelSessionCoordinator {
   private readonly whoamiRetryDelayMs: number
   private readonly whoamiTransportCooldownMs: number
   private readonly now: () => number
+  private readonly isPidAlive: (pid: number) => boolean
   private readonly inFlightWhoamiProbe = new Map<
     ChannelSlotKey,
     Promise<CliExecutionResult<LiepinWhoamiData>>
@@ -1010,6 +1044,7 @@ export class ChannelSessionCoordinator {
         ? options.whoamiTransportCooldownMs
         : DEFAULT_WHOAMI_TRANSPORT_COOLDOWN_MS
     this.now = options.now ?? Date.now
+    this.isPidAlive = options.isPidAlive ?? defaultIsPidAlive
     this.onPlatformSessionPathUpdated = options.onPlatformSessionPathUpdated
     this.onPlatformMutexQueued = options.onPlatformMutexQueued
     this.protocolClientFactory = options.protocolClientFactory
@@ -1219,6 +1254,19 @@ export class ChannelSessionCoordinator {
       return path.resolve(expandHomeDir(slot.workspaceDir))
     }
     return this.hrWorkspace
+  }
+
+  getSlotStateDir(target: ChannelTarget, accountIdOverride?: string): string {
+    const { platform, slotKey } = this.resolveSlotTarget(target, accountIdOverride)
+    const { accountId, explicitSlotStateRoot } = this.getSlotStopOptions(slotKey)
+    if (explicitSlotStateRoot) {
+      return path.resolve(expandHomeDir(explicitSlotStateRoot))
+    }
+    return path.dirname(resolvePlatformStopPaths(platform, this.platformStateRoot, accountId).stopFile)
+  }
+
+  getPlatformStateRoot(): string | null {
+    return this.platformStateRoot
   }
 
   private getSlotStopOptions(slotKey: ChannelSlotKey): {
@@ -3621,6 +3669,50 @@ export class ChannelSessionCoordinator {
         ).catch(() => null)
       : null
     if (!stopHit && !inspection) {
+      if (isWriteLockErrorCode(code, message)) {
+        const slotDir = this.getSlotStateDir(slotKey)
+        const lockInspection = await inspectSlotLocksAndIntents(slotDir, {
+          platform,
+          now: this.now,
+          isPidAlive: this.isPidAlive
+        }).catch(() => null)
+        const primaryLock =
+          lockInspection?.staleLocks[0] ??
+          lockInspection?.suppressedMarkReadLocks[0] ??
+          lockInspection?.activePidLocks[0] ??
+          null
+        const primaryIntent = lockInspection?.allUnresolvedIntents[0] ?? null
+        const lockOperation = primaryLock?.operation ?? primaryIntent?.operation ?? null
+        const lockRequestId = primaryLock?.requestId ?? primaryIntent?.requestId ?? null
+        const lockPidAlive = primaryLock?.pidAlive ?? null
+        const lockHasSubmission =
+          primaryLock?.hasSubmission ?? primaryIntent?.hasSubmission ?? null
+        const label = platformDisplayName(platform)
+        const telemetry = primaryLock
+          ? formatLockTelemetrySummary(primaryLock)
+          : primaryIntent
+            ? formatLockTelemetrySummary({
+                operation: primaryIntent.operation,
+                requestId: primaryIntent.requestId,
+                hasSubmission: primaryIntent.hasSubmission
+              })
+            : null
+        const friendlyMessage = telemetry
+          ? `${label}检测到未释放写锁或未决写入（${telemetry}），已暂停后续写入以防重复操作。`
+          : message || `${label}检测到未释放写锁或未决写入，已暂停后续写入以防重复操作。`
+        const friendlyRemediation =
+          `只读浏览不受影响；请点击右侧「核对并安全清理残留锁」执行受控核验（仅对死进程 mark-read 或无提交证据的预提交锁自动安全结案；真实外发写操作仅执行只读 reconcile 对账，绝不自动清锁）。`
+        return {
+          code,
+          message: friendlyMessage,
+          remediation: friendlyRemediation,
+          canReconcileStaleLock: true,
+          lockOperation,
+          lockRequestId,
+          lockPidAlive,
+          lockHasSubmission
+        }
+      }
       return { code, message, remediation }
     }
     const label = platformDisplayName(platform)
@@ -3776,6 +3868,293 @@ export class ChannelSessionCoordinator {
       protocolAllowed: false
     })
     return { status, archived: archiveRes.archived, archivedPath: archiveRes.archivedPath }
+  }
+
+  /**
+   * Strictly bounded stale-lock reconciliation (`POST /api/recruiting/channels/:platform/reconcile-stale-lock`).
+   * Hard server guardrails:
+   * 1. Refuses with HTTP 409 (`ACCOUNT_LOCK_ACTIVE_PID`) if any discovered lock has `pidAlive === true`.
+   * 2. Allows auditable offline settle ONLY when verified `operation === 'mark-read'` OR verified
+   *    pre-submission (`hasSubmission === false` && (`intentStatus === 'prepared'` || `definitiveNoEffect === true`)).
+   * 3. For ANY real outbound write with `hasSubmission === true` or post-dispatch `unknown`:
+   *    STRICTLY REFUSES auto-clear, runs read-only online `reconcile` only, and returns verification evidence.
+   */
+  async reconcileStaleLock(
+    target: ChannelTarget,
+    options: {
+      accountId?: string
+      requestId?: string
+      note?: string
+    } = {}
+  ): Promise<ChannelReconcileStaleLockResult> {
+    const { platform, slotKey } = this.resolveSlotTarget(target, options.accountId)
+    this.assertPlatformEnabled(platform)
+    this.assertNotLockedByAiSession(slotKey)
+    const { accountId } = this.getSlotStopOptions(slotKey)
+    const slotDir = this.getSlotStateDir(slotKey)
+    const slotWorkspace = this.getSlotWorkspaceDir(slotKey)
+    const label = platformDisplayName(platform)
+
+    const inspected = await inspectSlotLocksAndIntents(slotDir, {
+      platform,
+      now: this.now,
+      isPidAlive: this.isPidAlive
+    })
+
+    // Hard Guardrail 1: Refuse if any live PID holds an active lock
+    const activeLock =
+      (options.requestId
+        ? inspected.activePidLocks.find((l) => l.requestId === options.requestId)
+        : undefined) ?? inspected.activePidLocks[0]
+    if (activeLock) {
+      const err = new Error(
+        `${label}写锁所属进程仍在运行（PID ${activeLock.pid} 存活，操作=${activeLock.operation || '未知'}），严禁清理活跃锁，请等待原操作自然结束。`
+      ) as Error & { code?: string; details?: Record<string, unknown> }
+      err.code = 'ACCOUNT_LOCK_ACTIVE_PID'
+      err.details = {
+        platform,
+        accountId,
+        displayPath: activeLock.displayPath,
+        requestId: activeLock.requestId,
+        operation: activeLock.operation,
+        pid: activeLock.pid,
+        pidAlive: true,
+        hasSubmission: activeLock.hasSubmission
+      }
+      throw err
+    }
+
+    const candidateLocks = [...inspected.staleLocks, ...inspected.suppressedMarkReadLocks]
+    const targetLock =
+      (options.requestId
+        ? candidateLocks.find((l) => l.requestId === options.requestId)
+        : undefined) ??
+      candidateLocks[0] ??
+      null
+    const targetIntent =
+      !targetLock
+        ? ((options.requestId
+            ? inspected.allUnresolvedIntents.find((i) => i.requestId === options.requestId)
+            : undefined) ??
+          inspected.allUnresolvedIntents[0] ??
+          null)
+        : null
+
+    if (!targetLock && !targetIntent) {
+      const prev = this.getStatus(slotKey)
+      const shouldClearLockWarning = Boolean(
+        prev.workspaceWarning &&
+          (prev.workspaceWarning.canReconcileStaleLock ||
+            isWriteLockErrorCode(prev.workspaceWarning.code, prev.workspaceWarning.message))
+      )
+      const status = shouldClearLockWarning
+        ? this.transition(slotKey, {
+            workspaceWarning: null,
+            ...(prev.state === 'intervention_required' &&
+            isWriteLockErrorCode(prev.interventionCode, prev.interventionReason)
+              ? {
+                  state: 'human_gui' as const,
+                  interventionKind: null,
+                  interventionCode: null,
+                  interventionReason: null,
+                  officialViewLocked: false,
+                  protocolAllowed: false
+                }
+              : {})
+          })
+        : prev
+      return {
+        action: 'no_stale_lock',
+        cleared: false,
+        refusedAutoClear: false,
+        reasonCode: 'NO_STALE_LOCK',
+        message: `${label}未检测到残留写锁或未决写操作。`,
+        platform,
+        accountId,
+        lock: null,
+        status
+      }
+    }
+
+    const targetRequestId = options.requestId?.trim() || targetLock?.requestId || targetIntent?.requestId || null
+    const targetOperation = targetLock?.operation ?? targetIntent?.operation ?? null
+    const targetPid = targetLock?.pid ?? null
+    const targetPidAlive = targetLock ? targetLock.pidAlive : false
+    const targetHasSubmission = targetLock
+      ? targetLock.hasSubmission
+      : Boolean(targetIntent?.hasSubmission)
+    const targetReceiptOutcome = targetLock?.receiptOutcome ?? null
+    const targetDefinitiveNoEffect = targetLock
+      ? targetLock.definitiveNoEffect
+      : Boolean(targetIntent?.definitiveNoEffect)
+    const targetIntentStatus = targetLock?.intentStatus ?? targetIntent?.status ?? null
+
+    const lockSummary: NonNullable<ChannelReconcileStaleLockResult['lock']> = {
+      ...(targetLock?.displayPath
+        ? { displayPath: targetLock.displayPath }
+        : targetIntent?.displayPath
+          ? { displayPath: targetIntent.displayPath }
+          : {}),
+      requestId: targetRequestId,
+      operation: targetOperation,
+      pid: targetPid,
+      pidAlive: targetPidAlive,
+      hasSubmission: targetHasSubmission,
+      receiptOutcome: targetReceiptOutcome,
+      intentStatus: targetIntentStatus
+    }
+
+    const isIdempotentMarkRead = isIdempotentReadStateOperation(targetOperation)
+    const isVerifiedPreSubmission =
+      targetHasSubmission === false &&
+      (targetIntentStatus?.toLowerCase() === 'prepared' || targetDefinitiveNoEffect === true)
+
+    const eligibleForSafeOfflineSettle =
+      targetPidAlive !== true &&
+      targetHasSubmission === false &&
+      (isIdempotentMarkRead || isVerifiedPreSubmission)
+
+    const client = this.protocolClients.get(slotKey)
+
+    // Hard Guardrail 3: For ANY real outbound write with hasSubmission === true or post-dispatch unknown,
+    // STRICTLY REFUSE auto-clear and execute read-only online reconcile ONLY!
+    if (!eligibleForSafeOfflineSettle) {
+      let reconcileRes: CliExecutionResult<Record<string, unknown>> | null = null
+      if (targetRequestId && client?.reconcile) {
+        reconcileRes = await client
+          .reconcile({
+            requestId: targetRequestId,
+            workspaceDir: slotWorkspace ?? undefined
+          })
+          .catch(() => null)
+      }
+      const telemetry = formatLockTelemetrySummary({
+        operation: targetOperation,
+        requestId: targetRequestId,
+        pid: targetPid,
+        pidAlive: targetPidAlive,
+        hasSubmission: targetHasSubmission,
+        receiptOutcome: targetReceiptOutcome
+      })
+      const reasonCode = targetHasSubmission
+        ? 'POST_SUBMISSION_AUTO_CLEAR_REFUSED'
+        : 'POST_DISPATCH_UNKNOWN_AUTO_CLEAR_REFUSED'
+      return {
+        action: 'read_only_reconcile_only',
+        cleared: false,
+        refusedAutoClear: true,
+        reasonCode,
+        message: `${label}检测到真实写操作残留（${telemetry}），严禁自动清锁以防重复发送；已仅执行只读对账（reconcile），请根据平台核验结果确认后处理。`,
+        platform,
+        accountId,
+        lock: lockSummary,
+        reconcileOk: reconcileRes?.ok ?? false,
+        reconcileErrorCode: reconcileRes?.errorCode ?? null,
+        reconcileErrorMessage: reconcileRes?.errorMessage ?? null,
+        verification: reconcileRes?.data ?? null,
+        status: this.getStatus(slotKey)
+      }
+    }
+
+    // Hard Guardrail 2: Verified dead-PID mark-read OR verified pre-submission (hasSubmission=false + prepared/definitiveNoEffect)
+    // Execute native CLI auditable settle + ensure resolved/ audit archive
+    const auditReason =
+      options.note?.trim() ||
+      `DSH 安全核对结案：已验证 pidAlive=false 且 ${
+        isIdempotentMarkRead ? 'operation=mark-read（幂等已读）' : '无提交证据（预提交中断/definitiveNoEffect）'
+      }`
+
+    let reconcileRes: CliExecutionResult<Record<string, unknown>> | null = null
+    if (targetRequestId && client?.reconcile) {
+      if (platform === 'boss') {
+        reconcileRes = await client.reconcile({
+          requestId: targetRequestId,
+          settle: 'confirmed-not-sent',
+          reason: auditReason,
+          execute: true,
+          workspaceDir: slotWorkspace ?? undefined
+        })
+      } else {
+        reconcileRes = await client.reconcile({
+          requestId: targetRequestId,
+          workspaceDir: slotWorkspace ?? undefined
+        })
+      }
+      if (!reconcileRes.ok) {
+        return {
+          action: 'settle_failed',
+          cleared: false,
+          refusedAutoClear: false,
+          reasonCode: reconcileRes.errorCode || 'RECONCILE_SETTLE_FAILED',
+          message:
+            reconcileRes.errorMessage ||
+            `${label}执行原生 CLI 安全结案未成功，未删除残留锁文件，请查看错误详情。`,
+          platform,
+          accountId,
+          lock: lockSummary,
+          reconcileOk: false,
+          reconcileErrorCode: reconcileRes.errorCode,
+          reconcileErrorMessage: reconcileRes.errorMessage,
+          verification: reconcileRes.data,
+          status: this.getStatus(slotKey)
+        }
+      }
+    }
+
+    // If lock file still exists after CLI settle (e.g. legacy bare lock or mocked CLI), archive to resolved/
+    let archivedPath: string | null = null
+    if (targetLock) {
+      archivedPath = await archiveLockFileToResolved(targetLock.lockPath, {
+        requestId: targetRequestId,
+        operation: targetOperation,
+        pid: targetPid,
+        pidAlive: targetPidAlive,
+        hasSubmission: false,
+        reason: auditReason,
+        archivedBy: 'dsh-reconcile-stale-lock'
+      })
+    }
+
+    const prev = this.getStatus(slotKey)
+    const isLockWarning = Boolean(
+      prev.workspaceWarning &&
+        (prev.workspaceWarning.canReconcileStaleLock ||
+          isWriteLockErrorCode(prev.workspaceWarning.code, prev.workspaceWarning.message))
+    )
+    const isLockIntervention =
+      prev.state === 'intervention_required' &&
+      isWriteLockErrorCode(prev.interventionCode, prev.interventionReason)
+    const status =
+      isLockWarning || isLockIntervention
+        ? this.transition(slotKey, {
+            ...(isLockIntervention
+              ? {
+                  state: 'human_gui' as const,
+                  interventionKind: null,
+                  interventionCode: null,
+                  interventionReason: null,
+                  officialViewLocked: false,
+                  protocolAllowed: false
+                }
+              : {}),
+            ...(isLockWarning ? { workspaceWarning: null } : {})
+          })
+        : prev
+
+    return {
+      action: 'settled_offline',
+      cleared: true,
+      refusedAutoClear: false,
+      reasonCode: 'SAFE_OFFLINE_SETTLED',
+      message: `${label}已通过可审计安全结案清理残留锁（${formatLockTelemetrySummary(lockSummary)}），写入通道已恢复。`,
+      platform,
+      accountId,
+      lock: lockSummary,
+      archivedPath,
+      reconcileOk: reconcileRes?.ok ?? true,
+      verification: reconcileRes?.data ?? null,
+      status
+    }
   }
 
   async logoutChannel(target: ChannelTarget, accountId?: string): Promise<ChannelSessionStatus> {

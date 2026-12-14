@@ -1,7 +1,15 @@
 import fs from 'node:fs/promises'
-import type { DiagnosticItem, DiagnosticReport } from '../../shared/types.js'
-import type { ChannelSessionCoordinator } from './channel-coordinator.js'
+import type { DiagnosticItem, DiagnosticReport, PlatformId } from '../../shared/types.js'
+import {
+  inspectPlatformStopFile,
+  type ChannelSessionCoordinator
+} from './channel-coordinator.js'
 import type { ConfigStore } from './config-store.js'
+import {
+  formatLockTelemetrySummary,
+  inspectSlotLocksAndIntents,
+  isWriteLockErrorCode
+} from './lock-inspector.js'
 import {
   defaultCommandExecutor,
   detectNodeVersion,
@@ -9,6 +17,15 @@ import {
   type NodeCliRunner
 } from './node-cli-runner.js'
 import type { ZhiyuClient } from './zhiyu-client.js'
+
+const PLATFORM_DIAG_LABELS: Record<PlatformId, string> = {
+  liepin: '猎聘',
+  boss: 'BOSS直聘',
+  zhilian: '智联招聘',
+  '51job': '前程无忧'
+}
+
+const OTHER_PLATFORMS: readonly Exclude<PlatformId, 'liepin'>[] = ['boss', 'zhilian', '51job']
 
 export interface DiagnosticsDependencies {
   configStore: ConfigStore
@@ -59,13 +76,25 @@ export async function runRecruitingDiagnostics(
         .catch(() => null)
     : null
 
+  const stateRootOverride = deps.channelCoordinator.getPlatformStateRoot()
+  const liepinSlotDir = deps.channelCoordinator.getSlotStateDir('liepin')
+  const [liepinLocks, liepinStop] = await Promise.all([
+    inspectSlotLocksAndIntents(liepinSlotDir, { platform: 'liepin' }).catch(() => null),
+    inspectPlatformStopFile('liepin', stateRootOverride).catch(() => null)
+  ])
+
   const liepinStatus = deps.channelCoordinator.getStatus('liepin')
   const liepinWarning = liepinStatus.workspaceWarning
   const wsErrorMessage = workspaceReady?.errorMessage || liepinWarning?.message || null
   const wsRemediation = workspaceReady?.remediation || liepinWarning?.remediation
+  const liepinStaleLock = liepinLocks?.staleLocks[0] ?? null
+  const liepinUnresolved = liepinLocks?.unresolvedIntents[0] ?? null
 
   const liepinDiagStatus: DiagnosticItem['status'] =
-    liepinStatus.state === 'intervention_required'
+    liepinStatus.state === 'intervention_required' ||
+    Boolean(liepinStaleLock) ||
+    Boolean(liepinUnresolved) ||
+    Boolean(liepinStop)
       ? 'fail'
       : wsErrorMessage
         ? 'warn'
@@ -74,23 +103,151 @@ export async function runRecruitingDiagnostics(
           : 'warn'
 
   const liepinSummary =
-    liepinStatus.state === 'intervention_required'
-      ? liepinStatus.interventionReason || '待人工介入处理风控或掉线'
-      : wsErrorMessage
-        ? `工作区/环境待处理：${wsErrorMessage}`
-        : liepinStatus.state === 'human_gui'
-          ? `已就绪 · 人工模式 (${liepinStatus.accountName || '已登录'})`
-          : liepinStatus.state === 'ai_running'
-            ? `已就绪 · AI 托管中 (${liepinStatus.accountName || '已登录'})`
-            : workspaceReady?.configured
-              ? '工作区已初始化，待在猎聘 Tab 扫码登录并同步'
-              : '未登录猎聘内置浏览器'
+    liepinStaleLock
+      ? `检测到残留写锁（${formatLockTelemetrySummary(liepinStaleLock)}）`
+      : liepinUnresolved
+        ? `存在未决写入请求（操作=${liepinUnresolved.operation || '未知'}，requestId=${liepinUnresolved.requestId}）`
+        : liepinStop
+          ? `存在平台安全暂停记录（${liepinStop.summary}）`
+          : liepinStatus.state === 'intervention_required'
+            ? liepinStatus.interventionReason || '待人工介入处理风控或掉线'
+            : wsErrorMessage
+              ? `工作区/环境待处理：${wsErrorMessage}`
+              : liepinStatus.state === 'human_gui'
+                ? `已就绪 · 人工模式 (${liepinStatus.accountName || '已登录'})`
+                : liepinStatus.state === 'ai_running'
+                  ? `已就绪 · AI 托管中 (${liepinStatus.accountName || '已登录'})`
+                  : workspaceReady?.configured
+                    ? '工作区已初始化，待在猎聘 Tab 扫码登录并同步'
+                    : '未登录猎聘内置浏览器'
 
   const liepinRemediation =
     liepinDiagStatus === 'pass'
       ? undefined
-      : wsRemediation ||
-        '请打开右侧「招聘渠道浏览器」猎聘 Tab 完成扫码登录并点击「单向同步登录态」。'
+      : liepinStaleLock || liepinUnresolved
+        ? '只读诊断不会清除写锁；请前往左侧「猎聘」页点击「核对并安全清理残留锁」执行受控核验或只读 reconcile。'
+        : liepinStop
+          ? '请前往左侧「猎聘」页确认官网状态正常后点击「已确认账号正常，解除暂停并重试」。'
+          : wsRemediation ||
+            '请打开右侧「招聘渠道浏览器」猎聘 Tab 完成扫码登录并点击「单向同步登录态」。'
+
+  const extraPlatformItems: DiagnosticItem[] = await Promise.all(
+    OTHER_PLATFORMS.map(async (platform): Promise<DiagnosticItem> => {
+      const label = PLATFORM_DIAG_LABELS[platform]
+      const status = deps.channelCoordinator.getStatus(platform)
+      const slotDir = deps.channelCoordinator.getSlotStateDir(platform)
+      const [lockInspection, stopInspection, doctorRes] = await Promise.all([
+        inspectSlotLocksAndIntents(slotDir, { platform }).catch(() => null),
+        inspectPlatformStopFile(platform, stateRootOverride).catch(() => null),
+        nodeCheck.ok && deps.cliRunner
+          ? deps.cliRunner.channelDoctor(platform, config.hrWorkspace).catch(() => null)
+          : Promise.resolve(null)
+      ])
+
+      const staleLock = lockInspection?.staleLocks[0] ?? null
+      const unresolvedIntent = lockInspection?.unresolvedIntents[0] ?? null
+      const doctorIssues = doctorRes?.data?.issues ?? []
+      const lockOrStopDoctorIssue =
+        doctorIssues.find(
+          (i) =>
+            isWriteLockErrorCode(i.code, i.message) ||
+            /PLATFORM_STOPPED|PLATFORM_PAUSED|ACCOUNT_ON_HOLD/i.test(i.code)
+        ) ?? null
+      const doctorPlatformStop = doctorRes?.data?.platformStop?.present
+        ? doctorRes.data.platformStop
+        : null
+      const isLoggedIn = status.state === 'human_gui' || status.state === 'ai_running'
+
+      if (staleLock) {
+        return {
+          id: platform,
+          label: `${label}会话与写锁状态`,
+          status: 'fail',
+          summary: `检测到残留写锁（${formatLockTelemetrySummary(staleLock)}）`,
+          remediation: `只读诊断不会清除写锁；请前往左侧「${label}」页点击「核对并安全清理残留锁」执行受控核验或只读 reconcile。`
+        }
+      }
+
+      if (unresolvedIntent) {
+        return {
+          id: platform,
+          label: `${label}会话与写锁状态`,
+          status: 'fail',
+          summary: `存在未决写入请求（操作=${unresolvedIntent.operation || '未知'}，requestId=${unresolvedIntent.requestId}，hasSubmission=${unresolvedIntent.hasSubmission}）`,
+          remediation: `只读诊断不会清除未决记录；请前往左侧「${label}」页点击「核对并安全清理残留锁」执行只读 reconcile 对账。`
+        }
+      }
+
+      if (stopInspection || doctorPlatformStop) {
+        return {
+          id: platform,
+          label: `${label}会话与写锁状态`,
+          status: 'fail',
+          summary: `存在平台安全暂停记录（${stopInspection?.summary || doctorPlatformStop?.message || doctorPlatformStop?.code || 'PLATFORM_STOPPED'}）`,
+          remediation: `请前往左侧「${label}」页确认官网状态正常后点击「已确认账号正常，解除暂停并重试」。`
+        }
+      }
+
+      if (lockOrStopDoctorIssue) {
+        const isLockIssue = isWriteLockErrorCode(
+          lockOrStopDoctorIssue.code,
+          lockOrStopDoctorIssue.message
+        )
+        return {
+          id: platform,
+          label: `${label}会话与写锁状态`,
+          status: 'fail',
+          summary: `${lockOrStopDoctorIssue.code}：${lockOrStopDoctorIssue.message}`,
+          remediation: isLockIssue
+            ? `只读诊断不会清除写锁；请前往左侧「${label}」页点击「核对并安全清理残留锁」执行只读 reconcile 或安全结案。`
+            : `请前往左侧「${label}」页核查连接状态或解除平台暂停。`
+        }
+      }
+
+      if (status.state === 'intervention_required') {
+        return {
+          id: platform,
+          label: `${label}会话与写锁状态`,
+          status: 'fail',
+          summary: status.interventionReason || '待人工介入处理风控或掉线',
+          remediation: `请前往左侧「${label}」页完成安全验证或重新扫码登录。`
+        }
+      }
+
+      if (status.workspaceWarning) {
+        return {
+          id: platform,
+          label: `${label}会话与写锁状态`,
+          status: 'warn',
+          summary: `工作区/环境待处理：${status.workspaceWarning.message}`,
+          remediation:
+            status.workspaceWarning.remediation ||
+            `请前往左侧「${label}」页核查登录态与工作区状态。`
+        }
+      }
+
+      if (isLoggedIn) {
+        const modeLabel = status.state === 'ai_running' ? 'AI 托管中' : '人工模式'
+        return {
+          id: platform,
+          label: `${label}会话与写锁状态`,
+          status: 'pass',
+          summary: `已就绪 · ${modeLabel} (${status.accountName || '已登录'}) · 无残留写锁`
+        }
+      }
+
+      const suppressedCount = lockInspection?.suppressedMarkReadLocks.length ?? 0
+      return {
+        id: platform,
+        label: `${label}会话与写锁状态`,
+        status: 'pass',
+        summary:
+          suppressedCount > 0
+            ? `未登录 · 无阻断写锁（存在 ${suppressedCount} 条可自动清理的死进程 mark-read 记录）`
+            : '未登录 · 无残留写锁与急停记录'
+      }
+    })
+  )
 
   const items: DiagnosticItem[] = [
     {
@@ -132,7 +289,8 @@ export async function runRecruitingDiagnostics(
       status: liepinDiagStatus,
       summary: liepinSummary,
       remediation: liepinRemediation
-    }
+    },
+    ...extraPlatformItems
   ]
 
   return {

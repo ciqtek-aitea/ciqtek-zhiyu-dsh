@@ -144,6 +144,12 @@ const channelClearStopBodySchema = z.object({
   accountId: z.string().min(1).max(32).optional()
 })
 
+const channelReconcileStaleLockBodySchema = z.object({
+  accountId: z.string().min(1).max(32).optional(),
+  requestId: z.string().min(1).max(120).optional(),
+  note: z.string().max(300).optional()
+})
+
 const createAccountSlotBodySchema = z
   .object({
     label: z.string().min(1).max(40).optional(),
@@ -306,7 +312,7 @@ export function mapErrorToResponse(err: unknown): HttpResponseLike {
   if (err instanceof MobileRelayError) {
     return jsonError(err.status, err.code, err.message)
   }
-  const errorObj = err as Error & { code?: string }
+  const errorObj = err as Error & { code?: string; details?: Record<string, unknown> }
   const code = errorObj.code || 'INTERNAL_ERROR'
   if (errorObj.message.startsWith('INVALID_JOB_KEY')) {
     return jsonError(400, 'INVALID_JOB_KEY', errorObj.message)
@@ -328,6 +334,7 @@ export function mapErrorToResponse(err: unknown): HttpResponseLike {
     return jsonError(404, code, errorObj.message)
   }
   if (
+    code === 'ACCOUNT_LOCK_ACTIVE_PID' ||
     code === 'CHANNEL_NOT_ENABLED' ||
     code === 'CHANNEL_NOT_LOGGED_IN' ||
     code === 'CHANNEL_BUSY_AI_RUNNING' ||
@@ -345,7 +352,12 @@ export function mapErrorToResponse(err: unknown): HttpResponseLike {
     code === 'FIFTYONEJOB_LOGIN_REQUIRED' ||
     code === 'FIFTYONEJOB_LOGIN_IDENTITY_UNVERIFIED'
   ) {
-    return jsonError(409, code, errorObj.message)
+    return jsonError(
+      409,
+      code,
+      errorObj.message,
+      errorObj.details ? { details: errorObj.details } : {}
+    )
   }
   return jsonError(500, code, errorObj.message || '内部服务异常')
 }
@@ -1143,6 +1155,24 @@ export function createRecruitingHttpRouter(
             accountId
           })
           deps.blockerWatcher?.markPlatformRecovered(platform, accountId)
+          return jsonOk({ ok: true, data: result })
+        }
+
+        // 4c. POST /api/recruiting/channels/:platform/reconcile-stale-lock (strictly bounded safe lock reconcile)
+        const reconcileStaleLockMatch =
+          /^\/api\/recruiting\/channels\/([^/]+)\/reconcile-stale-lock$/.exec(cleanPath)
+        if (method === 'POST' && reconcileStaleLockMatch) {
+          const platform = parsePlatformParam(reconcileStaleLockMatch[1])
+          const parsed = channelReconcileStaleLockBodySchema.parse(req.body ?? {})
+          const accountId = parsed.accountId ?? query.accountId?.trim() ?? undefined
+          const result = await coordinator.reconcileStaleLock(platform, {
+            accountId,
+            requestId: parsed.requestId,
+            note: parsed.note
+          })
+          if (result.cleared) {
+            deps.blockerWatcher?.markPlatformRecovered(platform, accountId)
+          }
           return jsonOk({ ok: true, data: result })
         }
 

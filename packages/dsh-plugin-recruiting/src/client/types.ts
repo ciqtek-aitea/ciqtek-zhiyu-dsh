@@ -12,6 +12,7 @@ import type {
   ChannelAccountSlotStatusView,
   ChannelAccountsListResponse,
   ChannelDescriptor,
+  ChannelReconcileStaleLockResult,
   ChannelSessionStatus,
   CommissionAuthFlowView,
   CommissionBotEnsureResult,
@@ -291,6 +292,14 @@ export interface RecruitingApiClient {
     archived: boolean
     archivedPath: string | null
   }>
+  reconcileStaleLock?: (
+    platform: PlatformId,
+    options?: {
+      accountId?: string
+      requestId?: string
+      note?: string
+    }
+  ) => Promise<ChannelReconcileStaleLockResult>
   getChannelEventsUrl?: () => string
   getZhiyuAuth: (verifyRemote?: boolean) => Promise<ZhiyuAuthStatus>
   startZhiyuDeviceAuth: (deviceName?: string) => Promise<ZhiyuDeviceAuthStartResult>
@@ -555,6 +564,15 @@ export function createFetchRecruitingApiClient(
         {
           method: 'POST',
           body: JSON.stringify({ confirmVerified: true, ...options })
+        }
+      ),
+    reconcileStaleLock: (platform, options = {}) =>
+      fetchJsonEnvelope<ChannelReconcileStaleLockResult>(
+        fetchImpl,
+        `${prefix}/api/recruiting/channels/${encodeURIComponent(platform)}/reconcile-stale-lock`,
+        {
+          method: 'POST',
+          body: JSON.stringify(options)
         }
       ),
     getChannelEventsUrl: () => `${prefix}/api/recruiting/channels/events`,

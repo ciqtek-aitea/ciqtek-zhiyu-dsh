@@ -11,6 +11,13 @@ import type {
 } from '../../shared/types.js'
 import type { ConfigStore } from './config-store.js'
 import type { DshAgentsServiceLike } from './job-prompt-generator.js'
+import {
+  formatLockTelemetrySummary,
+  inspectSlotLocksAndIntents,
+  isIdempotentReadStateOperation,
+  type InspectedLockRecord
+} from './lock-inspector.js'
+import type { CliLockDetails } from './node-cli-runner.js'
 
 export const BLOCKER_MESSAGE_ID_PREFIX = 'bots:report:recruiting-blocker-'
 export const BLOCKER_ESCALATION_MARKER = '[URGENT_BLOCKER_ESCALATION]'
@@ -80,7 +87,7 @@ const BENIGN_NON_BLOCKER_CODE_RE =
   /^(?:BOT_JOB_WRITE_DISABLED|CHANNEL_CONFLICT_ACTIVE_TASK|BEISEN_OFFER_WRITE_HARD_BLOCKED|BEISEN_OFFER_TIER2_CONFIRM_REQUIRED|BEISEN_OFFER_CONFIRM_HASH_MISMATCH|BEISEN_OFFER_APPROVAL_NOT_PASSED|BEISEN_OFFER_SCHOOL_FK_INVALID|BEISEN_OFFER_DELETE_NON_DRAFT_BLOCKED|DISPATCHER_SUMMARY_ONLY_REQUIRES_REPORT_TO_ME|DISPATCHER_DIRECT_REPLY_FORBIDS_REPORT_TO_ME|DINGTALK_HM_ZHIYU_FORBIDDEN|DINGTALK_HM_BEISEN_FORBIDDEN|COMMISSION_CROSS_DOMAIN_FORBIDDEN|.*_FULL_RESUME_REQUIRED_BEFORE_GREET)$/i
 
 const ACTIONABLE_TOOL_BLOCKER_RE =
-  /\b(?:ACCOUNT_ON_HOLD|ACCOUNT_HOLD|ACCOUNT_ACTION_UNRESOLVED|ACCOUNT_LOCK_PRESENT|UNRESOLVED_REQUESTS|EXTERNAL_ACTION_UNKNOWN|ACCOUNT_DISAMBIGUATION_REQUIRED|PLATFORM_STOPPED|PLATFORM_PAUSED|RISK_VERIFICATION_REQUIRED|PLATFORM_LOGIN_REQUIRED|SESSION_EXPIRED|SESSION_INVALID|BEISEN_WEB_AUTH_EXPIRED|BEISEN_WEB_QUARK_DRIFT|ZHIYU_AUTH_REQUIRED|QUOTA_EXHAUSTED|[A-Z0-9_]+_RISK_BLOCKED|[A-Z0-9_]+_PLATFORM_PAUSED|[A-Z0-9_]+_ACCOUNT_RISK_PAUSED|[A-Z0-9_]+_SESSION_EXPIRED|[A-Z0-9_]+_PAID_REQUIRED|[A-Z0-9_]+_PERMISSION_REQUIRED|[A-Z0-9_]+_WRITE_UNKNOWN)\b/i
+  /\b(?:ACCOUNT_ON_HOLD|ACCOUNT_HOLD|ACCOUNT_ACTION_UNRESOLVED|ACCOUNT_LOCK_PRESENT|ACCOUNT_LOCK_UNRESOLVED|WRITE_LOCK_PRESENT|UNRESOLVED_REQUESTS|UNRESOLVED_REQUEST_INTENT|EXTERNAL_ACTION_UNKNOWN|ACCOUNT_DISAMBIGUATION_REQUIRED|PLATFORM_STOPPED|PLATFORM_PAUSED|RISK_VERIFICATION_REQUIRED|PLATFORM_LOGIN_REQUIRED|SESSION_EXPIRED|SESSION_INVALID|BEISEN_WEB_AUTH_EXPIRED|BEISEN_WEB_QUARK_DRIFT|ZHIYU_AUTH_REQUIRED|QUOTA_EXHAUSTED|[A-Z0-9_]+_RISK_BLOCKED|[A-Z0-9_]+_PLATFORM_PAUSED|[A-Z0-9_]+_ACCOUNT_RISK_PAUSED|[A-Z0-9_]+_SESSION_EXPIRED|[A-Z0-9_]+_PAID_REQUIRED|[A-Z0-9_]+_PERMISSION_REQUIRED|[A-Z0-9_]+_WRITE_UNKNOWN)\b/i
 
 const SILENT_TEXT_BLOCKER_RE =
   /安全验证|验证码|滑块|风控|登录态(?:已)?失效|掉线|重新扫码|残留写锁|中断写操作|已自动暂停|暂停\s*AI|需要(?:你|您|主人|HR)(?:确认|拍板|扫码|过验证|处理|授权|解锁)|额度(?:不足|耗尽)|重名面试官|未完成知遇授权/
@@ -948,62 +955,20 @@ export class SpecialistBlockerWatcher {
     stuck: boolean
     lockFiles: string[]
     deadPid: boolean
+    primaryLock: InspectedLockRecord | null
+    suppressedMarkReadLocks: InspectedLockRecord[]
   }> {
-    let entries: string[]
-    try {
-      entries = await fs.readdir(dir)
-    } catch {
-      return { stuck: false, lockFiles: [], deadPid: false }
-    }
-    const lockNames = entries.filter((name) => name === 'account.lock' || name.endsWith('.lock'))
-    if (lockNames.length === 0) {
-      return { stuck: false, lockFiles: [], deadPid: false }
-    }
-    const nowMs = this.now()
-    const stuckFiles: string[] = []
-    let anyDeadPid = false
-
-    for (const name of lockNames) {
-      const fullPath = path.join(dir, name)
-      try {
-        const stat = await fs.stat(fullPath)
-        const ageMs = nowMs - stat.mtimeMs
-        let deadPid = false
-        let hasPid = false
-        try {
-          const content = (await fs.readFile(fullPath, 'utf8')).trim()
-          let pid: number | null = null
-          if (/^\d+$/.test(content)) {
-            pid = Number(content)
-          } else if (content.startsWith('{')) {
-            const obj = JSON.parse(content) as { pid?: unknown }
-            if (typeof obj.pid === 'number' && Number.isInteger(obj.pid)) {
-              pid = obj.pid
-            }
-          }
-          if (pid !== null) {
-            hasPid = true
-            if (!this.isPidAlive(pid)) {
-              deadPid = true
-            }
-          }
-        } catch {
-          // Treat unreadable lock past threshold as stuck
-        }
-        if (deadPid) {
-          anyDeadPid = true
-          stuckFiles.push(name)
-        } else if (ageMs >= this.staleLockThresholdMs && !hasPid) {
-          stuckFiles.push(name)
-        }
-      } catch {
-        // Lock disappeared concurrently
-      }
-    }
+    const inspected = await inspectSlotLocksAndIntents(dir, {
+      now: this.now,
+      isPidAlive: this.isPidAlive,
+      staleLockThresholdMs: this.staleLockThresholdMs
+    })
     return {
-      stuck: stuckFiles.length > 0,
-      lockFiles: stuckFiles,
-      deadPid: anyDeadPid
+      stuck: inspected.staleLocks.length > 0,
+      lockFiles: inspected.staleLocks.map((l) => l.displayPath),
+      deadPid: inspected.staleLocks.some((l) => l.pidAlive === false),
+      primaryLock: inspected.staleLocks[0] ?? null,
+      suppressedMarkReadLocks: inspected.suppressedMarkReadLocks
     }
   }
 
@@ -1341,6 +1306,21 @@ export class SpecialistBlockerWatcher {
 
       if (!wasLockStuck && lock.stuck) {
         const fingerprint = `platform:${slotKey}:write_lock`
+        const primary = lock.primaryLock
+        const telemetryText = primary
+          ? formatLockTelemetrySummary(primary)
+          : `lockFiles=${lock.lockFiles.join(',')}`
+        const canSafeOfflineSettle = Boolean(
+          primary &&
+            primary.pidAlive === false &&
+            !primary.hasSubmission &&
+            (isIdempotentReadStateOperation(primary.operation) ||
+              primary.definitiveNoEffect ||
+              primary.intentStatus === 'prepared')
+        )
+        const recommendedAction = canSafeOfflineSettle
+          ? `请前往左侧「${platformLabel(slot.platform)}」页点击「核对并安全清理残留锁」执行可审计安全结案（只读诊断不会清除写锁）。`
+          : `请前往左侧「${platformLabel(slot.platform)}」页点击「核对并安全清理残留锁」执行只读平台对账（reconcile），核实平台实际结果后再决策，切勿换号重发。`
         this.scheduleGraceEscalation(`grace:lock:${slotKey}`, slot.platform, () => ({
           alertId: `blk_${randomUUID().replace(/-/g, '').slice(0, 12)}`,
           fingerprint,
@@ -1353,8 +1333,8 @@ export class SpecialistBlockerWatcher {
           ticketId: null,
           errorCode: lock.deadPid ? 'STALE_WRITE_LOCK_DEAD_PID' : 'ACCOUNT_LOCK_PRESENT',
           title: `${platformLabel(slot.platform)}出现残留写锁`,
-          summary: `${platformLabel(slot.platform)}${slot.label ? `（${slot.label}）` : ''}检测到未释放的写入保护锁，后续打招呼/索件操作已被暂停以防重复发送。`,
-          recommendedAction: `请前往左侧「${platformLabel(slot.platform)}」页运行一次本机诊断或确认连接状态以解除残留锁。`,
+          summary: `${platformLabel(slot.platform)}${slot.label ? `（${slot.label}）` : ''}检测到未释放写锁（${telemetryText}），后续写入操作已被暂停以防重复操作。`,
+          recommendedAction,
           targetView: slot.platform,
           occurredAt: new Date(nowMs).toISOString(),
           acknowledgedAt: null,
@@ -1391,8 +1371,18 @@ export class SpecialistBlockerWatcher {
     accountSlotId?: string | null
     errorCode?: string | null
     errorMessage?: string | null
+    isAutoMarkRead?: boolean
+    lockDetails?: CliLockDetails | null
   }): void {
     if (this.disposed) return
+    if (params.isAutoMarkRead === true) return
+    if (
+      params.lockDetails &&
+      isIdempotentReadStateOperation(params.lockDetails.operation) &&
+      params.lockDetails.pidAlive === false
+    ) {
+      return
+    }
     if (params.sessionId) {
       if (this.isCommissionSession?.(params.sessionId)) return
       if (this.isDingTalkHmSession?.(params.sessionId)) return
@@ -1462,10 +1452,21 @@ export class SpecialistBlockerWatcher {
       : isAuthIssue
         ? `请前往左侧「${platName}」页重新扫码登录或授权，完成后告诉 @zp 继续。`
         : isLockIssue
-          ? `请前往左侧「${platName}」页核查连接/清锁，确认无重复发送后继续。`
+          ? `请前往左侧「${platName}」页点击「核对并安全清理残留锁」执行只读对账（reconcile）或安全结案，确认无重复发送后继续。`
           : isQuotaIssue
             ? `请切回 @zp 确认额度状态或调整推进策略。`
             : `请前往左侧「${platName}」页完成安全验证后点击「处理完成，继续 AI」。`
+
+    const lockTelemetrySuffix =
+      isLockIssue && params.lockDetails && Object.keys(params.lockDetails).length > 0
+        ? `（${formatLockTelemetrySummary(params.lockDetails)}）`
+        : ''
+    const baseSummary =
+      rawMessage || `${platName}执行受阻（${title}），已停止等待人工处理。`
+    const summaryText =
+      lockTelemetrySuffix && !baseSummary.includes('requestId=')
+        ? `${baseSummary}${lockTelemetrySuffix}`
+        : baseSummary
 
     const ticketIdMatch = params.sessionId ? /^ticket-(t[a-z0-9]{8})$/.exec(params.sessionId) : null
 
@@ -1486,7 +1487,7 @@ export class SpecialistBlockerWatcher {
       ticketId: ticketIdMatch?.[1] ?? null,
       errorCode: detectedCode,
       title,
-      summary: clipText(rawMessage || `${platName}执行受阻（${title}），已停止等待人工处理。`, 240),
+      summary: clipText(summaryText, 240),
       recommendedAction,
       targetView: platformToTargetView(inferredPlatform),
       occurredAt: new Date(nowMs).toISOString(),

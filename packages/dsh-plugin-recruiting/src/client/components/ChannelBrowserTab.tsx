@@ -1183,6 +1183,29 @@ export function ChannelBrowserTab({
   }
 
   const [clearingStop, setClearingStop] = useState(false)
+  const [reconcilingLock, setReconcilingLock] = useState(false)
+  const [lockReconcileHints, setLockReconcileHints] = useState<Record<string, string | null>>({})
+
+  const handleReconcileStaleLock = async () => {
+    if (reconcilingLock || modeSwitching || !apiClient.reconcileStaleLock) return
+    setReconcilingLock(true)
+    setActionError(null)
+    try {
+      const res = await apiClient.reconcileStaleLock(activePlatform, {
+        ...(activeAccountId !== DEFAULT_ACCOUNT_SLOT_ID ? { accountId: activeAccountId } : {})
+      })
+      setSlotStatusMap((prev) => ({ ...prev, [activeSlotKey]: res.status }))
+      onChannelStatusChanged?.(res.status)
+      setLockReconcileHints((prev) => ({
+        ...prev,
+        [activeSlotKey]: res.message
+      }))
+    } catch (err) {
+      setActionError((err as Error).message || '核对残留写锁失败，请稍后重试')
+    } finally {
+      setReconcilingLock(false)
+    }
+  }
 
   const handleClearPlatformStop = async () => {
     if (clearingStop || modeSwitching) return
@@ -1776,34 +1799,62 @@ export function ChannelBrowserTab({
               </div>
             </div>
           </div>
-          <button
-            type="button"
-            onClick={() => void handleResumeAfterIntervention()}
-            className="inline-flex h-[26px] shrink-0 items-center gap-1 rounded-md bg-action-primary-bg px-2.5 text-[11.5px] font-medium text-action-primary-text hover:bg-action-primary-hover"
-          >
-            <Sparkles className="h-3 w-3" />
-            <span>处理完成，继续 AI</span>
-          </button>
+          <div className="flex shrink-0 items-center gap-1.5">
+            {apiClient.reconcileStaleLock &&
+              /WRITE_LOCK_PRESENT|UNRESOLVED_REQUESTS|UNRESOLVED_REQUEST_INTENT|ACCOUNT_LOCK_PRESENT|ACCOUNT_LOCK_UNRESOLVED|ACCOUNT_ACTION_UNRESOLVED|STALE_WRITE_LOCK|EXTERNAL_ACTION_UNKNOWN/i.test(
+                activeStatus.interventionCode || ''
+              ) && (
+                <button
+                  type="button"
+                  data-testid={`${activePlatform}-reconcile-stale-lock-btn`}
+                  disabled={reconcilingLock || modeSwitching}
+                  onClick={() => void handleReconcileStaleLock()}
+                  className="inline-flex h-[26px] shrink-0 items-center gap-1 rounded-md border border-status-warning-border bg-bg-canvas px-2.5 text-[11.5px] font-medium text-text-primary hover:bg-bg-hover disabled:opacity-50"
+                >
+                  <RefreshCw className={`h-3 w-3 ${reconcilingLock ? 'animate-spin' : ''}`} />
+                  <span>{reconcilingLock ? '正在核对残留锁…' : '核对并安全清理残留锁'}</span>
+                </button>
+              )}
+            <button
+              type="button"
+              onClick={() => void handleResumeAfterIntervention()}
+              className="inline-flex h-[26px] shrink-0 items-center gap-1 rounded-md bg-action-primary-bg px-2.5 text-[11.5px] font-medium text-action-primary-text hover:bg-action-primary-hover"
+            >
+              <Sparkles className="h-3 w-3" />
+              <span>处理完成，继续 AI</span>
+            </button>
+          </div>
         </div>
       )}
 
-      {/* Non-Risk Workspace / Config / Platform-Stop Notice Bar */}
+      {/* Non-Risk Workspace / Config / Platform-Stop / Write-Lock Notice Bar */}
       {activeStatus?.state !== 'intervention_required' && activeStatus?.workspaceWarning && (() => {
         const warn = activeStatus.workspaceWarning
         const isStopPause =
           Boolean(warn.canClearStop) ||
           /PLATFORM_(?:PAUSED|STOPPED)|ACCOUNT_ON_HOLD|WORKSPACE_ON_HOLD/i.test(warn.code)
+        const isWriteLockWarning =
+          Boolean(warn.canReconcileStaleLock) ||
+          /WRITE_LOCK_PRESENT|UNRESOLVED_REQUESTS|UNRESOLVED_REQUEST_INTENT|ACCOUNT_LOCK_PRESENT|ACCOUNT_LOCK_UNRESOLVED|ACCOUNT_ACTION_UNRESOLVED|STALE_WRITE_LOCK|EXTERNAL_ACTION_UNKNOWN/i.test(
+            warn.code
+          )
         return (
           <div
-            data-testid={isStopPause ? `${activePlatform}-stop-pause-banner` : undefined}
-            className={`flex shrink-0 items-center justify-between gap-3 border-b px-3 py-2 text-[11.5px] ${
+            data-testid={
               isStopPause
+                ? `${activePlatform}-stop-pause-banner`
+                : isWriteLockWarning
+                  ? `${activePlatform}-stale-lock-banner`
+                  : undefined
+            }
+            className={`flex shrink-0 items-center justify-between gap-3 border-b px-3 py-2 text-[11.5px] ${
+              isStopPause || isWriteLockWarning
                 ? 'border-status-warning-border bg-status-warning-bg/70 text-status-warning'
                 : 'border-border-default bg-bg-subtle text-text-secondary'
             }`}
           >
             <div className="flex min-w-0 flex-1 items-start gap-2">
-              {isStopPause ? (
+              {isStopPause || isWriteLockWarning ? (
                 <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-status-warning" />
               ) : (
                 <Info className="mt-0.5 h-4 w-4 shrink-0 text-accent-ai" />
@@ -1816,12 +1867,16 @@ export function ChannelBrowserTab({
                       }安全暂停保护（已暂停自动访问${
                         hasMultipleSlotsOnActivePlatform ? '，不影响同平台其他账号运行' : ''
                       }）`
-                    : `工作区配置提示（${warn.code}）`}
+                    : isWriteLockWarning
+                      ? `${activeDescriptor.label}${
+                          hasMultipleSlotsOnActivePlatform ? ` · ${activeSlotDisplayName}` : ''
+                        }写锁保护提示（${warn.code}）`
+                      : `工作区配置提示（${warn.code}）`}
                 </div>
                 <div>{warn.message}</div>
                 {warn.remediation && (
                   <div className="mt-0.5 text-[11px] text-text-muted">
-                    {isStopPause ? warn.remediation : `建议：${warn.remediation}`}
+                    {isStopPause || isWriteLockWarning ? warn.remediation : `建议：${warn.remediation}`}
                   </div>
                 )}
                 {isStopPause && (
@@ -1848,9 +1903,43 @@ export function ChannelBrowserTab({
                 </span>
               </button>
             )}
+            {!isStopPause && isWriteLockWarning && apiClient.reconcileStaleLock && (
+              <button
+                type="button"
+                data-testid={`${activePlatform}-reconcile-stale-lock-btn`}
+                disabled={reconcilingLock || modeSwitching}
+                onClick={() => void handleReconcileStaleLock()}
+                className="inline-flex h-[28px] shrink-0 items-center gap-1.5 rounded-md bg-action-primary-bg px-3 text-[11.5px] font-medium text-action-primary-text hover:bg-action-primary-hover disabled:opacity-50"
+              >
+                <RefreshCw className={`h-3 w-3 ${reconcilingLock ? 'animate-spin' : ''}`} />
+                <span>{reconcilingLock ? '正在核对残留锁…' : '核对并安全清理残留锁'}</span>
+              </button>
+            )}
           </div>
         )
       })()}
+
+      {/* Lock Reconcile Feedback Notice */}
+      {!actionError && lockReconcileHints[activeSlotKey] && (
+        <div
+          data-testid={`${activePlatform}-reconcile-lock-hint`}
+          className="flex shrink-0 items-center justify-between gap-2 border-b border-border-default bg-bg-subtle px-3 py-1.5 text-[11.5px] text-text-secondary"
+        >
+          <span className="flex min-w-0 items-center gap-1.5">
+            <Info className="h-3.5 w-3.5 shrink-0 text-accent-ai" />
+            <span className="truncate" title={lockReconcileHints[activeSlotKey] ?? ''}>
+              {lockReconcileHints[activeSlotKey]}
+            </span>
+          </span>
+          <button
+            type="button"
+            onClick={() => setLockReconcileHints((prev) => ({ ...prev, [activeSlotKey]: null }))}
+            className="shrink-0 text-[11px] underline"
+          >
+            关闭
+          </button>
+        </div>
+      )}
 
       {/* Restrained Anti-Risk Status Notice (shown when no top risk/stop banner is already displaying it) */}
       {activeStatus?.state !== 'intervention_required' &&

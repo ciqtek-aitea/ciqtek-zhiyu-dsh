@@ -379,6 +379,18 @@ export type LiepinErrorKind =
   | 'unknown_write_state'
   | 'business_error'
 
+export interface CliLockDetails {
+  lockFile?: string | null
+  operation?: string | null
+  requestId?: string | null
+  pid?: number | null
+  pidAlive?: boolean | null
+  startedAt?: string | null
+  hasSubmission?: boolean | null
+  receiptOutcome?: string | null
+  idempotentAction?: boolean | null
+}
+
 export interface LiepinSignalClassification {
   exitCode: number
   category: CliExitCategory
@@ -389,6 +401,7 @@ export interface LiepinSignalClassification {
   code: string
   chineseReason: string
   remediation?: string
+  lockDetails?: CliLockDetails
 }
 
 export interface CliErrorMeta {
@@ -406,6 +419,11 @@ export interface CliErrorMeta {
   timeoutMs?: number | null
   stage?: string | null
   syscall?: string | null
+  operation?: string | null
+  requestId?: string | null
+  pidAlive?: boolean | null
+  hasSubmission?: boolean | null
+  receiptOutcome?: string | null
 }
 
 /**
@@ -416,6 +434,9 @@ export interface CliErrorMeta {
  */
 export const DEFAULT_WHOAMI_TIMEOUT_MS = 45_000
 export const WHOAMI_MAX_TIMEOUT_MS = 240_000
+export const DEFAULT_AUTO_MARK_READ_TIMEOUT_MS = 25_000
+export const DEFAULT_AUTO_MARK_READ_FAILURE_THRESHOLD = 3
+export const DEFAULT_AUTO_MARK_READ_BACKOFF_MS = 10 * 60_000
 
 export interface CliExecutionResult<T = Record<string, unknown>> {
   ok: boolean
@@ -459,6 +480,7 @@ export interface AutoMarkReadOutcome {
     | 'disabled'
     | 'reentrant'
     | 'recently_marked_read'
+    | 'backoff_paused'
     | 'missing_target'
     | '51job_cli_unsupported'
     | 'no_messages_in_history'
@@ -485,6 +507,13 @@ export interface NodeCliRunnerOptions {
   autoMarkRead?: boolean
   /** 同一会话连续触发多个聊天工具时的自动标已读去重窗口（毫秒，默认 15000） */
   autoMarkReadDedupMs?: number
+  /** autoMarkRead 子进程独立超时上限（毫秒，默认 25000，不继承 180000ms 写超时） */
+  autoMarkReadTimeoutMs?: number
+  /** 同一槽位连续 autoMarkRead 失败触发退避的阈值（默认 3 次） */
+  autoMarkReadFailureThreshold?: number
+  /** 触发退避后暂停 autoMarkRead 的时长（毫秒，默认 10 分钟） */
+  autoMarkReadBackoffMs?: number
+  now?: () => number
   executor?: CommandExecutor
 }
 
@@ -676,11 +705,19 @@ const WORKSPACE_OR_CONFIG_PATTERNS: ReadonlyArray<{
       '请确认下方官网页面可正常使用、无验证码或风控限制弹窗，然后点击右侧「已确认账号正常，解除暂停并重试」一键恢复。'
   },
   {
+    code: 'WRITE_LOCK_PRESENT',
+    regex:
+      /\b(?:WRITE_LOCK_PRESENT|UNRESOLVED_REQUESTS|UNRESOLVED_REQUEST_INTENT|ACCOUNT_LOCK_PRESENT|ACCOUNT_LOCK_UNRESOLVED)\b|账号有进行中或中断的写操作|存在未完成或结果未知的外部写入/i,
+    fallbackMessage: '检测到未释放写锁或未决写入请求，已暂停后续写入以防重复操作。',
+    remediation:
+      '只读浏览不受影响；请前往对应平台页使用「核对并安全清理残留锁」执行只读对账或安全结案，切勿换号重发。'
+  },
+  {
     code: 'ACCOUNT_ACTION_UNRESOLVED',
     regex: /\bACCOUNT_ACTION_UNRESOLVED\b|存在未决或结果未知的外部动作/i,
-    fallbackMessage: '上次发消息或操作结果待核对，已暂停重复写入以防误发。',
+    fallbackMessage: '存在未决或结果待核对的写入请求，已暂停重复写入以防误发。',
     remediation:
-      '只读浏览和推荐不受影响；可请 AI 助手先只读核对上次发送结果后再继续，切勿重复发送。'
+      '只读浏览和推荐不受影响；请前往对应平台页使用「核对并安全清理残留锁」执行只读对账确认平台实际结果，切勿换号重发。'
   },
   {
     code: 'CLI_NOT_FOUND',
@@ -1273,6 +1310,7 @@ export function extractErrorFields(payload: Record<string, unknown> | null): {
   message: string | null
   details?: unknown
   errorMeta?: CliErrorMeta
+  lockDetails?: CliLockDetails
 } {
   if (!payload) return { code: null, message: null }
   const errorObj =
@@ -1287,6 +1325,22 @@ export function extractErrorFields(payload: Record<string, unknown> | null): {
     payload.details && typeof payload.details === 'object' && !Array.isArray(payload.details)
       ? (payload.details as Record<string, unknown>)
       : null
+  const dataObj =
+    payload.data && typeof payload.data === 'object' && !Array.isArray(payload.data)
+      ? (payload.data as Record<string, unknown>)
+      : null
+  const nestedLockObj =
+    (errorDetails?.lock && typeof errorDetails.lock === 'object' && !Array.isArray(errorDetails.lock)
+      ? (errorDetails.lock as Record<string, unknown>)
+      : null) ??
+    (errorDetails?.lockOwner &&
+    typeof errorDetails.lockOwner === 'object' &&
+    !Array.isArray(errorDetails.lockOwner)
+      ? (errorDetails.lockOwner as Record<string, unknown>)
+      : null) ??
+    (dataObj?.lock && typeof dataObj.lock === 'object' && !Array.isArray(dataObj.lock)
+      ? (dataObj.lock as Record<string, unknown>)
+      : null)
 
   const code =
     typeof errorObj?.code === 'string'
@@ -1307,7 +1361,12 @@ export function extractErrorFields(payload: Record<string, unknown> | null): {
   const details = errorObj?.details !== undefined ? errorObj.details : payload.details
 
   const pickRaw = (key: string): unknown =>
-    errorDetails?.[key] ?? errorObj?.[key] ?? topDetails?.[key] ?? payload[key]
+    errorDetails?.[key] ??
+    nestedLockObj?.[key] ??
+    errorObj?.[key] ??
+    topDetails?.[key] ??
+    dataObj?.[key] ??
+    payload[key]
 
   const nestedCauseObj =
     (errorDetails?.cause && typeof errorDetails.cause === 'object' && !Array.isArray(errorDetails.cause)
@@ -1335,6 +1394,47 @@ export function extractErrorFields(payload: Record<string, unknown> | null): {
   const stage = sanitizeCliShortToken(pickRaw('stage'), 32)
   const syscall = sanitizeCliSyscall(pickRaw('syscall') ?? nestedCauseObj?.syscall)
 
+  const operation = sanitizeCliShortToken(
+    pickRaw('operation') ?? pickRaw('action') ?? pickRaw('kind'),
+    48
+  )
+  const requestId = sanitizeCliShortToken(pickRaw('requestId') ?? pickRaw('reqId'), 120)
+  const rawPid = pickRaw('pid')
+  const pid =
+    typeof rawPid === 'number' && Number.isInteger(rawPid) && rawPid > 0 ? rawPid : null
+  const rawPidAlive = pickRaw('pidAlive')
+  const pidAlive = typeof rawPidAlive === 'boolean' ? rawPidAlive : null
+  const rawHasSubmission = pickRaw('hasSubmission')
+  const hasSubmission = typeof rawHasSubmission === 'boolean' ? rawHasSubmission : null
+  const receiptOutcome = sanitizeCliShortToken(
+    pickRaw('receiptOutcome') ?? pickRaw('outcome'),
+    48
+  )
+  const rawLockFile = pickRaw('lockFile')
+  const lockFile =
+    typeof rawLockFile === 'string' && /^[a-zA-Z0-9._/-]{1,120}$/.test(rawLockFile.trim())
+      ? rawLockFile.trim()
+      : null
+  const rawStartedAt = pickRaw('startedAt')
+  const startedAt =
+    typeof rawStartedAt === 'string' && /^\d{4}-\d{2}-\d{2}T[\d:.+-Z]+$/.test(rawStartedAt.trim())
+      ? rawStartedAt.trim()
+      : null
+  const rawIdempotentAction = pickRaw('idempotentAction')
+  const idempotentAction = typeof rawIdempotentAction === 'boolean' ? rawIdempotentAction : null
+
+  const lockDetails: CliLockDetails = {}
+  if (lockFile !== null) lockDetails.lockFile = lockFile
+  if (operation !== null) lockDetails.operation = operation
+  if (requestId !== null) lockDetails.requestId = requestId
+  if (pid !== null) lockDetails.pid = pid
+  if (pidAlive !== null) lockDetails.pidAlive = pidAlive
+  if (startedAt !== null) lockDetails.startedAt = startedAt
+  if (hasSubmission !== null) lockDetails.hasSubmission = hasSubmission
+  if (receiptOutcome !== null) lockDetails.receiptOutcome = receiptOutcome
+  if (idempotentAction !== null) lockDetails.idempotentAction = idempotentAction
+  const hasLockDetails = Object.keys(lockDetails).length > 0
+
   const errorMeta: CliErrorMeta = {}
   if (endpoint !== null) errorMeta.endpoint = endpoint
   if (httpStatus !== null) errorMeta.httpStatus = httpStatus
@@ -1350,22 +1450,59 @@ export function extractErrorFields(payload: Record<string, unknown> | null): {
   if (timeoutMs !== null) errorMeta.timeoutMs = timeoutMs
   if (stage !== null) errorMeta.stage = stage
   if (syscall !== null) errorMeta.syscall = syscall
+  if (operation !== null) errorMeta.operation = operation
+  if (requestId !== null) errorMeta.requestId = requestId
+  if (pidAlive !== null) errorMeta.pidAlive = pidAlive
+  if (hasSubmission !== null) errorMeta.hasSubmission = hasSubmission
+  if (receiptOutcome !== null) errorMeta.receiptOutcome = receiptOutcome
 
   return {
     code,
     message,
     ...(details !== undefined ? { details } : {}),
-    ...(Object.keys(errorMeta).length > 0 ? { errorMeta } : {})
+    ...(Object.keys(errorMeta).length > 0 ? { errorMeta } : {}),
+    ...(hasLockDetails ? { lockDetails } : {})
   }
 }
 
 export function classifyLiepinSignal(
   combinedText: string,
   exitCode: number,
-  payload: Record<string, unknown> | null = null
+  payload: Record<string, unknown> | null = null,
+  platform?: PlatformId
 ): LiepinSignalClassification {
-  const { code: payloadCode, message: payloadMessage, errorMeta } = extractErrorFields(payload)
+  const {
+    code: payloadCode,
+    message: payloadMessage,
+    errorMeta,
+    lockDetails
+  } = extractErrorFields(payload)
   const inspectText = [combinedText, payloadCode ?? '', payloadMessage ?? ''].join('\n')
+  const resolvedPlatform: PlatformId =
+    platform ??
+    (/\bBOSS_/i.test(inspectText) || /recruit-boss/i.test(inspectText)
+      ? 'boss'
+      : /\bZHILIAN_/i.test(inspectText) || /recruit-zhilian/i.test(inspectText)
+        ? 'zhilian'
+        : /\b(?:FIFTYONEJOB|51JOB)_/i.test(inspectText) || /recruit-51job/i.test(inspectText)
+          ? '51job'
+          : 'liepin')
+  const platLabel =
+    resolvedPlatform === 'boss'
+      ? 'BOSS直聘'
+      : resolvedPlatform === 'zhilian'
+        ? '智联招聘'
+        : resolvedPlatform === '51job'
+          ? '前程无忧'
+          : '猎聘'
+  const platCodePrefix =
+    resolvedPlatform === 'boss'
+      ? 'BOSS'
+      : resolvedPlatform === 'zhilian'
+        ? 'ZHILIAN'
+        : resolvedPlatform === '51job'
+          ? 'FIFTYONEJOB'
+          : 'LIEPIN'
   const upperPayloadCode = (payloadCode ?? '').trim().toUpperCase()
   const normScope = (errorMeta?.scope ?? '').trim().toLowerCase()
   const isCandidateBusinessLimit =
@@ -1385,16 +1522,39 @@ export function classifyLiepinSignal(
       isRiskBlocked: false,
       isAuthLost: false,
       code: payloadCode || 'UNKNOWN_WRITE_STATE',
-      chineseReason: '操作结果未知，已锁定原请求 ID，仅允许只读对账。'
+      chineseReason: '操作结果未知，已锁定原请求 ID，仅允许只读对账。',
+      ...(lockDetails ? { lockDetails } : {})
     }
   }
 
   // Strictly classify workspace/config/environment blockers BEFORE risk/auth checks.
-  // Never misreport WORKSPACE_NOT_INITIALIZED / ACCOUNT_BINDING_REQUIRED / ACCOUNT_ON_HOLD / ACCOUNT_ACTION_UNRESOLVED as 403/risk control!
+  // Never misreport WORKSPACE_NOT_INITIALIZED / ACCOUNT_BINDING_REQUIRED / ACCOUNT_ON_HOLD / WRITE_LOCK_PRESENT / ACCOUNT_ACTION_UNRESOLVED as 403/risk control!
   // Skip workspace/config regex matching when payload explicitly carries a per-candidate/per-session business limit code/scope.
   if (!isCandidateBusinessLimit) {
     for (const wsPattern of WORKSPACE_OR_CONFIG_PATTERNS) {
       if (wsPattern.regex.test(payloadCode ?? '') || wsPattern.regex.test(inspectText)) {
+        const isLockPattern =
+          wsPattern.code === 'WRITE_LOCK_PRESENT' ||
+          wsPattern.code === 'ACCOUNT_ACTION_UNRESOLVED'
+        const lockTelemetryParts: string[] = []
+        if (isLockPattern && lockDetails) {
+          if (lockDetails.operation) lockTelemetryParts.push(`operation=${lockDetails.operation}`)
+          if (lockDetails.requestId) lockTelemetryParts.push(`requestId=${lockDetails.requestId}`)
+          if (typeof lockDetails.pidAlive === 'boolean') {
+            lockTelemetryParts.push(`pidAlive=${lockDetails.pidAlive}`)
+          }
+          if (typeof lockDetails.hasSubmission === 'boolean') {
+            lockTelemetryParts.push(`hasSubmission=${lockDetails.hasSubmission}`)
+          }
+        }
+        const baseReason = (payloadMessage?.trim() || wsPattern.fallbackMessage).replace(
+          /猎聘/g,
+          platLabel
+        )
+        const chineseReason =
+          lockTelemetryParts.length > 0 && !baseReason.includes('requestId=')
+            ? `${baseReason}（${lockTelemetryParts.join('，')}）`
+            : baseReason
         return {
           exitCode: exitCode === 0 ? 3 : exitCode,
           category: 'workspace_or_config',
@@ -1402,8 +1562,9 @@ export function classifyLiepinSignal(
           isRiskBlocked: false,
           isAuthLost: false,
           code: payloadCode || wsPattern.code,
-          chineseReason: payloadMessage?.trim() || wsPattern.fallbackMessage,
-          remediation: wsPattern.remediation
+          chineseReason,
+          remediation: wsPattern.remediation.replace(/猎聘/g, platLabel),
+          ...(lockDetails ? { lockDetails } : {})
         }
       }
     }
@@ -1562,7 +1723,8 @@ export function classifyLiepinSignal(
   if (isTransportErrorCodeOrMeta(upperPayloadCode, errorMeta)) {
     const transportTag = formatSanitizedTransportTag(errorMeta)
     const baseMsg =
-      payloadMessage?.trim() || '猎聘网络或传输请求失败，请检查本机网络、DNS 或代理后重试。'
+      payloadMessage?.trim() ||
+      `${platLabel}网络或传输请求失败，请检查本机网络、DNS 或代理后重试。`
     const chineseReason =
       transportTag && !baseMsg.includes(transportTag) ? `${baseMsg} ${transportTag}` : baseMsg
     return {
@@ -1571,7 +1733,7 @@ export function classifyLiepinSignal(
       kind: 'business_error',
       isRiskBlocked: false,
       isAuthLost: false,
-      code: payloadCode || 'LIEPIN_TRANSPORT_FAILED',
+      code: payloadCode || `${platCodePrefix}_TRANSPORT_FAILED`,
       chineseReason
     }
   }
@@ -1583,10 +1745,12 @@ export function classifyLiepinSignal(
       kind: 'workspace_or_config',
       isRiskBlocked: false,
       isAuthLost: false,
-      code: payloadCode || 'LIEPIN_PRECONDITION_BLOCKED',
+      code: payloadCode || `${platCodePrefix}_PRECONDITION_BLOCKED`,
       chineseReason:
-        payloadMessage?.trim() || '猎聘工作区前置条件未满足，请根据提示检查工作区配置或账号绑定。',
-      remediation: '请前往本机诊断检查猎聘工作区配置与 CLI 状态。'
+        payloadMessage?.trim() ||
+        `${platLabel}工作区前置条件未满足，请根据提示检查工作区配置、写锁状态或账号绑定。`,
+      remediation: `请前往左侧「${platLabel}」页检查工作区配置、连接状态或残留写锁。`,
+      ...(lockDetails ? { lockDetails } : {})
     }
   }
 
@@ -1596,8 +1760,9 @@ export function classifyLiepinSignal(
     kind: 'business_error',
     isRiskBlocked: false,
     isAuthLost: false,
-    code: payloadCode || 'LIEPIN_CLI_ERROR',
-    chineseReason: payloadMessage?.trim() || '猎聘协议命令执行未成功，请查看状态或重试。'
+    code: payloadCode || `${platCodePrefix}_CLI_ERROR`,
+    chineseReason: payloadMessage?.trim() || `${platLabel}协议命令执行未成功，请查看状态或重试。`,
+    ...(lockDetails ? { lockDetails } : {})
   }
 }
 
@@ -2828,7 +2993,7 @@ export function classifyPlatformSignal(
   exitCode: number,
   payload: Record<string, unknown> | null = null
 ): LiepinSignalClassification {
-  const base = classifyLiepinSignal(combinedText, exitCode, payload)
+  const base = classifyLiepinSignal(combinedText, exitCode, payload, platform)
   if (platform === 'liepin') return base
   const label =
     platform === 'boss' ? 'BOSS直聘' : platform === 'zhilian' ? '智联招聘' : '前程无忧'
@@ -2942,6 +3107,10 @@ export class NodeCliRunner {
   private readonly minReadIntervalMs: number
   private readonly autoMarkReadEnabled: boolean
   private readonly autoMarkReadDedupMs: number
+  private readonly autoMarkReadTimeoutMs: number
+  private readonly autoMarkReadFailureThreshold: number
+  private readonly autoMarkReadBackoffMs: number
+  private readonly now: () => number
   private readonly executor: CommandExecutor
   private readonly platformQueues = new Map<ChannelSlotKey, Promise<void>>()
   private readonly platformQueueCounts = new Map<ChannelSlotKey, number>()
@@ -2952,6 +3121,10 @@ export class NodeCliRunner {
   private readonly lastThrottledRunByPlatform = new Map<ChannelSlotKey, number>()
   private readonly inAutoMarkReadKeys = new Set<string>()
   private readonly lastAutoMarkReadAt = new Map<string, number>()
+  private readonly autoMarkReadFailureState = new Map<
+    string,
+    { consecutiveFailures: number; pausedUntil: number }
+  >()
   private readonly zhilianAttachmentEvidenceMap = new Map<string, string>()
   private readonly zhilianAttachmentUidMap = new Map<string, string>()
   private readonly zhilianResumeToUidCache = new Map<string, string>()
@@ -2986,21 +3159,40 @@ export class NodeCliRunner {
   private readonly bossHistoryCache = new Map<string, Array<Record<string, unknown>>>()
   private readonly bossDiskCacheLoadedWorkspaces = new Set<string>()
   private executionObserver:
-    | ((event: { platform: PlatformId; subcommand?: string; result: CliExecutionResult<unknown> }) => void)
+    | ((event: {
+        platform: PlatformId
+        subcommand?: string
+        result: CliExecutionResult<unknown>
+        isAutoMarkRead?: boolean
+      }) => void)
     | null = null
 
   setExecutionObserver(
     observer:
-      | ((event: { platform: PlatformId; subcommand?: string; result: CliExecutionResult<unknown> }) => void)
+      | ((event: {
+          platform: PlatformId
+          subcommand?: string
+          result: CliExecutionResult<unknown>
+          isAutoMarkRead?: boolean
+        }) => void)
       | null
   ): void {
     this.executionObserver = observer
   }
 
-  private notifyExecutionObserver(platform: PlatformId, result: CliExecutionResult<unknown>): void {
+  private notifyExecutionObserver(
+    platform: PlatformId,
+    result: CliExecutionResult<unknown>,
+    options: { isAutoMarkRead?: boolean } = {}
+  ): void {
     if (!this.executionObserver) return
     try {
-      this.executionObserver({ platform, subcommand: result.subcommand, result })
+      this.executionObserver({
+        platform,
+        subcommand: result.subcommand,
+        result,
+        ...(options.isAutoMarkRead ? { isAutoMarkRead: true } : {})
+      })
     } catch {
       // Telemetry observer must never disrupt CLI execution
     }
@@ -5150,10 +5342,38 @@ export class NodeCliRunner {
     this.executor = options.executor ?? defaultCommandExecutor
     this.autoMarkReadEnabled = options.autoMarkRead ?? this.executor === defaultCommandExecutor
     this.autoMarkReadDedupMs = options.autoMarkReadDedupMs ?? 15_000
+    this.autoMarkReadTimeoutMs = options.autoMarkReadTimeoutMs ?? DEFAULT_AUTO_MARK_READ_TIMEOUT_MS
+    this.autoMarkReadFailureThreshold =
+      options.autoMarkReadFailureThreshold ?? DEFAULT_AUTO_MARK_READ_FAILURE_THRESHOLD
+    this.autoMarkReadBackoffMs = options.autoMarkReadBackoffMs ?? DEFAULT_AUTO_MARK_READ_BACKOFF_MS
+    this.now = options.now ?? (() => Date.now())
   }
 
   isAutoMarkReadEnabled(): boolean {
     return this.autoMarkReadEnabled
+  }
+
+  getAutoMarkReadBackoffState(
+    platform: PlatformId,
+    accountId?: string
+  ): { consecutiveFailures: number; pausedUntil: number; isPaused: boolean } {
+    const slotKey = accountId
+      ? makeChannelSlotKey(platform, accountId)
+      : this.resolveActiveSlotKey(platform)
+    const entry = this.autoMarkReadFailureState.get(slotKey)
+    if (!entry) {
+      return { consecutiveFailures: 0, pausedUntil: 0, isPaused: false }
+    }
+    const nowMs = this.now()
+    if (entry.pausedUntil > 0 && entry.pausedUntil <= nowMs) {
+      this.autoMarkReadFailureState.delete(slotKey)
+      return { consecutiveFailures: 0, pausedUntil: 0, isPaused: false }
+    }
+    return {
+      consecutiveFailures: entry.consecutiveFailures,
+      pausedUntil: entry.pausedUntil,
+      isPaused: entry.pausedUntil > nowMs
+    }
   }
 
   private resolveConversationMarkReadTarget(
@@ -5406,11 +5626,26 @@ export class NodeCliRunner {
       return primaryResult
     }
 
+    const nowMs = this.now()
+    const failureState = this.autoMarkReadFailureState.get(activeSlotKey)
+    if (failureState && failureState.pausedUntil > nowMs) {
+      return this.attachAutoMarkReadOutcome(primaryResult, {
+        attempted: false,
+        ok: false,
+        platform,
+        targetId: target.targetId,
+        skippedReason: 'backoff_paused'
+      })
+    }
+    if (failureState && failureState.pausedUntil > 0 && failureState.pausedUntil <= nowMs) {
+      this.autoMarkReadFailureState.delete(activeSlotKey)
+    }
+
     const lastMarkedAt = this.lastAutoMarkReadAt.get(dedupKey)
     if (
       lastMarkedAt !== undefined &&
       this.autoMarkReadDedupMs > 0 &&
-      Date.now() - lastMarkedAt < this.autoMarkReadDedupMs
+      nowMs - lastMarkedAt < this.autoMarkReadDedupMs
     ) {
       return this.attachAutoMarkReadOutcome(primaryResult, {
         attempted: false,
@@ -5453,6 +5688,42 @@ export class NodeCliRunner {
       }
     }
 
+    const recordAutoMarkReadFailure = (code?: string | null): void => {
+      const current = this.autoMarkReadFailureState.get(activeSlotKey) ?? {
+        consecutiveFailures: 0,
+        pausedUntil: 0
+      }
+      const nextFailures = current.consecutiveFailures + 1
+      const failNowMs = this.now()
+      const pausedUntil =
+        this.autoMarkReadFailureThreshold > 0 &&
+        nextFailures >= this.autoMarkReadFailureThreshold
+          ? failNowMs + this.autoMarkReadBackoffMs
+          : 0
+      this.autoMarkReadFailureState.set(activeSlotKey, {
+        consecutiveFailures: nextFailures,
+        pausedUntil
+      })
+      if (pausedUntil > 0) {
+        console.warn(
+          `[recruiting] autoMarkRead paused on ${activeSlotKey} for ${Math.round(this.autoMarkReadBackoffMs / 1000)}s after ${nextFailures} consecutive failures (lastCode=${code || 'UNKNOWN'})`
+        )
+      }
+    }
+
+    const isBackoffCountableFailure = (res: CliExecutionResult<Record<string, unknown>>): boolean => {
+      if (res.errorCode === 'CAPABILITY_UNAVAILABLE') return false
+      if (res.data?.outcome === 'blocked') return false
+      const upper = (res.errorCode ?? '').toUpperCase()
+      if (
+        upper === 'CONVERSATION_EVIDENCE_REQUIRED' ||
+        upper === 'HANDLED_EVIDENCE_REQUIRED'
+      ) {
+        return false
+      }
+      return true
+    }
+
     this.inAutoMarkReadKeys.add(dedupKey)
     try {
       const mrRes = await this.channelMarkRead(platform, {
@@ -5461,16 +5732,22 @@ export class NodeCliRunner {
           ...target.markInput,
           reason: `处理会话自动标记已读（${hints.action}）`
         },
-        workspaceDir: hints.workspaceDir
+        workspaceDir: hints.workspaceDir,
+        timeoutMs: this.autoMarkReadTimeoutMs,
+        isAutoMarkRead: true
       })
       if (mrRes.ok) {
-        this.lastAutoMarkReadAt.set(dedupKey, Date.now())
+        this.autoMarkReadFailureState.delete(activeSlotKey)
+        this.lastAutoMarkReadAt.set(dedupKey, this.now())
         return this.attachAutoMarkReadOutcome(primaryResult, {
           attempted: true,
           ok: true,
           platform,
           targetId: target.targetId
         })
+      }
+      if (isBackoffCountableFailure(mrRes)) {
+        recordAutoMarkReadFailure(mrRes.errorCode)
       }
       return this.attachAutoMarkReadOutcome(primaryResult, {
         attempted: true,
@@ -5481,6 +5758,7 @@ export class NodeCliRunner {
         errorMessage: mrRes.errorMessage
       })
     } catch (err) {
+      recordAutoMarkReadFailure('AUTO_MARK_READ_ERROR')
       return this.attachAutoMarkReadOutcome(primaryResult, {
         attempted: true,
         ok: false,
@@ -5662,6 +5940,18 @@ export class NodeCliRunner {
     }
   }
 
+  async reconcile(params: {
+    requestId: string
+    messageId?: string
+    jobNumber?: string
+    settle?: 'confirmed-not-sent' | 'confirmed-sent' | 'confirmed-accepted' | 'abandoned-no-retry'
+    reason?: string
+    execute?: boolean
+    workspaceDir?: string
+  }): Promise<CliExecutionResult<Record<string, unknown>>> {
+    return this.channelReconcile('liepin', params)
+  }
+
   async jobDoctor(jobId?: string): Promise<CliExecutionResult<Record<string, unknown>>> {
     const args = ['job', 'doctor']
     if (jobId) args.push('--job-id', jobId)
@@ -5808,8 +6098,14 @@ export class NodeCliRunner {
   private resolveEffectiveTimeoutBudget(
     platform: PlatformId,
     subArgs: string[],
-    explicitTimeoutMs?: number
+    explicitTimeoutMs?: number,
+    options: { strictTimeoutCap?: boolean } = {}
   ): { timeoutMs: number; maxTimeoutMs: number } {
+    if (options.strictTimeoutCap && explicitTimeoutMs !== undefined) {
+      const bounded = Math.max(1_000, explicitTimeoutMs)
+      return { timeoutMs: bounded, maxTimeoutMs: bounded }
+    }
+
     const first = (subArgs[0] ?? '').trim().toLowerCase()
     const ceilingFloor = first === 'whoami' ? WHOAMI_MAX_TIMEOUT_MS : PLATFORM_MAX_TIMEOUT_MS[platform]
 
@@ -7503,6 +7799,8 @@ export class NodeCliRunner {
       preflight?: boolean
       requestId?: string
       workspaceDir?: string
+      timeoutMs?: number
+      isAutoMarkRead?: boolean
     } = {}
   ): Promise<CliExecutionResult<Record<string, unknown>>> {
     if (subcommand === 'accept-attachment' && platform !== 'boss') {
@@ -7662,7 +7960,9 @@ export class NodeCliRunner {
           [...cmdTokens, '--plan', existingPlan, '--execute', '--request-id', effectiveRequestId!],
           {
             workspaceDir: params.workspaceDir,
-            allowControlledChatWrite: true
+            allowControlledChatWrite: true,
+            ...(params.timeoutMs !== undefined ? { timeoutMs: params.timeoutMs } : {}),
+            ...(params.isAutoMarkRead ? { strictTimeoutCap: true, isAutoMarkRead: true } : {})
           }
         )
       }
@@ -7692,7 +7992,9 @@ export class NodeCliRunner {
             [...cmdTokens, '--input', filePath, '--out', planFile],
             {
               workspaceDir: params.workspaceDir,
-              allowControlledChatWrite: true
+              allowControlledChatWrite: true,
+              ...(params.timeoutMs !== undefined ? { timeoutMs: params.timeoutMs } : {}),
+              ...(params.isAutoMarkRead ? { strictTimeoutCap: true, isAutoMarkRead: true } : {})
             }
           )
       )
@@ -7706,7 +8008,9 @@ export class NodeCliRunner {
         [...cmdTokens, '--plan', planFile, '--execute', '--request-id', effectiveRequestId!],
         {
           workspaceDir: params.workspaceDir,
-          allowControlledChatWrite: true
+          allowControlledChatWrite: true,
+          ...(params.timeoutMs !== undefined ? { timeoutMs: params.timeoutMs } : {}),
+          ...(params.isAutoMarkRead ? { strictTimeoutCap: true, isAutoMarkRead: true } : {})
         }
       )
     }
@@ -7751,24 +8055,31 @@ export class NodeCliRunner {
       return args
     }
     const hasInput = Object.keys(normalizedWriteInput).length > 0
+    const writeTimeoutMs =
+      params.timeoutMs !== undefined
+        ? params.timeoutMs
+        : this.resolvePlatformTimeoutMs(platform, 180_000)
     const writeRes = hasInput
       ? await withTempJsonInputFile(`dsh-${platform}-${subcommand}`, normalizedWriteInput, (filePath) =>
           this.runChannelCommand<Record<string, unknown>>(platform, buildArgs(filePath), {
             workspaceDir: params.workspaceDir,
-            timeoutMs: this.resolvePlatformTimeoutMs(platform, 180_000),
-            allowControlledChatWrite: true
+            timeoutMs: writeTimeoutMs,
+            allowControlledChatWrite: true,
+            ...(params.isAutoMarkRead ? { strictTimeoutCap: true, isAutoMarkRead: true } : {})
           })
         )
       : await this.runChannelCommand<Record<string, unknown>>(platform, buildArgs(), {
           workspaceDir: params.workspaceDir,
-          timeoutMs: this.resolvePlatformTimeoutMs(platform, 180_000),
-          allowControlledChatWrite: true
+          timeoutMs: writeTimeoutMs,
+          allowControlledChatWrite: true,
+          ...(params.isAutoMarkRead ? { strictTimeoutCap: true, isAutoMarkRead: true } : {})
         })
 
     // Read-only auto-reconcile ONCE (NEVER re-sending!) when Liepin/51job async IM write returns `submitted` / `ACTION_RESULT_UNCONFIRMED`
     if (
       this.executor === defaultCommandExecutor &&
       params.execute === true &&
+      !params.isAutoMarkRead &&
       effectiveRequestId &&
       (platform === 'liepin' || platform === '51job') &&
       !writeRes.ok &&
@@ -7793,6 +8104,9 @@ export class NodeCliRunner {
       requestId: string
       messageId?: string
       jobNumber?: string
+      settle?: 'confirmed-not-sent' | 'confirmed-sent' | 'confirmed-accepted' | 'abandoned-no-retry'
+      reason?: string
+      execute?: boolean
       workspaceDir?: string
     }
   ): Promise<CliExecutionResult<Record<string, unknown>>> {
@@ -7802,6 +8116,15 @@ export class NodeCliRunner {
     }
     if (platform === 'zhilian' && params.jobNumber?.trim()) {
       args.push('--job-number', params.jobNumber.trim())
+    }
+    if (platform === 'boss' && params.settle) {
+      args.push('--settle', params.settle)
+      if (params.reason?.trim()) {
+        args.push('--reason', params.reason.trim())
+      }
+      if (params.execute === true) {
+        args.push('--execute')
+      }
     }
     return this.runChannelCommand<Record<string, unknown>>(platform, args, {
       workspaceDir: params.workspaceDir,
@@ -7899,6 +8222,8 @@ export class NodeCliRunner {
       preflight?: boolean
       requestId?: string
       workspaceDir?: string
+      timeoutMs?: number
+      isAutoMarkRead?: boolean
     } = {}
   ): Promise<CliExecutionResult<Record<string, unknown>>> {
     const res = await this.runControlledChatWrite(platform, 'mark-read', params)
@@ -7910,7 +8235,7 @@ export class NodeCliRunner {
       if (target) {
         this.lastAutoMarkReadAt.set(
           `${this.resolveActiveSlotKey(platform)}:${target.targetId}`,
-          Date.now()
+          this.now()
         )
       }
     }
@@ -8024,6 +8349,8 @@ export class NodeCliRunner {
       skipWorkspaceFlag?: boolean
       allowControlledChatWrite?: boolean
       humanVerifiedClearHold?: boolean
+      strictTimeoutCap?: boolean
+      isAutoMarkRead?: boolean
     } = {}
   ): Promise<CliExecutionResult<T>> {
     const first = (subArgs[0] ?? '').trim().toLowerCase()
@@ -8103,7 +8430,9 @@ export class NodeCliRunner {
             durationMs: Date.now() - startedAt,
             subcommand: cliSubcommand
           }
-          this.notifyExecutionObserver(platform, notFoundResult)
+          this.notifyExecutionObserver(platform, notFoundResult, {
+            isAutoMarkRead: options.isAutoMarkRead
+          })
           return notFoundResult
         }
         await fs.mkdir(targetWorkspace, { recursive: true, mode: 0o700 }).catch(() => undefined)
@@ -8180,7 +8509,9 @@ export class NodeCliRunner {
       const effectiveSignal = callerSignal
         ? AbortSignal.any([abortController.signal, callerSignal])
         : abortController.signal
-      const budget = this.resolveEffectiveTimeoutBudget(platform, subArgs, options.timeoutMs)
+      const budget = this.resolveEffectiveTimeoutBudget(platform, subArgs, options.timeoutMs, {
+        strictTimeoutCap: options.strictTimeoutCap
+      })
       const effectiveMaxTimeoutMs =
         options.maxTimeoutMs !== undefined
           ? Math.max(budget.timeoutMs, options.maxTimeoutMs)
@@ -8204,15 +8535,16 @@ export class NodeCliRunner {
           parseLastJsonObject(res.stderr, { ignoreProgressEvents: true })
         const combined = `${res.stdout}\n${res.stderr}`
         const signal = classifyPlatformSignal(platform, combined, res.exitCode, payload)
-        const { code, message, details, errorMeta } = extractErrorFields(payload)
+        const { code, message, details, errorMeta, lockDetails } = extractErrorFields(payload)
         const ok = signal.category === 'success'
         const resolvedErrorCode = ok ? null : code || signal.code
         const fallbackErrorData =
-          !ok && payload?.data === undefined && signal.retryable === false
+          !ok && payload?.data === undefined && (signal.retryable === false || lockDetails)
             ? {
-                retryable: false,
+                ...(signal.retryable === false ? { retryable: false } : {}),
                 errorCode: resolvedErrorCode,
                 ...(signal.remediation ? { remediation: signal.remediation } : {}),
+                ...(lockDetails ? { lockDetails } : {}),
                 ...(details !== undefined ? { details } : {})
               }
             : null
@@ -8241,7 +8573,9 @@ export class NodeCliRunner {
           ...(!ok && errorMeta ? { errorMeta } : {})
         }
         if (!execResult.ok) {
-          this.notifyExecutionObserver(platform, execResult)
+          this.notifyExecutionObserver(platform, execResult, {
+            isAutoMarkRead: options.isAutoMarkRead
+          })
         }
         return execResult
       } catch (err) {
@@ -8286,7 +8620,9 @@ export class NodeCliRunner {
           subcommand: cliSubcommand,
           ...(catchErrorMeta ? { errorMeta: catchErrorMeta } : {})
         }
-        this.notifyExecutionObserver(platform, errResult)
+        this.notifyExecutionObserver(platform, errResult, {
+          isAutoMarkRead: options.isAutoMarkRead
+        })
         return errResult
       } finally {
         if (this.activeAbortControllers.get(slotKey) === abortController) {

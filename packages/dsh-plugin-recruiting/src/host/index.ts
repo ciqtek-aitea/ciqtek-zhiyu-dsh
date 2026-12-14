@@ -256,7 +256,7 @@ export function createRecruitingHostPlugin(
     ...(options.blockerWatcherOptions ?? {})
   })
 
-  cliRunner.setExecutionObserver(({ platform, subcommand, result }) => {
+  cliRunner.setExecutionObserver(({ platform, subcommand, result, isAutoMarkRead }) => {
     if (result.ok) return
     const parsedEnvelope =
       parseLastJsonObject(result.rawStdout) ?? parseLastJsonObject(result.rawStderr)
@@ -269,6 +269,10 @@ export function createRecruitingHostPlugin(
             ...(result.data && typeof result.data === 'object' ? { data: result.data } : {})
           }
         : undefined
+    if (isAutoMarkRead) {
+      // Best-effort autoMarkRead failure must NEVER trigger channel-wide blocker alerts
+      return
+    }
     incidentReporter.reportToolOrCliFailure({
       platform,
       subcommand: subcommand ?? result.subcommand,
@@ -281,7 +285,8 @@ export function createRecruitingHostPlugin(
     blockerWatcher.observeToolOrCliBlocker({
       platform,
       errorCode: result.errorCode,
-      errorMessage: result.errorMessage
+      errorMessage: result.errorMessage,
+      lockDetails: result.signal.lockDetails
     })
   })
 
