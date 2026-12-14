@@ -116,6 +116,7 @@ describe('Item #244 — Four-Platform Post-Download Hydration & Unlocked Contact
     talentPoolStore = new TalentPoolStore({ configStore })
     captureBatchStore = new CaptureBatchStore({ configStore, talentPoolStore })
     coordinator = new ChannelSessionCoordinator({
+      sleep: async () => undefined,
       configStore,
       liepinSessionPath: path.join(tmpDir, 'sessions', 'liepin.json'),
       platformSessionPaths: {

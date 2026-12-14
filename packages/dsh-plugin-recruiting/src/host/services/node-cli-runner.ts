@@ -109,30 +109,43 @@ export function isLegacyFixed15000ActionPacing(pacing: unknown): boolean {
   return numericValues.every((v) => v <= 15_000)
 }
 
-function buildHumanLikeActionPacing(existing: Record<string, unknown>): Record<string, unknown> {
-  const next: Record<string, unknown> = { ...existing }
-  delete next.intervalMs
-  delete next.fixedMs
-  delete next.ms
-  delete next.delayMs
-  delete next.minIntervalMs
-
+export function buildHumanLikeLiepinByAction(
+  existingTopByAction?: unknown,
+  legacyNestedByAction?: unknown
+): Record<string, unknown> {
   const mergedByAction: Record<string, unknown> = {}
   for (const [action, rule] of Object.entries(HUMAN_LIKE_ACTION_PACING_DEFAULT.byAction)) {
     if (isAllowedLiepinPacingAction(action)) {
       mergedByAction[action] = { ...rule }
     }
   }
-  if (isPlainRecord(existing.byAction)) {
-    for (const [action, rawRule] of Object.entries(existing.byAction)) {
-      if (!isAllowedLiepinPacingAction(action)) {
-        continue
-      }
+  const applySource = (source: unknown) => {
+    if (!isPlainRecord(source)) return
+    for (const [action, rawRule] of Object.entries(source)) {
+      if (!isAllowedLiepinPacingAction(action)) continue
       if (isPlainRecord(rawRule) && !isLegacyFixed15000ActionPacing(rawRule)) {
         mergedByAction[action] = { ...rawRule }
       }
     }
   }
+  // Apply legacy misplaced `pacing.actionPacing.byAction` first, then top-level `pacing.byAction`
+  // so existing custom rules in either location are preserved without clobbering.
+  applySource(legacyNestedByAction)
+  applySource(existingTopByAction)
+  return mergedByAction
+}
+
+export function buildHumanLikeActionPacing(
+  existing: Record<string, unknown>
+): Record<string, unknown> {
+  const next: Record<string, unknown> = { ...existing }
+  delete next.intervalMs
+  delete next.fixedMs
+  delete next.ms
+  delete next.delayMs
+  delete next.minIntervalMs
+  // Item #290: `byAction` belongs at top-level `pacing.byAction`, NEVER nested inside `pacing.actionPacing.byAction`!
+  delete next.byAction
 
   return {
     ...next,
@@ -140,35 +153,25 @@ function buildHumanLikeActionPacing(existing: Record<string, unknown>): Record<s
     minMs: HUMAN_LIKE_ACTION_PACING_DEFAULT.minMs,
     maxMs: HUMAN_LIKE_ACTION_PACING_DEFAULT.maxMs,
     serial: HUMAN_LIKE_ACTION_PACING_DEFAULT.serial,
-    from: HUMAN_LIKE_ACTION_PACING_DEFAULT.from,
-    byAction: mergedByAction
+    from: HUMAN_LIKE_ACTION_PACING_DEFAULT.from
   }
 }
 
-function sanitizeLiepinRandomActionPacingByAction(
+function sanitizeLiepinByActionMap(
   existing: Record<string, unknown>
 ): { sanitized: Record<string, unknown>; changed: boolean } {
-  if (!isPlainRecord(existing.byAction)) {
-    return { sanitized: existing, changed: false }
-  }
   let changed = false
   const cleanedByAction: Record<string, unknown> = {}
-  for (const [action, rule] of Object.entries(existing.byAction)) {
+  for (const [action, rule] of Object.entries(existing)) {
     if (!isAllowedLiepinPacingAction(action)) {
       changed = true
       continue
     }
     cleanedByAction[action] = rule
   }
-  if (!changed) {
-    return { sanitized: existing, changed: false }
-  }
   return {
-    sanitized: {
-      ...existing,
-      byAction: cleanedByAction
-    },
-    changed: true
+    sanitized: changed ? cleanedByAction : existing,
+    changed
   }
 }
 
@@ -245,27 +248,71 @@ export async function upgradeLegacyWorkspaceActionPacing(
   if (platform === 'liepin') {
     const processLiepinBlock = (
       block: Record<string, unknown>
-    ): { next: Record<string, unknown>; modified: boolean } => {
+    ): {
+      next: Record<string, unknown>
+      modified: boolean
+      extractedLegacyByAction?: Record<string, unknown>
+    } => {
+      const legacyNested = isPlainRecord(block.byAction) ? block.byAction : undefined
       const mode = typeof block.mode === 'string' ? block.mode.trim().toLowerCase() : ''
       if (mode === 'random') {
         sawRandom = true
-        const { sanitized, changed: sanitizedChanged } =
-          sanitizeLiepinRandomActionPacingByAction(block)
-        return { next: sanitized, modified: sanitizedChanged }
+        if (legacyNested) {
+          const cleaned = { ...block }
+          delete cleaned.byAction
+          return { next: cleaned, modified: true, extractedLegacyByAction: legacyNested }
+        }
+        return { next: block, modified: false }
       }
       if (isLegacyFixed15000ActionPacing(block)) {
-        return { next: buildHumanLikeActionPacing(block), modified: true }
+        return {
+          next: buildHumanLikeActionPacing(block),
+          modified: true,
+          ...(legacyNested ? { extractedLegacyByAction: legacyNested } : {})
+        }
+      }
+      if (legacyNested) {
+        const cleaned = { ...block }
+        delete cleaned.byAction
+        return { next: cleaned, modified: true, extractedLegacyByAction: legacyNested }
       }
       return { next: block, modified: false }
     }
 
-    if (isPlainRecord(parsed.pacing) && isPlainRecord(parsed.pacing.actionPacing)) {
-      const res = processLiepinBlock(parsed.pacing.actionPacing)
-      if (res.modified) {
-        parsed.pacing = {
-          ...parsed.pacing,
-          actionPacing: res.next
+    if (isPlainRecord(parsed.pacing)) {
+      const pacingObj: Record<string, unknown> = { ...parsed.pacing }
+      let pacingModified = false
+      let legacyNestedByAction: Record<string, unknown> | undefined
+
+      if (isPlainRecord(pacingObj.actionPacing)) {
+        const res = processLiepinBlock(pacingObj.actionPacing)
+        legacyNestedByAction = res.extractedLegacyByAction
+        if (res.modified) {
+          pacingObj.actionPacing = res.next
+          pacingModified = true
         }
+      }
+
+      if (legacyNestedByAction) {
+        // Smoothly migrate misplaced `pacing.actionPacing.byAction` to top-level `pacing.byAction`
+        // without clobbering any existing custom values.
+        pacingObj.byAction = buildHumanLikeLiepinByAction(pacingObj.byAction, legacyNestedByAction)
+        pacingModified = true
+      } else if (isPlainRecord(pacingObj.byAction)) {
+        const { sanitized, changed: sanitizedChanged } = sanitizeLiepinByActionMap(
+          pacingObj.byAction
+        )
+        if (sanitizedChanged) {
+          pacingObj.byAction = sanitized
+          pacingModified = true
+        }
+      } else if (pacingModified) {
+        // Upgraded fixed -> random and top-level `pacing.byAction` was absent: seed canonical `pacing.byAction`
+        pacingObj.byAction = buildHumanLikeLiepinByAction(undefined, undefined)
+      }
+
+      if (pacingModified) {
+        parsed.pacing = pacingObj
         changed = true
       }
     }
@@ -274,6 +321,12 @@ export async function upgradeLegacyWorkspaceActionPacing(
       const res = processLiepinBlock(parsed.actionPacing)
       if (res.modified) {
         parsed.actionPacing = res.next
+        const existingPacing = isPlainRecord(parsed.pacing) ? { ...parsed.pacing } : {}
+        existingPacing.byAction = buildHumanLikeLiepinByAction(
+          existingPacing.byAction,
+          res.extractedLegacyByAction
+        )
+        parsed.pacing = existingPacing
         changed = true
       }
     }
@@ -285,6 +338,12 @@ export async function upgradeLegacyWorkspaceActionPacing(
           ...parsed.runtime,
           actionPacing: res.next
         }
+        const existingPacing = isPlainRecord(parsed.pacing) ? { ...parsed.pacing } : {}
+        existingPacing.byAction = buildHumanLikeLiepinByAction(
+          existingPacing.byAction,
+          res.extractedLegacyByAction
+        )
+        parsed.pacing = existingPacing
         changed = true
       }
     }
@@ -407,8 +466,12 @@ export interface LiepinSignalClassification {
 export interface CliErrorMeta {
   endpoint?: string | null
   httpStatus?: number | null
+  flag?: number | null
   businessCode?: string | number | null
   businessMessage?: string | null
+  businessMsgSnippet?: string | null
+  hasSecInterceptHeader?: boolean | null
+  cooldownUntil?: string | null
   scope?: string | null
   status?: string | null
   retryPolicy?: string | null
@@ -435,6 +498,9 @@ export interface CliErrorMeta {
 export const DEFAULT_WHOAMI_TIMEOUT_MS = 45_000
 export const WHOAMI_MAX_TIMEOUT_MS = 240_000
 export const DEFAULT_AUTO_MARK_READ_TIMEOUT_MS = 25_000
+/** Pacing-aware upper bound for Liepin autoMarkRead when CLI emits stderr pacing progress events. */
+export const LIEPIN_AUTO_MARK_READ_MAX_TIMEOUT_MS = 90_000
+export const DEFAULT_AUTO_RECONCILE_DELAY_MS = 20_000
 export const DEFAULT_AUTO_MARK_READ_FAILURE_THRESHOLD = 3
 export const DEFAULT_AUTO_MARK_READ_BACKOFF_MS = 10 * 60_000
 
@@ -485,6 +551,11 @@ export interface AutoMarkReadOutcome {
     | '51job_cli_unsupported'
     | 'no_messages_in_history'
     | 'no_inbound_message_to_mark'
+    | 'replayed_or_duplicate'
+    | 'outbound_write_skipped'
+    | 'non_inbound_read_skipped'
+    | 'no_unread_inbound_messages'
+    | 'slot_busy_skipped'
   errorCode?: string | null
   errorMessage?: string | null
 }
@@ -500,19 +571,30 @@ export interface NodeCliRunnerOptions {
   gracefulKillMs?: number
   minReadIntervalMs?: number
   /**
-   * 只要处理过候选人单人会话（history / attachments / download / request-attachment / accept-attachment / send），
-   * 默认像真人点进聊天窗口一样自动将该会话未读消息标记为已读（无需用户提示）。
-   * 生产环境（默认 executor）默认开启；使用自定义 mock executor 的单测默认关闭，除非显式传 `true`。
+   * 仅在真正读取候选人入站未读消息（history / download 且确认存在候选人未读入站消息）时自动标记已读；
+   * 绝不对 replayed/duplicatePrevented 或己方外发写动作（request-attachment / send / greet）自动触发。
    */
   autoMarkRead?: boolean
   /** 同一会话连续触发多个聊天工具时的自动标已读去重窗口（毫秒，默认 15000） */
   autoMarkReadDedupMs?: number
-  /** autoMarkRead 子进程独立超时上限（毫秒，默认 25000，不继承 180000ms 写超时） */
+  /** autoMarkRead 子进程独立空闲超时上限（毫秒，默认 25000，不继承 180000ms 写超时） */
   autoMarkReadTimeoutMs?: number
   /** 同一槽位连续 autoMarkRead 失败触发退避的阈值（默认 3 次） */
   autoMarkReadFailureThreshold?: number
   /** 触发退避后暂停 autoMarkRead 的时长（毫秒，默认 10 分钟） */
   autoMarkReadBackoffMs?: number
+  /** 是否在真实未知/模糊写结果（submitted_or_unknown / exitCode=4）后执行受控只读对账 */
+  autoReconcile?: boolean
+  /** 触发受控 auto-reconcile 前遵守全局节拍的等待时长（毫秒，默认 20000） */
+  autoReconcileDelayMs?: number
+  /** 可注入延迟函数（用于快速单测） */
+  sleep?: (ms: number) => Promise<void>
+  /** 执行前槽位就绪钩子（如 5~10s handover 冷却与解封后 15~30s 冷静期拦截） */
+  beforeExecuteSlot?: (
+    platform: PlatformId,
+    slotKey: ChannelSlotKey,
+    subcommand: string
+  ) => Promise<void> | void
   now?: () => number
   executor?: CommandExecutor
 }
@@ -751,6 +833,7 @@ const WORKSPACE_OR_CONFIG_PATTERNS: ReadonlyArray<{
 const RISK_PATTERNS = [
   /td-secintercept-redirect/i,
   /\bLIEPIN_RISK_BLOCKED\b/i,
+  /\bLIEPIN_REJECTED\b/i,
   /\bLIEPIN_RATE_LIMITED(?:_429)?\b/i,
   /\bBOSS_RISK_CONFIRMATION_REQUIRED\b/i,
   /\bBOSS_RATE_LIMITED\b/i,
@@ -972,10 +1055,13 @@ export interface ParsedPacingProgress {
   phase?: string
 }
 
-const PACING_PROGRESS_KINDS: ReadonlySet<string> = new Set<PacingProgressKind>([
+const PACING_PROGRESS_KINDS: ReadonlySet<string> = new Set<string>([
   'human_break',
   'action_pacing',
-  'request_pacing'
+  'request_pacing',
+  'global_pacing',
+  'intra_request_pacing',
+  'cooldown'
 ])
 
 export const DEFAULT_GRACEFUL_KILL_MS = 5_000
@@ -1382,12 +1468,23 @@ export function sanitizeCliNonNegativeInt(raw: unknown, maxVal = 3_600_000): num
   return null
 }
 
+export const PROTECTIVE_COOLDOWN_CODES: ReadonlySet<string> = new Set([
+  'LIEPIN_SAFETY_BUDGET_REACHED',
+  'LIEPIN_TRANSPORT_COOLDOWN'
+])
+
+export function isProtectiveCooldownCode(code?: string | null): boolean {
+  const upper = String(code ?? '').trim().toUpperCase()
+  return Boolean(upper && PROTECTIVE_COOLDOWN_CODES.has(upper))
+}
+
 export function isTransportErrorCodeOrMeta(
   code?: string | null,
   errorMeta?: CliErrorMeta | null
 ): boolean {
-  if (errorMeta?.transportCategory) return true
   const upper = String(code ?? '').trim().toUpperCase()
+  if (upper && PROTECTIVE_COOLDOWN_CODES.has(upper)) return false
+  if (errorMeta?.transportCategory) return true
   if (!upper) return false
   return TRANSPORT_FAILURE_CODE_SET.has(upper) || TRANSPORT_FAILURE_CODE_RE.test(upper)
 }
@@ -1520,9 +1617,30 @@ export function extractErrorFields(payload: Record<string, unknown> | null): {
       : null)
 
   const endpoint = sanitizeCliEndpoint(pickRaw('endpoint'))
-  const httpStatus = sanitizeCliHttpStatus(pickRaw('httpStatus'))
+  const httpStatus = sanitizeCliHttpStatus(pickRaw('httpStatus') ?? pickRaw('statusCode'))
+  const rawFlag = pickRaw('flag')
+  const flag =
+    typeof rawFlag === 'number' && Number.isFinite(rawFlag) && Number.isInteger(rawFlag)
+      ? rawFlag
+      : null
   const businessCode = sanitizeCliBusinessCode(pickRaw('businessCode'))
   const businessMessage = sanitizeCliBusinessMessage(pickRaw('businessMessage'))
+  const rawMsgSnippet = sanitizeCliBusinessMessage(
+    pickRaw('businessMsgSnippet') ?? pickRaw('msg')
+  )
+  const businessMsgSnippet =
+    rawMsgSnippet && rawMsgSnippet.length > 120
+      ? `${rawMsgSnippet.slice(0, 117)}...`
+      : rawMsgSnippet
+  const rawHasSecIntercept = pickRaw('hasSecInterceptHeader')
+  const hasSecInterceptHeader =
+    typeof rawHasSecIntercept === 'boolean' ? rawHasSecIntercept : null
+  const rawCooldownUntil =
+    pickRaw('cooldownUntil') ?? pickRaw('resumeAt') ?? pickRaw('pausedUntil')
+  const cooldownUntil =
+    typeof rawCooldownUntil === 'string' && rawCooldownUntil.trim()
+      ? rawCooldownUntil.trim().slice(0, 64)
+      : null
   const scope = sanitizeCliShortToken(pickRaw('scope'), 32)
   const status = sanitizeCliShortToken(pickRaw('status'), 32)
   const retryPolicy = sanitizeCliShortToken(pickRaw('retryPolicy'), 32)
@@ -1578,8 +1696,12 @@ export function extractErrorFields(payload: Record<string, unknown> | null): {
   const errorMeta: CliErrorMeta = {}
   if (endpoint !== null) errorMeta.endpoint = endpoint
   if (httpStatus !== null) errorMeta.httpStatus = httpStatus
+  if (flag !== null) errorMeta.flag = flag
   if (businessCode !== null) errorMeta.businessCode = businessCode
   if (businessMessage !== null) errorMeta.businessMessage = businessMessage
+  if (businessMsgSnippet !== null) errorMeta.businessMsgSnippet = businessMsgSnippet
+  if (hasSecInterceptHeader !== null) errorMeta.hasSecInterceptHeader = hasSecInterceptHeader
+  if (cooldownUntil !== null) errorMeta.cooldownUntil = cooldownUntil
   if (scope !== null) errorMeta.scope = scope
   if (status !== null) errorMeta.status = status
   if (retryPolicy !== null) errorMeta.retryPolicy = retryPolicy
@@ -1677,6 +1799,34 @@ export function classifyLiepinSignal(
     }
   }
 
+  // Item #290: Classify protective anti-ban cooldown codes cleanly BEFORE workspace/risk patterns.
+  // Never misclassify LIEPIN_SAFETY_BUDGET_REACHED / LIEPIN_TRANSPORT_COOLDOWN as risk_blocked or workspace_or_config!
+  const matchedProtectiveCooldownCode = PROTECTIVE_COOLDOWN_CODES.has(upperPayloadCode)
+    ? upperPayloadCode
+    : (/\b(LIEPIN_SAFETY_BUDGET_REACHED|LIEPIN_TRANSPORT_COOLDOWN)\b/i
+        .exec(inspectText)?.[1]
+        ?.toUpperCase() ?? '')
+  if (matchedProtectiveCooldownCode) {
+    const cooldownUntilLabel = errorMeta?.cooldownUntil?.trim() || ''
+    const isBudget = matchedProtectiveCooldownCode === 'LIEPIN_SAFETY_BUDGET_REACHED'
+    const baseChinese = isBudget
+      ? `已触发防封安全限流保护${cooldownUntilLabel ? `，自动暂停至 ${cooldownUntilLabel}` : '，已自动暂停本窗口访问'}（保护账号安全，非封号，到期自动恢复）。`
+      : `已触发连续超时冷静保护${cooldownUntilLabel ? `，自动暂停至 ${cooldownUntilLabel}` : '，已自动进入冷静期'}（防止网络抖动或高频脉冲撞墙，到期自动恢复）。`
+    return {
+      exitCode: exitCode === 0 ? 1 : exitCode,
+      category: 'business_error',
+      kind: 'business_error',
+      isRiskBlocked: false,
+      isAuthLost: false,
+      retryable: false,
+      code: matchedProtectiveCooldownCode,
+      chineseReason: baseChinese,
+      remediation: cooldownUntilLabel
+        ? `当前为防封主动限流/冷静保护，无需人工解封；请等待至 ${cooldownUntilLabel} 后再继续。`
+        : '当前为防封主动限流/冷静保护，无需人工解封；请等待冷静期结束后自动恢复。'
+    }
+  }
+
   // Strictly classify workspace/config/environment blockers BEFORE risk/auth checks.
   // Never misreport WORKSPACE_NOT_INITIALIZED / ACCOUNT_BINDING_REQUIRED / ACCOUNT_ON_HOLD / WRITE_LOCK_PRESENT / ACCOUNT_ACTION_UNRESOLVED as 403/risk control!
   // Skip workspace/config regex matching when payload explicitly carries a per-candidate/per-session business limit code/scope.
@@ -1728,13 +1878,16 @@ export function classifyLiepinSignal(
         inspectText
       )
     const explicitRiskCodeMatch =
-      /\b(ZHILIAN_RISK_BLOCKED|ZHILIAN_RATE_LIMITED|BOSS_RISK_CONFIRMATION_REQUIRED|BOSS_RATE_LIMITED|FIFTYONEJOB_RISK_BLOCKED|LIEPIN_RISK_BLOCKED|LIEPIN_RATE_LIMITED(?:_429)?)\b/i.exec(
+      /\b(ZHILIAN_RISK_BLOCKED|ZHILIAN_RATE_LIMITED|BOSS_RISK_CONFIRMATION_REQUIRED|BOSS_RATE_LIMITED|FIFTYONEJOB_RISK_BLOCKED|LIEPIN_RISK_BLOCKED|LIEPIN_REJECTED|LIEPIN_RATE_LIMITED(?:_429)?)\b/i.exec(
         inspectText
       )
     const isPlatformStopped = Boolean(explicitPlatformPauseMatch)
+    const isLiepinRejected =
+      upperPayloadCode === 'LIEPIN_REJECTED' || /\bLIEPIN_REJECTED\b/i.test(inspectText)
     const is429 = /\b429\b|RATE_LIMIT|频率|频繁/i.test(inspectText)
     const is403 = /\b403\b/.test(inspectText)
     const isSecIntercept =
+      errorMeta?.hasSecInterceptHeader === true ||
       /td-secintercept-redirect|验证码|安全验证|滑块|LIEPIN_RISK_BLOCKED|ZHILIAN_RISK_BLOCKED|FIFTYONEJOB_RISK_BLOCKED|BOSS_RISK_CONFIRMATION_REQUIRED|RISK_BLOCKED/i.test(
         inspectText
       )
@@ -1749,14 +1902,33 @@ export function classifyLiepinSignal(
             : is403
               ? payloadCode || 'LIEPIN_FORBIDDEN_403'
               : payloadCode || 'LIEPIN_RISK_BLOCKED'
+    const diagParts: string[] = []
+    if (errorMeta?.httpStatus !== undefined && errorMeta.httpStatus !== null) {
+      diagParts.push(`HTTP=${errorMeta.httpStatus}`)
+    }
+    if (errorMeta?.endpoint) {
+      diagParts.push(`endpoint=${errorMeta.endpoint}`)
+    }
+    if (errorMeta?.businessCode !== undefined && errorMeta.businessCode !== null) {
+      diagParts.push(`bizCode=${errorMeta.businessCode}`)
+    }
+    if (errorMeta?.hasSecInterceptHeader === true) {
+      diagParts.push('secIntercept=true')
+    }
+    const diagSnippet = errorMeta?.businessMsgSnippet ?? errorMeta?.businessMessage
+    if (diagSnippet) {
+      diagParts.push(`上游摘要=${diagSnippet.length > 120 ? `${diagSnippet.slice(0, 117)}...` : diagSnippet}`)
+    }
+    const diagSuffix = diagParts.length > 0 ? ` [${diagParts.join(', ')}]` : ''
     const chineseReason = isPlatformStopped
-      ? payloadMessage?.trim() ||
-        `检测到猎聘全局平台急停记录（${code}），已暂停 AI 协议工具，请人工核查后解除。`
-      : isSecIntercept
-        ? '检测到猎聘风控或安全验证，已自动暂停 AI 协议工具并解锁猎聘官方页，请前往猎聘工作区完成验证。'
-        : is429
-          ? '猎聘触发频率限制（429），已自动暂停 AI 协议工具并解锁猎聘官方页，请稍后前往猎聘工作区确认状态。'
-          : '猎聘返回访问受限（403/风控），已自动暂停 AI 协议工具并解锁猎聘官方页，请前往猎聘工作区核查。'
+      ? `${payloadMessage?.trim() || `检测到猎聘全局平台急停记录（${code}），已暂停 AI 协议工具，请人工核查后解除。`}${diagSuffix}`
+      : isLiepinRejected
+        ? `检测到猎聘疑似风控/安全拒绝（LIEPIN_REJECTED），已保守暂停 AI 协议工具并解锁官方页；请先在独立浏览器或官方 App 核验账号状态并等待充分冷却，切勿立即重试。${diagSuffix}`
+        : isSecIntercept
+          ? `检测到猎聘风控或安全验证，已自动暂停 AI 协议工具并解锁猎聘官方页，请前往猎聘工作区完成验证。${diagSuffix}`
+          : is429
+            ? `猎聘触发频率限制（429），已自动暂停 AI 协议工具并解锁猎聘官方页，请稍后前往猎聘工作区确认状态。${diagSuffix}`
+            : `猎聘返回访问受限（403/风控），已自动暂停 AI 协议工具并解锁猎聘官方页，请前往猎聘工作区核查。${diagSuffix}`
     return {
       exitCode: exitCode === 0 ? 3 : exitCode,
       category: 'risk_blocked',
@@ -3260,6 +3432,14 @@ export class NodeCliRunner {
   private readonly autoMarkReadTimeoutMs: number
   private readonly autoMarkReadFailureThreshold: number
   private readonly autoMarkReadBackoffMs: number
+  private readonly autoReconcileEnabled: boolean
+  private readonly autoReconcileDelayMs: number
+  private readonly sleepFn: (ms: number) => Promise<void>
+  private beforeExecuteSlotHook?: (
+    platform: PlatformId,
+    slotKey: ChannelSlotKey,
+    subcommand: string
+  ) => Promise<void> | void
   private readonly now: () => number
   private readonly executor: CommandExecutor
   private readonly platformQueues = new Map<ChannelSlotKey, Promise<void>>()
@@ -5601,7 +5781,21 @@ export class NodeCliRunner {
     this.autoMarkReadFailureThreshold =
       options.autoMarkReadFailureThreshold ?? DEFAULT_AUTO_MARK_READ_FAILURE_THRESHOLD
     this.autoMarkReadBackoffMs = options.autoMarkReadBackoffMs ?? DEFAULT_AUTO_MARK_READ_BACKOFF_MS
+    this.autoReconcileEnabled = options.autoReconcile ?? this.executor === defaultCommandExecutor
+    this.autoReconcileDelayMs =
+      typeof options.autoReconcileDelayMs === 'number' && options.autoReconcileDelayMs >= 0
+        ? options.autoReconcileDelayMs
+        : DEFAULT_AUTO_RECONCILE_DELAY_MS
+    this.sleepFn =
+      options.sleep ?? ((ms: number) => new Promise((resolve) => setTimeout(resolve, ms)))
+    this.beforeExecuteSlotHook = options.beforeExecuteSlot
     this.now = options.now ?? (() => Date.now())
+  }
+
+  setBeforeExecuteSlotHook(
+    hook?: (platform: PlatformId, slotKey: ChannelSlotKey, subcommand: string) => Promise<void> | void
+  ): void {
+    this.beforeExecuteSlotHook = hook
   }
 
   isAutoMarkReadEnabled(): boolean {
@@ -5812,6 +6006,115 @@ export class NodeCliRunner {
     }
   }
 
+  private isReplayedOrDuplicateResult(data: Record<string, unknown> | null | undefined): boolean {
+    if (!data) return false
+    if (data.replayed === true || data.duplicatePrevented === true) return true
+    for (const key of ['receipt', 'result', 'action'] as const) {
+      const nested = data[key]
+      if (isPlainRecord(nested) && (nested.replayed === true || nested.duplicatePrevented === true)) {
+        return true
+      }
+    }
+    return false
+  }
+
+  private hasConfirmedUnreadInboundMessages(
+    platform: PlatformId,
+    action: 'history' | 'attachments' | 'download' | 'request-attachment' | 'accept-attachment' | 'send',
+    data: Record<string, unknown> | null | undefined,
+    targetId: string
+  ): { confirmed: boolean; skippedReason?: AutoMarkReadOutcome['skippedReason'] } {
+    if (!data) {
+      return { confirmed: false, skippedReason: 'no_unread_inbound_messages' }
+    }
+    // Explicit zero-unread / no-unread signal always skips
+    if (
+      data.unreadCount === 0 ||
+      data.unread === 0 ||
+      data.hasUnread === false ||
+      data.hasUnreadInbound === false
+    ) {
+      return { confirmed: false, skippedReason: 'no_unread_inbound_messages' }
+    }
+    // Explicit positive unread signal confirms immediately
+    if (
+      (typeof data.unreadCount === 'number' && data.unreadCount > 0) ||
+      (typeof data.unread === 'number' && data.unread > 0) ||
+      data.hasUnread === true ||
+      data.hasUnreadInbound === true
+    ) {
+      return { confirmed: true }
+    }
+
+    if (action === 'history') {
+      const rawMessages = Array.isArray(data.messages)
+        ? data.messages
+        : Array.isArray(data.items)
+          ? data.items
+          : null
+      if (rawMessages !== null) {
+        if (rawMessages.length === 0) {
+          return { confirmed: false, skippedReason: 'no_messages_in_history' }
+        }
+        const isOutboundMessage = (m: Record<string, unknown>): boolean => {
+          if (m.isSelf === true || m.fromSelf === true || m.isMe === true) return true
+          const dir = typeof m.direction === 'string' ? m.direction.trim().toLowerCase() : ''
+          if (dir === 'outbound' || dir === 'out' || dir === 'sent') return true
+          const sender = String(m.senderRole ?? m.sender ?? m.from ?? '').trim().toLowerCase()
+          if (sender === 'self' || sender === 'me' || sender === 'hr' || sender === 'recruiter') {
+            return true
+          }
+          if (platform === 'boss' && isPlainRecord(m.from) && m.from.uid !== undefined) {
+            return String(m.from.uid) !== targetId
+          }
+          return false
+        }
+        const isExplicitlyRead = (m: Record<string, unknown>): boolean =>
+          m.read === true || m.isRead === true || m.unread === false
+
+        const candidateInbound = rawMessages.filter(
+          (item): item is Record<string, unknown> => isPlainRecord(item) && !isOutboundMessage(item)
+        )
+        if (candidateInbound.length === 0) {
+          return { confirmed: false, skippedReason: 'no_inbound_message_to_mark' }
+        }
+        const hasUnreadInbound = candidateInbound.some((m) => !isExplicitlyRead(m))
+        if (!hasUnreadInbound) {
+          return { confirmed: false, skippedReason: 'no_unread_inbound_messages' }
+        }
+        return { confirmed: true }
+      }
+      // Also consult BOSS / Zhilian history caches if available
+      if (platform === 'zhilian') {
+        const cached = this.zhilianHistoryCache.get(this.scopedCacheKey('zhilian', targetId))
+        if (cached && cached.messages.length === 0) {
+          return { confirmed: false, skippedReason: 'no_messages_in_history' }
+        }
+      }
+      if (platform === 'boss' && this.bossHistoryCache.has(this.scopedCacheKey('boss', targetId))) {
+        const cachedMsgs = this.bossHistoryCache.get(this.scopedCacheKey('boss', targetId)) ?? []
+        const hasInboundFromPeer = cachedMsgs.some(
+          (m) => String((m.from as Record<string, unknown> | undefined)?.uid ?? '') === targetId
+        )
+        if (!hasInboundFromPeer) {
+          return { confirmed: false, skippedReason: 'no_inbound_message_to_mark' }
+        }
+      }
+      return { confirmed: false, skippedReason: 'no_unread_inbound_messages' }
+    }
+
+    if (action === 'download' || action === 'accept-attachment') {
+      // Downloading or accepting an inbound candidate attachment confirms inbound candidate activity
+      // unless the payload explicitly reports no unread messages or empty message history.
+      if (Array.isArray(data.messages) && data.messages.length === 0) {
+        return { confirmed: false, skippedReason: 'no_unread_inbound_messages' }
+      }
+      return { confirmed: true }
+    }
+
+    return { confirmed: false, skippedReason: 'non_inbound_read_skipped' }
+  }
+
   private async autoMarkConversationReadAfterChatAction(
     platform: PlatformId,
     primaryResult: CliExecutionResult<Record<string, unknown>>,
@@ -5840,13 +6143,24 @@ export class NodeCliRunner {
     })
 
     const activeSlotKey = this.resolveActiveSlotKey(platform)
+    // Item #290 P0-3 Gate 1: NEVER trigger autoMarkRead when result is replayed or duplicatePrevented!
+    if (this.isReplayedOrDuplicateResult(primaryResult.data)) {
+      return this.attachAutoMarkReadOutcome(primaryResult, {
+        attempted: false,
+        ok: true,
+        platform,
+        ...(target ? { targetId: target.targetId } : {}),
+        skippedReason: 'replayed_or_duplicate'
+      })
+    }
+
     // Upstream command already confirmed mark-read in-band (e.g. Zhilian send/request-attachment, BOSS send-message)
     if (
       primaryResult.data?.markReadConfirmed === true ||
       primaryResult.data?.readOk === true
     ) {
       if (target) {
-        this.lastAutoMarkReadAt.set(`${activeSlotKey}:${target.targetId}`, Date.now())
+        this.lastAutoMarkReadAt.set(`${activeSlotKey}:${target.targetId}`, this.now())
       }
       return this.attachAutoMarkReadOutcome(primaryResult, {
         attempted: false,
@@ -5867,12 +6181,66 @@ export class NodeCliRunner {
       })
     }
 
+    // Item #290 P0-3 Gate 2: NEVER trigger autoMarkRead automatically after outbound write commands (`request-attachment`, `send`, `greet`)!
+    if (hints.action === 'request-attachment' || hints.action === 'send') {
+      return this.attachAutoMarkReadOutcome(primaryResult, {
+        attempted: false,
+        ok: true,
+        platform,
+        ...(target ? { targetId: target.targetId } : {}),
+        skippedReason: 'outbound_write_skipped'
+      })
+    }
+
+    // Item #290 P0-3 Gate 3: ONLY allow autoMarkRead after inbound read commands (`history`, `download`, plus BOSS `accept-attachment`)
+    if (
+      hints.action !== 'history' &&
+      hints.action !== 'download' &&
+      !(platform === 'boss' && hints.action === 'accept-attachment')
+    ) {
+      return this.attachAutoMarkReadOutcome(primaryResult, {
+        attempted: false,
+        ok: true,
+        platform,
+        ...(target ? { targetId: target.targetId } : {}),
+        skippedReason: 'non_inbound_read_skipped'
+      })
+    }
+
     if (!target) {
       return this.attachAutoMarkReadOutcome(primaryResult, {
         attempted: false,
         ok: false,
         platform,
         skippedReason: 'missing_target'
+      })
+    }
+
+    // Item #290 P0-3 Gate 4: Confirm unread inbound messages from candidate before spawning mark-read!
+    const unreadCheck = this.hasConfirmedUnreadInboundMessages(
+      platform,
+      hints.action,
+      primaryResult.data,
+      target.targetId
+    )
+    if (!unreadCheck.confirmed) {
+      return this.attachAutoMarkReadOutcome(primaryResult, {
+        attempted: false,
+        ok: true,
+        platform,
+        targetId: target.targetId,
+        skippedReason: unreadCheck.skippedReason ?? 'no_unread_inbound_messages'
+      })
+    }
+
+    // Skip cleanly on Liepin if another action is already queued on this slot mutex so we never add extra HTTP contention
+    if (platform === 'liepin' && (this.platformQueueCounts.get(activeSlotKey) ?? 0) > 1) {
+      return this.attachAutoMarkReadOutcome(primaryResult, {
+        attempted: false,
+        ok: true,
+        platform,
+        targetId: target.targetId,
+        skippedReason: 'slot_busy_skipped'
       })
     }
 
@@ -5909,38 +6277,6 @@ export class NodeCliRunner {
         targetId: target.targetId,
         skippedReason: 'recently_marked_read'
       })
-    }
-
-    // Avoid spawning doomed mark-read processes on real production CLI when history has 0 messages / 0 inbound messages
-    if (this.executor === defaultCommandExecutor) {
-      if (platform === 'zhilian' && hints.action === 'history') {
-        const cached = this.zhilianHistoryCache.get(this.scopedCacheKey('zhilian', target.targetId))
-        if (cached && cached.messages.length === 0) {
-          return this.attachAutoMarkReadOutcome(primaryResult, {
-            attempted: false,
-            ok: true,
-            platform,
-            targetId: target.targetId,
-            skippedReason: 'no_messages_in_history'
-          })
-        }
-      }
-      if (platform === 'boss' && this.bossHistoryCache.has(this.scopedCacheKey('boss', target.targetId))) {
-        const cachedMsgs =
-          this.bossHistoryCache.get(this.scopedCacheKey('boss', target.targetId)) ?? []
-        const hasInboundFromPeer = cachedMsgs.some(
-          (m) => String((m.from as Record<string, unknown> | undefined)?.uid ?? '') === target.targetId
-        )
-        if (!hasInboundFromPeer) {
-          return this.attachAutoMarkReadOutcome(primaryResult, {
-            attempted: false,
-            ok: true,
-            platform,
-            targetId: target.targetId,
-            skippedReason: 'no_inbound_message_to_mark'
-          })
-        }
-      }
     }
 
     const recordAutoMarkReadFailure = (code?: string | null): void => {
@@ -6354,11 +6690,19 @@ export class NodeCliRunner {
     platform: PlatformId,
     subArgs: string[],
     explicitTimeoutMs?: number,
-    options: { strictTimeoutCap?: boolean } = {}
+    options: { strictTimeoutCap?: boolean; isAutoMarkRead?: boolean } = {}
   ): { timeoutMs: number; maxTimeoutMs: number } {
     if (options.strictTimeoutCap && explicitTimeoutMs !== undefined) {
       const bounded = Math.max(1_000, explicitTimeoutMs)
       return { timeoutMs: bounded, maxTimeoutMs: bounded }
+    }
+    if (options.isAutoMarkRead && explicitTimeoutMs !== undefined) {
+      const bounded = Math.max(1_000, explicitTimeoutMs)
+      const ceiling =
+        platform === 'liepin'
+          ? Math.max(bounded, LIEPIN_AUTO_MARK_READ_MAX_TIMEOUT_MS)
+          : bounded
+      return { timeoutMs: bounded, maxTimeoutMs: ceiling }
     }
 
     const first = (subArgs[0] ?? '').trim().toLowerCase()
@@ -8314,34 +8658,64 @@ export class NodeCliRunner {
       params.timeoutMs !== undefined
         ? params.timeoutMs
         : this.resolvePlatformTimeoutMs(platform, 180_000)
+    const isAutoMarkReadLiepin = params.isAutoMarkRead === true && platform === 'liepin'
+    const autoMarkReadOpts = params.isAutoMarkRead
+      ? isAutoMarkReadLiepin
+        ? {
+            // Liepin autoMarkRead keeps 25s idle baseline while allowing stderr pacing progress events
+            // (20~45s global clock) to renew up to 90s instead of killing the subprocess mid-sleep!
+            strictTimeoutCap: false,
+            maxTimeoutMs: Math.max(writeTimeoutMs ?? this.autoMarkReadTimeoutMs, LIEPIN_AUTO_MARK_READ_MAX_TIMEOUT_MS),
+            isAutoMarkRead: true
+          }
+        : { strictTimeoutCap: true, isAutoMarkRead: true }
+      : {}
     const writeRes = hasInput
       ? await withTempJsonInputFile(`dsh-${platform}-${subcommand}`, normalizedWriteInput, (filePath) =>
           this.runChannelCommand<Record<string, unknown>>(platform, buildArgs(filePath), {
             workspaceDir: params.workspaceDir,
             timeoutMs: writeTimeoutMs,
             allowControlledChatWrite: true,
-            ...(params.isAutoMarkRead ? { strictTimeoutCap: true, isAutoMarkRead: true } : {})
+            ...autoMarkReadOpts
           })
         )
       : await this.runChannelCommand<Record<string, unknown>>(platform, buildArgs(), {
           workspaceDir: params.workspaceDir,
           timeoutMs: writeTimeoutMs,
           allowControlledChatWrite: true,
-          ...(params.isAutoMarkRead ? { strictTimeoutCap: true, isAutoMarkRead: true } : {})
+          ...autoMarkReadOpts
         })
 
-    // Read-only auto-reconcile ONCE (NEVER re-sending!) when Liepin/51job async IM write returns `submitted` / `ACTION_RESULT_UNCONFIRMED`
+    // Item #290 P0-3: NEVER burst-reconcile 2.5s after a normal succeeded/submitted `greet`!
+    // ONLY auto-reconcile when a write genuinely ended in an ambiguous/unknown submission state
+    // (`submitted_or_unknown` / exitCode 4 / transport failure after dispatch) AND respect global pacing delay.
+    const writeStatus =
+      typeof writeRes.data?.status === 'string' ? writeRes.data.status.trim().toLowerCase() : ''
+    const writeOutcome =
+      typeof writeRes.data?.outcome === 'string' ? writeRes.data.outcome.trim().toLowerCase() : ''
+    const isAmbiguousUnknownSubmission =
+      !writeRes.ok &&
+      !this.isReplayedOrDuplicateResult(writeRes.data) &&
+      (writeRes.exitCode === 4 ||
+        writeRes.signal.category === 'unknown_write_state' ||
+        writeStatus === 'submitted_or_unknown' ||
+        writeStatus === 'unknown' ||
+        writeOutcome === 'unknown' ||
+        writeRes.errorCode === 'WRITE_OUTCOME_UNKNOWN' ||
+        writeRes.errorCode === 'EXTERNAL_ACTION_UNKNOWN' ||
+        (isTransportErrorCodeOrMeta(writeRes.errorCode, writeRes.errorMeta) &&
+          (writeRes.data?.hasSubmission === true || writeRes.errorMeta?.hasSubmission === true)))
     if (
-      this.executor === defaultCommandExecutor &&
+      this.autoReconcileEnabled &&
       params.execute === true &&
       !params.isAutoMarkRead &&
       effectiveRequestId &&
       (platform === 'liepin' || platform === '51job') &&
-      !writeRes.ok &&
-      (writeRes.errorCode === 'ACTION_RESULT_UNCONFIRMED' ||
-        writeRes.data?.status === 'submitted')
+      isAmbiguousUnknownSubmission
     ) {
-      await new Promise((resolve) => setTimeout(resolve, 2500))
+      if (this.autoReconcileDelayMs > 0) {
+        await this.sleepFn(this.autoReconcileDelayMs)
+      }
       const reconRes = await this.channelReconcile(platform, {
         requestId: effectiveRequestId,
         workspaceDir: params.workspaceDir
@@ -8676,6 +9050,9 @@ export class NodeCliRunner {
       }
 
       const startedAt = Date.now()
+      if (this.beforeExecuteSlotHook && !isClearHoldCommand) {
+        await this.beforeExecuteSlotHook(platform, slotKey, cliSubcommand)
+      }
       const targetWorkspace = this.resolveEffectiveWorkspaceDir(platform, options.workspaceDir)
       await this.ensureHumanLikeActionPacing(platform, targetWorkspace)
       const cliEntry = await this.resolveCliEntryPath(platform)
@@ -8782,7 +9159,8 @@ export class NodeCliRunner {
         ? AbortSignal.any([abortController.signal, callerSignal])
         : abortController.signal
       const budget = this.resolveEffectiveTimeoutBudget(platform, subArgs, options.timeoutMs, {
-        strictTimeoutCap: options.strictTimeoutCap
+        strictTimeoutCap: options.strictTimeoutCap,
+        isAutoMarkRead: options.isAutoMarkRead
       })
       const effectiveMaxTimeoutMs =
         options.maxTimeoutMs !== undefined

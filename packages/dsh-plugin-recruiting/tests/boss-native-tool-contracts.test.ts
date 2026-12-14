@@ -291,6 +291,7 @@ describe('BOSS native tool parameter contracts (Item #178 regression suite)', ()
     })
 
     const coordinator = new ChannelSessionCoordinator({
+      sleep: async () => undefined,
       liepinSessionPath: path.join(dir, 'liepin.json'),
       platformSessionPaths: { boss: path.join(dir, 'boss.json') },
       hrWorkspace: path.join(dir, 'workbench'),
@@ -546,6 +547,7 @@ describe('BOSS native tool parameter contracts (Item #178 regression suite)', ()
     })
 
     const coordinator = new ChannelSessionCoordinator({
+      sleep: async () => undefined,
       liepinSessionPath: path.join(dir, 'liepin.json'),
       platformSessionPaths: { boss: path.join(dir, 'boss.json') },
       hrWorkspace: path.join(dir, 'workbench'),

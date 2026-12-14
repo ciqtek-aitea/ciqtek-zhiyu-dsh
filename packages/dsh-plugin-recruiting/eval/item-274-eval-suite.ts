@@ -98,7 +98,14 @@ export async function runItem274GoldenEvalSuite(): Promise<Item274EvalSuiteRepor
               stderr: ''
             }
           }
-          return { exitCode: 0, stdout: JSON.stringify({ ok: true, data: { messages: [] } }), stderr: '' }
+          return {
+            exitCode: 0,
+            stdout: JSON.stringify({
+              ok: true,
+              data: { messages: [{ id: 'm1', direction: 'inbound', unread: true }] }
+            }),
+            stderr: ''
+          }
         }
         const configStore = new ConfigStore({
           hrWorkspace: path.join(dir, 'ws'),

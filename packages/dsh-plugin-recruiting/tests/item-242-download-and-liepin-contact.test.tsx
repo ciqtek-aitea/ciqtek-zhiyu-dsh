@@ -378,6 +378,7 @@ describe('Item #242 — Unlocked Contact Extraction, Post-Download Liepin Hydrat
     } as unknown as NodeCliRunner
 
     const coordinator = new ChannelSessionCoordinator({
+      sleep: async () => undefined,
       configStore,
       liepinSessionPath: path.join(tmpDir, 'liepin-session.json'),
       hrWorkspace: path.join(tmpDir, 'hr-workspace')
@@ -562,6 +563,7 @@ describe('Item #242 — Unlocked Contact Extraction, Post-Download Liepin Hydrat
       configStore,
       talentPoolStore,
       coordinator: new ChannelSessionCoordinator({
+      sleep: async () => undefined,
         configStore,
         liepinSessionPath: path.join(tmpDir, 'liepin-http-session.json'),
         hrWorkspace: path.join(tmpDir, 'hr-workspace')

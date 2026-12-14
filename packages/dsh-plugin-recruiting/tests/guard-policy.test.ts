@@ -59,6 +59,7 @@ describe('evaluatePreExecuteGuard (Zhiyu/cookie redlines + Liepin read/write cha
     const dir = await makeTempDir()
     const coord = new ChannelSessionCoordinator({
       liepinSessionPath: path.join(dir, 'liepin.json'),
+      sleep: async () => undefined,
       protocolClients: {
         liepin: {
           whoami: async () => okResult({ accountName: 'HR-守卫', accountId: 'acc-g1' }),
@@ -185,6 +186,7 @@ describe('evaluatePreExecuteGuard (Zhiyu/cookie redlines + Liepin read/write cha
     const dir = await makeTempDir()
     const coord = new ChannelSessionCoordinator({
       liepinSessionPath: path.join(dir, 'liepin.json'),
+      sleep: async () => undefined,
       protocolClients: {
         liepin: {
           whoami: async () => okResult({ accountName: 'HR-守卫', accountId: 'acc-g1' }),

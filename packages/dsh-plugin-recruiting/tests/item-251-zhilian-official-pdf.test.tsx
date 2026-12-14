@@ -177,6 +177,7 @@ describe('Item #251 — Zhilian Official PDF Export, Workbench Preview & Control
     const talentPoolStore = new TalentPoolStore({ configStore })
     const captureBatchStore = new CaptureBatchStore({ configStore, talentPoolStore })
     const coordinator = new ChannelSessionCoordinator({
+      sleep: async () => undefined,
       configStore,
       liepinSessionPath: path.join(tmpDir, 'sessions', 'liepin.json'),
       platformSessionPaths: {
@@ -366,6 +367,7 @@ describe('Item #251 — Zhilian Official PDF Export, Workbench Preview & Control
     const talentPoolStore = new TalentPoolStore({ configStore })
     const captureBatchStore = new CaptureBatchStore({ configStore, talentPoolStore })
     const coordinator = new ChannelSessionCoordinator({
+      sleep: async () => undefined,
       configStore,
       liepinSessionPath: path.join(tmpDir, 'sessions', 'liepin.json'),
       platformSessionPaths: {

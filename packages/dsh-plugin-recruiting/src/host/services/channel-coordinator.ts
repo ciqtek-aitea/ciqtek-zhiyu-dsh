@@ -23,6 +23,7 @@ import type {
   ChannelReconcileStaleLockResult,
   ChannelSessionStatus,
   ChannelSlotKey,
+  ChannelUpstreamErrorDetails,
   ChannelWorkspaceWarning,
   PlatformId,
   ResolvedChannelAccountSlot,
@@ -47,10 +48,12 @@ import {
   classifyPlatformSignal,
   defaultPlatformSessionPath,
   expandHomeDir,
+  isProtectiveCooldownCode,
   isTransportErrorCodeOrMeta,
   readPlatformSessionCacheFromWorkspaceConfig,
   readSessionCacheFromWorkspaceConfig,
   upgradeLegacyWorkspaceActionPacing,
+  type CliErrorMeta,
   type CliExecutionResult,
   type LiepinDoctorData,
   type LiepinDoctorIssue,
@@ -67,6 +70,7 @@ export const AUTO_CLEAR_LOGIN_HOLD_NOTE =
 const AUTO_CLEARABLE_HOLD_CODES = new Set(['LIEPIN_LOGIN_REQUIRED'])
 export const RISK_BLOCKING_HOLD_CODES = new Set([
   'LIEPIN_RISK_BLOCKED',
+  'LIEPIN_REJECTED',
   'LIEPIN_RATE_LIMITED',
   'LIEPIN_RATE_LIMITED_429',
   'LIEPIN_FORBIDDEN_403',
@@ -85,6 +89,113 @@ export const RISK_BLOCKING_HOLD_CODES = new Set([
   'PLATFORM_STOPPED',
   'PLATFORM_PAUSED'
 ])
+
+export const DEFAULT_HANDOVER_COOLDOWN_MIN_MS = 5_000
+export const DEFAULT_HANDOVER_COOLDOWN_MAX_MS = 10_000
+export const DEFAULT_POST_CLEAR_COOLDOWN_MIN_MS = 15_000
+export const DEFAULT_POST_CLEAR_COOLDOWN_MAX_MS = 30_000
+
+const ALLOWED_RECRUIT_PARTITION_RE = /^persist:dsh-recruit-(?:liepin|boss|zhilian|51job)(?:-[a-z0-9_-]{1,32})?$/
+
+/**
+ * Severs all active HTTP/2 & WebSocket connections on an Electron persistent recruiting partition
+ * when running inside Electron's main process (`session.fromPartition(partition).closeAllConnections()`).
+ * Gracefully degrades to a safe no-op in pure Node / test environments (zero diff on `patches/`).
+ */
+export async function disconnectElectronPartitionConnections(
+  partition: string
+): Promise<{ partition: string; disconnected: boolean; mode: 'electron_session' | 'noop' }> {
+  const trimmed = String(partition ?? '').trim()
+  if (!ALLOWED_RECRUIT_PARTITION_RE.test(trimmed)) {
+    return { partition: trimmed, disconnected: false, mode: 'noop' }
+  }
+  try {
+    const electronSpecifier = 'electron'
+    const electronMod = (await import(electronSpecifier)) as {
+      session?: {
+        fromPartition?: (part: string) => { closeAllConnections?: () => Promise<void> | void }
+      }
+      default?: {
+        session?: {
+          fromPartition?: (part: string) => { closeAllConnections?: () => Promise<void> | void }
+        }
+      }
+    }
+    const sessionApi = electronMod?.session ?? electronMod?.default?.session
+    if (typeof sessionApi?.fromPartition === 'function') {
+      const ses = sessionApi.fromPartition(trimmed)
+      if (typeof ses?.closeAllConnections === 'function') {
+        await ses.closeAllConnections()
+        return { partition: trimmed, disconnected: true, mode: 'electron_session' }
+      }
+    }
+  } catch {
+    // Non-Electron runtime (Node tests / standalone host): graceful no-op
+  }
+  return { partition: trimmed, disconnected: false, mode: 'noop' }
+}
+
+function sanitizeUpstreamDetails(
+  raw: Record<string, unknown> | CliErrorMeta | null | undefined
+): ChannelUpstreamErrorDetails | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null
+  const rec = raw as Record<string, unknown>
+  const nestedDetails =
+    rec.details && typeof rec.details === 'object' && !Array.isArray(rec.details)
+      ? (rec.details as Record<string, unknown>)
+      : null
+  const pick = (k: string): unknown => nestedDetails?.[k] ?? rec[k]
+
+  const out: ChannelUpstreamErrorDetails = {}
+  const rawHttp = pick('httpStatus') ?? pick('statusCode')
+  if (typeof rawHttp === 'number' && Number.isInteger(rawHttp) && rawHttp >= 100 && rawHttp <= 599) {
+    out.httpStatus = rawHttp
+  } else if (typeof rawHttp === 'string' && /^\d{3}$/.test(rawHttp.trim())) {
+    out.httpStatus = Number(rawHttp.trim())
+  }
+  const rawEndpoint = pick('endpoint')
+  if (typeof rawEndpoint === 'string' && rawEndpoint.trim()) {
+    out.endpoint = rawEndpoint.trim().split('?')[0].slice(0, 120)
+  }
+  const rawFlag = pick('flag')
+  if (typeof rawFlag === 'number' && Number.isInteger(rawFlag)) {
+    out.flag = rawFlag
+  }
+  const rawBizCode = pick('businessCode')
+  if (typeof rawBizCode === 'number' && Number.isFinite(rawBizCode)) {
+    out.businessCode = rawBizCode
+  } else if (typeof rawBizCode === 'string' && rawBizCode.trim()) {
+    out.businessCode = rawBizCode.trim().slice(0, 48)
+  }
+  const rawSnippet = pick('businessMsgSnippet') ?? pick('businessMessage') ?? pick('msg')
+  if (typeof rawSnippet === 'string' && rawSnippet.trim()) {
+    const cleaned = rawSnippet
+      .replace(/[\r\n\t]+/g, ' ')
+      .replace(/\s{2,}/g, ' ')
+      .replace(/(?<!\d)1[3-9]\d{9}(?!\d)/g, '[REDACTED_PHONE]')
+      .replace(/\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b/g, '[REDACTED_EMAIL]')
+      .trim()
+    if (cleaned) {
+      out.businessMsgSnippet = cleaned.length > 120 ? `${cleaned.slice(0, 117)}...` : cleaned
+    }
+  }
+  const rawSec = pick('hasSecInterceptHeader')
+  if (typeof rawSec === 'boolean') {
+    out.hasSecInterceptHeader = rawSec
+  }
+  const rawCooldown = pick('cooldownUntil') ?? pick('resumeAt') ?? pick('pausedUntil')
+  if (typeof rawCooldown === 'string' && rawCooldown.trim()) {
+    out.cooldownUntil = rawCooldown.trim().slice(0, 64)
+  }
+  return Object.keys(out).length > 0 ? out : null
+}
+
+function pickRandomInRangeMs(range: readonly [number, number]): number {
+  const min = Math.max(0, Math.round(range[0]))
+  const max = Math.max(min, Math.round(range[1]))
+  if (max === min) return min
+  return min + Math.floor(Math.random() * (max - min + 1))
+}
 
 export function isRiskBlockingHoldCode(code: string | null | undefined): boolean {
   if (typeof code !== 'string') return false
@@ -105,7 +216,7 @@ const PLATFORM_STOP_CODE_RE =
   /(?:ZHILIAN|BOSS|LIEPIN|JOB51|51JOB|FIFTYONEJOB)?_?(?:PLATFORM_(?:PAUSED|STOPPED)|ACCOUNT_RISK_PAUSED)|ACCOUNT_ON_HOLD|WORKSPACE_ON_HOLD|platform-stop\.json|账号处于暂停状态/i
 
 const PLATFORM_STOP_RISK_BLOCKLIST_RE =
-  /CAPTCHA|VERIFY|SLIDER|RISK|FORBIDDEN|RATE_LIMIT|TOO_MANY|BAN|SUSPEND|BLOCK|RESTRICT|FROZEN|BUDGET|QUOTA|ACCOUNT_ABNORMAL|MANUAL_STOP|USER_STOP|\b403\b|\b429\b|验证码|风控|限流|封禁|受限|异常/i
+  /CAPTCHA|VERIFY|SLIDER|RISK|FORBIDDEN|RATE_LIMIT|TOO_MANY|BAN|SUSPEND|BLOCK|RESTRICT|FROZEN|BUDGET|QUOTA|ACCOUNT_ABNORMAL|MANUAL_STOP|USER_STOP|LIEPIN_REJECTED|\b403\b|\b429\b|验证码|风控|限流|封禁|受限|异常/i
 
 const PLATFORM_STOP_SESSION_EXPIRY_RE =
   /BOSS_SESSION_INVALID|ZHILIAN_SESSION_INVALID|SESSION_ROTATED_REIMPORT_REQUIRED|SESSION_INVALID|SESSION_EXPIRED|LOGIN_REQUIRED|AUTH_REQUIRED|AUTH_EXPIRED|UNAUTHORIZED|TOKEN_EXPIRED/i
@@ -418,6 +529,7 @@ interface DoctorHoldInspection {
   platformStopMessage: string | null
   holdCode: string | null
   holdMessage: string | null
+  upstreamDetails: ChannelUpstreamErrorDetails | null
 }
 
 function inspectDoctorHoldAndStop(data: LiepinDoctorData | null | undefined): DoctorHoldInspection {
@@ -459,13 +571,22 @@ function inspectDoctorHoldAndStop(data: LiepinDoctorData | null | undefined): Do
     (typeof rawHold?.message === 'string' && rawHold.message.trim()) ||
     (typeof rawHold?.reason === 'string' && rawHold.reason.trim()) ||
     null
+  const upstreamDetails =
+    sanitizeUpstreamDetails(rawHold) ??
+    sanitizeUpstreamDetails(rawPlatformStop) ??
+    sanitizeUpstreamDetails(
+      data?.accountHold && typeof data.accountHold === 'object'
+        ? (data.accountHold as unknown as Record<string, unknown>)
+        : null
+    )
 
   return {
     platformStopPresent,
     platformStopCode,
     platformStopMessage,
     holdCode,
-    holdMessage
+    holdMessage,
+    upstreamDetails
   }
 }
 
@@ -548,6 +669,14 @@ export interface ChannelCoordinatorOptions {
   skip51jobTokenExchange?: boolean
   whoamiRetryDelayMs?: number
   whoamiTransportCooldownMs?: number
+  /** Silent handover cooldown range [minMs, maxMs] enforced on human_gui -> ai_running (default [5000, 10000]). */
+  handoverCooldownRangeMs?: readonly [number, number]
+  /** Post-clear risk-hold cooldown range [minMs, maxMs] preventing instant whoami slam (default [15000, 30000]). */
+  postClearCooldownRangeMs?: readonly [number, number]
+  /** Injectable partition socket disconnect hook (defaults to Electron session.fromPartition(p).closeAllConnections()). */
+  disconnectPartitionConnections?: (partition: string) => Promise<void | boolean> | void | boolean
+  /** Injectable sleep function for deterministic unit tests. */
+  sleep?: (ms: number) => Promise<void>
   now?: () => number
   isPidAlive?: (pid: number) => boolean
   platformStateRoot?: string
@@ -1081,6 +1210,14 @@ export class ChannelSessionCoordinator {
   private readonly skip51jobTokenExchange: boolean
   private readonly whoamiRetryDelayMs: number
   private readonly whoamiTransportCooldownMs: number
+  private readonly handoverCooldownRangeMs: readonly [number, number]
+  private readonly postClearCooldownRangeMs: readonly [number, number]
+  private readonly disconnectPartitionConnectionsHook?: (
+    partition: string
+  ) => Promise<void | boolean> | void | boolean
+  private readonly sleepFn: (ms: number) => Promise<void>
+  private readonly slotHandoverCooldownUntil = new Map<ChannelSlotKey, number>()
+  private readonly slotPostClearCooldownUntil = new Map<ChannelSlotKey, number>()
   private readonly now: () => number
   private readonly isPidAlive: (pid: number) => boolean
   private readonly inFlightWhoamiProbe = new Map<
@@ -1152,6 +1289,16 @@ export class ChannelSessionCoordinator {
       options.whoamiTransportCooldownMs >= 0
         ? options.whoamiTransportCooldownMs
         : DEFAULT_WHOAMI_TRANSPORT_COOLDOWN_MS
+    this.handoverCooldownRangeMs = options.handoverCooldownRangeMs ?? [
+      DEFAULT_HANDOVER_COOLDOWN_MIN_MS,
+      DEFAULT_HANDOVER_COOLDOWN_MAX_MS
+    ]
+    this.postClearCooldownRangeMs = options.postClearCooldownRangeMs ?? [
+      DEFAULT_POST_CLEAR_COOLDOWN_MIN_MS,
+      DEFAULT_POST_CLEAR_COOLDOWN_MAX_MS
+    ]
+    this.disconnectPartitionConnectionsHook = options.disconnectPartitionConnections
+    this.sleepFn = options.sleep ?? sleep
     this.now = options.now ?? Date.now
     this.isPidAlive = options.isPidAlive ?? defaultIsPidAlive
     this.onPlatformSessionPathUpdated = options.onPlatformSessionPathUpdated
@@ -1626,6 +1773,129 @@ export class ChannelSessionCoordinator {
     })
   }
 
+  /**
+   * Immediately severs lingering HTTP/2 and WebSocket connections in the slot's Electron partition
+   * so background renderer traffic cannot overlap with Node CLI execution under the same cookies.
+   */
+  async disconnectPartitionWebview(
+    target: ChannelTarget,
+    accountId?: string
+  ): Promise<{ partition: string; disconnected: boolean; mode: 'injected' | 'electron_session' | 'noop' }> {
+    const { platform, slotId, slotKey } = this.resolveSlotTarget(target, accountId)
+    const slot = this.slots.get(slotKey)
+    const partition = slot?.partition ?? buildChannelSlotPartition(platform, slotId)
+    if (this.disconnectPartitionConnectionsHook) {
+      const res = await this.disconnectPartitionConnectionsHook(partition)
+      return { partition, disconnected: res !== false, mode: 'injected' }
+    }
+    return disconnectElectronPartitionConnections(partition)
+  }
+
+  /** Returns true when a slot is locked by AI or actively executing a CLI/mutex task. */
+  isSlotActivelyLockedOrExecuting(target: ChannelTarget, accountId?: string): boolean {
+    const { slotKey } = this.resolveSlotTarget(target, accountId)
+    const st = this.getStatus(slotKey)
+    return (
+      isChannelLockedStatus(st) ||
+      (this.platformMutexCounts.get(slotKey) ?? 0) > 0 ||
+      this.activeTaskByPlatform.has(slotKey)
+    )
+  }
+
+  /** Returns remaining post-clear risk-hold cooldown in ms (0 if none or expired). */
+  getPostClearCooldownRemainingMs(target: ChannelTarget, accountId?: string): number {
+    const { slotKey } = this.resolveSlotTarget(target, accountId)
+    const until = this.slotPostClearCooldownUntil.get(slotKey)
+    if (!until) return 0
+    const remaining = until - this.now()
+    if (remaining <= 0) {
+      this.slotPostClearCooldownUntil.delete(slotKey)
+      return 0
+    }
+    return remaining
+  }
+
+  private assertPostClearCooldownElapsed(slotKey: ChannelSlotKey): void {
+    const remaining = this.getPostClearCooldownRemainingMs(slotKey)
+    if (remaining <= 0) return
+    const until = this.slotPostClearCooldownUntil.get(slotKey)!
+    const untilIso = new Date(until).toISOString()
+    const secs = Math.max(1, Math.ceil(remaining / 1000))
+    const err = createCodedError(
+      'POST_CLEAR_COOLDOWN_ACTIVE',
+      `风险暂停刚解除，正处于 ${secs} 秒静默冷静期（至 ${untilIso}），为防止解封后立即探活撞墙，请稍后再发起操作。`
+    ) as Error & { code?: string; details?: Record<string, unknown> }
+    err.details = { postClearCooldownUntil: untilIso, remainingMs: remaining }
+    throw err
+  }
+
+  private armHandoverCooldown(slotKey: ChannelSlotKey): string | null {
+    const delayMs = pickRandomInRangeMs(this.handoverCooldownRangeMs)
+    if (delayMs <= 0) {
+      this.slotHandoverCooldownUntil.delete(slotKey)
+      return null
+    }
+    const until = this.now() + delayMs
+    this.slotHandoverCooldownUntil.set(slotKey, until)
+    return new Date(until).toISOString()
+  }
+
+  /**
+   * Waits out any active `human_gui -> ai_running` handover cooldown (5~10s default) so Electron
+   * WebView XHR/WS traffic fully drains before Node CLI sends a single packet.
+   */
+  async waitForHandoverCooldown(target: ChannelTarget, accountId?: string): Promise<number> {
+    const { slotKey } = this.resolveSlotTarget(target, accountId)
+    const until = this.slotHandoverCooldownUntil.get(slotKey)
+    if (!until) return 0
+    const remaining = until - this.now()
+    this.slotHandoverCooldownUntil.delete(slotKey)
+    if (remaining <= 0) return 0
+    await this.sleepFn(remaining)
+    return remaining
+  }
+
+  /**
+   * Unified pre-CLI execution gate: blocks probes/actions during post-clear risk cooldown (15~30s)
+   * and enforces silent handover cooldown (5~10s) on `human_gui -> ai_running`.
+   */
+  async waitForSlotExecutionReady(target: ChannelTarget, accountId?: string): Promise<void> {
+    const { slotKey } = this.resolveSlotTarget(target, accountId)
+    this.assertPostClearCooldownElapsed(slotKey)
+    await this.waitForHandoverCooldown(slotKey)
+  }
+
+  /**
+   * Safe background probe helper: while a slot is locked (`ai_running` / active CLI execution) or
+   * inside post-clear cooldown, immediately returns cached status without spawning `whoami`/`quota`.
+   */
+  async probeSlotStatusSafe(target: ChannelTarget, accountId?: string): Promise<ChannelSessionStatus> {
+    const { platform, slotKey } = this.resolveSlotTarget(target, accountId)
+    const cached = this.getStatus(slotKey)
+    if (this.isSlotActivelyLockedOrExecuting(slotKey)) {
+      return cached
+    }
+    if (this.getPostClearCooldownRemainingMs(slotKey) > 0) {
+      return cached
+    }
+    const client = this.protocolClients.get(slotKey)
+    if (!client?.whoami) return cached
+    const res = await this.runCoalescedWhoamiProbe(slotKey, platform, client)
+    if (res.ok) {
+      const identity = extractWhoamiIdentity(res.data ?? {})
+      const label = platformDisplayName(platform)
+      const resolvedAccountName =
+        identity.accountName ??
+        (identity.accountId ? `${label}账号 (${identity.accountId})` : cached.accountName)
+      return this.transition(slotKey, {
+        accountName: resolvedAccountName ?? cached.accountName,
+        accountId: identity.accountId ?? cached.accountId,
+        companyName: identity.companyName ?? cached.companyName
+      })
+    }
+    return this.getStatus(slotKey)
+  }
+
   private runCoalescedWhoamiProbe(
     slotKey: ChannelSlotKey,
     platform: PlatformId,
@@ -1637,7 +1907,7 @@ export class ChannelSessionCoordinator {
     const probePromise = (async (): Promise<CliExecutionResult<LiepinWhoamiData>> => {
       let whoamiRes = await client.whoami()
       if (!whoamiRes.ok && isTransientWhoamiFailure(whoamiRes)) {
-        await sleep(this.whoamiRetryDelayMs)
+        await this.sleepFn(this.whoamiRetryDelayMs)
         whoamiRes = await client.whoami()
       }
       if (whoamiRes.ok) {
@@ -1674,7 +1944,8 @@ export class ChannelSessionCoordinator {
         if (!parsed) return
         const { platform } = parsed
         const initial = this.getStatus(slotKey)
-        if (initial.state !== 'human_gui') return
+        if (initial.state !== 'human_gui' || this.isSlotActivelyLockedOrExecuting(slotKey)) return
+        if (this.getPostClearCooldownRemainingMs(slotKey) > 0) return
         if (initial.accountId?.trim() || initial.accountName?.trim()) {
           this.hydratedDiskSessions.delete(slotKey)
           verifiedPlatforms.add(platform)
@@ -1757,7 +2028,8 @@ export class ChannelSessionCoordinator {
             whoamiRes.errorMessage ||
               whoamiRes.signal.chineseReason ||
               `${platformDisplayName(platform)}触发风控验证，请在平台页完成人工处理`,
-            'risk_or_auth'
+            'risk_or_auth',
+            { upstreamDetails: sanitizeUpstreamDetails(whoamiRes.errorMeta) }
           )
           return
         }
@@ -2725,7 +2997,7 @@ export class ChannelSessionCoordinator {
           holdCheck.platformStopMessage ||
             '检测到本地平台级停止标记（platformStop），已保持人工介入拦截状态，严禁自动解除。',
           'risk_or_auth',
-          { lastSyncedAt: syncedAt }
+          { lastSyncedAt: syncedAt, upstreamDetails: holdCheck.upstreamDetails }
         )
       }
       if (holdCheck.holdCode && isRiskBlockingHoldCode(holdCheck.holdCode)) {
@@ -2735,7 +3007,7 @@ export class ChannelSessionCoordinator {
           holdCheck.holdMessage ||
             `猎聘账号存在风控暂停记录（${holdCheck.holdCode}），已保持人工介入拦截状态，严禁自动解除。`,
           'risk_or_auth',
-          { lastSyncedAt: syncedAt }
+          { lastSyncedAt: syncedAt, upstreamDetails: holdCheck.upstreamDetails }
         )
       }
       if (
@@ -2801,14 +3073,50 @@ export class ChannelSessionCoordinator {
       })
     }
 
+    // Block instant whoami probe during post-clear risk-hold cooldown (15~30s)
+    if (this.getPostClearCooldownRemainingMs(slotKey) > 0) {
+      const until = this.slotPostClearCooldownUntil.get(slotKey)!
+      return this.transition(slotKey, {
+        state: 'human_gui',
+        lastSyncedAt: syncedAt,
+        postClearCooldownUntil: new Date(until).toISOString(),
+        officialViewLocked: false,
+        protocolAllowed: false
+      })
+    }
+
     const whoamiRes = await this.runCoalescedWhoamiProbe(slotKey, platform, client)
     if (whoamiRes.signal.isRiskBlocked || whoamiRes.signal.isAuthLost) {
       return this.enterInterventionRequired(
         slotKey,
         whoamiRes.signal.code,
         whoamiRes.signal.chineseReason,
-        'risk_or_auth'
+        'risk_or_auth',
+        { upstreamDetails: sanitizeUpstreamDetails(whoamiRes.errorMeta) }
       )
+    }
+    if (isProtectiveCooldownCode(whoamiRes.errorCode || whoamiRes.signal.code)) {
+      const cooldownUntil = whoamiRes.errorMeta?.cooldownUntil ?? null
+      return this.transition(slotKey, {
+        state: 'human_gui',
+        lastSyncedAt: syncedAt,
+        safetyCooldownUntil: cooldownUntil,
+        interventionKind: null,
+        interventionReason: null,
+        interventionCode: null,
+        interventionDetails: null,
+        workspaceWarning: {
+          code: whoamiRes.errorCode || whoamiRes.signal.code,
+          message: whoamiRes.signal.chineseReason,
+          remediation: whoamiRes.signal.remediation,
+          canClearStop: false,
+          isProtectiveCooldown: true,
+          cooldownUntil
+        },
+        aiStartedAt: null,
+        officialViewLocked: false,
+        protocolAllowed: false
+      })
     }
     if (whoamiRes.signal.category === 'workspace_or_config') {
       const warning = await this.buildEnrichedWorkspaceWarning(
@@ -2994,12 +3302,12 @@ export class ChannelSessionCoordinator {
       protocolAllowed: false
     })
 
-    if (wsReady?.accountBound !== false) {
+    if (wsReady?.accountBound !== false && !this.isSlotActivelyLockedOrExecuting(slotKey)) {
       void client
         .quota()
         .then((quotaRes) => {
           const latest = this.getStatus(slotKey)
-          if (isChannelLockedStatus(latest)) return
+          if (isChannelLockedStatus(latest) || this.isSlotActivelyLockedOrExecuting(slotKey)) return
           if (latest.lastSyncedAt !== syncedAt) return
           const summary = buildQuotaSummary(quotaRes)
           if (!summary) return
@@ -3077,6 +3385,11 @@ export class ChannelSessionCoordinator {
       throw err
     }
 
+    this.assertPostClearCooldownElapsed(slotKey)
+
+    const wasUnlockedHuman = !isChannelLockedStatus(current)
+    const handoverUntilIso = wasUnlockedHuman ? this.armHandoverCooldown(slotKey) : null
+
     this.transition(slotKey, {
       state: 'syncing_to_ai',
       officialViewLocked: true,
@@ -3085,11 +3398,16 @@ export class ChannelSessionCoordinator {
       activeToolName: options.activeToolName ?? null,
       activeActionLabel: actionLabel,
       aiStartedAt: current.aiStartedAt ?? new Date().toISOString(),
+      handoverCooldownUntil: handoverUntilIso,
       interventionKind: null,
       interventionReason: null,
       interventionCode: null,
+      interventionDetails: null,
       workspaceWarning: null
     })
+
+    // Ensure any lingering Electron partition connections are severed before cookie handover drains
+    await this.disconnectPartitionWebview(slotKey).catch(() => undefined)
 
     let wsReady: EnsureLiepinWorkspaceResult | null = null
     let syncedAt: string
@@ -3180,6 +3498,10 @@ export class ChannelSessionCoordinator {
       }
     }
 
+    // Enforce 5~10s silent handover cooldown after human_gui -> ai_running & cookie export
+    // so Electron WebView XHR/WS fully drains before Node CLI sends the first packet.
+    await this.waitForHandoverCooldown(slotKey)
+
     if (client) {
       const whoamiRes = await client.whoami()
       if (whoamiRes.signal.isRiskBlocked || whoamiRes.signal.isAuthLost) {
@@ -3187,7 +3509,8 @@ export class ChannelSessionCoordinator {
           slotKey,
           whoamiRes.signal.code,
           whoamiRes.signal.chineseReason,
-          'risk_or_auth'
+          'risk_or_auth',
+          { upstreamDetails: sanitizeUpstreamDetails(whoamiRes.errorMeta) }
         )
       }
       if (whoamiRes.signal.category === 'workspace_or_config') {
@@ -3357,6 +3680,7 @@ export class ChannelSessionCoordinator {
         sessionTurnActive: true
       })
     }
+    const handoverUntilIso = this.armHandoverCooldown(slotKey)
     return this.transition(slotKey, {
       state: 'ai_running',
       lockMode: 'auto_turn',
@@ -3364,12 +3688,14 @@ export class ChannelSessionCoordinator {
       protocolAllowed: true,
       sessionTurnActive: true,
       aiStartedAt: current.aiStartedAt ?? new Date().toISOString(),
+      handoverCooldownUntil: handoverUntilIso,
       activeToolName: null,
       activeActionLabel:
         options.activeActionLabel ?? 'AI 会话运行中，已自动接管并锁定浏览器…',
       interventionKind: null,
       interventionReason: null,
-      interventionCode: null
+      interventionCode: null,
+      interventionDetails: null
     })
   }
 
@@ -3656,7 +3982,12 @@ export class ChannelSessionCoordinator {
     code: string,
     chineseReason: string,
     kind: ChannelInterventionKind = 'risk_or_auth',
-    options: { abortAiTasks?: boolean; lastSyncedAt?: string; accountId?: string } = {}
+    options: {
+      abortAiTasks?: boolean
+      lastSyncedAt?: string
+      accountId?: string
+      upstreamDetails?: ChannelUpstreamErrorDetails | null
+    } = {}
   ): Promise<ChannelSessionStatus> {
     const { platform, slotKey } = this.resolveSlotTarget(target, options.accountId)
     this.assertPlatformEnabled(platform)
@@ -3675,6 +4006,7 @@ export class ChannelSessionCoordinator {
       interventionKind: kind,
       interventionCode: code,
       interventionReason: chineseReason,
+      interventionDetails: options.upstreamDetails ?? null,
       workspaceWarning: null,
       officialViewLocked: false,
       protocolAllowed: false,
@@ -3708,22 +4040,41 @@ export class ChannelSessionCoordinator {
   ): Promise<T> {
     const { slotKey } = this.resolveSlotTarget(target, accountId)
     this.assertProtocolExecutionAllowed(slotKey)
+    await this.waitForSlotExecutionReady(slotKey)
     try {
       const result = await task()
       if (result && typeof result === 'object' && 'signal' in result) {
         const cliRes = result as unknown as CliExecutionResult
+        const upstreamDetails = sanitizeUpstreamDetails(cliRes.errorMeta)
         if (cliRes.signal?.isRiskBlocked || cliRes.signal?.isAuthLost) {
           await this.enterInterventionRequired(
             slotKey,
             cliRes.signal.code,
-            cliRes.signal.chineseReason
+            cliRes.signal.chineseReason,
+            'risk_or_auth',
+            { upstreamDetails }
           )
+        } else if (isProtectiveCooldownCode(cliRes.errorCode || cliRes.signal?.code)) {
+          const cooldownUntil = cliRes.errorMeta?.cooldownUntil ?? null
+          this.transition(slotKey, {
+            safetyCooldownUntil: cooldownUntil,
+            workspaceWarning: {
+              code: cliRes.errorCode || cliRes.signal.code,
+              message: cliRes.signal.chineseReason,
+              remediation: cliRes.signal.remediation,
+              canClearStop: false,
+              isProtectiveCooldown: true,
+              cooldownUntil,
+              ...(upstreamDetails ? { upstreamDetails } : {})
+            }
+          })
         } else if (cliRes.signal?.category === 'workspace_or_config') {
           const warning = await this.buildEnrichedWorkspaceWarning(
             slotKey,
             cliRes.errorCode || cliRes.signal.code,
             cliRes.errorMessage || cliRes.signal.chineseReason,
-            cliRes.signal.remediation
+            cliRes.signal.remediation,
+            upstreamDetails
           )
           this.transition(slotKey, {
             workspaceWarning: warning
@@ -3764,7 +4115,8 @@ export class ChannelSessionCoordinator {
     target: ChannelTarget,
     code: string,
     message: string,
-    remediation?: string
+    remediation?: string,
+    upstreamDetails?: ChannelUpstreamErrorDetails | null
   ): Promise<ChannelWorkspaceWarning> {
     const { platform, slotKey } = this.resolveSlotTarget(target)
     const { accountId, explicitSlotStateRoot } = this.getSlotStopOptions(slotKey)
@@ -3838,23 +4190,36 @@ export class ChannelSessionCoordinator {
         : isAccountHold
           ? '账号保护暂停记录'
           : '平台暂停记录')
+    const stopUpstreamDetails =
+      upstreamDetails ?? (inspection ? sanitizeUpstreamDetails(inspection.raw) : null)
+    const isRiskHold = Boolean(
+      (inspection && !inspection.isSessionExpiryOnly) ||
+        isRiskBlockingHoldCode(code) ||
+        (holdDetailMatch?.[1] && isRiskBlockingHoldCode(holdDetailMatch[1]))
+    )
     const friendlyMessage = inspection?.isSessionExpiryOnly
       ? `${label}上次登录已过期，系统已自动暂停访问。请在下方官网确认已重新登录，然后点击右侧按钮一键恢复。`
       : `${label}之前触发了安全暂停保护（${detailSummary}），已暂时停止自动访问。`
-    const friendlyRemediation =
-      `请先确认下方${label}官网可正常浏览、无验证码或风控限制弹窗，再点击右侧「已确认账号正常，解除暂停并重试」一键恢复（系统会自动归档旧记录，无需手动处理文件或命令）。`
+    const friendlyRemediation = isRiskHold
+      ? `请先在独立常规浏览器或官方 App 核验${label}账号状态、完成安全验证并等待充分冷却期，确认后再勾选核验并解除暂停（解除后将进入 15~30 秒静默冷静期，不会立即自动发包）。`
+      : `请先确认下方${label}官网可正常浏览、无验证码或风控限制弹窗，再点击右侧「已确认账号正常，解除暂停并重试」一键恢复（系统会自动归档旧记录，无需手动处理文件或命令）。`
     return {
       code,
       message: friendlyMessage,
       remediation: friendlyRemediation,
       canClearStop: true,
+      isRiskHold,
+      ...(stopUpstreamDetails ? { upstreamDetails: stopUpstreamDetails } : {}),
       stopReasonSummary: detailSummary,
       stopObservedAt: inspection?.observedAt ?? null
     }
   }
 
   /**
-   * HR one-click recovery from platform-stop.json pause (strictly scoped to one account slot).
+   * HR recovery from platform-stop.json / risk hold (strictly scoped to one account slot).
+   * For risk holds (`LIEPIN_REJECTED`, `LIEPIN_RISK_BLOCKED`, rate-limit/captcha stops),
+   * NEVER immediately fires `whoami` after clearing — instead writes cookies locally (if provided)
+   * and enforces a 15~30s `postClearCooldownUntil` silent cooldown before any probe/action is allowed!
    */
   async clearPlatformStopAndVerify(
     target: ChannelTarget,
@@ -3863,17 +4228,23 @@ export class ChannelSessionCoordinator {
       snapshot?: BrowserSessionSnapshot
       accountId?: string
     } = {}
-  ): Promise<{ status: ChannelSessionStatus; archived: boolean; archivedPath: string | null }> {
+  ): Promise<{
+    status: ChannelSessionStatus
+    archived: boolean
+    archivedPath: string | null
+    postClearCooldownUntil?: string | null
+  }> {
     const { platform, slotKey } = this.resolveSlotTarget(target, options.accountId)
     this.assertPlatformEnabled(platform)
     this.assertNotLockedByAiSession(slotKey)
     const { accountId, explicitSlotStateRoot } = this.getSlotStopOptions(slotKey)
     const slotWorkspace = this.getSlotWorkspaceDir(slotKey)
+    const prevStatus = this.getStatus(slotKey)
 
     const label = platformDisplayName(platform)
     const reason =
       options.note?.trim() ||
-      `HR 在 DSH 桌面端${label}页确认官网账号状态正常，点击一键解除安全暂停并重试`
+      `HR 在 DSH 桌面端${label}页确认已在独立浏览器/官方 App 核验账号状态并等待冷却，解除安全暂停`
     const archiveRes = await archivePlatformStopFile(platform, {
       archivedBy: 'hr-ui-confirmed',
       reason,
@@ -3881,6 +4252,13 @@ export class ChannelSessionCoordinator {
       accountId,
       explicitSlotStateRoot
     })
+
+    const isRiskClear = Boolean(
+      (archiveRes.inspection && !archiveRes.inspection.isSessionExpiryOnly) ||
+        prevStatus.workspaceWarning?.isRiskHold === true ||
+        isRiskBlockingHoldCode(prevStatus.interventionCode) ||
+        isRiskBlockingHoldCode(prevStatus.workspaceWarning?.code)
+    )
 
     const client = this.protocolClients.get(slotKey)
     if (
@@ -3890,6 +4268,46 @@ export class ChannelSessionCoordinator {
       await client
         .workspaceClearHold(reason, slotWorkspace ?? undefined, { humanVerified: true })
         .catch(() => undefined)
+    }
+
+    // Item #290 P1-2: After clearing a risk hold, NEVER auto-fire `whoami` 386ms later!
+    // Enforce a 15~30s silent `postClearCooldownUntil` before allowing any probe/action on this slot.
+    if (isRiskClear) {
+      let syncedAt = prevStatus.lastSyncedAt
+      if (options.snapshot) {
+        this.lastSnapshots.set(slotKey, options.snapshot)
+        syncedAt = await this.performOneWayBrowserSync(slotKey, options.snapshot).catch(
+          () => prevStatus.lastSyncedAt
+        )
+      }
+      const cooldownMs = pickRandomInRangeMs(this.postClearCooldownRangeMs)
+      const cooldownUntilMs = cooldownMs > 0 ? this.now() + cooldownMs : 0
+      const postClearCooldownUntil =
+        cooldownUntilMs > 0 ? new Date(cooldownUntilMs).toISOString() : null
+      if (cooldownUntilMs > 0) {
+        this.slotPostClearCooldownUntil.set(slotKey, cooldownUntilMs)
+      } else {
+        this.slotPostClearCooldownUntil.delete(slotKey)
+      }
+      this.lastWhoamiTransportFailureAt.delete(slotKey)
+      const status = this.transition(slotKey, {
+        state: 'human_gui',
+        lastSyncedAt: syncedAt ?? prevStatus.lastSyncedAt,
+        postClearCooldownUntil,
+        interventionKind: null,
+        interventionCode: null,
+        interventionReason: null,
+        interventionDetails: null,
+        workspaceWarning: null,
+        officialViewLocked: false,
+        protocolAllowed: false
+      })
+      return {
+        status,
+        archived: archiveRes.archived,
+        archivedPath: archiveRes.archivedPath,
+        postClearCooldownUntil
+      }
     }
 
     if (options.snapshot) {
@@ -4670,6 +5088,10 @@ export class ChannelSessionCoordinator {
     }
     this.statuses.set(slotKey, next)
     this.officialViewController?.setOfficialViewLocked(platform, next.officialViewLocked, slotKey)
+    if (!prev.officialViewLocked && next.officialViewLocked) {
+      // Immediately sever partition network sockets whenever a slot transitions to locked
+      void this.disconnectPartitionWebview(slotKey).catch(() => undefined)
+    }
     for (const listener of this.listeners) {
       listener({ ...next })
     }

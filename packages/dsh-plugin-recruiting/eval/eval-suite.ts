@@ -117,6 +117,7 @@ async function runE01(): Promise<EvalCaseResult> {
       executor: async () => ({ exitCode: 0, stdout: '{"ok":true}', stderr: '' })
     })
     const coordinator = new ChannelSessionCoordinator({
+      sleep: async () => undefined,
       liepinSessionPath: path.join(ws, 'liepin.json')
     })
     const registry = createRecruitingToolRegistry({ cliRunner, coordinator, configStore })
@@ -212,6 +213,7 @@ async function runE02(): Promise<EvalCaseResult> {
       executor: async () => ({ exitCode: 0, stdout: '{"ok":true}', stderr: '' })
     })
     const coordinator = new ChannelSessionCoordinator({
+      sleep: async () => undefined,
       liepinSessionPath: path.join(ws, 'liepin.json')
     })
     const registry = createRecruitingToolRegistry({ cliRunner, coordinator, configStore })
@@ -443,6 +445,7 @@ async function runE03(): Promise<EvalCaseResult> {
     })
 
     const coordinator = new ChannelSessionCoordinator({
+      sleep: async () => undefined,
       liepinSessionPath: sessionPath,
       hrWorkspace: ws,
       officialViewController: {
@@ -545,6 +548,7 @@ async function runE04(): Promise<EvalCaseResult> {
       executor: async () => ({ exitCode: 0, stdout: '{"ok":true}', stderr: '' })
     })
     const coordinator = new ChannelSessionCoordinator({
+      sleep: async () => undefined,
       liepinSessionPath: path.join(ws, 'liepin.json')
     })
     const registry = createRecruitingToolRegistry({ cliRunner, coordinator, configStore })
@@ -624,6 +628,7 @@ async function runE05(): Promise<EvalCaseResult> {
       executor: async () => ({ exitCode: 0, stdout: '{"ok":true}', stderr: '' })
     })
     const coordinator = new ChannelSessionCoordinator({
+      sleep: async () => undefined,
       liepinSessionPath: path.join(ws, 'liepin.json'),
       protocolClients: {
         liepin: cliRunner
@@ -828,6 +833,7 @@ async function runE06(): Promise<EvalCaseResult> {
     })
 
     const coordinator = new ChannelSessionCoordinator({
+      sleep: async () => undefined,
       liepinSessionPath: path.join(ws, 'sessions', 'liepin.json'),
       hrWorkspace: ws,
       officialViewController: {
@@ -1206,7 +1212,8 @@ async function runE09(): Promise<EvalCaseResult> {
     const configStore = new ConfigStore({ hrWorkspace: dir })
     const jobPromptStore = new JobPromptStore({ configStore })
     const secretStore = new SecretStore({ configStore })
-    const coordinator = new ChannelSessionCoordinator({ configStore })
+    const coordinator = new ChannelSessionCoordinator({
+      sleep: async () => undefined, configStore })
     const zhiyuClient = new ZhiyuClient({ configStore, secretStore, origin: 'https://zhiyu.example.com' })
 
     const v1 = await jobPromptStore.upsert({
@@ -1421,6 +1428,7 @@ async function runE10(): Promise<EvalCaseResult> {
       }
     })
     const coordinator = new ChannelSessionCoordinator({
+      sleep: async () => undefined,
       liepinSessionPath: path.join(ws, 'sessions', 'liepin.json'),
       hrWorkspace: ws,
       protocolClients: { liepin: cliRunner }

@@ -107,6 +107,7 @@ describe('Complete Native Chat & Original Attachment Tools', () => {
     })
 
     const coordinator = new ChannelSessionCoordinator({
+      sleep: async () => undefined,
       liepinSessionPath: path.join(dir, 'liepin.json'),
       platformSessionPaths: { zhilian: path.join(dir, 'zhilian.json') },
       hrWorkspace: path.join(dir, 'workbench'),
@@ -258,6 +259,7 @@ describe('Complete Native Chat & Original Attachment Tools', () => {
     })
 
     const coordinator = new ChannelSessionCoordinator({
+      sleep: async () => undefined,
       liepinSessionPath: path.join(dir, 'liepin.json'),
       platformSessionPaths: { zhilian: path.join(dir, 'zhilian.json') },
       hrWorkspace: path.join(dir, 'workbench'),
@@ -424,6 +426,7 @@ describe('Complete Native Chat & Original Attachment Tools', () => {
     })
 
     const coordinator = new ChannelSessionCoordinator({
+      sleep: async () => undefined,
       liepinSessionPath: path.join(dir, 'liepin.json'),
       hrWorkspace: path.join(dir, 'workbench'),
       protocolClients: { liepin: cliRunner }
@@ -778,6 +781,7 @@ describe('Complete Native Chat & Original Attachment Tools', () => {
     })
 
     const coordinator = new ChannelSessionCoordinator({
+      sleep: async () => undefined,
       liepinSessionPath: path.join(dir, 'liepin.json'),
       platformSessionPaths: { zhilian: path.join(dir, 'zhilian.json') },
       hrWorkspace: path.join(dir, 'workbench'),

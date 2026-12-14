@@ -69,6 +69,7 @@ describe('DSH Recruiting Tools (10 standard read-only/save tools)', () => {
     })
 
     const coordinator = new ChannelSessionCoordinator({
+      sleep: async () => undefined,
       liepinSessionPath: path.join(dir, 'sessions', 'liepin.json'),
       hrWorkspace: dir,
       protocolClients: { liepin: cliRunner }
@@ -181,6 +182,7 @@ describe('DSH Recruiting Tools (10 standard read-only/save tools)', () => {
       executor: async () => ({ exitCode: 0, stdout: '{"ok":true}', stderr: '' })
     })
     const coordinator = new ChannelSessionCoordinator({
+      sleep: async () => undefined,
       liepinSessionPath: path.join(dir, 'liepin.json')
     })
     const registry = createRecruitingToolRegistry({ cliRunner, coordinator, configStore })
@@ -276,6 +278,7 @@ describe('DSH Recruiting Tools (10 standard read-only/save tools)', () => {
       executor: async () => ({ exitCode: 0, stdout: '{"ok":true}', stderr: '' })
     })
     const coordinator = new ChannelSessionCoordinator({
+      sleep: async () => undefined,
       liepinSessionPath: path.join(dir, 'liepin.json')
     })
     const registry = createRecruitingToolRegistry({ cliRunner, coordinator, configStore })

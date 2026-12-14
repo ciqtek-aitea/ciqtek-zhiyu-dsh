@@ -154,6 +154,12 @@ const channelReconcileStaleLockBodySchema = z.object({
   reason: z.string().max(300).optional()
 })
 
+const channelDisconnectWebviewBodySchema = z
+  .object({
+    accountId: z.string().min(1).max(32).optional()
+  })
+  .default({})
+
 const createAccountSlotBodySchema = z
   .object({
     label: z.string().min(1).max(40).optional(),
@@ -1182,6 +1188,17 @@ export function createRecruitingHttpRouter(
           if (result.cleared) {
             deps.blockerWatcher?.markPlatformRecovered(platform, accountId)
           }
+          return jsonOk({ ok: true, data: result })
+        }
+
+        // 4d. POST /api/recruiting/channels/:platform/disconnect-webview (sever partition HTTP/2 & WS sockets on lock)
+        const disconnectWebviewMatch =
+          /^\/api\/recruiting\/channels\/([^/]+)\/disconnect-webview$/.exec(cleanPath)
+        if (method === 'POST' && disconnectWebviewMatch) {
+          const platform = parsePlatformParam(disconnectWebviewMatch[1])
+          const parsed = channelDisconnectWebviewBodySchema.parse(req.body ?? {})
+          const accountId = parsed.accountId ?? query.accountId?.trim() ?? undefined
+          const result = await coordinator.disconnectPartitionWebview(platform, accountId)
           return jsonOk({ ok: true, data: result })
         }
 

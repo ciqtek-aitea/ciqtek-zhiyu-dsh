@@ -370,11 +370,13 @@ describe('Item #144 Anti-Risk Hardening (Hold Bypass Guard + Env + Per-Platform 
       'utf8'
     )
 
+    let clockMs = 1_700_000_000_000
     const coordinator = new ChannelSessionCoordinator({
       liepinSessionPath: path.join(dir, 'liepin.json'),
       hrWorkspace: dir,
       platformStateRoot: stateRoot,
       whoamiRetryDelayMs: 0,
+      now: () => clockMs,
       protocolClients: {
         liepin: createPlatformProtocolClient(runner, 'liepin')
       }
@@ -402,7 +404,13 @@ describe('Item #144 Anti-Risk Hardening (Hold Bypass Guard + Env + Per-Platform 
     expect(clearHoldCall!.env[RECRUITING_DISALLOW_BOT_CLEAR_HOLD_ENV]).toBeUndefined()
     expect(clearHoldCall!.env[RECRUITING_HUMAN_VERIFIED_CLEAR_HOLD_ENV]).toBe('1')
 
-    // Subsequent whoami check inside clearPlatformStopAndVerify STILL has RECRUITING_DISALLOW_BOT_CLEAR_HOLD=1
+    // Item #290: Clearing a risk stop (LIEPIN_RISK_BLOCKED) MUST NOT immediately auto-fire whoami 386ms later!
+    expect(capturedCalls.find((c) => c.subCmd.startsWith('whoami'))).toBeUndefined()
+    expect(coordinator.getPostClearCooldownRemainingMs('liepin')).toBeGreaterThanOrEqual(15_000)
+
+    // Once the 15~30s cooldown finishes, a normal whoami check STILL carries RECRUITING_DISALLOW_BOT_CLEAR_HOLD=1
+    clockMs += 31_000
+    await runner.whoami()
     const whoamiCall = capturedCalls.find((c) => c.subCmd.startsWith('whoami'))
     expect(whoamiCall).toBeDefined()
     expect(whoamiCall!.env[RECRUITING_DISALLOW_BOT_CLEAR_HOLD_ENV]).toBe('1')
@@ -465,6 +473,7 @@ describe('Item #144 Anti-Risk Hardening (Hold Bypass Guard + Env + Per-Platform 
       platformStateRoot: path.join(dir, 'state'),
       hrWorkspace: dir,
       whoamiRetryDelayMs: 0,
+      sleep: async () => undefined,
       protocolClients: {
         liepin: createPlatformProtocolClient(runner, 'liepin'),
         zhilian: createPlatformProtocolClient(runner, 'zhilian')
@@ -709,6 +718,7 @@ describe('Item #144 Anti-Risk Hardening (Hold Bypass Guard + Env + Per-Platform 
       const directCoord = new ChannelSessionCoordinator({
         liepinSessionPath: path.join(dir, 'direct-liepin.json'),
         whoamiRetryDelayMs: 0,
+        sleep: async () => undefined,
         protocolClients: {
           liepin: {
             whoami: async () => okResult({ accountName: 'HR-直接', accountId: 'acc-d1' }),
@@ -852,7 +862,10 @@ describe('Item #144 Anti-Risk Hardening (Hold Bypass Guard + Env + Per-Platform 
     const lpJson = JSON.parse(await fs.readFile(liepinCfgPath, 'utf8')) as {
       workspaceId: string
       account: { expectedUserId: string; companyId: string }
-      pacing: { actionPacing: Record<string, unknown> }
+      pacing: {
+        actionPacing: Record<string, unknown>
+        byAction: Record<string, { mode: string; minMs: number; maxMs: number }>
+      }
     }
     expect(lpJson.workspaceId).toBe('ws-lp-real')
     expect(lpJson.account).toEqual({ expectedUserId: 'lp-100', companyId: 'co-100' })
@@ -863,7 +876,9 @@ describe('Item #144 Anti-Risk Hardening (Hold Bypass Guard + Env + Per-Platform 
     expect(lpPacing.serial).toBe(true)
     expect(lpPacing.from).toBe('action-started')
     expect(lpPacing.intervalMs).toBeUndefined()
-    const lpByAction = lpPacing.byAction as Record<string, { mode: string; minMs: number; maxMs: number }>
+    // Item #290: `byAction` MUST be written at top-level `pacing.byAction` (NEVER nested under `pacing.actionPacing.byAction`!)
+    expect(lpPacing.byAction).toBeUndefined()
+    const lpByAction = lpJson.pacing.byAction
     // Every single key must be inside LIEPIN_PACING_ACTIONS; illegal keys must be stripped
     for (const key of Object.keys(lpByAction)) {
       expect((LIEPIN_PACING_ACTIONS as ReadonlySet<string>).has(key)).toBe(true)
@@ -887,7 +902,7 @@ describe('Item #144 Anti-Risk Hardening (Hold Bypass Guard + Env + Per-Platform 
     expect(lpSecond.upgraded).toBe(false)
     expect(lpSecond.reason).toBe('already_random')
 
-    // Backward-compat Liepin top-level actionPacing also works
+    // Backward-compat Liepin top-level actionPacing also works and writes canonical `pacing.byAction`
     const legacyTopDir = await makeTempDir('dsh-lp-top-compat-')
     const legacyTopPath = path.join(legacyTopDir, '招聘配置', 'liepin', '当前配置.json')
     await fs.mkdir(path.dirname(legacyTopPath), { recursive: true })
@@ -899,10 +914,12 @@ describe('Item #144 Anti-Risk Hardening (Hold Bypass Guard + Env + Per-Platform 
     const lpCompatUp = await upgradeLegacyWorkspaceActionPacing(legacyTopDir, 'liepin')
     expect(lpCompatUp.upgraded).toBe(true)
     const lpCompatJson = JSON.parse(await fs.readFile(legacyTopPath, 'utf8')) as {
-      actionPacing: { mode: string; byAction: Record<string, unknown> }
+      actionPacing: { mode: string; byAction?: Record<string, unknown> }
+      pacing: { byAction: Record<string, unknown> }
     }
     expect(lpCompatJson.actionPacing.mode).toBe('random')
-    for (const k of Object.keys(lpCompatJson.actionPacing.byAction)) {
+    expect(lpCompatJson.actionPacing.byAction).toBeUndefined()
+    for (const k of Object.keys(lpCompatJson.pacing.byAction)) {
       expect((LIEPIN_PACING_ACTIONS as ReadonlySet<string>).has(k)).toBe(true)
     }
 
@@ -1153,6 +1170,7 @@ describe('Item #144 Anti-Risk Hardening (Hold Bypass Guard + Env + Per-Platform 
       platformStateRoot: path.join(dir, 'state'),
       whoamiRetryDelayMs: 0,
       onPlatformMutexQueued: (evt) => queuedEvents.push(evt),
+      sleep: async () => undefined,
       protocolClients: {
         boss: {
           whoami: async () => okResult({ accountName: 'HR-BOSS', accountId: 'b-1' }),

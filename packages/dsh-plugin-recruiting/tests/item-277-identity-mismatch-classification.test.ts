@@ -244,6 +244,7 @@ describe('Item #277 candidate/job identity mismatch classification & telemetry i
 
     const configStore = new ConfigStore({ hrWorkspace: dir })
     const coordinator = new ChannelSessionCoordinator({
+      sleep: async () => undefined,
       liepinSessionPath: sessionPath,
       hrWorkspace: dir,
       protocolClients: { liepin: cliRunner }

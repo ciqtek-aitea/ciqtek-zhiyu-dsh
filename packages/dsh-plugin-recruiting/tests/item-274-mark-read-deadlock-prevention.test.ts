@@ -9,6 +9,7 @@ import { runRecruitingDiagnostics } from '../src/host/services/diagnostics.js'
 import { classifyToolOrCliFault } from '../src/host/services/incident-reporter.js'
 import {
   DEFAULT_AUTO_MARK_READ_TIMEOUT_MS,
+  LIEPIN_AUTO_MARK_READ_MAX_TIMEOUT_MS,
   NodeCliRunner,
   classifyPlatformSignal,
   type AutoMarkReadOutcome,
@@ -177,7 +178,7 @@ describe('Item #274 Phase 2B: autoMarkRead hardening, lock telemetry, watcher & 
         (c) => c.platform === 'zhilian' && c.subcommand === 'communication mark-read'
       )
       expect(lpMark?.timeoutMs).toBe(25_000)
-      expect(lpMark?.maxTimeoutMs).toBe(25_000)
+      expect(lpMark?.maxTimeoutMs).toBe(LIEPIN_AUTO_MARK_READ_MAX_TIMEOUT_MS)
       expect(zlMark?.timeoutMs).toBe(25_000)
       expect(zlMark?.maxTimeoutMs).toBe(25_000)
 

@@ -103,11 +103,26 @@ export interface ChannelQuotaSummary {
 
 export type ChannelInterventionKind = 'risk_or_auth' | 'workspace_or_config'
 
+/** Sanitized upstream platform diagnostic metadata (strictly zero-PII, zero-secret). */
+export interface ChannelUpstreamErrorDetails {
+  httpStatus?: number | null
+  endpoint?: string | null
+  flag?: number | null
+  businessCode?: string | number | null
+  businessMsgSnippet?: string | null
+  hasSecInterceptHeader?: boolean | null
+  cooldownUntil?: string | null
+}
+
 export interface ChannelWorkspaceWarning {
   code: string
   message: string
   remediation?: string
   canClearStop?: boolean
+  isRiskHold?: boolean
+  isProtectiveCooldown?: boolean
+  cooldownUntil?: string | null
+  upstreamDetails?: ChannelUpstreamErrorDetails | null
   stopReasonSummary?: string
   stopObservedAt?: string | null
   canReconcileStaleLock?: boolean
@@ -192,6 +207,10 @@ export interface ChannelSessionStatus {
   interventionKind?: ChannelInterventionKind | null
   interventionReason: string | null
   interventionCode: string | null
+  interventionDetails?: ChannelUpstreamErrorDetails | null
+  postClearCooldownUntil?: string | null
+  handoverCooldownUntil?: string | null
+  safetyCooldownUntil?: string | null
   workspaceWarning?: ChannelWorkspaceWarning | null
   aiStartedAt: string | null
   lastSyncedAt: string | null

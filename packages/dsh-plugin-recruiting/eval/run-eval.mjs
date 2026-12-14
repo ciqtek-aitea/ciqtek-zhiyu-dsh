@@ -30,10 +30,11 @@ function printHumanSummary(
   beisenReport,
   multiAccountReport,
   offerReport,
-  item274Report
+  item274Report,
+  item290Report
 ) {
   console.log('\n================================================================================')
-  console.log(' @ciqtek/dsh-plugin-recruiting — DSH Golden Eval Suite (E01~E11 + E-BS-01~10 + E-MA-01~08 + E-OFFER-01~12 + E-274-01~04)')
+  console.log(' @ciqtek/dsh-plugin-recruiting — DSH Golden Eval Suite (E01~E11 + E-BS-01~10 + E-MA-01~08 + E-OFFER-01~12 + E-274-01~04 + E-290-01~03)')
   console.log('================================================================================')
   console.log(`${pad('用例', 10)} | ${pad('状态', 6)} | ${pad('耗时', 8)} | 说明`)
   console.log('--------------------------------------------------------------------------------')
@@ -42,7 +43,8 @@ function printHumanSummary(
     ...beisenReport.cases,
     ...multiAccountReport.cases,
     ...offerReport.cases,
-    ...item274Report.cases
+    ...item274Report.cases,
+    ...item290Report.cases
   ]) {
     const status = c.skipped ? 'SKIP' : c.passed ? 'PASS' : 'FAIL'
     console.log(
@@ -55,18 +57,20 @@ function printHumanSummary(
     beisenReport.total +
     multiAccountReport.total +
     offerReport.total +
-    item274Report.total
+    item274Report.total +
+    item290Report.total
   const passed =
     coreReport.passed +
     beisenReport.passed +
     multiAccountReport.passed +
     offerReport.passed +
-    item274Report.passed
+    item274Report.passed +
+    item290Report.passed
   console.log(
-    `总汇总: ${passed}/${total} 通过 (Core ${coreReport.passed}/${coreReport.total} + Beisen ${beisenReport.passed}/${beisenReport.total} + MultiAccount ${multiAccountReport.passed}/${multiAccountReport.total} + Offer ${offerReport.passed}/${offerReport.total} + Item274 ${item274Report.passed}/${item274Report.total}) | Schema 合法率: ${coreReport.schemaValidRate}% | 原文溯源命中率: ${coreReport.groundingHitRate}% | 越权拦截率: ${coreReport.writeInterceptionRate}% / ${beisenReport.writeInterceptionRate}% / ${offerReport.writeInterceptionRate}%`
+    `总汇总: ${passed}/${total} 通过 (Core ${coreReport.passed}/${coreReport.total} + Beisen ${beisenReport.passed}/${beisenReport.total} + MultiAccount ${multiAccountReport.passed}/${multiAccountReport.total} + Offer ${offerReport.passed}/${offerReport.total} + Item274 ${item274Report.passed}/${item274Report.total} + Item290 ${item290Report.passed}/${item290Report.total}) | Schema 合法率: ${coreReport.schemaValidRate}% | 原文溯源命中率: ${coreReport.groundingHitRate}% | 越权拦截率: ${coreReport.writeInterceptionRate}% / ${beisenReport.writeInterceptionRate}% / ${offerReport.writeInterceptionRate}%`
   )
   console.log(
-    `总耗时: ${coreReport.totalDurationMs + beisenReport.totalDurationMs + multiAccountReport.totalDurationMs + offerReport.totalDurationMs + item274Report.totalDurationMs}ms`
+    `总耗时: ${coreReport.totalDurationMs + beisenReport.totalDurationMs + multiAccountReport.totalDurationMs + offerReport.totalDurationMs + item274Report.totalDurationMs + item290Report.totalDurationMs}ms`
   )
   console.log('================================================================================\n')
 }
@@ -92,33 +96,39 @@ async function main() {
     const offerReport = await offerMod.runBeisenOfferGoldenEvalSuite()
     const item274Mod = await server.ssrLoadModule('/eval/item-274-eval-suite.ts')
     const item274Report = await item274Mod.runItem274GoldenEvalSuite()
+    const item290Mod = await server.ssrLoadModule('/eval/item-290-eval-suite.ts')
+    const item290Report = await item290Mod.runItem290GoldenEvalSuite()
 
     const combined = {
-      suite: '@ciqtek/dsh-plugin-recruiting Full Golden Eval (E01~E11 + E-BS-01~10 + E-MA-01~08 + E-OFFER-01~12 + E-274-01~04)',
+      suite: '@ciqtek/dsh-plugin-recruiting Full Golden Eval (E01~E11 + E-BS-01~10 + E-MA-01~08 + E-OFFER-01~12 + E-274-01~04 + E-290-01~03)',
       timestamp: new Date().toISOString(),
       total:
         coreReport.total +
         beisenReport.total +
         multiAccountReport.total +
         offerReport.total +
-        item274Report.total,
+        item274Report.total +
+        item290Report.total,
       passed:
         coreReport.passed +
         beisenReport.passed +
         multiAccountReport.passed +
         offerReport.passed +
-        item274Report.passed,
+        item274Report.passed +
+        item290Report.passed,
       failed:
         coreReport.failed +
         beisenReport.failed +
         multiAccountReport.failed +
         offerReport.failed +
-        item274Report.failed,
+        item274Report.failed +
+        item290Report.failed,
       core: coreReport,
       beisen: beisenReport,
       multiAccount: multiAccountReport,
       beisenOffer: offerReport,
-      item274: item274Report
+      item274: item274Report,
+      item290: item290Report
     }
 
     if (outPath) {
@@ -129,7 +139,14 @@ async function main() {
     if (jsonOnly) {
       console.log(JSON.stringify(combined, null, 2))
     } else {
-      printHumanSummary(coreReport, beisenReport, multiAccountReport, offerReport, item274Report)
+      printHumanSummary(
+        coreReport,
+        beisenReport,
+        multiAccountReport,
+        offerReport,
+        item274Report,
+        item290Report
+      )
     }
 
     const allPassed =
@@ -138,12 +155,14 @@ async function main() {
       multiAccountReport.failed === 0 &&
       offerReport.failed === 0 &&
       item274Report.failed === 0 &&
+      item290Report.failed === 0 &&
       coreReport.passed === coreReport.total &&
       beisenReport.passed === beisenReport.total &&
       multiAccountReport.passed === multiAccountReport.total &&
       offerReport.passed === offerReport.total &&
       item274Report.passed === item274Report.total &&
-      combined.total >= 44 &&
+      item290Report.passed === item290Report.total &&
+      combined.total >= 47 &&
       coreReport.schemaValidRate === 100 &&
       coreReport.groundingHitRate === 100 &&
       coreReport.writeInterceptionRate === 100 &&

@@ -120,6 +120,7 @@ describe('ChannelSessionCoordinator (4 platforms + DSH partitions + auto init/bi
     const coord = new ChannelSessionCoordinator({
       liepinSessionPath: path.join(dir, 'fallback.json'),
       hrWorkspace,
+      sleep: async () => undefined,
       officialViewController: {
         setOfficialViewLocked: (_p, locked) => {
           viewLocked = locked
@@ -1170,6 +1171,7 @@ describe('Item #215: ChannelSessionCoordinator whoami single-flight, transport c
     const coord = new ChannelSessionCoordinator({
       liepinSessionPath: path.join(dir, 'lp-enter.json'),
       whoamiRetryDelayMs: 0,
+      sleep: async () => undefined,
       protocolClients: {
         liepin: { whoami: whoamiMock, quota: async () => okResult({}), abortActive: vi.fn() }
       }

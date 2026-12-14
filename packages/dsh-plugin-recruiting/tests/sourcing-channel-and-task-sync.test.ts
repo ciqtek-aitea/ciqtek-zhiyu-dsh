@@ -198,6 +198,7 @@ describe('Sourcing Channel Tagging, Unassigned Calibration & Task-Scoped Batch S
     })
 
     const coordinator = new ChannelSessionCoordinator({
+      sleep: async () => undefined,
       liepinSessionPath: path.join(dir, 'sessions', 'liepin.json'),
       platformStateRoot: path.join(dir, 'state'),
       hrWorkspace: dir,
@@ -281,6 +282,7 @@ describe('Sourcing Channel Tagging, Unassigned Calibration & Task-Scoped Batch S
     const talentPoolStore = new TalentPoolStore({ configStore })
     const captureBatchStore = new CaptureBatchStore({ configStore, talentPoolStore })
     const coordinator = new ChannelSessionCoordinator({
+      sleep: async () => undefined,
       liepinSessionPath: path.join(dir, 'sessions', 'liepin.json'),
       hrWorkspace: dir
     })
@@ -390,6 +392,7 @@ describe('Sourcing Channel Tagging, Unassigned Calibration & Task-Scoped Batch S
     })
 
     const coordinator = new ChannelSessionCoordinator({
+      sleep: async () => undefined,
       liepinSessionPath: path.join(dir, 'sessions', 'liepin.json'),
       platformSessionPaths: {
         zhilian: path.join(dir, 'sessions', 'zhilian.json')
@@ -698,6 +701,7 @@ describe('Sourcing Channel Tagging, Unassigned Calibration & Task-Scoped Batch S
     })
 
     const coordinator = new ChannelSessionCoordinator({
+      sleep: async () => undefined,
       liepinSessionPath: path.join(dir, 'sessions', 'liepin.json'),
       platformStateRoot: path.join(dir, 'state'),
       hrWorkspace: dir,

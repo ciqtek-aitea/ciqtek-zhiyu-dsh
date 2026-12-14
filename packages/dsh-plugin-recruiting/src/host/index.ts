@@ -111,6 +111,14 @@ export interface CreateRecruitingHostPluginOptions {
   incidentReporterOptions?: Partial<Omit<IncidentReporterOptions, 'configStore'>>
   /** Optional overrides for `SpecialistBlockerWatcher` (e.g. custom botsCacheDir/deliver callback in tests). */
   blockerWatcherOptions?: Partial<Omit<SpecialistBlockerWatcherOptions, 'configStore'>>
+  /** Optional handover cooldown override (`[minMs, maxMs]`, defaults to `[5000, 10000]` in production). */
+  handoverCooldownRangeMs?: readonly [number, number]
+  /** Optional post-clear risk-hold cooldown override (`[minMs, maxMs]`, defaults to `[15000, 30000]`). */
+  postClearCooldownRangeMs?: readonly [number, number]
+  /** Optional partition network disconnect hook (defaults to Electron `session.fromPartition(p).closeAllConnections()`). */
+  disconnectPartitionConnections?: (partition: string) => Promise<void | boolean> | void | boolean
+  /** Optional injectable sleep for deterministic unit tests. */
+  sleep?: (ms: number) => Promise<void>
 }
 
 export interface RecruitingHostPlugin {
@@ -196,6 +204,11 @@ export function createRecruitingHostPlugin(
     forbiddenRoots: options.forbiddenRoots,
     fetchImpl: options.fetchImpl,
     skip51jobTokenExchange: options.skip51jobTokenExchange,
+    handoverCooldownRangeMs:
+      options.handoverCooldownRangeMs ?? (options.cliExecutor ? [0, 0] : undefined),
+    postClearCooldownRangeMs: options.postClearCooldownRangeMs,
+    disconnectPartitionConnections: options.disconnectPartitionConnections,
+    sleep: options.sleep,
     onPlatformSessionPathUpdated: (platform, sessionPath) => {
       cliRunner.setPlatformSessionPath(platform, sessionPath)
     },
@@ -208,6 +221,10 @@ export function createRecruitingHostPlugin(
   })
   coordinator.setProtocolClientFactory((slot) =>
     createPlatformProtocolClient(cliRunner, slot.platform, slot)
+  )
+  // Item #290: Enforce 5~10s handover cooldown & 15~30s post-clear risk cooldown before any CLI packet
+  cliRunner.setBeforeExecuteSlotHook((_platform, slotKey) =>
+    coordinator.waitForSlotExecutionReady(slotKey)
   )
 
   const cliRuntimeManager = new CliRuntimeManager({

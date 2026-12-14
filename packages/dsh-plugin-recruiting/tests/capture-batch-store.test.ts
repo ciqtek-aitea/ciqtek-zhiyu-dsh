@@ -142,6 +142,7 @@ describe('CaptureBatchStore & Automatic Per-Turn Multi-Batch History', () => {
     })
 
     const coordinator = new ChannelSessionCoordinator({
+      sleep: async () => undefined,
       liepinSessionPath: path.join(dir, 'sessions', 'liepin.json'),
       hrWorkspace: dir,
       protocolClients: { liepin: cliRunner }
@@ -354,6 +355,7 @@ describe('CaptureBatchStore & Automatic Per-Turn Multi-Batch History', () => {
     const talentPoolStore = new TalentPoolStore({ configStore })
     const captureBatchStore = new CaptureBatchStore({ configStore, talentPoolStore })
     const coordinator = new ChannelSessionCoordinator({
+      sleep: async () => undefined,
       liepinSessionPath: path.join(dir, 'sessions', 'liepin.json'),
       hrWorkspace: dir
     })
@@ -602,6 +604,7 @@ describe('CaptureBatchStore & Automatic Per-Turn Multi-Batch History', () => {
     })
 
     const coordinator = new ChannelSessionCoordinator({
+      sleep: async () => undefined,
       liepinSessionPath: path.join(dir, 'sessions', 'liepin.json'),
       hrWorkspace: dir,
       protocolClients: { liepin: cliRunner }

@@ -30,6 +30,7 @@ import {
   type ChannelReconcileStaleLockResult,
   type ChannelSessionStatus,
   type ChannelSlotKey,
+  type ChannelUpstreamErrorDetails,
   type PlatformId,
   type StaleLockConfirmDisposition
 } from '../../shared/types.js'
@@ -74,6 +75,45 @@ import {
 /** Restrained cross-device & 24h-cooldown anti-risk reminder shown in ChannelBrowserTab banners and status tips. */
 export const ANTI_RISK_DEVICE_HYGIENE_NOTICE =
   '建议一机一号专用，切勿在多台电脑短时间切换同一招聘账号；若平台显示 24 小时限制请静待倒计时归零，切勿反复点重试。'
+
+const RISK_HOLD_CODE_RE =
+  /LIEPIN_REJECTED|LIEPIN_RISK_BLOCKED|LIEPIN_RATE_LIMITED|LIEPIN_FORBIDDEN_403|BOSS_RISK_CONFIRMATION_REQUIRED|BOSS_RATE_LIMITED|BOSS_PLATFORM_PAUSED|BOSS_ACCOUNT_RISK_PAUSED|ZHILIAN_RISK_BLOCKED|ZHILIAN_RATE_LIMITED|ZHILIAN_PLATFORM_PAUSED|FIFTYONEJOB_RISK_BLOCKED|FIFTYONEJOB_RATE_LIMITED|RISK_BLOCKED|RISK_VERIFICATION_REQUIRED|RATE_LIMITED|PLATFORM_STOPPED|PLATFORM_PAUSED/i
+
+const PROTECTIVE_COOLDOWN_CODE_RE =
+  /^(?:LIEPIN_SAFETY_BUDGET_REACHED|LIEPIN_TRANSPORT_COOLDOWN)$/i
+
+function isRiskHoldBannerStatus(status?: ChannelSessionStatus): boolean {
+  if (!status) return false
+  if (status.workspaceWarning?.isRiskHold === true) return true
+  if (status.interventionCode && RISK_HOLD_CODE_RE.test(status.interventionCode)) return true
+  if (status.workspaceWarning?.code && RISK_HOLD_CODE_RE.test(status.workspaceWarning.code)) {
+    return true
+  }
+  return false
+}
+
+function formatUpstreamDiagnosticChips(
+  details?: ChannelUpstreamErrorDetails | null
+): Array<{ label: string; value: string }> {
+  if (!details) return []
+  const chips: Array<{ label: string; value: string }> = []
+  if (typeof details.httpStatus === 'number') {
+    chips.push({ label: 'HTTP', value: String(details.httpStatus) })
+  }
+  if (details.endpoint) {
+    chips.push({ label: '端点', value: details.endpoint })
+  }
+  if (details.businessCode !== undefined && details.businessCode !== null && details.businessCode !== '') {
+    chips.push({ label: '业务码', value: String(details.businessCode) })
+  }
+  if (details.hasSecInterceptHeader === true) {
+    chips.push({ label: '安全拦截头', value: '命中' })
+  }
+  if (details.businessMsgSnippet) {
+    chips.push({ label: '上游提示', value: details.businessMsgSnippet })
+  }
+  return chips
+}
 
 export interface ChannelBrowserTabProps {
   apiClient: RecruitingApiClient
@@ -993,8 +1033,64 @@ export function ChannelBrowserTab({
   const hasMultipleSlotsOnActivePlatform = activePlatformSlots.length > 1
   const canManageAccounts = Boolean(apiClient.createChannelAccount)
 
+  // Item #290 P0-2: Physically evict locked slots from `visitedSlots` and sever partition sockets
+  // across ALL 4 platforms so ZERO `<webview>` stays mounted in the background while locked!
+  const lockedPartitionsRef = useRef<Map<ChannelSlotKey, string>>(new Map())
+
+  useEffect(() => {
+    setVisitedSlots((prev) => {
+      let changed = false
+      const next = new Set<ChannelSlotKey>()
+      for (const sk of prev) {
+        const st = slotStatusMap[sk]
+        if (isChannelLockedStatus(st)) {
+          changed = true
+        } else {
+          next.add(sk)
+        }
+      }
+      return changed ? next : prev
+    })
+
+    // Sync Electron partition lock + host `closeAllConnections()` per slot across all 4 platforms
+    const currentlyLocked = new Map<ChannelSlotKey, { platform: PlatformId; accountId: string; partition: string }>()
+    for (const st of Object.values(slotStatusMap)) {
+      if (!st || !isChannelLockedStatus(st)) continue
+      const accountId = st.slotId || DEFAULT_ACCOUNT_SLOT_ID
+      const sk = st.slotKey || makeChannelSlotKey(st.platform, accountId)
+      const part = st.partition || buildChannelSlotPartition(st.platform, accountId)
+      currentlyLocked.set(sk, { platform: st.platform, accountId, partition: part })
+    }
+
+    for (const [sk, info] of currentlyLocked.entries()) {
+      if (!lockedPartitionsRef.current.has(sk)) {
+        lockedPartitionsRef.current.set(sk, info.partition)
+        void browserBridge?.setPartitionLocked?.(info.partition, true)?.catch(() => undefined)
+        void apiClient
+          .disconnectChannelWebview?.(info.platform, info.accountId)
+          ?.catch(() => undefined)
+      }
+    }
+    for (const [sk, part] of [...lockedPartitionsRef.current.entries()]) {
+      if (!currentlyLocked.has(sk)) {
+        lockedPartitionsRef.current.delete(sk)
+        void browserBridge?.setPartitionLocked?.(part, false)?.catch(() => undefined)
+      }
+    }
+  }, [slotStatusMap, browserBridge, apiClient])
+
+  useEffect(() => {
+    const tracked = lockedPartitionsRef.current
+    return () => {
+      for (const part of tracked.values()) {
+        void browserBridge?.setPartitionLocked?.(part, false)?.catch(() => undefined)
+      }
+      tracked.clear()
+    }
+  }, [browserBridge])
+
   // Only mount a slot's `<webview>` once active, status has loaded, AND it is NOT locked by AI!
-  // If a slot was already mounted prior to locking, it stays in `visitedSlots` frozen behind z-30 overlay.
+  // Any slot that transitions to locked is physically unmounted above (0 background `<webview>`s).
   useEffect(() => {
     if (!isActive || !statusLoaded || activeIsAiLocked) return
     setVisitedSlots((prev) => {
@@ -1185,6 +1281,9 @@ export function ChannelBrowserTab({
   }
 
   const [clearingStop, setClearingStop] = useState(false)
+  const [riskUnlockConfirmedBySlot, setRiskUnlockConfirmedBySlot] = useState<
+    Record<string, boolean>
+  >({})
   const [reconcilingLock, setReconcilingLock] = useState(false)
   const [lockReconcileHints, setLockReconcileHints] = useState<Record<string, string | null>>({})
   const [lockReconcileResults, setLockReconcileResults] = useState<
@@ -1227,6 +1326,11 @@ export function ChannelBrowserTab({
 
   const handleClearPlatformStop = async () => {
     if (clearingStop || modeSwitching) return
+    const isRiskHold = isRiskHoldBannerStatus(activeStatus)
+    if (isRiskHold && !riskUnlockConfirmedBySlot[activeSlotKey]) {
+      setActionError('请先勾选确认您已在独立浏览器或官方 App 核验账号状态并等待冷却期。')
+      return
+    }
     setClearingStop(true)
     setActionError(null)
     try {
@@ -1247,6 +1351,7 @@ export function ChannelBrowserTab({
         })
         setSlotStatusMap((prev) => ({ ...prev, [activeSlotKey]: res.status }))
         setAutoSyncHints((prev) => ({ ...prev, [activeSlotKey]: null }))
+        setRiskUnlockConfirmedBySlot((prev) => ({ ...prev, [activeSlotKey]: false }))
         onChannelStatusChanged?.(res.status)
       } else if (snapshot) {
         const nextStatus =
@@ -1265,16 +1370,39 @@ export function ChannelBrowserTab({
 
   const handleResumeAfterIntervention = async () => {
     if (modeSwitching) return
+    const isRiskIntervention =
+      isRiskHoldBannerStatus(activeStatus) && !isAuthExpiredChannelStatus(activeStatus)
+    if (isRiskIntervention && !riskUnlockConfirmedBySlot[activeSlotKey]) {
+      setActionError('请先勾选确认您已在独立浏览器或官方 App 完成安全核验并等待冷却期。')
+      return
+    }
     setModeSwitching(true)
     setActionError(null)
     try {
       let snapshot: BrowserSessionSnapshot | undefined
       if (browserBridge?.readSessionSnapshot) {
-        const lease = leasesRef.current[activeSlotKey] || activeSlot.partition
-        snapshot = await browserBridge.readSessionSnapshot(
-          lease,
-          activeDescriptor.allowedDomains
-        )
+        try {
+          const lease = leasesRef.current[activeSlotKey] || activeSlot.partition
+          snapshot = await browserBridge.readSessionSnapshot(
+            lease,
+            activeDescriptor.allowedDomains
+          )
+        } catch {
+          snapshot = undefined
+        }
+      }
+      // Item #290 P1-2: For risk interventions (LIEPIN_REJECTED / LIEPIN_RISK_BLOCKED / etc.),
+      // clear the hold/stop ONLY and enter the 15~30s post-clear cooldown without slamming `whoami` or immediately entering AI mode!
+      if (isRiskIntervention && apiClient.clearChannelStop) {
+        const cleared = await apiClient.clearChannelStop(activePlatform, {
+          confirmVerified: true,
+          snapshot,
+          ...(activeAccountId !== DEFAULT_ACCOUNT_SLOT_ID ? { accountId: activeAccountId } : {})
+        })
+        setSlotStatusMap((prev) => ({ ...prev, [activeSlotKey]: cleared.status }))
+        setRiskUnlockConfirmedBySlot((prev) => ({ ...prev, [activeSlotKey]: false }))
+        onChannelStatusChanged?.(cleared.status)
+        return
       }
       const isStopPause =
         Boolean(activeStatus?.workspaceWarning?.canClearStop) ||
@@ -1795,75 +1923,143 @@ export function ChannelBrowserTab({
       )}
 
       {/* Risk / Auth Intervention Amber Bar */}
-      {activeStatus?.state === 'intervention_required' && (
-        <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-status-warning-border bg-status-warning-bg px-3 py-2 text-[11.5px] text-status-warning">
-          <div className="flex min-w-0 flex-1 items-start gap-2">
-            <ShieldAlert className="mt-0.5 h-4 w-4 shrink-0" />
-            <div className="min-w-0">
-              <div className="font-semibold">
-                AI 协议工具已自动暂停并解锁{activeDescriptor.label}
-                {hasMultipleSlotsOnActivePlatform ? ` · ${activeSlotDisplayName}` : ''}页 · 请人工完成验证或重登
-                {hasMultipleSlotsOnActivePlatform ? '（不影响同平台其他账号运行）' : ''}
-              </div>
-              <div className="mt-0.5 opacity-95">
-                {activeStatus.interventionReason ||
-                  `检测到${activeDescriptor.label}（${activeSlotDisplayName}）风控拦截或登录态失效，请在下方常驻页面处理完成后点击继续。`}
-              </div>
-              <div
-                data-testid={`${activePlatform}-risk-hygiene-notice`}
-                className="mt-1 text-[11px] opacity-90"
-              >
-                {ANTI_RISK_DEVICE_HYGIENE_NOTICE}
+      {activeStatus?.state === 'intervention_required' && (() => {
+        const isRiskIntervention =
+          isRiskHoldBannerStatus(activeStatus) && !isAuthExpiredChannelStatus(activeStatus)
+        const upstreamChips = formatUpstreamDiagnosticChips(activeStatus.interventionDetails)
+        const riskConfirmed = Boolean(riskUnlockConfirmedBySlot[activeSlotKey])
+        return (
+          <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-status-warning-border bg-status-warning-bg px-3 py-2 text-[11.5px] text-status-warning">
+            <div className="flex min-w-0 flex-1 items-start gap-2">
+              <ShieldAlert className="mt-0.5 h-4 w-4 shrink-0" />
+              <div className="min-w-0">
+                <div className="font-semibold">
+                  AI 协议工具已自动暂停并解锁{activeDescriptor.label}
+                  {hasMultipleSlotsOnActivePlatform ? ` · ${activeSlotDisplayName}` : ''}页 · 请人工完成验证或重登
+                  {hasMultipleSlotsOnActivePlatform ? '（不影响同平台其他账号运行）' : ''}
+                </div>
+                <div className="mt-0.5 opacity-95">
+                  {activeStatus.interventionReason ||
+                    `检测到${activeDescriptor.label}（${activeSlotDisplayName}）风控拦截或登录态失效，请在下方常驻页面处理完成后点击继续。`}
+                </div>
+                {upstreamChips.length > 0 && (
+                  <div
+                    data-testid={`${activePlatform}-upstream-risk-details`}
+                    className="mt-1 flex flex-wrap items-center gap-1.5 text-[10.5px]"
+                  >
+                    {upstreamChips.map((chip) => (
+                      <span
+                        key={chip.label}
+                        className="rounded border border-status-warning-border/70 bg-bg-canvas/70 px-1.5 py-0.5 font-mono text-text-primary"
+                      >
+                        {chip.label}: {chip.value}
+                      </span>
+                    ))}
+                  </div>
+                )}
+                <div
+                  data-testid={`${activePlatform}-risk-hygiene-notice`}
+                  className="mt-1 text-[11px] opacity-90"
+                >
+                  {ANTI_RISK_DEVICE_HYGIENE_NOTICE}
+                </div>
+                {isRiskIntervention && (
+                  <label className="mt-1.5 flex cursor-pointer items-center gap-1.5 text-[11px] font-medium text-text-primary">
+                    <input
+                      type="checkbox"
+                      data-testid={`${activePlatform}-risk-unlock-confirm-checkbox`}
+                      checked={riskConfirmed}
+                      onChange={(e) =>
+                        setRiskUnlockConfirmedBySlot((prev) => ({
+                          ...prev,
+                          [activeSlotKey]: e.target.checked
+                        }))
+                      }
+                      className="h-3.5 w-3.5 rounded border-status-warning-border accent-action-primary-bg"
+                    />
+                    <span>
+                      我已在独立浏览器或官方 App 核验账号状态、完成安全验证，并已等待充分冷却期（解除后不立即发包，进入 15~30s 静默冷静期）
+                    </span>
+                  </label>
+                )}
               </div>
             </div>
+            <div className="flex shrink-0 items-center gap-1.5">
+              {apiClient.reconcileStaleLock &&
+                /WRITE_LOCK_PRESENT|UNRESOLVED_REQUESTS|UNRESOLVED_REQUEST_INTENT|ACCOUNT_LOCK_PRESENT|ACCOUNT_LOCK_UNRESOLVED|ACCOUNT_ACTION_UNRESOLVED|STALE_WRITE_LOCK|EXTERNAL_ACTION_UNKNOWN/i.test(
+                  activeStatus.interventionCode || ''
+                ) && (
+                  <button
+                    type="button"
+                    data-testid={`${activePlatform}-reconcile-stale-lock-btn`}
+                    disabled={reconcilingLock || modeSwitching}
+                    onClick={() => void handleReconcileStaleLock()}
+                    className="inline-flex h-[26px] shrink-0 items-center gap-1 rounded-md border border-status-warning-border bg-bg-canvas px-2.5 text-[11.5px] font-medium text-text-primary hover:bg-bg-hover disabled:opacity-50"
+                  >
+                    <RefreshCw className={`h-3 w-3 ${reconcilingLock ? 'animate-spin' : ''}`} />
+                    <span>{reconcilingLock ? '正在核对残留锁…' : '核对并安全清理残留锁'}</span>
+                  </button>
+                )}
+              <button
+                type="button"
+                data-testid={`${activePlatform}-intervention-resume-btn`}
+                disabled={modeSwitching || (isRiskIntervention && !riskConfirmed)}
+                onClick={() => void handleResumeAfterIntervention()}
+                className="inline-flex h-[26px] shrink-0 items-center gap-1 rounded-md bg-action-primary-bg px-2.5 text-[11.5px] font-medium text-action-primary-text hover:bg-action-primary-hover disabled:opacity-50"
+              >
+                <Sparkles className="h-3 w-3" />
+                <span>
+                  {isRiskIntervention ? '已独立核验并等待冷却，确认解除暂停' : '处理完成，继续 AI'}
+                </span>
+              </button>
+            </div>
           </div>
-          <div className="flex shrink-0 items-center gap-1.5">
-            {apiClient.reconcileStaleLock &&
-              /WRITE_LOCK_PRESENT|UNRESOLVED_REQUESTS|UNRESOLVED_REQUEST_INTENT|ACCOUNT_LOCK_PRESENT|ACCOUNT_LOCK_UNRESOLVED|ACCOUNT_ACTION_UNRESOLVED|STALE_WRITE_LOCK|EXTERNAL_ACTION_UNKNOWN/i.test(
-                activeStatus.interventionCode || ''
-              ) && (
-                <button
-                  type="button"
-                  data-testid={`${activePlatform}-reconcile-stale-lock-btn`}
-                  disabled={reconcilingLock || modeSwitching}
-                  onClick={() => void handleReconcileStaleLock()}
-                  className="inline-flex h-[26px] shrink-0 items-center gap-1 rounded-md border border-status-warning-border bg-bg-canvas px-2.5 text-[11.5px] font-medium text-text-primary hover:bg-bg-hover disabled:opacity-50"
-                >
-                  <RefreshCw className={`h-3 w-3 ${reconcilingLock ? 'animate-spin' : ''}`} />
-                  <span>{reconcilingLock ? '正在核对残留锁…' : '核对并安全清理残留锁'}</span>
-                </button>
-              )}
-            <button
-              type="button"
-              onClick={() => void handleResumeAfterIntervention()}
-              className="inline-flex h-[26px] shrink-0 items-center gap-1 rounded-md bg-action-primary-bg px-2.5 text-[11.5px] font-medium text-action-primary-text hover:bg-action-primary-hover"
-            >
-              <Sparkles className="h-3 w-3" />
-              <span>处理完成，继续 AI</span>
-            </button>
-          </div>
-        </div>
-      )}
+        )
+      })()}
 
-      {/* Non-Risk Workspace / Config / Platform-Stop / Write-Lock Notice Bar */}
+      {/* Post-Clear Risk Cooldown Notice Bar (15~30s silent cooldown after clearing a risk hold) */}
+      {activeStatus?.state !== 'intervention_required' &&
+        activeStatus?.postClearCooldownUntil &&
+        Date.parse(activeStatus.postClearCooldownUntil) > nowMs && (
+          <div
+            data-testid={`${activePlatform}-post-clear-cooldown-banner`}
+            className="flex shrink-0 items-center gap-2 border-b border-border-default bg-bg-subtle px-3 py-1.5 text-[11.5px] text-text-secondary"
+          >
+            <Info className="h-3.5 w-3.5 shrink-0 text-accent-ai" />
+            <span>
+              风险暂停已解除，当前正处于防撞墙静默冷静期（至 {activeStatus.postClearCooldownUntil}），期间不自动发送 whoami/探活请求，冷静期结束后即可恢复正常操作。
+            </span>
+          </div>
+        )}
+
+      {/* Non-Risk Workspace / Config / Protective Cooldown / Platform-Stop / Write-Lock Notice Bar */}
       {activeStatus?.state !== 'intervention_required' && activeStatus?.workspaceWarning && (() => {
         const warn = activeStatus.workspaceWarning
+        const isProtectiveCooldown =
+          Boolean(warn.isProtectiveCooldown) || PROTECTIVE_COOLDOWN_CODE_RE.test(warn.code)
         const isStopPause =
-          Boolean(warn.canClearStop) ||
-          /PLATFORM_(?:PAUSED|STOPPED)|ACCOUNT_ON_HOLD|WORKSPACE_ON_HOLD/i.test(warn.code)
+          !isProtectiveCooldown &&
+          (Boolean(warn.canClearStop) ||
+            /PLATFORM_(?:PAUSED|STOPPED)|ACCOUNT_ON_HOLD|WORKSPACE_ON_HOLD/i.test(warn.code))
+        const isRiskHoldStop = isStopPause && isRiskHoldBannerStatus(activeStatus)
+        const riskConfirmed = Boolean(riskUnlockConfirmedBySlot[activeSlotKey])
+        const upstreamChips = formatUpstreamDiagnosticChips(warn.upstreamDetails)
         const isWriteLockWarning =
-          Boolean(warn.canReconcileStaleLock) ||
-          /WRITE_LOCK_PRESENT|UNRESOLVED_REQUESTS|UNRESOLVED_REQUEST_INTENT|ACCOUNT_LOCK_PRESENT|ACCOUNT_LOCK_UNRESOLVED|ACCOUNT_ACTION_UNRESOLVED|STALE_WRITE_LOCK|EXTERNAL_ACTION_UNKNOWN/i.test(
-            warn.code
-          )
+          !isProtectiveCooldown &&
+          (Boolean(warn.canReconcileStaleLock) ||
+            /WRITE_LOCK_PRESENT|UNRESOLVED_REQUESTS|UNRESOLVED_REQUEST_INTENT|ACCOUNT_LOCK_PRESENT|ACCOUNT_LOCK_UNRESOLVED|ACCOUNT_ACTION_UNRESOLVED|STALE_WRITE_LOCK|EXTERNAL_ACTION_UNKNOWN/i.test(
+              warn.code
+            ))
         return (
           <div
             data-testid={
-              isStopPause
-                ? `${activePlatform}-stop-pause-banner`
-                : isWriteLockWarning
-                  ? `${activePlatform}-stale-lock-banner`
-                  : undefined
+              isProtectiveCooldown
+                ? `${activePlatform}-protective-cooldown-banner`
+                : isStopPause
+                  ? `${activePlatform}-stop-pause-banner`
+                  : isWriteLockWarning
+                    ? `${activePlatform}-stale-lock-banner`
+                    : undefined
             }
             className={`flex shrink-0 items-center justify-between gap-3 border-b px-3 py-2 text-[11.5px] ${
               isStopPause || isWriteLockWarning
@@ -1879,22 +2075,43 @@ export function ChannelBrowserTab({
               )}
               <div className="min-w-0 flex-1">
                 <div className="font-medium text-text-primary">
-                  {isStopPause
+                  {isProtectiveCooldown
                     ? `${activeDescriptor.label}${
                         hasMultipleSlotsOnActivePlatform ? ` · ${activeSlotDisplayName}` : ''
-                      }安全暂停保护（已暂停自动访问${
-                        hasMultipleSlotsOnActivePlatform ? '，不影响同平台其他账号运行' : ''
-                      }）`
-                    : isWriteLockWarning
+                      }防封安全限流 / 冷静保护（${warn.code}）`
+                    : isStopPause
                       ? `${activeDescriptor.label}${
                           hasMultipleSlotsOnActivePlatform ? ` · ${activeSlotDisplayName}` : ''
-                        }写锁保护提示（${warn.code}）`
-                      : `工作区配置提示（${warn.code}）`}
+                        }安全暂停保护（已暂停自动访问${
+                          hasMultipleSlotsOnActivePlatform ? '，不影响同平台其他账号运行' : ''
+                        }）`
+                      : isWriteLockWarning
+                        ? `${activeDescriptor.label}${
+                            hasMultipleSlotsOnActivePlatform ? ` · ${activeSlotDisplayName}` : ''
+                          }写锁保护提示（${warn.code}）`
+                        : `工作区配置提示（${warn.code}）`}
                 </div>
                 <div>{warn.message}</div>
+                {upstreamChips.length > 0 && (
+                  <div
+                    data-testid={`${activePlatform}-upstream-risk-details`}
+                    className="mt-1 flex flex-wrap items-center gap-1.5 text-[10.5px]"
+                  >
+                    {upstreamChips.map((chip) => (
+                      <span
+                        key={chip.label}
+                        className="rounded border border-status-warning-border/70 bg-bg-canvas/70 px-1.5 py-0.5 font-mono text-text-primary"
+                      >
+                        {chip.label}: {chip.value}
+                      </span>
+                    ))}
+                  </div>
+                )}
                 {warn.remediation && (
                   <div className="mt-0.5 text-[11px] text-text-muted">
-                    {isStopPause || isWriteLockWarning ? warn.remediation : `建议：${warn.remediation}`}
+                    {isProtectiveCooldown || isStopPause || isWriteLockWarning
+                      ? warn.remediation
+                      : `建议：${warn.remediation}`}
                   </div>
                 )}
                 {isStopPause && (
@@ -1905,19 +2122,42 @@ export function ChannelBrowserTab({
                     {ANTI_RISK_DEVICE_HYGIENE_NOTICE}
                   </div>
                 )}
+                {isRiskHoldStop && (
+                  <label className="mt-1.5 flex cursor-pointer items-center gap-1.5 text-[11px] font-medium text-text-primary">
+                    <input
+                      type="checkbox"
+                      data-testid={`${activePlatform}-risk-unlock-confirm-checkbox`}
+                      checked={riskConfirmed}
+                      onChange={(e) =>
+                        setRiskUnlockConfirmedBySlot((prev) => ({
+                          ...prev,
+                          [activeSlotKey]: e.target.checked
+                        }))
+                      }
+                      className="h-3.5 w-3.5 rounded border-status-warning-border accent-action-primary-bg"
+                    />
+                    <span>
+                      我已在独立浏览器或官方 App 核验账号状态、完成安全验证并等待冷却期（解除后进入 15~30s 静默冷静期，不立即发包）
+                    </span>
+                  </label>
+                )}
               </div>
             </div>
             {isStopPause && (
               <button
                 type="button"
                 data-testid={`${activePlatform}-clear-stop-btn`}
-                disabled={clearingStop || modeSwitching}
+                disabled={clearingStop || modeSwitching || (isRiskHoldStop && !riskConfirmed)}
                 onClick={() => void handleClearPlatformStop()}
                 className="inline-flex h-[28px] shrink-0 items-center gap-1.5 rounded-md bg-action-primary-bg px-3 text-[11.5px] font-medium text-action-primary-text hover:bg-action-primary-hover disabled:opacity-50"
               >
                 <RefreshCw className={`h-3 w-3 ${clearingStop ? 'animate-spin' : ''}`} />
                 <span>
-                  {clearingStop ? '正在恢复并核验…' : '已确认账号正常，解除暂停并重试'}
+                  {clearingStop
+                    ? '正在归档并解除…'
+                    : isRiskHoldStop
+                      ? '已独立核验并等待冷却，确认解除暂停'
+                      : '已确认账号正常，解除暂停'}
                 </span>
               </button>
             )}
@@ -2123,12 +2363,12 @@ export function ChannelBrowserTab({
         </div>
       )}
 
-      {/* Persistent Webview Stack (Lazy-Mounted per slotKey ONLY when unlocked; non-collapsed keepalive across account switches!) */}
+      {/* Persistent Webview Stack (Physically unmounts locked slots across ALL 4 platforms -> 0 background <webview> traffic!) */}
       <div className="relative min-h-0 flex-1 overflow-hidden">
         {visibleDescriptors.flatMap((ch) =>
           getPlatformSlots(ch.platform).map((slot) => {
-            if (!visitedSlots.has(slot.slotKey)) return null
             const st = slotStatusMap[slot.slotKey] ?? slot.status
+            if (!visitedSlots.has(slot.slotKey) || isSlotLocked(st)) return null
             return (
               <PersistentChannelWebviewPane
                 key={slot.slotKey}
@@ -2139,7 +2379,7 @@ export function ChannelBrowserTab({
                 partition={slot.partition}
                 visible={activePlatform === ch.platform && activeAccountId === slot.accountId}
                 status={st}
-                isAiLocked={isSlotLocked(st)}
+                isAiLocked={false}
                 zoomFactor={zoomByPlatform[ch.platform]}
                 modeSwitching={modeSwitching}
                 nowMs={nowMs}
@@ -2154,7 +2394,7 @@ export function ChannelBrowserTab({
           })
         )}
 
-        {!visitedSlots.has(activeSlotKey) && activeIsAiLocked && (
+        {activeIsAiLocked && (
           <div
             data-testid={
               activeAccountId === DEFAULT_ACCOUNT_SLOT_ID
@@ -2178,7 +2418,7 @@ export function ChannelBrowserTab({
                   </span>
                 </div>
                 <p className="text-[12px] leading-relaxed text-text-secondary">
-                  AI 会话正在执行任务并托管当前账号，当前已禁止打开或跳转页面，会话结束后自动恢复
+                  为彻底杜绝同 Cookie 双端并发风控，当前槽位内置浏览器已物理卸载并断开连接；会话结束后点击「立即人工接管」或恢复人工态即可按需重新加载
                   {hasMultipleSlotsOnActivePlatform ? '（可切至上方其他账号继续正常操作）' : ''}。
                 </p>
               </div>

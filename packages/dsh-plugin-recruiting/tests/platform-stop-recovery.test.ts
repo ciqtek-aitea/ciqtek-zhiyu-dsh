@@ -210,8 +210,10 @@ describe('platform-stop HR zero-terminal self-healing & one-click recovery', () 
     )
     expect(await inspectPlatformStopFile('zhilian', stateRoot)).not.toBeNull()
     expect(pausedStatus.workspaceWarning?.canClearStop).toBe(true)
+    expect(pausedStatus.workspaceWarning?.isRiskHold).toBe(true)
     expect(pausedStatus.workspaceWarning?.message).toContain('安全暂停保护')
-    expect(pausedStatus.workspaceWarning?.remediation).toContain('解除暂停并重试')
+    expect(pausedStatus.workspaceWarning?.remediation).toContain('解除暂停')
+    expect(pausedStatus.workspaceWarning?.remediation).not.toContain('一键恢复')
 
     // Friendly pill display hides raw ZHILIAN_PLATFORM_PAUSED jargon
     const pill = formatChannelSyncStatus('zhilian', pausedStatus, false, null)
@@ -247,14 +249,21 @@ describe('platform-stop HR zero-terminal self-healing & one-click recovery', () 
     expect(recovered.status).toBe(200)
     const body = recovered.body as {
       ok: boolean
-      data: { archived: boolean; archivedPath: string | null; status: { state: string; workspaceWarning: unknown; accountName: string } }
+      data: {
+        archived: boolean
+        archivedPath: string | null
+        postClearCooldownUntil?: string | null
+        status: { state: string; workspaceWarning: unknown; postClearCooldownUntil?: string | null }
+      }
     }
     expect(body.ok).toBe(true)
     expect(body.data.archived).toBe(true)
     expect(body.data.archivedPath).toContain('hr-ui-confirmed')
     expect(body.data.status.state).toBe('human_gui')
     expect(body.data.status.workspaceWarning).toBeNull()
-    expect(body.data.status.accountName).toBe('朱鹏')
+    // Item #290: Clearing a risk stop enforces 15~30s postClearCooldownUntil without slamming whoami immediately!
+    expect(body.data.postClearCooldownUntil).toBeTruthy()
+    expect(body.data.status.postClearCooldownUntil).toBeTruthy()
     expect(await inspectPlatformStopFile('zhilian', stateRoot)).toBeNull()
   })
 

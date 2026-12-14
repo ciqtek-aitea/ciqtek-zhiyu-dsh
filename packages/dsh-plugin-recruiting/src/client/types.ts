@@ -292,6 +292,15 @@ export interface RecruitingApiClient {
     status: ChannelSessionStatus
     archived: boolean
     archivedPath: string | null
+    postClearCooldownUntil?: string | null
+  }>
+  disconnectChannelWebview?: (
+    platform: PlatformId,
+    accountId?: string
+  ) => Promise<{
+    partition: string
+    disconnected: boolean
+    mode?: 'injected' | 'electron_session' | 'noop'
   }>
   reconcileStaleLock?: (
     platform: PlatformId,
@@ -561,12 +570,26 @@ export function createFetchRecruitingApiClient(
         status: ChannelSessionStatus
         archived: boolean
         archivedPath: string | null
+        postClearCooldownUntil?: string | null
       }>(
         fetchImpl,
         `${prefix}/api/recruiting/channels/${encodeURIComponent(platform)}/clear-stop`,
         {
           method: 'POST',
           body: JSON.stringify({ confirmVerified: true, ...options })
+        }
+      ),
+    disconnectChannelWebview: (platform, accountId) =>
+      fetchJsonEnvelope<{
+        partition: string
+        disconnected: boolean
+        mode?: 'injected' | 'electron_session' | 'noop'
+      }>(
+        fetchImpl,
+        `${prefix}/api/recruiting/channels/${encodeURIComponent(platform)}/disconnect-webview`,
+        {
+          method: 'POST',
+          body: JSON.stringify(accountId && accountId !== 'default' ? { accountId } : {})
         }
       ),
     reconcileStaleLock: (platform, options = {}) =>

@@ -330,6 +330,20 @@ export function formatChannelSyncStatus(
     }
   }
   if (status?.workspaceWarning) {
+    const isProtectiveCooldown =
+      Boolean(status.workspaceWarning.isProtectiveCooldown) ||
+      /^(?:LIEPIN_SAFETY_BUDGET_REACHED|LIEPIN_TRANSPORT_COOLDOWN)$/i.test(
+        status.workspaceWarning.code
+      )
+    if (isProtectiveCooldown) {
+      const until = status.workspaceWarning.cooldownUntil || status.safetyCooldownUntil
+      const text = until ? `防封冷静保护中 · 至 ${until}` : '防封冷静保护中'
+      return {
+        synced: false,
+        text,
+        title: status.workspaceWarning.message || text
+      }
+    }
     const isStopPause =
       Boolean(status.workspaceWarning.canClearStop) ||
       /PLATFORM_(?:PAUSED|STOPPED)|ACCOUNT_ON_HOLD|WORKSPACE_ON_HOLD/i.test(

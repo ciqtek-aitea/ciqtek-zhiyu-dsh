@@ -234,6 +234,7 @@ describe('Item #223 North-Star Simplified Design (3 Pillars)', () => {
     })
 
     const coordinator = new ChannelSessionCoordinator({
+      sleep: async () => undefined,
       liepinSessionPath: path.join(dir, 'sessions', 'liepin.json'),
       platformStateRoot: path.join(dir, 'state'),
       hrWorkspace: dir,

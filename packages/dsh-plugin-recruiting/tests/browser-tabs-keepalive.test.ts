@@ -1156,15 +1156,15 @@ describe('EmbeddedRecruitingSuiteOverlay & 6-tab keep-alive / URL memory / Home 
     expect(loadRememberedBrowserUrl('boss')).toBeNull()
     expect(bossWv.loadURL).toHaveBeenLastCalledWith('https://www.zhipin.com/web/chat/recommend')
 
-    // Emit SSE ai_running -> Home button disables AND webview gets pointer-events: none + inert
+    // Emit SSE ai_running -> Home button disables AND <webview> is PHYSICALLY unmounted (Item #290 P0-2)!
     const bossSse = FakeEventSource.instances[FakeEventSource.instances.length - 1]
     await act(async () => {
       bossSse.emit('status', makeChannelStatus('boss', { state: 'ai_running', officialViewLocked: true }))
       await flushMicrotasks()
     })
     expect(mountContainer!.querySelector('[data-testid="boss-home-btn"]')!.disabled).toBe(true)
-    expect(bossWv.style.pointerEvents).toBe('none')
-    expect(bossWv.hasAttribute('inert')).toBe(true)
+    expect(mountContainer!.querySelector('webview')).toBeNull()
+    expect(mountContainer!.querySelector('[data-testid="boss-locked-unmounted-card"]')).not.toBeNull()
   })
 
   it('pauses non-essential polling when isActive=false while keeping SSE AI mutex lock & status dot callbacks live', async () => {
@@ -1219,7 +1219,7 @@ describe('EmbeddedRecruitingSuiteOverlay & 6-tab keep-alive / URL memory / Home 
     })
     expect(getChannels.mock.calls.length).toBe(callsWhileInactiveStart)
 
-    // Even while inactive, SSE AI lock event MUST STILL lock the hidden webview & update status callback!
+    // Even while inactive, SSE AI lock event MUST physically unmount the hidden webview & update status callback!
     const sse = FakeEventSource.instances[FakeEventSource.instances.length - 1]
     await act(async () => {
       sse.emit(
@@ -1228,8 +1228,7 @@ describe('EmbeddedRecruitingSuiteOverlay & 6-tab keep-alive / URL memory / Home 
       )
       await flushMicrotasks()
     })
-    expect(wv.style.pointerEvents).toBe('none')
-    expect(wv.hasAttribute('inert')).toBe(true)
+    expect(mountContainer!.querySelector('webview')).toBeNull()
     expect(onChannelStatusChanged).toHaveBeenCalledWith(
       expect.objectContaining({ platform: 'liepin', state: 'ai_running' })
     )
@@ -1629,16 +1628,19 @@ describe('EmbeddedRecruitingSuiteOverlay & 6-tab keep-alive / URL memory / Home 
       await flushMicrotasks()
     })
 
-    // Active pane is slot-2 -> no lock overlay on slot-2!
-    expect(mountContainer!.querySelector('[data-testid="boss:slot-2-ai-lock-overlay"]')).toBeNull()
+    // Active pane is slot-2 -> slot-2 stays mounted & unlocked, while locked boss:default is physically unmounted!
+    expect(mountContainer!.querySelector('[data-testid="boss:slot-2-locked-unmounted-card"]')).toBeNull()
+    const liveWebviews = mountContainer!.querySelectorAll('webview')
+    expect(liveWebviews).toHaveLength(1)
+    expect(liveWebviews[0]?.getAttribute('partition')).toBe('persist:dsh-recruit-boss-slot-2')
 
-    // Switch back to default -> default pane displays lock overlay while slot-2 stays mounted in background
+    // Switch back to default -> default pane displays unmounted lock card while unlocked slot-2 stays mounted in background
     await act(async () => {
       pill1!.dispatchEvent(new FakeEvent('click', { bubbles: true }))
       await flushMicrotasks()
     })
-    expect(mountContainer!.querySelector('[data-testid="boss-ai-lock-overlay"]')).not.toBeNull()
-    expect(fakeWin.document.createdWebviews).toHaveLength(2)
+    expect(mountContainer!.querySelector('[data-testid="boss-locked-unmounted-card"]')).not.toBeNull()
+    expect(mountContainer!.querySelectorAll('webview')).toHaveLength(1)
 
     // 4. Switch to unlocked slot-2, click remove -> confirmation modal -> confirm removes slot & calls clearPartition
     await act(async () => {
@@ -1663,5 +1665,139 @@ describe('EmbeddedRecruitingSuiteOverlay & 6-tab keep-alive / URL memory / Home 
     })
     expect(deleteChannelAccount).toHaveBeenCalledWith('boss', 'slot-2')
     expect(clearPartition).toHaveBeenCalledWith('persist:dsh-recruit-boss-slot-2')
+  })
+
+  it('Item #290: physically unmounts <webview> (0 mounted) and calls disconnectChannelWebview + setPartitionLocked on lock across ALL 4 platforms, surfaces upstream risk details & requires explicit checkbox confirmation before unlocking', async () => {
+    const platforms: PlatformId[] = ['boss', 'liepin', 'zhilian', '51job']
+    for (const platform of platforms) {
+      const disconnectChannelWebview = vi.fn(async () => ({
+        partition: `persist:dsh-recruit-${platform}`,
+        disconnected: true
+      }))
+      const clearChannelStop = vi.fn(async () => ({
+        status: makeChannelStatus(platform, {
+          state: 'human_gui',
+          postClearCooldownUntil: '2099-01-01T00:00:30.000Z'
+        }),
+        archived: true,
+        archivedPath: '/tmp/archived.json',
+        postClearCooldownUntil: '2099-01-01T00:00:30.000Z'
+      }))
+      const { apiClient } = createMockApiClient()
+      apiClient.disconnectChannelWebview = disconnectChannelWebview
+      apiClient.clearChannelStop = clearChannelStop
+      const { bridge } = createMockBrowserBridge()
+      const setPartitionLocked = vi.fn(async () => undefined)
+      bridge.setPartitionLocked = setPartitionLocked
+
+      if (root) {
+        await act(async () => {
+          root!.unmount()
+        })
+        root = null
+      }
+      await act(async () => {
+        root = createRoot(mountContainer as unknown as Element)
+        root.render(
+          createElement(ChannelBrowserTab, {
+            apiClient,
+            browserBridge: bridge,
+            isActive: true,
+            singlePlatform: platform
+          })
+        )
+        await flushMicrotasks()
+      })
+
+      // 1. Unlocked -> exactly 1 <webview> mounted
+      expect(mountContainer!.querySelectorAll('webview')).toHaveLength(1)
+
+      // 2. Emit SSE ai_running -> IMMEDIATELY 0 <webview> elements in DOM + disconnectChannelWebview + setPartitionLocked(true)!
+      const es = FakeEventSource.instances[FakeEventSource.instances.length - 1]!
+      await act(async () => {
+        es.emit(
+          'status',
+          makeChannelStatus(platform, { state: 'ai_running', officialViewLocked: true })
+        )
+        await flushMicrotasks()
+      })
+      expect(mountContainer!.querySelectorAll('webview')).toHaveLength(0)
+      expect(
+        mountContainer!.querySelector(`[data-testid="${platform}-locked-unmounted-card"]`)
+      ).not.toBeNull()
+      expect(disconnectChannelWebview).toHaveBeenCalledWith(platform, 'default')
+      expect(setPartitionLocked).toHaveBeenCalledWith(`persist:dsh-recruit-${platform}`, true)
+
+      // 3. Emit SSE human_gui unlock -> re-mounts <webview> and releases partition lock
+      await act(async () => {
+        es.emit(
+          'status',
+          makeChannelStatus(platform, { state: 'human_gui', officialViewLocked: false })
+        )
+        await flushMicrotasks()
+      })
+      expect(mountContainer!.querySelectorAll('webview')).toHaveLength(1)
+      expect(setPartitionLocked).toHaveBeenCalledWith(`persist:dsh-recruit-${platform}`, false)
+
+      // 4. For Liepin, also verify LIEPIN_REJECTED upstream risk details + human confirmation checkbox + protective cooldown banner
+      if (platform === 'liepin') {
+        await act(async () => {
+          es.emit(
+            'status',
+            makeChannelStatus('liepin', {
+              state: 'intervention_required',
+              interventionKind: 'risk_or_auth',
+              interventionCode: 'LIEPIN_REJECTED',
+              interventionReason: '检测到猎聘疑似风控/安全拒绝（LIEPIN_REJECTED）',
+              interventionDetails: {
+                httpStatus: 403,
+                endpoint: 'api/com.liepin.rpo.resume',
+                businessCode: 'SEC_40301',
+                businessMsgSnippet: '访问受限请验证',
+                hasSecInterceptHeader: true
+              }
+            })
+          )
+          await flushMicrotasks()
+        })
+        const diagStrip = mountContainer!.querySelector('[data-testid="liepin-upstream-risk-details"]')
+        expect(diagStrip).not.toBeNull()
+        expect(diagStrip?.textContent).toContain('HTTP: 403')
+        expect(diagStrip?.textContent).toContain('api/com.liepin.rpo.resume')
+        expect(diagStrip?.textContent).toContain('SEC_40301')
+        expect(diagStrip?.textContent).toContain('访问受限请验证')
+
+        // Button MUST be disabled until HR explicitly checks the human-verified confirmation checkbox!
+        const resumeBtn = mountContainer!.querySelector(
+          '[data-testid="liepin-intervention-resume-btn"]'
+        ) as FakeElement | null
+        const checkbox = mountContainer!.querySelector(
+          '[data-testid="liepin-risk-unlock-confirm-checkbox"]'
+        ) as FakeElement | null
+        expect(resumeBtn?.disabled).toBe(true)
+        expect(checkbox).not.toBeNull()
+
+        // Protective cooldown banner (LIEPIN_SAFETY_BUDGET_REACHED) has NO clear-stop button!
+        await act(async () => {
+          es.emit(
+            'status',
+            makeChannelStatus('liepin', {
+              state: 'human_gui',
+              workspaceWarning: {
+                code: 'LIEPIN_SAFETY_BUDGET_REACHED',
+                message: '已触发防封安全限流保护，自动暂停至 2026-12-14T20:00:00+08:00',
+                isProtectiveCooldown: true,
+                cooldownUntil: '2026-12-14T20:00:00+08:00'
+              }
+            })
+          )
+          await flushMicrotasks()
+        })
+        expect(
+          mountContainer!.querySelector('[data-testid="liepin-protective-cooldown-banner"]')
+        ).not.toBeNull()
+        expect(mountContainer!.querySelector('[data-testid="liepin-clear-stop-btn"]')).toBeNull()
+      }
+    }
   })
 })

@@ -278,6 +278,7 @@ describe('Shell Resume Ingestor, Native Inbox/Import Tools & DSH Auto-Ingest Hoo
 
     // Verify POST /api/recruiting/talent-pool/sync runs discovery cleanly
     const coordinator = new ChannelSessionCoordinator({
+      sleep: async () => undefined,
       liepinSessionPath: path.join(dir, 'liepin.json'),
       hrWorkspace: path.join(dir, 'workbench')
     })
@@ -356,6 +357,7 @@ describe('Shell Resume Ingestor, Native Inbox/Import Tools & DSH Auto-Ingest Hoo
     })
 
     const coordinator = new ChannelSessionCoordinator({
+      sleep: async () => undefined,
       liepinSessionPath: path.join(dir, 'liepin.json'),
       platformSessionPaths: { zhilian: path.join(dir, 'zhilian.json') },
       hrWorkspace: path.join(dir, 'workbench'),
