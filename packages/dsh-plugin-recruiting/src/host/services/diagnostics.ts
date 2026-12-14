@@ -8,6 +8,7 @@ import type { ConfigStore } from './config-store.js'
 import {
   formatLockTelemetrySummary,
   inspectSlotLocksAndIntents,
+  isSelfHealingPacingLockReport,
   isWriteLockErrorCode
 } from './lock-inspector.js'
 import {
@@ -150,7 +151,12 @@ export async function runRecruitingDiagnostics(
       const lockOrStopDoctorIssue =
         doctorIssues.find(
           (i) =>
-            isWriteLockErrorCode(i.code, i.message) ||
+            (isWriteLockErrorCode(i.code, i.message) &&
+              !(
+                !staleLock &&
+                !unresolvedIntent &&
+                isSelfHealingPacingLockReport(i.code, i.message)
+              )) ||
             /PLATFORM_STOPPED|PLATFORM_PAUSED|ACCOUNT_ON_HOLD/i.test(i.code)
         ) ?? null
       const doctorPlatformStop = doctorRes?.data?.platformStop?.present

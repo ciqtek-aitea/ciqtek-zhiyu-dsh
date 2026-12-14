@@ -8,6 +8,7 @@ import { ConfigStore } from '../src/host/services/config-store.js'
 import { runRecruitingDiagnostics } from '../src/host/services/diagnostics.js'
 import { classifyToolOrCliFault } from '../src/host/services/incident-reporter.js'
 import {
+  AUTO_MARK_READ_PACING_MAX_TIMEOUT_MS,
   DEFAULT_AUTO_MARK_READ_TIMEOUT_MS,
   LIEPIN_AUTO_MARK_READ_MAX_TIMEOUT_MS,
   NodeCliRunner,
@@ -143,12 +144,13 @@ describe('Item #274 Phase 2B: autoMarkRead hardening, lock telemetry, watcher & 
       expect((r2.data?.autoMarkRead as AutoMarkReadOutcome).ok).toBe(false)
       expect((r3.data?.autoMarkRead as AutoMarkReadOutcome).ok).toBe(false)
 
-      // Every autoMarkRead subprocess was strictly capped at 25_000ms (never 180_000ms or 300_000ms!)
+      // Every autoMarkRead subprocess keeps 25_000ms stall baseline while allowing pacing progress
+      // heartbeats up to 90_000ms (never 180_000ms or 300_000ms static floors!)
       const bossMarkCalls = recordedCalls.filter((c) => c.platform === 'boss' && c.subcommand === 'mark-read')
       expect(bossMarkCalls).toHaveLength(3)
       for (const mc of bossMarkCalls) {
         expect(mc.timeoutMs).toBe(DEFAULT_AUTO_MARK_READ_TIMEOUT_MS)
-        expect(mc.maxTimeoutMs).toBe(DEFAULT_AUTO_MARK_READ_TIMEOUT_MS)
+        expect(mc.maxTimeoutMs).toBe(AUTO_MARK_READ_PACING_MAX_TIMEOUT_MS)
       }
 
       // Observer saw isAutoMarkRead: true and blocker watcher raised ZERO alerts!
@@ -180,7 +182,7 @@ describe('Item #274 Phase 2B: autoMarkRead hardening, lock telemetry, watcher & 
       expect(lpMark?.timeoutMs).toBe(25_000)
       expect(lpMark?.maxTimeoutMs).toBe(LIEPIN_AUTO_MARK_READ_MAX_TIMEOUT_MS)
       expect(zlMark?.timeoutMs).toBe(25_000)
-      expect(zlMark?.maxTimeoutMs).toBe(25_000)
+      expect(zlMark?.maxTimeoutMs).toBe(AUTO_MARK_READ_PACING_MAX_TIMEOUT_MS)
 
       // Advance clock past 10 min (600_000ms) & recover mark-read -> auto-resets backoff and succeeds!
       clockMs += 10 * 60_000 + 1

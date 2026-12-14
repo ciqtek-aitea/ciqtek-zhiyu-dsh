@@ -35,6 +35,7 @@ import {
   formatLockTelemetrySummary,
   inspectSlotLocksAndIntents,
   isIdempotentReadStateOperation,
+  isSelfHealingPacingLockReport,
   isWriteLockErrorCode
 } from './lock-inspector.js'
 
@@ -4189,6 +4190,20 @@ export class ChannelSessionCoordinator {
           lockInspection?.activePidLocks[0] ??
           null
         const primaryIntent = lockInspection?.allUnresolvedIntents[0] ?? null
+        if (
+          !primaryLock &&
+          !primaryIntent &&
+          isSelfHealingPacingLockReport(code, message)
+        ) {
+          return {
+            code,
+            message:
+              message ||
+              `${platformDisplayName(platform)}存在已退出进程的节流互斥锁，将在下次请求自动回收，无需人工清理。`,
+            remediation: '该文件为可自愈的请求节流锁，下次正常执行时会自动回收，不影响业务写入。',
+            canReconcileStaleLock: false
+          }
+        }
         const lockOperation = primaryLock?.operation ?? primaryIntent?.operation ?? null
         const lockRequestId = primaryLock?.requestId ?? primaryIntent?.requestId ?? null
         const lockPidAlive = primaryLock?.pidAlive ?? null

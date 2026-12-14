@@ -15,6 +15,7 @@ import {
   formatLockTelemetrySummary,
   inspectSlotLocksAndIntents,
   isIdempotentReadStateOperation,
+  isSelfHealingPacingLockReport,
   type InspectedLockRecord
 } from './lock-inspector.js'
 import type { CliLockDetails } from './node-cli-runner.js'
@@ -951,7 +952,10 @@ export class SpecialistBlockerWatcher {
     }
   }
 
-  private async inspectStaleLock(dir: string): Promise<{
+  private async inspectStaleLock(
+    dir: string,
+    platform?: PlatformId
+  ): Promise<{
     stuck: boolean
     lockFiles: string[]
     deadPid: boolean
@@ -959,6 +963,7 @@ export class SpecialistBlockerWatcher {
     suppressedMarkReadLocks: InspectedLockRecord[]
   }> {
     const inspected = await inspectSlotLocksAndIntents(dir, {
+      platform,
       now: this.now,
       isPidAlive: this.isPidAlive,
       staleLockThresholdMs: this.staleLockThresholdMs
@@ -1014,7 +1019,7 @@ export class SpecialistBlockerWatcher {
         const key = `${slot.platform}:${slot.accountId}`
         const stop = await this.inspectStopFile(path.join(slot.dir, 'platform-stop.json'))
         this.platformStopPresent.set(key, stop.present)
-        const lock = await this.inspectStaleLock(slot.dir)
+        const lock = await this.inspectStaleLock(slot.dir, slot.platform)
         this.staleLockPresent.set(key, lock.stuck)
       })
     )
@@ -1300,7 +1305,7 @@ export class SpecialistBlockerWatcher {
       }
 
       // 2. account.lock / stuck lock detection
-      const lock = await this.inspectStaleLock(slot.dir)
+      const lock = await this.inspectStaleLock(slot.dir, slot.platform)
       const wasLockStuck = this.staleLockPresent.get(slotKey) ?? false
       this.staleLockPresent.set(slotKey, lock.stuck)
 
@@ -1381,6 +1386,9 @@ export class SpecialistBlockerWatcher {
       isIdempotentReadStateOperation(params.lockDetails.operation) &&
       params.lockDetails.pidAlive === false
     ) {
+      return
+    }
+    if (isSelfHealingPacingLockReport(params.errorCode, params.errorMessage, params.lockDetails)) {
       return
     }
     if (params.sessionId) {

@@ -31,10 +31,13 @@ export const WRITE_LOCK_ERROR_CODES = new Set([
 export const WRITE_LOCK_ERROR_RE =
   /\b(?:WRITE_LOCK_PRESENT|UNRESOLVED_REQUESTS|UNRESOLVED_REQUEST_INTENT|ACCOUNT_LOCK_PRESENT|ACCOUNT_LOCK_UNRESOLVED|ACCOUNT_ACTION_UNRESOLVED|STALE_WRITE_LOCK_DEAD_PID|STALE_WRITE_LOCK|WRITE_LOCK_STUCK|EXTERNAL_ACTION_UNKNOWN|ACCOUNT_BUSY|ACCOUNT_LOCKED|LOCK_BUSY|STALE_ACCOUNT_LOCK)\b/i
 
+export type InspectedLockKind = 'write_journal' | 'session_mutex' | 'pacing_mutex'
+
 export interface InspectedLockRecord {
   lockPath: string
   displayPath: string
   lockDir: string
+  lockKind: InspectedLockKind
   requestId: string | null
   operation: string | null
   pid: number | null
@@ -47,6 +50,7 @@ export interface InspectedLockRecord {
   ageMs: number
   stale: boolean
   suppressedIdempotentMarkRead: boolean
+  suppressedSelfHealing: boolean
 }
 
 export interface InspectedUnresolvedIntent {
@@ -63,11 +67,13 @@ export interface InspectedUnresolvedIntent {
 
 export interface SlotLockInspectionResult {
   locks: InspectedLockRecord[]
-  /** Actionable stale locks (dead PID or aged PID-less), excluding dead-PID idempotent mark-read locks. */
+  /** Actionable stale locks (dead PID or aged PID-less), excluding dead-PID idempotent mark-read and self-healing pacing/session mutexes. */
   staleLocks: InspectedLockRecord[]
   /** Verified dead-PID idempotent mark-read locks suppressed from urgent blocker escalation. */
   suppressedMarkReadLocks: InspectedLockRecord[]
-  /** Locks currently owned by a live PID. */
+  /** Non-blocking self-healing pacing/session mutexes (e.g. `.last-request.json.lock` or dead `account-sessions/<hash>.lock` with 0 corroborating unresolved write intents). */
+  selfHealingLocks: InspectedLockRecord[]
+  /** Locks currently owned by a live PID (excluding non-blocking pacing mutexes). */
   activePidLocks: InspectedLockRecord[]
   /** Non-mark-read unresolved intents on disk. */
   unresolvedIntents: InspectedUnresolvedIntent[]
@@ -78,6 +84,41 @@ export interface SlotLockInspectionResult {
 export function isIdempotentReadStateOperation(op?: string | null): boolean {
   if (!op) return false
   return IDEMPOTENT_READ_STATE_OPERATIONS.has(op.trim().toLowerCase())
+}
+
+export function isPacingMutexLockFilename(name: string): boolean {
+  const base = path.basename(name).trim().toLowerCase()
+  return base === 'last-request.json.lock' || base.endsWith('.last-request.json.lock')
+}
+
+export function isSelfHealingPacingLockOperation(op?: string | null): boolean {
+  if (!op) return false
+  const lower = op.trim().toLowerCase()
+  return lower === 'request-pacing' || lower === 'request_pacing'
+}
+
+export function isSelfHealingPacingLockReport(
+  code?: string | null,
+  message?: string | null,
+  lockDetails?: { operation?: string | null; pidAlive?: boolean | null } | null
+): boolean {
+  if (
+    lockDetails &&
+    isSelfHealingPacingLockOperation(lockDetails.operation) &&
+    lockDetails.pidAlive === false
+  ) {
+    return true
+  }
+  if (!isWriteLockErrorCode(code, message)) return false
+  const msg = message ?? ''
+  if (/account\.lock|write-journal|write_journal/i.test(msg)) return false
+  if (/\brequest[-_]pacing\b[^)\n]*\bpidAlive\s*=\s*false\b/i.test(msg)) {
+    return true
+  }
+  if (/\.last-request\.json\.lock\b/i.test(msg) && /\bpidAlive\s*=\s*false\b/i.test(msg)) {
+    return true
+  }
+  return false
 }
 
 export function isWriteLockErrorCode(code?: string | null, message?: string | null): boolean {
@@ -214,6 +255,7 @@ export async function inspectSlotLocksAndIntents(
     locks: [],
     staleLocks: [],
     suppressedMarkReadLocks: [],
+    selfHealingLocks: [],
     activePidLocks: [],
     unresolvedIntents: [],
     allUnresolvedIntents: []
@@ -233,15 +275,33 @@ export async function inspectSlotLocksAndIntents(
   const checkPidAlive = options.isPidAlive ?? defaultIsPidAlive
   const staleLockThresholdMs = options.staleLockThresholdMs ?? 15_000
 
-  const discoveredLocks: Array<{ lockPath: string; displayPath: string; lockDir: string }> = []
+  const discoveredLocks: Array<{
+    lockPath: string
+    displayPath: string
+    lockDir: string
+    fileName: string
+    sourceArea: 'root' | 'hex_journal' | 'account_sessions'
+  }> = []
   const seenLockPaths = new Set<string>()
   const hexSubdirs: Array<{ fullPath: string; shortLabel: string }> = []
 
-  const registerLock = (lockPath: string, displayPath: string, lockDir: string): void => {
+  const registerLock = (
+    lockPath: string,
+    displayPath: string,
+    lockDir: string,
+    fileName: string,
+    sourceArea: 'root' | 'hex_journal' | 'account_sessions'
+  ): void => {
     const resolved = path.resolve(lockPath)
     if (seenLockPaths.has(resolved)) return
     seenLockPaths.add(resolved)
-    discoveredLocks.push({ lockPath: resolved, displayPath, lockDir: path.resolve(lockDir) })
+    discoveredLocks.push({
+      lockPath: resolved,
+      displayPath,
+      lockDir: path.resolve(lockDir),
+      fileName,
+      sourceArea
+    })
   }
 
   let entries: fsSync.Dirent[]
@@ -255,7 +315,7 @@ export async function inspectSlotLocksAndIntents(
     if (entry.isSymbolicLink()) continue
     const fullPath = path.join(dir, entry.name)
     if (isValidLockFilename(entry.name)) {
-      registerLock(fullPath, redactSegment(entry.name), dir)
+      registerLock(fullPath, redactSegment(entry.name), dir, entry.name, 'root')
       continue
     }
     // Scan BOSS per-account hashed journal subdirectories (<64-hex>/account.lock)
@@ -266,7 +326,13 @@ export async function inspectSlotLocksAndIntents(
       try {
         const subStat = await fs.lstat(subLockPath)
         if (!subStat.isSymbolicLink()) {
-          registerLock(subLockPath, `${shortDir}/account.lock`, fullPath)
+          registerLock(
+            subLockPath,
+            `${shortDir}/account.lock`,
+            fullPath,
+            'account.lock',
+            'hex_journal'
+          )
         }
       } catch {
         // No account.lock in this hashed journal directory
@@ -274,7 +340,7 @@ export async function inspectSlotLocksAndIntents(
     }
   }
 
-  // Also scan account-sessions/*.lock (Liepin / 51job / BOSS session locks)
+  // Also scan account-sessions/*.lock (Liepin / 51job / BOSS session & pacing mutexes)
   const sessionsDir = path.join(dir, 'account-sessions')
   try {
     const sStat = await fs.lstat(sessionsDir)
@@ -286,7 +352,9 @@ export async function inspectSlotLocksAndIntents(
           registerLock(
             path.join(sessionsDir, entry.name),
             `account-sessions/${redactSegment(entry.name)}`,
-            sessionsDir
+            sessionsDir,
+            entry.name,
+            'account_sessions'
           )
         }
       }
@@ -386,14 +454,23 @@ export async function inspectSlotLocksAndIntents(
         }
       }
 
+      const isPacingMutex =
+        isPacingMutexLockFilename(target.fileName) || isSelfHealingPacingLockOperation(operation)
+      const lockKind: InspectedLockKind = isPacingMutex
+        ? 'pacing_mutex'
+        : target.sourceArea === 'account_sessions'
+          ? 'session_mutex'
+          : 'write_journal'
+
       const stale = pidAlive === false || (pid === null && ageMs >= staleLockThresholdMs)
       const suppressedIdempotentMarkRead =
-        stale && pidAlive === false && isIdempotentReadStateOperation(operation)
+        !isPacingMutex && stale && pidAlive === false && isIdempotentReadStateOperation(operation)
 
       locks.push({
         lockPath: target.lockPath,
         displayPath: target.displayPath,
         lockDir: target.lockDir,
+        lockKind,
         requestId,
         operation,
         pid,
@@ -405,7 +482,8 @@ export async function inspectSlotLocksAndIntents(
         startedAt: parsedLock.startedAt,
         ageMs,
         stale,
-        suppressedIdempotentMarkRead
+        suppressedIdempotentMarkRead,
+        suppressedSelfHealing: isPacingMutex
       })
     } catch {
       // Lock file removed concurrently
@@ -559,15 +637,57 @@ export async function inspectSlotLocksAndIntents(
     }
   }
 
-  const staleLocks = locks.filter((l) => l.stale && !l.suppressedIdempotentMarkRead)
-  const suppressedMarkReadLocks = locks.filter((l) => l.suppressedIdempotentMarkRead)
-  const activePidLocks = locks.filter((l) => l.pidAlive === true)
   const unresolvedIntents = allUnresolvedIntents.filter((i) => !i.idempotentMarkRead)
+
+  // Item #293 P0: 4-Platform Intent-Corroborated Session Mutex Rule.
+  // - `.last-request.json.lock` (`pacing_mutex`) is ALWAYS self-healing and excluded from `staleLocks` / `activePidLocks`.
+  // - On BOSS, Liepin, and 51job, `account-sessions/<hash>.lock` (`session_mutex`) with `pidAlive === false`
+  //   is self-healing when there are 0 corroborating unresolved write intents (`unresolvedIntents.length === 0`
+  //   in matching `.state.json` / journal). Only classify it as a blocking stale write lock when a corroborating
+  //   unresolved write intent exists!
+  for (const lock of locks) {
+    if (lock.lockKind !== 'session_mutex') continue
+    const fileName = path.basename(lock.lockPath)
+    const stem = fileName.replace(/\.lock$/i, '')
+    const siblingStatePath = path.resolve(lock.lockDir, `${stem}.state.json`)
+    const siblingStateExists = await fileExistsNonSymlink(siblingStatePath)
+
+    const matchingIntents = lock.requestId
+      ? unresolvedIntents.filter((i) => i.requestId === lock.requestId)
+      : siblingStateExists
+        ? unresolvedIntents.filter((i) => path.resolve(i.sourcePath) === siblingStatePath)
+        : unresolvedIntents
+
+    if (matchingIntents.length > 0) {
+      const primaryIntent = matchingIntents[0]!
+      if (!lock.requestId) {
+        lock.requestId = primaryIntent.requestId
+        lock.operation = lock.operation ?? primaryIntent.operation
+        lock.intentStatus = lock.intentStatus ?? primaryIntent.status
+        lock.hasSubmission = lock.hasSubmission || primaryIntent.hasSubmission
+        lock.definitiveNoEffect = lock.definitiveNoEffect || primaryIntent.definitiveNoEffect
+      }
+    } else if (lock.pidAlive === false) {
+      lock.suppressedSelfHealing = true
+    }
+  }
+
+  const selfHealingLocks = locks.filter((l) => l.suppressedSelfHealing)
+  const staleLocks = locks.filter(
+    (l) => l.stale && !l.suppressedIdempotentMarkRead && !l.suppressedSelfHealing
+  )
+  const suppressedMarkReadLocks = locks.filter(
+    (l) => l.suppressedIdempotentMarkRead && !l.suppressedSelfHealing
+  )
+  const activePidLocks = locks.filter(
+    (l) => l.pidAlive === true && l.lockKind !== 'pacing_mutex'
+  )
 
   return {
     locks,
     staleLocks,
     suppressedMarkReadLocks,
+    selfHealingLocks,
     activePidLocks,
     unresolvedIntents,
     allUnresolvedIntents

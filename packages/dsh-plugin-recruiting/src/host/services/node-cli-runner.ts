@@ -525,8 +525,11 @@ export interface CliErrorMeta {
 export const DEFAULT_WHOAMI_TIMEOUT_MS = 45_000
 export const WHOAMI_MAX_TIMEOUT_MS = 240_000
 export const DEFAULT_AUTO_MARK_READ_TIMEOUT_MS = 25_000
-/** Pacing-aware upper bound for Liepin autoMarkRead when CLI emits stderr pacing progress events. */
-export const LIEPIN_AUTO_MARK_READ_MAX_TIMEOUT_MS = 90_000
+/** Pacing-aware upper bound for autoMarkRead on Liepin/BOSS/Zhilian when CLI emits stderr pacing progress events. */
+export const AUTO_MARK_READ_PACING_MAX_TIMEOUT_MS = 90_000
+/** Backwards-compatible alias for Item #290 Liepin autoMarkRead pacing ceiling. */
+export const LIEPIN_AUTO_MARK_READ_MAX_TIMEOUT_MS = AUTO_MARK_READ_PACING_MAX_TIMEOUT_MS
+const AUTO_MARK_READ_PACING_PLATFORMS = new Set<PlatformId>(['liepin', 'boss', 'zhilian'])
 export const DEFAULT_AUTO_RECONCILE_DELAY_MS = 20_000
 export const DEFAULT_AUTO_MARK_READ_FAILURE_THRESHOLD = 3
 export const DEFAULT_AUTO_MARK_READ_BACKOFF_MS = 10 * 60_000
@@ -6781,10 +6784,9 @@ export class NodeCliRunner {
     }
     if (options.isAutoMarkRead && explicitTimeoutMs !== undefined) {
       const bounded = Math.max(1_000, explicitTimeoutMs)
-      const ceiling =
-        platform === 'liepin'
-          ? Math.max(bounded, LIEPIN_AUTO_MARK_READ_MAX_TIMEOUT_MS)
-          : bounded
+      const ceiling = AUTO_MARK_READ_PACING_PLATFORMS.has(platform)
+        ? Math.max(bounded, AUTO_MARK_READ_PACING_MAX_TIMEOUT_MS)
+        : bounded
       return { timeoutMs: bounded, maxTimeoutMs: ceiling }
     }
 
@@ -8633,6 +8635,19 @@ export class NodeCliRunner {
         })
       }
 
+      const zhilianAutoMarkReadOpts = params.isAutoMarkRead
+        ? {
+            // Item #293 P1: Zhilian autoMarkRead keeps 25s stall baseline while allowing stderr
+            // pacing progress heartbeats (`request_pacing`/`action_pacing`) to renew up to 90s.
+            strictTimeoutCap: false,
+            maxTimeoutMs: Math.max(
+              params.timeoutMs ?? this.autoMarkReadTimeoutMs,
+              AUTO_MARK_READ_PACING_MAX_TIMEOUT_MS
+            ),
+            isAutoMarkRead: true
+          }
+        : {}
+
       // Execute path: use provided `--plan` or run mandatory Step 1 offline preview `--out PLAN.json` first
       if (existingPlan) {
         return this.runChannelCommand<Record<string, unknown>>(
@@ -8642,7 +8657,7 @@ export class NodeCliRunner {
             workspaceDir: params.workspaceDir,
             allowControlledChatWrite: true,
             ...(params.timeoutMs !== undefined ? { timeoutMs: params.timeoutMs } : {}),
-            ...(params.isAutoMarkRead ? { strictTimeoutCap: true, isAutoMarkRead: true } : {})
+            ...zhilianAutoMarkReadOpts
           }
         )
       }
@@ -8674,7 +8689,7 @@ export class NodeCliRunner {
               workspaceDir: params.workspaceDir,
               allowControlledChatWrite: true,
               ...(params.timeoutMs !== undefined ? { timeoutMs: params.timeoutMs } : {}),
-              ...(params.isAutoMarkRead ? { strictTimeoutCap: true, isAutoMarkRead: true } : {})
+              ...zhilianAutoMarkReadOpts
             }
           )
       )
@@ -8690,7 +8705,7 @@ export class NodeCliRunner {
           workspaceDir: params.workspaceDir,
           allowControlledChatWrite: true,
           ...(params.timeoutMs !== undefined ? { timeoutMs: params.timeoutMs } : {}),
-          ...(params.isAutoMarkRead ? { strictTimeoutCap: true, isAutoMarkRead: true } : {})
+          ...zhilianAutoMarkReadOpts
         }
       )
     }
@@ -8739,14 +8754,19 @@ export class NodeCliRunner {
       params.timeoutMs !== undefined
         ? params.timeoutMs
         : this.resolvePlatformTimeoutMs(platform, 180_000)
-    const isAutoMarkReadLiepin = params.isAutoMarkRead === true && platform === 'liepin'
+    const isAutoMarkReadPacingExtended =
+      params.isAutoMarkRead === true && AUTO_MARK_READ_PACING_PLATFORMS.has(platform)
     const autoMarkReadOpts = params.isAutoMarkRead
-      ? isAutoMarkReadLiepin
+      ? isAutoMarkReadPacingExtended
         ? {
-            // Liepin autoMarkRead keeps 25s idle baseline while allowing stderr pacing progress events
-            // (20~45s global clock) to renew up to 90s instead of killing the subprocess mid-sleep!
+            // Liepin/BOSS/Zhilian autoMarkRead keeps 25s stall baseline while allowing stderr
+            // pacing progress events (`request_pacing`/`action_pacing`/`human_break`) to renew
+            // up to 90s instead of SIGKILLing the subprocess mid-sleep!
             strictTimeoutCap: false,
-            maxTimeoutMs: Math.max(writeTimeoutMs ?? this.autoMarkReadTimeoutMs, LIEPIN_AUTO_MARK_READ_MAX_TIMEOUT_MS),
+            maxTimeoutMs: Math.max(
+              writeTimeoutMs ?? this.autoMarkReadTimeoutMs,
+              AUTO_MARK_READ_PACING_MAX_TIMEOUT_MS
+            ),
             isAutoMarkRead: true
           }
         : { strictTimeoutCap: true, isAutoMarkRead: true }

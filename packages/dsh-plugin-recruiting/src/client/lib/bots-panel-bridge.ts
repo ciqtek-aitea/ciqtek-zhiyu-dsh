@@ -7,6 +7,7 @@ import type {
   BlockerAlertItem,
   CaptureBatchView,
   ChannelSessionStatus,
+  ChannelWorkspaceWarning,
   CommissionStatusResponse,
   PlatformId
 } from '../../shared/types.js'
@@ -334,23 +335,137 @@ export function countUncalibratedCandidates(
   return { total: seen.size, uncalibrated }
 }
 
+export type PlatformBlockingAlertKind = 'write_lock' | 'platform_stop' | 'risk_blocked'
+
+export type PlatformDotStatusInput = Pick<
+  ChannelSessionStatus,
+  'state' | 'lastSyncedAt' | 'protocolAllowed'
+> & {
+  platform?: PlatformId
+  slotId?: string
+  accountId?: string | null
+  accountName?: string | null
+  workspaceWarning?: ChannelWorkspaceWarning | null
+}
+
+export interface PlatformBlockerSummaryInput {
+  source: string
+  platform?: PlatformId | 'beisen' | 'zhiyu' | null
+  accountSlotId?: string | null
+  errorCode?: string | null
+  resolvedAt?: string | null
+}
+
+const WORKSPACE_WARNING_WRITE_LOCK_RE =
+  /\b(?:WRITE_LOCK_PRESENT|UNRESOLVED_REQUESTS|UNRESOLVED_REQUEST_INTENT|ACCOUNT_LOCK_PRESENT|ACCOUNT_LOCK_UNRESOLVED|ACCOUNT_ACTION_UNRESOLVED|STALE_WRITE_LOCK_DEAD_PID|STALE_WRITE_LOCK|WRITE_LOCK_STUCK|EXTERNAL_ACTION_UNKNOWN|ACCOUNT_BUSY|ACCOUNT_LOCKED|LOCK_BUSY|STALE_ACCOUNT_LOCK)\b/i
+
+const WORKSPACE_WARNING_STOP_RE =
+  /\b(?:PLATFORM_STOPPED|PLATFORM_PAUSED|BOSS_PLATFORM_PAUSED|LIEPIN_PLATFORM_PAUSED|ZHILIAN_PLATFORM_PAUSED|FIFTYONEJOB_PLATFORM_PAUSED|ACCOUNT_ON_HOLD|WORKSPACE_ON_HOLD|ACCOUNT_HOLD)\b/i
+
+const WORKSPACE_WARNING_RISK_RE =
+  /\b(?:RISK_BLOCKED|LIEPIN_REJECTED|LIEPIN_RISK_BLOCKED|BOSS_RISK_BLOCKED|ZHILIAN_RISK_BLOCKED|FIFTYONEJOB_RISK_BLOCKED|CAPTCHA_REQUIRED|SECURITY_VERIFY|SLIDER_REQUIRED|ANTI_BOT)\b/i
+
+function resolveWorkspaceWarningAlertKind(
+  warning: ChannelWorkspaceWarning | null | undefined
+): PlatformBlockingAlertKind | null {
+  if (!warning) return null
+  if (warning.canReconcileStaleLock === true) return 'write_lock'
+  if (warning.canReconcileStaleLock !== false && WORKSPACE_WARNING_WRITE_LOCK_RE.test(warning.code)) {
+    return 'write_lock'
+  }
+  if (warning.canClearStop === true) return 'platform_stop'
+  if (warning.canClearStop !== false && WORKSPACE_WARNING_STOP_RE.test(warning.code)) {
+    return 'platform_stop'
+  }
+  if (warning.isRiskHold === true) return 'risk_blocked'
+  if (warning.isProtectiveCooldown !== true && WORKSPACE_WARNING_RISK_RE.test(warning.code)) {
+    return 'risk_blocked'
+  }
+  return null
+}
+
+function classifyActiveBlockerKind(
+  blocker: PlatformBlockerSummaryInput
+): PlatformBlockingAlertKind | null {
+  if (blocker.resolvedAt) return null
+  const src = (blocker.source ?? '').trim().toLowerCase()
+  const code = (blocker.errorCode ?? '').trim()
+  if (src === 'write_lock_stuck') return 'write_lock'
+  if (src === 'platform_stop') return 'platform_stop'
+  if (src === 'risk_blocked') return 'risk_blocked'
+  if (src === 'tool_blocker' && code) {
+    if (WORKSPACE_WARNING_WRITE_LOCK_RE.test(code)) return 'write_lock'
+    if (WORKSPACE_WARNING_STOP_RE.test(code)) return 'platform_stop'
+    if (WORKSPACE_WARNING_RISK_RE.test(code)) return 'risk_blocked'
+  }
+  return null
+}
+
+function blockerMatchesStatus(
+  status: PlatformDotStatusInput,
+  blocker: PlatformBlockerSummaryInput
+): boolean {
+  if (status.platform && blocker.platform && blocker.platform !== status.platform) {
+    return false
+  }
+  const statusSlot = status.slotId?.trim()
+  const blockerSlot = blocker.accountSlotId?.trim()
+  if (statusSlot && blockerSlot && statusSlot !== blockerSlot) {
+    return false
+  }
+  return true
+}
+
+export function resolvePlatformBlockingAlertKind(
+  status: PlatformDotStatusInput | null | undefined,
+  activeBlockers?: ReadonlyArray<PlatformBlockerSummaryInput> | null
+): PlatformBlockingAlertKind | null {
+  if (!status) return null
+  const warningKind = resolveWorkspaceWarningAlertKind(status.workspaceWarning)
+  if (warningKind) return warningKind
+  if (!activeBlockers || activeBlockers.length === 0) return null
+  let foundStop = false
+  let foundRisk = false
+  for (const blocker of activeBlockers) {
+    if (!blockerMatchesStatus(status, blocker)) continue
+    const kind = classifyActiveBlockerKind(blocker)
+    if (kind === 'write_lock') return 'write_lock'
+    if (kind === 'platform_stop') foundStop = true
+    else if (kind === 'risk_blocked') foundRisk = true
+  }
+  if (foundStop) return 'platform_stop'
+  if (foundRisk) return 'risk_blocked'
+  return null
+}
+
+function formatBlockingAlertTooltip(
+  kind: PlatformBlockingAlertKind | null,
+  compact = false
+): string {
+  if (kind === 'write_lock') {
+    return compact ? '残留写锁' : '存在残留写锁，待核对清理'
+  }
+  if (kind === 'platform_stop') {
+    return compact ? '安全暂停' : '安全暂停保护，待处理'
+  }
+  return compact ? '风控待处理' : '触发风控/安全保护，待处理'
+}
+
 /**
  * Maps a recruiting channel session status to a compact status-dot tone on its Bots nav tile.
  *
  * Strict semantics requested by HR:
  * - `running` (blue): AI is actively executing or transitioning lock state
+ * - `paused_risk` (amber): logged-in `human_gui` session with an active blocking `workspaceWarning`
+ *   (residual write lock / platform stop / risk hold) or unresolved platform blocker
  * - `online` (green): live-verified logged-in session (`human_gui` with verified account identity
- *   or active protocol allowance); unverified disk-only hydration does NOT falsely light green
- * - `offline` (red): logged out, auth expired, risk/intervention required, or unverified
+ *   or active protocol allowance) with zero active write-lock/stop/risk warnings; unverified
+ *   disk-only hydration does NOT falsely light green
+ * - `offline` (red): logged out, auth expired, or unverified
  */
 export function resolvePlatformDotTone(
-  status:
-    | (Pick<ChannelSessionStatus, 'state' | 'lastSyncedAt' | 'protocolAllowed'> & {
-        accountId?: string | null
-        accountName?: string | null
-      })
-    | null
-    | undefined
+  status: PlatformDotStatusInput | null | undefined,
+  activeBlockers?: ReadonlyArray<PlatformBlockerSummaryInput> | null
 ): PlatformDotTone {
   if (!status) return 'offline'
   if (status.state === 'ai_running' || status.state === 'syncing_to_ai' || status.state === 'pausing_ai') {
@@ -362,6 +477,9 @@ export function resolvePlatformDotTone(
       Boolean(status.accountName?.trim()) ||
       status.protocolAllowed === true
     if (hasVerifiedIdentity) {
+      if (resolvePlatformBlockingAlertKind(status, activeBlockers) !== null) {
+        return 'paused_risk'
+      }
       return 'online'
     }
   }
@@ -373,12 +491,8 @@ export function resolvePlatformDotTone(
  * Priority: `running` (blue) > `paused_risk` (amber) > `online` (green) > `offline` (red).
  */
 export function resolveAggregatedPlatformDotTone(
-  statuses: ReadonlyArray<
-    Pick<ChannelSessionStatus, 'state' | 'lastSyncedAt' | 'protocolAllowed'> & {
-      accountId?: string | null
-      accountName?: string | null
-    }
-  >
+  statuses: ReadonlyArray<PlatformDotStatusInput>,
+  activeBlockers?: ReadonlyArray<PlatformBlockerSummaryInput> | null
 ): PlatformDotTone {
   if (!statuses || statuses.length === 0) return 'offline'
   let hasPausedRisk = false
@@ -391,7 +505,10 @@ export function resolveAggregatedPlatformDotTone(
       hasPausedRisk = true
       continue
     }
-    if (resolvePlatformDotTone(st) === 'online') {
+    const slotTone = resolvePlatformDotTone(st, activeBlockers)
+    if (slotTone === 'paused_risk') {
+      hasPausedRisk = true
+    } else if (slotTone === 'online') {
       hasOnline = true
     }
   }
@@ -402,36 +519,38 @@ export function resolveAggregatedPlatformDotTone(
 
 export function formatAggregatedPlatformTooltip(
   statuses: ReadonlyArray<
-    Pick<ChannelSessionStatus, 'state' | 'lastSyncedAt' | 'protocolAllowed' | 'accountLabel' | 'slotId'> & {
-      accountId?: string | null
-      accountName?: string | null
-    }
-  >
+    PlatformDotStatusInput & Pick<ChannelSessionStatus, 'accountLabel' | 'slotId'>
+  >,
+  activeBlockers?: ReadonlyArray<PlatformBlockerSummaryInput> | null
 ): string {
   if (!statuses || statuses.length <= 1) {
     const single = statuses?.[0]
     if (single?.state === 'intervention_required') return '待人工验证'
-    const tone = resolvePlatformDotTone(single)
-    return tone === 'running'
-      ? 'AI 运行中'
-      : tone === 'online'
-        ? '登录态正常'
-        : '登录已掉线或未登录，点击扫码'
+    const tone = resolvePlatformDotTone(single, activeBlockers)
+    if (tone === 'running') return 'AI 运行中'
+    if (tone === 'paused_risk') {
+      return formatBlockingAlertTooltip(resolvePlatformBlockingAlertKind(single, activeBlockers), false)
+    }
+    if (tone === 'online') return '登录态正常'
+    return '登录已掉线或未登录，点击扫码'
   }
   const perSlot = statuses.map((st) => {
     const label = st.accountName?.trim() || st.accountLabel?.trim() || st.slotId || '主账号'
+    const slotTone = resolvePlatformDotTone(st, activeBlockers)
     const stateText =
       st.state === 'ai_running' || st.state === 'syncing_to_ai' || st.state === 'pausing_ai'
         ? 'AI执行中'
         : st.state === 'intervention_required'
           ? '待验证'
-          : resolvePlatformDotTone(st) === 'online'
-            ? '在线'
-            : '离线'
+          : slotTone === 'paused_risk'
+            ? formatBlockingAlertTooltip(resolvePlatformBlockingAlertKind(st, activeBlockers), true)
+            : slotTone === 'online'
+              ? '在线'
+              : '离线'
     return `${label}(${stateText})`
   })
   const onlineCount = statuses.filter((st) => {
-    const t = resolvePlatformDotTone(st)
+    const t = resolvePlatformDotTone(st, activeBlockers)
     return t === 'online' || t === 'running'
   }).length
   return `${onlineCount}/${statuses.length} 在线 · ${perSlot.join('、')}`
@@ -1558,6 +1677,7 @@ export function installBotsPanelCalibrationBridge(
       void options.apiClient.ackBlockers?.({ alertId: alert.alertId }).catch(() => undefined)
     }
     renderBlockerAlertsUi()
+    renderBadgeAndDots()
     if (isNew && !isInitialHydration && !alert.acknowledgedAt) {
       triggerUnfocusedDesktopNotification(alert)
     }
@@ -1578,6 +1698,7 @@ export function installBotsPanelCalibrationBridge(
     }
     if (changed) {
       renderBlockerAlertsUi()
+      renderBadgeAndDots()
     }
   }
 
@@ -2360,16 +2481,18 @@ export function installBotsPanelCalibrationBridge(
     if (zhiyuAuthenticated !== null) {
       setDot('zhiyu', zhiyuAuthenticated ? 'online' : 'offline', zhiyuAuthenticated ? '已授权' : '未授权')
     }
+    const unresolvedBlockers = [...activeBlockers.values()].filter((b) => !b.resolvedAt)
     for (const p of ['liepin', 'boss', 'zhilian', '51job'] as const) {
       const slotMap = channelSlotStatuses.get(p)
       const slotList = slotMap ? [...slotMap.values()] : []
+      const platformBlockers = unresolvedBlockers.filter((b) => b.platform === p)
       const tone =
         slotList.length > 0
-          ? resolveAggregatedPlatformDotTone(slotList)
+          ? resolveAggregatedPlatformDotTone(slotList, platformBlockers)
           : (channelTones.get(p) ?? 'offline')
       const suffix =
         slotList.length > 0
-          ? formatAggregatedPlatformTooltip(slotList)
+          ? formatAggregatedPlatformTooltip(slotList, platformBlockers)
           : tone === 'running'
             ? 'AI 运行中'
             : tone === 'paused_risk'
@@ -2460,9 +2583,16 @@ export function installBotsPanelCalibrationBridge(
               }
               perPlat.set(st.slotId ?? 'default', st)
             }
+            const unresolvedBlockers = [...activeBlockers.values()].filter((b) => !b.resolvedAt)
             for (const [plat, perPlat] of grouped.entries()) {
               channelSlotStatuses.set(plat, perPlat)
-              channelTones.set(plat, resolveAggregatedPlatformDotTone([...perPlat.values()]))
+              channelTones.set(
+                plat,
+                resolveAggregatedPlatformDotTone(
+                  [...perPlat.values()],
+                  unresolvedBlockers.filter((b) => b.platform === plat)
+                )
+              )
             }
           })
           .catch(() => undefined)
