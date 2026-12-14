@@ -693,7 +693,8 @@ const WORKSPACE_OR_CONFIG_PATTERNS: ReadonlyArray<{
   },
   {
     code: 'ACCOUNT_MISMATCH',
-    regex: /\b(?:LOGIN_IDENTITY_MISMATCH|ACCOUNT_MISMATCH|ACCOUNT_IDENTITY_MISMATCH|ACCOUNT_BINDING_MISMATCH)\b|账号.*不匹配/i,
+    regex:
+      /\b(?:LOGIN_IDENTITY_MISMATCH|ACCOUNT_MISMATCH|ACCOUNT_IDENTITY_MISMATCH|ACCOUNT_BINDING_MISMATCH|LIEPIN_IDENTITY_MISMATCH|LIEPIN_IM_IDENTITY_MISMATCH|FIFTYONEJOB_IM_IDENTITY_MISMATCH)\b|账号.*不匹配/i,
     fallbackMessage: '当前登录账号与工作区已绑定账号不一致。',
     remediation: '请在下方内置浏览器确认登录的招聘账号，或切换到对应工作区。'
   },
@@ -1076,7 +1077,14 @@ export function parseLastJsonObject(
   return null
 }
 
-const CANDIDATE_BUSINESS_LIMIT_CODES = new Set([
+/**
+ * Per-candidate / per-conversation / per-job business limit & item-scoped identity mismatch codes.
+ * Keep genuine account-level identity mismatch codes (`ACCOUNT_IDENTITY_MISMATCH`,
+ * `LIEPIN_IDENTITY_MISMATCH`, `LIEPIN_IM_IDENTITY_MISMATCH`, `FIFTYONEJOB_IM_IDENTITY_MISMATCH`,
+ * `LOGIN_IDENTITY_MISMATCH`) strictly OUT of this set so account mismatches remain
+ * high-severity `workspace_or_config` blockers.
+ */
+export const CANDIDATE_BUSINESS_LIMIT_CODES: ReadonlySet<string> = new Set([
   'SESSION_HISTORY_UNAVAILABLE',
   'EXISTING_SESSION_REQUIRED',
   'ATTACHMENT_UNAVAILABLE',
@@ -1088,7 +1096,12 @@ const CANDIDATE_BUSINESS_LIMIT_CODES = new Set([
   'CHAT_NOT_FOUND',
   'CONVERSATION_NOT_FOUND',
   'RESUME_UNAVAILABLE',
-  'CANDIDATE_UNAVAILABLE'
+  'CANDIDATE_UNAVAILABLE',
+  'LIEPIN_RESUME_IDENTITY_MISMATCH',
+  'CONVERSATION_IDENTITY_MISMATCH',
+  'CONVERSATION_IDENTITY_AMBIGUOUS',
+  'JOB_IDENTITY_MISMATCH',
+  'CANDIDATE_IDENTITY_REQUIRED'
 ])
 
 export function sanitizeCliEndpoint(raw: unknown): string | null {
@@ -1505,8 +1518,17 @@ export function classifyLiepinSignal(
           : 'LIEPIN'
   const upperPayloadCode = (payloadCode ?? '').trim().toUpperCase()
   const normScope = (errorMeta?.scope ?? '').trim().toLowerCase()
+  const fallbackCandidateLimitCode =
+    !upperPayloadCode && !/\bACCOUNT_ON_HOLD\b/i.test(inspectText)
+      ? ([...CANDIDATE_BUSINESS_LIMIT_CODES].find((code) =>
+          new RegExp(`\\b${code}\\b`).test(inspectText)
+        ) ?? '')
+      : ''
+  const resolvedCandidateLimitCode = CANDIDATE_BUSINESS_LIMIT_CODES.has(upperPayloadCode)
+    ? upperPayloadCode
+    : fallbackCandidateLimitCode
   const isCandidateBusinessLimit =
-    CANDIDATE_BUSINESS_LIMIT_CODES.has(upperPayloadCode) ||
+    Boolean(resolvedCandidateLimitCode) ||
     normScope === 'candidate_session' ||
     normScope === 'candidate_item'
   const isExplicitBusinessFailure = /_BUSINESS_FAILURE$/i.test(upperPayloadCode)
@@ -1715,7 +1737,7 @@ export function classifyLiepinSignal(
       kind: 'business_error',
       isRiskBlocked: false,
       isAuthLost: false,
-      code: payloadCode || 'BUSINESS_LIMIT',
+      code: payloadCode || resolvedCandidateLimitCode || 'BUSINESS_LIMIT',
       chineseReason: payloadMessage?.trim() || '当前候选人或会话暂不满足该操作条件。'
     }
   }

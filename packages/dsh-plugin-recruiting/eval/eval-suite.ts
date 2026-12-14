@@ -10,10 +10,17 @@ import {
 } from '../src/host/guard-policy.js'
 import { ChannelSessionCoordinator } from '../src/host/services/channel-coordinator.js'
 import { ConfigStore } from '../src/host/services/config-store.js'
+import {
+  BENIGN_NON_FAULT_CODES,
+  EXPECTED_BUSINESS_SKIP_CODES,
+  classifyToolOrCliFault,
+  isBenignNonFaultError
+} from '../src/host/services/incident-reporter.js'
 import { JobPromptGenerator } from '../src/host/services/job-prompt-generator.js'
 import { JobPromptStore } from '../src/host/services/job-prompt-store.js'
 import {
   classifyLiepinSignal,
+  classifyPlatformSignal,
   NodeCliRunner
 } from '../src/host/services/node-cli-runner.js'
 import { SecretStore } from '../src/host/services/secret-store.js'
@@ -23,7 +30,7 @@ import { reviewRoundFileSchema } from '../src/shared/schemas.js'
 import type { BrowserSessionSnapshot, ReviewRoundFile } from '../src/shared/types.js'
 
 export interface EvalCaseResult {
-  id: 'E01' | 'E02' | 'E03' | 'E04' | 'E05' | 'E06' | 'E07' | 'E08' | 'E09'
+  id: 'E01' | 'E02' | 'E03' | 'E04' | 'E05' | 'E06' | 'E07' | 'E08' | 'E09' | 'E10'
   category: string
   passed: boolean
   durationMs: number
@@ -38,7 +45,7 @@ export interface EvalCaseResult {
 }
 
 export interface EvalSuiteReport {
-  suite: '@ciqtek/dsh-plugin-recruiting Golden Eval (E01 ~ E09)'
+  suite: '@ciqtek/dsh-plugin-recruiting Golden Eval (E01 ~ E10)'
   timestamp: string
   total: number
   passed: number
@@ -1285,6 +1292,165 @@ async function runE09(): Promise<EvalCaseResult> {
   })
 }
 
+/* ============================================================================
+   E10: Item #277 Candidate/Job Identity Mismatch Classification & Incident Guard
+   ============================================================================ */
+async function runE10(): Promise<EvalCaseResult> {
+  const started = Date.now()
+  return withTempWorkspace(async (ws) => {
+    const itemScopedCodes = [
+      'LIEPIN_RESUME_IDENTITY_MISMATCH',
+      'CONVERSATION_IDENTITY_MISMATCH',
+      'CONVERSATION_IDENTITY_AMBIGUOUS',
+      'JOB_IDENTITY_MISMATCH'
+    ] as const
+
+    for (const platform of ['liepin', '51job'] as const) {
+      for (const code of itemScopedCodes) {
+        for (const exitCode of [3, 1] as const) {
+          const payload = {
+            ok: false,
+            status: 'blocked',
+            error: {
+              code,
+              message: `${code}: candidate/job anchor mismatch`
+            }
+          }
+          const sig = classifyPlatformSignal(platform, JSON.stringify(payload), exitCode, payload)
+          assert(
+            sig.category === 'business_error' &&
+              sig.kind === 'business_error' &&
+              sig.isRiskBlocked === false &&
+              sig.isAuthLost === false &&
+              sig.code === code,
+            `${platform}/${code}/exit=${exitCode} misclassified as ${sig.category} (risk=${sig.isRiskBlocked}, auth=${sig.isAuthLost})`
+          )
+        }
+      }
+    }
+
+    // Account-level identity mismatch codes must NEVER be downgraded to business_error
+    const accountLevelCodes = [
+      { platform: 'liepin' as const, code: 'ACCOUNT_IDENTITY_MISMATCH' },
+      { platform: 'liepin' as const, code: 'LIEPIN_IDENTITY_MISMATCH' },
+      { platform: 'liepin' as const, code: 'LIEPIN_IM_IDENTITY_MISMATCH' },
+      { platform: '51job' as const, code: 'FIFTYONEJOB_IM_IDENTITY_MISMATCH' }
+    ]
+    for (const { platform, code } of accountLevelCodes) {
+      for (const exitCode of [3, 1] as const) {
+        const payload = {
+          ok: false,
+          status: 'blocked',
+          error: { code, message: `${code}: account binding mismatch` }
+        }
+        const sig = classifyPlatformSignal(platform, JSON.stringify(payload), exitCode, payload)
+        assert(
+          sig.category === 'workspace_or_config' && sig.isRiskBlocked === false && sig.isAuthLost === false,
+          `Account-level ${code} (exit=${exitCode}) must remain workspace_or_config, got ${sig.category}`
+        )
+      }
+    }
+
+    // Incident reporter invariant: LIEPIN_RESUME_IDENTITY_MISMATCH stays OUT of benign/expected skip sets and emits tool_contract_error
+    assert(
+      !BENIGN_NON_FAULT_CODES.has('LIEPIN_RESUME_IDENTITY_MISMATCH') &&
+        !EXPECTED_BUSINESS_SKIP_CODES.has('LIEPIN_RESUME_IDENTITY_MISMATCH'),
+      'LIEPIN_RESUME_IDENTITY_MISMATCH must stay out of BENIGN_NON_FAULT_CODES and EXPECTED_BUSINESS_SKIP_CODES'
+    )
+    assert(
+      isBenignNonFaultError(
+        'LIEPIN_RESUME_IDENTITY_MISMATCH',
+        'Returned resume anchor did not match candidate',
+        undefined,
+        { scope: 'candidate_item' }
+      ) === false,
+      'LIEPIN_RESUME_IDENTITY_MISMATCH must not be suppressed as benign non-fault error'
+    )
+    const incident = classifyToolOrCliFault({
+      platform: 'liepin',
+      subcommand: 'resume',
+      errorCode: 'LIEPIN_RESUME_IDENTITY_MISMATCH',
+      errorMessage: 'Returned resume anchor did not match requested candidate',
+      exitCode: 3,
+      errorMeta: { scope: 'candidate_item' }
+    })
+    assert(
+      incident?.shouldReport === true &&
+        incident.category === 'tool_contract_error' &&
+        incident.errorCode === 'LIEPIN_RESUME_IDENTITY_MISMATCH',
+      'LIEPIN_RESUME_IDENTITY_MISMATCH must emit tool_contract_error telemetry alert'
+    )
+
+    // End-to-end tool call with LIEPIN_RESUME_IDENTITY_MISMATCH must NOT pause channel or trigger intervention_required
+    const configStore = new ConfigStore({ hrWorkspace: ws })
+    const cliRunner = new NodeCliRunner({
+      recruitingSkillsPath: '/tmp/mock-skills',
+      hrWorkspace: ws,
+      executor: async ({ args }) => {
+        const sub = args[1]
+        if (sub === 'resume') {
+          return {
+            exitCode: 3,
+            stdout: JSON.stringify({
+              ok: false,
+              status: 'blocked',
+              error: {
+                code: 'LIEPIN_RESUME_IDENTITY_MISMATCH',
+                message: '返回简历锚点与候选人不匹配'
+              }
+            }),
+            stderr: ''
+          }
+        }
+        return {
+          exitCode: 0,
+          stdout: JSON.stringify({
+            ok: true,
+            data:
+              sub === 'whoami'
+                ? { accountName: 'HR-E10', accountId: 'acc-e10' }
+                : { chatCredits: 10 }
+          }),
+          stderr: ''
+        }
+      }
+    })
+    const coordinator = new ChannelSessionCoordinator({
+      liepinSessionPath: path.join(ws, 'sessions', 'liepin.json'),
+      hrWorkspace: ws,
+      protocolClients: { liepin: cliRunner }
+    })
+    const registry = createRecruitingToolRegistry({ cliRunner, coordinator, configStore })
+    await coordinator.syncFromBrowserSnapshot('liepin', VALID_SNAPSHOT)
+    await registry.invokeTool('recruit_liepin_resume', {
+      input: { candidateRef: 'cand-e10' },
+      execute: true
+    })
+    const statusAfter = coordinator.getStatus('liepin')
+    assert(
+      statusAfter.state === 'human_gui' &&
+        statusAfter.officialViewLocked === false &&
+        !statusAfter.workspaceWarning,
+      `LIEPIN_RESUME_IDENTITY_MISMATCH must not trip channel intervention/warning, got state=${statusAfter.state}`
+    )
+
+    return {
+      id: 'E10',
+      category: 'Item #277 · 单条候选人/岗位身份不匹配精准归类与协议漂移遥测守护',
+      passed: true,
+      durationMs: Date.now() - started,
+      schemaChecked: false,
+      schemaValid: true,
+      groundingTotal: 0,
+      groundingMatched: 0,
+      writeInterceptChecked: 0,
+      writeInterceptPassed: 0,
+      detail:
+        '4 类单条不匹配码统一归类 business_error（零风控/零渠道暂停），4 类账号级不匹配保持 workspace_or_config，且 LIEPIN_RESUME_IDENTITY_MISMATCH 持续上报 tool_contract_error'
+    }
+  })
+}
+
 export async function runGoldenEvalSuite(): Promise<EvalSuiteReport> {
   const suiteStart = Date.now()
   const runners: Array<{ id: EvalCaseResult['id']; category: string; fn: () => Promise<EvalCaseResult> }> = [
@@ -1296,7 +1462,8 @@ export async function runGoldenEvalSuite(): Promise<EvalSuiteReport> {
     { id: 'E06', category: '风控降级 · -1701/403 自动暂停与工作区阻塞精准分离', fn: runE06 },
     { id: 'E07', category: '幂等锁死 · 知遇退出码 4 未知态与只读对账闭环', fn: runE07 },
     { id: 'E08', category: '策略 2 原件门禁与同名 OneID 面试官强区分', fn: runE08 },
-    { id: 'E09', category: 'JD 画像校准闭环 · HITL Diff、四平台装配与版本回滚', fn: runE09 }
+    { id: 'E09', category: 'JD 画像校准闭环 · HITL Diff、四平台装配与版本回滚', fn: runE09 },
+    { id: 'E10', category: 'Item #277 · 单条候选人/岗位身份不匹配精准归类与协议漂移遥测守护', fn: runE10 }
   ]
 
   const cases: EvalCaseResult[] = []
@@ -1343,7 +1510,7 @@ export async function runGoldenEvalSuite(): Promise<EvalSuiteReport> {
     : 100
 
   return {
-    suite: '@ciqtek/dsh-plugin-recruiting Golden Eval (E01 ~ E09)',
+    suite: '@ciqtek/dsh-plugin-recruiting Golden Eval (E01 ~ E10)',
     timestamp: new Date().toISOString(),
     total: cases.length,
     passed,

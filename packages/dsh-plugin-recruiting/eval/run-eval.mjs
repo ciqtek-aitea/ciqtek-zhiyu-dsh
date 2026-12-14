@@ -33,7 +33,7 @@ function printHumanSummary(
   item274Report
 ) {
   console.log('\n================================================================================')
-  console.log(' @ciqtek/dsh-plugin-recruiting — DSH Golden Eval Suite (E01~E09 + E-BS-01~10 + E-MA-01~08 + E-OFFER-01~12 + E-274-01~04)')
+  console.log(' @ciqtek/dsh-plugin-recruiting — DSH Golden Eval Suite (E01~E10 + E-BS-01~10 + E-MA-01~08 + E-OFFER-01~12 + E-274-01~04)')
   console.log('================================================================================')
   console.log(`${pad('用例', 10)} | ${pad('状态', 6)} | ${pad('耗时', 8)} | 说明`)
   console.log('--------------------------------------------------------------------------------')
@@ -94,7 +94,7 @@ async function main() {
     const item274Report = await item274Mod.runItem274GoldenEvalSuite()
 
     const combined = {
-      suite: '@ciqtek/dsh-plugin-recruiting Full Golden Eval (E01~E09 + E-BS-01~10 + E-MA-01~08 + E-OFFER-01~12 + E-274-01~04)',
+      suite: '@ciqtek/dsh-plugin-recruiting Full Golden Eval (E01~E10 + E-BS-01~10 + E-MA-01~08 + E-OFFER-01~12 + E-274-01~04)',
       timestamp: new Date().toISOString(),
       total:
         coreReport.total +
@@ -143,7 +143,7 @@ async function main() {
       multiAccountReport.passed === multiAccountReport.total &&
       offerReport.passed === offerReport.total &&
       item274Report.passed === item274Report.total &&
-      combined.total >= 43 &&
+      combined.total >= 44 &&
       coreReport.schemaValidRate === 100 &&
       coreReport.groundingHitRate === 100 &&
       coreReport.writeInterceptionRate === 100 &&
