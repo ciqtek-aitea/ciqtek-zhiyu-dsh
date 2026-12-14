@@ -600,7 +600,7 @@ describe('Multi-Platform Unified Tools, TalentPool Isolation, JobPrompts Sync, a
     })
 
     // Verify all 42 tools pass strict additionalProperties validation & system prompt includes anti-source-grepping rule
-    expect(registeredTools.size).toBe(42)
+    expect(registeredTools.size).toBe(47)
     for (const tool of registeredTools.values()) {
       expect(tool.output.schema).toHaveProperty('additionalProperties', false)
       assertExplicitAdditionalProperties(

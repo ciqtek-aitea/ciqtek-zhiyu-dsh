@@ -526,7 +526,7 @@ describe('Item #223 North-Star Simplified Design (3 Pillars)', () => {
 
   it('Pillar 3 Security: blocks @xs (42-tool static deny + runtime ctx.tools.guard) and [DINGTALK_HM_SESSION] on calibration tools, and verifies North-Star prompt rules', async () => {
     // 1. Static tool list is strictly 42 tools and includes both calibration tools
-    expect(ALL_RECRUITING_TOOL_NAMES).toHaveLength(42)
+    expect(ALL_RECRUITING_TOOL_NAMES).toHaveLength(47)
     expect(ALL_RECRUITING_TOOL_NAMES).toContain('recruit_calibration_list')
     expect(ALL_RECRUITING_TOOL_NAMES).toContain('recruit_calibration_get')
 
@@ -594,7 +594,7 @@ describe('Item #223 North-Star Simplified Design (3 Pillars)', () => {
         skipStartupHydration: true,
         dshToolsModule: createFallbackDshToolsModule()
       })
-      expect(registeredTools.size).toBe(42)
+      expect(registeredTools.size).toBe(47)
       expect(registeredGuard).not.toBeNull()
 
       const xsBlockedList = registeredGuard!({

@@ -293,7 +293,7 @@ async function executeAndAssertOutputSchema<T = unknown>(
 }
 
 describe('Item #254: Plugin Tool outputSchema Horizontal Contract Verification', () => {
-  it('1. All 42 registered DSH tools declare strict output.schema with explicit additionalProperties: false', async () => {
+  it('1. All 47 registered DSH tools declare strict output.schema with explicit additionalProperties: false', async () => {
     const tmpDir = await makeTempDir('item-254-static-')
     const host = createRecruitingHostPlugin({
       hrWorkspace: tmpDir,
@@ -1179,6 +1179,31 @@ describe('Item #254: Plugin Tool outputSchema Horizontal Contract Verification',
     await executeAndAssertOutputSchema(toolMap, 'recruit_beisen_interview_summary', {
       action: 'cancel_watch',
       applyId: '00000000-0000-0000-0000-000000000254'
+    })
+    await executeAndAssertOutputSchema(toolMap, 'recruit_beisen_offer_meta', {
+      action: 'page_info'
+    })
+    await executeAndAssertOutputSchema(toolMap, 'recruit_beisen_offer_list', {
+      action: 'list_by_apply',
+      applyId: '00000000-0000-0000-0000-000000000254',
+      applicantId: '00000000-0000-0000-0000-000000000255'
+    })
+    await executeAndAssertOutputSchema(toolMap, 'recruit_beisen_offer_draft', {
+      action: 'create',
+      offerType: 'intern',
+      applyId: '00000000-0000-0000-0000-000000000254',
+      applicantId: '00000000-0000-0000-0000-000000000255',
+      execute: false
+    })
+    await executeAndAssertOutputSchema(toolMap, 'recruit_beisen_offer_preview', {
+      action: 'letter_vars',
+      offerId: '00000000-0000-0000-0000-000000000256'
+    })
+    await executeAndAssertOutputSchema(toolMap, 'recruit_beisen_offer_action', {
+      action: 'send_offer',
+      offerId: '00000000-0000-0000-0000-000000000256',
+      applyId: '00000000-0000-0000-0000-000000000254',
+      execute: false
     })
 
     // 9. recruit_dingtalk_ask_hm (preview mode, 0 network)

@@ -107,6 +107,11 @@ describe('DSH Cordis Host & Client Adapter', () => {
       'recruit_beisen_web_status',
       'recruit_beisen_web_search_screener',
       'recruit_beisen_web_screen_candidate',
+      'recruit_beisen_offer_meta',
+      'recruit_beisen_offer_list',
+      'recruit_beisen_offer_draft',
+      'recruit_beisen_offer_preview',
+      'recruit_beisen_offer_action',
       'recruit_beisen_interview_summary',
       'recruit_dingtalk_ask_hm',
       'recruit_job_prompt_save',
@@ -128,6 +133,9 @@ describe('DSH Cordis Host & Client Adapter', () => {
         spec.name === 'recruit_beisen_describe' ||
         spec.name === 'recruit_beisen_web_status' ||
         spec.name === 'recruit_beisen_web_search_screener' ||
+        spec.name === 'recruit_beisen_offer_meta' ||
+        spec.name === 'recruit_beisen_offer_list' ||
+        spec.name === 'recruit_beisen_offer_preview' ||
         spec.name === 'recruit_beisen_interview_summary' ||
         spec.name === 'recruit_zhiyu_reviewers' ||
         spec.name === 'recruit_calibration_list' ||
@@ -160,7 +168,7 @@ describe('DSH Cordis Host & Client Adapter', () => {
     expect(attachmentsSpec?.description).not.toContain('attachment-info')
 
     const compiled = createRecruitingDshTools(host, fallbackTools)
-    expect(compiled).toHaveLength(42)
+    expect(compiled).toHaveLength(47)
     for (const tool of compiled) {
       expect(tool.output.schema).toHaveProperty('additionalProperties', false)
       const blocks = tool.output.render({}, { ok: true, roundId: 'r1', candidateCount: 0, filePath: '/tmp/x', grounding: {}, hasPrompt: false, matched: null, items: [], count: 0, platform: 'zhilian', batchId: null, importedCount: 0, skippedCount: 0, uids: [] })
@@ -373,7 +381,7 @@ describe('DSH Cordis Host & Client Adapter', () => {
       turnLockFallbackMs: 120
     })
 
-    expect(registeredTools.size).toBe(42)
+    expect(registeredTools.size).toBe(47)
     expect(guards).toHaveLength(1)
     expect(webRoutes).toHaveLength(1)
     expect(webRoutes[0]?.path).toBe('/api/recruiting')

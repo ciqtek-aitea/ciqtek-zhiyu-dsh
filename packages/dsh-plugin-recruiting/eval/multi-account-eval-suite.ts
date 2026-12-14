@@ -703,22 +703,22 @@ async function runEma08(): Promise<MultiAccountEvalCaseResult> {
       const registered = buildRecruitingDshToolSpecs(host, createFallbackDshToolsModule().ToolArgsError)
         .map((t) => t.name)
         .sort()
-      assert(registered.length === 40, `Expected 40 registered tools, got ${registered.length}`)
-      assert(ALL_RECRUITING_TOOL_NAMES.length === 40, `Expected 40 ALL_RECRUITING_TOOL_NAMES, got ${ALL_RECRUITING_TOOL_NAMES.length}`)
+      assert(registered.length === 47, `Expected 47 registered tools, got ${registered.length}`)
+      assert(ALL_RECRUITING_TOOL_NAMES.length === 47, `Expected 47 ALL_RECRUITING_TOOL_NAMES, got ${ALL_RECRUITING_TOOL_NAMES.length}`)
       assert(ALL_RECRUITING_TOOL_NAMES.includes('recruit_channel_accounts'), 'Missing recruit_channel_accounts in ALL_RECRUITING_TOOL_NAMES')
       assert(JSON.stringify([...ALL_RECRUITING_TOOL_NAMES].sort()) === JSON.stringify(registered), 'ALL_RECRUITING_TOOL_NAMES out of sync with registered tools')
 
       const commMgr = new CommissionRuntimeManager({ homeDir: path.join(dir, 'home') })
       const ensured = await commMgr.ensureCommissionBot()
-      assert(ensured.deniedToolCount === 40, `Expected 40 denied tools on @commission/@xs, got ${ensured.deniedToolCount}`)
+      assert(ensured.deniedToolCount === 47, `Expected 47 denied tools on @commission/@xs, got ${ensured.deniedToolCount}`)
       commMgr.dispose()
 
       return {
         id: 'E-MA-08',
-        category: '@xs 销售提成 40/40 工具隔离同步',
+        category: '@xs 销售提成 47/47 工具隔离同步',
         passed: true,
         durationMs: Date.now() - started,
-        detail: 'ALL_RECRUITING_TOOL_NAMES 含 recruit_channel_accounts 共 40/40 同步注册并全量写入 @commission/@xs tools.deny'
+        detail: 'ALL_RECRUITING_TOOL_NAMES 含 recruit_channel_accounts 与 5 个 Offer 工具共 47/47 同步注册并全量写入 @commission/@xs tools.deny'
       }
     } finally {
       host.dispose()

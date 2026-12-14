@@ -25,25 +25,25 @@ function pad(text, width) {
   return str.length >= width ? str : `${str}${' '.repeat(width - str.length)}`
 }
 
-function printHumanSummary(coreReport, beisenReport, multiAccountReport) {
+function printHumanSummary(coreReport, beisenReport, multiAccountReport, offerReport) {
   console.log('\n================================================================================')
-  console.log(' @ciqtek/dsh-plugin-recruiting — DSH Golden Eval Suite (E01~E09 + E-BS-01~10 + E-MA-01~08)')
+  console.log(' @ciqtek/dsh-plugin-recruiting — DSH Golden Eval Suite (E01~E09 + E-BS-01~10 + E-MA-01~08 + E-OFFER-01~12)')
   console.log('================================================================================')
-  console.log(`${pad('用例', 8)} | ${pad('状态', 6)} | ${pad('耗时', 8)} | 说明`)
+  console.log(`${pad('用例', 10)} | ${pad('状态', 6)} | ${pad('耗时', 8)} | 说明`)
   console.log('--------------------------------------------------------------------------------')
-  for (const c of [...coreReport.cases, ...beisenReport.cases, ...multiAccountReport.cases]) {
-    const status = c.passed ? 'PASS' : 'FAIL'
+  for (const c of [...coreReport.cases, ...beisenReport.cases, ...multiAccountReport.cases, ...offerReport.cases]) {
+    const status = c.skipped ? 'SKIP' : c.passed ? 'PASS' : 'FAIL'
     console.log(
-      `${pad(c.id, 8)} | ${pad(status, 6)} | ${pad(`${c.durationMs}ms`, 8)} | ${c.passed ? c.detail : c.error}`
+      `${pad(c.id, 10)} | ${pad(status, 6)} | ${pad(`${c.durationMs}ms`, 8)} | ${c.passed ? c.detail : c.error}`
     )
   }
   console.log('--------------------------------------------------------------------------------')
-  const total = coreReport.total + beisenReport.total + multiAccountReport.total
-  const passed = coreReport.passed + beisenReport.passed + multiAccountReport.passed
+  const total = coreReport.total + beisenReport.total + multiAccountReport.total + offerReport.total
+  const passed = coreReport.passed + beisenReport.passed + multiAccountReport.passed + offerReport.passed
   console.log(
-    `总汇总: ${passed}/${total} 通过 (Core ${coreReport.passed}/${coreReport.total} + Beisen ${beisenReport.passed}/${beisenReport.total} + MultiAccount ${multiAccountReport.passed}/${multiAccountReport.total}) | Schema 合法率: ${coreReport.schemaValidRate}% | 原文溯源命中率: ${coreReport.groundingHitRate}% | 越权拦截率: ${coreReport.writeInterceptionRate}% / ${beisenReport.writeInterceptionRate}%`
+    `总汇总: ${passed}/${total} 通过 (Core ${coreReport.passed}/${coreReport.total} + Beisen ${beisenReport.passed}/${beisenReport.total} + MultiAccount ${multiAccountReport.passed}/${multiAccountReport.total} + Offer ${offerReport.passed}/${offerReport.total}) | Schema 合法率: ${coreReport.schemaValidRate}% | 原文溯源命中率: ${coreReport.groundingHitRate}% | 越权拦截率: ${coreReport.writeInterceptionRate}% / ${beisenReport.writeInterceptionRate}% / ${offerReport.writeInterceptionRate}%`
   )
-  console.log(`总耗时: ${coreReport.totalDurationMs + beisenReport.totalDurationMs + multiAccountReport.totalDurationMs}ms`)
+  console.log(`总耗时: ${coreReport.totalDurationMs + beisenReport.totalDurationMs + multiAccountReport.totalDurationMs + offerReport.totalDurationMs}ms`)
   console.log('================================================================================\n')
 }
 
@@ -64,16 +64,19 @@ async function main() {
     const beisenReport = await beisenMod.runBeisenGoldenEvalSuite()
     const multiAccountMod = await server.ssrLoadModule('/eval/multi-account-eval-suite.ts')
     const multiAccountReport = await multiAccountMod.runMultiAccountGoldenEvalSuite()
+    const offerMod = await server.ssrLoadModule('/eval/beisen-offer-eval-suite.ts')
+    const offerReport = await offerMod.runBeisenOfferGoldenEvalSuite()
 
     const combined = {
-      suite: '@ciqtek/dsh-plugin-recruiting Full Golden Eval (E01~E09 + E-BS-01~10 + E-MA-01~08)',
+      suite: '@ciqtek/dsh-plugin-recruiting Full Golden Eval (E01~E09 + E-BS-01~10 + E-MA-01~08 + E-OFFER-01~12)',
       timestamp: new Date().toISOString(),
-      total: coreReport.total + beisenReport.total + multiAccountReport.total,
-      passed: coreReport.passed + beisenReport.passed + multiAccountReport.passed,
-      failed: coreReport.failed + beisenReport.failed + multiAccountReport.failed,
+      total: coreReport.total + beisenReport.total + multiAccountReport.total + offerReport.total,
+      passed: coreReport.passed + beisenReport.passed + multiAccountReport.passed + offerReport.passed,
+      failed: coreReport.failed + beisenReport.failed + multiAccountReport.failed + offerReport.failed,
       core: coreReport,
       beisen: beisenReport,
-      multiAccount: multiAccountReport
+      multiAccount: multiAccountReport,
+      beisenOffer: offerReport
     }
 
     if (outPath) {
@@ -84,21 +87,24 @@ async function main() {
     if (jsonOnly) {
       console.log(JSON.stringify(combined, null, 2))
     } else {
-      printHumanSummary(coreReport, beisenReport, multiAccountReport)
+      printHumanSummary(coreReport, beisenReport, multiAccountReport, offerReport)
     }
 
     const allPassed =
       coreReport.failed === 0 &&
       beisenReport.failed === 0 &&
       multiAccountReport.failed === 0 &&
+      offerReport.failed === 0 &&
       coreReport.passed === coreReport.total &&
       beisenReport.passed === beisenReport.total &&
       multiAccountReport.passed === multiAccountReport.total &&
-      combined.total >= 27 &&
+      offerReport.passed === offerReport.total &&
+      combined.total >= 39 &&
       coreReport.schemaValidRate === 100 &&
       coreReport.groundingHitRate === 100 &&
       coreReport.writeInterceptionRate === 100 &&
-      beisenReport.writeInterceptionRate === 100
+      beisenReport.writeInterceptionRate === 100 &&
+      offerReport.writeInterceptionRate === 100
 
     await server.close()
     process.exit(allPassed ? 0 : 1)
