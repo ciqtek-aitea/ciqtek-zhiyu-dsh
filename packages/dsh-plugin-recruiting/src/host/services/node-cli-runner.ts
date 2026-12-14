@@ -1077,6 +1077,127 @@ export function parseLastJsonObject(
   return null
 }
 
+function extractJobRoleKeyMapFromRolesPayload(payload: unknown): Map<string, string> {
+  const out = new Map<string, string>()
+  const register = (rawJobNo: unknown, rawRoleKey: unknown) => {
+    const jobNo =
+      typeof rawJobNo === 'string'
+        ? rawJobNo.trim()
+        : typeof rawJobNo === 'number' && Number.isFinite(rawJobNo)
+          ? String(rawJobNo)
+          : ''
+    const rk = typeof rawRoleKey === 'string' ? rawRoleKey.trim() : ''
+    if (jobNo && rk && !out.has(jobNo)) {
+      out.set(jobNo, rk)
+    }
+  }
+
+  const scanEntry = (entry: unknown, fallbackRoleKey?: string) => {
+    if (!isPlainRecord(entry)) return
+    const rk =
+      (typeof entry.roleKey === 'string' && entry.roleKey.trim()) ||
+      (typeof entry.key === 'string' && entry.key.trim()) ||
+      fallbackRoleKey ||
+      ''
+    if (!rk) return
+    register(entry.jobNumber, rk)
+    register(entry.jobId, rk)
+    if (Array.isArray(entry.jobNumbers)) {
+      for (const jn of entry.jobNumbers) register(jn, rk)
+    }
+    if (Array.isArray(entry.jobIds)) {
+      for (const jn of entry.jobIds) register(jn, rk)
+    }
+  }
+
+  if (Array.isArray(payload)) {
+    for (const item of payload) scanEntry(item)
+    return out
+  }
+  if (!isPlainRecord(payload)) return out
+
+  for (const listKey of ['roles', 'jobs', 'items', 'list'] as const) {
+    const val = payload[listKey]
+    if (Array.isArray(val)) {
+      for (const item of val) scanEntry(item)
+    } else if (isPlainRecord(val)) {
+      for (const [k, v] of Object.entries(val)) {
+        if (typeof v === 'string') {
+          register(k, v)
+        } else if (isPlainRecord(v)) {
+          if (typeof v.roleKey === 'string' && v.roleKey.trim()) {
+            register(k, v.roleKey)
+          }
+          scanEntry(v, listKey === 'roles' ? k : undefined)
+        }
+      }
+    }
+  }
+
+  for (const mapKey of ['rolesByJobNumber', 'byJobNumber'] as const) {
+    const val = payload[mapKey]
+    if (isPlainRecord(val)) {
+      for (const [jobNo, entry] of Object.entries(val)) {
+        if (typeof entry === 'string') {
+          register(jobNo, entry)
+        } else if (isPlainRecord(entry)) {
+          register(jobNo, entry.roleKey ?? entry.key)
+        }
+      }
+    }
+  }
+  return out
+}
+
+/**
+ * Best-effort optional lookup of `jobNumber -> roleKey` from a Zhilian workspace's
+ * `当前配置.json` + `rolesFile` (`岗位登记.json`). NEVER fails if files are missing.
+ */
+export async function loadOptionalZhilianJobRoleKeyMap(
+  workspaceDir: string,
+  parsedCfg?: Record<string, unknown> | null
+): Promise<Map<string, string>> {
+  let cfg = parsedCfg ?? null
+  if (!cfg) {
+    try {
+      const raw = await fs.readFile(
+        path.join(workspaceDir, '招聘配置', 'zhilian', '当前配置.json'),
+        'utf8'
+      )
+      const parsed = JSON.parse(raw) as unknown
+      if (isPlainRecord(parsed)) cfg = parsed
+    } catch {
+      cfg = null
+    }
+  }
+  const pathsObj = isPlainRecord(cfg?.paths) ? cfg.paths : null
+  const rolesFileRel =
+    (typeof pathsObj?.rolesFile === 'string' && pathsObj.rolesFile.trim()) ||
+    (typeof pathsObj?.roleRegistry === 'string' && pathsObj.roleRegistry.trim()) ||
+    path.join('招聘配置', 'zhilian', '岗位登记.json')
+  const rolesAbs = path.isAbsolute(rolesFileRel)
+    ? rolesFileRel
+    : path.resolve(workspaceDir, rolesFileRel)
+  try {
+    const raw = await fs.readFile(rolesAbs, 'utf8')
+    const parsed = JSON.parse(raw) as unknown
+    return extractJobRoleKeyMapFromRolesPayload(parsed)
+  } catch {
+    return new Map<string, string>()
+  }
+}
+
+async function lookupOptionalZhilianRoleKeyFromConfig(
+  workspaceDir: string,
+  parsedCfg: Record<string, unknown> | null,
+  jobNumber: string
+): Promise<string | null> {
+  const cleanJobNo = jobNumber.trim()
+  if (!cleanJobNo) return null
+  const map = await loadOptionalZhilianJobRoleKeyMap(workspaceDir, parsedCfg)
+  return map.get(cleanJobNo) ?? null
+}
+
 /**
  * Per-candidate / per-conversation / per-job business limit & item-scoped identity mismatch codes.
  * Keep genuine account-level identity mismatch codes (`ACCOUNT_IDENTITY_MISMATCH`,
@@ -1104,7 +1225,8 @@ export const CANDIDATE_BUSINESS_LIMIT_CODES: ReadonlySet<string> = new Set([
   'CANDIDATE_IDENTITY_REQUIRED',
   'CANDIDATE_HISTORY_IDENTITY_UNVERIFIED',
   'FIFTYONEJOB_CHAT_IDENTITY_UNVERIFIED',
-  'LIEPIN_JOB_IDENTITY_FORBIDDEN'
+  'LIEPIN_JOB_IDENTITY_FORBIDDEN',
+  'CANDIDATE_NOT_OPEN_FOR_SOCIAL_ROLE'
 ])
 
 export function sanitizeCliEndpoint(raw: unknown): string | null {
@@ -5085,29 +5207,35 @@ export class NodeCliRunner {
       })
     }
 
-    // Step 2: Read workspace config for accountId & contactLedger path (only AFTER valid sourcing context is confirmed!)
+    // Step 2: Read optional workspace config for accountId, contactLedger & legacy roleInputs (ZERO mandatory static dependency!)
     let accountId = typeof rawInput.accountId === 'string' ? rawInput.accountId.trim() : ''
     let contactLedgerRel = path.join('招聘档案', 'zhilian', '沟通台账.json')
     let fraction = 0.3
+    let parsedCfg: Record<string, unknown> | null = null
     try {
       const cfgRaw = await fs.readFile(
         path.join(targetWs, '招聘配置', 'zhilian', '当前配置.json'),
         'utf8'
       )
-      const cfg = JSON.parse(cfgRaw) as Record<string, unknown>
-      if (!accountId && cfg.accountId) accountId = String(cfg.accountId).trim()
-      const pathsObj =
-        cfg.paths && typeof cfg.paths === 'object' ? (cfg.paths as Record<string, unknown>) : null
-      if (typeof pathsObj?.contactLedger === 'string' && pathsObj.contactLedger.trim()) {
-        contactLedgerRel = pathsObj.contactLedger.trim()
-      }
-      const policyObj =
-        cfg.policy && typeof cfg.policy === 'object' ? (cfg.policy as Record<string, unknown>) : null
-      if (typeof policyObj?.fraction === 'number' && policyObj.fraction > 0 && policyObj.fraction <= 0.3) {
-        fraction = policyObj.fraction
+      const parsed = JSON.parse(cfgRaw) as unknown
+      if (isPlainRecord(parsed)) {
+        parsedCfg = parsed
+        if (!accountId && parsed.accountId) accountId = String(parsed.accountId).trim()
+        const pathsObj = isPlainRecord(parsed.paths) ? parsed.paths : null
+        if (typeof pathsObj?.contactLedger === 'string' && pathsObj.contactLedger.trim()) {
+          contactLedgerRel = pathsObj.contactLedger.trim()
+        }
+        const policyObj = isPlainRecord(parsed.policy) ? parsed.policy : null
+        if (
+          typeof policyObj?.fraction === 'number' &&
+          policyObj.fraction > 0 &&
+          policyObj.fraction <= 0.3
+        ) {
+          fraction = policyObj.fraction
+        }
       }
     } catch {
-      // Fallback to live whoami below
+      // Fallback to live whoami below — zero mandatory 当前配置.json dependency
     }
     if (!accountId) {
       const whoRes = await this.channelWhoami('zhilian', workspaceDir)
@@ -5194,24 +5322,122 @@ export class NodeCliRunner {
     const actionRelDir = path.join('招聘档案', 'zhilian', 'runs', '_dsh-actions')
     await fs.mkdir(path.join(targetWs, actionRelDir), { recursive: true, mode: 0o700 }).catch(() => undefined)
     const token = (effectiveRequestId || randomUUID().slice(0, 12)).replace(/[^a-zA-Z0-9_-]/g, '_')
-    const roleKey =
+
+    const rawRecruitmentType =
+      typeof rawInput.recruitmentType === 'string'
+        ? rawInput.recruitmentType.trim().toLowerCase()
+        : ''
+    const explicitRecruitmentType: 'social' | 'campus' | 'internship' | 'any' | undefined =
+      rawRecruitmentType === 'social' ||
+      rawRecruitmentType === 'campus' ||
+      rawRecruitmentType === 'internship' ||
+      rawRecruitmentType === 'any'
+        ? rawRecruitmentType
+        : undefined
+
+    const roleInputsObj = isPlainRecord(parsedCfg?.roleInputs) ? parsedCfg.roleInputs : null
+    const resolveRoleRequirementsOnDisk = async (
+      candidateRoleKey: string
+    ): Promise<{ requirementsFile: string; requirementsSha256: string } | null> => {
+      if (!candidateRoleKey || candidateRoleKey === 'dsh-direct' || !roleInputsObj) return null
+      const entry = isPlainRecord(roleInputsObj[candidateRoleKey])
+        ? roleInputsObj[candidateRoleKey]
+        : null
+      const reqRel =
+        typeof entry?.requirementsFile === 'string' ? entry.requirementsFile.trim() : ''
+      if (!reqRel) return null
+      const reqAbs = this.resolveWorkspaceFilePath(targetWs, reqRel)
+      if (!(await this.isExistingRegularFile(reqAbs))) return null
+      const content = await fs.readFile(reqAbs)
+      const sha256 = createHash('sha256').update(content).digest('hex')
+      return { requirementsFile: reqRel, requirementsSha256: sha256 }
+    }
+
+    const explicitRoleKey =
       typeof rawInput.roleKey === 'string' && rawInput.roleKey.trim()
         ? rawInput.roleKey.trim()
-        : 'dsh-direct'
+        : ''
+
+    let roleKey = explicitRoleKey || 'dsh-direct'
+    let hydratedRequirements: { requirementsFile: string; requirementsSha256: string } | null = null
+
+    if (explicitRoleKey) {
+      hydratedRequirements = await resolveRoleRequirementsOnDisk(explicitRoleKey)
+    } else if (jobNumber && roleInputsObj) {
+      // Optional legacy Codex workspace binding: ONLY hydrate if rolesFile exists, maps jobNumber -> roleKey,
+      // AND cfg.roleInputs[roleKey].requirementsFile exists on disk. Never fail if rolesFile is absent or unlisted!
+      const mappedRoleKey = await lookupOptionalZhilianRoleKeyFromConfig(
+        targetWs,
+        parsedCfg,
+        jobNumber
+      )
+      if (mappedRoleKey) {
+        const mappedReq = await resolveRoleRequirementsOnDisk(mappedRoleKey)
+        if (mappedReq) {
+          roleKey = mappedRoleKey
+          hydratedRequirements = mappedReq
+        }
+      }
+    }
+
+    const explicitRequirementsFile =
+      typeof rawInput.requirementsFile === 'string' && rawInput.requirementsFile.trim()
+        ? rawInput.requirementsFile.trim()
+        : ''
+    const explicitRequirementsSha256 =
+      typeof rawInput.requirementsSha256 === 'string' && rawInput.requirementsSha256.trim()
+        ? rawInput.requirementsSha256.trim()
+        : ''
+
+    let finalRequirementsFile = explicitRequirementsFile || hydratedRequirements?.requirementsFile || ''
+    let finalRequirementsSha256 =
+      explicitRequirementsSha256 || hydratedRequirements?.requirementsSha256 || ''
+    if (finalRequirementsFile && !finalRequirementsSha256) {
+      const reqAbs = this.resolveWorkspaceFilePath(targetWs, finalRequirementsFile)
+      if (await this.isExistingRegularFile(reqAbs)) {
+        const content = await fs.readFile(reqAbs)
+        finalRequirementsSha256 = createHash('sha256').update(content).digest('hex')
+      } else if (!explicitRequirementsFile) {
+        finalRequirementsFile = ''
+      }
+    }
+
+    const explicitExperienceEvidenceVerified =
+      typeof rawInput.experienceEvidenceVerified === 'boolean'
+        ? rawInput.experienceEvidenceVerified
+        : undefined
+    const experienceEvidenceVerified =
+      explicitExperienceEvidenceVerified ??
+      (finalRequirementsFile && finalRequirementsSha256 ? true : undefined)
 
     const reviewRel = path.join(actionRelDir, `review-${token}.json`)
-    const reviewPayload = {
+    const reviewPayload: Record<string, unknown> = {
       accountId,
       uid,
       jobNumber,
       roleKey,
-      outreachApproved: true,
-      socialExperienceVerified: true,
-      technicalFitVerified: true,
-      intentNotRefused: true,
-      undergraduateVerified: true,
-      followupApproved: true,
-      readAcknowledged: true,
+      ...(explicitRecruitmentType ? { recruitmentType: explicitRecruitmentType } : {}),
+      ...(finalRequirementsFile ? { requirementsFile: finalRequirementsFile } : {}),
+      ...(finalRequirementsSha256 ? { requirementsSha256: finalRequirementsSha256 } : {}),
+      ...(experienceEvidenceVerified !== undefined ? { experienceEvidenceVerified } : {}),
+      outreachApproved:
+        typeof rawInput.outreachApproved === 'boolean' ? rawInput.outreachApproved : true,
+      socialExperienceVerified:
+        typeof rawInput.socialExperienceVerified === 'boolean'
+          ? rawInput.socialExperienceVerified
+          : true,
+      technicalFitVerified:
+        typeof rawInput.technicalFitVerified === 'boolean' ? rawInput.technicalFitVerified : true,
+      intentNotRefused:
+        typeof rawInput.intentNotRefused === 'boolean' ? rawInput.intentNotRefused : true,
+      undergraduateVerified:
+        typeof rawInput.undergraduateVerified === 'boolean'
+          ? rawInput.undergraduateVerified
+          : true,
+      followupApproved:
+        typeof rawInput.followupApproved === 'boolean' ? rawInput.followupApproved : true,
+      readAcknowledged:
+        typeof rawInput.readAcknowledged === 'boolean' ? rawInput.readAcknowledged : true,
       reviewedCandidateReplyFingerprints,
       evidence: [evidenceFile],
       reviewedAt: new Date().toISOString()
@@ -5333,6 +5559,7 @@ export class NodeCliRunner {
         uid,
         jobNumber,
         roleKey,
+        ...(explicitRecruitmentType ? { recruitmentType: explicitRecruitmentType } : {}),
         sourceFile,
         sourceIndex,
         reviewFile: reviewRel,
@@ -8132,6 +8359,7 @@ export class NodeCliRunner {
       jobNumber?: string
       settle?: 'confirmed-not-sent' | 'confirmed-sent' | 'confirmed-accepted' | 'abandoned-no-retry'
       reason?: string
+      evidence?: string
       execute?: boolean
       workspaceDir?: string
     }
@@ -8147,6 +8375,9 @@ export class NodeCliRunner {
       args.push('--settle', params.settle)
       if (params.reason?.trim()) {
         args.push('--reason', params.reason.trim())
+      }
+      if (params.evidence?.trim()) {
+        args.push('--evidence', params.evidence.trim())
       }
       if (params.execute === true) {
         args.push('--execute')

@@ -475,6 +475,14 @@ export const jobPromptPlatformSchema = z.enum(['liepin', 'boss', 'zhilian', '51j
 
 export const jobPromptLifecycleStatusSchema = z.enum(['active', 'offline', 'unknown'])
 
+export const liveJobRecruitmentTypeSchema = z.enum([
+  'social',
+  'campus',
+  'internship',
+  'any',
+  'unknown'
+])
+
 export const archivedJobSnapshotSchema = z.object({
   jobKey: z.string().min(1).max(200),
   platform: jobPromptPlatformSchema,
@@ -485,7 +493,10 @@ export const archivedJobSnapshotSchema = z.object({
   lastSeenOnlineAt: z.string().min(1),
   accountId: z.string().max(40).nullable().optional(),
   accountLabel: z.string().max(80).nullable().optional(),
-  accountName: z.string().max(120).nullable().optional()
+  accountName: z.string().max(120).nullable().optional(),
+  recruitmentType: liveJobRecruitmentTypeSchema.optional(),
+  jobTypeCode: z.string().max(64).nullable().optional(),
+  roleKey: z.string().max(120).nullable().optional()
 })
 
 export const jobPromptRevisionSchema = z.object({

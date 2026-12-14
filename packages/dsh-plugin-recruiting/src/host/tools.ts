@@ -49,8 +49,16 @@ import { AutoZhiyuPushService } from './services/auto-zhiyu-push-service.js'
 import { CaptureBatchStore } from './services/capture-batch-store.js'
 import type { ChannelSessionCoordinator } from './services/channel-coordinator.js'
 import type { ConfigStore } from './services/config-store.js'
-import { extractLivePlatformJobs, JobPromptStore } from './services/job-prompt-store.js'
-import type { CliExecutionResult, NodeCliRunner } from './services/node-cli-runner.js'
+import {
+  extractLiveJobMetadata,
+  extractLivePlatformJobs,
+  JobPromptStore
+} from './services/job-prompt-store.js'
+import {
+  loadOptionalZhilianJobRoleKeyMap,
+  type CliExecutionResult,
+  type NodeCliRunner
+} from './services/node-cli-runner.js'
 import { ingestResumeJsonFiles } from './services/shell-resume-ingestor.js'
 import {
   extractUnmaskedEmail,
@@ -722,7 +730,9 @@ export const channelControlledChatWriteInputSchema = z.object({
   dailyTargetUsed: z.number().int().min(1).max(100000).optional(),
   messageIds: z.array(z.union([z.string(), z.number()]).transform((v) => String(v).trim())).optional(),
   reason: z.string().trim().min(1).optional(),
-  handledEvidence: z.string().trim().min(1).optional()
+  handledEvidence: z.string().trim().min(1).optional(),
+  recruitmentType: z.enum(['social', 'campus', 'internship', 'any']).optional(),
+  roleKey: z.string().trim().min(1).optional()
 })
 
 export const workbenchImportResumesInputSchema = z.object({
@@ -1049,7 +1059,8 @@ async function attachPromptsToPlatformJobsPayload(
   platform: PlatformId,
   rawData: unknown,
   jobPromptStore: JobPromptStore,
-  accountId?: string | null
+  accountId?: string | null,
+  optionalRoleKeyMap?: ReadonlyMap<string, string>
 ): Promise<unknown> {
   if (!rawData || typeof rawData !== 'object') return rawData
 
@@ -1072,6 +1083,7 @@ async function attachPromptsToPlatformJobsPayload(
         'job_id',
         'positionId'
       ])
+      const jobNumber = readFirstNonEmptyString(obj, ['jobNumber', 'positionNumber', 'number'])
       const jobTitle = readFirstNonEmptyString(obj, [
         'jobTitle',
         'jobName',
@@ -1079,8 +1091,21 @@ async function attachPromptsToPlatformJobsPayload(
         'name',
         'positionName'
       ])
+      const liveMeta = extractLiveJobMetadata(platform, obj, jobTitle)
+      const resolvedRoleKey =
+        liveMeta.roleKey ??
+        (jobNumber ? optionalRoleKeyMap?.get(jobNumber) : undefined) ??
+        (jobId ? optionalRoleKeyMap?.get(jobId) : undefined) ??
+        null
+      const baseAnnotated: Record<string, unknown> = {
+        ...obj,
+        platform,
+        recruitmentType: liveMeta.recruitmentType,
+        jobTypeCode: liveMeta.jobTypeCode,
+        roleKey: resolvedRoleKey
+      }
       if (!jobId && !jobTitle) {
-        out.push(obj)
+        out.push(baseAnnotated)
         continue
       }
       const resolved = await jobPromptStore.resolveForJob({
@@ -1092,14 +1117,13 @@ async function attachPromptsToPlatformJobsPayload(
       if (resolved.hasPrompt && resolved.matched) {
         configuredMap.set(resolved.matched.jobKey, resolved.matched)
         out.push({
-          ...obj,
-          platform,
+          ...baseAnnotated,
           reviewJobPrompt: resolved.matched.prompt,
           reviewJobPromptKey: resolved.matched.jobKey,
           reviewJobPromptUpdatedAt: resolved.matched.updatedAt
         })
       } else {
-        out.push({ ...obj, platform })
+        out.push(baseAnnotated)
       }
     }
     return out
@@ -2798,11 +2822,18 @@ export function createRecruitingToolRegistry(
             })
             .catch(() => undefined)
         }
+        const optionalRoleKeyMap =
+          input.platform === 'zhilian' && resolved.slot.workspaceDir
+            ? await loadOptionalZhilianJobRoleKeyMap(resolved.slot.workspaceDir).catch(
+                () => new Map<string, string>()
+              )
+            : undefined
         const enrichedData = await attachPromptsToPlatformJobsPayload(
           input.platform,
           result.data,
           jobPromptStore,
-          resolved.accountId
+          resolved.accountId,
+          optionalRoleKeyMap
         ).catch(() => result.data)
         return formatAccountCliToolResult({ ...result, data: enrichedData }, resolved)
       }
@@ -4092,7 +4123,9 @@ export function createRecruitingToolRegistry(
       ['dailyTargetUsed', parsed.dailyTargetUsed],
       ['messageIds', parsed.messageIds],
       ['reason', parsed.reason],
-      ['handledEvidence', parsed.handledEvidence]
+      ['handledEvidence', parsed.handledEvidence],
+      ['recruitmentType', parsed.recruitmentType],
+      ['roleKey', parsed.roleKey]
     ]
     for (const [k, v] of topScalarPairs) {
       if (v !== undefined && base[k] === undefined) {

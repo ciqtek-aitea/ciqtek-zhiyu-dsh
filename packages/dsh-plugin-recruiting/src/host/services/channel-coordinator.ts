@@ -19,12 +19,14 @@ import type {
   ChannelInterventionKind,
   ChannelLockMode,
   ChannelQuotaSummary,
+  ChannelReconcileStaleLockEvidence,
   ChannelReconcileStaleLockResult,
   ChannelSessionStatus,
   ChannelSlotKey,
   ChannelWorkspaceWarning,
   PlatformId,
-  ResolvedChannelAccountSlot
+  ResolvedChannelAccountSlot,
+  StaleLockConfirmDisposition
 } from '../../shared/types.js'
 import {
   archiveLockFileToResolved,
@@ -494,6 +496,7 @@ export interface ChannelProtocolClient {
     jobNumber?: string
     settle?: 'confirmed-not-sent' | 'confirmed-sent' | 'confirmed-accepted' | 'abandoned-no-retry'
     reason?: string
+    evidence?: string
     execute?: boolean
     workspaceDir?: string
   }) => Promise<CliExecutionResult<Record<string, unknown>>>
@@ -782,6 +785,104 @@ export function createPlatformProtocolClient(
       ),
     abortActive: () => runner.abortActive(slot ? slot.slotKey : platform)
   }
+}
+
+function extractReconcileEvidenceFromPayload(
+  payload: Record<string, unknown> | null
+): { confirmed: boolean | null; historyCount: number | null } {
+  if (!payload) {
+    return { confirmed: null, historyCount: null }
+  }
+  const asRec = (val: unknown): Record<string, unknown> | null =>
+    val && typeof val === 'object' && !Array.isArray(val) ? (val as Record<string, unknown>) : null
+
+  const sources: Record<string, unknown>[] = [payload]
+  for (const key of [
+    'reconciliation',
+    'result',
+    'evidence',
+    'summary',
+    'verification',
+    'data',
+    'history'
+  ] as const) {
+    const nested = asRec(payload[key])
+    if (nested) sources.push(nested)
+  }
+
+  let historyCount: number | null = null
+  for (const src of sources) {
+    for (const numKey of [
+      'historyCount',
+      'messageCount',
+      'messagesCount',
+      'matchedCount',
+      'sentCount',
+      'outboundCount'
+    ] as const) {
+      const v = src[numKey]
+      if (typeof v === 'number' && Number.isFinite(v) && v >= 0) {
+        historyCount = Math.floor(v)
+        break
+      }
+    }
+    if (historyCount !== null) break
+    if (Array.isArray(src.messages)) {
+      historyCount = src.messages.length
+      break
+    }
+    if (Array.isArray(src.history)) {
+      historyCount = src.history.length
+      break
+    }
+  }
+
+  let confirmed: boolean | null = null
+  for (const src of sources) {
+    for (const boolKey of ['confirmed', 'sent', 'matched', 'messageSent', 'delivered'] as const) {
+      if (typeof src[boolKey] === 'boolean') {
+        confirmed = src[boolKey] as boolean
+        break
+      }
+    }
+    if (confirmed !== null) break
+    for (const strKey of ['status', 'outcome', 'disposition', 'reconcileStatus'] as const) {
+      const raw = src[strKey]
+      if (typeof raw !== 'string') continue
+      const norm = raw.trim().toLowerCase()
+      if (
+        norm === 'confirmed' ||
+        norm === 'confirmed-sent' ||
+        norm === 'confirmed_sent' ||
+        norm === 'sent' ||
+        norm === 'delivered' ||
+        norm === 'matched'
+      ) {
+        confirmed = true
+        break
+      }
+      if (
+        norm === 'confirmed-not-sent' ||
+        norm === 'confirmed_not_sent' ||
+        norm === 'not-sent' ||
+        norm === 'not_sent' ||
+        norm === 'not-found' ||
+        norm === 'not_found' ||
+        norm === 'unconfirmed' ||
+        norm === 'no_match'
+      ) {
+        confirmed = false
+        break
+      }
+    }
+    if (confirmed !== null) break
+  }
+
+  if (confirmed === null && historyCount === 0) {
+    confirmed = false
+  }
+
+  return { confirmed, historyCount }
 }
 
 interface ExtractedWhoamiIdentity {
@@ -3873,11 +3974,17 @@ export class ChannelSessionCoordinator {
   /**
    * Strictly bounded stale-lock reconciliation (`POST /api/recruiting/channels/:platform/reconcile-stale-lock`).
    * Hard server guardrails:
-   * 1. Refuses with HTTP 409 (`ACCOUNT_LOCK_ACTIVE_PID`) if any discovered lock has `pidAlive === true`.
-   * 2. Allows auditable offline settle ONLY when verified `operation === 'mark-read'` OR verified
-   *    pre-submission (`hasSubmission === false` && (`intentStatus === 'prepared'` || `definitiveNoEffect === true`)).
-   * 3. For ANY real outbound write with `hasSubmission === true` or post-dispatch `unknown`:
-   *    STRICTLY REFUSES auto-clear, runs read-only online `reconcile` only, and returns verification evidence.
+   * 1. Redline 1 (No Blind Auto-Clear): Without `confirmDisposition`, Tier C writes (`greet`/`send`/`request-attachment`)
+   *    run read-only `reconcile` ONLY, return structured evidence (`canConfirmSettle`, `recommendedDisposition`,
+   *    `confirmed`, `historyCount`, `needsConfirmation: true`), and NEVER mutate or auto-clear the lock.
+   * 2. Redline 2 (Live PID Hard Refuse): Refuses with HTTP 409 (`ACCOUNT_LOCK_ACTIVE_PID`) if any discovered lock has `pidAlive === true`.
+   * 3. Redline 3 (Submission Guard): If `confirmDisposition === 'confirmed-not-sent'` and `hasSubmission === true`,
+   *    ALWAYS refuses with HTTP 409 (`STALE_LOCK_HAS_SUBMISSION`).
+   * 4. Redline 4 (Read-Only Reconcile Agreement): Before invoking `--settle <disposition> --execute`, runs live read-only
+   *    `reconcile` and refuses with HTTP 409 (`STALE_LOCK_RECONCILE_CONFLICT`) if read-only reconcile proved the message
+   *    was actually sent (`confirmed === true`) while caller requested `'confirmed-not-sent'`.
+   * 5. Allows automatic offline settle without `confirmDisposition` ONLY when verified `operation === 'mark-read'` OR
+   *    verified pre-submission (`hasSubmission === false` && (`intentStatus === 'prepared'` || `definitiveNoEffect === true`)).
    */
   async reconcileStaleLock(
     target: ChannelTarget,
@@ -3885,6 +3992,8 @@ export class ChannelSessionCoordinator {
       accountId?: string
       requestId?: string
       note?: string
+      confirmDisposition?: StaleLockConfirmDisposition
+      reason?: string
     } = {}
   ): Promise<ChannelReconcileStaleLockResult> {
     const { platform, slotKey } = this.resolveSlotTarget(target, options.accountId)
@@ -3894,6 +4003,7 @@ export class ChannelSessionCoordinator {
     const slotDir = this.getSlotStateDir(slotKey)
     const slotWorkspace = this.getSlotWorkspaceDir(slotKey)
     const label = platformDisplayName(platform)
+    const confirmDisposition = options.confirmDisposition
 
     const inspected = await inspectSlotLocksAndIntents(slotDir, {
       platform,
@@ -3901,7 +4011,7 @@ export class ChannelSessionCoordinator {
       isPidAlive: this.isPidAlive
     })
 
-    // Hard Guardrail 1: Refuse if any live PID holds an active lock
+    // Redline 2: Refuse with HTTP 409 if any live PID holds an active lock
     const activeLock =
       (options.requestId
         ? inspected.activePidLocks.find((l) => l.requestId === options.requestId)
@@ -3967,6 +4077,7 @@ export class ChannelSessionCoordinator {
         action: 'no_stale_lock',
         cleared: false,
         refusedAutoClear: false,
+        needsConfirmation: false,
         reasonCode: 'NO_STALE_LOCK',
         message: `${label}未检测到残留写锁或未决写操作。`,
         platform,
@@ -4004,6 +4115,25 @@ export class ChannelSessionCoordinator {
       intentStatus: targetIntentStatus
     }
 
+    // Redline 3 (Submission Guard): NEVER allow `confirmed-not-sent` when `hasSubmission === true`!
+    if (confirmDisposition === 'confirmed-not-sent' && targetHasSubmission === true) {
+      const err = new Error(
+        `${label}该残留锁已存在外发提交记录（hasSubmission=true，requestId=${targetRequestId || '未知'}），严禁按「confirmed-not-sent（未发出）」结算解锁以防重复发送。`
+      ) as Error & { code?: string; details?: Record<string, unknown> }
+      err.code = 'STALE_LOCK_HAS_SUBMISSION'
+      err.details = {
+        platform,
+        accountId,
+        requestId: targetRequestId,
+        operation: targetOperation,
+        pid: targetPid,
+        pidAlive: targetPidAlive,
+        hasSubmission: true,
+        confirmDisposition
+      }
+      throw err
+    }
+
     const isIdempotentMarkRead = isIdempotentReadStateOperation(targetOperation)
     const isVerifiedPreSubmission =
       targetHasSubmission === false &&
@@ -4016,18 +4146,49 @@ export class ChannelSessionCoordinator {
 
     const client = this.protocolClients.get(slotKey)
 
-    // Hard Guardrail 3: For ANY real outbound write with hasSubmission === true or post-dispatch unknown,
-    // STRICTLY REFUSE auto-clear and execute read-only online reconcile ONLY!
-    if (!eligibleForSafeOfflineSettle) {
-      let reconcileRes: CliExecutionResult<Record<string, unknown>> | null = null
-      if (targetRequestId && client?.reconcile) {
-        reconcileRes = await client
-          .reconcile({
-            requestId: targetRequestId,
-            workspaceDir: slotWorkspace ?? undefined
-          })
-          .catch(() => null)
+    const refreshStatusAfterClear = async (): Promise<ChannelSessionStatus> => {
+      const remaining = await inspectSlotLocksAndIntents(slotDir, {
+        platform,
+        now: this.now,
+        isPidAlive: this.isPidAlive
+      }).catch(() => null)
+      const hasMoreLocks = Boolean(
+        remaining &&
+          (remaining.activePidLocks.length > 0 ||
+            remaining.staleLocks.length > 0 ||
+            remaining.suppressedMarkReadLocks.length > 0 ||
+            remaining.allUnresolvedIntents.length > 0)
+      )
+      const prev = this.getStatus(slotKey)
+      const isLockWarning = Boolean(
+        prev.workspaceWarning &&
+          (prev.workspaceWarning.canReconcileStaleLock ||
+            isWriteLockErrorCode(prev.workspaceWarning.code, prev.workspaceWarning.message))
+      )
+      const isLockIntervention =
+        prev.state === 'intervention_required' &&
+        isWriteLockErrorCode(prev.interventionCode, prev.interventionReason)
+      if (!hasMoreLocks && (isLockWarning || isLockIntervention)) {
+        return this.transition(slotKey, {
+          ...(isLockIntervention
+            ? {
+                state: 'human_gui' as const,
+                interventionKind: null,
+                interventionCode: null,
+                interventionReason: null,
+                officialViewLocked: false,
+                protocolAllowed: false
+              }
+            : {}),
+          ...(isLockWarning ? { workspaceWarning: null } : {})
+        })
       }
+      return prev
+    }
+
+    // Tier C real outbound writes (hasSubmission === true or post-dispatch unknown):
+    if (!eligibleForSafeOfflineSettle) {
+      const supportsCliSettle = platform === 'boss'
       const telemetry = formatLockTelemetrySummary({
         operation: targetOperation,
         requestId: targetRequestId,
@@ -4036,29 +4197,239 @@ export class ChannelSessionCoordinator {
         hasSubmission: targetHasSubmission,
         receiptOutcome: targetReceiptOutcome
       })
-      const reasonCode = targetHasSubmission
-        ? 'POST_SUBMISSION_AUTO_CLEAR_REFUSED'
-        : 'POST_DISPATCH_UNKNOWN_AUTO_CLEAR_REFUSED'
+
+      // Step 1 (Always run live read-only reconcile FIRST for both blind checks and confirmed-settle agreement!)
+      let readOnlyRes: CliExecutionResult<Record<string, unknown>> | null = null
+      if (targetRequestId && client?.reconcile) {
+        readOnlyRes = await client
+          .reconcile({
+            requestId: targetRequestId,
+            workspaceDir: slotWorkspace ?? undefined
+          })
+          .catch(() => null)
+      }
+
+      const parsedProof = extractReconcileEvidenceFromPayload(readOnlyRes?.data ?? null)
+      const reconcileOk = readOnlyRes?.ok ?? false
+
+      let recommendedDisposition: StaleLockConfirmDisposition | null = null
+      let canConfirmSettle = false
+      if (supportsCliSettle && targetPidAlive !== true && reconcileOk) {
+        if (targetHasSubmission === false && parsedProof.confirmed === false) {
+          canConfirmSettle = true
+          recommendedDisposition = 'confirmed-not-sent'
+        } else if (parsedProof.confirmed === true) {
+          canConfirmSettle = true
+          recommendedDisposition = 'confirmed-sent'
+        }
+      }
+
+      const structuredEvidence: ChannelReconcileStaleLockEvidence = {
+        requestId: targetRequestId,
+        operation: targetOperation,
+        pidAlive: targetPidAlive,
+        hasSubmission: targetHasSubmission,
+        confirmed: parsedProof.confirmed,
+        historyCount: parsedProof.historyCount,
+        canConfirmSettle,
+        recommendedDisposition
+      }
+
+      // Redline 1 (No Blind Auto-Clear): Without explicit `confirmDisposition`, NEVER auto-clear!
+      if (!confirmDisposition) {
+        const reasonCode = targetHasSubmission
+          ? 'POST_SUBMISSION_AUTO_CLEAR_REFUSED'
+          : 'POST_DISPATCH_UNKNOWN_AUTO_CLEAR_REFUSED'
+        const confirmHint = canConfirmSettle && recommendedDisposition === 'confirmed-not-sent'
+          ? `只读对账已核实未发出（历史记录 ${parsedProof.historyCount ?? 0} 条，无外发提交记录且原进程已退出），请点击「已核实未发出，确认结算并解锁」完成二步结算。`
+          : parsedProof.confirmed === true
+            ? '只读对账检测到该消息实际已发出，严禁按“未发出”清锁，请勿重复发送。'
+            : '已仅执行只读对账（reconcile），请根据平台核验结果确认后处理。'
+        return {
+          action: 'read_only_reconcile_only',
+          cleared: false,
+          refusedAutoClear: true,
+          needsConfirmation: true,
+          reasonCode,
+          message: `${label}检测到真实写操作残留（${telemetry}），严禁自动清锁以防重复发送；${confirmHint}`,
+          platform,
+          accountId,
+          lock: lockSummary,
+          confirmed: parsedProof.confirmed,
+          historyCount: parsedProof.historyCount,
+          canConfirmSettle,
+          recommendedDisposition,
+          evidence: structuredEvidence,
+          reconcileOk,
+          reconcileErrorCode: readOnlyRes?.errorCode ?? null,
+          reconcileErrorMessage: readOnlyRes?.errorMessage ?? null,
+          verification: readOnlyRes?.data ?? null,
+          status: this.getStatus(slotKey)
+        }
+      }
+
+      // Platform does not support native CLI `--settle` -> refuse raw file deletion!
+      if (!supportsCliSettle) {
+        return {
+          action: 'settle_unsupported',
+          cleared: false,
+          refusedAutoClear: true,
+          needsConfirmation: false,
+          reasonCode: 'SETTLE_UNSUPPORTED_FOR_PLATFORM',
+          message: `${label}原生 CLI 暂不支持可审计 --settle 结算命令，已拒绝直接删除残留锁文件（${telemetry}）；请在官网核实实际沟通状态后按平台 CLI 规范处理。`,
+          platform,
+          accountId,
+          lock: lockSummary,
+          confirmed: parsedProof.confirmed,
+          historyCount: parsedProof.historyCount,
+          canConfirmSettle: false,
+          recommendedDisposition: null,
+          confirmDisposition,
+          evidence: {
+            ...structuredEvidence,
+            canConfirmSettle: false,
+            recommendedDisposition: null
+          },
+          reconcileOk,
+          reconcileErrorCode: readOnlyRes?.errorCode ?? null,
+          reconcileErrorMessage: readOnlyRes?.errorMessage ?? null,
+          verification: readOnlyRes?.data ?? null,
+          status: this.getStatus(slotKey)
+        }
+      }
+
+      // Redline 4 (Read-Only Reconcile Agreement): refuse HTTP 409 if read-only reconcile proved message WAS sent
+      // (or failed to verify) while caller asked for `confirmed-not-sent`!
+      if (confirmDisposition === 'confirmed-not-sent') {
+        if (parsedProof.confirmed === true) {
+          const err = new Error(
+            `${label}只读对账证实该请求已实际发出（confirmed=true，requestId=${targetRequestId || '未知'}），严禁按「confirmed-not-sent（未发出）」结算解锁以防重复发送！`
+          ) as Error & { code?: string; details?: Record<string, unknown> }
+          err.code = 'STALE_LOCK_RECONCILE_CONFLICT'
+          err.details = {
+            platform,
+            accountId,
+            requestId: targetRequestId,
+            operation: targetOperation,
+            pidAlive: targetPidAlive,
+            hasSubmission: targetHasSubmission,
+            confirmed: true,
+            historyCount: parsedProof.historyCount,
+            confirmDisposition
+          }
+          throw err
+        }
+        if (!reconcileOk || parsedProof.confirmed !== false) {
+          const err = new Error(
+            `${label}只读对账未能明确证实该请求未发出（reconcileOk=${String(reconcileOk)}，confirmed=${String(parsedProof.confirmed)}），已拒绝按「confirmed-not-sent」结算解锁。`
+          ) as Error & { code?: string; details?: Record<string, unknown> }
+          err.code = 'STALE_LOCK_RECONCILE_UNVERIFIED'
+          err.details = {
+            platform,
+            accountId,
+            requestId: targetRequestId,
+            operation: targetOperation,
+            pidAlive: targetPidAlive,
+            hasSubmission: targetHasSubmission,
+            confirmed: parsedProof.confirmed,
+            historyCount: parsedProof.historyCount,
+            reconcileOk,
+            confirmDisposition
+          }
+          throw err
+        }
+      }
+
+      // Audited Execution on BOSS: invoke native CLI `--settle <disposition> --reason ... --evidence ... --execute`
+      const auditReason =
+        options.reason?.trim() ||
+        options.note?.trim() ||
+        `DSH 二步核实结案（${confirmDisposition}）：已通过只读对账核验（pidAlive=false，hasSubmission=${String(targetHasSubmission)}，confirmed=${String(parsedProof.confirmed)}）`
+      const auditEvidence = `reconcile_verified:requestId=${targetRequestId ?? 'unknown'},operation=${targetOperation ?? 'unknown'},pidAlive=${String(targetPidAlive)},hasSubmission=${String(targetHasSubmission)},confirmed=${String(parsedProof.confirmed)},historyCount=${String(parsedProof.historyCount)}`
+
+      let settleRes: CliExecutionResult<Record<string, unknown>> | null = null
+      if (targetRequestId && client?.reconcile) {
+        settleRes = await client.reconcile({
+          requestId: targetRequestId,
+          settle: confirmDisposition,
+          reason: auditReason,
+          evidence: auditEvidence,
+          execute: true,
+          workspaceDir: slotWorkspace ?? undefined
+        })
+        if (!settleRes.ok) {
+          return {
+            action: 'settle_failed',
+            cleared: false,
+            refusedAutoClear: false,
+            needsConfirmation: true,
+            reasonCode: settleRes.errorCode || 'RECONCILE_SETTLE_FAILED',
+            message:
+              settleRes.errorMessage ||
+              `${label}执行原生 CLI 可审计结算（--settle ${confirmDisposition}）未成功，未删除残留锁文件，请查看错误详情。`,
+            platform,
+            accountId,
+            lock: lockSummary,
+            confirmed: parsedProof.confirmed,
+            historyCount: parsedProof.historyCount,
+            canConfirmSettle,
+            recommendedDisposition,
+            confirmDisposition,
+            evidence: structuredEvidence,
+            reconcileOk: false,
+            reconcileErrorCode: settleRes.errorCode,
+            reconcileErrorMessage: settleRes.errorMessage,
+            verification: settleRes.data,
+            status: this.getStatus(slotKey)
+          }
+        }
+      }
+
+      let archivedPath: string | null = null
+      if (targetLock) {
+        archivedPath = await archiveLockFileToResolved(targetLock.lockPath, {
+          requestId: targetRequestId,
+          operation: targetOperation,
+          pid: targetPid,
+          pidAlive: targetPidAlive,
+          hasSubmission: targetHasSubmission,
+          reason: `${auditReason} [${auditEvidence}]`,
+          archivedBy: `dsh-confirmed-settle:${confirmDisposition}`
+        })
+      }
+
+      const status = await refreshStatusAfterClear()
       return {
-        action: 'read_only_reconcile_only',
-        cleared: false,
-        refusedAutoClear: true,
-        reasonCode,
-        message: `${label}检测到真实写操作残留（${telemetry}），严禁自动清锁以防重复发送；已仅执行只读对账（reconcile），请根据平台核验结果确认后处理。`,
+        action: 'settled_confirmed',
+        cleared: true,
+        refusedAutoClear: false,
+        needsConfirmation: false,
+        reasonCode: 'CONFIRMED_SETTLED',
+        confirmDisposition,
+        message: `${label}已按人工核实结果（${confirmDisposition}）完成可审计结算并解除残留写锁（${telemetry}），写入通道已恢复。`,
         platform,
         accountId,
         lock: lockSummary,
-        reconcileOk: reconcileRes?.ok ?? false,
-        reconcileErrorCode: reconcileRes?.errorCode ?? null,
-        reconcileErrorMessage: reconcileRes?.errorMessage ?? null,
-        verification: reconcileRes?.data ?? null,
-        status: this.getStatus(slotKey)
+        confirmed: parsedProof.confirmed,
+        historyCount: parsedProof.historyCount,
+        canConfirmSettle: false,
+        recommendedDisposition: null,
+        evidence: {
+          ...structuredEvidence,
+          canConfirmSettle: false,
+          recommendedDisposition: null
+        },
+        archivedPath,
+        reconcileOk: settleRes?.ok ?? true,
+        verification: settleRes?.data ?? readOnlyRes?.data ?? null,
+        status
       }
     }
 
-    // Hard Guardrail 2: Verified dead-PID mark-read OR verified pre-submission (hasSubmission=false + prepared/definitiveNoEffect)
+    // Tier A/B: Verified dead-PID mark-read OR verified pre-submission (hasSubmission=false + prepared/definitiveNoEffect)
     // Execute native CLI auditable settle + ensure resolved/ audit archive
     const auditReason =
+      options.reason?.trim() ||
       options.note?.trim() ||
       `DSH 安全核对结案：已验证 pidAlive=false 且 ${
         isIdempotentMarkRead ? 'operation=mark-read（幂等已读）' : '无提交证据（预提交中断/definitiveNoEffect）'
@@ -4085,6 +4456,7 @@ export class ChannelSessionCoordinator {
           action: 'settle_failed',
           cleared: false,
           refusedAutoClear: false,
+          needsConfirmation: false,
           reasonCode: reconcileRes.errorCode || 'RECONCILE_SETTLE_FAILED',
           message:
             reconcileRes.errorMessage ||
@@ -4115,36 +4487,13 @@ export class ChannelSessionCoordinator {
       })
     }
 
-    const prev = this.getStatus(slotKey)
-    const isLockWarning = Boolean(
-      prev.workspaceWarning &&
-        (prev.workspaceWarning.canReconcileStaleLock ||
-          isWriteLockErrorCode(prev.workspaceWarning.code, prev.workspaceWarning.message))
-    )
-    const isLockIntervention =
-      prev.state === 'intervention_required' &&
-      isWriteLockErrorCode(prev.interventionCode, prev.interventionReason)
-    const status =
-      isLockWarning || isLockIntervention
-        ? this.transition(slotKey, {
-            ...(isLockIntervention
-              ? {
-                  state: 'human_gui' as const,
-                  interventionKind: null,
-                  interventionCode: null,
-                  interventionReason: null,
-                  officialViewLocked: false,
-                  protocolAllowed: false
-                }
-              : {}),
-            ...(isLockWarning ? { workspaceWarning: null } : {})
-          })
-        : prev
+    const status = await refreshStatusAfterClear()
 
     return {
       action: 'settled_offline',
       cleared: true,
       refusedAutoClear: false,
+      needsConfirmation: false,
       reasonCode: 'SAFE_OFFLINE_SETTLED',
       message: `${label}已通过可审计安全结案清理残留锁（${formatLockTelemetrySummary(lockSummary)}），写入通道已恢复。`,
       platform,

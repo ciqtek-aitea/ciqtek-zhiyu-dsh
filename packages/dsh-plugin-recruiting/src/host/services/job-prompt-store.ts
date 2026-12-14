@@ -14,6 +14,7 @@ import type {
   JobPromptRecord,
   JobPromptResolveResult,
   JobPromptRevision,
+  LiveJobRecruitmentType,
   PlatformId,
   PlatformKeywordsMap
 } from '../../shared/types.js'
@@ -136,6 +137,9 @@ export interface LiveJobDiscoveryItem {
   accountId?: string | null
   accountLabel?: string | null
   accountName?: string | null
+  recruitmentType?: LiveJobRecruitmentType
+  jobTypeCode?: string | null
+  roleKey?: string | null
 }
 
 export interface ReconcileLiveJobsOptions {
@@ -165,6 +169,210 @@ function pickNonEmptyString(obj: Record<string, unknown>, keys: readonly string[
     }
   }
   return null
+}
+
+export interface ExtractedLiveJobMetadata {
+  recruitmentType: LiveJobRecruitmentType
+  jobTypeCode: string | null
+  roleKey: string | null
+}
+
+function parseExplicitRecruitmentTypeValue(raw: unknown): LiveJobRecruitmentType | null {
+  if (typeof raw !== 'string') return null
+  const normalized = raw.trim().toLowerCase()
+  if (!normalized) return null
+  if (
+    normalized === 'social' ||
+    normalized === '社招' ||
+    normalized === '社会招聘'
+  ) {
+    return 'social'
+  }
+  if (
+    normalized === 'campus' ||
+    normalized === 'school' ||
+    normalized === 'graduate' ||
+    normalized === '校招' ||
+    normalized === '校园招聘' ||
+    normalized === '校园' ||
+    normalized === '应届' ||
+    normalized === '应届生'
+  ) {
+    return 'campus'
+  }
+  if (
+    normalized === 'internship' ||
+    normalized === 'intern' ||
+    normalized === '实习' ||
+    normalized === '实习生'
+  ) {
+    return 'internship'
+  }
+  if (normalized === 'any' || normalized === 'all' || normalized === '不限') {
+    return 'any'
+  }
+  return null
+}
+
+function classifyRecruitmentTextHint(text: string): LiveJobRecruitmentType | null {
+  const clean = text.trim()
+  if (!clean) return null
+  if (/实习生?|intern(?:ship)?\b/i.test(clean)) return 'internship'
+  if (/校招|校园招聘|应届(?:生|毕业生)?|202\d届|\bcampus\b|\bgraduate\b/i.test(clean)) {
+    return 'campus'
+  }
+  if (/社招|社会招聘|\bsocial\b/i.test(clean)) return 'social'
+  return null
+}
+
+/**
+ * Dynamically derives normalized `recruitmentType`, `jobTypeCode`, and optional `roleKey`
+ * directly from a live platform job object across all 4 platforms (Zhilian / Liepin / BOSS / 51job),
+ * with zero reliance on stale static job registration files.
+ */
+export function extractLiveJobMetadata(
+  platform: JobPromptPlatform | string | null | undefined,
+  rawObj: Record<string, unknown>,
+  titleHint?: string | null
+): ExtractedLiveJobMetadata {
+  const sources: Record<string, unknown>[] = [rawObj]
+  for (const nestedKey of ['job', 'position', 'jobInfo', 'raw'] as const) {
+    const nested = asRecord(rawObj[nestedKey])
+    if (nested) sources.push(nested)
+  }
+
+  const pickAcrossSources = (keys: readonly string[]): string | null => {
+    for (const src of sources) {
+      const hit = pickNonEmptyString(src, keys)
+      if (hit !== null) return hit
+    }
+    return null
+  }
+
+  const normalizedPlatform = typeof platform === 'string' ? platform.trim().toLowerCase() : ''
+
+  const jobTypeCodeKeys: readonly string[] =
+    normalizedPlatform === 'liepin'
+      ? ['jobTypeCode', 'ejobType', 'jobType', 'jobKind', 'positionType']
+      : normalizedPlatform === 'boss'
+        ? ['jobTypeCode', 'jobTypeId', 'jobType', 'positionType']
+        : normalizedPlatform === 'zhilian'
+          ? ['jobTypeCode', 'jobNatureCode', 'jobNature', 'positionType', 'jobType']
+          : normalizedPlatform === '51job'
+            ? ['jobTypeCode', 'jobType', 'workTermCode', 'jobNature']
+            : ['jobTypeCode', 'ejobType', 'jobTypeId', 'jobType', 'jobNature']
+
+  const jobTypeCode = pickAcrossSources(jobTypeCodeKeys)
+  const roleKey = pickAcrossSources(['roleKey']) ?? null
+
+  const title =
+    (typeof titleHint === 'string' && titleHint.trim() ? titleHint.trim() : null) ??
+    pickAcrossSources(['jobTitle', 'jobName', 'title', 'positionName', 'name', 'cjobname']) ??
+    ''
+
+  // 1. Explicit structured recruitmentType / recruitType field from live platform payload
+  let recruitmentType: LiveJobRecruitmentType | null = null
+  for (const src of sources) {
+    for (const key of [
+      'recruitmentType',
+      'recruitType',
+      'recruitmentCategory',
+      'recruitChannel'
+    ] as const) {
+      const parsed = parseExplicitRecruitmentTypeValue(src[key])
+      if (parsed) {
+        recruitmentType = parsed
+        break
+      }
+    }
+    if (recruitmentType) break
+  }
+
+  // 2. Explicit boolean flags
+  if (!recruitmentType) {
+    for (const src of sources) {
+      if (src.isInternship === true || src.isIntern === true) {
+        recruitmentType = 'internship'
+        break
+      }
+      if (src.isCampus === true || src.isSchoolJob === true || src.campus === true) {
+        recruitmentType = 'campus'
+        break
+      }
+    }
+  }
+
+  // 3. Platform-specific live nature / type labels & unambiguous platform codes
+  if (!recruitmentType) {
+    const labelFields = [
+      'jobNatureLabel',
+      'jobNatureName',
+      'jobNature',
+      'jobTypeName',
+      'jobTypeLabel',
+      'ejobTypeName',
+      'ejobType',
+      'recruitTypeName',
+      'workNature',
+      'employmentType',
+      'jobType',
+      'jobTypeCode',
+      'jobTypeId'
+    ] as const
+    for (const src of sources) {
+      for (const key of labelFields) {
+        const rawVal = pickNonEmptyString(src, [key])
+        if (!rawVal) continue
+        const hinted = classifyRecruitmentTextHint(rawVal)
+        if (hinted) {
+          recruitmentType = hinted
+          break
+        }
+      }
+      if (recruitmentType) break
+    }
+  }
+
+  // 3b. Platform-specific unambiguous numeric codes (BOSS jobTypeId/jobType: 4=internship, 5=campus; Zhilian jobNature: 4=internship)
+  if (!recruitmentType && jobTypeCode) {
+    if (normalizedPlatform === 'boss') {
+      if (jobTypeCode === '4') recruitmentType = 'internship'
+      else if (jobTypeCode === '5') recruitmentType = 'campus'
+    } else if (normalizedPlatform === 'zhilian') {
+      if (jobTypeCode === '4') recruitmentType = 'internship'
+    }
+  }
+
+  // 4. Title hints (checked BEFORE generic '全职' / BOSS '0' so campus full-time roles like '2026届xxx' classify as campus!)
+  if (!recruitmentType && title) {
+    recruitmentType = classifyRecruitmentTextHint(title)
+  }
+
+  // 5. Generic full-time social fallback when live jobNature/jobType indicates regular full-time without campus/intern signals
+  if (!recruitmentType) {
+    const natureText =
+      pickAcrossSources([
+        'jobNatureLabel',
+        'jobNatureName',
+        'jobNature',
+        'jobTypeName',
+        'employmentType',
+        'workNature'
+      ]) ?? ''
+    if (/^(?:全职|full[\s-]?time)$/i.test(natureText)) {
+      recruitmentType = 'social'
+    } else if (normalizedPlatform === 'boss' && jobTypeCode === '0') {
+      recruitmentType = 'social'
+    } else if (normalizedPlatform === 'zhilian' && jobTypeCode === '2') {
+      recruitmentType = 'social'
+    }
+  }
+
+  return {
+    recruitmentType: recruitmentType ?? 'unknown',
+    jobTypeCode,
+    roleKey
+  }
 }
 
 /**
@@ -234,10 +442,14 @@ export function extractLivePlatformJobs(
     const dedupKey = jobId ? `id:${jobId}` : `title:${normalizeJobTitleForMatch(jobTitle)}`
     if (seen.has(dedupKey)) continue
     seen.add(dedupKey)
+    const meta = extractLiveJobMetadata(platform, obj, jobTitle)
     out.push({
       platform,
       jobId: jobId ?? null,
-      jobTitle
+      jobTitle,
+      recruitmentType: meta.recruitmentType,
+      jobTypeCode: meta.jobTypeCode,
+      roleKey: meta.roleKey
     })
   }
   return out
@@ -756,6 +968,9 @@ export class JobPromptStore {
           normTitle: string
           accountLabel: string | null
           accountName: string | null
+          recruitmentType?: LiveJobRecruitmentType
+          jobTypeCode?: string | null
+          roleKey?: string | null
         }>
         liveIds: Set<string>
         liveNormTitles: Set<string>
@@ -805,7 +1020,10 @@ export class JobPromptStore {
           jobTitle: cleanTitle,
           normTitle,
           accountLabel: itemLabel,
-          accountName: itemName
+          accountName: itemName,
+          ...(live.recruitmentType ? { recruitmentType: live.recruitmentType } : {}),
+          ...(live.jobTypeCode !== undefined ? { jobTypeCode: live.jobTypeCode } : {}),
+          ...(live.roleKey !== undefined ? { roleKey: live.roleKey } : {})
         })
         if (cleanId) bucket.liveIds.add(cleanId)
         if (normTitle) bucket.liveNormTitles.add(normTitle)
@@ -845,7 +1063,20 @@ export class JobPromptStore {
                 : {}),
               ...(live.accountName ?? prev.accountName
                 ? { accountName: live.accountName ?? prev.accountName }
-                : {})
+                : {}),
+              ...(live.recruitmentType ?? prev.recruitmentType
+                ? { recruitmentType: live.recruitmentType ?? prev.recruitmentType }
+                : {}),
+              ...(live.jobTypeCode !== undefined
+                ? { jobTypeCode: live.jobTypeCode }
+                : prev.jobTypeCode !== undefined
+                  ? { jobTypeCode: prev.jobTypeCode }
+                  : {}),
+              ...(live.roleKey !== undefined
+                ? { roleKey: live.roleKey }
+                : prev.roleKey !== undefined
+                  ? { roleKey: prev.roleKey }
+                  : {})
             }
           } else {
             nextArchived.push({
@@ -858,7 +1089,10 @@ export class JobPromptStore {
               lastSeenOnlineAt: nowIso,
               accountId: accScope,
               ...(live.accountLabel ? { accountLabel: live.accountLabel } : {}),
-              ...(live.accountName ? { accountName: live.accountName } : {})
+              ...(live.accountName ? { accountName: live.accountName } : {}),
+              ...(live.recruitmentType ? { recruitmentType: live.recruitmentType } : {}),
+              ...(live.jobTypeCode !== undefined ? { jobTypeCode: live.jobTypeCode } : {}),
+              ...(live.roleKey !== undefined ? { roleKey: live.roleKey } : {})
             })
           }
 
@@ -1006,6 +1240,8 @@ export class JobPromptStore {
     }
 
     // Priority 2: normalized jobTitle exact match (platform + accountId first, then shared 'all')
+    // When caller provided an explicit jobId, ONLY fall back to legacy title-only prompts (`!i.jobId`)
+    // so same-title social vs campus jobs with distinct jobIds NEVER cross-match each other's prompts!
     if (normTitle) {
       if (platform && platform !== 'all') {
         const exactPlatformTitleOnly = items.find(
@@ -1017,11 +1253,13 @@ export class JobPromptStore {
         const pickedTitleOnly = pickValid(exactPlatformTitleOnly)
         if (pickedTitleOnly) return pickedTitleOnly
 
-        const exactPlatformTitle = items.find(
-          (i) => matchesPlatformAccount(i) && normalizeJobTitleForMatch(i.jobTitle) === normTitle
-        )
-        const picked = pickValid(exactPlatformTitle)
-        if (picked) return picked
+        if (!cleanId) {
+          const exactPlatformTitle = items.find(
+            (i) => matchesPlatformAccount(i) && normalizeJobTitleForMatch(i.jobTitle) === normTitle
+          )
+          const picked = pickValid(exactPlatformTitle)
+          if (picked) return picked
+        }
 
         const allPlatformTitleOnly = items.find(
           (i) =>
@@ -1032,11 +1270,13 @@ export class JobPromptStore {
         const pickedAllTitleOnly = pickValid(allPlatformTitleOnly)
         if (pickedAllTitleOnly) return pickedAllTitleOnly
 
-        const allPlatformTitle = items.find(
-          (i) => i.platform === 'all' && normalizeJobTitleForMatch(i.jobTitle) === normTitle
-        )
-        const pickedAll = pickValid(allPlatformTitle)
-        if (pickedAll) return pickedAll
+        if (!cleanId) {
+          const allPlatformTitle = items.find(
+            (i) => i.platform === 'all' && normalizeJobTitleForMatch(i.jobTitle) === normTitle
+          )
+          const pickedAll = pickValid(allPlatformTitle)
+          if (pickedAll) return pickedAll
+        }
       } else {
         const anyTitleOnly = items.find(
           (i) =>
@@ -1047,13 +1287,15 @@ export class JobPromptStore {
         const pickedTitleOnly = pickValid(anyTitleOnly)
         if (pickedTitleOnly) return pickedTitleOnly
 
-        const anyTitle = items.find(
-          (i) =>
-            normalizeJobTitleForMatch(i.jobTitle) === normTitle &&
-            (query.accountId ? normalizeJobAccountScope(i.accountId) === targetAccScope || i.platform === 'all' : true)
-        )
-        const picked = pickValid(anyTitle)
-        if (picked) return picked
+        if (!cleanId) {
+          const anyTitle = items.find(
+            (i) =>
+              normalizeJobTitleForMatch(i.jobTitle) === normTitle &&
+              (query.accountId ? normalizeJobAccountScope(i.accountId) === targetAccScope || i.platform === 'all' : true)
+          )
+          const picked = pickValid(anyTitle)
+          if (picked) return picked
+        }
       }
     }
 
@@ -1094,7 +1336,8 @@ export class JobPromptStore {
 
     const result: AvailableJobOption[] = []
     const byScopedId = new Map<string, AvailableJobOption>()
-    const byScopedTitle = new Map<string, AvailableJobOption>()
+    const byScopedTitleOnly = new Map<string, AvailableJobOption>()
+    const byScopedTitleAny = new Map<string, AvailableJobOption>()
 
     const scopeOf = (platform: JobPromptPlatform, accountId?: string | null): string =>
       platform === 'all' ? 'all' : `${platform}@${normalizeJobAccountScope(accountId)}`
@@ -1106,7 +1349,12 @@ export class JobPromptStore {
       }
       const normTitle = normalizeJobTitleForMatch(opt.jobTitle)
       if (normTitle) {
-        byScopedTitle.set(`${sc}:${normTitle}`, opt)
+        if (!opt.jobId && !byScopedTitleOnly.has(`${sc}:${normTitle}`)) {
+          byScopedTitleOnly.set(`${sc}:${normTitle}`, opt)
+        }
+        if (!byScopedTitleAny.has(`${sc}:${normTitle}`)) {
+          byScopedTitleAny.set(`${sc}:${normTitle}`, opt)
+        }
       }
     }
 
@@ -1117,13 +1365,20 @@ export class JobPromptStore {
       jobTitle: string
     ): AvailableJobOption | undefined => {
       const sc = scopeOf(platform, accountId)
+      const normTitle = normalizeJobTitleForMatch(jobTitle)
       if (jobId) {
         const exact = byScopedId.get(`${sc}:${jobId}`)
         if (exact) return exact
+        // Only merge into a legacy title-only entry (`!existing.jobId`), NEVER collapse two
+        // same-title jobs with distinct jobIds (e.g. social vs campus on the same platform).
+        if (normTitle) {
+          const titleOnly = byScopedTitleOnly.get(`${sc}:${normTitle}`)
+          if (titleOnly && !titleOnly.jobId) return titleOnly
+        }
+        return undefined
       }
-      const normTitle = normalizeJobTitleForMatch(jobTitle)
       if (normTitle) {
-        return byScopedTitle.get(`${sc}:${normTitle}`)
+        return byScopedTitleOnly.get(`${sc}:${normTitle}`) ?? byScopedTitleAny.get(`${sc}:${normTitle}`)
       }
       return undefined
     }
@@ -1176,6 +1431,15 @@ export class JobPromptStore {
           if (!existing.accountId && live.accountId) existing.accountId = live.accountId
           if (!existing.accountLabel && live.accountLabel) existing.accountLabel = live.accountLabel
           if (!existing.accountName && live.accountName) existing.accountName = live.accountName
+          if (live.recruitmentType && (!existing.recruitmentType || existing.recruitmentType === 'unknown')) {
+            existing.recruitmentType = live.recruitmentType
+          }
+          if (existing.jobTypeCode === undefined && live.jobTypeCode !== undefined) {
+            existing.jobTypeCode = live.jobTypeCode
+          }
+          if (existing.roleKey === undefined && live.roleKey !== undefined) {
+            existing.roleKey = live.roleKey
+          }
           continue
         }
         const opt: AvailableJobOption = {
@@ -1190,7 +1454,10 @@ export class JobPromptStore {
           lastSeenOnlineAt: nowIso,
           ...(live.accountId ? { accountId: live.accountId } : {}),
           ...(live.accountLabel ? { accountLabel: live.accountLabel } : {}),
-          ...(live.accountName ? { accountName: live.accountName } : {})
+          ...(live.accountName ? { accountName: live.accountName } : {}),
+          ...(live.recruitmentType ? { recruitmentType: live.recruitmentType } : {}),
+          ...(live.jobTypeCode !== undefined ? { jobTypeCode: live.jobTypeCode } : {}),
+          ...(live.roleKey !== undefined ? { roleKey: live.roleKey } : {})
         }
         result.push(opt)
         registerKeys(opt)
@@ -1214,6 +1481,15 @@ export class JobPromptStore {
         if (!existing.accountId && arch.accountId) existing.accountId = arch.accountId
         if (!existing.accountLabel && arch.accountLabel) existing.accountLabel = arch.accountLabel
         if (!existing.accountName && arch.accountName) existing.accountName = arch.accountName
+        if (arch.recruitmentType && (!existing.recruitmentType || existing.recruitmentType === 'unknown')) {
+          existing.recruitmentType = arch.recruitmentType
+        }
+        if (existing.jobTypeCode === undefined && arch.jobTypeCode !== undefined) {
+          existing.jobTypeCode = arch.jobTypeCode
+        }
+        if (existing.roleKey === undefined && arch.roleKey !== undefined) {
+          existing.roleKey = arch.roleKey
+        }
         continue
       }
       const opt: AvailableJobOption = {
@@ -1228,7 +1504,10 @@ export class JobPromptStore {
         lastSeenOnlineAt: arch.lastSeenOnlineAt,
         ...(arch.accountId ? { accountId: arch.accountId } : {}),
         ...(arch.accountLabel ? { accountLabel: arch.accountLabel } : {}),
-        ...(arch.accountName ? { accountName: arch.accountName } : {})
+        ...(arch.accountName ? { accountName: arch.accountName } : {}),
+        ...(arch.recruitmentType ? { recruitmentType: arch.recruitmentType } : {}),
+        ...(arch.jobTypeCode !== undefined ? { jobTypeCode: arch.jobTypeCode } : {}),
+        ...(arch.roleKey !== undefined ? { roleKey: arch.roleKey } : {})
       }
       result.push(opt)
       registerKeys(opt)

@@ -27,9 +27,11 @@ import {
   type BrowserSessionSnapshot,
   type ChannelAccountSlotStatusView,
   type ChannelDescriptor,
+  type ChannelReconcileStaleLockResult,
   type ChannelSessionStatus,
   type ChannelSlotKey,
-  type PlatformId
+  type PlatformId,
+  type StaleLockConfirmDisposition
 } from '../../shared/types.js'
 import {
   attachBrowserTabUrlMemory,
@@ -1185,20 +1187,36 @@ export function ChannelBrowserTab({
   const [clearingStop, setClearingStop] = useState(false)
   const [reconcilingLock, setReconcilingLock] = useState(false)
   const [lockReconcileHints, setLockReconcileHints] = useState<Record<string, string | null>>({})
+  const [lockReconcileResults, setLockReconcileResults] = useState<
+    Record<string, ChannelReconcileStaleLockResult | null>
+  >({})
 
-  const handleReconcileStaleLock = async () => {
+  const handleReconcileStaleLock = async (confirmOptions?: {
+    confirmDisposition?: StaleLockConfirmDisposition
+    requestId?: string
+    reason?: string
+  }) => {
     if (reconcilingLock || modeSwitching || !apiClient.reconcileStaleLock) return
     setReconcilingLock(true)
     setActionError(null)
     try {
       const res = await apiClient.reconcileStaleLock(activePlatform, {
-        ...(activeAccountId !== DEFAULT_ACCOUNT_SLOT_ID ? { accountId: activeAccountId } : {})
+        ...(activeAccountId !== DEFAULT_ACCOUNT_SLOT_ID ? { accountId: activeAccountId } : {}),
+        ...(confirmOptions?.requestId ? { requestId: confirmOptions.requestId } : {}),
+        ...(confirmOptions?.confirmDisposition
+          ? { confirmDisposition: confirmOptions.confirmDisposition }
+          : {}),
+        ...(confirmOptions?.reason ? { reason: confirmOptions.reason } : {})
       })
       setSlotStatusMap((prev) => ({ ...prev, [activeSlotKey]: res.status }))
       onChannelStatusChanged?.(res.status)
       setLockReconcileHints((prev) => ({
         ...prev,
         [activeSlotKey]: res.message
+      }))
+      setLockReconcileResults((prev) => ({
+        ...prev,
+        [activeSlotKey]: res.cleared ? null : res
       }))
     } catch (err) {
       setActionError((err as Error).message || '核对残留写锁失败，请稍后重试')
@@ -1919,27 +1937,132 @@ export function ChannelBrowserTab({
         )
       })()}
 
-      {/* Lock Reconcile Feedback Notice */}
-      {!actionError && lockReconcileHints[activeSlotKey] && (
-        <div
-          data-testid={`${activePlatform}-reconcile-lock-hint`}
-          className="flex shrink-0 items-center justify-between gap-2 border-b border-border-default bg-bg-subtle px-3 py-1.5 text-[11.5px] text-text-secondary"
-        >
-          <span className="flex min-w-0 items-center gap-1.5">
-            <Info className="h-3.5 w-3.5 shrink-0 text-accent-ai" />
-            <span className="truncate" title={lockReconcileHints[activeSlotKey] ?? ''}>
-              {lockReconcileHints[activeSlotKey]}
-            </span>
-          </span>
-          <button
-            type="button"
-            onClick={() => setLockReconcileHints((prev) => ({ ...prev, [activeSlotKey]: null }))}
-            className="shrink-0 text-[11px] underline"
-          >
-            关闭
-          </button>
-        </div>
-      )}
+      {/* Lock Reconcile Feedback & Two-Step Tier C Confirmation Notice */}
+      {!actionError &&
+        (lockReconcileHints[activeSlotKey] || lockReconcileResults[activeSlotKey]) &&
+        (() => {
+          const recResult = lockReconcileResults[activeSlotKey] ?? null
+          const ev = recResult?.evidence ?? null
+          const reqId = ev?.requestId ?? recResult?.lock?.requestId ?? undefined
+          const opLabel = ev?.operation ?? recResult?.lock?.operation ?? '写入'
+          const historyCount = ev?.historyCount ?? recResult?.historyCount ?? null
+          const confirmed = ev?.confirmed ?? recResult?.confirmed ?? null
+          const canConfirmNotSent = Boolean(
+            recResult &&
+              !recResult.cleared &&
+              recResult.canConfirmSettle &&
+              recResult.recommendedDisposition === 'confirmed-not-sent' &&
+              ev?.pidAlive === false &&
+              ev?.hasSubmission === false &&
+              confirmed === false
+          )
+          const isConfirmedSent = Boolean(recResult && !recResult.cleared && confirmed === true)
+          const canConfirmSent = Boolean(
+            isConfirmedSent &&
+              recResult?.canConfirmSettle &&
+              recResult?.recommendedDisposition === 'confirmed-sent'
+          )
+          const isAmbiguousFallback = Boolean(
+            recResult &&
+              !recResult.cleared &&
+              recResult.refusedAutoClear &&
+              !canConfirmNotSent &&
+              !isConfirmedSent
+          )
+          return (
+            <div
+              data-testid={`${activePlatform}-reconcile-lock-hint`}
+              className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-border-default bg-bg-subtle px-3 py-2 text-[11.5px] text-text-secondary"
+            >
+              <div className="flex min-w-0 flex-1 items-start gap-1.5">
+                <Info className="mt-0.5 h-3.5 w-3.5 shrink-0 text-accent-ai" />
+                <div className="min-w-0 flex-1 space-y-0.5">
+                  <div className="break-words text-text-primary">
+                    {lockReconcileHints[activeSlotKey]}
+                  </div>
+                  {canConfirmNotSent && (
+                    <div
+                      data-testid={`${activePlatform}-reconcile-confirm-evidence`}
+                      className="text-[11px] text-text-muted"
+                    >
+                      核验依据：原进程已退出（pidAlive=false），无外发提交记录（hasSubmission=false），只读对账证实未发出（历史记录{' '}
+                      {historyCount ?? 0} 条，操作={opLabel}
+                      {reqId ? `，请求=${reqId}` : ''}）。确认后将执行原生可审计结算并解锁写入通道。
+                    </div>
+                  )}
+                  {isConfirmedSent && (
+                    <div
+                      data-testid={`${activePlatform}-reconcile-sent-warning`}
+                      className="text-[11px] text-status-warning"
+                    >
+                      核验依据：平台只读对账已证实该消息实际发出（严禁按“未发出”清锁以防重复联系候选人）。请勿重发。
+                    </div>
+                  )}
+                  {isAmbiguousFallback && (
+                    <div
+                      data-testid={`${activePlatform}-reconcile-ambiguous-notice`}
+                      className="text-[11px] text-text-muted"
+                    >
+                      安全保护：当前尚无法排除外发可能（或平台暂不支持自动结算），系统已保留写锁，请先在下方官网确认该候选人实际聊天记录后再处理。
+                    </div>
+                  )}
+                </div>
+              </div>
+              <div className="flex shrink-0 items-center gap-2">
+                {canConfirmNotSent && apiClient.reconcileStaleLock && (
+                  <button
+                    type="button"
+                    data-testid={`${activePlatform}-confirm-settle-not-sent-btn`}
+                    disabled={reconcilingLock || modeSwitching}
+                    onClick={() =>
+                      void handleReconcileStaleLock({
+                        confirmDisposition: 'confirmed-not-sent',
+                        requestId: reqId,
+                        reason: 'HR 在 DSH 确认只读对账未发出（0 条记录、无提交、进程已退出），执行二步结算解锁'
+                      })
+                    }
+                    className="inline-flex h-[26px] shrink-0 items-center gap-1 rounded-md bg-action-primary-bg px-2.5 text-[11.5px] font-medium text-action-primary-text hover:bg-action-primary-hover disabled:opacity-50"
+                  >
+                    <Check className="h-3 w-3" />
+                    <span>
+                      {reconcilingLock ? '正在结算并解锁…' : '已核实未发出，确认结算并解锁'}
+                    </span>
+                  </button>
+                )}
+                {canConfirmSent && apiClient.reconcileStaleLock && (
+                  <button
+                    type="button"
+                    data-testid={`${activePlatform}-confirm-settle-sent-btn`}
+                    disabled={reconcilingLock || modeSwitching}
+                    onClick={() =>
+                      void handleReconcileStaleLock({
+                        confirmDisposition: 'confirmed-sent',
+                        requestId: reqId,
+                        reason: 'HR 在 DSH 确认该消息已实际发出，按 confirmed-sent 归档结案（不重发）'
+                      })
+                    }
+                    className="inline-flex h-[26px] shrink-0 items-center gap-1 rounded-md border border-status-warning-border bg-bg-canvas px-2.5 text-[11.5px] font-medium text-text-primary hover:bg-bg-hover disabled:opacity-50"
+                  >
+                    <Check className="h-3 w-3" />
+                    <span>
+                      {reconcilingLock ? '正在归档结案…' : '已核实已发出，归档结案（不重发）'}
+                    </span>
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => {
+                    setLockReconcileHints((prev) => ({ ...prev, [activeSlotKey]: null }))
+                    setLockReconcileResults((prev) => ({ ...prev, [activeSlotKey]: null }))
+                  }}
+                  className="shrink-0 text-[11px] underline"
+                >
+                  关闭
+                </button>
+              </div>
+            </div>
+          )
+        })()}
 
       {/* Restrained Anti-Risk Status Notice (shown when no top risk/stop banner is already displaying it) */}
       {activeStatus?.state !== 'intervention_required' &&

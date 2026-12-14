@@ -147,7 +147,11 @@ const channelClearStopBodySchema = z.object({
 const channelReconcileStaleLockBodySchema = z.object({
   accountId: z.string().min(1).max(32).optional(),
   requestId: z.string().min(1).max(120).optional(),
-  note: z.string().max(300).optional()
+  note: z.string().max(300).optional(),
+  confirmDisposition: z
+    .enum(['confirmed-not-sent', 'confirmed-sent', 'abandoned-no-retry'])
+    .optional(),
+  reason: z.string().max(300).optional()
 })
 
 const createAccountSlotBodySchema = z
@@ -335,6 +339,9 @@ export function mapErrorToResponse(err: unknown): HttpResponseLike {
   }
   if (
     code === 'ACCOUNT_LOCK_ACTIVE_PID' ||
+    code === 'STALE_LOCK_HAS_SUBMISSION' ||
+    code === 'STALE_LOCK_RECONCILE_CONFLICT' ||
+    code === 'STALE_LOCK_RECONCILE_UNVERIFIED' ||
     code === 'CHANNEL_NOT_ENABLED' ||
     code === 'CHANNEL_NOT_LOGGED_IN' ||
     code === 'CHANNEL_BUSY_AI_RUNNING' ||
@@ -1168,7 +1175,9 @@ export function createRecruitingHttpRouter(
           const result = await coordinator.reconcileStaleLock(platform, {
             accountId,
             requestId: parsed.requestId,
-            note: parsed.note
+            note: parsed.note,
+            confirmDisposition: parsed.confirmDisposition,
+            reason: parsed.reason
           })
           if (result.cleared) {
             deps.blockerWatcher?.markPlatformRecovered(platform, accountId)

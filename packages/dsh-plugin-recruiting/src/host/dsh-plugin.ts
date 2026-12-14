@@ -23,6 +23,7 @@ import type {
   DshLlmServiceLike,
   DshSettingsServiceLike
 } from './services/job-prompt-generator.js'
+import { extractLiveJobMetadata } from './services/job-prompt-store.js'
 import type { DshSessionControllerLike } from './services/specialist-blocker-watcher.js'
 import type { SourcingActivityHandle } from './services/capture-batch-store.js'
 import type { BeisenWorkflowGroup } from './services/beisen-service.js'
@@ -2443,7 +2444,8 @@ function projectSingleJobItem(
   rawItem: unknown,
   fallbackPlatform: string | null,
   promptLookupById: ReadonlyMap<string, string>,
-  promptLookupByTitle: ReadonlyMap<string, string>
+  promptLookupByTitleOnly: ReadonlyMap<string, string>,
+  promptLookupByTitleAny: ReadonlyMap<string, string> = promptLookupByTitleOnly
 ): DshJsonValue {
   const item = asObj(rawItem)
   if (!item) return stripRecruitingNoiseAndCompact(rawItem, { maxDepth: 2, maxStringChars: 120 })
@@ -2531,12 +2533,17 @@ function projectSingleJobItem(
       ['name', 'staffName', 'userName', 'nickName']
     )
 
+  const liveMeta = extractLiveJobMetadata(platform, item, title)
+
   const directPrompt = pickFirstString(sources, ['reviewJobPrompt', 'jobPrompt'])
+  const hasAnyJobId = Boolean(jobId || jobNumber || encryptJobId)
+  const normalizedTitleKey = title ? title.trim().toLowerCase() : null
   const lookupPrompt =
     (jobId ? promptLookupById.get(jobId) : undefined) ??
     (jobNumber ? promptLookupById.get(jobNumber) : undefined) ??
     (encryptJobId ? promptLookupById.get(encryptJobId) : undefined) ??
-    (title ? promptLookupByTitle.get(title.trim().toLowerCase()) : undefined) ??
+    (normalizedTitleKey ? promptLookupByTitleOnly.get(normalizedTitleKey) : undefined) ??
+    (!hasAnyJobId && normalizedTitleKey ? promptLookupByTitleAny.get(normalizedTitleKey) : undefined) ??
     null
   const jobPrompt = directPrompt ?? lookupPrompt
   const promptConfigured = Boolean(jobPrompt && jobPrompt.trim().length > 0)
@@ -2549,6 +2556,9 @@ function projectSingleJobItem(
   if (ejobId && ejobId !== jobId) out.ejobId = ejobId
   if (rawId && rawId !== jobId && rawId !== jobNumber && rawId !== encryptJobId) out.id = rawId
   if (title) out.title = trimConciseText(title, 100)
+  out.recruitmentType = liveMeta.recruitmentType
+  out.jobTypeCode = liveMeta.jobTypeCode
+  out.roleKey = liveMeta.roleKey
   if (status) out.status = trimConciseText(status, 32)
   if (city) out.city = city
   if (salary) out.salary = salary
@@ -2626,7 +2636,8 @@ export function projectRecruitingJobsOutput(
     ? dataObj.configuredJobPrompts
     : []
   const promptById = new Map<string, string>()
-  const promptByTitle = new Map<string, string>()
+  const promptByTitleOnly = new Map<string, string>()
+  const promptByTitleAny = new Map<string, string>()
   const configuredJobPrompts: DshJsonValue[] = []
 
   for (const entry of configuredRaw) {
@@ -2637,7 +2648,11 @@ export function projectRecruitingJobsOutput(
     const jId = readNonEmptyStringValue(rec.jobId)
     const jTitle = readNonEmptyStringValue(rec.jobTitle)
     if (jId) promptById.set(jId, prompt)
-    if (jTitle) promptByTitle.set(jTitle.trim().toLowerCase(), prompt)
+    if (jTitle) {
+      const titleKey = jTitle.trim().toLowerCase()
+      if (!jId) promptByTitleOnly.set(titleKey, prompt)
+      if (!promptByTitleAny.has(titleKey)) promptByTitleAny.set(titleKey, prompt)
+    }
     configuredJobPrompts.push({
       ...(readNonEmptyStringValue(rec.jobKey) ? { jobKey: readNonEmptyStringValue(rec.jobKey)! } : {}),
       ...(readNonEmptyStringValue(rec.platform)
@@ -2664,7 +2679,13 @@ export function projectRecruitingJobsOutput(
     const effectivePlatform =
       typeof projectedData.platform === 'string' ? projectedData.platform : fallbackPlatform
     const jobs = foundJobs.map((entry) =>
-      projectSingleJobItem(entry, effectivePlatform, promptById, promptByTitle)
+      projectSingleJobItem(
+        entry,
+        effectivePlatform,
+        promptById,
+        promptByTitleOnly,
+        promptByTitleAny
+      )
     )
     projectedData.count = jobs.length
     projectedData.jobs = jobs
@@ -5706,6 +5727,15 @@ export function buildRecruitingDshToolSpecs(
         greetingText: {
           type: 'string',
           description: '可选：猎聘/智联/51job 打招呼话术。'
+        },
+        recruitmentType: {
+          type: 'string',
+          enum: ['social', 'campus', 'internship', 'any'],
+          description: '可选：目标岗位招聘性质（social 社招 / campus 校招 / internship 实习 / any 不限）。'
+        },
+        roleKey: {
+          type: 'string',
+          description: '可选：历史工作区自定义岗位角色键（留空默认动态直连 dsh-direct，无需静态登记文件）。'
         },
         searchChatBudgetRemaining: {
           type: 'integer',

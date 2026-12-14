@@ -30,7 +30,7 @@ import { reviewRoundFileSchema } from '../src/shared/schemas.js'
 import type { BrowserSessionSnapshot, ReviewRoundFile } from '../src/shared/types.js'
 
 export interface EvalCaseResult {
-  id: 'E01' | 'E02' | 'E03' | 'E04' | 'E05' | 'E06' | 'E07' | 'E08' | 'E09' | 'E10'
+  id: 'E01' | 'E02' | 'E03' | 'E04' | 'E05' | 'E06' | 'E07' | 'E08' | 'E09' | 'E10' | 'E11'
   category: string
   passed: boolean
   durationMs: number
@@ -45,7 +45,7 @@ export interface EvalCaseResult {
 }
 
 export interface EvalSuiteReport {
-  suite: '@ciqtek/dsh-plugin-recruiting Golden Eval (E01 ~ E10)'
+  suite: '@ciqtek/dsh-plugin-recruiting Golden Eval (E01 ~ E11)'
   timestamp: string
   total: number
   passed: number
@@ -1456,6 +1456,52 @@ async function runE10(): Promise<EvalCaseResult> {
   })
 }
 
+/* ============================================================================
+   E11: Item #284 Zhilian Campus Candidate CANDIDATE_NOT_OPEN_FOR_SOCIAL_ROLE Classification
+   ============================================================================ */
+async function runE11(): Promise<EvalCaseResult> {
+  const started = Date.now()
+  for (const exitCode of [3, 1] as const) {
+    const payload = {
+      ok: false,
+      status: 'blocked',
+      error: {
+        code: 'CANDIDATE_NOT_OPEN_FOR_SOCIAL_ROLE',
+        message: '候选人为应届校招状态，暂不开放社招岗位沟通'
+      }
+    }
+    const sig = classifyPlatformSignal('zhilian', JSON.stringify(payload), exitCode, payload)
+    assert(
+      sig.category === 'business_error' &&
+        sig.kind === 'business_error' &&
+        sig.isRiskBlocked === false &&
+        sig.isAuthLost === false &&
+        sig.code === 'CANDIDATE_NOT_OPEN_FOR_SOCIAL_ROLE',
+      `zhilian/CANDIDATE_NOT_OPEN_FOR_SOCIAL_ROLE/exit=${exitCode} misclassified as ${sig.category} (risk=${sig.isRiskBlocked}, auth=${sig.isAuthLost})`
+    )
+  }
+
+  assert(
+    EXPECTED_BUSINESS_SKIP_CODES.has('CANDIDATE_NOT_OPEN_FOR_SOCIAL_ROLE'),
+    'CANDIDATE_NOT_OPEN_FOR_SOCIAL_ROLE must remain in EXPECTED_BUSINESS_SKIP_CODES'
+  )
+
+  return {
+    id: 'E11',
+    category: 'Item #284 · 智联 CANDIDATE_NOT_OPEN_FOR_SOCIAL_ROLE 精准归类 business_error',
+    passed: true,
+    durationMs: Date.now() - started,
+    schemaChecked: false,
+    schemaValid: true,
+    groundingTotal: 0,
+    groundingMatched: 0,
+    writeInterceptChecked: 0,
+    writeInterceptPassed: 0,
+    detail:
+      'CANDIDATE_NOT_OPEN_FOR_SOCIAL_ROLE 在 exit=1/3 下均精准归类 business_error（零风控、零掉登、零写锁误判）'
+  }
+}
+
 export async function runGoldenEvalSuite(): Promise<EvalSuiteReport> {
   const suiteStart = Date.now()
   const runners: Array<{ id: EvalCaseResult['id']; category: string; fn: () => Promise<EvalCaseResult> }> = [
@@ -1468,7 +1514,8 @@ export async function runGoldenEvalSuite(): Promise<EvalSuiteReport> {
     { id: 'E07', category: '幂等锁死 · 知遇退出码 4 未知态与只读对账闭环', fn: runE07 },
     { id: 'E08', category: '策略 2 原件门禁与同名 OneID 面试官强区分', fn: runE08 },
     { id: 'E09', category: 'JD 画像校准闭环 · HITL Diff、四平台装配与版本回滚', fn: runE09 },
-    { id: 'E10', category: 'Item #277 · 单条候选人/岗位身份不匹配精准归类与协议漂移遥测守护', fn: runE10 }
+    { id: 'E10', category: 'Item #277 · 单条候选人/岗位身份不匹配精准归类与协议漂移遥测守护', fn: runE10 },
+    { id: 'E11', category: 'Item #284 · 智联 CANDIDATE_NOT_OPEN_FOR_SOCIAL_ROLE 精准归类 business_error', fn: runE11 }
   ]
 
   const cases: EvalCaseResult[] = []
@@ -1515,7 +1562,7 @@ export async function runGoldenEvalSuite(): Promise<EvalSuiteReport> {
     : 100
 
   return {
-    suite: '@ciqtek/dsh-plugin-recruiting Golden Eval (E01 ~ E10)',
+    suite: '@ciqtek/dsh-plugin-recruiting Golden Eval (E01 ~ E11)',
     timestamp: new Date().toISOString(),
     total: cases.length,
     passed,

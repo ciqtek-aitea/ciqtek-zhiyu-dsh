@@ -117,10 +117,33 @@ export interface ChannelWorkspaceWarning {
   lockHasSubmission?: boolean | null
 }
 
+export type StaleLockConfirmDisposition =
+  | 'confirmed-not-sent'
+  | 'confirmed-sent'
+  | 'abandoned-no-retry'
+
+export interface ChannelReconcileStaleLockEvidence {
+  requestId: string | null
+  operation: string | null
+  pidAlive: boolean | null
+  hasSubmission: boolean
+  confirmed: boolean | null
+  historyCount: number | null
+  canConfirmSettle: boolean
+  recommendedDisposition: StaleLockConfirmDisposition | null
+}
+
 export interface ChannelReconcileStaleLockResult {
-  action: 'no_stale_lock' | 'settled_offline' | 'read_only_reconcile_only' | 'settle_failed'
+  action:
+    | 'no_stale_lock'
+    | 'settled_offline'
+    | 'settled_confirmed'
+    | 'read_only_reconcile_only'
+    | 'settle_failed'
+    | 'settle_unsupported'
   cleared: boolean
   refusedAutoClear: boolean
+  needsConfirmation?: boolean
   reasonCode: string
   message: string
   platform: PlatformId
@@ -135,6 +158,12 @@ export interface ChannelReconcileStaleLockResult {
     receiptOutcome: string | null
     intentStatus: string | null
   } | null
+  confirmed?: boolean | null
+  historyCount?: number | null
+  canConfirmSettle?: boolean
+  recommendedDisposition?: StaleLockConfirmDisposition | null
+  confirmDisposition?: StaleLockConfirmDisposition | null
+  evidence?: ChannelReconcileStaleLockEvidence | null
   archivedPath?: string | null
   reconcileOk?: boolean
   reconcileErrorCode?: string | null
@@ -1160,6 +1189,8 @@ export type JobPromptPlatform = PlatformId | 'all'
 
 export type JobPromptLifecycleStatus = 'active' | 'offline' | 'unknown'
 
+export type LiveJobRecruitmentType = 'social' | 'campus' | 'internship' | 'any' | 'unknown'
+
 export interface ArchivedJobSnapshot {
   jobKey: string
   platform: JobPromptPlatform
@@ -1171,6 +1202,9 @@ export interface ArchivedJobSnapshot {
   accountId?: string | null
   accountLabel?: string | null
   accountName?: string | null
+  recruitmentType?: LiveJobRecruitmentType
+  jobTypeCode?: string | null
+  roleKey?: string | null
 }
 
 export interface JobPromptRevision {
@@ -1284,6 +1318,9 @@ export interface AvailableJobOption {
   accountId?: string | null
   accountLabel?: string | null
   accountName?: string | null
+  recruitmentType?: LiveJobRecruitmentType
+  jobTypeCode?: string | null
+  roleKey?: string | null
 }
 
 export interface JobPromptResolveResult {

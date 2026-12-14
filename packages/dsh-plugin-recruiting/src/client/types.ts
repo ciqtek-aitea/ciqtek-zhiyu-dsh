@@ -39,6 +39,7 @@ import type {
   ResolvedChannelAccountSlot,
   ReviewRoundFile,
   RoundSummary,
+  StaleLockConfirmDisposition,
   TalentPoolCandidateDetail,
   TalentPoolIndexEntry,
   TalentPoolListResponse,
@@ -298,6 +299,8 @@ export interface RecruitingApiClient {
       accountId?: string
       requestId?: string
       note?: string
+      confirmDisposition?: StaleLockConfirmDisposition
+      reason?: string
     }
   ) => Promise<ChannelReconcileStaleLockResult>
   getChannelEventsUrl?: () => string
