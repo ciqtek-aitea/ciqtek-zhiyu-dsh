@@ -12,15 +12,19 @@ import {
   ALL_RECRUITING_TOOL_NAMES,
   BeisenOfferProtocolService,
   BeisenWebProtocolError,
+  BEISEN_OFFER_CHECKLIST_BUCKET_KEYS,
   BEISEN_OFFER_ENUM_DATASOURCES,
+  BEISEN_OFFER_NEVER_FABRICATE_GROUPS,
   BEISEN_OFFER_ROUTES,
   BEISEN_OFFER_TYPE_CONFIGS,
   CommissionRuntimeManager,
   assertBeisenOfferApprovedForSend,
   assertBeisenOfferDraftDeletable,
   assertBeisenSchoolOfferFkValid,
+  buildBeisenOfferConfirmationChecklist,
   buildRecruitingDshToolSpecs,
   checkBeisenNewContentType,
+  classifyBeisenOfferFieldBucket,
   computeBeisenOfferConfirmationHash,
   createFallbackDshToolsModule,
   createRecruitingHostPlugin,
@@ -436,6 +440,9 @@ describe('BeisenOfferProtocolService & Single-Source Parity (Item #266)', () => 
       `  OFFER_ROUTES: proto.OFFER_ROUTES,`,
       `  OFFER_TYPE_CONFIGS: proto.OFFER_TYPE_CONFIGS,`,
       `  OFFER_ENUM_DATASOURCES: proto.OFFER_ENUM_DATASOURCES,`,
+      `  OFFER_CHECKLIST_BUCKET_KEYS: proto.OFFER_CHECKLIST_BUCKET_KEYS,`,
+      `  OFFER_NEVER_FABRICATE_GROUPS: proto.OFFER_NEVER_FABRICATE_GROUPS,`,
+      `  sampleChecklist: proto.buildOfferConfirmationChecklist({ offerType: 'social', fields: [{ name: 'SalaryAmount2AfterFullTime', title: '转正后综合工资', type: 'BC_DigitText', part: '薪酬信息' }, { name: 'POIdEmpAdmin', title: '直线上级', type: 'BC_UserSelect', part: '任职信息' }, { name: 'EntryDate', title: '报道日期', type: 'BC_DateTime', part: '任职信息' }, { name: 'extrenzizonghepingjia_616719_335205929', title: '人资综合评价', type: 'BC_TextArea', part: '人力资源评价' }, { name: 'extsfxygw_616719_848941629', title: '是否需要工位', type: 'BC_RadioList', part: '入职信息' }, { name: 'Name', title: '姓名', type: 'BC_TextBox', part: '基本信息' }] }),`,
       `  contentTypes: samplePaths.map((p) => quark.checkNewContentType(p)),`,
       `  hash: gate.computeOfferConfirmationHash(hashInput)`,
       `}));`
@@ -448,6 +455,9 @@ describe('BeisenOfferProtocolService & Single-Source Parity (Item #266)', () => 
       OFFER_ROUTES: Record<string, string>
       OFFER_TYPE_CONFIGS: Record<string, Record<string, unknown>>
       OFFER_ENUM_DATASOURCES: Array<Record<string, unknown>>
+      OFFER_CHECKLIST_BUCKET_KEYS: string[]
+      OFFER_NEVER_FABRICATE_GROUPS: string[]
+      sampleChecklist: Record<string, unknown>
       contentTypes: boolean[]
       hash: string
     }
@@ -455,6 +465,21 @@ describe('BeisenOfferProtocolService & Single-Source Parity (Item #266)', () => 
     expect(BEISEN_OFFER_ROUTES).toEqual(skillData.OFFER_ROUTES)
     expect(BEISEN_OFFER_TYPE_CONFIGS).toEqual(skillData.OFFER_TYPE_CONFIGS)
     expect(BEISEN_OFFER_ENUM_DATASOURCES).toEqual(skillData.OFFER_ENUM_DATASOURCES)
+    expect(BEISEN_OFFER_CHECKLIST_BUCKET_KEYS).toEqual(skillData.OFFER_CHECKLIST_BUCKET_KEYS)
+    expect(BEISEN_OFFER_NEVER_FABRICATE_GROUPS).toEqual(skillData.OFFER_NEVER_FABRICATE_GROUPS)
+    expect(
+      buildBeisenOfferConfirmationChecklist({
+        offerType: 'social',
+        fields: [
+          { name: 'SalaryAmount2AfterFullTime', title: '转正后综合工资', type: 'BC_DigitText', part: '薪酬信息' },
+          { name: 'POIdEmpAdmin', title: '直线上级', type: 'BC_UserSelect', part: '任职信息' },
+          { name: 'EntryDate', title: '报道日期', type: 'BC_DateTime', part: '任职信息' },
+          { name: 'extrenzizonghepingjia_616719_335205929', title: '人资综合评价', type: 'BC_TextArea', part: '人力资源评价' },
+          { name: 'extsfxygw_616719_848941629', title: '是否需要工位', type: 'BC_RadioList', part: '入职信息' },
+          { name: 'Name', title: '姓名', type: 'BC_TextBox', part: '基本信息' }
+        ]
+      })
+    ).toEqual(skillData.sampleChecklist)
     expect(samplePaths.map((p) => checkBeisenNewContentType(p))).toEqual(skillData.contentTypes)
     expect(computeBeisenOfferConfirmationHash(hashInput)).toBe(skillData.hash)
   })
@@ -523,7 +548,7 @@ describe('BeisenOfferProtocolService & Single-Source Parity (Item #266)', () => 
       ledgerDir: path.join(dir, 'offer-ledger')
     })
 
-    // Preview draft create (execute=false) => 0 write calls
+    // Preview draft create (execute=false) => 0 write calls + grouped confirmationChecklist
     const previewRes = await offerSvc.manageDraft({
       action: 'create',
       offerType: 'intern',
@@ -533,6 +558,10 @@ describe('BeisenOfferProtocolService & Single-Source Parity (Item #266)', () => 
       execute: false
     })
     expect(previewRes.mode).toBe('preview')
+    expect(previewRes.confirmationChecklist).toBeDefined()
+    expect(
+      (previewRes.confirmationChecklist as { neverFabricateGroups?: string[] }).neverFabricateGroups
+    ).toEqual([...BEISEN_OFFER_NEVER_FABRICATE_GROUPS])
     expect(requests.some((r) => r.url.includes('/Offer/add'))).toBe(false)
     expect(requests.some((r) => r.url.includes('/CreateDeletedOffer'))).toBe(false)
 
@@ -871,5 +900,78 @@ describe('BeisenOfferProtocolService & Single-Source Parity (Item #266)', () => 
     } finally {
       host.dispose()
     }
+  })
+
+  it('buckets all 43 social Offer required fields and all 4 Offer types cleanly with neverFabricateGroups', () => {
+    const social43 = [
+      { part: '招聘信息', name: 'ApplicantPosition', title: '应聘职位', type: 'BC_TextBox' },
+      { part: '招聘信息', name: 'RecruitmentRequirement', title: '招聘需求', type: 'BC_LookUpV2' },
+      { part: '基本信息', name: 'UserID', title: '实习生', type: 'BC_UserSelect' },
+      { part: '基本信息', name: 'Name', title: '姓名', type: 'BC_TextBox' },
+      { part: '基本信息', name: 'BackupMail', title: '个人邮箱', type: 'BC_TextBox' },
+      { part: '基本信息', name: 'Age', title: '年龄', type: 'BC_DigitText' },
+      { part: '基本信息', name: 'WorkYearTotal', title: '工龄（年）', type: 'BC_DigitText' },
+      { part: '基本信息', name: 'EducationLevel', title: '最高学历', type: 'BC_DropDownList' },
+      { part: '基本信息', name: 'Major', title: '专业', type: 'BC_TextBox' },
+      { part: '基本信息', name: 'RegistAddress', title: '籍贯', type: 'BC_PopArea' },
+      { part: '基本信息', name: 'MarryCategory', title: '婚姻状况', type: 'BC_DropDownList' },
+      { part: '基本信息', name: 'extneituidengji_616719_1972059539', title: '内推等级', type: 'BC_DropDownList' },
+      { part: '人力资源评价', name: 'extlizhiyuanyin_616719_1477523536', title: '离职原因', type: 'BC_TextBox' },
+      { part: '人力资源评价', name: 'extxianyouxinchou_616719_1118704457', title: '现有薪酬', type: 'BC_TextBox' },
+      { part: '人力资源评价', name: 'extqiwangxinchou_616719_195199113', title: '期望薪酬', type: 'BC_TextBox' },
+      { part: '人力资源评价', name: 'extxianjuzhudi_616719_2001659651', title: '现居住地', type: 'BC_TextBox' },
+      { part: '人力资源评价', name: 'extjianlizhenshixing_616719_1733041538', title: '简历真实性', type: 'BC_TextBox' },
+      { part: '人力资源评价', name: 'extpinhangpanduan_616719_1669275576', title: '品行判断', type: 'BC_TextBox' },
+      { part: '人力资源评价', name: 'extWJJHGTZHPD_616719_1405065452', title: '问卷结合沟通综合判断', type: 'BC_TextBox' },
+      { part: '人力资源评价', name: 'extqiuzhiyixiangdu_616719_15684572', title: '求职意向度', type: 'BC_TextBox' },
+      { part: '人力资源评价', name: 'exthouxuanrenhexinguanzhudian_616719_1313120667', title: '候选人核心关注点', type: 'BC_TextBox' },
+      { part: '人力资源评价', name: 'extyugongsijuli_616719_1988188302', title: '与公司距离', type: 'BC_DropDownList' },
+      { part: '人力资源评价', name: 'extZZSFYXJHXZ_616719_700036829', title: '住址是否影响机会选择', type: 'BC_RadioList' },
+      { part: '人力资源评价', name: 'extrenzizonghepingjia_616719_335205929', title: '人资综合评价', type: 'BC_TextArea' },
+      { part: '用人部门面试', name: 'extyongrenbumenmianshipingjiaguan_616719_845758259', title: '用人部门面试评价官', type: 'BC_UserSelect' },
+      { part: '任职信息', name: 'OIdDepartment', title: '录用部门', type: 'BC_SingleDepartment' },
+      { part: '任职信息', name: 'EntryDate', title: '报道日期', type: 'BC_DateTime' },
+      { part: '任职信息', name: 'OIdJobPost', title: '职务', type: 'BC_DropDownList' },
+      { part: '任职信息', name: 'Place', title: '工作地点', type: 'BC_PopArea' },
+      { part: '任职信息', name: 'extbaodaodizhi_616719_1724608404', title: '报到地址', type: 'BC_DropDownList' },
+      { part: '任职信息', name: 'IsHaveProbation', title: '是否有试用期', type: 'BC_DropDownList' },
+      { part: '任职信息', name: 'POIdEmpAdmin', title: '直线上级', type: 'BC_UserSelect' },
+      { part: '任职信息', name: 'extxfxybd_616719_1878736585', title: '是否需要内审背调', type: 'BC_RadioList' },
+      { part: '任职信息', name: 'extbumenfuzeren_616719_1864949347', title: '部门负责人', type: 'BC_UserSelect' },
+      { part: '任职信息', name: 'extyijibumenfuzeren1_616719_1136864328', title: '一级部门负责人', type: 'BC_UserSelect' },
+      { part: '任职信息', name: 'extfenguanlingdao_616719_1534770376', title: '分管领导', type: 'BC_UserSelect' },
+      { part: '任职信息', name: 'extkaohezhouqi_616719_1308383453', title: '转正后考核周期', type: 'BC_DropDownList' },
+      { part: '薪酬信息', name: 'extshifouyounianzhongjiang_616719_733382948', title: '是否有年终奖', type: 'BC_RadioList' },
+      { part: '薪酬信息', name: 'SalaryAmount2BeforeFullTime', title: '转正前综合工资', type: 'BC_DigitText' },
+      { part: '薪酬信息', name: 'SalaryAmount2AfterFullTime', title: '转正后综合工资', type: 'BC_DigitText' },
+      { part: '入职信息', name: 'extsfxygw_616719_848941629', title: '是否需要工位', type: 'BC_RadioList' },
+      { part: '入职信息', name: 'extsfxydn_616719_934304774', title: '是否需要电脑', type: 'BC_RadioList' },
+      { part: '入职信息', name: 'extsfxyxsq_616719_341030094', title: '是否需要显示器', type: 'BC_RadioList' }
+    ]
+
+    const socialChecklist = buildBeisenOfferConfirmationChecklist({ offerType: 'social', fields: social43 })
+    expect(socialChecklist.totalFields).toBe(43)
+    expect(socialChecklist.neverFabricateGroups).toEqual([
+      'compensation_must_confirm',
+      'approvers_reporting_must_confirm',
+      'onboarding_terms_must_confirm'
+    ])
+    expect(socialChecklist.counts).toEqual({
+      auto_prefilled_verify: 14,
+      compensation_must_confirm: 3,
+      approvers_reporting_must_confirm: 5,
+      onboarding_terms_must_confirm: 6,
+      hr_evaluation_ai_draftable: 12,
+      it_resources_default_confirm: 3
+    })
+    expect(socialChecklist.summaryLines[0]).toContain('社招Offer')
+    expect(socialChecklist.summaryLines.length).toBe(7)
+
+    // Verify campus / intern / parttime specific fields
+    expect(classifyBeisenOfferFieldBucket({ name: 'Gender', title: '性别' })).toBe('auto_prefilled_verify')
+    expect(classifyBeisenOfferFieldBucket({ name: 'SchoolOffer', title: '校招Offer' })).toBe('auto_prefilled_verify')
+    expect(classifyBeisenOfferFieldBucket({ name: 'SalaryAmount4', title: '日薪' })).toBe('compensation_must_confirm')
+    expect(classifyBeisenOfferFieldBucket({ name: 'OfferType', title: 'Offer类型' })).toBe('onboarding_terms_must_confirm')
+    expect(classifyBeisenOfferFieldBucket({ name: 'ContactLength', title: '合同期限（月）' })).toBe('onboarding_terms_must_confirm')
   })
 })

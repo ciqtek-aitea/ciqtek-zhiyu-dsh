@@ -37,7 +37,20 @@ node scripts/beisen-offer.mjs meta --offer-type intern
 
 ---
 
-## 三、两级权限与 HITL 边界（详表见 `references/hitl-safety-runbook.md`）
+## 三、起草前引导确认铁律（Pre-Draft Guided Confirmation Rule）
+
+1. **严禁 AI 编造或猜填硬业务字段**：
+   - 在调用 `draft create --execute` 之前，**绝不允许 AI 擅自编造或猜填**核心薪酬（转正前/后综合工资、日薪/月薪、是否年终奖）、汇报与审批链人员（直线上级、部门负责人、一级部门负责人、分管领导、用人部门面试评价官）、或录用入职条款（报道日期、结束时间、工作地点、报到地址、是否试用期、考核周期、是否内审背调等）。
+2. **先拉取 `confirmationChecklist` 一次性向 HR 呈交 6 组清单**：
+   - 收到起草 Offer 需求时，必须先调 `meta --offer-type <type>` 或 `draft create`（默认预览态，不带 `--execute`），基于返回的 `confirmationChecklist`（6 大分组 + `neverFabricateGroups`）一次性向 HR 呈交：
+     - **(a) 系统自动带出（`auto_prefilled_verify`）**：系统按候选人档案自动预填，仅缺项需补；
+     - **(b) 必须 HR 拍板的硬字段**：`compensation_must_confirm`（核心薪酬）、`approvers_reporting_must_confirm`（汇报与审批链人员）、`onboarding_terms_must_confirm`（录用与入职安排）、`it_resources_default_confirm`（IT 办公资源：默认常规「是/是/是」供核对）；
+     - **(c) AI 草拟建议稿（`hr_evaluation_ai_draftable`）**：AI 结合简历、面试评价与沟通记录草拟「人资综合评价」区块（离职原因、期望薪酬、简历真实性、品行判断、求职意向度、核心关注点、人资综合评价等），供 HR 一次性确认或微调。
+   - 仅在 HR 明确补齐/确认上述清单后，再调用 `draft create --execute --purpose "..."` 落盘草稿，随后按 Tier 2 HITL-2 流程进行预览/预测审批链/提审/发放。
+
+---
+
+## 四、两级权限与 HITL 边界（详表见 `references/hitl-safety-runbook.md`）
 
 1. **Tier 1（低摩擦，草稿默认 `--preview` 预览）**：
    - 只读：`status`、`locate`、`apply-detail`、`meta`、`list`、`get`、`preview`、`approver-predict`
@@ -51,7 +64,7 @@ node scripts/beisen-offer.mjs meta --offer-type intern
 
 ---
 
-## 四、必避协议坑清单（详表见 `references/protocol-map.md`）
+## 五、必避协议坑清单（详表见 `references/protocol-map.md`）
 
 1. **`/(M|D)Rest/` 大小写敏感编码**：大写 `MRest`/`DRest` 表单写接口（`Offer/add`、`Offer/Update`、`Offer/sendoffer`、`Offer/transferstatus`）必须走 `application/x-www-form-urlencoded` 且载荷包裹为 `dataObject=<encodeURIComponent(JSON)>`，Quark 签名输入须为实际 wire body。
 2. **`CreateDeletedOffer` 预分配握手**：招聘侧新建草稿必须先 `POST CoreHrOffer/CreateDeletedOffer` 获取软删除 `OfferId`，再用 `GET FormView(formState=create, id=<OfferId>, source=recruit)` 读取 40 个预填字段（`biz_data[0]` 为数组第 0 项），最后 `Offer/add` 激活。

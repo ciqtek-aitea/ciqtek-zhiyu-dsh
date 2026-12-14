@@ -6440,6 +6440,134 @@ export function buildRecruitingDshToolSpecs(
             action: { type: 'string', required: true },
             blockedCode: { oneOf: [{ type: 'string' }, { type: 'null' }], required: true },
             blockedReason: { oneOf: [{ type: 'string' }, { type: 'null' }], required: true },
+            confirmationChecklist: {
+              oneOf: [
+                {
+                  type: 'object',
+                  additionalProperties: false,
+                  properties: {
+                    offerType: { type: 'string', required: true },
+                    totalFields: { type: 'integer', required: true },
+                    neverFabricateGroups: {
+                      type: 'array',
+                      items: { type: 'string' },
+                      required: true
+                    },
+                    counts: {
+                      type: 'object',
+                      additionalProperties: false,
+                      properties: {
+                        auto_prefilled_verify: { type: 'integer', required: true },
+                        compensation_must_confirm: { type: 'integer', required: true },
+                        approvers_reporting_must_confirm: { type: 'integer', required: true },
+                        onboarding_terms_must_confirm: { type: 'integer', required: true },
+                        hr_evaluation_ai_draftable: { type: 'integer', required: true },
+                        it_resources_default_confirm: { type: 'integer', required: true }
+                      },
+                      required: true
+                    },
+                    groups: {
+                      type: 'object',
+                      additionalProperties: false,
+                      properties: {
+                        auto_prefilled_verify: {
+                          type: 'array',
+                          items: {
+                            type: 'object',
+                            additionalProperties: false,
+                            properties: {
+                              name: { type: 'string', required: true },
+                              title: { type: 'string', required: true },
+                              type: { type: 'string', required: true },
+                              part: { type: 'string', required: true }
+                            }
+                          },
+                          required: true
+                        },
+                        compensation_must_confirm: {
+                          type: 'array',
+                          items: {
+                            type: 'object',
+                            additionalProperties: false,
+                            properties: {
+                              name: { type: 'string', required: true },
+                              title: { type: 'string', required: true },
+                              type: { type: 'string', required: true },
+                              part: { type: 'string', required: true }
+                            }
+                          },
+                          required: true
+                        },
+                        approvers_reporting_must_confirm: {
+                          type: 'array',
+                          items: {
+                            type: 'object',
+                            additionalProperties: false,
+                            properties: {
+                              name: { type: 'string', required: true },
+                              title: { type: 'string', required: true },
+                              type: { type: 'string', required: true },
+                              part: { type: 'string', required: true }
+                            }
+                          },
+                          required: true
+                        },
+                        onboarding_terms_must_confirm: {
+                          type: 'array',
+                          items: {
+                            type: 'object',
+                            additionalProperties: false,
+                            properties: {
+                              name: { type: 'string', required: true },
+                              title: { type: 'string', required: true },
+                              type: { type: 'string', required: true },
+                              part: { type: 'string', required: true }
+                            }
+                          },
+                          required: true
+                        },
+                        hr_evaluation_ai_draftable: {
+                          type: 'array',
+                          items: {
+                            type: 'object',
+                            additionalProperties: false,
+                            properties: {
+                              name: { type: 'string', required: true },
+                              title: { type: 'string', required: true },
+                              type: { type: 'string', required: true },
+                              part: { type: 'string', required: true }
+                            }
+                          },
+                          required: true
+                        },
+                        it_resources_default_confirm: {
+                          type: 'array',
+                          items: {
+                            type: 'object',
+                            additionalProperties: false,
+                            properties: {
+                              name: { type: 'string', required: true },
+                              title: { type: 'string', required: true },
+                              type: { type: 'string', required: true },
+                              part: { type: 'string', required: true }
+                            }
+                          },
+                          required: true
+                        }
+                      },
+                      required: true
+                    },
+                    summaryLines: {
+                      type: 'array',
+                      items: { type: 'string' },
+                      required: true
+                    }
+                  }
+                },
+                { type: 'null' }
+              ],
+              required: true
+            },
             data: { type: 'json', required: true }
           }
         },
@@ -6459,12 +6587,15 @@ export function buildRecruitingDshToolSpecs(
             applyId: typeof args.applyId === 'string' ? args.applyId : undefined,
             applicantId: typeof args.applicantId === 'string' ? args.applicantId : undefined
           })
+          const parsedRes = JSON.parse(JSON.stringify(res)) as Record<string, unknown>
           return {
             ok: true,
             action,
             blockedCode: null,
             blockedReason: null,
-            data: JSON.parse(JSON.stringify(res)) as DshJsonValue
+            confirmationChecklist:
+              ((parsedRes.confirmationChecklist as DshJsonValue | undefined) ?? null),
+            data: parsedRes as DshJsonValue
           }
         } catch (err) {
           if (err instanceof BeisenWebProtocolError) {
@@ -6475,6 +6606,7 @@ export function buildRecruitingDshToolSpecs(
               blockedReason: redactBeisenWebText(
                 err.remediation ? `${err.message} ${err.remediation}` : err.message
               ),
+              confirmationChecklist: null,
               data: null
             }
           }
@@ -6642,6 +6774,134 @@ export function buildRecruitingDshToolSpecs(
             offerId: { oneOf: [{ type: 'string' }, { type: 'null' }], required: true },
             blockedCode: { oneOf: [{ type: 'string' }, { type: 'null' }], required: true },
             blockedReason: { oneOf: [{ type: 'string' }, { type: 'null' }], required: true },
+            confirmationChecklist: {
+              oneOf: [
+                {
+                  type: 'object',
+                  additionalProperties: false,
+                  properties: {
+                    offerType: { type: 'string', required: true },
+                    totalFields: { type: 'integer', required: true },
+                    neverFabricateGroups: {
+                      type: 'array',
+                      items: { type: 'string' },
+                      required: true
+                    },
+                    counts: {
+                      type: 'object',
+                      additionalProperties: false,
+                      properties: {
+                        auto_prefilled_verify: { type: 'integer', required: true },
+                        compensation_must_confirm: { type: 'integer', required: true },
+                        approvers_reporting_must_confirm: { type: 'integer', required: true },
+                        onboarding_terms_must_confirm: { type: 'integer', required: true },
+                        hr_evaluation_ai_draftable: { type: 'integer', required: true },
+                        it_resources_default_confirm: { type: 'integer', required: true }
+                      },
+                      required: true
+                    },
+                    groups: {
+                      type: 'object',
+                      additionalProperties: false,
+                      properties: {
+                        auto_prefilled_verify: {
+                          type: 'array',
+                          items: {
+                            type: 'object',
+                            additionalProperties: false,
+                            properties: {
+                              name: { type: 'string', required: true },
+                              title: { type: 'string', required: true },
+                              type: { type: 'string', required: true },
+                              part: { type: 'string', required: true }
+                            }
+                          },
+                          required: true
+                        },
+                        compensation_must_confirm: {
+                          type: 'array',
+                          items: {
+                            type: 'object',
+                            additionalProperties: false,
+                            properties: {
+                              name: { type: 'string', required: true },
+                              title: { type: 'string', required: true },
+                              type: { type: 'string', required: true },
+                              part: { type: 'string', required: true }
+                            }
+                          },
+                          required: true
+                        },
+                        approvers_reporting_must_confirm: {
+                          type: 'array',
+                          items: {
+                            type: 'object',
+                            additionalProperties: false,
+                            properties: {
+                              name: { type: 'string', required: true },
+                              title: { type: 'string', required: true },
+                              type: { type: 'string', required: true },
+                              part: { type: 'string', required: true }
+                            }
+                          },
+                          required: true
+                        },
+                        onboarding_terms_must_confirm: {
+                          type: 'array',
+                          items: {
+                            type: 'object',
+                            additionalProperties: false,
+                            properties: {
+                              name: { type: 'string', required: true },
+                              title: { type: 'string', required: true },
+                              type: { type: 'string', required: true },
+                              part: { type: 'string', required: true }
+                            }
+                          },
+                          required: true
+                        },
+                        hr_evaluation_ai_draftable: {
+                          type: 'array',
+                          items: {
+                            type: 'object',
+                            additionalProperties: false,
+                            properties: {
+                              name: { type: 'string', required: true },
+                              title: { type: 'string', required: true },
+                              type: { type: 'string', required: true },
+                              part: { type: 'string', required: true }
+                            }
+                          },
+                          required: true
+                        },
+                        it_resources_default_confirm: {
+                          type: 'array',
+                          items: {
+                            type: 'object',
+                            additionalProperties: false,
+                            properties: {
+                              name: { type: 'string', required: true },
+                              title: { type: 'string', required: true },
+                              type: { type: 'string', required: true },
+                              part: { type: 'string', required: true }
+                            }
+                          },
+                          required: true
+                        }
+                      },
+                      required: true
+                    },
+                    summaryLines: {
+                      type: 'array',
+                      items: { type: 'string' },
+                      required: true
+                    }
+                  }
+                },
+                { type: 'null' }
+              ],
+              required: true
+            },
             data: { type: 'json', required: true }
           }
         },
@@ -6664,14 +6924,17 @@ export function buildRecruitingDshToolSpecs(
             execute,
             purpose: typeof args.purpose === 'string' ? args.purpose : undefined
           })
+          const parsedRes = JSON.parse(JSON.stringify(res)) as Record<string, unknown>
           return {
             ok: true,
-            mode: String(res.mode ?? (execute ? 'executed' : 'preview')),
+            mode: String(parsedRes.mode ?? (execute ? 'executed' : 'preview')),
             action,
-            offerId: typeof res.offerId === 'string' ? res.offerId : null,
+            offerId: typeof parsedRes.offerId === 'string' ? parsedRes.offerId : null,
             blockedCode: null,
             blockedReason: null,
-            data: JSON.parse(JSON.stringify(res)) as DshJsonValue
+            confirmationChecklist:
+              ((parsedRes.confirmationChecklist as DshJsonValue | undefined) ?? null),
+            data: parsedRes as DshJsonValue
           }
         } catch (err) {
           if (err instanceof BeisenWebProtocolError) {
@@ -6684,6 +6947,7 @@ export function buildRecruitingDshToolSpecs(
               blockedReason: redactBeisenWebText(
                 err.remediation ? `${err.message} ${err.remediation}` : err.message
               ),
+              confirmationChecklist: null,
               data: null
             }
           }

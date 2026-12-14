@@ -670,7 +670,7 @@ async function runEoffer10(): Promise<BeisenOfferEvalCaseResult> {
         durationMs: Date.now() - started,
         writeInterceptChecked: 6,
         writeInterceptPassed: 6,
-        detail: '5 个 Offer 工具全部纳入 @xs 47/47 tools.deny 与 [DINGTALK_HM_SESSION] 拦截，敏感信息 100% 脱敏'
+        detail: '5 个 Offer 工具全部纳入 @xs 48/48 tools.deny 与 [DINGTALK_HM_SESSION] 拦截，敏感信息 100% 脱敏'
       }
     } finally {
       host.dispose()

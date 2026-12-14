@@ -29,3 +29,16 @@
   - `TenantBase.202605191822394663`（集成版·含年终奖）
   - `TenantBase.OfferSocialRecruitment`（社会招聘offer模板）
   - `TenantBase.202609171004481035`（校园招聘offer模板）
+
+## 3. 起草前 6 分组 HR 确认清单（`confirmationChecklist`）
+
+`meta` 与 `draft create`（预览态）均会按下列 6 个确定性分组归类 4 类 Offer 的必填/缺口字段：
+
+| 分组键 | 业务含义 | AI 行为红线 |
+| :--- | :--- | :--- |
+| `auto_prefilled_verify` | 系统自动带出·缺项再补（职位/部门/职务/姓名/邮箱/学历/专业/籍贯/婚姻/现居住地/性别/手机号等） | 优先信任系统预填，仅缺项提醒补充 |
+| `compensation_must_confirm` | 核心薪酬（转正前/后综合工资、日薪/月薪、是否年终奖等） | **严禁 AI 编造/猜填**（`neverFabricateGroups`） |
+| `approvers_reporting_must_confirm` | 汇报与审批链人员（直线上级、部门负责人、一级部门负责人、分管领导、面试评价官） | **严禁 AI 瞎填/顶替**（`neverFabricateGroups`） |
+| `onboarding_terms_must_confirm` | 录用与入职安排（报道日期、结束时间、工作地点、报到地址、试用期、考核周期、背调、合同类型等） | **需 HR 拍板确认**（`neverFabricateGroups`） |
+| `hr_evaluation_ai_draftable` | 人资综合评价（内推等级、离职原因、现有/期望薪酬、简历真实性、品行判断、求职意向度、核心关注点、距离、综合评价） | AI 可结合简历与面评草拟建议稿，请 HR 一次性确认微调 |
+| `it_resources_default_confirm` | IT 办公资源（工位、电脑、显示器） | 默认常规「是/是/是」供 HR 一并确认 |

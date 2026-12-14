@@ -128,6 +128,183 @@ export const OFFER_ENUM_DATASOURCES = Object.freeze([
 
 const GUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
 
+export const OFFER_CHECKLIST_BUCKET_KEYS = Object.freeze([
+  'auto_prefilled_verify',
+  'compensation_must_confirm',
+  'approvers_reporting_must_confirm',
+  'onboarding_terms_must_confirm',
+  'hr_evaluation_ai_draftable',
+  'it_resources_default_confirm'
+])
+
+export const OFFER_NEVER_FABRICATE_GROUPS = Object.freeze([
+  'compensation_must_confirm',
+  'approvers_reporting_must_confirm',
+  'onboarding_terms_must_confirm'
+])
+
+const CHECKLIST_BUCKET_META = Object.freeze({
+  auto_prefilled_verify: '系统自动带出·缺项再补',
+  compensation_must_confirm: '核心薪酬·严禁 AI 编造',
+  approvers_reporting_must_confirm: '汇报与审批链人员·严禁 AI 瞎填',
+  onboarding_terms_must_confirm: '录用与入职安排·需 HR 拍板',
+  hr_evaluation_ai_draftable: '人资综合评价·AI 基于简历与面评草拟供 HR 确认微调',
+  it_resources_default_confirm: 'IT 办公资源·默认常规是/是/是供确认'
+})
+
+const AUTO_PREFILLED_FIELD_NAMES = new Set([
+  'ApplicantPosition',
+  'RecruitmentRequirement',
+  'UserID',
+  'SchoolOffer',
+  'Name',
+  'BackupMail',
+  'Gender',
+  'Age',
+  'WorkYearTotal',
+  'EducationLevel',
+  'Major',
+  'RegistAddress',
+  'MarryCategory',
+  'IDType',
+  'IDNumber',
+  'MobilePhone',
+  'OIdDepartment',
+  'OIdJobSequence',
+  'OIdJobPost',
+  'Address',
+  'extxianjuzhudi_616719_2001659651'
+])
+
+const COMPENSATION_FIELD_NAMES = new Set([
+  'SalaryAmount2BeforeFullTime',
+  'SalaryAmount2AfterFullTime',
+  'SalaryAmount2',
+  'SalaryAmount4',
+  'extshifouyounianzhongjiang_616719_733382948'
+])
+
+const APPROVER_REPORTING_FIELD_NAMES = new Set([
+  'POIdEmpAdmin',
+  'extbumenfuzeren_616719_1864949347',
+  'extyijibumenfuzeren1_616719_1136864328',
+  'extfenguanlingdao_616719_1534770376',
+  'extyongrenbumenmianshipingjiaguan_616719_845758259'
+])
+
+const ONBOARDING_TERMS_FIELD_NAMES = new Set([
+  'EntryDate',
+  'EndDate',
+  'StopDate',
+  'extjieshushijian_616719_1924886689',
+  'Place',
+  'extbaodaodizhi_616719_1724608404',
+  'IsHaveProbation',
+  'Probation',
+  'extkaohezhouqi_616719_1308383453',
+  'extxfxybd_616719_1878736585',
+  'OfferType',
+  'EmployType',
+  'EmploymentForm',
+  'ContractType',
+  'ContractDueTimeType',
+  'FirstPartyCode',
+  'ContactLength'
+])
+
+const HR_EVALUATION_FIELD_NAMES = new Set([
+  'extneituidengji_616719_1972059539',
+  'extlizhiyuanyin_616719_1477523536',
+  'extxianyouxinchou_616719_1118704457',
+  'extqiwangxinchou_616719_195199113',
+  'extjianlizhenshixing_616719_1733041538',
+  'extpinhangpanduan_616719_1669275576',
+  'extWJJHGTZHPD_616719_1405065452',
+  'extqiuzhiyixiangdu_616719_15684572',
+  'exthouxuanrenhexinguanzhudian_616719_1313120667',
+  'extyugongsijuli_616719_1988188302',
+  'extZZSFYXJHXZ_616719_700036829',
+  'extrenzizonghepingjia_616719_335205929'
+])
+
+const IT_RESOURCE_FIELD_NAMES = new Set([
+  'extsfxygw_616719_848941629',
+  'extsfxydn_616719_934304774',
+  'extsfxyxsq_616719_341030094'
+])
+
+export function classifyOfferFieldBucket(field) {
+  const name = String(field?.name ?? '').trim()
+  const title = String(field?.title ?? '').trim()
+  const part = String(field?.part ?? '').trim()
+  if (IT_RESOURCE_FIELD_NAMES.has(name)) return 'it_resources_default_confirm'
+  if (APPROVER_REPORTING_FIELD_NAMES.has(name)) return 'approvers_reporting_must_confirm'
+  if (COMPENSATION_FIELD_NAMES.has(name)) return 'compensation_must_confirm'
+  if (HR_EVALUATION_FIELD_NAMES.has(name)) return 'hr_evaluation_ai_draftable'
+  if (ONBOARDING_TERMS_FIELD_NAMES.has(name)) return 'onboarding_terms_must_confirm'
+  if (AUTO_PREFILLED_FIELD_NAMES.has(name)) return 'auto_prefilled_verify'
+  if (/工位|电脑|显示器/.test(title)) return 'it_resources_default_confirm'
+  if (/直线上级|部门负责人|分管领导|面试评价官|审批人/.test(title)) {
+    return 'approvers_reporting_must_confirm'
+  }
+  if (/薪酬信息/.test(part) || (/薪|工资|年终奖|绩效|津贴|补贴/.test(title) && !/现有薪酬|期望薪酬/.test(title))) {
+    return 'compensation_must_confirm'
+  }
+  if (/人力资源评价|人资评价/.test(part)) return 'hr_evaluation_ai_draftable'
+  return 'onboarding_terms_must_confirm'
+}
+
+export function buildOfferConfirmationChecklist({ offerType = 'intern', fields = [] } = {}) {
+  const cfg = resolveOfferTypeConfig(offerType)
+  const groups = {
+    auto_prefilled_verify: [],
+    compensation_must_confirm: [],
+    approvers_reporting_must_confirm: [],
+    onboarding_terms_must_confirm: [],
+    hr_evaluation_ai_draftable: [],
+    it_resources_default_confirm: []
+  }
+  const seen = new Set()
+  for (const field of Array.isArray(fields) ? fields : []) {
+    const name = String(field?.name ?? '').trim()
+    if (!name || seen.has(name)) continue
+    seen.add(name)
+    const bucket = classifyOfferFieldBucket(field)
+    groups[bucket].push({
+      name,
+      title: String(field?.title ?? name).trim() || name,
+      type: String(field?.type ?? 'unknown').trim() || 'unknown',
+      part: String(field?.part ?? '').trim()
+    })
+  }
+  const counts = {
+    auto_prefilled_verify: groups.auto_prefilled_verify.length,
+    compensation_must_confirm: groups.compensation_must_confirm.length,
+    approvers_reporting_must_confirm: groups.approvers_reporting_must_confirm.length,
+    onboarding_terms_must_confirm: groups.onboarding_terms_must_confirm.length,
+    hr_evaluation_ai_draftable: groups.hr_evaluation_ai_draftable.length,
+    it_resources_default_confirm: groups.it_resources_default_confirm.length
+  }
+  const totalFields = Object.values(counts).reduce((acc, n) => acc + n, 0)
+  const summaryLines = [
+    `【${cfg.label} 起草前分组确认清单（共 ${totalFields} 项必填/缺口；严禁 AI 编造薪酬、汇报/审批人与入职条款）】`
+  ]
+  for (const key of OFFER_CHECKLIST_BUCKET_KEYS) {
+    const list = groups[key]
+    if (list.length === 0) continue
+    const titles = list.map((item) => item.title).join('、')
+    summaryLines.push(`- ${CHECKLIST_BUCKET_META[key]}（${list.length}项）：${titles}`)
+  }
+  return {
+    offerType: cfg.key,
+    totalFields,
+    neverFabricateGroups: [...OFFER_NEVER_FABRICATE_GROUPS],
+    counts,
+    groups,
+    summaryLines
+  }
+}
+
 export function resolveOfferTypeConfig(offerType) {
   const key = String(offerType ?? '').trim().toLowerCase()
   const aliases = {
@@ -606,6 +783,11 @@ export class BeisenOfferProtocolClient {
       }))
     }
 
+    const confirmationChecklist = buildOfferConfirmationChecklist({
+      offerType: cfg.key,
+      fields: requiredFields
+    })
+
     return {
       ok: true,
       offerType: cfg.key,
@@ -614,6 +796,7 @@ export class BeisenOfferProtocolClient {
       visibleFieldCount: visibleFields.length,
       requiredFieldCount: requiredFields.length,
       requiredFields,
+      confirmationChecklist,
       fields: visibleFields,
       enums,
       templates,
@@ -772,6 +955,10 @@ export class BeisenOfferProtocolClient {
         OfferType: { value: cfg.offerTypeCode, text: cfg.label },
         ...fields
       })
+      const confirmationChecklist = buildOfferConfirmationChecklist({
+        offerType: cfg.key,
+        fields: missingRequiredFields
+      })
       return {
         ok: true,
         mode: 'preview',
@@ -782,6 +969,7 @@ export class BeisenOfferProtocolClient {
         applicantId: cleanApplicantId,
         checkPassed: true,
         missingRequiredFields,
+        confirmationChecklist,
         fieldCountProvided: Object.keys(fields || {}).length,
         offerId: null,
         readback: null

@@ -79,9 +79,10 @@ description: 北森（Beisen）双引擎招聘流程手册（官方 OpenAPI 查�
 3. **Offer 全生命周期与待入职边界**：
    - **严禁调用官方 OpenAPI Offer 写/发接口**（`BEISEN_OFFER_WRITE_HARD_BLOCKED` 永久硬封禁）；
    - **全部个人态 Offer 操作一律通过 5 个 `recruit_beisen_offer_*` 工具完成**：
-     1. 先调 `recruit_beisen_offer_list({ action: "list_by_apply", applyId, applicantId })` 与 `recruit_beisen_offer_meta({ action: "form_schema", offerType })` 查清现状与 4 类 Offer 必填缺口（`social` 社招 / `campus` 校招 / `intern` 实习 / `parttime` 兼职入职；普通新增 `OfferSource="2"` 严禁填 `SchoolOffer`）；
-     2. **Tier 1 草稿与预览**：先 `recruit_beisen_offer_draft({ action: "create", ..., execute: false })` 核对缺口，齐全后传 `execute: true` + `purpose` 建草稿并核验 `CreatedBy === 当前HR`，可迭代 `update` / `delete`（仅限未提审草稿），并调 `recruit_beisen_offer_preview` 查看函件变量、PDF 预览元信息与只读审批人预测；
-     3. **Tier 2 HITL-2 强制双确认**：对提交审批（`submit_approval`）、撤回/催办/转交审批、正式发放/重发 Offer（`send_offer`/`resend_offer`，代码层硬校验审批已通过，绝不绕审）、作废（`void_offer`）、状态转移（`transfer_offer_status`）或进入正式录用（`enter_official_hire`），**必须先以 `execute: false` 调用 `recruit_beisen_offer_action` 输出结构化确认卡片与 16 位 `confirmationHash`**，待 HR 明确回复确认后再同时传 `execute: true, confirmedByUser: true, confirmationHash` 提交，超时返回 `BEISEN_WEB_OUTCOME_UNKNOWN` 严禁重试，立即只读回读核对。
+     1. 先调 `recruit_beisen_offer_list({ action: "list_by_apply", applyId, applicantId })` 与 `recruit_beisen_offer_meta({ action: "form_schema", offerType })`（或 `recruit_beisen_offer_draft({ action: "create", ..., execute: false })`）拉取 4 类 Offer 的 **`confirmationChecklist` 6 分组确认清单**（`social` 社招 / `campus` 校招 / `intern` 实习 / `parttime` 兼职入职；普通新增 `OfferSource="2"` 严禁填 `SchoolOffer`）；
+     2. **【起草前引导确认铁律】严禁 AI 编造或猜填** `compensation_must_confirm`（核心薪酬）、`approvers_reporting_must_confirm`（直线上级/部门负责人/一级部门负责人/分管领导/面试评价官）与 `onboarding_terms_must_confirm`（报道日期/报到地址/试用期/背调等）；必须先向 HR 一次性呈交：(a) `auto_prefilled_verify` 自动带出项（缺项再补）、(b) 必须 HR 拍板的薪酬/审批人/入职安排与 `it_resources_default_confirm`（默认是/是/是核对）、(c) AI 基于简历、面评与沟通记录草拟的 `hr_evaluation_ai_draftable` 人资综合评价建议稿供确认微调；
+     3. **Tier 1 草稿与预览**：仅在 HR 明确补齐/确认上述清单后，传 `execute: true` + `purpose` 调 `recruit_beisen_offer_draft` 落盘草稿并核验 `CreatedBy === 当前HR`，可迭代 `update` / `delete`（仅限未提审草稿），并调 `recruit_beisen_offer_preview` 查看函件变量、PDF 预览元信息与只读审批人预测；
+     4. **Tier 2 HITL-2 强制双确认**：对提交审批（`submit_approval`）、撤回/催办/转交审批、正式发放/重发 Offer（`send_offer`/`resend_offer`，代码层硬校验审批已通过，绝不绕审）、作废（`void_offer`）、状态转移（`transfer_offer_status`）或进入正式录用（`enter_official_hire`），**必须先以 `execute: false` 调用 `recruit_beisen_offer_action` 输出结构化确认卡片与 16 位 `confirmationHash`**，待 HR 明确回复确认后再同时传 `execute: true, confirmedByUser: true, confirmationHash` 提交，超时返回 `BEISEN_WEB_OUTCOME_UNKNOWN` 严禁重试，立即只读回读核对。
 
 ---
 
