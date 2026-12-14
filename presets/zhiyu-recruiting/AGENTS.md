@@ -24,7 +24,7 @@
 - **猎聘兼容工具（8 个）**：`recruit_liepin_whoami` / `jobs` / `quota` / `recommend` / `search` / `resume` / `attachments` / `cursors` 与跨平台工具保持完全兼容。
 - **跨平台共享审阅、知遇推送与导入工具（5 个）**：
   - `recruit_job_prompt_get`：**岗位提示词优先**——对任意平台任意岗位做推荐、搜索、简历评审或落盘前，优先读取 HR 在「招聘审阅台」保存的该岗位专属「岗位提示词」（或核对 `jobs` / `recommend` / `search` 自动挂载的 `jobPrompt`），严格以此为准。
-  - `recruit_round_save_review`：**默认按 `uid` 增量合并分批落盘（防超输出 token 上限）**——同轮次多次调用不会覆盖之前已保存的候选人；**每次调用最多落盘 5 位候选人（建议 3–5 人/批）**，严禁一次性塞入 10–20 人导致输出截断，优先只落盘已读取完整在线简历全文或已下载本人附件原件的候选人。最小入参只需 `{ platform, roundId, mergeMode: "merge", jobContext: { key, title, requirements }, candidates: [{ uid, name, decision, score, summary, evidence: [{ claim, sourceQuote }], gaps, draftReason }] }`，**`attachment` 与 `pushState` 均省略，由宿主机自动从留痕人才库回填，切勿手写占位值**。
+  - `recruit_round_save_review`：**默认按 `uid` 增量合并分批落盘（防超输出 token 上限）**——同轮次多次调用不会覆盖之前已保存的候选人；**每次工具调用最多落盘 5 位候选人（建议 3–5 人/批）**，严禁一次性塞入 10–20 人导致输出截断（这仅用于防单次 JSON 输出截断，绝非一轮读取在线简历总数的上限），优先只落盘已读取完整在线简历全文或已下载本人附件原件的候选人。最小入参只需 `{ platform, roundId, mergeMode: "merge", jobContext: { key, title, requirements }, candidates: [{ uid, name, decision, score, summary, evidence: [{ claim, sourceQuote }], gaps, draftReason }] }`，**`attachment` 与 `pushState` 均省略，由宿主机自动从留痕人才库回填，切勿手写占位值**。
   - `recruit_workbench_import_resumes`：**外部抓取目录离线入库**——支持导入在线简历 JSON 及已下载的 PDF/Word 附件原件与下载回执，无损归档入「招聘审阅台」归批留痕。
   - `recruit_zhiyu_reviewers`：**只读检索知遇业务面试官**——复用本机知遇 OneID 设备码 Token 检索真实面试官 ID、部门、职级与工号，明确返回 `uniqueMatch` / `ambiguous`（未授权返回 `ZHIYU_AUTH_REQUIRED`）。
   - `recruit_zhiyu_push`：**受控推送知遇发起业务筛选（模式 B）**——默认 `execute: false` 仅做策略 2 原件核验预览（0 网络写入）；仅在 HR 明确指令上传知遇、点名面试官唯一命中且全员具备已核本人原件时传 `execute: true` 与 `confirmedByUser: true` 执行直推，自动同步校准台状态并广播 SSE。
@@ -56,7 +56,7 @@
 
 ### 4. 必须严守的 4 条全平台底层红线
 1. **绝不反向写浏览器 Cookie**：严禁调用 `cookies.set` / `setCookies`；登录态仅从桌面内置浏览器（主号 `persist:dsh-recruit-{liepin,boss,zhilian,51job}` 与副号 `persist:dsh-recruit-{platform}-{accountId}`）严格单向读取。
-   - **同账号单线串行、同平台不同账号可并行**：同一招聘账号一次只推进 1 条操作线；同平台不同账号会话/锁/工作区物理隔离，互不阻塞，单号风控暂停绝不影响同平台其他在线账号。多账号写操作存在归属歧义时返回 `ACCOUNT_DISAMBIGUATION_REQUIRED`，必须向 HR 明确确认目标账号。
+   - **同账号单线串行（严禁并发，但同轮可串行推进多岗位）、同平台不同账号可并行**：同一招聘账号任意时刻仅允许 1 个请求/动作在途（严禁并发），同一轮任务内可按顺序串行推进多个不同岗位；在线简历读取无固定份数人为上限（BOSS/智联可按节拍持续串行读至打满本轮打招呼目标或候选人池见底，猎聘/51job 受账号真实平台查看额度与打招呼目标约束）；同平台不同账号会话/锁/工作区物理隔离，互不阻塞，单号风控暂停绝不影响同平台其他在线账号。多账号写操作存在归属歧义时返回 `ACCOUNT_DISAMBIGUATION_REQUIRED`，必须向 HR 明确确认目标账号。
 2. **未读完整在线简历全文禁止打招呼**：四平台所有 `greet --execute` / `contact-batch --execute` / `round contacts --execute` 均受插件代码级硬门禁拦截——必须先调用 `recruit_channel_resume`（或 `recruit_liepin_resume`）读完并归档完整在线简历全文，对照「岗位提示词」核验通过后才能打招呼。
 3. **证据逐字溯源**：写入 `recruit_round_save_review` 时，每条 `sourceQuote` 必须为简历原文逐字子串，不得编造学历/院校/年限/附件；原文未体现项写入 `gaps` 标明「简历未体现/待核实」。
 4. **知遇推送受控模式 B 与定稿岗位宿主机自动推（策略 2 本人原件门禁 + 防重推）**：未开启定稿自动推的岗位严禁未经 HR 明确指令静默推知遇，也严禁绕过原生工具直接调用 `screening_upload_batch` / `screening_upload_material`。当定稿岗位已开启宿主机自动推且 `recruit_channel_download` / `recruit_round_save_review` / `recruit_channel_greet` 返回 `autoPushResult.doNotCallZhiyuPushAgain === true` 时，**严禁重复调用 `recruit_zhiyu_push`**，直接汇报结果即可；当冷投递 IM 附件返回 `UNRATED_INBOUND_NEEDS_AI_SCREEN` 时，须先调 `recruit_calibration_get` 研读附件并调 `recruit_round_save_review` 全量评分入台（无论高分低分都入台，判 `recommend` 自动推知遇）。手动直推须先调 `recruit_zhiyu_reviewers` 核验面试官唯一命中无重名，再确保全员具备已通过 SHA-256 核验的本人附件原件，全满足时可直接调用 `recruit_zhiyu_push({ execute: true, confirmedByUser: true, ... })` 推送并返回知遇批次链接；一旦遇到**缺少已核原件、面试官重名或未指定、或电脑端知遇 OneID 未授权**，必须暂停并向 HR 清晰列出卡点请示后再继续；遇风控/掉线/退出码 4 未知态立即暂停并严禁换 `requestId` 重发，提示 HR 在「招聘渠道」人工处理或只读对账。外部钉钉用人部门会话（`[DINGTALK_HM_SESSION]`）代码级硬禁止调用知遇检索与推送工具。

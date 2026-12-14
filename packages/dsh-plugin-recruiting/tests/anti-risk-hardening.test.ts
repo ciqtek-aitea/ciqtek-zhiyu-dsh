@@ -1322,13 +1322,23 @@ describe('Item #144 Anti-Risk Hardening (Hold Bypass Guard + Env + Per-Platform 
     }
   })
 
-  it('codifies single-lane Codex discipline, clear-stop/clear-hold ban, Zhilian cross-turn exhaustion, and e1992 job-write ban in RECRUITING_SYSTEM_PROMPT, presets/bots-team.json, and all 5 skill manuals', async () => {
+  it('codifies single-account strict serial multi-job rules, uncapped online resume reads, clear-stop/clear-hold ban, Zhilian cross-turn exhaustion, and e1992 job-write ban in RECRUITING_SYSTEM_PROMPT, presets/bots-team.json, AGENTS.md, and all 5 skill manuals', async () => {
+    const forbiddenLegacyCapRegex = /≤\s*15\s*份|<=15|读(?:完整)?(?:在线)?简历\s*(?:≤|<=)\s*15/
+    const forbiddenSingleJobRegex = /一次只推进\s*(?:\*\*)?1\s*个岗位|单岗单轮/
+
     expect(RECRUITING_SYSTEM_PROMPT).toContain('同一账号单线串行')
     expect(RECRUITING_SYSTEM_PROMPT).toContain('严禁对同一账号并行调用多个工具')
     expect(RECRUITING_SYSTEM_PROMPT).toContain('clear-hold')
     expect(RECRUITING_SYSTEM_PROMPT).toContain('clear-stop')
     expect(RECRUITING_SYSTEM_PROMPT).toContain('全面禁止四平台岗位写操作')
     expect(RECRUITING_SYSTEM_PROMPT).not.toContain('批量发岗')
+    // Item #278: no artificial 15-resume cap; single account may advance multiple jobs serially in the same round
+    expect(RECRUITING_SYSTEM_PROMPT).not.toMatch(forbiddenLegacyCapRegex)
+    expect(RECRUITING_SYSTEM_PROMPT).not.toMatch(forbiddenSingleJobRegex)
+    expect(RECRUITING_SYSTEM_PROMPT).toContain('在线简历读取无固定份数人为上限')
+    expect(RECRUITING_SYSTEM_PROMPT).toContain('受限维度是打招呼/触达次数')
+    expect(RECRUITING_SYSTEM_PROMPT).toContain('同一轮任务内同一个账号完全可以按顺序串行推进多个不同岗位')
+    expect(RECRUITING_SYSTEM_PROMPT).toContain('绝非一轮读取在线简历总数的上限')
 
     const botsTeamRaw = await fs.readFile(path.join(REPO_ROOT, 'presets', 'bots-team.json'), 'utf8')
     const botsTeam = JSON.parse(botsTeamRaw) as {
@@ -1342,11 +1352,20 @@ describe('Item #144 Anti-Risk Hardening (Hold Bypass Guard + Env + Per-Platform 
       expect(text).toContain('严禁同时跑搜索+聊天')
       expect(text).toContain('clear-hold')
       expect(text).toContain('clear-stop')
-      expect(text).toContain('≤15 份')
+      expect(text).not.toMatch(forbiddenLegacyCapRegex)
+      expect(text).not.toMatch(forbiddenSingleJobRegex)
+      expect(text).toContain('在线简历读取无固定份数人为上限')
+      expect(text).toContain('受限维度是打招呼/触达次数')
+      expect(text).toMatch(/同一轮任务内.*串行推进多个不同岗位/)
+      expect(text).toContain('并非读简历总数上限')
       expect(text).toContain('ACCOUNT_ON_HOLD')
       expect(text).toContain('sleep')
       expect(text).toMatch(/(?:全面禁止四平台岗位|四平台全面禁止岗位)/)
       expect(text).not.toContain('批量发岗')
+    }
+    for (const sp of botsTeam.specialists) {
+      expect(sp.specificRules).not.toMatch(forbiddenLegacyCapRegex)
+      expect(sp.specificRules).not.toMatch(forbiddenSingleJobRegex)
     }
     const zhilianSpec = botsTeam.specialists.find((s) => s.handle === 'zhilian')
     expect(zhilianSpec?.specificRules).toContain('跨轮断点续翻')
@@ -1366,15 +1385,38 @@ describe('Item #144 Anti-Risk Hardening (Hold Bypass Guard + Env + Per-Platform 
       expect(content).toContain('同一账号单线串行')
       expect(content).toContain('严禁一轮内对同一账号并行调用多个工具')
       expect(content).toContain('严禁同时跑搜索+聊天')
-      expect(content).toContain('≤ 15 份')
+      expect(content).not.toMatch(forbiddenLegacyCapRegex)
+      expect(content).not.toMatch(forbiddenSingleJobRegex)
+      expect(content).toContain('在线简历读取无固定份数人为上限')
+      expect(content).toContain('同一轮任务内同一个账号完全可以按顺序串行推进多个不同岗位')
+      expect(content).toContain('并非读简历总数上限')
       expect(content).toContain('clear-hold')
       expect(content).toContain('clear-stop')
       expect(content).toContain('sleep')
       expect(content).toMatch(/全面禁[用止].*岗位/)
       expect(content).not.toContain('批量发岗')
+      if (skillDir === 'boss-cli-manual' || skillDir === 'zhilian-cli-manual') {
+        expect(content).toContain('在线简历免费读取')
+        expect(content).toContain('持续串行读简历直至打满本轮打招呼/触达目标或候选人池见底')
+      }
+      if (skillDir === 'liepin-cli-manual' || skillDir === '51job-cli-manual') {
+        expect(content).toContain('不设单轮在线简历读取的固定份数人为上限')
+        expect(content).toMatch(/账号真实平台(?:查看)?额度/)
+      }
       if (skillDir === 'zhilian-cli-manual' || skillDir === 'zp-dispatch-playbook') {
         expect(content).toContain('跨轮断点续翻')
       }
     }
+
+    const agentsMd = await fs.readFile(
+      path.join(REPO_ROOT, 'presets', 'zhiyu-recruiting', 'AGENTS.md'),
+      'utf8'
+    )
+    expect(agentsMd).not.toMatch(forbiddenLegacyCapRegex)
+    expect(agentsMd).not.toMatch(forbiddenSingleJobRegex)
+    expect(agentsMd).not.toContain('一次只推进 1 条操作线')
+    expect(agentsMd).toContain('在线简历读取无固定份数人为上限')
+    expect(agentsMd).toContain('同一轮任务内可按顺序串行推进多个不同岗位')
+    expect(agentsMd).toContain('绝非一轮读取在线简历总数的上限')
   })
 })
