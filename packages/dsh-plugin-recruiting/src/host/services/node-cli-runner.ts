@@ -1101,7 +1101,10 @@ export const CANDIDATE_BUSINESS_LIMIT_CODES: ReadonlySet<string> = new Set([
   'CONVERSATION_IDENTITY_MISMATCH',
   'CONVERSATION_IDENTITY_AMBIGUOUS',
   'JOB_IDENTITY_MISMATCH',
-  'CANDIDATE_IDENTITY_REQUIRED'
+  'CANDIDATE_IDENTITY_REQUIRED',
+  'CANDIDATE_HISTORY_IDENTITY_UNVERIFIED',
+  'FIFTYONEJOB_CHAT_IDENTITY_UNVERIFIED',
+  'LIEPIN_JOB_IDENTITY_FORBIDDEN'
 ])
 
 export function sanitizeCliEndpoint(raw: unknown): string | null {
@@ -1530,7 +1533,8 @@ export function classifyLiepinSignal(
   const isCandidateBusinessLimit =
     Boolean(resolvedCandidateLimitCode) ||
     normScope === 'candidate_session' ||
-    normScope === 'candidate_item'
+    normScope === 'candidate_item' ||
+    normScope === 'job_item'
   const isExplicitBusinessFailure = /_BUSINESS_FAILURE$/i.test(upperPayloadCode)
 
   if (

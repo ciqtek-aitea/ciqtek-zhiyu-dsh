@@ -1299,21 +1299,26 @@ async function runE10(): Promise<EvalCaseResult> {
   const started = Date.now()
   return withTempWorkspace(async (ws) => {
     const itemScopedCodes = [
-      'LIEPIN_RESUME_IDENTITY_MISMATCH',
-      'CONVERSATION_IDENTITY_MISMATCH',
-      'CONVERSATION_IDENTITY_AMBIGUOUS',
-      'JOB_IDENTITY_MISMATCH'
+      { code: 'LIEPIN_RESUME_IDENTITY_MISMATCH', scope: 'candidate_item' },
+      { code: 'CONVERSATION_IDENTITY_MISMATCH', scope: 'candidate_item' },
+      { code: 'CONVERSATION_IDENTITY_AMBIGUOUS', scope: 'candidate_item' },
+      { code: 'CANDIDATE_IDENTITY_REQUIRED', scope: 'candidate_item' },
+      { code: 'CANDIDATE_HISTORY_IDENTITY_UNVERIFIED', scope: 'candidate_item' },
+      { code: 'FIFTYONEJOB_CHAT_IDENTITY_UNVERIFIED', scope: 'candidate_item' },
+      { code: 'JOB_IDENTITY_MISMATCH', scope: 'job_item' },
+      { code: 'LIEPIN_JOB_IDENTITY_FORBIDDEN', scope: 'job_item' }
     ] as const
 
     for (const platform of ['liepin', '51job'] as const) {
-      for (const code of itemScopedCodes) {
+      for (const { code, scope } of itemScopedCodes) {
         for (const exitCode of [3, 1] as const) {
           const payload = {
             ok: false,
             status: 'blocked',
             error: {
               code,
-              message: `${code}: candidate/job anchor mismatch`
+              message: `${code}: candidate/job anchor mismatch`,
+              details: { scope }
             }
           }
           const sig = classifyPlatformSignal(platform, JSON.stringify(payload), exitCode, payload)

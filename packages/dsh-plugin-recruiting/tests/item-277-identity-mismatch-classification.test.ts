@@ -21,11 +21,15 @@ import {
 import { createRecruitingToolRegistry } from '../src/host/tools.js'
 import type { BrowserSessionSnapshot, PlatformId } from '../src/shared/types.js'
 
-const ITEM_SCOPED_IDENTITY_MISMATCH_CODES = [
-  'LIEPIN_RESUME_IDENTITY_MISMATCH',
-  'CONVERSATION_IDENTITY_MISMATCH',
-  'CONVERSATION_IDENTITY_AMBIGUOUS',
-  'JOB_IDENTITY_MISMATCH'
+const ALL_RECRUITING_CORE_ITEM_SCOPED_IDENTITY_CODES = [
+  { code: 'LIEPIN_RESUME_IDENTITY_MISMATCH', scope: 'candidate_item' },
+  { code: 'CONVERSATION_IDENTITY_MISMATCH', scope: 'candidate_item' },
+  { code: 'CONVERSATION_IDENTITY_AMBIGUOUS', scope: 'candidate_item' },
+  { code: 'CANDIDATE_IDENTITY_REQUIRED', scope: 'candidate_item' },
+  { code: 'CANDIDATE_HISTORY_IDENTITY_UNVERIFIED', scope: 'candidate_item' },
+  { code: 'FIFTYONEJOB_CHAT_IDENTITY_UNVERIFIED', scope: 'candidate_item' },
+  { code: 'JOB_IDENTITY_MISMATCH', scope: 'job_item' },
+  { code: 'LIEPIN_JOB_IDENTITY_FORBIDDEN', scope: 'job_item' }
 ] as const
 
 const ACCOUNT_LEVEL_IDENTITY_MISMATCH_CODES = [
@@ -54,10 +58,9 @@ afterEach(async () => {
 
 describe('Item #277 candidate/job identity mismatch classification & telemetry invariants', () => {
   it('registers item-scoped mismatch codes in CANDIDATE_BUSINESS_LIMIT_CODES while keeping account-level mismatch codes strictly out', () => {
-    for (const code of ITEM_SCOPED_IDENTITY_MISMATCH_CODES) {
+    for (const { code } of ALL_RECRUITING_CORE_ITEM_SCOPED_IDENTITY_CODES) {
       expect(CANDIDATE_BUSINESS_LIMIT_CODES.has(code)).toBe(true)
     }
-    expect(CANDIDATE_BUSINESS_LIMIT_CODES.has('CANDIDATE_IDENTITY_REQUIRED')).toBe(true)
 
     for (const { code } of ACCOUNT_LEVEL_IDENTITY_MISMATCH_CODES) {
       expect(CANDIDATE_BUSINESS_LIMIT_CODES.has(code)).toBe(false)
@@ -75,14 +78,15 @@ describe('Item #277 candidate/job identity mismatch classification & telemetry i
     ] as const
 
     for (const platform of platforms) {
-      for (const code of [...ITEM_SCOPED_IDENTITY_MISMATCH_CODES, 'CANDIDATE_IDENTITY_REQUIRED'] as const) {
+      for (const { code, scope } of ALL_RECRUITING_CORE_ITEM_SCOPED_IDENTITY_CODES) {
         for (const { exitCode, status } of exitCases) {
           const payload = {
             ok: false,
             status,
             error: {
               code,
-              message: `${code}: item anchor mismatch`
+              message: `${code}: item anchor mismatch`,
+              details: { scope }
             }
           }
           const sig = classifyPlatformSignal(platform, JSON.stringify(payload), exitCode, payload)
@@ -102,6 +106,26 @@ describe('Item #277 candidate/job identity mismatch classification & telemetry i
         }
       }
     }
+
+    // Generic job_item scope without hardcoded code still classifies as business_error (never workspace_or_config)
+    const genericJobScopePayload = {
+      ok: false,
+      status: 'blocked',
+      error: {
+        code: 'CUSTOM_JOB_ITEM_GUARD',
+        message: '单职位校验失败',
+        details: { scope: 'job_item' }
+      }
+    }
+    const genericJobSig = classifyPlatformSignal(
+      'liepin',
+      JSON.stringify(genericJobScopePayload),
+      3,
+      genericJobScopePayload
+    )
+    expect(genericJobSig.category).toBe('business_error')
+    expect(genericJobSig.isRiskBlocked).toBe(false)
+    expect(genericJobSig.isAuthLost).toBe(false)
   })
 
   it('never downgrades account-level identity mismatch codes to business_error (exitCode=3 and exitCode=1)', () => {
@@ -147,28 +171,31 @@ describe('Item #277 candidate/job identity mismatch classification & telemetry i
     expect(sig.isAuthLost).toBe(false)
   })
 
-  it('keeps LIEPIN_RESUME_IDENTITY_MISMATCH and sibling single-item mismatch codes OUT of BENIGN_NON_FAULT_CODES / EXPECTED_BUSINESS_SKIP_CODES and emits tool_contract_error telemetry', () => {
-    for (const code of ITEM_SCOPED_IDENTITY_MISMATCH_CODES) {
+  it('keeps LIEPIN_RESUME_IDENTITY_MISMATCH and all sibling item-scoped identity codes OUT of BENIGN_NON_FAULT_CODES / EXPECTED_BUSINESS_SKIP_CODES and emits tool_contract_error telemetry', () => {
+    for (const { code, scope } of ALL_RECRUITING_CORE_ITEM_SCOPED_IDENTITY_CODES) {
       expect(BENIGN_NON_FAULT_CODES.has(code)).toBe(false)
       expect(EXPECTED_BUSINESS_SKIP_CODES.has(code)).toBe(false)
 
-      // Must NOT be suppressed with or without candidate_item / candidate_session scope
-      expect(isBenignNonFaultError(code, 'candidate anchor mismatch')).toBe(false)
+      // Must NOT be suppressed with or without candidate_item / candidate_session / job_item scope
+      expect(isBenignNonFaultError(code, 'candidate/job anchor mismatch')).toBe(false)
       expect(
-        isBenignNonFaultError(code, 'candidate anchor mismatch', { code }, { scope: 'candidate_item' })
+        isBenignNonFaultError(code, 'candidate/job anchor mismatch', { code }, { scope })
       ).toBe(false)
       expect(
-        isBenignNonFaultError(code, 'candidate anchor mismatch', { code }, { scope: 'candidate_session' })
+        isBenignNonFaultError(code, 'candidate/job anchor mismatch', { code }, { scope: 'candidate_item' })
+      ).toBe(false)
+      expect(
+        isBenignNonFaultError(code, 'candidate/job anchor mismatch', { code }, { scope: 'candidate_session' })
       ).toBe(false)
 
       for (const exitCode of [3, 1] as const) {
         const fault = classifyToolOrCliFault({
-          platform: code.startsWith('LIEPIN_') ? 'liepin' : '51job',
-          subcommand: 'resume',
+          platform: code.startsWith('FIFTYONEJOB_') ? '51job' : 'liepin',
+          subcommand: scope === 'job_item' ? 'jobs' : 'resume',
           errorCode: code,
-          errorMessage: `${code}: upstream resume anchor did not match requested candidate`,
+          errorMessage: `${code}: upstream identity anchor did not match target item`,
           exitCode,
-          errorMeta: { scope: 'candidate_item' }
+          errorMeta: { scope }
         })
         expect(fault).not.toBeNull()
         expect(fault?.shouldReport).toBe(true)
