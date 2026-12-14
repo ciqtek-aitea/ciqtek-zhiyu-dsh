@@ -816,7 +816,7 @@ describe('BeisenOfferProtocolService & Single-Source Parity (Item #266)', () => 
     expect(mockEnv.requests.some((r) => r.url.includes('/TransferBatchApply'))).toBe(false)
   })
 
-  it('registers all 5 Offer tools in DSH with 47-tool @xs isolation, [DINGTALK_HM_SESSION] hard block, and OpenAPI Offer block intact', async () => {
+  it('registers all 5 Offer tools in DSH with 48-tool @xs isolation, [DINGTALK_HM_SESSION] hard block, and OpenAPI Offer block intact', async () => {
     const dir = await makeTempDir('dsh-offer-isolation-')
     const host = createRecruitingHostPlugin({ hrWorkspace: path.join(dir, 'wb') })
     try {
@@ -828,8 +828,8 @@ describe('BeisenOfferProtocolService & Single-Source Parity (Item #266)', () => 
         'recruit_beisen_offer_preview',
         'recruit_beisen_offer_action'
       ]
-      expect(specs).toHaveLength(47)
-      expect(ALL_RECRUITING_TOOL_NAMES).toHaveLength(47)
+      expect(specs).toHaveLength(48)
+      expect(ALL_RECRUITING_TOOL_NAMES).toHaveLength(48)
       for (const toolName of offerTools) {
         expect(specs.find((t) => t.name === toolName)).toBeDefined()
         expect(ALL_RECRUITING_TOOL_NAMES).toContain(toolName)
@@ -841,7 +841,7 @@ describe('BeisenOfferProtocolService & Single-Source Parity (Item #266)', () => 
 
       const commMgr = new CommissionRuntimeManager({ homeDir: path.join(dir, 'home') })
       const ensured = await commMgr.ensureCommissionBot()
-      expect(ensured.deniedToolCount).toBe(47)
+      expect(ensured.deniedToolCount).toBe(48)
       commMgr.dispose()
 
       // OpenAPI Offer write remains permanently hard-blocked

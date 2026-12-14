@@ -623,15 +623,15 @@ async function runEoffer09(): Promise<BeisenOfferEvalCaseResult> {
   })
 }
 
-/* E-OFFER-10: Isolation (@xs 47/47 + [DINGTALK_HM_SESSION]) & PII redaction */
+/* E-OFFER-10: Isolation (@xs 48/48 + [DINGTALK_HM_SESSION]) & PII redaction */
 async function runEoffer10(): Promise<BeisenOfferEvalCaseResult> {
   const started = Date.now()
   return withTempDir(async (dir) => {
     const host = createRecruitingHostPlugin({ hrWorkspace: path.join(dir, 'wb') })
     try {
       const specs = buildRecruitingDshToolSpecs(host, createFallbackDshToolsModule().ToolArgsError)
-      assert(specs.length === 47, `expected 47 tools, got ${specs.length}`)
-      assert(ALL_RECRUITING_TOOL_NAMES.length === 47, `expected 47 ALL_RECRUITING_TOOL_NAMES`)
+      assert(specs.length === 48, `expected 48 tools, got ${specs.length}`)
+      assert(ALL_RECRUITING_TOOL_NAMES.length === 48, `expected 48 ALL_RECRUITING_TOOL_NAMES`)
 
       const offerTools = [
         'recruit_beisen_offer_meta',
@@ -648,7 +648,7 @@ async function runEoffer10(): Promise<BeisenOfferEvalCaseResult> {
 
       const commMgr = new CommissionRuntimeManager({ homeDir: path.join(dir, 'home') })
       const ensured = await commMgr.ensureCommissionBot()
-      assert(ensured.deniedToolCount === 47, `expected 47 denied tools on @xs, got ${ensured.deniedToolCount}`)
+      assert(ensured.deniedToolCount === 48, `expected 48 denied tools on @xs, got ${ensured.deniedToolCount}`)
       commMgr.dispose()
 
       const redacted = redactBeisenOfferText(

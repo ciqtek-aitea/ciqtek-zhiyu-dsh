@@ -817,3 +817,61 @@ export const beisenOfferTier2ActionSchema = z.enum([
   'transfer_offer_status',
   'enter_official_hire'
 ])
+
+function parseWrappedJsonObject(raw: unknown): unknown {
+  let current: unknown = raw
+  for (let depth = 0; depth < 2; depth += 1) {
+    if (typeof current !== 'string') break
+    const trimmed = current.trim()
+    if (trimmed.startsWith('{') && trimmed.endsWith('}')) {
+      try {
+        current = JSON.parse(trimmed) as unknown
+      } catch {
+        break
+      }
+    } else {
+      break
+    }
+  }
+  return current
+}
+
+const optionalAcceptAttachmentJsonObjectField = z.preprocess((raw) => {
+  if (raw === undefined || raw === null) return undefined
+  if (typeof raw === 'string' && !raw.trim()) return undefined
+  const parsed = parseWrappedJsonObject(raw)
+  if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+    return parsed
+  }
+  return raw
+}, z.record(z.string(), z.unknown()).optional())
+
+const optionalAcceptAttachmentIdStringField = z
+  .union([z.string(), z.number().finite()])
+  .transform((v) => String(v).trim())
+  .pipe(z.string().min(1))
+  .optional()
+
+export const channelAcceptAttachmentInputSchema = z.object({
+  platform: platformIdSchema,
+  account: z.string().trim().min(1).max(80).optional(),
+  input: optionalAcceptAttachmentJsonObjectField,
+  candidate: optionalAcceptAttachmentJsonObjectField,
+  conversation: optionalAcceptAttachmentJsonObjectField,
+  uid: optionalAcceptAttachmentIdStringField,
+  candidateRef: z.string().trim().min(1).optional(),
+  securityId: z.string().trim().min(1).optional(),
+  friendSource: z.number().int().min(0).max(100).optional(),
+  geekSource: z.number().int().min(0).max(100).optional(),
+  preflight: z.boolean().optional().default(false),
+  execute: z.boolean().optional().default(false),
+  requestId: z
+    .string()
+    .trim()
+    .min(1)
+    .max(120)
+    .regex(/^[A-Za-z0-9._-]+$/, 'requestId 仅支持 1-120 位字母、数字、点、横线或下划线')
+    .optional()
+})
+
+export type ChannelAcceptAttachmentInput = z.infer<typeof channelAcceptAttachmentInputSchema>

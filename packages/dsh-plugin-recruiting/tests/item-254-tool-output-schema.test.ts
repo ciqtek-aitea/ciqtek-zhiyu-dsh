@@ -293,7 +293,7 @@ async function executeAndAssertOutputSchema<T = unknown>(
 }
 
 describe('Item #254: Plugin Tool outputSchema Horizontal Contract Verification', () => {
-  it('1. All 47 registered DSH tools declare strict output.schema with explicit additionalProperties: false', async () => {
+  it('1. All 48 registered DSH tools declare strict output.schema with explicit additionalProperties: false', async () => {
     const tmpDir = await makeTempDir('item-254-static-')
     const host = createRecruitingHostPlugin({
       hrWorkspace: tmpDir,

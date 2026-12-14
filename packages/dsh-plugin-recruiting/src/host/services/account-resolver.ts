@@ -77,6 +77,7 @@ export const WRITE_CHANNEL_TOOL_NAMES: ReadonlySet<string> = new Set([
   'recruit_channel_greet',
   'recruit_channel_send',
   'recruit_channel_request_attachment',
+  'recruit_channel_accept_attachment',
   'recruit_channel_mark_read'
 ])
 
