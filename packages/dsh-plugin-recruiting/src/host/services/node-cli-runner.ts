@@ -10,6 +10,13 @@ import {
   formatPlatformDisabledMessage,
   makeChannelSlotKey
 } from '../../shared/channels.js'
+import {
+  DEFAULT_BOSS_RECOMMEND_GREETING_FALLBACK,
+  DEFAULT_ZHILIAN_GREETING_FALLBACK,
+  GREETING_TOO_LONG_ERROR_CODE,
+  validateChannelGreetPayloadLength,
+  type ChannelGreetLengthValidationResult
+} from '../../shared/greeting-policy.js'
 import type {
   ChannelSlotKey,
   PlatformId,
@@ -3577,6 +3584,51 @@ function extractZhilianSourcingListAndJob(
   return { list, jobNumber }
 }
 
+export function buildGreetingTooLongCliResult(
+  platform: PlatformId,
+  validation: ChannelGreetLengthValidationResult
+): CliExecutionResult<Record<string, unknown>> {
+  const msg =
+    validation.message ||
+    `首聊打招呼语过长（当前 ${validation.length} 字，超过代码硬上限 ${validation.maxChars} 字）：请精简重写为 ${validation.recommendedRange} 字后重试，严禁生硬截断。`
+  const remediation =
+    '请将首聊打招呼语精简重写为 35–60 字（1~2 句自然口语：点出 1 个最核心匹配亮点 + 礼貌邀聊/索要简历附件）后重试，严禁生硬截断。'
+  const signal: LiepinSignalClassification = {
+    exitCode: 3,
+    category: 'business_error',
+    kind: 'business_error',
+    isRiskBlocked: false,
+    isAuthLost: false,
+    retryable: false,
+    code: GREETING_TOO_LONG_ERROR_CODE,
+    chineseReason: msg,
+    remediation
+  }
+  return {
+    ok: false,
+    exitCode: 3,
+    category: 'business_error',
+    data: {
+      retryable: false,
+      platform,
+      action: 'greet',
+      errorCode: GREETING_TOO_LONG_ERROR_CODE,
+      ...(validation.field ? { field: validation.field } : {}),
+      length: validation.length,
+      maxChars: validation.maxChars,
+      recommendedRange: validation.recommendedRange,
+      remediation
+    },
+    errorCode: GREETING_TOO_LONG_ERROR_CODE,
+    errorMessage: msg,
+    rawStdout: '',
+    rawStderr: msg,
+    signal,
+    durationMs: 0,
+    subcommand: 'greet'
+  }
+}
+
 export class NodeCliRunner {
   private nodeBinaryPath: string
   private recruitingSkillsPath: string
@@ -5080,7 +5132,7 @@ export class NodeCliRunner {
         if (rawMsg) {
           out.template = rawMsg
         } else if (!out.template && this.executor === defaultCommandExecutor) {
-          out.template = '您好，看到您的工作背景与我们在招岗位非常契合，方便进一步沟通了解吗？'
+          out.template = DEFAULT_BOSS_RECOMMEND_GREETING_FALLBACK
         }
         delete out.message
         delete out.greetingText
@@ -6073,7 +6125,7 @@ export class NodeCliRunner {
     if (subcommand === 'request-attachment' && message.length < 12) {
       message = '您好，方便发一份您的附件简历吗？方便进一步评估岗位匹配度，谢谢！'
     } else if (subcommand === 'greet' && message.length < 12) {
-      message = '您好，看到您的履历背景与我们在招岗位非常契合，不知目前是否有兴趣进一步了解沟通？'
+      message = DEFAULT_ZHILIAN_GREETING_FALLBACK
     }
 
     return {
@@ -9379,6 +9431,13 @@ export class NodeCliRunner {
       isAutoMarkRead?: boolean
     } = {}
   ): Promise<CliExecutionResult<Record<string, unknown>>> {
+    if (subcommand === 'greet') {
+      const greetingCheck = validateChannelGreetPayloadLength(platform, params.input)
+      if (!greetingCheck.ok) {
+        return buildGreetingTooLongCliResult(platform, greetingCheck)
+      }
+    }
+
     if (subcommand === 'accept-attachment' && platform !== 'boss') {
       const msg = `平台 ${platform} 不支持 accept-attachment，该工具仅适用于 BOSS直聘（platform: "boss"）。`
       const signal: LiepinSignalClassification = {

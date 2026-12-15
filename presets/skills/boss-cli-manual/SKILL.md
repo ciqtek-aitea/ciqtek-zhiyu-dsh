@@ -134,7 +134,7 @@ description: BOSS直聘（boss）27 原生工具与 recruit-boss CLI 精确参�
 - **默认自动标已读**：只要对单人会话成功执行 `history` / `attachments` / `download` / `request_attachment` / `accept_attachment` / `send`，CLI 封装层默认自动走官方 `handledEvidence` 路径将该会话最新来信置为已读（无需用户提醒，15 秒内自动去重）。
 
 ### 5. 沟通写入（直接 1 次原生工具带 `execute: true` 执行，严禁退回 bash 子代理手拼 JSON！）
-- **打招呼**（必须先读完完整在线简历全文，受 Guardrail C 硬门禁保护；`input` 传 JSON 对象，也可直接传顶层便捷字段）：
+- **打招呼**（必须先读完完整在线简历全文，受 Guardrail C 硬门禁保护；`input` 传 JSON 对象，也可直接传顶层便捷字段；首聊打招呼语严格控制在 **35–60 字（代码硬上限 75 字）**，1~2 句自然口语（点出 1 个最核心匹配亮点 + 礼貌邀聊/索要简历附件），严禁堆砌公司长介绍或长段落导致候选人端截断省略号；若触发 `GREETING_TOO_LONG` 直接精简重写为完整句子，严禁生硬截断）：
   - **推荐池打招呼（`source: "recommend"`）**：
     ```json
     {

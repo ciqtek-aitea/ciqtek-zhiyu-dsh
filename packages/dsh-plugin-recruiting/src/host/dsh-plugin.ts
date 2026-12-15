@@ -10,6 +10,10 @@ import {
   makeChannelSlotKey,
   normalizeDisabledPlatforms
 } from '../shared/channels.js'
+import {
+  GREETING_TOO_LONG_ERROR_CODE,
+  validateChannelGreetPayloadLength
+} from '../shared/greeting-policy.js'
 import { DEFAULT_ACCOUNT_SLOT_ID, type ChannelSlotKey, type PlatformId } from '../shared/types.js'
 import {
   detectChannelMutexPlatform,
@@ -45,7 +49,11 @@ import {
   evaluateCrossDomainBotMessageGuard
 } from './services/commission-isolation.js'
 import { createPlatformProtocolClient } from './services/channel-coordinator.js'
-import { classifyPlatformSignal, type CliExecutionResult } from './services/node-cli-runner.js'
+import {
+  buildGreetingTooLongCliResult,
+  classifyPlatformSignal,
+  type CliExecutionResult
+} from './services/node-cli-runner.js'
 import {
   ingestResumeJsonFiles,
   inspectShellSourcingCommand,
@@ -282,7 +290,7 @@ const RECRUITING_SYSTEM_PROMPT_BASE = [
   '2. 遵循用户明确指令（附件简历 vs 在线简历）与会话默认自动标已读：严格按用户任务目标执行——若用户明确要求收集/导入「附件简历原件」（PDF/Word），先调用 `recruit_channel_attachments` / `recruit_channel_history` 核查已收附件或待接受邀请；BOSS直聘如发现候选人主动发来待接受的附件简历请求，直接调用 `recruit_channel_accept_attachment({ platform: "boss", uid, securityId, friendSource: 0, execute: true })` 接受后，立即调用 `recruit_channel_download` 下载原件（自动校验 SHA-256 并无损入库到「招聘审阅台」解锁 PDF 原件视图，完成评分入台后按规则 `recruit_zhiyu_push`），若用户要求向候选人索要附件则调用 `recruit_channel_request_attachment`；若用户要求抓取/审阅「在线简历」，则调用 `recruit_channel_resume`；绝不擅自拦截或替代用户指定的抓取类型。另：CLI 封装层已默认开启「处理聊天即自动标已读」——只要成功调用单会话聊天工具（`recruit_channel_history` / `recruit_channel_attachments` / `recruit_channel_download` / `recruit_channel_request_attachment` / `recruit_channel_accept_attachment` / `recruit_channel_send`），宿主机即像真人点进聊天窗口一样默认自动把该会话未读消息置为已读（猎聘/BOSS/智联自动生效并回传 `autoMarkRead`；前程无忧因上游 CLI 暂未暴露 `mark-read` 自动跳过不报错），无需用户提示也无需重复手动调用 `recruit_channel_mark_read`。',
   '3. 审阅台强制关联红线（严禁绕开原生工具）：无论从推荐、搜索还是未读沟通/会话列表（`recruit_channel_inbox` / `recruit_channel_conversations` / `recruit_channel_history`）抓简历或下载附件，1~20 人小批量严禁手写 bash/node 脚本绕开原生工具，必须直接调用 `recruit_channel_resume` / `recruit_channel_download`（可配 `recruit_round_save_review`），让右侧「招聘审阅台」实时展示转动圆圈「正在抓取简历 / 正在下载附件简历原件」并逐人入库；若超大批量确实通过脚本调用 `recruit-<platform>.mjs resume/download --out <dir>`，完成后必须调用 `recruit_workbench_import_resumes` 导入审阅台，绝不可仅输出 `.md`/`.csv` 文件。',
   '4. 抗上下文膨胀硬规范（严禁源码翻找）：所有推荐/搜索/未读沟通/会话/聊天记录/简历/附件工具返回均已显式标准化并精简上下文；查询搜索筛选项请直接调用 `recruit_channel_search({ platform, schemaOnly: true })`；`recruit_channel_conversations` 支持 `action: "schema" | "filters" | "count" | "search" | "quick-greetings"` 及智联聊天筛选参数（`tab`、`tag`、`unread`、`jobId`、`keyword`、`messageType`、`contact`、`messageTime`、`chatStatus`），查聊天筛选项直接调 `action: "schema"`（离线零网络）。严禁调用 Shell/bash/grep/cat/read 去翻阅或检索 `recruiting-skills` 仓库源码（如 `store.mjs`、`cli/*.mjs`、`operations.mjs`）来猜测 `candidateRef` 或内部字段！',
-  '5. 标准寻聘与逐页续翻节奏：先读审阅台岗位提示词（`recruit_job_prompt_get`，或核对 `recruit_channel_jobs` / `recruit_channel_recommend` / `recruit_channel_search` 自动附带的 `jobPrompt` / `configuredJobPrompts`）→ 严格遵循提示词中的业务侧重、关键词、加分项与淘汰项 → 每次先翻 1 页 → 列表卡片摘要（`cardSummary` / `summary`）仅用于定位、去重与宽召回初滤，严禁仅凭卡片摘要下推荐结论或打招呼；所有拟打招呼人选一律必须先调用单人 `recruit_channel_resume`（猎聘与 51job 传 `execute: true`；严禁批量查看）读取在线简历全部内容（自动 100% 无损归档至 `platform:uid` 人才库），对照「岗位提示词」审完完整正文确认合适后，再调用 `recruit_channel_greet({ execute: true, ... })`（未读全文会被插件跨四平台硬拦截）→ 若本页合适人选不足，传 `resume: true` 逐页续翻下一页直至满足目标或 `exhausted: true`；随时可用 `recruit_channel_cursors` / `recruit_liepin_cursors` 离线核对或重置游标。',
+  '5. 标准寻聘与逐页续翻节奏：先读审阅台岗位提示词（`recruit_job_prompt_get`，或核对 `recruit_channel_jobs` / `recruit_channel_recommend` / `recruit_channel_search` 自动附带的 `jobPrompt` / `configuredJobPrompts`）→ 严格遵循提示词中的业务侧重、关键词、加分项与淘汰项 → 每次先翻 1 页 → 列表卡片摘要（`cardSummary` / `summary`）仅用于定位、去重与宽召回初滤，严禁仅凭卡片摘要下推荐结论或打招呼；所有拟打招呼人选一律必须先调用单人 `recruit_channel_resume`（猎聘与 51job 传 `execute: true`；严禁批量查看）读取在线简历全部内容（自动 100% 无损归档至 `platform:uid` 人才库），对照「岗位提示词」审完完整正文确认合适后，再调用 `recruit_channel_greet({ execute: true, ... })`（未读全文会被插件跨四平台硬拦截；首聊打招呼语严格控制在 **35–60 字（代码硬上限 75 字）**，1~2 句自然口语：点出 1 个最核心匹配亮点 + 礼貌邀聊/索要简历附件，严禁堆砌公司长介绍或长段落导致候选人端截断省略号；若触发 `GREETING_TOO_LONG` 直接精简重写为完整句子，严禁生硬截断）→ 若本页合适人选不足，传 `resume: true` 逐页续翻下一页直至满足目标或 `exhausted: true`；随时可用 `recruit_channel_cursors` / `recruit_liepin_cursors` 离线核对或重置游标。',
   '6. 审阅台分批增量落盘规范：`recruit_round_save_review` 默认按 `uid` 增量合并落盘（`mergeMode: "merge"`，传对应 `platform`），绝不覆盖同轮已保存候选人；每次工具调用最多落盘 5 位候选人（建议 3–5 人/批分批保存），严禁一次性塞入 10–20 人导致模型输出 token 截断（这仅用于防单次 JSON 输出截断，绝非一轮读取在线简历总数的上限）！',
   '7. 严守 4 条全平台底层红线：① 严禁通过任何工具或代码反向写入浏览器 Cookie（`cookies.set` / `setCookies`）；② 严禁仅凭卡片摘要打招呼，四平台所有 `recruit_channel_greet` / `greet --execute` / `contact-batch --execute` / `round contacts --execute` 必须先读取并归档对应平台候选人完整在线简历全文（否则插件硬拦截 `LIEPIN_FULL_RESUME_REQUIRED_BEFORE_GREET` / `BOSS_FULL_RESUME_REQUIRED_BEFORE_GREET` / `ZHILIAN_FULL_RESUME_REQUIRED_BEFORE_GREET` / `51JOB_FULL_RESUME_REQUIRED_BEFORE_GREET`）；③ 审阅台落盘每条 `sourceQuote` 必须逐字摘自简历原文，未体现的学历/院校/年限写入 `gaps` 标明「简历未体现/待核实」，绝不编造；④ 知遇推送受控模式 B（严禁无指令静默推知遇）：禁止未经 HR 明确指令擅自推知遇，也严禁绕过原生工具调用 `screening_upload_batch` / `screening_upload_material`；当 HR 明确要求上传知遇发起业务筛选并点名具体面试官时，先调 `recruit_zhiyu_reviewers` 核验唯一面试官、核验全员具备已通过 SHA-256 核验的本人附件原件，全部满足即可直接调用 `recruit_zhiyu_push({ execute: true, confirmedByUser: true, ... })` 推送并返回知遇批次链接；一旦遇到重名面试官、未点名面试官、任一人缺少已核原件、或电脑端知遇 OneID 未授权（`ZHIYU_AUTH_REQUIRED`），必须停下并向 HR 清晰列出卡点（就绪 vs 缺原件人选 / 重名面试官的部门与工号 / 引导去左侧「知遇」页完成一次设备码授权）请示确认后再继续。外部钉钉用人部门会话（`[DINGTALK_HM_SESSION]`）硬禁止调用知遇面试官检索与推送工具。',
   '8. 对 HR 的极简业务汇报铁律：① 结论先行，默认 ≤ 5 行说清结果与卡点，不写长篇工程流水账；② 只说业务人话，正文严禁吐出 `requestId`、`jobId`、`execute: true`、接口分页限制、本地预算公式、元数据、UUID 等底层细节；③ 登录正常与额度无变化时不报平安，严禁附带「另外说明：本次未评分/未打招呼/未落盘」类免责声明；④ 全量明细与原文依据沉淀在「校准台」，聊天里只提 Top 3~5 或关键名单，HR 追问再展开；⑤ 结尾给 1 句顺手的下一步主动建议。'
@@ -5718,7 +5726,7 @@ export function buildRecruitingDshToolSpecs(
     {
       name: 'recruit_channel_greet',
       description:
-        '跨平台受控写工具：向候选人发起打招呼（默认 execute=false 离线预览；execute=true 强制执行 Guardrail C 先读完整在线简历门禁，未归档完整在线简历一律硬拦截）。',
+        '跨平台受控写工具：向候选人发起打招呼（默认 execute=false 离线预览；execute=true 强制执行 Guardrail C 先读完整在线简历门禁，未归档完整在线简历一律硬拦截；首聊打招呼语严格控制在 35–60 字、代码硬上限 75 字，超限 0 网络返回 GREETING_TOO_LONG，请精简重写为 1~2 句完整自然口语，严禁生硬截断）。',
       environment: 'independent',
       timeoutMs: 750_000,
       isConcurrencySafe: () => false,
@@ -5785,15 +5793,18 @@ export function buildRecruitingDshToolSpecs(
         },
         message: {
           type: 'string',
-          description: '可选：打招呼开场白正文（BOSS recommend 自动映射为 template；search 自动剥离）。'
+          description:
+            '可选：打招呼开场白正文（推荐 35–60 字、硬上限 75 字，超限返回 GREETING_TOO_LONG 需精简重写；BOSS recommend 自动映射为 template；search 自动剥离）。'
         },
         template: {
           type: 'string',
-          description: '可选：BOSS recommend 打招呼开场白模板。'
+          description:
+            '可选：BOSS recommend 打招呼开场白模板（推荐 35–60 字、硬上限 75 字，超限返回 GREETING_TOO_LONG 需精简重写，严禁生硬截断）。'
         },
         greetingText: {
           type: 'string',
-          description: '可选：猎聘/智联/51job 打招呼话术。'
+          description:
+            '可选：猎聘/智联/51job/BOSS 首聊打招呼话术（严格控制在 35–60 字、代码硬上限 75 字，1~2 句自然口语点出 1 个最核心匹配亮点 + 礼貌邀聊/索要简历附件；超限 0 网络返回 GREETING_TOO_LONG，需精简重写为完整句子，严禁生硬截断）。'
         },
         recruitmentType: {
           type: 'string',
@@ -5833,6 +5844,19 @@ export function buildRecruitingDshToolSpecs(
         const parsed = channelControlledChatWriteInputSchema.safeParse(args)
         if (!parsed.success) {
           throw new ToolArgsErrorCtor(parsed.error.issues.map((i) => `${i.path.join('.')}: ${i.message}`))
+        }
+        const greetingCheck = validateChannelGreetPayloadLength(parsed.data.platform, {
+          source: parsed.data.source,
+          greetingText: parsed.data.greetingText,
+          message: parsed.data.message,
+          template: parsed.data.template,
+          text: parsed.data.text,
+          input: parsed.data.input
+        })
+        if (!greetingCheck.ok) {
+          return formatLosslessCliResult(
+            buildGreetingTooLongCliResult(parsed.data.platform, greetingCheck)
+          )
         }
         return invokeCliTool(
           'recruit_channel_greet',
@@ -8809,6 +8833,28 @@ export async function apply(
 
           const rawArgsForGuard =
             argObj ?? (exec.arguments as Record<string, unknown> | undefined)
+          if (exec.name === 'recruit_channel_greet' && rawArgsForGuard) {
+            const rawPlat = String(rawArgsForGuard.platform ?? '').trim().toLowerCase()
+            if (
+              rawPlat === 'boss' ||
+              rawPlat === 'zhilian' ||
+              rawPlat === 'liepin' ||
+              rawPlat === '51job'
+            ) {
+              const greetingCheck = validateChannelGreetPayloadLength(rawPlat, rawArgsForGuard)
+              if (!greetingCheck.ok) {
+                return {
+                  kind: 'deny',
+                  reason: greetingCheck.message!,
+                  info: {
+                    name: 'RecruitingPolicyError',
+                    code: GREETING_TOO_LONG_ERROR_CODE,
+                    reason: greetingCheck.message!
+                  }
+                }
+              }
+            }
+          }
           const syncHardDecision = evaluateSyncHardGuard(exec.name, rawArgsForGuard)
           if (syncHardDecision) {
             return {

@@ -167,7 +167,7 @@ description: 智联招聘（zhilian）27 原生工具与 recruit-zhilian CLI 精
 - **默认自动标已读**：只要对单人会话成功执行 `history` / `attachments` / `download` / `request_attachment` / `send`，CLI 封装层默认自动调用 `communication mark-read --execute` 置为已读（若 `send`/`request-attachment` 已内置确认 `markReadConfirmed: true` 则直接复用不重复发请求；无需用户提醒）。
 
 ### 5. 沟通写入（仅当明确授权触达时执行）
-- **前置硬门禁**：必须已读完并归档该候选人的完整在线简历全文，否则禁止 `recruit_channel_greet`。
+- **前置硬门禁**：必须已读完并归档该候选人的完整在线简历全文，否则禁止 `recruit_channel_greet`；首聊打招呼语严格控制在 **35–60 字（代码硬上限 75 字）**，1~2 句自然口语（点出 1 个最核心匹配亮点 + 礼貌邀聊/索要简历附件），严禁堆砌公司长介绍或长段落导致候选人端截断省略号；若触发 `GREETING_TOO_LONG` 直接精简重写为完整句子，严禁生硬截断。
 - **开聊打招呼**：`recruit_channel_greet({ platform: "zhilian", execute: true, input: { jobNumber, source: "recommend" | "search", candidate: { resumeNumber, resumeLanguage, userId }, greetingText } })`（注意 `source` 必须与真实发现来源一致，严禁拿 recommend 掩盖 search）。
 - **发消息 / 索要附件 / 标已读**：分别使用 `recruit_channel_send`、`recruit_channel_request_attachment`、`recruit_channel_mark_read`（执行时传 `execute: true` 与固定 `requestId`）。
 

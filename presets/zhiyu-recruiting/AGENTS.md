@@ -19,7 +19,7 @@
   - `recruit_channel_inbox` / `recruit_channel_conversations` / `recruit_channel_history`：读取未读会话快照、按条件筛选沟通会话列表（支持职位/未读及智联全部状态分栏与标签透传）、读取单人完整聊天消息记录（均精简投影防撑爆上下文）
   - `recruit_channel_resume`：**打招呼前必读完整在线简历全文**——读取指定候选人完整在线简历全文，后端自动 100% 无损归档入「招聘审阅台」留痕人才库并实时推进当前批次（按 `${platform}:${uid}` 隔离；猎聘与前程无忧查看简历需传 `execute: true`，前程无忧严格逐人读取，严禁批量）
   - `recruit_channel_attachments` / `recruit_channel_download`：查询附件原件元数据，以及**下载候选人本人 PDF/Word 附件简历原件**并自动校验 SHA-256 与文件完整性、归档为 `original_attachment/verified=true` 实时推入「招聘审阅台」（审阅台自动优先直出原件 PDF 并解锁知遇推送）
-  - `recruit_channel_request_attachment` / `recruit_channel_accept_attachment`（BOSS专用） / `recruit_channel_send` / `recruit_channel_greet` / `recruit_channel_mark_read`：聊天受控写操作原生工具（默认安全预览，`execute: true` 执行；全程受通道互斥锁、固定 `requestId` 幂等与退出码 4 保护；`recruit_channel_greet` 严格执行“先读完整在线简历全文”代码级硬门禁）
+  - `recruit_channel_request_attachment` / `recruit_channel_accept_attachment`（BOSS专用） / `recruit_channel_send` / `recruit_channel_greet` / `recruit_channel_mark_read`：聊天受控写操作原生工具（默认安全预览，`execute: true` 执行；全程受通道互斥锁、固定 `requestId` 幂等与退出码 4 保护；`recruit_channel_greet` 严格执行“先读完整在线简历全文”代码级硬门禁，且首聊打招呼语严格控制在 **35–60 字（代码硬上限 75 字）**，1~2 句自然口语（点出 1 个最核心匹配亮点 + 礼貌邀聊/索要简历附件），严禁堆砌公司长介绍或长段落导致候选人端截断省略号；若触发 `GREETING_TOO_LONG` 直接精简重写为完整句子，严禁生硬截断）
   - `recruit_channel_cursors`：本地零网络查看或重置（`reset: true`）各岗位/渠道的 SQLite 翻页游标进度
 - **猎聘兼容工具（8 个）**：`recruit_liepin_whoami` / `jobs` / `quota` / `recommend` / `search` / `resume` / `attachments` / `cursors` 与跨平台工具保持完全兼容。
 - **跨平台共享审阅、知遇推送与导入工具（5 个）**：

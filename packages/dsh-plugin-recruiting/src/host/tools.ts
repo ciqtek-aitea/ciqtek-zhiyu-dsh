@@ -9,6 +9,7 @@ import {
   PLATFORM_DISABLED_ON_DEVICE_CODE,
   formatPlatformDisabledMessage
 } from '../shared/channels.js'
+import { validateChannelGreetPayloadLength } from '../shared/greeting-policy.js'
 import {
   channelAcceptAttachmentInputSchema,
   inferSourcingChannelFromIdentifier,
@@ -73,6 +74,7 @@ import {
   JobPromptStore
 } from './services/job-prompt-store.js'
 import {
+  buildGreetingTooLongCliResult,
   loadOptionalZhilianJobRoleKeyMap,
   type CliExecutionResult,
   type NodeCliRunner
@@ -752,9 +754,30 @@ export const channelControlledChatWriteInputSchema = z.object({
   suid: z.string().trim().min(1).optional(),
   geekSource: z.number().int().min(0).max(100).optional(),
   friendSource: z.number().int().min(0).max(100).optional(),
-  message: z.string().trim().min(1).optional(),
-  template: z.string().trim().min(1).optional(),
-  greetingText: z.string().trim().min(1).optional(),
+  message: z
+    .string()
+    .trim()
+    .min(1)
+    .optional()
+    .describe(
+      '可选：消息正文；用于 recruit_channel_greet 首聊打招呼时严格控制在 35–60 字（代码硬上限 75 字，超限返回 GREETING_TOO_LONG 需精简重写，严禁生硬截断）；recruit_channel_send 正常多轮跟进不受 75 字限制。'
+    ),
+  template: z
+    .string()
+    .trim()
+    .min(1)
+    .optional()
+    .describe(
+      '可选：BOSS recommend 首聊打招呼开场白模板（推荐 35–60 字、代码硬上限 75 字，超限返回 GREETING_TOO_LONG 需精简重写，严禁生硬截断）。'
+    ),
+  greetingText: z
+    .string()
+    .trim()
+    .min(1)
+    .optional()
+    .describe(
+      '可选：首聊打招呼话术（严格控制在 35–60 字、代码硬上限 75 字，1~2 句自然口语点出 1 个最核心匹配亮点 + 礼貌邀聊/索要简历附件；超限返回 GREETING_TOO_LONG 需精简重写为完整句子，严禁生硬截断）。'
+    ),
   text: z.string().trim().min(1).optional(),
   searchChatBudgetRemaining: z.number().int().min(0).max(100000).optional(),
   dailyTargetUsed: z.number().int().min(1).max(100000).optional(),
@@ -4607,10 +4630,23 @@ export function createRecruitingToolRegistry(
   > = {
     name: 'recruit_channel_greet',
     description:
-      '跨平台受控写工具：向候选人发起打招呼（支持 liepin / boss / zhilian / 51job 与可选 account 参数；多账号无唯一归属时 0 网络硬拒确认；execute=true 强制先读完整在线简历门禁）。',
+      '跨平台受控写工具：向候选人发起打招呼（支持 liepin / boss / zhilian / 51job 与可选 account 参数；多账号无唯一归属时 0 网络硬拒确认；execute=true 强制先读完整在线简历门禁；首聊打招呼语严格控制在 35–60 字、代码硬上限 75 字，超限 0 网络返回 GREETING_TOO_LONG 需精简重写，严禁生硬截断）。',
     readOnly: false,
     inputSchema: channelControlledChatWriteInputSchema,
     execute: async (input) => {
+      // Pre-network / pre-lock greeting length hard cap (35-60 recommended, 75 hard max; zero silent truncation)
+      const greetingValidation = validateChannelGreetPayloadLength(input.platform, {
+        source: input.source,
+        greetingText: input.greetingText,
+        message: input.message,
+        template: input.template,
+        text: input.text,
+        input: input.input
+      })
+      if (!greetingValidation.ok) {
+        return formatCliToolResult(buildGreetingTooLongCliResult(input.platform, greetingValidation))
+      }
+
       const effectiveInput = mergeControlledChatWriteInput(input)
       const effectiveArgs = {
         ...(input as unknown as Record<string, unknown>),

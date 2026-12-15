@@ -110,7 +110,7 @@ description: 前程无忧（51job）27 原生工具与 recruit-51job CLI 精确�
   2. `recruit_channel_download({ platform: "51job", candidateRef: "<candidateRef>", execute: true })` → 以 SHA-256 落盘并自动入库「校准台」。
 
 ### 6. 沟通写入（仅当明确授权触达时执行）
-- 必须先已读完完整在线简历全文；
+- 必须先已读完完整在线简历全文；首聊打招呼语严格控制在 **35–60 字（代码硬上限 75 字）**，1~2 句自然口语（点出 1 个最核心匹配亮点 + 礼貌邀聊/索要简历附件），严禁堆砌公司长介绍或长段落导致候选人端截断省略号；若触发 `GREETING_TOO_LONG` 直接精简重写为完整句子，严禁生硬截断；
 - 开聊打招呼（CLI 会先核免费资格，已有关系不重发）：`recruit_channel_greet({ platform: "51job", execute: true, requestId: "<固定请求号>", input: { candidateRef, jobId, greetingText } })`
 - 发消息 / 官方索要附件简历：`recruit_channel_send` / `recruit_channel_request_attachment`（均需 `execute: true` 与固定 `requestId`）。
 
