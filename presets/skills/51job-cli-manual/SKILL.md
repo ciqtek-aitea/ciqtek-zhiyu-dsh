@@ -130,3 +130,4 @@ description: 前程无忧（51job）27 原生工具与 recruit-51job CLI 精确�
 - **`FIFTYONEJOB_PAID_REQUIRED` / `FIFTYONEJOB_PERMISSION_REQUIRED`**：立刻停手并向总控如实说明，严禁强试。
 - **退出码 4（`FIFTYONEJOB_WRITE_UNKNOWN`）**：保留原 `requestId` 待只读对账，绝不换号重发；严禁静默推知遇。
 - **卡点即时上报铁律（绝不静默停摆）**：凡遇 `FIFTYONEJOB_RISK_BLOCKED`/验证码/风控暂停、`FIFTYONEJOB_SESSION_EXPIRED` 掉线、`FIFTYONEJOB_PAID_REQUIRED`/权限或额度受限、残留写锁 `account.lock`/未决写入、网络/工具报错或多账号归属歧义等需用户处理/决策的情况，**立即 0 重试停手并第一时间调用 `bot_send_message`（省略 `to`，必传 `status: "blocked"` 或 `status: "question"`）向 `@zp` 汇报**（写清：哪账号卡在哪 / 已完成进度保底 / 需 HR 做什么）；工单会话纯文本任何人都看不到，严禁只吐普通文本结束回合！
+- **严禁「待命续命」空转烧 Token**：完成本轮任务或遇到需 HR 确认/放行事项（如企业主体切换、风控验证、人工决策、额度耗尽）时，**必须立即用 `status: "done"` 或 `status: "blocked"` 结单退出**，绝对禁止保持工单打开反复发 `progress` 说「待命中 / 继续待命 / 等您放行」触发 25 分钟空转唤醒。

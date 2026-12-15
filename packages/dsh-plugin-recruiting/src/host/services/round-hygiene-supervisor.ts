@@ -9,10 +9,27 @@ export const DEFAULT_ZOMBIE_SWEEP_MS = 5 * 60_000
 export const DEFAULT_ROTATE_MIN_TASKS = 2
 export const DEFAULT_ROTATE_MIN_PROMPT_TOKENS = 80_000
 export const DEFAULT_ROTATE_SETTLE_GRACE_MS = 60_000
-export const DEFAULT_ZOMBIE_QUIET_HOURS = 8
-export const DEFAULT_ZOMBIE_MIN_PROGRESS_REPORTS = 10
+export const DEFAULT_ZOMBIE_QUIET_HOURS = 2
+export const DEFAULT_ZOMBIE_MIN_PROGRESS_REPORTS = 4
+export const DEFAULT_ZOMBIE_STANDBY_QUIET_MINUTES = 60
+export const DEFAULT_ZOMBIE_STANDBY_MIN_REPORTS = 3
 export const DEFAULT_ZOMBIE_MAX_AGE_HOURS = 24
 export const DEFAULT_ZOMBIE_CLI_IDLE_HOURS = 2
+
+const STANDBY_PROGRESS_REPORT_RE =
+  /待命中|继续待命|保持待命|原地待命|等您放行|等您.*确认|等您.*指示|等待.*放行|等待.*确认|等待.*指示|未下载.*未打招呼|未打招呼.*未耗点|本轮.*无新增|无新增.*待命/
+
+/**
+ * Returns true when a trailing `progress` report text explicitly describes a passive
+ * waiting-on-human standby loop (e.g. "待命中，等您放行...未下载、未打招呼、未耗点")
+ * instead of productive recruiting progress.
+ */
+export function isStandbyProgressReportText(text?: string | null): boolean {
+  if (typeof text !== 'string') return false
+  const normalized = text.replace(/\s+/g, ' ').trim()
+  if (!normalized) return false
+  return STANDBY_PROGRESS_REPORT_RE.test(normalized)
+}
 
 const SCHEDULED_SPECIALIST_HANDLE_TO_PLATFORM: Readonly<Record<string, PlatformId>> = Object.freeze({
   boss: 'boss',
@@ -61,6 +78,8 @@ export interface RoundHygieneSupervisorOptions {
   rotateSettleGraceMs?: number
   zombieQuietHours?: number
   zombieMinProgressReports?: number
+  zombieStandbyQuietMinutes?: number
+  zombieStandbyMinReports?: number
   zombieMaxAgeHours?: number
   zombieCliIdleHours?: number
   /** Optional callback returning last CLI execution epoch ms for a platform (for 24h idle check). */
@@ -86,6 +105,17 @@ interface StoredTopicCurrent {
 interface StoredTicketReport {
   at?: number
   status?: string
+  text?: string
+  summary?: string
+  body?: string
+}
+
+function extractTicketReportText(report?: StoredTicketReport | null): string {
+  if (!report) return ''
+  if (typeof report.text === 'string' && report.text.trim()) return report.text
+  if (typeof report.summary === 'string' && report.summary.trim()) return report.summary
+  if (typeof report.body === 'string' && report.body.trim()) return report.body
+  return ''
 }
 
 interface StoredTicket {
@@ -137,6 +167,8 @@ export class RoundHygieneSupervisor {
   private readonly rotateSettleGraceMs: number
   private readonly zombieQuietHours: number
   private readonly zombieMinProgressReports: number
+  private readonly zombieStandbyQuietMinutes: number
+  private readonly zombieStandbyMinReports: number
   private readonly zombieMaxAgeHours: number
   private readonly zombieCliIdleHours: number
   private readonly getLastCliActivityAt?: (platform: PlatformId | null) => number | null
@@ -171,6 +203,14 @@ export class RoundHygieneSupervisor {
     this.zombieMinProgressReports = Math.max(
       2,
       options.zombieMinProgressReports ?? DEFAULT_ZOMBIE_MIN_PROGRESS_REPORTS
+    )
+    this.zombieStandbyQuietMinutes = Math.max(
+      1,
+      options.zombieStandbyQuietMinutes ?? DEFAULT_ZOMBIE_STANDBY_QUIET_MINUTES
+    )
+    this.zombieStandbyMinReports = Math.max(
+      2,
+      options.zombieStandbyMinReports ?? DEFAULT_ZOMBIE_STANDBY_MIN_REPORTS
     )
     this.zombieMaxAgeHours = Math.max(2, options.zombieMaxAgeHours ?? DEFAULT_ZOMBIE_MAX_AGE_HOURS)
     this.zombieCliIdleHours = Math.max(1, options.zombieCliIdleHours ?? DEFAULT_ZOMBIE_CLI_IDLE_HOURS)
@@ -422,8 +462,9 @@ export class RoundHygieneSupervisor {
   }
 
   /**
-   * Sweeps open recruiting tickets and stops multi-hour zombie `progress`-only nudge loops
-   * via `POST /__dsh_bots/tickets/:id/stop`.
+   * Sweeps open recruiting tickets and stops zombie `progress`-only nudge loops
+   * (fast standby-loop reaper, general progress-loop reaper, and 24h aged-idle reaper)
+   * via `POST /__dsh_bots/tickets/:id/stop`, while never stopping platforms with active CLI work.
    */
   async sweepZombieTickets(): Promise<HygieneAuditEntry[]> {
     if (this.disposed) return []
@@ -438,6 +479,8 @@ export class RoundHygieneSupervisor {
     const actions: HygieneAuditEntry[] = []
     const nowMs = this.now()
     const quietThresholdMs = this.zombieQuietHours * 3_600_000
+    const standbyQuietThresholdMs = this.zombieStandbyQuietMinutes * 60_000
+    const minQuietThresholdMs = Math.min(quietThresholdMs, standbyQuietThresholdMs)
     const maxAgeMs = this.zombieMaxAgeHours * 3_600_000
     const cliIdleMs = this.zombieCliIdleHours * 3_600_000
 
@@ -448,37 +491,60 @@ export class RoundHygieneSupervisor {
       if (!RECRUITING_TICKET_HANDLES.has(handle)) continue
       const platform = SCHEDULED_SPECIALIST_HANDLE_TO_PLATFORM[handle] ?? null
 
+      // Active-CLI safety guard: never kill a ticket while its platform is actively executing CLI work
+      if (platform && this.getActiveCliCount && this.getActiveCliCount(platform) > 0) continue
+
       const lastExternalAt = Math.max(
         Number(ticket.lastHumanAt ?? 0),
         Number(ticket.lastRequesterAt ?? 0),
         Number(ticket.createdAt ?? 0)
       )
-      if (!lastExternalAt || nowMs - lastExternalAt < quietThresholdMs) continue
+      const quietMs = nowMs - lastExternalAt
+      if (!lastExternalAt || quietMs < minQuietThresholdMs) continue
 
-      // Count consecutive trailing `progress`-only reports since last external human/requester touch
+      // Collect consecutive trailing `progress`-only reports (newest first)
       const reports = Array.isArray(ticket.reports) ? ticket.reports : []
-      let trailingProgressCount = 0
+      const trailingProgressReports: StoredTicketReport[] = []
       for (let i = reports.length - 1; i >= 0; i -= 1) {
         const rep = reports[i]
         if (rep?.status === 'progress') {
-          trailingProgressCount += 1
+          trailingProgressReports.push(rep)
         } else {
           break
         }
       }
+      const trailingProgressCount = trailingProgressReports.length
+
+      const lastTwoStandby =
+        trailingProgressCount >= 2 &&
+        isStandbyProgressReportText(extractTicketReportText(trailingProgressReports[0])) &&
+        isStandbyProgressReportText(extractTicketReportText(trailingProgressReports[1]))
 
       const ageMs = nowMs - Number(ticket.createdAt ?? nowMs)
       const lastCliAt = this.getLastCliActivityAt ? this.getLastCliActivityAt(platform) : null
       const cliIdleLongEnough = lastCliAt === null || nowMs - lastCliAt >= cliIdleMs
 
-      const isProgressLoopZombie = trailingProgressCount >= this.zombieMinProgressReports
-      const isAgedIdleZombie = ageMs >= maxAgeMs && cliIdleLongEnough
+      const isStandbyLoopZombie =
+        quietMs >= standbyQuietThresholdMs &&
+        trailingProgressCount >= this.zombieStandbyMinReports &&
+        lastTwoStandby
+      const isProgressLoopZombie =
+        quietMs >= quietThresholdMs &&
+        trailingProgressCount >= this.zombieMinProgressReports
+      const isAgedIdleZombie =
+        quietMs >= quietThresholdMs &&
+        ageMs >= maxAgeMs &&
+        cliIdleLongEnough
 
-      if (!isProgressLoopZombie && !isAgedIdleZombie) continue
+      if (!isStandbyLoopZombie && !isProgressLoopZombie && !isAgedIdleZombie) continue
 
-      const reason = isProgressLoopZombie
-        ? `zombie_progress_loop(quietHours=${Math.round((nowMs - lastExternalAt) / 3_600_000)},trailingProgress=${trailingProgressCount})`
-        : `zombie_aged_idle(ageHours=${Math.round(ageMs / 3_600_000)},quietHours=${Math.round((nowMs - lastExternalAt) / 3_600_000)})`
+      const quietMinutes = Math.round(quietMs / 60_000)
+      const quietHours = Math.round(quietMs / 3_600_000)
+      const reason = isStandbyLoopZombie
+        ? `zombie_standby_loop(quietMinutes=${quietMinutes},trailingProgress=${trailingProgressCount})`
+        : isProgressLoopZombie
+          ? `zombie_progress_loop(quietHours=${quietHours},trailingProgress=${trailingProgressCount})`
+          : `zombie_aged_idle(ageHours=${Math.round(ageMs / 3_600_000)},quietHours=${quietHours})`
 
       try {
         await this.callBotsApi<{ ok?: boolean }>(

@@ -196,7 +196,7 @@ describe('Item #306 Module 5: Plugin-side automatic session hygiene & zombie tic
     expect(blockedWhenAiRunning).toHaveLength(0)
   })
 
-  it('reaps zombie recruiting tickets (>=8h quiet + >=10 progress reports or >=24h idle) while preserving active human & non-recruiting tickets', async () => {
+  it('reaps zombie recruiting tickets (>=2h quiet + >=4 progress reports or >=24h idle) while preserving active human & non-recruiting tickets', async () => {
     const dir = await makeTempDir('dsh-306-hygiene-zombie-')
     const botsCacheDir = path.join(dir, 'bots')
     const workbenchDir = path.join(dir, 'workbench')
@@ -234,7 +234,7 @@ describe('Item #306 Module 5: Plugin-side automatic session hygiene & zombie tic
           id: 'ticket-active-human',
           botId: 'bot-boss',
           createdAt: nowMs - 20 * hour,
-          lastHumanAt: nowMs - 2 * hour, // < 8h quiet -> MUST NOT reap!
+          lastHumanAt: nowMs - 30 * 60_000, // 30m ago (< 2h quiet & < 60m standby) -> MUST NOT reap!
           reports: Array.from({ length: 15 }, () => ({ status: 'progress' }))
         },
         {
