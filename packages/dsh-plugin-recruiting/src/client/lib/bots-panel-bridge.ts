@@ -441,9 +441,15 @@ export function resolvePlatformBlockingAlertKind(
 
 function formatBlockingAlertTooltip(
   kind: PlatformBlockingAlertKind | null,
-  compact = false
+  compact = false,
+  warning?: ChannelWorkspaceWarning | null
 ): string {
   if (kind === 'write_lock') {
+    if (warning?.hasActiveLockFile === false && (warning.unresolvedCount ?? 0) > 0) {
+      return compact
+        ? `历史未决(${warning.unresolvedCount}条)`
+        : `存在 ${warning.unresolvedCount} 条历史未决写入记录，待核对结案`
+    }
     return compact ? '残留写锁' : '存在残留写锁，待核对清理'
   }
   if (kind === 'platform_stop') {
@@ -530,7 +536,11 @@ export function formatAggregatedPlatformTooltip(
     const tone = resolvePlatformDotTone(single, activeBlockers)
     if (tone === 'running') return 'AI 运行中'
     if (tone === 'paused_risk') {
-      return formatBlockingAlertTooltip(resolvePlatformBlockingAlertKind(single, activeBlockers), false)
+      return formatBlockingAlertTooltip(
+        resolvePlatformBlockingAlertKind(single, activeBlockers),
+        false,
+        single?.workspaceWarning
+      )
     }
     if (tone === 'online') return '登录态正常'
     return '登录已掉线或未登录，点击扫码'
@@ -544,7 +554,11 @@ export function formatAggregatedPlatformTooltip(
         : st.state === 'intervention_required'
           ? '待验证'
           : slotTone === 'paused_risk'
-            ? formatBlockingAlertTooltip(resolvePlatformBlockingAlertKind(st, activeBlockers), true)
+            ? formatBlockingAlertTooltip(
+                resolvePlatformBlockingAlertKind(st, activeBlockers),
+                true,
+                st.workspaceWarning
+              )
             : slotTone === 'online'
               ? '在线'
               : '离线'

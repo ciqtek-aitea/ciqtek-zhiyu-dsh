@@ -153,9 +153,18 @@ const channelClearStopBodySchema = z.object({
 const channelReconcileStaleLockBodySchema = z.object({
   accountId: z.string().min(1).max(32).optional(),
   requestId: z.string().min(1).max(120).optional(),
+  requestIds: z.array(z.string().min(1).max(120)).max(200).optional(),
+  settleAllHistorical: z.boolean().optional(),
   note: z.string().max(300).optional(),
   confirmDisposition: z
-    .enum(['confirmed-not-sent', 'confirmed-sent', 'abandoned-no-retry'])
+    .enum([
+      'confirmed-not-sent',
+      'confirmed-sent',
+      'abandoned-no-retry',
+      'confirmed_not_sent',
+      'confirmed_sent',
+      'abandoned_no_retry'
+    ])
     .optional(),
   reason: z.string().max(300).optional()
 })
@@ -342,7 +351,9 @@ export function mapErrorToResponse(err: unknown): HttpResponseLike {
   if (
     code === 'ACCOUNT_SLOT_LIMIT_EXCEEDED' ||
     code === 'INVALID_ACCOUNT_SLOT_ID' ||
-    code === 'CANNOT_REMOVE_DEFAULT_ACCOUNT_SLOT'
+    code === 'CANNOT_REMOVE_DEFAULT_ACCOUNT_SLOT' ||
+    code === 'STALE_LOCK_REASON_REQUIRED' ||
+    code === 'RECONCILE_REASON_REQUIRED'
   ) {
     return jsonError(400, code, errorObj.message)
   }
@@ -357,6 +368,7 @@ export function mapErrorToResponse(err: unknown): HttpResponseLike {
     code === 'STALE_LOCK_HAS_SUBMISSION' ||
     code === 'STALE_LOCK_RECONCILE_CONFLICT' ||
     code === 'STALE_LOCK_RECONCILE_UNVERIFIED' ||
+    code === 'STALE_LOCK_ABANDON_RECENT_REFUSED' ||
     code === 'CHANNEL_NOT_ENABLED' ||
     code === 'CHANNEL_NOT_LOGGED_IN' ||
     code === 'CHANNEL_BUSY_AI_RUNNING' ||
@@ -1226,6 +1238,8 @@ export function createRecruitingHttpRouter(
           const result = await coordinator.reconcileStaleLock(platform, {
             accountId,
             requestId: parsed.requestId,
+            requestIds: parsed.requestIds,
+            settleAllHistorical: parsed.settleAllHistorical,
             note: parsed.note,
             confirmDisposition: parsed.confirmDisposition,
             reason: parsed.reason

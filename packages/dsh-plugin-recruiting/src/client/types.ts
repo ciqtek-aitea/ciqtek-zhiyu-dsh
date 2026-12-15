@@ -312,6 +312,8 @@ export interface RecruitingApiClient {
     options?: {
       accountId?: string
       requestId?: string
+      requestIds?: string[]
+      settleAllHistorical?: boolean
       note?: string
       confirmDisposition?: StaleLockConfirmDisposition
       reason?: string

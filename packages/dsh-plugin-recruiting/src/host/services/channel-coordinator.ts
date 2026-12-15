@@ -38,7 +38,11 @@ import {
   inspectSlotLocksAndIntents,
   isIdempotentReadStateOperation,
   isSelfHealingPacingLockReport,
-  isWriteLockErrorCode
+  isWriteLockErrorCode,
+  summarizeUnresolvedIntents,
+  type InspectedLockRecord,
+  type InspectedUnresolvedIntent,
+  type SlotLockInspectionResult
 } from './lock-inspector.js'
 
 export type ChannelTarget = PlatformId | ChannelSlotKey
@@ -1073,6 +1077,134 @@ function extractReconcileEvidenceFromPayload(
   return { confirmed, historyCount }
 }
 
+const HISTORICAL_ABANDON_MIN_AGE_MS = 24 * 60 * 60 * 1000
+
+type CanonicalStaleLockDisposition =
+  | 'confirmed-not-sent'
+  | 'confirmed-sent'
+  | 'abandoned-no-retry'
+
+function normalizeStaleLockConfirmDisposition(
+  disposition?: StaleLockConfirmDisposition | null
+): CanonicalStaleLockDisposition | undefined {
+  if (!disposition) return undefined
+  switch (disposition) {
+    case 'confirmed-not-sent':
+    case 'confirmed_not_sent':
+      return 'confirmed-not-sent'
+    case 'confirmed-sent':
+    case 'confirmed_sent':
+      return 'confirmed-sent'
+    case 'abandoned-no-retry':
+    case 'abandoned_no_retry':
+      return 'abandoned-no-retry'
+    default:
+      return undefined
+  }
+}
+
+function formatDateSpanLabel(oldest: string | null, newest: string | null): string {
+  const fmt = (iso: string | null): string | null => {
+    if (!iso) return null
+    const m = /^(\d{4}-\d{2}-\d{2})/.exec(iso)
+    return m ? m[1]! : iso.slice(0, 10)
+  }
+  const a = fmt(oldest)
+  const b = fmt(newest)
+  if (a && b) return a === b ? a : `${a} ~ ${b}`
+  return a || b || ''
+}
+
+function buildLockOrUnresolvedWorkspaceWarning(
+  platform: PlatformId,
+  code: string,
+  lockInspection: SlotLockInspectionResult,
+  fallbackMessage?: string
+): ChannelWorkspaceWarning {
+  const label = platformDisplayName(platform)
+  const primaryLock =
+    lockInspection.staleLocks[0] ??
+    lockInspection.suppressedMarkReadLocks[0] ??
+    lockInspection.activePidLocks[0] ??
+    null
+  const effectiveUnresolved =
+    lockInspection.unresolvedIntents.length > 0
+      ? lockInspection.unresolvedIntents
+      : lockInspection.allUnresolvedIntents
+  const primaryIntent = effectiveUnresolved[0] ?? null
+  const unresolvedMeta = summarizeUnresolvedIntents(effectiveUnresolved)
+  const hasActiveLockFile = Boolean(primaryLock)
+
+  const lockOperation = primaryLock?.operation ?? primaryIntent?.operation ?? null
+  const lockRequestId = primaryLock?.requestId ?? primaryIntent?.requestId ?? null
+  const lockHasSubmission =
+    primaryLock?.hasSubmission ?? primaryIntent?.hasSubmission ?? null
+
+  const telemetry = primaryLock
+    ? formatLockTelemetrySummary(primaryLock)
+    : primaryIntent
+      ? formatLockTelemetrySummary({
+          operation: primaryIntent.operation,
+          requestId: primaryIntent.requestId,
+          hasSubmission: primaryIntent.hasSubmission
+        })
+      : null
+
+  if (!hasActiveLockFile && unresolvedMeta.unresolvedCount > 0) {
+    const dateSpan = formatDateSpanLabel(
+      unresolvedMeta.oldestUnresolvedAt,
+      unresolvedMeta.newestUnresolvedAt
+    )
+    const spanSuffix = dateSpan ? `，时间范围 ${dateSpan}` : ''
+    const firstSuffix = telemetry ? `（首个 ${telemetry}）` : ''
+    return {
+      code: code || 'UNRESOLVED_REQUESTS',
+      message: `${label}存在 ${unresolvedMeta.unresolvedCount} 条历史未决写入记录（当前无活跃写锁${spanSuffix}），已暂停后续写入以防重复操作${firstSuffix}。`,
+      remediation:
+        '只读浏览不受影响；请点击右侧「核对历史未决记录」查看全部未决清单，并按人工核验结果执行「已核实未发出，确认结算并解锁」或「历史旧账归档结案（永不重发）」。',
+      canReconcileStaleLock: true,
+      lockOperation,
+      lockRequestId,
+      lockPidAlive: false,
+      lockHasSubmission,
+      unresolvedCount: unresolvedMeta.unresolvedCount,
+      oldestUnresolvedAt: unresolvedMeta.oldestUnresolvedAt,
+      newestUnresolvedAt: unresolvedMeta.newestUnresolvedAt,
+      unresolvedSummary: unresolvedMeta.unresolvedSummary,
+      hasActiveLockFile: false
+    }
+  }
+
+  const extraUnresolvedSuffix =
+    unresolvedMeta.unresolvedCount > 1
+      ? `（另有共 ${unresolvedMeta.unresolvedCount} 条未决写入记录待处理）`
+      : ''
+  const friendlyMessage = telemetry
+    ? `${label}检测到未释放写锁或未决写入（${telemetry}）${extraUnresolvedSuffix}，已暂停后续写入以防重复操作。`
+    : fallbackMessage || `${label}检测到未释放写锁或未决写入，已暂停后续写入以防重复操作。`
+  const friendlyRemediation =
+    '只读浏览不受影响；请点击右侧「核对并安全清理残留锁」执行受控核验（仅对死进程 mark-read 或无提交证据的预提交锁自动安全结案；真实外发写操作仅执行只读 reconcile 对账，绝不自动清锁）。'
+  return {
+    code,
+    message: friendlyMessage,
+    remediation: friendlyRemediation,
+    canReconcileStaleLock: true,
+    lockOperation,
+    lockRequestId,
+    lockPidAlive: primaryLock?.pidAlive ?? null,
+    lockHasSubmission,
+    ...(unresolvedMeta.unresolvedCount > 0
+      ? {
+          unresolvedCount: unresolvedMeta.unresolvedCount,
+          oldestUnresolvedAt: unresolvedMeta.oldestUnresolvedAt,
+          newestUnresolvedAt: unresolvedMeta.newestUnresolvedAt,
+          unresolvedSummary: unresolvedMeta.unresolvedSummary
+        }
+      : {}),
+    hasActiveLockFile
+  }
+}
+
 interface ExtractedWhoamiIdentity {
   accountId: string | null
   accountName: string | null
@@ -2045,6 +2177,7 @@ export class ChannelSessionCoordinator {
           const resolvedAccountName =
             identity.accountName ??
             (identity.accountId ? `${defaultLabel} (${identity.accountId})` : defaultLabel)
+          const residualWarning = await this.inspectResidualLockOrUnresolvedWarning(slotKey)
           this.transition(slotKey, {
             state: 'human_gui',
             accountName: resolvedAccountName,
@@ -2053,7 +2186,7 @@ export class ChannelSessionCoordinator {
             interventionKind: null,
             interventionReason: null,
             interventionCode: null,
-            workspaceWarning: null,
+            workspaceWarning: residualWarning,
             officialViewLocked: false,
             protocolAllowed: false
           })
@@ -3360,6 +3493,7 @@ export class ChannelSessionCoordinator {
         ? null
         : prevStatus.quotaSummary
 
+    const residualWarning = await this.inspectResidualLockOrUnresolvedWarning(slotKey)
     this.hydratedDiskSessions.delete(slotKey)
     const syncedStatus = this.transition(slotKey, {
       state: 'human_gui',
@@ -3371,7 +3505,7 @@ export class ChannelSessionCoordinator {
       interventionKind: null,
       interventionReason: null,
       interventionCode: null,
-      workspaceWarning: null,
+      workspaceWarning: residualWarning,
       aiStartedAt: null,
       officialViewLocked: false,
       protocolAllowed: false
@@ -4186,6 +4320,24 @@ export class ChannelSessionCoordinator {
     return res.archived
   }
 
+  private async inspectResidualLockOrUnresolvedWarning(
+    target: ChannelTarget
+  ): Promise<ChannelWorkspaceWarning | null> {
+    const { platform, slotKey } = this.resolveSlotTarget(target)
+    const slotDir = this.getSlotStateDir(slotKey)
+    const lockInspection = await inspectSlotLocksAndIntents(slotDir, {
+      platform,
+      now: this.now,
+      isPidAlive: this.isPidAlive
+    }).catch(() => null)
+    if (!lockInspection) return null
+    if (lockInspection.staleLocks.length === 0 && lockInspection.unresolvedIntents.length === 0) {
+      return null
+    }
+    const code = lockInspection.staleLocks.length > 0 ? 'WRITE_LOCK_PRESENT' : 'UNRESOLVED_REQUESTS'
+    return buildLockOrUnresolvedWorkspaceWarning(platform, code, lockInspection)
+  }
+
   private async buildEnrichedWorkspaceWarning(
     target: ChannelTarget,
     code: string,
@@ -4232,35 +4384,20 @@ export class ChannelSessionCoordinator {
             canReconcileStaleLock: false
           }
         }
-        const lockOperation = primaryLock?.operation ?? primaryIntent?.operation ?? null
-        const lockRequestId = primaryLock?.requestId ?? primaryIntent?.requestId ?? null
-        const lockPidAlive = primaryLock?.pidAlive ?? null
-        const lockHasSubmission =
-          primaryLock?.hasSubmission ?? primaryIntent?.hasSubmission ?? null
+        if (lockInspection) {
+          return buildLockOrUnresolvedWorkspaceWarning(platform, code, lockInspection, message)
+        }
         const label = platformDisplayName(platform)
-        const telemetry = primaryLock
-          ? formatLockTelemetrySummary(primaryLock)
-          : primaryIntent
-            ? formatLockTelemetrySummary({
-                operation: primaryIntent.operation,
-                requestId: primaryIntent.requestId,
-                hasSubmission: primaryIntent.hasSubmission
-              })
-            : null
-        const friendlyMessage = telemetry
-          ? `${label}检测到未释放写锁或未决写入（${telemetry}），已暂停后续写入以防重复操作。`
-          : message || `${label}检测到未释放写锁或未决写入，已暂停后续写入以防重复操作。`
-        const friendlyRemediation =
-          `只读浏览不受影响；请点击右侧「核对并安全清理残留锁」执行受控核验（仅对死进程 mark-read 或无提交证据的预提交锁自动安全结案；真实外发写操作仅执行只读 reconcile 对账，绝不自动清锁）。`
         return {
           code,
-          message: friendlyMessage,
-          remediation: friendlyRemediation,
+          message: message || `${label}检测到未释放写锁或未决写入，已暂停后续写入以防重复操作。`,
+          remediation:
+            '只读浏览不受影响；请点击右侧「核对并安全清理残留锁」执行受控核验（仅对死进程 mark-read 或无提交证据的预提交锁自动安全结案；真实外发写操作仅执行只读 reconcile 对账，绝不自动清锁）。',
           canReconcileStaleLock: true,
-          lockOperation,
-          lockRequestId,
-          lockPidAlive,
-          lockHasSubmission
+          lockOperation: null,
+          lockRequestId: null,
+          lockPidAlive: null,
+          lockHasSubmission: null
         }
       }
       return { code, message, remediation }
@@ -4519,6 +4656,8 @@ export class ChannelSessionCoordinator {
     options: {
       accountId?: string
       requestId?: string
+      requestIds?: string[]
+      settleAllHistorical?: boolean
       note?: string
       confirmDisposition?: StaleLockConfirmDisposition
       reason?: string
@@ -4531,7 +4670,7 @@ export class ChannelSessionCoordinator {
     const slotDir = this.getSlotStateDir(slotKey)
     const slotWorkspace = this.getSlotWorkspaceDir(slotKey)
     const label = platformDisplayName(platform)
-    const confirmDisposition = options.confirmDisposition
+    const confirmDisposition = normalizeStaleLockConfirmDisposition(options.confirmDisposition)
 
     const inspected = await inspectSlotLocksAndIntents(slotDir, {
       platform,
@@ -4540,9 +4679,15 @@ export class ChannelSessionCoordinator {
     })
 
     // Redline 2: Refuse with HTTP 409 if any live PID holds an active lock
+    const requestedIdSet = new Set(
+      [
+        ...(options.requestId ? [options.requestId.trim()] : []),
+        ...(options.requestIds ?? []).map((id) => id.trim())
+      ].filter(Boolean)
+    )
     const activeLock =
-      (options.requestId
-        ? inspected.activePidLocks.find((l) => l.requestId === options.requestId)
+      (requestedIdSet.size > 0
+        ? inspected.activePidLocks.find((l) => l.requestId && requestedIdSet.has(l.requestId))
         : undefined) ?? inspected.activePidLocks[0]
     if (activeLock) {
       const err = new Error(
@@ -4563,17 +4708,32 @@ export class ChannelSessionCoordinator {
     }
 
     const candidateLocks = [...inspected.staleLocks, ...inspected.suppressedMarkReadLocks]
+    const hasActiveLockFile = candidateLocks.length > 0
+    const effectiveUnresolved =
+      inspected.unresolvedIntents.length > 0
+        ? inspected.unresolvedIntents
+        : inspected.allUnresolvedIntents
+    const unresolvedMeta = summarizeUnresolvedIntents(effectiveUnresolved)
+    const supportsCliSettle = platform === 'boss'
+    const canAbandonHistorical =
+      supportsCliSettle &&
+      inspected.activePidLocks.length === 0 &&
+      inspected.unresolvedIntents.length >= 1
+
+    const primaryRequestedId =
+      options.requestId?.trim() || options.requestIds?.find((id) => id.trim())?.trim() || undefined
     const targetLock =
-      (options.requestId
-        ? candidateLocks.find((l) => l.requestId === options.requestId)
+      (primaryRequestedId
+        ? candidateLocks.find((l) => l.requestId === primaryRequestedId)
         : undefined) ??
       candidateLocks[0] ??
       null
     const targetIntent =
       !targetLock
-        ? ((options.requestId
-            ? inspected.allUnresolvedIntents.find((i) => i.requestId === options.requestId)
+        ? ((primaryRequestedId
+            ? inspected.allUnresolvedIntents.find((i) => i.requestId === primaryRequestedId)
             : undefined) ??
+          inspected.unresolvedIntents[0] ??
           inspected.allUnresolvedIntents[0] ??
           null)
         : null
@@ -4611,11 +4771,19 @@ export class ChannelSessionCoordinator {
         platform,
         accountId,
         lock: null,
+        unresolvedCount: 0,
+        oldestUnresolvedAt: null,
+        newestUnresolvedAt: null,
+        unresolvedSummary: [],
+        hasActiveLockFile: false,
+        canAbandonHistorical: false,
+        remainingUnresolvedCount: 0,
         status
       }
     }
 
-    const targetRequestId = options.requestId?.trim() || targetLock?.requestId || targetIntent?.requestId || null
+    const targetRequestId =
+      primaryRequestedId || targetLock?.requestId || targetIntent?.requestId || null
     const targetOperation = targetLock?.operation ?? targetIntent?.operation ?? null
     const targetPid = targetLock?.pid ?? null
     const targetPidAlive = targetLock ? targetLock.pidAlive : false
@@ -4641,6 +4809,441 @@ export class ChannelSessionCoordinator {
       hasSubmission: targetHasSubmission,
       receiptOutcome: targetReceiptOutcome,
       intentStatus: targetIntentStatus
+    }
+
+    const refreshStatusAfterClear = async (): Promise<{
+      status: ChannelSessionStatus
+      remaining: SlotLockInspectionResult | null
+      remainingUnresolvedMeta: ReturnType<typeof summarizeUnresolvedIntents>
+      remainingHasActiveLockFile: boolean
+      hasMoreLocks: boolean
+    }> => {
+      const remaining = await inspectSlotLocksAndIntents(slotDir, {
+        platform,
+        now: this.now,
+        isPidAlive: this.isPidAlive
+      }).catch(() => null)
+      const remainingEffective = remaining
+        ? remaining.unresolvedIntents.length > 0
+          ? remaining.unresolvedIntents
+          : remaining.allUnresolvedIntents
+        : []
+      const remainingUnresolvedMeta = summarizeUnresolvedIntents(remainingEffective)
+      const remainingHasActiveLockFile = Boolean(
+        remaining &&
+          (remaining.activePidLocks.length > 0 ||
+            remaining.staleLocks.length > 0 ||
+            remaining.suppressedMarkReadLocks.length > 0)
+      )
+      const hasMoreLocks = Boolean(
+        remaining &&
+          (remaining.activePidLocks.length > 0 ||
+            remaining.staleLocks.length > 0 ||
+            remaining.suppressedMarkReadLocks.length > 0 ||
+            remaining.allUnresolvedIntents.length > 0)
+      )
+      const prev = this.getStatus(slotKey)
+      const isLockWarning = Boolean(
+        prev.workspaceWarning &&
+          (prev.workspaceWarning.canReconcileStaleLock ||
+            isWriteLockErrorCode(prev.workspaceWarning.code, prev.workspaceWarning.message))
+      )
+      const isLockIntervention =
+        prev.state === 'intervention_required' &&
+        isWriteLockErrorCode(prev.interventionCode, prev.interventionReason)
+      if (!hasMoreLocks && (isLockWarning || isLockIntervention)) {
+        const status = this.transition(slotKey, {
+          ...(isLockIntervention
+            ? {
+                state: 'human_gui' as const,
+                interventionKind: null,
+                interventionCode: null,
+                interventionReason: null,
+                officialViewLocked: false,
+                protocolAllowed: false
+              }
+            : {}),
+          ...(isLockWarning ? { workspaceWarning: null } : {})
+        })
+        return {
+          status,
+          remaining,
+          remainingUnresolvedMeta,
+          remainingHasActiveLockFile,
+          hasMoreLocks
+        }
+      }
+      if (
+        remaining &&
+        (remaining.staleLocks.length > 0 || remaining.unresolvedIntents.length > 0) &&
+        (isLockWarning || prev.state === 'human_gui')
+      ) {
+        const nextCode =
+          remaining.staleLocks.length > 0 ? 'WRITE_LOCK_PRESENT' : 'UNRESOLVED_REQUESTS'
+        const updatedWarning = buildLockOrUnresolvedWorkspaceWarning(platform, nextCode, remaining)
+        const status = this.transition(slotKey, {
+          workspaceWarning: updatedWarning
+        })
+        return {
+          status,
+          remaining,
+          remainingUnresolvedMeta,
+          remainingHasActiveLockFile,
+          hasMoreLocks
+        }
+      }
+      return {
+        status: prev,
+        remaining,
+        remainingUnresolvedMeta,
+        remainingHasActiveLockFile,
+        hasMoreLocks
+      }
+    }
+
+    // Explicit human reason guardrail: any confirmed settlement requires a non-empty reason (>= 4 chars)
+    if (confirmDisposition) {
+      const explicitReason = (options.reason ?? '').trim()
+      if (explicitReason.length < 4) {
+        const err = new Error(
+          `${label}人工确认结案（${confirmDisposition}）必须提供不少于 4 个字符的结案原因（reason），以留存审计依据。`
+        ) as Error & { code?: string; details?: Record<string, unknown> }
+        err.code = 'STALE_LOCK_REASON_REQUIRED'
+        err.details = {
+          platform,
+          accountId,
+          confirmDisposition
+        }
+        throw err
+      }
+    }
+
+    // Auditable Historical Abandonment (`abandoned-no-retry` / `abandoned_no_retry`), single or batch
+    if (confirmDisposition === 'abandoned-no-retry') {
+      const client = this.protocolClients.get(slotKey)
+      const telemetry = formatLockTelemetrySummary({
+        operation: targetOperation,
+        requestId: targetRequestId,
+        pid: targetPid,
+        pidAlive: targetPidAlive,
+        hasSubmission: targetHasSubmission,
+        receiptOutcome: targetReceiptOutcome
+      })
+
+      // Platform does not support native CLI `--settle abandoned-no-retry` -> refuse without calling unsupported flags!
+      if (!supportsCliSettle) {
+        return {
+          action: 'settle_unsupported',
+          cleared: false,
+          refusedAutoClear: true,
+          needsConfirmation: false,
+          reasonCode: 'SETTLE_UNSUPPORTED_FOR_PLATFORM',
+          message: `${label}原生 CLI 暂不支持可审计 --settle abandoned-no-retry 历史归档结案命令，已拒绝直接删除记录或锁文件（${telemetry}）；请在官网核实实际沟通状态后按平台 CLI 规范处理。`,
+          platform,
+          accountId,
+          lock: lockSummary,
+          canConfirmSettle: false,
+          recommendedDisposition: null,
+          confirmDisposition,
+          unresolvedCount: unresolvedMeta.unresolvedCount,
+          oldestUnresolvedAt: unresolvedMeta.oldestUnresolvedAt,
+          newestUnresolvedAt: unresolvedMeta.newestUnresolvedAt,
+          unresolvedSummary: unresolvedMeta.unresolvedSummary,
+          hasActiveLockFile,
+          canAbandonHistorical: false,
+          remainingUnresolvedCount: unresolvedMeta.unresolvedCount,
+          status: this.getStatus(slotKey)
+        }
+      }
+
+      const nowMs = this.now()
+      const lockByRequestId = new Map<string, InspectedLockRecord>()
+      for (const lock of candidateLocks) {
+        if (lock.requestId && !lockByRequestId.has(lock.requestId)) {
+          lockByRequestId.set(lock.requestId, lock)
+        }
+      }
+
+      interface AbandonTargetRecord {
+        requestId: string
+        operation: string | null
+        hasSubmission: boolean
+        startedAt: string | null
+        lock: InspectedLockRecord | null
+        intent: InspectedUnresolvedIntent | null
+      }
+
+      const recordById = new Map<string, AbandonTargetRecord>()
+      for (const intent of inspected.allUnresolvedIntents) {
+        recordById.set(intent.requestId, {
+          requestId: intent.requestId,
+          operation: intent.operation,
+          hasSubmission: intent.hasSubmission,
+          startedAt: intent.startedAt,
+          lock: lockByRequestId.get(intent.requestId) ?? null,
+          intent
+        })
+      }
+      for (const lock of candidateLocks) {
+        if (lock.requestId && !recordById.has(lock.requestId)) {
+          recordById.set(lock.requestId, {
+            requestId: lock.requestId,
+            operation: lock.operation,
+            hasSubmission: lock.hasSubmission,
+            startedAt: lock.startedAt,
+            lock,
+            intent: null
+          })
+        }
+      }
+
+      let selectedTargets: AbandonTargetRecord[] = []
+      const explicitIds = (options.requestIds ?? [])
+        .map((id) => id.trim())
+        .filter(Boolean)
+      const uniqueExplicitIds = [...new Set(explicitIds)]
+
+      if (uniqueExplicitIds.length > 0) {
+        for (const id of uniqueExplicitIds) {
+          const found = recordById.get(id)
+          if (found) selectedTargets.push(found)
+        }
+      } else if (options.settleAllHistorical === true) {
+        selectedTargets = [...recordById.values()].filter(
+          (rec) => !rec.intent?.idempotentMarkRead
+        )
+      } else if (targetRequestId) {
+        const found = recordById.get(targetRequestId)
+        if (found) selectedTargets.push(found)
+      }
+
+      const isRecordRecentInFlight = (rec: AbandonTargetRecord): boolean => {
+        const parsedTs = rec.startedAt ? Date.parse(rec.startedAt) : Number.NaN
+        const ageFromStartedMs = Number.isFinite(parsedTs) ? nowMs - parsedTs : null
+        if (rec.lock && rec.lock.ageMs < HISTORICAL_ABANDON_MIN_AGE_MS) {
+          if (rec.hasSubmission || rec.lock.ageMs < 5 * 60_000) return true
+          if (ageFromStartedMs !== null && ageFromStartedMs < HISTORICAL_ABANDON_MIN_AGE_MS) {
+            return true
+          }
+        }
+        if (
+          ageFromStartedMs !== null &&
+          ageFromStartedMs < HISTORICAL_ABANDON_MIN_AGE_MS &&
+          (rec.hasSubmission || Boolean(rec.lock))
+        ) {
+          return true
+        }
+        return false
+      }
+
+      if (options.settleAllHistorical === true && uniqueExplicitIds.length === 0) {
+        const historicalOnly = selectedTargets.filter((rec) => {
+          if (isRecordRecentInFlight(rec)) return false
+          const parsedTs = rec.startedAt ? Date.parse(rec.startedAt) : Number.NaN
+          if (Number.isFinite(parsedTs) && nowMs - parsedTs < HISTORICAL_ABANDON_MIN_AGE_MS) {
+            return false
+          }
+          return true
+        })
+        if (historicalOnly.length === 0 && selectedTargets.length > 0) {
+          const blocked = selectedTargets[0]!
+          const err = new Error(
+            `${label}未决记录 ${blocked.requestId} 创建不足 24 小时或存在近期在途写锁，批量历史结案已拒绝跳过核验；请等待或先核对平台状态。`
+          ) as Error & { code?: string; details?: Record<string, unknown> }
+          err.code = 'STALE_LOCK_ABANDON_RECENT_REFUSED'
+          err.details = {
+            platform,
+            accountId,
+            requestId: blocked.requestId,
+            startedAt: blocked.startedAt,
+            hasSubmission: blocked.hasSubmission
+          }
+          throw err
+        }
+        selectedTargets = historicalOnly
+      } else {
+        const blockedRecent = selectedTargets.find((rec) => isRecordRecentInFlight(rec))
+        if (blockedRecent) {
+          const err = new Error(
+            `${label}请求 ${blockedRecent.requestId} 为 24 小时内近期在途写锁或已提交记录，严禁直接按历史旧账 abandoned-no-retry 结案；请先执行只读对账或核实平台聊天记录。`
+          ) as Error & { code?: string; details?: Record<string, unknown> }
+          err.code = 'STALE_LOCK_ABANDON_RECENT_REFUSED'
+          err.details = {
+            platform,
+            accountId,
+            requestId: blockedRecent.requestId,
+            startedAt: blockedRecent.startedAt,
+            hasSubmission: blockedRecent.hasSubmission
+          }
+          throw err
+        }
+      }
+
+      if (selectedTargets.length === 0) {
+        const refreshed = await refreshStatusAfterClear()
+        return {
+          action: 'no_stale_lock',
+          cleared: false,
+          refusedAutoClear: false,
+          needsConfirmation: refreshed.remainingUnresolvedMeta.unresolvedCount > 0,
+          reasonCode: 'NO_MATCHING_UNRESOLVED_REQUESTS',
+          message: `${label}未找到匹配指定条件的待结案历史未决记录。`,
+          platform,
+          accountId,
+          lock: lockSummary,
+          confirmDisposition,
+          unresolvedCount: refreshed.remainingUnresolvedMeta.unresolvedCount,
+          oldestUnresolvedAt: refreshed.remainingUnresolvedMeta.oldestUnresolvedAt,
+          newestUnresolvedAt: refreshed.remainingUnresolvedMeta.newestUnresolvedAt,
+          unresolvedSummary: refreshed.remainingUnresolvedMeta.unresolvedSummary,
+          hasActiveLockFile: refreshed.remainingHasActiveLockFile,
+          canAbandonHistorical:
+            supportsCliSettle && refreshed.remainingUnresolvedMeta.unresolvedCount > 0,
+          settledRequestIds: [],
+          failedSettlements: [],
+          remainingUnresolvedCount: refreshed.remainingUnresolvedMeta.unresolvedCount,
+          status: refreshed.status
+        }
+      }
+
+      const auditReason = options.reason!.trim()
+      const settledRequestIds: string[] = []
+      const failedSettlements: Array<{
+        requestId: string
+        errorCode: string | null
+        errorMessage: string | null
+      }> = []
+      let lastArchivedPath: string | null = null
+      let lastVerification: Record<string, unknown> | null = null
+
+      for (const rec of selectedTargets) {
+        const auditEvidenceObj: Record<string, unknown> = {
+          source: 'dsh-reconcile-stale-lock',
+          disposition: 'abandoned-no-retry',
+          batchSize: selectedTargets.length,
+          requestId: rec.requestId,
+          operation: rec.operation,
+          pidAlive: false,
+          hasSubmission: rec.hasSubmission,
+          startedAt: rec.startedAt,
+          noRetryConfirmed: true,
+          verifiedAt: new Date(this.now()).toISOString()
+        }
+
+        if (client?.reconcile) {
+          const settleRes = await client.reconcile({
+            requestId: rec.requestId,
+            settle: 'abandoned-no-retry',
+            reason: auditReason,
+            evidence: auditEvidenceObj,
+            execute: true,
+            workspaceDir: slotWorkspace ?? undefined
+          })
+          lastVerification = settleRes.data ?? lastVerification
+          if (!settleRes.ok) {
+            failedSettlements.push({
+              requestId: rec.requestId,
+              errorCode: settleRes.errorCode ?? 'RECONCILE_SETTLE_FAILED',
+              errorMessage: settleRes.errorMessage ?? null
+            })
+            continue
+          }
+        }
+
+        settledRequestIds.push(rec.requestId)
+        if (rec.lock) {
+          const archived = await archiveLockFileToResolved(rec.lock.lockPath, {
+            requestId: rec.requestId,
+            operation: rec.operation,
+            pid: rec.lock.pid,
+            pidAlive: rec.lock.pidAlive,
+            hasSubmission: rec.hasSubmission,
+            reason: `${auditReason} [abandoned_no_retry:requestId=${rec.requestId}]`,
+            archivedBy: 'dsh-confirmed-settle:abandoned-no-retry'
+          })
+          if (archived) lastArchivedPath = archived
+        }
+      }
+
+      const refreshed = await refreshStatusAfterClear()
+      const remainingCount = refreshed.remainingUnresolvedMeta.unresolvedCount
+      const allCleared =
+        !refreshed.hasMoreLocks &&
+        failedSettlements.length === 0 &&
+        settledRequestIds.length > 0
+
+      if (settledRequestIds.length === 0 && failedSettlements.length > 0) {
+        const firstFail = failedSettlements[0]!
+        return {
+          action: 'settle_failed',
+          cleared: false,
+          refusedAutoClear: false,
+          needsConfirmation: true,
+          reasonCode: firstFail.errorCode || 'RECONCILE_SETTLE_FAILED',
+          confirmDisposition,
+          message:
+            firstFail.errorMessage ||
+            `${label}执行历史旧账归档结案（--settle abandoned-no-retry）未成功，未删除任何未决记录或锁文件。`,
+          platform,
+          accountId,
+          lock: lockSummary,
+          reconcileOk: false,
+          reconcileErrorCode: firstFail.errorCode,
+          reconcileErrorMessage: firstFail.errorMessage,
+          verification: lastVerification,
+          unresolvedCount: remainingCount,
+          oldestUnresolvedAt: refreshed.remainingUnresolvedMeta.oldestUnresolvedAt,
+          newestUnresolvedAt: refreshed.remainingUnresolvedMeta.newestUnresolvedAt,
+          unresolvedSummary: refreshed.remainingUnresolvedMeta.unresolvedSummary,
+          hasActiveLockFile: refreshed.remainingHasActiveLockFile,
+          canAbandonHistorical: supportsCliSettle && remainingCount > 0,
+          settledRequestIds,
+          failedSettlements,
+          remainingUnresolvedCount: remainingCount,
+          status: refreshed.status
+        }
+      }
+
+      const summaryMsg = allCleared
+        ? `${label}已按人工确认将 ${settledRequestIds.length} 条历史未决记录归档结案（abandoned-no-retry，永不重发），写入通道已恢复。`
+        : `${label}已归档结案 ${settledRequestIds.length} 条历史未决记录（abandoned-no-retry，永不重发）${
+            failedSettlements.length > 0 ? `，另有 ${failedSettlements.length} 条失败` : ''
+          }${remainingCount > 0 ? `，当前仍剩余 ${remainingCount} 条未决记录待处理` : ''}。`
+
+      return {
+        action: 'settled_confirmed',
+        cleared: allCleared,
+        refusedAutoClear: false,
+        needsConfirmation: !allCleared,
+        reasonCode:
+          failedSettlements.length > 0
+            ? 'PARTIAL_SETTLED_WITH_ERRORS'
+            : allCleared
+              ? 'CONFIRMED_SETTLED'
+              : 'PARTIAL_SETTLED',
+        confirmDisposition,
+        message: summaryMsg,
+        platform,
+        accountId,
+        lock: lockSummary,
+        canConfirmSettle: false,
+        recommendedDisposition: null,
+        archivedPath: lastArchivedPath,
+        reconcileOk: failedSettlements.length === 0,
+        reconcileErrorCode: failedSettlements[0]?.errorCode ?? null,
+        reconcileErrorMessage: failedSettlements[0]?.errorMessage ?? null,
+        verification: lastVerification,
+        unresolvedCount: remainingCount,
+        oldestUnresolvedAt: refreshed.remainingUnresolvedMeta.oldestUnresolvedAt,
+        newestUnresolvedAt: refreshed.remainingUnresolvedMeta.newestUnresolvedAt,
+        unresolvedSummary: refreshed.remainingUnresolvedMeta.unresolvedSummary,
+        hasActiveLockFile: refreshed.remainingHasActiveLockFile,
+        canAbandonHistorical: supportsCliSettle && remainingCount > 0,
+        settledRequestIds,
+        failedSettlements,
+        remainingUnresolvedCount: remainingCount,
+        status: refreshed.status
+      }
     }
 
     // Redline 3 (Submission Guard): NEVER allow `confirmed-not-sent` when `hasSubmission === true`!
@@ -4674,49 +5277,8 @@ export class ChannelSessionCoordinator {
 
     const client = this.protocolClients.get(slotKey)
 
-    const refreshStatusAfterClear = async (): Promise<ChannelSessionStatus> => {
-      const remaining = await inspectSlotLocksAndIntents(slotDir, {
-        platform,
-        now: this.now,
-        isPidAlive: this.isPidAlive
-      }).catch(() => null)
-      const hasMoreLocks = Boolean(
-        remaining &&
-          (remaining.activePidLocks.length > 0 ||
-            remaining.staleLocks.length > 0 ||
-            remaining.suppressedMarkReadLocks.length > 0 ||
-            remaining.allUnresolvedIntents.length > 0)
-      )
-      const prev = this.getStatus(slotKey)
-      const isLockWarning = Boolean(
-        prev.workspaceWarning &&
-          (prev.workspaceWarning.canReconcileStaleLock ||
-            isWriteLockErrorCode(prev.workspaceWarning.code, prev.workspaceWarning.message))
-      )
-      const isLockIntervention =
-        prev.state === 'intervention_required' &&
-        isWriteLockErrorCode(prev.interventionCode, prev.interventionReason)
-      if (!hasMoreLocks && (isLockWarning || isLockIntervention)) {
-        return this.transition(slotKey, {
-          ...(isLockIntervention
-            ? {
-                state: 'human_gui' as const,
-                interventionKind: null,
-                interventionCode: null,
-                interventionReason: null,
-                officialViewLocked: false,
-                protocolAllowed: false
-              }
-            : {}),
-          ...(isLockWarning ? { workspaceWarning: null } : {})
-        })
-      }
-      return prev
-    }
-
     // Tier C real outbound writes (hasSubmission === true or post-dispatch unknown):
     if (!eligibleForSafeOfflineSettle) {
-      const supportsCliSettle = platform === 'boss'
       const telemetry = formatLockTelemetrySummary({
         operation: targetOperation,
         requestId: targetRequestId,
@@ -4772,14 +5334,20 @@ export class ChannelSessionCoordinator {
           ? `只读对账已核实未发出（历史记录 ${parsedProof.historyCount ?? 0} 条，无外发提交记录且原进程已退出），请点击「已核实未发出，确认结算并解锁」完成二步结算。`
           : parsedProof.confirmed === true
             ? '只读对账检测到该消息实际已发出，严禁按“未发出”清锁，请勿重复发送。'
-            : '已仅执行只读对账（reconcile），请根据平台核验结果确认后处理。'
+            : canAbandonHistorical
+              ? '已仅执行只读核验；若确认均为历史旧账，可在下方勾选确认后点击「历史旧账归档结案（永不重发）」。'
+              : '已仅执行只读对账（reconcile），请根据平台核验结果确认后处理。'
+        const leadMessage =
+          !hasActiveLockFile && unresolvedMeta.unresolvedCount > 0
+            ? `${label}存在 ${unresolvedMeta.unresolvedCount} 条历史未决写入记录（当前无活跃写锁；首个 ${telemetry}），严禁自动清理以防重复发送；${confirmHint}`
+            : `${label}检测到真实写操作残留（${telemetry}），严禁自动清锁以防重复发送；${confirmHint}`
         return {
           action: 'read_only_reconcile_only',
           cleared: false,
           refusedAutoClear: true,
           needsConfirmation: true,
           reasonCode,
-          message: `${label}检测到真实写操作残留（${telemetry}），严禁自动清锁以防重复发送；${confirmHint}`,
+          message: leadMessage,
           platform,
           accountId,
           lock: lockSummary,
@@ -4792,6 +5360,13 @@ export class ChannelSessionCoordinator {
           reconcileErrorCode: readOnlyRes?.errorCode ?? null,
           reconcileErrorMessage: readOnlyRes?.errorMessage ?? null,
           verification: readOnlyRes?.data ?? null,
+          unresolvedCount: unresolvedMeta.unresolvedCount,
+          oldestUnresolvedAt: unresolvedMeta.oldestUnresolvedAt,
+          newestUnresolvedAt: unresolvedMeta.newestUnresolvedAt,
+          unresolvedSummary: unresolvedMeta.unresolvedSummary,
+          hasActiveLockFile,
+          canAbandonHistorical,
+          remainingUnresolvedCount: unresolvedMeta.unresolvedCount,
           status: this.getStatus(slotKey)
         }
       }
@@ -4822,6 +5397,13 @@ export class ChannelSessionCoordinator {
           reconcileErrorCode: readOnlyRes?.errorCode ?? null,
           reconcileErrorMessage: readOnlyRes?.errorMessage ?? null,
           verification: readOnlyRes?.data ?? null,
+          unresolvedCount: unresolvedMeta.unresolvedCount,
+          oldestUnresolvedAt: unresolvedMeta.oldestUnresolvedAt,
+          newestUnresolvedAt: unresolvedMeta.newestUnresolvedAt,
+          unresolvedSummary: unresolvedMeta.unresolvedSummary,
+          hasActiveLockFile,
+          canAbandonHistorical: false,
+          remainingUnresolvedCount: unresolvedMeta.unresolvedCount,
           status: this.getStatus(slotKey)
         }
       }
@@ -4918,6 +5500,13 @@ export class ChannelSessionCoordinator {
             reconcileErrorCode: settleRes.errorCode,
             reconcileErrorMessage: settleRes.errorMessage,
             verification: settleRes.data,
+            unresolvedCount: unresolvedMeta.unresolvedCount,
+            oldestUnresolvedAt: unresolvedMeta.oldestUnresolvedAt,
+            newestUnresolvedAt: unresolvedMeta.newestUnresolvedAt,
+            unresolvedSummary: unresolvedMeta.unresolvedSummary,
+            hasActiveLockFile,
+            canAbandonHistorical,
+            remainingUnresolvedCount: unresolvedMeta.unresolvedCount,
             status: this.getStatus(slotKey)
           }
         }
@@ -4936,12 +5525,12 @@ export class ChannelSessionCoordinator {
         })
       }
 
-      const status = await refreshStatusAfterClear()
+      const refreshed = await refreshStatusAfterClear()
       return {
         action: 'settled_confirmed',
         cleared: true,
         refusedAutoClear: false,
-        needsConfirmation: false,
+        needsConfirmation: refreshed.remainingUnresolvedMeta.unresolvedCount > 0,
         reasonCode: 'CONFIRMED_SETTLED',
         confirmDisposition,
         message: `${label}已按人工核实结果（${confirmDisposition}）完成可审计结算并解除残留写锁（${telemetry}），写入通道已恢复。`,
@@ -4960,7 +5549,16 @@ export class ChannelSessionCoordinator {
         archivedPath,
         reconcileOk: settleRes?.ok ?? true,
         verification: settleRes?.data ?? readOnlyRes?.data ?? null,
-        status
+        unresolvedCount: refreshed.remainingUnresolvedMeta.unresolvedCount,
+        oldestUnresolvedAt: refreshed.remainingUnresolvedMeta.oldestUnresolvedAt,
+        newestUnresolvedAt: refreshed.remainingUnresolvedMeta.newestUnresolvedAt,
+        unresolvedSummary: refreshed.remainingUnresolvedMeta.unresolvedSummary,
+        hasActiveLockFile: refreshed.remainingHasActiveLockFile,
+        canAbandonHistorical:
+          supportsCliSettle && refreshed.remainingUnresolvedMeta.unresolvedCount > 0,
+        settledRequestIds: targetRequestId ? [targetRequestId] : [],
+        remainingUnresolvedCount: refreshed.remainingUnresolvedMeta.unresolvedCount,
+        status: refreshed.status
       }
     }
 
@@ -5025,7 +5623,7 @@ export class ChannelSessionCoordinator {
       })
     }
 
-    const status = await refreshStatusAfterClear()
+    const refreshed = await refreshStatusAfterClear()
 
     return {
       action: 'settled_offline',
@@ -5040,7 +5638,13 @@ export class ChannelSessionCoordinator {
       archivedPath,
       reconcileOk: reconcileRes?.ok ?? true,
       verification: reconcileRes?.data ?? null,
-      status
+      unresolvedCount: refreshed.remainingUnresolvedMeta.unresolvedCount,
+      oldestUnresolvedAt: refreshed.remainingUnresolvedMeta.oldestUnresolvedAt,
+      newestUnresolvedAt: refreshed.remainingUnresolvedMeta.newestUnresolvedAt,
+      unresolvedSummary: refreshed.remainingUnresolvedMeta.unresolvedSummary,
+      hasActiveLockFile: refreshed.remainingHasActiveLockFile,
+      remainingUnresolvedCount: refreshed.remainingUnresolvedMeta.unresolvedCount,
+      status: refreshed.status
     }
   }
 

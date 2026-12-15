@@ -101,7 +101,8 @@ export async function runRecruitingDiagnostics(
     const wsErrorMessage = workspaceReady?.errorMessage || liepinWarning?.message || null
     const wsRemediation = workspaceReady?.remediation || liepinWarning?.remediation
     const liepinStaleLock = liepinLocks?.staleLocks[0] ?? null
-    const liepinUnresolved = liepinLocks?.unresolvedIntents[0] ?? null
+    const liepinUnresolvedList = liepinLocks?.unresolvedIntents ?? []
+    const liepinUnresolved = liepinUnresolvedList[0] ?? null
 
     const liepinDiagStatus: DiagnosticItem['status'] =
       liepinStatus.state === 'intervention_required' ||
@@ -119,7 +120,7 @@ export async function runRecruitingDiagnostics(
       liepinStaleLock
         ? `检测到残留写锁（${formatLockTelemetrySummary(liepinStaleLock)}）`
         : liepinUnresolved
-          ? `存在未决写入请求（操作=${liepinUnresolved.operation || '未知'}，requestId=${liepinUnresolved.requestId}）`
+          ? `存在 ${liepinUnresolvedList.length} 条历史未决写入记录（当前无活跃写锁；首个操作=${liepinUnresolved.operation || '未知'}，requestId=${liepinUnresolved.requestId}）`
           : liepinStop
             ? `存在平台安全暂停记录（${liepinStop.summary}）`
             : liepinStatus.state === 'intervention_required'
@@ -167,7 +168,8 @@ export async function runRecruitingDiagnostics(
       ])
 
       const staleLock = lockInspection?.staleLocks[0] ?? null
-      const unresolvedIntent = lockInspection?.unresolvedIntents[0] ?? null
+      const unresolvedIntentsList = lockInspection?.unresolvedIntents ?? []
+      const unresolvedIntent = unresolvedIntentsList[0] ?? null
       const doctorIssues = doctorRes?.data?.issues ?? []
       const lockOrStopDoctorIssue =
         doctorIssues.find(
@@ -200,8 +202,8 @@ export async function runRecruitingDiagnostics(
           id: platform,
           label: `${label}会话与写锁状态`,
           status: 'fail',
-          summary: `存在未决写入请求（操作=${unresolvedIntent.operation || '未知'}，requestId=${unresolvedIntent.requestId}，hasSubmission=${unresolvedIntent.hasSubmission}）`,
-          remediation: `只读诊断不会清除未决记录；请前往左侧「${label}」页点击「核对并安全清理残留锁」执行只读 reconcile 对账。`
+          summary: `存在 ${unresolvedIntentsList.length} 条历史未决写入记录（当前无活跃写锁；首个操作=${unresolvedIntent.operation || '未知'}，requestId=${unresolvedIntent.requestId}，hasSubmission=${unresolvedIntent.hasSubmission}）`,
+          remediation: `只读诊断不会清除未决记录；请前往左侧「${label}」页点击「核对历史未决记录」查看清单并执行受控结案。`
         }
       }
 

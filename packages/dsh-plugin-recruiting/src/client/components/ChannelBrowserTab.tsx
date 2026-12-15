@@ -1323,10 +1323,15 @@ export function ChannelBrowserTab({
   const [lockReconcileResults, setLockReconcileResults] = useState<
     Record<string, ChannelReconcileStaleLockResult | null>
   >({})
+  const [abandonHistoricalConfirmedBySlot, setAbandonHistoricalConfirmedBySlot] = useState<
+    Record<string, boolean>
+  >({})
 
   const handleReconcileStaleLock = async (confirmOptions?: {
     confirmDisposition?: StaleLockConfirmDisposition
     requestId?: string
+    requestIds?: string[]
+    settleAllHistorical?: boolean
     reason?: string
   }) => {
     if (reconcilingLock || modeSwitching || !apiClient.reconcileStaleLock) return
@@ -1336,6 +1341,10 @@ export function ChannelBrowserTab({
       const res = await apiClient.reconcileStaleLock(activePlatform, {
         ...(activeAccountId !== DEFAULT_ACCOUNT_SLOT_ID ? { accountId: activeAccountId } : {}),
         ...(confirmOptions?.requestId ? { requestId: confirmOptions.requestId } : {}),
+        ...(confirmOptions?.requestIds && confirmOptions.requestIds.length > 0
+          ? { requestIds: confirmOptions.requestIds }
+          : {}),
+        ...(confirmOptions?.settleAllHistorical ? { settleAllHistorical: true } : {}),
         ...(confirmOptions?.confirmDisposition
           ? { confirmDisposition: confirmOptions.confirmDisposition }
           : {}),
@@ -1351,6 +1360,12 @@ export function ChannelBrowserTab({
         ...prev,
         [activeSlotKey]: res.cleared ? null : res
       }))
+      if (res.cleared || (res.settledRequestIds && res.settledRequestIds.length > 0)) {
+        setAbandonHistoricalConfirmedBySlot((prev) => ({
+          ...prev,
+          [activeSlotKey]: false
+        }))
+      }
     } catch (err) {
       setActionError((err as Error).message || '核对残留写锁失败，请稍后重试')
     } finally {
@@ -2107,6 +2122,11 @@ export function ChannelBrowserTab({
             /WRITE_LOCK_PRESENT|UNRESOLVED_REQUESTS|UNRESOLVED_REQUEST_INTENT|ACCOUNT_LOCK_PRESENT|ACCOUNT_LOCK_UNRESOLVED|ACCOUNT_ACTION_UNRESOLVED|STALE_WRITE_LOCK|EXTERNAL_ACTION_UNKNOWN/i.test(
               warn.code
             ))
+        const isHistoryOnlyUnresolved =
+          isWriteLockWarning &&
+          warn.hasActiveLockFile === false &&
+          (warn.unresolvedCount ?? 0) > 0
+        const warnUnresolvedList = warn.unresolvedSummary ?? []
         return (
           <div
             data-testid={
@@ -2142,13 +2162,41 @@ export function ChannelBrowserTab({
                         }安全暂停保护（已暂停自动访问${
                           hasMultipleSlotsOnActivePlatform ? '，不影响同平台其他账号运行' : ''
                         }）`
-                      : isWriteLockWarning
+                      : isHistoryOnlyUnresolved
                         ? `${activeDescriptor.label}${
                             hasMultipleSlotsOnActivePlatform ? ` · ${activeSlotDisplayName}` : ''
-                          }写锁保护提示（${warn.code}）`
-                        : `工作区配置提示（${warn.code}）`}
+                          }存在 ${warn.unresolvedCount} 条历史未决写入记录（当前无活跃写锁）`
+                        : isWriteLockWarning
+                          ? `${activeDescriptor.label}${
+                              hasMultipleSlotsOnActivePlatform ? ` · ${activeSlotDisplayName}` : ''
+                            }写锁保护提示（${warn.code}）`
+                          : `工作区配置提示（${warn.code}）`}
                 </div>
                 <div>{warn.message}</div>
+                {isWriteLockWarning && warnUnresolvedList.length > 0 && (
+                  <div
+                    data-testid={`${activePlatform}-unresolved-history-summary`}
+                    className="mt-1 flex flex-wrap items-center gap-1.5 text-[10.5px]"
+                  >
+                    {warnUnresolvedList.slice(0, 8).map((item) => {
+                      const day = item.startedAt ? item.startedAt.slice(0, 10) : '日期未知'
+                      return (
+                        <span
+                          key={item.requestId}
+                          className="rounded border border-status-warning-border/70 bg-bg-canvas/80 px-1.5 py-0.5 font-mono text-text-primary"
+                        >
+                          {item.requestId} · {item.operation || 'write'} · {day} · hasSubmission=
+                          {String(item.hasSubmission)}
+                        </span>
+                      )
+                    })}
+                    {(warn.unresolvedCount ?? warnUnresolvedList.length) > 8 && (
+                      <span className="text-text-muted">
+                        +{(warn.unresolvedCount ?? warnUnresolvedList.length) - 8} 条更多
+                      </span>
+                    )}
+                  </div>
+                )}
                 {upstreamChips.length > 0 && (
                   <div
                     data-testid={`${activePlatform}-upstream-risk-details`}
@@ -2227,7 +2275,15 @@ export function ChannelBrowserTab({
                 className="inline-flex h-[28px] shrink-0 items-center gap-1.5 rounded-md bg-action-primary-bg px-3 text-[11.5px] font-medium text-action-primary-text hover:bg-action-primary-hover disabled:opacity-50"
               >
                 <RefreshCw className={`h-3 w-3 ${reconcilingLock ? 'animate-spin' : ''}`} />
-                <span>{reconcilingLock ? '正在核对残留锁…' : '核对并安全清理残留锁'}</span>
+                <span>
+                  {reconcilingLock
+                    ? isHistoryOnlyUnresolved
+                      ? '正在核对历史记录…'
+                      : '正在核对残留锁…'
+                    : isHistoryOnlyUnresolved
+                      ? '核对历史未决记录'
+                      : '核对并安全清理残留锁'}
+                </span>
               </button>
             )}
           </div>
@@ -2259,12 +2315,25 @@ export function ChannelBrowserTab({
               recResult?.canConfirmSettle &&
               recResult?.recommendedDisposition === 'confirmed-sent'
           )
+          const recSummary =
+            recResult?.unresolvedSummary ?? activeStatus?.workspaceWarning?.unresolvedSummary ?? []
+          const recUnresolvedCount = recResult?.unresolvedCount ?? recSummary.length
+          const canAbandonHistorical = Boolean(
+            recResult &&
+              !recResult.cleared &&
+              recResult.needsConfirmation &&
+              recResult.canAbandonHistorical &&
+              recUnresolvedCount >= 1 &&
+              recResult.lock?.pidAlive !== true
+          )
+          const abandonConfirmed = Boolean(abandonHistoricalConfirmedBySlot[activeSlotKey])
           const isAmbiguousFallback = Boolean(
             recResult &&
               !recResult.cleared &&
               recResult.refusedAutoClear &&
               !canConfirmNotSent &&
-              !isConfirmedSent
+              !isConfirmedSent &&
+              !canAbandonHistorical
           )
           return (
             <div
@@ -2277,6 +2346,33 @@ export function ChannelBrowserTab({
                   <div className="break-words text-text-primary">
                     {lockReconcileHints[activeSlotKey]}
                   </div>
+                  {recSummary.length > 0 && (
+                    <div
+                      data-testid={`${activePlatform}-reconcile-unresolved-list`}
+                      className="mt-1 space-y-0.5 rounded border border-border-default bg-bg-canvas/70 px-2 py-1 text-[10.5px]"
+                    >
+                      <div className="font-medium text-text-primary">
+                        待处理未决记录清单（共 {recUnresolvedCount} 条）：
+                      </div>
+                      <div className="flex max-h-[84px] flex-wrap gap-1 overflow-y-auto">
+                        {recSummary.slice(0, 12).map((item) => {
+                          const day = item.startedAt ? item.startedAt.slice(0, 10) : '日期未知'
+                          return (
+                            <span
+                              key={item.requestId}
+                              className="rounded border border-border-default px-1.5 py-0.5 font-mono text-text-secondary"
+                            >
+                              {item.requestId} ({item.operation || 'write'} · {day} · hasSubmission=
+                              {String(item.hasSubmission)})
+                            </span>
+                          )
+                        })}
+                        {recUnresolvedCount > 12 && (
+                          <span className="text-text-muted">+{recUnresolvedCount - 12} 条更多</span>
+                        )}
+                      </div>
+                    </div>
+                  )}
                   {canConfirmNotSent && (
                     <div
                       data-testid={`${activePlatform}-reconcile-confirm-evidence`}
@@ -2295,6 +2391,33 @@ export function ChannelBrowserTab({
                       核验依据：平台只读对账已证实该消息实际发出（严禁按“未发出”清锁以防重复联系候选人）。请勿重发。
                     </div>
                   )}
+                  {canAbandonHistorical && (
+                    <div
+                      data-testid={`${activePlatform}-reconcile-abandon-warning`}
+                      className="mt-1 space-y-1 text-[11px] text-status-warning"
+                    >
+                      <div>
+                        历史旧账结案说明：此操作仅离线将所选历史未决记录归档为「已放弃/永不重发（abandoned-no-retry）」并保留审计记录，不会向平台发包，也绝不会重试旧操作。
+                      </div>
+                      <label className="flex cursor-pointer items-center gap-1.5 font-medium text-text-primary">
+                        <input
+                          type="checkbox"
+                          data-testid={`${activePlatform}-abandon-historical-confirm-checkbox`}
+                          checked={abandonConfirmed}
+                          onChange={(e) =>
+                            setAbandonHistoricalConfirmedBySlot((prev) => ({
+                              ...prev,
+                              [activeSlotKey]: e.target.checked
+                            }))
+                          }
+                          className="h-3.5 w-3.5 rounded border-status-warning-border accent-action-primary-bg"
+                        />
+                        <span>
+                          我已核对以上 {recUnresolvedCount} 条记录均为历史旧账，确认归档结案且永不重发
+                        </span>
+                      </label>
+                    </div>
+                  )}
                   {isAmbiguousFallback && (
                     <div
                       data-testid={`${activePlatform}-reconcile-ambiguous-notice`}
@@ -2305,7 +2428,7 @@ export function ChannelBrowserTab({
                   )}
                 </div>
               </div>
-              <div className="flex shrink-0 items-center gap-2">
+              <div className="flex shrink-0 flex-wrap items-center gap-2">
                 {canConfirmNotSent && apiClient.reconcileStaleLock && (
                   <button
                     type="button"
@@ -2343,6 +2466,38 @@ export function ChannelBrowserTab({
                     <Check className="h-3 w-3" />
                     <span>
                       {reconcilingLock ? '正在归档结案…' : '已核实已发出，归档结案（不重发）'}
+                    </span>
+                  </button>
+                )}
+                {canAbandonHistorical && apiClient.reconcileStaleLock && (
+                  <button
+                    type="button"
+                    data-testid={`${activePlatform}-confirm-settle-abandoned-btn`}
+                    disabled={reconcilingLock || modeSwitching || !abandonConfirmed}
+                    onClick={() =>
+                      void handleReconcileStaleLock({
+                        confirmDisposition: 'abandoned_no_retry',
+                        ...(recSummary.length > 0
+                          ? { requestIds: recSummary.map((item) => item.requestId) }
+                          : reqId
+                            ? { requestId: reqId }
+                            : {}),
+                        ...(recUnresolvedCount > 1 ? { settleAllHistorical: true } : {}),
+                        reason:
+                          recUnresolvedCount > 1
+                            ? `HR 在 DSH 确认以上 ${recUnresolvedCount} 条历史未决记录均为旧账，批量归档结案且永不重发`
+                            : 'HR 在 DSH 确认该历史未决记录为旧账，归档结案且永不重发'
+                      })
+                    }
+                    className="inline-flex h-[26px] shrink-0 items-center gap-1 rounded-md border border-status-warning-border bg-status-warning-bg px-2.5 text-[11.5px] font-medium text-text-primary hover:bg-bg-hover disabled:opacity-50"
+                  >
+                    <Check className="h-3 w-3" />
+                    <span>
+                      {reconcilingLock
+                        ? '正在归档历史旧账…'
+                        : recUnresolvedCount > 1
+                          ? `历史旧账归档结案（共 ${recUnresolvedCount} 条，永不重发）`
+                          : '历史旧账归档结案（永不重发）'}
                     </span>
                   </button>
                 )}

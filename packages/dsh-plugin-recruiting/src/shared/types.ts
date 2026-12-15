@@ -121,6 +121,15 @@ export interface ChannelUpstreamErrorDetails {
   isSafetyCooldown?: boolean | null
 }
 
+export interface UnresolvedRequestSummaryItem {
+  requestId: string
+  operation: string | null
+  startedAt: string | null
+  finishedAt?: string | null
+  hasSubmission: boolean
+  status: string | null
+}
+
 export interface ChannelWorkspaceWarning {
   code: string
   message: string
@@ -137,12 +146,20 @@ export interface ChannelWorkspaceWarning {
   lockRequestId?: string | null
   lockPidAlive?: boolean | null
   lockHasSubmission?: boolean | null
+  unresolvedCount?: number
+  oldestUnresolvedAt?: string | null
+  newestUnresolvedAt?: string | null
+  unresolvedSummary?: UnresolvedRequestSummaryItem[]
+  hasActiveLockFile?: boolean
 }
 
 export type StaleLockConfirmDisposition =
   | 'confirmed-not-sent'
   | 'confirmed-sent'
   | 'abandoned-no-retry'
+  | 'confirmed_not_sent'
+  | 'confirmed_sent'
+  | 'abandoned_no_retry'
 
 export interface ChannelReconcileStaleLockEvidence {
   requestId: string | null
@@ -191,6 +208,19 @@ export interface ChannelReconcileStaleLockResult {
   reconcileErrorCode?: string | null
   reconcileErrorMessage?: string | null
   verification?: Record<string, unknown> | null
+  unresolvedCount?: number
+  oldestUnresolvedAt?: string | null
+  newestUnresolvedAt?: string | null
+  unresolvedSummary?: UnresolvedRequestSummaryItem[]
+  hasActiveLockFile?: boolean
+  canAbandonHistorical?: boolean
+  settledRequestIds?: string[]
+  failedSettlements?: Array<{
+    requestId: string
+    errorCode: string | null
+    errorMessage: string | null
+  }>
+  remainingUnresolvedCount?: number
   status: ChannelSessionStatus
 }
 

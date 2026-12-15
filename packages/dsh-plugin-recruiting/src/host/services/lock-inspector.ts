@@ -1,7 +1,7 @@
 import type fsSync from 'node:fs'
 import fs from 'node:fs/promises'
 import path from 'node:path'
-import type { PlatformId } from '../../shared/types.js'
+import type { PlatformId, UnresolvedRequestSummaryItem } from '../../shared/types.js'
 
 export const HEX64_DIR_RE = /^[a-f0-9]{64}$/i
 const HEX64_LOCK_PREFIX_RE = /^([a-f0-9]{12})[a-f0-9]{52}(\..+)$/i
@@ -60,6 +60,8 @@ export interface InspectedUnresolvedIntent {
   requestId: string
   operation: string | null
   status: string | null
+  startedAt: string | null
+  finishedAt: string | null
   hasSubmission: boolean
   definitiveNoEffect: boolean
   idempotentMarkRead: boolean
@@ -528,6 +530,8 @@ export async function inspectSlotLocksAndIntents(
             requestId,
             operation,
             status,
+            startedAt: sanitizeIsoTimestamp(intent.startedAt ?? intent.createdAt ?? intent.at),
+            finishedAt: sanitizeIsoTimestamp(intent.finishedAt ?? intent.updatedAt),
             hasSubmission: status.toLowerCase() !== 'prepared' && !idempotentMarkRead,
             definitiveNoEffect: intent.definitiveNoEffect === true,
             idempotentMarkRead
@@ -565,6 +569,8 @@ export async function inspectSlotLocksAndIntents(
           requestId,
           operation,
           status,
+          startedAt: sanitizeIsoTimestamp(intent.startedAt ?? intent.createdAt ?? intent.at),
+          finishedAt: sanitizeIsoTimestamp(intent.finishedAt ?? intent.updatedAt),
           hasSubmission:
             intent.hasSubmission === true ||
             (status.toLowerCase() !== 'prepared' && !idempotentMarkRead),
@@ -627,6 +633,10 @@ export async function inspectSlotLocksAndIntents(
           requestId,
           operation,
           status,
+          startedAt: sanitizeIsoTimestamp(intent.startedAt ?? intent.createdAt ?? intent.at),
+          finishedAt: sanitizeIsoTimestamp(
+            receipt?.finishedAt ?? receipt?.updatedAt ?? intent.finishedAt
+          ),
           hasSubmission,
           definitiveNoEffect,
           idempotentMarkRead
@@ -636,6 +646,17 @@ export async function inspectSlotLocksAndIntents(
       // Non-fatal
     }
   }
+
+  allUnresolvedIntents.sort((a, b) => {
+    const ta = a.startedAt ?? a.finishedAt ?? ''
+    const tb = b.startedAt ?? b.finishedAt ?? ''
+    if (ta !== tb) {
+      if (!ta) return 1
+      if (!tb) return -1
+      return ta.localeCompare(tb)
+    }
+    return a.requestId.localeCompare(b.requestId)
+  })
 
   const unresolvedIntents = allUnresolvedIntents.filter((i) => !i.idempotentMarkRead)
 
@@ -691,6 +712,47 @@ export async function inspectSlotLocksAndIntents(
     activePidLocks,
     unresolvedIntents,
     allUnresolvedIntents
+  }
+}
+
+export function summarizeUnresolvedIntents(
+  intents: ReadonlyArray<InspectedUnresolvedIntent>,
+  maxItems = 50
+): {
+  unresolvedCount: number
+  oldestUnresolvedAt: string | null
+  newestUnresolvedAt: string | null
+  unresolvedSummary: UnresolvedRequestSummaryItem[]
+} {
+  if (!intents || intents.length === 0) {
+    return {
+      unresolvedCount: 0,
+      oldestUnresolvedAt: null,
+      newestUnresolvedAt: null,
+      unresolvedSummary: []
+    }
+  }
+  const timestamps = intents
+    .map((item) => item.startedAt ?? item.finishedAt)
+    .filter((ts): ts is string => Boolean(ts))
+    .sort()
+  const oldestUnresolvedAt = timestamps[0] ?? null
+  const newestUnresolvedAt = timestamps[timestamps.length - 1] ?? null
+  const unresolvedSummary: UnresolvedRequestSummaryItem[] = intents
+    .slice(0, Math.max(1, maxItems))
+    .map((item) => ({
+      requestId: item.requestId,
+      operation: item.operation,
+      startedAt: item.startedAt,
+      ...(item.finishedAt ? { finishedAt: item.finishedAt } : {}),
+      hasSubmission: item.hasSubmission,
+      status: item.status
+    }))
+  return {
+    unresolvedCount: intents.length,
+    oldestUnresolvedAt,
+    newestUnresolvedAt,
+    unresolvedSummary
   }
 }
 
