@@ -85,7 +85,7 @@ export interface SlotLockInspectionResult {
 
 export function isIdempotentReadStateOperation(op?: string | null): boolean {
   if (!op) return false
-  return IDEMPOTENT_READ_STATE_OPERATIONS.has(op.trim().toLowerCase())
+  return IDEMPOTENT_READ_STATE_OPERATIONS.has(op.trim().toLowerCase().replace(/_/g, '-'))
 }
 
 export function isPacingMutexLockFilename(name: string): boolean {
@@ -174,6 +174,108 @@ function sanitizeIsoTimestamp(value: unknown): string | null {
   return trimmed
 }
 
+export interface BossReceiptFileStatus {
+  present: boolean
+  unreadable: boolean
+  data: Record<string, unknown> | null
+}
+
+export interface BossJournalReceiptClassification {
+  terminal: boolean
+  unresolved: boolean
+  state: string
+}
+
+/**
+ * Single source of truth in DSH for classifying BOSS write-journal receipts,
+ * aligned 1:1 with `classifyJournalReceipt` in `recruiting-skills/packages/boss/scripts/journal.mjs`.
+ */
+export function classifyBossJournalReceipt(
+  receiptInfo: BossReceiptFileStatus | null | undefined,
+  options: { operation?: string | null } = {}
+): BossJournalReceiptClassification {
+  const operation = typeof options.operation === 'string' ? options.operation.trim() : null
+  if (isIdempotentReadStateOperation(operation)) {
+    return { terminal: true, unresolved: false, state: 'idempotent-mark-read' }
+  }
+  if (!receiptInfo?.present) {
+    return { terminal: false, unresolved: true, state: 'missing-receipt' }
+  }
+  const data = receiptInfo.data
+  if (receiptInfo.unreadable || !data || typeof data !== 'object' || Array.isArray(data)) {
+    return { terminal: false, unresolved: true, state: 'unreadable-receipt' }
+  }
+  const outcome = typeof data.outcome === 'string' ? data.outcome.trim() : ''
+  if (outcome === 'blocked') {
+    return { terminal: true, unresolved: false, state: 'blocked' }
+  }
+  if (outcome === 'accepted' && data.businessOk === true && data.platformAccepted === true) {
+    return { terminal: true, unresolved: false, state: 'accepted-unverified' }
+  }
+  if (
+    (outcome === 'failure' || outcome === 'failed') &&
+    data.platformAccepted !== true &&
+    (data.definitiveNoEffect === true ||
+      data.reconciled === true ||
+      data.platformAccepted === false)
+  ) {
+    return { terminal: true, unresolved: false, state: 'failure-no-effect' }
+  }
+  if (outcome === 'unknown') {
+    // Legacy receipts poisoned by non-fatal session read failures after effect confirmation.
+    if (
+      data.effectConfirmed === true &&
+      data.businessOk === true &&
+      data.platformAccepted === true
+    ) {
+      return { terminal: true, unresolved: false, state: 'confirmed' }
+    }
+    // Legacy platform-accepted + business-ok receipts where only post-submit readback lagged
+    // (keep submission-checkpoint-failed and send-message strictly guarded as unresolved).
+    const effectEvidence =
+      data.effectEvidence &&
+      typeof data.effectEvidence === 'object' &&
+      !Array.isArray(data.effectEvidence)
+        ? (data.effectEvidence as Record<string, unknown>)
+        : null
+    const effectEvidenceKind =
+      typeof effectEvidence?.kind === 'string' ? effectEvidence.kind.trim() : null
+    if (
+      data.businessOk === true &&
+      data.platformAccepted === true &&
+      effectEvidenceKind !== 'submission-checkpoint-failed' &&
+      operation?.toLowerCase() !== 'send-message'
+    ) {
+      return { terminal: true, unresolved: false, state: 'accepted-unverified' }
+    }
+    return { terminal: false, unresolved: true, state: 'unknown' }
+  }
+  if (data.effectConfirmed === false) {
+    return { terminal: false, unresolved: true, state: 'unknown' }
+  }
+  return { terminal: true, unresolved: false, state: outcome || 'confirmed' }
+}
+
+async function readReceiptFileStatus(filePath: string): Promise<BossReceiptFileStatus> {
+  try {
+    const stat = await fs.lstat(filePath)
+    if (stat.isSymbolicLink() || !stat.isFile()) {
+      return { present: true, unreadable: true, data: null }
+    }
+    const raw = await fs.readFile(filePath, 'utf8')
+    const parsed = JSON.parse(raw) as unknown
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      return { present: true, unreadable: false, data: parsed as Record<string, unknown> }
+    }
+    return { present: true, unreadable: true, data: null }
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException)?.code === 'ENOENT') {
+      return { present: false, unreadable: false, data: null }
+    }
+    return { present: true, unreadable: true, data: null }
+  }
+}
+
 async function readJsonSafe(filePath: string): Promise<Record<string, unknown> | null> {
   try {
     const stat = await fs.lstat(filePath)
@@ -239,10 +341,26 @@ function parseLockContent(raw: string): {
 const UNRESOLVED_INTENT_STATUSES = new Set([
   'prepared',
   'dispatching',
+  'pending',
   'unknown',
   'submitted',
   'submitted_or_unknown'
 ])
+
+const ZHILIAN_AUXILIARY_REQUEST_SUFFIXES = [
+  '.lock.reconciled.json',
+  '.lock.failed.json',
+  '.mark-read-intent.json'
+] as const
+
+function isZhilianAuxiliaryRequestFile(filename: string): boolean {
+  if (!filename.endsWith('.json')) return true
+  if (ZHILIAN_AUXILIARY_REQUEST_SUFFIXES.some((suffix) => filename.endsWith(suffix))) {
+    return true
+  }
+  if (/\.search-card-/.test(filename)) return true
+  return false
+}
 
 export async function inspectSlotLocksAndIntents(
   dir: string,
@@ -366,7 +484,6 @@ export async function inspectSlotLocksAndIntents(
   }
 
   const locks: InspectedLockRecord[] = []
-  const matchedIntentRequestIds = new Set<string>()
 
   for (const target of discoveredLocks) {
     try {
@@ -402,7 +519,6 @@ export async function inspectSlotLocksAndIntents(
       let intentStatus: string | null = null
 
       if (requestId) {
-        matchedIntentRequestIds.add(requestId)
         // 1. Inspect BOSS-style sibling <requestId>.intent.json / .submission.json / .receipt.json
         const intentObj = await readJsonSafe(path.join(target.lockDir, `${requestId}.intent.json`))
         if (intentObj) {
@@ -550,7 +666,13 @@ export async function inspectSlotLocksAndIntents(
     if (!rStat.isSymbolicLink() && rStat.isDirectory()) {
       const rEntries = await fs.readdir(requestsDir, { withFileTypes: true })
       for (const entry of rEntries) {
-        if (entry.isSymbolicLink() || !entry.isFile() || !entry.name.endsWith('.json')) continue
+        if (
+          entry.isSymbolicLink() ||
+          !entry.isFile() ||
+          isZhilianAuxiliaryRequestFile(entry.name)
+        ) {
+          continue
+        }
         const reqPath = path.join(requestsDir, entry.name)
         const intent = await readJsonSafe(reqPath)
         if (!intent) continue
@@ -583,7 +705,8 @@ export async function inspectSlotLocksAndIntents(
     // Non-fatal
   }
 
-  // 3. BOSS <64-hex>/*.intent.json unresolved journal entries (even if lock file was absent)
+  // 3. BOSS <64-hex>/*.intent.json unresolved journal entries (even if lock file was absent),
+  //    classified 1:1 with `recruiting-skills/packages/boss/scripts/journal.mjs#classifyJournalReceipt`.
   for (const subdir of hexSubdirs) {
     try {
       const subEntries = await fs.readdir(subdir.fullPath, { withFileTypes: true })
@@ -594,37 +717,31 @@ export async function inspectSlotLocksAndIntents(
         const requestId = sanitizeSafeToken(entry.name.replace(/\.intent\.json$/i, ''))
         if (!requestId || seenIntentIds.has(requestId)) continue
         const intentPath = path.join(subdir.fullPath, entry.name)
-        const intent = await readJsonSafe(intentPath)
-        if (!intent) continue
-        const receipt = await readJsonSafe(path.join(subdir.fullPath, `${requestId}.receipt.json`))
-        const receiptOutcome = sanitizeSafeToken(receipt?.outcome ?? receipt?.status)
-        const definitiveNoEffect =
-          receipt?.definitiveNoEffect === true || intent.definitiveNoEffect === true
-        // Skip terminal receipts (succeeded / blocked / failure with definitiveNoEffect / settled)
-        if (
-          receipt &&
-          receiptOutcome &&
-          receiptOutcome.toLowerCase() !== 'unknown' &&
-          receiptOutcome.toLowerCase() !== 'submitted' &&
-          receiptOutcome.toLowerCase() !== 'dispatching' &&
-          receiptOutcome.toLowerCase() !== 'prepared'
-        ) {
-          continue
-        }
-        if (receipt && definitiveNoEffect) continue
+        const intent = (await readJsonSafe(intentPath)) ?? {}
+        const receiptInfo = await readReceiptFileStatus(
+          path.join(subdir.fullPath, `${requestId}.receipt.json`)
+        )
+        const receipt = receiptInfo.data
         const operation = sanitizeSafeToken(
           intent.operation ?? intent.action ?? receipt?.operation
         )
+        const classification = classifyBossJournalReceipt(receiptInfo, { operation })
+        if (!classification.unresolved) {
+          continue
+        }
         const idempotentMarkRead = isIdempotentReadStateOperation(operation)
+        const receiptOutcome = sanitizeSafeToken(receipt?.outcome ?? receipt?.status)
+        const definitiveNoEffect =
+          receipt?.definitiveNoEffect === true || intent.definitiveNoEffect === true
         const hasSubmission =
           (await fileExistsNonSymlink(path.join(subdir.fullPath, `${requestId}.submission.json`))) ||
           receipt?.hasSubmission === true ||
           receipt?.submissionRecorded === true
-        const status = sanitizeSafeToken(receiptOutcome ?? intent.status) ?? (receipt ? 'unknown' : 'prepared')
-        // Only record as unresolved if there is an unknown receipt OR a matching lock OR an orphaned pre-receipt intent
-        if (!receipt && !matchedIntentRequestIds.has(requestId) && status !== 'prepared') {
-          continue
-        }
+        const status = !receiptInfo.present
+          ? (sanitizeSafeToken(intent.status) ?? 'prepared')
+          : receiptInfo.unreadable || !receipt
+            ? 'unreadable-receipt'
+            : (sanitizeSafeToken(receiptOutcome ?? classification.state) ?? 'unknown')
         seenIntentIds.add(requestId)
         allUnresolvedIntents.push({
           sourcePath: intentPath,
