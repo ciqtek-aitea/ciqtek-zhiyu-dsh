@@ -9,6 +9,10 @@ import {
 import { CaptureBatchStore } from './services/capture-batch-store.js'
 import { AutoZhiyuPushService } from './services/auto-zhiyu-push-service.js'
 import { BeisenWorkflowService } from './services/beisen-service.js'
+import {
+  BotVisibilityReconciler,
+  type BotVisibilityReconcilerOptions
+} from './services/bot-visibility-reconciler.js'
 import { DingTalkHmService } from './services/dingtalk-hm-service.js'
 import {
   ChannelSessionCoordinator,
@@ -68,6 +72,7 @@ export * from './services/cli-runtime-manager.js'
 export * from './services/commission-isolation.js'
 export * from './services/commission-runtime.js'
 export * from './services/beisen-service.js'
+export * from './services/bot-visibility-reconciler.js'
 export * from './services/beisen-offer-protocol-service.js'
 export * from './services/mobile-relay-service.js'
 export * from './services/incident-reporter.js'
@@ -111,6 +116,8 @@ export interface CreateRecruitingHostPluginOptions {
   incidentReporterOptions?: Partial<Omit<IncidentReporterOptions, 'configStore'>>
   /** Optional overrides for `SpecialistBlockerWatcher` (e.g. custom botsCacheDir/deliver callback in tests). */
   blockerWatcherOptions?: Partial<Omit<SpecialistBlockerWatcherOptions, 'configStore'>>
+  /** Optional overrides for `BotVisibilityReconciler` (e.g. custom botsJsonPath in tests). */
+  botVisibilityOptions?: Partial<Omit<BotVisibilityReconcilerOptions, 'configStore'>>
   /** Optional handover cooldown override (`[minMs, maxMs]`, defaults to `[5000, 10000]` in production). */
   handoverCooldownRangeMs?: readonly [number, number]
   /** Optional post-clear risk-hold cooldown override (`[minMs, maxMs]`, defaults to `[15000, 30000]`). */
@@ -137,6 +144,7 @@ export interface RecruitingHostPlugin {
   readonly mobileRelayService: MobileRelayService
   readonly incidentReporter: IncidentReporter
   readonly blockerWatcher: SpecialistBlockerWatcher
+  readonly botVisibilityReconciler: BotVisibilityReconciler
   readonly mobileBridge: RecruitingMobileBridge
   readonly coordinator: ChannelSessionCoordinator
   readonly zhiyuClient: ZhiyuClient
@@ -192,6 +200,8 @@ export function createRecruitingHostPlugin(
     sessionFilePath: options.liepinSessionPath ?? defaults.liepinSessionPath,
     platformSessionPaths: effectivePlatformSessionPaths,
     minReadIntervalMs: options.minReadIntervalMs ?? 0,
+    isPlatformDisabled: (platform) => configStore.isPlatformDisabledSync(platform),
+    getDisabledPlatforms: () => configStore.getDisabledPlatformsSync(),
     executor: options.cliExecutor
   })
 
@@ -209,6 +219,8 @@ export function createRecruitingHostPlugin(
     postClearCooldownRangeMs: options.postClearCooldownRangeMs,
     disconnectPartitionConnections: options.disconnectPartitionConnections,
     sleep: options.sleep,
+    isPlatformDisabled: (platform) => configStore.isPlatformDisabledSync(platform),
+    getDisabledPlatforms: () => configStore.getDisabledPlatformsSync(),
     onPlatformSessionPathUpdated: (platform, sessionPath) => {
       cliRunner.setPlatformSessionPath(platform, sessionPath)
     },
@@ -271,6 +283,11 @@ export function createRecruitingHostPlugin(
     getSessionController: options.getSessionController,
     isCommissionSession: (sid) => commissionRuntimeManager.getDomainResolver().isCommissionSession(sid),
     ...(options.blockerWatcherOptions ?? {})
+  })
+
+  const botVisibilityReconciler = new BotVisibilityReconciler({
+    configStore,
+    ...(options.botVisibilityOptions ?? {})
   })
 
   cliRunner.setExecutionObserver(({ platform, subcommand, result, isAutoMarkRead }) => {
@@ -372,6 +389,7 @@ export function createRecruitingHostPlugin(
     mobileRelayService,
     incidentReporter,
     blockerWatcher,
+    botVisibilityReconciler,
     diagnosticsExecutor: options.cliExecutor
   })
 
@@ -403,6 +421,7 @@ export function createRecruitingHostPlugin(
     mobileRelayService,
     incidentReporter,
     blockerWatcher,
+    botVisibilityReconciler,
     mobileBridge,
     coordinator,
     zhiyuClient,

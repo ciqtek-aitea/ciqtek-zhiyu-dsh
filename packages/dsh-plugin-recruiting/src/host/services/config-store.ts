@@ -7,10 +7,12 @@ import {
   DEFAULT_ACCOUNT_SLOT_ID,
   MAX_CHANNEL_ACCOUNT_SLOTS,
   buildChannelSlotPartition,
+  getEnabledPlatforms,
   isValidSecondaryAccountSlotId,
   makeChannelSlotKey,
   nextSecondaryAccountSlotId,
-  normalizeChannelAccountSlots
+  normalizeChannelAccountSlots,
+  normalizeDisabledPlatforms
 } from '../../shared/channels.js'
 import {
   channelAccountsConfigMapSchema,
@@ -131,6 +133,8 @@ export class ConfigStore {
   private readonly roundListeners = new Set<RoundChangeListener>()
   private readonly configListeners = new Set<ConfigChangeListener>()
   private cachedDispatcherSummaryOnly = true
+  private cachedDisabledPlatforms: PlatformId[] = []
+  private cachedAutoOpenBotsOnStartup = true
 
   constructor(options: ConfigStoreOptions = {}) {
     if (
@@ -169,13 +173,35 @@ export class ConfigStore {
       if (typeof parsed.dispatcherSummaryOnly === 'boolean') {
         this.cachedDispatcherSummaryOnly = parsed.dispatcherSummaryOnly
       }
+      if (Array.isArray(parsed.disabledPlatforms)) {
+        this.cachedDisabledPlatforms = normalizeDisabledPlatforms(parsed.disabledPlatforms)
+      }
+      if (typeof parsed.autoOpenBotsOnStartup === 'boolean') {
+        this.cachedAutoOpenBotsOnStartup = parsed.autoOpenBotsOnStartup
+      }
     } catch {
-      // Keep default `true` when config file does not exist yet
+      // Keep defaults (`true` / `[]` / `true`) when config file does not exist yet
     }
   }
 
   getDispatcherSummaryOnlySync(): boolean {
     return this.cachedDispatcherSummaryOnly
+  }
+
+  getDisabledPlatformsSync(): PlatformId[] {
+    return [...this.cachedDisabledPlatforms]
+  }
+
+  getEnabledPlatformsSync(): PlatformId[] {
+    return getEnabledPlatforms(this.cachedDisabledPlatforms)
+  }
+
+  isPlatformDisabledSync(platform: PlatformId): boolean {
+    return this.cachedDisabledPlatforms.includes(platform)
+  }
+
+  getAutoOpenBotsOnStartupSync(): boolean {
+    return this.cachedAutoOpenBotsOnStartup
   }
 
   onConfigChange(listener: ConfigChangeListener): () => void {
@@ -243,7 +269,9 @@ export class ConfigStore {
       deviceName: hostname,
       liepinSessionPath: this.defaultLiepinSessionPath,
       dispatcherSummaryOnly: true,
-      blockerDesktopNotify: true
+      blockerDesktopNotify: true,
+      disabledPlatforms: [],
+      autoOpenBotsOnStartup: true
     }
   }
 
@@ -290,6 +318,13 @@ export class ConfigStore {
           typeof parsed.blockerDesktopNotify === 'boolean'
             ? parsed.blockerDesktopNotify
             : defaults.blockerDesktopNotify,
+        disabledPlatforms: Array.isArray(parsed.disabledPlatforms)
+          ? normalizeDisabledPlatforms(parsed.disabledPlatforms)
+          : [],
+        autoOpenBotsOnStartup:
+          typeof parsed.autoOpenBotsOnStartup === 'boolean'
+            ? parsed.autoOpenBotsOnStartup
+            : defaults.autoOpenBotsOnStartup,
         ...(parsed.channelAccounts !== undefined
           ? {
               channelAccounts: channelAccountsConfigMapSchema.safeParse(parsed.channelAccounts)
@@ -303,6 +338,8 @@ export class ConfigStore {
       }
       const validated = recruitingPluginConfigSchema.parse(merged)
       this.cachedDispatcherSummaryOnly = validated.dispatcherSummaryOnly
+      this.cachedDisabledPlatforms = normalizeDisabledPlatforms(validated.disabledPlatforms)
+      this.cachedAutoOpenBotsOnStartup = validated.autoOpenBotsOnStartup
       return validated
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
@@ -317,10 +354,14 @@ export class ConfigStore {
   async saveConfig(config: RecruitingPluginConfig): Promise<RecruitingPluginConfig> {
     const validated = recruitingPluginConfigSchema.parse({
       ...config,
+      disabledPlatforms: normalizeDisabledPlatforms(config.disabledPlatforms),
+      autoOpenBotsOnStartup: config.autoOpenBotsOnStartup !== false,
       attachmentPolicy: 'original-attachment-only'
     })
     await atomicWriteJson0600(this.getConfigPath(), validated)
     this.cachedDispatcherSummaryOnly = validated.dispatcherSummaryOnly
+    this.cachedDisabledPlatforms = normalizeDisabledPlatforms(validated.disabledPlatforms)
+    this.cachedAutoOpenBotsOnStartup = validated.autoOpenBotsOnStartup
     this.emitConfigChange(validated)
     return validated
   }

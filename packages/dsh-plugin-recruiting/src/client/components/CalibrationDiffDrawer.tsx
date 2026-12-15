@@ -17,6 +17,7 @@ import {
   Trash2,
   X
 } from 'lucide-react'
+import { normalizeDisabledPlatforms } from '../../shared/channels.js'
 import type {
   AvailableJobOption,
   CalibrationFeedbackItem,
@@ -60,6 +61,7 @@ const PLATFORM_META_BY_ID = Object.fromEntries(
 
 export interface CalibrationDiffDrawerProps {
   open: boolean
+  disabledPlatforms?: readonly PlatformId[]
   initialTab?: 'master' | 'diff' | 'history'
   initialPlatformFilter?: PlatformFilterValue
   initialAccountId?: string | null
@@ -111,6 +113,7 @@ function formatDateTime(iso: string | null | undefined): string {
 
 export function CalibrationDiffDrawer({
   open,
+  disabledPlatforms = [],
   initialTab = 'master',
   initialPlatformFilter = 'all',
   initialAccountId = null,
@@ -616,9 +619,16 @@ export function CalibrationDiffDrawer({
     }
   }
 
+  const disabledPlatformSet = new Set<PlatformId>(normalizeDisabledPlatforms(disabledPlatforms))
+  const enabledCalibrationPlatforms = CALIBRATION_PLATFORMS.filter(
+    (p) => !disabledPlatformSet.has(p.id)
+  )
+  const visibleCalibrationPlatforms =
+    enabledCalibrationPlatforms.length > 0 ? enabledCalibrationPlatforms : CALIBRATION_PLATFORMS
+
   const filterOptions: Array<{ id: PlatformFilterValue; label: string; count: number }> = [
     { id: 'all', label: '全部', count: platformCounts.all },
-    ...CALIBRATION_PLATFORMS.map((p) => ({
+    ...visibleCalibrationPlatforms.map((p) => ({
       id: p.id as PlatformFilterValue,
       label: p.label,
       count: platformCounts[p.id]
@@ -1114,17 +1124,21 @@ export function CalibrationDiffDrawer({
                         ) : (
                           <ChevronRight className="h-3.5 w-3.5" />
                         )}
-                        <span>四平台极简检索关键词覆盖（可选，留空即继承主画像）</span>
+                        <span>
+                          {visibleCalibrationPlatforms.length === CALIBRATION_PLATFORMS.length
+                            ? '四平台极简检索关键词覆盖（可选，留空即继承主画像）'
+                            : '各平台极简检索关键词覆盖（可选，留空即继承主画像）'}
+                        </span>
                       </span>
                       <span className="text-[11px] text-text-muted">
                         已配置{' '}
-                        {CALIBRATION_PLATFORMS.filter((p) => (currentPlatformKeywords[p.id]?.length ?? 0) > 0).length}
-                        /4 平台
+                        {visibleCalibrationPlatforms.filter((p) => (currentPlatformKeywords[p.id]?.length ?? 0) > 0).length}
+                        /{visibleCalibrationPlatforms.length} 平台
                       </span>
                     </button>
                     {keywordsOpen && (
                       <div className="grid grid-cols-1 gap-2.5 border-t border-border-subtle p-3 md:grid-cols-2">
-                        {CALIBRATION_PLATFORMS.map(({ id, label, badge, fullLabel }) => {
+                        {visibleCalibrationPlatforms.map(({ id, label, badge, fullLabel }) => {
                           const platState = !addingManual
                             ? selectedEntry?.platformStatus[id]
                             : undefined

@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
+import { getEnabledPlatforms, normalizeDisabledPlatforms } from '../../shared/channels.js'
 import type {
   AvailableJobOption,
   CandidateDecision,
@@ -228,6 +229,22 @@ export function RecruitingReviewTab({
   // 4-Item Diagnostics Drawer
   const [diagOpen, setDiagOpen] = useState(false)
   const [diagnostics, setDiagnostics] = useState<DiagnosticReport | null>(null)
+  const [disabledPlatforms, setDisabledPlatforms] = useState<PlatformId[]>([])
+  const firstEnabledPlatform: PlatformId = getEnabledPlatforms(disabledPlatforms)[0] ?? 'boss'
+
+  useEffect(() => {
+    let active = true
+    void apiClient
+      .getPreferences?.()
+      .then((prefs) => {
+        if (!active) return
+        setDisabledPlatforms(normalizeDisabledPlatforms(prefs?.disabledPlatforms))
+      })
+      .catch(() => undefined)
+    return () => {
+      active = false
+    }
+  }, [apiClient])
   const [diagLoading, setDiagLoading] = useState(false)
 
   // Job Prompts (4-platform)
@@ -1412,6 +1429,8 @@ export function RecruitingReviewTab({
         <ReviewWorkbench
           candidates={displayedCandidates}
           batches={effectiveBatches}
+          defaultPlatform={firstEnabledPlatform}
+          disabledPlatforms={disabledPlatforms}
           activeBatchScope={activeBatchScope}
           onChangeBatchScope={setActiveBatchScope}
           activeCandidateBatchId={activeCandidateBatchId}
@@ -1565,7 +1584,7 @@ export function RecruitingReviewTab({
       <UnknownReconcileModal
         open={Boolean(reconcileCandidate)}
         candidate={reconcileCandidate}
-        platform={reconcileCandidate?.platform ?? 'liepin'}
+        platform={reconcileCandidate?.platform ?? firstEnabledPlatform}
         onRunReconcile={handleRunReconcile}
         onOpenBatch={(batchId) => onOpenZhiyuBatch?.(batchId)}
         onClose={() => {
@@ -1595,6 +1614,7 @@ export function RecruitingReviewTab({
 
       <CalibrationDiffDrawer
         open={jobPromptsModalOpen}
+        disabledPlatforms={disabledPlatforms}
         initialTab={jobPromptsInitialTab}
         initialPlatformFilter={jobPromptsInitialPlatform}
         initialAccountId={jobPromptsInitialAccountId}

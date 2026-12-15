@@ -45,6 +45,7 @@ import {
 import {
   formatCrossPlatformMatchByLabels
 } from '../../shared/dedup-semantics.js'
+import { normalizeDisabledPlatforms } from '../../shared/channels.js'
 import type {
   ArchivedOriginalResume,
   CandidateDecision,
@@ -112,6 +113,7 @@ export interface ReviewWorkbenchProps {
   round?: ReviewRoundFile | null
   candidates?: ReviewCandidate[]
   defaultPlatform?: PlatformId
+  disabledPlatforms?: readonly PlatformId[]
   isDemoMode?: boolean
   loading?: boolean
   fullTextMatchedUids?: ReadonlySet<string> | null
@@ -301,6 +303,7 @@ export function ReviewWorkbench({
   round = null,
   candidates: directCandidates,
   defaultPlatform = 'liepin',
+  disabledPlatforms = [],
   isDemoMode,
   loading = false,
   fullTextMatchedUids = null,
@@ -479,6 +482,36 @@ export function ReviewWorkbench({
     if (rawBatchScope === 'all') return 'all'
     return effectiveBatches.some((b) => b.batchId === rawBatchScope) ? rawBatchScope : 'all'
   }, [rawBatchScope, effectiveBatches])
+
+  const visiblePlatformFilterOptions = useMemo(() => {
+    const disabledSet = new Set<PlatformId>(normalizeDisabledPlatforms(disabledPlatforms))
+    const platformsPresentInData = new Set<PlatformId>()
+    for (const c of candidates) {
+      if (c.platform) platformsPresentInData.add(c.platform)
+    }
+    for (const b of effectiveBatches) {
+      if (b.platform) platformsPresentInData.add(b.platform)
+    }
+    const allOptions: ReadonlyArray<readonly ['all' | PlatformId, string]> = [
+      ['all', '全部'],
+      ['liepin', '猎聘'],
+      ['boss', 'BOSS'],
+      ['zhilian', '智联'],
+      ['51job', '51job']
+    ]
+    return allOptions.filter(
+      ([pid]) => pid === 'all' || !disabledSet.has(pid) || platformsPresentInData.has(pid)
+    )
+  }, [disabledPlatforms, candidates, effectiveBatches])
+
+  useEffect(() => {
+    if (
+      filters.platform !== 'all' &&
+      !visiblePlatformFilterOptions.some(([pid]) => pid === filters.platform)
+    ) {
+      setFilters((f) => ({ ...f, platform: 'all', accountId: 'all' }))
+    }
+  }, [filters.platform, visiblePlatformFilterOptions])
 
   const totalUniqueCandidateCount = useMemo(
     () => countUniqueCandidatesInBatches(effectiveBatches),
@@ -1780,17 +1813,9 @@ export function ReviewWorkbench({
                   </button>
                 </div>
 
-                {/* Row 2: 4-Platform Light Segmented Strip */}
+                {/* Row 2: Platform Light Segmented Strip */}
                 <div className="er-platform-strip" role="group" aria-label="按渠道筛选">
-                  {(
-                    [
-                      ['all', '全部'],
-                      ['liepin', '猎聘'],
-                      ['boss', 'BOSS'],
-                      ['zhilian', '智联'],
-                      ['51job', '51job']
-                    ] as const
-                  ).map(([pid, label]) => (
+                  {visiblePlatformFilterOptions.map(([pid, label]) => (
                     <button
                       key={pid}
                       type="button"

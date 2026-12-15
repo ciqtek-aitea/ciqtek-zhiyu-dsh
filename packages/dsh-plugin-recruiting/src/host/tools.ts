@@ -6,6 +6,10 @@ import {
   isVisibleInCalibrationWorkbench
 } from '../shared/calibration-semantics.js'
 import {
+  PLATFORM_DISABLED_ON_DEVICE_CODE,
+  formatPlatformDisabledMessage
+} from '../shared/channels.js'
+import {
   channelAcceptAttachmentInputSchema,
   inferSourcingChannelFromIdentifier,
   jobContextSchema,
@@ -2033,6 +2037,20 @@ export function createRecruitingToolRegistry(
     candidateHints?: ReadonlyArray<string | null | undefined>
     isWriteAction: boolean
   }): Promise<ResolvedAccountInfo> => {
+    if (configStore.isPlatformDisabledSync(opts.platform)) {
+      const reason = formatPlatformDisabledMessage(
+        opts.platform,
+        configStore.getDisabledPlatformsSync()
+      )
+      throw new PreExecuteGuardBlockedError({
+        allowed: false,
+        code: PLATFORM_DISABLED_ON_DEVICE_CODE,
+        reason,
+        remediation: reason,
+        acquiredLock: false,
+        platform: opts.platform
+      })
+    }
     const { slots, views } = await buildPlatformSlotViews(opts.platform)
     const syncedJobs =
       opts.jobId || opts.jobTitle
@@ -2136,9 +2154,23 @@ export function createRecruitingToolRegistry(
     readOnly: true,
     inputSchema: channelAccountsInputSchema,
     execute: async (input) => {
+      if (input.platform && configStore.isPlatformDisabledSync(input.platform)) {
+        const reason = formatPlatformDisabledMessage(
+          input.platform,
+          configStore.getDisabledPlatformsSync()
+        )
+        throw new PreExecuteGuardBlockedError({
+          allowed: false,
+          code: PLATFORM_DISABLED_ON_DEVICE_CODE,
+          reason,
+          remediation: reason,
+          acquiredLock: false,
+          platform: input.platform
+        })
+      }
       const targetPlatforms: readonly PlatformId[] = input.platform
         ? [input.platform]
-        : ALL_PLATFORMS_ORDER
+        : ALL_PLATFORMS_ORDER.filter((p) => !configStore.isPlatformDisabledSync(p))
       const byPlatform: Partial<Record<PlatformId, ChannelAccountSlotStatusView[]>> = {}
       const slots: ChannelAccountSlotStatusView[] = []
       for (const plat of targetPlatforms) {

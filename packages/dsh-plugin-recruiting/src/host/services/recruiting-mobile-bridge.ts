@@ -400,7 +400,9 @@ export class RecruitingMobileBridge {
           jsonOk({
             ok: true,
             bridgeVersion: BRIDGE_VERSION,
-            features: [...BRIDGE_FEATURES]
+            features: [...BRIDGE_FEATURES],
+            disabledPlatforms: this.configStore.getDisabledPlatformsSync(),
+            enabledPlatforms: this.configStore.getEnabledPlatformsSync()
           })
         )
         return

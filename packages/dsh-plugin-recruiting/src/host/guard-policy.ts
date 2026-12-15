@@ -2,7 +2,14 @@ import { AsyncLocalStorage } from 'node:async_hooks'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
-import { DEFAULT_ACCOUNT_SLOT_ID } from '../shared/channels.js'
+import {
+  DEFAULT_ACCOUNT_SLOT_ID,
+  PLATFORM_DISABLED_ON_DEVICE_CODE,
+  formatPlatformDisabledMessage,
+  isKnownPlatformId,
+  normalizeDisabledPlatforms,
+  resolvePlatformFromBotHandle
+} from '../shared/channels.js'
 import type { ChannelSlotKey, PlatformId, PreExecuteGuardDecision } from '../shared/types.js'
 import type { ChannelSessionCoordinator } from './services/channel-coordinator.js'
 import type { CliExecutionResult } from './services/node-cli-runner.js'
@@ -1011,6 +1018,84 @@ export function extractLiepinGreetExecuteTarget(
     candidateRef: res.candidateRef,
     ...(res.parseError ? { parseError: res.parseError } : {})
   }
+}
+
+export function evaluateDisabledPlatformGuard(
+  toolName: string,
+  args: Record<string, unknown> | unknown,
+  disabledPlatforms: readonly PlatformId[] | null | undefined
+): PreExecuteGuardDecision | null {
+  const normalizedDisabled = normalizeDisabledPlatforms(disabledPlatforms)
+  if (normalizedDisabled.length === 0) return null
+  const disabledSet = new Set<PlatformId>(normalizedDisabled)
+  const cleanToolName = (toolName || '').trim()
+  const argObj =
+    args && typeof args === 'object' && !Array.isArray(args)
+      ? (args as Record<string, unknown>)
+      : undefined
+
+  const buildDenied = (platform: PlatformId): PreExecuteGuardDecision => {
+    const reason = formatPlatformDisabledMessage(platform, normalizedDisabled)
+    return {
+      allowed: false,
+      code: PLATFORM_DISABLED_ON_DEVICE_CODE,
+      reason,
+      remediation: reason,
+      acquiredLock: false,
+      platform
+    }
+  }
+
+  // 1. Legacy Liepin tools (`recruit_liepin_*`)
+  if (/^recruit_liepin_/i.test(cleanToolName) && disabledSet.has('liepin')) {
+    return buildDenied('liepin')
+  }
+
+  // 2. Unified 4-platform tools (`recruit_channel_*`)
+  if (/^recruit_channel_/i.test(cleanToolName)) {
+    const rawPlat =
+      typeof argObj?.platform === 'string' ? argObj.platform.trim().toLowerCase() : ''
+    if (isKnownPlatformId(rawPlat) && disabledSet.has(rawPlat)) {
+      return buildDenied(rawPlat)
+    }
+  }
+
+  // 3. Inter-bot delegation (`bot_send_message`)
+  if (cleanToolName === 'bot_send_message' && argObj) {
+    const targetPlatform = resolvePlatformFromBotHandle(
+      typeof argObj.to === 'string' ? argObj.to : undefined
+    )
+    if (targetPlatform && disabledSet.has(targetPlatform)) {
+      return buildDenied(targetPlatform)
+    }
+  }
+
+  // 4. Recurring/timed task scheduling (`bot_schedule`)
+  if (cleanToolName === 'bot_schedule' && argObj) {
+    const candidates = [argObj.bot, argObj.handle, argObj.to, argObj.target]
+    for (const candidate of candidates) {
+      if (typeof candidate !== 'string') continue
+      const targetPlatform = resolvePlatformFromBotHandle(candidate)
+      if (targetPlatform && disabledSet.has(targetPlatform)) {
+        return buildDenied(targetPlatform)
+      }
+    }
+  }
+
+  // 5. Shell / bash invocations targeting a disabled platform CLI
+  if (isShellLikeTool(cleanToolName)) {
+    const argStrings: string[] = []
+    collectInspectableStrings(args, argStrings)
+    const joined = argStrings.join('\n')
+    if (joined) {
+      const cliPlatform = detectShellPlatformCliInvocation(cleanToolName, args) ?? matchPlatformCliInText(joined)
+      if (cliPlatform && disabledSet.has(cliPlatform)) {
+        return buildDenied(cliPlatform)
+      }
+    }
+  }
+
+  return null
 }
 
 /**

@@ -757,6 +757,10 @@ export interface RecruitingPluginConfig {
   dispatcherSummaryOnly: boolean
   /** 当 DSH 窗口失焦且存在 @zp 活跃卡点提醒时，是否弹出 macOS 原生系统通知（默认 true） */
   blockerDesktopNotify?: boolean
+  /** 本机按配置隐藏/暂未开放的招聘平台（默认 [] = 四平台全开放） */
+  disabledPlatforms?: PlatformId[]
+  /** 客户端冷启动处于空对话页时，是否自动打开 Bots 统一工作台面板一次（默认 true） */
+  autoOpenBotsOnStartup?: boolean
   /** 四平台多账号槽位配置（缺失时自动无损映射为每平台唯一 default 主槽位） */
   channelAccounts?: ChannelAccountsConfigMap
 }

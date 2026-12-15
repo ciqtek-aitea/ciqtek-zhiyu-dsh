@@ -1,5 +1,6 @@
 import { createElement, useEffect, useState } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
+import { isKnownPlatformId, normalizeDisabledPlatforms } from '../../shared/channels.js'
 import type {
   BeisenDualStatusResponse,
   BeisenPersonalWebStatus,
@@ -886,6 +887,7 @@ export interface OverlayViewState {
   activeView: EmbeddedRecruitingView
   zhiyuBatchId: string | null
   zhiyuBatchNonce?: number
+  disabledPlatforms?: readonly PlatformId[]
 }
 
 export type KeepAliveEmbeddedView = Exclude<EmbeddedRecruitingView, 'none'>
@@ -959,6 +961,9 @@ export function EmbeddedRecruitingSuiteOverlay({
   }, [subscribe])
 
   const active = state.activeView
+  const disabledPlatformSet = new Set<PlatformId>(
+    normalizeDisabledPlatforms(state.disabledPlatforms)
+  )
 
   const renderKeepAliveLayer = (view: KeepAliveEmbeddedView, child: ReturnType<typeof createElement>) => {
     if (!openedViews.has(view)) return null
@@ -1020,17 +1025,18 @@ export function EmbeddedRecruitingSuiteOverlay({
         onAuthStatusChanged: (st) => onZhiyuAuthChanged(st.authenticated)
       })
     ),
-    ...KEEP_ALIVE_PLATFORM_VIEWS.map((platform) =>
-      renderKeepAliveLayer(
-        platform,
-        createElement(ChannelBrowserTab, {
-          apiClient,
-          browserBridge,
-          isActive: active === platform,
-          singlePlatform: platform,
-          onChannelStatusChanged
-        })
-      )
+    ...KEEP_ALIVE_PLATFORM_VIEWS.filter((platform) => !disabledPlatformSet.has(platform)).map(
+      (platform) =>
+        renderKeepAliveLayer(
+          platform,
+          createElement(ChannelBrowserTab, {
+            apiClient,
+            browserBridge,
+            isActive: active === platform,
+            singlePlatform: platform,
+            onChannelStatusChanged
+          })
+        )
     ),
     renderKeepAliveLayer(
       'beisen',
@@ -1166,6 +1172,7 @@ export function installBotsPanelCalibrationBridge(
   let uncalibratedCount = 0
   let totalCandidateCount = 0
   let zhiyuAuthenticated: boolean | null = null
+  let disabledPlatformsList: PlatformId[] = []
   const channelTones = new Map<PlatformId, PlatformDotTone>()
   const channelSlotStatuses = new Map<PlatformId, Map<string, ChannelSessionStatus>>()
   let pollTimer: ReturnType<typeof setInterval> | null = null
@@ -1174,6 +1181,40 @@ export function installBotsPanelCalibrationBridge(
   const emitOverlayState = () => {
     for (const listener of overlayListeners) {
       listener(overlayState)
+    }
+  }
+
+  const applyDisabledPlatformsVisibility = (nextRaw?: readonly PlatformId[] | null) => {
+    if (nextRaw !== undefined) {
+      const normalized = normalizeDisabledPlatforms(nextRaw)
+      const prevKey = disabledPlatformsList.join(',')
+      const nextKey = normalized.join(',')
+      disabledPlatformsList = normalized
+      if (prevKey !== nextKey) {
+        overlayState = {
+          ...overlayState,
+          disabledPlatforms: [...disabledPlatformsList]
+        }
+        emitOverlayState()
+      }
+    }
+    const disabledSet = new Set<PlatformId>(disabledPlatformsList)
+    for (const plat of KEEP_ALIVE_PLATFORM_VIEWS) {
+      const btn = tileButtons.get(plat)
+      if (!btn) continue
+      const isDisabled = disabledSet.has(plat)
+      btn.style.display = isDisabled ? 'none' : ''
+      btn.hidden = isDisabled
+      if (isDisabled) {
+        btn.setAttribute('data-platform-disabled', 'true')
+        btn.setAttribute('aria-hidden', 'true')
+      } else {
+        btn.removeAttribute('data-platform-disabled')
+        btn.removeAttribute('aria-hidden')
+      }
+    }
+    if (isKnownPlatformId(overlayState.activeView) && disabledSet.has(overlayState.activeView)) {
+      setActiveView('none')
     }
   }
 
@@ -1314,6 +1355,10 @@ export function installBotsPanelCalibrationBridge(
         if (typeof prefs?.blockerDesktopNotify === 'boolean' && !blockerNotifySaving) {
           blockerDesktopNotify = prefs.blockerDesktopNotify
           renderBlockerNotifyToggle()
+        }
+        if (Array.isArray(prefs?.disabledPlatforms)) {
+          applyDisabledPlatformsVisibility(prefs.disabledPlatforms)
+          renderBadgeAndDots()
         }
       })
       .catch(() => undefined)
@@ -2482,7 +2527,9 @@ export function installBotsPanelCalibrationBridge(
       setDot('zhiyu', zhiyuAuthenticated ? 'online' : 'offline', zhiyuAuthenticated ? '已授权' : '未授权')
     }
     const unresolvedBlockers = [...activeBlockers.values()].filter((b) => !b.resolvedAt)
+    const disabledSet = new Set<PlatformId>(disabledPlatformsList)
     for (const p of ['liepin', 'boss', 'zhilian', '51job'] as const) {
+      if (disabledSet.has(p)) continue
       const slotMap = channelSlotStatuses.get(p)
       const slotList = slotMap ? [...slotMap.values()] : []
       const platformBlockers = unresolvedBlockers.filter((b) => b.platform === p)
@@ -2570,6 +2617,9 @@ export function installBotsPanelCalibrationBridge(
           .getChannels()
           .then((res) => {
             if (disposed) return
+            if (Array.isArray(res.disabledPlatforms)) {
+              applyDisabledPlatformsVisibility(res.disabledPlatforms)
+            }
             const list =
               Array.isArray(res.slotStatuses) && res.slotStatuses.length > 0
                 ? res.slotStatuses
@@ -2666,6 +2716,9 @@ export function installBotsPanelCalibrationBridge(
   })
 
   const setActiveView = (nextView: EmbeddedRecruitingView, zhiyuBatchId: string | null = null) => {
+    if (isKnownPlatformId(nextView) && disabledPlatformsList.includes(nextView)) {
+      return
+    }
     const normalizedBatchId =
       nextView === 'zhiyu' && typeof zhiyuBatchId === 'string' && zhiyuBatchId.trim().length > 0
         ? zhiyuBatchId.trim()
@@ -2676,7 +2729,8 @@ export function installBotsPanelCalibrationBridge(
     overlayState = {
       activeView: nextView,
       zhiyuBatchId: normalizedBatchId,
-      zhiyuBatchNonce
+      zhiyuBatchNonce,
+      disabledPlatforms: [...disabledPlatformsList]
     }
     const isOpen = nextView !== 'none'
     if (nextView === 'none' || nextView === 'calibration') {
@@ -2897,6 +2951,8 @@ export function installBotsPanelCalibrationBridge(
       nav.append(btn)
       tileButtons.set(spec.view, btn)
     }
+    applyDisabledPlatformsVisibility()
+    refreshSummaryPref()
 
     // 2. Slim collapsible「更多管理」toggle for low-frequency native `@kadaliao/dsh-bots` tiles
     const moreBtn = document.createElement('button')

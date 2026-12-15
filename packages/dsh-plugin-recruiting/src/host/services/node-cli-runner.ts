@@ -6,6 +6,8 @@ import os from 'node:os'
 import path from 'node:path'
 import {
   DEFAULT_ACCOUNT_SLOT_ID,
+  PLATFORM_DISABLED_ON_DEVICE_CODE,
+  formatPlatformDisabledMessage,
   makeChannelSlotKey
 } from '../../shared/channels.js'
 import type {
@@ -625,6 +627,8 @@ export interface NodeCliRunnerOptions {
     slotKey: ChannelSlotKey,
     subcommand: string
   ) => Promise<void> | void
+  isPlatformDisabled?: (platform: PlatformId) => boolean
+  getDisabledPlatforms?: () => readonly PlatformId[]
   now?: () => number
   executor?: CommandExecutor
 }
@@ -3557,6 +3561,8 @@ export class NodeCliRunner {
     slotKey: ChannelSlotKey,
     subcommand: string
   ) => Promise<void> | void
+  private readonly isPlatformDisabledFn?: (platform: PlatformId) => boolean
+  private readonly getDisabledPlatformsFn?: () => readonly PlatformId[]
   private readonly now: () => number
   private readonly executor: CommandExecutor
   private readonly platformQueues = new Map<ChannelSlotKey, Promise<void>>()
@@ -5906,6 +5912,8 @@ export class NodeCliRunner {
     this.sleepFn =
       options.sleep ?? ((ms: number) => new Promise((resolve) => setTimeout(resolve, ms)))
     this.beforeExecuteSlotHook = options.beforeExecuteSlot
+    this.isPlatformDisabledFn = options.isPlatformDisabled
+    this.getDisabledPlatformsFn = options.getDisabledPlatforms
     this.now = options.now ?? (() => Date.now())
   }
 
@@ -9169,6 +9177,39 @@ export class NodeCliRunner {
     const activeSlot = this.resolveActiveSlot(platform)
     const slotKey = activeSlot?.slotKey ?? makeChannelSlotKey(platform, DEFAULT_ACCOUNT_SLOT_ID)
     const isSecondarySlot = Boolean(activeSlot && activeSlot.accountId !== DEFAULT_ACCOUNT_SLOT_ID)
+
+    if (this.isPlatformDisabledFn?.(platform) === true) {
+      const disabledMsg = formatPlatformDisabledMessage(
+        platform,
+        this.getDisabledPlatformsFn?.() ?? [platform]
+      )
+      const signal = classifyPlatformSignal(
+        platform,
+        `${PLATFORM_DISABLED_ON_DEVICE_CODE}: ${disabledMsg}`,
+        3,
+        {
+          ok: false,
+          error: { code: PLATFORM_DISABLED_ON_DEVICE_CODE, message: disabledMsg }
+        }
+      )
+      return {
+        ok: false,
+        exitCode: 3,
+        category: 'workspace_or_config',
+        data: null,
+        errorCode: PLATFORM_DISABLED_ON_DEVICE_CODE,
+        errorMessage: disabledMsg,
+        rawStdout: '',
+        rawStderr: disabledMsg,
+        signal: {
+          ...signal,
+          code: PLATFORM_DISABLED_ON_DEVICE_CODE,
+          chineseReason: disabledMsg
+        },
+        durationMs: 0,
+        subcommand: cliSubcommand
+      }
+    }
 
     // Strict per-(platform, accountId) FIFO serial execution queue to guarantee single-account serialization
     const runTask = async (): Promise<CliExecutionResult<T>> => {

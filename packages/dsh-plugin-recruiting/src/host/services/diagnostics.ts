@@ -1,4 +1,5 @@
 import fs from 'node:fs/promises'
+import { getEnabledPlatforms, normalizeDisabledPlatforms } from '../../shared/channels.js'
 import type { DiagnosticItem, DiagnosticReport, PlatformId } from '../../shared/types.js'
 import {
   inspectPlatformStopFile,
@@ -36,25 +37,28 @@ export interface DiagnosticsDependencies {
   executor?: CommandExecutor
 }
 
-async function detectLiepinCli(
-  cliRunner?: NodeCliRunner
-): Promise<{ ok: boolean; path: string | null; error?: string }> {
+async function detectRecruitingCli(
+  cliRunner: NodeCliRunner | undefined,
+  probePlatform: PlatformId
+): Promise<{ ok: boolean; path: string | null; probePlatform: PlatformId; error?: string }> {
   if (!cliRunner) {
     return {
       ok: false,
       path: null,
-      error: '未配置 recruit-liepin CLI 执行器'
+      probePlatform,
+      error: `未配置 recruit-${probePlatform} CLI 执行器`
     }
   }
-  const entry = await cliRunner.resolveCliEntryPath()
+  const entry = await cliRunner.resolveCliEntryPath(probePlatform)
   try {
     await fs.access(entry)
-    return { ok: true, path: entry }
+    return { ok: true, path: entry, probePlatform }
   } catch {
     return {
       ok: false,
       path: entry,
-      error: `未找到 recruit-liepin 协议 CLI 入口：${entry}`
+      probePlatform,
+      error: `未找到 recruit-${probePlatform} 协议 CLI 入口：${entry}`
     }
   }
 }
@@ -64,76 +68,93 @@ export async function runRecruitingDiagnostics(
 ): Promise<DiagnosticReport> {
   const executor = deps.executor ?? defaultCommandExecutor
   const config = await deps.configStore.getConfig()
+  const disabledPlatforms = new Set<PlatformId>(normalizeDisabledPlatforms(config.disabledPlatforms))
+  const enabledPlatforms = getEnabledPlatforms(config.disabledPlatforms)
+  const cliProbePlatform: PlatformId = enabledPlatforms[0] ?? 'boss'
+  const liepinEnabled = !disabledPlatforms.has('liepin')
+  const enabledOtherPlatforms = OTHER_PLATFORMS.filter((p) => !disabledPlatforms.has(p))
 
   const [nodeCheck, cliCheck, zhiyuAuth] = await Promise.all([
     detectNodeVersion(config.nodeBinaryPath || 'node', executor),
-    detectLiepinCli(deps.cliRunner),
+    detectRecruitingCli(deps.cliRunner, cliProbePlatform),
     deps.zhiyuClient.getAuthStatus(false)
   ])
 
-  const workspaceReady = nodeCheck.ok
-    ? await deps.channelCoordinator
-        .ensureLiepinWorkspaceReady(config.hrWorkspace, { autoBindIfSessionPresent: false })
-        .catch(() => null)
-    : null
-
   const stateRootOverride = deps.channelCoordinator.getPlatformStateRoot()
-  const liepinSlotDir = deps.channelCoordinator.getSlotStateDir('liepin')
-  const [liepinLocks, liepinStop] = await Promise.all([
-    inspectSlotLocksAndIntents(liepinSlotDir, { platform: 'liepin' }).catch(() => null),
-    inspectPlatformStopFile('liepin', stateRootOverride).catch(() => null)
-  ])
 
-  const liepinStatus = deps.channelCoordinator.getStatus('liepin')
-  const liepinWarning = liepinStatus.workspaceWarning
-  const wsErrorMessage = workspaceReady?.errorMessage || liepinWarning?.message || null
-  const wsRemediation = workspaceReady?.remediation || liepinWarning?.remediation
-  const liepinStaleLock = liepinLocks?.staleLocks[0] ?? null
-  const liepinUnresolved = liepinLocks?.unresolvedIntents[0] ?? null
+  let liepinItem: DiagnosticItem | null = null
+  if (liepinEnabled) {
+    const workspaceReady = nodeCheck.ok
+      ? await deps.channelCoordinator
+          .ensureLiepinWorkspaceReady(config.hrWorkspace, { autoBindIfSessionPresent: false })
+          .catch(() => null)
+      : null
 
-  const liepinDiagStatus: DiagnosticItem['status'] =
-    liepinStatus.state === 'intervention_required' ||
-    Boolean(liepinStaleLock) ||
-    Boolean(liepinUnresolved) ||
-    Boolean(liepinStop)
-      ? 'fail'
-      : wsErrorMessage
-        ? 'warn'
-        : liepinStatus.state === 'human_gui' || liepinStatus.state === 'ai_running'
-          ? 'pass'
-          : 'warn'
+    const liepinSlotDir = deps.channelCoordinator.getSlotStateDir('liepin')
+    const [liepinLocks, liepinStop] = await Promise.all([
+      inspectSlotLocksAndIntents(liepinSlotDir, { platform: 'liepin' }).catch(() => null),
+      inspectPlatformStopFile('liepin', stateRootOverride).catch(() => null)
+    ])
 
-  const liepinSummary =
-    liepinStaleLock
-      ? `检测到残留写锁（${formatLockTelemetrySummary(liepinStaleLock)}）`
-      : liepinUnresolved
-        ? `存在未决写入请求（操作=${liepinUnresolved.operation || '未知'}，requestId=${liepinUnresolved.requestId}）`
-        : liepinStop
-          ? `存在平台安全暂停记录（${liepinStop.summary}）`
-          : liepinStatus.state === 'intervention_required'
-            ? liepinStatus.interventionReason || '待人工介入处理风控或掉线'
-            : wsErrorMessage
-              ? `工作区/环境待处理：${wsErrorMessage}`
-              : liepinStatus.state === 'human_gui'
-                ? `已就绪 · 人工模式 (${liepinStatus.accountName || '已登录'})`
-                : liepinStatus.state === 'ai_running'
-                  ? `已就绪 · AI 托管中 (${liepinStatus.accountName || '已登录'})`
-                  : workspaceReady?.configured
-                    ? '工作区已初始化，待在猎聘 Tab 扫码登录并同步'
-                    : '未登录猎聘内置浏览器'
+    const liepinStatus = deps.channelCoordinator.getStatus('liepin')
+    const liepinWarning = liepinStatus.workspaceWarning
+    const wsErrorMessage = workspaceReady?.errorMessage || liepinWarning?.message || null
+    const wsRemediation = workspaceReady?.remediation || liepinWarning?.remediation
+    const liepinStaleLock = liepinLocks?.staleLocks[0] ?? null
+    const liepinUnresolved = liepinLocks?.unresolvedIntents[0] ?? null
 
-  const liepinRemediation =
-    liepinDiagStatus === 'pass'
-      ? undefined
-      : liepinStaleLock || liepinUnresolved
-        ? '只读诊断不会清除写锁；请前往左侧「猎聘」页点击「核对并安全清理残留锁」执行受控核验或只读 reconcile。'
-        : liepinStop
-          ? '请前往左侧「猎聘」页确认官网状态正常后点击「已确认账号正常，解除暂停并重试」。'
-          : wsRemediation ||
-            '请打开右侧「招聘渠道浏览器」猎聘 Tab 完成扫码登录并点击「单向同步登录态」。'
+    const liepinDiagStatus: DiagnosticItem['status'] =
+      liepinStatus.state === 'intervention_required' ||
+      Boolean(liepinStaleLock) ||
+      Boolean(liepinUnresolved) ||
+      Boolean(liepinStop)
+        ? 'fail'
+        : wsErrorMessage
+          ? 'warn'
+          : liepinStatus.state === 'human_gui' || liepinStatus.state === 'ai_running'
+            ? 'pass'
+            : 'warn'
+
+    const liepinSummary =
+      liepinStaleLock
+        ? `检测到残留写锁（${formatLockTelemetrySummary(liepinStaleLock)}）`
+        : liepinUnresolved
+          ? `存在未决写入请求（操作=${liepinUnresolved.operation || '未知'}，requestId=${liepinUnresolved.requestId}）`
+          : liepinStop
+            ? `存在平台安全暂停记录（${liepinStop.summary}）`
+            : liepinStatus.state === 'intervention_required'
+              ? liepinStatus.interventionReason || '待人工介入处理风控或掉线'
+              : wsErrorMessage
+                ? `工作区/环境待处理：${wsErrorMessage}`
+                : liepinStatus.state === 'human_gui'
+                  ? `已就绪 · 人工模式 (${liepinStatus.accountName || '已登录'})`
+                  : liepinStatus.state === 'ai_running'
+                    ? `已就绪 · AI 托管中 (${liepinStatus.accountName || '已登录'})`
+                    : workspaceReady?.configured
+                      ? '工作区已初始化，待在猎聘 Tab 扫码登录并同步'
+                      : '未登录猎聘内置浏览器'
+
+    const liepinRemediation =
+      liepinDiagStatus === 'pass'
+        ? undefined
+        : liepinStaleLock || liepinUnresolved
+          ? '只读诊断不会清除写锁；请前往左侧「猎聘」页点击「核对并安全清理残留锁」执行受控核验或只读 reconcile。'
+          : liepinStop
+            ? '请前往左侧「猎聘」页确认官网状态正常后点击「已确认账号正常，解除暂停并重试」。'
+            : wsRemediation ||
+              '请打开右侧「招聘渠道浏览器」猎聘 Tab 完成扫码登录并点击「单向同步登录态」。'
+
+    liepinItem = {
+      id: 'liepin',
+      label: '猎聘会话与互斥通道',
+      status: liepinDiagStatus,
+      summary: liepinSummary,
+      remediation: liepinRemediation
+    }
+  }
 
   const extraPlatformItems: DiagnosticItem[] = await Promise.all(
-    OTHER_PLATFORMS.map(async (platform): Promise<DiagnosticItem> => {
+    enabledOtherPlatforms.map(async (platform): Promise<DiagnosticItem> => {
       const label = PLATFORM_DIAG_LABELS[platform]
       const status = deps.channelCoordinator.getStatus(platform)
       const slotDir = deps.channelCoordinator.getSlotStateDir(platform)
@@ -269,14 +290,14 @@ export async function runRecruitingDiagnostics(
     },
     {
       id: 'liepin_cli',
-      label: 'recruit-liepin 协议 CLI',
+      label: `recruit-${cliCheck.probePlatform} 协议 CLI`,
       status: cliCheck.ok ? 'pass' : 'fail',
       summary: cliCheck.ok
         ? `已就绪 (${cliCheck.path})`
-        : cliCheck.error || '未检测到 recruit-liepin 协议 CLI',
+        : cliCheck.error || `未检测到 recruit-${cliCheck.probePlatform} 协议 CLI`,
       remediation: cliCheck.ok
         ? undefined
-        : '请确认 recruitingSkillsPath 指向包含 packages/liepin/bin/recruit-liepin.mjs 的目录。'
+        : `请确认 recruitingSkillsPath 指向包含 packages/${cliCheck.probePlatform}/bin/recruit-${cliCheck.probePlatform}.mjs 的目录。`
     },
     {
       id: 'zhiyu',
@@ -289,13 +310,7 @@ export async function runRecruitingDiagnostics(
         ? undefined
         : '请打开「知遇平台」Tab 登录 OneID 后点击「设备码授权」。'
     },
-    {
-      id: 'liepin',
-      label: '猎聘会话与互斥通道',
-      status: liepinDiagStatus,
-      summary: liepinSummary,
-      remediation: liepinRemediation
-    },
+    ...(liepinItem ? [liepinItem] : []),
     ...extraPlatformItems
   ]
 

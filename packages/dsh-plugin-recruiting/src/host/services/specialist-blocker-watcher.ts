@@ -3,6 +3,7 @@ import fsSync from 'node:fs'
 import fs from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
+import { isKnownPlatformId } from '../../shared/channels.js'
 import type {
   BlockerAlertItem,
   BlockerSseEvent,
@@ -85,7 +86,7 @@ const TRANSIENT_TEXT_RE =
   /\b(?:ECONNREFUSED|ECONNRESET|ECONNABORTED|ETIMEDOUT|ESOCKETTIMEDOUT|EPIPE|EAI_AGAIN|ENETDOWN|ENETUNREACH|EHOSTUNREACH|UND_ERR_[A-Z_]+)\b|connection (?:was )?(?:refused|reset|closed|aborted|timed out)|socket hang up|\btimed out\b|\btimeout\b|rate.?limit|too many requests|overloaded|service unavailable|bad gateway|gateway time-?out|internal server error|temporarily unavailable|fetch failed|network error|premature close|\b(?:408|429|500|502|503|504)\b/i
 
 const BENIGN_NON_BLOCKER_CODE_RE =
-  /^(?:BOT_JOB_WRITE_DISABLED|CHANNEL_CONFLICT_ACTIVE_TASK|BEISEN_OFFER_WRITE_HARD_BLOCKED|BEISEN_OFFER_TIER2_CONFIRM_REQUIRED|BEISEN_OFFER_CONFIRM_HASH_MISMATCH|BEISEN_OFFER_APPROVAL_NOT_PASSED|BEISEN_OFFER_SCHOOL_FK_INVALID|BEISEN_OFFER_DELETE_NON_DRAFT_BLOCKED|DISPATCHER_SUMMARY_ONLY_REQUIRES_REPORT_TO_ME|DISPATCHER_DIRECT_REPLY_FORBIDS_REPORT_TO_ME|DINGTALK_HM_ZHIYU_FORBIDDEN|DINGTALK_HM_BEISEN_FORBIDDEN|COMMISSION_CROSS_DOMAIN_FORBIDDEN|STALE_PACING_LOCK_AUTO_RECLAIMABLE|.*_FULL_RESUME_REQUIRED_BEFORE_GREET)$/i
+  /^(?:PLATFORM_DISABLED_ON_DEVICE|BOT_JOB_WRITE_DISABLED|CHANNEL_CONFLICT_ACTIVE_TASK|BEISEN_OFFER_WRITE_HARD_BLOCKED|BEISEN_OFFER_TIER2_CONFIRM_REQUIRED|BEISEN_OFFER_CONFIRM_HASH_MISMATCH|BEISEN_OFFER_APPROVAL_NOT_PASSED|BEISEN_OFFER_SCHOOL_FK_INVALID|BEISEN_OFFER_DELETE_NON_DRAFT_BLOCKED|DISPATCHER_SUMMARY_ONLY_REQUIRES_REPORT_TO_ME|DISPATCHER_DIRECT_REPLY_FORBIDS_REPORT_TO_ME|DINGTALK_HM_ZHIYU_FORBIDDEN|DINGTALK_HM_BEISEN_FORBIDDEN|COMMISSION_CROSS_DOMAIN_FORBIDDEN|STALE_PACING_LOCK_AUTO_RECLAIMABLE|.*_FULL_RESUME_REQUIRED_BEFORE_GREET)$/i
 
 const ACTIONABLE_TOOL_BLOCKER_RE =
   /\b(?:ACCOUNT_ON_HOLD|ACCOUNT_HOLD|ACCOUNT_ACTION_UNRESOLVED|ACCOUNT_LOCK_PRESENT|ACCOUNT_LOCK_UNRESOLVED|WRITE_LOCK_PRESENT|UNRESOLVED_REQUESTS|UNRESOLVED_REQUEST_INTENT|EXTERNAL_ACTION_UNKNOWN|ACCOUNT_DISAMBIGUATION_REQUIRED|PLATFORM_STOPPED|PLATFORM_PAUSED|RISK_VERIFICATION_REQUIRED|PLATFORM_LOGIN_REQUIRED|SESSION_EXPIRED|SESSION_INVALID|BEISEN_WEB_AUTH_EXPIRED|BEISEN_WEB_QUARK_DRIFT|ZHIYU_AUTH_REQUIRED|QUOTA_EXHAUSTED|[A-Z0-9_]+_RISK_BLOCKED|[A-Z0-9_]+_PLATFORM_PAUSED|[A-Z0-9_]+_ACCOUNT_RISK_PAUSED|[A-Z0-9_]+_SESSION_EXPIRED|[A-Z0-9_]+_PAID_REQUIRED|[A-Z0-9_]+_PERMISSION_REQUIRED|[A-Z0-9_]+_WRITE_UNKNOWN)\b/i
@@ -581,7 +582,12 @@ export class SpecialistBlockerWatcher {
   private isRecruitingSpecialistBot(bot: RawBotRecord | null): boolean {
     if (!bot) return false
     if (COMMISSION_HANDLE_RE.test(`${bot.handle} ${bot.name}`)) return false
-    return RECRUITING_SPECIALIST_HANDLES.has(bot.handle)
+    if (!RECRUITING_SPECIALIST_HANDLES.has(bot.handle)) return false
+    const platform = handleToPlatform(bot.handle)
+    if (platform && isKnownPlatformId(platform) && this.configStore.isPlatformDisabledSync(platform)) {
+      return false
+    }
+    return true
   }
 
   subscribe(listener: BlockerEventListener): () => void {
@@ -892,8 +898,9 @@ export class SpecialistBlockerWatcher {
     const seenDirs = new Set<string>()
     const root = this.getPlatformStateRoot()
 
-    // 1. Always include primary default platform operation directories
+    // 1. Always include primary default platform operation directories (skip disabled platforms)
     for (const platform of ALL_PLATFORMS) {
+      if (this.configStore.isPlatformDisabledSync(platform)) continue
       const dir = path.join(root, PLATFORM_STATE_DIR_NAMES[platform])
       seenDirs.add(path.resolve(dir))
       out.push({ platform, accountId: 'default', label: '', dir })
@@ -903,6 +910,7 @@ export class SpecialistBlockerWatcher {
     try {
       const allSlots = this.configStore.listAllAccountSlotsSync()
       for (const platform of ALL_PLATFORMS) {
+        if (this.configStore.isPlatformDisabledSync(platform)) continue
         for (const slot of allSlots[platform] ?? []) {
           const slotDir = path.dirname(slot.sessionPath)
           const resolved = path.resolve(slotDir)
@@ -1381,6 +1389,13 @@ export class SpecialistBlockerWatcher {
   }): void {
     if (this.disposed) return
     if (params.isAutoMarkRead === true) return
+    if (
+      params.platform &&
+      isKnownPlatformId(params.platform) &&
+      this.configStore.isPlatformDisabledSync(params.platform)
+    ) {
+      return
+    }
     if (
       params.lockDetails &&
       isIdempotentReadStateOperation(params.lockDetails.operation) &&
@@ -1895,8 +1910,33 @@ export class SpecialistBlockerWatcher {
     await Promise.all([this.scanTicketsOnce(), this.scanPlatformFilesOnce()])
   }
 
+  private unsubConfigChange: (() => void) | null = null
+
+  private resolveDisabledPlatformAlerts(disabledPlatforms: readonly PlatformId[]): void {
+    if (disabledPlatforms.length === 0) return
+    const disabledSet = new Set<PlatformId>(disabledPlatforms)
+    for (const [graceKey, timer] of [...this.graceTimers.entries()]) {
+      for (const plat of disabledSet) {
+        if (graceKey.includes(`:${plat}:`)) {
+          clearTimeout(timer)
+          this.graceTimers.delete(graceKey)
+        }
+      }
+    }
+    this.resolveAlertsMatching(
+      (a) => Boolean(a.platform && isKnownPlatformId(a.platform) && disabledSet.has(a.platform))
+    )
+  }
+
   start(): void {
     if (this.disposed) return
+    if (!this.unsubConfigChange) {
+      this.unsubConfigChange = this.configStore.onConfigChange((nextCfg) => {
+        if (Array.isArray(nextCfg.disabledPlatforms) && nextCfg.disabledPlatforms.length > 0) {
+          this.resolveDisabledPlatformAlerts(nextCfg.disabledPlatforms)
+        }
+      })
+    }
     void this.initializeBaseline().catch(() => undefined)
     if (!this.ticketPollTimer && this.ticketPollIntervalMs > 0) {
       this.ticketPollTimer = setInterval(() => {
@@ -1922,6 +1962,10 @@ export class SpecialistBlockerWatcher {
 
   dispose(): void {
     this.disposed = true
+    if (this.unsubConfigChange) {
+      this.unsubConfigChange()
+      this.unsubConfigChange = null
+    }
     if (this.ticketPollTimer) {
       clearInterval(this.ticketPollTimer)
       this.ticketPollTimer = null

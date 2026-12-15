@@ -19,7 +19,10 @@ import {
 import {
   buildChannelSlotPartition,
   DEFAULT_CHANNEL_REGISTRY,
-  makeChannelSlotKey
+  formatPlatformDisabledMessage,
+  makeChannelSlotKey,
+  normalizeDisabledPlatforms,
+  PLATFORM_DISPLAY_LABELS
 } from '../../shared/channels.js'
 import {
   DEFAULT_ACCOUNT_SLOT_ID,
@@ -129,6 +132,8 @@ export interface ChannelBrowserTabProps {
    * and enforces the same zero-`<webview>` lock barrier while AI is running.
    */
   singlePlatform?: PlatformId
+  /** Optional initial disabled platforms (hydrated from host `/channels` on mount as well). */
+  initialDisabledPlatforms?: readonly PlatformId[]
   onChannelStatusChanged?: (status: ChannelSessionStatus) => void
   headerAction?: ReactNode
 }
@@ -571,6 +576,7 @@ export function ChannelBrowserTab({
   isActive = true,
   initialPlatform = 'liepin',
   singlePlatform,
+  initialDisabledPlatforms,
   onChannelStatusChanged,
   headerAction
 }: ChannelBrowserTabProps) {
@@ -587,6 +593,9 @@ export function ChannelBrowserTab({
   const [sseDegraded, setSseDegraded] = useState(false)
   const [descriptors, setDescriptors] = useState<readonly ChannelDescriptor[]>(
     DEFAULT_CHANNEL_REGISTRY
+  )
+  const [disabledPlatforms, setDisabledPlatforms] = useState<PlatformId[]>(() =>
+    normalizeDisabledPlatforms(initialDisabledPlatforms)
   )
   const [slotStatusMap, setSlotStatusMap] = useState<
     Partial<Record<ChannelSlotKey, ChannelSessionStatus>>
@@ -661,7 +670,18 @@ export function ChannelBrowserTab({
         apiClient.getChannels(),
         apiClient.listChannelAccounts ? apiClient.listChannelAccounts().catch(() => null) : Promise.resolve(null)
       ])
-      if (channelsRes.descriptors?.length) setDescriptors(channelsRes.descriptors)
+      const nextDisabled = normalizeDisabledPlatforms(channelsRes.disabledPlatforms)
+      setDisabledPlatforms(nextDisabled)
+      if (channelsRes.descriptors?.length) {
+        setDescriptors(channelsRes.descriptors)
+        if (!singlePlatform) {
+          setSelectedPlatform((prev) =>
+            channelsRes.descriptors.some((d) => d.platform === prev)
+              ? prev
+              : channelsRes.descriptors[0].platform
+          )
+        }
+      }
       const nextMap: Partial<Record<ChannelSlotKey, ChannelSessionStatus>> = {}
       const statusList =
         Array.isArray(channelsRes.slotStatuses) && channelsRes.slotStatuses.length > 0
@@ -682,7 +702,7 @@ export function ChannelBrowserTab({
     } finally {
       setStatusLoaded(true)
     }
-  }, [apiClient])
+  }, [apiClient, singlePlatform])
 
   const handleSelectPlatform = (platform: PlatformId) => {
     if (singlePlatform) return
@@ -718,9 +738,20 @@ export function ChannelBrowserTab({
           descriptors?: ChannelDescriptor[]
           statuses?: ChannelSessionStatus[]
           slotStatuses?: ChannelSessionStatus[]
+          disabledPlatforms?: PlatformId[]
+        }
+        if (Array.isArray(parsed.disabledPlatforms)) {
+          setDisabledPlatforms(normalizeDisabledPlatforms(parsed.disabledPlatforms))
         }
         if (parsed.descriptors?.length) {
           setDescriptors(parsed.descriptors)
+          if (!singlePlatform) {
+            setSelectedPlatform((prev) =>
+              parsed.descriptors!.some((d) => d.platform === prev)
+                ? prev
+                : parsed.descriptors![0].platform
+            )
+          }
         }
         const incomingStatuses =
           Array.isArray(parsed.slotStatuses) && parsed.slotStatuses.length > 0
@@ -771,7 +802,7 @@ export function ChannelBrowserTab({
       es.removeEventListener('status', onStatus as EventListener)
       es.close()
     }
-  }, [apiClient, refreshChannels])
+  }, [apiClient, refreshChannels, singlePlatform])
 
   // Pause non-essential 1s fallback polling while inactive
   useEffect(() => {
@@ -1441,6 +1472,29 @@ export function ChannelBrowserTab({
     } finally {
       setModeSwitching(false)
     }
+  }
+
+  const isSinglePlatformDisabled = Boolean(
+    singlePlatform && disabledPlatforms.includes(singlePlatform)
+  )
+
+  if (isSinglePlatformDisabled && singlePlatform) {
+    const disabledLabel = PLATFORM_DISPLAY_LABELS[singlePlatform]
+    return (
+      <div
+        data-testid={`channel-disabled-notice-${singlePlatform}`}
+        className="flex h-full min-h-0 flex-col items-center justify-center bg-bg-canvas p-6 text-center"
+      >
+        <div className="max-w-sm space-y-2 rounded-lg border border-border-default bg-bg-subtle p-5">
+          <div className="text-[13.5px] font-semibold text-text-primary">
+            {disabledLabel}本机暂未开放
+          </div>
+          <p className="text-[12px] leading-relaxed text-text-secondary">
+            {formatPlatformDisabledMessage(singlePlatform, disabledPlatforms)}
+          </p>
+        </div>
+      </div>
+    )
   }
 
   return (

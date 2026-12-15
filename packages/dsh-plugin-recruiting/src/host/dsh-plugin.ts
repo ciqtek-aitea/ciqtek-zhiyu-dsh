@@ -3,11 +3,18 @@ import type { IncomingMessage, ServerResponse } from 'node:http'
 import { createRequire } from 'node:module'
 import path from 'node:path'
 import { pathToFileURL } from 'node:url'
-import { makeChannelSlotKey } from '../shared/channels.js'
+import {
+  PLATFORM_DISPLAY_LABELS,
+  PLATFORM_TO_BOT_HANDLE,
+  getEnabledPlatforms,
+  makeChannelSlotKey,
+  normalizeDisabledPlatforms
+} from '../shared/channels.js'
 import { DEFAULT_ACCOUNT_SLOT_ID, type ChannelSlotKey, type PlatformId } from '../shared/types.js'
 import {
   detectChannelMutexPlatform,
   detectShellPlatformCliInvocation,
+  evaluateDisabledPlatformGuard,
   evaluatePreExecuteGuard,
   evaluateSyncHardGuard,
   extractPlatformGreetExecuteTarget,
@@ -288,6 +295,8 @@ export interface RecruitingSystemPromptOptions {
   readonly isCommissionSession?: boolean
   /** True for external `[DINGTALK_HM_SESSION]` sessions; strictly suppresses `@zp` product guide. */
   readonly isDingTalkHmSession?: boolean
+  /** Platforms temporarily disabled/hidden on this device (`[]` = all 4 open). */
+  readonly disabledPlatforms?: readonly PlatformId[]
 }
 
 /**
@@ -326,6 +335,22 @@ export function buildRecruitingSystemPrompt(
     specialistBlockerLine,
     northStarCalibrationLine
   ]
+  const disabledPlatforms = normalizeDisabledPlatforms(options?.disabledPlatforms)
+  if (disabledPlatforms.length > 0) {
+    const enabledPlatforms = getEnabledPlatforms(disabledPlatforms)
+    const enabledDesc =
+      enabledPlatforms.length > 0
+        ? enabledPlatforms
+            .map((p) => `${PLATFORM_DISPLAY_LABELS[p]}（@${PLATFORM_TO_BOT_HANDLE[p]}）`)
+            .join('、')
+        : '无'
+    const disabledDesc = disabledPlatforms
+      .map((p) => `${PLATFORM_DISPLAY_LABELS[p]}（@${PLATFORM_TO_BOT_HANDLE[p]}）`)
+      .join('、')
+    sections.push(
+      `13. 本机招聘平台与专员开放范围（实时设备策略 —— 最高优先级，覆盖人设与手册中“四平台”静态表述）：本机当前仅开放 ${enabledDesc}；${disabledDesc} 暂未开放并已在本机隐藏。① 收到“全平台寻聘/收件/查岗”等未指定平台的任务时，**只派单给当前已开放专员（${enabledDesc}）**，绝不尝试向 ${disabledDesc} 派单（\`bot_send_message\` / \`bot_schedule\`）或调用其工具，也绝不引导 HR 去扫未开放平台二维码；② 若 HR 明确点名要求操作暂未开放的平台，请用 1~2 句礼貌、简洁的业务大白话告知「本机当前仅开放 ${enabledPlatforms.map((p) => PLATFORM_DISPLAY_LABELS[p]).join('与')}，${disabledPlatforms.map((p) => PLATFORM_DISPLAY_LABELS[p]).join('和')}暂未开放」，切勿吐出底层错误码或配置字段名。`
+    )
+  }
   const includeZpProductGuide =
     options?.isDispatcher === true &&
     options?.isCommissionSession !== true &&
@@ -8349,6 +8374,7 @@ export async function apply(
       // Non-fatal; retain resolved defaults
     }
 
+    await host.botVisibilityReconciler.reconcile().catch(() => undefined)
     await host.coordinator.hydrateExistingSessionsFromDisk().catch(() => [])
     const shouldVerifyLive = config.verifyStartupSessionsLive ?? !config.cliExecutor
     if (shouldVerifyLive) {
@@ -8364,6 +8390,16 @@ export async function apply(
     host.blockerWatcher.start()
     await host.talentPoolStore.hydrateFromLiepinLedgerAndRounds().catch(() => undefined)
   }
+
+  ctx.effect(
+    () =>
+      host.configStore.onConfigChange((nextCfg) => {
+        void host.botVisibilityReconciler
+          .reconcile(nextCfg.disabledPlatforms ?? [])
+          .catch(() => undefined)
+      }),
+    'recruiting.bot-visibility.config-sync'
+  )
 
   const resolvedTools = config.dshToolsModule
     ? { module: config.dshToolsModule, source: 'dsh-tools' as const }
@@ -8449,6 +8485,21 @@ export async function apply(
         }
 
         if (callerDomain !== 'commission') {
+          const disabledPlatformDecision = evaluateDisabledPlatformGuard(
+            exec.name,
+            argObj,
+            host.configStore.getDisabledPlatformsSync()
+          )
+          if (disabledPlatformDecision && !disabledPlatformDecision.allowed) {
+            return {
+              reason: disabledPlatformDecision.reason,
+              info: {
+                name: 'RecruitingPolicyError',
+                code: disabledPlatformDecision.code,
+                reason: disabledPlatformDecision.reason
+              }
+            }
+          }
           const replyModeDecision = evaluateDispatcherReplyModeGuard(
             exec.name,
             argObj,
@@ -9510,20 +9561,33 @@ export async function apply(
     promptCtx.effect(() => {
       if (agentScopedPromptActive) return
       let currentMode = host.configStore.getDispatcherSummaryOnlySync()
+      let currentDisabledKey = host.configStore.getDisabledPlatformsSync().join(',')
       let disposeSection = systemPrompt.section({
         name: 'recruiting:policy',
         order: 100,
-        text: buildRecruitingSystemPrompt(currentMode),
+        text: buildRecruitingSystemPrompt(currentMode, {
+          disabledPlatforms: host.configStore.getDisabledPlatformsSync()
+        }),
         interpolate: false
       })
       const unsubConfig = host.configStore.onConfigChange((nextCfg) => {
-        if (nextCfg.dispatcherSummaryOnly === currentMode) return
+        const nextDisabled = normalizeDisabledPlatforms(nextCfg.disabledPlatforms)
+        const nextDisabledKey = nextDisabled.join(',')
+        if (
+          nextCfg.dispatcherSummaryOnly === currentMode &&
+          nextDisabledKey === currentDisabledKey
+        ) {
+          return
+        }
         currentMode = nextCfg.dispatcherSummaryOnly
+        currentDisabledKey = nextDisabledKey
         disposeSection()
         disposeSection = systemPrompt.section({
           name: 'recruiting:policy',
           order: 100,
-          text: buildRecruitingSystemPrompt(currentMode),
+          text: buildRecruitingSystemPrompt(currentMode, {
+            disabledPlatforms: nextDisabled
+          }),
           interpolate: false
         })
       })
@@ -9610,6 +9674,7 @@ export async function apply(
       }
 
       let currentMode = host.configStore.getDispatcherSummaryOnlySync()
+      let currentDisabledKey = host.configStore.getDisabledPlatformsSync().join(',')
       const resolveAgentPromptText = (): string => {
         const isDispatcher = domainResolver.isDispatcherSession(sessionId)
         const isDingTalkHmSession =
@@ -9617,7 +9682,8 @@ export async function apply(
         return buildRecruitingSystemPrompt(currentMode, {
           isDispatcher,
           isCommissionSession: false,
-          isDingTalkHmSession
+          isDingTalkHmSession,
+          disabledPlatforms: host.configStore.getDisabledPlatformsSync()
         })
       }
       let currentText = resolveAgentPromptText()
@@ -9640,8 +9706,15 @@ export async function apply(
         })
       }
       const unsubConfig = host.configStore.onConfigChange((nextCfg) => {
-        if (nextCfg.dispatcherSummaryOnly === currentMode) return
+        const nextDisabledKey = normalizeDisabledPlatforms(nextCfg.disabledPlatforms).join(',')
+        if (
+          nextCfg.dispatcherSummaryOnly === currentMode &&
+          nextDisabledKey === currentDisabledKey
+        ) {
+          return
+        }
         currentMode = nextCfg.dispatcherSummaryOnly
+        currentDisabledKey = nextDisabledKey
         refreshSection()
       })
       scopedPromptRefreshers.set(sessionId, refreshSection)

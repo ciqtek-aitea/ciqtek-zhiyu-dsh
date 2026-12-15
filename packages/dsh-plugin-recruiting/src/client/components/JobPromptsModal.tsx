@@ -11,6 +11,7 @@ import {
   Trash2,
   X
 } from 'lucide-react'
+import { normalizeDisabledPlatforms } from '../../shared/channels.js'
 import type {
   AvailableJobOption,
   JobPromptGenerateRequest,
@@ -32,6 +33,7 @@ const PLATFORM_TABS: readonly { id: PlatformId; label: string }[] = [
 
 export interface JobPromptsModalProps {
   open: boolean
+  disabledPlatforms?: readonly PlatformId[]
   isDemoMode: boolean
   items: JobPromptRecord[]
   availableJobs: AvailableJobOption[]
@@ -125,11 +127,12 @@ function JobStatusBadge({ status }: { status?: JobPromptLifecycleStatus }) {
 
 export function JobPromptsModal({
   open,
+  disabledPlatforms = [],
   isDemoMode,
   items,
   availableJobs,
   initialJobTitle = null,
-  initialPlatform = 'liepin',
+  initialPlatform,
   syncingLive,
   liveSyncError,
   onSyncLiveJobs,
@@ -138,7 +141,16 @@ export function JobPromptsModal({
   onGeneratePrompt,
   onClose
 }: JobPromptsModalProps) {
-  const [activePlatform, setActivePlatform] = useState<PlatformId>(initialPlatform)
+  const visiblePlatformTabs = useMemo(() => {
+    const disabledSet = new Set<PlatformId>(normalizeDisabledPlatforms(disabledPlatforms))
+    const enabled = PLATFORM_TABS.filter((tab) => !disabledSet.has(tab.id))
+    return enabled.length > 0 ? enabled : PLATFORM_TABS
+  }, [disabledPlatforms])
+  const effectiveInitialPlatform: PlatformId =
+    initialPlatform && visiblePlatformTabs.some((t) => t.id === initialPlatform)
+      ? initialPlatform
+      : (visiblePlatformTabs[0]?.id ?? 'boss')
+  const [activePlatform, setActivePlatform] = useState<PlatformId>(effectiveInitialPlatform)
   const [localAddedJobs, setLocalAddedJobs] = useState<AvailableJobOption[]>([])
   const [selectedJobKey, setSelectedJobKey] = useState<string | null>(null)
   const [draftPrompt, setDraftPrompt] = useState('')
@@ -224,7 +236,7 @@ export function JobPromptsModal({
         mergedJobs.find(
           (opt) =>
             normalizeTitleKey(opt.jobTitle) === targetNorm &&
-            opt.platform === initialPlatform
+            opt.platform === effectiveInitialPlatform
         ) ?? mergedJobs.find((opt) => normalizeTitleKey(opt.jobTitle) === targetNorm)
       if (matchedOpt) {
         if (matchedOpt.platform !== 'all') {
@@ -236,10 +248,10 @@ export function JobPromptsModal({
         return
       }
       const cleanTitle = initialJobTitle.trim()
-      const newKey = buildClientJobKey(initialPlatform, null, cleanTitle)
+      const newKey = buildClientJobKey(effectiveInitialPlatform, null, cleanTitle)
       const tempOpt: AvailableJobOption = {
         jobKey: newKey,
-        platform: initialPlatform,
+        platform: effectiveInitialPlatform,
         jobId: null,
         jobTitle: cleanTitle,
         hasPrompt: false,
@@ -248,7 +260,7 @@ export function JobPromptsModal({
         jobStatus: 'unknown',
         lastSeenOnlineAt: null
       }
-      setActivePlatform(initialPlatform)
+      setActivePlatform(effectiveInitialPlatform)
       setLocalAddedJobs((prev) =>
         prev.some((p) => p.jobKey === newKey) ? prev : [tempOpt, ...prev]
       )
@@ -257,9 +269,9 @@ export function JobPromptsModal({
       return
     }
 
-    setActivePlatform(initialPlatform)
+    setActivePlatform(effectiveInitialPlatform)
     const initialList = mergedJobs.filter(
-      (opt) => opt.platform === initialPlatform || opt.platform === 'all'
+      (opt) => opt.platform === effectiveInitialPlatform || opt.platform === 'all'
     )
     if (initialList.length > 0) {
       const first = initialList[0]
@@ -276,7 +288,7 @@ export function JobPromptsModal({
     }
     // Only re-initialize selection when the modal opens or initialJobTitle changes
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [open, initialJobTitle, initialPlatform])
+  }, [open, initialJobTitle, effectiveInitialPlatform])
 
   useEffect(() => {
     if (!open) return
@@ -482,8 +494,8 @@ export function JobPromptsModal({
         <div className="flex min-h-0 flex-1 overflow-hidden">
           {/* Left Pane: Platform Tabs + Job List + Sync Live + Add Job */}
           <div className="flex w-[280px] shrink-0 flex-col border-r border-border-default bg-bg-subtle">
-            <div className="grid shrink-0 grid-cols-4 gap-1 border-b border-border-subtle bg-bg-inset/60 p-1.5">
-              {PLATFORM_TABS.map((tab) => {
+            <div className="flex shrink-0 gap-1 border-b border-border-subtle bg-bg-inset/60 p-1.5">
+              {visiblePlatformTabs.map((tab) => {
                 const active = activePlatform === tab.id
                 return (
                   <button
@@ -491,7 +503,7 @@ export function JobPromptsModal({
                     type="button"
                     data-testid={`job-prompt-platform-${tab.id}`}
                     onClick={() => handleSwitchPlatformTab(tab.id)}
-                    className={`h-[24px] rounded text-[11px] font-medium transition-colors ${
+                    className={`h-[24px] flex-1 rounded text-[11px] font-medium transition-colors ${
                       active
                         ? 'bg-bg-canvas text-text-primary shadow-2xs ring-1 ring-border-default'
                         : 'text-text-secondary hover:bg-bg-hover hover:text-text-primary'
@@ -702,7 +714,7 @@ export function JobPromptsModal({
                     disabled={generating}
                     maxLength={MAX_PROMPT_LENGTH}
                     placeholder={
-                      '填写给 AI 的该岗位专属筛选提示词，例如：\n1. 核心聚焦方向与必备项目经验...\n2. 优先加分项（院校、行业、产品或研发经历）...\n3. 明确淘汰项与常见误判提醒...\n\n保存后，AI 在猎聘寻人、条件检索与初筛时会自动读取并优先遵循。'
+                      '填写给 AI 的该岗位专属筛选提示词，例如：\n1. 核心聚焦方向与必备项目经验...\n2. 优先加分项（院校、行业、产品或研发经历）...\n3. 明确淘汰项与常见误判提醒...\n\n保存后，AI 在对应招聘平台寻人、条件检索与初筛时会自动读取并优先遵循。'
                     }
                     className="min-h-0 flex-1 resize-none rounded-md border border-border-default bg-bg-subtle p-3 font-mono text-[12px] leading-relaxed text-text-primary outline-none focus:border-text-secondary disabled:opacity-60"
                   />
@@ -819,7 +831,7 @@ export function JobPromptsModal({
             ) : (
               <div className="flex flex-1 flex-col items-center justify-center p-6 text-center text-[12px] text-text-muted">
                 <Sparkles className="mb-2 h-6 w-6 text-accent-ai/70" />
-                <p>请在左侧选择一个岗位，或点击「同步猎聘岗位」/「新增岗位」开始配置岗位提示词。</p>
+                <p>请在左侧选择一个岗位，或点击「同步在招岗位」/「新增岗位」开始配置岗位提示词。</p>
               </div>
             )}
           </div>

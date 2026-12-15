@@ -86,7 +86,9 @@ describe('RecruitingMobileBridge (E-MC-01, E-MC-02, E-MC-04, E-MC-05)', () => {
     expect(await healthRes.json()).toEqual({
       ok: true,
       bridgeVersion: 1,
-      features: ['calibration', 'zhiyu_push', 'pdf_stream']
+      features: ['calibration', 'zhiyu_push', 'pdf_stream'],
+      disabledPlatforms: [],
+      enabledPlatforms: ['liepin', 'boss', 'zhilian', '51job']
     })
 
     // Strict whitelist: all high-risk desktop admin/channel/CLI/commission/relay routes return 404

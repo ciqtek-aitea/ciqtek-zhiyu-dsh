@@ -1,5 +1,6 @@
-import { useCallback, useMemo, useState, type ComponentType, type ReactNode } from 'react'
+import { useCallback, useEffect, useMemo, useState, type ComponentType, type ReactNode } from 'react'
 import { Briefcase, ClipboardCheck, Globe, PanelRight } from 'lucide-react'
+import { normalizeDisabledPlatforms } from '../shared/channels.js'
 import type { PlatformId } from '../shared/types.js'
 import { BeisenBrowserTab } from './components/BeisenBrowserTab.js'
 import { ChannelBrowserTab } from './components/ChannelBrowserTab.js'
@@ -7,6 +8,10 @@ import { CommissionPlatformTab } from './components/CommissionPlatformTab.js'
 import { RecruitingReviewTab } from './components/RecruitingReviewTab.js'
 import { ZhiyuPlatformTab } from './components/ZhiyuPlatformTab.js'
 import { installBotsPanelCalibrationBridge } from './lib/bots-panel-bridge.js'
+import {
+  installColdStartAutoOpenBots,
+  type DshLayoutPanelInfoLike
+} from './lib/cold-start-bots-panel.js'
 import {
   createFetchRecruitingApiClient,
   type DesktopBrowserBridge,
@@ -92,6 +97,7 @@ export interface DshSidebarRightServiceLike {
 
 export interface DshLayoutServiceLike {
   selectPanel: (panelId: string | null) => void
+  readonly panelInfo?: DshLayoutPanelInfoLike
 }
 
 export interface DshClientContext {
@@ -528,12 +534,13 @@ function createMainCommissionTabBody(
 
 const LEGACY_REDIRECT_PLATFORM_LINKS: ReadonlyArray<{
   readonly panelId: string
+  readonly platform: PlatformId
   readonly label: string
 }> = [
-  { panelId: RECRUITING_CHANNEL_LIEPIN_PANEL_ID, label: '猎聘' },
-  { panelId: RECRUITING_CHANNEL_BOSS_PANEL_ID, label: 'BOSS直聘' },
-  { panelId: RECRUITING_CHANNEL_ZHILIAN_PANEL_ID, label: '智联招聘' },
-  { panelId: RECRUITING_CHANNEL_51JOB_PANEL_ID, label: '前程无忧' }
+  { panelId: RECRUITING_CHANNEL_LIEPIN_PANEL_ID, platform: 'liepin', label: '猎聘' },
+  { panelId: RECRUITING_CHANNEL_BOSS_PANEL_ID, platform: 'boss', label: 'BOSS直聘' },
+  { panelId: RECRUITING_CHANNEL_ZHILIAN_PANEL_ID, platform: 'zhilian', label: '智联招聘' },
+  { panelId: RECRUITING_CHANNEL_51JOB_PANEL_ID, platform: '51job', label: '前程无忧' }
 ]
 
 /**
@@ -542,9 +549,31 @@ const LEGACY_REDIRECT_PLATFORM_LINKS: ReadonlyArray<{
  * so multi-session concurrent browser mounting is structurally impossible.
  */
 function createLegacyRightChannelsRedirectBody(
-  navState: SharedNavigationState
+  navState: SharedNavigationState,
+  apiClient: RecruitingApiClient
 ): ComponentType<DshSidebarTabBodyProps> {
   return function LegacyRecruitingChannelsSidebarNotice(): ReactNode {
+    const [disabledPlatforms, setDisabledPlatforms] = useState<readonly PlatformId[]>([])
+
+    useEffect(() => {
+      let active = true
+      void apiClient
+        .getPreferences?.()
+        .then((prefs) => {
+          if (!active) return
+          setDisabledPlatforms(normalizeDisabledPlatforms(prefs?.disabledPlatforms))
+        })
+        .catch(() => undefined)
+      return () => {
+        active = false
+      }
+    }, [])
+
+    const visibleLinks = useMemo(() => {
+      const disabledSet = new Set(disabledPlatforms)
+      return LEGACY_REDIRECT_PLATFORM_LINKS.filter((item) => !disabledSet.has(item.platform))
+    }, [disabledPlatforms])
+
     const handleSelectLeftPanel = (panelId: string) => {
       try {
         navState.layout?.selectPanel(panelId)
@@ -566,10 +595,10 @@ function createLegacyRightChannelsRedirectBody(
             招聘渠道已统一收口至左侧全局导航栏（防多会话并发风控）
           </div>
           <p className="text-[12px] leading-relaxed text-text-secondary">
-            四个招聘平台已拆分为左侧全局导航栏独立直达入口，点击下方按钮或左侧导航栏对应平台即可一步直达；会话右侧分栏请继续使用「招聘审阅台」与「知遇平台」。
+            已开放的招聘平台已拆分为左侧全局导航栏独立直达入口，点击下方按钮或左侧导航栏对应平台即可一步直达；会话右侧分栏请继续使用「招聘审阅台」与「知遇平台」。
           </p>
           <div className="grid grid-cols-2 gap-2 pt-1">
-            {LEGACY_REDIRECT_PLATFORM_LINKS.map((item) => (
+            {visibleLinks.map((item) => (
               <button
                 key={item.panelId}
                 type="button"
@@ -700,9 +729,10 @@ export function apply(ctx: DshClientContext): void {
   const mainLegacyChannelsBody = createMainChannelsTabBody(apiClient)
   const mainReviewBody = createReviewTabBody(apiClient, navState, 'main')
 
-  // 1. Register 7 immediately visible left-sidebar entries + main panels (never blocked by session/sidebarRight)
+  // 1. Register left-sidebar entries + main panels (never blocked by session/sidebarRight)
   const leftEntries: ReadonlyArray<{
     readonly id: string
+    readonly platform?: PlatformId
     readonly order: number
     readonly label: string
     readonly icon: ComponentType<DshSidebarTabBodyProps>
@@ -717,6 +747,7 @@ export function apply(ctx: DshClientContext): void {
     },
     {
       id: RECRUITING_CHANNEL_LIEPIN_PANEL_ID,
+      platform: 'liepin',
       order: 81,
       label: '猎聘',
       icon: SidebarLiepinIcon,
@@ -724,6 +755,7 @@ export function apply(ctx: DshClientContext): void {
     },
     {
       id: RECRUITING_CHANNEL_BOSS_PANEL_ID,
+      platform: 'boss',
       order: 82,
       label: 'BOSS直聘',
       icon: SidebarBossIcon,
@@ -731,6 +763,7 @@ export function apply(ctx: DshClientContext): void {
     },
     {
       id: RECRUITING_CHANNEL_ZHILIAN_PANEL_ID,
+      platform: 'zhilian',
       order: 83,
       label: '智联招聘',
       icon: SidebarZhilianIcon,
@@ -738,6 +771,7 @@ export function apply(ctx: DshClientContext): void {
     },
     {
       id: RECRUITING_CHANNEL_51JOB_PANEL_ID,
+      platform: '51job',
       order: 84,
       label: '前程无忧',
       icon: Sidebar51jobIcon,
@@ -782,9 +816,23 @@ export function apply(ctx: DshClientContext): void {
   // auto-restores all 6 immediately if `@kadaliao/dsh-bots` is absent or changes DOM structure.
   ctx.effect(() => {
     let sidebarDisposers: Array<() => void> = []
-    const ensureStandaloneSidebars = (show: boolean) => {
-      if (show && sidebarDisposers.length === 0) {
-        sidebarDisposers = leftEntries.map((entry) =>
+    let standaloneVisible = false
+    let disabledPlatformSet = new Set<PlatformId>()
+    let disposed = false
+
+    const clearStandaloneSidebars = () => {
+      if (sidebarDisposers.length === 0) return
+      const prev = sidebarDisposers
+      sidebarDisposers = []
+      for (const dispose of prev) dispose()
+    }
+
+    const rebuildStandaloneSidebars = () => {
+      clearStandaloneSidebars()
+      if (!standaloneVisible || disposed) return
+      sidebarDisposers = leftEntries
+        .filter((entry) => !entry.platform || !disabledPlatformSet.has(entry.platform))
+        .map((entry) =>
           ctx.slots.inject('sidebar.panellist', () =>
             ctx.slots.register(
               {
@@ -797,15 +845,37 @@ export function apply(ctx: DshClientContext): void {
             )
           )
         )
-      } else if (!show && sidebarDisposers.length > 0) {
-        const prev = sidebarDisposers
-        sidebarDisposers = []
-        for (const dispose of prev) dispose()
+    }
+
+    const ensureStandaloneSidebars = (show: boolean) => {
+      if (standaloneVisible === show && (show ? sidebarDisposers.length > 0 : sidebarDisposers.length === 0)) {
+        return
       }
+      standaloneVisible = show
+      rebuildStandaloneSidebars()
     }
 
     // Always start visible until embedded bridge confirms `@kadaliao/dsh-bots` is live & compatible
     ensureStandaloneSidebars(true)
+
+    void apiClient
+      .getPreferences?.()
+      .then((prefs) => {
+        if (disposed) return
+        const nextDisabled = new Set<PlatformId>(
+          normalizeDisabledPlatforms(prefs?.disabledPlatforms)
+        )
+        const changed =
+          nextDisabled.size !== disabledPlatformSet.size ||
+          [...nextDisabled].some((p) => !disabledPlatformSet.has(p))
+        if (changed) {
+          disabledPlatformSet = nextDisabled
+          if (standaloneVisible) {
+            rebuildStandaloneSidebars()
+          }
+        }
+      })
+      .catch(() => undefined)
 
     const disposeBridge = installBotsPanelCalibrationBridge({
       apiClient,
@@ -819,6 +889,7 @@ export function apply(ctx: DshClientContext): void {
     })
 
     return () => {
+      disposed = true
       disposeBridge()
       ensureStandaloneSidebars(false)
     }
@@ -835,17 +906,22 @@ export function apply(ctx: DshClientContext): void {
   )
 
   // 2. Optional `layout` injection so main panels can switch back to conversation or cross-navigate
+  //    + one-shot cold-start auto-open of `@kadaliao/dsh-bots` (`PANEL_ID = "bots"`, 0-byte `patches/` diff)
   ctx.inject(['layout'], (layoutCtx) => {
     if (!layoutCtx.layout) return
     navState.layout = layoutCtx.layout
-    layoutCtx.effect(
-      () => () => {
+    layoutCtx.effect(() => {
+      const disposeAutoOpen = installColdStartAutoOpenBots({
+        layout: layoutCtx.layout,
+        getPreferences: apiClient.getPreferences
+      })
+      return () => {
+        disposeAutoOpen()
         if (navState.layout === layoutCtx.layout) {
           navState.layout = null
         }
-      },
-      'recruiting.layout.ref'
-    )
+      }
+    }, 'recruiting.layout.ref')
   })
 
   // 3. Optional `sidebarRight` + `sidebarRightTabs` injection for side-by-side keepMounted DockKit tabs
@@ -865,7 +941,7 @@ export function apply(ctx: DshClientContext): void {
     )
 
     const rightZhiyuBody = createZhiyuTabBody(apiClient, navState, 'sidebarRight')
-    const legacyRightChannelsBody = createLegacyRightChannelsRedirectBody(navState)
+    const legacyRightChannelsBody = createLegacyRightChannelsRedirectBody(navState, apiClient)
     const rightReviewBody = createReviewTabBody(apiClient, navState, 'sidebarRight')
 
     rightCtx.effect(

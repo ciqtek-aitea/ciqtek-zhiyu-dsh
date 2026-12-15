@@ -5,7 +5,9 @@ import os from 'node:os'
 import path from 'node:path'
 import {
   DEFAULT_ACCOUNT_SLOT_ID,
+  PLATFORM_DISABLED_ON_DEVICE_CODE,
   buildChannelSlotPartition,
+  formatPlatformDisabledMessage,
   isChannelLockedStatus,
   makeChannelSlotKey,
   normalizeSlotId,
@@ -733,6 +735,8 @@ export interface ChannelCoordinatorOptions {
     accountId?: string
   ) => void
   onPlatformMutexQueued?: (event: PlatformMutexQueuedEvent) => void
+  isPlatformDisabled?: (platform: PlatformId) => boolean
+  getDisabledPlatforms?: () => readonly PlatformId[]
 }
 
 export interface PlatformMutexQueuedEvent {
@@ -1291,6 +1295,8 @@ export class ChannelSessionCoordinator {
   >()
   private readonly platformMutexContext = new AsyncLocalStorage<ReadonlySet<ChannelSlotKey>>()
   private readonly activeTaskByPlatform = new Map<ChannelSlotKey, PlatformActiveTaskLease>()
+  private readonly isPlatformDisabledFn?: (platform: PlatformId) => boolean
+  private readonly getDisabledPlatformsFn?: () => readonly PlatformId[]
 
   constructor(options: ChannelCoordinatorOptions) {
     this.platformStateRoot = options.platformStateRoot
@@ -1351,6 +1357,8 @@ export class ChannelSessionCoordinator {
     this.onPlatformSessionPathUpdated = options.onPlatformSessionPathUpdated
     this.onPlatformMutexQueued = options.onPlatformMutexQueued
     this.protocolClientFactory = options.protocolClientFactory
+    this.isPlatformDisabledFn = options.isPlatformDisabled
+    this.getDisabledPlatformsFn = options.getDisabledPlatforms
 
     const nowIso = new Date().toISOString()
     for (const descriptor of DEFAULT_CHANNEL_REGISTRY) {
@@ -1768,10 +1776,18 @@ export class ChannelSessionCoordinator {
   /**
    * Read-only startup hydration across all enabled platforms and configured account slots.
    */
+  isPlatformDisabled(platform: PlatformId): boolean {
+    return this.isPlatformDisabledFn?.(platform) === true
+  }
+
   async hydrateExistingSessionsFromDisk(): Promise<PlatformId[]> {
     const slotKeys = [...this.slots.keys()].filter((slotKey) => {
       const parsed = parseChannelSlotKey(slotKey)
-      return parsed && getChannelDescriptor(parsed.platform).availability === 'enabled'
+      return (
+        parsed &&
+        getChannelDescriptor(parsed.platform).availability === 'enabled' &&
+        !this.isPlatformDisabled(parsed.platform)
+      )
     })
     const results = await Promise.all(
       slotKeys.map(async (slotKey) => {
@@ -1990,6 +2006,10 @@ export class ChannelSessionCoordinator {
         const parsed = parseChannelSlotKey(slotKey)
         if (!parsed) return
         const { platform } = parsed
+        if (this.isPlatformDisabled(platform)) {
+          this.hydratedDiskSessions.delete(slotKey)
+          return
+        }
         const initial = this.getStatus(slotKey)
         if (initial.state !== 'human_gui' || this.isSlotActivelyLockedOrExecuting(slotKey)) return
         if (this.getPostClearCooldownRemainingMs(slotKey) > 0) return
@@ -2851,8 +2871,11 @@ export class ChannelSessionCoordinator {
     }
   }
 
-  listChannels(): ChannelDescriptor[] {
-    return [...DEFAULT_CHANNEL_REGISTRY]
+  listChannels(options?: { includeDisabled?: boolean }): ChannelDescriptor[] {
+    if (options?.includeDisabled) {
+      return [...DEFAULT_CHANNEL_REGISTRY]
+    }
+    return DEFAULT_CHANNEL_REGISTRY.filter((d) => !this.isPlatformDisabled(d.platform))
   }
 
   getStatus(target: ChannelTarget, accountId?: string): ChannelSessionStatus {
@@ -2869,16 +2892,21 @@ export class ChannelSessionCoordinator {
     return registered.map((slot) => this.getStatus(slot.slotKey))
   }
 
-  getAllSlotStatuses(): ChannelSessionStatus[] {
+  getAllSlotStatuses(options?: { includeDisabled?: boolean }): ChannelSessionStatus[] {
     const result: ChannelSessionStatus[] = []
     for (const descriptor of DEFAULT_CHANNEL_REGISTRY) {
+      if (!options?.includeDisabled && this.isPlatformDisabled(descriptor.platform)) {
+        continue
+      }
       result.push(...this.getPlatformSlotStatuses(descriptor.platform))
     }
     return result
   }
 
-  getAllStatuses(): ChannelSessionStatus[] {
-    return DEFAULT_CHANNEL_REGISTRY.map((d) => this.getStatus(d.platform))
+  getAllStatuses(options?: { includeDisabled?: boolean }): ChannelSessionStatus[] {
+    return DEFAULT_CHANNEL_REGISTRY.filter(
+      (d) => options?.includeDisabled || !this.isPlatformDisabled(d.platform)
+    ).map((d) => this.getStatus(d.platform))
   }
 
   onStatusChanged(listener: ChannelStatusListener): () => void {
@@ -5060,6 +5088,14 @@ export class ChannelSessionCoordinator {
 
   private assertPlatformEnabled(platform: PlatformId): void {
     const descriptor = getChannelDescriptor(platform)
+    if (this.isPlatformDisabled(platform)) {
+      const disabledList = this.getDisabledPlatformsFn?.() ?? [platform]
+      const err = new Error(
+        `${PLATFORM_DISABLED_ON_DEVICE_CODE}: ${formatPlatformDisabledMessage(platform, disabledList)}`
+      ) as Error & { code?: string }
+      err.code = PLATFORM_DISABLED_ON_DEVICE_CODE
+      throw err
+    }
     if (descriptor.availability !== 'enabled') {
       const err = new Error(
         `CHANNEL_NOT_ENABLED: ${descriptor.label}（${descriptor.partition}）为 P1 预留槽位，当前 MVP 仅启用猎聘。`

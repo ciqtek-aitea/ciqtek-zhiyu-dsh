@@ -32,6 +32,29 @@ import fs from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 
+const ALL_RECRUITING_PLATFORMS = ['liepin', 'boss', 'zhilian', '51job']
+const PLATFORM_TO_BOT_HANDLE = {
+  liepin: 'liepin',
+  boss: 'boss',
+  zhilian: 'zhilian',
+  '51job': 'job51'
+}
+
+function normalizeDisabledPlatforms(raw) {
+  const list = Array.isArray(raw)
+    ? raw
+    : typeof raw === 'string'
+      ? raw.split(',')
+      : []
+  const present = new Set()
+  for (const item of list) {
+    if (typeof item !== 'string') continue
+    const clean = item.trim().toLowerCase()
+    if (ALL_RECRUITING_PLATFORMS.includes(clean)) present.add(clean)
+  }
+  return ALL_RECRUITING_PLATFORMS.filter((p) => present.has(p))
+}
+
 function parseArgs(argv) {
   const opts = {
     bundleDir: null,
@@ -39,6 +62,7 @@ function parseArgs(argv) {
     profile: 'desktop',
     homeDir: os.homedir(),
     nodeBin: process.execPath,
+    disabledPlatforms: null,
     force: false
   }
   for (let i = 0; i < argv.length; i += 1) {
@@ -48,7 +72,14 @@ function parseArgs(argv) {
     else if (a === '--profile' && argv[i + 1]) opts.profile = argv[++i]
     else if (a === '--home' && argv[i + 1]) opts.homeDir = argv[++i]
     else if (a === '--node' && argv[i + 1]) opts.nodeBin = argv[++i]
-    else if (a === '--force') opts.force = true
+    else if (a === '--disabled-platforms' && argv[i + 1] !== undefined) {
+      opts.disabledPlatforms = normalizeDisabledPlatforms(argv[++i])
+    } else if (a.startsWith('--disabled-platforms=')) {
+      opts.disabledPlatforms = normalizeDisabledPlatforms(a.slice('--disabled-platforms='.length))
+    } else if (a === '--force') opts.force = true
+  }
+  if (opts.disabledPlatforms === null && typeof process.env.ZHIYU_DISABLED_PLATFORMS === 'string') {
+    opts.disabledPlatforms = normalizeDisabledPlatforms(process.env.ZHIYU_DISABLED_PLATFORMS)
   }
   if (!opts.bundleDir) {
     throw new Error('Missing required --bundle-dir')
@@ -411,11 +442,22 @@ async function ensureBotsSettingsTeam(dshHome, preset, now = Date.now()) {
   return false
 }
 
-async function seedBotsStoreIfAbsent(dshHome, presetsDir, allRecruitingTools = FALLBACK_ALL_RECRUITING_TOOL_NAMES) {
+async function seedBotsStoreIfAbsent(
+  dshHome,
+  presetsDir,
+  allRecruitingTools = FALLBACK_ALL_RECRUITING_TOOL_NAMES,
+  options = {}
+) {
   const botsTeamPath = path.join(presetsDir, 'bots-team.json')
   if (!fsSync.existsSync(botsTeamPath)) return false
   const cacheDir = path.join(dshHome, 'cache', 'bots')
   const botsJsonPath = path.join(cacheDir, 'bots.json')
+  const workbenchDir = options.workbenchDir || null
+  const parkedBotsPath = workbenchDir ? path.join(workbenchDir, 'parked-bots.json') : null
+  const disabledPlatforms = normalizeDisabledPlatforms(options.disabledPlatforms)
+  const disabledHandleToPlatform = new Map(
+    disabledPlatforms.map((p) => [PLATFORM_TO_BOT_HANDLE[p], p])
+  )
   await fs.mkdir(cacheDir, { recursive: true, mode: 0o700 })
 
   let existingData = null
@@ -427,8 +469,25 @@ async function seedBotsStoreIfAbsent(dshHome, presetsDir, allRecruitingTools = F
     }
   }
 
+  let parkedDoc = { schemaVersion: 1, updatedAt: new Date(0).toISOString(), bots: {} }
+  if (parkedBotsPath && fsSync.existsSync(parkedBotsPath)) {
+    try {
+      const parsed = JSON.parse(await fs.readFile(parkedBotsPath, 'utf8'))
+      if (parsed && typeof parsed.bots === 'object' && !Array.isArray(parsed.bots)) {
+        parkedDoc = {
+          schemaVersion: 1,
+          updatedAt: typeof parsed.updatedAt === 'string' ? parsed.updatedAt : new Date().toISOString(),
+          bots: { ...parsed.bots }
+        }
+      }
+    } catch {
+      // Ignore corrupt parked-bots.json
+    }
+  }
+
   const preset = JSON.parse(await fs.readFile(botsTeamPath, 'utf8'))
   const now = Date.now()
+  const nowIso = new Date(now).toISOString()
   const primaryHandle = preset.primary?.handle || 'zp'
   const specialistHandles = new Set((preset.specialists ?? []).map((sp) => sp.handle))
   const existingBots = Array.isArray(existingData?.bots) ? existingData.bots : []
@@ -436,37 +495,71 @@ async function seedBotsStoreIfAbsent(dshHome, presetsDir, allRecruitingTools = F
   // Always ensure settings.json losslessly has dispatcher: 'router' and teams.team
   await ensureBotsSettingsTeam(dshHome, preset, now)
 
-  // If user already has @zp or recruiting bots configured, preserve their edits untouched
-  // and only normalize missing team grouping / primary role invariants.
+  // If user already has @zp or recruiting bots configured, preserve their edits untouched,
+  // normalize missing team grouping / primary role invariants, and respect disabledPlatforms.
   if (existingBots.some((b) => b?.handle === primaryHandle || b?.handle === 'liepin')) {
     let changed = false
-    const normalizedBots = existingBots.map((bot) => {
-      if (!bot || typeof bot !== 'object') return bot
+    let parkedDirty = false
+    const normalizedBots = []
+    for (const bot of existingBots) {
+      if (!bot || typeof bot !== 'object') {
+        normalizedBots.push(bot)
+        continue
+      }
       if (bot.handle === primaryHandle) {
-        if (bot.role === 'primary' && !('team' in bot)) return bot
+        if (bot.role === 'primary' && !('team' in bot)) {
+          normalizedBots.push(bot)
+        } else {
+          changed = true
+          const copy = { ...bot, role: 'primary', updatedAt: now }
+          delete copy.team
+          normalizedBots.push(copy)
+        }
+        continue
+      }
+      if (bot.role !== 'primary' && disabledHandleToPlatform.has(bot.handle)) {
+        if (parkedBotsPath) {
+          parkedDoc.bots[bot.handle] = {
+            platform: disabledHandleToPlatform.get(bot.handle),
+            parkedAt: nowIso,
+            reason: 'disabledPlatforms',
+            record: { ...bot }
+          }
+          parkedDirty = true
+        }
         changed = true
-        const copy = { ...bot, role: 'primary', updatedAt: now }
-        delete copy.team
-        return copy
+        continue
       }
       if (specialistHandles.has(bot.handle)) {
         const hasExplicitTeam = typeof bot.team === 'string' && bot.team.trim().length > 0
-        if (bot.role === 'bot' && hasExplicitTeam) return bot
-        changed = true
-        return {
-          ...bot,
-          role: 'bot',
-          team: hasExplicitTeam ? bot.team.trim() : DEFAULT_RECRUITING_TEAM_ID,
-          updatedAt: now
+        if (bot.role === 'bot' && hasExplicitTeam) {
+          normalizedBots.push(bot)
+        } else {
+          changed = true
+          normalizedBots.push({
+            ...bot,
+            role: 'bot',
+            team: hasExplicitTeam ? bot.team.trim() : DEFAULT_RECRUITING_TEAM_ID,
+            updatedAt: now
+          })
         }
+        continue
       }
       if (isCommissionBotRecord(bot)) {
         const res = mergeCommissionToolDeny(bot, allRecruitingTools, now)
         if (res.changed) changed = true
-        return res.bot
+        normalizedBots.push(res.bot)
+        continue
       }
-      return bot
-    })
+      normalizedBots.push(bot)
+    }
+    if (parkedDirty && parkedBotsPath) {
+      await writePrivateJsonAtomic(parkedBotsPath, {
+        schemaVersion: 1,
+        updatedAt: nowIso,
+        bots: parkedDoc.bots
+      })
+    }
     if (changed) {
       const nextDoc = {
         ...existingData,
@@ -477,6 +570,53 @@ async function seedBotsStoreIfAbsent(dshHome, presetsDir, allRecruitingTools = F
       return true
     }
     return false
+  }
+
+  const allSeededSpecialists = preset.specialists.map((sp) => ({
+    id: `bot-${randomUUID().replace(/-/g, '').slice(0, 12)}`,
+    name: sp.name,
+    handle: sp.handle,
+    role: 'bot',
+    team: DEFAULT_RECRUITING_TEAM_ID,
+    avatar: { kind: 'initials', color: sp.color },
+    bio: sp.bio,
+    persona: sp.skipCommonRules ? sp.specificRules : `${sp.specificRules}\n\n${preset.commonRules}`,
+    skills: loadPresetSkills(presetsDir, sp.skillDirs ?? []),
+    connections: [],
+    apps: [],
+    tools: [],
+    model: null,
+    sessionId: null,
+    createdAt: now,
+    updatedAt: now,
+    createdBy: 'system',
+    autoApprove: true
+  }))
+
+  const activeSpecialists = []
+  let parkedDirty = false
+  for (const spBot of allSeededSpecialists) {
+    if (disabledHandleToPlatform.has(spBot.handle)) {
+      if (parkedBotsPath) {
+        parkedDoc.bots[spBot.handle] = {
+          platform: disabledHandleToPlatform.get(spBot.handle),
+          parkedAt: nowIso,
+          reason: 'disabledPlatforms',
+          record: spBot
+        }
+        parkedDirty = true
+      }
+    } else {
+      activeSpecialists.push(spBot)
+    }
+  }
+
+  if (parkedDirty && parkedBotsPath) {
+    await writePrivateJsonAtomic(parkedBotsPath, {
+      schemaVersion: 1,
+      updatedAt: nowIso,
+      bots: parkedDoc.bots
+    })
   }
 
   const seededBots = [
@@ -499,26 +639,7 @@ async function seedBotsStoreIfAbsent(dshHome, presetsDir, allRecruitingTools = F
       createdBy: 'system',
       autoApprove: true
     },
-    ...preset.specialists.map((sp) => ({
-      id: `bot-${randomUUID().replace(/-/g, '').slice(0, 12)}`,
-      name: sp.name,
-      handle: sp.handle,
-      role: 'bot',
-      team: DEFAULT_RECRUITING_TEAM_ID,
-      avatar: { kind: 'initials', color: sp.color },
-      bio: sp.bio,
-      persona: sp.skipCommonRules ? sp.specificRules : `${sp.specificRules}\n\n${preset.commonRules}`,
-      skills: loadPresetSkills(presetsDir, sp.skillDirs ?? []),
-      connections: [],
-      apps: [],
-      tools: [],
-      model: null,
-      sessionId: null,
-      createdAt: now,
-      updatedAt: now,
-      createdBy: 'system',
-      autoApprove: true
-    }))
+    ...activeSpecialists
   ]
 
   const mergedBots = [...seededBots, ...existingBots.filter((b) => b?.role !== 'primary')]
@@ -534,7 +655,7 @@ async function seedBotsStoreIfAbsent(dshHome, presetsDir, allRecruitingTools = F
   return true
 }
 
-async function seedWorkbenchConfig(homeDir, bundledCliDir) {
+async function seedWorkbenchConfig(homeDir, bundledCliDir, explicitDisabledPlatforms = null) {
   const hrWorkspace = path.join(homeDir, '.local', 'share', 'zhiyu-workbench')
   const workbenchDir = path.join(hrWorkspace, '.workbench')
   const cfgPath = path.join(workbenchDir, 'config.json')
@@ -549,20 +670,27 @@ async function seedWorkbenchConfig(homeDir, bundledCliDir) {
   if (fsSync.existsSync(cfgPath)) {
     try {
       const cfg = JSON.parse(await fs.readFile(cfgPath, 'utf8'))
+      const effectiveDisabled = normalizeDisabledPlatforms(
+        Array.isArray(cfg.disabledPlatforms)
+          ? cfg.disabledPlatforms
+          : explicitDisabledPlatforms ?? []
+      )
       if (hasAll4(cfg.recruitingSkillsPath)) {
-        return false
+        return { changed: false, workbenchDir, disabledPlatforms: effectiveDisabled }
       }
+      // Preserve existing disabledPlatforms & autoOpenBotsOnStartup untouched on upgrade
       cfg.recruitingSkillsPath = bundledCliDir
       await fs.writeFile(cfgPath, `${JSON.stringify(cfg, null, 2)}\n`, {
         encoding: 'utf8',
         mode: 0o600
       })
-      return true
+      return { changed: true, workbenchDir, disabledPlatforms: effectiveDisabled }
     } catch {
       // Rewrite corrupt config
     }
   }
 
+  const disabledPlatforms = normalizeDisabledPlatforms(explicitDisabledPlatforms ?? [])
   const initialCfg = {
     zhiyuOrigin: process.env.ZHIYU_ORIGIN || 'https://zhiyu.ciqtek.com',
     hrWorkspace,
@@ -580,13 +708,15 @@ async function seedWorkbenchConfig(homeDir, bundledCliDir) {
       'recruiting-skills',
       'sessions',
       'liepin.json'
-    )
+    ),
+    disabledPlatforms,
+    autoOpenBotsOnStartup: true
   }
   await fs.writeFile(cfgPath, `${JSON.stringify(initialCfg, null, 2)}\n`, {
     encoding: 'utf8',
     mode: 0o600
   })
-  return true
+  return { changed: true, workbenchDir, disabledPlatforms }
 }
 
 async function seedAgentsMd(recruitingWorkdir, presetsDir, bundledCliDir) {
@@ -729,11 +859,14 @@ async function main() {
 
   const presetsDir = path.join(localPluginDir, 'vendor', 'presets')
   const allRecruitingTools = await resolveRecruitingToolDenyList(localPluginDir)
-  await seedBotsStoreIfAbsent(opts.dshHome, presetsDir, allRecruitingTools)
+  const wbCfgRes = await seedWorkbenchConfig(opts.homeDir, installedCliDir, opts.disabledPlatforms)
+  await seedBotsStoreIfAbsent(opts.dshHome, presetsDir, allRecruitingTools, {
+    workbenchDir: wbCfgRes.workbenchDir,
+    disabledPlatforms: wbCfgRes.disabledPlatforms
+  })
   await seedAgentsMd(recruitingWorkdir, presetsDir, installedCliDir)
   await seedCommissionWorkspace(commissionWorkdir, presetsDir)
   await installBundledCommissionUvIfPresent(opts.bundleDir, opts.homeDir)
-  await seedWorkbenchConfig(opts.homeDir, installedCliDir)
   await installUpdateCliWrapper(
     opts.homeDir,
     opts.nodeBin,

@@ -272,6 +272,7 @@ export const EXPECTED_BUSINESS_SKIP_CODES: ReadonlySet<string> = new Set([
 
 /** Normal policy guards, busy waits, expected business skips, and expected auth/404 statuses that must NEVER spam alerts. */
 export const BENIGN_NON_FAULT_CODES: ReadonlySet<string> = new Set([
+  'PLATFORM_DISABLED_ON_DEVICE',
   'BOT_JOB_WRITE_DISABLED',
   'CHANNEL_CONFLICT_ACTIVE_TASK',
   'DISPATCHER_SUMMARY_ONLY_REQUIRES_REPORT_TO_ME',
@@ -1493,6 +1494,22 @@ export class IncidentReporter {
 
     await Promise.all(
       ALL_PLATFORMS.map(async (plat) => {
+        if (this.configStore.isPlatformDisabledSync(plat)) {
+          platformStops[plat] = {
+            present: false,
+            code: null,
+            isSessionExpiryOnly: false
+          }
+          lockCounts[plat] = 0
+          lockPresence[plat] = false
+          lockSummary[plat] = {
+            activeCount: 0,
+            deadPidCount: 0,
+            staleCount: 0,
+            oldestLockAgeSec: null
+          }
+          return
+        }
         const [stop, locks] = await Promise.all([
           this.inspectPlatformStop(plat),
           this.inspectPlatformLocks(plat)
@@ -1660,6 +1677,9 @@ export class IncidentReporter {
     details?: unknown
     errorMeta?: CliErrorMeta | null
   }): void {
+    if (params.platform && this.configStore.isPlatformDisabledSync(params.platform)) {
+      return
+    }
     const classified = classifyToolOrCliFault(params)
     if (!classified) return
     this.notifyAuto({
@@ -1743,6 +1763,10 @@ export class IncidentReporter {
 
     await Promise.all(
       ALL_PLATFORMS.map(async (plat) => {
+        if (this.configStore.isPlatformDisabledSync(plat)) {
+          this.platformStopPresent.set(plat, false)
+          return
+        }
         const stop = await this.inspectPlatformStop(plat)
         this.platformStopPresent.set(plat, stop.present)
       })
@@ -1809,8 +1833,12 @@ export class IncidentReporter {
       // Missing or invalid tickets.json is non-fatal
     }
 
-    // Trigger 3 & Trigger 4: platform-stop transitions + stale dead-PID locks
+    // Trigger 3 & Trigger 4: platform-stop transitions + stale dead-PID locks (skip disabled platforms)
     for (const plat of ALL_PLATFORMS) {
+      if (this.configStore.isPlatformDisabledSync(plat)) {
+        this.platformStopPresent.set(plat, false)
+        continue
+      }
       const stop = await this.inspectPlatformStop(plat)
       const wasPresent = this.platformStopPresent.get(plat) ?? false
       this.platformStopPresent.set(plat, stop.present)

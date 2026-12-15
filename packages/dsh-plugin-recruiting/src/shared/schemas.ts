@@ -468,6 +468,8 @@ export const recruitingPluginConfigSchema = z.object({
   liepinSessionPath: z.string().min(1),
   dispatcherSummaryOnly: z.boolean().default(true),
   blockerDesktopNotify: z.boolean().default(true),
+  disabledPlatforms: z.array(platformIdSchema).default([]),
+  autoOpenBotsOnStartup: z.boolean().default(true),
   channelAccounts: channelAccountsConfigMapSchema
 })
 

@@ -15,8 +15,92 @@ const repoRoot = resolve(__dirname, '..');
 const args = process.argv.slice(2);
 const profileArg = args.find((a) => a.startsWith('--profile='))?.split('=')[1]
   ?? (args.includes('--profile') ? args[args.indexOf('--profile') + 1] : 'desktop');
+const workspaceArg = args.find((a) => a.startsWith('--workspace='))?.split('=')[1]
+  ?? (args.includes('--workspace') ? args[args.indexOf('--workspace') + 1] : null);
 const autoApprove = args.find((a) => a.startsWith('--auto-approve='))?.split('=')[1] !== 'false';
 const dryRun = args.includes('--dry-run');
+
+const ALL_RECRUITING_PLATFORMS = ['liepin', 'boss', 'zhilian', '51job'];
+const PLATFORM_TO_BOT_HANDLE = {
+  liepin: 'liepin',
+  boss: 'boss',
+  zhilian: 'zhilian',
+  '51job': 'job51',
+};
+const BOT_HANDLE_TO_PLATFORM = {
+  liepin: 'liepin',
+  boss: 'boss',
+  zhilian: 'zhilian',
+  job51: '51job',
+  '51job': '51job',
+};
+
+function normalizeDisabledPlatforms(raw) {
+  if (!Array.isArray(raw) || raw.length === 0) return [];
+  const present = new Set();
+  for (const item of raw) {
+    if (typeof item !== 'string') continue;
+    const clean = item.trim().toLowerCase();
+    if (ALL_RECRUITING_PLATFORMS.includes(clean)) present.add(clean);
+  }
+  return ALL_RECRUITING_PLATFORMS.filter((p) => present.has(p));
+}
+
+const hrWorkspaceDir = resolve(
+  workspaceArg || process.env.ZHIYU_HR_WORKSPACE || join(homedir(), '.local', 'share', 'zhiyu-workbench')
+);
+const workbenchDir = join(hrWorkspaceDir, '.workbench');
+const workbenchConfigPath = join(workbenchDir, 'config.json');
+const parkedBotsPath = join(workbenchDir, 'parked-bots.json');
+
+function readDisabledPlatformsFromConfig() {
+  if (!existsSync(workbenchConfigPath)) return [];
+  try {
+    const parsed = JSON.parse(readFileSync(workbenchConfigPath, 'utf8'));
+    return normalizeDisabledPlatforms(parsed?.disabledPlatforms);
+  } catch {
+    return [];
+  }
+}
+
+function readParkedBotsDoc() {
+  if (!existsSync(parkedBotsPath)) {
+    return { schemaVersion: 1, updatedAt: new Date(0).toISOString(), bots: {} };
+  }
+  try {
+    const parsed = JSON.parse(readFileSync(parkedBotsPath, 'utf8'));
+    const bots = parsed && typeof parsed.bots === 'object' && !Array.isArray(parsed.bots) ? { ...parsed.bots } : {};
+    return {
+      schemaVersion: 1,
+      updatedAt: typeof parsed?.updatedAt === 'string' ? parsed.updatedAt : new Date(0).toISOString(),
+      bots,
+    };
+  } catch {
+    return { schemaVersion: 1, updatedAt: new Date(0).toISOString(), bots: {} };
+  }
+}
+
+function removeHandlesFromBotsJson(botsJsonPath, handleSet) {
+  if (!existsSync(botsJsonPath) || handleSet.size === 0) return false;
+  try {
+    const doc = JSON.parse(readFileSync(botsJsonPath, 'utf8'));
+    const list = Array.isArray(doc?.bots) ? doc.bots : [];
+    const filtered = list.filter((b) => {
+      if (!b || typeof b !== 'object' || b.role === 'primary') return true;
+      const h = String(b.handle ?? '').trim().replace(/^@+/, '').toLowerCase();
+      return !handleSet.has(h);
+    });
+    if (filtered.length === list.length) return false;
+    writePrivateJsonAtomic(botsJsonPath, {
+      ...doc,
+      version: (Number(doc?.version) || 0) + 1,
+      bots: filtered,
+    });
+    return true;
+  } catch {
+    return false;
+  }
+}
 
 function parseSkillMarkdown(rawText, fallbackName) {
   const src = String(rawText ?? '').replace(/^\uFEFF/, '');
@@ -240,15 +324,19 @@ const primarySkills = loadPresetSkills(preset.primary.skillDirs ?? []);
 const specialistSkillsMap = new Map(
   preset.specialists.map((sp) => [sp.handle, loadPresetSkills(sp.skillDirs ?? [])])
 );
+const disabledPlatforms = readDisabledPlatformsFromConfig();
+const disabledHandles = new Set(disabledPlatforms.map((p) => PLATFORM_TO_BOT_HANDLE[p]).filter(Boolean));
 
 if (dryRun) {
   const teamName = preset.team?.name || DEFAULT_RECRUITING_TEAM_META.name;
   const teamColor = preset.team?.color || DEFAULT_RECRUITING_TEAM_META.color;
+  console.log(`[dry-run] disabledPlatforms=[${disabledPlatforms.join(', ')}] (config=${workbenchConfigPath})`);
   console.log(`[dry-run] primary @${preset.primary.handle} (role=primary, team=<none>): persona=${preset.primary.persona.length} chars, skills=${primarySkills.map((s) => `${s.name}(${s.content.length}c)`).join(', ')}`);
   for (const sp of preset.specialists) {
     const sks = specialistSkillsMap.get(sp.handle) ?? [];
     const persona = sp.skipCommonRules ? sp.specificRules : `${sp.specificRules}\n\n${preset.commonRules}`;
-    console.log(`[dry-run] specialist @${sp.handle} (role=bot, defaultTeam=${DEFAULT_RECRUITING_TEAM_ID}): persona=${persona.length} chars, skills=${sks.map((s) => `${s.name}(${s.content.length}c)`).join(', ')}`);
+    const stateTag = disabledHandles.has(sp.handle) ? ' [PARKED -> parked-bots.json]' : '';
+    console.log(`[dry-run] specialist @${sp.handle} (role=bot, defaultTeam=${DEFAULT_RECRUITING_TEAM_ID})${stateTag}: persona=${persona.length} chars, skills=${sks.map((s) => `${s.name}(${s.content.length}c)`).join(', ')}`);
   }
   console.log(`[dry-run] settings.json: dispatcher=router, teams.${DEFAULT_RECRUITING_TEAM_ID}="${teamName}" (${teamColor}, custom=true)`);
   process.exit(0);
@@ -318,14 +406,60 @@ console.log(`[ok] dispatcher: @${primaryRes.bot.handle} (${primaryRes.bot.name})
 const refreshed = await api('state');
 const byHandle = new Map((refreshed.bots ?? []).map((b) => [b.handle, b]));
 const memberIds = [];
+const parkedDoc = readParkedBotsDoc();
+let parkedDirty = false;
+const handlesToRemoveFromBotsJson = new Set();
+const syncNowIso = new Date().toISOString();
+const syncNowMs = Date.now();
+const botsJsonPath = join(cacheDir, 'bots.json');
 
 for (const sp of preset.specialists) {
   const existing = byHandle.get(sp.handle);
+  const parkedEntry = parkedDoc.bots?.[sp.handle];
+  const prevRecord = existing ?? parkedEntry?.record ?? null;
   const spSkills = specialistSkillsMap.get(sp.handle) ?? [];
   const targetTeam =
-    typeof existing?.team === 'string' && existing.team.trim().length > 0
-      ? existing.team.trim()
+    typeof prevRecord?.team === 'string' && prevRecord.team.trim().length > 0
+      ? prevRecord.team.trim()
       : DEFAULT_RECRUITING_TEAM_ID;
+  const fullPersona = sp.skipCommonRules ? sp.specificRules : `${sp.specificRules}\n\n${preset.commonRules}`;
+
+  if (disabledHandles.has(sp.handle)) {
+    const platform = BOT_HANDLE_TO_PLATFORM[sp.handle];
+    const updatedParkedRecord = {
+      ...(prevRecord ?? {}),
+      name: sp.name,
+      handle: sp.handle,
+      role: 'bot',
+      team: targetTeam,
+      avatar: prevRecord?.avatar ?? { kind: 'initials', color: sp.color },
+      bio: sp.bio,
+      persona: fullPersona,
+      skills: mergeBotSkills(prevRecord?.skills, spSkills),
+      connections: Array.isArray(prevRecord?.connections) ? prevRecord.connections : [],
+      apps: Array.isArray(prevRecord?.apps) ? prevRecord.apps : [],
+      tools: prevRecord?.tools ?? [],
+      model: prevRecord?.model !== undefined ? prevRecord.model : null,
+      sessionId: typeof prevRecord?.sessionId === 'string' ? prevRecord.sessionId : null,
+      createdAt: typeof prevRecord?.createdAt === 'number' ? prevRecord.createdAt : syncNowMs,
+      updatedAt: syncNowMs,
+      createdBy: typeof prevRecord?.createdBy === 'string' ? prevRecord.createdBy : 'system',
+      autoApprove,
+    };
+    parkedDoc.bots[sp.handle] = {
+      platform,
+      parkedAt: parkedEntry?.parkedAt ?? syncNowIso,
+      reason: 'disabledPlatforms',
+      record: updatedParkedRecord,
+    };
+    parkedDirty = true;
+    if (existing) {
+      handlesToRemoveFromBotsJson.add(sp.handle);
+    }
+    console.log(`[ok] specialist (parked): @${sp.handle} (${sp.name}) · kept hidden in parked-bots.json · skills=${updatedParkedRecord.skills.map((s) => s.name).join(',')}`);
+    continue;
+  }
+
   const res = await api('save', {
     bot: {
       ...(existing ? { id: existing.id } : {}),
@@ -335,16 +469,31 @@ for (const sp of preset.specialists) {
       team: targetTeam,
       avatar: { kind: 'initials', color: sp.color },
       bio: sp.bio,
-      persona: sp.skipCommonRules ? sp.specificRules : `${sp.specificRules}\n\n${preset.commonRules}`,
-      skills: mergeBotSkills(existing?.skills, spSkills),
-      ...(existing?.connections ? { connections: existing.connections } : {}),
-      ...(existing?.tools ? { tools: existing.tools } : {}),
-      ...(existing?.model !== undefined ? { model: existing.model } : {}),
+      persona: fullPersona,
+      skills: mergeBotSkills(prevRecord?.skills, spSkills),
+      ...(prevRecord?.connections ? { connections: prevRecord.connections } : {}),
+      ...(prevRecord?.tools ? { tools: prevRecord.tools } : {}),
+      ...(prevRecord?.model !== undefined ? { model: prevRecord.model } : {}),
       autoApprove,
     },
   });
+  if (parkedEntry) {
+    delete parkedDoc.bots[sp.handle];
+    parkedDirty = true;
+  }
   memberIds.push(res.bot.id);
   console.log(`[ok] specialist: @${res.bot.handle} (${res.bot.name}) · team=${res.bot.team ?? targetTeam} · skills=${(res.bot.skills ?? []).map((s) => s.name).join(',')}`);
+}
+
+if (parkedDirty) {
+  writePrivateJsonAtomic(parkedBotsPath, {
+    schemaVersion: 1,
+    updatedAt: syncNowIso,
+    bots: parkedDoc.bots,
+  });
+}
+if (handlesToRemoveFromBotsJson.size > 0) {
+  removeHandlesFromBotsJson(botsJsonPath, handlesToRemoveFromBotsJson);
 }
 
 const afterBots = await api('state');

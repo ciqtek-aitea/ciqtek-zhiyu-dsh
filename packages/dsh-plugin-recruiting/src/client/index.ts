@@ -1,6 +1,7 @@
 export * from './types.js'
 export * from './lib/review-utils.js'
 export * from './lib/channel-auto-sync.js'
+export * from './lib/cold-start-bots-panel.js'
 export * from './lib/demo-data.js'
 export * from './components/ReviewWorkbench.js'
 export * from './components/Modals.js'

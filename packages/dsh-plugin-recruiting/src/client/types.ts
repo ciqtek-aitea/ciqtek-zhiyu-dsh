@@ -109,6 +109,8 @@ export interface RecruitingChannelsResponse {
   descriptors: ChannelDescriptor[]
   statuses: ChannelSessionStatus[]
   slotStatuses?: ChannelSessionStatus[]
+  disabledPlatforms?: PlatformId[]
+  enabledPlatforms?: PlatformId[]
 }
 
 export interface PushBatchRequest {
@@ -189,6 +191,9 @@ export interface SaveJobPromptPayload {
 export interface RecruitingPreferencesView {
   dispatcherSummaryOnly: boolean
   blockerDesktopNotify?: boolean
+  disabledPlatforms?: PlatformId[]
+  enabledPlatforms?: PlatformId[]
+  autoOpenBotsOnStartup?: boolean
 }
 
 export interface CliStatusView {

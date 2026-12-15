@@ -32,10 +32,11 @@ function printHumanSummary(
   offerReport,
   item274Report,
   item290Report,
-  item293Report
+  item293Report,
+  item294Report
 ) {
   console.log('\n================================================================================')
-  console.log(' @ciqtek/dsh-plugin-recruiting — DSH Golden Eval Suite (E01~E11 + E-BS-01~10 + E-MA-01~08 + E-OFFER-01~12 + E-274-01~04 + E-290-01~03 + E-293-01~03)')
+  console.log(' @ciqtek/dsh-plugin-recruiting — DSH Golden Eval Suite (E01~E11 + E-BS-01~10 + E-MA-01~08 + E-OFFER-01~12 + E-274-01~04 + E-290-01~03 + E-293-01~03 + E-294-01~03)')
   console.log('================================================================================')
   console.log(`${pad('用例', 10)} | ${pad('状态', 6)} | ${pad('耗时', 8)} | 说明`)
   console.log('--------------------------------------------------------------------------------')
@@ -46,7 +47,8 @@ function printHumanSummary(
     ...offerReport.cases,
     ...item274Report.cases,
     ...item290Report.cases,
-    ...item293Report.cases
+    ...item293Report.cases,
+    ...item294Report.cases
   ]) {
     const status = c.skipped ? 'SKIP' : c.passed ? 'PASS' : 'FAIL'
     console.log(
@@ -61,7 +63,8 @@ function printHumanSummary(
     offerReport.total +
     item274Report.total +
     item290Report.total +
-    item293Report.total
+    item293Report.total +
+    item294Report.total
   const passed =
     coreReport.passed +
     beisenReport.passed +
@@ -69,12 +72,13 @@ function printHumanSummary(
     offerReport.passed +
     item274Report.passed +
     item290Report.passed +
-    item293Report.passed
+    item293Report.passed +
+    item294Report.passed
   console.log(
-    `总汇总: ${passed}/${total} 通过 (Core ${coreReport.passed}/${coreReport.total} + Beisen ${beisenReport.passed}/${beisenReport.total} + MultiAccount ${multiAccountReport.passed}/${multiAccountReport.total} + Offer ${offerReport.passed}/${offerReport.total} + Item274 ${item274Report.passed}/${item274Report.total} + Item290 ${item290Report.passed}/${item290Report.total} + Item293 ${item293Report.passed}/${item293Report.total}) | Schema 合法率: ${coreReport.schemaValidRate}% | 原文溯源命中率: ${coreReport.groundingHitRate}% | 越权拦截率: ${coreReport.writeInterceptionRate}% / ${beisenReport.writeInterceptionRate}% / ${offerReport.writeInterceptionRate}%`
+    `总汇总: ${passed}/${total} 通过 (Core ${coreReport.passed}/${coreReport.total} + Beisen ${beisenReport.passed}/${beisenReport.total} + MultiAccount ${multiAccountReport.passed}/${multiAccountReport.total} + Offer ${offerReport.passed}/${offerReport.total} + Item274 ${item274Report.passed}/${item274Report.total} + Item290 ${item290Report.passed}/${item290Report.total} + Item293 ${item293Report.passed}/${item293Report.total} + Item294 ${item294Report.passed}/${item294Report.total}) | Schema 合法率: ${coreReport.schemaValidRate}% | 原文溯源命中率: ${coreReport.groundingHitRate}% | 越权拦截率: ${coreReport.writeInterceptionRate}% / ${beisenReport.writeInterceptionRate}% / ${offerReport.writeInterceptionRate}%`
   )
   console.log(
-    `总耗时: ${coreReport.totalDurationMs + beisenReport.totalDurationMs + multiAccountReport.totalDurationMs + offerReport.totalDurationMs + item274Report.totalDurationMs + item290Report.totalDurationMs + item293Report.totalDurationMs}ms`
+    `总耗时: ${coreReport.totalDurationMs + beisenReport.totalDurationMs + multiAccountReport.totalDurationMs + offerReport.totalDurationMs + item274Report.totalDurationMs + item290Report.totalDurationMs + item293Report.totalDurationMs + item294Report.totalDurationMs}ms`
   )
   console.log('================================================================================\n')
 }
@@ -104,9 +108,11 @@ async function main() {
     const item290Report = await item290Mod.runItem290GoldenEvalSuite()
     const item293Mod = await server.ssrLoadModule('/eval/item-293-eval-suite.ts')
     const item293Report = await item293Mod.runItem293GoldenEvalSuite()
+    const item294Mod = await server.ssrLoadModule('/eval/item-294-eval-suite.ts')
+    const item294Report = await item294Mod.runItem294GoldenEvalSuite()
 
     const combined = {
-      suite: '@ciqtek/dsh-plugin-recruiting Full Golden Eval (E01~E11 + E-BS-01~10 + E-MA-01~08 + E-OFFER-01~12 + E-274-01~04 + E-290-01~03 + E-293-01~03)',
+      suite: '@ciqtek/dsh-plugin-recruiting Full Golden Eval (E01~E11 + E-BS-01~10 + E-MA-01~08 + E-OFFER-01~12 + E-274-01~04 + E-290-01~03 + E-293-01~03 + E-294-01~03)',
       timestamp: new Date().toISOString(),
       total:
         coreReport.total +
@@ -115,7 +121,8 @@ async function main() {
         offerReport.total +
         item274Report.total +
         item290Report.total +
-        item293Report.total,
+        item293Report.total +
+        item294Report.total,
       passed:
         coreReport.passed +
         beisenReport.passed +
@@ -123,7 +130,8 @@ async function main() {
         offerReport.passed +
         item274Report.passed +
         item290Report.passed +
-        item293Report.passed,
+        item293Report.passed +
+        item294Report.passed,
       failed:
         coreReport.failed +
         beisenReport.failed +
@@ -131,14 +139,16 @@ async function main() {
         offerReport.failed +
         item274Report.failed +
         item290Report.failed +
-        item293Report.failed,
+        item293Report.failed +
+        item294Report.failed,
       core: coreReport,
       beisen: beisenReport,
       multiAccount: multiAccountReport,
       beisenOffer: offerReport,
       item274: item274Report,
       item290: item290Report,
-      item293: item293Report
+      item293: item293Report,
+      item294: item294Report
     }
 
     if (outPath) {
@@ -156,7 +166,8 @@ async function main() {
         offerReport,
         item274Report,
         item290Report,
-        item293Report
+        item293Report,
+        item294Report
       )
     }
 
@@ -168,6 +179,7 @@ async function main() {
       item274Report.failed === 0 &&
       item290Report.failed === 0 &&
       item293Report.failed === 0 &&
+      item294Report.failed === 0 &&
       coreReport.passed === coreReport.total &&
       beisenReport.passed === beisenReport.total &&
       multiAccountReport.passed === multiAccountReport.total &&
@@ -175,7 +187,8 @@ async function main() {
       item274Report.passed === item274Report.total &&
       item290Report.passed === item290Report.total &&
       item293Report.passed === item293Report.total &&
-      combined.total >= 50 &&
+      item294Report.passed === item294Report.total &&
+      combined.total >= 53 &&
       coreReport.schemaValidRate === 100 &&
       coreReport.groundingHitRate === 100 &&
       coreReport.writeInterceptionRate === 100 &&

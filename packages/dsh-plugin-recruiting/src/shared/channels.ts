@@ -12,6 +12,86 @@ import {
 
 export { DEFAULT_ACCOUNT_SLOT_ID, MAX_CHANNEL_ACCOUNT_SLOTS }
 
+export const ALL_RECRUITING_PLATFORMS: readonly PlatformId[] = Object.freeze([
+  'liepin',
+  'boss',
+  'zhilian',
+  '51job'
+])
+
+export const PLATFORM_DISPLAY_LABELS: Readonly<Record<PlatformId, string>> = Object.freeze({
+  liepin: '猎聘',
+  boss: 'BOSS直聘',
+  zhilian: '智联招聘',
+  '51job': '前程无忧'
+})
+
+export const PLATFORM_TO_BOT_HANDLE: Readonly<Record<PlatformId, string>> = Object.freeze({
+  liepin: 'liepin',
+  boss: 'boss',
+  zhilian: 'zhilian',
+  '51job': 'job51'
+})
+
+export const BOT_HANDLE_TO_PLATFORM: Readonly<Record<string, PlatformId>> = Object.freeze({
+  liepin: 'liepin',
+  boss: 'boss',
+  zhilian: 'zhilian',
+  job51: '51job',
+  '51job': '51job'
+})
+
+export const PLATFORM_DISABLED_ON_DEVICE_CODE = 'PLATFORM_DISABLED_ON_DEVICE' as const
+
+export function isKnownPlatformId(value: unknown): value is PlatformId {
+  return value === 'liepin' || value === 'boss' || value === 'zhilian' || value === '51job'
+}
+
+export function normalizeDisabledPlatforms(raw?: readonly unknown[] | null): PlatformId[] {
+  if (!Array.isArray(raw) || raw.length === 0) return []
+  const present = new Set<PlatformId>()
+  for (const entry of raw) {
+    if (typeof entry !== 'string') continue
+    const clean = entry.trim().toLowerCase()
+    if (isKnownPlatformId(clean)) {
+      present.add(clean)
+    }
+  }
+  return ALL_RECRUITING_PLATFORMS.filter((p) => present.has(p))
+}
+
+export function getEnabledPlatforms(disabledPlatforms?: readonly PlatformId[] | null): PlatformId[] {
+  const disabledSet = new Set(normalizeDisabledPlatforms(disabledPlatforms))
+  return ALL_RECRUITING_PLATFORMS.filter((p) => !disabledSet.has(p))
+}
+
+export function isPlatformDisabled(
+  platform: PlatformId,
+  disabledPlatforms?: readonly PlatformId[] | null
+): boolean {
+  if (!Array.isArray(disabledPlatforms) || disabledPlatforms.length === 0) return false
+  return disabledPlatforms.includes(platform)
+}
+
+export function resolvePlatformFromBotHandle(rawHandle: string | null | undefined): PlatformId | null {
+  if (typeof rawHandle !== 'string') return null
+  const clean = rawHandle.trim().replace(/^@+/, '').toLowerCase()
+  if (!clean) return null
+  return BOT_HANDLE_TO_PLATFORM[clean] ?? null
+}
+
+export function formatPlatformDisabledMessage(
+  platform: PlatformId,
+  disabledPlatforms?: readonly PlatformId[] | null
+): string {
+  const targetLabel = PLATFORM_DISPLAY_LABELS[platform]
+  const enabledLabels = getEnabledPlatforms(disabledPlatforms).map((p) => PLATFORM_DISPLAY_LABELS[p])
+  if (enabledLabels.length > 0) {
+    return `当前设备暂未开放「${targetLabel}」渠道，目前仅开放 ${enabledLabels.join('、')}。`
+  }
+  return `当前设备暂未开放「${targetLabel}」渠道。`
+}
+
 export const ACCOUNT_SLOT_ID_PATTERN = /^[a-z0-9][a-z0-9-]{0,23}$/
 
 export const RESERVED_ACCOUNT_SLOT_IDS: ReadonlySet<string> = new Set([

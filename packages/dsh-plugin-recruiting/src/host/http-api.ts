@@ -16,7 +16,11 @@ import {
   upsertJobPromptInputSchema,
   zhiyuReviewerProfileSnapshotSchema
 } from '../shared/schemas.js'
-import { makeChannelSlotKey } from '../shared/channels.js'
+import {
+  PLATFORM_DISABLED_ON_DEVICE_CODE,
+  formatPlatformDisabledMessage,
+  makeChannelSlotKey
+} from '../shared/channels.js'
 import {
   classifyHumanJudgment,
   isVisibleInCalibrationWorkbench,
@@ -44,6 +48,7 @@ import { executeWithPreExecuteGuard } from './guard-policy.js'
 import { extractLocalAttachmentText } from './services/attachment-text-extractor.js'
 import { CaptureBatchStore } from './services/capture-batch-store.js'
 import type { BeisenWorkflowService } from './services/beisen-service.js'
+import type { BotVisibilityReconciler } from './services/bot-visibility-reconciler.js'
 import { BeisenWebProtocolError } from './services/beisen-web-quark.js'
 import type { DingTalkHmService } from './services/dingtalk-hm-service.js'
 import {
@@ -118,6 +123,7 @@ export interface RecruitingHttpRouterDependencies {
   mobileRelayService?: MobileRelayService
   incidentReporter?: IncidentReporter
   blockerWatcher?: SpecialistBlockerWatcher
+  botVisibilityReconciler?: BotVisibilityReconciler
   diagnosticsExecutor?: CommandExecutor
 }
 
@@ -342,6 +348,9 @@ export function mapErrorToResponse(err: unknown): HttpResponseLike {
   }
   if (code === 'ENOENT' || code === 'ACCOUNT_SLOT_NOT_FOUND' || /NOT_FOUND/.test(errorObj.message)) {
     return jsonError(404, code, errorObj.message)
+  }
+  if (code === PLATFORM_DISABLED_ON_DEVICE_CODE) {
+    return jsonError(403, code, errorObj.message)
   }
   if (
     code === 'ACCOUNT_LOCK_ACTIVE_PID' ||
@@ -927,7 +936,9 @@ export function createRecruitingHttpRouter(
             data: {
               descriptors: coordinator.listChannels(),
               statuses: coordinator.getAllStatuses(),
-              slotStatuses: coordinator.getAllSlotStatuses()
+              slotStatuses: coordinator.getAllSlotStatuses(),
+              disabledPlatforms: configStore.getDisabledPlatformsSync(),
+              enabledPlatforms: configStore.getEnabledPlatformsSync()
             }
           })
         }
@@ -977,7 +988,8 @@ export function createRecruitingHttpRouter(
             .catch(() => [])
           const byPlatform = {} as Record<PlatformId, ChannelAccountSlotStatusView[]>
           const flatSlots: ChannelAccountSlotStatusView[] = []
-          for (const platform of ['liepin', 'boss', 'zhilian', '51job'] as const) {
+          const enabledPlatforms = configStore.getEnabledPlatformsSync()
+          for (const platform of enabledPlatforms) {
             const slotsForPlat = allSlots[platform] ?? []
             const views: ChannelAccountSlotStatusView[] = slotsForPlat.map((slot) => {
               const st = coordinator.getStatus(platform, slot.accountId)
@@ -996,13 +1008,34 @@ export function createRecruitingHttpRouter(
             byPlatform,
             slots: flatSlots
           }
-          return jsonOk({ ok: true, data: responsePayload, ...responsePayload })
+          return jsonOk({
+            ok: true,
+            data: {
+              ...responsePayload,
+              disabledPlatforms: configStore.getDisabledPlatformsSync(),
+              enabledPlatforms
+            },
+            ...responsePayload,
+            disabledPlatforms: configStore.getDisabledPlatformsSync(),
+            enabledPlatforms
+          })
+        }
+
+        const rejectIfPlatformDisabled = (platform: PlatformId): HttpResponseLike | null => {
+          if (!configStore.isPlatformDisabledSync(platform)) return null
+          return jsonError(
+            403,
+            PLATFORM_DISABLED_ON_DEVICE_CODE,
+            formatPlatformDisabledMessage(platform, configStore.getDisabledPlatformsSync())
+          )
         }
 
         // 2c. POST /api/recruiting/channels/:platform/accounts
         const createAccountMatch = /^\/api\/recruiting\/channels\/([^/]+)\/accounts$/.exec(cleanPath)
         if (method === 'POST' && createAccountMatch) {
           const platform = parsePlatformParam(createAccountMatch[1])
+          const disabledRes = rejectIfPlatformDisabled(platform)
+          if (disabledRes) return disabledRes
           const parsed = createAccountSlotBodySchema.parse(req.body ?? {})
           const created = await configStore.addChannelAccountSlot(platform, parsed)
           if (cliRunner) {
@@ -1022,6 +1055,8 @@ export function createRecruitingHttpRouter(
         )
         if (method === 'PATCH' && patchAccountMatch) {
           const platform = parsePlatformParam(patchAccountMatch[1])
+          const disabledRes = rejectIfPlatformDisabled(platform)
+          if (disabledRes) return disabledRes
           const accountId = decodeURIComponent(patchAccountMatch[2])
           const parsed = updateAccountSlotBodySchema.parse(req.body ?? {})
           const updated = await configStore.updateChannelAccountSlot(platform, accountId, parsed)
@@ -1046,6 +1081,8 @@ export function createRecruitingHttpRouter(
         )
         if (method === 'DELETE' && deleteAccountMatch) {
           const platform = parsePlatformParam(deleteAccountMatch[1])
+          const disabledRes = rejectIfPlatformDisabled(platform)
+          if (disabledRes) return disabledRes
           const accountId = decodeURIComponent(deleteAccountMatch[2])
           if (accountId === DEFAULT_ACCOUNT_SLOT_ID) {
             return jsonError(
@@ -1093,6 +1130,8 @@ export function createRecruitingHttpRouter(
           /^\/api\/recruiting\/channels\/([^/]+)\/(?:sync-snapshot|sync-session)$/.exec(cleanPath)
         if (method === 'POST' && (syncMatch || cleanPath === '/api/recruiting/liepin/sync-session')) {
           const platform: PlatformId = syncMatch ? parsePlatformParam(syncMatch[1]) : 'liepin'
+          const disabledRes = rejectIfPlatformDisabled(platform)
+          if (disabledRes) return disabledRes
           const rawBodyObj =
             req.body && typeof req.body === 'object' && !Array.isArray(req.body)
               ? (req.body as Record<string, unknown>)
@@ -1129,6 +1168,8 @@ export function createRecruitingHttpRouter(
         const modeMatch = /^\/api\/recruiting\/channels\/([^/]+)\/mode$/.exec(cleanPath)
         if (method === 'POST' && modeMatch) {
           const platform = parsePlatformParam(modeMatch[1])
+          const disabledRes = rejectIfPlatformDisabled(platform)
+          if (disabledRes) return disabledRes
           const parsed = channelModeBodySchema.parse(req.body)
           const accountId = parsed.accountId ?? query.accountId?.trim() ?? undefined
           const status =
@@ -1153,6 +1194,8 @@ export function createRecruitingHttpRouter(
         const clearStopMatch = /^\/api\/recruiting\/channels\/([^/]+)\/clear-stop$/.exec(cleanPath)
         if (method === 'POST' && clearStopMatch) {
           const platform = parsePlatformParam(clearStopMatch[1])
+          const disabledRes = rejectIfPlatformDisabled(platform)
+          if (disabledRes) return disabledRes
           const parsed = channelClearStopBodySchema.parse(req.body ?? {})
           if (parsed.confirmVerified === false) {
             return jsonError(
@@ -1176,6 +1219,8 @@ export function createRecruitingHttpRouter(
           /^\/api\/recruiting\/channels\/([^/]+)\/reconcile-stale-lock$/.exec(cleanPath)
         if (method === 'POST' && reconcileStaleLockMatch) {
           const platform = parsePlatformParam(reconcileStaleLockMatch[1])
+          const disabledRes = rejectIfPlatformDisabled(platform)
+          if (disabledRes) return disabledRes
           const parsed = channelReconcileStaleLockBodySchema.parse(req.body ?? {})
           const accountId = parsed.accountId ?? query.accountId?.trim() ?? undefined
           const result = await coordinator.reconcileStaleLock(platform, {
@@ -1196,6 +1241,8 @@ export function createRecruitingHttpRouter(
           /^\/api\/recruiting\/channels\/([^/]+)\/disconnect-webview$/.exec(cleanPath)
         if (method === 'POST' && disconnectWebviewMatch) {
           const platform = parsePlatformParam(disconnectWebviewMatch[1])
+          const disabledRes = rejectIfPlatformDisabled(platform)
+          if (disabledRes) return disabledRes
           const parsed = channelDisconnectWebviewBodySchema.parse(req.body ?? {})
           const accountId = parsed.accountId ?? query.accountId?.trim() ?? undefined
           const result = await coordinator.disconnectPartitionWebview(platform, accountId)
@@ -2375,7 +2422,10 @@ export function createRecruitingHttpRouter(
           const cfg = await configStore.getConfig()
           const prefs = {
             dispatcherSummaryOnly: cfg.dispatcherSummaryOnly,
-            blockerDesktopNotify: cfg.blockerDesktopNotify !== false
+            blockerDesktopNotify: cfg.blockerDesktopNotify !== false,
+            disabledPlatforms: configStore.getDisabledPlatformsSync(),
+            enabledPlatforms: configStore.getEnabledPlatformsSync(),
+            autoOpenBotsOnStartup: cfg.autoOpenBotsOnStartup !== false
           }
           return jsonOk({ ok: true, data: prefs, ...prefs })
         }
@@ -2383,7 +2433,9 @@ export function createRecruitingHttpRouter(
         if (method === 'PATCH' && cleanPath === '/api/recruiting/preferences') {
           const bodySchema = z.object({
             dispatcherSummaryOnly: z.boolean().optional(),
-            blockerDesktopNotify: z.boolean().optional()
+            blockerDesktopNotify: z.boolean().optional(),
+            disabledPlatforms: z.array(platformIdSchema).optional(),
+            autoOpenBotsOnStartup: z.boolean().optional()
           })
           const parsed = bodySchema.parse(req.body ?? {})
           const updated = await configStore.updateConfig({
@@ -2392,11 +2444,25 @@ export function createRecruitingHttpRouter(
               : {}),
             ...(parsed.blockerDesktopNotify !== undefined
               ? { blockerDesktopNotify: parsed.blockerDesktopNotify }
+              : {}),
+            ...(parsed.disabledPlatforms !== undefined
+              ? { disabledPlatforms: parsed.disabledPlatforms }
+              : {}),
+            ...(parsed.autoOpenBotsOnStartup !== undefined
+              ? { autoOpenBotsOnStartup: parsed.autoOpenBotsOnStartup }
               : {})
           })
+          if (parsed.disabledPlatforms !== undefined && deps.botVisibilityReconciler) {
+            await deps.botVisibilityReconciler
+              .reconcile(updated.disabledPlatforms ?? [])
+              .catch(() => undefined)
+          }
           const prefs = {
             dispatcherSummaryOnly: updated.dispatcherSummaryOnly,
-            blockerDesktopNotify: updated.blockerDesktopNotify !== false
+            blockerDesktopNotify: updated.blockerDesktopNotify !== false,
+            disabledPlatforms: configStore.getDisabledPlatformsSync(),
+            enabledPlatforms: configStore.getEnabledPlatformsSync(),
+            autoOpenBotsOnStartup: updated.autoOpenBotsOnStartup !== false
           }
           return jsonOk({ ok: true, data: prefs, ...prefs })
         }
