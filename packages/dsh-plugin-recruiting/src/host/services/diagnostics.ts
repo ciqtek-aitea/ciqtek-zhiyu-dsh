@@ -93,8 +93,13 @@ export async function runRecruitingDiagnostics(
       : null
 
     const liepinSlotDir = deps.channelCoordinator.getSlotStateDir('liepin')
+    const liepinWorkspaceDir =
+      deps.channelCoordinator.getSlotWorkspaceDir?.('liepin:default') ?? config.hrWorkspace
     const [liepinLocks, liepinStop] = await Promise.all([
-      inspectSlotLocksAndIntents(liepinSlotDir, { platform: 'liepin' }).catch(() => null),
+      inspectSlotLocksAndIntents(liepinSlotDir, {
+        platform: 'liepin',
+        workspaceDir: liepinWorkspaceDir
+      }).catch(() => null),
       inspectPlatformStopFile('liepin', stateRootOverride).catch(() => null)
     ])
 
@@ -161,8 +166,12 @@ export async function runRecruitingDiagnostics(
       const label = PLATFORM_DIAG_LABELS[platform]
       const status = deps.channelCoordinator.getStatus(platform)
       const slotDir = deps.channelCoordinator.getSlotStateDir(platform)
+      const slotWorkspaceDir =
+        deps.channelCoordinator.getSlotWorkspaceDir?.(`${platform}:default`) ?? config.hrWorkspace
       const [lockInspection, stopInspection, doctorRes] = await Promise.all([
-        inspectSlotLocksAndIntents(slotDir, { platform }).catch(() => null),
+        inspectSlotLocksAndIntents(slotDir, { platform, workspaceDir: slotWorkspaceDir }).catch(
+          () => null
+        ),
         inspectPlatformStopFile(platform, stateRootOverride).catch(() => null),
         nodeCheck.ok && deps.cliRunner
           ? deps.cliRunner.channelDoctor(platform, config.hrWorkspace).catch(() => null)

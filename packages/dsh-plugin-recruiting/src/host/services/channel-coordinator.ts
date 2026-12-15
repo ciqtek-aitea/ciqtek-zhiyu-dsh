@@ -4727,8 +4727,10 @@ export class ChannelSessionCoordinator {
   ): Promise<ChannelWorkspaceWarning | null> {
     const { platform, slotKey } = this.resolveSlotTarget(target)
     const slotDir = this.getSlotStateDir(slotKey)
+    const slotWorkspace = this.getSlotWorkspaceDir(slotKey)
     const lockInspection = await inspectSlotLocksAndIntents(slotDir, {
       platform,
+      workspaceDir: slotWorkspace,
       now: this.now,
       isPidAlive: this.isPidAlive
     }).catch(() => null)
@@ -4761,8 +4763,10 @@ export class ChannelSessionCoordinator {
     if (!stopHit && !inspection) {
       if (isWriteLockErrorCode(code, message)) {
         const slotDir = this.getSlotStateDir(slotKey)
+        const slotWorkspace = this.getSlotWorkspaceDir(slotKey)
         const lockInspection = await inspectSlotLocksAndIntents(slotDir, {
           platform,
+          workspaceDir: slotWorkspace,
           now: this.now,
           isPidAlive: this.isPidAlive
         }).catch(() => null)
@@ -5090,6 +5094,7 @@ export class ChannelSessionCoordinator {
 
     const inspected = await inspectSlotLocksAndIntents(slotDir, {
       platform,
+      workspaceDir: slotWorkspace,
       now: this.now,
       isPidAlive: this.isPidAlive
     })
@@ -5236,6 +5241,7 @@ export class ChannelSessionCoordinator {
     }> => {
       const remaining = await inspectSlotLocksAndIntents(slotDir, {
         platform,
+        workspaceDir: slotWorkspace,
         now: this.now,
         isPidAlive: this.isPidAlive
       }).catch(() => null)

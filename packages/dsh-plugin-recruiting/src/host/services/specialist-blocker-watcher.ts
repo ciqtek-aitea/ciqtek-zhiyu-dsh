@@ -893,17 +893,28 @@ export class SpecialistBlockerWatcher {
     accountId: string
     label: string
     dir: string
+    workspaceDir: string | null
   }> {
-    const out: Array<{ platform: PlatformId; accountId: string; label: string; dir: string }> = []
+    const out: Array<{
+      platform: PlatformId
+      accountId: string
+      label: string
+      dir: string
+      workspaceDir: string | null
+    }> = []
     const seenDirs = new Set<string>()
     const root = this.getPlatformStateRoot()
+    const defaultWorkspaceDir =
+      typeof this.configStore.getHrWorkspace === 'function'
+        ? this.configStore.getHrWorkspace()
+        : null
 
     // 1. Always include primary default platform operation directories (skip disabled platforms)
     for (const platform of ALL_PLATFORMS) {
       if (this.configStore.isPlatformDisabledSync(platform)) continue
       const dir = path.join(root, PLATFORM_STATE_DIR_NAMES[platform])
       seenDirs.add(path.resolve(dir))
-      out.push({ platform, accountId: 'default', label: '', dir })
+      out.push({ platform, accountId: 'default', label: '', dir, workspaceDir: defaultWorkspaceDir })
     }
 
     // 2. Include any multi-account secondary slot state directories configured in ConfigStore
@@ -915,11 +926,14 @@ export class SpecialistBlockerWatcher {
           const slotDir = path.dirname(slot.sessionPath)
           const resolved = path.resolve(slotDir)
           if (seenDirs.has(resolved)) {
-            if (slot.accountId === 'default' && slot.label) {
+            if (slot.accountId === 'default') {
               const existing = out.find(
                 (x) => x.platform === platform && x.accountId === 'default'
               )
-              if (existing) existing.label = slot.label
+              if (existing) {
+                if (slot.label) existing.label = slot.label
+                if (slot.workspaceDir) existing.workspaceDir = slot.workspaceDir
+              }
             }
             continue
           }
@@ -928,7 +942,8 @@ export class SpecialistBlockerWatcher {
             platform,
             accountId: slot.accountId,
             label: slot.label,
-            dir: slotDir
+            dir: slotDir,
+            workspaceDir: slot.workspaceDir ?? defaultWorkspaceDir
           })
         }
       }
@@ -962,7 +977,8 @@ export class SpecialistBlockerWatcher {
 
   private async inspectStaleLock(
     dir: string,
-    platform?: PlatformId
+    platform?: PlatformId,
+    workspaceDir?: string | null
   ): Promise<{
     stuck: boolean
     lockFiles: string[]
@@ -972,6 +988,7 @@ export class SpecialistBlockerWatcher {
   }> {
     const inspected = await inspectSlotLocksAndIntents(dir, {
       platform,
+      workspaceDir,
       now: this.now,
       isPidAlive: this.isPidAlive,
       staleLockThresholdMs: this.staleLockThresholdMs
@@ -1027,7 +1044,7 @@ export class SpecialistBlockerWatcher {
         const key = `${slot.platform}:${slot.accountId}`
         const stop = await this.inspectStopFile(path.join(slot.dir, 'platform-stop.json'))
         this.platformStopPresent.set(key, stop.present)
-        const lock = await this.inspectStaleLock(slot.dir, slot.platform)
+        const lock = await this.inspectStaleLock(slot.dir, slot.platform, slot.workspaceDir)
         this.staleLockPresent.set(key, lock.stuck)
       })
     )
@@ -1313,7 +1330,7 @@ export class SpecialistBlockerWatcher {
       }
 
       // 2. account.lock / stuck lock detection
-      const lock = await this.inspectStaleLock(slot.dir, slot.platform)
+      const lock = await this.inspectStaleLock(slot.dir, slot.platform, slot.workspaceDir)
       const wasLockStuck = this.staleLockPresent.get(slotKey) ?? false
       this.staleLockPresent.set(slotKey, lock.stuck)
 

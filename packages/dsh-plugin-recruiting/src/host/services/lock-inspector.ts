@@ -1,10 +1,14 @@
+import { createHash } from 'node:crypto'
 import type fsSync from 'node:fs'
 import fs from 'node:fs/promises'
+import os from 'node:os'
 import path from 'node:path'
 import type { PlatformId, UnresolvedRequestSummaryItem } from '../../shared/types.js'
 
 export const HEX64_DIR_RE = /^[a-f0-9]{64}$/i
 const HEX64_LOCK_PREFIX_RE = /^([a-f0-9]{12})[a-f0-9]{52}(\..+)$/i
+const HEX64_FILE_PREFIX_RE = /^([a-f0-9]{64})\./i
+const MAX_WORKSPACE_CONFIG_BYTES = 512 * 1024
 
 export const IDEMPOTENT_READ_STATE_OPERATIONS = new Set([
   'mark-read',
@@ -81,6 +85,133 @@ export interface SlotLockInspectionResult {
   unresolvedIntents: InspectedUnresolvedIntent[]
   /** All unresolved intents on disk (including legacy mark-read). */
   allUnresolvedIntents: InspectedUnresolvedIntent[]
+  /** Number of foreign BOSS `<64-hex>` journal subdirs ignored because they belong to a different account than the active `expectedUserId`. */
+  ignoredForeignJournalDirs: number
+  /** Number of foreign `account-sessions/<64-hex>.*` or `requests/*.json` entries ignored because they belong to a different account than the active `expectedUserId`. */
+  ignoredForeignAccountFiles: number
+}
+
+function expandHomeDirLocal(rawPath: string): string {
+  if (rawPath === '~') return os.homedir()
+  if (rawPath.startsWith('~/')) return path.join(os.homedir(), rawPath.slice(2))
+  return rawPath
+}
+
+function hasControlOrWhitespace(value: string): boolean {
+  for (let i = 0; i < value.length; i += 1) {
+    const code = value.charCodeAt(i)
+    if (code <= 0x20 || code === 0x7f) return true
+  }
+  return false
+}
+
+function normalizeExpectedUserId(value: unknown): string | null {
+  if (typeof value === 'number') {
+    if (!Number.isSafeInteger(value) || value <= 0) return null
+    return String(value)
+  }
+  if (typeof value !== 'string') return null
+  const trimmed = value.trim()
+  if (!trimmed || trimmed.length > 128) return null
+  if (hasControlOrWhitespace(trimmed)) return null
+  return trimmed
+}
+
+/**
+ * Computes the exact BOSS per-account write-journal subdirectory hash,
+ * aligned 1:1 with `digest({ userId: String(expectedUserId) })` in
+ * `recruiting-skills/packages/boss/scripts/journal.mjs` & `journal-reconcile.mjs`.
+ */
+export function computeBossAccountJournalHash(userId: string): string {
+  return createHash('sha256')
+    .update(JSON.stringify({ userId: String(userId).trim() }))
+    .digest('hex')
+}
+
+/**
+ * Computes the exact per-account `account-sessions/<hash>.lock` / `<hash>.state.json`
+ * filename stem hash used by BOSS (`account-session.mjs`), Zhilian (`doctor.mjs`),
+ * Liepin and 51job (`@ciqtek/recruiting-core/operations.mjs#AccountOperations`).
+ */
+export function computePlatformAccountSessionHash(accountKey: string): string {
+  return createHash('sha256').update(String(accountKey)).digest('hex')
+}
+
+/**
+ * Safely reads `<workspaceDir>/招聘配置/<platform>/当前配置.json` with strict
+ * symlink, regular-file, size (<= 512KB), and JSON parse guards, returning the
+ * bound account `expectedUserId` (or `accountId` for Zhilian) or `null` if unbound/unreadable.
+ */
+export async function resolvePlatformExpectedUserIdFromWorkspace(
+  platform: PlatformId,
+  workspaceDir?: string | null
+): Promise<string | null> {
+  if (typeof workspaceDir !== 'string' || !workspaceDir.trim()) return null
+  const resolvedInput = path.resolve(expandHomeDirLocal(workspaceDir.trim()))
+  let rootStat: fsSync.Stats
+  try {
+    rootStat = await fs.lstat(resolvedInput)
+  } catch {
+    return null
+  }
+  if (rootStat.isSymbolicLink() || !rootStat.isDirectory()) return null
+
+  let realRoot: string
+  try {
+    realRoot = await fs.realpath(resolvedInput)
+  } catch {
+    return null
+  }
+
+  const relSegments = ['招聘配置', platform, '当前配置.json'] as const
+  let cursor = realRoot
+  for (let i = 0; i < relSegments.length; i += 1) {
+    cursor = path.join(cursor, relSegments[i]!)
+    let segStat: fsSync.Stats
+    try {
+      segStat = await fs.lstat(cursor)
+    } catch {
+      return null
+    }
+    if (segStat.isSymbolicLink()) return null
+    const isLeaf = i === relSegments.length - 1
+    if (isLeaf) {
+      if (!segStat.isFile() || segStat.size <= 0 || segStat.size > MAX_WORKSPACE_CONFIG_BYTES) {
+        return null
+      }
+    } else if (!segStat.isDirectory()) {
+      return null
+    }
+  }
+
+  let parsed: unknown
+  try {
+    const raw = await fs.readFile(cursor, 'utf8')
+    parsed = JSON.parse(raw) as unknown
+  } catch {
+    return null
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null
+  const cfg = parsed as Record<string, unknown>
+  const accountObj =
+    cfg.account && typeof cfg.account === 'object' && !Array.isArray(cfg.account)
+      ? (cfg.account as Record<string, unknown>)
+      : null
+
+  if (platform === 'zhilian') {
+    return normalizeExpectedUserId(cfg.accountId ?? accountObj?.expectedUserId)
+  }
+  return normalizeExpectedUserId(accountObj?.expectedUserId)
+}
+
+/**
+ * Safely resolves BOSS `account.expectedUserId` from `<workspaceDir>/招聘配置/boss/当前配置.json`
+ * with symlink, size, and JSON parse guards.
+ */
+export async function resolveBossExpectedUserIdFromWorkspace(
+  workspaceDir?: string | null
+): Promise<string | null> {
+  return resolvePlatformExpectedUserIdFromWorkspace('boss', workspaceDir)
 }
 
 export function isIdempotentReadStateOperation(op?: string | null): boolean {
@@ -385,6 +516,8 @@ export async function inspectSlotLocksAndIntents(
   dir: string,
   options: {
     platform?: PlatformId
+    expectedUserId?: string | null
+    workspaceDir?: string | null
     now?: () => number
     isPidAlive?: (pid: number) => boolean
     staleLockThresholdMs?: number
@@ -397,7 +530,9 @@ export async function inspectSlotLocksAndIntents(
     selfHealingLocks: [],
     activePidLocks: [],
     unresolvedIntents: [],
-    allUnresolvedIntents: []
+    allUnresolvedIntents: [],
+    ignoredForeignJournalDirs: 0,
+    ignoredForeignAccountFiles: 0
   }
 
   let rootStat: fsSync.Stats
@@ -413,6 +548,41 @@ export async function inspectSlotLocksAndIntents(
   const nowMs = (options.now ?? Date.now)()
   const checkPidAlive = options.isPidAlive ?? defaultIsPidAlive
   const staleLockThresholdMs = options.staleLockThresholdMs ?? 15_000
+
+  const explicitExpectedUserId = normalizeExpectedUserId(options.expectedUserId)
+  const resolvedExpectedUserId =
+    explicitExpectedUserId ??
+    (options.platform && options.workspaceDir
+      ? await resolvePlatformExpectedUserIdFromWorkspace(options.platform, options.workspaceDir)
+      : null)
+
+  const expectedBossJournalHash =
+    options.platform === 'boss' && resolvedExpectedUserId
+      ? computeBossAccountJournalHash(resolvedExpectedUserId)
+      : null
+  const expectedAccountSessionHash =
+    options.platform && resolvedExpectedUserId
+      ? computePlatformAccountSessionHash(resolvedExpectedUserId)
+      : null
+
+  let allowedSessionStateHashes: Set<string> | null = null
+  if (
+    (options.platform === 'liepin' || options.platform === '51job') &&
+    expectedAccountSessionHash
+  ) {
+    allowedSessionStateHashes = new Set<string>([expectedAccountSessionHash])
+    if (options.platform === '51job' && options.workspaceDir?.trim()) {
+      try {
+        const realWs = await fs.realpath(path.resolve(expandHomeDirLocal(options.workspaceDir.trim())))
+        allowedSessionStateHashes.add(computePlatformAccountSessionHash(`unbound:${realWs}`))
+      } catch {
+        // Non-fatal: workspace path absent
+      }
+    }
+  }
+
+  let ignoredForeignJournalDirs = 0
+  let ignoredForeignAccountFiles = 0
 
   const discoveredLocks: Array<{
     lockPath: string
@@ -459,6 +629,10 @@ export async function inspectSlotLocksAndIntents(
     }
     // Scan BOSS per-account hashed journal subdirectories (<64-hex>/account.lock)
     if (entry.isDirectory() && HEX64_DIR_RE.test(entry.name)) {
+      if (expectedBossJournalHash && entry.name.toLowerCase() !== expectedBossJournalHash) {
+        ignoredForeignJournalDirs += 1
+        continue
+      }
       const shortDir = redactSegment(entry.name)
       hexSubdirs.push({ fullPath, shortLabel: shortDir })
       const subLockPath = path.join(fullPath, 'account.lock')
@@ -479,7 +653,7 @@ export async function inspectSlotLocksAndIntents(
     }
   }
 
-  // Also scan account-sessions/*.lock (Liepin / 51job / BOSS session & pacing mutexes)
+  // Also scan account-sessions/*.lock (Liepin / 51job / BOSS / Zhilian session & pacing mutexes)
   const sessionsDir = path.join(dir, 'account-sessions')
   try {
     const sStat = await fs.lstat(sessionsDir)
@@ -488,6 +662,15 @@ export async function inspectSlotLocksAndIntents(
       for (const entry of sEntries) {
         if (entry.isSymbolicLink()) continue
         if (isValidLockFilename(entry.name)) {
+          const hexPrefixMatch = HEX64_FILE_PREFIX_RE.exec(entry.name)
+          if (
+            expectedAccountSessionHash &&
+            hexPrefixMatch &&
+            hexPrefixMatch[1]!.toLowerCase() !== expectedAccountSessionHash
+          ) {
+            ignoredForeignAccountFiles += 1
+            continue
+          }
           registerLock(
             path.join(sessionsDir, entry.name),
             `account-sessions/${redactSegment(entry.name)}`,
@@ -639,6 +822,15 @@ export async function inspectSlotLocksAndIntents(
         if (entry.isSymbolicLink() || !entry.isFile() || !entry.name.endsWith('.state.json')) {
           continue
         }
+        const hexPrefixMatch = HEX64_FILE_PREFIX_RE.exec(entry.name)
+        if (
+          allowedSessionStateHashes &&
+          hexPrefixMatch &&
+          !allowedSessionStateHashes.has(hexPrefixMatch[1]!.toLowerCase())
+        ) {
+          ignoredForeignAccountFiles += 1
+          continue
+        }
         const statePath = path.join(sessionsDir, entry.name)
         const stateObj = await readJsonSafe(statePath)
         const intentsObj =
@@ -695,6 +887,16 @@ export async function inspectSlotLocksAndIntents(
         const reqPath = path.join(requestsDir, entry.name)
         const intent = await readJsonSafe(reqPath)
         if (!intent) continue
+        const intentAccount = normalizeExpectedUserId(intent.accountId ?? intent.account)
+        if (
+          options.platform === 'zhilian' &&
+          resolvedExpectedUserId &&
+          intentAccount &&
+          intentAccount !== resolvedExpectedUserId
+        ) {
+          ignoredForeignAccountFiles += 1
+          continue
+        }
         const status = sanitizeSafeToken(intent.status)
         if (!status || !UNRESOLVED_INTENT_STATUSES.has(status.toLowerCase())) continue
         const fallbackId = entry.name.replace(/\.json$/i, '')
@@ -847,7 +1049,9 @@ export async function inspectSlotLocksAndIntents(
     selfHealingLocks,
     activePidLocks,
     unresolvedIntents,
-    allUnresolvedIntents
+    allUnresolvedIntents,
+    ignoredForeignJournalDirs,
+    ignoredForeignAccountFiles
   }
 }
 

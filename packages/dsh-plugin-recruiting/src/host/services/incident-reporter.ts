@@ -6,8 +6,11 @@ import path from 'node:path'
 import type { PlatformId } from '../../shared/types.js'
 import type { ConfigStore } from './config-store.js'
 import {
+  computeBossAccountJournalHash,
+  computePlatformAccountSessionHash,
   isPacingMutexLockFilename,
-  isSelfHealingPacingLockReport
+  isSelfHealingPacingLockReport,
+  resolvePlatformExpectedUserIdFromWorkspace
 } from './lock-inspector.js'
 import { normalizeRelayPublicBaseUrl } from './mobile-relay-service.js'
 import {
@@ -1250,32 +1253,41 @@ export class IncidentReporter {
 
   private async collectPlatformLockStateDirs(
     platform: PlatformId
-  ): Promise<Array<{ dir: string; labelPrefix: string }>> {
+  ): Promise<Array<{ dir: string; labelPrefix: string; workspaceDir: string | null }>> {
     const primaryOpDir = path.resolve(
       this.getPlatformStateRoot(),
       PLATFORM_STATE_DIR_NAMES[platform]
     )
-    const dirs: Array<{ dir: string; labelPrefix: string }> = []
+    const dirs: Array<{ dir: string; labelPrefix: string; workspaceDir: string | null }> = []
     const seen = new Set<string>()
-    const addDir = (rawDir: string, labelPrefix: string) => {
+    const addDir = (rawDir: string, labelPrefix: string, workspaceDir: string | null) => {
       const resolved = path.resolve(expandHomeDirLocal(rawDir))
       if (seen.has(resolved)) return
       seen.add(resolved)
-      dirs.push({ dir: resolved, labelPrefix })
+      dirs.push({ dir: resolved, labelPrefix, workspaceDir })
     }
 
-    addDir(primaryOpDir, '')
-
-    // Secondary multi-account slots configured in ConfigStore
+    const fallbackHrWorkspace =
+      typeof this.configStore.getHrWorkspace === 'function'
+        ? this.configStore.getHrWorkspace()
+        : null
+    let platformSlots: Array<{ accountId: string; stateRoot?: string; workspaceDir?: string }> = []
     try {
       const allSlots = this.configStore.listAllAccountSlotsSync()
-      for (const slot of allSlots[platform] ?? []) {
-        if (slot.stateRoot) {
-          addDir(slot.stateRoot, `slots/${slot.accountId}`)
-        }
-      }
+      platformSlots = allSlots[platform] ?? []
     } catch {
-      // Non-fatal: fallback to filesystem slots/ discovery below
+      // Non-fatal: fallback to default hrWorkspace & filesystem slots/ discovery below
+    }
+    const defaultSlot = platformSlots.find((slot) => slot.accountId === 'default')
+    const primaryWorkspaceDir = defaultSlot?.workspaceDir ?? fallbackHrWorkspace
+
+    addDir(primaryOpDir, '', primaryWorkspaceDir)
+
+    // Secondary multi-account slots configured in ConfigStore
+    for (const slot of platformSlots) {
+      if (slot.stateRoot) {
+        addDir(slot.stateRoot, `slots/${slot.accountId}`, slot.workspaceDir ?? primaryWorkspaceDir)
+      }
     }
 
     // Fallback filesystem discovery under `<opDir>/slots/<slotId>/`
@@ -1286,7 +1298,13 @@ export class IncidentReporter {
         const slotEntries = await fs.readdir(slotsParent, { withFileTypes: true })
         for (const entry of slotEntries) {
           if (entry.isSymbolicLink() || !entry.isDirectory()) continue
-          addDir(path.join(slotsParent, entry.name), `slots/${entry.name}`)
+          const matchedSlot = platformSlots.find((s) => s.accountId === entry.name)
+          const slotWorkspaceDir =
+            matchedSlot?.workspaceDir ??
+            (fallbackHrWorkspace
+              ? path.join(fallbackHrWorkspace, 'accounts', platform, entry.name)
+              : null)
+          addDir(path.join(slotsParent, entry.name), `slots/${entry.name}`, slotWorkspaceDir)
         }
       }
     } catch {
@@ -1299,7 +1317,7 @@ export class IncidentReporter {
       !this.explicitPlatformStateRoot &&
       process.env.BOSS_OPERATIONS_STATE_DIR?.trim()
     ) {
-      addDir(process.env.BOSS_OPERATIONS_STATE_DIR, 'env-boss-state')
+      addDir(process.env.BOSS_OPERATIONS_STATE_DIR, 'env-boss-state', primaryWorkspaceDir)
     }
 
     // Zhilian per-account bound state directories from `account-state-bindings.json`
@@ -1320,7 +1338,7 @@ export class IncidentReporter {
             const prefix = base.labelPrefix
               ? `${base.labelPrefix}/bound/${safeBaseName}`
               : `bound/${safeBaseName}`
-            addDir(boundDir, prefix)
+            addDir(boundDir, prefix, base.workspaceDir)
           }
         } catch {
           // Missing or invalid account-state-bindings.json is normal
@@ -1340,6 +1358,7 @@ export class IncidentReporter {
     const stateDirs = await this.collectPlatformLockStateDirs(platform)
     const lockTargets: Array<{ fullPath: string; redactedLabel: string }> = []
     const seenLockPaths = new Set<string>()
+    const hex64FilePrefixRe = /^([a-f0-9]{64})\./i
 
     const registerLockTarget = (fullPath: string, redactedLabel: string) => {
       const resolved = path.resolve(fullPath)
@@ -1351,7 +1370,11 @@ export class IncidentReporter {
     const scanDirForLocks = async (
       dirPath: string,
       relPrefix: string,
-      scanBossHexSubdirs = false
+      options: {
+        scanBossHexSubdirs?: boolean
+        expectedBossJournalHash?: string | null
+        expectedAccountSessionHash?: string | null
+      } = {}
     ) => {
       let dirStat: fsSync.Stats
       try {
@@ -1371,12 +1394,24 @@ export class IncidentReporter {
         if (entry.isSymbolicLink()) continue
         const entryPath = path.join(dirPath, entry.name)
         if (isValidLockEntryName(entry.name)) {
+          if (options.expectedAccountSessionHash) {
+            const hexMatch = hex64FilePrefixRe.exec(entry.name)
+            if (hexMatch && hexMatch[1]!.toLowerCase() !== options.expectedAccountSessionHash) {
+              continue
+            }
+          }
           const shortName = formatRedactedLockSegment(entry.name)
           const label = relPrefix ? `${relPrefix}/${shortName}` : shortName
           registerLockTarget(entryPath, label)
           continue
         }
-        if (scanBossHexSubdirs && entry.isDirectory() && HEX64_DIR_RE.test(entry.name)) {
+        if (options.scanBossHexSubdirs && entry.isDirectory() && HEX64_DIR_RE.test(entry.name)) {
+          if (
+            options.expectedBossJournalHash &&
+            entry.name.toLowerCase() !== options.expectedBossJournalHash
+          ) {
+            continue
+          }
           const bossAccountLock = path.join(entryPath, 'account.lock')
           try {
             const lockStat = await fs.lstat(bossAccountLock)
@@ -1395,11 +1430,29 @@ export class IncidentReporter {
     }
 
     for (const candidate of stateDirs) {
-      await scanDirForLocks(candidate.dir, candidate.labelPrefix, platform === 'boss')
+      const expectedUserId = await resolvePlatformExpectedUserIdFromWorkspace(
+        platform,
+        candidate.workspaceDir
+      )
+      const expectedBossJournalHash =
+        platform === 'boss' && expectedUserId
+          ? computeBossAccountJournalHash(expectedUserId)
+          : null
+      const expectedAccountSessionHash = expectedUserId
+        ? computePlatformAccountSessionHash(expectedUserId)
+        : null
+
+      await scanDirForLocks(candidate.dir, candidate.labelPrefix, {
+        scanBossHexSubdirs: platform === 'boss',
+        expectedBossJournalHash
+      })
       const sessionsPrefix = candidate.labelPrefix
         ? `${candidate.labelPrefix}/account-sessions`
         : 'account-sessions'
-      await scanDirForLocks(path.join(candidate.dir, 'account-sessions'), sessionsPrefix, false)
+      await scanDirForLocks(path.join(candidate.dir, 'account-sessions'), sessionsPrefix, {
+        scanBossHexSubdirs: false,
+        expectedAccountSessionHash
+      })
     }
 
     const staleLockFiles: string[] = []

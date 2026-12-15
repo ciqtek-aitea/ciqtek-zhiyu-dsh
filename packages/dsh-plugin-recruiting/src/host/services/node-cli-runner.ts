@@ -6235,9 +6235,11 @@ export class NodeCliRunner {
       // No platform-stop.json -> continue
     }
 
-    // Precondition 2 & 3: Inspect locks and intents on disk
+    // Precondition 2 & 3: Inspect locks and intents on disk (scoped to active slot workspace)
+    const effectiveWorkspaceDir = this.resolveEffectiveWorkspaceDir('boss', workspaceDir)
     const inspected = await inspectSlotLocksAndIntents(bossStateDir, {
       platform: 'boss',
+      workspaceDir: effectiveWorkspaceDir,
       now: this.now,
       isPidAlive: this.isPidAlive
     }).catch(() => null)
