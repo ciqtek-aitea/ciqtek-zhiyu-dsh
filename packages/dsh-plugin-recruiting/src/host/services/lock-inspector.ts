@@ -353,7 +353,26 @@ const ZHILIAN_AUXILIARY_REQUEST_SUFFIXES = [
   '.mark-read-intent.json'
 ] as const
 
+export const SIDECAR_CACHE_SUFFIXES = Object.freeze([
+  '.identity-ttl.json',
+  '.wasm-challenge.json',
+  '.inbox-watermark.json',
+  '.job-detail-cache.json'
+])
+
+/**
+ * Returns true for any Phase 2A 0600 sidecar cache file or its atomic `.pending-<uuid>` temp file.
+ * These are non-locking performance caches and MUST NEVER be treated as locks or unresolved intents.
+ */
+export function isSidecarCacheFilename(filename: string): boolean {
+  const base = path.basename(filename).trim().toLowerCase()
+  if (!base) return false
+  if (base.includes('.pending-')) return true
+  return SIDECAR_CACHE_SUFFIXES.some((suffix) => base.endsWith(suffix))
+}
+
 function isZhilianAuxiliaryRequestFile(filename: string): boolean {
+  if (isSidecarCacheFilename(filename)) return true
   if (!filename.endsWith('.json')) return true
   if (ZHILIAN_AUXILIARY_REQUEST_SUFFIXES.some((suffix) => filename.endsWith(suffix))) {
     return true

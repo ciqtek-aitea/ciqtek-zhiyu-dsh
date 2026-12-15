@@ -672,7 +672,8 @@ export const channelInboxInputSchema = z.object({
   input: optionalJsonObjectField,
   resume: z.boolean().optional(),
   incremental: z.boolean().optional(),
-  full: z.boolean().optional()
+  full: z.boolean().optional(),
+  maxHydrate: z.number().int().min(1).max(1000).optional()
 })
 
 export const channelConversationsInputSchema = z.object({
@@ -3656,7 +3657,11 @@ export function createRecruitingToolRegistry(
               input: input.input,
               resume: input.resume,
               incremental: input.incremental,
-              full: input.full
+              full: input.full,
+              maxHydrate: input.maxHydrate,
+              stateDir:
+                resolved.slot.stateRoot ??
+                (resolved.slot.sessionPath ? path.dirname(resolved.slot.sessionPath) : undefined)
             })
         )
         if (result.ok && result.data) {

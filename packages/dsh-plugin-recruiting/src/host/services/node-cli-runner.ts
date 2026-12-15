@@ -2544,6 +2544,8 @@ export interface ChannelInboxParams {
   before?: string
   incremental?: boolean
   full?: boolean
+  maxHydrate?: number
+  stateDir?: string
   input?: Record<string, unknown>
   resume?: boolean
   workspaceDir?: string
@@ -7804,7 +7806,8 @@ export class NodeCliRunner {
 
   private async hasFreshInboxBaseline(
     platform: 'boss' | 'zhilian',
-    workspaceDir?: string
+    workspaceDir?: string,
+    stateDir?: string
   ): Promise<boolean> {
     const DAY_MS = 24 * 60 * 60_000
     const now = Date.now()
@@ -7826,13 +7829,34 @@ export class NodeCliRunner {
     } catch {
       // No inbox baseline directory yet
     }
+    // Check Phase 2A persistent 0600 sidecar watermark files across restarts:
+    // BOSS: <stateDir>/account-sessions/<hash>.inbox-watermark.json
+    // Zhilian: <stateDir>/<hash>.inbox-watermark.json
+    if (stateDir?.trim()) {
+      const resolvedState = path.resolve(expandHomeDir(stateDir.trim()))
+      const wmDir =
+        platform === 'boss' ? path.join(resolvedState, 'account-sessions') : resolvedState
+      try {
+        const entries = await fs.readdir(wmDir)
+        for (const name of entries) {
+          if (!name.endsWith('.inbox-watermark.json')) continue
+          const st = await fs.stat(path.join(wmDir, name)).catch(() => null)
+          if (st && st.isFile() && now - st.mtimeMs < DAY_MS) {
+            this.lastInboxBaselineAt.set(scopeKey, st.mtimeMs)
+            return true
+          }
+        }
+      } catch {
+        // No sidecar watermark directory yet
+      }
+    }
     return false
   }
 
   private isIncrementalFlagUnsupportedError(res: CliExecutionResult<Record<string, unknown>>): boolean {
     if (res.ok) return false
     const combined = `${res.errorCode ?? ''} ${res.errorMessage ?? ''} ${res.rawStderr ?? ''} ${res.rawStdout ?? ''}`
-    return /--incremental|UNKNOWN_OPTION|INVALID_ARGUMENT|未知选项|不支持.*incremental|unknown option/i.test(
+    return /--incremental|--full|--max-hydrate|UNKNOWN_OPTION|INVALID_ARGUMENT|未知选项|不支持.*incremental|unknown option/i.test(
       combined
     )
   }
@@ -7859,15 +7883,31 @@ export class NodeCliRunner {
             ? true
             : params.incremental === false
               ? false
-              : await this.hasFreshInboxBaseline('boss', params.workspaceDir)
-      const args = shouldUseIncremental ? [...baseArgs, '--incremental'] : baseArgs
+              : await this.hasFreshInboxBaseline('boss', params.workspaceDir, params.stateDir)
+      const args = [...baseArgs]
+      let usedModeFlag = false
+      if (params.full === true) {
+        args.push('--full')
+        usedModeFlag = true
+      } else if (shouldUseIncremental) {
+        args.push('--incremental')
+        if (
+          typeof params.maxHydrate === 'number' &&
+          Number.isInteger(params.maxHydrate) &&
+          params.maxHydrate >= 1 &&
+          params.maxHydrate <= 1000
+        ) {
+          args.push('--max-hydrate', String(params.maxHydrate))
+        }
+        usedModeFlag = true
+      }
       let usedIncremental = shouldUseIncremental
       try {
         let res = await this.runChannelCommand<Record<string, unknown>>('boss', args, {
           workspaceDir: params.workspaceDir,
           timeoutMs: this.resolvePlatformTimeoutMs('boss', 300_000)
         })
-        if (usedIncremental && this.isIncrementalFlagUnsupportedError(res)) {
+        if (usedModeFlag && this.isIncrementalFlagUnsupportedError(res)) {
           usedIncremental = false
           res = await this.runChannelCommand<Record<string, unknown>>('boss', baseArgs, {
             workspaceDir: params.workspaceDir,
@@ -7883,12 +7923,18 @@ export class NodeCliRunner {
             const rawSnapshot = await fs.readFile(outFile, 'utf8')
             const snapshot = JSON.parse(rawSnapshot) as Record<string, unknown>
             if (snapshot && typeof snapshot === 'object') {
+              const effectiveIncremental =
+                typeof snapshot.incremental === 'boolean'
+                  ? snapshot.incremental
+                  : typeof res.data?.incremental === 'boolean'
+                    ? res.data.incremental
+                    : usedIncremental
               return {
                 ...res,
                 data: {
                   ...(res.data ?? {}),
                   ...snapshot,
-                  incremental: usedIncremental
+                  incremental: effectiveIncremental
                 }
               }
             }
@@ -7900,7 +7946,8 @@ export class NodeCliRunner {
               ...res,
               data: {
                 ...res.data,
-                incremental: usedIncremental
+                incremental:
+                  typeof res.data.incremental === 'boolean' ? res.data.incremental : usedIncremental
               }
             }
           }
@@ -7916,6 +7963,7 @@ export class NodeCliRunner {
     const chatStatusCsv = joinCsvFilterValues(undefined, params.chatStatus)
     const baseArgs = ['inbox']
     let usedIncremental = false
+    let usedModeFlag = false
     if (platform === 'zhilian') {
       if (params.tab?.trim()) baseArgs.push('--tab', params.tab.trim())
       if (tagCsv) baseArgs.push('--tag', tagCsv)
@@ -7932,15 +7980,24 @@ export class NodeCliRunner {
             ? true
             : params.incremental === false
               ? false
-              : await this.hasFreshInboxBaseline('zhilian', params.workspaceDir)
+              : await this.hasFreshInboxBaseline('zhilian', params.workspaceDir, params.stateDir)
     }
-    const args = usedIncremental ? [...baseArgs, '--incremental'] : baseArgs
+    const args = [...baseArgs]
+    if (platform === 'zhilian') {
+      if (params.full === true) {
+        args.push('--full')
+        usedModeFlag = true
+      } else if (usedIncremental) {
+        args.push('--incremental')
+        usedModeFlag = true
+      }
+    }
     // Note: `liepin` and `51job` `inbox` are `available: false` and reject `--job-id` before returning CAPABILITY_UNAVAILABLE.
     let res = await this.runChannelCommand<Record<string, unknown>>(platform, args, {
       workspaceDir: params.workspaceDir,
       timeoutMs: this.resolvePlatformTimeoutMs(platform, 180_000)
     })
-    if (platform === 'zhilian' && usedIncremental && this.isIncrementalFlagUnsupportedError(res)) {
+    if (platform === 'zhilian' && usedModeFlag && this.isIncrementalFlagUnsupportedError(res)) {
       usedIncremental = false
       res = await this.runChannelCommand<Record<string, unknown>>('zhilian', baseArgs, {
         workspaceDir: params.workspaceDir,
@@ -7957,7 +8014,8 @@ export class NodeCliRunner {
           ...res,
           data: {
             ...res.data,
-            incremental: usedIncremental
+            incremental:
+              typeof res.data.incremental === 'boolean' ? res.data.incremental : usedIncremental
           }
         }
       }

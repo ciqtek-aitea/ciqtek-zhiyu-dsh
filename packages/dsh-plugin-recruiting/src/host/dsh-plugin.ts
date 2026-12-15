@@ -1157,6 +1157,16 @@ export function projectRecruitingInboxOutput(
     'complete',
     'resolvedFilters',
     'artifactPath',
+    'incremental',
+    'watermarkUsed',
+    'pagesFetched',
+    'newOrChangedCount',
+    'stoppedAtWatermark',
+    'hydratedCount',
+    'skippedUnchangedCount',
+    'totalIndexContacts',
+    'baselineRefreshed',
+    'fallbackReason',
     'incrementalMode',
     'compactProjected'
   ]) {
@@ -5107,6 +5117,10 @@ export function buildRecruitingDshToolSpecs(
         full: {
           type: 'boolean',
           description: '可选：传 true 强制执行全量未读扫描（忽略增量水位线）。'
+        },
+        maxHydrate: {
+          type: 'number',
+          description: '可选：BOSS 增量收件箱模式下最多水合的联系人数（1–1000，默认 30）。'
         }
       },
       output: {

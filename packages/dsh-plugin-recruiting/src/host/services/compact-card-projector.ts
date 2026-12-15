@@ -115,6 +115,15 @@ export interface CompactInboxProjectionResult {
   items: CompactInboxItem[]
   artifactPath?: string
   incremental?: boolean
+  watermarkUsed?: boolean
+  pagesFetched?: number
+  newOrChangedCount?: number
+  stoppedAtWatermark?: boolean
+  hydratedCount?: number
+  skippedUnchangedCount?: number
+  totalIndexContacts?: number
+  baselineRefreshed?: boolean
+  fallbackReason?: string
   complete?: boolean
   hasMore?: boolean
   resolvedFilters?: unknown
@@ -983,6 +992,27 @@ export async function projectCompactInboxOutput(params: {
     items: inlineItems,
     ...(artifactPath ? { artifactPath } : {}),
     ...(rawData.incremental !== undefined ? { incremental: Boolean(rawData.incremental) } : {}),
+    ...(rawData.watermarkUsed !== undefined ? { watermarkUsed: Boolean(rawData.watermarkUsed) } : {}),
+    ...(typeof rawData.pagesFetched === 'number' ? { pagesFetched: rawData.pagesFetched } : {}),
+    ...(typeof rawData.newOrChangedCount === 'number'
+      ? { newOrChangedCount: rawData.newOrChangedCount }
+      : {}),
+    ...(rawData.stoppedAtWatermark !== undefined
+      ? { stoppedAtWatermark: Boolean(rawData.stoppedAtWatermark) }
+      : {}),
+    ...(typeof rawData.hydratedCount === 'number' ? { hydratedCount: rawData.hydratedCount } : {}),
+    ...(typeof rawData.skippedUnchangedCount === 'number'
+      ? { skippedUnchangedCount: rawData.skippedUnchangedCount }
+      : {}),
+    ...(typeof rawData.totalIndexContacts === 'number'
+      ? { totalIndexContacts: rawData.totalIndexContacts }
+      : {}),
+    ...(rawData.baselineRefreshed !== undefined
+      ? { baselineRefreshed: Boolean(rawData.baselineRefreshed) }
+      : {}),
+    ...(typeof rawData.fallbackReason === 'string'
+      ? { fallbackReason: rawData.fallbackReason }
+      : {}),
     ...(rawData.complete !== undefined ? { complete: Boolean(rawData.complete) } : {}),
     ...(rawData.hasMore !== undefined ? { hasMore: Boolean(rawData.hasMore) } : {}),
     ...(rawData.resolvedFilters !== undefined ? { resolvedFilters: rawData.resolvedFilters } : {}),
