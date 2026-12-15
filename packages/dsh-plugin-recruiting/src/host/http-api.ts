@@ -948,6 +948,7 @@ export function createRecruitingHttpRouter(
           method === 'GET' &&
           (cleanPath === '/api/recruiting/channels' || cleanPath === '/api/recruiting/channels/status')
         ) {
+          await coordinator.refreshResidualLockWarnings().catch(() => undefined)
           return jsonOk({
             ok: true,
             data: {
@@ -1000,6 +1001,7 @@ export function createRecruitingHttpRouter(
               }
             }
           }
+          await coordinator.refreshResidualLockWarnings().catch(() => undefined)
           const availableJobs = await jobPromptStore
             .listAvailableJobs({ talentPoolStore })
             .catch(() => [])

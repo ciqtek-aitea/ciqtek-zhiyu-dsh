@@ -49,12 +49,27 @@ export interface CompactCandidateCard {
   active?: string
   recentRole?: string
   tags?: string[]
+  // Zhilian mandatory protocol fields (resume/detail, greet, export-online-resume)
   resumeNumber?: string
   resumeLanguage?: string
+  resumeK?: string
+  resumeT?: string
+  resumeVersion?: string
+  jobNumber?: string
+  context?: 'search' | 'recommend'
+  // BOSS mandatory protocol fields (resume expanded/v2, greet, request/accept-attachment)
+  securityId?: string
+  encryptGeekId?: string
   encryptJobId?: string
   expectId?: string
+  lid?: string
+  suid?: string
   geekSource?: number
   searchChatCardCostCount?: number
+  // Liepin & 51job mandatory protocol fields (resume, greet, send, request-attachment)
+  jobId?: string
+  source?: string
+  hasChatSession?: boolean
   ledgerStatus: CandidateLedgerStatus
   skipReason?: string
 }
@@ -96,7 +111,16 @@ export interface CompactInboxItem {
   name?: string
   jobTitle?: string
   jobNumber?: string
+  jobId?: string
+  encryptJobId?: string
   resumeNumber?: string
+  resumeLanguage?: string
+  securityId?: string
+  encryptUid?: string
+  friendSource?: number
+  oppositeImId?: string
+  sessionType?: string
+  hasChatSession?: boolean
   unreadCount: number | null
   hasAttachmentHint: boolean
   lastMsgTime?: string
@@ -280,27 +304,46 @@ function buildCompactCard(
   platform: PlatformId,
   rawEntry: Record<string, unknown>,
   idx: number,
-  ledgerIndex: CandidateLedgerLookup
+  ledgerIndex: CandidateLedgerLookup,
+  mode: 'search' | 'recommend',
+  fallbackJobId?: string
 ): CompactCandidateCard {
-  const innerCard = asRecord(rawEntry.geekCard) ?? asRecord(rawEntry.card)
+  const innerCard =
+    asRecord(rawEntry.geekCard) ??
+    asRecord(rawEntry.card) ??
+    asRecord(rawEntry.cardSummary)
   const rawObj = asRecord(rawEntry.raw)
   const rawGeekCard = asRecord(rawObj?.geekCard) ?? asRecord(rawObj?.card)
   const userObj = asRecord(rawEntry.user) ?? asRecord(rawEntry.candidate)
+  const resumeObj = asRecord(rawEntry.resume)
 
   const uid =
-    pickStr(rawEntry, ['uid', 'userId', 'userMasterId', 'geekId', 'candidateId', 'rawUid', 'raw_uid']) ??
+    pickStr(rawEntry, ['uid', 'userId', 'userMasterId', 'geekId', 'candidateId', 'rawUid', 'raw_uid', 'id']) ??
     pickStr(innerCard, ['geekId', 'uid', 'userId']) ??
     pickStr(rawGeekCard, ['geekId', 'uid', 'userId']) ??
     pickStr(userObj, ['uid', 'userId', 'id'])
 
   const resumeNumber =
     pickStr(rawEntry, ['resumeNumber', 'resumeId', 'resId']) ??
+    pickStr(resumeObj, ['resumeNumber', 'resumeId']) ??
     pickStr(userObj, ['resumeNumber', 'resumeId'])
+
+  const securityId =
+    pickStr(rawEntry, ['securityId']) ??
+    pickStr(innerCard, ['securityId']) ??
+    pickStr(rawGeekCard, ['securityId']) ??
+    undefined
+
+  const encryptGeekId =
+    pickStr(rawEntry, ['encryptGeekId', 'encGeekId', 'encryptUid']) ??
+    pickStr(innerCard, ['encryptGeekId', 'encGeekId', 'encryptUid']) ??
+    pickStr(rawGeekCard, ['encryptGeekId', 'encGeekId', 'encryptUid']) ??
+    undefined
 
   const candidateRef =
     pickStr(rawEntry, ['candidateRef', 'securityId', 'resumeNumber', 'encryptGeekId', 'encryptUid']) ??
-    pickStr(innerCard, ['securityId', 'encryptGeekId']) ??
-    pickStr(rawGeekCard, ['securityId', 'encryptGeekId']) ??
+    securityId ??
+    encryptGeekId ??
     resumeNumber ??
     uid
 
@@ -316,47 +359,91 @@ function buildCompactCard(
     pickNum(rawEntry, ['age']) ??
     pickNum(innerCard, ['age']) ??
     pickStr(rawEntry, ['ageDesc']) ??
+    pickStr(innerCard, ['ageDesc']) ??
     undefined
 
   const expYears = clampText(
-    pickStr(rawEntry, ['expYears', 'workYears', 'workYearDesc', 'experience', 'geekWorkYear']) ??
-      pickStr(innerCard, ['geekWorkYear', 'workYearDesc']),
+    pickStr(rawEntry, ['expYears', 'workYears', 'workYearDesc', 'experience', 'geekWorkYear', 'workYear']) ??
+      pickStr(innerCard, ['geekWorkYear', 'workYearDesc', 'workYears', 'workYear', 'experience']),
     16
   )
 
-  const { edu, school } = extractEduAndSchool(innerCard ?? rawEntry)
-  const { city, expectCity } = extractCityInfo(innerCard ?? rawEntry)
+  const displayRec = innerCard ?? rawEntry
+  const { edu, school } = extractEduAndSchool(displayRec)
+  const { city, expectCity } = extractCityInfo(displayRec)
   const salary = clampText(
     pickStr(rawEntry, ['salary', 'salaryDesc', 'expectSalary', 'desiredSalary']) ??
-      pickStr(innerCard, ['salary', 'expectSalary']),
+      pickStr(innerCard, ['salary', 'salaryDesc', 'expectSalary', 'desiredSalary']),
     20
   )
   const active = clampText(
     pickStr(rawEntry, ['active', 'activeTimeDesc', 'activeTime', 'lastActiveDesc', 'activeStatus']) ??
-      pickStr(innerCard, ['activeTimeDesc']),
+      pickStr(innerCard, ['activeTimeDesc', 'active', 'activeTime', 'lastActiveDesc']),
     20
   )
-  const recentRole = extractRecentRole(innerCard ?? rawEntry)
-  const tags = extractTags(innerCard ?? rawEntry, 5)
+  const recentRole = extractRecentRole(displayRec)
+  const tags = extractTags(displayRec, 5)
 
-  const resumeLanguage = pickStr(rawEntry, ['resumeLanguage', 'language']) ?? undefined
-  const encryptJobId =
-    pickStr(rawEntry, ['encryptJobId', 'sourceJobId', 'jobId', 'jobNumber']) ??
-    pickStr(innerCard, ['encryptJobId']) ??
+  const resumeLanguage =
+    pickStr(rawEntry, ['resumeLanguage', 'language']) ??
+    pickStr(resumeObj, ['resumeLanguage', 'language']) ??
     undefined
+  const resumeK =
+    pickStr(rawEntry, ['resumeK', 'k']) ??
+    pickStr(resumeObj, ['resumeK', 'k']) ??
+    undefined
+  const resumeT =
+    pickStr(rawEntry, ['resumeT', 't']) ??
+    pickStr(resumeObj, ['resumeT', 't']) ??
+    undefined
+  const resumeVersion =
+    pickStr(rawEntry, ['resumeVersion']) ??
+    pickStr(resumeObj, ['resumeVersion']) ??
+    undefined
+  const jobNumber =
+    pickStr(rawEntry, ['jobNumber']) ??
+    (platform === 'zhilian' ? (pickStr(rawEntry, ['jobId']) ?? fallbackJobId) : undefined) ??
+    undefined
+  const encryptJobId =
+    pickStr(rawEntry, ['encryptJobId', 'sourceJobId']) ??
+    pickStr(innerCard, ['encryptJobId']) ??
+    pickStr(rawGeekCard, ['encryptJobId']) ??
+    (platform === 'boss' ? (pickStr(rawEntry, ['jobId']) ?? fallbackJobId) : undefined) ??
+    undefined
+  const jobId =
+    platform === 'liepin' || platform === '51job'
+      ? (pickStr(rawEntry, ['jobId']) ?? fallbackJobId ?? undefined)
+      : undefined
   const expectId =
     pickStr(rawEntry, ['expectId']) ??
     pickStr(innerCard, ['expectId']) ??
     pickStr(rawGeekCard, ['expectId']) ??
     undefined
+  const lid =
+    pickStr(rawEntry, ['lid']) ??
+    pickStr(innerCard, ['lid']) ??
+    pickStr(rawGeekCard, ['lid']) ??
+    undefined
+  const suid =
+    pickStr(rawEntry, ['suid']) ??
+    pickStr(innerCard, ['suid']) ??
+    pickStr(rawGeekCard, ['suid']) ??
+    undefined
   const geekSource =
     pickNum(rawEntry, ['geekSource', 'friendSource']) ??
     pickNum(innerCard, ['geekSource']) ??
+    pickNum(rawGeekCard, ['geekSource']) ??
     undefined
   const searchChatCardCostCount =
     pickNum(rawEntry, ['searchChatCardCostCount']) ??
     pickNum(rawGeekCard, ['searchChatCardCostCount']) ??
     undefined
+  const source =
+    platform === 'liepin' || platform === '51job'
+      ? (pickStr(rawEntry, ['source']) ?? mode)
+      : undefined
+  const hasChatSession =
+    typeof rawEntry.hasChatSession === 'boolean' ? rawEntry.hasChatSession : undefined
 
   const { status: ledgerStatus, skipReason } = ledgerIndex.resolveStatus(uid, candidateRef)
 
@@ -380,10 +467,31 @@ function buildCompactCard(
   if (tags) card.tags = tags
   if (resumeNumber) card.resumeNumber = resumeNumber
   if (resumeLanguage) card.resumeLanguage = resumeLanguage
-  if (encryptJobId) card.encryptJobId = encryptJobId
-  if (expectId) card.expectId = expectId
-  if (geekSource !== undefined) card.geekSource = geekSource
-  if (searchChatCardCostCount !== undefined) card.searchChatCardCostCount = searchChatCardCostCount
+  if (platform === 'zhilian') {
+    if (resumeK) card.resumeK = resumeK
+    if (resumeT) card.resumeT = resumeT
+    if (resumeVersion) card.resumeVersion = resumeVersion
+    if (jobNumber) card.jobNumber = jobNumber
+    card.context = mode
+  }
+  if (platform === 'boss') {
+    if (securityId) card.securityId = securityId
+    if (encryptGeekId) card.encryptGeekId = encryptGeekId
+    if (encryptJobId) card.encryptJobId = encryptJobId
+    if (expectId) card.expectId = expectId
+    if (lid) card.lid = lid
+    if (suid) card.suid = suid
+    if (geekSource !== undefined) card.geekSource = geekSource
+    if (searchChatCardCostCount !== undefined) card.searchChatCardCostCount = searchChatCardCostCount
+  } else {
+    if (encryptJobId && platform !== 'zhilian') card.encryptJobId = encryptJobId
+    if (expectId) card.expectId = expectId
+    if (geekSource !== undefined) card.geekSource = geekSource
+    if (searchChatCardCostCount !== undefined) card.searchChatCardCostCount = searchChatCardCostCount
+  }
+  if (jobId) card.jobId = jobId
+  if (source) card.source = source
+  if (hasChatSession !== undefined) card.hasChatSession = hasChatSession
   if (skipReason) card.skipReason = skipReason
   return card
 }
@@ -702,7 +810,7 @@ export async function inspectLocalCandidateLedger(
 async function loadSavedArtifactListIfNeeded(
   rawData: Record<string, unknown>,
   workspaceDir?: string
-): Promise<{ list: unknown[] | null; artifactPath?: string }> {
+): Promise<{ list: unknown[] | null; artifactPath?: string; artifactJobId?: string }> {
   const respData = asRecord(asRecord(rawData.response)?.data)
   const dataInner = asRecord(rawData.data)
   const inlineList =
@@ -734,6 +842,11 @@ async function loadSavedArtifactListIfNeeded(
       const doc = asRecord(parsed)
       if (doc) {
         const docRespData = asRecord(asRecord(doc.response)?.data)
+        const docScope = asRecord(asRecord(doc.request)?.scope)
+        const artifactJobId =
+          pickStr(doc, ['jobNumber', 'jobId', 'encryptJobId']) ??
+          pickStr(docScope, ['jobNumber', 'jobId']) ??
+          undefined
         const docList =
           (Array.isArray(doc.cards) && doc.cards) ||
           (Array.isArray(doc.items) && doc.items) ||
@@ -744,7 +857,7 @@ async function loadSavedArtifactListIfNeeded(
           (Array.isArray(docRespData?.items) && docRespData.items) ||
           null
         if (docList) {
-          return { list: docList, artifactPath }
+          return { list: docList, artifactPath, artifactJobId }
         }
       }
     } catch {
@@ -766,12 +879,24 @@ export async function projectCompactSourcingOutput(params: {
   workspaceDir?: string
   ledgerIndex: CandidateLedgerLookup
   maxInlineBytes?: number
+  jobId?: string
 }): Promise<CompactSourcingProjectionResult> {
   const { platform, mode, rawData, workspaceDir, ledgerIndex } = params
   const maxInlineBytes = params.maxInlineBytes ?? DEFAULT_MAX_INLINE_BYTES
 
-  const { list, artifactPath } = await loadSavedArtifactListIfNeeded(rawData, workspaceDir)
+  const { list, artifactPath, artifactJobId } = await loadSavedArtifactListIfNeeded(
+    rawData,
+    workspaceDir
+  )
   const rawEntries = Array.isArray(list) ? list : []
+
+  const reqScope = asRecord(asRecord(rawData.request)?.scope)
+  const fallbackJobId =
+    params.jobId?.trim() ||
+    pickStr(rawData, ['jobNumber', 'jobId', 'encryptJobId']) ||
+    pickStr(reqScope, ['jobNumber', 'jobId']) ||
+    artifactJobId ||
+    undefined
 
   const allCompact: CompactCandidateCard[] = []
   const freshAll: CompactCandidateCard[] = []
@@ -780,7 +905,7 @@ export async function projectCompactSourcingOutput(params: {
   for (let i = 0; i < rawEntries.length; i += 1) {
     const entry = asRecord(rawEntries[i])
     if (!entry) continue
-    const card = buildCompactCard(platform, entry, i, ledgerIndex)
+    const card = buildCompactCard(platform, entry, i, ledgerIndex, mode, fallbackJobId)
     allCompact.push(card)
     if (card.ledgerStatus === 'fresh') {
       freshAll.push(card)
@@ -902,14 +1027,33 @@ export async function projectCompactInboxOutput(params: {
     if (!rec) continue
     const userObj = asRecord(rec.user) ?? asRecord(rec.candidate)
     const jobObj = asRecord(rec.job)
+    const convSummary = asRecord(rec.conversationSummary)
     const uid =
-      pickStr(rec, ['uid', 'userId', 'geekId', 'candidateId', 'id']) ??
+      pickStr(rec, ['uid', 'userId', 'friendId', 'geekId', 'candidateId', 'id']) ??
       pickStr(userObj, ['uid', 'userId', 'id'])
     const resumeNumber =
       pickStr(rec, ['resumeNumber', 'resumeId', 'resId']) ??
       pickStr(userObj, ['resumeNumber', 'resumeId'])
+    const resumeLanguage =
+      pickStr(rec, ['resumeLanguage', 'language']) ??
+      pickStr(userObj, ['resumeLanguage', 'language'])
+    const securityId = pickStr(rec, ['securityId'])
+    const encryptUid = pickStr(rec, ['encryptUid', 'encryptFriendId', 'encryptGeekId'])
+    const friendSource = pickNum(rec, ['friendSource', 'geekSource'])
+    const oppositeImId =
+      pickStr(rec, ['oppositeImId']) ?? pickStr(convSummary, ['oppositeImId'])
+    const sessionType = pickStr(rec, ['sessionType'])
+    const hasChatSession =
+      typeof rec.hasChatSession === 'boolean'
+        ? rec.hasChatSession
+        : typeof convSummary?.hasChatSession === 'boolean'
+          ? convSummary.hasChatSession
+          : undefined
     const candidateRef =
-      pickStr(rec, ['candidateRef', 'securityId', 'resumeNumber']) ?? resumeNumber ?? uid
+      pickStr(rec, ['candidateRef', 'securityId', 'resumeNumber']) ??
+      securityId ??
+      resumeNumber ??
+      uid
     const name = clampText(
       pickStr(rec, ['name', 'candidateName', 'userName', 'geekName']) ??
         pickStr(userObj, ['name', 'userName']),
@@ -917,13 +1061,32 @@ export async function projectCompactInboxOutput(params: {
     )
     const jobTitle = clampText(
       pickStr(rec, ['jobTitle', 'jobName', 'positionName']) ??
+        pickStr(convSummary, ['jobTitle', 'jobName']) ??
         pickStr(jobObj, ['jobTitle', 'title', 'name']),
       36
     )
     const jobNumber =
-      pickStr(rec, ['jobNumber', 'jobId', 'encryptJobId']) ??
+      pickStr(rec, ['jobNumber', 'jobId', 'encryptJobId', 'platformJobId']) ??
       pickStr(jobObj, ['jobNumber', 'jobId', 'id'])
-    const unreadCount = pickNum(rec, ['unreadCount', 'unread', 'unreadNum', 'unReadCount'])
+    const jobId =
+      platform === 'liepin' || platform === '51job'
+        ? (pickStr(rec, ['jobId']) ?? pickStr(jobObj, ['jobId', 'id']))
+        : null
+    const encryptJobId =
+      platform === 'boss'
+        ? (pickStr(rec, ['encryptJobId', 'platformJobId', 'encJobId', 'jobId']) ??
+            pickStr(jobObj, ['encryptJobId', 'jobId']))
+        : null
+    const rawUnreadCount =
+      pickNum(rec, ['unreadCount', 'unread', 'unreadNum', 'unReadCount']) ??
+      pickNum(convSummary, ['unreadCount', 'unread', 'unreadNum'])
+    const unreadBool =
+      typeof rec.unread === 'boolean'
+        ? rec.unread
+        : typeof convSummary?.unread === 'boolean'
+          ? convSummary.unread
+          : null
+    const unreadCount = rawUnreadCount ?? (unreadBool !== null ? (unreadBool ? 1 : 0) : null)
     if (unreadCount && unreadCount > 0) unreadTotal += unreadCount
     const lastMsgTime = pickStr(rec, [
       'lastMsgTime',
@@ -935,11 +1098,15 @@ export async function projectCompactInboxOutput(params: {
     ])
     const origin = pickStr(rec, ['origin', 'conversationOrigin', 'source', 'channel'])
     const conversationId = pickStr(rec, ['conversationId', 'sessionId', 'chatId'])
-    const lastText = pickStr(rec, ['lastMessage', 'lastSentence', 'lastText']) ?? ''
+    const lastText =
+      pickStr(rec, ['lastMessage', 'lastSentence', 'lastText']) ??
+      pickStr(convSummary, ['latestMsgText', 'lastMessage']) ??
+      ''
     const hasAttachmentHint =
       rec.hasAttachment === true ||
       rec.hasAttachmentHint === true ||
       rec.pendingResumeAccept === true ||
+      convSummary?.hasAttachmentCard === true ||
       /附件|简历|pdf|docx|177|resume/i.test(lastText)
 
     const { status: ledgerStatus, skipReason } = ledgerIndex.resolveStatus(uid, candidateRef)
@@ -954,7 +1121,16 @@ export async function projectCompactInboxOutput(params: {
     if (name) item.name = name
     if (jobTitle) item.jobTitle = jobTitle
     if (jobNumber) item.jobNumber = jobNumber
+    if (jobId) item.jobId = jobId
+    if (encryptJobId) item.encryptJobId = encryptJobId
     if (resumeNumber) item.resumeNumber = resumeNumber
+    if (resumeLanguage) item.resumeLanguage = resumeLanguage
+    if (securityId) item.securityId = securityId
+    if (encryptUid) item.encryptUid = encryptUid
+    if (friendSource !== null) item.friendSource = friendSource
+    if (oppositeImId) item.oppositeImId = oppositeImId
+    if (sessionType) item.sessionType = sessionType
+    if (hasChatSession !== undefined) item.hasChatSession = hasChatSession
     if (lastMsgTime) item.lastMsgTime = lastMsgTime
     if (origin) item.origin = origin
     if (conversationId) item.conversationId = conversationId

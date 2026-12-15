@@ -511,6 +511,15 @@ function PersistentChannelWebviewPane({
   )
 }
 
+function formatWriteLockOperationChinese(op?: string | null): string {
+  const normalized = (op ?? '').trim().toLowerCase().replace(/_/g, '-')
+  if (normalized === 'greet') return '打招呼'
+  if (normalized === 'send' || normalized === 'send-message') return '发消息'
+  if (normalized === 'request-attachment') return '索要附件'
+  if (normalized === 'accept-attachment') return '接收附件'
+  return '写入操作'
+}
+
 function resolveSlotDisplayName(
   slot: Pick<ChannelAccountSlotStatusView, 'label' | 'labelCustomized' | 'accountName'>,
   status?: ChannelSessionStatus
@@ -612,6 +621,9 @@ export function ChannelBrowserTab({
   const [autoSyncHints, setAutoSyncHints] = useState<Partial<Record<ChannelSlotKey, string | null>>>(
     {}
   )
+  const [oneClickRecoveryConfirmBySlot, setOneClickRecoveryConfirmBySlot] = useState<
+    Partial<Record<ChannelSlotKey, boolean>>
+  >({})
   const [navStateBySlot, setNavStateBySlot] = useState<Partial<Record<ChannelSlotKey, MultiPageNavState>>>(
     {}
   )
@@ -1373,6 +1385,86 @@ export function ChannelBrowserTab({
     }
   }
 
+  const handleOneClickSafeRecovery = async () => {
+    if (reconcilingLock || modeSwitching || !apiClient.reconcileStaleLock) return
+    const wasLockIntervention =
+      activeStatus?.state === 'intervention_required' &&
+      !isRiskHoldBannerStatus(activeStatus) &&
+      !isAuthExpiredChannelStatus(activeStatus)
+    setReconcilingLock(true)
+    setActionError(null)
+    try {
+      const accountOpt =
+        activeAccountId !== DEFAULT_ACCOUNT_SLOT_ID ? { accountId: activeAccountId } : {}
+      let finalRes = await apiClient.reconcileStaleLock(activePlatform, accountOpt)
+      if (!finalRes.cleared && finalRes.lock?.pidAlive !== true) {
+        const reqId = finalRes.evidence?.requestId ?? finalRes.lock?.requestId ?? undefined
+        if (
+          finalRes.canConfirmSettle &&
+          finalRes.recommendedDisposition === 'confirmed-not-sent'
+        ) {
+          finalRes = await apiClient.reconcileStaleLock(activePlatform, {
+            ...accountOpt,
+            ...(reqId ? { requestId: reqId } : {}),
+            confirmDisposition: 'confirmed-not-sent',
+            reason: 'HR 一键安全恢复：只读核实未发出，安全归档残留锁且绝不重发'
+          })
+        } else if (
+          finalRes.canConfirmSettle &&
+          finalRes.recommendedDisposition === 'confirmed-sent'
+        ) {
+          finalRes = await apiClient.reconcileStaleLock(activePlatform, {
+            ...accountOpt,
+            ...(reqId ? { requestId: reqId } : {}),
+            confirmDisposition: 'confirmed-sent',
+            reason: 'HR 一键安全恢复：只读核实已发出，安全归档结案且绝不重发'
+          })
+        } else if (finalRes.canAbandonHistorical && finalRes.lock?.hasSubmission !== true) {
+          finalRes = await apiClient.reconcileStaleLock(activePlatform, {
+            ...accountOpt,
+            settleAllHistorical: true,
+            confirmDisposition: 'abandoned-no-retry',
+            reason: 'HR 一键安全恢复：安全归档历史未决记录并恢复自动寻聘（永不重发）'
+          })
+        }
+      }
+
+      let nextStatus = finalRes.status
+      if (finalRes.cleared && wasLockIntervention) {
+        const resumed = await (
+          activeAccountId !== DEFAULT_ACCOUNT_SLOT_ID
+            ? apiClient.switchChannelMode(activePlatform, 'ai_running', undefined, activeAccountId)
+            : apiClient.switchChannelMode(activePlatform, 'ai_running')
+        ).catch(() => null)
+        if (resumed) nextStatus = resumed
+      }
+
+      setSlotStatusMap((prev) => ({ ...prev, [activeSlotKey]: nextStatus }))
+      onChannelStatusChanged?.(nextStatus)
+      setOneClickRecoveryConfirmBySlot((prev) => ({ ...prev, [activeSlotKey]: false }))
+      setLockReconcileHints((prev) => ({
+        ...prev,
+        [activeSlotKey]: finalRes.cleared
+          ? `${activeDescriptor.label}已安全归档未确认记录（绝不重发），自动寻聘已恢复。`
+          : finalRes.message
+      }))
+      setLockReconcileResults((prev) => ({
+        ...prev,
+        [activeSlotKey]: finalRes.cleared ? null : finalRes
+      }))
+      if (finalRes.cleared || (finalRes.settledRequestIds && finalRes.settledRequestIds.length > 0)) {
+        setAbandonHistoricalConfirmedBySlot((prev) => ({
+          ...prev,
+          [activeSlotKey]: false
+        }))
+      }
+    } catch (err) {
+      setActionError((err as Error).message || '一键安全恢复失败，请稍后重试')
+    } finally {
+      setReconcilingLock(false)
+    }
+  }
+
   const handleClearPlatformStop = async () => {
     if (clearingStop || modeSwitching) return
     const isRiskHold = isRiskHoldBannerStatus(activeStatus)
@@ -2058,19 +2150,56 @@ export function ChannelBrowserTab({
             </div>
             <div className="flex shrink-0 items-center gap-1.5">
               {apiClient.reconcileStaleLock &&
-                /WRITE_LOCK_PRESENT|UNRESOLVED_REQUESTS|UNRESOLVED_REQUEST_INTENT|ACCOUNT_LOCK_PRESENT|ACCOUNT_LOCK_UNRESOLVED|ACCOUNT_ACTION_UNRESOLVED|STALE_WRITE_LOCK|EXTERNAL_ACTION_UNKNOWN/i.test(
+                /WRITE_LOCK_PRESENT|UNRESOLVED_REQUESTS|UNRESOLVED_REQUEST_INTENT|ACCOUNT_LOCK_PRESENT|ACCOUNT_LOCK_UNRESOLVED|ACCOUNT_ACTION_UNRESOLVED|STALE_WRITE_LOCK_DEAD_PID|STALE_WRITE_LOCK|WRITE_LOCK_STUCK|EXTERNAL_ACTION_UNKNOWN|ACCOUNT_BUSY|ACCOUNT_LOCKED|LOCK_BUSY|STALE_ACCOUNT_LOCK/i.test(
                   activeStatus.interventionCode || ''
                 ) && (
-                  <button
-                    type="button"
-                    data-testid={`${activePlatform}-reconcile-stale-lock-btn`}
-                    disabled={reconcilingLock || modeSwitching}
-                    onClick={() => void handleReconcileStaleLock()}
-                    className="inline-flex h-[26px] shrink-0 items-center gap-1 rounded-md border border-status-warning-border bg-bg-canvas px-2.5 text-[11.5px] font-medium text-text-primary hover:bg-bg-hover disabled:opacity-50"
-                  >
-                    <RefreshCw className={`h-3 w-3 ${reconcilingLock ? 'animate-spin' : ''}`} />
-                    <span>{reconcilingLock ? '正在核对残留锁…' : '核对并安全清理残留锁'}</span>
-                  </button>
+                  oneClickRecoveryConfirmBySlot[activeSlotKey] ? (
+                    <div
+                      data-testid={`${activePlatform}-one-click-recovery-confirm`}
+                      className="flex items-center gap-1.5 rounded-md border border-status-warning-border bg-bg-canvas px-2 py-1 text-[11px] text-text-primary"
+                    >
+                      <span>不会重复打扰该候选人，仅安全归档记录并立即恢复自动寻聘</span>
+                      <button
+                        type="button"
+                        data-testid={`${activePlatform}-confirm-one-click-recovery-btn`}
+                        disabled={reconcilingLock || modeSwitching}
+                        onClick={() => void handleOneClickSafeRecovery()}
+                        className="inline-flex h-[24px] shrink-0 items-center gap-1 rounded bg-action-primary-bg px-2 text-[11px] font-medium text-action-primary-text hover:bg-action-primary-hover disabled:opacity-50"
+                      >
+                        <RefreshCw className={`h-3 w-3 ${reconcilingLock ? 'animate-spin' : ''}`} />
+                        <span>{reconcilingLock ? '正在安全恢复…' : '确认恢复（不重发）'}</span>
+                      </button>
+                      <button
+                        type="button"
+                        disabled={reconcilingLock}
+                        onClick={() =>
+                          setOneClickRecoveryConfirmBySlot((prev) => ({
+                            ...prev,
+                            [activeSlotKey]: false
+                          }))
+                        }
+                        className="inline-flex h-[24px] shrink-0 items-center rounded border border-border-default px-2 text-[11px] text-text-secondary hover:bg-bg-hover"
+                      >
+                        取消
+                      </button>
+                    </div>
+                  ) : (
+                    <button
+                      type="button"
+                      data-testid={`${activePlatform}-reconcile-stale-lock-btn`}
+                      disabled={reconcilingLock || modeSwitching}
+                      onClick={() =>
+                        setOneClickRecoveryConfirmBySlot((prev) => ({
+                          ...prev,
+                          [activeSlotKey]: true
+                        }))
+                      }
+                      className="inline-flex h-[26px] shrink-0 items-center gap-1 rounded-md bg-action-primary-bg px-2.5 text-[11.5px] font-medium text-action-primary-text hover:bg-action-primary-hover disabled:opacity-50"
+                    >
+                      <RefreshCw className={`h-3 w-3 ${reconcilingLock ? 'animate-spin' : ''}`} />
+                      <span>{reconcilingLock ? '正在安全恢复…' : '一键安全恢复（不重发）'}</span>
+                    </button>
+                  )
                 )}
               <button
                 type="button"
@@ -2119,14 +2248,13 @@ export function ChannelBrowserTab({
         const isWriteLockWarning =
           !isProtectiveCooldown &&
           (Boolean(warn.canReconcileStaleLock) ||
-            /WRITE_LOCK_PRESENT|UNRESOLVED_REQUESTS|UNRESOLVED_REQUEST_INTENT|ACCOUNT_LOCK_PRESENT|ACCOUNT_LOCK_UNRESOLVED|ACCOUNT_ACTION_UNRESOLVED|STALE_WRITE_LOCK|EXTERNAL_ACTION_UNKNOWN/i.test(
+            /WRITE_LOCK_PRESENT|UNRESOLVED_REQUESTS|UNRESOLVED_REQUEST_INTENT|ACCOUNT_LOCK_PRESENT|ACCOUNT_LOCK_UNRESOLVED|ACCOUNT_ACTION_UNRESOLVED|STALE_WRITE_LOCK_DEAD_PID|STALE_WRITE_LOCK|WRITE_LOCK_STUCK|EXTERNAL_ACTION_UNKNOWN|ACCOUNT_BUSY|ACCOUNT_LOCKED|LOCK_BUSY|STALE_ACCOUNT_LOCK/i.test(
               warn.code
             ))
-        const isHistoryOnlyUnresolved =
-          isWriteLockWarning &&
-          warn.hasActiveLockFile === false &&
-          (warn.unresolvedCount ?? 0) > 0
         const warnUnresolvedList = warn.unresolvedSummary ?? []
+        const lockCount = Math.max(1, warn.unresolvedCount ?? warnUnresolvedList.length ?? 1)
+        const lockOpZh = formatWriteLockOperationChinese(warn.lockOperation)
+        const showOneClickConfirm = Boolean(oneClickRecoveryConfirmBySlot[activeSlotKey])
         return (
           <div
             data-testid={
@@ -2138,9 +2266,9 @@ export function ChannelBrowserTab({
                     ? `${activePlatform}-stale-lock-banner`
                     : undefined
             }
-            className={`flex shrink-0 items-center justify-between gap-3 border-b px-3 py-2 text-[11.5px] ${
+            className={`flex shrink-0 flex-wrap items-center justify-between gap-3 border-b px-3 py-2 text-[11.5px] ${
               isStopPause || isWriteLockWarning
-                ? 'border-status-warning-border bg-status-warning-bg/70 text-status-warning'
+                ? 'border-status-warning-border bg-status-warning-bg/85 text-status-warning'
                 : 'border-border-default bg-bg-subtle text-text-secondary'
             }`}
           >
@@ -2151,7 +2279,7 @@ export function ChannelBrowserTab({
                 <Info className="mt-0.5 h-4 w-4 shrink-0 text-accent-ai" />
               )}
               <div className="min-w-0 flex-1">
-                <div className="font-medium text-text-primary">
+                <div className="font-semibold text-text-primary">
                   {isProtectiveCooldown
                     ? `${activeDescriptor.label}${
                         hasMultipleSlotsOnActivePlatform ? ` · ${activeSlotDisplayName}` : ''
@@ -2162,17 +2290,44 @@ export function ChannelBrowserTab({
                         }安全暂停保护（已暂停自动访问${
                           hasMultipleSlotsOnActivePlatform ? '，不影响同平台其他账号运行' : ''
                         }）`
-                      : isHistoryOnlyUnresolved
+                      : isWriteLockWarning
                         ? `${activeDescriptor.label}${
                             hasMultipleSlotsOnActivePlatform ? ` · ${activeSlotDisplayName}` : ''
-                          }存在 ${warn.unresolvedCount} 条历史未决写入记录（当前无活跃写锁）`
-                        : isWriteLockWarning
-                          ? `${activeDescriptor.label}${
-                              hasMultipleSlotsOnActivePlatform ? ` · ${activeSlotDisplayName}` : ''
-                            }写锁保护提示（${warn.code}）`
-                          : `工作区配置提示（${warn.code}）`}
+                          } 有 ${lockCount} 条因网络中断未确认的${lockOpZh}，为防止重复打扰候选人已暂停自动${lockOpZh}`
+                        : `工作区配置提示（${warn.code}）`}
                 </div>
                 <div>{warn.message}</div>
+                {!isStopPause && isWriteLockWarning && showOneClickConfirm && (
+                  <div
+                    data-testid={`${activePlatform}-one-click-recovery-confirm`}
+                    className="mt-1.5 flex flex-wrap items-center gap-2 rounded-md border border-status-warning-border bg-bg-canvas px-2.5 py-1.5 text-[11.5px] text-text-primary"
+                  >
+                    <span>不会重复打扰该候选人，仅安全归档记录并立即恢复自动寻聘</span>
+                    <button
+                      type="button"
+                      data-testid={`${activePlatform}-confirm-one-click-recovery-btn`}
+                      disabled={reconcilingLock || modeSwitching}
+                      onClick={() => void handleOneClickSafeRecovery()}
+                      className="inline-flex h-[26px] shrink-0 items-center gap-1 rounded-md bg-action-primary-bg px-2.5 text-[11.5px] font-medium text-action-primary-text hover:bg-action-primary-hover disabled:opacity-50"
+                    >
+                      <RefreshCw className={`h-3 w-3 ${reconcilingLock ? 'animate-spin' : ''}`} />
+                      <span>{reconcilingLock ? '正在安全恢复…' : '确认恢复（不重发）'}</span>
+                    </button>
+                    <button
+                      type="button"
+                      disabled={reconcilingLock}
+                      onClick={() =>
+                        setOneClickRecoveryConfirmBySlot((prev) => ({
+                          ...prev,
+                          [activeSlotKey]: false
+                        }))
+                      }
+                      className="inline-flex h-[26px] shrink-0 items-center rounded-md border border-border-default px-2 text-[11px] text-text-secondary hover:bg-bg-hover"
+                    >
+                      取消
+                    </button>
+                  </div>
+                )}
                 {isWriteLockWarning && warnUnresolvedList.length > 0 && (
                   <div
                     data-testid={`${activePlatform}-unresolved-history-summary`}
@@ -2266,24 +2421,21 @@ export function ChannelBrowserTab({
                 </span>
               </button>
             )}
-            {!isStopPause && isWriteLockWarning && apiClient.reconcileStaleLock && (
+            {!isStopPause && isWriteLockWarning && apiClient.reconcileStaleLock && !showOneClickConfirm && (
               <button
                 type="button"
                 data-testid={`${activePlatform}-reconcile-stale-lock-btn`}
                 disabled={reconcilingLock || modeSwitching}
-                onClick={() => void handleReconcileStaleLock()}
+                onClick={() =>
+                  setOneClickRecoveryConfirmBySlot((prev) => ({
+                    ...prev,
+                    [activeSlotKey]: true
+                  }))
+                }
                 className="inline-flex h-[28px] shrink-0 items-center gap-1.5 rounded-md bg-action-primary-bg px-3 text-[11.5px] font-medium text-action-primary-text hover:bg-action-primary-hover disabled:opacity-50"
               >
                 <RefreshCw className={`h-3 w-3 ${reconcilingLock ? 'animate-spin' : ''}`} />
-                <span>
-                  {reconcilingLock
-                    ? isHistoryOnlyUnresolved
-                      ? '正在核对历史记录…'
-                      : '正在核对残留锁…'
-                    : isHistoryOnlyUnresolved
-                      ? '核对历史未决记录'
-                      : '核对并安全清理残留锁'}
-                </span>
+                <span>{reconcilingLock ? '正在安全恢复…' : '一键安全恢复（不重发）'}</span>
               </button>
             )}
           </div>

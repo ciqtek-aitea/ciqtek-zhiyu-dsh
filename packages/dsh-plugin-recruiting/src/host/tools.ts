@@ -3041,7 +3041,8 @@ export function createRecruitingToolRegistry(
             mode: 'recommend',
             rawData: rawObj,
             workspaceDir: resolved.slot.workspaceDir,
-            ledgerIndex
+            ledgerIndex,
+            jobId: input.jobId
           })
           const invokeOpts = ambientInvokeToolOptions.getStore()
           const roundProgress = roundProgressTracker.recordEvent(
@@ -3155,7 +3156,8 @@ export function createRecruitingToolRegistry(
             mode: 'search',
             rawData: rawObj,
             workspaceDir: resolved.slot.workspaceDir,
-            ledgerIndex
+            ledgerIndex,
+            jobId: input.jobId
           })
           const invokeOpts = ambientInvokeToolOptions.getStore()
           const roundProgress = roundProgressTracker.recordEvent(

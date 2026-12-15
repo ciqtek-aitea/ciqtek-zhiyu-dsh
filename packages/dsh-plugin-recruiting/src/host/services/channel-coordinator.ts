@@ -1410,6 +1410,7 @@ export class ChannelSessionCoordinator {
     { at: number; result: CliExecutionResult<LiepinWhoamiData> }
   >()
   private readonly lastQuotaFetchedAt = new Map<ChannelSlotKey, number>()
+  private readonly lastResidualLockInspectAt = new Map<ChannelSlotKey, number>()
   private readonly now: () => number
   private readonly isPidAlive: (pid: number) => boolean
   private readonly inFlightWhoamiProbe = new Map<
@@ -1895,6 +1896,7 @@ export class ChannelSessionCoordinator {
         // Re-check state after async disk I/O so hydration NEVER overwrites an active lock or sync
         if (this.getStatus(slotKey).state !== 'logged_out') return true
 
+        const residualWarning = await this.inspectResidualLockOrUnresolvedWarning(slotKey)
         this.updatePlatformSessionPath(slotKey, candidatePath)
         this.hydratedDiskSessions.add(slotKey)
         this.transition(slotKey, {
@@ -1904,7 +1906,8 @@ export class ChannelSessionCoordinator {
           lastSyncedAt: stat.mtime.toISOString(),
           interventionKind: null,
           interventionReason: null,
-          interventionCode: null
+          interventionCode: null,
+          ...(residualWarning ? { workspaceWarning: residualWarning } : {})
         })
         return true
       } catch {
@@ -4457,6 +4460,93 @@ export class ChannelSessionCoordinator {
     return res.archived
   }
 
+  /**
+   * 0-network, read-only disk refresh of residual dead-PID write locks and unresolved intents
+   * across enabled channel slots so `ChannelBrowserTab` always surfaces the reconcile button
+   * even after subprocess crashes or cold startup hydration.
+   */
+  async refreshResidualLockWarnings(options?: {
+    platforms?: PlatformId[]
+    force?: boolean
+    throttleMs?: number
+  }): Promise<void> {
+    const throttleMs = options?.throttleMs ?? 2_000
+    const nowMs = this.now()
+    const allowedPlatforms = options?.platforms ? new Set(options.platforms) : null
+    const slotKeys = [...this.slots.keys()].filter((slotKey) => {
+      const parsed = parseChannelSlotKey(slotKey)
+      if (!parsed) return false
+      if (allowedPlatforms && !allowedPlatforms.has(parsed.platform)) return false
+      if (getChannelDescriptor(parsed.platform).availability !== 'enabled') return false
+      if (this.isPlatformDisabled(parsed.platform)) return false
+      return true
+    })
+
+    await Promise.all(
+      slotKeys.map(async (slotKey) => {
+        if (!options?.force) {
+          const lastAt = this.lastResidualLockInspectAt.get(slotKey)
+          if (lastAt !== undefined && nowMs - lastAt < throttleMs) return
+        }
+        const current = this.getStatus(slotKey)
+        const isBusyWithLiveTurn =
+          current.sessionTurnActive === true ||
+          current.state === 'syncing_to_ai' ||
+          current.state === 'pausing_ai' ||
+          (this.platformMutexCounts.get(slotKey) ?? 0) > 0 ||
+          this.activeTaskByPlatform.has(slotKey)
+        if (current.state === 'intervention_required' || isBusyWithLiveTurn) {
+          return
+        }
+        const existingWarn = current.workspaceWarning
+        if (existingWarn) {
+          const isStopOrCooldown =
+            Boolean(existingWarn.canClearStop) ||
+            Boolean(existingWarn.isProtectiveCooldown) ||
+            isPlatformStopError(existingWarn.code, existingWarn.message)
+          if (isStopOrCooldown) return
+        }
+
+        this.lastResidualLockInspectAt.set(slotKey, nowMs)
+        const residualWarning = await this.inspectResidualLockOrUnresolvedWarning(slotKey)
+
+        // Re-check latest state after async disk I/O so we never race with an active transition
+        const latest = this.getStatus(slotKey)
+        const latestBusy =
+          latest.sessionTurnActive === true ||
+          latest.state === 'syncing_to_ai' ||
+          latest.state === 'pausing_ai' ||
+          (this.platformMutexCounts.get(slotKey) ?? 0) > 0 ||
+          this.activeTaskByPlatform.has(slotKey)
+        if (latest.state === 'intervention_required' || latestBusy) {
+          return
+        }
+        const latestWarn = latest.workspaceWarning
+        const latestIsWriteLock = Boolean(
+          latestWarn &&
+            (latestWarn.canReconcileStaleLock ||
+              isWriteLockErrorCode(latestWarn.code, latestWarn.message))
+        )
+        if (residualWarning) {
+          if (!latestWarn || latestIsWriteLock) {
+            const changed =
+              !latestWarn ||
+              latestWarn.code !== residualWarning.code ||
+              latestWarn.message !== residualWarning.message ||
+              latestWarn.lockRequestId !== residualWarning.lockRequestId ||
+              latestWarn.unresolvedCount !== residualWarning.unresolvedCount ||
+              latestWarn.hasActiveLockFile !== residualWarning.hasActiveLockFile
+            if (changed) {
+              this.transition(slotKey, { workspaceWarning: residualWarning })
+            }
+          }
+        } else if (latestIsWriteLock) {
+          this.transition(slotKey, { workspaceWarning: null })
+        }
+      })
+    )
+  }
+
   private async inspectResidualLockOrUnresolvedWarning(
     target: ChannelTarget
   ): Promise<ChannelWorkspaceWarning | null> {
@@ -4802,7 +4892,21 @@ export class ChannelSessionCoordinator {
   ): Promise<ChannelReconcileStaleLockResult> {
     const { platform, slotKey } = this.resolveSlotTarget(target, options.accountId)
     this.assertPlatformEnabled(platform)
-    this.assertNotLockedByAiSession(slotKey)
+    // Allow HR 1-click lock recovery while `ai_running` is idle between turns;
+    // ONLY refuse while an actual live AI turn / CLI subprocess is executing on this slot!
+    const currentForReconcile = this.getStatus(slotKey)
+    if (
+      currentForReconcile.sessionTurnActive === true ||
+      currentForReconcile.state === 'syncing_to_ai' ||
+      currentForReconcile.state === 'pausing_ai' ||
+      (this.platformMutexCounts.get(slotKey) ?? 0) > 0 ||
+      this.activeTaskByPlatform.has(slotKey)
+    ) {
+      throw createCodedError(
+        'CHANNEL_LOCKED_BY_AI_SESSION',
+        'AI 会话当前正在执行该账号的实时任务，请等待本步结束后再安全恢复残留锁'
+      )
+    }
     const { accountId } = this.getSlotStopOptions(slotKey)
     const slotDir = this.getSlotStateDir(slotKey)
     const slotWorkspace = this.getSlotWorkspaceDir(slotKey)

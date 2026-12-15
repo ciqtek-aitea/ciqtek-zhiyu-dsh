@@ -17,6 +17,12 @@ import type {
 } from '../../shared/types.js'
 import { redactSecrets } from './secret-store.js'
 import { sniffAttachmentFormatFromFile } from './talent-pool-store.js'
+import {
+  archiveLockFileToResolved,
+  defaultIsPidAlive,
+  inspectSlotLocksAndIntents,
+  isWriteLockErrorCode
+} from './lock-inspector.js'
 
 /** Opt-in per-slot isolated operations state directory injected ONLY for non-default secondary accounts. */
 export const RECRUITING_STATE_ROOT_ENV = 'RECRUITING_STATE_ROOT'
@@ -619,6 +625,12 @@ export interface NodeCliRunnerOptions {
   autoReconcile?: boolean
   /** 触发受控 auto-reconcile 前遵守全局节拍的等待时长（毫秒，默认 20000） */
   autoReconcileDelayMs?: number
+  /** Item #313 Tier-1 受控自动归档：仅限 BOSS pidAlive=false && hasSubmission=false && historyComplete=true && count=0（绝不重发） */
+  tier1AutoReconcileNotSent?: boolean
+  /** 平台状态目录覆写（默认 ~/.local/state），用于定位 boss-operations 锁目录 */
+  platformStateRoot?: string | null
+  /** 可注入进程存活检测函数（用于确定性单测） */
+  isPidAlive?: (pid: number) => boolean
   /** 可注入延迟函数（用于快速单测） */
   sleep?: (ms: number) => Promise<void>
   /** 执行前槽位就绪钩子（如 5~10s handover 冷却与解封后 15~30s 冷静期拦截） */
@@ -3463,6 +3475,10 @@ interface ZhilianSourcingCacheEntry {
   api: 'recommend' | 'search'
   uid?: string
   resumeNumber?: string
+  resumeLanguage?: string
+  resumeK?: string
+  resumeT?: string
+  resumeVersion?: string
   updatedAt: string
 }
 
@@ -3480,6 +3496,10 @@ type HydrateZhilianContactResult =
 function extractZhilianSourcingCandidateIds(cand: Record<string, unknown>): {
   uid: string
   resumeNumber: string
+  resumeLanguage: string
+  resumeK: string
+  resumeT: string
+  resumeVersion: string
   keys: string[]
 } {
   const userObj = isPlainRecord(cand.user) ? cand.user : null
@@ -3508,10 +3528,24 @@ function extractZhilianSourcingCandidateIds(cand: Record<string, unknown>): {
     .map(readClean)
     .filter(Boolean)
   const extraCandidates = [cand.candidateRef].map(readClean).filter(Boolean)
+  const resumeLanguage =
+    [cand.resumeLanguage, cand.language, resumeObj?.resumeLanguage, resumeObj?.language]
+      .map(readClean)
+      .find(Boolean) ?? ''
+  const resumeK =
+    [cand.resumeK, cand.k, resumeObj?.resumeK, resumeObj?.k].map(readClean).find(Boolean) ?? ''
+  const resumeT =
+    [cand.resumeT, cand.t, resumeObj?.resumeT, resumeObj?.t].map(readClean).find(Boolean) ?? ''
+  const resumeVersion =
+    [cand.resumeVersion, resumeObj?.resumeVersion].map(readClean).find(Boolean) ?? ''
   const keys = [...new Set([...uidCandidates, ...resumeCandidates, ...extraCandidates])]
   return {
     uid: uidCandidates[0] ?? '',
     resumeNumber: resumeCandidates[0] ?? '',
+    resumeLanguage,
+    resumeK,
+    resumeT,
+    resumeVersion,
     keys
   }
 }
@@ -3529,11 +3563,17 @@ function extractZhilianSourcingListAndJob(
     ? respData.list
     : Array.isArray(parsed.list)
       ? parsed.list
-      : []
+      : Array.isArray(parsed.cards)
+        ? parsed.cards
+        : Array.isArray(parsed.items)
+          ? parsed.items
+          : []
   const list = rawList.filter((item): item is Record<string, unknown> => isPlainRecord(item))
   const reqObj = isPlainRecord(parsed.request) ? parsed.request : null
   const scopeObj = isPlainRecord(reqObj?.scope) ? reqObj.scope : null
-  const jobNumber = String(scopeObj?.jobNumber ?? reqObj?.jobNumber ?? parsed.jobNumber ?? '').trim()
+  const jobNumber = String(
+    scopeObj?.jobNumber ?? reqObj?.jobNumber ?? parsed.jobNumber ?? parsed.jobId ?? ''
+  ).trim()
   return { list, jobNumber }
 }
 
@@ -3562,6 +3602,9 @@ export class NodeCliRunner {
   private readonly autoMarkReadBackoffMs: number
   private readonly autoReconcileEnabled: boolean
   private readonly autoReconcileDelayMs: number
+  private readonly tier1AutoReconcileEnabled: boolean
+  private readonly platformStateRoot: string | null
+  private readonly isPidAlive: (pid: number) => boolean
   private readonly sleepFn: (ms: number) => Promise<void>
   private beforeExecuteSlotHook?: (
     platform: PlatformId,
@@ -3617,6 +3660,25 @@ export class NodeCliRunner {
   >()
   private readonly bossConversationCache = new Map<string, Record<string, unknown>>()
   private readonly bossHistoryCache = new Map<string, Array<Record<string, unknown>>>()
+  private readonly bossRecentHistoryProof = new Map<
+    string,
+    { historyComplete: boolean; count: number; observedAt: number }
+  >()
+  private readonly bossWriteTargetByRequestId = new Map<
+    string,
+    { uid: string; friendSource: number; operation: string }
+  >()
+  private autoReconciledNotSentCount = 0
+  private readonly autoReconcileAuditLog: Array<{
+    at: string
+    platform: PlatformId
+    requestId: string
+    operation: string
+    reasonCode: string
+    settled: boolean
+    historyComplete: boolean
+    historyCount: number
+  }> = []
   private readonly bossDiskCacheLoadedWorkspaces = new Set<string>()
   private executionObserver:
     | ((event: {
@@ -3771,7 +3833,6 @@ export class NodeCliRunner {
   }
 
   private async ensureZhilianSourcingDiskCacheLoaded(workspaceDir?: string): Promise<void> {
-    if (this.executor !== defaultCommandExecutor) return
     const slotKey = this.resolveActiveSlotKey('zhilian')
     const expectedStateRoot = this.resolveZhilianStateRootForCache()
     const cachePath = this.zhilianSourcingDiskCachePath(workspaceDir)
@@ -3817,6 +3878,24 @@ export class NodeCliRunner {
           typeof item.resumeNumber === 'string' && item.resumeNumber.trim()
             ? item.resumeNumber.trim()
             : undefined
+        const resumeLanguage =
+          item.resumeLanguage !== undefined &&
+          item.resumeLanguage !== null &&
+          String(item.resumeLanguage).trim()
+            ? String(item.resumeLanguage).trim()
+            : undefined
+        const resumeK =
+          typeof item.resumeK === 'string' && item.resumeK.trim() ? item.resumeK.trim() : undefined
+        const resumeT =
+          item.resumeT !== undefined && item.resumeT !== null && String(item.resumeT).trim()
+            ? String(item.resumeT).trim()
+            : undefined
+        const resumeVersion =
+          item.resumeVersion !== undefined &&
+          item.resumeVersion !== null &&
+          String(item.resumeVersion).trim()
+            ? String(item.resumeVersion).trim()
+            : undefined
         const entry: ZhilianSourcingCacheEntry = {
           sourceFile,
           sourceIndex,
@@ -3824,6 +3903,10 @@ export class NodeCliRunner {
           api,
           ...(uid ? { uid } : {}),
           ...(resumeNumber ? { resumeNumber } : {}),
+          ...(resumeLanguage ? { resumeLanguage } : {}),
+          ...(resumeK ? { resumeK } : {}),
+          ...(resumeT ? { resumeT } : {}),
+          ...(resumeVersion ? { resumeVersion } : {}),
           updatedAt
         }
         const rawKeys = Array.isArray(item.keys) ? item.keys : []
@@ -3896,6 +3979,10 @@ export class NodeCliRunner {
         keys: [...keys],
         ...(entry.uid ? { uid: entry.uid } : {}),
         ...(entry.resumeNumber ? { resumeNumber: entry.resumeNumber } : {}),
+        ...(entry.resumeLanguage ? { resumeLanguage: entry.resumeLanguage } : {}),
+        ...(entry.resumeK ? { resumeK: entry.resumeK } : {}),
+        ...(entry.resumeT ? { resumeT: entry.resumeT } : {}),
+        ...(entry.resumeVersion ? { resumeVersion: entry.resumeVersion } : {}),
         sourceFile: entry.sourceFile,
         sourceIndex: entry.sourceIndex,
         jobNumber: entry.jobNumber,
@@ -3944,6 +4031,10 @@ export class NodeCliRunner {
         api: 'recommend' | 'search'
         uid: string
         resumeNumber: string
+        resumeLanguage: string
+        resumeK: string
+        resumeT: string
+        resumeVersion: string
         keys: string[]
       }
     | { valid: false; reason: 'missing_file' | 'invalid_json' | 'index_mismatch' | 'missing_job_number' }
@@ -3985,6 +4076,10 @@ export class NodeCliRunner {
       api: inferredApi,
       uid: extracted.uid,
       resumeNumber: extracted.resumeNumber,
+      resumeLanguage: extracted.resumeLanguage,
+      resumeK: extracted.resumeK,
+      resumeT: extracted.resumeT,
+      resumeVersion: extracted.resumeVersion,
       keys: extracted.keys
     }
   }
@@ -4017,6 +4112,10 @@ export class NodeCliRunner {
     api: 'recommend' | 'search'
     uid: string
     resumeNumber: string
+    resumeLanguage: string
+    resumeK: string
+    resumeT: string
+    resumeVersion: string
   } | null> {
     if (candidateKeySet.size === 0) return null
     const artifactRelDir = this.zhilianArtifactRelDir(targetWs)
@@ -4091,6 +4190,10 @@ export class NodeCliRunner {
       api: 'recommend' | 'search'
       uid: string
       resumeNumber: string
+      resumeLanguage: string
+      resumeK: string
+      resumeT: string
+      resumeVersion: string
       keys: string[]
       priority: number
     } | null = null
@@ -4120,7 +4223,9 @@ export class NodeCliRunner {
         const apiMatches = !options?.preferredApi || file.api === options.preferredApi
         const jobMatches =
           !preferredJob || !resolvedFileJob || resolvedFileJob === preferredJob
-        const priority = apiMatches && jobMatches ? 1 : jobMatches ? 2 : 3
+        const hasTokens = Boolean(extracted.resumeK && extracted.resumeT)
+        const basePriority = apiMatches && jobMatches ? 1 : jobMatches ? 2 : 3
+        const priority = hasTokens ? basePriority : basePriority + 10
 
         if (!fallbackMatch || priority < fallbackMatch.priority) {
           fallbackMatch = {
@@ -4130,6 +4235,10 @@ export class NodeCliRunner {
             api: file.api,
             uid: extracted.uid,
             resumeNumber: extracted.resumeNumber,
+            resumeLanguage: extracted.resumeLanguage,
+            resumeK: extracted.resumeK,
+            resumeT: extracted.resumeT,
+            resumeVersion: extracted.resumeVersion,
             keys: extracted.keys,
             priority
           }
@@ -4150,6 +4259,10 @@ export class NodeCliRunner {
       api: fallbackMatch.api,
       ...(fallbackMatch.uid ? { uid: fallbackMatch.uid } : {}),
       ...(fallbackMatch.resumeNumber ? { resumeNumber: fallbackMatch.resumeNumber } : {}),
+      ...(fallbackMatch.resumeLanguage ? { resumeLanguage: fallbackMatch.resumeLanguage } : {}),
+      ...(fallbackMatch.resumeK ? { resumeK: fallbackMatch.resumeK } : {}),
+      ...(fallbackMatch.resumeT ? { resumeT: fallbackMatch.resumeT } : {}),
+      ...(fallbackMatch.resumeVersion ? { resumeVersion: fallbackMatch.resumeVersion } : {}),
       updatedAt: nowIso
     }
     const warmKeys = new Set<string>([...fallbackMatch.keys, ...candidateKeySet])
@@ -4164,8 +4277,81 @@ export class NodeCliRunner {
       jobNumber: fallbackMatch.jobNumber,
       api: fallbackMatch.api,
       uid: fallbackMatch.uid,
-      resumeNumber: fallbackMatch.resumeNumber
+      resumeNumber: fallbackMatch.resumeNumber,
+      resumeLanguage: fallbackMatch.resumeLanguage,
+      resumeK: fallbackMatch.resumeK,
+      resumeT: fallbackMatch.resumeT,
+      resumeVersion: fallbackMatch.resumeVersion
     }
+  }
+
+  private async indexZhilianSourcingCards(
+    kind: 'recommend' | 'search',
+    data: Record<string, unknown> | null | undefined,
+    options?: { jobNumber?: string; sourceFile?: string; workspaceDir?: string }
+  ): Promise<number> {
+    if (!data || typeof data !== 'object') return 0
+    let { list, jobNumber: parsedJobNumber } = extractZhilianSourcingListAndJob(data)
+    let effectiveSourceFile = options?.sourceFile?.trim() ?? ''
+
+    if (list.length === 0) {
+      const savedPath = [data.saved, data.artifactPath, data.out, data.file]
+        .find((v): v is string => typeof v === 'string' && v.trim().length > 0)
+        ?.trim()
+      if (savedPath) {
+        const targetWs = this.resolveEffectiveWorkspaceDir('zhilian', options?.workspaceDir)
+        const absSaved = this.resolveWorkspaceFilePath(targetWs, savedPath)
+        try {
+          const parsedSaved = JSON.parse(await fs.readFile(absSaved, 'utf8')) as unknown
+          if (isPlainRecord(parsedSaved)) {
+            const loaded = extractZhilianSourcingListAndJob(parsedSaved)
+            list = loaded.list
+            if (!parsedJobNumber && loaded.jobNumber) parsedJobNumber = loaded.jobNumber
+            if (!effectiveSourceFile) {
+              effectiveSourceFile = path.isAbsolute(savedPath)
+                ? path.relative(targetWs, savedPath)
+                : savedPath
+            }
+          }
+        } catch {
+          // Saved artifact unreadable; ignore cleanly
+        }
+      }
+    }
+
+    const jobNumber = String(parsedJobNumber || options?.jobNumber || '').trim()
+    const nowIso = new Date().toISOString()
+    let indexedCount = 0
+    for (let i = 0; i < list.length; i += 1) {
+      const cand = list[i]
+      const extracted = extractZhilianSourcingCandidateIds(cand)
+      if (extracted.keys.length === 0) continue
+      const candJobNumber = jobNumber || String(cand.jobNumber ?? '').trim()
+      const entry: ZhilianSourcingCacheEntry = {
+        sourceFile: effectiveSourceFile,
+        sourceIndex: i,
+        jobNumber: candJobNumber,
+        api: kind,
+        ...(extracted.uid ? { uid: extracted.uid } : {}),
+        ...(extracted.resumeNumber ? { resumeNumber: extracted.resumeNumber } : {}),
+        ...(extracted.resumeLanguage ? { resumeLanguage: extracted.resumeLanguage } : {}),
+        ...(extracted.resumeK ? { resumeK: extracted.resumeK } : {}),
+        ...(extracted.resumeT ? { resumeT: extracted.resumeT } : {}),
+        ...(extracted.resumeVersion ? { resumeVersion: extracted.resumeVersion } : {}),
+        updatedAt: nowIso
+      }
+      for (const key of extracted.keys) {
+        this.zhilianSourcingCache.set(this.scopedCacheKey('zhilian', key), entry)
+        indexedCount += 1
+      }
+      if (extracted.uid && extracted.resumeNumber) {
+        this.zhilianResumeToUidCache.set(
+          this.scopedCacheKey('zhilian', extracted.resumeNumber),
+          extracted.uid
+        )
+      }
+    }
+    return indexedCount
   }
 
   private async persistZhilianArtifact(
@@ -4174,7 +4360,16 @@ export class NodeCliRunner {
     data: Record<string, unknown> | null | undefined,
     meta?: { uid?: string; candidateRef?: string; jobNumber?: string }
   ): Promise<string | null> {
-    if (this.executor !== defaultCommandExecutor || !data || typeof data !== 'object') return null
+    if (!data || typeof data !== 'object') return null
+    if (this.executor !== defaultCommandExecutor) {
+      if (kind === 'recommend' || kind === 'search') {
+        await this.indexZhilianSourcingCards(kind, data, {
+          jobNumber: meta?.jobNumber,
+          workspaceDir
+        })
+      }
+      return null
+    }
     const targetWs = this.resolveEffectiveWorkspaceDir('zhilian', workspaceDir)
     const relDir = this.zhilianArtifactRelDir(targetWs)
     const absDir = path.join(targetWs, relDir)
@@ -4198,29 +4393,11 @@ export class NodeCliRunner {
     const respData = resp?.data
 
     if (kind === 'recommend' || kind === 'search') {
-      const { list, jobNumber: parsedJobNumber } = extractZhilianSourcingListAndJob(data)
-      const jobNumber = String(parsedJobNumber || meta?.jobNumber || '').trim()
-      const nowIso = new Date().toISOString()
-      let indexedCount = 0
-      for (let i = 0; i < list.length; i += 1) {
-        const cand = list[i]
-        const extracted = extractZhilianSourcingCandidateIds(cand)
-        if (extracted.keys.length === 0) continue
-        const candJobNumber = jobNumber || String(cand.jobNumber ?? '').trim()
-        const entry: ZhilianSourcingCacheEntry = {
-          sourceFile: relFile,
-          sourceIndex: i,
-          jobNumber: candJobNumber,
-          api: kind,
-          ...(extracted.uid ? { uid: extracted.uid } : {}),
-          ...(extracted.resumeNumber ? { resumeNumber: extracted.resumeNumber } : {}),
-          updatedAt: nowIso
-        }
-        for (const key of extracted.keys) {
-          this.zhilianSourcingCache.set(this.scopedCacheKey('zhilian', key), entry)
-          indexedCount += 1
-        }
-      }
+      const indexedCount = await this.indexZhilianSourcingCards(kind, data, {
+        jobNumber: meta?.jobNumber,
+        sourceFile: relFile,
+        workspaceDir
+      })
       if (indexedCount > 0) {
         await this.persistZhilianSourcingDiskCache(workspaceDir)
       }
@@ -4383,7 +4560,6 @@ export class NodeCliRunner {
   }
 
   private async ensureBossDiskCacheLoaded(workspaceDir?: string): Promise<void> {
-    if (this.executor !== defaultCommandExecutor) return
     const cachePath = this.bossDiskCachePath(workspaceDir)
     const scopeKey = `${this.resolveActiveSlotKey('boss')}:${cachePath}`
     if (this.bossDiskCacheLoadedWorkspaces.has(scopeKey)) return
@@ -4466,6 +4642,7 @@ export class NodeCliRunner {
         'geekId',
         'securityId',
         'encryptGeekId',
+        'encryptUid',
         'encryptJobId',
         'jobId',
         'jobName',
@@ -4473,6 +4650,7 @@ export class NodeCliRunner {
         'expectId',
         'lid',
         'suid',
+        'segs',
         'geekSource',
         'friendSource',
         'searchChatCardCostCount'
@@ -4542,23 +4720,57 @@ export class NodeCliRunner {
           : []
       for (const card of cards) {
         if (!card || typeof card !== 'object') continue
+        const innerCard = isPlainRecord(card.geekCard)
+          ? card.geekCard
+          : isPlainRecord(card.card)
+            ? card.card
+            : null
         const rawSub = isPlainRecord(card.raw) ? card.raw : null
         const rawGeekCard = isPlainRecord(rawSub?.geekCard) ? rawSub.geekCard : null
+        const pickFirstVal = (...vals: unknown[]): unknown => {
+          for (const v of vals) {
+            if (v !== undefined && v !== null && String(v).trim() !== '') return v
+          }
+          return undefined
+        }
         const numericUid = this.extractNumericBossUidFromValues([
           card.geekId,
           card.uid,
           card.rawUid,
           card.userId,
+          innerCard?.geekId,
+          innerCard?.uid,
           rawGeekCard?.geekId,
           rawGeekCard?.uid,
           rawSub?.geekId,
           rawSub?.uid
         ])
-        const encryptJobId = String(card.encryptJobId ?? jobId ?? '').trim()
+        const encryptJobId = String(
+          pickFirstVal(card.encryptJobId, innerCard?.encryptJobId, rawGeekCard?.encryptJobId, jobId) ?? ''
+        ).trim()
+        const securityId = pickFirstVal(card.securityId, innerCard?.securityId, rawGeekCard?.securityId)
+        const encryptGeekId = pickFirstVal(
+          card.encryptGeekId,
+          card.encGeekId,
+          innerCard?.encryptGeekId,
+          rawGeekCard?.encryptGeekId
+        )
+        const lid = pickFirstVal(card.lid, innerCard?.lid, rawGeekCard?.lid)
+        const suid = pickFirstVal(card.suid, innerCard?.suid, rawGeekCard?.suid)
+        const segs = pickFirstVal(card.segs, innerCard?.segs, rawGeekCard?.segs)
+        const expectId = pickFirstVal(card.expectId, innerCard?.expectId, rawGeekCard?.expectId)
+        const geekSource = pickFirstVal(card.geekSource, innerCard?.geekSource, rawGeekCard?.geekSource)
         const normalizedCard: Record<string, unknown> = {
           ...card,
           ...(encryptJobId ? { encryptJobId } : {}),
-          ...(numericUid ? { geekId: numericUid, uid: numericUid } : {})
+          ...(numericUid ? { geekId: numericUid, uid: numericUid } : {}),
+          ...(securityId !== undefined ? { securityId } : {}),
+          ...(encryptGeekId !== undefined ? { encryptGeekId } : {}),
+          ...(lid !== undefined ? { lid } : {}),
+          ...(suid !== undefined ? { suid } : {}),
+          ...(segs !== undefined ? { segs } : {}),
+          ...(expectId !== undefined ? { expectId } : {}),
+          ...(geekSource !== undefined ? { geekSource } : {})
         }
         const entry = {
           candidate: normalizedCard,
@@ -4572,6 +4784,7 @@ export class NodeCliRunner {
           normalizedCard.geekId,
           normalizedCard.securityId,
           normalizedCard.encryptGeekId,
+          normalizedCard.encryptUid,
           normalizedCard.candidateRef
         ]) {
           if (idVal !== undefined && idVal !== null && String(idVal).trim()) {
@@ -5916,6 +6129,11 @@ export class NodeCliRunner {
       typeof options.autoReconcileDelayMs === 'number' && options.autoReconcileDelayMs >= 0
         ? options.autoReconcileDelayMs
         : DEFAULT_AUTO_RECONCILE_DELAY_MS
+    this.platformStateRoot = options.platformStateRoot ?? null
+    this.isPidAlive = options.isPidAlive ?? defaultIsPidAlive
+    this.tier1AutoReconcileEnabled =
+      options.tier1AutoReconcileNotSent ??
+      (this.executor === defaultCommandExecutor || options.platformStateRoot !== undefined)
     this.sleepFn =
       options.sleep ?? ((ms: number) => new Promise((resolve) => setTimeout(resolve, ms)))
     this.beforeExecuteSlotHook = options.beforeExecuteSlot
@@ -5932,6 +6150,249 @@ export class NodeCliRunner {
 
   isAutoMarkReadEnabled(): boolean {
     return this.autoMarkReadEnabled
+  }
+
+  getAutoReconcileTelemetry(): {
+    autoReconciledNotSentCount: number
+    recentEvents: ReadonlyArray<{
+      at: string
+      platform: PlatformId
+      requestId: string
+      operation: string
+      reasonCode: string
+      settled: boolean
+      historyComplete: boolean
+      historyCount: number
+    }>
+  } {
+    return {
+      autoReconciledNotSentCount: this.autoReconciledNotSentCount,
+      recentEvents: [...this.autoReconcileAuditLog]
+    }
+  }
+
+  private resolveBossStateDir(): string {
+    const activeSlot = this.resolveActiveSlot('boss')
+    if (activeSlot?.stateRoot?.trim()) {
+      return path.resolve(expandHomeDir(activeSlot.stateRoot))
+    }
+    const baseRoot = this.platformStateRoot
+      ? path.resolve(expandHomeDir(this.platformStateRoot))
+      : path.join(os.homedir(), '.local', 'state')
+    const baseOpDir = path.join(baseRoot, 'boss-operations')
+    const slotId = activeSlot?.accountId?.trim()
+    if (slotId && slotId !== DEFAULT_ACCOUNT_SLOT_ID) {
+      return path.join(baseOpDir, 'slots', slotId)
+    }
+    return baseOpDir
+  }
+
+  private extractBossUidFromRequestId(requestId: string): string | null {
+    const m = /^boss-(?:greet|send|send-message|request-attachment|accept-attachment)-([1-9]\d{4,15})(?:-|$)/i.exec(
+      requestId.trim()
+    )
+    return m ? m[1]! : null
+  }
+
+  /**
+   * Item #313 Tier-1 Safe Auto-Reconcile for proven-not-sent BOSS network blips.
+   * ALL 5 strict preconditions MUST hold (100% fail-closed):
+   * 1. No active risk hold / `platform-stop.json`;
+   * 2. `pidAlive === false` (dead PID, zero active PID locks on this account);
+   * 3. `hasSubmission === false` (NO `.submission.json` / no platform acceptance recorded);
+   * 4. Target numeric `uid` known + single serial read-only history proves `historyComplete === true && messages.length === 0 && count === 0` (or recent proof < 120s);
+   * 5. NEVER auto-retry / NEVER resend — ONLY invokes official `reconcile --settle confirmed-not-sent --execute` with 0600 evidence JSON to archive the dead lock and restore the channel for subsequent candidates!
+   */
+  private async tryBossTier1SafeAutoReconcileNotSent(params: {
+    writeRes: CliExecutionResult<Record<string, unknown>>
+    effectiveRequestId?: string
+    currentTargetUid?: string | null
+    currentFriendSource?: number
+    workspaceDir?: string
+  }): Promise<
+    | {
+        healed: true
+        requestId: string
+        operation: string
+        archivedPath: string | null
+      }
+    | { healed: false; refuseReason: string }
+  > {
+    const { writeRes, effectiveRequestId, currentTargetUid, currentFriendSource, workspaceDir } =
+      params
+    if (writeRes.signal.isRiskBlocked || writeRes.signal.isAuthLost) {
+      return { healed: false, refuseReason: 'RISK_OR_AUTH_HOLD' }
+    }
+
+    const bossStateDir = this.resolveBossStateDir()
+
+    // Precondition 1: Refuse immediately if `platform-stop.json` exists
+    const stopFilePath = path.join(bossStateDir, 'platform-stop.json')
+    try {
+      await fs.lstat(stopFilePath)
+      return { healed: false, refuseReason: 'PLATFORM_STOP_PRESENT' }
+    } catch {
+      // No platform-stop.json -> continue
+    }
+
+    // Precondition 2 & 3: Inspect locks and intents on disk
+    const inspected = await inspectSlotLocksAndIntents(bossStateDir, {
+      platform: 'boss',
+      now: this.now,
+      isPidAlive: this.isPidAlive
+    }).catch(() => null)
+    if (!inspected) {
+      return { healed: false, refuseReason: 'LOCK_INSPECTION_UNAVAILABLE' }
+    }
+    if (inspected.activePidLocks.length > 0) {
+      return { healed: false, refuseReason: 'ACTIVE_PID_LOCK_PRESENT' }
+    }
+
+    const targetLock =
+      (effectiveRequestId
+        ? inspected.staleLocks.find((l) => l.requestId === effectiveRequestId)
+        : undefined) ??
+      inspected.staleLocks[0] ??
+      null
+    if (!targetLock || !targetLock.requestId) {
+      return { healed: false, refuseReason: 'NO_ELIGIBLE_DEAD_LOCK' }
+    }
+    if (targetLock.pidAlive !== false) {
+      return { healed: false, refuseReason: 'PID_NOT_PROVEN_DEAD' }
+    }
+    if (targetLock.hasSubmission !== false) {
+      return { healed: false, refuseReason: 'HAS_SUBMISSION_TRUE' }
+    }
+
+    const targetRequestId = targetLock.requestId
+    const targetOperation = targetLock.operation || 'greet'
+
+    // Double-check matching unresolved intent also has `hasSubmission === false`
+    const matchingIntent = inspected.allUnresolvedIntents.find(
+      (i) => i.requestId === targetRequestId
+    )
+    if (matchingIntent && matchingIntent.hasSubmission === true) {
+      return { healed: false, refuseReason: 'INTENT_HAS_SUBMISSION_TRUE' }
+    }
+
+    // Precondition 4a: Resolve numeric target UID (never guess non-numeric IDs)
+    const cachedTarget = this.bossWriteTargetByRequestId.get(
+      this.scopedCacheKey('boss', targetRequestId)
+    )
+    const targetUid =
+      (targetRequestId === effectiveRequestId && currentTargetUid ? currentTargetUid : null) ??
+      cachedTarget?.uid ??
+      this.extractBossUidFromRequestId(targetRequestId)
+    if (!targetUid || !/^[1-9]\d*$/.test(targetUid)) {
+      return { healed: false, refuseReason: 'TARGET_UID_UNKNOWN' }
+    }
+    const friendSource =
+      targetRequestId === effectiveRequestId && currentFriendSource !== undefined
+        ? currentFriendSource
+        : (cachedTarget?.friendSource ?? 0)
+
+    // Precondition 4b: Verify read-only history proves empty (`historyComplete === true && count === 0 && messages.length === 0`)
+    const scopedUid = this.scopedCacheKey('boss', targetUid)
+    const recentProof = this.bossRecentHistoryProof.get(scopedUid)
+    const nowMs = this.now()
+    let provenEmpty = Boolean(
+      recentProof &&
+        nowMs - recentProof.observedAt >= 0 &&
+        nowMs - recentProof.observedAt <= 120_000 &&
+        recentProof.historyComplete === true &&
+        recentProof.count === 0
+    )
+
+    if (!provenEmpty) {
+      const histRes = await this.channelHistory('boss', {
+        uid: targetUid,
+        workspaceDir,
+        skipAutoMarkRead: true,
+        input: { src: friendSource, maxPages: 5 }
+      }).catch(() => null)
+      const histData = histRes?.data
+      const histComplete = histData?.historyComplete === true
+      const messages = Array.isArray(histData?.messages) ? histData.messages : null
+      const reportedCount =
+        histData?.count !== undefined && histData?.count !== null ? Number(histData.count) : 0
+      if (
+        !histRes?.ok ||
+        !histComplete ||
+        !messages ||
+        messages.length !== 0 ||
+        !Number.isFinite(reportedCount) ||
+        reportedCount !== 0
+      ) {
+        return { healed: false, refuseReason: 'HISTORY_NOT_PROVEN_EMPTY' }
+      }
+      provenEmpty = true
+    }
+
+    if (!provenEmpty) {
+      return { healed: false, refuseReason: 'HISTORY_NOT_PROVEN_EMPTY' }
+    }
+
+    // Precondition 5: Call official offline `reconcile --settle confirmed-not-sent --execute` with 0600 evidence JSON.
+    // NEVER auto-retry / NEVER resend to this candidate!
+    const verifiedAt = new Date(this.now()).toISOString()
+    const settleReason =
+      'Tier-1 safe auto-reconcile: pidAlive=false, hasSubmission=false, read-only historyComplete=true count=0 (no retry)'
+    const settleEvidence: Record<string, unknown> = {
+      source: 'dsh-tier1-safe-auto-reconcile',
+      disposition: 'confirmed-not-sent',
+      requestId: targetRequestId,
+      operation: targetOperation,
+      pidAlive: false,
+      hasSubmission: false,
+      historyComplete: true,
+      historyCount: 0,
+      noRetryConfirmed: true,
+      verifiedAt
+    }
+    const settleRes = await this.channelReconcile('boss', {
+      requestId: targetRequestId,
+      settle: 'confirmed-not-sent',
+      reason: settleReason,
+      evidence: settleEvidence,
+      execute: true,
+      workspaceDir
+    }).catch(() => null)
+
+    if (!settleRes?.ok) {
+      return { healed: false, refuseReason: 'SETTLE_EXECUTION_FAILED' }
+    }
+
+    const archivedPath = await archiveLockFileToResolved(targetLock.lockPath, {
+      requestId: targetRequestId,
+      operation: targetOperation,
+      pid: targetLock.pid,
+      pidAlive: false,
+      hasSubmission: false,
+      reason: `${settleReason} [tier1_auto_reconcile:requestId=${targetRequestId}]`,
+      archivedBy: 'dsh-tier1-safe-auto-reconcile'
+    })
+
+    this.autoReconciledNotSentCount += 1
+    this.autoReconcileAuditLog.push({
+      at: verifiedAt,
+      platform: 'boss',
+      requestId: targetRequestId,
+      operation: targetOperation,
+      reasonCode: 'TIER1_AUTO_RECONCILED_NOT_SENT',
+      settled: true,
+      historyComplete: true,
+      historyCount: 0
+    })
+    if (this.autoReconcileAuditLog.length > 100) {
+      this.autoReconcileAuditLog.splice(0, this.autoReconcileAuditLog.length - 100)
+    }
+
+    return {
+      healed: true,
+      requestId: targetRequestId,
+      operation: targetOperation,
+      archivedPath
+    }
   }
 
   getAutoMarkReadBackoffState(
@@ -7068,9 +7529,24 @@ export class NodeCliRunner {
         )
       )
       if (res.ok) {
-        await this.persistZhilianArtifact(params.workspaceDir, 'recommend', res.data, {
-          jobNumber: params.jobId
-        })
+        const artifactRel = await this.persistZhilianArtifact(
+          params.workspaceDir,
+          'recommend',
+          res.data,
+          {
+            jobNumber: params.jobId
+          }
+        )
+        if (
+          artifactRel &&
+          res.data &&
+          typeof res.data === 'object' &&
+          !Array.isArray(res.data) &&
+          !(res.data as Record<string, unknown>).artifactPath &&
+          !(res.data as Record<string, unknown>).saved
+        ) {
+          ;(res.data as Record<string, unknown>).artifactPath = artifactRel
+        }
       }
       return res
     }
@@ -7277,11 +7753,19 @@ export class NodeCliRunner {
         )
       )
       if (res.ok) {
-        await this.persistZhilianArtifact(params.workspaceDir, 'search', res.data, {
-          jobNumber: jobId
-        })
+        const artifactRel = await this.persistZhilianArtifact(
+          params.workspaceDir,
+          'search',
+          res.data,
+          {
+            jobNumber: jobId
+          }
+        )
         if (res.data && typeof res.data === 'object' && !Array.isArray(res.data)) {
           const dataRec = res.data as Record<string, unknown>
+          if (artifactRel && !dataRec.artifactPath && !dataRec.saved) {
+            dataRec.artifactPath = artifactRel
+          }
           const respData =
             dataRec.response &&
             typeof dataRec.response === 'object' &&
@@ -7432,16 +7916,47 @@ export class NodeCliRunner {
                 ? { securityId: params.candidateRef }
                 : {})
             }
-      if (!candidateObj.securityId) {
-        const lookupKey = String(
-          params.candidateRef ?? candidateObj.uid ?? candidateObj.geekId ?? rawInput.uid ?? ''
-        ).trim()
-        const cached = lookupKey
-          ? this.bossCandidateCache.get(this.scopedCacheKey('boss', lookupKey))?.candidate ??
-            this.bossConversationCache.get(this.scopedCacheKey('boss', lookupKey))
-          : undefined
+      if (params.jobId && !candidateObj.encryptJobId) {
+        candidateObj.encryptJobId = params.jobId
+      }
+      const isBlank = (v: unknown): boolean =>
+        v === undefined || v === null || (typeof v === 'string' && v.trim() === '')
+      const needsBossHydration =
+        isBlank(candidateObj.securityId) ||
+        (isBlank(candidateObj.encryptGeekId) && isBlank(candidateObj.encryptUid)) ||
+        isBlank(candidateObj.encryptJobId) ||
+        isBlank(candidateObj.lid) ||
+        isBlank(candidateObj.suid)
+      if (needsBossHydration) {
+        const lookupKeys = [
+          params.candidateRef,
+          candidateObj.securityId,
+          candidateObj.encryptGeekId,
+          candidateObj.encryptUid,
+          candidateObj.uid,
+          candidateObj.geekId,
+          rawInput.securityId,
+          rawInput.encryptGeekId,
+          rawInput.uid
+        ]
+          .map((v) => (v !== undefined && v !== null ? String(v).trim() : ''))
+          .filter(Boolean)
+        let cached: Record<string, unknown> | undefined
+        for (const key of lookupKeys) {
+          const hit =
+            this.bossCandidateCache.get(this.scopedCacheKey('boss', key))?.candidate ??
+            this.bossConversationCache.get(this.scopedCacheKey('boss', key))
+          if (hit) {
+            cached = hit
+            break
+          }
+        }
         if (cached) {
-          candidateObj = { ...cached, ...candidateObj }
+          const nonEmptyCaller: Record<string, unknown> = {}
+          for (const [k, v] of Object.entries(candidateObj)) {
+            if (!isBlank(v)) nonEmptyCaller[k] = v
+          }
+          candidateObj = { ...cached, ...nonEmptyCaller }
         }
       }
       const bossInput = { candidate: candidateObj }
@@ -7484,19 +7999,174 @@ export class NodeCliRunner {
       for (const k of allowedResumeKeys) {
         if (raw[k] !== undefined) zhilianInput[k] = raw[k]
       }
-      if (!zhilianInput.jobNumber) {
+      // Normalize protocol aliases (k -> resumeK, t -> resumeT, language -> resumeLanguage)
+      const isBlank = (v: unknown): boolean =>
+        v === undefined || v === null || (typeof v === 'string' && v.trim() === '')
+      if (isBlank(zhilianInput.resumeK) && !isBlank(raw.k)) {
+        zhilianInput.resumeK = String(raw.k).trim()
+      }
+      if (isBlank(zhilianInput.resumeT) && !isBlank(raw.t)) {
+        zhilianInput.resumeT = String(raw.t).trim()
+      }
+      if (isBlank(zhilianInput.jobNumber)) {
         const jn = params.jobId?.trim() || (typeof raw.jobId === 'string' ? raw.jobId.trim() : '')
         if (jn) zhilianInput.jobNumber = jn
       }
-      if (!zhilianInput.resumeNumber) {
+      if (isBlank(zhilianInput.resumeNumber)) {
         const rn =
           params.candidateRef?.trim() ||
           (typeof raw.candidateRef === 'string' ? raw.candidateRef.trim() : '')
         if (rn) zhilianInput.resumeNumber = rn
       }
-      if (zhilianInput.resumeLanguage === undefined && raw.language !== undefined) {
+      if (isBlank(zhilianInput.resumeLanguage) && !isBlank(raw.language)) {
         zhilianInput.resumeLanguage = raw.language
       }
+
+      // Layer 2 Defense-in-Depth Auto-Hydration:
+      // Whenever resumeK / resumeT / resumeLanguage / jobNumber / resumeNumber / context is missing
+      // (non-IM context), automatically hydrate from in-memory + disk-persisted sourcing cache
+      // or raw `_dsh-artifacts/` search/recommend JSONs (survives DSH restarts).
+      const explicitContext =
+        typeof zhilianInput.context === 'string' ? zhilianInput.context.trim() : ''
+      const needsZhilianHydration =
+        explicitContext !== 'im' &&
+        (isBlank(zhilianInput.resumeK) ||
+          isBlank(zhilianInput.resumeT) ||
+          isBlank(zhilianInput.resumeLanguage) ||
+          isBlank(zhilianInput.jobNumber) ||
+          isBlank(zhilianInput.resumeNumber) ||
+          isBlank(explicitContext))
+
+      if (needsZhilianHydration) {
+        await this.ensureZhilianSourcingDiskCacheLoaded(params.workspaceDir)
+        const targetWs = this.resolveEffectiveWorkspaceDir('zhilian', params.workspaceDir)
+        const lookupKeys = new Set<string>()
+        for (const rawKey of [
+          zhilianInput.resumeNumber,
+          params.candidateRef,
+          raw.candidateRef,
+          raw.uid,
+          raw.userId,
+          raw.userMasterId
+        ]) {
+          if (rawKey !== undefined && rawKey !== null && String(rawKey).trim()) {
+            const cleaned = String(rawKey).trim()
+            lookupKeys.add(cleaned)
+            const mappedUid = this.zhilianResumeToUidCache.get(
+              this.scopedCacheKey('zhilian', cleaned)
+            )
+            if (mappedUid) lookupKeys.add(mappedUid)
+          }
+        }
+
+        let hydrated: {
+          uid?: string
+          resumeNumber?: string
+          resumeLanguage?: string
+          resumeK?: string
+          resumeT?: string
+          jobNumber?: string
+          api?: 'recommend' | 'search'
+        } | null = null
+
+        for (const key of lookupKeys) {
+          const hit = this.zhilianSourcingCache.get(this.scopedCacheKey('zhilian', key))
+          if (!hit) continue
+          if (hit.resumeK && hit.resumeT) {
+            hydrated = hit
+            break
+          }
+          // Pre-Item #313 cache entry lacking resumeK/resumeT: reload tokens from sourceFile on disk
+          if (hit.sourceFile) {
+            const verified = await this.verifyZhilianSourcingFileEntry(
+              targetWs,
+              lookupKeys,
+              hit,
+              typeof zhilianInput.jobNumber === 'string' ? zhilianInput.jobNumber : undefined
+            )
+            if (verified.valid) {
+              const enriched: ZhilianSourcingCacheEntry = {
+                ...hit,
+                uid: verified.uid || hit.uid,
+                resumeNumber: verified.resumeNumber || hit.resumeNumber,
+                resumeLanguage: verified.resumeLanguage || hit.resumeLanguage,
+                resumeK: verified.resumeK || hit.resumeK,
+                resumeT: verified.resumeT || hit.resumeT,
+                resumeVersion: verified.resumeVersion || hit.resumeVersion,
+                jobNumber: verified.jobNumber || hit.jobNumber,
+                api: verified.api
+              }
+              for (const wk of new Set([...lookupKeys, ...verified.keys])) {
+                this.zhilianSourcingCache.set(this.scopedCacheKey('zhilian', wk), enriched)
+              }
+              hydrated = enriched
+              if (enriched.resumeK && enriched.resumeT) break
+            }
+          } else {
+            hydrated = hit
+          }
+        }
+
+        if ((!hydrated || !hydrated.resumeK || !hydrated.resumeT) && lookupKeys.size > 0) {
+          const preferredApi =
+            explicitContext === 'search' || explicitContext === 'recommend'
+              ? explicitContext
+              : undefined
+          const preferredJobNumber =
+            typeof zhilianInput.jobNumber === 'string' && zhilianInput.jobNumber.trim()
+              ? zhilianInput.jobNumber.trim()
+              : undefined
+          const recovered = await this.recoverZhilianSourcingContextFromDisk(
+            targetWs,
+            params.workspaceDir,
+            lookupKeys,
+            { preferredApi, preferredJobNumber }
+          )
+          if (recovered) {
+            hydrated = {
+              uid: recovered.uid || hydrated?.uid,
+              resumeNumber: recovered.resumeNumber || hydrated?.resumeNumber,
+              resumeLanguage: recovered.resumeLanguage || hydrated?.resumeLanguage,
+              resumeK: recovered.resumeK || hydrated?.resumeK,
+              resumeT: recovered.resumeT || hydrated?.resumeT,
+              jobNumber: recovered.jobNumber || hydrated?.jobNumber,
+              api: recovered.api
+            }
+          }
+        }
+
+        if (hydrated) {
+          if (
+            isBlank(zhilianInput.resumeNumber) ||
+            (hydrated.resumeNumber &&
+              hydrated.uid &&
+              String(zhilianInput.resumeNumber).trim() === hydrated.uid &&
+              hydrated.resumeNumber !== hydrated.uid)
+          ) {
+            if (hydrated.resumeNumber) zhilianInput.resumeNumber = hydrated.resumeNumber
+          }
+          if (isBlank(zhilianInput.jobNumber) && hydrated.jobNumber) {
+            zhilianInput.jobNumber = hydrated.jobNumber
+          }
+          if (isBlank(zhilianInput.resumeK) && hydrated.resumeK) {
+            zhilianInput.resumeK = hydrated.resumeK
+          }
+          if (isBlank(zhilianInput.resumeT) && hydrated.resumeT) {
+            zhilianInput.resumeT = hydrated.resumeT
+          }
+          if (isBlank(zhilianInput.resumeLanguage) && hydrated.resumeLanguage) {
+            zhilianInput.resumeLanguage = hydrated.resumeLanguage
+          }
+          if (isBlank(explicitContext) && hydrated.api) {
+            zhilianInput.context = hydrated.api
+          }
+        }
+      }
+
+      if (isBlank(zhilianInput.resumeLanguage) && !isBlank(zhilianInput.resumeNumber)) {
+        zhilianInput.resumeLanguage = '1'
+      }
+
       const res = await withTempJsonInputFile('dsh-zl-resume', zhilianInput, (filePath) =>
         this.runChannelCommand<Record<string, unknown>>(
           'zhilian',
@@ -7646,10 +8316,13 @@ export class NodeCliRunner {
         timeoutMs: this.resolvePlatformTimeoutMs('boss', 180_000)
       })
       if (res.ok && targetUid && Array.isArray(res.data?.messages)) {
-        this.bossHistoryCache.set(
-          this.scopedCacheKey('boss', targetUid),
-          res.data.messages as Array<Record<string, unknown>>
-        )
+        const msgs = res.data.messages as Array<Record<string, unknown>>
+        this.bossHistoryCache.set(this.scopedCacheKey('boss', targetUid), msgs)
+        this.bossRecentHistoryProof.set(this.scopedCacheKey('boss', targetUid), {
+          historyComplete: res.data?.historyComplete === true,
+          count: msgs.length,
+          observedAt: this.now()
+        })
       }
       return this.autoMarkConversationReadAfterChatAction('boss', res, {
         action: 'attachments',
@@ -8210,10 +8883,13 @@ export class NodeCliRunner {
         timeoutMs: this.resolvePlatformTimeoutMs('boss', 120_000)
       })
       if (res.ok && targetUid && Array.isArray(res.data?.messages)) {
-        this.bossHistoryCache.set(
-          this.scopedCacheKey('boss', targetUid),
-          res.data.messages as Array<Record<string, unknown>>
-        )
+        const msgs = res.data.messages as Array<Record<string, unknown>>
+        this.bossHistoryCache.set(this.scopedCacheKey('boss', targetUid), msgs)
+        this.bossRecentHistoryProof.set(this.scopedCacheKey('boss', targetUid), {
+          historyComplete: res.data?.historyComplete === true,
+          count: msgs.length,
+          observedAt: this.now()
+        })
       }
       return this.autoMarkConversationReadAfterChatAction('boss', res, {
         action: 'history',
@@ -8987,6 +9663,43 @@ export class NodeCliRunner {
           }
         : { strictTimeoutCap: true, isAutoMarkRead: true }
       : {}
+    // Record target candidate numeric UID for BOSS writes so Tier-1 safe auto-reconcile
+    // can run read-only history proof if a network blip leaves a dead-PID lock without `.submission.json`.
+    let bossCurrentTargetUid: string | null = null
+    let bossCurrentFriendSource = 0
+    if (platform === 'boss' && params.execute === true && !params.isAutoMarkRead) {
+      const candObj = isPlainRecord(normalizedWriteInput.candidate)
+        ? normalizedWriteInput.candidate
+        : null
+      const convObj = isPlainRecord(normalizedWriteInput.conversation)
+        ? normalizedWriteInput.conversation
+        : null
+      bossCurrentTargetUid = this.extractNumericBossUidFromValues([
+        candObj?.uid,
+        candObj?.geekId,
+        candObj?.rawUid,
+        candObj?.userId,
+        convObj?.uid,
+        normalizedWriteInput.uid,
+        normalizedWriteInput.geekId
+      ])
+      const rawSrc =
+        candObj?.friendSource ??
+        candObj?.geekSource ??
+        convObj?.friendSource ??
+        normalizedWriteInput.friendSource
+      if (rawSrc !== undefined && Number.isInteger(Number(rawSrc)) && Number(rawSrc) >= 0) {
+        bossCurrentFriendSource = Number(rawSrc)
+      }
+      if (effectiveRequestId && bossCurrentTargetUid) {
+        this.bossWriteTargetByRequestId.set(this.scopedCacheKey('boss', effectiveRequestId), {
+          uid: bossCurrentTargetUid,
+          friendSource: bossCurrentFriendSource,
+          operation: subcommand
+        })
+      }
+    }
+
     const writeRes = hasInput
       ? await withTempJsonInputFile(`dsh-${platform}-${subcommand}`, normalizedWriteInput, (filePath) =>
           this.runChannelCommand<Record<string, unknown>>(platform, buildArgs(filePath), {
@@ -9039,6 +9752,49 @@ export class NodeCliRunner {
       })
       if (reconRes.ok && reconRes.data?.status === 'confirmed') {
         return reconRes
+      }
+    }
+
+    // Item #313 Tier-1 Safe Auto-Reconcile for proven-not-sent BOSS network blips & stale dead locks.
+    // Strictly fail-closed (pidAlive=false && hasSubmission=false && historyComplete=true && count=0 && no platform-stop).
+    // NEVER auto-retries or resends! Only archives the dead lock and restores the write channel for subsequent candidates.
+    const isBossTier1Candidate =
+      platform === 'boss' &&
+      this.tier1AutoReconcileEnabled &&
+      params.execute === true &&
+      !params.isAutoMarkRead &&
+      !writeRes.ok &&
+      (isAmbiguousUnknownSubmission ||
+        isTransportErrorCodeOrMeta(writeRes.errorCode, writeRes.errorMeta) ||
+        /fetch failed|ECONNRESET|ETIMEDOUT|UND_ERR/i.test(writeRes.errorMessage ?? '') ||
+        isWriteLockErrorCode(writeRes.errorCode, writeRes.errorMessage))
+    if (isBossTier1Candidate) {
+      const healed = await this.tryBossTier1SafeAutoReconcileNotSent({
+        writeRes,
+        effectiveRequestId,
+        currentTargetUid: bossCurrentTargetUid,
+        currentFriendSource: bossCurrentFriendSource,
+        workspaceDir: params.workspaceDir
+      })
+      if (healed.healed) {
+        const healedMessage =
+          `BOSS 检测到网络中断残留死锁（requestId=${healed.requestId}，pidAlive=false，hasSubmission=false，只读历史已核实 0 条消息），已自动执行 confirmed-not-sent 安全归档并恢复写入通道；按安全红线严禁自动重发该候选人，请跳过该候选人继续处理后续人选。`
+        return {
+          ...writeRes,
+          ok: false,
+          errorCode: 'TIER1_AUTO_RECONCILED_NOT_SENT',
+          errorMessage: healedMessage,
+          data: {
+            ...(writeRes.data ?? {}),
+            autoReconciledNotSent: true,
+            autoReconciledRequestId: healed.requestId,
+            autoReconciledOperation: healed.operation,
+            autoReconciledNotSentCount: this.autoReconciledNotSentCount,
+            retryExecuted: false,
+            channelUnlockedForSubsequentCandidates: true,
+            ...(healed.archivedPath ? { archivedLockPath: healed.archivedPath } : {})
+          }
+        }
       }
     }
     return writeRes

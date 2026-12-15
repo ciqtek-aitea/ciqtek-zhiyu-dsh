@@ -103,6 +103,8 @@ export interface CreateRecruitingHostPluginOptions {
   platformSessionPaths?: Partial<Record<'liepin' | 'boss' | 'zhilian' | '51job', string>>
   /** Optional override for ~/.local/state (used in tests/evals to isolate platform & slot state roots). */
   platformStateRoot?: string
+  /** Optional injectable PID liveness checker (used in deterministic lock-recovery tests/evals). */
+  isPidAlive?: (pid: number) => boolean
   zhiyuOrigin?: string
   nodeBinaryPath?: string
   minReadIntervalMs?: number
@@ -216,6 +218,8 @@ export function createRecruitingHostPlugin(
     hrWorkspace: configStore.getHrWorkspace(),
     sessionFilePath: options.liepinSessionPath ?? defaults.liepinSessionPath,
     platformSessionPaths: effectivePlatformSessionPaths,
+    platformStateRoot: options.platformStateRoot,
+    isPidAlive: options.isPidAlive,
     minReadIntervalMs: options.minReadIntervalMs ?? 0,
     isPlatformDisabled: (platform) => configStore.isPlatformDisabledSync(platform),
     getDisabledPlatforms: () => configStore.getDisabledPlatformsSync(),
@@ -238,6 +242,7 @@ export function createRecruitingHostPlugin(
     sleep: options.sleep,
     isPlatformDisabled: (platform) => configStore.isPlatformDisabledSync(platform),
     getDisabledPlatforms: () => configStore.getDisabledPlatformsSync(),
+    isPidAlive: options.isPidAlive,
     onPlatformSessionPathUpdated: (platform, sessionPath) => {
       cliRunner.setPlatformSessionPath(platform, sessionPath)
     },

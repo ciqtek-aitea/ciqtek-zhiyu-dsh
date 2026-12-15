@@ -37,6 +37,8 @@ describe('Item #306 Module 2: Unified compact pre-deduped candidate card project
       encryptGeekId: `eg_${i}`,
       expectId: `exp_${i}`,
       encryptJobId: 'job_cnc_01',
+      lid: `lid_boss_${i}`,
+      suid: `suid_boss_${i}`,
       geekSource: 0,
       name: `Candidate ${i}`,
       ageDesc: '29岁',
@@ -94,8 +96,12 @@ describe('Item #306 Module 2: Unified compact pre-deduped candidate card project
       platform: 'boss',
       uid: 'boss_u_0',
       candidateRef: 'sec_boss_0',
+      securityId: 'sec_boss_0',
+      encryptGeekId: 'eg_0',
       encryptJobId: 'job_cnc_01',
       expectId: 'exp_0',
+      lid: 'lid_boss_0',
+      suid: 'suid_boss_0',
       ledgerStatus: 'fresh'
     })
   })
@@ -179,6 +185,9 @@ describe('Item #306 Module 2: Unified compact pre-deduped candidate card project
             userId: 'zl_u_fresh_1',
             resumeNumber: 'RN_FRESH_1',
             resumeLanguage: '1',
+            resumeK: 'SYNTH000011112222333344445555666',
+            resumeT: '1797000000001',
+            jobNumber: 'CC_SYNTH_JOB_01',
             name: 'Fresh CNC Pro',
             education: '本科',
             workYears: '7年',
@@ -213,6 +222,11 @@ describe('Item #306 Module 2: Unified compact pre-deduped candidate card project
       uid: 'zl_u_fresh_1',
       candidateRef: 'RN_FRESH_1',
       resumeNumber: 'RN_FRESH_1',
+      resumeLanguage: '1',
+      resumeK: 'SYNTH000011112222333344445555666',
+      resumeT: '1797000000001',
+      jobNumber: 'CC_SYNTH_JOB_01',
+      context: 'search',
       ledgerStatus: 'fresh'
     })
     expect(projected.artifactPath).toBe(artifactPath)
