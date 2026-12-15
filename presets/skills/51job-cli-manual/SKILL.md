@@ -12,6 +12,7 @@ description: 前程无忧（51job）27 原生工具与 recruit-51job CLI 精确�
 ## 一、标准确定性执行流水线（收到任务即自主跑完，不反问）
 
 1. **查账号与核验身份**：多账号场景先零网络调 `recruit_channel_accounts({ platform: "51job" })` 查看各槽位备注名/实名与在线态；所有 `recruit_channel_*` 工具均支持可选 `account` 参数（槽位 ID、备注名或实名；写操作多号歧义时返回 `ACCOUNT_DISAMBIGUATION_REQUIRED` 需向 HR 确认）；核验身份调 `recruit_channel_whoami({ platform: "51job" })`
+   - **账号状态判读铁律**：`recruit_channel_accounts` 返回 `state: "human_gui"` 且 `aiCanExecute: true` 时表示**正常空闲就绪**（非人工接管阻塞），直接调用 `search`/`recommend`/`resume`/`greet` 等寻聘工具即可自动托管，**严禁谎报“人工接管/AI 未接管”或催 HR 点「处理完成，继续 AI」**！只有 `aiCanExecute: false` 时才按 `blockedReason` 汇报真卡点。
    - 若返回 `FIFTYONEJOB_SESSION_EXPIRED` / `FIFTYONEJOB_RISK_BLOCKED` → **0 重试秒停**，汇报总控引导 HR 去 **Bots 左下角「51job」** 重新扫码登录。
 2. **定位职位与主画像**：
    - `recruit_channel_jobs({ platform: "51job" })` → 获取本账号完整在招岗位列表、真实 `jobId` 与 `jobPrompt`。

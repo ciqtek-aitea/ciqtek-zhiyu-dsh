@@ -51,7 +51,10 @@ import {
 import { extractLocalAttachmentText } from './services/attachment-text-extractor.js'
 import { AutoZhiyuPushService } from './services/auto-zhiyu-push-service.js'
 import { CaptureBatchStore } from './services/capture-batch-store.js'
-import type { ChannelSessionCoordinator } from './services/channel-coordinator.js'
+import {
+  computeSlotAiReadiness,
+  type ChannelSessionCoordinator
+} from './services/channel-coordinator.js'
 import {
   evaluateAttachmentsPreGuard,
   inspectLocalCandidateLedger,
@@ -465,6 +468,11 @@ export interface ChannelAccountsToolResult {
     state: string
     isAiRunning: boolean
     hasHold: boolean
+    aiCanExecute: boolean
+    aiReadyToTakeover: boolean
+    blockedByHuman: boolean
+    blockedReason: string | null
+    stateMeaning: string
     syncedJobCount: number
   }>
   count: number
@@ -1992,7 +2000,17 @@ export function createRecruitingToolRegistry(
       ).length
       const hasHold =
         status.state === 'intervention_required' ||
-        Boolean(status.workspaceWarning?.canClearStop)
+        Boolean(status.workspaceWarning?.canClearStop) ||
+        Boolean(status.workspaceWarning?.isRiskHold)
+      const readiness = computeSlotAiReadiness({
+        state: status.state,
+        lockMode: status.lockMode,
+        hasHold,
+        platformDisabled: configStore.isPlatformDisabledSync(platform),
+        interventionCode: status.interventionCode,
+        interventionReason: status.interventionReason,
+        workspaceWarning: status.workspaceWarning
+      })
       return {
         platform,
         accountId: slot.accountId,
@@ -2008,6 +2026,11 @@ export function createRecruitingToolRegistry(
         companyName: status.companyName,
         isAiRunning: status.state === 'ai_running' || status.state === 'syncing_to_ai',
         hasHold,
+        aiCanExecute: readiness.aiCanExecute,
+        aiReadyToTakeover: readiness.aiReadyToTakeover,
+        blockedByHuman: readiness.blockedByHuman,
+        blockedReason: readiness.blockedReason,
+        stateMeaning: readiness.stateMeaning,
         syncedJobCount,
         status
       }
@@ -2180,7 +2203,7 @@ export function createRecruitingToolRegistry(
   const channelAccountsTool: RecruitingToolDefinition<z.infer<typeof channelAccountsInputSchema>> = {
     name: 'recruit_channel_accounts',
     description:
-      '本地零网络只读列出四平台（猎聘 / BOSS / 智联 / 51job）全部已配置账号槽位、备注名、登录人实名、在线状态、是否默认、AI 占用状态、风控暂停态与已同步在招岗数量，用于多账号派单前精准解析账号。',
+      '本地零网络只读列出四平台（猎聘 / BOSS / 智联 / 51job）全部已配置账号槽位、备注名、登录人实名、在线状态、AI 可执行就绪态（aiCanExecute / aiReadyToTakeover / blockedByHuman / blockedReason / stateMeaning）、是否默认、AI 占用状态、风控暂停态与已同步在招岗数量。注意：state: "human_gui" 且 aiCanExecute: true 表示正常空闲就绪（非人工接管阻塞），调用任意寻聘工具时会自动托管执行，严禁要求 HR 点击「处理完成，继续 AI」；仅当 aiCanExecute: false 时按 blockedReason / stateMeaning 汇报真实卡点。',
     readOnly: true,
     inputSchema: channelAccountsInputSchema,
     execute: async (input) => {
@@ -2216,18 +2239,34 @@ export function createRecruitingToolRegistry(
       return {
         ok: true,
         byPlatform,
-        slots: slots.map((s) => ({
-          platform: s.platform,
-          accountId: s.accountId,
-          slotKey: s.slotKey,
-          label: s.label,
-          accountName: s.accountName,
-          isDefault: s.isDefault,
-          state: s.state,
-          isAiRunning: s.isAiRunning,
-          hasHold: s.hasHold,
-          syncedJobCount: s.syncedJobCount ?? 0
-        })),
+        slots: slots.map((s) => {
+          const readiness = computeSlotAiReadiness({
+            state: s.state,
+            lockMode: s.status?.lockMode,
+            hasHold: s.hasHold,
+            platformDisabled: configStore.isPlatformDisabledSync(s.platform),
+            interventionCode: s.status?.interventionCode,
+            interventionReason: s.status?.interventionReason,
+            workspaceWarning: s.status?.workspaceWarning
+          })
+          return {
+            platform: s.platform,
+            accountId: s.accountId,
+            slotKey: s.slotKey,
+            label: s.label,
+            accountName: s.accountName,
+            isDefault: s.isDefault,
+            state: s.state,
+            isAiRunning: s.isAiRunning,
+            hasHold: s.hasHold,
+            aiCanExecute: s.aiCanExecute ?? readiness.aiCanExecute,
+            aiReadyToTakeover: s.aiReadyToTakeover ?? readiness.aiReadyToTakeover,
+            blockedByHuman: s.blockedByHuman ?? readiness.blockedByHuman,
+            blockedReason: s.blockedReason !== undefined ? s.blockedReason : readiness.blockedReason,
+            stateMeaning: s.stateMeaning ?? readiness.stateMeaning,
+            syncedJobCount: s.syncedJobCount ?? 0
+          }
+        }),
         count: slots.length,
         activeSchedules
       }

@@ -13,6 +13,7 @@ description: 猎聘（liepin）27 原生工具与 recruit-liepin CLI 精确参�
 
 1. **核验身份与商业额度**：
 1. **查账号与核验身份**：多账号场景先零网络调 `recruit_channel_accounts({ platform: "liepin" })` 核对各槽位备注名/实名与在线态；所有 `recruit_channel_*` / `recruit_liepin_*` 工具均支持可选 `account` 参数（槽位 ID、备注名或实名，省略时单账号自动走 `default`，多账号按岗位/候选人自动归属，写操作存在歧义时返回 `ACCOUNT_DISAMBIGUATION_REQUIRED` 需向 HR 确认）。
+   - **账号状态判读铁律**：`recruit_channel_accounts` 返回 `state: "human_gui"` 且 `aiCanExecute: true` 时表示**正常空闲就绪**（非人工接管阻塞），直接调用 `search`/`recommend`/`resume`/`greet` 等寻聘工具即可自动托管，**严禁谎报“人工接管/AI 未接管”或催 HR 点「处理完成，继续 AI」**！只有 `aiCanExecute: false` 时才按 `blockedReason` 汇报真卡点。
    - `recruit_channel_whoami({ platform: "liepin" })`（掉线/风控 0 重试秒停，指路 **Bots 左下角「猎聘」** 重新扫码，单号故障不影响同平台其他在线账号）。
    - `recruit_channel_quota({ platform: "liepin" })`（**猎聘看完整简历会消耗商业额度，每次开始前必查余额**）。
 2. **定位职位与主画像**：

@@ -13,7 +13,7 @@
 
 ### 1. 优先使用原生招聘工具（`@ciqtek/dsh-plugin-recruiting`，共 48 个）
 - **通用跨平台核心工具（18 个，均接受 `platform: "liepin" | "boss" | "zhilian" | "51job"` 及可选 `account` 指定多账号槽位/备注名/实名）**：
-  - `recruit_channel_accounts`：本地零网络只读列出四平台全部已配置账号槽位、备注名、登录人实名、在线/锁定/暂停状态、是否默认与已同步在招岗数（多账号路由前随时可查）
+  - `recruit_channel_accounts`：本地零网络只读列出四平台全部已配置账号槽位、备注名、登录人实名、在线/锁定/暂停状态、AI 可执行就绪态（`aiCanExecute` / `aiReadyToTakeover` / `blockedByHuman` / `blockedReason` / `stateMeaning`）、是否默认与已同步在招岗数（多账号路由前随时可查）。**铁律**：返回 `state: "human_gui"` 且 `aiCanExecute: true` 表示**正常空闲就绪**（非人工接管阻塞），直接调用寻聘工具即可自动托管，**严禁谎报“人工接管/AI 未接管”或催 HR 点「处理完成，继续 AI」**；只有 `aiCanExecute: false` 时才按 `blockedReason` 汇报真卡点。
   - `recruit_channel_whoami` / `recruit_channel_jobs` / `recruit_channel_quota`：核验账号、职位与商业额度（`jobs` 自动保留下线岗位并标注已配置的「岗位提示词」，多账号按 `(platform, accountId)` 独立隔离）
   - `recruit_channel_recommend` / `recruit_channel_search`：**逐页深翻 + 卡片仅作宽召回**——先翻 1 页并结合岗位提示词做宽召回初滤；合适人选不足时传 `resume: true` 沿 SQLite 断点游标续翻下一页，直至满足目标或 `exhausted: true`；`search` 支持 `schemaOnly: true` 离线查筛选项字典
   - `recruit_channel_inbox` / `recruit_channel_conversations` / `recruit_channel_history`：读取未读会话快照、按条件筛选沟通会话列表（支持职位/未读及智联全部状态分栏与标签透传）、读取单人完整聊天消息记录（均精简投影防撑爆上下文）

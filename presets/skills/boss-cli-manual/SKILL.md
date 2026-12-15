@@ -12,6 +12,7 @@ description: BOSS直聘（boss）27 原生工具与 recruit-boss CLI 精确参�
 ## 一、标准确定性执行流水线（收到任务即自主跑完，不反问）
 
 1. **查账号与核验身份**：多账号场景先零网络调 `recruit_channel_accounts({ platform: "boss" })` 查看各槽位备注名/实名与在线态；所有 `recruit_channel_*` 工具均支持可选 `account` 参数（槽位 ID、备注名或实名；写操作多号歧义时返回 `ACCOUNT_DISAMBIGUATION_REQUIRED` 需向 HR 确认）；核验身份调 `recruit_channel_whoami({ platform: "boss" })`
+   - **账号状态判读铁律**：`recruit_channel_accounts` 返回 `state: "human_gui"` 且 `aiCanExecute: true` 时表示**正常空闲就绪**（非人工接管阻塞），直接调用 `search`/`recommend`/`resume`/`greet` 等寻聘工具即可自动托管，**严禁谎报“人工接管/AI 未接管”或催 HR 点「处理完成，继续 AI」**！只有 `aiCanExecute: false` 时才按 `blockedReason` 汇报真卡点。
    - **BOSS 风控敏感**：一旦 `whoami` 或任何接口返回掉线、验证码、滑块风控 → **0 重试立即停止**，汇报总控并指引 HR 去 **Bots 左下角「BOSS」** 重新扫码/完成验证。
 2. **定位职位与主画像**：
    - `recruit_channel_jobs({ platform: "boss" })` → 获取真实 `jobId`（`encryptJobId`）与 `jobPrompt`。

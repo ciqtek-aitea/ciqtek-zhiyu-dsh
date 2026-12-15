@@ -52,6 +52,7 @@ import type { BotVisibilityReconciler } from './services/bot-visibility-reconcil
 import { BeisenWebProtocolError } from './services/beisen-web-quark.js'
 import type { DingTalkHmService } from './services/dingtalk-hm-service.js'
 import {
+  computeSlotAiReadiness,
   createPlatformProtocolClient,
   type ChannelSessionCoordinator
 } from './services/channel-coordinator.js'
@@ -965,27 +966,47 @@ export function createRecruitingHttpRouter(
           slot: ResolvedChannelAccountSlot,
           status: ChannelSessionStatus,
           syncedJobCount?: number
-        ): ChannelAccountSlotStatusView => ({
-          platform: slot.platform,
-          accountId: slot.accountId,
-          slotKey: slot.slotKey,
-          label: slot.label,
-          ...(slot.labelCustomized !== undefined ? { labelCustomized: slot.labelCustomized } : {}),
-          isDefault: slot.isDefault,
-          createdAt: slot.createdAt,
-          partition: slot.partition,
-          state: status.state,
-          accountName: status.accountName,
-          remoteAccountId: status.accountId,
-          companyName: status.companyName,
-          isAiRunning:
-            status.state === 'ai_running' ||
-            status.state === 'syncing_to_ai' ||
-            status.state === 'pausing_ai',
-          hasHold: status.state === 'intervention_required',
-          ...(syncedJobCount !== undefined ? { syncedJobCount } : {}),
-          status
-        })
+        ): ChannelAccountSlotStatusView => {
+          const hasHold =
+            status.state === 'intervention_required' ||
+            Boolean(status.workspaceWarning?.canClearStop) ||
+            Boolean(status.workspaceWarning?.isRiskHold)
+          const readiness = computeSlotAiReadiness({
+            state: status.state,
+            lockMode: status.lockMode,
+            hasHold,
+            platformDisabled: configStore.isPlatformDisabledSync(slot.platform),
+            interventionCode: status.interventionCode,
+            interventionReason: status.interventionReason,
+            workspaceWarning: status.workspaceWarning
+          })
+          return {
+            platform: slot.platform,
+            accountId: slot.accountId,
+            slotKey: slot.slotKey,
+            label: slot.label,
+            ...(slot.labelCustomized !== undefined ? { labelCustomized: slot.labelCustomized } : {}),
+            isDefault: slot.isDefault,
+            createdAt: slot.createdAt,
+            partition: slot.partition,
+            state: status.state,
+            accountName: status.accountName,
+            remoteAccountId: status.accountId,
+            companyName: status.companyName,
+            isAiRunning:
+              status.state === 'ai_running' ||
+              status.state === 'syncing_to_ai' ||
+              status.state === 'pausing_ai',
+            hasHold,
+            aiCanExecute: readiness.aiCanExecute,
+            aiReadyToTakeover: readiness.aiReadyToTakeover,
+            blockedByHuman: readiness.blockedByHuman,
+            blockedReason: readiness.blockedReason,
+            stateMeaning: readiness.stateMeaning,
+            ...(syncedJobCount !== undefined ? { syncedJobCount } : {}),
+            status
+          }
+        }
 
         // 2b. GET /api/recruiting/channels/accounts
         if (method === 'GET' && cleanPath === '/api/recruiting/channels/accounts') {

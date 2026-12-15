@@ -29,6 +29,7 @@ import type {
   ChannelWorkspaceWarning,
   PlatformId,
   ResolvedChannelAccountSlot,
+  SlotAiReadiness,
   StaleLockConfirmDisposition
 } from '../../shared/types.js'
 import {
@@ -293,6 +294,167 @@ export function isPlatformStopError(code?: string | null, message?: string | nul
     (typeof code === 'string' && PLATFORM_STOP_CODE_RE.test(code)) ||
     (typeof message === 'string' && PLATFORM_STOP_CODE_RE.test(message))
   )
+}
+
+export const IDLE_HUMAN_GUI_STATE_MEANING =
+  '空闲就绪（正常待命态：AI 调用 search/resume/greet 等工具时会自动托管执行，不是人工接管阻塞，严禁要求 HR 点「继续 AI」！）'
+
+export const AI_RUNNING_STATE_MEANING = 'AI 托管执行中（读写通道正常开放）'
+
+export interface ComputeSlotAiReadinessInput {
+  state: ChannelControlState | 'paused_risk' | 'not_logged_in' | string
+  lockMode?: ChannelLockMode | null
+  hasHold?: boolean
+  hasStaleLock?: boolean
+  humanTakeoverLock?: boolean
+  platformDisabled?: boolean
+  interventionCode?: string | null
+  interventionReason?: string | null
+  workspaceWarning?: ChannelWorkspaceWarning | null
+  status?: Partial<
+    Pick<
+      ChannelSessionStatus,
+      'state' | 'lockMode' | 'interventionCode' | 'interventionReason' | 'workspaceWarning'
+    >
+  > | null
+}
+
+/**
+ * Authoritative per-slot AI execution readiness classifier (Item #315).
+ *
+ * Explicitly separates normal idle `human_gui` (`lockMode !== 'manual_human_takeover'`, no hold/lock)
+ * from genuine HR-blocking states (`logged_out`, `intervention_required`/`paused_risk`,
+ * explicit `manual_human_takeover`, active stop/risk hold, stale write lock, or device-disabled platform).
+ */
+export function computeSlotAiReadiness(slot: ComputeSlotAiReadinessInput): SlotAiReadiness {
+  const state = String(slot.state ?? slot.status?.state ?? 'logged_out').trim()
+  const lockMode = slot.lockMode ?? slot.status?.lockMode ?? null
+  const warning = slot.workspaceWarning ?? slot.status?.workspaceWarning ?? null
+  const interventionCode =
+    (typeof slot.interventionCode === 'string' && slot.interventionCode.trim()) ||
+    (typeof slot.status?.interventionCode === 'string' && slot.status.interventionCode.trim()) ||
+    null
+  const interventionReason =
+    (typeof slot.interventionReason === 'string' && slot.interventionReason.trim()) ||
+    (typeof slot.status?.interventionReason === 'string' && slot.status.interventionReason.trim()) ||
+    null
+
+  if (slot.platformDisabled === true) {
+    return {
+      aiCanExecute: false,
+      aiReadyToTakeover: false,
+      blockedByHuman: false,
+      blockedReason: PLATFORM_DISABLED_ON_DEVICE_CODE,
+      stateMeaning: '本机已隐藏该平台（本地配置禁用，当前不可执行）'
+    }
+  }
+
+  if (state === 'logged_out' || state === 'not_logged_in') {
+    return {
+      aiCanExecute: false,
+      aiReadyToTakeover: false,
+      blockedByHuman: true,
+      blockedReason: 'LOGGED_OUT',
+      stateMeaning: '登录态失效待扫码（请引导 HR 在左侧「招聘渠道」对应平台页完成扫码登录）'
+    }
+  }
+
+  if (state === 'intervention_required' || state === 'paused_risk') {
+    return {
+      aiCanExecute: false,
+      aiReadyToTakeover: false,
+      blockedByHuman: true,
+      blockedReason: interventionCode || 'PAUSED_RISK',
+      stateMeaning: interventionReason
+        ? `风险暂停待验证（${interventionReason}；需 HR 在官方页处理后点「处理完成，继续 AI」）`
+        : '风险暂停待验证（触发风控或安全暂停，需 HR 在官方页处理后点「处理完成，继续 AI」）'
+    }
+  }
+
+  if (slot.humanTakeoverLock === true || lockMode === 'manual_human_takeover') {
+    return {
+      aiCanExecute: false,
+      aiReadyToTakeover: false,
+      blockedByHuman: true,
+      blockedReason: 'MANUAL_HUMAN_TAKEOVER',
+      stateMeaning:
+        'HR 正在人工接管页面（显式人工接管锁生效，需待 HR 点击「交由 AI 托管」或「恢复 AI 可用」后再执行）'
+    }
+  }
+
+  const hasRiskOrStopHold =
+    slot.hasHold === true ||
+    warning?.canClearStop === true ||
+    warning?.isRiskHold === true ||
+    Boolean(
+      warning &&
+        warning.isProtectiveCooldown !== true &&
+        (isPlatformStopError(warning.code, warning.message) ||
+          isRiskBlockingHoldCode(warning.code))
+    )
+  if (hasRiskOrStopHold) {
+    return {
+      aiCanExecute: false,
+      aiReadyToTakeover: false,
+      blockedByHuman: true,
+      blockedReason: warning?.code || interventionCode || 'ACCOUNT_HOLD',
+      stateMeaning:
+        '风险暂停待验证（存在账号/平台安全暂停 hold，需 HR 在官方页处理并解除暂停）'
+    }
+  }
+
+  const hasStaleLock =
+    slot.hasStaleLock === true ||
+    warning?.canReconcileStaleLock === true ||
+    Boolean(warning && isWriteLockErrorCode(warning.code, warning.message))
+  if (hasStaleLock) {
+    return {
+      aiCanExecute: false,
+      aiReadyToTakeover: false,
+      blockedByHuman: true,
+      blockedReason: warning?.code || 'STALE_WRITE_LOCK',
+      stateMeaning:
+        '存在残留写锁待一键恢复（请引导 HR 在渠道页核对并安全清理残留写锁后再继续）'
+    }
+  }
+
+  if (state === 'syncing_to_ai' || state === 'pausing_ai') {
+    return {
+      aiCanExecute: false,
+      aiReadyToTakeover: false,
+      blockedByHuman: false,
+      blockedReason: 'CHANNEL_TRANSITION_BUSY',
+      stateMeaning: '渠道状态切换中（短暂过渡态，请数秒后直接重试，无需人工介入）'
+    }
+  }
+
+  if (state === 'ai_running') {
+    return {
+      aiCanExecute: true,
+      aiReadyToTakeover: false,
+      blockedByHuman: false,
+      blockedReason: null,
+      stateMeaning: AI_RUNNING_STATE_MEANING
+    }
+  }
+
+  if (state === 'human_gui') {
+    return {
+      aiCanExecute: true,
+      aiReadyToTakeover: true,
+      blockedByHuman: false,
+      blockedReason: null,
+      stateMeaning: IDLE_HUMAN_GUI_STATE_MEANING
+    }
+  }
+
+  return {
+    aiCanExecute: false,
+    aiReadyToTakeover: false,
+    blockedByHuman: false,
+    blockedReason: `UNKNOWN_STATE:${state || 'empty'}`,
+    stateMeaning: `未知渠道状态（${state || 'empty'}），暂不可执行`
+  }
 }
 
 export function resolvePlatformStopPaths(
@@ -3118,6 +3280,19 @@ export class ChannelSessionCoordinator {
     const { slotKey } = this.resolveSlotTarget(target, accountId)
     const status = this.ensureSlotStatusInitialized(slotKey)
     return { ...status }
+  }
+
+  getSlotAiReadiness(target: ChannelTarget, accountId?: string): SlotAiReadiness {
+    const { platform, slotKey } = this.resolveSlotTarget(target, accountId)
+    const status = this.getStatus(slotKey)
+    return computeSlotAiReadiness({
+      state: status.state,
+      lockMode: status.lockMode,
+      platformDisabled: this.isPlatformDisabled(platform),
+      interventionCode: status.interventionCode,
+      interventionReason: status.interventionReason,
+      workspaceWarning: status.workspaceWarning
+    })
   }
 
   getPlatformSlotStatuses(platform: PlatformId): ChannelSessionStatus[] {

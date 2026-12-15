@@ -260,6 +260,14 @@ export interface ChannelSessionStatus {
   updatedAt: string
 }
 
+export interface SlotAiReadiness {
+  aiCanExecute: boolean
+  aiReadyToTakeover: boolean
+  blockedByHuman: boolean
+  blockedReason: string | null
+  stateMeaning: string
+}
+
 export interface ChannelAccountSlotStatusView {
   platform: PlatformId
   accountId: string
@@ -275,6 +283,11 @@ export interface ChannelAccountSlotStatusView {
   companyName: string | null
   isAiRunning: boolean
   hasHold: boolean
+  aiCanExecute?: boolean
+  aiReadyToTakeover?: boolean
+  blockedByHuman?: boolean
+  blockedReason?: string | null
+  stateMeaning?: string
   syncedJobCount?: number
   status: ChannelSessionStatus
 }

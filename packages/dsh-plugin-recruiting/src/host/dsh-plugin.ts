@@ -3862,7 +3862,7 @@ export function buildRecruitingDshToolSpecs(
     {
       name: 'recruit_channel_accounts',
       description:
-        '本地零网络列出四平台（猎聘 / BOSS直聘 / 智联招聘 / 前程无忧）全部已配置账号槽位、备注名、登录人实名、在线/锁定/暂停状态、是否默认槽位与已同步在招岗数；不发网络请求、不占用渠道互斥锁。',
+        '本地零网络列出四平台（猎聘 / BOSS直聘 / 智联招聘 / 前程无忧）全部已配置账号槽位、备注名、登录人实名、在线/锁定/暂停状态、AI 可执行就绪态（aiCanExecute / aiReadyToTakeover / blockedByHuman / blockedReason / stateMeaning）、是否默认槽位与已同步在招岗数；不发网络请求、不占用渠道互斥锁。注意：state: "human_gui" 且 aiCanExecute: true 表示正常空闲就绪（非人工接管阻塞），直接调用寻聘工具会自动切入 AI 托管执行，严禁要求 HR 点击「处理完成，继续 AI」；仅当 aiCanExecute: false 时按 blockedReason / stateMeaning 汇报真卡点。',
       environment: 'independent',
       timeoutMs: 15_000,
       isConcurrencySafe: () => true,
