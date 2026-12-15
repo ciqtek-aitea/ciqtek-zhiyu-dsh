@@ -170,6 +170,11 @@ description: BOSS直聘（boss）27 原生工具与 recruit-boss CLI 精确参�
 - **铁律 c（在线简历读取无固定份数人为上限，受限维度是打招呼/触达次数与仿人类节拍）**：BOSS直聘在线简历免费读取，**不设单轮读取份数人为上限**；防风控靠单账号严格串行、仿人类单次请求节拍（`8~15s`）与合理控制单轮打招呼/触达批次（持续串行读简历直至打满本轮打招呼/触达目标或候选人池见底）。面对多岗位或高配额需求（如 13 岗各打招呼 20 次），可在同账号内按顺序串行推进多个岗位，并按**打招呼/触达批次**逐轮拆分，每轮完成后先向 HR 汇报再推进下一轮（`recruit_round_save_review` 每次 3–5 人分批落盘仅防 JSON 输出截断，并非读简历总数上限）。
 - **铁律 d（风控/安全验证 0 重试硬停、严禁自解）**：遇 `ACCOUNT_ON_HOLD` / `BOSS_RISK_CONFIRMATION_REQUIRED` / `BOSS_PLATFORM_PAUSED` / `BOSS_ACCOUNT_RISK_PAUSED` / `*_RISK_BLOCKED` / `PLATFORM_STOPPED` / 验证码 / 滑块 / 登录态失效，**0 重试立即硬停**，**严禁尝试 `clear-hold` / `clear-stop`、删改 `platform-stop.json`、`account-sessions/*.state.json`、`last-request.json` 或操作 SQLite `holds` 表等任何自解命令**；立刻汇报总控，提示去 **Bots 左下角「BOSS」** 确认恢复。
 - **铁律 e（严禁绕过工具节拍器）**：严禁写 bash `sleep` / `for` 循环脚本绕过原生工具节拍器。
+- **高效率零浪费与引擎进度条铁律**：
+  - `recruit_channel_search` / `recommend` / `inbox` 已内建紧凑预去重卡片投影（直接内联 `freshCards`/`items` 与 `ledgerStatus`，严禁调用 `bash python3` 拆文件解析）；
+  - **严禁对尚未打招呼/未建会话的陌生人调用 `recruit_channel_attachments`**（宿主机已内置零网络预检拦截，未建聊或 25 分钟内无新来信将自动 0ms 跳过，仅必要人工复核传 `force: true`）；
+  - `recruit_channel_inbox` 默认增量扫描（有 24 小时基线时自动传 `--incremental`，需全量扫描显式传 `full: true`）；`recruit_channel_whoami` 自动 120 秒内零耗时复用已核身份（需强制重验传 `forceFresh: true`），每轮最多调 1 次；
+  - 严格跟随工具返回的 `roundProgress` 与 `[本轮进度]` / `[本轮达标]` 提示条推进，未达标时继续翻页、换单一短词或串行切岗，直到达成目标打招呼数、20 分钟预算或词池硬见底后再汇报，绝不在 5 分钟/2~3 人时提前收摊。
 - **慢响应控制**：BOSS 接口耗时偏长，每次翻页保持 `maxPages: 1`，不要单次拉十页。
 - **退出码 4**：保留原 `requestId` 上报只读对账，绝不重发；严禁静默推知遇。
 - **卡点即时上报铁律（绝不静默停摆）**：凡遇安全验证墙、滑块/验证码、风控暂停、登录态失效、残留写锁 `account.lock`/未决写入、额度耗尽、网络/工具报错或多账号归属歧义等需用户处理/决策的情况，**立即 0 重试停手并第一时间调用 `bot_send_message`（省略 `to`，必传 `status: "blocked"` 或 `status: "question"`）向 `@zp` 汇报**（写清：哪账号卡在哪 / 已完成进度保底 / 需 HR 做什么）；工单会话纯文本任何人都看不到，严禁只吐普通文本结束回合！

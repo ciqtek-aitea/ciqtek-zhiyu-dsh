@@ -216,7 +216,8 @@ describe('Item #290 Phase 2B: Systemic Anti-Ban Hardening', () => {
       expect(sleepIdx).toBeGreaterThan(disconnectIdx)
       expect(whoamiIdx).toBeGreaterThan(sleepIdx)
       expect(whoamiCalls).toBe(whoamiBeforeEnter + 1)
-      expect(quotaCalls).toBe(quotaBeforeEnter + 1)
+      // Item #306: cached quota from human_gui sync (<30m) is reused without blocking enterAiMode
+      expect(quotaCalls).toBe(quotaBeforeEnter)
 
       // While locked (ai_running): probeSlotStatusSafe & verifyHydratedSessionsLive MUST reuse cached status with 0 extra CLI calls!
       const whoamiLockedStart = whoamiCalls

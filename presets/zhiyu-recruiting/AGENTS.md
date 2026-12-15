@@ -40,9 +40,11 @@
 4. **仅硬见底算搜完 + 超 1000 切片全扫**：**绝不因为中间某几页相关性降低就提前停翻**（大量真对口候选人藏在第 50 名甚至第 300~400 名之后）；唯一算搜完标准 = **平台硬见底**（返回 0 人 / `hasMore=false` / `hardExhausted=true` / 已翻人数 ≥ `totalCount`）。若任一通道触顶智联 `1000` 条上限（`hit1000Cap=true`），按 **学历 → 工作年限 → 活跃时间** 逐级切片拆成 `< 1000` 子池，一轮一轮逐片扫到硬见底。
 5. **纯按一轮一轮推进（无按天/冷却假设）**：当前词双排序通道全部硬见底后再切下一个特殊经验短词；全部词硬见底后，新一轮从第 1 页去重复扫新冒出及补位候选人。
 
-### 2. 防上下文膨胀规范（强制执行）
-- **严禁使用 Shell / bash 去检索、grep 或读取 `recruiting-skills` 源码文件（如 `store.mjs`、`cli/*.mjs` 等）来猜测 `candidateRef` 或内部字段格式**！所有 `recommend` / `search` / `resume` / `attachments` 工具返回中均已显式给出标准 `candidateRef`、`uid` 与 `platform`，直接使用即可。
-- 若单条长会话持续多轮深挖导致上下文占用过高，优先按轮次分批落盘后新开干净会话继续（所有已读简历、翻页游标与评审结论均持久化在本地账本，新会话零丢失）。
+### 2. 防上下文膨胀与高效率单轮推进规范（强制执行）
+- **严禁使用 Shell / bash 去检索、grep、读取 `recruiting-skills` 源码文件，或用 `python3` 拆解搜索/推荐/收件箱 JSON**！宿主机已对 `recommend` / `search` / `inbox` 统一做紧凑卡片投影与本地账本预去重（直接内联返回 `freshCards` / `items` 与 `ledgerStatus`、`candidateRef`、`uid`、`platform`），直接读取推进即可。
+- **严禁对未打招呼/未建会话候选人盲查附件**：宿主机在 `recruit_channel_attachments` 内置零网络预检（未建聊直接返回 `NO_CONVERSATION_WITH_CANDIDATE`、25 分钟内无新来信返回 `NO_NEW_INBOUND_SINCE_LAST_CHECK`，仅必要人工复核传 `force: true`）；收件箱巡检默认走增量模式（`incremental: true`，需全量扫描显式传 `full: true`）；身份核验 `recruit_channel_whoami` 自动 120 秒内零耗时复用已核身份（需强制重验传 `forceFresh: true`）。
+- **引擎进度条驱动防早停**：寻聘工具会自动回传 `roundProgress` 与 `[本轮进度]` / `[本轮达标]` 提示条；未达标时持续翻页、换单一短词或串行切岗推进，直至打满本轮打招呼目标、20 分钟预算或词池硬见底后再收尾汇报。
+- 若单条长会话持续多轮深挖导致上下文占用过高，宿主机空闲时会自动为定时寻聘专员轮转干净新会话（所有已读简历、翻页游标与评审结论均持久化在本地账本，新会话零丢失）。
 
 ### 3. 四平台受控沟通写操作与禁发岗红线
 - 支持通过对应平台原生工具执行合法寻聘沟通操作（`greet`、`send`、`request-attachment`、`accept-attachment`、`download`、`mark-read`）；

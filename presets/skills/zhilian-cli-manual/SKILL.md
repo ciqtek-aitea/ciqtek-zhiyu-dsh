@@ -178,6 +178,11 @@ description: 智联招聘（zhilian）27 原生工具与 recruit-zhilian CLI 精
 - **铁律 c（在线简历读取无固定份数人为上限，受限维度是打招呼/触达次数与仿人类节拍）**：智联招聘在线简历免费读取，**不设单轮读取份数人为上限**；防风控靠单账号严格串行、仿人类单次请求节拍（`1~3s`）与合理控制单轮打招呼/触达批次（持续串行读简历直至打满本轮打招呼/触达目标或候选人池见底）。面对多岗位或高配额需求（如 13 岗各打招呼 20 次），可在同账号内按顺序串行推进多个岗位，并按**打招呼/触达批次**逐轮拆分，每轮完成后先向 HR 汇报再推进下一轮；智联“零遗漏硬见底”指跨轮断点续翻，单轮仍严守串行与合理打招呼节奏（`recruit_round_save_review` 每次 3–5 人分批落盘仅防 JSON 输出截断，并非读简历总数上限）。
 - **铁律 d（风控/安全验证 0 重试硬停、严禁自解）**：遇 `ACCOUNT_ON_HOLD` / `ZHILIAN_PLATFORM_PAUSED` / `ZHILIAN_RISK_BLOCKED` / `ZHILIAN_RATE_LIMITED` / `*_RISK_BLOCKED` / `PLATFORM_STOPPED` / 掉线 / 需扫码 / 风控验证，立即 **0 重试硬停**，**严禁尝试 `clear-hold` / `clear-stop`、删改 `platform-stop.json`、`account-sessions/*.state.json`、`last-request.json` 或操作 SQLite `holds` 表等任何自解命令**，回复引导 HR 点击 **Bots 左下角「智联」** 处理后再继续。
 - **铁律 e（严禁绕过工具节拍器）**：严禁写 bash `sleep` / `for` 循环脚本绕过原生工具节拍器。
+- **高效率零浪费与引擎进度条铁律**：
+  - `recruit_channel_search` / `recommend` / `inbox` 已内建紧凑预去重卡片投影（直接内联 `freshCards`/`items` 与 `ledgerStatus`，严禁调用 `bash python3` 拆文件解析）；
+  - **严禁对尚未打招呼/未建会话的陌生人调用 `recruit_channel_attachments`**（宿主机已内置零网络预检拦截，未建聊或 25 分钟内无新来信将自动 0ms 跳过，仅必要人工复核传 `force: true`）；
+  - `recruit_channel_inbox` 默认增量扫描（有 24 小时基线时自动传 `--incremental`，需全量扫描显式传 `full: true`）；`recruit_channel_whoami` 自动 120 秒内零耗时复用已核身份（需强制重验传 `forceFresh: true`），每轮最多调 1 次；
+  - 严格跟随工具返回的 `roundProgress` 与 `[本轮进度]` / `[本轮达标]` 提示条推进，未达标时继续翻页、换单一短词或串行切岗（保持全国不限 + 三通道互补，严禁在单城高重叠切片空转），直到达成目标打招呼数、20 分钟预算或词池硬见底后再汇报。
 - **`UNKNOWN_INPUT_FIELD` / `UNSUPPORTED_FILTER_FIELD`**：立刻调用 `recruit_channel_search({ platform: "zhilian", schemaOnly: true })` 对照白名单修正，严禁继续盲试。
 - **退出码 4（写入结果未知）**：绝不换 `requestId` 重发，立刻上报总控待只读对账。
 - **知遇推送**：严禁静默调用任何知遇上传接口；所有候选人统一落盘「校准台」，由 HR 核验本人原件后一键推送。

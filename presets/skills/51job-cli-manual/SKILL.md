@@ -121,6 +121,10 @@ description: 前程无忧（51job）27 原生工具与 recruit-51job CLI 精确�
 - **铁律 c（在线简历读取无固定份数人为上限，受限维度是账号真实平台额度、打招呼/触达次数与仿人类节拍）**：前程无忧不设单轮在线简历读取的固定份数人为上限，但查看简历受平台账号查看/下载额度约束，必须以**账号真实平台额度 + 本轮打招呼/触达目标与配额**为约束（先卡片严格初滤、逐人串行读取，绝不超真实额度或触发付费拦截）；防风控靠单账号严格串行、仿人类单次请求节拍（`15~30s`）与合理控制单轮打招呼/触达批次。面对多岗位或高配额需求，可在同账号内按顺序串行推进多个岗位，并按真实额度与**打招呼/触达批次**逐轮拆分，每轮完成后先向 HR 汇报再推进下一轮（`recruit_round_save_review` 每次 3–5 人分批落盘仅防 JSON 输出截断，并非读简历总数上限）。
 - **铁律 d（风控/安全验证 0 重试硬停、严禁自解）**：遇 `ACCOUNT_ON_HOLD` / `FIFTYONEJOB_RISK_BLOCKED` / `PLATFORM_STOPPED`（验证码/访问频繁），**0 重试立即硬停**，**严禁尝试 `clear-hold` / `clear-stop`、删改 `platform-stop.json`、`account-sessions/*.state.json`、`last-request.json` 或操作 SQLite `holds` 表等任何自解命令**，汇报总控引导 HR 人工确认恢复。
 - **铁律 e（严禁绕过工具节拍器）**：严禁写 bash `sleep` / `for` 循环脚本绕过原生工具的仿人类随机节拍器。
+- **高效率零浪费与引擎进度条铁律**：
+  - `recruit_channel_search` / `recommend` 已内建紧凑预去重卡片投影（直接内联 `freshCards`/`items` 与 `ledgerStatus`，严禁调用 `bash python3` 拆文件解析）；
+  - **严禁对尚未打招呼/未建会话的陌生人调用 `recruit_channel_attachments`**（宿主机已内置零网络预检拦截，未建聊或 25 分钟内无新来信将自动 0ms 跳过，仅必要人工复核传 `force: true`）；
+  - `recruit_channel_whoami` 自动 120 秒内零耗时复用已核身份（需强制重验传 `forceFresh: true`），每轮最多调 1 次；严格跟随工具返回的 `[本轮进度]` / `[本轮达标]` 提示条在平台查看额度范围内稳步推进。
 - **`FIFTYONEJOB_SESSION_EXPIRED`**：立刻停手，引导 HR 去 **Bots 左下角「51job」** 重新扫码。
 - **`FIFTYONEJOB_PAID_REQUIRED` / `FIFTYONEJOB_PERMISSION_REQUIRED`**：立刻停手并向总控如实说明，严禁强试。
 - **退出码 4（`FIFTYONEJOB_WRITE_UNKNOWN`）**：保留原 `requestId` 待只读对账，绝不换号重发；严禁静默推知遇。

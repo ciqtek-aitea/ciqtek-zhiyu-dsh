@@ -734,7 +734,8 @@ describe('Item #215: NodeCliRunner transport errorMeta, exitCode-3 classificatio
         await host.coordinator.enterAiMode('liepin', { lockMode: 'manual_ai' })
 
         const toolOut = (await host.toolRegistry.invokeTool('recruit_channel_whoami', {
-          platform: 'liepin'
+          platform: 'liepin',
+          forceFresh: true
         })) as Record<string, unknown>
         expect(toolOut.ok).toBe(false)
         expect(toolOut.errorCode).toBe('LIEPIN_TRANSPORT_FAILED')

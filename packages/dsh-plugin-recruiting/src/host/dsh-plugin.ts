@@ -1111,12 +1111,16 @@ export function projectRecruitingInboxOutput(
     const origin = readStr(rec, ['origin', 'source', 'channel', 'fromType'])
     const lastSendTime = readStr(rec, [
       'lastSendTime',
+      'lastMsgTime',
       'lastMessageTime',
       'lastChatTime',
       'updatedAt',
       'sendTime'
     ])
     const conversationId = readStr(rec, ['conversationId', 'sessionId', 'chatId'])
+    const ledgerStatus = readStr(rec, ['ledgerStatus'])
+    const skipReason = readStr(rec, ['skipReason'])
+    const hasAttachmentHint = typeof rec.hasAttachmentHint === 'boolean' ? rec.hasAttachmentHint : null
 
     const item: Record<string, DshJsonValue> = { platform }
     if (uid) item.uid = uid
@@ -1129,24 +1133,32 @@ export function projectRecruitingInboxOutput(
     if (origin) item.origin = origin
     if (lastSendTime) item.lastSendTime = lastSendTime
     if (conversationId) item.conversationId = conversationId
+    if (hasAttachmentHint !== null) item.hasAttachmentHint = hasAttachmentHint
+    if (ledgerStatus) item.ledgerStatus = ledgerStatus
+    if (skipReason) item.skipReason = skipReason
     compactItems.push(item)
   }
 
   const compactData: Record<string, DshJsonValue> = {
     platform,
-    count: compactItems.length,
+    count: readNum(dataObj, ['totalReturned', 'count']) ?? compactItems.length,
     items: compactItems
   }
   for (const metaKey of [
     'total',
     'totalCount',
+    'totalReturned',
+    'inlineTruncatedCount',
     'unreadTotal',
     'hasMore',
     'continuation',
     'exhausted',
     'cursor',
     'complete',
-    'resolvedFilters'
+    'resolvedFilters',
+    'artifactPath',
+    'incrementalMode',
+    'compactProjected'
   ]) {
     if (dataObj[metaKey] !== undefined) {
       compactData[metaKey] = dataObj[metaKey]!
@@ -4541,7 +4553,11 @@ export function buildRecruitingDshToolSpecs(
           required: true,
           description: '目标招聘平台标识。'
         },
-        account: ACCOUNT_PARAM_SPEC
+        account: ACCOUNT_PARAM_SPEC,
+        forceFresh: {
+          type: 'boolean',
+          description: '可选：传 true 跳过 120s 内存缓存强制在线复核身份（默认 false，直接复用本次入场已核身份）。'
+        }
       },
       output: {
         schema: CLI_RESULT_OUTPUT_SCHEMA,
@@ -4908,6 +4924,10 @@ export function buildRecruitingDshToolSpecs(
         executeDownload: {
           type: 'boolean',
           description: '可选：是否确认下载已收到原件（默认 false）。'
+        },
+        force: {
+          type: 'boolean',
+          description: '可选：传 true 强制绕过未建会话/近期无新来信的零网络门禁（默认 false）。'
         }
       },
       output: {
@@ -5079,6 +5099,14 @@ export function buildRecruitingDshToolSpecs(
         resume: {
           type: 'boolean',
           description: '可选：传 true 沿本地游标续翻下一页未读沟通名单。'
+        },
+        incremental: {
+          type: 'boolean',
+          description: '可选：是否启用增量水位线快扫（存在 24h 内基线时默认 true，显著提速且不漏简历）。'
+        },
+        full: {
+          type: 'boolean',
+          description: '可选：传 true 强制执行全量未读扫描（忽略增量水位线）。'
         }
       },
       output: {
@@ -8388,6 +8416,7 @@ export async function apply(
     ctx.effect(() => () => host.beisenService.dispose(), 'recruiting.beisen.scheduler')
     host.incidentReporter.start()
     host.blockerWatcher.start()
+    host.roundHygieneSupervisor.start()
     await host.talentPoolStore.hydrateFromLiepinLedgerAndRounds().catch(() => undefined)
   }
 

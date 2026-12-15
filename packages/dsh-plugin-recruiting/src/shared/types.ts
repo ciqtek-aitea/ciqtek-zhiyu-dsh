@@ -747,6 +747,7 @@ export type DiagnosticCheckId =
   | 'boss'
   | 'zhilian'
   | '51job'
+  | 'round_efficiency_telemetry'
 
 export interface DiagnosticItem {
   id: DiagnosticCheckId

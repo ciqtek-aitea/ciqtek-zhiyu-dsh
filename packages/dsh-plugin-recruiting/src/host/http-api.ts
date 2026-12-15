@@ -72,6 +72,8 @@ import {
   type LiveJobDiscoveryItem
 } from './services/job-prompt-store.js'
 import { IncidentReporter } from './services/incident-reporter.js'
+import type { RoundHygieneSupervisor } from './services/round-hygiene-supervisor.js'
+import type { RoundProgressTracker } from './services/round-progress-tracker.js'
 import type { SpecialistBlockerWatcher } from './services/specialist-blocker-watcher.js'
 import { MobileRelayError, MobileRelayService } from './services/mobile-relay-service.js'
 import type { CommandExecutor, NodeCliRunner } from './services/node-cli-runner.js'
@@ -124,6 +126,8 @@ export interface RecruitingHttpRouterDependencies {
   incidentReporter?: IncidentReporter
   blockerWatcher?: SpecialistBlockerWatcher
   botVisibilityReconciler?: BotVisibilityReconciler
+  roundProgressTracker?: RoundProgressTracker
+  roundHygieneSupervisor?: RoundHygieneSupervisor
   diagnosticsExecutor?: CommandExecutor
 }
 
@@ -933,6 +937,7 @@ export function createRecruitingHttpRouter(
             zhiyuClient,
             channelCoordinator: coordinator,
             cliRunner,
+            roundProgressTracker: deps.roundProgressTracker,
             executor: diagnosticsExecutor
           })
           return jsonOk({ ok: true, data: report })
@@ -1261,6 +1266,49 @@ export function createRecruitingHttpRouter(
           const accountId = parsed.accountId ?? query.accountId?.trim() ?? undefined
           const result = await coordinator.disconnectPartitionWebview(platform, accountId)
           return jsonOk({ ok: true, data: result })
+        }
+
+        // 4e. POST /api/recruiting/channels/:platform/webview-activity (record WebView activity for smart 15s handover window)
+        const webviewActivityMatch =
+          /^\/api\/recruiting\/channels\/([^/]+)\/webview-activity$/.exec(cleanPath)
+        if (method === 'POST' && webviewActivityMatch) {
+          const platform = parsePlatformParam(webviewActivityMatch[1])
+          const disabledRes = rejectIfPlatformDisabled(platform)
+          if (disabledRes) return disabledRes
+          const parsed = channelDisconnectWebviewBodySchema.parse(req.body ?? {})
+          const accountId = parsed.accountId ?? query.accountId?.trim() ?? undefined
+          coordinator.recordWebviewActivity(platform, accountId)
+          return jsonOk({
+            ok: true,
+            data: {
+              platform,
+              accountId: accountId ?? DEFAULT_ACCOUNT_SLOT_ID,
+              lastWebviewActivityAt: coordinator.getLastWebviewActivityAt(platform, accountId)
+            }
+          })
+        }
+
+        // 4f. GET /api/recruiting/telemetry/rounds (zero-PII per-round efficiency KPIs & hygiene audit)
+        if (method === 'GET' && cleanPath === '/api/recruiting/telemetry/rounds') {
+          const limitNum = Number(query.limit ?? 50)
+          const limit = Number.isFinite(limitNum) && limitNum > 0 ? Math.min(200, Math.trunc(limitNum)) : 50
+          const telemetry = deps.roundProgressTracker
+            ? await deps.roundProgressTracker.readRecentTelemetry(limit)
+            : {
+                records: [],
+                summary: {
+                  totalRounds: 0,
+                  avgGreetsPerRound: 0,
+                  avgResumesPerRound: 0,
+                  avgWallSec: 0,
+                  avgHitRate: 0,
+                  totalInvalidAttachBlocked: 0,
+                  byPlatform: {}
+                },
+                activeRounds: []
+              }
+          const hygieneAudit = deps.roundHygieneSupervisor?.getRecentAuditEntries(limit) ?? []
+          return jsonOk({ ok: true, data: { ...telemetry, hygieneAudit } })
         }
 
         // 5. GET /api/recruiting/zhiyu/auth

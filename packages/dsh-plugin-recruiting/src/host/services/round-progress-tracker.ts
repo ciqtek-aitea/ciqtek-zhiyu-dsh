@@ -1,0 +1,445 @@
+import fs from 'node:fs/promises'
+import path from 'node:path'
+import type { PlatformId } from '../../shared/types.js'
+
+export const DEFAULT_ROUND_TARGET_GREETS: Readonly<Record<PlatformId, number>> = Object.freeze({
+  boss: 10,
+  zhilian: 15,
+  liepin: 8,
+  '51job': 8
+})
+
+export const DEFAULT_ROUND_TIME_BUDGET_MINUTES = 20
+
+export type RoundExitReason =
+  | 'in_progress'
+  | 'target_greets_reached'
+  | 'time_budget_reached'
+  | 'all_streams_exhausted'
+
+export interface RoundProgressSnapshot {
+  roundId: string
+  platform: PlatformId
+  accountId: string
+  sessionId: string
+  startedAt: string
+  elapsedMinutes: number
+  targetGreets: number
+  timeBudgetMinutes: number
+  pagesScanned: number
+  freshCards: number
+  resumesRead: number
+  greetsSucceeded: number
+  attachmentsDownloaded: number
+  zhiyuPushed: number
+  invalidAttachBlocked: number
+  streamsExhausted: number
+  totalStreamsObserved: number
+  allStreamsExhausted: boolean
+  targetMet: boolean
+  exitReason: RoundExitReason
+  progressBanner: string
+}
+
+export interface RoundTelemetryRecord {
+  at: string
+  roundId: string
+  platform: PlatformId
+  accountId: string
+  exitReason: RoundExitReason
+  wallSec: number
+  pagesScanned: number
+  freshCards: number
+  resumesRead: number
+  greetsSucceeded: number
+  hitRate: number
+  attachmentsDownloaded: number
+  zhiyuPushed: number
+  invalidAttachBlocked: number
+  streamsExhausted: number
+}
+
+export interface RoundTelemetrySummary {
+  totalRounds: number
+  avgGreetsPerRound: number
+  avgResumesPerRound: number
+  avgWallSec: number
+  avgHitRate: number
+  totalInvalidAttachBlocked: number
+  byPlatform: Partial<
+    Record<
+      PlatformId,
+      {
+        rounds: number
+        avgGreetsPerRound: number
+        avgWallSec: number
+        avgHitRate: number
+        invalidAttachBlocked: number
+      }
+    >
+  >
+}
+
+export interface RoundProgressTrackerOptions {
+  workbenchDir: string
+  now?: () => number
+  targetGreetsByPlatform?: Partial<Record<PlatformId, number>>
+  timeBudgetMinutes?: number
+  /** Auto-start a fresh round if an existing round has been idle longer than this (default 25m). */
+  roundIdleResetMs?: number
+}
+
+interface ActiveRoundState {
+  roundId: string
+  platform: PlatformId
+  accountId: string
+  sessionId: string
+  startedAtMs: number
+  lastEventAtMs: number
+  targetGreets: number
+  timeBudgetMinutes: number
+  pagesScanned: number
+  freshCards: number
+  resumesRead: number
+  greetsSucceeded: number
+  attachmentsDownloaded: number
+  zhiyuPushed: number
+  invalidAttachBlocked: number
+  observedStreams: Map<string, boolean>
+  flushedOnce: boolean
+}
+
+export type RoundProgressEvent =
+  | {
+      kind: 'sourcing_page'
+      streamKey?: string
+      freshCards?: number
+      exhausted?: boolean
+    }
+  | { kind: 'resume_read' }
+  | { kind: 'greet_succeeded' }
+  | { kind: 'attachment_downloaded' }
+  | { kind: 'zhiyu_pushed'; count?: number }
+  | { kind: 'invalid_attach_blocked' }
+  | { kind: 'review_saved'; count?: number }
+
+const DEFAULT_ROUND_IDLE_RESET_MS = 25 * 60_000
+
+function roundKey(platform: PlatformId, accountId: string, sessionId: string): string {
+  return `${platform}::${accountId || 'default'}::${sessionId || 'default'}`
+}
+
+function makeRoundId(platform: PlatformId, startedAtMs: number): string {
+  const iso = new Date(startedAtMs)
+    .toISOString()
+    .replace(/[-:]/g, '')
+    .replace(/\.\d+Z$/, 'Z')
+  return `${platform}-${iso}`
+}
+
+function exitReasonLabelZh(reason: RoundExitReason): string {
+  switch (reason) {
+    case 'target_greets_reached':
+      return '已达本轮打招呼目标'
+    case 'time_budget_reached':
+      return '已满本轮20分钟时间预算'
+    case 'all_streams_exhausted':
+      return '当前寻源词池已全部翻底'
+    default:
+      return '进行中'
+  }
+}
+
+export function formatRoundProgressBanner(snapshot: Omit<RoundProgressSnapshot, 'progressBanner'>): string {
+  const elapsed = snapshot.elapsedMinutes.toFixed(1)
+  const budget = snapshot.timeBudgetMinutes.toFixed(1)
+  if (snapshot.targetMet) {
+    return `[本轮达标: 已打招呼 ${snapshot.greetsSucceeded}/${snapshot.targetGreets} · 已读简历 ${snapshot.resumesRead} · 已耗时 ${elapsed}/${budget}m · 退出原因: ${exitReasonLabelZh(snapshot.exitReason)} · 可落盘并结束本轮向 @zp 汇报]`
+  }
+  return `[本轮进度: 已打招呼 ${snapshot.greetsSucceeded}/${snapshot.targetGreets} · 已读简历 ${snapshot.resumesRead} · 已耗时 ${elapsed}/${budget}m · 目标未达标，请继续翻页/换词/串行切岗，勿提前结束]`
+}
+
+/**
+ * Product-level deterministic round progress tracker & zero-PII efficiency telemetry store.
+ * Tracks per-round sourcing KPIs across all 4 platforms and injects structured progress feedback
+ * into tool results so any model reliably works through target greets / time budget without early-stop.
+ */
+export class RoundProgressTracker {
+  private readonly workbenchDir: string
+  private readonly now: () => number
+  private readonly targetGreetsByPlatform: Record<PlatformId, number>
+  private readonly timeBudgetMinutes: number
+  private readonly roundIdleResetMs: number
+  private readonly activeRounds = new Map<string, ActiveRoundState>()
+
+  constructor(options: RoundProgressTrackerOptions) {
+    this.workbenchDir = options.workbenchDir
+    this.now = options.now ?? (() => Date.now())
+    this.targetGreetsByPlatform = {
+      ...DEFAULT_ROUND_TARGET_GREETS,
+      ...(options.targetGreetsByPlatform ?? {})
+    }
+    this.timeBudgetMinutes = Math.max(1, options.timeBudgetMinutes ?? DEFAULT_ROUND_TIME_BUDGET_MINUTES)
+    this.roundIdleResetMs = Math.max(60_000, options.roundIdleResetMs ?? DEFAULT_ROUND_IDLE_RESET_MS)
+  }
+
+  getTelemetryFilePath(): string {
+    return path.join(this.workbenchDir, 'rounds', 'efficiency-telemetry.jsonl')
+  }
+
+  private getOrCreateRound(
+    platform: PlatformId,
+    accountId: string,
+    sessionId: string
+  ): ActiveRoundState {
+    const key = roundKey(platform, accountId, sessionId)
+    const nowMs = this.now()
+    const existing = this.activeRounds.get(key)
+    if (existing && nowMs - existing.lastEventAtMs <= this.roundIdleResetMs) {
+      return existing
+    }
+    if (existing && !existing.flushedOnce) {
+      void this.persistTelemetryRecord(this.toSnapshot(existing)).catch(() => undefined)
+    }
+    const fresh: ActiveRoundState = {
+      roundId: makeRoundId(platform, nowMs),
+      platform,
+      accountId: accountId || 'default',
+      sessionId: sessionId || 'default',
+      startedAtMs: nowMs,
+      lastEventAtMs: nowMs,
+      targetGreets: this.targetGreetsByPlatform[platform] ?? 10,
+      timeBudgetMinutes: this.timeBudgetMinutes,
+      pagesScanned: 0,
+      freshCards: 0,
+      resumesRead: 0,
+      greetsSucceeded: 0,
+      attachmentsDownloaded: 0,
+      zhiyuPushed: 0,
+      invalidAttachBlocked: 0,
+      observedStreams: new Map<string, boolean>(),
+      flushedOnce: false
+    }
+    this.activeRounds.set(key, fresh)
+    return fresh
+  }
+
+  private toSnapshot(state: ActiveRoundState): RoundProgressSnapshot {
+    const nowMs = this.now()
+    const elapsedMinutes = Math.max(0, Math.round(((nowMs - state.startedAtMs) / 60_000) * 10) / 10)
+    const totalStreamsObserved = state.observedStreams.size
+    let streamsExhausted = 0
+    for (const exhausted of state.observedStreams.values()) {
+      if (exhausted) streamsExhausted += 1
+    }
+    const allStreamsExhausted =
+      totalStreamsObserved > 0 && streamsExhausted === totalStreamsObserved
+
+    let exitReason: RoundExitReason = 'in_progress'
+    if (state.greetsSucceeded >= state.targetGreets) {
+      exitReason = 'target_greets_reached'
+    } else if (elapsedMinutes >= state.timeBudgetMinutes) {
+      exitReason = 'time_budget_reached'
+    } else if (allStreamsExhausted) {
+      exitReason = 'all_streams_exhausted'
+    }
+
+    const targetMet = exitReason !== 'in_progress'
+    const base: Omit<RoundProgressSnapshot, 'progressBanner'> = {
+      roundId: state.roundId,
+      platform: state.platform,
+      accountId: state.accountId,
+      sessionId: state.sessionId,
+      startedAt: new Date(state.startedAtMs).toISOString(),
+      elapsedMinutes,
+      targetGreets: state.targetGreets,
+      timeBudgetMinutes: state.timeBudgetMinutes,
+      pagesScanned: state.pagesScanned,
+      freshCards: state.freshCards,
+      resumesRead: state.resumesRead,
+      greetsSucceeded: state.greetsSucceeded,
+      attachmentsDownloaded: state.attachmentsDownloaded,
+      zhiyuPushed: state.zhiyuPushed,
+      invalidAttachBlocked: state.invalidAttachBlocked,
+      streamsExhausted,
+      totalStreamsObserved,
+      allStreamsExhausted,
+      targetMet,
+      exitReason
+    }
+    return {
+      ...base,
+      progressBanner: formatRoundProgressBanner(base)
+    }
+  }
+
+  recordEvent(
+    platform: PlatformId,
+    accountId: string,
+    sessionId: string,
+    event: RoundProgressEvent
+  ): RoundProgressSnapshot {
+    const state = this.getOrCreateRound(platform, accountId, sessionId)
+    state.lastEventAtMs = this.now()
+
+    switch (event.kind) {
+      case 'sourcing_page': {
+        state.pagesScanned += 1
+        state.freshCards += Math.max(0, Math.trunc(event.freshCards ?? 0))
+        if (event.streamKey) {
+          state.observedStreams.set(event.streamKey, event.exhausted === true)
+        }
+        break
+      }
+      case 'resume_read':
+        state.resumesRead += 1
+        break
+      case 'greet_succeeded':
+        state.greetsSucceeded += 1
+        break
+      case 'attachment_downloaded':
+        state.attachmentsDownloaded += 1
+        break
+      case 'zhiyu_pushed':
+        state.zhiyuPushed += Math.max(1, Math.trunc(event.count ?? 1))
+        break
+      case 'invalid_attach_blocked':
+        state.invalidAttachBlocked += 1
+        break
+      case 'review_saved':
+        break
+    }
+
+    const snapshot = this.toSnapshot(state)
+    if (snapshot.targetMet && !state.flushedOnce) {
+      state.flushedOnce = true
+      void this.persistTelemetryRecord(snapshot).catch(() => undefined)
+    }
+    return snapshot
+  }
+
+  getSnapshot(
+    platform: PlatformId,
+    accountId: string,
+    sessionId: string
+  ): RoundProgressSnapshot | null {
+    const state = this.activeRounds.get(roundKey(platform, accountId, sessionId))
+    if (!state) return null
+    return this.toSnapshot(state)
+  }
+
+  listActiveSnapshots(): RoundProgressSnapshot[] {
+    return [...this.activeRounds.values()].map((s) => this.toSnapshot(s))
+  }
+
+  async flushRound(
+    platform: PlatformId,
+    accountId: string,
+    sessionId: string
+  ): Promise<RoundTelemetryRecord | null> {
+    const key = roundKey(platform, accountId, sessionId)
+    const state = this.activeRounds.get(key)
+    if (!state) return null
+    const snapshot = this.toSnapshot(state)
+    state.flushedOnce = true
+    const rec = await this.persistTelemetryRecord(snapshot)
+    this.activeRounds.delete(key)
+    return rec
+  }
+
+  private async persistTelemetryRecord(
+    snapshot: RoundProgressSnapshot
+  ): Promise<RoundTelemetryRecord> {
+    const wallSec = Math.max(0, Math.round(snapshot.elapsedMinutes * 60))
+    const hitRate =
+      snapshot.resumesRead > 0
+        ? Math.round((snapshot.greetsSucceeded / snapshot.resumesRead) * 100) / 100
+        : 0
+    // Strictly zero-PII numeric/enum telemetry record only
+    const record: RoundTelemetryRecord = {
+      at: new Date(this.now()).toISOString(),
+      roundId: snapshot.roundId,
+      platform: snapshot.platform,
+      accountId: snapshot.accountId,
+      exitReason: snapshot.exitReason,
+      wallSec,
+      pagesScanned: snapshot.pagesScanned,
+      freshCards: snapshot.freshCards,
+      resumesRead: snapshot.resumesRead,
+      greetsSucceeded: snapshot.greetsSucceeded,
+      hitRate,
+      attachmentsDownloaded: snapshot.attachmentsDownloaded,
+      zhiyuPushed: snapshot.zhiyuPushed,
+      invalidAttachBlocked: snapshot.invalidAttachBlocked,
+      streamsExhausted: snapshot.streamsExhausted
+    }
+    const filePath = this.getTelemetryFilePath()
+    await fs.mkdir(path.dirname(filePath), { recursive: true, mode: 0o700 })
+    await fs.appendFile(filePath, `${JSON.stringify(record)}\n`, { encoding: 'utf8', mode: 0o600 })
+    return record
+  }
+
+  async readRecentTelemetry(limit = 50): Promise<{
+    records: RoundTelemetryRecord[]
+    summary: RoundTelemetrySummary
+    activeRounds: RoundProgressSnapshot[]
+  }> {
+    const filePath = this.getTelemetryFilePath()
+    const records: RoundTelemetryRecord[] = []
+    try {
+      const text = await fs.readFile(filePath, 'utf8')
+      const lines = text.split('\n').filter((l) => l.trim().length > 0)
+      for (const line of lines.slice(-Math.max(1, limit))) {
+        try {
+          const parsed = JSON.parse(line) as RoundTelemetryRecord
+          if (parsed && typeof parsed.roundId === 'string' && typeof parsed.platform === 'string') {
+            records.push(parsed)
+          }
+        } catch {
+          // ignore corrupted line
+        }
+      }
+    } catch {
+      // No telemetry file yet
+    }
+
+    const totalRounds = records.length
+    const sumGreets = records.reduce((acc, r) => acc + (r.greetsSucceeded || 0), 0)
+    const sumResumes = records.reduce((acc, r) => acc + (r.resumesRead || 0), 0)
+    const sumWall = records.reduce((acc, r) => acc + (r.wallSec || 0), 0)
+    const sumHit = records.reduce((acc, r) => acc + (r.hitRate || 0), 0)
+    const totalInvalidAttachBlocked = records.reduce(
+      (acc, r) => acc + (r.invalidAttachBlocked || 0),
+      0
+    )
+
+    const byPlatform: RoundTelemetrySummary['byPlatform'] = {}
+    for (const plat of ['boss', 'zhilian', 'liepin', '51job'] as const) {
+      const sub = records.filter((r) => r.platform === plat)
+      if (sub.length === 0) continue
+      byPlatform[plat] = {
+        rounds: sub.length,
+        avgGreetsPerRound:
+          Math.round((sub.reduce((a, r) => a + r.greetsSucceeded, 0) / sub.length) * 10) / 10,
+        avgWallSec: Math.round(sub.reduce((a, r) => a + r.wallSec, 0) / sub.length),
+        avgHitRate:
+          Math.round((sub.reduce((a, r) => a + r.hitRate, 0) / sub.length) * 100) / 100,
+        invalidAttachBlocked: sub.reduce((a, r) => a + (r.invalidAttachBlocked || 0), 0)
+      }
+    }
+
+    return {
+      records,
+      summary: {
+        totalRounds,
+        avgGreetsPerRound: totalRounds ? Math.round((sumGreets / totalRounds) * 10) / 10 : 0,
+        avgResumesPerRound: totalRounds ? Math.round((sumResumes / totalRounds) * 10) / 10 : 0,
+        avgWallSec: totalRounds ? Math.round(sumWall / totalRounds) : 0,
+        avgHitRate: totalRounds ? Math.round((sumHit / totalRounds) * 100) / 100 : 0,
+        totalInvalidAttachBlocked,
+        byPlatform
+      },
+      activeRounds: this.listActiveSnapshots()
+    }
+  }
+}

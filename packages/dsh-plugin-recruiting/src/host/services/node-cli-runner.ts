@@ -2542,6 +2542,8 @@ export interface ChannelInboxParams {
   messageTime?: string
   chatStatus?: string | string[]
   before?: string
+  incremental?: boolean
+  full?: boolean
   input?: Record<string, unknown>
   resume?: boolean
   workspaceDir?: string
@@ -3543,6 +3545,9 @@ export class NodeCliRunner {
   private readonly slotConfigs = new Map<ChannelSlotKey, ResolvedChannelAccountSlot>()
   private readonly slotContext = new AsyncLocalStorage<ResolvedChannelAccountSlot>()
   private readonly callerSignalContext = new AsyncLocalStorage<AbortSignal>()
+  private readonly lastCliActivityAt = new Map<PlatformId, number>()
+  private readonly activeCliCounts = new Map<PlatformId, number>()
+  private readonly lastInboxBaselineAt = new Map<string, number>()
   private readonly defaultTimeoutMs: number
   private readonly explicitMaxTimeoutMs?: number
   private readonly gracefulKillMs: number
@@ -7782,6 +7787,56 @@ export class NodeCliRunner {
     })
   }
 
+  getLastCliActivityAt(platform: PlatformId | null): number | null {
+    if (!platform) {
+      let latest: number | null = null
+      for (const ts of this.lastCliActivityAt.values()) {
+        if (latest === null || ts > latest) latest = ts
+      }
+      return latest
+    }
+    return this.lastCliActivityAt.get(platform) ?? null
+  }
+
+  getActiveCliCount(platform: PlatformId): number {
+    return this.activeCliCounts.get(platform) ?? 0
+  }
+
+  private async hasFreshInboxBaseline(
+    platform: 'boss' | 'zhilian',
+    workspaceDir?: string
+  ): Promise<boolean> {
+    const DAY_MS = 24 * 60 * 60_000
+    const now = Date.now()
+    const scopeKey = this.scopedCacheKey(platform, workspaceDir ?? this.hrWorkspace)
+    const memAt = this.lastInboxBaselineAt.get(scopeKey)
+    if (memAt !== undefined && now - memAt < DAY_MS) return true
+    const targetWs = workspaceDir ? path.resolve(expandHomeDir(workspaceDir)) : this.hrWorkspace
+    const inboxDir = path.join(targetWs, '招聘档案', platform, 'inbox')
+    try {
+      const entries = await fs.readdir(inboxDir)
+      for (const name of entries) {
+        if (!name.endsWith('.json')) continue
+        const st = await fs.stat(path.join(inboxDir, name)).catch(() => null)
+        if (st && st.isFile() && now - st.mtimeMs < DAY_MS) {
+          this.lastInboxBaselineAt.set(scopeKey, st.mtimeMs)
+          return true
+        }
+      }
+    } catch {
+      // No inbox baseline directory yet
+    }
+    return false
+  }
+
+  private isIncrementalFlagUnsupportedError(res: CliExecutionResult<Record<string, unknown>>): boolean {
+    if (res.ok) return false
+    const combined = `${res.errorCode ?? ''} ${res.errorMessage ?? ''} ${res.rawStderr ?? ''} ${res.rawStdout ?? ''}`
+    return /--incremental|UNKNOWN_OPTION|INVALID_ARGUMENT|未知选项|不支持.*incremental|unknown option/i.test(
+      combined
+    )
+  }
+
   async channelInbox(
     platform: PlatformId,
     params: ChannelInboxParams = {}
@@ -7794,15 +7849,36 @@ export class NodeCliRunner {
       const outDir = path.join(targetWs, '招聘档案', 'boss', 'runs', '_dsh-inbox')
       await fs.mkdir(outDir, { recursive: true, mode: 0o700 }).catch(() => undefined)
       const outFile = path.join(outDir, `inbox-${randomUUID()}.json`)
-      const args = ['inbox', '--out', outFile]
-      if (params.jobId?.trim()) args.push('--job-id', params.jobId.trim())
-      if (params.before?.trim()) args.push('--before', params.before.trim())
+      const baseArgs = ['inbox', '--out', outFile]
+      if (params.jobId?.trim()) baseArgs.push('--job-id', params.jobId.trim())
+      if (params.before?.trim()) baseArgs.push('--before', params.before.trim())
+      const shouldUseIncremental =
+        params.full === true
+          ? false
+          : params.incremental === true
+            ? true
+            : params.incremental === false
+              ? false
+              : await this.hasFreshInboxBaseline('boss', params.workspaceDir)
+      const args = shouldUseIncremental ? [...baseArgs, '--incremental'] : baseArgs
+      let usedIncremental = shouldUseIncremental
       try {
-        const res = await this.runChannelCommand<Record<string, unknown>>('boss', args, {
+        let res = await this.runChannelCommand<Record<string, unknown>>('boss', args, {
           workspaceDir: params.workspaceDir,
           timeoutMs: this.resolvePlatformTimeoutMs('boss', 300_000)
         })
+        if (usedIncremental && this.isIncrementalFlagUnsupportedError(res)) {
+          usedIncremental = false
+          res = await this.runChannelCommand<Record<string, unknown>>('boss', baseArgs, {
+            workspaceDir: params.workspaceDir,
+            timeoutMs: this.resolvePlatformTimeoutMs('boss', 300_000)
+          })
+        }
         if (res.ok) {
+          this.lastInboxBaselineAt.set(
+            this.scopedCacheKey('boss', params.workspaceDir ?? this.hrWorkspace),
+            Date.now()
+          )
           try {
             const rawSnapshot = await fs.readFile(outFile, 'utf8')
             const snapshot = JSON.parse(rawSnapshot) as Record<string, unknown>
@@ -7811,12 +7887,22 @@ export class NodeCliRunner {
                 ...res,
                 data: {
                   ...(res.data ?? {}),
-                  ...snapshot
+                  ...snapshot,
+                  incremental: usedIncremental
                 }
               }
             }
           } catch {
             // Keep stdout summary if snapshot file wasn't written (e.g. mocked executor in tests)
+          }
+          if (res.data && typeof res.data === 'object') {
+            return {
+              ...res,
+              data: {
+                ...res.data,
+                incremental: usedIncremental
+              }
+            }
           }
         }
         return res
@@ -7828,22 +7914,55 @@ export class NodeCliRunner {
     const tagCsv = joinCsvFilterValues(params.tag, params.tags)
     const contactCsv = joinCsvFilterValues(params.contact, params.contacts)
     const chatStatusCsv = joinCsvFilterValues(undefined, params.chatStatus)
-    const args = ['inbox']
+    const baseArgs = ['inbox']
+    let usedIncremental = false
     if (platform === 'zhilian') {
-      if (params.tab?.trim()) args.push('--tab', params.tab.trim())
-      if (tagCsv) args.push('--tag', tagCsv)
-      if (params.customLabel?.trim()) args.push('--custom-label', params.customLabel.trim())
-      if (params.jobId?.trim()) args.push('--job-id', params.jobId.trim())
-      if (contactCsv) args.push('--contact', contactCsv)
-      if (params.messageTime?.trim()) args.push('--message-time', params.messageTime.trim())
-      if (chatStatusCsv) args.push('--chat-status', chatStatusCsv)
-      if (params.before?.trim()) args.push('--before', params.before.trim())
+      if (params.tab?.trim()) baseArgs.push('--tab', params.tab.trim())
+      if (tagCsv) baseArgs.push('--tag', tagCsv)
+      if (params.customLabel?.trim()) baseArgs.push('--custom-label', params.customLabel.trim())
+      if (params.jobId?.trim()) baseArgs.push('--job-id', params.jobId.trim())
+      if (contactCsv) baseArgs.push('--contact', contactCsv)
+      if (params.messageTime?.trim()) baseArgs.push('--message-time', params.messageTime.trim())
+      if (chatStatusCsv) baseArgs.push('--chat-status', chatStatusCsv)
+      if (params.before?.trim()) baseArgs.push('--before', params.before.trim())
+      usedIncremental =
+        params.full === true
+          ? false
+          : params.incremental === true
+            ? true
+            : params.incremental === false
+              ? false
+              : await this.hasFreshInboxBaseline('zhilian', params.workspaceDir)
     }
+    const args = usedIncremental ? [...baseArgs, '--incremental'] : baseArgs
     // Note: `liepin` and `51job` `inbox` are `available: false` and reject `--job-id` before returning CAPABILITY_UNAVAILABLE.
-    return this.runChannelCommand<Record<string, unknown>>(platform, args, {
+    let res = await this.runChannelCommand<Record<string, unknown>>(platform, args, {
       workspaceDir: params.workspaceDir,
       timeoutMs: this.resolvePlatformTimeoutMs(platform, 180_000)
     })
+    if (platform === 'zhilian' && usedIncremental && this.isIncrementalFlagUnsupportedError(res)) {
+      usedIncremental = false
+      res = await this.runChannelCommand<Record<string, unknown>>('zhilian', baseArgs, {
+        workspaceDir: params.workspaceDir,
+        timeoutMs: this.resolvePlatformTimeoutMs('zhilian', 180_000)
+      })
+    }
+    if (platform === 'zhilian' && res.ok) {
+      this.lastInboxBaselineAt.set(
+        this.scopedCacheKey('zhilian', params.workspaceDir ?? this.hrWorkspace),
+        Date.now()
+      )
+      if (res.data && typeof res.data === 'object') {
+        return {
+          ...res,
+          data: {
+            ...res.data,
+            incremental: usedIncremental
+          }
+        }
+      }
+    }
+    return res
   }
 
   async channelConversationsSchema(
@@ -9341,6 +9460,8 @@ export class NodeCliRunner {
           : budget.maxTimeoutMs
       const effectiveGracefulKillMs = options.gracefulKillMs ?? this.gracefulKillMs
 
+      this.activeCliCounts.set(platform, (this.activeCliCounts.get(platform) ?? 0) + 1)
+      this.lastCliActivityAt.set(platform, Date.now())
       try {
         const res = await this.executor({
           binary: resolvedNodeBin,
@@ -9448,6 +9569,10 @@ export class NodeCliRunner {
         })
         return errResult
       } finally {
+        const nextCount = Math.max(0, (this.activeCliCounts.get(platform) ?? 1) - 1)
+        if (nextCount === 0) this.activeCliCounts.delete(platform)
+        else this.activeCliCounts.set(platform, nextCount)
+        this.lastCliActivityAt.set(platform, Date.now())
         if (this.activeAbortControllers.get(slotKey) === abortController) {
           this.activeAbortControllers.delete(slotKey)
         }

@@ -52,7 +52,18 @@ import { extractLocalAttachmentText } from './services/attachment-text-extractor
 import { AutoZhiyuPushService } from './services/auto-zhiyu-push-service.js'
 import { CaptureBatchStore } from './services/capture-batch-store.js'
 import type { ChannelSessionCoordinator } from './services/channel-coordinator.js'
+import {
+  evaluateAttachmentsPreGuard,
+  inspectLocalCandidateLedger,
+  projectCompactInboxOutput,
+  projectCompactSourcingOutput
+} from './services/compact-card-projector.js'
 import type { ConfigStore } from './services/config-store.js'
+import type { RoundHygieneSupervisor } from './services/round-hygiene-supervisor.js'
+import {
+  RoundProgressTracker,
+  type RoundProgressSnapshot
+} from './services/round-progress-tracker.js'
 import {
   extractLiveJobMetadata,
   extractLivePlatformJobs,
@@ -158,6 +169,8 @@ export interface RecruitingToolsDependencies {
   zhiyuClient?: ZhiyuClient
   zhiyuPushService?: ZhiyuPushService
   autoZhiyuPushService?: AutoZhiyuPushService
+  roundProgressTracker?: RoundProgressTracker
+  roundHygieneSupervisor?: RoundHygieneSupervisor
 }
 
 const optionalAccountField = z.string().trim().min(1).max(80).optional()
@@ -526,7 +539,8 @@ export const liepinCursorsInputSchema = z
 
 export const channelWhoamiInputSchema = z.object({
   platform: platformIdSchema,
-  account: optionalAccountField
+  account: optionalAccountField,
+  forceFresh: z.boolean().optional()
 })
 
 export const channelJobsInputSchema = z.object({
@@ -613,7 +627,8 @@ export const channelAttachmentsInputSchema = z.object({
   maxPages: z.number().int().min(1).max(100).optional(),
   input: optionalJsonObjectField,
   downloadInput: optionalJsonObjectField,
-  executeDownload: z.boolean().optional().default(false)
+  executeDownload: z.boolean().optional().default(false),
+  force: z.boolean().optional()
 })
 
 export const channelCursorsInputSchema = z.object({
@@ -655,7 +670,9 @@ export const channelInboxInputSchema = z.object({
   chatStatus: z.array(z.string().trim().min(1)).min(1).optional(),
   before: z.string().trim().min(1).optional(),
   input: optionalJsonObjectField,
-  resume: z.boolean().optional()
+  resume: z.boolean().optional(),
+  incremental: z.boolean().optional(),
+  full: z.boolean().optional()
 })
 
 export const channelConversationsInputSchema = z.object({
@@ -846,6 +863,8 @@ export interface SaveReviewToolResult {
     downgradedUids: string[]
   }
   autoPushResults?: AutoPushAttemptResult[]
+  roundProgress?: RoundProgressSnapshot
+  progressBanner?: string
 }
 
 export interface InvokeToolOptions extends EvaluatePreExecuteGuardOptions {
@@ -1942,6 +1961,16 @@ export function createRecruitingToolRegistry(
         })
       : undefined)
 
+  const roundProgressTracker =
+    deps.roundProgressTracker ??
+    new RoundProgressTracker({ workbenchDir: configStore.getWorkbenchDir() })
+  const roundHygieneSupervisor = deps.roundHygieneSupervisor
+  const recentInboxActivityBySlot = new Map<
+    string,
+    Map<string, { unreadCount: number; lastMsgTime?: string; observedAt: number }>
+  >()
+  const lastAttachmentCheckedBySlot = new Map<string, Map<string, number>>()
+
   const ALL_PLATFORMS_ORDER: readonly PlatformId[] = ['liepin', 'boss', 'zhilian', '51job']
 
   const buildPlatformSlotViews = async (
@@ -2178,6 +2207,11 @@ export function createRecruitingToolRegistry(
         byPlatform[plat] = views
         slots.push(...views)
       }
+      const activeSchedules = roundHygieneSupervisor
+        ? (await roundHygieneSupervisor.listActiveRecruitingSchedules().catch(() => [])).filter(
+            (s) => !input.platform || s.platform === input.platform
+          )
+        : []
       return {
         ok: true,
         byPlatform,
@@ -2193,7 +2227,8 @@ export function createRecruitingToolRegistry(
           hasHold: s.hasHold,
           syncedJobCount: s.syncedJobCount ?? 0
         })),
-        count: slots.length
+        count: slots.length,
+        activeSchedules
       }
     }
   }
@@ -2706,7 +2741,17 @@ export function createRecruitingToolRegistry(
             totalStrippedQuotes: grounding.totalStrippedQuotes,
             downgradedUids: grounding.downgradedUids
           },
-          ...(autoPushResults.length > 0 ? { autoPushResults } : {})
+          ...(autoPushResults.length > 0 ? { autoPushResults } : {}),
+          ...(() => {
+            const invokeOpts = ambientInvokeToolOptions.getStore()
+            const prog = roundProgressTracker.recordEvent(
+              input.platform,
+              'default',
+              invokeOpts?.sessionId ?? 'default',
+              { kind: 'review_saved', count: input.candidates.length }
+            )
+            return { roundProgress: prog, progressBanner: prog.progressBanner }
+          })()
         }
       } finally {
         activity?.finishIfEphemeral()
@@ -2806,11 +2851,25 @@ export function createRecruitingToolRegistry(
         account: input.account,
         isWriteAction: false
       })
+      if (input.forceFresh !== true) {
+        const preCached = coordinator.getFreshWhoamiCache(resolved.slotKey)
+        if (preCached) {
+          return formatAccountCliToolResult(preCached, resolved)
+        }
+      }
       const { result } = await runForResolvedAccount(
         'recruit_channel_whoami',
         input as unknown as Record<string, unknown>,
         resolved,
-        () => cliRunner.channelWhoami(input.platform)
+        async () => {
+          if (input.forceFresh !== true) {
+            const cached = coordinator.getFreshWhoamiCache(resolved.slotKey)
+            if (cached) return cached
+          }
+          const live = await cliRunner.channelWhoami(input.platform)
+          coordinator.recordFreshWhoamiResult(resolved.slotKey, live)
+          return live
+        }
       )
       return formatAccountCliToolResult(result, resolved)
     }
@@ -2895,6 +2954,9 @@ export function createRecruitingToolRegistry(
             candidateRef: input.candidateRef
           })
       )
+      if (result.ok) {
+        coordinator.recordQuotaSummary(resolved.slotKey, result)
+      }
       return formatAccountCliToolResult(result, resolved)
     }
   }
@@ -2966,7 +3028,43 @@ export function createRecruitingToolRegistry(
               jobTitle: discoveredTitle
             })
           }
-          return formatAccountCliToolResult({ ...result, data: enrichedData }, resolved)
+          const rawObj = asPlainObject(enrichedData) ?? {}
+          const ledgerIndex = await inspectLocalCandidateLedger(
+            input.platform,
+            resolved.slot.workspaceDir,
+            effectiveTalentPoolStore,
+            resolved.accountId
+          )
+          const compact = await projectCompactSourcingOutput({
+            platform: input.platform,
+            mode: 'recommend',
+            rawData: rawObj,
+            workspaceDir: resolved.slot.workspaceDir,
+            ledgerIndex
+          })
+          const invokeOpts = ambientInvokeToolOptions.getStore()
+          const roundProgress = roundProgressTracker.recordEvent(
+            input.platform,
+            resolved.accountId,
+            invokeOpts?.sessionId ?? 'default',
+            {
+              kind: 'sourcing_page',
+              streamKey: `recommend:${input.jobId}`,
+              freshCards: compact.freshCount,
+              exhausted: compact.hardExhausted === true
+            }
+          )
+          return formatAccountCliToolResult(
+            {
+              ...result,
+              data: {
+                ...compact,
+                roundProgress,
+                progressBanner: roundProgress.progressBanner
+              }
+            },
+            resolved
+          )
         }
         return formatAccountCliToolResult(result, resolved)
       } finally {
@@ -3044,7 +3142,43 @@ export function createRecruitingToolRegistry(
               jobTitle: discoveredTitle
             })
           }
-          return formatAccountCliToolResult({ ...result, data: enrichedData }, resolved)
+          const rawObj = asPlainObject(enrichedData) ?? {}
+          const ledgerIndex = await inspectLocalCandidateLedger(
+            input.platform,
+            resolved.slot.workspaceDir,
+            effectiveTalentPoolStore,
+            resolved.accountId
+          )
+          const compact = await projectCompactSourcingOutput({
+            platform: input.platform,
+            mode: 'search',
+            rawData: rawObj,
+            workspaceDir: resolved.slot.workspaceDir,
+            ledgerIndex
+          })
+          const invokeOpts = ambientInvokeToolOptions.getStore()
+          const roundProgress = roundProgressTracker.recordEvent(
+            input.platform,
+            resolved.accountId,
+            invokeOpts?.sessionId ?? 'default',
+            {
+              kind: 'sourcing_page',
+              streamKey: `search:${input.jobId ?? ''}:${input.keyword ?? ''}`,
+              freshCards: compact.freshCount,
+              exhausted: compact.hardExhausted === true
+            }
+          )
+          return formatAccountCliToolResult(
+            {
+              ...result,
+              data: {
+                ...compact,
+                roundProgress,
+                progressBanner: roundProgress.progressBanner
+              }
+            },
+            resolved
+          )
         }
         return formatAccountCliToolResult(result, resolved)
       } finally {
@@ -3274,7 +3408,22 @@ export function createRecruitingToolRegistry(
                     : {})
                 }
               : normalizedData
-          return formatAccountCliToolResult({ ...result, data: enriched }, resolved)
+          const invokeOpts = ambientInvokeToolOptions.getStore()
+          const roundProgress = roundProgressTracker.recordEvent(
+            input.platform,
+            resolved.accountId,
+            invokeOpts?.sessionId ?? 'default',
+            { kind: 'resume_read' }
+          )
+          const enrichedWithProgress =
+            enriched && typeof enriched === 'object' && !Array.isArray(enriched)
+              ? {
+                  ...(enriched as Record<string, unknown>),
+                  roundProgress,
+                  progressBanner: roundProgress.progressBanner
+                }
+              : enriched
+          return formatAccountCliToolResult({ ...result, data: enrichedWithProgress }, resolved)
         }
         return formatAccountCliToolResult(result, resolved)
       } finally {
@@ -3288,7 +3437,7 @@ export function createRecruitingToolRegistry(
   > = {
     name: 'recruit_channel_attachments',
     description:
-      '跨平台只读查询候选人本人附件原件元数据或会话列表（支持 liepin / boss / zhilian / 51job 与可选 account 参数；mode="attachments" 查附件元数据，mode="conversations" 查会话列表，严禁扣点索要附件）。',
+      '跨平台只读查询候选人本人附件原件元数据或会话列表（支持 liepin / boss / zhilian / 51job 与可选 account 参数；mode="attachments" 仅限已建会话或有新来信候选人，严禁对未打招呼陌生人轮询，内置零网络门禁自动拦截，传 force=true 可强查；mode="conversations" 查会话列表，严禁扣点索要附件）。',
     readOnly: true,
     inputSchema: channelAttachmentsInputSchema,
     execute: async (input) => {
@@ -3304,6 +3453,82 @@ export function createRecruitingToolRegistry(
         ],
         isWriteAction: false
       })
+      const targetUidHint =
+        input.uid ??
+        readFirstNonEmptyString(input.input, ['uid', 'userId', 'geekId']) ??
+        null
+      const targetRefHint =
+        input.candidateRef ??
+        readFirstNonEmptyString(input.input, ['candidateRef', 'securityId', 'resumeNumber']) ??
+        null
+
+      // Item #306: Zero-HTTP pre-guard for attachments mode (blocks blind polling on un-greeted or unchanged chats)
+      if (input.mode !== 'conversations' && input.force !== true) {
+        const ledgerIndex = await inspectLocalCandidateLedger(
+          input.platform,
+          resolved.slot.workspaceDir,
+          effectiveTalentPoolStore,
+          resolved.accountId
+        )
+        const slotInbox = recentInboxActivityBySlot.get(resolved.slotKey)
+        const slotChecked = lastAttachmentCheckedBySlot.get(resolved.slotKey)
+        const canonical = ledgerIndex.resolveCanonicalUid(targetUidHint, targetRefHint)
+        const lastCheckedAtMs =
+          (canonical ? slotChecked?.get(canonical) : undefined) ??
+          (targetUidHint ? slotChecked?.get(targetUidHint) : undefined) ??
+          (targetRefHint ? slotChecked?.get(targetRefHint) : undefined) ??
+          null
+        const guard = evaluateAttachmentsPreGuard({
+          platform: input.platform,
+          uid: targetUidHint,
+          candidateRef: targetRefHint,
+          ledgerIndex,
+          recentInboxActivity: slotInbox,
+          lastCheckedAtMs,
+          force: input.force
+        })
+        if (!guard.allowed) {
+          const invokeOpts = ambientInvokeToolOptions.getStore()
+          const roundProgress = roundProgressTracker.recordEvent(
+            input.platform,
+            resolved.accountId,
+            invokeOpts?.sessionId ?? 'default',
+            { kind: 'invalid_attach_blocked' }
+          )
+          return formatAccountCliToolResult(
+            {
+              ok: true,
+              exitCode: 0,
+              category: 'success',
+              data: {
+                platform: input.platform,
+                skippedByGuard: true,
+                code: guard.code,
+                attachments: [],
+                message: guard.message,
+                roundProgress,
+                progressBanner: roundProgress.progressBanner
+              },
+              errorCode: null,
+              errorMessage: null,
+              rawStdout: '',
+              rawStderr: '',
+              signal: {
+                exitCode: 0,
+                category: 'success',
+                kind: 'none',
+                isRiskBlocked: false,
+                isAuthLost: false,
+                code: guard.code ?? 'OK',
+                chineseReason: guard.message ?? '零网络门禁跳过'
+              },
+              durationMs: 0
+            },
+            resolved
+          )
+        }
+      }
+
       const displayLabel = resolved.accountName || resolved.label
       const activity = captureBatchStore?.beginSourcingActivity({
         platform: input.platform,
@@ -3336,6 +3561,16 @@ export function createRecruitingToolRegistry(
             })
         )
         if (result.ok && result.data) {
+          if (input.mode !== 'conversations') {
+            let slotChecked = lastAttachmentCheckedBySlot.get(resolved.slotKey)
+            if (!slotChecked) {
+              slotChecked = new Map<string, number>()
+              lastAttachmentCheckedBySlot.set(resolved.slotKey, slotChecked)
+            }
+            const checkedNow = Date.now()
+            if (targetUidHint) slotChecked.set(targetUidHint, checkedNow)
+            if (targetRefHint) slotChecked.set(targetRefHint, checkedNow)
+          }
           const normalizedData = normalizePlatformCandidatePayload(input.platform, result.data, {
             candidateRef: input.candidateRef ?? null,
             uid: input.uid ?? null
@@ -3419,7 +3654,9 @@ export function createRecruitingToolRegistry(
               chatStatus: input.chatStatus,
               before: input.before,
               input: input.input,
-              resume: input.resume
+              resume: input.resume,
+              incremental: input.incremental,
+              full: input.full
             })
         )
         if (result.ok && result.data) {
@@ -3434,7 +3671,35 @@ export function createRecruitingToolRegistry(
               jobTitle: extractJobTitleHint(input.input)
             }
           )
-          return formatAccountCliToolResult({ ...result, data: normalizedData }, resolved)
+          const rawObj = asPlainObject(normalizedData) ?? {}
+          const ledgerIndex = await inspectLocalCandidateLedger(
+            input.platform,
+            resolved.slot.workspaceDir,
+            effectiveTalentPoolStore,
+            resolved.accountId
+          )
+          const compactInbox = await projectCompactInboxOutput({
+            platform: input.platform,
+            rawData: rawObj,
+            workspaceDir: resolved.slot.workspaceDir,
+            ledgerIndex
+          })
+          let slotInbox = recentInboxActivityBySlot.get(resolved.slotKey)
+          if (!slotInbox) {
+            slotInbox = new Map()
+            recentInboxActivityBySlot.set(resolved.slotKey, slotInbox)
+          }
+          const observedAt = Date.now()
+          for (const item of compactInbox.items) {
+            const meta = {
+              unreadCount: item.unreadCount ?? 0,
+              lastMsgTime: item.lastMsgTime,
+              observedAt
+            }
+            if (item.uid) slotInbox.set(item.uid, meta)
+            if (item.candidateRef) slotInbox.set(item.candidateRef, meta)
+          }
+          return formatAccountCliToolResult({ ...result, data: compactInbox }, resolved)
         }
         return formatAccountCliToolResult(result, resolved)
       } finally {
@@ -4535,8 +4800,8 @@ export function createRecruitingToolRegistry(
         // Trigger 3: If candidate already has a verified original attachment archived after `enabledAt`,
         // greeting confirms positive AI screening -> evaluate deterministic auto-push.
         let greetAutoPushResult: AutoPushAttemptResult | null = null
+        const greetInvokeOpts = ambientInvokeToolOptions.getStore()
         if (autoZhiyuPushService && targetUid && greetedEntry?.attachmentVerified) {
-          const invokeOpts = ambientInvokeToolOptions.getStore()
           greetAutoPushResult = await autoZhiyuPushService
             .maybeAutoPushCandidate({
               platform: input.platform,
@@ -4546,8 +4811,8 @@ export function createRecruitingToolRegistry(
               jobKey: resolvedGreetJobKey,
               jobTitle: resolvedGreetJobTitle,
               trigger: 'candidate_greeted',
-              sessionId: invokeOpts?.sessionId ?? null,
-              forbiddenSession: invokeOpts?.forbiddenAutoPushSession
+              sessionId: greetInvokeOpts?.sessionId ?? null,
+              forbiddenSession: greetInvokeOpts?.forbiddenAutoPushSession
             })
             .catch(() => null)
         }
@@ -4555,22 +4820,30 @@ export function createRecruitingToolRegistry(
           greetAutoPushResult &&
             (greetAutoPushResult.attempted || greetAutoPushResult.doNotCallZhiyuPushAgain)
         )
-        if (includeGreetAutoPush || zhilianGreetExport) {
-          const baseObj = asPlainObject(result.data)
-          const enrichedGreetData =
-            baseObj !== null
-              ? {
-                  ...baseObj,
-                  ...(zhilianGreetExport ? { onlineResumeExportHydration: zhilianGreetExport } : {}),
-                  ...(includeGreetAutoPush ? { autoPushResult: greetAutoPushResult } : {})
-                }
-              : {
-                  result: result.data,
-                  ...(zhilianGreetExport ? { onlineResumeExportHydration: zhilianGreetExport } : {}),
-                  ...(includeGreetAutoPush ? { autoPushResult: greetAutoPushResult } : {})
-                }
-          return formatAccountCliToolResult({ ...result, data: enrichedGreetData }, resolved)
-        }
+        const roundProgress = roundProgressTracker.recordEvent(
+          input.platform,
+          resolved.accountId,
+          greetInvokeOpts?.sessionId ?? 'default',
+          { kind: 'greet_succeeded' }
+        )
+        const baseObj = asPlainObject(result.data)
+        const enrichedGreetData =
+          baseObj !== null
+            ? {
+                ...baseObj,
+                ...(zhilianGreetExport ? { onlineResumeExportHydration: zhilianGreetExport } : {}),
+                ...(includeGreetAutoPush ? { autoPushResult: greetAutoPushResult } : {}),
+                roundProgress,
+                progressBanner: roundProgress.progressBanner
+              }
+            : {
+                result: result.data,
+                ...(zhilianGreetExport ? { onlineResumeExportHydration: zhilianGreetExport } : {}),
+                ...(includeGreetAutoPush ? { autoPushResult: greetAutoPushResult } : {}),
+                roundProgress,
+                progressBanner: roundProgress.progressBanner
+              }
+        return formatAccountCliToolResult({ ...result, data: enrichedGreetData }, resolved)
       }
       return formatAccountCliToolResult(result, resolved)
       } finally {

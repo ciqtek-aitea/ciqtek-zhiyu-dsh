@@ -99,6 +99,9 @@ export const RISK_BLOCKING_HOLD_CODES = new Set([
 
 export const DEFAULT_HANDOVER_COOLDOWN_MIN_MS = 5_000
 export const DEFAULT_HANDOVER_COOLDOWN_MAX_MS = 10_000
+export const DEFAULT_WEBVIEW_ACTIVE_WINDOW_MS = 15_000
+export const DEFAULT_WHOAMI_CACHE_TTL_MS = 120_000
+export const DEFAULT_QUOTA_STALE_TTL_MS = 30 * 60_000
 export const DEFAULT_POST_CLEAR_COOLDOWN_MIN_MS = 15_000
 export const DEFAULT_POST_CLEAR_COOLDOWN_MAX_MS = 30_000
 
@@ -1401,6 +1404,12 @@ export class ChannelSessionCoordinator {
   private readonly sleepFn: (ms: number) => Promise<void>
   private readonly slotHandoverCooldownUntil = new Map<ChannelSlotKey, number>()
   private readonly slotPostClearCooldownUntil = new Map<ChannelSlotKey, number>()
+  private readonly lastWebviewActivityAt = new Map<ChannelSlotKey, number>()
+  private readonly freshWhoamiCache = new Map<
+    ChannelSlotKey,
+    { at: number; result: CliExecutionResult<LiepinWhoamiData> }
+  >()
+  private readonly lastQuotaFetchedAt = new Map<ChannelSlotKey, number>()
   private readonly now: () => number
   private readonly isPidAlive: (pid: number) => boolean
   private readonly inFlightWhoamiProbe = new Map<
@@ -2024,7 +2033,98 @@ export class ChannelSessionCoordinator {
     throw err
   }
 
+  /** Records embedded WebView navigation/interaction activity so smart handover cooldown knows whether WebView sockets are warm. */
+  recordWebviewActivity(target: ChannelTarget, accountId?: string, atMs?: number): void {
+    const { slotKey } = this.resolveSlotTarget(target, accountId)
+    this.lastWebviewActivityAt.set(slotKey, atMs ?? this.now())
+  }
+
+  /** Returns the last recorded WebView activity timestamp (epoch ms) for a slot, or null if idle/unseen. */
+  getLastWebviewActivityAt(target: ChannelTarget, accountId?: string): number | null {
+    const { slotKey } = this.resolveSlotTarget(target, accountId)
+    return this.lastWebviewActivityAt.get(slotKey) ?? null
+  }
+
+  /** Returns whether the embedded WebView had activity within the smart handover window (15s). */
+  isWebviewRecentlyActive(
+    target: ChannelTarget,
+    accountId?: string,
+    windowMs = DEFAULT_WEBVIEW_ACTIVE_WINDOW_MS
+  ): boolean {
+    const { slotKey } = this.resolveSlotTarget(target, accountId)
+    const last = this.lastWebviewActivityAt.get(slotKey)
+    if (last === undefined) return false
+    return this.now() - last < windowMs
+  }
+
+  /**
+   * Returns a cached fresh `whoami` result verified during `enterAiMode` (or recent probe) when the
+   * slot is actively in `ai_running` with no risk/auth intervention, avoiding duplicate `whoami` spawns.
+   */
+  getFreshWhoamiCache(
+    target: ChannelTarget,
+    ttlMs = DEFAULT_WHOAMI_CACHE_TTL_MS,
+    accountId?: string
+  ): CliExecutionResult<LiepinWhoamiData> | null {
+    const { slotKey } = this.resolveSlotTarget(target, accountId)
+    const status = this.getStatus(slotKey)
+    if (status.state !== 'ai_running' && status.state !== 'human_gui') return null
+    if (status.interventionKind || status.interventionCode) return null
+    const cached = this.freshWhoamiCache.get(slotKey)
+    if (!cached) return null
+    if (this.now() - cached.at > ttlMs) {
+      this.freshWhoamiCache.delete(slotKey)
+      return null
+    }
+    if (
+      !cached.result.ok ||
+      cached.result.signal.isRiskBlocked ||
+      cached.result.signal.isAuthLost
+    ) {
+      this.freshWhoamiCache.delete(slotKey)
+      return null
+    }
+    const cachedData =
+      cached.result.data && typeof cached.result.data === 'object'
+        ? ({ ...cached.result.data, cachedByCoordinator: true } as LiepinWhoamiData)
+        : cached.result.data
+    return { ...cached.result, data: cachedData, durationMs: 0 }
+  }
+
+  /** Records a fresh verified `whoami` result in the per-slot short-TTL cache. */
+  recordFreshWhoamiResult(
+    target: ChannelTarget,
+    result: CliExecutionResult<LiepinWhoamiData>,
+    accountId?: string
+  ): void {
+    const { slotKey } = this.resolveSlotTarget(target, accountId)
+    if (!result.ok || result.signal.isRiskBlocked || result.signal.isAuthLost) {
+      this.freshWhoamiCache.delete(slotKey)
+      return
+    }
+    this.freshWhoamiCache.set(slotKey, { at: this.now(), result })
+  }
+
+  /** Updates cached quota summary & freshness timestamp (e.g. after explicit `recruit_channel_quota`). */
+  recordQuotaSummary(
+    target: ChannelTarget,
+    quotaRes: CliExecutionResult<LiepinQuotaData>,
+    accountId?: string
+  ): void {
+    const { slotKey } = this.resolveSlotTarget(target, accountId)
+    if (quotaRes.ok) {
+      this.lastQuotaFetchedAt.set(slotKey, this.now())
+    }
+    const summary = buildQuotaSummary(quotaRes)
+    if (!summary) return
+    this.transition(slotKey, { quotaSummary: summary })
+  }
+
   private armHandoverCooldown(slotKey: ChannelSlotKey): string | null {
+    if (!this.isWebviewRecentlyActive(slotKey)) {
+      this.slotHandoverCooldownUntil.delete(slotKey)
+      return null
+    }
     const delayMs = pickRandomInRangeMs(this.handoverCooldownRangeMs)
     if (delayMs <= 0) {
       this.slotHandoverCooldownUntil.delete(slotKey)
@@ -3120,6 +3220,7 @@ export class ChannelSessionCoordinator {
     this.assertPlatformEnabled(platform)
     this.assertNotLockedByAiSession(slotKey)
     this.lastSnapshots.set(slotKey, snapshot)
+    this.recordWebviewActivity(slotKey)
     return this.syncFromBrowserInHumanMode(platform, snapshot, slotId, options)
   }
 
@@ -3518,6 +3619,9 @@ export class ChannelSessionCoordinator {
           const latest = this.getStatus(slotKey)
           if (isChannelLockedStatus(latest) || this.isSlotActivelyLockedOrExecuting(slotKey)) return
           if (latest.lastSyncedAt !== syncedAt) return
+          if (quotaRes.ok) {
+            this.lastQuotaFetchedAt.set(slotKey, this.now())
+          }
           const summary = buildQuotaSummary(quotaRes)
           if (!summary) return
           this.transition(slotKey, { quotaSummary: summary })
@@ -3791,6 +3895,7 @@ export class ChannelSessionCoordinator {
         throw createCodedError(warning.code, warning.message)
       }
       this.lastWhoamiTransportFailureAt.delete(slotKey)
+      this.recordFreshWhoamiResult(slotKey, whoamiRes)
 
       const whoamiIdentity = extractWhoamiIdentity(whoamiRes.data ?? {})
 
@@ -3829,15 +3934,18 @@ export class ChannelSessionCoordinator {
         }
       }
     }
-      const quotaRes =
-        wsReady?.accountBound === false ? null : await client.quota().catch(() => null)
+      const lastQuotaAt = this.lastQuotaFetchedAt.get(slotKey)
+      const quotaIsStale =
+        !current.quotaSummary ||
+        lastQuotaAt === undefined ||
+        this.now() - lastQuotaAt >= DEFAULT_QUOTA_STALE_TTL_MS
 
-      return this.transition(slotKey, {
+      const nextStatus = this.transition(slotKey, {
         state: 'ai_running',
         accountName: whoamiIdentity.accountName ?? current.accountName ?? `${label}账号`,
         accountId: whoamiIdentity.accountId ?? current.accountId,
         companyName: whoamiIdentity.companyName ?? current.companyName,
-        quotaSummary: buildQuotaSummary(quotaRes) ?? current.quotaSummary,
+        quotaSummary: current.quotaSummary,
         lastSyncedAt: syncedAt,
         aiStartedAt: new Date().toISOString(),
         activeToolName: options.activeToolName ?? null,
@@ -3850,6 +3958,30 @@ export class ChannelSessionCoordinator {
         officialViewLocked: true,
         protocolAllowed: true
       })
+
+      // Item #306: Never block enterAiMode on synchronous quota() (saves ~22.5s on BOSS).
+      // Only refresh quota lazily in background when stale (>30m) and no CLI mutex is held.
+      if (wsReady?.accountBound !== false && quotaIsStale && client.quota) {
+        const expectedSync = syncedAt
+        void Promise.resolve().then(async () => {
+          if ((this.platformMutexCounts.get(slotKey) ?? 0) > 0) return
+          const latest = this.getStatus(slotKey)
+          if (latest.lastSyncedAt !== expectedSync) return
+          if (latest.state !== 'ai_running' || latest.interventionKind) return
+          const quotaRes = await client.quota().catch(() => null)
+          if (!quotaRes) return
+          if (quotaRes.ok) {
+            this.lastQuotaFetchedAt.set(slotKey, this.now())
+          }
+          const summary = buildQuotaSummary(quotaRes)
+          if (!summary) return
+          const after = this.getStatus(slotKey)
+          if (after.lastSyncedAt !== expectedSync) return
+          this.transition(slotKey, { quotaSummary: summary })
+        })
+      }
+
+      return nextStatus
     }
 
     return this.transition(slotKey, {
@@ -4139,6 +4271,10 @@ export class ChannelSessionCoordinator {
     const nextLockMode: ChannelLockMode =
       options.manualTakeover === false ? 'idle' : 'manual_human_takeover'
     this.activeTaskByPlatform.delete(slotKey)
+    if (options.manualTakeover !== false) {
+      this.recordWebviewActivity(slotKey)
+      this.freshWhoamiCache.delete(slotKey)
+    }
 
     return this.transition(slotKey, {
       state: 'human_gui',
@@ -4201,6 +4337,7 @@ export class ChannelSessionCoordinator {
     const { platform, slotKey } = this.resolveSlotTarget(target, options.accountId)
     this.assertPlatformEnabled(platform)
     this.activeTaskByPlatform.delete(slotKey)
+    this.freshWhoamiCache.delete(slotKey)
     await this.pauseProtocolTools(slotKey, {
       abortAiTasks: options.abortAiTasks ?? true,
       reason: chineseReason

@@ -18,6 +18,7 @@ import {
   type CommandExecutor,
   type NodeCliRunner
 } from './node-cli-runner.js'
+import type { RoundProgressTracker } from './round-progress-tracker.js'
 import type { ZhiyuClient } from './zhiyu-client.js'
 
 const PLATFORM_DIAG_LABELS: Record<PlatformId, string> = {
@@ -35,6 +36,7 @@ export interface DiagnosticsDependencies {
   channelCoordinator: ChannelSessionCoordinator
   cliRunner?: NodeCliRunner
   executor?: CommandExecutor
+  roundProgressTracker?: RoundProgressTracker
 }
 
 async function detectRecruitingCli(
@@ -315,6 +317,18 @@ export async function runRecruitingDiagnostics(
     ...(liepinItem ? [liepinItem] : []),
     ...extraPlatformItems
   ]
+
+  if (deps.roundProgressTracker) {
+    const telem = await deps.roundProgressTracker.readRecentTelemetry(50).catch(() => null)
+    if (telem && telem.summary.totalRounds > 0) {
+      items.push({
+        id: 'round_efficiency_telemetry',
+        label: '寻聘轮次效率遥测',
+        status: 'pass',
+        summary: `近 ${telem.summary.totalRounds} 轮平均打招呼 ${telem.summary.avgGreetsPerRound} 人/轮 · 命中率 ${Math.round(telem.summary.avgHitRate * 100)}% · 平均耗时 ${telem.summary.avgWallSec}s · 零网络拦截无效查附件 ${telem.summary.totalInvalidAttachBlocked} 次`
+      })
+    }
+  }
 
   return {
     checkedAt: new Date().toISOString(),

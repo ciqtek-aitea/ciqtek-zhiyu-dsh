@@ -47,6 +47,14 @@ import {
   type CommandExecutor
 } from './services/node-cli-runner.js'
 import { RecruitingMobileBridge } from './services/recruiting-mobile-bridge.js'
+import {
+  RoundHygieneSupervisor,
+  type RoundHygieneSupervisorOptions
+} from './services/round-hygiene-supervisor.js'
+import {
+  RoundProgressTracker,
+  type RoundProgressTrackerOptions
+} from './services/round-progress-tracker.js'
 import { SecretStore, type SecretStoreOptions } from './services/secret-store.js'
 import { TalentPoolStore } from './services/talent-pool-store.js'
 import { ZhiyuClient } from './services/zhiyu-client.js'
@@ -84,6 +92,9 @@ export * from './services/channel-coordinator.js'
 export * from './services/zhiyu-client.js'
 export * from './services/zhiyu-push-service.js'
 export * from './services/diagnostics.js'
+export * from './services/compact-card-projector.js'
+export * from './services/round-progress-tracker.js'
+export * from './services/round-hygiene-supervisor.js'
 
 export interface CreateRecruitingHostPluginOptions {
   hrWorkspace?: string
@@ -118,6 +129,10 @@ export interface CreateRecruitingHostPluginOptions {
   blockerWatcherOptions?: Partial<Omit<SpecialistBlockerWatcherOptions, 'configStore'>>
   /** Optional overrides for `BotVisibilityReconciler` (e.g. custom botsJsonPath in tests). */
   botVisibilityOptions?: Partial<Omit<BotVisibilityReconcilerOptions, 'configStore'>>
+  /** Optional overrides for `RoundProgressTracker`. */
+  roundProgressOptions?: Partial<Omit<RoundProgressTrackerOptions, 'workbenchDir'>>
+  /** Optional overrides for `RoundHygieneSupervisor` (e.g. custom botsCacheDir/fetchImpl in tests). */
+  roundHygieneOptions?: Partial<Omit<RoundHygieneSupervisorOptions, 'coordinator'>>
   /** Optional handover cooldown override (`[minMs, maxMs]`, defaults to `[5000, 10000]` in production). */
   handoverCooldownRangeMs?: readonly [number, number]
   /** Optional post-clear risk-hold cooldown override (`[minMs, maxMs]`, defaults to `[15000, 30000]`). */
@@ -145,6 +160,8 @@ export interface RecruitingHostPlugin {
   readonly incidentReporter: IncidentReporter
   readonly blockerWatcher: SpecialistBlockerWatcher
   readonly botVisibilityReconciler: BotVisibilityReconciler
+  readonly roundProgressTracker: RoundProgressTracker
+  readonly roundHygieneSupervisor: RoundHygieneSupervisor
   readonly mobileBridge: RecruitingMobileBridge
   readonly coordinator: ChannelSessionCoordinator
   readonly zhiyuClient: ZhiyuClient
@@ -360,6 +377,19 @@ export function createRecruitingHostPlugin(
     timeoutMs: options.jobPromptGenerateTimeoutMs
   })
 
+  const roundProgressTracker = new RoundProgressTracker({
+    workbenchDir: configStore.getWorkbenchDir(),
+    ...(options.roundProgressOptions ?? {})
+  })
+  const roundHygieneSupervisor = new RoundHygieneSupervisor({
+    coordinator,
+    workbenchDir: configStore.getWorkbenchDir(),
+    fetchImpl: options.fetchImpl,
+    getLastCliActivityAt: (p) => cliRunner.getLastCliActivityAt(p),
+    getActiveCliCount: (p) => cliRunner.getActiveCliCount(p),
+    ...(options.roundHygieneOptions ?? {})
+  })
+
   const toolRegistry = createRecruitingToolRegistry({
     cliRunner,
     coordinator,
@@ -369,7 +399,9 @@ export function createRecruitingHostPlugin(
     jobPromptStore,
     zhiyuClient,
     zhiyuPushService,
-    autoZhiyuPushService
+    autoZhiyuPushService,
+    roundProgressTracker,
+    roundHygieneSupervisor
   })
 
   const httpRouter = createRecruitingHttpRouter({
@@ -390,6 +422,8 @@ export function createRecruitingHostPlugin(
     incidentReporter,
     blockerWatcher,
     botVisibilityReconciler,
+    roundProgressTracker,
+    roundHygieneSupervisor,
     diagnosticsExecutor: options.cliExecutor
   })
 
@@ -422,6 +456,8 @@ export function createRecruitingHostPlugin(
     incidentReporter,
     blockerWatcher,
     botVisibilityReconciler,
+    roundProgressTracker,
+    roundHygieneSupervisor,
     mobileBridge,
     coordinator,
     zhiyuClient,
@@ -437,9 +473,11 @@ export function createRecruitingHostPlugin(
         zhiyuClient,
         channelCoordinator: coordinator,
         cliRunner,
-        executor: options.cliExecutor
+        executor: options.cliExecutor,
+        roundProgressTracker
       }),
     dispose: () => {
+      roundHygieneSupervisor.dispose()
       blockerWatcher.dispose()
       incidentReporter.dispose()
       cliRunner.abortActive()
