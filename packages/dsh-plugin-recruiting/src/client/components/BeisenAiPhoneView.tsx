@@ -583,7 +583,7 @@ export function BeisenAiPhoneView({
                     </div>
 
                     {/* Line 3: 1-Line Conclusion Excerpt + Call Time */}
-                    <div className="mt-1.5 flex items-center justify-between gap-2 text-[11.5px]">
+                    <div className="mt-1.5 flex items-center justify-between gap-3 text-[11.5px]">
                       <span
                         className={`truncate ${
                           item.slotMismatch
@@ -626,9 +626,9 @@ export function BeisenAiPhoneView({
               {/* Identity Header + ONLY 2 High-Frequency Actions */}
               <header
                 data-testid="beisen-phone-detail-header"
-                className="flex flex-wrap items-start justify-between gap-4 border-b border-border-subtle pb-4"
+                className="flex flex-wrap items-start justify-between gap-x-4 gap-y-2.5 border-b border-border-subtle pb-4"
               >
-                <div className="min-w-0 space-y-1.5">
+                <div className="min-w-0 flex-1 space-y-1.5">
                   <div className="flex flex-wrap items-center gap-2.5">
                     <h2 className="text-[20px] font-semibold tracking-tight text-text-primary">
                       {selectedCall.candidateName}
@@ -650,21 +650,18 @@ export function BeisenAiPhoneView({
                     </span>
                   </div>
 
-                  <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1 text-[12px] text-text-secondary">
-                    <span>{selectedCall.jobTitle || '北森在档申请'}</span>
-                    <span className="text-border-strong">·</span>
+                  <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[12px] text-text-secondary">
+                    <span className="font-medium text-text-secondary">
+                      {selectedCall.jobTitle || '北森在档申请'}
+                    </span>
                     <span className="rounded bg-bg-inset px-1.5 py-0.5 text-[11px]">
                       {selectedCall.scenarioLabel}
                     </span>
                     {selectedCall.applyId && (
-                      <>
-                        <span className="text-border-strong">·</span>
-                        <span className="font-mono text-[11px] text-text-muted">
-                          applyId {shortApplyId(selectedCall.applyId)}
-                        </span>
-                      </>
+                      <span className="font-mono text-[11px] text-text-muted">
+                        applyId {shortApplyId(selectedCall.applyId)}
+                      </span>
                     )}
-                    <span className="text-border-strong">·</span>
                     <span className="inline-flex items-center gap-1 text-text-muted tabular-nums">
                       <Clock className="h-3 w-3" />
                       {formatCallShortTime(selectedCall.calledAt)}
@@ -794,7 +791,7 @@ export function BeisenAiPhoneView({
                         : 'border-status-success-border bg-status-success-bg'
                     }`}
                   >
-                    <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-2">
                       <div
                         className={`flex items-center gap-2 text-[13.5px] font-semibold ${
                           selectedCall.slotMismatch ? 'text-status-warning' : 'text-status-success'
@@ -817,7 +814,7 @@ export function BeisenAiPhoneView({
                       {selectedCall.pushedToBeisenAt && (
                         <span
                           data-testid="beisen-phone-notified-badge"
-                          className="inline-flex items-center gap-1 rounded-full bg-bg-canvas/80 px-2.5 py-0.5 text-[11px] font-medium text-status-success"
+                          className="inline-flex shrink-0 items-center gap-1 rounded-full bg-bg-canvas/80 px-2.5 py-0.5 text-[11px] font-medium text-status-success"
                         >
                           <CheckCircle2 className="h-3 w-3" />
                           已自动回读并推送至 @beisen
@@ -825,12 +822,18 @@ export function BeisenAiPhoneView({
                       )}
                     </div>
 
-                    <div className="mt-3 grid grid-cols-1 gap-3 sm:grid-cols-3">
+                    <div
+                      className={`mt-3.5 grid grid-cols-1 gap-3 ${
+                        selectedCall.scenario === 'self_reservation_call'
+                          ? 'sm:grid-cols-[1.5fr_0.8fr_1.1fr]'
+                          : 'sm:grid-cols-3'
+                      }`}
+                    >
                       {selectedCall.scenario === 'self_reservation_call' ? (
                         <>
                           <div>
                             <div className="text-[11px] text-text-muted">候选人选定时段</div>
-                            <div className="mt-0.5 text-[13px] font-semibold text-text-primary tabular-nums">
+                            <div className="mt-1 whitespace-nowrap text-[13px] font-semibold text-text-primary tabular-nums">
                               {selectedCall.selectedSlot || '详见下方 AI 通话摘要'}
                             </div>
                           </div>

@@ -5,6 +5,8 @@ import {
   Calendar,
   Check,
   CheckCircle2,
+  ChevronDown,
+  ChevronRight,
   Clock,
   Loader2,
   Lock,
@@ -222,6 +224,7 @@ export function BeisenAiPhoneDrawer({
   )
   const [mavensSelectedAnswers, setMavensSelectedAnswers] = useState<Record<string, string>>({})
   const [mavensReplyText, setMavensReplyText] = useState('')
+  const [rawPreviewExpanded, setRawPreviewExpanded] = useState(false)
   const [stepError, setStepError] = useState<string | null>(null)
   const [conflictExistingCall, setConflictExistingCall] =
     useState<BeisenPhoneActiveCallRef | null>(null)
@@ -241,6 +244,7 @@ export function BeisenAiPhoneDrawer({
       setStep(1)
       setPreviewResult(null)
       setMavensPrompt(null)
+      setRawPreviewExpanded(false)
       setStepError(null)
       setConflictExistingCall(null)
       setOutcomeUnknownResult(null)
@@ -1340,9 +1344,27 @@ export function BeisenAiPhoneDrawer({
                 </dl>
 
                 {previewResult?.confirmationCard && (
-                  <pre className="mt-3 max-h-[140px] overflow-y-auto rounded-md border border-border-subtle bg-bg-inset p-2.5 font-sans text-[11.5px] leading-relaxed whitespace-pre-wrap text-text-secondary">
-                    {previewResult.confirmationCard}
-                  </pre>
+                  <div className="mt-3 border-t border-border-subtle pt-2">
+                    <button
+                      type="button"
+                      data-testid="beisen-phone-confirm-raw-toggle"
+                      aria-expanded={rawPreviewExpanded}
+                      onClick={() => setRawPreviewExpanded((v) => !v)}
+                      className="inline-flex items-center gap-1 text-[11px] font-medium text-text-secondary hover:text-text-primary"
+                    >
+                      {rawPreviewExpanded ? (
+                        <ChevronDown className="h-3.5 w-3.5" />
+                      ) : (
+                        <ChevronRight className="h-3.5 w-3.5" />
+                      )}
+                      <span>{rawPreviewExpanded ? '收起确认卡原文' : '查看确认卡原文'}</span>
+                    </button>
+                    {rawPreviewExpanded && (
+                      <pre className="mt-2 max-h-[120px] overflow-y-auto rounded-md border border-border-subtle bg-bg-inset p-2.5 font-sans text-[11.5px] leading-relaxed whitespace-pre-wrap text-text-secondary">
+                        {previewResult.confirmationCard}
+                      </pre>
+                    )}
+                  </div>
                 )}
               </div>
 

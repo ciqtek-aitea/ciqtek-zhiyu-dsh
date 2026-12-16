@@ -66,6 +66,11 @@ export interface BeisenBrowserTabProps {
   initialStatus?: BeisenPersonalWebStatus | null
   initialSubView?: 'web' | 'phone'
   initialPhoneCallingCount?: number
+  initialWebCandidateHint?: {
+    candidateName: string
+    applyId: string | null
+    jobTitle: string | null
+  } | null
   onBeisenStatusChanged?: (payload: BeisenStatusSsePayload) => void
   headerAction?: ReactNode
 }
@@ -406,6 +411,7 @@ export function BeisenBrowserTab({
   initialStatus = null,
   initialSubView = 'web',
   initialPhoneCallingCount = 0,
+  initialWebCandidateHint = null,
   onBeisenStatusChanged,
   headerAction
 }: BeisenBrowserTabProps) {
@@ -417,7 +423,7 @@ export function BeisenBrowserTab({
     candidateName: string
     applyId: string | null
     jobTitle: string | null
-  } | null>(null)
+  } | null>(initialWebCandidateHint)
   const [copiedApplyId, setCopiedApplyId] = useState(false)
   const [personalWeb, setPersonalWeb] = useState<BeisenPersonalWebStatus | null>(initialStatus)
   const [openApiConfigured, setOpenApiConfigured] = useState<boolean>(false)
@@ -799,7 +805,9 @@ export function BeisenBrowserTab({
       {/* Top Identity Header & One-Way Sync / Relogin Actions */}
       <div
         data-window-drag="true"
-        className="flex min-h-[36px] shrink-0 flex-wrap items-center justify-between gap-2 border-b border-border-default bg-bg-subtle px-2.5 py-1 text-[11.5px]"
+        className={`flex min-h-[36px] shrink-0 flex-wrap items-center justify-between border-b border-border-default bg-bg-subtle py-1 text-[11.5px] ${
+          subView === 'web' ? 'gap-1.5 px-2' : 'gap-2 px-2.5'
+        }`}
       >
         <div
           data-testid="channel-single-header-beisen"
@@ -873,11 +881,13 @@ export function BeisenBrowserTab({
           </div>
         </div>
 
-        <div className="flex flex-wrap items-center gap-1.5">
+        <div className={`flex flex-wrap items-center ${subView === 'web' ? 'gap-1' : 'gap-1.5'}`}>
           <span
             data-testid="beisen-sync-status"
             title={syncDisplay.title}
-            className={`inline-flex max-w-[260px] items-center gap-1.5 truncate rounded-md px-2 py-0.5 text-[11px] ${
+            className={`inline-flex items-center gap-1.5 truncate rounded-md py-0.5 text-[11px] ${
+              subView === 'web' ? 'max-w-[160px] px-1.5' : 'max-w-[260px] px-2'
+            } ${
               syncDisplay.synced
                 ? 'bg-status-success-bg/70 text-status-success'
                 : personalWeb?.state === 'quark_drift' ||
@@ -928,7 +938,7 @@ export function BeisenBrowserTab({
                     ? '北森私有协议执行中，锁态下禁止跳转'
                     : '返回北森默认首页并重置记忆页面'
                 }
-                className="inline-flex h-[24px] items-center gap-1 rounded-md border border-border-default bg-bg-canvas px-2 text-[11px] font-medium text-text-secondary hover:bg-bg-hover hover:text-text-primary disabled:cursor-not-allowed disabled:opacity-50"
+                className="inline-flex h-[24px] items-center gap-1 rounded-md border border-border-default bg-bg-canvas px-1.5 text-[11px] font-medium text-text-secondary hover:bg-bg-hover hover:text-text-primary disabled:cursor-not-allowed disabled:opacity-50"
               >
                 <Home className="h-3 w-3" />
                 <span>回首页</span>
@@ -945,7 +955,9 @@ export function BeisenBrowserTab({
               void performSyncAndVerify('manual')
             }}
             title="严格单向从北森分区读取 italent.cn 会话快照并实时探活验明身份（零反向写 Cookie）"
-            className="inline-flex h-[24px] items-center gap-1 rounded-md border border-border-default bg-bg-canvas px-2 text-[11px] font-medium text-text-primary hover:bg-bg-hover disabled:cursor-not-allowed disabled:opacity-50"
+            className={`inline-flex h-[24px] items-center gap-1 rounded-md border border-border-default bg-bg-canvas text-[11px] font-medium text-text-primary hover:bg-bg-hover disabled:cursor-not-allowed disabled:opacity-50 ${
+              subView === 'web' ? 'px-1.5' : 'px-2'
+            }`}
           >
             <RefreshCw className={`h-3 w-3 ${syncing ? 'animate-spin' : ''}`} />
             <span>{syncing ? '同步校验中…' : '同步并校验登录态'}</span>
@@ -957,7 +969,9 @@ export function BeisenBrowserTab({
             disabled={isBusy}
             onClick={handleRelogin}
             title="跳转到 https://www.italent.cn/Login 重新登录北森账号"
-            className="inline-flex h-[24px] items-center gap-1 rounded-md border border-border-default bg-bg-canvas px-2 text-[11px] font-medium text-text-secondary hover:bg-bg-hover hover:text-text-primary disabled:cursor-not-allowed disabled:opacity-50"
+            className={`inline-flex h-[24px] items-center gap-1 rounded-md border border-border-default bg-bg-canvas text-[11px] font-medium text-text-secondary hover:bg-bg-hover hover:text-text-primary disabled:cursor-not-allowed disabled:opacity-50 ${
+              subView === 'web' ? 'px-1.5' : 'px-2'
+            }`}
           >
             <LogIn className="h-3 w-3" />
             <span>重新登录北森</span>
@@ -1036,13 +1050,13 @@ export function BeisenBrowserTab({
       {subView === 'web' && webCandidateHint && (
         <div
           data-testid="beisen-web-candidate-banner"
-          className="flex shrink-0 items-center justify-between gap-2 border-b border-accent-ai-border bg-accent-ai-soft px-3 py-1.5 text-[11.5px] text-accent-ai"
+          className="flex shrink-0 items-center justify-between gap-3 border-b border-accent-ai-border bg-accent-ai-soft px-3 py-1.5 text-[11.5px] text-accent-ai"
         >
-          <div className="flex min-w-0 items-center gap-2">
-            <span className="truncate font-medium">
-              已切回北森保活页面（未刷新）· 请定位候选人：{webCandidateHint.candidateName}
-              {webCandidateHint.jobTitle ? `（${webCandidateHint.jobTitle}）` : ''}
-            </span>
+          <span className="min-w-0 truncate font-medium">
+            已切回北森保活页面（未刷新）· 请定位候选人：{webCandidateHint.candidateName}
+            {webCandidateHint.jobTitle ? ` · ${webCandidateHint.jobTitle}` : ''}
+          </span>
+          <div className="flex shrink-0 items-center gap-1.5">
             {webCandidateHint.applyId && (
               <button
                 type="button"
@@ -1058,16 +1072,25 @@ export function BeisenBrowserTab({
                 </span>
               </button>
             )}
+            <button
+              type="button"
+              data-testid="beisen-web-back-phone-btn"
+              onClick={() => setSubView('phone')}
+              className="inline-flex shrink-0 items-center gap-1 rounded border border-accent-ai-border bg-bg-canvas px-2 py-0.5 text-[11px] font-medium text-accent-ai hover:bg-bg-hover"
+            >
+              <PhoneCall className="h-3 w-3" />
+              <span>返回 AI 电话</span>
+            </button>
+            <button
+              type="button"
+              data-testid="beisen-web-candidate-banner-close"
+              onClick={() => setWebCandidateHint(null)}
+              className="inline-flex h-5 w-5 shrink-0 items-center justify-center rounded text-accent-ai hover:bg-bg-canvas/60"
+              aria-label="关闭候选人提示条"
+            >
+              <X className="h-3.5 w-3.5" />
+            </button>
           </div>
-          <button
-            type="button"
-            data-testid="beisen-web-candidate-banner-close"
-            onClick={() => setWebCandidateHint(null)}
-            className="inline-flex h-5 w-5 shrink-0 items-center justify-center rounded text-accent-ai hover:bg-bg-canvas/60"
-            aria-label="关闭候选人提示条"
-          >
-            <X className="h-3.5 w-3.5" />
-          </button>
         </div>
       )}
 

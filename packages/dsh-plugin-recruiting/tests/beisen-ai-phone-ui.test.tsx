@@ -109,12 +109,23 @@ describe('Item #347: Desktop React Dual-View UI (BeisenBrowserTab + BeisenAiPhon
         apiClient: DUMMY_API,
         initialStatus: ONLINE_STATUS,
         initialSubView: 'web',
-        initialPhoneCallingCount: 2
+        initialPhoneCallingCount: 2,
+        initialWebCandidateHint: {
+          candidateName: '张静怡',
+          applyId: '11111111-aaaa-4bbb-8ccc-111111111111',
+          jobTitle: '高级前端工程师（量子测控）'
+        }
       })
     )
     expect(webHtml).toContain('data-testid="beisen-subview-switch"')
     expect(webHtml).toContain('data-testid="beisen-phone-calling-badge"')
     expect(webHtml).toContain('data-testid="beisen-home-btn"')
+    expect(webHtml).toContain('max-w-[160px]')
+    expect(webHtml).toContain('data-testid="beisen-web-candidate-banner"')
+    expect(webHtml).toContain('张静怡 · 高级前端工程师（量子测控）')
+    expect(webHtml).toContain('data-testid="beisen-web-copy-applyid-btn"')
+    expect(webHtml).toContain('data-testid="beisen-web-back-phone-btn"')
+    expect(webHtml).toContain('返回 AI 电话')
     expect(webHtml).toContain('visibility:visible')
     expect(webHtml).not.toContain('data-testid="beisen-phone-pane-layer"')
 
@@ -194,6 +205,8 @@ describe('Item #347: Desktop React Dual-View UI (BeisenBrowserTab + BeisenAiPhon
     expect(html1).toContain('data-testid="beisen-phone-citations-block"')
     expect(html1).toContain('[1]')
     expect(html1).toContain('157****2171')
+    expect(html1).toContain('sm:grid-cols-[1.5fr_0.8fr_1.1fr]')
+    expect(html1).toContain('whitespace-nowrap')
 
     // 2. slotMismatch + empty citations + outside calling window -> amber warning, NO [1], disabled CTA
     const html2 = renderToStaticMarkup(
@@ -343,6 +356,8 @@ describe('Item #347: Desktop React Dual-View UI (BeisenBrowserTab + BeisenAiPhon
       })
     )
     expect(step2Html).toContain('data-testid="beisen-phone-confirm-card"')
+    expect(step2Html).toContain('data-testid="beisen-phone-confirm-raw-toggle"')
+    expect(step2Html).not.toContain('<pre ')
     expect(step2Html).toContain('data-testid="beisen-phone-confirm-countdown"')
     expect(step2Html).toContain('data-testid="beisen-phone-mavens-passthrough"')
     expect(step2Html).toContain('来自北森 Mavens 服务端追问 · 系统严禁自动代答')
