@@ -2988,5 +2988,87 @@
   "detailTabAttachment": "Original",
   "detailTabTextAi": "Text & AI",
   "detailOnlineOnlyTag": "Online only",
-  "detailSwitchToTextAi": "View Text & AI summary"
+  "detailSwitchToTextAi": "View Text & AI summary",
+  "segmentAiPhone": "AI Phone",
+  "aiPhoneKpiCalling": "Calling",
+  "aiPhoneKpiConnected": "Connected",
+  "aiPhoneKpiUnreached": "Unreached",
+  "aiPhoneFilterAll": "All",
+  "aiPhoneFilterCalling": "Calling",
+  "aiPhoneFilterConnected": "Connected",
+  "aiPhoneFilterUnreached": "Unreached",
+  "aiPhoneStatusCalling": "Calling",
+  "aiPhoneStatusConnected": "Connected",
+  "aiPhoneStatusUnreached": "Unreached",
+  "aiPhoneStatusUnknown": "Verify",
+  "aiPhoneStatusFailed": "Failed",
+  "aiPhoneWindowIn": "09:00–21:00 Active",
+  "aiPhoneWindowOut": "21:00–09:00 Quiet",
+  "aiPhoneEmptyTitle": "No AI phone calls yet",
+  "aiPhoneEmptyBody": "Start single-candidate AI calls on your desktop Beisen workbench or via @beisen; completed summaries sync here automatically.",
+  "aiPhoneOfflineTitle": "Computer “{name}” is offline",
+  "@aiPhoneOfflineTitle": {
+    "placeholders": {
+      "name": {
+        "type": "String"
+      }
+    }
+  },
+  "aiPhoneOfflineBody": "AI Phone readback requires your paired desktop DSH to be online. Zhiyu remains 24×7 directly available.",
+  "aiPhoneOfflineLastSynced": "Last synced: {time}",
+  "@aiPhoneOfflineLastSynced": {
+    "placeholders": {
+      "time": {
+        "type": "String"
+      }
+    }
+  },
+  "aiPhoneOfflineNeverSynced": "Last synced: Not synced in this session",
+  "aiPhoneOfflineGoZhiyuCta": "Open Zhiyu (24×7 available)",
+  "aiPhoneOfflineRetryCta": "Retry computer link",
+  "aiPhoneOfflineCachedHeader": "Last cached snapshot (read-only · {count})",
+  "@aiPhoneOfflineCachedHeader": {
+    "placeholders": {
+      "count": {
+        "type": "int"
+      }
+    }
+  },
+  "aiPhoneUpgradeTitle": "Desktop DSH upgrade needed",
+  "aiPhoneUpgradeBody": "“{name}” does not yet expose the AI Phone readback bridge. Upgrade desktop DSH to view call summaries on mobile.",
+  "@aiPhoneUpgradeBody": {
+    "placeholders": {
+      "name": {
+        "type": "String"
+      }
+    }
+  },
+  "aiPhoneDetailTitle": "Call Details",
+  "aiPhoneRefreshReadback": "Refresh readback",
+  "aiPhoneFollowUpBeisen": "Follow up in @beisen",
+  "aiPhoneReadbackCacheHit": "Loaded from GetTaskHistoryV2 cache · 0 writes · 0 redials",
+  "aiPhoneReadbackPulled": "Refreshed call readback · 0 redials",
+  "aiPhoneReadbackFailed": "Readback refresh failed: {detail}",
+  "@aiPhoneReadbackFailed": {
+    "placeholders": {
+      "detail": {
+        "type": "String"
+      }
+    }
+  },
+  "aiPhoneSlotMismatchTitle": "Selected slot differs from offered slots — HR verify",
+  "aiPhoneSlotMatchedBadge": "Matched preflight slot",
+  "aiPhoneCallingBannerTitle": "AIRecruiter call in progress · polling every 12s (0 redials)",
+  "aiPhoneCallingBannerBody": "Summary will auto-sync and notify @beisen once the call ends.",
+  "aiPhoneUnknownBannerTitle": "Status unverified (outcome_unknown) · locked against redial",
+  "aiPhoneUnknownBannerBody": "Tap “Refresh readback” below for read-only reconciliation.",
+  "aiPhoneUnreachedBannerTitle": "Candidate did not answer · 0 auto-redials",
+  "aiPhoneUnreachedBannerBody": "Follow up via @beisen if you want to confirm a new time window.",
+  "aiPhoneSummaryTitle": "AI Call Summary",
+  "aiPhoneSummaryEmpty": "No structured summary available yet. Tap “Refresh readback” below to check.",
+  "aiPhoneCitationsTitle": "Transcript Citations",
+  "aiPhoneAuditTitle": "Read-only Audit Trail (1 dial max · 0 retries)",
+  "aiPhonePushedToBeisenBadge": "Auto-pushed to @beisen",
+  "aiPhoneBotMissingFallback": "@beisen is not configured on this computer; opened @zp instead.",
+  "aiPhoneNoChatBotAvailable": "No @beisen or @zp bot found on this computer."
 }

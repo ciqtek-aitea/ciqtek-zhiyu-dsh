@@ -33,8 +33,8 @@ final zhiyuWebUrlProvider = Provider<String>((ref) {
   return resolveZhiyuWebUrl(explicitUrl: kZhiyuWebUrl, authBaseUrl: authBase);
 });
 
-/// Top-level segment inside the Recruiting tab (`校准台` | `知遇`).
-enum RecruitingSegment { calibration, zhiyu }
+/// Top-level segment inside the Recruiting tab (`校准台` | `知遇` | `AI 电话`).
+enum RecruitingSegment { calibration, zhiyu, aiPhone }
 
 /// Returns true when [uri] is a Zhiyu screening/batch detail URL (non-home list path)
 /// that should activate auto-immersive reading mode (hiding the bottom 5-Tab navigation bar).
@@ -574,3 +574,281 @@ final recruitingBatchesProvider =
 final recruitingUnreviewedCountProvider = Provider<int>((ref) {
   return ref.watch(recruitingBatchesProvider.select((s) => s.unreviewedCount));
 });
+
+// ============================================================================
+// Item #347: Beisen AI Phone Mobile State & Safe `@beisen` Chat Navigation
+// ============================================================================
+
+enum BeisenPhoneFilterStatus { all, calling, connected, unreached }
+
+class BeisenAiPhoneState {
+  const BeisenAiPhoneState({
+    this.computerId = '',
+    this.items = const [],
+    this.counts = const BeisenPhoneCounts(),
+    this.filter = BeisenPhoneFilterStatus.all,
+    this.withinCallingWindow = true,
+    this.currentAsiaShanghaiTime = '',
+    this.beisenLoggedIn = true,
+    this.lastSyncedAt,
+    this.degradedReason,
+    this.loading = false,
+    this.loadedOnce = false,
+    this.error,
+  });
+
+  final String computerId;
+  final List<BeisenPhoneCallItem> items;
+  final BeisenPhoneCounts counts;
+  final BeisenPhoneFilterStatus filter;
+  final bool withinCallingWindow;
+  final String currentAsiaShanghaiTime;
+  final bool beisenLoggedIn;
+  final String? lastSyncedAt;
+  final String? degradedReason;
+  final bool loading;
+  final bool loadedOnce;
+  final RecruitingApiException? error;
+
+  List<BeisenPhoneCallItem> get filteredItems {
+    if (filter == BeisenPhoneFilterStatus.all) return items;
+    return [
+      for (final item in items)
+        if (_matchesFilter(item, filter)) item,
+    ];
+  }
+
+  static bool _matchesFilter(BeisenPhoneCallItem item, BeisenPhoneFilterStatus f) => switch (f) {
+        BeisenPhoneFilterStatus.all => true,
+        BeisenPhoneFilterStatus.calling => item.uiStatus == 'calling',
+        BeisenPhoneFilterStatus.connected => item.uiStatus == 'connected',
+        BeisenPhoneFilterStatus.unreached =>
+          item.uiStatus == 'unreached' || item.uiStatus == 'unknown' || item.uiStatus == 'failed',
+      };
+
+  BeisenAiPhoneState copyWith({
+    String? computerId,
+    List<BeisenPhoneCallItem>? items,
+    BeisenPhoneCounts? counts,
+    BeisenPhoneFilterStatus? filter,
+    bool? withinCallingWindow,
+    String? currentAsiaShanghaiTime,
+    bool? beisenLoggedIn,
+    String? lastSyncedAt,
+    String? degradedReason,
+    bool clearDegradedReason = false,
+    bool? loading,
+    bool? loadedOnce,
+    RecruitingApiException? error,
+    bool clearError = false,
+  }) =>
+      BeisenAiPhoneState(
+        computerId: computerId ?? this.computerId,
+        items: items ?? this.items,
+        counts: counts ?? this.counts,
+        filter: filter ?? this.filter,
+        withinCallingWindow: withinCallingWindow ?? this.withinCallingWindow,
+        currentAsiaShanghaiTime: currentAsiaShanghaiTime ?? this.currentAsiaShanghaiTime,
+        beisenLoggedIn: beisenLoggedIn ?? this.beisenLoggedIn,
+        lastSyncedAt: lastSyncedAt ?? this.lastSyncedAt,
+        degradedReason: clearDegradedReason ? null : (degradedReason ?? this.degradedReason),
+        loading: loading ?? this.loading,
+        loadedOnce: loadedOnce ?? this.loadedOnce,
+        error: clearError ? null : (error ?? this.error),
+      );
+}
+
+class BeisenAiPhoneNotifier extends Notifier<BeisenAiPhoneState> {
+  int _generation = 0;
+
+  /// In-memory last snapshot per computerId so offline degradation shows cached timestamp & read-only list.
+  /// Strictly cleared whenever switching active computer or changing OneID auth session epoch.
+  String _cachedComputerId = '';
+  int _cachedAuthEpoch = -1;
+  List<BeisenPhoneCallItem> _cachedItems = const [];
+  BeisenPhoneCounts _cachedCounts = const BeisenPhoneCounts();
+  String? _cachedSyncedAt;
+
+  @override
+  BeisenAiPhoneState build() {
+    final activeComputerId = ref.watch(computersProvider.select((c) => c.value?.activeId ?? ''));
+    final authBinding = ref.watch(oneIdAuthProvider.select((a) => (a.isGateOpen, a.sessionEpoch)));
+    final api = ref.watch(recruitingApiProvider);
+    _generation++;
+    final gen = _generation;
+
+    // Switching computer or OneID session immediately purges any cached snapshot to prevent cross-account bleed.
+    if (activeComputerId != _cachedComputerId || authBinding.$2 != _cachedAuthEpoch) {
+      _cachedComputerId = activeComputerId;
+      _cachedAuthEpoch = authBinding.$2;
+      _cachedItems = const [];
+      _cachedCounts = const BeisenPhoneCounts();
+      _cachedSyncedAt = null;
+    }
+
+    if (!authBinding.$1) {
+      return BeisenAiPhoneState(computerId: activeComputerId);
+    }
+
+    if (api == null) {
+      // Paired computer is offline/connecting: preserve same-computer same-epoch in-memory snapshot for graceful offline UI.
+      return BeisenAiPhoneState(
+        computerId: activeComputerId,
+        items: _cachedItems,
+        counts: _cachedCounts,
+        lastSyncedAt: _cachedSyncedAt,
+        loadedOnce: _cachedSyncedAt != null,
+      );
+    }
+
+    scheduleMicrotask(() => _load(api, activeComputerId, gen, sync: true));
+    return BeisenAiPhoneState(
+      computerId: activeComputerId,
+      items: _cachedItems,
+      counts: _cachedCounts,
+      lastSyncedAt: _cachedSyncedAt,
+      loading: true,
+      loadedOnce: _cachedSyncedAt != null,
+    );
+  }
+
+  Future<void> _load(RecruitingApi api, String computerId, int gen, {bool sync = true}) async {
+    if (!ref.mounted || gen != _generation) return;
+    try {
+      final res = await api.listBeisenPhoneCalls(sync: sync);
+      if (!ref.mounted || gen != _generation) return;
+      final syncedAt = res.syncedAt.isNotEmpty ? res.syncedAt : DateTime.now().toIso8601String();
+      _cachedItems = res.items;
+      _cachedCounts = res.counts;
+      _cachedSyncedAt = syncedAt;
+      state = state.copyWith(
+        computerId: computerId,
+        items: res.items,
+        counts: res.counts,
+        withinCallingWindow: res.withinCallingWindow,
+        currentAsiaShanghaiTime: res.currentAsiaShanghaiTime,
+        beisenLoggedIn: res.beisenLoggedIn,
+        lastSyncedAt: syncedAt,
+        degradedReason: res.degradedReason,
+        clearDegradedReason: res.degradedReason == null,
+        loading: false,
+        loadedOnce: true,
+        clearError: true,
+      );
+    } on RecruitingApiException catch (e) {
+      if (!ref.mounted || gen != _generation) return;
+      state = state.copyWith(
+        computerId: computerId,
+        loading: false,
+        loadedOnce: true,
+        error: e,
+      );
+    } catch (e) {
+      if (!ref.mounted || gen != _generation) return;
+      state = state.copyWith(
+        computerId: computerId,
+        loading: false,
+        loadedOnce: true,
+        error: RecruitingApiException(kind: RecruitingErrorKind.other, message: '$e'),
+      );
+    }
+  }
+
+  Future<void> refresh({bool sync = true}) async {
+    final api = ref.read(recruitingApiProvider);
+    if (api == null) return;
+    final computerId = ref.read(computersProvider).value?.activeId ?? '';
+    _generation++;
+    final gen = _generation;
+    state = state.copyWith(loading: true, clearError: true);
+    await _load(api, computerId, gen, sync: sync);
+  }
+
+  void setFilter(BeisenPhoneFilterStatus next) {
+    if (state.filter == next) return;
+    state = state.copyWith(filter: next);
+  }
+
+  /// Updates a single call item in-place after manual readback refresh (0 redials).
+  void upsertCall(BeisenPhoneCallItem updated) {
+    final nextItems = [
+      for (final item in state.items)
+        if (item.id == updated.id) updated else item,
+    ];
+    if (!nextItems.any((i) => i.id == updated.id)) {
+      nextItems.insert(0, updated);
+    }
+    var calling = 0;
+    var connected = 0;
+    var unreached = 0;
+    var unknown = 0;
+    for (final item in nextItems) {
+      switch (item.uiStatus) {
+        case 'calling':
+          calling++;
+        case 'connected':
+          connected++;
+        case 'unreached':
+          unreached++;
+        case 'unknown':
+        case 'failed':
+          unknown++;
+      }
+    }
+    final nextCounts = BeisenPhoneCounts(
+      all: nextItems.length,
+      calling: calling,
+      connected: connected,
+      unreached: unreached,
+      unknown: unknown,
+    );
+    _cachedItems = nextItems;
+    _cachedCounts = nextCounts;
+    state = state.copyWith(items: nextItems, counts: nextCounts);
+  }
+}
+
+final beisenAiPhoneProvider =
+    NotifierProvider<BeisenAiPhoneNotifier, BeisenAiPhoneState>(BeisenAiPhoneNotifier.new);
+
+/// Active calling count badge displayed on the `AI 电话 [M]` segment pill.
+final beisenPhoneCallingCountProvider = Provider<int>((ref) {
+  return ref.watch(beisenAiPhoneProvider.select((s) => s.counts.calling));
+});
+
+/// Pending cross-tab navigation into Tab 0 chat with strictly masked prefill (NEVER auto-sent).
+class PendingChatNavigation {
+  const PendingChatNavigation({
+    required this.botHandle,
+    required this.prefillText,
+    this.fallbackHandle = 'zp',
+  });
+
+  final String botHandle;
+  final String prefillText;
+  final String fallbackHandle;
+}
+
+class PendingChatNavigationNotifier extends Notifier<PendingChatNavigation?> {
+  @override
+  PendingChatNavigation? build() => null;
+
+  void request({
+    required String botHandle,
+    required String prefillText,
+    String fallbackHandle = 'zp',
+  }) {
+    state = PendingChatNavigation(
+      botHandle: botHandle.trim().toLowerCase(),
+      prefillText: maskMobilePhoneText(prefillText),
+      fallbackHandle: fallbackHandle.trim().toLowerCase(),
+    );
+  }
+
+  void clear() => state = null;
+}
+
+final pendingChatNavigationProvider =
+    NotifierProvider<PendingChatNavigationNotifier, PendingChatNavigation?>(
+  PendingChatNavigationNotifier.new,
+);

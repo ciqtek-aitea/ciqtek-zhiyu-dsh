@@ -6,12 +6,13 @@ import 'package:material_ui/material_ui.dart';
 import '../l10n/app_localizations.dart';
 import '../state/providers.dart';
 import '../state/recruiting_state.dart';
+import 'beisen_ai_phone_view.dart';
 import 'computers_page.dart';
 import 'home.dart';
 import 'recruiting_batches_view.dart';
 import 'zhiyu_embed_view.dart';
 
-/// Unified Tab 2: Compact 40px dual-segment bar (`校准台 [N] | 知遇`) + right slot (`ComputerPill` on Calibration,
+/// Unified Tab 2: Compact 40px 3-segment bar (`校准台 [N] | 知遇 | AI 电话 [M]`) + right slot (`ComputerPill` on Calibration/AI Phone,
 /// or compact 24×7 status dot + Back / Reload / Home / Show Bottom Bar / Focus Fullscreen icon buttons on Zhiyu).
 ///
 /// Strictly NOT wrapped in [ConnectedTab], so the Zhiyu segment remains 24x7 usable even when the HR desktop
@@ -26,6 +27,7 @@ class RecruitingHubTab extends ConsumerStatefulWidget {
 class _RecruitingHubTabState extends ConsumerState<RecruitingHubTab> {
   final ZhiyuEmbedController _zhiyuController = ZhiyuEmbedController();
   bool _zhiyuMounted = false;
+  bool _aiPhoneMounted = false;
 
   @override
   Widget build(BuildContext context) {
@@ -34,17 +36,29 @@ class _RecruitingHubTabState extends ConsumerState<RecruitingHubTab> {
     final segment = ref.watch(recruitingSegmentProvider);
     final targetBatch = ref.watch(zhiyuTargetBatchProvider);
     final unreviewed = ref.watch(recruitingUnreviewedCountProvider);
+    final callingCount = ref.watch(beisenPhoneCallingCountProvider);
     final immersive = ref.watch(zhiyuImmersiveProvider);
     final activeName = ref.watch(computersProvider.select((c) => c.value?.active?.name ?? ''));
     final isDark = Theme.of(context).brightness == Brightness.dark;
 
+    final isCalibration = segment == RecruitingSegment.calibration;
     final isZhiyu = segment == RecruitingSegment.zhiyu;
+    final isAiPhone = segment == RecruitingSegment.aiPhone;
     final isFocusFullscreen = isZhiyu && immersive.focusFullscreen;
     final bottomBarHidden = isZhiyu && immersive.shouldHideBottomBar;
 
     if (!_zhiyuMounted && (isZhiyu || (targetBatch != null && targetBatch.isNotEmpty))) {
       _zhiyuMounted = true;
     }
+    if (!_aiPhoneMounted && isAiPhone) {
+      _aiPhoneMounted = true;
+    }
+
+    final stackIndex = switch (segment) {
+      RecruitingSegment.calibration => 0,
+      RecruitingSegment.zhiyu => 1,
+      RecruitingSegment.aiPhone => 2,
+    };
 
     return ColoredBox(
       color: cs.surface,
@@ -66,126 +80,148 @@ class _RecruitingHubTabState extends ConsumerState<RecruitingHubTab> {
                         bottom: BorderSide(color: cs.outlineVariant, width: 0.5),
                       ),
                     ),
-                    child: Row(
-                      children: [
-                        // Dual-segment iOS pill switcher: 校准台 [N] | 知遇
-                        Flexible(
-                          flex: 0,
-                          child: Container(
-                            padding: const EdgeInsets.all(2),
-                            decoration: BoxDecoration(
-                              color: cs.surfaceContainerHigh,
-                              borderRadius: BorderRadius.circular(999),
-                            ),
-                            child: Row(
-                              mainAxisSize: MainAxisSize.min,
-                              children: [
-                                _SegmentPill(
-                                  label: l.tabCalibration,
-                                  badge: unreviewed > 0 ? unreviewed : null,
-                                  active: !isZhiyu,
-                                  onTap: () => ref
-                                      .read(recruitingSegmentProvider.notifier)
-                                      .select(RecruitingSegment.calibration),
+                    child: LayoutBuilder(
+                      builder: (context, constraints) {
+                        final maxPillWidth = (constraints.maxWidth - 78).clamp(160.0, constraints.maxWidth);
+                        return Row(
+                          children: [
+                            // 3-segment iOS pill switcher: 校准台 [N] | 知遇 | AI 电话 [M] (360px zero-overflow)
+                            ConstrainedBox(
+                              constraints: BoxConstraints(maxWidth: maxPillWidth),
+                              child: FittedBox(
+                                fit: BoxFit.scaleDown,
+                                alignment: Alignment.centerLeft,
+                                child: Container(
+                                  key: const Key('recruiting_three_segment_pill'),
+                                  padding: const EdgeInsets.all(2),
+                                  decoration: BoxDecoration(
+                                    color: cs.surfaceContainerHigh,
+                                    borderRadius: BorderRadius.circular(999),
+                                  ),
+                                  child: Row(
+                                    mainAxisSize: MainAxisSize.min,
+                                    children: [
+                                      _SegmentPill(
+                                        key: const Key('recruiting_seg_calibration'),
+                                        label: l.tabCalibration,
+                                        badge: unreviewed > 0 ? unreviewed : null,
+                                        active: isCalibration,
+                                        onTap: () => ref
+                                            .read(recruitingSegmentProvider.notifier)
+                                            .select(RecruitingSegment.calibration),
+                                      ),
+                                      const SizedBox(width: 2),
+                                      _SegmentPill(
+                                        key: const Key('recruiting_seg_zhiyu'),
+                                        label: l.segmentZhiyu,
+                                        active: isZhiyu,
+                                        onTap: () => ref
+                                            .read(recruitingSegmentProvider.notifier)
+                                            .select(RecruitingSegment.zhiyu),
+                                      ),
+                                      const SizedBox(width: 2),
+                                      _SegmentPill(
+                                        key: const Key('recruiting_seg_ai_phone'),
+                                        label: l.segmentAiPhone,
+                                        badge: callingCount > 0 ? callingCount : null,
+                                        active: isAiPhone,
+                                        onTap: () => ref
+                                            .read(recruitingSegmentProvider.notifier)
+                                            .select(RecruitingSegment.aiPhone),
+                                      ),
+                                    ],
+                                  ),
                                 ),
-                                const SizedBox(width: 2),
-                                _SegmentPill(
-                                  label: l.segmentZhiyu,
-                                  active: isZhiyu,
-                                  onTap: () => ref
-                                      .read(recruitingSegmentProvider.notifier)
-                                      .select(RecruitingSegment.zhiyu),
-                                ),
-                              ],
+                              ),
                             ),
-                          ),
-                        ),
-                        const SizedBox(width: 6),
-                        Expanded(
-                          child: Align(
-                            alignment: Alignment.centerRight,
-                            child: FittedBox(
-                              fit: BoxFit.scaleDown,
-                              alignment: Alignment.centerRight,
-                              child: isZhiyu
-                                  ? Row(
-                                      mainAxisSize: MainAxisSize.min,
-                                      children: [
-                                        Tooltip(
-                                          message: l.zhiyuDirect247,
-                                          child: Semantics(
-                                            label: l.zhiyuDirect247,
-                                            child: Container(
-                                              key: const Key('zhiyu_direct_status_dot'),
-                                              width: 7,
-                                              height: 7,
-                                              decoration: BoxDecoration(
-                                                color: isDark
-                                                    ? const Color(0xFF34D399)
-                                                    : const Color(0xFF30B566),
-                                                shape: BoxShape.circle,
+                            const SizedBox(width: 6),
+                            Expanded(
+                              child: Align(
+                                alignment: Alignment.centerRight,
+                                child: FittedBox(
+                                  fit: BoxFit.scaleDown,
+                                  alignment: Alignment.centerRight,
+                                  child: isZhiyu
+                                      ? Row(
+                                          mainAxisSize: MainAxisSize.min,
+                                          children: [
+                                            Tooltip(
+                                              message: l.zhiyuDirect247,
+                                              child: Semantics(
+                                                label: l.zhiyuDirect247,
+                                                child: Container(
+                                                  key: const Key('zhiyu_direct_status_dot'),
+                                                  width: 7,
+                                                  height: 7,
+                                                  decoration: BoxDecoration(
+                                                    color: isDark
+                                                        ? const Color(0xFF34D399)
+                                                        : const Color(0xFF30B566),
+                                                    shape: BoxShape.circle,
+                                                  ),
+                                                ),
                                               ),
                                             ),
-                                          ),
+                                            const SizedBox(width: 4),
+                                            _CompactTopIconButton(
+                                              key: const Key('zhiyu_top_back_btn'),
+                                              icon: Icons.chevron_left_rounded,
+                                              iconSize: 20,
+                                              tooltip: l.zhiyuNavBack,
+                                              onTap: () => unawaited(_zhiyuController.goBack()),
+                                            ),
+                                            _CompactTopIconButton(
+                                              key: const Key('zhiyu_top_reload_btn'),
+                                              icon: Icons.refresh_rounded,
+                                              iconSize: 18,
+                                              tooltip: l.zhiyuNavReload,
+                                              onTap: _zhiyuController.reload,
+                                            ),
+                                            _CompactTopIconButton(
+                                              key: const Key('zhiyu_top_home_btn'),
+                                              icon: Icons.home_outlined,
+                                              iconSize: 18,
+                                              tooltip: l.zhiyuNavHome,
+                                              onTap: _zhiyuController.goHome,
+                                            ),
+                                            if (immersive.isAutoImmersiveActive)
+                                              _CompactTopIconButton(
+                                                key: const Key('zhiyu_top_show_bottom_bar_btn'),
+                                                icon: Icons.dock_rounded,
+                                                iconSize: 18,
+                                                tooltip: l.zhiyuShowBottomBar,
+                                                highlighted: true,
+                                                onTap: () => ref
+                                                    .read(zhiyuImmersiveProvider.notifier)
+                                                    .revealBottomBar(),
+                                              ),
+                                            _CompactTopIconButton(
+                                              key: const Key('zhiyu_top_fullscreen_btn'),
+                                              icon: Icons.fullscreen_rounded,
+                                              iconSize: 20,
+                                              tooltip: l.zhiyuFocusFullscreen,
+                                              onTap: () => ref
+                                                  .read(zhiyuImmersiveProvider.notifier)
+                                                  .enterFocusFullscreen(),
+                                            ),
+                                          ],
+                                        )
+                                      : ComputerPill(
+                                          name: activeName,
+                                          onTap: () => openComputers(context),
                                         ),
-                                        const SizedBox(width: 4),
-                                        _CompactTopIconButton(
-                                          key: const Key('zhiyu_top_back_btn'),
-                                          icon: Icons.chevron_left_rounded,
-                                          iconSize: 20,
-                                          tooltip: l.zhiyuNavBack,
-                                          onTap: () => unawaited(_zhiyuController.goBack()),
-                                        ),
-                                        _CompactTopIconButton(
-                                          key: const Key('zhiyu_top_reload_btn'),
-                                          icon: Icons.refresh_rounded,
-                                          iconSize: 18,
-                                          tooltip: l.zhiyuNavReload,
-                                          onTap: _zhiyuController.reload,
-                                        ),
-                                        _CompactTopIconButton(
-                                          key: const Key('zhiyu_top_home_btn'),
-                                          icon: Icons.home_outlined,
-                                          iconSize: 18,
-                                          tooltip: l.zhiyuNavHome,
-                                          onTap: _zhiyuController.goHome,
-                                        ),
-                                        if (immersive.isAutoImmersiveActive)
-                                          _CompactTopIconButton(
-                                            key: const Key('zhiyu_top_show_bottom_bar_btn'),
-                                            icon: Icons.dock_rounded,
-                                            iconSize: 18,
-                                            tooltip: l.zhiyuShowBottomBar,
-                                            highlighted: true,
-                                            onTap: () => ref
-                                                .read(zhiyuImmersiveProvider.notifier)
-                                                .revealBottomBar(),
-                                          ),
-                                        _CompactTopIconButton(
-                                          key: const Key('zhiyu_top_fullscreen_btn'),
-                                          icon: Icons.fullscreen_rounded,
-                                          iconSize: 20,
-                                          tooltip: l.zhiyuFocusFullscreen,
-                                          onTap: () => ref
-                                              .read(zhiyuImmersiveProvider.notifier)
-                                              .enterFocusFullscreen(),
-                                        ),
-                                      ],
-                                    )
-                                  : ComputerPill(
-                                      name: activeName,
-                                      onTap: () => openComputers(context),
-                                    ),
+                                ),
+                              ),
                             ),
-                          ),
-                        ),
-                      ],
+                          ],
+                        );
+                      },
                     ),
                   ),
                 Expanded(
                   key: const ValueKey('recruiting_hub_body'),
                   child: IndexedStack(
-                    index: isZhiyu ? 1 : 0,
+                    index: stackIndex,
                     children: [
                       const RecruitingBatchesView(),
                       if (_zhiyuMounted)
@@ -194,6 +230,10 @@ class _RecruitingHubTabState extends ConsumerState<RecruitingHubTab> {
                           controller: _zhiyuController,
                           isFocusFullscreen: isFocusFullscreen,
                         )
+                      else
+                        const SizedBox.shrink(),
+                      if (_aiPhoneMounted)
+                        const BeisenAiPhoneView()
                       else
                         const SizedBox.shrink(),
                     ],
@@ -307,6 +347,7 @@ class _ExitFullscreenPill extends StatelessWidget {
 
 class _SegmentPill extends StatelessWidget {
   const _SegmentPill({
+    super.key,
     required this.label,
     required this.active,
     required this.onTap,
@@ -321,6 +362,7 @@ class _SegmentPill extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final cs = Theme.of(context).colorScheme;
+    final badgeText = badge != null && badge! > 0 ? (badge! > 99 ? '99+' : '$badge') : null;
     return Material(
       color: active ? cs.surfaceContainerLowest : Colors.transparent,
       borderRadius: BorderRadius.circular(999),
@@ -331,34 +373,36 @@ class _SegmentPill extends StatelessWidget {
         onTap: onTap,
         child: Container(
           height: 28,
-          padding: const EdgeInsets.symmetric(horizontal: 10),
+          padding: const EdgeInsets.symmetric(horizontal: 7),
           alignment: Alignment.center,
           child: Row(
             mainAxisSize: MainAxisSize.min,
             children: [
               Text(
                 label,
+                maxLines: 1,
+                softWrap: false,
                 style: TextStyle(
-                  fontSize: 12.5,
+                  fontSize: 11.5,
                   fontWeight: FontWeight.w600,
                   color: active ? cs.onSurface : cs.onSurfaceVariant,
                 ),
               ),
-              if (badge != null && badge! > 0) ...[
-                const SizedBox(width: 4),
+              if (badgeText != null) ...[
+                const SizedBox(width: 3.5),
                 Container(
-                  constraints: const BoxConstraints(minWidth: 17),
-                  height: 16,
-                  padding: const EdgeInsets.symmetric(horizontal: 4.5),
+                  constraints: const BoxConstraints(minWidth: 16),
+                  height: 15,
+                  padding: const EdgeInsets.symmetric(horizontal: 4),
                   alignment: Alignment.center,
                   decoration: BoxDecoration(
                     color: cs.primaryContainer,
                     borderRadius: BorderRadius.circular(999),
                   ),
                   child: Text(
-                    '$badge',
+                    badgeText,
                     style: TextStyle(
-                      fontSize: 10.5,
+                      fontSize: 10,
                       fontWeight: FontWeight.w700,
                       color: cs.onPrimaryContainer,
                       fontFeatures: const [FontFeature.tabularFigures()],

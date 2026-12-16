@@ -7237,6 +7237,288 @@ abstract class AppLocalizations {
   /// In en, this message translates to:
   /// **'View Text & AI summary'**
   String get detailSwitchToTextAi;
+
+  /// No description provided for @segmentAiPhone.
+  ///
+  /// In en, this message translates to:
+  /// **'AI Phone'**
+  String get segmentAiPhone;
+
+  /// No description provided for @aiPhoneKpiCalling.
+  ///
+  /// In en, this message translates to:
+  /// **'Calling'**
+  String get aiPhoneKpiCalling;
+
+  /// No description provided for @aiPhoneKpiConnected.
+  ///
+  /// In en, this message translates to:
+  /// **'Connected'**
+  String get aiPhoneKpiConnected;
+
+  /// No description provided for @aiPhoneKpiUnreached.
+  ///
+  /// In en, this message translates to:
+  /// **'Unreached'**
+  String get aiPhoneKpiUnreached;
+
+  /// No description provided for @aiPhoneFilterAll.
+  ///
+  /// In en, this message translates to:
+  /// **'All'**
+  String get aiPhoneFilterAll;
+
+  /// No description provided for @aiPhoneFilterCalling.
+  ///
+  /// In en, this message translates to:
+  /// **'Calling'**
+  String get aiPhoneFilterCalling;
+
+  /// No description provided for @aiPhoneFilterConnected.
+  ///
+  /// In en, this message translates to:
+  /// **'Connected'**
+  String get aiPhoneFilterConnected;
+
+  /// No description provided for @aiPhoneFilterUnreached.
+  ///
+  /// In en, this message translates to:
+  /// **'Unreached'**
+  String get aiPhoneFilterUnreached;
+
+  /// No description provided for @aiPhoneStatusCalling.
+  ///
+  /// In en, this message translates to:
+  /// **'Calling'**
+  String get aiPhoneStatusCalling;
+
+  /// No description provided for @aiPhoneStatusConnected.
+  ///
+  /// In en, this message translates to:
+  /// **'Connected'**
+  String get aiPhoneStatusConnected;
+
+  /// No description provided for @aiPhoneStatusUnreached.
+  ///
+  /// In en, this message translates to:
+  /// **'Unreached'**
+  String get aiPhoneStatusUnreached;
+
+  /// No description provided for @aiPhoneStatusUnknown.
+  ///
+  /// In en, this message translates to:
+  /// **'Verify'**
+  String get aiPhoneStatusUnknown;
+
+  /// No description provided for @aiPhoneStatusFailed.
+  ///
+  /// In en, this message translates to:
+  /// **'Failed'**
+  String get aiPhoneStatusFailed;
+
+  /// No description provided for @aiPhoneWindowIn.
+  ///
+  /// In en, this message translates to:
+  /// **'09:00–21:00 Active'**
+  String get aiPhoneWindowIn;
+
+  /// No description provided for @aiPhoneWindowOut.
+  ///
+  /// In en, this message translates to:
+  /// **'21:00–09:00 Quiet'**
+  String get aiPhoneWindowOut;
+
+  /// No description provided for @aiPhoneEmptyTitle.
+  ///
+  /// In en, this message translates to:
+  /// **'No AI phone calls yet'**
+  String get aiPhoneEmptyTitle;
+
+  /// No description provided for @aiPhoneEmptyBody.
+  ///
+  /// In en, this message translates to:
+  /// **'Start single-candidate AI calls on your desktop Beisen workbench or via @beisen; completed summaries sync here automatically.'**
+  String get aiPhoneEmptyBody;
+
+  /// No description provided for @aiPhoneOfflineTitle.
+  ///
+  /// In en, this message translates to:
+  /// **'Computer “{name}” is offline'**
+  String aiPhoneOfflineTitle(String name);
+
+  /// No description provided for @aiPhoneOfflineBody.
+  ///
+  /// In en, this message translates to:
+  /// **'AI Phone readback requires your paired desktop DSH to be online. Zhiyu remains 24×7 directly available.'**
+  String get aiPhoneOfflineBody;
+
+  /// No description provided for @aiPhoneOfflineLastSynced.
+  ///
+  /// In en, this message translates to:
+  /// **'Last synced: {time}'**
+  String aiPhoneOfflineLastSynced(String time);
+
+  /// No description provided for @aiPhoneOfflineNeverSynced.
+  ///
+  /// In en, this message translates to:
+  /// **'Last synced: Not synced in this session'**
+  String get aiPhoneOfflineNeverSynced;
+
+  /// No description provided for @aiPhoneOfflineGoZhiyuCta.
+  ///
+  /// In en, this message translates to:
+  /// **'Open Zhiyu (24×7 available)'**
+  String get aiPhoneOfflineGoZhiyuCta;
+
+  /// No description provided for @aiPhoneOfflineRetryCta.
+  ///
+  /// In en, this message translates to:
+  /// **'Retry computer link'**
+  String get aiPhoneOfflineRetryCta;
+
+  /// No description provided for @aiPhoneOfflineCachedHeader.
+  ///
+  /// In en, this message translates to:
+  /// **'Last cached snapshot (read-only · {count})'**
+  String aiPhoneOfflineCachedHeader(int count);
+
+  /// No description provided for @aiPhoneUpgradeTitle.
+  ///
+  /// In en, this message translates to:
+  /// **'Desktop DSH upgrade needed'**
+  String get aiPhoneUpgradeTitle;
+
+  /// No description provided for @aiPhoneUpgradeBody.
+  ///
+  /// In en, this message translates to:
+  /// **'“{name}” does not yet expose the AI Phone readback bridge. Upgrade desktop DSH to view call summaries on mobile.'**
+  String aiPhoneUpgradeBody(String name);
+
+  /// No description provided for @aiPhoneDetailTitle.
+  ///
+  /// In en, this message translates to:
+  /// **'Call Details'**
+  String get aiPhoneDetailTitle;
+
+  /// No description provided for @aiPhoneRefreshReadback.
+  ///
+  /// In en, this message translates to:
+  /// **'Refresh readback'**
+  String get aiPhoneRefreshReadback;
+
+  /// No description provided for @aiPhoneFollowUpBeisen.
+  ///
+  /// In en, this message translates to:
+  /// **'Follow up in @beisen'**
+  String get aiPhoneFollowUpBeisen;
+
+  /// No description provided for @aiPhoneReadbackCacheHit.
+  ///
+  /// In en, this message translates to:
+  /// **'Loaded from GetTaskHistoryV2 cache · 0 writes · 0 redials'**
+  String get aiPhoneReadbackCacheHit;
+
+  /// No description provided for @aiPhoneReadbackPulled.
+  ///
+  /// In en, this message translates to:
+  /// **'Refreshed call readback · 0 redials'**
+  String get aiPhoneReadbackPulled;
+
+  /// No description provided for @aiPhoneReadbackFailed.
+  ///
+  /// In en, this message translates to:
+  /// **'Readback refresh failed: {detail}'**
+  String aiPhoneReadbackFailed(String detail);
+
+  /// No description provided for @aiPhoneSlotMismatchTitle.
+  ///
+  /// In en, this message translates to:
+  /// **'Selected slot differs from offered slots — HR verify'**
+  String get aiPhoneSlotMismatchTitle;
+
+  /// No description provided for @aiPhoneSlotMatchedBadge.
+  ///
+  /// In en, this message translates to:
+  /// **'Matched preflight slot'**
+  String get aiPhoneSlotMatchedBadge;
+
+  /// No description provided for @aiPhoneCallingBannerTitle.
+  ///
+  /// In en, this message translates to:
+  /// **'AIRecruiter call in progress · polling every 12s (0 redials)'**
+  String get aiPhoneCallingBannerTitle;
+
+  /// No description provided for @aiPhoneCallingBannerBody.
+  ///
+  /// In en, this message translates to:
+  /// **'Summary will auto-sync and notify @beisen once the call ends.'**
+  String get aiPhoneCallingBannerBody;
+
+  /// No description provided for @aiPhoneUnknownBannerTitle.
+  ///
+  /// In en, this message translates to:
+  /// **'Status unverified (outcome_unknown) · locked against redial'**
+  String get aiPhoneUnknownBannerTitle;
+
+  /// No description provided for @aiPhoneUnknownBannerBody.
+  ///
+  /// In en, this message translates to:
+  /// **'Tap “Refresh readback” below for read-only reconciliation.'**
+  String get aiPhoneUnknownBannerBody;
+
+  /// No description provided for @aiPhoneUnreachedBannerTitle.
+  ///
+  /// In en, this message translates to:
+  /// **'Candidate did not answer · 0 auto-redials'**
+  String get aiPhoneUnreachedBannerTitle;
+
+  /// No description provided for @aiPhoneUnreachedBannerBody.
+  ///
+  /// In en, this message translates to:
+  /// **'Follow up via @beisen if you want to confirm a new time window.'**
+  String get aiPhoneUnreachedBannerBody;
+
+  /// No description provided for @aiPhoneSummaryTitle.
+  ///
+  /// In en, this message translates to:
+  /// **'AI Call Summary'**
+  String get aiPhoneSummaryTitle;
+
+  /// No description provided for @aiPhoneSummaryEmpty.
+  ///
+  /// In en, this message translates to:
+  /// **'No structured summary available yet. Tap “Refresh readback” below to check.'**
+  String get aiPhoneSummaryEmpty;
+
+  /// No description provided for @aiPhoneCitationsTitle.
+  ///
+  /// In en, this message translates to:
+  /// **'Transcript Citations'**
+  String get aiPhoneCitationsTitle;
+
+  /// No description provided for @aiPhoneAuditTitle.
+  ///
+  /// In en, this message translates to:
+  /// **'Read-only Audit Trail (1 dial max · 0 retries)'**
+  String get aiPhoneAuditTitle;
+
+  /// No description provided for @aiPhonePushedToBeisenBadge.
+  ///
+  /// In en, this message translates to:
+  /// **'Auto-pushed to @beisen'**
+  String get aiPhonePushedToBeisenBadge;
+
+  /// No description provided for @aiPhoneBotMissingFallback.
+  ///
+  /// In en, this message translates to:
+  /// **'@beisen is not configured on this computer; opened @zp instead.'**
+  String get aiPhoneBotMissingFallback;
+
+  /// No description provided for @aiPhoneNoChatBotAvailable.
+  ///
+  /// In en, this message translates to:
+  /// **'No @beisen or @zp bot found on this computer.'**
+  String get aiPhoneNoChatBotAvailable;
 }
 
 class _AppLocalizationsDelegate

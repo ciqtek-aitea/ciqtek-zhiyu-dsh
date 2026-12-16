@@ -138,6 +138,35 @@ class _HomeShellState extends ConsumerState<HomeShell> {
         });
       }
     });
+    // Cross-tab jump from AI Phone detail -> Tab 0 @beisen chat with masked prefill (NEVER auto-sent!).
+    ref.listen<PendingChatNavigation?>(pendingChatNavigationProvider, (_, pending) {
+      if (pending == null || !mounted) return;
+      ref.read(pendingChatNavigationProvider.notifier).clear();
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (!mounted) return;
+        Navigator.of(context).popUntil((r) => r.isFirst);
+        ref.read(zhiyuImmersiveProvider.notifier).exitFullscreenIfActive();
+        setState(() {
+          _tab = 0;
+          _seen.add(0);
+        });
+        final bots = ref.read(botsProvider).shown?.bots ?? const [];
+        final exact = bots.where((b) => b.handle.trim().toLowerCase() == pending.botHandle);
+        final fallback = bots.where((b) => b.handle.trim().toLowerCase() == pending.fallbackHandle);
+        if (exact.isNotEmpty) {
+          openChat(context, exact.first.id, initialText: pending.prefillText);
+        } else if (fallback.isNotEmpty) {
+          ScaffoldMessenger.maybeOf(context)?.showSnackBar(
+            SnackBar(content: Text(AppLocalizations.of(context).aiPhoneBotMissingFallback)),
+          );
+          openChat(context, fallback.first.id, initialText: pending.prefillText);
+        } else {
+          ScaffoldMessenger.maybeOf(context)?.showSnackBar(
+            SnackBar(content: Text(AppLocalizations.of(context).aiPhoneNoChatBotAvailable)),
+          );
+        }
+      });
+    });
     // The app icon shows what Waiting does; notifications set it while the app is closed.
     ref.listen(botsProvider.select((v) => v.state?.waiting), (_, n) {
       if (n != null) unawaited(ref.read(nativePushProvider)?.setBadge(n).catchError((_) {}));

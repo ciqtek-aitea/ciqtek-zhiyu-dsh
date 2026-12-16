@@ -4335,4 +4335,170 @@ class AppLocalizationsEn extends AppLocalizations {
 
   @override
   String get detailSwitchToTextAi => 'View Text & AI summary';
+
+  @override
+  String get segmentAiPhone => 'AI Phone';
+
+  @override
+  String get aiPhoneKpiCalling => 'Calling';
+
+  @override
+  String get aiPhoneKpiConnected => 'Connected';
+
+  @override
+  String get aiPhoneKpiUnreached => 'Unreached';
+
+  @override
+  String get aiPhoneFilterAll => 'All';
+
+  @override
+  String get aiPhoneFilterCalling => 'Calling';
+
+  @override
+  String get aiPhoneFilterConnected => 'Connected';
+
+  @override
+  String get aiPhoneFilterUnreached => 'Unreached';
+
+  @override
+  String get aiPhoneStatusCalling => 'Calling';
+
+  @override
+  String get aiPhoneStatusConnected => 'Connected';
+
+  @override
+  String get aiPhoneStatusUnreached => 'Unreached';
+
+  @override
+  String get aiPhoneStatusUnknown => 'Verify';
+
+  @override
+  String get aiPhoneStatusFailed => 'Failed';
+
+  @override
+  String get aiPhoneWindowIn => '09:00–21:00 Active';
+
+  @override
+  String get aiPhoneWindowOut => '21:00–09:00 Quiet';
+
+  @override
+  String get aiPhoneEmptyTitle => 'No AI phone calls yet';
+
+  @override
+  String get aiPhoneEmptyBody =>
+      'Start single-candidate AI calls on your desktop Beisen workbench or via @beisen; completed summaries sync here automatically.';
+
+  @override
+  String aiPhoneOfflineTitle(String name) {
+    return 'Computer “$name” is offline';
+  }
+
+  @override
+  String get aiPhoneOfflineBody =>
+      'AI Phone readback requires your paired desktop DSH to be online. Zhiyu remains 24×7 directly available.';
+
+  @override
+  String aiPhoneOfflineLastSynced(String time) {
+    return 'Last synced: $time';
+  }
+
+  @override
+  String get aiPhoneOfflineNeverSynced =>
+      'Last synced: Not synced in this session';
+
+  @override
+  String get aiPhoneOfflineGoZhiyuCta => 'Open Zhiyu (24×7 available)';
+
+  @override
+  String get aiPhoneOfflineRetryCta => 'Retry computer link';
+
+  @override
+  String aiPhoneOfflineCachedHeader(int count) {
+    return 'Last cached snapshot (read-only · $count)';
+  }
+
+  @override
+  String get aiPhoneUpgradeTitle => 'Desktop DSH upgrade needed';
+
+  @override
+  String aiPhoneUpgradeBody(String name) {
+    return '“$name” does not yet expose the AI Phone readback bridge. Upgrade desktop DSH to view call summaries on mobile.';
+  }
+
+  @override
+  String get aiPhoneDetailTitle => 'Call Details';
+
+  @override
+  String get aiPhoneRefreshReadback => 'Refresh readback';
+
+  @override
+  String get aiPhoneFollowUpBeisen => 'Follow up in @beisen';
+
+  @override
+  String get aiPhoneReadbackCacheHit =>
+      'Loaded from GetTaskHistoryV2 cache · 0 writes · 0 redials';
+
+  @override
+  String get aiPhoneReadbackPulled => 'Refreshed call readback · 0 redials';
+
+  @override
+  String aiPhoneReadbackFailed(String detail) {
+    return 'Readback refresh failed: $detail';
+  }
+
+  @override
+  String get aiPhoneSlotMismatchTitle =>
+      'Selected slot differs from offered slots — HR verify';
+
+  @override
+  String get aiPhoneSlotMatchedBadge => 'Matched preflight slot';
+
+  @override
+  String get aiPhoneCallingBannerTitle =>
+      'AIRecruiter call in progress · polling every 12s (0 redials)';
+
+  @override
+  String get aiPhoneCallingBannerBody =>
+      'Summary will auto-sync and notify @beisen once the call ends.';
+
+  @override
+  String get aiPhoneUnknownBannerTitle =>
+      'Status unverified (outcome_unknown) · locked against redial';
+
+  @override
+  String get aiPhoneUnknownBannerBody =>
+      'Tap “Refresh readback” below for read-only reconciliation.';
+
+  @override
+  String get aiPhoneUnreachedBannerTitle =>
+      'Candidate did not answer · 0 auto-redials';
+
+  @override
+  String get aiPhoneUnreachedBannerBody =>
+      'Follow up via @beisen if you want to confirm a new time window.';
+
+  @override
+  String get aiPhoneSummaryTitle => 'AI Call Summary';
+
+  @override
+  String get aiPhoneSummaryEmpty =>
+      'No structured summary available yet. Tap “Refresh readback” below to check.';
+
+  @override
+  String get aiPhoneCitationsTitle => 'Transcript Citations';
+
+  @override
+  String get aiPhoneAuditTitle =>
+      'Read-only Audit Trail (1 dial max · 0 retries)';
+
+  @override
+  String get aiPhonePushedToBeisenBadge => 'Auto-pushed to @beisen';
+
+  @override
+  String get aiPhoneBotMissingFallback =>
+      '@beisen is not configured on this computer; opened @zp instead.';
+
+  @override
+  String get aiPhoneNoChatBotAvailable =>
+      'No @beisen or @zp bot found on this computer.';
 }

@@ -18,9 +18,15 @@ import 'connect_error.dart';
 import 'profile_page.dart';
 import 'thread_page.dart';
 
-/// Opens a bot's chat.
-void openChat(BuildContext context, String botId) {
-  unawaited(Navigator.of(context).push(MaterialPageRoute<void>(builder: (_) => ChatPage(botId: botId))));
+/// Opens a bot's chat, optionally pre-filling the composer with [initialText] (NEVER auto-sends).
+void openChat(BuildContext context, String botId, {String? initialText}) {
+  unawaited(
+    Navigator.of(context).push(
+      MaterialPageRoute<void>(
+        builder: (_) => ChatPage(botId: botId, initialText: initialText),
+      ),
+    ),
+  );
 }
 
 /// Opens a thread of a bot's chat; [quote] is the message of it the next reply answers.
@@ -67,9 +73,10 @@ class LinkBanner extends ConsumerWidget {
 /// A chat with one bot: what was said, oldest at the top, with threads folded under their messages, what bots say to
 /// each other at the team's level, the bot at work at the end, its questions, and the composer.
 class ChatPage extends ConsumerStatefulWidget {
-  const ChatPage({super.key, required this.botId});
+  const ChatPage({super.key, required this.botId, this.initialText});
 
   final String botId;
+  final String? initialText;
 
   @override
   ConsumerState<ChatPage> createState() => _ChatPageState();
@@ -78,6 +85,16 @@ class ChatPage extends ConsumerStatefulWidget {
 class _ChatPageState extends ConsumerState<ChatPage> {
   final _text = TextEditingController();
   bool _topicBusy = false;
+
+  @override
+  void initState() {
+    super.initState();
+    final initial = widget.initialText?.trim() ?? '';
+    if (initial.isNotEmpty) {
+      _text.text = initial;
+      _text.selection = TextSelection.collapsed(offset: initial.length);
+    }
+  }
 
   @override
   void dispose() {

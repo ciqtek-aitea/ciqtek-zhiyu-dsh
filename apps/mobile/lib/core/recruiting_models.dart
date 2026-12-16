@@ -1346,3 +1346,389 @@ class ZhiyuPushResult {
     );
   }
 }
+
+// ============================================================================
+// Item #347: Beisen Mavens+ AI Phone Read-Only Models (Mobile)
+// ============================================================================
+
+final RegExp _cnMobileRawRe = RegExp(r'(?<!\d)(1[3-9]\d)(\d{4})(\d{4})(?!\d)');
+
+/// Masks any raw 11-digit Chinese mobile number (`15712342171` -> `157****2171`) to prevent PII leaks.
+String maskMobilePhoneText(String input) {
+  if (input.isEmpty) return input;
+  return input.replaceAllMapped(_cnMobileRawRe, (m) => '${m.group(1)}****${m.group(3)}');
+}
+
+class BeisenPhoneTimeSlot {
+  const BeisenPhoneTimeSlot({required this.startTime, required this.endTime});
+
+  final String startTime;
+  final String endTime;
+
+  static BeisenPhoneTimeSlot? parse(Object? raw) {
+    final m = jMap(raw);
+    if (m.isEmpty) return null;
+    final start = jStr(m['startTime']).trim();
+    final end = jStr(m['endTime']).trim();
+    if (start.isEmpty || end.isEmpty) return null;
+    return BeisenPhoneTimeSlot(startTime: start, endTime: end);
+  }
+}
+
+class BeisenPhoneSlotVerification {
+  const BeisenPhoneSlotVerification({
+    this.status = 'not_applicable',
+    this.selectedSlotRaw,
+    this.offeredSlots = const [],
+    this.reason,
+  });
+
+  /// `matched` | `mismatch` | `unverifiable` | `not_applicable`
+  final String status;
+  final String? selectedSlotRaw;
+  final List<BeisenPhoneTimeSlot> offeredSlots;
+  final String? reason;
+
+  static BeisenPhoneSlotVerification parse(Object? raw) {
+    final m = jMap(raw);
+    if (m.isEmpty) return const BeisenPhoneSlotVerification();
+    final st = jStr(m['status']).trim();
+    final sel = jStr(m['selectedSlotRaw']).trim();
+    final rsn = jStr(m['reason']).trim();
+    return BeisenPhoneSlotVerification(
+      status: st.isEmpty ? 'not_applicable' : st,
+      selectedSlotRaw: sel.isEmpty ? null : maskMobilePhoneText(sel),
+      offeredSlots: [
+        for (final s in jList(m['offeredSlots'])) ?BeisenPhoneTimeSlot.parse(s),
+      ],
+      reason: rsn.isEmpty ? null : maskMobilePhoneText(rsn),
+    );
+  }
+}
+
+class BeisenPhoneCitationItem {
+  const BeisenPhoneCitationItem({
+    required this.id,
+    required this.source,
+    required this.quote,
+  });
+
+  final int id;
+  final String source;
+  final String quote;
+
+  static BeisenPhoneCitationItem? parse(Object? raw) {
+    final m = jMap(raw);
+    if (m.isEmpty) return null;
+    final quote = jStr(m['quote']).trim();
+    if (quote.isEmpty) return null;
+    final id = jInt(m['id']);
+    return BeisenPhoneCitationItem(
+      id: id > 0 ? id : 1,
+      source: jStr(m['source']).trim(),
+      quote: maskMobilePhoneText(quote),
+    );
+  }
+}
+
+class BeisenPhoneCounts {
+  const BeisenPhoneCounts({
+    this.all = 0,
+    this.calling = 0,
+    this.connected = 0,
+    this.unreached = 0,
+    this.unknown = 0,
+  });
+
+  final int all;
+  final int calling;
+  final int connected;
+  final int unreached;
+  final int unknown;
+
+  int get unreachedOrUnknown => unreached + unknown;
+
+  static BeisenPhoneCounts parse(Object? raw) {
+    final m = jMap(raw);
+    if (m.isEmpty) return const BeisenPhoneCounts();
+    return BeisenPhoneCounts(
+      all: jInt(m['all']),
+      calling: jInt(m['calling']),
+      connected: jInt(m['connected']),
+      unreached: jInt(m['unreached']),
+      unknown: jInt(m['unknown']),
+    );
+  }
+}
+
+class BeisenPhoneAuditTrace {
+  const BeisenPhoneAuditTrace({
+    this.operationId,
+    this.taskId,
+    this.asyncTaskId,
+    this.writesPerformed = 0,
+    this.pollerAttempts = 0,
+    this.notifiedAt,
+    this.notifiedChannel,
+  });
+
+  final String? operationId;
+  final String? taskId;
+  final String? asyncTaskId;
+  final int writesPerformed;
+  final int pollerAttempts;
+  final String? notifiedAt;
+  final String? notifiedChannel;
+
+  static BeisenPhoneAuditTrace parse(Object? raw) {
+    final m = jMap(raw);
+    if (m.isEmpty) return const BeisenPhoneAuditTrace();
+    String? optStr(String key) {
+      final v = jStr(m[key]).trim();
+      return v.isEmpty ? null : v;
+    }
+
+    return BeisenPhoneAuditTrace(
+      operationId: optStr('operationId'),
+      taskId: optStr('taskId'),
+      asyncTaskId: optStr('asyncTaskId'),
+      writesPerformed: jInt(m['writesPerformed']),
+      pollerAttempts: jInt(m['pollerAttempts']),
+      notifiedAt: optStr('notifiedAt'),
+      notifiedChannel: optStr('notifiedChannel'),
+    );
+  }
+}
+
+class BeisenPhoneCallItem {
+  const BeisenPhoneCallItem({
+    required this.id,
+    this.operationId,
+    this.taskId,
+    this.asyncTaskId,
+    this.applyId,
+    required this.candidateName,
+    this.phoneMasked,
+    this.jobTitle,
+    this.scenario = 'self_reservation_call',
+    this.scenarioLabel = '自助约面',
+    this.templateName,
+    this.interviewerName,
+    this.uiStatus = 'calling',
+    this.logicalStatus,
+    this.calledAt = '',
+    this.durationLabel,
+    this.shortConclusion = '',
+    this.selectedSlot,
+    this.slotMismatch = false,
+    this.slotVerification = const BeisenPhoneSlotVerification(),
+    this.summaryText,
+    this.citations = const [],
+    this.readbackSource,
+    this.cacheHit = false,
+    this.pushedToBeisenAt,
+    this.totalDials = 1,
+    this.errorMessage,
+  });
+
+  final String id;
+  final String? operationId;
+  final String? taskId;
+  final String? asyncTaskId;
+  final String? applyId;
+  final String candidateName;
+  final String? phoneMasked;
+  final String? jobTitle;
+  final String scenario;
+  final String scenarioLabel;
+  final String? templateName;
+  final String? interviewerName;
+
+  /// `calling` | `connected` | `unreached` | `unknown` | `failed`
+  final String uiStatus;
+  final String? logicalStatus;
+  final String calledAt;
+  final String? durationLabel;
+  final String shortConclusion;
+  final String? selectedSlot;
+  final bool slotMismatch;
+  final BeisenPhoneSlotVerification slotVerification;
+  final String? summaryText;
+  final List<BeisenPhoneCitationItem> citations;
+  final String? readbackSource;
+  final bool cacheHit;
+  final String? pushedToBeisenAt;
+  final int totalDials;
+  final String? errorMessage;
+
+  String get shortApplyId {
+    final a = (applyId ?? '').trim();
+    if (a.length <= 12) return a;
+    return '${a.substring(0, 8)}…${a.substring(a.length - 4)}';
+  }
+
+  /// Builds strictly masked Chinese follow-up prefill text for `@beisen` chat (NEVER auto-sent!).
+  String buildBeisenFollowUpPrefill() {
+    final parts = <String>[
+      '帮我跟进候选人「${maskMobilePhoneText(candidateName)}」',
+      if (phoneMasked != null && phoneMasked!.isNotEmpty) '（${maskMobilePhoneText(phoneMasked!)}）',
+      if (jobTitle != null && jobTitle!.isNotEmpty) '，应聘职位「${maskMobilePhoneText(jobTitle!)}」',
+      if (applyId != null && applyId!.isNotEmpty) '（applyId: $applyId）',
+      '。上次 AI 电话（$scenarioLabel）',
+      switch (uiStatus) {
+        'connected' => '已接通',
+        'calling' => '正在拨打中',
+        'unreached' => '未接通',
+        'unknown' => '状态待核实（已防重锁死）',
+        'failed' => '外呼异常',
+        _ => '状态：$uiStatus',
+      },
+      if (selectedSlot != null && selectedSlot!.isNotEmpty)
+        '，回读选定时段：${maskMobilePhoneText(selectedSlot!)}${slotMismatch ? '（与预检时段不一致，需核实）' : ''}',
+      if (shortConclusion.isNotEmpty) '，摘要：${maskMobilePhoneText(shortConclusion)}',
+      '。请先帮我核对最新进展并给出下一步建议（如需重新外呼或写北森，请先给我中文确认卡，不要直接执行）。',
+    ];
+    return maskMobilePhoneText(parts.join());
+  }
+
+  static BeisenPhoneCallItem? parse(Object? raw) {
+    final m = jMap(raw);
+    if (m.isEmpty) return null;
+    final id = jStr(m['id']).trim();
+    if (id.isEmpty) return null;
+
+    String? optStr(String key) {
+      final v = jStr(m[key]).trim();
+      return v.isEmpty ? null : maskMobilePhoneText(v);
+    }
+
+    final rawName = jStr(m['candidateName']).trim();
+    final uiStatus = jStr(m['uiStatus']).trim();
+    final scenario = jStr(m['scenario']).trim();
+    final scenarioLabel = jStr(m['scenarioLabel']).trim();
+    final totalDialsRaw = jInt(m['totalDials']);
+
+    return BeisenPhoneCallItem(
+      id: id,
+      operationId: optStr('operationId'),
+      taskId: optStr('taskId'),
+      asyncTaskId: optStr('asyncTaskId'),
+      applyId: optStr('applyId'),
+      candidateName: rawName.isEmpty ? '北森候选人' : maskMobilePhoneText(rawName),
+      phoneMasked: optStr('phoneMasked'),
+      jobTitle: optStr('jobTitle'),
+      scenario: scenario.isEmpty ? 'self_reservation_call' : scenario,
+      scenarioLabel: scenarioLabel.isEmpty
+          ? (scenario == 'intention_call' ? '人才激活' : '自助约面')
+          : scenarioLabel,
+      templateName: optStr('templateName'),
+      interviewerName: optStr('interviewerName'),
+      uiStatus: uiStatus.isEmpty ? 'calling' : uiStatus,
+      logicalStatus: optStr('logicalStatus'),
+      calledAt: jStr(m['calledAt']).trim(),
+      durationLabel: optStr('durationLabel'),
+      shortConclusion: maskMobilePhoneText(jStr(m['shortConclusion']).trim()),
+      selectedSlot: optStr('selectedSlot'),
+      slotMismatch: jTrue(m['slotMismatch']),
+      slotVerification: BeisenPhoneSlotVerification.parse(m['slotVerification']),
+      summaryText: optStr('summaryText'),
+      citations: [
+        for (final c in jList(m['citations'])) ?BeisenPhoneCitationItem.parse(c),
+      ],
+      readbackSource: optStr('readbackSource'),
+      cacheHit: jTrue(m['cacheHit']),
+      pushedToBeisenAt: optStr('pushedToBeisenAt'),
+      totalDials: totalDialsRaw > 0 ? totalDialsRaw : 1,
+      errorMessage: optStr('errorMessage'),
+    );
+  }
+}
+
+class BeisenPhoneCallsResponse {
+  const BeisenPhoneCallsResponse({
+    this.items = const [],
+    this.counts = const BeisenPhoneCounts(),
+    this.withinCallingWindow = true,
+    this.currentAsiaShanghaiTime = '',
+    this.beisenLoggedIn = true,
+    this.syncedAt = '',
+    this.degradedReason,
+  });
+
+  final List<BeisenPhoneCallItem> items;
+  final BeisenPhoneCounts counts;
+  final bool withinCallingWindow;
+  final String currentAsiaShanghaiTime;
+  final bool beisenLoggedIn;
+  final String syncedAt;
+  final String? degradedReason;
+
+  static BeisenPhoneCallsResponse parse(Object? raw) {
+    final top = jMap(raw);
+    final data = top['data'] is Map ? jMap(top['data']) : top;
+    final degraded = jStr(data['degradedReason']).trim();
+    return BeisenPhoneCallsResponse(
+      items: [
+        for (final row in jList(data['items'])) ?BeisenPhoneCallItem.parse(row),
+      ],
+      counts: BeisenPhoneCounts.parse(data['counts']),
+      withinCallingWindow: data['withinCallingWindow'] != false,
+      currentAsiaShanghaiTime: jStr(data['currentAsiaShanghaiTime']).trim(),
+      beisenLoggedIn: data['beisenLoggedIn'] != false,
+      syncedAt: jStr(data['syncedAt']).trim(),
+      degradedReason: degraded.isEmpty ? null : maskMobilePhoneText(degraded),
+    );
+  }
+}
+
+class BeisenPhoneCallDetailResponse {
+  const BeisenPhoneCallDetailResponse({
+    required this.item,
+    this.auditTrace = const BeisenPhoneAuditTrace(),
+  });
+
+  final BeisenPhoneCallItem item;
+  final BeisenPhoneAuditTrace auditTrace;
+
+  static BeisenPhoneCallDetailResponse? parse(Object? raw) {
+    final top = jMap(raw);
+    final data = top['data'] is Map ? jMap(top['data']) : top;
+    final item = BeisenPhoneCallItem.parse(data['item'] ?? data['call']);
+    if (item == null) return null;
+    return BeisenPhoneCallDetailResponse(
+      item: item,
+      auditTrace: BeisenPhoneAuditTrace.parse(data['auditTrace']),
+    );
+  }
+}
+
+class BeisenPhoneReadbackResponse {
+  const BeisenPhoneReadbackResponse({
+    required this.item,
+    this.source = 'history_cache',
+    this.writesPerformed = 0,
+    this.slotMismatch = false,
+    this.notifiedNow = false,
+  });
+
+  final BeisenPhoneCallItem item;
+  final String source;
+  final int writesPerformed;
+  final bool slotMismatch;
+  final bool notifiedNow;
+
+  static BeisenPhoneReadbackResponse? parse(Object? raw) {
+    final top = jMap(raw);
+    final data = top['data'] is Map ? jMap(top['data']) : top;
+    final item = BeisenPhoneCallItem.parse(data['item'] ?? data['call']);
+    if (item == null) return null;
+    final src = jStr(data['source']).trim();
+    return BeisenPhoneReadbackResponse(
+      item: item,
+      source: src.isEmpty ? 'history_cache' : src,
+      writesPerformed: jInt(data['writesPerformed']),
+      slotMismatch: jTrue(data['slotMismatch']) || item.slotMismatch,
+      notifiedNow: jTrue(data['notifiedNow']),
+    );
+  }
+}

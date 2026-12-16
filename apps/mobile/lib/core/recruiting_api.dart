@@ -542,4 +542,63 @@ class RecruitingApi {
         final okMap = await _assertJsonOk(raw);
         return ZhiyuPushResult.parse(okMap, fallbackRequestId: req.requestId);
       });
+
+  // ==========================================================================
+  // Item #347: Beisen AI Phone Read-Only & Idempotent Readback Routes ONLY
+  // (ZERO mobile execute/dial/preview/continue/cancel calls!)
+  // ==========================================================================
+
+  /// 10. `GET /__dsh_bots/recruiting/beisen/phone/calls` (read-only ledger)
+  Future<BeisenPhoneCallsResponse> listBeisenPhoneCalls({
+    String? status,
+    String? q,
+    bool sync = true,
+    int limit = 60,
+  }) =>
+      _withOneIdRetry((headers) async {
+        final params = <String, String>{
+          if (status != null && status.trim().isNotEmpty && status.trim() != 'all') 'status': status.trim(),
+          if (q != null && q.trim().isNotEmpty) 'q': q.trim(),
+          if (!sync) 'sync': '0',
+          'limit': '$limit',
+        };
+        final qs = params.isEmpty ? '' : '?${Uri(queryParameters: params).query}';
+        final raw = await api.get('$_prefix/beisen/phone/calls$qs', extraHeaders: headers);
+        final okMap = await _assertJsonOk(raw);
+        return BeisenPhoneCallsResponse.parse(okMap);
+      });
+
+  /// 11. `GET /__dsh_bots/recruiting/beisen/phone/calls/:id` (read-only detail + audit trace)
+  Future<BeisenPhoneCallDetailResponse?> getBeisenPhoneCallDetail(String id) =>
+      _withOneIdRetry((headers) async {
+        final encodedId = Uri.encodeComponent(id);
+        final raw = await api.get('$_prefix/beisen/phone/calls/$encodedId', extraHeaders: headers);
+        final okMap = await _assertJsonOk(raw);
+        return BeisenPhoneCallDetailResponse.parse(okMap);
+      });
+
+  /// 12. `POST /__dsh_bots/recruiting/beisen/phone/calls/:id/readback` (idempotent readback, 0 redials)
+  Future<BeisenPhoneReadbackResponse> readbackBeisenPhoneCall(
+    String id, {
+    bool allowFetchResult = true,
+  }) =>
+      _withOneIdRetry((headers) async {
+        final encodedId = Uri.encodeComponent(id);
+        final raw = await api.post(
+          '$_prefix/beisen/phone/calls/$encodedId/readback',
+          {'allowFetchResult': allowFetchResult},
+          timeout: const Duration(seconds: 45),
+          extraHeaders: headers,
+        );
+        final okMap = await _assertJsonOk(raw);
+        final parsed = BeisenPhoneReadbackResponse.parse(okMap);
+        if (parsed == null) {
+          throw const RecruitingApiException(
+            kind: RecruitingErrorKind.other,
+            code: 'INVALID_READBACK_RESPONSE',
+            message: '回读返回数据为空，请稍后重试',
+          );
+        }
+        return parsed;
+      });
 }

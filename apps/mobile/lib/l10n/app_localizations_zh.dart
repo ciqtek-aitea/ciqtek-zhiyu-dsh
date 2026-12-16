@@ -4086,4 +4086,161 @@ class AppLocalizationsZh extends AppLocalizations {
 
   @override
   String get detailSwitchToTextAi => '查看文本与AI摘要';
+
+  @override
+  String get segmentAiPhone => 'AI 电话';
+
+  @override
+  String get aiPhoneKpiCalling => '进行中';
+
+  @override
+  String get aiPhoneKpiConnected => '已接通';
+
+  @override
+  String get aiPhoneKpiUnreached => '未接通';
+
+  @override
+  String get aiPhoneFilterAll => '全部';
+
+  @override
+  String get aiPhoneFilterCalling => '进行中';
+
+  @override
+  String get aiPhoneFilterConnected => '已接通';
+
+  @override
+  String get aiPhoneFilterUnreached => '未接通';
+
+  @override
+  String get aiPhoneStatusCalling => '拨打中';
+
+  @override
+  String get aiPhoneStatusConnected => '已接通';
+
+  @override
+  String get aiPhoneStatusUnreached => '未接通';
+
+  @override
+  String get aiPhoneStatusUnknown => '待核实';
+
+  @override
+  String get aiPhoneStatusFailed => '异常';
+
+  @override
+  String get aiPhoneWindowIn => '09:00–21:00 合规时段';
+
+  @override
+  String get aiPhoneWindowOut => '21:00–09:00 禁拨';
+
+  @override
+  String get aiPhoneEmptyTitle => '暂无北森 AI 外呼记录';
+
+  @override
+  String get aiPhoneEmptyBody =>
+      '在电脑端北森「AI 电话」或通过 @beisen 发起单人外呼后，挂断结果与结构化摘要将自动同步至此。';
+
+  @override
+  String aiPhoneOfflineTitle(String name) {
+    return '配对电脑「$name」当前离线';
+  }
+
+  @override
+  String get aiPhoneOfflineBody =>
+      '查看 AI 电话台账与刷新回读需配对电脑在线；旁边「知遇」始终 24×7 独立直连，不受电脑离线影响。';
+
+  @override
+  String aiPhoneOfflineLastSynced(String time) {
+    return '上次同步：$time';
+  }
+
+  @override
+  String get aiPhoneOfflineNeverSynced => '上次同步：本次会话尚未同步';
+
+  @override
+  String get aiPhoneOfflineGoZhiyuCta => '去「知遇」查看（24×7 可用）';
+
+  @override
+  String get aiPhoneOfflineRetryCta => '重试连接电脑';
+
+  @override
+  String aiPhoneOfflineCachedHeader(int count) {
+    return '上次缓存快照（仅只读浏览 · $count 条）';
+  }
+
+  @override
+  String get aiPhoneUpgradeTitle => '需升级电脑端知遇 DSH';
+
+  @override
+  String aiPhoneUpgradeBody(String name) {
+    return '电脑「$name」尚未开放 AI 电话回读接口，请升级电脑端 DSH 后即可在手机端查阅通话摘要。';
+  }
+
+  @override
+  String get aiPhoneDetailTitle => '外呼详情';
+
+  @override
+  String get aiPhoneRefreshReadback => '刷新回读';
+
+  @override
+  String get aiPhoneFollowUpBeisen => '去 @beisen 跟进';
+
+  @override
+  String get aiPhoneReadbackCacheHit => '命中 GetTaskHistoryV2 历史缓存 · 0 写入（0 重拨）';
+
+  @override
+  String get aiPhoneReadbackPulled => '已完成最新回执拉取（0 重拨）';
+
+  @override
+  String aiPhoneReadbackFailed(String detail) {
+    return '刷新回读失败：$detail';
+  }
+
+  @override
+  String get aiPhoneSlotMismatchTitle => '回读时段与预检选项不一致 · 请 HR 核实';
+
+  @override
+  String get aiPhoneSlotMatchedBadge => '已核对与预检时段一致';
+
+  @override
+  String get aiPhoneCallingBannerTitle =>
+      'AIRecruiter 外呼进行中 · 每 12 秒纯只读轮询（0 重拨）';
+
+  @override
+  String get aiPhoneCallingBannerBody =>
+      '通话结束后将自动回读摘要并推送至 @beisen；结束前不虚构时长与摘要。';
+
+  @override
+  String get aiPhoneUnknownBannerTitle => '状态待核实（outcome_unknown）· 已锁死防重拨';
+
+  @override
+  String get aiPhoneUnknownBannerBody => '为防重复拨打已禁止重试，请点击下方「刷新回读」执行纯只读对账。';
+
+  @override
+  String get aiPhoneUnreachedBannerTitle => '候选人未接通 · 0 自动重拨保障';
+
+  @override
+  String get aiPhoneUnreachedBannerBody =>
+      '系统绝不自动重拨；如需换时段再联系，请点右下角去 @beisen 确认跟进。';
+
+  @override
+  String get aiPhoneSummaryTitle => 'AI 通话结构化摘要';
+
+  @override
+  String get aiPhoneSummaryEmpty => '暂未拉取到通话摘要正文，可点击下方「刷新回读」纯只读拉取北森回执。';
+
+  @override
+  String get aiPhoneCitationsTitle => '对话溯源引文';
+
+  @override
+  String get aiPhoneAuditTitle => '只读审计与防重轨迹（严格 1 次 · 0 重试）';
+
+  @override
+  String get aiPhonePushedToBeisenBadge => '已自动回读并推送至 @beisen';
+
+  @override
+  String get aiPhoneBotMissingFallback => '未找到 @beisen，已为你转至 @zp 聊天预填跟进内容。';
+
+  @override
+  String get aiPhoneNoChatBotAvailable =>
+      '当前电脑未找到 @beisen 或 @zp，请先在聊天页检查 Bot 列表。';
 }
