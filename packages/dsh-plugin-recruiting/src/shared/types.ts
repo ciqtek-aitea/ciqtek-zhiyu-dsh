@@ -196,6 +196,9 @@ export interface ChannelReconcileStaleLockResult {
     hasSubmission: boolean
     receiptOutcome: string | null
     intentStatus: string | null
+    receiptState?: string | null
+    unreadable?: boolean
+    provenPreSubmission?: boolean
   } | null
   confirmed?: boolean | null
   historyCount?: number | null

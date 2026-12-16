@@ -363,7 +363,7 @@ setInterval(() => {}, 1000);
       gracefulKillMs: 5_000
     })
     expect(find('recruit-boss.mjs:send')).toMatchObject({
-      timeoutMs: 180_000,
+      timeoutMs: 300_000,
       maxTimeoutMs: 600_000,
       gracefulKillMs: 5_000
     })

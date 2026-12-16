@@ -523,6 +523,65 @@ function formatWriteLockOperationChinese(op?: string | null): string {
   return '写入操作'
 }
 
+export interface OneClickSafeRecoveryFollowup {
+  readonly confirmDisposition: StaleLockConfirmDisposition
+  readonly requestId?: string
+  readonly settleAllHistorical?: boolean
+  readonly reason: string
+}
+
+/**
+ * Item #336: Deterministic follow-up disposition router for the `"确认恢复（不重发）"` button.
+ * - Proven-unsubmitted dead locks (`pidAlive === false && hasSubmission === false && !unreadable`,
+ *   including `missing-receipt` / `prepared` with `ageHours < 24`) ALWAYS route to `confirmed-not-sent`
+ *   and NEVER fall into the 24-hour `abandoned-no-retry` legacy batch path.
+ * - Fail-closed: NEVER returns a follow-up settle when `pidAlive === true`, `unreadable === true`,
+ *   or `<24h` `hasSubmission === true` (`canConfirmSettle === false && canAbandonHistorical === false`).
+ */
+export function resolveOneClickSafeRecoveryFollowup(
+  res: ChannelReconcileStaleLockResult
+): OneClickSafeRecoveryFollowup | null {
+  if (res.cleared || res.lock?.pidAlive === true || res.lock?.unreadable === true) {
+    return null
+  }
+  const reqId = res.evidence?.requestId ?? res.lock?.requestId ?? undefined
+  const isProvenUnsubmittedDeadLock = Boolean(
+    res.lock &&
+      res.lock.pidAlive === false &&
+      res.lock.hasSubmission === false &&
+      (res.lock.provenPreSubmission === true ||
+        res.lock.receiptState === 'missing-receipt' ||
+        res.lock.intentStatus === 'prepared')
+  )
+  if (
+    isProvenUnsubmittedDeadLock ||
+    (res.canConfirmSettle && res.recommendedDisposition === 'confirmed-not-sent')
+  ) {
+    return {
+      ...(reqId ? { requestId: reqId } : {}),
+      confirmDisposition: 'confirmed-not-sent',
+      reason: isProvenUnsubmittedDeadLock
+        ? 'HR 一键安全恢复：预提交死锁无提交回执（hasSubmission=false，pidAlive=false），离线 confirmed-not-sent 归档结案且绝不重发'
+        : 'HR 一键安全恢复：只读核实未发出，安全归档残留锁且绝不重发'
+    }
+  }
+  if (res.canConfirmSettle && res.recommendedDisposition === 'confirmed-sent') {
+    return {
+      ...(reqId ? { requestId: reqId } : {}),
+      confirmDisposition: 'confirmed-sent',
+      reason: 'HR 一键安全恢复：只读核实已发出，安全归档结案且绝不重发'
+    }
+  }
+  if (res.canAbandonHistorical && res.lock?.hasSubmission !== true) {
+    return {
+      settleAllHistorical: true,
+      confirmDisposition: 'abandoned-no-retry',
+      reason: 'HR 一键安全恢复：安全归档历史未决记录并恢复自动寻聘（永不重发）'
+    }
+  }
+  return null
+}
+
 function resolveSlotDisplayName(
   slot: Pick<ChannelAccountSlotStatusView, 'label' | 'labelCustomized' | 'accountName'>,
   status?: ChannelSessionStatus
@@ -1489,36 +1548,12 @@ export function ChannelBrowserTab({
       const accountOpt =
         activeAccountId !== DEFAULT_ACCOUNT_SLOT_ID ? { accountId: activeAccountId } : {}
       let finalRes = await apiClient.reconcileStaleLock(activePlatform, accountOpt)
-      if (!finalRes.cleared && finalRes.lock?.pidAlive !== true) {
-        const reqId = finalRes.evidence?.requestId ?? finalRes.lock?.requestId ?? undefined
-        if (
-          finalRes.canConfirmSettle &&
-          finalRes.recommendedDisposition === 'confirmed-not-sent'
-        ) {
-          finalRes = await apiClient.reconcileStaleLock(activePlatform, {
-            ...accountOpt,
-            ...(reqId ? { requestId: reqId } : {}),
-            confirmDisposition: 'confirmed-not-sent',
-            reason: 'HR 一键安全恢复：只读核实未发出，安全归档残留锁且绝不重发'
-          })
-        } else if (
-          finalRes.canConfirmSettle &&
-          finalRes.recommendedDisposition === 'confirmed-sent'
-        ) {
-          finalRes = await apiClient.reconcileStaleLock(activePlatform, {
-            ...accountOpt,
-            ...(reqId ? { requestId: reqId } : {}),
-            confirmDisposition: 'confirmed-sent',
-            reason: 'HR 一键安全恢复：只读核实已发出，安全归档结案且绝不重发'
-          })
-        } else if (finalRes.canAbandonHistorical && finalRes.lock?.hasSubmission !== true) {
-          finalRes = await apiClient.reconcileStaleLock(activePlatform, {
-            ...accountOpt,
-            settleAllHistorical: true,
-            confirmDisposition: 'abandoned-no-retry',
-            reason: 'HR 一键安全恢复：安全归档历史未决记录并恢复自动寻聘（永不重发）'
-          })
-        }
+      const followup = resolveOneClickSafeRecoveryFollowup(finalRes)
+      if (followup) {
+        finalRes = await apiClient.reconcileStaleLock(activePlatform, {
+          ...accountOpt,
+          ...followup
+        })
       }
 
       let nextStatus = finalRes.status

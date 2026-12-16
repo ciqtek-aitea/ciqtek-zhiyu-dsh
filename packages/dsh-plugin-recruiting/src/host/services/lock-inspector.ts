@@ -50,6 +50,11 @@ export interface InspectedLockRecord {
   receiptOutcome: string | null
   definitiveNoEffect: boolean
   intentStatus: string | null
+  intentPresent: boolean
+  receiptPresent: boolean
+  receiptState: string | null
+  unreadable: boolean
+  provenPreSubmission: boolean
   startedAt: string | null
   ageMs: number
   stale: boolean
@@ -69,6 +74,10 @@ export interface InspectedUnresolvedIntent {
   hasSubmission: boolean
   definitiveNoEffect: boolean
   idempotentMarkRead: boolean
+  receiptPresent: boolean
+  receiptState: string | null
+  unreadable: boolean
+  provenPreSubmission: boolean
 }
 
 export interface SlotLockInspectionResult {
@@ -422,12 +431,20 @@ async function readJsonSafe(filePath: string): Promise<Record<string, unknown> |
   }
 }
 
-async function fileExistsNonSymlink(filePath: string): Promise<boolean> {
+async function inspectSubmissionFile(
+  filePath: string
+): Promise<{ present: boolean; unreadable: boolean }> {
   try {
     const stat = await fs.lstat(filePath)
-    return !stat.isSymbolicLink() && stat.isFile()
-  } catch {
-    return false
+    if (stat.isSymbolicLink() || !stat.isFile()) {
+      return { present: true, unreadable: true }
+    }
+    return { present: true, unreadable: false }
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException)?.code === 'ENOENT') {
+      return { present: false, unreadable: false }
+    }
+    return { present: true, unreadable: true }
   }
 }
 
@@ -436,10 +453,11 @@ function parseLockContent(raw: string): {
   requestId: string | null
   operation: string | null
   startedAt: string | null
+  unreadable: boolean
 } {
   const trimmed = raw.trim()
   if (!trimmed) {
-    return { pid: null, requestId: null, operation: null, startedAt: null }
+    return { pid: null, requestId: null, operation: null, startedAt: null, unreadable: false }
   }
   if (/^\d+$/.test(trimmed)) {
     const num = Number(trimmed)
@@ -447,26 +465,31 @@ function parseLockContent(raw: string): {
       pid: Number.isInteger(num) && num > 0 ? num : null,
       requestId: null,
       operation: null,
-      startedAt: null
+      startedAt: null,
+      unreadable: false
     }
   }
   if (trimmed.startsWith('{')) {
     try {
-      const parsed = JSON.parse(trimmed) as Record<string, unknown>
-      const rawPid = parsed.pid ?? parsed.ownerPid
+      const parsed = JSON.parse(trimmed) as unknown
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+        return { pid: null, requestId: null, operation: null, startedAt: null, unreadable: true }
+      }
+      const rec = parsed as Record<string, unknown>
+      const rawPid = rec.pid ?? rec.ownerPid
       const pid =
         typeof rawPid === 'number' && Number.isInteger(rawPid) && rawPid > 0 ? rawPid : null
-      const requestId = sanitizeSafeToken(parsed.requestId ?? parsed.reqId)
+      const requestId = sanitizeSafeToken(rec.requestId ?? rec.reqId)
       const operation = sanitizeSafeToken(
-        parsed.operation ?? parsed.action ?? parsed.kind ?? parsed.mode
+        rec.operation ?? rec.action ?? rec.kind ?? rec.mode
       )
-      const startedAt = sanitizeIsoTimestamp(parsed.startedAt ?? parsed.at ?? parsed.createdAt)
-      return { pid, requestId, operation, startedAt }
+      const startedAt = sanitizeIsoTimestamp(rec.startedAt ?? rec.at ?? rec.createdAt)
+      return { pid, requestId, operation, startedAt, unreadable: false }
     } catch {
-      return { pid: null, requestId: null, operation: null, startedAt: null }
+      return { pid: null, requestId: null, operation: null, startedAt: null, unreadable: true }
     }
   }
-  return { pid: null, requestId: null, operation: null, startedAt: null }
+  return { pid: null, requestId: null, operation: null, startedAt: null, unreadable: true }
 }
 
 const UNRESOLVED_INTENT_STATUSES = new Set([
@@ -694,6 +717,7 @@ export async function inspectSlotLocksAndIntents(
       const ageMs = Math.max(0, nowMs - stat.mtimeMs)
 
       let rawContent = ''
+      let lockReadFailed = false
       if (stat.isDirectory()) {
         for (const metaName of ['owner.json', 'lock.json', 'pid']) {
           const metaPath = path.join(target.lockPath, metaName)
@@ -707,7 +731,11 @@ export async function inspectSlotLocksAndIntents(
           }
         }
       } else if (stat.isFile()) {
-        rawContent = await fs.readFile(target.lockPath, 'utf8').catch(() => '')
+        try {
+          rawContent = await fs.readFile(target.lockPath, 'utf8')
+        } catch {
+          lockReadFailed = true
+        }
       }
 
       const parsedLock = parseLockContent(rawContent)
@@ -719,58 +747,101 @@ export async function inspectSlotLocksAndIntents(
       let receiptOutcome: string | null = null
       let definitiveNoEffect = false
       let intentStatus: string | null = null
+      let intentPresent = false
+      let receiptPresent = false
+      let receiptState: string | null = null
+      let unreadable = lockReadFailed || parsedLock.unreadable
 
       if (requestId) {
         // 1. Inspect BOSS-style sibling <requestId>.intent.json / .submission.json / .receipt.json
-        const intentObj = await readJsonSafe(path.join(target.lockDir, `${requestId}.intent.json`))
-        if (intentObj) {
-          operation =
-            operation ??
-            sanitizeSafeToken(intentObj.operation ?? intentObj.action ?? intentObj.kind)
-          intentStatus = sanitizeSafeToken(intentObj.status)
-          if (intentObj.definitiveNoEffect === true) definitiveNoEffect = true
+        const intentInfo = await readReceiptFileStatus(
+          path.join(target.lockDir, `${requestId}.intent.json`)
+        )
+        const intentObj = intentInfo.data
+        if (intentInfo.present) {
+          intentPresent = true
+          if (intentInfo.unreadable) {
+            unreadable = true
+          } else if (intentObj) {
+            operation =
+              operation ??
+              sanitizeSafeToken(intentObj.operation ?? intentObj.action ?? intentObj.kind)
+            intentStatus = sanitizeSafeToken(intentObj.status)
+            if (intentObj.definitiveNoEffect === true) definitiveNoEffect = true
+          }
         }
 
-        const subExists = await fileExistsNonSymlink(
+        const subInfo = await inspectSubmissionFile(
           path.join(target.lockDir, `${requestId}.submission.json`)
         )
-        if (subExists) {
+        if (subInfo.present) {
           hasSubmission = true
+          if (subInfo.unreadable) unreadable = true
         }
 
-        const receiptObj = await readJsonSafe(
+        const receiptInfo = await readReceiptFileStatus(
           path.join(target.lockDir, `${requestId}.receipt.json`)
         )
-        if (receiptObj) {
-          operation =
-            operation ??
-            sanitizeSafeToken(receiptObj.operation ?? receiptObj.action ?? receiptObj.kind)
-          receiptOutcome = sanitizeSafeToken(receiptObj.outcome ?? receiptObj.status)
-          if (receiptObj.definitiveNoEffect === true) definitiveNoEffect = true
-          if (receiptObj.hasSubmission === true || receiptObj.submissionRecorded === true) {
-            hasSubmission = true
+        const receiptObj = receiptInfo.data
+        if (receiptInfo.present) {
+          receiptPresent = true
+          if (receiptInfo.unreadable || !receiptObj) {
+            unreadable = true
+            receiptState = 'unreadable-receipt'
+          } else {
+            operation =
+              operation ??
+              sanitizeSafeToken(receiptObj.operation ?? receiptObj.action ?? receiptObj.kind)
+            receiptOutcome = sanitizeSafeToken(receiptObj.outcome ?? receiptObj.status)
+            if (receiptObj.definitiveNoEffect === true) definitiveNoEffect = true
+            if (receiptObj.hasSubmission === true || receiptObj.submissionRecorded === true) {
+              hasSubmission = true
+            }
+            receiptState = classifyBossJournalReceipt(receiptInfo, { operation }).state
           }
+        } else if (target.sourceArea === 'hex_journal' || options.platform === 'boss') {
+          receiptState = 'missing-receipt'
         }
 
         // 2. Inspect Zhilian-style requests/<requestId>.json
-        const zhilianIntentObj = await readJsonSafe(
+        const zhilianIntentInfo = await readReceiptFileStatus(
           path.join(target.lockDir, 'requests', `${requestId}.json`)
         )
-        if (zhilianIntentObj) {
-          operation =
-            operation ??
-            sanitizeSafeToken(
-              zhilianIntentObj.action ?? zhilianIntentObj.operation ?? zhilianIntentObj.kind
-            )
-          intentStatus = intentStatus ?? sanitizeSafeToken(zhilianIntentObj.status)
-          if (zhilianIntentObj.definitiveNoEffect === true) definitiveNoEffect = true
-          if (
-            zhilianIntentObj.hasSubmission === true ||
-            ((intentStatus === 'submitted' || intentStatus === 'submitted_or_unknown') &&
-              !isIdempotentReadStateOperation(operation))
-          ) {
-            hasSubmission = true
+        const zhilianIntentObj = zhilianIntentInfo.data
+        if (zhilianIntentInfo.present) {
+          intentPresent = true
+          if (zhilianIntentInfo.unreadable || !zhilianIntentObj) {
+            unreadable = true
+            receiptState = 'unreadable-receipt'
+          } else {
+            operation =
+              operation ??
+              sanitizeSafeToken(
+                zhilianIntentObj.action ?? zhilianIntentObj.operation ?? zhilianIntentObj.kind
+              )
+            intentStatus = intentStatus ?? sanitizeSafeToken(zhilianIntentObj.status)
+            if (zhilianIntentObj.definitiveNoEffect === true) definitiveNoEffect = true
+            const lowerZhilianStatus = intentStatus?.toLowerCase() ?? ''
+            if (
+              zhilianIntentObj.hasSubmission === true ||
+              (lowerZhilianStatus !== '' &&
+                lowerZhilianStatus !== 'prepared' &&
+                !isIdempotentReadStateOperation(operation) &&
+                zhilianIntentObj.definitiveNoEffect !== true)
+            ) {
+              hasSubmission = true
+            }
+            if (lowerZhilianStatus === 'prepared') {
+              receiptPresent = false
+              receiptState = 'missing-receipt'
+            } else if (lowerZhilianStatus) {
+              receiptPresent = true
+              receiptState = lowerZhilianStatus
+            }
           }
+        } else if (options.platform === 'zhilian' && target.sourceArea === 'root') {
+          receiptPresent = false
+          receiptState = 'missing-receipt'
         }
       }
 
@@ -784,7 +855,29 @@ export async function inspectSlotLocksAndIntents(
 
       const stale = pidAlive === false || (pid === null && ageMs >= staleLockThresholdMs)
       const suppressedIdempotentMarkRead =
-        !isPacingMutex && stale && pidAlive === false && isIdempotentReadStateOperation(operation)
+        !isPacingMutex &&
+        !unreadable &&
+        stale &&
+        pidAlive === false &&
+        isIdempotentReadStateOperation(operation)
+
+      const lowerIntentStatus = intentStatus?.toLowerCase() ?? ''
+      const provenPreSubmission = Boolean(
+        !isPacingMutex &&
+          !unreadable &&
+          pidAlive === false &&
+          hasSubmission === false &&
+          !receiptPresent &&
+          (definitiveNoEffect === true ||
+            lowerIntentStatus === 'prepared' ||
+            (target.sourceArea === 'hex_journal' &&
+              intentPresent &&
+              receiptState === 'missing-receipt') ||
+            (options.platform === 'zhilian' &&
+              target.sourceArea === 'root' &&
+              Boolean(requestId) &&
+              receiptState === 'missing-receipt'))
+      )
 
       locks.push({
         lockPath: target.lockPath,
@@ -799,6 +892,11 @@ export async function inspectSlotLocksAndIntents(
         receiptOutcome,
         definitiveNoEffect,
         intentStatus,
+        intentPresent,
+        receiptPresent,
+        receiptState,
+        unreadable,
+        provenPreSubmission,
         startedAt: parsedLock.startedAt,
         ageMs,
         stale,
@@ -850,6 +948,11 @@ export async function inspectSlotLocksAndIntents(
           seenIntentIds.add(requestId)
           const operation = sanitizeSafeToken(intent.kind ?? intent.operation ?? intent.action)
           const idempotentMarkRead = isIdempotentReadStateOperation(operation)
+          const lowerStatus = status.toLowerCase()
+          const hasSubmission = lowerStatus !== 'prepared' && !idempotentMarkRead
+          const definitiveNoEffect = intent.definitiveNoEffect === true
+          const receiptPresent = lowerStatus !== 'prepared'
+          const receiptState = lowerStatus === 'prepared' ? 'missing-receipt' : lowerStatus
           allUnresolvedIntents.push({
             sourcePath: statePath,
             displayPath: `account-sessions/${redactSegment(entry.name)}`,
@@ -859,9 +962,14 @@ export async function inspectSlotLocksAndIntents(
             status,
             startedAt: sanitizeIsoTimestamp(intent.startedAt ?? intent.createdAt ?? intent.at),
             finishedAt: sanitizeIsoTimestamp(intent.finishedAt ?? intent.updatedAt),
-            hasSubmission: status.toLowerCase() !== 'prepared' && !idempotentMarkRead,
-            definitiveNoEffect: intent.definitiveNoEffect === true,
-            idempotentMarkRead
+            hasSubmission,
+            definitiveNoEffect,
+            idempotentMarkRead,
+            receiptPresent,
+            receiptState,
+            unreadable: false,
+            provenPreSubmission:
+              !hasSubmission && (lowerStatus === 'prepared' || definitiveNoEffect)
           })
         }
       }
@@ -905,6 +1013,13 @@ export async function inspectSlotLocksAndIntents(
         seenIntentIds.add(requestId)
         const operation = sanitizeSafeToken(intent.action ?? intent.operation ?? intent.kind)
         const idempotentMarkRead = isIdempotentReadStateOperation(operation)
+        const lowerStatus = status.toLowerCase()
+        const definitiveNoEffect = intent.definitiveNoEffect === true
+        const hasSubmission =
+          intent.hasSubmission === true ||
+          (lowerStatus !== 'prepared' && !idempotentMarkRead && !definitiveNoEffect)
+        const receiptPresent = lowerStatus !== 'prepared'
+        const receiptState = lowerStatus === 'prepared' ? 'missing-receipt' : lowerStatus
         allUnresolvedIntents.push({
           sourcePath: reqPath,
           displayPath: `requests/${entry.name}`,
@@ -914,11 +1029,14 @@ export async function inspectSlotLocksAndIntents(
           status,
           startedAt: sanitizeIsoTimestamp(intent.startedAt ?? intent.createdAt ?? intent.at),
           finishedAt: sanitizeIsoTimestamp(intent.finishedAt ?? intent.updatedAt),
-          hasSubmission:
-            intent.hasSubmission === true ||
-            (status.toLowerCase() !== 'prepared' && !idempotentMarkRead),
-          definitiveNoEffect: intent.definitiveNoEffect === true,
-          idempotentMarkRead
+          hasSubmission,
+          definitiveNoEffect,
+          idempotentMarkRead,
+          receiptPresent,
+          receiptState,
+          unreadable: false,
+          provenPreSubmission:
+            !hasSubmission && (lowerStatus === 'prepared' || definitiveNoEffect)
         })
       }
     }
@@ -938,7 +1056,8 @@ export async function inspectSlotLocksAndIntents(
         const requestId = sanitizeSafeToken(entry.name.replace(/\.intent\.json$/i, ''))
         if (!requestId || seenIntentIds.has(requestId)) continue
         const intentPath = path.join(subdir.fullPath, entry.name)
-        const intent = (await readJsonSafe(intentPath)) ?? {}
+        const intentInfo = await readReceiptFileStatus(intentPath)
+        const intent = intentInfo.data ?? {}
         const receiptInfo = await readReceiptFileStatus(
           path.join(subdir.fullPath, `${requestId}.receipt.json`)
         )
@@ -954,10 +1073,14 @@ export async function inspectSlotLocksAndIntents(
         const receiptOutcome = sanitizeSafeToken(receipt?.outcome ?? receipt?.status)
         const definitiveNoEffect =
           receipt?.definitiveNoEffect === true || intent.definitiveNoEffect === true
+        const subInfo = await inspectSubmissionFile(
+          path.join(subdir.fullPath, `${requestId}.submission.json`)
+        )
         const hasSubmission =
-          (await fileExistsNonSymlink(path.join(subdir.fullPath, `${requestId}.submission.json`))) ||
+          subInfo.present ||
           receipt?.hasSubmission === true ||
           receipt?.submissionRecorded === true
+        const unreadable = intentInfo.unreadable || receiptInfo.unreadable || subInfo.unreadable
         const status = !receiptInfo.present
           ? (sanitizeSafeToken(intent.status) ?? 'prepared')
           : receiptInfo.unreadable || !receipt
@@ -977,7 +1100,16 @@ export async function inspectSlotLocksAndIntents(
           ),
           hasSubmission,
           definitiveNoEffect,
-          idempotentMarkRead
+          idempotentMarkRead,
+          receiptPresent: receiptInfo.present,
+          receiptState: classification.state,
+          unreadable,
+          provenPreSubmission: Boolean(
+            !unreadable &&
+              !hasSubmission &&
+              ((!receiptInfo.present && classification.state === 'missing-receipt') ||
+                definitiveNoEffect)
+          )
         })
       }
     } catch {
@@ -1009,7 +1141,14 @@ export async function inspectSlotLocksAndIntents(
     const fileName = path.basename(lock.lockPath)
     const stem = fileName.replace(/\.lock$/i, '')
     const siblingStatePath = path.resolve(lock.lockDir, `${stem}.state.json`)
-    const siblingStateExists = await fileExistsNonSymlink(siblingStatePath)
+    const siblingStateInfo = await readReceiptFileStatus(siblingStatePath)
+    const siblingStateExists = siblingStateInfo.present && !siblingStateInfo.unreadable
+
+    if (siblingStateInfo.present && siblingStateInfo.unreadable) {
+      lock.unreadable = true
+      lock.provenPreSubmission = false
+      continue
+    }
 
     const matchingIntents = lock.requestId
       ? unresolvedIntents.filter((i) => i.requestId === lock.requestId)
@@ -1021,12 +1160,22 @@ export async function inspectSlotLocksAndIntents(
       const primaryIntent = matchingIntents[0]!
       if (!lock.requestId) {
         lock.requestId = primaryIntent.requestId
-        lock.operation = lock.operation ?? primaryIntent.operation
-        lock.intentStatus = lock.intentStatus ?? primaryIntent.status
-        lock.hasSubmission = lock.hasSubmission || primaryIntent.hasSubmission
-        lock.definitiveNoEffect = lock.definitiveNoEffect || primaryIntent.definitiveNoEffect
       }
-    } else if (lock.pidAlive === false) {
+      lock.operation = lock.operation ?? primaryIntent.operation
+      lock.intentPresent = true
+      lock.intentStatus = lock.intentStatus ?? primaryIntent.status
+      lock.hasSubmission = lock.hasSubmission || primaryIntent.hasSubmission
+      lock.definitiveNoEffect = lock.definitiveNoEffect || primaryIntent.definitiveNoEffect
+      lock.receiptPresent = lock.receiptPresent || primaryIntent.receiptPresent
+      lock.receiptState = lock.receiptState ?? primaryIntent.receiptState
+      lock.unreadable = lock.unreadable || primaryIntent.unreadable
+      lock.provenPreSubmission = Boolean(
+        !lock.unreadable &&
+          lock.pidAlive === false &&
+          !lock.hasSubmission &&
+          primaryIntent.provenPreSubmission
+      )
+    } else if (lock.pidAlive === false && !lock.unreadable) {
       lock.suppressedSelfHealing = true
     }
   }
@@ -1182,6 +1331,111 @@ export async function archiveLockFileToResolved(
     return archivePath
   } catch {
     return null
+  }
+}
+
+/**
+ * Item #336: Safely settles a proven pre-submission (`status === 'prepared'`, `hasSubmission === false`,
+ * `unreadable === false`) intent on disk for non-BOSS platforms (`zhilian`, `liepin`, `51job`) with
+ * zero network calls and zero resend, preserving full audit fields in mode 0600 JSON.
+ * STRICTLY refuses if `provenPreSubmission !== true` OR `hasSubmission === true` OR `unreadable === true`.
+ */
+export async function settlePreSubmissionIntentOfflineOnDisk(
+  platform: PlatformId,
+  intent: InspectedUnresolvedIntent,
+  metadata: {
+    reason: string
+    archivedBy: string
+    now?: () => number
+  }
+): Promise<boolean> {
+  if (platform === 'boss') return false
+  if (!intent.provenPreSubmission || intent.hasSubmission || intent.unreadable) {
+    return false
+  }
+  const sourcePath = intent.sourcePath
+  try {
+    const stat = await fs.lstat(sourcePath)
+    if (stat.isSymbolicLink() || !stat.isFile()) return false
+    const raw = await fs.readFile(sourcePath, 'utf8')
+    const parsed = JSON.parse(raw) as unknown
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return false
+    const doc = parsed as Record<string, unknown>
+    const settledAt = new Date((metadata.now ?? Date.now)()).toISOString()
+
+    if (platform === 'zhilian') {
+      const currentStatus = typeof doc.status === 'string' ? doc.status.trim().toLowerCase() : ''
+      if (currentStatus !== 'prepared' && doc.definitiveNoEffect !== true) return false
+      if (doc.hasSubmission === true) return false
+      const updated: Record<string, unknown> = {
+        ...doc,
+        status: 'confirmed-not-sent',
+        hasSubmission: false,
+        definitiveNoEffect: true,
+        reconciled: true,
+        reconciledDisposition: 'confirmed-not-sent',
+        reconciledAt: settledAt,
+        reconcileReason: metadata.reason,
+        archivedBy: metadata.archivedBy,
+        noRetryConfirmed: true
+      }
+      const tmpPath = `${sourcePath}.tmp-${process.pid}-${Date.now()}`
+      await fs.writeFile(tmpPath, `${JSON.stringify(updated, null, 2)}\n`, {
+        encoding: 'utf8',
+        mode: 0o600
+      })
+      await fs.rename(tmpPath, sourcePath)
+      return true
+    }
+
+    // Liepin / 51job `account-sessions/<hash>.state.json`
+    const intentsObj =
+      doc.intents && typeof doc.intents === 'object' && !Array.isArray(doc.intents)
+        ? (doc.intents as Record<string, unknown>)
+        : null
+    if (!intentsObj) return false
+    let matchedKey: string | null = null
+    for (const [k, v] of Object.entries(intentsObj)) {
+      if (!v || typeof v !== 'object' || Array.isArray(v)) continue
+      const rec = v as Record<string, unknown>
+      if (k === intent.requestId || rec.requestId === intent.requestId) {
+        matchedKey = k
+        break
+      }
+    }
+    if (!matchedKey) return false
+    const targetRec = intentsObj[matchedKey] as Record<string, unknown>
+    const currentStatus =
+      typeof targetRec.status === 'string' ? targetRec.status.trim().toLowerCase() : ''
+    if (currentStatus !== 'prepared' && targetRec.definitiveNoEffect !== true) return false
+    const updatedIntents: Record<string, unknown> = {
+      ...intentsObj,
+      [matchedKey]: {
+        ...targetRec,
+        status: 'confirmed-not-sent',
+        hasSubmission: false,
+        definitiveNoEffect: true,
+        reconciled: true,
+        reconciledDisposition: 'confirmed-not-sent',
+        reconciledAt: settledAt,
+        reconcileReason: metadata.reason,
+        archivedBy: metadata.archivedBy,
+        noRetryConfirmed: true
+      }
+    }
+    const updatedDoc: Record<string, unknown> = {
+      ...doc,
+      intents: updatedIntents
+    }
+    const tmpPath = `${sourcePath}.tmp-${process.pid}-${Date.now()}`
+    await fs.writeFile(tmpPath, `${JSON.stringify(updatedDoc, null, 2)}\n`, {
+      encoding: 'utf8',
+      mode: 0o600
+    })
+    await fs.rename(tmpPath, sourcePath)
+    return true
+  } catch {
+    return false
   }
 }
 

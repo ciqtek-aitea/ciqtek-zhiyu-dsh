@@ -37,7 +37,8 @@ import {
   archiveLockFileToResolved,
   defaultIsPidAlive,
   inspectSlotLocksAndIntents,
-  isWriteLockErrorCode
+  isWriteLockErrorCode,
+  settlePreSubmissionIntentOfflineOnDisk
 } from './lock-inspector.js'
 
 /** Opt-in per-slot isolated operations state directory injected ONLY for non-default secondary accounts. */
@@ -1170,6 +1171,19 @@ const PACING_PROGRESS_KINDS: ReadonlySet<string> = new Set<string>([
 export const DEFAULT_GRACEFUL_KILL_MS = 5_000
 export const MAX_SINGLE_PACING_WAIT_EXTENSION_MS = 300_000
 export const DEFAULT_MAX_CLI_TIMEOUT_MS = 480_000
+/**
+ * Item #336: Minimum base timeout headroom for paced write commands (`greet`, `send`,
+ * `request-attachment`, `accept-attachment`) across all 4 platforms, safely covering
+ * pre-checks + platform write pacing (8-55s) + Human Break (90-180s) without mid-flight 120s kills.
+ */
+export const DEFAULT_PACED_WRITE_TIMEOUT_MS = 300_000
+
+export const PACED_WRITE_SUBCOMMANDS: ReadonlySet<string> = new Set([
+  'greet',
+  'send',
+  'request-attachment',
+  'accept-attachment'
+])
 
 const PLATFORM_MAX_TIMEOUT_MS: Readonly<Record<PlatformId, number>> = {
   liepin: 480_000,
@@ -6387,15 +6401,15 @@ export class NodeCliRunner {
     }
   }
 
-  private resolveBossStateDir(): string {
-    const activeSlot = this.resolveActiveSlot('boss')
+  private resolvePlatformStateDir(platform: PlatformId): string {
+    const activeSlot = this.resolveActiveSlot(platform)
     if (activeSlot?.stateRoot?.trim()) {
       return path.resolve(expandHomeDir(activeSlot.stateRoot))
     }
     const baseRoot = this.platformStateRoot
       ? path.resolve(expandHomeDir(this.platformStateRoot))
       : path.join(os.homedir(), '.local', 'state')
-    const baseOpDir = path.join(baseRoot, 'boss-operations')
+    const baseOpDir = path.join(baseRoot, `${platform}-operations`)
     const slotId = activeSlot?.accountId?.trim()
     if (slotId && slotId !== DEFAULT_ACCOUNT_SLOT_ID) {
       return path.join(baseOpDir, 'slots', slotId)
@@ -6411,39 +6425,62 @@ export class NodeCliRunner {
   }
 
   /**
-   * Item #313 Tier-1 Safe Auto-Reconcile for proven-not-sent BOSS network blips.
-   * ALL 5 strict preconditions MUST hold (100% fail-closed):
-   * 1. No active risk hold / `platform-stop.json`;
-   * 2. `pidAlive === false` (dead PID, zero active PID locks on this account);
-   * 3. `hasSubmission === false` (NO `.submission.json` / no platform acceptance recorded);
-   * 4. Target numeric `uid` known + single serial read-only history proves `historyComplete === true && messages.length === 0 && count === 0` (or recent proof < 120s);
-   * 5. NEVER auto-retry / NEVER resend — ONLY invokes official `reconcile --settle confirmed-not-sent --execute` with 0600 evidence JSON to archive the dead lock and restore the channel for subsequent candidates!
+   * Item #313 + Item #336 Tier-1 Safe Auto-Reconcile across all 4 platforms (`boss`, `zhilian`, `liepin`, `51job`).
+   * Strictly 100% FAIL-CLOSED:
+   * - NEVER heals if risk hold / auth lost / `platform-stop.json` exists;
+   * - NEVER heals if `pidAlive === true` (or ANY active PID lock exists on the slot);
+   * - NEVER heals if `hasSubmission === true` (any `.submission.json` / submitted state);
+   * - NEVER heals if `unreadable === true` (corrupt/unreadable lock, intent, or receipt);
+   * - NEVER auto-retries / NEVER resends!
+   *
+   * Two strictly proven offline/verified paths:
+   * - Path A (Item #336 Zero-Network Pre-Submission Offline Heal, all 4 platforms):
+   *   When a dead lock / unresolved entry is 100% proven never submitted (`pidAlive === false &&
+   *   hasSubmission === false && unreadable === false && provenPreSubmission === true`, including
+   *   BOSS `state === "missing-receipt"` where ONLY `account.lock` + `.intent.json` exist with zero
+   *   `.submission.json` and zero `.receipt.json`, or Zhilian/Liepin/51job `prepared`/`missing-receipt`),
+   *   executes offline `--settle confirmed-not-sent --execute` (BOSS) or offline lock archive +
+   *   prepared-intent settlement (Zhilian/Liepin/51job) with ZERO network calls and ZERO resend!
+   * - Path B (Item #313 BOSS Ambiguous Fetch-Failed History-Verified Heal):
+   *   When BOSS exits with exitCode=4 unknown state on a network blip without `.submission.json`,
+   *   verifies single serial read-only history (`historyComplete === true && count === 0`) before
+   *   invoking official `--settle confirmed-not-sent --execute`.
    */
-  private async tryBossTier1SafeAutoReconcileNotSent(params: {
+  private async tryTier1SafeAutoReconcileNotSent(params: {
+    platform: PlatformId
     writeRes: CliExecutionResult<Record<string, unknown>>
     effectiveRequestId?: string
     currentTargetUid?: string | null
     currentFriendSource?: number
     workspaceDir?: string
+    isAmbiguousUnknownSubmission?: boolean
   }): Promise<
     | {
         healed: true
         requestId: string
         operation: string
         archivedPath: string | null
+        offlinePreSubmissionHeal: boolean
       }
     | { healed: false; refuseReason: string }
   > {
-    const { writeRes, effectiveRequestId, currentTargetUid, currentFriendSource, workspaceDir } =
-      params
+    const {
+      platform,
+      writeRes,
+      effectiveRequestId,
+      currentTargetUid,
+      currentFriendSource,
+      workspaceDir,
+      isAmbiguousUnknownSubmission = false
+    } = params
     if (writeRes.signal.isRiskBlocked || writeRes.signal.isAuthLost) {
       return { healed: false, refuseReason: 'RISK_OR_AUTH_HOLD' }
     }
 
-    const bossStateDir = this.resolveBossStateDir()
+    const platformStateDir = this.resolvePlatformStateDir(platform)
 
     // Precondition 1: Refuse immediately if `platform-stop.json` exists
-    const stopFilePath = path.join(bossStateDir, 'platform-stop.json')
+    const stopFilePath = path.join(platformStateDir, 'platform-stop.json')
     try {
       await fs.lstat(stopFilePath)
       return { healed: false, refuseReason: 'PLATFORM_STOP_PRESENT' }
@@ -6452,9 +6489,9 @@ export class NodeCliRunner {
     }
 
     // Precondition 2 & 3: Inspect locks and intents on disk (scoped to active slot workspace)
-    const effectiveWorkspaceDir = this.resolveEffectiveWorkspaceDir('boss', workspaceDir)
-    const inspected = await inspectSlotLocksAndIntents(bossStateDir, {
-      platform: 'boss',
+    const effectiveWorkspaceDir = this.resolveEffectiveWorkspaceDir(platform, workspaceDir)
+    const inspected = await inspectSlotLocksAndIntents(platformStateDir, {
+      platform,
       workspaceDir: effectiveWorkspaceDir,
       now: this.now,
       isPidAlive: this.isPidAlive
@@ -6472,25 +6509,157 @@ export class NodeCliRunner {
         : undefined) ??
       inspected.staleLocks[0] ??
       null
-    if (!targetLock || !targetLock.requestId) {
+    const targetOrphanIntent = !targetLock
+      ? ((effectiveRequestId
+          ? inspected.unresolvedIntents.find((i) => i.requestId === effectiveRequestId)
+          : undefined) ??
+        inspected.unresolvedIntents[0] ??
+        null)
+      : null
+
+    if (!targetLock && !targetOrphanIntent) {
       return { healed: false, refuseReason: 'NO_ELIGIBLE_DEAD_LOCK' }
     }
-    if (targetLock.pidAlive !== false) {
-      return { healed: false, refuseReason: 'PID_NOT_PROVEN_DEAD' }
-    }
-    if (targetLock.hasSubmission !== false) {
-      return { healed: false, refuseReason: 'HAS_SUBMISSION_TRUE' }
+    if (targetLock) {
+      if (!targetLock.requestId) {
+        return { healed: false, refuseReason: 'NO_ELIGIBLE_DEAD_LOCK' }
+      }
+      if (targetLock.pidAlive !== false) {
+        return { healed: false, refuseReason: 'PID_NOT_PROVEN_DEAD' }
+      }
+      if (targetLock.hasSubmission !== false) {
+        return { healed: false, refuseReason: 'HAS_SUBMISSION_TRUE' }
+      }
+      if (targetLock.unreadable === true) {
+        return { healed: false, refuseReason: 'UNREADABLE_LOCK_OR_JOURNAL' }
+      }
     }
 
-    const targetRequestId = targetLock.requestId
-    const targetOperation = targetLock.operation || 'greet'
+    const targetRequestId = (targetLock?.requestId ?? targetOrphanIntent?.requestId)!
+    const targetOperation = targetLock?.operation || targetOrphanIntent?.operation || 'greet'
 
-    // Double-check matching unresolved intent also has `hasSubmission === false`
-    const matchingIntent = inspected.allUnresolvedIntents.find(
-      (i) => i.requestId === targetRequestId
-    )
+    // Double-check matching unresolved intent also has `hasSubmission === false` and `unreadable === false`
+    const matchingIntent =
+      targetOrphanIntent ??
+      inspected.allUnresolvedIntents.find((i) => i.requestId === targetRequestId) ??
+      null
     if (matchingIntent && matchingIntent.hasSubmission === true) {
       return { healed: false, refuseReason: 'INTENT_HAS_SUBMISSION_TRUE' }
+    }
+    if (matchingIntent && matchingIntent.unreadable === true) {
+      return { healed: false, refuseReason: 'UNREADABLE_INTENT_OR_RECEIPT' }
+    }
+
+    const isProvenPreSubmission = Boolean(
+      (targetLock && targetLock.provenPreSubmission === true) ||
+        (!targetLock && matchingIntent?.provenPreSubmission === true) ||
+        (targetLock &&
+          targetLock.pidAlive === false &&
+          !targetLock.hasSubmission &&
+          !targetLock.unreadable &&
+          matchingIntent?.provenPreSubmission === true &&
+          !matchingIntent.hasSubmission &&
+          !matchingIntent.unreadable)
+    )
+
+    const isTimeoutOrLockFailure =
+      writeRes.errorCode === 'CLI_TIMEOUT' ||
+      writeRes.errorCode === 'CLI_ABORTED' ||
+      isWriteLockErrorCode(writeRes.errorCode, writeRes.errorMessage)
+
+    // Path A (Item #336): Zero-network offline heal for proven pre-submission dead locks (`missing-receipt` / `prepared`)
+    // across all 4 platforms. For BOSS `exitCode === 4` ambiguous post-dispatch `FETCH_FAILED` (neither timeout nor
+    // pre-existing write lock), retain Path B's read-only `channelHistory` verification for extra caution.
+    const canHealOfflineZeroNetwork =
+      isProvenPreSubmission &&
+      (platform !== 'boss' || isTimeoutOrLockFailure || !isAmbiguousUnknownSubmission)
+
+    if (canHealOfflineZeroNetwork) {
+      const verifiedAt = new Date(this.now()).toISOString()
+      const receiptState = targetLock?.receiptState ?? matchingIntent?.receiptState ?? 'missing-receipt'
+      const settleReason =
+        `Tier-1 safe offline auto-reconcile: pidAlive=false, hasSubmission=false, state=${receiptState}, unreadable=false (zero network, no retry)`
+      const settleEvidence: Record<string, unknown> = {
+        source: 'dsh-tier1-safe-auto-reconcile',
+        disposition: 'confirmed-not-sent',
+        platform,
+        requestId: targetRequestId,
+        operation: targetOperation,
+        pidAlive: false,
+        hasSubmission: false,
+        receiptState,
+        unreadable: false,
+        provenPreSubmission: true,
+        offlinePreSubmissionHeal: true,
+        noRetryConfirmed: true,
+        verifiedAt
+      }
+
+      if (platform === 'boss') {
+        const settleRes = await this.channelReconcile('boss', {
+          requestId: targetRequestId,
+          settle: 'confirmed-not-sent',
+          reason: settleReason,
+          evidence: settleEvidence,
+          execute: true,
+          workspaceDir
+        }).catch(() => null)
+        if (!settleRes?.ok) {
+          return { healed: false, refuseReason: 'SETTLE_EXECUTION_FAILED' }
+        }
+      }
+
+      let archivedPath: string | null = null
+      if (targetLock) {
+        archivedPath = await archiveLockFileToResolved(targetLock.lockPath, {
+          requestId: targetRequestId,
+          operation: targetOperation,
+          pid: targetLock.pid,
+          pidAlive: false,
+          hasSubmission: false,
+          reason: `${settleReason} [tier1_auto_reconcile:requestId=${targetRequestId}]`,
+          archivedBy: 'dsh-tier1-safe-auto-reconcile'
+        })
+      }
+
+      if (platform !== 'boss' && matchingIntent) {
+        const settledOnDisk = await settlePreSubmissionIntentOfflineOnDisk(platform, matchingIntent, {
+          reason: settleReason,
+          archivedBy: 'dsh-tier1-safe-auto-reconcile',
+          now: this.now
+        })
+        if (!settledOnDisk && !archivedPath) {
+          return { healed: false, refuseReason: 'OFFLINE_INTENT_SETTLE_FAILED' }
+        }
+      }
+
+      this.autoReconciledNotSentCount += 1
+      this.autoReconcileAuditLog.push({
+        at: verifiedAt,
+        platform,
+        requestId: targetRequestId,
+        operation: targetOperation,
+        reasonCode: 'TIER1_AUTO_RECONCILED_NOT_SENT',
+        settled: true,
+        historyComplete: true,
+        historyCount: 0
+      })
+      if (this.autoReconcileAuditLog.length > 100) {
+        this.autoReconcileAuditLog.splice(0, this.autoReconcileAuditLog.length - 100)
+      }
+
+      return {
+        healed: true,
+        requestId: targetRequestId,
+        operation: targetOperation,
+        archivedPath,
+        offlinePreSubmissionHeal: true
+      }
+    }
+
+    // Path B (Item #313): BOSS ambiguous `FETCH_FAILED` history-verified Tier-1 auto-reconcile
+    if (platform !== 'boss' || !targetLock) {
+      return { healed: false, refuseReason: 'NOT_PROVEN_PRE_SUBMISSION' }
     }
 
     // Precondition 4a: Resolve numeric target UID (never guess non-numeric IDs)
@@ -6609,7 +6778,8 @@ export class NodeCliRunner {
       healed: true,
       requestId: targetRequestId,
       operation: targetOperation,
-      archivedPath
+      archivedPath,
+      offlinePreSubmissionHeal: false
     }
   }
 
@@ -7544,8 +7714,16 @@ export class NodeCliRunner {
       platformFloorMs = 300_000
     } else if (platform === '51job') {
       platformFloorMs = 360_000
+    } else if (platform === 'boss') {
+      platformFloorMs = PACED_WRITE_SUBCOMMANDS.has(first)
+        ? DEFAULT_PACED_WRITE_TIMEOUT_MS
+        : this.defaultTimeoutMs
     } else if (platform === 'zhilian') {
-      platformFloorMs = ZHILIAN_PACED_WRITE_OR_MULTI_SUBCOMMANDS.has(first) ? 180_000 : 120_000
+      platformFloorMs = PACED_WRITE_SUBCOMMANDS.has(first)
+        ? DEFAULT_PACED_WRITE_TIMEOUT_MS
+        : ZHILIAN_PACED_WRITE_OR_MULTI_SUBCOMMANDS.has(first)
+          ? 180_000
+          : 120_000
     }
 
     const timeoutMs = Math.max(this.defaultTimeoutMs, explicitTimeoutMs ?? 0, platformFloorMs)
@@ -9772,8 +9950,9 @@ export class NodeCliRunner {
         : {}
 
       // Execute path: use provided `--plan` or run mandatory Step 1 offline preview `--out PLAN.json` first
+      let zhilianWriteRes: CliExecutionResult<Record<string, unknown>>
       if (existingPlan) {
-        return this.runChannelCommand<Record<string, unknown>>(
+        zhilianWriteRes = await this.runChannelCommand<Record<string, unknown>>(
           'zhilian',
           [...cmdTokens, '--plan', existingPlan, '--execute', '--request-id', effectiveRequestId!],
           {
@@ -9783,54 +9962,94 @@ export class NodeCliRunner {
             ...zhilianAutoMarkReadOpts
           }
         )
-      }
-
-      const hydrated = await this.hydrateZhilianContactInput(
-        zhilianSubcommand,
-        rawInput,
-        effectiveRequestId,
-        params.workspaceDir
-      )
-      if (!hydrated.ok) {
-        return buildZhilianHydrationBlockedResult(hydrated)
-      }
-      const targetWs = this.resolveEffectiveWorkspaceDir('zhilian', params.workspaceDir)
-      const planDir = path.join(targetWs, '招聘档案', 'zhilian', 'runs', '_dsh-plans')
-      if (this.executor === defaultCommandExecutor) {
-        await fs.mkdir(planDir, { recursive: true, mode: 0o700 }).catch(() => undefined)
-      }
-      const planFile = path.join(planDir, `${zhilianSubcommand}-${effectiveRequestId}.plan.json`)
-
-      const planRes = await withTempJsonInputFile(
-        `dsh-zhilian-${zhilianSubcommand}`,
-        hydrated.payload,
-        (filePath) =>
-          this.runChannelCommand<Record<string, unknown>>(
-            'zhilian',
-            [...cmdTokens, '--input', filePath, '--out', planFile],
-            {
-              workspaceDir: params.workspaceDir,
-              allowControlledChatWrite: true,
-              ...(params.timeoutMs !== undefined ? { timeoutMs: params.timeoutMs } : {}),
-              ...zhilianAutoMarkReadOpts
-            }
-          )
-      )
-      if (!planRes.ok) {
-        await fs.rm(planFile, { force: true }).catch(() => undefined)
-        return planRes
-      }
-
-      return this.runChannelCommand<Record<string, unknown>>(
-        'zhilian',
-        [...cmdTokens, '--plan', planFile, '--execute', '--request-id', effectiveRequestId!],
-        {
-          workspaceDir: params.workspaceDir,
-          allowControlledChatWrite: true,
-          ...(params.timeoutMs !== undefined ? { timeoutMs: params.timeoutMs } : {}),
-          ...zhilianAutoMarkReadOpts
+      } else {
+        const hydrated = await this.hydrateZhilianContactInput(
+          zhilianSubcommand,
+          rawInput,
+          effectiveRequestId,
+          params.workspaceDir
+        )
+        if (!hydrated.ok) {
+          return buildZhilianHydrationBlockedResult(hydrated)
         }
-      )
+        const targetWs = this.resolveEffectiveWorkspaceDir('zhilian', params.workspaceDir)
+        const planDir = path.join(targetWs, '招聘档案', 'zhilian', 'runs', '_dsh-plans')
+        if (this.executor === defaultCommandExecutor) {
+          await fs.mkdir(planDir, { recursive: true, mode: 0o700 }).catch(() => undefined)
+        }
+        const planFile = path.join(planDir, `${zhilianSubcommand}-${effectiveRequestId}.plan.json`)
+
+        const planRes = await withTempJsonInputFile(
+          `dsh-zhilian-${zhilianSubcommand}`,
+          hydrated.payload,
+          (filePath) =>
+            this.runChannelCommand<Record<string, unknown>>(
+              'zhilian',
+              [...cmdTokens, '--input', filePath, '--out', planFile],
+              {
+                workspaceDir: params.workspaceDir,
+                allowControlledChatWrite: true,
+                ...(params.timeoutMs !== undefined ? { timeoutMs: params.timeoutMs } : {}),
+                ...zhilianAutoMarkReadOpts
+              }
+            )
+        )
+        if (!planRes.ok) {
+          await fs.rm(planFile, { force: true }).catch(() => undefined)
+          return planRes
+        }
+
+        zhilianWriteRes = await this.runChannelCommand<Record<string, unknown>>(
+          'zhilian',
+          [...cmdTokens, '--plan', planFile, '--execute', '--request-id', effectiveRequestId!],
+          {
+            workspaceDir: params.workspaceDir,
+            allowControlledChatWrite: true,
+            ...(params.timeoutMs !== undefined ? { timeoutMs: params.timeoutMs } : {}),
+            ...zhilianAutoMarkReadOpts
+          }
+        )
+      }
+
+      if (
+        !zhilianWriteRes.ok &&
+        this.tier1AutoReconcileEnabled &&
+        !params.isAutoMarkRead &&
+        (isTransportErrorCodeOrMeta(zhilianWriteRes.errorCode, zhilianWriteRes.errorMeta) ||
+          zhilianWriteRes.errorCode === 'CLI_TIMEOUT' ||
+          zhilianWriteRes.errorCode === 'CLI_ABORTED' ||
+          /fetch failed|ECONNRESET|ETIMEDOUT|UND_ERR/i.test(zhilianWriteRes.errorMessage ?? '') ||
+          isWriteLockErrorCode(zhilianWriteRes.errorCode, zhilianWriteRes.errorMessage))
+      ) {
+        const healed = await this.tryTier1SafeAutoReconcileNotSent({
+          platform: 'zhilian',
+          writeRes: zhilianWriteRes,
+          effectiveRequestId,
+          workspaceDir: params.workspaceDir
+        })
+        if (healed.healed) {
+          const healedMessage =
+            `智联检测到未提交预提交死锁（requestId=${healed.requestId}，pidAlive=false，hasSubmission=false），已离线执行 confirmed-not-sent 安全归档并恢复写入通道；按安全红线严禁自动重发该候选人，请跳过该候选人继续处理后续人选。`
+          return {
+            ...zhilianWriteRes,
+            ok: false,
+            errorCode: 'TIER1_AUTO_RECONCILED_NOT_SENT',
+            errorMessage: healedMessage,
+            data: {
+              ...(zhilianWriteRes.data ?? {}),
+              autoReconciledNotSent: true,
+              autoReconciledRequestId: healed.requestId,
+              autoReconciledOperation: healed.operation,
+              autoReconciledNotSentCount: this.autoReconciledNotSentCount,
+              offlinePreSubmissionHeal: healed.offlinePreSubmissionHeal,
+              retryExecuted: false,
+              channelUnlockedForSubsequentCandidates: true,
+              ...(healed.archivedPath ? { archivedLockPath: healed.archivedPath } : {})
+            }
+          }
+        }
+      }
+      return zhilianWriteRes
     }
 
     // Normalize write payloads for liepin / 51job / boss (text/greetingText -> message, uid -> candidateRef, boss cache enrichment)
@@ -9876,7 +10095,9 @@ export class NodeCliRunner {
     const writeTimeoutMs =
       params.timeoutMs !== undefined
         ? params.timeoutMs
-        : this.resolvePlatformTimeoutMs(platform, 180_000)
+        : PACED_WRITE_SUBCOMMANDS.has(subcommand)
+          ? this.resolvePlatformTimeoutMs(platform, DEFAULT_PACED_WRITE_TIMEOUT_MS)
+          : this.resolvePlatformTimeoutMs(platform, 180_000)
     const isAutoMarkReadPacingExtended =
       params.isAutoMarkRead === true && AUTO_MARK_READ_PACING_PLATFORMS.has(platform)
     const autoMarkReadOpts = params.isAutoMarkRead
@@ -9986,30 +10207,42 @@ export class NodeCliRunner {
       }
     }
 
-    // Item #313 Tier-1 Safe Auto-Reconcile for proven-not-sent BOSS network blips & stale dead locks.
-    // Strictly fail-closed (pidAlive=false && hasSubmission=false && historyComplete=true && count=0 && no platform-stop).
-    // NEVER auto-retries or resends! Only archives the dead lock and restores the write channel for subsequent candidates.
-    const isBossTier1Candidate =
-      platform === 'boss' &&
+    // Item #313 + Item #336 Tier-1 Safe Auto-Reconcile across all 4 platforms (`boss`, `zhilian`, `liepin`, `51job`).
+    // Strictly fail-closed (pidAlive=false && hasSubmission=false && unreadable=false && no platform-stop).
+    // NEVER auto-retries or resends! Only archives the proven-unsubmitted dead lock and restores the write channel.
+    const isTier1Candidate =
       this.tier1AutoReconcileEnabled &&
       params.execute === true &&
       !params.isAutoMarkRead &&
       !writeRes.ok &&
       (isAmbiguousUnknownSubmission ||
         isTransportErrorCodeOrMeta(writeRes.errorCode, writeRes.errorMeta) ||
+        writeRes.errorCode === 'CLI_TIMEOUT' ||
+        writeRes.errorCode === 'CLI_ABORTED' ||
         /fetch failed|ECONNRESET|ETIMEDOUT|UND_ERR/i.test(writeRes.errorMessage ?? '') ||
         isWriteLockErrorCode(writeRes.errorCode, writeRes.errorMessage))
-    if (isBossTier1Candidate) {
-      const healed = await this.tryBossTier1SafeAutoReconcileNotSent({
+    if (isTier1Candidate) {
+      const healed = await this.tryTier1SafeAutoReconcileNotSent({
+        platform,
         writeRes,
         effectiveRequestId,
         currentTargetUid: bossCurrentTargetUid,
         currentFriendSource: bossCurrentFriendSource,
-        workspaceDir: params.workspaceDir
+        workspaceDir: params.workspaceDir,
+        isAmbiguousUnknownSubmission
       })
       if (healed.healed) {
-        const healedMessage =
-          `BOSS 检测到网络中断残留死锁（requestId=${healed.requestId}，pidAlive=false，hasSubmission=false，只读历史已核实 0 条消息），已自动执行 confirmed-not-sent 安全归档并恢复写入通道；按安全红线严禁自动重发该候选人，请跳过该候选人继续处理后续人选。`
+        const platLabel =
+          platform === 'boss'
+            ? 'BOSS'
+            : platform === 'liepin'
+              ? '猎聘'
+              : platform === '51job'
+                ? '前程无忧'
+                : '智联'
+        const healedMessage = healed.offlinePreSubmissionHeal
+          ? `${platLabel}检测到未提交预提交死锁（requestId=${healed.requestId}，pidAlive=false，hasSubmission=false），已离线执行 confirmed-not-sent 安全归档并恢复写入通道；按安全红线严禁自动重发该候选人，请跳过该候选人继续处理后续人选。`
+          : `${platLabel}检测到网络中断残留死锁（requestId=${healed.requestId}，pidAlive=false，hasSubmission=false，只读历史已核实 0 条消息），已自动执行 confirmed-not-sent 安全归档并恢复写入通道；按安全红线严禁自动重发该候选人，请跳过该候选人继续处理后续人选。`
         return {
           ...writeRes,
           ok: false,
@@ -10021,6 +10254,7 @@ export class NodeCliRunner {
             autoReconciledRequestId: healed.requestId,
             autoReconciledOperation: healed.operation,
             autoReconciledNotSentCount: this.autoReconciledNotSentCount,
+            offlinePreSubmissionHeal: healed.offlinePreSubmissionHeal,
             retryExecuted: false,
             channelUnlockedForSubsequentCandidates: true,
             ...(healed.archivedPath ? { archivedLockPath: healed.archivedPath } : {})

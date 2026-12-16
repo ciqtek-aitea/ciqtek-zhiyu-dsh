@@ -44,6 +44,7 @@ import {
   isIdempotentReadStateOperation,
   isSelfHealingPacingLockReport,
   isWriteLockErrorCode,
+  settlePreSubmissionIntentOfflineOnDisk,
   summarizeUnresolvedIntents,
   type InspectedLockRecord,
   type InspectedUnresolvedIntent,
@@ -5176,10 +5177,29 @@ export class ChannelSessionCoordinator {
         : inspected.allUnresolvedIntents
     const unresolvedMeta = summarizeUnresolvedIntents(effectiveUnresolved)
     const supportsCliSettle = platform === 'boss'
+    const nowForEligibility = this.now()
+    const lockByReqForEligibility = new Map<string, InspectedLockRecord>()
+    for (const lock of candidateLocks) {
+      if (lock.requestId && !lockByReqForEligibility.has(lock.requestId)) {
+        lockByReqForEligibility.set(lock.requestId, lock)
+      }
+    }
+    const hasEligibleHistoricalRecord = inspected.unresolvedIntents.some((intent) => {
+      const parsedTs = intent.startedAt ? Date.parse(intent.startedAt) : Number.NaN
+      const ageFromStartedMs = Number.isFinite(parsedTs) ? nowForEligibility - parsedTs : null
+      if (ageFromStartedMs !== null && ageFromStartedMs < HISTORICAL_ABANDON_MIN_AGE_MS) {
+        return false
+      }
+      const pairedLock = lockByReqForEligibility.get(intent.requestId)
+      if (pairedLock && pairedLock.ageMs < HISTORICAL_ABANDON_MIN_AGE_MS) {
+        if (intent.hasSubmission || pairedLock.ageMs < 5 * 60_000) return false
+      }
+      return true
+    })
     const canAbandonHistorical =
       supportsCliSettle &&
       inspected.activePidLocks.length === 0 &&
-      inspected.unresolvedIntents.length >= 1
+      hasEligibleHistoricalRecord
 
     const primaryRequestedId =
       options.requestId?.trim() || options.requestIds?.find((id) => id.trim())?.trim() || undefined
@@ -5256,6 +5276,25 @@ export class ChannelSessionCoordinator {
       ? targetLock.definitiveNoEffect
       : Boolean(targetIntent?.definitiveNoEffect)
     const targetIntentStatus = targetLock?.intentStatus ?? targetIntent?.status ?? null
+    const targetReceiptState = targetLock?.receiptState ?? targetIntent?.receiptState ?? null
+    const targetUnreadable = Boolean(targetLock?.unreadable || targetIntent?.unreadable)
+    const matchingUnresolvedIntent =
+      targetIntent ??
+      (targetRequestId
+        ? inspected.allUnresolvedIntents.find((i) => i.requestId === targetRequestId) ?? null
+        : null)
+    const targetProvenPreSubmission = Boolean(
+      !targetUnreadable &&
+        targetPidAlive === false &&
+        targetHasSubmission === false &&
+        (targetLock?.provenPreSubmission === true ||
+          (!targetLock && targetIntent?.provenPreSubmission === true) ||
+          (matchingUnresolvedIntent?.provenPreSubmission === true &&
+            !matchingUnresolvedIntent.unreadable &&
+            !matchingUnresolvedIntent.hasSubmission) ||
+          targetIntentStatus?.toLowerCase() === 'prepared' ||
+          targetDefinitiveNoEffect === true)
+    )
 
     const lockSummary: NonNullable<ChannelReconcileStaleLockResult['lock']> = {
       ...(targetLock?.displayPath
@@ -5269,7 +5308,10 @@ export class ChannelSessionCoordinator {
       pidAlive: targetPidAlive,
       hasSubmission: targetHasSubmission,
       receiptOutcome: targetReceiptOutcome,
-      intentStatus: targetIntentStatus
+      intentStatus: targetIntentStatus,
+      receiptState: targetReceiptState,
+      unreadable: targetUnreadable,
+      provenPreSubmission: targetProvenPreSubmission
     }
 
     const refreshStatusAfterClear = async (): Promise<{
@@ -5729,10 +5771,14 @@ export class ChannelSessionCoordinator {
 
     const isIdempotentMarkRead = isIdempotentReadStateOperation(targetOperation)
     const isVerifiedPreSubmission =
+      !targetUnreadable &&
       targetHasSubmission === false &&
-      (targetIntentStatus?.toLowerCase() === 'prepared' || targetDefinitiveNoEffect === true)
+      (targetProvenPreSubmission ||
+        targetIntentStatus?.toLowerCase() === 'prepared' ||
+        targetDefinitiveNoEffect === true)
 
     const eligibleForSafeOfflineSettle =
+      !targetUnreadable &&
       targetPidAlive !== true &&
       targetHasSubmission === false &&
       (isIdempotentMarkRead || isVerifiedPreSubmission)
@@ -6082,6 +6128,22 @@ export class ChannelSessionCoordinator {
         hasSubmission: false,
         reason: auditReason,
         archivedBy: 'dsh-reconcile-stale-lock'
+      })
+    }
+
+    // Item #336: For non-BOSS platforms (`zhilian`, `liepin`, `51job`), also settle proven pre-submission
+    // `prepared` intent records on disk offline (zero network, zero resend) so remainingUnresolvedCount reaches 0.
+    if (
+      platform !== 'boss' &&
+      matchingUnresolvedIntent &&
+      matchingUnresolvedIntent.provenPreSubmission &&
+      !matchingUnresolvedIntent.hasSubmission &&
+      !matchingUnresolvedIntent.unreadable
+    ) {
+      await settlePreSubmissionIntentOfflineOnDisk(platform, matchingUnresolvedIntent, {
+        reason: auditReason,
+        archivedBy: 'dsh-reconcile-stale-lock',
+        now: this.now
       })
     }
 
