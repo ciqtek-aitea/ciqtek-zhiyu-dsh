@@ -370,6 +370,8 @@ export function mapErrorToResponse(err: unknown): HttpResponseLike {
   }
   if (
     code === 'ACCOUNT_LOCK_ACTIVE_PID' ||
+    code === 'RECONCILE_SUBMISSION_EXISTS' ||
+    code === 'RECONCILE_CONFLICT_PLATFORM_ACCEPTED' ||
     code === 'STALE_LOCK_HAS_SUBMISSION' ||
     code === 'STALE_LOCK_RECONCILE_CONFLICT' ||
     code === 'STALE_LOCK_RECONCILE_UNVERIFIED' ||

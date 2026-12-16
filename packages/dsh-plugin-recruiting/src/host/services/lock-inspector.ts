@@ -511,17 +511,31 @@ export const SIDECAR_CACHE_SUFFIXES = Object.freeze([
   '.identity-ttl.json',
   '.wasm-challenge.json',
   '.inbox-watermark.json',
-  '.job-detail-cache.json'
+  '.job-detail-cache.json',
+  '.quota-cache.json',
+  '.assets-cache.json'
 ])
 
+export const PLATFORM_STATE_AUXILIARY_FILENAMES = Object.freeze(
+  new Set([
+    'safety-state.json',
+    'account-diagnostics.json',
+    'account-state-bindings.json',
+    'safety-budget.json',
+    'zhilian-safety-budget.json',
+    'error-circuit.json'
+  ])
+)
+
 /**
- * Returns true for any Phase 2A 0600 sidecar cache file or its atomic `.pending-<uuid>` temp file.
- * These are non-locking performance caches and MUST NEVER be treated as locks or unresolved intents.
+ * Returns true for any Phase 2A / Item #332 0600 sidecar cache/state file or its atomic `.pending-<uuid>` temp file.
+ * These are non-locking performance/diagnostics caches and MUST NEVER be treated as locks or unresolved intents.
  */
 export function isSidecarCacheFilename(filename: string): boolean {
   const base = path.basename(filename).trim().toLowerCase()
   if (!base) return false
   if (base.includes('.pending-')) return true
+  if (PLATFORM_STATE_AUXILIARY_FILENAMES.has(base)) return true
   return SIDECAR_CACHE_SUFFIXES.some((suffix) => base.endsWith(suffix))
 }
 
@@ -1440,6 +1454,7 @@ export async function settlePreSubmissionIntentOfflineOnDisk(
 }
 
 export const MULTI_DEVICE_COLLISION_SUSPECTED_CODE = 'MULTI_DEVICE_COLLISION_SUSPECTED' as const
+export const MULTI_ACCOUNT_STATE_DIR_COLLISION_CODE = 'MULTI_ACCOUNT_STATE_DIR_COLLISION' as const
 export const ZHILIAN_ERROR_CIRCUIT_OPEN_CODE = 'ZHILIAN_ERROR_CIRCUIT_OPEN' as const
 export const DEFAULT_ZHILIAN_401_COLLISION_THRESHOLD_24H = 3 as const
 const MS_24H = 24 * 60 * 60 * 1000
@@ -1449,6 +1464,13 @@ export interface ZhilianMultiDeviceCollisionSignal {
   readonly count24h: number
   readonly threshold: number
   readonly latestAt: string | null
+  readonly message: string
+  readonly remediation: string
+}
+
+export interface ZhilianMultiAccountCollisionSignal {
+  readonly code: typeof MULTI_ACCOUNT_STATE_DIR_COLLISION_CODE
+  readonly knownAccountIds: ReadonlyArray<string>
   readonly message: string
   readonly remediation: string
 }
@@ -1465,6 +1487,7 @@ export interface ZhilianErrorCircuitSignal {
 export interface ZhilianHealthSignals {
   readonly collision401Count24h: number
   readonly multiDeviceCollision: ZhilianMultiDeviceCollisionSignal | null
+  readonly multiAccountCollision: ZhilianMultiAccountCollisionSignal | null
   readonly errorCircuitOpen: ZhilianErrorCircuitSignal | null
 }
 
@@ -1596,6 +1619,54 @@ export async function inspectZhilianHealthSignals(
     // Missing resolved-stops dir is normal
   }
 
+  // Also inspect Track 1's `account-diagnostics.json` (rolling 24h `kicks401` + `accountHistory`)
+  let diagnosticsKicks24h = 0
+  let multiAccountCollision: ZhilianMultiAccountCollisionSignal | null = null
+  const diagnosticsFile = path.join(slotDir, 'account-diagnostics.json')
+  try {
+    const dStat = await fs.lstat(diagnosticsFile)
+    if (!dStat.isSymbolicLink() && dStat.isFile()) {
+      const diagObj = await readJsonSafe(diagnosticsFile)
+      if (diagObj) {
+        if (Array.isArray(diagObj.kicks401)) {
+          for (const rawKick of diagObj.kicks401) {
+            if (!rawKick || typeof rawKick !== 'object' || Array.isArray(rawKick)) continue
+            const tsMs = parseTimestampMsFromStopRecord(rawKick as Record<string, unknown>)
+            if (tsMs === null || tsMs < cutoffMs || tsMs > nowMs + 5 * 60_000) continue
+            diagnosticsKicks24h += 1
+            if (latest401Ms === null || tsMs > latest401Ms) {
+              latest401Ms = tsMs
+            }
+          }
+        }
+        const rawHistory =
+          diagObj.accountHistory &&
+          typeof diagObj.accountHistory === 'object' &&
+          !Array.isArray(diagObj.accountHistory)
+            ? (diagObj.accountHistory as Record<string, unknown>)
+            : null
+        if (rawHistory) {
+          const knownAccountIds = Object.keys(rawHistory)
+            .map((k) => k.trim())
+            .filter(Boolean)
+          if (knownAccountIds.length > 1) {
+            multiAccountCollision = {
+              code: MULTI_ACCOUNT_STATE_DIR_COLLISION_CODE,
+              knownAccountIds,
+              message: `同一非隔离智联状态目录检测到多账号混用历史（共 ${knownAccountIds.length} 个账号：${knownAccountIds.slice(0, 4).join(', ')}），极易触发账号异常风控。`,
+              remediation:
+                '请保持一机一号专用，或在渠道设置中为不同智联账号启用独立槽位隔离目录后再恢复自动寻聘。'
+            }
+          }
+        }
+      }
+    }
+  } catch {
+    // Missing account-diagnostics.json is normal
+  }
+
+  collision401Count24h = Math.max(collision401Count24h, diagnosticsKicks24h)
+
   const multiDeviceCollision: ZhilianMultiDeviceCollisionSignal | null =
     explicitCollisionDetected || collision401Count24h >= threshold
       ? {
@@ -1609,9 +1680,10 @@ export async function inspectZhilianHealthSignals(
         }
       : null
 
-  // Inspect active ZHILIAN_ERROR_CIRCUIT_OPEN state across known local safety-budget / circuit files
+  // Inspect active ZHILIAN_ERROR_CIRCUIT_OPEN state across known local safety-state / safety-budget / circuit files
   let errorCircuitOpen: ZhilianErrorCircuitSignal | null = null
   const circuitFiles = [
+    path.join(slotDir, 'safety-state.json'),
     path.join(slotDir, 'safety-budget.json'),
     path.join(slotDir, 'zhilian-safety-budget.json'),
     path.join(slotDir, 'error-circuit.json'),
@@ -1623,33 +1695,69 @@ export async function inspectZhilianHealthSignals(
       if (stat.isSymbolicLink() || !stat.isFile()) continue
       const obj = await readJsonSafe(filePath)
       if (!obj) continue
+      const safetyBudgetObj =
+        obj.safetyBudget && typeof obj.safetyBudget === 'object' && !Array.isArray(obj.safetyBudget)
+          ? (obj.safetyBudget as Record<string, unknown>)
+          : null
       const circuitObj =
         obj.errorCircuit && typeof obj.errorCircuit === 'object' && !Array.isArray(obj.errorCircuit)
           ? (obj.errorCircuit as Record<string, unknown>)
-          : obj
+          : safetyBudgetObj ?? obj
       const codeStr = String(circuitObj.code ?? obj.code ?? '')
         .trim()
         .toUpperCase()
       const futureUntil =
+        parseFutureIsoMs(circuitObj.endpointErrorCooldownUntil, nowMs) ??
         parseFutureIsoMs(circuitObj.openUntil, nowMs) ??
         parseFutureIsoMs(circuitObj.circuitOpenUntil, nowMs) ??
         parseFutureIsoMs(circuitObj.errorCircuitOpenUntil, nowMs) ??
         parseFutureIsoMs(circuitObj.cooldownUntil, nowMs) ??
+        parseFutureIsoMs(obj.endpointErrorCooldownUntil, nowMs) ??
         parseFutureIsoMs(obj.errorCircuitOpenUntil, nowMs) ??
         parseFutureIsoMs(obj.circuitOpenUntil, nowMs)
       const isCircuitCode = codeStr === ZHILIAN_ERROR_CIRCUIT_OPEN_CODE
+      const hasEndpointCooldown = Boolean(
+        parseFutureIsoMs(circuitObj.endpointErrorCooldownUntil, nowMs) ??
+          parseFutureIsoMs(obj.endpointErrorCooldownUntil, nowMs)
+      )
       const isOpenFlag =
         circuitObj.open === true ||
         circuitObj.errorCircuitOpen === true ||
+        circuitObj.endpointErrorCircuitOpen === true ||
+        hasEndpointCooldown ||
         (Boolean(futureUntil) && (circuitObj !== obj || /error[-_]?circuit/i.test(filePath)))
       if (isCircuitCode || (isOpenFlag && futureUntil)) {
+        const streaksObj =
+          circuitObj.endpointErrorStreaks &&
+          typeof circuitObj.endpointErrorStreaks === 'object' &&
+          !Array.isArray(circuitObj.endpointErrorStreaks)
+            ? (circuitObj.endpointErrorStreaks as Record<string, unknown>)
+            : null
+        const lastKey =
+          typeof circuitObj.lastEndpointErrorKey === 'string' && circuitObj.lastEndpointErrorKey.trim()
+            ? circuitObj.lastEndpointErrorKey.trim()
+            : null
+        const streakVal =
+          lastKey && streaksObj && typeof streaksObj[lastKey] === 'number'
+            ? streaksObj[lastKey]
+            : streaksObj
+              ? Math.max(
+                  0,
+                  ...Object.values(streaksObj).filter((v): v is number => typeof v === 'number' && Number.isFinite(v))
+                )
+              : NaN
         const rawErrCount = Number(
-          circuitObj.consecutiveErrors ?? circuitObj.consecutiveFailures ?? obj.consecutiveErrors ?? NaN
+          circuitObj.consecutiveErrors ??
+            circuitObj.consecutiveFailures ??
+            obj.consecutiveErrors ??
+            (Number.isFinite(streakVal) && streakVal > 0 ? streakVal : NaN)
         )
         const consecutiveErrors = Number.isFinite(rawErrCount) ? Math.max(0, Math.trunc(rawErrCount)) : null
         const reasonStr =
-          typeof (circuitObj.reason ?? obj.reason ?? obj.message) === 'string'
-            ? String(circuitObj.reason ?? obj.reason ?? obj.message).trim().slice(0, 180)
+          typeof (circuitObj.reason ?? circuitObj.lastEndpointErrorKey ?? obj.reason ?? obj.message) === 'string'
+            ? String(circuitObj.reason ?? circuitObj.lastEndpointErrorKey ?? obj.reason ?? obj.message)
+                .trim()
+                .slice(0, 180)
             : null
         const untilIso = futureUntil?.iso ?? null
         errorCircuitOpen = {
@@ -1672,6 +1780,7 @@ export async function inspectZhilianHealthSignals(
   return {
     collision401Count24h,
     multiDeviceCollision,
+    multiAccountCollision,
     errorCircuitOpen
   }
 }

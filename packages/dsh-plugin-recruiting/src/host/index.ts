@@ -96,11 +96,14 @@ export * from './services/zhiyu-push-service.js'
 export * from './services/diagnostics.js'
 export {
   DEFAULT_ZHILIAN_401_COLLISION_THRESHOLD_24H,
+  MULTI_ACCOUNT_STATE_DIR_COLLISION_CODE,
   MULTI_DEVICE_COLLISION_SUSPECTED_CODE,
+  PLATFORM_STATE_AUXILIARY_FILENAMES,
   ZHILIAN_ERROR_CIRCUIT_OPEN_CODE,
   inspectZhilianHealthSignals,
   type ZhilianErrorCircuitSignal,
   type ZhilianHealthSignals,
+  type ZhilianMultiAccountCollisionSignal,
   type ZhilianMultiDeviceCollisionSignal
 } from './services/lock-inspector.js'
 export * from './services/compact-card-projector.js'

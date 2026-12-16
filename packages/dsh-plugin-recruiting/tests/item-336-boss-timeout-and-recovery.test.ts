@@ -4,7 +4,17 @@ import path from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import { resolveOneClickSafeRecoveryFollowup } from '../src/client/components/ChannelBrowserTab.js'
 import { createRecruitingHostPlugin } from '../src/host/index.js'
-import { inspectSlotLocksAndIntents } from '../src/host/services/lock-inspector.js'
+import { mapErrorToResponse } from '../src/host/http-api.js'
+import { classifyToolOrCliFault } from '../src/host/services/incident-reporter.js'
+import {
+  MULTI_ACCOUNT_STATE_DIR_COLLISION_CODE,
+  MULTI_DEVICE_COLLISION_SUSPECTED_CODE,
+  ZHILIAN_ERROR_CIRCUIT_OPEN_CODE,
+  inspectSlotLocksAndIntents,
+  inspectZhilianHealthSignals,
+  isSidecarCacheFilename
+} from '../src/host/services/lock-inspector.js'
+import { validateOffPlatformSolicitation } from '../src/shared/greeting-policy.js'
 import {
   DEFAULT_PACED_WRITE_TIMEOUT_MS,
   DEFAULT_WHOAMI_TIMEOUT_MS,
@@ -379,13 +389,18 @@ describe('Item #336: Paced write timeouts, Tier-1 offline missing-receipt auto-h
       status: 'prepared',
       startedAt: CHUANGAN_STARTED_AT
     })
+    const zlReconcileCalls: string[][] = []
     const zlRunner = new NodeCliRunner({
       recruitingSkillsPath: skillsDir,
       hrWorkspace: path.join(dir, 'ws'),
       platformStateRoot: stateRoot,
       now: () => CHUANGAN_NOW,
       isPidAlive: () => false,
-      executor: async () => {
+      executor: async ({ args }) => {
+        if (args[1] === 'reconcile') {
+          zlReconcileCalls.push([...args])
+          return { exitCode: 0, stdout: JSON.stringify({ ok: true, data: { settled: true } }), stderr: '' }
+        }
         throw Object.assign(new Error('CLI_TIMEOUT'), { code: 'CLI_TIMEOUT' })
       }
     })
@@ -397,6 +412,18 @@ describe('Item #336: Paced write timeouts, Tier-1 offline missing-receipt auto-h
     expect(zlRes.errorCode).toBe('TIER1_AUTO_RECONCILED_NOT_SENT')
     expect(zlRes.data?.offlinePreSubmissionHeal).toBe(true)
     expect(zlRes.data?.retryExecuted).toBe(false)
+    expect(zlReconcileCalls).toHaveLength(1)
+    expect(zlReconcileCalls[0]).toEqual(
+      expect.arrayContaining([
+        'reconcile',
+        '--request-id',
+        'zl-greet-336',
+        '--settle',
+        'confirmed-not-sent',
+        '--reason',
+        '--execute'
+      ])
+    )
     await expect(fs.access(zlLockPath)).rejects.toThrow()
     const zlInspectedAfter = await inspectSlotLocksAndIntents(zlDir, {
       platform: 'zhilian',
@@ -811,6 +838,127 @@ describe('Item #336: Paced write timeouts, Tier-1 offline missing-receipt auto-h
       expect(resolveOneClickSafeRecoveryFollowup(unreadableData)).toBeNull()
     } finally {
       plugin.dispose()
+    }
+  })
+
+  it('5. Phase 2C Cross-Repo Contract Parity (#332 + #336): Track 1 sidecar files never cause false locks, Track 1 safety-state/account-diagnostics signals surface cleanly, and refusal/compliance codes align 100%', async () => {
+    const dir = await makeTempDir('dsh-336-phase2c-parity-')
+    const zlDir = path.join(dir, 'zhilian-operations')
+    await fs.mkdir(path.join(zlDir, 'requests'), { recursive: true })
+
+    // 1. All Track 1 #332 0600 sidecar/state files MUST be ignored by lock-inspector (zero false locks / unresolved intents)
+    const sidecarNames = [
+      'safety-state.json',
+      'account-diagnostics.json',
+      'account-state-bindings.json',
+      `${'a'.repeat(64)}.quota-cache.json`,
+      `${'b'.repeat(64)}.assets-cache.json`,
+      `${'c'.repeat(64)}.identity-ttl.json`
+    ]
+    for (const name of sidecarNames) {
+      expect(isSidecarCacheFilename(name), `${name} must be recognized as non-locking sidecar`).toBe(true)
+    }
+
+    // Write Track 1 exact `safety-state.json`, `account-diagnostics.json`, `.quota-cache.json`, `.assets-cache.json`,
+    // plus a settled `failed_no_effect` request + `.lock.failed.json` archive from `recruit-zhilian reconcile --settle confirmed-not-sent --execute`
+    const cooldownUntilMs = CHUANGAN_NOW + 12 * 60_000
+    await writeJson(path.join(zlDir, 'safety-state.json'), {
+      version: 1,
+      safetyBudget: {
+        dailyKey: '2026-12-16',
+        dailyCounts: { resume: 2, greet: 1, send: 0, requestAttachment: 0 },
+        endpointErrorStreaks: { resumeDetail400: 3 },
+        endpointErrorCooldownUntil: cooldownUntilMs,
+        lastEndpointErrorKey: 'resumeDetail400'
+      }
+    })
+    await writeJson(path.join(zlDir, 'account-diagnostics.json'), {
+      version: 1,
+      kicks401: [
+        { at: CHUANGAN_NOW - 3_600_000, accountId: 'acc1', endpoint: 'resume/detail' },
+        { at: CHUANGAN_NOW - 1_800_000, accountId: 'acc1', endpoint: 'resume/detail' },
+        { at: CHUANGAN_NOW - 600_000, accountId: 'acc1', endpoint: 'resume/detail' }
+      ],
+      accountHistory: {
+        acc1: { firstSeenAt: CHUANGAN_STARTED_AT, lastSeenAt: CHUANGAN_STARTED_AT, deviceHashes: ['d1'] },
+        acc2: { firstSeenAt: CHUANGAN_STARTED_AT, lastSeenAt: CHUANGAN_STARTED_AT, deviceHashes: ['d2'] }
+      }
+    })
+    await writeJson(path.join(zlDir, `${'a'.repeat(64)}.quota-cache.json`), { cachedAt: CHUANGAN_NOW })
+    await writeJson(path.join(zlDir, `${'b'.repeat(64)}.assets-cache.json`), { cachedAt: CHUANGAN_NOW })
+    await writeJson(path.join(zlDir, 'requests', 'zl-settled-336.json'), {
+      requestId: 'zl-settled-336',
+      action: 'greet',
+      status: 'failed_no_effect',
+      notSent: true,
+      definitiveNoEffect: true,
+      reconciled: true,
+      reconciledOutcome: 'confirmed_not_sent'
+    })
+    await writeJson(path.join(zlDir, 'requests', 'zl-settled-336.lock.failed.json'), { pid: 12345 })
+
+    const inspected = await inspectSlotLocksAndIntents(zlDir, {
+      platform: 'zhilian',
+      now: () => CHUANGAN_NOW,
+      isPidAlive: () => false
+    })
+    expect(inspected.locks).toHaveLength(0)
+    expect(inspected.staleLocks).toHaveLength(0)
+    expect(inspected.unresolvedIntents).toHaveLength(0)
+
+    // 2. inspectZhilianHealthSignals reads Track 1's exact `safety-state.json` & `account-diagnostics.json`
+    const health = await inspectZhilianHealthSignals(zlDir, { now: () => CHUANGAN_NOW })
+    expect(health.collision401Count24h).toBe(3)
+    expect(health.multiDeviceCollision?.code).toBe(MULTI_DEVICE_COLLISION_SUSPECTED_CODE)
+    expect(health.multiAccountCollision?.code).toBe(MULTI_ACCOUNT_STATE_DIR_COLLISION_CODE)
+    expect(health.multiAccountCollision?.knownAccountIds).toEqual(['acc1', 'acc2'])
+    expect(health.errorCircuitOpen?.code).toBe(ZHILIAN_ERROR_CIRCUIT_OPEN_CODE)
+    expect(health.errorCircuitOpen?.consecutiveErrors).toBe(3)
+    expect(health.errorCircuitOpen?.reason).toBe('resumeDetail400')
+    expect(health.errorCircuitOpen?.cooldownUntil).toBe(new Date(cooldownUntilMs).toISOString())
+
+    // 3. Refusal codes map to HTTP 409; protective cooldowns stay silent in incident-reporter; collision codes alert P1
+    for (const conflictCode of [
+      'ACCOUNT_LOCK_ACTIVE_PID',
+      'RECONCILE_SUBMISSION_EXISTS',
+      'RECONCILE_CONFLICT_PLATFORM_ACCEPTED'
+    ]) {
+      const err = Object.assign(new Error(conflictCode), { code: conflictCode })
+      expect(mapErrorToResponse(err).status, `${conflictCode} must map to HTTP 409`).toBe(409)
+    }
+    expect(
+      classifyToolOrCliFault({ platform: 'zhilian', errorCode: 'ZHILIAN_SAFETY_BUDGET_REACHED' })
+    ).toBeNull()
+    expect(
+      classifyToolOrCliFault({ platform: 'zhilian', errorCode: 'ZHILIAN_TRANSPORT_COOLDOWN' })
+    ).toBeNull()
+    expect(
+      classifyToolOrCliFault({ platform: 'zhilian', errorCode: 'ZHILIAN_ERROR_CIRCUIT_OPEN' })
+    ).toBeNull()
+    expect(
+      classifyToolOrCliFault({ platform: 'zhilian', errorCode: 'MULTI_ACCOUNT_STATE_DIR_COLLISION' })
+    ).toMatchObject({
+      shouldReport: true,
+      category: 'platform_stop',
+      severity: 'p1',
+      errorCode: 'MULTI_ACCOUNT_STATE_DIR_COLLISION'
+    })
+
+    // 4. IM compliance parity with Track 1's `packages/recruiting-core/im-compliance.mjs`
+    for (const blocked of [
+      '方便加微信详聊吗',
+      '请保存成 PDF 发给我',
+      '可以用 WPS 打开手机文档',
+      '方便电话沟通一下吗',
+      '私下联系我 +86 13800138000'
+    ]) {
+      expect(validateOffPlatformSolicitation(blocked).ok, `must block: ${blocked}`).toBe(false)
+    }
+    for (const allowed of [
+      '我们岗位主要做微信小程序和微信 SDK 研发',
+      '招聘手机 App 开发工程师与电话销售岗位主管'
+    ]) {
+      expect(validateOffPlatformSolicitation(allowed).ok, `must allow: ${allowed}`).toBe(true)
     }
   })
 })

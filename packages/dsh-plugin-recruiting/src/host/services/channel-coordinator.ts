@@ -4779,6 +4779,14 @@ export class ChannelSessionCoordinator {
           canClearStop: false
         }
       }
+      if (health?.multiAccountCollision) {
+        return {
+          code: health.multiAccountCollision.code,
+          message: health.multiAccountCollision.message,
+          remediation: health.multiAccountCollision.remediation,
+          canClearStop: false
+        }
+      }
     }
     return null
   }
@@ -6081,7 +6089,7 @@ export class ChannelSessionCoordinator {
 
     let reconcileRes: CliExecutionResult<Record<string, unknown>> | null = null
     if (targetRequestId && client?.reconcile) {
-      if (platform === 'boss') {
+      if (platform === 'boss' || platform === 'zhilian') {
         reconcileRes = await client.reconcile({
           requestId: targetRequestId,
           settle: 'confirmed-not-sent',

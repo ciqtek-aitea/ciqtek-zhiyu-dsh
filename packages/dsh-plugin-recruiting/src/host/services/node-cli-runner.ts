@@ -6607,6 +6607,17 @@ export class NodeCliRunner {
         if (!settleRes?.ok) {
           return { healed: false, refuseReason: 'SETTLE_EXECUTION_FAILED' }
         }
+      } else if (platform === 'zhilian') {
+        const settleRes = await this.channelReconcile('zhilian', {
+          requestId: targetRequestId,
+          settle: 'confirmed-not-sent',
+          reason: settleReason,
+          execute: true,
+          workspaceDir
+        }).catch(() => null)
+        if (!settleRes?.ok) {
+          return { healed: false, refuseReason: 'SETTLE_EXECUTION_FAILED' }
+        }
       }
 
       let archivedPath: string | null = null
@@ -10308,6 +10319,15 @@ export class NodeCliRunner {
       }
       if (typeof params.evidence === 'string' && params.evidence.trim()) {
         args.push('--evidence', params.evidence.trim())
+      }
+      if (params.execute === true) {
+        args.push('--execute')
+      }
+    } else if (platform === 'zhilian' && params.settle === 'confirmed-not-sent') {
+      // Item #336 Track 1 parity: `recruit-zhilian reconcile --request-id <ID> --settle confirmed-not-sent --reason <TEXT> [--execute]`
+      args.push('--settle', 'confirmed-not-sent')
+      if (params.reason?.trim()) {
+        args.push('--reason', params.reason.trim())
       }
       if (params.execute === true) {
         args.push('--execute')

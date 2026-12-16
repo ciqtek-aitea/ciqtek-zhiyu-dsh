@@ -6,6 +6,7 @@ import path from 'node:path'
 import type { PlatformId } from '../../shared/types.js'
 import type { ConfigStore } from './config-store.js'
 import {
+  MULTI_ACCOUNT_STATE_DIR_COLLISION_CODE,
   MULTI_DEVICE_COLLISION_SUSPECTED_CODE,
   computeBossAccountJournalHash,
   computePlatformAccountSessionHash,
@@ -239,6 +240,11 @@ export const EXPECTED_BUSINESS_SKIP_CODES: ReadonlySet<string> = new Set([
   'PENDING_RESUME_OFFER_NOT_FOUND',
   'CANDIDATE_RESUME_OFFER_REQUIRES_ACCEPT',
   'BOSS_ONLY_OPERATION',
+
+  // --- Zhilian protective cooldowns (Item #332) ---
+  'ZHILIAN_SAFETY_BUDGET_REACHED',
+  'ZHILIAN_TRANSPORT_COOLDOWN',
+  'ZHILIAN_ERROR_CIRCUIT_OPEN',
 
   // --- Liepin (packages/liepin) ---
   'LIEPIN_PAID_GATE',
@@ -930,6 +936,23 @@ export function classifyToolOrCliFault(params: {
       errorCode: MULTI_DEVICE_COLLISION_SUSPECTED_CODE,
       summary: sanitizeIncidentString(
         `智联疑似多设备同号碰撞预警 (${params.platform ?? 'zhilian'} / ${MULTI_DEVICE_COLLISION_SUSPECTED_CODE}): ${rawMsg || '近 24 小时内检测到多次 401 强制踢线'}`,
+        300
+      ),
+      ...(cliErrorContext ? { cliErrorContext } : {})
+    }
+  }
+
+  if (
+    upperCode === MULTI_ACCOUNT_STATE_DIR_COLLISION_CODE ||
+    /\bMULTI_ACCOUNT_STATE_DIR_COLLISION\b/i.test(rawMsg)
+  ) {
+    return {
+      shouldReport: true,
+      category: 'platform_stop',
+      severity: 'p1',
+      errorCode: MULTI_ACCOUNT_STATE_DIR_COLLISION_CODE,
+      summary: sanitizeIncidentString(
+        `智联多账号状态目录混用碰撞预警 (${params.platform ?? 'zhilian'} / ${MULTI_ACCOUNT_STATE_DIR_COLLISION_CODE}): ${rawMsg || '同一非隔离状态目录检测到多账号历史'}`,
         300
       ),
       ...(cliErrorContext ? { cliErrorContext } : {})
