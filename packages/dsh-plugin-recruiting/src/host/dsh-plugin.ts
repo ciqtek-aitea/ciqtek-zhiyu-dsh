@@ -21,6 +21,10 @@ import {
   type PlatformId
 } from '../shared/types.js'
 import {
+  BEISEN_PHONE_CALL_TOOL_NAME,
+  BEISEN_PHONE_READBACK_TOOL_NAME,
+  BEISEN_PHONE_STATUS_TOOL_NAME,
+  BEISEN_PHONE_TOOL_NAMES,
   CALIBRATION_MANAGE_TOOL_NAME,
   CHANNEL_HANDOVER_CONTROL_TOOL_NAME,
   CHIEF_OF_STAFF_TOOL_NAMES,
@@ -32,6 +36,7 @@ import {
   detectAutomatedTurnSource,
   detectChannelMutexPlatform,
   detectShellPlatformCliInvocation,
+  evaluateBeisenPhoneToolGuard,
   evaluateChiefOfStaffToolGuard,
   evaluateClearDeadLockAccessGuard,
   evaluateDisabledPlatformGuard,
@@ -55,6 +60,7 @@ import type { DshSessionControllerLike } from './services/specialist-blocker-wat
 import type { SourcingActivityHandle } from './services/capture-batch-store.js'
 import type { BeisenWorkflowGroup } from './services/beisen-service.js'
 import { BeisenWebProtocolError } from './services/beisen-web-quark.js'
+import { sanitizeBeisenPhoneText } from './services/beisen-mavens-phone-service.js'
 import { redactBeisenWebText } from './services/beisen-web-protocol-service.js'
 import {
   hasValidRecruitingCliDirSync,
@@ -309,7 +315,7 @@ export interface DshToolsModuleLike {
  */
 const RECRUITING_SYSTEM_PROMPT_BASE = [
   '## 知遇 · AI 招聘工作台操作规范（四平台统一完整读写 + 附件原件自动入库 + 岗位提示词优先 + 先读全文再打招呼 + 分批增量落盘 + 审阅台强制关联 + 抗上下文膨胀 + 模式 B 受控直推知遇）',
-  '1. 四平台（猎聘 `liepin` / BOSS直聘 `boss` / 智联招聘 `zhilian` / 前程无忧 `51job`）与知遇/北森/钉钉已启用持久化内置浏览器与完整原生工具集（共 55 个工具，跨平台统一传 `platform: "liepin" | "boss" | "zhilian" | "51job"`，支持同平台多账号槽位并可通过可选参数 `account` 指定槽位 ID、备注名或登录人姓名）：只读与下载工具包括 `recruit_channel_accounts`、`recruit_channel_whoami`、`recruit_channel_jobs`、`recruit_channel_quota`、`recruit_channel_recommend`、`recruit_channel_search`、`recruit_channel_inbox`、`recruit_channel_conversations`、`recruit_channel_history`、`recruit_channel_resume`、`recruit_channel_attachments`、`recruit_channel_download`、`recruit_channel_cursors`；受控沟通写工具包括 `recruit_channel_request_attachment`、`recruit_channel_accept_attachment`（BOSS直聘专用：自动接受候选人主动发来的附件简历邀请）、`recruit_channel_send`、`recruit_channel_greet`、`recruit_channel_mark_read`（均默认 `execute: false` 预览，仅按用户明确指令传 `execute: true`；同平台多账号且无唯一岗位/候选人归属时写操作会返回 `ACCOUNT_DISAMBIGUATION_REQUIRED`，必须向 HR 明确确认目标账号后再重试）；`@zp` 专属大管家治理与秒查工具（7 个，均硬禁止子专员/`@xs`/外部钉钉调用）包括：`recruit_channel_clear_dead_lock`（四重硬门禁离线清死进程写锁）、`recruit_channel_handover_control`（托管/人工接管安全切换，严禁解风控锁）、`recruit_ops_control`（定时任务与滞留工单统一大盘及安全治理）、`recruit_local_ledger_summary`（100% 离线 <100ms 四平台本地总账与收班日报）、`recruit_local_candidate_lookup`（100% 离线跨平台历史触达秒查）、`recruit_calibration_manage`（对话式校准台标记/定稿自动推知遇开关/失败重试/草稿清理）、`recruit_zhiyu_query`（本人 OneID 严格只读直查知遇筛选进展与面试官待筛统计）；审阅台与知遇工具包括 `recruit_calibration_list`、`recruit_calibration_get`、`recruit_round_save_review`、`recruit_job_prompt_get`、`recruit_job_prompt_save`、`recruit_workbench_import_resumes`、`recruit_zhiyu_reviewers`、`recruit_zhiyu_push`；北森双引擎工具包括官方 OpenAPI（`recruit_beisen_list_actions`、`recruit_beisen_describe`、`recruit_beisen_call`，已代码级硬封禁全部 Offer 写/发动作）+ 个人北森私有通道（`recruit_beisen_web_status`、`recruit_beisen_web_search_screener`、`recruit_beisen_web_screen_candidate`、`recruit_beisen_offer_meta`、`recruit_beisen_offer_list`、`recruit_beisen_offer_draft`、`recruit_beisen_offer_preview`、`recruit_beisen_offer_action`）+ 面试结果评价回读与巡检（`recruit_beisen_interview_summary`），以及钉钉/CLI 与原 8 个 `recruit_liepin_*` 兼容工具。',
+  '1. 四平台（猎聘 `liepin` / BOSS直聘 `boss` / 智联招聘 `zhilian` / 前程无忧 `51job`）与知遇/北森/钉钉已启用持久化内置浏览器与完整原生工具集（共 58 个工具，跨平台统一传 `platform: "liepin" | "boss" | "zhilian" | "51job"`，支持同平台多账号槽位并可通过可选参数 `account` 指定槽位 ID、备注名或登录人姓名）：只读与下载工具包括 `recruit_channel_accounts`、`recruit_channel_whoami`、`recruit_channel_jobs`、`recruit_channel_quota`、`recruit_channel_recommend`、`recruit_channel_search`、`recruit_channel_inbox`、`recruit_channel_conversations`、`recruit_channel_history`、`recruit_channel_resume`、`recruit_channel_attachments`、`recruit_channel_download`、`recruit_channel_cursors`；受控沟通写工具包括 `recruit_channel_request_attachment`、`recruit_channel_accept_attachment`（BOSS直聘专用：自动接受候选人主动发来的附件简历邀请）、`recruit_channel_send`、`recruit_channel_greet`、`recruit_channel_mark_read`（均默认 `execute: false` 预览，仅按用户明确指令传 `execute: true`；同平台多账号且无唯一岗位/候选人归属时写操作会返回 `ACCOUNT_DISAMBIGUATION_REQUIRED`，必须向 HR 明确确认目标账号后再重试）；`@zp` 专属大管家治理与秒查工具（7 个，均硬禁止子专员/`@xs`/外部钉钉调用）包括：`recruit_channel_clear_dead_lock`（四重硬门禁离线清死进程写锁）、`recruit_channel_handover_control`（托管/人工接管安全切换，严禁解风控锁）、`recruit_ops_control`（定时任务与滞留工单统一大盘及安全治理）、`recruit_local_ledger_summary`（100% 离线 <100ms 四平台本地总账与收班日报）、`recruit_local_candidate_lookup`（100% 离线跨平台历史触达秒查）、`recruit_calibration_manage`（对话式校准台标记/定稿自动推知遇开关/失败重试/草稿清理）、`recruit_zhiyu_query`（本人 OneID 严格只读直查知遇筛选进展与面试官待筛统计）；审阅台与知遇工具包括 `recruit_calibration_list`、`recruit_calibration_get`、`recruit_round_save_review`、`recruit_job_prompt_get`、`recruit_job_prompt_save`、`recruit_workbench_import_resumes`、`recruit_zhiyu_reviewers`、`recruit_zhiyu_push`；北森双引擎与 Mavens+ AI 电话外呼工具包括官方 OpenAPI（`recruit_beisen_list_actions`、`recruit_beisen_describe`、`recruit_beisen_call`，已代码级硬封禁全部 Offer 写/发动作）+ 个人北森私有通道（`recruit_beisen_web_status`、`recruit_beisen_web_search_screener`、`recruit_beisen_web_screen_candidate`、`recruit_beisen_offer_meta`、`recruit_beisen_offer_list`、`recruit_beisen_offer_draft`、`recruit_beisen_offer_preview`、`recruit_beisen_offer_action`）+ 面试结果评价回读与巡检（`recruit_beisen_interview_summary`）+ 北森 Mavens+ AI 电话外呼（`recruit_beisen_phone_status`、`recruit_beisen_phone_readback`、`recruit_beisen_phone_call`，仅限 `@beisen`/`@zp`，两段式 HITL 确认 + 09:00–21:00 时段门禁 + 稳定 `operationId` 0 重试防重 + 严禁裸手机号与批量外呼），以及钉钉/CLI 与原 8 个 `recruit_liepin_*` 兼容工具。',
   '2. 遵循用户明确指令（附件简历 vs 在线简历）与会话默认自动标已读：严格按用户任务目标执行——若用户明确要求收集/导入「附件简历原件」（PDF/Word），先调用 `recruit_channel_attachments` / `recruit_channel_history` 核查已收附件或待接受邀请；BOSS直聘如发现候选人主动发来待接受的附件简历请求，直接调用 `recruit_channel_accept_attachment({ platform: "boss", uid, securityId, friendSource: 0, execute: true })` 接受后，立即调用 `recruit_channel_download` 下载原件（自动校验 SHA-256 并无损入库到「招聘审阅台」解锁 PDF 原件视图，完成评分入台后按规则 `recruit_zhiyu_push`），若用户要求向候选人索要附件则调用 `recruit_channel_request_attachment`；若用户要求抓取/审阅「在线简历」，则调用 `recruit_channel_resume`；绝不擅自拦截或替代用户指定的抓取类型。另：CLI 封装层已默认开启「处理聊天即自动标已读」——只要成功调用单会话聊天工具（`recruit_channel_history` / `recruit_channel_attachments` / `recruit_channel_download` / `recruit_channel_request_attachment` / `recruit_channel_accept_attachment` / `recruit_channel_send`），宿主机即像真人点进聊天窗口一样默认自动把该会话未读消息置为已读（猎聘/BOSS/智联自动生效并回传 `autoMarkRead`；前程无忧因上游 CLI 暂未暴露 `mark-read` 自动跳过不报错），无需用户提示也无需重复手动调用 `recruit_channel_mark_read`。',
   '3. 审阅台强制关联红线（严禁绕开原生工具）：无论从推荐、搜索还是未读沟通/会话列表（`recruit_channel_inbox` / `recruit_channel_conversations` / `recruit_channel_history`）抓简历或下载附件，1~20 人小批量严禁手写 bash/node 脚本绕开原生工具，必须直接调用 `recruit_channel_resume` / `recruit_channel_download`（可配 `recruit_round_save_review`），让右侧「招聘审阅台」实时展示转动圆圈「正在抓取简历 / 正在下载附件简历原件」并逐人入库；若超大批量确实通过脚本调用 `recruit-<platform>.mjs resume/download --out <dir>`，完成后必须调用 `recruit_workbench_import_resumes` 导入审阅台，绝不可仅输出 `.md`/`.csv` 文件。',
   '4. 抗上下文膨胀硬规范（严禁源码翻找）：所有推荐/搜索/未读沟通/会话/聊天记录/简历/附件工具返回均已显式标准化并精简上下文；查询搜索筛选项请直接调用 `recruit_channel_search({ platform, schemaOnly: true })`；`recruit_channel_conversations` 支持 `action: "schema" | "filters" | "count" | "search" | "quick-greetings"` 及智联聊天筛选参数（`tab`、`tag`、`unread`、`jobId`、`keyword`、`messageType`、`contact`、`messageTime`、`chatStatus`），查聊天筛选项直接调 `action: "schema"`（离线零网络）。严禁调用 Shell/bash/grep/cat/read 去翻阅或检索 `recruiting-skills` 仓库源码（如 `store.mjs`、`cli/*.mjs`、`operations.mjs`）来猜测 `candidateRef` 或内部字段！',
@@ -453,7 +459,10 @@ export const DINGTALK_HM_FORBIDDEN_BEISEN_WEB_TOOLS = new Set([
   'recruit_beisen_offer_list',
   'recruit_beisen_offer_draft',
   'recruit_beisen_offer_preview',
-  'recruit_beisen_offer_action'
+  'recruit_beisen_offer_action',
+  BEISEN_PHONE_STATUS_TOOL_NAME,
+  BEISEN_PHONE_READBACK_TOOL_NAME,
+  BEISEN_PHONE_CALL_TOOL_NAME
 ])
 
 export const DINGTALK_HM_FORBIDDEN_CALIBRATION_TOOLS = new Set([
@@ -7832,6 +7841,391 @@ export function buildRecruitingDshToolSpecs(
       })
     },
     {
+      name: BEISEN_PHONE_STATUS_TOOL_NAME,
+      description:
+        '【100% 只读 · 仅限 @beisen / @zp】复用 DSH 北森个人登录态与 AIIntelligent Quark 签名，检查 AIRecruiter AI 电话外呼通道健康度、当前是否处于 09:00–21:00 允许拨打时段，并列出近期外呼相关会话与异步任务状态。',
+      environment: 'independent',
+      timeoutMs: 30_000,
+      isConcurrencySafe: () => true,
+      parameters: {
+        maxTasks: {
+          type: 'integer',
+          description: '最多返回最近多少条 AIRecruiter 会话记录（1–20，默认 8）。'
+        }
+      },
+      output: {
+        schema: {
+          type: 'object',
+          additionalProperties: false,
+          properties: {
+            ok: { type: 'boolean', required: true },
+            loggedIn: { type: 'boolean', required: true },
+            tenantId: { oneOf: [{ type: 'integer' }, { type: 'null' }], required: true },
+            operatorUserId: { oneOf: [{ type: 'integer' }, { type: 'null' }], required: true },
+            operatorName: { oneOf: [{ type: 'string' }, { type: 'null' }], required: true },
+            aiRecruiterAccessible: { type: 'boolean', required: true },
+            runtimeVersion: { oneOf: [{ type: 'string' }, { type: 'null' }], required: true },
+            skillCount: { type: 'integer', required: true },
+            hasAutoInterviewSchedulerSkill: { type: 'boolean', required: true },
+            withinCallingWindow: { type: 'boolean', required: true },
+            currentAsiaShanghaiTime: { type: 'string', required: true },
+            recentTasks: { type: 'json', required: true },
+            errorCode: { oneOf: [{ type: 'string' }, { type: 'null' }], required: true },
+            remediation: { oneOf: [{ type: 'string' }, { type: 'null' }], required: true }
+          }
+        },
+        render: renderJsonText
+      },
+      execute: async (args) => {
+        const maxTasks =
+          typeof args.maxTasks === 'number' && Number.isInteger(args.maxTasks)
+            ? args.maxTasks
+            : undefined
+        const res = await host.beisenMavensPhoneService.getStatus({ maxTasks })
+        return {
+          ...res,
+          recentTasks: JSON.parse(JSON.stringify(res.recentTasks)) as DshJsonValue
+        }
+      },
+      presentCall: () => ({
+        card: 'generic',
+        title: '检查北森 Mavens+ AI 电话外呼通道与近期任务状态',
+        kind: 'other',
+        rawInput: {}
+      })
+    },
+    {
+      name: BEISEN_PHONE_READBACK_TOOL_NAME,
+      description:
+        '【只读优先 · 仅限 @beisen / @zp】回读北森 AI 电话外呼异步任务状态、通话时长、所选面试时段与 AI 通话摘要。先纯只读查询 GetAsyncTaskListByCursor 与 GetTaskHistoryV2（命中历史缓存 0 写入）；仅当任务为 CompletedUnread 且历史尚无结果轮次时，才按稳定 operationId 发送一次 viewResultPrompt 拉取结果（绝不重拨电话）。',
+      environment: 'independent',
+      timeoutMs: 90_000,
+      isConcurrencySafe: () => true,
+      parameters: {
+        taskId: {
+          type: 'string',
+          required: true,
+          description: '北森 Mavens 会话 GUID（taskId）。'
+        },
+        asyncTaskId: {
+          type: 'string',
+          description: '可选：指定异步外呼任务 GUID（默认取该会话最新外呼任务）。'
+        },
+        operationId: {
+          type: 'string',
+          description: '可选：首次拉取 CompletedUnread 结果时的稳定防重 ID（8–100 位）。'
+        },
+        allowFetchResult: {
+          type: 'boolean',
+          description: '默认 true；设为 false 时严格纯只读不触发 viewResultPrompt 拉取。'
+        }
+      },
+      output: {
+        schema: {
+          type: 'object',
+          additionalProperties: false,
+          properties: {
+            ok: { type: 'boolean', required: true },
+            taskId: { type: 'string', required: true },
+            asyncTaskId: { oneOf: [{ type: 'string' }, { type: 'null' }], required: true },
+            source: { type: 'string', required: true },
+            writesPerformed: { type: 'integer', required: true },
+            logicalStatus: { oneOf: [{ type: 'string' }, { type: 'null' }], required: true },
+            customStatusText: { oneOf: [{ type: 'string' }, { type: 'null' }], required: true },
+            label: { oneOf: [{ type: 'string' }, { type: 'null' }], required: true },
+            startTime: { oneOf: [{ type: 'string' }, { type: 'null' }], required: true },
+            endTime: { oneOf: [{ type: 'string' }, { type: 'null' }], required: true },
+            callSummary: { type: 'json', required: true },
+            asyncTasks: { type: 'json', required: true },
+            errorCode: { oneOf: [{ type: 'string' }, { type: 'null' }], required: true },
+            remediation: { oneOf: [{ type: 'string' }, { type: 'null' }], required: true }
+          }
+        },
+        render: renderJsonText
+      },
+      execute: async (args) => {
+        const taskId = typeof args.taskId === 'string' ? args.taskId.trim() : ''
+        if (!taskId) {
+          throw new ToolArgsErrorCtor([
+            'recruit_beisen_phone_readback 必须提供合法的 taskId（北森 Mavens 会话 GUID）。'
+          ])
+        }
+        try {
+          const res = await host.beisenMavensPhoneService.readback({
+            taskId,
+            asyncTaskId: typeof args.asyncTaskId === 'string' ? args.asyncTaskId.trim() : undefined,
+            operationId: typeof args.operationId === 'string' ? args.operationId.trim() : undefined,
+            allowFetchResult: args.allowFetchResult !== false
+          })
+          return {
+            ...res,
+            callSummary: res.callSummary
+              ? (JSON.parse(JSON.stringify(res.callSummary)) as DshJsonValue)
+              : null,
+            asyncTasks: JSON.parse(JSON.stringify(res.asyncTasks)) as DshJsonValue
+          }
+        } catch (err) {
+          if (err instanceof BeisenWebProtocolError) {
+            return {
+              ok: false,
+              taskId,
+              asyncTaskId: typeof args.asyncTaskId === 'string' ? args.asyncTaskId : null,
+              source: 'async_status_only',
+              writesPerformed: 0,
+              logicalStatus: null,
+              customStatusText: null,
+              label: null,
+              startTime: null,
+              endTime: null,
+              callSummary: null,
+              asyncTasks: [],
+              errorCode: err.code,
+              remediation: sanitizeBeisenPhoneText(
+                err.remediation ? `${err.message} ${err.remediation}` : err.message
+              )
+            }
+          }
+          throw err
+        }
+      },
+      presentCall: (args) => ({
+        card: 'generic',
+        title: `回读北森 AI 电话外呼结果（${String(args.taskId ?? '').slice(0, 8)}）`,
+        kind: 'other',
+        rawInput: args
+      })
+    },
+    {
+      name: BEISEN_PHONE_CALL_TOOL_NAME,
+      description:
+        '【两段式 HITL · 仅限 @beisen / @zp】受控发起、续传或取消北森 Mavens+ AI 电话外呼（自助约面外呼 / 求职意向外呼）。默认 action="preview"（execute=false）仅做只读预检与 09:00–21:00 时段核验并返回 5 分钟有效 confirmToken；真发起须传 action="execute" + confirmedByUser=true + 精确 confirmToken + 稳定 operationId（0600 预写账本 0 重试）；硬禁裸手机号、批量外呼、非 09:00–21:00 时段与定时自动发起；若 Mavens 返回待确认问题绝不自动代答，须 HR 确认后显式调用 action="continue" 或 "cancel"。',
+      environment: 'independent',
+      timeoutMs: 180_000,
+      isConcurrencySafe: () => false,
+      parameters: {
+        action: {
+          type: 'string',
+          enum: ['preview', 'execute', 'continue', 'cancel'],
+          description: '动作类型（默认 preview；execute 发起，continue 人工确认续传，cancel 停止待确认会话）。'
+        },
+        execute: {
+          type: 'boolean',
+          description: '兼容布尔开关（默认 false=preview；true 且未指定 action 时等价 execute）。'
+        },
+        scenario: {
+          type: 'string',
+          enum: ['self_reservation_call', 'intention_call'],
+          description: '外呼场景：self_reservation_call（自助约面外呼，默认）或 intention_call（求职意向/信息收集外呼）。'
+        },
+        applyId: {
+          type: 'string',
+          description: '必填（preview/execute）：单一候选人的北森申请单 GUID（严禁裸手机号与批量外呼）。'
+        },
+        applyIds: {
+          type: 'array',
+          items: { type: 'string' },
+          description: '仅作防误传拦截校验（超过 1 人一律硬拒 BEISEN_PHONE_SINGLE_CANDIDATE_ONLY）。'
+        },
+        candidateName: {
+          type: 'string',
+          description: '候选人姓名（用于确认卡片与提示词对齐）。'
+        },
+        jobId: {
+          type: 'string',
+          description: '可选：北森职位 GUID。'
+        },
+        jobTitle: {
+          type: 'string',
+          description: '可选：应聘职位名称。'
+        },
+        interviewerUserId: {
+          type: 'integer',
+          description: '自助约面外呼：面试官数字 userId。'
+        },
+        interviewerName: {
+          type: 'string',
+          description: '自助约面外呼：面试官姓名。'
+        },
+        interviewTypeName: {
+          type: 'string',
+          description: '面试类型名称（默认「初试」）。'
+        },
+        interviewWayId: {
+          type: 'integer',
+          description: '面试方式编码（默认 3=视频面试）。'
+        },
+        videoWay: {
+          type: 'integer',
+          description: '视频面试工具编码（默认 4=腾讯会议）。'
+        },
+        durationMinutes: {
+          type: 'integer',
+          description: '面试时长（分钟，15–240，默认 60）。'
+        },
+        reservableTimes: {
+          type: 'array',
+          items: {
+            type: 'object',
+            additionalProperties: false,
+            properties: {
+              startTime: { type: 'string', required: true },
+              endTime: { type: 'string', required: true }
+            }
+          },
+          description: '自助约面可选时段数组（1–15 个，外呼模式下北森硬上限 15 个时段）。'
+        },
+        templateId: {
+          type: 'string',
+          description: '求职意向/信息收集外呼：北森后台已启用的外呼模板 ID。'
+        },
+        templateName: {
+          type: 'string',
+          description: '求职意向/信息收集外呼：外呼模板名称。'
+        },
+        extraInstruction: {
+          type: 'string',
+          description: '可选补充要求。'
+        },
+        operationId: {
+          type: 'string',
+          description: 'execute/continue 必填：稳定幂等操作 ID（8–100 位字母数字下划线短横线），失败禁止换 ID 重试。'
+        },
+        confirmToken: {
+          type: 'string',
+          description: 'execute 必填：preview 返回的 5 分钟有效 confirmToken。'
+        },
+        confirmedByUser: {
+          type: 'boolean',
+          description: 'execute/continue 必填：仅在 HR 明确确认后传 true。'
+        },
+        taskId: {
+          type: 'string',
+          description: 'continue/cancel 可选：关联的 Mavens 会话 GUID。'
+        },
+        conversationId: {
+          type: 'string',
+          description: 'continue/cancel 可选：关联的待确认轮次 GUID。'
+        },
+        continueToken: {
+          type: 'string',
+          description: 'continue 必填（cancel 可选）：execute 返回 needs_confirmation 时的 continueToken。'
+        },
+        answers: {
+          type: 'array',
+          items: {
+            type: 'object',
+            additionalProperties: false,
+            properties: {
+              question: { type: 'string', required: true },
+              answer: { type: 'string', required: true }
+            }
+          },
+          description: 'continue（ask_user_question 模式）必填：HR 明确回答列表。'
+        },
+        replyText: {
+          type: 'string',
+          description: 'continue（plain_text 模式）可选：HR 确认回复文本。'
+        }
+      },
+      output: {
+        schema: {
+          type: 'object',
+          additionalProperties: false,
+          properties: {
+            ok: { type: 'boolean', required: true },
+            action: { type: 'string', required: true },
+            status: { type: 'string', required: true },
+            retryAllowed: { type: 'boolean', required: true },
+            operationId: { oneOf: [{ type: 'string' }, { type: 'null' }], required: true },
+            confirmToken: { oneOf: [{ type: 'string' }, { type: 'null' }], required: true },
+            confirmExpiresAt: { oneOf: [{ type: 'string' }, { type: 'null' }], required: true },
+            continueToken: { oneOf: [{ type: 'string' }, { type: 'null' }], required: true },
+            confirmationMode: { oneOf: [{ type: 'string' }, { type: 'null' }], required: true },
+            confirmationCard: { oneOf: [{ type: 'string' }, { type: 'null' }], required: true },
+            questions: { type: 'json', required: true },
+            taskId: { oneOf: [{ type: 'string' }, { type: 'null' }], required: true },
+            conversationId: { oneOf: [{ type: 'string' }, { type: 'null' }], required: true },
+            asyncTaskId: { oneOf: [{ type: 'string' }, { type: 'null' }], required: true },
+            asyncTaskStatus: { oneOf: [{ type: 'string' }, { type: 'null' }], required: true },
+            assistantMessage: { oneOf: [{ type: 'string' }, { type: 'null' }], required: true },
+            preflightSummary: { type: 'json', required: true },
+            blockedCode: { oneOf: [{ type: 'string' }, { type: 'null' }], required: true },
+            blockedReason: { oneOf: [{ type: 'string' }, { type: 'null' }], required: true }
+          }
+        },
+        render: renderJsonText
+      },
+      execute: async (args) => {
+        const rawAction =
+          typeof args.action === 'string' && args.action.trim()
+            ? args.action.trim()
+            : args.execute === true
+              ? 'execute'
+              : 'preview'
+        const action = rawAction as 'preview' | 'execute' | 'continue' | 'cancel'
+        try {
+          const res =
+            action === 'preview'
+              ? await host.beisenMavensPhoneService.previewCall(args as Record<string, unknown>)
+              : action === 'execute'
+                ? await host.beisenMavensPhoneService.executeCall(args as Record<string, unknown>)
+                : action === 'continue'
+                  ? await host.beisenMavensPhoneService.continueCall(args as Record<string, unknown>)
+                  : await host.beisenMavensPhoneService.cancelCall(args as Record<string, unknown>)
+          return {
+            ...res,
+            questions: res.questions
+              ? (JSON.parse(JSON.stringify(res.questions)) as DshJsonValue)
+              : null,
+            preflightSummary: res.preflightSummary
+              ? (JSON.parse(JSON.stringify(res.preflightSummary)) as DshJsonValue)
+              : null
+          }
+        } catch (err) {
+          if (err instanceof BeisenWebProtocolError) {
+            return {
+              ok: false,
+              action,
+              status: 'blocked',
+              retryAllowed: false,
+              operationId: typeof args.operationId === 'string' ? args.operationId : null,
+              confirmToken: null,
+              confirmExpiresAt: null,
+              continueToken: null,
+              confirmationMode: null,
+              confirmationCard: null,
+              questions: null,
+              taskId: typeof args.taskId === 'string' ? args.taskId : null,
+              conversationId: typeof args.conversationId === 'string' ? args.conversationId : null,
+              asyncTaskId: null,
+              asyncTaskStatus: null,
+              assistantMessage: null,
+              preflightSummary: null,
+              blockedCode: err.code,
+              blockedReason: sanitizeBeisenPhoneText(
+                err.remediation ? `${err.message} ${err.remediation}` : err.message
+              )
+            }
+          }
+          throw err
+        }
+      },
+      presentCall: (args) => {
+        const mode =
+          typeof args.action === 'string'
+            ? args.action
+            : args.execute === true
+              ? 'execute'
+              : 'preview'
+        return {
+          card: 'generic',
+          title: `北森 AI 电话外呼（${mode}）`,
+          kind: 'other',
+          rawInput: args
+        }
+      }
+    },
+    {
       name: 'recruit_dingtalk_ask_hm',
       description:
         '通过钉钉企业内部机器人主动向用人部门（单聊 staffId 或群聊 openConversationId）发起招聘需求澄清追问。默认 execute=false 仅返回格式化预览（0 网络）；确认后传 execute=true 真实发送并登记追踪编号，对方回复将自动回流到同一 @zp 需求话题。内置白名单校验与 10 分钟同岗位防刷冷却。',
@@ -9159,6 +9553,41 @@ export function createRecruitingDshTools(
             throw err
           }
         }
+        if (BEISEN_PHONE_TOOL_NAMES.has(spec.name)) {
+          const domainResolver = host.commissionRuntimeManager.getDomainResolver()
+          const resolvedBot = sessionId ? domainResolver.resolveBotForSession(sessionId) : null
+          const ticketOrigin = domainResolver.inspectSessionTicketOrigin(sessionId)
+          const callerDomain = domainResolver.resolveSessionDomain(sessionId)
+          const callerBotHandle =
+            extractCallerBotHandleFromExec(exec) ??
+            (resolvedBot?.handle
+              ? String(resolvedBot.handle).replace(/^@+/, '').toLowerCase()
+              : null) ??
+            ticketOrigin.botHandle
+          const autoSrc =
+            sessionFlags?.automatedTurnSource ??
+            detectAutomatedTurnSource(exec) ??
+            (ticketOrigin.isScheduleOriginated
+              ? `ticket:${ticketOrigin.via ?? ticketOrigin.requesterKind ?? 'schedule'}`
+              : null)
+          const phoneDecision = evaluateBeisenPhoneToolGuard({
+            toolName: spec.name,
+            args,
+            callerBotHandle,
+            callerDomain,
+            isDispatcherSession: domainResolver.isDispatcherSession(sessionId),
+            isDingTalkHmSession: isHm,
+            isAutomatedTurn: sessionFlags?.isAutomatedTurn === true || autoSrc !== null,
+            automatedTurnSource: autoSrc,
+            isTicketSession: ticketOrigin.isTicketSession,
+            isScheduleOriginatedTicket: ticketOrigin.isScheduleOriginated
+          })
+          if (!phoneDecision.allowed) {
+            const err = new Error(phoneDecision.reason) as Error & { code?: string }
+            err.code = phoneDecision.code
+            throw err
+          }
+        }
         const argPlat =
           typeof args.platform === 'string' &&
           (args.platform === 'liepin' ||
@@ -9522,6 +9951,40 @@ export async function apply(
     })
   }
 
+  const evaluateBeisenPhoneGuardForExec = (
+    exec: DshToolExecution,
+    argObj: Record<string, unknown> | undefined,
+    sessionId: string | null
+  ) => {
+    if (!BEISEN_PHONE_TOOL_NAMES.has(exec.name.trim())) {
+      return { allowed: true as const }
+    }
+    const resolvedBot = sessionId ? domainResolver.resolveBotForSession(sessionId) : null
+    const ticketOrigin = domainResolver.inspectSessionTicketOrigin(sessionId)
+    const callerDomain = domainResolver.resolveSessionDomain(sessionId)
+    const callerBotHandle =
+      extractCallerBotHandleFromExec(exec) ??
+      (resolvedBot?.handle ? String(resolvedBot.handle).replace(/^@+/, '').toLowerCase() : null) ??
+      ticketOrigin.botHandle
+    const automatedTurnSource = resolveAutomatedTurnSourceForExec(exec, sessionId)
+    return evaluateBeisenPhoneToolGuard({
+      toolName: exec.name,
+      args: argObj,
+      callerBotHandle,
+      callerDomain,
+      isDispatcherSession: domainResolver.isDispatcherSession(sessionId),
+      isDingTalkHmSession: isActiveDingTalkHmExec(exec, sessionId),
+      isAutomatedTurn: automatedTurnSource !== null,
+      automatedTurnSource:
+        automatedTurnSource ??
+        (ticketOrigin.isScheduleOriginated
+          ? `ticket:${ticketOrigin.via ?? ticketOrigin.requesterKind ?? 'schedule'}`
+          : null),
+      isTicketSession: ticketOrigin.isTicketSession,
+      isScheduleOriginatedTicket: ticketOrigin.isScheduleOriginated
+    })
+  }
+
   ctx.effect(
     () =>
       ctx.tools.guard((exec) => {
@@ -9588,6 +10051,19 @@ export async function apply(
               name: 'RecruitingPolicyError',
               code: cosGuardDecision.code,
               reason: cosGuardDecision.reason
+            }
+          }
+        }
+
+        // Item #342 monotonic hard gate: `@beisen` + `@zp` ONLY for Beisen Mavens AI Phone tools; hard-block @xs/HM/other bots/automated call mutations
+        const phoneGuardDecision = evaluateBeisenPhoneGuardForExec(exec, argObj, execSessionId)
+        if (!phoneGuardDecision.allowed) {
+          return {
+            reason: phoneGuardDecision.reason,
+            info: {
+              name: 'RecruitingPolicyError',
+              code: phoneGuardDecision.code,
+              reason: phoneGuardDecision.reason
             }
           }
         }
@@ -9884,6 +10360,24 @@ export async function apply(
                 name: 'RecruitingPolicyError',
                 code: cosPreDecision.code,
                 reason: cosPreDecision.reason
+              }
+            }
+          }
+
+          // Item #342 Cordis pre-execute hard gate for Beisen Mavens AI Phone tools
+          const phonePreDecision = evaluateBeisenPhoneGuardForExec(
+            exec,
+            argObj,
+            execSessionIdForGuard
+          )
+          if (!phonePreDecision.allowed) {
+            return {
+              kind: 'deny',
+              reason: phonePreDecision.reason,
+              info: {
+                name: 'RecruitingPolicyError',
+                code: phonePreDecision.code,
+                reason: phonePreDecision.reason
               }
             }
           }

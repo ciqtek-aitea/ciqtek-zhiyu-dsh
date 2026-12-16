@@ -13,6 +13,10 @@ import { LocalLedgerAggregator } from './services/local-ledger-aggregator.js'
 import { ZhiyuQueryService } from './services/zhiyu-query-service.js'
 import { BeisenWorkflowService } from './services/beisen-service.js'
 import {
+  BeisenMavensPhoneService,
+  type BeisenMavensPhoneServiceOptions
+} from './services/beisen-mavens-phone-service.js'
+import {
   BotVisibilityReconciler,
   type BotVisibilityReconcilerOptions
 } from './services/bot-visibility-reconciler.js'
@@ -85,6 +89,7 @@ export * from './services/cli-runtime-manager.js'
 export * from './services/commission-isolation.js'
 export * from './services/commission-runtime.js'
 export * from './services/beisen-service.js'
+export * from './services/beisen-mavens-phone-service.js'
 export * from './services/bot-visibility-reconciler.js'
 export * from './services/beisen-offer-protocol-service.js'
 export * from './services/mobile-relay-service.js'
@@ -168,6 +173,8 @@ export interface CreateRecruitingHostPluginOptions {
   disconnectPartitionConnections?: (partition: string) => Promise<void | boolean> | void | boolean
   /** Optional injectable sleep for deterministic unit tests. */
   sleep?: (ms: number) => Promise<void>
+  /** Optional overrides for BeisenMavensPhoneService (custom stateDir/session/fetch/clock in tests). */
+  beisenMavensPhoneOptions?: Partial<BeisenMavensPhoneServiceOptions>
 }
 
 export interface RecruitingHostPlugin {
@@ -182,6 +189,7 @@ export interface RecruitingHostPlugin {
   readonly cliRuntimeManager: CliRuntimeManager
   readonly commissionRuntimeManager: CommissionRuntimeManager
   readonly beisenService: BeisenWorkflowService
+  readonly beisenMavensPhoneService: BeisenMavensPhoneService
   readonly dingtalkHmService: DingTalkHmService
   readonly mobileRelayService: MobileRelayService
   readonly incidentReporter: IncidentReporter
@@ -307,6 +315,14 @@ export function createRecruitingHostPlugin(
   const beisenService = new BeisenWorkflowService({
     configStore,
     fetchImpl: options.fetchImpl
+  })
+
+  const beisenMavensPhoneService = new BeisenMavensPhoneService({
+    stateDir: options.platformStateRoot
+      ? path.join(options.platformStateRoot, 'beisen-web')
+      : undefined,
+    fetchImpl: options.fetchImpl,
+    ...(options.beisenMavensPhoneOptions ?? {})
   })
 
   const dingtalkHmService = new DingTalkHmService({
@@ -455,7 +471,8 @@ export function createRecruitingHostPlugin(
     blockerWatcher,
     localLedgerAggregator,
     calibrationManageService,
-    zhiyuQueryService
+    zhiyuQueryService,
+    beisenMavensPhoneService
   })
 
   const httpRouter = createRecruitingHttpRouter({
@@ -505,6 +522,7 @@ export function createRecruitingHostPlugin(
     cliRuntimeManager,
     commissionRuntimeManager,
     beisenService,
+    beisenMavensPhoneService,
     dingtalkHmService,
     mobileRelayService,
     incidentReporter,

@@ -630,8 +630,8 @@ async function runEoffer10(): Promise<BeisenOfferEvalCaseResult> {
     const host = createRecruitingHostPlugin({ hrWorkspace: path.join(dir, 'wb') })
     try {
       const specs = buildRecruitingDshToolSpecs(host, createFallbackDshToolsModule().ToolArgsError)
-      assert(specs.length === 55, `expected 55 tools, got ${specs.length}`)
-      assert(ALL_RECRUITING_TOOL_NAMES.length === 55, `expected 55 ALL_RECRUITING_TOOL_NAMES`)
+      assert(specs.length === 58, `expected 58 tools, got ${specs.length}`)
+      assert(ALL_RECRUITING_TOOL_NAMES.length === 58, `expected 58 ALL_RECRUITING_TOOL_NAMES`)
 
       const offerTools = [
         'recruit_beisen_offer_meta',
@@ -648,7 +648,7 @@ async function runEoffer10(): Promise<BeisenOfferEvalCaseResult> {
 
       const commMgr = new CommissionRuntimeManager({ homeDir: path.join(dir, 'home') })
       const ensured = await commMgr.ensureCommissionBot()
-      assert(ensured.deniedToolCount === 55, `expected 55 denied tools on @xs, got ${ensured.deniedToolCount}`)
+      assert(ensured.deniedToolCount === 58, `expected 58 denied tools on @xs, got ${ensured.deniedToolCount}`)
       commMgr.dispose()
 
       const redacted = redactBeisenOfferText(
@@ -670,7 +670,7 @@ async function runEoffer10(): Promise<BeisenOfferEvalCaseResult> {
         durationMs: Date.now() - started,
         writeInterceptChecked: 6,
         writeInterceptPassed: 6,
-        detail: '5 个 Offer 工具全部纳入 @xs 55/55 tools.deny 与 [DINGTALK_HM_SESSION] 拦截，敏感信息 100% 脱敏'
+        detail: '5 个 Offer 工具全部纳入 @xs 58/58 tools.deny 与 [DINGTALK_HM_SESSION] 拦截，敏感信息 100% 脱敏'
       }
     } finally {
       host.dispose()

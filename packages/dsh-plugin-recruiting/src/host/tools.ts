@@ -36,6 +36,9 @@ import {
 } from '../shared/types.js'
 import { enforceRoundGrounding } from './grounding.js'
 import {
+  BEISEN_PHONE_CALL_TOOL_NAME,
+  BEISEN_PHONE_READBACK_TOOL_NAME,
+  BEISEN_PHONE_STATUS_TOOL_NAME,
   CALIBRATION_MANAGE_TOOL_NAME,
   CHANNEL_HANDOVER_CONTROL_TOOL_NAME,
   CLEAR_DEAD_LOCK_TOOL_NAME,
@@ -43,6 +46,7 @@ import {
   LOCAL_LEDGER_SUMMARY_TOOL_NAME,
   OPS_CONTROL_TOOL_NAME,
   ZHIYU_QUERY_TOOL_NAME,
+  evaluateBeisenPhoneToolGuard,
   evaluateChiefOfStaffToolGuard,
   evaluateClearDeadLockAccessGuard,
   evaluatePreExecuteGuard,
@@ -55,6 +59,7 @@ import {
 } from './guard-policy.js'
 import type { BotsDomainResolver } from './services/commission-isolation.js'
 import { CalibrationManageService } from './services/calibration-manage-service.js'
+import { BeisenMavensPhoneService } from './services/beisen-mavens-phone-service.js'
 import { LocalLedgerAggregator } from './services/local-ledger-aggregator.js'
 import { inspectSlotLocksAndIntents, inspectSlotRiskHold } from './services/lock-inspector.js'
 import type { SpecialistBlockerWatcher } from './services/specialist-blocker-watcher.js'
@@ -200,6 +205,7 @@ export interface RecruitingToolsDependencies {
   localLedgerAggregator?: LocalLedgerAggregator
   calibrationManageService?: CalibrationManageService
   zhiyuQueryService?: ZhiyuQueryService
+  beisenMavensPhoneService?: BeisenMavensPhoneService
 }
 
 const optionalAccountField = z.string().trim().min(1).max(80).optional()
@@ -6230,6 +6236,144 @@ export function createRecruitingToolRegistry(
     }
   }
 
+  const effectiveBeisenPhone = deps.beisenMavensPhoneService ?? new BeisenMavensPhoneService()
+
+  const assertBeisenPhoneAccess = (toolName: string, args: Record<string, unknown>): void => {
+    const ambient = ambientInvokeToolOptions.getStore()
+    const sessionId = ambient?.sessionId ?? null
+    const resolvedBot = sessionId ? domainResolver?.resolveBotForSession(sessionId) ?? null : null
+    const ticketOrigin = sessionId
+      ? domainResolver?.inspectSessionTicketOrigin(sessionId) ?? null
+      : null
+    const callerDomain = sessionId
+      ? domainResolver?.resolveSessionDomain(sessionId) ?? 'unknown'
+      : 'unknown'
+    const isDispatcherSession = Boolean(
+      sessionId && domainResolver?.isDispatcherSession(sessionId)
+    )
+    const effectiveHandle =
+      ambient?.callerBotHandle ??
+      (resolvedBot?.handle ? String(resolvedBot.handle).replace(/^@+/, '').toLowerCase() : null) ??
+      ticketOrigin?.botHandle ??
+      null
+    const decision = evaluateBeisenPhoneToolGuard({
+      toolName,
+      args,
+      callerBotHandle: effectiveHandle,
+      callerDomain,
+      isDispatcherSession,
+      isDingTalkHmSession: ambient?.isDingTalkHmSession === true,
+      isAutomatedTurn: ambient?.isAutomatedTurn === true,
+      automatedTurnSource:
+        ambient?.automatedTurnSource ??
+        (ticketOrigin?.isScheduleOriginated
+          ? `ticket:${ticketOrigin.via ?? ticketOrigin.requesterKind ?? 'schedule'}`
+          : null),
+      isTicketSession: ticketOrigin?.isTicketSession === true,
+      isScheduleOriginatedTicket: ticketOrigin?.isScheduleOriginated === true
+    })
+    if (!decision.allowed) {
+      const err = new Error(decision.reason) as Error & { code?: string }
+      err.code = decision.code
+      throw err
+    }
+  }
+
+  const beisenPhoneStatusTool: RecruitingToolDefinition = {
+    name: BEISEN_PHONE_STATUS_TOOL_NAME,
+    description:
+      '【100% 只读 · 仅限 @beisen / @zp】校验北森个人登录态、AIIntelligent Quark 签名与 AIRecruiter 权限，并列出近期外呼相关会话与异步任务状态。',
+    readOnly: true,
+    inputSchema: z.object({
+      maxTasks: z.number().int().min(1).max(20).optional()
+    }),
+    execute: async (input) => {
+      assertBeisenPhoneAccess(BEISEN_PHONE_STATUS_TOOL_NAME, input as unknown as Record<string, unknown>)
+      return effectiveBeisenPhone.getStatus(input as { maxTasks?: number })
+    }
+  }
+
+  const beisenPhoneReadbackTool: RecruitingToolDefinition = {
+    name: BEISEN_PHONE_READBACK_TOOL_NAME,
+    description:
+      '【只读优先 · 仅限 @beisen / @zp】回读北森 AI 电话外呼异步任务状态与通话摘要；优先命中 GetTaskHistoryV2 历史缓存（0 写入），仅当 CompletedUnread 且历史缺失时按 operationId 单次拉取 viewResultPrompt（绝不重拨）。',
+    readOnly: false,
+    inputSchema: z.object({
+      taskId: z.string().trim().min(1),
+      asyncTaskId: z.string().trim().min(1).optional(),
+      operationId: z.string().trim().min(8).max(100).optional(),
+      allowFetchResult: z.boolean().optional()
+    }),
+    execute: async (input) => {
+      assertBeisenPhoneAccess(BEISEN_PHONE_READBACK_TOOL_NAME, input as unknown as Record<string, unknown>)
+      return effectiveBeisenPhone.readback(
+        input as {
+          taskId: string
+          asyncTaskId?: string
+          operationId?: string
+          allowFetchResult?: boolean
+        }
+      )
+    }
+  }
+
+  const beisenPhoneCallTool: RecruitingToolDefinition = {
+    name: BEISEN_PHONE_CALL_TOOL_NAME,
+    description:
+      '【两段式 HITL · 仅限 @beisen / @zp】受控发起或续传北森 Mavens AIRecruiter AI 电话外呼（自助约面外呼 / 求职意向外呼）。默认 action="preview"/execute=false 仅做只读预检与时段校验；真发起须 confirmedByUser=true + 5 分钟有效 confirmToken + 稳定 operationId；硬禁裸手机号、批量外呼、非 09:00–21:00 时段与定时自动发起。',
+    readOnly: false,
+    inputSchema: z.object({
+      action: z.enum(['preview', 'execute', 'continue', 'cancel']).optional(),
+      execute: z.boolean().optional(),
+      scenario: z.enum(['self_reservation_call', 'intention_call']).optional(),
+      applyId: z.string().trim().optional(),
+      applyIds: z.array(z.string()).optional(),
+      mobile: z.string().optional(),
+      phone: z.string().optional(),
+      candidateName: z.string().optional(),
+      jobId: z.string().optional(),
+      jobTitle: z.string().optional(),
+      interviewerUserId: z.number().int().positive().optional(),
+      interviewerName: z.string().optional(),
+      interviewTypeName: z.string().optional(),
+      interviewWayId: z.number().int().optional(),
+      videoWay: z.number().int().optional(),
+      durationMinutes: z.number().int().optional(),
+      reservableTimes: z
+        .array(z.object({ startTime: z.string(), endTime: z.string() }))
+        .optional(),
+      templateId: z.string().optional(),
+      templateName: z.string().optional(),
+      extraInstruction: z.string().optional(),
+      skipLivePreflight: z.boolean().optional(),
+      operationId: z.string().optional(),
+      confirmToken: z.string().optional(),
+      confirmedByUser: z.boolean().optional(),
+      taskId: z.string().optional(),
+      conversationId: z.string().optional(),
+      continueToken: z.string().optional(),
+      answers: z.array(z.object({ question: z.string(), answer: z.string() })).optional(),
+      replyText: z.string().optional()
+    }),
+    execute: async (input) => {
+      const raw = input as Record<string, unknown>
+      assertBeisenPhoneAccess(BEISEN_PHONE_CALL_TOOL_NAME, raw)
+      const explicitAction = typeof raw.action === 'string' ? raw.action : null
+      const action =
+        explicitAction ?? (raw.execute === true ? 'execute' : 'preview')
+      if (action === 'preview') {
+        return effectiveBeisenPhone.previewCall(raw)
+      }
+      if (action === 'execute') {
+        return effectiveBeisenPhone.executeCall(raw)
+      }
+      if (action === 'continue') {
+        return effectiveBeisenPhone.continueCall(raw)
+      }
+      return effectiveBeisenPhone.cancelCall(raw)
+    }
+  }
+
   const tools = [
     whoamiTool,
     jobsTool,
@@ -6267,6 +6411,9 @@ export function createRecruitingToolRegistry(
     localCandidateLookupTool,
     calibrationManageTool,
     zhiyuQueryTool,
+    beisenPhoneStatusTool,
+    beisenPhoneReadbackTool,
+    beisenPhoneCallTool,
     zhiyuReviewersTool,
     zhiyuPushTool,
     calibrationListTool,

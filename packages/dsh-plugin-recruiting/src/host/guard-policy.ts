@@ -53,6 +53,16 @@ export const CHIEF_OF_STAFF_TOOL_NAMES = new Set<string>([
   ZHIYU_QUERY_TOOL_NAME
 ])
 
+export const BEISEN_PHONE_STATUS_TOOL_NAME = 'recruit_beisen_phone_status' as const
+export const BEISEN_PHONE_READBACK_TOOL_NAME = 'recruit_beisen_phone_readback' as const
+export const BEISEN_PHONE_CALL_TOOL_NAME = 'recruit_beisen_phone_call' as const
+
+export const BEISEN_PHONE_TOOL_NAMES = new Set<string>([
+  BEISEN_PHONE_STATUS_TOOL_NAME,
+  BEISEN_PHONE_READBACK_TOOL_NAME,
+  BEISEN_PHONE_CALL_TOOL_NAME
+])
+
 export const LOCAL_READONLY_TOOLS = new Set([
   'recruit_job_prompt_get',
   'recruit_liepin_cursors',
@@ -373,6 +383,98 @@ export function evaluateChiefOfStaffToolGuard(
         allowed: false,
         code: 'SCHEDULED_TURN_MUTATION_FORBIDDEN',
         reason: `安全红线：定时任务或后台巡检回合严禁自动执行托管/定时/工单/校准台写操作${srcLabel}；仅允许 HR 在主对话中直接回复指令后由 @zp 执行。`
+      }
+    }
+  }
+  return { allowed: true }
+}
+
+export interface BeisenPhoneAccessGuardInput {
+  readonly toolName: string
+  readonly args?: Record<string, unknown>
+  readonly callerBotHandle?: string | null
+  readonly callerDomain?: 'recruiting' | 'commission' | 'unknown'
+  readonly isDispatcherSession?: boolean
+  readonly isDingTalkHmSession?: boolean
+  readonly isAutomatedTurn?: boolean
+  readonly automatedTurnSource?: string | null
+  readonly isTicketSession?: boolean
+  readonly isScheduleOriginatedTicket?: boolean
+}
+
+export function isBeisenPhoneCallWriteAction(
+  toolName: string,
+  args?: Record<string, unknown>
+): boolean {
+  if (toolName.trim() !== BEISEN_PHONE_CALL_TOOL_NAME) return false
+  const rawAction = typeof args?.action === 'string' ? args.action.trim().toLowerCase() : ''
+  if (rawAction === 'execute' || rawAction === 'continue' || rawAction === 'cancel') {
+    return true
+  }
+  if (args?.execute === true && rawAction !== 'preview') {
+    return true
+  }
+  return false
+}
+
+/**
+ * Item #342 monotonic hard guard for Beisen Mavens AI Phone tools (`recruit_beisen_phone_*`):
+ * 1. `[DINGTALK_HM_SESSION]` external Hiring Manager sessions -> `DINGTALK_HM_BEISEN_FORBIDDEN`
+ * 2. `@xs` / `commission` domain -> `COMMISSION_RECRUITING_TOOL_FORBIDDEN`
+ * 3. Allowed bot handles ONLY `@beisen` and `@zp` (all other specialists hard-blocked -> `BEISEN_PHONE_BOT_ROLE_FORBIDDEN`)
+ * 4. Automated / scheduled / watchdog / cron turns hard-blocked for `recruit_beisen_phone_call` mutations
+ *    (`execute` / `continue` / `cancel`) -> `SCHEDULED_TURN_MUTATION_FORBIDDEN` / `NON_HUMAN_TURN_MUTATION_FORBIDDEN`
+ */
+export function evaluateBeisenPhoneToolGuard(
+  input: BeisenPhoneAccessGuardInput
+): { allowed: true } | { allowed: false; code: string; reason: string } {
+  const cleanName = input.toolName.trim()
+  if (!BEISEN_PHONE_TOOL_NAMES.has(cleanName)) {
+    return { allowed: true }
+  }
+  if (input.isDingTalkHmSession === true) {
+    return {
+      allowed: false,
+      code: 'DINGTALK_HM_BEISEN_FORBIDDEN',
+      reason:
+        '安全隔离红线：外部钉钉用人部门会话（[DINGTALK_HM_SESSION]）禁止查询或发起北森 AI 电话外呼；请由 HR 在内部对话中通过 @beisen 或 @zp 操作。'
+    }
+  }
+  const cleanHandle = (input.callerBotHandle ?? '').trim().replace(/^@+/, '').toLowerCase()
+  if (input.callerDomain === 'commission' || cleanHandle === 'xs' || cleanHandle === 'commission') {
+    return {
+      allowed: false,
+      code: 'COMMISSION_RECRUITING_TOOL_FORBIDDEN',
+      reason:
+        '安全隔离红线：销售提成专员（@xs）禁止调用任何北森 AI 电话外呼工具；请切换到 @beisen 或 @zp。'
+    }
+  }
+  const isBeisen = cleanHandle === 'beisen'
+  const isZp = cleanHandle === 'zp' || (input.isDispatcherSession === true && !input.isTicketSession)
+  if (!isBeisen && !isZp) {
+    const who = cleanHandle ? `@${cleanHandle}` : '非授权会话'
+    return {
+      allowed: false,
+      code: 'BEISEN_PHONE_BOT_ROLE_FORBIDDEN',
+      reason: `安全红线：工具「${cleanName}」仅开放给北森流程专员 @beisen 与招聘总控 @zp（当前调用方：${who}），其他寻聘专员禁止调用。`
+    }
+  }
+  if (isBeisenPhoneCallWriteAction(cleanName, input.args)) {
+    if (input.isAutomatedTurn === true || input.isScheduleOriginatedTicket === true) {
+      const src = input.automatedTurnSource ?? ''
+      const isAgentReport = /(?:agent-message|\breport\b|bots:report:)/i.test(src)
+      const srcLabel = src ? `（触发来源：${src}）` : ''
+      if (isAgentReport) {
+        return {
+          allowed: false,
+          code: 'NON_HUMAN_TURN_MUTATION_FORBIDDEN',
+          reason: `安全红线：专员汇报或 Bot 内部消息唤醒回合严禁自动发起或续传北森 AI 电话外呼${srcLabel}；必须由 HR 在对话中直接确认后执行。`
+        }
+      }
+      return {
+        allowed: false,
+        code: 'SCHEDULED_TURN_MUTATION_FORBIDDEN',
+        reason: `安全红线：定时任务、巡检或 Watchdog 自动回合严禁自动发起或续传北森 AI 电话外呼${srcLabel}；必须由 HR 人工确认后执行。`
       }
     }
   }

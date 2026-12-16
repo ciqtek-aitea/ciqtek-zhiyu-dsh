@@ -318,10 +318,10 @@ export async function runItem332GoldenEvalSuite(): Promise<Item332EvalReport> {
             (t) => t.name
           )
           assert(
-            registeredToolNames.length === 55 &&
-              ALL_RECRUITING_TOOL_NAMES.length === 55 &&
+            registeredToolNames.length === 58 &&
+              ALL_RECRUITING_TOOL_NAMES.length === 58 &&
               registeredToolNames.every((name) => ALL_RECRUITING_TOOL_NAMES.includes(name)),
-            `@xs tools.deny must stay 55/55`
+            `@xs tools.deny must stay 58/58`
           )
           // Verify presets/skills manuals updated
           const zlSkill = await fs.readFile(

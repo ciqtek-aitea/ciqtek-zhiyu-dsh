@@ -786,14 +786,14 @@ describe('Item #339 — Controlled @zp-only offline dead-write-lock clearing (4 
 
     // 55/55 tool parity & @xs deny list + strict output.schema check
     const specs = buildRecruitingDshToolSpecs(host, Error as never)
-    expect(specs).toHaveLength(55)
-    expect(ALL_RECRUITING_TOOL_NAMES).toHaveLength(55)
+    expect(specs).toHaveLength(58)
+    expect(ALL_RECRUITING_TOOL_NAMES).toHaveLength(58)
     expect(ALL_RECRUITING_TOOL_NAMES).toContain(CLEAR_DEAD_LOCK_TOOL_NAME)
     const compiled = createRecruitingDshTools(host, {
       defineTool: (d) => d as unknown as DshToolDefinition,
       ToolArgsError: Error as never
     })
-    expect(compiled).toHaveLength(55)
+    expect(compiled).toHaveLength(58)
     expect(compiled.map((t) => t.name).sort()).toEqual([...ALL_RECRUITING_TOOL_NAMES].sort())
 
     // Prompt, presets & playbook parity

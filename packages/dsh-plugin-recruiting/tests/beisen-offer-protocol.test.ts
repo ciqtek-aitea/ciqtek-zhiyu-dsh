@@ -857,8 +857,8 @@ describe('BeisenOfferProtocolService & Single-Source Parity (Item #266)', () => 
         'recruit_beisen_offer_preview',
         'recruit_beisen_offer_action'
       ]
-      expect(specs).toHaveLength(55)
-      expect(ALL_RECRUITING_TOOL_NAMES).toHaveLength(55)
+      expect(specs).toHaveLength(58)
+      expect(ALL_RECRUITING_TOOL_NAMES).toHaveLength(58)
       for (const toolName of offerTools) {
         expect(specs.find((t) => t.name === toolName)).toBeDefined()
         expect(ALL_RECRUITING_TOOL_NAMES).toContain(toolName)
@@ -870,7 +870,7 @@ describe('BeisenOfferProtocolService & Single-Source Parity (Item #266)', () => 
 
       const commMgr = new CommissionRuntimeManager({ homeDir: path.join(dir, 'home') })
       const ensured = await commMgr.ensureCommissionBot()
-      expect(ensured.deniedToolCount).toBe(55)
+      expect(ensured.deniedToolCount).toBe(58)
       commMgr.dispose()
 
       // OpenAPI Offer write remains permanently hard-blocked

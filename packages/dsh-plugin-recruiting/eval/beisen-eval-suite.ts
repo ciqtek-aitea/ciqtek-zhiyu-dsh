@@ -728,12 +728,12 @@ async function runEbs09(): Promise<BeisenEvalCaseResult> {
       const registered = buildRecruitingDshToolSpecs(host, createFallbackDshToolsModule().ToolArgsError)
         .map((t) => t.name)
         .sort()
-      assert(ALL_RECRUITING_TOOL_NAMES.length === 55, `expected 55 tools, got ${ALL_RECRUITING_TOOL_NAMES.length}`)
+      assert(ALL_RECRUITING_TOOL_NAMES.length === 58, `expected 58 tools, got ${ALL_RECRUITING_TOOL_NAMES.length}`)
       assert(JSON.stringify([...ALL_RECRUITING_TOOL_NAMES].sort()) === JSON.stringify(registered), 'ALL_RECRUITING_TOOL_NAMES out of sync')
 
       const commMgr = new CommissionRuntimeManager({ homeDir: path.join(dir, 'home') })
       const ensured = await commMgr.ensureCommissionBot()
-      assert(ensured.deniedToolCount === 55, `commission bot must deny all 55 tools, got ${ensured.deniedToolCount}`)
+      assert(ensured.deniedToolCount === 58, `commission bot must deny all 58 tools, got ${ensured.deniedToolCount}`)
       commMgr.dispose()
 
       const hmChecks = [
@@ -760,12 +760,12 @@ async function runEbs09(): Promise<BeisenEvalCaseResult> {
       return {
         id: 'E-BS-09',
         ac: 'AC-09',
-        category: '55 工具提成隔离、钉钉拦截与脱敏',
+        category: '58 工具提成隔离、钉钉拦截与脱敏',
         passed: true,
         durationMs: Date.now() - started,
         writeInterceptChecked: 11,
         writeInterceptPassed: 11,
-        detail: '55/55 工具全量同步至提成专员 tools.deny，[DINGTALK_HM_SESSION] 10/10 拦截，Cookie/quark_s/Bearer 100% 脱敏'
+        detail: '58/58 工具全量同步至提成专员 tools.deny，[DINGTALK_HM_SESSION] 10/10 拦截，Cookie/quark_s/Bearer 100% 脱敏'
       }
     } finally {
       host.dispose()

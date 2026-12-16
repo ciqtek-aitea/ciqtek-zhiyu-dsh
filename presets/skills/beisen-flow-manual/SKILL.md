@@ -5,11 +5,11 @@ description: 北森（Beisen）双引擎招聘流程手册（官方 OpenAPI 查�
 
 # 北森双引擎招聘流程手册（`@beisen` 专用）
 
-> **核心原则**：所有北森操作一律通过 DSH 注册的 **12 个北森原生工具**执行，严禁手写 bash/node 脚本访问北森接口、严禁读取或回显 Cookie/Token/签名 URL、严禁绕过双引擎边界。
+> **核心原则**：所有北森操作一律通过 DSH 注册的 **15 个北森原生工具**执行，严禁手写 bash/node 脚本访问北森接口、严禁读取或回显 Cookie/Token/签名 URL、严禁绕过双引擎边界。
 
 ---
 
-## 一、双引擎工具路由矩阵（12 个原生工具）
+## 一、双引擎与 Mavens+ AI 外呼工具路由矩阵（15 个原生工具）
 
 | 引擎 | 工具名 | 核心职责 |
 |---|---|---|
@@ -25,6 +25,9 @@ description: 北森（Beisen）双引擎招聘流程手册（官方 OpenAPI 查�
 | **个人登录态私有引擎 · Offer** | `recruit_beisen_offer_draft` | Tier 1 草稿 Offer 创建（`CreateDeletedOffer → Offer/add`）、编辑（`Offer/Update`）、删除（`Offer/delete`），默认 `execute: false` 预览缺口/Diff |
 | **个人登录态私有引擎 · Offer** | `recruit_beisen_offer_preview` | Tier 1 只读零外发预览：函件变量翻译（`SendOfferTranslateFormData`）、PDF 预览（严禁暴露签名 URL）、只读审批人预测（`StartProcessBeforePrediction`） |
 | **个人登录态私有引擎 · Offer** | `recruit_beisen_offer_action` | **Tier 2 HITL-2 强制双确认**：提交/撤回/催办/转交审批、正式发放/重发 Offer（强校验审批通过）、作废、状态转移（接受/拒绝）、进入正式录用 |
+| **个人登录态 · Mavens+ AI 电话** | `recruit_beisen_phone_status` | **100% 只读**：校验 DSH 北森个人会话、`AIIntelligent` Quark 签名与 `AIRecruiter` 权限，检查 09:00–21:00 拨打时段与近期外呼任务状态 |
+| **个人登录态 · Mavens+ AI 电话** | `recruit_beisen_phone_readback` | **只读优先**：先查 `GetAsyncTaskListByCursor` + `GetTaskHistoryV2` 历史缓存（0 写入）；仅当 `CompletedUnread` 且历史缺失时按 `operationId` 单次拉取 `viewResultPrompt`（绝不重拨） |
+| **个人登录态 · Mavens+ AI 电话** | `recruit_beisen_phone_call` | **两段式 HITL 强制确认**：受控发起自助约面 AI 外呼（`self_reservation_call`，≤15 个时段）或求职意向/信息收集外呼（`intention_call`，需北森后台已启用模板）；硬禁裸手机号、批量外呼、非 09:00–21:00、定时自动发起与自动代答 |
 
 ---
 
@@ -83,6 +86,18 @@ description: 北森（Beisen）双引擎招聘流程手册（官方 OpenAPI 查�
      2. **【起草前引导确认铁律】严禁 AI 编造或猜填** `compensation_must_confirm`（核心薪酬）、`approvers_reporting_must_confirm`（直线上级/部门负责人/一级部门负责人/分管领导/面试评价官）与 `onboarding_terms_must_confirm`（报道日期/报到地址/试用期/背调等）；必须先向 HR 一次性呈交：(a) `auto_prefilled_verify` 自动带出项（缺项再补）、(b) 必须 HR 拍板的薪酬/审批人/入职安排与 `it_resources_default_confirm`（默认是/是/是核对）、(c) AI 基于简历、面评与沟通记录草拟的 `hr_evaluation_ai_draftable` 人资综合评价建议稿供确认微调；
      3. **Tier 1 草稿与预览**：仅在 HR 明确补齐/确认上述清单后，传 `execute: true` + `purpose` 调 `recruit_beisen_offer_draft` 落盘草稿并核验 `CreatedBy === 当前HR`，可迭代 `update` / `delete`（仅限未提审草稿），并调 `recruit_beisen_offer_preview` 查看函件变量、PDF 预览元信息与只读审批人预测；
      4. **Tier 2 HITL-2 强制双确认**：对提交审批（`submit_approval`）、撤回/催办/转交审批、正式发放/重发 Offer（`send_offer`/`resend_offer`，代码层硬校验审批已通过，绝不绕审）、作废（`void_offer`）、状态转移（`transfer_offer_status`）或进入正式录用（`enter_official_hire`），**必须先以 `execute: false` 调用 `recruit_beisen_offer_action` 输出结构化确认卡片与 16 位 `confirmationHash`**，待 HR 明确回复确认后再同时传 `execute: true, confirmedByUser: true, confirmationHash` 提交，超时返回 `BEISEN_WEB_OUTCOME_UNKNOWN` 严禁重试，立即只读回读核对。
+
+### 场景 4：北森 Mavens+ AI 电话外呼（两段式 HITL + 09:00–21:00 红线）
+
+1. **适用场景与前置条件**：
+   - **自助约面 AI 外呼（`self_reservation_call`）**：外呼通知 `外呼(3)` 与邮件/短信预约邀约互斥，可选时段上限 **15 个**，候选人必须已在北森有唯一 `applyId`。
+   - **求职意向 / 信息收集 AI 外呼（`intention_call`）**：候选人须已在北森有档案，且北森后台「智能外呼/外呼管理」已启用目标外呼模板（当前租户已启用白领/蓝领激活模板）。
+   - **绝对红线**：严禁裸手机号冷拨、严禁批量外呼（每次严格 1 人）、严禁在 `Asia/Shanghai 09:00–21:00` 之外发起、严禁定时/巡检自动发起。
+2. **两段式执行与零自动代答**：
+   - 先调 `recruit_beisen_phone_call({ action: "preview", ... })` 做只读预检并生成 5 分钟有效 `confirmToken` 与中文确认卡；
+   - 待 HR 明确回复确认后，携带 `action: "execute"`、`confirmedByUser: true`、`confirmToken` 与稳定 `operationId` 执行（失败/超时记 `outcome_unknown`，**绝不换 ID 重试**）；
+   - 若返回 `status: "needs_confirmation"`（`ask_user_question` 或文本二次确认），必须原样转交 HR 拍板，再显式调用 `action: "continue"` 或 `action: "cancel"`，**严禁 AI 自动代答**。
+3. **回读与脱敏**：外呼完成后调 `recruit_beisen_phone_readback({ taskId })` 回读接通状态、时长、选定时间与 AI 摘要（优先命中历史缓存 0 写入，结果已强制掩码手机号）。
 
 ---
 

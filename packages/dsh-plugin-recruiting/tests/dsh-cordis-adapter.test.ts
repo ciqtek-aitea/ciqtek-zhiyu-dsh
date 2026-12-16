@@ -114,6 +114,9 @@ describe('DSH Cordis Host & Client Adapter', () => {
       'recruit_beisen_offer_preview',
       'recruit_beisen_offer_action',
       'recruit_beisen_interview_summary',
+      'recruit_beisen_phone_status',
+      'recruit_beisen_phone_readback',
+      'recruit_beisen_phone_call',
       'recruit_dingtalk_ask_hm',
       'recruit_job_prompt_save',
       'recruit_zhiyu_reviewers',
@@ -145,6 +148,8 @@ describe('DSH Cordis Host & Client Adapter', () => {
         spec.name === 'recruit_beisen_offer_list' ||
         spec.name === 'recruit_beisen_offer_preview' ||
         spec.name === 'recruit_beisen_interview_summary' ||
+        spec.name === 'recruit_beisen_phone_status' ||
+        spec.name === 'recruit_beisen_phone_readback' ||
         spec.name === 'recruit_zhiyu_reviewers' ||
         spec.name === 'recruit_calibration_list' ||
         spec.name === 'recruit_calibration_get' ||
@@ -179,7 +184,7 @@ describe('DSH Cordis Host & Client Adapter', () => {
     expect(attachmentsSpec?.description).not.toContain('attachment-info')
 
     const compiled = createRecruitingDshTools(host, fallbackTools)
-    expect(compiled).toHaveLength(55)
+    expect(compiled).toHaveLength(58)
     for (const tool of compiled) {
       expect(tool.output.schema).toHaveProperty('additionalProperties', false)
       const blocks = tool.output.render({}, { ok: true, roundId: 'r1', candidateCount: 0, filePath: '/tmp/x', grounding: {}, hasPrompt: false, matched: null, items: [], count: 0, platform: 'zhilian', batchId: null, importedCount: 0, skippedCount: 0, uids: [] })
@@ -392,7 +397,7 @@ describe('DSH Cordis Host & Client Adapter', () => {
       turnLockFallbackMs: 120
     })
 
-    expect(registeredTools.size).toBe(55)
+    expect(registeredTools.size).toBe(58)
     expect(guards).toHaveLength(1)
     expect(webRoutes).toHaveLength(1)
     expect(webRoutes[0]?.path).toBe('/api/recruiting')

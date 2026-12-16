@@ -11,7 +11,7 @@
   - 智联：`node ${RECRUITING_SKILLS_DIR}/packages/zhilian/bin/recruit-zhilian.mjs --workspace ~/.local/share/zhiyu-workbench <subcommand>`
   - 前程无忧：`node ${RECRUITING_SKILLS_DIR}/packages/51job/bin/recruit-51job.mjs --workspace ~/.local/share/zhiyu-workbench <subcommand>`
 
-### 1. 优先使用原生招聘工具（`@ciqtek/dsh-plugin-recruiting`，共 55 个）
+### 1. 优先使用原生招聘工具（`@ciqtek/dsh-plugin-recruiting`，共 58 个）
 - **通用跨平台核心工具（19 个，均接受 `platform: "liepin" | "boss" | "zhilian" | "51job"` 及可选 `account` 指定多账号槽位/备注名/实名）**：
   - `recruit_channel_accounts`：本地零网络只读列出四平台全部已配置账号槽位、备注名、登录人实名、在线/锁定/暂停状态、AI 可执行就绪态（`aiCanExecute` / `aiReadyToTakeover` / `blockedByHuman` / `blockedReason` / `stateMeaning`）、是否默认与已同步在招岗数（多账号路由前随时可查）。**铁律**：返回 `state: "human_gui"` 且 `aiCanExecute: true` 表示**正常空闲就绪**（非人工接管阻塞），直接调用寻聘工具即可自动托管，**严禁谎报“人工接管/AI 未接管”或催 HR 点「处理完成，继续 AI」**；只有 `aiCanExecute: false` 时才按 `blockedReason` 汇报真卡点。
   - `recruit_channel_whoami` / `recruit_channel_jobs` / `recruit_channel_quota`：核验账号、职位与商业额度（`jobs` 自动保留下线岗位并标注已配置的「岗位提示词」，多账号按 `(platform, accountId)` 独立隔离）
@@ -28,6 +28,10 @@
     - `recruit_local_ledger_summary` / `recruit_local_candidate_lookup`：100% 离线 `<100ms` 聚合四平台本地 SQLite 账本、校准台档案与智联日配额（35 招呼 / 15 导出），秒出收班日报与跨平台候选人历史（同名歧义保护、零路径泄露）。
     - `recruit_calibration_manage`：对话式标记校准台候选人人工判定与备注、定稿岗位并开关自动推知遇（严守水位线绝不补推历史旧附件）、检查与确认重试失败推送（硬拒退出码 4 未知态与人工不合适）、清理草稿岗位。
     - `recruit_zhiyu_query`：复用当前 HR 本人 OneID 设备码凭据严格只读直查知遇筛选进展、面试官待筛积压与部门统计（非管理员自动优雅降级为本人可见批次，绝不分发 `sk_analytics_ro_*` 全局令牌）。
+- **北森 Mavens+ AI 电话外呼工具（3 个，仅限 `@beisen` 与 `@zp`，其他寻聘专员/`@xs`/外部钉钉 `[DINGTALK_HM_SESSION]` 硬禁）**：
+  - `recruit_beisen_phone_status`：100% 只读校验个人登录态、`AIIntelligent` Quark 签名与 `AIRecruiter` 权限，并列出近期外呼任务状态与当前是否处于 `09:00–21:00` 拨打时段。
+  - `recruit_beisen_phone_readback`：只读优先回读异步外呼状态与通话摘要（先查 `GetTaskHistoryV2` 历史缓存 0 写入，仅当 `CompletedUnread` 且历史缺失时按稳定 `operationId` 单次拉取 `viewResultPrompt`，绝不重拨）。
+  - `recruit_beisen_phone_call`：两段式 HITL 受控发起/续传/取消（默认 `preview` 仅预检返回 5 分钟有效 `confirmToken`；真发起须 `confirmedByUser: true` + `confirmToken` + 稳定 `operationId` 预写 `0600` 账本 0 重试；硬禁裸手机号、批量外呼、非 `09:00–21:00` 时段、定时自动发起与自动代答；求职意向外呼须确保北森后台已启用对应模板）。
 - **猎聘兼容工具（8 个）**：`recruit_liepin_whoami` / `jobs` / `quota` / `recommend` / `search` / `resume` / `attachments` / `cursors` 与跨平台工具保持完全兼容。
 - **跨平台共享审阅、知遇推送与导入工具（5 个）**：
   - `recruit_job_prompt_get`：**岗位提示词优先**——对任意平台任意岗位做推荐、搜索、简历评审或落盘前，优先读取 HR 在「招聘审阅台」保存的该岗位专属「岗位提示词」（或核对 `jobs` / `recommend` / `search` 自动挂载的 `jobPrompt`），严格以此为准。
