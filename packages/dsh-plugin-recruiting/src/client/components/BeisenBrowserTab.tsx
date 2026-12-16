@@ -1,8 +1,22 @@
 import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react'
-import { AlertTriangle, Bot, Home, Lock, LogIn, RefreshCw, ShieldAlert } from 'lucide-react'
+import {
+  AlertTriangle,
+  Bot,
+  Check,
+  Copy,
+  Home,
+  Lock,
+  LogIn,
+  PhoneCall,
+  RefreshCw,
+  ShieldAlert,
+  X
+} from 'lucide-react'
 import { BEISEN_CHANNEL_DESCRIPTOR } from '../../shared/channels.js'
 import type {
   BeisenPersonalWebStatus,
+  BeisenPhoneCounts,
+  BeisenPhoneUpdateSsePayload,
   BeisenStatusSsePayload
 } from '../../shared/types.js'
 import {
@@ -23,10 +37,13 @@ import {
   useWebviewZoomFactor
 } from '../lib/embedded-viewport-controls.js'
 import {
+  parseBeisenPhoneSnapshotSsePayload,
+  parseBeisenPhoneUpdateSsePayload,
   parseBeisenStatusSsePayload,
   type DesktopBrowserBridge,
   type RecruitingApiClient
 } from '../types.js'
+import { BeisenAiPhoneView } from './BeisenAiPhoneView.js'
 import {
   EMPTY_MULTI_PAGE_NAV_STATE,
   MultiPageWebviewStack,
@@ -47,6 +64,8 @@ export interface BeisenBrowserTabProps {
   browserBridge?: DesktopBrowserBridge | null
   isActive?: boolean
   initialStatus?: BeisenPersonalWebStatus | null
+  initialSubView?: 'web' | 'phone'
+  initialPhoneCallingCount?: number
   onBeisenStatusChanged?: (payload: BeisenStatusSsePayload) => void
   headerAction?: ReactNode
 }
@@ -385,10 +404,21 @@ export function BeisenBrowserTab({
   browserBridge,
   isActive = true,
   initialStatus = null,
+  initialSubView = 'web',
+  initialPhoneCallingCount = 0,
   onBeisenStatusChanged,
   headerAction
 }: BeisenBrowserTabProps) {
   const descriptor = BEISEN_CHANNEL_DESCRIPTOR
+  const [subView, setSubView] = useState<'web' | 'phone'>(initialSubView)
+  const [phoneCallingCount, setPhoneCallingCount] = useState<number>(initialPhoneCallingCount)
+  const [latestPhoneEvent, setLatestPhoneEvent] = useState<BeisenPhoneUpdateSsePayload | null>(null)
+  const [webCandidateHint, setWebCandidateHint] = useState<{
+    candidateName: string
+    applyId: string | null
+    jobTitle: string | null
+  } | null>(null)
+  const [copiedApplyId, setCopiedApplyId] = useState(false)
   const [personalWeb, setPersonalWeb] = useState<BeisenPersonalWebStatus | null>(initialStatus)
   const [openApiConfigured, setOpenApiConfigured] = useState<boolean>(false)
   const [syncing, setSyncing] = useState(false)
@@ -484,7 +514,24 @@ export function BeisenBrowserTab({
       onBeisenStatusChangedRef.current?.(payload)
     }
 
+    const onBeisenPhoneSnapshot = (event: MessageEvent) => {
+      if (closed) return
+      const snap = parseBeisenPhoneSnapshotSsePayload(String(event.data || '{}'))
+      if (!snap) return
+      setPhoneCallingCount(snap.counts.calling)
+    }
+
+    const onBeisenPhoneUpdate = (event: MessageEvent) => {
+      if (closed) return
+      const update = parseBeisenPhoneUpdateSsePayload(String(event.data || '{}'))
+      if (!update) return
+      setPhoneCallingCount(update.counts.calling)
+      setLatestPhoneEvent(update)
+    }
+
     es.addEventListener('beisen_status', onBeisenStatus as EventListener)
+    es.addEventListener('beisen_phone_snapshot', onBeisenPhoneSnapshot as EventListener)
+    es.addEventListener('beisen_phone_update', onBeisenPhoneUpdate as EventListener)
     es.onerror = () => {
       if (closed) return
       setSseDegraded(true)
@@ -496,6 +543,8 @@ export function BeisenBrowserTab({
     return () => {
       closed = true
       es.removeEventListener('beisen_status', onBeisenStatus as EventListener)
+      es.removeEventListener('beisen_phone_snapshot', onBeisenPhoneSnapshot as EventListener)
+      es.removeEventListener('beisen_phone_update', onBeisenPhoneUpdate as EventListener)
       es.close()
     }
   }, [apiClient, refreshStatus])
@@ -711,9 +760,33 @@ export function BeisenBrowserTab({
   const handleRelogin = () => {
     if (isBusy) return
     setActionError(null)
+    setSubView('web')
     autoSyncHandleRef.current?.cancelPending()
     stackHandleRef.current?.navigatePrimary(descriptor.loginUrl, { focusPrimary: true })
   }
+
+  const handleOpenInBeisenWeb = useCallback(
+    (target: { candidateName: string; applyId: string | null; jobTitle: string | null }) => {
+      setCopiedApplyId(false)
+      setWebCandidateHint(target)
+      setSubView('web')
+    },
+    []
+  )
+
+  const handlePhoneCountsChanged = useCallback((nextCounts: BeisenPhoneCounts) => {
+    setPhoneCallingCount(nextCounts.calling)
+  }, [])
+
+  const handleCopyApplyId = useCallback(() => {
+    const id = webCandidateHint?.applyId
+    if (!id) return
+    if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
+      void navigator.clipboard.writeText(id).catch(() => undefined)
+    }
+    setCopiedApplyId(true)
+    setTimeout(() => setCopiedApplyId(false), 1_800)
+  }, [webCandidateHint?.applyId])
 
   const isVerifiedOnline = personalWeb?.state === 'online' && personalWeb.verified === true
   const syncDisplay = formatBeisenSyncStatus(personalWeb, syncing, autoSyncHint)
@@ -750,6 +823,54 @@ export function BeisenBrowserTab({
             {isBusy && <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-accent-ai" />}
             <span>{beisenStateBadgeLabel(personalWeb)}</span>
           </span>
+
+          <span className="h-3.5 w-[1px] bg-border-default" />
+
+          {/* Dual-View Segmented Switch: 北森网页 | AI 电话 [M] */}
+          <div
+            data-testid="beisen-subview-switch"
+            role="tablist"
+            aria-label="北森视图切换"
+            className="inline-flex h-[24px] items-center rounded-md bg-bg-inset p-0.5 text-[11px]"
+          >
+            <button
+              type="button"
+              role="tab"
+              aria-selected={subView === 'web'}
+              data-testid="beisen-seg-web"
+              onClick={() => setSubView('web')}
+              className={`inline-flex h-[20px] items-center rounded px-2 font-medium transition ${
+                subView === 'web'
+                  ? 'bg-bg-elevated text-text-primary shadow-2xs'
+                  : 'text-text-secondary hover:text-text-primary'
+              }`}
+            >
+              北森网页
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={subView === 'phone'}
+              data-testid="beisen-seg-phone"
+              onClick={() => setSubView('phone')}
+              className={`inline-flex h-[20px] items-center gap-1 rounded px-2 font-medium transition ${
+                subView === 'phone'
+                  ? 'bg-bg-elevated text-text-primary shadow-2xs'
+                  : 'text-text-secondary hover:text-text-primary'
+              }`}
+            >
+              <PhoneCall className="h-3 w-3" />
+              <span>AI 电话</span>
+              {phoneCallingCount > 0 && (
+                <span
+                  data-testid="beisen-phone-calling-badge"
+                  className="inline-flex min-w-[16px] items-center justify-center rounded-full bg-accent-ai px-1 text-[10px] font-semibold text-white tabular-nums"
+                >
+                  {phoneCallingCount}
+                </span>
+              )}
+            </button>
+          </div>
         </div>
 
         <div className="flex flex-wrap items-center gap-1.5">
@@ -782,34 +903,38 @@ export function BeisenBrowserTab({
             <span className="truncate">{syncDisplay.text}</span>
           </span>
 
-          <WebviewNavControls
-            testIdPrefix="beisen"
-            navState={navState}
-            disabled={isBusy}
-            onGoBack={() => stackHandleRef.current?.goBack()}
-            onGoForward={() => stackHandleRef.current?.goForward()}
-            onReload={() => stackHandleRef.current?.reload()}
-            zoomFactor={zoomFactor}
-            onCycleZoom={cycleZoom}
-            fullWidth={fullWidth}
-            onToggleFullWidth={toggleFullWidth}
-          />
+          {subView === 'web' && (
+            <>
+              <WebviewNavControls
+                testIdPrefix="beisen"
+                navState={navState}
+                disabled={isBusy}
+                onGoBack={() => stackHandleRef.current?.goBack()}
+                onGoForward={() => stackHandleRef.current?.goForward()}
+                onReload={() => stackHandleRef.current?.reload()}
+                zoomFactor={zoomFactor}
+                onCycleZoom={cycleZoom}
+                fullWidth={fullWidth}
+                onToggleFullWidth={toggleFullWidth}
+              />
 
-          <button
-            type="button"
-            data-testid="beisen-home-btn"
-            disabled={isBusy}
-            onClick={handleGoHome}
-            title={
-              isBusy
-                ? '北森私有协议执行中，锁态下禁止跳转'
-                : '返回北森默认首页并重置记忆页面'
-            }
-            className="inline-flex h-[24px] items-center gap-1 rounded-md border border-border-default bg-bg-canvas px-2 text-[11px] font-medium text-text-secondary hover:bg-bg-hover hover:text-text-primary disabled:cursor-not-allowed disabled:opacity-50"
-          >
-            <Home className="h-3 w-3" />
-            <span>回首页</span>
-          </button>
+              <button
+                type="button"
+                data-testid="beisen-home-btn"
+                disabled={isBusy}
+                onClick={handleGoHome}
+                title={
+                  isBusy
+                    ? '北森私有协议执行中，锁态下禁止跳转'
+                    : '返回北森默认首页并重置记忆页面'
+                }
+                className="inline-flex h-[24px] items-center gap-1 rounded-md border border-border-default bg-bg-canvas px-2 text-[11px] font-medium text-text-secondary hover:bg-bg-hover hover:text-text-primary disabled:cursor-not-allowed disabled:opacity-50"
+              >
+                <Home className="h-3 w-3" />
+                <span>回首页</span>
+              </button>
+            </>
+          )}
 
           <button
             type="button"
@@ -907,55 +1032,127 @@ export function BeisenBrowserTab({
         </div>
       )}
 
-      {/* Persistent Beisen Webview Pane + Private Protocol Busy Mutex Lock Overlay */}
+      {/* Seamless "去北森看档案" 1-line guidance banner (ZERO webview reload) */}
+      {subView === 'web' && webCandidateHint && (
+        <div
+          data-testid="beisen-web-candidate-banner"
+          className="flex shrink-0 items-center justify-between gap-2 border-b border-accent-ai-border bg-accent-ai-soft px-3 py-1.5 text-[11.5px] text-accent-ai"
+        >
+          <div className="flex min-w-0 items-center gap-2">
+            <span className="truncate font-medium">
+              已切回北森保活页面（未刷新）· 请定位候选人：{webCandidateHint.candidateName}
+              {webCandidateHint.jobTitle ? `（${webCandidateHint.jobTitle}）` : ''}
+            </span>
+            {webCandidateHint.applyId && (
+              <button
+                type="button"
+                data-testid="beisen-web-copy-applyid-btn"
+                onClick={handleCopyApplyId}
+                className="inline-flex shrink-0 items-center gap-1 rounded border border-accent-ai-border bg-bg-canvas px-2 py-0.5 font-mono text-[10.5px] text-accent-ai hover:bg-bg-hover"
+              >
+                {copiedApplyId ? <Check className="h-3 w-3" /> : <Copy className="h-3 w-3" />}
+                <span>
+                  {copiedApplyId
+                    ? '已复制 applyId'
+                    : `复制 applyId (${webCandidateHint.applyId.slice(0, 8)}…)`}
+                </span>
+              </button>
+            )}
+          </div>
+          <button
+            type="button"
+            data-testid="beisen-web-candidate-banner-close"
+            onClick={() => setWebCandidateHint(null)}
+            className="inline-flex h-5 w-5 shrink-0 items-center justify-center rounded text-accent-ai hover:bg-bg-canvas/60"
+            aria-label="关闭候选人提示条"
+          >
+            <X className="h-3.5 w-3.5" />
+          </button>
+        </div>
+      )}
+
+      {/* Persistent Beisen Webview Pane (Electron-safe keep-alive) + AI Phone Dual-View Layer */}
       <div
         data-testid="channel-pane-beisen"
         className="relative min-h-0 flex-1 overflow-hidden"
       >
-        <MultiPageWebviewStack
-          partition={descriptor.partition}
-          primaryTabLabel="北森主页面"
-          browserBridge={browserBridge}
-          resolveInitialUrl={resolveInitialUrl}
-          onPrimaryWebviewAttached={handlePrimaryWebviewAttached}
-          onPrimaryLeaseChange={handlePrimaryLeaseChange}
-          onPrimaryStateChange={handlePrimaryStateChange}
-          onNavStateChange={setNavState}
-          onHandleReady={handleStackReady}
-          isLocked={isBusy}
-          zoomFactor={zoomFactor}
-          testIdPrefix="beisen"
-          errorFallbackMessage="初始化北森持久化浏览器失败"
-          renderFallback={({ error }) => (
-            <div className="flex h-full flex-col items-center justify-center p-6 text-center">
-              <div className="max-w-md space-y-2.5 rounded-lg border border-border-default bg-bg-subtle p-5">
-                <div className="text-[13.5px] font-semibold text-text-primary">
-                  {descriptor.label}常驻个人浏览器（{descriptor.partition}）
-                </div>
-                {error && (
-                  <div className="rounded border border-status-danger-border bg-status-danger-bg px-2.5 py-1.5 text-[11.5px] text-status-danger">
-                    {error}
+        {/* Keep-Alive Wrapper: ALWAYS mounted, NEVER display:none so Electron <webview> never unloads or resets scroll */}
+        <div
+          data-testid="beisen-webview-keepalive-layer"
+          aria-hidden={subView !== 'web'}
+          inert={subView !== 'web'}
+          style={{
+            position: 'absolute',
+            inset: 0,
+            display: 'flex',
+            overflow: 'hidden',
+            visibility: subView === 'web' ? 'visible' : 'hidden',
+            pointerEvents: subView === 'web' ? 'auto' : 'none',
+            zIndex: subView === 'web' ? 2 : 0
+          }}
+        >
+          <MultiPageWebviewStack
+            partition={descriptor.partition}
+            primaryTabLabel="北森主页面"
+            browserBridge={browserBridge}
+            resolveInitialUrl={resolveInitialUrl}
+            onPrimaryWebviewAttached={handlePrimaryWebviewAttached}
+            onPrimaryLeaseChange={handlePrimaryLeaseChange}
+            onPrimaryStateChange={handlePrimaryStateChange}
+            onNavStateChange={setNavState}
+            onHandleReady={handleStackReady}
+            isLocked={isBusy}
+            zoomFactor={zoomFactor}
+            testIdPrefix="beisen"
+            errorFallbackMessage="初始化北森持久化浏览器失败"
+            renderFallback={({ error }) => (
+              <div className="flex h-full flex-col items-center justify-center p-6 text-center">
+                <div className="max-w-md space-y-2.5 rounded-lg border border-border-default bg-bg-subtle p-5">
+                  <div className="text-[13.5px] font-semibold text-text-primary">
+                    {descriptor.label}常驻个人浏览器（{descriptor.partition}）
                   </div>
-                )}
-                <p className="text-[12px] leading-relaxed text-text-secondary">
-                  在二开版 DeepSeek Harness Desktop 中此处常驻保活{' '}
-                  <code className="font-mono text-[11px]">&lt;webview&gt;</code> 访问{' '}
-                  <span className="font-mono">{descriptor.homeUrl}</span>
-                  ；登录后重启不掉线，通过严格单向只读{' '}
-                  <code className="font-mono text-[11px]">readSessionSnapshot</code> 同步个人会话供
-                  @beisen 执行业务筛选。
-                </p>
-                <div className="rounded-md border border-border-subtle bg-bg-canvas p-2.5 text-left text-[11.5px] text-text-secondary">
-                  <div>当前会话状态：{beisenStateBadgeLabel(personalWeb)}</div>
-                  {personalWeb?.operatorName && (
-                    <div className="mt-1">已验明操作人：{personalWeb.operatorName}</div>
+                  {error && (
+                    <div className="rounded border border-status-danger-border bg-status-danger-bg px-2.5 py-1.5 text-[11.5px] text-status-danger">
+                      {error}
+                    </div>
                   )}
-                  <div className="mt-1">域名白名单：{descriptor.allowedDomains.join(', ')}</div>
+                  <p className="text-[12px] leading-relaxed text-text-secondary">
+                    在二开版 DeepSeek Harness Desktop 中此处常驻保活{' '}
+                    <code className="font-mono text-[11px]">&lt;webview&gt;</code> 访问{' '}
+                    <span className="font-mono">{descriptor.homeUrl}</span>
+                    ；登录后重启不掉线，通过严格单向只读{' '}
+                    <code className="font-mono text-[11px]">readSessionSnapshot</code> 同步个人会话供
+                    @beisen 执行业务筛选。
+                  </p>
+                  <div className="rounded-md border border-border-subtle bg-bg-canvas p-2.5 text-left text-[11.5px] text-text-secondary">
+                    <div>当前会话状态：{beisenStateBadgeLabel(personalWeb)}</div>
+                    {personalWeb?.operatorName && (
+                      <div className="mt-1">已验明操作人：{personalWeb.operatorName}</div>
+                    )}
+                    <div className="mt-1">域名白名单：{descriptor.allowedDomains.join(', ')}</div>
+                  </div>
                 </div>
               </div>
-            </div>
-          )}
-        />
+            )}
+          />
+        </div>
+
+        {/* AI Phone Sub-View Overlay (mounts cleanly over keep-alive webview) */}
+        {subView === 'phone' && (
+          <div
+            data-testid="beisen-phone-pane-layer"
+            className="absolute inset-0 z-10 flex flex-col overflow-hidden bg-bg-canvas"
+          >
+            <BeisenAiPhoneView
+              apiClient={apiClient}
+              personalWeb={personalWeb}
+              isActive={isActive && subView === 'phone'}
+              latestPhoneEvent={latestPhoneEvent}
+              onCountsChanged={handlePhoneCountsChanged}
+              onOpenInBeisenWeb={handleOpenInBeisenWeb}
+            />
+          </div>
+        )}
 
         {/* Private Protocol Execution Mutex Lock Overlay (Full-coverage z-30 barrier) */}
         {isBusy && (

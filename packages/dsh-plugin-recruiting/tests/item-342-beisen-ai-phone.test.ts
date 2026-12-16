@@ -552,11 +552,13 @@ describe('Item #342: Beisen Mavens+ AI Phone Outbound Protocol & Governance', ()
         }
       })
 
-      // 4. Reconnect path (max_batch_duration -> Chat/Reconnect)
+      // 4. Reconnect path (max_batch_duration -> Chat/Reconnect) — use a distinct applyId
+      //    so the mandatory same-applyId active-call dedup lock (Item #347) does not block this sub-scenario
       mode = 'reconnect_then_initiated'
-      const p3 = await svc.previewCall(baseArgs)
+      const reconnArgs = { ...baseArgs, applyId: '88888888-1111-4444-8888-111111111111' }
+      const p3 = await svc.previewCall(reconnArgs)
       const exec3 = await svc.executeCall({
-        ...baseArgs,
+        ...reconnArgs,
         confirmToken: p3.confirmToken!,
         confirmedByUser: true,
         operationId: 'op_exec_reconn_001'
@@ -566,9 +568,10 @@ describe('Item #342: Beisen Mavens+ AI Phone Outbound Protocol & Governance', ()
 
       // 5. Interrupted SSE -> outcome_unknown + retryAllowed: false persisted in ledger
       mode = 'stream_interrupt'
-      const p4 = await svc.previewCall(baseArgs)
+      const unknownArgs = { ...baseArgs, applyId: '99999999-2222-4444-9999-222222222222' }
+      const p4 = await svc.previewCall(unknownArgs)
       const exec4 = await svc.executeCall({
-        ...baseArgs,
+        ...unknownArgs,
         confirmToken: p4.confirmToken!,
         confirmedByUser: true,
         operationId: 'op_exec_unknown_001'

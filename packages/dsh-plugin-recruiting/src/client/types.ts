@@ -1,6 +1,19 @@
 import type {
   BeisenDualStatusResponse,
   BeisenPersonalWebStatus,
+  BeisenPhoneApplicantsPreflightResponse,
+  BeisenPhoneCallActionResponse,
+  BeisenPhoneCallDetailResponse,
+  BeisenPhoneCallListItem,
+  BeisenPhoneCallReadbackResponse,
+  BeisenPhoneCallsListResponse,
+  BeisenPhoneCounts,
+  BeisenPhoneInterviewersPreflightResponse,
+  BeisenPhoneSlotsPreflightResponse,
+  BeisenPhoneSnapshotSsePayload,
+  BeisenPhoneTemplatesPreflightResponse,
+  BeisenPhoneUpdateSsePayload,
+  BeisenPhoneWorkbenchStatusResponse,
   BeisenStatusSsePayload,
   BeisenWebSyncRequest,
   BeisenWebSyncResponse,
@@ -433,6 +446,45 @@ export interface RecruitingApiClient {
   getBeisenStatus?: (verify?: boolean) => Promise<BeisenDualStatusResponse>
   syncBeisenWebSession?: (payload: BeisenWebSyncRequest) => Promise<BeisenWebSyncResponse>
   verifyBeisenWebSession?: () => Promise<BeisenWebVerifyResponse>
+  getBeisenPhoneStatus?: () => Promise<BeisenPhoneWorkbenchStatusResponse>
+  listBeisenPhoneCalls?: (params?: {
+    status?: string
+    q?: string
+    sync?: boolean
+    limit?: number
+  }) => Promise<BeisenPhoneCallsListResponse>
+  getBeisenPhoneCallDetail?: (id: string) => Promise<BeisenPhoneCallDetailResponse>
+  readbackBeisenPhoneCall?: (
+    id: string,
+    options?: { allowFetchResult?: boolean }
+  ) => Promise<BeisenPhoneCallReadbackResponse>
+  searchBeisenPhoneApplicants?: (
+    q: string,
+    limit?: number
+  ) => Promise<BeisenPhoneApplicantsPreflightResponse>
+  searchBeisenPhoneInterviewers?: (
+    q: string
+  ) => Promise<BeisenPhoneInterviewersPreflightResponse>
+  listBeisenPhoneSlots?: (payload: {
+    interviewerUserId: number
+    durationMinutes?: number
+    daysAhead?: number
+  }) => Promise<BeisenPhoneSlotsPreflightResponse>
+  listBeisenPhoneTemplates?: (options?: {
+    refresh?: boolean
+  }) => Promise<BeisenPhoneTemplatesPreflightResponse>
+  previewBeisenPhoneCall?: (
+    payload: Record<string, unknown>
+  ) => Promise<BeisenPhoneCallActionResponse>
+  executeBeisenPhoneCall?: (
+    payload: Record<string, unknown>
+  ) => Promise<BeisenPhoneCallActionResponse>
+  continueBeisenPhoneCall?: (
+    payload: Record<string, unknown>
+  ) => Promise<BeisenPhoneCallActionResponse>
+  cancelBeisenPhoneCall?: (
+    payload: Record<string, unknown>
+  ) => Promise<BeisenPhoneCallActionResponse>
   reportIncident?: (payload?: IncidentReportRequest) => Promise<IncidentReportResponse>
   getActiveBlockers?: () => Promise<{ items: BlockerAlertItem[] }>
   ackBlockers?: (payload?: { alertId?: string; all?: boolean }) => Promise<{ acknowledged: number }>
@@ -474,6 +526,72 @@ export function parseBeisenStatusSsePayload(raw: string): BeisenStatusSsePayload
   }
 }
 
+export function parseBeisenPhoneCounts(raw: unknown): BeisenPhoneCounts | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null
+  const r = raw as Record<string, unknown>
+  const num = (k: string) => (typeof r[k] === 'number' && Number.isFinite(r[k]) ? (r[k] as number) : 0)
+  return {
+    all: num('all'),
+    calling: num('calling'),
+    connected: num('connected'),
+    unreached: num('unreached'),
+    unknown: num('unknown')
+  }
+}
+
+export function parseBeisenPhoneSnapshotSsePayload(
+  raw: string
+): BeisenPhoneSnapshotSsePayload | null {
+  try {
+    const parsed = JSON.parse(raw || '{}') as Partial<BeisenPhoneSnapshotSsePayload> | null
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null
+    const counts = parseBeisenPhoneCounts(parsed.counts)
+    if (!counts) return null
+    return {
+      counts,
+      activePollingCount:
+        typeof parsed.activePollingCount === 'number' && Number.isFinite(parsed.activePollingCount)
+          ? parsed.activePollingCount
+          : 0,
+      withinCallingWindow: Boolean(parsed.withinCallingWindow),
+      updatedAt: typeof parsed.updatedAt === 'string' ? parsed.updatedAt : new Date().toISOString()
+    }
+  } catch {
+    return null
+  }
+}
+
+export function parseBeisenPhoneUpdateSsePayload(
+  raw: string
+): BeisenPhoneUpdateSsePayload | null {
+  try {
+    const parsed = JSON.parse(raw || '{}') as Partial<BeisenPhoneUpdateSsePayload> | null
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null
+    const counts = parseBeisenPhoneCounts(parsed.counts)
+    if (!counts || !parsed.call || typeof parsed.call !== 'object') return null
+    const reason: BeisenPhoneUpdateSsePayload['reason'] =
+      parsed.reason === 'initiated' ||
+      parsed.reason === 'poll_tick' ||
+      parsed.reason === 'readback_completed' ||
+      parsed.reason === 'poll_timeout' ||
+      parsed.reason === 'manual_readback'
+        ? parsed.reason
+        : 'poll_tick'
+    return {
+      reason,
+      call: parsed.call as BeisenPhoneCallListItem,
+      counts,
+      activePollingCount:
+        typeof parsed.activePollingCount === 'number' && Number.isFinite(parsed.activePollingCount)
+          ? parsed.activePollingCount
+          : 0,
+      updatedAt: typeof parsed.updatedAt === 'string' ? parsed.updatedAt : new Date().toISOString()
+    }
+  } catch {
+    return null
+  }
+}
+
 async function fetchJsonEnvelope<T>(
   fetchImpl: typeof globalThis.fetch,
   url: string,
@@ -490,17 +608,27 @@ async function fetchJsonEnvelope<T>(
   const payload = (await res.json()) as {
     ok?: boolean
     data?: T
-    error?: { code?: string; message?: string; exitCode?: number }
+    error?: {
+      code?: string
+      message?: string
+      exitCode?: number
+      remediation?: string | null
+      details?: Record<string, unknown>
+    }
   }
   if (!res.ok || payload.ok === false) {
     const err = new Error(payload.error?.message || `HTTP ${res.status}`) as Error & {
       code?: string
       status?: number
       exitCode?: number
+      remediation?: string | null
+      details?: Record<string, unknown>
     }
     err.code = payload.error?.code || 'HTTP_ERROR'
     err.status = res.status
     err.exitCode = payload.error?.exitCode
+    err.remediation = payload.error?.remediation ?? null
+    err.details = payload.error?.details
     throw err
   }
   return payload.data as T
@@ -962,6 +1090,105 @@ export function createFetchRecruitingApiClient(
         {
           method: 'POST',
           body: '{}'
+        }
+      ),
+    getBeisenPhoneStatus: () =>
+      fetchJsonEnvelope<BeisenPhoneWorkbenchStatusResponse>(
+        fetchImpl,
+        `${prefix}/api/recruiting/beisen/phone/status`
+      ),
+    listBeisenPhoneCalls: (params = {}) => {
+      const qs = new URLSearchParams()
+      if (params.status && params.status !== 'all') qs.set('status', params.status)
+      if (params.q && params.q.trim()) qs.set('q', params.q.trim())
+      if (params.sync === false) qs.set('sync', '0')
+      if (params.limit !== undefined) qs.set('limit', String(params.limit))
+      const suffix = qs.toString() ? `?${qs.toString()}` : ''
+      return fetchJsonEnvelope<BeisenPhoneCallsListResponse>(
+        fetchImpl,
+        `${prefix}/api/recruiting/beisen/phone/calls${suffix}`
+      )
+    },
+    getBeisenPhoneCallDetail: (id) =>
+      fetchJsonEnvelope<BeisenPhoneCallDetailResponse>(
+        fetchImpl,
+        `${prefix}/api/recruiting/beisen/phone/calls/${encodeURIComponent(id)}`
+      ),
+    readbackBeisenPhoneCall: (id, options = {}) =>
+      fetchJsonEnvelope<BeisenPhoneCallReadbackResponse>(
+        fetchImpl,
+        `${prefix}/api/recruiting/beisen/phone/calls/${encodeURIComponent(id)}/readback`,
+        {
+          method: 'POST',
+          body: JSON.stringify({ allowFetchResult: options.allowFetchResult !== false })
+        }
+      ),
+    searchBeisenPhoneApplicants: (q, limit = 15) => {
+      const qs = new URLSearchParams()
+      if (q.trim()) qs.set('q', q.trim())
+      qs.set('limit', String(limit))
+      return fetchJsonEnvelope<BeisenPhoneApplicantsPreflightResponse>(
+        fetchImpl,
+        `${prefix}/api/recruiting/beisen/phone/preflight/applicants?${qs.toString()}`
+      )
+    },
+    searchBeisenPhoneInterviewers: (q) => {
+      const qs = new URLSearchParams({ q: q.trim() })
+      return fetchJsonEnvelope<BeisenPhoneInterviewersPreflightResponse>(
+        fetchImpl,
+        `${prefix}/api/recruiting/beisen/phone/preflight/interviewers?${qs.toString()}`
+      )
+    },
+    listBeisenPhoneSlots: (payload) =>
+      fetchJsonEnvelope<BeisenPhoneSlotsPreflightResponse>(
+        fetchImpl,
+        `${prefix}/api/recruiting/beisen/phone/preflight/slots`,
+        {
+          method: 'POST',
+          body: JSON.stringify(payload)
+        }
+      ),
+    listBeisenPhoneTemplates: (options = {}) => {
+      const suffix = options.refresh ? '?refresh=1' : ''
+      return fetchJsonEnvelope<BeisenPhoneTemplatesPreflightResponse>(
+        fetchImpl,
+        `${prefix}/api/recruiting/beisen/phone/preflight/templates${suffix}`
+      )
+    },
+    previewBeisenPhoneCall: (payload) =>
+      fetchJsonEnvelope<BeisenPhoneCallActionResponse>(
+        fetchImpl,
+        `${prefix}/api/recruiting/beisen/phone/calls/preview`,
+        {
+          method: 'POST',
+          body: JSON.stringify(payload)
+        }
+      ),
+    executeBeisenPhoneCall: (payload) =>
+      fetchJsonEnvelope<BeisenPhoneCallActionResponse>(
+        fetchImpl,
+        `${prefix}/api/recruiting/beisen/phone/calls/execute`,
+        {
+          method: 'POST',
+          body: JSON.stringify(payload)
+        }
+      ),
+    continueBeisenPhoneCall: (payload) =>
+      fetchJsonEnvelope<BeisenPhoneCallActionResponse>(
+        fetchImpl,
+        `${prefix}/api/recruiting/beisen/phone/calls/continue`,
+        {
+          method: 'POST',
+          body: JSON.stringify(payload)
+        }
+      ),
+    cancelBeisenPhoneCall: (payload) =>
+      fetchJsonEnvelope<BeisenPhoneCallActionResponse>(
+        fetchImpl,
+        `${prefix}/api/recruiting/beisen/phone/calls/cancel`,
+        {
+          method: 'POST',
+          body: JSON.stringify(payload)
         }
       ),
     reportIncident: (payload = {}) =>
