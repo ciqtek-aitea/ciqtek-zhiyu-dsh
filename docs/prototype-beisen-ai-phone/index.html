@@ -1,0 +1,2845 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="dark">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>北森 AI 电话双端工作台 — 正式定稿原型（Gemini 主笔）</title>
+<style>
+  /* ==========================================================================
+     知遇 DSH · 北森 AI 电话双端工作台 — Design Tokens (Gemini Proposal)
+     1:1 aligned with packages/dsh-plugin-recruiting/src/client/styles/tokens.css
+     & apps/mobile/lib/ui/theme.dart
+     ========================================================================== */
+  :root,
+  [data-theme="light"] {
+    /* Desktop tokens (tokens.css) */
+    --bg-rail: #f5f6f8;
+    --bg-canvas: #ffffff;
+    --bg-subtle: #f8f9fb;
+    --bg-elevated: #ffffff;
+    --bg-hover: #eef0f4;
+    --bg-active: #e6e9f0;
+    --bg-inset: #f1f3f6;
+    --bg-row-selected: #f2f5ff;
+    --bg-scrim: rgba(15, 18, 26, 0.36);
+
+    --border-subtle: #eceef2;
+    --border-default: #e1e4ea;
+    --border-strong: #cdd2dc;
+
+    --text-primary: #111318;
+    --text-secondary: #4e5564;
+    --text-muted: #828999;
+    --text-inverse: #ffffff;
+
+    --action-primary-bg: #15181f;
+    --action-primary-hover: #282d39;
+    --action-primary-text: #ffffff;
+    --accent-ai: #3b5bdb;
+    --accent-ai-soft: rgba(59, 91, 219, 0.09);
+    --accent-ai-border: rgba(59, 91, 219, 0.24);
+
+    --status-success: #15803d;
+    --status-success-bg: rgba(21, 128, 61, 0.09);
+    --status-success-border: rgba(21, 128, 61, 0.22);
+    --status-warning: #b45309;
+    --status-warning-bg: rgba(180, 83, 9, 0.10);
+    --status-warning-border: rgba(180, 83, 9, 0.26);
+    --status-danger: #c81e1e;
+    --status-danger-bg: rgba(200, 30, 30, 0.09);
+    --status-danger-border: rgba(200, 30, 30, 0.24);
+    --status-neutral: #5f6675;
+    --status-neutral-bg: rgba(95, 102, 117, 0.08);
+
+    /* Mobile Flutter tokens (theme.dart) */
+    --m-brand: #4d6bfe;
+    --m-on-primary: #ffffff;
+    --m-primary-container: #e9edff;
+    --m-on-primary-container: #2440c8;
+    --m-surface: #f3f4f7;
+    --m-surface-lowest: #ffffff;
+    --m-surface-low: #f9fafb;
+    --m-surface-high: #eaecf0;
+    --m-outline-variant: #e3e5ea;
+    --m-on-surface: #1a1c21;
+    --m-on-surface-variant: #5e6470;
+    --m-outline: #8a909b;
+    --m-success: #1f9d55;
+    --m-success-bg: #e7f7ee;
+    --m-warning: #c97a0a;
+    --m-warning-bg: #fef4e2;
+    --m-error: #e5484d;
+    --m-error-bg: #fdecec;
+
+    --stage-backdrop: #e9ecf2;
+    --shadow-card: 0 1px 2px rgba(16, 20, 30, 0.04);
+    --shadow-drawer: -12px 0 36px rgba(15, 18, 26, 0.12);
+    --shadow-phone: 0 24px 64px rgba(15, 20, 35, 0.16), 0 0 0 1px rgba(15, 20, 35, 0.08);
+    --font-sans: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Inter", "PingFang SC", "Hiragino Sans GB", sans-serif;
+    --font-mono: "SF Mono", "JetBrains Mono", ui-monospace, Menlo, Consolas, monospace;
+  }
+
+  [data-theme="dark"] {
+    --bg-rail: #0f1115;
+    --bg-canvas: #14171d;
+    --bg-subtle: #181c24;
+    --bg-elevated: #1c202a;
+    --bg-hover: #222733;
+    --bg-active: #293040;
+    --bg-inset: #101318;
+    --bg-row-selected: rgba(109, 141, 255, 0.11);
+    --bg-scrim: rgba(0, 0, 0, 0.60);
+
+    --border-subtle: #1f242f;
+    --border-default: #282e3b;
+    --border-strong: #394152;
+
+    --text-primary: #eceff4;
+    --text-secondary: #a1a9b8;
+    --text-muted: #6c7486;
+    --text-inverse: #111318;
+
+    --action-primary-bg: #eef1f6;
+    --action-primary-hover: #ffffff;
+    --action-primary-text: #111318;
+    --accent-ai: #7494ff;
+    --accent-ai-soft: rgba(116, 148, 255, 0.14);
+    --accent-ai-border: rgba(116, 148, 255, 0.30);
+
+    --status-success: #34d399;
+    --status-success-bg: rgba(52, 211, 153, 0.13);
+    --status-success-border: rgba(52, 211, 153, 0.28);
+    --status-warning: #fbbf24;
+    --status-warning-bg: rgba(251, 191, 36, 0.14);
+    --status-warning-border: rgba(251, 191, 36, 0.30);
+    --status-danger: #f87171;
+    --status-danger-bg: rgba(248, 113, 113, 0.14);
+    --status-danger-border: rgba(248, 113, 113, 0.30);
+    --status-neutral: #9ca3af;
+    --status-neutral-bg: rgba(156, 163, 175, 0.14);
+
+    --m-brand: #6e86ff;
+    --m-on-primary: #ffffff;
+    --m-primary-container: #222c5c;
+    --m-on-primary-container: #d6ddff;
+    --m-surface: #0f1013;
+    --m-surface-lowest: #1a1c21;
+    --m-surface-low: #16171b;
+    --m-surface-high: #262930;
+    --m-outline-variant: #2b2e35;
+    --m-on-surface: #ecedef;
+    --m-on-surface-variant: #a2a7b1;
+    --m-outline: #6e7480;
+    --m-success: #34d399;
+    --m-success-bg: rgba(52, 211, 153, 0.15);
+    --m-warning: #f5a524;
+    --m-warning-bg: rgba(245, 165, 36, 0.16);
+    --m-error: #ff6369;
+    --m-error-bg: #3b1719;
+
+    --stage-backdrop: #0a0c10;
+    --shadow-card: 0 1px 3px rgba(0, 0, 0, 0.22);
+    --shadow-drawer: -16px 0 48px rgba(0, 0, 0, 0.50);
+    --shadow-phone: 0 28px 72px rgba(0, 0, 0, 0.60), 0 0 0 1px rgba(255, 255, 255, 0.08);
+  }
+
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0; padding: 0; width: 100%; height: 100%;
+    font-family: var(--font-sans);
+    background: var(--stage-backdrop);
+    color: var(--text-primary);
+    -webkit-font-smoothing: antialiased;
+    overflow: hidden;
+  }
+  button, input { font-family: inherit; }
+  button { cursor: pointer; }
+  .tabular { font-variant-numeric: tabular-nums; }
+  .mono { font-family: var(--font-mono); }
+
+  /* Subtle custom scrollbars */
+  ::-webkit-scrollbar { width: 6px; height: 6px; }
+  ::-webkit-scrollbar-track { background: transparent; }
+  ::-webkit-scrollbar-thumb { background: var(--border-strong); border-radius: 99px; opacity: 0.6; }
+
+  /* ==========================================================================
+     Outer Prototype Viewport Frame
+     ========================================================================== */
+  .viewport-stage {
+    width: 100%; height: 100%;
+    display: flex; align-items: stretch; justify-content: center;
+    padding: 0; gap: 20px; overflow: hidden;
+  }
+  .viewport-stage.mode-mobile,
+  .viewport-stage.mode-mobile360 {
+    align-items: center; padding: 20px;
+  }
+  .viewport-stage.mode-split {
+    padding: 14px 18px; align-items: stretch;
+  }
+
+  /* ==========================================================================
+     DESKTOP WORKBENCH SHELL (DSH Electron/React Host + BeisenBrowserTab)
+     ========================================================================== */
+  .desktop-host {
+    flex: 1 1 0%; min-width: 0; height: 100%;
+    display: flex; background: var(--bg-canvas);
+    overflow: hidden; position: relative;
+  }
+  .viewport-stage.mode-split .desktop-host {
+    border-radius: 12px;
+    border: 1px solid var(--border-default);
+    box-shadow: var(--shadow-phone);
+  }
+  .viewport-stage.mode-mobile .desktop-host,
+  .viewport-stage.mode-mobile360 .desktop-host {
+    display: none;
+  }
+
+  /* Slim DSH Host Icon Rail (Proof: NO new 11th icon added; reuses existing Beisen entry) */
+  .dsh-host-rail {
+    width: 52px; flex-shrink: 0;
+    background: var(--bg-rail);
+    border-right: 1px solid var(--border-subtle);
+    display: flex; flex-direction: column; align-items: center;
+    padding: 10px 0 12px; gap: 6px;
+    user-select: none;
+  }
+  .mac-dots {
+    display: flex; gap: 5px; margin-bottom: 10px;
+  }
+  .mac-dot { width: 9px; height: 9px; border-radius: 50%; opacity: 0.72; }
+  .mac-dot.r { background: #ff5f57; }
+  .mac-dot.y { background: #febc2e; }
+  .mac-dot.g { background: #28c840; }
+
+  .rail-item {
+    width: 36px; height: 36px; border-radius: 9px;
+    display: flex; flex-direction: column; align-items: center; justify-content: center;
+    color: var(--text-muted); border: 1px solid transparent; background: transparent;
+    position: relative; transition: background 0.14s, color 0.14s;
+  }
+  .rail-item:hover { background: var(--bg-hover); color: var(--text-secondary); }
+  .rail-item.active {
+    background: var(--accent-ai-soft);
+    color: var(--accent-ai);
+    border-color: var(--accent-ai-border);
+  }
+  .rail-item .rail-tip {
+    font-size: 9px; margin-top: 1px; font-weight: 600; line-height: 1;
+  }
+  .rail-badge {
+    position: absolute; top: 3px; right: 3px;
+    min-width: 14px; height: 14px; padding: 0 3px;
+    border-radius: 99px; background: var(--accent-ai); color: #fff;
+    font-size: 9px; font-weight: 700; display: flex; align-items: center; justify-content: center;
+  }
+  .rail-spacer { flex: 1; }
+
+  /* Main BeisenBrowserTab Container */
+  .beisen-tab-root {
+    flex: 1; min-width: 0; height: 100%;
+    display: flex; flex-direction: column; overflow: hidden; position: relative;
+  }
+
+  /* 36px Native Top Header (BeisenBrowserTab.tsx exact geometry) */
+  .beisen-topbar {
+    min-height: 38px; flex-shrink: 0;
+    display: flex; align-items: center; justify-content: space-between; gap: 10px;
+    padding: 4px 12px;
+    background: var(--bg-subtle);
+    border-bottom: 1px solid var(--border-default);
+    font-size: 11.5px;
+  }
+  .topbar-left, .topbar-right {
+    display: flex; align-items: center; gap: 8px; min-width: 0;
+  }
+  .channel-title { font-size: 12.5px; font-weight: 600; color: var(--text-primary); }
+  .state-badge {
+    display: inline-flex; align-items: center; gap: 4px;
+    padding: 2px 6px; border-radius: 5px; font-size: 10.5px; font-weight: 500;
+  }
+  .state-badge.online { background: var(--status-success-bg); color: var(--status-success); }
+  .state-badge.expired { background: var(--status-warning-bg); color: var(--status-warning); }
+
+  .topbar-divider { width: 1px; height: 16px; background: var(--border-default); margin: 0 2px; }
+
+  /* Segmented Switch: 北森网页 | AI 电话 [M] */
+  .desktop-seg {
+    display: inline-flex; align-items: center; gap: 2px;
+    padding: 2px; border-radius: 7px;
+    background: var(--bg-inset);
+    border: 1px solid var(--border-subtle);
+  }
+  .desktop-seg-btn {
+    height: 24px; padding: 0 10px; border-radius: 5px; border: none;
+    background: transparent; color: var(--text-secondary);
+    font-size: 11.5px; font-weight: 500;
+    display: inline-flex; align-items: center; gap: 5px;
+    transition: all 0.14s ease;
+  }
+  .desktop-seg-btn:hover { color: var(--text-primary); }
+  .desktop-seg-btn.active {
+    background: var(--bg-elevated); color: var(--text-primary); font-weight: 600;
+    box-shadow: 0 1px 2px rgba(0, 0, 0, 0.10);
+  }
+  .seg-count {
+    display: inline-flex; align-items: center; justify-content: center;
+    min-width: 16px; height: 16px; padding: 0 5px; border-radius: 99px;
+    background: var(--accent-ai-soft); color: var(--accent-ai);
+    font-size: 10px; font-weight: 700;
+  }
+  .pulse-dot {
+    width: 6px; height: 6px; border-radius: 50%; background: var(--accent-ai);
+    animation: pulse-ring 1.6s infinite;
+  }
+  @keyframes pulse-ring {
+    0% { box-shadow: 0 0 0 0 rgba(116, 148, 255, 0.65); }
+    70% { box-shadow: 0 0 0 6px rgba(116, 148, 255, 0); }
+    100% { box-shadow: 0 0 0 0 rgba(116, 148, 255, 0); }
+  }
+
+  .sync-pill {
+    display: inline-flex; align-items: center; gap: 6px;
+    padding: 2px 8px; border-radius: 6px; font-size: 11px;
+    max-width: 240px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  }
+  .sync-pill.ok { background: var(--status-success-bg); color: var(--status-success); }
+  .sync-pill.warn { background: var(--status-warning-bg); color: var(--status-warning); }
+  .dot-sm { width: 6px; height: 6px; border-radius: 50%; flex-shrink: 0; }
+  .dot-sm.ok { background: var(--status-success); }
+  .dot-sm.warn { background: var(--status-warning); }
+  .dot-sm.ai { background: var(--accent-ai); }
+  .dot-sm.muted { background: var(--text-muted); }
+
+  .btn-xs {
+    height: 24px; padding: 0 8px; border-radius: 6px;
+    border: 1px solid var(--border-default); background: var(--bg-canvas);
+    color: var(--text-secondary); font-size: 11px; font-weight: 500;
+    display: inline-flex; align-items: center; gap: 4px;
+    transition: background 0.12s, color 0.12s, border-color 0.12s;
+  }
+  .btn-xs:hover:not(:disabled) { background: var(--bg-hover); color: var(--text-primary); }
+  .btn-xs:disabled { opacity: 0.45; cursor: not-allowed; }
+  .btn-xs.primary-text { color: var(--text-primary); }
+
+  .btn-sm {
+    height: 28px; padding: 0 11px; border-radius: 7px;
+    border: 1px solid var(--border-default); background: var(--bg-canvas);
+    color: var(--text-primary); font-size: 12px; font-weight: 500;
+    display: inline-flex; align-items: center; gap: 6px;
+    transition: all 0.14s;
+  }
+  .btn-sm:hover:not(:disabled) { background: var(--bg-hover); border-color: var(--border-strong); }
+  .btn-sm:disabled { opacity: 0.45; cursor: not-allowed; }
+  .btn-sm.solid {
+    background: var(--action-primary-bg); color: var(--action-primary-text);
+    border-color: transparent; font-weight: 600;
+  }
+  .btn-sm.solid:hover:not(:disabled) { background: var(--action-primary-hover); }
+  .btn-sm.accent {
+    background: var(--accent-ai); color: #ffffff; border-color: transparent; font-weight: 600;
+  }
+  .btn-sm.accent:hover:not(:disabled) { filter: brightness(1.08); }
+
+  /* Expired Remediation Banner */
+  .remediation-banner {
+    display: flex; align-items: center; justify-content: space-between; gap: 12px;
+    padding: 8px 14px;
+    background: var(--status-warning-bg);
+    border-bottom: 1px solid var(--status-warning-border);
+    color: var(--status-warning); font-size: 12px; flex-shrink: 0;
+  }
+  .remediation-banner .rem-title { font-weight: 600; }
+  .remediation-banner .rem-sub { opacity: 0.9; font-size: 11.5px; margin-top: 1px; }
+
+  /* ==========================================================================
+     DESKTOP SUB-VIEW 1: BEISEN WEB (Keep-alive simulation)
+     ========================================================================== */
+  .beisen-web-pane {
+    flex: 1; min-height: 0; display: flex; flex-direction: column;
+    background: var(--bg-canvas); overflow: hidden;
+  }
+  .beisen-web-pane.hidden { display: none; }
+  .beisen-web-subbar {
+    height: 34px; padding: 0 14px;
+    display: flex; align-items: center; justify-content: space-between; gap: 12px;
+    background: var(--bg-canvas); border-bottom: 1px solid var(--border-subtle);
+    font-size: 11.5px; color: var(--text-secondary);
+  }
+  .web-tabs { display: flex; gap: 4px; }
+  .web-tab {
+    padding: 4px 10px; border-radius: 6px; border: none; background: transparent;
+    color: var(--text-secondary); font-size: 11.5px; font-weight: 500;
+  }
+  .web-tab.active { background: var(--bg-inset); color: var(--text-primary); font-weight: 600; }
+  .web-keepalive-note {
+    display: inline-flex; align-items: center; gap: 6px;
+    padding: 2px 8px; border-radius: 5px;
+    background: var(--status-success-bg); color: var(--status-success);
+    font-size: 11px; font-weight: 500;
+  }
+  .web-candidate-banner {
+    display: flex; align-items: center; justify-content: space-between;
+    padding: 8px 14px;
+    background: var(--accent-ai-soft); border-bottom: 1px solid var(--accent-ai-border);
+    color: var(--accent-ai); font-size: 12px;
+  }
+  .beisen-web-canvas {
+    flex: 1; overflow-y: auto; padding: 20px 24px;
+    background: var(--bg-subtle);
+  }
+  .web-mock-sheet {
+    max-width: 920px; margin: 0 auto;
+    background: var(--bg-canvas); border: 1px solid var(--border-default);
+    border-radius: 10px; padding: 18px 20px;
+  }
+  .web-mock-table { width: 100%; border-collapse: collapse; margin-top: 12px; font-size: 12.5px; }
+  .web-mock-table th {
+    text-align: left; padding: 8px 10px; font-size: 11px; color: var(--text-muted);
+    border-bottom: 1px solid var(--border-default); font-weight: 600;
+  }
+  .web-mock-table td {
+    padding: 10px; border-bottom: 1px solid var(--border-subtle); color: var(--text-primary);
+  }
+  .web-mock-table tr.highlighted td { background: var(--bg-row-selected); }
+
+  /* ==========================================================================
+     DESKTOP SUB-VIEW 2: AI PHONE WORKBENCH (Quiet Voice Ledger)
+     ========================================================================== */
+  .ai-phone-pane {
+    flex: 1; min-height: 0; display: flex; flex-direction: column; overflow: hidden;
+  }
+  .ai-phone-pane.hidden { display: none; }
+
+  /* 42px Minimal Status & Action Bar */
+  .phone-status-bar {
+    height: 44px; flex-shrink: 0;
+    padding: 0 14px;
+    display: flex; align-items: center; justify-content: space-between; gap: 12px;
+    background: var(--bg-canvas);
+    border-bottom: 1px solid var(--border-default);
+  }
+  .status-bar-left, .status-bar-right {
+    display: flex; align-items: center; gap: 10px; min-width: 0;
+  }
+  .window-pill {
+    display: inline-flex; align-items: center; gap: 6px;
+    padding: 4px 9px; border-radius: 99px; font-size: 11.5px; font-weight: 500;
+  }
+  .window-pill.open {
+    background: var(--status-success-bg); color: var(--status-success);
+    border: 1px solid var(--status-success-border);
+  }
+  .window-pill.closed {
+    background: var(--status-warning-bg); color: var(--status-warning);
+    border: 1px solid var(--status-warning-border);
+  }
+
+  .kpi-strip { display: inline-flex; align-items: center; gap: 4px; }
+  .kpi-chip {
+    display: inline-flex; align-items: center; gap: 5px;
+    padding: 4px 8px; border-radius: 6px; border: 1px solid transparent;
+    background: transparent; color: var(--text-secondary); font-size: 11.5px;
+    transition: background 0.12s;
+  }
+  .kpi-chip:hover { background: var(--bg-hover); color: var(--text-primary); }
+  .kpi-chip.active { background: var(--bg-inset); border-color: var(--border-default); color: var(--text-primary); font-weight: 600; }
+  .kpi-num { font-weight: 700; color: var(--text-primary); }
+  .kpi-num.ai { color: var(--accent-ai); }
+  .kpi-num.ok { color: var(--status-success); }
+  .kpi-num.warn { color: var(--status-warning); }
+
+  /* Split Master-Detail Body */
+  .phone-split {
+    flex: 1; min-height: 0; display: flex; overflow: hidden;
+  }
+
+  /* Left Ledger Rail (328px) */
+  .ledger-rail {
+    width: 328px; flex-shrink: 0;
+    background: var(--bg-subtle);
+    border-right: 1px solid var(--border-default);
+    display: flex; flex-direction: column; min-height: 0;
+  }
+  .rail-controls {
+    padding: 10px 10px 8px;
+    border-bottom: 1px solid var(--border-subtle);
+    display: flex; flex-direction: column; gap: 8px; flex-shrink: 0;
+  }
+  .search-wrap {
+    position: relative; display: flex; align-items: center;
+  }
+  .search-wrap svg {
+    position: absolute; left: 9px; color: var(--text-muted); pointer-events: none;
+  }
+  .search-input {
+    width: 100%; height: 30px; padding: 0 10px 0 29px;
+    border-radius: 7px; border: 1px solid var(--border-default);
+    background: var(--bg-canvas); color: var(--text-primary); font-size: 12px;
+    outline: none; transition: border-color 0.14s;
+  }
+  .search-input:focus { border-color: var(--accent-ai); }
+  .search-input::placeholder { color: var(--text-muted); }
+
+  .filter-tabs {
+    display: grid; grid-template-columns: repeat(4, 1fr); gap: 2px;
+    padding: 2px; border-radius: 7px; background: var(--bg-inset);
+  }
+  .filter-tab {
+    height: 24px; border: none; border-radius: 5px; background: transparent;
+    color: var(--text-secondary); font-size: 11px; font-weight: 500;
+    transition: all 0.12s;
+  }
+  .filter-tab:hover { color: var(--text-primary); }
+  .filter-tab.active {
+    background: var(--bg-elevated); color: var(--text-primary); font-weight: 600;
+    box-shadow: 0 1px 2px rgba(0, 0, 0, 0.08);
+  }
+
+  .ledger-list {
+    flex: 1; overflow-y: auto; padding: 6px;
+    display: flex; flex-direction: column; gap: 2px;
+  }
+  .call-row {
+    width: 100%; text-align: left; border: 1px solid transparent;
+    background: transparent; border-radius: 8px; padding: 10px 10px;
+    display: flex; flex-direction: column; gap: 4px;
+    transition: background 0.12s, border-color 0.12s;
+  }
+  .call-row:hover { background: var(--bg-hover); }
+  .call-row.selected {
+    background: var(--bg-row-selected);
+    border-color: var(--accent-ai-border);
+  }
+  .row-l1, .row-l2, .row-l3 {
+    display: flex; align-items: center; justify-content: space-between; gap: 6px; min-width: 0;
+  }
+  .row-name-wrap { display: flex; align-items: baseline; gap: 6px; min-width: 0; }
+  .row-name { font-size: 13.5px; font-weight: 600; color: var(--text-primary); white-space: nowrap; }
+  .row-phone { font-size: 11px; color: var(--text-muted); }
+  .row-job { font-size: 12px; color: var(--text-secondary); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .row-summary-line { font-size: 11.5px; color: var(--text-muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: 1; }
+  .row-time { font-size: 10.5px; color: var(--text-muted); flex-shrink: 0; }
+
+  /* Status & Scenario Badges */
+  .badge {
+    display: inline-flex; align-items: center; gap: 4px;
+    padding: 2px 6px; border-radius: 5px; font-size: 10.5px; font-weight: 600;
+    white-space: nowrap; flex-shrink: 0;
+  }
+  .badge.calling { background: var(--accent-ai-soft); color: var(--accent-ai); }
+  .badge.connected { background: var(--status-success-bg); color: var(--status-success); }
+  .badge.unreached { background: var(--status-warning-bg); color: var(--status-warning); }
+  .badge.unknown { background: var(--status-danger-bg); color: var(--status-danger); }
+  .badge.scenario {
+    background: var(--bg-inset); color: var(--text-secondary);
+    border: 1px solid var(--border-subtle); font-weight: 500; font-size: 10px;
+  }
+
+  /* Right Reading Stage (Flex-1, Generous Space for AI Summary) */
+  .detail-stage {
+    flex: 1; min-width: 0; height: 100%;
+    background: var(--bg-canvas);
+    display: flex; flex-direction: column; overflow: hidden;
+  }
+  .detail-scroll {
+    flex: 1; overflow-y: auto; padding: 24px 32px 36px;
+  }
+  .detail-inner {
+    max-width: 780px; margin: 0 auto;
+    display: flex; flex-direction: column; gap: 18px;
+  }
+
+  .detail-header {
+    display: flex; align-items: flex-start; justify-content: space-between; gap: 16px;
+    padding-bottom: 16px; border-bottom: 1px solid var(--border-subtle);
+  }
+  .detail-id-line {
+    display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
+  }
+  .detail-name { font-size: 20px; font-weight: 700; letter-spacing: -0.01em; color: var(--text-primary); }
+  .detail-meta {
+    margin-top: 6px; display: flex; align-items: center; gap: 10px; flex-wrap: wrap;
+    font-size: 12px; color: var(--text-secondary);
+  }
+  .detail-actions { display: flex; align-items: center; gap: 8px; flex-shrink: 0; }
+
+  /* Outcome Hero Block */
+  .outcome-card {
+    border-radius: 10px; padding: 14px 16px;
+    border: 1px solid var(--border-default); background: var(--bg-subtle);
+    display: flex; flex-direction: column; gap: 10px;
+  }
+  .outcome-card.connected {
+    background: var(--status-success-bg); border-color: var(--status-success-border);
+  }
+  .outcome-card.calling {
+    background: var(--accent-ai-soft); border-color: var(--accent-ai-border);
+  }
+  .outcome-card.unreached {
+    background: var(--status-warning-bg); border-color: var(--status-warning-border);
+  }
+  .outcome-card.unknown {
+    background: var(--status-danger-bg); border-color: var(--status-danger-border);
+  }
+  .outcome-top {
+    display: flex; align-items: center; justify-content: space-between; gap: 12px;
+  }
+  .outcome-title {
+    display: flex; align-items: center; gap: 8px;
+    font-size: 13.5px; font-weight: 600; color: var(--text-primary);
+  }
+  .outcome-grid {
+    display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 12px;
+    padding-top: 8px; border-top: 1px solid var(--border-subtle);
+  }
+  .meta-kv-label { font-size: 11px; color: var(--text-muted); margin-bottom: 2px; }
+  .meta-kv-val { font-size: 13px; font-weight: 600; color: var(--text-primary); }
+
+  /* AI Call Summary Editorial Section */
+  .summary-section {
+    display: flex; flex-direction: column; gap: 12px;
+  }
+  .section-head {
+    display: flex; align-items: center; justify-content: space-between; gap: 8px;
+  }
+  .section-title {
+    font-size: 12px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.04em;
+    color: var(--text-muted); display: flex; align-items: center; gap: 6px;
+  }
+  .cache-tag {
+    font-size: 11px; color: var(--text-muted); padding: 2px 7px;
+    border-radius: 5px; background: var(--bg-inset);
+  }
+  .summary-prose {
+    font-size: 14.5px; line-height: 1.78; color: var(--text-primary);
+    background: var(--bg-subtle); border: 1px solid var(--border-subtle);
+    border-radius: 10px; padding: 18px 20px;
+  }
+  .summary-prose p { margin: 0 0 12px; }
+  .summary-prose p:last-child { margin-bottom: 0; }
+
+  .cite-btn {
+    display: inline-flex; align-items: center; justify-content: center;
+    padding: 0 5px; height: 18px; margin: 0 2px; border-radius: 4px;
+    border: 1px solid var(--accent-ai-border);
+    background: var(--accent-ai-soft); color: var(--accent-ai);
+    font-size: 10.5px; font-weight: 700; vertical-align: 1px;
+    transition: all 0.12s;
+  }
+  .cite-btn:hover, .cite-btn.active {
+    background: var(--accent-ai); color: #ffffff;
+  }
+
+  .evidence-drawer {
+    border-radius: 8px; padding: 12px 14px;
+    background: var(--accent-ai-soft); border: 1px solid var(--accent-ai-border);
+    font-size: 12.5px; line-height: 1.65; color: var(--text-primary);
+  }
+  .evidence-head {
+    display: flex; align-items: center; justify-content: space-between;
+    font-size: 11px; font-weight: 600; color: var(--accent-ai); margin-bottom: 4px;
+  }
+
+  .takeaways-list {
+    display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 10px;
+  }
+  .takeaway-item {
+    padding: 11px 13px; border-radius: 8px;
+    background: var(--bg-canvas); border: 1px solid var(--border-subtle);
+  }
+  .takeaway-k { font-size: 11px; color: var(--text-muted); margin-bottom: 3px; }
+  .takeaway-v { font-size: 12.5px; color: var(--text-primary); line-height: 1.5; }
+
+  /* Collapsible Read-Only Audit Trace */
+  .trace-box {
+    border: 1px solid var(--border-subtle); border-radius: 8px;
+    background: var(--bg-subtle); overflow: hidden;
+  }
+  .trace-toggle {
+    width: 100%; border: none; background: transparent; padding: 9px 12px;
+    display: flex; align-items: center; justify-content: space-between;
+    color: var(--text-secondary); font-size: 11.5px; font-weight: 500;
+  }
+  .trace-toggle:hover { background: var(--bg-hover); color: var(--text-primary); }
+  .trace-body {
+    padding: 10px 14px 12px; border-top: 1px solid var(--border-subtle);
+    font-size: 11.5px; color: var(--text-secondary);
+    display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px 16px;
+  }
+  .trace-body.hidden { display: none; }
+
+  /* Empty State */
+  .empty-state {
+    flex: 1; display: flex; flex-direction: column; align-items: center; justify-content: center;
+    padding: 40px 24px; text-align: center; gap: 14px;
+  }
+  .empty-icon {
+    width: 48px; height: 48px; border-radius: 14px;
+    background: var(--accent-ai-soft); color: var(--accent-ai);
+    display: flex; align-items: center; justify-content: center;
+  }
+  .empty-title { font-size: 16px; font-weight: 600; color: var(--text-primary); }
+  .empty-desc { font-size: 13px; color: var(--text-secondary); max-width: 420px; line-height: 1.65; }
+  .empty-steps {
+    display: flex; gap: 10px; flex-wrap: wrap; justify-content: center; margin-top: 4px;
+  }
+  .empty-step {
+    padding: 8px 12px; border-radius: 8px; background: var(--bg-subtle);
+    border: 1px solid var(--border-subtle); font-size: 12px; color: var(--text-secondary);
+  }
+
+  /* ==========================================================================
+     DESKTOP TWO-STAGE HITL DRAWER (480px Right Slide-over)
+     ========================================================================== */
+  .drawer-scrim {
+    position: absolute; inset: 0; z-index: 40;
+    background: var(--bg-scrim); backdrop-filter: blur(2px);
+    display: flex; justify-content: flex-end;
+  }
+  .drawer-scrim.hidden { display: none; }
+  .drawer-panel {
+    width: 480px; max-width: 94%; height: 100%;
+    background: var(--bg-elevated); border-left: 1px solid var(--border-default);
+    box-shadow: var(--shadow-drawer);
+    display: flex; flex-direction: column; overflow: hidden;
+  }
+  .drawer-head {
+    padding: 14px 18px; border-bottom: 1px solid var(--border-default);
+    display: flex; align-items: center; justify-content: space-between;
+  }
+  .drawer-title { font-size: 15px; font-weight: 600; color: var(--text-primary); }
+  .drawer-guardrail {
+    padding: 7px 18px; background: var(--bg-subtle);
+    border-bottom: 1px solid var(--border-subtle);
+    font-size: 11px; color: var(--text-secondary);
+    display: flex; align-items: center; gap: 6px;
+  }
+  .drawer-steps {
+    padding: 10px 18px; border-bottom: 1px solid var(--border-subtle);
+    display: flex; align-items: center; gap: 10px; font-size: 12px;
+  }
+  .step-pill {
+    display: inline-flex; align-items: center; gap: 6px; color: var(--text-muted); font-weight: 500;
+  }
+  .step-pill.active { color: var(--text-primary); font-weight: 600; }
+  .step-pill.done { color: var(--status-success); }
+  .step-num {
+    width: 18px; height: 18px; border-radius: 50%; font-size: 10.5px; font-weight: 700;
+    display: inline-flex; align-items: center; justify-content: center;
+    background: var(--bg-inset); color: var(--text-muted);
+  }
+  .step-pill.active .step-num { background: var(--accent-ai); color: #fff; }
+  .step-pill.done .step-num { background: var(--status-success); color: #fff; }
+
+  .drawer-body {
+    flex: 1; overflow-y: auto; padding: 16px 18px;
+    display: flex; flex-direction: column; gap: 16px;
+  }
+  .field-group { display: flex; flex-direction: column; gap: 6px; }
+  .field-label {
+    font-size: 12px; font-weight: 600; color: var(--text-primary);
+    display: flex; align-items: center; justify-content: space-between;
+  }
+  .field-hint { font-size: 11px; font-weight: 400; color: var(--text-muted); }
+
+  .scenario-switch {
+    display: grid; grid-template-columns: 1fr 1fr; gap: 8px;
+  }
+  .scenario-card {
+    padding: 10px 12px; border-radius: 8px; text-align: left;
+    border: 1px solid var(--border-default); background: var(--bg-canvas);
+    transition: all 0.14s;
+  }
+  .scenario-card:hover { border-color: var(--border-strong); }
+  .scenario-card.active {
+    border-color: var(--accent-ai); background: var(--accent-ai-soft);
+  }
+  .sc-title { font-size: 12.5px; font-weight: 600; color: var(--text-primary); }
+  .sc-sub { font-size: 11px; color: var(--text-secondary); margin-top: 2px; }
+
+  .cand-results {
+    border: 1px solid var(--border-default); border-radius: 8px;
+    background: var(--bg-canvas); overflow: hidden;
+  }
+  .cand-opt {
+    width: 100%; border: none; border-bottom: 1px solid var(--border-subtle);
+    background: transparent; padding: 9px 11px; text-align: left;
+    display: flex; align-items: center; justify-content: space-between; gap: 8px;
+  }
+  .cand-opt:last-child { border-bottom: none; }
+  .cand-opt:hover { background: var(--bg-hover); }
+  .cand-opt.selected { background: var(--bg-row-selected); }
+
+  .guard-alert {
+    padding: 9px 11px; border-radius: 8px; font-size: 11.5px; line-height: 1.5;
+    background: var(--status-warning-bg); border: 1px solid var(--status-warning-border);
+    color: var(--status-warning); display: flex; gap: 8px; align-items: flex-start;
+  }
+
+  .precheck-box {
+    border-radius: 8px; padding: 12px;
+    background: var(--bg-subtle); border: 1px solid var(--border-default);
+    display: flex; flex-direction: column; gap: 10px;
+  }
+  .slot-grid { display: flex; flex-wrap: wrap; gap: 6px; }
+  .slot-chip {
+    padding: 5px 9px; border-radius: 6px; font-size: 11.5px;
+    border: 1px solid var(--border-default); background: var(--bg-canvas);
+    color: var(--text-secondary); transition: all 0.12s;
+  }
+  .slot-chip.selected {
+    border-color: var(--accent-ai); background: var(--accent-ai-soft);
+    color: var(--accent-ai); font-weight: 600;
+  }
+
+  .tpl-opt {
+    padding: 10px 12px; border-radius: 8px; text-align: left;
+    border: 1px solid var(--border-default); background: var(--bg-canvas);
+  }
+  .tpl-opt.selected { border-color: var(--accent-ai); background: var(--accent-ai-soft); }
+
+  /* Confirmation Card (Step 2) */
+  .confirm-card {
+    border-radius: 10px; border: 1px solid var(--border-strong);
+    background: var(--bg-canvas); overflow: hidden;
+  }
+  .confirm-card-head {
+    padding: 10px 14px; background: var(--bg-subtle);
+    border-bottom: 1px solid var(--border-subtle);
+    display: flex; align-items: center; justify-content: space-between;
+  }
+  .token-timer {
+    display: inline-flex; align-items: center; gap: 5px;
+    padding: 2px 8px; border-radius: 99px; font-size: 11px; font-weight: 600;
+    background: var(--accent-ai-soft); color: var(--accent-ai);
+  }
+  .token-timer.expired { background: var(--status-danger-bg); color: var(--status-danger); }
+  .confirm-rows { padding: 12px 14px; display: flex; flex-direction: column; gap: 9px; font-size: 12.5px; }
+  .confirm-row { display: flex; justify-content: space-between; gap: 12px; }
+  .confirm-k { color: var(--text-muted); flex-shrink: 0; }
+  .confirm-v { color: var(--text-primary); font-weight: 500; text-align: right; }
+
+  /* Mavens Secondary Question Pass-Through Card */
+  .mavens-ask-card {
+    border-radius: 10px; padding: 13px 14px;
+    background: var(--status-warning-bg);
+    border: 1px solid var(--status-warning-border);
+    display: flex; flex-direction: column; gap: 10px;
+  }
+  .mavens-ask-head {
+    display: flex; align-items: center; justify-content: space-between;
+    font-size: 12px; font-weight: 700; color: var(--status-warning);
+  }
+  .mavens-ask-body {
+    font-size: 12.5px; line-height: 1.6; color: var(--text-primary);
+    background: var(--bg-canvas); border-radius: 7px; padding: 10px 12px;
+    border: 1px solid var(--border-subtle);
+  }
+  .mavens-ask-actions { display: flex; gap: 8px; }
+
+  .drawer-foot {
+    padding: 12px 18px; border-top: 1px solid var(--border-default);
+    background: var(--bg-subtle);
+    display: flex; align-items: center; justify-content: space-between; gap: 10px;
+  }
+
+  /* ==========================================================================
+     MOBILE FLUTTER SHELL (390x844 / 360x780, 1:1 theme.dart + RecruitingHubTab)
+     ========================================================================== */
+  .mobile-shell-wrap {
+    display: none; align-items: center; justify-content: center; flex-shrink: 0;
+  }
+  .viewport-stage.mode-mobile .mobile-shell-wrap,
+  .viewport-stage.mode-mobile360 .mobile-shell-wrap,
+  .viewport-stage.mode-split .mobile-shell-wrap {
+    display: flex;
+  }
+
+  .phone-frame {
+    width: 390px; height: 820px; max-height: calc(100vh - 36px);
+    border-radius: 40px; padding: 10px;
+    background: #1b1d22; box-shadow: var(--shadow-phone);
+    display: flex; flex-direction: column; position: relative;
+    transition: width 0.2s ease;
+  }
+  .viewport-stage.mode-mobile360 .phone-frame {
+    width: 360px; height: 760px; border-radius: 30px; padding: 8px;
+  }
+  .viewport-stage.mode-split .phone-frame {
+    width: 376px; height: 100%; max-height: none; border-radius: 32px; padding: 8px;
+  }
+
+  .phone-screen {
+    flex: 1; min-height: 0; border-radius: 31px; overflow: hidden;
+    background: var(--m-surface); color: var(--m-on-surface);
+    display: flex; flex-direction: column; position: relative;
+  }
+  .viewport-stage.mode-mobile360 .phone-screen,
+  .viewport-stage.mode-split .phone-screen { border-radius: 24px; }
+
+  .ios-status-bar {
+    height: 30px; padding: 6px 18px 0;
+    display: flex; align-items: center; justify-content: space-between;
+    font-size: 11.5px; font-weight: 600; color: var(--m-on-surface);
+    background: var(--m-surface); flex-shrink: 0;
+  }
+
+  /* Exact 40px RecruitingHubTab 3-segment Top Bar */
+  .m-hub-topbar {
+    height: 40px; padding: 0 8px; flex-shrink: 0;
+    display: flex; align-items: center; justify-content: space-between; gap: 6px;
+    background: var(--m-surface);
+    border-bottom: 0.5px solid var(--m-outline-variant);
+  }
+  .m-seg-track {
+    display: inline-flex; align-items: center; gap: 2px;
+    padding: 2px; border-radius: 999px;
+    background: var(--m-surface-high);
+    flex-shrink: 0;
+  }
+  .m-seg-pill {
+    height: 28px; padding: 0 7px; border-radius: 999px; border: none;
+    background: transparent; color: var(--m-on-surface-variant);
+    font-size: 11.5px; font-weight: 600;
+    display: inline-flex; align-items: center; gap: 3px; white-space: nowrap;
+    transition: all 0.14s;
+  }
+  .m-seg-pill.active {
+    background: var(--m-surface-lowest); color: var(--m-on-surface);
+    box-shadow: 0 1px 2px rgba(0, 0, 0, 0.14);
+  }
+  .m-seg-badge {
+    min-width: 15px; height: 15px; padding: 0 4px; border-radius: 999px;
+    background: var(--m-primary-container); color: var(--m-on-primary-container);
+    font-size: 10px; font-weight: 700; display: inline-flex; align-items: center; justify-content: center;
+  }
+
+  .m-computer-pill {
+    display: inline-flex; align-items: center; gap: 5px;
+    height: 26px; padding: 0 8px; border-radius: 999px;
+    background: var(--m-surface-lowest); border: 0.5px solid var(--m-outline-variant);
+    color: var(--m-on-surface-variant); font-size: 11px; font-weight: 500;
+    min-width: 0; max-width: 122px;
+  }
+  .m-computer-pill span.name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .m-zhiyu-direct {
+    display: inline-flex; align-items: center; gap: 4px;
+    font-size: 11px; font-weight: 600; color: var(--m-success);
+    padding: 3px 7px; border-radius: 999px; background: var(--m-success-bg);
+    white-space: nowrap;
+  }
+
+  /* Mobile Content Area */
+  .m-body {
+    flex: 1; min-height: 0; overflow-y: auto;
+    padding: 10px 12px 14px;
+    display: flex; flex-direction: column; gap: 10px;
+  }
+
+  /* Mobile 3-cell KPI Strip */
+  .m-kpi-row {
+    display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px;
+  }
+  .m-kpi-card {
+    background: var(--m-surface-lowest); border-radius: 14px;
+    padding: 9px 10px; border: 1px solid transparent; text-align: left;
+    transition: border-color 0.14s;
+  }
+  .m-kpi-card.active { border-color: var(--m-brand); }
+  .m-kpi-num { font-size: 18px; font-weight: 700; line-height: 1.15; }
+  .m-kpi-lbl { font-size: 11px; color: var(--m-on-surface-variant); margin-top: 2px; }
+
+  .m-chip-rail {
+    display: flex; gap: 6px; overflow-x: auto; padding-bottom: 2px;
+    scrollbar-width: none; flex-shrink: 0;
+  }
+  .m-chip-rail::-webkit-scrollbar { display: none; }
+  .m-chip {
+    height: 29px; padding: 0 11px; border-radius: 999px; border: none;
+    background: var(--m-surface-lowest); color: var(--m-on-surface-variant);
+    font-size: 12px; font-weight: 500; white-space: nowrap; flex-shrink: 0;
+  }
+  .m-chip.active { background: var(--m-brand); color: var(--m-on-primary); font-weight: 600; }
+
+  /* iOS Group Card */
+  .m-group {
+    background: var(--m-surface-lowest); border-radius: 14px; overflow: hidden;
+  }
+  .m-call-item {
+    width: 100%; text-align: left; border: none; background: transparent;
+    padding: 12px 14px; display: flex; flex-direction: column; gap: 5px;
+    border-bottom: 0.5px solid var(--m-outline-variant);
+    color: var(--m-on-surface);
+  }
+  .m-call-item:last-child { border-bottom: none; }
+  .m-call-item:active { background: var(--m-surface-high); }
+
+  /* Mobile Offline Card */
+  .m-offline-card {
+    background: var(--m-surface-lowest); border-radius: 14px; padding: 18px 16px;
+    display: flex; flex-direction: column; align-items: center; text-align: center; gap: 10px;
+  }
+  .m-btn {
+    min-height: 44px; padding: 0 16px; border-radius: 14px; border: none;
+    font-size: 14px; font-weight: 600;
+    display: inline-flex; align-items: center; justify-content: center; gap: 6px;
+  }
+  .m-btn.primary { background: var(--m-brand); color: var(--m-on-primary); }
+  .m-btn.secondary {
+    background: var(--m-surface-lowest); color: var(--m-on-surface);
+    border: 1px solid var(--m-outline-variant);
+  }
+
+  /* Mobile Detail Pushed Page (Hides bottom 5-tab bar) */
+  .m-detail-topbar {
+    height: 48px; padding: 0 10px; flex-shrink: 0;
+    display: flex; align-items: center; justify-content: space-between;
+    background: var(--m-surface); border-bottom: 0.5px solid var(--m-outline-variant);
+  }
+  .m-back-btn {
+    height: 36px; padding: 0 8px 0 2px; border: none; background: transparent;
+    color: var(--m-brand); font-size: 14px; font-weight: 600;
+    display: inline-flex; align-items: center; gap: 2px;
+  }
+  .m-card {
+    background: var(--m-surface-lowest); border-radius: 14px; padding: 14px;
+    display: flex; flex-direction: column; gap: 8px;
+  }
+  .m-summary-text {
+    font-size: 14px; line-height: 1.7; color: var(--m-on-surface);
+  }
+  .m-detail-dock {
+    padding: 10px 12px 16px; background: var(--m-surface-lowest);
+    border-top: 0.5px solid var(--m-outline-variant);
+    display: grid; grid-template-columns: 0.9fr 1.35fr; gap: 8px; flex-shrink: 0;
+  }
+
+  /* Mobile Bottom 5-Tab Bar */
+  .m-tabbar {
+    height: 58px; padding: 4px 4px 10px; flex-shrink: 0;
+    background: var(--m-surface-lowest);
+    border-top: 0.5px solid var(--m-outline-variant);
+    display: grid; grid-template-columns: repeat(5, 1fr);
+  }
+  .m-tab-btn {
+    border: none; background: transparent; color: var(--m-on-surface-variant);
+    display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 2px;
+    font-size: 10.5px; font-weight: 500; position: relative;
+  }
+  .m-tab-btn.active { color: var(--m-brand); font-weight: 600; }
+
+  /* Mobile Chat @beisen Handoff Simulation */
+  .m-chat-bubble {
+    background: var(--m-primary-container); color: var(--m-on-primary-container);
+    border-radius: 14px; padding: 10px 12px; font-size: 12.5px; line-height: 1.55;
+  }
+
+  /* ==========================================================================
+     FLOATING TOAST & COLLAPSIBLE DEMO CONTROLLER
+     ========================================================================== */
+  .toast-stack {
+    position: fixed; top: 16px; left: 50%; transform: translateX(-50%);
+    z-index: 90; display: flex; flex-direction: column; gap: 8px; pointer-events: none;
+  }
+  .toast-item {
+    pointer-events: auto;
+    padding: 9px 14px; border-radius: 9px;
+    background: var(--bg-elevated); border: 1px solid var(--border-strong);
+    color: var(--text-primary); font-size: 12px; font-weight: 500;
+    box-shadow: 0 12px 32px rgba(0, 0, 0, 0.28);
+    display: flex; align-items: center; gap: 8px;
+    animation: toast-in 0.2s ease;
+  }
+  @keyframes toast-in { from { opacity: 0; transform: translateY(-6px); } to { opacity: 1; transform: translateY(0); } }
+
+  .demo-dock {
+    position: fixed; right: 16px; bottom: 16px; z-index: 80;
+    display: flex; flex-direction: column; align-items: flex-end; gap: 8px;
+  }
+  .demo-toggle {
+    height: 34px; padding: 0 13px; border-radius: 999px;
+    border: 1px solid var(--border-strong);
+    background: var(--bg-elevated); color: var(--text-primary);
+    font-size: 12px; font-weight: 600;
+    display: inline-flex; align-items: center; gap: 7px;
+    box-shadow: 0 8px 24px rgba(0, 0, 0, 0.28);
+  }
+  .demo-panel {
+    width: 348px; max-height: 78vh; overflow-y: auto;
+    border-radius: 12px; padding: 14px;
+    background: var(--bg-elevated); border: 1px solid var(--border-strong);
+    box-shadow: 0 18px 48px rgba(0, 0, 0, 0.36);
+    display: flex; flex-direction: column; gap: 12px; font-size: 12px;
+  }
+  .demo-panel.hidden { display: none; }
+  .demo-sec-title {
+    font-size: 10.5px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.04em;
+    color: var(--text-muted); margin-bottom: 6px;
+  }
+  .demo-grid { display: flex; flex-wrap: wrap; gap: 5px; }
+  .demo-btn {
+    padding: 5px 9px; border-radius: 6px; font-size: 11px; font-weight: 500;
+    border: 1px solid var(--border-default); background: var(--bg-canvas); color: var(--text-secondary);
+  }
+  .demo-btn:hover { background: var(--bg-hover); color: var(--text-primary); }
+  .demo-btn.active {
+    border-color: var(--accent-ai); background: var(--accent-ai-soft);
+    color: var(--accent-ai); font-weight: 600;
+  }
+
+  @keyframes spin { to { transform: rotate(360deg); } }
+  .spin { animation: spin 0.9s linear infinite; }
+</style>
+</head>
+<body>
+
+<div class="toast-stack" id="toastStack"></div>
+
+<div class="viewport-stage mode-desktop" id="viewportStage">
+
+  <!-- ======================================================================
+       DESKTOP WORKBENCH (DSH Electron/React BeisenBrowserTab + AI 电话)
+       ====================================================================== -->
+  <div class="desktop-host" id="desktopHost">
+    <!-- Existing DSH Left Rail (Zero new icon added; Beisen remains single entry) -->
+    <aside class="dsh-host-rail" aria-label="DSH 桌面导航栏">
+      <div class="mac-dots"><span class="mac-dot r"></span><span class="mac-dot y"></span><span class="mac-dot g"></span></div>
+      <button class="rail-item" title="聊天 (@beisen / @zp)">
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg>
+        <span class="rail-tip">聊天</span>
+      </button>
+      <button class="rail-item" title="招聘审阅台">
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M9 4v16"/></svg>
+        <span class="rail-tip">审阅</span>
+      </button>
+      <button class="rail-item" title="知遇">
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="9"/><path d="M9 12l2 2 4-4"/></svg>
+        <span class="rail-tip">知遇</span>
+      </button>
+      <button class="rail-item active" title="北森（含北森网页与 AI 电话）">
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M22 16.92v3a2 2 0 0 1-2.18 2 19.79 19.79 0 0 1-8.63-3.07 19.5 19.5 0 0 1-6-6 19.79 19.79 0 0 1-3.07-8.67A2 2 0 0 1 4.11 2h3a2 2 0 0 1 2 1.72c.127.96.361 1.903.7 2.81a2 2 0 0 1-.45 2.11L8.09 9.91a16 16 0 0 0 6 6l1.27-1.27a2 2 0 0 1 2.11-.45c.907.339 1.85.573 2.81.7A2 2 0 0 1 22 16.92z"/></svg>
+        <span class="rail-tip">北森</span>
+        <span class="rail-badge tabular" id="railCallingBadge">2</span>
+      </button>
+      <button class="rail-item" title="猎聘">
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="9"/><path d="M2 12h20"/></svg>
+        <span class="rail-tip">猎聘</span>
+      </button>
+      <div class="rail-spacer"></div>
+      <button class="rail-item" id="desktopThemeQuickBtn" title="切换深浅主题">
+        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M4.93 4.93l1.41 1.41m11.32 11.32l1.41 1.41M2 12h2m16 0h2M4.93 19.07l1.41-1.41m11.32-11.32l1.41-1.41"/></svg>
+      </button>
+    </aside>
+
+    <!-- BeisenBrowserTab Main Surface -->
+    <main class="beisen-tab-root">
+      <!-- 36px Native Top Bar -->
+      <header class="beisen-topbar">
+        <div class="topbar-left">
+          <span class="channel-title">北森</span>
+          <span class="state-badge online" id="beisenStateBadge">已验明在线</span>
+          <span class="topbar-divider"></span>
+          <div class="desktop-seg" role="tablist" aria-label="北森视图切换">
+            <button class="desktop-seg-btn" id="segWebBtn" role="tab">北森网页</button>
+            <button class="desktop-seg-btn active" id="segPhoneBtn" role="tab">
+              <span>AI 电话</span>
+              <span class="seg-count tabular" id="segCallingCount"><span class="pulse-dot"></span>2</span>
+            </button>
+          </div>
+        </div>
+        <div class="topbar-right">
+          <span class="sync-pill ok" id="beisenSyncPill">
+            <span class="dot-sm ok" id="beisenSyncDot"></span>
+            <span id="beisenSyncText">已验明 · 朱鹏 · 16:28</span>
+          </span>
+          <!-- Webview-only nav controls (hidden automatically in AI Phone mode to stay ultra-clean) -->
+          <div id="webviewOnlyControls" style="display:none; align-items:center; gap:4px;">
+            <button class="btn-xs" title="后退" onclick="showToast('北森网页：后退（保活状态不变）')">←</button>
+            <button class="btn-xs" title="刷新网页" onclick="showToast('北森网页：刷新当前页')">↻</button>
+            <button class="btn-xs" title="返回首页" onclick="showToast('北森网页：返回首页')">回首页</button>
+          </div>
+          <button class="btn-xs primary-text" id="btnSyncBeisen">
+            <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><path d="M21 12a9 9 0 0 0-9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/><path d="M3 12a9 9 0 0 0 9 9 9.75 9.75 0 0 0 6.74-2.74L21 16"/><path d="M16 16h5v5"/></svg>
+            <span>同步并校验登录态</span>
+          </button>
+          <button class="btn-xs" id="btnReloginBeisen">重新登录北森</button>
+        </div>
+      </header>
+
+      <!-- Expired Session Remediation Banner (shown only when Beisen session expires) -->
+      <div class="remediation-banner" id="beisenExpiredBanner" style="display:none;">
+        <div>
+          <div class="rem-title">北森个人登录态已过期 · 请切回「北森网页」重新登录或点击同步校验</div>
+          <div class="rem-sub">AI 电话预检与发起外呼需要有效的个人北森会话；登录恢复后自动同步并解锁。</div>
+        </div>
+        <div style="display:flex; gap:6px; flex-shrink:0;">
+          <button class="btn-xs primary-text" onclick="switchDesktopSubView('web')">去北森网页登录</button>
+          <button class="btn-xs primary-text" onclick="restoreBeisenSession()">模拟同步恢复</button>
+        </div>
+      </div>
+
+      <!-- SUB-VIEW A: Beisen Webview (Keep-Alive Pane) -->
+      <section class="beisen-web-pane hidden" id="beisenWebPane">
+        <div class="beisen-web-subbar">
+          <div class="web-tabs">
+            <button class="web-tab active" data-webtab="applicants" onclick="selectWebTab('applicants')">应聘者列表（已保持滚动）</button>
+            <button class="web-tab" data-webtab="interviews" onclick="selectWebTab('interviews')">面试日程管理</button>
+            <button class="web-tab" data-webtab="talent" onclick="selectWebTab('talent')">人才库激活</button>
+          </div>
+          <span class="web-keepalive-note">● 常驻保活中 · 切换 AI 电话不刷新页签</span>
+        </div>
+        <div class="web-candidate-banner" id="webCandidateBanner" style="display:none;">
+          <span id="webCandidateBannerText">已定位候选人档案</span>
+          <div style="display:flex; gap:8px; align-items:center;">
+            <button class="btn-xs primary-text" onclick="switchDesktopSubView('phone')">返回 AI 电话</button>
+            <button class="btn-xs" onclick="document.getElementById('webCandidateBanner').style.display='none'">关闭</button>
+          </div>
+        </div>
+        <div class="beisen-web-canvas">
+          <div class="web-mock-sheet">
+            <div style="display:flex; justify-content:space-between; align-items:center;">
+              <div>
+                <div style="font-size:14px; font-weight:600;" id="webTabHeading">北森招聘云 · 应聘者管理（italent.cn 常驻分区）</div>
+                <div style="font-size:11.5px; color:var(--text-muted); margin-top:2px;">此区域模拟真实 Electron &lt;webview&gt; 后台保活，切回 AI 电话再切来时原页签与高亮状态完整保留。</div>
+              </div>
+              <button class="btn-sm" onclick="switchDesktopSubView('phone')">查看 AI 电话台账 →</button>
+            </div>
+            <table class="web-mock-table">
+              <thead><tr><th>候选人</th><th>申请单 applyId</th><th>应聘职位</th><th>当前阶段</th><th>最近 AI 外呼</th></tr></thead>
+              <tbody id="webMockTableBody"></tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
+      <!-- SUB-VIEW B: AI Phone Main Workbench -->
+      <section class="ai-phone-pane" id="aiPhonePane">
+        <!-- 44px Minimal Status & Action Bar -->
+        <div class="phone-status-bar">
+          <div class="status-bar-left">
+            <span class="window-pill open" id="complianceWindowPill">
+              <span class="dot-sm ok" id="complianceDot"></span>
+              <span id="complianceText">外呼时段内 · 09:00–21:00</span>
+            </span>
+            <div class="kpi-strip" id="desktopKpiStrip"></div>
+          </div>
+          <div class="status-bar-right">
+            <button class="btn-sm" id="btnRefreshLedger" title="纯只读同步北森外呼台账，绝不重拨">
+              <svg id="refreshLedgerIcon" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 12a9 9 0 0 0-9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/><path d="M3 12a9 9 0 0 0 9 9 9.75 9.75 0 0 0 6.74-2.74L21 16"/><path d="M16 16h5v5"/></svg>
+              <span>刷新台账</span>
+            </button>
+            <button class="btn-sm solid" id="btnOpenInitiate">
+              <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4"><path d="M12 5v14M5 12h14"/></svg>
+              <span>发起 AI 外呼</span>
+            </button>
+          </div>
+        </div>
+
+        <!-- Split Master-Detail Body -->
+        <div class="phone-split" id="desktopSplitBody">
+          <!-- Left Ledger Rail (328px) -->
+          <div class="ledger-rail">
+            <div class="rail-controls">
+              <div class="search-wrap">
+                <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/></svg>
+                <input class="search-input" id="desktopSearchInput" type="text" placeholder="搜索候选人姓名或职位…" />
+              </div>
+              <div class="filter-tabs" id="desktopFilterTabs">
+                <button class="filter-tab active" data-filter="all">全部</button>
+                <button class="filter-tab" data-filter="calling">进行中</button>
+                <button class="filter-tab" data-filter="connected">已接通</button>
+                <button class="filter-tab" data-filter="unreached">未接通</button>
+              </div>
+            </div>
+            <div class="ledger-list" id="desktopLedgerList"></div>
+          </div>
+
+          <!-- Right Editorial Reading Stage -->
+          <div class="detail-stage" id="desktopDetailStage"></div>
+        </div>
+      </section>
+
+      <!-- TWO-STAGE HITL INITIATE DRAWER (480px Slide-Over) -->
+      <div class="drawer-scrim hidden" id="initiateDrawer">
+        <div class="drawer-panel" role="dialog" aria-label="发起北森 AI 外呼">
+          <div class="drawer-head">
+            <div class="drawer-title">发起北森 AI 外呼</div>
+            <button class="btn-xs" id="btnCloseDrawer">关闭 Esc</button>
+          </div>
+          <div class="drawer-guardrail">
+            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>
+            <span>单次严格 1 人 · 仅限北森在档 <code class="mono">applyId</code> · 禁止裸号冷拨与批量群拨</span>
+          </div>
+          <div class="drawer-steps">
+            <div class="step-pill active" id="drawerStep1Pill"><span class="step-num">1</span><span>选场景与只读预检</span></div>
+            <span style="color:var(--border-strong);">→</span>
+            <div class="step-pill" id="drawerStep2Pill"><span class="step-num">2</span><span>中文确认卡与单次外呼</span></div>
+          </div>
+          <div class="drawer-body" id="drawerBody"></div>
+          <div class="drawer-foot" id="drawerFoot"></div>
+        </div>
+      </div>
+    </main>
+  </div>
+
+  <!-- ======================================================================
+       MOBILE FLUTTER VIEWPORT (Tab 2: 校准台 [12] | 知遇 | AI 电话 [2])
+       ====================================================================== -->
+  <div class="mobile-shell-wrap" id="mobileShellWrap">
+    <div class="phone-frame">
+      <div class="phone-screen" id="mobileScreen"></div>
+    </div>
+  </div>
+
+</div>
+
+<!-- ==========================================================================
+     COLLAPSIBLE PROTOTYPE DEMO CONTROLLER (Bottom-Right)
+     ========================================================================== -->
+<div class="demo-dock">
+  <div class="demo-panel hidden" id="demoPanel">
+    <div>
+      <div class="demo-sec-title">视口与主题（Gemini 正式定稿原型）</div>
+      <div class="demo-grid" id="demoViewportBtns">
+        <button class="demo-btn active" data-vp="desktop">桌面端</button>
+        <button class="demo-btn" data-vp="mobile">移动端 390px</button>
+        <button class="demo-btn" data-vp="mobile360">小屏 360px</button>
+        <button class="demo-btn" data-vp="split">双端同屏同步</button>
+        <button class="demo-btn" id="demoThemeBtn">切浅色主题</button>
+      </div>
+    </div>
+    <div>
+      <div class="demo-sec-title">桌面端核心场景一键切换</div>
+      <div class="demo-grid">
+        <button class="demo-btn" onclick="applyPreset('normal')">正常台账</button>
+        <button class="demo-btn" onclick="applyPreset('polling')">拨打中·模拟自动回读</button>
+        <button class="demo-btn" onclick="applyPreset('connected')">已接通·约面成功</button>
+        <button class="demo-btn" onclick="applyPreset('unreached')">未接通·待跟进</button>
+        <button class="demo-btn" onclick="applyPreset('unknown')">异常未知态(锁死)</button>
+        <button class="demo-btn" onclick="applyPreset('offhours')">非 09–21 禁拨时段</button>
+        <button class="demo-btn" onclick="applyPreset('drawer-confirm')">两段式确认卡</button>
+        <button class="demo-btn" onclick="applyPreset('drawer-mavens')">Mavens 二次追问</button>
+        <button class="demo-btn" onclick="applyPreset('expired')">北森登录态过期</button>
+        <button class="demo-btn" onclick="applyPreset('web')">北森网页保活</button>
+        <button class="demo-btn" onclick="applyPreset('empty')">桌面空态</button>
+      </div>
+    </div>
+    <div>
+      <div class="demo-sec-title">移动端核心场景一键切换</div>
+      <div class="demo-grid">
+        <button class="demo-btn" onclick="applyPreset('m-online')">手机·在线列表</button>
+        <button class="demo-btn" onclick="applyPreset('m-detail')">手机·外呼详情</button>
+        <button class="demo-btn" onclick="applyPreset('m-offline')">手机·电脑离线降级</button>
+        <button class="demo-btn" onclick="applyPreset('m-empty')">手机·空态</button>
+      </div>
+    </div>
+  </div>
+  <button class="demo-toggle" id="demoToggleBtn">
+    <span class="dot-sm ai"></span>
+    <span>演示控制台</span>
+    <span style="font-size:10px; color:var(--text-muted);" id="demoToggleCaret">▲</span>
+  </button>
+</div>
+
+<script>
+/* ==========================================================================
+   STATE & REALISTIC CHINESE HR DATA (Zero Lorem Ipsum, Synchronized Dual-End)
+   ========================================================================== */
+const INITIAL_CALLS = [
+  {
+    id: 'call-101',
+    applyId: 'BS-20261216-0842',
+    asyncTaskId: 'at_9f3c2a18e401',
+    operationId: 'op_beisen_20261216_0842_01',
+    name: '林致远',
+    phoneMasked: '157****2171',
+    jobTitle: '高级嵌入式软件工程师',
+    department: '研发二部 · 量子测控',
+    scenario: 'interview',
+    scenarioLabel: '自助约面',
+    status: 'calling',
+    calledAt: '今天 16:24',
+    elapsedSec: 74,
+    durationLabel: '通话中 · 01:14',
+    shortConclusion: '后台每 12s 纯只读轮询 AsyncTask',
+    interviewer: '陈明（研发二部）',
+    interviewType: '视频面试',
+    selectedSlot: null,
+    candidateSlots: ['12/18(周五) 14:30', '12/18(周五) 16:00', '12/21(周一) 10:00'],
+    cacheHit: false,
+    pushedToBeisenAt: null,
+    summaryParagraphs: [
+      '北森 AIRecruiter 正在与林致远进行自助约面语音沟通，预计 1–3 分钟内结束。',
+      '后台已开启纯只读轮询（间隔 12 秒，超时 10 分钟自动停止，绝不重拨）；挂断进入终态后 30 秒内将自动拉取通话摘要、刷新桌面与移动端台账，并推送 1 条去重结果卡到 @beisen 会话。'
+    ],
+    evidence: [],
+    takeaways: [
+      { k: '轮询策略', v: 'GetAsyncTaskListByCursor 纯只读（12s 间隔）' },
+      { k: '幂等保护', v: '0600 账本已锁定 · 绝不自动重试或重拨' }
+    ]
+  },
+  {
+    id: 'call-102',
+    applyId: 'BS-20261216-0839',
+    asyncTaskId: 'at_9f3c2a18e390',
+    operationId: 'op_beisen_20261216_0839_01',
+    name: '周予安',
+    phoneMasked: '139****6043',
+    jobTitle: '射频电路工程师',
+    department: '硬件工程中心',
+    scenario: 'activate',
+    scenarioLabel: '人才激活·白领',
+    templateName: '白领研发意向摸底（已启用）',
+    status: 'calling',
+    calledAt: '今天 16:26',
+    elapsedSec: 38,
+    durationLabel: '振铃/接通中 · 00:38',
+    shortConclusion: '正在执行白领研发意向摸底模板',
+    cacheHit: false,
+    pushedToBeisenAt: null,
+    summaryParagraphs: [
+      '已按租户启用模板「白领研发意向摸底」单次拨出，当前正等待北森返回终态回执。',
+      '如需提前查看，可等待自动回读或稍后点击右上角「刷新回读」（纯只读，不会触发二次外呼）。'
+    ],
+    evidence: [],
+    takeaways: [
+      { k: '使用模板', v: '白领研发意向摸底（租户已启用）' },
+      { k: '自动推送目标', v: '@beisen 会话 + 手机端实时同步' }
+    ]
+  },
+  {
+    id: 'call-103',
+    applyId: 'BS-20261215-7721',
+    asyncTaskId: 'at_8e1b09d4c210',
+    operationId: 'op_beisen_20261215_7721_01',
+    name: '陈思远',
+    phoneMasked: '186****9312',
+    jobTitle: '精密光学结构工程师',
+    department: '光学仪器事业部',
+    scenario: 'interview',
+    scenarioLabel: '自助约面',
+    status: 'connected',
+    calledAt: '今天 15:40',
+    durationLabel: '02:41',
+    shortConclusion: '已选 12/18(周五) 14:30 · 视频面',
+    interviewer: '陈明（光学结构组）',
+    interviewType: '视频面试（腾讯会议）',
+    selectedSlot: '12月18日 (周五) 14:30–15:30',
+    cacheHit: true,
+    pushedToBeisenAt: '今天 15:43',
+    summaryParagraphs: [
+      '候选人陈思远已接通并确认参加国仪量子「精密光学结构工程师」技术一面，最终在 3 个候选时段中选定 12 月 18 日（周五）14:30–15:30 的视频面试 [1]。',
+      '沟通过程中，候选人表示目前在职、平时白天在实验室不方便长时间外出，周五下午可安排安静会议室接入视频；同时主动确认了岗位核心工作地点为合肥高新区，对精密光机装调方向匹配度认可度高 [2]。',
+      'AI 建议：会议链接已按约面规则触发北森通知，建议面试官重点深挖其激光干涉仪光机热稳定性仿真项目，无需再次电话确认。'
+    ],
+    evidence: [
+      { id: 1, source: 'GetTaskHistoryV2 · 第 4 轮语音摘要', quote: '“周五下午两点半到三点半这个时间最合适，我可以提前借一间会议室视频面，周一上午要开项目例会不太方便。”' },
+      { id: 2, source: 'GetTaskHistoryV2 · 第 6 轮意向确认', quote: '“合肥高新区这边我完全可以接受，之前也在看精密仪器和光学结构相关的机会，麻烦把视频会议链接发我短信或邮箱。”' }
+    ],
+    takeaways: [
+      { k: '最终约面时段', v: '12月18日 (周五) 14:30–15:30（视频面）' },
+      { k: '核心关注点', v: '确认工作地点为合肥高新区，接受度高' },
+      { k: '下一步建议', v: '等待面试官按期接入，无需重复电联' }
+    ]
+  },
+  {
+    id: 'call-104',
+    applyId: 'BS-20261215-7690',
+    asyncTaskId: 'at_8e1b09d4c188',
+    operationId: 'op_beisen_20261215_7690_01',
+    name: '苏婉清',
+    phoneMasked: '158****4108',
+    jobTitle: '算法应用工程师（量子测控）',
+    department: '算法与软件中心',
+    scenario: 'activate',
+    scenarioLabel: '人才激活·白领',
+    templateName: '白领研发意向摸底（已启用）',
+    status: 'connected',
+    calledAt: '今天 14:15',
+    durationLabel: '03:18',
+    shortConclusion: '高意向 · 愿进一步聊技术方向',
+    intentionLevel: '高意向 · 可推进约面',
+    cacheHit: true,
+    pushedToBeisenAt: '今天 14:19',
+    summaryParagraphs: [
+      '候选人苏婉清对「算法应用工程师（量子测控）」岗位表现出明确看机会意向，目前处于年末评估新机会阶段，希望了解团队在信号滤波与实时控制系统中的算法落地场景 [1]。',
+      '薪资方面候选人期望在现有年包基础上上浮 15%–20%，并表示若业务负责人有时间，本周四晚间或周五全天均可安排 30 分钟初面沟通 [2]。'
+    ],
+    evidence: [
+      { id: 1, source: 'GetTaskHistoryV2 · 激活意向确认', quote: '“我对精密测量和量子测控的底层算法挺感兴趣的，最近也在看合肥和南京的研发岗位，可以发一份详细 JD 给我。”' },
+      { id: 2, source: 'GetTaskHistoryV2 · 薪资与时间反馈', quote: '“期望涨幅大概 15% 到 20%，如果用人经理方便，周四晚上 7 点后或者周五都可以先电话聊半小时。”' }
+    ],
+    takeaways: [
+      { k: '激活结论', v: '高意向 · 建议转入自助约面流程' },
+      { k: '薪资与时间窗口', v: '期望 +15%~20%；周四晚 / 周五全天可聊' }
+    ]
+  },
+  {
+    id: 'call-105',
+    applyId: 'BS-20261214-6912',
+    asyncTaskId: 'at_7d9a12b3a902',
+    operationId: 'op_beisen_20261214_6912_01',
+    name: '赵志强',
+    phoneMasked: '136****8254',
+    jobTitle: '精密装配技师',
+    department: '制造中心 · 精密产线',
+    scenario: 'activate',
+    scenarioLabel: '人才激活·蓝领',
+    templateName: '蓝领产线技能激活（已启用）',
+    status: 'connected',
+    calledAt: '昨天 17:30',
+    durationLabel: '01:56',
+    shortConclusion: '中等意向 · 关注班次与住宿配套',
+    intentionLevel: '中等意向 · 需人工补充福利答疑',
+    cacheHit: true,
+    pushedToBeisenAt: '昨天 17:33',
+    summaryParagraphs: [
+      '候选人具备 5 年高精度电镜与真空腔体装配经验，对国仪制造中心岗位有意向，重点咨询了是否需要两班倒以及园区员工宿舍申请条件 [1]。',
+      'AI 已记录其关切点并告知将由招聘专员进一步确认细节，建议 HR 在北森档案或微信跟进补充班次与住宿政策。'
+    ],
+    evidence: [
+      { id: 1, source: 'GetTaskHistoryV2 · 蓝领激活回读', quote: '“精密装配我干了五年没问题，主要想问下咱们是长白班还是倒班，外地过去的话宿舍怎么安排？”' }
+    ],
+    takeaways: [
+      { k: '激活结论', v: '中等意向 · 匹配真空装配经验' },
+      { k: '待回复疑问', v: '长白班/倒班安排及员工宿舍条件' }
+    ]
+  },
+  {
+    id: 'call-106',
+    applyId: 'BS-20261215-7544',
+    asyncTaskId: 'at_8e1b09d4c112',
+    operationId: 'op_beisen_20261215_7544_01',
+    name: '许明辉',
+    phoneMasked: '177****3509',
+    jobTitle: 'FPGA 逻辑设计工程师',
+    department: '电子系统部',
+    scenario: 'interview',
+    scenarioLabel: '自助约面',
+    status: 'unreached',
+    calledAt: '今天 11:20',
+    durationLabel: '00:00（振铃 42s）',
+    shortConclusion: '无人接听 · 未自动重拨，建议下午改约',
+    unreachedReason: '对方振铃 42 秒未接听（可能正在开会或实验室内）',
+    cacheHit: true,
+    pushedToBeisenAt: '今天 11:22',
+    summaryParagraphs: [
+      '本次 AI 约面外呼振铃 42 秒无人接听，系统严格遵循单次防重规则未进行任何自动重拨。',
+      '建议在下午 14:30 后通过「北森网页」确认候选人备注，或重新核对确认卡后发起 1 次跟进外呼。'
+    ],
+    evidence: [],
+    takeaways: [
+      { k: '未接通原因', v: '振铃 42s 无人接听' },
+      { k: '防重保障', v: '已自动推送未接通提醒至 @beisen · 0 自动重试' }
+    ]
+  },
+  {
+    id: 'call-107',
+    applyId: 'BS-20261215-7410',
+    asyncTaskId: 'at_pending_unknown',
+    operationId: 'op_beisen_20261215_7410_01',
+    name: '沈嘉豪',
+    phoneMasked: '135****1987',
+    jobTitle: '低温物理应用工程师',
+    department: '前沿科学应用部',
+    scenario: 'interview',
+    scenarioLabel: '自助约面',
+    status: 'unknown',
+    calledAt: '今天 10:05',
+    durationLabel: '待对账',
+    shortConclusion: '网络中断 · 已锁死防重，仅允许只读回读',
+    cacheHit: false,
+    pushedToBeisenAt: null,
+    summaryParagraphs: [
+      '本次外呼在原子写入 0600 幂等账本（phone-call-ledger/op_beisen_20261215_7410_01.json）并提交北森请求后，遭遇 SSE/网络断连，服务端是否已实际拨出尚待核实。',
+      '为杜绝对候选人造成重复骚扰，系统已永久锁定该请求并禁止自动重拨。请点击右上角「刷新回读」执行纯只读对账，确认北森远端任务状态。'
+    ],
+    evidence: [],
+    takeaways: [
+      { k: '安全状态', v: 'outcome_unknown · 0600 账本锁死防重' },
+      { k: '唯一允许操作', v: '点击「刷新回读」执行纯只读查询对账' }
+    ]
+  }
+];
+
+const BEISEN_SEARCH_POOL = [
+  { applyId: 'BS-20261216-0915', name: '张明', phoneMasked: '138****5120', jobTitle: '高级嵌入式软件工程师', stage: '用人部门初筛通过', interviewer: '陈明（研发二部）', slots: ['12/18(周五) 10:00', '12/18(周五) 14:30', '12/18(周五) 16:00', '12/21(周一) 10:30', '12/21(周一) 15:00'] },
+  { applyId: 'BS-20261216-0908', name: '陆知行', phoneMasked: '159****7402', jobTitle: '精密光学结构工程师', stage: '待约技术一面', interviewer: '林涛（光学仪器部）', slots: ['12/18(周五) 11:00', '12/19(周六) 10:00', '12/21(周一) 14:00'] },
+  { applyId: 'BS-20261216-0894', name: '韩叙', phoneMasked: '188****2219', jobTitle: '精密装配技师', stage: '人才库待激活', interviewer: '王磊（制造中心）', slots: ['12/18(周五) 13:30', '12/21(周一) 09:30'] }
+];
+
+const ACTIVATE_TEMPLATES = [
+  { id: 'tpl-white', name: '白领研发意向摸底模板', tag: '白领 · 已启用', preview: '“您好，这里是国仪量子招聘团队 AI 助手，看到您在嵌入式/光学研发方向有丰富经验，想占用 1 分钟确认您近期看机会意向与方便沟通的时段…”' },
+  { id: 'tpl-blue', name: '蓝领产线技能激活模板', tag: '蓝领 · 已启用', preview: '“您好，这里是国仪量子制造中心 AI 招聘助手，想向您介绍合肥高新区精密仪器装配技师岗位，请问您近期是否考虑在合肥发展？”' }
+];
+
+const state = {
+  theme: 'dark',
+  viewport: 'desktop', // desktop | mobile | mobile360 | split
+  desktopSubView: 'phone', // phone | web
+  webTab: 'applicants',
+  beisenExpired: false,
+  inComplianceWindow: true,
+  desktopEmpty: false,
+  mobileEmpty: false,
+  mobileOffline: false,
+  mobileSegment: 'phone', // calibration | zhiyu | phone
+  mobileTab: 2, // 0 chat, 2 recruiting hub
+  mobileDetailId: null,
+  mobileChatPrefill: null,
+  calls: INITIAL_CALLS.map(c => ({ ...c })),
+  selectedId: 'call-103',
+  desktopFilter: 'all',
+  desktopSearch: '',
+  mobileFilter: 'all',
+  activeCiteId: null,
+  traceExpanded: false,
+  // Drawer state
+  drawerOpen: false,
+  drawerStep: 1,
+  drawerScenario: 'interview', // interview | activate
+  drawerSearch: '',
+  drawerCand: BEISEN_SEARCH_POOL[0],
+  drawerSelectedSlots: ['12/18(周五) 14:30', '12/18(周五) 16:00', '12/21(周一) 10:30'],
+  drawerTemplateId: 'tpl-white',
+  drawerShowMavensAsk: false,
+  drawerMavensChoice: null,
+  drawerTokenSec: 300,
+  drawerTimerHandle: null
+};
+
+/* ==========================================================================
+   HELPERS & TOAST
+   ========================================================================== */
+function showToast(msg, tone = 'info') {
+  const stack = document.getElementById('toastStack');
+  const el = document.createElement('div');
+  el.className = 'toast-item';
+  const dotClass = tone === 'ok' ? 'ok' : tone === 'warn' ? 'warn' : 'ai';
+  el.innerHTML = `<span class="dot-sm ${dotClass}"></span><span>${escapeHtml(msg)}</span>`;
+  stack.appendChild(el);
+  setTimeout(() => { el.style.opacity = '0'; el.style.transition = 'opacity 0.25s'; setTimeout(() => el.remove(), 260); }, 3200);
+}
+
+function escapeHtml(str) {
+  return String(str ?? '').replace(/[&<>"']/g, m => ({ '&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;' }[m]));
+}
+
+function statusMeta(st) {
+  switch (st) {
+    case 'calling': return { label: '拨打中', cls: 'calling', dot: 'ai' };
+    case 'connected': return { label: '已接通', cls: 'connected', dot: 'ok' };
+    case 'unreached': return { label: '未接通', cls: 'unreached', dot: 'warn' };
+    case 'unknown': return { label: '待核实', cls: 'unknown', dot: 'warn' };
+    default: return { label: st, cls: 'scenario', dot: 'muted' };
+  }
+}
+
+function getCounts(list) {
+  return {
+    all: list.length,
+    calling: list.filter(c => c.status === 'calling').length,
+    connected: list.filter(c => c.status === 'connected').length,
+    unreached: list.filter(c => c.status === 'unreached' || c.status === 'unknown').length
+  };
+}
+
+function filterCalls(list, filter, search) {
+  const q = (search || '').trim().toLowerCase();
+  return list.filter(c => {
+    if (filter === 'calling' && c.status !== 'calling') return false;
+    if (filter === 'connected' && c.status !== 'connected') return false;
+    if (filter === 'unreached' && c.status !== 'unreached' && c.status !== 'unknown') return false;
+    if (q && !(c.name.toLowerCase().includes(q) || c.jobTitle.toLowerCase().includes(q) || c.applyId.toLowerCase().includes(q))) {
+      return false;
+    }
+    return true;
+  });
+}
+
+function renderSummaryWithCites(paragraphs, activeCiteId, clickHandlerName) {
+  return paragraphs.map(p => {
+    const html = escapeHtml(p).replace(/\[(\d+)\]/g, (_, n) => {
+      const active = String(activeCiteId) === String(n) ? 'active' : '';
+      return `<button type="button" class="cite-btn ${active}" onclick="${clickHandlerName}(${n})">[${n}]</button>`;
+    });
+    return `<p>${html}</p>`;
+  }).join('');
+}
+
+/* ==========================================================================
+   DESKTOP RENDERING
+   ========================================================================== */
+function renderDesktop() {
+  const activeCalls = state.desktopEmpty ? [] : state.calls;
+  const counts = getCounts(activeCalls);
+
+  // Rail badge & Segmented count
+  const railBadge = document.getElementById('railCallingBadge');
+  railBadge.textContent = counts.calling;
+  railBadge.style.display = counts.calling > 0 ? 'flex' : 'none';
+
+  const segCount = document.getElementById('segCallingCount');
+  segCount.innerHTML = counts.calling > 0 ? `<span class="pulse-dot"></span>${counts.calling}` : '0';
+  segCount.style.display = counts.calling > 0 ? 'inline-flex' : 'none';
+
+  // Beisen Top Bar status
+  const stateBadge = document.getElementById('beisenStateBadge');
+  const syncPill = document.getElementById('beisenSyncPill');
+  const syncDot = document.getElementById('beisenSyncDot');
+  const syncText = document.getElementById('beisenSyncText');
+  const expBanner = document.getElementById('beisenExpiredBanner');
+  if (state.beisenExpired) {
+    stateBadge.className = 'state-badge expired';
+    stateBadge.textContent = '登录已过期';
+    syncPill.className = 'sync-pill warn';
+    syncDot.className = 'dot-sm warn';
+    syncText.textContent = '会话已过期 · 请重新登录';
+    expBanner.style.display = 'flex';
+  } else {
+    stateBadge.className = 'state-badge online';
+    stateBadge.textContent = '已验明在线';
+    syncPill.className = 'sync-pill ok';
+    syncDot.className = 'dot-sm ok';
+    syncText.textContent = '已验明 · 朱鹏 · 16:28';
+    expBanner.style.display = 'none';
+  }
+
+  // Segment toggle & Webview-only chrome hiding
+  document.getElementById('segWebBtn').classList.toggle('active', state.desktopSubView === 'web');
+  document.getElementById('segPhoneBtn').classList.toggle('active', state.desktopSubView === 'phone');
+  document.getElementById('beisenWebPane').classList.toggle('hidden', state.desktopSubView !== 'web');
+  document.getElementById('aiPhonePane').classList.toggle('hidden', state.desktopSubView !== 'phone');
+  document.getElementById('webviewOnlyControls').style.display = state.desktopSubView === 'web' ? 'inline-flex' : 'none';
+
+  // Mock Beisen Web Table (keep-alive)
+  const webBody = document.getElementById('webMockTableBody');
+  const selCall = state.calls.find(c => c.id === state.selectedId);
+  webBody.innerHTML = state.calls.slice(0, 5).map(c => {
+    const sm = statusMeta(c.status);
+    const hl = selCall && selCall.id === c.id ? 'highlighted' : '';
+    return `<tr class="${hl}">
+      <td style="font-weight:600;">${escapeHtml(c.name)} <span class="mono" style="font-size:11px;color:var(--text-muted);font-weight:400;">${c.phoneMasked}</span></td>
+      <td class="mono" style="font-size:11.5px;color:var(--text-secondary);">${c.applyId}</td>
+      <td>${escapeHtml(c.jobTitle)}</td>
+      <td><span class="badge scenario">${c.scenarioLabel}</span></td>
+      <td><span class="badge ${sm.cls}">${sm.label}</span></td>
+    </tr>`;
+  }).join('');
+
+  // Compliance Window Pill & Initiate CTA
+  const winPill = document.getElementById('complianceWindowPill');
+  const winDot = document.getElementById('complianceDot');
+  const winText = document.getElementById('complianceText');
+  const btnInit = document.getElementById('btnOpenInitiate');
+  if (state.inComplianceWindow) {
+    winPill.className = 'window-pill open';
+    winDot.className = 'dot-sm ok';
+    winText.textContent = '外呼时段内 · 09:00–21:00';
+  } else {
+    winPill.className = 'window-pill closed';
+    winDot.className = 'dot-sm warn';
+    winText.textContent = '非外呼时段 · 21:00–09:00 禁拨';
+  }
+  btnInit.disabled = !state.inComplianceWindow || state.beisenExpired;
+  btnInit.title = !state.inComplianceWindow
+    ? '北京时间 21:00–09:00 禁止发起 AI 外呼'
+    : state.beisenExpired
+      ? '请先恢复北森登录态'
+      : '打开两段式 AI 外呼抽屉';
+
+  // Desktop KPI Strip
+  const kpiStrip = document.getElementById('desktopKpiStrip');
+  kpiStrip.innerHTML = `
+    <button class="kpi-chip ${state.desktopFilter === 'calling' ? 'active' : ''}" onclick="setDesktopFilter('calling')">进行中 <span class="kpi-num ai tabular">${counts.calling}</span></button>
+    <button class="kpi-chip ${state.desktopFilter === 'connected' ? 'active' : ''}" onclick="setDesktopFilter('connected')">已接通 <span class="kpi-num ok tabular">${counts.connected}</span></button>
+    <button class="kpi-chip ${state.desktopFilter === 'unreached' ? 'active' : ''}" onclick="setDesktopFilter('unreached')">未接通/待核实 <span class="kpi-num warn tabular">${counts.unreached}</span></button>
+  `;
+
+  // Filter tab highlight
+  document.querySelectorAll('#desktopFilterTabs .filter-tab').forEach(btn => {
+    btn.classList.toggle('active', btn.dataset.filter === state.desktopFilter);
+  });
+
+  // Empty State vs Split Workbench
+  const splitBody = document.getElementById('desktopSplitBody');
+  if (state.desktopEmpty) {
+    splitBody.innerHTML = `
+      <div class="empty-state">
+        <div class="empty-icon">
+          <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M22 16.92v3a2 2 0 0 1-2.18 2 19.79 19.79 0 0 1-8.63-3.07 19.5 19.5 0 0 1-6-6 19.79 19.79 0 0 1-3.07-8.67A2 2 0 0 1 4.11 2h3a2 2 0 0 1 2 1.72c.127.96.361 1.903.7 2.81a2 2 0 0 1-.45 2.11L8.09 9.91a16 16 0 0 0 6 6l1.27-1.27a2 2 0 0 1 2.11-.45c.907.339 1.85.573 2.81.7A2 2 0 0 1 22 16.92z"/></svg>
+        </div>
+        <div class="empty-title">暂无北森 AI 外呼记录</div>
+        <div class="empty-desc">支持北森自助约面与人才激活意向外呼。确定性只读预检后生成 5 分钟有效中文确认卡，挂断 30 秒内自动回读摘要并同步推送至 @beisen 与手机端。</div>
+        <div class="empty-steps">
+          <div class="empty-step">1. 搜索北森在档申请单</div>
+          <div class="empty-step">2. 核对中文确认卡（0 写入）</div>
+          <div class="empty-step">3. 挂断后自动回读 AI 摘要</div>
+        </div>
+        <button class="btn-sm solid" style="margin-top:6px;" onclick="openInitiateDrawer()">+ 发起首通 AI 外呼</button>
+      </div>
+    `;
+    return;
+  }
+
+  // Restore split DOM if previously replaced by empty state
+  if (!document.getElementById('desktopLedgerList')) {
+    splitBody.innerHTML = `
+      <div class="ledger-rail">
+        <div class="rail-controls">
+          <div class="search-wrap">
+            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/></svg>
+            <input class="search-input" id="desktopSearchInput" type="text" placeholder="搜索候选人姓名或职位…" value="${escapeHtml(state.desktopSearch)}" />
+          </div>
+          <div class="filter-tabs" id="desktopFilterTabs">
+            <button class="filter-tab" data-filter="all">全部</button>
+            <button class="filter-tab" data-filter="calling">进行中</button>
+            <button class="filter-tab" data-filter="connected">已接通</button>
+            <button class="filter-tab" data-filter="unreached">未接通</button>
+          </div>
+        </div>
+        <div class="ledger-list" id="desktopLedgerList"></div>
+      </div>
+      <div class="detail-stage" id="desktopDetailStage"></div>
+    `;
+    bindDesktopListControls();
+  }
+
+  // Render Left Ledger Rows
+  const filtered = filterCalls(activeCalls, state.desktopFilter, state.desktopSearch);
+  const listEl = document.getElementById('desktopLedgerList');
+  if (filtered.length === 0) {
+    listEl.innerHTML = `<div style="padding:36px 16px; text-align:center; color:var(--text-muted); font-size:12px;">无匹配的 AI 外呼记录<br/><button class="btn-xs" style="margin-top:10px;" onclick="resetDesktopFilters()">重置筛选</button></div>`;
+  } else {
+    if (!filtered.some(c => c.id === state.selectedId)) {
+      state.selectedId = filtered[0].id;
+    }
+    listEl.innerHTML = filtered.map(c => {
+      const sm = statusMeta(c.status);
+      const sel = c.id === state.selectedId ? 'selected' : '';
+      return `
+        <button class="call-row ${sel}" onclick="selectCall('${c.id}')">
+          <div class="row-l1">
+            <div class="row-name-wrap">
+              <span class="row-name">${escapeHtml(c.name)}</span>
+              <span class="row-phone mono tabular">${c.phoneMasked}</span>
+            </div>
+            <span class="badge ${sm.cls}">${c.status === 'calling' ? '<span class="pulse-dot"></span>' : ''}${sm.label}</span>
+          </div>
+          <div class="row-l2">
+            <span class="row-job">${escapeHtml(c.jobTitle)}</span>
+            <span class="badge scenario">${c.scenarioLabel}</span>
+          </div>
+          <div class="row-l3">
+            <span class="row-summary-line">${escapeHtml(c.shortConclusion)}</span>
+            <span class="row-time tabular">${c.calledAt.replace('今天 ', '')}</span>
+          </div>
+        </button>
+      `;
+    }).join('');
+  }
+
+  // Render Right Detail Stage
+  const detailEl = document.getElementById('desktopDetailStage');
+  const current = filtered.find(c => c.id === state.selectedId) || activeCalls[0];
+  if (!current) {
+    detailEl.innerHTML = `<div class="empty-state"><div class="empty-desc">请选择左侧任意一条外呼记录查看完整 AI 摘要</div></div>`;
+    return;
+  }
+  const sm = statusMeta(current.status);
+  const activeEv = current.evidence.find(e => e.id === state.activeCiteId);
+
+  let outcomeBlock = '';
+  if (current.status === 'connected' && current.scenario === 'interview') {
+    outcomeBlock = `
+      <div class="outcome-card connected">
+        <div class="outcome-top">
+          <div class="outcome-title">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="var(--status-success)" stroke-width="2.2"><path d="M22 11.08V12a10 10 0 1 1-5.93-9.14"/><polyline points="22 4 12 14.01 9 11.01"/></svg>
+            <span>自助约面已确认 · ${escapeHtml(current.selectedSlot)}</span>
+          </div>
+          <span class="badge connected">已推送至 @beisen · ${current.pushedToBeisenAt}</span>
+        </div>
+        <div class="outcome-grid">
+          <div><div class="meta-kv-label">选定面试时段</div><div class="meta-kv-val tabular">${escapeHtml(current.selectedSlot)}</div></div>
+          <div><div class="meta-kv-label">面试官与部门</div><div class="meta-kv-val">${escapeHtml(current.interviewer)}</div></div>
+          <div><div class="meta-kv-label">面试形式</div><div class="meta-kv-val">${escapeHtml(current.interviewType)}</div></div>
+          <div><div class="meta-kv-label">通话时长</div><div class="meta-kv-val tabular">${current.durationLabel}</div></div>
+        </div>
+      </div>`;
+  } else if (current.status === 'connected' && current.scenario === 'activate') {
+    outcomeBlock = `
+      <div class="outcome-card connected">
+        <div class="outcome-top">
+          <div class="outcome-title">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="var(--status-success)" stroke-width="2.2"><path d="M22 11.08V12a10 10 0 1 1-5.93-9.14"/><polyline points="22 4 12 14.01 9 11.01"/></svg>
+            <span>人才激活结论 · ${escapeHtml(current.intentionLevel)}</span>
+          </div>
+          <span class="badge connected">已推送至 @beisen · ${current.pushedToBeisenAt}</span>
+        </div>
+        <div class="outcome-grid">
+          <div><div class="meta-kv-label">外呼模板</div><div class="meta-kv-val">${escapeHtml(current.templateName)}</div></div>
+          <div><div class="meta-kv-label">通话时长</div><div class="meta-kv-val tabular">${current.durationLabel}</div></div>
+          <div><div class="meta-kv-label">拨打时间</div><div class="meta-kv-val tabular">${current.calledAt}</div></div>
+        </div>
+      </div>`;
+  } else if (current.status === 'calling') {
+    outcomeBlock = `
+      <div class="outcome-card calling">
+        <div class="outcome-top">
+          <div class="outcome-title">
+            <span class="pulse-dot"></span>
+            <span>AIRecruiter 外呼进行中 · 后台纯只读轮询 AsyncTask（绝不重拨）</span>
+          </div>
+          <button class="btn-xs primary-text" onclick="simulateCallCompletion('${current.id}')">模拟挂断并自动回读 →</button>
+        </div>
+        <div class="outcome-grid">
+          <div><div class="meta-kv-label">已进行时长</div><div class="meta-kv-val tabular">${current.durationLabel}</div></div>
+          <div><div class="meta-kv-label">轮询周期 / 上限</div><div class="meta-kv-val tabular">12s 间隔 · 10 分钟熔断</div></div>
+          <div><div class="meta-kv-label">终态联动</div><div class="meta-kv-val">30s 内自动回读并推 @beisen</div></div>
+        </div>
+      </div>`;
+  } else if (current.status === 'unreached') {
+    outcomeBlock = `
+      <div class="outcome-card unreached">
+        <div class="outcome-top">
+          <div class="outcome-title">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="var(--status-warning)" stroke-width="2.2"><circle cx="12" cy="12" r="10"/><line x1="12" y1="8" x2="12" y2="12"/><line x1="12" y1="16" x2="12.01" y2="16"/></svg>
+            <span>未接通待跟进 · ${escapeHtml(current.unreachedReason || '对方未接听')}</span>
+          </div>
+          <span class="badge unreached">0 自动重拨</span>
+        </div>
+        <div class="outcome-grid">
+          <div><div class="meta-kv-label">拨打时间</div><div class="meta-kv-val tabular">${current.calledAt}</div></div>
+          <div><div class="meta-kv-label">振铃时长</div><div class="meta-kv-val tabular">${current.durationLabel}</div></div>
+          <div><div class="meta-kv-label">@beisen 推送</div><div class="meta-kv-val">已送达（${current.pushedToBeisenAt}）</div></div>
+        </div>
+      </div>`;
+  } else if (current.status === 'unknown') {
+    outcomeBlock = `
+      <div class="outcome-card unknown">
+        <div class="outcome-top">
+          <div class="outcome-title">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="var(--status-danger)" stroke-width="2.2"><path d="M10.29 3.86L1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"/><line x1="12" y1="9" x2="12" y2="13"/><line x1="12" y1="17" x2="12.01" y2="17"/></svg>
+            <span>外呼结果未知（outcome_unknown）· 幂等防重已锁死</span>
+          </div>
+          <span class="badge unknown">严禁自动重拨</span>
+        </div>
+        <div style="font-size:12px; color:var(--text-secondary); line-height:1.55;">
+          已落盘 <code class="mono">0600</code> 防重账本（<code class="mono">${current.operationId}</code>），请点击右上角「刷新回读」执行纯只读对账。
+        </div>
+      </div>`;
+  }
+
+  detailEl.innerHTML = `
+    <div class="detail-scroll">
+      <div class="detail-inner">
+        <div class="detail-header">
+          <div>
+            <div class="detail-id-line">
+              <span class="detail-name">${escapeHtml(current.name)}</span>
+              <span class="mono tabular" style="font-size:13px; color:var(--text-muted);">${current.phoneMasked}</span>
+              <span class="badge ${sm.cls}">${current.status === 'calling' ? '<span class="pulse-dot"></span>' : ''}${sm.label}</span>
+              <span class="badge scenario">${current.scenarioLabel}</span>
+            </div>
+            <div class="detail-meta">
+              <span>${escapeHtml(current.jobTitle)}</span>
+              <span>·</span>
+              <span>${escapeHtml(current.department)}</span>
+              <span>·</span>
+              <span class="mono" style="font-size:11px; color:var(--text-muted);">applyId: ${current.applyId}</span>
+            </div>
+          </div>
+          <div class="detail-actions">
+            <button class="btn-sm" onclick="readbackSingleCall('${current.id}')" title="纯只读回读历史缓存或单次 viewResultPrompt，绝不重拨">
+              <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 12a9 9 0 0 0-9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/><path d="M3 12a9 9 0 0 0 9 9 9.75 9.75 0 0 0 6.74-2.74L21 16"/><path d="M16 16h5v5"/></svg>
+              <span>刷新回读</span>
+            </button>
+            <button class="btn-sm" onclick="openCandidateInBeisenWeb('${current.id}')">
+              <span>去北森看档案</span>
+              <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M7 17L17 7M7 7h10v10"/></svg>
+            </button>
+          </div>
+        </div>
+
+        ${outcomeBlock}
+
+        <div class="summary-section">
+          <div class="section-head">
+            <div class="section-title">
+              <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="var(--accent-ai)" stroke-width="2"><path d="M12 2L15.09 8.26L22 9.27L17 14.14L18.18 21.02L12 17.77L5.82 21.02L7 14.14L2 9.27L8.91 8.26L12 2Z"/></svg>
+              <span>AI 通话完整摘要</span>
+              ${current.evidence.length ? '<span style="font-weight:400; text-transform:none; color:var(--text-muted);">（点击 [1] 查看北森原文摘录）</span>' : ''}
+            </div>
+            <span class="cache-tag">${current.cacheHit ? '命中 GetTaskHistoryV2 缓存 · 0 写入' : '纯只读回读通道 · 0 重拨'}</span>
+          </div>
+          <div class="summary-prose">
+            ${renderSummaryWithCites(current.summaryParagraphs, state.activeCiteId, 'toggleCitation')}
+          </div>
+          ${activeEv ? `
+            <div class="evidence-drawer">
+              <div class="evidence-head">
+                <span>[${activeEv.id}] 原文溯源 · ${escapeHtml(activeEv.source)}</span>
+                <button class="btn-xs" onclick="toggleCitation(${activeEv.id})">收起</button>
+              </div>
+              <div>${escapeHtml(activeEv.quote)}</div>
+            </div>` : ''}
+          <div class="takeaways-list">
+            ${current.takeaways.map(t => `<div class="takeaway-item"><div class="takeaway-k">${escapeHtml(t.k)}</div><div class="takeaway-v">${escapeHtml(t.v)}</div></div>`).join('')}
+          </div>
+        </div>
+
+        <div class="trace-box">
+          <button class="trace-toggle" onclick="toggleTraceBox()">
+            <span>只读回读与安全防重轨迹（0 重试 · 脱敏保护）</span>
+            <span>${state.traceExpanded ? '收起 ▲' : '展开详情 ▼'}</span>
+          </button>
+          <div class="trace-body ${state.traceExpanded ? '' : 'hidden'}">
+            <div><span style="color:var(--text-muted);">AsyncTaskId：</span><span class="mono">${current.asyncTaskId}</span></div>
+            <div><span style="color:var(--text-muted);">幂等账本 operationId：</span><span class="mono">${current.operationId}</span></div>
+            <div><span style="color:var(--text-muted);">历史缓存命中：</span>${current.cacheHit ? 'GetTaskHistoryV2 命中（0 Mavens 写入）' : '实时纯只读轮询中'}</div>
+            <div><span style="color:var(--text-muted);">累计拨打次数：</span>严格 1 次（绝不自动重试）</div>
+            <div><span style="color:var(--text-muted);">@beisen 推送状态：</span>${current.pushedToBeisenAt ? `已去重推送（${current.pushedToBeisenAt}）` : '待终态自动推送'}</div>
+            <div><span style="color:var(--text-muted);">权限隔离范围：</span>仅 Owner Peer / @beisen / @zp</div>
+          </div>
+        </div>
+      </div>
+    </div>
+  `;
+}
+
+/* ==========================================================================
+   DESKTOP TWO-STAGE HITL DRAWER RENDERING
+   ========================================================================== */
+function renderDrawer() {
+  const scrim = document.getElementById('initiateDrawer');
+  scrim.classList.toggle('hidden', !state.drawerOpen);
+  if (!state.drawerOpen) return;
+
+  const s1 = document.getElementById('drawerStep1Pill');
+  const s2 = document.getElementById('drawerStep2Pill');
+  s1.className = 'step-pill ' + (state.drawerStep === 1 ? 'active' : 'done');
+  s2.className = 'step-pill ' + (state.drawerStep === 2 ? 'active' : '');
+
+  const body = document.getElementById('drawerBody');
+  const foot = document.getElementById('drawerFoot');
+
+  if (state.drawerStep === 1) {
+    const q = state.drawerSearch.trim();
+    const isBarePhone = /^1\d{10}$/.test(q);
+    const matches = isBarePhone
+      ? []
+      : BEISEN_SEARCH_POOL.filter(c => !q || c.name.includes(q) || c.jobTitle.includes(q) || c.applyId.toLowerCase().includes(q.toLowerCase()));
+
+    const cand = state.drawerCand;
+    const tpl = ACTIVATE_TEMPLATES.find(t => t.id === state.drawerTemplateId) || ACTIVATE_TEMPLATES[0];
+    const existingActiveCall = cand ? findActiveCallByApplyId(cand.applyId) : null;
+
+    body.innerHTML = `
+      <div class="field-group">
+        <div class="field-label"><span>外呼场景</span><span class="field-hint">自动加载租户已启用配置</span></div>
+        <div class="scenario-switch">
+          <button class="scenario-card ${state.drawerScenario === 'interview' ? 'active' : ''}" onclick="setDrawerScenario('interview')">
+            <div class="sc-title">自助约面外呼</div>
+            <div class="sc-sub">自动带出面试官与未来可选时段</div>
+          </button>
+          <button class="scenario-card ${state.drawerScenario === 'activate' ? 'active' : ''}" onclick="setDrawerScenario('activate')">
+            <div class="sc-title">人才激活意向外呼</div>
+            <div class="sc-sub">复用租户白领 / 蓝领启用模板</div>
+          </button>
+        </div>
+      </div>
+
+      <div class="field-group">
+        <div class="field-label"><span>锁定北森候选人申请单（单选）</span><span class="field-hint">零手填 GUID · 禁裸号</span></div>
+        <div class="search-wrap">
+          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/></svg>
+          <input class="search-input" id="drawerSearchInput" type="text" value="${escapeHtml(state.drawerSearch)}" placeholder="输入候选人姓名/职位（试试输入 11 位手机号测试拦截）…" />
+        </div>
+        ${isBarePhone ? `
+          <div class="guard-alert">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" style="flex-shrink:0;margin-top:1px;"><circle cx="12" cy="12" r="10"/><line x1="12" y1="8" x2="12" y2="12"/><line x1="12" y1="16" x2="12.01" y2="16"/></svg>
+            <div><strong>安全红线已拦截裸手机号</strong>：北森 AI 电话不支持无档案裸号冷拨，请改按候选人姓名搜索并锁定唯一北森 <code class="mono">applyId</code>。</div>
+          </div>` : `
+          <div class="cand-results">
+            ${matches.map(c => {
+              const dup = findActiveCallByApplyId(c.applyId);
+              return `
+              <button class="cand-opt ${cand && cand.applyId === c.applyId ? 'selected' : ''}" onclick="selectDrawerCand('${c.applyId}')">
+                <div>
+                  <div style="font-size:12.5px; font-weight:600; color:var(--text-primary);">${escapeHtml(c.name)} <span class="mono" style="font-size:11px; color:var(--text-muted); font-weight:400;">${c.phoneMasked}</span></div>
+                  <div style="font-size:11px; color:var(--text-secondary); margin-top:2px;">${escapeHtml(c.jobTitle)} · ${escapeHtml(c.stage)}</div>
+                </div>
+                <div style="display:flex; flex-direction:column; align-items:flex-end; gap:2px;">
+                  <span class="mono" style="font-size:10.5px; color:var(--text-muted);">${c.applyId}</span>
+                  ${dup ? `<span class="badge ${dup.status === 'unknown' ? 'unknown' : 'calling'}">${dup.status === 'unknown' ? '已有待核实任务' : '拨打中 · 防重锁'}</span>` : ''}
+                </div>
+              </button>`;
+            }).join('') || `<div style="padding:12px; font-size:12px; color:var(--text-muted); text-align:center;">未找到匹配北森申请单</div>`}
+          </div>`}
+      </div>
+
+      ${existingActiveCall ? `
+        <div class="guard-alert">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" style="flex-shrink:0;margin-top:1px;"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>
+          <div style="flex:1;">
+            <div><strong>单人防重护栏已拦截</strong>：申请单 <code class="mono">${cand.applyId}</code> 当前已有${existingActiveCall.status === 'unknown' ? '结果未知（outcome_unknown）' : '正在拨打中'}的外呼任务，禁止重复发起。</div>
+            <button class="btn-xs primary-text" style="margin-top:6px;" onclick="locateExistingCall('${existingActiveCall.id}')">定位原任务并执行只读核实 →</button>
+          </div>
+        </div>` : ''}
+
+      ${cand ? `
+      <div class="precheck-box">
+        <div style="display:flex; align-items:center; justify-content:space-between;">
+          <span style="font-size:12px; font-weight:600; color:var(--text-primary);">确定性只读预检结果</span>
+          <span class="badge connected">0 写入预检通过 · 280ms</span>
+        </div>
+        ${state.drawerScenario === 'interview' ? `
+          <div style="font-size:12px; color:var(--text-secondary);">关联职位：<strong style="color:var(--text-primary);">${escapeHtml(cand.jobTitle)}</strong> · 面试官：<strong style="color:var(--text-primary);">${escapeHtml(cand.interviewer)}</strong></div>
+          <div>
+            <div style="font-size:11.5px; color:var(--text-muted); margin-bottom:6px;">自动读取未来可选面试时段（已选 <strong class="tabular" style="color:var(--accent-ai);">${state.drawerSelectedSlots.length}</strong> / 15）：</div>
+            <div class="slot-grid">
+              ${cand.slots.map(s => `
+                <button class="slot-chip ${state.drawerSelectedSlots.includes(s) ? 'selected' : ''}" onclick="toggleDrawerSlot('${s}')">${s}</button>
+              `).join('')}
+            </div>
+          </div>
+        ` : `
+          <div style="display:flex; flex-direction:column; gap:7px;">
+            ${ACTIVATE_TEMPLATES.map(t => `
+              <button class="tpl-opt ${state.drawerTemplateId === t.id ? 'selected' : ''}" onclick="selectDrawerTemplate('${t.id}')">
+                <div style="display:flex; justify-content:space-between; align-items:center;">
+                  <span style="font-size:12.5px; font-weight:600; color:var(--text-primary);">${escapeHtml(t.name)}</span>
+                  <span class="badge scenario">${t.tag}</span>
+                </div>
+                <div style="font-size:11px; color:var(--text-secondary); margin-top:4px; line-height:1.5;">${escapeHtml(t.preview)}</div>
+              </button>
+            `).join('')}
+          </div>
+        `}
+      </div>` : ''}
+
+      ${!state.inComplianceWindow ? `
+        <div class="guard-alert">
+          <div><strong>非合规外呼时段（当前模拟 21:30）</strong>：系统仅允许在北京时间 09:00–21:00 拨出，当前已禁用外呼。</div>
+        </div>` : ''}
+    `;
+
+    const canProceed = cand && !existingActiveCall && state.inComplianceWindow && !state.beisenExpired &&
+      (state.drawerScenario === 'activate' || state.drawerSelectedSlots.length > 0);
+    foot.innerHTML = `
+      <span style="font-size:11px; color:var(--text-muted);">第一步绝不触发任何拨号写入</span>
+      <div style="display:flex; gap:8px;">
+        <button class="btn-sm" onclick="closeInitiateDrawer()">取消</button>
+        <button class="btn-sm solid" ${canProceed ? '' : 'disabled'} onclick="goDrawerStep2()">生成确认卡（0 写入）→</button>
+      </div>
+    `;
+
+    const inp = document.getElementById('drawerSearchInput');
+    if (inp) {
+      inp.addEventListener('input', e => {
+        state.drawerSearch = e.target.value;
+        const pos = inp.selectionStart;
+        renderDrawer();
+        const nextInp = document.getElementById('drawerSearchInput');
+        if (nextInp) { nextInp.focus(); nextInp.setSelectionRange(pos, pos); }
+      });
+    }
+  } else {
+    // STEP 2: Two-stage Chinese Confirmation Card + 5m confirmToken + Mavens Secondary Ask
+    const cand = state.drawerCand;
+    const tpl = ACTIVATE_TEMPLATES.find(t => t.id === state.drawerTemplateId) || ACTIVATE_TEMPLATES[0];
+    const mm = String(Math.floor(state.drawerTokenSec / 60)).padStart(2, '0');
+    const ss = String(state.drawerTokenSec % 60).padStart(2, '0');
+    const tokenExpired = state.drawerTokenSec <= 0;
+
+    body.innerHTML = `
+      <div class="confirm-card">
+        <div class="confirm-card-head">
+          <span style="font-size:12.5px; font-weight:700; color:var(--text-primary);">中文外呼确认卡（0 写入预览）</span>
+          <span class="token-timer tabular ${tokenExpired ? 'expired' : ''}" id="drawerTokenBadge">
+            ${tokenExpired ? 'confirmToken 已过期' : `有效期 ${mm}:${ss}`}
+          </span>
+        </div>
+        <div class="confirm-rows">
+          <div class="confirm-row"><span class="confirm-k">候选人</span><span class="confirm-v">${escapeHtml(cand.name)}（<span class="mono">${cand.phoneMasked}</span>）</span></div>
+          <div class="confirm-row"><span class="confirm-k">唯一申请单</span><span class="confirm-v mono">${cand.applyId}</span></div>
+          <div class="confirm-row"><span class="confirm-k">外呼场景</span><span class="confirm-v">${state.drawerScenario === 'interview' ? '自助约面外呼' : '人才激活意向外呼'}</span></div>
+          <div class="confirm-row"><span class="confirm-k">关联职位</span><span class="confirm-v">${escapeHtml(cand.jobTitle)}</span></div>
+          ${state.drawerScenario === 'interview' ? `
+            <div class="confirm-row"><span class="confirm-k">面试官</span><span class="confirm-v">${escapeHtml(cand.interviewer)}</span></div>
+            <div class="confirm-row"><span class="confirm-k">提供时段（${state.drawerSelectedSlots.length} 个）</span><span class="confirm-v">${state.drawerSelectedSlots.join('、')}</span></div>
+          ` : `
+            <div class="confirm-row"><span class="confirm-k">启用模板</span><span class="confirm-v">${escapeHtml(tpl.name)}</span></div>
+          `}
+          <div class="confirm-row"><span class="confirm-k">合规时段校验</span><span class="confirm-v" style="color:var(--status-success);">通过 · Asia/Shanghai 09:00–21:00</span></div>
+          <div class="confirm-row"><span class="confirm-k">防重幂等锁</span><span class="confirm-v mono" style="font-size:11px;">0600 wx · op_20261216_new</span></div>
+        </div>
+      </div>
+
+      ${state.drawerShowMavensAsk ? `
+        <div class="mavens-ask-card">
+          <div class="mavens-ask-head">
+            <span>北森 Mavens 二次确认透传（严禁 AI 自动代答）</span>
+            <span class="badge unreached">ask_user_question</span>
+          </div>
+          <div class="mavens-ask-body">
+            检测到候选人 <strong>${escapeHtml(cand.name)}</strong> 近 7 天内已有 1 条短信面试邀约记录，北森服务端询问：是否仍继续对其发起本次 AI 语音电话外呼？
+          </div>
+          <div class="mavens-ask-actions">
+            <button class="btn-sm accent" style="flex:1; justify-content:center;" onclick="executeFinalCall(true)">人工确认：继续发起外呼</button>
+            <button class="btn-sm" style="flex:1; justify-content:center;" onclick="closeInitiateDrawer(); showToast('已按人工选择取消本次外呼（0 拨打）', 'info')">人工取消本次外呼</button>
+          </div>
+        </div>
+      ` : `
+        <div style="display:flex; align-items:center; justify-content:space-between; padding:9px 12px; border-radius:8px; background:var(--bg-subtle); border:1px solid var(--border-subtle); font-size:11.5px; color:var(--text-secondary);">
+          <span>测试北森服务端返回二次追问透传：</span>
+          <button class="btn-xs primary-text" onclick="state.drawerShowMavensAsk = true; renderDrawer();">模拟 Mavens 追问</button>
+        </div>
+      `}
+
+      <div style="font-size:11.5px; color:var(--text-muted); line-height:1.6;">
+        显式点击「确认外呼」后将原子预写 <code class="mono">0600</code> 防重账本并单次拨出，拨出后后台每 12 秒纯只读轮询并在挂断 30 秒内自动回读推送至 <code class="mono">@beisen</code> 与移动端。
+      </div>
+    `;
+
+    foot.innerHTML = `
+      <button class="btn-sm" onclick="state.drawerStep = 1; state.drawerShowMavensAsk = false; stopDrawerTimer(); renderDrawer();">← 返回修改</button>
+      <div style="display:flex; gap:8px;">
+        <button class="btn-sm" onclick="closeInitiateDrawer()">取消</button>
+        ${!state.drawerShowMavensAsk ? `<button class="btn-sm solid" ${tokenExpired ? 'disabled' : ''} onclick="executeFinalCall(false)">确认外呼（单次拨出）</button>` : ''}
+      </div>
+    `;
+  }
+}
+
+/* ==========================================================================
+   MOBILE FLUTTER RENDERING (RecruitingHubTab 3-Segment + Detail + Offline)
+   ========================================================================== */
+function renderMobile() {
+  const screen = document.getElementById('mobileScreen');
+  const activeCalls = state.mobileEmpty ? [] : state.calls;
+  const counts = getCounts(activeCalls);
+
+  // Mobile Chat Handoff View (Tab 0 @beisen with prefilled context)
+  if (state.mobileTab === 0 && state.mobileChatPrefill) {
+    const p = state.mobileChatPrefill;
+    screen.innerHTML = `
+      <div class="ios-status-bar"><span>16:29</span><span>5G · 92%</span></div>
+      <div class="m-detail-topbar">
+        <button class="m-back-btn" onclick="state.mobileTab = 2; state.mobileChatPrefill = null; renderMobile();">‹ 返回 AI 电话</button>
+        <span style="font-size:15px; font-weight:600;">@beisen 招聘助手</span>
+        <span style="width:68px;"></span>
+      </div>
+      <div class="m-body" style="justify-content:flex-end;">
+        <div style="font-size:11px; color:var(--m-on-surface-variant); text-align:center; margin-bottom:6px;">已自动带入外呼上下文 · 由 Bot 生成两段式确认卡防小屏误触</div>
+        <div class="m-chat-bubble">
+          <strong>已预填跟进消息：</strong><br/>
+          请帮我跟进候选人 <strong>${escapeHtml(p.name)}</strong>（${p.phoneMasked}，${escapeHtml(p.jobTitle)}，applyId: ${p.applyId}）。上次外呼结果：${escapeHtml(p.shortConclusion)}。请先只读预检并生成中文确认卡。
+        </div>
+        <div class="m-card" style="margin-top:8px;">
+          <div style="font-size:12px; font-weight:600; color:var(--m-brand);">@beisen · 待发送预览</div>
+          <div style="font-size:12.5px; color:var(--m-on-surface-variant); line-height:1.5;">发送后 @beisen 将走确定性只读预检并弹出两段式中文确认卡，绝不在手机端无确认直接拨号。</div>
+          <button class="m-btn primary" onclick="showToast('已发送至 @beisen，正在生成中文确认卡', 'ok')">发送给 @beisen 预检</button>
+        </div>
+      </div>
+    `;
+    return;
+  }
+
+  // Mobile Pushed Detail Page (Hides bottom 5-tab bar)
+  if (state.mobileDetailId) {
+    const c = state.calls.find(x => x.id === state.mobileDetailId) || state.calls[0];
+    const sm = statusMeta(c.status);
+    const activeEv = c.evidence.find(e => e.id === state.activeCiteId);
+    screen.innerHTML = `
+      <div class="ios-status-bar"><span>16:29</span><span>5G · 92%</span></div>
+      <div class="m-detail-topbar">
+        <button class="m-back-btn" onclick="state.mobileDetailId = null; renderMobile();">‹ 返回</button>
+        <span style="font-size:15px; font-weight:600;">外呼详情</span>
+        <span class="badge ${sm.cls}">${sm.label}</span>
+      </div>
+      <div class="m-body">
+        <div class="m-card">
+          <div style="display:flex; justify-content:space-between; align-items:baseline;">
+            <span style="font-size:17px; font-weight:700;">${escapeHtml(c.name)}</span>
+            <span class="mono tabular" style="font-size:12px; color:var(--m-on-surface-variant);">${c.phoneMasked}</span>
+          </div>
+          <div style="font-size:13px; color:var(--m-on-surface-variant);">${escapeHtml(c.jobTitle)} · ${c.scenarioLabel}</div>
+          <div style="display:flex; gap:12px; font-size:11.5px; color:var(--m-outline); padding-top:4px; border-top:0.5px solid var(--m-outline-variant);">
+            <span>拨打：${c.calledAt}</span>
+            <span>时长：${c.durationLabel}</span>
+          </div>
+        </div>
+
+        ${c.selectedSlot ? `
+          <div class="m-card" style="background:var(--m-success-bg);">
+            <div style="font-size:11.5px; font-weight:600; color:var(--m-success);">已确认面试时段</div>
+            <div style="font-size:15px; font-weight:700; color:var(--m-on-surface);">${escapeHtml(c.selectedSlot)}</div>
+            <div style="font-size:12px; color:var(--m-on-surface-variant);">${escapeHtml(c.interviewer)} · ${escapeHtml(c.interviewType)}</div>
+          </div>` : `
+          <div class="m-card" style="background:${c.status === 'calling' ? 'var(--m-primary-container)' : c.status === 'unknown' ? 'var(--m-error-bg)' : 'var(--m-warning-bg)'};">
+            <div style="font-size:12px; font-weight:700; color:${c.status === 'calling' ? 'var(--m-on-primary-container)' : c.status === 'unknown' ? 'var(--m-error)' : 'var(--m-warning)'};">${escapeHtml(c.shortConclusion)}</div>
+            <div style="font-size:11.5px; color:var(--m-on-surface-variant);">${c.status === 'calling' ? '后台每 12 秒纯只读轮询，挂断后自动刷新摘要。' : c.status === 'unknown' ? '幂等锁已生效，严禁重拨；仅可执行只读回读对账。' : '严格遵守单次外呼策略，0 自动重试。'}</div>
+          </div>`}
+
+        <div class="m-card">
+          <div style="display:flex; justify-content:space-between; align-items:center;">
+            <span style="font-size:12px; font-weight:700; color:var(--m-on-surface-variant);">AI 通话完整摘要</span>
+            <span style="font-size:10.5px; color:var(--m-outline);">${c.cacheHit ? '已缓存 · 0 写入' : '纯只读'}</span>
+          </div>
+          <div class="m-summary-text">${renderSummaryWithCites(c.summaryParagraphs, state.activeCiteId, 'toggleCitation')}</div>
+          ${activeEv ? `
+            <div style="padding:10px; border-radius:10px; background:var(--m-primary-container); color:var(--m-on-primary-container); font-size:12px; line-height:1.55;">
+              <div style="font-weight:700; margin-bottom:3px;">[${activeEv.id}] ${escapeHtml(activeEv.source)}</div>
+              <div>${escapeHtml(activeEv.quote)}</div>
+            </div>` : ''}
+        </div>
+      </div>
+      <div class="m-detail-dock">
+        <button class="m-btn secondary" onclick="readbackSingleCall('${c.id}')">刷新回读</button>
+        <button class="m-btn primary" onclick="jumpToBeisenFollowup('${c.id}')">去 @beisen 跟进</button>
+      </div>
+    `;
+    return;
+  }
+
+  // Mobile Hub View (40px 3-Segment Top Bar + Body + Bottom 5 Tabs)
+  let hubBodyHtml = '';
+  if (state.mobileSegment === 'zhiyu') {
+    hubBodyHtml = `
+      <div class="m-body">
+        <div class="m-card" style="background:var(--m-success-bg);">
+          <div style="font-size:13px; font-weight:700; color:var(--m-success);">● 知遇移动工作台 · 24×7 公网直连正常</div>
+          <div style="font-size:12px; color:var(--m-on-surface-variant); line-height:1.5;">
+            ${state.mobileOffline ? '当前配对电脑已离线，但「知遇」独立于电脑连接，您仍可 24×7 正常查看已推简历与面试进度。' : '与「校准台」「AI 电话」共享 40px 顶栏三段切换，状态保活不刷新。'}
+          </div>
+        </div>
+        <div class="m-group">
+          <div class="m-call-item">
+            <div style="font-size:14px; font-weight:600;">批次 #20261216-01 · 高级嵌入式工程师</div>
+            <div style="font-size:12px; color:var(--m-on-surface-variant);">已推送 4 位候选人 · 面试官待筛选 2 位</div>
+          </div>
+          <div class="m-call-item">
+            <div style="font-size:14px; font-weight:600;">批次 #20261215-03 · 精密光学结构工程师</div>
+            <div style="font-size:12px; color:var(--m-on-surface-variant);">陈思远已通过初筛 · AI 电话已约 12/18 14:30</div>
+          </div>
+        </div>
+      </div>
+    `;
+  } else if (state.mobileSegment === 'calibration') {
+    hubBodyHtml = `
+      <div class="m-body">
+        <div class="m-card">
+          <div style="font-size:14px; font-weight:700;">既有「校准台」视图（保持原体验）</div>
+          <div style="font-size:12.5px; color:var(--m-on-surface-variant); line-height:1.5;">点击顶部三段胶囊中的「AI 电话」即可无缝切换查看全部北森 AI 外呼记录与摘要。</div>
+          <button class="m-btn primary" onclick="state.mobileSegment='phone'; renderMobile();">切至 AI 电话（${counts.calling} 进行中）</button>
+        </div>
+      </div>
+    `;
+  } else if (state.mobileOffline) {
+    hubBodyHtml = `
+      <div class="m-body">
+        <div class="m-offline-card">
+          <div style="width:42px;height:42px;border-radius:12px;background:var(--m-warning-bg);color:var(--m-warning);display:flex;align-items:center;justify-content:center;">
+            <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M1 1l22 22"/><path d="M16.72 11.06A10.94 10.94 0 0 1 19 12.55"/><path d="M5 12.55a10.94 10.94 0 0 1 5.17-2.39"/><path d="M10.71 5.05A16 16 0 0 1 22.58 9"/><path d="M1.42 9a15.91 15.91 0 0 1 4.7-2.88"/><line x1="12" y1="20" x2="12.01" y2="20"/></svg>
+          </div>
+          <div style="font-size:15px; font-weight:700;">配对电脑当前离线</div>
+          <div style="font-size:12.5px; color:var(--m-on-surface-variant); line-height:1.55;">
+            AI 电话台账需通过电脑端北森通道实时同步。上次同步时间：<strong>今天 16:15</strong>。<br/>您仍可随时切换至「知遇」查看已推简历（24×7 不受影响）。
+          </div>
+          <div style="display:flex; flex-direction:column; gap:8px; width:100%; margin-top:4px;">
+            <button class="m-btn primary" onclick="state.mobileSegment='zhiyu'; renderMobile();">去「知遇」查看（24×7 可用）</button>
+            <button class="m-btn secondary" onclick="state.mobileOffline=false; renderMobile(); showToast('配对电脑已恢复在线，台账已刷新', 'ok')">重试连接电脑</button>
+          </div>
+        </div>
+      </div>
+    `;
+  } else if (state.mobileEmpty) {
+    hubBodyHtml = `
+      <div class="m-body">
+        <div class="m-offline-card">
+          <div style="font-size:15px; font-weight:700;">暂无 AI 外呼记录</div>
+          <div style="font-size:12.5px; color:var(--m-on-surface-variant); line-height:1.55;">在桌面端「北森 → AI 电话」或 @beisen 发起外呼后，进度与通话摘要将实时同步到这里。</div>
+          <button class="m-btn primary" style="width:100%;" onclick="state.mobileTab=0; state.mobileChatPrefill={name:'新候选人',phoneMasked:'北森档案检索',jobTitle:'待选择职位',applyId:'自动预检',shortConclusion:'首次发起外呼'}; renderMobile();">去 @beisen 发起外呼</button>
+        </div>
+      </div>
+    `;
+  } else {
+    const mFiltered = filterCalls(activeCalls, state.mobileFilter, '');
+    hubBodyHtml = `
+      <div class="m-body">
+        <div class="m-kpi-row">
+          <button class="m-kpi-card ${state.mobileFilter === 'calling' ? 'active' : ''}" onclick="setMobileFilter('calling')">
+            <div class="m-kpi-num tabular" style="color:var(--m-brand);">${counts.calling}</div>
+            <div class="m-kpi-lbl">进行中</div>
+          </button>
+          <button class="m-kpi-card ${state.mobileFilter === 'connected' ? 'active' : ''}" onclick="setMobileFilter('connected')">
+            <div class="m-kpi-num tabular" style="color:var(--m-success);">${counts.connected}</div>
+            <div class="m-kpi-lbl">已接通</div>
+          </button>
+          <button class="m-kpi-card ${state.mobileFilter === 'unreached' ? 'active' : ''}" onclick="setMobileFilter('unreached')">
+            <div class="m-kpi-num tabular" style="color:var(--m-warning);">${counts.unreached}</div>
+            <div class="m-kpi-lbl">未接通</div>
+          </button>
+        </div>
+
+        <div class="m-chip-rail">
+          <button class="m-chip ${state.mobileFilter === 'all' ? 'active' : ''}" onclick="setMobileFilter('all')">全部 (${counts.all})</button>
+          <button class="m-chip ${state.mobileFilter === 'calling' ? 'active' : ''}" onclick="setMobileFilter('calling')">进行中</button>
+          <button class="m-chip ${state.mobileFilter === 'connected' ? 'active' : ''}" onclick="setMobileFilter('connected')">已接通</button>
+          <button class="m-chip ${state.mobileFilter === 'unreached' ? 'active' : ''}" onclick="setMobileFilter('unreached')">未接通/待核实</button>
+        </div>
+
+        <div class="m-group">
+          ${mFiltered.map(c => {
+            const sm = statusMeta(c.status);
+            return `
+              <button class="m-call-item" onclick="state.mobileDetailId='${c.id}'; state.activeCiteId=null; renderMobile();">
+                <div class="row-l1">
+                  <div class="row-name-wrap">
+                    <span style="font-size:15px; font-weight:600; color:var(--m-on-surface);">${escapeHtml(c.name)}</span>
+                    <span class="mono tabular" style="font-size:11.5px; color:var(--m-outline);">${c.phoneMasked}</span>
+                  </div>
+                  <span class="badge ${sm.cls}">${c.status === 'calling' ? '<span class="pulse-dot"></span>' : ''}${sm.label}</span>
+                </div>
+                <div class="row-l2">
+                  <span style="font-size:12.5px; color:var(--m-on-surface-variant); overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">${escapeHtml(c.jobTitle)}</span>
+                  <span class="badge scenario">${c.scenarioLabel}</span>
+                </div>
+                <div class="row-l3">
+                  <span style="font-size:12px; color:var(--m-outline); overflow:hidden; text-overflow:ellipsis; white-space:nowrap; flex:1;">${escapeHtml(c.shortConclusion)}</span>
+                  <span class="tabular" style="font-size:11px; color:var(--m-outline);">${c.calledAt.replace('今天 ', '')} ›</span>
+                </div>
+              </button>
+            `;
+          }).join('')}
+        </div>
+      </div>
+    `;
+  }
+
+  const rightSlot = state.mobileSegment === 'zhiyu'
+    ? `<span class="m-zhiyu-direct"><span class="dot-sm ok"></span>24×7</span>`
+    : `<span class="m-computer-pill" title="切换配对电脑"><span class="dot-sm ${state.mobileOffline ? 'muted' : 'ok'}"></span><span class="name">${state.mobileOffline ? '电脑离线' : '朱鹏 Mac'}</span></span>`;
+
+  screen.innerHTML = `
+    <div class="ios-status-bar"><span>16:29</span><span>5G · 92%</span></div>
+    <div class="m-hub-topbar">
+      <div class="m-seg-track" role="tablist">
+        <button class="m-seg-pill ${state.mobileSegment === 'calibration' ? 'active' : ''}" onclick="state.mobileSegment='calibration'; renderMobile();">校准台<span class="m-seg-badge tabular">12</span></button>
+        <button class="m-seg-pill ${state.mobileSegment === 'zhiyu' ? 'active' : ''}" onclick="state.mobileSegment='zhiyu'; renderMobile();">知遇</button>
+        <button class="m-seg-pill ${state.mobileSegment === 'phone' ? 'active' : ''}" onclick="state.mobileSegment='phone'; renderMobile();">AI 电话${counts.calling > 0 ? `<span class="m-seg-badge tabular">${counts.calling}</span>` : ''}</button>
+      </div>
+      ${rightSlot}
+    </div>
+    ${hubBodyHtml}
+    <nav class="m-tabbar" aria-label="底部 5 Tab（保持不变）">
+      <button class="m-tab-btn" onclick="showToast('移动端 Tab 0：聊天')"><span>💬</span><span>聊天</span></button>
+      <button class="m-tab-btn" onclick="showToast('移动端 Tab 1：待处理')"><span>✓</span><span>待处理</span></button>
+      <button class="m-tab-btn active"><span>◎</span><span>校准台</span></button>
+      <button class="m-tab-btn" onclick="showToast('移动端 Tab 3：看板')"><span>▤</span><span>看板</span></button>
+      <button class="m-tab-btn" onclick="showToast('移动端 Tab 4：更多')"><span>⋯</span><span>更多</span></button>
+    </nav>
+  `;
+}
+
+function renderAll() {
+  document.documentElement.setAttribute('data-theme', state.theme);
+  const stage = document.getElementById('viewportStage');
+  stage.className = 'viewport-stage mode-' + state.viewport;
+  document.getElementById('demoThemeBtn').textContent = state.theme === 'dark' ? '切浅色主题' : '切深色主题';
+  document.querySelectorAll('#demoViewportBtns [data-vp]').forEach(b => b.classList.toggle('active', b.dataset.vp === state.viewport));
+  renderDesktop();
+  renderDrawer();
+  renderMobile();
+}
+
+/* ==========================================================================
+   INTERACTIONS
+   ========================================================================== */
+function switchDesktopSubView(view) {
+  state.desktopSubView = view;
+  renderDesktop();
+}
+
+function selectWebTab(tab) {
+  state.webTab = tab;
+  document.querySelectorAll('.web-tab').forEach(b => b.classList.toggle('active', b.dataset.webtab === tab));
+  const titles = {
+    applicants: '北森招聘云 · 应聘者管理（italent.cn 常驻分区）',
+    interviews: '北森招聘云 · 面试日程管理（italent.cn 常驻分区）',
+    talent: '北森招聘云 · 人才库激活（italent.cn 常驻分区）'
+  };
+  document.getElementById('webTabHeading').textContent = titles[tab];
+}
+
+function openCandidateInBeisenWeb(callId) {
+  const c = state.calls.find(x => x.id === callId);
+  if (!c) return;
+  state.desktopSubView = 'web';
+  const banner = document.getElementById('webCandidateBanner');
+  document.getElementById('webCandidateBannerText').textContent = `已从 AI 电话切至北森网页并定位候选人：${c.name}（${c.applyId} · ${c.jobTitle}）`;
+  banner.style.display = 'flex';
+  renderDesktop();
+}
+
+function setDesktopFilter(f) {
+  state.desktopFilter = state.desktopFilter === f && f !== 'all' ? 'all' : f;
+  renderDesktop();
+}
+
+function resetDesktopFilters() {
+  state.desktopFilter = 'all';
+  state.desktopSearch = '';
+  const inp = document.getElementById('desktopSearchInput');
+  if (inp) inp.value = '';
+  renderDesktop();
+}
+
+function selectCall(id) {
+  state.selectedId = id;
+  state.activeCiteId = null;
+  renderDesktop();
+}
+
+function toggleCitation(num) {
+  state.activeCiteId = state.activeCiteId === num ? null : num;
+  renderDesktop();
+  renderMobile();
+}
+
+function toggleTraceBox() {
+  state.traceExpanded = !state.traceExpanded;
+  renderDesktop();
+}
+
+function readbackSingleCall(id) {
+  const c = state.calls.find(x => x.id === id);
+  if (!c) return;
+  if (c.status === 'unknown') {
+    c.status = 'connected';
+    c.asyncTaskId = 'at_reconciled_7410';
+    c.durationLabel = '02:05';
+    c.selectedSlot = '12月21日 (周一) 10:30–11:30';
+    c.interviewer = '刘博士（前沿科学应用部）';
+    c.interviewType = '视频面试';
+    c.shortConclusion = '只读对账完成 · 已选 12/21(周一) 10:30';
+    c.cacheHit = true;
+    c.pushedToBeisenAt = '刚刚';
+    c.summaryParagraphs = [
+      '已通过纯只读 GetTaskHistoryV2 对账确认：该笔外呼已实际拨通并顺利完成约面，候选人选定 12 月 21 日（周一）10:30–11:30 视频面试，全程 0 重复拨打。'
+    ];
+    c.takeaways = [
+      { k: '对账结论', v: '已确认远端完成 · 0 重复拨打' },
+      { k: '选定面试时段', v: '12月21日 (周一) 10:30–11:30' }
+    ];
+    showToast('纯只读对账成功：命中远端历史任务，已更新为「已接通」（0 重拨）', 'ok');
+    renderAll();
+  } else if (c.status === 'calling') {
+    showToast('纯只读查询：北森 AsyncTask 仍在进行中，后台将继续每 12 秒自动轮询（0 重拨）', 'info');
+  } else {
+    showToast(`纯只读回读完成：命中 GetTaskHistoryV2 历史缓存（0 写入 · 绝不重拨）`, 'ok');
+  }
+}
+
+function findActiveCallByApplyId(applyId) {
+  return state.calls.find(c => c.applyId === applyId && (c.status === 'calling' || c.status === 'unknown')) || null;
+}
+
+function locateExistingCall(callId) {
+  state.desktopEmpty = false;
+  state.desktopFilter = 'all';
+  state.desktopSearch = '';
+  state.selectedId = callId;
+  closeInitiateDrawer();
+  showToast('已定位至原外呼任务（0 重复拨打，可直接点击刷新回读核实）', 'info');
+  renderAll();
+}
+
+function simulateCallCompletion(id) {
+  const c = state.calls.find(x => x.id === id);
+  if (!c || c.status !== 'calling') return;
+  c.status = 'connected';
+  c.durationLabel = '02:19';
+  c.cacheHit = true;
+  c.pushedToBeisenAt = '刚刚';
+  if (c.scenario === 'interview') {
+    const pickedSlot = (c.candidateSlots && c.candidateSlots.length > 0)
+      ? c.candidateSlots[0]
+      : '12/18(周五) 14:30';
+    c.selectedSlot = pickedSlot;
+    c.shortConclusion = `已选 ${pickedSlot} · 视频面`;
+    c.summaryParagraphs = [
+      `后台纯只读轮询检测到 AsyncTask 进入 CompletedUnread，30 秒内自动拉取回读完成：候选人 ${c.name} 已在本次提供的可选时段中确认参加 ${pickedSlot} 视频面试 [1]。`,
+      '候选人表示对岗位技术方向兴趣浓厚，已同步发送 1 条去重结果卡到 @beisen 会话，桌面端与移动端台账已实时一致。'
+    ];
+    c.evidence = [{ id: 1, source: '自动回读 · GetTaskHistoryV2', quote: `“${pickedSlot} 这个时段我可以参加，麻烦把视频会议链接发我。”` }];
+    c.takeaways = [
+      { k: '自动回读耗时', v: '挂断后 14 秒自动完成（0 重拨）' },
+      { k: '已确认面试时段', v: `${pickedSlot}（与预检提供选项严格一致）` }
+    ];
+  } else {
+    c.intentionLevel = '高意向 · 期待技术交流';
+    c.shortConclusion = '高意向 · 期待进一步了解团队';
+    c.summaryParagraphs = [
+      `后台自动回读完成：候选人 ${c.name} 对 ${c.jobTitle} 岗位意向积极，具备相关核心研发经验，希望本周安排一次 20 分钟技术沟通 [1]。`
+    ];
+    c.evidence = [{ id: 1, source: '自动回读 · GetTaskHistoryV2', quote: '“这个方向和我的项目背景很契合，方便约时间详细聊一下。”' }];
+  }
+  showToast(`自动回读完成：${c.name} 已接通，摘要已同步刷新并推送至 @beisen`, 'ok');
+  renderAll();
+}
+
+function restoreBeisenSession() {
+  state.beisenExpired = false;
+  showToast('已单向同步并实时校验北森登录态（已验明 · 朱鹏）', 'ok');
+  renderAll();
+}
+
+/* Drawer Logic */
+function openInitiateDrawer(step = 1, showMavens = false) {
+  state.drawerOpen = true;
+  state.drawerStep = step;
+  state.drawerShowMavensAsk = showMavens;
+  state.drawerTokenSec = 300;
+  stopDrawerTimer();
+  if (step === 2) startDrawerTimer();
+  renderDrawer();
+}
+
+function closeInitiateDrawer() {
+  state.drawerOpen = false;
+  state.drawerShowMavensAsk = false;
+  stopDrawerTimer();
+  renderDrawer();
+}
+
+function startDrawerTimer() {
+  stopDrawerTimer();
+  state.drawerTimerHandle = setInterval(() => {
+    if (state.drawerTokenSec > 0) {
+      state.drawerTokenSec -= 1;
+      const badge = document.getElementById('drawerTokenBadge');
+      if (badge) {
+        const mm = String(Math.floor(state.drawerTokenSec / 60)).padStart(2, '0');
+        const ss = String(state.drawerTokenSec % 60).padStart(2, '0');
+        badge.textContent = state.drawerTokenSec > 0 ? `有效期 ${mm}:${ss}` : 'confirmToken 已过期';
+        if (state.drawerTokenSec === 0) renderDrawer();
+      }
+    }
+  }, 1000);
+}
+
+function stopDrawerTimer() {
+  if (state.drawerTimerHandle) { clearInterval(state.drawerTimerHandle); state.drawerTimerHandle = null; }
+}
+
+function setDrawerScenario(sc) { state.drawerScenario = sc; renderDrawer(); }
+function selectDrawerCand(applyId) {
+  const found = BEISEN_SEARCH_POOL.find(c => c.applyId === applyId);
+  if (found) {
+    state.drawerCand = found;
+    state.drawerSelectedSlots = found.slots.slice(0, 3);
+    renderDrawer();
+  }
+}
+function toggleDrawerSlot(slot) {
+  if (state.drawerSelectedSlots.includes(slot)) {
+    state.drawerSelectedSlots = state.drawerSelectedSlots.filter(s => s !== slot);
+  } else if (state.drawerSelectedSlots.length < 15) {
+    state.drawerSelectedSlots = [...state.drawerSelectedSlots, slot];
+  }
+  renderDrawer();
+}
+function selectDrawerTemplate(id) { state.drawerTemplateId = id; renderDrawer(); }
+function goDrawerStep2() {
+  state.drawerStep = 2;
+  state.drawerTokenSec = 300;
+  state.drawerShowMavensAsk = false;
+  startDrawerTimer();
+  renderDrawer();
+}
+
+function executeFinalCall(fromMavens) {
+  const cand = state.drawerCand;
+  const existing = findActiveCallByApplyId(cand.applyId);
+  if (existing) {
+    locateExistingCall(existing.id);
+    return;
+  }
+  const tpl = ACTIVATE_TEMPLATES.find(t => t.id === state.drawerTemplateId) || ACTIVATE_TEMPLATES[0];
+  const newId = 'call-' + Date.now();
+  const offeredSlots = state.drawerScenario === 'interview' ? [...state.drawerSelectedSlots] : [];
+  const newCall = {
+    id: newId,
+    applyId: cand.applyId,
+    asyncTaskId: 'at_live_' + String(Date.now()).slice(-6),
+    operationId: 'op_beisen_' + String(Date.now()).slice(-8),
+    name: cand.name,
+    phoneMasked: cand.phoneMasked,
+    jobTitle: cand.jobTitle,
+    department: '研发中心',
+    scenario: state.drawerScenario,
+    scenarioLabel: state.drawerScenario === 'interview' ? '自助约面' : (tpl.id === 'tpl-blue' ? '人才激活·蓝领' : '人才激活·白领'),
+    templateName: tpl.name,
+    status: 'calling',
+    calledAt: '刚刚',
+    durationLabel: '已拨出 · 00:05',
+    shortConclusion: '后台每 12s 纯只读轮询 AsyncTask',
+    interviewer: cand.interviewer,
+    interviewType: '视频面试',
+    selectedSlot: null,
+    candidateSlots: offeredSlots,
+    cacheHit: false,
+    pushedToBeisenAt: null,
+    summaryParagraphs: [
+      `已预写 0600 幂等防重账本并单次发起北森 AI 外呼（${fromMavens ? '已通过人工二次确认' : '已通过两段式确认卡'}）。`,
+      offeredSlots.length ? `本次向候选人提供的可选面试时段：${offeredSlots.join('、')}；后台纯只读轮询已启动（12 秒间隔，绝不重拨）。` : '后台纯只读轮询已启动（12 秒间隔，绝不重拨）；挂断 30 秒内将自动回读 AI 摘要并同步推送至 @beisen 与手机端。'
+    ],
+    evidence: [],
+    takeaways: [
+      { k: '拨打模式', v: '单次严格 1 人 · 0600 防重账本已落盘' },
+      { k: '自动回读', v: '可点上方「模拟挂断并自动回读」立刻体验终态同步' }
+    ]
+  };
+  state.calls.unshift(newCall);
+  state.desktopEmpty = false;
+  state.mobileEmpty = false;
+  state.selectedId = newId;
+  state.desktopFilter = 'all';
+  closeInitiateDrawer();
+  showToast(`已单次发起 ${cand.name} 的 AI 外呼，后台自动轮询中（桌面与手机同步更新）`, 'ok');
+  renderAll();
+}
+
+function setMobileFilter(f) {
+  state.mobileFilter = state.mobileFilter === f && f !== 'all' ? 'all' : f;
+  renderMobile();
+}
+
+function jumpToBeisenFollowup(id) {
+  const c = state.calls.find(x => x.id === id);
+  if (!c) return;
+  state.mobileChatPrefill = c;
+  state.mobileTab = 0;
+  renderMobile();
+}
+
+/* ==========================================================================
+   DEMO PRESETS & EVENT BINDINGS
+   ========================================================================== */
+function applyPreset(name) {
+  if (name === 'normal') {
+    state.viewport = state.viewport === 'mobile' || state.viewport === 'mobile360' ? 'desktop' : state.viewport;
+    state.desktopSubView = 'phone'; state.desktopEmpty = false; state.beisenExpired = false; state.inComplianceWindow = true;
+    state.drawerOpen = false; state.desktopFilter = 'all'; state.selectedId = 'call-103';
+  } else if (name === 'polling') {
+    state.viewport = state.viewport.startsWith('mobile') ? 'desktop' : state.viewport;
+    state.desktopSubView = 'phone'; state.desktopEmpty = false; state.drawerOpen = false;
+    state.desktopFilter = 'all';
+    const calling = state.calls.find(c => c.status === 'calling');
+    if (calling) state.selectedId = calling.id;
+  } else if (name === 'connected') {
+    state.viewport = state.viewport.startsWith('mobile') ? 'desktop' : state.viewport;
+    state.desktopSubView = 'phone'; state.desktopEmpty = false; state.drawerOpen = false;
+    state.selectedId = 'call-103'; state.activeCiteId = 1;
+  } else if (name === 'unreached') {
+    state.viewport = state.viewport.startsWith('mobile') ? 'desktop' : state.viewport;
+    state.desktopSubView = 'phone'; state.desktopEmpty = false; state.drawerOpen = false;
+    state.selectedId = 'call-106';
+  } else if (name === 'unknown') {
+    state.viewport = state.viewport.startsWith('mobile') ? 'desktop' : state.viewport;
+    state.desktopSubView = 'phone'; state.desktopEmpty = false; state.drawerOpen = false;
+    state.selectedId = 'call-107';
+  } else if (name === 'offhours') {
+    state.viewport = state.viewport.startsWith('mobile') ? 'desktop' : state.viewport;
+    state.desktopSubView = 'phone'; state.inComplianceWindow = false; state.drawerOpen = false;
+    showToast('已切换至非外呼时段（21:00–09:00 禁拨）', 'warn');
+  } else if (name === 'drawer-confirm') {
+    state.viewport = state.viewport.startsWith('mobile') ? 'desktop' : state.viewport;
+    state.desktopSubView = 'phone'; state.inComplianceWindow = true; state.beisenExpired = false;
+    openInitiateDrawer(2, false);
+  } else if (name === 'drawer-mavens') {
+    state.viewport = state.viewport.startsWith('mobile') ? 'desktop' : state.viewport;
+    state.desktopSubView = 'phone'; state.inComplianceWindow = true; state.beisenExpired = false;
+    openInitiateDrawer(2, true);
+  } else if (name === 'expired') {
+    state.viewport = state.viewport.startsWith('mobile') ? 'desktop' : state.viewport;
+    state.beisenExpired = true; state.drawerOpen = false;
+  } else if (name === 'web') {
+    state.viewport = state.viewport.startsWith('mobile') ? 'desktop' : state.viewport;
+    state.desktopSubView = 'web'; state.drawerOpen = false;
+  } else if (name === 'empty') {
+    state.viewport = state.viewport.startsWith('mobile') ? 'desktop' : state.viewport;
+    state.desktopSubView = 'phone'; state.desktopEmpty = true; state.drawerOpen = false;
+  } else if (name === 'm-online') {
+    state.viewport = state.viewport === 'desktop' ? 'mobile' : state.viewport;
+    state.mobileOffline = false; state.mobileEmpty = false; state.mobileSegment = 'phone'; state.mobileTab = 2; state.mobileDetailId = null;
+  } else if (name === 'm-detail') {
+    state.viewport = state.viewport === 'desktop' ? 'mobile' : state.viewport;
+    state.mobileOffline = false; state.mobileEmpty = false; state.mobileSegment = 'phone'; state.mobileTab = 2; state.mobileDetailId = 'call-103';
+  } else if (name === 'm-offline') {
+    state.viewport = state.viewport === 'desktop' ? 'mobile' : state.viewport;
+    state.mobileOffline = true; state.mobileSegment = 'phone'; state.mobileTab = 2; state.mobileDetailId = null;
+  } else if (name === 'm-empty') {
+    state.viewport = state.viewport === 'desktop' ? 'mobile' : state.viewport;
+    state.mobileOffline = false; state.mobileEmpty = true; state.mobileSegment = 'phone'; state.mobileTab = 2; state.mobileDetailId = null;
+  }
+  renderAll();
+}
+
+function bindDesktopListControls() {
+  const s = document.getElementById('desktopSearchInput');
+  if (s) s.addEventListener('input', e => { state.desktopSearch = e.target.value; renderDesktop(); });
+  document.querySelectorAll('#desktopFilterTabs .filter-tab').forEach(btn => {
+    btn.addEventListener('click', () => { state.desktopFilter = btn.dataset.filter; renderDesktop(); });
+  });
+}
+
+// Initial event bindings
+document.getElementById('segWebBtn').addEventListener('click', () => switchDesktopSubView('web'));
+document.getElementById('segPhoneBtn').addEventListener('click', () => switchDesktopSubView('phone'));
+document.getElementById('btnOpenInitiate').addEventListener('click', () => openInitiateDrawer(1, false));
+document.getElementById('btnCloseDrawer').addEventListener('click', closeInitiateDrawer);
+document.getElementById('initiateDrawer').addEventListener('click', e => { if (e.target.id === 'initiateDrawer') closeInitiateDrawer(); });
+document.getElementById('btnRefreshLedger').addEventListener('click', () => {
+  const ic = document.getElementById('refreshLedgerIcon');
+  ic.classList.add('spin');
+  setTimeout(() => { ic.classList.remove('spin'); showToast('台账已纯只读刷新（0 写入 · 绝不重拨）', 'ok'); }, 450);
+});
+document.getElementById('btnSyncBeisen').addEventListener('click', () => restoreBeisenSession());
+document.getElementById('btnReloginBeisen').addEventListener('click', () => {
+  switchDesktopSubView('web');
+  showToast('已切至北森网页登录页，登录后自动单向同步会话', 'info');
+});
+document.getElementById('desktopThemeQuickBtn').addEventListener('click', () => {
+  state.theme = state.theme === 'dark' ? 'light' : 'dark';
+  renderAll();
+});
+
+// Demo Dock bindings
+document.getElementById('demoToggleBtn').addEventListener('click', () => {
+  const panel = document.getElementById('demoPanel');
+  const hidden = panel.classList.toggle('hidden');
+  document.getElementById('demoToggleCaret').textContent = hidden ? '▲' : '▼';
+});
+document.querySelectorAll('#demoViewportBtns [data-vp]').forEach(btn => {
+  btn.addEventListener('click', () => { state.viewport = btn.dataset.vp; renderAll(); });
+});
+document.getElementById('demoThemeBtn').addEventListener('click', () => {
+  state.theme = state.theme === 'dark' ? 'light' : 'dark';
+  renderAll();
+});
+
+document.addEventListener('keydown', e => {
+  if (e.key === 'Escape' && state.drawerOpen) closeInitiateDrawer();
+});
+
+bindDesktopListControls();
+renderAll();
+</script>
+</body>
+</html>
