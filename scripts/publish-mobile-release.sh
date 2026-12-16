@@ -299,7 +299,16 @@ fi
 
 command -v node >/dev/null 2>&1 || die "node is required to merge version.json"
 
-TMP_DIR="$(mktemp -d)"
+unset TEMP TMP
+if [[ -z "${TMPDIR:-}" || "${TMPDIR}" == */tmp/oacp-* || ! -d "${TMPDIR}" || ! -w "${TMPDIR}" ]]; then
+  DARWIN_TMP="$(getconf DARWIN_USER_TEMP_DIR 2>/dev/null || true)"
+  if [[ -n "$DARWIN_TMP" && -d "$DARWIN_TMP" && -w "$DARWIN_TMP" ]]; then
+    export TMPDIR="$DARWIN_TMP"
+  else
+    export TMPDIR="/tmp"
+  fi
+fi
+TMP_DIR="$(mktemp -d "${TMPDIR%/}/zhiyu-mobile-release.XXXXXX")"
 cleanup() {
   rm -rf "${TMP_DIR}"
 }

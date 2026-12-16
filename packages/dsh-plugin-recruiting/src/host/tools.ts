@@ -9,7 +9,7 @@ import {
   PLATFORM_DISABLED_ON_DEVICE_CODE,
   formatPlatformDisabledMessage
 } from '../shared/channels.js'
-import { validateChannelGreetPayloadLength } from '../shared/greeting-policy.js'
+import { validateChannelOutboundMessagePolicy } from '../shared/greeting-policy.js'
 import {
   channelAcceptAttachmentInputSchema,
   inferSourcingChannelFromIdentifier,
@@ -49,6 +49,10 @@ import {
   type AccountResolverCandidateSummary,
   type ResolvedAccountInfo
 } from './services/account-resolver.js'
+import {
+  ZhilianExportQuotaStore,
+  resolveZhilianAutoExportDailyCap
+} from './services/zhilian-export-quota.js'
 import { extractLocalAttachmentText } from './services/attachment-text-extractor.js'
 import { AutoZhiyuPushService } from './services/auto-zhiyu-push-service.js'
 import { CaptureBatchStore } from './services/capture-batch-store.js'
@@ -74,7 +78,7 @@ import {
   JobPromptStore
 } from './services/job-prompt-store.js'
 import {
-  buildGreetingTooLongCliResult,
+  buildOutboundMessagePolicyBlockedCliResult,
   loadOptionalZhilianJobRoleKeyMap,
   type CliExecutionResult,
   type NodeCliRunner
@@ -760,7 +764,7 @@ export const channelControlledChatWriteInputSchema = z.object({
     .min(1)
     .optional()
     .describe(
-      '可选：消息正文；用于 recruit_channel_greet 首聊打招呼时严格控制在 35–60 字（代码硬上限 75 字，超限返回 GREETING_TOO_LONG 需精简重写，严禁生硬截断）；recruit_channel_send 正常多轮跟进不受 75 字限制。'
+      '可选：消息正文；严禁包含加微信/留电话/手机号/用WPS/转Word等站外引流词（0网络拦截 OFF_PLATFORM_SOLICITATION_BLOCKED）；recruit_channel_greet 首聊打招呼严格控制在 35–60 字（硬上限 75 字 -> GREETING_TOO_LONG）；recruit_channel_send 沟通跟进推荐 80 字以内（硬上限 140 字 -> MESSAGE_TOO_LONG），严禁生硬截断。'
     ),
   template: z
     .string()
@@ -1698,24 +1702,12 @@ export function createRecruitingToolRegistry(
   const { cliRunner, coordinator, configStore, talentPoolStore, captureBatchStore, zhiyuClient } =
     deps
 
-  // Item #251: Workbench-Entry-Only Zhilian official PDF auto-export state (scoped per tools instance)
-  const DEFAULT_ZHILIAN_AUTO_EXPORT_DAILY_CAP = 40
+  // Item #251 + Item #332: Zhilian official PDF export state (strictly on-demand / candidate-replied / download;
+  // NEVER auto-triggered on cold greet; daily cap lowered to 15/day and persisted to disk so DSH restarts never reset it)
   const zhilianInFlightExports = new Map<string, Promise<void>>()
-  const zhilianDailyAutoExportCounts = new Map<string, number>()
-  const beijingDayFmt = new Intl.DateTimeFormat('en-CA', {
-    timeZone: 'Asia/Shanghai',
-    year: 'numeric',
-    month: '2-digit',
-    day: '2-digit'
+  const zhilianExportQuotaStore = new ZhilianExportQuotaStore({
+    workbenchDir: configStore.getWorkbenchDir()
   })
-
-  const resolveZhilianAutoExportDailyCap = (): number => {
-    const raw = process.env.DSH_ZHILIAN_AUTO_EXPORT_DAILY_CAP
-    if (raw === undefined || raw.trim() === '') return DEFAULT_ZHILIAN_AUTO_EXPORT_DAILY_CAP
-    const parsed = Number.parseInt(raw.trim(), 10)
-    if (!Number.isFinite(parsed)) return DEFAULT_ZHILIAN_AUTO_EXPORT_DAILY_CAP
-    return Math.max(0, parsed)
-  }
 
   interface ZhilianAutoExportResult {
     attempted: boolean
@@ -1728,9 +1720,10 @@ export function createRecruitingToolRegistry(
   }
 
   /**
-   * Best-effort 1-time official Zhilian PDF export triggered STRICTLY on Calibration Workbench entry
-   * (greeted / active IM resume / attachment arrived). NEVER invoked on mass sourcing/search scans.
-   * Failures NEVER block greeting, IM archiving, attachment archiving, or AutoZhiyuPushService.
+   * Best-effort 1-time official Zhilian PDF export triggered strictly on candidate-replied IM / explicit
+   * attachment-download hydration (NEVER auto-triggered on cold greets or mass sourcing/search scans).
+   * Daily cap (default 15/day) is persisted to disk (`0600` atomic JSON) across DSH restarts.
+   * Failures NEVER block IM archiving, attachment archiving, or AutoZhiyuPushService.
    */
   const maybeAutoExportZhilianOfficialPdf = async (params: {
     uid: string
@@ -1789,8 +1782,7 @@ export function createRecruitingToolRegistry(
     }
 
     const accountScope = resolved.accountId || 'default'
-    const dailyKey = `${accountScope}::${beijingDayFmt.format(new Date())}`
-    const currentDailyCount = zhilianDailyAutoExportCounts.get(dailyKey) ?? 0
+    const currentDailyCount = await zhilianExportQuotaStore.getCount(accountScope)
     if (currentDailyCount >= dailyCap) {
       return {
         attempted: false,
@@ -1942,7 +1934,7 @@ export function createRecruitingToolRegistry(
         accountId: resolved.accountId,
         accountLabel: displayLabel
       })
-      zhilianDailyAutoExportCounts.set(dailyKey, (zhilianDailyAutoExportCounts.get(dailyKey) ?? 0) + 1)
+      await zhilianExportQuotaStore.increment(accountScope)
       captureBatchStore?.notifyExternalChange('zhilian')
       return {
         attempted: true,
@@ -4596,10 +4588,23 @@ export function createRecruitingToolRegistry(
   > = {
     name: 'recruit_channel_send',
     description:
-      '跨平台受控写工具：向沟通中候选人发送消息（支持 liepin / boss / zhilian / 51job 与可选 account 参数；多账号无唯一归属时 0 网络硬拒确认；默认 execute=false 离线预览）。',
+      '跨平台受控写工具：向沟通中候选人发送消息（支持 liepin / boss / zhilian / 51job 与可选 account 参数；多账号无唯一归属时 0 网络硬拒确认；默认 execute=false 离线预览；严禁站外引流加微信/留电话/用WPS，违者 0 网络返回 OFF_PLATFORM_SOLICITATION_BLOCKED；消息推荐 80 字以内、代码硬上限 140 字，超限 0 网络返回 MESSAGE_TOO_LONG）。',
     readOnly: false,
     inputSchema: channelControlledChatWriteInputSchema,
     execute: async (input) => {
+      // Pre-network / pre-lock off-platform solicitation & 140-char length hard guard
+      const sendPolicy = validateChannelOutboundMessagePolicy(input.platform, 'send', {
+        message: input.message,
+        text: input.text,
+        greetingText: input.greetingText,
+        template: input.template,
+        input: input.input
+      })
+      if (!sendPolicy.ok) {
+        return formatCliToolResult(
+          buildOutboundMessagePolicyBlockedCliResult(input.platform, sendPolicy)
+        )
+      }
       const effectiveInput = mergeControlledChatWriteInput(input)
       const resolved = await resolveToolAccount({
         platform: input.platform,
@@ -4630,12 +4635,12 @@ export function createRecruitingToolRegistry(
   > = {
     name: 'recruit_channel_greet',
     description:
-      '跨平台受控写工具：向候选人发起打招呼（支持 liepin / boss / zhilian / 51job 与可选 account 参数；多账号无唯一归属时 0 网络硬拒确认；execute=true 强制先读完整在线简历门禁；首聊打招呼语严格控制在 35–60 字、代码硬上限 75 字，超限 0 网络返回 GREETING_TOO_LONG 需精简重写，严禁生硬截断）。',
+      '跨平台受控写工具：向候选人发起打招呼（支持 liepin / boss / zhilian / 51job 与可选 account 参数；多账号无唯一归属时 0 网络硬拒确认；execute=true 强制先读完整在线简历门禁；严禁站外引流加微信/留电话/用WPS，违者 0 网络返回 OFF_PLATFORM_SOLICITATION_BLOCKED；首聊打招呼语严格控制在 35–60 字、代码硬上限 75 字，超限 0 网络返回 GREETING_TOO_LONG 需精简重写，严禁生硬截断）。',
     readOnly: false,
     inputSchema: channelControlledChatWriteInputSchema,
     execute: async (input) => {
-      // Pre-network / pre-lock greeting length hard cap (35-60 recommended, 75 hard max; zero silent truncation)
-      const greetingValidation = validateChannelGreetPayloadLength(input.platform, {
+      // Pre-network / pre-lock off-platform solicitation + greeting length hard cap (35-60 recommended, 75 hard max)
+      const greetPolicy = validateChannelOutboundMessagePolicy(input.platform, 'greet', {
         source: input.source,
         greetingText: input.greetingText,
         message: input.message,
@@ -4643,8 +4648,10 @@ export function createRecruitingToolRegistry(
         text: input.text,
         input: input.input
       })
-      if (!greetingValidation.ok) {
-        return formatCliToolResult(buildGreetingTooLongCliResult(input.platform, greetingValidation))
+      if (!greetPolicy.ok) {
+        return formatCliToolResult(
+          buildOutboundMessagePolicyBlockedCliResult(input.platform, greetPolicy)
+        )
       }
 
       const effectiveInput = mergeControlledChatWriteInput(input)
@@ -4866,19 +4873,9 @@ export function createRecruitingToolRegistry(
             })
             .catch(() => undefined)
         }
-        // Item #251 Hook 1 (Workbench-Entry-Only): greeted Zhilian candidate enters foreground Workbench -> 1-time official PDF export
-        let zhilianGreetExport: ZhilianAutoExportResult | null = null
-        if (input.platform === 'zhilian' && targetUid) {
-          zhilianGreetExport = await maybeAutoExportZhilianOfficialPdf({
-            uid: targetUid,
-            resolved,
-            displayLabel,
-            rawInput: effectiveInput,
-            jobKeyHint: resolvedGreetJobKey,
-            resumeNumberHint: greetContactMeta.zhilian?.resumeNumber ?? greetCandidateRef,
-            enterScene: 'RECOMMEND_TAB'
-          }).catch(() => null)
-        }
+        // Item #332 P0 Anti-Ban: NEVER auto-export Zhilian official PDF on cold greet!
+        // Official PDF export remains strictly on-demand (HR UI click / explicit download / active IM reply flow)
+        // with a disk-persisted 15/day cap so cold greets never trigger bulk export storms.
         // Trigger 3: If candidate already has a verified original attachment archived after `enabledAt`,
         // greeting confirms positive AI screening -> evaluate deterministic auto-push.
         let greetAutoPushResult: AutoPushAttemptResult | null = null
@@ -4913,14 +4910,12 @@ export function createRecruitingToolRegistry(
           baseObj !== null
             ? {
                 ...baseObj,
-                ...(zhilianGreetExport ? { onlineResumeExportHydration: zhilianGreetExport } : {}),
                 ...(includeGreetAutoPush ? { autoPushResult: greetAutoPushResult } : {}),
                 roundProgress,
                 progressBanner: roundProgress.progressBanner
               }
             : {
                 result: result.data,
-                ...(zhilianGreetExport ? { onlineResumeExportHydration: zhilianGreetExport } : {}),
                 ...(includeGreetAutoPush ? { autoPushResult: greetAutoPushResult } : {}),
                 roundProgress,
                 progressBanner: roundProgress.progressBanner

@@ -7,7 +7,12 @@ import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import type { PlatformId } from '../../shared/types.js'
 import type { ConfigStore } from './config-store.js'
-import { detectNodeVersion, expandHomeDir, resolveNodeBinaryPath } from './node-cli-runner.js'
+import {
+  detectNodeVersion,
+  expandHomeDir,
+  resolveNodeBinaryPath,
+  resolveSafeTempDir
+} from './node-cli-runner.js'
 
 export const DEFAULT_RECRUITING_CLI_REPO_URL =
   process.env.DSH_RECRUITING_CLI_REPO_URL || 'https://github.com/ciqtek-aitea/recruiting-skills.git'
@@ -560,7 +565,7 @@ export class CliRuntimeManager {
         commitSha = gitMeta.commitSha
         resolvedBranch = gitMeta.branch ?? branch
       } else {
-        tmpCloneDir = await fs.mkdtemp(path.join(os.tmpdir(), 'zhiyu-cli-update-'))
+        tmpCloneDir = await fs.mkdtemp(path.join(resolveSafeTempDir(), 'zhiyu-cli-update-'))
         const cloneRes = await runCommandAsync(
           'git',
           ['clone', '--depth', '1', '--branch', branch, repoUrl, tmpCloneDir],

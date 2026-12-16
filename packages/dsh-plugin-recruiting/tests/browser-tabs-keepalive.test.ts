@@ -391,6 +391,10 @@ class FakeElement extends FakeNode {
     return this.attributes.has(name.toLowerCase())
   }
 
+  getAttributeNames(): string[] {
+    return [...this.attributes.keys()]
+  }
+
   click(): void {
     if (this.disabled) return
     this.dispatchEvent(new FakeEvent('click', { bubbles: true, cancelable: true }))
@@ -1799,5 +1803,140 @@ describe('EmbeddedRecruitingSuiteOverlay & 6-tab keep-alive / URL memory / Home 
         expect(mountContainer!.querySelector('[data-testid="liepin-clear-stop-btn"]')).toBeNull()
       }
     }
+  })
+
+  it('Item #332: keeps post-auto_turn idle slot in lightweight standby with 1-click Open Official Page button, reports webview-activity on open, opens immediately on intervention/logged_out, and surfaces Zhilian multi-device 401 & error-circuit banners', async () => {
+    const recordChannelWebviewActivity = vi.fn(async (platform: PlatformId, accountId?: string) => ({
+      platform,
+      accountId: accountId ?? 'default',
+      lastWebviewActivityAt: Date.now()
+    }))
+    const { apiClient } = createMockApiClient()
+    apiClient.recordChannelWebviewActivity = recordChannelWebviewActivity
+    const { bridge } = createMockBrowserBridge()
+
+    await act(async () => {
+      root = createRoot(mountContainer as unknown as Element)
+      root.render(
+        createElement(ChannelBrowserTab, {
+          apiClient,
+          browserBridge: bridge,
+          isActive: true,
+          singlePlatform: 'zhilian'
+        })
+      )
+      await flushMicrotasks()
+    })
+
+    // Initial mount mounts <webview> and reports webview-activity
+    expect(mountContainer!.querySelectorAll('webview')).toHaveLength(1)
+    expect(recordChannelWebviewActivity).toHaveBeenCalledWith('zhilian', 'default')
+
+    const es = FakeEventSource.instances[FakeEventSource.instances.length - 1]!
+
+    // 1. Automated auto_turn locks slot -> 0 <webview> mounted
+    await act(async () => {
+      es.emit(
+        'status',
+        makeChannelStatus('zhilian', {
+          state: 'ai_running',
+          lockMode: 'auto_turn',
+          officialViewLocked: true
+        })
+      )
+      await flushMicrotasks()
+    })
+    expect(mountContainer!.querySelectorAll('webview')).toHaveLength(0)
+
+    // 2. auto_turn releases to idle human_gui -> stays in lightweight standby (0 <webview> auto-remounted)
+    await act(async () => {
+      es.emit(
+        'status',
+        makeChannelStatus('zhilian', {
+          state: 'human_gui',
+          lockMode: 'idle',
+          officialViewLocked: false
+        })
+      )
+      await flushMicrotasks()
+    })
+    expect(mountContainer!.querySelectorAll('webview')).toHaveLength(0)
+    expect(mountContainer!.querySelector('[data-testid="zhilian-auto-turn-standby-card"]')).not.toBeNull()
+
+    // 3. 1-click "进入人工页面 / 打开官方页" button mounts <webview> and reports webview-activity
+    const openBtn = mountContainer!.querySelector('[data-testid="zhilian-open-official-page-btn"]') as FakeElement | null
+    expect(openBtn).not.toBeNull()
+    recordChannelWebviewActivity.mockClear()
+    await act(async () => {
+      openBtn!.click()
+      await flushMicrotasks()
+    })
+    expect(mountContainer!.querySelectorAll('webview')).toHaveLength(1)
+    expect(mountContainer!.querySelector('[data-testid="zhilian-auto-turn-standby-card"]')).toBeNull()
+    expect(recordChannelWebviewActivity).toHaveBeenCalledWith('zhilian', 'default')
+
+    // 4. Standby exits immediately on intervention_required (zero friction for QR/CAPTCHA)
+    await act(async () => {
+      es.emit('status', makeChannelStatus('zhilian', { state: 'ai_running', lockMode: 'auto_turn', officialViewLocked: true }))
+      await flushMicrotasks()
+    })
+    await act(async () => {
+      es.emit('status', makeChannelStatus('zhilian', { state: 'human_gui', lockMode: 'idle', officialViewLocked: false }))
+      await flushMicrotasks()
+    })
+    expect(mountContainer!.querySelectorAll('webview')).toHaveLength(0)
+    await act(async () => {
+      es.emit(
+        'status',
+        makeChannelStatus('zhilian', {
+          state: 'intervention_required',
+          interventionKind: 'risk_or_auth',
+          interventionCode: 'ZHILIAN_RISK_BLOCKED',
+          interventionReason: '需人工完成认证',
+          officialViewLocked: false
+        })
+      )
+      await flushMicrotasks()
+    })
+    expect(mountContainer!.querySelectorAll('webview')).toHaveLength(1)
+
+    // 5. Surfaces MULTI_DEVICE_COLLISION_SUSPECTED & ZHILIAN_ERROR_CIRCUIT_OPEN banners cleanly
+    await act(async () => {
+      es.emit(
+        'status',
+        makeChannelStatus('zhilian', {
+          state: 'human_gui',
+          workspaceWarning: {
+            code: 'MULTI_DEVICE_COLLISION_SUSPECTED',
+            message: '近 24 小时内检测到 3 次智联 401 强制踢线',
+            canClearStop: false
+          }
+        })
+      )
+      await flushMicrotasks()
+    })
+    expect(
+      mountContainer!.querySelector('[data-testid="zhilian-multi-device-collision-banner"]')
+    ).not.toBeNull()
+
+    await act(async () => {
+      es.emit(
+        'status',
+        makeChannelStatus('zhilian', {
+          state: 'human_gui',
+          workspaceWarning: {
+            code: 'ZHILIAN_ERROR_CIRCUIT_OPEN',
+            message: '智联连续错误保护熔断已开启',
+            isProtectiveCooldown: true,
+            canClearStop: false
+          }
+        })
+      )
+      await flushMicrotasks()
+    })
+    expect(
+      mountContainer!.querySelector('[data-testid="zhilian-protective-cooldown-banner"]')
+    ).not.toBeNull()
+    expect(mountContainer!.querySelector('[data-testid="zhilian-clear-stop-btn"]')).toBeNull()
   })
 })

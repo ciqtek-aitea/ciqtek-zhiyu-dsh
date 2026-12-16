@@ -67,6 +67,7 @@ export * from './tools.js'
 export * from './http-api.js'
 export * from './dsh-plugin.js'
 export * from './services/secret-store.js'
+export * from './services/safe-temp-dir.js'
 export * from './services/config-store.js'
 export * from './services/job-prompt-store.js'
 export * from './services/job-prompt-generator.js'
@@ -74,6 +75,7 @@ export * from './services/talent-pool-store.js'
 export * from './services/capture-batch-store.js'
 export * from './services/shell-resume-ingestor.js'
 export * from './services/zhilian-city-codes.js'
+export * from './services/zhilian-export-quota.js'
 export * from './services/liepin-cookie-bridge.js'
 export * from './services/node-cli-runner.js'
 export * from './services/cli-runtime-manager.js'
@@ -92,6 +94,15 @@ export * from './services/channel-coordinator.js'
 export * from './services/zhiyu-client.js'
 export * from './services/zhiyu-push-service.js'
 export * from './services/diagnostics.js'
+export {
+  DEFAULT_ZHILIAN_401_COLLISION_THRESHOLD_24H,
+  MULTI_DEVICE_COLLISION_SUSPECTED_CODE,
+  ZHILIAN_ERROR_CIRCUIT_OPEN_CODE,
+  inspectZhilianHealthSignals,
+  type ZhilianErrorCircuitSignal,
+  type ZhilianHealthSignals,
+  type ZhilianMultiDeviceCollisionSignal
+} from './services/lock-inspector.js'
 export * from './services/compact-card-projector.js'
 export * from './services/round-progress-tracker.js'
 export * from './services/round-hygiene-supervisor.js'

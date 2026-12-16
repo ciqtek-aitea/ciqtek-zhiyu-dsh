@@ -113,9 +113,9 @@ description: 猎聘（liepin）27 原生工具与 recruit-liepin CLI 精确参�
 - **默认自动标已读**：只要对单人会话成功执行 `history` / `attachments` / `download` / `request_attachment` / `send`，CLI 封装层会自动调用猎聘 `mark-read --execute` 清掉官网未读红点（零扣点、无需用户提醒、15 秒内自动去重）。
 
 ### 5. 沟通写入（仅当明确授权触达时执行）
-- 必须先已读完并归档完整在线简历全文；首聊打招呼语严格控制在 **35–60 字（代码硬上限 75 字）**，1~2 句自然口语（点出 1 个最核心匹配亮点 + 礼貌邀聊/索要简历附件），严禁堆砌公司长介绍或长段落导致候选人端截断省略号；若触发 `GREETING_TOO_LONG` 直接精简重写为完整句子，严禁生硬截断；
+- 必须先已读完并归档完整在线简历全文；**防引流铁律**：自动打招呼与发消息严禁包含加微信/微信号/vx/wx、留电话/手机号/电话联系或用 WPS/转成 Word 等站外引流词（违者 0 网络硬拒 `OFF_PLATFORM_SOLICITATION_BLOCKED`）；首聊打招呼语严格控制在 **35–60 字（代码硬上限 75 字）**，1~2 句自然口语（点出 1 个最核心匹配亮点 + 礼貌邀聊/索要简历附件），严禁堆砌公司长介绍或长段落导致候选人端截断省略号；若触发 `GREETING_TOO_LONG` 直接精简重写为完整句子，严禁生硬截断；
 - 开聊：`recruit_channel_greet({ platform: "liepin", execute: true, requestId: "<固定请求号>", input: { candidateRef, jobId, greetingText } })`
-- 发消息 / 索要附件 / 标已读：`recruit_channel_send` / `recruit_channel_request_attachment` / `recruit_channel_mark_read`（均需 `execute: true` 与固定 `requestId`）。
+- 发消息 / 索要附件 / 标已读：`recruit_channel_send`（推荐 **80 字以内、代码硬上限 140 字**，超限返回 `MESSAGE_TOO_LONG`，同样受防引流门禁保护） / `recruit_channel_request_attachment` / `recruit_channel_mark_read`（均需 `execute: true` 与固定 `requestId`）。
 
 ---
 

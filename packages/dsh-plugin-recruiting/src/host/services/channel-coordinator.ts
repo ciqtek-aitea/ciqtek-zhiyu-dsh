@@ -13,6 +13,7 @@ import {
   normalizeSlotId,
   parseChannelSlotKey
 } from '../../shared/channels.js'
+import { resolveSafeTempDir } from './safe-temp-dir.js'
 import { DEFAULT_CHANNEL_REGISTRY, getChannelDescriptor } from '../../shared/schemas.js'
 import type {
   BrowserSessionSnapshot,
@@ -33,10 +34,13 @@ import type {
   StaleLockConfirmDisposition
 } from '../../shared/types.js'
 import {
+  MULTI_DEVICE_COLLISION_SUSPECTED_CODE,
+  ZHILIAN_ERROR_CIRCUIT_OPEN_CODE,
   archiveLockFileToResolved,
   defaultIsPidAlive,
   formatLockTelemetrySummary,
   inspectSlotLocksAndIntents,
+  inspectZhilianHealthSignals,
   isIdempotentReadStateOperation,
   isSelfHealingPacingLockReport,
   isWriteLockErrorCode,
@@ -2660,7 +2664,7 @@ export class ChannelSessionCoordinator {
         const accountId = String(ident?.accountId ?? parsed.hruid ?? '').trim()
         const companyId = String(ident?.companyId ?? parsed.ctmid ?? '').trim()
         if (accountId && companyId) {
-          const tmpFile = path.join(os.tmpdir(), `dsh-51job-bind-${randomUUID()}.json`)
+          const tmpFile = path.join(resolveSafeTempDir(), `dsh-51job-bind-${randomUUID()}.json`)
           try {
             await fs.writeFile(
               tmpFile,
@@ -2965,7 +2969,7 @@ export class ChannelSessionCoordinator {
     }
 
     if (!existingExpected && verifiedAccountId && verifiedCompanyId && client.workspaceBind) {
-      const tmpFile = path.join(os.tmpdir(), `dsh-51job-bind-${randomUUID()}.json`)
+      const tmpFile = path.join(resolveSafeTempDir(), `dsh-51job-bind-${randomUUID()}.json`)
       try {
         await fs.writeFile(
           tmpFile,
@@ -3248,7 +3252,7 @@ export class ChannelSessionCoordinator {
       }
     }
 
-    const tmpFile = path.join(os.tmpdir(), `dsh-liepin-bind-${randomUUID()}.json`)
+    const tmpFile = path.join(resolveSafeTempDir(), `dsh-liepin-bind-${randomUUID()}.json`)
     try {
       await fs.writeFile(tmpFile, `${JSON.stringify(bindingPayload, null, 2)}\n`, {
         encoding: 'utf8',
@@ -3341,6 +3345,10 @@ export class ChannelSessionCoordinator {
     const current = this.getStatus(slotKey)
     if (current.state !== 'ai_running' && current.state !== 'syncing_to_ai') {
       return current
+    }
+    const existingLease = this.activeTaskByPlatform.get(slotKey)
+    if (existingLease && typeof patch.activeActionLabel === 'string' && patch.activeActionLabel.trim()) {
+      existingLease.taskLabel = patch.activeActionLabel.trim()
     }
     return this.transition(slotKey, {
       ...(patch.activeToolName !== undefined ? { activeToolName: patch.activeToolName } : {}),
@@ -4346,10 +4354,14 @@ export class ChannelSessionCoordinator {
       return { acquired: true, newlyAcquired: false, lease: { ...existing } }
     }
     const label = platformDisplayName(platform)
+    const liveStatus = this.getStatus(slotKey)
+    const liveActionLabel =
+      (typeof liveStatus.activeActionLabel === 'string' && liveStatus.activeActionLabel.trim()) ||
+      existing.taskLabel
     return {
       acquired: false,
-      holder: { ...existing },
-      reason: `当前该账号正在执行另一项任务（${label} · ${existing.taskLabel}），为模仿人类单线操作与防风控，同一账号严禁交错执行。请等待当前任务完成后再继续（同平台其他账号可独立并行操作）。`
+      holder: { ...existing, taskLabel: liveActionLabel },
+      reason: `当前该账号正在执行另一项任务（${label} · ${liveActionLabel}），为模仿人类单线操作与防风控，同一账号严禁交错执行。请等待当前任务完成后再继续（同平台其他账号可独立并行操作）。`
     }
   }
 
@@ -4390,6 +4402,9 @@ export class ChannelSessionCoordinator {
       (current.state === 'ai_running' || current.state === 'syncing_to_ai') &&
       current.lockMode === 'auto_turn'
     ) {
+      // Item #332: Always record WebView handover boundary when releasing back to human_gui
+      // so the next round within the handover window NEVER bypasses the 5-10s socket-drain cooldown.
+      this.recordWebviewActivity(slotKey)
       return this.transition(slotKey, {
         state: 'human_gui',
         lockMode: 'idle',
@@ -4449,8 +4464,11 @@ export class ChannelSessionCoordinator {
     const nextLockMode: ChannelLockMode =
       options.manualTakeover === false ? 'idle' : 'manual_human_takeover'
     this.activeTaskByPlatform.delete(slotKey)
+    // Item #332: Always record WebView activity when returning to `human_gui` (including after
+    // `auto_turn` release with `manualTakeover: false`) so `armHandoverCooldown()` NEVER skips
+    // the 5-10s socket-drain cooldown on immediate next-round re-entry.
+    this.recordWebviewActivity(slotKey)
     if (options.manualTakeover !== false) {
-      this.recordWebviewActivity(slotKey)
       this.freshWhoamiCache.delete(slotKey)
     }
 
@@ -4697,13 +4715,15 @@ export class ChannelSessionCoordinator {
           return
         }
         const latestWarn = latest.workspaceWarning
-        const latestIsWriteLock = Boolean(
+        const latestIsManagedHealthOrLock = Boolean(
           latestWarn &&
             (latestWarn.canReconcileStaleLock ||
-              isWriteLockErrorCode(latestWarn.code, latestWarn.message))
+              isWriteLockErrorCode(latestWarn.code, latestWarn.message) ||
+              latestWarn.code === MULTI_DEVICE_COLLISION_SUSPECTED_CODE ||
+              latestWarn.code === ZHILIAN_ERROR_CIRCUIT_OPEN_CODE)
         )
         if (residualWarning) {
-          if (!latestWarn || latestIsWriteLock) {
+          if (!latestWarn || latestIsManagedHealthOrLock) {
             const changed =
               !latestWarn ||
               latestWarn.code !== residualWarning.code ||
@@ -4715,7 +4735,7 @@ export class ChannelSessionCoordinator {
               this.transition(slotKey, { workspaceWarning: residualWarning })
             }
           }
-        } else if (latestIsWriteLock) {
+        } else if (latestIsManagedHealthOrLock) {
           this.transition(slotKey, { workspaceWarning: null })
         }
       })
@@ -4734,12 +4754,32 @@ export class ChannelSessionCoordinator {
       now: this.now,
       isPidAlive: this.isPidAlive
     }).catch(() => null)
-    if (!lockInspection) return null
-    if (lockInspection.staleLocks.length === 0 && lockInspection.unresolvedIntents.length === 0) {
-      return null
+    if (lockInspection && (lockInspection.staleLocks.length > 0 || lockInspection.unresolvedIntents.length > 0)) {
+      const code = lockInspection.staleLocks.length > 0 ? 'WRITE_LOCK_PRESENT' : 'UNRESOLVED_REQUESTS'
+      return buildLockOrUnresolvedWorkspaceWarning(platform, code, lockInspection)
     }
-    const code = lockInspection.staleLocks.length > 0 ? 'WRITE_LOCK_PRESENT' : 'UNRESOLVED_REQUESTS'
-    return buildLockOrUnresolvedWorkspaceWarning(platform, code, lockInspection)
+    if (platform === 'zhilian') {
+      const health = await inspectZhilianHealthSignals(slotDir, { now: this.now }).catch(() => null)
+      if (health?.errorCircuitOpen) {
+        return {
+          code: health.errorCircuitOpen.code,
+          message: health.errorCircuitOpen.message,
+          remediation: health.errorCircuitOpen.remediation,
+          canClearStop: false,
+          isProtectiveCooldown: true,
+          cooldownUntil: health.errorCircuitOpen.cooldownUntil
+        }
+      }
+      if (health?.multiDeviceCollision) {
+        return {
+          code: health.multiDeviceCollision.code,
+          message: health.multiDeviceCollision.message,
+          remediation: health.multiDeviceCollision.remediation,
+          canClearStop: false
+        }
+      }
+    }
+    return null
   }
 
   private async buildEnrichedWorkspaceWarning(

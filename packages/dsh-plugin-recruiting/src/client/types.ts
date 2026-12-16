@@ -307,6 +307,14 @@ export interface RecruitingApiClient {
     disconnected: boolean
     mode?: 'injected' | 'electron_session' | 'noop'
   }>
+  recordChannelWebviewActivity?: (
+    platform: PlatformId,
+    accountId?: string
+  ) => Promise<{
+    platform: PlatformId
+    accountId: string
+    lastWebviewActivityAt: number | null
+  }>
   reconcileStaleLock?: (
     platform: PlatformId,
     options?: {
@@ -594,6 +602,19 @@ export function createFetchRecruitingApiClient(
       }>(
         fetchImpl,
         `${prefix}/api/recruiting/channels/${encodeURIComponent(platform)}/disconnect-webview`,
+        {
+          method: 'POST',
+          body: JSON.stringify(accountId && accountId !== 'default' ? { accountId } : {})
+        }
+      ),
+    recordChannelWebviewActivity: (platform, accountId) =>
+      fetchJsonEnvelope<{
+        platform: PlatformId
+        accountId: string
+        lastWebviewActivityAt: number | null
+      }>(
+        fetchImpl,
+        `${prefix}/api/recruiting/channels/${encodeURIComponent(platform)}/webview-activity`,
         {
           method: 'POST',
           body: JSON.stringify(accountId && accountId !== 'default' ? { accountId } : {})

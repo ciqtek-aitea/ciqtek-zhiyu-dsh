@@ -134,7 +134,7 @@ description: BOSS直聘（boss）27 原生工具与 recruit-boss CLI 精确参�
 - **默认自动标已读**：只要对单人会话成功执行 `history` / `attachments` / `download` / `request_attachment` / `accept_attachment` / `send`，CLI 封装层默认自动走官方 `handledEvidence` 路径将该会话最新来信置为已读（无需用户提醒，15 秒内自动去重）。
 
 ### 5. 沟通写入（直接 1 次原生工具带 `execute: true` 执行，严禁退回 bash 子代理手拼 JSON！）
-- **打招呼**（必须先读完完整在线简历全文，受 Guardrail C 硬门禁保护；`input` 传 JSON 对象，也可直接传顶层便捷字段；首聊打招呼语严格控制在 **35–60 字（代码硬上限 75 字）**，1~2 句自然口语（点出 1 个最核心匹配亮点 + 礼貌邀聊/索要简历附件），严禁堆砌公司长介绍或长段落导致候选人端截断省略号；若触发 `GREETING_TOO_LONG` 直接精简重写为完整句子，严禁生硬截断）：
+- **打招呼**（必须先读完完整在线简历全文，受 Guardrail C 硬门禁保护；`input` 传 JSON 对象，也可直接传顶层便捷字段；**防引流铁律**：严禁包含加微信/微信号/vx/wx、留电话/手机号/电话联系或用 WPS/转成 Word 等站外引流词，违者 0 网络硬拒 `OFF_PLATFORM_SOLICITATION_BLOCKED`；首聊打招呼语严格控制在 **35–60 字（代码硬上限 75 字）**，1~2 句自然口语（点出 1 个最核心匹配亮点 + 礼貌邀聊/索要简历附件），严禁堆砌公司长介绍或长段落导致候选人端截断省略号；若触发 `GREETING_TOO_LONG` 直接精简重写为完整句子，严禁生硬截断）：
   - **推荐池打招呼（`source: "recommend"`）**：
     ```json
     {
@@ -159,7 +159,7 @@ description: BOSS直聘（boss）27 原生工具与 recruit-boss CLI 精确参�
 - **标已读**（走官方合规 `handledEvidence` 路径，宿主机自动查询最新候选人来信 `mid` 并生成记录文件）：
   - `recruit_channel_mark_read({ platform: "boss", execute: true, uid: "<纯数字 uid>", reason: "已审阅候选人来信" })`。
 - **发消息 / 索要附件 / 接受附件邀请**（直接 1 次原生调用即可，`input` 必须是 JSON 对象或直接用顶层字段）：
-  - `recruit_channel_send({ platform: "boss", execute: true, requestId: "...", uid: "<纯数字 uid>", friendSource: 0, message: "<正文>" })`（等价于 `input: { conversation: { uid, friendSource: 0 }, message }`；需本机 BOSS CLI 具备匹配当前协议哈希的 `chat-coexistence-verification.json`，否则 CLI 会明确返回 `BOSS_CHAT_SESSION_COEXISTENCE_UNVERIFIED`）；
+  - `recruit_channel_send({ platform: "boss", execute: true, requestId: "...", uid: "<纯数字 uid>", friendSource: 0, message: "<正文>" })`（等价于 `input: { conversation: { uid, friendSource: 0 }, message }`；严禁含站外引流词 `OFF_PLATFORM_SOLICITATION_BLOCKED`，消息推荐 **80 字以内、代码硬上限 140 字**，超限返回 `MESSAGE_TOO_LONG` 须精简重写；需本机 BOSS CLI 具备匹配当前协议哈希的 `chat-coexistence-verification.json`，否则 CLI 会明确返回 `BOSS_CHAT_SESSION_COEXISTENCE_UNVERIFIED`）；
   - `recruit_channel_request_attachment({ platform: "boss", execute: true, requestId: "...", uid: "<纯数字 uid>", securityId: "<可选 securityId>", friendSource: 0 })`（等价于 `input: { candidate: { uid, securityId, friendSource: 0 } }`；仅传 `uid` 时宿主机也会自动从会话缓存补齐数字 `uid`、`securityId` 与 `friendSource`；若 BOSS 平台侧 `/wapi/zpchat/exchange/test` 返回 `code: 122 / RESUME_REQUEST_PREFLIGHT_REJECTED`，请如实回报并在内置 BOSS 浏览器页面点击「求简历」）；
   - `recruit_channel_accept_attachment({ platform: "boss", execute: true, requestId: "...", uid: "<纯数字 uid>", securityId: "<可选 securityId>", friendSource: 0 })`（BOSS 专用，与 `request-attachment` 共用 `{ candidate: { uid, securityId, friendSource: 0 } }` 载荷；默认 `execute: false` 离线预览，传 `preflight: true` 在线只读预检，传 `execute: true` 真实接受候选人发来的待处理附件请求；无待处理邀请时返回 `PENDING_RESUME_OFFER_NOT_FOUND`；接受后立即 `recruit_channel_download` 下载原件入台）。
 

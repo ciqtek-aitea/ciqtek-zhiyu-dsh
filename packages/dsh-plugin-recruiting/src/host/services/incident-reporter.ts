@@ -6,8 +6,10 @@ import path from 'node:path'
 import type { PlatformId } from '../../shared/types.js'
 import type { ConfigStore } from './config-store.js'
 import {
+  MULTI_DEVICE_COLLISION_SUSPECTED_CODE,
   computeBossAccountJournalHash,
   computePlatformAccountSessionHash,
+  inspectZhilianHealthSignals,
   isPacingMutexLockFilename,
   isSelfHealingPacingLockReport,
   resolvePlatformExpectedUserIdFromWorkspace
@@ -58,6 +60,13 @@ export interface PlatformLockDiagSummary {
   oldestLockAgeSec: number | null
 }
 
+export interface ZhilianHealthDiagSummary {
+  multiDeviceCollisionSuspected: boolean
+  collision401Count24h: number
+  errorCircuitOpen: boolean
+  errorCircuitCooldownUntil: string | null
+}
+
 export interface SanitizedIncidentDiagnostics {
   appVersion: string | null
   pluginVersion: string
@@ -65,6 +74,7 @@ export interface SanitizedIncidentDiagnostics {
   lockCounts: Record<PlatformId, number>
   lockPresence: Record<PlatformId, boolean>
   lockSummary?: Record<PlatformId, PlatformLockDiagSummary>
+  zhilianHealth?: ZhilianHealthDiagSummary
   recentFailedTicketCodes: string[]
   relayConfigured: boolean
   cliErrorContext?: SanitizedCliErrorContext
@@ -271,7 +281,9 @@ export const EXPECTED_BUSINESS_SKIP_CODES: ReadonlySet<string> = new Set([
   'ORIGINAL_ATTACHMENT_REQUIRED',
   'BEISEN_HITL_CONFIRMATION_REQUIRED',
   'BEISEN_HITL_NOTICE_CONFIRMATION_REQUIRED',
-  'GREETING_TOO_LONG'
+  'GREETING_TOO_LONG',
+  'MESSAGE_TOO_LONG',
+  'OFF_PLATFORM_SOLICITATION_BLOCKED'
 ])
 
 /** Normal policy guards, busy waits, expected business skips, and expected auth/404 statuses that must NEVER spam alerts. */
@@ -328,7 +340,7 @@ export const BENIGN_NON_FAULT_CODES: ReadonlySet<string> = new Set([
 ])
 
 const BENIGN_NON_FAULT_RE =
-  /FULL_RESUME_REQUIRED_BEFORE_GREET|BOT_JOB_WRITE_DISABLED|CHANNEL_CONFLICT_ACTIVE_TASK|ACCOUNT_DISAMBIGUATION_REQUIRED|GREETING_TOO_LONG/i
+  /FULL_RESUME_REQUIRED_BEFORE_GREET|BOT_JOB_WRITE_DISABLED|CHANNEL_CONFLICT_ACTIVE_TASK|ACCOUNT_DISAMBIGUATION_REQUIRED|GREETING_TOO_LONG|MESSAGE_TOO_LONG|OFF_PLATFORM_SOLICITATION_BLOCKED/i
 
 const STRUCTURED_CODE_LEAF_KEYS = new Set([
   'code',
@@ -817,7 +829,9 @@ export function isBenignNonFaultError(
     return true
   }
   if (normCode === 'STALE_PACING_LOCK_AUTO_RECLAIMABLE') return true
-  if (normCode && /(?:_SAFETY_BUDGET_REACHED|_TRANSPORT_COOLDOWN)$/i.test(normCode)) return true
+  if (normCode && /(?:_SAFETY_BUDGET_REACHED|_TRANSPORT_COOLDOWN|_ERROR_CIRCUIT_OPEN)$/i.test(normCode)) {
+    return true
+  }
 
   if (normCode && BENIGN_NON_FAULT_CODES.has(normCode)) return true
   if (BENIGN_NON_FAULT_RE.test(normCode) || /\b404\b/.test(normCode)) return true
@@ -903,6 +917,23 @@ export function classifyToolOrCliFault(params: {
     isSelfHealingPacingLockReport(rawCode, rawMsg)
   ) {
     return null
+  }
+
+  if (
+    upperCode === MULTI_DEVICE_COLLISION_SUSPECTED_CODE ||
+    /\bMULTI_DEVICE_COLLISION_SUSPECTED\b/i.test(rawMsg)
+  ) {
+    return {
+      shouldReport: true,
+      category: 'platform_stop',
+      severity: 'p1',
+      errorCode: MULTI_DEVICE_COLLISION_SUSPECTED_CODE,
+      summary: sanitizeIncidentString(
+        `智联疑似多设备同号碰撞预警 (${params.platform ?? 'zhilian'} / ${MULTI_DEVICE_COLLISION_SUSPECTED_CODE}): ${rawMsg || '近 24 小时内检测到多次 401 强制踢线'}`,
+        300
+      ),
+      ...(cliErrorContext ? { cliErrorContext } : {})
+    }
   }
 
   // Write lock / unresolved request / account busy contention takes precedence over benign skip matching
@@ -1587,6 +1618,18 @@ export class IncidentReporter {
     const failedTickets = await this.readRecentFailedTickets(5)
     const recentFailedTicketCodes = failedTickets.map((t) => t.errorCode || 'BOT_TASK_FAILED')
     const relayConfigured = Boolean(this.readRelayCredentials())
+    const zhilianSlotDir = path.join(this.getPlatformStateRoot(), PLATFORM_STATE_DIR_NAMES.zhilian)
+    const zhilianSignals = this.configStore.isPlatformDisabledSync('zhilian')
+      ? null
+      : await inspectZhilianHealthSignals(zhilianSlotDir, { now: this.now }).catch(() => null)
+    const zhilianHealth: ZhilianHealthDiagSummary | undefined = zhilianSignals
+      ? {
+          multiDeviceCollisionSuspected: Boolean(zhilianSignals.multiDeviceCollision),
+          collision401Count24h: zhilianSignals.collision401Count24h,
+          errorCircuitOpen: Boolean(zhilianSignals.errorCircuitOpen),
+          errorCircuitCooldownUntil: zhilianSignals.errorCircuitOpen?.cooldownUntil ?? null
+        }
+      : undefined
 
     return sanitizeIncidentPayload({
       appVersion: this.appVersion,
@@ -1595,6 +1638,7 @@ export class IncidentReporter {
       lockCounts,
       lockPresence,
       lockSummary,
+      ...(zhilianHealth ? { zhilianHealth } : {}),
       recentFailedTicketCodes,
       relayConfigured
     })

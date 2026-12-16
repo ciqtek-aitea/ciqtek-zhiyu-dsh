@@ -7,6 +7,17 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 
+# Sanitize stale/ephemeral sandbox TMPDIR/TEMP/TMP (e.g. /tmp/oacp-*) before builds
+unset TEMP TMP
+if [[ -z "${TMPDIR:-}" || "${TMPDIR}" == */tmp/oacp-* || ! -d "${TMPDIR}" || ! -w "${TMPDIR}" ]]; then
+  DARWIN_TMP="$(getconf DARWIN_USER_TEMP_DIR 2>/dev/null || true)"
+  if [[ -n "$DARWIN_TMP" && -d "$DARWIN_TMP" && -w "$DARWIN_TMP" ]]; then
+    export TMPDIR="$DARWIN_TMP"
+  else
+    export TMPDIR="/tmp"
+  fi
+fi
+
 DSH_HOME_DIR="${DSH_HOME:-$HOME/.dsh}"
 PROFILE_NAME="desktop"
 PLUGIN_DIR="$REPO_ROOT/packages/dsh-plugin-recruiting"

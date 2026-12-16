@@ -14,8 +14,15 @@ import {
   DEFAULT_BOSS_RECOMMEND_GREETING_FALLBACK,
   DEFAULT_ZHILIAN_GREETING_FALLBACK,
   GREETING_TOO_LONG_ERROR_CODE,
+  MESSAGE_TOO_LONG_ERROR_CODE,
+  OFF_PLATFORM_SOLICITATION_BLOCKED_ERROR_CODE,
   validateChannelGreetPayloadLength,
-  type ChannelGreetLengthValidationResult
+  validateChannelOutboundMessagePolicy,
+  type ChannelGreetLengthValidationResult,
+  type OffPlatformSolicitationValidationResult,
+  type OutboundMessageAction,
+  type OutboundMessagePolicyValidationResult,
+  type SendMessageLengthValidationResult
 } from '../../shared/greeting-policy.js'
 import type {
   ChannelSlotKey,
@@ -23,6 +30,8 @@ import type {
   ResolvedChannelAccountSlot
 } from '../../shared/types.js'
 import { redactSecrets } from './secret-store.js'
+import { isUnsafeEphemeralTempPath, resolveSafeTempDir } from './safe-temp-dir.js'
+export { isUnsafeEphemeralTempPath, resolveSafeTempDir }
 import { sniffAttachmentFormatFromFile } from './talent-pool-store.js'
 import {
   archiveLockFileToResolved,
@@ -1564,10 +1573,14 @@ export function sanitizeCliNonNegativeInt(raw: unknown, maxVal = 3_600_000): num
 
 export const PROTECTIVE_COOLDOWN_CODES: ReadonlySet<string> = new Set([
   'LIEPIN_SAFETY_BUDGET_REACHED',
-  'LIEPIN_TRANSPORT_COOLDOWN'
+  'LIEPIN_TRANSPORT_COOLDOWN',
+  'ZHILIAN_SAFETY_BUDGET_REACHED',
+  'ZHILIAN_TRANSPORT_COOLDOWN',
+  'ZHILIAN_ERROR_CIRCUIT_OPEN'
 ])
 
-const PROTECTIVE_COOLDOWN_CODE_RE = /(?:_SAFETY_BUDGET_REACHED|_TRANSPORT_COOLDOWN)$/i
+const PROTECTIVE_COOLDOWN_CODE_RE =
+  /(?:_SAFETY_BUDGET_REACHED|_TRANSPORT_COOLDOWN|_ERROR_CIRCUIT_OPEN)$/i
 
 export function isProtectiveCooldownCode(
   code?: string | null,
@@ -1932,16 +1945,17 @@ export function classifyLiepinSignal(
     }
   }
 
-  // Item #290: Classify protective anti-ban cooldown codes cleanly BEFORE workspace/risk patterns.
-  // Never misclassify *_SAFETY_BUDGET_REACHED / *_TRANSPORT_COOLDOWN (or isSafetyCooldown: true) as risk_blocked or workspace_or_config!
+  // Item #290 + Item #332: Classify protective anti-ban cooldown codes cleanly BEFORE workspace/risk patterns.
+  // Never misclassify *_SAFETY_BUDGET_REACHED / *_TRANSPORT_COOLDOWN / *_ERROR_CIRCUIT_OPEN (or isSafetyCooldown: true) as risk_blocked or workspace_or_config!
   const matchedProtectiveCooldownCode = isProtectiveCooldownCode(upperPayloadCode, errorMeta)
     ? upperPayloadCode || `${platCodePrefix}_SAFETY_BUDGET_REACHED`
-    : (/\b([A-Z0-9]+_(?:SAFETY_BUDGET_REACHED|TRANSPORT_COOLDOWN))\b/i
+    : (/\b([A-Z0-9]+_(?:SAFETY_BUDGET_REACHED|TRANSPORT_COOLDOWN|ERROR_CIRCUIT_OPEN))\b/i
         .exec(inspectText)?.[1]
         ?.toUpperCase() ?? '')
   if (matchedProtectiveCooldownCode) {
     const cooldownUntilLabel = errorMeta?.cooldownUntil?.trim() || ''
     const isBudget = /_SAFETY_BUDGET_REACHED$/i.test(matchedProtectiveCooldownCode)
+    const isCircuit = /_ERROR_CIRCUIT_OPEN$/i.test(matchedProtectiveCooldownCode)
     const quotaTag =
       errorMeta?.observed !== undefined &&
       errorMeta?.observed !== null &&
@@ -1951,7 +1965,9 @@ export function classifyLiepinSignal(
         : ''
     const baseChinese = isBudget
       ? `已触发防封安全限流保护${quotaTag}${cooldownUntilLabel ? `，自动暂停至 ${cooldownUntilLabel}` : '，已自动暂停本窗口访问'}（保护账号安全，非封号，到期自动恢复）。`
-      : `已触发连续超时冷静保护${quotaTag}${cooldownUntilLabel ? `，自动暂停至 ${cooldownUntilLabel}` : '，已自动进入冷静期'}（防止网络抖动或高频脉冲撞墙，到期自动恢复）。`
+      : isCircuit
+        ? `已触发连续错误保护熔断${quotaTag}${cooldownUntilLabel ? `，自动暂停至 ${cooldownUntilLabel}` : '，已自动进入冷却期'}（防止连续报错风暴触发风控，到期自动恢复）。`
+        : `已触发连续超时冷静保护${quotaTag}${cooldownUntilLabel ? `，自动暂停至 ${cooldownUntilLabel}` : '，已自动进入冷静期'}（防止网络抖动或高频脉冲撞墙，到期自动恢复）。`
     return {
       exitCode: exitCode === 0 ? 1 : exitCode,
       category: 'business_error',
@@ -1964,6 +1980,25 @@ export function classifyLiepinSignal(
       remediation: cooldownUntilLabel
         ? `当前为防封主动限流/冷静保护，无需人工解封；请等待至 ${cooldownUntilLabel} 后再继续。`
         : '当前为防封主动限流/冷静保护，无需人工解封；请等待冷静期结束后自动恢复。'
+    }
+  }
+
+  if (
+    upperPayloadCode === 'MULTI_DEVICE_COLLISION_SUSPECTED' ||
+    /\bMULTI_DEVICE_COLLISION_SUSPECTED\b/i.test(inspectText)
+  ) {
+    return {
+      exitCode: exitCode === 0 ? 1 : exitCode,
+      category: 'workspace_or_config',
+      kind: 'workspace_or_config',
+      isRiskBlocked: false,
+      isAuthLost: false,
+      retryable: false,
+      code: 'MULTI_DEVICE_COLLISION_SUSPECTED',
+      chineseReason:
+        '近 24 小时内检测到多次 401 强制踢线，疑似存在多设备/多端同时登录同一智联账号碰撞，极易触发账号异常风控。',
+      remediation:
+        '请立即排查是否在其他电脑、手机或旧自动化脚本登录了同一智联账号，保持一机一号专用并稳定后再恢复自动寻聘。'
     }
   }
 
@@ -2488,9 +2523,14 @@ export function buildEnhancedProcessEnv(params: {
     pushDir(existing)
   }
 
+  const safeTmpDir = resolveSafeTempDir({ baseEnv: base })
+
   return {
     ...base,
     PATH: pathEntries.join(path.delimiter),
+    TMPDIR: safeTmpDir,
+    TEMP: safeTmpDir,
+    TMP: safeTmpDir,
     ...(params.hrWorkspace ? { RECRUIT_WORKSPACE: params.hrWorkspace } : {}),
     ...(params.sessionFilePath ? { LIEPIN_SESSION_FILE: params.sessionFilePath } : {}),
     ...(params.extraEnv ?? {})
@@ -2622,7 +2662,7 @@ async function withTempJsonInputFile<T>(
   payload: Record<string, unknown>,
   fn: (filePath: string) => Promise<T>
 ): Promise<T> {
-  const tmpFile = path.join(os.tmpdir(), `${prefix}-${randomUUID()}.json`)
+  const tmpFile = path.join(resolveSafeTempDir(), `${prefix}-${randomUUID()}.json`)
   await fs.writeFile(tmpFile, `${JSON.stringify(payload, null, 2)}\n`, {
     encoding: 'utf8',
     mode: 0o600
@@ -3627,6 +3667,130 @@ export function buildGreetingTooLongCliResult(
     durationMs: 0,
     subcommand: 'greet'
   }
+}
+
+export function buildMessageTooLongCliResult(
+  platform: PlatformId,
+  validation: SendMessageLengthValidationResult
+): CliExecutionResult<Record<string, unknown>> {
+  const msg =
+    validation.message ||
+    `沟通消息过长（当前 ${validation.length} 字，超过代码硬上限 ${validation.maxChars} 字）：请精简重写至 ${validation.recommendedRange} 字以内后重试，严禁生硬截断。`
+  const remediation =
+    '请将沟通消息精简重写至 80 字以内（最多 1~2 句自然站内口语，硬上限 140 字）后重试，严禁发送超长模板墙或生硬截断。'
+  const signal: LiepinSignalClassification = {
+    exitCode: 3,
+    category: 'business_error',
+    kind: 'business_error',
+    isRiskBlocked: false,
+    isAuthLost: false,
+    retryable: false,
+    code: MESSAGE_TOO_LONG_ERROR_CODE,
+    chineseReason: msg,
+    remediation
+  }
+  return {
+    ok: false,
+    exitCode: 3,
+    category: 'business_error',
+    data: {
+      retryable: false,
+      platform,
+      action: 'send',
+      errorCode: MESSAGE_TOO_LONG_ERROR_CODE,
+      ...(validation.field ? { field: validation.field } : {}),
+      length: validation.length,
+      maxChars: validation.maxChars,
+      recommendedRange: validation.recommendedRange,
+      remediation
+    },
+    errorCode: MESSAGE_TOO_LONG_ERROR_CODE,
+    errorMessage: msg,
+    rawStdout: '',
+    rawStderr: msg,
+    signal,
+    durationMs: 0,
+    subcommand: 'send'
+  }
+}
+
+export function buildOffPlatformSolicitationBlockedCliResult(
+  platform: PlatformId,
+  action: OutboundMessageAction,
+  validation: OffPlatformSolicitationValidationResult | OutboundMessagePolicyValidationResult
+): CliExecutionResult<Record<string, unknown>> {
+  const msg =
+    validation.message ||
+    '防引流合规门禁拦截（OFF_PLATFORM_SOLICITATION_BLOCKED）：严禁在自动打招呼或发消息中引导候选人加微信、留电话/手机号或使用第三方工具。'
+  const remediation =
+    '请删除所有加微信/留电话/手机号/WPS/转 Word 等站外引流表述，改用纯站内合规话术或平台原生「索要附件简历」功能后重试。'
+  const signal: LiepinSignalClassification = {
+    exitCode: 3,
+    category: 'business_error',
+    kind: 'business_error',
+    isRiskBlocked: false,
+    isAuthLost: false,
+    retryable: false,
+    code: OFF_PLATFORM_SOLICITATION_BLOCKED_ERROR_CODE,
+    chineseReason: msg,
+    remediation
+  }
+  return {
+    ok: false,
+    exitCode: 3,
+    category: 'business_error',
+    data: {
+      retryable: false,
+      platform,
+      action,
+      errorCode: OFF_PLATFORM_SOLICITATION_BLOCKED_ERROR_CODE,
+      ...(validation.field ? { field: validation.field } : {}),
+      ...(validation.matchedRule ? { matchedRule: validation.matchedRule } : {}),
+      ...(validation.matchedSnippet ? { matchedSnippet: validation.matchedSnippet } : {}),
+      remediation
+    },
+    errorCode: OFF_PLATFORM_SOLICITATION_BLOCKED_ERROR_CODE,
+    errorMessage: msg,
+    rawStdout: '',
+    rawStderr: msg,
+    signal,
+    durationMs: 0,
+    subcommand: action
+  }
+}
+
+export function buildOutboundMessagePolicyBlockedCliResult(
+  platform: PlatformId,
+  validation: OutboundMessagePolicyValidationResult
+): CliExecutionResult<Record<string, unknown>> {
+  if (validation.code === OFF_PLATFORM_SOLICITATION_BLOCKED_ERROR_CODE) {
+    return buildOffPlatformSolicitationBlockedCliResult(platform, validation.action, validation)
+  }
+  if (validation.code === MESSAGE_TOO_LONG_ERROR_CODE) {
+    return buildMessageTooLongCliResult(platform, {
+      ok: false,
+      normalizedText: '',
+      length: validation.length ?? 0,
+      maxChars: 140,
+      recommendedMaxChars: 80,
+      recommendedRange: '<=80',
+      code: MESSAGE_TOO_LONG_ERROR_CODE,
+      message: validation.message,
+      field: validation.field
+    })
+  }
+  return buildGreetingTooLongCliResult(platform, {
+    ok: false,
+    normalizedText: '',
+    length: validation.length ?? 0,
+    maxChars: 75,
+    recommendedMinChars: 35,
+    recommendedMaxChars: 60,
+    recommendedRange: '35-60',
+    code: GREETING_TOO_LONG_ERROR_CODE,
+    message: validation.message,
+    field: validation.field
+  })
 }
 
 export class NodeCliRunner {
@@ -9431,10 +9595,16 @@ export class NodeCliRunner {
       isAutoMarkRead?: boolean
     } = {}
   ): Promise<CliExecutionResult<Record<string, unknown>>> {
-    if (subcommand === 'greet') {
-      const greetingCheck = validateChannelGreetPayloadLength(platform, params.input)
-      if (!greetingCheck.ok) {
-        return buildGreetingTooLongCliResult(platform, greetingCheck)
+    if (subcommand === 'greet' || subcommand === 'send') {
+      const policyCheck = validateChannelOutboundMessagePolicy(platform, subcommand, params.input)
+      if (!policyCheck.ok) {
+        return buildOutboundMessagePolicyBlockedCliResult(platform, policyCheck)
+      }
+      if (subcommand === 'greet') {
+        const greetingCheck = validateChannelGreetPayloadLength(platform, params.input)
+        if (!greetingCheck.ok) {
+          return buildGreetingTooLongCliResult(platform, greetingCheck)
+        }
       }
     }
 

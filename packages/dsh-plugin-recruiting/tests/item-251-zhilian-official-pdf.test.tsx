@@ -271,7 +271,7 @@ describe('Item #251 — Zhilian Official PDF Export, Workbench Preview & Control
     })
     expect(exportZhilianSpy).toHaveBeenCalledTimes(0)
 
-    // V7 Hook 1: Greeted Zhilian candidate enters Workbench -> exports 1 time into online-export/ (NEVER attachments/)
+    // Item #332 P0 Anti-Ban: Cold greet MUST NOT auto-export Zhilian official PDF (0 export calls on greet)
     const greetRes = (await byName.get('recruit_channel_greet')!.execute({
       platform: 'zhilian',
       execute: true,
@@ -283,20 +283,17 @@ describe('Item #251 — Zhilian Official PDF Export, Workbench Preview & Control
         candidate: { userId: 'zl_rec_1', resumeNumber: 'RES_REC_1', resumeLanguage: '1', jobNumber: 'CC000J1' }
       }
     })) as { data?: { onlineResumeExportHydration?: { attempted?: boolean; ok?: boolean } } }
-    expect(exportZhilianSpy).toHaveBeenCalledTimes(1)
-    expect(greetRes.data?.onlineResumeExportHydration?.attempted).toBe(true)
-    expect(greetRes.data?.onlineResumeExportHydration?.ok).toBe(true)
+    expect(exportZhilianSpy).toHaveBeenCalledTimes(0)
+    expect(greetRes.data?.onlineResumeExportHydration).toBeUndefined()
 
     const afterGreet = await talentPoolStore.getTalentPoolCandidate('zl_rec_1', 'zhilian')
-    expect(afterGreet?.profile.onlineResumeExport?.verified).toBe(true)
-    expect(afterGreet?.profile.onlineResumeExport?.source).toBe('zhilian_official_save_local')
-    expect(afterGreet?.profile.onlineResumeExport?.archivedPath).toContain(`${path.sep}online-export${path.sep}`)
+    expect(afterGreet?.profile.onlineResumeExport).toBeUndefined()
     // Strict physical isolation: profile.attachment MUST remain unverified!
     expect(afterGreet?.profile.attachment.verified).toBe(false)
     expect(afterGreet?.profile.attachment.kind).toBe('none')
     expect(await talentPoolStore.resolveArchivedAttachment('zl_rec_1', 'zhilian')).toBeNull()
 
-    // V7 Hook 2: Active IM Zhilian resume enters Workbench -> exports 1 time, then second call dedups (`already_exported`)
+    // V7 Hook 2: Active IM Zhilian resume enters Workbench -> exports 1 time into online-export/, then second call dedups (`already_exported`)
     await byName.get('recruit_channel_resume')!.execute({
       platform: 'zhilian',
       candidateRef: 'RES_IM_1',
@@ -304,7 +301,16 @@ describe('Item #251 — Zhilian Official PDF Export, Workbench Preview & Control
       jobId: 'CC000J2',
       input: { jobNumber: 'CC000J2', resumeNumber: 'RES_IM_1', resumeLanguage: '1', context: 'im' }
     })
-    expect(exportZhilianSpy).toHaveBeenCalledTimes(2)
+    expect(exportZhilianSpy).toHaveBeenCalledTimes(1)
+
+    const afterIm =
+      (await talentPoolStore.getTalentPoolCandidate('zl_im_1', 'zhilian')) ??
+      (await talentPoolStore.getTalentPoolCandidate('RES_IM_1', 'zhilian'))
+    expect(afterIm?.profile.onlineResumeExport?.verified).toBe(true)
+    expect(afterIm?.profile.onlineResumeExport?.source).toBe('zhilian_official_save_local')
+    expect(afterIm?.profile.onlineResumeExport?.archivedPath).toContain(`${path.sep}online-export${path.sep}`)
+    expect(afterIm?.profile.attachment.verified).toBe(false)
+    expect(afterIm?.profile.attachment.kind).toBe('none')
 
     await byName.get('recruit_channel_resume')!.execute({
       platform: 'zhilian',
@@ -313,8 +319,8 @@ describe('Item #251 — Zhilian Official PDF Export, Workbench Preview & Control
       jobId: 'CC000J2',
       input: { jobNumber: 'CC000J2', resumeNumber: 'RES_IM_1', resumeLanguage: '1', context: 'im' }
     })
-    // Deduped — still 2 calls total!
-    expect(exportZhilianSpy).toHaveBeenCalledTimes(2)
+    // Deduped — still 1 call total!
+    expect(exportZhilianSpy).toHaveBeenCalledTimes(1)
 
     // V7 Hook 3: Attachment download for Zhilian — export failure degrades gracefully and NEVER blocks original attachment archive
     exportZhilianSpy.mockResolvedValueOnce(
@@ -333,14 +339,14 @@ describe('Item #251 — Zhilian Official PDF Export, Workbench Preview & Control
         onlineResumeExportHydration?: { attempted?: boolean; ok?: boolean; errorCode?: string }
       }
     }
-    expect(exportZhilianSpy).toHaveBeenCalledTimes(3)
+    expect(exportZhilianSpy).toHaveBeenCalledTimes(2)
     expect(dlRes.data?.workbenchArchived?.archived).toBe(true)
     expect(dlRes.data?.workbenchArchived?.verified).toBe(true)
     expect(dlRes.data?.onlineResumeExportHydration?.ok).toBe(false)
     expect(dlRes.data?.onlineResumeExportHydration?.errorCode).toBe('ZHILIAN_ONLINE_EXPORT_UNAVAILABLE')
 
-    // V7 Daily cap: when DSH_ZHILIAN_AUTO_EXPORT_DAILY_CAP=2 (already 2 succeeded today), further auto-export skips
-    process.env.DSH_ZHILIAN_AUTO_EXPORT_DAILY_CAP = '2'
+    // V7 Daily cap: when DSH_ZHILIAN_AUTO_EXPORT_DAILY_CAP=1 (already 1 succeeded today, persisted on disk), further auto-export skips
+    process.env.DSH_ZHILIAN_AUTO_EXPORT_DAILY_CAP = '1'
     await byName.get('recruit_channel_resume')!.execute({
       platform: 'zhilian',
       candidateRef: 'RES_IM_CAP',
@@ -348,7 +354,7 @@ describe('Item #251 — Zhilian Official PDF Export, Workbench Preview & Control
       jobId: 'CC000J4',
       input: { jobNumber: 'CC000J4', resumeNumber: 'RES_IM_CAP', resumeLanguage: '1', context: 'im' }
     })
-    expect(exportZhilianSpy).toHaveBeenCalledTimes(3)
+    expect(exportZhilianSpy).toHaveBeenCalledTimes(2)
 
     // V14: Bot tool recruit_calibration_get NEVER exposes transient onlineExportContactUrls
     const calGet = (await byName.get('recruit_calibration_get')!.execute({

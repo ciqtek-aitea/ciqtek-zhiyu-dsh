@@ -132,6 +132,31 @@ async function copyFiltered(srcDir, dstDir) {
   }
 }
 
+function resolveSafeScriptTempDir() {
+  for (const raw of [process.env.TMPDIR, process.env.TEMP, process.env.TMP]) {
+    if (typeof raw !== 'string') continue
+    const clean = raw.trim()
+    if (!clean || !path.isAbsolute(clean) || /(?:^|\/)(?:private\/)?tmp\/oacp-[^/]*(?:\/|$)/i.test(clean)) {
+      continue
+    }
+    try {
+      if (fsSync.statSync(clean).isDirectory()) {
+        fsSync.accessSync(clean, fsSync.constants.W_OK | fsSync.constants.R_OK | fsSync.constants.X_OK)
+        return clean
+      }
+    } catch {
+      // try next
+    }
+  }
+  const fallback = path.join(os.homedir(), '.local', 'share', 'zhiyu-workbench', '.workbench', 'tmp')
+  try {
+    fsSync.mkdirSync(fallback, { recursive: true, mode: 0o700 })
+    return fallback
+  } catch {
+    return '/tmp'
+  }
+}
+
 async function main() {
   const opts = parseArgs(process.argv.slice(2))
   const nodeBin = resolveNode24(opts.nodeBin)
@@ -140,7 +165,7 @@ async function main() {
 
   try {
     if (!sourceDir) {
-      tmpClone = await fs.mkdtemp(path.join(os.tmpdir(), 'bundle-recruiting-cli-'))
+      tmpClone = await fs.mkdtemp(path.join(resolveSafeScriptTempDir(), 'bundle-recruiting-cli-'))
       console.log(`[bundle-cli] Cloning ${opts.repo}#${opts.branch}...`)
       const clone = spawnSync(
         'git',

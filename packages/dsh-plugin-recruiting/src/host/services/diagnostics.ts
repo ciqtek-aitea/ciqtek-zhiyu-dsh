@@ -7,8 +7,11 @@ import {
 } from './channel-coordinator.js'
 import type { ConfigStore } from './config-store.js'
 import {
+  MULTI_DEVICE_COLLISION_SUSPECTED_CODE,
+  ZHILIAN_ERROR_CIRCUIT_OPEN_CODE,
   formatLockTelemetrySummary,
   inspectSlotLocksAndIntents,
+  inspectZhilianHealthSignals,
   isSelfHealingPacingLockReport,
   isWriteLockErrorCode
 } from './lock-inspector.js'
@@ -168,13 +171,16 @@ export async function runRecruitingDiagnostics(
       const slotDir = deps.channelCoordinator.getSlotStateDir(platform)
       const slotWorkspaceDir =
         deps.channelCoordinator.getSlotWorkspaceDir?.(`${platform}:default`) ?? config.hrWorkspace
-      const [lockInspection, stopInspection, doctorRes] = await Promise.all([
+      const [lockInspection, stopInspection, doctorRes, zhilianHealth] = await Promise.all([
         inspectSlotLocksAndIntents(slotDir, { platform, workspaceDir: slotWorkspaceDir }).catch(
           () => null
         ),
         inspectPlatformStopFile(platform, stateRootOverride).catch(() => null),
         nodeCheck.ok && deps.cliRunner
           ? deps.cliRunner.channelDoctor(platform, config.hrWorkspace).catch(() => null)
+          : Promise.resolve(null),
+        platform === 'zhilian'
+          ? inspectZhilianHealthSignals(slotDir).catch(() => null)
           : Promise.resolve(null)
       ])
 
@@ -251,6 +257,39 @@ export async function runRecruitingDiagnostics(
           status: 'fail',
           summary: status.interventionReason || '待人工介入处理风控或掉线',
           remediation: `请前往左侧「${label}」页完成安全验证或重新扫码登录。`
+        }
+      }
+
+      const doctorHealthIssue =
+        platform === 'zhilian'
+          ? (doctorIssues.find((i) =>
+              /MULTI_DEVICE_COLLISION_SUSPECTED|ZHILIAN_ERROR_CIRCUIT_OPEN/i.test(i.code)
+            ) ?? null)
+          : null
+
+      if (platform === 'zhilian' && (zhilianHealth?.multiDeviceCollision || doctorHealthIssue?.code === MULTI_DEVICE_COLLISION_SUSPECTED_CODE)) {
+        const collision = zhilianHealth?.multiDeviceCollision
+        return {
+          id: platform,
+          label: `${label}会话与写锁状态`,
+          status: 'warn',
+          summary: `${MULTI_DEVICE_COLLISION_SUSPECTED_CODE}：${collision?.message || doctorHealthIssue?.message || '24 小时内检测到多次 401 强制踢线，疑似多设备登录碰撞'}`,
+          remediation:
+            collision?.remediation ||
+            '请立即排查是否在其他电脑/手机/旧脚本登录同一智联账号，保持一机一号专用。'
+        }
+      }
+
+      if (platform === 'zhilian' && (zhilianHealth?.errorCircuitOpen || doctorHealthIssue?.code === ZHILIAN_ERROR_CIRCUIT_OPEN_CODE)) {
+        const circuit = zhilianHealth?.errorCircuitOpen
+        return {
+          id: platform,
+          label: `${label}会话与写锁状态`,
+          status: 'warn',
+          summary: `${ZHILIAN_ERROR_CIRCUIT_OPEN_CODE}：${circuit?.message || doctorHealthIssue?.message || '智联连续错误保护熔断已开启'}`,
+          remediation:
+            circuit?.remediation ||
+            '当前为防封连续错误保护熔断，无需人工解封；请等待冷却窗口结束后自动恢复。'
         }
       }
 

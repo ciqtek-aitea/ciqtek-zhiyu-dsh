@@ -167,8 +167,8 @@ description: 智联招聘（zhilian）27 原生工具与 recruit-zhilian CLI 精
 - **默认自动标已读**：只要对单人会话成功执行 `history` / `attachments` / `download` / `request_attachment` / `send`，CLI 封装层默认自动调用 `communication mark-read --execute` 置为已读（若 `send`/`request-attachment` 已内置确认 `markReadConfirmed: true` 则直接复用不重复发请求；无需用户提醒）。
 
 ### 5. 沟通写入（仅当明确授权触达时执行）
-- **前置硬门禁**：必须已读完并归档该候选人的完整在线简历全文，否则禁止 `recruit_channel_greet`；首聊打招呼语严格控制在 **35–60 字（代码硬上限 75 字）**，1~2 句自然口语（点出 1 个最核心匹配亮点 + 礼貌邀聊/索要简历附件），严禁堆砌公司长介绍或长段落导致候选人端截断省略号；若触发 `GREETING_TOO_LONG` 直接精简重写为完整句子，严禁生硬截断。
-- **开聊打招呼**：`recruit_channel_greet({ platform: "zhilian", execute: true, input: { jobNumber, source: "recommend" | "search", candidate: { resumeNumber, resumeLanguage, userId }, greetingText } })`（注意 `source` 必须与真实发现来源一致，严禁拿 recommend 掩盖 search）。
+- **前置硬门禁 & 防引流铁律**：必须已读完并归档该候选人的完整在线简历全文，否则禁止 `recruit_channel_greet`；**严禁在任何自动打招呼或发消息中引导候选人加微信/留微信号/vx/wx、留电话/手机号/电话联系、或用 WPS/转成 Word**（违者 0 网络硬拒 `OFF_PLATFORM_SOLICITATION_BLOCKED`，仅允许纯站内合规话术及原生「索要附件简历」）；首聊打招呼语严格控制在 **35–60 字（代码硬上限 75 字）**，1~2 句自然口语（点出 1 个最核心匹配亮点 + 礼貌邀聊/索要简历附件），严禁堆砌公司长介绍或长段落导致候选人端截断省略号；若触发 `GREETING_TOO_LONG` 直接精简重写为完整句子，严禁生硬截断；沟通跟进 `recruit_channel_send` 推荐 **80 字以内（代码硬上限 140 字）**，超限 0 网络返回 `MESSAGE_TOO_LONG`，必须精简重写为 1~2 句自然站内口语。
+- **开聊打招呼**：`recruit_channel_greet({ platform: "zhilian", execute: true, input: { jobNumber, source: "recommend" | "search", candidate: { resumeNumber, resumeLanguage, userId }, greetingText } })`（注意 `source` 必须与真实发现来源一致，严禁拿 recommend 掩盖 search；已取消打招呼后自动批量导出官方 PDF，仅在 HR 手动导出/候选用 IM 回复或下载附件时按需触发，且日导出上限持久化为 `15` 次/天，重启不归零）。
 - **发消息 / 索要附件 / 标已读**：分别使用 `recruit_channel_send`、`recruit_channel_request_attachment`、`recruit_channel_mark_read`（执行时传 `execute: true` 与固定 `requestId`）。
 
 ---
@@ -176,8 +176,8 @@ description: 智联招聘（zhilian）27 原生工具与 recruit-zhilian CLI 精
 ## 三、同账号单线铁律、多账号隔离、禁发岗红线与异常速查
 - **铁律 a（同一账号单线串行、同轮可串行推进多岗位、同平台不同账号完全独立可并行）**：智联招聘**同一个账号**任意时刻仅允许 1 个请求/动作在途（**严禁一轮内对同一账号并行调用多个工具**，严禁同时跑搜索+聊天或多岗并发，严禁使用 `&`/`xargs -P`/`parallel`/后台进程并发跑同一账号 CLI），但**同一轮任务内同一个账号完全可以按顺序串行推进多个不同岗位**（如先串行做完 A 岗搜索→读简历→打招呼，再串行切 B 岗或做收件箱跟进）。同平台不同账号拥有独立会话与锁，可安全并行调度，单号掉线/风控绝不拖垮其他在线账号。
 - **铁律 b（全面禁止岗位发布/上线/下架/修改/删除）**：当前已代码级硬禁用四平台一切岗位创建/建草稿、发布、上线、下架、修改、复制、重开与删除操作（仅保留只读查岗 `recruit_channel_jobs`）。用户提出此类请求时，必须直接明确拒绝并引导用户自行在智联招聘官网或左侧内嵌「智联」页签手动发布/管理。
-- **铁律 c（在线简历读取无固定份数人为上限，受限维度是打招呼/触达次数与仿人类节拍）**：智联招聘在线简历免费读取，**不设单轮读取份数人为上限**；防风控靠单账号严格串行、仿人类单次请求节拍（`1~3s`）与合理控制单轮打招呼/触达批次（持续串行读简历直至打满本轮打招呼/触达目标或候选人池见底）。面对多岗位或高配额需求（如 13 岗各打招呼 20 次），可在同账号内按顺序串行推进多个岗位，并按**打招呼/触达批次**逐轮拆分，每轮完成后先向 HR 汇报再推进下一轮；智联“零遗漏硬见底”指跨轮断点续翻，单轮仍严守串行与合理打招呼节奏（`recruit_round_save_review` 每次 3–5 人分批落盘仅防 JSON 输出截断，并非读简历总数上限）。
-- **铁律 d（风控/安全验证 0 重试硬停、严禁自解）**：遇 `ACCOUNT_ON_HOLD` / `ZHILIAN_PLATFORM_PAUSED` / `ZHILIAN_RISK_BLOCKED` / `ZHILIAN_RATE_LIMITED` / `*_RISK_BLOCKED` / `PLATFORM_STOPPED` / 掉线 / 需扫码 / 风控验证，立即 **0 重试硬停**，**严禁尝试 `clear-hold` / `clear-stop`、删改 `platform-stop.json`、`account-sessions/*.state.json`、`last-request.json` 或操作 SQLite `holds` 表等任何自解命令**，回复引导 HR 点击 **Bots 左下角「智联」** 处理后再继续。
+- **铁律 c（在线简历读取无固定份数人为上限，智联分层防封节拍、拟人休息与日安全预算）**：智联招聘在线简历免费读取，**不设单轮读取份数人为上限**（持续串行读简历直至打满本轮打招呼/触达目标或候选人池见底），但严格执行全新防封节奏：**动作分层降速**（搜索/推荐/读简历 `6~15s`；打招呼/发消息/索要附件 `15~30s`；内部子请求 `1.5~4s`）+ **拟人休息**（每 `6~8` 次操作自动休息 `90~180s`）+ **持久化安全预算**（日打招呼安全上限 **`35` 次/天**，低于平台 50 上限，严禁撞日上限；取消打招呼自动导出 PDF，按需导出日上限 **`15` 次/天** 持久化落盘跨重启不重置；账号经历 `100715`/认证解封后必须执行 **`48~72h` 低频冷却期**，日打招呼 ≤10~15 次且暂停自动 `send-message`）。面对多岗位或高配额需求，在同账号内按顺序串行推进多个岗位并按安全预算逐轮拆分，每轮完成后先向 HR 汇报再推进下一轮（智联“零遗漏硬见底”指跨轮断点续翻，单轮仍严守串行与安全预算；`recruit_round_save_review` 每次 3–5 人分批落盘仅防 JSON 输出截断，并非读简历总数上限）。
+- **铁律 d（风控/安全验证/熔断/多设备碰撞预警 0 重试硬停、严禁自解）**：遇 `ACCOUNT_ON_HOLD` / `ZHILIAN_PLATFORM_PAUSED` / `ZHILIAN_RISK_BLOCKED` / `ZHILIAN_RATE_LIMITED` / `*_RISK_BLOCKED` / `PLATFORM_STOPPED` / 掉线 / 需扫码 / 风控验证，立即 **0 重试硬停**，**严禁尝试 `clear-hold` / `clear-stop`、删改 `platform-stop.json`、`account-sessions/*.state.json`、`last-request.json` 或操作 SQLite `holds` 表等任何自解命令**，回复引导 HR 点击 **Bots 左下角「智联」** 处理后再继续；遇 **`ZHILIAN_ERROR_CIRCUIT_OPEN`**（连续错误自动触发保护性熔断冷却）须静候冷却窗口结束，切勿反复重试；遇 **`MULTI_DEVICE_COLLISION_SUSPECTED`**（24 小时内检测到 `>=3` 次 `code=401` 强制踢线）立即向 `@zp`/HR 发出多设备同号登录碰撞预警，要求确认是否在其他电脑/手机/脚本登录同一智联账号。
 - **铁律 e（严禁绕过工具节拍器）**：严禁写 bash `sleep` / `for` 循环脚本绕过原生工具节拍器。
 - **高效率零浪费与引擎进度条铁律**：
   - `recruit_channel_search` / `recommend` / `inbox` 已内建紧凑预去重卡片投影（直接内联 `freshCards`/`items` 与 `ledgerStatus`，严禁调用 `bash python3` 拆文件解析）；

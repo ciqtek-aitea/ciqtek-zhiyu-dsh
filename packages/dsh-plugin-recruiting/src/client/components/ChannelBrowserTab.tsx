@@ -11,6 +11,7 @@ import {
   Plus,
   RefreshCw,
   ShieldAlert,
+  ShieldCheck,
   Sparkles,
   Star,
   Trash2,
@@ -83,7 +84,9 @@ const RISK_HOLD_CODE_RE =
   /LIEPIN_REJECTED|LIEPIN_RISK_BLOCKED|LIEPIN_RATE_LIMITED|LIEPIN_FORBIDDEN_403|BOSS_RISK_CONFIRMATION_REQUIRED|BOSS_RATE_LIMITED|BOSS_PLATFORM_PAUSED|BOSS_ACCOUNT_RISK_PAUSED|ZHILIAN_RISK_BLOCKED|ZHILIAN_RATE_LIMITED|ZHILIAN_PLATFORM_PAUSED|FIFTYONEJOB_RISK_BLOCKED|FIFTYONEJOB_RATE_LIMITED|RISK_BLOCKED|RISK_VERIFICATION_REQUIRED|RATE_LIMITED|PLATFORM_STOPPED|PLATFORM_PAUSED/i
 
 const PROTECTIVE_COOLDOWN_CODE_RE =
-  /^(?:LIEPIN_SAFETY_BUDGET_REACHED|LIEPIN_TRANSPORT_COOLDOWN)$/i
+  /^(?:LIEPIN_SAFETY_BUDGET_REACHED|LIEPIN_TRANSPORT_COOLDOWN|ZHILIAN_SAFETY_BUDGET_REACHED|ZHILIAN_TRANSPORT_COOLDOWN|ZHILIAN_ERROR_CIRCUIT_OPEN)$|(?:_SAFETY_BUDGET_REACHED|_TRANSPORT_COOLDOWN|_ERROR_CIRCUIT_OPEN)$/i
+
+const MULTI_DEVICE_COLLISION_CODE_RE = /^MULTI_DEVICE_COLLISION_SUSPECTED$/i
 
 function isRiskHoldBannerStatus(status?: ChannelSessionStatus): boolean {
   if (!status) return false
@@ -598,6 +601,16 @@ export function ChannelBrowserTab({
   const [visitedSlots, setVisitedSlots] = useState<Set<ChannelSlotKey>>(
     () => new Set<ChannelSlotKey>()
   )
+  // Item #332: After an automated `auto_turn` releases to idle `human_gui` (`manualTakeover: false`),
+  // keep `<webview>` in lightweight standby until HR clicks "进入人工页面 / 打开官方页" or needs
+  // manual intervention (`manual_human_takeover` / `intervention_required` / `paused_risk` / `logged_out`).
+  const [autoTurnStandbySlots, setAutoTurnStandbySlots] = useState<Set<ChannelSlotKey>>(
+    () => new Set<ChannelSlotKey>()
+  )
+  const autoTurnStandbySlotsRef = useRef<Set<ChannelSlotKey>>(new Set())
+  const prevSlotModeRef = useRef<
+    Map<ChannelSlotKey, { state?: ChannelSessionStatus['state']; lockMode?: ChannelSessionStatus['lockMode'] }>
+  >(new Map())
   const [statusLoaded, setStatusLoaded] = useState(false)
   const [sseDegraded, setSseDegraded] = useState(false)
   const [descriptors, setDescriptors] = useState<readonly ChannelDescriptor[]>(
@@ -1079,17 +1092,58 @@ export function ChannelBrowserTab({
   const hasMultipleSlotsOnActivePlatform = activePlatformSlots.length > 1
   const canManageAccounts = Boolean(apiClient.createChannelAccount)
 
-  // Item #290 P0-2: Physically evict locked slots from `visitedSlots` and sever partition sockets
-  // across ALL 4 platforms so ZERO `<webview>` stays mounted in the background while locked!
+  // Item #290 P0-2 + Item #332: Physically evict locked slots from `visitedSlots`, sever partition sockets,
+  // and place slots returning from automated `auto_turn` -> idle `human_gui` into lightweight standby
+  // so background scheduled turns never immediately auto-remount WebSocket-heavy `<webview>`s.
   const lockedPartitionsRef = useRef<Map<ChannelSlotKey, string>>(new Map())
 
   useEffect(() => {
+    const standbyAdds: ChannelSlotKey[] = []
+    const standbyDeletes: ChannelSlotKey[] = []
+    for (const [skKey, st] of Object.entries(slotStatusMap)) {
+      if (!st) continue
+      const sk = skKey as ChannelSlotKey
+      const prevMeta = prevSlotModeRef.current.get(sk)
+      const wasAutoTurnLocked =
+        (prevMeta?.state === 'ai_running' || prevMeta?.state === 'syncing_to_ai') &&
+        prevMeta?.lockMode === 'auto_turn'
+      const isIdleHumanRelease = st.state === 'human_gui' && st.lockMode === 'idle'
+      const needsImmediateHumanWebview =
+        (st.state === 'human_gui' && st.lockMode === 'manual_human_takeover') ||
+        st.state === 'intervention_required' ||
+        String(st.state) === 'paused_risk' ||
+        st.state === 'logged_out'
+
+      if (wasAutoTurnLocked && isIdleHumanRelease) {
+        standbyAdds.push(sk)
+      } else if (needsImmediateHumanWebview || isChannelLockedStatus(st)) {
+        standbyDeletes.push(sk)
+      }
+      prevSlotModeRef.current.set(sk, { state: st.state, lockMode: st.lockMode })
+    }
+
+    let standbyChanged = false
+    for (const sk of standbyAdds) {
+      if (!autoTurnStandbySlotsRef.current.has(sk)) {
+        autoTurnStandbySlotsRef.current.add(sk)
+        standbyChanged = true
+      }
+    }
+    for (const sk of standbyDeletes) {
+      if (autoTurnStandbySlotsRef.current.delete(sk)) {
+        standbyChanged = true
+      }
+    }
+    if (standbyChanged) {
+      setAutoTurnStandbySlots(new Set(autoTurnStandbySlotsRef.current))
+    }
+
     setVisitedSlots((prev) => {
       let changed = false
       const next = new Set<ChannelSlotKey>()
       for (const sk of prev) {
         const st = slotStatusMap[sk]
-        if (isChannelLockedStatus(st)) {
+        if (isChannelLockedStatus(st) || autoTurnStandbySlotsRef.current.has(sk)) {
           changed = true
         } else {
           next.add(sk)
@@ -1135,17 +1189,55 @@ export function ChannelBrowserTab({
     }
   }, [browserBridge])
 
-  // Only mount a slot's `<webview>` once active, status has loaded, AND it is NOT locked by AI!
-  // Any slot that transitions to locked is physically unmounted above (0 background `<webview>`s).
-  useEffect(() => {
-    if (!isActive || !statusLoaded || activeIsAiLocked) return
+  const activeIsAutoTurnStandby =
+    !activeIsAiLocked && statusLoaded && autoTurnStandbySlots.has(activeSlotKey)
+
+  const handleOpenOfficialPageFromStandby = useCallback(() => {
+    autoTurnStandbySlotsRef.current.delete(activeSlotKey)
+    setAutoTurnStandbySlots(new Set(autoTurnStandbySlotsRef.current))
     setVisitedSlots((prev) => {
       if (prev.has(activeSlotKey)) return prev
       const next = new Set(prev)
       next.add(activeSlotKey)
       return next
     })
-  }, [activeSlotKey, isActive, statusLoaded, activeIsAiLocked])
+    void apiClient
+      .recordChannelWebviewActivity?.(activePlatform, activeAccountId)
+      ?.catch(() => undefined)
+  }, [activeAccountId, activePlatform, activeSlotKey, apiClient])
+
+  // Only mount a slot's `<webview>` once active, status has loaded, NOT locked by AI, AND NOT in
+  // post-auto_turn idle standby! Whenever `<webview>` mounts/activates, report WebView activity
+  // to the host coordinator so `armHandoverCooldown()` NEVER skips the 5-10s socket-drain cooldown.
+  useEffect(() => {
+    if (
+      !isActive ||
+      !statusLoaded ||
+      activeIsAiLocked ||
+      autoTurnStandbySlots.has(activeSlotKey) ||
+      autoTurnStandbySlotsRef.current.has(activeSlotKey)
+    ) {
+      return
+    }
+    setVisitedSlots((prev) => {
+      if (prev.has(activeSlotKey)) return prev
+      const next = new Set(prev)
+      next.add(activeSlotKey)
+      return next
+    })
+    void apiClient
+      .recordChannelWebviewActivity?.(activePlatform, activeAccountId)
+      ?.catch(() => undefined)
+  }, [
+    activeAccountId,
+    activePlatform,
+    activeSlotKey,
+    isActive,
+    statusLoaded,
+    activeIsAiLocked,
+    autoTurnStandbySlots,
+    apiClient
+  ])
 
   const handleSelectAccountSlot = (platform: PlatformId, accountId: string) => {
     setSelectedAccountByPlatform((prev) => ({ ...prev, [platform]: accountId }))
@@ -2238,8 +2330,11 @@ export function ChannelBrowserTab({
         const warn = activeStatus.workspaceWarning
         const isProtectiveCooldown =
           Boolean(warn.isProtectiveCooldown) || PROTECTIVE_COOLDOWN_CODE_RE.test(warn.code)
+        const isMultiDeviceCollision =
+          !isProtectiveCooldown && MULTI_DEVICE_COLLISION_CODE_RE.test(warn.code)
         const isStopPause =
           !isProtectiveCooldown &&
+          !isMultiDeviceCollision &&
           (Boolean(warn.canClearStop) ||
             /PLATFORM_(?:PAUSED|STOPPED)|ACCOUNT_ON_HOLD|WORKSPACE_ON_HOLD/i.test(warn.code))
         const isRiskHoldStop = isStopPause && isRiskHoldBannerStatus(activeStatus)
@@ -2247,6 +2342,7 @@ export function ChannelBrowserTab({
         const upstreamChips = formatUpstreamDiagnosticChips(warn.upstreamDetails)
         const isWriteLockWarning =
           !isProtectiveCooldown &&
+          !isMultiDeviceCollision &&
           (Boolean(warn.canReconcileStaleLock) ||
             /WRITE_LOCK_PRESENT|UNRESOLVED_REQUESTS|UNRESOLVED_REQUEST_INTENT|ACCOUNT_LOCK_PRESENT|ACCOUNT_LOCK_UNRESOLVED|ACCOUNT_ACTION_UNRESOLVED|STALE_WRITE_LOCK_DEAD_PID|STALE_WRITE_LOCK|WRITE_LOCK_STUCK|EXTERNAL_ACTION_UNKNOWN|ACCOUNT_BUSY|ACCOUNT_LOCKED|LOCK_BUSY|STALE_ACCOUNT_LOCK/i.test(
               warn.code
@@ -2260,20 +2356,22 @@ export function ChannelBrowserTab({
             data-testid={
               isProtectiveCooldown
                 ? `${activePlatform}-protective-cooldown-banner`
-                : isStopPause
-                  ? `${activePlatform}-stop-pause-banner`
-                  : isWriteLockWarning
-                    ? `${activePlatform}-stale-lock-banner`
-                    : undefined
+                : isMultiDeviceCollision
+                  ? `${activePlatform}-multi-device-collision-banner`
+                  : isStopPause
+                    ? `${activePlatform}-stop-pause-banner`
+                    : isWriteLockWarning
+                      ? `${activePlatform}-stale-lock-banner`
+                      : undefined
             }
             className={`flex shrink-0 flex-wrap items-center justify-between gap-3 border-b px-3 py-2 text-[11.5px] ${
-              isStopPause || isWriteLockWarning
+              isStopPause || isWriteLockWarning || isMultiDeviceCollision
                 ? 'border-status-warning-border bg-status-warning-bg/85 text-status-warning'
                 : 'border-border-default bg-bg-subtle text-text-secondary'
             }`}
           >
             <div className="flex min-w-0 flex-1 items-start gap-2">
-              {isStopPause || isWriteLockWarning ? (
+              {isStopPause || isWriteLockWarning || isMultiDeviceCollision ? (
                 <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-status-warning" />
               ) : (
                 <Info className="mt-0.5 h-4 w-4 shrink-0 text-accent-ai" />
@@ -2284,17 +2382,21 @@ export function ChannelBrowserTab({
                     ? `${activeDescriptor.label}${
                         hasMultipleSlotsOnActivePlatform ? ` · ${activeSlotDisplayName}` : ''
                       }防封安全限流 / 冷静保护（${warn.code}）`
-                    : isStopPause
+                    : isMultiDeviceCollision
                       ? `${activeDescriptor.label}${
                           hasMultipleSlotsOnActivePlatform ? ` · ${activeSlotDisplayName}` : ''
-                        }安全暂停保护（已暂停自动访问${
-                          hasMultipleSlotsOnActivePlatform ? '，不影响同平台其他账号运行' : ''
-                        }）`
-                      : isWriteLockWarning
+                        }多设备登录碰撞预警（${warn.code}）`
+                      : isStopPause
                         ? `${activeDescriptor.label}${
                             hasMultipleSlotsOnActivePlatform ? ` · ${activeSlotDisplayName}` : ''
-                          } 有 ${lockCount} 条因网络中断未确认的${lockOpZh}，为防止重复打扰候选人已暂停自动${lockOpZh}`
-                        : `工作区配置提示（${warn.code}）`}
+                          }安全暂停保护（已暂停自动访问${
+                            hasMultipleSlotsOnActivePlatform ? '，不影响同平台其他账号运行' : ''
+                          }）`
+                        : isWriteLockWarning
+                          ? `${activeDescriptor.label}${
+                              hasMultipleSlotsOnActivePlatform ? ` · ${activeSlotDisplayName}` : ''
+                            } 有 ${lockCount} 条因网络中断未确认的${lockOpZh}，为防止重复打扰候选人已暂停自动${lockOpZh}`
+                          : `工作区配置提示（${warn.code}）`}
                 </div>
                 <div>{warn.message}</div>
                 {!isStopPause && isWriteLockWarning && showOneClickConfirm && (
@@ -2811,6 +2913,46 @@ export function ChannelBrowserTab({
                   <span>立即人工接管</span>
                 </button>
               )}
+            </div>
+          </div>
+        )}
+
+        {activeIsAutoTurnStandby && (
+          <div
+            data-testid={
+              activeAccountId === DEFAULT_ACCOUNT_SLOT_ID
+                ? `${activePlatform}-auto-turn-standby-card`
+                : `${activeSlotKey}-auto-turn-standby-card`
+            }
+            data-slot-key={activeSlotKey}
+            className="flex h-full w-full flex-col items-center justify-center bg-bg-canvas p-6 text-center select-none"
+          >
+            <div className="w-[430px] max-w-full space-y-3 rounded-[10px] border border-border-default bg-bg-elevated p-5 text-center shadow-sm">
+              <div className="mx-auto flex h-11 w-11 items-center justify-center rounded-full bg-bg-subtle text-text-secondary">
+                <ShieldCheck className="h-5 w-5 text-status-success" />
+              </div>
+              <div className="space-y-1.5">
+                <div className="text-[14px] font-semibold text-text-primary">
+                  {activeDescriptor.label}
+                  {hasMultipleSlotsOnActivePlatform ? ` · ${activeSlotDisplayName}` : ''} · 低扰动待机就绪
+                </div>
+                <p className="text-[12px] leading-relaxed text-text-secondary">
+                  本轮 AI 自动寻聘已结束，通道已恢复空闲就绪（下一轮定时/自动任务可直接接管执行）。为避免频繁挂载官方页长连接触发双端风控，当前保持轻量待机；如需人工查看或操作官网页面，点击下方按钮即可随时打开。
+                </p>
+              </div>
+              <button
+                type="button"
+                data-testid={
+                  activeAccountId === DEFAULT_ACCOUNT_SLOT_ID
+                    ? `${activePlatform}-open-official-page-btn`
+                    : `${activeSlotKey}-open-official-page-btn`
+                }
+                onClick={handleOpenOfficialPageFromStandby}
+                className="inline-flex h-[32px] items-center justify-center gap-1.5 rounded-md bg-action-primary-bg px-4 text-[12.5px] font-medium text-action-primary-text hover:bg-action-primary-hover"
+              >
+                <Hand className="h-3.5 w-3.5" />
+                <span>进入人工页面 / 打开官方页</span>
+              </button>
             </div>
           </div>
         )}

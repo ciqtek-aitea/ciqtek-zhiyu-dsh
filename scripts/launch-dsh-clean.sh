@@ -1,0 +1,60 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Clean macOS launcher for DeepSeek Harness (Item #332):
+# Clears stale/sandbox TEMP/TMP/TMPDIR (e.g. /tmp/oacp-*) and resolves macOS DARWIN_USER_TEMP_DIR
+# so DSH and child `recruit-*` CLIs never inherit an expired ephemeral temp directory.
+#
+# Usage:
+#   bash scripts/launch-dsh-clean.sh [--dry-run] [--app "DeepSeek Harness"]
+
+DRY_RUN=0
+APP_NAME="DeepSeek Harness"
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --dry-run)
+      DRY_RUN=1
+      shift
+      ;;
+    --app)
+      APP_NAME="$2"
+      shift 2
+      ;;
+    -h|--help)
+      echo "Usage: scripts/launch-dsh-clean.sh [--dry-run] [--app \"DeepSeek Harness\"]"
+      exit 0
+      ;;
+    *)
+      echo "Unknown option: $1" >&2
+      exit 1
+      ;;
+  esac
+done
+
+unset TEMP TMP
+DARWIN_TMP="$(getconf DARWIN_USER_TEMP_DIR 2>/dev/null || true)"
+if [[ -n "$DARWIN_TMP" && -d "$DARWIN_TMP" && -w "$DARWIN_TMP" ]]; then
+  CLEAN_TMPDIR="$DARWIN_TMP"
+elif [[ -n "${TMPDIR:-}" && "${TMPDIR}" != */tmp/oacp-* && -d "${TMPDIR}" && -w "${TMPDIR}" ]]; then
+  CLEAN_TMPDIR="$TMPDIR"
+else
+  WORKBENCH_TMP="$HOME/.local/share/zhiyu-workbench/.workbench/tmp"
+  mkdir -p "$WORKBENCH_TMP"
+  chmod 700 "$WORKBENCH_TMP" 2>/dev/null || true
+  if [[ -d "$WORKBENCH_TMP" && -w "$WORKBENCH_TMP" ]]; then
+    CLEAN_TMPDIR="$WORKBENCH_TMP"
+  else
+    CLEAN_TMPDIR="/tmp"
+  fi
+fi
+
+export TMPDIR="$CLEAN_TMPDIR"
+
+if [[ "$DRY_RUN" -eq 1 ]]; then
+  echo "[launch-dsh-clean] DRY_RUN TMPDIR=$TMPDIR (TEMP/TMP cleared)"
+  echo "[launch-dsh-clean] Would run: env -u TEMP -u TMP TMPDIR=\"$TMPDIR\" open -a \"$APP_NAME\""
+  exit 0
+fi
+
+env -u TEMP -u TMP TMPDIR="$TMPDIR" open -a "$APP_NAME"

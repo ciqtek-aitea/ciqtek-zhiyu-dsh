@@ -1184,3 +1184,240 @@ export async function archiveLockFileToResolved(
     return null
   }
 }
+
+export const MULTI_DEVICE_COLLISION_SUSPECTED_CODE = 'MULTI_DEVICE_COLLISION_SUSPECTED' as const
+export const ZHILIAN_ERROR_CIRCUIT_OPEN_CODE = 'ZHILIAN_ERROR_CIRCUIT_OPEN' as const
+export const DEFAULT_ZHILIAN_401_COLLISION_THRESHOLD_24H = 3 as const
+const MS_24H = 24 * 60 * 60 * 1000
+
+export interface ZhilianMultiDeviceCollisionSignal {
+  readonly code: typeof MULTI_DEVICE_COLLISION_SUSPECTED_CODE
+  readonly count24h: number
+  readonly threshold: number
+  readonly latestAt: string | null
+  readonly message: string
+  readonly remediation: string
+}
+
+export interface ZhilianErrorCircuitSignal {
+  readonly code: typeof ZHILIAN_ERROR_CIRCUIT_OPEN_CODE
+  readonly cooldownUntil: string | null
+  readonly consecutiveErrors: number | null
+  readonly reason: string | null
+  readonly message: string
+  readonly remediation: string
+}
+
+export interface ZhilianHealthSignals {
+  readonly collision401Count24h: number
+  readonly multiDeviceCollision: ZhilianMultiDeviceCollisionSignal | null
+  readonly errorCircuitOpen: ZhilianErrorCircuitSignal | null
+}
+
+function is401KickRecord(obj: Record<string, unknown>): boolean {
+  const httpStatus = Number(obj.httpStatus ?? obj.status ?? obj.statusCode ?? NaN)
+  if (httpStatus === 401) return true
+  const rawBiz = obj.businessCode ?? obj.bizCode ?? obj.errorCode ?? obj.code
+  if (rawBiz === 401 || String(rawBiz ?? '').trim() === '401') return true
+  const combined = [
+    obj.code,
+    obj.errorCode,
+    obj.reason,
+    obj.message,
+    obj.archiveReason,
+    obj.businessMsg,
+    obj.businessMsgSnippet
+  ]
+    .filter((v) => typeof v === 'string' && v.trim().length > 0)
+    .join(' ')
+  if (!combined) return false
+  if (/MULTI_DEVICE_COLLISION_SUSPECTED/i.test(combined)) return true
+  if (/\b401\b/.test(combined)) return true
+  return /(?:ZHILIAN_SESSION_INVALID|SESSION_EXPIRED|SESSION_INVALID|LOGIN_REQUIRED|UNAUTHORIZED).*(?:401|踢|失效|过期)/i.test(
+    combined
+  )
+}
+
+function parseTimestampMsFromStopRecord(
+  obj: Record<string, unknown>,
+  fallbackMtimeMs?: number
+): number | null {
+  const candidates = [
+    obj.occurredAt,
+    obj.stoppedAt,
+    obj.createdAt,
+    obj.at,
+    obj.timestamp,
+    obj.updatedAt,
+    obj.archivedAt
+  ]
+  for (const raw of candidates) {
+    if (typeof raw === 'number' && Number.isFinite(raw) && raw > 1_000_000_000_000) {
+      return raw
+    }
+    if (typeof raw === 'string' && raw.trim()) {
+      const parsed = Date.parse(raw.trim())
+      if (Number.isFinite(parsed)) return parsed
+    }
+  }
+  return typeof fallbackMtimeMs === 'number' && Number.isFinite(fallbackMtimeMs)
+    ? fallbackMtimeMs
+    : null
+}
+
+function parseFutureIsoMs(raw: unknown, nowMs: number): { iso: string; ms: number } | null {
+  if (typeof raw === 'number' && Number.isFinite(raw) && raw > nowMs) {
+    return { iso: new Date(raw).toISOString(), ms: raw }
+  }
+  if (typeof raw === 'string' && raw.trim()) {
+    const ms = Date.parse(raw.trim())
+    if (Number.isFinite(ms) && ms > nowMs) {
+      return { iso: new Date(ms).toISOString(), ms }
+    }
+  }
+  return null
+}
+
+/**
+ * Item #332: Zero-network read-only inspection of Zhilian slot health signals on disk:
+ *  1. `MULTI_DEVICE_COLLISION_SUSPECTED`: `>=3` `code=401` session kicks within rolling 24h
+ *     across `resolved-stops/*.json` + active `platform-stop.json`.
+ *  2. `ZHILIAN_ERROR_CIRCUIT_OPEN`: active consecutive-error circuit-breaker cooldown window
+ *     persisted in `safety-budget.json` / `zhilian-safety-budget.json` / `error-circuit.json` / `platform-stop.json`.
+ */
+export async function inspectZhilianHealthSignals(
+  slotDir: string,
+  options: {
+    now?: () => number
+    collisionThreshold401In24h?: number
+    windowMs?: number
+  } = {}
+): Promise<ZhilianHealthSignals> {
+  const nowMs = (options.now ?? Date.now)()
+  const threshold = Math.max(
+    1,
+    options.collisionThreshold401In24h ?? DEFAULT_ZHILIAN_401_COLLISION_THRESHOLD_24H
+  )
+  const windowMs = Math.max(60_000, options.windowMs ?? MS_24H)
+  const cutoffMs = nowMs - windowMs
+
+  let collision401Count24h = 0
+  let latest401Ms: number | null = null
+  let explicitCollisionDetected = false
+
+  const inspectStopCandidate = async (filePath: string) => {
+    try {
+      const stat = await fs.lstat(filePath)
+      if (stat.isSymbolicLink() || !stat.isFile()) return
+      const obj = await readJsonSafe(filePath)
+      if (!obj) return
+      const tsMs = parseTimestampMsFromStopRecord(obj, stat.mtimeMs)
+      if (tsMs === null || tsMs < cutoffMs || tsMs > nowMs + 5 * 60_000) return
+      if (String(obj.code ?? '').trim().toUpperCase() === MULTI_DEVICE_COLLISION_SUSPECTED_CODE) {
+        explicitCollisionDetected = true
+      }
+      if (is401KickRecord(obj)) {
+        collision401Count24h += 1
+        if (latest401Ms === null || tsMs > latest401Ms) {
+          latest401Ms = tsMs
+        }
+      }
+    } catch {
+      // Non-fatal
+    }
+  }
+
+  await inspectStopCandidate(path.join(slotDir, 'platform-stop.json'))
+  const resolvedStopsDir = path.join(slotDir, 'resolved-stops')
+  try {
+    const rStat = await fs.lstat(resolvedStopsDir)
+    if (!rStat.isSymbolicLink() && rStat.isDirectory()) {
+      const entries = await fs.readdir(resolvedStopsDir, { withFileTypes: true })
+      for (const entry of entries) {
+        if (entry.isSymbolicLink() || !entry.isFile() || !entry.name.endsWith('.json')) continue
+        await inspectStopCandidate(path.join(resolvedStopsDir, entry.name))
+      }
+    }
+  } catch {
+    // Missing resolved-stops dir is normal
+  }
+
+  const multiDeviceCollision: ZhilianMultiDeviceCollisionSignal | null =
+    explicitCollisionDetected || collision401Count24h >= threshold
+      ? {
+          code: MULTI_DEVICE_COLLISION_SUSPECTED_CODE,
+          count24h: Math.max(collision401Count24h, explicitCollisionDetected ? threshold : 0),
+          threshold,
+          latestAt: latest401Ms !== null ? new Date(latest401Ms).toISOString() : null,
+          message: `近 24 小时内检测到 ${Math.max(collision401Count24h, explicitCollisionDetected ? threshold : 0)} 次智联 401 强制踢线（阈值 ${threshold} 次），疑似存在多设备/多端同时登录同一账号碰撞，极易触发账号异常风控（100715）。`,
+          remediation:
+            '请立即排查是否在其他电脑、手机或旧自动化脚本登录了同一智联账号，保持一机一号专用并稳定后再恢复自动寻聘。'
+        }
+      : null
+
+  // Inspect active ZHILIAN_ERROR_CIRCUIT_OPEN state across known local safety-budget / circuit files
+  let errorCircuitOpen: ZhilianErrorCircuitSignal | null = null
+  const circuitFiles = [
+    path.join(slotDir, 'safety-budget.json'),
+    path.join(slotDir, 'zhilian-safety-budget.json'),
+    path.join(slotDir, 'error-circuit.json'),
+    path.join(slotDir, 'platform-stop.json')
+  ]
+  for (const filePath of circuitFiles) {
+    try {
+      const stat = await fs.lstat(filePath)
+      if (stat.isSymbolicLink() || !stat.isFile()) continue
+      const obj = await readJsonSafe(filePath)
+      if (!obj) continue
+      const circuitObj =
+        obj.errorCircuit && typeof obj.errorCircuit === 'object' && !Array.isArray(obj.errorCircuit)
+          ? (obj.errorCircuit as Record<string, unknown>)
+          : obj
+      const codeStr = String(circuitObj.code ?? obj.code ?? '')
+        .trim()
+        .toUpperCase()
+      const futureUntil =
+        parseFutureIsoMs(circuitObj.openUntil, nowMs) ??
+        parseFutureIsoMs(circuitObj.circuitOpenUntil, nowMs) ??
+        parseFutureIsoMs(circuitObj.errorCircuitOpenUntil, nowMs) ??
+        parseFutureIsoMs(circuitObj.cooldownUntil, nowMs) ??
+        parseFutureIsoMs(obj.errorCircuitOpenUntil, nowMs) ??
+        parseFutureIsoMs(obj.circuitOpenUntil, nowMs)
+      const isCircuitCode = codeStr === ZHILIAN_ERROR_CIRCUIT_OPEN_CODE
+      const isOpenFlag =
+        circuitObj.open === true ||
+        circuitObj.errorCircuitOpen === true ||
+        (Boolean(futureUntil) && (circuitObj !== obj || /error[-_]?circuit/i.test(filePath)))
+      if (isCircuitCode || (isOpenFlag && futureUntil)) {
+        const rawErrCount = Number(
+          circuitObj.consecutiveErrors ?? circuitObj.consecutiveFailures ?? obj.consecutiveErrors ?? NaN
+        )
+        const consecutiveErrors = Number.isFinite(rawErrCount) ? Math.max(0, Math.trunc(rawErrCount)) : null
+        const reasonStr =
+          typeof (circuitObj.reason ?? obj.reason ?? obj.message) === 'string'
+            ? String(circuitObj.reason ?? obj.reason ?? obj.message).trim().slice(0, 180)
+            : null
+        const untilIso = futureUntil?.iso ?? null
+        errorCircuitOpen = {
+          code: ZHILIAN_ERROR_CIRCUIT_OPEN_CODE,
+          cooldownUntil: untilIso,
+          consecutiveErrors,
+          reason: reasonStr,
+          message: `智联连续错误保护熔断已开启（${ZHILIAN_ERROR_CIRCUIT_OPEN_CODE}${consecutiveErrors ? `，连续错误 ${consecutiveErrors} 次` : ''}）${untilIso ? `，自动冷却至 ${untilIso}` : '，已自动暂停本窗口请求'}（防封保护机制，到期自动恢复）。`,
+          remediation: untilIso
+            ? `当前为防封连续错误保护熔断，无需人工解封；请等待至 ${untilIso} 后自动恢复，切勿反复重试。`
+            : '当前为防封连续错误保护熔断，无需人工解封；请等待冷却窗口结束后自动恢复。'
+        }
+        break
+      }
+    } catch {
+      // Non-fatal
+    }
+  }
+
+  return {
+    collision401Count24h,
+    multiDeviceCollision,
+    errorCircuitOpen
+  }
+}

@@ -118,7 +118,14 @@ export function describePlatformToolAction(platform: PlatformId, toolName: strin
   if (/inbox/i.test(clean)) return `正在查看${label}未读沟通名单`
   if (/conversations/i.test(clean)) return `正在查看${label}沟通会话列表`
   if (/history/i.test(clean)) return `正在读取${label}候选人聊天记录`
-  if (/download/i.test(clean)) return `正在下载${label}附件简历原件`
+  if (
+    /^(?:recruit[_-]?(?:channel|liepin|boss|zhilian|51job|job51)[_-]?)?download(?:[_-]?(?:attachment|resume))?$/i.test(
+      clean
+    )
+  ) {
+    return `正在下载${label}附件简历原件`
+  }
+  if (/accept[_-]?attachment/i.test(clean)) return `AI 正在执行${label}接受附件简历邀请操作`
   if (/request[_-]?attachment/i.test(clean)) return `AI 正在执行${label}索要附件原件操作`
   if (/mark[_-]?read/i.test(clean)) return `AI 正在执行${label}会话标记已读操作`
   if (/search/i.test(clean)) return `正在按条件检索${label}候选人`
@@ -523,8 +530,11 @@ export function describeShellPlatformCliAction(
   if (/\b(?:send|send-message)\b/i.test(joined)) {
     return `AI 正在通过 CLI 执行${label}沟通发消息操作`
   }
-  if (/\b(?:request-attachment|accept-attachment|download|attachments)\b/i.test(joined)) {
+  if (/\b(?:request-attachment|accept-attachment|attachments)\b/i.test(joined)) {
     return `AI 正在通过 CLI 执行${label}附件原件操作`
+  }
+  if (/(?:^|\s)download(?:\s|$)/i.test(joined)) {
+    return `正在下载${label}附件简历原件`
   }
   if (
     /\bjob[\s-]+(?:create|publish|online|end|offline|delete|edit|prepare|detail|publish-draft|republish|authorize|list|reconcile)\b/i.test(
