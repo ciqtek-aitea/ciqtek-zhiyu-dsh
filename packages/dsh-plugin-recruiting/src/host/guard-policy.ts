@@ -95,7 +95,9 @@ const AUTOMATED_TURN_TEXT_MARKERS: readonly RegExp[] = [
   /\[WATCHDOG\]/i,
   /\[BACKGROUND_TURN\]/i,
   /\[URGENT_BLOCKER_ESCALATION\]/i,
-  /\bbots:report:recruiting-blocker-/i
+  /\bbots:report:recruiting-blocker-/i,
+  /\[BEISEN_PHONE_READBACK_NOTIFY\]/i,
+  /\bbots:report:beisen-phone-readback-/i
 ]
 
 const AUTOMATED_TURN_FIELD_VALUE_RE =

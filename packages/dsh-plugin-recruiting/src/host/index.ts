@@ -17,6 +17,14 @@ import {
   type BeisenMavensPhoneServiceOptions
 } from './services/beisen-mavens-phone-service.js'
 import {
+  BeisenPhoneAutoPoller,
+  type BeisenPhoneAutoPollerOptions
+} from './services/beisen-phone-poller.js'
+import {
+  BeisenPhonePreflightService,
+  type BeisenPhonePreflightServiceOptions
+} from './services/beisen-phone-preflight-service.js'
+import {
   BotVisibilityReconciler,
   type BotVisibilityReconcilerOptions
 } from './services/bot-visibility-reconciler.js'
@@ -90,6 +98,8 @@ export * from './services/commission-isolation.js'
 export * from './services/commission-runtime.js'
 export * from './services/beisen-service.js'
 export * from './services/beisen-mavens-phone-service.js'
+export * from './services/beisen-phone-preflight-service.js'
+export * from './services/beisen-phone-poller.js'
 export * from './services/bot-visibility-reconciler.js'
 export * from './services/beisen-offer-protocol-service.js'
 export * from './services/mobile-relay-service.js'
@@ -175,6 +185,10 @@ export interface CreateRecruitingHostPluginOptions {
   sleep?: (ms: number) => Promise<void>
   /** Optional overrides for BeisenMavensPhoneService (custom stateDir/session/fetch/clock in tests). */
   beisenMavensPhoneOptions?: Partial<BeisenMavensPhoneServiceOptions>
+  /** Optional overrides for BeisenPhonePreflightService (e.g. custom cache path / clock in tests). */
+  beisenPhonePreflightOptions?: Partial<Omit<BeisenPhonePreflightServiceOptions, 'beisenService' | 'phoneService'>>
+  /** Optional overrides for BeisenPhoneAutoPoller (e.g. short poll interval / mock deliverToBeisen in tests). */
+  beisenPhonePollerOptions?: Partial<Omit<BeisenPhoneAutoPollerOptions, 'phoneService'>>
 }
 
 export interface RecruitingHostPlugin {
@@ -190,6 +204,8 @@ export interface RecruitingHostPlugin {
   readonly commissionRuntimeManager: CommissionRuntimeManager
   readonly beisenService: BeisenWorkflowService
   readonly beisenMavensPhoneService: BeisenMavensPhoneService
+  readonly beisenPhonePreflightService: BeisenPhonePreflightService
+  readonly beisenPhonePoller: BeisenPhoneAutoPoller
   readonly dingtalkHmService: DingTalkHmService
   readonly mobileRelayService: MobileRelayService
   readonly incidentReporter: IncidentReporter
@@ -323,6 +339,21 @@ export function createRecruitingHostPlugin(
       : undefined,
     fetchImpl: options.fetchImpl,
     ...(options.beisenMavensPhoneOptions ?? {})
+  })
+
+  const beisenPhonePreflightService = new BeisenPhonePreflightService({
+    beisenService,
+    phoneService: beisenMavensPhoneService,
+    ...(options.beisenPhonePreflightOptions ?? {})
+  })
+
+  const beisenPhonePoller = new BeisenPhoneAutoPoller({
+    phoneService: beisenMavensPhoneService,
+    getAgents: options.getAgents,
+    getSessionController: options.getSessionController,
+    isCommissionSession: (sid) => commissionRuntimeManager.getDomainResolver().isCommissionSession(sid),
+    isDingTalkHmSession: options.blockerWatcherOptions?.isDingTalkHmSession,
+    ...(options.beisenPhonePollerOptions ?? {})
   })
 
   const dingtalkHmService = new DingTalkHmService({
@@ -488,6 +519,9 @@ export function createRecruitingHostPlugin(
     cliRuntimeManager,
     commissionRuntimeManager,
     beisenService,
+    beisenMavensPhoneService,
+    beisenPhonePreflightService,
+    beisenPhonePoller,
     dingtalkHmService,
     mobileRelayService,
     incidentReporter,
@@ -507,6 +541,8 @@ export function createRecruitingHostPlugin(
     zhiyuClient,
     zhiyuPushService,
     jobPromptStore,
+    beisenMavensPhoneService,
+    beisenPhonePoller,
     workbenchDir: options.mobileBridgeWorkbenchDir
   })
 
@@ -523,6 +559,8 @@ export function createRecruitingHostPlugin(
     commissionRuntimeManager,
     beisenService,
     beisenMavensPhoneService,
+    beisenPhonePreflightService,
+    beisenPhonePoller,
     dingtalkHmService,
     mobileRelayService,
     incidentReporter,
@@ -552,6 +590,7 @@ export function createRecruitingHostPlugin(
         roundProgressTracker
       }),
     dispose: () => {
+      beisenPhonePoller.dispose()
       roundHygieneSupervisor.dispose()
       blockerWatcher.dispose()
       incidentReporter.dispose()

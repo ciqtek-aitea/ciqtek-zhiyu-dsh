@@ -2013,3 +2013,255 @@ export type BlockerSseEvent =
       fingerprint: string
       resolvedAt: string
     }
+
+/* ============================================================================
+   Item #347: Beisen Mavens+ AI Phone Dual-End Workbench & Auto-Readback Types
+   ============================================================================ */
+
+export type BeisenPhoneScenarioType = 'self_reservation_call' | 'intention_call'
+
+export type BeisenPhoneUiStatus = 'calling' | 'connected' | 'unreached' | 'unknown' | 'failed'
+
+export type BeisenPhonePollerState = 'watching' | 'settled' | 'timed_out'
+
+export type BeisenPhoneReadbackSource =
+  | 'history_cache'
+  | 'view_result_prompt'
+  | 'async_status_only'
+
+export interface BeisenPhoneTimeSlotDto {
+  readonly startTime: string
+  readonly endTime: string
+}
+
+export interface BeisenPhoneSlotVerification {
+  readonly status: 'matched' | 'mismatch' | 'unverifiable' | 'not_applicable'
+  readonly selectedSlotRaw: string | null
+  readonly matchedSlot: BeisenPhoneTimeSlotDto | null
+  readonly offeredSlots: readonly BeisenPhoneTimeSlotDto[]
+  readonly reason: string | null
+}
+
+export interface BeisenPhoneCitationItem {
+  readonly id: number
+  readonly source: string
+  readonly quote: string
+}
+
+export interface BeisenPhoneCounts {
+  readonly all: number
+  readonly calling: number
+  readonly connected: number
+  readonly unreached: number
+  readonly unknown: number
+}
+
+export interface BeisenPhoneCallListItem {
+  /** Stable primary key: operationId if locally tracked, else `mavens:<taskId>` */
+  readonly id: string
+  readonly operationId: string | null
+  readonly taskId: string | null
+  readonly conversationId: string | null
+  readonly asyncTaskId: string | null
+  readonly applyId: string | null
+  readonly candidateName: string
+  readonly phoneMasked: string | null
+  readonly jobId: string | null
+  readonly jobTitle: string | null
+  readonly scenario: BeisenPhoneScenarioType
+  readonly scenarioLabel: string
+  readonly templateId: string | null
+  readonly templateName: string | null
+  readonly interviewerName: string | null
+  readonly interviewerUserId: number | null
+  readonly interviewWayLabel: string | null
+  readonly uiStatus: BeisenPhoneUiStatus
+  readonly logicalStatus: string | null
+  readonly ledgerStatus: string | null
+  readonly pollerState: BeisenPhonePollerState | null
+  readonly calledAt: string
+  readonly endedAt: string | null
+  readonly durationLabel: string | null
+  readonly shortConclusion: string
+  readonly selectedSlot: string | null
+  readonly slotMismatch: boolean
+  readonly slotVerification: BeisenPhoneSlotVerification
+  readonly intentionLevel: string | null
+  readonly summaryText: string | null
+  readonly rawAssistantText: string | null
+  readonly citations: readonly BeisenPhoneCitationItem[]
+  readonly readbackSource: BeisenPhoneReadbackSource | null
+  readonly cacheHit: boolean
+  readonly pushedToBeisenAt: string | null
+  readonly retryAllowed: false
+  readonly totalDials: 0 | 1
+  readonly errorCode: string | null
+  readonly errorMessage: string | null
+}
+
+export interface BeisenPhoneAuditTrace {
+  readonly operationId: string | null
+  readonly taskId: string | null
+  readonly conversationId: string | null
+  readonly asyncTaskId: string | null
+  readonly intentHashPrefix: string | null
+  readonly ledgerPathBasename: string | null
+  readonly writesPerformed: number
+  readonly pollerAttempts: number
+  readonly pollStartedAt: string | null
+  readonly lastPolledAt: string | null
+  readonly notifiedAt: string | null
+  readonly notifiedChannel: 'beisen_passive' | 'beisen_followup' | 'sse_only' | null
+}
+
+export interface BeisenPhoneWorkbenchStatusResponse {
+  readonly ok: boolean
+  readonly loggedIn: boolean
+  readonly aiRecruiterAccessible: boolean
+  readonly operatorName: string | null
+  readonly tenantId: number | null
+  readonly withinCallingWindow: boolean
+  readonly currentAsiaShanghaiTime: string
+  readonly callingWindowLabel: string
+  readonly counts: BeisenPhoneCounts
+  readonly activePollingCount: number
+  readonly syncedAt: string
+  readonly errorCode: string | null
+  readonly remediation: string | null
+}
+
+export interface BeisenPhoneCallsListResponse {
+  readonly items: BeisenPhoneCallListItem[]
+  readonly counts: BeisenPhoneCounts
+  readonly withinCallingWindow: boolean
+  readonly currentAsiaShanghaiTime: string
+  readonly beisenLoggedIn: boolean
+  readonly syncedAt: string
+  readonly degradedReason: string | null
+}
+
+export interface BeisenPhoneCallDetailResponse {
+  readonly item: BeisenPhoneCallListItem
+  readonly auditTrace: BeisenPhoneAuditTrace
+}
+
+export interface BeisenPhoneCallReadbackResponse {
+  readonly item: BeisenPhoneCallListItem
+  readonly source: BeisenPhoneReadbackSource
+  readonly writesPerformed: number
+  readonly slotMismatch: boolean
+  readonly notifiedNow: boolean
+}
+
+export interface BeisenPhoneActiveCallRef {
+  readonly id: string
+  readonly operationId: string
+  readonly taskId: string | null
+  readonly asyncTaskId: string | null
+  readonly status: string
+  readonly calledAt: string
+}
+
+export interface BeisenPhoneApplicantPreflightItem {
+  readonly applyId: string
+  readonly applicantId: string | null
+  readonly candidateCode: string | null
+  readonly candidateName: string
+  readonly phoneMasked: string | null
+  readonly jobId: string | null
+  readonly jobCode: string | null
+  readonly jobTitle: string | null
+  readonly stageName: string | null
+  readonly activeCall: BeisenPhoneActiveCallRef | null
+}
+
+export interface BeisenPhoneApplicantsPreflightResponse {
+  readonly items: BeisenPhoneApplicantPreflightItem[]
+  readonly source: 'beisen_web_apply_list' | 'local_fallback'
+  readonly partialFieldNote: string | null
+}
+
+export interface BeisenPhoneInterviewersPreflightResponse {
+  readonly ok: boolean
+  readonly ambiguous: boolean
+  readonly candidates: BeisenScreenerCandidate[]
+  readonly exactMatches: BeisenScreenerCandidate[]
+  readonly uniqueInterviewer: BeisenScreenerCandidate | null
+  readonly remediation: string | null
+}
+
+export interface BeisenPhonePreflightSlotOption {
+  readonly startTime: string
+  readonly endTime: string
+  readonly displayLabel: string
+  readonly dayLabel: string
+}
+
+export interface BeisenPhoneSlotsPreflightResponse {
+  readonly slots: BeisenPhonePreflightSlotOption[]
+  readonly source: 'beisen_calendar' | 'workday_template_fallback'
+  readonly maxSelectable: number
+  readonly fallbackNotice: string | null
+}
+
+export interface BeisenPhoneTemplateOption {
+  readonly templateId: string
+  readonly templateName: string
+  readonly categoryLabel: string
+  readonly previewText: string | null
+}
+
+export interface BeisenPhoneTemplatesPreflightResponse {
+  readonly templates: BeisenPhoneTemplateOption[]
+  readonly source: 'local_cache' | 'history_cache' | 'live_probe'
+  readonly syncedAt: string
+  readonly emptyReason: string | null
+}
+
+export interface BeisenPhoneCallActionResponse {
+  readonly ok: boolean
+  readonly action: 'preview' | 'execute' | 'continue' | 'cancel'
+  readonly status:
+    | 'preview_ready'
+    | 'initiated'
+    | 'needs_confirmation'
+    | 'cancelled'
+    | 'outcome_unknown'
+    | 'blocked'
+    | 'failed'
+  readonly retryAllowed: boolean
+  readonly operationId: string | null
+  readonly suggestedOperationId?: string | null
+  readonly idempotentReplay?: boolean
+  readonly confirmToken: string | null
+  readonly confirmExpiresAt: string | null
+  readonly continueToken: string | null
+  readonly confirmationMode: 'ask_user_question' | 'plain_text' | null
+  readonly confirmationCard: string | null
+  readonly questions: unknown
+  readonly taskId: string | null
+  readonly conversationId: string | null
+  readonly asyncTaskId: string | null
+  readonly asyncTaskStatus: string | null
+  readonly assistantMessage: string | null
+  readonly preflightSummary: Record<string, unknown> | null
+  readonly blockedCode: string | null
+  readonly blockedReason: string | null
+  readonly existingCall?: BeisenPhoneActiveCallRef | null
+  readonly callItem?: BeisenPhoneCallListItem | null
+}
+
+export interface BeisenPhoneSnapshotSsePayload {
+  readonly counts: BeisenPhoneCounts
+  readonly activePollingCount: number
+  readonly withinCallingWindow: boolean
+  readonly updatedAt: string
+}
+
+export interface BeisenPhoneUpdateSsePayload {
+  readonly reason: 'initiated' | 'poll_tick' | 'readback_completed' | 'poll_timeout' | 'manual_readback'
+  readonly call: BeisenPhoneCallListItem
+  readonly counts: BeisenPhoneCounts
+  readonly activePollingCount: number
+  readonly updatedAt: string
+}

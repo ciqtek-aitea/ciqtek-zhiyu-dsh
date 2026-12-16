@@ -888,3 +888,79 @@ export const channelAcceptAttachmentInputSchema = z.object({
 })
 
 export type ChannelAcceptAttachmentInput = z.infer<typeof channelAcceptAttachmentInputSchema>
+
+/* ============================================================================
+   Item #347: Beisen Mavens+ AI Phone HTTP API Request Schemas
+   ============================================================================ */
+
+export const beisenPhoneScenarioSchema = z.enum(['self_reservation_call', 'intention_call'])
+
+export const beisenPhoneTimeSlotSchema = z.object({
+  startTime: z.string().trim().min(1, 'startTime 不能为空').max(64),
+  endTime: z.string().trim().min(1, 'endTime 不能为空').max(64)
+})
+
+export const beisenPhonePreflightSlotsBodySchema = z.object({
+  interviewerUserId: z.number().int().positive('interviewerUserId 必须为正整数'),
+  durationMinutes: z.number().int().min(15).max(240).optional().default(60),
+  daysAhead: z.number().int().min(1).max(14).optional().default(7)
+})
+
+export const beisenPhoneReadbackBodySchema = z
+  .object({
+    allowFetchResult: z.boolean().optional().default(true)
+  })
+  .default({ allowFetchResult: true })
+
+export const beisenPhonePreviewBodySchema = z.object({
+  scenario: beisenPhoneScenarioSchema.optional().default('self_reservation_call'),
+  applyId: z.string().trim().max(128).optional(),
+  applyIds: z.array(z.string().trim().max(128)).optional(),
+  mobile: z.string().trim().max(40).optional(),
+  phone: z.string().trim().max(40).optional(),
+  candidateName: z.string().trim().max(80).optional(),
+  phoneMasked: z.string().trim().max(40).optional(),
+  jobId: z.string().trim().max(128).optional(),
+  jobTitle: z.string().trim().max(200).optional(),
+  interviewerUserId: z.number().int().positive().optional(),
+  interviewerName: z.string().trim().max(80).optional(),
+  interviewTypeName: z.string().trim().max(80).optional(),
+  interviewWayId: z.number().int().min(1).max(20).optional(),
+  videoWay: z.number().int().min(1).max(20).optional(),
+  durationMinutes: z.number().int().min(15).max(240).optional(),
+  reservableTimes: z.array(beisenPhoneTimeSlotSchema).max(30).optional(),
+  templateId: z.string().trim().max(128).optional(),
+  templateName: z.string().trim().max(200).optional(),
+  extraInstruction: z.string().trim().max(500).optional(),
+  skipLivePreflight: z.boolean().optional()
+})
+
+export const beisenPhoneExecuteBodySchema = beisenPhonePreviewBodySchema.extend({
+  operationId: z.string().trim().min(8).max(100).optional(),
+  confirmToken: z.string().trim().min(1).max(200).optional(),
+  confirmedByUser: z.boolean().optional()
+})
+
+export const beisenPhoneContinueBodySchema = z.object({
+  operationId: z.string().trim().min(8).max(100).optional(),
+  taskId: z.string().trim().max(128).optional(),
+  conversationId: z.string().trim().max(128).optional(),
+  continueToken: z.string().trim().min(1).max(200).optional(),
+  confirmedByUser: z.boolean().optional(),
+  answers: z
+    .array(
+      z.object({
+        question: z.string().min(1).max(500),
+        answer: z.string().min(1).max(500)
+      })
+    )
+    .max(20)
+    .optional(),
+  replyText: z.string().trim().max(500).optional()
+})
+
+export const beisenPhoneCancelBodySchema = z.object({
+  taskId: z.string().trim().max(128).optional(),
+  conversationId: z.string().trim().max(128).optional(),
+  continueToken: z.string().trim().max(200).optional()
+})

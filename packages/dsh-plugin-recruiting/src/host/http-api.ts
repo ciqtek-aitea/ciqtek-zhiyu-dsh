@@ -5,6 +5,12 @@ import type { IncomingMessage, ServerResponse } from 'node:http'
 import path from 'node:path'
 import { z } from 'zod'
 import {
+  beisenPhoneCancelBodySchema,
+  beisenPhoneContinueBodySchema,
+  beisenPhoneExecuteBodySchema,
+  beisenPhonePreflightSlotsBodySchema,
+  beisenPhonePreviewBodySchema,
+  beisenPhoneReadbackBodySchema,
   beisenWebSyncRequestSchema,
   browserSessionSnapshotSchema,
   calibrateJobPromptInputSchema,
@@ -48,6 +54,9 @@ import { executeWithPreExecuteGuard } from './guard-policy.js'
 import { extractLocalAttachmentText } from './services/attachment-text-extractor.js'
 import { CaptureBatchStore } from './services/capture-batch-store.js'
 import type { BeisenWorkflowService } from './services/beisen-service.js'
+import type { BeisenMavensPhoneService } from './services/beisen-mavens-phone-service.js'
+import type { BeisenPhoneAutoPoller } from './services/beisen-phone-poller.js'
+import type { BeisenPhonePreflightService } from './services/beisen-phone-preflight-service.js'
 import type { BotVisibilityReconciler } from './services/bot-visibility-reconciler.js'
 import { BeisenWebProtocolError } from './services/beisen-web-quark.js'
 import type { DingTalkHmService } from './services/dingtalk-hm-service.js'
@@ -122,6 +131,9 @@ export interface RecruitingHttpRouterDependencies {
   cliRuntimeManager?: CliRuntimeManager
   commissionRuntimeManager?: CommissionRuntimeManager
   beisenService?: BeisenWorkflowService
+  beisenMavensPhoneService?: BeisenMavensPhoneService
+  beisenPhonePreflightService?: BeisenPhonePreflightService
+  beisenPhonePoller?: BeisenPhoneAutoPoller
   dingtalkHmService?: DingTalkHmService
   mobileRelayService?: MobileRelayService
   incidentReporter?: IncidentReporter
@@ -341,6 +353,25 @@ export function mapErrorToResponse(err: unknown): HttpResponseLike {
   }
   if (err instanceof MobileRelayError) {
     return jsonError(err.status, err.code, err.message)
+  }
+  if (err instanceof BeisenWebProtocolError) {
+    const status =
+      err.code === 'BEISEN_WEB_AUTH_EXPIRED'
+        ? 401
+        : err.code === 'BEISEN_PHONE_OUTSIDE_CALLING_WINDOW'
+          ? 403
+          : err.code === 'BEISEN_PHONE_CALL_NOT_FOUND'
+            ? 404
+            : err.code === 'BEISEN_PHONE_ACTIVE_CALL_EXISTS' ||
+                err.code === 'OPERATION_ALREADY_ATTEMPTED_READ_HISTORY'
+              ? 409
+              : err.code === 'BEISEN_WEB_OUTCOME_UNKNOWN'
+                ? 502
+                : 400
+    return jsonError(status, err.code, err.message, {
+      remediation: err.remediation ?? null,
+      ...(err.details ? { details: err.details } : {})
+    })
   }
   const errorObj = err as Error & { code?: string; details?: Record<string, unknown> }
   const code = errorObj.code || 'INTERNAL_ERROR'
@@ -2494,6 +2525,157 @@ export function createRecruitingHttpRouter(
             verified: result.ok,
             personalWeb: result.personalWeb
           })
+        }
+
+        // 24d. Item #347: Beisen Mavens+ AI Phone Desktop Workbench API (Owner Peer only)
+        if (method === 'GET' && cleanPath === '/api/recruiting/beisen/phone/status') {
+          if (!deps.beisenMavensPhoneService) {
+            return jsonError(503, 'BEISEN_PHONE_SERVICE_UNAVAILABLE', '当前环境未启用北森 AI 电话外呼服务')
+          }
+          const status = await deps.beisenMavensPhoneService.getStatus()
+          const counts = (await deps.beisenPhonePoller?.getSseSnapshot())?.counts ?? {
+            all: 0,
+            calling: 0,
+            connected: 0,
+            unreached: 0,
+            unknown: 0
+          }
+          const payload = {
+            ...status,
+            counts,
+            activePollingCount: deps.beisenPhonePoller?.getActivePollingCount() ?? 0
+          }
+          return jsonOk({ ...payload, ok: true, data: payload })
+        }
+
+        if (method === 'GET' && cleanPath === '/api/recruiting/beisen/phone/calls') {
+          if (!deps.beisenMavensPhoneService) {
+            return jsonError(503, 'BEISEN_PHONE_SERVICE_UNAVAILABLE', '当前环境未启用北森 AI 电话外呼服务')
+          }
+          const syncRaw = req.query?.sync
+          const sync = syncRaw === '0' || syncRaw === 'false' ? false : true
+          const limitRaw = req.query?.limit ? Number(req.query.limit) : undefined
+          const data = await deps.beisenMavensPhoneService.listCalls({
+            status: req.query?.status,
+            q: req.query?.q,
+            sync,
+            limit: Number.isFinite(limitRaw) ? limitRaw : undefined
+          })
+          return jsonOk({ ok: true, data, ...data })
+        }
+
+        if (method === 'GET' && cleanPath === '/api/recruiting/beisen/phone/preflight/applicants') {
+          if (!deps.beisenPhonePreflightService) {
+            return jsonError(503, 'BEISEN_PHONE_SERVICE_UNAVAILABLE', '当前环境未启用北森 AI 电话预检服务')
+          }
+          const limitRaw = req.query?.limit ? Number(req.query.limit) : undefined
+          const data = await deps.beisenPhonePreflightService.searchApplicants(
+            req.query?.q ?? '',
+            Number.isFinite(limitRaw) ? limitRaw : 15
+          )
+          return jsonOk({ ok: true, data, ...data })
+        }
+
+        if (method === 'GET' && cleanPath === '/api/recruiting/beisen/phone/preflight/interviewers') {
+          if (!deps.beisenPhonePreflightService) {
+            return jsonError(503, 'BEISEN_PHONE_SERVICE_UNAVAILABLE', '当前环境未启用北森 AI 电话预检服务')
+          }
+          const data = await deps.beisenPhonePreflightService.searchInterviewers(req.query?.q ?? '')
+          return jsonOk({ ...data, ok: true, data })
+        }
+
+        if (method === 'POST' && cleanPath === '/api/recruiting/beisen/phone/preflight/slots') {
+          if (!deps.beisenPhonePreflightService) {
+            return jsonError(503, 'BEISEN_PHONE_SERVICE_UNAVAILABLE', '当前环境未启用北森 AI 电话预检服务')
+          }
+          const parsed = beisenPhonePreflightSlotsBodySchema.parse(req.body ?? {})
+          const data = await deps.beisenPhonePreflightService.listReservableSlots(parsed)
+          return jsonOk({ ok: true, data, ...data })
+        }
+
+        if (method === 'GET' && cleanPath === '/api/recruiting/beisen/phone/preflight/templates') {
+          if (!deps.beisenPhonePreflightService) {
+            return jsonError(503, 'BEISEN_PHONE_SERVICE_UNAVAILABLE', '当前环境未启用北森 AI 电话预检服务')
+          }
+          const refresh = req.query?.refresh === '1' || req.query?.refresh === 'true'
+          const data = await deps.beisenPhonePreflightService.listIntentionTemplates({ refresh })
+          return jsonOk({ ok: true, data, ...data })
+        }
+
+        if (method === 'POST' && cleanPath === '/api/recruiting/beisen/phone/calls/preview') {
+          if (!deps.beisenMavensPhoneService) {
+            return jsonError(503, 'BEISEN_PHONE_SERVICE_UNAVAILABLE', '当前环境未启用北森 AI 电话外呼服务')
+          }
+          const parsed = beisenPhonePreviewBodySchema.parse(req.body ?? {})
+          const result = await deps.beisenMavensPhoneService.previewCall(parsed)
+          return jsonOk({ ...result, ok: true, data: result })
+        }
+
+        if (method === 'POST' && cleanPath === '/api/recruiting/beisen/phone/calls/execute') {
+          if (!deps.beisenMavensPhoneService) {
+            return jsonError(503, 'BEISEN_PHONE_SERVICE_UNAVAILABLE', '当前环境未启用北森 AI 电话外呼服务')
+          }
+          const parsed = beisenPhoneExecuteBodySchema.parse(req.body ?? {})
+          const result = await deps.beisenMavensPhoneService.executeCall(parsed)
+          return jsonOk({ ...result, ok: true, data: result })
+        }
+
+        if (method === 'POST' && cleanPath === '/api/recruiting/beisen/phone/calls/continue') {
+          if (!deps.beisenMavensPhoneService) {
+            return jsonError(503, 'BEISEN_PHONE_SERVICE_UNAVAILABLE', '当前环境未启用北森 AI 电话外呼服务')
+          }
+          const parsed = beisenPhoneContinueBodySchema.parse(req.body ?? {})
+          const result = await deps.beisenMavensPhoneService.continueCall(parsed)
+          return jsonOk({ ...result, ok: true, data: result })
+        }
+
+        if (method === 'POST' && cleanPath === '/api/recruiting/beisen/phone/calls/cancel') {
+          if (!deps.beisenMavensPhoneService) {
+            return jsonError(503, 'BEISEN_PHONE_SERVICE_UNAVAILABLE', '当前环境未启用北森 AI 电话外呼服务')
+          }
+          const parsed = beisenPhoneCancelBodySchema.parse(req.body ?? {})
+          const result = await deps.beisenMavensPhoneService.cancelCall(parsed)
+          return jsonOk({ ...result, ok: true, data: result })
+        }
+
+        const beisenPhoneReadbackMatch = cleanPath.match(
+          /^\/api\/recruiting\/beisen\/phone\/calls\/([^/]+)\/readback$/
+        )
+        if (method === 'POST' && beisenPhoneReadbackMatch) {
+          if (!deps.beisenMavensPhoneService) {
+            return jsonError(503, 'BEISEN_PHONE_SERVICE_UNAVAILABLE', '当前环境未启用北森 AI 电话外呼服务')
+          }
+          const callId = decodeURIComponent(beisenPhoneReadbackMatch[1])
+          const parsed = beisenPhoneReadbackBodySchema.parse(req.body ?? {})
+          const res = await deps.beisenMavensPhoneService.readbackAndPersistById(callId, {
+            allowFetchResult: parsed.allowFetchResult
+          })
+          const manualOut = await deps.beisenPhonePoller?.handleManualReadback(res.item, res.entry)
+          const latestDetail = await deps.beisenMavensPhoneService.getCallDetail(res.item.id)
+          const finalItem = latestDetail?.item ?? res.item
+          const payload = {
+            item: finalItem,
+            source: res.source,
+            writesPerformed: res.writesPerformed,
+            slotMismatch: res.slotMismatch,
+            notifiedNow: manualOut?.notifiedNow ?? false
+          }
+          return jsonOk({ ok: true, data: payload, ...payload })
+        }
+
+        const beisenPhoneDetailMatch = cleanPath.match(
+          /^\/api\/recruiting\/beisen\/phone\/calls\/([^/]+)$/
+        )
+        if (method === 'GET' && beisenPhoneDetailMatch) {
+          if (!deps.beisenMavensPhoneService) {
+            return jsonError(503, 'BEISEN_PHONE_SERVICE_UNAVAILABLE', '当前环境未启用北森 AI 电话外呼服务')
+          }
+          const callId = decodeURIComponent(beisenPhoneDetailMatch[1])
+          const detail = await deps.beisenMavensPhoneService.getCallDetail(callId)
+          if (!detail) {
+            return jsonError(404, 'BEISEN_PHONE_CALL_NOT_FOUND', `未找到北森 AI 外呼记录：${callId}`)
+          }
+          return jsonOk({ ok: true, data: detail, ...detail })
         }
 
         // 25. GET /api/recruiting/dingtalk/status

@@ -22,12 +22,15 @@ import type { CaptureBatchStore } from './capture-batch-store.js'
 import type { ConfigStore } from './config-store.js'
 import { JobPromptStore, normalizeJobTitleForMatch } from './job-prompt-store.js'
 import type { TalentPoolStore } from './talent-pool-store.js'
+import { beisenPhoneReadbackBodySchema } from '../../shared/schemas.js'
+import type { BeisenMavensPhoneService } from './beisen-mavens-phone-service.js'
+import type { BeisenPhoneAutoPoller } from './beisen-phone-poller.js'
 import { ZhiyuClientError, type ZhiyuClient } from './zhiyu-client.js'
 import { ZhiyuPushService } from './zhiyu-push-service.js'
 
 const MAX_JSON_BODY_BYTES = 1024 * 1024 // 1MB
 const BRIDGE_VERSION = 1 as const
-const BRIDGE_FEATURES = ['calibration', 'zhiyu_push', 'pdf_stream'] as const
+const BRIDGE_FEATURES = ['calibration', 'zhiyu_push', 'pdf_stream', 'beisen_phone_readback'] as const
 
 export interface RecruitingMobileBridgeDescriptor {
   version: 1
@@ -39,7 +42,7 @@ export interface RecruitingMobileBridgeDescriptor {
 
 export interface MobileCalibrationAuditEntry {
   ts: string
-  action: 'calibration_talent_pool' | 'calibration_round' | 'zhiyu_push'
+  action: 'calibration_talent_pool' | 'calibration_round' | 'zhiyu_push' | 'beisen_phone_readback'
   deviceId: string | null
   actorSub: string | null
   uid: string | null
@@ -56,6 +59,8 @@ export interface RecruitingMobileBridgeOptions {
   zhiyuClient: ZhiyuClient
   zhiyuPushService?: ZhiyuPushService
   jobPromptStore?: JobPromptStore
+  beisenMavensPhoneService?: BeisenMavensPhoneService
+  beisenPhonePoller?: BeisenPhoneAutoPoller
   workbenchDir?: string
   logger?: {
     info?: (...args: unknown[]) => void
@@ -162,6 +167,8 @@ export class RecruitingMobileBridge {
   private readonly zhiyuClient: ZhiyuClient
   private readonly zhiyuPushService: ZhiyuPushService
   private readonly jobPromptStore: JobPromptStore
+  private readonly beisenMavensPhoneService?: BeisenMavensPhoneService
+  private readonly beisenPhonePoller?: BeisenPhoneAutoPoller
   private readonly explicitWorkbenchDir?: string
   private readonly logger?: RecruitingMobileBridgeOptions['logger']
 
@@ -189,6 +196,8 @@ export class RecruitingMobileBridge {
         zhiyuClient: options.zhiyuClient
       })
     this.jobPromptStore = options.jobPromptStore ?? new JobPromptStore({ configStore: options.configStore })
+    this.beisenMavensPhoneService = options.beisenMavensPhoneService
+    this.beisenPhonePoller = options.beisenPhonePoller
     this.explicitWorkbenchDir = options.workbenchDir
     this.logger = options.logger
   }
@@ -741,7 +750,111 @@ export class RecruitingMobileBridge {
         return
       }
 
-      // Strict whitelist: everything else returns 404
+      // 9. GET /recruiting-mobile/beisen/phone/calls (STRICTLY read-only ledger for mobile)
+      if (method === 'GET' && cleanPath === '/recruiting-mobile/beisen/phone/calls') {
+        if (!this.beisenMavensPhoneService) {
+          writeHttpResponseLike(
+            res,
+            jsonError(503, 'BEISEN_PHONE_SERVICE_UNAVAILABLE', '当前环境未启用北森 AI 电话台账服务')
+          )
+          return
+        }
+        const syncRaw = query.sync
+        const sync = syncRaw === '0' || syncRaw === 'false' ? false : true
+        const limitRaw = query.limit ? Number(query.limit) : undefined
+        const data = await this.beisenMavensPhoneService.listCalls({
+          status: query.status,
+          q: query.q,
+          sync,
+          limit: Number.isFinite(limitRaw) ? limitRaw : undefined
+        })
+        writeHttpResponseLike(res, jsonOk({ ok: true, data, ...data }))
+        return
+      }
+
+      // 10. POST /recruiting-mobile/beisen/phone/calls/:id/readback (read-only / max-1 idempotent result pull; 0 redials)
+      const mobilePhoneReadbackMatch = cleanPath.match(
+        /^\/recruiting-mobile\/beisen\/phone\/calls\/([^/]+)\/readback$/
+      )
+      if (method === 'POST' && mobilePhoneReadbackMatch) {
+        if (!this.beisenMavensPhoneService) {
+          writeHttpResponseLike(
+            res,
+            jsonError(503, 'BEISEN_PHONE_SERVICE_UNAVAILABLE', '当前环境未启用北森 AI 电话台账服务')
+          )
+          return
+        }
+        const callId = decodeURIComponent(mobilePhoneReadbackMatch[1])
+        try {
+          const rawBody = await readJsonBodyWithLimit(req, MAX_JSON_BODY_BYTES)
+          const parsed = beisenPhoneReadbackBodySchema.parse(rawBody ?? {})
+          const rb = await this.beisenMavensPhoneService.readbackAndPersistById(callId, {
+            allowFetchResult: parsed.allowFetchResult
+          })
+          const manualOut = await this.beisenPhonePoller?.handleManualReadback(rb.item, rb.entry)
+          const latestDetail = await this.beisenMavensPhoneService.getCallDetail(rb.item.id)
+          const finalItem = latestDetail?.item ?? rb.item
+          await this.appendAuditEntry({
+            ts: new Date().toISOString(),
+            action: 'beisen_phone_readback',
+            deviceId,
+            actorSub,
+            uid: finalItem.id,
+            roundId: finalItem.taskId,
+            resultCode: 'ok',
+            batchId: null
+          })
+          const payload = {
+            item: finalItem,
+            source: rb.source,
+            writesPerformed: rb.writesPerformed,
+            slotMismatch: rb.slotMismatch,
+            notifiedNow: manualOut?.notifiedNow ?? false
+          }
+          writeHttpResponseLike(res, jsonOk({ ok: true, data: payload, ...payload }))
+        } catch (err) {
+          const mapped = mapErrorToResponse(err)
+          await this.appendAuditEntry({
+            ts: new Date().toISOString(),
+            action: 'beisen_phone_readback',
+            deviceId,
+            actorSub,
+            uid: callId,
+            roundId: null,
+            resultCode: extractResponseErrorCode(mapped),
+            batchId: null
+          })
+          writeHttpResponseLike(res, mapped)
+        }
+        return
+      }
+
+      // 11. GET /recruiting-mobile/beisen/phone/calls/:id (STRICTLY read-only detail; write routes intentionally 404)
+      const mobilePhoneDetailMatch = cleanPath.match(
+        /^\/recruiting-mobile\/beisen\/phone\/calls\/([^/]+)$/
+      )
+      if (method === 'GET' && mobilePhoneDetailMatch) {
+        if (!this.beisenMavensPhoneService) {
+          writeHttpResponseLike(
+            res,
+            jsonError(503, 'BEISEN_PHONE_SERVICE_UNAVAILABLE', '当前环境未启用北森 AI 电话台账服务')
+          )
+          return
+        }
+        const callId = decodeURIComponent(mobilePhoneDetailMatch[1])
+        const detail = await this.beisenMavensPhoneService.getCallDetail(callId)
+        if (!detail) {
+          writeHttpResponseLike(
+            res,
+            jsonError(404, 'BEISEN_PHONE_CALL_NOT_FOUND', `未找到北森 AI 外呼记录：${callId}`)
+          )
+          return
+        }
+        writeHttpResponseLike(res, jsonOk({ ok: true, data: detail, ...detail }))
+        return
+      }
+
+      // Strict whitelist: everything else returns 404 (including any mobile dial/preview/execute/continue/cancel routes)
       writeHttpResponseLike(
         res,
         jsonError(404, 'ROUTE_NOT_FOUND', `移动校准子服务未开放该路由：${method} ${cleanPath}`)

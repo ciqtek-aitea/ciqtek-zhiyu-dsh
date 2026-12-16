@@ -8180,8 +8180,11 @@ export function buildRecruitingDshToolSpecs(
               : null,
             preflightSummary: res.preflightSummary
               ? (JSON.parse(JSON.stringify(res.preflightSummary)) as DshJsonValue)
+              : null,
+            existingCall: res.existingCall
+              ? (JSON.parse(JSON.stringify(res.existingCall)) as DshJsonValue)
               : null
-          }
+          } as unknown as DshJsonValue
         } catch (err) {
           if (err instanceof BeisenWebProtocolError) {
             return {
@@ -9815,6 +9818,7 @@ export async function apply(
       void host.beisenService.webProtocol.verifyLive().catch(() => undefined)
     }
     host.beisenService.interviewReadback.startScheduler()
+    void host.beisenPhonePoller.recoverOnStartup().catch(() => undefined)
     ctx.effect(() => () => host.beisenService.dispose(), 'recruiting.beisen.scheduler')
     host.incidentReporter.start()
     host.blockerWatcher.start()
@@ -11156,6 +11160,10 @@ export async function apply(
       }
     })
 
+    const unsubscribeBeisenPhone = host.beisenPhonePoller.subscribe((phoneEvent) => {
+      writeChunk(`event: beisen_phone_update\ndata: ${JSON.stringify(phoneEvent)}\n\n`)
+    })
+
     const heartbeat = setInterval(() => {
       host.captureBatchStore.pruneStaleLiveBatches()
       writeChunk(': ping\n\n')
@@ -11170,6 +11178,7 @@ export async function apply(
       unsubscribeBatches()
       unsubscribeBeisen()
       unsubscribeBlockers()
+      unsubscribeBeisenPhone()
       activeSseCleanups.delete(cleanup)
       try {
         res.end()
@@ -11202,6 +11211,12 @@ export async function apply(
             updatedAt: new Date().toISOString()
           })}\n\n`
         )
+      })
+      .catch(() => undefined)
+    void host.beisenPhonePoller
+      .getSseSnapshot()
+      .then((phoneSnap) => {
+        writeChunk(`event: beisen_phone_snapshot\ndata: ${JSON.stringify(phoneSnap)}\n\n`)
       })
       .catch(() => undefined)
   }

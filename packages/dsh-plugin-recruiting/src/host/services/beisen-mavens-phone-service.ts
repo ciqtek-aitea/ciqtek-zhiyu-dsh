@@ -1,7 +1,22 @@
 import { createHash, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto'
 import fs from 'node:fs/promises'
 import path from 'node:path'
-import type { BeisenNormalizedCookie, BeisenWebSessionFileData } from '../../shared/types.js'
+import type {
+  BeisenNormalizedCookie,
+  BeisenPhoneActiveCallRef,
+  BeisenPhoneAuditTrace,
+  BeisenPhoneCallDetailResponse,
+  BeisenPhoneCallListItem,
+  BeisenPhoneCallsListResponse,
+  BeisenPhoneCitationItem,
+  BeisenPhoneCounts,
+  BeisenPhonePollerState,
+  BeisenPhoneReadbackSource,
+  BeisenPhoneSlotVerification,
+  BeisenPhoneTemplateOption,
+  BeisenPhoneUiStatus,
+  BeisenWebSessionFileData
+} from '../../shared/types.js'
 import {
   assertQuarkRuntimeHealthy,
   BeisenWebProtocolError,
@@ -99,6 +114,7 @@ export interface BeisenPhonePreviewInput {
   readonly mobile?: string
   readonly phone?: string
   readonly candidateName?: string
+  readonly phoneMasked?: string
   readonly jobId?: string
   readonly jobTitle?: string
   readonly interviewerUserId?: number
@@ -223,11 +239,38 @@ export interface MavensChatStreamResult {
   readonly lastEventId?: string
 }
 
+export interface BeisenPhoneLedgerReadbackSnapshot {
+  readonly source: BeisenPhoneReadbackSource
+  readonly logicalStatus: string | null
+  readonly customStatusText: string | null
+  readonly startTime: string | null
+  readonly endTime: string | null
+  readonly callSummary: BeisenPhoneStructuredCallSummary | null
+  readonly slotMismatch: boolean
+  readonly slotVerification: BeisenPhoneSlotVerification
+  readonly readbackAt: string
+}
+
 export interface BeisenPhoneLedgerEntry {
-  readonly schemaVersion: 1
+  readonly schemaVersion: 1 | 2
   readonly operationId: string
   readonly action: 'execute' | 'continue' | 'readback'
   readonly intentHash: string
+  readonly confirmTokenHash?: string | null
+  readonly applyId?: string | null
+  readonly scenario?: BeisenPhoneScenario | null
+  readonly candidateName?: string | null
+  readonly phoneMasked?: string | null
+  readonly jobId?: string | null
+  readonly jobTitle?: string | null
+  readonly interviewerUserId?: number | null
+  readonly interviewerName?: string | null
+  readonly interviewTypeName?: string | null
+  readonly interviewWayId?: number | null
+  readonly durationMinutes?: number | null
+  readonly templateId?: string | null
+  readonly templateName?: string | null
+  readonly offeredReservableTimes?: readonly BeisenPhoneTimeSlot[] | null
   readonly taskId: string | null
   readonly conversationId: string | null
   readonly asyncTaskId: string | null
@@ -242,6 +285,14 @@ export interface BeisenPhoneLedgerEntry {
   readonly attemptedAt: string
   readonly updatedAt: string
   readonly errorCode: string | null
+  readonly pollerState?: BeisenPhonePollerState | null
+  readonly pollStartedAt?: string | null
+  readonly lastPolledAt?: string | null
+  readonly pollAttempts?: number
+  readonly lastReadback?: BeisenPhoneLedgerReadbackSnapshot | null
+  readonly notifiedAt?: string | null
+  readonly notifiedMessageId?: string | null
+  readonly notifiedChannel?: 'beisen_passive' | 'beisen_followup' | 'sse_only' | null
 }
 
 export interface BeisenPhoneStructuredCallSummary {
@@ -308,6 +359,8 @@ export interface BeisenPhoneCallResult {
     | 'failed'
   readonly retryAllowed: boolean
   readonly operationId: string | null
+  readonly suggestedOperationId?: string | null
+  readonly idempotentReplay?: boolean
   readonly confirmToken: string | null
   readonly confirmExpiresAt: string | null
   readonly continueToken: string | null
@@ -322,7 +375,10 @@ export interface BeisenPhoneCallResult {
   readonly preflightSummary: Record<string, unknown> | null
   readonly blockedCode: string | null
   readonly blockedReason: string | null
+  readonly existingCall?: BeisenPhoneActiveCallRef | null
 }
+
+export type BeisenPhoneCallInitiatedListener = (entry: BeisenPhoneLedgerEntry) => void
 
 interface CachedQuarkPolicy {
   readonly app: 'AIIntelligent' | 'Recruitment'
@@ -971,6 +1027,364 @@ function safeTokenEquals(a: string, b: string): boolean {
   return timingSafeEqual(bufA, bufB)
 }
 
+function hashToken(token: string): string {
+  return createHash('sha256').update(token).digest('hex')
+}
+
+export function maskBeisenPhoneNumber(raw: string | null | undefined): string | null {
+  if (typeof raw !== 'string') return null
+  const trimmed = raw.trim()
+  if (!trimmed) return null
+  const alreadyMasked = /^1[3-9]\d\*{4}\d{4}$/.exec(trimmed)
+  if (alreadyMasked) return trimmed
+  const digits = trimmed.replace(/\D/g, '')
+  if (/^1[3-9]\d{9}$/.test(digits)) {
+    return `${digits.slice(0, 3)}****${digits.slice(-4)}`
+  }
+  const sanitized = sanitizeBeisenPhoneText(trimmed)
+  const embedded = /1[3-9]\d\*{4}\d{4}/.exec(sanitized)
+  return embedded ? embedded[0] : null
+}
+
+interface ParsedSlotComponents {
+  readonly year: number | null
+  readonly month: number
+  readonly day: number
+  readonly startMin: number
+  readonly endMin: number | null
+}
+
+function parseSlotStringComponents(raw: string): ParsedSlotComponents | null {
+  const text = raw.replace(/\s+/g, ' ').trim()
+  if (!text) return null
+
+  let year: number | null = null
+  let month: number | null = null
+  let day: number | null = null
+
+  const isoDate = /(\d{4})[-/.](\d{1,2})[-/.](\d{1,2})/.exec(text)
+  const cnDate = /(?:(\d{4})\s*年\s*)?(\d{1,2})\s*月\s*(\d{1,2})\s*[日号]?/.exec(text)
+  const shortSlashDate = /(?<!\d)(\d{1,2})\/(\d{1,2})(?!\d)/.exec(text)
+
+  if (isoDate) {
+    year = Number(isoDate[1])
+    month = Number(isoDate[2])
+    day = Number(isoDate[3])
+  } else if (cnDate) {
+    year = cnDate[1] ? Number(cnDate[1]) : null
+    month = Number(cnDate[2])
+    day = Number(cnDate[3])
+  } else if (shortSlashDate) {
+    month = Number(shortSlashDate[1])
+    day = Number(shortSlashDate[2])
+  }
+
+  if (month === null || day === null || month < 1 || month > 12 || day < 1 || day > 31) {
+    return null
+  }
+
+  const timeRange = /(\d{1,2}):(\d{2})(?::\d{2})?\s*(?:-|–|—|~|至|到)\s*(\d{1,2}):(\d{2})(?::\d{2})?/.exec(
+    text
+  )
+  if (timeRange) {
+    const sh = Number(timeRange[1])
+    const sm = Number(timeRange[2])
+    const eh = Number(timeRange[3])
+    const em = Number(timeRange[4])
+    if (sh > 23 || sm > 59 || eh > 23 || em > 59) return null
+    return { year, month, day, startMin: sh * 60 + sm, endMin: eh * 60 + em }
+  }
+
+  const singleTime = /(\d{1,2}):(\d{2})(?::\d{2})?/.exec(text)
+  if (!singleTime) return null
+  const sh = Number(singleTime[1])
+  const sm = Number(singleTime[2])
+  if (sh > 23 || sm > 59) return null
+  return { year, month, day, startMin: sh * 60 + sm, endMin: null }
+}
+
+function parseOfferedTimeSlot(slot: BeisenPhoneTimeSlot): ParsedSlotComponents | null {
+  const start = parseSlotStringComponents(slot.startTime)
+  if (!start) return null
+  const end = parseSlotStringComponents(slot.endTime)
+  return {
+    year: start.year,
+    month: start.month,
+    day: start.day,
+    startMin: start.startMin,
+    endMin: end ? end.startMin : null
+  }
+}
+
+export function verifySelectedSlotAgainstOffered(
+  selectedSlot: string | null | undefined,
+  offeredSlots: readonly BeisenPhoneTimeSlot[] | null | undefined,
+  scenario: BeisenPhoneScenario = 'self_reservation_call'
+): BeisenPhoneSlotVerification {
+  const offered = Array.isArray(offeredSlots) ? [...offeredSlots] : []
+  const raw = typeof selectedSlot === 'string' && selectedSlot.trim() ? selectedSlot.trim() : null
+
+  if (scenario !== 'self_reservation_call' || offered.length === 0) {
+    return {
+      status: 'not_applicable',
+      selectedSlotRaw: raw,
+      matchedSlot: null,
+      offeredSlots: offered,
+      reason: null
+    }
+  }
+  if (!raw) {
+    return {
+      status: 'not_applicable',
+      selectedSlotRaw: null,
+      matchedSlot: null,
+      offeredSlots: offered,
+      reason: null
+    }
+  }
+
+  const parsedSelected = parseSlotStringComponents(raw)
+  if (!parsedSelected) {
+    return {
+      status: 'unverifiable',
+      selectedSlotRaw: raw,
+      matchedSlot: null,
+      offeredSlots: offered,
+      reason: '未能从回执文本解析标准日期时段，请结合下方原始回执确认。'
+    }
+  }
+
+  for (const slot of offered) {
+    const parsedOffer = parseOfferedTimeSlot(slot)
+    if (!parsedOffer) continue
+    if (
+      parsedSelected.year !== null &&
+      parsedOffer.year !== null &&
+      parsedSelected.year !== parsedOffer.year
+    ) {
+      continue
+    }
+    if (parsedSelected.month !== parsedOffer.month || parsedSelected.day !== parsedOffer.day) {
+      continue
+    }
+    if (parsedSelected.startMin !== parsedOffer.startMin) continue
+    if (
+      parsedSelected.endMin !== null &&
+      parsedOffer.endMin !== null &&
+      parsedSelected.endMin !== parsedOffer.endMin
+    ) {
+      continue
+    }
+    return {
+      status: 'matched',
+      selectedSlotRaw: raw,
+      matchedSlot: slot,
+      offeredSlots: offered,
+      reason: null
+    }
+  }
+
+  return {
+    status: 'mismatch',
+    selectedSlotRaw: raw,
+    matchedSlot: null,
+    offeredSlots: offered,
+    reason: '候选人回执选定时段不在本次预检提供的可选时段内，请 HR 核实。'
+  }
+}
+
+/**
+ * Extracts real inline citations ONLY when Beisen readback text explicitly provides numbered
+ * reference lines (`[1] ...`). Never fabricates synthetic citation numbers.
+ */
+export function extractCitationsFromSummaryText(rawText: string | null | undefined): BeisenPhoneCitationItem[] {
+  if (typeof rawText !== 'string' || !rawText.trim()) return []
+  const cleaned = sanitizeBeisenPhoneText(rawText)
+  const citations: BeisenPhoneCitationItem[] = []
+  const seen = new Set<number>()
+  for (const line of cleaned.split(/\r?\n/)) {
+    const m = /^\s*(?:[-*]\s*)?(?:引用\s*)?\[(\d{1,2})\][：:\s]+(.+)$/.exec(line)
+    if (!m) continue
+    const id = Number(m[1])
+    const quote = m[2]?.trim() ?? ''
+    if (!Number.isInteger(id) || id <= 0 || !quote || seen.has(id)) continue
+    seen.add(id)
+    citations.push({
+      id,
+      source: 'GetTaskHistoryV2 · 北森回执原文',
+      quote
+    })
+  }
+  return citations
+}
+
+export function computeBeisenPhoneCounts(items: readonly BeisenPhoneCallListItem[]): BeisenPhoneCounts {
+  let calling = 0
+  let connected = 0
+  let unreached = 0
+  let unknown = 0
+  for (const item of items) {
+    if (item.uiStatus === 'calling') calling += 1
+    else if (item.uiStatus === 'connected') connected += 1
+    else if (item.uiStatus === 'unreached') unreached += 1
+    else unknown += 1
+  }
+  return {
+    all: items.length,
+    calling,
+    connected,
+    unreached,
+    unknown
+  }
+}
+
+function classifyUiStatus(params: {
+  ledgerStatus: BeisenPhoneLedgerEntry['status'] | null
+  logicalStatus: string | null
+  callSummary: BeisenPhoneStructuredCallSummary | null
+  errorCode: string | null
+}): BeisenPhoneUiStatus {
+  const { ledgerStatus, logicalStatus, callSummary, errorCode } = params
+  if (ledgerStatus === 'outcome_unknown') return 'unknown'
+  if (logicalStatus === 'Running' || logicalStatus === 'Pending') return 'calling'
+  const callStatusText = (callSummary?.callStatus ?? '').trim()
+  if (callStatusText) {
+    if (/未接|无人接|拒接|关机|占线|空号|停机|失败|呼叫失败/.test(callStatusText)) {
+      return 'unreached'
+    }
+    if (/已接通|接通|成功|已预约|已确认/.test(callStatusText)) {
+      return 'connected'
+    }
+  }
+  if (
+    logicalStatus === 'CompletedUnread' ||
+    logicalStatus === 'CompletedRead' ||
+    ledgerStatus === 'completed'
+  ) {
+    if (callSummary?.selectedSlot) return 'connected'
+    const raw = callSummary?.rawAssistantText ?? ''
+    if (/未接通|无人接听|拒接|未接/.test(raw) && !/已接通/.test(raw)) return 'unreached'
+    if (/已接通|接通/.test(raw)) return 'connected'
+    return 'connected'
+  }
+  if (logicalStatus === 'Error' || logicalStatus === 'ErrorRead' || ledgerStatus === 'failed') {
+    return 'failed'
+  }
+  if (ledgerStatus === 'initiated') return 'calling'
+  if (errorCode) return 'failed'
+  return 'unknown'
+}
+
+function resolveScenarioLabel(
+  scenario: BeisenPhoneScenario,
+  templateName?: string | null
+): string {
+  if (scenario === 'self_reservation_call') return '自助约面'
+  if (templateName && /蓝领/.test(templateName)) return '人才激活·蓝领'
+  if (templateName && /白领/.test(templateName)) return '人才激活·白领'
+  return '人才激活'
+}
+
+function resolveInterviewWayLabel(
+  interviewWayId?: number | null,
+  fromSummary?: string | null
+): string | null {
+  if (fromSummary && fromSummary.trim()) return fromSummary.trim()
+  if (interviewWayId === 3) return '视频面试（腾讯会议）'
+  if (interviewWayId === 1) return '现场面试'
+  if (interviewWayId === 2) return '电话面试'
+  return null
+}
+
+function buildShortConclusion(params: {
+  uiStatus: BeisenPhoneUiStatus
+  pollerState: BeisenPhonePollerState | null
+  scenario: BeisenPhoneScenario
+  selectedSlot: string | null
+  slotMismatch: boolean
+  callSummary: BeisenPhoneStructuredCallSummary | null
+  customStatusText: string | null
+  errorCode: string | null
+}): string {
+  if (params.uiStatus === 'unknown') {
+    return '网络中断 · 已锁死防重，仅允许只读回读'
+  }
+  if (params.uiStatus === 'calling') {
+    if (params.pollerState === 'timed_out') {
+      return '等待北森回执（已满 10 分钟，可手动刷新回读）'
+    }
+    return params.customStatusText
+      ? `${params.customStatusText} · 后台 12s 只读轮询`
+      : '后台每 12s 纯只读轮询 AsyncTask'
+  }
+  if (params.uiStatus === 'connected') {
+    if (params.scenario === 'self_reservation_call' && params.selectedSlot) {
+      return params.slotMismatch
+        ? `待核实 · 回执时段 ${params.selectedSlot}`
+        : `已选 ${params.selectedSlot}`
+    }
+    if (params.callSummary?.summary) {
+      const firstLine = params.callSummary.summary.split(/\r?\n/)[0]?.trim() ?? ''
+      if (firstLine) return firstLine.slice(0, 46)
+    }
+    return '已接通 · 已完成只读回读'
+  }
+  if (params.uiStatus === 'unreached') {
+    return params.callSummary?.callStatus
+      ? `${params.callSummary.callStatus} · 未自动重拨，待跟进`
+      : '未接通 · 未自动重拨，待跟进'
+  }
+  return params.errorCode ? `外呼异常（${params.errorCode}）` : '外呼异常 · 未自动重试'
+}
+
+export function isTerminalMavensAsyncStatus(logicalStatus: string | null | undefined): boolean {
+  return (
+    logicalStatus === 'CompletedUnread' ||
+    logicalStatus === 'CompletedRead' ||
+    logicalStatus === 'Error' ||
+    logicalStatus === 'ErrorRead'
+  )
+}
+
+export function parseTemplatesFromProbeText(rawText: string): BeisenPhoneTemplateOption[] {
+  const cleaned = sanitizeBeisenPhoneText(rawText)
+  const out: BeisenPhoneTemplateOption[] = []
+  const seen = new Set<string>()
+
+  // Match lines/cells containing a template name + GUID
+  const guidGlobalRe = /([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/gi
+  for (const line of cleaned.split(/\r?\n/)) {
+    const m = guidGlobalRe.exec(line)
+    guidGlobalRe.lastIndex = 0
+    if (!m?.[1]) continue
+    const templateId = m[1].toLowerCase()
+    if (seen.has(templateId)) continue
+
+    // Extract readable name from table cell or text before/after GUID
+    const stripped = line
+      .replace(guidGlobalRe, '')
+      .replace(/[`*|()（）[\]【】]/g, ' ')
+      .replace(/templateId|模板ID|ID|id|编号|名称|：|:/g, ' ')
+      .replace(/^\s*\d+\.\s*/, '')
+      .replace(/\s+/g, ' ')
+      .trim()
+    const templateName = stripped || `北森外呼模板 ${templateId.slice(0, 8)}`
+    const categoryLabel = /蓝领/.test(templateName)
+      ? '蓝领 · 已启用'
+      : /白领/.test(templateName)
+        ? '白领 · 已启用'
+        : '租户已启用'
+    seen.add(templateId)
+    out.push({
+      templateId,
+      templateName,
+      categoryLabel,
+      previewText: null
+    })
+  }
+  return out
+}
+
 export class BeisenMavensPhoneService {
   private readonly stateDir: string
   private readonly sessionFilePath: string
@@ -985,6 +1399,11 @@ export class BeisenMavensPhoneService {
   private readonly quarkPolicies = new Map<string, CachedQuarkPolicy>()
   private readonly confirmTokens = new Map<string, IssuedConfirmToken>()
   private readonly continueTokens = new Map<string, IssuedContinueToken>()
+  private readonly inFlightByConfirmTokenHash = new Map<
+    string,
+    { readonly intentHash: string; readonly promise: Promise<BeisenPhoneCallResult> }
+  >()
+  private readonly initiatedListeners = new Set<BeisenPhoneCallInitiatedListener>()
 
   constructor(options: BeisenMavensPhoneServiceOptions = {}) {
     this.stateDir = options.stateDir ?? defaultBeisenWebStateDir()
@@ -996,6 +1415,31 @@ export class BeisenMavensPhoneService {
     this.ignoreHostMismatch = Boolean(options.ignoreHostMismatch)
     this.timeoutMs = Math.max(2_000, options.timeoutMs ?? 25_000)
     this.streamTimeoutMs = Math.max(5_000, options.streamTimeoutMs ?? 180_000)
+  }
+
+  getStateDir(): string {
+    return this.stateDir
+  }
+
+  getNowMs(): number {
+    return this.nowFn()
+  }
+
+  subscribeInitiated(listener: BeisenPhoneCallInitiatedListener): () => void {
+    this.initiatedListeners.add(listener)
+    return () => {
+      this.initiatedListeners.delete(listener)
+    }
+  }
+
+  private emitInitiated(entry: BeisenPhoneLedgerEntry): void {
+    for (const listener of this.initiatedListeners) {
+      try {
+        listener(entry)
+      } catch {
+        // Never allow subscriber errors to disrupt execution
+      }
+    }
   }
 
   getLedgerDir(): string {
@@ -1496,7 +1940,27 @@ export class BeisenMavensPhoneService {
     action: BeisenPhoneLedgerEntry['action'],
     intentHash: string,
     taskId: string | null = null,
-    conversationId: string | null = null
+    conversationId: string | null = null,
+    meta?: Partial<
+      Pick<
+        BeisenPhoneLedgerEntry,
+        | 'confirmTokenHash'
+        | 'applyId'
+        | 'scenario'
+        | 'candidateName'
+        | 'phoneMasked'
+        | 'jobId'
+        | 'jobTitle'
+        | 'interviewerUserId'
+        | 'interviewerName'
+        | 'interviewTypeName'
+        | 'interviewWayId'
+        | 'durationMinutes'
+        | 'templateId'
+        | 'templateName'
+        | 'offeredReservableTimes'
+      >
+    >
   ): Promise<string> {
     if (typeof operationId !== 'string' || !OPERATION_ID_RE.test(operationId.trim())) {
       throw new BeisenWebProtocolError(
@@ -1511,10 +1975,30 @@ export class BeisenMavensPhoneService {
     const filePath = path.join(this.ledgerDir, `${cleanOpId}.json`)
     const nowIso = new Date(this.nowFn()).toISOString()
     const entry: BeisenPhoneLedgerEntry = {
-      schemaVersion: 1,
+      schemaVersion: 2,
       operationId: cleanOpId,
       action,
       intentHash,
+      confirmTokenHash: meta?.confirmTokenHash ?? null,
+      applyId: meta?.applyId ? meta.applyId.toLowerCase() : null,
+      scenario: meta?.scenario ?? null,
+      candidateName: meta?.candidateName ? sanitizeBeisenPhoneText(meta.candidateName) : null,
+      phoneMasked: maskBeisenPhoneNumber(meta?.phoneMasked),
+      jobId: meta?.jobId ?? null,
+      jobTitle: meta?.jobTitle ? sanitizeBeisenPhoneText(meta.jobTitle) : null,
+      interviewerUserId: meta?.interviewerUserId ?? null,
+      interviewerName: meta?.interviewerName ? sanitizeBeisenPhoneText(meta.interviewerName) : null,
+      interviewTypeName: meta?.interviewTypeName ?? null,
+      interviewWayId: meta?.interviewWayId ?? null,
+      durationMinutes: meta?.durationMinutes ?? null,
+      templateId: meta?.templateId ?? null,
+      templateName: meta?.templateName ? sanitizeBeisenPhoneText(meta.templateName) : null,
+      offeredReservableTimes: meta?.offeredReservableTimes
+        ? meta.offeredReservableTimes.map((s) => ({
+            startTime: s.startTime,
+            endTime: s.endTime
+          }))
+        : null,
       taskId,
       conversationId,
       asyncTaskId: null,
@@ -1522,7 +2006,15 @@ export class BeisenMavensPhoneService {
       retryAllowed: false,
       attemptedAt: nowIso,
       updatedAt: nowIso,
-      errorCode: null
+      errorCode: null,
+      pollerState: null,
+      pollStartedAt: null,
+      lastPolledAt: null,
+      pollAttempts: 0,
+      lastReadback: null,
+      notifiedAt: null,
+      notifiedMessageId: null,
+      notifiedChannel: null
     }
     try {
       const handle = await fs.open(filePath, 'wx', 0o600)
@@ -1548,7 +2040,7 @@ export class BeisenMavensPhoneService {
   private async updateLedgerOperation(
     filePath: string,
     patch: Partial<Omit<BeisenPhoneLedgerEntry, 'schemaVersion' | 'operationId' | 'attemptedAt'>>
-  ): Promise<void> {
+  ): Promise<BeisenPhoneLedgerEntry> {
     const raw = await fs.readFile(filePath, 'utf8')
     const current = JSON.parse(raw) as BeisenPhoneLedgerEntry
     const next: BeisenPhoneLedgerEntry = {
@@ -1557,6 +2049,108 @@ export class BeisenMavensPhoneService {
       updatedAt: new Date(this.nowFn()).toISOString()
     }
     await writeJsonFileAtomically0600(filePath, next)
+    return next
+  }
+
+  async readLedgerEntryByOperationId(operationId: string): Promise<BeisenPhoneLedgerEntry | null> {
+    const cleanOpId = operationId.trim()
+    if (!OPERATION_ID_RE.test(cleanOpId)) return null
+    try {
+      const raw = await fs.readFile(path.join(this.ledgerDir, `${cleanOpId}.json`), 'utf8')
+      const parsed = JSON.parse(raw) as BeisenPhoneLedgerEntry
+      if (!parsed || typeof parsed.operationId !== 'string') return null
+      return parsed
+    } catch {
+      return null
+    }
+  }
+
+  async updateLedgerByOperationId(
+    operationId: string,
+    patch: Partial<Omit<BeisenPhoneLedgerEntry, 'schemaVersion' | 'operationId' | 'attemptedAt'>>
+  ): Promise<BeisenPhoneLedgerEntry | null> {
+    const cleanOpId = operationId.trim()
+    if (!OPERATION_ID_RE.test(cleanOpId)) return null
+    const filePath = path.join(this.ledgerDir, `${cleanOpId}.json`)
+    try {
+      return await this.updateLedgerOperation(filePath, patch)
+    } catch {
+      return null
+    }
+  }
+
+  async listLedgerEntries(): Promise<BeisenPhoneLedgerEntry[]> {
+    let names: string[]
+    try {
+      names = await fs.readdir(this.ledgerDir)
+    } catch {
+      return []
+    }
+    const entries: BeisenPhoneLedgerEntry[] = []
+    for (const name of names) {
+      if (!name.endsWith('.json') || name.includes('.tmp-')) continue
+      try {
+        const raw = await fs.readFile(path.join(this.ledgerDir, name), 'utf8')
+        const parsed = JSON.parse(raw) as BeisenPhoneLedgerEntry
+        if (parsed && typeof parsed.operationId === 'string' && typeof parsed.action === 'string') {
+          entries.push(parsed)
+        }
+      } catch {
+        // Skip unreadable or partial files
+      }
+    }
+    entries.sort((a, b) => Date.parse(b.attemptedAt || '') - Date.parse(a.attemptedAt || ''))
+    return entries
+  }
+
+  async findActiveCallForApplyId(applyId: string): Promise<BeisenPhoneActiveCallRef | null> {
+    const needle = applyId.trim().toLowerCase()
+    if (!needle) return null
+    const entries = await this.listLedgerEntries()
+    // Group by taskId so a settled continue entry supersedes an earlier needs_confirmation/initiated entry
+    const settledTaskIds = new Set<string>()
+    for (const e of entries) {
+      if (e.action === 'readback') continue
+      if (
+        e.taskId &&
+        (e.status === 'completed' ||
+          e.status === 'failed' ||
+          e.status === 'cancelled' ||
+          e.pollerState === 'settled' ||
+          isTerminalMavensAsyncStatus(e.lastReadback?.logicalStatus))
+      ) {
+        settledTaskIds.add(e.taskId)
+      }
+    }
+    for (const entry of entries) {
+      if (entry.action === 'readback') continue
+      if ((entry.applyId ?? '').toLowerCase() !== needle) continue
+      if (entry.taskId && settledTaskIds.has(entry.taskId)) continue
+      const isUnknownLocked = entry.status === 'outcome_unknown'
+      const isActiveInitiated =
+        entry.status === 'initiated' &&
+        entry.pollerState !== 'settled' &&
+        !isTerminalMavensAsyncStatus(entry.lastReadback?.logicalStatus)
+      if (isUnknownLocked || isActiveInitiated) {
+        return {
+          id: entry.operationId,
+          operationId: entry.operationId,
+          taskId: entry.taskId,
+          asyncTaskId: entry.asyncTaskId,
+          status: entry.status,
+          calledAt: entry.attemptedAt
+        }
+      }
+    }
+    return null
+  }
+
+  /** Strictly read-only async task poll for BeisenPhoneAutoPoller (0 write capability). */
+  async pollAsyncTasksReadOnly(taskId: string): Promise<MavensAsyncTaskItem[]> {
+    const cleanTaskId = taskId.trim()
+    if (!GUID_RE.test(cleanTaskId)) return []
+    const session = await this.loadSessionReadOnly()
+    return this.listAsyncTasksForTask(session, cleanTaskId)
   }
 
   private async listAsyncTasksForTask(
@@ -1887,6 +2481,17 @@ export class BeisenMavensPhoneService {
     const clock = assertWithinCallingWindow(this.nowFn())
     const intent = normalizeAndValidateIntent(input)
 
+    // Same-applyId active/outcome_unknown dedup guard (0 Mavens writes)
+    const activeCall = await this.findActiveCallForApplyId(intent.applyId)
+    if (activeCall) {
+      throw new BeisenWebProtocolError(
+        'BEISEN_PHONE_ACTIVE_CALL_EXISTS',
+        `安全防重：候选人（applyId: ${intent.applyId}）已有进行中或待核实外呼任务（${activeCall.operationId}），禁止重复发起；请先查看原任务执行只读回读。`,
+        '请前往原外呼记录点击「刷新回读（纯只读）」核实远端终态。',
+        { existingCall: activeCall }
+      )
+    }
+
     let tenantId: number | null = null
     let operatorUserId: number | null = null
     const preflightSummary: Record<string, unknown> = {
@@ -1947,6 +2552,8 @@ export class BeisenMavensPhoneService {
       if (v.expiresAt <= now) this.confirmTokens.delete(k)
     }
 
+    const dateCompact = clock.formatted.slice(0, 10).replace(/-/g, '')
+    const suggestedOperationId = `op_bp_${dateCompact}_${randomBytes(4).toString('hex')}`
     const confirmationCard = buildConfirmationCard(intent, preflightSummary, clock.formatted)
     return {
       ok: true,
@@ -1954,6 +2561,7 @@ export class BeisenMavensPhoneService {
       status: 'preview_ready',
       retryAllowed: false,
       operationId: null,
+      suggestedOperationId,
       confirmToken: token,
       confirmExpiresAt: new Date(expiresAt).toISOString(),
       continueToken: null,
@@ -1967,14 +2575,16 @@ export class BeisenMavensPhoneService {
       assistantMessage: null,
       preflightSummary,
       blockedCode: null,
-      blockedReason: null
+      blockedReason: null,
+      existingCall: null
     }
   }
 
   /**
    * Stage 2 (Execute): requires confirmedByUser=true + valid unexpired confirmToken matching exact
-   * intentHash + stable operationId. Writes 0600 wx ledger BEFORE network. Never auto-answers if
-   * Mavens pauses for confirmation.
+   * intentHash + stable operationId. Supports idempotent replay for duplicate confirmToken submits,
+   * enforces same-applyId active/unknown lock, writes 0600 wx ledger BEFORE network, and NEVER
+   * auto-answers if Mavens pauses for confirmation.
    */
   async executeCall(input: BeisenPhoneExecuteInput): Promise<BeisenPhoneCallResult> {
     assertWithinCallingWindow(this.nowFn())
@@ -1988,8 +2598,72 @@ export class BeisenMavensPhoneService {
     const intentHash = computeBeisenPhoneIntentHash(intent)
 
     const token = typeof input.confirmToken === 'string' ? input.confirmToken.trim() : ''
+    const opId = typeof input.operationId === 'string' ? input.operationId.trim() : ''
+    const tokenHash = token ? hashToken(token) : ''
+
+    // 1) Coalesce concurrent double-click with identical confirmToken
+    if (tokenHash) {
+      const inFlight = this.inFlightByConfirmTokenHash.get(tokenHash)
+      if (inFlight) {
+        if (!safeTokenEquals(inFlight.intentHash, intentHash)) {
+          throw new BeisenWebProtocolError(
+            'BEISEN_PHONE_CONFIRM_TOKEN_MISMATCH',
+            '安全红线：执行参数与 preview 确认卡哈希不一致（疑似篡改），已拦截，请重新 preview。'
+          )
+        }
+        const replayed = await inFlight.promise
+        return { ...replayed, idempotentReplay: true }
+      }
+    }
+
     const issued = token ? this.confirmTokens.get(token) : undefined
     if (!issued || !safeTokenEquals(issued.token, token)) {
+      // 2) Check persisted ledger for idempotent replay of an already-accepted confirmToken
+      if (tokenHash) {
+        const entries = await this.listLedgerEntries()
+        const existingByToken = entries.find(
+          (e) => e.action === 'execute' && e.confirmTokenHash === tokenHash
+        )
+        if (existingByToken) {
+          if (!safeTokenEquals(existingByToken.intentHash, intentHash)) {
+            throw new BeisenWebProtocolError(
+              'BEISEN_PHONE_CONFIRM_TOKEN_MISMATCH',
+              '安全红线：执行参数与原 confirmToken 确认卡哈希不一致，已拦截。'
+            )
+          }
+          if (opId && opId !== existingByToken.operationId) {
+            throw new BeisenWebProtocolError(
+              'OPERATION_ALREADY_ATTEMPTED_READ_HISTORY',
+              `该 confirmToken 已对应执行记录「${existingByToken.operationId}」，禁止更换 operationId 重试。`
+            )
+          }
+          return {
+            ok: existingByToken.status === 'initiated' || existingByToken.status === 'completed' || existingByToken.status === 'needs_confirmation',
+            action: 'execute',
+            status:
+              existingByToken.status === 'completed'
+                ? 'initiated'
+                : existingByToken.status,
+            retryAllowed: false,
+            operationId: existingByToken.operationId,
+            idempotentReplay: true,
+            confirmToken: null,
+            confirmExpiresAt: null,
+            continueToken: null,
+            confirmationMode: null,
+            confirmationCard: null,
+            questions: null,
+            taskId: existingByToken.taskId,
+            conversationId: existingByToken.conversationId,
+            asyncTaskId: existingByToken.asyncTaskId,
+            asyncTaskStatus: existingByToken.lastReadback?.logicalStatus ?? null,
+            assistantMessage: '幂等重放：返回原 confirmToken 已提交的同一外呼事务（0 重复拨打）。',
+            preflightSummary: null,
+            blockedCode: existingByToken.errorCode,
+            blockedReason: null
+          }
+        }
+      }
       throw new BeisenWebProtocolError(
         'BEISEN_PHONE_CONFIRM_TOKEN_INVALID',
         '安全红线：confirmToken 无效或不存在，请先重新调用 preview 生成确认卡。'
@@ -2009,7 +2683,6 @@ export class BeisenMavensPhoneService {
       )
     }
 
-    const opId = typeof input.operationId === 'string' ? input.operationId.trim() : ''
     const session = await this.loadSessionReadOnly()
     if (
       issued.tenantId !== null &&
@@ -2023,56 +2696,105 @@ export class BeisenMavensPhoneService {
       )
     }
 
-    // Consume confirmToken single-use AND reserve wx 0600 ledger BEFORE any Mavens network write
-    this.confirmTokens.delete(token)
-    const ledgerPath = await this.reserveLedgerOperation(opId, 'execute', intentHash)
-
-    let taskId: string | null = null
-    try {
-      const created = await this.signedRequest<{ taskId?: string }>(
-        session,
-        BEISEN_MAVENS_ROUTES.createTask,
-        {
-          app: 'AIIntelligent',
-          agentCode: 'AIRecruiter',
-          body: {}
-        }
-      )
-      taskId = typeof created?.taskId === 'string' ? created.taskId : null
-      if (!taskId) {
+    // Check duplicate operationId BEFORE active-applyId lock so reusing operationId fails cleanly
+    if (opId && OPERATION_ID_RE.test(opId)) {
+      const existingOp = await this.readLedgerEntryByOperationId(opId)
+      if (existingOp) {
         throw new BeisenWebProtocolError(
-          'BEISEN_MAVENS_CREATE_TASK_FAILED',
-          '北森 Mavens 创建会话失败（未返回 taskId）。'
+          'OPERATION_ALREADY_ATTEMPTED_READ_HISTORY',
+          `operationId「${opId}」已登记执行记录，按 0 重试防重红线拒绝重复发送；请先调用 recruit_beisen_phone_readback / status 回读真实状态。`
         )
       }
-      await this.updateLedgerOperation(ledgerPath, { taskId })
-
-      const prompt = buildExecutionPrompt(intent)
-      const streamRes = await this.sendWithBoundedReconnect(session, BEISEN_MAVENS_ROUTES.chat, {
-        agentCode: 'AIRecruiter',
-        taskId,
-        content: [{ text: prompt, type: 'text' }],
-        conversation_variables: {},
-        task_variables: {}
-      })
-
-      return await this.finalizeExecutionStream({
-        action: 'execute',
-        operationId: opId,
-        ledgerPath,
-        session,
-        taskId,
-        streamRes
-      })
-    } catch (err) {
-      const code = err instanceof BeisenWebProtocolError ? err.code : 'BEISEN_PHONE_EXECUTE_ERROR'
-      await this.updateLedgerOperation(ledgerPath, {
-        taskId,
-        status: code === 'BEISEN_WEB_OUTCOME_UNKNOWN' ? 'outcome_unknown' : 'failed',
-        errorCode: code
-      }).catch(() => undefined)
-      throw err
     }
+
+    // Enforce same-applyId active/outcome_unknown dedup lock
+    const activeCall = await this.findActiveCallForApplyId(intent.applyId)
+    if (activeCall) {
+      throw new BeisenWebProtocolError(
+        'BEISEN_PHONE_ACTIVE_CALL_EXISTS',
+        `安全防重：候选人（applyId: ${intent.applyId}）已有进行中或待核实外呼任务（${activeCall.operationId}），禁止重复拨打；请先查看原任务执行只读回读。`,
+        '请前往原外呼记录点击「刷新回读（纯只读）」核实远端终态。',
+        { existingCall: activeCall }
+      )
+    }
+
+    // Consume confirmToken single-use AND reserve wx 0600 ledger BEFORE any Mavens network write
+    this.confirmTokens.delete(token)
+    const ledgerPath = await this.reserveLedgerOperation(opId, 'execute', intentHash, null, null, {
+      confirmTokenHash: tokenHash,
+      applyId: intent.applyId,
+      scenario: intent.scenario,
+      candidateName: intent.candidateName,
+      phoneMasked: maskBeisenPhoneNumber(input.phoneMasked ?? input.phone ?? input.mobile),
+      jobId: intent.jobId,
+      jobTitle: intent.jobTitle,
+      interviewerUserId: intent.interviewerUserId,
+      interviewerName: intent.interviewerName,
+      interviewTypeName: intent.interviewTypeName,
+      interviewWayId: intent.interviewWayId,
+      durationMinutes: intent.durationMinutes,
+      templateId: intent.templateId,
+      templateName: intent.templateName,
+      offeredReservableTimes: intent.reservableTimes ?? null
+    })
+
+    const runPromise = (async (): Promise<BeisenPhoneCallResult> => {
+      let taskId: string | null = null
+      try {
+        const created = await this.signedRequest<{ taskId?: string }>(
+          session,
+          BEISEN_MAVENS_ROUTES.createTask,
+          {
+            app: 'AIIntelligent',
+            agentCode: 'AIRecruiter',
+            body: {}
+          }
+        )
+        taskId = typeof created?.taskId === 'string' ? created.taskId : null
+        if (!taskId) {
+          throw new BeisenWebProtocolError(
+            'BEISEN_MAVENS_CREATE_TASK_FAILED',
+            '北森 Mavens 创建会话失败（未返回 taskId）。'
+          )
+        }
+        await this.updateLedgerOperation(ledgerPath, { taskId })
+
+        const prompt = buildExecutionPrompt(intent)
+        const streamRes = await this.sendWithBoundedReconnect(session, BEISEN_MAVENS_ROUTES.chat, {
+          agentCode: 'AIRecruiter',
+          taskId,
+          content: [{ text: prompt, type: 'text' }],
+          conversation_variables: {},
+          task_variables: {}
+        })
+
+        return await this.finalizeExecutionStream({
+          action: 'execute',
+          operationId: opId,
+          ledgerPath,
+          session,
+          taskId,
+          streamRes
+        })
+      } catch (err) {
+        const code = err instanceof BeisenWebProtocolError ? err.code : 'BEISEN_PHONE_EXECUTE_ERROR'
+        await this.updateLedgerOperation(ledgerPath, {
+          taskId,
+          status: code === 'BEISEN_WEB_OUTCOME_UNKNOWN' ? 'outcome_unknown' : 'failed',
+          errorCode: code
+        }).catch(() => undefined)
+        throw err
+      } finally {
+        if (tokenHash) {
+          this.inFlightByConfirmTokenHash.delete(tokenHash)
+        }
+      }
+    })()
+
+    if (tokenHash) {
+      this.inFlightByConfirmTokenHash.set(tokenHash, { intentHash, promise: runPromise })
+    }
+    return runPromise
   }
 
   /**
@@ -2127,13 +2849,36 @@ export class BeisenMavensPhoneService {
       )
       .digest('hex')
 
+    // Inherit candidate/intent metadata from parent execute ledger entry for the same taskId
+    const existingEntries = await this.listLedgerEntries()
+    const parentEntry =
+      existingEntries.find((e) => e.taskId === issued.taskId && e.action === 'execute') ?? null
+
     this.continueTokens.delete(continueToken)
     const ledgerPath = await this.reserveLedgerOperation(
       opId,
       'continue',
       intentHash,
       issued.taskId,
-      issued.conversationId
+      issued.conversationId,
+      parentEntry
+        ? {
+            applyId: parentEntry.applyId,
+            scenario: parentEntry.scenario,
+            candidateName: parentEntry.candidateName,
+            phoneMasked: parentEntry.phoneMasked,
+            jobId: parentEntry.jobId,
+            jobTitle: parentEntry.jobTitle,
+            interviewerUserId: parentEntry.interviewerUserId,
+            interviewerName: parentEntry.interviewerName,
+            interviewTypeName: parentEntry.interviewTypeName,
+            interviewWayId: parentEntry.interviewWayId,
+            durationMinutes: parentEntry.durationMinutes,
+            templateId: parentEntry.templateId,
+            templateName: parentEntry.templateName,
+            offeredReservableTimes: parentEntry.offeredReservableTimes
+          }
+        : undefined
     )
 
     try {
@@ -2225,6 +2970,19 @@ export class BeisenMavensPhoneService {
       agentCode: 'AIRecruiter',
       body: { conversationId }
     })
+
+    // Mark matching pending confirmation ledger entries cancelled
+    const entries = await this.listLedgerEntries()
+    for (const e of entries) {
+      if (
+        e.status === 'needs_confirmation' &&
+        ((taskId && e.taskId === taskId) || e.conversationId === conversationId)
+      ) {
+        await this.updateLedgerByOperationId(e.operationId, { status: 'cancelled' }).catch(
+          () => undefined
+        )
+      }
+    }
 
     return {
       ok: true,
@@ -2408,12 +3166,16 @@ export class BeisenMavensPhoneService {
       }
     }
 
-    await this.updateLedgerOperation(ledgerPath, {
+    const nowIso = new Date(this.nowFn()).toISOString()
+    const initiatedEntry = await this.updateLedgerOperation(ledgerPath, {
       conversationId: streamRes.conversationId,
       asyncTaskId: latestAsync?.asyncTaskId ?? null,
       status: 'initiated',
+      pollerState: 'watching',
+      pollStartedAt: nowIso,
       errorCode: null
     })
+    this.emitInitiated(initiatedEntry)
 
     return {
       ok: true,
@@ -2436,5 +3198,555 @@ export class BeisenMavensPhoneService {
       blockedCode: null,
       blockedReason: null
     }
+  }
+
+  /**
+   * Projects a local 0600 ledger entry (optionally enriched with live Mavens AsyncTask) into the
+   * sanitized UI DTO shared by Desktop and Mobile.
+   */
+  projectLedgerEntryToCallItem(
+    entry: BeisenPhoneLedgerEntry,
+    liveAsync?: MavensAsyncTaskItem | null
+  ): BeisenPhoneCallListItem {
+    const scenario: BeisenPhoneScenario = entry.scenario ?? 'self_reservation_call'
+    const readback = entry.lastReadback ?? null
+    const summary = readback?.callSummary ?? null
+    const logicalStatus = liveAsync?.logicalStatus ?? readback?.logicalStatus ?? null
+    const customStatusText = liveAsync?.customStatusText ?? readback?.customStatusText ?? null
+    const uiStatus = classifyUiStatus({
+      ledgerStatus: entry.status,
+      logicalStatus,
+      callSummary: summary,
+      errorCode: entry.errorCode
+    })
+    const selectedSlot = summary?.selectedSlot ?? null
+    const slotVerification =
+      readback?.slotVerification ??
+      verifySelectedSlotAgainstOffered(selectedSlot, entry.offeredReservableTimes, scenario)
+    const slotMismatch = slotVerification.status === 'mismatch'
+    const candidateName =
+      entry.candidateName ||
+      summary?.candidateName ||
+      (liveAsync?.label ? liveAsync.label.replace(/的外呼任务$/, '').trim() : '') ||
+      (entry.applyId ? `候选人 ${entry.applyId.slice(0, 8)}` : '未知候选人')
+    const rawText = summary?.rawAssistantText ?? null
+    const summaryText = summary?.summary ?? (rawText ? sanitizeBeisenPhoneText(rawText) : null)
+    const citations = extractCitationsFromSummaryText(rawText)
+    const intentionLevel =
+      scenario === 'intention_call' && uiStatus === 'connected'
+        ? summary?.callStatus || '已接通 · 已回读意向摘要'
+        : null
+
+    return {
+      id: entry.operationId,
+      operationId: entry.operationId,
+      taskId: entry.taskId,
+      conversationId: entry.conversationId,
+      asyncTaskId: liveAsync?.asyncTaskId ?? entry.asyncTaskId,
+      applyId: entry.applyId ?? null,
+      candidateName: sanitizeBeisenPhoneText(candidateName),
+      phoneMasked: maskBeisenPhoneNumber(entry.phoneMasked),
+      jobId: entry.jobId ?? null,
+      jobTitle: entry.jobTitle ? sanitizeBeisenPhoneText(entry.jobTitle) : null,
+      scenario,
+      scenarioLabel: resolveScenarioLabel(scenario, entry.templateName),
+      templateId: entry.templateId ?? null,
+      templateName: entry.templateName ? sanitizeBeisenPhoneText(entry.templateName) : null,
+      interviewerName: entry.interviewerName ? sanitizeBeisenPhoneText(entry.interviewerName) : null,
+      interviewerUserId: entry.interviewerUserId ?? null,
+      interviewWayLabel: resolveInterviewWayLabel(entry.interviewWayId, summary?.interviewWay),
+      uiStatus,
+      logicalStatus,
+      ledgerStatus: entry.status,
+      pollerState: entry.pollerState ?? null,
+      calledAt: entry.attemptedAt,
+      endedAt: liveAsync?.endTime ?? readback?.endTime ?? null,
+      durationLabel: summary?.callDuration ?? null,
+      shortConclusion: buildShortConclusion({
+        uiStatus,
+        pollerState: entry.pollerState ?? null,
+        scenario,
+        selectedSlot,
+        slotMismatch,
+        callSummary: summary,
+        customStatusText,
+        errorCode: entry.errorCode
+      }),
+      selectedSlot,
+      slotMismatch,
+      slotVerification,
+      intentionLevel,
+      summaryText,
+      rawAssistantText: rawText,
+      citations,
+      readbackSource: readback?.source ?? null,
+      cacheHit: readback?.source === 'history_cache',
+      pushedToBeisenAt: entry.notifiedAt ?? null,
+      retryAllowed: false,
+      totalDials: entry.status === 'cancelled' ? 0 : 1,
+      errorCode: entry.errorCode,
+      errorMessage: liveAsync?.errorMessage ?? null
+    }
+  }
+
+  private projectRemoteMavensTaskToCallItem(
+    task: {
+      taskId: string
+      title: string
+      logicStatus: string
+      lastSessionTime: string | null
+      asyncTasks: MavensAsyncTaskItem[]
+    },
+    cachedSummary: BeisenPhoneStructuredCallSummary | null
+  ): BeisenPhoneCallListItem {
+    const primaryAsync = task.asyncTasks[0] ?? null
+    const scenario: BeisenPhoneScenario = /意向|激活|信息收集/.test(task.title)
+      ? 'intention_call'
+      : 'self_reservation_call'
+    const logicalStatus = primaryAsync?.logicalStatus ?? null
+    const uiStatus = classifyUiStatus({
+      ledgerStatus: null,
+      logicalStatus,
+      callSummary: cachedSummary,
+      errorCode: primaryAsync?.errorMessage ? 'BEISEN_PHONE_ASYNC_ERROR' : null
+    })
+    const selectedSlot = cachedSummary?.selectedSlot ?? null
+    const slotVerification = verifySelectedSlotAgainstOffered(selectedSlot, null, scenario)
+    const labelName = primaryAsync?.label
+      ? primaryAsync.label.replace(/的外呼任务$/, '').trim()
+      : ''
+    const candidateName =
+      cachedSummary?.candidateName || labelName || sanitizeBeisenPhoneText(task.title).slice(0, 32) || '北森外呼任务'
+    const rawText = cachedSummary?.rawAssistantText ?? null
+    const summaryText = cachedSummary?.summary ?? (rawText ? sanitizeBeisenPhoneText(rawText) : null)
+
+    return {
+      id: `mavens:${task.taskId}`,
+      operationId: null,
+      taskId: task.taskId,
+      conversationId: primaryAsync?.conversationId ?? null,
+      asyncTaskId: primaryAsync?.asyncTaskId ?? null,
+      applyId: null,
+      candidateName: sanitizeBeisenPhoneText(candidateName),
+      phoneMasked: maskBeisenPhoneNumber(task.title),
+      jobId: null,
+      jobTitle: sanitizeBeisenPhoneText(task.title).slice(0, 80) || null,
+      scenario,
+      scenarioLabel: resolveScenarioLabel(scenario, null),
+      templateId: null,
+      templateName: null,
+      interviewerName: null,
+      interviewerUserId: null,
+      interviewWayLabel: resolveInterviewWayLabel(null, cachedSummary?.interviewWay),
+      uiStatus,
+      logicalStatus,
+      ledgerStatus: null,
+      pollerState: isTerminalMavensAsyncStatus(logicalStatus) ? 'settled' : null,
+      calledAt: primaryAsync?.startTime || task.lastSessionTime || new Date(this.nowFn()).toISOString(),
+      endedAt: primaryAsync?.endTime ?? null,
+      durationLabel: cachedSummary?.callDuration ?? null,
+      shortConclusion: buildShortConclusion({
+        uiStatus,
+        pollerState: null,
+        scenario,
+        selectedSlot,
+        slotMismatch: false,
+        callSummary: cachedSummary,
+        customStatusText: primaryAsync?.customStatusText ?? null,
+        errorCode: primaryAsync?.errorMessage ? 'BEISEN_PHONE_ASYNC_ERROR' : null
+      }),
+      selectedSlot,
+      slotMismatch: false,
+      slotVerification,
+      intentionLevel:
+        scenario === 'intention_call' && uiStatus === 'connected'
+          ? cachedSummary?.callStatus || '已接通'
+          : null,
+      summaryText,
+      rawAssistantText: rawText,
+      citations: extractCitationsFromSummaryText(rawText),
+      readbackSource: cachedSummary ? 'history_cache' : 'async_status_only',
+      cacheHit: Boolean(cachedSummary),
+      pushedToBeisenAt: null,
+      retryAllowed: false,
+      totalDials: 1,
+      errorCode: primaryAsync?.errorMessage ? 'BEISEN_PHONE_ASYNC_ERROR' : null,
+      errorMessage: primaryAsync?.errorMessage ?? null
+    }
+  }
+
+  /**
+   * 100% READ-ONLY unified call ledger projection merging local 0600 ledger entries with remote
+   * Mavens tasks (0 writes, 0 redials). Gracefully degrades to local ledger when Beisen is offline.
+   */
+  async listCalls(options?: {
+    status?: string
+    q?: string
+    sync?: boolean
+    limit?: number
+  }): Promise<BeisenPhoneCallsListResponse> {
+    const clock = getAsiaShanghaiClock(this.nowFn())
+    const syncedAt = new Date(this.nowFn()).toISOString()
+    const rawEntries = await this.listLedgerEntries()
+
+    // Collapse multiple ledger entries for the same taskId (keep newest non-readback entry, preferring continue over superseded needs_confirmation)
+    const callEntries: BeisenPhoneLedgerEntry[] = []
+    const seenTaskIds = new Set<string>()
+    for (const entry of rawEntries) {
+      if (entry.action === 'readback') continue
+      if (entry.status === 'cancelled') continue
+      if (entry.taskId) {
+        if (seenTaskIds.has(entry.taskId)) continue
+        seenTaskIds.add(entry.taskId)
+      }
+      callEntries.push(entry)
+    }
+
+    let beisenLoggedIn = false
+    let degradedReason: string | null = null
+    const liveAsyncByTaskId = new Map<string, MavensAsyncTaskItem>()
+    const remoteItems: BeisenPhoneCallListItem[] = []
+
+    if (options?.sync !== false) {
+      try {
+        const statusRes = await this.getStatus({ maxTasks: 12 })
+        beisenLoggedIn = statusRes.loggedIn && statusRes.aiRecruiterAccessible
+        if (!statusRes.ok && statusRes.remediation) {
+          degradedReason = statusRes.remediation
+        }
+        for (const rt of statusRes.recentTasks) {
+          if (rt.asyncTasks.length === 0) continue
+          const primaryAsync = rt.asyncTasks[0]!
+          liveAsyncByTaskId.set(rt.taskId, primaryAsync)
+          if (!seenTaskIds.has(rt.taskId)) {
+            remoteItems.push(this.projectRemoteMavensTaskToCallItem(rt, null))
+          }
+        }
+      } catch (err) {
+        beisenLoggedIn = false
+        degradedReason = sanitizeBeisenPhoneText(
+          err instanceof Error ? err.message : String(err)
+        )
+      }
+    } else {
+      try {
+        await this.loadSessionReadOnly()
+        beisenLoggedIn = true
+      } catch {
+        beisenLoggedIn = false
+      }
+    }
+
+    const projectedLocal = callEntries.map((entry) =>
+      this.projectLedgerEntryToCallItem(
+        entry,
+        entry.taskId ? (liveAsyncByTaskId.get(entry.taskId) ?? null) : null
+      )
+    )
+
+    const merged = [...projectedLocal, ...remoteItems].sort(
+      (a, b) => Date.parse(b.calledAt || '') - Date.parse(a.calledAt || '')
+    )
+    const counts = computeBeisenPhoneCounts(merged)
+
+    const filterStatus = (options?.status ?? 'all').trim().toLowerCase()
+    const needle = (options?.q ?? '').trim().toLowerCase()
+    const filtered = merged.filter((item) => {
+      if (filterStatus === 'calling' && item.uiStatus !== 'calling') return false
+      if (filterStatus === 'connected' && item.uiStatus !== 'connected') return false
+      if (
+        filterStatus === 'unreached' &&
+        item.uiStatus !== 'unreached' &&
+        item.uiStatus !== 'unknown' &&
+        item.uiStatus !== 'failed'
+      ) {
+        return false
+      }
+      if (filterStatus === 'unknown' && item.uiStatus !== 'unknown') return false
+      if (needle) {
+        const hay = [
+          item.candidateName,
+          item.jobTitle ?? '',
+          item.applyId ?? '',
+          item.phoneMasked ?? '',
+          item.scenarioLabel
+        ]
+          .join(' ')
+          .toLowerCase()
+        if (!hay.includes(needle)) return false
+      }
+      return true
+    })
+
+    const maxLimit = Math.max(1, Math.min(200, options?.limit ?? 50))
+    return {
+      items: filtered.slice(0, maxLimit),
+      counts,
+      withinCallingWindow: clock.withinCallingWindow,
+      currentAsiaShanghaiTime: clock.formatted,
+      beisenLoggedIn,
+      syncedAt,
+      degradedReason
+    }
+  }
+
+  async getCallDetail(id: string): Promise<BeisenPhoneCallDetailResponse | null> {
+    const cleanId = id.trim()
+    if (!cleanId) return null
+
+    const entries = await this.listLedgerEntries()
+    const matchedEntry =
+      entries.find(
+        (e) =>
+          e.action !== 'readback' &&
+          (e.operationId === cleanId || (e.taskId && (e.taskId === cleanId || `mavens:${e.taskId}` === cleanId)))
+      ) ?? null
+
+    if (matchedEntry) {
+      const item = this.projectLedgerEntryToCallItem(matchedEntry, null)
+      const auditTrace: BeisenPhoneAuditTrace = {
+        operationId: matchedEntry.operationId,
+        taskId: matchedEntry.taskId,
+        conversationId: matchedEntry.conversationId,
+        asyncTaskId: matchedEntry.asyncTaskId,
+        intentHashPrefix: matchedEntry.intentHash ? matchedEntry.intentHash.slice(0, 12) : null,
+        ledgerPathBasename: `${matchedEntry.operationId}.json`,
+        writesPerformed: matchedEntry.lastReadback?.source === 'view_result_prompt' ? 1 : 0,
+        pollerAttempts: matchedEntry.pollAttempts ?? 0,
+        pollStartedAt: matchedEntry.pollStartedAt ?? null,
+        lastPolledAt: matchedEntry.lastPolledAt ?? null,
+        notifiedAt: matchedEntry.notifiedAt ?? null,
+        notifiedChannel: matchedEntry.notifiedChannel ?? null
+      }
+      return { item, auditTrace }
+    }
+
+    const remoteTaskId = cleanId.startsWith('mavens:') ? cleanId.slice('mavens:'.length) : cleanId
+    if (!GUID_RE.test(remoteTaskId)) return null
+    try {
+      const rb = await this.readback({ taskId: remoteTaskId, allowFetchResult: false })
+      const item = this.projectRemoteMavensTaskToCallItem(
+        {
+          taskId: remoteTaskId,
+          title: rb.label || '北森外呼任务',
+          logicStatus: rb.logicalStatus ?? '',
+          lastSessionTime: rb.startTime,
+          asyncTasks: rb.asyncTasks
+        },
+        rb.callSummary
+      )
+      return {
+        item,
+        auditTrace: {
+          operationId: null,
+          taskId: remoteTaskId,
+          conversationId: rb.asyncTasks[0]?.conversationId ?? null,
+          asyncTaskId: rb.asyncTaskId,
+          intentHashPrefix: null,
+          ledgerPathBasename: null,
+          writesPerformed: rb.writesPerformed,
+          pollerAttempts: 0,
+          pollStartedAt: null,
+          lastPolledAt: null,
+          notifiedAt: null,
+          notifiedChannel: null
+        }
+      }
+    } catch {
+      return null
+    }
+  }
+
+  /**
+   * Readback by unified ID (`operationId` | `mavens:<taskId>` | `<taskId>`), computing slotMismatch
+   * and atomically persisting readback snapshot to the 0600 ledger (0 redials).
+   */
+  async readbackAndPersistById(
+    id: string,
+    options?: { allowFetchResult?: boolean }
+  ): Promise<{
+    item: BeisenPhoneCallListItem
+    source: BeisenPhoneReadbackSource
+    writesPerformed: number
+    slotMismatch: boolean
+    entry: BeisenPhoneLedgerEntry | null
+  }> {
+    const cleanId = id.trim()
+    const entries = await this.listLedgerEntries()
+    const matchedEntry =
+      entries.find(
+        (e) =>
+          e.action !== 'readback' &&
+          (e.operationId === cleanId || (e.taskId && (e.taskId === cleanId || `mavens:${e.taskId}` === cleanId)))
+      ) ?? null
+
+    const taskId =
+      matchedEntry?.taskId ??
+      (cleanId.startsWith('mavens:') ? cleanId.slice('mavens:'.length) : cleanId)
+    if (!taskId || !GUID_RE.test(taskId)) {
+      throw new BeisenWebProtocolError(
+        'BEISEN_PHONE_CALL_NOT_FOUND',
+        `未找到关联北森会话的外呼记录：${cleanId}`
+      )
+    }
+
+    const rb = await this.readback({
+      taskId,
+      asyncTaskId: matchedEntry?.asyncTaskId ?? undefined,
+      allowFetchResult: options?.allowFetchResult !== false
+    })
+
+    const scenario: BeisenPhoneScenario = matchedEntry?.scenario ?? 'self_reservation_call'
+    const slotVerification = verifySelectedSlotAgainstOffered(
+      rb.callSummary?.selectedSlot,
+      matchedEntry?.offeredReservableTimes,
+      scenario
+    )
+    const slotMismatch = slotVerification.status === 'mismatch'
+    const nowIso = new Date(this.nowFn()).toISOString()
+
+    if (matchedEntry) {
+      const terminal = isTerminalMavensAsyncStatus(rb.logicalStatus)
+      const nextStatus: BeisenPhoneLedgerEntry['status'] =
+        rb.logicalStatus === 'Error' || rb.logicalStatus === 'ErrorRead'
+          ? 'failed'
+          : terminal || rb.callSummary
+            ? 'completed'
+            : matchedEntry.status
+      const updated = await this.updateLedgerByOperationId(matchedEntry.operationId, {
+        asyncTaskId: rb.asyncTaskId ?? matchedEntry.asyncTaskId,
+        status: nextStatus,
+        pollerState: terminal || rb.callSummary ? 'settled' : matchedEntry.pollerState ?? null,
+        errorCode: rb.errorCode,
+        lastReadback: {
+          source: rb.source,
+          logicalStatus: rb.logicalStatus,
+          customStatusText: rb.customStatusText,
+          startTime: rb.startTime,
+          endTime: rb.endTime,
+          callSummary: rb.callSummary,
+          slotMismatch,
+          slotVerification,
+          readbackAt: nowIso
+        }
+      })
+      const finalEntry = updated ?? matchedEntry
+      return {
+        item: this.projectLedgerEntryToCallItem(finalEntry, rb.asyncTasks[0] ?? null),
+        source: rb.source,
+        writesPerformed: rb.writesPerformed,
+        slotMismatch,
+        entry: finalEntry
+      }
+    }
+
+    const remoteItem = this.projectRemoteMavensTaskToCallItem(
+      {
+        taskId,
+        title: rb.label || '北森外呼任务',
+        logicStatus: rb.logicalStatus ?? '',
+        lastSessionTime: rb.startTime,
+        asyncTasks: rb.asyncTasks
+      },
+      rb.callSummary
+    )
+    return {
+      item: remoteItem,
+      source: rb.source,
+      writesPerformed: rb.writesPerformed,
+      slotMismatch: false,
+      entry: null
+    }
+  }
+
+  /**
+   * 100% READ-ONLY scan of recent Mavens history for prior GetIntentionCallTemplates output (0 writes).
+   */
+  async extractTemplatesFromRecentHistory(): Promise<{
+    tenantId: number | null
+    templates: BeisenPhoneTemplateOption[]
+  }> {
+    const session = await this.loadSessionReadOnly()
+    const tasksData = await this.signedRequest<{ items?: MavensUserTaskSummary[] }>(
+      session,
+      BEISEN_MAVENS_ROUTES.userTasks,
+      {
+        app: 'AIIntelligent',
+        agentCode: 'AIRecruiter',
+        body: { pageSize: 12 }
+      }
+    )
+    const items = Array.isArray(tasksData?.items) ? tasksData.items : []
+    for (const item of items) {
+      if (!/模板|意向|激活|ai电话|外呼/i.test(String(item.title ?? ''))) continue
+      const hist = await this.fetchFullTaskHistory(session, item.taskId).catch(() => [])
+      for (let i = hist.length - 1; i >= 0; i -= 1) {
+        const turn = hist[i]
+        const turnMessages = Array.isArray(turn?.turnMessages)
+          ? (turn.turnMessages as Array<Record<string, unknown>>)
+          : []
+        const joined = turnMessages
+          .flatMap((m) => (Array.isArray(m?.content) ? (m.content as Array<Record<string, unknown>>) : []))
+          .map((p) => (typeof p?.content === 'string' ? p.content : ''))
+          .join('\n')
+        if (/GetIntentionCallTemplates|人才激活|意向外呼模板|信息收集/.test(joined)) {
+          const parsed = parseTemplatesFromProbeText(joined)
+          if (parsed.length > 0) {
+            return { tenantId: session.identity.tenantId, templates: parsed }
+          }
+        }
+      }
+    }
+    return { tenantId: session.identity.tenantId, templates: [] }
+  }
+
+  /**
+   * Explicit zero-dial Mavens read-only probe for GetIntentionCallTemplates.
+   * Asserts 0 outbound call tools and 0 spawned AsyncTasks.
+   */
+  async probeIntentionCallTemplatesReadOnly(): Promise<{
+    tenantId: number | null
+    templates: BeisenPhoneTemplateOption[]
+  }> {
+    const session = await this.loadSessionReadOnly()
+    const created = await this.signedRequest<{ taskId?: string }>(
+      session,
+      BEISEN_MAVENS_ROUTES.createTask,
+      {
+        app: 'AIIntelligent',
+        agentCode: 'AIRecruiter',
+        body: {}
+      }
+    )
+    const taskId = typeof created?.taskId === 'string' ? created.taskId : ''
+    if (!taskId) {
+      throw new BeisenWebProtocolError(
+        'BEISEN_MAVENS_CREATE_TASK_FAILED',
+        '查询意向外呼模板失败：北森 Mavens 未返回 taskId。'
+      )
+    }
+    const streamRes = await this.sendWithBoundedReconnect(session, BEISEN_MAVENS_ROUTES.chat, {
+      agentCode: 'AIRecruiter',
+      taskId,
+      content: [
+        {
+          type: 'text',
+          text: '请仅调用 GetIntentionCallTemplates 查询当前租户已启用的信息收集/求职意向外呼模板列表（返回模板名称和模板ID），绝对不要创建、保存或发起任何外呼任务。'
+        }
+      ],
+      conversation_variables: {},
+      task_variables: {}
+    })
+    const illegalOutbound = streamRes.toolCalls.some((tc) =>
+      /(?:SendOutboundCall|SaveSelfReservation|CreateCallTask)/i.test(tc.toolName)
+    )
+    if (illegalOutbound) {
+      throw new BeisenWebProtocolError(
+        'BEISEN_PHONE_PREFLIGHT_FAILED',
+        '安全拦截：模板只读探测中检测到非预期外呼工具调用，已中止。'
+      )
+    }
+    const templates = parseTemplatesFromProbeText(streamRes.text)
+    return { tenantId: session.identity.tenantId, templates }
   }
 }

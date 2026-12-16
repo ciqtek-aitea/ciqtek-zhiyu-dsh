@@ -40,12 +40,19 @@ const ALLOWED_SCREENING_PAYLOAD_KEYS = new Set<string>([
 export class BeisenWebProtocolError extends Error {
   readonly code: BeisenPersonalWebErrorCode | string
   readonly remediation?: string
+  readonly details?: Record<string, unknown>
 
-  constructor(code: BeisenPersonalWebErrorCode | string, message: string, remediation?: string) {
+  constructor(
+    code: BeisenPersonalWebErrorCode | string,
+    message: string,
+    remediation?: string,
+    details?: Record<string, unknown>
+  ) {
     super(message)
     this.name = 'BeisenWebProtocolError'
     this.code = code
     this.remediation = remediation
+    this.details = details
   }
 }
 

@@ -10,6 +10,10 @@ import type {
   BlockerTargetView,
   PlatformId
 } from '../../shared/types.js'
+import {
+  BEISEN_PHONE_READBACK_MESSAGE_ID_PREFIX,
+  BEISEN_PHONE_READBACK_NOTIFY_MARKER
+} from './beisen-phone-poller.js'
 import type { ConfigStore } from './config-store.js'
 import type { DshAgentsServiceLike } from './job-prompt-generator.js'
 import {
@@ -1666,17 +1670,21 @@ export class SpecialistBlockerWatcher {
         ? (event.data as Record<string, unknown>)
         : null
 
-    // Anti-loop: ignore our own injected wake-up `user/message` events
+    // Anti-loop: ignore our own injected wake-up `user/message` events & Beisen AI phone readback notices
     if (eventType === 'user/message') {
       const msgId = typeof data?.id === 'string' ? data.id : ''
       if (
         msgId.startsWith(BLOCKER_MESSAGE_ID_PREFIX) ||
+        msgId.startsWith(BEISEN_PHONE_READBACK_MESSAGE_ID_PREFIX) ||
         this.selfInjectedMessageIds.has(msgId)
       ) {
         return
       }
       const text = extractTextFromMessageContent(data?.content)
-      if (text.includes(BLOCKER_ESCALATION_MARKER)) {
+      if (
+        text.includes(BLOCKER_ESCALATION_MARKER) ||
+        text.includes(BEISEN_PHONE_READBACK_NOTIFY_MARKER)
+      ) {
         return
       }
     }
