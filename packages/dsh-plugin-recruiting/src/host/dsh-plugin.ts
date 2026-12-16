@@ -43,7 +43,8 @@ import {
   evaluatePreExecuteGuard,
   evaluateSyncHardGuard,
   extractPlatformGreetExecuteTarget,
-  fullResumeRequiredErrorCode
+  fullResumeRequiredErrorCode,
+  hasAuthoritativeHumanCurrentTurnInExec
 } from './guard-policy.js'
 import {
   createRecruitingHostPlugin,
@@ -9841,9 +9842,13 @@ export async function apply(
         (sessionId ? activeDingTalkHmSessions.has(sessionId) : activeDingTalkHmSessions.has('__default__')) ||
         hasDingTalkHmSessionMarker(exec)
       const directAutoSource = detectAutomatedTurnSource(exec)
-      const trackedAutoSource = sessionId
-        ? activeAutomatedTurnsBySession.get(sessionId) ?? null
-        : activeAutomatedTurnsBySession.get('__default__') ?? null
+      const authoritativeHumanTurn =
+        directAutoSource === null && hasAuthoritativeHumanCurrentTurnInExec(exec)
+      const trackedAutoSource = authoritativeHumanTurn
+        ? null
+        : sessionId
+          ? activeAutomatedTurnsBySession.get(sessionId) ?? null
+          : activeAutomatedTurnsBySession.get('__default__') ?? null
       const automatedTurnSource = directAutoSource ?? trackedAutoSource
       return {
         isDingTalkHmSession,
@@ -9873,6 +9878,7 @@ export async function apply(
   ): string | null => {
     const directSource = detectAutomatedTurnSource(exec)
     if (directSource) return directSource
+    if (hasAuthoritativeHumanCurrentTurnInExec(exec)) return null
     if (sessionId && activeAutomatedTurnsBySession.has(sessionId)) {
       return activeAutomatedTurnsBySession.get(sessionId) ?? 'scheduled_turn'
     }
@@ -10914,6 +10920,12 @@ export async function apply(
     () =>
       ctx.on('session/event', (...listenerArgs: unknown[]) => {
         const { eventType, sessionId, turnId } = extractSessionEventPayload(listenerArgs)
+        const rawSessionEvent =
+          listenerArgs[1] && typeof listenerArgs[1] === 'object' && !Array.isArray(listenerArgs[1])
+            ? (listenerArgs[1] as Record<string, unknown>)
+            : listenerArgs[0] && typeof listenerArgs[0] === 'object' && !Array.isArray(listenerArgs[0])
+              ? (listenerArgs[0] as Record<string, unknown>)
+              : null
         const hmKey = sessionId ?? '__default__'
         if (hasDingTalkHmSessionMarker(listenerArgs)) {
           const alreadyMarked = activeDingTalkHmSessions.has(hmKey)
@@ -10922,28 +10934,31 @@ export async function apply(
             scopedPromptRefreshers.get(sessionId)?.()
           }
         }
-        const automatedEventSource = detectAutomatedTurnSource(listenerArgs)
+        // Inspect ONLY the current event (`rawSessionEvent`), NEVER `listenerArgs[0]` (`session`)
+        // whose `session.log` retains historical `[SCHEDULE CHANGE]` notices and earlier closed turns.
         if (eventType === 'turn/start') {
+          const automatedEventSource = rawSessionEvent
+            ? detectAutomatedTurnSource(rawSessionEvent)
+            : null
           if (automatedEventSource) {
             activeAutomatedTurnsBySession.set(hmKey, automatedEventSource)
           } else {
             // Fresh direct human turn clears any stale automated-turn marker from a previous turn
             activeAutomatedTurnsBySession.delete(hmKey)
           }
-        } else if (automatedEventSource) {
-          activeAutomatedTurnsBySession.set(hmKey, automatedEventSource)
+        } else if (eventType === 'user/message' || !eventType) {
+          const automatedEventSource = rawSessionEvent
+            ? detectAutomatedTurnSource(rawSessionEvent)
+            : null
+          if (automatedEventSource) {
+            activeAutomatedTurnsBySession.set(hmKey, automatedEventSource)
+          }
         }
         // Sales Commission sessions live in an isolated domain: NEVER lock HR's recruiting browsers
         // or pollute recruiting capture batches when the HR talks to the Commission Bot.
         if (sessionId && domainResolver.isCommissionSession(sessionId)) {
           return
         }
-        const rawSessionEvent =
-          listenerArgs[1] && typeof listenerArgs[1] === 'object' && !Array.isArray(listenerArgs[1])
-            ? (listenerArgs[1] as Record<string, unknown>)
-            : listenerArgs[0] && typeof listenerArgs[0] === 'object' && !Array.isArray(listenerArgs[0])
-              ? (listenerArgs[0] as Record<string, unknown>)
-              : null
         host.blockerWatcher.observeSessionEvent(sessionId, rawSessionEvent)
         if (eventType === 'turn/start') {
           const turnKey = sessionId ?? '__default__'

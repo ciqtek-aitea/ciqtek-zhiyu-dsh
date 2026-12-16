@@ -122,11 +122,318 @@ const AUTOMATED_TURN_BOOL_KEYS = new Set([
   'automated'
 ])
 
-const AUTOMATED_TURN_SKIP_KEYS = new Set(['signal', 'logger', 'ctx', 'arguments', 'args', 'input'])
+const AUTOMATED_TURN_SKIP_KEYS = new Set([
+  'signal',
+  'logger',
+  'ctx',
+  'arguments',
+  'args',
+  'input',
+  'surfaceManager',
+  'surface',
+  'eventsSnapshot',
+  'projections',
+  'definition',
+  'schema',
+  'toolStep',
+  'environment',
+  'history',
+  'messages'
+])
+
+/**
+ * Exact non-delivery informational notice emitted by DSH `@deepseek-ai/dsh-schedule`
+ * (`notify()`) when a schedule involving a session is edited outside the session.
+ * DSH `@kadaliao/dsh-bots` explicitly reclassifies this as `schedule-notice` (not a
+ * scheduled task delivery); it MUST NEVER taint a human turn as automated.
+ */
+const DSH_SCHEDULE_CHANGE_NOTICE_RE =
+  /^\[SCHEDULE CHANGE\]\r?\nA scheduled task involving this session was changed outside this session\./
+
+const NON_TRIGGER_SESSION_EVENT_TYPES = new Set([
+  'agent/inbox/spliced',
+  'assistant/message',
+  'tool/call',
+  'tool/result',
+  'system/message',
+  'request/header',
+  'step/start',
+  'step/end',
+  'session/title',
+  'session/end-seed',
+  'deliverables/presented',
+  'turn/end',
+  'turn/abort',
+  'turn/error'
+])
+
+const INTERNAL_HARNESS_MESSAGE_SOURCE_KINDS = new Set([
+  'agent-instructions',
+  'runtime-context',
+  'skill-catalog',
+  'memory',
+  'time-context',
+  'model-selection',
+  'context',
+  'tool',
+  'model'
+])
+
+const HUMAN_MESSAGE_SOURCE_KINDS = new Set(['user', 'user-question-reply'])
+
+const EXPLICIT_TURN_AUTOMATION_KEYS = new Set([
+  'turnTrigger',
+  'turnSource',
+  'turnOrigin',
+  'isAutomatedTurn',
+  'isScheduled',
+  'fromSchedule'
+])
+
+function extractTextFromContentField(content: unknown): string {
+  if (typeof content === 'string') return content
+  if (!Array.isArray(content)) return ''
+  const parts: string[] = []
+  for (const item of content) {
+    if (typeof item === 'string') {
+      parts.push(item)
+    } else if (item && typeof item === 'object') {
+      const text = (item as Record<string, unknown>).text
+      if (typeof text === 'string') parts.push(text)
+    }
+  }
+  return parts.join('\n')
+}
+
+function extractMessageTextFromObject(obj: Record<string, unknown>): string {
+  const direct =
+    extractTextFromContentField(obj.content) || (typeof obj.text === 'string' ? obj.text : '')
+  if (direct) return direct
+  const data = obj.data
+  if (data && typeof data === 'object' && !Array.isArray(data)) {
+    const rec = data as Record<string, unknown>
+    return extractTextFromContentField(rec.content) || (typeof rec.text === 'string' ? rec.text : '')
+  }
+  return ''
+}
+
+function extractMessageSourceKind(obj: Record<string, unknown>): string | null {
+  const readKind = (candidate: unknown): string | null => {
+    if (!candidate || typeof candidate !== 'object' || Array.isArray(candidate)) return null
+    const kind = (candidate as Record<string, unknown>).kind
+    return typeof kind === 'string' && kind.trim().length > 0 ? kind.trim().toLowerCase() : null
+  }
+  const direct = readKind(obj.source)
+  if (direct) return direct
+  const data = obj.data
+  if (data && typeof data === 'object' && !Array.isArray(data)) {
+    return readKind((data as Record<string, unknown>).source)
+  }
+  return null
+}
+
+/**
+ * Returns true if the payload is DSH's non-delivery `[SCHEDULE CHANGE]` metadata notice
+ * injected via `dsh-schedule.notify()`.
+ */
+export function isDshScheduleChangeNotice(value: unknown): boolean {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false
+  const obj = value as Record<string, unknown>
+  const text = extractMessageTextFromObject(obj).trimStart()
+  return DSH_SCHEDULE_CHANGE_NOTICE_RE.test(text)
+}
+
+function isInternalHarnessContextMessage(obj: Record<string, unknown>): boolean {
+  const sourceKind = extractMessageSourceKind(obj)
+  return sourceKind !== null && INTERNAL_HARNESS_MESSAGE_SOURCE_KINDS.has(sourceKind)
+}
+
+function isSessionEventArray(arr: unknown): arr is Record<string, unknown>[] {
+  if (!Array.isArray(arr) || arr.length === 0) return false
+  // Check up to the first 5 and last 5 elements for DSH session event shape (`{ type: string }`)
+  const sampleCount = Math.min(arr.length, 5)
+  for (let i = 0; i < sampleCount; i++) {
+    const item = arr[i]
+    if (item && typeof item === 'object' && !Array.isArray(item)) {
+      const t = (item as Record<string, unknown>).type
+      if (
+        typeof t === 'string' &&
+        (t.includes('/') || t === 'turn/start' || t === 'user/message')
+      ) {
+        return true
+      }
+    }
+  }
+  for (let i = Math.max(sampleCount, arr.length - 5); i < arr.length; i++) {
+    const item = arr[i]
+    if (item && typeof item === 'object' && !Array.isArray(item)) {
+      const t = (item as Record<string, unknown>).type
+      if (
+        typeof t === 'string' &&
+        (t.includes('/') || t === 'turn/start' || t === 'user/message')
+      ) {
+        return true
+      }
+    }
+  }
+  return false
+}
+
+function extractOwnSessionEventLog(obj: Record<string, unknown>): Record<string, unknown>[] | null {
+  if (isSessionEventArray(obj.log)) return obj.log
+  if (isSessionEventArray(obj.events)) return obj.events
+  if (obj.data && typeof obj.data === 'object' && !Array.isArray(obj.data)) {
+    const dataObj = obj.data as Record<string, unknown>
+    if (isSessionEventArray(dataObj.events)) return dataObj.events
+  }
+  return null
+}
+
+function extractNestedSessionEventLog(obj: Record<string, unknown>): Record<string, unknown>[] | null {
+  const own = extractOwnSessionEventLog(obj)
+  if (own) return own
+  const session = obj.session
+  if (session && typeof session === 'object' && !Array.isArray(session)) {
+    const fromSession = extractOwnSessionEventLog(session as Record<string, unknown>)
+    if (fromSession) return fromSession
+  }
+  const agent = obj.agent
+  if (agent && typeof agent === 'object' && !Array.isArray(agent)) {
+    const agentObj = agent as Record<string, unknown>
+    const fromAgent = extractOwnSessionEventLog(agentObj)
+    if (fromAgent) return fromAgent
+    if (agentObj.session && typeof agentObj.session === 'object' && !Array.isArray(agentObj.session)) {
+      const fromAgentSession = extractOwnSessionEventLog(agentObj.session as Record<string, unknown>)
+      if (fromAgentSession) return fromAgentSession
+    }
+  }
+  return null
+}
+
+export interface SessionLogCurrentTurnInspection {
+  readonly hasSessionLog: boolean
+  readonly hasOpenTurn: boolean
+  readonly hasExplicitHumanCurrentTurn: boolean
+  readonly automatedSource: string | null
+}
+
+/**
+ * Inspects ONLY the current open turn of a DSH `Session.log` / `SessionData.events` array
+ * (everything after the most recent `turn/start` event). Historical closed turns, canceled or
+ * queued `agent/inbox/spliced` mutations, `[SCHEDULE CHANGE]` metadata notices, internal harness
+ * context injections (`time-context`, `agent-instructions`, `memory`, etc.), and assistant/tool
+ * events are never allowed to poison the current human turn.
+ */
+export function inspectCurrentTurnFromSessionLog(
+  events: readonly Record<string, unknown>[]
+): SessionLogCurrentTurnInspection {
+  let sawTurnBoundary = false
+  let lastTurnStartIdx = -1
+  for (let i = events.length - 1; i >= 0; i--) {
+    const ev = events[i]
+    const evType = typeof ev?.type === 'string' ? ev.type.trim() : ''
+    if (evType === 'turn/end' || evType === 'turn/abort' || evType === 'turn/error') {
+      // Last turn is already closed; no open turn is active.
+      return {
+        hasSessionLog: true,
+        hasOpenTurn: false,
+        hasExplicitHumanCurrentTurn: false,
+        automatedSource: null
+      }
+    }
+    if (evType === 'turn/start') {
+      sawTurnBoundary = true
+      lastTurnStartIdx = i
+      break
+    }
+  }
+
+  let currentTurnEvents: readonly Record<string, unknown>[]
+  if (sawTurnBoundary && lastTurnStartIdx >= 0) {
+    currentTurnEvents = events.slice(lastTurnStartIdx)
+  } else {
+    // Fallback for synthetic logs with no `turn/start` events: inspect only the latest triggering `user/message`.
+    let lastTriggerMsg: Record<string, unknown> | null = null
+    for (let i = events.length - 1; i >= 0; i--) {
+      const ev = events[i]
+      const evType = typeof ev?.type === 'string' ? ev.type.trim() : ''
+      if (evType !== 'user/message') continue
+      if (isDshScheduleChangeNotice(ev) || isInternalHarnessContextMessage(ev)) continue
+      lastTriggerMsg = ev
+      break
+    }
+    currentTurnEvents = lastTriggerMsg ? [lastTriggerMsg] : []
+  }
+
+  let hasExplicitHumanCurrentTurn = false
+  for (const ev of currentTurnEvents) {
+    const evType = typeof ev?.type === 'string' ? ev.type.trim() : ''
+    if (evType === 'turn/start') {
+      const hit = detectAutomatedTurnSource(ev)
+      if (hit) {
+        return {
+          hasSessionLog: true,
+          hasOpenTurn: true,
+          hasExplicitHumanCurrentTurn: false,
+          automatedSource: hit
+        }
+      }
+      continue
+    }
+    if (evType !== 'user/message') continue
+    if (isDshScheduleChangeNotice(ev) || isInternalHarnessContextMessage(ev)) continue
+    const hit = detectAutomatedTurnSource(ev)
+    if (hit) {
+      return {
+        hasSessionLog: true,
+        hasOpenTurn: true,
+        hasExplicitHumanCurrentTurn: false,
+        automatedSource: hit
+      }
+    }
+    const sourceKind = extractMessageSourceKind(ev)
+    if (sourceKind && HUMAN_MESSAGE_SOURCE_KINDS.has(sourceKind)) {
+      hasExplicitHumanCurrentTurn = true
+    }
+  }
+
+  return {
+    hasSessionLog: true,
+    hasOpenTurn: sawTurnBoundary || currentTurnEvents.length > 0,
+    hasExplicitHumanCurrentTurn,
+    automatedSource: null
+  }
+}
+
+/**
+ * Inspects an execution context (`exec` / `session`) to determine whether its live DSH
+ * `Session.log` authoritatively proves the current open turn is a human-authored turn
+ * (with zero automated triggers in the current turn).
+ */
+export function hasAuthoritativeHumanCurrentTurnInExec(value: unknown): boolean {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false
+  const obj = value as Record<string, unknown>
+  const events = extractNestedSessionEventLog(obj)
+  if (!events) return false
+  const inspected = inspectCurrentTurnFromSessionLog(events)
+  return inspected.hasExplicitHumanCurrentTurn && inspected.automatedSource === null
+}
+
+function hasDirectTurnLevelAutomationFlag(obj: Record<string, unknown>): boolean {
+  for (const key of EXPLICIT_TURN_AUTOMATION_KEYS) {
+    const val = obj[key]
+    if (val === true) return true
+    if (typeof val === 'string' && AUTOMATED_TURN_FIELD_VALUE_RE.test(val.trim())) return true
+  }
+  return false
+}
 
 /**
  * Bounded-depth runtime detector for scheduled / watchdog / background automated turn contexts.
- * Deliberately skips `arguments`/`args`/`input` so HR's natural-language reason cannot false-trigger.
+ * Deliberately skips `arguments`/`args`/`input` so HR's natural-language reason cannot false-trigger,
+ * ignores DSH non-delivery `[SCHEDULE CHANGE]` notices and non-trigger event types (`agent/inbox/spliced`,
+ * `tool/result`, `assistant/message`, etc.), and scopes DSH `Session.log` / `SessionData.events`
+ * strictly to the current open turn so historical scheduled turns or notices never poison human turns.
  */
 export function detectAutomatedTurnSource(
   value: unknown,
@@ -135,6 +442,7 @@ export function detectAutomatedTurnSource(
 ): string | null {
   if (depth > 6 || value == null) return null
   if (typeof value === 'string') {
+    if (DSH_SCHEDULE_CHANGE_NOTICE_RE.test(value.trimStart())) return null
     for (const re of AUTOMATED_TURN_TEXT_MARKERS) {
       if (re.test(value)) return value.match(re)?.[0] ?? 'automated_marker'
     }
@@ -144,6 +452,9 @@ export function detectAutomatedTurnSource(
   if (seen.has(value)) return null
   seen.add(value)
   if (Array.isArray(value)) {
+    if (isSessionEventArray(value)) {
+      return inspectCurrentTurnFromSessionLog(value).automatedSource
+    }
     for (const item of value) {
       const hit = detectAutomatedTurnSource(item, depth + 1, seen)
       if (hit) return hit
@@ -151,8 +462,38 @@ export function detectAutomatedTurnSource(
     return null
   }
   const obj = value as Record<string, unknown>
+
+  // 1. Skip non-trigger session event types & DSH `[SCHEDULE CHANGE]` metadata notices.
+  const eventType = typeof obj.type === 'string' ? obj.type.trim() : ''
+  if (eventType && NON_TRIGGER_SESSION_EVENT_TYPES.has(eventType)) {
+    return null
+  }
+  if (isDshScheduleChangeNotice(obj)) {
+    return null
+  }
+  if (eventType === 'user/message' && isInternalHarnessContextMessage(obj)) {
+    return null
+  }
+
+  // 2. If this object carries a DSH session event log (Session, SessionData, Agent, or ToolExecution),
+  // evaluate ONLY the current open turn in the log so historical turns / notices / stale creation
+  // `source.kind: 'schedule'` never poison a genuine human turn.
+  const nestedLog = extractNestedSessionEventLog(obj)
+  if (nestedLog) {
+    const inspected = inspectCurrentTurnFromSessionLog(nestedLog)
+    if (inspected.automatedSource) {
+      return inspected.automatedSource
+    }
+    if (inspected.hasExplicitHumanCurrentTurn && !hasDirectTurnLevelAutomationFlag(obj)) {
+      return null
+    }
+  }
+
+  const ownLog = extractOwnSessionEventLog(obj)
+
   for (const [key, val] of Object.entries(obj)) {
     if (AUTOMATED_TURN_SKIP_KEYS.has(key)) continue
+    if (ownLog && (key === 'log' || key === 'events' || key === 'data')) continue
     if (AUTOMATED_TURN_BOOL_KEYS.has(key) && val === true) {
       return key
     }
