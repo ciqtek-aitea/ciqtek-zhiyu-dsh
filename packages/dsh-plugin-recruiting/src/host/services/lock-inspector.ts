@@ -1,9 +1,14 @@
-import { createHash } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import type fsSync from 'node:fs'
 import fs from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
-import type { PlatformId, UnresolvedRequestSummaryItem } from '../../shared/types.js'
+import type {
+  ClearDeadLockResolvedDisposition,
+  LocalRequestAuditProof,
+  PlatformId,
+  UnresolvedRequestSummaryItem
+} from '../../shared/types.js'
 
 export const HEX64_DIR_RE = /^[a-f0-9]{64}$/i
 const HEX64_LOCK_PREFIX_RE = /^([a-f0-9]{12})[a-f0-9]{52}(\..+)$/i
@@ -1782,5 +1787,709 @@ export async function inspectZhilianHealthSignals(
     multiDeviceCollision,
     multiAccountCollision,
     errorCircuitOpen
+  }
+}
+
+export interface SlotRiskHoldInspectionResult {
+  hasActiveRiskHold: boolean
+  stopFilePresent: boolean
+  stopFilePath: string | null
+  stopCode: string | null
+  accountStateHoldPresent: boolean
+  accountStateHoldCode: string | null
+  summary: string | null
+}
+
+/**
+ * Strictly read-only, zero-network check for active platform risk/stop holds
+ * (`platform-stop.json` or Liepin/51job `account-sessions/<hash>.state.json` `hold`).
+ * NEVER modifies or deletes any risk-hold file.
+ */
+export async function inspectSlotRiskHold(
+  slotDir: string,
+  options: {
+    platform: PlatformId
+    expectedUserId?: string | null
+    workspaceDir?: string | null
+  }
+): Promise<SlotRiskHoldInspectionResult> {
+  const stopFilePath = path.join(slotDir, 'platform-stop.json')
+  let stopFilePresent = false
+  let stopCode: string | null = null
+  try {
+    const stat = await fs.lstat(stopFilePath)
+    if (!stat.isSymbolicLink() && stat.isFile()) {
+      stopFilePresent = true
+      const stopObj = await readJsonSafe(stopFilePath)
+      stopCode =
+        sanitizeSafeToken(stopObj?.code ?? stopObj?.reason) ??
+        (typeof stopObj?.httpStatus === 'number' ? `HTTP_${stopObj.httpStatus}` : 'PLATFORM_STOP_PRESENT')
+    }
+  } catch {
+    // platform-stop.json absent
+  }
+
+  let accountStateHoldPresent = false
+  let accountStateHoldCode: string | null = null
+  if (options.platform === 'liepin' || options.platform === '51job') {
+    const explicitExpected = normalizeExpectedUserId(options.expectedUserId)
+    const resolvedExpected =
+      explicitExpected ??
+      (options.workspaceDir
+        ? await resolvePlatformExpectedUserIdFromWorkspace(options.platform, options.workspaceDir)
+        : null)
+    const allowedHashes = resolvedExpected
+      ? new Set<string>([computePlatformAccountSessionHash(resolvedExpected)])
+      : null
+    const sessionsDir = path.join(slotDir, 'account-sessions')
+    try {
+      const sStat = await fs.lstat(sessionsDir)
+      if (!sStat.isSymbolicLink() && sStat.isDirectory()) {
+        const sEntries = await fs.readdir(sessionsDir, { withFileTypes: true })
+        for (const entry of sEntries) {
+          if (entry.isSymbolicLink() || !entry.isFile() || !entry.name.endsWith('.state.json')) {
+            continue
+          }
+          const hexPrefixMatch = HEX64_FILE_PREFIX_RE.exec(entry.name)
+          if (allowedHashes && hexPrefixMatch && !allowedHashes.has(hexPrefixMatch[1]!.toLowerCase())) {
+            continue
+          }
+          const stateObj = await readJsonSafe(path.join(sessionsDir, entry.name))
+          const holdObj =
+            stateObj?.hold && typeof stateObj.hold === 'object' && !Array.isArray(stateObj.hold)
+              ? (stateObj.hold as Record<string, unknown>)
+              : null
+          if (holdObj) {
+            accountStateHoldPresent = true
+            accountStateHoldCode = sanitizeSafeToken(holdObj.code) ?? 'ACCOUNT_ON_HOLD'
+            break
+          }
+        }
+      }
+    } catch {
+      // account-sessions absent
+    }
+  }
+
+  const hasActiveRiskHold = stopFilePresent || accountStateHoldPresent
+  const parts: string[] = []
+  if (stopFilePresent) {
+    parts.push(`platform-stop.json（${stopCode ?? 'PLATFORM_STOP_PRESENT'}）`)
+  }
+  if (accountStateHoldPresent) {
+    parts.push(`account-sessions hold（${accountStateHoldCode ?? 'ACCOUNT_ON_HOLD'}）`)
+  }
+  return {
+    hasActiveRiskHold,
+    stopFilePresent,
+    stopFilePath: stopFilePresent ? stopFilePath : null,
+    stopCode,
+    accountStateHoldPresent,
+    accountStateHoldCode,
+    summary: parts.length > 0 ? parts.join(' + ') : null
+  }
+}
+
+const ZHILIAN_OPERATION_WRITE_ENDPOINTS: Readonly<Record<string, readonly string[]>> = Object.freeze({
+  'send-message': ['im/sendText'],
+  send: ['im/sendText'],
+  greet: ['im/sendText', 'assets/order/fastPay'],
+  'request-attachment': ['im/aks/annex'],
+  'mark-read': ['im/session/read', 'im/lastMsgRead']
+})
+
+function isWriteAuditSuccessEntry(entry: Record<string, unknown>): boolean {
+  const phase = typeof entry.phase === 'string' ? entry.phase.trim().toLowerCase() : ''
+  if (phase && phase !== 'complete' && phase !== 'completed' && phase !== 'done') {
+    return false
+  }
+  const httpStatus = Number(entry.httpStatus ?? entry.status ?? entry.statusCode ?? NaN)
+  const rawBiz = entry.businessCode ?? entry.bizCode ?? entry.code
+  const bizNum = Number(rawBiz ?? NaN)
+  const outcome = typeof entry.outcome === 'string' ? entry.outcome.trim().toLowerCase() : ''
+  const isOkOutcome = outcome === 'success' || outcome === 'ok' || outcome === 'succeeded'
+  if (httpStatus !== 200) return false
+  if (rawBiz !== undefined && rawBiz !== null && rawBiz !== '') {
+    return bizNum === 200 || (isOkOutcome && String(rawBiz).trim() === '200')
+  }
+  return isOkOutcome
+}
+
+/**
+ * Item #339: Zero-network inspection of local audit logs (`request-audit.jsonl`) and local journal
+ * receipts/submissions to determine whether an interrupted write actually received HTTP 200 / business 200.
+ */
+export async function inspectLocalRequestAuditProof(
+  slotDir: string,
+  options: {
+    platform: PlatformId
+    requestId: string | null
+    operation: string | null
+    lockDir?: string | null
+    startedAt?: string | null
+    lockMtimeMs?: number | null
+  }
+): Promise<LocalRequestAuditProof> {
+  const empty: LocalRequestAuditProof = {
+    provenSent: false,
+    source: 'none',
+    matchedBy: 'none',
+    endpoint: null,
+    httpStatus: null,
+    businessCode: null,
+    outcome: null,
+    auditRequestId: null,
+    at: null,
+    auditFile: null
+  }
+
+  // 1. BOSS local journal receipt / submission proof (zero network)
+  if (options.platform === 'boss' && options.requestId && options.lockDir) {
+    const subInfo = await readReceiptFileStatus(
+      path.join(options.lockDir, `${options.requestId}.submission.json`)
+    )
+    const recInfo = await readReceiptFileStatus(
+      path.join(options.lockDir, `${options.requestId}.receipt.json`)
+    )
+    if (subInfo.present && !subInfo.unreadable && subInfo.data?.platformAccepted === true) {
+      return {
+        provenSent: true,
+        source: 'boss_journal',
+        matchedBy: 'journal_receipt',
+        endpoint: sanitizeSafeToken(subInfo.data.endpoint ?? options.operation),
+        httpStatus: typeof subInfo.data.httpStatus === 'number' ? subInfo.data.httpStatus : 200,
+        businessCode:
+          typeof subInfo.data.businessCode === 'number' || typeof subInfo.data.businessCode === 'string'
+            ? subInfo.data.businessCode
+            : 0,
+        outcome: 'success',
+        auditRequestId: options.requestId,
+        at: sanitizeIsoTimestamp(subInfo.data.submittedAt ?? subInfo.data.at),
+        auditFile: path.join(options.lockDir, `${options.requestId}.submission.json`)
+      }
+    }
+    if (
+      recInfo.present &&
+      !recInfo.unreadable &&
+      recInfo.data?.platformAccepted === true &&
+      recInfo.data?.businessOk === true
+    ) {
+      return {
+        provenSent: true,
+        source: 'boss_journal',
+        matchedBy: 'journal_receipt',
+        endpoint: sanitizeSafeToken(recInfo.data.operation ?? options.operation),
+        httpStatus: 200,
+        businessCode: 0,
+        outcome: sanitizeSafeToken(recInfo.data.outcome) ?? 'success',
+        auditRequestId: options.requestId,
+        at: sanitizeIsoTimestamp(recInfo.data.finishedAt ?? recInfo.data.at),
+        auditFile: path.join(options.lockDir, `${options.requestId}.receipt.json`)
+      }
+    }
+  }
+
+  // 2. Local `request-audit.jsonl` inspection (Zhilian primary, also supported if present on other platforms)
+  const auditFile = path.join(slotDir, 'request-audit.jsonl')
+  try {
+    const stat = await fs.lstat(auditFile)
+    if (!stat.isSymbolicLink() && stat.isFile() && stat.size > 0 && stat.size <= 32 * 1024 * 1024) {
+      const raw = await fs.readFile(auditFile, 'utf8')
+      const lines = raw.split(/\r?\n/)
+      const opKey = (options.operation ?? '').trim().toLowerCase().replace(/_/g, '-')
+      const expectedEndpoints =
+        options.platform === 'zhilian'
+          ? (ZHILIAN_OPERATION_WRITE_ENDPOINTS[opKey] ?? ['im/sendText', 'im/aks/annex', 'assets/order/fastPay'])
+          : null
+
+      const startedMs = options.startedAt ? Date.parse(options.startedAt) : Number.NaN
+      const windowStartMs = Number.isFinite(startedMs)
+        ? startedMs - 10_000
+        : typeof options.lockMtimeMs === 'number' && Number.isFinite(options.lockMtimeMs)
+          ? options.lockMtimeMs - 180_000
+          : null
+      const windowEndMs =
+        typeof options.lockMtimeMs === 'number' && Number.isFinite(options.lockMtimeMs)
+          ? Math.max(options.lockMtimeMs + 60_000, Number.isFinite(startedMs) ? startedMs + 240_000 : 0)
+          : Number.isFinite(startedMs)
+            ? startedMs + 240_000
+            : null
+
+      let exactMatch: LocalRequestAuditProof | null = null
+      let windowMatch: LocalRequestAuditProof | null = null
+
+      for (const line of lines) {
+        const trimmed = line.trim()
+        if (!trimmed || !trimmed.startsWith('{')) continue
+        let entry: Record<string, unknown>
+        try {
+          const parsed = JSON.parse(trimmed) as unknown
+          if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) continue
+          entry = parsed as Record<string, unknown>
+        } catch {
+          continue
+        }
+        if (!isWriteAuditSuccessEntry(entry)) continue
+
+        const endpoint =
+          typeof entry.endpoint === 'string' && entry.endpoint.trim() ? entry.endpoint.trim() : null
+        const entryReqIds = [
+          entry.requestId,
+          entry.writeRequestId,
+          entry.intentRequestId,
+          entry.reqId
+        ]
+          .filter((v): v is string => typeof v === 'string' && v.trim().length > 0)
+          .map((v) => v.trim())
+        const entryAt = sanitizeIsoTimestamp(entry.at ?? entry.completedAt ?? entry.timestamp)
+        const httpStatus = Number(entry.httpStatus ?? entry.status ?? 200)
+        const rawBiz = entry.businessCode ?? entry.bizCode ?? entry.code
+        const businessCode =
+          typeof rawBiz === 'number' || typeof rawBiz === 'string' ? rawBiz : null
+        const outcome = sanitizeSafeToken(entry.outcome) ?? 'success'
+
+        // Priority A: Exact requestId match in request-audit.jsonl
+        if (options.requestId && entryReqIds.includes(options.requestId)) {
+          exactMatch = {
+            provenSent: true,
+            source: 'request_audit_jsonl',
+            matchedBy: 'request_id',
+            endpoint,
+            httpStatus,
+            businessCode,
+            outcome,
+            auditRequestId: options.requestId,
+            at: entryAt,
+            auditFile
+          }
+          continue
+        }
+
+        // Priority B: Zhilian HTTP-UUID audit entry matching the exact write endpoint within lock/intent time window
+        if (
+          endpoint &&
+          expectedEndpoints &&
+          expectedEndpoints.includes(endpoint) &&
+          entryAt &&
+          windowStartMs !== null &&
+          windowEndMs !== null
+        ) {
+          const entryMs = Date.parse(entryAt)
+          if (Number.isFinite(entryMs) && entryMs >= windowStartMs && entryMs <= windowEndMs) {
+            windowMatch = {
+              provenSent: true,
+              source: 'request_audit_jsonl',
+              matchedBy: 'endpoint_timestamp_window',
+              endpoint,
+              httpStatus,
+              businessCode,
+              outcome,
+              auditRequestId: entryReqIds[0] ?? null,
+              at: entryAt,
+              auditFile
+            }
+          }
+        }
+      }
+
+      if (exactMatch) return exactMatch
+      if (windowMatch) return windowMatch
+    }
+  } catch {
+    // Missing or unreadable request-audit.jsonl -> non-fatal
+  }
+
+  return empty
+}
+
+/**
+ * Item #339: Mandatory `chmod 700` backup snapshot of lock + intent/receipt/state files BEFORE
+ * performing any offline dead-lock archival/settlement. Strictly skips symlinks and never modifies
+ * `platform-stop.json`.
+ */
+export async function backupDeadLockArtifacts(
+  slotDir: string,
+  params: {
+    platform: PlatformId
+    accountId: string
+    requestId: string | null
+    operation: string | null
+    disposition: ClearDeadLockResolvedDisposition
+    reason: string
+    caller: string
+    filePaths: ReadonlyArray<string | null | undefined>
+    auditProof: LocalRequestAuditProof | null
+    now?: () => number
+  }
+): Promise<{ backupDir: string; backedUpFiles: string[] }> {
+  const nowIso = new Date((params.now ?? Date.now)()).toISOString()
+  const stamp = nowIso.replace(/[:.]/g, '-')
+  const safeReq = (params.requestId || 'deadlock').replace(/[^a-zA-Z0-9._-]/g, '_').slice(0, 80)
+  const resolvedDir = path.join(slotDir, 'resolved')
+  await fs.mkdir(resolvedDir, { recursive: true, mode: 0o700 })
+  await fs.chmod(resolvedDir, 0o700).catch(() => undefined)
+
+  const backupDir = path.join(resolvedDir, `zp-dead-lock-backup-${safeReq}-${stamp}-${randomUUID().slice(0, 6)}`)
+  await fs.mkdir(backupDir, { recursive: true, mode: 0o700 })
+  await fs.chmod(backupDir, 0o700)
+
+  const uniquePaths = [
+    ...new Set(
+      params.filePaths
+        .filter((p): p is string => typeof p === 'string' && p.trim().length > 0)
+        .map((p) => path.resolve(p))
+    )
+  ]
+
+  const backedUpFiles: string[] = []
+  const fileManifest: Array<{ source: string; backupName: string; sha256: string; bytes: number }> = []
+  const usedNames = new Set<string>()
+
+  for (const srcPath of uniquePaths) {
+    // Hard redline: NEVER copy or touch platform-stop.json as a lock artifact
+    if (path.basename(srcPath).toLowerCase() === 'platform-stop.json') continue
+    try {
+      const stat = await fs.lstat(srcPath)
+      if (stat.isSymbolicLink() || !stat.isFile()) continue
+      const content = await fs.readFile(srcPath)
+      let destName = path.basename(srcPath)
+      let suffix = 1
+      while (usedNames.has(destName)) {
+        destName = `${suffix}-${path.basename(srcPath)}`
+        suffix += 1
+      }
+      usedNames.add(destName)
+      const destPath = path.join(backupDir, destName)
+      await fs.writeFile(destPath, content, { mode: 0o600 })
+      await fs.chmod(destPath, 0o600).catch(() => undefined)
+      backedUpFiles.push(destName)
+      fileManifest.push({
+        source: path.relative(slotDir, srcPath),
+        backupName: destName,
+        sha256: createHash('sha256').update(content).digest('hex'),
+        bytes: content.byteLength
+      })
+    } catch {
+      // File absent or removed concurrently
+    }
+  }
+
+  const manifestPath = path.join(backupDir, 'backup-manifest.json')
+  const manifest = {
+    schemaVersion: 1,
+    createdAt: nowIso,
+    caller: params.caller,
+    platform: params.platform,
+    accountId: params.accountId,
+    requestId: params.requestId,
+    operation: params.operation,
+    disposition: params.disposition,
+    reason: params.reason,
+    noRetryConfirmed: true,
+    auditProof: params.auditProof,
+    files: fileManifest
+  }
+  await fs.writeFile(manifestPath, `${JSON.stringify(manifest, null, 2)}\n`, {
+    encoding: 'utf8',
+    mode: 0o600
+  })
+  await fs.chmod(manifestPath, 0o600).catch(() => undefined)
+
+  return { backupDir, backedUpFiles }
+}
+
+async function atomicWritePrivateJson(filePath: string, payload: Record<string, unknown>): Promise<void> {
+  const tmpPath = `${filePath}.tmp-${process.pid}-${randomUUID().slice(0, 8)}`
+  await fs.writeFile(tmpPath, `${JSON.stringify(payload, null, 2)}\n`, {
+    encoding: 'utf8',
+    mode: 0o600
+  })
+  await fs.chmod(tmpPath, 0o600).catch(() => undefined)
+  await fs.rename(tmpPath, filePath)
+}
+
+/**
+ * Item #339: Atomic 0600 offline dead-lock + intent settlement matching each platform's canonical
+ * `recruiting-skills` journal schema 1:1 (ZERO network calls, NEVER resends, NEVER touches
+ * `platform-stop.json` or `state.hold`).
+ */
+export async function settleDeadWriteLockOfflineOnDisk(params: {
+  platform: PlatformId
+  slotDir: string
+  accountId: string
+  disposition: ClearDeadLockResolvedDisposition
+  reason: string
+  archivedBy: string
+  backupDir: string
+  auditProof: LocalRequestAuditProof | null
+  targetLock: InspectedLockRecord | null
+  targetIntent: InspectedUnresolvedIntent | null
+  requestId: string | null
+  operation: string | null
+  isPidAlive?: (pid: number) => boolean
+  now?: () => number
+}): Promise<{
+  settled: boolean
+  archivedLockPath: string | null
+  auditRecordPath: string | null
+}> {
+  const checkPidAlive = params.isPidAlive ?? defaultIsPidAlive
+  const nowIso = new Date((params.now ?? Date.now)()).toISOString()
+  const stamp = nowIso.replace(/[:.]/g, '-')
+
+  // Re-verify lock PID liveness right before mutating disk (TOCTOU guard)
+  if (params.targetLock) {
+    try {
+      const latestStat = await fs.lstat(params.targetLock.lockPath)
+      if (!latestStat.isSymbolicLink() && latestStat.isFile()) {
+        const latestRaw = await fs.readFile(params.targetLock.lockPath, 'utf8')
+        const latestParsed = parseLockContent(latestRaw)
+        if (latestParsed.pid !== null && checkPidAlive(latestParsed.pid)) {
+          const err = new Error(
+            `写锁进程 PID ${latestParsed.pid} 仍在运行，已中止离线清锁。`
+          ) as Error & { code?: string }
+          err.code = 'ACCOUNT_LOCK_ACTIVE_PID'
+          throw err
+        }
+      }
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException)?.code === 'ACCOUNT_LOCK_ACTIVE_PID') throw err
+      // ENOENT is acceptable
+    }
+  }
+
+  let archivedLockPath: string | null = null
+
+  if (params.platform === 'zhilian') {
+    const reqDir = path.join(params.slotDir, 'requests')
+    await fs.mkdir(reqDir, { recursive: true, mode: 0o700 })
+
+    // Map disposition 1:1 to Zhilian `TERMINAL_REQUEST_INTENT_STATUSES` in `request-intents.mjs`:
+    //   confirmed_sent     -> 'confirmed'
+    //   confirmed_not_sent -> 'failed_no_effect'
+    //   abandoned_no_retry -> 'not-sent-user-confirmed-no-retry'
+    const zhilianStatus =
+      params.disposition === 'confirmed_sent'
+        ? 'confirmed'
+        : params.disposition === 'confirmed_not_sent'
+          ? 'failed_no_effect'
+          : 'not-sent-user-confirmed-no-retry'
+
+    if (params.requestId) {
+      const intentPath = params.targetIntent?.sourcePath ?? path.join(reqDir, `${params.requestId}.json`)
+      const existing = (await readJsonSafe(intentPath)) ?? {}
+      const updatedIntent: Record<string, unknown> = {
+        ...existing,
+        requestId: params.requestId,
+        action: existing.action ?? params.operation ?? 'write',
+        status: zhilianStatus,
+        ...(params.disposition === 'confirmed_not_sent'
+          ? { notSent: true, definitiveNoEffect: true, hasSubmission: false }
+          : {}),
+        reconciled: true,
+        reconciledOutcome: params.disposition,
+        reconciledAt: nowIso,
+        reconcileReason: params.reason,
+        reconcileEvidence: {
+          source: params.archivedBy,
+          backupDir: params.backupDir,
+          noRetryConfirmed: true,
+          ...(params.auditProof?.provenSent ? { auditProof: params.auditProof } : {})
+        },
+        noRetryConfirmed: true,
+        archivedBy: params.archivedBy
+      }
+      await atomicWritePrivateJson(intentPath, updatedIntent)
+    }
+
+    if (params.targetLock) {
+      try {
+        const lockStat = await fs.lstat(params.targetLock.lockPath)
+        if (!lockStat.isSymbolicLink() && lockStat.isFile()) {
+          const rawLock = await fs.readFile(params.targetLock.lockPath, 'utf8')
+          const suffix =
+            params.disposition === 'confirmed_not_sent' ? '.lock.failed.json' : '.lock.reconciled.json'
+          const safeReq = (params.requestId || 'lock').replace(/[^a-zA-Z0-9._-]/g, '_').slice(0, 80)
+          const zhilianLockArchive = path.join(reqDir, `${safeReq}${suffix}`)
+          await fs.writeFile(zhilianLockArchive, rawLock, { encoding: 'utf8', mode: 0o600 })
+          await fs.chmod(zhilianLockArchive, 0o600).catch(() => undefined)
+          await fs.unlink(params.targetLock.lockPath).catch((e: NodeJS.ErrnoException) => {
+            if (e?.code !== 'ENOENT') throw e
+          })
+          archivedLockPath = zhilianLockArchive
+        }
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException)?.code !== 'ENOENT') throw err
+      }
+    }
+  } else if (params.platform === 'liepin' || params.platform === '51job') {
+    const terminalStatus =
+      params.disposition === 'confirmed_sent'
+        ? 'confirmed'
+        : params.disposition === 'confirmed_not_sent'
+          ? 'failed'
+          : 'abandoned_no_retry'
+
+    if (params.targetIntent && params.requestId) {
+      const statePath = params.targetIntent.sourcePath
+      const stat = await fs.lstat(statePath)
+      if (!stat.isSymbolicLink() && stat.isFile()) {
+        const doc = await readJsonSafe(statePath)
+        if (doc) {
+          const intentsObj =
+            doc.intents && typeof doc.intents === 'object' && !Array.isArray(doc.intents)
+              ? (doc.intents as Record<string, unknown>)
+              : null
+          if (intentsObj) {
+            let matchedKey: string | null = null
+            for (const [k, v] of Object.entries(intentsObj)) {
+              if (!v || typeof v !== 'object' || Array.isArray(v)) continue
+              const rec = v as Record<string, unknown>
+              if (k === params.requestId || rec.requestId === params.requestId) {
+                matchedKey = k
+                break
+              }
+            }
+            if (matchedKey) {
+              const prevRec = intentsObj[matchedKey] as Record<string, unknown>
+              // Preserve `doc.hold` and ALL other state fields 100% untouched!
+              const updatedDoc: Record<string, unknown> = {
+                ...doc,
+                intents: {
+                  ...intentsObj,
+                  [matchedKey]: {
+                    ...prevRec,
+                    status: terminalStatus,
+                    ...(params.disposition === 'confirmed_not_sent'
+                      ? { notSent: true, definitiveNoEffect: true, hasSubmission: false }
+                      : {}),
+                    reconciled: true,
+                    reconciledOutcome: params.disposition,
+                    reconciledAt: nowIso,
+                    reconcileReason: params.reason,
+                    noRetryConfirmed: true,
+                    archivedBy: params.archivedBy,
+                    updatedAt: nowIso
+                  }
+                }
+              }
+              await atomicWritePrivateJson(statePath, updatedDoc)
+            }
+          }
+        }
+      }
+    }
+
+    if (params.targetLock) {
+      archivedLockPath = await archiveLockFileToResolved(params.targetLock.lockPath, {
+        requestId: params.requestId,
+        operation: params.operation,
+        pid: params.targetLock.pid,
+        pidAlive: false,
+        hasSubmission: params.targetLock.hasSubmission,
+        reason: `${params.reason} [${params.disposition}:backup=${path.basename(params.backupDir)}]`,
+        archivedBy: params.archivedBy
+      })
+    }
+  } else {
+    // BOSS host-side fallback matching `recruiting-skills/packages/boss/scripts/journal-reconcile.mjs` 1:1
+    const lockDir = params.targetLock?.lockDir ?? params.targetIntent?.lockDir ?? params.slotDir
+    if (params.requestId && (params.targetIntent || params.targetLock?.intentPresent)) {
+      const receiptPath = path.join(lockDir, `${params.requestId}.receipt.json`)
+      const prevReceipt = (await readJsonSafe(receiptPath)) ?? { requestId: params.requestId }
+      const settledFields =
+        params.disposition === 'confirmed_sent'
+          ? {
+              ok: true,
+              outcome: 'success',
+              effectConfirmed: true,
+              businessOk: true,
+              platformAccepted: true,
+              reconciledOutcome: 'confirmed_sent'
+            }
+          : params.disposition === 'confirmed_not_sent'
+            ? {
+                ok: false,
+                outcome: 'failure',
+                effectConfirmed: false,
+                businessOk: false,
+                platformAccepted: false,
+                definitiveNoEffect: true,
+                reconciledOutcome: 'confirmed_not_sent'
+              }
+            : {
+                ok: false,
+                outcome: 'failure',
+                effectConfirmed: false,
+                platformAccepted: false,
+                definitiveNoEffect: true,
+                noRetry: true,
+                reconciledOutcome: 'abandoned_no_retry'
+              }
+      const nextReceipt: Record<string, unknown> = {
+        ...prevReceipt,
+        requestId: params.requestId,
+        ...settledFields,
+        finishedAt: (typeof prevReceipt.finishedAt === 'string' && prevReceipt.finishedAt) || nowIso,
+        reconciled: true,
+        reconciledAt: nowIso,
+        reconcileReason: params.reason,
+        reconcileEvidence: {
+          source: params.archivedBy,
+          backupDir: params.backupDir,
+          noRetryConfirmed: true,
+          ...(params.auditProof?.provenSent ? { auditProof: params.auditProof } : {})
+        },
+        noRetryConfirmed: true,
+        archivedBy: params.archivedBy
+      }
+      await atomicWritePrivateJson(receiptPath, nextReceipt)
+    }
+
+    if (params.targetLock) {
+      archivedLockPath = await archiveLockFileToResolved(params.targetLock.lockPath, {
+        requestId: params.requestId,
+        operation: params.operation,
+        pid: params.targetLock.pid,
+        pidAlive: false,
+        hasSubmission: params.targetLock.hasSubmission,
+        reason: `${params.reason} [${params.disposition}:backup=${path.basename(params.backupDir)}]`,
+        archivedBy: params.archivedBy
+      })
+    }
+  }
+
+  // Always write an immutable audit log entry inside resolved/
+  const resolvedDir = path.join(params.slotDir, 'resolved')
+  await fs.mkdir(resolvedDir, { recursive: true, mode: 0o700 })
+  await fs.chmod(resolvedDir, 0o700).catch(() => undefined)
+  const safeReq = (params.requestId || 'deadlock').replace(/[^a-zA-Z0-9._-]/g, '_').slice(0, 80)
+  const auditRecordPath = path.join(resolvedDir, `${safeReq}.zp-dead-lock-settled-${stamp}.json`)
+  const auditRecord = {
+    schemaVersion: 1,
+    settledAt: nowIso,
+    archivedBy: params.archivedBy,
+    platform: params.platform,
+    accountId: params.accountId,
+    requestId: params.requestId,
+    operation: params.operation,
+    disposition: params.disposition,
+    reason: params.reason,
+    noRetryConfirmed: true,
+    networkCalls: 0,
+    backupDir: params.backupDir,
+    archivedLockPath,
+    auditProof: params.auditProof
+  }
+  await fs.writeFile(auditRecordPath, `${JSON.stringify(auditRecord, null, 2)}\n`, {
+    encoding: 'utf8',
+    mode: 0o600
+  })
+  await fs.chmod(auditRecordPath, 0o600).catch(() => undefined)
+
+  return {
+    settled: true,
+    archivedLockPath,
+    auditRecordPath
   }
 }

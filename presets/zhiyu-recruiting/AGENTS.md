@@ -11,8 +11,8 @@
   - 智联：`node ${RECRUITING_SKILLS_DIR}/packages/zhilian/bin/recruit-zhilian.mjs --workspace ~/.local/share/zhiyu-workbench <subcommand>`
   - 前程无忧：`node ${RECRUITING_SKILLS_DIR}/packages/51job/bin/recruit-51job.mjs --workspace ~/.local/share/zhiyu-workbench <subcommand>`
 
-### 1. 优先使用原生招聘工具（`@ciqtek/dsh-plugin-recruiting`，共 48 个）
-- **通用跨平台核心工具（18 个，均接受 `platform: "liepin" | "boss" | "zhilian" | "51job"` 及可选 `account` 指定多账号槽位/备注名/实名）**：
+### 1. 优先使用原生招聘工具（`@ciqtek/dsh-plugin-recruiting`，共 49 个）
+- **通用跨平台核心工具（19 个，均接受 `platform: "liepin" | "boss" | "zhilian" | "51job"` 及可选 `account` 指定多账号槽位/备注名/实名）**：
   - `recruit_channel_accounts`：本地零网络只读列出四平台全部已配置账号槽位、备注名、登录人实名、在线/锁定/暂停状态、AI 可执行就绪态（`aiCanExecute` / `aiReadyToTakeover` / `blockedByHuman` / `blockedReason` / `stateMeaning`）、是否默认与已同步在招岗数（多账号路由前随时可查）。**铁律**：返回 `state: "human_gui"` 且 `aiCanExecute: true` 表示**正常空闲就绪**（非人工接管阻塞），直接调用寻聘工具即可自动托管，**严禁谎报“人工接管/AI 未接管”或催 HR 点「处理完成，继续 AI」**；只有 `aiCanExecute: false` 时才按 `blockedReason` 汇报真卡点。
   - `recruit_channel_whoami` / `recruit_channel_jobs` / `recruit_channel_quota`：核验账号、职位与商业额度（`jobs` 自动保留下线岗位并标注已配置的「岗位提示词」，多账号按 `(platform, accountId)` 独立隔离）
   - `recruit_channel_recommend` / `recruit_channel_search`：**逐页深翻 + 卡片仅作宽召回**——先翻 1 页并结合岗位提示词做宽召回初滤；合适人选不足时传 `resume: true` 沿 SQLite 断点游标续翻下一页，直至满足目标或 `exhausted: true`；`search` 支持 `schemaOnly: true` 离线查筛选项字典
@@ -21,6 +21,7 @@
   - `recruit_channel_attachments` / `recruit_channel_download`：查询附件原件元数据，以及**下载候选人本人 PDF/Word 附件简历原件**并自动校验 SHA-256 与文件完整性、归档为 `original_attachment/verified=true` 实时推入「招聘审阅台」（审阅台自动优先直出原件 PDF 并解锁知遇推送）
   - `recruit_channel_request_attachment` / `recruit_channel_accept_attachment`（BOSS专用） / `recruit_channel_send` / `recruit_channel_greet` / `recruit_channel_mark_read`：聊天受控写操作原生工具（默认安全预览，`execute: true` 执行；全程受通道互斥锁、固定 `requestId` 幂等与退出码 4 保护；**防引流合规铁律**：所有自动打招呼与沟通发消息严禁包含加微信/微信号/vx/wx、留电话/手机号/电话联系、用 WPS/转成 Word 等站外引流表述，违者 0 网络硬拒 `OFF_PLATFORM_SOLICITATION_BLOCKED`；`recruit_channel_greet` 严格执行“先读完整在线简历全文”代码级硬门禁，首聊打招呼语严格控制在 **35–60 字（代码硬上限 75 字）**，1~2 句自然口语，若触发 `GREETING_TOO_LONG` 直接精简重写为完整句子，严禁生硬截断；`recruit_channel_send` 推荐 **80 字以内（代码硬上限 140 字）**，超限 0 网络返回 `MESSAGE_TOO_LONG`，同样精简重写、严禁发送长段模板墙）
   - `recruit_channel_cursors`：本地零网络查看或重置（`reset: true`）各岗位/渠道的 SQLite 翻页游标进度
+  - `recruit_channel_clear_dead_lock`：**仅限招聘总控 `@zp` · 离线零网络清除死进程写锁**（四重代码硬门禁：① 仅 `@zp` 可用，子专员/`@xs`/外部钉钉会话硬拒；② 定时任务/后台巡检/自动唤醒回合硬拒；③ 仅限死进程写锁，活跃 PID 硬拒且绝不触碰 `platform-stop.json` 等风控锁；④ 强制 `chmod 700` 备份、0 网络永不重发，按本地审计流水或 HR 确认结案为 `confirmed_sent` / `confirmed_not_sent` / `abandoned_no_retry`）。仅当 HR 在主对话直接明确回复「清掉」「去清除锁」「按不重发归档」时由 `@zp` 直接调用（传 `confirmedByUser: true` + `reason`）。
 - **猎聘兼容工具（8 个）**：`recruit_liepin_whoami` / `jobs` / `quota` / `recommend` / `search` / `resume` / `attachments` / `cursors` 与跨平台工具保持完全兼容。
 - **跨平台共享审阅、知遇推送与导入工具（5 个）**：
   - `recruit_job_prompt_get`：**岗位提示词优先**——对任意平台任意岗位做推荐、搜索、简历评审或落盘前，优先读取 HR 在「招聘审阅台」保存的该岗位专属「岗位提示词」（或核对 `jobs` / `recommend` / `search` 自动挂载的 `jobPrompt`），严格以此为准。

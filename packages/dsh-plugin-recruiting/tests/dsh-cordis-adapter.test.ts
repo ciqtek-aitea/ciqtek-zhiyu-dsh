@@ -119,7 +119,8 @@ describe('DSH Cordis Host & Client Adapter', () => {
       'recruit_zhiyu_reviewers',
       'recruit_zhiyu_push',
       'recruit_calibration_list',
-      'recruit_calibration_get'
+      'recruit_calibration_get',
+      'recruit_channel_clear_dead_lock'
     ])
 
     for (const spec of specs) {
@@ -169,7 +170,7 @@ describe('DSH Cordis Host & Client Adapter', () => {
     expect(attachmentsSpec?.description).not.toContain('attachment-info')
 
     const compiled = createRecruitingDshTools(host, fallbackTools)
-    expect(compiled).toHaveLength(48)
+    expect(compiled).toHaveLength(49)
     for (const tool of compiled) {
       expect(tool.output.schema).toHaveProperty('additionalProperties', false)
       const blocks = tool.output.render({}, { ok: true, roundId: 'r1', candidateCount: 0, filePath: '/tmp/x', grounding: {}, hasPrompt: false, matched: null, items: [], count: 0, platform: 'zhilian', batchId: null, importedCount: 0, skippedCount: 0, uids: [] })
@@ -382,7 +383,7 @@ describe('DSH Cordis Host & Client Adapter', () => {
       turnLockFallbackMs: 120
     })
 
-    expect(registeredTools.size).toBe(48)
+    expect(registeredTools.size).toBe(49)
     expect(guards).toHaveLength(1)
     expect(webRoutes).toHaveLength(1)
     expect(webRoutes[0]?.path).toBe('/api/recruiting')

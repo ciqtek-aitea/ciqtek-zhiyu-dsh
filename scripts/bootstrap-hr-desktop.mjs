@@ -281,6 +281,7 @@ const FALLBACK_ALL_RECRUITING_TOOL_NAMES = [
   'recruit_round_save_review',
   'recruit_job_prompt_get',
   'recruit_workbench_import_resumes',
+  'recruit_channel_accounts',
   'recruit_channel_whoami',
   'recruit_channel_jobs',
   'recruit_channel_quota',
@@ -294,9 +295,11 @@ const FALLBACK_ALL_RECRUITING_TOOL_NAMES = [
   'recruit_channel_download',
   'recruit_channel_cursors',
   'recruit_channel_request_attachment',
+  'recruit_channel_accept_attachment',
   'recruit_channel_send',
   'recruit_channel_greet',
   'recruit_channel_mark_read',
+  'recruit_channel_clear_dead_lock',
   'recruit_cli_update',
   'recruit_beisen_list_actions',
   'recruit_beisen_describe',
@@ -304,11 +307,18 @@ const FALLBACK_ALL_RECRUITING_TOOL_NAMES = [
   'recruit_beisen_web_status',
   'recruit_beisen_web_search_screener',
   'recruit_beisen_web_screen_candidate',
+  'recruit_beisen_offer_meta',
+  'recruit_beisen_offer_list',
+  'recruit_beisen_offer_draft',
+  'recruit_beisen_offer_preview',
+  'recruit_beisen_offer_action',
   'recruit_beisen_interview_summary',
   'recruit_dingtalk_ask_hm',
   'recruit_job_prompt_save',
   'recruit_zhiyu_reviewers',
-  'recruit_zhiyu_push'
+  'recruit_zhiyu_push',
+  'recruit_calibration_list',
+  'recruit_calibration_get'
 ]
 
 function isCommissionBotRecord(bot) {

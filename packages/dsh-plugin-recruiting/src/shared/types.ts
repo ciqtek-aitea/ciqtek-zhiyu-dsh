@@ -161,6 +161,68 @@ export type StaleLockConfirmDisposition =
   | 'confirmed_sent'
   | 'abandoned_no_retry'
 
+export type ClearDeadLockDisposition =
+  | 'auto_from_audit'
+  | 'confirmed_sent'
+  | 'confirmed_not_sent'
+  | 'abandoned_no_retry'
+
+export type ClearDeadLockResolvedDisposition =
+  | 'confirmed_sent'
+  | 'confirmed_not_sent'
+  | 'abandoned_no_retry'
+
+export interface LocalRequestAuditProof {
+  provenSent: boolean
+  source: 'request_audit_jsonl' | 'boss_journal' | 'account_session_state' | 'none'
+  matchedBy: 'request_id' | 'endpoint_timestamp_window' | 'journal_receipt' | 'none'
+  endpoint: string | null
+  httpStatus: number | null
+  businessCode: number | string | null
+  outcome: string | null
+  auditRequestId: string | null
+  at: string | null
+  auditFile: string | null
+}
+
+export interface ChannelClearDeadLockResult {
+  ok: boolean
+  action: 'settled_offline' | 'no_dead_lock' | 'settle_failed' | 'disambiguation_required'
+  cleared: boolean
+  networkCalls: 0
+  platform: PlatformId
+  accountId: string
+  slotKey: ChannelSlotKey
+  accountLabel: string | null
+  accountName: string | null
+  requestId: string | null
+  operation: string | null
+  requestedDisposition: ClearDeadLockDisposition
+  resolvedDisposition: ClearDeadLockResolvedDisposition | null
+  settlementMethod: 'cli_offline' | 'host_offline_atomic' | 'none'
+  noRetryConfirmed: boolean
+  reasonCode: string
+  message: string
+  backupDir: string | null
+  backedUpFiles: string[]
+  archivedLockPath: string | null
+  auditRecordPath: string | null
+  auditProof: LocalRequestAuditProof | null
+  riskHoldPresent: boolean
+  riskHoldUntouched: boolean
+  riskHoldDetails: string | null
+  remainingUnresolvedCount: number
+  candidates?: Array<{
+    accountId: string
+    slotKey: ChannelSlotKey
+    label: string
+    accountName: string | null
+    requestId: string | null
+    operation: string | null
+    hasSubmission: boolean
+  }>
+}
+
 export interface ChannelReconcileStaleLockEvidence {
   requestId: string | null
   operation: string | null

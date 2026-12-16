@@ -17,6 +17,7 @@ import { resolveSafeTempDir } from './safe-temp-dir.js'
 import { DEFAULT_CHANNEL_REGISTRY, getChannelDescriptor } from '../../shared/schemas.js'
 import type {
   BrowserSessionSnapshot,
+  ChannelClearDeadLockResult,
   ChannelControlState,
   ChannelDescriptor,
   ChannelInterventionKind,
@@ -28,6 +29,8 @@ import type {
   ChannelSlotKey,
   ChannelUpstreamErrorDetails,
   ChannelWorkspaceWarning,
+  ClearDeadLockDisposition,
+  ClearDeadLockResolvedDisposition,
   PlatformId,
   ResolvedChannelAccountSlot,
   SlotAiReadiness,
@@ -37,13 +40,17 @@ import {
   MULTI_DEVICE_COLLISION_SUSPECTED_CODE,
   ZHILIAN_ERROR_CIRCUIT_OPEN_CODE,
   archiveLockFileToResolved,
+  backupDeadLockArtifacts,
   defaultIsPidAlive,
   formatLockTelemetrySummary,
+  inspectLocalRequestAuditProof,
   inspectSlotLocksAndIntents,
+  inspectSlotRiskHold,
   inspectZhilianHealthSignals,
   isIdempotentReadStateOperation,
   isSelfHealingPacingLockReport,
   isWriteLockErrorCode,
+  settleDeadWriteLockOfflineOnDisk,
   settlePreSubmissionIntentOfflineOnDisk,
   summarizeUnresolvedIntents,
   type InspectedLockRecord,
@@ -6177,6 +6184,696 @@ export class ChannelSessionCoordinator {
       hasActiveLockFile: refreshed.remainingHasActiveLockFile,
       remainingUnresolvedCount: refreshed.remainingUnresolvedMeta.unresolvedCount,
       status: refreshed.status
+    }
+  }
+
+  /**
+   * Item #339: Strictly controlled offline dead-write-lock settlement for `@zp` direct HR turns.
+   * Hard guarantees:
+   * - ZERO network calls (`networkCalls: 0`) and NEVER resends any message/greet.
+   * - Hard rejects live PID locks (`ACCOUNT_LOCK_ACTIVE_PID`) or active slot execution.
+   * - NEVER touches `platform-stop.json` or `account-sessions/<hash>.state.json` `hold`;
+   *   if only a risk hold exists (no dead write lock), hard rejects with `BOT_CLEAR_HOLD_FORBIDDEN`.
+   * - Always creates a `chmod 700` backup snapshot BEFORE mutating any lock/intent/receipt file.
+   * - Supports all 4 platforms (`boss`, `zhilian`, `liepin`, `51job`) and multi-account disambiguation.
+   */
+  async clearDeadWriteLockOffline(
+    platform: PlatformId,
+    options: {
+      account?: string
+      slotId?: string
+      requestId?: string
+      disposition?: ClearDeadLockDisposition
+      confirmedByUser: boolean
+      reason: string
+      caller?: string
+    }
+  ): Promise<ChannelClearDeadLockResult> {
+    this.assertPlatformEnabled(platform)
+    const label = platformDisplayName(platform)
+
+    if (options.confirmedByUser !== true) {
+      throw createCodedError(
+        'USER_CONFIRMATION_REQUIRED',
+        `清理${label}死进程写锁必须由 HR 明确指令确认（confirmedByUser: true）。`
+      )
+    }
+    const cleanReason = (options.reason ?? '').trim()
+    if (cleanReason.length < 4) {
+      throw createCodedError(
+        'STALE_LOCK_REASON_REQUIRED',
+        `清理${label}死进程写锁必须提供不少于 4 个字符的 HR 确认说明（reason）。`
+      )
+    }
+
+    const requestedDisposition: ClearDeadLockDisposition =
+      options.disposition ?? 'auto_from_audit'
+    const caller = options.caller?.trim() || '@zp'
+
+    const slots = this.getPlatformAccountSlots(platform)
+    const accountHint = (options.account ?? options.slotId ?? '').trim()
+
+    let resolvedSlotKey: ChannelSlotKey | null = null
+    let resolvedAccountId: string | null = null
+    let resolvedSlotLabel: string | null = null
+    let resolvedAccountName: string | null = null
+
+    if (accountHint) {
+      const lowerHint = accountHint.toLowerCase()
+      const slotStatuses = this.getPlatformSlotStatuses(platform)
+      const matched =
+        slots.find((s) => s.accountId === accountHint) ??
+        slots.find((s) => s.label.trim().toLowerCase() === lowerHint) ??
+        slots.find((s) => {
+          const st = slotStatuses.find((x) => x.slotId === s.accountId)
+          return Boolean(st?.accountName && st.accountName.trim().toLowerCase() === lowerHint)
+        })
+      if (!matched) {
+        const fallback = this.resolveSlotTarget(platform, accountHint)
+        resolvedSlotKey = fallback.slotKey
+        resolvedAccountId = fallback.slotId
+        resolvedSlotLabel = this.getStatus(fallback.slotKey).accountLabel ?? fallback.slotId
+        resolvedAccountName = this.getStatus(fallback.slotKey).accountName ?? null
+      } else {
+        resolvedSlotKey = matched.slotKey
+        resolvedAccountId = matched.accountId
+        resolvedSlotLabel = matched.label
+        resolvedAccountName = this.getStatus(matched.slotKey).accountName ?? null
+      }
+    } else {
+      // Multi-account disambiguation: inspect all slots on this platform offline
+      const affectedSlots: Array<{
+        slot: ResolvedChannelAccountSlot
+        accountName: string | null
+        inspected: SlotLockInspectionResult
+        riskHold: Awaited<ReturnType<typeof inspectSlotRiskHold>>
+      }> = []
+      const activePidSlots: Array<{
+        slot: ResolvedChannelAccountSlot
+        activeLock: InspectedLockRecord
+      }> = []
+      const riskHoldOnlySlots: Array<{
+        slot: ResolvedChannelAccountSlot
+        riskHoldSummary: string
+      }> = []
+
+      for (const slot of slots) {
+        const slotDir = this.getSlotStateDir(slot.slotKey)
+        const slotWorkspace = this.getSlotWorkspaceDir(slot.slotKey)
+        const inspected = await inspectSlotLocksAndIntents(slotDir, {
+          platform,
+          workspaceDir: slotWorkspace,
+          now: this.now,
+          isPidAlive: this.isPidAlive
+        })
+        const riskHold = await inspectSlotRiskHold(slotDir, {
+          platform,
+          workspaceDir: slotWorkspace
+        })
+        const st = this.getStatus(slot.slotKey)
+        if (inspected.activePidLocks.length > 0) {
+          activePidSlots.push({ slot, activeLock: inspected.activePidLocks[0]! })
+        }
+        const deadLocks = [...inspected.staleLocks, ...inspected.suppressedMarkReadLocks]
+        const hasDeadOrUnresolved =
+          deadLocks.length > 0 || inspected.allUnresolvedIntents.length > 0
+        if (hasDeadOrUnresolved) {
+          affectedSlots.push({
+            slot,
+            accountName: st.accountName ?? null,
+            inspected,
+            riskHold
+          })
+        } else if (
+          riskHold.hasActiveRiskHold ||
+          (st.state === 'intervention_required' && st.interventionKind === 'risk_or_auth')
+        ) {
+          riskHoldOnlySlots.push({
+            slot,
+            riskHoldSummary:
+              riskHold.summary ?? st.interventionCode ?? 'platform-stop.json / risk hold'
+          })
+        }
+      }
+
+      if (affectedSlots.length > 1) {
+        const candidates = affectedSlots.map(({ slot, accountName, inspected }) => {
+          const primaryLock =
+            inspected.staleLocks[0] ?? inspected.suppressedMarkReadLocks[0] ?? null
+          const primaryIntent =
+            inspected.unresolvedIntents[0] ?? inspected.allUnresolvedIntents[0] ?? null
+          return {
+            accountId: slot.accountId,
+            slotKey: slot.slotKey,
+            label: slot.label,
+            accountName,
+            requestId: primaryLock?.requestId ?? primaryIntent?.requestId ?? null,
+            operation: primaryLock?.operation ?? primaryIntent?.operation ?? null,
+            hasSubmission: primaryLock?.hasSubmission ?? primaryIntent?.hasSubmission ?? false
+          }
+        })
+        const defaultSlot = slots.find((s) => s.isDefault) ?? slots[0]!
+        return {
+          ok: false,
+          action: 'disambiguation_required',
+          cleared: false,
+          networkCalls: 0,
+          platform,
+          accountId: defaultSlot.accountId,
+          slotKey: defaultSlot.slotKey,
+          accountLabel: defaultSlot.label,
+          accountName: this.getStatus(defaultSlot.slotKey).accountName ?? null,
+          requestId: null,
+          operation: null,
+          requestedDisposition,
+          resolvedDisposition: null,
+          settlementMethod: 'none',
+          noRetryConfirmed: true,
+          reasonCode: 'ACCOUNT_DISAMBIGUATION_REQUIRED',
+          message: `${label}有 ${affectedSlots.length} 个账号存在死进程写锁或未决写入，请指定具体账号（account）后再执行清锁：${candidates.map((c) => `${c.accountName || c.label}(${c.accountId})`).join('、')}。`,
+          backupDir: null,
+          backedUpFiles: [],
+          archivedLockPath: null,
+          auditRecordPath: null,
+          auditProof: null,
+          riskHoldPresent: affectedSlots.some((a) => a.riskHold.hasActiveRiskHold),
+          riskHoldUntouched: true,
+          riskHoldDetails: null,
+          remainingUnresolvedCount: affectedSlots.reduce(
+            (acc, a) => acc + a.inspected.allUnresolvedIntents.length,
+            0
+          ),
+          candidates
+        }
+      }
+
+      if (affectedSlots.length === 1) {
+        const chosen = affectedSlots[0]!
+        resolvedSlotKey = chosen.slot.slotKey
+        resolvedAccountId = chosen.slot.accountId
+        resolvedSlotLabel = chosen.slot.label
+        resolvedAccountName = chosen.accountName
+      } else if (activePidSlots.length > 0) {
+        const active = activePidSlots[0]!
+        const err = createCodedError(
+          'ACCOUNT_LOCK_ACTIVE_PID',
+          `${label}（${active.slot.label}）写锁所属进程仍在运行（PID ${active.activeLock.pid} 存活，操作=${active.activeLock.operation || '未知'}），严禁清理活跃锁，请等待原操作自然结束。`
+        )
+        throw err
+      } else if (riskHoldOnlySlots.length > 0) {
+        const holdOnly = riskHoldOnlySlots[0]!
+        throw createCodedError(
+          'BOT_CLEAR_HOLD_FORBIDDEN',
+          `风控安全红线：${label}（${holdOnly.slot.label}）当前仅存在平台风控/暂停锁（${holdOnly.riskHoldSummary}），无死进程写锁可清；Bot 严禁解除风控/验证码/登录暂停锁，请 HR 在官网核实账号正常后于桌面端手动解除。`
+        )
+      } else {
+        const defaultSlot = slots.find((s) => s.isDefault) ?? slots[0]!
+        resolvedSlotKey = defaultSlot.slotKey
+        resolvedAccountId = defaultSlot.accountId
+        resolvedSlotLabel = defaultSlot.label
+        resolvedAccountName = this.getStatus(defaultSlot.slotKey).accountName ?? null
+      }
+    }
+
+    const slotKey = resolvedSlotKey!
+    const accountId = resolvedAccountId!
+    const slotDir = this.getSlotStateDir(slotKey)
+    const slotWorkspace = this.getSlotWorkspaceDir(slotKey)
+    const currentStatus = this.getStatus(slotKey)
+
+    // Hard Gate 3a: Refuse if an active CLI subprocess / mutex is currently executing on this slot
+    if (
+      currentStatus.state === 'syncing_to_ai' ||
+      currentStatus.state === 'pausing_ai' ||
+      (this.platformMutexCounts.get(slotKey) ?? 0) > 0 ||
+      this.activeTaskByPlatform.has(slotKey)
+    ) {
+      throw createCodedError(
+        'ACCOUNT_LOCK_ACTIVE_PID',
+        `${label}该账号当前仍有活跃任务或写操作正在执行，严禁清理活跃写锁，请等待本步自然结束后再核查。`
+      )
+    }
+
+    const inspected = await inspectSlotLocksAndIntents(slotDir, {
+      platform,
+      workspaceDir: slotWorkspace,
+      now: this.now,
+      isPidAlive: this.isPidAlive
+    })
+    const riskHold = await inspectSlotRiskHold(slotDir, {
+      platform,
+      workspaceDir: slotWorkspace
+    })
+    const hasRiskOrAuthIntervention =
+      currentStatus.state === 'intervention_required' &&
+      currentStatus.interventionKind === 'risk_or_auth' &&
+      !isWriteLockErrorCode(currentStatus.interventionCode, currentStatus.interventionReason)
+    const riskHoldPresent = riskHold.hasActiveRiskHold || hasRiskOrAuthIntervention
+    const riskHoldDetails =
+      riskHold.summary ??
+      (hasRiskOrAuthIntervention
+        ? currentStatus.interventionCode || currentStatus.interventionReason || 'risk_or_auth'
+        : null)
+
+    // Hard Gate 3b: Refuse if ANY active PID lock exists on disk (never touch live PID lock!)
+    const requestedId = options.requestId?.trim() || null
+    const activePidLock =
+      (requestedId
+        ? inspected.activePidLocks.find((l) => l.requestId === requestedId)
+        : undefined) ?? inspected.activePidLocks[0]
+    if (activePidLock) {
+      const err = createCodedError(
+        'ACCOUNT_LOCK_ACTIVE_PID',
+        `${label}写锁所属进程仍在运行（PID ${activePidLock.pid} 存活，操作=${activePidLock.operation || '未知'}），严禁清理活跃锁，请等待原操作自然结束。`
+      ) as Error & { details?: Record<string, unknown> }
+      err.details = {
+        platform,
+        accountId,
+        requestId: activePidLock.requestId,
+        operation: activePidLock.operation,
+        pid: activePidLock.pid,
+        pidAlive: true
+      }
+      throw err
+    }
+
+    const candidateLocks = [...inspected.staleLocks, ...inspected.suppressedMarkReadLocks]
+    const targetLock =
+      (requestedId ? candidateLocks.find((l) => l.requestId === requestedId) : undefined) ??
+      candidateLocks[0] ??
+      null
+    const targetIntent =
+      (requestedId
+        ? inspected.allUnresolvedIntents.find((i) => i.requestId === requestedId)
+        : targetLock?.requestId
+          ? inspected.allUnresolvedIntents.find((i) => i.requestId === targetLock.requestId)
+          : undefined) ??
+      inspected.unresolvedIntents[0] ??
+      inspected.allUnresolvedIntents[0] ??
+      null
+
+    // Hard Gate 3c: If NO dead write lock / unresolved intent exists, check if risk hold is present -> BOT_CLEAR_HOLD_FORBIDDEN!
+    if (!targetLock && !targetIntent) {
+      if (riskHoldPresent) {
+        throw createCodedError(
+          'BOT_CLEAR_HOLD_FORBIDDEN',
+          `风控安全红线：${label}当前仅存在平台风控/暂停锁（${riskHoldDetails ?? 'platform-stop.json'}），不存在可清理的死进程写锁；Bot 严禁解除风控/验证码/登录暂停锁，请 HR 在官网核实账号正常后于桌面端手动解除。`
+        )
+      }
+      return {
+        ok: true,
+        action: 'no_dead_lock',
+        cleared: false,
+        networkCalls: 0,
+        platform,
+        accountId,
+        slotKey,
+        accountLabel: resolvedSlotLabel,
+        accountName: resolvedAccountName,
+        requestId: requestedId,
+        operation: null,
+        requestedDisposition,
+        resolvedDisposition: null,
+        settlementMethod: 'none',
+        noRetryConfirmed: true,
+        reasonCode: 'NO_DEAD_LOCK',
+        message: `${label}当前未检测到死进程写锁或未决写操作，无需清理。`,
+        backupDir: null,
+        backedUpFiles: [],
+        archivedLockPath: null,
+        auditRecordPath: null,
+        auditProof: null,
+        riskHoldPresent: false,
+        riskHoldUntouched: true,
+        riskHoldDetails: null,
+        remainingUnresolvedCount: 0
+      }
+    }
+
+    const targetRequestId = requestedId || targetLock?.requestId || targetIntent?.requestId || null
+    const targetOperation = targetLock?.operation ?? targetIntent?.operation ?? null
+    const targetHasSubmission = Boolean(targetLock?.hasSubmission || targetIntent?.hasSubmission)
+    const targetProvenPreSubmission = Boolean(
+      !targetLock?.unreadable &&
+        !targetIntent?.unreadable &&
+        !targetHasSubmission &&
+        (targetLock?.provenPreSubmission ||
+          targetIntent?.provenPreSubmission ||
+          isIdempotentReadStateOperation(targetOperation))
+    )
+
+    // Inspect local request-audit.jsonl / local journal files (ZERO network calls!)
+    let lockMtimeMs: number | null = null
+    if (targetLock) {
+      try {
+        const st = await fs.lstat(targetLock.lockPath)
+        lockMtimeMs = st.mtimeMs
+      } catch {
+        lockMtimeMs = null
+      }
+    }
+    const auditProof = await inspectLocalRequestAuditProof(slotDir, {
+      platform,
+      requestId: targetRequestId,
+      operation: targetOperation,
+      lockDir: targetLock?.lockDir ?? targetIntent?.lockDir ?? slotDir,
+      startedAt: targetLock?.startedAt ?? targetIntent?.startedAt ?? null,
+      lockMtimeMs
+    })
+
+    // Resolve disposition safely
+    let resolvedDisposition: ClearDeadLockResolvedDisposition
+    if (requestedDisposition === 'auto_from_audit') {
+      if (auditProof.provenSent) {
+        resolvedDisposition = 'confirmed_sent'
+      } else if (targetProvenPreSubmission) {
+        resolvedDisposition = 'confirmed_not_sent'
+      } else {
+        resolvedDisposition = 'abandoned_no_retry'
+      }
+    } else {
+      resolvedDisposition = requestedDisposition
+    }
+
+    // Safety Redline: NEVER allow `confirmed_not_sent` if submission exists OR audit proves 200/200 sent!
+    if (resolvedDisposition === 'confirmed_not_sent') {
+      if (auditProof.provenSent) {
+        throw createCodedError(
+          'AUDIT_PROOF_CONFLICT_SENT',
+          `${label}本地审计流水已证实请求 ${targetRequestId || '未知'} 返回成功（${auditProof.endpoint ?? 'write'} ${auditProof.httpStatus}/${auditProof.businessCode}），严禁按「confirmed_not_sent（未发出）」归档清锁以防重复发送；请按 confirmed_sent（已送达不重发）归档。`
+        )
+      }
+      if (targetHasSubmission) {
+        throw createCodedError(
+          'STALE_LOCK_HAS_SUBMISSION',
+          `${label}请求 ${targetRequestId || '未知'} 已存在外发提交记录（hasSubmission=true），严禁按「confirmed_not_sent（未发出）」清锁以防重发；可按 abandoned_no_retry（离线归档永不重发）或 confirmed_sent 处理。`
+        )
+      }
+    }
+
+    // Hard Gate 4a: Mandatory `chmod 700` backup snapshot BEFORE ANY mutation
+    const backupFileCandidates: Array<string | null | undefined> = [
+      targetLock?.lockPath,
+      targetIntent?.sourcePath
+    ]
+    if (platform === 'boss' && targetRequestId) {
+      const bossDir = targetLock?.lockDir ?? targetIntent?.lockDir ?? slotDir
+      backupFileCandidates.push(
+        path.join(bossDir, `${targetRequestId}.intent.json`),
+        path.join(bossDir, `${targetRequestId}.submission.json`),
+        path.join(bossDir, `${targetRequestId}.receipt.json`)
+      )
+    } else if (platform === 'zhilian' && targetRequestId) {
+      backupFileCandidates.push(path.join(slotDir, 'requests', `${targetRequestId}.json`))
+    }
+    const { backupDir, backedUpFiles } = await backupDeadLockArtifacts(slotDir, {
+      platform,
+      accountId,
+      requestId: targetRequestId,
+      operation: targetOperation,
+      disposition: resolvedDisposition,
+      reason: cleanReason,
+      caller,
+      filePaths: backupFileCandidates,
+      auditProof,
+      now: this.now
+    })
+
+    const cliSettleMap: Record<
+      ClearDeadLockResolvedDisposition,
+      'confirmed-sent' | 'confirmed-not-sent' | 'abandoned-no-retry'
+    > = {
+      confirmed_sent: 'confirmed-sent',
+      confirmed_not_sent: 'confirmed-not-sent',
+      abandoned_no_retry: 'abandoned-no-retry'
+    }
+    const cliSettleValue = cliSettleMap[resolvedDisposition]
+    const archivedBy = `zp-clear-dead-lock:${cliSettleValue}`
+
+    let settlementMethod: 'cli_offline' | 'host_offline_atomic' = 'host_offline_atomic'
+    let archivedLockPath: string | null = null
+    let auditRecordPath: string | null = null
+
+    const client = this.protocolClients.get(slotKey)
+    const canUseOfflineCliSettle =
+      Boolean(targetRequestId && client?.reconcile) &&
+      ((platform === 'boss' && Boolean(targetIntent || targetLock?.intentPresent)) ||
+        (platform === 'zhilian' && resolvedDisposition === 'confirmed_not_sent'))
+
+    let cliHandled = false
+    if (canUseOfflineCliSettle && targetRequestId && client?.reconcile) {
+      const cliEvidence: Record<string, unknown> = {
+        source: archivedBy,
+        caller,
+        confirmedByUser: true,
+        operatorReason: cleanReason,
+        disposition: cliSettleValue,
+        noRetryConfirmed: true,
+        backupDir,
+        ...(auditProof.provenSent ? { auditProof } : {}),
+        verifiedAt: new Date(this.now()).toISOString()
+      }
+      const settleRes = await client.reconcile({
+        requestId: targetRequestId,
+        settle: cliSettleValue,
+        reason: cleanReason,
+        evidence: cliEvidence,
+        execute: true,
+        workspaceDir: slotWorkspace ?? undefined
+      })
+      if (settleRes.ok) {
+        cliHandled = true
+        settlementMethod = 'cli_offline'
+        // Ensure lock file is archived if a mocked CLI did not unlink it
+        if (targetLock) {
+          archivedLockPath = await archiveLockFileToResolved(targetLock.lockPath, {
+            requestId: targetRequestId,
+            operation: targetOperation,
+            pid: targetLock.pid,
+            pidAlive: false,
+            hasSubmission: targetHasSubmission,
+            reason: `${cleanReason} [${cliSettleValue}:backup=${path.basename(backupDir)}]`,
+            archivedBy
+          })
+        }
+        // Also ensure Zhilian prepared intent is marked terminal if mocked CLI didn't write it
+        if (
+          platform === 'zhilian' &&
+          resolvedDisposition === 'confirmed_not_sent' &&
+          targetIntent &&
+          targetIntent.provenPreSubmission
+        ) {
+          const postCheck = await inspectSlotLocksAndIntents(slotDir, {
+            platform,
+            workspaceDir: slotWorkspace,
+            now: this.now,
+            isPidAlive: this.isPidAlive
+          })
+          if (postCheck.allUnresolvedIntents.some((i) => i.requestId === targetRequestId)) {
+            await settlePreSubmissionIntentOfflineOnDisk(platform, targetIntent, {
+              reason: cleanReason,
+              archivedBy,
+              now: this.now
+            })
+          }
+        }
+        // Write host audit log entry under resolved/
+        const resolvedDir = path.join(slotDir, 'resolved')
+        await fs.mkdir(resolvedDir, { recursive: true, mode: 0o700 })
+        await fs.chmod(resolvedDir, 0o700).catch(() => undefined)
+        const stamp = new Date(this.now()).toISOString().replace(/[:.]/g, '-')
+        const safeReq = targetRequestId.replace(/[^a-zA-Z0-9._-]/g, '_').slice(0, 80)
+        auditRecordPath = path.join(resolvedDir, `${safeReq}.zp-dead-lock-settled-${stamp}.json`)
+        await fs.writeFile(
+          auditRecordPath,
+          `${JSON.stringify(
+            {
+              schemaVersion: 1,
+              settledAt: new Date(this.now()).toISOString(),
+              archivedBy,
+              caller,
+              platform,
+              accountId,
+              requestId: targetRequestId,
+              operation: targetOperation,
+              disposition: resolvedDisposition,
+              settlementMethod,
+              reason: cleanReason,
+              noRetryConfirmed: true,
+              networkCalls: 0,
+              backupDir,
+              archivedLockPath,
+              auditProof
+            },
+            null,
+            2
+          )}\n`,
+          { encoding: 'utf8', mode: 0o600 }
+        )
+      } else if (
+        settleRes.errorCode === 'ACCOUNT_LOCK_ACTIVE_PID' ||
+        settleRes.errorCode === 'RECONCILE_CONFLICT_PLATFORM_ACCEPTED' ||
+        settleRes.errorCode === 'RECONCILE_SUBMISSION_EXISTS'
+      ) {
+        throw createCodedError(
+          settleRes.errorCode,
+          settleRes.errorMessage || `${label}离线结案被 CLI 安全护栏拒绝（${settleRes.errorCode}）。`
+        )
+      } else if (
+        settleRes.errorCode !== 'CLI_NOT_FOUND' &&
+        settleRes.errorCode !== 'ACCOUNT_NOT_BOUND' &&
+        settleRes.errorCode !== 'WORKSPACE_NOT_INITIALIZED' &&
+        settleRes.errorCode !== 'WORKSPACE_NOT_FOUND'
+      ) {
+        return {
+          ok: false,
+          action: 'settle_failed',
+          cleared: false,
+          networkCalls: 0,
+          platform,
+          accountId,
+          slotKey,
+          accountLabel: resolvedSlotLabel,
+          accountName: resolvedAccountName,
+          requestId: targetRequestId,
+          operation: targetOperation,
+          requestedDisposition,
+          resolvedDisposition,
+          settlementMethod: 'cli_offline',
+          noRetryConfirmed: true,
+          reasonCode: settleRes.errorCode || 'RECONCILE_SETTLE_FAILED',
+          message:
+            settleRes.errorMessage ||
+            `${label}离线 CLI 结案失败，原始锁文件未删除，备份已留存至 ${backupDir}。`,
+          backupDir,
+          backedUpFiles,
+          archivedLockPath: null,
+          auditRecordPath: null,
+          auditProof,
+          riskHoldPresent,
+          riskHoldUntouched: true,
+          riskHoldDetails,
+          remainingUnresolvedCount: inspected.allUnresolvedIntents.length
+        }
+      }
+    }
+
+    if (!cliHandled) {
+      settlementMethod = 'host_offline_atomic'
+      const diskRes = await settleDeadWriteLockOfflineOnDisk({
+        platform,
+        slotDir,
+        accountId,
+        disposition: resolvedDisposition,
+        reason: cleanReason,
+        archivedBy,
+        backupDir,
+        auditProof,
+        targetLock,
+        targetIntent,
+        requestId: targetRequestId,
+        operation: targetOperation,
+        isPidAlive: this.isPidAlive,
+        now: this.now
+      })
+      archivedLockPath = diskRes.archivedLockPath
+      auditRecordPath = diskRes.auditRecordPath
+    }
+
+    // Re-inspect disk state and refresh coordinator warning/status WITHOUT ever touching risk holds!
+    const remaining = await inspectSlotLocksAndIntents(slotDir, {
+      platform,
+      workspaceDir: slotWorkspace,
+      now: this.now,
+      isPidAlive: this.isPidAlive
+    }).catch(() => null)
+    const remainingCount = remaining
+      ? remaining.unresolvedIntents.length > 0
+        ? remaining.unresolvedIntents.length
+        : remaining.allUnresolvedIntents.length
+      : 0
+    const hasMoreLocks = Boolean(
+      remaining &&
+        (remaining.activePidLocks.length > 0 ||
+          remaining.staleLocks.length > 0 ||
+          remaining.suppressedMarkReadLocks.length > 0 ||
+          remaining.allUnresolvedIntents.length > 0)
+    )
+
+    const prevStatus = this.getStatus(slotKey)
+    const isLockWarning = Boolean(
+      prevStatus.workspaceWarning &&
+        (prevStatus.workspaceWarning.canReconcileStaleLock ||
+          isWriteLockErrorCode(prevStatus.workspaceWarning.code, prevStatus.workspaceWarning.message))
+    )
+    const isLockIntervention =
+      prevStatus.state === 'intervention_required' &&
+      isWriteLockErrorCode(prevStatus.interventionCode, prevStatus.interventionReason) &&
+      !riskHoldPresent
+
+    if (!hasMoreLocks && (isLockWarning || isLockIntervention)) {
+      this.transition(slotKey, {
+        ...(isLockIntervention
+          ? {
+              state: 'human_gui' as const,
+              interventionKind: null,
+              interventionCode: null,
+              interventionReason: null,
+              officialViewLocked: false,
+              protocolAllowed: false
+            }
+          : {}),
+        ...(isLockWarning ? { workspaceWarning: null } : {})
+      })
+    } else if (
+      remaining &&
+      (remaining.staleLocks.length > 0 || remaining.unresolvedIntents.length > 0) &&
+      isLockWarning
+    ) {
+      const nextCode =
+        remaining.staleLocks.length > 0 ? 'WRITE_LOCK_PRESENT' : 'UNRESOLVED_REQUESTS'
+      this.transition(slotKey, {
+        workspaceWarning: buildLockOrUnresolvedWorkspaceWarning(platform, nextCode, remaining)
+      })
+    }
+
+    const dispZh =
+      resolvedDisposition === 'confirmed_sent'
+        ? '已送达不重发（confirmed_sent）'
+        : resolvedDisposition === 'confirmed_not_sent'
+          ? '确认未发出不重发（confirmed_not_sent）'
+          : '离线归档永不重发（abandoned_no_retry）'
+    const riskNote = riskHoldPresent
+      ? `；注意：该账号同时存在平台风控/暂停锁（${riskHoldDetails ?? 'platform-stop.json'}），本次未触碰风控锁，仍需 HR 在官网核实账号正常后手动解除`
+      : ''
+
+    return {
+      ok: true,
+      action: 'settled_offline',
+      cleared: true,
+      networkCalls: 0,
+      platform,
+      accountId,
+      slotKey,
+      accountLabel: resolvedSlotLabel,
+      accountName: resolvedAccountName,
+      requestId: targetRequestId,
+      operation: targetOperation,
+      requestedDisposition,
+      resolvedDisposition,
+      settlementMethod,
+      noRetryConfirmed: true,
+      reasonCode: 'DEAD_WRITE_LOCK_CLEARED_OFFLINE',
+      message: `${label}已按「${dispZh}」离线归档清除死进程写锁（0 网络请求、永不重发、已留存 700 备份${remainingCount > 0 ? `，另余 ${remainingCount} 条未决记录` : '，写入通道已恢复'}）${riskNote}。`,
+      backupDir,
+      backedUpFiles,
+      archivedLockPath,
+      auditRecordPath,
+      auditProof,
+      riskHoldPresent,
+      riskHoldUntouched: true,
+      riskHoldDetails,
+      remainingUnresolvedCount: remainingCount
     }
   }
 

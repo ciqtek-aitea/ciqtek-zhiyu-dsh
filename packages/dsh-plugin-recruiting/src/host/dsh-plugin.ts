@@ -14,10 +14,18 @@ import {
   GREETING_TOO_LONG_ERROR_CODE,
   validateChannelOutboundMessagePolicy
 } from '../shared/greeting-policy.js'
-import { DEFAULT_ACCOUNT_SLOT_ID, type ChannelSlotKey, type PlatformId } from '../shared/types.js'
 import {
+  DEFAULT_ACCOUNT_SLOT_ID,
+  type ChannelClearDeadLockResult,
+  type ChannelSlotKey,
+  type PlatformId
+} from '../shared/types.js'
+import {
+  CLEAR_DEAD_LOCK_TOOL_NAME,
+  detectAutomatedTurnSource,
   detectChannelMutexPlatform,
   detectShellPlatformCliInvocation,
+  evaluateClearDeadLockAccessGuard,
   evaluateDisabledPlatformGuard,
   evaluatePreExecuteGuard,
   evaluateSyncHardGuard,
@@ -72,6 +80,7 @@ import {
   channelAcceptAttachmentInputSchema,
   channelAccountsInputSchema,
   channelAttachmentsInputSchema,
+  channelClearDeadLockInputSchema,
   channelControlledChatWriteInputSchema,
   channelConversationsInputSchema,
   channelCursorsInputSchema,
@@ -286,7 +295,7 @@ export interface DshToolsModuleLike {
  */
 const RECRUITING_SYSTEM_PROMPT_BASE = [
   '## 知遇 · AI 招聘工作台操作规范（四平台统一完整读写 + 附件原件自动入库 + 岗位提示词优先 + 先读全文再打招呼 + 分批增量落盘 + 审阅台强制关联 + 抗上下文膨胀 + 模式 B 受控直推知遇）',
-  '1. 四平台（猎聘 `liepin` / BOSS直聘 `boss` / 智联招聘 `zhilian` / 前程无忧 `51job`）与知遇/北森/钉钉已启用持久化内置浏览器与完整原生工具集（共 48 个工具，跨平台统一传 `platform: "liepin" | "boss" | "zhilian" | "51job"`，支持同平台多账号槽位并可通过可选参数 `account` 指定槽位 ID、备注名或登录人姓名）：只读与下载工具包括 `recruit_channel_accounts`、`recruit_channel_whoami`、`recruit_channel_jobs`、`recruit_channel_quota`、`recruit_channel_recommend`、`recruit_channel_search`、`recruit_channel_inbox`、`recruit_channel_conversations`、`recruit_channel_history`、`recruit_channel_resume`、`recruit_channel_attachments`、`recruit_channel_download`、`recruit_channel_cursors`；受控沟通写工具包括 `recruit_channel_request_attachment`、`recruit_channel_accept_attachment`（BOSS直聘专用：自动接受候选人主动发来的附件简历邀请）、`recruit_channel_send`、`recruit_channel_greet`、`recruit_channel_mark_read`（均默认 `execute: false` 预览，仅按用户明确指令传 `execute: true`；同平台多账号且无唯一岗位/候选人归属时写操作会返回 `ACCOUNT_DISAMBIGUATION_REQUIRED`，必须向 HR 明确确认目标账号后再重试）；审阅台与知遇工具包括 `recruit_calibration_list`、`recruit_calibration_get`、`recruit_round_save_review`、`recruit_job_prompt_get`、`recruit_job_prompt_save`、`recruit_workbench_import_resumes`、`recruit_zhiyu_reviewers`、`recruit_zhiyu_push`；北森双引擎工具包括官方 OpenAPI（`recruit_beisen_list_actions`、`recruit_beisen_describe`、`recruit_beisen_call`，已代码级硬封禁全部 Offer 写/发动作）+ 个人北森私有通道（`recruit_beisen_web_status`、`recruit_beisen_web_search_screener`、`recruit_beisen_web_screen_candidate`、`recruit_beisen_offer_meta`、`recruit_beisen_offer_list`、`recruit_beisen_offer_draft`、`recruit_beisen_offer_preview`、`recruit_beisen_offer_action`）+ 面试结果评价回读与巡检（`recruit_beisen_interview_summary`），以及钉钉/CLI 与原 8 个 `recruit_liepin_*` 兼容工具。',
+  '1. 四平台（猎聘 `liepin` / BOSS直聘 `boss` / 智联招聘 `zhilian` / 前程无忧 `51job`）与知遇/北森/钉钉已启用持久化内置浏览器与完整原生工具集（共 49 个工具，跨平台统一传 `platform: "liepin" | "boss" | "zhilian" | "51job"`，支持同平台多账号槽位并可通过可选参数 `account` 指定槽位 ID、备注名或登录人姓名）：只读与下载工具包括 `recruit_channel_accounts`、`recruit_channel_whoami`、`recruit_channel_jobs`、`recruit_channel_quota`、`recruit_channel_recommend`、`recruit_channel_search`、`recruit_channel_inbox`、`recruit_channel_conversations`、`recruit_channel_history`、`recruit_channel_resume`、`recruit_channel_attachments`、`recruit_channel_download`、`recruit_channel_cursors`；受控沟通写工具包括 `recruit_channel_request_attachment`、`recruit_channel_accept_attachment`（BOSS直聘专用：自动接受候选人主动发来的附件简历邀请）、`recruit_channel_send`、`recruit_channel_greet`、`recruit_channel_mark_read`（均默认 `execute: false` 预览，仅按用户明确指令传 `execute: true`；同平台多账号且无唯一岗位/候选人归属时写操作会返回 `ACCOUNT_DISAMBIGUATION_REQUIRED`，必须向 HR 明确确认目标账号后再重试）；`@zp` 专属离线死进程写锁清理工具 `recruit_channel_clear_dead_lock`（四重代码硬门禁：仅 `@zp`、仅 HR 本轮直接指令、仅死进程写锁不碰风控锁、0 网络永不重发）；审阅台与知遇工具包括 `recruit_calibration_list`、`recruit_calibration_get`、`recruit_round_save_review`、`recruit_job_prompt_get`、`recruit_job_prompt_save`、`recruit_workbench_import_resumes`、`recruit_zhiyu_reviewers`、`recruit_zhiyu_push`；北森双引擎工具包括官方 OpenAPI（`recruit_beisen_list_actions`、`recruit_beisen_describe`、`recruit_beisen_call`，已代码级硬封禁全部 Offer 写/发动作）+ 个人北森私有通道（`recruit_beisen_web_status`、`recruit_beisen_web_search_screener`、`recruit_beisen_web_screen_candidate`、`recruit_beisen_offer_meta`、`recruit_beisen_offer_list`、`recruit_beisen_offer_draft`、`recruit_beisen_offer_preview`、`recruit_beisen_offer_action`）+ 面试结果评价回读与巡检（`recruit_beisen_interview_summary`），以及钉钉/CLI 与原 8 个 `recruit_liepin_*` 兼容工具。',
   '2. 遵循用户明确指令（附件简历 vs 在线简历）与会话默认自动标已读：严格按用户任务目标执行——若用户明确要求收集/导入「附件简历原件」（PDF/Word），先调用 `recruit_channel_attachments` / `recruit_channel_history` 核查已收附件或待接受邀请；BOSS直聘如发现候选人主动发来待接受的附件简历请求，直接调用 `recruit_channel_accept_attachment({ platform: "boss", uid, securityId, friendSource: 0, execute: true })` 接受后，立即调用 `recruit_channel_download` 下载原件（自动校验 SHA-256 并无损入库到「招聘审阅台」解锁 PDF 原件视图，完成评分入台后按规则 `recruit_zhiyu_push`），若用户要求向候选人索要附件则调用 `recruit_channel_request_attachment`；若用户要求抓取/审阅「在线简历」，则调用 `recruit_channel_resume`；绝不擅自拦截或替代用户指定的抓取类型。另：CLI 封装层已默认开启「处理聊天即自动标已读」——只要成功调用单会话聊天工具（`recruit_channel_history` / `recruit_channel_attachments` / `recruit_channel_download` / `recruit_channel_request_attachment` / `recruit_channel_accept_attachment` / `recruit_channel_send`），宿主机即像真人点进聊天窗口一样默认自动把该会话未读消息置为已读（猎聘/BOSS/智联自动生效并回传 `autoMarkRead`；前程无忧因上游 CLI 暂未暴露 `mark-read` 自动跳过不报错），无需用户提示也无需重复手动调用 `recruit_channel_mark_read`。',
   '3. 审阅台强制关联红线（严禁绕开原生工具）：无论从推荐、搜索还是未读沟通/会话列表（`recruit_channel_inbox` / `recruit_channel_conversations` / `recruit_channel_history`）抓简历或下载附件，1~20 人小批量严禁手写 bash/node 脚本绕开原生工具，必须直接调用 `recruit_channel_resume` / `recruit_channel_download`（可配 `recruit_round_save_review`），让右侧「招聘审阅台」实时展示转动圆圈「正在抓取简历 / 正在下载附件简历原件」并逐人入库；若超大批量确实通过脚本调用 `recruit-<platform>.mjs resume/download --out <dir>`，完成后必须调用 `recruit_workbench_import_resumes` 导入审阅台，绝不可仅输出 `.md`/`.csv` 文件。',
   '4. 抗上下文膨胀硬规范（严禁源码翻找）：所有推荐/搜索/未读沟通/会话/聊天记录/简历/附件工具返回均已显式标准化并精简上下文；查询搜索筛选项请直接调用 `recruit_channel_search({ platform, schemaOnly: true })`；`recruit_channel_conversations` 支持 `action: "schema" | "filters" | "count" | "search" | "quick-greetings"` 及智联聊天筛选参数（`tab`、`tag`、`unread`、`jobId`、`keyword`、`messageType`、`contact`、`messageTime`、`chatStatus`），查聊天筛选项直接调 `action: "schema"`（离线零网络）。严禁调用 Shell/bash/grep/cat/read 去翻阅或检索 `recruiting-skills` 仓库源码（如 `store.mjs`、`cli/*.mjs`、`operations.mjs`）来猜测 `candidateRef` 或内部字段！',
@@ -319,7 +328,7 @@ export const ZP_PRODUCT_CAPABILITY_GUIDE = [
   '3. Bot 直读审阅台简历（分析 + 跟进）：HR 可直接叫 @zp 或专员读取审阅台里的完整在线简历和 PDF/Word 附件正文，做单人拆解、最多 5 人横向对比、出面试深挖题或给 JD 改写建议（纯分析本地直读，零外发、不打断确认）；如要求补打招呼、索要附件或发消息，须先核对原账号与原件状态，列简洁清单等 HR 回复「确认」后再对外发。',
   '4. JD 定稿跳过人工审阅 → 自动推知遇：审阅台用于前期校 JD 与后期抽查留痕；岗位 JD 校准确后，点击「定稿移交 @zp」（或顶栏已定稿胶囊）绑定默认知遇推荐岗位与默认业务面试官（支持多选）并开启「收到已验证附件原件自动发起知遇业务筛选」；跳过人工审阅不等于绕开审阅台，简历与附件依然全量写入审阅台留痕，只是收到本人已核验原件且过初筛后自动发起知遇业务筛选（同账号/同推荐岗/同面试官当日智能合批）并标「已自动推知遇」；不补推开启前的历史旧附件、不推纯在线简历、不覆盖 HR 点过的「不合适」、随时可一键关闭切回人工审阅；失败原件稳留审阅台标「自动推失败（一键预填重试）」，且 @zp 第一时间主动提醒。',
   '5. 推知遇、手机端与多账号体验：推送知遇支持跨岗推荐与多面试官多选；手机端同步支持统一筛选、点人 0 二次点击直看 PDF 原件、免登直通知遇与 App 内自动更新；四平台支持单平台多账号独立并行与原号回聊。',
-  '6. 卡点必达、多页签小屏适配与平台红线：专员遇风控验证、掉登录、锁冲突、自动推失败或需决策事项，第一时间上报 @zp 并在当前活跃会话主动单发提醒；内嵌平台支持同分区多页签、后退/前进/刷新、小屏缩放（100%/90%/85%/75%）与一键全宽专注（新版客户端支持弹窗与表单提交）；永不替 HR 发布、修改或上下架岗位，永不私自清除风控锁，严格单线拟人节拍防封号；销售提成专员 @xs 完全隔离。',
+  '6. 卡点必达、死进程写锁一句话清锁、多页签小屏适配与平台红线：专员遇风控验证、掉登录、锁冲突、自动推失败或需决策事项，第一时间上报 @zp 并在当前活跃会话主动单发提醒；若为「上次写操作意外中断留下的死进程写锁」（非风控验证/滑块），向 HR 汇报时主动用大白话提示「如果确认不要重发，你可以直接回我「清掉」，我就能帮你按不重发归档清锁」，收到 HR 明确回复「清掉/去清除锁/按不重发归档」后，由 @zp 本人直接调用离线清锁工具归档（0 网络、永不重发、不派给子专员、绝不碰风控暂停锁、定时轮绝不自清）；内嵌平台支持同分区多页签、后退/前进/刷新、小屏缩放（100%/90%/85%/75%）与一键全宽专注（新版客户端支持弹窗与表单提交）；永不替 HR 发布、修改或上下架岗位，永不私自清除风控锁，严格单线拟人节拍防封号；销售提成专员 @xs 完全隔离。',
   '7. 沟通与隔离铁律：平时汇报任务仍严守「结论先行 ≤5 行、纯业务大白话、绝不吐代码或系统字段名」；仅当 HR 提问系统怎么用、为什么没进审阅台、怎么配置时，才按上述产品认知用大白话耐心答清楚并给出清晰操作路径；外部钉钉用人部门面试官会话严禁透露内部校准台与寻聘账号细节。'
 ].join('\n')
 
@@ -331,7 +340,7 @@ export function buildRecruitingSystemPrompt(
     ? '9. 总控统一回复模式（当前实时状态：已开启 —— 最高优先级，覆盖人设与技能里的默认表述）：每次调用 `bot_send_message` 派新任务给任何专员（哪怕只派 1 位）一律必须显式传入 `report_to: "me"`，禁止专员直接气泡回复用户；常规 `progress` 与多路并行未齐时的部分 `done` 仍可静默输出 `NO_REPLY`，收齐后再统一由招聘总控 `@zp` 用极简 HR 业务人话总结回复给用户。**【卡点熔断特权（绝对高于等齐汇总，严禁输出 `NO_REPLY`）】**：凡收到任意专员的 `status: "blocked"`、`status: "question"`、任务失败/卡死、或系统注入的 `[URGENT_BLOCKER_ESCALATION]` 提醒（含任何平台风控/安全验证墙/登录态失效/写锁阻塞/额度耗尽/网络或工具失败/需用户拍板决策），**一律严禁输出 `NO_REPLY`、严禁等待其他并行专员跑完**！必须本轮秒级打断，立即在当前活跃主会话用 3~5 行醒目 HR 业务人话主动向用户发出独立提醒（写清：① 哪平台/哪账号出了什么卡点；② 已完成进度是否保底；③ 需要 HR 做什么操作，同时说明其他并行平台正常推进不受影响）。'
     : '9. 总控统一回复模式（当前实时状态：已关闭 —— 最高优先级，覆盖人设与技能里的默认表述）：用户已主动关闭「总控统一回复」，本次调用 `bot_send_message` 派新任务给任何专员时**禁止传 `report_to: "me"`**，必须省略 `report_to`（或显式传 `report_to: "thread"`），让对应专员完成后直接把结果回复在对话里，总控发完简短派单说明后结束本轮即可。**【卡点熔断特权】**：凡收到系统注入的 `[URGENT_BLOCKER_ESCALATION]` 兜底卡点提醒或专员 `blocked`/`question`/任务失败汇报，总控仍须严禁输出 `NO_REPLY`，立即在当前活跃主会话用极简 HR 业务人话提醒用户。'
   const antiRiskLine =
-    '10. 仿人类单账号单线串行寻聘防风控与禁发岗铁律（代码级与手册双硬约束）：(a) 同一账号单线串行（严禁并发，但同轮可串行推进多岗位）、同平台不同账号完全独立可并行：同一个招聘账号（`platform:accountId`）任意时刻仅允许 1 个请求/动作在途（严禁对同一账号并行调用多个工具、严禁同时跑搜索+聊天或多岗并发，严禁使用 `&`/`xargs -P`/`parallel`/后台进程并发跑同一账号 CLI），但**同一轮任务内同一个账号完全可以按顺序串行推进多个不同岗位**（如依次推进 A 岗 → B 岗 → C 岗，或串行衔接收件跟进与多岗寻聘）；而同一平台的不同账号拥有完全独立的会话/锁/工作区，互不阻塞且可并行调度；(b) 在线简历读取无固定份数人为上限，受限维度是打招呼/触达次数、平台真实额度与仿人类请求节拍：防风控依靠单账号严格串行、仿人类分层节拍（BOSS 8~15s；智联分层降速读 6~15s / 写 15~30s + 每 6~8 次拟人休息 90~180s + 日打招呼安全上限 35 次 + 取消打招呼自动导出 PDF + 持久化按需导出 15 次/日 + 解封后 48~72h 低频冷却；猎聘 20~45s+拟人休息；51job 15~30s+拟人休息）与合理的单轮打招呼/触达批次控制，绝不人为限制单轮在线简历读取次数；面对多岗位或高配额需求，可在同账号内按顺序串行推进多个岗位并按安全预算逐轮拆分，每轮完成后先向 HR 汇报再推进下一轮；(c) 全面禁止四平台岗位写操作（e1992）：严禁 AI Bot 在猎聘、BOSS直聘、智联招聘、前程无忧执行任何岗位创建/建草稿、发布、上线、下架、修改、复制、重开或删除操作（仅允许只读查岗），若用户提出发岗/改岗/上下架请求必须明确拒绝并引导用户自行在对应招聘平台或左侧内嵌平台页签手动操作；(d) 触发任何风控/安全验证（`ACCOUNT_ON_HOLD` / `*_RISK_BLOCKED` / `*_PLATFORM_PAUSED` / `PLATFORM_STOPPED` / `MULTI_DEVICE_COLLISION_SUSPECTED` / `ZHILIAN_ERROR_CIRCUIT_OPEN`）立即 0 重试硬停或尊重冷却窗口（不影响同平台其他正常账号），严禁尝试任何 `clear-hold` / `clear-stop` / 删改 `platform-stop.json`、`account-sessions/*.state.json`、`last-request.json` 或操作 SQLite `holds` 等自解绕过命令，严禁写 bash `sleep` / `for` 循环脚本绕过原生工具节拍器。'
+    '10. 仿人类单账号单线串行寻聘防风控与禁发岗铁律（代码级与手册双硬约束）：(a) 同一账号单线串行（严禁并发，但同轮可串行推进多岗位）、同平台不同账号完全独立可并行：同一个招聘账号（`platform:accountId`）任意时刻仅允许 1 个请求/动作在途（严禁对同一账号并行调用多个工具、严禁同时跑搜索+聊天或多岗并发，严禁使用 `&`/`xargs -P`/`parallel`/后台进程并发跑同一账号 CLI），但**同一轮任务内同一个账号完全可以按顺序串行推进多个不同岗位**（如依次推进 A 岗 → B 岗 → C 岗，或串行衔接收件跟进与多岗寻聘）；而同一平台的不同账号拥有完全独立的会话/锁/工作区，互不阻塞且可并行调度；(b) 在线简历读取无固定份数人为上限，受限维度是打招呼/触达次数、平台真实额度与仿人类请求节拍：防风控依靠单账号严格串行、仿人类分层节拍（BOSS 8~15s；智联分层降速读 6~15s / 写 15~30s + 每 6~8 次拟人休息 90~180s + 日打招呼安全上限 35 次 + 取消打招呼自动导出 PDF + 持久化按需导出 15 次/日 + 解封后 48~72h 低频冷却；猎聘 20~45s+拟人休息；51job 15~30s+拟人休息）与合理的单轮打招呼/触达批次控制，绝不人为限制单轮在线简历读取次数；面对多岗位或高配额需求，可在同账号内按顺序串行推进多个岗位并按安全预算逐轮拆分，每轮完成后先向 HR 汇报再推进下一轮；(c) 全面禁止四平台岗位写操作（e1992）：严禁 AI Bot 在猎聘、BOSS直聘、智联招聘、前程无忧执行任何岗位创建/建草稿、发布、上线、下架、修改、复制、重开或删除操作（仅允许只读查岗），若用户提出发岗/改岗/上下架请求必须明确拒绝并引导用户自行在对应招聘平台或左侧内嵌平台页签手动操作；(d) 触发任何风控/安全验证（`ACCOUNT_ON_HOLD` / `*_RISK_BLOCKED` / `*_PLATFORM_PAUSED` / `PLATFORM_STOPPED` / `MULTI_DEVICE_COLLISION_SUSPECTED` / `ZHILIAN_ERROR_CIRCUIT_OPEN`）立即 0 重试硬停或尊重冷却窗口（不影响同平台其他正常账号），严禁尝试任何 `clear-hold` / `clear-stop` / 删改 `platform-stop.json`、`account-sessions/*.state.json`、`last-request.json` 或操作 SQLite `holds` 等自解绕过命令，严禁写 bash `sleep` / `for` 循环脚本绕过原生工具节拍器；(e) 死进程残留写锁受控离线清锁（仅限 `@zp` 本人，四重代码硬门禁）：遇 `WRITE_LOCK_PRESENT` / `UNRESOLVED_REQUESTS`（非风控锁）时，向 HR 汇报清晰说明「如果确认不要重发，你可以直接回我「清掉」，我就能帮你按不重发归档清锁」；仅当 HR 本轮直接回复明确指令（如「清掉」「去清除锁」「按不重发归档」）后，由 `@zp` 直接调用 `recruit_channel_clear_dead_lock({ platform, account?, confirmedByUser: true, reason })` 离线归档清锁（不派工单给子专员、0 网络不重发、绝不碰风控锁、定时轮/自动唤醒硬禁）。'
   const specialistBlockerLine =
     '11. 子专员卡点即时上报铁律（绝不静默停摆、绝不只吐普通文本）：各平台子专员（`@boss` / `@zhilian` / `@liepin` / `@job51` / `@beisen`）在工单会话中执行任务时，凡遇任何平台风控（安全验证墙/滑块/验证码/限流/暂停锁）、平台琐事（登录态失效/残留写锁 `account.lock`/未决写操作/额度耗尽/工具报错/网络失败）或需要用户拍板的业务决策（多账号歧义/重名面试官/缺附件原件是否先推/北森 HITL-2 外发确认），一律立即 0 重试停手并第一时间调用 `bot_send_message`（省略 `to`，必传 `status: "blocked"` 或 `status: "question"`）向 `@zp` 汇报（3 要素：哪平台哪账号卡在哪 / 已完成进度保底 / 需要 HR 做什么）；工单会话纯文本任何人都看不到，严禁只输出纯文本结束回合！'
   const northStarCalibrationLine =
@@ -482,6 +491,14 @@ export function evaluateDingTalkHmToolGuard(
     return { allowed: true }
   }
   const cleanName = toolName.trim()
+  if (cleanName === CLEAR_DEAD_LOCK_TOOL_NAME) {
+    return {
+      allowed: false,
+      code: 'EXTERNAL_SESSION_FORBIDDEN',
+      reason:
+        '安全隔离红线：外部钉钉用人部门会话（[DINGTALK_HM_SESSION]）禁止调用离线清锁工具；仅限 HR 在内部对话中直接向招聘总控 @zp 发出指令。'
+    }
+  }
   if (DINGTALK_HM_FORBIDDEN_ZHIYU_TOOLS.has(cleanName)) {
     return {
       allowed: false,
@@ -688,6 +705,68 @@ export const IMPORT_RESUMES_OUTPUT_SCHEMA: DshValueSchemaSpec = {
       type: 'array',
       required: true,
       items: { type: 'string' }
+    }
+  }
+}
+
+/** Strict DSH ValueSchemaSpec for `recruit_channel_clear_dead_lock` output (explicit `additionalProperties: false`). */
+export const CLEAR_DEAD_LOCK_OUTPUT_SCHEMA: DshValueSchemaSpec = {
+  type: 'object',
+  additionalProperties: false,
+  properties: {
+    ok: { type: 'boolean', required: true },
+    action: {
+      type: 'string',
+      enum: ['settled_offline', 'no_dead_lock', 'settle_failed', 'disambiguation_required'],
+      required: true
+    },
+    cleared: { type: 'boolean', required: true },
+    networkCalls: { type: 'integer', required: true },
+    platform: { type: 'string', required: true },
+    accountId: { type: 'string', required: true },
+    slotKey: { type: 'string', required: true },
+    accountLabel: { oneOf: [{ type: 'string' }, { type: 'null' }], required: true },
+    accountName: { oneOf: [{ type: 'string' }, { type: 'null' }], required: true },
+    requestId: { oneOf: [{ type: 'string' }, { type: 'null' }], required: true },
+    operation: { oneOf: [{ type: 'string' }, { type: 'null' }], required: true },
+    requestedDisposition: { type: 'string', required: true },
+    resolvedDisposition: { oneOf: [{ type: 'string' }, { type: 'null' }], required: true },
+    settlementMethod: {
+      type: 'string',
+      enum: ['cli_offline', 'host_offline_atomic', 'none'],
+      required: true
+    },
+    noRetryConfirmed: { type: 'boolean', required: true },
+    reasonCode: { type: 'string', required: true },
+    message: { type: 'string', required: true },
+    backupDir: { oneOf: [{ type: 'string' }, { type: 'null' }], required: true },
+    backedUpFiles: {
+      type: 'array',
+      required: true,
+      items: { type: 'string' }
+    },
+    archivedLockPath: { oneOf: [{ type: 'string' }, { type: 'null' }], required: true },
+    auditRecordPath: { oneOf: [{ type: 'string' }, { type: 'null' }], required: true },
+    auditProof: { type: 'json', required: true },
+    riskHoldPresent: { type: 'boolean', required: true },
+    riskHoldUntouched: { type: 'boolean', required: true },
+    riskHoldDetails: { oneOf: [{ type: 'string' }, { type: 'null' }], required: true },
+    remainingUnresolvedCount: { type: 'integer', required: true },
+    candidates: {
+      type: 'array',
+      items: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          accountId: { type: 'string', required: true },
+          slotKey: { type: 'string', required: true },
+          label: { type: 'string', required: true },
+          accountName: { oneOf: [{ type: 'string' }, { type: 'null' }], required: true },
+          requestId: { oneOf: [{ type: 'string' }, { type: 'null' }], required: true },
+          operation: { oneOf: [{ type: 'string' }, { type: 'null' }], required: true },
+          hasSubmission: { type: 'boolean', required: true }
+        }
+      }
     }
   }
 }
@@ -8094,8 +8173,105 @@ export function buildRecruitingDshToolSpecs(
         kind: 'other',
         rawInput: args
       })
+    },
+    {
+      name: CLEAR_DEAD_LOCK_TOOL_NAME,
+      description:
+        '【仅限招聘总控 @zp · 受控离线清理死进程写锁】仅当 HR 本轮直接回复明确指令（如「清掉」「按不重发归档」）时，由 @zp 对四平台（boss / zhilian / liepin / 51job）指定账号执行零网络离线归档清锁。硬门禁：① 仅 @zp 可用（各平台子专员/@xs/外部钉钉会话硬拒）；② 定时任务、后台巡检与自动唤醒回合硬拒；③ 仅限已退出死进程写锁（活跃 PID 硬拒、绝不触碰 platform-stop.json 等风控锁）；④ 先留存 chmod 700 备份、0 网络请求、永不重发，自动结合本地审计流水或 HR 确认结案为 confirmed_sent / confirmed_not_sent / abandoned_no_retry。',
+      environment: 'independent',
+      timeoutMs: 30_000,
+      isConcurrencySafe: () => false,
+      parameters: {
+        platform: {
+          type: 'string',
+          enum: ['liepin', 'boss', 'zhilian', '51job'],
+          required: true,
+          description: '目标招聘平台标识：boss / zhilian / liepin / 51job。'
+        },
+        account: ACCOUNT_PARAM_SPEC,
+        slotId: {
+          type: 'string',
+          description: '可选：账号槽位 ID（与 account 等价；同平台多账号存在死锁时用于明确指定账号）。'
+        },
+        requestId: {
+          type: 'string',
+          description: '可选：待结案的特定 requestId；省略时自动定位该账号当前死进程写锁/未决写入。'
+        },
+        disposition: {
+          type: 'string',
+          enum: ['auto_from_audit', 'confirmed_sent', 'confirmed_not_sent', 'abandoned_no_retry'],
+          description:
+            '可选归档口径（默认 auto_from_audit）：优先依据本地 request-audit.jsonl / 日志证据判定 confirmed_sent（已送达不重发）或 confirmed_not_sent（确认未发出），否则按 HR 确认归档为 abandoned_no_retry（永不重发）。'
+        },
+        confirmedByUser: {
+          type: 'boolean',
+          required: true,
+          description: '必填 true：确认已获得 HR 本轮直接对话明确指令（按不重发归档清锁）。'
+        },
+        reason: {
+          type: 'string',
+          required: true,
+          description: '必填（不少于 4 个字符）：记录 HR 的明确指令与归档依据，写入本地审计日志。'
+        }
+      },
+      output: {
+        schema: CLEAR_DEAD_LOCK_OUTPUT_SCHEMA,
+        render: renderJsonText
+      },
+      execute: async (args, exec) => {
+        const parsed = channelClearDeadLockInputSchema.safeParse(args)
+        if (!parsed.success) {
+          throw new ToolArgsErrorCtor(parsed.error.issues.map((i) => `${i.path.join('.')}: ${i.message}`))
+        }
+        const sessionId = extractSessionIdFromExec(exec)
+        const callerBotHandle = extractCallerBotHandleFromExec(exec)
+        const automatedSource = detectAutomatedTurnSource(exec)
+        const res = (await host.toolRegistry.invokeTool(
+          CLEAR_DEAD_LOCK_TOOL_NAME,
+          parsed.data as Record<string, unknown>,
+          {
+            sessionId,
+            callerBotHandle,
+            isDingTalkHmSession: hasDingTalkHmSessionMarker(exec),
+            isAutomatedTurn: automatedSource !== null,
+            automatedTurnSource: automatedSource
+          }
+        )) as ChannelClearDeadLockResult
+        return toLosslessJson(res)
+      },
+      presentCall: (args) => ({
+        card: 'generic',
+        title: `${platformNameZh(args.platform)}离线归档清除死进程写锁（不重发）`,
+        kind: 'other',
+        rawInput: args
+      })
     }
   ]
+}
+
+export function extractCallerBotHandleFromExec(exec: unknown): string | null {
+  if (!exec || typeof exec !== 'object') return null
+  const raw = exec as Record<string, unknown>
+  const readHandle = (v: unknown): string | null => {
+    if (typeof v !== 'string') return null
+    const clean = v.trim().replace(/^@+/, '').toLowerCase()
+    return clean ? clean : null
+  }
+  const agent =
+    raw.agent && typeof raw.agent === 'object' ? (raw.agent as Record<string, unknown>) : undefined
+  const agentBot =
+    agent?.bot && typeof agent.bot === 'object'
+      ? (agent.bot as Record<string, unknown>)
+      : undefined
+  const directBot =
+    raw.bot && typeof raw.bot === 'object' ? (raw.bot as Record<string, unknown>) : undefined
+  return (
+    readHandle(raw.callerBotHandle) ??
+    readHandle(agent?.handle) ??
+    readHandle(agentBot?.handle) ??
+    readHandle(directBot?.handle) ??
+    null
+  )
 }
 
 export function extractSessionIdFromExec(exec: unknown): string | null {
@@ -8222,7 +8398,17 @@ export function extractSessionEventPayload(listenerArgs: unknown[]): {
  */
 export function createRecruitingDshTools(
   host: RecruitingHostPlugin,
-  dshTools: DshToolsModuleLike
+  dshTools: DshToolsModuleLike,
+  options?: {
+    resolveSessionGuardFlags?: (
+      sessionId: string | null,
+      exec: unknown
+    ) => {
+      isDingTalkHmSession?: boolean
+      isAutomatedTurn?: boolean
+      automatedTurnSource?: string | null
+    }
+  }
 ): DshToolDefinition[] {
   const specs = buildRecruitingDshToolSpecs(host, dshTools.ToolArgsError)
   return specs.map((spec) => {
@@ -8231,13 +8417,51 @@ export function createRecruitingDshTools(
     return dshTools.defineTool({
       ...spec,
       execute: async (args, exec) => {
-        const hmDecision = evaluateDingTalkHmToolGuard(spec.name, hasDingTalkHmSessionMarker(exec))
+        const sessionId = extractSessionIdFromExec(exec)
+        const sessionFlags = options?.resolveSessionGuardFlags?.(sessionId, exec)
+        const isHm = sessionFlags?.isDingTalkHmSession === true || hasDingTalkHmSessionMarker(exec)
+        const hmDecision = evaluateDingTalkHmToolGuard(spec.name, isHm)
         if (!hmDecision.allowed) {
           const err = new Error(hmDecision.reason) as Error & { code?: string }
           err.code = hmDecision.code
           throw err
         }
-        const sessionId = extractSessionIdFromExec(exec)
+        if (spec.name === CLEAR_DEAD_LOCK_TOOL_NAME) {
+          const domainResolver = host.commissionRuntimeManager.getDomainResolver()
+          const resolvedBot = sessionId ? domainResolver.resolveBotForSession(sessionId) : null
+          const ticketOrigin = domainResolver.inspectSessionTicketOrigin(sessionId)
+          const callerDomain = domainResolver.resolveSessionDomain(sessionId)
+          const callerBotHandle =
+            extractCallerBotHandleFromExec(exec) ??
+            (resolvedBot?.handle
+              ? String(resolvedBot.handle).replace(/^@+/, '').toLowerCase()
+              : null) ??
+            ticketOrigin.botHandle
+          const autoSrc =
+            sessionFlags?.automatedTurnSource ??
+            detectAutomatedTurnSource(exec) ??
+            (ticketOrigin.isScheduleOriginated
+              ? `ticket:${ticketOrigin.via ?? ticketOrigin.requesterKind ?? 'schedule'}`
+              : null)
+          const clearDecision = evaluateClearDeadLockAccessGuard({
+            toolName: spec.name,
+            args,
+            callerBotHandle,
+            callerDomain,
+            isDispatcherSession: domainResolver.isDispatcherSession(sessionId),
+            isDingTalkHmSession: isHm,
+            isAutomatedTurn: sessionFlags?.isAutomatedTurn === true || autoSrc !== null,
+            automatedTurnSource: autoSrc,
+            isTicketSession: ticketOrigin.isTicketSession,
+            isScheduleOriginatedTicket: ticketOrigin.isScheduleOriginated,
+            validateArgs: true
+          })
+          if (!clearDecision.allowed) {
+            const err = new Error(clearDecision.reason) as Error & { code?: string }
+            err.code = clearDecision.code
+            throw err
+          }
+        }
         const argPlat =
           typeof args.platform === 'string' &&
           (args.platform === 'liepin' ||
@@ -8322,6 +8546,7 @@ export async function apply(
   let activeAgents: DshAgentsServiceLike | null = null
   let activeSessionController: DshSessionControllerLike | null = null
   const activeDingTalkHmSessions = new Set<string>()
+  const activeAutomatedTurnsBySession = new Map<string, string>()
   const scopedPromptRefreshers = new Map<string, () => void>()
 
   const host = createRecruitingHostPlugin({
@@ -8484,7 +8709,23 @@ export async function apply(
     ? { module: config.dshToolsModule, source: 'dsh-tools' as const }
     : await resolveDshToolsModule()
 
-  const dshTools = createRecruitingDshTools(host, resolvedTools.module)
+  const dshTools = createRecruitingDshTools(host, resolvedTools.module, {
+    resolveSessionGuardFlags: (sessionId, exec) => {
+      const isDingTalkHmSession =
+        (sessionId ? activeDingTalkHmSessions.has(sessionId) : activeDingTalkHmSessions.has('__default__')) ||
+        hasDingTalkHmSessionMarker(exec)
+      const directAutoSource = detectAutomatedTurnSource(exec)
+      const trackedAutoSource = sessionId
+        ? activeAutomatedTurnsBySession.get(sessionId) ?? null
+        : activeAutomatedTurnsBySession.get('__default__') ?? null
+      const automatedTurnSource = directAutoSource ?? trackedAutoSource
+      return {
+        isDingTalkHmSession,
+        isAutomatedTurn: automatedTurnSource !== null,
+        automatedTurnSource
+      }
+    }
+  })
 
   // 1. Register all 10 recruiting tools into DSH Tool Registry (auto-disposed with ctx lifecycle)
   for (const tool of dshTools) {
@@ -8498,6 +8739,56 @@ export async function apply(
     if (sessionId && activeDingTalkHmSessions.has(sessionId)) return true
     if (!sessionId && activeDingTalkHmSessions.has('__default__')) return true
     return hasDingTalkHmSessionMarker(exec)
+  }
+
+  const resolveAutomatedTurnSourceForExec = (
+    exec: DshToolExecution,
+    sessionId: string | null
+  ): string | null => {
+    const directSource = detectAutomatedTurnSource(exec)
+    if (directSource) return directSource
+    if (sessionId && activeAutomatedTurnsBySession.has(sessionId)) {
+      return activeAutomatedTurnsBySession.get(sessionId) ?? 'scheduled_turn'
+    }
+    if (!sessionId && activeAutomatedTurnsBySession.has('__default__')) {
+      return activeAutomatedTurnsBySession.get('__default__') ?? 'scheduled_turn'
+    }
+    return null
+  }
+
+  const evaluateDeadLockGuardForExec = (
+    exec: DshToolExecution,
+    argObj: Record<string, unknown> | undefined,
+    sessionId: string | null
+  ) => {
+    if (exec.name.trim() !== CLEAR_DEAD_LOCK_TOOL_NAME) {
+      return { allowed: true as const }
+    }
+    const resolvedBot = sessionId ? domainResolver.resolveBotForSession(sessionId) : null
+    const ticketOrigin = domainResolver.inspectSessionTicketOrigin(sessionId)
+    const callerDomain = domainResolver.resolveSessionDomain(sessionId)
+    const callerBotHandle =
+      extractCallerBotHandleFromExec(exec) ??
+      (resolvedBot?.handle ? String(resolvedBot.handle).replace(/^@+/, '').toLowerCase() : null) ??
+      ticketOrigin.botHandle
+    const automatedTurnSource = resolveAutomatedTurnSourceForExec(exec, sessionId)
+    return evaluateClearDeadLockAccessGuard({
+      toolName: exec.name,
+      args: argObj,
+      callerBotHandle,
+      callerDomain,
+      isDispatcherSession: domainResolver.isDispatcherSession(sessionId),
+      isDingTalkHmSession: isActiveDingTalkHmExec(exec, sessionId),
+      isAutomatedTurn: automatedTurnSource !== null,
+      automatedTurnSource:
+        automatedTurnSource ??
+        (ticketOrigin.isScheduleOriginated
+          ? `ticket:${ticketOrigin.via ?? ticketOrigin.requesterKind ?? 'schedule'}`
+          : null),
+      isTicketSession: ticketOrigin.isTicketSession,
+      isScheduleOriginatedTicket: ticketOrigin.isScheduleOriginated,
+      validateArgs: true
+    })
   }
 
   ctx.effect(
@@ -8540,6 +8831,19 @@ export async function apply(
               name: 'CommissionIsolationError',
               code: 'COMMISSION_RECRUITING_TOOL_FORBIDDEN',
               reason
+            }
+          }
+        }
+
+        // Item #339 monotonic hard gate: `@zp` ONLY, HR direct turn ONLY (zero schedule/background), confirmedByUser + reason
+        const deadLockGuardDecision = evaluateDeadLockGuardForExec(exec, argObj, execSessionId)
+        if (!deadLockGuardDecision.allowed) {
+          return {
+            reason: deadLockGuardDecision.reason,
+            info: {
+              name: 'RecruitingPolicyError',
+              code: deadLockGuardDecision.code,
+              reason: deadLockGuardDecision.reason
             }
           }
         }
@@ -8800,6 +9104,24 @@ export async function apply(
                 name: 'RecruitingPolicyError',
                 code: hmGuardDecision.code,
                 reason: hmGuardDecision.reason
+              }
+            }
+          }
+
+          // Item #339 Cordis pre-execute hard gate for `recruit_channel_clear_dead_lock`
+          const deadLockPreDecision = evaluateDeadLockGuardForExec(
+            exec,
+            argObj,
+            execSessionIdForGuard
+          )
+          if (!deadLockPreDecision.allowed) {
+            return {
+              kind: 'deny',
+              reason: deadLockPreDecision.reason,
+              info: {
+                name: 'RecruitingPolicyError',
+                code: deadLockPreDecision.code,
+                reason: deadLockPreDecision.reason
               }
             }
           }
@@ -9344,6 +9666,17 @@ export async function apply(
             scopedPromptRefreshers.get(sessionId)?.()
           }
         }
+        const automatedEventSource = detectAutomatedTurnSource(listenerArgs)
+        if (eventType === 'turn/start') {
+          if (automatedEventSource) {
+            activeAutomatedTurnsBySession.set(hmKey, automatedEventSource)
+          } else {
+            // Fresh direct human turn clears any stale automated-turn marker from a previous turn
+            activeAutomatedTurnsBySession.delete(hmKey)
+          }
+        } else if (automatedEventSource) {
+          activeAutomatedTurnsBySession.set(hmKey, automatedEventSource)
+        }
         // Sales Commission sessions live in an isolated domain: NEVER lock HR's recruiting browsers
         // or pollute recruiting capture batches when the HR talks to the Commission Bot.
         if (sessionId && domainResolver.isCommissionSession(sessionId)) {
@@ -9375,12 +9708,14 @@ export async function apply(
           const hadTrackedTurns = activeSessionTurns.size > 0
           if (sessionId) {
             const hadHm = activeDingTalkHmSessions.delete(sessionId)
+            activeAutomatedTurnsBySession.delete(sessionId)
             if (hadHm) {
               scopedPromptRefreshers.get(sessionId)?.()
             }
             const deletedExact = activeSessionTurns.delete(sessionId)
             if (!deletedExact) {
               activeSessionTurns.delete('__default__')
+              activeAutomatedTurnsBySession.delete('__default__')
             }
             host.coordinator.releaseAllPlatformTasksForSession(sessionId)
             for (const [cid, entry] of activeChannelCalls.entries()) {
@@ -9392,6 +9727,7 @@ export async function apply(
             host.captureBatchStore.endTurn(sessionId)
           } else {
             activeDingTalkHmSessions.clear()
+            activeAutomatedTurnsBySession.clear()
             activeSessionTurns.clear()
             host.coordinator.clearAllPlatformTasks()
             host.captureBatchStore.clearAllTurns()
@@ -9421,6 +9757,7 @@ export async function apply(
     const { sessionId } = extractSessionEventPayload(listenerArgs)
     if (sessionId) {
       activeDingTalkHmSessions.delete(sessionId)
+      activeAutomatedTurnsBySession.delete(sessionId)
       activeSessionTurns.delete(sessionId)
       host.coordinator.releaseAllPlatformTasksForSession(sessionId)
       for (const [cid, entry] of activeChannelCalls.entries()) {
@@ -9432,6 +9769,7 @@ export async function apply(
       host.captureBatchStore.endTurn(sessionId)
     } else {
       activeDingTalkHmSessions.clear()
+      activeAutomatedTurnsBySession.clear()
       activeSessionTurns.clear()
       host.coordinator.clearAllPlatformTasks()
       host.captureBatchStore.clearAllTurns()
@@ -9885,6 +10223,7 @@ export async function apply(
       activeShellIngestors.clear()
       activeSessionTurns.clear()
       activeDingTalkHmSessions.clear()
+      activeAutomatedTurnsBySession.clear()
       activeTurnSessionId = null
       host.captureBatchStore.clearAllTurns()
       for (const cleanup of [...activeSseCleanups]) {

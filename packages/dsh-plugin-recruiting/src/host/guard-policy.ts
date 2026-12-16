@@ -35,6 +35,8 @@ export function runWithPreExecuteGuardOptions<T>(
   return ambientPreExecuteGuardOptions.run(merged, fn)
 }
 
+export const CLEAR_DEAD_LOCK_TOOL_NAME = 'recruit_channel_clear_dead_lock' as const
+
 export const LOCAL_READONLY_TOOLS = new Set([
   'recruit_job_prompt_get',
   'recruit_liepin_cursors',
@@ -42,6 +44,202 @@ export const LOCAL_READONLY_TOOLS = new Set([
   'recruit_channel_accounts',
   'recruit_workbench_import_resumes'
 ])
+
+/**
+ * Controlled local offline write tools that perform ZERO platform network requests and
+ * MUST NOT acquire the online browser/cookie mutex (instead enforcing their own dedicated
+ * offline safety & role/schedule/PID/risk-hold hard gates).
+ */
+export const LOCAL_OFFLINE_CONTROLLED_TOOLS = new Set<string>([CLEAR_DEAD_LOCK_TOOL_NAME])
+
+const AUTOMATED_TURN_TEXT_MARKERS: readonly RegExp[] = [
+  /\[SCHEDULE\s+REMINDER\]/i,
+  /\[SCHEDULED(?:_TASK|_TURN)?\]/i,
+  /\[SCHEDULE_TRIGGER\]/i,
+  /\[CRON_TRIGGER\]/i,
+  /\[AUTO_TURN\]/i,
+  /\[WATCHDOG\]/i,
+  /\[BACKGROUND_TURN\]/i,
+  /\[URGENT_BLOCKER_ESCALATION\]/i,
+  /\bbots:report:recruiting-blocker-/i
+]
+
+const AUTOMATED_TURN_FIELD_VALUE_RE =
+  /^(?:schedule|scheduled|cron|timer|watchdog|background|auto|auto_turn|automation|system|ticket[-_]?from[-_]?schedule|followup[-_]?watchdog)$/i
+
+const AUTOMATED_TURN_TRIGGER_KEYS = new Set([
+  'trigger',
+  'turnTrigger',
+  'source',
+  'turnSource',
+  'turnOrigin',
+  'initiator',
+  'via',
+  'originVia',
+  'deliveryKind',
+  'runMode'
+])
+
+const AUTOMATED_TURN_BOOL_KEYS = new Set([
+  'isScheduled',
+  'isBackground',
+  'isAutomatedTurn',
+  'fromSchedule',
+  'automated'
+])
+
+const AUTOMATED_TURN_SKIP_KEYS = new Set(['signal', 'logger', 'ctx', 'arguments', 'args', 'input'])
+
+/**
+ * Bounded-depth runtime detector for scheduled / watchdog / background automated turn contexts.
+ * Deliberately skips `arguments`/`args`/`input` so HR's natural-language reason cannot false-trigger.
+ */
+export function detectAutomatedTurnSource(
+  value: unknown,
+  depth = 0,
+  seen: WeakSet<object> = new WeakSet()
+): string | null {
+  if (depth > 6 || value == null) return null
+  if (typeof value === 'string') {
+    for (const re of AUTOMATED_TURN_TEXT_MARKERS) {
+      if (re.test(value)) return value.match(re)?.[0] ?? 'automated_marker'
+    }
+    return null
+  }
+  if (typeof value !== 'object') return null
+  if (seen.has(value)) return null
+  seen.add(value)
+  if (Array.isArray(value)) {
+    for (const item of value) {
+      const hit = detectAutomatedTurnSource(item, depth + 1, seen)
+      if (hit) return hit
+    }
+    return null
+  }
+  const obj = value as Record<string, unknown>
+  for (const [key, val] of Object.entries(obj)) {
+    if (AUTOMATED_TURN_SKIP_KEYS.has(key)) continue
+    if (AUTOMATED_TURN_BOOL_KEYS.has(key) && val === true) {
+      return key
+    }
+    if (key === 'scheduleId' && typeof val === 'string' && val.trim().length > 0) {
+      return `scheduleId:${val.trim()}`
+    }
+    if (
+      key === 'messageId' &&
+      typeof val === 'string' &&
+      /^(?:bots:report:|schedule:|cron:|watchdog:)/i.test(val.trim())
+    ) {
+      return val.trim()
+    }
+    if (
+      AUTOMATED_TURN_TRIGGER_KEYS.has(key) &&
+      typeof val === 'string' &&
+      AUTOMATED_TURN_FIELD_VALUE_RE.test(val.trim())
+    ) {
+      return `${key}:${val.trim()}`
+    }
+    const nested = detectAutomatedTurnSource(val, depth + 1, seen)
+    if (nested) return nested
+  }
+  return null
+}
+
+export function hasAutomatedTurnMarker(value: unknown): boolean {
+  return detectAutomatedTurnSource(value) !== null
+}
+
+export interface ClearDeadLockAccessGuardInput {
+  toolName: string
+  args?: Record<string, unknown> | null
+  callerBotHandle?: string | null
+  callerDomain?: 'commission' | 'recruiting' | 'unknown'
+  isDispatcherSession?: boolean
+  isDingTalkHmSession?: boolean
+  isAutomatedTurn?: boolean
+  automatedTurnSource?: string | null
+  isTicketSession?: boolean
+  isScheduleOriginatedTicket?: boolean
+  validateArgs?: boolean
+}
+
+/**
+ * Item #339 Code-Level Hard Gates 1 & 2 for `recruit_channel_clear_dead_lock`:
+ * 1. External `[DINGTALK_HM_SESSION]` -> `EXTERNAL_SESSION_FORBIDDEN`
+ * 2. `@xs` / commission bot -> `COMMISSION_RECRUITING_TOOL_FORBIDDEN`
+ * 3. Scheduled / background / watchdog / ticket-from-schedule -> `SCHEDULE_CLEAR_LOCK_FORBIDDEN`
+ * 4. Non-`@zp` caller (specialist bot, ticket session, or unverified non-dispatcher) -> `ZP_ONLY_TOOL_FORBIDDEN`
+ * 5. Explicit `confirmedByUser: true` + `reason` (>=4 chars) required
+ */
+export function evaluateClearDeadLockAccessGuard(
+  input: ClearDeadLockAccessGuardInput
+): { allowed: true } | { allowed: false; code: string; reason: string } {
+  if (input.toolName.trim() !== CLEAR_DEAD_LOCK_TOOL_NAME) {
+    return { allowed: true }
+  }
+  if (input.isDingTalkHmSession === true) {
+    return {
+      allowed: false,
+      code: 'EXTERNAL_SESSION_FORBIDDEN',
+      reason:
+        '安全隔离红线：外部钉钉用人部门会话（[DINGTALK_HM_SESSION]）禁止调用离线清锁工具；仅限 HR 在内部对话中直接向招聘总控 @zp 发出指令。'
+    }
+  }
+  const cleanHandle = (input.callerBotHandle ?? '').trim().replace(/^@+/, '').toLowerCase()
+  if (input.callerDomain === 'commission' || cleanHandle === 'xs' || cleanHandle === 'commission') {
+    return {
+      allowed: false,
+      code: 'COMMISSION_RECRUITING_TOOL_FORBIDDEN',
+      reason:
+        '安全隔离红线：销售提成专员（@xs）禁止调用招聘离线清锁工具；该工具仅开放给招聘总控 @zp。'
+    }
+  }
+  if (input.isAutomatedTurn === true || input.isScheduleOriginatedTicket === true) {
+    const src = input.automatedTurnSource ? `（触发来源：${input.automatedTurnSource}）` : ''
+    return {
+      allowed: false,
+      code: 'SCHEDULE_CLEAR_LOCK_FORBIDDEN',
+      reason: `安全红线：定时任务、后台巡检或系统自动唤醒回合严禁自行清锁${src}；仅允许 HR 在本轮直接对话中明确回复指令后，由招聘总控 @zp 执行离线归档清锁。`
+    }
+  }
+  if (input.isTicketSession === true) {
+    return {
+      allowed: false,
+      code: 'ZP_ONLY_TOOL_FORBIDDEN',
+      reason:
+        '安全红线：离线清锁工具仅限招聘总控 @zp 在 HR 直接主会话中执行，严禁在子专员工单会话中调用。'
+    }
+  }
+  const isZp = input.isDispatcherSession === true || cleanHandle === 'zp'
+  if (!isZp) {
+    const who = cleanHandle ? `@${cleanHandle}` : '非招聘总控会话'
+    return {
+      allowed: false,
+      code: 'ZP_ONLY_TOOL_FORBIDDEN',
+      reason: `安全红线：离线清锁工具仅开放给招聘总控 @zp（当前调用方：${who}），各平台子专员严禁自行清锁。`
+    }
+  }
+  if (input.validateArgs !== false) {
+    if (input.args?.confirmedByUser !== true) {
+      return {
+        allowed: false,
+        code: 'USER_CONFIRMATION_REQUIRED',
+        reason:
+          '安全红线：调用离线清锁工具必须显式传入 confirmedByUser: true，确认已获 HR 本轮直接指令（不重发归档）。'
+      }
+    }
+    const reasonText = typeof input.args?.reason === 'string' ? input.args.reason.trim() : ''
+    if (reasonText.length < 4) {
+      return {
+        allowed: false,
+        code: 'STALE_LOCK_REASON_REQUIRED',
+        reason:
+          '安全红线：调用离线清锁工具必须提供不少于 4 个字符的 reason 说明（记录 HR 明确指令与结案依据）。'
+      }
+    }
+  }
+  return { allowed: true }
+}
 
 export const LIEPIN_READONLY_NETWORK_TOOLS = new Set([
   'recruit_liepin_whoami',
@@ -561,7 +759,7 @@ export function detectChannelMutexPlatform(
   args?: Record<string, unknown> | unknown
 ): PlatformId | null {
   const clean = (toolName || '').trim()
-  if (LOCAL_READONLY_TOOLS.has(clean)) {
+  if (LOCAL_READONLY_TOOLS.has(clean) || LOCAL_OFFLINE_CONTROLLED_TOOLS.has(clean)) {
     return null
   }
   const argObj =
@@ -1221,13 +1419,18 @@ export async function evaluatePreExecuteGuard(
 
   if (
     LOCAL_READONLY_TOOLS.has(cleanToolName) ||
+    LOCAL_OFFLINE_CONTROLLED_TOOLS.has(cleanToolName) ||
     (cleanToolName === 'recruit_channel_search' && args?.schemaOnly === true) ||
     (cleanToolName === 'recruit_channel_conversations' && args?.action === 'schema')
   ) {
     return {
       allowed: true,
-      code: 'ALLOWED_LOCAL_READONLY',
-      reason: '本地零网络只读工具，无需获取招聘渠道互斥锁。',
+      code: LOCAL_OFFLINE_CONTROLLED_TOOLS.has(cleanToolName)
+        ? 'ALLOWED_LOCAL_OFFLINE_CONTROLLED'
+        : 'ALLOWED_LOCAL_READONLY',
+      reason: LOCAL_OFFLINE_CONTROLLED_TOOLS.has(cleanToolName)
+        ? '本地零网络受控离线工具，跳过在线浏览器互斥锁，执行独立四重硬门禁。'
+        : '本地零网络只读工具，无需获取招聘渠道互斥锁。',
       acquiredLock: false
     }
   }

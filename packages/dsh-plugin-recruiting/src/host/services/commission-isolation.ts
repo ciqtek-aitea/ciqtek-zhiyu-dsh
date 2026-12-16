@@ -22,7 +22,7 @@ export const RECRUITING_BOT_HANDLES = new Set([
 ])
 
 /**
- * Exhaustive list of all 48 `recruit_*` tools exposed by `@ciqtek/dsh-plugin-recruiting`.
+ * Exhaustive list of all 49 `recruit_*` tools exposed by `@ciqtek/dsh-plugin-recruiting`.
  * Used to populate `bot.tools.deny` on Commission Bot(s) so `@kadaliao/dsh-bots` natively
  * enforces tool isolation per session via `actx.tools.restrict({ deny })`.
  */
@@ -56,6 +56,7 @@ export const ALL_RECRUITING_TOOL_NAMES: readonly string[] = [
   'recruit_channel_send',
   'recruit_channel_greet',
   'recruit_channel_mark_read',
+  'recruit_channel_clear_dead_lock',
   'recruit_cli_update',
   'recruit_beisen_list_actions',
   'recruit_beisen_describe',
@@ -335,6 +336,59 @@ export class BotsDomainResolver {
   isDispatcherSession(sessionId: string | null | undefined): boolean {
     const bot = this.resolveBotForSession(sessionId)
     return isDispatcherBotRecord(bot)
+  }
+
+  /**
+   * Inspects `tickets.json` to determine whether `sessionId` is a worker/ticket session
+   * and whether that ticket originated from a scheduled/automated trigger.
+   */
+  inspectSessionTicketOrigin(sessionId: string | null | undefined): {
+    isTicketSession: boolean
+    isScheduleOriginated: boolean
+    via: string | null
+    requesterKind: string | null
+    botHandle: string | null
+  } {
+    const none = {
+      isTicketSession: false,
+      isScheduleOriginated: false,
+      via: null,
+      requesterKind: null,
+      botHandle: null
+    }
+    if (!sessionId) return none
+    const ticketsDoc = this.readJsonCached<unknown>('tickets.json')
+    const ticketItems = extractArrayItems(ticketsDoc, 'tickets')
+    for (const item of ticketItems) {
+      if (item.sessionId !== sessionId) continue
+      const originObj =
+        item.origin && typeof item.origin === 'object' && !Array.isArray(item.origin)
+          ? (item.origin as Record<string, unknown>)
+          : null
+      const requesterObj =
+        item.requester && typeof item.requester === 'object' && !Array.isArray(item.requester)
+          ? (item.requester as Record<string, unknown>)
+          : null
+      const via = typeof originObj?.via === 'string' ? originObj.via.trim() : null
+      const requesterKind =
+        typeof requesterObj?.kind === 'string' ? requesterObj.kind.trim() : null
+      const scheduleRe = /^(?:schedule|scheduled|cron|timer|watchdog|background|auto|automation)$/i
+      const isScheduleOriginated = Boolean(
+        (via && scheduleRe.test(via)) ||
+          (requesterKind && scheduleRe.test(requesterKind)) ||
+          item.fromSchedule === true ||
+          (typeof item.scheduleId === 'string' && item.scheduleId.trim().length > 0)
+      )
+      const bot = typeof item.botId === 'string' ? this.findBotById(item.botId) : null
+      return {
+        isTicketSession: true,
+        isScheduleOriginated,
+        via,
+        requesterKind,
+        botHandle: bot?.handle ? String(bot.handle).replace(/^@+/, '').toLowerCase() : null
+      }
+    }
+    return none
   }
 
   resolveTargetDomain(rawTarget: string | null | undefined): BotBusinessDomain {

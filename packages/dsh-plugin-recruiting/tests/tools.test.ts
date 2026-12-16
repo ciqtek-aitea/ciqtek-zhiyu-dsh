@@ -106,6 +106,7 @@ describe('DSH Recruiting Tools (10 standard read-only/save tools)', () => {
       'recruit_channel_send',
       'recruit_channel_greet',
       'recruit_channel_mark_read',
+      'recruit_channel_clear_dead_lock',
       'recruit_zhiyu_reviewers',
       'recruit_zhiyu_push',
       'recruit_calibration_list',

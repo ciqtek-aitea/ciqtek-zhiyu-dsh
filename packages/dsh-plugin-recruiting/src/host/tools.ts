@@ -36,6 +36,8 @@ import {
 } from '../shared/types.js'
 import { enforceRoundGrounding } from './grounding.js'
 import {
+  CLEAR_DEAD_LOCK_TOOL_NAME,
+  evaluateClearDeadLockAccessGuard,
   evaluatePreExecuteGuard,
   executeWithPreExecuteGuard,
   extractPlatformGreetExecuteTarget,
@@ -44,6 +46,7 @@ import {
   runWithPreExecuteGuardOptions,
   type EvaluatePreExecuteGuardOptions
 } from './guard-policy.js'
+import type { BotsDomainResolver } from './services/commission-isolation.js'
 import {
   resolveChannelAccount,
   type AccountResolverCandidateSummary,
@@ -172,6 +175,7 @@ export interface RecruitingToolsDependencies {
   cliRunner: NodeCliRunner
   coordinator: ChannelSessionCoordinator
   configStore: ConfigStore
+  domainResolver?: BotsDomainResolver
   talentPoolStore?: TalentPoolStore
   captureBatchStore?: CaptureBatchStore
   jobPromptStore?: JobPromptStore
@@ -903,11 +907,31 @@ export interface SaveReviewToolResult {
   progressBanner?: string
 }
 
+export const channelClearDeadLockInputSchema = z.object({
+  platform: platformIdSchema,
+  account: optionalAccountField,
+  slotId: optionalAccountField,
+  requestId: z.string().trim().min(1).max(120).optional(),
+  disposition: z
+    .enum(['auto_from_audit', 'confirmed_sent', 'confirmed_not_sent', 'abandoned_no_retry'])
+    .optional(),
+  confirmedByUser: z.boolean(),
+  reason: z.string().trim().min(1).max(500)
+})
+
 export interface InvokeToolOptions extends EvaluatePreExecuteGuardOptions {
   /** Optional outer AbortSignal (e.g. from DSH tool execution context) propagated to NodeCliRunner. */
   signal?: AbortSignal
   /** Explicit flag marking external DingTalk HM / commission sessions that must never trigger auto-push. */
   forbiddenAutoPushSession?: boolean
+  /** Optional explicit caller bot handle (e.g. 'zp' | 'zhilian' | 'xs') for role-gated tools. */
+  callerBotHandle?: string | null
+  /** Explicit flag when invoked inside `[DINGTALK_HM_SESSION]`. */
+  isDingTalkHmSession?: boolean
+  /** Explicit flag when invoked inside a scheduled / watchdog / background automated turn. */
+  isAutomatedTurn?: boolean
+  /** Optional description of the automated turn trigger source. */
+  automatedTurnSource?: string | null
 }
 
 const ambientInvokeToolOptions = new AsyncLocalStorage<InvokeToolOptions>()
@@ -1699,8 +1723,15 @@ async function resolvePostDownloadResumeHydrationRoute(params: {
 export function createRecruitingToolRegistry(
   deps: RecruitingToolsDependencies
 ): RecruitingToolRegistry {
-  const { cliRunner, coordinator, configStore, talentPoolStore, captureBatchStore, zhiyuClient } =
-    deps
+  const {
+    cliRunner,
+    coordinator,
+    configStore,
+    domainResolver,
+    talentPoolStore,
+    captureBatchStore,
+    zhiyuClient
+  } = deps
 
   // Item #251 + Item #332: Zhilian official PDF export state (strictly on-demand / candidate-replied / download;
   // NEVER auto-triggered on cold greet; daily cap lowered to 15/day and persisted to disk so DSH restarts never reset it)
@@ -5497,6 +5528,68 @@ export function createRecruitingToolRegistry(
     }
   }
 
+  const channelClearDeadLockTool: RecruitingToolDefinition<
+    z.infer<typeof channelClearDeadLockInputSchema>
+  > = {
+    name: CLEAR_DEAD_LOCK_TOOL_NAME,
+    description:
+      '【仅限招聘总控 @zp · 离线零网络死进程写锁清理工具】在 HR 本轮直接对话明确指令（如「清掉」「按不重发归档」）后，对四平台（boss / zhilian / liepin / 51job）指定账号执行受控离线归档清锁：强制校验 ① 仅 @zp 可用（子专员/@xs/外部钉钉会话硬拒）；② 定时任务/后台巡检/自动唤醒硬拒；③ 仅清死进程写锁（活跃 PID 硬拒、严禁触碰 platform-stop.json 风控锁）；④ 先留存 chmod 700 备份、0 网络请求、永不重发，按本地审计流水或 HR 确认结案为 confirmed_sent / confirmed_not_sent / abandoned_no_retry。',
+    readOnly: false,
+    inputSchema: channelClearDeadLockInputSchema,
+    execute: async (input) => {
+      const ambient = ambientInvokeToolOptions.getStore()
+      const sessionId = ambient?.sessionId ?? null
+      const resolvedBot = sessionId ? domainResolver?.resolveBotForSession(sessionId) ?? null : null
+      const ticketOrigin = sessionId
+        ? domainResolver?.inspectSessionTicketOrigin(sessionId) ?? null
+        : null
+      const callerDomain = sessionId
+        ? domainResolver?.resolveSessionDomain(sessionId) ?? 'unknown'
+        : 'unknown'
+      const isDispatcherSession = Boolean(
+        sessionId && domainResolver?.isDispatcherSession(sessionId)
+      )
+      const effectiveHandle =
+        ambient?.callerBotHandle ??
+        (resolvedBot?.handle ? String(resolvedBot.handle).replace(/^@+/, '').toLowerCase() : null) ??
+        ticketOrigin?.botHandle ??
+        null
+
+      const accessDecision = evaluateClearDeadLockAccessGuard({
+        toolName: CLEAR_DEAD_LOCK_TOOL_NAME,
+        args: input as unknown as Record<string, unknown>,
+        callerBotHandle: effectiveHandle,
+        callerDomain,
+        isDispatcherSession,
+        isDingTalkHmSession: ambient?.isDingTalkHmSession === true,
+        isAutomatedTurn: ambient?.isAutomatedTurn === true,
+        automatedTurnSource:
+          ambient?.automatedTurnSource ??
+          (ticketOrigin?.isScheduleOriginated
+            ? `ticket:${ticketOrigin.via ?? ticketOrigin.requesterKind ?? 'schedule'}`
+            : null),
+        isTicketSession: ticketOrigin?.isTicketSession === true,
+        isScheduleOriginatedTicket: ticketOrigin?.isScheduleOriginated === true,
+        validateArgs: true
+      })
+      if (!accessDecision.allowed) {
+        const err = new Error(accessDecision.reason) as Error & { code?: string }
+        err.code = accessDecision.code
+        throw err
+      }
+
+      return coordinator.clearDeadWriteLockOffline(input.platform, {
+        account: input.account,
+        slotId: input.slotId,
+        requestId: input.requestId,
+        disposition: input.disposition,
+        confirmedByUser: input.confirmedByUser,
+        reason: input.reason,
+        caller: '@zp'
+      })
+    }
+  }
+
   const tools = [
     whoamiTool,
     jobsTool,
@@ -5527,6 +5620,7 @@ export function createRecruitingToolRegistry(
     channelSendTool,
     channelGreetTool,
     channelMarkReadTool,
+    channelClearDeadLockTool,
     zhiyuReviewersTool,
     zhiyuPushTool,
     calibrationListTool,
