@@ -1899,6 +1899,21 @@ export class SpecialistBlockerWatcher {
   }
 
   /**
+   * Resolves any active blocker alerts bound to a specific ticket ID (e.g. after `@zp` stops/closes stale blocked tickets).
+   */
+  resolveAlertsByTicketId(ticketId: string): number {
+    const cleanId = ticketId.trim()
+    if (!cleanId) return 0
+    let before = 0
+    for (const item of this.activeAlerts.values()) {
+      if (!item.resolvedAt && item.ticketId === cleanId) before += 1
+    }
+    if (before === 0) return 0
+    this.resolveAlertsMatching((a) => a.ticketId === cleanId)
+    return before
+  }
+
+  /**
    * Notifies the watcher that a platform stop or lock was manually cleared by HR (e.g. via HTTP clear-stop).
    */
   markPlatformRecovered(platform: PlatformId, accountSlotId?: string | null): void {

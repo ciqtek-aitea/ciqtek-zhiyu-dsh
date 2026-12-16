@@ -423,7 +423,7 @@ describe('Item #332: Zhilian P0+P1 Anti-Ban Hardening, Solicitation Guard, Hando
     }
   })
 
-  it('3. Deliverable 2b: Cordis pre-execute denies solicitation & >140 send BEFORE lock; presets, manuals & @xs 49/49 deny parity intact', async () => {
+  it('3. Deliverable 2b: Cordis pre-execute denies solicitation & >140 send BEFORE lock; presets, manuals & @xs 55/55 deny parity intact', async () => {
     const tmpDir = await makeTempDir('item-332-cordis-')
     const listeners = new Map<string, Array<(...args: unknown[]) => unknown>>()
     const disposers: Array<() => void> = []
@@ -527,8 +527,8 @@ describe('Item #332: Zhilian P0+P1 Anti-Ban Hardening, Solicitation Guard, Hando
     const registeredToolNames = buildRecruitingDshToolSpecs({} as never, {} as never, {} as never).map(
       (t) => t.name
     )
-    expect(registeredToolNames).toHaveLength(49)
-    expect(ALL_RECRUITING_TOOL_NAMES).toHaveLength(49)
+    expect(registeredToolNames).toHaveLength(55)
+    expect(ALL_RECRUITING_TOOL_NAMES).toHaveLength(55)
     expect(new Set(ALL_RECRUITING_TOOL_NAMES)).toEqual(new Set(registeredToolNames))
   })
 

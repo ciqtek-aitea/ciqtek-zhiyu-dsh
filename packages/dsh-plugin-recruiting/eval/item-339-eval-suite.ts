@@ -94,7 +94,7 @@ export async function runItem339GoldenEvalSuite(): Promise<Item339EvalReport> {
   cases.push(
     await runCase(
       'E-339-01',
-      '@zp 专属离线清死进程写锁四重硬门禁（Zhilian req_de5044e9 200/200 归档 + 定时/专员/HM/活PID/风控锁硬拒 + @xs 49/49）',
+      '@zp 专属离线清死进程写锁四重硬门禁（Zhilian req_de5044e9 200/200 归档 + 定时/专员/HM/活PID/风控锁硬拒 + @xs 55/55）',
       async () =>
         withTempDir(async (dir) => {
           const skillsDir = await createFakeSkillsDir(dir)
@@ -188,8 +188,8 @@ export async function runItem339GoldenEvalSuite(): Promise<Item339EvalReport> {
             isPidAlive: () => false
           })
 
-          assert(registeredTools.size === 49, `expected 49 registered tools, got ${registeredTools.size}`)
-          assert(ALL_RECRUITING_TOOL_NAMES.length === 49, `expected 49 ALL_RECRUITING_TOOL_NAMES`)
+          assert(registeredTools.size === 55, `expected 55 registered tools, got ${registeredTools.size}`)
+          assert(ALL_RECRUITING_TOOL_NAMES.length === 55, `expected 55 ALL_RECRUITING_TOOL_NAMES`)
           assert(ALL_RECRUITING_TOOL_NAMES.includes(CLEAR_DEAD_LOCK_TOOL_NAME), 'missing clear_dead_lock in deny list')
 
           const validArgs = {
@@ -298,7 +298,7 @@ export async function runItem339GoldenEvalSuite(): Promise<Item339EvalReport> {
           )
           host.dispose()
 
-          return '四重硬门禁全通过（@zp 离线归档 Zhilian req_de5044e9 200/200 + chmod 700 备份 + 0 网络；定时/专员/@xs/HM/活PID/风控锁 100% 硬拒，49/49 齐备）'
+          return '四重硬门禁全通过（@zp 离线归档 Zhilian req_de5044e9 200/200 + chmod 700 备份 + 0 网络；定时/专员/@xs/HM/活PID/风控锁 100% 硬拒，55/55 齐备）'
         })
     )
   )

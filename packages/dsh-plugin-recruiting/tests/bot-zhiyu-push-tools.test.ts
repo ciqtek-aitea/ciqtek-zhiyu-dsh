@@ -810,7 +810,7 @@ describe('Bot controlled direct push to Zhiyu (Mode B, Item #117)', () => {
     })
 
     try {
-      expect(harness.registeredTools.size).toBe(49)
+      expect(harness.registeredTools.size).toBe(55)
       expect(harness.registeredTools.has('recruit_zhiyu_reviewers')).toBe(true)
       expect(harness.registeredTools.has('recruit_zhiyu_push')).toBe(true)
 
@@ -932,7 +932,7 @@ describe('Bot controlled direct push to Zhiyu (Mode B, Item #117)', () => {
     expect(ALL_RECRUITING_TOOL_NAMES).toContain('recruit_calibration_list')
     expect(ALL_RECRUITING_TOOL_NAMES).toContain('recruit_calibration_get')
     expect(ALL_RECRUITING_TOOL_NAMES).toContain('recruit_channel_accept_attachment')
-    expect(ALL_RECRUITING_TOOL_NAMES).toHaveLength(49)
+    expect(ALL_RECRUITING_TOOL_NAMES).toHaveLength(55)
 
     // System prompt documents Mode B controlled push & new native tools
     expect(RECRUITING_SYSTEM_PROMPT).toContain('recruit_zhiyu_reviewers')
@@ -956,7 +956,7 @@ describe('Bot controlled direct push to Zhiyu (Mode B, Item #117)', () => {
 
     try {
       const ensured = await mgr.ensureCommissionBot()
-      expect(ensured.deniedToolCount).toBe(49)
+      expect(ensured.deniedToolCount).toBe(55)
       const botsDoc = JSON.parse(
         await fs.readFile(path.join(botsDir, 'bots.json'), 'utf8')
       ) as { bots: Array<{ handle?: string; tools?: { deny?: string[] } }> }
@@ -966,7 +966,7 @@ describe('Bot controlled direct push to Zhiyu (Mode B, Item #117)', () => {
       expect(commBot?.tools?.deny).toContain('recruit_calibration_list')
       expect(commBot?.tools?.deny).toContain('recruit_calibration_get')
       expect(commBot?.tools?.deny).toContain('recruit_channel_accept_attachment')
-      expect(commBot?.tools?.deny).toHaveLength(49)
+      expect(commBot?.tools?.deny).toHaveLength(55)
     } finally {
       mgr.dispose()
     }

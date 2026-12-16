@@ -120,7 +120,13 @@ describe('DSH Cordis Host & Client Adapter', () => {
       'recruit_zhiyu_push',
       'recruit_calibration_list',
       'recruit_calibration_get',
-      'recruit_channel_clear_dead_lock'
+      'recruit_channel_clear_dead_lock',
+      'recruit_channel_handover_control',
+      'recruit_ops_control',
+      'recruit_local_ledger_summary',
+      'recruit_local_candidate_lookup',
+      'recruit_calibration_manage',
+      'recruit_zhiyu_query'
     ])
 
     for (const spec of specs) {
@@ -141,7 +147,10 @@ describe('DSH Cordis Host & Client Adapter', () => {
         spec.name === 'recruit_beisen_interview_summary' ||
         spec.name === 'recruit_zhiyu_reviewers' ||
         spec.name === 'recruit_calibration_list' ||
-        spec.name === 'recruit_calibration_get'
+        spec.name === 'recruit_calibration_get' ||
+        spec.name === 'recruit_local_ledger_summary' ||
+        spec.name === 'recruit_local_candidate_lookup' ||
+        spec.name === 'recruit_zhiyu_query'
       ) {
         expect(spec.isConcurrencySafe?.()).toBe(true)
       } else {
@@ -170,7 +179,7 @@ describe('DSH Cordis Host & Client Adapter', () => {
     expect(attachmentsSpec?.description).not.toContain('attachment-info')
 
     const compiled = createRecruitingDshTools(host, fallbackTools)
-    expect(compiled).toHaveLength(49)
+    expect(compiled).toHaveLength(55)
     for (const tool of compiled) {
       expect(tool.output.schema).toHaveProperty('additionalProperties', false)
       const blocks = tool.output.render({}, { ok: true, roundId: 'r1', candidateCount: 0, filePath: '/tmp/x', grounding: {}, hasPrompt: false, matched: null, items: [], count: 0, platform: 'zhilian', batchId: null, importedCount: 0, skippedCount: 0, uids: [] })
@@ -383,7 +392,7 @@ describe('DSH Cordis Host & Client Adapter', () => {
       turnLockFallbackMs: 120
     })
 
-    expect(registeredTools.size).toBe(49)
+    expect(registeredTools.size).toBe(55)
     expect(guards).toHaveLength(1)
     expect(webRoutes).toHaveLength(1)
     expect(webRoutes[0]?.path).toBe('/api/recruiting')

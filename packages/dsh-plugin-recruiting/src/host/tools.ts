@@ -36,7 +36,14 @@ import {
 } from '../shared/types.js'
 import { enforceRoundGrounding } from './grounding.js'
 import {
+  CALIBRATION_MANAGE_TOOL_NAME,
+  CHANNEL_HANDOVER_CONTROL_TOOL_NAME,
   CLEAR_DEAD_LOCK_TOOL_NAME,
+  LOCAL_CANDIDATE_LOOKUP_TOOL_NAME,
+  LOCAL_LEDGER_SUMMARY_TOOL_NAME,
+  OPS_CONTROL_TOOL_NAME,
+  ZHIYU_QUERY_TOOL_NAME,
+  evaluateChiefOfStaffToolGuard,
   evaluateClearDeadLockAccessGuard,
   evaluatePreExecuteGuard,
   executeWithPreExecuteGuard,
@@ -47,6 +54,11 @@ import {
   type EvaluatePreExecuteGuardOptions
 } from './guard-policy.js'
 import type { BotsDomainResolver } from './services/commission-isolation.js'
+import { CalibrationManageService } from './services/calibration-manage-service.js'
+import { LocalLedgerAggregator } from './services/local-ledger-aggregator.js'
+import { inspectSlotLocksAndIntents, inspectSlotRiskHold } from './services/lock-inspector.js'
+import type { SpecialistBlockerWatcher } from './services/specialist-blocker-watcher.js'
+import { ZhiyuQueryService } from './services/zhiyu-query-service.js'
 import {
   resolveChannelAccount,
   type AccountResolverCandidateSummary,
@@ -184,6 +196,10 @@ export interface RecruitingToolsDependencies {
   autoZhiyuPushService?: AutoZhiyuPushService
   roundProgressTracker?: RoundProgressTracker
   roundHygieneSupervisor?: RoundHygieneSupervisor
+  blockerWatcher?: SpecialistBlockerWatcher
+  localLedgerAggregator?: LocalLedgerAggregator
+  calibrationManageService?: CalibrationManageService
+  zhiyuQueryService?: ZhiyuQueryService
 }
 
 const optionalAccountField = z.string().trim().min(1).max(80).optional()
@@ -917,6 +933,142 @@ export const channelClearDeadLockInputSchema = z.object({
     .optional(),
   confirmedByUser: z.boolean(),
   reason: z.string().trim().min(1).max(500)
+})
+
+export const channelHandoverControlInputSchema = z.object({
+  action: z.enum(['status', 'takeover_human', 'release_to_ai']),
+  platform: platformIdSchema.optional(),
+  account: optionalAccountField,
+  reason: z.string().trim().max(200).optional()
+})
+
+export const opsControlInputSchema = z.object({
+  action: z.enum([
+    'overview',
+    'pause_schedule',
+    'resume_schedule',
+    'run_schedule_now',
+    'stop_ticket',
+    'close_ticket'
+  ]),
+  platform: z.enum(['boss', 'zhilian', 'liepin', '51job', 'beisen']).optional(),
+  scheduleId: z.string().trim().min(1).max(160).optional(),
+  ticketIds: z.array(z.string().trim().min(1).max(120)).max(20).optional(),
+  staleBlockedOnly: z.boolean().optional(),
+  minAgeMinutes: z.number().int().min(1).max(10_080).optional(),
+  confirmedByUser: z.boolean().optional(),
+  reason: z.string().trim().max(200).optional()
+})
+
+export const localLedgerSummaryInputSchema = z.object({
+  range: z.enum(['today', 'yesterday', 'last_7_days', 'custom']).optional(),
+  from: z
+    .string()
+    .trim()
+    .regex(/^\d{4}-\d{2}-\d{2}$/)
+    .optional(),
+  to: z
+    .string()
+    .trim()
+    .regex(/^\d{4}-\d{2}-\d{2}$/)
+    .optional(),
+  platform: platformIdSchema.optional(),
+  account: optionalAccountField,
+  jobTitle: z.string().trim().min(1).max(120).optional(),
+  includeShiftReport: z.boolean().optional()
+})
+
+export const localCandidateLookupInputSchema = z.object({
+  query: z.string().trim().min(1).max(120).optional(),
+  uid: z.string().trim().min(1).max(160).optional(),
+  platform: platformIdSchema.optional(),
+  account: optionalAccountField,
+  limit: z.number().int().min(1).max(30).optional()
+})
+
+export const calibrationManageInputSchema = z.object({
+  action: z.enum([
+    'set_verdict',
+    'configure_job_auto_push',
+    'list_failed_pushes',
+    'retry_failed_push',
+    'cleanup_job_drafts'
+  ]),
+  items: z
+    .array(
+      z.object({
+        uid: z.string().trim().min(1).max(160).optional(),
+        name: z.string().trim().min(1).max(80).optional(),
+        platform: platformIdSchema.optional(),
+        verdict: z.enum(['approved', 'rejected', 'pending']),
+        note: z.string().trim().max(1000).optional()
+      })
+    )
+    .max(20)
+    .optional(),
+  jobKey: z.string().trim().min(1).max(200).optional(),
+  jobTitle: z.string().trim().min(1).max(160).optional(),
+  platform: jobPromptPlatformSchema.optional(),
+  account: optionalAccountField,
+  calibrationStatus: z.enum(['calibrating', 'calibrated']).optional(),
+  autoPushEnabled: z.boolean().optional(),
+  recommendedJobTitle: z.string().trim().max(160).nullable().optional(),
+  recommendedJobKey: z.string().trim().max(200).nullable().optional(),
+  reviewerIds: z.array(z.string().trim().min(1).max(120)).max(20).optional(),
+  reviewerProfiles: z
+    .array(
+      z.object({
+        userId: z.string().trim().min(1).max(120),
+        name: z.string().trim().min(1).max(120),
+        department: z.string().trim().max(160).optional(),
+        title: z.string().trim().max(160).optional(),
+        employeeNo: z.string().trim().max(80).optional()
+      })
+    )
+    .max(20)
+    .optional(),
+  reviewerQueries: z.array(z.string().trim().min(1).max(80)).max(20).optional(),
+  candidateUids: z.array(z.string().trim().min(1).max(160)).max(20).optional(),
+  jobKeys: z.array(z.string().trim().min(1).max(200)).max(50).optional(),
+  confirmedByUser: z.boolean().optional()
+})
+
+export const zhiyuQueryInputSchema = z.object({
+  mode: z.enum([
+    'overview',
+    'batches',
+    'batch_detail',
+    'results',
+    'reviewer_backlog',
+    'candidate_status',
+    'my_tasks',
+    'execution_stats',
+    'hrbp_stats'
+  ]),
+  batchId: z.string().trim().min(1).max(160).optional(),
+  reviewerId: z.string().trim().min(1).max(160).optional(),
+  reviewerQuery: z.string().trim().min(1).max(80).optional(),
+  candidateName: z.string().trim().min(1).max(80).optional(),
+  uid: z.string().trim().min(1).max(160).optional(),
+  platform: platformIdSchema.optional(),
+  account: optionalAccountField,
+  role: z.string().trim().min(1).max(160).optional(),
+  department: z.string().trim().min(1).max(160).optional(),
+  status: z.enum(['pending', 'hold', 'interview', 'reject', 'open', 'all']).optional(),
+  range: z.enum(['this-week', 'last-week', 'this-month', 'last-month', 'custom', 'all']).optional(),
+  from: z
+    .string()
+    .trim()
+    .regex(/^\d{4}-\d{2}-\d{2}$/)
+    .optional(),
+  to: z
+    .string()
+    .trim()
+    .regex(/^\d{4}-\d{2}-\d{2}$/)
+    .optional(),
+  q: z.string().trim().min(1).max(160).optional(),
+  page: z.number().int().min(1).max(200).optional(),
+  pageSize: z.number().int().min(1).max(50).optional()
 })
 
 export interface InvokeToolOptions extends EvaluatePreExecuteGuardOptions {
@@ -1730,7 +1882,11 @@ export function createRecruitingToolRegistry(
     domainResolver,
     talentPoolStore,
     captureBatchStore,
-    zhiyuClient
+    zhiyuClient,
+    blockerWatcher,
+    localLedgerAggregator,
+    calibrationManageService,
+    zhiyuQueryService
   } = deps
 
   // Item #251 + Item #332: Zhilian official PDF export state (strictly on-demand / candidate-replied / download;
@@ -5590,6 +5746,490 @@ export function createRecruitingToolRegistry(
     }
   }
 
+  const assertChiefOfStaffAccess = (
+    toolName: string,
+    args: Record<string, unknown>
+  ): void => {
+    const ambient = ambientInvokeToolOptions.getStore()
+    const sessionId = ambient?.sessionId ?? null
+    const resolvedBot = sessionId ? domainResolver?.resolveBotForSession(sessionId) ?? null : null
+    const ticketOrigin = sessionId
+      ? domainResolver?.inspectSessionTicketOrigin(sessionId) ?? null
+      : null
+    const callerDomain = sessionId
+      ? domainResolver?.resolveSessionDomain(sessionId) ?? 'unknown'
+      : 'unknown'
+    const isDispatcherSession = Boolean(
+      sessionId && domainResolver?.isDispatcherSession(sessionId)
+    )
+    const effectiveHandle =
+      ambient?.callerBotHandle ??
+      (resolvedBot?.handle ? String(resolvedBot.handle).replace(/^@+/, '').toLowerCase() : null) ??
+      ticketOrigin?.botHandle ??
+      null
+
+    const decision = evaluateChiefOfStaffToolGuard({
+      toolName,
+      args,
+      callerBotHandle: effectiveHandle,
+      callerDomain,
+      isDispatcherSession,
+      isDingTalkHmSession: ambient?.isDingTalkHmSession === true,
+      isAutomatedTurn: ambient?.isAutomatedTurn === true,
+      automatedTurnSource:
+        ambient?.automatedTurnSource ??
+        (ticketOrigin?.isScheduleOriginated
+          ? `ticket:${ticketOrigin.via ?? ticketOrigin.requesterKind ?? 'schedule'}`
+          : null),
+      isTicketSession: ticketOrigin?.isTicketSession === true,
+      isScheduleOriginatedTicket: ticketOrigin?.isScheduleOriginated === true
+    })
+    if (!decision.allowed) {
+      const err = new Error(decision.reason) as Error & { code?: string }
+      err.code = decision.code
+      throw err
+    }
+  }
+
+  const channelHandoverControlTool: RecruitingToolDefinition<
+    z.infer<typeof channelHandoverControlInputSchema>
+  > = {
+    name: CHANNEL_HANDOVER_CONTROL_TOOL_NAME,
+    description:
+      '【@zp 专属】查看四平台账号托管与人工接管状态（status），或在 HR 本轮直接指令下安全切换人工接管（takeover_human）与归还 AI 就绪态（release_to_ai）。铁律：严禁用于解除风控锁/platform-stop.json/验证码/掉登录（遇风控暂停硬拒 BOT_CLEAR_HOLD_FORBIDDEN）；严禁在定时任务或专员回合执行写操作。',
+    readOnly: false,
+    inputSchema: channelHandoverControlInputSchema,
+    execute: async (input) => {
+      assertChiefOfStaffAccess(
+        CHANNEL_HANDOVER_CONTROL_TOOL_NAME,
+        input as unknown as Record<string, unknown>
+      )
+      if (input.platform && configStore.isPlatformDisabledSync(input.platform)) {
+        const reason = formatPlatformDisabledMessage(
+          input.platform,
+          configStore.getDisabledPlatformsSync()
+        )
+        return { ok: false, action: input.action, code: PLATFORM_DISABLED_ON_DEVICE_CODE, message: reason }
+      }
+
+      if (input.action === 'status') {
+        const targetPlatforms: readonly PlatformId[] = input.platform
+          ? [input.platform]
+          : ALL_PLATFORMS_ORDER.filter((p) => !configStore.isPlatformDisabledSync(p))
+        const slots: Array<Record<string, unknown>> = []
+        for (const plat of targetPlatforms) {
+          const { views } = await buildPlatformSlotViews(plat)
+          for (const s of views) {
+            if (input.account) {
+              const needle = input.account.trim().toLowerCase()
+              const hit =
+                s.accountId.toLowerCase() === needle ||
+                s.label.trim().toLowerCase().includes(needle) ||
+                Boolean(s.accountName && s.accountName.trim().toLowerCase().includes(needle))
+              if (!hit) continue
+            }
+            const slotDir = coordinator.getSlotStateDir(s.slotKey)
+            const slotWs = coordinator.getSlotWorkspaceDir(s.slotKey) ?? configStore.getHrWorkspace()
+            const [riskHold, lockInfo] = await Promise.all([
+              inspectSlotRiskHold(slotDir, { platform: plat, workspaceDir: slotWs }).catch(() => ({
+                hasActiveRiskHold: false,
+                stopFilePresent: false,
+                stopCode: null,
+                accountStateHoldCode: null,
+                summary: null
+              })),
+              inspectSlotLocksAndIntents(slotDir, { platform: plat, workspaceDir: slotWs }).catch(() => ({
+                staleLocks: [],
+                unresolvedIntents: []
+              }))
+            ])
+            const effectiveHasHold = Boolean(s.hasHold || riskHold.hasActiveRiskHold)
+            const holdCode = riskHold.stopCode ?? riskHold.accountStateHoldCode ?? null
+            const holdSummary = riskHold.summary ?? null
+            const readiness = computeSlotAiReadiness({
+              state: s.state,
+              lockMode: s.status?.lockMode,
+              hasHold: effectiveHasHold,
+              platformDisabled: false,
+              interventionCode: s.status?.interventionCode ?? holdCode,
+              interventionReason: s.status?.interventionReason ?? holdSummary,
+              workspaceWarning: s.status?.workspaceWarning
+            })
+            slots.push({
+              platform: s.platform,
+              accountId: s.accountId,
+              label: s.label,
+              accountName: s.accountName,
+              state: s.state,
+              lockMode: s.status?.lockMode ?? 'idle',
+              aiCanExecute: readiness.aiCanExecute,
+              blockedByHuman: readiness.blockedByHuman,
+              hasHold: effectiveHasHold,
+              interventionCode: s.status?.interventionCode ?? holdCode,
+              interventionReason: s.status?.interventionReason ?? holdSummary,
+              staleLockCount: lockInfo.staleLocks.length,
+              unresolvedIntentCount: lockInfo.unresolvedIntents.length,
+              stateMeaning: readiness.stateMeaning
+            })
+          }
+        }
+        return { ok: true, action: 'status', count: slots.length, slots }
+      }
+
+      if (!input.platform) {
+        return {
+          ok: false,
+          action: input.action,
+          code: 'PLATFORM_REQUIRED',
+          message: '切换托管状态必须明确指定目标平台（boss / zhilian / liepin / 51job）。'
+        }
+      }
+      const resolved = await resolveToolAccount({
+        platform: input.platform,
+        account: input.account,
+        isWriteAction: true
+      })
+      const slotKey = resolved.slotKey
+      const current = coordinator.getStatus(slotKey)
+      const slotDir = coordinator.getSlotStateDir(slotKey)
+      const slotWs = coordinator.getSlotWorkspaceDir(slotKey) ?? configStore.getHrWorkspace()
+      const riskHold = await inspectSlotRiskHold(slotDir, {
+        platform: input.platform,
+        workspaceDir: slotWs
+      }).catch(() => ({
+        hasActiveRiskHold: false,
+        stopFilePresent: false
+      }))
+
+      // Ironclad Red Line: NEVER clear or mask platform-stop.json / risk hold / intervention_required
+      if (
+        riskHold.hasActiveRiskHold ||
+        riskHold.stopFilePresent ||
+        current.state === 'intervention_required'
+      ) {
+        return {
+          ok: false,
+          action: input.action,
+          platform: input.platform,
+          accountId: resolved.accountId,
+          code: 'BOT_CLEAR_HOLD_FORBIDDEN',
+          message:
+            '风控安全红线：该账号当前处于平台风控/安全验证暂停态（含 platform-stop.json），机器人严禁自行解除风控锁或覆盖暂停态；请 HR 先在左侧对应平台页完成安全验证确认正常后，手动点击页面上的「解除暂停」。'
+        }
+      }
+      if (current.state === 'logged_out') {
+        return {
+          ok: false,
+          action: input.action,
+          platform: input.platform,
+          accountId: resolved.accountId,
+          code: 'CHANNEL_AUTH_REQUIRED',
+          message: '该账号当前未登录或已掉线，请先在左侧对应平台页完成扫码登录，再切回 AI 托管。'
+        }
+      }
+
+      if (input.action === 'takeover_human') {
+        if (
+          current.sessionTurnActive ||
+          current.state === 'syncing_to_ai' ||
+          current.state === 'pausing_ai' ||
+          cliRunner.getActiveCliCount(input.platform) > 0
+        ) {
+          return {
+            ok: false,
+            action: 'takeover_human',
+            platform: input.platform,
+            accountId: resolved.accountId,
+            code: 'CHANNEL_SESSION_TURN_ACTIVE',
+            message: '该账号当前有实时 AI 任务正在执行中，请等当前步骤结束后再切换人工接管。'
+          }
+        }
+        const next = await coordinator.takeOverToHuman(input.platform, {
+          accountId: resolved.accountId,
+          manualTakeover: true,
+          abortAiTasks: false,
+          reason: input.reason?.trim() || 'HR 通过 @zp 切换为人工接管'
+        })
+        await roundHygieneSupervisor?.recordGovernanceAudit({
+          action: 'handover_takeover_human',
+          targetId: slotKey,
+          botHandle: 'zp',
+          platform: input.platform,
+          reason: input.reason?.trim() || 'HR 指令切人工接管',
+          ok: true
+        })
+        return {
+          ok: true,
+          action: 'takeover_human',
+          platform: input.platform,
+          accountId: resolved.accountId,
+          label: resolved.label,
+          state: next.state,
+          lockMode: next.lockMode,
+          aiCanExecute: false,
+          message: `已将 ${resolved.label} 切换为人工接管模式（AI 将暂停访问该账号，直到您告诉我归还 AI 托管）。`
+        }
+      }
+
+      // action === 'release_to_ai'
+      const alreadyAiReady = current.state === 'human_gui' && current.lockMode !== 'manual_human_takeover'
+      const next = await coordinator.releaseHumanTakeover(input.platform, resolved.accountId)
+      const lockInfo = await inspectSlotLocksAndIntents(slotDir, {
+        platform: input.platform,
+        workspaceDir: slotWs
+      }).catch(() => ({ staleLocks: [], unresolvedIntents: [] }))
+      await roundHygieneSupervisor?.recordGovernanceAudit({
+        action: 'handover_release_to_ai',
+        targetId: slotKey,
+        botHandle: 'zp',
+        platform: input.platform,
+        reason: input.reason?.trim() || 'HR 指令归还 AI 就绪态',
+        ok: true
+      })
+      return {
+        ok: true,
+        action: 'release_to_ai',
+        platform: input.platform,
+        accountId: resolved.accountId,
+        label: resolved.label,
+        state: next.state,
+        lockMode: next.lockMode,
+        aiCanExecute: true,
+        alreadyAiReady,
+        staleLockCount: lockInfo.staleLocks.length,
+        ...(lockInfo.staleLocks.length > 0
+          ? { warning: 'STALE_LOCK_PRESENT' }
+          : {}),
+        message: alreadyAiReady
+          ? `${resolved.label} 本来就是 AI 就绪态，可直接派单执行。`
+          : `已将 ${resolved.label} 归还给 AI 托管就绪态，后续定时任务与派单可正常执行。`
+      }
+    }
+  }
+
+  const opsControlTool: RecruitingToolDefinition<z.infer<typeof opsControlInputSchema>> = {
+    name: OPS_CONTROL_TOOL_NAME,
+    description:
+      '【@zp 专属】零外网统一运维大盘与安全治理：1 次调用查看全部招聘定时任务（active/paused）、滞留/卡住的未结工单、活跃 CLI 进程与账号健康度（overview），或在 HR 直接指令下安全暂停/恢复/立即触发招聘定时任务（pause_schedule/resume_schedule/run_schedule_now）及清理历史滞留 blocked 工单（stop_ticket/close_ticket，绝不强杀正在运行的活跃 CLI 进程，100% 隔离销售提成 @xs）。',
+    readOnly: false,
+    inputSchema: opsControlInputSchema,
+    execute: async (input) => {
+      assertChiefOfStaffAccess(OPS_CONTROL_TOOL_NAME, input as unknown as Record<string, unknown>)
+      if (!roundHygieneSupervisor) {
+        return {
+          ok: false,
+          action: input.action,
+          code: 'HYGIENE_SUPERVISOR_UNAVAILABLE',
+          message: '运行态运维管家尚未初始化。'
+        }
+      }
+      if (input.action === 'overview') {
+        const overview = await roundHygieneSupervisor.getOpsOverview({
+          platform: input.platform,
+          minStaleAgeMinutes: input.minAgeMinutes ?? 30
+        })
+        const enabledPlatforms = ALL_PLATFORMS_ORDER.filter(
+          (p) => !configStore.isPlatformDisabledSync(p) && (!input.platform || input.platform === p)
+        )
+        const channelSummary: Array<Record<string, unknown>> = []
+        let slotsWithHold = 0
+        let slotsWithStaleLock = 0
+        for (const plat of enabledPlatforms) {
+          const { views } = await buildPlatformSlotViews(plat)
+          for (const s of views) {
+            const slotDir = coordinator.getSlotStateDir(s.slotKey)
+            const slotWs = coordinator.getSlotWorkspaceDir(s.slotKey) ?? configStore.getHrWorkspace()
+            const [riskHold, lockInfo] = await Promise.all([
+              inspectSlotRiskHold(slotDir, { platform: plat, workspaceDir: slotWs }).catch(() => ({
+                hasActiveRiskHold: false
+              })),
+              inspectSlotLocksAndIntents(slotDir, { platform: plat, workspaceDir: slotWs }).catch(() => ({
+                staleLocks: []
+              }))
+            ])
+            const hasHold = Boolean(s.hasHold || riskHold.hasActiveRiskHold)
+            const staleLockCount = lockInfo.staleLocks.length
+            if (hasHold) slotsWithHold += 1
+            if (staleLockCount > 0) slotsWithStaleLock += 1
+            channelSummary.push({
+              platform: s.platform,
+              accountId: s.accountId,
+              label: s.label,
+              aiCanExecute: s.aiCanExecute,
+              blockedByHuman: s.blockedByHuman,
+              hasHold,
+              staleLockCount
+            })
+          }
+        }
+        return {
+          ok: true,
+          action: 'overview',
+          ...overview,
+          channelSummary,
+          counts: {
+            ...overview.counts,
+            slotsWithHold,
+            slotsWithStaleLock
+          }
+        }
+      }
+
+      if (input.action === 'pause_schedule' || input.action === 'resume_schedule') {
+        if (!input.scheduleId) {
+          return {
+            ok: false,
+            action: input.action,
+            code: 'SCHEDULE_ID_REQUIRED',
+            message: '暂停或恢复定时任务必须提供 scheduleId（可先调 overview 查询）。'
+          }
+        }
+        const res = await roundHygieneSupervisor.toggleRecruitingSchedule({
+          scheduleId: input.scheduleId,
+          active: input.action === 'resume_schedule',
+          reason: input.reason
+        })
+        return { action: input.action, ...res }
+      }
+
+      if (input.action === 'run_schedule_now') {
+        if (!input.scheduleId) {
+          return {
+            ok: false,
+            action: 'run_schedule_now',
+            code: 'SCHEDULE_ID_REQUIRED',
+            message: '立即执行定时任务必须提供 scheduleId。'
+          }
+        }
+        const res = await roundHygieneSupervisor.runRecruitingScheduleNow({
+          scheduleId: input.scheduleId,
+          reason: input.reason
+        })
+        return { action: 'run_schedule_now', ...res }
+      }
+
+      // stop_ticket / close_ticket
+      const res = await roundHygieneSupervisor.stopOrCloseRecruitingTickets({
+        mode: input.action === 'close_ticket' ? 'close' : 'stop',
+        ticketIds: input.ticketIds,
+        staleBlockedOnly: input.staleBlockedOnly,
+        minAgeMinutes: input.minAgeMinutes,
+        confirmedByUser: input.confirmedByUser,
+        reason: input.reason,
+        onTicketClosed: (tid) => {
+          blockerWatcher?.resolveAlertsByTicketId(tid)
+        }
+      })
+      return { action: input.action, ...res }
+    }
+  }
+
+  const effectiveLocalLedger =
+    localLedgerAggregator ??
+    new LocalLedgerAggregator({
+      configStore,
+      coordinator,
+      talentPoolStore: talentPoolStore ?? new TalentPoolStore({ configStore }),
+      jobPromptStore,
+      zhilianExportQuotaStore
+    })
+
+  const localLedgerSummaryTool: RecruitingToolDefinition<
+    z.infer<typeof localLedgerSummaryInputSchema>
+  > = {
+    name: LOCAL_LEDGER_SUMMARY_TOOL_NAME,
+    description:
+      '【@zp 专属 · 100% 离线 <100ms 零外网】聚合本地四平台 SQLite 账本、校准台档案、智联日安全配额（35 招呼 / 15 导出）与岗位画像，秒级输出今日/昨日/近7日/自定义日期（北京时间）分平台分账号分岗位招聘总账与确定性收班日报（shiftReportMarkdown），无需派单给子专员。外部钉钉会话与 @xs 严禁调用。',
+    readOnly: true,
+    inputSchema: localLedgerSummaryInputSchema,
+    execute: async (input) => {
+      assertChiefOfStaffAccess(
+        LOCAL_LEDGER_SUMMARY_TOOL_NAME,
+        input as unknown as Record<string, unknown>
+      )
+      return effectiveLocalLedger.summarizeLedger(input)
+    }
+  }
+
+  const localCandidateLookupTool: RecruitingToolDefinition<
+    z.infer<typeof localCandidateLookupInputSchema>
+  > = {
+    name: LOCAL_CANDIDATE_LOOKUP_TOOL_NAME,
+    description:
+      '【@zp 专属 · 100% 离线 <100ms 零外网】跨四平台本地 SQLite 账本与校准台秒查某位候选人历史触达记录（是否打过招呼、归属哪个平台哪个账号、有无已核验本人附件、人工校准判定与知遇推送状态），自动提示同名歧义且绝不误合并、绝不暴露本机文件路径。外部钉钉会话与 @xs 严禁调用。',
+    readOnly: true,
+    inputSchema: localCandidateLookupInputSchema,
+    execute: async (input) => {
+      assertChiefOfStaffAccess(
+        LOCAL_CANDIDATE_LOOKUP_TOOL_NAME,
+        input as unknown as Record<string, unknown>
+      )
+      if (!input.query && !input.uid) {
+        return {
+          ok: false,
+          code: 'QUERY_OR_UID_REQUIRED',
+          message: '请提供候选人姓名/关键词（query）或 UID（uid）。'
+        }
+      }
+      return effectiveLocalLedger.lookupCandidate(input)
+    }
+  }
+
+  const effectiveCalibrationManage =
+    calibrationManageService ??
+    new CalibrationManageService({
+      talentPoolStore: talentPoolStore ?? new TalentPoolStore({ configStore }),
+      captureBatchStore:
+        captureBatchStore ??
+        new CaptureBatchStore({
+          configStore,
+          talentPoolStore: talentPoolStore ?? new TalentPoolStore({ configStore })
+        }),
+      jobPromptStore,
+      zhiyuPushService
+    })
+
+  const calibrationManageTool: RecruitingToolDefinition<
+    z.infer<typeof calibrationManageInputSchema>
+  > = {
+    name: CALIBRATION_MANAGE_TOOL_NAME,
+    description:
+      '【@zp 专属】对话式校准台与自动推知遇治理：支持单人/批量标记候选人人工判定与备注（set_verdict，自动同步桌面与手机端）、岗位定稿与绑定知遇推荐岗/面试官及开关「收到本人原件自动推知遇」（configure_job_auto_push，严守水位线绝不补推历史旧附件）、查看与确认重试失败推送项（list_failed_pushes / retry_failed_push，硬拒退出码 4 未知态与人工不合适）、清理草稿岗位（cleanup_job_drafts）。写操作仅限 HR 本轮直接对话。',
+    readOnly: false,
+    inputSchema: calibrationManageInputSchema,
+    execute: async (input) => {
+      assertChiefOfStaffAccess(
+        CALIBRATION_MANAGE_TOOL_NAME,
+        input as unknown as Record<string, unknown>
+      )
+      return effectiveCalibrationManage.execute(input)
+    }
+  }
+
+  const effectiveZhiyuQuery =
+    zhiyuQueryService ??
+    (zhiyuClient ? new ZhiyuQueryService({ zhiyuClient }) : null)
+
+  const zhiyuQueryTool: RecruitingToolDefinition<z.infer<typeof zhiyuQueryInputSchema>> = {
+    name: ZHIYU_QUERY_TOOL_NAME,
+    description:
+      '【@zp 专属 · 严格只读】使用当前 HR 本人知遇 OneID 设备码凭据直查知遇平台业务筛选进展与分析统计（overview / batches / batch_detail / results / reviewer_backlog「某面试官还有多少简历没筛」/ candidate_status / my_tasks / execution_stats / hrbp_stats）。绝不执行任何写入；非管理员查询全公司统计时自动优雅降级为本人可见批次。外部钉钉会话与 @xs 严禁调用。',
+    readOnly: true,
+    inputSchema: zhiyuQueryInputSchema,
+    execute: async (input) => {
+      assertChiefOfStaffAccess(ZHIYU_QUERY_TOOL_NAME, input as unknown as Record<string, unknown>)
+      if (!effectiveZhiyuQuery) {
+        return {
+          ok: false,
+          mode: input.mode,
+          code: 'ZHIYU_CLIENT_NOT_CONFIGURED',
+          message: '知遇客户端尚未初始化，无法查询知遇数据。'
+        }
+      }
+      return effectiveZhiyuQuery.query(input)
+    }
+  }
+
   const tools = [
     whoamiTool,
     jobsTool,
@@ -5621,6 +6261,12 @@ export function createRecruitingToolRegistry(
     channelGreetTool,
     channelMarkReadTool,
     channelClearDeadLockTool,
+    channelHandoverControlTool,
+    opsControlTool,
+    localLedgerSummaryTool,
+    localCandidateLookupTool,
+    calibrationManageTool,
+    zhiyuQueryTool,
     zhiyuReviewersTool,
     zhiyuPushTool,
     calibrationListTool,

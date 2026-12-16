@@ -717,7 +717,7 @@ describe('Item #339 — Controlled @zp-only offline dead-write-lock clearing (4 
     host.dispose()
   })
 
-  it('Multi-account disambiguation + 49/49 @xs tools.deny + prompt/preset/playbook parity', async () => {
+  it('Multi-account disambiguation + 55/55 @xs tools.deny + prompt/preset/playbook parity', async () => {
     const dir = await makeTempDir('dsh-339-multi-')
     const skillsDir = await createFakeSkillsDir(dir)
     const stateRoot = path.join(dir, 'state')
@@ -784,16 +784,16 @@ describe('Item #339 — Controlled @zp-only offline dead-write-lock clearing (4 
     await expect(fs.lstat(path.join(slot2Dir, 'account.lock'))).rejects.toThrow()
     expect((await fs.lstat(path.join(defaultDir, 'account.lock'))).isFile()).toBe(true)
 
-    // 49/49 tool parity & @xs deny list + strict output.schema check
+    // 55/55 tool parity & @xs deny list + strict output.schema check
     const specs = buildRecruitingDshToolSpecs(host, Error as never)
-    expect(specs).toHaveLength(49)
-    expect(ALL_RECRUITING_TOOL_NAMES).toHaveLength(49)
+    expect(specs).toHaveLength(55)
+    expect(ALL_RECRUITING_TOOL_NAMES).toHaveLength(55)
     expect(ALL_RECRUITING_TOOL_NAMES).toContain(CLEAR_DEAD_LOCK_TOOL_NAME)
     const compiled = createRecruitingDshTools(host, {
       defineTool: (d) => d as unknown as DshToolDefinition,
       ToolArgsError: Error as never
     })
-    expect(compiled).toHaveLength(49)
+    expect(compiled).toHaveLength(55)
     expect(compiled.map((t) => t.name).sort()).toEqual([...ALL_RECRUITING_TOOL_NAMES].sort())
 
     // Prompt, presets & playbook parity

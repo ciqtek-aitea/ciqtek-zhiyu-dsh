@@ -765,7 +765,7 @@ describe('Item #238-4: @zp product-capability runtime prompt & soul isolation', 
       path.join(REPO_ROOT, 'presets', 'zhiyu-recruiting', 'AGENTS.md'),
       'utf8'
     )
-    expect(agentsMd).toContain('共 49 个')
+    expect(agentsMd).toContain('共 55 个')
     expect(agentsMd).toContain('全面禁止四平台岗位写操作')
     expect(agentsMd).toContain('小屏缩放（100%/90%/85%/75%）')
     expect(agentsMd).toContain('一键全宽专注')

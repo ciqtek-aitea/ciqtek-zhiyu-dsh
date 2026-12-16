@@ -22,7 +22,7 @@ export const RECRUITING_BOT_HANDLES = new Set([
 ])
 
 /**
- * Exhaustive list of all 49 `recruit_*` tools exposed by `@ciqtek/dsh-plugin-recruiting`.
+ * Exhaustive list of all 55 `recruit_*` tools exposed by `@ciqtek/dsh-plugin-recruiting`.
  * Used to populate `bot.tools.deny` on Commission Bot(s) so `@kadaliao/dsh-bots` natively
  * enforces tool isolation per session via `actx.tools.restrict({ deny })`.
  */
@@ -57,6 +57,12 @@ export const ALL_RECRUITING_TOOL_NAMES: readonly string[] = [
   'recruit_channel_greet',
   'recruit_channel_mark_read',
   'recruit_channel_clear_dead_lock',
+  'recruit_channel_handover_control',
+  'recruit_ops_control',
+  'recruit_local_ledger_summary',
+  'recruit_local_candidate_lookup',
+  'recruit_calibration_manage',
+  'recruit_zhiyu_query',
   'recruit_cli_update',
   'recruit_beisen_list_actions',
   'recruit_beisen_describe',

@@ -8,6 +8,9 @@ import {
 } from './http-api.js'
 import { CaptureBatchStore } from './services/capture-batch-store.js'
 import { AutoZhiyuPushService } from './services/auto-zhiyu-push-service.js'
+import { CalibrationManageService } from './services/calibration-manage-service.js'
+import { LocalLedgerAggregator } from './services/local-ledger-aggregator.js'
+import { ZhiyuQueryService } from './services/zhiyu-query-service.js'
 import { BeisenWorkflowService } from './services/beisen-service.js'
 import {
   BotVisibilityReconciler,
@@ -114,6 +117,9 @@ export {
 export * from './services/compact-card-projector.js'
 export * from './services/round-progress-tracker.js'
 export * from './services/round-hygiene-supervisor.js'
+export * from './services/local-ledger-aggregator.js'
+export * from './services/calibration-manage-service.js'
+export * from './services/zhiyu-query-service.js'
 
 export interface CreateRecruitingHostPluginOptions {
   hrWorkspace?: string
@@ -188,6 +194,9 @@ export interface RecruitingHostPlugin {
   readonly zhiyuClient: ZhiyuClient
   readonly zhiyuPushService: ZhiyuPushService
   readonly autoZhiyuPushService: AutoZhiyuPushService
+  readonly localLedgerAggregator: LocalLedgerAggregator
+  readonly calibrationManageService: CalibrationManageService
+  readonly zhiyuQueryService: ZhiyuQueryService
   readonly toolRegistry: RecruitingToolRegistry
   readonly httpRouter: RecruitingHttpRouter
   readonly nodeHttpHandler: ReturnType<typeof createNodeHttpHandler>
@@ -414,6 +423,22 @@ export function createRecruitingHostPlugin(
     ...(options.roundHygieneOptions ?? {})
   })
 
+  const localLedgerAggregator = new LocalLedgerAggregator({
+    configStore,
+    coordinator,
+    talentPoolStore,
+    jobPromptStore
+  })
+  const calibrationManageService = new CalibrationManageService({
+    talentPoolStore,
+    captureBatchStore,
+    jobPromptStore,
+    zhiyuPushService
+  })
+  const zhiyuQueryService = new ZhiyuQueryService({
+    zhiyuClient
+  })
+
   const toolRegistry = createRecruitingToolRegistry({
     cliRunner,
     coordinator,
@@ -426,7 +451,11 @@ export function createRecruitingHostPlugin(
     zhiyuPushService,
     autoZhiyuPushService,
     roundProgressTracker,
-    roundHygieneSupervisor
+    roundHygieneSupervisor,
+    blockerWatcher,
+    localLedgerAggregator,
+    calibrationManageService,
+    zhiyuQueryService
   })
 
   const httpRouter = createRecruitingHttpRouter({
@@ -488,6 +517,9 @@ export function createRecruitingHostPlugin(
     zhiyuClient,
     zhiyuPushService,
     autoZhiyuPushService,
+    localLedgerAggregator,
+    calibrationManageService,
+    zhiyuQueryService,
     toolRegistry,
     httpRouter,
     nodeHttpHandler,

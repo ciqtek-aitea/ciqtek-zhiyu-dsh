@@ -106,6 +106,28 @@ export function buildDatedDerivedSourceRunId(
   return `${roundId}-${beijingYYYYMMDD}-${requestIdTail8}`
 }
 
+/**
+ * Frozen allowlist of strictly read-only Zhiyu MCP skill tools callable via HR's personal OneID
+ * device-auth Bearer token (`sk_screening_*`). Write tools are structurally barred here, and
+ * server-wide `sk_analytics_ro_*` tokens are NEVER used on HR devices.
+ */
+export const ZHIYU_READONLY_SKILL_TOOLS: ReadonlySet<string> = Object.freeze(
+  new Set([
+    'screening_identity',
+    'screening_search_reviewers',
+    'screening_list_batches',
+    'screening_get_batch',
+    'screening_query_results',
+    'screening_lookup_candidate',
+    'screening_batch_feedback',
+    'screening_quality_check',
+    'screening_list_tasks',
+    'screening_get_task',
+    'screening_execution_statistics',
+    'screening_hrbp_statistics'
+  ])
+)
+
 export class ZhiyuClientError extends Error {
   readonly code: string
   readonly status?: number
@@ -658,7 +680,26 @@ export class ZhiyuClient {
   }
 
   async getIdentity(): Promise<Record<string, unknown>> {
-    return this.callSkillTool('screening_identity', {})
+    return this.callReadOnlySkillTool('screening_identity', {})
+  }
+
+  /**
+   * Executes a strictly read-only Zhiyu skill tool under the HR's own personal OneID device-auth
+   * token (`sk_screening_*`). Rejects any non-allowlisted tool BEFORE touching credentials or network.
+   */
+  async callReadOnlySkillTool(
+    tool: string,
+    args: Record<string, unknown> = {}
+  ): Promise<Record<string, unknown>> {
+    const cleanTool = String(tool ?? '').trim()
+    if (!ZHIYU_READONLY_SKILL_TOOLS.has(cleanTool)) {
+      throw new ZhiyuClientError(
+        'ZHIYU_READONLY_VIOLATION',
+        `安全红线：知遇只读查询通道严禁调用非白名单工具「${cleanTool || 'unknown'}」。`,
+        { status: 403 }
+      )
+    }
+    return this.callSkillTool(cleanTool, args, { isWrite: false })
   }
 
   async listReviewers(params: {

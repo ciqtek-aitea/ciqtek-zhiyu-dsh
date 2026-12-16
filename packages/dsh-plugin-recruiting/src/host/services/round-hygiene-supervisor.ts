@@ -40,6 +40,7 @@ const SCHEDULED_SPECIALIST_HANDLE_TO_PLATFORM: Readonly<Record<string, PlatformI
 })
 
 const RECRUITING_TICKET_HANDLES = new Set(['boss', 'zhilian', 'liepin', 'job51', '51job', 'beisen'])
+const RECRUITING_OPS_HANDLES = new Set(['zp', 'boss', 'zhilian', 'liepin', 'job51', '51job', 'beisen'])
 
 export interface ActiveScheduleSummary {
   scheduleId: string
@@ -50,12 +51,53 @@ export interface ActiveScheduleSummary {
   botHandle: string | null
   platform: PlatformId | null
   sessionId: string | null
+  nextScheduledAt?: string | null
   lastDeliveredAt: string | null
+  promptPreview?: string | null
+}
+
+export interface OpsOpenTicketSummary {
+  ticketId: string
+  botId: string | null
+  botHandle: string | null
+  platform: PlatformId | null
+  title: string
+  createdAt: string | null
+  updatedAt: string | null
+  ageMinutes: number
+  lastReportStatus: string | null
+  lastReportSummary: string | null
+  reportCount: number
+  isStaleBlocked: boolean
+  hasActiveCliProcess: boolean
+  isBotRunning: boolean
+}
+
+export interface OpsOverviewResult {
+  schedules: ActiveScheduleSummary[]
+  openTickets: OpsOpenTicketSummary[]
+  counts: {
+    activeSchedules: number
+    pausedSchedules: number
+    openTickets: number
+    staleBlockedTickets: number
+    activeCliProcesses: number
+  }
+  botsApiReachable: boolean
 }
 
 export interface HygieneAuditEntry {
   at: string
-  action: 'topic_rotated' | 'zombie_ticket_stopped'
+  action:
+    | 'topic_rotated'
+    | 'zombie_ticket_stopped'
+    | 'handover_takeover_human'
+    | 'handover_release_to_ai'
+    | 'schedule_paused'
+    | 'schedule_resumed'
+    | 'schedule_run_now'
+    | 'ticket_stopped_by_hr'
+    | 'ticket_closed_by_hr'
   targetId: string
   botHandle: string | null
   platform: PlatformId | null
@@ -248,6 +290,14 @@ export class RoundHygieneSupervisor {
 
   getRecentAuditEntries(limit = 50): HygieneAuditEntry[] {
     return this.auditLog.slice(-Math.max(1, limit))
+  }
+
+  /** Appends a zero-PII Chief-of-Staff governance audit entry to memory and `hygiene-audit.jsonl`. */
+  async recordGovernanceAudit(entry: Omit<HygieneAuditEntry, 'at'> & { at?: string }): Promise<void> {
+    await this.recordAudit({
+      ...entry,
+      at: entry.at ?? new Date(this.now()).toISOString()
+    })
   }
 
   private async recordAudit(entry: HygieneAuditEntry): Promise<void> {
@@ -581,5 +631,493 @@ export class RoundHygieneSupervisor {
     }
 
     return actions
+  }
+
+  /**
+   * Read-only listing of all recruiting schedules (active & paused), strictly excluding non-recruiting bots (e.g. `@xs`).
+   */
+  async listRecruitingSchedules(options?: {
+    includePaused?: boolean
+    platform?: PlatformId | 'beisen'
+  }): Promise<ActiveScheduleSummary[]> {
+    const includePaused = options?.includePaused !== false
+    const [schedDoc, bots] = await Promise.all([
+      readJsonSafe<Record<string, unknown>>(this.scheduleJsonPath),
+      this.readBots()
+    ])
+    const tables = asRecord(schedDoc?.tables)
+    const tasks = asRecord(tables?.tasks)
+    if (!tasks) return []
+
+    const botBySession = new Map<string, StoredBot>()
+    for (const bot of bots) {
+      if (bot.sessionId) botBySession.set(bot.sessionId, bot)
+    }
+
+    const out: ActiveScheduleSummary[] = []
+    for (const [scheduleId, entryRaw] of Object.entries(tasks)) {
+      const entry = asRecord(entryRaw)
+      if (!entry) continue
+      const status = String(entry.status ?? '')
+      if (status !== 'active' && !(includePaused && status === 'paused')) continue
+      const record = asRecord(entry.record)
+      const target = asRecord(entry.target)
+      const sessionId = typeof target?.sessionId === 'string' ? target.sessionId : null
+      const bot = sessionId ? botBySession.get(sessionId) ?? null : null
+      const handle = bot?.handle?.toLowerCase() ?? null
+      if (!handle || !RECRUITING_OPS_HANDLES.has(handle)) continue
+      const platform = SCHEDULED_SPECIALIST_HANDLE_TO_PLATFORM[handle] ?? null
+      if (options?.platform) {
+        if (options.platform === 'beisen') {
+          if (handle !== 'beisen') continue
+        } else if (platform !== options.platform) {
+          continue
+        }
+      }
+      const lastDelivery = asRecord(entry.lastDelivery)
+      const rawPrompt = typeof record?.prompt === 'string' ? record.prompt.replace(/\s+/g, ' ').trim() : ''
+      out.push({
+        scheduleId,
+        title: typeof record?.title === 'string' ? record.title : scheduleId,
+        kind: typeof record?.kind === 'string' ? record.kind : 'unknown',
+        status,
+        botId: bot?.id ?? null,
+        botHandle: handle,
+        platform,
+        sessionId,
+        nextScheduledAt: typeof record?.scheduledAt === 'string' ? record.scheduledAt : null,
+        lastDeliveredAt:
+          typeof lastDelivery?.deliveredAt === 'string'
+            ? lastDelivery.deliveredAt
+            : typeof lastDelivery?.scheduledAt === 'string'
+              ? lastDelivery.scheduledAt
+              : null,
+        promptPreview: rawPrompt ? (rawPrompt.length > 120 ? `${rawPrompt.slice(0, 120)}…` : rawPrompt) : null
+      })
+    }
+    return out
+  }
+
+  /**
+   * 1-call zero-network overview of recruiting schedules, open/blocked/stale tickets, and live activity.
+   * Strictly blind to `@xs` / Commission Bot.
+   */
+  async getOpsOverview(options?: {
+    platform?: PlatformId | 'beisen'
+    minStaleAgeMinutes?: number
+  }): Promise<OpsOverviewResult> {
+    const minStaleMs = Math.max(1, options?.minStaleAgeMinutes ?? 30) * 60_000
+    const [creds, bots, schedules, ticketsDoc] = await Promise.all([
+      this.readMobileCreds(),
+      this.readBots(),
+      this.listRecruitingSchedules({ includePaused: true, platform: options?.platform }),
+      readJsonSafe<{ tickets?: StoredTicket[] }>(path.join(this.botsCacheDir, 'tickets.json'))
+    ])
+
+    let activityBots: Record<string, { status?: string }> = {}
+    let botsApiReachable = false
+    if (creds) {
+      try {
+        const act = await this.callBotsApi<{ bots?: Record<string, { status?: string }> }>(
+          creds,
+          'GET',
+          'activity'
+        )
+        activityBots = act.bots ?? {}
+        botsApiReachable = true
+      } catch {
+        botsApiReachable = false
+      }
+    }
+
+    const botById = new Map<string, StoredBot>(bots.map((b) => [b.id, b]))
+    const nowMs = this.now()
+    const openTickets: OpsOpenTicketSummary[] = []
+    for (const ticket of ticketsDoc?.tickets ?? []) {
+      if (!ticket?.id || ticket.ended || ticket.archivedAt) continue
+      const bot = ticket.botId ? botById.get(ticket.botId) : undefined
+      const handle = bot?.handle?.toLowerCase() ?? null
+      if (!handle || !RECRUITING_TICKET_HANDLES.has(handle)) continue
+      const platform = SCHEDULED_SPECIALIST_HANDLE_TO_PLATFORM[handle] ?? null
+      if (options?.platform) {
+        if (options.platform === 'beisen') {
+          if (handle !== 'beisen') continue
+        } else if (platform !== options.platform) {
+          continue
+        }
+      }
+      const reports = Array.isArray(ticket.reports) ? ticket.reports : []
+      const lastRep = reports.length > 0 ? reports[reports.length - 1] : null
+      const lastRepStatus = typeof lastRep?.status === 'string' ? lastRep.status : null
+      const lastRepText = extractTicketReportText(lastRep).replace(/\s+/g, ' ').trim()
+      const refTime = Number(ticket.updatedAt ?? lastRep?.at ?? ticket.createdAt ?? nowMs)
+      const ageMs = Math.max(0, nowMs - refTime)
+      const hasActiveCli = Boolean(platform && this.getActiveCliCount && this.getActiveCliCount(platform) > 0)
+      const isBotRunning = Boolean(bot?.id && activityBots[bot.id]?.status === 'running')
+      const titleRaw = typeof (ticket as unknown as Record<string, unknown>).title === 'string'
+        ? String((ticket as unknown as Record<string, unknown>).title).trim()
+        : ticket.id
+
+      openTickets.push({
+        ticketId: ticket.id,
+        botId: bot?.id ?? null,
+        botHandle: handle,
+        platform,
+        title: titleRaw.length > 100 ? `${titleRaw.slice(0, 100)}…` : titleRaw,
+        createdAt: ticket.createdAt ? new Date(ticket.createdAt).toISOString() : null,
+        updatedAt: ticket.updatedAt ? new Date(ticket.updatedAt).toISOString() : null,
+        ageMinutes: Math.round(ageMs / 60_000),
+        lastReportStatus: lastRepStatus,
+        lastReportSummary: lastRepText
+          ? lastRepText.length > 160
+            ? `${lastRepText.slice(0, 160)}…`
+            : lastRepText
+          : null,
+        reportCount: reports.length,
+        isStaleBlocked:
+          !hasActiveCli &&
+          !isBotRunning &&
+          (lastRepStatus === 'blocked' || lastRepStatus === 'question') &&
+          ageMs >= minStaleMs,
+        hasActiveCliProcess: hasActiveCli,
+        isBotRunning
+      })
+    }
+
+    const activePlatforms: readonly PlatformId[] = ['boss', 'zhilian', 'liepin', '51job']
+    let activeCliProcesses = 0
+    for (const plat of activePlatforms) {
+      if (this.getActiveCliCount) activeCliProcesses += this.getActiveCliCount(plat)
+    }
+
+    return {
+      schedules,
+      openTickets,
+      counts: {
+        activeSchedules: schedules.filter((s) => s.status === 'active').length,
+        pausedSchedules: schedules.filter((s) => s.status === 'paused').length,
+        openTickets: openTickets.length,
+        staleBlockedTickets: openTickets.filter((t) => t.isStaleBlocked).length,
+        activeCliProcesses
+      },
+      botsApiReachable
+    }
+  }
+
+  /**
+   * Pauses or resumes a recruiting schedule via local `POST /__dsh_bots/schedules/toggle`.
+   * Strictly refuses schedules belonging to non-recruiting bots (e.g. `@xs`).
+   */
+  async toggleRecruitingSchedule(params: {
+    scheduleId: string
+    active: boolean
+    reason?: string
+  }): Promise<{ ok: true; schedule: ActiveScheduleSummary } | { ok: false; code: string; message: string }> {
+    const scheduleId = params.scheduleId.trim()
+    const allRecruiting = await this.listRecruitingSchedules({ includePaused: true })
+    const matched = allRecruiting.find((s) => s.scheduleId === scheduleId)
+    if (!matched) {
+      const schedDoc = await readJsonSafe<Record<string, unknown>>(this.scheduleJsonPath)
+      const tasks = asRecord(asRecord(schedDoc?.tables)?.tasks)
+      if (tasks && scheduleId in tasks) {
+        return {
+          ok: false,
+          code: 'CROSS_DOMAIN_SCHEDULE_FORBIDDEN',
+          message: '安全隔离红线：该定时任务不属于招聘团队（或已归属隔离域），@zp 禁止操作。'
+        }
+      }
+      return {
+        ok: false,
+        code: 'SCHEDULE_NOT_FOUND',
+        message: `未找到编号为「${scheduleId}」的招聘定时任务。`
+      }
+    }
+    const creds = await this.readMobileCreds()
+    if (!creds) {
+      return {
+        ok: false,
+        code: 'DSH_BOTS_API_UNAVAILABLE',
+        message: '本机 DSH Bots 服务凭据暂不可用，请确认桌面端处于运行状态后重试。'
+      }
+    }
+    try {
+      await this.callBotsApi(creds, 'POST', 'schedules/toggle', {
+        id: scheduleId,
+        active: params.active
+      })
+      const updated: ActiveScheduleSummary = {
+        ...matched,
+        status: params.active ? 'active' : 'paused'
+      }
+      await this.recordAudit({
+        at: new Date(this.now()).toISOString(),
+        action: params.active ? 'schedule_resumed' : 'schedule_paused',
+        targetId: scheduleId,
+        botHandle: matched.botHandle,
+        platform: matched.platform,
+        reason: params.reason?.trim() || (params.active ? 'HR 指令恢复定时任务' : 'HR 指令暂停定时任务'),
+        ok: true
+      })
+      return { ok: true, schedule: updated }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err)
+      await this.recordAudit({
+        at: new Date(this.now()).toISOString(),
+        action: params.active ? 'schedule_resumed' : 'schedule_paused',
+        targetId: scheduleId,
+        botHandle: matched.botHandle,
+        platform: matched.platform,
+        reason: params.reason?.trim() || 'schedule_toggle',
+        ok: false,
+        error: msg
+      })
+      return { ok: false, code: 'SCHEDULE_TOGGLE_FAILED', message: `操作定时任务失败：${msg}` }
+    }
+  }
+
+  /**
+   * Triggers an immediate run of a recruiting schedule after verifying the target bot and platform are idle.
+   */
+  async runRecruitingScheduleNow(params: {
+    scheduleId: string
+    reason?: string
+  }): Promise<{ ok: true; schedule: ActiveScheduleSummary } | { ok: false; code: string; message: string }> {
+    const scheduleId = params.scheduleId.trim()
+    const allRecruiting = await this.listRecruitingSchedules({ includePaused: true })
+    const matched = allRecruiting.find((s) => s.scheduleId === scheduleId)
+    if (!matched) {
+      const schedDoc = await readJsonSafe<Record<string, unknown>>(this.scheduleJsonPath)
+      const tasks = asRecord(asRecord(schedDoc?.tables)?.tasks)
+      if (tasks && scheduleId in tasks) {
+        return {
+          ok: false,
+          code: 'CROSS_DOMAIN_SCHEDULE_FORBIDDEN',
+          message: '安全隔离红线：该定时任务不属于招聘团队，@zp 禁止触发。'
+        }
+      }
+      return {
+        ok: false,
+        code: 'SCHEDULE_NOT_FOUND',
+        message: `未找到编号为「${scheduleId}」的招聘定时任务。`
+      }
+    }
+    if (matched.platform && this.getActiveCliCount && this.getActiveCliCount(matched.platform) > 0) {
+      return {
+        ok: false,
+        code: 'ACTIVE_CLI_PROCESS_RUNNING',
+        message: `该定时任务对应的平台（${matched.platform}）当前有实时任务正在运行，严禁并发触发冲突轮次；请等本轮完成后再试。`
+      }
+    }
+    const creds = await this.readMobileCreds()
+    if (!creds) {
+      return {
+        ok: false,
+        code: 'DSH_BOTS_API_UNAVAILABLE',
+        message: '本机 DSH Bots 服务凭据暂不可用，请确认桌面端处于运行状态后重试。'
+      }
+    }
+    try {
+      const act = await this.callBotsApi<{ bots?: Record<string, { status?: string }> }>(
+        creds,
+        'GET',
+        'activity'
+      )
+      if (matched.botId && act.bots?.[matched.botId]?.status === 'running') {
+        return {
+          ok: false,
+          code: 'BOT_CURRENTLY_RUNNING',
+          message: `目标专员（@${matched.botHandle}）当前正在执行任务，请等待当前回合结束后再立即触发。`
+        }
+      }
+      await this.callBotsApi(creds, 'POST', 'schedules/run', { id: scheduleId })
+      await this.recordAudit({
+        at: new Date(this.now()).toISOString(),
+        action: 'schedule_run_now',
+        targetId: scheduleId,
+        botHandle: matched.botHandle,
+        platform: matched.platform,
+        reason: params.reason?.trim() || 'HR 指令立即执行定时任务',
+        ok: true
+      })
+      return { ok: true, schedule: matched }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err)
+      return { ok: false, code: 'SCHEDULE_RUN_FAILED', message: `立即触发定时任务失败：${msg}` }
+    }
+  }
+
+  /**
+   * Stops or closes recruiting tickets via `POST /__dsh_bots/tickets/:id/{stop|close}`.
+   * Hard-refuses non-recruiting tickets and any ticket whose platform has an active CLI process or running bot.
+   */
+  async stopOrCloseRecruitingTickets(params: {
+    mode: 'stop' | 'close'
+    ticketIds?: string[]
+    staleBlockedOnly?: boolean
+    minAgeMinutes?: number
+    confirmedByUser?: boolean
+    reason?: string
+    onTicketClosed?: (ticketId: string) => void
+  }): Promise<{
+    ok: boolean
+    mode: 'preview' | 'executed'
+    code?: string
+    message: string
+    targets: OpsOpenTicketSummary[]
+    processed: Array<{ ticketId: string; botHandle: string | null; ok: boolean; error?: string }>
+    refusedActive: Array<{ ticketId: string; botHandle: string | null; code: string; reason: string }>
+  }> {
+    const overview = await this.getOpsOverview({ minStaleAgeMinutes: params.minAgeMinutes ?? 30 })
+    const openById = new Map(overview.openTickets.map((t) => [t.ticketId, t]))
+
+    let selected: OpsOpenTicketSummary[] = []
+    if (params.ticketIds && params.ticketIds.length > 0) {
+      const ticketsDoc = await readJsonSafe<{ tickets?: StoredTicket[] }>(
+        path.join(this.botsCacheDir, 'tickets.json')
+      )
+      const bots = await this.readBots()
+      const botById = new Map(bots.map((b) => [b.id, b]))
+      const rawById = new Map((ticketsDoc?.tickets ?? []).map((t) => [t.id, t]))
+      for (const rawId of [...new Set(params.ticketIds.map((x) => x.trim()).filter(Boolean))]) {
+        const hit = openById.get(rawId)
+        if (hit) {
+          selected.push(hit)
+          continue
+        }
+        const raw = rawById.get(rawId)
+        if (raw) {
+          const handle = raw.botId ? botById.get(raw.botId)?.handle?.toLowerCase() ?? '' : ''
+          if (!RECRUITING_TICKET_HANDLES.has(handle)) {
+            return {
+              ok: false,
+              mode: 'preview',
+              code: 'CROSS_DOMAIN_TICKET_FORBIDDEN',
+              message: `安全隔离红线：工单「${rawId}」不属于招聘团队，@zp 严禁关闭。`,
+              targets: [],
+              processed: [],
+              refusedActive: []
+            }
+          }
+        }
+      }
+    } else if (params.staleBlockedOnly) {
+      selected = overview.openTickets.filter((t) => t.isStaleBlocked)
+    }
+
+    if (selected.length === 0) {
+      return {
+        ok: true,
+        mode: 'executed',
+        message: '当前没有符合条件的未结招聘工单需要清理。',
+        targets: [],
+        processed: [],
+        refusedActive: []
+      }
+    }
+
+    const refusedActive: Array<{ ticketId: string; botHandle: string | null; code: string; reason: string }> = []
+    const actionable: OpsOpenTicketSummary[] = []
+    for (const t of selected) {
+      if (t.hasActiveCliProcess) {
+        refusedActive.push({
+          ticketId: t.ticketId,
+          botHandle: t.botHandle,
+          code: 'ACTIVE_CLI_PROCESS_RUNNING',
+          reason: `平台 ${t.platform ?? ''} 当前有活跃 CLI 进程正在运行，严禁中途强杀工单。`
+        })
+      } else if (t.isBotRunning) {
+        refusedActive.push({
+          ticketId: t.ticketId,
+          botHandle: t.botHandle,
+          code: 'BOT_CURRENTLY_RUNNING',
+          reason: `专员 @${t.botHandle ?? ''} 当前正在运行本工单，严禁中途强杀。`
+        })
+      } else {
+        actionable.push(t)
+      }
+    }
+
+    // Batch preview guard: require explicit confirmation when stopping >1 ticket or using staleBlockedOnly selector
+    const requiresConfirm = Boolean(params.staleBlockedOnly || selected.length > 1)
+    if (requiresConfirm && params.confirmedByUser !== true) {
+      return {
+        ok: true,
+        mode: 'preview',
+        code: 'CONFIRMATION_REQUIRED',
+        message: `共找到 ${actionable.length} 条可安全清理的未结工单${refusedActive.length > 0 ? `（另有 ${refusedActive.length} 条因正在运行已自动保护跳过）` : ''}；请向 HR 列出确认后再传 confirmedByUser: true 执行。`,
+        targets: actionable,
+        processed: [],
+        refusedActive
+      }
+    }
+
+    if (actionable.length === 0) {
+      return {
+        ok: false,
+        mode: 'executed',
+        code: refusedActive[0]?.code ?? 'ACTIVE_CLI_PROCESS_RUNNING',
+        message: refusedActive[0]?.reason ?? '目标工单均处于运行保护中，未执行关闭。',
+        targets: [],
+        processed: [],
+        refusedActive
+      }
+    }
+
+    const creds = await this.readMobileCreds()
+    if (!creds) {
+      return {
+        ok: false,
+        mode: 'executed',
+        code: 'DSH_BOTS_API_UNAVAILABLE',
+        message: '本机 DSH Bots 服务凭据暂不可用，无法清理工单。',
+        targets: actionable,
+        processed: [],
+        refusedActive
+      }
+    }
+
+    const endpointSuffix = params.mode === 'close' ? 'close' : 'stop'
+    const auditAction = params.mode === 'close' ? 'ticket_closed_by_hr' : 'ticket_stopped_by_hr'
+    const processed: Array<{ ticketId: string; botHandle: string | null; ok: boolean; error?: string }> = []
+
+    for (const t of actionable) {
+      try {
+        await this.callBotsApi(creds, 'POST', `tickets/${encodeURIComponent(t.ticketId)}/${endpointSuffix}`, {})
+        params.onTicketClosed?.(t.ticketId)
+        await this.recordAudit({
+          at: new Date(this.now()).toISOString(),
+          action: auditAction,
+          targetId: t.ticketId,
+          botHandle: t.botHandle,
+          platform: t.platform,
+          reason: params.reason?.trim() || `HR 指令清理工单 (${params.mode})`,
+          ok: true
+        })
+        processed.push({ ticketId: t.ticketId, botHandle: t.botHandle, ok: true })
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err)
+        await this.recordAudit({
+          at: new Date(this.now()).toISOString(),
+          action: auditAction,
+          targetId: t.ticketId,
+          botHandle: t.botHandle,
+          platform: t.platform,
+          reason: params.reason?.trim() || `HR 指令清理工单 (${params.mode})`,
+          ok: false,
+          error: msg
+        })
+        processed.push({ ticketId: t.ticketId, botHandle: t.botHandle, ok: false, error: msg })
+      }
+    }
+
+    const okCount = processed.filter((p) => p.ok).length
+    return {
+      ok: okCount > 0 && okCount === processed.length,
+      mode: 'executed',
+      message: `已安全清理 ${okCount}/${processed.length} 条滞留工单${refusedActive.length > 0 ? `，另有 ${refusedActive.length} 条因运行中已保护跳过` : ''}。`,
+      targets: actionable,
+      processed,
+      refusedActive
+    }
   }
 }

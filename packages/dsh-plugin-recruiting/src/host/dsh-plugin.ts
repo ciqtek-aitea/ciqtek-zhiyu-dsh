@@ -21,10 +21,18 @@ import {
   type PlatformId
 } from '../shared/types.js'
 import {
+  CALIBRATION_MANAGE_TOOL_NAME,
+  CHANNEL_HANDOVER_CONTROL_TOOL_NAME,
+  CHIEF_OF_STAFF_TOOL_NAMES,
   CLEAR_DEAD_LOCK_TOOL_NAME,
+  LOCAL_CANDIDATE_LOOKUP_TOOL_NAME,
+  LOCAL_LEDGER_SUMMARY_TOOL_NAME,
+  OPS_CONTROL_TOOL_NAME,
+  ZHIYU_QUERY_TOOL_NAME,
   detectAutomatedTurnSource,
   detectChannelMutexPlatform,
   detectShellPlatformCliInvocation,
+  evaluateChiefOfStaffToolGuard,
   evaluateClearDeadLockAccessGuard,
   evaluateDisabledPlatformGuard,
   evaluatePreExecuteGuard,
@@ -77,6 +85,7 @@ import {
   attachmentsInputSchema,
   calibrationGetInputSchema,
   calibrationListInputSchema,
+  calibrationManageInputSchema,
   channelAcceptAttachmentInputSchema,
   channelAccountsInputSchema,
   channelAttachmentsInputSchema,
@@ -85,6 +94,7 @@ import {
   channelConversationsInputSchema,
   channelCursorsInputSchema,
   channelDownloadInputSchema,
+  channelHandoverControlInputSchema,
   channelHistoryInputSchema,
   channelInboxInputSchema,
   channelJobsInputSchema,
@@ -95,12 +105,16 @@ import {
   channelWhoamiInputSchema,
   jobPromptGetInputSchema,
   liepinCursorsInputSchema,
+  localCandidateLookupInputSchema,
+  localLedgerSummaryInputSchema,
+  opsControlInputSchema,
   recommendInputSchema,
   resumeInputSchema,
   saveReviewInputSchema,
   searchInputSchema,
   workbenchImportResumesInputSchema,
   zhiyuPushInputSchema,
+  zhiyuQueryInputSchema,
   zhiyuReviewersInputSchema,
   type ChannelAccountsToolResult,
   type JobPromptGetToolResult,
@@ -295,7 +309,7 @@ export interface DshToolsModuleLike {
  */
 const RECRUITING_SYSTEM_PROMPT_BASE = [
   '## 知遇 · AI 招聘工作台操作规范（四平台统一完整读写 + 附件原件自动入库 + 岗位提示词优先 + 先读全文再打招呼 + 分批增量落盘 + 审阅台强制关联 + 抗上下文膨胀 + 模式 B 受控直推知遇）',
-  '1. 四平台（猎聘 `liepin` / BOSS直聘 `boss` / 智联招聘 `zhilian` / 前程无忧 `51job`）与知遇/北森/钉钉已启用持久化内置浏览器与完整原生工具集（共 49 个工具，跨平台统一传 `platform: "liepin" | "boss" | "zhilian" | "51job"`，支持同平台多账号槽位并可通过可选参数 `account` 指定槽位 ID、备注名或登录人姓名）：只读与下载工具包括 `recruit_channel_accounts`、`recruit_channel_whoami`、`recruit_channel_jobs`、`recruit_channel_quota`、`recruit_channel_recommend`、`recruit_channel_search`、`recruit_channel_inbox`、`recruit_channel_conversations`、`recruit_channel_history`、`recruit_channel_resume`、`recruit_channel_attachments`、`recruit_channel_download`、`recruit_channel_cursors`；受控沟通写工具包括 `recruit_channel_request_attachment`、`recruit_channel_accept_attachment`（BOSS直聘专用：自动接受候选人主动发来的附件简历邀请）、`recruit_channel_send`、`recruit_channel_greet`、`recruit_channel_mark_read`（均默认 `execute: false` 预览，仅按用户明确指令传 `execute: true`；同平台多账号且无唯一岗位/候选人归属时写操作会返回 `ACCOUNT_DISAMBIGUATION_REQUIRED`，必须向 HR 明确确认目标账号后再重试）；`@zp` 专属离线死进程写锁清理工具 `recruit_channel_clear_dead_lock`（四重代码硬门禁：仅 `@zp`、仅 HR 本轮直接指令、仅死进程写锁不碰风控锁、0 网络永不重发）；审阅台与知遇工具包括 `recruit_calibration_list`、`recruit_calibration_get`、`recruit_round_save_review`、`recruit_job_prompt_get`、`recruit_job_prompt_save`、`recruit_workbench_import_resumes`、`recruit_zhiyu_reviewers`、`recruit_zhiyu_push`；北森双引擎工具包括官方 OpenAPI（`recruit_beisen_list_actions`、`recruit_beisen_describe`、`recruit_beisen_call`，已代码级硬封禁全部 Offer 写/发动作）+ 个人北森私有通道（`recruit_beisen_web_status`、`recruit_beisen_web_search_screener`、`recruit_beisen_web_screen_candidate`、`recruit_beisen_offer_meta`、`recruit_beisen_offer_list`、`recruit_beisen_offer_draft`、`recruit_beisen_offer_preview`、`recruit_beisen_offer_action`）+ 面试结果评价回读与巡检（`recruit_beisen_interview_summary`），以及钉钉/CLI 与原 8 个 `recruit_liepin_*` 兼容工具。',
+  '1. 四平台（猎聘 `liepin` / BOSS直聘 `boss` / 智联招聘 `zhilian` / 前程无忧 `51job`）与知遇/北森/钉钉已启用持久化内置浏览器与完整原生工具集（共 55 个工具，跨平台统一传 `platform: "liepin" | "boss" | "zhilian" | "51job"`，支持同平台多账号槽位并可通过可选参数 `account` 指定槽位 ID、备注名或登录人姓名）：只读与下载工具包括 `recruit_channel_accounts`、`recruit_channel_whoami`、`recruit_channel_jobs`、`recruit_channel_quota`、`recruit_channel_recommend`、`recruit_channel_search`、`recruit_channel_inbox`、`recruit_channel_conversations`、`recruit_channel_history`、`recruit_channel_resume`、`recruit_channel_attachments`、`recruit_channel_download`、`recruit_channel_cursors`；受控沟通写工具包括 `recruit_channel_request_attachment`、`recruit_channel_accept_attachment`（BOSS直聘专用：自动接受候选人主动发来的附件简历邀请）、`recruit_channel_send`、`recruit_channel_greet`、`recruit_channel_mark_read`（均默认 `execute: false` 预览，仅按用户明确指令传 `execute: true`；同平台多账号且无唯一岗位/候选人归属时写操作会返回 `ACCOUNT_DISAMBIGUATION_REQUIRED`，必须向 HR 明确确认目标账号后再重试）；`@zp` 专属大管家治理与秒查工具（7 个，均硬禁止子专员/`@xs`/外部钉钉调用）包括：`recruit_channel_clear_dead_lock`（四重硬门禁离线清死进程写锁）、`recruit_channel_handover_control`（托管/人工接管安全切换，严禁解风控锁）、`recruit_ops_control`（定时任务与滞留工单统一大盘及安全治理）、`recruit_local_ledger_summary`（100% 离线 <100ms 四平台本地总账与收班日报）、`recruit_local_candidate_lookup`（100% 离线跨平台历史触达秒查）、`recruit_calibration_manage`（对话式校准台标记/定稿自动推知遇开关/失败重试/草稿清理）、`recruit_zhiyu_query`（本人 OneID 严格只读直查知遇筛选进展与面试官待筛统计）；审阅台与知遇工具包括 `recruit_calibration_list`、`recruit_calibration_get`、`recruit_round_save_review`、`recruit_job_prompt_get`、`recruit_job_prompt_save`、`recruit_workbench_import_resumes`、`recruit_zhiyu_reviewers`、`recruit_zhiyu_push`；北森双引擎工具包括官方 OpenAPI（`recruit_beisen_list_actions`、`recruit_beisen_describe`、`recruit_beisen_call`，已代码级硬封禁全部 Offer 写/发动作）+ 个人北森私有通道（`recruit_beisen_web_status`、`recruit_beisen_web_search_screener`、`recruit_beisen_web_screen_candidate`、`recruit_beisen_offer_meta`、`recruit_beisen_offer_list`、`recruit_beisen_offer_draft`、`recruit_beisen_offer_preview`、`recruit_beisen_offer_action`）+ 面试结果评价回读与巡检（`recruit_beisen_interview_summary`），以及钉钉/CLI 与原 8 个 `recruit_liepin_*` 兼容工具。',
   '2. 遵循用户明确指令（附件简历 vs 在线简历）与会话默认自动标已读：严格按用户任务目标执行——若用户明确要求收集/导入「附件简历原件」（PDF/Word），先调用 `recruit_channel_attachments` / `recruit_channel_history` 核查已收附件或待接受邀请；BOSS直聘如发现候选人主动发来待接受的附件简历请求，直接调用 `recruit_channel_accept_attachment({ platform: "boss", uid, securityId, friendSource: 0, execute: true })` 接受后，立即调用 `recruit_channel_download` 下载原件（自动校验 SHA-256 并无损入库到「招聘审阅台」解锁 PDF 原件视图，完成评分入台后按规则 `recruit_zhiyu_push`），若用户要求向候选人索要附件则调用 `recruit_channel_request_attachment`；若用户要求抓取/审阅「在线简历」，则调用 `recruit_channel_resume`；绝不擅自拦截或替代用户指定的抓取类型。另：CLI 封装层已默认开启「处理聊天即自动标已读」——只要成功调用单会话聊天工具（`recruit_channel_history` / `recruit_channel_attachments` / `recruit_channel_download` / `recruit_channel_request_attachment` / `recruit_channel_accept_attachment` / `recruit_channel_send`），宿主机即像真人点进聊天窗口一样默认自动把该会话未读消息置为已读（猎聘/BOSS/智联自动生效并回传 `autoMarkRead`；前程无忧因上游 CLI 暂未暴露 `mark-read` 自动跳过不报错），无需用户提示也无需重复手动调用 `recruit_channel_mark_read`。',
   '3. 审阅台强制关联红线（严禁绕开原生工具）：无论从推荐、搜索还是未读沟通/会话列表（`recruit_channel_inbox` / `recruit_channel_conversations` / `recruit_channel_history`）抓简历或下载附件，1~20 人小批量严禁手写 bash/node 脚本绕开原生工具，必须直接调用 `recruit_channel_resume` / `recruit_channel_download`（可配 `recruit_round_save_review`），让右侧「招聘审阅台」实时展示转动圆圈「正在抓取简历 / 正在下载附件简历原件」并逐人入库；若超大批量确实通过脚本调用 `recruit-<platform>.mjs resume/download --out <dir>`，完成后必须调用 `recruit_workbench_import_resumes` 导入审阅台，绝不可仅输出 `.md`/`.csv` 文件。',
   '4. 抗上下文膨胀硬规范（严禁源码翻找）：所有推荐/搜索/未读沟通/会话/聊天记录/简历/附件工具返回均已显式标准化并精简上下文；查询搜索筛选项请直接调用 `recruit_channel_search({ platform, schemaOnly: true })`；`recruit_channel_conversations` 支持 `action: "schema" | "filters" | "count" | "search" | "quick-greetings"` 及智联聊天筛选参数（`tab`、`tag`、`unread`、`jobId`、`keyword`、`messageType`、`contact`、`messageTime`、`chatStatus`），查聊天筛选项直接调 `action: "schema"`（离线零网络）。严禁调用 Shell/bash/grep/cat/read 去翻阅或检索 `recruiting-skills` 仓库源码（如 `store.mjs`、`cli/*.mjs`、`operations.mjs`）来猜测 `candidateRef` 或内部字段！',
@@ -447,6 +461,15 @@ export const DINGTALK_HM_FORBIDDEN_CALIBRATION_TOOLS = new Set([
   'recruit_calibration_get'
 ])
 
+export const DINGTALK_HM_FORBIDDEN_CHIEF_OF_STAFF_TOOLS = new Set<string>([
+  CHANNEL_HANDOVER_CONTROL_TOOL_NAME,
+  OPS_CONTROL_TOOL_NAME,
+  LOCAL_LEDGER_SUMMARY_TOOL_NAME,
+  LOCAL_CANDIDATE_LOOKUP_TOOL_NAME,
+  CALIBRATION_MANAGE_TOOL_NAME,
+  ZHIYU_QUERY_TOOL_NAME
+])
+
 /**
  * Safe bounded-depth detector for the `[DINGTALK_HM_SESSION]` external Hiring Manager envelope
  * inside DSH `session/event` payloads or tool execution context objects.
@@ -497,6 +520,14 @@ export function evaluateDingTalkHmToolGuard(
       code: 'EXTERNAL_SESSION_FORBIDDEN',
       reason:
         '安全隔离红线：外部钉钉用人部门会话（[DINGTALK_HM_SESSION]）禁止调用离线清锁工具；仅限 HR 在内部对话中直接向招聘总控 @zp 发出指令。'
+    }
+  }
+  if (DINGTALK_HM_FORBIDDEN_CHIEF_OF_STAFF_TOOLS.has(cleanName)) {
+    return {
+      allowed: false,
+      code: 'DINGTALK_HM_CHIEF_OF_STAFF_FORBIDDEN',
+      reason:
+        '安全隔离红线：外部钉钉用人部门会话（[DINGTALK_HM_SESSION]）禁止调用招聘大管家治理、本地总账、校准台配置与知遇查询工具；请由 HR 在知遇桌面/手机工作台内部对话中使用。'
     }
   }
   if (DINGTALK_HM_FORBIDDEN_ZHIYU_TOOLS.has(cleanName)) {
@@ -706,6 +737,166 @@ export const IMPORT_RESUMES_OUTPUT_SCHEMA: DshValueSchemaSpec = {
       required: true,
       items: { type: 'string' }
     }
+  }
+}
+
+/** Strict DSH ValueSchemaSpec for Item #340 Chief-of-Staff governance/ledger/Zhiyu outputs (explicit `additionalProperties: false`). */
+export const CHANNEL_HANDOVER_CONTROL_OUTPUT_SCHEMA: DshValueSchemaSpec = {
+  type: 'object',
+  additionalProperties: false,
+  properties: {
+    ok: { type: 'boolean', required: true },
+    action: { type: 'string', required: true },
+    code: { type: 'string' },
+    message: { type: 'string' },
+    platform: { type: 'string' },
+    accountId: { type: 'string' },
+    label: { type: 'string' },
+    state: { type: 'string' },
+    lockMode: { type: 'string' },
+    aiCanExecute: { type: 'boolean' },
+    alreadyAiReady: { type: 'boolean' },
+    staleLockCount: { type: 'integer' },
+    warning: { type: 'string' },
+    count: { type: 'integer' },
+    slots: { type: 'json' }
+  }
+}
+
+export const OPS_CONTROL_OUTPUT_SCHEMA: DshValueSchemaSpec = {
+  type: 'object',
+  additionalProperties: false,
+  properties: {
+    ok: { type: 'boolean', required: true },
+    action: { type: 'string', required: true },
+    mode: { type: 'string' },
+    code: { type: 'string' },
+    message: { type: 'string' },
+    schedules: { type: 'json' },
+    schedule: { type: 'json' },
+    openTickets: { type: 'json' },
+    channelSummary: { type: 'json' },
+    counts: { type: 'json' },
+    botsApiReachable: { type: 'boolean' },
+    targets: { type: 'json' },
+    processed: { type: 'json' },
+    refusedActive: { type: 'json' }
+  }
+}
+
+export const LOCAL_LEDGER_SUMMARY_OUTPUT_SCHEMA: DshValueSchemaSpec = {
+  type: 'object',
+  additionalProperties: false,
+  properties: {
+    ok: { type: 'boolean', required: true },
+    period: { type: 'json', required: true },
+    totals: { type: 'json', required: true },
+    jobsOverview: { type: 'json', required: true },
+    byPlatformAccount: { type: 'json', required: true },
+    byJob: { type: 'json', required: true },
+    shiftReportMarkdown: { type: 'string' },
+    performanceMs: { type: 'integer', required: true }
+  }
+}
+
+export const LOCAL_CANDIDATE_LOOKUP_OUTPUT_SCHEMA: DshValueSchemaSpec = {
+  type: 'object',
+  additionalProperties: false,
+  properties: {
+    ok: { type: 'boolean', required: true },
+    code: { type: 'string' },
+    message: { type: 'string' },
+    query: { oneOf: [{ type: 'string' }, { type: 'null' }] },
+    uid: { oneOf: [{ type: 'string' }, { type: 'null' }] },
+    totalMatched: { type: 'integer' },
+    returnedCount: { type: 'integer' },
+    ambiguousNameMatch: { type: 'boolean' },
+    ambiguousNotice: { oneOf: [{ type: 'string' }, { type: 'null' }] },
+    items: { type: 'json' },
+    performanceMs: { type: 'integer' }
+  }
+}
+
+export const CALIBRATION_MANAGE_OUTPUT_SCHEMA: DshValueSchemaSpec = {
+  type: 'object',
+  additionalProperties: false,
+  properties: {
+    ok: { type: 'boolean', required: true },
+    action: { type: 'string', required: true },
+    mode: { type: 'string' },
+    code: { type: 'string' },
+    message: { type: 'string' },
+    updatedCount: { type: 'integer' },
+    total: { type: 'integer' },
+    retryableCount: { type: 'integer' },
+    unknownLockedCount: { type: 'integer' },
+    readyCount: { type: 'integer' },
+    retriedCount: { type: 'integer' },
+    succeededCount: { type: 'integer' },
+    draftCount: { type: 'integer' },
+    deletedCount: { type: 'integer' },
+    deletedKeys: { type: 'json' },
+    jobKey: { type: 'string' },
+    jobTitle: { type: 'string' },
+    calibrationStatus: { type: 'string' },
+    targetCalibrationStatus: { type: 'string' },
+    autoPushEnabled: { type: 'boolean' },
+    enabledAt: { oneOf: [{ type: 'string' }, { type: 'null' }] },
+    recommendedJobTitle: { oneOf: [{ type: 'string' }, { type: 'null' }] },
+    reviewerIds: { type: 'json' },
+    reviewerNames: { type: 'json' },
+    resolvedReviewers: { type: 'json' },
+    watermarkPolicy: { type: 'string' },
+    query: { type: 'string' },
+    reviewers: { type: 'json' },
+    candidates: { type: 'json' },
+    jobs: { type: 'json' },
+    ready: { type: 'json' },
+    blocked: { type: 'json' },
+    results: { type: 'json' },
+    items: { type: 'json' }
+  }
+}
+
+export const ZHIYU_QUERY_OUTPUT_SCHEMA: DshValueSchemaSpec = {
+  type: 'object',
+  additionalProperties: false,
+  properties: {
+    ok: { type: 'boolean', required: true },
+    mode: { type: 'string', required: true },
+    code: { type: 'string' },
+    message: { type: 'string' },
+    scope: { type: 'string' },
+    degradedFromAdmin: { type: 'boolean' },
+    truncatedForContextBudget: { type: 'boolean' },
+    identity: { type: 'json' },
+    identityMatch: { oneOf: [{ type: 'string' }, { type: 'null' }] },
+    reviewer: { type: 'json' },
+    summary: { type: 'json' },
+    byRole: { type: 'json' },
+    pendingSamples: { type: 'json' },
+    totalVisibleBatches: { type: 'integer' },
+    myOpenTaskCount: { type: 'integer' },
+    recentBatches: { type: 'json' },
+    executionTotals: { type: 'json' },
+    period: { type: 'json' },
+    totals: { type: 'json' },
+    departments: { type: 'json' },
+    rows: { type: 'json' },
+    total: { type: 'integer' },
+    totalReal: { type: 'integer' },
+    totalRealMatched: { type: 'integer' },
+    totalActive: { type: 'integer' },
+    page: { type: 'integer' },
+    pages: { type: 'integer' },
+    batch: { type: 'json' },
+    candidateCount: { type: 'integer' },
+    candidates: { type: 'json' },
+    hasFeedback: { type: 'boolean' },
+    feedback: { type: 'json' },
+    guidance: { type: 'json' },
+    items: { type: 'json' },
+    note: { type: 'string' }
   }
 }
 
@@ -8245,6 +8436,477 @@ export function buildRecruitingDshToolSpecs(
         kind: 'other',
         rawInput: args
       })
+    },
+    {
+      name: CHANNEL_HANDOVER_CONTROL_TOOL_NAME,
+      description:
+        '【@zp 专属】查看四平台账号托管与人工接管状态（status），或在 HR 本轮直接指令下安全切换人工接管（takeover_human）与归还 AI 就绪态（release_to_ai）。严禁解除风控锁/platform-stop.json/验证码（硬拒 BOT_CLEAR_HOLD_FORBIDDEN）；定时与专员回合严禁写操作。',
+      environment: 'independent',
+      timeoutMs: 15_000,
+      isConcurrencySafe: () => false,
+      parameters: {
+        action: {
+          type: 'string',
+          enum: ['status', 'takeover_human', 'release_to_ai'],
+          required: true,
+          description: 'status 查状态 | takeover_human 切为人工接管 | release_to_ai 归还 AI 就绪态。'
+        },
+        platform: {
+          type: 'string',
+          enum: ['liepin', 'boss', 'zhilian', '51job'],
+          description: '目标招聘平台（status 可省，切换模式必填）。'
+        },
+        account: ACCOUNT_PARAM_SPEC,
+        reason: {
+          type: 'string',
+          description: '可选：HR 指令说明（写入本地审计日志）。'
+        }
+      },
+      output: {
+        schema: CHANNEL_HANDOVER_CONTROL_OUTPUT_SCHEMA,
+        render: renderJsonText
+      },
+      execute: async (args, exec) => {
+        const parsed = channelHandoverControlInputSchema.safeParse(args)
+        if (!parsed.success) {
+          throw new ToolArgsErrorCtor(parsed.error.issues.map((i) => `${i.path.join('.')}: ${i.message}`))
+        }
+        const sessionId = extractSessionIdFromExec(exec)
+        const callerBotHandle = extractCallerBotHandleFromExec(exec)
+        const automatedSource = detectAutomatedTurnSource(exec)
+        const res = await host.toolRegistry.invokeTool(
+          CHANNEL_HANDOVER_CONTROL_TOOL_NAME,
+          parsed.data as Record<string, unknown>,
+          {
+            sessionId,
+            callerBotHandle,
+            isDingTalkHmSession: hasDingTalkHmSessionMarker(exec),
+            isAutomatedTurn: automatedSource !== null,
+            automatedTurnSource: automatedSource
+          }
+        )
+        return toLosslessJson(res)
+      },
+      presentCall: (args) => ({
+        card: 'generic',
+        title: `账号托管状态治理（${String(args.action ?? 'status')}）`,
+        kind: 'other',
+        rawInput: args
+      })
+    },
+    {
+      name: OPS_CONTROL_TOOL_NAME,
+      description:
+        '【@zp 专属】零外网统一运维大盘与安全治理：1 次调用查看全部招聘定时任务、滞留 blocked 工单、活跃 CLI 与账号健康度（overview），或在 HR 直接指令下暂停/恢复/立即触发招聘定时任务（pause_schedule/resume_schedule/run_schedule_now）及清理历史滞留工单（stop_ticket/close_ticket，绝不强杀正在运行的活跃 CLI 进程）。',
+      environment: 'independent',
+      timeoutMs: 15_000,
+      isConcurrencySafe: () => false,
+      parameters: {
+        action: {
+          type: 'string',
+          enum: [
+            'overview',
+            'pause_schedule',
+            'resume_schedule',
+            'run_schedule_now',
+            'stop_ticket',
+            'close_ticket'
+          ],
+          required: true,
+          description: '运维动作。'
+        },
+        platform: {
+          type: 'string',
+          enum: ['boss', 'zhilian', 'liepin', '51job', 'beisen'],
+          description: '可选：按平台/北森过滤。'
+        },
+        scheduleId: {
+          type: 'string',
+          description: 'pause_schedule / resume_schedule / run_schedule_now 必填定时任务 ID。'
+        },
+        ticketIds: {
+          type: 'array',
+          items: { type: 'string' },
+          description: 'stop_ticket / close_ticket 指定工单 ID 列表（最多 20 个）。'
+        },
+        staleBlockedOnly: {
+          type: 'boolean',
+          description: '可选：批量筛选滞留 blocked/question 工单（未传 confirmedByUser=true 时仅预览）。'
+        },
+        minAgeMinutes: {
+          type: 'integer',
+          description: '可选：滞留判定最小静默分钟数（默认 30）。'
+        },
+        confirmedByUser: {
+          type: 'boolean',
+          description: '批量关闭工单时必须获 HR 确认后传 true。'
+        },
+        reason: {
+          type: 'string',
+          description: '可选：操作说明（写入本地审计日志）。'
+        }
+      },
+      output: {
+        schema: OPS_CONTROL_OUTPUT_SCHEMA,
+        render: renderJsonText
+      },
+      execute: async (args, exec) => {
+        const parsed = opsControlInputSchema.safeParse(args)
+        if (!parsed.success) {
+          throw new ToolArgsErrorCtor(parsed.error.issues.map((i) => `${i.path.join('.')}: ${i.message}`))
+        }
+        const sessionId = extractSessionIdFromExec(exec)
+        const callerBotHandle = extractCallerBotHandleFromExec(exec)
+        const automatedSource = detectAutomatedTurnSource(exec)
+        const res = await host.toolRegistry.invokeTool(
+          OPS_CONTROL_TOOL_NAME,
+          parsed.data as Record<string, unknown>,
+          {
+            sessionId,
+            callerBotHandle,
+            isDingTalkHmSession: hasDingTalkHmSessionMarker(exec),
+            isAutomatedTurn: automatedSource !== null,
+            automatedTurnSource: automatedSource
+          }
+        )
+        return toLosslessJson(res)
+      },
+      presentCall: (args) => ({
+        card: 'generic',
+        title: `招聘定时任务与工单治理（${String(args.action ?? 'overview')}）`,
+        kind: 'other',
+        rawInput: args
+      })
+    },
+    {
+      name: LOCAL_LEDGER_SUMMARY_TOOL_NAME,
+      description:
+        '【@zp 专属 · 100% 离线 <100ms 零外网】聚合四平台本地 SQLite 账本、校准台档案、智联日安全配额（35 招呼 / 15 导出）与岗位画像，秒级返回今日/昨日/近7日/自定义日期（北京时间）总账与确定性收班日报（shiftReportMarkdown），无需派单给子专员。',
+      environment: 'independent',
+      timeoutMs: 15_000,
+      isConcurrencySafe: () => true,
+      parameters: {
+        range: {
+          type: 'string',
+          enum: ['today', 'yesterday', 'last_7_days', 'custom'],
+          description: '统计时间范围（默认 today，按北京时间）。'
+        },
+        from: {
+          type: 'string',
+          description: 'range=custom 起始日期（YYYY-MM-DD）。'
+        },
+        to: {
+          type: 'string',
+          description: 'range=custom 结束日期（YYYY-MM-DD）。'
+        },
+        platform: {
+          type: 'string',
+          enum: ['liepin', 'boss', 'zhilian', '51job'],
+          description: '可选：按平台过滤。'
+        },
+        account: ACCOUNT_PARAM_SPEC,
+        jobTitle: {
+          type: 'string',
+          description: '可选：按岗位名称关键词过滤。'
+        },
+        includeShiftReport: {
+          type: 'boolean',
+          description: '是否附带确定性收班日报 Markdown（默认 true）。'
+        }
+      },
+      output: {
+        schema: LOCAL_LEDGER_SUMMARY_OUTPUT_SCHEMA,
+        render: renderJsonText
+      },
+      execute: async (args, exec) => {
+        const parsed = localLedgerSummaryInputSchema.safeParse(args)
+        if (!parsed.success) {
+          throw new ToolArgsErrorCtor(parsed.error.issues.map((i) => `${i.path.join('.')}: ${i.message}`))
+        }
+        const sessionId = extractSessionIdFromExec(exec)
+        const callerBotHandle = extractCallerBotHandleFromExec(exec)
+        const automatedSource = detectAutomatedTurnSource(exec)
+        const res = await host.toolRegistry.invokeTool(
+          LOCAL_LEDGER_SUMMARY_TOOL_NAME,
+          parsed.data as Record<string, unknown>,
+          {
+            sessionId,
+            callerBotHandle,
+            isDingTalkHmSession: hasDingTalkHmSessionMarker(exec),
+            isAutomatedTurn: automatedSource !== null,
+            automatedTurnSource: automatedSource
+          }
+        )
+        return toLosslessJson(res)
+      },
+      presentCall: (args) => ({
+        card: 'generic',
+        title: `离线秒查本地招聘总账（${String(args.range ?? 'today')}）`,
+        kind: 'other',
+        rawInput: args
+      })
+    },
+    {
+      name: LOCAL_CANDIDATE_LOOKUP_TOOL_NAME,
+      description:
+        '【@zp 专属 · 100% 离线 <100ms 零外网】跨四平台本地 SQLite 账本与校准台秒查某位候选人历史触达记录（平台/账号/打招呼/附件原件/人工判定/知遇推送状态），同名自动标注歧义绝不误合并。',
+      environment: 'independent',
+      timeoutMs: 15_000,
+      isConcurrencySafe: () => true,
+      parameters: {
+        query: {
+          type: 'string',
+          description: '候选人姓名、公司或关键词（与 uid 二选一）。'
+        },
+        uid: {
+          type: 'string',
+          description: '精确 UID / candidateRef（与 query 二选一）。'
+        },
+        platform: {
+          type: 'string',
+          enum: ['liepin', 'boss', 'zhilian', '51job'],
+          description: '可选：限定平台。'
+        },
+        account: ACCOUNT_PARAM_SPEC,
+        limit: {
+          type: 'integer',
+          description: '最大返回条数（默认 10，最高 30）。'
+        }
+      },
+      output: {
+        schema: LOCAL_CANDIDATE_LOOKUP_OUTPUT_SCHEMA,
+        render: renderJsonText
+      },
+      execute: async (args, exec) => {
+        const parsed = localCandidateLookupInputSchema.safeParse(args)
+        if (!parsed.success) {
+          throw new ToolArgsErrorCtor(parsed.error.issues.map((i) => `${i.path.join('.')}: ${i.message}`))
+        }
+        const sessionId = extractSessionIdFromExec(exec)
+        const callerBotHandle = extractCallerBotHandleFromExec(exec)
+        const automatedSource = detectAutomatedTurnSource(exec)
+        const res = await host.toolRegistry.invokeTool(
+          LOCAL_CANDIDATE_LOOKUP_TOOL_NAME,
+          parsed.data as Record<string, unknown>,
+          {
+            sessionId,
+            callerBotHandle,
+            isDingTalkHmSession: hasDingTalkHmSessionMarker(exec),
+            isAutomatedTurn: automatedSource !== null,
+            automatedTurnSource: automatedSource
+          }
+        )
+        return toLosslessJson(res)
+      },
+      presentCall: (args) => ({
+        card: 'generic',
+        title: `离线秒查候选人历史：${String(args.query ?? args.uid ?? '')}`,
+        kind: 'other',
+        rawInput: args
+      })
+    },
+    {
+      name: CALIBRATION_MANAGE_TOOL_NAME,
+      description:
+        '【@zp 专属】对话式校准台与自动推知遇治理：标记候选人人工判定与备注（set_verdict）、岗位定稿并绑定知遇推荐岗/面试官及开关自动推知遇（configure_job_auto_push，严守水位线绝不补推历史旧附件）、查看与确认重试失败推送（list_failed_pushes / retry_failed_push，硬拒退出码 4 未知态与人工不合适）、清理草稿岗位（cleanup_job_drafts）。写操作仅限 HR 本轮直接对话。',
+      environment: 'independent',
+      timeoutMs: 30_000,
+      isConcurrencySafe: () => false,
+      parameters: {
+        action: {
+          type: 'string',
+          enum: [
+            'set_verdict',
+            'configure_job_auto_push',
+            'list_failed_pushes',
+            'retry_failed_push',
+            'cleanup_job_drafts'
+          ],
+          required: true,
+          description: '校准台治理动作。'
+        },
+        items: {
+          type: 'array',
+          items: { type: 'json' },
+          description: 'set_verdict 必填：[{ uid?, name?, platform?, verdict: "approved"|"rejected"|"pending", note? }]（最多 20 人）。'
+        },
+        jobKey: {
+          type: 'string',
+          description: 'configure_job_auto_push 可选：精确岗位 jobKey。'
+        },
+        jobTitle: {
+          type: 'string',
+          description: 'configure_job_auto_push 可选：岗位名称。'
+        },
+        platform: {
+          type: 'string',
+          enum: ['liepin', 'boss', 'zhilian', '51job', 'all'],
+          description: '可选：归属平台。'
+        },
+        account: ACCOUNT_PARAM_SPEC,
+        calibrationStatus: {
+          type: 'string',
+          enum: ['calibrating', 'calibrated'],
+          description: '岗位校准状态（开启自动推必须为 calibrated）。'
+        },
+        autoPushEnabled: {
+          type: 'boolean',
+          description: '是否开启「收到已验证本人原件自动发起知遇业务筛选」。'
+        },
+        recommendedJobTitle: {
+          type: 'string',
+          description: '可选：知遇目标推荐岗位名（跨岗推荐时指定）。'
+        },
+        recommendedJobKey: {
+          type: 'string',
+          description: '可选：知遇目标推荐岗位 Key。'
+        },
+        reviewerIds: {
+          type: 'array',
+          items: { type: 'string' },
+          description: '已核验的知遇面试官 OneID userId 列表。'
+        },
+        reviewerProfiles: {
+          type: 'array',
+          items: { type: 'json' },
+          description: '可选：面试官档案快照。'
+        },
+        reviewerQueries: {
+          type: 'array',
+          items: { type: 'string' },
+          description: '可选：面试官姓名关键词列表（宿主机自动调用知遇目录校验 uniqueMatch，重名即停下请示）。'
+        },
+        candidateUids: {
+          type: 'array',
+          items: { type: 'string' },
+          description: 'retry_failed_push 可选：指定要重试的候选人 UID 列表。'
+        },
+        jobKeys: {
+          type: 'array',
+          items: { type: 'string' },
+          description: 'cleanup_job_drafts 可选：指定清理的 draft jobKey 列表。'
+        },
+        confirmedByUser: {
+          type: 'boolean',
+          description: '开启自动推/重试推送/清理草稿执行前须获 HR 确认并传 true（否则仅返回预览）。'
+        }
+      },
+      output: {
+        schema: CALIBRATION_MANAGE_OUTPUT_SCHEMA,
+        render: renderJsonText
+      },
+      execute: async (args, exec) => {
+        const parsed = calibrationManageInputSchema.safeParse(args)
+        if (!parsed.success) {
+          throw new ToolArgsErrorCtor(parsed.error.issues.map((i) => `${i.path.join('.')}: ${i.message}`))
+        }
+        const sessionId = extractSessionIdFromExec(exec)
+        const callerBotHandle = extractCallerBotHandleFromExec(exec)
+        const automatedSource = detectAutomatedTurnSource(exec)
+        const res = await host.toolRegistry.invokeTool(
+          CALIBRATION_MANAGE_TOOL_NAME,
+          parsed.data as Record<string, unknown>,
+          {
+            sessionId,
+            callerBotHandle,
+            isDingTalkHmSession: hasDingTalkHmSessionMarker(exec),
+            isAutomatedTurn: automatedSource !== null,
+            automatedTurnSource: automatedSource
+          }
+        )
+        return toLosslessJson(res)
+      },
+      presentCall: (args) => ({
+        card: 'generic',
+        title: `校准台配置与治理（${String(args.action ?? '')}）`,
+        kind: 'other',
+        rawInput: args
+      })
+    },
+    {
+      name: ZHIYU_QUERY_TOOL_NAME,
+      description:
+        '【@zp 专属 · 严格只读】使用当前 HR 本人知遇 OneID 设备码凭据直查知遇业务筛选进展、面试官待筛积压（如“宋效明还有多少简历没筛？”）、候选人状态与管理统计（非管理员自动优雅降级为本人可见批次）。零写入，绝不使用全局分析令牌。',
+      environment: 'independent',
+      timeoutMs: 30_000,
+      isConcurrencySafe: () => true,
+      parameters: {
+        mode: {
+          type: 'string',
+          enum: [
+            'overview',
+            'batches',
+            'batch_detail',
+            'results',
+            'reviewer_backlog',
+            'candidate_status',
+            'my_tasks',
+            'execution_stats',
+            'hrbp_stats'
+          ],
+          required: true,
+          description: '只读查询模式。'
+        },
+        batchId: { type: 'string', description: '批次 ID（batch_detail 必填，results/my_tasks 可选）。' },
+        reviewerId: { type: 'string', description: '面试官 OneID userId。' },
+        reviewerQuery: { type: 'string', description: '面试官姓名或工号（宿主机自动核验 uniqueMatch）。' },
+        candidateName: { type: 'string', description: '候选人姓名（candidate_status）。' },
+        uid: { type: 'string', description: '候选人平台 UID（candidate_status 配合 platform+account）。' },
+        platform: {
+          type: 'string',
+          enum: ['liepin', 'boss', 'zhilian', '51job'],
+          description: '可选：来源平台。'
+        },
+        account: { type: 'string', description: '可选：来源账号。' },
+        role: { type: 'string', description: '可选：岗位名称关键词。' },
+        department: { type: 'string', description: '可选：一级部门（execution_stats / hrbp_stats）。' },
+        status: {
+          type: 'string',
+          enum: ['pending', 'hold', 'interview', 'reject', 'open', 'all'],
+          description: '可选：筛选状态。'
+        },
+        range: {
+          type: 'string',
+          enum: ['this-week', 'last-week', 'this-month', 'last-month', 'custom', 'all'],
+          description: '可选：统计时间段。'
+        },
+        from: { type: 'string', description: '可选：起始日期（YYYY-MM-DD）。' },
+        to: { type: 'string', description: '可选：结束日期（YYYY-MM-DD）。' },
+        q: { type: 'string', description: '可选：搜索关键词。' },
+        page: { type: 'integer', description: '页码（默认 1）。' },
+        pageSize: { type: 'integer', description: '每页条数（默认 20，最高 50）。' }
+      },
+      output: {
+        schema: ZHIYU_QUERY_OUTPUT_SCHEMA,
+        render: renderJsonText
+      },
+      execute: async (args, exec) => {
+        const parsed = zhiyuQueryInputSchema.safeParse(args)
+        if (!parsed.success) {
+          throw new ToolArgsErrorCtor(parsed.error.issues.map((i) => `${i.path.join('.')}: ${i.message}`))
+        }
+        const sessionId = extractSessionIdFromExec(exec)
+        const callerBotHandle = extractCallerBotHandleFromExec(exec)
+        const automatedSource = detectAutomatedTurnSource(exec)
+        const res = await host.toolRegistry.invokeTool(
+          ZHIYU_QUERY_TOOL_NAME,
+          parsed.data as Record<string, unknown>,
+          {
+            sessionId,
+            callerBotHandle,
+            isDingTalkHmSession: hasDingTalkHmSessionMarker(exec),
+            isAutomatedTurn: automatedSource !== null,
+            automatedTurnSource: automatedSource
+          }
+        )
+        return toLosslessJson(res)
+      },
+      presentCall: (args) => ({
+        card: 'generic',
+        title: `知遇只读直查（${String(args.mode ?? 'overview')}）`,
+        kind: 'other',
+        rawInput: args
+      })
     }
   ]
 }
@@ -8459,6 +9121,41 @@ export function createRecruitingDshTools(
           if (!clearDecision.allowed) {
             const err = new Error(clearDecision.reason) as Error & { code?: string }
             err.code = clearDecision.code
+            throw err
+          }
+        }
+        if (CHIEF_OF_STAFF_TOOL_NAMES.has(spec.name)) {
+          const domainResolver = host.commissionRuntimeManager.getDomainResolver()
+          const resolvedBot = sessionId ? domainResolver.resolveBotForSession(sessionId) : null
+          const ticketOrigin = domainResolver.inspectSessionTicketOrigin(sessionId)
+          const callerDomain = domainResolver.resolveSessionDomain(sessionId)
+          const callerBotHandle =
+            extractCallerBotHandleFromExec(exec) ??
+            (resolvedBot?.handle
+              ? String(resolvedBot.handle).replace(/^@+/, '').toLowerCase()
+              : null) ??
+            ticketOrigin.botHandle
+          const autoSrc =
+            sessionFlags?.automatedTurnSource ??
+            detectAutomatedTurnSource(exec) ??
+            (ticketOrigin.isScheduleOriginated
+              ? `ticket:${ticketOrigin.via ?? ticketOrigin.requesterKind ?? 'schedule'}`
+              : null)
+          const cosDecision = evaluateChiefOfStaffToolGuard({
+            toolName: spec.name,
+            args,
+            callerBotHandle,
+            callerDomain,
+            isDispatcherSession: domainResolver.isDispatcherSession(sessionId),
+            isDingTalkHmSession: isHm,
+            isAutomatedTurn: sessionFlags?.isAutomatedTurn === true || autoSrc !== null,
+            automatedTurnSource: autoSrc,
+            isTicketSession: ticketOrigin.isTicketSession,
+            isScheduleOriginatedTicket: ticketOrigin.isScheduleOriginated
+          })
+          if (!cosDecision.allowed) {
+            const err = new Error(cosDecision.reason) as Error & { code?: string }
+            err.code = cosDecision.code
             throw err
           }
         }
@@ -8791,6 +9488,40 @@ export async function apply(
     })
   }
 
+  const evaluateChiefOfStaffGuardForExec = (
+    exec: DshToolExecution,
+    argObj: Record<string, unknown> | undefined,
+    sessionId: string | null
+  ) => {
+    if (!CHIEF_OF_STAFF_TOOL_NAMES.has(exec.name.trim())) {
+      return { allowed: true as const }
+    }
+    const resolvedBot = sessionId ? domainResolver.resolveBotForSession(sessionId) : null
+    const ticketOrigin = domainResolver.inspectSessionTicketOrigin(sessionId)
+    const callerDomain = domainResolver.resolveSessionDomain(sessionId)
+    const callerBotHandle =
+      extractCallerBotHandleFromExec(exec) ??
+      (resolvedBot?.handle ? String(resolvedBot.handle).replace(/^@+/, '').toLowerCase() : null) ??
+      ticketOrigin.botHandle
+    const automatedTurnSource = resolveAutomatedTurnSourceForExec(exec, sessionId)
+    return evaluateChiefOfStaffToolGuard({
+      toolName: exec.name,
+      args: argObj,
+      callerBotHandle,
+      callerDomain,
+      isDispatcherSession: domainResolver.isDispatcherSession(sessionId),
+      isDingTalkHmSession: isActiveDingTalkHmExec(exec, sessionId),
+      isAutomatedTurn: automatedTurnSource !== null,
+      automatedTurnSource:
+        automatedTurnSource ??
+        (ticketOrigin.isScheduleOriginated
+          ? `ticket:${ticketOrigin.via ?? ticketOrigin.requesterKind ?? 'schedule'}`
+          : null),
+      isTicketSession: ticketOrigin.isTicketSession,
+      isScheduleOriginatedTicket: ticketOrigin.isScheduleOriginated
+    })
+  }
+
   ctx.effect(
     () =>
       ctx.tools.guard((exec) => {
@@ -8844,6 +9575,19 @@ export async function apply(
               name: 'RecruitingPolicyError',
               code: deadLockGuardDecision.code,
               reason: deadLockGuardDecision.reason
+            }
+          }
+        }
+
+        // Item #340 monotonic hard gate: `@zp` Chief-of-Staff tools (reads on @zp only; writes on @zp HR direct turn only)
+        const cosGuardDecision = evaluateChiefOfStaffGuardForExec(exec, argObj, execSessionId)
+        if (!cosGuardDecision.allowed) {
+          return {
+            reason: cosGuardDecision.reason,
+            info: {
+              name: 'RecruitingPolicyError',
+              code: cosGuardDecision.code,
+              reason: cosGuardDecision.reason
             }
           }
         }
@@ -9122,6 +9866,24 @@ export async function apply(
                 name: 'RecruitingPolicyError',
                 code: deadLockPreDecision.code,
                 reason: deadLockPreDecision.reason
+              }
+            }
+          }
+
+          // Item #340 Cordis pre-execute hard gate for `@zp` Chief-of-Staff tools
+          const cosPreDecision = evaluateChiefOfStaffGuardForExec(
+            exec,
+            argObj,
+            execSessionIdForGuard
+          )
+          if (!cosPreDecision.allowed) {
+            return {
+              kind: 'deny',
+              reason: cosPreDecision.reason,
+              info: {
+                name: 'RecruitingPolicyError',
+                code: cosPreDecision.code,
+                reason: cosPreDecision.reason
               }
             }
           }

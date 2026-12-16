@@ -260,7 +260,7 @@ export async function runItem332GoldenEvalSuite(): Promise<Item332EvalReport> {
   cases.push(
     await runCase(
       'E-332-02',
-      '四平台零网络防引流硬门禁（OFF_PLATFORM_SOLICITATION_BLOCKED，技术词零误杀）+ send 140 字上限 + 预设手册与 @xs 49/49 齐备',
+      '四平台零网络防引流硬门禁（OFF_PLATFORM_SOLICITATION_BLOCKED，技术词零误杀）+ send 140 字上限 + 预设手册与 @xs 55/55 齐备',
       async () =>
         withTempDir(async (dir) => {
           for (const bad of [
@@ -318,10 +318,10 @@ export async function runItem332GoldenEvalSuite(): Promise<Item332EvalReport> {
             (t) => t.name
           )
           assert(
-            registeredToolNames.length === 49 &&
-              ALL_RECRUITING_TOOL_NAMES.length === 49 &&
+            registeredToolNames.length === 55 &&
+              ALL_RECRUITING_TOOL_NAMES.length === 55 &&
               registeredToolNames.every((name) => ALL_RECRUITING_TOOL_NAMES.includes(name)),
-            `@xs tools.deny must stay 49/49`
+            `@xs tools.deny must stay 55/55`
           )
           // Verify presets/skills manuals updated
           const zlSkill = await fs.readFile(
@@ -335,7 +335,7 @@ export async function runItem332GoldenEvalSuite(): Promise<Item332EvalReport> {
             'zhilian-cli-manual must document Item #332 guards'
           )
 
-          return '四平台零网络拦截 Dec15 引流话术且微信小程序/支付/公众号/生态/电话销售零误杀，send 140 字硬上限生效，@xs 49/49 完整'
+          return '四平台零网络拦截 Dec15 引流话术且微信小程序/支付/公众号/生态/电话销售零误杀，send 140 字硬上限生效，@xs 55/55 完整'
         })
     )
   )

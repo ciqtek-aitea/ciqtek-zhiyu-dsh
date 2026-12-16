@@ -456,8 +456,8 @@ describe('Item #272: Controlled Native Tool recruit_channel_accept_attachment (B
     }
   })
 
-  it('5. Enforces strict output.schema (49/49), channel mutex, presentCall labels, @xs 49/49 tools.deny, and prompt/preset sync', async () => {
-    expect(ALL_RECRUITING_TOOL_NAMES).toHaveLength(49)
+  it('5. Enforces strict output.schema (55/55), channel mutex, presentCall labels, @xs 55/55 tools.deny, and prompt/preset sync', async () => {
+    expect(ALL_RECRUITING_TOOL_NAMES).toHaveLength(55)
     expect(ALL_RECRUITING_TOOL_NAMES).toContain('recruit_channel_accept_attachment')
     expect(WRITE_CHANNEL_TOOL_NAMES.has('recruit_channel_accept_attachment')).toBe(true)
     expect(detectChannelMutexPlatform('recruit_channel_accept_attachment', { platform: 'boss' })).toBe('boss')
@@ -473,8 +473,8 @@ describe('Item #272: Controlled Native Tool recruit_channel_accept_attachment (B
       const fallback = createFallbackDshToolsModule()
       const specs = buildRecruitingDshToolSpecs(host, fallback.ToolArgsError)
       const compiled = createRecruitingDshTools(host, fallback)
-      expect(specs).toHaveLength(49)
-      expect(compiled).toHaveLength(49)
+      expect(specs).toHaveLength(55)
+      expect(compiled).toHaveLength(55)
       expect(compiled.map((t) => t.name).sort()).toEqual([...ALL_RECRUITING_TOOL_NAMES].sort())
 
       const acceptSpec = specs.find((s) => s.name === 'recruit_channel_accept_attachment')!
@@ -509,23 +509,23 @@ describe('Item #272: Controlled Native Tool recruit_channel_accept_attachment (B
     })
     try {
       const ensured = await commMgr.ensureCommissionBot()
-      expect(ensured.deniedToolCount).toBe(49)
+      expect(ensured.deniedToolCount).toBe(55)
       const botsDoc = JSON.parse(await fs.readFile(path.join(botsDir, 'bots.json'), 'utf8')) as {
         bots: Array<{ handle?: string; tools?: { deny?: string[] } }>
       }
       const commBot = botsDoc.bots.find((b) => b.handle === 'commission')
-      expect(commBot?.tools?.deny).toHaveLength(49)
+      expect(commBot?.tools?.deny).toHaveLength(55)
       expect(commBot?.tools?.deny).toContain('recruit_channel_accept_attachment')
     } finally {
       commMgr.dispose()
     }
 
     // Verify system prompt & presets document the end-to-end BOSS accept -> download -> score -> push flow
-    expect(RECRUITING_SYSTEM_PROMPT).toContain('共 49 个工具')
+    expect(RECRUITING_SYSTEM_PROMPT).toContain('共 55 个工具')
     expect(RECRUITING_SYSTEM_PROMPT).toContain('recruit_channel_accept_attachment')
 
     const botsTeam = await fs.readFile(path.join(REPO_ROOT, 'presets', 'bots-team.json'), 'utf8')
-    expect(botsTeam).toContain('共 49 个')
+    expect(botsTeam).toContain('共 55 个')
     expect(botsTeam).toContain('recruit_channel_accept_attachment')
 
     const bossSkill = await fs.readFile(
@@ -539,7 +539,7 @@ describe('Item #272: Controlled Native Tool recruit_channel_accept_attachment (B
       path.join(REPO_ROOT, 'presets', 'zhiyu-recruiting', 'AGENTS.md'),
       'utf8'
     )
-    expect(agentsMd).toContain('共 49 个')
+    expect(agentsMd).toContain('共 55 个')
     expect(agentsMd).toContain('recruit_channel_accept_attachment')
   })
 })

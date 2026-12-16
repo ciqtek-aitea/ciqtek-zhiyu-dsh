@@ -37,12 +37,31 @@ export function runWithPreExecuteGuardOptions<T>(
 
 export const CLEAR_DEAD_LOCK_TOOL_NAME = 'recruit_channel_clear_dead_lock' as const
 
+export const CHANNEL_HANDOVER_CONTROL_TOOL_NAME = 'recruit_channel_handover_control' as const
+export const OPS_CONTROL_TOOL_NAME = 'recruit_ops_control' as const
+export const LOCAL_LEDGER_SUMMARY_TOOL_NAME = 'recruit_local_ledger_summary' as const
+export const LOCAL_CANDIDATE_LOOKUP_TOOL_NAME = 'recruit_local_candidate_lookup' as const
+export const CALIBRATION_MANAGE_TOOL_NAME = 'recruit_calibration_manage' as const
+export const ZHIYU_QUERY_TOOL_NAME = 'recruit_zhiyu_query' as const
+
+export const CHIEF_OF_STAFF_TOOL_NAMES = new Set<string>([
+  CHANNEL_HANDOVER_CONTROL_TOOL_NAME,
+  OPS_CONTROL_TOOL_NAME,
+  LOCAL_LEDGER_SUMMARY_TOOL_NAME,
+  LOCAL_CANDIDATE_LOOKUP_TOOL_NAME,
+  CALIBRATION_MANAGE_TOOL_NAME,
+  ZHIYU_QUERY_TOOL_NAME
+])
+
 export const LOCAL_READONLY_TOOLS = new Set([
   'recruit_job_prompt_get',
   'recruit_liepin_cursors',
   'recruit_channel_cursors',
   'recruit_channel_accounts',
-  'recruit_workbench_import_resumes'
+  'recruit_workbench_import_resumes',
+  LOCAL_LEDGER_SUMMARY_TOOL_NAME,
+  LOCAL_CANDIDATE_LOOKUP_TOOL_NAME,
+  ZHIYU_QUERY_TOOL_NAME
 ])
 
 /**
@@ -50,7 +69,12 @@ export const LOCAL_READONLY_TOOLS = new Set([
  * MUST NOT acquire the online browser/cookie mutex (instead enforcing their own dedicated
  * offline safety & role/schedule/PID/risk-hold hard gates).
  */
-export const LOCAL_OFFLINE_CONTROLLED_TOOLS = new Set<string>([CLEAR_DEAD_LOCK_TOOL_NAME])
+export const LOCAL_OFFLINE_CONTROLLED_TOOLS = new Set<string>([
+  CLEAR_DEAD_LOCK_TOOL_NAME,
+  CHANNEL_HANDOVER_CONTROL_TOOL_NAME,
+  OPS_CONTROL_TOOL_NAME,
+  CALIBRATION_MANAGE_TOOL_NAME
+])
 
 const AUTOMATED_TURN_TEXT_MARKERS: readonly RegExp[] = [
   /\[SCHEDULE\s+REMINDER\]/i,
@@ -65,7 +89,7 @@ const AUTOMATED_TURN_TEXT_MARKERS: readonly RegExp[] = [
 ]
 
 const AUTOMATED_TURN_FIELD_VALUE_RE =
-  /^(?:schedule|scheduled|cron|timer|watchdog|background|auto|auto_turn|automation|system|ticket[-_]?from[-_]?schedule|followup[-_]?watchdog)$/i
+  /^(?:schedule|scheduled|cron|timer|watchdog|background|auto|auto_turn|automation|system|agent-message|report|ticket[-_]?from[-_]?schedule|followup[-_]?watchdog)$/i
 
 const AUTOMATED_TURN_TRIGGER_KEYS = new Set([
   'trigger',
@@ -138,6 +162,12 @@ export function detectAutomatedTurnSource(
       AUTOMATED_TURN_FIELD_VALUE_RE.test(val.trim())
     ) {
       return `${key}:${val.trim()}`
+    }
+    if (key === 'source' && val && typeof val === 'object' && !Array.isArray(val)) {
+      const sourceKind = (val as Record<string, unknown>).kind
+      if (typeof sourceKind === 'string' && AUTOMATED_TURN_FIELD_VALUE_RE.test(sourceKind.trim())) {
+        return `source.kind:${sourceKind.trim()}`
+      }
     }
     const nested = detectAutomatedTurnSource(val, depth + 1, seen)
     if (nested) return nested
@@ -235,6 +265,114 @@ export function evaluateClearDeadLockAccessGuard(
         code: 'STALE_LOCK_REASON_REQUIRED',
         reason:
           '安全红线：调用离线清锁工具必须提供不少于 4 个字符的 reason 说明（记录 HR 明确指令与结案依据）。'
+      }
+    }
+  }
+  return { allowed: true }
+}
+
+/**
+ * Determines whether a Chief-of-Staff tool invocation performs a write/mutation action
+ * (as opposed to a pure read-only query allowed during `@zp` scheduled summary turns).
+ */
+export function isChiefOfStaffWriteCall(
+  toolName: string,
+  args?: Record<string, unknown> | null
+): boolean {
+  const clean = toolName.trim()
+  const action = typeof args?.action === 'string' ? args.action.trim().toLowerCase() : ''
+  if (clean === CHANNEL_HANDOVER_CONTROL_TOOL_NAME) {
+    return action !== '' && action !== 'status'
+  }
+  if (clean === OPS_CONTROL_TOOL_NAME) {
+    return action !== '' && action !== 'overview'
+  }
+  if (clean === CALIBRATION_MANAGE_TOOL_NAME) {
+    return action !== '' && action !== 'list_failed_pushes'
+  }
+  return false
+}
+
+export interface ChiefOfStaffAccessGuardInput {
+  toolName: string
+  args?: Record<string, unknown> | null
+  callerBotHandle?: string | null
+  callerDomain?: 'commission' | 'recruiting' | 'unknown'
+  isDispatcherSession?: boolean
+  isDingTalkHmSession?: boolean
+  isAutomatedTurn?: boolean
+  automatedTurnSource?: string | null
+  isTicketSession?: boolean
+  isScheduleOriginatedTicket?: boolean
+}
+
+/**
+ * Item #340 Unified Fail-Closed Security Guard for all 6 `@zp` Chief-of-Staff tools:
+ * 1. `[DINGTALK_HM_SESSION]` -> `DINGTALK_HM_CHIEF_OF_STAFF_FORBIDDEN` (all 6 tools, read & write)
+ * 2. `@xs` / commission bot -> `COMMISSION_RECRUITING_TOOL_FORBIDDEN`
+ * 3. Non-`@zp` (platform specialists, `@beisen`, ticket session, or unresolved non-dispatcher) -> `ZP_ONLY_TOOL_FORBIDDEN`
+ * 4. Write actions during scheduled / watchdog / automated turns -> `SCHEDULED_TURN_MUTATION_FORBIDDEN`
+ *    or bot-report (`agent-message` / `report`) turns -> `NON_HUMAN_TURN_MUTATION_FORBIDDEN`
+ * 5. Read-only actions (`status`, `overview`, `list_failed_pushes`, ledger summary, candidate lookup, Zhiyu query)
+ *    are permitted on `@zp` direct and scheduled turns.
+ */
+export function evaluateChiefOfStaffToolGuard(
+  input: ChiefOfStaffAccessGuardInput
+): { allowed: true } | { allowed: false; code: string; reason: string } {
+  const cleanName = input.toolName.trim()
+  if (!CHIEF_OF_STAFF_TOOL_NAMES.has(cleanName)) {
+    return { allowed: true }
+  }
+  if (input.isDingTalkHmSession === true) {
+    return {
+      allowed: false,
+      code: 'DINGTALK_HM_CHIEF_OF_STAFF_FORBIDDEN',
+      reason:
+        '安全隔离红线：外部钉钉用人部门会话（[DINGTALK_HM_SESSION]）禁止调用招聘大管家治理、本地总账、校准台配置与知遇查询工具；请由 HR 在桌面/手机端 @zp 内部对话中使用。'
+    }
+  }
+  const cleanHandle = (input.callerBotHandle ?? '').trim().replace(/^@+/, '').toLowerCase()
+  if (input.callerDomain === 'commission' || cleanHandle === 'xs' || cleanHandle === 'commission') {
+    return {
+      allowed: false,
+      code: 'COMMISSION_RECRUITING_TOOL_FORBIDDEN',
+      reason:
+        '安全隔离红线：销售提成专员（@xs）禁止调用任何招聘与大管家工具；请切换到招聘总控 @zp。'
+    }
+  }
+  if (input.isTicketSession === true) {
+    return {
+      allowed: false,
+      code: 'ZP_ONLY_TOOL_FORBIDDEN',
+      reason:
+        '安全红线：招聘大管家工具仅限招聘总控 @zp 主会话调用，严禁在子专员工单会话中调用。'
+    }
+  }
+  const isZp = input.isDispatcherSession === true || cleanHandle === 'zp'
+  if (!isZp) {
+    const who = cleanHandle ? `@${cleanHandle}` : '非招聘总控会话'
+    return {
+      allowed: false,
+      code: 'ZP_ONLY_TOOL_FORBIDDEN',
+      reason: `安全红线：工具「${cleanName}」仅开放给招聘总控 @zp（当前调用方：${who}），各平台子专员与 @beisen 禁止调用。`
+    }
+  }
+  if (isChiefOfStaffWriteCall(cleanName, input.args)) {
+    if (input.isAutomatedTurn === true || input.isScheduleOriginatedTicket === true) {
+      const src = input.automatedTurnSource ?? ''
+      const isAgentReport = /(?:agent-message|\breport\b|bots:report:)/i.test(src)
+      const srcLabel = src ? `（触发来源：${src}）` : ''
+      if (isAgentReport) {
+        return {
+          allowed: false,
+          code: 'NON_HUMAN_TURN_MUTATION_FORBIDDEN',
+          reason: `安全红线：专员汇报或 Bot 内部消息唤醒回合严禁自动执行托管/定时/工单/校准台写操作${srcLabel}；请等 HR 在主对话中直接回复指令后再执行。`
+        }
+      }
+      return {
+        allowed: false,
+        code: 'SCHEDULED_TURN_MUTATION_FORBIDDEN',
+        reason: `安全红线：定时任务或后台巡检回合严禁自动执行托管/定时/工单/校准台写操作${srcLabel}；仅允许 HR 在主对话中直接回复指令后由 @zp 执行。`
       }
     }
   }
