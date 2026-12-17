@@ -606,19 +606,67 @@ export function parseBeisenPhoneUpdateSsePayload(
   }
 }
 
+export const LIVE_JOBS_SYNC_FETCH_TIMEOUT_MS = 180_000
+
 async function fetchJsonEnvelope<T>(
   fetchImpl: typeof globalThis.fetch,
   url: string,
-  init?: RequestInit
+  init?: RequestInit,
+  options?: { timeoutMs?: number; timeoutMessage?: string }
 ): Promise<T> {
-  const res = await fetchImpl(url, {
-    ...init,
-    headers: {
-      Accept: 'application/json',
-      ...(init?.body ? { 'Content-Type': 'application/json' } : {}),
-      ...(init?.headers ?? {})
+  const timeoutMs = options?.timeoutMs
+  let timeoutId: ReturnType<typeof setTimeout> | null = null
+  let timedOut = false
+  let controller: AbortController | null = null
+  let externalSignal: AbortSignal | null | undefined = init?.signal
+  let onExternalAbort: (() => void) | null = null
+  let effectiveSignal: AbortSignal | undefined = init?.signal ?? undefined
+
+  if (typeof timeoutMs === 'number' && Number.isFinite(timeoutMs) && timeoutMs > 0) {
+    controller = new AbortController()
+    if (externalSignal) {
+      if (externalSignal.aborted) {
+        controller.abort(externalSignal.reason)
+      } else {
+        onExternalAbort = () => controller?.abort(externalSignal?.reason)
+        externalSignal.addEventListener('abort', onExternalAbort, { once: true })
+      }
     }
-  })
+    timeoutId = setTimeout(() => {
+      timedOut = true
+      controller?.abort()
+    }, timeoutMs)
+    effectiveSignal = controller.signal
+  }
+
+  let res: Response
+  try {
+    res = await fetchImpl(url, {
+      ...init,
+      ...(effectiveSignal ? { signal: effectiveSignal } : {}),
+      headers: {
+        Accept: 'application/json',
+        ...(init?.body ? { 'Content-Type': 'application/json' } : {}),
+        ...(init?.headers ?? {})
+      }
+    })
+  } catch (err) {
+    if (timedOut) {
+      const timeoutErr = new Error(
+        options?.timeoutMessage || '同步在招职位请求超时，已自动刷新本地已同步的岗位列表。'
+      ) as Error & { code?: string }
+      timeoutErr.code = 'LIVE_SYNC_TIMEOUT'
+      throw timeoutErr
+    }
+    throw err
+  } finally {
+    if (timeoutId !== null) clearTimeout(timeoutId)
+    if (externalSignal && onExternalAbort) {
+      externalSignal.removeEventListener('abort', onExternalAbort)
+    }
+    externalSignal = null
+  }
+
   const payload = (await res.json()) as {
     ok?: boolean
     data?: T
@@ -650,9 +698,11 @@ async function fetchJsonEnvelope<T>(
 
 export function createFetchRecruitingApiClient(
   baseUrl = '',
-  fetchImpl: typeof globalThis.fetch = globalThis.fetch.bind(globalThis)
+  fetchImpl: typeof globalThis.fetch = globalThis.fetch.bind(globalThis),
+  options: { liveSyncTimeoutMs?: number } = {}
 ): RecruitingApiClient {
   const prefix = baseUrl.replace(/\/+$/, '')
+  const liveSyncTimeoutMs = options.liveSyncTimeoutMs ?? LIVE_JOBS_SYNC_FETCH_TIMEOUT_MS
 
   return {
     getHealth: () => fetchJsonEnvelope<DiagnosticReport>(fetchImpl, `${prefix}/api/recruiting/health`),
@@ -926,7 +976,14 @@ export function createFetchRecruitingApiClient(
       const suffix = qs.toString() ? `?${qs.toString()}` : ''
       return fetchJsonEnvelope<JobPromptListResponse>(
         fetchImpl,
-        `${prefix}/api/recruiting/job-prompts${suffix}`
+        `${prefix}/api/recruiting/job-prompts${suffix}`,
+        undefined,
+        params.syncLive
+          ? {
+              timeoutMs: liveSyncTimeoutMs,
+              timeoutMessage: '同步在招职位请求超时，已自动刷新本地已同步的岗位列表。'
+            }
+          : undefined
       )
     },
     syncJobPromptJobs: (platform = 'all', accountId) =>
@@ -939,6 +996,10 @@ export function createFetchRecruitingApiClient(
             platform,
             ...(accountId && accountId.trim() ? { accountId: accountId.trim() } : {})
           })
+        },
+        {
+          timeoutMs: liveSyncTimeoutMs,
+          timeoutMessage: '同步在招职位请求超时，已自动刷新本地已同步的岗位列表。'
         }
       ),
     bindJobPromptFromHistory: (payload) =>

@@ -2302,70 +2302,111 @@ export function createRecruitingHttpRouter(
             }
           }
 
+          interface PlatformSyncBatchOutcome {
+            liveJobs: LiveJobDiscoveryItem[]
+            syncResults: JobPromptPlatformSyncItem[]
+            syncedItems: Array<{ label: string; jobCount: number }>
+            skippedLabels: string[]
+            failedItems: Array<{ label: string; reason: string }>
+          }
+
+          // Item #367: Execute distinct platforms in parallel so a slow/failing platform (e.g. BOSS)
+          // never starves healthy fast platforms (e.g. Zhilian). Within the SAME platform, account
+          // slots remain strictly sequential to preserve our single-platform anti-ban serial invariant.
+          const platformBatches: PlatformSyncBatchOutcome[] = await Promise.all(
+            targetPlatforms.map(async (p): Promise<PlatformSyncBatchOutcome> => {
+              const batch: PlatformSyncBatchOutcome = {
+                liveJobs: [],
+                syncResults: [],
+                syncedItems: [],
+                skippedLabels: [],
+                failedItems: []
+              }
+              const slots = allConfiguredSlots[p] ?? []
+              const multiSlot = slots.length > 1
+              for (const slot of slots) {
+                if (accountIdFilter && slot.accountId !== accountIdFilter) continue
+                const status = coordinator.getStatus(p, slot.accountId)
+                const displayLabel = multiSlot
+                  ? `${platformShortName(p)}·${status.accountName || slot.label}`
+                  : platformShortName(p)
+                const isOnline =
+                  status.state === 'ai_running' ||
+                  (status.state === 'human_gui' && status.lockMode !== 'manual_human_takeover')
+                const accountSyncMeta =
+                  multiSlot || slot.accountId !== DEFAULT_ACCOUNT_SLOT_ID
+                    ? {
+                        accountId: slot.accountId,
+                        accountLabel: slot.label,
+                        accountName: status.accountName
+                      }
+                    : {}
+                if (!isOnline) {
+                  const reason =
+                    status.state === 'logged_out'
+                      ? '未登录'
+                      : status.state === 'intervention_required'
+                        ? '待人工验证'
+                        : status.lockMode === 'manual_human_takeover'
+                          ? '人工接管中'
+                          : '状态切换中'
+                  batch.skippedLabels.push(displayLabel)
+                  batch.syncResults.push({
+                    platform: p,
+                    ...accountSyncMeta,
+                    status: 'skipped',
+                    reason
+                  })
+                  continue
+                }
+                let jobs: LiveJobDiscoveryItem[] = []
+                let error: string | null = null
+                try {
+                  const slotOut = await syncSingleSlotLiveJobs(p, slot)
+                  jobs = slotOut.jobs
+                  error = slotOut.error
+                } catch (unexpectedErr) {
+                  error =
+                    unexpectedErr instanceof Error
+                      ? unexpectedErr.message
+                      : `拉取${platformFullName(p)}在招职位失败，已回退展示本地岗位列表。`
+                }
+                if (error) {
+                  batch.failedItems.push({ label: displayLabel, reason: error })
+                  batch.syncResults.push({
+                    platform: p,
+                    ...accountSyncMeta,
+                    status: 'failed',
+                    reason: error
+                  })
+                } else {
+                  batch.liveJobs.push(...jobs)
+                  batch.syncedItems.push({ label: displayLabel, jobCount: jobs.length })
+                  batch.syncResults.push({
+                    platform: p,
+                    ...accountSyncMeta,
+                    status: 'synced',
+                    jobCount: jobs.length
+                  })
+                }
+              }
+              return batch
+            })
+          )
+
           const allLiveJobs: LiveJobDiscoveryItem[] = []
           const syncResults: JobPromptPlatformSyncItem[] = []
           const syncedItems: Array<{ label: string; jobCount: number }> = []
           const skippedLabels: string[] = []
           const failedItems: Array<{ label: string; reason: string }> = []
 
-          for (const p of targetPlatforms) {
-            const slots = allConfiguredSlots[p] ?? []
-            const multiSlot = slots.length > 1
-            for (const slot of slots) {
-              if (accountIdFilter && slot.accountId !== accountIdFilter) continue
-              const status = coordinator.getStatus(p, slot.accountId)
-              const displayLabel = multiSlot
-                ? `${platformShortName(p)}·${status.accountName || slot.label}`
-                : platformShortName(p)
-              const isOnline =
-                status.state === 'ai_running' ||
-                (status.state === 'human_gui' && status.lockMode !== 'manual_human_takeover')
-              const accountSyncMeta =
-                multiSlot || slot.accountId !== DEFAULT_ACCOUNT_SLOT_ID
-                  ? {
-                      accountId: slot.accountId,
-                      accountLabel: slot.label,
-                      accountName: status.accountName
-                    }
-                  : {}
-              if (!isOnline) {
-                const reason =
-                  status.state === 'logged_out'
-                    ? '未登录'
-                    : status.state === 'intervention_required'
-                      ? '待人工验证'
-                      : status.lockMode === 'manual_human_takeover'
-                        ? '人工接管中'
-                        : '状态切换中'
-                skippedLabels.push(displayLabel)
-                syncResults.push({
-                  platform: p,
-                  ...accountSyncMeta,
-                  status: 'skipped',
-                  reason
-                })
-                continue
-              }
-              const { jobs, error } = await syncSingleSlotLiveJobs(p, slot)
-              if (error) {
-                failedItems.push({ label: displayLabel, reason: error })
-                syncResults.push({
-                  platform: p,
-                  ...accountSyncMeta,
-                  status: 'failed',
-                  reason: error
-                })
-              } else {
-                allLiveJobs.push(...jobs)
-                syncedItems.push({ label: displayLabel, jobCount: jobs.length })
-                syncResults.push({
-                  platform: p,
-                  ...accountSyncMeta,
-                  status: 'synced',
-                  jobCount: jobs.length
-                })
-              }
-            }
+          // Merge in deterministic targetPlatforms order so UI messages & tests remain stable
+          for (const batch of platformBatches) {
+            allLiveJobs.push(...batch.liveJobs)
+            syncResults.push(...batch.syncResults)
+            syncedItems.push(...batch.syncedItems)
+            skippedLabels.push(...batch.skippedLabels)
+            failedItems.push(...batch.failedItems)
           }
 
           const anyMultiSlot = targetPlatforms.some(

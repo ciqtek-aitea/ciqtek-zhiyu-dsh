@@ -1172,6 +1172,35 @@ export const DEFAULT_GRACEFUL_KILL_MS = 5_000
 export const MAX_SINGLE_PACING_WAIT_EXTENSION_MS = 300_000
 export const DEFAULT_MAX_CLI_TIMEOUT_MS = 480_000
 /**
+ * Item #367: Bounded per-call timeout for online-only `jobs` sync (`channelJobsAllOnline` /
+ * `onlineOnly: true`) so a stuck or slow platform never hangs calibration sync for 5+ minutes.
+ */
+export const DEFAULT_ONLINE_JOBS_SYNC_TIMEOUT_MS = 120_000
+
+/**
+ * Item #367: Detects when an older platform CLI rejects `--online-only` with an invalid/unknown
+ * option error so the host can gracefully retry once without `--online-only`.
+ */
+export function isUnsupportedOnlineOnlyOptionError(res: CliExecutionResult<unknown>): boolean {
+  if (res.ok) return false
+  const text = [
+    res.errorCode ?? '',
+    res.errorMessage ?? '',
+    res.signal?.code ?? '',
+    res.signal?.chineseReason ?? '',
+    res.rawStdout ?? '',
+    res.rawStderr ?? ''
+  ].join('\n')
+  if (!/--online-only(?![a-z0-9_-])/i.test(text)) return false
+  return (
+    res.errorCode === 'INVALID_ARGUMENT' ||
+    res.signal?.code === 'INVALID_ARGUMENT' ||
+    /\bINVALID_ARGUMENT\b|未知参数|未知选项|不支持(?:的|该)?(?:参数|选项)|unknown\s+(?:option|argument|flag)|unrecognized\s+(?:option|argument|flag)|unexpected\s+(?:option|argument|flag)|invalid\s+(?:option|argument|flag)/i.test(
+      text
+    )
+  )
+}
+/**
  * Item #336: Minimum base timeout headroom for paced write commands (`greet`, `send`,
  * `request-attachment`, `accept-attachment`) across all 4 platforms, safely covering
  * pre-checks + platform write pacing (8-55s) + Human Break (90-180s) without mid-flight 120s kills.
@@ -7477,8 +7506,10 @@ export class NodeCliRunner {
     return this.runLiepinCommand<LiepinQuotaData>(['quota'])
   }
 
-  async jobs(): Promise<CliExecutionResult<LiepinJobsData>> {
-    return this.runLiepinCommand<LiepinJobsData>(['jobs'])
+  async jobs(
+    options: { onlineOnly?: boolean; workspaceDir?: string; timeoutMs?: number } = {}
+  ): Promise<CliExecutionResult<LiepinJobsData>> {
+    return this.channelJobs('liepin', options)
   }
 
   async workspaceInit(workspaceDir?: string): Promise<CliExecutionResult<LiepinWorkspaceInitData>> {
@@ -7759,38 +7790,101 @@ export class NodeCliRunner {
     })
   }
 
+  private buildOnlineJobsTimeoutOptions(explicitTimeoutMs?: number): {
+    timeoutMs: number
+    maxTimeoutMs: number
+    strictTimeoutCap: boolean
+  } {
+    const resolved =
+      explicitTimeoutMs !== undefined
+        ? Math.max(1, explicitTimeoutMs)
+        : this.hasCustomDefaultTimeout
+          ? this.defaultTimeoutMs
+          : Math.min(this.defaultTimeoutMs, DEFAULT_ONLINE_JOBS_SYNC_TIMEOUT_MS)
+    return {
+      timeoutMs: resolved,
+      maxTimeoutMs: resolved,
+      strictTimeoutCap: resolved >= 1_000
+    }
+  }
+
   async channelJobs(
     platform: PlatformId,
-    options: { page?: number; states?: string; workspaceDir?: string } = {}
+    options: {
+      page?: number
+      states?: string
+      onlineOnly?: boolean
+      workspaceDir?: string
+      timeoutMs?: number
+      boundedTimeout?: boolean
+    } = {}
   ): Promise<CliExecutionResult<LiepinJobsData>> {
-    const args = ['jobs']
-    if (platform === 'zhilian') {
-      if (options.page !== undefined) args.push('--page', String(options.page))
-      if (options.states) args.push('--states', options.states)
+    const supportsOnlineOnlyFlag = platform === 'boss' || platform === 'liepin'
+    const passOnlineOnly = supportsOnlineOnlyFlag && options.onlineOnly === true
+    const buildArgs = (withOnlineOnly: boolean): string[] => {
+      const args = ['jobs']
+      if (platform === 'zhilian') {
+        if (options.page !== undefined) args.push('--page', String(options.page))
+        if (options.states) args.push('--states', options.states)
+      }
+      if (withOnlineOnly) {
+        args.push('--online-only')
+      }
+      return args
     }
-    return this.runChannelCommand<LiepinJobsData>(platform, args, {
-      workspaceDir: options.workspaceDir,
-      timeoutMs: this.resolvePlatformTimeoutMs(platform, 300_000)
-    })
+    const useBoundedTimeout = passOnlineOnly || options.boundedTimeout === true
+    const runOpts = useBoundedTimeout
+      ? {
+          workspaceDir: options.workspaceDir,
+          ...this.buildOnlineJobsTimeoutOptions(options.timeoutMs)
+        }
+      : {
+          workspaceDir: options.workspaceDir,
+          timeoutMs: options.timeoutMs ?? this.resolvePlatformTimeoutMs(platform, 300_000)
+        }
+    const res = await this.runChannelCommand<LiepinJobsData>(
+      platform,
+      buildArgs(passOnlineOnly),
+      runOpts
+    )
+    if (passOnlineOnly && isUnsupportedOnlineOnlyOptionError(res)) {
+      return this.runChannelCommand<LiepinJobsData>(platform, buildArgs(false), runOpts)
+    }
+    return res
   }
 
   /**
    * Fetches all currently published/online jobs for a platform:
+   * - BOSS / Liepin: passes `--online-only` by default (skipping historical closed-job buckets) with
+   *   bounded timeout (default 120s) and automatic single fallback retry without `--online-only` when
+   *   talking to older CLI binaries that reject the flag.
    * - Zhilian: explicitly passes `--states RELEASED` and paginates `page = 1..maxPages` (default 10, pageSize=20),
    *   stopping on `<20` items or 0 new job IDs, and marking `truncated: true` if maxPages is exhausted on a full page.
-   * - Liepin / BOSS / 51job: delegates to their native multi-page `jobs` commands (filtered Fail-Closed by `extractLivePlatformJobs`).
+   * - 51job: delegates to its native `jobs` command with bounded timeout (filtered Fail-Closed by `extractLivePlatformJobs`).
    */
   async channelJobsAllOnline(
     platform: PlatformId,
-    options: { workspaceDir?: string; maxPages?: number } = {}
+    options: {
+      workspaceDir?: string
+      maxPages?: number
+      onlineOnly?: boolean
+      timeoutMs?: number
+    } = {}
   ): Promise<CliExecutionResult<LiepinJobsData & { pagesRead?: number; truncated?: boolean }>> {
-    if (platform === 'liepin') {
-      return this.runChannelCommand<LiepinJobsData>('liepin', ['jobs'], {
-        workspaceDir: options.workspaceDir
+    if (platform === 'boss' || platform === 'liepin') {
+      return this.channelJobs(platform, {
+        workspaceDir: options.workspaceDir,
+        onlineOnly: options.onlineOnly ?? true,
+        timeoutMs: options.timeoutMs,
+        boundedTimeout: true
       })
     }
     if (platform !== 'zhilian') {
-      return this.channelJobs(platform, { workspaceDir: options.workspaceDir })
+      return this.channelJobs(platform, {
+        workspaceDir: options.workspaceDir,
+        timeoutMs: options.timeoutMs,
+        boundedTimeout: true
+      })
     }
 
     const maxPages = Math.max(1, Math.min(25, Math.trunc(options.maxPages ?? 10)))
@@ -7852,7 +7946,9 @@ export class NodeCliRunner {
       const res = await this.channelJobs('zhilian', {
         page,
         states: 'RELEASED',
-        workspaceDir: options.workspaceDir
+        workspaceDir: options.workspaceDir,
+        timeoutMs: options.timeoutMs,
+        boundedTimeout: true
       })
       if (!firstResult) firstResult = res
       lastResult = res

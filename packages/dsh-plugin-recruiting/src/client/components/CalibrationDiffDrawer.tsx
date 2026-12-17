@@ -1381,13 +1381,13 @@ export function CalibrationDiffDrawer({
                     <span>{liveSyncError}</span>
                   </div>
                 )}
-                {errorMsg && (
+                {errorMsg && errorMsg !== liveSyncError && (
                   <div className="flex items-center gap-1.5 text-status-danger" data-testid="calibration-error">
                     <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
                     <span>{errorMsg}</span>
                   </div>
                 )}
-                {infoMsg && (
+                {infoMsg && infoMsg !== liveSyncSummary && (
                   <div className="flex items-center gap-1.5 text-status-success" data-testid="calibration-info">
                     <CheckCircle2 className="h-3.5 w-3.5 shrink-0" />
                     <span>{infoMsg}</span>

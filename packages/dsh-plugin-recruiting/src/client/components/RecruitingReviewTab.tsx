@@ -15,6 +15,7 @@ import type {
   JobPromptCalibrateResponse,
   JobPromptGenerateRequest,
   JobPromptGenerateResponse,
+  JobPromptListResponse,
   JobPromptRecord,
   JobZhiyuConversionSummary,
   OpenAttachmentPreview,
@@ -353,23 +354,33 @@ export function RecruitingReviewTab({
   const refreshJobPrompts = useCallback(
     async (syncLive = false, syncPlatform?: PlatformId | 'all', syncAccountId?: string) => {
       if (!apiClient.listJobPrompts) return
+      const applyJobPromptPayload = (payload: JobPromptListResponse) => {
+        setJobPromptItems(payload.items)
+        setAvailablePromptJobs(payload.availableJobs)
+        setHistoricalStandards(payload.historicalStandards ?? [])
+        setArchivedPromptJobs(payload.archivedJobs ?? [])
+      }
       if (syncLive) {
         setJobPromptsSyncingLive(true)
         setJobPromptsLiveSyncSummary(null)
+        setJobPromptsLiveSyncError(null)
       }
       try {
-        let syncErr: string | null = null
-        let syncSummary: string | null = null
         if (syncLive && apiClient.syncJobPromptJobs) {
           const target = syncPlatform ?? 'all'
           const syncRes = await apiClient.syncJobPromptJobs(target, syncAccountId)
-          syncErr = syncRes.liveSyncError ?? null
-          syncSummary = syncRes.liveSyncSummary ?? null
-          const fullRes = await apiClient.listJobPrompts({})
-          setJobPromptItems(fullRes.items)
-          setAvailablePromptJobs(fullRes.availableJobs)
-          setHistoricalStandards(fullRes.historicalStandards ?? [])
-          setArchivedPromptJobs(fullRes.archivedJobs ?? [])
+          const syncErr = syncRes.liveSyncError ?? null
+          const syncSummary = syncRes.liveSyncSummary ?? null
+          let listRes = syncRes
+          if (target !== 'all' || Boolean(syncAccountId && syncAccountId.trim())) {
+            try {
+              listRes = await apiClient.listJobPrompts({})
+            } catch {
+              // Preserve synced jobs even if secondary full-list refresh fails
+              listRes = syncRes
+            }
+          }
+          applyJobPromptPayload(listRes)
           setJobPromptsLiveSyncError(syncErr)
           setJobPromptsLiveSyncSummary(syncSummary)
           return
@@ -383,14 +394,30 @@ export function RecruitingReviewTab({
               }
             : {}
         )
-        setJobPromptItems(res.items)
-        setAvailablePromptJobs(res.availableJobs)
-        setHistoricalStandards(res.historicalStandards ?? [])
-        setArchivedPromptJobs(res.archivedJobs ?? [])
+        let listRes = res
+        if (
+          syncLive &&
+          ((syncPlatform && syncPlatform !== 'all') || Boolean(syncAccountId && syncAccountId.trim()))
+        ) {
+          try {
+            listRes = await apiClient.listJobPrompts({})
+          } catch {
+            listRes = res
+          }
+        }
+        applyJobPromptPayload(listRes)
         setJobPromptsLiveSyncError(res.liveSyncError ?? null)
         setJobPromptsLiveSyncSummary(res.liveSyncSummary ?? null)
       } catch (err) {
         if (syncLive) {
+          // Best-effort local refresh: healthy platforms (e.g. Zhilian) may already have
+          // persisted their reconciled jobs to job-prompts.json before the HTTP call failed/timed out.
+          try {
+            const localRes = await apiClient.listJobPrompts({})
+            applyJobPromptPayload(localRes)
+          } catch {
+            // Keep existing local state if fallback read also fails
+          }
           setJobPromptsLiveSyncError(
             (err as Error)?.message || '拉取平台在招职位失败，已保留本地岗位列表。'
           )
