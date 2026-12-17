@@ -382,6 +382,15 @@ export function classifyBossJournalReceipt(
   ) {
     return { terminal: true, unresolved: false, state: 'failure-no-effect' }
   }
+  if (outcome === 'abandoned_no_retry' || data.status === 'abandoned_no_retry') {
+    return { terminal: true, unresolved: false, state: 'abandoned_no_retry' }
+  }
+  if (
+    outcome === 'not-sent-user-confirmed-no-retry' ||
+    data.status === 'not-sent-user-confirmed-no-retry'
+  ) {
+    return { terminal: true, unresolved: false, state: 'not-sent-user-confirmed-no-retry' }
+  }
   if (outcome === 'unknown') {
     // Legacy receipts poisoned by non-fatal session read failures after effect confirmation.
     if (
@@ -1416,10 +1425,13 @@ export async function settlePreSubmissionIntentOfflineOnDisk(
       if (doc.hasSubmission === true) return false
       const updated: Record<string, unknown> = {
         ...doc,
-        status: 'confirmed-not-sent',
+        // Match Track 1 `zhilian/scripts/request-intents.mjs#TERMINAL_REQUEST_INTENT_STATUSES` 1:1
+        status: 'failed_no_effect',
+        notSent: true,
         hasSubmission: false,
         definitiveNoEffect: true,
         reconciled: true,
+        reconciledOutcome: 'confirmed_not_sent',
         reconciledDisposition: 'confirmed-not-sent',
         reconciledAt: settledAt,
         reconcileReason: metadata.reason,
@@ -1459,10 +1471,13 @@ export async function settlePreSubmissionIntentOfflineOnDisk(
       ...intentsObj,
       [matchedKey]: {
         ...targetRec,
-        status: 'confirmed-not-sent',
+        // Match Track 1 `recruiting-core/operations.mjs#TERMINAL_ACTION_STATUSES` & `store.mjs` 1:1
+        status: 'failed',
+        notSent: true,
         hasSubmission: false,
         definitiveNoEffect: true,
         reconciled: true,
+        reconciledOutcome: 'confirmed_not_sent',
         reconciledDisposition: 'confirmed-not-sent',
         reconciledAt: settledAt,
         reconcileReason: metadata.reason,

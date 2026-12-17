@@ -21,6 +21,7 @@ import {
 import { ConfigStore } from '../src/host/services/config-store.js'
 import {
   autoHealZeroSideEffectSlotLocks,
+  classifyBossJournalReceipt,
   computeBossAccountJournalHash,
   computePlatformAccountSessionHash,
   inspectPlatformSqliteUnresolvedActions,
@@ -466,14 +467,64 @@ describe('Item #372 — Layer 1 Silent Self-Heal + Layer 2 @zp One-Shot Full Swe
     await expect(fs.lstat(path.join(bossHexDir, 'account.lock'))).rejects.toThrow()
     await expect(fs.lstat(path.join(lpSessions, `${lpHash}.lock`))).rejects.toThrow()
 
-    // Zhilian intent & BOSS receipt settled offline with confirmed-not-sent audit trace
+    // Zhilian intent & BOSS receipt settled offline with Track 1 canonical terminal statuses
     const zlIntentAfter = JSON.parse(await fs.readFile(path.join(zlDir, 'requests', 'zl-presub-1.json'), 'utf8'))
-    expect(zlIntentAfter.status).toBe('confirmed-not-sent')
+    expect(zlIntentAfter.status).toBe('failed_no_effect')
+    expect(zlIntentAfter.notSent).toBe(true)
+    expect(zlIntentAfter.reconciledOutcome).toBe('confirmed_not_sent')
     const bossReceiptAfter = JSON.parse(
       await fs.readFile(path.join(bossHexDir, 'boss-presub-1.receipt.json'), 'utf8')
     )
     expect(bossReceiptAfter.reconciledOutcome).toBe('confirmed_not_sent')
     expect(bossReceiptAfter.definitiveNoEffect).toBe(true)
+
+    // Track 1 cross-repo parity: BOSS classifyBossJournalReceipt recognizes abandoned_no_retry & not-sent-user-confirmed-no-retry
+    expect(
+      classifyBossJournalReceipt({
+        present: true,
+        unreadable: false,
+        data: { outcome: 'abandoned_no_retry', effectConfirmed: false }
+      })
+    ).toEqual({ terminal: true, unresolved: false, state: 'abandoned_no_retry' })
+    expect(
+      classifyBossJournalReceipt({
+        present: true,
+        unreadable: false,
+        data: { status: 'not-sent-user-confirmed-no-retry', effectConfirmed: false }
+      })
+    ).toEqual({ terminal: true, unresolved: false, state: 'not-sent-user-confirmed-no-retry' })
+
+    // Track 1 cross-repo parity: exact Track 1 reconcile.lock JSON payload `{ token, pid, hostname, startedAt, operation, requestId }`
+    const track1ReconcilePath = path.join(zlDir, 'reconcile.lock')
+    const track1Payload = {
+      token: '3e8e6f2c-1111-4222-8333-444455556666',
+      pid: 61234,
+      hostname: 'chuangan-neo.local',
+      startedAt,
+      operation: 'reconcile',
+      requestId: 'req_track1_parity'
+    }
+    await writeJson(track1ReconcilePath, track1Payload)
+    const liveTrack1 = await inspectSlotLocksAndIntents(zlDir, {
+      platform: 'zhilian',
+      isPidAlive: (pid) => pid === 61234
+    })
+    expect(liveTrack1.activePidLocks).toHaveLength(1)
+    expect(liveTrack1.activePidLocks[0]).toMatchObject({
+      lockKind: 'reconcile_mutex',
+      pid: 61234,
+      pidAlive: true,
+      operation: 'reconcile',
+      requestId: 'req_track1_parity',
+      suppressedSelfHealing: false
+    })
+    const deadTrack1Heal = await autoHealZeroSideEffectSlotLocks(zlDir, {
+      platform: 'zhilian',
+      isPidAlive: () => false
+    })
+    expect(deadTrack1Heal.healedCount).toBe(1)
+    expect(deadTrack1Heal.healedLocks[0]?.lockKind).toBe('reconcile_mutex')
+    await expect(fs.lstat(track1ReconcilePath)).rejects.toThrow()
 
     // 51job real interrupted write (hasSubmission=true) STILL surfaces blocker banner & lock intact!
     expect(host.coordinator.getStatus('51job').workspaceWarning?.code).toBe('WRITE_LOCK_PRESENT')
