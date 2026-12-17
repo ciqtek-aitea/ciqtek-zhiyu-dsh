@@ -1,0 +1,3804 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="dark">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>知遇 DSH · 校准台同平台多账号全链路区分 — 双端高保真交互原型（Item #369 · Gemini 主笔）</title>
+<style>
+/* ==========================================================================
+   Design Tokens — 1:1 aligned with packages/dsh-plugin-recruiting tokens.css
+   & apps/mobile/lib/ui/theme.dart
+   ========================================================================== */
+:root,
+[data-theme="light"] {
+  --bg-rail: #f5f6f8;
+  --bg-canvas: #ffffff;
+  --bg-subtle: #f8f9fb;
+  --bg-elevated: #ffffff;
+  --bg-hover: #eef0f4;
+  --bg-active: #e6e9f0;
+  --bg-inset: #f1f3f6;
+  --bg-row-selected: #f2f5ff;
+  --bg-scrim: rgba(15, 18, 26, 0.44);
+  --bg-paper: #faf9f5;
+  --paper-text: #1b1e25;
+  --paper-sub: #545b68;
+  --paper-border: #e9e6dc;
+
+  --border-subtle: #eceef2;
+  --border-default: #e1e4ea;
+  --border-strong: #cdd2dc;
+
+  --text-primary: #111318;
+  --text-secondary: #4e5564;
+  --text-muted: #5f6675;
+  --text-inverse: #ffffff;
+
+  --action-primary-bg: #15181f;
+  --action-primary-hover: #282d39;
+  --action-primary-text: #ffffff;
+  --accent-ai: #3b5bdb;
+  --accent-ai-soft: rgba(59, 91, 219, 0.09);
+  --accent-ai-border: rgba(59, 91, 219, 0.24);
+
+  --status-success: #15803d;
+  --status-success-bg: rgba(21, 128, 61, 0.09);
+  --status-success-border: rgba(21, 128, 61, 0.22);
+  --status-warning: #b45309;
+  --status-warning-bg: rgba(180, 83, 9, 0.10);
+  --status-warning-border: rgba(180, 83, 9, 0.26);
+  --status-danger: #c81e1e;
+  --status-danger-bg: rgba(200, 30, 30, 0.09);
+  --status-danger-border: rgba(200, 30, 30, 0.24);
+  --status-neutral: #5f6675;
+  --status-neutral-bg: rgba(95, 102, 117, 0.08);
+
+  --zy-int-fg: #15803d;
+  --zy-int-bg: rgba(21, 128, 61, 0.09);
+  --zy-int-border: rgba(21, 128, 61, 0.22);
+  --zy-rej-fg: #c81e1e;
+  --zy-rej-bg: rgba(200, 30, 30, 0.09);
+  --zy-rej-border: rgba(200, 30, 30, 0.24);
+  --zy-hold-fg: #b45309;
+  --zy-hold-bg: rgba(180, 83, 9, 0.10);
+  --zy-hold-border: rgba(180, 83, 9, 0.26);
+  --zy-pend-fg: #5f6675;
+  --zy-pend-bg: rgba(95, 102, 117, 0.08);
+  --zy-pend-border: #e1e4ea;
+
+  --plat-liepin-fg: #c2410c;
+  --plat-liepin-bg: rgba(234, 88, 12, 0.10);
+  --plat-liepin-border: rgba(194, 65, 12, 0.30);
+  --plat-boss-fg: #0f766e;
+  --plat-boss-bg: rgba(13, 148, 136, 0.10);
+  --plat-boss-border: rgba(15, 118, 110, 0.30);
+  --plat-zhilian-fg: #1d4ed8;
+  --plat-zhilian-bg: rgba(37, 99, 235, 0.10);
+  --plat-zhilian-border: rgba(29, 78, 216, 0.30);
+  --plat-51job-fg: #7e22ce;
+  --plat-51job-bg: rgba(147, 51, 234, 0.10);
+  --plat-51job-border: rgba(126, 34, 206, 0.30);
+
+  /* Mobile Material 3 theme.dart light */
+  --m-brand: #4D6BFE;
+  --m-brand-container: #E9EDFF;
+  --m-on-brand-container: #2440C8;
+  --m-surface: #F3F4F7;
+  --m-card: #FFFFFF;
+  --m-surface-high: #EAECF0;
+  --m-surface-container: #EEF0F3;
+  --m-on-surface: #1A1C21;
+  --m-on-surface-var: #5E6470;
+  --m-outline-var: #E3E5EA;
+
+  --font-sans: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Inter", "PingFang SC", "Hiragino Sans GB", sans-serif;
+  --font-mono: "SF Mono", "JetBrains Mono", ui-monospace, Menlo, Consolas, monospace;
+  color-scheme: light;
+}
+
+[data-theme="dark"] {
+  --bg-rail: #0f1115;
+  --bg-canvas: #14171d;
+  --bg-subtle: #181c24;
+  --bg-elevated: #1c202a;
+  --bg-hover: #222733;
+  --bg-active: #293040;
+  --bg-inset: #101318;
+  --bg-row-selected: rgba(109, 141, 255, 0.12);
+  --bg-scrim: rgba(0, 0, 0, 0.64);
+  --bg-paper: #faf9f5;
+  --paper-text: #1b1e25;
+  --paper-sub: #545b68;
+  --paper-border: #e8e4d8;
+
+  --border-subtle: #1f242f;
+  --border-default: #282e3b;
+  --border-strong: #394152;
+
+  --text-primary: #eceff4;
+  --text-secondary: #a1a9b8;
+  --text-muted: #9098a8;
+  --text-inverse: #111318;
+
+  --action-primary-bg: #eef1f6;
+  --action-primary-hover: #ffffff;
+  --action-primary-text: #111318;
+  --accent-ai: #7494ff;
+  --accent-ai-soft: rgba(116, 148, 255, 0.14);
+  --accent-ai-border: rgba(116, 148, 255, 0.32);
+
+  --status-success: #34d399;
+  --status-success-bg: rgba(52, 211, 153, 0.13);
+  --status-success-border: rgba(52, 211, 153, 0.28);
+  --status-warning: #fbbf24;
+  --status-warning-bg: rgba(251, 191, 36, 0.14);
+  --status-warning-border: rgba(251, 191, 36, 0.30);
+  --status-danger: #f87171;
+  --status-danger-bg: rgba(248, 113, 113, 0.14);
+  --status-danger-border: rgba(248, 113, 113, 0.30);
+  --status-neutral: #9ca3af;
+  --status-neutral-bg: rgba(156, 163, 175, 0.14);
+
+  --zy-int-fg: #34d399;
+  --zy-int-bg: rgba(52, 211, 153, 0.13);
+  --zy-int-border: rgba(52, 211, 153, 0.28);
+  --zy-rej-fg: #f87171;
+  --zy-rej-bg: rgba(248, 113, 113, 0.14);
+  --zy-rej-border: rgba(248, 113, 113, 0.28);
+  --zy-hold-fg: #fbbf24;
+  --zy-hold-bg: rgba(251, 191, 36, 0.14);
+  --zy-hold-border: rgba(251, 191, 36, 0.30);
+  --zy-pend-fg: #9ca3af;
+  --zy-pend-bg: rgba(156, 163, 175, 0.14);
+  --zy-pend-border: rgba(255, 255, 255, 0.12);
+
+  --plat-liepin-fg: #fb923c;
+  --plat-liepin-bg: rgba(249, 115, 22, 0.15);
+  --plat-liepin-border: rgba(251, 146, 60, 0.38);
+  --plat-boss-fg: #2dd4bf;
+  --plat-boss-bg: rgba(20, 184, 166, 0.15);
+  --plat-boss-border: rgba(45, 212, 191, 0.38);
+  --plat-zhilian-fg: #60a5fa;
+  --plat-zhilian-bg: rgba(59, 130, 246, 0.15);
+  --plat-zhilian-border: rgba(96, 165, 250, 0.38);
+  --plat-51job-fg: #c084fc;
+  --plat-51job-bg: rgba(168, 85, 247, 0.15);
+  --plat-51job-border: rgba(192, 132, 252, 0.38);
+
+  /* Mobile Material 3 theme.dart dark */
+  --m-brand: #6E86FF;
+  --m-brand-container: #222C5C;
+  --m-on-brand-container: #D6DDFF;
+  --m-surface: #0F1013;
+  --m-card: #1A1C21;
+  --m-surface-high: #262930;
+  --m-surface-container: #1F2126;
+  --m-on-surface: #ECEDEF;
+  --m-on-surface-var: #A2A7B1;
+  --m-outline-var: #2C303A;
+
+  color-scheme: dark;
+}
+
+* { box-sizing: border-box; margin: 0; padding: 0; }
+html, body {
+  height: 100%;
+  font-family: var(--font-sans);
+  background: var(--bg-rail);
+  color: var(--text-primary);
+  font-size: 13px;
+  line-height: 1.45;
+  -webkit-font-smoothing: antialiased;
+  overflow: hidden;
+}
+
+.tabular-nums { font-variant-numeric: tabular-nums; }
+button, select, input, textarea { font-family: inherit; color: inherit; }
+button { cursor: pointer; }
+
+/* Custom subtle scrollbars */
+::-webkit-scrollbar { width: 6px; height: 6px; }
+::-webkit-scrollbar-track { background: transparent; }
+::-webkit-scrollbar-thumb { background: var(--border-strong); border-radius: 999px; }
+::-webkit-scrollbar-thumb:hover { background: var(--text-muted); }
+
+/* ==========================================================================
+   Prototype State Switcher Bar
+   ========================================================================== */
+.proto-bar {
+  height: 40px;
+  background: #0b0d12;
+  color: #e4e8f0;
+  border-bottom: 1px solid #232836;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 0 12px;
+  gap: 10px;
+  font-size: 11.5px;
+  z-index: 900;
+  position: relative;
+}
+.proto-bar.is-collapsed {
+  height: 28px;
+  background: rgba(11, 13, 18, 0.92);
+}
+.proto-bar.is-collapsed .proto-controls { display: none; }
+.proto-brand {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  font-weight: 600;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+.proto-badge {
+  background: rgba(116, 148, 255, 0.18);
+  color: #9bb3ff;
+  border: 1px solid rgba(116, 148, 255, 0.35);
+  border-radius: 4px;
+  padding: 1px 6px;
+  font-size: 10px;
+  font-weight: 600;
+}
+.proto-controls {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  overflow-x: auto;
+  flex: 1;
+  justify-content: center;
+  scrollbar-width: none;
+}
+.proto-controls::-webkit-scrollbar { display: none; }
+.proto-group {
+  display: inline-flex;
+  align-items: center;
+  background: #151923;
+  border: 1px solid #262c3c;
+  border-radius: 6px;
+  padding: 2px;
+  gap: 2px;
+  flex-shrink: 0;
+}
+.proto-btn {
+  border: none;
+  background: transparent;
+  color: #9aa3b5;
+  padding: 3px 8px;
+  border-radius: 4px;
+  font-size: 11px;
+  font-weight: 500;
+  white-space: nowrap;
+  transition: all 0.14s ease;
+}
+.proto-btn:hover { color: #eef1f6; background: rgba(255,255,255,0.06); }
+.proto-btn.is-active {
+  background: #4D6BFE;
+  color: #ffffff;
+  font-weight: 600;
+}
+.proto-btn.is-warn.is-active {
+  background: #d97706;
+  color: #ffffff;
+}
+.proto-collapse-btn {
+  border: 1px solid #2b3244;
+  background: #151923;
+  color: #a6b0c3;
+  border-radius: 5px;
+  padding: 2px 7px;
+  font-size: 10.5px;
+  flex-shrink: 0;
+}
+.proto-collapse-btn:hover { color: #fff; border-color: #4b556d; }
+
+/* Main Viewport Wrapper */
+.viewport-shell {
+  height: calc(100vh - 40px);
+  width: 100%;
+  display: flex;
+  position: relative;
+  overflow: hidden;
+}
+.proto-bar.is-collapsed + .viewport-shell {
+  height: calc(100vh - 28px);
+}
+
+/* ==========================================================================
+   Account Attribution Badge System (Primary ● Solid vs Secondary ○ Dashed)
+   ========================================================================== */
+.acc-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 1px 6px;
+  border-radius: 4px;
+  font-size: 10.5px;
+  font-weight: 600;
+  line-height: 1.45;
+  white-space: nowrap;
+  flex-shrink: 0;
+  letter-spacing: 0.01em;
+}
+.acc-badge-xs {
+  padding: 0.5px 5px;
+  font-size: 10px;
+}
+.acc-dot {
+  width: 5px;
+  height: 5px;
+  border-radius: 999px;
+  flex-shrink: 0;
+  display: inline-block;
+}
+.acc-badge.is-primary .acc-dot {
+  background: currentColor;
+}
+.acc-badge.is-secondary .acc-dot {
+  background: transparent;
+  border: 1.4px solid currentColor;
+}
+.acc-badge.is-offline .acc-dot {
+  background: transparent;
+  border: 1.4px solid var(--status-warning);
+}
+
+/* Platform color bindings */
+.acc-badge.plat-boss {
+  color: var(--plat-boss-fg);
+  background: var(--plat-boss-bg);
+  border: 1px solid var(--plat-boss-border);
+}
+.acc-badge.plat-zhilian {
+  color: var(--plat-zhilian-fg);
+  background: var(--plat-zhilian-bg);
+  border: 1px solid var(--plat-zhilian-border);
+}
+.acc-badge.plat-liepin {
+  color: var(--plat-liepin-fg);
+  background: var(--plat-liepin-bg);
+  border: 1px solid var(--plat-liepin-border);
+}
+.acc-badge.plat-51job {
+  color: var(--plat-51job-fg);
+  background: var(--plat-51job-bg);
+  border: 1px solid var(--plat-51job-border);
+}
+.acc-badge.is-secondary {
+  border-style: dashed;
+  background: color-mix(in srgb, currentColor 8%, transparent);
+}
+.acc-badge.is-single {
+  border-style: solid;
+}
+.acc-badge.is-single .acc-dot { display: none; }
+
+/* ==========================================================================
+   DESKTOP WORKBENCH (Editorial Reading Desk)
+   ========================================================================== */
+.desktop-app {
+  width: 100%;
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+  background: var(--bg-canvas);
+  min-height: 0;
+}
+
+/* Topbar */
+.er-topbar {
+  height: 46px;
+  flex-shrink: 0;
+  background: var(--bg-rail);
+  border-bottom: 1px solid var(--border-subtle);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 0 14px;
+  gap: 10px;
+}
+.er-topbar-left, .er-topbar-right {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+.er-brand {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+.er-brand-mark {
+  width: 22px;
+  height: 22px;
+  border-radius: 6px;
+  background: linear-gradient(135deg, #4D6BFE, #3b5bdb);
+  color: #fff;
+  font-size: 12px;
+  font-weight: 700;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+.er-brand-title { font-size: 13px; font-weight: 600; color: var(--text-primary); }
+.er-kpi-pill {
+  padding: 2px 7px;
+  border-radius: 5px;
+  font-size: 10.5px;
+  font-weight: 600;
+  background: var(--status-success-bg);
+  color: var(--status-success);
+  border: 1px solid var(--status-success-border);
+  white-space: nowrap;
+}
+.er-select-pill {
+  height: 28px;
+  border-radius: 6px;
+  border: 1px solid var(--border-default);
+  background: var(--bg-elevated);
+  color: var(--text-primary);
+  font-size: 11.5px;
+  padding: 0 8px;
+  outline: none;
+  max-width: 245px;
+  cursor: pointer;
+}
+.er-select-pill:hover { border-color: var(--border-strong); }
+.er-select-pill:focus { border-color: var(--accent-ai); }
+.er-select-pill-batch { max-width: 270px; }
+
+.er-btn {
+  height: 28px;
+  padding: 0 10px;
+  border-radius: 6px;
+  font-size: 11.5px;
+  font-weight: 500;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  white-space: nowrap;
+  transition: all 0.14s ease;
+  border: 1px solid transparent;
+}
+.er-btn-outline {
+  background: var(--bg-elevated);
+  border-color: var(--border-default);
+  color: var(--text-secondary);
+}
+.er-btn-outline:hover {
+  background: var(--bg-hover);
+  color: var(--text-primary);
+  border-color: var(--border-strong);
+}
+.er-btn-outline.is-active {
+  background: var(--accent-ai-soft);
+  border-color: var(--accent-ai-border);
+  color: var(--accent-ai);
+}
+.er-btn-primary {
+  background: var(--action-primary-bg);
+  color: var(--action-primary-text);
+  font-weight: 600;
+}
+.er-btn-primary:hover { background: var(--action-primary-hover); }
+.er-btn-ai {
+  background: var(--accent-ai-soft);
+  border-color: var(--accent-ai-border);
+  color: var(--accent-ai);
+  font-weight: 600;
+}
+.er-btn-ai:hover { background: color-mix(in srgb, var(--accent-ai) 18%, transparent); }
+.er-btn-sm { height: 24px; padding: 0 8px; font-size: 11px; }
+
+/* Main Split Workspace */
+.er-workspace {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  overflow: hidden;
+}
+
+/* Left Rail (336px) */
+.er-rail {
+  width: 344px;
+  flex-shrink: 0;
+  background: var(--bg-rail);
+  border-right: 1px solid var(--border-subtle);
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+}
+.er-rail-controls {
+  padding: 10px 10px 8px;
+  border-bottom: 1px solid var(--border-subtle);
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  flex-shrink: 0;
+}
+.er-search-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.er-search-box {
+  flex: 1;
+  position: relative;
+  display: flex;
+  align-items: center;
+}
+.er-search-input {
+  width: 100%;
+  height: 28px;
+  border-radius: 6px;
+  border: 1px solid var(--border-default);
+  background: var(--bg-elevated);
+  padding: 0 26px 0 26px;
+  font-size: 11.5px;
+  outline: none;
+}
+.er-search-input:focus { border-color: var(--accent-ai); }
+.er-search-icon {
+  position: absolute;
+  left: 8px;
+  color: var(--text-muted);
+  font-size: 12px;
+  pointer-events: none;
+}
+.er-att-toggle {
+  height: 28px;
+  padding: 0 8px;
+  border-radius: 6px;
+  border: 1px solid var(--border-default);
+  background: var(--bg-elevated);
+  color: var(--text-secondary);
+  font-size: 11px;
+  font-weight: 500;
+  white-space: nowrap;
+}
+.er-att-toggle.is-active {
+  background: var(--accent-ai-soft);
+  border-color: var(--accent-ai-border);
+  color: var(--accent-ai);
+}
+
+/* Platform segmented strip */
+.er-platform-strip {
+  display: flex;
+  background: var(--bg-inset);
+  border: 1px solid var(--border-subtle);
+  border-radius: 7px;
+  padding: 2px;
+  gap: 2px;
+}
+.er-seg-btn {
+  flex: 1;
+  height: 24px;
+  border: none;
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: 11px;
+  font-weight: 500;
+  border-radius: 5px;
+  white-space: nowrap;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 3px;
+}
+.er-seg-btn:hover { color: var(--text-primary); }
+.er-seg-btn.is-active {
+  background: var(--bg-elevated);
+  color: var(--text-primary);
+  font-weight: 600;
+  box-shadow: 0 1px 2px rgba(0,0,0,0.08);
+}
+.er-seg-multi-dot {
+  width: 4px;
+  height: 4px;
+  border-radius: 99px;
+  background: var(--accent-ai);
+  opacity: 0.85;
+}
+
+/* Secondary Account Filter Row (Config-Driven) */
+.er-account-filter-row {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  overflow-x: auto;
+  padding: 1px 0 2px;
+  scrollbar-width: none;
+}
+.er-account-filter-row::-webkit-scrollbar { display: none; }
+.er-filter-row-label {
+  font-size: 10.5px;
+  color: var(--text-muted);
+  font-weight: 600;
+  flex-shrink: 0;
+  margin-right: 2px;
+}
+.er-acc-pill {
+  height: 23px;
+  padding: 0 7px;
+  border-radius: 5px;
+  border: 1px solid var(--border-default);
+  background: var(--bg-elevated);
+  color: var(--text-secondary);
+  font-size: 10.5px;
+  font-weight: 500;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  white-space: nowrap;
+  flex-shrink: 0;
+  transition: all 0.12s ease;
+}
+.er-acc-pill:hover {
+  border-color: var(--border-strong);
+  color: var(--text-primary);
+}
+.er-acc-pill.is-active {
+  background: var(--accent-ai-soft);
+  border-color: var(--accent-ai-border);
+  color: var(--accent-ai);
+  font-weight: 600;
+}
+.er-acc-pill.is-secondary {
+  border-style: dashed;
+}
+.er-acc-pill.is-secondary.is-active {
+  border-style: solid;
+}
+.er-acc-pill.is-unlogged {
+  border-style: dashed;
+  color: var(--text-muted);
+  background: var(--bg-inset);
+}
+.er-acc-pill.is-unlogged.is-active {
+  background: var(--status-warning-bg);
+  border-color: var(--status-warning-border);
+  color: var(--status-warning);
+}
+.er-acc-pill-cnt {
+  font-size: 10px;
+  opacity: 0.72;
+}
+.er-acc-pill-warn {
+  font-size: 9.5px;
+  color: var(--status-warning);
+  font-weight: 600;
+}
+
+/* Zhiyu / Human compact filter row */
+.er-mini-filter-row {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+.er-mini-filter-row::-webkit-scrollbar { display: none; }
+.er-mini-pill {
+  height: 21px;
+  padding: 0 6px;
+  border-radius: 4px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: 10.5px;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+.er-mini-pill:hover { background: var(--bg-hover); color: var(--text-primary); }
+.er-mini-pill.is-active {
+  background: var(--bg-active);
+  color: var(--text-primary);
+  font-weight: 600;
+  border-color: var(--border-default);
+}
+
+/* Candidate Stream */
+.er-candidate-list {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 8px 8px 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.er-batch-group {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.er-batch-head {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 4px;
+  font-size: 11px;
+  color: var(--text-muted);
+  user-select: none;
+}
+.er-batch-num {
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  font-weight: 700;
+  color: var(--text-secondary);
+  background: var(--bg-inset);
+  border: 1px solid var(--border-subtle);
+  border-radius: 4px;
+  padding: 0 4px;
+}
+.er-batch-job {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--text-secondary);
+  font-weight: 500;
+}
+.er-batch-cnt { font-size: 10.5px; flex-shrink: 0; }
+
+/* Candidate 3-line Card */
+.er-cand-card {
+  background: var(--bg-elevated);
+  border: 1px solid var(--border-subtle);
+  border-radius: 8px;
+  padding: 8px 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  cursor: pointer;
+  transition: border-color 0.12s ease, background 0.12s ease;
+}
+.er-cand-card:hover {
+  border-color: var(--border-strong);
+  background: var(--bg-hover);
+}
+.er-cand-card.is-selected {
+  background: var(--bg-row-selected);
+  border-color: var(--accent-ai-border);
+  box-shadow: inset 2.5px 0 0 var(--accent-ai);
+}
+.er-cand-l1 {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+.er-cand-id-group {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+  flex: 1;
+}
+.er-cand-name {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--text-primary);
+  white-space: nowrap;
+}
+.er-cand-score {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 11px;
+  font-weight: 600;
+  flex-shrink: 0;
+}
+.er-score-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 99px;
+}
+.er-score-dot.is-rec { background: var(--status-success); }
+.er-score-dot.is-rev { background: var(--status-warning); }
+.er-cand-l2 {
+  font-size: 11px;
+  color: var(--text-secondary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.er-cand-l3 {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  margin-top: 1px;
+}
+.er-cand-job {
+  font-size: 10.5px;
+  color: var(--text-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  min-width: 0;
+  flex: 1;
+}
+.er-cand-tags {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+.zy-pill {
+  padding: 0.5px 5px;
+  border-radius: 4px;
+  font-size: 10px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+.zy-pill.is-interview { background: var(--zy-int-bg); color: var(--zy-int-fg); border: 1px solid var(--zy-int-border); }
+.zy-pill.is-reject { background: var(--zy-rej-bg); color: var(--zy-rej-fg); border: 1px solid var(--zy-rej-border); }
+.zy-pill.is-hold { background: var(--zy-hold-bg); color: var(--zy-hold-fg); border: 1px solid var(--zy-hold-border); }
+.zy-pill.is-pending { background: var(--zy-pend-bg); color: var(--zy-pend-fg); border: 1px solid var(--zy-pend-border); }
+
+.er-offline-tag {
+  padding: 0.5px 5px;
+  border-radius: 4px;
+  font-size: 9.5px;
+  background: var(--bg-inset);
+  color: var(--text-muted);
+  border: 1px solid var(--border-default);
+}
+
+/* Slot Empty / Unlogged State in Rail */
+.er-slot-empty-card {
+  margin: 12px 4px;
+  padding: 16px 14px;
+  border-radius: 10px;
+  border: 1px dashed var(--border-strong);
+  background: var(--bg-elevated);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.er-slot-empty-card.is-warn {
+  border-color: var(--status-warning-border);
+  background: var(--status-warning-bg);
+}
+.er-slot-empty-title {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--text-primary);
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.er-slot-empty-desc {
+  font-size: 11.5px;
+  color: var(--text-secondary);
+  line-height: 1.5;
+}
+.er-slot-empty-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 2px;
+}
+
+/* ==========================================================================
+   Right Reading Stage (>= 80% Resume Viewport)
+   ========================================================================== */
+.er-stage {
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  background: var(--bg-canvas);
+}
+
+/* Compact Accuracy Strip (~34px) */
+.er-zy-strip {
+  height: 34px;
+  flex-shrink: 0;
+  background: var(--bg-subtle);
+  border-bottom: 1px solid var(--border-subtle);
+  padding: 0 16px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  font-size: 11px;
+}
+.er-zy-strip-left {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+}
+.er-zy-metric { color: var(--text-secondary); }
+.er-zy-metric strong { color: var(--text-primary); font-weight: 600; }
+.er-zy-metric.is-good strong { color: var(--zy-int-fg); }
+
+/* Doc Topbar (~42px) */
+.er-doc-bar {
+  height: 44px;
+  flex-shrink: 0;
+  background: var(--bg-canvas);
+  border-bottom: 1px solid var(--border-subtle);
+  padding: 0 16px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+.er-doc-ident {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+.er-doc-name { font-size: 14px; font-weight: 700; color: var(--text-primary); }
+.er-doc-meta { font-size: 11.5px; color: var(--text-secondary); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.er-doc-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+/* Warm Paper Desk Mat (>= 84% height!) */
+.er-desk-mat {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 16px 24px 28px;
+  background: var(--bg-inset);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 12px;
+}
+
+/* Compact Zhiyu Compare Card (~74px) */
+.er-compare-card {
+  width: 100%;
+  max-width: 820px;
+  flex-shrink: 0;
+  background: var(--bg-elevated);
+  border: 1px solid var(--border-default);
+  border-radius: 10px;
+  padding: 10px 14px;
+  display: grid;
+  grid-template-columns: 1fr 1px 1fr;
+  gap: 14px;
+  align-items: center;
+}
+.er-compare-divider { height: 42px; background: var(--border-subtle); }
+.er-compare-col { display: flex; flex-direction: column; gap: 3px; min-width: 0; }
+.er-compare-kicker {
+  font-size: 10.5px;
+  color: var(--text-muted);
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.er-compare-main {
+  font-size: 12px;
+  color: var(--text-primary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* Warm Editorial Resume Sheet */
+.er-paper {
+  width: 100%;
+  max-width: 820px;
+  flex-shrink: 0;
+  background: var(--bg-paper);
+  color: var(--paper-text);
+  border: 1px solid var(--paper-border);
+  border-radius: 10px;
+  padding: 28px 34px;
+  box-shadow: 0 4px 24px rgba(0, 0, 0, 0.14);
+}
+.er-paper-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: flex-start;
+  border-bottom: 1px solid var(--paper-border);
+  padding-bottom: 14px;
+  margin-bottom: 16px;
+}
+.er-paper-name { font-size: 21px; font-weight: 700; color: #14171f; letter-spacing: -0.01em; }
+.er-paper-sub { font-size: 12.5px; color: var(--paper-sub); margin-top: 4px; }
+.er-paper-source-chip {
+  font-size: 11px;
+  color: #465063;
+  background: #f1efe8;
+  border: 1px solid #dfdacc;
+  border-radius: 6px;
+  padding: 4px 9px;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+.er-paper-section { margin-bottom: 18px; }
+.er-paper-h3 {
+  font-size: 12px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: #4f5766;
+  margin-bottom: 8px;
+  border-left: 2.5px solid #3b5bdb;
+  padding-left: 8px;
+}
+.er-paper-item { margin-bottom: 11px; }
+.er-paper-item-head {
+  display: flex;
+  justify-content: space-between;
+  font-size: 13px;
+  font-weight: 600;
+  color: #161922;
+  margin-bottom: 3px;
+}
+.er-paper-item-time { font-size: 11.5px; color: #676f7d; font-weight: 500; }
+.er-paper-list {
+  padding-left: 16px;
+  font-size: 12.5px;
+  line-height: 1.65;
+  color: #2b303a;
+}
+.er-paper-list li { margin-bottom: 3px; }
+.er-paper-highlight {
+  background: rgba(59, 91, 219, 0.11);
+  border-bottom: 1.5px solid rgba(59, 91, 219, 0.45);
+  padding: 0 2px;
+  border-radius: 2px;
+}
+
+/* ==========================================================================
+   OVERLAY 1: CalibrationDiffDrawer (Slide-over right 940px)
+   ========================================================================== */
+.er-overlay-scrim {
+  position: fixed;
+  inset: 40px 0 0 0;
+  background: var(--bg-scrim);
+  z-index: 500;
+  display: flex;
+  justify-content: flex-end;
+  backdrop-filter: blur(2px);
+}
+.proto-bar.is-collapsed ~ .er-overlay-scrim { top: 28px; }
+.er-overlay-scrim.is-center {
+  justify-content: center;
+  align-items: center;
+  padding: 20px;
+}
+.er-drawer {
+  width: 960px;
+  max-width: 96vw;
+  height: 100%;
+  background: var(--bg-elevated);
+  border-left: 1px solid var(--border-strong);
+  display: flex;
+  flex-direction: column;
+  box-shadow: -12px 0 36px rgba(0,0,0,0.34);
+}
+.er-modal {
+  width: 900px;
+  max-width: 95vw;
+  height: 650px;
+  max-height: 86vh;
+  background: var(--bg-elevated);
+  border: 1px solid var(--border-strong);
+  border-radius: 12px;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  box-shadow: 0 24px 64px rgba(0,0,0,0.42);
+}
+.er-panel-head {
+  height: 50px;
+  flex-shrink: 0;
+  border-bottom: 1px solid var(--border-default);
+  padding: 0 16px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+.er-panel-body {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  overflow: hidden;
+}
+.er-panel-rail {
+  width: 284px;
+  flex-shrink: 0;
+  border-right: 1px solid var(--border-subtle);
+  background: var(--bg-subtle);
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+}
+.er-section-toggle {
+  display: flex;
+  gap: 4px;
+  padding: 6px;
+  border-bottom: 1px solid var(--border-subtle);
+  background: var(--bg-inset);
+}
+.er-section-btn {
+  flex: 1;
+  height: 26px;
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: 11.5px;
+  font-weight: 500;
+}
+.er-section-btn.is-active {
+  background: var(--bg-elevated);
+  color: var(--text-primary);
+  font-weight: 600;
+  box-shadow: 0 1px 2px rgba(0,0,0,0.1);
+}
+.er-cal-plat-strip {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  padding: 7px 8px;
+  border-bottom: 1px solid var(--border-subtle);
+}
+.er-cal-pill {
+  height: 22px;
+  padding: 0 6px;
+  border-radius: 5px;
+  border: 1px solid var(--border-default);
+  background: var(--bg-elevated);
+  color: var(--text-secondary);
+  font-size: 10.5px;
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+}
+.er-cal-pill.is-active {
+  background: var(--accent-ai-soft);
+  border-color: var(--accent-ai-border);
+  color: var(--accent-ai);
+  font-weight: 600;
+}
+.er-cal-acc-strip {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  padding: 6px 8px;
+  border-bottom: 1px solid var(--border-subtle);
+  background: color-mix(in srgb, var(--bg-canvas) 65%, transparent);
+}
+.er-job-list {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.er-job-card {
+  width: 100%;
+  text-align: left;
+  padding: 8px 9px;
+  border-radius: 8px;
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-elevated);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.er-job-card:hover { border-color: var(--border-strong); background: var(--bg-hover); }
+.er-job-card.is-selected {
+  background: var(--bg-row-selected);
+  border-color: var(--accent-ai-border);
+}
+.er-job-card-r1 {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+.er-job-card-title { font-size: 12px; font-weight: 600; color: var(--text-primary); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.er-job-card-r2 { display: flex; align-items: center; gap: 5px; flex-wrap: wrap; }
+.er-job-status {
+  font-size: 10px;
+  padding: 0.5px 5px;
+  border-radius: 4px;
+  font-weight: 500;
+}
+.er-job-status.is-done { background: var(--status-success-bg); color: var(--status-success); }
+.er-job-status.is-cal { background: var(--status-warning-bg); color: var(--status-warning); }
+.er-job-status.is-empty { background: var(--bg-inset); color: var(--text-muted); border: 1px solid var(--border-default); }
+
+.er-panel-main {
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  background: var(--bg-canvas);
+}
+.er-panel-main-scroll {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 16px 20px;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+.er-panel-footer {
+  height: 48px;
+  flex-shrink: 0;
+  border-top: 1px solid var(--border-default);
+  background: var(--bg-subtle);
+  padding: 0 16px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+.er-rec-box {
+  border: 1px solid var(--accent-ai-border);
+  background: var(--accent-ai-soft);
+  border-radius: 9px;
+  padding: 11px 13px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.er-rec-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  background: var(--bg-elevated);
+  border: 1px solid var(--border-default);
+  border-radius: 7px;
+  padding: 8px 10px;
+}
+.er-textarea {
+  width: 100%;
+  min-height: 170px;
+  border-radius: 8px;
+  border: 1px solid var(--border-default);
+  background: var(--bg-elevated);
+  padding: 10px 12px;
+  font-size: 12px;
+  line-height: 1.6;
+  resize: vertical;
+  outline: none;
+}
+.er-textarea:focus { border-color: var(--accent-ai); }
+
+/* ==========================================================================
+   MOBILE WORKSPACE (Flutter apps/mobile Tab 2 · 360x800 exact viewport)
+   ========================================================================== */
+.mobile-stage-wrap {
+  width: 100%;
+  height: 100%;
+  background: radial-gradient(circle at 50% 0%, rgba(77,107,254,0.12), transparent 55%), var(--bg-rail);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 28px;
+  padding: 16px 24px;
+  overflow: auto;
+}
+.phone-frame {
+  width: 360px;
+  height: 760px;
+  max-height: calc(100vh - 76px);
+  border-radius: 34px;
+  border: 6px solid #222631;
+  background: var(--m-surface);
+  color: var(--m-on-surface);
+  box-shadow: 0 24px 64px rgba(0, 0, 0, 0.38);
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  flex-shrink: 0;
+  position: relative;
+}
+.phone-frame.scale-115 {
+  font-size: 115%;
+}
+.phone-status {
+  height: 28px;
+  flex-shrink: 0;
+  padding: 0 18px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--m-on-surface);
+  background: var(--m-surface);
+}
+/* Exact 40px 3-segment RecruitingHubTab bar */
+.m-hub-bar {
+  height: 42px;
+  flex-shrink: 0;
+  padding: 0 12px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  background: var(--m-surface);
+}
+.m-seg-wrap {
+  display: flex;
+  align-items: center;
+  background: var(--m-surface-high);
+  border-radius: 999px;
+  padding: 3px;
+  gap: 2px;
+  flex: 1;
+  min-width: 0;
+}
+.m-seg-item {
+  flex: 1;
+  height: 28px;
+  border: none;
+  background: transparent;
+  color: var(--m-on-surface-var);
+  font-size: 11.5em;
+  font-size: 11.5px;
+  font-weight: 500;
+  border-radius: 999px;
+  white-space: nowrap;
+  padding: 0 6px;
+}
+.phone-frame.scale-115 .m-seg-item { font-size: 12.5px; }
+.m-seg-item.is-active {
+  background: var(--m-card);
+  color: var(--m-on-surface);
+  font-weight: 600;
+  box-shadow: 0 1px 3px rgba(0,0,0,0.08);
+}
+.m-computer-pill {
+  height: 26px;
+  padding: 0 8px;
+  border-radius: 999px;
+  border: 1px solid var(--m-outline-var);
+  background: var(--m-card);
+  color: var(--m-on-surface);
+  font-size: 11px;
+  font-weight: 600;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+  white-space: nowrap;
+}
+.m-dot-online { width: 6px; height: 6px; border-radius: 99px; background: #16a34a; }
+.m-dot-offline { width: 6px; height: 6px; border-radius: 99px; background: #d97706; }
+
+/* Mobile Offline Banner */
+.m-offline-banner {
+  margin: 4px 12px 2px;
+  padding: 8px 10px;
+  border-radius: 10px;
+  background: var(--status-warning-bg);
+  border: 1px solid var(--status-warning-border);
+  color: var(--status-warning);
+  font-size: 11.5px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-shrink: 0;
+}
+.m-legacy-banner {
+  margin: 4px 12px 2px;
+  padding: 6px 10px;
+  border-radius: 9px;
+  background: var(--m-surface-container);
+  color: var(--m-on-surface-var);
+  font-size: 11px;
+  flex-shrink: 0;
+}
+
+/* Mobile Search + Job Row */
+.m-filter-area {
+  padding: 6px 12px 4px;
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  flex-shrink: 0;
+}
+.m-search-job-row {
+  display: flex;
+  gap: 6px;
+}
+.m-input {
+  flex: 1;
+  min-width: 0;
+  height: 34px;
+  border-radius: 10px;
+  border: 1px solid var(--m-outline-var);
+  background: var(--m-card);
+  color: var(--m-on-surface);
+  padding: 0 10px;
+  font-size: 12px;
+  outline: none;
+}
+.m-select {
+  width: 116px;
+  height: 34px;
+  border-radius: 10px;
+  border: 1px solid var(--m-outline-var);
+  background: var(--m-card);
+  color: var(--m-on-surface);
+  padding: 0 6px;
+  font-size: 11.5px;
+  flex-shrink: 0;
+}
+
+/* Mobile Horizontal Single-line Scroll Rail (Zero wrap!) */
+.m-chip-rail {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  overflow-x: auto;
+  scrollbar-width: none;
+  padding-bottom: 1px;
+}
+.m-chip-rail::-webkit-scrollbar { display: none; }
+.m-pill {
+  height: 28px;
+  padding: 0 10px;
+  border-radius: 999px;
+  border: 1px solid var(--m-outline-var);
+  background: var(--m-card);
+  color: var(--m-on-surface-var);
+  font-size: 11.5px;
+  font-weight: 500;
+  white-space: nowrap;
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+.phone-frame.scale-115 .m-pill { font-size: 12.5px; height: 30px; }
+.m-pill.is-active {
+  background: var(--m-brand);
+  border-color: var(--m-brand);
+  color: #ffffff;
+  font-weight: 600;
+}
+.m-pill.is-secondary:not(.is-active) {
+  border-style: dashed;
+}
+.m-pill.is-unlogged:not(.is-active) {
+  border-style: dashed;
+  background: var(--m-surface-container);
+}
+
+/* Mobile Batch List */
+.m-scroll {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 6px 12px 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+.m-batch-head {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 2px 5px;
+  min-width: 0;
+}
+.m-batch-num {
+  padding: 1px 6px;
+  border-radius: 6px;
+  background: var(--m-surface-high);
+  color: var(--m-on-surface-var);
+  font-size: 11px;
+  font-weight: 700;
+  flex-shrink: 0;
+}
+.m-batch-title {
+  flex: 1;
+  min-width: 0;
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--m-on-surface);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.phone-frame.scale-115 .m-batch-title { font-size: 13.5px; }
+.m-batch-cnt { font-size: 11px; color: var(--m-on-surface-var); flex-shrink: 0; }
+.m-group-card {
+  background: var(--m-card);
+  border-radius: 14px;
+  border: 1px solid var(--m-outline-var);
+  overflow: hidden;
+}
+.m-cand-row {
+  padding: 11px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  cursor: pointer;
+}
+.m-cand-row + .m-cand-row {
+  border-top: 1px solid var(--m-outline-var);
+}
+.m-cand-row:hover { background: var(--m-surface-container); }
+.m-cand-r1 {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+.m-cand-name-wrap {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+  flex: 1;
+}
+.m-cand-name {
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--m-on-surface);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.phone-frame.scale-115 .m-cand-name { font-size: 15.5px; }
+.m-score-pill {
+  padding: 1px 6px;
+  border-radius: 999px;
+  font-size: 10.5px;
+  font-weight: 600;
+  background: var(--status-success-bg);
+  color: var(--status-success);
+  flex-shrink: 0;
+}
+.m-cand-r2 {
+  font-size: 12px;
+  color: var(--m-on-surface-var);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.phone-frame.scale-115 .m-cand-r2 { font-size: 13px; }
+.m-cand-r3 {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  margin-top: 1px;
+}
+.m-cand-r3-left {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+  flex: 1;
+  overflow: hidden;
+}
+.m-mini-tag {
+  padding: 1px 6px;
+  border-radius: 5px;
+  background: var(--m-surface-container);
+  color: var(--m-on-surface-var);
+  font-size: 10.5px;
+  font-weight: 500;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+.m-mini-tag.is-outlined {
+  background: transparent;
+  border: 1px solid var(--m-outline-var);
+}
+.m-att-tag {
+  font-size: 10.5px;
+  color: var(--status-success);
+  font-weight: 600;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+/* Mobile Detail Page */
+.m-detail-topbar {
+  height: 46px;
+  padding: 0 12px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  border-bottom: 1px solid var(--m-outline-var);
+  background: var(--m-card);
+  flex-shrink: 0;
+}
+.m-detail-hero {
+  background: var(--m-card);
+  border-radius: 14px;
+  border: 1px solid var(--m-outline-var);
+  padding: 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+.m-detail-bottom {
+  height: 58px;
+  padding: 8px 12px;
+  background: var(--m-card);
+  border-top: 1px solid var(--m-outline-var);
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+.m-bottom-nav {
+  height: 54px;
+  background: var(--m-card);
+  border-top: 1px solid var(--m-outline-var);
+  display: grid;
+  grid-template-columns: repeat(5, 1fr);
+  align-items: center;
+  font-size: 10px;
+  color: var(--m-on-surface-var);
+  flex-shrink: 0;
+}
+.m-nav-item {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 2px;
+}
+.m-nav-item.is-active { color: var(--m-brand); font-weight: 600; }
+
+/* Mobile side annotation card (desktop helper) */
+.mobile-notes-panel {
+  width: 340px;
+  max-height: 760px;
+  overflow-y: auto;
+  background: var(--bg-elevated);
+  border: 1px solid var(--border-default);
+  border-radius: 14px;
+  padding: 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+.mobile-notes-panel h3 { font-size: 14px; font-weight: 700; color: var(--text-primary); }
+.mobile-note-item {
+  padding: 10px 12px;
+  border-radius: 9px;
+  background: var(--bg-subtle);
+  border: 1px solid var(--border-subtle);
+  font-size: 12px;
+  line-height: 1.55;
+  color: var(--text-secondary);
+}
+.mobile-note-item strong { color: var(--text-primary); }
+
+/* Toast */
+.er-toast {
+  position: fixed;
+  bottom: 20px;
+  left: 50%;
+  transform: translateX(-50%);
+  background: #151821;
+  color: #f3f5f9;
+  border: 1px solid #30384b;
+  border-radius: 8px;
+  padding: 8px 14px;
+  font-size: 12px;
+  font-weight: 500;
+  box-shadow: 0 12px 32px rgba(0,0,0,0.4);
+  z-index: 999;
+  display: none;
+  align-items: center;
+  gap: 8px;
+}
+.er-toast.is-show { display: inline-flex; }
+.er-toast.is-warn {
+  background: #2c1f0a;
+  border-color: rgba(251, 191, 36, 0.45);
+  color: #fde68a;
+}
+
+.hidden { display: none !important; }
+</style>
+</head>
+<body>
+
+<!-- ======================================================================
+     PROTOTYPE STATE SWITCHER BAR
+     ====================================================================== -->
+<div class="proto-bar" id="protoBar">
+  <div class="proto-brand">
+    <span>知遇 DSH · 多账号全链路原型</span>
+    <span class="proto-badge">Item #369 · Gemini 主笔</span>
+  </div>
+  <div class="proto-controls">
+    <!-- End Switcher -->
+    <div class="proto-group" role="group" aria-label="切换终端">
+      <button class="proto-btn is-active" data-action="end" data-val="desktop">桌面端 (1440px)</button>
+      <button class="proto-btn" data-action="end" data-val="mobile">移动端 Tab 2 (360×800)</button>
+    </div>
+
+    <!-- Account Mode Switcher -->
+    <div class="proto-group" role="group" aria-label="切换账号配置模式">
+      <button class="proto-btn is-active" data-action="mode" data-val="multi">多账号模式 (含0人/未登录)</button>
+      <button class="proto-btn" data-action="mode" data-val="single">单账号模式 (零噪点对照)</button>
+    </div>
+
+    <!-- Theme Switcher -->
+    <div class="proto-group" role="group" aria-label="切换主题">
+      <button class="proto-btn is-active" data-action="theme" data-val="dark">暗壳暖白纸</button>
+      <button class="proto-btn" data-action="theme" data-val="light">浅色主题</button>
+    </div>
+
+    <!-- Desktop Surface Switcher -->
+    <div class="proto-group" id="desktopJumpGroup" role="group" aria-label="桌面端页面快捷跳转">
+      <button class="proto-btn is-active" data-action="surface" data-val="workbench">审阅台主界面</button>
+      <button class="proto-btn" data-action="surface" data-val="drawer">岗位校准抽屉</button>
+      <button class="proto-btn" data-action="surface" data-val="modal">岗位提示词弹窗</button>
+    </div>
+
+    <!-- Mobile State Switcher -->
+    <div class="proto-group hidden" id="mobileJumpGroup" role="group" aria-label="移动端状态快捷跳转">
+      <button class="proto-btn is-active" data-action="mscreen" data-val="list">批次列表</button>
+      <button class="proto-btn" data-action="mscreen" data-val="detail">候选人详情</button>
+      <button class="proto-btn is-warn" data-action="mstate" data-val="offline">电脑离线缓存</button>
+      <button class="proto-btn" data-action="mstate" data-val="legacy">旧桌面端降级</button>
+      <button class="proto-btn" data-action="mscale" data-val="toggle" id="mScaleBtn">字号 1.0x</button>
+    </div>
+  </div>
+  <button class="proto-collapse-btn" id="protoCollapseBtn">收起演示条</button>
+</div>
+
+<!-- ======================================================================
+     MAIN VIEWPORT SHELL
+     ====================================================================== -->
+<div class="viewport-shell">
+  <!-- ======================== DESKTOP WORKBENCH ======================== -->
+  <div class="desktop-app" id="desktopApp">
+    <!-- Topbar -->
+    <header class="er-topbar">
+      <div class="er-topbar-left">
+        <div class="er-brand">
+          <span class="er-brand-mark">知</span>
+          <span class="er-brand-title">JD 校准台</span>
+          <span class="er-kpi-pill tabular-nums" id="topbarKpi">已定稿 · 自动推知遇 (2)</span>
+        </div>
+
+        <!-- Touchpoint 1: Job Filter Dropdown -->
+        <select class="er-select-pill" id="jobFilterSelect" aria-label="按岗位筛选"></select>
+
+        <!-- Offline Jobs Toggle -->
+        <button type="button" class="er-btn er-btn-outline er-btn-sm" id="offlineToggleBtn" title="展开或收起已下架岗位历史候选人">
+          <span>含已下架</span>
+        </button>
+
+        <!-- Touchpoint 2: Capture Batch Dropdown -->
+        <select class="er-select-pill er-select-pill-batch" id="batchFilterSelect" aria-label="按抓取批次筛选"></select>
+      </div>
+
+      <div class="er-topbar-right">
+        <button type="button" class="er-btn er-btn-outline" id="openPromptsModalBtn">岗位提示词</button>
+        <button type="button" class="er-btn er-btn-ai" id="openCalDrawerBtn">岗位校准与标准库</button>
+      </div>
+    </header>
+
+    <!-- Main 2-Pane Split -->
+    <div class="er-workspace">
+      <!-- Left Rail -->
+      <aside class="er-rail" aria-label="候选人筛选与名单">
+        <div class="er-rail-controls">
+          <!-- Row 1: Search + Original Attachment -->
+          <div class="er-search-row">
+            <div class="er-search-box">
+              <span class="er-search-icon">⌕</span>
+              <input type="text" class="er-search-input" id="railSearchInput" placeholder="搜姓名（如 林浩然 / 王历史）…" />
+            </div>
+            <button type="button" class="er-att-toggle" id="attFilterBtn">📎 有原件</button>
+          </div>
+
+          <!-- Row 2: Platform Segmented Strip -->
+          <div class="er-platform-strip" id="platformStrip" role="group" aria-label="按渠道筛选"></div>
+
+          <!-- Touchpoint 3: Secondary Account Filter Strip (Config-driven, visible in ALL & Single-Platform!) -->
+          <div class="er-account-filter-row" id="railAccountStrip" role="group" aria-label="按账号筛选候选人"></div>
+
+          <!-- Row 4: Zhiyu Feedback Quick Filter -->
+          <div class="er-mini-filter-row" id="zhiyuFilterRow" role="group" aria-label="按知遇结果筛选"></div>
+        </div>
+
+        <!-- Candidate List Stream -->
+        <div class="er-candidate-list" id="candidateList" role="listbox" aria-label="候选人名单"></div>
+      </aside>
+
+      <!-- Right Reading Stage -->
+      <main class="er-stage" aria-label="简历阅读主舞台">
+        <!-- Job-level Zhiyu Accuracy Strip (~34px) -->
+        <div class="er-zy-strip" id="zyAccuracyStrip"></div>
+
+        <!-- Touchpoint 4: Resume Stage Doc Topbar -->
+        <div class="er-doc-bar" id="resumeDocBar"></div>
+
+        <!-- Desk Mat with Compact Zhiyu Card + Warm Editorial Paper (>= 84% reading space) -->
+        <div class="er-desk-mat" id="resumeDeskMat"></div>
+      </main>
+    </div>
+  </div>
+
+  <!-- ======================== MOBILE TAB 2 (360x800) ======================== -->
+  <div class="mobile-stage-wrap hidden" id="mobileStageWrap">
+    <div class="phone-frame" id="phoneFrame">
+      <div class="phone-status">
+        <span class="tabular-nums">13:52</span>
+        <span>5G · 92%</span>
+      </div>
+      <!-- Preserved 3-Segment RecruitingHubTab Bar -->
+      <div class="m-hub-bar" id="mHubBar">
+        <div class="m-seg-wrap">
+          <button class="m-seg-item is-active" data-mhub="cal">校准台 7</button>
+          <button class="m-seg-item" data-mhub="zhiyu">知遇</button>
+          <button class="m-seg-item" data-mhub="phone">AI 电话</button>
+        </div>
+        <div class="m-computer-pill" id="mComputerPill">
+          <span class="m-dot-online"></span>
+          <span>工位 Mac</span>
+        </div>
+      </div>
+
+      <!-- Dynamic Mobile Screen Content -->
+      <div id="mContentArea" style="flex:1;min-height:0;display:flex;flex-direction:column;overflow:hidden;"></div>
+
+      <!-- Preserved 5-Tab Bottom Bar (shown on list screen) -->
+      <div class="m-bottom-nav" id="mBottomNav">
+        <div class="m-nav-item"><span>对话</span></div>
+        <div class="m-nav-item is-active"><span>招聘</span></div>
+        <div class="m-nav-item"><span>任务</span></div>
+        <div class="m-nav-item"><span>知识</span></div>
+        <div class="m-nav-item"><span>我的</span></div>
+      </div>
+    </div>
+
+    <!-- Side Design Verification Guide -->
+    <aside class="mobile-notes-panel" aria-label="移动端设计核验说明">
+      <h3>移动端 Tab 2 核验要点（v1.2.10+17）</h3>
+      <div class="mobile-note-item">
+        <strong>1. 360×800 零溢出验证</strong><br/>
+        点击顶部演示条「字号 1.0x / 1.15x」切换大字体压力测试：账号胶囊单行横向滚动、批次头徽标宽度受控、3 行候选人卡片零新增行高。
+      </div>
+      <div class="mobile-note-item">
+        <strong>2. 零破坏既有 3 段胶囊</strong><br/>
+        顶栏「校准台 | 知遇 | AI 电话」保持原样；点击上方「电脑离线缓存」可验证离线时仍保留上次同步账号胶囊，且可直接切「知遇」24×7 使用。
+      </div>
+      <div class="mobile-note-item">
+        <strong>3. 单账号 & 旧桌面端零噪点</strong><br/>
+        切至「单账号模式」或「旧桌面端降级」，账号筛选条完全隐藏（0px），批次头、卡片与详情页静默回退简洁平台标，零报错弹窗。
+      </div>
+      <div class="mobile-note-item">
+        <strong>4. 未登录副号边界清晰</strong><br/>
+        点击手机上的 <code>○ BOSS·副号3 未登录</code> 胶囊，呈现清晰中文提示引导去桌面端扫码，严守手机端不做扫码登录与槽位管理的 Out of Scope。
+      </div>
+    </aside>
+  </div>
+</div>
+
+<!-- ======================================================================
+     TOUCHPOINT 5: CalibrationDiffDrawer Overlay
+     ====================================================================== -->
+<div class="er-overlay-scrim hidden" id="calDrawerScrim">
+  <div class="er-drawer" role="dialog" aria-modal="true" aria-label="岗位校准与标准库">
+    <div class="er-panel-head">
+      <div style="display:flex;align-items:center;gap:8px;">
+        <strong style="font-size:14px;">岗位校准与标准库</strong>
+        <span style="font-size:11px;color:var(--text-muted);" id="drawerSubtitle">按 (平台, 账号, 岗位) 独立维护画像与自动推知遇</span>
+      </div>
+      <div style="display:flex;align-items:center;gap:8px;">
+        <button type="button" class="er-btn er-btn-ai" id="drawerSyncBtn">↻ 同步在招岗</button>
+        <button type="button" class="er-btn er-btn-outline" id="closeDrawerBtn">✕ 关闭</button>
+      </div>
+    </div>
+    <div class="er-panel-body">
+      <aside class="er-panel-rail">
+        <div class="er-section-toggle">
+          <button type="button" class="er-section-btn is-active" id="drawerTabActive">在招岗位 (4)</button>
+          <button type="button" class="er-section-btn" id="drawerTabHistory">过往标准库 (3)</button>
+        </div>
+        <div class="er-cal-plat-strip" id="drawerPlatStrip"></div>
+        <!-- Config-driven Account Strip: ALWAYS visible in BOTH active & historical sections for multi-account platforms! -->
+        <div class="er-cal-acc-strip" id="drawerAccStrip"></div>
+        <div class="er-job-list" id="drawerJobList"></div>
+      </aside>
+      <section class="er-panel-main" id="drawerMainPane"></section>
+    </div>
+  </div>
+</div>
+
+<!-- ======================================================================
+     TOUCHPOINT 6: JobPromptsModal Overlay
+     ====================================================================== -->
+<div class="er-overlay-scrim is-center hidden" id="promptsModalScrim">
+  <div class="er-modal" role="dialog" aria-modal="true" aria-label="岗位提示词管理">
+    <div class="er-panel-head">
+      <div style="display:flex;align-items:center;gap:8px;">
+        <strong style="font-size:14px;">✦ 岗位提示词</strong>
+        <span style="font-size:11px;color:var(--text-secondary);background:var(--bg-inset);padding:2px 7px;border-radius:4px;" id="modalMetaBadge">四平台通用 · 同平台多账号独立隔离</span>
+      </div>
+      <button type="button" class="er-btn er-btn-outline er-btn-sm" id="closeModalBtn">✕</button>
+    </div>
+    <div class="er-panel-body">
+      <aside class="er-panel-rail">
+        <div class="er-section-toggle">
+          <button type="button" class="er-section-btn is-active" id="modalTabActive">在招岗位</button>
+          <button type="button" class="er-section-btn" id="modalTabHistory">过往标准库 (3)</button>
+        </div>
+        <div class="er-cal-plat-strip" id="modalPlatStrip"></div>
+        <!-- Account Filter Strip in JobPromptsModal -->
+        <div class="er-cal-acc-strip" id="modalAccStrip"></div>
+        <div style="display:flex;gap:6px;padding:7px 8px;border-bottom:1px solid var(--border-subtle);">
+          <button type="button" class="er-btn er-btn-outline er-btn-sm" style="flex:1;justify-content:center;" id="modalSyncBtn">↻ 同步岗位</button>
+          <button type="button" class="er-btn er-btn-outline er-btn-sm" id="modalAddJobToggle">+ 新增岗位</button>
+        </div>
+        <div class="hidden" id="modalAddJobForm" style="padding:8px;border-bottom:1px solid var(--border-default);background:var(--bg-canvas);display:flex;flex-direction:column;gap:6px;">
+          <input type="text" class="er-search-input" style="padding:0 8px;" id="modalNewJobTitle" placeholder="岗位名称（如：高级硬件工程师）" />
+          <div id="modalNewJobAccountWrap" style="display:flex;align-items:center;gap:6px;">
+            <span style="font-size:10.5px;color:var(--text-muted);white-space:nowrap;">归属账号</span>
+            <select class="er-select-pill" style="flex:1;height:24px;font-size:11px;" id="modalNewJobAccountSelect"></select>
+          </div>
+          <div style="display:flex;justify-content:flex-end;gap:5px;">
+            <button type="button" class="er-btn er-btn-outline er-btn-sm" id="modalAddCancelBtn">取消</button>
+            <button type="button" class="er-btn er-btn-primary er-btn-sm" id="modalAddConfirmBtn">创建</button>
+          </div>
+        </div>
+        <div class="er-job-list" id="modalJobList"></div>
+      </aside>
+      <section class="er-panel-main" id="modalMainPane"></section>
+    </div>
+  </div>
+</div>
+
+<!-- Toast -->
+<div class="er-toast" id="toastEl"></div>
+
+<script>
+/* ==========================================================================
+   DATA MODEL & REALISTIC CHINESE BUSINESS FIXTURES
+   ========================================================================== */
+const PLATFORM_LABELS = {
+  boss: 'BOSS',
+  zhilian: '智联',
+  liepin: '猎聘',
+  '51job': '51job'
+};
+
+// Configured account slots (Host configuredAccounts snapshot)
+const CONFIGURED_ACCOUNTS_MULTI = {
+  boss: [
+    { platform: 'boss', accountId: 'default', accountName: '陈帆', accountLabel: '主账号', state: 'online' },
+    { platform: 'boss', accountId: 'slot2', accountName: '', accountLabel: '副号2', state: 'online' },
+    { platform: 'boss', accountId: 'slot3', accountName: '', accountLabel: '副号3', state: 'logged_out' }
+  ],
+  zhilian: [
+    { platform: 'zhilian', accountId: 'default', accountName: '孙雨若', accountLabel: '主账号', state: 'online' },
+    { platform: 'zhilian', accountId: 'slot2', accountName: '', accountLabel: '华东副号', state: 'online' }
+  ],
+  liepin: [
+    { platform: 'liepin', accountId: 'default', accountName: '李婷', accountLabel: '主账号', state: 'online' }
+  ]
+};
+
+const CONFIGURED_ACCOUNTS_SINGLE = {
+  boss: [{ platform: 'boss', accountId: 'default', accountName: '陈帆', accountLabel: '主账号', state: 'online' }],
+  zhilian: [{ platform: 'zhilian', accountId: 'default', accountName: '孙雨若', accountLabel: '主账号', state: 'online' }],
+  liepin: [{ platform: 'liepin', accountId: 'default', accountName: '李婷', accountLabel: '主账号', state: 'online' }]
+};
+
+const BATCHES = [
+  { batchId: 'b14', batchNumber: 14, time: '11:20', platform: 'boss', accountId: 'default', jobTitle: '硬件工程师', isOfflineJob: false },
+  { batchId: 'b13', batchNumber: 13, time: '10:45', platform: 'boss', accountId: 'slot2', jobTitle: '硬件工程师', isOfflineJob: false },
+  { batchId: 'b12', batchNumber: 12, time: '昨天 17:10', platform: 'zhilian', accountId: 'default', jobTitle: '嵌入式驱动工程师', isOfflineJob: false },
+  { batchId: 'b11', batchNumber: 11, time: '昨天 14:30', platform: 'liepin', accountId: 'default', jobTitle: '高级测试工程师', isOfflineJob: false },
+  { batchId: 'b09', batchNumber: 9, time: '11-01 14:00', platform: 'boss', accountId: 'default', jobTitle: '精密光电测试工程师', isOfflineJob: true }
+];
+
+// Notice: 林浩然 (uid = cand_lin_haoran) appears under BOTH boss:default AND boss:slot2!
+// Dedupe key is `${platform}:${accountId}:${uid}` -> zero swallowing!
+const CANDIDATES = [
+  {
+    key: 'boss:default:cand_lin_haoran',
+    uid: 'cand_lin_haoran',
+    batchId: 'b14',
+    platform: 'boss',
+    accountId: 'default',
+    name: '林浩然',
+    score: 92,
+    decision: 'recommend',
+    company: '华为技术',
+    title: '资深硬件工程师',
+    exp: '8年',
+    city: '合肥',
+    jobTitle: '硬件工程师',
+    source: '主动沟通',
+    hasOriginal: true,
+    zhiyuStatus: 'interview',
+    zhiyuReviewer: '张总监',
+    zhiyuNote: '高速 PCB 与低噪放电路经验扎实，优先安排一面。',
+    aiSummary: '具备 8 年精密测量仪器硬件量产经验，主导多代低噪声模拟前端与 FPGA 主控板卡设计。',
+    edu: '中国科学技术大学 · 电子科学与技术（硕士） · 2015-2018',
+    highlights: [
+      '主导高精度量子测控模拟前端板卡研发，ADC 采样噪声较上一代降低 6.5dB，累计量产交付 1200+ 套。',
+      '熟悉 Altium Designer / Allegro 12 层高速混压 PCB 布局布线，独立完成 EMC/EMI 整改并一次通过 CE 认证。',
+      '带队 4 人硬件小组完成从原理图、打样调试到产线测试工装全链路落地。'
+    ]
+  },
+  {
+    key: 'boss:default:cand_zhou_ming',
+    uid: 'cand_zhou_ming',
+    batchId: 'b14',
+    platform: 'boss',
+    accountId: 'default',
+    name: '周明远',
+    score: 84,
+    decision: 'recommend',
+    company: '阳光电源',
+    title: '硬件研发主管',
+    exp: '6年',
+    city: '合肥',
+    jobTitle: '硬件工程师',
+    source: '推荐池',
+    hasOriginal: true,
+    zhiyuStatus: 'reject',
+    zhiyuReviewer: '陈明',
+    zhiyuNote: '偏强电功率变换，缺少精密微弱信号调理电路经验。',
+    aiSummary: '功率电子与工业电源板卡设计经验丰富，具备完整车规/工业量产经历。',
+    edu: '合肥工业大学 · 电气工程及其自动化（本科） · 2016-2020',
+    highlights: [
+      '负责 150kW 光伏逆变器主控与驱动板硬件设计，具备扎实热设计与安规认证经验。',
+      '精通 DSP + CPLD 控制系统硬件接口开发，熟悉 CAN/RS485 工业总线隔离方案。'
+    ]
+  },
+  {
+    key: 'boss:slot2:cand_lin_haoran',
+    uid: 'cand_lin_haoran',
+    batchId: 'b13',
+    platform: 'boss',
+    accountId: 'slot2',
+    name: '林浩然',
+    score: 88,
+    decision: 'recommend',
+    company: '华为技术',
+    title: '资深硬件工程师',
+    exp: '8年',
+    city: '合肥',
+    jobTitle: '硬件工程师',
+    source: '搜索',
+    hasOriginal: true,
+    zhiyuStatus: 'pending',
+    zhiyuReviewer: '待业务初筛',
+    zhiyuNote: '经 BOSS·副号2 独立寻聘触达并保留原号归属，互不覆盖主号记录。',
+    aiSummary: '副号2 硬件工程师标准（v1）独立初筛 88 分：高度匹配精密仪器模拟前端与高速板卡需求。',
+    edu: '中国科学技术大学 · 电子科学与技术（硕士） · 2015-2018',
+    highlights: [
+      '【同人跨号隔离演示】本记录归属 BOSS·副号2（Batch #13），与 BOSS·陈帆（Batch #14）独立留存、各自维护回聊与知遇推送状态。',
+      '主导高精度量子测控模拟前端板卡研发，ADC 采样噪声较上一代降低 6.5dB，累计量产交付 1200+ 套。',
+      '独立负责关键器件选型、SI/PI 仿真与量产良率爬坡。'
+    ]
+  },
+  {
+    key: 'boss:slot2:cand_xu_jiaqi',
+    uid: 'cand_xu_jiaqi',
+    batchId: 'b13',
+    platform: 'boss',
+    accountId: 'slot2',
+    name: '许嘉琪',
+    score: 79,
+    decision: 'review',
+    company: '迈瑞医疗',
+    title: '模拟硬件工程师',
+    exp: '5年',
+    city: '深圳→合肥',
+    jobTitle: '硬件工程师',
+    source: '推荐池',
+    hasOriginal: true,
+    zhiyuStatus: 'hold',
+    zhiyuReviewer: '张总监',
+    zhiyuNote: '医疗模拟前端背景匹配，需确认回肥意向与期望薪资。',
+    aiSummary: '5 年精密医疗采集板卡硬件研发经验，擅长低噪声微弱信号放大与滤波电路设计。',
+    edu: '华中科技大学 · 生物医学工程（硕士） · 2018-2021',
+    highlights: [
+      '负责监护仪多通道微弱生理信号 AFE 采集板硬件研发，基线漂移控制在 1uV 以内。',
+      '熟悉高密度 8 层盲埋孔 PCB 设计与医疗器械 YY0505 EMC 测试整改。'
+    ]
+  },
+  {
+    key: 'zhilian:default:cand_shen_ze',
+    uid: 'cand_shen_ze',
+    batchId: 'b12',
+    platform: 'zhilian',
+    accountId: 'default',
+    name: '沈泽宇',
+    score: 90,
+    decision: 'recommend',
+    company: '海康威视',
+    title: '高级嵌入式 Linux 驱动工程师',
+    exp: '7年',
+    city: '杭州→合肥',
+    jobTitle: '嵌入式驱动工程师',
+    source: '主动沟通',
+    hasOriginal: true,
+    zhiyuStatus: 'interview',
+    zhiyuReviewer: '王工',
+    zhiyuNote: 'Zynq + PCIe DMA 驱动落地扎实，已发一面邀请。',
+    aiSummary: '7 年工业级 Linux 内核裁剪、Zynq FPGA+ARM 异构通信及 PCIe/DMA 高速驱动量产经验。',
+    edu: '浙江大学 · 控制科学与工程（硕士） · 2016-2019',
+    highlights: [
+      '主导 Xilinx Zynq UltraScale+ 平台 Linux BSP 移植及零拷贝 PCIe DMA 驱动研发，吞吐稳定达 3.2GB/s。',
+      '具备工业现场 7×24 长期稳定性排障及内核 Panic 定位经验。'
+    ]
+  },
+  {
+    key: 'liepin:default:cand_he_lin',
+    uid: 'cand_he_lin',
+    batchId: 'b11',
+    platform: 'liepin',
+    accountId: 'default',
+    name: '何琳',
+    score: 86,
+    decision: 'recommend',
+    company: '中电科某所',
+    title: '高级系统测试工程师',
+    exp: '6年',
+    city: '合肥',
+    jobTitle: '高级测试工程师',
+    source: '搜索',
+    hasOriginal: false,
+    zhiyuStatus: 'pending',
+    zhiyuReviewer: '待推进',
+    zhiyuNote: '猎聘为单账号平台，保持简洁标签零噪点。',
+    aiSummary: '6 年精密仪器整机自动化测试平台搭建经验，熟悉 Python/PyVISA 程控仪表测试体系。',
+    edu: '电子科技大学 · 仪器科学与技术（硕士） · 2017-2020',
+    highlights: [
+      '主导搭建频谱仪、示波器、源表全自动产线测试框架，单台整机标定耗时由 45 分钟降至 9 分钟。'
+    ]
+  },
+  {
+    key: 'boss:default:cand_wang_hist',
+    uid: 'cand_wang_hist',
+    batchId: 'b09',
+    platform: 'boss',
+    accountId: 'default',
+    name: '王历史',
+    score: 81,
+    decision: 'recommend',
+    company: '长光卫星',
+    title: '光电测试工程师',
+    exp: '5年',
+    city: '长春',
+    jobTitle: '精密光电测试工程师',
+    source: '推荐池',
+    hasOriginal: true,
+    zhiyuStatus: 'reject',
+    zhiyuReviewer: '陈明',
+    zhiyuNote: '历史已下架岗位候选人，搜索时自动穿透并保留账号归属。',
+    aiSummary: '光电载荷标定与光学平台搭建经验丰富，已归档于已下架岗位历史。',
+    edu: '哈尔滨工业大学 · 光学工程（硕士） · 2018-2021',
+    highlights: [
+      '负责光学成像载荷整机光机装调与暗室标定测试。'
+    ]
+  }
+];
+
+let DRAWER_JOBS = [
+  {
+    id: 'boss:default:hw',
+    section: 'active',
+    platform: 'boss',
+    accountId: 'default',
+    title: '硬件工程师',
+    version: 3,
+    status: 'calibrated',
+    autoPush: true,
+    boundFrom: null,
+    prompt: '【核心必选】\n1. 5年以上精密仪器、测控设备或医疗采集板卡硬件量产经验；\n2. 精通低噪声模拟前端（AFE）、高速 ADC/DAC 与 8 层以上混合信号 PCB 设计；\n3. 独立完成过 EMC/EMI 整改与整机量产转产。\n\n【淘汰红线】\n- 仅做过纯强电逆变器/家电消费类简单单板且无精密微弱信号经验者不予通过。',
+    keywords: '低噪声模拟前端, 高速PCB, 精密仪器硬件, EMC整改'
+  },
+  {
+    id: 'boss:slot2:hw',
+    section: 'active',
+    platform: 'boss',
+    accountId: 'slot2',
+    title: '硬件工程师',
+    version: 0,
+    status: 'unconfigured',
+    autoPush: false,
+    boundFrom: null,
+    prompt: '',
+    keywords: ''
+  },
+  {
+    id: 'zhilian:default:emb',
+    section: 'active',
+    platform: 'zhilian',
+    accountId: 'default',
+    title: '嵌入式驱动工程师',
+    version: 2,
+    status: 'calibrating',
+    autoPush: false,
+    boundFrom: null,
+    prompt: '【核心必选】\n1. 5年以上工业级嵌入式 Linux 驱动开发量产经验；\n2. 熟悉 Zynq / ARM+FPGA 异构通信、PCIe DMA 零拷贝驱动。',
+    keywords: 'Linux驱动, Zynq, PCIe DMA, 嵌入式BSP'
+  },
+  {
+    id: 'liepin:default:qa',
+    section: 'active',
+    platform: 'liepin',
+    accountId: 'default',
+    title: '高级测试工程师',
+    version: 1,
+    status: 'calibrated',
+    autoPush: false,
+    boundFrom: null,
+    prompt: '【核心必选】\n1. 熟悉精密仪器产线自动化测试与 Python/PyVISA 仪表程控。',
+    keywords: 'PyVISA, 自动化测试, 精密仪器测试'
+  },
+  // Historical standards (过往标准库)
+  {
+    id: 'hist:boss:default:opto',
+    section: 'historical',
+    platform: 'boss',
+    accountId: 'default',
+    title: '精密光电测试工程师',
+    version: 3,
+    status: 'calibrated',
+    archivedAt: '11-28 沉淀',
+    interviewRate: '约面率 64% (9/14)',
+    prompt: '【过往沉淀标准 v3】\n1. 具备精密光电仪器、微弱光信号探测前端硬件或标定测试量产经验；\n2. 熟悉示波器、频谱仪等精密仪表自动化标定链路。',
+    keywords: '光电测试, 精密仪器, 微弱信号探测'
+  },
+  {
+    id: 'hist:boss:slot2:rf',
+    section: 'historical',
+    platform: 'boss',
+    accountId: 'slot2',
+    title: '射频硬件工程师',
+    version: 2,
+    status: 'calibrated',
+    archivedAt: '11-15 沉淀',
+    interviewRate: '知遇暂无数据',
+    prompt: '【过往沉淀标准 v2 · 副号2】\n1. 3年以上微波射频板卡与高速混合信号 PCB 设计经验；\n2. 熟练使用 ADS / HFSS 与矢量网络分析仪调试。',
+    keywords: '射频硬件, 微波PCB, 矢网调试'
+  },
+  {
+    id: 'hist:zhilian:default:linux',
+    section: 'historical',
+    platform: 'zhilian',
+    accountId: 'default',
+    title: '嵌入式 Linux 驱动专家',
+    version: 4,
+    status: 'calibrated',
+    archivedAt: '10-20 沉淀',
+    interviewRate: '约面率 50% (4/8)',
+    prompt: '【过往沉淀标准 v4 · 智联】\n1. 精通 Linux 内核驱动子系统与高速 DMA 驱动优化；\n2. 有工业仪器量产交付记录。',
+    keywords: 'Linux内核, DMA驱动, 工业仪器'
+  }
+];
+
+/* ==========================================================================
+   APP STATE
+   ========================================================================== */
+const state = {
+  end: 'desktop', // desktop | mobile
+  mode: 'multi',  // multi | single
+  theme: 'dark',  // dark | light
+  surface: 'workbench', // workbench | drawer | modal
+
+  // Desktop workbench filters
+  platform: 'all',
+  accountKey: 'all', // 'all' or `${platform}:${accountId}`
+  jobFilter: 'all',  // 'all' or `${platform}:${accountId}:${jobTitle}` or jobTitle
+  batchFilter: 'all',
+  zhiyuFilter: 'all',
+  searchQuery: '',
+  onlyOriginal: false,
+  includeOffline: false,
+  selectedCandKey: 'boss:default:cand_lin_haoran',
+
+  // Drawer state
+  drawerSection: 'active', // active | historical
+  drawerPlatform: 'all',
+  drawerAccountKey: 'all', // 'all' or `${platform}:${accountId}`
+  drawerSelectedJobId: 'boss:slot2:hw',
+
+  // Modal state
+  modalSection: 'active',
+  modalPlatform: 'boss',
+  modalAccountId: 'all',
+  modalSelectedJobId: 'boss:slot2:hw',
+  modalAddingJob: false,
+
+  // Mobile state
+  mScreen: 'list', // list | detail
+  mHub: 'cal',     // cal | zhiyu | phone
+  mOffline: false,
+  mLegacyDesktop: false,
+  mScale115: false,
+  mAccountKey: 'all',
+  mQuickFilter: 'all',
+  mSearch: '',
+  mJobFilter: '',
+  mSelectedCandKey: 'boss:slot2:cand_lin_haoran'
+};
+
+/* ==========================================================================
+   ACCOUNT RESOLUTION HELPERS (PRD §3.1 & §3.2)
+   ========================================================================== */
+function getConfiguredMap() {
+  if (state.mode === 'single') return CONFIGURED_ACCOUNTS_SINGLE;
+  return CONFIGURED_ACCOUNTS_MULTI;
+}
+
+function isMultiAccountPlatform(platform) {
+  if (state.mode === 'single' || (state.end === 'mobile' && state.mLegacyDesktop)) return false;
+  const slots = getConfiguredMap()[platform] || [];
+  return slots.length >= 2;
+}
+
+function hasAnyMultiAccountPlatform() {
+  if (state.mode === 'single' || (state.end === 'mobile' && state.mLegacyDesktop)) return false;
+  return Object.keys(getConfiguredMap()).some(p => isMultiAccountPlatform(p));
+}
+
+function getSlotMeta(platform, accountId) {
+  const aid = accountId || 'default';
+  const slots = getConfiguredMap()[platform] || [];
+  return slots.find(s => s.accountId === aid) || {
+    platform,
+    accountId: aid,
+    accountName: '',
+    accountLabel: aid === 'default' ? '主账号' : aid,
+    state: 'online'
+  };
+}
+
+function resolveAccountDisplayName(slot) {
+  if (slot.accountName && slot.accountName.trim()) return slot.accountName.trim();
+  if (slot.accountLabel && slot.accountLabel.trim()) return slot.accountLabel.trim();
+  return slot.accountId === 'default' ? '主账号' : slot.accountId;
+}
+
+function formatPlatformAccountText(platform, accountId, compactWithoutPlatform = false) {
+  const pLabel = PLATFORM_LABELS[platform] || platform;
+  if (!isMultiAccountPlatform(platform)) return pLabel;
+  const slot = getSlotMeta(platform, accountId);
+  const name = resolveAccountDisplayName(slot);
+  return compactWithoutPlatform ? name : `${pLabel}·${name}`;
+}
+
+function renderAccountBadgeHTML(platform, accountId, extraClass = '', compactWithoutPlatform = false) {
+  const multi = isMultiAccountPlatform(platform);
+  const aid = accountId || 'default';
+  const isSecondary = multi && aid !== 'default';
+  const slot = getSlotMeta(platform, aid);
+  const text = formatPlatformAccountText(platform, aid, compactWithoutPlatform);
+  const modeCls = !multi ? 'is-single' : (slot.state === 'logged_out' ? 'is-secondary is-offline' : (isSecondary ? 'is-secondary' : 'is-primary'));
+  const titleAttr = !multi
+    ? `${PLATFORM_LABELS[platform]}（单账号）`
+    : `${PLATFORM_LABELS[platform]}·${resolveAccountDisplayName(slot)}（${isSecondary ? '副账号槽位' : '主账号槽位'}${slot.state === 'logged_out' ? ' · 未登录' : ''}）`;
+  return `<span class="acc-badge plat-${platform} ${modeCls} ${extraClass}" title="${titleAttr}"><span class="acc-dot"></span><span>${text}</span></span>`;
+}
+
+function getEffectiveCandidates() {
+  if (state.mode === 'single') {
+    // Single-account mode shows only default slot records so HR sees exact production single-account density
+    return CANDIDATES.filter(c => c.accountId === 'default');
+  }
+  return CANDIDATES;
+}
+
+function getEffectiveBatches() {
+  if (state.mode === 'single') {
+    return BATCHES.filter(b => b.accountId === 'default');
+  }
+  return BATCHES;
+}
+
+function getEffectiveJobs() {
+  if (state.mode === 'single') {
+    return DRAWER_JOBS.filter(j => j.accountId === 'default');
+  }
+  return DRAWER_JOBS;
+}
+
+let toastTimer = null;
+function showToast(msg, isWarn = false) {
+  const el = document.getElementById('toastEl');
+  el.textContent = msg;
+  el.className = 'er-toast is-show' + (isWarn ? ' is-warn' : '');
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => { el.className = 'er-toast'; }, 3400);
+}
+
+/* ==========================================================================
+   DESKTOP WORKBENCH RENDERING
+   ========================================================================== */
+function getFilteredDesktopCandidates() {
+  const allCands = getEffectiveCandidates();
+  const q = state.searchQuery.trim().toLowerCase();
+  const batchById = Object.fromEntries(BATCHES.map(b => [b.batchId, b]));
+
+  return allCands.filter(c => {
+    const b = batchById[c.batchId];
+    const isOffline = b?.isOfflineJob;
+    // Search automatically punches through offline jobs!
+    if (isOffline && !state.includeOffline && !q && state.jobFilter === 'all') return false;
+
+    if (state.platform !== 'all' && c.platform !== state.platform) return false;
+    if (state.accountKey !== 'all') {
+      const [ap, aa] = state.accountKey.split(':');
+      if (c.platform !== ap || c.accountId !== aa) return false;
+    }
+    if (state.jobFilter !== 'all') {
+      if (state.jobFilter.includes('|')) {
+        const [jp, ja, jt] = state.jobFilter.split('|');
+        if (c.platform !== jp || c.accountId !== ja || c.jobTitle !== jt) return false;
+      } else {
+        if (c.jobTitle !== state.jobFilter) return false;
+      }
+    }
+    if (state.batchFilter !== 'all' && c.batchId !== state.batchFilter) return false;
+    if (state.onlyOriginal && !c.hasOriginal) return false;
+    if (state.zhiyuFilter !== 'all' && c.zhiyuStatus !== state.zhiyuFilter) return false;
+    if (q) {
+      const hay = `${c.name} ${c.company} ${c.title} ${c.jobTitle} ${c.aiSummary}`.toLowerCase();
+      if (!hay.includes(q)) return false;
+    }
+    return true;
+  });
+}
+
+function renderDesktopTopbar() {
+  const allCands = getEffectiveCandidates();
+  const batchById = Object.fromEntries(BATCHES.map(b => [b.batchId, b]));
+
+  // Touchpoint 1: Job Filter Dropdown
+  const jobSelect = document.getElementById('jobFilterSelect');
+  const activeMap = new Map();
+  const offlineMap = new Map();
+
+  allCands.forEach(c => {
+    const isOff = batchById[c.batchId]?.isOfflineJob;
+    const multi = isMultiAccountPlatform(c.platform);
+    const val = multi ? `${c.platform}|${c.accountId}|${c.jobTitle}` : c.jobTitle;
+    const prefix = multi ? `[${formatPlatformAccountText(c.platform, c.accountId)}] ` : '';
+    const offPrefix = isOff ? (multi ? `[已下架 · ${formatPlatformAccountText(c.platform, c.accountId)}] ` : '[已下架] ') : prefix;
+    const targetMap = isOff ? offlineMap : activeMap;
+    if (!targetMap.has(val)) {
+      targetMap.set(val, { val, label: `${offPrefix}${c.jobTitle}`, count: 0 });
+    }
+    targetMap.get(val).count += 1;
+  });
+
+  const activeTotal = allCands.filter(c => !batchById[c.batchId]?.isOfflineJob).length;
+  let jobHtml = `<option value="all">全部在招岗位 (${activeTotal})</option>`;
+  jobHtml += `<optgroup label="当前在招岗位 (${activeMap.size})">`;
+  activeMap.forEach(o => {
+    jobHtml += `<option value="${o.val}" ${state.jobFilter === o.val ? 'selected' : ''}>${o.label} (${o.count})</option>`;
+  });
+  jobHtml += `</optgroup>`;
+  if (offlineMap.size > 0) {
+    jobHtml += `<optgroup label="已下架岗位历史 (${offlineMap.size})">`;
+    offlineMap.forEach(o => {
+      jobHtml += `<option value="${o.val}" ${state.jobFilter === o.val ? 'selected' : ''}>${o.label} (${o.count})</option>`;
+    });
+    jobHtml += `</optgroup>`;
+  }
+  jobSelect.innerHTML = jobHtml;
+
+  // Offline toggle button
+  const offBtn = document.getElementById('offlineToggleBtn');
+  offBtn.className = `er-btn er-btn-outline er-btn-sm ${state.includeOffline ? 'is-active' : ''}`;
+
+  // Touchpoint 2: Batch Filter Dropdown
+  const batchSelect = document.getElementById('batchFilterSelect');
+  const effBatches = getEffectiveBatches();
+  let batchHtml = `<option value="all">全部抓取批次 (${effBatches.length} 批 · ${allCands.length} 人)</option>`;
+  effBatches.forEach(b => {
+    const cnt = allCands.filter(c => c.batchId === b.batchId).length;
+    const platPart = isMultiAccountPlatform(b.platform)
+      ? formatPlatformAccountText(b.platform, b.accountId)
+      : PLATFORM_LABELS[b.platform];
+    const lbl = `#${b.batchNumber} · ${b.time} · ${platPart} · ${b.jobTitle} (${cnt}人)`;
+    batchHtml += `<option value="${b.batchId}" ${state.batchFilter === b.batchId ? 'selected' : ''}>${lbl}</option>`;
+  });
+  batchSelect.innerHTML = batchHtml;
+}
+
+function renderDesktopRailControls() {
+  const allCands = getEffectiveCandidates();
+
+  // Platform segmented strip
+  const platStrip = document.getElementById('platformStrip');
+  const plats = [['all', '全部'], ['boss', 'BOSS'], ['zhilian', '智联'], ['liepin', '猎聘']];
+  platStrip.innerHTML = plats.map(([pid, lbl]) => {
+    const multiDot = pid !== 'all' && isMultiAccountPlatform(pid) ? '<span class="er-seg-multi-dot" title="多账号平台"></span>' : '';
+    return `<button type="button" class="er-seg-btn ${state.platform === pid ? 'is-active' : ''}" data-plat="${pid}">${lbl}${multiDot}</button>`;
+  }).join('');
+
+  // Touchpoint 3: Secondary Account Filter Strip (Config-Driven!)
+  const accStrip = document.getElementById('railAccountStrip');
+  const cfg = getConfiguredMap();
+  const showStrip = state.platform === 'all'
+    ? hasAnyMultiAccountPlatform()
+    : isMultiAccountPlatform(state.platform);
+
+  if (!showStrip) {
+    accStrip.classList.add('hidden');
+    accStrip.innerHTML = '';
+  } else {
+    accStrip.classList.remove('hidden');
+    let slotsToShow = [];
+    const inAllView = state.platform === 'all';
+    if (inAllView) {
+      Object.keys(cfg).forEach(p => {
+        if (isMultiAccountPlatform(p)) slotsToShow.push(...cfg[p]);
+      });
+    } else {
+      slotsToShow = cfg[state.platform] || [];
+    }
+
+    let html = `<span class="er-filter-row-label">账号</span>`;
+    html += `<button type="button" class="er-acc-pill ${state.accountKey === 'all' ? 'is-active' : ''}" data-acckey="all">全部</button>`;
+    slotsToShow.forEach(slot => {
+      const k = `${slot.platform}:${slot.accountId}`;
+      const cnt = allCands.filter(c => c.platform === slot.platform && c.accountId === slot.accountId).length;
+      const isSec = slot.accountId !== 'default';
+      const isUnlogged = slot.state === 'logged_out';
+      const lbl = inAllView
+        ? `${PLATFORM_LABELS[slot.platform]}·${resolveAccountDisplayName(slot)}`
+        : resolveAccountDisplayName(slot);
+      const dotHtml = `<span class="acc-dot" style="width:5px;height:5px;border-radius:99px;display:inline-block;${
+        isUnlogged
+          ? 'border:1.4px solid var(--status-warning);'
+          : isSec
+            ? `border:1.4px solid var(--plat-${slot.platform}-fg);`
+            : `background:var(--plat-${slot.platform}-fg);`
+      }"></span>`;
+      const tail = isUnlogged
+        ? `<span class="er-acc-pill-warn">未登录</span>`
+        : `<span class="er-acc-pill-cnt tabular-nums">${cnt}</span>`;
+      html += `<button type="button" class="er-acc-pill ${isSec ? 'is-secondary' : ''} ${isUnlogged ? 'is-unlogged' : ''} ${state.accountKey === k ? 'is-active' : ''}" data-acckey="${k}">${dotHtml}<span>${lbl}</span>${tail}</button>`;
+    });
+    accStrip.innerHTML = html;
+  }
+
+  // Zhiyu quick filter row
+  const zyRow = document.getElementById('zhiyuFilterRow');
+  const zyItems = [
+    ['all', '全部'],
+    ['interview', '约面'],
+    ['reject', '不合适'],
+    ['hold', '待定'],
+    ['pending', '待筛']
+  ];
+  zyRow.innerHTML = `<span class="er-filter-row-label">知遇</span>` + zyItems.map(([k, l]) => {
+    const cnt = k === 'all' ? '' : ` ${allCands.filter(c => c.zhiyuStatus === k).length}`;
+    return `<button type="button" class="er-mini-pill ${state.zhiyuFilter === k ? 'is-active' : ''}" data-zy="${k}">${l}${cnt}</button>`;
+  }).join('');
+
+  document.getElementById('attFilterBtn').className = `er-att-toggle ${state.onlyOriginal ? 'is-active' : ''}`;
+}
+
+function zhiyuPillHTML(status) {
+  const map = {
+    interview: ['is-interview', '知遇·约面'],
+    reject: ['is-reject', '知遇·不合适'],
+    hold: ['is-hold', '知遇·待定'],
+    pending: ['is-pending', '知遇·待筛']
+  };
+  const [cls, txt] = map[status] || map.pending;
+  return `<span class="zy-pill ${cls}">${txt}</span>`;
+}
+
+function renderDesktopCandidateList() {
+  const listEl = document.getElementById('candidateList');
+  const filtered = getFilteredDesktopCandidates();
+
+  // Check if selected slot is logged_out or 0 candidates
+  if (filtered.length === 0 && state.accountKey !== 'all') {
+    const [ap, aa] = state.accountKey.split(':');
+    const slot = getSlotMeta(ap, aa);
+    const fullTitle = `${PLATFORM_LABELS[ap]}·${resolveAccountDisplayName(slot)}`;
+    if (slot.state === 'logged_out') {
+      listEl.innerHTML = `
+        <div class="er-slot-empty-card is-warn">
+          <div class="er-slot-empty-title">⚠ ${fullTitle} 尚未登录</div>
+          <div class="er-slot-empty-desc">
+            该账号槽位已配置但当前处于未登录态（0 岗 / 0 候选人）。请先在桌面端左侧 <strong>${PLATFORM_LABELS[ap]}</strong> 页签切至「${resolveAccountDisplayName(slot)}」完成扫码登录。
+          </div>
+          <div class="er-slot-empty-actions">
+            <button type="button" class="er-btn er-btn-primary er-btn-sm" id="emptyGoLoginBtn">前往 ${fullTitle} 扫码</button>
+            <button type="button" class="er-btn er-btn-outline er-btn-sm" id="emptyResetAccBtn">返回全部账号</button>
+          </div>
+        </div>
+      `;
+    } else {
+      listEl.innerHTML = `
+        <div class="er-slot-empty-card">
+          <div class="er-slot-empty-title">${renderAccountBadgeHTML(ap, aa)} 当前暂无候选人</div>
+          <div class="er-slot-empty-desc">
+            ${fullTitle} 已在线就绪（0 岗位 / 0 候选人）。可立即打开校准抽屉单号同步该账号的在招岗位，不干扰同平台其他账号。
+          </div>
+          <div class="er-slot-empty-actions">
+            <button type="button" class="er-btn er-btn-ai er-btn-sm" id="emptyOpenDrawerSyncBtn">同步 ${fullTitle} 在招岗</button>
+            <button type="button" class="er-btn er-btn-outline er-btn-sm" id="emptyResetAccBtn">返回全部账号</button>
+          </div>
+        </div>
+      `;
+    }
+    return;
+  }
+
+  if (filtered.length === 0) {
+    listEl.innerHTML = `<div style="padding:36px 14px;text-align:center;color:var(--text-muted);font-size:12px;">当前筛选条件下暂无匹配候选人<br/><button type="button" class="er-btn er-btn-outline er-btn-sm" style="margin-top:10px;" id="emptyResetAllBtn">重置全部筛选</button></div>`;
+    return;
+  }
+
+  // Group by batch
+  const batchById = Object.fromEntries(BATCHES.map(b => [b.batchId, b]));
+  const grouped = new Map();
+  filtered.forEach(c => {
+    if (!grouped.has(c.batchId)) grouped.set(c.batchId, []);
+    grouped.get(c.batchId).push(c);
+  });
+
+  // Ensure selectedCandKey exists in filtered
+  if (!filtered.some(c => c.key === state.selectedCandKey)) {
+    state.selectedCandKey = filtered[0].key;
+  }
+
+  let html = '';
+  grouped.forEach((items, bId) => {
+    const b = batchById[bId];
+    html += `<section class="er-batch-group">
+      <div class="er-batch-head">
+        <span class="er-batch-num tabular-nums">#${b.batchNumber}</span>
+        ${renderAccountBadgeHTML(b.platform, b.accountId, 'acc-badge-xs')}
+        <span class="er-batch-job">${b.jobTitle}</span>
+        <span class="er-batch-cnt tabular-nums">${items.length}人</span>
+      </div>`;
+    items.forEach(c => {
+      const sel = c.key === state.selectedCandKey ? 'is-selected' : '';
+      const dotCls = c.decision === 'recommend' ? 'is-rec' : 'is-rev';
+      const decTxt = c.decision === 'recommend' ? '推荐' : '待核';
+      html += `
+        <div class="er-cand-card ${sel}" data-candkey="${c.key}" role="option" aria-selected="${sel ? 'true' : 'false'}">
+          <div class="er-cand-l1">
+            <div class="er-cand-id-group">
+              <span class="er-cand-name">${c.name}</span>
+              ${renderAccountBadgeHTML(c.platform, c.accountId, 'acc-badge-xs')}
+              ${b.isOfflineJob ? '<span class="er-offline-tag">已下架岗位</span>' : ''}
+            </div>
+            <div class="er-cand-score tabular-nums">
+              <span class="er-score-dot ${dotCls}"></span>
+              <span>${c.score}</span>
+              <span style="font-weight:500;color:var(--text-muted);">${decTxt}</span>
+            </div>
+          </div>
+          <div class="er-cand-l2">${c.company} · ${c.title} · ${c.exp} · ${c.city}</div>
+          <div class="er-cand-l3">
+            <span class="er-cand-job">${c.jobTitle} · ${c.source}</span>
+            <div class="er-cand-tags">
+              ${zhiyuPillHTML(c.zhiyuStatus)}
+              <span style="font-size:10px;color:var(--text-muted);">${c.hasOriginal ? '📎原件' : '在线'}</span>
+            </div>
+          </div>
+        </div>
+      `;
+    });
+    html += `</section>`;
+  });
+  listEl.innerHTML = html;
+}
+
+function renderDesktopStage() {
+  const filtered = getFilteredDesktopCandidates();
+  const cand = filtered.find(c => c.key === state.selectedCandKey) || getEffectiveCandidates()[0];
+  const zyStrip = document.getElementById('zyAccuracyStrip');
+  const docBar = document.getElementById('resumeDocBar');
+  const deskMat = document.getElementById('resumeDeskMat');
+
+  if (!cand) {
+    zyStrip.innerHTML = '';
+    docBar.innerHTML = '';
+    deskMat.innerHTML = '';
+    return;
+  }
+
+  const accText = formatPlatformAccountText(cand.platform, cand.accountId);
+  const sameScope = getEffectiveCandidates().filter(c => c.platform === cand.platform && c.accountId === cand.accountId && c.jobTitle === cand.jobTitle);
+  const intCnt = sameScope.filter(c => c.zhiyuStatus === 'interview').length;
+  const rejCnt = sameScope.filter(c => c.zhiyuStatus === 'reject').length;
+  const rate = sameScope.length ? Math.round((intCnt / sameScope.length) * 100) : 0;
+
+  zyStrip.innerHTML = `
+    <div class="er-zy-strip-left">
+      ${renderAccountBadgeHTML(cand.platform, cand.accountId, 'acc-badge-xs')}
+      <span class="er-zy-metric"><strong>${cand.jobTitle}</strong> · 已推 <strong class="tabular-nums">${sameScope.length}</strong></span>
+      <span class="er-zy-metric is-good">约面 <strong class="tabular-nums">${intCnt} (${rate}%)</strong></span>
+      <span class="er-zy-metric">不合适 <strong class="tabular-nums">${rejCnt}</strong></span>
+    </div>
+    <div style="display:flex;align-items:center;gap:8px;flex-shrink:0;">
+      <span style="color:var(--text-muted);">去重键：<code style="font-family:var(--font-mono);font-size:10.5px;">${cand.key}</code></span>
+      <button type="button" class="er-btn er-btn-outline er-btn-sm" id="stageOpenDrawerBtn">调整此号画像</button>
+    </div>
+  `;
+
+  docBar.innerHTML = `
+    <div class="er-doc-ident">
+      <span class="er-doc-name">${cand.name}</span>
+      ${renderAccountBadgeHTML(cand.platform, cand.accountId)}
+      <span class="er-doc-meta">${cand.jobTitle} · ${cand.company} · ${cand.exp}</span>
+    </div>
+    <div class="er-doc-actions">
+      <button type="button" class="er-btn er-btn-outline er-btn-sm" id="stageChatBtn" title="严格通过 ${accText} 原触达账号发消息">
+        💬 原号回聊 (${accText})
+      </button>
+      <button type="button" class="er-btn er-btn-outline er-btn-sm" id="stageAgreeBtn">👍 认同</button>
+      <button type="button" class="er-btn er-btn-outline er-btn-sm" id="stageRejectBtn">👎 不合适</button>
+      <button type="button" class="er-btn er-btn-primary er-btn-sm" id="stagePushBtn">推知遇</button>
+    </div>
+  `;
+
+  deskMat.innerHTML = `
+    <div class="er-compare-card">
+      <div class="er-compare-col">
+        <div class="er-compare-kicker">
+          <span>AI 初筛结论（${accText} 独立画像）</span>
+          <strong class="tabular-nums" style="color:var(--status-success);">${cand.score} 分</strong>
+        </div>
+        <div class="er-compare-main" title="${cand.aiSummary}">${cand.aiSummary}</div>
+      </div>
+      <div class="er-compare-divider"></div>
+      <div class="er-compare-col">
+        <div class="er-compare-kicker">
+          <span>知遇业务筛选</span>
+          ${zhiyuPillHTML(cand.zhiyuStatus)}
+          <span>· ${cand.zhiyuReviewer}</span>
+        </div>
+        <div class="er-compare-main" title="${cand.zhiyuNote}">${cand.zhiyuNote}</div>
+      </div>
+    </div>
+
+    <article class="er-paper" aria-label="候选人温暖纸面简历">
+      <div class="er-paper-head">
+        <div>
+          <div class="er-paper-name">${cand.name}</div>
+          <div class="er-paper-sub">${cand.company} · ${cand.title} · ${cand.exp} · ${cand.city}</div>
+        </div>
+        <div class="er-paper-source-chip">
+          <span>归属槽位：</span>
+          <strong>${accText}</strong>
+          <span>· ${cand.hasOriginal ? '已核验本人 PDF 原件' : '在线简历快照'}</span>
+        </div>
+      </div>
+
+      <div class="er-paper-section">
+        <div class="er-paper-h3">核心项目与量产履历</div>
+        <div class="er-paper-item">
+          <div class="er-paper-item-head">
+            <span>${cand.company} · ${cand.title}</span>
+            <span class="er-paper-item-time tabular-nums">2021.04 — 至今</span>
+          </div>
+          <ul class="er-paper-list">
+            ${cand.highlights.map((h, i) => `<li>${i === 0 ? `<span class="er-paper-highlight">${h}</span>` : h}</li>`).join('')}
+          </ul>
+        </div>
+      </div>
+
+      <div class="er-paper-section">
+        <div class="er-paper-h3">教育背景</div>
+        <div style="font-size:12.5px;color:#262b34;">${cand.edu}</div>
+      </div>
+
+      <div class="er-paper-section" style="margin-bottom:0;">
+        <div class="er-paper-h3">账号隔离审计留痕</div>
+        <div style="font-size:12px;color:#545b68;line-height:1.6;">
+          • 唯一去重键：<code style="font-family:var(--font-mono);background:#f1efe8;padding:1px 5px;border-radius:4px;">${cand.key}</code><br/>
+          • 归属抓取批次：<code style="font-family:var(--font-mono);background:#f1efe8;padding:1px 5px;border-radius:4px;">#${BATCHES.find(b => b.batchId === cand.batchId)?.batchNumber}</code>（${accText} · ${cand.jobTitle}）<br/>
+          • 同平台跨号操作保证：回聊、改判纠偏与推知遇均严格绑定 <code style="font-family:var(--font-mono);background:#f1efe8;padding:1px 5px;border-radius:4px;">accountId="${cand.accountId}"</code>，绝不串号。
+        </div>
+      </div>
+    </article>
+  `;
+}
+
+/* ==========================================================================
+   TOUCHPOINT 5: CALIBRATION DIFF DRAWER
+   ========================================================================== */
+function renderCalibrationDrawer() {
+  const scrim = document.getElementById('calDrawerScrim');
+  if (state.end !== 'desktop' || state.surface !== 'drawer') {
+    scrim.classList.add('hidden');
+    return;
+  }
+  scrim.classList.remove('hidden');
+
+  const allJobs = getEffectiveJobs();
+  const activeJobs = allJobs.filter(j => j.section === 'active');
+  const histJobs = allJobs.filter(j => j.section === 'historical');
+
+  document.getElementById('drawerTabActive').textContent = `在招岗位 (${activeJobs.length})`;
+  document.getElementById('drawerTabHistory').textContent = `过往标准库 (${histJobs.length})`;
+  document.getElementById('drawerTabActive').className = `er-section-btn ${state.drawerSection === 'active' ? 'is-active' : ''}`;
+  document.getElementById('drawerTabHistory').className = `er-section-btn ${state.drawerSection === 'historical' ? 'is-active' : ''}`;
+
+  const sectionPool = state.drawerSection === 'active' ? activeJobs : histJobs;
+
+  // Platform strip (accurate per-section counts!)
+  const platStrip = document.getElementById('drawerPlatStrip');
+  const platIds = [['all', '全部'], ['boss', 'BOSS'], ['zhilian', '智联'], ['liepin', '猎聘']];
+  platStrip.innerHTML = platIds.map(([pid, lbl]) => {
+    const cnt = pid === 'all' ? sectionPool.length : sectionPool.filter(j => j.platform === pid).length;
+    return `<button type="button" class="er-cal-pill ${state.drawerPlatform === pid ? 'is-active' : ''}" data-dplat="${pid}"><span>${lbl}</span><span class="tabular-nums" style="opacity:0.7;">${cnt}</span></button>`;
+  }).join('');
+
+  // Config-Driven Account Strip (VISIBLE IN BOTH ACTIVE & HISTORICAL SECTIONS!)
+  const accStrip = document.getElementById('drawerAccStrip');
+  const cfg = getConfiguredMap();
+  const showAccStrip = state.drawerPlatform === 'all'
+    ? hasAnyMultiAccountPlatform()
+    : isMultiAccountPlatform(state.drawerPlatform);
+
+  if (!showAccStrip) {
+    accStrip.classList.add('hidden');
+    accStrip.innerHTML = '';
+  } else {
+    accStrip.classList.remove('hidden');
+    let slots = [];
+    const inAll = state.drawerPlatform === 'all';
+    if (inAll) {
+      Object.keys(cfg).forEach(p => { if (isMultiAccountPlatform(p)) slots.push(...cfg[p]); });
+    } else {
+      slots = cfg[state.drawerPlatform] || [];
+    }
+    let html = `<button type="button" class="er-acc-pill ${state.drawerAccountKey === 'all' ? 'is-active' : ''}" data-dacckey="all">全部账号</button>`;
+    slots.forEach(slot => {
+      const k = `${slot.platform}:${slot.accountId}`;
+      const cnt = sectionPool.filter(j => j.platform === slot.platform && j.accountId === slot.accountId).length;
+      const isSec = slot.accountId !== 'default';
+      const isUnlogged = slot.state === 'logged_out';
+      const lbl = inAll ? `${PLATFORM_LABELS[slot.platform]}·${resolveAccountDisplayName(slot)}` : resolveAccountDisplayName(slot);
+      html += `<button type="button" class="er-acc-pill ${isSec ? 'is-secondary' : ''} ${isUnlogged ? 'is-unlogged' : ''} ${state.drawerAccountKey === k ? 'is-active' : ''}" data-dacckey="${k}">
+        <span class="acc-dot" style="width:5px;height:5px;border-radius:99px;display:inline-block;${isUnlogged ? 'border:1.4px solid var(--status-warning);' : isSec ? `border:1.4px solid var(--plat-${slot.platform}-fg);` : `background:var(--plat-${slot.platform}-fg);`}"></span>
+        <span>${lbl}</span>
+        ${isUnlogged ? '<span class="er-acc-pill-warn">未登录</span>' : `<span class="er-acc-pill-cnt tabular-nums">${cnt}</span>`}
+      </button>`;
+    });
+    accStrip.innerHTML = html;
+  }
+
+  // Dynamic Sync Button Copy
+  const syncBtn = document.getElementById('drawerSyncBtn');
+  if (state.drawerAccountKey !== 'all') {
+    const [ap, aa] = state.drawerAccountKey.split(':');
+    const slot = getSlotMeta(ap, aa);
+    syncBtn.textContent = `↻ 同步 ${PLATFORM_LABELS[ap]}·${resolveAccountDisplayName(slot)}`;
+    syncBtn.title = `仅触发 ${PLATFORM_LABELS[ap]}·${resolveAccountDisplayName(slot)} 单槽位只读同步，不影响同平台其他账号`;
+  } else if (state.drawerPlatform !== 'all') {
+    const cnt = (cfg[state.drawerPlatform] || []).length;
+    syncBtn.textContent = cnt >= 2 ? `↻ 同步 ${PLATFORM_LABELS[state.drawerPlatform]} 全部账号 (${cnt})` : `↻ 同步 ${PLATFORM_LABELS[state.drawerPlatform]} 在招岗`;
+  } else {
+    syncBtn.textContent = '↻ 同步全部在招岗';
+  }
+
+  // Filtered jobs
+  const filteredJobs = sectionPool.filter(j => {
+    if (state.drawerPlatform !== 'all' && j.platform !== state.drawerPlatform) return false;
+    if (state.drawerAccountKey !== 'all') {
+      const [ap, aa] = state.drawerAccountKey.split(':');
+      if (j.platform !== ap || j.accountId !== aa) return false;
+    }
+    return true;
+  });
+
+  const jobListEl = document.getElementById('drawerJobList');
+  const mainPane = document.getElementById('drawerMainPane');
+
+  if (filteredJobs.length === 0) {
+    const slotInfo = state.drawerAccountKey !== 'all' ? (() => {
+      const [ap, aa] = state.drawerAccountKey.split(':');
+      return getSlotMeta(ap, aa);
+    })() : null;
+
+    jobListEl.innerHTML = `<div style="padding:18px 10px;text-align:center;font-size:11.5px;color:var(--text-muted);">
+      ${slotInfo ? `${PLATFORM_LABELS[slotInfo.platform]}·${resolveAccountDisplayName(slotInfo)} 当前暂无${state.drawerSection === 'active' ? '在招岗位' : '过往标准'}` : '暂无岗位'}
+    </div>`;
+
+    if (slotInfo) {
+      const fullName = `${PLATFORM_LABELS[slotInfo.platform]}·${resolveAccountDisplayName(slotInfo)}`;
+      const isUnlogged = slotInfo.state === 'logged_out';
+      mainPane.innerHTML = `
+        <div class="er-panel-main-scroll" style="justify-content:center;align-items:center;">
+          <div class="er-slot-empty-card ${isUnlogged ? 'is-warn' : ''}" style="max-width:440px;">
+            <div class="er-slot-empty-title">${isUnlogged ? '⚠' : ''} ${renderAccountBadgeHTML(slotInfo.platform, slotInfo.accountId)} ${isUnlogged ? '尚未登录（0 岗位）' : '已在线就绪（0 岗位）'}</div>
+            <div class="er-slot-empty-desc">
+              ${isUnlogged
+                ? `该槽位尚未扫码登录。请先前往桌面端左侧「${PLATFORM_LABELS[slotInfo.platform]}」页签切换至「${resolveAccountDisplayName(slotInfo)}」扫码，再点击一键同步。`
+                : `该槽位刚接入且尚未同步任何在招岗位。点击下方按钮将仅同步 <strong>${fullName}</strong> 的在招岗位，绝不干扰同平台其他账号。`}
+            </div>
+            <div class="er-slot-empty-actions">
+              <button type="button" class="er-btn er-btn-primary" id="drawerEmptySyncAction">${isUnlogged ? `前往 ${fullName} 扫码登录` : `↻ 立即同步 ${fullName} 在招岗`}</button>
+            </div>
+          </div>
+        </div>
+      `;
+    } else {
+      mainPane.innerHTML = `<div class="er-panel-main-scroll" style="color:var(--text-muted);">请选择左侧岗位查看或配置筛选画像。</div>`;
+    }
+    return;
+  }
+
+  if (!filteredJobs.some(j => j.id === state.drawerSelectedJobId)) {
+    state.drawerSelectedJobId = filteredJobs[0].id;
+  }
+
+  jobListEl.innerHTML = filteredJobs.map(j => {
+    const sel = j.id === state.drawerSelectedJobId ? 'is-selected' : '';
+    const stBadge = j.section === 'historical'
+      ? `<span class="er-job-status is-empty">${j.interviewRate}</span>`
+      : j.status === 'calibrated'
+        ? `<span class="er-job-status is-done">已定稿${j.autoPush ? ' · 自动推' : ''}</span>`
+        : j.status === 'calibrating'
+          ? `<span class="er-job-status is-cal">校准中</span>`
+          : `<span class="er-job-status is-empty">待配置</span>`;
+    return `
+      <button type="button" class="er-job-card ${sel}" data-djob="${j.id}">
+        <div class="er-job-card-r1">
+          <span class="er-job-card-title">${j.title}</span>
+          <span class="tabular-nums" style="font-size:10.5px;color:var(--text-muted);">${j.version ? `v${j.version}` : '待配置'}</span>
+        </div>
+        <div class="er-job-card-r2">
+          ${renderAccountBadgeHTML(j.platform, j.accountId, 'acc-badge-xs')}
+          ${stBadge}
+        </div>
+        ${j.boundFrom ? `<div style="font-size:10px;color:var(--accent-ai);">↳ 复用自《${j.boundFrom}》</div>` : ''}
+      </button>
+    `;
+  }).join('');
+
+  // Right pane for selected job
+  const job = filteredJobs.find(j => j.id === state.drawerSelectedJobId);
+  const accText = formatPlatformAccountText(job.platform, job.accountId);
+
+  if (job.section === 'historical') {
+    mainPane.innerHTML = `
+      <div class="er-panel-main-scroll">
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;">
+          <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+            <h3 style="font-size:16px;font-weight:700;">${job.title}</h3>
+            ${renderAccountBadgeHTML(job.platform, job.accountId)}
+            <span class="er-job-status is-empty">过往标准 · v${job.version} · ${job.archivedAt}</span>
+          </div>
+          <span class="er-job-status is-done">${job.interviewRate}</span>
+        </div>
+        <div style="font-size:12px;color:var(--text-secondary);background:var(--bg-subtle);border:1px solid var(--border-subtle);border-radius:8px;padding:10px 12px;">
+          只读归档标准（原归属 <strong>${accText}</strong>）。一键复用至任意账号的在招岗位时将创建独立深拷贝副本，默认关闭自动推知遇，绝不污染原件。
+        </div>
+        <div>
+          <div style="font-size:11.5px;font-weight:600;color:var(--text-secondary);margin-bottom:6px;">主岗位筛选标准</div>
+          <pre style="white-space:pre-wrap;font-family:var(--font-sans);font-size:12px;line-height:1.65;background:var(--bg-elevated);border:1px solid var(--border-default);border-radius:8px;padding:12px;">${job.prompt}</pre>
+        </div>
+        <div>
+          <div style="font-size:11.5px;font-weight:600;color:var(--text-secondary);margin-bottom:6px;">检索词</div>
+          <div style="font-size:12px;color:var(--text-primary);background:var(--bg-elevated);border:1px solid var(--border-default);border-radius:8px;padding:8px 12px;">${job.keywords}</div>
+        </div>
+      </div>
+      <div class="er-panel-footer">
+        <span style="font-size:11px;color:var(--text-muted);">过往标准库为只读视图</span>
+        <button type="button" class="er-btn er-btn-outline" id="drawerFooterCloseBtn">关闭</button>
+      </div>
+    `;
+  } else {
+    const showRecommend = !job.prompt.trim();
+    mainPane.innerHTML = `
+      <div class="er-panel-main-scroll">
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;">
+          <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+            <h3 style="font-size:16px;font-weight:700;">${job.title}</h3>
+            ${renderAccountBadgeHTML(job.platform, job.accountId)}
+            <span class="er-job-status ${job.status === 'calibrated' ? 'is-done' : job.status === 'calibrating' ? 'is-cal' : 'is-empty'}">
+              ${job.status === 'calibrated' ? `已定稿 v${job.version}` : job.status === 'calibrating' ? `校准中 v${job.version}` : '待配置'}
+            </span>
+          </div>
+          <span style="font-size:11px;color:var(--text-muted);">自动推知遇：<strong>${job.autoPush ? '已开启' : '关闭（默认安全）'}</strong></span>
+        </div>
+
+        ${job.boundFrom ? `<div style="font-size:11.5px;color:var(--accent-ai);background:var(--accent-ai-soft);border:1px solid var(--accent-ai-border);border-radius:7px;padding:7px 10px;">↳ 已复用自《${job.boundFrom}》（独立副本，自动推知遇保持关闭，修改绝不影响原账号标准）</div>` : ''}
+
+        ${showRecommend ? `
+          <div class="er-rec-box">
+            <div style="display:flex;align-items:center;justify-content:space-between;">
+              <strong style="font-size:12px;color:var(--accent-ai);">✦ 同类标准一键复用推荐（0 Token 本地匹配）</strong>
+              <span style="font-size:10.5px;color:var(--text-secondary);">深拷贝至 ${accText} · 强制关闭自动推</span>
+            </div>
+            <div class="er-rec-row">
+              <div style="min-width:0;">
+                <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+                  <strong style="font-size:12px;">硬件工程师</strong>
+                  ${renderAccountBadgeHTML('boss', 'default', 'acc-badge-xs')}
+                  <span class="er-job-status is-done">相似度 100% · v3 已定稿</span>
+                </div>
+                <div style="font-size:11px;color:var(--text-muted);margin-top:2px;">来自同平台主号已定稿标准 · 约面率 50% (1/2)</div>
+              </div>
+              <button type="button" class="er-btn er-btn-primary er-btn-sm" id="bindFromPrimaryBtn">一键绑定副本</button>
+            </div>
+            <div class="er-rec-row">
+              <div style="min-width:0;">
+                <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+                  <strong style="font-size:12px;">射频硬件工程师</strong>
+                  ${renderAccountBadgeHTML('boss', 'slot2', 'acc-badge-xs')}
+                  <span class="er-job-status is-empty">相似度 78% · 知遇暂无数据</span>
+                </div>
+                <div style="font-size:11px;color:var(--text-muted);margin-top:2px;">来自过往标准库（原归属 BOSS·副号2 · 11-15 沉淀）</div>
+              </div>
+              <button type="button" class="er-btn er-btn-outline er-btn-sm" id="bindFromHistBtn">一键绑定副本</button>
+            </div>
+          </div>
+        ` : ''}
+
+        <div>
+          <div style="font-size:11.5px;font-weight:600;color:var(--text-secondary);margin-bottom:6px;">主岗位筛选提示词（仅作用于 ${accText} · ${job.title}）</div>
+          <textarea class="er-textarea" id="drawerPromptTextarea" placeholder="输入或从上方推荐一键绑定该账号的岗位筛选标准…">${job.prompt}</textarea>
+        </div>
+
+        <div>
+          <div style="font-size:11.5px;font-weight:600;color:var(--text-secondary);margin-bottom:6px;">平台检索词（${accText}）</div>
+          <input type="text" class="er-search-input" style="padding:0 10px;height:32px;" id="drawerKeywordsInput" value="${job.keywords}" placeholder="如：低噪声模拟前端, 高速PCB" />
+        </div>
+      </div>
+      <div class="er-panel-footer">
+        <span style="font-size:11px;color:var(--text-muted);">存储隔离键：<code style="font-family:var(--font-mono);">${job.id}</code></span>
+        <div style="display:flex;gap:8px;">
+          <button type="button" class="er-btn er-btn-outline" id="drawerSaveBtn">保存 ${accText} 画像</button>
+          <button type="button" class="er-btn er-btn-primary" id="drawerCalibrateBtn">定稿并移交</button>
+        </div>
+      </div>
+    `;
+  }
+}
+
+/* ==========================================================================
+   TOUCHPOINT 6: JOB PROMPTS MODAL
+   ========================================================================== */
+function renderJobPromptsModal() {
+  const scrim = document.getElementById('promptsModalScrim');
+  if (state.end !== 'desktop' || state.surface !== 'modal') {
+    scrim.classList.add('hidden');
+    return;
+  }
+  scrim.classList.remove('hidden');
+
+  const allJobs = getEffectiveJobs();
+  const activeJobs = allJobs.filter(j => j.section === 'active');
+  const histJobs = allJobs.filter(j => j.section === 'historical');
+
+  document.getElementById('modalTabActive').className = `er-section-btn ${state.modalSection === 'active' ? 'is-active' : ''}`;
+  document.getElementById('modalTabHistory').className = `er-section-btn ${state.modalSection === 'historical' ? 'is-active' : ''}`;
+  document.getElementById('modalTabHistory').textContent = `过往标准库 (${histJobs.length})`;
+
+  const platStrip = document.getElementById('modalPlatStrip');
+  const plats = [['boss', 'BOSS'], ['zhilian', '智联'], ['liepin', '猎聘']];
+  platStrip.innerHTML = plats.map(([pid, lbl]) => {
+    return `<button type="button" class="er-cal-pill ${state.modalPlatform === pid ? 'is-active' : ''}" style="flex:1;justify-content:center;" data-mplat="${pid}">${lbl}</button>`;
+  }).join('');
+
+  // Account filter strip in JobPromptsModal (BOTH active & historical!)
+  const accStrip = document.getElementById('modalAccStrip');
+  const cfg = getConfiguredMap();
+  const multi = isMultiAccountPlatform(state.modalPlatform);
+  const slots = cfg[state.modalPlatform] || [];
+  const sectionPool = (state.modalSection === 'active' ? activeJobs : histJobs).filter(j => j.platform === state.modalPlatform);
+
+  if (!multi) {
+    accStrip.classList.add('hidden');
+    accStrip.innerHTML = '';
+    state.modalAccountId = 'all';
+  } else {
+    accStrip.classList.remove('hidden');
+    let html = `<button type="button" class="er-acc-pill ${state.modalAccountId === 'all' ? 'is-active' : ''}" data-macc="all">全部 (${sectionPool.length})</button>`;
+    slots.forEach(s => {
+      const cnt = sectionPool.filter(j => j.accountId === s.accountId).length;
+      const isSec = s.accountId !== 'default';
+      const isUnlogged = s.state === 'logged_out';
+      html += `<button type="button" class="er-acc-pill ${isSec ? 'is-secondary' : ''} ${isUnlogged ? 'is-unlogged' : ''} ${state.modalAccountId === s.accountId ? 'is-active' : ''}" data-macc="${s.accountId}">
+        <span class="acc-dot" style="width:5px;height:5px;border-radius:99px;display:inline-block;${isUnlogged ? 'border:1.4px solid var(--status-warning);' : isSec ? `border:1.4px solid var(--plat-${s.platform}-fg);` : `background:var(--plat-${s.platform}-fg);`}"></span>
+        <span>${resolveAccountDisplayName(s)}</span>
+        ${isUnlogged ? '<span class="er-acc-pill-warn">未登录</span>' : `<span class="er-acc-pill-cnt tabular-nums">${cnt}</span>`}
+      </button>`;
+    });
+    accStrip.innerHTML = html;
+  }
+
+  // Dynamic single-slot sync button
+  const syncBtn = document.getElementById('modalSyncBtn');
+  if (multi && state.modalAccountId !== 'all') {
+    const s = getSlotMeta(state.modalPlatform, state.modalAccountId);
+    syncBtn.textContent = `↻ 同步 ${PLATFORM_LABELS[state.modalPlatform]}·${resolveAccountDisplayName(s)}`;
+  } else {
+    syncBtn.textContent = `↻ 同步${PLATFORM_LABELS[state.modalPlatform]}岗位`;
+  }
+
+  // Add Job inline form (with target account selector!)
+  const addForm = document.getElementById('modalAddJobForm');
+  const addAccWrap = document.getElementById('modalNewJobAccountWrap');
+  const addAccSelect = document.getElementById('modalNewJobAccountSelect');
+  if (state.modalAddingJob) {
+    addForm.classList.remove('hidden');
+    if (multi) {
+      addAccWrap.classList.remove('hidden');
+      const targetAid = state.modalAccountId !== 'all' ? state.modalAccountId : 'default';
+      addAccSelect.innerHTML = slots.map(s => `<option value="${s.accountId}" ${s.accountId === targetAid ? 'selected' : ''}>${PLATFORM_LABELS[s.platform]}·${resolveAccountDisplayName(s)}${s.state === 'logged_out' ? ' (未登录)' : ''}</option>`).join('');
+    } else {
+      addAccWrap.classList.add('hidden');
+    }
+  } else {
+    addForm.classList.add('hidden');
+  }
+
+  const filtered = sectionPool.filter(j => state.modalAccountId === 'all' || j.accountId === state.modalAccountId);
+  const jobList = document.getElementById('modalJobList');
+  const mainPane = document.getElementById('modalMainPane');
+
+  if (filtered.length === 0) {
+    const s = state.modalAccountId !== 'all' ? getSlotMeta(state.modalPlatform, state.modalAccountId) : null;
+    jobList.innerHTML = `<div style="padding:16px 8px;text-align:center;font-size:11.5px;color:var(--text-muted);">当前筛选下暂无岗位</div>`;
+    mainPane.innerHTML = `
+      <div class="er-panel-main-scroll" style="justify-content:center;align-items:center;">
+        <div class="er-slot-empty-card ${s?.state === 'logged_out' ? 'is-warn' : ''}" style="max-width:420px;">
+          <div class="er-slot-empty-title">${s ? renderAccountBadgeHTML(s.platform, s.accountId) : PLATFORM_LABELS[state.modalPlatform]} ${s?.state === 'logged_out' ? '未登录 · 0 岗位' : '当前 0 岗位'}</div>
+          <div class="er-slot-empty-desc">${s?.state === 'logged_out' ? '请先前往左侧平台页签扫码登录该副号，再点击左上角单号同步岗位。' : '点击左上角单号同步按钮即可只读拉取该账号的在招岗位，或点击「+ 新增岗位」手动创建。'}</div>
+        </div>
+      </div>
+    `;
+    return;
+  }
+
+  if (!filtered.some(j => j.id === state.modalSelectedJobId)) {
+    state.modalSelectedJobId = filtered[0].id;
+  }
+
+  jobList.innerHTML = filtered.map(j => `
+    <button type="button" class="er-job-card ${j.id === state.modalSelectedJobId ? 'is-selected' : ''}" data-mjob="${j.id}">
+      <div class="er-job-card-r1">
+        <span class="er-job-card-title">${j.title}</span>
+        <span style="font-size:10px;color:var(--text-muted);">${j.version ? `v${j.version}` : '未配置'}</span>
+      </div>
+      <div class="er-job-card-r2">
+        ${renderAccountBadgeHTML(j.platform, j.accountId, 'acc-badge-xs')}
+      </div>
+    </button>
+  `).join('');
+
+  const job = filtered.find(j => j.id === state.modalSelectedJobId);
+  const accText = formatPlatformAccountText(job.platform, job.accountId);
+  mainPane.innerHTML = `
+    <div class="er-panel-main-scroll">
+      <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+        <h3 style="font-size:15.5px;font-weight:700;">${job.title}</h3>
+        ${renderAccountBadgeHTML(job.platform, job.accountId)}
+        <span class="er-job-status is-empty">${job.section === 'historical' ? '过往标准库（只读）' : '在招岗位提示词'}</span>
+      </div>
+      <div>
+        <div style="font-size:11.5px;font-weight:600;color:var(--text-secondary);margin-bottom:6px;">岗位筛选提示词（独立归属：${accText}）</div>
+        <textarea class="er-textarea" id="modalPromptTextarea" ${job.section === 'historical' ? 'readonly' : ''}>${job.prompt}</textarea>
+      </div>
+    </div>
+    <div class="er-panel-footer">
+      <span style="font-size:11px;color:var(--text-muted);">保存仅影响 ${accText} · ${job.title}</span>
+      ${job.section === 'active' ? `<button type="button" class="er-btn er-btn-primary" id="modalSaveBtn">保存 ${accText} 提示词</button>` : `<button type="button" class="er-btn er-btn-outline" id="modalCloseFooterBtn">关闭</button>`}
+    </div>
+  `;
+}
+
+/* ==========================================================================
+   MOBILE TAB 2 RENDERING (360x800 exact Flutter layout)
+   ========================================================================== */
+function renderMobile() {
+  const wrap = document.getElementById('mobileStageWrap');
+  const desk = document.getElementById('desktopApp');
+  if (state.end !== 'mobile') {
+    wrap.classList.add('hidden');
+    desk.classList.remove('hidden');
+    return;
+  }
+  desk.classList.add('hidden');
+  wrap.classList.remove('hidden');
+
+  const frame = document.getElementById('phoneFrame');
+  frame.classList.toggle('scale-115', state.mScale115);
+
+  const compPill = document.getElementById('mComputerPill');
+  compPill.innerHTML = state.mOffline
+    ? `<span class="m-dot-offline"></span><span>已离线</span>`
+    : `<span class="m-dot-online"></span><span>工位 Mac</span>`;
+
+  document.querySelectorAll('#mHubBar .m-seg-item').forEach(b => {
+    b.classList.toggle('is-active', b.dataset.mhub === state.mHub);
+  });
+
+  const content = document.getElementById('mContentArea');
+  const bottomNav = document.getElementById('mBottomNav');
+
+  // Preserve Zhiyu 24x7 & AI Phone tabs untouched!
+  if (state.mHub === 'zhiyu') {
+    bottomNav.classList.remove('hidden');
+    content.innerHTML = `
+      <div style="flex:1;padding:14px;display:flex;flex-direction:column;gap:10px;justify-content:center;align-items:center;text-align:center;">
+        <div style="width:44px;height:44px;border-radius:12px;background:var(--m-brand-container);color:var(--m-on-brand-container);display:flex;align-items:center;justify-content:center;font-size:18px;font-weight:700;">知</div>
+        <div style="font-size:15px;font-weight:700;">知遇 24×7 直连工作台</div>
+        <div style="font-size:12px;color:var(--m-on-surface-var);line-height:1.6;">
+          本期多账号升级对「知遇」WebView 与 24×7 离线可用性 <strong>零破坏</strong>。<br/>
+          即使电脑端离线，HR 仍可随时查看面试官筛选进度与审批。
+        </div>
+        <button type="button" class="m-pill is-active" id="mBackToCalBtn">返回校准台</button>
+      </div>
+    `;
+    return;
+  }
+
+  if (state.mHub === 'phone') {
+    bottomNav.classList.remove('hidden');
+    content.innerHTML = `
+      <div style="flex:1;padding:14px;display:flex;flex-direction:column;gap:10px;justify-content:center;align-items:center;text-align:center;">
+        <div style="width:44px;height:44px;border-radius:12px;background:var(--m-brand-container);color:var(--m-on-brand-container);display:flex;align-items:center;justify-content:center;font-size:18px;">📞</div>
+        <div style="font-size:15px;font-weight:700;">北森 AI 电话工作台</div>
+        <div style="font-size:12px;color:var(--m-on-surface-var);line-height:1.6;">
+          既有 AI 电话工作台（Item #347）零破坏完整保留。
+        </div>
+        <button type="button" class="m-pill is-active" id="mBackToCalBtn">返回校准台</button>
+      </div>
+    `;
+    return;
+  }
+
+  // Screen 2: Candidate Detail Page
+  if (state.mScreen === 'detail') {
+    bottomNav.classList.add('hidden');
+    const cands = getEffectiveCandidates();
+    const cand = cands.find(c => c.key === state.mSelectedCandKey) || cands[0];
+    const accText = formatPlatformAccountText(cand.platform, cand.accountId);
+    content.innerHTML = `
+      <div class="m-detail-topbar">
+        <button type="button" class="m-pill" style="height:26px;padding:0 8px;" id="mDetailBackBtn">← 返回</button>
+        <span class="tabular-nums" style="font-size:12px;font-weight:600;color:var(--m-on-surface-var);">1 / ${cands.length}</span>
+        <div style="display:flex;gap:4px;">
+          <button type="button" class="m-pill" style="height:26px;padding:0 8px;" id="mPrevCandBtn">上一位</button>
+          <button type="button" class="m-pill" style="height:26px;padding:0 8px;" id="mNextCandBtn">下一位</button>
+        </div>
+      </div>
+      <div class="m-scroll">
+        <div class="m-detail-hero">
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;">
+            <div style="display:flex;align-items:center;gap:6px;min-width:0;">
+              <span style="font-size:18px;font-weight:700;">${cand.name}</span>
+              <span class="m-score-pill tabular-nums">${cand.score} 推荐</span>
+            </div>
+            ${zhiyuPillHTML(cand.zhiyuStatus)}
+          </div>
+          <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;font-size:12px;color:var(--m-on-surface-var);">
+            <span>${cand.jobTitle}</span>
+            <span>·</span>
+            ${renderAccountBadgeHTML(cand.platform, cand.accountId, 'acc-badge-xs')}
+            <span>·</span>
+            <span>${cand.source}</span>
+          </div>
+          <div style="font-size:12px;color:var(--m-on-surface-var);">${cand.company} · ${cand.title} · ${cand.exp} · ${cand.city}</div>
+        </div>
+
+        <div class="m-detail-hero" style="padding:11px 13px;">
+          <div style="display:flex;align-items:center;justify-content:space-between;">
+            <span style="font-size:12px;font-weight:600;">知遇业务筛选结果</span>
+            <span style="font-size:11px;color:var(--m-on-surface-var);">${cand.zhiyuReviewer}</span>
+          </div>
+          <div style="font-size:12px;color:var(--m-on-surface-var);line-height:1.5;">${cand.zhiyuNote}</div>
+        </div>
+
+        <div class="m-detail-hero">
+          <div style="font-size:12px;font-weight:700;color:var(--m-brand);">在线简历正文</div>
+          <div style="font-size:12px;line-height:1.65;color:var(--m-on-surface);">
+            ${cand.highlights.map(h => `<p style="margin-bottom:6px;">• ${h}</p>`).join('')}
+          </div>
+          <div style="font-size:11.5px;color:var(--m-on-surface-var);border-top:1px solid var(--m-outline-var);padding-top:8px;">
+            ${cand.edu}
+          </div>
+        </div>
+      </div>
+      <div class="m-detail-bottom">
+        <button type="button" class="m-pill" style="flex:1;justify-content:center;height:36px;" id="mDetailRejectBtn">不合适</button>
+        <button type="button" class="m-pill" style="flex:1;justify-content:center;height:36px;" id="mDetailAgreeBtn">认同</button>
+        <button type="button" class="m-pill is-active" style="flex:1.3;justify-content:center;height:36px;" id="mDetailPushBtn" title="归属 ${accText}">推知遇</button>
+      </div>
+    `;
+    return;
+  }
+
+  // Screen 1: Mobile Batches List
+  bottomNav.classList.remove('hidden');
+  const allCands = getEffectiveCandidates().filter(c => !BATCHES.find(b => b.batchId === c.batchId)?.isOfflineJob);
+  const multi = hasAnyMultiAccountPlatform();
+  const cfg = getConfiguredMap();
+
+  // Build account filter pills (ONLY when multi-account is active!)
+  let accRailHtml = '';
+  if (multi) {
+    let slots = [];
+    Object.keys(cfg).forEach(p => { if (isMultiAccountPlatform(p)) slots.push(...cfg[p]); });
+    accRailHtml = `<div class="m-chip-rail" id="mAccRail" aria-label="移动端账号筛选">
+      <button type="button" class="m-pill ${state.mAccountKey === 'all' ? 'is-active' : ''}" data-macckey="all">全部账号</button>
+      ${slots.map(s => {
+        const k = `${s.platform}:${s.accountId}`;
+        const cnt = allCands.filter(c => c.platform === s.platform && c.accountId === s.accountId).length;
+        const isSec = s.accountId !== 'default';
+        const isUnlogged = s.state === 'logged_out';
+        const active = state.mAccountKey === k;
+        const dotStyle = active
+          ? (isSec ? 'border:1.4px solid #fff;' : 'background:#fff;')
+          : (isUnlogged ? 'border:1.4px solid var(--status-warning);' : isSec ? `border:1.4px solid var(--plat-${s.platform}-fg);` : `background:var(--plat-${s.platform}-fg);`);
+        return `<button type="button" class="m-pill ${isSec ? 'is-secondary' : ''} ${isUnlogged ? 'is-unlogged' : ''} ${active ? 'is-active' : ''}" data-macckey="${k}">
+          <span style="width:5px;height:5px;border-radius:99px;display:inline-block;${dotStyle}"></span>
+          <span>${PLATFORM_LABELS[s.platform]}·${resolveAccountDisplayName(s)}</span>
+          <span class="tabular-nums" style="font-size:10.5px;opacity:0.8;">${isUnlogged ? '未登录' : cnt}</span>
+        </button>`;
+      }).join('')}
+    </div>`;
+  }
+
+  const filtered = allCands.filter(c => {
+    if (multi && state.mAccountKey !== 'all') {
+      const [ap, aa] = state.mAccountKey.split(':');
+      if (c.platform !== ap || c.accountId !== aa) return false;
+    }
+    if (state.mQuickFilter === 'interview' && c.zhiyuStatus !== 'interview') return false;
+    if (state.mQuickFilter === 'original' && !c.hasOriginal) return false;
+    if (state.mSearch.trim()) {
+      const q = state.mSearch.trim().toLowerCase();
+      if (!`${c.name} ${c.company} ${c.jobTitle}`.toLowerCase().includes(q)) return false;
+    }
+    return true;
+  });
+
+  let listBodyHtml = '';
+  if (filtered.length === 0 && multi && state.mAccountKey !== 'all') {
+    const [ap, aa] = state.mAccountKey.split(':');
+    const s = getSlotMeta(ap, aa);
+    const full = `${PLATFORM_LABELS[ap]}·${resolveAccountDisplayName(s)}`;
+    listBodyHtml = `
+      <div class="m-detail-hero" style="margin-top:8px;">
+        <div style="display:flex;align-items:center;gap:6px;font-weight:600;font-size:13.5px;">
+          ${s.state === 'logged_out' ? '⚠' : ''}
+          <span>${full} ${s.state === 'logged_out' ? '当前未登录' : '暂无抓取候选人'}</span>
+        </div>
+        <div style="font-size:12px;color:var(--m-on-surface-var);line-height:1.55;">
+          ${s.state === 'logged_out'
+            ? '请在电脑端左侧招聘平台页签扫码登录该副号后同步（手机端不支持增删或登录账号槽位）。'
+            : '该账号已就绪，请在电脑端校准台发起单号同步或寻聘抓取。'}
+        </div>
+        <div>
+          <button type="button" class="m-pill is-active" id="mResetAccBtn">查看全部账号</button>
+        </div>
+      </div>
+    `;
+  } else {
+    const batchById = Object.fromEntries(BATCHES.map(b => [b.batchId, b]));
+    const grouped = new Map();
+    filtered.forEach(c => {
+      if (!grouped.has(c.batchId)) grouped.set(c.batchId, []);
+      grouped.get(c.batchId).push(c);
+    });
+    grouped.forEach((items, bId) => {
+      const b = batchById[bId];
+      listBodyHtml += `
+        <div>
+          <div class="m-batch-head">
+            <span class="m-batch-num tabular-nums">#${b.batchNumber}</span>
+            ${multi ? renderAccountBadgeHTML(b.platform, b.accountId, 'acc-badge-xs') : ''}
+            <span class="m-batch-title">${b.jobTitle}</span>
+            <span class="m-batch-cnt tabular-nums">${items.length}人 ▾</span>
+          </div>
+          <div class="m-group-card">
+            ${items.map(c => `
+              <div class="m-cand-row" data-mcand="${c.key}">
+                <div class="m-cand-r1">
+                  <div class="m-cand-name-wrap">
+                    <span class="m-cand-name">${c.name}</span>
+                    <span class="m-score-pill tabular-nums">${c.score}</span>
+                  </div>
+                  ${zhiyuPillHTML(c.zhiyuStatus)}
+                </div>
+                <div class="m-cand-r2">${c.company} · ${c.title} · ${c.exp} · ${c.city}</div>
+                <div class="m-cand-r3">
+                  <div class="m-cand-r3-left">
+                    ${multi ? renderAccountBadgeHTML(c.platform, c.accountId, 'acc-badge-xs') : `<span class="m-mini-tag">${PLATFORM_LABELS[c.platform]}</span>`}
+                    <span class="m-mini-tag is-outlined">${c.source}</span>
+                  </div>
+                  <span class="m-att-tag">${c.hasOriginal ? '✓ 原件' : '在线'}</span>
+                </div>
+              </div>
+            `).join('')}
+          </div>
+        </div>
+      `;
+    });
+  }
+
+  content.innerHTML = `
+    ${state.mOffline ? `
+      <div class="m-offline-banner">
+        <span>电脑离线 · 已保留上次同步账号缓存</span>
+        <button type="button" class="m-pill is-active" style="height:24px;padding:0 8px;font-size:11px;" id="mOfflineGoZhiyu">切知遇</button>
+      </div>
+    ` : ''}
+    ${state.mLegacyDesktop ? `
+      <div class="m-legacy-banner">已兼容旧版桌面端（未返回 configuredAccounts，静默回退单账号简洁模式）</div>
+    ` : ''}
+    <div class="m-filter-area">
+      <div class="m-search-job-row">
+        <input type="text" class="m-input" id="mSearchInput" value="${state.mSearch}" placeholder="搜索姓名、公司或岗位…" />
+        <select class="m-select" aria-label="按岗位筛选">
+          <option value="">全部岗位</option>
+          <option>硬件工程师</option>
+          <option>嵌入式驱动</option>
+        </select>
+      </div>
+      ${accRailHtml}
+      <div class="m-chip-rail">
+        <button type="button" class="m-pill ${state.mQuickFilter === 'all' ? 'is-active' : ''}" data-mquick="all">全部状态</button>
+        <button type="button" class="m-pill ${state.mQuickFilter === 'original' ? 'is-active' : ''}" data-mquick="original">有原件</button>
+        <button type="button" class="m-pill ${state.mQuickFilter === 'interview' ? 'is-active' : ''}" data-mquick="interview">知遇·约面</button>
+      </div>
+    </div>
+    <div class="m-scroll">${listBodyHtml}</div>
+  `;
+}
+
+/* ==========================================================================
+   MASTER RENDER & EVENT DELEGATION
+   ========================================================================== */
+function renderAll() {
+  document.documentElement.setAttribute('data-theme', state.theme);
+
+  // Sync top prototype controls
+  document.querySelectorAll('.proto-btn[data-action="end"]').forEach(b => b.classList.toggle('is-active', b.dataset.val === state.end));
+  document.querySelectorAll('.proto-btn[data-action="mode"]').forEach(b => b.classList.toggle('is-active', b.dataset.val === state.mode));
+  document.querySelectorAll('.proto-btn[data-action="theme"]').forEach(b => b.classList.toggle('is-active', b.dataset.val === state.theme));
+  document.querySelectorAll('.proto-btn[data-action="surface"]').forEach(b => b.classList.toggle('is-active', b.dataset.val === state.surface));
+
+  document.getElementById('desktopJumpGroup').classList.toggle('hidden', state.end !== 'desktop');
+  document.getElementById('mobileJumpGroup').classList.toggle('hidden', state.end !== 'mobile');
+
+  document.querySelectorAll('.proto-btn[data-action="mscreen"]').forEach(b => b.classList.toggle('is-active', b.dataset.val === state.mScreen));
+  document.querySelector('.proto-btn[data-action="mstate"][data-val="offline"]').classList.toggle('is-active', state.mOffline);
+  document.querySelector('.proto-btn[data-action="mstate"][data-val="legacy"]').classList.toggle('is-active', state.mLegacyDesktop);
+  const scaleBtn = document.getElementById('mScaleBtn');
+  scaleBtn.textContent = state.mScale115 ? '字号 1.15x' : '字号 1.0x';
+  scaleBtn.classList.toggle('is-active', state.mScale115);
+
+  if (state.end === 'desktop') {
+    renderDesktopTopbar();
+    renderDesktopRailControls();
+    renderDesktopCandidateList();
+    renderDesktopStage();
+    renderCalibrationDrawer();
+    renderJobPromptsModal();
+  } else {
+    document.getElementById('calDrawerScrim').classList.add('hidden');
+    document.getElementById('promptsModalScrim').classList.add('hidden');
+    renderMobile();
+  }
+}
+
+// Global click delegation
+document.addEventListener('click', (e) => {
+  const t = e.target;
+
+  // Prototype switcher bar
+  const protoBtn = t.closest('.proto-btn');
+  if (protoBtn) {
+    const act = protoBtn.dataset.action;
+    const val = protoBtn.dataset.val;
+    if (act === 'end') state.end = val;
+    if (act === 'mode') {
+      state.mode = val;
+      state.accountKey = 'all';
+      state.jobFilter = 'all';
+      state.batchFilter = 'all';
+      state.drawerAccountKey = 'all';
+      state.modalAccountId = 'all';
+      state.mAccountKey = 'all';
+      showToast(val === 'single' ? '已切换至单账号模式：所有二级账号条自动隐藏，零噪点' : '已切换至多账号模式：BOSS(3槽含未登录副号) + 智联(2槽含0岗副号) 立即生效');
+    }
+    if (act === 'theme') state.theme = val;
+    if (act === 'surface') state.surface = val;
+    if (act === 'mscreen') { state.mHub = 'cal'; state.mScreen = val; }
+    if (act === 'mstate' && val === 'offline') { state.mOffline = !state.mOffline; }
+    if (act === 'mstate' && val === 'legacy') { state.mLegacyDesktop = !state.mLegacyDesktop; state.mAccountKey = 'all'; }
+    if (act === 'mscale') { state.mScale115 = !state.mScale115; }
+    renderAll();
+    return;
+  }
+
+  if (t.id === 'protoCollapseBtn') {
+    const bar = document.getElementById('protoBar');
+    const collapsed = bar.classList.toggle('is-collapsed');
+    t.textContent = collapsed ? '展开演示条' : '收起演示条';
+    return;
+  }
+
+  // Desktop Topbar actions
+  if (t.closest('#offlineToggleBtn')) { state.includeOffline = !state.includeOffline; renderAll(); return; }
+  if (t.closest('#openCalDrawerBtn') || t.closest('#stageOpenDrawerBtn')) { state.surface = 'drawer'; renderAll(); return; }
+  if (t.closest('#openPromptsModalBtn')) { state.surface = 'modal'; renderAll(); return; }
+  if (t.closest('#closeDrawerBtn') || t.closest('#drawerFooterCloseBtn')) { state.surface = 'workbench'; renderAll(); return; }
+  if (t.closest('#closeModalBtn') || t.closest('#modalCloseFooterBtn')) { state.surface = 'workbench'; renderAll(); return; }
+  if (t.id === 'calDrawerScrim') { state.surface = 'workbench'; renderAll(); return; }
+  if (t.id === 'promptsModalScrim') { state.surface = 'workbench'; renderAll(); return; }
+
+  // Desktop Rail platform / account / zhiyu / att
+  const platBtn = t.closest('#platformStrip .er-seg-btn');
+  if (platBtn) {
+    state.platform = platBtn.dataset.plat;
+    state.accountKey = 'all';
+    renderAll();
+    return;
+  }
+  const railAccBtn = t.closest('#railAccountStrip .er-acc-pill');
+  if (railAccBtn) {
+    const k = railAccBtn.dataset.acckey;
+    state.accountKey = k;
+    if (k !== 'all') {
+      state.platform = k.split(':')[0];
+    }
+    renderAll();
+    return;
+  }
+  const zyBtn = t.closest('#zhiyuFilterRow .er-mini-pill');
+  if (zyBtn) { state.zhiyuFilter = zyBtn.dataset.zy; renderAll(); return; }
+  if (t.closest('#attFilterBtn')) { state.onlyOriginal = !state.onlyOriginal; renderAll(); return; }
+
+  // Candidate card click
+  const candCard = t.closest('.er-cand-card');
+  if (candCard) { state.selectedCandKey = candCard.dataset.candkey; renderAll(); return; }
+
+  // Empty state CTAs
+  if (t.id === 'emptyResetAccBtn') { state.accountKey = 'all'; renderAll(); return; }
+  if (t.id === 'emptyResetAllBtn') {
+    state.platform = 'all'; state.accountKey = 'all'; state.jobFilter = 'all'; state.batchFilter = 'all'; state.zhiyuFilter = 'all'; state.searchQuery = ''; state.onlyOriginal = false;
+    document.getElementById('railSearchInput').value = '';
+    renderAll();
+    return;
+  }
+  if (t.id === 'emptyGoLoginBtn') {
+    showToast('已聚焦桌面端左侧平台页签，请扫码登录该副号后再同步', true);
+    return;
+  }
+  if (t.id === 'emptyOpenDrawerSyncBtn') {
+    state.surface = 'drawer';
+    state.drawerSection = 'active';
+    state.drawerPlatform = state.accountKey.split(':')[0];
+    state.drawerAccountKey = state.accountKey;
+    renderAll();
+    return;
+  }
+
+  // Stage quick actions
+  if (t.id === 'stageChatBtn') { showToast(`已绑定原触达账号槽位发起回聊（防串号校验通过）`); return; }
+  if (t.id === 'stageAgreeBtn') { showToast('已标记「认同 AI」，仅记入当前账号岗位画像样本'); return; }
+  if (t.id === 'stageRejectBtn') { showToast('已标记「不合适」，可带入当前账号岗位 AI Diff 优化'); return; }
+  if (t.id === 'stagePushBtn') { showToast('已打开知遇推送预览（携带当前候选人独立 accountId 归属）'); return; }
+
+  // Drawer interactions
+  if (t.id === 'drawerTabActive') { state.drawerSection = 'active'; renderAll(); return; }
+  if (t.id === 'drawerTabHistory') { state.drawerSection = 'historical'; renderAll(); return; }
+  const dPlatBtn = t.closest('[data-dplat]');
+  if (dPlatBtn) { state.drawerPlatform = dPlatBtn.dataset.dplat; state.drawerAccountKey = 'all'; renderAll(); return; }
+  const dAccBtn = t.closest('[data-dacckey]');
+  if (dAccBtn) {
+    state.drawerAccountKey = dAccBtn.dataset.dacckey;
+    if (state.drawerAccountKey !== 'all') state.drawerPlatform = state.drawerAccountKey.split(':')[0];
+    renderAll();
+    return;
+  }
+  const dJobBtn = t.closest('[data-djob]');
+  if (dJobBtn) { state.drawerSelectedJobId = dJobBtn.dataset.djob; renderAll(); return; }
+
+  if (t.id === 'drawerSyncBtn' || t.id === 'drawerEmptySyncAction') {
+    if (state.drawerAccountKey !== 'all') {
+      const [ap, aa] = state.drawerAccountKey.split(':');
+      const s = getSlotMeta(ap, aa);
+      if (s.state === 'logged_out') {
+        showToast(`${PLATFORM_LABELS[ap]}·${resolveAccountDisplayName(s)} 未登录，请先在左侧平台页签扫码登录后再同步`, true);
+      } else {
+        showToast(`已仅触发 ${PLATFORM_LABELS[ap]}·${resolveAccountDisplayName(s)} 单槽位只读同步（同平台其他账号在招岗零影响）`);
+      }
+    } else {
+      showToast('已按「同平台串行、跨平台并行」防风控节拍同步全部在线账号在招岗');
+    }
+    return;
+  }
+
+  if (t.id === 'bindFromPrimaryBtn' || t.id === 'bindFromHistBtn') {
+    const job = DRAWER_JOBS.find(j => j.id === state.drawerSelectedJobId);
+    if (job) {
+      const src = t.id === 'bindFromPrimaryBtn'
+        ? DRAWER_JOBS.find(j => j.id === 'boss:default:hw')
+        : DRAWER_JOBS.find(j => j.id === 'hist:boss:slot2:rf');
+      job.prompt = src.prompt;
+      job.keywords = src.keywords;
+      job.version = 1;
+      job.status = 'calibrating';
+      job.autoPush = false;
+      job.boundFrom = `${formatPlatformAccountText(src.platform, src.accountId)} · ${src.title}`;
+      showToast('已深拷贝独立副本至 BOSS·副号2，自动推知遇保持关闭，绝不污染原账号标准');
+      renderAll();
+    }
+    return;
+  }
+
+  if (t.id === 'drawerSaveBtn' || t.id === 'drawerCalibrateBtn') {
+    const job = DRAWER_JOBS.find(j => j.id === state.drawerSelectedJobId);
+    const ta = document.getElementById('drawerPromptTextarea');
+    const kw = document.getElementById('drawerKeywordsInput');
+    if (job && ta) {
+      job.prompt = ta.value;
+      if (kw) job.keywords = kw.value;
+      job.version = Math.max(1, job.version);
+      job.status = t.id === 'drawerCalibrateBtn' ? 'calibrated' : 'calibrating';
+      showToast(`已保存 ${formatPlatformAccountText(job.platform, job.accountId)} · ${job.title} v${job.version}`);
+      renderAll();
+    }
+    return;
+  }
+
+  // Modal interactions
+  if (t.id === 'modalTabActive') { state.modalSection = 'active'; renderAll(); return; }
+  if (t.id === 'modalTabHistory') { state.modalSection = 'historical'; state.modalAddingJob = false; renderAll(); return; }
+  const mPlatBtn = t.closest('[data-mplat]');
+  if (mPlatBtn) { state.modalPlatform = mPlatBtn.dataset.mplat; state.modalAccountId = 'all'; renderAll(); return; }
+  const mAccBtn = t.closest('[data-macc]');
+  if (mAccBtn) { state.modalAccountId = mAccBtn.dataset.macc; renderAll(); return; }
+  const mJobBtn = t.closest('[data-mjob]');
+  if (mJobBtn) { state.modalSelectedJobId = mJobBtn.dataset.mjob; renderAll(); return; }
+  if (t.id === 'modalAddJobToggle') { state.modalAddingJob = !state.modalAddingJob; renderAll(); return; }
+  if (t.id === 'modalAddCancelBtn') { state.modalAddingJob = false; renderAll(); return; }
+  if (t.id === 'modalAddConfirmBtn') {
+    const title = (document.getElementById('modalNewJobTitle').value || '').trim();
+    if (!title) { showToast('请输入岗位名称', true); return; }
+    const aid = isMultiAccountPlatform(state.modalPlatform) ? document.getElementById('modalNewJobAccountSelect').value : 'default';
+    const newId = `${state.modalPlatform}:${aid}:custom_${Date.now()}`;
+    DRAWER_JOBS.unshift({
+      id: newId,
+      section: 'active',
+      platform: state.modalPlatform,
+      accountId: aid,
+      title,
+      version: 0,
+      status: 'unconfigured',
+      autoPush: false,
+      boundFrom: null,
+      prompt: '',
+      keywords: ''
+    });
+    state.modalAddingJob = false;
+    state.modalSelectedJobId = newId;
+    showToast(`已在 ${formatPlatformAccountText(state.modalPlatform, aid)} 下创建岗位「${title}」`);
+    renderAll();
+    return;
+  }
+  if (t.id === 'modalSyncBtn') {
+    const aid = state.modalAccountId !== 'all' ? state.modalAccountId : 'default';
+    const s = getSlotMeta(state.modalPlatform, aid);
+    if (state.modalAccountId !== 'all' && s.state === 'logged_out') {
+      showToast(`${PLATFORM_LABELS[s.platform]}·${resolveAccountDisplayName(s)} 未登录，请先去左侧平台页签扫码`, true);
+    } else {
+      showToast(`已触发 ${state.modalAccountId !== 'all' ? formatPlatformAccountText(state.modalPlatform, aid) : PLATFORM_LABELS[state.modalPlatform]} 只读岗位同步`);
+    }
+    return;
+  }
+  if (t.id === 'modalSaveBtn') {
+    const job = DRAWER_JOBS.find(j => j.id === state.modalSelectedJobId);
+    const ta = document.getElementById('modalPromptTextarea');
+    if (job && ta) {
+      job.prompt = ta.value;
+      job.version = Math.max(1, job.version);
+      showToast(`已保存 ${formatPlatformAccountText(job.platform, job.accountId)} · ${job.title} 提示词`);
+      renderAll();
+    }
+    return;
+  }
+
+  // Mobile interactions
+  const mHubBtn = t.closest('#mHubBar .m-seg-item');
+  if (mHubBtn) { state.mHub = mHubBtn.dataset.mhub; renderAll(); return; }
+  if (t.id === 'mBackToCalBtn') { state.mHub = 'cal'; renderAll(); return; }
+  if (t.id === 'mOfflineGoZhiyu') { state.mHub = 'zhiyu'; renderAll(); return; }
+  const mAccPill = t.closest('[data-macckey]');
+  if (mAccPill) { state.mAccountKey = mAccPill.dataset.macckey; renderAll(); return; }
+  const mQuick = t.closest('[data-mquick]');
+  if (mQuick) { state.mQuickFilter = mQuick.dataset.mquick; renderAll(); return; }
+  if (t.id === 'mResetAccBtn') { state.mAccountKey = 'all'; renderAll(); return; }
+  const mCandRow = t.closest('[data-mcand]');
+  if (mCandRow) { state.mSelectedCandKey = mCandRow.dataset.mcand; state.mScreen = 'detail'; renderAll(); return; }
+  if (t.id === 'mDetailBackBtn') { state.mScreen = 'list'; renderAll(); return; }
+  if (t.id === 'mPrevCandBtn' || t.id === 'mNextCandBtn') {
+    const cands = getEffectiveCandidates();
+    const idx = cands.findIndex(c => c.key === state.mSelectedCandKey);
+    const nextIdx = t.id === 'mNextCandBtn' ? (idx + 1) % cands.length : (idx - 1 + cands.length) % cands.length;
+    state.mSelectedCandKey = cands[nextIdx].key;
+    renderAll();
+    return;
+  }
+  if (t.id === 'mDetailPushBtn') { showToast('移动端推知遇抽屉已携带独立账号归属（原件 SHA-256 核验通过）'); return; }
+  if (t.id === 'mDetailAgreeBtn') { showToast('已标记认同（同步回桌面端对应账号画像）'); return; }
+  if (t.id === 'mDetailRejectBtn') { showToast('已弹出不合适理由抽屉（绑定当前账号岗位）'); return; }
+});
+
+// Select & input bindings
+document.getElementById('jobFilterSelect').addEventListener('change', (e) => {
+  state.jobFilter = e.target.value;
+  if (state.jobFilter.includes('|')) {
+    const [jp, ja] = state.jobFilter.split('|');
+    state.platform = jp;
+    state.accountKey = `${jp}:${ja}`;
+  }
+  renderAll();
+});
+
+document.getElementById('batchFilterSelect').addEventListener('change', (e) => {
+  state.batchFilter = e.target.value;
+  renderAll();
+});
+
+document.getElementById('railSearchInput').addEventListener('input', (e) => {
+  state.searchQuery = e.target.value;
+  renderAll();
+});
+
+document.addEventListener('input', (e) => {
+  if (e.target.id === 'mSearchInput') {
+    state.mSearch = e.target.value;
+    renderMobile();
+  }
+});
+
+document.addEventListener('keydown', (e) => {
+  if (e.key === 'Escape' && state.surface !== 'workbench') {
+    state.surface = 'workbench';
+    renderAll();
+  }
+});
+
+// Initial render
+renderAll();
+</script>
+</body>
+</html>
