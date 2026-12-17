@@ -40,6 +40,12 @@ describe('user-guide-content engine (Item #387)', () => {
         commissionVisible: true
       })
     )
+    expect(groupA.chapters[0]?.prompts[0]?.text).toBe(
+      '帮我查一下当前 BOSS、智联、猎聘、51job 哪些账号已登录'
+    )
+    expect(groupA.chapters[3]?.prompts[1]?.text).toBe(
+      '帮我查一下硬件工程师近一周的北森招聘进展与待筛简历'
+    )
     const groupB = buildGuideViewModel(
       makeReadiness({
         disabledPlatforms: ['liepin', '51job'],

@@ -416,7 +416,7 @@ describe('RecruitingUserGuideView & BotsPanel zero-height bridge (Item #387 M2)'
     expect(emptySearchHtml).toContain('data-testid="guide-search-empty"')
     expect(emptySearchHtml).toContain('直接去问 @zp')
 
-    // Live cross-chapter search matches Huawei card cleanly
+    // Live cross-chapter search matches Huawei card cleanly & mutes all 5 chapter tabs uniformly
     const hitSearchHtml = renderToStaticMarkup(
       createElement(RecruitingUserGuideView, {
         apiClient: {} as RecruitingApiClient,
@@ -428,6 +428,9 @@ describe('RecruitingUserGuideView & BotsPanel zero-height bridge (Item #387 M2)'
     )
     expect(hitSearchHtml).not.toContain('data-testid="guide-search-empty"')
     expect(hitSearchHtml).toContain('纯净模式')
+    expect(hitSearchHtml).toContain('placeholder="搜功能、话术或排障（如：副号 / 华为）"')
+    expect(hitSearchHtml).toContain('data-testid="guide-tabs-bar" data-searching="true"')
+    expect(hitSearchHtml).not.toContain('ug-tab-btn is-active')
   })
 
   it('E-387-03: BeisenBrowserTab honors initialSubView="phone" without breaking WebView keep-alive', () => {

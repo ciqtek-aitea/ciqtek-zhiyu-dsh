@@ -273,7 +273,7 @@ export function RecruitingUserGuideView({
               aria-label="搜索使用指南"
               value={searchQuery}
               onChange={(ev) => setSearchQuery(ev.target.value)}
-              placeholder="搜功能、话术或排障，如：副号 / 华为 / 死锁…"
+              placeholder="搜功能、话术或排障（如：副号 / 华为）"
             />
             {searchQuery.length > 0 && (
               <button
@@ -390,7 +390,12 @@ export function RecruitingUserGuideView({
       </header>
 
       {/* 40px 5-Chapter Segmented Navigation */}
-      <nav className="ug-tabs-bar" aria-label="使用指南章节导航">
+      <nav
+        className={`ug-tabs-bar${isSearching ? ' is-searching' : ''}`}
+        data-testid="guide-tabs-bar"
+        data-searching={isSearching ? 'true' : 'false'}
+        aria-label="使用指南章节导航"
+      >
         <div className="ug-tabs-inner">
           {viewModel.chapters.map((ch) => {
             const isTabActive = !isSearching && activeChapter === ch.id

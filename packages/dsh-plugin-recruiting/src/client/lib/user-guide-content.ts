@@ -364,7 +364,7 @@ export function buildGuideViewModel(readiness: RecruitingGuideReadinessResponse)
     ? [
         {
           id: 'p1-1',
-          text: `帮我看看当前 ${platJoined} 哪些账号已经登录好了`,
+          text: `帮我查一下当前 ${platJoined} 哪些账号已登录`,
           tags: ['登录', '开箱', '账号', '状态']
         },
         {
@@ -381,7 +381,7 @@ export function buildGuideViewModel(readiness: RecruitingGuideReadinessResponse)
     : [
         {
           id: 'p1-1b',
-          text: `帮我看看当前 ${platJoined} 哪些账号已经登录好了`,
+          text: `帮我查一下当前 ${platJoined} 哪些账号已登录`,
           tags: ['登录', '开箱', '账号', '状态']
         },
         {
@@ -617,7 +617,7 @@ export function buildGuideViewModel(readiness: RecruitingGuideReadinessResponse)
         },
         {
           id: 'p4-2',
-          text: '帮我查一下硬件工程师岗位最近一周的北森招聘进展和待处理简历',
+          text: '帮我查一下硬件工程师近一周的北森招聘进展与待筛简历',
           botHandle: 'beisen',
           tags: ['北森', '进展', '简历']
         },
