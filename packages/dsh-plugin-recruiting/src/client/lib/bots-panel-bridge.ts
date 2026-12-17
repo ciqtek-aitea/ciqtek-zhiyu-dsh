@@ -10,7 +10,8 @@ import type {
   ChannelSessionStatus,
   ChannelWorkspaceWarning,
   CommissionStatusResponse,
-  PlatformId
+  PlatformId,
+  RecruitingGuideReadinessResponse
 } from '../../shared/types.js'
 import { BeisenBrowserTab } from '../components/BeisenBrowserTab.js'
 import { BeisenConnectionsPanel } from '../components/BeisenConnectionsPanel.js'
@@ -20,7 +21,14 @@ import { CommissionPlatformTab } from '../components/CommissionPlatformTab.js'
 import { IncidentReportModal } from '../components/IncidentReportModal.js'
 import { MobileRelaySettingsCard } from '../components/MobileRelaySettingsCard.js'
 import { RecruitingReviewTab } from '../components/RecruitingReviewTab.js'
+import { RecruitingUserGuideView } from '../components/RecruitingUserGuideView.js'
 import { ZhiyuPlatformTab } from '../components/ZhiyuPlatformTab.js'
+import {
+  readUserGuideSeen,
+  shouldShowUserGuideUnreadDot,
+  writeUserGuideSeen,
+  type GuideNavigationTarget
+} from './user-guide-content.js'
 import {
   parseBeisenStatusSsePayload,
   type DesktopBrowserBridge,
@@ -60,6 +68,9 @@ export const BOTS_ZP_BLOCKER_BADGE_ATTR = 'data-dsh-bots-recruiting-zp-blocker-b
 export const BOTS_BLOCKER_NOTIFY_SETTING_ATTR = 'data-dsh-bots-recruiting-blocker-notify-setting'
 export const BOTS_MOBILE_RELAY_SETTING_ATTR = 'data-dsh-bots-recruiting-mobile-relay'
 export const BOTS_CLI_UPDATE_ATTR = 'data-dsh-bots-recruiting-cli-update'
+export const BOTS_FOOTER_SPLIT_ATTR = 'data-dsh-bots-recruiting-footer-split'
+export const BOTS_USER_GUIDE_ATTR = 'data-dsh-bots-recruiting-user-guide'
+export const BOTS_USER_GUIDE_DOT_ATTR = 'data-dsh-bots-recruiting-user-guide-dot'
 export const BOTS_INCIDENT_REPORT_ATTR = 'data-dsh-bots-recruiting-incident-report'
 export const BOTS_INCIDENT_MODAL_ATTR = 'data-dsh-bots-recruiting-incident-modal'
 export const BOTS_COMMISSION_HEADER_ATTR = 'data-dsh-bots-commission-header-status'
@@ -93,6 +104,7 @@ export const BOTS_PRIMARY_NATIVE_ATTRS = [
 
 export type EmbeddedRecruitingView =
   | 'none'
+  | 'guide'
   | 'calibration'
   | 'zhiyu'
   | 'liepin'
@@ -102,12 +114,14 @@ export type EmbeddedRecruitingView =
   | 'beisen'
   | 'commission'
 
+type SuiteTileView = Exclude<EmbeddedRecruitingView, 'none' | 'guide'>
+
 export type PlatformDotTone = 'online' | 'running' | 'paused_risk' | 'offline'
 
 export type CommissionDotTone = 'loading' | 'green' | 'amber' | 'red'
 
 interface SuiteTileSpec {
-  readonly view: Exclude<EmbeddedRecruitingView, 'none'>
+  readonly view: SuiteTileView
   readonly label: string
   readonly title: string
   readonly order: number
@@ -947,6 +961,8 @@ export interface OverlayViewState {
   activeView: EmbeddedRecruitingView
   zhiyuBatchId: string | null
   zhiyuBatchNonce?: number
+  beisenTargetSubView?: 'web' | 'phone' | null
+  beisenSubViewNonce?: number
   disabledPlatforms?: readonly PlatformId[]
 }
 
@@ -985,7 +1001,10 @@ export function EmbeddedRecruitingSuiteOverlay({
   onZhiyuAuthChanged,
   onChannelStatusChanged,
   onBeisenStatusChanged,
-  onCommissionStatusChanged
+  onCommissionStatusChanged,
+  onNavigateFromGuide,
+  onCloseGuide,
+  onGuideReadinessLoaded
 }: {
   apiClient: RecruitingApiClient
   browserBridge: DesktopBrowserBridge | null
@@ -997,6 +1016,9 @@ export function EmbeddedRecruitingSuiteOverlay({
   onChannelStatusChanged?: (status: ChannelSessionStatus) => void
   onBeisenStatusChanged: (payload: BeisenStatusSsePayload) => void
   onCommissionStatusChanged?: (status: CommissionStatusResponse) => void
+  onNavigateFromGuide?: (target: GuideNavigationTarget) => boolean | void
+  onCloseGuide?: () => void
+  onGuideReadinessLoaded?: (readiness: RecruitingGuideReadinessResponse) => void
 }) {
   const [state, setState] = useState<OverlayViewState>({
     activeView: 'none',
@@ -1107,6 +1129,8 @@ export function EmbeddedRecruitingSuiteOverlay({
         apiClient,
         browserBridge,
         isActive: active === 'beisen',
+        targetSubView: state.beisenTargetSubView ?? null,
+        targetSubViewNonce: state.beisenSubViewNonce ?? 0,
         onBeisenStatusChanged
       })
     ),
@@ -1117,6 +1141,17 @@ export function EmbeddedRecruitingSuiteOverlay({
         browserBridge,
         isActive: active === 'commission',
         onStatusChanged: onCommissionStatusChanged
+      })
+    ),
+    renderKeepAliveLayer(
+      'guide',
+      createElement(RecruitingUserGuideView, {
+        apiClient,
+        isActive: active === 'guide',
+        disabledPlatforms: state.disabledPlatforms,
+        onNavigate: onNavigateFromGuide ?? (() => undefined),
+        onClose: onCloseGuide ?? (() => undefined),
+        onReadinessLoaded: onGuideReadinessLoaded
       })
     )
   )
@@ -1166,8 +1201,8 @@ export function installBotsPanelCalibrationBridge(
   let mountedRail: HTMLElement | null = null
   let mountedNav: HTMLElement | null = null
   let mountedContentPane: HTMLElement | null = null
-  const tileButtons = new Map<Exclude<EmbeddedRecruitingView, 'none'>, HTMLButtonElement>()
-  const dotSpans = new Map<Exclude<EmbeddedRecruitingView, 'none' | 'calibration'>, HTMLSpanElement>()
+  const tileButtons = new Map<SuiteTileView, HTMLButtonElement>()
+  const dotSpans = new Map<Exclude<SuiteTileView, 'calibration'>, HTMLSpanElement>()
   let calibrationBadgeSpan: HTMLSpanElement | null = null
   let moreToggleButton: HTMLButtonElement | null = null
   let moreToggleLabel: HTMLSpanElement | null = null
@@ -1193,6 +1228,14 @@ export function installBotsPanelCalibrationBridge(
   let cliUpdateButton: HTMLButtonElement | null = null
   let cliUpdating = false
   let cliStatusHint = '更新四平台 CLI'
+  let footerSplitContainer: HTMLDivElement | null = null
+  let userGuideButton: HTMLButtonElement | null = null
+  let userGuideDotSpan: HTMLSpanElement | null = null
+  let previousViewBeforeGuide: EmbeddedRecruitingView = 'none'
+  let userGuideSeen = readUserGuideSeen()
+  let guideReadinessLoaded = false
+  let guideLoggedInPlatformCount = 0
+  let beisenSubViewNonce = 0
   let incidentReportButton: HTMLButtonElement | null = null
   let incidentModalHost: HTMLDivElement | null = null
   let incidentModalRoot: Root | null = null
@@ -1594,6 +1637,7 @@ export function installBotsPanelCalibrationBridge(
   }
 
   const TARGET_VIEW_LABELS: Record<Exclude<EmbeddedRecruitingView, 'none'>, string> = {
+    guide: '使用指南',
     calibration: '校准台',
     zhiyu: '知遇',
     liepin: '猎聘',
@@ -2560,7 +2604,7 @@ export function installBotsPanelCalibrationBridge(
     }
 
     const setDot = (
-      view: Exclude<EmbeddedRecruitingView, 'none' | 'calibration'>,
+      view: Exclude<SuiteTileView, 'calibration'>,
       tone: PlatformDotTone,
       titleSuffix?: string
     ) => {
@@ -2642,6 +2686,51 @@ export function installBotsPanelCalibrationBridge(
         lastError: commissionStatusLastError
       })
     }
+    renderUserGuideFooterState()
+  }
+
+  const computeLoggedInPlatformCountFromCache = (): number => {
+    const disabledSet = new Set<PlatformId>(disabledPlatformsList)
+    let count = 0
+    for (const p of KEEP_ALIVE_PLATFORM_VIEWS) {
+      if (disabledSet.has(p)) continue
+      const tone = channelTones.get(p)
+      if (tone === 'online' || tone === 'running') {
+        count += 1
+      }
+    }
+    return count
+  }
+
+  const renderUserGuideFooterState = () => {
+    const isGuideActive = overlayState.activeView === 'guide'
+    if (userGuideButton) {
+      userGuideButton.setAttribute('data-active', isGuideActive ? 'true' : 'false')
+      userGuideButton.style.background = isGuideActive
+        ? 'var(--accent-ai-soft, rgba(116, 148, 255, 0.14))'
+        : 'transparent'
+      userGuideButton.style.color = isGuideActive
+        ? 'var(--accent-ai, #7494ff)'
+        : 'var(--dshb-muted, #8a909b)'
+      userGuideButton.style.fontWeight = isGuideActive ? '600' : '500'
+    }
+    if (userGuideDotSpan) {
+      const showDot = shouldShowUserGuideUnreadDot({
+        seen: userGuideSeen,
+        readinessLoaded: guideReadinessLoaded,
+        loggedInPlatformCount: guideLoggedInPlatformCount
+      })
+      userGuideDotSpan.style.display = showDot ? 'block' : 'none'
+      userGuideDotSpan.setAttribute('data-visible', showDot ? 'true' : 'false')
+    }
+  }
+
+  const markUserGuideSeen = () => {
+    if (!userGuideSeen) {
+      userGuideSeen = true
+      writeUserGuideSeen(true)
+    }
+    renderUserGuideFooterState()
   }
 
   const refreshLiveStatuses = async () => {
@@ -2707,6 +2796,25 @@ export function installBotsPanelCalibrationBridge(
                 )
               )
             }
+            guideLoggedInPlatformCount = computeLoggedInPlatformCountFromCache()
+            guideReadinessLoaded = true
+          })
+          .catch(() => undefined)
+      )
+    }
+
+    if (options.apiClient.getGuideReadiness && !guideReadinessLoaded) {
+      tasks.push(
+        options.apiClient
+          .getGuideReadiness()
+          .then((res) => {
+            if (disposed || !res) return
+            if (Array.isArray(res.disabledPlatforms)) {
+              applyDisabledPlatformsVisibility(res.disabledPlatforms)
+            }
+            guideLoggedInPlatformCount = res.platforms.loggedInPlatformCount
+            guideReadinessLoaded = true
+            renderUserGuideFooterState()
           })
           .catch(() => undefined)
       )
@@ -2765,7 +2873,9 @@ export function installBotsPanelCalibrationBridge(
 
   const syncFullWidthDom = () => {
     const allowFullWidth =
-      overlayState.activeView !== 'none' && overlayState.activeView !== 'calibration'
+      overlayState.activeView !== 'none' &&
+      overlayState.activeView !== 'calibration' &&
+      overlayState.activeView !== 'guide'
     const effective = allowFullWidth && getEmbeddedFullWidth()
     if (!allowFullWidth && getEmbeddedFullWidth()) {
       setEmbeddedFullWidth(false)
@@ -2778,9 +2888,19 @@ export function installBotsPanelCalibrationBridge(
     syncFullWidthDom()
   })
 
-  const setActiveView = (nextView: EmbeddedRecruitingView, zhiyuBatchId: string | null = null) => {
+  const setActiveView = (
+    nextView: EmbeddedRecruitingView,
+    zhiyuBatchId: string | null = null,
+    beisenSubView: 'web' | 'phone' | null = null
+  ) => {
     if (isKnownPlatformId(nextView) && disabledPlatformsList.includes(nextView)) {
       return
+    }
+    if (nextView === 'guide') {
+      if (overlayState.activeView !== 'guide') {
+        previousViewBeforeGuide = overlayState.activeView
+      }
+      markUserGuideSeen()
     }
     const normalizedBatchId =
       nextView === 'zhiyu' && typeof zhiyuBatchId === 'string' && zhiyuBatchId.trim().length > 0
@@ -2789,14 +2909,19 @@ export function installBotsPanelCalibrationBridge(
     if (normalizedBatchId) {
       zhiyuBatchNonce += 1
     }
+    if (nextView === 'beisen' && beisenSubView) {
+      beisenSubViewNonce += 1
+    }
     overlayState = {
       activeView: nextView,
       zhiyuBatchId: normalizedBatchId,
       zhiyuBatchNonce,
+      beisenTargetSubView: nextView === 'beisen' ? beisenSubView : overlayState.beisenTargetSubView,
+      beisenSubViewNonce,
       disabledPlatforms: [...disabledPlatformsList]
     }
     const isOpen = nextView !== 'none'
-    if (nextView === 'none' || nextView === 'calibration') {
+    if (nextView === 'none' || nextView === 'calibration' || nextView === 'guide') {
       if (getEmbeddedFullWidth()) {
         setEmbeddedFullWidth(false)
       }
@@ -2810,11 +2935,51 @@ export function installBotsPanelCalibrationBridge(
     for (const [view, btn] of tileButtons.entries()) {
       btn.setAttribute('data-active', view === nextView ? 'true' : 'false')
     }
+    renderUserGuideFooterState()
     emitOverlayState()
     renderBlockerAlertsUi()
-    if (isOpen) {
+    if (isOpen && nextView !== 'guide') {
       void refreshLiveStatuses()
     }
+  }
+
+  const closeUserGuide = () => {
+    const returnTarget =
+      previousViewBeforeGuide !== 'guide' &&
+      !(isKnownPlatformId(previousViewBeforeGuide) && disabledPlatformsList.includes(previousViewBeforeGuide))
+        ? previousViewBeforeGuide
+        : 'none'
+    setActiveView(returnTarget)
+  }
+
+  const openMobilePairingSettings = (): boolean => {
+    const settingsBtn =
+      mountedPanel?.querySelector<HTMLButtonElement>('[data-dsh-bots-settings]') ??
+      rootNode.querySelector<HTMLButtonElement>('[data-dsh-bots-settings]')
+    if (!settingsBtn) {
+      return false
+    }
+    setActiveView('none')
+    settingsBtn.click()
+    let attempts = 0
+    const tryScrollToPhone = () => {
+      if (disposed) return
+      const target = rootNode.querySelector<HTMLElement>(
+        `[${BOTS_MOBILE_RELAY_SETTING_ATTR}], [data-dsh-bots-setting="phoneTailscale"], [data-dsh-bots-setting="phoneSsh"]`
+      )
+      if (target) {
+        if (typeof target.scrollIntoView === 'function') {
+          target.scrollIntoView({ behavior: 'smooth', block: 'center' })
+        }
+        return
+      }
+      attempts += 1
+      if (attempts < 15) {
+        window.setTimeout(tryScrollToPhone, 60)
+      }
+    }
+    window.setTimeout(tryScrollToPhone, 60)
+    return true
   }
 
   const handleReturnToBotChat = (prefillText?: string) => {
@@ -2919,6 +3084,10 @@ export function installBotsPanelCalibrationBridge(
     zpBlockerBadgeSpan = null
     cliUpdateButton?.remove()
     cliUpdateButton = null
+    footerSplitContainer?.remove()
+    footerSplitContainer = null
+    userGuideButton = null
+    userGuideDotSpan = null
     incidentReportButton?.remove()
     incidentReportButton = null
     if (incidentModalRoot) {
@@ -3186,25 +3355,127 @@ export function installBotsPanelCalibrationBridge(
       )
     }
 
+    // 2c. Zero-height-increase split footer: `📖 使用指南 | 🐞 报障反馈` (order: 18, height: 26px)
+    const footerSplit = document.createElement('div')
+    footerSplit.setAttribute(BOTS_FOOTER_SPLIT_ATTR, 'true')
+    footerSplit.style.gridColumn = '1 / -1'
+    footerSplit.style.order = '18'
+    footerSplit.style.height = '26px'
+    footerSplit.style.minHeight = '26px'
+    footerSplit.style.marginTop = '2px'
+    footerSplit.style.borderRadius = '6px'
+    footerSplit.style.border = '1px solid var(--dshb-border1, rgba(127, 127, 127, 0.22))'
+    footerSplit.style.display = 'grid'
+    footerSplit.style.gridTemplateColumns = '1fr 1px 1fr'
+    footerSplit.style.alignItems = 'center'
+    footerSplit.style.overflow = 'hidden'
+
+    const ns = 'http://www.w3.org/2000/svg'
+
+    // Left half: 📖 使用指南 (with new-device-only 6px unread blue dot)
+    const guideBtn = document.createElement('button')
+    guideBtn.type = 'button'
+    guideBtn.className = 'dshb-row'
+    guideBtn.setAttribute(BOTS_USER_GUIDE_ATTR, 'true')
+    guideBtn.setAttribute('data-active', 'false')
+    guideBtn.setAttribute('aria-label', '使用指南')
+    guideBtn.style.height = '100%'
+    guideBtn.style.minHeight = '0'
+    guideBtn.style.padding = '0 6px'
+    guideBtn.style.border = 'none'
+    guideBtn.style.borderRadius = '0'
+    guideBtn.style.fontSize = '11px'
+    guideBtn.style.fontWeight = '500'
+    guideBtn.style.color = 'var(--dshb-muted, #8a909b)'
+    guideBtn.style.background = 'transparent'
+    guideBtn.style.display = 'inline-flex'
+    guideBtn.style.alignItems = 'center'
+    guideBtn.style.justifyContent = 'center'
+    guideBtn.style.gap = '5px'
+    guideBtn.style.whiteSpace = 'nowrap'
+    guideBtn.style.cursor = 'pointer'
+    guideBtn.title = '打开或返回内置 HR 使用指南（3 分钟上手、高频话术与排障速查）'
+
+    const guideIconWrap = document.createElement('span')
+    guideIconWrap.style.position = 'relative'
+    guideIconWrap.style.display = 'inline-flex'
+    guideIconWrap.style.alignItems = 'center'
+    guideIconWrap.style.flex = 'none'
+
+    const bookSvg = document.createElementNS(ns, 'svg')
+    bookSvg.setAttribute('width', '13')
+    bookSvg.setAttribute('height', '13')
+    bookSvg.setAttribute('viewBox', '0 0 24 24')
+    bookSvg.setAttribute('fill', 'none')
+    bookSvg.setAttribute('stroke', 'currentColor')
+    bookSvg.setAttribute('stroke-width', '1.8')
+    bookSvg.setAttribute('stroke-linecap', 'round')
+    bookSvg.setAttribute('stroke-linejoin', 'round')
+    bookSvg.setAttribute('aria-hidden', 'true')
+    const bookPath1 = document.createElementNS(ns, 'path')
+    bookPath1.setAttribute('d', 'M2 3h6a4 4 0 0 1 4 4v14a3 3 0 0 0-3-3H2z')
+    const bookPath2 = document.createElementNS(ns, 'path')
+    bookPath2.setAttribute('d', 'M22 3h-6a4 4 0 0 0-4 4v14a3 3 0 0 1 3-3h7z')
+    bookSvg.append(bookPath1, bookPath2)
+
+    const guideDot = document.createElement('span')
+    guideDot.setAttribute(BOTS_USER_GUIDE_DOT_ATTR, 'true')
+    guideDot.setAttribute('data-visible', 'false')
+    guideDot.setAttribute('title', '新设备开箱指引')
+    guideDot.style.display = 'none'
+    guideDot.style.position = 'absolute'
+    guideDot.style.top = '-2px'
+    guideDot.style.right = '-3px'
+    guideDot.style.width = '6px'
+    guideDot.style.height = '6px'
+    guideDot.style.borderRadius = '999px'
+    guideDot.style.background = 'var(--accent-ai, #3b5bdb)'
+    guideDot.style.boxShadow = '0 0 0 1.5px var(--dshb-rail, #14171d)'
+    guideIconWrap.append(bookSvg, guideDot)
+
+    const guideLabel = document.createElement('span')
+    guideLabel.textContent = '使用指南'
+    guideBtn.append(guideIconWrap, guideLabel)
+    guideBtn.addEventListener('click', (ev) => {
+      ev.stopPropagation()
+      if (overlayState.activeView === 'guide') {
+        closeUserGuide()
+      } else {
+        setActiveView('guide')
+      }
+    })
+
+    const footerDivider = document.createElement('span')
+    footerDivider.setAttribute('aria-hidden', 'true')
+    footerDivider.style.width = '1px'
+    footerDivider.style.height = '12px'
+    footerDivider.style.background = 'var(--dshb-border1, rgba(127, 127, 127, 0.24))'
+
+    // Right half: 🐞 报障反馈 (preserves BOTS_INCIDENT_REPORT_ATTR & IncidentReportModal 100%)
     const incidentBtn = document.createElement('button')
     incidentBtn.type = 'button'
     incidentBtn.className = 'dshb-row'
     incidentBtn.setAttribute(BOTS_INCIDENT_REPORT_ATTR, 'true')
     incidentBtn.setAttribute('aria-label', '报障反馈')
-    incidentBtn.style.gridColumn = '1 / -1'
-    incidentBtn.style.order = '18'
-    incidentBtn.style.padding = '4px 8px'
-    incidentBtn.style.minHeight = '26px'
+    incidentBtn.style.height = '100%'
+    incidentBtn.style.minHeight = '0'
+    incidentBtn.style.padding = '0 6px'
+    incidentBtn.style.border = 'none'
+    incidentBtn.style.borderRadius = '0'
     incidentBtn.style.fontSize = '11px'
+    incidentBtn.style.fontWeight = '500'
     incidentBtn.style.color = 'var(--dshb-muted, #8a909b)'
-    incidentBtn.style.display = 'flex'
+    incidentBtn.style.background = 'transparent'
+    incidentBtn.style.display = 'inline-flex'
     incidentBtn.style.alignItems = 'center'
-    incidentBtn.style.gap = '6px'
+    incidentBtn.style.justifyContent = 'center'
+    incidentBtn.style.gap = '5px'
+    incidentBtn.style.whiteSpace = 'nowrap'
+    incidentBtn.style.cursor = 'pointer'
     incidentBtn.title = '遇到卡顿、登录或发消息异常？一键脱敏反馈给技术支持'
     const incidentIconWrap = document.createElement('span')
     incidentIconWrap.style.display = 'inline-flex'
     incidentIconWrap.style.flex = 'none'
-    const ns = 'http://www.w3.org/2000/svg'
     const lifeSvg = document.createElementNS(ns, 'svg')
     lifeSvg.setAttribute('width', '13')
     lifeSvg.setAttribute('height', '13')
@@ -3234,8 +3505,14 @@ export function installBotsPanelCalibrationBridge(
       ev.stopPropagation()
       renderIncidentModal(true)
     })
-    nav.append(incidentBtn)
+
+    footerSplit.append(guideBtn, footerDivider, incidentBtn)
+    nav.append(footerSplit)
+    footerSplitContainer = footerSplit
+    userGuideButton = guideBtn
+    userGuideDotSpan = guideDot
     incidentReportButton = incidentBtn
+    renderUserGuideFooterState()
 
     // 3. Right-pane embedded Recruiting Suite overlay (zero React conflict with BotsPanel)
     const computedPos = window.getComputedStyle?.(contentPane)?.position
@@ -3300,6 +3577,8 @@ export function installBotsPanelCalibrationBridge(
           }
           perPlat.set(st.slotId ?? 'default', st)
           channelTones.set(st.platform, resolveAggregatedPlatformDotTone([...perPlat.values()]))
+          guideLoggedInPlatformCount = computeLoggedInPlatformCountFromCache()
+          guideReadinessLoaded = true
           renderBadgeAndDots()
         },
         onBeisenStatusChanged: (payload) => {
@@ -3322,6 +3601,46 @@ export function installBotsPanelCalibrationBridge(
           commissionStatusLoadedAt = Date.now()
           renderBadgeAndDots()
           renderCommissionHeaderPill()
+        },
+        onNavigateFromGuide: (target: GuideNavigationTarget): boolean => {
+          switch (target.kind) {
+            case 'platform':
+              setActiveView(target.platform)
+              return true
+            case 'calibration':
+              setActiveView('calibration')
+              return true
+            case 'zhiyu':
+              setActiveView('zhiyu')
+              return true
+            case 'beisen':
+              setActiveView('beisen', null, target.subView ?? null)
+              return true
+            case 'commission':
+              setActiveView('commission')
+              return true
+            case 'bot':
+              if (target.handle === 'zp' && !findBotRowByHandle(mountedRail, 'zp')) {
+                handleReturnToBotChat(target.prefillText)
+              } else {
+                handleOpenBotChat(target.handle, target.prefillText)
+              }
+              return true
+            case 'incident':
+              renderIncidentModal(true)
+              return true
+            case 'mobile-pairing':
+              return openMobilePairingSettings()
+          }
+        },
+        onCloseGuide: closeUserGuide,
+        onGuideReadinessLoaded: (res) => {
+          guideLoggedInPlatformCount = res.platforms.loggedInPlatformCount
+          guideReadinessLoaded = true
+          if (Array.isArray(res.disabledPlatforms)) {
+            applyDisabledPlatformsVisibility(res.disabledPlatforms)
+          }
+          renderUserGuideFooterState()
         }
       })
     )
@@ -3334,6 +3653,12 @@ export function installBotsPanelCalibrationBridge(
         return
       }
       if (cliUpdateButton && (target === cliUpdateButton || cliUpdateButton.contains(target))) {
+        return
+      }
+      if (
+        footerSplitContainer &&
+        (target === footerSplitContainer || footerSplitContainer.contains(target))
+      ) {
         return
       }
       if (
@@ -3419,7 +3744,7 @@ export function installBotsPanelCalibrationBridge(
     if (!el) return false
     return Boolean(
       el.closest(
-        `[${BOTS_SUMMARY_TOGGLE_ATTR}], [${BOTS_SUMMARY_SETTING_ATTR}], [${BOTS_BLOCKER_BANNER_ATTR}], [${BOTS_ZP_BLOCKER_BADGE_ATTR}], [${BOTS_BLOCKER_NOTIFY_SETTING_ATTR}], [${BOTS_MOBILE_RELAY_SETTING_ATTR}], [${BOTS_MORE_TOGGLE_ATTR}], [${BOTS_CLI_UPDATE_ATTR}], [${BOTS_INCIDENT_REPORT_ATTR}], [${BOTS_INCIDENT_MODAL_ATTR}], [${BOTS_CALIBRATION_PANE_ATTR}], [${BOTS_COMMISSION_HEADER_ATTR}], [${BOTS_COMMISSION_CONNECTIONS_ATTR}], [${BOTS_COMMISSION_TEMPLATE_ATTR}], [${BOTS_BEISEN_HEADER_ATTR}], [${BOTS_BEISEN_CONNECTIONS_ATTR}]`
+        `[${BOTS_SUMMARY_TOGGLE_ATTR}], [${BOTS_SUMMARY_SETTING_ATTR}], [${BOTS_BLOCKER_BANNER_ATTR}], [${BOTS_ZP_BLOCKER_BADGE_ATTR}], [${BOTS_BLOCKER_NOTIFY_SETTING_ATTR}], [${BOTS_MOBILE_RELAY_SETTING_ATTR}], [${BOTS_MORE_TOGGLE_ATTR}], [${BOTS_CLI_UPDATE_ATTR}], [${BOTS_FOOTER_SPLIT_ATTR}], [${BOTS_USER_GUIDE_ATTR}], [${BOTS_INCIDENT_REPORT_ATTR}], [${BOTS_INCIDENT_MODAL_ATTR}], [${BOTS_CALIBRATION_PANE_ATTR}], [${BOTS_COMMISSION_HEADER_ATTR}], [${BOTS_COMMISSION_CONNECTIONS_ATTR}], [${BOTS_COMMISSION_TEMPLATE_ATTR}], [${BOTS_BEISEN_HEADER_ATTR}], [${BOTS_BEISEN_CONNECTIONS_ATTR}]`
       )
     )
   }

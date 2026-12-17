@@ -65,6 +65,9 @@ export interface BeisenBrowserTabProps {
   isActive?: boolean
   initialStatus?: BeisenPersonalWebStatus | null
   initialSubView?: 'web' | 'phone'
+  /** Optional imperative sub-view switch trigger (e.g. from HR User Guide direct CTA). */
+  targetSubView?: 'web' | 'phone' | null
+  targetSubViewNonce?: number
   initialPhoneCallingCount?: number
   initialWebCandidateHint?: {
     candidateName: string
@@ -410,6 +413,8 @@ export function BeisenBrowserTab({
   isActive = true,
   initialStatus = null,
   initialSubView = 'web',
+  targetSubView = null,
+  targetSubViewNonce = 0,
   initialPhoneCallingCount = 0,
   initialWebCandidateHint = null,
   onBeisenStatusChanged,
@@ -417,6 +422,10 @@ export function BeisenBrowserTab({
 }: BeisenBrowserTabProps) {
   const descriptor = BEISEN_CHANNEL_DESCRIPTOR
   const [subView, setSubView] = useState<'web' | 'phone'>(initialSubView)
+  useEffect(() => {
+    if (!targetSubViewNonce || !targetSubView) return
+    setSubView(targetSubView)
+  }, [targetSubView, targetSubViewNonce])
   const [phoneCallingCount, setPhoneCallingCount] = useState<number>(initialPhoneCallingCount)
   const [latestPhoneEvent, setLatestPhoneEvent] = useState<BeisenPhoneUpdateSsePayload | null>(null)
   const [webCandidateHint, setWebCandidateHint] = useState<{
