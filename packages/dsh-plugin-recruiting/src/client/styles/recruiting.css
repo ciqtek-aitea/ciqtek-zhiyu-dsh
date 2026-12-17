@@ -2467,6 +2467,7 @@
 /* Compact ~38px Job-Level Zhiyu Accuracy Strip */
 .dsh-recruiting-root .er-zy-accuracy-strip {
   display: flex;
+  flex-shrink: 0;
   flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
@@ -2516,6 +2517,7 @@
 
 /* Compact ~82px Side-by-Side AI vs Zhiyu Compare Card above resume paper */
 .dsh-recruiting-root .er-zy-compare-card {
+  flex-shrink: 0;
   width: 100%;
   max-width: 820px;
   margin: 0 auto 12px auto;
