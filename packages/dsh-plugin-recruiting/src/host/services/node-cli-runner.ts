@@ -1183,6 +1183,14 @@ export const DEFAULT_ONLINE_JOBS_SYNC_TIMEOUT_MS = 120_000
  */
 export function isUnsupportedOnlineOnlyOptionError(res: CliExecutionResult<unknown>): boolean {
   if (res.ok) return false
+  const isInvalidArgCode =
+    res.errorCode === 'INVALID_ARGUMENT' || res.signal?.code === 'INVALID_ARGUMENT'
+  // Legacy recruiting-core/cli.mjs (`scripts/cli.mjs`) throws bare `fail('INVALID_ARGUMENT')`
+  // without echoing the unrecognized flag name; allow single fallback on bare INVALID_ARGUMENT.
+  const trimmedMsg = (res.errorMessage ?? '').trim()
+  if (isInvalidArgCode && (!trimmedMsg || trimmedMsg === 'INVALID_ARGUMENT')) {
+    return true
+  }
   const text = [
     res.errorCode ?? '',
     res.errorMessage ?? '',
@@ -1193,9 +1201,8 @@ export function isUnsupportedOnlineOnlyOptionError(res: CliExecutionResult<unkno
   ].join('\n')
   if (!/--online-only(?![a-z0-9_-])/i.test(text)) return false
   return (
-    res.errorCode === 'INVALID_ARGUMENT' ||
-    res.signal?.code === 'INVALID_ARGUMENT' ||
-    /\bINVALID_ARGUMENT\b|未知参数|未知选项|不支持(?:的|该)?(?:参数|选项)|unknown\s+(?:option|argument|flag)|unrecognized\s+(?:option|argument|flag)|unexpected\s+(?:option|argument|flag)|invalid\s+(?:option|argument|flag)/i.test(
+    isInvalidArgCode ||
+    /\bINVALID_ARGUMENT\b|未知参数|未知选项|不支持(?:的|该)?(?:参数|选项)|不支持\s*--online-only|unknown\s+(?:option|argument|flag)|unrecognized\s+(?:option|argument|flag)|unexpected\s+(?:option|argument|flag)|invalid\s+(?:option|argument|flag)/i.test(
       text
     )
   )

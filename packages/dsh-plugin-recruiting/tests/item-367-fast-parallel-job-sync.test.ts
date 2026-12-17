@@ -217,6 +217,58 @@ describe('Item #367: Fast --online-only job sync & parallel cross-platform sync'
     expect(authRes.ok).toBe(false)
     expect(authCalls).toHaveLength(1)
     expect(isUnsupportedOnlineOnlyOptionError(authRes)).toBe(false)
+
+    // Parity with real BOSS `args.mjs` (`jobs 不支持 --online-only`) & legacy recruiting-core bare `INVALID_ARGUMENT`
+    const bossPlainCalls: string[][] = []
+    const bossPlainRunner = new NodeCliRunner({
+      recruitingSkillsPath: dir,
+      hrWorkspace: dir,
+      executor: async ({ args }) => {
+        const subArgs = args.slice(1)
+        bossPlainCalls.push(subArgs)
+        if (subArgs.includes('--online-only')) {
+          return {
+            exitCode: 1,
+            stdout: '',
+            stderr: 'jobs 不支持 --online-only；运行 jobs --help 查看参数'
+          }
+        }
+        return {
+          exitCode: 0,
+          stdout: JSON.stringify({ ok: true, data: { jobs: [] } }),
+          stderr: ''
+        }
+      }
+    })
+    expect((await bossPlainRunner.channelJobsAllOnline('boss')).ok).toBe(true)
+    expect(bossPlainCalls).toHaveLength(2)
+
+    const bareInvalidArgCalls: string[][] = []
+    const bareInvalidArgRunner = new NodeCliRunner({
+      recruitingSkillsPath: dir,
+      hrWorkspace: dir,
+      executor: async ({ args }) => {
+        const subArgs = args.slice(1)
+        bareInvalidArgCalls.push(subArgs)
+        if (subArgs.includes('--online-only')) {
+          return {
+            exitCode: 1,
+            stdout: JSON.stringify({
+              ok: false,
+              error: { code: 'INVALID_ARGUMENT', message: 'INVALID_ARGUMENT' }
+            }),
+            stderr: ''
+          }
+        }
+        return {
+          exitCode: 0,
+          stdout: JSON.stringify({ ok: true, data: { items: [] } }),
+          stderr: ''
+        }
+      }
+    })
+    expect((await bareInvalidArgRunner.channelJobsAllOnline('liepin')).ok).toBe(true)
+    expect(bareInvalidArgCalls).toHaveLength(2)
   })
 
   it('3. POST /api/recruiting/job-prompts/sync-jobs (platform=all) runs BOSS and Zhilian in parallel: slow/failing BOSS NEVER blocks Zhilian from completing immediately and persisting to job-prompts.json', async () => {
