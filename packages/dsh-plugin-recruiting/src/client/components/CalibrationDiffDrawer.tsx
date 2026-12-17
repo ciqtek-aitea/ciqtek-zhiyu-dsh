@@ -27,6 +27,7 @@ import type {
   BindFromHistoryOverwritePreview,
   BindFromHistoryResult,
   CalibrationFeedbackItem,
+  ConfiguredAccountsByPlatform,
   HistoricalStandardEntry,
   JobCalibrationStatus,
   JobPromptCalibrateRequest,
@@ -38,6 +39,9 @@ import type {
   PlatformKeywordsMap
 } from '../../shared/types.js'
 import {
+  isMultiAccountPlatform
+} from '../../shared/account-display.js'
+import {
   CALIBRATION_PLATFORMS,
   aggregateUnifiedJobs,
   buildAccountScopedJobKey,
@@ -45,6 +49,7 @@ import {
   computeAccountFilterOptions,
   computeLineDiff,
   computePlatformFilterCounts,
+  filterHistoricalStandardsByAccount,
   filterUnifiedJobsByAccount,
   filterUnifiedJobsByPlatform,
   formatJobAccountDisplayName,
@@ -60,6 +65,7 @@ import {
   type UnifiedJobEntry
 } from '../lib/calibration-utils.js'
 import type { SaveJobPromptPayload } from '../types.js'
+import { AccountAttributionBadge } from './AccountAttributionBadge.js'
 
 const MAX_PROMPT_LENGTH = 20_000
 
@@ -70,6 +76,8 @@ const PLATFORM_META_BY_ID = Object.fromEntries(
 export interface CalibrationDiffDrawerProps {
   open: boolean
   disabledPlatforms?: readonly PlatformId[]
+  configuredAccounts?: ConfiguredAccountsByPlatform | null
+  onFocusChannelSlot?: (platform: PlatformId, accountId?: string) => void
   initialTab?: 'master' | 'diff' | 'history'
   initialRailSection?: 'active' | 'historical'
   initialDiffPreview?: JobPromptCalibrateResponse | null
@@ -127,6 +135,8 @@ function formatDateTime(iso: string | null | undefined): string {
 export function CalibrationDiffDrawer({
   open,
   disabledPlatforms = [],
+  configuredAccounts = null,
+  onFocusChannelSlot,
   initialTab = 'master',
   initialRailSection = 'active',
   initialDiffPreview = null,
@@ -202,10 +212,10 @@ export function CalibrationDiffDrawer({
     [disabledPlatforms]
   )
 
-  // Deduplicate all jobs into unified job entries (1 master prompt per jobTitle)
+  // Deduplicate all jobs into unified job entries (config-driven multi-account splitting)
   const allUnifiedJobs = useMemo<UnifiedJobEntry[]>(
-    () => aggregateUnifiedJobs(items, availableJobs),
-    [items, availableJobs]
+    () => aggregateUnifiedJobs(items, availableJobs, configuredAccounts),
+    [items, availableJobs, configuredAccounts]
   )
 
   // Active partition: exclude pure-offline jobs & disabled-only platforms (unconfigured offline shells hidden)
@@ -249,7 +259,17 @@ export function CalibrationDiffDrawer({
     )
   }, [historicalStandardsProp, items, disabledPlatformSet])
 
-  const filteredHistoricalStandards = useMemo(() => {
+  const enabledCalibrationPlatforms = useMemo(
+    () => CALIBRATION_PLATFORMS.filter((p) => !disabledPlatformSet.has(p.id)),
+    [disabledPlatformSet]
+  )
+  const visibleCalibrationPlatforms = useMemo(
+    () =>
+      enabledCalibrationPlatforms.length > 0 ? enabledCalibrationPlatforms : CALIBRATION_PLATFORMS,
+    [enabledCalibrationPlatforms]
+  )
+
+  const platformFilteredHistoricalStandards = useMemo(() => {
     if (platformFilter === 'all') return effectiveHistoricalStandards
     if (platformFilter === 'manual') {
       return effectiveHistoricalStandards.filter((e) => e.platform === 'all')
@@ -257,13 +277,46 @@ export function CalibrationDiffDrawer({
     return effectiveHistoricalStandards.filter((e) => e.platform === platformFilter)
   }, [effectiveHistoricalStandards, platformFilter])
 
+  const accountFilterOptions = useMemo(
+    () =>
+      computeAccountFilterOptions(unifiedJobs, platformFilter, configuredAccounts, {
+        historicalStandards: effectiveHistoricalStandards,
+        section: railSection,
+        enabledPlatforms: visibleCalibrationPlatforms.map((p) => p.id)
+      }),
+    [
+      unifiedJobs,
+      platformFilter,
+      configuredAccounts,
+      effectiveHistoricalStandards,
+      railSection,
+      visibleCalibrationPlatforms
+    ]
+  )
+
+  const selectedAccountFilterOption = useMemo(() => {
+    if (accountFilter === 'all') return null
+    return (
+      accountFilterOptions.find(
+        (opt) => opt.slotKey === accountFilter || opt.accountId === accountFilter
+      ) ?? null
+    )
+  }, [accountFilter, accountFilterOptions])
+
+  const filteredHistoricalStandards = useMemo(
+    () =>
+      accountFilterOptions.length > 0 && accountFilter !== 'all'
+        ? filterHistoricalStandardsByAccount(platformFilteredHistoricalStandards, accountFilter)
+        : platformFilteredHistoricalStandards,
+    [platformFilteredHistoricalStandards, accountFilterOptions.length, accountFilter]
+  )
+
   const selectedHistoryEntry = useMemo(
     () =>
-      effectiveHistoricalStandards.find((e) => e.jobKey === selectedHistoryKey) ??
+      filteredHistoricalStandards.find((e) => e.jobKey === selectedHistoryKey) ??
       filteredHistoricalStandards[0] ??
-      effectiveHistoricalStandards[0] ??
       null,
-    [effectiveHistoricalStandards, filteredHistoricalStandards, selectedHistoryKey]
+    [filteredHistoricalStandards, selectedHistoryKey]
   )
 
   const platformCounts = useMemo(
@@ -295,14 +348,9 @@ export function CalibrationDiffDrawer({
     [unifiedJobs, platformFilter]
   )
 
-  const accountFilterOptions = useMemo(
-    () => computeAccountFilterOptions(unifiedJobs, platformFilter),
-    [unifiedJobs, platformFilter]
-  )
-
   const filteredJobs = useMemo(
     () =>
-      accountFilterOptions.length >= 2
+      accountFilterOptions.length > 0 && accountFilter !== 'all'
         ? filterUnifiedJobsByAccount(platformFilteredJobs, accountFilter)
         : platformFilteredJobs,
     [platformFilteredJobs, accountFilterOptions.length, accountFilter]
@@ -862,9 +910,17 @@ export function CalibrationDiffDrawer({
     }
   }
 
-  const handleSelectAccountFilter = (nextAccountId: string) => {
-    setAccountFilter(nextAccountId)
-    const nextFiltered = filterUnifiedJobsByAccount(platformFilteredJobs, nextAccountId)
+  const handleSelectAccountFilter = (nextAccountKey: string) => {
+    setAccountFilter(nextAccountKey)
+    let targetPlatformJobs = platformFilteredJobs
+    if (nextAccountKey !== 'all' && nextAccountKey.includes(':')) {
+      const [plat] = nextAccountKey.split(':')
+      if (plat === 'liepin' || plat === 'boss' || plat === 'zhilian' || plat === '51job') {
+        setPlatformFilter(plat)
+        targetPlatformJobs = filterUnifiedJobsByPlatform(unifiedJobs, plat)
+      }
+    }
+    const nextFiltered = filterUnifiedJobsByAccount(targetPlatformJobs, nextAccountKey)
     const nextSelected = resolveSelectionAfterFilterChange({
       filteredJobs: nextFiltered,
       currentSelectedNormTitle: selectedEntry?.entryKey ?? selectedNormTitle,
@@ -876,14 +932,28 @@ export function CalibrationDiffDrawer({
     }
   }
 
-  const handleTriggerSyncLiveJobs = async (overrideTarget?: PlatformId | 'all') => {
-    const target = overrideTarget ?? syncTarget
+  const handleTriggerSyncLiveJobs = async (
+    overrideTarget?: PlatformId | 'all',
+    overrideAccountId?: string
+  ) => {
+    const effectivePlatform =
+      overrideTarget ?? selectedAccountFilterOption?.platform ?? syncTarget
+    const effectiveAccountId =
+      overrideAccountId ??
+      (effectivePlatform !== 'all' ? selectedAccountFilterOption?.accountId : undefined)
     setErrorMsg(null)
     setInfoMsg(null)
+
+    if (selectedAccountFilterOption?.isLoggedOut && !overrideTarget) {
+      const platFull = PLATFORM_META_BY_ID[selectedAccountFilterOption.platform!].fullLabel
+      setErrorMsg(
+        `${selectedAccountFilterOption.fullLabel ?? selectedAccountFilterOption.label} 未登录，请先在左侧「${platFull}」页签切换至该账号扫码登录后再同步。`
+      )
+      return
+    }
+
     try {
-      const scopedAccount =
-        target !== 'all' && accountFilter !== 'all' ? accountFilter : undefined
-      const res = await onSyncLiveJobs(target, scopedAccount)
+      const res = await onSyncLiveJobs(effectivePlatform, effectiveAccountId)
       if (res && typeof res === 'object') {
         if (res.summary && liveSyncSummary === null) {
           setInfoMsg(res.summary)
@@ -897,14 +967,24 @@ export function CalibrationDiffDrawer({
     }
   }
 
-  const enabledCalibrationPlatforms = CALIBRATION_PLATFORMS.filter(
-    (p) => !disabledPlatformSet.has(p.id)
-  )
-  const visibleCalibrationPlatforms =
-    enabledCalibrationPlatforms.length > 0 ? enabledCalibrationPlatforms : CALIBRATION_PLATFORMS
-
   const activeFilterCounts =
     railSection === 'historical' ? historyPlatformCounts : platformCounts
+
+  const drawerSyncButtonLabel = selectedAccountFilterOption
+    ? `同步 ${selectedAccountFilterOption.fullLabel ?? selectedAccountFilterOption.label}`
+    : syncTargetMeta
+      ? accountFilterOptions.length >= 2
+        ? `同步 ${syncTargetMeta.label} 全部账号`
+        : `同步 ${syncTargetMeta.label} 在招岗`
+      : '同步全部在招岗'
+
+  const drawerSyncButtonTitle = selectedAccountFilterOption
+    ? selectedAccountFilterOption.isLoggedOut
+      ? `${selectedAccountFilterOption.fullLabel ?? selectedAccountFilterOption.label} 未登录，点击查看扫码指引`
+      : `仅触发 ${selectedAccountFilterOption.fullLabel ?? selectedAccountFilterOption.label} 单槽位只读同步（不影响同平台其他账号）`
+    : syncTargetMeta
+      ? `从 ${syncTargetMeta.fullLabel} 同步最新在招岗位清单（同平台多账号严格串行防风控）`
+      : '同步全部当前在线平台的在招岗位清单（跨平台并行、同平台多账号严格串行防风控）'
 
   const filterOptions: Array<{ id: PlatformFilterValue; label: string; count: number }> = [
     { id: 'all', label: '全部', count: activeFilterCounts.all },
@@ -964,17 +1044,14 @@ export function CalibrationDiffDrawer({
               type="button"
               disabled={syncingLive}
               data-testid="sync-live-jobs-btn"
-              data-sync-target={syncTarget}
+              data-sync-target={selectedAccountFilterOption?.platform ?? syncTarget}
+              data-sync-account={selectedAccountFilterOption?.accountId ?? 'all'}
               onClick={() => void handleTriggerSyncLiveJobs()}
               className="er-btn er-btn-sm er-btn-outline"
-              title={
-                syncTargetMeta
-                  ? `仅从 ${syncTargetMeta.fullLabel} 同步最新在招岗位清单`
-                  : '同步全部当前在线平台的在招岗位清单（自动跳过离线平台）'
-              }
+              title={drawerSyncButtonTitle}
             >
               <RefreshCw className={`h-3.5 w-3.5 ${syncingLive ? 'animate-spin' : ''}`} />
-              <span>{syncTargetMeta ? `同步 ${syncTargetMeta.label} 在招岗` : '同步在招岗'}</span>
+              <span>{drawerSyncButtonLabel}</span>
             </button>
             <button
               type="button"
@@ -1091,8 +1168,8 @@ export function CalibrationDiffDrawer({
               })}
             </div>
 
-            {/* Compact Secondary Account Filter Strip (only shown in active section when selected platform has >= 2 accounts) */}
-            {railSection === 'active' && accountFilterOptions.length >= 2 && syncTargetMeta && (
+            {/* Config-Driven Secondary Account Filter Strip (visible across BOTH Active & Historical dual sections when multi-account) */}
+            {accountFilterOptions.length > 0 && (
               <div
                 className="flex shrink-0 flex-wrap items-center gap-1 border-b border-border-subtle bg-bg-canvas/50 px-2.5 py-1.5"
                 role="group"
@@ -1104,24 +1181,46 @@ export function CalibrationDiffDrawer({
                   aria-pressed={accountFilter === 'all'}
                   data-testid="calibration-account-filter-all"
                   onClick={() => handleSelectAccountFilter('all')}
-                  className={`er-cal-filter-pill ${accountFilter === 'all' ? 'is-active' : ''}`}
+                  className={`er-acc-pill ${accountFilter === 'all' ? 'is-active' : ''}`}
                 >
-                  <span>全部 {syncTargetMeta.label}</span>
-                  <span className="er-cal-filter-count">{platformFilteredJobs.length}</span>
+                  <span>{syncTargetMeta ? `全部 ${syncTargetMeta.label}` : '全部账号'}</span>
+                  <span className="er-acc-pill-cnt tabular-nums">
+                    {railSection === 'historical'
+                      ? platformFilteredHistoricalStandards.length
+                      : platformFilteredJobs.length}
+                  </span>
                 </button>
                 {accountFilterOptions.map((acc) => {
-                  const active = accountFilter === acc.accountId
+                  const inAllPlatformView = platformFilter === 'all'
+                  const filterKey = inAllPlatformView
+                    ? (acc.slotKey ?? acc.accountId)
+                    : acc.accountId
+                  const active =
+                    accountFilter === acc.slotKey ||
+                    (platformFilter === acc.platform && accountFilter === acc.accountId) ||
+                    accountFilter === acc.accountId
+                  const platId = acc.platform ?? (syncTargetMeta?.id ?? 'boss')
+                  const dotRoleClass = acc.isLoggedOut
+                    ? 'is-unlogged'
+                    : acc.isDefault !== false
+                      ? `is-primary plat-${platId}`
+                      : `is-secondary plat-${platId}`
                   return (
                     <button
-                      key={acc.accountId}
+                      key={acc.slotKey ?? acc.accountId}
                       type="button"
                       aria-pressed={active}
-                      data-testid={`calibration-account-filter-${acc.accountId}`}
-                      onClick={() => handleSelectAccountFilter(acc.accountId)}
-                      className={`er-cal-filter-pill ${active ? 'is-active' : ''}`}
+                      data-testid={`calibration-account-filter-${inAllPlatformView ? (acc.slotKey ?? acc.accountId) : acc.accountId}`}
+                      onClick={() => handleSelectAccountFilter(filterKey)}
+                      className={`er-acc-pill ${acc.isDefault === false ? 'is-secondary' : ''} ${acc.isLoggedOut ? 'is-unlogged' : ''} ${active ? 'is-active' : ''}`}
                     >
-                      <span>{acc.label}</span>
-                      <span className="er-cal-filter-count">{acc.count}</span>
+                      <span className={`er-acc-pill-dot ${dotRoleClass}`} aria-hidden="true" />
+                      <span>{inAllPlatformView ? (acc.fullLabel ?? acc.label) : acc.label}</span>
+                      {acc.isLoggedOut ? (
+                        <span className="er-acc-pill-warn">未登录</span>
+                      ) : (
+                        <span className="er-acc-pill-cnt tabular-nums">{acc.count}</span>
+                      )}
                     </button>
                   )
                 })}
@@ -1167,9 +1266,19 @@ export function CalibrationDiffDrawer({
                         </div>
                         <div className="mt-1.5 flex flex-wrap items-center gap-1 text-[10px]">
                           {platMeta ? (
-                            <span className={`er-plat-badge er-plat-badge-${platMeta.id}`}>
-                              {platMeta.badge}
-                            </span>
+                            <AccountAttributionBadge
+                              platform={platMeta.id}
+                              accountId={hist.accountId}
+                              accountLabel={hist.accountLabel}
+                              accountName={hist.accountName}
+                              accountDisplayName={hist.accountDisplayName}
+                              configuredAccounts={configuredAccounts}
+                              multiAccount={isMultiAccountPlatform(platMeta.id, configuredAccounts, [
+                                hist.accountId
+                              ])}
+                              size="xs"
+                              testId={`history-card-account-badge-${hist.jobKey}`}
+                            />
                           ) : (
                             <span className="er-plat-badge er-plat-badge-manual">通用</span>
                           )}
@@ -1199,25 +1308,59 @@ export function CalibrationDiffDrawer({
                   data-testid="calibration-filtered-empty"
                 >
                   <p>
-                    {platformFilter === 'manual'
-                      ? '暂无纯手动新建岗位'
-                      : syncTargetMeta
-                        ? `${syncTargetMeta.fullLabel} 暂无已同步岗位`
-                        : '暂无岗位，可同步在招岗或手动新建'}
+                    {selectedAccountFilterOption
+                      ? selectedAccountFilterOption.isLoggedOut
+                        ? `${selectedAccountFilterOption.fullLabel ?? selectedAccountFilterOption.label} 尚未登录，请先前往左侧平台页签扫码登录`
+                        : `${selectedAccountFilterOption.fullLabel ?? selectedAccountFilterOption.label} 暂无已同步在招岗位`
+                      : platformFilter === 'manual'
+                        ? '暂无纯手动新建岗位'
+                        : syncTargetMeta
+                          ? `${syncTargetMeta.fullLabel} 暂无已同步岗位`
+                          : '暂无岗位，可同步在招岗或手动新建'}
                   </p>
                   <div className="mt-2.5 flex flex-wrap items-center justify-center gap-1.5">
-                    {syncTargetMeta && (
-                      <button
-                        type="button"
-                        disabled={syncingLive}
-                        onClick={() => void handleTriggerSyncLiveJobs(syncTargetMeta.id)}
-                        className="er-btn er-btn-sm er-btn-outline"
-                      >
-                        <RefreshCw className={`h-3 w-3 ${syncingLive ? 'animate-spin' : ''}`} />
-                        <span>同步 {syncTargetMeta.label}</span>
-                      </button>
-                    )}
-                    {platformFilter !== 'all' && (
+                    {selectedAccountFilterOption?.isLoggedOut &&
+                      selectedAccountFilterOption.platform &&
+                      onFocusChannelSlot && (
+                        <button
+                          type="button"
+                          data-testid="drawer-empty-go-scan-btn"
+                          onClick={() =>
+                            onFocusChannelSlot(
+                              selectedAccountFilterOption.platform!,
+                              selectedAccountFilterOption.accountId
+                            )
+                          }
+                          className="er-btn er-btn-sm er-btn-primary"
+                        >
+                          前往 {selectedAccountFilterOption.fullLabel ?? selectedAccountFilterOption.label} 扫码
+                        </button>
+                      )}
+                    {(selectedAccountFilterOption || syncTargetMeta) &&
+                      !selectedAccountFilterOption?.isLoggedOut && (
+                        <button
+                          type="button"
+                          disabled={syncingLive}
+                          data-testid="drawer-empty-sync-account-btn"
+                          onClick={() =>
+                            void handleTriggerSyncLiveJobs(
+                              selectedAccountFilterOption?.platform ?? syncTargetMeta?.id,
+                              selectedAccountFilterOption?.accountId
+                            )
+                          }
+                          className="er-btn er-btn-sm er-btn-outline"
+                        >
+                          <RefreshCw className={`h-3 w-3 ${syncingLive ? 'animate-spin' : ''}`} />
+                          <span>
+                            同步{' '}
+                            {selectedAccountFilterOption
+                              ? (selectedAccountFilterOption.fullLabel ??
+                                selectedAccountFilterOption.label)
+                              : syncTargetMeta!.label}
+                          </span>
+                        </button>
+                      )}
+                    {(platformFilter !== 'all' || accountFilter !== 'all') && (
                       <button
                         type="button"
                         onClick={() => handleSelectPlatformFilter('all')}
@@ -1231,9 +1374,6 @@ export function CalibrationDiffDrawer({
               ) : (
                 filteredJobs.map((job) => {
                   const isSelected = !addingManual && selectedEntry?.entryKey === job.entryKey
-                  const scopedAccountDisplay = job.scopedPlatform
-                    ? formatJobAccountDisplayName(job)
-                    : null
                   return (
                     <button
                       key={job.entryKey}
@@ -1262,21 +1402,21 @@ export function CalibrationDiffDrawer({
                       <div className="mt-1.5 flex flex-wrap items-center gap-1">
                         {job.platforms.length > 0 ? (
                           job.platforms.map((pid) => {
-                            const meta = PLATFORM_META_BY_ID[pid]
-                            const isActiveOnline = job.platformStatus[pid] === 'active'
-                            const badgeText =
-                              job.scopedPlatform === pid && scopedAccountDisplay
-                                ? `${meta.label}·${scopedAccountDisplay}`
-                                : meta.badge
+                            const isScopedMulti =
+                              job.scopedPlatform === pid ||
+                              isMultiAccountPlatform(pid, configuredAccounts, [job.accountId])
                             return (
-                              <span
+                              <AccountAttributionBadge
                                 key={pid}
-                                data-testid={`job-platform-badge-${pid}`}
-                                title={`${meta.fullLabel}${scopedAccountDisplay ? ` · ${scopedAccountDisplay}` : ''}${isActiveOnline ? '（已同步在招）' : job.platformStatus[pid] === 'offline' ? '（已下架）' : ''}`}
-                                className={`er-plat-badge er-plat-badge-${pid}`}
-                              >
-                                {badgeText}
-                              </span>
+                                platform={pid}
+                                accountId={job.accountId}
+                                accountLabel={job.accountLabel}
+                                accountName={job.accountName}
+                                configuredAccounts={configuredAccounts}
+                                multiAccount={isScopedMulti}
+                                size="xs"
+                                testId={`job-platform-badge-${pid}`}
+                              />
                             )
                           })
                         ) : (
@@ -1412,11 +1552,21 @@ export function CalibrationDiffDrawer({
                             v{selectedHistoryEntry.version}
                           </span>
                           {selectedHistoryEntry.platform !== 'all' ? (
-                            <span
-                              className={`er-plat-badge er-plat-badge-${selectedHistoryEntry.platform}`}
-                            >
-                              {PLATFORM_META_BY_ID[selectedHistoryEntry.platform].label}
-                            </span>
+                            <AccountAttributionBadge
+                              platform={selectedHistoryEntry.platform}
+                              accountId={selectedHistoryEntry.accountId}
+                              accountLabel={selectedHistoryEntry.accountLabel}
+                              accountName={selectedHistoryEntry.accountName}
+                              accountDisplayName={selectedHistoryEntry.accountDisplayName}
+                              configuredAccounts={configuredAccounts}
+                              multiAccount={isMultiAccountPlatform(
+                                selectedHistoryEntry.platform,
+                                configuredAccounts,
+                                [selectedHistoryEntry.accountId]
+                              )}
+                              size="sm"
+                              testId="drawer-history-header-account-badge"
+                            />
                           ) : (
                             <span className="er-plat-badge er-plat-badge-manual">通用</span>
                           )}
@@ -1590,14 +1740,22 @@ export function CalibrationDiffDrawer({
                             </span>
                             {selectedEntry.platforms.length > 0 ? (
                               selectedEntry.platforms.map((pid) => (
-                                <span
+                                <AccountAttributionBadge
                                   key={pid}
-                                  className={`er-plat-badge er-plat-badge-${pid}`}
-                                >
-                                  {selectedEntry.scopedPlatform === pid
-                                    ? `${PLATFORM_META_BY_ID[pid].label}·${formatJobAccountDisplayName(selectedEntry)}`
-                                    : PLATFORM_META_BY_ID[pid].badge}
-                                </span>
+                                  platform={pid}
+                                  accountId={selectedEntry.accountId}
+                                  accountLabel={selectedEntry.accountLabel}
+                                  accountName={selectedEntry.accountName}
+                                  configuredAccounts={configuredAccounts}
+                                  multiAccount={
+                                    selectedEntry.scopedPlatform === pid ||
+                                    isMultiAccountPlatform(pid, configuredAccounts, [
+                                      selectedEntry.accountId
+                                    ])
+                                  }
+                                  size="sm"
+                                  testId={`drawer-active-header-account-badge-${pid}`}
+                                />
                               ))
                             ) : (
                               <span className="er-plat-badge er-plat-badge-manual">手动</span>

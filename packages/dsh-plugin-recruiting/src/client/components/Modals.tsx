@@ -27,7 +27,7 @@ export interface PushPreviewConfirmOptions {
   recommendedJobTitle?: string
   recommendedJobKey?: string
   reviewerProfiles?: ZhiyuReviewer[]
-  selectedCandidates?: Array<{ platform: PlatformId; uid: string }>
+  selectedCandidates?: Array<{ platform: PlatformId; uid: string; accountId?: string | null }>
   allowCrossPlatformDuplicatePush?: boolean
 }
 
@@ -786,7 +786,8 @@ export function PushPreviewModal({
           reviewerProfiles: selectedReviewerList,
           selectedCandidates: activeCandidates.map((c) => ({
             platform: c.platform ?? platform,
-            uid: c.uid
+            uid: c.uid,
+            ...(c.accountId ? { accountId: c.accountId } : {})
           })),
           ...(hasOptedInConfirmedAlreadyPushed ? { allowCrossPlatformDuplicatePush: true } : {})
         }

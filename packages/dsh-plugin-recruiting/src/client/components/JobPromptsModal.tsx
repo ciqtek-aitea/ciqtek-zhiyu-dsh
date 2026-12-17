@@ -16,6 +16,7 @@ import type {
   AvailableJobOption,
   BindFromHistoryInput,
   BindFromHistoryResult,
+  ConfiguredAccountsByPlatform,
   HistoricalStandardEntry,
   JobPromptGenerateRequest,
   JobPromptGenerateResponse,
@@ -24,8 +25,18 @@ import type {
   JobPromptRecord,
   PlatformId
 } from '../../shared/types.js'
-import { recommendHistoricalStandards } from '../lib/calibration-utils.js'
+import {
+  formatPlatformAccountCompact,
+  isMultiAccountPlatform,
+  normalizeAccountId,
+  resolveEffectiveAccountDisplayName
+} from '../../shared/account-display.js'
+import {
+  buildAccountScopedJobKey,
+  recommendHistoricalStandards
+} from '../lib/calibration-utils.js'
 import type { SaveJobPromptPayload } from '../types.js'
+import { AccountAttributionBadge } from './AccountAttributionBadge.js'
 
 const MAX_PROMPT_LENGTH = 20_000
 const PLATFORM_TABS: readonly { id: PlatformId; label: string }[] = [
@@ -38,15 +49,17 @@ const PLATFORM_TABS: readonly { id: PlatformId; label: string }[] = [
 export interface JobPromptsModalProps {
   open: boolean
   disabledPlatforms?: readonly PlatformId[]
+  configuredAccounts?: ConfiguredAccountsByPlatform | null
   isDemoMode: boolean
   items: JobPromptRecord[]
   availableJobs: AvailableJobOption[]
   historicalStandards?: HistoricalStandardEntry[]
   initialJobTitle?: string | null
   initialPlatform?: PlatformId
+  initialAccountId?: string | null
   syncingLive: boolean
   liveSyncError: string | null
-  onSyncLiveJobs: (platform?: PlatformId) => Promise<void>
+  onSyncLiveJobs: (platform?: PlatformId, accountId?: string) => Promise<void>
   onSavePrompt: (jobKey: string, payload: SaveJobPromptPayload) => Promise<JobPromptRecord>
   onDeletePrompt: (jobKey: string) => Promise<void>
   onBindFromHistory?: (payload: BindFromHistoryInput) => Promise<BindFromHistoryResult>
@@ -134,12 +147,14 @@ function JobStatusBadge({ status }: { status?: JobPromptLifecycleStatus }) {
 export function JobPromptsModal({
   open,
   disabledPlatforms = [],
+  configuredAccounts = null,
   isDemoMode,
   items,
   availableJobs,
   historicalStandards: historicalStandardsProp,
   initialJobTitle = null,
   initialPlatform,
+  initialAccountId = null,
   syncingLive,
   liveSyncError,
   onSyncLiveJobs,
@@ -164,6 +179,10 @@ export function JobPromptsModal({
       ? initialPlatform
       : (visiblePlatformTabs[0]?.id ?? 'boss')
   const [activePlatform, setActivePlatform] = useState<PlatformId>(effectiveInitialPlatform)
+  const [accountFilter, setAccountFilter] = useState<string>(initialAccountId?.trim() || 'all')
+  const [newJobAccountId, setNewJobAccountId] = useState<string>(
+    initialAccountId?.trim() || 'default'
+  )
   const [localAddedJobs, setLocalAddedJobs] = useState<AvailableJobOption[]>([])
   const [selectedJobKey, setSelectedJobKey] = useState<string | null>(null)
   const [draftPrompt, setDraftPrompt] = useState('')
@@ -197,7 +216,8 @@ export function JobPromptsModal({
 
     const pushIfNew = (opt: AvailableJobOption) => {
       if (seenKeys.has(opt.jobKey)) return
-      const tpKey = `${opt.platform}:${normalizeTitleKey(opt.jobTitle)}`
+      const accScope = opt.platform === 'all' ? 'all' : normalizeAccountId(opt.accountId)
+      const tpKey = `${opt.platform}@${accScope}:${normalizeTitleKey(opt.jobTitle)}`
       if (!opt.jobId && seenTitlePlatform.has(tpKey)) return
       seenKeys.add(opt.jobKey)
       seenTitlePlatform.add(tpKey)
@@ -251,16 +271,128 @@ export function JobPromptsModal({
     )
   }, [historicalStandardsProp, items, disabledPlatformSet])
 
+  const activePlatformObservedAccountIds = useMemo(() => {
+    const ids = new Set<string>()
+    for (const j of mergedJobs) {
+      if (j.platform === activePlatform) ids.add(normalizeAccountId(j.accountId))
+    }
+    for (const h of effectiveHistoricalStandards) {
+      if (h.platform === activePlatform) ids.add(normalizeAccountId(h.accountId))
+    }
+    return ids
+  }, [mergedJobs, effectiveHistoricalStandards, activePlatform])
+
+  const isActivePlatformMultiAccount = useMemo(
+    () =>
+      isMultiAccountPlatform(
+        activePlatform,
+        configuredAccounts,
+        activePlatformObservedAccountIds
+      ),
+    [activePlatform, configuredAccounts, activePlatformObservedAccountIds]
+  )
+
+  const modalAccountSlots = useMemo(() => {
+    if (!isActivePlatformMultiAccount) return []
+    const configured = configuredAccounts?.[activePlatform] ?? []
+    const seen = new Set<string>()
+    const slots: Array<{
+      accountId: string
+      displayName: string
+      fullLabel: string
+      isDefault: boolean
+      isLoggedOut: boolean
+      count: number
+    }> = []
+    const sectionItems = mergedJobs.filter((opt) => {
+      if (opt.platform !== activePlatform) return false
+      return modalSection === 'active'
+        ? opt.jobStatus !== 'offline'
+        : opt.jobStatus === 'offline' && opt.hasPrompt
+    })
+    const countFor = (accId: string) =>
+      sectionItems.filter((o) => normalizeAccountId(o.accountId) === accId).length
+
+    for (const slot of configured) {
+      const accId = normalizeAccountId(slot.accountId)
+      if (seen.has(accId)) continue
+      seen.add(accId)
+      const displayName =
+        slot.displayName ||
+        resolveEffectiveAccountDisplayName({
+          platform: activePlatform,
+          accountId: accId,
+          accountName: slot.accountName,
+          accountLabel: slot.accountLabel,
+          configuredAccounts
+        })
+      slots.push({
+        accountId: accId,
+        displayName,
+        fullLabel: formatPlatformAccountCompact(activePlatform, displayName),
+        isDefault: slot.isDefault ?? accId === 'default',
+        isLoggedOut: slot.state === 'logged_out',
+        count: countFor(accId)
+      })
+    }
+    for (const accId of activePlatformObservedAccountIds) {
+      if (seen.has(accId)) continue
+      seen.add(accId)
+      const sample =
+        sectionItems.find((o) => normalizeAccountId(o.accountId) === accId) ??
+        mergedJobs.find(
+          (o) => o.platform === activePlatform && normalizeAccountId(o.accountId) === accId
+        )
+      const displayName = resolveEffectiveAccountDisplayName({
+        platform: activePlatform,
+        accountId: accId,
+        accountName: sample?.accountName,
+        accountLabel: sample?.accountLabel,
+        accountDisplayName: sample?.accountDisplayName,
+        configuredAccounts
+      })
+      slots.push({
+        accountId: accId,
+        displayName,
+        fullLabel: formatPlatformAccountCompact(activePlatform, displayName),
+        isDefault: accId === 'default',
+        isLoggedOut: false,
+        count: countFor(accId)
+      })
+    }
+    return slots
+  }, [
+    isActivePlatformMultiAccount,
+    configuredAccounts,
+    activePlatform,
+    mergedJobs,
+    modalSection,
+    activePlatformObservedAccountIds
+  ])
+
+  const selectedModalAccountSlot = useMemo(
+    () =>
+      accountFilter === 'all'
+        ? null
+        : (modalAccountSlots.find((s) => s.accountId === accountFilter) ?? null),
+    [accountFilter, modalAccountSlots]
+  )
+
   const platformFilteredJobs = useMemo(
     () =>
       mergedJobs.filter((opt) => {
         if (opt.platform !== activePlatform && opt.platform !== 'all') return false
         if (modalSection === 'active') {
-          return opt.jobStatus !== 'offline'
+          if (opt.jobStatus === 'offline') return false
+        } else {
+          if (opt.jobStatus !== 'offline' || !opt.hasPrompt) return false
         }
-        return opt.jobStatus === 'offline' && opt.hasPrompt
+        if (isActivePlatformMultiAccount && accountFilter !== 'all' && opt.platform !== 'all') {
+          if (normalizeAccountId(opt.accountId) !== accountFilter) return false
+        }
+        return true
       }),
-    [mergedJobs, activePlatform, modalSection]
+    [mergedJobs, activePlatform, modalSection, isActivePlatformMultiAccount, accountFilter]
   )
 
   // Select target job whenever modal opens
@@ -374,9 +506,12 @@ export function JobPromptsModal({
 
   const handleSwitchPlatformTab = (platform: PlatformId) => {
     setActivePlatform(platform)
-    setStatusMessage(null)
+    setAccountFilter('all')
+    setNewJobAccountId('default')
     setErrorMessage(null)
+    setStatusMessage(null)
     setPreviousDraftBeforeAi(null)
+    setAiHint('')
     const nextList = mergedJobs.filter(
       (opt) => opt.platform === platform || opt.platform === 'all'
     )
@@ -396,7 +531,13 @@ export function JobPromptsModal({
       return
     }
     const cleanId = newJobId.trim() || null
-    const key = buildClientJobKey(activePlatform, cleanId, cleanTitle)
+    const targetAccId = isActivePlatformMultiAccount
+      ? normalizeAccountId(newJobAccountId)
+      : 'default'
+    const targetSlot = modalAccountSlots.find((s) => s.accountId === targetAccId)
+    const key = isActivePlatformMultiAccount
+      ? buildAccountScopedJobKey(activePlatform, targetAccId, cleanId, cleanTitle)
+      : buildClientJobKey(activePlatform, cleanId, cleanTitle)
     const existing = mergedJobs.find((j) => j.jobKey === key)
     if (existing) {
       handleSelectJob(existing)
@@ -404,6 +545,8 @@ export function JobPromptsModal({
       const opt: AvailableJobOption = {
         jobKey: key,
         platform: activePlatform,
+        accountId: targetAccId,
+        ...(targetSlot ? { accountLabel: targetSlot.displayName } : {}),
         jobId: cleanId,
         jobTitle: cleanTitle,
         hasPrompt: false,
@@ -466,15 +609,33 @@ export function JobPromptsModal({
     try {
       const saved = await onSavePrompt(selectedJob.jobKey, {
         platform: selectedJob.platform,
+        ...(selectedJob.accountId ? { accountId: selectedJob.accountId } : {}),
+        ...(selectedJob.accountLabel ? { accountLabel: selectedJob.accountLabel } : {}),
+        ...(selectedJob.accountName ? { accountName: selectedJob.accountName } : {}),
         jobId: selectedJob.jobId,
         jobTitle: selectedJob.jobTitle,
         prompt: draftPrompt
       })
       setDraftPrompt(saved.prompt)
       setPreviousDraftBeforeAi(null)
+      const savedAccPrefix =
+        selectedJob.platform !== 'all' &&
+        isMultiAccountPlatform(selectedJob.platform, configuredAccounts, [selectedJob.accountId])
+          ? `${formatPlatformAccountCompact(
+              selectedJob.platform,
+              resolveEffectiveAccountDisplayName({
+                platform: selectedJob.platform,
+                accountId: selectedJob.accountId,
+                accountName: selectedJob.accountName,
+                accountLabel: selectedJob.accountLabel,
+                accountDisplayName: selectedJob.accountDisplayName,
+                configuredAccounts
+              })
+            )} · `
+          : ''
       setStatusMessage(
         saved.prompt.trim().length > 0
-          ? '已保存岗位提示词，AI 寻人与初筛将自动读取。'
+          ? `已保存 ${savedAccPrefix}${selectedJob.jobTitle} 提示词，AI 寻人与初筛将自动读取。`
           : '已清空该岗位提示词。'
       )
     } catch (err) {
@@ -592,24 +753,89 @@ export function JobPromptsModal({
                 )
               })}
             </div>
+            {/* Config-Driven Account Filter Strip (visible across Active & Historical dual sections when multi-account; 0px hidden when single-account) */}
+            {modalAccountSlots.length > 0 && (
+              <div
+                className="flex shrink-0 flex-wrap items-center gap-1 border-b border-border-subtle bg-bg-canvas/50 px-2 py-1.5"
+                role="group"
+                aria-label="按账号筛选岗位提示词"
+                data-testid="modal-account-filter-strip"
+              >
+                <button
+                  type="button"
+                  data-testid="modal-account-filter-all"
+                  onClick={() => setAccountFilter('all')}
+                  className={`er-acc-pill ${accountFilter === 'all' ? 'is-active' : ''}`}
+                >
+                  <span>全部</span>
+                </button>
+                {modalAccountSlots.map((slot) => {
+                  const active = accountFilter === slot.accountId
+                  const dotRoleClass = slot.isLoggedOut
+                    ? 'is-unlogged'
+                    : slot.isDefault
+                      ? `is-primary plat-${activePlatform}`
+                      : `is-secondary plat-${activePlatform}`
+                  return (
+                    <button
+                      key={slot.accountId}
+                      type="button"
+                      data-testid={`modal-account-filter-${slot.accountId}`}
+                      onClick={() => {
+                        setAccountFilter(slot.accountId)
+                        setNewJobAccountId(slot.accountId)
+                      }}
+                      className={`er-acc-pill ${!slot.isDefault ? 'is-secondary' : ''} ${slot.isLoggedOut ? 'is-unlogged' : ''} ${active ? 'is-active' : ''}`}
+                    >
+                      <span className={`er-acc-pill-dot ${dotRoleClass}`} aria-hidden="true" />
+                      <span>{slot.displayName}</span>
+                      {slot.isLoggedOut ? (
+                        <span className="er-acc-pill-warn">未登录</span>
+                      ) : (
+                        <span className="er-acc-pill-cnt tabular-nums">{slot.count}</span>
+                      )}
+                    </button>
+                  )
+                })}
+              </div>
+            )}
             <div className="flex shrink-0 items-center gap-1.5 border-b border-border-subtle p-2.5">
               <button
                 type="button"
                 disabled={syncingLive}
-                onClick={() => void onSyncLiveJobs(activePlatform)}
+                onClick={() => {
+                  if (selectedModalAccountSlot?.isLoggedOut) {
+                    setErrorMessage(
+                      `${selectedModalAccountSlot.fullLabel} 未登录，请先前往左侧平台页签扫码登录后再同步。`
+                    )
+                    return
+                  }
+                  setErrorMessage(null)
+                  void onSyncLiveJobs(
+                    activePlatform,
+                    selectedModalAccountSlot ? selectedModalAccountSlot.accountId : undefined
+                  )
+                }}
                 data-testid="sync-live-jobs-btn"
-                title={`只读拉取${platformBadgeLabel(activePlatform)}在招职位列表（不覆盖已保存提示词，已下架岗位永久保留）`}
+                title={`只读拉取${selectedModalAccountSlot ? selectedModalAccountSlot.fullLabel : platformBadgeLabel(activePlatform)}在招职位列表（不覆盖已保存提示词，已下架岗位永久保留）`}
                 className="inline-flex h-[26px] flex-1 items-center justify-center gap-1 rounded-md border border-border-default bg-bg-canvas px-2 text-[11px] font-medium text-text-primary hover:bg-bg-hover disabled:opacity-50"
               >
                 <RefreshCw className={`h-3 w-3 ${syncingLive ? 'animate-spin' : ''}`} />
                 <span>
-                  {syncingLive ? '同步中…' : `同步${platformBadgeLabel(activePlatform)}岗位`}
+                  {syncingLive
+                    ? '同步中…'
+                    : selectedModalAccountSlot
+                      ? `同步 ${selectedModalAccountSlot.fullLabel} 岗位`
+                      : `同步${platformBadgeLabel(activePlatform)}岗位`}
                 </span>
               </button>
               <button
                 type="button"
                 onClick={() => {
                   setAddingJob((v) => !v)
+                  setNewJobAccountId(
+                    accountFilter !== 'all' ? accountFilter : 'default'
+                  )
                   setErrorMessage(null)
                 }}
                 data-testid="add-job-prompt-btn"
@@ -639,6 +865,21 @@ export function JobPromptsModal({
                   placeholder="岗位名称（必填，如：高级硬件工程师）"
                   className="h-[26px] rounded border border-border-default bg-bg-subtle px-2 text-[11.5px] text-text-primary outline-none focus:border-text-secondary"
                 />
+                {modalAccountSlots.length > 0 && (
+                  <select
+                    aria-label="归属账号"
+                    data-testid="modal-new-job-account-select"
+                    value={newJobAccountId}
+                    onChange={(e) => setNewJobAccountId(e.target.value)}
+                    className="h-[26px] rounded border border-border-default bg-bg-subtle px-2 text-[11px] text-text-primary outline-none focus:border-text-secondary"
+                  >
+                    {modalAccountSlots.map((slot) => (
+                      <option key={slot.accountId} value={slot.accountId}>
+                        归属账号：{slot.fullLabel}
+                      </option>
+                    ))}
+                  </select>
+                )}
                 <input
                   type="text"
                   value={newJobId}
@@ -708,9 +949,27 @@ export function JobPromptsModal({
                           )}
                         </div>
                         <div className="flex flex-wrap items-center gap-1.5 text-[10.5px] text-text-muted">
-                          <span className="rounded bg-bg-inset px-1 py-0.5 text-[10px] text-text-secondary">
-                            {platformBadgeLabel(job.platform)}
-                          </span>
+                          {job.platform !== 'all' ? (
+                            <AccountAttributionBadge
+                              platform={job.platform}
+                              accountId={job.accountId}
+                              accountLabel={job.accountLabel}
+                              accountName={job.accountName}
+                              accountDisplayName={job.accountDisplayName}
+                              configuredAccounts={configuredAccounts}
+                              multiAccount={isMultiAccountPlatform(
+                                job.platform,
+                                configuredAccounts,
+                                [job.accountId]
+                              )}
+                              size="xs"
+                              testId={`modal-job-card-account-badge-${job.jobKey}`}
+                            />
+                          ) : (
+                            <span className="rounded bg-bg-inset px-1 py-0.5 text-[10px] text-text-secondary">
+                              {platformBadgeLabel(job.platform)}
+                            </span>
+                          )}
                           <JobStatusBadge status={job.jobStatus} />
                           {job.jobId && (
                             <span className="truncate font-mono">ID: {job.jobId}</span>
@@ -734,9 +993,27 @@ export function JobPromptsModal({
                       <h3 className="truncate text-[13px] font-semibold text-text-primary">
                         {selectedJob.jobTitle}
                       </h3>
-                      <span className="rounded bg-bg-inset px-1.5 py-0.5 text-[10.5px] text-text-secondary">
-                        {platformBadgeLabel(selectedJob.platform)}
-                      </span>
+                      {selectedJob.platform !== 'all' ? (
+                        <AccountAttributionBadge
+                          platform={selectedJob.platform}
+                          accountId={selectedJob.accountId}
+                          accountLabel={selectedJob.accountLabel}
+                          accountName={selectedJob.accountName}
+                          accountDisplayName={selectedJob.accountDisplayName}
+                          configuredAccounts={configuredAccounts}
+                          multiAccount={isMultiAccountPlatform(
+                            selectedJob.platform,
+                            configuredAccounts,
+                            [selectedJob.accountId]
+                          )}
+                          size="sm"
+                          testId="modal-header-account-badge"
+                        />
+                      ) : (
+                        <span className="rounded bg-bg-inset px-1.5 py-0.5 text-[10.5px] text-text-secondary">
+                          {platformBadgeLabel(selectedJob.platform)}
+                        </span>
+                      )}
                       <JobStatusBadge status={selectedJob.jobStatus} />
                       {selectedJob.jobId && (
                         <span className="font-mono text-[11px] text-text-muted">

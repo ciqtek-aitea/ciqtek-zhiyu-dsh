@@ -653,6 +653,25 @@ function createReviewTabBody(
       focusHostChatComposer()
     }
 
+    const handleFocusChannelSlot = (platform: PlatformId) => {
+      const panelIdByPlatform: Record<PlatformId, string> = {
+        liepin: RECRUITING_CHANNEL_LIEPIN_PANEL_ID,
+        boss: RECRUITING_CHANNEL_BOSS_PANEL_ID,
+        zhilian: RECRUITING_CHANNEL_ZHILIAN_PANEL_ID,
+        '51job': RECRUITING_CHANNEL_51JOB_PANEL_ID
+      }
+      const targetPanelId = panelIdByPlatform[platform]
+      if (targetPanelId && navState.layout) {
+        try {
+          navState.layout.selectPanel(targetPanelId)
+          return
+        } catch {
+          // Fallback to legacy channels tab below
+        }
+      }
+      navState.sidebarRight?.openTab(RECRUITING_CHANNELS_TAB_ID, { revealIfOpened: true })
+    }
+
     return (
       <div
         data-e2e={`recruiting-panel-${RECRUITING_REVIEW_PANEL_ID}-${surface}`}
@@ -662,6 +681,7 @@ function createReviewTabBody(
           apiClient={apiClient}
           onOpenZhiyuBatch={handleOpenZhiyuBatch}
           onFocusAiChat={handleFocusAiChat}
+          onFocusChannelSlot={handleFocusChannelSlot}
           headerAction={
             surface === 'main' ? (
               <DockRightButton kind={RECRUITING_REVIEW_TAB_KIND} navState={navState} />

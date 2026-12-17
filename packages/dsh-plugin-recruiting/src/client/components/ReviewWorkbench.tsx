@@ -51,6 +51,7 @@ import type {
   CandidateDecision,
   CandidateEvidence,
   CaptureBatchView,
+  ConfiguredAccountsByPlatform,
   DiagnosticReport,
   HumanCalibrationVerdict,
   JobPromptRecord,
@@ -73,6 +74,7 @@ import {
   computeJobZhiyuMetrics,
   humanVerdictLabel
 } from '../lib/calibration-utils.js'
+import { AccountAttributionBadge } from './AccountAttributionBadge.js'
 import { CandidateCalibrationBar } from './CalibrationBar.js'
 import { ZhiyuAccuracyStrip } from './ZhiyuAccuracyStrip.js'
 import { ZhiyuCompareCard, zhiyuStatusLabel } from './ZhiyuCompareCard.js'
@@ -80,10 +82,12 @@ import { isDemoRoundId } from '../lib/demo-data.js'
 import {
   buildFallbackCaptureBatches,
   canSelectCandidateForPush,
+  collectObservedAccountIdsByPlatform,
   computeDefaultExpandedBatchIds,
   computeHumanFilterCounts,
-  computeJobTitleOptions,
+  computeScopedJobFilterOptions,
   computeSelectionSummary,
+  computeWorkbenchAccountFilterOptions,
   computeZhiyuFilterCounts,
   countUniqueCandidatesInBatches,
   decisionLabel,
@@ -94,13 +98,16 @@ import {
   formatBatchOptionLabel,
   formatBatchRelativeTime,
   formatCandidateCaptureTime,
-  formatCandidatePlatformAccountLabel,
+  formatPlatformAccountCompact,
   getCandidateCheckboxTooltip,
   hasVerifiedOnlinePdfExport,
   hasVerifiedOriginalAttachment,
+  isMultiAccountPlatform,
   isRunningBatch,
   isUnratedCandidate,
   matchesTalentDetail,
+  normalizeAccountId,
+  parseScopedJobFilterValue,
   platformDisplayLabel,
   platformShortLabel,
   resolveCandidateZhiyuStatus,
@@ -111,6 +118,7 @@ import {
   sourcingChannelLabel,
   splitTextWithCitations,
   toBatchEntryKey,
+  toCandidateAccountKey,
   type AttachmentFileKind,
   type DeskThemeMode,
   type ReviewFilterState,
@@ -122,6 +130,8 @@ export interface ReviewWorkbenchProps {
   candidates?: ReviewCandidate[]
   defaultPlatform?: PlatformId
   disabledPlatforms?: readonly PlatformId[]
+  configuredAccounts?: ConfiguredAccountsByPlatform | null
+  onFocusChannelSlot?: (platform: PlatformId, accountId?: string) => void
   isDemoMode?: boolean
   loading?: boolean
   fullTextMatchedUids?: ReadonlySet<string> | null
@@ -321,6 +331,8 @@ export function ReviewWorkbench({
   candidates: directCandidates,
   defaultPlatform = 'liepin',
   disabledPlatforms = [],
+  configuredAccounts = null,
+  onFocusChannelSlot,
   isDemoMode,
   loading = false,
   fullTextMatchedUids = null,
@@ -561,9 +573,20 @@ export function ReviewWorkbench({
     [scopedBatches]
   )
 
-  const jobOptions = useMemo(
-    () => computeJobTitleOptions(scopedUniqueCandidates),
-    [scopedUniqueCandidates]
+  const scopedJobOptions = useMemo(
+    () => computeScopedJobFilterOptions(scopedUniqueCandidates, configuredAccounts, fallbackPlatform),
+    [scopedUniqueCandidates, configuredAccounts, fallbackPlatform]
+  )
+
+  const observedAccountsByPlatform = useMemo(
+    () => collectObservedAccountIdsByPlatform(allUniqueCandidates, fallbackPlatform, effectiveBatches),
+    [allUniqueCandidates, fallbackPlatform, effectiveBatches]
+  )
+
+  const isPlatformMultiAccount = useCallback(
+    (plat: PlatformId): boolean =>
+      isMultiAccountPlatform(plat, configuredAccounts, observedAccountsByPlatform.get(plat)),
+    [configuredAccounts, observedAccountsByPlatform]
   )
 
   // Determine normalized offline-only job titles (props or derived from jobPromptItems)
@@ -597,59 +620,66 @@ export function ReviewWorkbench({
   )
 
   const activeJobOptions = useMemo(
-    () => jobOptions.filter((opt) => !isOfflineJobTitle(opt.jobTitle)),
-    [jobOptions, isOfflineJobTitle]
+    () => scopedJobOptions.filter((opt) => !isOfflineJobTitle(opt.jobTitle)),
+    [scopedJobOptions, isOfflineJobTitle]
   )
   const offlineJobOptions = useMemo(
-    () => jobOptions.filter((opt) => isOfflineJobTitle(opt.jobTitle)),
-    [jobOptions, isOfflineJobTitle]
+    () => scopedJobOptions.filter((opt) => isOfflineJobTitle(opt.jobTitle)),
+    [scopedJobOptions, isOfflineJobTitle]
   )
   const activeScopedCandidateCount = useMemo(
     () => scopedUniqueCandidates.filter((c) => !isOfflineJobTitle(c.jobTitle)).length,
     [scopedUniqueCandidates, isOfflineJobTitle]
   )
 
-  const multiAccountOptionsForPlatform = useMemo(() => {
-    if (filters.platform === 'all') return []
-    const map = new Map<string, { accountId: string; label: string; count: number }>()
-    for (const c of scopedUniqueCandidates) {
-      const plat = c.platform ?? fallbackPlatform
-      if (plat !== filters.platform) continue
-      const accId = (c.accountId ?? '').trim() || 'default'
-      const label = c.accountLabel?.trim() || (accId === 'default' ? '主账号' : accId)
-      const prev = map.get(accId)
-      if (prev) {
-        prev.count += 1
-        if (prev.label === accId && c.accountLabel?.trim()) {
-          prev.label = c.accountLabel.trim()
-        }
-      } else {
-        map.set(accId, { accountId: accId, label, count: 1 })
-      }
-    }
-    if (map.size < 2) return []
-    return [...map.values()].sort((a, b) => {
-      if (a.accountId === 'default') return -1
-      if (b.accountId === 'default') return 1
-      return a.label.localeCompare(b.label, 'zh-CN')
-    })
-  }, [scopedUniqueCandidates, filters.platform, fallbackPlatform])
+  const visibleEnabledPlatformIds = useMemo<PlatformId[]>(
+    () =>
+      visiblePlatformFilterOptions
+        .map(([pid]) => pid)
+        .filter((pid): pid is PlatformId => pid !== 'all'),
+    [visiblePlatformFilterOptions]
+  )
 
-  const hasMultiAccountCandidates = useMemo(() => {
-    const byPlatform = new Map<PlatformId, Set<string>>()
-    for (const c of allUniqueCandidates) {
-      const plat = c.platform ?? fallbackPlatform
-      const accId = (c.accountId ?? '').trim() || 'default'
-      let set = byPlatform.get(plat)
-      if (!set) {
-        set = new Set<string>()
-        byPlatform.set(plat, set)
-      }
-      set.add(accId)
-      if (accId !== 'default' || set.size > 1) return true
+  const workbenchAccountOptions = useMemo(
+    () =>
+      computeWorkbenchAccountFilterOptions({
+        platform: filters.platform,
+        candidates: scopedUniqueCandidates,
+        configuredAccounts,
+        enabledPlatforms: visibleEnabledPlatformIds,
+        fallbackPlatform,
+        batches: effectiveBatches
+      }),
+    [
+      filters.platform,
+      scopedUniqueCandidates,
+      configuredAccounts,
+      visibleEnabledPlatformIds,
+      fallbackPlatform,
+      effectiveBatches
+    ]
+  )
+
+  const selectedAccountOption = useMemo(() => {
+    const raw = (filters.accountId ?? 'all').trim()
+    if (!raw || raw === 'all') return null
+    if (raw.includes(':')) {
+      return workbenchAccountOptions.find((o) => o.slotKey === raw) ?? null
     }
-    return false
-  }, [allUniqueCandidates, fallbackPlatform])
+    if (filters.platform !== 'all') {
+      return (
+        workbenchAccountOptions.find(
+          (o) => o.platform === filters.platform && o.accountId === raw
+        ) ?? null
+      )
+    }
+    return workbenchAccountOptions.find((o) => o.accountId === raw) ?? null
+  }, [filters.accountId, filters.platform, workbenchAccountOptions])
+
+  const hasMultiAccountCandidates = useMemo(
+    () => visibleEnabledPlatformIds.some((plat) => isPlatformMultiAccount(plat)),
+    [visibleEnabledPlatformIds, isPlatformMultiAccount]
+  )
 
   const humanFilterBaseCandidates = useMemo(() => {
     const baseBatches = filterCaptureBatches(
@@ -692,8 +722,10 @@ export function ReviewWorkbench({
 
   // Partition filteredBatches into active primary batches vs collapsed offline job history batches
   const isSearchPenetrating = Boolean(filters.searchQuery.trim())
+  const parsedSelectedJob = parseScopedJobFilterValue(filters.jobTitle)
   const isSpecificOfflineJobSelected =
-    Boolean(filters.jobTitle && filters.jobTitle !== 'all') && isOfflineJobTitle(filters.jobTitle)
+    Boolean(filters.jobTitle && filters.jobTitle !== 'all') &&
+    isOfflineJobTitle(parsedSelectedJob ? parsedSelectedJob.jobTitle : filters.jobTitle)
   const showOfflineInline =
     isSearchPenetrating ||
     includeOfflineJobs ||
@@ -1400,19 +1432,44 @@ export function ReviewWorkbench({
   }
 
   const selectedJobFilterTitle =
-    filters.jobTitle && filters.jobTitle !== 'all' ? filters.jobTitle : null
+    filters.jobTitle && filters.jobTitle !== 'all'
+      ? parsedSelectedJob
+        ? parsedSelectedJob.jobTitle
+        : filters.jobTitle
+      : null
 
   const focusJobTitle = activeCandidate?.jobTitle ?? selectedJobFilterTitle ?? null
+  const focusPlatform = activeCandidate?.platform ?? parsedSelectedJob?.platform ?? null
+  const focusAccountId =
+    activeCandidate?.accountId ?? parsedSelectedJob?.accountId ?? null
   const normFocusJob = focusJobTitle?.trim().replace(/\s+/g, ' ').toLowerCase() ?? ''
   const scopedForCalibration = normFocusJob
-    ? allUniqueCandidates.filter(
-        (c) => (c.jobTitle ?? '').trim().replace(/\s+/g, ' ').toLowerCase() === normFocusJob
-      )
+    ? allUniqueCandidates.filter((c) => {
+        if ((c.jobTitle ?? '').trim().replace(/\s+/g, ' ').toLowerCase() !== normFocusJob) {
+          return false
+        }
+        if (focusPlatform && c.platform !== focusPlatform) return false
+        if (
+          focusAccountId &&
+          normalizeAccountId(c.accountId) !== normalizeAccountId(focusAccountId)
+        ) {
+          return false
+        }
+        return true
+      })
     : allUniqueCandidates
   const calMetrics = computeCalibrationMetrics(scopedForCalibration)
   const matchedPromptRecord =
     (normFocusJob
-      ? jobPromptItems.find(
+      ? (focusPlatform
+          ? jobPromptItems.find(
+              (p) =>
+                p.platform === focusPlatform &&
+                normalizeAccountId(p.accountId) === normalizeAccountId(focusAccountId) &&
+                p.jobTitle.trim().replace(/\s+/g, ' ').toLowerCase() === normFocusJob
+            )
+          : undefined) ??
+        jobPromptItems.find(
           (p) =>
             p.platform === 'all' &&
             p.jobTitle.trim().replace(/\s+/g, ' ').toLowerCase() === normFocusJob
@@ -1518,12 +1575,25 @@ export function ReviewWorkbench({
 
             {effectiveBatches.length > 0 && (
               <>
-                {/* Job Filter Dropdown (primary axis: active jobs first + offline history optgroup) */}
+                {/* Job Filter Dropdown (primary axis: active jobs first + offline history optgroup, split per account in multi-account mode) */}
                 <select
                   data-testid="job-title-filter"
                   aria-label="按岗位筛选"
                   value={filters.jobTitle ?? 'all'}
-                  onChange={(e) => setFilters((f) => ({ ...f, jobTitle: e.target.value }))}
+                  onChange={(e) => {
+                    const val = e.target.value
+                    const parsed = parseScopedJobFilterValue(val)
+                    if (parsed) {
+                      setFilters((f) => ({
+                        ...f,
+                        platform: parsed.platform,
+                        accountId: parsed.accountId,
+                        jobTitle: val
+                      }))
+                    } else {
+                      setFilters((f) => ({ ...f, jobTitle: val }))
+                    }
+                  }}
                   className="er-select-pill"
                 >
                   {offlineJobOptions.length > 0 ? (
@@ -1534,16 +1604,19 @@ export function ReviewWorkbench({
                       {activeJobOptions.length > 0 && (
                         <optgroup label={`当前在招岗位 (${activeJobOptions.length})`}>
                           {activeJobOptions.map((opt) => (
-                            <option key={opt.jobTitle} value={opt.jobTitle}>
-                              {opt.jobTitle} ({opt.count})
+                            <option key={opt.value} value={opt.value}>
+                              {opt.label} ({opt.count})
                             </option>
                           ))}
                         </optgroup>
                       )}
                       <optgroup label={`已下架岗位历史 (${offlineJobOptions.length})`}>
                         {offlineJobOptions.map((opt) => (
-                          <option key={opt.jobTitle} value={opt.jobTitle}>
-                            [已下架] {opt.jobTitle} ({opt.count})
+                          <option key={opt.value} value={opt.value}>
+                            {opt.isScoped && opt.platform && opt.accountDisplayName
+                              ? `[已下架 · ${formatPlatformAccountCompact(opt.platform, opt.accountDisplayName)}] ${opt.jobTitle}`
+                              : `[已下架] ${opt.jobTitle}`}{' '}
+                            ({opt.count})
                           </option>
                         ))}
                       </optgroup>
@@ -1551,9 +1624,9 @@ export function ReviewWorkbench({
                   ) : (
                     <>
                       <option value="all">全部岗位 ({scopedUniqueCandidates.length})</option>
-                      {jobOptions.map((opt) => (
-                        <option key={opt.jobTitle} value={opt.jobTitle}>
-                          {opt.jobTitle} ({opt.count})
+                      {scopedJobOptions.map((opt) => (
+                        <option key={opt.value} value={opt.value}>
+                          {opt.label} ({opt.count})
                         </option>
                       ))}
                     </>
@@ -1597,7 +1670,12 @@ export function ReviewWorkbench({
                       seenBatchOptionKeys.add(optKey)
                       return (
                         <option key={optKey} value={batch.batchId}>
-                          {formatBatchOptionLabel(batch)}
+                          {formatBatchOptionLabel(
+                            batch,
+                            undefined,
+                            configuredAccounts,
+                            isPlatformMultiAccount(batch.platform)
+                          )}
                         </option>
                       )
                     })
@@ -2040,15 +2118,22 @@ export function ReviewWorkbench({
                       onClick={() => setFilters((f) => ({ ...f, platform: pid, accountId: 'all' }))}
                       className={`er-seg-btn whitespace-nowrap shrink-0 ${filters.platform === pid ? 'is-active' : ''}`}
                     >
-                      {label}
+                      <span>{label}</span>
+                      {pid !== 'all' && isPlatformMultiAccount(pid) && (
+                        <span
+                          className="er-seg-multi-dot"
+                          title={`${label}已配置多账号`}
+                          aria-hidden="true"
+                        />
+                      )}
                     </button>
                   ))}
                 </div>
 
-                {/* Secondary Account Filter Strip (only when selected platform has >= 2 accounts) */}
-                {multiAccountOptionsForPlatform.length >= 2 && (
+                {/* Secondary Account Filter Strip (Config-driven: visible on BOTH 'all' and single-platform views when multi-account; 0px hidden when single-account) */}
+                {workbenchAccountOptions.length > 0 && (
                   <div
-                    className="er-source-filter-row"
+                    className="er-account-filter-row"
                     role="group"
                     aria-label="按账号筛选候选人"
                     data-testid="review-account-filter"
@@ -2058,21 +2143,46 @@ export function ReviewWorkbench({
                       type="button"
                       data-testid="review-account-filter-all"
                       onClick={() => setFilters((f) => ({ ...f, accountId: 'all' }))}
-                      className={`er-source-filter-btn whitespace-nowrap shrink-0 ${(filters.accountId ?? 'all') === 'all' ? 'is-active' : ''}`}
+                      className={`er-acc-pill ${(filters.accountId ?? 'all') === 'all' ? 'is-active' : ''}`}
                     >
-                      全部
+                      <span>全部</span>
                     </button>
-                    {multiAccountOptionsForPlatform.map((acc) => (
-                      <button
-                        key={acc.accountId}
-                        type="button"
-                        data-testid={`review-account-filter-${acc.accountId}`}
-                        onClick={() => setFilters((f) => ({ ...f, accountId: acc.accountId }))}
-                        className={`er-source-filter-btn whitespace-nowrap shrink-0 ${filters.accountId === acc.accountId ? 'is-active' : ''}`}
-                      >
-                        {acc.label}
-                      </button>
-                    ))}
+                    {workbenchAccountOptions.map((acc) => {
+                      const inAllView = filters.platform === 'all'
+                      const isActivePill =
+                        filters.accountId === acc.slotKey ||
+                        (filters.platform === acc.platform && filters.accountId === acc.accountId)
+                      const dotRoleClass = acc.isLoggedOut
+                        ? 'is-unlogged'
+                        : acc.isDefault
+                          ? `is-primary plat-${acc.platform}`
+                          : `is-secondary plat-${acc.platform}`
+                      return (
+                        <button
+                          key={acc.slotKey}
+                          type="button"
+                          data-testid={`review-account-filter-${inAllView ? acc.slotKey : acc.accountId}`}
+                          data-account-slot-key={acc.slotKey}
+                          onClick={() =>
+                            setFilters((f) => ({
+                              ...f,
+                              platform: acc.platform,
+                              accountId: acc.accountId
+                            }))
+                          }
+                          title={`${acc.fullLabel}${acc.isLoggedOut ? '（未登录）' : `（${acc.count} 人）`}`}
+                          className={`er-acc-pill ${!acc.isDefault ? 'is-secondary' : ''} ${acc.isLoggedOut ? 'is-unlogged' : ''} ${isActivePill ? 'is-active' : ''}`}
+                        >
+                          <span className={`er-acc-pill-dot ${dotRoleClass}`} aria-hidden="true" />
+                          <span>{inAllView ? acc.fullLabel : acc.displayName}</span>
+                          {acc.isLoggedOut ? (
+                            <span className="er-acc-pill-warn">未登录</span>
+                          ) : (
+                            <span className="er-acc-pill-cnt tabular-nums">{acc.count}</span>
+                          )}
+                        </button>
+                      )
+                    })}
                   </div>
                 )}
 
@@ -2261,16 +2371,87 @@ export function ReviewWorkbench({
                 aria-label="按抓取批次分组的候选人列表"
               >
                 {primaryDisplayBatches.length === 0 && collapsedOfflineBatches.length === 0 ? (
-                  <div className="px-4 py-10 text-center text-[12px] leading-relaxed text-text-muted">
-                    <div>当前筛选条件下暂无匹配候选人</div>
-                    <button
-                      type="button"
-                      onClick={resetAllFilters}
-                      className="er-btn er-btn-outline mt-3"
+                  selectedAccountOption ? (
+                    <div
+                      data-testid={
+                        selectedAccountOption.isLoggedOut
+                          ? 'account-empty-logged-out'
+                          : 'account-empty-zero-candidates'
+                      }
+                      className={`er-acc-empty-card ${selectedAccountOption.isLoggedOut ? 'is-warning' : ''}`}
                     >
-                      重置全部筛选
-                    </button>
-                  </div>
+                      <div className="flex items-center gap-1.5 text-[12.5px] font-semibold text-text-primary">
+                        {selectedAccountOption.isLoggedOut && (
+                          <AlertCircle className="h-3.5 w-3.5 shrink-0 text-status-warning" />
+                        )}
+                        <span>
+                          {selectedAccountOption.isLoggedOut
+                            ? `${selectedAccountOption.fullLabel} 尚未登录`
+                            : `${selectedAccountOption.fullLabel} 当前暂无抓取候选人`}
+                        </span>
+                      </div>
+                      <p className="text-[11.5px] leading-relaxed text-text-secondary">
+                        {selectedAccountOption.isLoggedOut
+                          ? `请在桌面端左侧 ${platformShortLabel(selectedAccountOption.platform)} 平台页签切换至「${selectedAccountOption.displayName}」扫码登录后，再同步在招岗位或抓取简历。`
+                          : '该账号槽位已就绪，可先同步在招岗位或发起寻聘抓取。'}
+                      </p>
+                      <div className="flex flex-wrap items-center gap-1.5 pt-1">
+                        {selectedAccountOption.isLoggedOut ? (
+                          onFocusChannelSlot && (
+                            <button
+                              type="button"
+                              data-testid="empty-go-scan-login-btn"
+                              onClick={() =>
+                                onFocusChannelSlot(
+                                  selectedAccountOption.platform,
+                                  selectedAccountOption.accountId
+                                )
+                              }
+                              className="er-btn er-btn-sm er-btn-primary"
+                            >
+                              前往 {selectedAccountOption.fullLabel} 扫码
+                            </button>
+                          )
+                        ) : (
+                          onOpenJobPrompts && (
+                            <button
+                              type="button"
+                              data-testid="empty-sync-account-jobs-btn"
+                              onClick={() =>
+                                onOpenJobPrompts(
+                                  null,
+                                  selectedAccountOption.platform,
+                                  selectedAccountOption.accountId
+                                )
+                              }
+                              className="er-btn er-btn-sm er-btn-primary"
+                            >
+                              同步 {selectedAccountOption.fullLabel} 在招岗
+                            </button>
+                          )
+                        )}
+                        <button
+                          type="button"
+                          data-testid="empty-reset-account-btn"
+                          onClick={() => setFilters((f) => ({ ...f, accountId: 'all' }))}
+                          className="er-btn er-btn-sm er-btn-outline"
+                        >
+                          返回全部账号
+                        </button>
+                      </div>
+                    </div>
+                  ) : (
+                    <div className="px-4 py-10 text-center text-[12px] leading-relaxed text-text-muted">
+                      <div>当前筛选条件下暂无匹配候选人</div>
+                      <button
+                        type="button"
+                        onClick={resetAllFilters}
+                        className="er-btn er-btn-outline mt-3"
+                      >
+                        重置全部筛选
+                      </button>
+                    </div>
+                  )
                 ) : (
                   (() => {
                     const seenBatchRenderKeys = new Set<string>()
@@ -2340,10 +2521,24 @@ export function ReviewWorkbench({
                                 )}
                               </>
                             )}
-                            {filters.platform === 'all' && (
-                              <span className="er-batch-platform">
-                                {platformShortLabel(batch.platform)}
-                              </span>
+                            {(filters.platform === 'all' || isPlatformMultiAccount(batch.platform)) && (
+                              isPlatformMultiAccount(batch.platform) ? (
+                                <AccountAttributionBadge
+                                  platform={batch.platform}
+                                  accountId={batch.accountId}
+                                  accountLabel={batch.accountLabel}
+                                  accountName={batch.accountName}
+                                  accountDisplayName={batch.accountDisplayName}
+                                  configuredAccounts={configuredAccounts}
+                                  multiAccount
+                                  size="xs"
+                                  testId={`batch-header-account-badge-${batch.batchNumber}`}
+                                />
+                              ) : (
+                                <span className="er-batch-platform">
+                                  {platformShortLabel(batch.platform)}
+                                </span>
+                              )
                             )}
                             {!isRunning && <span className="er-batch-job">{batchJobLabel}</span>}
                             <span className="er-batch-count shrink-0 whitespace-nowrap tabular-nums">
@@ -2370,10 +2565,18 @@ export function ReviewWorkbench({
                           <div className="er-batch-group-body">
                             {batch.candidates.map((c) => {
                               const candPlatform = c.platform ?? batch.platform ?? fallbackPlatform
+                              const candAccountId = c.accountId ?? batch.accountId ?? null
+                              const candSelectionKey = toCandidateAccountKey(
+                                candPlatform,
+                                c.uid,
+                                candAccountId
+                              )
                               const entryKey = toBatchEntryKey(batch.batchId, c.uid)
                               const isActive = activeEntryKey === entryKey
                               const canPush = canSelectCandidateForPush(c)
-                              const isChecked = canPush && selectedUids.has(c.uid)
+                              const isChecked =
+                                canPush &&
+                                (selectedUids.has(candSelectionKey) || selectedUids.has(c.uid))
                               const attKind = detectAttachmentFileKind(c)
                               const unrated = isUnratedCandidate(c)
                               const captureTimeLabel = formatCandidateCaptureTime(
@@ -2508,7 +2711,12 @@ export function ReviewWorkbench({
                                           title={getCandidateCheckboxTooltip(c)}
                                           onClick={(e) => {
                                             e.stopPropagation()
-                                            onToggleSelect(c.uid, !isChecked)
+                                            onToggleSelect(
+                                              isPlatformMultiAccount(candPlatform)
+                                                ? candSelectionKey
+                                                : c.uid,
+                                              !isChecked
+                                            )
                                           }}
                                           className={`er-cand-check ${isChecked ? 'is-checked' : ''}`}
                                         >
@@ -2517,19 +2725,23 @@ export function ReviewWorkbench({
                                       )}
                                       <span className="er-cand-name">{c.name}</span>
                                       {(filters.platform === 'all' ||
+                                        isPlatformMultiAccount(candPlatform) ||
                                         hasMultiAccountCandidates ||
                                         Boolean(c.accountLabel) ||
                                         Boolean(c.accountId && c.accountId !== 'default')) && (
-                                        <span
-                                          className="er-cand-platform"
-                                          data-testid="cand-platform-account-badge"
-                                        >
-                                          {formatCandidatePlatformAccountLabel(
-                                            candPlatform,
-                                            c.accountLabel ?? batch.accountLabel,
-                                            c.accountId ?? batch.accountId
-                                          )}
-                                        </span>
+                                        <AccountAttributionBadge
+                                          platform={candPlatform}
+                                          accountId={candAccountId}
+                                          accountLabel={c.accountLabel ?? batch.accountLabel}
+                                          accountName={c.accountName ?? batch.accountName}
+                                          accountDisplayName={
+                                            c.accountDisplayName ?? batch.accountDisplayName
+                                          }
+                                          configuredAccounts={configuredAccounts}
+                                          multiAccount={isPlatformMultiAccount(candPlatform)}
+                                          size="xs"
+                                          testId="cand-platform-account-badge"
+                                        />
                                       )}
                                       {sourcingChannelLabel(c.sourcingChannel) && (
                                         <span
@@ -2746,21 +2958,25 @@ export function ReviewWorkbench({
                   <div className="er-stage-header">
                     <div className="er-stage-identity">
                       <span className="er-stage-name">{activeCandidate.name}</span>
-                      {(hasMultiAccountCandidates ||
+                      {(isPlatformMultiAccount(activePlatform) ||
+                        hasMultiAccountCandidates ||
                         Boolean(activeCandidate.accountLabel) ||
                         Boolean(
                           activeCandidate.accountId && activeCandidate.accountId !== 'default'
                         )) && (
-                        <span
-                          className="er-cand-platform"
-                          data-testid="stage-platform-account-badge"
-                        >
-                          {formatCandidatePlatformAccountLabel(
-                            activePlatform,
-                            activeCandidate.accountLabel ?? activeBatch?.accountLabel,
-                            activeCandidate.accountId ?? activeBatch?.accountId
-                          )}
-                        </span>
+                        <AccountAttributionBadge
+                          platform={activePlatform}
+                          accountId={activeCandidate.accountId ?? activeBatch?.accountId}
+                          accountLabel={activeCandidate.accountLabel ?? activeBatch?.accountLabel}
+                          accountName={activeCandidate.accountName ?? activeBatch?.accountName}
+                          accountDisplayName={
+                            activeCandidate.accountDisplayName ?? activeBatch?.accountDisplayName
+                          }
+                          configuredAccounts={configuredAccounts}
+                          multiAccount={isPlatformMultiAccount(activePlatform)}
+                          size="sm"
+                          testId="stage-platform-account-badge"
+                        />
                       )}
                       {(activeCandidate.batchNumber ?? activeBatch?.batchNumber) && (
                         <span
@@ -3092,7 +3308,17 @@ export function ReviewWorkbench({
                               : undefined
                           }
                           data-push-source-kind={activeManualPushSourceKind ?? undefined}
-                          onClick={() => onOpenPushPreview([activeCandidate.uid])}
+                          onClick={() =>
+                            onOpenPushPreview([
+                              isPlatformMultiAccount(activePlatform)
+                                ? toCandidateAccountKey(
+                                    activePlatform,
+                                    activeCandidate.uid,
+                                    activeCandidate.accountId ?? activeBatch?.accountId
+                                  )
+                                : activeCandidate.uid
+                            ])
+                          }
                           title={
                             activeCandidate.pushState.status === 'failed' &&
                             activeCandidate.pushState.pushMode === 'auto'

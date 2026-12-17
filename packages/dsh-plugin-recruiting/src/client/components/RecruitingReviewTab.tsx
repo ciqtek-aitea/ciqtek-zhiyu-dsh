@@ -8,6 +8,7 @@ import type {
   CalibrationFeedbackItem,
   CandidateDecision,
   CaptureBatchView,
+  ConfiguredAccountsByPlatform,
   DiagnosticReport,
   HistoricalStandardEntry,
   HumanCalibrationVerdict,
@@ -47,7 +48,9 @@ import {
   canSelectCandidateForPush,
   dedupeCandidatesByUid,
   groupCandidatesByRoundForPush,
+  normalizeAccountId,
   platformDisplayLabel,
+  toCandidateAccountKey,
   type DeskThemeMode
 } from '../lib/review-utils.js'
 import type { RecruitingApiClient, SaveJobPromptPayload } from '../types.js'
@@ -67,6 +70,7 @@ export interface RecruitingReviewTabProps {
   accountName?: string
   onOpenZhiyuBatch?: (batchId: string) => void
   onFocusAiChat?: (prefillText?: string) => void
+  onFocusChannelSlot?: (platform: PlatformId, accountId?: string) => void
   onOpenExternalAttachment?: (localPath: string) => void
   headerAction?: ReactNode
 }
@@ -161,6 +165,7 @@ export function RecruitingReviewTab({
   accountName,
   onOpenZhiyuBatch,
   onFocusAiChat,
+  onFocusChannelSlot,
   onOpenExternalAttachment,
   headerAction
 }: RecruitingReviewTabProps) {
@@ -178,6 +183,9 @@ export function RecruitingReviewTab({
   // Unified cross-round candidates + timeline capture batches + sourcing round switcher
   const [candidates, setCandidates] = useState<ReviewCandidate[]>([])
   const [batches, setBatches] = useState<CaptureBatchView[]>([])
+  const [configuredAccounts, setConfiguredAccounts] = useState<ConfiguredAccountsByPlatform | null>(
+    null
+  )
   const [rounds, setRounds] = useState<RoundSummary[]>([])
   const [activeBatchScope, setActiveBatchScope] = useState<string>('all')
   const [activeRoundScope, setActiveRoundScope] = useState<string>('all')
@@ -301,6 +309,9 @@ export function RecruitingReviewTab({
           setCandidates(mapped)
           setRounds(roundList)
           setBatches(batchRes ? batchRes.batches : buildFallbackCaptureBatches(mapped))
+          if (batchRes?.configuredAccounts) {
+            setConfiguredAccounts(batchRes.configuredAccounts)
+          }
           if (batchRes?.zhiyuLastSyncAt) setZhiyuLastSyncAt(batchRes.zhiyuLastSyncAt)
           if (batchRes?.zhiyuDegradedError !== undefined) {
             setZhiyuDegradedError(batchRes.zhiyuDegradedError ?? null)
@@ -359,6 +370,9 @@ export function RecruitingReviewTab({
         setAvailablePromptJobs(payload.availableJobs)
         setHistoricalStandards(payload.historicalStandards ?? [])
         setArchivedPromptJobs(payload.archivedJobs ?? [])
+        if (payload.configuredAccounts) {
+          setConfiguredAccounts(payload.configuredAccounts)
+        }
       }
       if (syncLive) {
         setJobPromptsSyncingLive(true)
@@ -621,16 +635,48 @@ export function RecruitingReviewTab({
     }
   }, [searchQuery, apiClient, demoRound])
 
+  const effectiveBatches = useMemo(() => {
+    if (demoBatches) return demoBatches
+    return batches
+  }, [demoBatches, batches])
+
+  const displayedCandidates = useMemo(() => {
+    if (demoRound) return mapRoundToUnifiedCandidates(demoRound)
+    if (activeRoundScope !== 'all' && scopedRoundCandidates) return scopedRoundCandidates
+    if (effectiveBatches.length > 0) {
+      return dedupeCandidatesByUid(effectiveBatches.flatMap((b) => b.candidates))
+    }
+    return candidates
+  }, [demoRound, activeRoundScope, scopedRoundCandidates, effectiveBatches, candidates])
+
+  const activeCandidateRecord = useMemo(() => {
+    if (!activeCandidateUid) return null
+    if (activeCandidateBatchId) {
+      const batch = effectiveBatches.find((b) => b.batchId === activeCandidateBatchId)
+      const hit = batch?.candidates.find((c) => c.uid === activeCandidateUid)
+      if (hit) return hit
+    }
+    return displayedCandidates.find((c) => c.uid === activeCandidateUid) ?? null
+  }, [activeCandidateUid, activeCandidateBatchId, effectiveBatches, displayedCandidates])
+
+  const activeCandidatePlatform = activeCandidateRecord?.platform
+  const activeCandidateAccountId = activeCandidateRecord?.accountId ?? undefined
+  const activeCandidateDetailCacheKey = activeCandidateUid
+    ? activeCandidatePlatform
+      ? toCandidateAccountKey(activeCandidatePlatform, activeCandidateUid, activeCandidateAccountId)
+      : activeCandidateUid
+    : null
+
   // Always load 100% lossless original resume & cross-round history for the active candidate
   useEffect(() => {
-    if (!activeCandidateUid || !apiClient.getTalentPoolCandidate || demoRound) {
+    if (!activeCandidateUid || !activeCandidateDetailCacheKey || !apiClient.getTalentPoolCandidate || demoRound) {
       setTalentDetail(null)
       setTalentDetailLoading(false)
       setTalentDetailError(null)
       return
     }
 
-    const cached = detailCacheRef.current.get(activeCandidateUid)
+    const cached = detailCacheRef.current.get(activeCandidateDetailCacheKey)
     if (cached) {
       setTalentDetail(cached)
     }
@@ -639,10 +685,13 @@ export function RecruitingReviewTab({
     setTalentDetailLoading(!cached)
     setTalentDetailError(null)
     void apiClient
-      .getTalentPoolCandidate(activeCandidateUid)
+      .getTalentPoolCandidate(activeCandidateUid, {
+        platform: activeCandidatePlatform,
+        accountId: activeCandidateAccountId
+      })
       .then((detail) => {
         if (cancelled) return
-        detailCacheRef.current.set(activeCandidateUid, detail)
+        detailCacheRef.current.set(activeCandidateDetailCacheKey, detail)
         setTalentDetail(detail)
         setTalentDetailError(null)
       })
@@ -660,21 +709,15 @@ export function RecruitingReviewTab({
     return () => {
       cancelled = true
     }
-  }, [activeCandidateUid, apiClient, demoRound, talentDetailRetryNonce])
-
-  const effectiveBatches = useMemo(() => {
-    if (demoBatches) return demoBatches
-    return batches
-  }, [demoBatches, batches])
-
-  const displayedCandidates = useMemo(() => {
-    if (demoRound) return mapRoundToUnifiedCandidates(demoRound)
-    if (activeRoundScope !== 'all' && scopedRoundCandidates) return scopedRoundCandidates
-    if (effectiveBatches.length > 0) {
-      return dedupeCandidatesByUid(effectiveBatches.flatMap((b) => b.candidates))
-    }
-    return candidates
-  }, [demoRound, activeRoundScope, scopedRoundCandidates, effectiveBatches, candidates])
+  }, [
+    activeCandidateUid,
+    activeCandidateDetailCacheKey,
+    activeCandidatePlatform,
+    activeCandidateAccountId,
+    apiClient,
+    demoRound,
+    talentDetailRetryNonce
+  ])
 
   const handleSyncAndRefresh = async () => {
     if (syncing) return
@@ -689,12 +732,15 @@ export function RecruitingReviewTab({
         )
       }
       await refreshUnifiedCandidates()
-      if (activeCandidateUid && apiClient.getTalentPoolCandidate && !demoRound) {
+      if (activeCandidateUid && activeCandidateDetailCacheKey && apiClient.getTalentPoolCandidate && !demoRound) {
         const refreshedDetail = await apiClient
-          .getTalentPoolCandidate(activeCandidateUid)
+          .getTalentPoolCandidate(activeCandidateUid, {
+            platform: activeCandidatePlatform,
+            accountId: activeCandidateAccountId
+          })
           .catch(() => null)
         if (refreshedDetail) {
-          detailCacheRef.current.set(activeCandidateUid, refreshedDetail)
+          detailCacheRef.current.set(activeCandidateDetailCacheKey, refreshedDetail)
           setTalentDetail(refreshedDetail)
         }
       }
@@ -800,38 +846,48 @@ export function RecruitingReviewTab({
       )
       return
     }
-    const targetFromBatch = resolvedBatchId
-      ? effectiveBatches
-          .find((b) => b.batchId === resolvedBatchId)
-          ?.candidates.find((c) => c.uid === uid)
+    const targetBatchObj = resolvedBatchId
+      ? effectiveBatches.find((b) => b.batchId === resolvedBatchId)
       : undefined
+    const targetFromBatch = targetBatchObj?.candidates.find((c) => c.uid === uid)
     const target = targetFromBatch ?? displayedCandidates.find((c) => c.uid === uid)
     const targetRoundId = target?.roundId
+    const targetAccountId = target?.accountId ?? targetBatchObj?.accountId ?? undefined
+    const matchesTargetCand = (c: ReviewCandidate): boolean => {
+      if (c.uid !== uid) return false
+      if (target?.platform && c.platform && c.platform !== target.platform) return false
+      if (targetAccountId && normalizeAccountId(c.accountId) !== normalizeAccountId(targetAccountId)) {
+        return false
+      }
+      return true
+    }
 
     // Optimistic update for responsive editing (works for both round-bound and unassigned live candidates)
-    setCandidates((prev) => prev.map((c) => (c.uid === uid ? { ...c, ...patch } : c)))
+    setCandidates((prev) => prev.map((c) => (matchesTargetCand(c) ? { ...c, ...patch } : c)))
     setBatches((prev) =>
       prev.map((b) =>
         !resolvedBatchId || b.batchId === resolvedBatchId
           ? {
               ...b,
-              candidates: b.candidates.map((c) => (c.uid === uid ? { ...c, ...patch } : c))
+              candidates: b.candidates.map((c) => (matchesTargetCand(c) ? { ...c, ...patch } : c))
             }
           : b
       )
     )
     setScopedRoundCandidates((prev) =>
-      prev ? prev.map((c) => (c.uid === uid ? { ...c, ...patch } : c)) : prev
+      prev ? prev.map((c) => (matchesTargetCand(c) ? { ...c, ...patch } : c)) : prev
     )
 
     if (targetRoundId) {
       await apiClient.updateCandidate(targetRoundId, uid, {
         ...patch,
-        ...(resolvedBatchId ? { batchId: resolvedBatchId } : {})
+        ...(resolvedBatchId ? { batchId: resolvedBatchId } : {}),
+        ...(targetAccountId ? { accountId: targetAccountId } : {})
       })
     } else if (apiClient.calibrateTalentCandidate) {
       await apiClient.calibrateTalentCandidate(uid, {
         ...(target?.platform ? { platform: target.platform } : {}),
+        ...(targetAccountId ? { accountId: targetAccountId } : {}),
         ...patch,
         ...(resolvedBatchId ? { batchId: resolvedBatchId } : {})
       })
@@ -839,6 +895,9 @@ export function RecruitingReviewTab({
       return
     }
     detailCacheRef.current.delete(uid)
+    if (target?.platform) {
+      detailCacheRef.current.delete(toCandidateAccountKey(target.platform, uid, targetAccountId))
+    }
     await refreshUnifiedCandidates({ silent: true })
   }
 
@@ -863,12 +922,16 @@ export function RecruitingReviewTab({
   }
 
   const pushCandidates = useMemo(() => {
-    const uids = new Set(pushOverrideUids ?? [...selectedUids])
+    const keys = new Set(pushOverrideUids ?? [...selectedUids])
     const pool =
       effectiveBatches.length > 0
         ? effectiveBatches.flatMap((b) => b.candidates)
         : displayedCandidates
-    const eligible = pool.filter((c) => uids.has(c.uid) && canSelectCandidateForPush(c))
+    const eligible = pool.filter((c) => {
+      if (!canSelectCandidateForPush(c)) return false
+      const accKey = toCandidateAccountKey(c.platform ?? '', c.uid, c.accountId)
+      return keys.has(accKey) || keys.has(c.uid)
+    })
     return dedupeCandidatesByUid(eligible)
   }, [effectiveBatches, displayedCandidates, pushOverrideUids, selectedUids])
 
@@ -970,21 +1033,31 @@ export function RecruitingReviewTab({
     }))
 
     const selectedPairSet = options?.selectedCandidates
-      ? new Set(options.selectedCandidates.map((item) => `${item.platform}:${item.uid}`))
+      ? new Set(
+          options.selectedCandidates.map((item) =>
+            item.accountId
+              ? toCandidateAccountKey(item.platform, item.uid, item.accountId)
+              : `${item.platform}:${item.uid}`
+          )
+        )
       : null
     const filteredRoundGroups = pushRoundGroups
       .map((group) => ({
         ...group,
         candidates: selectedPairSet
-          ? group.candidates.filter((c) =>
-              selectedPairSet.has(`${c.platform ?? group.platform}:${c.uid}`)
-            )
+          ? group.candidates.filter((c) => {
+              const plat = c.platform ?? group.platform
+              return (
+                selectedPairSet.has(toCandidateAccountKey(plat, c.uid, c.accountId)) ||
+                selectedPairSet.has(`${plat}:${c.uid}`)
+              )
+            })
           : group.candidates
       }))
       .filter((group) => group.candidates.length > 0)
     if (filteredRoundGroups.length === 0) return
 
-    // Group strictly by roundId so cross-job selections NEVER mix candidates into a wrong roundId
+    // Group strictly by (roundId, platform, accountId) so cross-job / cross-account selections NEVER mix
     for (const group of filteredRoundGroups) {
       const groupTitle =
         filteredRoundGroups.length > 1
@@ -993,17 +1066,22 @@ export function RecruitingReviewTab({
             : `${title} · ${group.jobTitle}`
           : title
       const candWithAccount = group.candidates.find(
-        (c) => Boolean(c.accountLabel?.trim()) || (c.accountId && c.accountId !== 'default')
+        (c) =>
+          Boolean(c.accountName?.trim()) ||
+          Boolean(c.accountLabel?.trim()) ||
+          (c.accountId && c.accountId !== 'default')
       )
       const resolvedGroupAccount =
         (candWithAccount
-          ? `${platformDisplayLabel(group.platform)} · ${candWithAccount.accountLabel?.trim() || candWithAccount.accountId}`
+          ? `${platformDisplayLabel(group.platform)} · ${candWithAccount.accountDisplayName?.trim() || candWithAccount.accountName?.trim() || candWithAccount.accountLabel?.trim() || candWithAccount.accountId}`
           : undefined) ||
         accountName?.trim() ||
         undefined
       await apiClient.pushZhiyuBatch({
         roundId: group.roundId,
         platform: group.platform,
+        ...(group.accountId ? { accountId: group.accountId } : {}),
+        ...(group.accountLabel ? { accountLabel: group.accountLabel } : {}),
         candidateUids: group.candidates.map((c) => c.uid),
         reviewerIds,
         ...(reviewerProfiles?.length ? { reviewerProfiles } : {}),
@@ -1046,19 +1124,28 @@ export function RecruitingReviewTab({
 
   const activeAttachmentDownloadUrl = useMemo(() => {
     if (!activeCandidateUid || !apiClient.getTalentPoolAttachmentUrl || demoRound) return null
-    return apiClient.getTalentPoolAttachmentUrl(activeCandidateUid)
-  }, [activeCandidateUid, apiClient, demoRound])
+    return apiClient.getTalentPoolAttachmentUrl(activeCandidateUid, {
+      platform: activeCandidatePlatform,
+      accountId: activeCandidateAccountId
+    })
+  }, [activeCandidateUid, activeCandidatePlatform, activeCandidateAccountId, apiClient, demoRound])
 
   const activeOnlineExportUrl = useMemo(() => {
     if (!activeCandidateUid || !apiClient.getTalentPoolOnlineExportUrl || demoRound) return null
-    return apiClient.getTalentPoolOnlineExportUrl(activeCandidateUid)
-  }, [activeCandidateUid, apiClient, demoRound])
+    return apiClient.getTalentPoolOnlineExportUrl(activeCandidateUid, {
+      platform: activeCandidatePlatform,
+      accountId: activeCandidateAccountId
+    })
+  }, [activeCandidateUid, activeCandidatePlatform, activeCandidateAccountId, apiClient, demoRound])
 
   const handleExportOnlineResume = useCallback(
     async (uid: string, format?: 'pdf' | 'word') => {
       if (!apiClient.exportTalentPoolOnlineResume || demoRound) return null
       const res = await apiClient.exportTalentPoolOnlineResume(uid, { format })
       detailCacheRef.current.delete(uid)
+      if (activeCandidateDetailCacheKey) {
+        detailCacheRef.current.delete(activeCandidateDetailCacheKey)
+      }
       setTalentDetail((prev) =>
         prev && prev.profile.uid === uid
           ? {
@@ -1076,7 +1163,7 @@ export function RecruitingReviewTab({
       setTalentDetailRetryNonce((n) => n + 1)
       return res.onlineResumeExport
     },
-    [apiClient, demoRound]
+    [apiClient, demoRound, activeCandidateDetailCacheKey]
   )
 
   const effectivePromptItems = useMemo(
@@ -1628,6 +1715,8 @@ export function RecruitingReviewTab({
           batches={effectiveBatches}
           defaultPlatform={firstEnabledPlatform}
           disabledPlatforms={disabledPlatforms}
+          configuredAccounts={configuredAccounts}
+          onFocusChannelSlot={onFocusChannelSlot}
           activeBatchScope={activeBatchScope}
           onChangeBatchScope={setActiveBatchScope}
           activeCandidateBatchId={activeCandidateBatchId}
@@ -1650,6 +1739,9 @@ export function RecruitingReviewTab({
           onRetryTalentDetail={() => {
             if (activeCandidateUid) {
               detailCacheRef.current.delete(activeCandidateUid)
+              if (activeCandidateDetailCacheKey) {
+                detailCacheRef.current.delete(activeCandidateDetailCacheKey)
+              }
               setTalentDetailRetryNonce((n) => n + 1)
             }
           }}
@@ -1821,6 +1913,8 @@ export function RecruitingReviewTab({
       <CalibrationDiffDrawer
         open={jobPromptsModalOpen}
         disabledPlatforms={disabledPlatforms}
+        configuredAccounts={configuredAccounts}
+        onFocusChannelSlot={onFocusChannelSlot}
         initialTab={jobPromptsInitialTab}
         initialPlatformFilter={jobPromptsInitialPlatform}
         initialAccountId={jobPromptsInitialAccountId}

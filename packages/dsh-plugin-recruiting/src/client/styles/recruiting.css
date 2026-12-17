@@ -2727,6 +2727,215 @@
   }
 }
 
+/* ==========================================================================
+   Item #369: Multi-Account Attribution Badges & Config-Driven Filter Pills
+   (Strictly binds to existing 4-platform semantic tokens in tokens.css)
+   ========================================================================== */
+.dsh-recruiting-root .er-acc-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 1px 6px;
+  border-radius: 4px;
+  font-size: 10.5px;
+  font-weight: 600;
+  line-height: 1.45;
+  white-space: nowrap;
+  flex-shrink: 0;
+  max-width: 148px;
+  letter-spacing: 0.01em;
+}
+
+.dsh-recruiting-root .er-acc-badge-xs {
+  padding: 0.5px 5px;
+  font-size: 10px;
+}
+
+.dsh-recruiting-root .er-acc-dot {
+  width: 5px;
+  height: 5px;
+  border-radius: 999px;
+  flex-shrink: 0;
+  display: inline-block;
+}
+
+.dsh-recruiting-root .er-acc-badge.is-primary .er-acc-dot {
+  background: currentColor;
+}
+
+.dsh-recruiting-root .er-acc-badge.is-secondary .er-acc-dot {
+  background: transparent;
+  border: 1.4px solid currentColor;
+}
+
+.dsh-recruiting-root .er-acc-badge.is-offline .er-acc-dot {
+  background: transparent;
+  border: 1.4px solid var(--status-warning);
+}
+
+.dsh-recruiting-root .er-acc-badge.plat-boss {
+  color: var(--plat-boss-fg);
+  background: var(--plat-boss-bg);
+  border: 1px solid var(--plat-boss-border);
+}
+
+.dsh-recruiting-root .er-acc-badge.plat-zhilian {
+  color: var(--plat-zhilian-fg);
+  background: var(--plat-zhilian-bg);
+  border: 1px solid var(--plat-zhilian-border);
+}
+
+.dsh-recruiting-root .er-acc-badge.plat-liepin {
+  color: var(--plat-liepin-fg);
+  background: var(--plat-liepin-bg);
+  border: 1px solid var(--plat-liepin-border);
+}
+
+.dsh-recruiting-root .er-acc-badge.plat-51job {
+  color: var(--plat-51job-fg);
+  background: var(--plat-51job-bg);
+  border: 1px solid var(--plat-51job-border);
+}
+
+.dsh-recruiting-root .er-acc-badge.is-secondary {
+  border-style: dashed;
+  background: color-mix(in srgb, currentColor 8%, transparent);
+}
+
+.dsh-recruiting-root .er-acc-badge.is-single {
+  border-style: solid;
+}
+
+.dsh-recruiting-root .er-acc-badge.is-single .er-acc-dot {
+  display: none;
+}
+
+.dsh-recruiting-root .er-seg-multi-dot {
+  width: 4px;
+  height: 4px;
+  border-radius: 999px;
+  background: var(--accent-ai);
+  opacity: 0.85;
+  display: inline-block;
+  margin-left: 3px;
+  flex-shrink: 0;
+}
+
+.dsh-recruiting-root .er-account-filter-row {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  overflow-x: auto;
+  min-height: 26px;
+  padding: 1px 0 2px;
+  scrollbar-width: none;
+}
+
+.dsh-recruiting-root .er-account-filter-row::-webkit-scrollbar {
+  display: none;
+}
+
+.dsh-recruiting-root .er-acc-pill {
+  height: 23px;
+  padding: 0 7px;
+  border-radius: 5px;
+  border: 1px solid var(--border-default);
+  background: var(--bg-elevated);
+  color: var(--text-secondary);
+  font-size: 10.5px;
+  font-weight: 500;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  white-space: nowrap;
+  flex-shrink: 0;
+  cursor: pointer;
+  transition: all 0.12s ease;
+}
+
+.dsh-recruiting-root .er-acc-pill:hover {
+  border-color: var(--border-strong);
+  color: var(--text-primary);
+}
+
+.dsh-recruiting-root .er-acc-pill.is-active {
+  background: var(--accent-ai-soft);
+  border-color: var(--accent-ai-border);
+  color: var(--accent-ai);
+  font-weight: 600;
+}
+
+.dsh-recruiting-root .er-acc-pill.is-secondary {
+  border-style: dashed;
+}
+
+.dsh-recruiting-root .er-acc-pill.is-secondary.is-active {
+  border-style: solid;
+}
+
+.dsh-recruiting-root .er-acc-pill.is-unlogged {
+  border-style: dashed;
+  color: var(--text-muted);
+  background: var(--bg-inset);
+}
+
+.dsh-recruiting-root .er-acc-pill.is-unlogged.is-active {
+  background: var(--status-warning-bg);
+  border-color: var(--status-warning-border);
+  color: var(--status-warning);
+}
+
+.dsh-recruiting-root .er-acc-pill-dot {
+  width: 5px;
+  height: 5px;
+  border-radius: 999px;
+  display: inline-block;
+  flex-shrink: 0;
+}
+
+.dsh-recruiting-root .er-acc-pill-dot.is-primary.plat-boss { background: var(--plat-boss-fg); }
+.dsh-recruiting-root .er-acc-pill-dot.is-primary.plat-zhilian { background: var(--plat-zhilian-fg); }
+.dsh-recruiting-root .er-acc-pill-dot.is-primary.plat-liepin { background: var(--plat-liepin-fg); }
+.dsh-recruiting-root .er-acc-pill-dot.is-primary.plat-51job { background: var(--plat-51job-fg); }
+
+.dsh-recruiting-root .er-acc-pill-dot.is-secondary.plat-boss { border: 1.4px solid var(--plat-boss-fg); }
+.dsh-recruiting-root .er-acc-pill-dot.is-secondary.plat-zhilian { border: 1.4px solid var(--plat-zhilian-fg); }
+.dsh-recruiting-root .er-acc-pill-dot.is-secondary.plat-liepin { border: 1.4px solid var(--plat-liepin-fg); }
+.dsh-recruiting-root .er-acc-pill-dot.is-secondary.plat-51job { border: 1.4px solid var(--plat-51job-fg); }
+
+.dsh-recruiting-root .er-acc-pill-dot.is-unlogged {
+  background: transparent;
+  border: 1.4px solid var(--status-warning);
+}
+
+.dsh-recruiting-root .er-acc-pill-cnt {
+  font-size: 10px;
+  opacity: 0.72;
+}
+
+.dsh-recruiting-root .er-acc-pill-warn {
+  font-size: 9.5px;
+  color: var(--status-warning);
+  font-weight: 600;
+}
+
+.dsh-recruiting-root .er-acc-empty-card {
+  margin: 10px 4px;
+  padding: 14px 12px;
+  border-radius: 8px;
+  border: 1px dashed var(--border-strong);
+  background: var(--bg-elevated);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  text-align: left;
+}
+
+.dsh-recruiting-root .er-acc-empty-card.is-warning {
+  border-color: var(--status-warning-border);
+  background: var(--status-warning-bg);
+}
+
 /* Reduced Motion Accessibility */
 @media (prefers-reduced-motion: reduce) {
   .dsh-recruiting-root .er-workbench,
