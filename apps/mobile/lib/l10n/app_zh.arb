@@ -1236,5 +1236,20 @@
   "aiPhoneAuditTitle": "只读审计与防重轨迹（严格 1 次 · 0 重试）",
   "aiPhonePushedToBeisenBadge": "已自动回读并推送至 @beisen",
   "aiPhoneBotMissingFallback": "未找到 @beisen，已为你转至 @zp 聊天预填跟进内容。",
-  "aiPhoneNoChatBotAvailable": "当前电脑未找到 @beisen 或 @zp，请先在聊天页检查 Bot 列表。"
+  "aiPhoneNoChatBotAvailable": "当前电脑未找到 @beisen 或 @zp，请先在聊天页检查 Bot 列表。",
+  "recruitingZhiyuInterview": "知遇·约面",
+  "recruitingZhiyuReject": "知遇·不合适",
+  "recruitingZhiyuHold": "知遇·待定",
+  "recruitingZhiyuPending": "知遇·待筛",
+  "recruitingZhiyuCardTitle": "知遇业务筛选",
+  "recruitingZhiyuNoNote": "暂未填写评语",
+  "recruitingZhiyuPendingHint": "等待业务面试官在知遇端完成筛选",
+  "recruitingZhiyuRefreshTooltip": "刷新知遇业务筛选结果",
+  "recruitingZhiyuSyncing": "正在同步知遇结果…",
+  "recruitingZhiyuDegradedAuth": "电脑端知遇登录态已过期，已展示本地缓存结果",
+  "recruitingZhiyuDegradedOffline": "知遇网络暂不可达，已展示上次缓存结果",
+  "recruitingZhiyuOpenBatch": "在「知遇」查看原批次",
+  "recruitingOfflineCachedSnapshotToggle": "查看上次缓存快照（只读 · {count} 人）",
+  "recruitingOfflineCachedSnapshotHide": "收起缓存快照",
+  "recruitingOfflineLastSynced": "上次同步：{time}"
 }

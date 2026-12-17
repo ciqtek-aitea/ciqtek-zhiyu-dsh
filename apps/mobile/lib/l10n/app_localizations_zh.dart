@@ -4243,4 +4243,53 @@ class AppLocalizationsZh extends AppLocalizations {
   @override
   String get aiPhoneNoChatBotAvailable =>
       '当前电脑未找到 @beisen 或 @zp，请先在聊天页检查 Bot 列表。';
+
+  @override
+  String get recruitingZhiyuInterview => '知遇·约面';
+
+  @override
+  String get recruitingZhiyuReject => '知遇·不合适';
+
+  @override
+  String get recruitingZhiyuHold => '知遇·待定';
+
+  @override
+  String get recruitingZhiyuPending => '知遇·待筛';
+
+  @override
+  String get recruitingZhiyuCardTitle => '知遇业务筛选';
+
+  @override
+  String get recruitingZhiyuNoNote => '暂未填写评语';
+
+  @override
+  String get recruitingZhiyuPendingHint => '等待业务面试官在知遇端完成筛选';
+
+  @override
+  String get recruitingZhiyuRefreshTooltip => '刷新知遇业务筛选结果';
+
+  @override
+  String get recruitingZhiyuSyncing => '正在同步知遇结果…';
+
+  @override
+  String get recruitingZhiyuDegradedAuth => '电脑端知遇登录态已过期，已展示本地缓存结果';
+
+  @override
+  String get recruitingZhiyuDegradedOffline => '知遇网络暂不可达，已展示上次缓存结果';
+
+  @override
+  String get recruitingZhiyuOpenBatch => '在「知遇」查看原批次';
+
+  @override
+  String recruitingOfflineCachedSnapshotToggle(int count) {
+    return '查看上次缓存快照（只读 · $count 人）';
+  }
+
+  @override
+  String get recruitingOfflineCachedSnapshotHide => '收起缓存快照';
+
+  @override
+  String recruitingOfflineLastSynced(String time) {
+    return '上次同步：$time';
+  }
 }

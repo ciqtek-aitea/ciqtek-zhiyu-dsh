@@ -250,7 +250,15 @@ final recruitingApiProvider = Provider<RecruitingApi?>((ref) {
 });
 
 /// Quick filter chips for Screen 1.
-enum RecruitingQuickFilter { all, uncalibrated, onlyOriginal, agreed, rejected }
+enum RecruitingQuickFilter {
+  all,
+  uncalibrated,
+  onlyOriginal,
+  agreed,
+  rejected,
+  zhiyuInterview,
+  zhiyuReject,
+}
 
 class RecruitingFilter {
   const RecruitingFilter({
@@ -306,6 +314,10 @@ class RecruitingFilter {
         if (c.humanJudgment != HumanJudgmentCategory.suitable) return false;
       case RecruitingQuickFilter.rejected:
         if (c.humanJudgment != HumanJudgmentCategory.unsuitable) return false;
+      case RecruitingQuickFilter.zhiyuInterview:
+        if (c.zhiyuScreening?.aggregatedStatus != 'interview') return false;
+      case RecruitingQuickFilter.zhiyuReject:
+        if (c.zhiyuScreening?.aggregatedStatus != 'reject') return false;
     }
     final needle = q.trim().toLowerCase();
     if (needle.isNotEmpty) {
@@ -345,6 +357,11 @@ class RecruitingBatchesState {
     this.filter = const RecruitingFilter(),
     this.collapsedBatchIds = const {},
     this.reasonDrafts = const {},
+    this.lastSyncedAt,
+    this.zhiyuLastSyncAt,
+    this.zhiyuSyncing = false,
+    this.zhiyuDegradedCode,
+    this.zhiyuDegradedMessage,
   });
 
   final String computerId;
@@ -358,6 +375,11 @@ class RecruitingBatchesState {
   final RecruitingFilter filter;
   final Set<String> collapsedBatchIds;
   final Map<String, ReasonDraft> reasonDrafts;
+  final String? lastSyncedAt;
+  final String? zhiyuLastSyncAt;
+  final bool zhiyuSyncing;
+  final String? zhiyuDegradedCode;
+  final String? zhiyuDegradedMessage;
 
   /// Flattened filtered candidates in batch display order (used for prev/next navigation in detail page).
   List<RecruitingCandidateCard> get filteredCandidates {
@@ -392,6 +414,12 @@ class RecruitingBatchesState {
     RecruitingFilter? filter,
     Set<String>? collapsedBatchIds,
     Map<String, ReasonDraft>? reasonDrafts,
+    String? lastSyncedAt,
+    String? zhiyuLastSyncAt,
+    bool? zhiyuSyncing,
+    String? zhiyuDegradedCode,
+    String? zhiyuDegradedMessage,
+    bool clearZhiyuDegraded = false,
   }) =>
       RecruitingBatchesState(
         computerId: computerId ?? this.computerId,
@@ -405,11 +433,37 @@ class RecruitingBatchesState {
         filter: filter ?? this.filter,
         collapsedBatchIds: collapsedBatchIds ?? this.collapsedBatchIds,
         reasonDrafts: reasonDrafts ?? this.reasonDrafts,
+        lastSyncedAt: lastSyncedAt ?? this.lastSyncedAt,
+        zhiyuLastSyncAt: zhiyuLastSyncAt ?? this.zhiyuLastSyncAt,
+        zhiyuSyncing: zhiyuSyncing ?? this.zhiyuSyncing,
+        zhiyuDegradedCode: clearZhiyuDegraded ? null : (zhiyuDegradedCode ?? this.zhiyuDegradedCode),
+        zhiyuDegradedMessage: clearZhiyuDegraded ? null : (zhiyuDegradedMessage ?? this.zhiyuDegradedMessage),
       );
 }
 
 class RecruitingBatchesNotifier extends Notifier<RecruitingBatchesState> {
   int _generation = 0;
+
+  /// In-memory last snapshot scoped strictly to `(computerId, oneIdSub, sessionEpoch)`.
+  /// Immediately cleared on computer switch, logout, or OneID sessionEpoch change (zero cross-account leak).
+  String _cachedComputerId = '';
+  String _cachedActorSub = '';
+  int _cachedAuthEpoch = -1;
+  List<RecruitingBatch> _cachedBatches = const [];
+  List<String> _cachedJobs = const [];
+  List<RecommendedJobOption> _cachedRecommendedJobOptions = const [];
+  int _cachedUnreviewedCount = 0;
+  String? _cachedSyncedAt;
+  String? _cachedZhiyuLastSyncAt;
+
+  void _clearCachedSnapshot() {
+    _cachedBatches = const [];
+    _cachedJobs = const [];
+    _cachedRecommendedJobOptions = const [];
+    _cachedUnreviewedCount = 0;
+    _cachedSyncedAt = null;
+    _cachedZhiyuLastSyncAt = null;
+  }
 
   @override
   RecruitingBatchesState build() {
@@ -421,13 +475,46 @@ class RecruitingBatchesNotifier extends Notifier<RecruitingBatchesState> {
     _generation++;
     final gen = _generation;
 
-    // Switching active computer or changing OneID auth session/epoch immediately wipes stale
-    // batches, filters, drafts, and stale 401 ONEID_SESSION_REQUIRED errors.
-    if (!authBinding.$1 || api == null) {
+    // Switching active computer or changing OneID account/sessionEpoch immediately purges any cached snapshot.
+    if (activeComputerId != _cachedComputerId ||
+        authBinding.$2 != _cachedActorSub ||
+        authBinding.$3 != _cachedAuthEpoch) {
+      _cachedComputerId = activeComputerId;
+      _cachedActorSub = authBinding.$2;
+      _cachedAuthEpoch = authBinding.$3;
+      _clearCachedSnapshot();
+    }
+
+    if (!authBinding.$1) {
+      _clearCachedSnapshot();
       return RecruitingBatchesState(computerId: activeComputerId);
     }
+
+    if (api == null) {
+      // Paired computer is offline/connecting: preserve same-computer same-epoch in-memory snapshot for read-only view.
+      return RecruitingBatchesState(
+        computerId: activeComputerId,
+        batches: _cachedBatches,
+        jobs: _cachedJobs,
+        recommendedJobOptions: _cachedRecommendedJobOptions,
+        unreviewedCount: _cachedUnreviewedCount,
+        lastSyncedAt: _cachedSyncedAt,
+        zhiyuLastSyncAt: _cachedZhiyuLastSyncAt,
+        loadedOnce: _cachedSyncedAt != null,
+      );
+    }
     scheduleMicrotask(() => _load(api, activeComputerId, gen));
-    return RecruitingBatchesState(computerId: activeComputerId, loading: true);
+    return RecruitingBatchesState(
+      computerId: activeComputerId,
+      batches: _cachedBatches,
+      jobs: _cachedJobs,
+      recommendedJobOptions: _cachedRecommendedJobOptions,
+      unreviewedCount: _cachedUnreviewedCount,
+      lastSyncedAt: _cachedSyncedAt,
+      zhiyuLastSyncAt: _cachedZhiyuLastSyncAt,
+      loading: true,
+      loadedOnce: _cachedSyncedAt != null,
+    );
   }
 
   Future<void> _load(RecruitingApi api, String computerId, int gen) async {
@@ -435,18 +522,35 @@ class RecruitingBatchesNotifier extends Notifier<RecruitingBatchesState> {
     try {
       final res = await api.listBatches();
       if (!ref.mounted || gen != _generation) return;
+      final nowIso = DateTime.now().toIso8601String();
+      _cachedBatches = res.batches;
+      _cachedJobs = res.jobs;
+      _cachedRecommendedJobOptions = res.recommendedJobOptions;
+      _cachedUnreviewedCount = res.unreviewedCount;
+      _cachedSyncedAt = nowIso;
+      _cachedZhiyuLastSyncAt = res.zhiyuLastSyncAt ?? _cachedZhiyuLastSyncAt;
       state = state.copyWith(
         computerId: computerId,
         batches: res.batches,
         jobs: res.jobs,
         recommendedJobOptions: res.recommendedJobOptions,
         unreviewedCount: res.unreviewedCount,
+        lastSyncedAt: nowIso,
+        zhiyuLastSyncAt: res.zhiyuLastSyncAt,
+        zhiyuDegradedCode: res.zhiyuDegradedCode,
+        zhiyuDegradedMessage: res.zhiyuDegradedMessage,
+        clearZhiyuDegraded: res.zhiyuDegradedCode == null,
         loading: false,
         loadedOnce: true,
         clearError: true,
       );
     } on RecruitingApiException catch (e) {
       if (!ref.mounted || gen != _generation) return;
+      if (e.kind == RecruitingErrorKind.oneIdSessionRequired ||
+          e.kind == RecruitingErrorKind.deviceUnauthorized ||
+          e.kind == RecruitingErrorKind.forbidden) {
+        _clearCachedSnapshot();
+      }
       state = state.copyWith(
         computerId: computerId,
         loading: false,
@@ -461,6 +565,53 @@ class RecruitingBatchesNotifier extends Notifier<RecruitingBatchesState> {
         loadedOnce: true,
         error: RecruitingApiException(kind: RecruitingErrorKind.other, message: '$e'),
       );
+    }
+  }
+
+  Future<ZhiyuSyncResultsResponse?> syncZhiyuResults({
+    bool force = true,
+    String? jobTitle,
+    List<String>? batchIds,
+  }) async {
+    final api = ref.read(recruitingApiProvider);
+    if (api == null) return null;
+    final computerId = ref.read(computersProvider).value?.activeId ?? '';
+    state = state.copyWith(zhiyuSyncing: true);
+    try {
+      final res = await api.syncZhiyuResults(
+        force: force,
+        jobTitle: jobTitle,
+        batchIds: batchIds,
+      );
+      if (!ref.mounted) return res;
+      if (res.unsupported) {
+        state = state.copyWith(zhiyuSyncing: false);
+        return res;
+      }
+      state = state.copyWith(
+        zhiyuSyncing: false,
+        zhiyuLastSyncAt: res.lastSyncAt ?? state.zhiyuLastSyncAt,
+        zhiyuDegradedCode: res.degraded ? res.degradedCode : null,
+        zhiyuDegradedMessage: res.degraded ? res.degradedMessage : null,
+        clearZhiyuDegraded: !res.degraded,
+      );
+      if (!res.degraded) {
+        _generation++;
+        await _load(api, computerId, _generation);
+      }
+      return res;
+    } on RecruitingApiException catch (e) {
+      if (!ref.mounted) return null;
+      state = state.copyWith(
+        zhiyuSyncing: false,
+        zhiyuDegradedCode: e.code.isEmpty ? 'ZHIYU_NETWORK_ERROR' : e.code,
+        zhiyuDegradedMessage: e.message,
+      );
+      return null;
+    } catch (_) {
+      if (!ref.mounted) return null;
+      state = state.copyWith(zhiyuSyncing: false);
+      return null;
     }
   }
 

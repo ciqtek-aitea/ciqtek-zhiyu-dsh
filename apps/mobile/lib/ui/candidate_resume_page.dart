@@ -159,11 +159,12 @@ class _CandidateResumePageState extends ConsumerState<CandidateResumePage> {
     final fromList = listState.findCandidate(_uid);
     final fromDetail = _detail?.candidate;
     if (fromDetail != null && fromList != null) {
-      // Keep latest human calibration / push state synced from provider.
+      // Keep latest human calibration / push / Zhiyu screening state synced from provider.
       return fromDetail.copyWith(
         humanVerdict: fromList.humanVerdict,
         calibrationNote: fromList.calibrationNote,
         pushState: fromList.pushState,
+        zhiyuScreening: fromList.zhiyuScreening ?? fromDetail.zhiyuScreening,
         decision: fromList.decision,
       );
     }
@@ -617,6 +618,34 @@ class _CandidateResumePageState extends ConsumerState<CandidateResumePage> {
                             onTapCitation: _jumpToCitation,
                           ),
                           const SizedBox(height: 12),
+
+                          // Compact Zhiyu Business Screening Result Card (read-only, strictly NO JD editor)
+                          if (cand.pushState.isSucceeded || cand.zhiyuScreening != null) ...[
+                            _ZhiyuScreeningResultCard(
+                              candidate: cand,
+                              syncing: listState.zhiyuSyncing,
+                              degradedCode: listState.zhiyuDegradedCode,
+                              onRefresh: () {
+                                final bid = cand.zhiyuScreening?.batchId ?? cand.pushState.batchId ?? '';
+                                unawaited(
+                                  ref.read(recruitingBatchesProvider.notifier).syncZhiyuResults(
+                                        force: true,
+                                        batchIds: bid.isNotEmpty ? [bid] : null,
+                                      ),
+                                );
+                              },
+                              onOpenBatch: () {
+                                final bid = cand.zhiyuScreening?.batchId ?? cand.pushState.batchId ?? '';
+                                if (bid.isNotEmpty) {
+                                  ref.read(zhiyuTargetBatchProvider.notifier).openBatch(bid);
+                                } else {
+                                  ref.read(recruitingSegmentProvider.notifier).select(RecruitingSegment.zhiyu);
+                                }
+                                Navigator.of(context).popUntil((r) => r.isFirst);
+                              },
+                            ),
+                            const SizedBox(height: 12),
+                          ],
 
                           // Full Structured Online Resume (or plain text graceful degradation)
                           if (_loadingDetail && _detail == null)
@@ -1098,6 +1127,227 @@ class _AiConclusionCard extends StatelessWidget {
               ),
             ),
           ],
+        ],
+      ),
+    );
+  }
+}
+
+class _ZhiyuScreeningResultCard extends StatelessWidget {
+  const _ZhiyuScreeningResultCard({
+    required this.candidate,
+    required this.syncing,
+    required this.degradedCode,
+    required this.onRefresh,
+    required this.onOpenBatch,
+  });
+
+  final RecruitingCandidateCard candidate;
+  final bool syncing;
+  final String? degradedCode;
+  final VoidCallback onRefresh;
+  final VoidCallback onOpenBatch;
+
+  String _formatTime(String? iso) {
+    if (iso == null || iso.trim().isEmpty) return '';
+    final dt = DateTime.tryParse(iso)?.toLocal();
+    if (dt == null) return '';
+    final m = dt.month.toString().padLeft(2, '0');
+    final d = dt.day.toString().padLeft(2, '0');
+    final h = dt.hour.toString().padLeft(2, '0');
+    final min = dt.minute.toString().padLeft(2, '0');
+    return '$m-$d $h:$min';
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final l = AppLocalizations.of(context);
+    final cs = Theme.of(context).colorScheme;
+    final snap = candidate.zhiyuScreening;
+    final status = snap?.aggregatedStatus ?? 'pending';
+    final (bg, fg, statusLabel) = zhiyuScreeningBadgeStyle(context, status);
+    final reviewers = snap?.reviewers ?? const <ZhiyuReviewerFeedback>[];
+
+    return Card(
+      key: const Key('zhiyu_screening_result_card'),
+      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(kRadius)),
+      child: Padding(
+        padding: const EdgeInsets.fromLTRB(14, 10, 10, 12),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Row(
+              children: [
+                Expanded(
+                  child: Row(
+                    children: [
+                      Flexible(
+                        child: Text(
+                          l.recruitingZhiyuCardTitle,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: TextStyle(fontSize: 13.5, fontWeight: FontWeight.w600, color: cs.onSurface),
+                        ),
+                      ),
+                      const SizedBox(width: 8),
+                      Flexible(
+                        flex: 0,
+                        child: Container(
+                          padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 2),
+                          decoration: BoxDecoration(color: bg, borderRadius: BorderRadius.circular(6)),
+                          child: Text(
+                            statusLabel,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: TextStyle(fontSize: 11, fontWeight: FontWeight.w600, color: fg),
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+                SizedBox(
+                  width: 44,
+                  height: 44,
+                  child: IconButton(
+                    key: const Key('zhiyu_card_refresh_btn'),
+                    tooltip: l.recruitingZhiyuRefreshTooltip,
+                    onPressed: syncing ? null : onRefresh,
+                    icon: syncing
+                        ? const SizedBox(width: 16, height: 16, child: CircularProgressIndicator(strokeWidth: 2))
+                        : Icon(Icons.refresh_rounded, size: 19, color: cs.onSurfaceVariant),
+                  ),
+                ),
+              ],
+            ),
+            if (degradedCode != null && degradedCode!.isNotEmpty) ...[
+              Container(
+                margin: const EdgeInsets.only(bottom: 8, right: 4),
+                padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+                decoration: BoxDecoration(
+                  color: Theme.of(context).brightness == Brightness.dark
+                      ? const Color(0x24FBBF24)
+                      : const Color(0x1AB45309),
+                  borderRadius: BorderRadius.circular(8),
+                ),
+                child: Text(
+                  degradedCode == 'ZHIYU_AUTH_REQUIRED'
+                      ? l.recruitingZhiyuDegradedAuth
+                      : l.recruitingZhiyuDegradedOffline,
+                  style: TextStyle(
+                    fontSize: 11.5,
+                    color: Theme.of(context).brightness == Brightness.dark
+                        ? const Color(0xFFFBBF24)
+                        : const Color(0xFFB45309),
+                  ),
+                ),
+              ),
+            ],
+            if (reviewers.isEmpty)
+              Padding(
+                padding: const EdgeInsets.only(right: 4, bottom: 4),
+                child: Text(
+                  (snap?.primaryNote ?? '').isNotEmpty
+                      ? snap!.primaryNote!
+                      : (status == 'pending' ? l.recruitingZhiyuPendingHint : l.recruitingZhiyuNoNote),
+                  style: TextStyle(fontSize: 12.5, color: cs.onSurfaceVariant, height: 1.45),
+                ),
+              )
+            else
+              Column(
+                children: [
+                  for (var i = 0; i < reviewers.length; i++) ...[
+                    if (i > 0) Divider(height: 14, color: cs.outlineVariant.withValues(alpha: 0.5)),
+                    _buildReviewerRow(context, reviewers[i], l, cs),
+                  ],
+                ],
+              ),
+            const SizedBox(height: 8),
+            Align(
+              alignment: Alignment.centerLeft,
+              child: TextButton.icon(
+                key: const Key('zhiyu_card_open_batch_btn'),
+                style: TextButton.styleFrom(
+                  padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+                  minimumSize: const Size(44, 36),
+                  tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                ),
+                onPressed: onOpenBatch,
+                icon: const Icon(Icons.open_in_new_rounded, size: 14),
+                label: Text(
+                  l.recruitingZhiyuOpenBatch,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: const TextStyle(fontSize: 12.5, fontWeight: FontWeight.w600),
+                ),
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _buildReviewerRow(
+    BuildContext context,
+    ZhiyuReviewerFeedback rev,
+    AppLocalizations l,
+    ColorScheme cs,
+  ) {
+    final (rBg, rFg, rLabel) = zhiyuScreeningBadgeStyle(context, rev.status);
+    final timeStr = _formatTime(rev.updatedAt);
+    final noteText = (rev.note ?? '').trim();
+    return Padding(
+      padding: const EdgeInsets.only(right: 4),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              Flexible(
+                child: Text(
+                  rev.reviewerName,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(fontSize: 12.5, fontWeight: FontWeight.w600, color: cs.onSurface),
+                ),
+              ),
+              const SizedBox(width: 6),
+              Flexible(
+                flex: 0,
+                child: Container(
+                  padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 1.5),
+                  decoration: BoxDecoration(color: rBg, borderRadius: BorderRadius.circular(5)),
+                  child: Text(
+                    rLabel,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(fontSize: 10.5, fontWeight: FontWeight.w600, color: rFg),
+                  ),
+                ),
+              ),
+              const Spacer(),
+              if (timeStr.isNotEmpty)
+                Text(
+                  timeStr,
+                  maxLines: 1,
+                  style: TextStyle(
+                    fontSize: 11,
+                    color: cs.onSurfaceVariant,
+                    fontFeatures: const [FontFeature.tabularFigures()],
+                  ),
+                ),
+            ],
+          ),
+          const SizedBox(height: 4),
+          Text(
+            noteText.isNotEmpty ? noteText : l.recruitingZhiyuNoNote,
+            style: TextStyle(
+              fontSize: 12.5,
+              color: noteText.isNotEmpty ? cs.onSurface : cs.onSurfaceVariant,
+              height: 1.45,
+            ),
+          ),
         ],
       ),
     );

@@ -543,6 +543,35 @@ class RecruitingApi {
         return ZhiyuPushResult.parse(okMap, fallbackRequestId: req.requestId);
       });
 
+  /// 9b. `POST /__dsh_bots/recruiting/zhiyu/sync-results` (read-only Zhiyu feedback pull; graceful 404 fallback for legacy desktop)
+  Future<ZhiyuSyncResultsResponse> syncZhiyuResults({
+    bool force = true,
+    String? jobTitle,
+    List<String>? batchIds,
+  }) =>
+      _withOneIdRetry((headers) async {
+        try {
+          final body = <String, Object?>{
+            'force': force,
+            if (jobTitle != null && jobTitle.trim().isNotEmpty) 'jobTitle': jobTitle.trim(),
+            if (batchIds != null && batchIds.isNotEmpty) 'batchIds': batchIds,
+          };
+          final raw = await api.post(
+            '$_prefix/zhiyu/sync-results',
+            body,
+            timeout: const Duration(seconds: 30),
+            extraHeaders: headers,
+          );
+          final okMap = await _assertJsonOk(raw);
+          return ZhiyuSyncResultsResponse.parse(okMap);
+        } on RecruitingApiException catch (e) {
+          if (e.kind == RecruitingErrorKind.notFound || e.status == 404) {
+            return const ZhiyuSyncResultsResponse(unsupported: true);
+          }
+          rethrow;
+        }
+      });
+
   // ==========================================================================
   // Item #347: Beisen AI Phone Read-Only & Idempotent Readback Routes ONLY
   // (ZERO mobile execute/dial/preview/continue/cancel calls!)

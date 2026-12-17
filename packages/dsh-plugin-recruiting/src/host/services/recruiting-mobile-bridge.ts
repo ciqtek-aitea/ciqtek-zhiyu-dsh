@@ -22,15 +22,25 @@ import type { CaptureBatchStore } from './capture-batch-store.js'
 import type { ConfigStore } from './config-store.js'
 import { JobPromptStore, normalizeJobTitleForMatch } from './job-prompt-store.js'
 import type { TalentPoolStore } from './talent-pool-store.js'
-import { beisenPhoneReadbackBodySchema } from '../../shared/schemas.js'
+import {
+  beisenPhoneReadbackBodySchema,
+  zhiyuSyncResultsInputSchema
+} from '../../shared/schemas.js'
 import type { BeisenMavensPhoneService } from './beisen-mavens-phone-service.js'
 import type { BeisenPhoneAutoPoller } from './beisen-phone-poller.js'
 import { ZhiyuClientError, type ZhiyuClient } from './zhiyu-client.js'
+import { ZhiyuFeedbackSyncService } from './zhiyu-feedback-sync-service.js'
 import { ZhiyuPushService } from './zhiyu-push-service.js'
 
 const MAX_JSON_BODY_BYTES = 1024 * 1024 // 1MB
 const BRIDGE_VERSION = 1 as const
-const BRIDGE_FEATURES = ['calibration', 'zhiyu_push', 'pdf_stream', 'beisen_phone_readback'] as const
+const BRIDGE_FEATURES = [
+  'calibration',
+  'zhiyu_push',
+  'pdf_stream',
+  'beisen_phone_readback',
+  'zhiyu_feedback'
+] as const
 
 export interface RecruitingMobileBridgeDescriptor {
   version: 1
@@ -42,7 +52,12 @@ export interface RecruitingMobileBridgeDescriptor {
 
 export interface MobileCalibrationAuditEntry {
   ts: string
-  action: 'calibration_talent_pool' | 'calibration_round' | 'zhiyu_push' | 'beisen_phone_readback'
+  action:
+    | 'calibration_talent_pool'
+    | 'calibration_round'
+    | 'zhiyu_push'
+    | 'beisen_phone_readback'
+    | 'zhiyu_feedback_sync'
   deviceId: string | null
   actorSub: string | null
   uid: string | null
@@ -58,6 +73,7 @@ export interface RecruitingMobileBridgeOptions {
   captureBatchStore: CaptureBatchStore
   zhiyuClient: ZhiyuClient
   zhiyuPushService?: ZhiyuPushService
+  zhiyuFeedbackSyncService?: ZhiyuFeedbackSyncService
   jobPromptStore?: JobPromptStore
   beisenMavensPhoneService?: BeisenMavensPhoneService
   beisenPhonePoller?: BeisenPhoneAutoPoller
@@ -166,6 +182,7 @@ export class RecruitingMobileBridge {
   private readonly captureBatchStore: CaptureBatchStore
   private readonly zhiyuClient: ZhiyuClient
   private readonly zhiyuPushService: ZhiyuPushService
+  private readonly zhiyuFeedbackSyncService: ZhiyuFeedbackSyncService
   private readonly jobPromptStore: JobPromptStore
   private readonly beisenMavensPhoneService?: BeisenMavensPhoneService
   private readonly beisenPhonePoller?: BeisenPhoneAutoPoller
@@ -193,6 +210,13 @@ export class RecruitingMobileBridge {
         configStore: options.configStore,
         talentPoolStore: options.talentPoolStore,
         captureBatchStore: options.captureBatchStore,
+        zhiyuClient: options.zhiyuClient
+      })
+    this.zhiyuFeedbackSyncService =
+      options.zhiyuFeedbackSyncService ??
+      new ZhiyuFeedbackSyncService({
+        configStore: options.configStore,
+        talentPoolStore: options.talentPoolStore,
         zhiyuClient: options.zhiyuClient
       })
     this.jobPromptStore = options.jobPromptStore ?? new JobPromptStore({ configStore: options.configStore })
@@ -420,7 +444,8 @@ export class RecruitingMobileBridge {
       // Route 2: GET /recruiting-mobile/batches
       if (method === 'GET' && cleanPath === '/recruiting-mobile/batches') {
         const list = await this.captureBatchStore.listCaptureBatches()
-        const projected = filterAndProjectCaptureBatches(list, query, {
+        const enriched = await this.zhiyuFeedbackSyncService.enrichCaptureBatches(list)
+        const projected = filterAndProjectCaptureBatches(enriched, query, {
           stripRawResumeText: true
         })
         const recommendedJobOptions = await this.buildRecommendedJobOptions(projected.jobs)
@@ -472,7 +497,8 @@ export class RecruitingMobileBridge {
           onlyWithAttachment:
             query.onlyWithAttachment === '1' || query.onlyWithAttachment === 'true'
         })
-        writeHttpResponseLike(res, jsonOk({ ok: true, data: list }))
+        const enriched = await this.zhiyuFeedbackSyncService.enrichTalentPoolList(list)
+        writeHttpResponseLike(res, jsonOk({ ok: true, data: enriched }))
         return
       }
 
@@ -594,7 +620,8 @@ export class RecruitingMobileBridge {
           )
           return
         }
-        writeHttpResponseLike(res, jsonOk({ ok: true, data: detail }))
+        const enrichedDetail = await this.zhiyuFeedbackSyncService.enrichTalentPoolDetail(detail)
+        writeHttpResponseLike(res, jsonOk({ ok: true, data: enrichedDetail }))
         return
       }
 
@@ -742,6 +769,48 @@ export class RecruitingMobileBridge {
             actorSub,
             uid: rawUids,
             roundId: rawRoundId,
+            resultCode: extractResponseErrorCode(mapped),
+            batchId: null
+          })
+          writeHttpResponseLike(res, mapped)
+        }
+        return
+      }
+
+      // Route 8c: POST /recruiting-mobile/zhiyu/sync-results (STRICTLY read-only pull; 401/403/network degraded in HTTP 200!)
+      if (method === 'POST' && cleanPath === '/recruiting-mobile/zhiyu/sync-results') {
+        const rawBody = await this.parseJsonBodyOrRespondError(req, res)
+        if (rawBody === PARSE_FAILED) return
+        try {
+          const parsed = zhiyuSyncResultsInputSchema.parse(rawBody ?? {})
+          const result = await this.zhiyuFeedbackSyncService.syncResults({
+            force: parsed.force ?? true,
+            jobTitle: parsed.jobTitle,
+            batchIds: parsed.batchIds,
+            maxBatches: parsed.maxBatches
+          })
+          await this.appendAuditEntry({
+            ts: new Date().toISOString(),
+            action: 'zhiyu_feedback_sync',
+            deviceId,
+            actorSub,
+            uid: null,
+            roundId: null,
+            resultCode: result.degraded ? (result.degradedError?.code ?? 'DEGRADED') : 'ok',
+            batchId: parsed.batchIds?.[0] ?? null
+          })
+          // Always return HTTP 200 for business-layer Zhiyu 401/403/network degradation so mobile
+          // never confuses Zhiyu auth expiry with device pairing revocation.
+          writeHttpResponseLike(res, jsonOk({ ok: true, data: result }))
+        } catch (err) {
+          const mapped = mapErrorToResponse(err)
+          await this.appendAuditEntry({
+            ts: new Date().toISOString(),
+            action: 'zhiyu_feedback_sync',
+            deviceId,
+            actorSub,
+            uid: null,
+            roundId: null,
             resultCode: extractResponseErrorCode(mapped),
             batchId: null
           })

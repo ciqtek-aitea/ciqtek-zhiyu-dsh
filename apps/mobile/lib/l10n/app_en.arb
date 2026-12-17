@@ -3070,5 +3070,34 @@
   "aiPhoneAuditTitle": "Read-only Audit Trail (1 dial max · 0 retries)",
   "aiPhonePushedToBeisenBadge": "Auto-pushed to @beisen",
   "aiPhoneBotMissingFallback": "@beisen is not configured on this computer; opened @zp instead.",
-  "aiPhoneNoChatBotAvailable": "No @beisen or @zp bot found on this computer."
+  "aiPhoneNoChatBotAvailable": "No @beisen or @zp bot found on this computer.",
+  "recruitingZhiyuInterview": "Zhiyu · Interview",
+  "recruitingZhiyuReject": "Zhiyu · Reject",
+  "recruitingZhiyuHold": "Zhiyu · Hold",
+  "recruitingZhiyuPending": "Zhiyu · Pending",
+  "recruitingZhiyuCardTitle": "Zhiyu Business Screening",
+  "recruitingZhiyuNoNote": "No reviewer comment",
+  "recruitingZhiyuPendingHint": "Waiting for hiring manager review in Zhiyu",
+  "recruitingZhiyuRefreshTooltip": "Refresh Zhiyu screening results",
+  "recruitingZhiyuSyncing": "Syncing Zhiyu results…",
+  "recruitingZhiyuDegradedAuth": "Desktop Zhiyu login expired; showing cached results",
+  "recruitingZhiyuDegradedOffline": "Zhiyu unreachable; showing cached results",
+  "recruitingZhiyuOpenBatch": "Open batch in Zhiyu",
+  "recruitingOfflineCachedSnapshotToggle": "View last cached snapshot (read-only · {count})",
+  "@recruitingOfflineCachedSnapshotToggle": {
+    "placeholders": {
+      "count": {
+        "type": "int"
+      }
+    }
+  },
+  "recruitingOfflineCachedSnapshotHide": "Hide cached snapshot",
+  "recruitingOfflineLastSynced": "Last synced: {time}",
+  "@recruitingOfflineLastSynced": {
+    "placeholders": {
+      "time": {
+        "type": "String"
+      }
+    }
+  }
 }

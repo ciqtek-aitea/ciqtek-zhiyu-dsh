@@ -27,6 +27,7 @@ class RecruitingBatchesView extends ConsumerStatefulWidget {
 class _RecruitingBatchesViewState extends ConsumerState<RecruitingBatchesView> {
   final TextEditingController _searchCtrl = TextEditingController();
   final ScrollController _scrollCtrl = ScrollController();
+  bool _offlineSnapshotExpanded = false;
 
   @override
   void dispose() {
@@ -83,6 +84,7 @@ class _RecruitingBatchesViewState extends ConsumerState<RecruitingBatchesView> {
     }
 
     // Priority Edge State 2: HR Computer Offline / Connecting error -> Primary CTA switches to 24x7 Zhiyu!
+    // When same-computer same-OneID-epoch cached snapshot exists, allow expanding a read-only cached view below.
     final isOffline = (conn.hasError && !conn.isLoading) ||
         (!conn.isLoading && conn.value == null) ||
         err?.kind == RecruitingErrorKind.unreachable;
@@ -91,18 +93,61 @@ class _RecruitingBatchesViewState extends ConsumerState<RecruitingBatchesView> {
       final isDark = Theme.of(context).brightness == Brightness.dark;
       final warnBg = isDark ? const Color(0x26F5A524) : const Color(0xFFFEF4E2);
       final warnFg = isDark ? const Color(0xFFF5A524) : const Color(0xFFC97A0A);
+      final cachedCount = state.batches.fold<int>(0, (sum, b) => sum + b.candidates.length);
+      final syncedLabel = _formatShortSyncTime(state.zhiyuLastSyncAt ?? state.lastSyncedAt);
       return _StateCardScroll(
         icon: Icons.desktop_access_disabled_rounded,
         iconBg: warnBg,
         iconFg: warnFg,
         title: l.recruitingOfflineTitle(compName),
-        body: l.recruitingOfflineBody,
+        body: syncedLabel != null
+            ? '${l.recruitingOfflineBody}\n${l.recruitingOfflineLastSynced(syncedLabel)}'
+            : l.recruitingOfflineBody,
         primaryLabel: l.recruitingOfflineGoZhiyuCta,
         onPrimary: () => ref.read(recruitingSegmentProvider.notifier).select(RecruitingSegment.zhiyu),
         secondaryLeftLabel: l.recruitingReconnect,
         onSecondaryLeft: () => unawaited(ref.read(connectionProvider.notifier).reconnect()),
         secondaryRightLabel: l.recruitingSwitchComputer,
         onSecondaryRight: () => openComputers(context),
+        footer: cachedCount > 0
+            ? Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  const SizedBox(height: 12),
+                  OutlinedButton.icon(
+                    key: const Key('offline_cached_snapshot_toggle'),
+                    onPressed: () => setState(() => _offlineSnapshotExpanded = !_offlineSnapshotExpanded),
+                    icon: Icon(
+                      _offlineSnapshotExpanded ? Icons.expand_less_rounded : Icons.expand_more_rounded,
+                      size: 18,
+                    ),
+                    label: Text(
+                      _offlineSnapshotExpanded
+                          ? l.recruitingOfflineCachedSnapshotHide
+                          : l.recruitingOfflineCachedSnapshotToggle(cachedCount),
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                    ),
+                  ),
+                  if (_offlineSnapshotExpanded) ...[
+                    const SizedBox(height: 10),
+                    for (final batch in state.batches)
+                      if (batch.candidates.isNotEmpty)
+                        Padding(
+                          padding: const EdgeInsets.only(bottom: 10),
+                          child: _BatchGroupSection(
+                            batch: batch,
+                            items: batch.candidates,
+                            collapsed: false,
+                            zh: zh,
+                            onToggle: () {},
+                            onOpenCandidate: (cand) => _openDetail(context, cand),
+                          ),
+                        ),
+                  ],
+                ],
+              )
+            : null,
       );
     }
 
@@ -221,6 +266,17 @@ class _RecruitingBatchesViewState extends ConsumerState<RecruitingBatchesView> {
         ),
       ),
     );
+  }
+
+  String? _formatShortSyncTime(String? iso) {
+    if (iso == null || iso.trim().isEmpty) return null;
+    final dt = DateTime.tryParse(iso)?.toLocal();
+    if (dt == null) return null;
+    final m = dt.month.toString().padLeft(2, '0');
+    final d = dt.day.toString().padLeft(2, '0');
+    final h = dt.hour.toString().padLeft(2, '0');
+    final min = dt.minute.toString().padLeft(2, '0');
+    return '$m-$d $h:$min';
   }
 }
 
@@ -364,6 +420,28 @@ class _FilterHeader extends StatelessWidget {
                     quick: filter.quick == RecruitingQuickFilter.rejected
                         ? RecruitingQuickFilter.all
                         : RecruitingQuickFilter.rejected,
+                  )),
+                ),
+                const SizedBox(width: 6),
+                _FilterPill(
+                  key: const Key('filter_chip_zhiyu_interview'),
+                  label: l.recruitingZhiyuInterview,
+                  active: filter.quick == RecruitingQuickFilter.zhiyuInterview,
+                  onTap: () => onChanged(filter.copyWith(
+                    quick: filter.quick == RecruitingQuickFilter.zhiyuInterview
+                        ? RecruitingQuickFilter.all
+                        : RecruitingQuickFilter.zhiyuInterview,
+                  )),
+                ),
+                const SizedBox(width: 6),
+                _FilterPill(
+                  key: const Key('filter_chip_zhiyu_reject'),
+                  label: l.recruitingZhiyuReject,
+                  active: filter.quick == RecruitingQuickFilter.zhiyuReject,
+                  onTap: () => onChanged(filter.copyWith(
+                    quick: filter.quick == RecruitingQuickFilter.zhiyuReject
+                        ? RecruitingQuickFilter.all
+                        : RecruitingQuickFilter.zhiyuReject,
                   )),
                 ),
                 _ChipDivider(color: cs.outlineVariant),
@@ -607,7 +685,10 @@ class _CandidateListRow extends StatelessWidget {
                   ),
                 ),
                 const SizedBox(width: 6),
-                RecruitingStatusBadge(candidate: candidate),
+                Flexible(
+                  flex: 0,
+                  child: RecruitingStatusBadge(candidate: candidate),
+                ),
               ],
             ),
             const SizedBox(height: 5),
@@ -776,6 +857,7 @@ class RecruitingStatusBadge extends StatelessWidget {
     final isDark = Theme.of(context).brightness == Brightness.dark;
 
     final zh = Localizations.localeOf(context).languageCode == 'zh';
+    final zy = candidate.zhiyuScreening;
     Color bg;
     Color fg;
     String text;
@@ -783,6 +865,8 @@ class RecruitingStatusBadge extends StatelessWidget {
       bg = isDark ? const Color(0x26F5A524) : const Color(0xFFFEF4E2);
       fg = isDark ? const Color(0xFFFCD34D) : const Color(0xFF9A5B06);
       text = l.recruitingBadgeUnknownLocked;
+    } else if (zy != null) {
+      (bg, fg, text) = zhiyuScreeningBadgeStyle(context, zy.aggregatedStatus);
     } else if (candidate.pushState.isAutoPushed) {
       bg = isDark ? const Color(0x2434D399) : const Color(0xFFE7F7EE);
       fg = isDark ? const Color(0xFF6EE7B7) : const Color(0xFF15733D);
@@ -814,6 +898,7 @@ class RecruitingStatusBadge extends StatelessWidget {
     }
 
     return Container(
+      constraints: const BoxConstraints(maxWidth: 118),
       padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
       decoration: BoxDecoration(color: bg, borderRadius: BorderRadius.circular(6)),
       child: Text(
@@ -824,6 +909,34 @@ class RecruitingStatusBadge extends StatelessWidget {
       ),
     );
   }
+}
+
+/// Shared 4-state semantic style matching Gemini UI Spec §2.1 & §2.2.
+(Color bg, Color fg, String label) zhiyuScreeningBadgeStyle(BuildContext context, String status) {
+  final l = AppLocalizations.of(context);
+  final isDark = Theme.of(context).brightness == Brightness.dark;
+  return switch (status) {
+    'interview' => (
+        isDark ? const Color(0x2134D399) : const Color(0x1715803D),
+        isDark ? const Color(0xFF34D399) : const Color(0xFF15803D),
+        l.recruitingZhiyuInterview,
+      ),
+    'reject' => (
+        isDark ? const Color(0x24F87171) : const Color(0x17C81E1E),
+        isDark ? const Color(0xFFF87171) : const Color(0xFFC81E1E),
+        l.recruitingZhiyuReject,
+      ),
+    'hold' => (
+        isDark ? const Color(0x24FBBF24) : const Color(0x1AB45309),
+        isDark ? const Color(0xFFFBBF24) : const Color(0xFFB45309),
+        l.recruitingZhiyuHold,
+      ),
+    _ => (
+        isDark ? const Color(0x249CA3AF) : const Color(0x145F6675),
+        isDark ? const Color(0xFF9CA3AF) : const Color(0xFF5F6675),
+        l.recruitingZhiyuPending,
+      ),
+  };
 }
 
 class _EmptyMatchesCard extends StatelessWidget {
@@ -891,6 +1004,7 @@ class _StateCardScroll extends StatelessWidget {
     this.onSecondaryLeft,
     this.secondaryRightLabel,
     this.onSecondaryRight,
+    this.footer,
   });
 
   final IconData icon;
@@ -904,6 +1018,7 @@ class _StateCardScroll extends StatelessWidget {
   final VoidCallback? onSecondaryLeft;
   final String? secondaryRightLabel;
   final VoidCallback? onSecondaryRight;
+  final Widget? footer;
 
   @override
   Widget build(BuildContext context) {
@@ -911,53 +1026,59 @@ class _StateCardScroll extends StatelessWidget {
     final tt = Theme.of(context).textTheme;
     return SingleChildScrollView(
       padding: const EdgeInsets.fromLTRB(18, 28, 18, 28),
-      child: Card(
-        child: Padding(
-          padding: const EdgeInsets.all(22),
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            children: [
-              Center(
-                child: Container(
-                  width: 48,
-                  height: 48,
-                  decoration: BoxDecoration(color: iconBg, borderRadius: BorderRadius.circular(kRadius)),
-                  child: Icon(icon, size: 24, color: iconFg),
-                ),
-              ),
-              const SizedBox(height: 12),
-              Text(title, style: tt.titleMedium, textAlign: TextAlign.center),
-              const SizedBox(height: 8),
-              Text(
-                body,
-                style: tt.bodySmall?.copyWith(color: cs.onSurfaceVariant, height: 1.55),
-                textAlign: TextAlign.center,
-              ),
-              const SizedBox(height: 18),
-              FilledButton(
-                onPressed: onPrimary,
-                child: Text(primaryLabel, textAlign: TextAlign.center),
-              ),
-              if (secondaryLeftLabel != null || secondaryRightLabel != null) ...[
-                const SizedBox(height: 8),
-                Row(
-                  children: [
-                    if (secondaryLeftLabel != null)
-                      Expanded(
-                        child: OutlinedButton(onPressed: onSecondaryLeft, child: Text(secondaryLeftLabel!)),
-                      ),
-                    if (secondaryLeftLabel != null && secondaryRightLabel != null) const SizedBox(width: 8),
-                    if (secondaryRightLabel != null)
-                      Expanded(
-                        child: OutlinedButton(onPressed: onSecondaryRight, child: Text(secondaryRightLabel!)),
-                      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Card(
+            child: Padding(
+              padding: const EdgeInsets.all(22),
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  Center(
+                    child: Container(
+                      width: 48,
+                      height: 48,
+                      decoration: BoxDecoration(color: iconBg, borderRadius: BorderRadius.circular(kRadius)),
+                      child: Icon(icon, size: 24, color: iconFg),
+                    ),
+                  ),
+                  const SizedBox(height: 12),
+                  Text(title, style: tt.titleMedium, textAlign: TextAlign.center),
+                  const SizedBox(height: 8),
+                  Text(
+                    body,
+                    style: tt.bodySmall?.copyWith(color: cs.onSurfaceVariant, height: 1.55),
+                    textAlign: TextAlign.center,
+                  ),
+                  const SizedBox(height: 18),
+                  FilledButton(
+                    onPressed: onPrimary,
+                    child: Text(primaryLabel, textAlign: TextAlign.center),
+                  ),
+                  if (secondaryLeftLabel != null || secondaryRightLabel != null) ...[
+                    const SizedBox(height: 8),
+                    Row(
+                      children: [
+                        if (secondaryLeftLabel != null)
+                          Expanded(
+                            child: OutlinedButton(onPressed: onSecondaryLeft, child: Text(secondaryLeftLabel!)),
+                          ),
+                        if (secondaryLeftLabel != null && secondaryRightLabel != null) const SizedBox(width: 8),
+                        if (secondaryRightLabel != null)
+                          Expanded(
+                            child: OutlinedButton(onPressed: onSecondaryRight, child: Text(secondaryRightLabel!)),
+                          ),
+                      ],
+                    ),
                   ],
-                ),
-              ],
-            ],
+                ],
+              ),
+            ),
           ),
-        ),
+          ?footer,
+        ],
       ),
     );
   }

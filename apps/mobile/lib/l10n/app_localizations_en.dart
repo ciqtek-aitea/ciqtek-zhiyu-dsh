@@ -4501,4 +4501,56 @@ class AppLocalizationsEn extends AppLocalizations {
   @override
   String get aiPhoneNoChatBotAvailable =>
       'No @beisen or @zp bot found on this computer.';
+
+  @override
+  String get recruitingZhiyuInterview => 'Zhiyu · Interview';
+
+  @override
+  String get recruitingZhiyuReject => 'Zhiyu · Reject';
+
+  @override
+  String get recruitingZhiyuHold => 'Zhiyu · Hold';
+
+  @override
+  String get recruitingZhiyuPending => 'Zhiyu · Pending';
+
+  @override
+  String get recruitingZhiyuCardTitle => 'Zhiyu Business Screening';
+
+  @override
+  String get recruitingZhiyuNoNote => 'No reviewer comment';
+
+  @override
+  String get recruitingZhiyuPendingHint =>
+      'Waiting for hiring manager review in Zhiyu';
+
+  @override
+  String get recruitingZhiyuRefreshTooltip => 'Refresh Zhiyu screening results';
+
+  @override
+  String get recruitingZhiyuSyncing => 'Syncing Zhiyu results…';
+
+  @override
+  String get recruitingZhiyuDegradedAuth =>
+      'Desktop Zhiyu login expired; showing cached results';
+
+  @override
+  String get recruitingZhiyuDegradedOffline =>
+      'Zhiyu unreachable; showing cached results';
+
+  @override
+  String get recruitingZhiyuOpenBatch => 'Open batch in Zhiyu';
+
+  @override
+  String recruitingOfflineCachedSnapshotToggle(int count) {
+    return 'View last cached snapshot (read-only · $count)';
+  }
+
+  @override
+  String get recruitingOfflineCachedSnapshotHide => 'Hide cached snapshot';
+
+  @override
+  String recruitingOfflineLastSynced(String time) {
+    return 'Last synced: $time';
+  }
 }

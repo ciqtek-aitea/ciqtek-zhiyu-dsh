@@ -549,6 +549,7 @@ export function createRecruitingHostPlugin(
     captureBatchStore,
     zhiyuClient,
     zhiyuPushService,
+    zhiyuFeedbackSyncService,
     jobPromptStore,
     beisenMavensPhoneService,
     beisenPhonePoller,

@@ -206,6 +206,151 @@ class CandidatePushStateInfo {
   }
 }
 
+/// Individual Zhiyu business reviewer evaluation (Item #358 read-only snapshot).
+class ZhiyuReviewerFeedback {
+  const ZhiyuReviewerFeedback({
+    required this.reviewerName,
+    required this.status,
+    this.reviewerId,
+    this.role,
+    this.note,
+    this.updatedAt,
+  });
+
+  final String? reviewerId;
+  final String reviewerName;
+
+  /// `interview` | `hold` | `reject` | `pending`.
+  final String status;
+  final String? role;
+  final String? note;
+  final String? updatedAt;
+
+  static ZhiyuReviewerFeedback? parse(Object? raw) {
+    final m = jMap(raw);
+    if (m.isEmpty) return null;
+    final name = jStr(m['reviewerName']).trim();
+    if (name.isEmpty) return null;
+    final rawStatus = jStr(m['status']).trim().toLowerCase();
+    final normalizedStatus = switch (rawStatus) {
+      'interview' || 'pass' || 'approved' => 'interview',
+      'hold' || 'maybe' => 'hold',
+      'reject' || 'rejected' || 'eliminated' => 'reject',
+      _ => 'pending',
+    };
+    final rawNote = jStr(m['note']).trim();
+    final safeNote = rawNote.isEmpty ? null : maskMobilePhoneText(rawNote);
+    final role = jStr(m['role']).trim();
+    final updatedAt = jStr(m['updatedAt']).trim();
+    final reviewerId = jStr(m['reviewerId']).trim();
+    return ZhiyuReviewerFeedback(
+      reviewerId: reviewerId.isEmpty ? null : reviewerId,
+      reviewerName: name,
+      status: normalizedStatus,
+      role: role.isEmpty ? null : role,
+      note: safeNote,
+      updatedAt: updatedAt.isEmpty ? null : updatedAt,
+    );
+  }
+}
+
+/// Aggregated read-only Zhiyu screening feedback attached to a pushed candidate (Item #358).
+class CandidateZhiyuScreening {
+  const CandidateZhiyuScreening({
+    required this.batchId,
+    required this.aggregatedStatus,
+    this.reviewerCount = 0,
+    this.primaryReviewerName,
+    this.primaryNote,
+    this.latestUpdatedAt,
+    this.reviewers = const [],
+    this.syncedAt,
+  });
+
+  final String batchId;
+
+  /// `interview` | `hold` | `reject` | `pending`.
+  final String aggregatedStatus;
+  final int reviewerCount;
+  final String? primaryReviewerName;
+  final String? primaryNote;
+  final String? latestUpdatedAt;
+  final List<ZhiyuReviewerFeedback> reviewers;
+  final String? syncedAt;
+
+  static CandidateZhiyuScreening? parse(Object? raw) {
+    final m = jMap(raw);
+    if (m.isEmpty) return null;
+    final statusRaw = jStr(m['aggregatedStatus']).trim().toLowerCase();
+    if (statusRaw.isEmpty) return null;
+    final aggregatedStatus = switch (statusRaw) {
+      'interview' || 'hold' || 'reject' || 'pending' => statusRaw,
+      _ => 'pending',
+    };
+    final reviewers = <ZhiyuReviewerFeedback>[
+      for (final item in jList(m['reviewers'])) ?ZhiyuReviewerFeedback.parse(item),
+    ];
+    final rawNote = jStr(m['primaryNote']).trim();
+    final safeNote = rawNote.isEmpty ? null : maskMobilePhoneText(rawNote);
+    final reviewerName = jStr(m['primaryReviewerName']).trim();
+    final latestUpdatedAt = jStr(m['latestUpdatedAt']).trim();
+    final syncedAt = jStr(m['syncedAt']).trim();
+    final countRaw = m['reviewerCount'];
+    final reviewerCount = countRaw is num && countRaw.isFinite ? countRaw.toInt() : reviewers.length;
+    return CandidateZhiyuScreening(
+      batchId: jStr(m['batchId']).trim(),
+      aggregatedStatus: aggregatedStatus,
+      reviewerCount: reviewerCount,
+      primaryReviewerName: reviewerName.isEmpty ? null : reviewerName,
+      primaryNote: safeNote,
+      latestUpdatedAt: latestUpdatedAt.isEmpty ? null : latestUpdatedAt,
+      reviewers: reviewers,
+      syncedAt: syncedAt.isEmpty ? null : syncedAt,
+    );
+  }
+}
+
+/// Response of `POST /__dsh_bots/recruiting/zhiyu/sync-results`.
+class ZhiyuSyncResultsResponse {
+  const ZhiyuSyncResultsResponse({
+    this.synced = false,
+    this.skippedByTtl = false,
+    this.degraded = false,
+    this.unsupported = false,
+    this.degradedCode,
+    this.degradedMessage,
+    this.lastSyncAt,
+    this.updatedCandidates = 0,
+  });
+
+  final bool synced;
+  final bool skippedByTtl;
+  final bool degraded;
+  final bool unsupported;
+  final String? degradedCode;
+  final String? degradedMessage;
+  final String? lastSyncAt;
+  final int updatedCandidates;
+
+  static ZhiyuSyncResultsResponse parse(Object? raw) {
+    final top = jMap(raw);
+    final data = top['data'] is Map ? jMap(top['data']) : top;
+    final errMap = jMap(data['degradedError']);
+    final degradedCode = jStr(errMap['code']).trim();
+    final degradedMsg = jStr(errMap['message']).trim();
+    final lastSync = jStr(data['lastSyncAt']).trim();
+    return ZhiyuSyncResultsResponse(
+      synced: jTrue(data['synced']),
+      skippedByTtl: jTrue(data['skippedByTtl']),
+      degraded: jTrue(data['degraded']),
+      degradedCode: degradedCode.isEmpty ? null : degradedCode,
+      degradedMessage: degradedMsg.isEmpty ? null : degradedMsg,
+      lastSyncAt: lastSync.isEmpty ? null : lastSync,
+      updatedCandidates: jInt(data['updatedCandidates']),
+    );
+  }
+}
+
 /// Unified 3-state human judgment bucket mirroring TypeScript `classifyHumanJudgment()`.
 enum HumanJudgmentCategory { suitable, unsuitable, unreviewed }
 
@@ -232,6 +377,7 @@ class RecruitingCandidateCard {
     this.calibrationNote = '',
     this.attachment = const CandidateAttachmentInfo(),
     this.pushState = const CandidatePushStateInfo(),
+    this.zhiyuScreening,
     this.currentTitle,
     this.company,
     this.salary,
@@ -270,6 +416,7 @@ class RecruitingCandidateCard {
   final String calibrationNote;
   final CandidateAttachmentInfo attachment;
   final CandidatePushStateInfo pushState;
+  final CandidateZhiyuScreening? zhiyuScreening;
   final String? currentTitle;
   final String? company;
   final String? salary;
@@ -318,6 +465,7 @@ class RecruitingCandidateCard {
     String? calibrationNote,
     CandidatePushStateInfo? pushState,
     CandidateAttachmentInfo? attachment,
+    CandidateZhiyuScreening? zhiyuScreening,
     String? roundId,
   }) =>
       RecruitingCandidateCard(
@@ -341,6 +489,7 @@ class RecruitingCandidateCard {
         calibrationNote: calibrationNote ?? this.calibrationNote,
         attachment: attachment ?? this.attachment,
         pushState: pushState ?? this.pushState,
+        zhiyuScreening: zhiyuScreening ?? this.zhiyuScreening,
         currentTitle: currentTitle,
         company: company,
         salary: salary,
@@ -441,6 +590,7 @@ class RecruitingCandidateCard {
       calibrationNote: noteRaw,
       attachment: att,
       pushState: pushState,
+      zhiyuScreening: CandidateZhiyuScreening.parse(m['zhiyuScreening']),
       currentTitle: optStr('currentTitle'),
       company: optStr('company'),
       salary: optStr('salary'),
@@ -587,6 +737,9 @@ class RecruitingBatchesResponse {
     this.unreviewedCount = 0,
     this.jobs = const [],
     this.recommendedJobOptions = const [],
+    this.zhiyuLastSyncAt,
+    this.zhiyuDegradedCode,
+    this.zhiyuDegradedMessage,
   });
 
   final List<RecruitingBatch> batches;
@@ -595,12 +748,18 @@ class RecruitingBatchesResponse {
   final int unreviewedCount;
   final List<String> jobs;
   final List<RecommendedJobOption> recommendedJobOptions;
+  final String? zhiyuLastSyncAt;
+  final String? zhiyuDegradedCode;
+  final String? zhiyuDegradedMessage;
 
   RecruitingBatchesResponse copyWith({
     List<RecruitingBatch>? batches,
     int? unreviewedCount,
     List<String>? jobs,
     List<RecommendedJobOption>? recommendedJobOptions,
+    String? zhiyuLastSyncAt,
+    String? zhiyuDegradedCode,
+    String? zhiyuDegradedMessage,
   }) =>
       RecruitingBatchesResponse(
         batches: batches ?? this.batches,
@@ -609,6 +768,9 @@ class RecruitingBatchesResponse {
         unreviewedCount: unreviewedCount ?? this.unreviewedCount,
         jobs: jobs ?? this.jobs,
         recommendedJobOptions: recommendedJobOptions ?? this.recommendedJobOptions,
+        zhiyuLastSyncAt: zhiyuLastSyncAt ?? this.zhiyuLastSyncAt,
+        zhiyuDegradedCode: zhiyuDegradedCode ?? this.zhiyuDegradedCode,
+        zhiyuDegradedMessage: zhiyuDegradedMessage ?? this.zhiyuDegradedMessage,
       );
 
   static RecruitingBatchesResponse parse(Object? raw) {
@@ -638,6 +800,10 @@ class RecruitingBatchesResponse {
         ? parsedOptions
         : [for (final j in jobs) RecommendedJobOption(jobTitle: j, source: 'batches')];
     final unreviewed = data['unreviewedCount'] is num ? (data['unreviewedCount'] as num).toInt() : computedUnreviewed;
+    final zhiyuLastSync = jStr(data['zhiyuLastSyncAt']).trim();
+    final zhiyuErrMap = jMap(data['zhiyuDegradedError']);
+    final zhiyuDegradedCode = jStr(zhiyuErrMap['code']).trim();
+    final zhiyuDegradedMsg = jStr(zhiyuErrMap['message']).trim();
     return RecruitingBatchesResponse(
       batches: batches,
       totalUniqueCandidates: data['totalUniqueCandidates'] is num ? (data['totalUniqueCandidates'] as num).toInt() : seenUids.length,
@@ -645,6 +811,9 @@ class RecruitingBatchesResponse {
       unreviewedCount: unreviewed,
       jobs: jobs,
       recommendedJobOptions: effectiveRecommendedOptions,
+      zhiyuLastSyncAt: zhiyuLastSync.isEmpty ? null : zhiyuLastSync,
+      zhiyuDegradedCode: zhiyuDegradedCode.isEmpty ? null : zhiyuDegradedCode,
+      zhiyuDegradedMessage: zhiyuDegradedMsg.isEmpty ? null : zhiyuDegradedMsg,
     );
   }
 }
@@ -1123,6 +1292,8 @@ class RecruitingCandidateDetail {
       if (profileMap['gaps'] == null && latestEval != null) 'gaps': latestEval.gaps,
       if (jStr(profileMap['latestSummary']).isEmpty && jStr(profileMap['summary']).isEmpty && latestEval != null)
         'summary': latestEval.summary,
+      if (profileMap['zhiyuScreening'] == null && data['zhiyuScreening'] is Map)
+        'zhiyuScreening': data['zhiyuScreening'],
     };
 
     final parsedCard = RecruitingCandidateCard.parse(

@@ -7519,6 +7519,96 @@ abstract class AppLocalizations {
   /// In en, this message translates to:
   /// **'No @beisen or @zp bot found on this computer.'**
   String get aiPhoneNoChatBotAvailable;
+
+  /// No description provided for @recruitingZhiyuInterview.
+  ///
+  /// In en, this message translates to:
+  /// **'Zhiyu · Interview'**
+  String get recruitingZhiyuInterview;
+
+  /// No description provided for @recruitingZhiyuReject.
+  ///
+  /// In en, this message translates to:
+  /// **'Zhiyu · Reject'**
+  String get recruitingZhiyuReject;
+
+  /// No description provided for @recruitingZhiyuHold.
+  ///
+  /// In en, this message translates to:
+  /// **'Zhiyu · Hold'**
+  String get recruitingZhiyuHold;
+
+  /// No description provided for @recruitingZhiyuPending.
+  ///
+  /// In en, this message translates to:
+  /// **'Zhiyu · Pending'**
+  String get recruitingZhiyuPending;
+
+  /// No description provided for @recruitingZhiyuCardTitle.
+  ///
+  /// In en, this message translates to:
+  /// **'Zhiyu Business Screening'**
+  String get recruitingZhiyuCardTitle;
+
+  /// No description provided for @recruitingZhiyuNoNote.
+  ///
+  /// In en, this message translates to:
+  /// **'No reviewer comment'**
+  String get recruitingZhiyuNoNote;
+
+  /// No description provided for @recruitingZhiyuPendingHint.
+  ///
+  /// In en, this message translates to:
+  /// **'Waiting for hiring manager review in Zhiyu'**
+  String get recruitingZhiyuPendingHint;
+
+  /// No description provided for @recruitingZhiyuRefreshTooltip.
+  ///
+  /// In en, this message translates to:
+  /// **'Refresh Zhiyu screening results'**
+  String get recruitingZhiyuRefreshTooltip;
+
+  /// No description provided for @recruitingZhiyuSyncing.
+  ///
+  /// In en, this message translates to:
+  /// **'Syncing Zhiyu results…'**
+  String get recruitingZhiyuSyncing;
+
+  /// No description provided for @recruitingZhiyuDegradedAuth.
+  ///
+  /// In en, this message translates to:
+  /// **'Desktop Zhiyu login expired; showing cached results'**
+  String get recruitingZhiyuDegradedAuth;
+
+  /// No description provided for @recruitingZhiyuDegradedOffline.
+  ///
+  /// In en, this message translates to:
+  /// **'Zhiyu unreachable; showing cached results'**
+  String get recruitingZhiyuDegradedOffline;
+
+  /// No description provided for @recruitingZhiyuOpenBatch.
+  ///
+  /// In en, this message translates to:
+  /// **'Open batch in Zhiyu'**
+  String get recruitingZhiyuOpenBatch;
+
+  /// No description provided for @recruitingOfflineCachedSnapshotToggle.
+  ///
+  /// In en, this message translates to:
+  /// **'View last cached snapshot (read-only · {count})'**
+  String recruitingOfflineCachedSnapshotToggle(int count);
+
+  /// No description provided for @recruitingOfflineCachedSnapshotHide.
+  ///
+  /// In en, this message translates to:
+  /// **'Hide cached snapshot'**
+  String get recruitingOfflineCachedSnapshotHide;
+
+  /// No description provided for @recruitingOfflineLastSynced.
+  ///
+  /// In en, this message translates to:
+  /// **'Last synced: {time}'**
+  String recruitingOfflineLastSynced(String time);
 }
 
 class _AppLocalizationsDelegate
