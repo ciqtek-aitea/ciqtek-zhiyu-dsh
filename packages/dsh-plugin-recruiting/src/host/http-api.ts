@@ -35,6 +35,15 @@ import {
   type HumanFilterValue
 } from '../shared/calibration-semantics.js'
 import {
+  normalizeAccountId,
+  toCandidateAccountKey
+} from '../shared/account-display.js'
+import {
+  buildConfiguredAccountsSnapshot,
+  enrichCaptureBatchListWithAccounts,
+  enrichJobPromptListWithAccounts
+} from './services/configured-accounts-projector.js'
+import {
   DEFAULT_ACCOUNT_SLOT_ID,
   DEFAULT_LIEPIN_ONLINE_EXPORT_FORMAT,
   type CandidateDecision,
@@ -226,12 +235,15 @@ export const patchCandidateBodySchema = z.object({
   humanVerdict: humanCalibrationVerdictSchema.optional(),
   calibrationNote: z.string().max(1_000).optional(),
   batchId: z.string().min(1).optional(),
-  platform: platformIdSchema.optional()
+  platform: platformIdSchema.optional(),
+  accountId: z.string().min(1).optional()
 })
 
 export const pushBatchBodySchema = z.object({
   roundId: z.string().nullable().optional(),
   platform: platformIdSchema.default('liepin'),
+  accountId: z.string().min(1).optional(),
+  accountLabel: z.string().min(1).optional(),
   candidateUids: z.array(z.string().min(1)).min(1),
   reviewerIds: z.array(z.string().min(1)).min(1),
   reviewerProfiles: z.array(zhiyuReviewerProfileSnapshotSchema).max(20).optional(),
@@ -477,10 +489,16 @@ function stableShortHashHex(input: string): string {
 
 export function buildHostDirectPushRoundId(
   platform: PlatformId,
-  jobTitle?: string | null
+  jobTitle?: string | null,
+  accountId?: string | null
 ): string {
   const normalizedJob = (jobTitle ?? '').trim().replace(/\s+/g, ' ').toLowerCase()
   const suffix = normalizedJob ? stableShortHashHex(normalizedJob) : 'general'
+  const normAcc = normalizeAccountId(accountId)
+  if (normAcc !== DEFAULT_ACCOUNT_SLOT_ID) {
+    const safeAcc = normAcc.replace(/[^a-zA-Z0-9._-]+/g, '-').slice(0, 24) || 'slot'
+    return `direct-push-${platform}-${safeAcc}-${suffix}`
+  }
   return `direct-push-${platform}-${suffix}`
 }
 
@@ -720,7 +738,7 @@ export function filterAndProjectCaptureBatches(
         jobCounts.set(jt, (jobCounts.get(jt) ?? 0) + 1)
       }
       const plat = c.platform ?? batch.platform
-      const key = `${plat}:${c.uid}`
+      const key = toCandidateAccountKey(plat, c.uid, c.accountId ?? batch.accountId)
       const judgment = classifyHumanJudgment(c)
       if (!humanJudgmentByKey.has(key)) {
         humanJudgmentByKey.set(key, judgment)
@@ -894,7 +912,9 @@ export function filterAndProjectCaptureBatches(
       const projected = stripRaw ? stripCandidateRawResumeText(c) : { ...c }
       projected.humanJudgment = judgment
       matchedCandidates.push(projected)
-      uniqueFilteredKeys.add(`${candPlatform}:${c.uid}`)
+      uniqueFilteredKeys.add(
+        toCandidateAccountKey(candPlatform, c.uid, c.accountId ?? batch.accountId)
+      )
     }
 
     if (matchedCandidates.length === 0) {
@@ -922,6 +942,9 @@ export function filterAndProjectCaptureBatches(
     unreviewedCount,
     humanCounts,
     jobs,
+    ...(list.configuredAccounts !== undefined
+      ? { configuredAccounts: list.configuredAccounts }
+      : {}),
     ...(list.zhiyuLastSyncAt !== undefined ? { zhiyuLastSyncAt: list.zhiyuLastSyncAt } : {}),
     ...(list.zhiyuDegradedError !== undefined ? { zhiyuDegradedError: list.zhiyuDegradedError } : {})
   }
@@ -1519,10 +1542,14 @@ export function createRecruitingHttpRouter(
         if (method === 'GET' && cleanPath === '/api/recruiting/batches') {
           const includeAllArchived =
             query.includeArchived === '1' || query.includeArchived === 'true'
-          const rawBatches = await captureBatchStore.listCaptureBatches({ includeAllArchived })
-          const batches = await zhiyuFeedbackSyncService
+          const [rawBatches, configuredAccounts] = await Promise.all([
+            captureBatchStore.listCaptureBatches({ includeAllArchived }),
+            buildConfiguredAccountsSnapshot({ configStore, coordinator })
+          ])
+          const zhiyuEnriched = await zhiyuFeedbackSyncService
             .enrichCaptureBatches(rawBatches)
             .catch(() => rawBatches)
+          const batches = enrichCaptureBatchListWithAccounts(zhiyuEnriched, configuredAccounts)
           const projected = filterAndProjectCaptureBatches(batches, query, {
             stripRawResumeText: true,
             includeAllArchived
@@ -1538,6 +1565,7 @@ export function createRecruitingHttpRouter(
                 totalUniqueCandidates: projected.totalUniqueCandidates,
                 totalBatchEntries: projected.totalBatchEntries,
                 humanCounts: projected.humanCounts,
+                configuredAccounts,
                 ...(projected.zhiyuLastSyncAt !== undefined
                   ? { zhiyuLastSyncAt: projected.zhiyuLastSyncAt }
                   : {}),
@@ -1547,7 +1575,7 @@ export function createRecruitingHttpRouter(
               }
             })
           }
-          return jsonOk({ ok: true, data: projected })
+          return jsonOk({ ok: true, data: { ...projected, configuredAccounts } })
         }
 
         // 13. GET /api/recruiting/talent-pool
@@ -1627,7 +1655,12 @@ export function createRecruitingHttpRouter(
             platformParam === '51job'
               ? platformParam
               : undefined
-          const resolved = await talentPoolStore.resolveArchivedAttachment(uid, platformHint)
+          const accountIdHint = query.accountId?.trim() || undefined
+          const resolved = await talentPoolStore.resolveArchivedAttachment(
+            uid,
+            platformHint,
+            accountIdHint
+          )
           if (!resolved) {
             return jsonError(
               404,
@@ -1658,6 +1691,7 @@ export function createRecruitingHttpRouter(
           const patch = patchCandidateBodySchema.parse(req.body)
           const updatedEntry = await talentPoolStore.updateCandidateCalibration(uid, {
             platform: patch.platform,
+            accountId: patch.accountId,
             decision: patch.decision,
             draftReason: patch.draftReason,
             aiDecision: patch.aiDecision,
@@ -1670,6 +1704,7 @@ export function createRecruitingHttpRouter(
           await captureBatchStore
             .updateMemberReview({
               platform: patch.platform ?? updatedEntry.platform,
+              accountId: patch.accountId ?? updatedEntry.accountId ?? null,
               roundId: updatedEntry.latestRoundId ?? null,
               uid: updatedEntry.uid,
               aliasUids: [
@@ -1703,9 +1738,11 @@ export function createRecruitingHttpRouter(
             platformParam === '51job'
               ? platformParam
               : undefined
+          const accountIdHint = query.accountId?.trim() || undefined
           const resolvedExport = await talentPoolStore.resolveArchivedOnlineResumeExport(
             uid,
-            platformHint
+            platformHint,
+            accountIdHint
           )
           if (!resolvedExport) {
             return jsonError(
@@ -2060,7 +2097,12 @@ export function createRecruitingHttpRouter(
             platformParam === '51job'
               ? platformParam
               : undefined
-          const detail = await talentPoolStore.getTalentPoolCandidate(uid, platformHint)
+          const accountIdHint = query.accountId?.trim() || undefined
+          const detail = await talentPoolStore.getTalentPoolCandidate(
+            uid,
+            platformHint,
+            accountIdHint
+          )
           if (!detail) {
             return jsonError(404, 'TALENT_NOT_FOUND', `留痕人才库中未找到候选人：${uid}`)
           }
@@ -2254,12 +2296,35 @@ export function createRecruitingHttpRouter(
               }
             }
             const status = coordinator.getStatus(target, chosen.accountId)
-            const { jobs, error } = await syncSingleSlotLiveJobs(target, chosen)
             const shortName = platformShortName(target)
+            const fullName = platformFullName(target)
             const acctDisplay =
               slots.length > 1 || chosen.accountId !== DEFAULT_ACCOUNT_SLOT_ID
                 ? `·${status.accountName || chosen.label}`
                 : ''
+            if (status.state === 'logged_out') {
+              const loggedOutMsg = `${shortName}${acctDisplay} 尚未登录，请先在左侧「${fullName}」页签切换至该账号扫码登录后再同步。`
+              return {
+                liveJobs: [],
+                liveSyncError: loggedOutMsg,
+                liveSyncSummary: null,
+                syncResults: [
+                  {
+                    platform: target,
+                    ...(slots.length > 1 || chosen.accountId !== DEFAULT_ACCOUNT_SLOT_ID
+                      ? {
+                          accountId: chosen.accountId,
+                          accountLabel: chosen.label,
+                          accountName: status.accountName
+                        }
+                      : {}),
+                    status: 'skipped',
+                    reason: '未登录'
+                  }
+                ]
+              }
+            }
+            const { jobs, error } = await syncSingleSlotLiveJobs(target, chosen)
             if (error) {
               return {
                 liveJobs: [],
@@ -2497,19 +2562,26 @@ export function createRecruitingHttpRouter(
               ? await jobPromptStore.resolveForJob({ platform, accountId, jobId, jobTitle })
               : { hasPrompt: false, matched: null }
 
-          const payload: JobPromptListResponse = {
-            items,
-            availableJobs,
-            historicalStandards,
-            archivedJobs,
-            activeJobCount,
-            historicalStandardCount: historicalStandards.length,
-            matched: resolved.matched,
-            hasPrompt: resolved.hasPrompt,
-            ...(liveSyncError !== undefined ? { liveSyncError } : {}),
-            ...(liveSyncSummary !== undefined ? { liveSyncSummary } : {}),
-            ...(syncResults !== undefined ? { syncResults } : {})
-          }
+          const configuredAccounts = await buildConfiguredAccountsSnapshot({
+            configStore,
+            coordinator
+          })
+          const payload: JobPromptListResponse = enrichJobPromptListWithAccounts(
+            {
+              items,
+              availableJobs,
+              historicalStandards,
+              archivedJobs,
+              activeJobCount,
+              historicalStandardCount: historicalStandards.length,
+              matched: resolved.matched,
+              hasPrompt: resolved.hasPrompt,
+              ...(liveSyncError !== undefined ? { liveSyncError } : {}),
+              ...(liveSyncSummary !== undefined ? { liveSyncSummary } : {}),
+              ...(syncResults !== undefined ? { syncResults } : {})
+            },
+            configuredAccounts
+          )
           return jsonOk({ ok: true, data: payload, ...payload })
         }
 
@@ -2554,19 +2626,26 @@ export function createRecruitingHttpRouter(
             (a) => a.platform === 'all' || !disabledPlatforms.includes(a.platform)
           )
           const activeJobCount = availableJobs.filter((j) => j.jobStatus !== 'offline').length
-          const payload: JobPromptListResponse = {
-            items,
-            availableJobs,
-            historicalStandards,
-            archivedJobs,
-            activeJobCount,
-            historicalStandardCount: historicalStandards.length,
-            matched: null,
-            hasPrompt: false,
-            liveSyncError: syncOut.liveSyncError,
-            liveSyncSummary: syncOut.liveSyncSummary,
-            syncResults: syncOut.syncResults
-          }
+          const configuredAccounts = await buildConfiguredAccountsSnapshot({
+            configStore,
+            coordinator
+          })
+          const payload: JobPromptListResponse = enrichJobPromptListWithAccounts(
+            {
+              items,
+              availableJobs,
+              historicalStandards,
+              archivedJobs,
+              activeJobCount,
+              historicalStandardCount: historicalStandards.length,
+              matched: null,
+              hasPrompt: false,
+              liveSyncError: syncOut.liveSyncError,
+              liveSyncSummary: syncOut.liveSyncSummary,
+              syncResults: syncOut.syncResults
+            },
+            configuredAccounts
+          )
           return jsonOk({ ok: true, data: payload, ...payload })
         }
 

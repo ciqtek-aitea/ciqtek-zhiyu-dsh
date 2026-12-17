@@ -135,6 +135,8 @@ export interface RecruitingChannelsResponse {
 export interface PushBatchRequest {
   roundId?: string | null
   platform: PlatformId
+  accountId?: string
+  accountLabel?: string
   candidateUids: string[]
   reviewerIds: string[]
   reviewerProfiles?: Array<
@@ -366,12 +368,14 @@ export interface RecruitingApiClient {
       humanVerdict?: HumanCalibrationVerdict
       calibrationNote?: string
       batchId?: string
+      accountId?: string
     }
   ) => Promise<ReviewRoundFile>
   calibrateTalentCandidate?: (
     uid: string,
     patch: {
       platform?: PlatformId
+      accountId?: string
       decision?: CandidateDecision
       draftReason?: string
       aiDecision?: CandidateDecision
@@ -391,9 +395,18 @@ export interface RecruitingApiClient {
   getAttachmentPreview?: (roundId: string, uid: string) => Promise<OpenAttachmentPreview | null>
   listTalentPool?: (params?: TalentPoolQueryParams) => Promise<TalentPoolListResponse>
   syncTalentPool?: () => Promise<TalentPoolSyncResult>
-  getTalentPoolCandidate?: (uid: string) => Promise<TalentPoolCandidateDetail>
-  getTalentPoolAttachmentUrl?: (uid: string) => string
-  getTalentPoolOnlineExportUrl?: (uid: string) => string
+  getTalentPoolCandidate?: (
+    uid: string,
+    options?: { platform?: PlatformId; accountId?: string | null }
+  ) => Promise<TalentPoolCandidateDetail>
+  getTalentPoolAttachmentUrl?: (
+    uid: string,
+    options?: { platform?: PlatformId; accountId?: string | null }
+  ) => string
+  getTalentPoolOnlineExportUrl?: (
+    uid: string,
+    options?: { platform?: PlatformId; accountId?: string | null }
+  ) => string
   exportTalentPoolOnlineResume?: (
     uid: string,
     options?: { format?: LiepinOnlineExportFormat }
@@ -944,15 +957,36 @@ export function createFetchRecruitingApiClient(
         method: 'POST',
         body: '{}'
       }),
-    getTalentPoolCandidate: (uid) =>
-      fetchJsonEnvelope<TalentPoolCandidateDetail>(
+    getTalentPoolCandidate: (uid, options) => {
+      const qs = new URLSearchParams()
+      if (options?.platform) qs.set('platform', options.platform)
+      if (options?.accountId && options.accountId.trim()) {
+        qs.set('accountId', options.accountId.trim())
+      }
+      const suffix = qs.toString() ? `?${qs.toString()}` : ''
+      return fetchJsonEnvelope<TalentPoolCandidateDetail>(
         fetchImpl,
-        `${prefix}/api/recruiting/talent-pool/${encodeURIComponent(uid)}`
-      ),
-    getTalentPoolAttachmentUrl: (uid) =>
-      `${prefix}/api/recruiting/talent-pool/${encodeURIComponent(uid)}/attachment`,
-    getTalentPoolOnlineExportUrl: (uid) =>
-      `${prefix}/api/recruiting/talent-pool/${encodeURIComponent(uid)}/online-export`,
+        `${prefix}/api/recruiting/talent-pool/${encodeURIComponent(uid)}${suffix}`
+      )
+    },
+    getTalentPoolAttachmentUrl: (uid, options) => {
+      const qs = new URLSearchParams()
+      if (options?.platform) qs.set('platform', options.platform)
+      if (options?.accountId && options.accountId.trim()) {
+        qs.set('accountId', options.accountId.trim())
+      }
+      const suffix = qs.toString() ? `?${qs.toString()}` : ''
+      return `${prefix}/api/recruiting/talent-pool/${encodeURIComponent(uid)}/attachment${suffix}`
+    },
+    getTalentPoolOnlineExportUrl: (uid, options) => {
+      const qs = new URLSearchParams()
+      if (options?.platform) qs.set('platform', options.platform)
+      if (options?.accountId && options.accountId.trim()) {
+        qs.set('accountId', options.accountId.trim())
+      }
+      const suffix = qs.toString() ? `?${qs.toString()}` : ''
+      return `${prefix}/api/recruiting/talent-pool/${encodeURIComponent(uid)}/online-export${suffix}`
+    },
     exportTalentPoolOnlineResume: (uid, options = {}) =>
       fetchJsonEnvelope<{
         uid: string

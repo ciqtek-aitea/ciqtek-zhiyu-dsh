@@ -19,6 +19,11 @@ import {
   type HttpResponseLike
 } from '../http-api.js'
 import type { CaptureBatchStore } from './capture-batch-store.js'
+import type { ChannelSessionCoordinator } from './channel-coordinator.js'
+import {
+  buildConfiguredAccountsSnapshot,
+  enrichCaptureBatchListWithAccounts
+} from './configured-accounts-projector.js'
 import type { ConfigStore } from './config-store.js'
 import { JobPromptStore, normalizeJobTitleForMatch } from './job-prompt-store.js'
 import type { TalentPoolStore } from './talent-pool-store.js'
@@ -72,6 +77,7 @@ export interface RecruitingMobileBridgeOptions {
   talentPoolStore: TalentPoolStore
   captureBatchStore: CaptureBatchStore
   zhiyuClient: ZhiyuClient
+  coordinator?: ChannelSessionCoordinator
   zhiyuPushService?: ZhiyuPushService
   zhiyuFeedbackSyncService?: ZhiyuFeedbackSyncService
   jobPromptStore?: JobPromptStore
@@ -181,6 +187,7 @@ export class RecruitingMobileBridge {
   private readonly talentPoolStore: TalentPoolStore
   private readonly captureBatchStore: CaptureBatchStore
   private readonly zhiyuClient: ZhiyuClient
+  private readonly coordinator?: ChannelSessionCoordinator
   private readonly zhiyuPushService: ZhiyuPushService
   private readonly zhiyuFeedbackSyncService: ZhiyuFeedbackSyncService
   private readonly jobPromptStore: JobPromptStore
@@ -204,13 +211,15 @@ export class RecruitingMobileBridge {
     this.talentPoolStore = options.talentPoolStore
     this.captureBatchStore = options.captureBatchStore
     this.zhiyuClient = options.zhiyuClient
+    this.coordinator = options.coordinator
     this.zhiyuPushService =
       options.zhiyuPushService ??
       new ZhiyuPushService({
         configStore: options.configStore,
         talentPoolStore: options.talentPoolStore,
         captureBatchStore: options.captureBatchStore,
-        zhiyuClient: options.zhiyuClient
+        zhiyuClient: options.zhiyuClient,
+        coordinator: options.coordinator
       })
     this.zhiyuFeedbackSyncService =
       options.zhiyuFeedbackSyncService ??
@@ -443,8 +452,15 @@ export class RecruitingMobileBridge {
 
       // Route 2: GET /recruiting-mobile/batches
       if (method === 'GET' && cleanPath === '/recruiting-mobile/batches') {
-        const list = await this.captureBatchStore.listCaptureBatches()
-        const enriched = await this.zhiyuFeedbackSyncService.enrichCaptureBatches(list)
+        const [list, configuredAccounts] = await Promise.all([
+          this.captureBatchStore.listCaptureBatches(),
+          buildConfiguredAccountsSnapshot({
+            configStore: this.configStore,
+            coordinator: this.coordinator
+          })
+        ])
+        const zhiyuEnriched = await this.zhiyuFeedbackSyncService.enrichCaptureBatches(list)
+        const enriched = enrichCaptureBatchListWithAccounts(zhiyuEnriched, configuredAccounts)
         const projected = filterAndProjectCaptureBatches(enriched, query, {
           stripRawResumeText: true
         })
@@ -455,6 +471,7 @@ export class RecruitingMobileBridge {
             ok: true,
             data: {
               ...projected,
+              configuredAccounts,
               recommendedJobOptions
             }
           })
@@ -507,7 +524,12 @@ export class RecruitingMobileBridge {
       if (method === 'GET' && attMatch) {
         const uid = decodeURIComponent(attMatch[1]!)
         const platformHint = parsePlatformHint(query.platform)
-        const resolved = await this.talentPoolStore.resolveArchivedAttachment(uid, platformHint)
+        const accountIdHint = query.accountId?.trim() || undefined
+        const resolved = await this.talentPoolStore.resolveArchivedAttachment(
+          uid,
+          platformHint,
+          accountIdHint
+        )
         if (!resolved) {
           writeHttpResponseLike(
             res,
@@ -533,6 +555,7 @@ export class RecruitingMobileBridge {
           const patch = patchCandidateBodySchema.parse(body)
           const updatedEntry = await this.talentPoolStore.updateCandidateCalibration(uid, {
             platform: patch.platform,
+            accountId: patch.accountId,
             decision: patch.decision,
             draftReason: patch.draftReason,
             aiDecision: patch.aiDecision,
@@ -559,6 +582,7 @@ export class RecruitingMobileBridge {
           const updatedBatch = await this.captureBatchStore
             .updateMemberReview({
               platform: patch.platform ?? updatedEntry.platform,
+              accountId: patch.accountId ?? updatedEntry.accountId ?? null,
               roundId: updatedEntry.latestRoundId ?? null,
               uid: updatedEntry.uid,
               aliasUids: [
@@ -612,7 +636,12 @@ export class RecruitingMobileBridge {
       if (method === 'GET' && detailMatch) {
         const uid = decodeURIComponent(detailMatch[1]!)
         const platformHint = parsePlatformHint(query.platform)
-        const detail = await this.talentPoolStore.getTalentPoolCandidate(uid, platformHint)
+        const accountIdHint = query.accountId?.trim() || undefined
+        const detail = await this.talentPoolStore.getTalentPoolCandidate(
+          uid,
+          platformHint,
+          accountIdHint
+        )
         if (!detail) {
           writeHttpResponseLike(
             res,

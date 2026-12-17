@@ -2,6 +2,9 @@ import {
   DEFAULT_ACCOUNT_SLOT_ID,
   type AvailableJobOption,
   type CalibrationFeedbackItem,
+  type ChannelControlState,
+  type ConfiguredAccountsByPlatform,
+  type HistoricalStandardEntry,
   type HumanCalibrationVerdict,
   type JobCalibrationStatus,
   type JobPromptBoundFrom,
@@ -13,6 +16,12 @@ import {
   type ReviewCandidate,
   type ZhiyuRejectFeedbackSample
 } from '../../shared/types.js'
+import {
+  formatPlatformAccountCompact,
+  isMultiAccountPlatform,
+  normalizeAccountId,
+  resolveEffectiveAccountDisplayName
+} from '../../shared/account-display.js'
 export {
   computeRoleSimilarity,
   normalizeRoleCore,
@@ -101,6 +110,12 @@ export interface CalibrationAccountFilterOption {
   accountId: string
   label: string
   count: number
+  platform?: PlatformId
+  slotKey?: string
+  fullLabel?: string
+  isDefault?: boolean
+  state?: ChannelControlState
+  isLoggedOut?: boolean
 }
 
 export interface PlatformFilterCounts {
@@ -160,11 +175,28 @@ export function buildAccountScopedJobKey(
   return `${prefix}:title:${slug || 'job'}-${hash.toString(16).padStart(8, '0')}`
 }
 
-export function formatJobAccountDisplayName(entry: {
-  accountName?: string | null
-  accountLabel?: string | null
-  accountId?: string | null
-}): string {
+export function formatJobAccountDisplayName(
+  entry: {
+    platform?: JobPromptPlatform | null
+    accountName?: string | null
+    accountLabel?: string | null
+    accountDisplayName?: string | null
+    accountId?: string | null
+  },
+  configuredAccounts?: ConfiguredAccountsByPlatform | null
+): string {
+  if (entry.platform && isSinglePlatformId(entry.platform)) {
+    return resolveEffectiveAccountDisplayName({
+      platform: entry.platform,
+      accountId: entry.accountId,
+      accountName: entry.accountName,
+      accountLabel: entry.accountLabel,
+      accountDisplayName: entry.accountDisplayName,
+      configuredAccounts
+    })
+  }
+  const explicitDisplay = entry.accountDisplayName?.trim()
+  if (explicitDisplay) return explicitDisplay
   const name = entry.accountName?.trim()
   if (name) return name
   const label = entry.accountLabel?.trim()
@@ -186,9 +218,10 @@ export function formatJobAccountDisplayName(entry: {
  */
 export function aggregateUnifiedJobs(
   items: readonly JobPromptRecord[],
-  availableJobs: readonly AvailableJobOption[]
+  availableJobs: readonly AvailableJobOption[],
+  configuredAccounts?: ConfiguredAccountsByPlatform | null
 ): UnifiedJobEntry[] {
-  // Detect platforms that have multi-account or non-default account data
+  // Detect platforms that have multi-account config (>=2 slots) OR multi-account / non-default data
   const accountsByPlatform = new Map<PlatformId, Set<string>>()
   const multiAccountPlatforms = new Set<PlatformId>()
   const trackPlatformAccount = (platform: JobPromptPlatform, accountId?: string | null) => {
@@ -206,6 +239,13 @@ export function aggregateUnifiedJobs(
   }
   for (const item of items) trackPlatformAccount(item.platform, item.accountId)
   for (const opt of availableJobs) trackPlatformAccount(opt.platform, opt.accountId)
+  if (configuredAccounts) {
+    for (const p of CALIBRATION_PLATFORMS) {
+      if (isMultiAccountPlatform(p.id, configuredAccounts, accountsByPlatform.get(p.id))) {
+        multiAccountPlatforms.add(p.id)
+      }
+    }
+  }
 
   const map = new Map<string, UnifiedJobEntry>()
   const platformSets = new Map<string, Set<PlatformId>>()
@@ -376,31 +416,173 @@ export function aggregateUnifiedJobs(
 
 export function computeAccountFilterOptions(
   jobs: readonly UnifiedJobEntry[],
-  platform: PlatformFilterValue
+  platform: PlatformFilterValue,
+  configuredAccounts?: ConfiguredAccountsByPlatform | null,
+  options?: {
+    historicalStandards?: readonly HistoricalStandardEntry[]
+    section?: 'active' | 'historical'
+    enabledPlatforms?: readonly PlatformId[]
+  }
 ): CalibrationAccountFilterOption[] {
-  if (!isSinglePlatformId(platform)) return []
-  const byAccount = new Map<string, CalibrationAccountFilterOption>()
-  for (const job of jobs) {
-    if (!job.platforms.includes(platform)) continue
-    if (job.scopedPlatform !== platform) continue
-    const accId = normalizeAccountScope(job.accountId)
-    const prev = byAccount.get(accId)
-    if (prev) {
-      prev.count += 1
+  const section = options?.section ?? 'active'
+  const historicalStandards = options?.historicalStandards ?? []
+  const enabledPlatforms: readonly PlatformId[] =
+    options?.enabledPlatforms && options.enabledPlatforms.length > 0
+      ? options.enabledPlatforms
+      : CALIBRATION_PLATFORMS.map((p) => p.id)
+
+  if (platform === 'manual') return []
+
+  const targetPlatforms: readonly PlatformId[] =
+    platform === 'all' ? enabledPlatforms : isSinglePlatformId(platform) ? [platform] : []
+
+  // Legacy 2-arg call without configuredAccounts on 'all' keeps returning [] unless configured/observed multi-account
+  if (platform === 'all' && !configuredAccounts && !options) {
+    return []
+  }
+
+  const countBySlotKey = new Map<string, number>()
+  const observedByPlatform = new Map<PlatformId, Set<string>>()
+  const observedMetaBySlotKey = new Map<
+    string,
+    { accountName?: string | null; accountLabel?: string | null; accountDisplayName?: string | null }
+  >()
+
+  const trackObserved = (
+    plat: PlatformId,
+    accountId: string | null | undefined,
+    meta: {
+      accountName?: string | null
+      accountLabel?: string | null
+      accountDisplayName?: string | null
+    },
+    incrementCount: boolean
+  ) => {
+    const accId = normalizeAccountId(accountId)
+    let set = observedByPlatform.get(plat)
+    if (!set) {
+      set = new Set<string>()
+      observedByPlatform.set(plat, set)
+    }
+    set.add(accId)
+    const slotKey = `${plat}:${accId}`
+    if (incrementCount) {
+      countBySlotKey.set(slotKey, (countBySlotKey.get(slotKey) ?? 0) + 1)
+    }
+    if (!observedMetaBySlotKey.has(slotKey)) {
+      observedMetaBySlotKey.set(slotKey, { ...meta })
     } else {
-      byAccount.set(accId, {
-        accountId: accId,
-        label: formatJobAccountDisplayName(job),
-        count: 1
-      })
+      const prev = observedMetaBySlotKey.get(slotKey)!
+      if (!prev.accountName && meta.accountName) prev.accountName = meta.accountName
+      if (!prev.accountLabel && meta.accountLabel) prev.accountLabel = meta.accountLabel
+      if (!prev.accountDisplayName && meta.accountDisplayName) {
+        prev.accountDisplayName = meta.accountDisplayName
+      }
     }
   }
-  if (byAccount.size < 2) return []
-  return [...byAccount.values()].sort((a, b) => {
-    if (a.accountId === DEFAULT_ACCOUNT_SLOT_ID) return -1
-    if (b.accountId === DEFAULT_ACCOUNT_SLOT_ID) return 1
-    return a.label.localeCompare(b.label, 'zh-CN')
-  })
+
+  for (const job of jobs) {
+    if (job.scopedPlatform && isSinglePlatformId(job.scopedPlatform)) {
+      trackObserved(
+        job.scopedPlatform,
+        job.accountId,
+        { accountName: job.accountName, accountLabel: job.accountLabel },
+        section === 'active'
+      )
+    } else {
+      for (const p of job.platforms) {
+        trackObserved(
+          p,
+          job.accountId,
+          { accountName: job.accountName, accountLabel: job.accountLabel },
+          section === 'active'
+        )
+      }
+    }
+  }
+  for (const hist of historicalStandards) {
+    if (isSinglePlatformId(hist.platform)) {
+      trackObserved(
+        hist.platform,
+        hist.accountId,
+        {
+          accountName: hist.accountName,
+          accountLabel: hist.accountLabel,
+          accountDisplayName: hist.accountDisplayName
+        },
+        section === 'historical'
+      )
+    }
+  }
+
+  const result: CalibrationAccountFilterOption[] = []
+  for (const plat of targetPlatforms) {
+    const obsSet = observedByPlatform.get(plat)
+    if (!isMultiAccountPlatform(plat, configuredAccounts, obsSet)) continue
+
+    const seenAccountIds = new Set<string>()
+    const configuredSlots = configuredAccounts?.[plat] ?? []
+    for (const slot of configuredSlots) {
+      const accId = normalizeAccountId(slot.accountId)
+      if (seenAccountIds.has(accId)) continue
+      seenAccountIds.add(accId)
+      const slotKey = `${plat}:${accId}`
+      const displayName =
+        slot.displayName ||
+        resolveEffectiveAccountDisplayName({
+          platform: plat,
+          accountId: accId,
+          accountName: slot.accountName,
+          accountLabel: slot.accountLabel,
+          configuredAccounts
+        })
+      result.push({
+        platform: plat,
+        accountId: accId,
+        slotKey,
+        label: displayName,
+        fullLabel: formatPlatformAccountCompact(plat, displayName),
+        count: countBySlotKey.get(slotKey) ?? 0,
+        isDefault: slot.isDefault ?? accId === DEFAULT_ACCOUNT_SLOT_ID,
+        state: slot.state,
+        isLoggedOut: slot.state === 'logged_out'
+      })
+    }
+
+    if (obsSet) {
+      const extraIds = [...obsSet].filter((id) => !seenAccountIds.has(id)).sort((a, b) => {
+        if (a === DEFAULT_ACCOUNT_SLOT_ID) return -1
+        if (b === DEFAULT_ACCOUNT_SLOT_ID) return 1
+        return a.localeCompare(b, 'zh-CN')
+      })
+      for (const accId of extraIds) {
+        seenAccountIds.add(accId)
+        const slotKey = `${plat}:${accId}`
+        const meta = observedMetaBySlotKey.get(slotKey)
+        const displayName = resolveEffectiveAccountDisplayName({
+          platform: plat,
+          accountId: accId,
+          accountName: meta?.accountName,
+          accountLabel: meta?.accountLabel,
+          accountDisplayName: meta?.accountDisplayName,
+          configuredAccounts
+        })
+        result.push({
+          platform: plat,
+          accountId: accId,
+          slotKey,
+          label: displayName,
+          fullLabel: formatPlatformAccountCompact(plat, displayName),
+          count: countBySlotKey.get(slotKey) ?? 0,
+          isDefault: accId === DEFAULT_ACCOUNT_SLOT_ID,
+          state: 'human_gui',
+          isLoggedOut: false
+        })
+      }
+    }
+  }
+
+  return result
 }
 
 export function filterUnifiedJobsByAccount(
@@ -409,7 +591,31 @@ export function filterUnifiedJobsByAccount(
 ): UnifiedJobEntry[] {
   const clean = accountFilter.trim()
   if (!clean || clean === 'all') return [...jobs]
+  if (clean.includes(':')) {
+    const [plat, accId] = clean.split(':')
+    const normAcc = normalizeAccountScope(accId)
+    return jobs.filter((j) => {
+      const matchesPlat = j.scopedPlatform ? j.scopedPlatform === plat : j.platforms.includes(plat as PlatformId)
+      return matchesPlat && normalizeAccountScope(j.accountId) === normAcc
+    })
+  }
   return jobs.filter((j) => normalizeAccountScope(j.accountId) === clean)
+}
+
+export function filterHistoricalStandardsByAccount(
+  standards: readonly HistoricalStandardEntry[],
+  accountFilter: string
+): HistoricalStandardEntry[] {
+  const clean = accountFilter.trim()
+  if (!clean || clean === 'all') return [...standards]
+  if (clean.includes(':')) {
+    const [plat, accId] = clean.split(':')
+    const normAcc = normalizeAccountScope(accId)
+    return standards.filter(
+      (h) => h.platform === plat && normalizeAccountScope(h.accountId) === normAcc
+    )
+  }
+  return standards.filter((h) => normalizeAccountScope(h.accountId) === clean)
 }
 
 export function computePlatformFilterCounts(

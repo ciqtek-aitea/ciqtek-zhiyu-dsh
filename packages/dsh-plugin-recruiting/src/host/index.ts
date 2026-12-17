@@ -548,6 +548,7 @@ export function createRecruitingHostPlugin(
     talentPoolStore,
     captureBatchStore,
     zhiyuClient,
+    coordinator,
     zhiyuPushService,
     zhiyuFeedbackSyncService,
     jobPromptStore,

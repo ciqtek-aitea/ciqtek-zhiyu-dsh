@@ -2,23 +2,42 @@ import {
   classifyHumanJudgment,
   type HumanFilterValue
 } from '../../shared/calibration-semantics.js'
-import type {
-  CandidateDecision,
-  CandidateEvidence,
-  CaptureBatchView,
-  ChannelControlState,
-  ChannelDescriptor,
-  PlatformId,
-  PushMaterialSourceKind,
-  ReviewCandidate,
-  ReviewCandidateOnlineResumeExport,
-  RoundSummary,
-  SourcingChannel,
-  TalentPoolArchivedAttachment,
-  TalentPoolCandidateDetail,
-  TalentPoolOnlineResumeExport,
-  ZhiyuScreeningStatus
+import {
+  findConfiguredAccountSlot,
+  formatPlatformAccountCompact,
+  isMultiAccountPlatform,
+  normalizeAccountId,
+  resolveEffectiveAccountDisplayName,
+  toCandidateAccountKey
+} from '../../shared/account-display.js'
+import {
+  DEFAULT_ACCOUNT_SLOT_ID,
+  type CandidateDecision,
+  type CandidateEvidence,
+  type CaptureBatchView,
+  type ChannelControlState,
+  type ChannelDescriptor,
+  type ConfiguredAccountsByPlatform,
+  type PlatformId,
+  type PushMaterialSourceKind,
+  type ReviewCandidate,
+  type ReviewCandidateOnlineResumeExport,
+  type RoundSummary,
+  type SourcingChannel,
+  type TalentPoolArchivedAttachment,
+  type TalentPoolCandidateDetail,
+  type TalentPoolOnlineResumeExport,
+  type ZhiyuScreeningStatus
 } from '../../shared/types.js'
+
+export {
+  findConfiguredAccountSlot,
+  formatPlatformAccountCompact,
+  isMultiAccountPlatform,
+  normalizeAccountId,
+  resolveEffectiveAccountDisplayName,
+  toCandidateAccountKey
+}
 
 export type AttachmentFileKind = 'pdf' | 'word' | 'image' | 'other' | 'none'
 export type WorkbenchDocMode = 'pdf' | 'online_pdf' | 'resume' | 'raw'
@@ -124,14 +143,303 @@ export function computeHumanFilterCounts(
 export function formatCandidatePlatformAccountLabel(
   platform: PlatformId,
   accountLabel?: string | null,
-  accountId?: string | null
+  accountId?: string | null,
+  options?: {
+    accountName?: string | null
+    accountDisplayName?: string | null
+    configuredAccounts?: ConfiguredAccountsByPlatform | null
+    multiAccount?: boolean
+    compact?: boolean
+  }
 ): string {
   const short = platformShortLabel(platform)
+  if (options) {
+    const multi =
+      options.multiAccount ??
+      isMultiAccountPlatform(platform, options.configuredAccounts, [accountId])
+    if (!multi) return short
+    const displayName = resolveEffectiveAccountDisplayName({
+      platform,
+      accountId,
+      accountName: options.accountName,
+      accountLabel,
+      accountDisplayName: options.accountDisplayName,
+      configuredAccounts: options.configuredAccounts
+    })
+    return options.compact === false ? `${short} · ${displayName}` : formatPlatformAccountCompact(platform, displayName)
+  }
   const label = typeof accountLabel === 'string' ? accountLabel.trim() : ''
   if (label) return `${short} · ${label}`
   const cleanId = typeof accountId === 'string' ? accountId.trim() : ''
   if (cleanId && cleanId !== 'default') return `${short} · ${cleanId}`
   return short
+}
+
+export interface WorkbenchAccountFilterOption {
+  platform: PlatformId
+  accountId: string
+  slotKey: string
+  displayName: string
+  fullLabel: string
+  isDefault: boolean
+  state: ChannelControlState
+  isLoggedOut: boolean
+  count: number
+}
+
+export interface ScopedJobFilterOption {
+  /** Select `<option value>` (`__scoped__:platform|accountId|jobTitle` when multi-account, else `jobTitle`). */
+  value: string
+  jobTitle: string
+  platform?: PlatformId
+  accountId?: string
+  accountDisplayName?: string
+  isScoped: boolean
+  /** Display label without count suffix, e.g. `[BOSS·陈帆] 硬件工程师` or `高级测试工程师`. */
+  label: string
+  count: number
+}
+
+const SCOPED_JOB_FILTER_PREFIX = '__scoped__:'
+
+export function encodeScopedJobFilterValue(
+  platform: PlatformId,
+  accountId: string | null | undefined,
+  jobTitle: string
+): string {
+  return `${SCOPED_JOB_FILTER_PREFIX}${platform}|${normalizeAccountId(accountId)}|${jobTitle.trim()}`
+}
+
+export function parseScopedJobFilterValue(
+  raw: string | null | undefined
+): { platform: PlatformId; accountId: string; jobTitle: string } | null {
+  if (!raw || !raw.startsWith(SCOPED_JOB_FILTER_PREFIX)) return null
+  const body = raw.slice(SCOPED_JOB_FILTER_PREFIX.length)
+  const firstSep = body.indexOf('|')
+  if (firstSep <= 0) return null
+  const secondSep = body.indexOf('|', firstSep + 1)
+  if (secondSep <= firstSep + 1) return null
+  const plat = body.slice(0, firstSep)
+  if (plat !== 'liepin' && plat !== 'boss' && plat !== 'zhilian' && plat !== '51job') {
+    return null
+  }
+  const accountId = normalizeAccountId(body.slice(firstSep + 1, secondSep))
+  const jobTitle = body.slice(secondSep + 1).trim()
+  if (!jobTitle) return null
+  return { platform: plat, accountId, jobTitle }
+}
+
+export function collectObservedAccountIdsByPlatform(
+  candidates: readonly ReviewCandidate[],
+  fallbackPlatform: PlatformId = 'liepin',
+  batches?: readonly CaptureBatchView[]
+): Map<PlatformId, Set<string>> {
+  const byPlatform = new Map<PlatformId, Set<string>>()
+  const track = (platform: PlatformId, accountId?: string | null) => {
+    let set = byPlatform.get(platform)
+    if (!set) {
+      set = new Set<string>()
+      byPlatform.set(platform, set)
+    }
+    set.add(normalizeAccountId(accountId))
+  }
+  for (const c of candidates) {
+    track(c.platform ?? fallbackPlatform, c.accountId)
+  }
+  if (batches) {
+    for (const b of batches) {
+      track(b.platform, b.accountId)
+    }
+  }
+  return byPlatform
+}
+
+/**
+ * Config-driven + data-fallback account filter options for ReviewWorkbench left rail.
+ * - Single-platform view: returns all configured slots + any extra observed accounts when multi-account; `[]` when single-account.
+ * - `all` platform view: returns all slots of multi-account platforms only (omitting single-account platforms).
+ */
+export function computeWorkbenchAccountFilterOptions(params: {
+  platform: 'all' | PlatformId
+  candidates: readonly ReviewCandidate[]
+  configuredAccounts?: ConfiguredAccountsByPlatform | null
+  enabledPlatforms?: readonly PlatformId[]
+  fallbackPlatform?: PlatformId
+  batches?: readonly CaptureBatchView[]
+}): WorkbenchAccountFilterOption[] {
+  const {
+    platform,
+    candidates,
+    configuredAccounts,
+    enabledPlatforms,
+    fallbackPlatform = 'liepin',
+    batches
+  } = params
+  const observedByPlatform = collectObservedAccountIdsByPlatform(
+    candidates,
+    fallbackPlatform,
+    batches
+  )
+  const countBySlotKey = new Map<string, number>()
+  const observedMetaBySlotKey = new Map<
+    string,
+    { accountName?: string | null; accountLabel?: string | null; accountDisplayName?: string | null }
+  >()
+  for (const c of candidates) {
+    const plat = c.platform ?? fallbackPlatform
+    const accId = normalizeAccountId(c.accountId)
+    const slotKey = `${plat}:${accId}`
+    countBySlotKey.set(slotKey, (countBySlotKey.get(slotKey) ?? 0) + 1)
+    const prev = observedMetaBySlotKey.get(slotKey)
+    if (!prev) {
+      observedMetaBySlotKey.set(slotKey, {
+        accountName: c.accountName,
+        accountLabel: c.accountLabel,
+        accountDisplayName: c.accountDisplayName
+      })
+    } else {
+      if (!prev.accountName && c.accountName) prev.accountName = c.accountName
+      if (!prev.accountLabel && c.accountLabel) prev.accountLabel = c.accountLabel
+      if (!prev.accountDisplayName && c.accountDisplayName) {
+        prev.accountDisplayName = c.accountDisplayName
+      }
+    }
+  }
+
+  const allPlatformOrder: readonly PlatformId[] =
+    enabledPlatforms && enabledPlatforms.length > 0
+      ? enabledPlatforms
+      : ['boss', 'zhilian', 'liepin', '51job']
+  const targetPlatforms: readonly PlatformId[] =
+    platform === 'all' ? allPlatformOrder : [platform]
+
+  const options: WorkbenchAccountFilterOption[] = []
+  for (const plat of targetPlatforms) {
+    const observedSet = observedByPlatform.get(plat)
+    if (!isMultiAccountPlatform(plat, configuredAccounts, observedSet)) continue
+
+    const seenAccountIds = new Set<string>()
+    const configuredSlots = configuredAccounts?.[plat] ?? []
+    for (const slot of configuredSlots) {
+      const accId = normalizeAccountId(slot.accountId)
+      if (seenAccountIds.has(accId)) continue
+      seenAccountIds.add(accId)
+      const slotKey = `${plat}:${accId}`
+      const displayName = slot.displayName || resolveEffectiveAccountDisplayName({
+        platform: plat,
+        accountId: accId,
+        accountName: slot.accountName,
+        accountLabel: slot.accountLabel,
+        configuredAccounts
+      })
+      options.push({
+        platform: plat,
+        accountId: accId,
+        slotKey,
+        displayName,
+        fullLabel: formatPlatformAccountCompact(plat, displayName),
+        isDefault: slot.isDefault ?? accId === DEFAULT_ACCOUNT_SLOT_ID,
+        state: slot.state,
+        isLoggedOut: slot.state === 'logged_out',
+        count: countBySlotKey.get(slotKey) ?? 0
+      })
+    }
+
+    if (observedSet) {
+      const extraIds = [...observedSet].filter((id) => !seenAccountIds.has(id)).sort((a, b) => {
+        if (a === DEFAULT_ACCOUNT_SLOT_ID) return -1
+        if (b === DEFAULT_ACCOUNT_SLOT_ID) return 1
+        return a.localeCompare(b, 'zh-CN')
+      })
+      for (const accId of extraIds) {
+        seenAccountIds.add(accId)
+        const slotKey = `${plat}:${accId}`
+        const meta = observedMetaBySlotKey.get(slotKey)
+        const displayName = resolveEffectiveAccountDisplayName({
+          platform: plat,
+          accountId: accId,
+          accountName: meta?.accountName,
+          accountLabel: meta?.accountLabel,
+          accountDisplayName: meta?.accountDisplayName,
+          configuredAccounts
+        })
+        options.push({
+          platform: plat,
+          accountId: accId,
+          slotKey,
+          displayName,
+          fullLabel: formatPlatformAccountCompact(plat, displayName),
+          isDefault: accId === DEFAULT_ACCOUNT_SLOT_ID,
+          state: 'human_gui',
+          isLoggedOut: false,
+          count: countBySlotKey.get(slotKey) ?? 0
+        })
+      }
+    }
+  }
+
+  return options
+}
+
+export function computeScopedJobFilterOptions(
+  candidates: readonly ReviewCandidate[],
+  configuredAccounts?: ConfiguredAccountsByPlatform | null,
+  fallbackPlatform: PlatformId = 'liepin'
+): ScopedJobFilterOption[] {
+  const observedByPlatform = collectObservedAccountIdsByPlatform(candidates, fallbackPlatform)
+  const map = new Map<string, ScopedJobFilterOption>()
+
+  for (const c of candidates) {
+    const title = c.jobTitle?.trim()
+    if (!title) continue
+    const plat = c.platform ?? fallbackPlatform
+    const multi = isMultiAccountPlatform(plat, configuredAccounts, observedByPlatform.get(plat))
+    if (multi) {
+      const accId = normalizeAccountId(c.accountId)
+      const val = encodeScopedJobFilterValue(plat, accId, title)
+      const existing = map.get(val)
+      if (existing) {
+        existing.count += 1
+      } else {
+        const displayName = resolveEffectiveAccountDisplayName({
+          platform: plat,
+          accountId: accId,
+          accountName: c.accountName,
+          accountLabel: c.accountLabel,
+          accountDisplayName: c.accountDisplayName,
+          configuredAccounts
+        })
+        const compact = formatPlatformAccountCompact(plat, displayName)
+        map.set(val, {
+          value: val,
+          jobTitle: title,
+          platform: plat,
+          accountId: accId,
+          accountDisplayName: displayName,
+          isScoped: true,
+          label: `[${compact}] ${title}`,
+          count: 1
+        })
+      }
+    } else {
+      const existing = map.get(title)
+      if (existing) {
+        existing.count += 1
+      } else {
+        map.set(title, {
+          value: title,
+          jobTitle: title,
+          isScoped: false,
+          label: title,
+          count: 1
+        })
+      }
+    }
+  }
+
+  return [...map.values()].sort(
+    (a, b) => b.count - a.count || a.label.localeCompare(b.label, 'zh-CN')
+  )
 }
 
 export interface ReviewRoundStats {
@@ -154,6 +462,9 @@ export interface PushRoundGroup {
   roundId: string
   platform: PlatformId
   jobTitle: string
+  accountId?: string | null
+  accountLabel?: string | null
+  accountName?: string | null
   candidates: ReviewCandidate[]
 }
 
@@ -345,10 +656,16 @@ function stableShortHashHex(input: string): string {
  */
 export function buildDirectPushRoundId(
   platform: PlatformId,
-  jobTitle?: string | null
+  jobTitle?: string | null,
+  accountId?: string | null
 ): string {
   const normalizedJob = (jobTitle ?? '').trim().replace(/\s+/g, ' ').toLowerCase()
   const suffix = normalizedJob ? stableShortHashHex(normalizedJob) : 'general'
+  const normAcc = normalizeAccountId(accountId)
+  if (normAcc !== DEFAULT_ACCOUNT_SLOT_ID) {
+    const safeAcc = normAcc.replace(/[^a-zA-Z0-9._-]+/g, '-').slice(0, 24) || 'slot'
+    return `direct-push-${platform}-${safeAcc}-${suffix}`
+  }
   return `direct-push-${platform}-${suffix}`
 }
 
@@ -375,17 +692,24 @@ export function groupCandidatesByRoundForPush(
   const groups = new Map<string, PushRoundGroup>()
   for (const c of candidates) {
     const plat = c.platform ?? fallbackPlatform
+    const normAccId = normalizeAccountId(c.accountId)
     const resolvedJobTitle = c.jobTitle?.trim() || fallbackJobTitle
     const explicitRoundId = (c.roundId ?? fallbackRoundId).trim()
-    const roundId = explicitRoundId || buildDirectPushRoundId(plat, c.jobTitle)
-    const existing = groups.get(roundId)
+    const roundId = explicitRoundId || buildDirectPushRoundId(plat, c.jobTitle, normAccId)
+    const groupKey = `${roundId}::${plat}::${normAccId}`
+    const existing = groups.get(groupKey)
     if (existing) {
       existing.candidates.push(c)
+      if (!existing.accountLabel && c.accountLabel) existing.accountLabel = c.accountLabel
+      if (!existing.accountName && c.accountName) existing.accountName = c.accountName
     } else {
-      groups.set(roundId, {
+      groups.set(groupKey, {
         roundId,
         platform: plat,
         jobTitle: resolvedJobTitle,
+        ...(c.accountId ? { accountId: c.accountId } : {}),
+        ...(c.accountLabel ? { accountLabel: c.accountLabel } : {}),
+        ...(c.accountName ? { accountName: c.accountName } : {}),
         candidates: [c]
       })
     }
@@ -401,14 +725,21 @@ export function filterReviewCandidates(
 ): ReviewCandidate[] {
   const q = filters.searchQuery.trim().toLowerCase()
   const jobFilter = filters.jobTitle?.trim() || 'all'
+  const scopedJob = parseScopedJobFilterValue(jobFilter)
   return candidates.filter((c) => {
     const candPlatform = c.platform ?? roundPlatform
+    const candAccId = normalizeAccountId(c.accountId)
     if (filters.platform !== 'all' && candPlatform !== filters.platform) {
       return false
     }
     if (filters.accountId && filters.accountId !== 'all') {
-      const candAccId = (c.accountId ?? '').trim() || 'default'
-      if (candAccId !== filters.accountId) {
+      const targetAcc = filters.accountId.trim()
+      if (targetAcc.includes(':')) {
+        const [ap, aa] = targetAcc.split(':')
+        if (candPlatform !== ap || candAccId !== normalizeAccountId(aa)) {
+          return false
+        }
+      } else if (candAccId !== normalizeAccountId(targetAcc)) {
         return false
       }
     }
@@ -419,7 +750,15 @@ export function filterReviewCandidates(
     ) {
       return false
     }
-    if (jobFilter !== 'all' && (c.jobTitle?.trim() || '') !== jobFilter) {
+    if (scopedJob) {
+      if (
+        candPlatform !== scopedJob.platform ||
+        candAccId !== scopedJob.accountId ||
+        (c.jobTitle?.trim() || '') !== scopedJob.jobTitle
+      ) {
+        return false
+      }
+    } else if (jobFilter !== 'all' && (c.jobTitle?.trim() || '') !== jobFilter) {
       return false
     }
     if (filters.decision !== 'all' && c.decision !== filters.decision) {
@@ -519,19 +858,27 @@ export function computeSelectionSummary(
 ): SelectionSummary {
   const candidateMap = new Map<string, ReviewCandidate>()
   for (const c of allCandidates) {
-    candidateMap.set(c.uid, c)
+    const accKey = toCandidateAccountKey(c.platform ?? '', c.uid, c.accountId)
+    candidateMap.set(accKey, c)
+    if (!candidateMap.has(c.uid)) {
+      candidateMap.set(c.uid, c)
+    }
   }
-  const filteredUidSet = new Set(filteredCandidates.map((c) => c.uid))
+  const filteredKeySet = new Set<string>()
+  for (const c of filteredCandidates) {
+    filteredKeySet.add(toCandidateAccountKey(c.platform ?? '', c.uid, c.accountId))
+    filteredKeySet.add(c.uid)
+  }
 
   const validSelectedUids: string[] = []
   let visibleSelectedCount = 0
   let hiddenSelectedCount = 0
 
-  for (const uid of selectedUids) {
-    const candidate = candidateMap.get(uid)
+  for (const key of selectedUids) {
+    const candidate = candidateMap.get(key)
     if (!candidate || !canSelectCandidateForPush(candidate)) continue
-    validSelectedUids.push(uid)
-    if (filteredUidSet.has(uid)) {
+    validSelectedUids.push(key)
+    if (filteredKeySet.has(key)) {
       visibleSelectedCount += 1
     } else {
       hiddenSelectedCount += 1
@@ -856,8 +1203,16 @@ export function computeRoundFilterOptions(
   return [...byRoundId.values()]
 }
 
-export function toBatchEntryKey(batchId: string | null | undefined, uid: string): string {
+export function toBatchEntryKey(
+  batchId: string | null | undefined,
+  uid: string,
+  platform?: PlatformId | null,
+  accountId?: string | null
+): string {
   const cleanBatch = batchId?.trim() || '__default__'
+  if (platform || (accountId && accountId.trim() && accountId.trim() !== DEFAULT_ACCOUNT_SLOT_ID)) {
+    return `${cleanBatch}::${toCandidateAccountKey(platform ?? '', uid, accountId)}`
+  }
   return `${cleanBatch}::${uid}`
 }
 
@@ -916,19 +1271,41 @@ export function isRunningBatch(batch: CaptureBatchView | null | undefined): bool
 
 export function formatBatchOptionLabel(
   batch: CaptureBatchView,
-  nowMs = Date.now()
+  nowMs = Date.now(),
+  configuredAccounts?: ConfiguredAccountsByPlatform | null,
+  multiAccountOverride?: boolean
 ): string {
+  const multi =
+    multiAccountOverride ??
+    isMultiAccountPlatform(batch.platform, configuredAccounts, [
+      batch.accountId,
+      ...batch.candidates.map((c) => c.accountId)
+    ])
+  const platPart = multi
+    ? formatPlatformAccountCompact(
+        batch.platform,
+        resolveEffectiveAccountDisplayName({
+          platform: batch.platform,
+          accountId: batch.accountId,
+          accountName: batch.accountName,
+          accountLabel: batch.accountLabel,
+          accountDisplayName: batch.accountDisplayName,
+          configuredAccounts
+        })
+      )
+    : platformShortLabel(batch.platform)
+
   if (batch.status === 'running') {
     const activity = batch.activityLabel?.trim() || '正在抓取简历'
     const job = batch.jobTitle?.trim() || '在线简历抓取'
     const countLabel = batch.candidateCount > 0 ? `${batch.candidateCount}人` : '抓取中'
-    return `#${batch.batchNumber} · 进行中 · ${activity} · ${platformShortLabel(batch.platform)} · ${job} (${countLabel})`
+    return `#${batch.batchNumber} · 进行中 · ${activity} · ${platPart} · ${job} (${countLabel})`
   }
   const timeLabel = formatBatchRelativeTime(batch.updatedAt || batch.createdAt, nowMs)
   const parts = [`#${batch.batchNumber}`]
   if (batch.isLatest) parts.push('最新')
   if (timeLabel) parts.push(timeLabel)
-  parts.push(platformShortLabel(batch.platform))
+  parts.push(platPart)
   parts.push(batch.jobTitle?.trim() || '在线简历抓取')
   return `${parts.join(' · ')} (${batch.candidateCount}人)`
 }
@@ -939,8 +1316,9 @@ export function dedupeCandidatesByUid(
   const seen = new Set<string>()
   const unique: ReviewCandidate[] = []
   for (const c of candidates) {
-    if (seen.has(c.uid)) continue
-    seen.add(c.uid)
+    const key = toCandidateAccountKey(c.platform ?? '', c.uid, c.accountId)
+    if (seen.has(key)) continue
+    seen.add(key)
     unique.push(c)
   }
   return unique
@@ -951,7 +1329,7 @@ export function countUniqueCandidatesInBatches(batches: readonly CaptureBatchVie
   for (const batch of batches) {
     for (const c of batch.candidates) {
       const platform = c.platform ?? batch.platform
-      seen.add(`${platform}:${c.uid}`)
+      seen.add(toCandidateAccountKey(platform, c.uid, c.accountId ?? batch.accountId))
     }
   }
   return seen.size
@@ -977,6 +1355,7 @@ export function filterCaptureBatches(
 ): CaptureBatchView[] {
   const result: CaptureBatchView[] = []
   const jobFilter = filters.jobTitle?.trim() || 'all'
+  const scopedJob = parseScopedJobFilterValue(jobFilter)
   const hasNarrowingCandidateFilter =
     Boolean(filters.searchQuery.trim()) ||
     Boolean(filters.accountId && filters.accountId !== 'all') ||
@@ -992,7 +1371,15 @@ export function filterCaptureBatches(
       if (filters.platform !== 'all' && batch.platform !== filters.platform) {
         continue
       }
-      if (jobFilter !== 'all' && batch.jobTitle?.trim() && batch.jobTitle.trim() !== jobFilter) {
+      if (scopedJob) {
+        if (
+          batch.platform !== scopedJob.platform ||
+          normalizeAccountId(batch.accountId) !== scopedJob.accountId ||
+          (batch.jobTitle?.trim() && batch.jobTitle.trim() !== scopedJob.jobTitle)
+        ) {
+          continue
+        }
+      } else if (jobFilter !== 'all' && batch.jobTitle?.trim() && batch.jobTitle.trim() !== jobFilter) {
         continue
       }
     }

@@ -368,6 +368,21 @@ export interface ChannelAccountsListResponse {
   slots: ChannelAccountSlotStatusView[]
 }
 
+/** Read-only configured account slot projection shared across Desktop APIs and Mobile Bridge. */
+export interface ConfiguredAccountProjection {
+  platform: PlatformId
+  accountId: string
+  accountLabel: string
+  labelCustomized?: boolean
+  accountName: string | null
+  /** Deterministic resolved display name (`accountName > accountLabel > 主账号/accountId`, disambiguated on homonyms). */
+  displayName: string
+  isDefault: boolean
+  state: ChannelControlState
+}
+
+export type ConfiguredAccountsByPlatform = Partial<Record<PlatformId, ConfiguredAccountProjection[]>>
+
 export interface BrowserCookieSnapshot {
   name: string
   value: string
@@ -566,6 +581,8 @@ export interface ReviewCandidate {
   platform?: PlatformId
   accountId?: string | null
   accountLabel?: string | null
+  accountName?: string | null
+  accountDisplayName?: string | null
   sourcingChannel?: SourcingChannel | null
   greeted?: boolean
   greetedAt?: string | null
@@ -651,6 +668,8 @@ export interface CaptureBatchView {
   platform: PlatformId
   accountId?: string | null
   accountLabel?: string | null
+  accountName?: string | null
+  accountDisplayName?: string | null
   jobTitle: string | null
   roundId: string | null
   source: CaptureBatchSource
@@ -684,6 +703,7 @@ export interface CaptureBatchListResponse {
   }
   jobs?: string[]
   recommendedJobOptions?: RecommendedJobOption[]
+  configuredAccounts?: ConfiguredAccountsByPlatform
   zhiyuLastSyncAt?: string | null
   zhiyuDegradedError?: ZhiyuSyncDegradedError | null
 }
@@ -1353,6 +1373,7 @@ export interface ArchivedJobSnapshot {
   accountId?: string | null
   accountLabel?: string | null
   accountName?: string | null
+  accountDisplayName?: string | null
   recruitmentType?: LiveJobRecruitmentType
   jobTypeCode?: string | null
   roleKey?: string | null
@@ -1459,6 +1480,7 @@ export interface HistoricalStandardEntry {
   accountId?: string | null
   accountLabel?: string | null
   accountName?: string | null
+  accountDisplayName?: string | null
   /** Strictly null when no real Zhiyu pushed outcomes exist for this historical job. */
   zhiyuStats: HistoricalStandardZhiyuStats | null
 }
@@ -1634,6 +1656,7 @@ export interface JobPromptRecord {
   accountId?: string | null
   accountLabel?: string | null
   accountName?: string | null
+  accountDisplayName?: string | null
   /** Master prompt before per-platform keyword assembly (populated on resolveForJob). */
   masterPrompt?: string
   /** Assembled prompt combining masterPrompt + target platform search keywords. */
@@ -1659,6 +1682,7 @@ export interface AvailableJobOption {
   accountId?: string | null
   accountLabel?: string | null
   accountName?: string | null
+  accountDisplayName?: string | null
   recruitmentType?: LiveJobRecruitmentType
   jobTypeCode?: string | null
   roleKey?: string | null
@@ -1691,6 +1715,7 @@ export interface JobPromptListResponse {
   liveSyncError?: string | null
   liveSyncSummary?: string | null
   syncResults?: JobPromptPlatformSyncItem[]
+  configuredAccounts?: ConfiguredAccountsByPlatform
 }
 
 export interface JobPromptGenerateRequest {

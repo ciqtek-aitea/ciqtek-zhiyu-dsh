@@ -98,6 +98,7 @@ export interface RecordReviewBatchInput {
 export interface UpdateBatchMemberReviewInput {
   roundId?: string | null
   platform?: PlatformId
+  accountId?: string | null
   uid: string
   aliasUids?: readonly string[]
   batchId?: string | null
@@ -1605,6 +1606,18 @@ export class CaptureBatchStore {
       if (uidCandidates.size === 0) return false
       const roundId = normalizeOptionalString(input.roundId)
       const targetBatchId = normalizeOptionalString(input.batchId)
+      const targetAccountScope =
+        input.accountId !== undefined
+          ? (normalizeOptionalString(input.accountId) ?? 'default')
+          : null
+      const matchesAccountScope = (batch: CaptureBatchRecord, member?: CaptureBatchMember): boolean => {
+        if (targetAccountScope === null) return true
+        const effectiveAcc =
+          normalizeOptionalString(member?.accountId) ??
+          normalizeOptionalString(batch.accountId) ??
+          'default'
+        return effectiveAcc === targetAccountScope
+      }
 
       let targetBatch: CaptureBatchRecord | undefined
       if (targetBatchId) {
@@ -1620,6 +1633,7 @@ export class CaptureBatchStore {
               b.members.some(
                 (m) =>
                   uidCandidates.has(m.uid) &&
+                  matchesAccountScope(b, m) &&
                   (m.roundId === roundId || (!m.roundId && b.roundId === roundId))
               )
           )
@@ -1631,14 +1645,17 @@ export class CaptureBatchStore {
           .filter(
             (b) =>
               (!input.platform || b.platform === input.platform) &&
-              b.members.some((m) => uidCandidates.has(m.uid))
+              b.members.some((m) => uidCandidates.has(m.uid) && matchesAccountScope(b, m))
           )
           .sort((a, b) => parseTimestampMs(b.updatedAt) - parseTimestampMs(a.updatedAt))
         targetBatch = fallbackMatching[0]
       }
       if (!targetBatch) return false
 
-      const member = targetBatch.members.find((m) => uidCandidates.has(m.uid))
+      const member =
+        targetBatch.members.find(
+          (m) => uidCandidates.has(m.uid) && matchesAccountScope(targetBatch!, m)
+        ) ?? targetBatch.members.find((m) => uidCandidates.has(m.uid))
       if (!member) return false
 
       if (input.aiDecision !== undefined && !member.aiDecision) {
@@ -1715,18 +1732,23 @@ export class CaptureBatchStore {
     const registerPoolAlias = (
       platform: PlatformId,
       alias: string | null | undefined,
-      canonicalKey: string
+      canonicalKey: string,
+      accountId?: string | null
     ) => {
       const trimmed = alias?.trim()
       if (!trimmed) return
-      const aliasKey = toPoolEntryKey(platform, trimmed)
+      const aliasKey = toPoolEntryKey(platform, trimmed, accountId)
       if (aliasKey !== canonicalKey && !aliasToCanonicalKey.has(aliasKey)) {
         aliasToCanonicalKey.set(aliasKey, canonicalKey)
       }
     }
 
-    const resolveCanonicalKey = (platform: PlatformId, uid: string): string => {
-      const rawKey = toPoolEntryKey(platform, uid)
+    const resolveCanonicalKey = (
+      platform: PlatformId,
+      uid: string,
+      accountId?: string | null
+    ): string => {
+      const rawKey = toPoolEntryKey(platform, uid, accountId)
       return aliasToCanonicalKey.get(rawKey) ?? rawKey
     }
 
@@ -1736,12 +1758,12 @@ export class CaptureBatchStore {
     )
 
     for (const entry of sortedPoolItems) {
-      const key = toPoolEntryKey(entry.platform, entry.uid)
-      registerPoolAlias(entry.platform, entry.candidateRef, key)
-      registerPoolAlias(entry.platform, entry.candidateId, key)
-      registerPoolAlias(entry.platform, entry.resumeId, key)
+      const key = toPoolEntryKey(entry.platform, entry.uid, entry.accountId)
+      registerPoolAlias(entry.platform, entry.candidateRef, key, entry.accountId)
+      registerPoolAlias(entry.platform, entry.candidateId, key, entry.accountId)
+      registerPoolAlias(entry.platform, entry.resumeId, key, entry.accountId)
       for (const alias of entry.aliases ?? []) {
-        registerPoolAlias(entry.platform, alias, key)
+        registerPoolAlias(entry.platform, alias, key, entry.accountId)
       }
       const fallbackTs =
         entry.originalResumeArchivedAt ??
@@ -1813,7 +1835,8 @@ export class CaptureBatchStore {
       })
       for (const cand of round.candidates) {
         const platform = cand.platform ?? round.platform
-        const key = resolveCanonicalKey(platform, cand.uid)
+        const candAccountId = normalizeOptionalString(cand.accountId) ?? null
+        const key = resolveCanonicalKey(platform, cand.uid, candAccountId)
         const existing = canonicalMap.get(key)
         if (existing) {
           existing.pushState = mergeCanonicalPushState(existing.pushState, cand.pushState)
@@ -1861,6 +1884,8 @@ export class CaptureBatchStore {
           canonicalMap.set(key, {
             uid: cand.uid,
             platform,
+            ...(candAccountId ? { accountId: candAccountId } : {}),
+            ...(cand.accountLabel ? { accountLabel: cand.accountLabel } : {}),
             name: cand.name,
             currentTitle: cand.currentTitle,
             company: cand.company,
@@ -1920,6 +1945,22 @@ export class CaptureBatchStore {
           : {})
       }
       for (const uid of tx.candidateUids) {
+        const exactRoundMatches: CanonicalCandidateData[] = []
+        for (const entry of canonicalMap.values()) {
+          if (entry.platform !== tx.platform) continue
+          if (entry.latestRoundId !== tx.roundId) continue
+          const entryKey = resolveCanonicalKey(entry.platform, entry.uid, entry.accountId)
+          const txKeyForEntry = resolveCanonicalKey(tx.platform, uid, entry.accountId)
+          if (entry.uid === uid || entryKey === txKeyForEntry) {
+            exactRoundMatches.push(entry)
+          }
+        }
+        if (exactRoundMatches.length > 0) {
+          for (const entry of exactRoundMatches) {
+            entry.pushState = mergeCanonicalPushState(entry.pushState, txPushState)
+          }
+          continue
+        }
         const key = resolveCanonicalKey(tx.platform, uid)
         const existing = canonicalMap.get(key)
         if (existing) {
@@ -1934,20 +1975,26 @@ export class CaptureBatchStore {
       .filter((b) => b.members.length > 0)
       .map(cloneBatchRecord)
     const liveByBatchId = new Map<string, LiveBatchState>()
+    const sameAccountScope = (a?: string | null, b?: string | null): boolean =>
+      (normalizeOptionalString(a) ?? 'default') === (normalizeOptionalString(b) ?? 'default')
     for (const live of this.liveBatches.values()) {
       const existingReal = realBatches.find(
         (b) =>
           b.batchId === live.batchId ||
           (isTaskTicketSession(live.sessionId) &&
             b.platform === live.platform &&
+            sameAccountScope(b.accountId, live.accountId) &&
             b.sessionId === live.sessionId &&
             (!live.roundId || !b.roundId || b.roundId === live.roundId)) ||
           (b.platform === live.platform &&
+            sameAccountScope(b.accountId, live.accountId) &&
             b.turnId === live.turnId &&
             (b.sessionId ?? '__default__') === live.sessionId)
       )
       if (existingReal) {
         liveByBatchId.set(existingReal.batchId, live)
+        if (!existingReal.accountId && live.accountId) existingReal.accountId = live.accountId
+        if (!existingReal.accountLabel && live.accountLabel) existingReal.accountLabel = live.accountLabel
         if (!existingReal.jobKey && live.jobKey) existingReal.jobKey = live.jobKey
         if (!existingReal.jobTitle && live.jobTitle) existingReal.jobTitle = live.jobTitle
         if (!existingReal.roundId && live.roundId) existingReal.roundId = live.roundId
@@ -1959,6 +2006,8 @@ export class CaptureBatchStore {
         realBatches.push({
           batchId: live.batchId,
           platform: live.platform,
+          ...(live.accountId ? { accountId: live.accountId } : {}),
+          ...(live.accountLabel ? { accountLabel: live.accountLabel } : {}),
           jobKey: live.jobKey,
           jobTitle: live.jobTitle,
           roundId: live.roundId,
@@ -1975,14 +2024,22 @@ export class CaptureBatchStore {
     const coveredCanonicalKeys = new Set<string>()
     for (const batch of realBatches) {
       for (const member of batch.members) {
-        coveredCanonicalKeys.add(resolveCanonicalKey(batch.platform, member.uid))
+        coveredCanonicalKeys.add(
+          resolveCanonicalKey(batch.platform, member.uid, member.accountId ?? batch.accountId)
+        )
       }
     }
 
     // 3. Deterministically backfill `legacy_inferred` batches for uncovered canonical candidates
     const uncoveredGroups = new Map<
       string,
-      { platform: PlatformId; roundKey: string; items: CanonicalCandidateData[] }
+      {
+        platform: PlatformId
+        accountId: string | null
+        accountLabel: string | null
+        roundKey: string
+        items: CanonicalCandidateData[]
+      }
     >()
     for (const [key, canonical] of canonicalMap.entries()) {
       if (coveredCanonicalKeys.has(key)) continue
@@ -2000,13 +2057,19 @@ export class CaptureBatchStore {
         continue
       }
       const roundKey = normalizeOptionalString(canonical.latestRoundId) ?? '__unassigned__'
-      const groupKey = `${canonical.platform}::${roundKey}`
+      const canonicalAccScope = normalizeOptionalString(canonical.accountId) ?? 'default'
+      const groupKey = `${canonical.platform}::${canonicalAccScope}::${roundKey}`
       const group = uncoveredGroups.get(groupKey)
       if (group) {
         group.items.push(canonical)
+        if (!group.accountLabel && canonical.accountLabel) {
+          group.accountLabel = canonical.accountLabel
+        }
       } else {
         uncoveredGroups.set(groupKey, {
           platform: canonical.platform,
+          accountId: normalizeOptionalString(canonical.accountId) ?? null,
+          accountLabel: normalizeOptionalString(canonical.accountLabel) ?? null,
           roundKey,
           items: [canonical]
         })
@@ -2085,13 +2148,21 @@ export class CaptureBatchStore {
           ...(item.sourcingChannel ? { sourcingChannel: item.sourcingChannel } : {}),
           ...(item.greeted ? { greeted: true } : {}),
           ...(item.greetedAt ? { greetedAt: item.greetedAt } : {}),
+          ...(item.accountId ? { accountId: item.accountId } : {}),
+          ...(item.accountLabel ? { accountLabel: item.accountLabel } : {}),
           hasArchivedOriginalResume: item.hasArchivedOriginalResume,
           attachmentVerified: item.attachment.kind === 'original_attachment' && item.attachment.verified
         }))
 
+        const legacyScopeKey =
+          group.accountId && group.accountId !== 'default'
+            ? `${group.accountId}:${group.roundKey}`
+            : group.roundKey
         legacyBatches.push({
-          batchId: buildDeterministicLegacyBatchId(group.platform, group.roundKey, bucketStartMs),
+          batchId: buildDeterministicLegacyBatchId(group.platform, legacyScopeKey, bucketStartMs),
           platform: group.platform,
+          ...(group.accountId ? { accountId: group.accountId } : {}),
+          ...(group.accountLabel ? { accountLabel: group.accountLabel } : {}),
           jobKey: topJobKey,
           jobTitle: topJobTitle,
           roundId,
@@ -2144,7 +2215,11 @@ export class CaptureBatchStore {
       const mergedMembersByKey = new Map<string, CaptureBatchMember>()
       const memberOrder: string[] = []
       for (const member of batch.members) {
-        const key = resolveCanonicalKey(batch.platform, member.uid)
+        const key = resolveCanonicalKey(
+          batch.platform,
+          member.uid,
+          member.accountId ?? batch.accountId
+        )
         const prev = mergedMembersByKey.get(key)
         if (!prev) {
           memberOrder.push(key)
@@ -2464,7 +2539,7 @@ export class CaptureBatchStore {
     for (const view of hydratedViews) {
       for (const cand of view.candidates) {
         const plat = cand.platform ?? view.platform
-        const ck = resolveCanonicalKey(plat, cand.uid)
+        const ck = resolveCanonicalKey(plat, cand.uid, cand.accountId ?? view.accountId)
         const existing = visibleByCanonicalKey.get(ck)
         if (existing) {
           existing.candidates.push(cand)

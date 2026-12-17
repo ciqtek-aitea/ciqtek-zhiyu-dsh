@@ -88,6 +88,8 @@ export interface BotListReviewersResult {
 export interface HttpPushBatchInput {
   roundId?: string | null
   platform: PlatformId
+  accountId?: string | null
+  accountLabel?: string | null
   candidateUids: string[]
   reviewerIds: string[]
   reviewerProfiles?: ReadonlyArray<
@@ -233,10 +235,16 @@ function stableShortHashHex(input: string): string {
  */
 export function buildDirectPushRoundId(
   platform: PlatformId,
-  jobTitle?: string | null
+  jobTitle?: string | null,
+  accountId?: string | null
 ): string {
   const normalizedJob = (jobTitle ?? '').trim().replace(/\s+/g, ' ').toLowerCase()
   const suffix = normalizedJob ? stableShortHashHex(normalizedJob) : 'general'
+  const cleanAcc = typeof accountId === 'string' ? accountId.trim() : ''
+  if (cleanAcc && cleanAcc !== 'default') {
+    const safeAcc = cleanAcc.replace(/[^a-zA-Z0-9._-]+/g, '-').slice(0, 24) || 'slot'
+    return `direct-push-${platform}-${safeAcc}-${suffix}`
+  }
   return `direct-push-${platform}-${suffix}`
 }
 
@@ -620,10 +628,14 @@ export class ZhiyuPushService {
     platform: PlatformId,
     rawCandidateUids: readonly string[],
     existingRound: ReviewRoundFile | null,
-    options: { allowZhilianOfficialExport?: boolean } = {}
+    options: { allowZhilianOfficialExport?: boolean; accountId?: string | null } = {}
   ): Promise<ResolvedCandidateInspection[]> {
     const allowZhilianOfficialExport =
       options.allowZhilianOfficialExport === true && platform === 'zhilian'
+    const targetAccountId =
+      typeof options.accountId === 'string' && options.accountId.trim()
+        ? options.accountId.trim()
+        : undefined
     const allTransactions = await this.configStore.listPushTransactions().catch(() => [])
     const results: ResolvedCandidateInspection[] = []
     const seenCanonical = new Set<string>()
@@ -634,7 +646,7 @@ export class ZhiyuPushService {
       const bareUid = stripPlatformPrefix(trimmed, platform)
 
       const detail = await this.talentPoolStore
-        .getTalentPoolCandidate(bareUid, platform)
+        .getTalentPoolCandidate(bareUid, platform, targetAccountId)
         .catch(() => null)
 
       const aliasSet = new Set<string>([trimmed, bareUid])
@@ -664,21 +676,21 @@ export class ZhiyuPushService {
 
       const resolvedAttachment =
         (await this.talentPoolStore
-          .resolveArchivedAttachment(canonicalUid, platform)
+          .resolveArchivedAttachment(canonicalUid, platform, targetAccountId)
           .catch(() => null)) ??
         (bareUid !== canonicalUid
           ? await this.talentPoolStore
-              .resolveArchivedAttachment(bareUid, platform)
+              .resolveArchivedAttachment(bareUid, platform, targetAccountId)
               .catch(() => null)
           : null)
 
       const resolvedOnlineExport =
         (await this.talentPoolStore
-          .resolveArchivedOnlineResumeExport(canonicalUid, platform)
+          .resolveArchivedOnlineResumeExport(canonicalUid, platform, targetAccountId)
           .catch(() => null)) ??
         (bareUid !== canonicalUid
           ? await this.talentPoolStore
-              .resolveArchivedOnlineResumeExport(bareUid, platform)
+              .resolveArchivedOnlineResumeExport(bareUid, platform, targetAccountId)
               .catch(() => null)
           : null)
 
@@ -1384,15 +1396,21 @@ export class ZhiyuPushService {
       input.platform,
       input.candidateUids,
       existingExplicitRound,
-      { allowZhilianOfficialExport }
+      { allowZhilianOfficialExport, accountId: input.accountId }
     )
     const inferredJobTitle =
       input.jobTitle?.trim() ||
       existingExplicitRound?.jobContext?.title?.trim() ||
       initialInspections.find((i) => i.jobTitle)?.jobTitle?.trim() ||
       '招聘筛选'
+    const effectivePushAccountId =
+      input.accountId?.trim() ||
+      initialInspections.find((i) => i.profileDetail?.profile.accountId)?.profileDetail?.profile
+        .accountId ||
+      null
     const resolvedRoundId =
-      explicitRoundId || buildDirectPushRoundId(input.platform, inferredJobTitle)
+      explicitRoundId ||
+      buildDirectPushRoundId(input.platform, inferredJobTitle, effectivePushAccountId)
     const existingRound =
       resolvedRoundId === explicitRoundId
         ? existingExplicitRound
@@ -1401,7 +1419,8 @@ export class ZhiyuPushService {
       resolvedRoundId === explicitRoundId
         ? initialInspections
         : await this.inspectCandidates(input.platform, input.candidateUids, existingRound, {
-            allowZhilianOfficialExport
+            allowZhilianOfficialExport,
+            accountId: input.accountId
           })
 
     // Pre-push cross-platform duplicate guard (block confirmed already-pushed unless explicitly acknowledged)
@@ -1445,13 +1464,20 @@ export class ZhiyuPushService {
       inspections,
       existingRound
     })
-    const firstCandidateAccount = inspections
-      .map((i) => ({
-        accountId: i.profileDetail?.profile.accountId ?? i.existingRoundCandidate?.accountId ?? null,
-        accountLabel:
-          i.profileDetail?.profile.accountLabel ?? i.existingRoundCandidate?.accountLabel ?? null
-      }))
-      .find((a) => Boolean(a.accountId || a.accountLabel))
+    const firstCandidateAccount =
+      (input.accountId || input.accountLabel
+        ? {
+            accountId: input.accountId ?? null,
+            accountLabel: input.accountLabel ?? null
+          }
+        : undefined) ??
+      inspections
+        .map((i) => ({
+          accountId: i.profileDetail?.profile.accountId ?? i.existingRoundCandidate?.accountId ?? null,
+          accountLabel:
+            i.profileDetail?.profile.accountLabel ?? i.existingRoundCandidate?.accountLabel ?? null
+        }))
+        .find((a) => Boolean(a.accountId || a.accountLabel))
     const account = await this.resolveChannelAccount(
       input.platform,
       input.account,

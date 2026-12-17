@@ -2703,7 +2703,7 @@ export class TalentPoolStore {
       for (const [rawKey, entry] of Object.entries(existing.entries)) {
         if (!entry || typeof entry !== 'object') continue
         const plat: PlatformId = KNOWN_PLATFORMS.has(entry.platform) ? entry.platform : 'liepin'
-        const canonicalKey = toPoolEntryKey(plat, entry.uid || rawKey)
+        const canonicalKey = toPoolEntryKey(plat, entry.uid || rawKey, entry.accountId)
         normalizedEntries[canonicalKey] = {
           ...entry,
           platform: plat
@@ -2741,10 +2741,11 @@ export class TalentPoolStore {
 
   async readOriginalResume(
     uid: string,
-    platform?: PlatformId
+    platform?: PlatformId,
+    accountId?: string | null
   ): Promise<ArchivedOriginalResume | null> {
     const index = await this.readIndex()
-    const entry = this.resolveIndexEntry(index, uid, platform)
+    const entry = this.resolveIndexEntry(index, uid, platform, accountId)
     const dirName = entry?.dirName ?? toSafeTalentDirName(uid)
     return this.readOriginalResumeByDir(dirName)
   }
@@ -2874,12 +2875,28 @@ export class TalentPoolStore {
     let directStubKey: string | null = null
     if (hints.uid && hints.uid.trim() !== '0') {
       let directKey: string | null = null
-      if (index.entries[hints.uid] && (!plat || index.entries[hints.uid].platform === plat)) {
+      const entryMatchesRequestedAccount = (entry: TalentPoolIndexEntry | undefined): boolean => {
+        if (!entry) return false
+        if (requestedAccScope === null) return true
+        return (entry.accountId?.trim() || 'default') === requestedAccScope
+      }
+      if (plat && requestedAccScope) {
+        const accScopedKey = toPoolEntryKey(plat, hints.uid, requestedAccScope)
+        if (entryMatchesRequestedAccount(index.entries[accScopedKey])) {
+          directKey = accScopedKey
+        }
+      }
+      if (
+        !directKey &&
+        index.entries[hints.uid] &&
+        (!plat || index.entries[hints.uid].platform === plat) &&
+        entryMatchesRequestedAccount(index.entries[hints.uid])
+      ) {
         directKey = hints.uid
-      } else if (plat) {
+      } else if (!directKey && plat && (!requestedAccScope || requestedAccScope === 'default')) {
         const scopedKey = toPoolEntryKey(plat, hints.uid)
-        if (index.entries[scopedKey]) directKey = scopedKey
-      } else {
+        if (entryMatchesRequestedAccount(index.entries[scopedKey])) directKey = scopedKey
+      } else if (!directKey && !requestedAccScope) {
         const liepinKey = toPoolEntryKey('liepin', hints.uid)
         if (index.entries[liepinKey]) directKey = liepinKey
       }
@@ -4419,8 +4436,10 @@ export class TalentPoolStore {
 
     for (const candidate of round.candidates) {
       const candidatePlatform: PlatformId = candidate.platform ?? round.platform
+      const incomingRoundAccountId = asNonEmptyString(candidate.accountId) ?? undefined
       const matchedKey = this.findMatchingEntryKeyInIndex(index, {
         platform: candidatePlatform,
+        accountId: incomingRoundAccountId,
         uid: candidate.uid,
         name: candidate.name
       })
@@ -4637,6 +4656,7 @@ export class TalentPoolStore {
     uid: string,
     patch: {
       platform?: PlatformId
+      accountId?: string | null
       decision?: CandidateDecision
       draftReason?: string
       aiDecision?: CandidateDecision
@@ -4648,10 +4668,21 @@ export class TalentPoolStore {
       const index = await this.readIndex()
       const cleanUid = uid.trim()
       if (!cleanUid) return null
-      const matchedKey = this.findMatchingEntryKeyInIndex(index, {
+      const cleanAccId =
+        typeof patch.accountId === 'string' && patch.accountId.trim()
+          ? patch.accountId.trim()
+          : undefined
+      let matchedKey = this.findMatchingEntryKeyInIndex(index, {
         platform: patch.platform,
+        ...(cleanAccId !== undefined ? { accountId: cleanAccId } : {}),
         uid: cleanUid
       })
+      if (!matchedKey && cleanAccId === 'default') {
+        matchedKey = this.findMatchingEntryKeyInIndex(index, {
+          platform: patch.platform,
+          uid: cleanUid
+        })
+      }
       const existingEntry = matchedKey ? index.entries[matchedKey] : undefined
       if (!matchedKey || !existingEntry) return null
 
@@ -5484,26 +5515,48 @@ export class TalentPoolStore {
   private resolveIndexEntry(
     index: TalentPoolIndexFile,
     uidOrKey: string,
-    platform?: PlatformId
+    platform?: PlatformId,
+    accountId?: string | null
   ): TalentPoolIndexEntry | null {
     const trimmed = uidOrKey.trim()
     if (!trimmed) return null
     const split = splitPlatformPrefixedKey(trimmed)
     const effectivePlatform = platform ?? split.platform
+    const cleanAccId =
+      typeof accountId === 'string' && accountId.trim() ? accountId.trim() : null
 
     let directMatch: TalentPoolIndexEntry | null = null
-    if (index.entries[trimmed] && (!platform || index.entries[trimmed].platform === platform)) {
+    if (effectivePlatform && cleanAccId) {
+      const accScoped = index.entries[toPoolEntryKey(effectivePlatform, split.uid, cleanAccId)]
+      if (accScoped) directMatch = accScoped
+    }
+    if (
+      !directMatch &&
+      index.entries[trimmed] &&
+      (!platform || index.entries[trimmed].platform === platform) &&
+      (!cleanAccId || (index.entries[trimmed].accountId?.trim() || 'default') === cleanAccId)
+    ) {
       directMatch = index.entries[trimmed]
-    } else if (effectivePlatform) {
+    } else if (!directMatch && effectivePlatform && (!cleanAccId || cleanAccId === 'default')) {
       const scoped = index.entries[toPoolEntryKey(effectivePlatform, split.uid)]
       if (scoped) directMatch = scoped
-    } else {
+    } else if (!directMatch && !cleanAccId) {
       const liepinScoped = index.entries[toPoolEntryKey('liepin', trimmed)]
       if (liepinScoped) directMatch = liepinScoped
     }
 
     if (directMatch && (directMatch.hasOriginalResume || isCanonicalUserUid(directMatch.uid))) {
       return directMatch
+    }
+
+    const rankAndPick = (list: TalentPoolIndexEntry[]): TalentPoolIndexEntry | null => {
+      if (list.length === 0) return null
+      list.sort((a, b) => {
+        const origDiff = Number(b.hasOriginalResume) - Number(a.hasOriginalResume)
+        if (origDiff !== 0) return origDiff
+        return Number(isCanonicalUserUid(b.uid)) - Number(isCanonicalUserUid(a.uid))
+      })
+      return list[0]!
     }
 
     const candidates: TalentPoolIndexEntry[] = []
@@ -5522,14 +5575,21 @@ export class TalentPoolStore {
         candidates.push(entry)
       }
     }
-    if (candidates.length > 0) {
-      candidates.sort((a, b) => {
-        const origDiff = Number(b.hasOriginalResume) - Number(a.hasOriginalResume)
-        if (origDiff !== 0) return origDiff
-        return Number(isCanonicalUserUid(b.uid)) - Number(isCanonicalUserUid(a.uid))
-      })
-      return candidates[0]!
+    if (cleanAccId) {
+      const exactAccMatches = candidates.filter(
+        (e) => (e.accountId?.trim() || 'default') === cleanAccId
+      )
+      const pickedExact = rankAndPick(exactAccMatches)
+      if (pickedExact) return pickedExact
+      if (directMatch) return directMatch
+      // Safe legacy fallback: if no exact account match exists, allow legacy records without explicit accountId
+      const legacyMatches = candidates.filter((e) => !e.accountId || !e.accountId.trim())
+      const pickedLegacy = rankAndPick(legacyMatches)
+      if (pickedLegacy) return pickedLegacy
+      return null
     }
+    const pickedAny = rankAndPick(candidates)
+    if (pickedAny) return pickedAny
     return directMatch
   }
 
@@ -5589,11 +5649,12 @@ export class TalentPoolStore {
 
   async getTalentPoolCandidate(
     uid: string,
-    platform?: PlatformId
+    platform?: PlatformId,
+    accountId?: string | null
   ): Promise<TalentPoolCandidateDetail | null> {
     await this.ensureHydratedOnce()
     const index = await this.readIndex()
-    const entry = this.resolveIndexEntry(index, uid, platform)
+    const entry = this.resolveIndexEntry(index, uid, platform, accountId)
     const dirName = entry?.dirName ?? toSafeTalentDirName(uid)
     const profile = await this.readProfileByDir(dirName)
     if (!profile) return null
@@ -5952,11 +6013,12 @@ export class TalentPoolStore {
 
   async resolveArchivedAttachment(
     uid: string,
-    platform?: PlatformId
+    platform?: PlatformId,
+    accountId?: string | null
   ): Promise<ResolvedArchivedAttachment | null> {
     await this.ensureHydratedOnce()
     const index = await this.readIndex()
-    const entry = this.resolveIndexEntry(index, uid, platform)
+    const entry = this.resolveIndexEntry(index, uid, platform, accountId)
     const dirName = entry?.dirName ?? toSafeTalentDirName(uid)
     const profile = await this.readProfileByDir(dirName)
     if (!profile) return null
@@ -6229,11 +6291,12 @@ export class TalentPoolStore {
    */
   async resolveArchivedOnlineResumeExport(
     uid: string,
-    platform?: PlatformId
+    platform?: PlatformId,
+    accountId?: string | null
   ): Promise<ResolvedArchivedOnlineResumeExport | null> {
     await this.ensureHydratedOnce()
     const index = await this.readIndex()
-    const entry = this.resolveIndexEntry(index, uid, platform)
+    const entry = this.resolveIndexEntry(index, uid, platform, accountId)
     const dirName = entry?.dirName ?? toSafeTalentDirName(uid)
     const profile = await this.readProfileByDir(dirName)
     const exp = profile?.onlineResumeExport

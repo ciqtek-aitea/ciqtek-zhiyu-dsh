@@ -512,12 +512,13 @@ describe('CaptureBatchStore & Automatic Per-Turn Multi-Batch History', () => {
       })
       expect(res.status).toBe(200)
       const data = (res.body as { ok: true; data: CaptureBatchListResponse }).data
-      expect(data).toEqual({
+      expect(data).toMatchObject({
         batches: [],
         totalUniqueCandidates: 0,
         totalBatchEntries: 0,
         humanCounts: { suitable: 0, unsuitable: 0, unreviewed: 0 }
       })
+      expect(data.configuredAccounts).toBeDefined()
     } finally {
       host.dispose()
     }
