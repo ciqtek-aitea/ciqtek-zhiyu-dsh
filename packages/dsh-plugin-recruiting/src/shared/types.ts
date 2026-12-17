@@ -2547,3 +2547,50 @@ export interface BeisenPhoneUpdateSsePayload {
   readonly activePollingCount: number
   readonly updatedAt: string
 }
+
+export type GuideReadinessSubsystem =
+  | 'channels'
+  | 'zhiyu'
+  | 'beisen'
+  | 'mobile'
+  | 'commission'
+
+export interface GuidePlatformReadinessItem {
+  readonly platform: PlatformId
+  readonly label: string
+  readonly totalSlots: number
+  readonly onlineSlots: number
+  readonly loggedIn: boolean
+  readonly needsAttention: boolean
+}
+
+export interface RecruitingGuideReadinessResponse {
+  readonly enabledPlatforms: PlatformId[]
+  readonly disabledPlatforms: PlatformId[]
+  readonly platforms: {
+    readonly ready: boolean
+    readonly loggedInPlatformCount: number
+    readonly enabledPlatformCount: number
+    readonly totalOnlineAccounts: number
+    readonly totalConfiguredAccounts: number
+    readonly items: GuidePlatformReadinessItem[]
+  }
+  readonly zhiyu: {
+    readonly ready: boolean
+    readonly expired: boolean
+  }
+  readonly beisen: {
+    readonly ready: boolean
+    readonly personalWebReady: boolean
+    readonly personalWebState: BeisenPersonalWebState
+    readonly openApiReady: boolean
+  }
+  readonly mobile: {
+    readonly ready: boolean
+    readonly pairedDeviceCount: number
+    readonly relayConfigured: boolean
+  }
+  readonly commissionVisible: boolean
+  readonly degradedSubsystems: GuideReadinessSubsystem[]
+  readonly checkedAt: string
+}

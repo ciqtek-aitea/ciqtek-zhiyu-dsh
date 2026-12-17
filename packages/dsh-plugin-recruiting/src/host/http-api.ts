@@ -46,17 +46,21 @@ import {
 import {
   DEFAULT_ACCOUNT_SLOT_ID,
   DEFAULT_LIEPIN_ONLINE_EXPORT_FORMAT,
+  type BeisenPersonalWebState,
   type CandidateDecision,
   type CaptureBatchListResponse,
   type CaptureBatchView,
   type ChannelAccountSlotStatusView,
   type ChannelAccountsListResponse,
   type ChannelSessionStatus,
+  type GuidePlatformReadinessItem,
+  type GuideReadinessSubsystem,
   type JobPromptListResponse,
   type JobPromptPlatform,
   type JobPromptPlatformSyncItem,
   type LiepinOnlineExportFormat,
   type PlatformId,
+  type RecruitingGuideReadinessResponse,
   type ResolvedChannelAccountSlot,
   type ReviewCandidate,
   type SourcingChannel,
@@ -158,6 +162,8 @@ export interface RecruitingHttpRouterDependencies {
   roundProgressTracker?: RoundProgressTracker
   roundHygieneSupervisor?: RoundHygieneSupervisor
   diagnosticsExecutor?: CommandExecutor
+  /** Optional local-only override for Sales Commission visibility in HR User Guide. */
+  isCommissionVisible?: () => boolean
 }
 
 export interface RecruitingHttpRouter {
@@ -3115,6 +3121,169 @@ export function createRecruitingHttpRouter(
           }
           const status = await deps.dingtalkHmService.getStatus()
           return jsonOk({ ok: true, data: status, ...status })
+        }
+
+        if (method === 'GET' && cleanPath === '/api/recruiting/guide/readiness') {
+          const GUIDE_PLATFORM_DISPLAY_ORDER: readonly PlatformId[] = [
+            'boss',
+            'zhilian',
+            'liepin',
+            '51job'
+          ]
+          const GUIDE_PLATFORM_SHORT_LABEL: Readonly<Record<PlatformId, string>> = {
+            boss: 'BOSS',
+            zhilian: '智联',
+            liepin: '猎聘',
+            '51job': '51job'
+          }
+          const isSlotVerifiedOnline = (st: ChannelSessionStatus): boolean => {
+            if (
+              st.state === 'ai_running' ||
+              st.state === 'syncing_to_ai' ||
+              st.state === 'pausing_ai'
+            ) {
+              return true
+            }
+            if (st.state === 'human_gui') {
+              return (
+                Boolean(st.accountId?.trim()) ||
+                Boolean(st.accountName?.trim()) ||
+                st.protocolAllowed === true
+              )
+            }
+            return false
+          }
+          const isSlotNeedsAttention = (st: ChannelSessionStatus): boolean =>
+            st.state === 'intervention_required' ||
+            Boolean(st.workspaceWarning?.isRiskHold) ||
+            Boolean(st.workspaceWarning?.canClearStop)
+
+          const degradedSubsystems: GuideReadinessSubsystem[] = []
+
+          let disabledPlatforms: PlatformId[] = []
+          let enabledPlatforms: PlatformId[] = [...GUIDE_PLATFORM_DISPLAY_ORDER]
+          const platformItems: GuidePlatformReadinessItem[] = []
+          let totalOnlineAccounts = 0
+          let totalConfiguredAccounts = 0
+
+          try {
+            disabledPlatforms = configStore.getDisabledPlatformsSync()
+            const disabledSet = new Set<PlatformId>(disabledPlatforms)
+            enabledPlatforms = GUIDE_PLATFORM_DISPLAY_ORDER.filter((p) => !disabledSet.has(p))
+            const allSlots = configStore.listAllAccountSlotsSync()
+            for (const platform of enabledPlatforms) {
+              const configured = allSlots[platform] ?? []
+              const slotIds =
+                configured.length > 0
+                  ? configured.map((slot) => slot.accountId)
+                  : [DEFAULT_ACCOUNT_SLOT_ID]
+              let onlineSlots = 0
+              let needsAttention = false
+              for (const accountId of slotIds) {
+                const st = coordinator.getStatus(platform, accountId)
+                if (isSlotVerifiedOnline(st)) {
+                  onlineSlots += 1
+                }
+                if (isSlotNeedsAttention(st)) {
+                  needsAttention = true
+                }
+              }
+              totalConfiguredAccounts += slotIds.length
+              totalOnlineAccounts += onlineSlots
+              platformItems.push({
+                platform,
+                label: GUIDE_PLATFORM_SHORT_LABEL[platform],
+                totalSlots: slotIds.length,
+                onlineSlots,
+                loggedIn: onlineSlots > 0,
+                needsAttention
+              })
+            }
+          } catch {
+            degradedSubsystems.push('channels')
+          }
+
+          let zhiyuReady = false
+          let zhiyuExpired = false
+          try {
+            const zhiyuAuth = await zhiyuClient.getAuthStatus(false)
+            zhiyuReady = Boolean(zhiyuAuth?.authenticated)
+            zhiyuExpired = Boolean(!zhiyuReady && zhiyuAuth?.error)
+          } catch {
+            degradedSubsystems.push('zhiyu')
+          }
+
+          let beisenPersonalWebReady = false
+          let beisenPersonalWebState: BeisenPersonalWebState = 'logged_out'
+          let beisenOpenApiReady = false
+          try {
+            if (!deps.beisenService) {
+              degradedSubsystems.push('beisen')
+            } else {
+              const beisenStatus = await deps.beisenService.getStatus({ verifyWebLive: false })
+              beisenOpenApiReady = Boolean(beisenStatus?.configured)
+              beisenPersonalWebState = beisenStatus?.personalWeb?.state ?? 'logged_out'
+              beisenPersonalWebReady = beisenPersonalWebState === 'online'
+            }
+          } catch {
+            degradedSubsystems.push('beisen')
+          }
+
+          let mobilePairedCount = 0
+          let mobileRelayConfigured = false
+          try {
+            const mobileStatus = await mobileRelayService.getStatus(false)
+            mobilePairedCount = Array.isArray(mobileStatus?.devices) ? mobileStatus.devices.length : 0
+            mobileRelayConfigured = Boolean(mobileStatus?.configured)
+          } catch {
+            degradedSubsystems.push('mobile')
+          }
+
+          let commissionVisible = false
+          try {
+            if (typeof deps.isCommissionVisible === 'function') {
+              commissionVisible = Boolean(deps.isCommissionVisible())
+            } else if (deps.commissionRuntimeManager) {
+              commissionVisible =
+                deps.commissionRuntimeManager.getDomainResolver().findCommissionBots().length > 0
+            }
+          } catch {
+            degradedSubsystems.push('commission')
+            commissionVisible = false
+          }
+
+          const loggedInPlatformCount = platformItems.filter((item) => item.loggedIn).length
+          const readiness: RecruitingGuideReadinessResponse = {
+            enabledPlatforms,
+            disabledPlatforms,
+            platforms: {
+              ready: loggedInPlatformCount > 0,
+              loggedInPlatformCount,
+              enabledPlatformCount: enabledPlatforms.length,
+              totalOnlineAccounts,
+              totalConfiguredAccounts,
+              items: platformItems
+            },
+            zhiyu: {
+              ready: zhiyuReady,
+              expired: zhiyuExpired
+            },
+            beisen: {
+              ready: beisenPersonalWebReady,
+              personalWebReady: beisenPersonalWebReady,
+              personalWebState: beisenPersonalWebState,
+              openApiReady: beisenOpenApiReady
+            },
+            mobile: {
+              ready: mobilePairedCount > 0,
+              pairedDeviceCount: mobilePairedCount,
+              relayConfigured: mobileRelayConfigured
+            },
+            commissionVisible,
+            degradedSubsystems,
+            checkedAt: new Date().toISOString()
+          }
+          return jsonOk({ ok: true, data: readiness, ...readiness })
         }
 
         if (method === 'GET' && cleanPath === '/api/recruiting/preferences') {

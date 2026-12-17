@@ -53,6 +53,7 @@ import type {
   PlatformId,
   PlatformKeywordsMap,
   PushTransaction,
+  RecruitingGuideReadinessResponse,
   ResolvedChannelAccountSlot,
   ReviewRoundFile,
   RoundSummary,
@@ -479,6 +480,7 @@ export interface RecruitingApiClient {
     resetToBundled?: boolean
   }) => Promise<CliUpdateResultView>
   getPreferences?: () => Promise<RecruitingPreferencesView>
+  getGuideReadiness?: () => Promise<RecruitingGuideReadinessResponse>
   updatePreferences?: (
     patch: Partial<RecruitingPreferencesView>
   ) => Promise<RecruitingPreferencesView>
@@ -1202,6 +1204,11 @@ export function createFetchRecruitingApiClient(
       fetchJsonEnvelope<RecruitingPreferencesView>(
         fetchImpl,
         `${prefix}/api/recruiting/preferences`
+      ),
+    getGuideReadiness: () =>
+      fetchJsonEnvelope<RecruitingGuideReadinessResponse>(
+        fetchImpl,
+        `${prefix}/api/recruiting/guide/readiness`
       ),
     updatePreferences: (patch) =>
       fetchJsonEnvelope<RecruitingPreferencesView>(
