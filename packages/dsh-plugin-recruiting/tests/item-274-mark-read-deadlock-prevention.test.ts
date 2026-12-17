@@ -340,7 +340,7 @@ describe('Item #274 Phase 2B: autoMarkRead hardening, lock telemetry, watcher & 
       expect(delivered).toHaveLength(0)
       expect(watcher.listActiveAlerts()).toHaveLength(0)
 
-      // Case B: Dead-PID accept-attachment inside BOSS <64-hex>/account.lock (hasSubmission: false) -> MUST detect & report accurate copy!
+      // Case B: Dead-PID accept-attachment inside BOSS <64-hex>/account.lock (unknown receipt, hasSubmission: false) -> MUST detect & report accurate copy!
       await writeJson(path.join(bossJournalDir, 'account.lock'), {
         requestId: 'req_accept_att_99',
         pid: 90063,
@@ -349,6 +349,13 @@ describe('Item #274 Phase 2B: autoMarkRead hardening, lock telemetry, watcher & 
       await writeJson(path.join(bossJournalDir, 'req_accept_att_99.intent.json'), {
         requestId: 'req_accept_att_99',
         operation: 'accept-attachment'
+      })
+      await writeJson(path.join(bossJournalDir, 'req_accept_att_99.receipt.json'), {
+        requestId: 'req_accept_att_99',
+        operation: 'accept-attachment',
+        ok: false,
+        outcome: 'unknown',
+        effectConfirmed: false
       })
 
       clockMs += 5_000

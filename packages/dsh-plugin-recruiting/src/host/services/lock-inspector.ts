@@ -3,6 +3,7 @@ import type fsSync from 'node:fs'
 import fs from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
+import { DatabaseSync } from 'node:sqlite'
 import type {
   ClearDeadLockResolvedDisposition,
   LocalRequestAuditProof,
@@ -40,7 +41,7 @@ export const WRITE_LOCK_ERROR_CODES = new Set([
 export const WRITE_LOCK_ERROR_RE =
   /\b(?:WRITE_LOCK_PRESENT|UNRESOLVED_REQUESTS|UNRESOLVED_REQUEST_INTENT|ACCOUNT_LOCK_PRESENT|ACCOUNT_LOCK_UNRESOLVED|ACCOUNT_ACTION_UNRESOLVED|STALE_WRITE_LOCK_DEAD_PID|STALE_WRITE_LOCK|WRITE_LOCK_STUCK|EXTERNAL_ACTION_UNKNOWN|ACCOUNT_BUSY|ACCOUNT_LOCKED|LOCK_BUSY|STALE_ACCOUNT_LOCK)\b/i
 
-export type InspectedLockKind = 'write_journal' | 'session_mutex' | 'pacing_mutex'
+export type InspectedLockKind = 'write_journal' | 'session_mutex' | 'pacing_mutex' | 'reconcile_mutex'
 
 export interface InspectedLockRecord {
   lockPath: string
@@ -238,6 +239,17 @@ export function isPacingMutexLockFilename(name: string): boolean {
   return base === 'last-request.json.lock' || base.endsWith('.last-request.json.lock')
 }
 
+export function isReconcileMutexLockFilename(name: string): boolean {
+  const base = path.basename(name).trim().toLowerCase()
+  return base === 'reconcile.lock' || base.endsWith('.reconcile.lock')
+}
+
+export function isReconcileMutexLockOperation(op?: string | null): boolean {
+  if (!op) return false
+  const lower = op.trim().toLowerCase().replace(/_/g, '-')
+  return lower === 'reconcile' || lower === 'journal-reconcile'
+}
+
 export function isSelfHealingPacingLockOperation(op?: string | null): boolean {
   if (!op) return false
   const lower = op.trim().toLowerCase()
@@ -251,7 +263,8 @@ export function isSelfHealingPacingLockReport(
 ): boolean {
   if (
     lockDetails &&
-    isSelfHealingPacingLockOperation(lockDetails.operation) &&
+    (isSelfHealingPacingLockOperation(lockDetails.operation) ||
+      isReconcileMutexLockOperation(lockDetails.operation)) &&
     lockDetails.pidAlive === false
   ) {
     return true
@@ -263,6 +276,9 @@ export function isSelfHealingPacingLockReport(
     return true
   }
   if (/\.last-request\.json\.lock\b/i.test(msg) && /\bpidAlive\s*=\s*false\b/i.test(msg)) {
+    return true
+  }
+  if (/\breconcile\.lock\b/i.test(msg) && !/\bpidAlive\s*=\s*true\b/i.test(msg)) {
     return true
   }
   return false
@@ -864,17 +880,28 @@ export async function inspectSlotLocksAndIntents(
         }
       }
 
+      const isEmptyLockFile = !stat.isDirectory() && !lockReadFailed && rawContent.trim().length === 0
       const isPacingMutex =
         isPacingMutexLockFilename(target.fileName) || isSelfHealingPacingLockOperation(operation)
+      const isReconcileMutex =
+        !isPacingMutex &&
+        (isReconcileMutexLockFilename(target.fileName) || isReconcileMutexLockOperation(operation))
       const lockKind: InspectedLockKind = isPacingMutex
         ? 'pacing_mutex'
-        : target.sourceArea === 'account_sessions'
-          ? 'session_mutex'
-          : 'write_journal'
+        : isReconcileMutex
+          ? 'reconcile_mutex'
+          : target.sourceArea === 'account_sessions'
+            ? 'session_mutex'
+            : 'write_journal'
 
       const stale = pidAlive === false || (pid === null && ageMs >= staleLockThresholdMs)
+      const suppressedSelfHealingReconcile =
+        isReconcileMutex &&
+        pidAlive !== true &&
+        (pidAlive === false || isEmptyLockFile || ageMs >= staleLockThresholdMs)
       const suppressedIdempotentMarkRead =
         !isPacingMutex &&
+        !isReconcileMutex &&
         !unreadable &&
         stale &&
         pidAlive === false &&
@@ -883,6 +910,7 @@ export async function inspectSlotLocksAndIntents(
       const lowerIntentStatus = intentStatus?.toLowerCase() ?? ''
       const provenPreSubmission = Boolean(
         !isPacingMutex &&
+          !isReconcileMutex &&
           !unreadable &&
           pidAlive === false &&
           hasSubmission === false &&
@@ -920,7 +948,7 @@ export async function inspectSlotLocksAndIntents(
         ageMs,
         stale,
         suppressedIdempotentMarkRead,
-        suppressedSelfHealing: isPacingMutex
+        suppressedSelfHealing: isPacingMutex || suppressedSelfHealingReconcile
       })
     } catch {
       // Lock file removed concurrently
@@ -2491,5 +2519,672 @@ export async function settleDeadWriteLockOfflineOnDisk(params: {
     settled: true,
     archivedLockPath,
     auditRecordPath
+  }
+}
+
+export const SQLITE_UNRESOLVED_ACTION_STATUSES = Object.freeze([
+  'prepared',
+  'dispatching',
+  'submitted',
+  'pending',
+  'unknown',
+  'submitted_or_unknown'
+] as const)
+
+const SQLITE_UNRESOLVED_STATUS_SET = new Set<string>(SQLITE_UNRESOLVED_ACTION_STATUSES)
+
+export interface InspectedSqliteUnresolvedAction {
+  ledgerPath: string
+  requestId: string
+  account: string | null
+  budget: string | null
+  status: string
+  createdAt: string | null
+  updatedAt: string | null
+  hasSubmission: boolean
+  provenPreSubmission: boolean
+}
+
+export interface SlotSqliteActionsInspectionResult {
+  ledgerPath: string | null
+  exists: boolean
+  hasActionsTable: boolean
+  unresolvedActions: InspectedSqliteUnresolvedAction[]
+}
+
+/**
+ * Resolves `<workspaceDir>/招聘档案/<platform>/<platform>-ledger.sqlite` (respecting safe
+ * `paths.dataRoot` in `当前配置.json` when present) with symlink and regular-file guards.
+ */
+export async function resolvePlatformLedgerSqlitePath(
+  platform: PlatformId,
+  workspaceDir?: string | null
+): Promise<string | null> {
+  if (typeof workspaceDir !== 'string' || !workspaceDir.trim()) return null
+  const resolvedInput = path.resolve(expandHomeDirLocal(workspaceDir.trim()))
+  let rootStat: fsSync.Stats
+  try {
+    rootStat = await fs.lstat(resolvedInput)
+  } catch {
+    return null
+  }
+  if (rootStat.isSymbolicLink() || !rootStat.isDirectory()) return null
+
+  let realRoot: string
+  try {
+    realRoot = await fs.realpath(resolvedInput)
+  } catch {
+    return null
+  }
+
+  let dataRootRel = path.join('招聘档案', platform)
+  try {
+    const cfgPath = path.join(realRoot, '招聘配置', platform, '当前配置.json')
+    const cfgObj = await readJsonSafe(cfgPath)
+    const pathsObj =
+      cfgObj?.paths && typeof cfgObj.paths === 'object' && !Array.isArray(cfgObj.paths)
+        ? (cfgObj.paths as Record<string, unknown>)
+        : null
+    if (typeof pathsObj?.dataRoot === 'string' && pathsObj.dataRoot.trim()) {
+      const candidateRoot = path.resolve(realRoot, pathsObj.dataRoot.trim())
+      const relCheck = path.relative(realRoot, candidateRoot)
+      if (!relCheck.startsWith('..') && !path.isAbsolute(relCheck)) {
+        dataRootRel = relCheck || dataRootRel
+      }
+    }
+  } catch {
+    // Non-fatal: fall back to canonical 招聘档案/<platform>
+  }
+
+  const dbPath = path.resolve(realRoot, dataRootRel, `${platform}-ledger.sqlite`)
+  try {
+    const stat = await fs.lstat(dbPath)
+    if (stat.isSymbolicLink() || !stat.isFile()) return null
+    return dbPath
+  } catch {
+    return null
+  }
+}
+
+/**
+ * Zero-network, read-only inspection of unresolved rows in `<platform>-ledger.sqlite`'s
+ * `actions` table (`status IN ('prepared','dispatching','submitted','pending','unknown','submitted_or_unknown')`).
+ */
+export async function inspectPlatformSqliteUnresolvedActions(
+  platform: PlatformId,
+  workspaceDir?: string | null,
+  options: {
+    expectedUserId?: string | null
+    requestId?: string | null
+  } = {}
+): Promise<SlotSqliteActionsInspectionResult> {
+  const empty: SlotSqliteActionsInspectionResult = {
+    ledgerPath: null,
+    exists: false,
+    hasActionsTable: false,
+    unresolvedActions: []
+  }
+  const ledgerPath = await resolvePlatformLedgerSqlitePath(platform, workspaceDir)
+  if (!ledgerPath) return empty
+
+  const explicitExpected = normalizeExpectedUserId(options.expectedUserId)
+  const resolvedExpected =
+    explicitExpected ??
+    (workspaceDir ? await resolvePlatformExpectedUserIdFromWorkspace(platform, workspaceDir) : null)
+  const requestedId = options.requestId?.trim() || null
+
+  let db: DatabaseSync | null = null
+  try {
+    db = new DatabaseSync(ledgerPath, { readOnly: true })
+    const tableRow = db
+      .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'actions'")
+      .get() as { name?: string } | undefined
+    if (!tableRow?.name) {
+      return { ledgerPath, exists: true, hasActionsTable: false, unresolvedActions: [] }
+    }
+
+    const colRows = db.prepare('PRAGMA table_info(actions)').all() as Array<{ name?: string }>
+    const cols = new Set(colRows.map((c) => String(c.name ?? '').toLowerCase()))
+    if (!cols.has('request_id') || !cols.has('status')) {
+      return { ledgerPath, exists: true, hasActionsTable: true, unresolvedActions: [] }
+    }
+
+    const selectCols = [
+      'request_id',
+      cols.has('account') ? 'account' : 'NULL AS account',
+      cols.has('budget') ? 'budget' : 'NULL AS budget',
+      'status',
+      cols.has('created_at') ? 'created_at' : 'NULL AS created_at',
+      cols.has('updated_at') ? 'updated_at' : 'NULL AS updated_at'
+    ].join(', ')
+
+    const rawRows = db
+      .prepare(
+        `SELECT ${selectCols} FROM actions WHERE lower(status) IN ('prepared','dispatching','submitted','pending','unknown','submitted_or_unknown')`
+      )
+      .all() as Array<{
+      request_id?: unknown
+      account?: unknown
+      budget?: unknown
+      status?: unknown
+      created_at?: unknown
+      updated_at?: unknown
+    }>
+
+    const mapped: InspectedSqliteUnresolvedAction[] = []
+    for (const row of rawRows) {
+      const requestId = sanitizeSafeToken(row.request_id)
+      const status = sanitizeSafeToken(row.status)
+      if (!requestId || !status || !SQLITE_UNRESOLVED_STATUS_SET.has(status.toLowerCase())) {
+        continue
+      }
+      if (requestedId && requestId !== requestedId) continue
+      const lowerStatus = status.toLowerCase()
+      const budget = sanitizeSafeToken(row.budget)
+      const account =
+        typeof row.account === 'string' && row.account.trim() ? row.account.trim() : null
+      const hasSubmission = lowerStatus !== 'prepared' && !isIdempotentReadStateOperation(budget)
+      mapped.push({
+        ledgerPath,
+        requestId,
+        account,
+        budget,
+        status,
+        createdAt: sanitizeIsoTimestamp(row.created_at),
+        updatedAt: sanitizeIsoTimestamp(row.updated_at),
+        hasSubmission,
+        provenPreSubmission: !hasSubmission && lowerStatus === 'prepared'
+      })
+    }
+
+    // If a shared ledger contains rows for multiple distinct accounts AND one matches `resolvedExpected`,
+    // scope the sweep to `resolvedExpected` so foreign accounts stay untouched.
+    let scoped = mapped
+    if (!requestedId && resolvedExpected && mapped.length > 0) {
+      const distinctAccounts = new Set(mapped.map((r) => r.account).filter(Boolean))
+      if (distinctAccounts.size > 1 && distinctAccounts.has(resolvedExpected)) {
+        scoped = mapped.filter((r) => !r.account || r.account === resolvedExpected)
+      }
+    }
+
+    return {
+      ledgerPath,
+      exists: true,
+      hasActionsTable: true,
+      unresolvedActions: scoped
+    }
+  } catch {
+    return { ledgerPath, exists: true, hasActionsTable: false, unresolvedActions: [] }
+  } finally {
+    try {
+      db?.close()
+    } catch {
+      // Ignore close error
+    }
+  }
+}
+
+function mapDispositionToSqliteActionStatus(disposition: ClearDeadLockResolvedDisposition): string {
+  if (disposition === 'confirmed_sent') return 'confirmed'
+  if (disposition === 'confirmed_not_sent') return 'failed'
+  return 'abandoned_no_retry'
+}
+
+/**
+ * Item #372 Layer 2: Atomically settles unresolved rows in `<platform>-ledger.sqlite`'s `actions`
+ * table (`status IN ('prepared','dispatching','submitted','pending','unknown','submitted_or_unknown')`)
+ * with mandatory `0600` backup inside `chmod 700` `backupDir` and post-update `PRAGMA integrity_check = ok`.
+ */
+export async function settlePlatformSqliteUnresolvedActionsOffline(params: {
+  platform: PlatformId
+  workspaceDir?: string | null
+  expectedUserId?: string | null
+  disposition: ClearDeadLockResolvedDisposition
+  requestIds?: readonly string[] | null
+  dispositionByRequestId?: ReadonlyMap<string, ClearDeadLockResolvedDisposition>
+  backupDir?: string | null
+  onlyPrepared?: boolean
+  now?: () => number
+}): Promise<{
+  ledgerPath: string | null
+  settledCount: number
+  settledRequestIds: string[]
+  backedUpFiles: string[]
+  integrityOk: boolean
+}> {
+  const inspected = await inspectPlatformSqliteUnresolvedActions(
+    params.platform,
+    params.workspaceDir,
+    { expectedUserId: params.expectedUserId }
+  )
+  if (!inspected.ledgerPath || !inspected.hasActionsTable) {
+    return {
+      ledgerPath: inspected.ledgerPath,
+      settledCount: 0,
+      settledRequestIds: [],
+      backedUpFiles: [],
+      integrityOk: true
+    }
+  }
+
+  const filterSet =
+    params.requestIds && params.requestIds.length > 0
+      ? new Set(params.requestIds.map((id) => id.trim()).filter(Boolean))
+      : null
+  const targets = inspected.unresolvedActions.filter((row) => {
+    if (filterSet && !filterSet.has(row.requestId)) return false
+    if (params.onlyPrepared === true && row.status.toLowerCase() !== 'prepared') return false
+    return true
+  })
+
+  if (targets.length === 0) {
+    return {
+      ledgerPath: inspected.ledgerPath,
+      settledCount: 0,
+      settledRequestIds: [],
+      backedUpFiles: [],
+      integrityOk: true
+    }
+  }
+
+  // Mandatory 0600 backup copy BEFORE mutating SQLite
+  const backedUpFiles: string[] = []
+  if (params.backupDir) {
+    await fs.mkdir(params.backupDir, { recursive: true, mode: 0o700 })
+    await fs.chmod(params.backupDir, 0o700).catch(() => undefined)
+    for (const suffix of ['', '-wal', '-shm'] as const) {
+      const srcPath = `${inspected.ledgerPath}${suffix}`
+      try {
+        const st = await fs.lstat(srcPath)
+        if (st.isSymbolicLink() || !st.isFile()) continue
+        const destName = path.basename(srcPath)
+        const destPath = path.join(params.backupDir, destName)
+        const alreadyBackedUp = await fs
+          .lstat(destPath)
+          .then((s) => s.isFile())
+          .catch(() => false)
+        if (!alreadyBackedUp) {
+          const buf = await fs.readFile(srcPath)
+          await fs.writeFile(destPath, buf, { mode: 0o600 })
+          await fs.chmod(destPath, 0o600).catch(() => undefined)
+        }
+        backedUpFiles.push(destName)
+      } catch {
+        // Optional sidecar (-wal/-shm) absent
+      }
+    }
+  }
+
+  const nowIso = new Date((params.now ?? Date.now)()).toISOString()
+  const settledRequestIds: string[] = []
+  let db: DatabaseSync | null = null
+  let integrityOk = false
+  try {
+    db = new DatabaseSync(inspected.ledgerPath)
+    db.exec('PRAGMA busy_timeout = 5000')
+    const colRows = db.prepare('PRAGMA table_info(actions)').all() as Array<{ name?: string }>
+    const cols = new Set(colRows.map((c) => String(c.name ?? '').toLowerCase()))
+    const hasUpdatedAt = cols.has('updated_at')
+
+    const statusFilterSql =
+      params.onlyPrepared === true
+        ? "lower(status) = 'prepared'"
+        : "lower(status) IN ('prepared','dispatching','submitted','pending','unknown','submitted_or_unknown')"
+    const updateStmt = hasUpdatedAt
+      ? db.prepare(`UPDATE actions SET status = ?, updated_at = ? WHERE request_id = ? AND ${statusFilterSql}`)
+      : db.prepare(`UPDATE actions SET status = ? WHERE request_id = ? AND ${statusFilterSql}`)
+
+    db.exec('BEGIN IMMEDIATE')
+    try {
+      for (const row of targets) {
+        const rowDisp = params.dispositionByRequestId?.get(row.requestId) ?? params.disposition
+        const targetStatus = mapDispositionToSqliteActionStatus(rowDisp)
+        const changeRes = hasUpdatedAt
+          ? updateStmt.run(targetStatus, nowIso, row.requestId)
+          : updateStmt.run(targetStatus, row.requestId)
+        if (Number(changeRes?.changes ?? 0) > 0) {
+          settledRequestIds.push(row.requestId)
+        }
+      }
+      db.exec('COMMIT')
+    } catch (err) {
+      try {
+        db.exec('ROLLBACK')
+      } catch {
+        // Ignore rollback failure
+      }
+      throw err
+    }
+
+    const integrityRows = db.prepare('PRAGMA integrity_check').all() as Array<{
+      integrity_check?: string
+    }>
+    integrityOk =
+      integrityRows.length === 1 &&
+      String(integrityRows[0]?.integrity_check ?? '').trim().toLowerCase() === 'ok'
+    if (!integrityOk) {
+      const err = new Error(
+        `SQLite PRAGMA integrity_check failed for ${path.basename(inspected.ledgerPath)}`
+      ) as Error & { code?: string }
+      err.code = 'SQLITE_INTEGRITY_CHECK_FAILED'
+      throw err
+    }
+  } finally {
+    try {
+      db?.close()
+    } catch {
+      // Ignore close error
+    }
+  }
+
+  return {
+    ledgerPath: inspected.ledgerPath,
+    settledCount: settledRequestIds.length,
+    settledRequestIds,
+    backedUpFiles,
+    integrityOk
+  }
+}
+
+async function isLockLiveOnDiskNow(
+  lockPath: string,
+  checkPidAlive: (pid: number) => boolean
+): Promise<boolean> {
+  try {
+    const stat = await fs.lstat(lockPath)
+    if (stat.isSymbolicLink()) return true
+    let raw = ''
+    if (stat.isDirectory()) {
+      for (const metaName of ['owner.json', 'lock.json', 'pid']) {
+        const metaPath = path.join(lockPath, metaName)
+        try {
+          const mStat = await fs.lstat(metaPath)
+          if (mStat.isSymbolicLink() || !mStat.isFile()) continue
+          raw = await fs.readFile(metaPath, 'utf8')
+          if (raw.trim()) break
+        } catch {
+          // Try next metadata file
+        }
+      }
+    } else if (stat.isFile()) {
+      raw = await fs.readFile(lockPath, 'utf8')
+    }
+    const parsed = parseLockContent(raw)
+    return parsed.pid !== null && checkPidAlive(parsed.pid)
+  } catch {
+    return false
+  }
+}
+
+async function settleBossPreSubmissionReceiptOffline(
+  lockDir: string,
+  requestId: string,
+  operation: string | null,
+  metadata: { reason: string; archivedBy: string; now?: () => number }
+): Promise<boolean> {
+  try {
+    const receiptPath = path.join(lockDir, `${requestId}.receipt.json`)
+    const existing = await readReceiptFileStatus(receiptPath)
+    if (existing.present) return false
+    const subInfo = await inspectSubmissionFile(path.join(lockDir, `${requestId}.submission.json`))
+    if (subInfo.present) return false
+    const nowIso = new Date((metadata.now ?? Date.now)()).toISOString()
+    await atomicWritePrivateJson(receiptPath, {
+      ok: false,
+      outcome: 'failure',
+      requestId,
+      operation: operation ?? 'write',
+      effectConfirmed: false,
+      businessOk: false,
+      platformAccepted: false,
+      definitiveNoEffect: true,
+      reconciled: true,
+      reconciledOutcome: 'confirmed_not_sent',
+      reconciledAt: nowIso,
+      reconcileReason: metadata.reason,
+      noRetryConfirmed: true,
+      archivedBy: metadata.archivedBy,
+      finishedAt: nowIso
+    })
+    return true
+  } catch {
+    return false
+  }
+}
+
+export interface AutoHealSlotLocksResult {
+  healedCount: number
+  healedLocks: Array<{
+    lockPath: string
+    displayPath: string
+    lockKind: InspectedLockKind
+    requestId: string | null
+    operation: string | null
+    reason: string
+    archivedPath: string | null
+  }>
+  settledIntents: string[]
+  skippedDueToRiskHold: boolean
+  inspection: SlotLockInspectionResult
+}
+
+/**
+ * Item #372 Layer 1: 0-second silent self-heal for proven zero-side-effect junk locks:
+ * - `reconcile.lock` (`reconcile_mutex`) with dead PID, 0-byte, or aged unreadable (NEVER live PID!)
+ * - Dead-PID `pacing_mutex` / uncorroborated dead `session_mutex`
+ * - Dead-PID idempotent `mark-read` locks
+ * - Dead-PID proven pre-submission locks (`provenPreSubmission === true && hasSubmission === false && !receiptPresent`)
+ *   with 0 corroborating submitted write intents
+ *
+ * HARD REDLINES — NEVER touches:
+ * (a) any live-PID lock (`pidAlive === true`, re-verified with TOCTOU guard right before unlink),
+ * (b) any real interrupted write where `hasSubmission === true` or `!provenPreSubmission` / `unreadable`,
+ * (c) any slot with an active platform risk/captcha hold (`platform-stop.json` or `state.hold`).
+ */
+export async function autoHealZeroSideEffectSlotLocks(
+  slotDir: string,
+  options: {
+    platform: PlatformId
+    expectedUserId?: string | null
+    workspaceDir?: string | null
+    now?: () => number
+    isPidAlive?: (pid: number) => boolean
+    staleLockThresholdMs?: number
+    archivedBy?: string
+    /** When true, only heals read-only/non-write junk locks (`reconcile_mutex`, `pacing_mutex`, uncorroborated dead `session_mutex`, dead `mark-read`) and preserves `provenPreSubmission` write locks. */
+    nonWriteJunkOnly?: boolean
+    /** When true, only heals stale/0-byte read-only `reconcile.lock` (`reconcile_mutex`) without touching write/session locks. */
+    reconcileMutexOnly?: boolean
+  }
+): Promise<AutoHealSlotLocksResult> {
+  const checkPidAlive = options.isPidAlive ?? defaultIsPidAlive
+  const archivedBy = options.archivedBy?.trim() || 'dsh-layer1-silent-self-heal'
+
+  const inspection = await inspectSlotLocksAndIntents(slotDir, {
+    platform: options.platform,
+    expectedUserId: options.expectedUserId,
+    workspaceDir: options.workspaceDir,
+    now: options.now,
+    isPidAlive: checkPidAlive,
+    staleLockThresholdMs: options.staleLockThresholdMs
+  })
+
+  // Hard Redline (c): NEVER auto-heal anything when a platform risk/captcha hold is active
+  const riskHold = await inspectSlotRiskHold(slotDir, {
+    platform: options.platform,
+    expectedUserId: options.expectedUserId,
+    workspaceDir: options.workspaceDir
+  }).catch(() => ({ hasActiveRiskHold: false }))
+  if (riskHold.hasActiveRiskHold) {
+    return {
+      healedCount: 0,
+      healedLocks: [],
+      settledIntents: [],
+      skippedDueToRiskHold: true,
+      inspection
+    }
+  }
+
+  const submittedOrUnknownIntents = inspection.unresolvedIntents.filter(
+    (i) => i.hasSubmission || i.receiptPresent || i.unreadable || !i.provenPreSubmission
+  )
+
+  const healedLocks: AutoHealSlotLocksResult['healedLocks'] = []
+  const settledIntents: string[] = []
+
+  for (const lock of inspection.locks) {
+    // Hard Redline (a): NEVER touch any live-PID lock
+    if (lock.pidAlive === true) continue
+
+    let healReason: string | null = null
+    let isPreSubmissionWrite = false
+    let isDeadMarkRead = false
+
+    if (lock.lockKind === 'reconcile_mutex' && lock.suppressedSelfHealing) {
+      healReason =
+        'Layer-1 silent self-heal: 0-byte or dead-PID read-only reconcile.lock (no live reconcile PID)'
+    } else if (options.reconcileMutexOnly) {
+      continue
+    } else if (
+      (lock.lockKind === 'pacing_mutex' && lock.pidAlive === false) ||
+      (lock.lockKind === 'session_mutex' &&
+        lock.suppressedSelfHealing &&
+        lock.pidAlive === false &&
+        !lock.unreadable)
+    ) {
+      healReason =
+        'Layer-1 silent self-heal: dead-PID non-blocking pacing/session mutex with 0 corroborating write intents'
+    } else if (
+      lock.pidAlive === false &&
+      !lock.unreadable &&
+      lock.hasSubmission === false &&
+      isIdempotentReadStateOperation(lock.operation)
+    ) {
+      healReason = 'Layer-1 silent self-heal: dead-PID idempotent mark-read lock (0 side effects)'
+      isDeadMarkRead = true
+    } else if (
+      !options.nonWriteJunkOnly &&
+      lock.pidAlive === false &&
+      !lock.unreadable &&
+      lock.provenPreSubmission === true &&
+      lock.hasSubmission === false &&
+      !lock.receiptPresent &&
+      submittedOrUnknownIntents.length === 0
+    ) {
+      const matchingIntent = lock.requestId
+        ? inspection.allUnresolvedIntents.find((i) => i.requestId === lock.requestId) ?? null
+        : null
+      if (
+        !matchingIntent ||
+        (matchingIntent.provenPreSubmission &&
+          !matchingIntent.hasSubmission &&
+          !matchingIntent.receiptPresent &&
+          !matchingIntent.unreadable)
+      ) {
+        healReason =
+          'Layer-1 silent self-heal: dead-PID proven pre-submission lock (hasSubmission=false, !receiptPresent, 0 submitted intents)'
+        isPreSubmissionWrite = true
+      }
+    }
+
+    if (!healReason) continue
+
+    // TOCTOU re-check right before archiving/unlinking
+    if (await isLockLiveOnDiskNow(lock.lockPath, checkPidAlive)) continue
+
+    const archivedPath = await archiveLockFileToResolved(lock.lockPath, {
+      requestId: lock.requestId,
+      operation: lock.operation,
+      pid: lock.pid,
+      pidAlive: lock.pidAlive,
+      hasSubmission: false,
+      reason: healReason,
+      archivedBy
+    })
+    if (!archivedPath) continue
+
+    healedLocks.push({
+      lockPath: lock.lockPath,
+      displayPath: lock.displayPath,
+      lockKind: lock.lockKind,
+      requestId: lock.requestId,
+      operation: lock.operation,
+      reason: healReason,
+      archivedPath
+    })
+
+    if ((isPreSubmissionWrite || isDeadMarkRead) && lock.requestId) {
+      const matchingIntent =
+        inspection.allUnresolvedIntents.find((i) => i.requestId === lock.requestId) ?? null
+      if (isPreSubmissionWrite) {
+        if (options.platform === 'boss') {
+          const wroteReceipt = await settleBossPreSubmissionReceiptOffline(
+            lock.lockDir,
+            lock.requestId,
+            lock.operation,
+            { reason: healReason, archivedBy, now: options.now }
+          )
+          if (wroteReceipt) settledIntents.push(lock.requestId)
+        } else if (matchingIntent) {
+          const settled = await settlePreSubmissionIntentOfflineOnDisk(
+            options.platform,
+            matchingIntent,
+            { reason: healReason, archivedBy, now: options.now }
+          )
+          if (settled) settledIntents.push(lock.requestId)
+        }
+        // Keep SQLite `actions` synchronized ONLY for proven `prepared` rows if present
+        if (options.workspaceDir && (options.platform === 'liepin' || options.platform === '51job')) {
+          const stamp = new Date((options.now ?? Date.now)()).toISOString().replace(/[:.]/g, '-')
+          await settlePlatformSqliteUnresolvedActionsOffline({
+            platform: options.platform,
+            workspaceDir: options.workspaceDir,
+            expectedUserId: options.expectedUserId,
+            disposition: 'confirmed_not_sent',
+            requestIds: [lock.requestId],
+            onlyPrepared: true,
+            backupDir: path.join(slotDir, 'resolved', `self-heal-sqlite-${stamp}-${randomUUID().slice(0, 6)}`),
+            now: options.now
+          }).catch(() => undefined)
+        }
+      } else if (isDeadMarkRead && matchingIntent && options.platform !== 'boss') {
+        // Also settle dead mark-read intent if it is marked prepared/definitiveNoEffect
+        if (matchingIntent.provenPreSubmission) {
+          const settled = await settlePreSubmissionIntentOfflineOnDisk(
+            options.platform,
+            matchingIntent,
+            { reason: healReason, archivedBy, now: options.now }
+          )
+          if (settled) settledIntents.push(lock.requestId)
+        }
+      }
+    }
+  }
+
+  if (healedLocks.length === 0) {
+    return {
+      healedCount: 0,
+      healedLocks: [],
+      settledIntents: [],
+      skippedDueToRiskHold: false,
+      inspection
+    }
+  }
+
+  const refreshedInspection = await inspectSlotLocksAndIntents(slotDir, {
+    platform: options.platform,
+    expectedUserId: options.expectedUserId,
+    workspaceDir: options.workspaceDir,
+    now: options.now,
+    isPidAlive: checkPidAlive,
+    staleLockThresholdMs: options.staleLockThresholdMs
+  })
+
+  return {
+    healedCount: healedLocks.length,
+    healedLocks,
+    settledIntents,
+    skippedDueToRiskHold: false,
+    inspection: refreshedInspection
   }
 }

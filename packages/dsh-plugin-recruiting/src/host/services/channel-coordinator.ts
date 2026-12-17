@@ -40,10 +40,12 @@ import {
   MULTI_DEVICE_COLLISION_SUSPECTED_CODE,
   ZHILIAN_ERROR_CIRCUIT_OPEN_CODE,
   archiveLockFileToResolved,
+  autoHealZeroSideEffectSlotLocks,
   backupDeadLockArtifacts,
   defaultIsPidAlive,
   formatLockTelemetrySummary,
   inspectLocalRequestAuditProof,
+  inspectPlatformSqliteUnresolvedActions,
   inspectSlotLocksAndIntents,
   inspectSlotRiskHold,
   inspectZhilianHealthSignals,
@@ -51,9 +53,11 @@ import {
   isSelfHealingPacingLockReport,
   isWriteLockErrorCode,
   settleDeadWriteLockOfflineOnDisk,
+  settlePlatformSqliteUnresolvedActionsOffline,
   settlePreSubmissionIntentOfflineOnDisk,
   summarizeUnresolvedIntents,
   type InspectedLockRecord,
+  type InspectedSqliteUnresolvedAction,
   type InspectedUnresolvedIntent,
   type SlotLockInspectionResult
 } from './lock-inspector.js'
@@ -4756,12 +4760,21 @@ export class ChannelSessionCoordinator {
     const { platform, slotKey } = this.resolveSlotTarget(target)
     const slotDir = this.getSlotStateDir(slotKey)
     const slotWorkspace = this.getSlotWorkspaceDir(slotKey)
-    const lockInspection = await inspectSlotLocksAndIntents(slotDir, {
+    const selfHealRes = await autoHealZeroSideEffectSlotLocks(slotDir, {
       platform,
       workspaceDir: slotWorkspace,
       now: this.now,
-      isPidAlive: this.isPidAlive
+      isPidAlive: this.isPidAlive,
+      archivedBy: 'dsh-layer1-coordinator-self-heal'
     }).catch(() => null)
+    const lockInspection =
+      selfHealRes?.inspection ??
+      (await inspectSlotLocksAndIntents(slotDir, {
+        platform,
+        workspaceDir: slotWorkspace,
+        now: this.now,
+        isPidAlive: this.isPidAlive
+      }).catch(() => null))
     if (lockInspection && (lockInspection.staleLocks.length > 0 || lockInspection.unresolvedIntents.length > 0)) {
       const code = lockInspection.staleLocks.length > 0 ? 'WRITE_LOCK_PRESENT' : 'UNRESOLVED_REQUESTS'
       return buildLockOrUnresolvedWorkspaceWarning(platform, code, lockInspection)
@@ -4820,12 +4833,21 @@ export class ChannelSessionCoordinator {
       if (isWriteLockErrorCode(code, message)) {
         const slotDir = this.getSlotStateDir(slotKey)
         const slotWorkspace = this.getSlotWorkspaceDir(slotKey)
-        const lockInspection = await inspectSlotLocksAndIntents(slotDir, {
+        const selfHealRes = await autoHealZeroSideEffectSlotLocks(slotDir, {
           platform,
           workspaceDir: slotWorkspace,
           now: this.now,
-          isPidAlive: this.isPidAlive
+          isPidAlive: this.isPidAlive,
+          archivedBy: 'dsh-layer1-warning-self-heal'
         }).catch(() => null)
+        const lockInspection =
+          selfHealRes?.inspection ??
+          (await inspectSlotLocksAndIntents(slotDir, {
+            platform,
+            workspaceDir: slotWorkspace,
+            now: this.now,
+            isPidAlive: this.isPidAlive
+          }).catch(() => null))
         const primaryLock =
           lockInspection?.staleLocks[0] ??
           lockInspection?.suppressedMarkReadLocks[0] ??
@@ -4835,14 +4857,16 @@ export class ChannelSessionCoordinator {
         if (
           !primaryLock &&
           !primaryIntent &&
-          isSelfHealingPacingLockReport(code, message)
+          ((selfHealRes?.healedCount ?? 0) > 0 || isSelfHealingPacingLockReport(code, message))
         ) {
           return {
             code,
             message:
-              message ||
-              `${platformDisplayName(platform)}存在已退出进程的节流互斥锁，将在下次请求自动回收，无需人工清理。`,
-            remediation: '该文件为可自愈的请求节流锁，下次正常执行时会自动回收，不影响业务写入。',
+              (selfHealRes?.healedCount ?? 0) > 0
+                ? `${platformDisplayName(platform)}已自动静默清理 ${selfHealRes!.healedCount} 个零副作用残留锁，通道已恢复，无需人工处理。`
+                : message ||
+                  `${platformDisplayName(platform)}存在已退出进程的节流/对账互斥锁，将在下次请求自动回收，无需人工清理。`,
+            remediation: '该文件为可自愈的只读/节流或预提交残留锁，系统已自动归档清理，不影响业务写入。',
             canReconcileStaleLock: false
           }
         }
@@ -5148,12 +5172,23 @@ export class ChannelSessionCoordinator {
     const label = platformDisplayName(platform)
     const confirmDisposition = normalizeStaleLockConfirmDisposition(options.confirmDisposition)
 
-    const inspected = await inspectSlotLocksAndIntents(slotDir, {
+    // Item #372 Layer 1: Silently clean up stale/0-byte `reconcile.lock` first so it never interferes with UI recovery
+    const preHealReconcile = await autoHealZeroSideEffectSlotLocks(slotDir, {
       platform,
       workspaceDir: slotWorkspace,
       now: this.now,
-      isPidAlive: this.isPidAlive
-    })
+      isPidAlive: this.isPidAlive,
+      archivedBy: 'dsh-reconcile-stale-lock:layer1-reconcile-lock',
+      reconcileMutexOnly: true
+    }).catch(() => null)
+    const inspected =
+      preHealReconcile?.inspection ??
+      (await inspectSlotLocksAndIntents(slotDir, {
+        platform,
+        workspaceDir: slotWorkspace,
+        now: this.now,
+        isPidAlive: this.isPidAlive
+      }))
 
     // Redline 2: Refuse with HTTP 409 if any live PID holds an active lock
     const requestedIdSet = new Set(
@@ -6146,8 +6181,8 @@ export class ChannelSessionCoordinator {
       })
     }
 
-    // Item #336: For non-BOSS platforms (`zhilian`, `liepin`, `51job`), also settle proven pre-submission
-    // `prepared` intent records on disk offline (zero network, zero resend) so remainingUnresolvedCount reaches 0.
+    // Item #336 + Item #372: For non-BOSS platforms (`zhilian`, `liepin`, `51job`), also settle proven pre-submission
+    // `prepared` intent records on disk offline (zero network, zero resend) AND sync SQLite `actions` so remainingUnresolvedCount reaches 0.
     if (
       platform !== 'boss' &&
       matchingUnresolvedIntent &&
@@ -6160,6 +6195,18 @@ export class ChannelSessionCoordinator {
         archivedBy: 'dsh-reconcile-stale-lock',
         now: this.now
       })
+      if ((platform === 'liepin' || platform === '51job') && targetRequestId && slotWorkspace) {
+        const stamp = new Date(this.now()).toISOString().replace(/[:.]/g, '-')
+        await settlePlatformSqliteUnresolvedActionsOffline({
+          platform,
+          workspaceDir: slotWorkspace,
+          disposition: 'confirmed_not_sent',
+          requestIds: [targetRequestId],
+          onlyPrepared: true,
+          backupDir: path.join(slotDir, 'resolved', `reconcile-sqlite-${stamp}`),
+          now: this.now
+        }).catch(() => undefined)
+      }
     }
 
     const refreshed = await refreshStatusAfterClear()
@@ -6188,13 +6235,16 @@ export class ChannelSessionCoordinator {
   }
 
   /**
-   * Item #339: Strictly controlled offline dead-write-lock settlement for `@zp` direct HR turns.
+   * Item #339 + Item #372 Layer 2: Strictly controlled one-shot offline dead-lock + SQLite sweep for `@zp` direct HR turns.
    * Hard guarantees:
    * - ZERO network calls (`networkCalls: 0`) and NEVER resends any message/greet.
    * - Hard rejects live PID locks (`ACCOUNT_LOCK_ACTIVE_PID`) or active slot execution.
    * - NEVER touches `platform-stop.json` or `account-sessions/<hash>.state.json` `hold`;
-   *   if only a risk hold exists (no dead write lock), hard rejects with `BOT_CLEAR_HOLD_FORBIDDEN`.
-   * - Always creates a `chmod 700` backup snapshot BEFORE mutating any lock/intent/receipt file.
+   *   if only a risk hold exists (no dead locks, intents, or unresolved SQLite actions), hard rejects with `BOT_CLEAR_HOLD_FORBIDDEN`.
+   * - Sweeps ALL dead/orphan locks (`account.lock`, `reconcile.lock`, `account-sessions/*.lock`, etc.),
+   *   ALL unresolved intent files, AND synchronized SQLite `actions` unresolved rows in ONE call (or scoped to explicit `requestId`).
+   * - Always creates a `chmod 700` backup snapshot (mode `0600` files including `.sqlite`) BEFORE mutating disk or SQLite,
+   *   and verifies `PRAGMA integrity_check = ok`.
    * - Supports all 4 platforms (`boss`, `zhilian`, `liepin`, `51job`) and multi-account disambiguation.
    */
   async clearDeadWriteLockOffline(
@@ -6261,11 +6311,12 @@ export class ChannelSessionCoordinator {
         resolvedAccountName = this.getStatus(matched.slotKey).accountName ?? null
       }
     } else {
-      // Multi-account disambiguation: inspect all slots on this platform offline
+      // Multi-account disambiguation: inspect all slots on this platform offline (locks + intents + SQLite actions)
       const affectedSlots: Array<{
         slot: ResolvedChannelAccountSlot
         accountName: string | null
         inspected: SlotLockInspectionResult
+        sqliteActions: InspectedSqliteUnresolvedAction[]
         riskHold: Awaited<ReturnType<typeof inspectSlotRiskHold>>
       }> = []
       const activePidSlots: Array<{
@@ -6286,6 +6337,7 @@ export class ChannelSessionCoordinator {
           now: this.now,
           isPidAlive: this.isPidAlive
         })
+        const sqliteInfo = await inspectPlatformSqliteUnresolvedActions(platform, slotWorkspace)
         const riskHold = await inspectSlotRiskHold(slotDir, {
           platform,
           workspaceDir: slotWorkspace
@@ -6294,14 +6346,21 @@ export class ChannelSessionCoordinator {
         if (inspected.activePidLocks.length > 0) {
           activePidSlots.push({ slot, activeLock: inspected.activePidLocks[0]! })
         }
-        const deadLocks = [...inspected.staleLocks, ...inspected.suppressedMarkReadLocks]
+        const deadLocks = [
+          ...inspected.staleLocks,
+          ...inspected.suppressedMarkReadLocks,
+          ...inspected.selfHealingLocks.filter((l) => l.pidAlive !== true)
+        ]
         const hasDeadOrUnresolved =
-          deadLocks.length > 0 || inspected.allUnresolvedIntents.length > 0
+          deadLocks.length > 0 ||
+          inspected.allUnresolvedIntents.length > 0 ||
+          sqliteInfo.unresolvedActions.length > 0
         if (hasDeadOrUnresolved) {
           affectedSlots.push({
             slot,
             accountName: st.accountName ?? null,
             inspected,
+            sqliteActions: sqliteInfo.unresolvedActions,
             riskHold
           })
         } else if (
@@ -6317,22 +6376,34 @@ export class ChannelSessionCoordinator {
       }
 
       if (affectedSlots.length > 1) {
-        const candidates = affectedSlots.map(({ slot, accountName, inspected }) => {
+        const candidates = affectedSlots.map(({ slot, accountName, inspected, sqliteActions }) => {
           const primaryLock =
-            inspected.staleLocks[0] ?? inspected.suppressedMarkReadLocks[0] ?? null
+            inspected.staleLocks[0] ??
+            inspected.suppressedMarkReadLocks[0] ??
+            inspected.selfHealingLocks.find((l) => l.pidAlive !== true) ??
+            null
           const primaryIntent =
             inspected.unresolvedIntents[0] ?? inspected.allUnresolvedIntents[0] ?? null
+          const primarySqlite = sqliteActions[0] ?? null
           return {
             accountId: slot.accountId,
             slotKey: slot.slotKey,
             label: slot.label,
             accountName,
-            requestId: primaryLock?.requestId ?? primaryIntent?.requestId ?? null,
-            operation: primaryLock?.operation ?? primaryIntent?.operation ?? null,
-            hasSubmission: primaryLock?.hasSubmission ?? primaryIntent?.hasSubmission ?? false
+            requestId: primaryLock?.requestId ?? primaryIntent?.requestId ?? primarySqlite?.requestId ?? null,
+            operation: primaryLock?.operation ?? primaryIntent?.operation ?? primarySqlite?.budget ?? null,
+            hasSubmission:
+              primaryLock?.hasSubmission ??
+              primaryIntent?.hasSubmission ??
+              primarySqlite?.hasSubmission ??
+              false
           }
         })
         const defaultSlot = slots.find((s) => s.isDefault) ?? slots[0]!
+        const totalRemaining = affectedSlots.reduce(
+          (acc, a) => acc + a.inspected.allUnresolvedIntents.length + a.sqliteActions.length,
+          0
+        )
         return {
           ok: false,
           action: 'disambiguation_required',
@@ -6359,10 +6430,13 @@ export class ChannelSessionCoordinator {
           riskHoldPresent: affectedSlots.some((a) => a.riskHold.hasActiveRiskHold),
           riskHoldUntouched: true,
           riskHoldDetails: null,
-          remainingUnresolvedCount: affectedSlots.reduce(
-            (acc, a) => acc + a.inspected.allUnresolvedIntents.length,
-            0
-          ),
+          clearedLocks: 0,
+          clearedIntents: 0,
+          clearedSqliteActions: 0,
+          remainingUnresolved: totalRemaining,
+          remainingUnresolvedCount: totalRemaining,
+          readyToWork: false,
+          sqliteIntegrityOk: true,
           candidates
         }
       }
@@ -6414,11 +6488,15 @@ export class ChannelSessionCoordinator {
       )
     }
 
+    const requestedId = options.requestId?.trim() || null
     const inspected = await inspectSlotLocksAndIntents(slotDir, {
       platform,
       workspaceDir: slotWorkspace,
       now: this.now,
       isPidAlive: this.isPidAlive
+    })
+    const sqliteInfo = await inspectPlatformSqliteUnresolvedActions(platform, slotWorkspace, {
+      requestId: requestedId
     })
     const riskHold = await inspectSlotRiskHold(slotDir, {
       platform,
@@ -6435,8 +6513,7 @@ export class ChannelSessionCoordinator {
         ? currentStatus.interventionCode || currentStatus.interventionReason || 'risk_or_auth'
         : null)
 
-    // Hard Gate 3b: Refuse if ANY active PID lock exists on disk (never touch live PID lock!)
-    const requestedId = options.requestId?.trim() || null
+    // Hard Gate 3b: Refuse if ANY active PID lock exists on disk (never touch live PID lock, including live reconcile.lock!)
     const activePidLock =
       (requestedId
         ? inspected.activePidLocks.find((l) => l.requestId === requestedId)
@@ -6457,23 +6534,29 @@ export class ChannelSessionCoordinator {
       throw err
     }
 
-    const candidateLocks = [...inspected.staleLocks, ...inspected.suppressedMarkReadLocks]
-    const targetLock =
-      (requestedId ? candidateLocks.find((l) => l.requestId === requestedId) : undefined) ??
-      candidateLocks[0] ??
-      null
-    const targetIntent =
-      (requestedId
-        ? inspected.allUnresolvedIntents.find((i) => i.requestId === requestedId)
-        : targetLock?.requestId
-          ? inspected.allUnresolvedIntents.find((i) => i.requestId === targetLock.requestId)
-          : undefined) ??
-      inspected.unresolvedIntents[0] ??
-      inspected.allUnresolvedIntents[0] ??
-      null
+    const allDeadLocks = [
+      ...inspected.staleLocks,
+      ...inspected.suppressedMarkReadLocks,
+      ...inspected.selfHealingLocks.filter((l) => l.pidAlive !== true)
+    ]
+    const targetLocks = requestedId
+      ? allDeadLocks.filter(
+          (l) => l.requestId === requestedId || l.lockKind === 'reconcile_mutex'
+        )
+      : allDeadLocks
+    const targetIntents = requestedId
+      ? inspected.allUnresolvedIntents.filter((i) => i.requestId === requestedId)
+      : inspected.allUnresolvedIntents
+    const targetSqliteActions = requestedId
+      ? sqliteInfo.unresolvedActions.filter((a) => a.requestId === requestedId)
+      : sqliteInfo.unresolvedActions
 
-    // Hard Gate 3c: If NO dead write lock / unresolved intent exists, check if risk hold is present -> BOT_CLEAR_HOLD_FORBIDDEN!
-    if (!targetLock && !targetIntent) {
+    // Hard Gate 3c: If NO dead locks, NO unresolved intents, AND NO unresolved SQLite actions exist -> check risk hold!
+    if (
+      targetLocks.length === 0 &&
+      targetIntents.length === 0 &&
+      targetSqliteActions.length === 0
+    ) {
       if (riskHoldPresent) {
         throw createCodedError(
           'BOT_CLEAR_HOLD_FORBIDDEN',
@@ -6497,7 +6580,7 @@ export class ChannelSessionCoordinator {
         settlementMethod: 'none',
         noRetryConfirmed: true,
         reasonCode: 'NO_DEAD_LOCK',
-        message: `${label}当前未检测到死进程写锁或未决写操作，无需清理。`,
+        message: `${label}当前未检测到死进程写锁、未决写入或 SQLite 未决动作，通道就绪无需清理。`,
         backupDir: null,
         backedUpFiles: [],
         archivedLockPath: null,
@@ -6506,20 +6589,56 @@ export class ChannelSessionCoordinator {
         riskHoldPresent: false,
         riskHoldUntouched: true,
         riskHoldDetails: null,
-        remainingUnresolvedCount: 0
+        clearedLocks: 0,
+        clearedIntents: 0,
+        clearedSqliteActions: 0,
+        remainingUnresolved: 0,
+        remainingUnresolvedCount: 0,
+        readyToWork: true,
+        sqliteIntegrityOk: true
       }
     }
 
-    const targetRequestId = requestedId || targetLock?.requestId || targetIntent?.requestId || null
-    const targetOperation = targetLock?.operation ?? targetIntent?.operation ?? null
-    const targetHasSubmission = Boolean(targetLock?.hasSubmission || targetIntent?.hasSubmission)
-    const targetProvenPreSubmission = Boolean(
-      !targetLock?.unreadable &&
-        !targetIntent?.unreadable &&
-        !targetHasSubmission &&
-        (targetLock?.provenPreSubmission ||
-          targetIntent?.provenPreSubmission ||
-          isIdempotentReadStateOperation(targetOperation))
+    const targetLock =
+      targetLocks.find((l) => l.lockKind === 'write_journal' || l.lockKind === 'session_mutex') ??
+      targetLocks[0] ??
+      null
+    const targetIntent =
+      (targetLock?.requestId
+        ? targetIntents.find((i) => i.requestId === targetLock.requestId)
+        : undefined) ??
+      targetIntents.find((i) => !i.idempotentMarkRead) ??
+      targetIntents[0] ??
+      null
+    const targetSqlitePrimary = targetSqliteActions[0] ?? null
+
+    const targetRequestId =
+      requestedId ||
+      targetLock?.requestId ||
+      targetIntent?.requestId ||
+      targetSqlitePrimary?.requestId ||
+      null
+    const targetOperation =
+      targetLock?.operation ?? targetIntent?.operation ?? targetSqlitePrimary?.budget ?? null
+    const targetHasSubmission = Boolean(
+      targetLocks.some((l) => l.hasSubmission) ||
+        targetIntents.some((i) => i.hasSubmission) ||
+        targetSqliteActions.some((a) => a.hasSubmission)
+    )
+    const allTargetsProvenPreSubmission = Boolean(
+      !targetHasSubmission &&
+        targetLocks.every(
+          (l) =>
+            l.lockKind === 'reconcile_mutex' ||
+            l.lockKind === 'pacing_mutex' ||
+            (l.lockKind === 'session_mutex' && l.suppressedSelfHealing) ||
+            (!l.unreadable &&
+              (l.provenPreSubmission || isIdempotentReadStateOperation(l.operation)))
+        ) &&
+        targetIntents.every(
+          (i) => !i.unreadable && (i.provenPreSubmission || i.idempotentMarkRead)
+        ) &&
+        targetSqliteActions.every((a) => a.provenPreSubmission)
     )
 
     // Inspect local request-audit.jsonl / local journal files (ZERO network calls!)
@@ -6537,16 +6656,16 @@ export class ChannelSessionCoordinator {
       requestId: targetRequestId,
       operation: targetOperation,
       lockDir: targetLock?.lockDir ?? targetIntent?.lockDir ?? slotDir,
-      startedAt: targetLock?.startedAt ?? targetIntent?.startedAt ?? null,
+      startedAt: targetLock?.startedAt ?? targetIntent?.startedAt ?? targetSqlitePrimary?.createdAt ?? null,
       lockMtimeMs
     })
 
-    // Resolve disposition safely
+    // Resolve disposition safely (overall + per-requestId for multi-item full-slot sweep)
     let resolvedDisposition: ClearDeadLockResolvedDisposition
     if (requestedDisposition === 'auto_from_audit') {
       if (auditProof.provenSent) {
         resolvedDisposition = 'confirmed_sent'
-      } else if (targetProvenPreSubmission) {
+      } else if (allTargetsProvenPreSubmission) {
         resolvedDisposition = 'confirmed_not_sent'
       } else {
         resolvedDisposition = 'abandoned_no_retry'
@@ -6571,20 +6690,71 @@ export class ChannelSessionCoordinator {
       }
     }
 
-    // Hard Gate 4a: Mandatory `chmod 700` backup snapshot BEFORE ANY mutation
+    const dispositionByRequestId = new Map<string, ClearDeadLockResolvedDisposition>()
+    if (requestedDisposition === 'auto_from_audit') {
+      for (const intent of targetIntents) {
+        if (intent.requestId === targetRequestId) {
+          dispositionByRequestId.set(intent.requestId, resolvedDisposition)
+          continue
+        }
+        const itemAudit = await inspectLocalRequestAuditProof(slotDir, {
+          platform,
+          requestId: intent.requestId,
+          operation: intent.operation,
+          lockDir: intent.lockDir,
+          startedAt: intent.startedAt
+        })
+        if (itemAudit.provenSent) {
+          dispositionByRequestId.set(intent.requestId, 'confirmed_sent')
+        } else if (!intent.unreadable && !intent.hasSubmission && (intent.provenPreSubmission || intent.idempotentMarkRead)) {
+          dispositionByRequestId.set(intent.requestId, 'confirmed_not_sent')
+        } else {
+          dispositionByRequestId.set(intent.requestId, 'abandoned_no_retry')
+        }
+      }
+      for (const row of targetSqliteActions) {
+        if (dispositionByRequestId.has(row.requestId)) continue
+        dispositionByRequestId.set(
+          row.requestId,
+          row.provenPreSubmission && !row.hasSubmission ? 'confirmed_not_sent' : 'abandoned_no_retry'
+        )
+      }
+    }
+
+    // Hard Gate 4a: Mandatory `chmod 700` backup snapshot BEFORE ANY mutation (ALL locks + intents + SQLite ledger!)
     const backupFileCandidates: Array<string | null | undefined> = [
-      targetLock?.lockPath,
-      targetIntent?.sourcePath
+      ...targetLocks.map((l) => l.lockPath),
+      ...targetIntents.map((i) => i.sourcePath)
     ]
-    if (platform === 'boss' && targetRequestId) {
-      const bossDir = targetLock?.lockDir ?? targetIntent?.lockDir ?? slotDir
+    const allReqIdsForBackup = new Set<string>()
+    if (targetRequestId) allReqIdsForBackup.add(targetRequestId)
+    for (const l of targetLocks) {
+      if (l.requestId) allReqIdsForBackup.add(l.requestId)
+    }
+    for (const i of targetIntents) {
+      allReqIdsForBackup.add(i.requestId)
+    }
+    for (const reqId of allReqIdsForBackup) {
+      if (platform === 'boss') {
+        const paired =
+          targetLocks.find((l) => l.requestId === reqId)?.lockDir ??
+          targetIntents.find((i) => i.requestId === reqId)?.lockDir ??
+          slotDir
+        backupFileCandidates.push(
+          path.join(paired, `${reqId}.intent.json`),
+          path.join(paired, `${reqId}.submission.json`),
+          path.join(paired, `${reqId}.receipt.json`)
+        )
+      } else if (platform === 'zhilian') {
+        backupFileCandidates.push(path.join(slotDir, 'requests', `${reqId}.json`))
+      }
+    }
+    if (sqliteInfo.ledgerPath && targetSqliteActions.length > 0) {
       backupFileCandidates.push(
-        path.join(bossDir, `${targetRequestId}.intent.json`),
-        path.join(bossDir, `${targetRequestId}.submission.json`),
-        path.join(bossDir, `${targetRequestId}.receipt.json`)
+        sqliteInfo.ledgerPath,
+        `${sqliteInfo.ledgerPath}-wal`,
+        `${sqliteInfo.ledgerPath}-shm`
       )
-    } else if (platform === 'zhilian' && targetRequestId) {
-      backupFileCandidates.push(path.join(slotDir, 'requests', `${targetRequestId}.json`))
     }
     const { backupDir, backedUpFiles } = await backupDeadLockArtifacts(slotDir, {
       platform,
@@ -6613,192 +6783,334 @@ export class ChannelSessionCoordinator {
     let settlementMethod: 'cli_offline' | 'host_offline_atomic' = 'host_offline_atomic'
     let archivedLockPath: string | null = null
     let auditRecordPath: string | null = null
+    let clearedLocks = 0
+    let clearedIntents = 0
+    let clearedSqliteActions = 0
+    let sqliteIntegrityOk = true
 
+    const handledLockPaths = new Set<string>()
     const client = this.protocolClients.get(slotKey)
-    const canUseOfflineCliSettle =
-      Boolean(targetRequestId && client?.reconcile) &&
-      ((platform === 'boss' && Boolean(targetIntent || targetLock?.intentPresent)) ||
-        (platform === 'zhilian' && resolvedDisposition === 'confirmed_not_sent'))
 
-    let cliHandled = false
-    if (canUseOfflineCliSettle && targetRequestId && client?.reconcile) {
-      const cliEvidence: Record<string, unknown> = {
-        source: archivedBy,
-        caller,
-        confirmedByUser: true,
-        operatorReason: cleanReason,
-        disposition: cliSettleValue,
-        noRetryConfirmed: true,
-        backupDir,
-        ...(auditProof.provenSent ? { auditProof } : {}),
-        verifiedAt: new Date(this.now()).toISOString()
-      }
-      const settleRes = await client.reconcile({
-        requestId: targetRequestId,
-        settle: cliSettleValue,
-        reason: cleanReason,
-        evidence: cliEvidence,
-        execute: true,
-        workspaceDir: slotWorkspace ?? undefined
+    // Step 1: Settle ALL unresolved write intents in this slot in one sweep
+    interface SweepIntentUnit {
+      requestId: string
+      operation: string | null
+      intent: InspectedUnresolvedIntent | null
+      lock: InspectedLockRecord | null
+    }
+    const sweepUnits: SweepIntentUnit[] = []
+    const seenSweepReqIds = new Set<string>()
+    for (const intent of targetIntents) {
+      if (seenSweepReqIds.has(intent.requestId)) continue
+      seenSweepReqIds.add(intent.requestId)
+      const pairedLock =
+        targetLocks.find(
+          (l) => l.requestId === intent.requestId && !handledLockPaths.has(l.lockPath)
+        ) ?? null
+      sweepUnits.push({
+        requestId: intent.requestId,
+        operation: intent.operation ?? pairedLock?.operation ?? null,
+        intent,
+        lock: pairedLock
       })
-      if (settleRes.ok) {
-        cliHandled = true
-        settlementMethod = 'cli_offline'
-        // Ensure lock file is archived if a mocked CLI did not unlink it
-        if (targetLock) {
-          archivedLockPath = await archiveLockFileToResolved(targetLock.lockPath, {
+    }
+    for (const lock of targetLocks) {
+      if (
+        lock.requestId &&
+        !seenSweepReqIds.has(lock.requestId) &&
+        (lock.lockKind === 'write_journal' || lock.lockKind === 'session_mutex')
+      ) {
+        seenSweepReqIds.add(lock.requestId)
+        sweepUnits.push({
+          requestId: lock.requestId,
+          operation: lock.operation,
+          intent: null,
+          lock
+        })
+      }
+    }
+
+    for (const unit of sweepUnits) {
+      const unitDisp = dispositionByRequestId.get(unit.requestId) ?? resolvedDisposition
+      const unitCliSettle = cliSettleMap[unitDisp]
+      const unitArchivedBy = `zp-clear-dead-lock:${unitCliSettle}`
+      const canUseOfflineCliSettle =
+        Boolean(unit.requestId && client?.reconcile) &&
+        ((platform === 'boss' && Boolean(unit.intent || unit.lock?.intentPresent)) ||
+          (platform === 'zhilian' && unitDisp === 'confirmed_not_sent'))
+
+      let cliHandled = false
+      if (canUseOfflineCliSettle && client?.reconcile) {
+        const cliEvidence: Record<string, unknown> = {
+          source: unitArchivedBy,
+          caller,
+          confirmedByUser: true,
+          operatorReason: cleanReason,
+          disposition: unitCliSettle,
+          noRetryConfirmed: true,
+          backupDir,
+          ...(auditProof.provenSent && unit.requestId === targetRequestId ? { auditProof } : {}),
+          verifiedAt: new Date(this.now()).toISOString()
+        }
+        const settleRes = await client.reconcile({
+          requestId: unit.requestId,
+          settle: unitCliSettle,
+          reason: cleanReason,
+          evidence: cliEvidence,
+          execute: true,
+          workspaceDir: slotWorkspace ?? undefined
+        })
+        if (settleRes.ok) {
+          cliHandled = true
+          settlementMethod = 'cli_offline'
+          if (unit.intent) clearedIntents += 1
+          if (unit.lock) {
+            const archived = await archiveLockFileToResolved(unit.lock.lockPath, {
+              requestId: unit.requestId,
+              operation: unit.operation,
+              pid: unit.lock.pid,
+              pidAlive: false,
+              hasSubmission: unit.lock.hasSubmission,
+              reason: `${cleanReason} [${unitCliSettle}:backup=${path.basename(backupDir)}]`,
+              archivedBy: unitArchivedBy
+            })
+            handledLockPaths.add(unit.lock.lockPath)
+            clearedLocks += 1
+            if (archived && !archivedLockPath) archivedLockPath = archived
+          }
+          if (
+            platform === 'zhilian' &&
+            unitDisp === 'confirmed_not_sent' &&
+            unit.intent &&
+            unit.intent.provenPreSubmission
+          ) {
+            const postCheck = await inspectSlotLocksAndIntents(slotDir, {
+              platform,
+              workspaceDir: slotWorkspace,
+              now: this.now,
+              isPidAlive: this.isPidAlive
+            })
+            if (postCheck.allUnresolvedIntents.some((i) => i.requestId === unit.requestId)) {
+              await settlePreSubmissionIntentOfflineOnDisk(platform, unit.intent, {
+                reason: cleanReason,
+                archivedBy: unitArchivedBy,
+                now: this.now
+              })
+            }
+          }
+        } else if (
+          settleRes.errorCode === 'ACCOUNT_LOCK_ACTIVE_PID' ||
+          settleRes.errorCode === 'RECONCILE_CONFLICT_PLATFORM_ACCEPTED' ||
+          settleRes.errorCode === 'RECONCILE_SUBMISSION_EXISTS'
+        ) {
+          throw createCodedError(
+            settleRes.errorCode,
+            settleRes.errorMessage || `${label}离线结案被 CLI 安全护栏拒绝（${settleRes.errorCode}）。`
+          )
+        } else if (
+          settleRes.errorCode !== 'CLI_NOT_FOUND' &&
+          settleRes.errorCode !== 'ACCOUNT_NOT_BOUND' &&
+          settleRes.errorCode !== 'WORKSPACE_NOT_INITIALIZED' &&
+          settleRes.errorCode !== 'WORKSPACE_NOT_FOUND' &&
+          clearedIntents === 0 &&
+          clearedLocks === 0
+        ) {
+          const totalUnresolved = inspected.allUnresolvedIntents.length + targetSqliteActions.length
+          return {
+            ok: false,
+            action: 'settle_failed',
+            cleared: false,
+            networkCalls: 0,
+            platform,
+            accountId,
+            slotKey,
+            accountLabel: resolvedSlotLabel,
+            accountName: resolvedAccountName,
             requestId: targetRequestId,
             operation: targetOperation,
-            pid: targetLock.pid,
-            pidAlive: false,
-            hasSubmission: targetHasSubmission,
-            reason: `${cleanReason} [${cliSettleValue}:backup=${path.basename(backupDir)}]`,
-            archivedBy
-          })
-        }
-        // Also ensure Zhilian prepared intent is marked terminal if mocked CLI didn't write it
-        if (
-          platform === 'zhilian' &&
-          resolvedDisposition === 'confirmed_not_sent' &&
-          targetIntent &&
-          targetIntent.provenPreSubmission
-        ) {
-          const postCheck = await inspectSlotLocksAndIntents(slotDir, {
-            platform,
-            workspaceDir: slotWorkspace,
-            now: this.now,
-            isPidAlive: this.isPidAlive
-          })
-          if (postCheck.allUnresolvedIntents.some((i) => i.requestId === targetRequestId)) {
-            await settlePreSubmissionIntentOfflineOnDisk(platform, targetIntent, {
-              reason: cleanReason,
-              archivedBy,
-              now: this.now
-            })
+            requestedDisposition,
+            resolvedDisposition,
+            settlementMethod: 'cli_offline',
+            noRetryConfirmed: true,
+            reasonCode: settleRes.errorCode || 'RECONCILE_SETTLE_FAILED',
+            message:
+              settleRes.errorMessage ||
+              `${label}离线 CLI 结案失败，原始锁文件未删除，备份已留存至 ${backupDir}。`,
+            backupDir,
+            backedUpFiles,
+            archivedLockPath: null,
+            auditRecordPath: null,
+            auditProof,
+            riskHoldPresent,
+            riskHoldUntouched: true,
+            riskHoldDetails,
+            clearedLocks: 0,
+            clearedIntents: 0,
+            clearedSqliteActions: 0,
+            remainingUnresolved: totalUnresolved,
+            remainingUnresolvedCount: totalUnresolved,
+            readyToWork: false,
+            sqliteIntegrityOk: true
           }
         }
-        // Write host audit log entry under resolved/
-        const resolvedDir = path.join(slotDir, 'resolved')
-        await fs.mkdir(resolvedDir, { recursive: true, mode: 0o700 })
-        await fs.chmod(resolvedDir, 0o700).catch(() => undefined)
-        const stamp = new Date(this.now()).toISOString().replace(/[:.]/g, '-')
-        const safeReq = targetRequestId.replace(/[^a-zA-Z0-9._-]/g, '_').slice(0, 80)
-        auditRecordPath = path.join(resolvedDir, `${safeReq}.zp-dead-lock-settled-${stamp}.json`)
-        await fs.writeFile(
-          auditRecordPath,
-          `${JSON.stringify(
-            {
-              schemaVersion: 1,
-              settledAt: new Date(this.now()).toISOString(),
-              archivedBy,
-              caller,
-              platform,
-              accountId,
-              requestId: targetRequestId,
-              operation: targetOperation,
-              disposition: resolvedDisposition,
-              settlementMethod,
-              reason: cleanReason,
-              noRetryConfirmed: true,
-              networkCalls: 0,
-              backupDir,
-              archivedLockPath,
-              auditProof
-            },
-            null,
-            2
-          )}\n`,
-          { encoding: 'utf8', mode: 0o600 }
-        )
-      } else if (
-        settleRes.errorCode === 'ACCOUNT_LOCK_ACTIVE_PID' ||
-        settleRes.errorCode === 'RECONCILE_CONFLICT_PLATFORM_ACCEPTED' ||
-        settleRes.errorCode === 'RECONCILE_SUBMISSION_EXISTS'
-      ) {
-        throw createCodedError(
-          settleRes.errorCode,
-          settleRes.errorMessage || `${label}离线结案被 CLI 安全护栏拒绝（${settleRes.errorCode}）。`
-        )
-      } else if (
-        settleRes.errorCode !== 'CLI_NOT_FOUND' &&
-        settleRes.errorCode !== 'ACCOUNT_NOT_BOUND' &&
-        settleRes.errorCode !== 'WORKSPACE_NOT_INITIALIZED' &&
-        settleRes.errorCode !== 'WORKSPACE_NOT_FOUND'
-      ) {
-        return {
-          ok: false,
-          action: 'settle_failed',
-          cleared: false,
-          networkCalls: 0,
+      }
+
+      if (!cliHandled) {
+        const diskRes = await settleDeadWriteLockOfflineOnDisk({
           platform,
+          slotDir,
           accountId,
-          slotKey,
-          accountLabel: resolvedSlotLabel,
-          accountName: resolvedAccountName,
-          requestId: targetRequestId,
-          operation: targetOperation,
-          requestedDisposition,
-          resolvedDisposition,
-          settlementMethod: 'cli_offline',
-          noRetryConfirmed: true,
-          reasonCode: settleRes.errorCode || 'RECONCILE_SETTLE_FAILED',
-          message:
-            settleRes.errorMessage ||
-            `${label}离线 CLI 结案失败，原始锁文件未删除，备份已留存至 ${backupDir}。`,
+          disposition: unitDisp,
+          reason: cleanReason,
+          archivedBy: unitArchivedBy,
           backupDir,
-          backedUpFiles,
-          archivedLockPath: null,
-          auditRecordPath: null,
-          auditProof,
-          riskHoldPresent,
-          riskHoldUntouched: true,
-          riskHoldDetails,
-          remainingUnresolvedCount: inspected.allUnresolvedIntents.length
+          auditProof: unit.requestId === targetRequestId ? auditProof : null,
+          targetLock: unit.lock,
+          targetIntent: unit.intent,
+          requestId: unit.requestId,
+          operation: unit.operation,
+          isPidAlive: this.isPidAlive,
+          now: this.now
+        })
+        if (unit.intent) clearedIntents += 1
+        if (unit.lock) {
+          handledLockPaths.add(unit.lock.lockPath)
+          if (diskRes.archivedLockPath) {
+            clearedLocks += 1
+            if (!archivedLockPath) archivedLockPath = diskRes.archivedLockPath
+          }
         }
+        if (diskRes.auditRecordPath) auditRecordPath = diskRes.auditRecordPath
       }
     }
 
-    if (!cliHandled) {
-      settlementMethod = 'host_offline_atomic'
-      const diskRes = await settleDeadWriteLockOfflineOnDisk({
-        platform,
-        slotDir,
-        accountId,
-        disposition: resolvedDisposition,
-        reason: cleanReason,
-        archivedBy,
-        backupDir,
-        auditProof,
-        targetLock,
-        targetIntent,
-        requestId: targetRequestId,
-        operation: targetOperation,
-        isPidAlive: this.isPidAlive,
-        now: this.now
+    // Step 2: Archive ALL remaining dead/orphan lock files in this slot (account.lock, reconcile.lock, account-sessions/*.lock, etc.)
+    for (const lock of targetLocks) {
+      if (handledLockPaths.has(lock.lockPath)) continue
+      // TOCTOU re-verify PID is not alive before archiving
+      try {
+        const st = await fs.lstat(lock.lockPath)
+        if (!st.isSymbolicLink() && st.isFile()) {
+          const raw = await fs.readFile(lock.lockPath, 'utf8')
+          const pidMatch = /"pid"\s*:\s*(\d+)/.exec(raw) ?? (/^\s*(\d+)\s*$/.exec(raw))
+          const livePid = pidMatch ? Number(pidMatch[1]) : null
+          if (livePid && Number.isInteger(livePid) && livePid > 0 && this.isPidAlive(livePid)) {
+            throw createCodedError(
+              'ACCOUNT_LOCK_ACTIVE_PID',
+              `${label}锁文件 ${lock.displayPath} 所属进程 PID ${livePid} 仍在运行，已中止清理。`
+            )
+          }
+        }
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException)?.code === 'ACCOUNT_LOCK_ACTIVE_PID') throw err
+      }
+      const archived = await archiveLockFileToResolved(lock.lockPath, {
+        requestId: lock.requestId,
+        operation: lock.operation,
+        pid: lock.pid,
+        pidAlive: lock.pidAlive,
+        hasSubmission: lock.hasSubmission,
+        reason: `${cleanReason} [${cliSettleValue}:full_slot_sweep:backup=${path.basename(backupDir)}]`,
+        archivedBy
       })
-      archivedLockPath = diskRes.archivedLockPath
-      auditRecordPath = diskRes.auditRecordPath
+      handledLockPaths.add(lock.lockPath)
+      if (archived) {
+        clearedLocks += 1
+        if (!archivedLockPath) archivedLockPath = archived
+      }
     }
 
-    // Re-inspect disk state and refresh coordinator warning/status WITHOUT ever touching risk holds!
+    // Step 3: Synchronized SQLite `actions` Settlement (with 0600 backup & PRAGMA integrity_check = ok)
+    if (targetSqliteActions.length > 0) {
+      const sqliteRes = await settlePlatformSqliteUnresolvedActionsOffline({
+        platform,
+        workspaceDir: slotWorkspace,
+        disposition: resolvedDisposition,
+        requestIds: requestedId ? [requestedId] : null,
+        dispositionByRequestId: requestedDisposition === 'auto_from_audit' ? dispositionByRequestId : undefined,
+        backupDir,
+        now: this.now
+      })
+      clearedSqliteActions = sqliteRes.settledCount
+      sqliteIntegrityOk = sqliteRes.integrityOk
+      for (const bf of sqliteRes.backedUpFiles) {
+        if (!backedUpFiles.includes(bf)) backedUpFiles.push(bf)
+      }
+    }
+
+    // Step 4: Always ensure an immutable sweep audit record exists under resolved/
+    {
+      const resolvedDir = path.join(slotDir, 'resolved')
+      await fs.mkdir(resolvedDir, { recursive: true, mode: 0o700 })
+      await fs.chmod(resolvedDir, 0o700).catch(() => undefined)
+      const stamp = new Date(this.now()).toISOString().replace(/[:.]/g, '-')
+      const safeReq = (targetRequestId || 'full-slot-sweep').replace(/[^a-zA-Z0-9._-]/g, '_').slice(0, 80)
+      const sweepAuditPath = path.join(resolvedDir, `${safeReq}.zp-dead-lock-settled-${stamp}.json`)
+      await fs.writeFile(
+        sweepAuditPath,
+        `${JSON.stringify(
+          {
+            schemaVersion: 2,
+            settledAt: new Date(this.now()).toISOString(),
+            archivedBy,
+            caller,
+            platform,
+            accountId,
+            requestId: targetRequestId,
+            operation: targetOperation,
+            disposition: resolvedDisposition,
+            settlementMethod,
+            reason: cleanReason,
+            noRetryConfirmed: true,
+            networkCalls: 0,
+            clearedLocks,
+            clearedIntents,
+            clearedSqliteActions,
+            sqliteIntegrityOk,
+            backupDir,
+            archivedLockPath,
+            auditProof
+          },
+          null,
+          2
+        )}\n`,
+        { encoding: 'utf8', mode: 0o600 }
+      )
+      await fs.chmod(sweepAuditPath, 0o600).catch(() => undefined)
+      auditRecordPath = sweepAuditPath
+    }
+
+    // Step 5: Post-sweep re-inspection (disk locks + intents + SQLite actions) WITHOUT ever touching risk holds!
     const remaining = await inspectSlotLocksAndIntents(slotDir, {
       platform,
       workspaceDir: slotWorkspace,
       now: this.now,
       isPidAlive: this.isPidAlive
     }).catch(() => null)
-    const remainingCount = remaining
+    const remainingSqlite = await inspectPlatformSqliteUnresolvedActions(
+      platform,
+      slotWorkspace
+    ).catch(() => ({
+      ledgerPath: null,
+      exists: false,
+      hasActionsTable: false,
+      unresolvedActions: [] as InspectedSqliteUnresolvedAction[]
+    }))
+    const remainingFileIntents = remaining
       ? remaining.unresolvedIntents.length > 0
         ? remaining.unresolvedIntents.length
         : remaining.allUnresolvedIntents.length
       : 0
+    const remainingSqliteCount = remainingSqlite.unresolvedActions.length
+    const remainingUnresolved = remainingFileIntents + remainingSqliteCount
     const hasMoreLocks = Boolean(
-      remaining &&
-        (remaining.activePidLocks.length > 0 ||
-          remaining.staleLocks.length > 0 ||
-          remaining.suppressedMarkReadLocks.length > 0 ||
-          remaining.allUnresolvedIntents.length > 0)
+      remainingUnresolved > 0 ||
+        (remaining &&
+          (remaining.activePidLocks.length > 0 ||
+            remaining.staleLocks.length > 0 ||
+            remaining.suppressedMarkReadLocks.length > 0))
     )
+    const readyToWork = !hasMoreLocks && !riskHoldPresent
 
     const prevStatus = this.getStatus(slotKey)
     const isLockWarning = Boolean(
@@ -6846,6 +7158,11 @@ export class ChannelSessionCoordinator {
     const riskNote = riskHoldPresent
       ? `；注意：该账号同时存在平台风控/暂停锁（${riskHoldDetails ?? 'platform-stop.json'}），本次未触碰风控锁，仍需 HR 在官网核实账号正常后手动解除`
       : ''
+    const sweepDetailParts: string[] = []
+    if (clearedLocks > 0) sweepDetailParts.push(`锁文件 ${clearedLocks} 个`)
+    if (clearedIntents > 0) sweepDetailParts.push(`未决记录 ${clearedIntents} 条`)
+    if (clearedSqliteActions > 0) sweepDetailParts.push(`SQLite 账本未决行 ${clearedSqliteActions} 条`)
+    const sweepSummary = sweepDetailParts.length > 0 ? sweepDetailParts.join('、') : '残留死锁'
 
     return {
       ok: true,
@@ -6864,7 +7181,7 @@ export class ChannelSessionCoordinator {
       settlementMethod,
       noRetryConfirmed: true,
       reasonCode: 'DEAD_WRITE_LOCK_CLEARED_OFFLINE',
-      message: `${label}已按「${dispZh}」离线归档清除死进程写锁（0 网络请求、永不重发、已留存 700 备份${remainingCount > 0 ? `，另余 ${remainingCount} 条未决记录` : '，写入通道已恢复'}）${riskNote}。`,
+      message: `${label}已按「${dispZh}」一次彻底离线清理${sweepSummary}（0 网络请求、永不重发、已留存 700 备份${remainingUnresolved > 0 ? `，另余 ${remainingUnresolved} 条未决记录` : '，写入通道已恢复'}）${riskNote}。`,
       backupDir,
       backedUpFiles,
       archivedLockPath,
@@ -6873,7 +7190,13 @@ export class ChannelSessionCoordinator {
       riskHoldPresent,
       riskHoldUntouched: true,
       riskHoldDetails,
-      remainingUnresolvedCount: remainingCount
+      clearedLocks,
+      clearedIntents,
+      clearedSqliteActions,
+      remainingUnresolved,
+      remainingUnresolvedCount: remainingUnresolved,
+      readyToWork,
+      sqliteIntegrityOk
     }
   }
 

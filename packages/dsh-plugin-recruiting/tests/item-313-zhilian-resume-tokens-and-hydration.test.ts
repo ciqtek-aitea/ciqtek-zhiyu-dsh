@@ -686,8 +686,19 @@ describe('Item #313 P0 Hotfix: Zhilian resumeK/resumeT preservation, 4-platform 
         JSON.stringify({
           requestId: reqId,
           operation: 'greet',
-          status: 'prepared',
+          status: 'unknown',
           startedAt: '2026-12-15T03:47:00.000Z'
+        }),
+        'utf8'
+      )
+      await fs.writeFile(
+        path.join(lockDir, `${reqId}.receipt.json`),
+        JSON.stringify({
+          requestId: reqId,
+          operation: 'greet',
+          outcome: 'unknown',
+          effectConfirmed: false,
+          finishedAt: '2026-12-15T03:47:15.000Z'
         }),
         'utf8'
       )
@@ -770,8 +781,11 @@ describe('Item #313 P0 Hotfix: Zhilian resumeK/resumeT preservation, 4-platform 
       )
       host.coordinator.releaseSessionTurnLock('boss')
 
-      // 4. While idle in ai_running, 1-click recovery succeeds and keeps BOSS ready in ai_running with cleared warning
-      const recRes = await host.coordinator.reconcileStaleLock('boss')
+      // 4. While idle in ai_running, 1-click confirmed recovery succeeds and keeps BOSS ready in ai_running with cleared warning
+      const recRes = await host.coordinator.reconcileStaleLock('boss', {
+        confirmDisposition: 'confirmed-not-sent',
+        reason: '只读历史核实 0 条未发出，确认解锁'
+      })
       expect(recRes.cleared).toBe(true)
       expect(recRes.status.state).toBe('ai_running')
       expect(recRes.status.workspaceWarning).toBeNull()

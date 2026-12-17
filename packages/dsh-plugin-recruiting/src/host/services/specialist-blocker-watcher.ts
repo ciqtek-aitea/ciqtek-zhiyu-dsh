@@ -17,6 +17,7 @@ import {
 import type { ConfigStore } from './config-store.js'
 import type { DshAgentsServiceLike } from './job-prompt-generator.js'
 import {
+  autoHealZeroSideEffectSlotLocks,
   formatLockTelemetrySummary,
   inspectSlotLocksAndIntents,
   isIdempotentReadStateOperation,
@@ -990,13 +991,24 @@ export class SpecialistBlockerWatcher {
     primaryLock: InspectedLockRecord | null
     suppressedMarkReadLocks: InspectedLockRecord[]
   }> {
-    const inspected = await inspectSlotLocksAndIntents(dir, {
-      platform,
-      workspaceDir,
-      now: this.now,
-      isPidAlive: this.isPidAlive,
-      staleLockThresholdMs: this.staleLockThresholdMs
-    })
+    const inspected = platform
+      ? (
+          await autoHealZeroSideEffectSlotLocks(dir, {
+            platform,
+            workspaceDir,
+            now: this.now,
+            isPidAlive: this.isPidAlive,
+            staleLockThresholdMs: this.staleLockThresholdMs,
+            archivedBy: 'dsh-layer1-watcher-self-heal'
+          })
+        ).inspection
+      : await inspectSlotLocksAndIntents(dir, {
+          platform,
+          workspaceDir,
+          now: this.now,
+          isPidAlive: this.isPidAlive,
+          staleLockThresholdMs: this.staleLockThresholdMs
+        })
     return {
       stuck: inspected.staleLocks.length > 0,
       lockFiles: inspected.staleLocks.map((l) => l.displayPath),

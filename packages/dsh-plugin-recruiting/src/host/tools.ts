@@ -5702,7 +5702,7 @@ export function createRecruitingToolRegistry(
   > = {
     name: CLEAR_DEAD_LOCK_TOOL_NAME,
     description:
-      '【仅限招聘总控 @zp · 离线零网络死进程写锁清理工具】在 HR 本轮直接对话明确指令（如「清掉」「按不重发归档」）后，对四平台（boss / zhilian / liepin / 51job）指定账号执行受控离线归档清锁：强制校验 ① 仅 @zp 可用（子专员/@xs/外部钉钉会话硬拒）；② 定时任务/后台巡检/自动唤醒硬拒；③ 仅清死进程写锁（活跃 PID 硬拒、严禁触碰 platform-stop.json 风控锁）；④ 先留存 chmod 700 备份、0 网络请求、永不重发，按本地审计流水或 HR 确认结案为 confirmed_sent / confirmed_not_sent / abandoned_no_retry。',
+      '【仅限招聘总控 @zp · 一键彻底离线清死锁（含 SQLite 同步结案）】在 HR 主对话明确要求清锁/恢复时，单次调用即可扫清四平台（boss / zhilian / liepin / 51job）指定账号槽位下的全部死进程锁文件（account.lock / reconcile.lock / account-sessions/*.lock 等）、全部未决意图文件及 SQLite actions 表未决行（如 unknown -> abandoned_no_retry，含 0600 备份与 PRAGMA integrity_check）：① 仅 @zp 主对话可用（子专员/@xs/外部钉钉/定时轮硬拒）；② 活跃 PID（ACCOUNT_LOCK_ACTIVE_PID）与平台风控/验证码锁（platform-stop.json / state.hold）严格不碰；③ 0 网络、永不重发，清完自动复检返回 clearedLocks/clearedIntents/clearedSqliteActions/remainingUnresolved/readyToWork。',
     readOnly: false,
     inputSchema: channelClearDeadLockInputSchema,
     execute: async (input) => {

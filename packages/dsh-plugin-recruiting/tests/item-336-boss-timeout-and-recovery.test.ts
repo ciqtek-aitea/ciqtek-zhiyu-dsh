@@ -635,7 +635,17 @@ describe('Item #336: Paced write timeouts, Tier-1 offline missing-receipt auto-h
         url: 'https://www.zhipin.com/web/boss/index',
         cookies: [{ name: 'wt2', value: 'synth-wt2', domain: '.zhipin.com', path: '/' }]
       })
-      expect(plugin.coordinator.getStatus('boss').workspaceWarning?.code).toBe('WRITE_LOCK_PRESENT')
+      // Item #372 Layer 1: proven pre-submission dead-PID lock silently self-heals during sync (0 false banner!)
+      expect(plugin.coordinator.getStatus('boss').workspaceWarning).toBeNull()
+
+      // Re-seed post-sync missing-receipt dead lock to verify manual Step 1 "确认恢复（不重发）" HTTP API directly
+      await fs.rm(path.join(bossHexDir, `${CHUANGAN_REQ_ID}.receipt.json`), { force: true })
+      await writeJson(bossLockPath, {
+        pid: 16465,
+        operation: 'greet',
+        requestId: CHUANGAN_REQ_ID,
+        startedAt: CHUANGAN_STARTED_AT
+      })
 
       // (a) Step 1 click of "确认恢复（不重发）" (POST /reconcile-stale-lock with {}) settles immediately via confirmed-not-sent!
       cliCalls.length = 0

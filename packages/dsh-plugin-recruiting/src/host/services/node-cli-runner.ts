@@ -35,6 +35,7 @@ export { isUnsafeEphemeralTempPath, resolveSafeTempDir }
 import { sniffAttachmentFormatFromFile } from './talent-pool-store.js'
 import {
   archiveLockFileToResolved,
+  autoHealZeroSideEffectSlotLocks,
   defaultIsPidAlive,
   inspectSlotLocksAndIntents,
   isWriteLockErrorCode,
@@ -6524,14 +6525,25 @@ export class NodeCliRunner {
       // No platform-stop.json -> continue
     }
 
-    // Precondition 2 & 3: Inspect locks and intents on disk (scoped to active slot workspace)
+    // Precondition 2 & 3: Silently self-heal non-write junk locks (`reconcile.lock`, dead `pacing_mutex`,
+    // dead `mark-read`) first, then inspect remaining locks and intents on disk (scoped to active slot workspace)
     const effectiveWorkspaceDir = this.resolveEffectiveWorkspaceDir(platform, workspaceDir)
-    const inspected = await inspectSlotLocksAndIntents(platformStateDir, {
+    const preHeal = await autoHealZeroSideEffectSlotLocks(platformStateDir, {
       platform,
       workspaceDir: effectiveWorkspaceDir,
       now: this.now,
-      isPidAlive: this.isPidAlive
+      isPidAlive: this.isPidAlive,
+      archivedBy: 'dsh-layer1-tier1-junk-self-heal',
+      nonWriteJunkOnly: true
     }).catch(() => null)
+    const inspected =
+      preHeal?.inspection ??
+      (await inspectSlotLocksAndIntents(platformStateDir, {
+        platform,
+        workspaceDir: effectiveWorkspaceDir,
+        now: this.now,
+        isPidAlive: this.isPidAlive
+      }).catch(() => null))
     if (!inspected) {
       return { healed: false, refuseReason: 'LOCK_INSPECTION_UNAVAILABLE' }
     }
@@ -10082,6 +10094,21 @@ export class NodeCliRunner {
 
     const effectiveRequestId =
       params.requestId?.trim() || (params.execute === true ? `req_${randomUUID()}` : undefined)
+
+    // Item #372 Layer 1: Silently archive 0-byte / dead-PID `reconcile.lock` right before executing
+    // a controlled write so stale read-only reconcile mutexes never block writes (0 network calls, never touches live PIDs or holds).
+    if (params.execute === true) {
+      const platformStateDir = this.resolvePlatformStateDir(platform)
+      const effectiveWorkspaceDir = this.resolveEffectiveWorkspaceDir(platform, params.workspaceDir)
+      await autoHealZeroSideEffectSlotLocks(platformStateDir, {
+        platform,
+        workspaceDir: effectiveWorkspaceDir,
+        now: this.now,
+        isPidAlive: this.isPidAlive,
+        archivedBy: 'dsh-layer1-prewrite-self-heal',
+        reconcileMutexOnly: true
+      }).catch(() => undefined)
+    }
 
     // Zhilian controlled writes:
     // - `mark-read` is a subcommand of `communication` (`communication mark-read`)

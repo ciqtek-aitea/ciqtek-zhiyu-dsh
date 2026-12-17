@@ -211,7 +211,13 @@ export interface ChannelClearDeadLockResult {
   riskHoldPresent: boolean
   riskHoldUntouched: boolean
   riskHoldDetails: string | null
+  clearedLocks: number
+  clearedIntents: number
+  clearedSqliteActions: number
+  remainingUnresolved: number
   remainingUnresolvedCount: number
+  readyToWork: boolean
+  sqliteIntegrityOk: boolean
   candidates?: Array<{
     accountId: string
     slotKey: ChannelSlotKey
