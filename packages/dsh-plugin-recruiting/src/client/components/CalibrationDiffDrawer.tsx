@@ -1,13 +1,16 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import {
   AlertTriangle,
+  Archive,
   Bot,
   Check,
   CheckCircle2,
   ChevronDown,
   ChevronRight,
+  Copy,
   GitCompare,
   History,
+  Link2,
   Loader2,
   Plus,
   RefreshCw,
@@ -20,7 +23,11 @@ import {
 import { normalizeDisabledPlatforms } from '../../shared/channels.js'
 import type {
   AvailableJobOption,
+  BindFromHistoryInput,
+  BindFromHistoryOverwritePreview,
+  BindFromHistoryResult,
   CalibrationFeedbackItem,
+  HistoricalStandardEntry,
   JobCalibrationStatus,
   JobPromptCalibrateRequest,
   JobPromptCalibrateResponse,
@@ -44,6 +51,7 @@ import {
   mergePlatformKeywords,
   normalizeCalibrationTitleKey,
   parseKeywordsInput,
+  recommendHistoricalStandards,
   resolveSelectionAfterFilterChange,
   resolveSyncTargetForFilter,
   summarizeDiffStats,
@@ -68,8 +76,10 @@ export interface CalibrationDiffDrawerProps {
   isDemoMode: boolean
   items: JobPromptRecord[]
   availableJobs: AvailableJobOption[]
+  historicalStandards?: HistoricalStandardEntry[]
   initialJobTitle?: string | null
   feedbackItems: CalibrationFeedbackItem[]
+  initialFeedbackOverride?: CalibrationFeedbackItem[] | null
   metrics: CalibrationMetrics
   syncingLive: boolean
   liveSyncError: string | null
@@ -80,6 +90,7 @@ export interface CalibrationDiffDrawerProps {
   ) => Promise<{ summary?: string | null; error?: string | null } | void>
   onSavePrompt: (jobKey: string, payload: SaveJobPromptPayload) => Promise<JobPromptRecord>
   onDeletePrompt: (jobKey: string) => Promise<void>
+  onBindFromHistory?: (payload: BindFromHistoryInput) => Promise<BindFromHistoryResult>
   onGeneratePrompt?: (payload: JobPromptGenerateRequest) => Promise<JobPromptGenerateResponse>
   onCalibratePrompt?: (payload: JobPromptCalibrateRequest) => Promise<JobPromptCalibrateResponse>
   onRollbackPrompt?: (jobKey: string, version: number) => Promise<JobPromptRecord>
@@ -120,8 +131,10 @@ export function CalibrationDiffDrawer({
   isDemoMode,
   items,
   availableJobs,
+  historicalStandards: historicalStandardsProp,
   initialJobTitle = null,
   feedbackItems,
+  initialFeedbackOverride = null,
   metrics,
   syncingLive,
   liveSyncError,
@@ -129,12 +142,24 @@ export function CalibrationDiffDrawer({
   onSyncLiveJobs,
   onSavePrompt,
   onDeletePrompt,
+  onBindFromHistory,
   onGeneratePrompt,
   onCalibratePrompt,
   onRollbackPrompt,
   onHandoffToBot,
   onClose
 }: CalibrationDiffDrawerProps) {
+  const [railSection, setRailSection] = useState<'active' | 'historical'>('active')
+  const [selectedHistoryKey, setSelectedHistoryKey] = useState<string | null>(null)
+  const [historyTargetJobKey, setHistoryTargetJobKey] = useState<string>('')
+  const [recommendCollapsed, setRecommendCollapsed] = useState(false)
+  const [bindingHistory, setBindingHistory] = useState(false)
+  const [overwriteConfirm, setOverwriteConfirm] = useState<{
+    source: HistoricalStandardEntry
+    target: UnifiedJobEntry
+    preview: BindFromHistoryOverwritePreview | null
+  } | null>(null)
+  const [deleteHistoryConfirmKey, setDeleteHistoryConfirmKey] = useState<string | null>(null)
   const [activeTab, setActiveTab] = useState<'master' | 'diff' | 'history'>(initialTab)
   const [platformFilter, setPlatformFilter] = useState<PlatformFilterValue>(initialPlatformFilter)
   const [accountFilter, setAccountFilter] = useState<string>('all')
@@ -167,10 +192,73 @@ export function CalibrationDiffDrawer({
   const [errorMsg, setErrorMsg] = useState<string | null>(null)
   const [infoMsg, setInfoMsg] = useState<string | null>(null)
 
+  const disabledPlatformSet = useMemo(
+    () => new Set<PlatformId>(normalizeDisabledPlatforms(disabledPlatforms)),
+    [disabledPlatforms]
+  )
+
   // Deduplicate all jobs into unified job entries (1 master prompt per jobTitle)
-  const unifiedJobs = useMemo<UnifiedJobEntry[]>(
+  const allUnifiedJobs = useMemo<UnifiedJobEntry[]>(
     () => aggregateUnifiedJobs(items, availableJobs),
     [items, availableJobs]
+  )
+
+  // Active partition: exclude pure-offline jobs & disabled-only platforms (unconfigured offline shells hidden)
+  const unifiedJobs = useMemo<UnifiedJobEntry[]>(
+    () =>
+      allUnifiedJobs.filter((j) => {
+        if (j.isOfflineOnly) return false
+        if (j.platforms.length > 0 && j.platforms.every((p) => disabledPlatformSet.has(p))) {
+          return false
+        }
+        return true
+      }),
+    [allUnifiedJobs, disabledPlatformSet]
+  )
+
+  // Historical Standard Library: configured offline prompts only, strictly respecting disabledPlatforms
+  const effectiveHistoricalStandards = useMemo<HistoricalStandardEntry[]>(() => {
+    const base: HistoricalStandardEntry[] =
+      historicalStandardsProp !== undefined
+        ? historicalStandardsProp
+        : items
+            .filter((item) => item.jobStatus === 'offline' && item.prompt.trim().length > 0)
+            .map((item) => ({
+              jobKey: item.jobKey,
+              platform: item.platform,
+              accountId: item.accountId ?? null,
+              accountLabel: item.accountLabel ?? null,
+              accountName: item.accountName ?? null,
+              jobId: item.jobId,
+              jobTitle: item.jobTitle,
+              prompt: item.prompt,
+              ...(item.platformKeywords ? { platformKeywords: item.platformKeywords } : {}),
+              calibrationStatus: item.calibrationStatus ?? 'calibrating',
+              version: item.version ?? 1,
+              updatedAt: item.updatedAt,
+              lastSeenOnlineAt: item.lastSeenOnlineAt ?? null,
+              zhiyuStats: null
+            }))
+    return base.filter(
+      (entry) => entry.platform === 'all' || !disabledPlatformSet.has(entry.platform)
+    )
+  }, [historicalStandardsProp, items, disabledPlatformSet])
+
+  const filteredHistoricalStandards = useMemo(() => {
+    if (platformFilter === 'all') return effectiveHistoricalStandards
+    if (platformFilter === 'manual') {
+      return effectiveHistoricalStandards.filter((e) => e.platform === 'all')
+    }
+    return effectiveHistoricalStandards.filter((e) => e.platform === platformFilter)
+  }, [effectiveHistoricalStandards, platformFilter])
+
+  const selectedHistoryEntry = useMemo(
+    () =>
+      effectiveHistoricalStandards.find((e) => e.jobKey === selectedHistoryKey) ??
+      filteredHistoricalStandards[0] ??
+      effectiveHistoricalStandards[0] ??
+      null,
+    [effectiveHistoricalStandards, filteredHistoricalStandards, selectedHistoryKey]
   )
 
   const platformCounts = useMemo(
@@ -336,7 +424,140 @@ export function CalibrationDiffDrawer({
   )
   const diffStats = useMemo(() => summarizeDiffStats(diffLines), [diffLines])
 
-  const jobFeedbackItems = feedbackItems
+  const jobFeedbackItems =
+    initialFeedbackOverride && initialFeedbackOverride.length > 0
+      ? initialFeedbackOverride
+      : feedbackItems
+
+  const recommendedHistory = useMemo(() => {
+    if (addingManual || !selectedEntry || effectiveHistoricalStandards.length === 0) return []
+    return recommendHistoricalStandards({
+      targetTitle: selectedEntry.jobTitle,
+      historicalStandards: effectiveHistoricalStandards,
+      disabledPlatforms,
+      limit: 3
+    })
+  }, [addingManual, selectedEntry, effectiveHistoricalStandards, disabledPlatforms])
+
+  const resolveTargetBindPayload = (
+    source: HistoricalStandardEntry,
+    target: UnifiedJobEntry,
+    confirmOverwrite: boolean
+  ): BindFromHistoryInput => {
+    const isScopedAccountJob = Boolean(target.scopedPlatform)
+    const targetRec = target.masterRecord ?? target.legacyRecord
+    const targetJobKey = isScopedAccountJob
+      ? targetRec?.jobKey ??
+        buildAccountScopedJobKey(
+          target.scopedPlatform!,
+          target.accountId,
+          target.jobId,
+          target.jobTitle
+        )
+      : targetRec?.jobKey ?? buildMasterJobKey(target.jobTitle)
+    return {
+      sourceJobKey: source.jobKey,
+      targetJobKey,
+      targetPlatform: isScopedAccountJob ? target.scopedPlatform! : (target.platforms[0] ?? 'all'),
+      targetAccountId: target.accountId ?? 'default',
+      targetAccountLabel: target.accountLabel ?? null,
+      targetAccountName: target.accountName ?? null,
+      targetJobId: target.jobId ?? targetRec?.jobId ?? null,
+      targetJobTitle: target.jobTitle,
+      confirmOverwrite
+    }
+  }
+
+  const executeBindFromHistory = async (
+    source: HistoricalStandardEntry,
+    target: UnifiedJobEntry,
+    confirmOverwrite: boolean
+  ) => {
+    const targetRec = target.masterRecord ?? target.legacyRecord
+    const targetAlreadyHasPrompt =
+      Boolean(target.hasPrompt) ||
+      (target.entryKey === selectedEntry?.entryKey && draftPrompt.trim().length > 0)
+
+    if (targetAlreadyHasPrompt && !confirmOverwrite) {
+      setOverwriteConfirm({
+        source,
+        target,
+        preview: {
+          requiresOverwriteConfirm: true,
+          targetJobKey: targetRec?.jobKey ?? buildMasterJobKey(target.jobTitle),
+          existingVersion: targetRec?.version ?? target.version ?? 1,
+          existingUpdatedAt: targetRec?.updatedAt ?? target.updatedAt ?? new Date().toISOString(),
+          existingPromptPreview: (targetRec?.prompt ?? draftPrompt).slice(0, 220),
+          sourceJobKey: source.jobKey,
+          sourceJobTitle: source.jobTitle,
+          sourcePlatform: source.platform,
+          sourceVersion: source.version
+        }
+      })
+      return
+    }
+
+    setBindingHistory(true)
+    setErrorMsg(null)
+    setInfoMsg(null)
+    try {
+      const input = resolveTargetBindPayload(source, target, confirmOverwrite)
+      let boundItem: JobPromptRecord
+      if (onBindFromHistory) {
+        const result = await onBindFromHistory(input)
+        boundItem = result.item
+      } else {
+        const clonedKws: PlatformKeywordsMap | undefined = source.platformKeywords
+          ? JSON.parse(JSON.stringify(source.platformKeywords))
+          : undefined
+        const fallbackKey = input.targetJobKey || buildMasterJobKey(input.targetJobTitle)
+        boundItem = await onSavePrompt(fallbackKey, {
+          platform: input.targetPlatform,
+          accountId: input.targetAccountId,
+          accountLabel: input.targetAccountLabel,
+          accountName: input.targetAccountName,
+          jobId: input.targetJobId,
+          jobTitle: input.targetJobTitle,
+          prompt: source.prompt,
+          platformKeywords: clonedKws,
+          calibrationStatus: 'calibrating',
+          revisionSummary: `复用过往标准《${source.jobTitle}》(v${source.version})`,
+          autoPushConfig: null
+        })
+      }
+      setOverwriteConfirm(null)
+      setRailSection('active')
+      setAddingManual(false)
+      setSelectedNormTitle(target.entryKey)
+      setDraftPrompt(boundItem.prompt)
+      setKeywordInputs({
+        liepin: (boundItem.platformKeywords?.liepin ?? []).join('、'),
+        boss: (boundItem.platformKeywords?.boss ?? []).join('、'),
+        zhilian: (boundItem.platformKeywords?.zhilian ?? []).join('、'),
+        '51job': (boundItem.platformKeywords?.['51job'] ?? []).join('、')
+      })
+      setActiveTab('master')
+      setInfoMsg(
+        `已从《${source.jobTitle}》创建独立副本并关闭自动推知遇，核对后可随时微调保存（不影响过往标准原件）。`
+      )
+    } catch (err) {
+      const apiErr = err as Error & {
+        code?: string
+        details?: { preview?: BindFromHistoryOverwritePreview }
+      }
+      if (apiErr.code === 'TARGET_PROMPT_EXISTS_CONFIRM_REQUIRED' && !confirmOverwrite) {
+        setOverwriteConfirm({
+          source,
+          target,
+          preview: apiErr.details?.preview ?? null
+        })
+        return
+      }
+      setErrorMsg(apiErr.message || String(err))
+    } finally {
+      setBindingHistory(false)
+    }
+  }
 
   // Allow Escape key to close the calibration modal anytime
   useEffect(() => {
@@ -619,7 +840,6 @@ export function CalibrationDiffDrawer({
     }
   }
 
-  const disabledPlatformSet = new Set<PlatformId>(normalizeDisabledPlatforms(disabledPlatforms))
   const enabledCalibrationPlatforms = CALIBRATION_PLATFORMS.filter(
     (p) => !disabledPlatformSet.has(p.id)
   )
@@ -712,29 +932,78 @@ export function CalibrationDiffDrawer({
 
         {/* Main 2-Pane Body */}
         <div className="flex min-h-0 flex-1 overflow-hidden">
-          {/* Left Unified Job List */}
-          <aside className="flex min-h-0 w-[268px] shrink-0 flex-col overflow-hidden border-r border-border-subtle bg-bg-subtle/60">
-            <div className="flex shrink-0 items-center justify-between border-b border-border-subtle px-3 py-2">
-              <span className="text-[11px] font-semibold text-text-muted">
-                岗位主画像（{filteredJobs.length}
-                {platformFilter !== 'all' ? `/${unifiedJobs.length}` : ''}）
-              </span>
+          {/* Left Unified Job List (280px Dual Partition: 在招岗位 | 过往标准库) */}
+          <aside className="flex min-h-0 w-[280px] shrink-0 flex-col overflow-hidden border-r border-border-subtle bg-bg-subtle/60">
+            {/* Dual-Partition Segmented Toggle */}
+            <div
+              className="flex shrink-0 items-center gap-1 border-b border-border-subtle bg-bg-inset/70 p-1.5"
+              role="tablist"
+              aria-label="岗位分区切换"
+              data-testid="drawer-rail-section-toggle"
+            >
               <button
                 type="button"
-                data-testid="add-manual-job-btn"
+                role="tab"
+                aria-selected={railSection === 'active'}
+                data-testid="drawer-section-active"
                 onClick={() => {
-                  setAddingManual(true)
-                  setManualTitle('')
-                  setDraftPrompt('')
-                  setKeywordInputs({ liepin: '', boss: '', zhilian: '', '51job': '' })
-                  setDiffResult(null)
-                  setActiveTab('master')
+                  setRailSection('active')
+                  setDeleteHistoryConfirmKey(null)
                 }}
-                className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[11px] text-accent-ai hover:bg-accent-ai-soft"
+                className={`flex-1 rounded-md px-2 py-1 text-[11.5px] font-medium transition-colors tabular-nums ${
+                  railSection === 'active'
+                    ? 'bg-bg-canvas text-text-primary shadow-2xs ring-1 ring-border-default'
+                    : 'text-text-secondary hover:text-text-primary'
+                }`}
               >
-                <Plus className="h-3 w-3" />
-                <span>新建岗位</span>
+                在招岗位 ({unifiedJobs.length})
               </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={railSection === 'historical'}
+                data-testid="drawer-section-historical"
+                onClick={() => {
+                  setRailSection('historical')
+                  setDeleteHistoryConfirmKey(null)
+                  if (!selectedHistoryKey && effectiveHistoricalStandards[0]) {
+                    setSelectedHistoryKey(effectiveHistoricalStandards[0].jobKey)
+                  }
+                }}
+                className={`flex-1 rounded-md px-2 py-1 text-[11.5px] font-medium transition-colors tabular-nums ${
+                  railSection === 'historical'
+                    ? 'bg-bg-canvas text-text-primary shadow-2xs ring-1 ring-border-default'
+                    : 'text-text-secondary hover:text-text-primary'
+                }`}
+              >
+                过往标准库 ({effectiveHistoricalStandards.length})
+              </button>
+            </div>
+
+            <div className="flex shrink-0 items-center justify-between border-b border-border-subtle px-3 py-2">
+              <span className="text-[11px] font-semibold text-text-muted">
+                {railSection === 'active'
+                  ? `在招岗位（${filteredJobs.length}${platformFilter !== 'all' ? `/${unifiedJobs.length}` : ''}）`
+                  : `过往标准库（${filteredHistoricalStandards.length}）`}
+              </span>
+              {railSection === 'active' && (
+                <button
+                  type="button"
+                  data-testid="add-manual-job-btn"
+                  onClick={() => {
+                    setAddingManual(true)
+                    setManualTitle('')
+                    setDraftPrompt('')
+                    setKeywordInputs({ liepin: '', boss: '', zhilian: '', '51job': '' })
+                    setDiffResult(null)
+                    setActiveTab('master')
+                  }}
+                  className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[11px] text-accent-ai hover:bg-accent-ai-soft"
+                >
+                  <Plus className="h-3 w-3" />
+                  <span>新建岗位</span>
+                </button>
+              )}
             </div>
 
             {/* Compact 4-Platform Filter Strip */}
@@ -800,7 +1069,71 @@ export function CalibrationDiffDrawer({
             )}
 
             <div className="min-h-0 flex-1 space-y-1 overflow-y-auto p-2">
-              {filteredJobs.length === 0 ? (
+              {railSection === 'historical' ? (
+                filteredHistoricalStandards.length === 0 ? (
+                  <div
+                    className="rounded-lg border border-dashed border-border-default px-3 py-6 text-center text-[11.5px] text-text-muted"
+                    data-testid="historical-library-empty"
+                  >
+                    暂无已沉淀的过往筛选标准；已下架但配置过条件的岗位会自动归档于此，供新在招岗一键复用。
+                  </div>
+                ) : (
+                  filteredHistoricalStandards.map((hist) => {
+                    const isSelected = selectedHistoryEntry?.jobKey === hist.jobKey
+                    const platMeta =
+                      hist.platform !== 'all' ? PLATFORM_META_BY_ID[hist.platform] : null
+                    return (
+                      <button
+                        key={hist.jobKey}
+                        type="button"
+                        data-testid={`historical-standard-card-${hist.jobKey}`}
+                        onClick={() => {
+                          setSelectedHistoryKey(hist.jobKey)
+                          setDeleteHistoryConfirmKey(null)
+                        }}
+                        className={`w-full rounded-lg border px-2.5 py-2 text-left transition-colors ${
+                          isSelected
+                            ? 'border-accent-ai-border bg-accent-ai-soft/70 text-text-primary'
+                            : 'border-transparent bg-transparent text-text-secondary hover:bg-bg-canvas'
+                        }`}
+                      >
+                        <div className="flex items-center justify-between gap-1.5">
+                          <span className="truncate text-[12.5px] font-medium text-text-primary">
+                            {hist.jobTitle}
+                          </span>
+                          <span className="shrink-0 font-mono text-[10px] text-text-muted">
+                            v{hist.version}
+                          </span>
+                        </div>
+                        <div className="mt-1.5 flex flex-wrap items-center gap-1 text-[10px]">
+                          {platMeta ? (
+                            <span className={`er-plat-badge er-plat-badge-${platMeta.id}`}>
+                              {platMeta.badge}
+                            </span>
+                          ) : (
+                            <span className="er-plat-badge er-plat-badge-manual">通用</span>
+                          )}
+                          <span className="er-cal-offline-badge">
+                            已下架 · {formatDateTime(hist.updatedAt).slice(0, 5)} 沉淀
+                          </span>
+                        </div>
+                        <div className="mt-1.5 flex items-center justify-between gap-1 text-[10.5px]">
+                          {hist.zhiyuStats ? (
+                            <span className="er-zy-pill is-interview tabular-nums">
+                              约面率 {hist.zhiyuStats.interviewRate}% ({hist.zhiyuStats.interviewCount}/
+                              {hist.zhiyuStats.pushedCount})
+                            </span>
+                          ) : (
+                            <span className="text-text-muted" data-testid="history-no-zhiyu-data">
+                              知遇暂无数据
+                            </span>
+                          )}
+                        </div>
+                      </button>
+                    )
+                  })
+                )
+              ) : filteredJobs.length === 0 ? (
                 <div
                   className="rounded-lg border border-dashed border-border-default px-3 py-6 text-center text-[11.5px] text-text-muted"
                   data-testid="calibration-filtered-empty"
@@ -910,6 +1243,17 @@ export function CalibrationDiffDrawer({
                         </span>
                         <span className="text-text-muted">{formatDateTime(job.updatedAt)}</span>
                       </div>
+                      {job.boundFrom && (
+                        <div className="mt-1">
+                          <span
+                            className="er-provenance-chip truncate"
+                            data-testid={`job-provenance-badge-${job.entryKey}`}
+                            title={`独立副本复用自《${job.boundFrom.jobTitle}》(v${job.boundFrom.version})`}
+                          >
+                            ↳ 复用自《{job.boundFrom.jobTitle}》
+                          </span>
+                        </div>
+                      )}
                     </button>
                   )
                 })
@@ -994,7 +1338,174 @@ export function CalibrationDiffDrawer({
 
             {/* Tab Content */}
             <div className="min-h-0 flex-1 overflow-y-auto p-4">
-              {activeTab === 'master' && (
+              {railSection === 'historical' ? (
+                selectedHistoryEntry ? (
+                  <div className="space-y-3" data-testid="historical-standard-preview">
+                    <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border-subtle bg-bg-subtle/60 px-3 py-2.5">
+                      <div className="min-w-0">
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <Archive className="h-3.5 w-3.5 text-text-muted" />
+                          <span className="truncate text-[13.5px] font-semibold text-text-primary">
+                            {selectedHistoryEntry.jobTitle}
+                          </span>
+                          <span className="font-mono text-[11px] text-text-muted">
+                            v{selectedHistoryEntry.version}
+                          </span>
+                          {selectedHistoryEntry.platform !== 'all' ? (
+                            <span
+                              className={`er-plat-badge er-plat-badge-${selectedHistoryEntry.platform}`}
+                            >
+                              {PLATFORM_META_BY_ID[selectedHistoryEntry.platform].label}
+                            </span>
+                          ) : (
+                            <span className="er-plat-badge er-plat-badge-manual">通用</span>
+                          )}
+                          <span className="er-cal-offline-badge">已下架 · 只读标准库</span>
+                        </div>
+                        <div className="mt-1 flex flex-wrap items-center gap-2 text-[11px] text-text-muted">
+                          <span>沉淀于 {formatDateTime(selectedHistoryEntry.updatedAt)}</span>
+                          {selectedHistoryEntry.zhiyuStats ? (
+                            <span className="er-zy-pill is-interview tabular-nums">
+                              历史知遇约面率 {selectedHistoryEntry.zhiyuStats.interviewRate}% (
+                              {selectedHistoryEntry.zhiyuStats.interviewCount}/
+                              {selectedHistoryEntry.zhiyuStats.pushedCount})
+                            </span>
+                          ) : (
+                            <span>知遇暂无数据</span>
+                          )}
+                        </div>
+                      </div>
+
+                      <div className="flex flex-wrap items-center gap-2">
+                        {unifiedJobs.length > 0 && (
+                          <div className="flex items-center gap-1.5">
+                            <select
+                              aria-label="选择要绑定的在招岗位"
+                              data-testid="history-bind-target-select"
+                              value={historyTargetJobKey || unifiedJobs[0]?.entryKey || ''}
+                              onChange={(e) => setHistoryTargetJobKey(e.target.value)}
+                              className="er-select-pill text-[11.5px]"
+                            >
+                              {unifiedJobs.map((u) => (
+                                <option key={u.entryKey} value={u.entryKey}>
+                                  {u.jobTitle}
+                                  {u.hasPrompt ? '（已有条件）' : '（待配置）'}
+                                </option>
+                              ))}
+                            </select>
+                            <button
+                              type="button"
+                              disabled={bindingHistory}
+                              data-testid="bind-selected-history-to-active-btn"
+                              onClick={() => {
+                                const targetKey = historyTargetJobKey || unifiedJobs[0]?.entryKey
+                                const target = unifiedJobs.find((u) => u.entryKey === targetKey)
+                                if (target) {
+                                  void executeBindFromHistory(selectedHistoryEntry, target, false)
+                                }
+                              }}
+                              className="er-btn er-btn-sm er-btn-primary"
+                            >
+                              {bindingHistory ? (
+                                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                              ) : (
+                                <Copy className="h-3.5 w-3.5" />
+                              )}
+                              <span>绑定至在招岗</span>
+                            </button>
+                          </div>
+                        )}
+
+                        {deleteHistoryConfirmKey === selectedHistoryEntry.jobKey ? (
+                          <div className="flex items-center gap-1.5 rounded-md border border-status-danger-border bg-status-danger-bg px-2 py-1 text-[11px] text-status-danger">
+                            <span>仅删标准，不删候选人</span>
+                            <button
+                              type="button"
+                              disabled={saving}
+                              data-testid="delete-history-confirm-btn"
+                              onClick={async () => {
+                                setSaving(true)
+                                try {
+                                  await onDeletePrompt(selectedHistoryEntry.jobKey)
+                                  setDeleteHistoryConfirmKey(null)
+                                  setSelectedHistoryKey(null)
+                                  setInfoMsg(`已从过往标准库删除《${selectedHistoryEntry.jobTitle}》`)
+                                } catch (err) {
+                                  setErrorMsg(err instanceof Error ? err.message : String(err))
+                                } finally {
+                                  setSaving(false)
+                                }
+                              }}
+                              className="rounded bg-status-danger px-2 py-0.5 font-medium text-white"
+                            >
+                              确认删除
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setDeleteHistoryConfirmKey(null)}
+                              className="underline"
+                            >
+                              取消
+                            </button>
+                          </div>
+                        ) : (
+                          <button
+                            type="button"
+                            data-testid="delete-history-btn"
+                            onClick={() => setDeleteHistoryConfirmKey(selectedHistoryEntry.jobKey)}
+                            className="er-btn er-btn-sm er-btn-ghost text-status-danger"
+                          >
+                            <Trash2 className="h-3.5 w-3.5" />
+                            <span>删除该旧标准</span>
+                          </button>
+                        )}
+                      </div>
+                    </div>
+
+                    <div>
+                      <div className="mb-1 text-[11.5px] font-medium text-text-secondary">
+                        主 JD 筛选标准（只读预览 · 绑定将深拷贝为独立副本）
+                      </div>
+                      <pre className="max-h-[300px] overflow-y-auto whitespace-pre-wrap rounded-lg border border-border-default bg-bg-subtle p-3 font-mono text-[12px] leading-relaxed text-text-primary">
+                        {selectedHistoryEntry.prompt}
+                      </pre>
+                    </div>
+
+                    {selectedHistoryEntry.platformKeywords &&
+                      Object.keys(selectedHistoryEntry.platformKeywords).length > 0 && (
+                        <div className="rounded-lg border border-border-subtle bg-bg-subtle/50 p-3">
+                          <div className="mb-1.5 text-[11.5px] font-medium text-text-secondary">
+                            沉淀的各平台补充检索词（随绑定一并深拷贝）
+                          </div>
+                          <div className="flex flex-wrap gap-2 text-[11.5px]">
+                            {visibleCalibrationPlatforms
+                              .filter(
+                                (p) =>
+                                  (selectedHistoryEntry.platformKeywords?.[p.id]?.length ?? 0) > 0
+                              )
+                              .map((p) => (
+                                <div
+                                  key={p.id}
+                                  className="inline-flex items-center gap-1.5 rounded border border-border-subtle bg-bg-canvas px-2 py-1"
+                                >
+                                  <span className={`er-plat-badge er-plat-badge-${p.id}`}>
+                                    {p.badge}
+                                  </span>
+                                  <span className="text-text-secondary">
+                                    {(selectedHistoryEntry.platformKeywords?.[p.id] ?? []).join('、')}
+                                  </span>
+                                </div>
+                              ))}
+                          </div>
+                        </div>
+                      )}
+                  </div>
+                ) : (
+                  <div className="rounded-lg border border-dashed border-border-default px-4 py-12 text-center text-[12.5px] text-text-muted">
+                    暂无过往标准记录；已配置过筛选条件的岗位下架后会自动沉淀于此。
+                  </div>
+                )
+              ) : activeTab === 'master' && (
                 <div className="space-y-3">
                   {addingManual ? (
                     <div>
@@ -1032,18 +1543,162 @@ export function CalibrationDiffDrawer({
                               <span className="er-plat-badge er-plat-badge-manual">手动</span>
                             )}
                           </div>
-                          {hasUnsavedEdits && (
-                            <span
-                              className="rounded bg-status-warning-bg px-1.5 py-0.5 text-[10.5px] font-medium text-status-warning"
-                              data-testid="unsaved-edits-indicator"
-                            >
-                              {selectedHiddenByFilter
-                                ? '有未保存修改（切换筛选已保留）'
-                                : '有未保存修改'}
-                            </span>
-                          )}
+                          <div className="flex items-center gap-1.5">
+                            {!addingManual &&
+                              selectedEntry &&
+                              draftPrompt.trim().length > 0 &&
+                              effectiveHistoricalStandards.length > 0 && (
+                                <button
+                                  type="button"
+                                  data-testid="replace-from-history-btn"
+                                  onClick={() => {
+                                    setHistoryTargetJobKey(selectedEntry.entryKey)
+                                    setRailSection('historical')
+                                  }}
+                                  className="er-btn er-btn-sm er-btn-ghost"
+                                  title="从过往标准库挑选一条标准替换当前配置（覆盖前将弹窗二次确认并自动保留回滚快照）"
+                                >
+                                  <Link2 className="h-3 w-3" />
+                                  <span>从过往库替换绑定</span>
+                                </button>
+                              )}
+                            {hasUnsavedEdits && (
+                              <span
+                                className="rounded bg-status-warning-bg px-1.5 py-0.5 text-[10.5px] font-medium text-status-warning"
+                                data-testid="unsaved-edits-indicator"
+                              >
+                                {selectedHiddenByFilter
+                                  ? '有未保存修改（切换筛选已保留）'
+                                  : '有未保存修改'}
+                              </span>
+                            )}
+                          </div>
                         </div>
                       )}
+                      {selectedEntry?.boundFrom && (
+                        <div
+                          className="flex items-center gap-1.5 rounded-lg border border-accent-ai-border bg-accent-ai-soft/50 px-3 py-1.5 text-[11.5px] text-accent-ai"
+                          data-testid="active-job-provenance-banner"
+                        >
+                          <Link2 className="h-3.5 w-3.5 shrink-0" />
+                          <span>
+                            已复用自《{selectedEntry.boundFrom.jobTitle}》（
+                            {selectedEntry.boundFrom.platform === 'all'
+                              ? '通用'
+                              : PLATFORM_META_BY_ID[selectedEntry.boundFrom.platform].label}{' '}
+                            · v{selectedEntry.boundFrom.version} · 独立副本，修改不影响原件）
+                          </span>
+                        </div>
+                      )}
+                      {!addingManual &&
+                        selectedEntry &&
+                        !draftPrompt.trim() &&
+                        effectiveHistoricalStandards.length > 0 && (
+                          <div
+                            className="rounded-lg border border-accent-ai-border bg-accent-ai-soft/35 p-2.5"
+                            data-testid="historical-recommend-banner"
+                          >
+                            <div className="flex flex-wrap items-center justify-between gap-2">
+                              <button
+                                type="button"
+                                onClick={() => setRecommendCollapsed((v) => !v)}
+                                className="inline-flex items-center gap-1.5 text-[12px] font-semibold text-text-primary"
+                              >
+                                {recommendCollapsed ? (
+                                  <ChevronRight className="h-3.5 w-3.5" />
+                                ) : (
+                                  <ChevronDown className="h-3.5 w-3.5" />
+                                )}
+                                <Sparkles className="h-3.5 w-3.5 text-accent-ai" />
+                                <span>
+                                  从过往标准库一键绑定 · 智能推荐 Top {recommendedHistory.length}
+                                </span>
+                              </button>
+                              <button
+                                type="button"
+                                data-testid="browse-all-history-btn"
+                                onClick={() => {
+                                  setHistoryTargetJobKey(selectedEntry.entryKey)
+                                  setRailSection('historical')
+                                }}
+                                className="text-[11px] font-medium text-accent-ai hover:underline"
+                              >
+                                浏览全部过往标准 ({effectiveHistoricalStandards.length})
+                              </button>
+                            </div>
+                            {!recommendCollapsed && (
+                              <div className="mt-2 space-y-1.5">
+                                {recommendedHistory.length === 0 ? (
+                                  <div className="text-[11.5px] text-text-muted">
+                                    暂无高相似度推荐，可点击右侧「浏览全部过往标准」手工挑选复用。
+                                  </div>
+                                ) : (
+                                  recommendedHistory.map((rec) => {
+                                    const srcPlat =
+                                      rec.entry.platform !== 'all'
+                                        ? PLATFORM_META_BY_ID[rec.entry.platform]
+                                        : null
+                                    return (
+                                      <div
+                                        key={rec.entry.jobKey}
+                                        data-testid={`historical-rec-row-${rec.entry.jobKey}`}
+                                        className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-border-subtle bg-bg-canvas/90 px-2.5 py-1.5 text-[11.5px]"
+                                      >
+                                        <div className="flex min-w-0 flex-wrap items-center gap-1.5">
+                                          <span className="font-medium text-text-primary">
+                                            {rec.entry.jobTitle}
+                                          </span>
+                                          <span className="rounded bg-accent-ai-soft px-1.5 py-0.5 font-mono text-[10.5px] font-semibold text-accent-ai tabular-nums">
+                                            相似度 {rec.similarity}%
+                                          </span>
+                                          {srcPlat ? (
+                                            <span
+                                              className={`er-plat-badge er-plat-badge-${srcPlat.id}`}
+                                            >
+                                              {srcPlat.badge}
+                                            </span>
+                                          ) : null}
+                                          <span className="font-mono text-[10.5px] text-text-muted">
+                                            v{rec.entry.version}
+                                          </span>
+                                          {rec.entry.zhiyuStats ? (
+                                            <span className="er-zy-pill is-interview tabular-nums">
+                                              约面率 {rec.entry.zhiyuStats.interviewRate}% (
+                                              {rec.entry.zhiyuStats.interviewCount}/
+                                              {rec.entry.zhiyuStats.pushedCount})
+                                            </span>
+                                          ) : (
+                                            <span
+                                              className="text-[10.5px] text-text-muted"
+                                              data-testid={`rec-no-zhiyu-${rec.entry.jobKey}`}
+                                            >
+                                              知遇暂无数据
+                                            </span>
+                                          )}
+                                        </div>
+                                        <button
+                                          type="button"
+                                          disabled={bindingHistory}
+                                          data-testid={`bind-history-rec-btn-${rec.entry.jobKey}`}
+                                          onClick={() =>
+                                            void executeBindFromHistory(
+                                              rec.entry,
+                                              selectedEntry,
+                                              false
+                                            )
+                                          }
+                                          className="er-btn er-btn-sm er-btn-primary shrink-0"
+                                        >
+                                          一键绑定
+                                        </button>
+                                      </div>
+                                    )
+                                  })
+                                )}
+                              </div>
+                            )}
+                          </div>
+                        )}
                       {selectedEntry?.legacyRecord && !selectedEntry.masterRecord && (
                         <div className="rounded-lg border border-status-warning-border bg-status-warning-bg px-3 py-2 text-[11.5px] text-status-warning">
                           检测到该岗位为旧版单平台提示词，已自动载入正文；点击「保存主画像」将无损升级为四平台共享主画像。
@@ -1201,7 +1856,7 @@ export function CalibrationDiffDrawer({
                 </div>
               )}
 
-              {activeTab === 'diff' && (
+              {railSection === 'active' && activeTab === 'diff' && (
                 <div className="space-y-3">
                   {/* Calibration Input Summary */}
                   <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border-subtle bg-bg-subtle/60 p-3">
@@ -1225,6 +1880,38 @@ export function CalibrationDiffDrawer({
                       <span>{diffResult ? '重新生成 Diff' : '立即生成修订建议与 Diff'}</span>
                     </button>
                   </div>
+
+                  {/* Pre-loaded Feedback Samples Preview (clearly marks Zhiyu business rejects) */}
+                  {jobFeedbackItems.length > 0 && (
+                    <div
+                      className="max-h-[148px] space-y-1.5 overflow-y-auto rounded-lg border border-border-subtle bg-bg-subtle/40 p-2.5"
+                      data-testid="diff-feedback-samples"
+                    >
+                      {jobFeedbackItems.map((fb, idx) => (
+                        <div
+                          key={`${fb.uid}-${idx}`}
+                          className="flex flex-wrap items-baseline gap-1.5 text-[11.5px]"
+                        >
+                          {fb.source === 'zhiyu_business_reject' ? (
+                            <span
+                              className="er-zy-pill is-reject"
+                              data-testid="diff-feedback-zhiyu-badge"
+                            >
+                              [知遇业务筛选·{fb.reviewerName || '业务面试官'}]
+                            </span>
+                          ) : (
+                            <span className="rounded bg-bg-inset px-1.5 py-0.5 text-[10px] text-text-secondary">
+                              HR 校准
+                            </span>
+                          )}
+                          <span className="font-medium text-text-primary">{fb.name}</span>
+                          <span className="text-text-secondary">
+                            {fb.calibrationNote || '未填写评语'}
+                          </span>
+                        </div>
+                      ))}
+                    </div>
+                  )}
 
                   {!diffResult ? (
                     <div className="rounded-lg border border-dashed border-border-default px-4 py-10 text-center text-[12.5px] text-text-muted">
@@ -1352,7 +2039,7 @@ export function CalibrationDiffDrawer({
                 </div>
               )}
 
-              {activeTab === 'history' && (
+              {railSection === 'active' && activeTab === 'history' && (
                 <div className="space-y-2.5">
                   {revisions.length === 0 ? (
                     <div className="rounded-lg border border-dashed border-border-default px-4 py-10 text-center text-[12.5px] text-text-muted">
@@ -1460,6 +2147,91 @@ export function CalibrationDiffDrawer({
           </div>
         </div>
       </div>
+
+      {/* Overwrite Double-Confirm Modal for Bind-From-History */}
+      {overwriteConfirm && (
+        <div
+          className="fixed inset-0 z-[10000] flex items-center justify-center bg-black/65 p-4"
+          role="dialog"
+          aria-modal="true"
+          aria-label="确认覆盖当前在招岗位筛选标准"
+          data-testid="bind-overwrite-confirm-modal"
+          onClick={(e) => {
+            e.stopPropagation()
+            if (e.target === e.currentTarget && !bindingHistory) {
+              setOverwriteConfirm(null)
+            }
+          }}
+        >
+          <div
+            className="w-full max-w-[600px] rounded-xl border border-border-default bg-bg-canvas p-4 shadow-2xl"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-center gap-2 text-[14px] font-semibold text-text-primary">
+              <AlertTriangle className="h-4 w-4 text-status-warning" />
+              <span>确认替换「{overwriteConfirm.target.jobTitle}」的现有筛选标准？</span>
+            </div>
+            <p className="mt-1.5 text-[12px] text-text-secondary">
+              覆盖前将自动保存当前版本（v
+              {overwriteConfirm.preview?.existingVersion ?? overwriteConfirm.target.version ?? 1}
+              ）至历史快照，随时可在「版本历史」一键无损回滚。新副本将默认关闭自动推知遇。
+            </p>
+            <div className="mt-3 grid grid-cols-1 gap-2.5 md:grid-cols-2">
+              <div className="rounded-lg border border-border-subtle bg-bg-subtle p-2.5">
+                <div className="mb-1 text-[11px] font-semibold text-text-muted">
+                  当前版本（将被自动快照留存）
+                </div>
+                <div className="max-h-[120px] overflow-y-auto whitespace-pre-wrap font-mono text-[11px] text-text-secondary">
+                  {overwriteConfirm.preview?.existingPromptPreview ||
+                    (overwriteConfirm.target.masterRecord?.prompt ??
+                      overwriteConfirm.target.legacyRecord?.prompt ??
+                      '')}
+                </div>
+              </div>
+              <div className="rounded-lg border border-accent-ai-border bg-accent-ai-soft/30 p-2.5">
+                <div className="mb-1 text-[11px] font-semibold text-accent-ai">
+                  将绑定的过往标准《{overwriteConfirm.source.jobTitle}》(v
+                  {overwriteConfirm.source.version})
+                </div>
+                <div className="max-h-[120px] overflow-y-auto whitespace-pre-wrap font-mono text-[11px] text-text-primary">
+                  {overwriteConfirm.source.prompt.slice(0, 220)}
+                </div>
+              </div>
+            </div>
+            <div className="mt-4 flex items-center justify-end gap-2">
+              <button
+                type="button"
+                disabled={bindingHistory}
+                data-testid="cancel-overwrite-bind-btn"
+                onClick={() => setOverwriteConfirm(null)}
+                className="er-btn er-btn-sm er-btn-outline"
+              >
+                取消
+              </button>
+              <button
+                type="button"
+                disabled={bindingHistory}
+                data-testid="confirm-overwrite-bind-btn"
+                onClick={() =>
+                  void executeBindFromHistory(
+                    overwriteConfirm.source,
+                    overwriteConfirm.target,
+                    true
+                  )
+                }
+                className="er-btn er-btn-sm er-btn-primary"
+              >
+                {bindingHistory ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                ) : (
+                  <Check className="h-3.5 w-3.5" />
+                )}
+                <span>确认覆盖并创建独立副本</span>
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   )
 }

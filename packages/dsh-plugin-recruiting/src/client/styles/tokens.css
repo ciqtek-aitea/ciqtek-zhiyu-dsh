@@ -43,6 +43,20 @@
   --status-neutral: #5f6675;
   --status-neutral-bg: rgba(95, 102, 117, 0.08);
 
+  /* Zhiyu 4-state screening semantic tokens (Gemini Spec §2.1) */
+  --zy-int-fg: #15803d;
+  --zy-int-bg: rgba(21, 128, 61, 0.09);
+  --zy-int-border: rgba(21, 128, 61, 0.22);
+  --zy-rej-fg: #c81e1e;
+  --zy-rej-bg: rgba(200, 30, 30, 0.09);
+  --zy-rej-border: rgba(200, 30, 30, 0.24);
+  --zy-hold-fg: #b45309;
+  --zy-hold-bg: rgba(180, 83, 9, 0.10);
+  --zy-hold-border: rgba(180, 83, 9, 0.26);
+  --zy-pend-fg: #5f6675;
+  --zy-pend-bg: rgba(95, 102, 117, 0.08);
+  --zy-pend-border: #e1e4ea;
+
   --plat-liepin-fg: #c2410c;
   --plat-liepin-bg: rgba(234, 88, 12, 0.10);
   --plat-liepin-border: rgba(194, 65, 12, 0.28);
@@ -101,6 +115,20 @@
   --status-danger-border: rgba(248, 113, 113, 0.3);
   --status-neutral: #9ca3af;
   --status-neutral-bg: rgba(156, 163, 175, 0.14);
+
+  /* Zhiyu 4-state screening semantic tokens (Gemini Spec §2.1 Dark) */
+  --zy-int-fg: #34d399;
+  --zy-int-bg: rgba(52, 211, 153, 0.13);
+  --zy-int-border: rgba(52, 211, 153, 0.28);
+  --zy-rej-fg: #f87171;
+  --zy-rej-bg: rgba(248, 113, 113, 0.14);
+  --zy-rej-border: rgba(248, 113, 113, 0.28);
+  --zy-hold-fg: #fbbf24;
+  --zy-hold-bg: rgba(251, 191, 36, 0.14);
+  --zy-hold-border: rgba(251, 191, 36, 0.30);
+  --zy-pend-fg: #9ca3af;
+  --zy-pend-bg: rgba(156, 163, 175, 0.14);
+  --zy-pend-border: rgba(255, 255, 255, 0.12);
 
   --plat-liepin-fg: #fb923c;
   --plat-liepin-bg: rgba(249, 115, 22, 0.16);

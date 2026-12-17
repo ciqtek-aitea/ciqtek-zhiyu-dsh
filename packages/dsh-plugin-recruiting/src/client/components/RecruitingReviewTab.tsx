@@ -1,16 +1,22 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import { getEnabledPlatforms, normalizeDisabledPlatforms } from '../../shared/channels.js'
 import type {
+  ArchivedJobSnapshot,
   AvailableJobOption,
+  BindFromHistoryInput,
+  BindFromHistoryResult,
+  CalibrationFeedbackItem,
   CandidateDecision,
   CaptureBatchView,
   DiagnosticReport,
+  HistoricalStandardEntry,
   HumanCalibrationVerdict,
   JobPromptCalibrateRequest,
   JobPromptCalibrateResponse,
   JobPromptGenerateRequest,
   JobPromptGenerateResponse,
   JobPromptRecord,
+  JobZhiyuConversionSummary,
   OpenAttachmentPreview,
   PlatformId,
   ReviewCandidate,
@@ -18,12 +24,14 @@ import type {
   RoundSummary,
   TalentPoolCandidateDetail,
   TalentPoolIndexEntry,
-  ZhiyuReviewer
+  ZhiyuReviewer,
+  ZhiyuSyncDegradedError
 } from '../../shared/types.js'
 import {
   buildBotHandoffCommand,
   collectCalibrationFeedbackItems,
-  computeCalibrationMetrics
+  computeCalibrationMetrics,
+  extractZhiyuRejectFeedbackItems
 } from '../lib/calibration-utils.js'
 import { CalibrationDiffDrawer } from './CalibrationDiffDrawer.js'
 import {
@@ -130,7 +138,8 @@ function mapTalentEntryToUnifiedCandidate(entry: TalentPoolIndexEntry): ReviewCa
     ...(entry.accountId ? { accountId: entry.accountId } : {}),
     ...(entry.accountLabel ? { accountLabel: entry.accountLabel } : {}),
     sourcingChannel: entry.sourcingChannel ?? null,
-    evaluationCount: entry.evaluationCount
+    evaluationCount: entry.evaluationCount,
+    ...(entry.zhiyuScreening !== undefined ? { zhiyuScreening: entry.zhiyuScreening } : {})
   }
 }
 
@@ -247,18 +256,29 @@ export function RecruitingReviewTab({
   }, [apiClient])
   const [diagLoading, setDiagLoading] = useState(false)
 
-  // Job Prompts (4-platform)
+  // Job Prompts (4-platform) & Historical Standard Library
   const [jobPromptItems, setJobPromptItems] = useState<JobPromptRecord[]>([])
   const [availablePromptJobs, setAvailablePromptJobs] = useState<AvailableJobOption[]>([])
+  const [historicalStandards, setHistoricalStandards] = useState<HistoricalStandardEntry[]>([])
+  const [archivedPromptJobs, setArchivedPromptJobs] = useState<ArchivedJobSnapshot[]>([])
   const [demoJobPrompts, setDemoJobPrompts] = useState<JobPromptRecord[]>([])
   const [jobPromptsModalOpen, setJobPromptsModalOpen] = useState(false)
   const [jobPromptsInitialTab, setJobPromptsInitialTab] = useState<'master' | 'diff' | 'history'>('master')
   const [jobPromptsInitialPlatform, setJobPromptsInitialPlatform] = useState<'all' | PlatformId>('all')
   const [jobPromptsInitialAccountId, setJobPromptsInitialAccountId] = useState<string | null>(null)
   const [jobPromptsInitialTitle, setJobPromptsInitialTitle] = useState<string | null>(null)
+  const [jobPromptsFeedbackOverride, setJobPromptsFeedbackOverride] = useState<
+    CalibrationFeedbackItem[] | null
+  >(null)
   const [jobPromptsSyncingLive, setJobPromptsSyncingLive] = useState(false)
   const [jobPromptsLiveSyncError, setJobPromptsLiveSyncError] = useState<string | null>(null)
   const [jobPromptsLiveSyncSummary, setJobPromptsLiveSyncSummary] = useState<string | null>(null)
+
+  // Zhiyu screening feedback sync state
+  const [zhiyuJobSummaries, setZhiyuJobSummaries] = useState<JobZhiyuConversionSummary[]>([])
+  const [zhiyuSyncing, setZhiyuSyncing] = useState(false)
+  const [zhiyuLastSyncAt, setZhiyuLastSyncAt] = useState<string | null>(null)
+  const [zhiyuDegradedError, setZhiyuDegradedError] = useState<ZhiyuSyncDegradedError | null>(null)
 
   const refreshUnifiedCandidates = useCallback(
     async (options?: { silent?: boolean }) => {
@@ -280,6 +300,10 @@ export function RecruitingReviewTab({
           setCandidates(mapped)
           setRounds(roundList)
           setBatches(batchRes ? batchRes.batches : buildFallbackCaptureBatches(mapped))
+          if (batchRes?.zhiyuLastSyncAt) setZhiyuLastSyncAt(batchRes.zhiyuLastSyncAt)
+          if (batchRes?.zhiyuDegradedError !== undefined) {
+            setZhiyuDegradedError(batchRes.zhiyuDegradedError ?? null)
+          }
           return
         }
         // Graceful fallback for legacy mock clients without listTalentPool
@@ -344,6 +368,8 @@ export function RecruitingReviewTab({
           const fullRes = await apiClient.listJobPrompts({})
           setJobPromptItems(fullRes.items)
           setAvailablePromptJobs(fullRes.availableJobs)
+          setHistoricalStandards(fullRes.historicalStandards ?? [])
+          setArchivedPromptJobs(fullRes.archivedJobs ?? [])
           setJobPromptsLiveSyncError(syncErr)
           setJobPromptsLiveSyncSummary(syncSummary)
           return
@@ -359,6 +385,8 @@ export function RecruitingReviewTab({
         )
         setJobPromptItems(res.items)
         setAvailablePromptJobs(res.availableJobs)
+        setHistoricalStandards(res.historicalStandards ?? [])
+        setArchivedPromptJobs(res.archivedJobs ?? [])
         setJobPromptsLiveSyncError(res.liveSyncError ?? null)
         setJobPromptsLiveSyncSummary(res.liveSyncSummary ?? null)
       } catch (err) {
@@ -375,11 +403,57 @@ export function RecruitingReviewTab({
     [apiClient]
   )
 
+  const refreshZhiyuResultsSummary = useCallback(async () => {
+    if (!apiClient.getZhiyuResultsSummary || demoRound) return
+    try {
+      const res = await apiClient.getZhiyuResultsSummary({})
+      setZhiyuJobSummaries(res.jobs ?? [])
+      setZhiyuLastSyncAt(res.lastSyncAt ?? null)
+      setZhiyuDegradedError(res.degradedError ?? null)
+    } catch {
+      // Non-fatal: keep last cached summary
+    }
+  }, [apiClient, demoRound])
+
+  const triggerZhiyuResultsSync = useCallback(
+    async (options?: { force?: boolean; jobTitle?: string | null; batchIds?: string[] }) => {
+      if (!apiClient.syncZhiyuResults || demoRound) return
+      const force = options?.force === true
+      if (force) setZhiyuSyncing(true)
+      try {
+        const res = await apiClient.syncZhiyuResults({
+          force,
+          ...(options?.jobTitle?.trim() ? { jobTitle: options.jobTitle.trim() } : {}),
+          ...(options?.batchIds && options.batchIds.length > 0
+            ? { batchIds: options.batchIds }
+            : {})
+        })
+        setZhiyuJobSummaries(res.summariesByJob ?? [])
+        setZhiyuLastSyncAt(res.lastSyncAt ?? null)
+        setZhiyuDegradedError(res.degradedError ?? null)
+        if (!res.skippedByTtl || force) {
+          await refreshUnifiedCandidates({ silent: true })
+          await refreshJobPrompts(false)
+        }
+      } catch {
+        // Graceful degradation: preserve existing cache
+      } finally {
+        if (force) setZhiyuSyncing(false)
+      }
+    },
+    [apiClient, demoRound, refreshUnifiedCandidates, refreshJobPrompts]
+  )
+
   useEffect(() => {
     void refreshUnifiedCandidates()
     void refreshDiagnostics()
     void refreshJobPrompts(false)
-  }, [refreshUnifiedCandidates, refreshDiagnostics, refreshJobPrompts])
+    void refreshZhiyuResultsSummary()
+    if (isActive) {
+      void triggerZhiyuResultsSync({ force: false })
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [refreshUnifiedCandidates, refreshDiagnostics, refreshJobPrompts, refreshZhiyuResultsSummary])
 
   // Auto-refresh timeline batches when HR returns focus/visibility from left-side DSH chat (throttled >= 5s)
   useEffect(() => {
@@ -404,8 +478,9 @@ export function RecruitingReviewTab({
     prevIsActiveRef.current = isActive
     if (isActive && !wasActive && !demoRound) {
       void refreshUnifiedCandidates({ silent: true })
+      void triggerZhiyuResultsSync({ force: false })
     }
-  }, [isActive, demoRound, refreshUnifiedCandidates])
+  }, [isActive, demoRound, refreshUnifiedCandidates, triggerZhiyuResultsSync])
 
   // Real-time SSE subscription for live running batches, status transitions & incremental candidate landings
   useEffect(() => {
@@ -1041,13 +1116,15 @@ export function RecruitingReviewTab({
       jobTitle?: string | null,
       platform?: PlatformId,
       tab: 'master' | 'diff' | 'history' = 'master',
-      accountId?: string | null
+      accountId?: string | null,
+      feedbackOverride?: CalibrationFeedbackItem[] | null
     ) => {
       captureFocusTrigger()
       setJobPromptsInitialTitle(jobTitle ?? null)
       setJobPromptsInitialPlatform(platform ?? 'all')
       setJobPromptsInitialAccountId(accountId ?? null)
       setJobPromptsInitialTab(tab)
+      setJobPromptsFeedbackOverride(feedbackOverride ?? null)
       setJobPromptsLiveSyncError(null)
       setJobPromptsLiveSyncSummary(null)
       setJobPromptsModalOpen(true)
@@ -1056,6 +1133,52 @@ export function RecruitingReviewTab({
       }
     },
     [demoRound, refreshJobPrompts]
+  )
+
+  const handleBindFromHistory = useCallback(
+    async (payload: BindFromHistoryInput): Promise<BindFromHistoryResult> => {
+      if (demoRound || !apiClient.bindJobPromptFromHistory) {
+        const src = historicalStandards.find((h) => h.jobKey === payload.sourceJobKey)
+        if (!src) throw new Error('未找到对应的过往标准')
+        const fallbackKey =
+          payload.targetJobKey ||
+          `${payload.targetPlatform}:title:${payload.targetJobTitle.trim().toLowerCase()}`
+        const saved = await handleSaveJobPrompt(fallbackKey, {
+          platform: payload.targetPlatform,
+          accountId: payload.targetAccountId,
+          accountLabel: payload.targetAccountLabel,
+          accountName: payload.targetAccountName,
+          jobId: payload.targetJobId,
+          jobTitle: payload.targetJobTitle,
+          prompt: src.prompt,
+          platformKeywords: src.platformKeywords
+            ? JSON.parse(JSON.stringify(src.platformKeywords))
+            : undefined,
+          calibrationStatus: 'calibrating',
+          revisionSummary: `复用过往标准《${src.jobTitle}》(v${src.version})`,
+          autoPushConfig: null
+        })
+        const boundFrom = {
+          jobKey: src.jobKey,
+          jobTitle: src.jobTitle,
+          platform: src.platform,
+          accountId: src.accountId ?? null,
+          version: src.version,
+          boundAt: new Date().toISOString()
+        }
+        return {
+          item: { ...saved, boundFrom },
+          overwroteExisting: false,
+          previousRevisionVersion: null,
+          boundFrom
+        }
+      }
+      const res = await apiClient.bindJobPromptFromHistory(payload)
+      await refreshJobPrompts(false)
+      return res
+    },
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [demoRound, apiClient, historicalStandards, refreshJobPrompts]
   )
 
   const handleSyncLiveJobPrompts = async (
@@ -1282,6 +1405,53 @@ export function RecruitingReviewTab({
     [displayedCandidates, activeCalibrationJobTitle]
   )
 
+  const { activeOnlineJobTitles, offlineOnlyJobTitles } = useMemo(() => {
+    const norm = (t: string) => t.trim().replace(/\s+/g, ' ').toLowerCase()
+    const activeSet = new Set<string>()
+    const offlineSet = new Set<string>()
+    for (const opt of effectiveAvailablePromptJobs) {
+      const k = norm(opt.jobTitle)
+      if (!k) continue
+      if (opt.jobStatus === 'offline') offlineSet.add(k)
+      else activeSet.add(k)
+    }
+    for (const rec of effectivePromptItems) {
+      const k = norm(rec.jobTitle)
+      if (!k) continue
+      if (rec.jobStatus === 'offline') offlineSet.add(k)
+      else if (rec.jobStatus === 'active') activeSet.add(k)
+    }
+    for (const h of historicalStandards) {
+      const k = norm(h.jobTitle)
+      if (k) offlineSet.add(k)
+    }
+    for (const a of archivedPromptJobs) {
+      const k = norm(a.jobTitle)
+      if (k) offlineSet.add(k)
+    }
+    for (const k of activeSet) {
+      offlineSet.delete(k)
+    }
+    return { activeOnlineJobTitles: activeSet, offlineOnlyJobTitles: offlineSet }
+  }, [effectiveAvailablePromptJobs, effectivePromptItems, historicalStandards, archivedPromptJobs])
+
+  const handleOpenBusinessFeedbackDiff = useCallback(
+    (jobTitle: string | null) => {
+      const norm = jobTitle?.trim().replace(/\s+/g, ' ').toLowerCase() ?? ''
+      const jobSummary =
+        zhiyuJobSummaries.find((s) => s.normJobTitle === norm) ?? null
+      const hrFeedback = collectCalibrationFeedbackItems(displayedCandidates, jobTitle)
+      const merged = extractZhiyuRejectFeedbackItems({
+        candidates: displayedCandidates,
+        jobTitle,
+        summarySamples: jobSummary?.rejectFeedbackSamples,
+        existingHrFeedback: hrFeedback
+      })
+      handleOpenJobPromptsModal(jobTitle, undefined, 'diff', null, merged)
+    },
+    [zhiyuJobSummaries, displayedCandidates, handleOpenJobPromptsModal]
+  )
+
   const handleHandoffToBot = async (
     jobTitle?: string | null,
     record?: JobPromptRecord | null
@@ -1505,6 +1675,15 @@ export function RecruitingReviewTab({
             handleOpenJobPromptsModal(jobTitle, platform, 'master', accountId)
           }
           jobPromptItems={effectivePromptItems}
+          activeJobTitles={activeOnlineJobTitles}
+          offlineJobTitles={offlineOnlyJobTitles}
+          zhiyuJobSummaries={zhiyuJobSummaries}
+          zhiyuSyncing={zhiyuSyncing}
+          zhiyuLastSyncAt={zhiyuLastSyncAt}
+          zhiyuDegradedError={zhiyuDegradedError}
+          onSyncZhiyuResults={(opts) => void triggerZhiyuResultsSync({ force: true, ...opts })}
+          onOpenZhiyuAuth={onOpenZhiyuBatch ? () => onOpenZhiyuBatch('') : undefined}
+          onOpenBusinessFeedbackDiff={handleOpenBusinessFeedbackDiff}
           onOpenCalibrationDiff={(jobTitle) => handleOpenJobPromptsModal(jobTitle, undefined, 'diff')}
           onHandoffToBot={(jobTitle, rec) => void handleHandoffToBot(jobTitle, rec)}
           syncing={syncing}
@@ -1621,8 +1800,10 @@ export function RecruitingReviewTab({
         isDemoMode={Boolean(demoRound)}
         items={effectivePromptItems}
         availableJobs={effectiveAvailablePromptJobs}
+        historicalStandards={historicalStandards}
         initialJobTitle={jobPromptsInitialTitle}
         feedbackItems={activeFeedbackItems}
+        initialFeedbackOverride={jobPromptsFeedbackOverride}
         metrics={activeCalibrationMetrics}
         syncingLive={jobPromptsSyncingLive}
         liveSyncError={jobPromptsLiveSyncError}
@@ -1630,6 +1811,7 @@ export function RecruitingReviewTab({
         onSyncLiveJobs={handleSyncLiveJobPrompts}
         onSavePrompt={handleSaveJobPrompt}
         onDeletePrompt={handleDeleteJobPrompt}
+        onBindFromHistory={handleBindFromHistory}
         onGeneratePrompt={handleGenerateJobPrompt}
         onCalibratePrompt={handleCalibrateJobPrompt}
         onRollbackPrompt={handleRollbackJobPrompt}
@@ -1639,6 +1821,7 @@ export function RecruitingReviewTab({
           setJobPromptsInitialTitle(null)
           setJobPromptsInitialPlatform('all')
           setJobPromptsInitialAccountId(null)
+          setJobPromptsFeedbackOverride(null)
           restoreFocusTrigger()
         }}
       />

@@ -16,7 +16,8 @@ import type {
   SourcingChannel,
   TalentPoolArchivedAttachment,
   TalentPoolCandidateDetail,
-  TalentPoolOnlineResumeExport
+  TalentPoolOnlineResumeExport,
+  ZhiyuScreeningStatus
 } from '../../shared/types.js'
 
 export type AttachmentFileKind = 'pdf' | 'word' | 'image' | 'other' | 'none'
@@ -52,10 +53,49 @@ export interface ReviewFilterState {
   jobTitle?: string
   decision: 'all' | CandidateDecision
   humanFilter?: HumanFilterValue
+  zhiyuStatusFilter?: 'all' | ZhiyuScreeningStatus
   attachmentFilter?: AttachmentFilterValue
   onlyWithAttachment: boolean
   onlyWithOriginalResume?: boolean
   searchQuery: string
+}
+
+export interface ZhiyuFilterCounts {
+  all: number
+  interview: number
+  reject: number
+  hold: number
+  pending: number
+}
+
+export function resolveCandidateZhiyuStatus(
+  candidate: ReviewCandidate
+): ZhiyuScreeningStatus | null {
+  if (candidate.zhiyuScreening) {
+    return candidate.zhiyuScreening.aggregatedStatus
+  }
+  if (candidate.pushState.status === 'succeeded') {
+    return 'pending'
+  }
+  return null
+}
+
+export function computeZhiyuFilterCounts(
+  candidates: readonly ReviewCandidate[]
+): ZhiyuFilterCounts {
+  const counts: ZhiyuFilterCounts = {
+    all: candidates.length,
+    interview: 0,
+    reject: 0,
+    hold: 0,
+    pending: 0
+  }
+  for (const c of candidates) {
+    const st = resolveCandidateZhiyuStatus(c)
+    if (!st) continue
+    counts[st] += 1
+  }
+  return counts
 }
 
 export interface HumanFilterCounts {
@@ -391,6 +431,12 @@ export function filterReviewCandidates(
       classifyHumanJudgment(c) !== filters.humanFilter
     ) {
       return false
+    }
+    if (filters.zhiyuStatusFilter && filters.zhiyuStatusFilter !== 'all') {
+      const zyStatus = resolveCandidateZhiyuStatus(c)
+      if (zyStatus !== filters.zhiyuStatusFilter) {
+        return false
+      }
     }
     const hasVerifiedAttachment =
       c.attachment.kind === 'original_attachment' && c.attachment.verified
@@ -937,6 +983,7 @@ export function filterCaptureBatches(
     Boolean(filters.sourcingChannel && filters.sourcingChannel !== 'all') ||
     filters.decision !== 'all' ||
     Boolean(filters.humanFilter && filters.humanFilter !== 'all') ||
+    Boolean(filters.zhiyuStatusFilter && filters.zhiyuStatusFilter !== 'all') ||
     filters.onlyWithAttachment ||
     Boolean(filters.onlyWithOriginalResume)
 

@@ -14,6 +14,9 @@ import {
 import { normalizeDisabledPlatforms } from '../../shared/channels.js'
 import type {
   AvailableJobOption,
+  BindFromHistoryInput,
+  BindFromHistoryResult,
+  HistoricalStandardEntry,
   JobPromptGenerateRequest,
   JobPromptGenerateResponse,
   JobPromptLifecycleStatus,
@@ -21,6 +24,7 @@ import type {
   JobPromptRecord,
   PlatformId
 } from '../../shared/types.js'
+import { recommendHistoricalStandards } from '../lib/calibration-utils.js'
 import type { SaveJobPromptPayload } from '../types.js'
 
 const MAX_PROMPT_LENGTH = 20_000
@@ -37,6 +41,7 @@ export interface JobPromptsModalProps {
   isDemoMode: boolean
   items: JobPromptRecord[]
   availableJobs: AvailableJobOption[]
+  historicalStandards?: HistoricalStandardEntry[]
   initialJobTitle?: string | null
   initialPlatform?: PlatformId
   syncingLive: boolean
@@ -44,6 +49,7 @@ export interface JobPromptsModalProps {
   onSyncLiveJobs: (platform?: PlatformId) => Promise<void>
   onSavePrompt: (jobKey: string, payload: SaveJobPromptPayload) => Promise<JobPromptRecord>
   onDeletePrompt: (jobKey: string) => Promise<void>
+  onBindFromHistory?: (payload: BindFromHistoryInput) => Promise<BindFromHistoryResult>
   onGeneratePrompt?: (payload: JobPromptGenerateRequest) => Promise<JobPromptGenerateResponse>
   onClose: () => void
 }
@@ -131,6 +137,7 @@ export function JobPromptsModal({
   isDemoMode,
   items,
   availableJobs,
+  historicalStandards: historicalStandardsProp,
   initialJobTitle = null,
   initialPlatform,
   syncingLive,
@@ -138,14 +145,20 @@ export function JobPromptsModal({
   onSyncLiveJobs,
   onSavePrompt,
   onDeletePrompt,
+  onBindFromHistory,
   onGeneratePrompt,
   onClose
 }: JobPromptsModalProps) {
+  const [modalSection, setModalSection] = useState<'active' | 'historical'>('active')
+  const [bindingHistory, setBindingHistory] = useState(false)
+  const disabledPlatformSet = useMemo(
+    () => new Set<PlatformId>(normalizeDisabledPlatforms(disabledPlatforms)),
+    [disabledPlatforms]
+  )
   const visiblePlatformTabs = useMemo(() => {
-    const disabledSet = new Set<PlatformId>(normalizeDisabledPlatforms(disabledPlatforms))
-    const enabled = PLATFORM_TABS.filter((tab) => !disabledSet.has(tab.id))
+    const enabled = PLATFORM_TABS.filter((tab) => !disabledPlatformSet.has(tab.id))
     return enabled.length > 0 ? enabled : PLATFORM_TABS
-  }, [disabledPlatforms])
+  }, [disabledPlatformSet])
   const effectiveInitialPlatform: PlatformId =
     initialPlatform && visiblePlatformTabs.some((t) => t.id === initialPlatform)
       ? initialPlatform
@@ -211,12 +224,43 @@ export function JobPromptsModal({
     return list
   }, [availableJobs, localAddedJobs, itemsByKey])
 
+  const effectiveHistoricalStandards = useMemo<HistoricalStandardEntry[]>(() => {
+    const base: HistoricalStandardEntry[] =
+      historicalStandardsProp !== undefined
+        ? historicalStandardsProp
+        : items
+            .filter((item) => item.jobStatus === 'offline' && item.prompt.trim().length > 0)
+            .map((item) => ({
+              jobKey: item.jobKey,
+              platform: item.platform,
+              accountId: item.accountId ?? null,
+              accountLabel: item.accountLabel ?? null,
+              accountName: item.accountName ?? null,
+              jobId: item.jobId,
+              jobTitle: item.jobTitle,
+              prompt: item.prompt,
+              ...(item.platformKeywords ? { platformKeywords: item.platformKeywords } : {}),
+              calibrationStatus: item.calibrationStatus ?? 'calibrating',
+              version: item.version ?? 1,
+              updatedAt: item.updatedAt,
+              lastSeenOnlineAt: item.lastSeenOnlineAt ?? null,
+              zhiyuStats: null
+            }))
+    return base.filter(
+      (entry) => entry.platform === 'all' || !disabledPlatformSet.has(entry.platform)
+    )
+  }, [historicalStandardsProp, items, disabledPlatformSet])
+
   const platformFilteredJobs = useMemo(
     () =>
-      mergedJobs.filter(
-        (opt) => opt.platform === activePlatform || opt.platform === 'all'
-      ),
-    [mergedJobs, activePlatform]
+      mergedJobs.filter((opt) => {
+        if (opt.platform !== activePlatform && opt.platform !== 'all') return false
+        if (modalSection === 'active') {
+          return opt.jobStatus !== 'offline'
+        }
+        return opt.jobStatus === 'offline' && opt.hasPrompt
+      }),
+    [mergedJobs, activePlatform, modalSection]
   )
 
   // Select target job whenever modal opens
@@ -304,7 +348,15 @@ export function JobPromptsModal({
 
   if (!open) return null
 
-  const selectedJob = mergedJobs.find((j) => j.jobKey === selectedJobKey) ?? null
+  const selectedJob =
+    mergedJobs.find((j) => j.jobKey === selectedJobKey) ??
+    (initialJobTitle?.trim()
+      ? platformFilteredJobs.find(
+          (j) => normalizeTitleKey(j.jobTitle) === normalizeTitleKey(initialJobTitle)
+        )
+      : undefined) ??
+    platformFilteredJobs[0] ??
+    null
   const savedRecord = selectedJob ? itemsByKey.get(selectedJob.jobKey) ?? null : null
   const savedPromptText = savedRecord?.prompt ?? ''
   const isDirty = selectedJob !== null && draftPrompt !== savedPromptText
@@ -492,8 +544,34 @@ export function JobPromptsModal({
 
         {/* Main Split Content */}
         <div className="flex min-h-0 flex-1 overflow-hidden">
-          {/* Left Pane: Platform Tabs + Job List + Sync Live + Add Job */}
+          {/* Left Pane: Section Toggle + Platform Tabs + Job List + Sync Live + Add Job */}
           <div className="flex w-[280px] shrink-0 flex-col border-r border-border-default bg-bg-subtle">
+            <div className="flex shrink-0 gap-1 border-b border-border-subtle bg-bg-inset/80 p-1.5">
+              <button
+                type="button"
+                data-testid="modal-section-active"
+                onClick={() => setModalSection('active')}
+                className={`h-[24px] flex-1 rounded text-[11px] font-medium transition-colors ${
+                  modalSection === 'active'
+                    ? 'bg-bg-canvas text-text-primary shadow-2xs ring-1 ring-border-default'
+                    : 'text-text-secondary hover:text-text-primary'
+                }`}
+              >
+                在招岗位
+              </button>
+              <button
+                type="button"
+                data-testid="modal-section-historical"
+                onClick={() => setModalSection('historical')}
+                className={`h-[24px] flex-1 rounded text-[11px] font-medium transition-colors ${
+                  modalSection === 'historical'
+                    ? 'bg-bg-canvas text-text-primary shadow-2xs ring-1 ring-border-default'
+                    : 'text-text-secondary hover:text-text-primary'
+                }`}
+              >
+                过往标准库 ({effectiveHistoricalStandards.length})
+              </button>
+            </div>
             <div className="flex shrink-0 gap-1 border-b border-border-subtle bg-bg-inset/60 p-1.5">
               {visiblePlatformTabs.map((tab) => {
                 const active = activePlatform === tab.id
@@ -686,6 +764,79 @@ export function JobPromptsModal({
                 </div>
 
                 <div className="flex min-h-0 flex-1 flex-col gap-2 px-4 py-3">
+                  {modalSection === 'active' &&
+                    !draftPrompt.trim() &&
+                    effectiveHistoricalStandards.length > 0 &&
+                    (() => {
+                      const recs = recommendHistoricalStandards({
+                        targetTitle: selectedJob.jobTitle,
+                        historicalStandards: effectiveHistoricalStandards,
+                        disabledPlatforms,
+                        limit: 3
+                      })
+                      if (recs.length === 0) return null
+                      return (
+                        <div
+                          className="rounded-md border border-accent-ai-border bg-accent-ai-soft/35 p-2 text-[11px]"
+                          data-testid="modal-historical-recommend"
+                        >
+                          <div className="mb-1 font-medium text-text-primary">
+                            从过往标准库一键复用（独立副本，不污染原件）
+                          </div>
+                          <div className="space-y-1">
+                            {recs.map((r) => (
+                              <div
+                                key={r.entry.jobKey}
+                                className="flex items-center justify-between gap-2 rounded bg-bg-canvas px-2 py-1"
+                              >
+                                <span className="truncate text-text-primary">
+                                  {r.entry.jobTitle}（相似度 {r.similarity}% ·{' '}
+                                  {r.entry.zhiyuStats
+                                    ? `约面率 ${r.entry.zhiyuStats.interviewRate}%`
+                                    : '知遇暂无数据'}
+                                  ）
+                                </span>
+                                <button
+                                  type="button"
+                                  disabled={bindingHistory}
+                                  onClick={async () => {
+                                    setBindingHistory(true)
+                                    try {
+                                      if (onBindFromHistory) {
+                                        const res = await onBindFromHistory({
+                                          sourceJobKey: r.entry.jobKey,
+                                          targetJobKey: selectedJob.jobKey,
+                                          targetPlatform: selectedJob.platform,
+                                          targetAccountId: selectedJob.accountId ?? 'default',
+                                          targetJobId: selectedJob.jobId,
+                                          targetJobTitle: selectedJob.jobTitle,
+                                          confirmOverwrite: false
+                                        })
+                                        setDraftPrompt(res.item.prompt)
+                                      } else {
+                                        setDraftPrompt(r.entry.prompt)
+                                      }
+                                      setStatusMessage(
+                                        `已从《${r.entry.jobTitle}》载入独立副本，核对后点击保存生效`
+                                      )
+                                    } catch (err) {
+                                      setErrorMessage(
+                                        err instanceof Error ? err.message : String(err)
+                                      )
+                                    } finally {
+                                      setBindingHistory(false)
+                                    }
+                                  }}
+                                  className="shrink-0 rounded bg-action-primary-bg px-2 py-0.5 text-[10.5px] font-medium text-action-primary-text"
+                                >
+                                  一键绑定
+                                </button>
+                              </div>
+                            ))}
+                          </div>
+                        </div>
+                      )
+                    })()}
                   <div className="flex items-center justify-between text-[11.5px]">
                     <label
                       htmlFor="job-prompt-textarea"

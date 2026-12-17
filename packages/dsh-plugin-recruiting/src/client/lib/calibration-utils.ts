@@ -4,12 +4,21 @@ import {
   type CalibrationFeedbackItem,
   type HumanCalibrationVerdict,
   type JobCalibrationStatus,
+  type JobPromptBoundFrom,
   type JobPromptPlatform,
   type JobPromptRecord,
+  type JobZhiyuConversionSummary,
   type PlatformId,
   type PlatformKeywordsMap,
-  type ReviewCandidate
+  type ReviewCandidate,
+  type ZhiyuRejectFeedbackSample
 } from '../../shared/types.js'
+export {
+  computeRoleSimilarity,
+  normalizeRoleCore,
+  recommendHistoricalStandards,
+  tokenizeRoleCore
+} from '../../shared/historical-standard-match.js'
 
 export interface DiffLine {
   type: 'same' | 'add' | 'remove'
@@ -84,6 +93,8 @@ export interface UnifiedJobEntry {
   calibrationStatus: JobCalibrationStatus
   version: number
   updatedAt: string | null
+  boundFrom?: JobPromptBoundFrom | null
+  isOfflineOnly?: boolean
 }
 
 export interface CalibrationAccountFilterOption {
@@ -345,6 +356,11 @@ export function aggregateUnifiedJobs(
       primary?.calibrationStatus ?? (entry.hasPrompt ? 'calibrating' : 'draft')
     entry.version = primary?.version ?? (entry.hasPrompt ? 1 : 0)
     entry.updatedAt = primary?.updatedAt ?? null
+    entry.boundFrom = primary?.boundFrom ?? null
+    entry.isOfflineOnly =
+      !entry.isManualOnly &&
+      entry.platforms.length > 0 &&
+      entry.platforms.every((pid) => entry.platformStatus[pid] === 'offline')
   }
 
   const rank = (s: JobCalibrationStatus) => (s === 'calibrating' ? 0 : s === 'calibrated' ? 1 : 2)
@@ -670,8 +686,181 @@ export function collectCalibrationFeedbackItems(
       aiDecision: c.aiDecision ?? c.decision,
       humanVerdict: c.humanVerdict as Exclude<HumanCalibrationVerdict, 'unreviewed'>,
       calibrationNote: (c.calibrationNote ?? c.draftReason ?? '').trim(),
-      summarySnippet: c.summary ? c.summary.slice(0, 240) : undefined
+      summarySnippet: c.summary ? c.summary.slice(0, 240) : undefined,
+      source: 'hr_calibration' as const
     }))
+}
+
+/**
+ * Extracts Zhiyu business-screening reject feedback items for a job and merges them
+ * ahead of existing HR calibration feedback (deduplicated by uid, capped at 20).
+ * Strictly prepares preview input for HITL Diff — never writes any prompt.
+ */
+export function extractZhiyuRejectFeedbackItems(params: {
+  candidates: readonly ReviewCandidate[]
+  jobTitle?: string | null
+  summarySamples?: readonly ZhiyuRejectFeedbackSample[]
+  existingHrFeedback?: readonly CalibrationFeedbackItem[]
+}): CalibrationFeedbackItem[] {
+  const normJob = params.jobTitle?.trim().replace(/\s+/g, ' ').toLowerCase() ?? ''
+  const businessItems: CalibrationFeedbackItem[] = []
+  const seenUids = new Set<string>()
+
+  // Priority 1: pre-aggregated server reject samples (most complete reviewer attribution)
+  for (const sample of params.summarySamples ?? []) {
+    if (!sample.uid || seenUids.has(sample.uid)) continue
+    seenUids.add(sample.uid)
+    businessItems.push({
+      uid: sample.uid,
+      name: sample.name,
+      currentTitle: sample.currentTitle,
+      company: sample.company,
+      experienceYears: sample.experienceYears,
+      aiDecision: sample.aiDecision,
+      humanVerdict: 'false_positive',
+      calibrationNote: (sample.note || '').trim() || '知遇业务筛选标记不合适',
+      summarySnippet: sample.summarySnippet,
+      source: 'zhiyu_business_reject',
+      reviewerName: sample.reviewerName,
+      zhiyuBatchId: sample.batchId
+    })
+  }
+
+  // Priority 2: candidate-level snapshots attached to visible candidates
+  for (const c of params.candidates) {
+    if (seenUids.has(c.uid)) continue
+    const snap = c.zhiyuScreening
+    if (!snap || snap.aggregatedStatus !== 'reject') continue
+    if (normJob) {
+      const cJob = (c.jobTitle ?? '').trim().replace(/\s+/g, ' ').toLowerCase()
+      if (cJob && cJob !== normJob) continue
+    }
+    seenUids.add(c.uid)
+    const rejectReviewer =
+      snap.reviewers.find((r) => r.status === 'reject' && r.note?.trim()) ??
+      snap.reviewers.find((r) => r.status === 'reject') ??
+      snap.reviewers[0]
+    businessItems.push({
+      uid: c.uid,
+      name: c.name,
+      currentTitle: c.currentTitle,
+      company: c.company,
+      experienceYears: c.experienceYears,
+      aiDecision: c.aiDecision ?? c.decision,
+      humanVerdict: 'false_positive',
+      calibrationNote:
+        (rejectReviewer?.note ?? snap.primaryNote ?? '').trim() || '知遇业务筛选标记不合适',
+      summarySnippet: c.summary ? c.summary.slice(0, 240) : undefined,
+      source: 'zhiyu_business_reject',
+      reviewerName: rejectReviewer?.reviewerName ?? snap.primaryReviewerName ?? '业务面试官',
+      zhiyuBatchId: snap.batchId
+    })
+  }
+
+  // Merge existing HR calibration samples after business reject samples
+  const merged: CalibrationFeedbackItem[] = [...businessItems]
+  for (const hrItem of params.existingHrFeedback ?? []) {
+    if (seenUids.has(hrItem.uid)) continue
+    seenUids.add(hrItem.uid)
+    merged.push({
+      ...hrItem,
+      source: hrItem.source ?? 'hr_calibration'
+    })
+  }
+  return merged.slice(0, 20)
+}
+
+/**
+ * Local fallback Zhiyu conversion summary computed directly from candidates when
+ * server summary has not yet loaded (or in demo mode). 0 Token, deterministic.
+ */
+export function computeJobZhiyuMetrics(
+  candidates: readonly ReviewCandidate[],
+  jobTitle?: string | null
+): JobZhiyuConversionSummary | null {
+  const normJob = jobTitle?.trim().replace(/\s+/g, ' ').toLowerCase() ?? ''
+  const unique = new Map<string, ReviewCandidate>()
+  for (const c of candidates) {
+    if (normJob) {
+      const cJob = (c.jobTitle ?? '').trim().replace(/\s+/g, ' ').toLowerCase()
+      if (cJob !== normJob) continue
+    }
+    if (c.pushState.status !== 'succeeded' && !c.zhiyuScreening) continue
+    if (!unique.has(c.uid)) unique.set(c.uid, c)
+  }
+  if (unique.size === 0) return null
+
+  let interviewCount = 0
+  let rejectCount = 0
+  let holdCount = 0
+  let pendingCount = 0
+  const reasonMap = new Map<string, { label: string; count: number }>()
+  const rejectFeedbackSamples: ZhiyuRejectFeedbackSample[] = []
+
+  const NOISE_REASONS = new Set(['不合适', '淘汰', 'pass', 'reject', 'no', '暂不合适', '不符合'])
+
+  for (const c of unique.values()) {
+    const snap = c.zhiyuScreening
+    const st = snap?.aggregatedStatus ?? 'pending'
+    if (st === 'interview') interviewCount += 1
+    else if (st === 'reject') rejectCount += 1
+    else if (st === 'hold') holdCount += 1
+    else pendingCount += 1
+
+    if (st === 'reject' && snap) {
+      const rejectReviewer =
+        snap.reviewers.find((r) => r.status === 'reject' && r.note?.trim()) ??
+        snap.reviewers.find((r) => r.status === 'reject') ??
+        snap.reviewers[0]
+      const note = (rejectReviewer?.note ?? snap.primaryNote ?? '').trim()
+      rejectFeedbackSamples.push({
+        uid: c.uid,
+        platform: c.platform ?? 'boss',
+        name: c.name,
+        currentTitle: c.currentTitle,
+        company: c.company,
+        experienceYears: c.experienceYears,
+        aiDecision: c.aiDecision ?? c.decision,
+        reviewerName: rejectReviewer?.reviewerName ?? snap.primaryReviewerName ?? '业务面试官',
+        note: note || '知遇业务筛选标记不合适',
+        batchId: snap.batchId,
+        updatedAt: rejectReviewer?.updatedAt ?? snap.latestUpdatedAt ?? null,
+        summarySnippet: c.summary ? c.summary.slice(0, 240) : undefined
+      })
+      if (note) {
+        const seenInCandidate = new Set<string>()
+        for (const rawPart of note.split(/[。；;，,\n！!]+/)) {
+          const clean = rawPart.trim()
+          if (clean.length < 3 || NOISE_REASONS.has(clean.toLowerCase())) continue
+          const key = clean.toLowerCase().slice(0, 24)
+          if (seenInCandidate.has(key)) continue
+          seenInCandidate.add(key)
+          const prev = reasonMap.get(key)
+          if (prev) prev.count += 1
+          else reasonMap.set(key, { label: clean.slice(0, 24), count: 1 })
+        }
+      }
+    }
+  }
+
+  const pushedCount = unique.size
+  const topRejectReasons = [...reasonMap.values()]
+    .sort((a, b) => b.count - a.count || a.label.localeCompare(b.label, 'zh-CN'))
+    .slice(0, 3)
+    .map((r) => ({ reason: r.label, count: r.count }))
+
+  return {
+    jobTitle: jobTitle?.trim() || '当前岗位',
+    normJobTitle: normJob,
+    pushedCount,
+    interviewCount,
+    rejectCount,
+    holdCount,
+    pendingCount,
+    interviewRate: pushedCount > 0 ? Math.round((interviewCount / pushedCount) * 100) : null,
+    topRejectReasons,
+    rejectFeedbackSamples
+  }
 }
 
 export function parseKeywordsInput(raw: string): string[] {

@@ -18,6 +18,8 @@ import type {
   BeisenWebSyncRequest,
   BeisenWebSyncResponse,
   BeisenWebVerifyResponse,
+  BindFromHistoryInput,
+  BindFromHistoryResult,
   BlockerAlertItem,
   BrowserSessionSnapshot,
   CandidateDecision,
@@ -63,7 +65,11 @@ import type {
   ZhiyuBatchSummary,
   ZhiyuDeviceAuthPollResult,
   ZhiyuDeviceAuthStartResult,
-  ZhiyuReviewer
+  ZhiyuResultsSummaryResponse,
+  ZhiyuReviewer,
+  ZhiyuScreeningStatus,
+  ZhiyuSyncResultsRequest,
+  ZhiyuSyncResultsResponse
 } from '../shared/types.js'
 
 export type DesktopBrowserLeaseId = string
@@ -166,6 +172,7 @@ export interface TalentPoolQueryParams {
   jobTitle?: string
   onlyWithOriginalResume?: boolean
   onlyWithAttachment?: boolean
+  zhiyuStatus?: 'all' | ZhiyuScreeningStatus
   sync?: boolean
 }
 
@@ -375,6 +382,12 @@ export interface RecruitingApiClient {
   ) => Promise<TalentPoolIndexEntry>
   pushZhiyuBatch: (params: PushBatchRequest) => Promise<PushBatchResponse>
   reconcileZhiyuTransaction: (requestId: string) => Promise<ReconcileResponse>
+  syncZhiyuResults?: (payload?: ZhiyuSyncResultsRequest) => Promise<ZhiyuSyncResultsResponse>
+  getZhiyuResultsSummary?: (params?: {
+    jobTitle?: string
+    platform?: PlatformId
+    accountId?: string
+  }) => Promise<ZhiyuResultsSummaryResponse>
   getAttachmentPreview?: (roundId: string, uid: string) => Promise<OpenAttachmentPreview | null>
   listTalentPool?: (params?: TalentPoolQueryParams) => Promise<TalentPoolListResponse>
   syncTalentPool?: () => Promise<TalentPoolSyncResult>
@@ -394,6 +407,7 @@ export interface RecruitingApiClient {
     platform?: PlatformId | 'all',
     accountId?: string
   ) => Promise<JobPromptListResponse>
+  bindJobPromptFromHistory?: (payload: BindFromHistoryInput) => Promise<BindFromHistoryResult>
   saveJobPrompt?: (
     jobKey: string,
     payload: SaveJobPromptPayload
@@ -836,6 +850,26 @@ export function createFetchRecruitingApiClient(
         method: 'POST',
         body: JSON.stringify({ requestId })
       }),
+    syncZhiyuResults: (payload = {}) =>
+      fetchJsonEnvelope<ZhiyuSyncResultsResponse>(
+        fetchImpl,
+        `${prefix}/api/recruiting/zhiyu/sync-results`,
+        {
+          method: 'POST',
+          body: JSON.stringify(payload)
+        }
+      ),
+    getZhiyuResultsSummary: (params = {}) => {
+      const qs = new URLSearchParams()
+      if (params.jobTitle && params.jobTitle.trim()) qs.set('jobTitle', params.jobTitle.trim())
+      if (params.platform) qs.set('platform', params.platform)
+      if (params.accountId && params.accountId.trim()) qs.set('accountId', params.accountId.trim())
+      const suffix = qs.toString() ? `?${qs.toString()}` : ''
+      return fetchJsonEnvelope<ZhiyuResultsSummaryResponse>(
+        fetchImpl,
+        `${prefix}/api/recruiting/zhiyu/results-summary${suffix}`
+      )
+    },
     listTalentPool: (params = {}) => {
       const qs = new URLSearchParams()
       if (params.q && params.q.trim()) qs.set('q', params.q.trim())
@@ -845,6 +879,9 @@ export function createFetchRecruitingApiClient(
       if (params.jobTitle && params.jobTitle !== 'all') qs.set('jobTitle', params.jobTitle)
       if (params.onlyWithOriginalResume) qs.set('onlyWithOriginalResume', '1')
       if (params.onlyWithAttachment) qs.set('onlyWithAttachment', '1')
+      if (params.zhiyuStatus && params.zhiyuStatus !== 'all') {
+        qs.set('zhiyuStatus', params.zhiyuStatus)
+      }
       if (params.sync) qs.set('sync', '1')
       const suffix = qs.toString() ? `?${qs.toString()}` : ''
       return fetchJsonEnvelope<TalentPoolListResponse>(
@@ -902,6 +939,15 @@ export function createFetchRecruitingApiClient(
             platform,
             ...(accountId && accountId.trim() ? { accountId: accountId.trim() } : {})
           })
+        }
+      ),
+    bindJobPromptFromHistory: (payload) =>
+      fetchJsonEnvelope<BindFromHistoryResult>(
+        fetchImpl,
+        `${prefix}/api/recruiting/job-prompts/bind-from-history`,
+        {
+          method: 'POST',
+          body: JSON.stringify(payload)
         }
       ),
     saveJobPrompt: (jobKey, payload) =>
