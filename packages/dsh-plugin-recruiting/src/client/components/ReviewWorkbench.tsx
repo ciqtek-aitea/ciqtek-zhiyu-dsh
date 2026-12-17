@@ -1566,9 +1566,13 @@ export function ReviewWorkbench({
                     data-testid="toggle-include-offline-jobs"
                     aria-pressed={includeOfflineJobs}
                     onClick={() => setIncludeOfflineJobs((v) => !v)}
-                    className={`er-btn er-btn-sm ${includeOfflineJobs ? 'er-btn-ai-soft' : 'er-btn-ghost'}`}
+                    className={`er-btn er-btn-sm er-offline-toggle-btn ${includeOfflineJobs ? 'er-btn-ai-soft is-active' : 'er-btn-outline'}`}
                     title="展开或收起已下架岗位的历史候选人（全文搜索时默认自动穿透）"
                   >
+                    <span
+                      className={`er-offline-toggle-dot ${includeOfflineJobs ? 'is-active' : ''}`}
+                      aria-hidden="true"
+                    />
                     <span>含已下架</span>
                   </button>
                 )}
@@ -2536,6 +2540,15 @@ export function ReviewWorkbench({
                                           {sourcingChannelLabel(c.sourcingChannel)}
                                         </span>
                                       )}
+                                      {isOfflineJobTitle(c.jobTitle ?? batch.jobTitle) && (
+                                        <span
+                                          className="er-offline-hit-badge"
+                                          data-testid="offline-job-hit-badge"
+                                          title="该候选人所属岗位已下架"
+                                        >
+                                          已下架岗位
+                                        </span>
+                                      )}
                                       {(c.occurrenceCount ?? 1) > 1 && (
                                         <span
                                           className="er-cand-repeat-pill tabular-nums"
@@ -2624,19 +2637,11 @@ export function ReviewWorkbench({
                                     {line2}
                                   </div>
 
-                                  {/* Line 3: Job Title + Offline Badge + Subtle Capture Time + Original Attachment Micro-Indicator */}
+                                  {/* Line 3: Job Title + Verdict + Subtle Capture Time + Doc Indicator (offline badge moved to line 1 to preserve readable job title) */}
                                   <div className="er-cand-line3">
-                                    <span className="er-cand-job" title={c.jobTitle || '未归属岗位'}>
+                                    <span className="er-cand-job min-w-0 flex-1" title={c.jobTitle || '未归属岗位'}>
                                       {c.jobTitle || '未归属岗位'}
                                     </span>
-                                    {isOfflineJobTitle(c.jobTitle ?? batch.jobTitle) && (
-                                      <span
-                                        className="er-offline-hit-badge ml-1"
-                                        data-testid="offline-job-hit-badge"
-                                      >
-                                        已下架岗位
-                                      </span>
-                                    )}
                                     {c.humanVerdict && c.humanVerdict !== 'unreviewed' && (
                                       <span
                                         data-testid="cand-verdict-chip"
@@ -2657,7 +2662,7 @@ export function ReviewWorkbench({
                                           {captureTimeLabel}
                                         </span>
                                       )}
-                                      {docHint}
+                                      {!isOfflineJobTitle(c.jobTitle ?? batch.jobTitle) && docHint}
                                     </span>
                                   </div>
                                 </div>

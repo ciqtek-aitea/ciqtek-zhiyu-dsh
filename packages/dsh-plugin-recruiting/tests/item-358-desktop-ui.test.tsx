@@ -636,4 +636,245 @@ describe('Item #358 E-358-07: Desktop Calibration Studio UI & Zhiyu Feedback Loo
       expect(recruitingCss).toContain(token)
     }
   })
+
+  it('verifies Gemini Visual QA P1-1..P1-5 & P2-1..P2-4 polish (history platform counts, sticky Diff HITL footer, feedback breakdown sum, offline badge top-row placement, dark scrollbars)', async () => {
+    const activeItems: JobPromptRecord[] = [
+      {
+        jobKey: 'all:title:emb',
+        platform: 'all',
+        jobId: null,
+        jobTitle: '嵌入式软件工程师',
+        prompt: '要求 5 年以上嵌入式 Linux 驱动研发经验',
+        updatedAt: '2026-12-17T06:00:00.000Z',
+        jobStatus: 'active',
+        calibrationStatus: 'calibrating',
+        version: 2,
+        revisions: [
+          {
+            version: 2,
+            prompt: 'v2 嵌入式 Linux 驱动',
+            summary: 'v2 修订',
+            feedbackCount: 2,
+            createdAt: '2026-12-17T06:00:00.000Z'
+          }
+        ]
+      }
+    ]
+    const activeJobs: AvailableJobOption[] = [
+      {
+        jobKey: 'boss:live-1',
+        platform: 'boss',
+        jobId: 'live-1',
+        jobTitle: '嵌入式软件工程师',
+        hasPrompt: true,
+        source: 'live_platform',
+        updatedAt: '2026-12-17T06:00:00.000Z',
+        jobStatus: 'active'
+      }
+    ]
+    const historicalStandards: HistoricalStandardEntry[] = [
+      {
+        jobKey: 'boss:hist-1',
+        platform: 'boss',
+        jobId: 'hist-1',
+        jobTitle: '高级嵌入式软件工程师',
+        prompt: 'BOSS 历史标准 1',
+        calibrationStatus: 'calibrated',
+        version: 3,
+        updatedAt: '2026-11-28T06:00:00.000Z',
+        lastSeenOnlineAt: '2026-11-28T06:00:00.000Z',
+        zhiyuStats: null
+      },
+      {
+        jobKey: 'boss:hist-2',
+        platform: 'boss',
+        jobId: 'hist-2',
+        jobTitle: '精密光电测试工程师',
+        prompt: 'BOSS 历史标准 2',
+        calibrationStatus: 'calibrated',
+        version: 1,
+        updatedAt: '2026-11-18T06:00:00.000Z',
+        lastSeenOnlineAt: '2026-11-18T06:00:00.000Z',
+        zhiyuStats: null
+      },
+      {
+        jobKey: 'zhilian:hist-3',
+        platform: 'zhilian',
+        jobId: 'hist-3',
+        jobTitle: '高速数字硬件研发工程师',
+        prompt: '智联历史标准 1',
+        calibrationStatus: 'calibrated',
+        version: 2,
+        updatedAt: '2026-11-10T06:00:00.000Z',
+        lastSeenOnlineAt: '2026-11-10T06:00:00.000Z',
+        zhiyuStats: null
+      }
+    ]
+
+    // P1-1 & P2-3: Historical rail section computes platform filter counts from historicalStandards (all=3, boss=2, zhilian=1) and hides editor save buttons in footer
+    const historyHtml = renderToStaticMarkup(
+      createElement(CalibrationDiffDrawer, {
+        open: true,
+        initialRailSection: 'historical',
+        isDemoMode: false,
+        items: activeItems,
+        availableJobs: activeJobs,
+        historicalStandards,
+        feedbackItems: [],
+        metrics: {
+          total: 0,
+          calibratedCount: 0,
+          alignedCount: 0,
+          falsePositiveCount: 0,
+          falseNegativeCount: 0,
+          mismatchCount: 0,
+          agreementRate: null
+        },
+        syncingLive: false,
+        liveSyncError: null,
+        onSyncLiveJobs: async () => undefined,
+        onSavePrompt: async () => activeItems[0]!,
+        onDeletePrompt: async () => undefined,
+        onHandoffToBot: async () => undefined,
+        onClose: () => undefined
+      })
+    )
+    expect(historyHtml).toMatch(/data-testid="calibration-platform-filter-all"[^>]*><span>全部<\/span><span class="er-cal-filter-count">3<\/span>/)
+    expect(historyHtml).toMatch(/data-testid="calibration-platform-filter-boss"[^>]*><span>BOSS<\/span><span class="er-cal-filter-count">2<\/span>/)
+    expect(historyHtml).toMatch(/data-testid="calibration-platform-filter-zhilian"[^>]*><span>智联<\/span><span class="er-cal-filter-count">1<\/span>/)
+    // P2-3: Read-only historical preview footer hides Save/Handoff buttons
+    expect(historyHtml).not.toContain('data-testid="save-master-prompt-btn"')
+    expect(historyHtml).not.toContain('data-testid="handoff-bot-btn"')
+    expect(historyHtml).toContain('data-testid="footer-close-calibration-drawer-btn"')
+
+    // P1-2 & P1-3: Diff tab with generated diffResult moves HITL confirm/discard to sticky footer (hiding save-master-prompt-btn) and includes '知遇不合适 2' in breakdown summing to 4
+    const diffHtml = renderToStaticMarkup(
+      createElement(CalibrationDiffDrawer, {
+        open: true,
+        initialTab: 'diff',
+        initialDiffPreview: {
+          revisedPrompt: '要求 5 年以上嵌入式 Linux 驱动量产研发经验',
+          changeSummary: ['强化工业级量产要求'],
+          usedFeedbackCount: 4,
+          provider: 'test',
+          model: 'deepseek-chat'
+        },
+        isDemoMode: false,
+        items: activeItems,
+        availableJobs: activeJobs,
+        historicalStandards,
+        initialJobTitle: '嵌入式软件工程师',
+        feedbackItems: [],
+        initialFeedbackOverride: [
+          {
+            uid: 'boss:r1',
+            name: '刘科研',
+            aiDecision: 'recommend',
+            humanVerdict: 'false_positive',
+            calibrationNote: '缺少工业级量产经验',
+            source: 'zhiyu_business_reject',
+            reviewerName: '陈明'
+          },
+          {
+            uid: 'boss:r2',
+            name: '周原型',
+            aiDecision: 'recommend',
+            humanVerdict: 'false_positive',
+            calibrationNote: '缺少工业级量产经验',
+            source: 'zhiyu_business_reject',
+            reviewerName: '张总监'
+          },
+          {
+            uid: 'boss:a1',
+            name: '陈量产',
+            aiDecision: 'recommend',
+            humanVerdict: 'aligned',
+            calibrationNote: '量产吻合'
+          },
+          {
+            uid: 'boss:a2',
+            name: '赵驱动',
+            aiDecision: 'recommend',
+            humanVerdict: 'aligned',
+            calibrationNote: '架构扎实'
+          }
+        ],
+        metrics: {
+          total: 4,
+          calibratedCount: 2,
+          alignedCount: 2,
+          falsePositiveCount: 0,
+          falseNegativeCount: 0,
+          mismatchCount: 0,
+          agreementRate: 100
+        },
+        syncingLive: false,
+        liveSyncError: null,
+        onSyncLiveJobs: async () => undefined,
+        onSavePrompt: async () => activeItems[0]!,
+        onDeletePrompt: async () => undefined,
+        onHandoffToBot: async () => undefined,
+        onClose: () => undefined
+      })
+    )
+    // P1-3: 4 total = 2 (知遇不合适) + 0 (误报) + 0 (漏报) + 2 (认同)
+    expect(diffHtml).toContain('data-testid="diff-feedback-summary"')
+    expect(diffHtml).toContain('知遇不合适')
+    expect(diffHtml).toMatch(/本轮待反哺样本：<strong[^>]*>4<\/strong> 条（知遇不合适 <strong[^>]*>2<\/strong> · 误报 <strong[^>]*>0<\/strong> · 漏报 <strong[^>]*>0<\/strong> · 认同 <strong[^>]*>2<\/strong>）/)
+    // P1-2: Sticky footer switches to Diff HITL confirm/discard and hides conflicting save/handoff buttons
+    expect(diffHtml).toContain('data-testid="confirm-apply-diff-btn"')
+    expect(diffHtml).toContain('data-testid="discard-diff-draft-btn"')
+    expect(diffHtml).not.toContain('data-testid="save-master-prompt-btn"')
+    expect(diffHtml).not.toContain('data-testid="handoff-bot-btn"')
+
+    // P1-4: Search-penetrated offline candidate places offline-job-hit-badge on Line 1 (before er-cand-line3) so job title keeps generous width
+    const offlineCand = makeCandidate({
+      uid: 'boss:off-p14',
+      name: '王历史',
+      jobTitle: '精密光电测试工程师',
+      pushState: { status: 'not_pushed', requestId: null, batchId: null },
+      zhiyuScreening: null
+    })
+    const offlineBatch: CaptureBatchSummary = {
+      batchId: 'b-off-p14',
+      batchNumber: 1,
+      platform: 'boss',
+      jobTitle: '精密光电测试工程师',
+      createdAt: '2026-11-01T06:00:00.000Z',
+      updatedAt: '2026-11-01T06:00:00.000Z',
+      status: 'completed',
+      candidateCount: 1,
+      candidates: [offlineCand]
+    }
+    const wbHtml = renderToStaticMarkup(
+      createElement(
+        ReviewWorkbench,
+        baseWorkbenchProps({
+          batches: [offlineBatch],
+          candidates: [offlineCand],
+          activeJobTitles: new Set(['嵌入式软件工程师']),
+          offlineJobTitles: new Set(['精密光电测试工程师']),
+          activeCandidateUid: offlineCand.uid,
+          initialFilters: { searchQuery: '王历史' }
+        })
+      )
+    )
+    const badgeIdx = wbHtml.indexOf('data-testid="offline-job-hit-badge"')
+    const line3Idx = wbHtml.indexOf('class="er-cand-line3"')
+    expect(badgeIdx).toBeGreaterThan(-1)
+    expect(line3Idx).toBeGreaterThan(badgeIdx)
+    // P2-2: Topbar 含已下架 toggle renders bordered button + indicator dot
+    expect(wbHtml).toContain('er-offline-toggle-dot')
+
+    // P1-5, P2-1, P2-4: CSS polish checks
+    const recruitingCss = await fs.readFile(
+      path.resolve(process.cwd(), 'src/client/styles/recruiting.css'),
+      'utf8'
+    )
+    expect(recruitingCss).toContain('color-scheme: dark;')
+    expect(recruitingCss).toContain('scrollbar-width: thin;')
+    expect(recruitingCss).toContain('--text-muted: #5f6675;')
+    expect(recruitingCss).toContain('--text-muted: #9098a8;')
+    expect(recruitingCss).toContain('padding: 2px 5px;')
+  })
 })

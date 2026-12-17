@@ -71,6 +71,8 @@ export interface CalibrationDiffDrawerProps {
   open: boolean
   disabledPlatforms?: readonly PlatformId[]
   initialTab?: 'master' | 'diff' | 'history'
+  initialRailSection?: 'active' | 'historical'
+  initialDiffPreview?: JobPromptCalibrateResponse | null
   initialPlatformFilter?: PlatformFilterValue
   initialAccountId?: string | null
   isDemoMode: boolean
@@ -126,6 +128,8 @@ export function CalibrationDiffDrawer({
   open,
   disabledPlatforms = [],
   initialTab = 'master',
+  initialRailSection = 'active',
+  initialDiffPreview = null,
   initialPlatformFilter = 'all',
   initialAccountId = null,
   isDemoMode,
@@ -149,11 +153,12 @@ export function CalibrationDiffDrawer({
   onHandoffToBot,
   onClose
 }: CalibrationDiffDrawerProps) {
-  const [railSection, setRailSection] = useState<'active' | 'historical'>('active')
+  const [railSection, setRailSection] = useState<'active' | 'historical'>(initialRailSection)
   const [selectedHistoryKey, setSelectedHistoryKey] = useState<string | null>(null)
   const [historyTargetJobKey, setHistoryTargetJobKey] = useState<string>('')
   const [recommendCollapsed, setRecommendCollapsed] = useState(false)
   const [bindingHistory, setBindingHistory] = useState(false)
+  const [boundRecordOverride, setBoundRecordOverride] = useState<JobPromptRecord | null>(null)
   const [overwriteConfirm, setOverwriteConfirm] = useState<{
     source: HistoricalStandardEntry
     target: UnifiedJobEntry
@@ -181,8 +186,8 @@ export function CalibrationDiffDrawer({
   // Calibration AI diff state (HITL preview — NEVER auto-saves)
   const [calibrating, setCalibrating] = useState(false)
   const [generating, setGenerating] = useState(false)
-  const [diffResult, setDiffResult] = useState<JobPromptCalibrateResponse | null>(null)
-  const [diffDraftPrompt, setDiffDraftPrompt] = useState('')
+  const [diffResult, setDiffResult] = useState<JobPromptCalibrateResponse | null>(initialDiffPreview)
+  const [diffDraftPrompt, setDiffDraftPrompt] = useState(initialDiffPreview?.revisedPrompt ?? '')
   const [editingDiffFinal, setEditingDiffFinal] = useState(false)
   const [applySuggestedKeywords, setApplySuggestedKeywords] = useState(true)
 
@@ -266,6 +271,25 @@ export function CalibrationDiffDrawer({
     [unifiedJobs]
   )
 
+  const historyPlatformCounts = useMemo(() => {
+    const counts: Record<PlatformFilterValue, number> = {
+      all: effectiveHistoricalStandards.length,
+      liepin: 0,
+      boss: 0,
+      zhilian: 0,
+      '51job': 0,
+      manual: 0
+    }
+    for (const item of effectiveHistoricalStandards) {
+      if (item.platform === 'all') {
+        counts.manual += 1
+      } else if (item.platform in counts) {
+        counts[item.platform as PlatformId] += 1
+      }
+    }
+    return counts
+  }, [effectiveHistoricalStandards])
+
   const platformFilteredJobs = useMemo(
     () => filterUnifiedJobsByPlatform(unifiedJobs, platformFilter),
     [unifiedJobs, platformFilter]
@@ -296,7 +320,19 @@ export function CalibrationDiffDrawer({
     [unifiedJobs, filteredJobs, selectedNormTitle]
   )
 
-  const activeRecord = selectedEntry?.masterRecord ?? selectedEntry?.legacyRecord ?? null
+  const baseActiveRecord = selectedEntry?.masterRecord ?? selectedEntry?.legacyRecord ?? null
+  const activeRecord =
+    boundRecordOverride &&
+    ((baseActiveRecord && boundRecordOverride.jobKey === baseActiveRecord.jobKey) ||
+      (selectedEntry &&
+        normalizeCalibrationTitleKey(boundRecordOverride.jobTitle) === selectedEntry.normTitle &&
+        (!selectedEntry.scopedPlatform ||
+          boundRecordOverride.platform === selectedEntry.scopedPlatform) &&
+        (!selectedEntry.accountId ||
+          (boundRecordOverride.accountId ?? 'default') === selectedEntry.accountId))) &&
+    (!baseActiveRecord || boundRecordOverride.updatedAt >= baseActiveRecord.updatedAt)
+      ? boundRecordOverride
+      : baseActiveRecord
   const activeJobTitle = addingManual
     ? manualTitle.trim()
     : selectedEntry?.jobTitle ?? initialJobTitle?.trim() ?? ''
@@ -351,6 +387,7 @@ export function CalibrationDiffDrawer({
     setInfoMsg(null)
     setDiffResult(null)
     setEditingDiffFinal(false)
+    setBoundRecordOverride(null)
     lastSyncedRecordRef.current = null
 
     if (initialJobTitle?.trim()) {
@@ -428,6 +465,25 @@ export function CalibrationDiffDrawer({
     initialFeedbackOverride && initialFeedbackOverride.length > 0
       ? initialFeedbackOverride
       : feedbackItems
+
+  const diffFeedbackBreakdown = useMemo(() => {
+    let zhiyuReject = 0
+    let falsePositive = 0
+    let falseNegative = 0
+    let aligned = 0
+    for (const fb of jobFeedbackItems) {
+      if (fb.source === 'zhiyu_business_reject') {
+        zhiyuReject += 1
+      } else if (fb.humanVerdict === 'false_positive') {
+        falsePositive += 1
+      } else if (fb.humanVerdict === 'false_negative') {
+        falseNegative += 1
+      } else {
+        aligned += 1
+      }
+    }
+    return { zhiyuReject, falsePositive, falseNegative, aligned }
+  }, [jobFeedbackItems])
 
   const recommendedHistory = useMemo(() => {
     if (addingManual || !selectedEntry || effectiveHistoricalStandards.length === 0) return []
@@ -526,6 +582,7 @@ export function CalibrationDiffDrawer({
         })
       }
       setOverwriteConfirm(null)
+      setBoundRecordOverride(boundItem)
       setRailSection('active')
       setAddingManual(false)
       setSelectedNormTitle(target.entryKey)
@@ -846,15 +903,18 @@ export function CalibrationDiffDrawer({
   const visibleCalibrationPlatforms =
     enabledCalibrationPlatforms.length > 0 ? enabledCalibrationPlatforms : CALIBRATION_PLATFORMS
 
+  const activeFilterCounts =
+    railSection === 'historical' ? historyPlatformCounts : platformCounts
+
   const filterOptions: Array<{ id: PlatformFilterValue; label: string; count: number }> = [
-    { id: 'all', label: '全部', count: platformCounts.all },
+    { id: 'all', label: '全部', count: activeFilterCounts.all },
     ...visibleCalibrationPlatforms.map((p) => ({
       id: p.id as PlatformFilterValue,
       label: p.label,
-      count: platformCounts[p.id]
+      count: activeFilterCounts[p.id]
     })),
-    ...(platformCounts.manual > 0
-      ? [{ id: 'manual' as PlatformFilterValue, label: '手动', count: platformCounts.manual }]
+    ...(activeFilterCounts.manual > 0
+      ? [{ id: 'manual' as PlatformFilterValue, label: '手动', count: activeFilterCounts.manual }]
       : [])
   ]
 
@@ -1031,8 +1091,8 @@ export function CalibrationDiffDrawer({
               })}
             </div>
 
-            {/* Compact Secondary Account Filter Strip (only shown when selected platform has >= 2 accounts) */}
-            {accountFilterOptions.length >= 2 && syncTargetMeta && (
+            {/* Compact Secondary Account Filter Strip (only shown in active section when selected platform has >= 2 accounts) */}
+            {railSection === 'active' && accountFilterOptions.length >= 2 && syncTargetMeta && (
               <div
                 className="flex shrink-0 flex-wrap items-center gap-1 border-b border-border-subtle bg-bg-canvas/50 px-2.5 py-1.5"
                 role="group"
@@ -1860,11 +1920,31 @@ export function CalibrationDiffDrawer({
                 <div className="space-y-3">
                   {/* Calibration Input Summary */}
                   <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border-subtle bg-bg-subtle/60 p-3">
-                    <div className="text-[12px] text-text-secondary">
-                      本轮待反哺样本：<strong className="text-text-primary">{jobFeedbackItems.length}</strong> 条
-                      （误报 <strong className="text-rose-400">{metrics.falsePositiveCount}</strong> · 漏报{' '}
-                      <strong className="text-amber-400">{metrics.falseNegativeCount}</strong> · 认同{' '}
-                      <strong className="text-emerald-400">{metrics.alignedCount}</strong>）
+                    <div
+                      className="text-[12px] text-text-secondary"
+                      data-testid="diff-feedback-summary"
+                    >
+                      本轮待反哺样本：
+                      <strong className="text-text-primary">{jobFeedbackItems.length}</strong> 条（
+                      {diffFeedbackBreakdown.zhiyuReject > 0 && (
+                        <>
+                          知遇不合适{' '}
+                          <strong className="text-rose-400">
+                            {diffFeedbackBreakdown.zhiyuReject}
+                          </strong>{' '}
+                          ·{' '}
+                        </>
+                      )}
+                      误报{' '}
+                      <strong className="text-rose-400">
+                        {diffFeedbackBreakdown.falsePositive}
+                      </strong>{' '}
+                      · 漏报{' '}
+                      <strong className="text-amber-400">
+                        {diffFeedbackBreakdown.falseNegative}
+                      </strong>{' '}
+                      · 认同{' '}
+                      <strong className="text-emerald-400">{diffFeedbackBreakdown.aligned}</strong>）
                     </div>
                     <button
                       type="button"
@@ -2007,33 +2087,7 @@ export function CalibrationDiffDrawer({
                         </div>
                       )}
 
-                      {/* HITL Confirm / Discard */}
-                      <div className="flex items-center justify-end gap-2 pt-1">
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setDiffResult(null)
-                            setEditingDiffFinal(false)
-                          }}
-                          className="er-btn er-btn-sm er-btn-ghost"
-                        >
-                          放弃草稿
-                        </button>
-                        <button
-                          type="button"
-                          data-testid="confirm-apply-diff-btn"
-                          disabled={saving}
-                          onClick={() => void handleConfirmDiffApply()}
-                          className="er-btn er-btn-sm er-btn-primary"
-                        >
-                          {saving ? (
-                            <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                          ) : (
-                            <Check className="h-3.5 w-3.5" />
-                          )}
-                          <span>确认生效（保存为 v{(activeRecord?.version ?? 0) + 1}）</span>
-                        </button>
-                      </div>
+                      {/* HITL confirmation moved to sticky drawer footer to prevent CTA ambiguity at 1440x900 */}
                     </>
                   )}
                 </div>
@@ -2096,53 +2150,114 @@ export function CalibrationDiffDrawer({
               )}
             </div>
 
-            {/* Sticky Footer Actions */}
-            <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-t border-border-subtle bg-bg-subtle px-4 py-2.5">
-              <div>
-                {activeRecord && !addingManual && (
-                  <button
-                    type="button"
-                    disabled={saving}
-                    onClick={() => void handleDeleteCurrent()}
-                    className="er-btn er-btn-sm er-btn-ghost text-rose-400 hover:text-rose-300"
-                  >
-                    <Trash2 className="h-3.5 w-3.5" />
-                    <span>删除画像</span>
-                  </button>
-                )}
-              </div>
-              <div className="flex items-center gap-2">
-                <button
-                  type="button"
-                  onClick={onClose}
-                  className="er-btn er-btn-sm er-btn-ghost"
-                  data-testid="footer-close-calibration-drawer-btn"
-                >
-                  <span>关闭</span>
-                </button>
-                <button
-                  type="button"
-                  disabled={saving}
-                  onClick={() => void handleSaveMaster()}
-                  className="er-btn er-btn-sm er-btn-outline"
-                  data-testid="save-master-prompt-btn"
-                >
-                  {saving ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Save className="h-3.5 w-3.5" />}
-                  <span>保存主画像</span>
-                </button>
-                {onHandoffToBot && (
-                  <button
-                    type="button"
-                    disabled={saving}
-                    onClick={() => void handleMarkCalibratedAndHandoff()}
-                    className="er-btn er-btn-sm er-btn-primary"
-                    data-testid="handoff-bot-btn"
-                  >
-                    <Bot className="h-3.5 w-3.5" />
-                    <span>定稿并移交 @zp</span>
-                  </button>
-                )}
-              </div>
+            {/* Sticky Footer Actions (context-aware: historical read-only vs Diff HITL confirm vs editor save) */}
+            <div
+              className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-t border-border-subtle bg-bg-subtle px-4 py-2.5"
+              data-testid="calibration-drawer-footer"
+            >
+              {railSection === 'historical' ? (
+                <>
+                  <span className="text-[11.5px] text-text-muted">
+                    过往标准库只读预览 · 点击上方「绑定至在招岗」即可创建独立副本
+                  </span>
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={onClose}
+                      className="er-btn er-btn-sm er-btn-outline"
+                      data-testid="footer-close-calibration-drawer-btn"
+                    >
+                      <span>关闭</span>
+                    </button>
+                  </div>
+                </>
+              ) : activeTab === 'diff' && diffResult ? (
+                <>
+                  <span className="text-[11.5px] text-text-secondary">
+                    人工复核修订 Diff 后点击确认生效，未确认前不会修改当前在招岗标准
+                  </span>
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      data-testid="discard-diff-draft-btn"
+                      disabled={saving}
+                      onClick={() => {
+                        setDiffResult(null)
+                        setEditingDiffFinal(false)
+                      }}
+                      className="er-btn er-btn-sm er-btn-ghost"
+                    >
+                      <span>放弃本次草稿</span>
+                    </button>
+                    <button
+                      type="button"
+                      data-testid="confirm-apply-diff-btn"
+                      disabled={saving}
+                      onClick={() => void handleConfirmDiffApply()}
+                      className="er-btn er-btn-sm er-btn-primary"
+                    >
+                      {saving ? (
+                        <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                      ) : (
+                        <Check className="h-3.5 w-3.5" />
+                      )}
+                      <span>确认应用新版画像（v{(activeRecord?.version ?? 0) + 1}）</span>
+                    </button>
+                  </div>
+                </>
+              ) : (
+                <>
+                  <div>
+                    {activeRecord && !addingManual && (
+                      <button
+                        type="button"
+                        disabled={saving}
+                        onClick={() => void handleDeleteCurrent()}
+                        className="er-btn er-btn-sm er-btn-ghost text-rose-400 hover:text-rose-300"
+                      >
+                        <Trash2 className="h-3.5 w-3.5" />
+                        <span>删除画像</span>
+                      </button>
+                    )}
+                  </div>
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={onClose}
+                      className="er-btn er-btn-sm er-btn-ghost"
+                      data-testid="footer-close-calibration-drawer-btn"
+                    >
+                      <span>关闭</span>
+                    </button>
+                    <button
+                      type="button"
+                      disabled={saving}
+                      onClick={() => void handleSaveMaster()}
+                      className="er-btn er-btn-sm er-btn-outline"
+                      data-testid="save-master-prompt-btn"
+                    >
+                      {saving ? (
+                        <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                      ) : (
+                        <Save className="h-3.5 w-3.5" />
+                      )}
+                      <span>保存主画像</span>
+                    </button>
+                    {onHandoffToBot && (
+                      <button
+                        type="button"
+                        disabled={saving}
+                        onClick={() => void handleMarkCalibratedAndHandoff()}
+                        className="er-btn er-btn-sm er-btn-primary"
+                        data-testid="handoff-bot-btn"
+                      >
+                        <Bot className="h-3.5 w-3.5" />
+                        <span>定稿并移交 @zp</span>
+                      </button>
+                    )}
+                  </div>
+                </>
+              )}
             </div>
           </div>
         </div>

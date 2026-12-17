@@ -58,8 +58,9 @@
   --border-strong: rgba(255, 255, 255, 0.19);
 
   --text-primary: #eef0f5;
-  --text-secondary: #9da5b5;
-  --text-muted: #687082;
+  --text-secondary: #a4acb9;
+  --text-muted: #9098a8;
+  color-scheme: dark;
 
   --accent-ai: #7896ff;
   --accent-ai-soft: rgba(120, 150, 255, 0.13);
@@ -158,7 +159,7 @@
   --paper-shadow: 0 12px 34px rgba(17, 19, 24, 0.07), 0 1px 3px rgba(17, 19, 24, 0.04);
   --paper-ink: #14161b;
   --paper-ink-secondary: #484f5d;
-  --paper-ink-muted: #828998;
+  --paper-ink-muted: #5f6675;
   --paper-rule: #eceae2;
   --paper-tag-bg: #f3f2ec;
   --paper-cite-bg: rgba(59, 91, 219, 0.12);
@@ -170,7 +171,8 @@
 
   --text-primary: #14161b;
   --text-secondary: #4e5564;
-  --text-muted: #828998;
+  --text-muted: #5f6675;
+  color-scheme: light;
 
   --accent-ai: #3b5bdb;
   --accent-ai-soft: rgba(59, 91, 219, 0.09);
@@ -1126,7 +1128,6 @@
 .dsh-recruiting-root .er-cand-time {
   font-size: 10.5px;
   color: var(--text-muted);
-  opacity: 0.8;
   white-space: nowrap;
 }
 .dsh-recruiting-root .er-cand-doc-hint {
@@ -2293,8 +2294,8 @@
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: 4px;
-  padding: 7px 10px;
+  gap: 3px;
+  padding: 6px 8px;
   border-bottom: 1px solid var(--border-subtle);
   background: var(--bg-subtle);
 }
@@ -2302,15 +2303,16 @@
 .dsh-recruiting-root .er-cal-filter-pill {
   display: inline-flex;
   align-items: center;
-  gap: 4px;
-  padding: 2px 7px;
+  gap: 3px;
+  padding: 2px 5px;
   border-radius: 6px;
   border: 1px solid var(--border-subtle);
   background: var(--bg-canvas);
   color: var(--text-secondary);
-  font-size: 11px;
+  font-size: 10.5px;
   font-weight: 500;
-  line-height: 1.45;
+  line-height: 1.4;
+  white-space: nowrap;
   transition: border-color 120ms ease, background-color 120ms ease, color 120ms ease;
 }
 
@@ -2644,6 +2646,7 @@
 .dsh-recruiting-root .er-offline-hit-badge {
   display: inline-flex;
   align-items: center;
+  flex-shrink: 0;
   padding: 0 5px;
   border-radius: 4px;
   border: 1px solid var(--border-default);
@@ -2652,6 +2655,66 @@
   font-size: 10px;
   line-height: 1.45;
   white-space: nowrap;
+}
+
+/* Subtle interactive toggle polish for topbar 含已下架 button (P2-2) */
+.dsh-recruiting-root .er-offline-toggle-btn {
+  gap: 5px;
+}
+
+.dsh-recruiting-root .er-offline-toggle-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  border: 1px solid var(--border-strong);
+  background: transparent;
+  flex-shrink: 0;
+}
+
+.dsh-recruiting-root .er-offline-toggle-dot.is-active {
+  border-color: var(--accent-ai);
+  background: var(--accent-ai);
+}
+
+/* Dark theme subtle native scrollbars (P1-5) */
+.dsh-recruiting-root .er-theme-scope[data-er-theme="dark"],
+.dsh-recruiting-root .er-theme-scope[data-er-theme="dark"] *,
+.dsh-recruiting-root [data-testid="calibration-diff-drawer"],
+.dsh-recruiting-root [data-testid="calibration-diff-drawer"] * {
+  scrollbar-width: thin;
+  scrollbar-color: rgba(255, 255, 255, 0.16) transparent;
+}
+
+.dsh-recruiting-root .er-theme-scope[data-er-theme="dark"] ::-webkit-scrollbar,
+.dsh-recruiting-root [data-testid="calibration-diff-drawer"] ::-webkit-scrollbar {
+  width: 7px;
+  height: 7px;
+}
+
+.dsh-recruiting-root .er-theme-scope[data-er-theme="dark"] ::-webkit-scrollbar-track,
+.dsh-recruiting-root [data-testid="calibration-diff-drawer"] ::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+.dsh-recruiting-root .er-theme-scope[data-er-theme="dark"] ::-webkit-scrollbar-thumb,
+.dsh-recruiting-root [data-testid="calibration-diff-drawer"] ::-webkit-scrollbar-thumb {
+  background: rgba(255, 255, 255, 0.15);
+  border-radius: 999px;
+  border: 2px solid transparent;
+  background-clip: padding-box;
+}
+
+.dsh-recruiting-root .er-theme-scope[data-er-theme="dark"] ::-webkit-scrollbar-thumb:hover,
+.dsh-recruiting-root [data-testid="calibration-diff-drawer"] ::-webkit-scrollbar-thumb:hover {
+  background: rgba(255, 255, 255, 0.28);
+  border: 2px solid transparent;
+  background-clip: padding-box;
+}
+
+.dsh-recruiting-root .er-theme-scope[data-er-theme="light"] [data-testid="calibration-diff-drawer"],
+.dsh-recruiting-root .er-theme-scope[data-er-theme="light"] [data-testid="calibration-diff-drawer"] * {
+  color-scheme: light;
+  scrollbar-color: rgba(17, 19, 24, 0.18) transparent;
 }
 
 @container er-workbench (max-width: 760px) {
