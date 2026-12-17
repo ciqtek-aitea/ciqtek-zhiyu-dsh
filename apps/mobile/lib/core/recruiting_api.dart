@@ -334,6 +334,7 @@ class RecruitingApi {
   /// 2. `GET /__dsh_bots/recruiting/batches`
   Future<RecruitingBatchesResponse> listBatches({
     String? platform,
+    String? accountId,
     String? jobTitle,
     String? sourceChannel,
     bool? hasOriginal,
@@ -344,6 +345,7 @@ class RecruitingApi {
       _withOneIdRetry((headers) async {
         final params = <String, String>{
           if (platform != null && platform.isNotEmpty) 'platform': platform,
+          if (accountId != null && accountId.trim().isNotEmpty) 'accountId': accountId.trim(),
           if (jobTitle != null && jobTitle.isNotEmpty) 'jobTitle': jobTitle,
           if (sourceChannel != null && sourceChannel.isNotEmpty) 'sourceChannel': sourceChannel,
           if (hasOriginal == true) 'hasOriginal': '1',
@@ -384,11 +386,16 @@ class RecruitingApi {
   Future<RecruitingCandidateDetail> getCandidateDetail(
     String uid, {
     String? platform,
+    String? accountId,
     RecruitingCandidateCard? fallback,
   }) =>
       _withOneIdRetry((headers) async {
         final encodedUid = Uri.encodeComponent(uid);
-        final qs = (platform != null && platform.isNotEmpty) ? '?platform=${Uri.encodeQueryComponent(platform)}' : '';
+        final params = <String, String>{
+          if (platform != null && platform.trim().isNotEmpty) 'platform': platform.trim(),
+          if (accountId != null && accountId.trim().isNotEmpty) 'accountId': accountId.trim(),
+        };
+        final qs = params.isEmpty ? '' : '?${Uri(queryParameters: params).query}';
         final raw = await api.get('$_prefix/talent-pool/$encodedUid$qs', extraHeaders: headers);
         final okMap = await _assertJsonOk(raw);
         final detail = RecruitingCandidateDetail.parse(okMap, fallback: fallback);
@@ -410,19 +417,25 @@ class RecruitingApi {
     required String uid,
     required String fileSha256,
     String? platform,
+    String? accountId,
     void Function(int received, int? total)? onProgress,
     Future<void>? abort,
   }) =>
       _withOneIdRetry((headers) async {
         final encodedUid = Uri.encodeComponent(uid);
-        final qs = (platform != null && platform.trim().isNotEmpty)
-            ? '?platform=${Uri.encodeQueryComponent(platform.trim())}'
-            : '';
+        final params = <String, String>{
+          if (platform != null && platform.trim().isNotEmpty) 'platform': platform.trim(),
+          if (accountId != null && accountId.trim().isNotEmpty) 'accountId': accountId.trim(),
+        };
+        final qs = params.isEmpty ? '' : '?${Uri(queryParameters: params).query}';
+        final scopedCacheUid = isDefaultRecruitingAccountId(accountId)
+            ? uid
+            : '$uid@${normalizeRecruitingAccountId(accountId)}';
         try {
           return await cacheManager.fetchOrUseCached(
             actorSub: actorSub,
             computerId: computerId,
-            uid: uid,
+            uid: scopedCacheUid,
             fileSha256: fileSha256,
             onProgress: onProgress,
             abort: abort,

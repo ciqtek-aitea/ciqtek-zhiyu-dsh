@@ -52,7 +52,12 @@ class _CalibrationReasonSheetState extends ConsumerState<CalibrationReasonSheet>
   @override
   void initState() {
     super.initState();
-    final draft = ref.read(recruitingBatchesProvider.notifier).draftFor(widget.candidate.uid, _actionKey);
+    final draft = ref.read(recruitingBatchesProvider.notifier).draftFor(
+          widget.candidate.uid,
+          _actionKey,
+          platform: widget.candidate.platform,
+          accountId: widget.candidate.accountId,
+        );
     _selectedChips = {...draft.chips};
     _noteCtrl = TextEditingController(text: draft.customText);
   }
@@ -69,6 +74,8 @@ class _CalibrationReasonSheetState extends ConsumerState<CalibrationReasonSheet>
           _actionKey,
           chips: _selectedChips,
           customText: _noteCtrl.text,
+          platform: widget.candidate.platform,
+          accountId: widget.candidate.accountId,
         );
   }
 
@@ -123,6 +130,7 @@ class _CalibrationReasonSheetState extends ConsumerState<CalibrationReasonSheet>
               ? 'review'
               : (widget.candidate.effectiveAiDecision.isEmpty ? null : widget.candidate.effectiveAiDecision),
           platform: widget.candidate.platform,
+          accountId: widget.candidate.accountId,
           batchId: widget.candidate.batchId,
         ),
       );
@@ -130,10 +138,17 @@ class _CalibrationReasonSheetState extends ConsumerState<CalibrationReasonSheet>
       final notifier = ref.read(recruitingBatchesProvider.notifier);
       notifier.applyCalibration(
         uid: widget.candidate.uid,
+        platform: widget.candidate.platform,
+        accountId: widget.candidate.accountId,
         humanVerdict: humanVerdict,
         calibrationNote: note,
       );
-      notifier.clearDraft(widget.candidate.uid, _actionKey);
+      notifier.clearDraft(
+        widget.candidate.uid,
+        _actionKey,
+        platform: widget.candidate.platform,
+        accountId: widget.candidate.accountId,
+      );
       Navigator.of(context).pop(res);
     } on RecruitingApiException catch (e) {
       if (!mounted) return;

@@ -140,6 +140,8 @@ class _RecruitingBatchesViewState extends ConsumerState<RecruitingBatchesView> {
                             items: batch.candidates,
                             collapsed: false,
                             zh: zh,
+                            configuredAccounts: state.configuredAccounts,
+                            multiAccount: state.isPlatformMultiAccount(batch.platform),
                             onToggle: () {},
                             onOpenCandidate: (cand) => _openDetail(context, cand),
                           ),
@@ -198,6 +200,17 @@ class _RecruitingBatchesViewState extends ConsumerState<RecruitingBatchesView> {
       );
     }
 
+    final accountSlots = state.accountFilterSlots(zh: zh);
+    MobileAccountFilterSlot? selectedAccountSlot;
+    if (state.filter.accountScope.isNotEmpty) {
+      for (final slot in accountSlots) {
+        if (slot.scopeKey == state.filter.accountScope || slot.accountId == state.filter.accountScope) {
+          selectedAccountSlot = slot;
+          break;
+        }
+      }
+    }
+
     final filteredBatches = <(RecruitingBatch, List<RecruitingCandidateCard>)>[
       for (final b in state.batches)
         if (b.candidates.where(state.filter.matches).toList() case final matched when matched.isNotEmpty)
@@ -210,6 +223,7 @@ class _RecruitingBatchesViewState extends ConsumerState<RecruitingBatchesView> {
           searchCtrl: _searchCtrl,
           filter: state.filter,
           jobs: state.jobs,
+          accountSlots: accountSlots,
           unreviewedCount: state.unreviewedCount,
           zh: zh,
           onChanged: notifier.updateFilter,
@@ -226,6 +240,7 @@ class _RecruitingBatchesViewState extends ConsumerState<RecruitingBatchesView> {
                     children: [
                       _EmptyMatchesCard(
                         hasFilters: state.filter.hasActiveFilters,
+                        loggedOutSlot: selectedAccountSlot?.isLoggedOut == true ? selectedAccountSlot : null,
                         onReset: notifier.resetFilters,
                         onRefresh: () => unawaited(notifier.refresh()),
                       ),
@@ -246,6 +261,8 @@ class _RecruitingBatchesViewState extends ConsumerState<RecruitingBatchesView> {
                           items: items,
                           collapsed: collapsed,
                           zh: zh,
+                          configuredAccounts: state.configuredAccounts,
+                          multiAccount: state.isPlatformMultiAccount(batch.platform),
                           onToggle: () => notifier.toggleBatchCollapsed(batch.batchId),
                           onOpenCandidate: (cand) => _openDetail(context, cand),
                         ),
@@ -285,6 +302,7 @@ class _FilterHeader extends StatelessWidget {
     required this.searchCtrl,
     required this.filter,
     required this.jobs,
+    required this.accountSlots,
     required this.unreviewedCount,
     required this.zh,
     required this.onChanged,
@@ -294,6 +312,7 @@ class _FilterHeader extends StatelessWidget {
   final TextEditingController searchCtrl;
   final RecruitingFilter filter;
   final List<String> jobs;
+  final List<MobileAccountFilterSlot> accountSlots;
   final int unreviewedCount;
   final bool zh;
   final void Function(RecruitingFilter) onChanged;
@@ -449,7 +468,16 @@ class _FilterHeader extends StatelessWidget {
                   _FilterPill(
                     label: platformDisplayLabel(p, zh: zh),
                     active: filter.platform == p,
-                    onTap: () => onChanged(filter.copyWith(platform: filter.platform == p ? '' : p)),
+                    onTap: () {
+                      final nextPlat = filter.platform == p ? '' : p;
+                      final keepScope = nextPlat.isEmpty ||
+                          filter.accountScope.isEmpty ||
+                          filter.accountScope.startsWith('$nextPlat:');
+                      onChanged(filter.copyWith(
+                        platform: nextPlat,
+                        accountScope: keepScope ? filter.accountScope : '',
+                      ));
+                    },
                   ),
                   const SizedBox(width: 6),
                 ],
@@ -472,7 +500,332 @@ class _FilterHeader extends StatelessWidget {
               ],
             ),
           ),
+          // Gemini UI Spec §3.2: 30px single-row horizontally scrollable account chip rail
+          // ONLY rendered when multi-account slots exist; strictly 0px hidden in single-account / legacy host mode!
+          if (accountSlots.isNotEmpty) ...[
+            const SizedBox(height: 6),
+            _AccountFilterRow(
+              slots: accountSlots,
+              activeScope: filter.accountScope,
+              singlePlatformMode: filter.platform.isNotEmpty,
+              onSelect: (nextScope) => onChanged(filter.copyWith(accountScope: nextScope)),
+            ),
+          ],
         ],
+      ),
+    );
+  }
+}
+
+/// Platform semantic foreground & subtle background hues matching desktop `tokens.css`.
+(Color fg, Color bg, Color border) recruitingPlatformAccountColors(BuildContext context, String platform) {
+  final isDark = Theme.of(context).brightness == Brightness.dark;
+  return switch (platform.trim().toLowerCase()) {
+    'boss' => isDark
+        ? (const Color(0xFF2DD4BF), const Color(0x1F2DD4BF), const Color(0x522DD4BF))
+        : (const Color(0xFF0F766E), const Color(0x140F766E), const Color(0x450F766E)),
+    'zhilian' => isDark
+        ? (const Color(0xFF60A5FA), const Color(0x1F60A5FA), const Color(0x5260A5FA))
+        : (const Color(0xFF1D4ED8), const Color(0x141D4ED8), const Color(0x451D4ED8)),
+    'liepin' => isDark
+        ? (const Color(0xFFFB923C), const Color(0x1FFB923C), const Color(0x52FB923C))
+        : (const Color(0xFFC2410C), const Color(0x14C2410C), const Color(0x45C2410C)),
+    '51job' => isDark
+        ? (const Color(0xFFA78BFA), const Color(0x1FA78BFA), const Color(0x52A78BFA))
+        : (const Color(0xFF6D28D9), const Color(0x146D28D9), const Color(0x456D28D9)),
+    _ => (
+        Theme.of(context).colorScheme.onSurfaceVariant,
+        Theme.of(context).colorScheme.surfaceContainer,
+        Theme.of(context).colorScheme.outlineVariant,
+      ),
+  };
+}
+
+class _AccountFilterRow extends StatelessWidget {
+  const _AccountFilterRow({
+    required this.slots,
+    required this.activeScope,
+    required this.singlePlatformMode,
+    required this.onSelect,
+  });
+
+  final List<MobileAccountFilterSlot> slots;
+  final String activeScope;
+  final bool singlePlatformMode;
+  final void Function(String scope) onSelect;
+
+  @override
+  Widget build(BuildContext context) {
+    final l = AppLocalizations.of(context);
+    final cs = Theme.of(context).colorScheme;
+    final isDark = Theme.of(context).brightness == Brightness.dark;
+    final warnFg = isDark ? const Color(0xFFFBBF24) : const Color(0xFFB45309);
+    final warnBg = isDark ? const Color(0x24FBBF24) : const Color(0x1AF59E0B);
+    final warnBorder = isDark ? const Color(0x66FBBF24) : const Color(0x66D97706);
+
+    return SizedBox(
+      key: const Key('mobile_account_filter_row'),
+      height: 30,
+      child: ListView(
+        scrollDirection: Axis.horizontal,
+        children: [
+          _FilterPill(
+            key: const Key('mobile_account_chip_all'),
+            label: l.recruitingAllAccounts,
+            active: activeScope.isEmpty,
+            onTap: () => onSelect(''),
+          ),
+          const SizedBox(width: 6),
+          for (final slot in slots) ...[
+            Builder(
+              builder: (ctx) {
+                final isActive = activeScope == slot.scopeKey || activeScope == slot.accountId;
+                final (platFg, _, _) = recruitingPlatformAccountColors(ctx, slot.platform);
+                final labelText = singlePlatformMode ? slot.displayName : slot.fullLabel;
+                final dotColor = slot.isLoggedOut
+                    ? warnFg
+                    : (isActive ? cs.onPrimary : platFg);
+                final bgColor = isActive
+                    ? (slot.isLoggedOut ? warnBg : cs.primary)
+                    : (slot.isLoggedOut ? cs.surfaceContainer : cs.surfaceContainerLowest);
+                final borderColor = isActive
+                    ? (slot.isLoggedOut ? warnBorder : cs.primary)
+                    : (slot.isLoggedOut ? warnBorder : cs.outlineVariant);
+                final textColor = isActive
+                    ? (slot.isLoggedOut ? warnFg : cs.onPrimary)
+                    : (slot.isLoggedOut ? cs.onSurfaceVariant : cs.onSurface);
+                final isDashed = (!slot.isDefault || slot.isLoggedOut) && !isActive;
+
+                final inner = InkWell(
+                  customBorder: const StadiumBorder(),
+                  onTap: () => onSelect(isActive ? '' : slot.scopeKey),
+                  child: Padding(
+                    padding: const EdgeInsets.symmetric(horizontal: 9),
+                    child: Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        _AccountRoleDot(
+                          color: dotColor,
+                          solid: slot.isDefault && !slot.isLoggedOut,
+                        ),
+                        const SizedBox(width: 5),
+                        Text(
+                          labelText,
+                          maxLines: 1,
+                          softWrap: false,
+                          style: TextStyle(
+                            fontSize: 11.5,
+                            fontWeight: isActive ? FontWeight.w600 : FontWeight.w500,
+                            color: textColor,
+                          ),
+                        ),
+                        const SizedBox(width: 4),
+                        if (slot.isLoggedOut)
+                          Text(
+                            l.recruitingAccountLoggedOut,
+                            maxLines: 1,
+                            softWrap: false,
+                            style: TextStyle(
+                              fontSize: 10,
+                              fontWeight: FontWeight.w600,
+                              color: warnFg,
+                            ),
+                          )
+                        else
+                          Text(
+                            '${slot.count}',
+                            maxLines: 1,
+                            softWrap: false,
+                            style: TextStyle(
+                              fontSize: 10.5,
+                              color: isActive ? cs.onPrimary.withValues(alpha: 0.85) : cs.onSurfaceVariant,
+                              fontFeatures: const [FontFeature.tabularFigures()],
+                            ),
+                          ),
+                      ],
+                    ),
+                  ),
+                );
+
+                return KeyedSubtree(
+                  key: Key('mobile_account_chip_${slot.scopeKey}'),
+                  child: CustomPaint(
+                    foregroundPainter: isDashed
+                        ? _DashedRRectPainter(color: borderColor, radius: 15, strokeWidth: 1)
+                        : null,
+                    child: Material(
+                      color: bgColor,
+                      shape: StadiumBorder(
+                        side: isDashed ? BorderSide.none : BorderSide(color: borderColor),
+                      ),
+                      child: inner,
+                    ),
+                  ),
+                );
+              },
+            ),
+            const SizedBox(width: 6),
+          ],
+        ],
+      ),
+    );
+  }
+}
+
+class _AccountRoleDot extends StatelessWidget {
+  const _AccountRoleDot({required this.color, required this.solid});
+  final Color color;
+  final bool solid;
+
+  @override
+  Widget build(BuildContext context) {
+    return Container(
+      width: 5.5,
+      height: 5.5,
+      decoration: BoxDecoration(
+        shape: BoxShape.circle,
+        color: solid ? color : Colors.transparent,
+        border: solid ? null : Border.all(color: color, width: 1.3),
+      ),
+    );
+  }
+}
+
+class _DashedRRectPainter extends CustomPainter {
+  const _DashedRRectPainter({
+    required this.color,
+    required this.radius,
+    this.strokeWidth = 1.0,
+  });
+
+  final Color color;
+  final double radius;
+  final double strokeWidth;
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    final rect = Offset.zero & size;
+    final rrect = RRect.fromRectAndRadius(rect.deflate(strokeWidth / 2), Radius.circular(radius));
+    final path = Path()..addRRect(rrect);
+    final paint = Paint()
+      ..color = color
+      ..strokeWidth = strokeWidth
+      ..style = PaintingStyle.stroke;
+
+    const dashLen = 3.5;
+    const gapLen = 2.5;
+    for (final metric in path.computeMetrics()) {
+      double distance = 0;
+      while (distance < metric.length) {
+        final next = (distance + dashLen).clamp(0.0, metric.length);
+        canvas.drawPath(metric.extractPath(distance, next), paint);
+        distance += dashLen + gapLen;
+      }
+    }
+  }
+
+  @override
+  bool shouldRepaint(covariant _DashedRRectPainter oldDelegate) =>
+      oldDelegate.color != color || oldDelegate.radius != radius || oldDelegate.strokeWidth != strokeWidth;
+}
+
+/// Unified primary (`●` solid) vs secondary (`○` dashed) vs single-account clean badge
+/// shared by Screen 1 batch headers, 3-line candidate cards, and Screen 3 detail subtitle.
+class MobileAccountBadge extends StatelessWidget {
+  const MobileAccountBadge({
+    super.key,
+    required this.platform,
+    this.accountId,
+    this.accountLabel,
+    this.accountName,
+    this.accountDisplayName,
+    this.configuredAccounts = const {},
+    required this.multiAccount,
+    this.zh = true,
+    this.compact = false,
+  });
+
+  final String platform;
+  final String? accountId;
+  final String? accountLabel;
+  final String? accountName;
+  final String? accountDisplayName;
+  final Map<String, List<ConfiguredAccountProjection>> configuredAccounts;
+  final bool multiAccount;
+  final bool zh;
+  final bool compact;
+
+  @override
+  Widget build(BuildContext context) {
+    final platShort = platformDisplayLabel(platform, zh: zh);
+    if (!multiAccount) {
+      return _MiniTag(label: platShort);
+    }
+
+    final normAcc = normalizeRecruitingAccountId(accountId);
+    final isSecondary = !isDefaultRecruitingAccountId(normAcc);
+    ConfiguredAccountProjection? slot;
+    final slots = configuredAccounts[platform.trim().toLowerCase()];
+    if (slots != null) {
+      for (final s in slots) {
+        if (s.accountId == normAcc) {
+          slot = s;
+          break;
+        }
+      }
+    }
+    final isLoggedOut = slot?.isLoggedOut == true;
+    final displayName = resolveEffectiveRecruitingAccountDisplayName(
+      platform: platform,
+      accountId: normAcc,
+      accountName: accountName,
+      accountLabel: accountLabel,
+      accountDisplayName: accountDisplayName,
+      configuredAccounts: configuredAccounts,
+      zh: zh,
+    );
+    final label = formatPlatformAccountCompact(platform, displayName, zh: zh);
+    final (platFg, platBg, platBorder) = recruitingPlatformAccountColors(context, platform);
+    final isDark = Theme.of(context).brightness == Brightness.dark;
+    final warnFg = isDark ? const Color(0xFFFBBF24) : const Color(0xFFB45309);
+    final dotColor = isLoggedOut ? warnFg : platFg;
+    final isDashed = isSecondary || isLoggedOut;
+    final radius = 5.0;
+
+    return Semantics(
+      label: label,
+      child: CustomPaint(
+        foregroundPainter: isDashed
+            ? _DashedRRectPainter(color: isLoggedOut ? warnFg.withValues(alpha: 0.7) : platBorder, radius: radius)
+            : null,
+        child: Container(
+          constraints: BoxConstraints(maxWidth: compact ? 132 : 168),
+          padding: EdgeInsets.symmetric(horizontal: compact ? 5 : 6, vertical: 2),
+          decoration: BoxDecoration(
+            color: isSecondary ? Colors.transparent : platBg,
+            borderRadius: BorderRadius.circular(radius),
+            border: isDashed ? null : Border.all(color: platBorder, width: 1),
+          ),
+          child: Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              _AccountRoleDot(color: dotColor, solid: !isSecondary && !isLoggedOut),
+              const SizedBox(width: 4),
+              Flexible(
+                child: Text(
+                  label,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(
+                    fontSize: compact ? 10.5 : 11,
+                    fontWeight: FontWeight.w600,
+                    color: platFg,
+                  ),
+                ),
+              ),
+            ],
+          ),
+        ),
       ),
     );
   }
@@ -542,6 +895,8 @@ class _BatchGroupSection extends StatelessWidget {
     required this.items,
     required this.collapsed,
     required this.zh,
+    required this.configuredAccounts,
+    required this.multiAccount,
     required this.onToggle,
     required this.onOpenCandidate,
   });
@@ -550,6 +905,8 @@ class _BatchGroupSection extends StatelessWidget {
   final List<RecruitingCandidateCard> items;
   final bool collapsed;
   final bool zh;
+  final Map<String, List<ConfiguredAccountProjection>> configuredAccounts;
+  final bool multiAccount;
   final VoidCallback onToggle;
   final void Function(RecruitingCandidateCard) onOpenCandidate;
 
@@ -586,6 +943,21 @@ class _BatchGroupSection extends StatelessWidget {
                     ),
                   ),
                 ),
+                if (multiAccount) ...[
+                  const SizedBox(width: 5),
+                  MobileAccountBadge(
+                    key: Key('batch_account_badge_${batch.batchId}'),
+                    platform: batch.platform,
+                    accountId: batch.accountId,
+                    accountLabel: batch.accountLabel,
+                    accountName: batch.accountName,
+                    accountDisplayName: batch.accountDisplayName,
+                    configuredAccounts: configuredAccounts,
+                    multiAccount: true,
+                    zh: zh,
+                    compact: true,
+                  ),
+                ],
                 const SizedBox(width: 6),
                 Expanded(
                   child: Text(
@@ -620,6 +992,8 @@ class _BatchGroupSection extends StatelessWidget {
                 _CandidateListRow(
                   candidate: c,
                   zh: zh,
+                  configuredAccounts: configuredAccounts,
+                  multiAccount: multiAccount,
                   onTap: () => onOpenCandidate(c),
                 ),
             ],
@@ -632,10 +1006,18 @@ class _BatchGroupSection extends StatelessWidget {
 
 /// 3-line restrained candidate card matching Gemini Spec §3.1.
 class _CandidateListRow extends StatelessWidget {
-  const _CandidateListRow({required this.candidate, required this.zh, required this.onTap});
+  const _CandidateListRow({
+    required this.candidate,
+    required this.zh,
+    required this.configuredAccounts,
+    required this.multiAccount,
+    required this.onTap,
+  });
 
   final RecruitingCandidateCard candidate;
   final bool zh;
+  final Map<String, List<ConfiguredAccountProjection>> configuredAccounts;
+  final bool multiAccount;
   final VoidCallback onTap;
 
   @override
@@ -708,7 +1090,17 @@ class _CandidateListRow extends StatelessWidget {
                     spacing: 5,
                     runSpacing: 4,
                     children: [
-                      _MiniTag(label: platformDisplayLabel(candidate.platform, zh: zh)),
+                      MobileAccountBadge(
+                        key: Key('cand_account_badge_${candidate.accountKey}'),
+                        platform: candidate.platform,
+                        accountId: candidate.accountId,
+                        accountLabel: candidate.accountLabel,
+                        accountName: candidate.accountName,
+                        accountDisplayName: candidate.accountDisplayName,
+                        configuredAccounts: configuredAccounts,
+                        multiAccount: multiAccount,
+                        zh: zh,
+                      ),
                       if (srcLabel.isNotEmpty) _MiniTag(label: srcLabel, outlined: true),
                       if (candidate.roundId == null || candidate.roundId!.isEmpty)
                         _MiniTag(label: l.recruitingDirectTag, outlined: true),
@@ -940,9 +1332,15 @@ class RecruitingStatusBadge extends StatelessWidget {
 }
 
 class _EmptyMatchesCard extends StatelessWidget {
-  const _EmptyMatchesCard({required this.hasFilters, required this.onReset, required this.onRefresh});
+  const _EmptyMatchesCard({
+    required this.hasFilters,
+    this.loggedOutSlot,
+    required this.onReset,
+    required this.onRefresh,
+  });
 
   final bool hasFilters;
+  final MobileAccountFilterSlot? loggedOutSlot;
   final VoidCallback onReset;
   final VoidCallback onRefresh;
 
@@ -951,6 +1349,10 @@ class _EmptyMatchesCard extends StatelessWidget {
     final l = AppLocalizations.of(context);
     final cs = Theme.of(context).colorScheme;
     final tt = Theme.of(context).textTheme;
+    final isDark = Theme.of(context).brightness == Brightness.dark;
+    final warnBg = isDark ? const Color(0x26F5A524) : const Color(0xFFFEF4E2);
+    final warnFg = isDark ? const Color(0xFFF5A524) : const Color(0xFFC97A0A);
+    final isLoggedOut = loggedOutSlot != null;
     return Card(
       child: Padding(
         padding: const EdgeInsets.all(24),
@@ -959,14 +1361,29 @@ class _EmptyMatchesCard extends StatelessWidget {
             Container(
               width: 48,
               height: 48,
-              decoration: BoxDecoration(color: cs.primaryContainer, borderRadius: BorderRadius.circular(kRadius)),
-              child: Icon(Icons.search_off_rounded, color: cs.primary, size: 24),
+              decoration: BoxDecoration(
+                color: isLoggedOut ? warnBg : cs.primaryContainer,
+                borderRadius: BorderRadius.circular(kRadius),
+              ),
+              child: Icon(
+                isLoggedOut ? Icons.qr_code_scanner_rounded : Icons.search_off_rounded,
+                color: isLoggedOut ? warnFg : cs.primary,
+                size: 24,
+              ),
             ),
             const SizedBox(height: 12),
-            Text(hasFilters ? l.recruitingEmptyFilterTitle : l.recruitingEmptyBatchesTitle, style: tt.titleMedium),
+            Text(
+              isLoggedOut
+                  ? l.recruitingAccountLoggedOutEmptyTitle(loggedOutSlot!.fullLabel)
+                  : (hasFilters ? l.recruitingEmptyFilterTitle : l.recruitingEmptyBatchesTitle),
+              style: tt.titleMedium,
+              textAlign: TextAlign.center,
+            ),
             const SizedBox(height: 6),
             Text(
-              hasFilters ? l.recruitingEmptyFilterBody : l.recruitingEmptyBatchesBody,
+              isLoggedOut
+                  ? l.recruitingAccountLoggedOutEmptyBody
+                  : (hasFilters ? l.recruitingEmptyFilterBody : l.recruitingEmptyBatchesBody),
               style: tt.bodySmall?.copyWith(color: cs.onSurfaceVariant),
               textAlign: TextAlign.center,
             ),

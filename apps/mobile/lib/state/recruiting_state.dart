@@ -260,11 +260,37 @@ enum RecruitingQuickFilter {
   zhiyuReject,
 }
 
+/// Compact account chip option for Screen 1's 30px single-row account filter rail.
+class MobileAccountFilterSlot {
+  const MobileAccountFilterSlot({
+    required this.platform,
+    required this.accountId,
+    required this.scopeKey,
+    required this.displayName,
+    required this.fullLabel,
+    required this.isDefault,
+    required this.isLoggedOut,
+    required this.count,
+  });
+
+  final String platform;
+  final String accountId;
+
+  /// `platform:accountId` scope key stored in [RecruitingFilter.accountScope].
+  final String scopeKey;
+  final String displayName;
+  final String fullLabel;
+  final bool isDefault;
+  final bool isLoggedOut;
+  final int count;
+}
+
 class RecruitingFilter {
   const RecruitingFilter({
     this.q = '',
     this.jobTitle = '',
     this.platform = '',
+    this.accountScope = '',
     this.sourceChannel = '',
     this.quick = RecruitingQuickFilter.all,
   });
@@ -272,6 +298,9 @@ class RecruitingFilter {
   final String q;
   final String jobTitle;
   final String platform;
+
+  /// Empty for all accounts, or `platform:accountId` (e.g. `boss:slot2`) or bare `accountId`.
+  final String accountScope;
   final String sourceChannel;
   final RecruitingQuickFilter quick;
 
@@ -279,6 +308,7 @@ class RecruitingFilter {
       q.trim().isNotEmpty ||
       jobTitle.isNotEmpty ||
       platform.isNotEmpty ||
+      accountScope.isNotEmpty ||
       sourceChannel.isNotEmpty ||
       quick != RecruitingQuickFilter.all;
 
@@ -286,6 +316,7 @@ class RecruitingFilter {
     String? q,
     String? jobTitle,
     String? platform,
+    String? accountScope,
     String? sourceChannel,
     RecruitingQuickFilter? quick,
   }) =>
@@ -293,13 +324,27 @@ class RecruitingFilter {
         q: q ?? this.q,
         jobTitle: jobTitle ?? this.jobTitle,
         platform: platform ?? this.platform,
+        accountScope: accountScope ?? this.accountScope,
         sourceChannel: sourceChannel ?? this.sourceChannel,
         quick: quick ?? this.quick,
       );
 
-  bool matches(RecruitingCandidateCard c) {
+  bool matchesAccountScope(RecruitingCandidateCard c) {
+    final scope = accountScope.trim();
+    if (scope.isEmpty) return true;
+    if (scope.contains(':')) {
+      final parts = scope.split(':');
+      final plat = parts.first.trim().toLowerCase();
+      final acc = normalizeRecruitingAccountId(parts.sublist(1).join(':'));
+      return c.platform.toLowerCase() == plat && c.normalizedAccountId == acc;
+    }
+    return c.normalizedAccountId == normalizeRecruitingAccountId(scope);
+  }
+
+  bool matches(RecruitingCandidateCard c, {bool ignoreAccountScope = false}) {
     if (jobTitle.isNotEmpty && (c.jobTitle ?? '') != jobTitle) return false;
     if (platform.isNotEmpty && c.platform.toLowerCase() != platform.toLowerCase()) return false;
+    if (!ignoreAccountScope && !matchesAccountScope(c)) return false;
     if (sourceChannel.isNotEmpty && (c.sourcingChannel ?? '').toLowerCase() != sourceChannel.toLowerCase()) {
       return false;
     }
@@ -329,6 +374,9 @@ class RecruitingFilter {
         c.summary,
         c.education ?? '',
         c.city ?? '',
+        c.accountLabel ?? '',
+        c.accountName ?? '',
+        c.accountDisplayName ?? '',
       ].join(' ').toLowerCase();
       if (!hay.contains(needle)) return false;
     }
@@ -350,6 +398,7 @@ class RecruitingBatchesState {
     this.batches = const [],
     this.jobs = const [],
     this.recommendedJobOptions = const [],
+    this.configuredAccounts = const {},
     this.unreviewedCount = 0,
     this.loading = false,
     this.loadedOnce = false,
@@ -368,6 +417,7 @@ class RecruitingBatchesState {
   final List<RecruitingBatch> batches;
   final List<String> jobs;
   final List<RecommendedJobOption> recommendedJobOptions;
+  final Map<String, List<ConfiguredAccountProjection>> configuredAccounts;
   final int unreviewedCount;
   final bool loading;
   final bool loadedOnce;
@@ -381,6 +431,128 @@ class RecruitingBatchesState {
   final String? zhiyuDegradedCode;
   final String? zhiyuDegradedMessage;
 
+  Map<String, Set<String>> get observedAccountIdsByPlatform {
+    final map = <String, Set<String>>{};
+    for (final b in batches) {
+      final bPlat = b.platform.trim().toLowerCase();
+      if (bPlat.isNotEmpty) {
+        (map[bPlat] ??= <String>{}).add(b.normalizedAccountId);
+      }
+      for (final c in b.candidates) {
+        final cPlat = c.platform.trim().toLowerCase();
+        if (cPlat.isNotEmpty) {
+          (map[cPlat] ??= <String>{}).add(c.normalizedAccountId);
+        }
+      }
+    }
+    return map;
+  }
+
+  bool isPlatformMultiAccount(String platform) {
+    final plat = platform.trim().toLowerCase();
+    return isMultiAccountPlatformMobile(plat, configuredAccounts, observedAccountIdsByPlatform[plat] ?? const []);
+  }
+
+  bool get hasAnyMultiAccount {
+    final observed = observedAccountIdsByPlatform;
+    for (final plat in {...kRecruitingPlatforms, ...configuredAccounts.keys, ...observed.keys}) {
+      if (isMultiAccountPlatformMobile(plat, configuredAccounts, observed[plat] ?? const [])) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  /// Config-driven account chip slots for Screen 1's 30px single-row account rail.
+  /// Returns empty list (0px hidden) in single-account mode and against legacy desktop hosts.
+  List<MobileAccountFilterSlot> accountFilterSlots({bool zh = true}) {
+    final observed = observedAccountIdsByPlatform;
+    final selectedPlatform = filter.platform.trim().toLowerCase();
+    final targetPlatforms = <String>[];
+    if (selectedPlatform.isNotEmpty) {
+      if (isMultiAccountPlatformMobile(selectedPlatform, configuredAccounts, observed[selectedPlatform] ?? const [])) {
+        targetPlatforms.add(selectedPlatform);
+      }
+    } else {
+      final ordered = <String>[
+        for (final p in kRecruitingPlatforms) p,
+        for (final p in configuredAccounts.keys)
+          if (!kRecruitingPlatforms.contains(p)) p,
+        for (final p in observed.keys)
+          if (!kRecruitingPlatforms.contains(p) && !configuredAccounts.containsKey(p)) p,
+      ];
+      for (final p in ordered) {
+        if (isMultiAccountPlatformMobile(p, configuredAccounts, observed[p] ?? const [])) {
+          targetPlatforms.add(p);
+        }
+      }
+    }
+    if (targetPlatforms.isEmpty) return const [];
+
+    // Count unique matching candidates (ignoring accountScope) per `(platform, accountId)`.
+    final countsBySlot = <String, Set<String>>{};
+    final sampleBySlot = <String, RecruitingCandidateCard>{};
+    for (final b in batches) {
+      for (final c in b.candidates) {
+        final slotKey = '${c.platform.toLowerCase()}:${c.normalizedAccountId}';
+        sampleBySlot.putIfAbsent(slotKey, () => c);
+        if (filter.matches(c, ignoreAccountScope: true)) {
+          (countsBySlot[slotKey] ??= <String>{}).add(c.accountKey);
+        }
+      }
+    }
+
+    final result = <MobileAccountFilterSlot>[];
+    for (final plat in targetPlatforms) {
+      final seenAccIds = <String>{};
+      final configured = configuredAccounts[plat] ?? const [];
+      for (final slot in configured) {
+        if (!seenAccIds.add(slot.accountId)) continue;
+        final scopeKey = '$plat:${slot.accountId}';
+        final display = slot.effectiveDisplayName(zh: zh);
+        result.add(
+          MobileAccountFilterSlot(
+            platform: plat,
+            accountId: slot.accountId,
+            scopeKey: scopeKey,
+            displayName: display,
+            fullLabel: formatPlatformAccountCompact(plat, display, zh: zh),
+            isDefault: slot.isDefault,
+            isLoggedOut: slot.isLoggedOut,
+            count: countsBySlot[scopeKey]?.length ?? 0,
+          ),
+        );
+      }
+      for (final accId in observed[plat] ?? const <String>{}) {
+        if (!seenAccIds.add(accId)) continue;
+        final scopeKey = '$plat:$accId';
+        final sample = sampleBySlot[scopeKey];
+        final display = resolveEffectiveRecruitingAccountDisplayName(
+          platform: plat,
+          accountId: accId,
+          accountName: sample?.accountName,
+          accountLabel: sample?.accountLabel,
+          accountDisplayName: sample?.accountDisplayName,
+          configuredAccounts: configuredAccounts,
+          zh: zh,
+        );
+        result.add(
+          MobileAccountFilterSlot(
+            platform: plat,
+            accountId: accId,
+            scopeKey: scopeKey,
+            displayName: display,
+            fullLabel: formatPlatformAccountCompact(plat, display, zh: zh),
+            isDefault: accId == kDefaultRecruitingAccountId,
+            isLoggedOut: false,
+            count: countsBySlot[scopeKey]?.length ?? 0,
+          ),
+        );
+      }
+    }
+    return result;
+  }
+
   /// Flattened filtered candidates in batch display order (used for prev/next navigation in detail page).
   List<RecruitingCandidateCard> get filteredCandidates {
     final result = <RecruitingCandidateCard>[];
@@ -392,10 +564,35 @@ class RecruitingBatchesState {
     return result;
   }
 
-  RecruitingCandidateCard? findCandidate(String uid) {
+  RecruitingCandidateCard? findCandidate(String uid, {String? platform, String? accountId}) {
+    final hasScope = (platform != null && platform.trim().isNotEmpty) ||
+        (accountId != null && accountId.trim().isNotEmpty);
+    if (hasScope) {
+      final normPlat = (platform ?? '').trim().toLowerCase();
+      final normAcc = accountId != null && accountId.trim().isNotEmpty
+          ? normalizeRecruitingAccountId(accountId)
+          : null;
+      for (final b in batches) {
+        for (final c in b.candidates) {
+          if (c.uid != uid) continue;
+          if (normPlat.isNotEmpty && c.platform.toLowerCase() != normPlat) continue;
+          if (normAcc != null && c.normalizedAccountId != normAcc) continue;
+          return c;
+        }
+      }
+    }
     for (final b in batches) {
       for (final c in b.candidates) {
         if (c.uid == uid) return c;
+      }
+    }
+    return null;
+  }
+
+  RecruitingCandidateCard? findCandidateByKey(String accountKey) {
+    for (final b in batches) {
+      for (final c in b.candidates) {
+        if (c.accountKey == accountKey) return c;
       }
     }
     return null;
@@ -406,6 +603,7 @@ class RecruitingBatchesState {
     List<RecruitingBatch>? batches,
     List<String>? jobs,
     List<RecommendedJobOption>? recommendedJobOptions,
+    Map<String, List<ConfiguredAccountProjection>>? configuredAccounts,
     int? unreviewedCount,
     bool? loading,
     bool? loadedOnce,
@@ -426,6 +624,7 @@ class RecruitingBatchesState {
         batches: batches ?? this.batches,
         jobs: jobs ?? this.jobs,
         recommendedJobOptions: recommendedJobOptions ?? this.recommendedJobOptions,
+        configuredAccounts: configuredAccounts ?? this.configuredAccounts,
         unreviewedCount: unreviewedCount ?? this.unreviewedCount,
         loading: loading ?? this.loading,
         loadedOnce: loadedOnce ?? this.loadedOnce,
@@ -452,6 +651,7 @@ class RecruitingBatchesNotifier extends Notifier<RecruitingBatchesState> {
   List<RecruitingBatch> _cachedBatches = const [];
   List<String> _cachedJobs = const [];
   List<RecommendedJobOption> _cachedRecommendedJobOptions = const [];
+  Map<String, List<ConfiguredAccountProjection>> _cachedConfiguredAccounts = const {};
   int _cachedUnreviewedCount = 0;
   String? _cachedSyncedAt;
   String? _cachedZhiyuLastSyncAt;
@@ -460,6 +660,7 @@ class RecruitingBatchesNotifier extends Notifier<RecruitingBatchesState> {
     _cachedBatches = const [];
     _cachedJobs = const [];
     _cachedRecommendedJobOptions = const [];
+    _cachedConfiguredAccounts = const {};
     _cachedUnreviewedCount = 0;
     _cachedSyncedAt = null;
     _cachedZhiyuLastSyncAt = null;
@@ -497,6 +698,7 @@ class RecruitingBatchesNotifier extends Notifier<RecruitingBatchesState> {
         batches: _cachedBatches,
         jobs: _cachedJobs,
         recommendedJobOptions: _cachedRecommendedJobOptions,
+        configuredAccounts: _cachedConfiguredAccounts,
         unreviewedCount: _cachedUnreviewedCount,
         lastSyncedAt: _cachedSyncedAt,
         zhiyuLastSyncAt: _cachedZhiyuLastSyncAt,
@@ -509,6 +711,7 @@ class RecruitingBatchesNotifier extends Notifier<RecruitingBatchesState> {
       batches: _cachedBatches,
       jobs: _cachedJobs,
       recommendedJobOptions: _cachedRecommendedJobOptions,
+      configuredAccounts: _cachedConfiguredAccounts,
       unreviewedCount: _cachedUnreviewedCount,
       lastSyncedAt: _cachedSyncedAt,
       zhiyuLastSyncAt: _cachedZhiyuLastSyncAt,
@@ -526,6 +729,7 @@ class RecruitingBatchesNotifier extends Notifier<RecruitingBatchesState> {
       _cachedBatches = res.batches;
       _cachedJobs = res.jobs;
       _cachedRecommendedJobOptions = res.recommendedJobOptions;
+      _cachedConfiguredAccounts = res.configuredAccounts;
       _cachedUnreviewedCount = res.unreviewedCount;
       _cachedSyncedAt = nowIso;
       _cachedZhiyuLastSyncAt = res.zhiyuLastSyncAt ?? _cachedZhiyuLastSyncAt;
@@ -534,6 +738,7 @@ class RecruitingBatchesNotifier extends Notifier<RecruitingBatchesState> {
         batches: res.batches,
         jobs: res.jobs,
         recommendedJobOptions: res.recommendedJobOptions,
+        configuredAccounts: res.configuredAccounts,
         unreviewedCount: res.unreviewedCount,
         lastSyncedAt: nowIso,
         zhiyuLastSyncAt: res.zhiyuLastSyncAt,
@@ -643,36 +848,84 @@ class RecruitingBatchesNotifier extends Notifier<RecruitingBatchesState> {
     state = state.copyWith(collapsedBatchIds: next);
   }
 
-  static String _draftKey(String uid, String action) => '$uid|$action';
+  static String _draftKey(String uid, String action, {String? platform, String? accountId}) {
+    final scope = (platform != null && platform.trim().isNotEmpty)
+        ? recruitingCandidateAccountKey(platform, uid, accountId)
+        : (accountId != null && accountId.trim().isNotEmpty
+            ? '${normalizeRecruitingAccountId(accountId)}:$uid'
+            : uid);
+    return '$scope|$action';
+  }
 
-  ReasonDraft draftFor(String uid, String action) =>
-      state.reasonDrafts[_draftKey(uid, action)] ?? const ReasonDraft();
+  ReasonDraft draftFor(String uid, String action, {String? platform, String? accountId}) =>
+      state.reasonDrafts[_draftKey(uid, action, platform: platform, accountId: accountId)] ??
+      state.reasonDrafts[_draftKey(uid, action)] ??
+      const ReasonDraft();
 
-  void saveDraft(String uid, String action, {required Set<String> chips, required String customText}) {
-    final next = {...state.reasonDrafts, _draftKey(uid, action): ReasonDraft(chips: {...chips}, customText: customText)};
+  void saveDraft(
+    String uid,
+    String action, {
+    required Set<String> chips,
+    required String customText,
+    String? platform,
+    String? accountId,
+  }) {
+    final next = {
+      ...state.reasonDrafts,
+      _draftKey(uid, action, platform: platform, accountId: accountId):
+          ReasonDraft(chips: {...chips}, customText: customText),
+    };
     state = state.copyWith(reasonDrafts: next);
   }
 
-  void clearDraft(String uid, String action) {
-    final key = _draftKey(uid, action);
-    if (!state.reasonDrafts.containsKey(key)) return;
-    final next = {...state.reasonDrafts}..remove(key);
+  void clearDraft(String uid, String action, {String? platform, String? accountId}) {
+    final scopedKey = _draftKey(uid, action, platform: platform, accountId: accountId);
+    final bareKey = _draftKey(uid, action);
+    if (!state.reasonDrafts.containsKey(scopedKey) && !state.reasonDrafts.containsKey(bareKey)) return;
+    final next = {...state.reasonDrafts}
+      ..remove(scopedKey)
+      ..remove(bareKey);
     state = state.copyWith(reasonDrafts: next);
   }
 
-  /// Syncs a completed calibration write back into all matching candidate cards across batches.
+  static bool _matchesCandidateIdentity(
+    RecruitingCandidateCard c, {
+    required String uid,
+    String? platform,
+    String? accountId,
+  }) {
+    if (c.uid != uid) return false;
+    if (platform != null && platform.trim().isNotEmpty && c.platform.toLowerCase() != platform.trim().toLowerCase()) {
+      return false;
+    }
+    if (accountId != null &&
+        accountId.trim().isNotEmpty &&
+        c.normalizedAccountId != normalizeRecruitingAccountId(accountId)) {
+      return false;
+    }
+    return true;
+  }
+
+  /// Syncs a completed calibration write back into matching candidate cards scoped by `(platform, accountId, uid)`.
   void applyCalibration({
     required String uid,
     required String humanVerdict,
     required String calibrationNote,
     String? decision,
+    String? platform,
+    String? accountId,
   }) {
+    final hasExact = state.batches.any(
+      (b) => b.candidates.any((c) => _matchesCandidateIdentity(c, uid: uid, platform: platform, accountId: accountId)),
+    );
     final nextBatches = [
       for (final b in state.batches)
         b.copyWith(
           candidates: [
             for (final c in b.candidates)
-              if (c.uid == uid)
+              if (hasExact
+                  ? _matchesCandidateIdentity(c, uid: uid, platform: platform, accountId: accountId)
+                  : c.uid == uid)
                 c.copyWith(
                   humanVerdict: humanVerdict,
                   calibrationNote: calibrationNote,
@@ -693,13 +946,23 @@ class RecruitingBatchesNotifier extends Notifier<RecruitingBatchesState> {
   void applyPushState({
     required String uid,
     required CandidatePushStateInfo pushState,
+    String? platform,
+    String? accountId,
   }) {
+    final hasExact = state.batches.any(
+      (b) => b.candidates.any((c) => _matchesCandidateIdentity(c, uid: uid, platform: platform, accountId: accountId)),
+    );
     final nextBatches = [
       for (final b in state.batches)
         b.copyWith(
           candidates: [
             for (final c in b.candidates)
-              if (c.uid == uid) c.copyWith(pushState: pushState) else c,
+              if (hasExact
+                  ? _matchesCandidateIdentity(c, uid: uid, platform: platform, accountId: accountId)
+                  : c.uid == uid)
+                c.copyWith(pushState: pushState)
+              else
+                c,
           ],
         ),
     ];
@@ -711,7 +974,7 @@ class RecruitingBatchesNotifier extends Notifier<RecruitingBatchesState> {
     var count = 0;
     for (final b in batches) {
       for (final c in b.candidates) {
-        if (seen.add(c.uid) && c.isUnreviewed) count++;
+        if (seen.add(c.accountKey) && c.isUnreviewed) count++;
       }
     }
     return count;

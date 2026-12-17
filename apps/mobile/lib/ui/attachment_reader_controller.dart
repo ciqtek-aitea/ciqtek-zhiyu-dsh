@@ -200,6 +200,7 @@ class AttachmentReaderController extends ChangeNotifier {
         uid: candidate.uid,
         fileSha256: sha,
         platform: candidate.platform,
+        accountId: candidate.accountId,
         abort: abort.future,
         onProgress: (got, total) {
           if (_disposed || gen != _generation) return;

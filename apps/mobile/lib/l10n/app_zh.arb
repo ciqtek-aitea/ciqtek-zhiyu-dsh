@@ -1251,5 +1251,10 @@
   "recruitingZhiyuOpenBatch": "在「知遇」查看原批次",
   "recruitingOfflineCachedSnapshotToggle": "查看上次缓存快照（只读 · {count} 人）",
   "recruitingOfflineCachedSnapshotHide": "收起缓存快照",
-  "recruitingOfflineLastSynced": "上次同步：{time}"
+  "recruitingOfflineLastSynced": "上次同步：{time}",
+  "recruitingAllAccounts": "全部账号",
+  "recruitingPrimaryAccountFallback": "主账号",
+  "recruitingAccountLoggedOut": "未登录",
+  "recruitingAccountLoggedOutEmptyTitle": "{account} 尚未登录",
+  "recruitingAccountLoggedOutEmptyBody": "该账号槽位当前未登录，请前往电脑端知遇 DSH 对应平台页签完成扫码登录后再同步简历。"
 }

@@ -14,6 +14,229 @@ String platformDisplayLabel(String platform, {bool zh = true}) => switch (platfo
       _ => platform.isEmpty ? (zh ? '未知渠道' : 'Unknown') : platform,
     };
 
+/// Default account slot ID when `accountId` is omitted or legacy single-account.
+const String kDefaultRecruitingAccountId = 'default';
+
+String normalizeRecruitingAccountId(String? accountId) {
+  final trimmed = (accountId ?? '').trim();
+  return trimmed.isEmpty ? kDefaultRecruitingAccountId : trimmed;
+}
+
+bool isDefaultRecruitingAccountId(String? accountId) =>
+    normalizeRecruitingAccountId(accountId) == kDefaultRecruitingAccountId;
+
+/// Strict cross-account candidate identity key (`platform:accountId:uid`).
+String recruitingCandidateAccountKey(String platform, String uid, [String? accountId]) {
+  final plat = platform.trim().toLowerCase();
+  final acc = normalizeRecruitingAccountId(accountId);
+  return '$plat:$acc:${uid.trim()}';
+}
+
+final RegExp _genericAccountPlaceholderRe = RegExp(
+  r'^(?:boss直聘|boss|智联招聘|智联|猎聘|前程无忧|51job)账号(?:\s*\([^)]*\))?$',
+  caseSensitive: false,
+);
+
+bool isGenericRecruitingAccountNamePlaceholder(String? raw) {
+  final trimmed = (raw ?? '').trim();
+  if (trimmed.isEmpty) return true;
+  return _genericAccountPlaceholderRe.hasMatch(trimmed);
+}
+
+/// Priority chain aligned 1:1 with desktop `account-display.ts`:
+/// `accountName` (non-placeholder) > `accountLabel` > `default("主账号"/"Primary")` / `accountId`.
+String resolveBaseRecruitingAccountDisplayName({
+  String? accountId,
+  String? accountName,
+  String? accountLabel,
+  bool zh = true,
+}) {
+  final cleanName = (accountName ?? '').trim();
+  if (cleanName.isNotEmpty && !isGenericRecruitingAccountNamePlaceholder(cleanName)) {
+    return cleanName;
+  }
+  final cleanLabel = (accountLabel ?? '').trim();
+  if (cleanLabel.isNotEmpty) return cleanLabel;
+  final normId = normalizeRecruitingAccountId(accountId);
+  if (normId == kDefaultRecruitingAccountId) {
+    return zh ? '主账号' : 'Primary';
+  }
+  return normId;
+}
+
+String formatPlatformAccountCompact(String platform, String displayName, {bool zh = true}) {
+  final platLabel = platformDisplayLabel(platform, zh: zh);
+  final clean = displayName.trim();
+  return clean.isEmpty ? platLabel : '$platLabel·$clean';
+}
+
+/// Configured account slot projected by desktop `GET /__dsh_bots/recruiting/batches` (`configuredAccounts`).
+class ConfiguredAccountProjection {
+  const ConfiguredAccountProjection({
+    required this.platform,
+    required this.accountId,
+    this.accountLabel,
+    this.accountName,
+    this.displayName = '',
+    this.isDefault = true,
+    this.state = 'ready',
+    this.isLoggedOut = false,
+  });
+
+  final String platform;
+  final String accountId;
+  final String? accountLabel;
+  final String? accountName;
+  final String displayName;
+  final bool isDefault;
+  final String state;
+  final bool isLoggedOut;
+
+  String effectiveDisplayName({bool zh = true}) {
+    final trimmed = displayName.trim();
+    if (trimmed.isNotEmpty && !isGenericRecruitingAccountNamePlaceholder(trimmed)) {
+      return trimmed;
+    }
+    return resolveBaseRecruitingAccountDisplayName(
+      accountId: accountId,
+      accountName: accountName,
+      accountLabel: accountLabel,
+      zh: zh,
+    );
+  }
+
+  ConfiguredAccountProjection copyWith({String? displayName}) => ConfiguredAccountProjection(
+        platform: platform,
+        accountId: accountId,
+        accountLabel: accountLabel,
+        accountName: accountName,
+        displayName: displayName ?? this.displayName,
+        isDefault: isDefault,
+        state: state,
+        isLoggedOut: isLoggedOut,
+      );
+
+  static ConfiguredAccountProjection? parse(Object? raw, {String? fallbackPlatform}) {
+    final m = jMap(raw);
+    if (m.isEmpty) return null;
+    final plat = jStr(m['platform']).trim().isNotEmpty
+        ? jStr(m['platform']).trim().toLowerCase()
+        : (fallbackPlatform ?? '').trim().toLowerCase();
+    if (plat.isEmpty) return null;
+    final accId = normalizeRecruitingAccountId(jStr(m['accountId']));
+    final labelRaw = jStr(m['accountLabel']).trim();
+    final nameRaw = jStr(m['accountName']).trim();
+    final displayRaw = jStr(m['displayName']).trim();
+    final stateRaw = jStr(m['state']).trim();
+    final effectiveState = stateRaw.isEmpty ? 'ready' : stateRaw;
+    final loggedOut = jTrue(m['isLoggedOut']) || effectiveState == 'logged_out';
+    final isDef = m.containsKey('isDefault') ? jTrue(m['isDefault']) : accId == kDefaultRecruitingAccountId;
+    final resolvedDisplay = displayRaw.isNotEmpty && !isGenericRecruitingAccountNamePlaceholder(displayRaw)
+        ? displayRaw
+        : resolveBaseRecruitingAccountDisplayName(
+            accountId: accId,
+            accountName: nameRaw,
+            accountLabel: labelRaw,
+          );
+    return ConfiguredAccountProjection(
+      platform: plat,
+      accountId: accId,
+      accountLabel: labelRaw.isEmpty ? null : labelRaw,
+      accountName: nameRaw.isEmpty ? null : nameRaw,
+      displayName: resolvedDisplay,
+      isDefault: isDef,
+      state: effectiveState,
+      isLoggedOut: loggedOut,
+    );
+  }
+}
+
+/// Applies same-platform homonym disambiguation when two slots share the same display name.
+Map<String, List<ConfiguredAccountProjection>> parseConfiguredAccountsMap(Object? raw) {
+  final m = jMap(raw);
+  if (m.isEmpty) return const {};
+  final out = <String, List<ConfiguredAccountProjection>>{};
+  for (final entry in m.entries) {
+    final plat = entry.key.trim().toLowerCase();
+    if (plat.isEmpty) continue;
+    final list = <ConfiguredAccountProjection>[];
+    final seenIds = <String>{};
+    for (final item in jList(entry.value)) {
+      final parsed = ConfiguredAccountProjection.parse(item, fallbackPlatform: plat);
+      if (parsed == null) continue;
+      if (seenIds.add(parsed.accountId)) {
+        list.add(parsed);
+      }
+    }
+    if (list.isEmpty) continue;
+    // Disambiguate homonyms on the same platform (`陈帆(主号)` vs `陈帆(副号2)`).
+    final nameCounts = <String, int>{};
+    for (final slot in list) {
+      final key = slot.effectiveDisplayName().toLowerCase();
+      nameCounts[key] = (nameCounts[key] ?? 0) + 1;
+    }
+    final disambiguated = <ConfiguredAccountProjection>[
+      for (final slot in list)
+        if ((nameCounts[slot.effectiveDisplayName().toLowerCase()] ?? 0) > 1)
+          slot.copyWith(
+            displayName: '${slot.effectiveDisplayName()}(${(slot.accountLabel ?? '').trim().isNotEmpty ? slot.accountLabel!.trim() : slot.accountId})',
+          )
+        else
+          slot,
+    ];
+    out[plat] = disambiguated;
+  }
+  return out;
+}
+
+bool isMultiAccountPlatformMobile(
+  String platform,
+  Map<String, List<ConfiguredAccountProjection>> configuredAccounts, [
+  Iterable<String?> observedAccountIds = const [],
+]) {
+  final plat = platform.trim().toLowerCase();
+  final slots = configuredAccounts[plat];
+  if (slots != null && slots.length >= 2) return true;
+  final distinct = <String>{};
+  for (final raw in observedAccountIds) {
+    final norm = normalizeRecruitingAccountId(raw);
+    distinct.add(norm);
+    if (norm != kDefaultRecruitingAccountId) return true;
+  }
+  return distinct.length >= 2;
+}
+
+String resolveEffectiveRecruitingAccountDisplayName({
+  required String platform,
+  String? accountId,
+  String? accountName,
+  String? accountLabel,
+  String? accountDisplayName,
+  Map<String, List<ConfiguredAccountProjection>> configuredAccounts = const {},
+  bool zh = true,
+}) {
+  final plat = platform.trim().toLowerCase();
+  final normId = normalizeRecruitingAccountId(accountId);
+  final slots = configuredAccounts[plat];
+  if (slots != null) {
+    for (final slot in slots) {
+      if (slot.accountId == normId) {
+        return slot.effectiveDisplayName(zh: zh);
+      }
+    }
+  }
+  final cleanDisp = (accountDisplayName ?? '').trim();
+  if (cleanDisp.isNotEmpty && !isGenericRecruitingAccountNamePlaceholder(cleanDisp)) {
+    return cleanDisp;
+  }
+  return resolveBaseRecruitingAccountDisplayName(
+    accountId: normId,
+    accountName: accountName,
+    accountLabel: accountLabel,
+    zh: zh,
+  );
+}
+
 String sourcingChannelLabel(String? channel, {bool zh = true}) => switch ((channel ?? '').toLowerCase()) {
       'recommend' => zh ? '推荐池' : 'Recommend',
       'search' => zh ? '搜索' : 'Search',
@@ -360,6 +583,10 @@ class RecruitingCandidateCard {
     required this.uid,
     required this.name,
     required this.platform,
+    this.accountId,
+    this.accountLabel,
+    this.accountName,
+    this.accountDisplayName,
     this.jobKey,
     this.jobTitle,
     this.roundId,
@@ -393,6 +620,10 @@ class RecruitingCandidateCard {
   final String uid;
   final String name;
   final String platform;
+  final String? accountId;
+  final String? accountLabel;
+  final String? accountName;
+  final String? accountDisplayName;
   final String? jobKey;
   final String? jobTitle;
   final String? roundId;
@@ -427,6 +658,10 @@ class RecruitingCandidateCard {
   final String? capturedAt;
   final String? greetedAt;
   final String? sourceEvidence;
+
+  String get normalizedAccountId => normalizeRecruitingAccountId(accountId);
+  String get accountKey => recruitingCandidateAccountKey(platform, uid, accountId);
+  bool get isDefaultAccount => isDefaultRecruitingAccountId(accountId);
 
   String get effectiveAiDecision => (aiDecision ?? decision ?? '').trim();
   bool get isUnrated => (score == null || score! <= 0) && evidence.isEmpty;
@@ -472,6 +707,10 @@ class RecruitingCandidateCard {
         uid: uid,
         name: name,
         platform: platform,
+        accountId: accountId,
+        accountLabel: accountLabel,
+        accountName: accountName,
+        accountDisplayName: accountDisplayName,
         jobKey: jobKey,
         jobTitle: jobTitle,
         roundId: roundId ?? this.roundId,
@@ -502,7 +741,18 @@ class RecruitingCandidateCard {
         sourceEvidence: sourceEvidence,
       );
 
-  static RecruitingCandidateCard? parse(Object? raw, {String? fallbackPlatform, String? fallbackBatchId, int? fallbackBatchNumber, String? fallbackJobTitle, String? fallbackRoundId}) {
+  static RecruitingCandidateCard? parse(
+    Object? raw, {
+    String? fallbackPlatform,
+    String? fallbackAccountId,
+    String? fallbackAccountLabel,
+    String? fallbackAccountName,
+    String? fallbackAccountDisplayName,
+    String? fallbackBatchId,
+    int? fallbackBatchNumber,
+    String? fallbackJobTitle,
+    String? fallbackRoundId,
+  }) {
     final m = jMap(raw);
     final uid = jStr(m['uid']).trim();
     if (uid.isEmpty) return null;
@@ -571,6 +821,10 @@ class RecruitingCandidateCard {
       uid: uid,
       name: name.isEmpty ? uid : name,
       platform: platform,
+      accountId: optStr('accountId') ?? fallbackAccountId,
+      accountLabel: optStr('accountLabel') ?? fallbackAccountLabel,
+      accountName: optStr('accountName') ?? fallbackAccountName,
+      accountDisplayName: optStr('accountDisplayName') ?? fallbackAccountDisplayName,
       jobKey: optStr('jobKey') ?? optStr('latestJobKey'),
       jobTitle: jobRaw.isNotEmpty ? jobRaw : fallbackJobTitle,
       roundId: resolvedRoundId,
@@ -611,6 +865,10 @@ class RecruitingBatch {
     required this.batchId,
     required this.batchNumber,
     required this.platform,
+    this.accountId,
+    this.accountLabel,
+    this.accountName,
+    this.accountDisplayName,
     this.jobTitle,
     this.roundId,
     this.source = 'ai_turn',
@@ -627,6 +885,10 @@ class RecruitingBatch {
   final String batchId;
   final int batchNumber;
   final String platform;
+  final String? accountId;
+  final String? accountLabel;
+  final String? accountName;
+  final String? accountDisplayName;
   final String? jobTitle;
   final String? roundId;
   final String source;
@@ -639,10 +901,16 @@ class RecruitingBatch {
   final String? activityLabel;
   final List<RecruitingCandidateCard> candidates;
 
+  String get normalizedAccountId => normalizeRecruitingAccountId(accountId);
+
   RecruitingBatch copyWith({List<RecruitingCandidateCard>? candidates}) => RecruitingBatch(
         batchId: batchId,
         batchNumber: batchNumber,
         platform: platform,
+        accountId: accountId,
+        accountLabel: accountLabel,
+        accountName: accountName,
+        accountDisplayName: accountDisplayName,
         jobTitle: jobTitle,
         roundId: roundId,
         source: source,
@@ -664,11 +932,19 @@ class RecruitingBatch {
     final batchNum = jInt(m['batchNumber']);
     final jobTitle = jStr(m['jobTitle']).trim();
     final roundId = jStr(m['roundId']).trim();
+    final accountId = jStr(m['accountId']).trim();
+    final accountLabel = jStr(m['accountLabel']).trim();
+    final accountName = jStr(m['accountName']).trim();
+    final accountDisplayName = jStr(m['accountDisplayName']).trim();
     final candidates = <RecruitingCandidateCard>[
       for (final c in jList(m['candidates']))
         ?RecruitingCandidateCard.parse(
           c,
           fallbackPlatform: platform,
+          fallbackAccountId: accountId.isEmpty ? null : accountId,
+          fallbackAccountLabel: accountLabel.isEmpty ? null : accountLabel,
+          fallbackAccountName: accountName.isEmpty ? null : accountName,
+          fallbackAccountDisplayName: accountDisplayName.isEmpty ? null : accountDisplayName,
           fallbackBatchId: batchId,
           fallbackBatchNumber: batchNum,
           fallbackJobTitle: jobTitle.isEmpty ? null : jobTitle,
@@ -679,6 +955,10 @@ class RecruitingBatch {
       batchId: batchId,
       batchNumber: batchNum,
       platform: platform,
+      accountId: accountId.isEmpty ? null : accountId,
+      accountLabel: accountLabel.isEmpty ? null : accountLabel,
+      accountName: accountName.isEmpty ? null : accountName,
+      accountDisplayName: accountDisplayName.isEmpty ? null : accountDisplayName,
       jobTitle: jobTitle.isEmpty ? null : jobTitle,
       roundId: roundId.isEmpty ? null : roundId,
       source: jStr(m['source']).isEmpty ? 'ai_turn' : jStr(m['source']),
@@ -737,6 +1017,7 @@ class RecruitingBatchesResponse {
     this.unreviewedCount = 0,
     this.jobs = const [],
     this.recommendedJobOptions = const [],
+    this.configuredAccounts = const {},
     this.zhiyuLastSyncAt,
     this.zhiyuDegradedCode,
     this.zhiyuDegradedMessage,
@@ -748,6 +1029,7 @@ class RecruitingBatchesResponse {
   final int unreviewedCount;
   final List<String> jobs;
   final List<RecommendedJobOption> recommendedJobOptions;
+  final Map<String, List<ConfiguredAccountProjection>> configuredAccounts;
   final String? zhiyuLastSyncAt;
   final String? zhiyuDegradedCode;
   final String? zhiyuDegradedMessage;
@@ -757,6 +1039,7 @@ class RecruitingBatchesResponse {
     int? unreviewedCount,
     List<String>? jobs,
     List<RecommendedJobOption>? recommendedJobOptions,
+    Map<String, List<ConfiguredAccountProjection>>? configuredAccounts,
     String? zhiyuLastSyncAt,
     String? zhiyuDegradedCode,
     String? zhiyuDegradedMessage,
@@ -768,6 +1051,7 @@ class RecruitingBatchesResponse {
         unreviewedCount: unreviewedCount ?? this.unreviewedCount,
         jobs: jobs ?? this.jobs,
         recommendedJobOptions: recommendedJobOptions ?? this.recommendedJobOptions,
+        configuredAccounts: configuredAccounts ?? this.configuredAccounts,
         zhiyuLastSyncAt: zhiyuLastSyncAt ?? this.zhiyuLastSyncAt,
         zhiyuDegradedCode: zhiyuDegradedCode ?? this.zhiyuDegradedCode,
         zhiyuDegradedMessage: zhiyuDegradedMessage ?? this.zhiyuDegradedMessage,
@@ -779,14 +1063,15 @@ class RecruitingBatchesResponse {
     final batches = <RecruitingBatch>[
       for (final b in jList(data['batches'])) ?RecruitingBatch.parse(b),
     ];
-    final seenUids = <String>{};
+    final configuredAccounts = parseConfiguredAccountsMap(data['configuredAccounts']);
+    final seenAccountKeys = <String>{};
     var computedUnreviewed = 0;
     final derivedJobs = <String>{};
     for (final b in batches) {
       if ((b.jobTitle ?? '').isNotEmpty) derivedJobs.add(b.jobTitle!);
       for (final c in b.candidates) {
         if ((c.jobTitle ?? '').isNotEmpty) derivedJobs.add(c.jobTitle!);
-        if (seenUids.add(c.uid) && c.isUnreviewed) {
+        if (seenAccountKeys.add(c.accountKey) && c.isUnreviewed) {
           computedUnreviewed++;
         }
       }
@@ -806,11 +1091,14 @@ class RecruitingBatchesResponse {
     final zhiyuDegradedMsg = jStr(zhiyuErrMap['message']).trim();
     return RecruitingBatchesResponse(
       batches: batches,
-      totalUniqueCandidates: data['totalUniqueCandidates'] is num ? (data['totalUniqueCandidates'] as num).toInt() : seenUids.length,
+      totalUniqueCandidates: data['totalUniqueCandidates'] is num
+          ? (data['totalUniqueCandidates'] as num).toInt()
+          : seenAccountKeys.length,
       totalBatchEntries: data['totalBatchEntries'] is num ? (data['totalBatchEntries'] as num).toInt() : batches.fold(0, (s, b) => s + b.candidates.length),
       unreviewedCount: unreviewed,
       jobs: jobs,
       recommendedJobOptions: effectiveRecommendedOptions,
+      configuredAccounts: configuredAccounts,
       zhiyuLastSyncAt: zhiyuLastSync.isEmpty ? null : zhiyuLastSync,
       zhiyuDegradedCode: zhiyuDegradedCode.isEmpty ? null : zhiyuDegradedCode,
       zhiyuDegradedMessage: zhiyuDegradedMsg.isEmpty ? null : zhiyuDegradedMsg,
@@ -1299,6 +1587,10 @@ class RecruitingCandidateDetail {
     final parsedCard = RecruitingCandidateCard.parse(
           mergedProfile,
           fallbackPlatform: fallback?.platform,
+          fallbackAccountId: fallback?.accountId,
+          fallbackAccountLabel: fallback?.accountLabel,
+          fallbackAccountName: fallback?.accountName,
+          fallbackAccountDisplayName: fallback?.accountDisplayName,
           fallbackBatchId: fallback?.batchId,
           fallbackBatchNumber: fallback?.batchNumber,
           fallbackJobTitle: fallback?.jobTitle,
@@ -1332,6 +1624,7 @@ class CalibrationUpdateRequest {
     this.decision,
     this.aiDecision,
     this.platform,
+    this.accountId,
     this.batchId,
   });
 
@@ -1341,6 +1634,7 @@ class CalibrationUpdateRequest {
   final String? decision;
   final String? aiDecision;
   final String? platform;
+  final String? accountId;
   final String? batchId;
 
   Map<String, Object?> toJson() => {
@@ -1349,6 +1643,7 @@ class CalibrationUpdateRequest {
         if (decision != null && decision!.isNotEmpty) 'decision': decision,
         if (aiDecision != null && aiDecision!.isNotEmpty) 'aiDecision': aiDecision,
         if (platform != null && platform!.isNotEmpty) 'platform': platform,
+        if (accountId != null && accountId!.trim().isNotEmpty) 'accountId': accountId!.trim(),
         if (batchId != null && batchId!.isNotEmpty) 'batchId': batchId,
       };
 }
@@ -1427,6 +1722,8 @@ class ZhiyuPushRequest {
     this.recommendedJobKey,
     this.reportMarkdown,
     this.account,
+    this.accountId,
+    this.accountLabel,
   });
 
   final String? roundId;
@@ -1442,6 +1739,8 @@ class ZhiyuPushRequest {
   final String? recommendedJobKey;
   final String? reportMarkdown;
   final String? account;
+  final String? accountId;
+  final String? accountLabel;
 
   Map<String, Object?> toJson() => {
         'roundId': (roundId != null && roundId!.trim().isNotEmpty) ? roundId!.trim() : null,
@@ -1469,6 +1768,8 @@ class ZhiyuPushRequest {
           'recommendedJobKey': recommendedJobKey!.trim(),
         if (reportMarkdown != null && reportMarkdown!.trim().isNotEmpty) 'reportMarkdown': reportMarkdown!.trim(),
         if (account != null && account!.trim().isNotEmpty) 'account': account!.trim(),
+        if (accountId != null && accountId!.trim().isNotEmpty) 'accountId': accountId!.trim(),
+        if (accountLabel != null && accountLabel!.trim().isNotEmpty) 'accountLabel': accountLabel!.trim(),
       };
 }
 

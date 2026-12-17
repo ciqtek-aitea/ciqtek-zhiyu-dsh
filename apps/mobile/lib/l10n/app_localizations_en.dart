@@ -4553,4 +4553,22 @@ class AppLocalizationsEn extends AppLocalizations {
   String recruitingOfflineLastSynced(String time) {
     return 'Last synced: $time';
   }
+
+  @override
+  String get recruitingAllAccounts => 'All accounts';
+
+  @override
+  String get recruitingPrimaryAccountFallback => 'Primary';
+
+  @override
+  String get recruitingAccountLoggedOut => 'Logged out';
+
+  @override
+  String recruitingAccountLoggedOutEmptyTitle(String account) {
+    return '$account is logged out';
+  }
+
+  @override
+  String get recruitingAccountLoggedOutEmptyBody =>
+      'Sign in to this account slot on your desktop DSH client to sync candidates.';
 }

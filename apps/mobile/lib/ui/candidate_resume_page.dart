@@ -56,10 +56,12 @@ class _CandidateResumePageState extends ConsumerState<CandidateResumePage> {
   late final AttachmentReaderController _readerCtrl;
   late final AppLifecycleListener _lifecycle;
   late String _uid;
+  String? _platform;
+  String? _accountId;
   late CandidateDetailMode _mode;
   bool _userToggledMode = false;
   bool _privacyCurtain = false;
-  List<String> _sessionQueueUids = const [];
+  List<String> _sessionQueueKeys = const [];
   RecruitingCandidateDetail? _detail;
   bool _loadingDetail = false;
   String? _detailError;
@@ -70,10 +72,16 @@ class _CandidateResumePageState extends ConsumerState<CandidateResumePage> {
 
   final Map<int, GlobalKey> _citeKeys = {};
 
+  String get _currentAccountKey => _platform != null && _platform!.isNotEmpty
+      ? recruitingCandidateAccountKey(_platform!, _uid, _accountId)
+      : _uid;
+
   @override
   void initState() {
     super.initState();
     _uid = widget.initialUid;
+    _platform = widget.initialCard?.platform;
+    _accountId = widget.initialCard?.accountId;
     _readerCtrl = AttachmentReaderController(
       pdfRenderer: ref.read(pdfPageRendererProvider),
     );
@@ -83,14 +91,18 @@ class _CandidateResumePageState extends ConsumerState<CandidateResumePage> {
       onPause: _showCurtainIfAttachment,
       onResume: _onAppResumed,
     );
-    // P1-1: Snapshot the active filtered candidate queue on entry so calibrating a
-    // "待校准" candidate never drops them from the Prev/Next stepper mid-review.
+    // P1-1: Snapshot the active filtered candidate queue by `platform:accountId:uid` on entry
+    // so calibrating a candidate never drops them from Prev/Next and same-uid across accounts never collide.
     final listState = ref.read(recruitingBatchesProvider);
-    final initialQueue = listState.filteredCandidates.map((c) => c.uid).toList();
-    if (initialQueue.contains(_uid)) {
-      _sessionQueueUids = initialQueue;
+    final seedCandidate = listState.findCandidate(_uid, platform: _platform, accountId: _accountId) ?? widget.initialCard;
+    if (seedCandidate != null) {
+      _platform ??= seedCandidate.platform;
+      _accountId ??= seedCandidate.accountId;
     }
-    final seedCandidate = listState.findCandidate(_uid) ?? widget.initialCard;
+    final initialQueue = listState.filteredCandidates.map((c) => c.accountKey).toList();
+    if (initialQueue.contains(_currentAccountKey)) {
+      _sessionQueueKeys = initialQueue;
+    }
     _mode = seedCandidate != null
         ? resolveDefaultMobileDetailMode(seedCandidate.attachment)
         : CandidateDetailMode.textAndAi;
@@ -156,7 +168,7 @@ class _CandidateResumePageState extends ConsumerState<CandidateResumePage> {
   }
 
   RecruitingCandidateCard _effectiveCandidate(RecruitingBatchesState listState) {
-    final fromList = listState.findCandidate(_uid);
+    final fromList = listState.findCandidate(_uid, platform: _platform, accountId: _accountId);
     final fromDetail = _detail?.candidate;
     if (fromDetail != null && fromList != null) {
       // Keep latest human calibration / push / Zhiyu screening state synced from provider.
@@ -171,7 +183,7 @@ class _CandidateResumePageState extends ConsumerState<CandidateResumePage> {
     return fromDetail ??
         fromList ??
         widget.initialCard ??
-        RecruitingCandidateCard(uid: _uid, name: _uid, platform: 'liepin');
+        RecruitingCandidateCard(uid: _uid, name: _uid, platform: _platform ?? 'liepin', accountId: _accountId);
   }
 
   Future<void> _fetchDetail(String uid, {RecruitingCandidateCard? fallback}) async {
@@ -187,7 +199,12 @@ class _CandidateResumePageState extends ConsumerState<CandidateResumePage> {
       _citeKeys.clear();
     });
     try {
-      final d = await api.getCandidateDetail(uid, platform: fallback?.platform, fallback: fallback);
+      final d = await api.getCandidateDetail(
+        uid,
+        platform: fallback?.platform ?? _platform,
+        accountId: fallback?.accountId ?? _accountId,
+        fallback: fallback,
+      );
       if (!mounted || seq != _loadSeq) return;
       final shouldUpgradeToAttachment =
           !_userToggledMode &&
@@ -222,6 +239,8 @@ class _CandidateResumePageState extends ConsumerState<CandidateResumePage> {
     final nextMode = resolveDefaultMobileDetailMode(target.attachment);
     setState(() {
       _uid = target.uid;
+      _platform = target.platform;
+      _accountId = target.accountId;
       _userToggledMode = false;
       _mode = nextMode;
     });
@@ -290,12 +309,15 @@ class _CandidateResumePageState extends ConsumerState<CandidateResumePage> {
               ? 'review'
               : (cand.effectiveAiDecision.isEmpty ? null : cand.effectiveAiDecision),
           platform: cand.platform,
+          accountId: cand.accountId,
           batchId: cand.batchId,
         ),
       );
       if (!mounted) return;
       ref.read(recruitingBatchesProvider.notifier).applyCalibration(
             uid: cand.uid,
+            platform: cand.platform,
+            accountId: cand.accountId,
             humanVerdict: 'aligned',
             calibrationNote: note,
           );
@@ -397,13 +419,13 @@ class _CandidateResumePageState extends ConsumerState<CandidateResumePage> {
     final cs = Theme.of(context).colorScheme;
     final zh = Localizations.localeOf(context).languageCode == 'zh';
     final listState = ref.watch(recruitingBatchesProvider);
-    final candidates = _sessionQueueUids.isNotEmpty
+    final candidates = _sessionQueueKeys.isNotEmpty
         ? [
-            for (final uid in _sessionQueueUids)
-              if (listState.findCandidate(uid) != null) listState.findCandidate(uid)!,
+            for (final key in _sessionQueueKeys)
+              if (listState.findCandidateByKey(key) != null) listState.findCandidateByKey(key)!,
           ]
         : listState.filteredCandidates;
-    final idx = candidates.indexWhere((c) => c.uid == _uid);
+    final idx = candidates.indexWhere((c) => c.accountKey == _currentAccountKey || (_platform == null && c.uid == _uid));
     final hasPrev = idx > 0;
     final hasNext = idx >= 0 && idx < candidates.length - 1;
     final cand = _effectiveCandidate(listState);
@@ -588,7 +610,12 @@ class _CandidateResumePageState extends ConsumerState<CandidateResumePage> {
                         padding: const EdgeInsets.fromLTRB(14, 12, 14, 28),
                         children: [
                           // Identity & Source Hero
-                          _IdentityHero(candidate: cand, zh: zh),
+                          _IdentityHero(
+                            candidate: cand,
+                            zh: zh,
+                            configuredAccounts: listState.configuredAccounts,
+                            multiAccount: listState.isPlatformMultiAccount(cand.platform),
+                          ),
                           const SizedBox(height: 12),
 
                           // Original Attachment Entry Card (switches inline for PDF/image, or opens anti-leak notice for Word)
@@ -788,21 +815,23 @@ class _StepButton extends StatelessWidget {
 }
 
 class _IdentityHero extends StatelessWidget {
-  const _IdentityHero({required this.candidate, required this.zh});
+  const _IdentityHero({
+    required this.candidate,
+    required this.zh,
+    required this.configuredAccounts,
+    required this.multiAccount,
+  });
 
   final RecruitingCandidateCard candidate;
   final bool zh;
+  final Map<String, List<ConfiguredAccountProjection>> configuredAccounts;
+  final bool multiAccount;
 
   @override
   Widget build(BuildContext context) {
     final l = AppLocalizations.of(context);
     final cs = Theme.of(context).colorScheme;
     final src = sourcingChannelLabel(candidate.sourcingChannel, zh: zh);
-    final subParts = <String>[
-      if ((candidate.jobTitle ?? '').isNotEmpty) candidate.jobTitle!,
-      platformDisplayLabel(candidate.platform, zh: zh),
-      if (src.isNotEmpty) src,
-    ];
     final directSuffix = (candidate.roundId == null || candidate.roundId!.isEmpty) ? '（${l.recruitingDirectTag}）' : '';
 
     return Column(
@@ -827,10 +856,39 @@ class _IdentityHero extends StatelessWidget {
             RecruitingStatusBadge(candidate: candidate),
           ],
         ),
-        const SizedBox(height: 5),
-        Text(
-          '${subParts.join(' · ')}$directSuffix',
-          style: TextStyle(fontSize: 13, color: cs.onSurfaceVariant),
+        const SizedBox(height: 6),
+        Wrap(
+          spacing: 6,
+          runSpacing: 4,
+          crossAxisAlignment: WrapCrossAlignment.center,
+          children: [
+            if ((candidate.jobTitle ?? '').isNotEmpty)
+              Text(
+                candidate.jobTitle!,
+                style: TextStyle(fontSize: 13, color: cs.onSurfaceVariant),
+              ),
+            MobileAccountBadge(
+              key: const Key('detail_account_badge'),
+              platform: candidate.platform,
+              accountId: candidate.accountId,
+              accountLabel: candidate.accountLabel,
+              accountName: candidate.accountName,
+              accountDisplayName: candidate.accountDisplayName,
+              configuredAccounts: configuredAccounts,
+              multiAccount: multiAccount,
+              zh: zh,
+            ),
+            if (src.isNotEmpty)
+              Text(
+                '· $src',
+                style: TextStyle(fontSize: 12.5, color: cs.onSurfaceVariant),
+              ),
+            if (directSuffix.isNotEmpty)
+              Text(
+                directSuffix,
+                style: TextStyle(fontSize: 12.5, color: cs.onSurfaceVariant),
+              ),
+          ],
         ),
         if (candidate.calibrationNote.isNotEmpty) ...[
           const SizedBox(height: 7),

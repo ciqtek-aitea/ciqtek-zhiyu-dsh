@@ -7609,6 +7609,36 @@ abstract class AppLocalizations {
   /// In en, this message translates to:
   /// **'Last synced: {time}'**
   String recruitingOfflineLastSynced(String time);
+
+  /// No description provided for @recruitingAllAccounts.
+  ///
+  /// In en, this message translates to:
+  /// **'All accounts'**
+  String get recruitingAllAccounts;
+
+  /// No description provided for @recruitingPrimaryAccountFallback.
+  ///
+  /// In en, this message translates to:
+  /// **'Primary'**
+  String get recruitingPrimaryAccountFallback;
+
+  /// No description provided for @recruitingAccountLoggedOut.
+  ///
+  /// In en, this message translates to:
+  /// **'Logged out'**
+  String get recruitingAccountLoggedOut;
+
+  /// No description provided for @recruitingAccountLoggedOutEmptyTitle.
+  ///
+  /// In en, this message translates to:
+  /// **'{account} is logged out'**
+  String recruitingAccountLoggedOutEmptyTitle(String account);
+
+  /// No description provided for @recruitingAccountLoggedOutEmptyBody.
+  ///
+  /// In en, this message translates to:
+  /// **'Sign in to this account slot on your desktop DSH client to sync candidates.'**
+  String get recruitingAccountLoggedOutEmptyBody;
 }
 
 class _AppLocalizationsDelegate

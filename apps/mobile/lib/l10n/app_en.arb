@@ -3099,5 +3099,17 @@
         "type": "String"
       }
     }
-  }
+  },
+  "recruitingAllAccounts": "All accounts",
+  "recruitingPrimaryAccountFallback": "Primary",
+  "recruitingAccountLoggedOut": "Logged out",
+  "recruitingAccountLoggedOutEmptyTitle": "{account} is logged out",
+  "@recruitingAccountLoggedOutEmptyTitle": {
+    "placeholders": {
+      "account": {
+        "type": "String"
+      }
+    }
+  },
+  "recruitingAccountLoggedOutEmptyBody": "Sign in to this account slot on your desktop DSH client to sync candidates."
 }

@@ -4292,4 +4292,22 @@ class AppLocalizationsZh extends AppLocalizations {
   String recruitingOfflineLastSynced(String time) {
     return '上次同步：$time';
   }
+
+  @override
+  String get recruitingAllAccounts => '全部账号';
+
+  @override
+  String get recruitingPrimaryAccountFallback => '主账号';
+
+  @override
+  String get recruitingAccountLoggedOut => '未登录';
+
+  @override
+  String recruitingAccountLoggedOutEmptyTitle(String account) {
+    return '$account 尚未登录';
+  }
+
+  @override
+  String get recruitingAccountLoggedOutEmptyBody =>
+      '该账号槽位当前未登录，请前往电脑端知遇 DSH 对应平台页签完成扫码登录后再同步简历。';
 }

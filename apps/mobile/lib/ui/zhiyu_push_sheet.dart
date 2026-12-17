@@ -285,6 +285,8 @@ class _ZhiyuPushSheetState extends ConsumerState<ZhiyuPushSheet> {
           recommendedJobTitle: crossJob ? cleanRecJob : null,
           recommendedJobKey: crossJob ? resolvedRecKey : null,
           reportMarkdown: _noteCtrl.text.trim(),
+          accountId: cand.accountId,
+          accountLabel: cand.accountLabel,
         ),
       );
       if (!mounted) return;
@@ -292,6 +294,8 @@ class _ZhiyuPushSheetState extends ConsumerState<ZhiyuPushSheet> {
       if (result.isUnknownLocked) {
         ref.read(recruitingBatchesProvider.notifier).applyPushState(
               uid: cand.uid,
+              platform: cand.platform,
+              accountId: cand.accountId,
               pushState: CandidatePushStateInfo(
                 status: 'unknown',
                 requestId: _requestId,
@@ -309,6 +313,8 @@ class _ZhiyuPushSheetState extends ConsumerState<ZhiyuPushSheet> {
       // Strategy 2 invariant: ONLY update pushState; NEVER touch humanVerdict or calibrationNote!
       ref.read(recruitingBatchesProvider.notifier).applyPushState(
             uid: cand.uid,
+            platform: cand.platform,
+            accountId: cand.accountId,
             pushState: CandidatePushStateInfo(
               status: 'succeeded',
               requestId: result.requestId,
@@ -332,6 +338,8 @@ class _ZhiyuPushSheetState extends ConsumerState<ZhiyuPushSheet> {
       if (e.kind == RecruitingErrorKind.pushUnknownLocked || e.exitCode == 4) {
         ref.read(recruitingBatchesProvider.notifier).applyPushState(
               uid: cand.uid,
+              platform: cand.platform,
+              accountId: cand.accountId,
               pushState: CandidatePushStateInfo(
                 status: 'unknown',
                 requestId: _requestId,
