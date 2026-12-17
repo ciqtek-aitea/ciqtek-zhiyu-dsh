@@ -465,8 +465,12 @@ for (const sp of preset.specialists) {
     };
     parkedDoc.bots[sp.handle] = {
       platform,
+      accountId: 'default',
+      slotKey: `${platform}:default`,
+      handle: sp.handle,
       parkedAt: parkedEntry?.parkedAt ?? syncNowIso,
       reason: 'disabledPlatforms',
+      reasons: ['disabledPlatforms'],
       record: updatedParkedRecord,
     };
     parkedDirty = true;
@@ -504,7 +508,7 @@ for (const sp of preset.specialists) {
 
 if (parkedDirty) {
   writePrivateJsonAtomic(parkedBotsPath, {
-    schemaVersion: 1,
+    schemaVersion: 2,
     updatedAt: syncNowIso,
     bots: parkedDoc.bots,
   });

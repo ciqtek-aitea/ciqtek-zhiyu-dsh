@@ -1667,7 +1667,7 @@ describe('EmbeddedRecruitingSuiteOverlay & 6-tab keep-alive / URL memory / Home 
       await flushMicrotasks()
       await new Promise((resolve) => setTimeout(resolve, 160))
     })
-    expect(deleteChannelAccount).toHaveBeenCalledWith('boss', 'slot-2')
+    expect(deleteChannelAccount).toHaveBeenCalledWith('boss', 'slot-2', { botAction: 'park' })
     expect(clearPartition).toHaveBeenCalledWith('persist:dsh-recruit-boss-slot-2')
   })
 

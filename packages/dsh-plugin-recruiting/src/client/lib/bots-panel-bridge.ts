@@ -223,12 +223,58 @@ export function findPrimaryBotRow(rail: ParentNode | null | undefined): HTMLButt
     rail.querySelectorAll<HTMLButtonElement>('button.dshb-row:not(.dshb-navtile)')
   )
   if (buttons.length === 0) return null
-  const zp = buttons.find((b) => (b.textContent ?? '').includes('@zp'))
+  const zp = findBotRowByHandle(rail, 'zp')
   if (zp) return zp
   const dispatcher = buttons.find((b) =>
     Boolean(b.querySelector('[title*="调度"], [title*="Dispatcher"], [title*="总控"]'))
   )
   return dispatcher ?? buttons[0] ?? null
+}
+
+/**
+ * Finds a specific bot row by exact normalized `@handle` inside BotsPanel's rail.
+ * Uses exact `.dshb-mono` token matching first and boundary regex fallback so `@boss`
+ * NEVER falsely matches `@boss-limin` or `@boss-2`.
+ */
+export function findBotRowByHandle(
+  rail: ParentNode | null | undefined,
+  rawHandle: string | null | undefined
+): HTMLButtonElement | null {
+  if (!rail || typeof rail.querySelectorAll !== 'function' || !rawHandle) return null
+  const cleanHandle = rawHandle.trim().replace(/^@+/, '').toLowerCase()
+  if (!cleanHandle) return null
+  const exactToken = `@${cleanHandle}`
+  const buttons = Array.from(
+    rail.querySelectorAll<HTMLButtonElement>('button.dshb-row:not(.dshb-navtile)')
+  )
+  if (buttons.length === 0) return null
+
+  // 1. Prefer exact `.dshb-mono` handle element match
+  for (const btn of buttons) {
+    if (typeof btn.querySelectorAll !== 'function') continue
+    const monos = Array.from(btn.querySelectorAll<HTMLElement>('.dshb-mono'))
+    for (const m of monos) {
+      if ((m.textContent ?? '').trim().toLowerCase() === exactToken) {
+        return btn
+      }
+    }
+  }
+
+  // 2. Fallback: exact boundary match in button textContent (prevents `@boss` hitting `@boss-limin`)
+  const escaped = cleanHandle.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+  const boundaryRe = new RegExp(`(?:^|[\\s·(（])${escaped}(?=$|[\\s·)）])`, 'i')
+  const atBoundaryRe = new RegExp(`(?:^|[\\s·(（])@${escaped}(?=$|[\\s·)）])`, 'i')
+  for (const btn of buttons) {
+    const text = (btn.textContent ?? '').trim()
+    if (atBoundaryRe.test(text)) return btn
+  }
+  for (const btn of buttons) {
+    const attrHandle = (btn.getAttribute('data-bot-handle') ?? '').trim().replace(/^@+/, '').toLowerCase()
+    if (attrHandle && attrHandle === cleanHandle) return btn
+    const title = (btn.getAttribute('title') ?? '').trim()
+    if (title && (atBoundaryRe.test(title) || boundaryRe.test(title))) return btn
+  }
+  return null
 }
 
 /**
@@ -935,6 +981,7 @@ export function EmbeddedRecruitingSuiteOverlay({
   subscribe,
   onOpenZhiyuBatch,
   onFocusAiChat,
+  onOpenBotChat,
   onZhiyuAuthChanged,
   onChannelStatusChanged,
   onBeisenStatusChanged,
@@ -945,6 +992,7 @@ export function EmbeddedRecruitingSuiteOverlay({
   subscribe: (listener: (state: OverlayViewState) => void) => () => void
   onOpenZhiyuBatch: (batchId: string) => void
   onFocusAiChat: (prefillText?: string) => void
+  onOpenBotChat?: (handle: string, prefillText?: string) => void
   onZhiyuAuthChanged: (authenticated: boolean) => void
   onChannelStatusChanged?: (status: ChannelSessionStatus) => void
   onBeisenStatusChanged: (payload: BeisenStatusSsePayload) => void
@@ -1048,7 +1096,8 @@ export function EmbeddedRecruitingSuiteOverlay({
             browserBridge,
             isActive: active === platform,
             singlePlatform: platform,
-            onChannelStatusChanged
+            onChannelStatusChanged,
+            onOpenBotChat
           })
         )
     ),
@@ -2781,6 +2830,48 @@ export function installBotsPanelCalibrationBridge(
     window.setTimeout(tryFocus, 120)
   }
 
+  const handleOpenBotChat = (handle: string, prefillText?: string) => {
+    setActiveView('none')
+    const cleanHandle = handle.trim().replace(/^@+/, '').toLowerCase()
+    if (!cleanHandle) return
+
+    const focusAfterClick = () => {
+      if (disposed || !mountedContentPane || !prefillText) return
+      window.setTimeout(() => {
+        if (!disposed && mountedContentPane) {
+          prefillBotsComposer(mountedContentPane, prefillText)
+        }
+      }, 120)
+    }
+
+    const immediate = findBotRowByHandle(mountedRail, cleanHandle)
+    if (immediate) {
+      immediate.click()
+      focusAfterClick()
+      return
+    }
+
+    // Newly hot-created bot may still be committing into BotsPanel's rail: poke state & retry up to 600ms
+    if (fetchFn) {
+      void fetchFn('/__dsh_bots/state', { headers: { Accept: 'application/json' } }).catch(() => undefined)
+    }
+    let attempts = 0
+    const retry = () => {
+      if (disposed) return
+      const found = findBotRowByHandle(mountedRail, cleanHandle)
+      if (found) {
+        found.click()
+        focusAfterClick()
+        return
+      }
+      attempts += 1
+      if (attempts < 10) {
+        window.setTimeout(retry, 60)
+      }
+    }
+    window.setTimeout(retry, 60)
+  }
+
   const unmountFromPanel = () => {
     applyEmbeddedFullWidthToPanel(mountedPanel, mountedRail, false)
     if (getEmbeddedFullWidth()) {
@@ -3196,6 +3287,7 @@ export function installBotsPanelCalibrationBridge(
           options.onOpenZhiyuBatch(batchId)
         },
         onFocusAiChat: handleReturnToBotChat,
+        onOpenBotChat: handleOpenBotChat,
         onZhiyuAuthChanged: (authenticated) => {
           zhiyuAuthenticated = authenticated
           renderBadgeAndDots()

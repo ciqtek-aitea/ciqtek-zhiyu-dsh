@@ -73,6 +73,7 @@ describe('DSH Cordis Host & Client Adapter', () => {
     const specs = buildRecruitingDshToolSpecs(host, fallbackTools.ToolArgsError)
     expect(specs.map((s) => s.name)).toEqual([
       'recruit_channel_accounts',
+      'recruit_account_bot_provision',
       'recruit_liepin_whoami',
       'recruit_liepin_jobs',
       'recruit_liepin_quota',

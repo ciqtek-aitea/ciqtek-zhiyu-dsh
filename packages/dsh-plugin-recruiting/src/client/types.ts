@@ -1,4 +1,5 @@
 import type {
+  AccountSlotBotSummary,
   BeisenDualStatusResponse,
   BeisenPersonalWebStatus,
   BeisenPhoneApplicantsPreflightResponse,
@@ -26,6 +27,7 @@ import type {
   CaptureBatchListResponse,
   ChannelAccountSlotStatusView,
   ChannelAccountsListResponse,
+  ChannelSlotKey,
   ChannelDescriptor,
   ChannelReconcileStaleLockResult,
   ChannelSessionStatus,
@@ -275,8 +277,19 @@ export interface RecruitingApiClient {
   listChannelAccounts?: () => Promise<ChannelAccountsListResponse>
   createChannelAccount?: (
     platform: PlatformId,
-    payload?: { label?: string; accountId?: string }
-  ) => Promise<ChannelAccountSlotStatusView>
+    payload?: { label?: string; accountId?: string; autoCreateBot?: boolean }
+  ) => Promise<
+    ChannelAccountSlotStatusView & {
+      botProvision?: {
+        attempted: boolean
+        ok: boolean
+        action?: 'created' | 'restored' | 'existing'
+        bot?: AccountSlotBotSummary | null
+        errorCode?: string
+        errorMessage?: string
+      }
+    }
+  >
   updateChannelAccount?: (
     platform: PlatformId,
     accountId: string,
@@ -284,11 +297,40 @@ export interface RecruitingApiClient {
   ) => Promise<ChannelAccountSlotStatusView>
   deleteChannelAccount?: (
     platform: PlatformId,
-    accountId: string
+    accountId: string,
+    options?: { botAction?: 'park' | 'delete' }
   ) => Promise<{
     removed: ResolvedChannelAccountSlot
     partition: string
     remainingCount: number
+    botCleanup?: { action: 'park' | 'delete' | 'none'; handle?: string; botId?: string }
+  }>
+  provisionChannelAccountBot?: (
+    platform: PlatformId,
+    accountId: string,
+    options?: { forceRestore?: boolean }
+  ) => Promise<{
+    action: 'created' | 'restored' | 'existing'
+    bot: AccountSlotBotSummary
+    liveRefreshed?: boolean
+    slot?: ChannelAccountSlotStatusView
+  }>
+  provisionAllChannelAccountBots?: (
+    platform: PlatformId
+  ) => Promise<{
+    ok: boolean
+    platform: PlatformId
+    created: Array<{ slotKey: ChannelSlotKey; bot: AccountSlotBotSummary }>
+    restored: Array<{ slotKey: ChannelSlotKey; bot: AccountSlotBotSummary }>
+    existing: Array<{ slotKey: ChannelSlotKey; bot: AccountSlotBotSummary }>
+    failed: Array<{
+      platform: PlatformId
+      accountId: string
+      slotKey: ChannelSlotKey
+      errorCode: string
+      errorMessage: string
+    }>
+    slots: ChannelAccountSlotStatusView[]
   }>
   syncChannelSnapshot: (
     platform: PlatformId,
@@ -726,15 +768,35 @@ export function createFetchRecruitingApiClient(
         fetchImpl,
         `${prefix}/api/recruiting/channels/accounts`
       ),
-    createChannelAccount: (platform, payload = {}) =>
-      fetchJsonEnvelope<ChannelAccountSlotStatusView>(
-        fetchImpl,
+    createChannelAccount: async (platform, payload = {}) => {
+      const res = await fetchImpl(
         `${prefix}/api/recruiting/channels/${encodeURIComponent(platform)}/accounts`,
         {
           method: 'POST',
+          headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
           body: JSON.stringify(payload)
         }
-      ),
+      )
+      const json = (await res.json().catch(() => ({}))) as {
+        ok?: boolean
+        data?: ChannelAccountSlotStatusView
+        slot?: ChannelAccountSlotStatusView
+        botProvision?: {
+          attempted: boolean
+          ok: boolean
+          action?: 'created' | 'restored' | 'existing'
+          bot?: AccountSlotBotSummary | null
+          errorCode?: string
+          errorMessage?: string
+        }
+        error?: { message?: string }
+      }
+      if (!res.ok || json.ok === false) {
+        throw new Error(json.error?.message || `HTTP ${res.status}`)
+      }
+      const view = (json.data ?? json.slot) as ChannelAccountSlotStatusView
+      return json.botProvision ? { ...view, botProvision: json.botProvision } : view
+    },
     updateChannelAccount: (platform, accountId, payload) =>
       fetchJsonEnvelope<ChannelAccountSlotStatusView>(
         fetchImpl,
@@ -744,16 +806,56 @@ export function createFetchRecruitingApiClient(
           body: JSON.stringify(payload)
         }
       ),
-    deleteChannelAccount: (platform, accountId) =>
-      fetchJsonEnvelope<{
+    deleteChannelAccount: (platform, accountId, options) => {
+      const qs = options?.botAction ? `?botAction=${encodeURIComponent(options.botAction)}` : ''
+      return fetchJsonEnvelope<{
         removed: ResolvedChannelAccountSlot
         partition: string
         remainingCount: number
+        botCleanup?: { action: 'park' | 'delete' | 'none'; handle?: string; botId?: string }
       }>(
         fetchImpl,
-        `${prefix}/api/recruiting/channels/${encodeURIComponent(platform)}/accounts/${encodeURIComponent(accountId)}`,
+        `${prefix}/api/recruiting/channels/${encodeURIComponent(platform)}/accounts/${encodeURIComponent(accountId)}${qs}`,
         {
           method: 'DELETE'
+        }
+      )
+    },
+    provisionChannelAccountBot: (platform, accountId, options = {}) =>
+      fetchJsonEnvelope<{
+        action: 'created' | 'restored' | 'existing'
+        bot: AccountSlotBotSummary
+        liveRefreshed?: boolean
+        slot?: ChannelAccountSlotStatusView
+      }>(
+        fetchImpl,
+        `${prefix}/api/recruiting/channels/${encodeURIComponent(platform)}/accounts/${encodeURIComponent(accountId)}/bot`,
+        {
+          method: 'POST',
+          body: JSON.stringify(options)
+        }
+      ),
+    provisionAllChannelAccountBots: (platform) =>
+      fetchJsonEnvelope<{
+        ok: boolean
+        platform: PlatformId
+        created: Array<{ slotKey: ChannelSlotKey; bot: AccountSlotBotSummary }>
+        restored: Array<{ slotKey: ChannelSlotKey; bot: AccountSlotBotSummary }>
+        existing: Array<{ slotKey: ChannelSlotKey; bot: AccountSlotBotSummary }>
+        failed: Array<{
+          platform: PlatformId
+          accountId: string
+          slotKey: ChannelSlotKey
+          errorCode: string
+          errorMessage: string
+        }>
+        slots: ChannelAccountSlotStatusView[]
+      }>(
+        fetchImpl,
+        `${prefix}/api/recruiting/channels/${encodeURIComponent(platform)}/accounts/provision-bots`,
+        {
+          method: 'POST',
+          body: JSON.stringify({})
         }
       ),
     syncChannelSnapshot: (platform, snapshot, accountId, options) => {

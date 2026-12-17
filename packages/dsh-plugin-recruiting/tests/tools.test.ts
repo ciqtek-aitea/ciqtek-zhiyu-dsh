@@ -88,6 +88,7 @@ describe('DSH Recruiting Tools (10 standard read-only/save tools)', () => {
       'recruit_job_prompt_get',
       'recruit_liepin_cursors',
       'recruit_channel_accounts',
+      'recruit_account_bot_provision',
       'recruit_channel_whoami',
       'recruit_channel_jobs',
       'recruit_channel_quota',

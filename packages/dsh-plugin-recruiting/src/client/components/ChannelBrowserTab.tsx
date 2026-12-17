@@ -23,8 +23,10 @@ import {
   formatPlatformDisabledMessage,
   makeChannelSlotKey,
   normalizeDisabledPlatforms,
-  PLATFORM_DISPLAY_LABELS
+  PLATFORM_DISPLAY_LABELS,
+  PLATFORM_TO_BOT_HANDLE
 } from '../../shared/channels.js'
+import { previewDedicatedBotIdentity } from '../../shared/pinyin-slug.js'
 import {
   DEFAULT_ACCOUNT_SLOT_ID,
   MAX_CHANNEL_ACCOUNT_SLOTS,
@@ -139,7 +141,22 @@ export interface ChannelBrowserTabProps {
   /** Optional initial disabled platforms (hydrated from host `/channels` on mount as well). */
   initialDisabledPlatforms?: readonly PlatformId[]
   onChannelStatusChanged?: (status: ChannelSessionStatus) => void
+  /** Opens a specific dedicated Bot chat in the left Bots rail (e.g. `@boss`, `@boss-limin`). */
+  onOpenBotChat?: (handle: string, prefillText?: string) => void
   headerAction?: ReactNode
+}
+
+function getPlatformSemanticCssVars(platform: PlatformId): {
+  fg: string
+  bg: string
+  border: string
+} {
+  const tokenKey = platform === '51job' ? '51job' : platform
+  return {
+    fg: `var(--plat-${tokenKey}-fg)`,
+    bg: `var(--plat-${tokenKey}-bg)`,
+    border: `var(--plat-${tokenKey}-border)`
+  }
 }
 
 interface ChannelPaneActions {
@@ -650,6 +667,7 @@ export function ChannelBrowserTab({
   singlePlatform,
   initialDisabledPlatforms,
   onChannelStatusChanged,
+  onOpenBotChat,
   headerAction
 }: ChannelBrowserTabProps) {
   const [selectedPlatform, setSelectedPlatform] = useState<PlatformId>(
@@ -716,15 +734,31 @@ export function ChannelBrowserTab({
   }, [activePlatform])
   const [nowMs, setNowMs] = useState(() => Date.now())
 
-  // Lightweight inline slot CRUD states
+  // Lightweight inline slot CRUD & dedicated bot provisioning states
   const [addingAccount, setAddingAccount] = useState(false)
   const [newAccountLabel, setNewAccountLabel] = useState('')
+  const [autoCreateBotOnAdd, setAutoCreateBotOnAdd] = useState(true)
   const [slotMutating, setSlotMutating] = useState(false)
   const [renamingSlotKey, setRenamingSlotKey] = useState<ChannelSlotKey | null>(null)
   const [renameDraft, setRenameDraft] = useState('')
   const [confirmRemoveSlot, setConfirmRemoveSlot] = useState<ChannelAccountSlotStatusView | null>(
     null
   )
+  const [hardDeleteBotOnRemove, setHardDeleteBotOnRemove] = useState(false)
+  const [provisioningSlotKeys, setProvisioningSlotKeys] = useState<ReadonlySet<ChannelSlotKey>>(
+    () => new Set<ChannelSlotKey>()
+  )
+  const [batchProvisioning, setBatchProvisioning] = useState(false)
+  const [provisionErrorBySlot, setProvisionErrorBySlot] = useState<
+    Partial<Record<ChannelSlotKey, string>>
+  >({})
+  const [provisionErrorBanner, setProvisionErrorBanner] = useState<{
+    slotKey?: ChannelSlotKey
+    accountId?: string
+    displayName?: string
+    message: string
+  } | null>(null)
+  const addPopoverRef = useRef<HTMLDivElement | null>(null)
 
   const leasesRef = useRef<Partial<Record<ChannelSlotKey, string>>>({})
   const paneActionsRef = useRef<Partial<Record<ChannelSlotKey, ChannelPaneActions>>>({})
@@ -733,6 +767,28 @@ export function ChannelBrowserTab({
   const isActiveRef = useRef(isActive)
   const wasActiveRef = useRef(isActive)
   const onChannelStatusChangedRef = useRef(onChannelStatusChanged)
+
+  useEffect(() => {
+    if (!addingAccount) return
+    const onPointerDown = (ev: MouseEvent) => {
+      if (addPopoverRef.current && !addPopoverRef.current.contains(ev.target as Node)) {
+        setAddingAccount(false)
+        setNewAccountLabel('')
+      }
+    }
+    const onKeyDown = (ev: KeyboardEvent) => {
+      if (ev.key === 'Escape') {
+        setAddingAccount(false)
+        setNewAccountLabel('')
+      }
+    }
+    document.addEventListener('mousedown', onPointerDown)
+    document.addEventListener('keydown', onKeyDown)
+    return () => {
+      document.removeEventListener('mousedown', onPointerDown)
+      document.removeEventListener('keydown', onKeyDown)
+    }
+  }, [addingAccount])
 
   useEffect(() => {
     isActiveRef.current = isActive
@@ -1309,17 +1365,102 @@ export function ChannelBrowserTab({
     if (!apiClient.createChannelAccount || slotMutating) return
     setSlotMutating(true)
     setActionError(null)
+    setProvisionErrorBanner(null)
     try {
       const label = newAccountLabel.trim() || undefined
-      const created = await apiClient.createChannelAccount(activePlatform, label ? { label } : {})
+      const created = await apiClient.createChannelAccount(activePlatform, {
+        ...(label ? { label } : {}),
+        autoCreateBot: autoCreateBotOnAdd
+      })
       setAddingAccount(false)
       setNewAccountLabel('')
+      setAutoCreateBotOnAdd(true)
       await refreshChannels()
       setSelectedAccountByPlatform((prev) => ({ ...prev, [activePlatform]: created.accountId }))
+      if (autoCreateBotOnAdd && created.botProvision && !created.botProvision.ok) {
+        const msg = created.botProvision.errorMessage || '专属 Bot 热创建失败，请重试'
+        setProvisionErrorBySlot((prev) => ({ ...prev, [created.slotKey]: msg }))
+        setProvisionErrorBanner({
+          slotKey: created.slotKey,
+          accountId: created.accountId,
+          displayName: created.label || created.accountId,
+          message: msg
+        })
+      }
     } catch (err) {
       setActionError((err as Error).message || '添加账号槽位失败')
     } finally {
       setSlotMutating(false)
+    }
+  }
+
+  const handleProvisionSingleBot = async (slot: ChannelAccountSlotStatusView) => {
+    if (!apiClient.provisionChannelAccountBot || provisioningSlotKeys.has(slot.slotKey)) return
+    setProvisioningSlotKeys((prev) => {
+      const next = new Set(prev)
+      next.add(slot.slotKey)
+      return next
+    })
+    setProvisionErrorBySlot((prev) => {
+      if (!prev[slot.slotKey]) return prev
+      const next = { ...prev }
+      delete next[slot.slotKey]
+      return next
+    })
+    setProvisionErrorBanner((prev) => (prev?.slotKey === slot.slotKey ? null : prev))
+    try {
+      await apiClient.provisionChannelAccountBot(slot.platform, slot.accountId)
+      await refreshChannels()
+    } catch (err) {
+      const msg = (err as Error).message || '创建专属 Bot 失败，请重试'
+      setProvisionErrorBySlot((prev) => ({ ...prev, [slot.slotKey]: msg }))
+      setProvisionErrorBanner({
+        slotKey: slot.slotKey,
+        accountId: slot.accountId,
+        displayName: resolveSlotDisplayName(slot, slotStatusMap[slot.slotKey]),
+        message: msg
+      })
+    } finally {
+      setProvisioningSlotKeys((prev) => {
+        if (!prev.has(slot.slotKey)) return prev
+        const next = new Set(prev)
+        next.delete(slot.slotKey)
+        return next
+      })
+    }
+  }
+
+  const handleProvisionAllSecondaryBots = async () => {
+    if (!apiClient.provisionAllChannelAccountBots || batchProvisioning) return
+    setBatchProvisioning(true)
+    setProvisionErrorBanner(null)
+    try {
+      const res = await apiClient.provisionAllChannelAccountBots(activePlatform)
+      await refreshChannels()
+      if (res.failed && res.failed.length > 0) {
+        const first = res.failed[0]!
+        setProvisionErrorBySlot((prev) => {
+          const next = { ...prev }
+          for (const f of res.failed) {
+            next[f.slotKey] = f.errorMessage
+          }
+          return next
+        })
+        setProvisionErrorBanner({
+          slotKey: first.slotKey,
+          accountId: first.accountId,
+          displayName: first.accountId,
+          message: `部分副号创建专属 Bot 失败（${res.failed.length} 个）：${first.errorMessage}`
+        })
+      } else {
+        setProvisionErrorBySlot({})
+      }
+    } catch (err) {
+      setProvisionErrorBanner({
+        message: (err as Error).message || '批量补建专属 Bot 失败，请重试'
+      })
+    } finally {
+      setBatchProvisioning(false)
     }
   }
 
@@ -1363,8 +1504,11 @@ export function ChannelBrowserTab({
     setSlotMutating(true)
     setActionError(null)
     try {
-      const res = await apiClient.deleteChannelAccount(target.platform, target.accountId)
+      const res = await apiClient.deleteChannelAccount(target.platform, target.accountId, {
+        botAction: hardDeleteBotOnRemove ? 'delete' : 'park'
+      })
       setConfirmRemoveSlot(null)
+      setHardDeleteBotOnRemove(false)
       setSelectedAccountByPlatform((prev) => ({
         ...prev,
         [target.platform]: DEFAULT_ACCOUNT_SLOT_ID
@@ -1386,6 +1530,7 @@ export function ChannelBrowserTab({
     } catch (err) {
       setActionError((err as Error).message || '移除账号槽位失败')
       setConfirmRemoveSlot(null)
+      setHardDeleteBotOnRemove(false)
     } finally {
       setSlotMutating(false)
     }
@@ -1951,232 +2096,554 @@ export function ChannelBrowserTab({
         </div>
       </div>
 
-      {/* Compact 34px Multi-Account Switcher Strip (high contrast in both light & dark themes) */}
-      <div
-        data-testid={`${activePlatform}-account-switcher`}
-        className="flex min-h-[34px] shrink-0 flex-wrap items-center justify-between gap-1.5 border-b border-border-default bg-bg-canvas px-2.5 py-1 text-[11.5px]"
-      >
-        <div className="flex flex-wrap items-center gap-1">
-          {activePlatformSlots.map((slot) => {
-            const isSelectedSlot = slot.accountId === activeAccountId
-            const st = slotStatusMap[slot.slotKey] ?? slot.status
-            const displayName = resolveSlotDisplayName(slot, st)
-            const locked = isSlotLocked(st)
-            const isVerifiedOnline =
-              st.state === 'human_gui' &&
-              (Boolean(st.accountName?.trim()) ||
-                Boolean(st.accountId?.trim()) ||
-                st.protocolAllowed === true)
-            const dotClass = locked
-              ? 'animate-pulse bg-accent-ai'
-              : st.state === 'intervention_required'
-                ? 'bg-status-warning'
-                : isVerifiedOnline
-                  ? 'bg-status-success'
-                  : 'bg-text-muted/60'
-            const isRenaming = renamingSlotKey === slot.slotKey
+      {/* Compact 34px Multi-Account Switcher Strip (1:1 Item #380 Gemini Spec — 0px WebView push) */}
+      {(() => {
+        const platformTone = getPlatformSemanticCssVars(activePlatform)
+        const canProvisionBots = Boolean(apiClient.provisionChannelAccountBot)
+        const unboundSecondarySlots = hasMultipleSlotsOnActivePlatform
+          ? activePlatformSlots.filter(
+              (s) => s.accountId !== DEFAULT_ACCOUNT_SLOT_ID && s.bot?.status !== 'bound'
+            )
+          : []
+        const occupiedHandlesForPreview = new Set<string>(
+          activePlatformSlots
+            .map((s) => s.bot?.handle)
+            .filter((h): h is string => Boolean(h))
+        )
+        const existingNamesForPreview = new Set<string>(
+          activePlatformSlots
+            .map((s) => s.bot?.name)
+            .filter((n): n is string => Boolean(n))
+        )
+        const nextAddPreview = previewDedicatedBotIdentity({
+          platform: activePlatform,
+          nextOrdinal: activePlatformSlots.length + 1,
+          label: newAccountLabel,
+          occupiedHandles: occupiedHandlesForPreview,
+          existingDisplayNames: existingNamesForPreview
+        })
+        const isAtSlotLimit = activePlatformSlots.length >= MAX_CHANNEL_ACCOUNT_SLOTS
 
-            if (isRenaming) {
-              return (
-                <div
-                  key={slot.slotKey}
-                  className="inline-flex h-[24px] items-center gap-1 rounded-md border border-accent-ai bg-bg-subtle px-1.5"
-                >
-                  <input
-                    type="text"
-                    autoFocus
-                    maxLength={40}
-                    value={renameDraft}
-                    onChange={(e) => setRenameDraft(e.target.value)}
-                    onKeyDown={(e) => {
-                      if (e.key === 'Enter') void handleRenameSlot(slot)
-                      if (e.key === 'Escape') setRenamingSlotKey(null)
-                    }}
-                    placeholder="账号备注名"
-                    data-testid={`rename-account-input-${slot.slotKey}`}
-                    className="w-[104px] bg-transparent text-[11px] text-text-primary focus:outline-none"
-                  />
-                  <button
-                    type="button"
-                    disabled={slotMutating}
-                    onClick={() => void handleRenameSlot(slot)}
-                    title="保存备注名"
-                    className="text-status-success hover:opacity-80"
-                  >
-                    <Check className="h-3 w-3" />
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setRenamingSlotKey(null)}
-                    title="取消"
-                    className="text-text-muted hover:text-text-primary"
-                  >
-                    <X className="h-3 w-3" />
-                  </button>
-                </div>
-              )
-            }
+        return (
+          <div
+            data-testid={`${activePlatform}-account-switcher`}
+            className="relative z-30 flex min-h-[34px] shrink-0 flex-wrap items-center justify-between gap-1.5 border-b border-border-default bg-bg-canvas px-2.5 py-1 text-[11.5px]"
+          >
+            <div className="flex flex-wrap items-center gap-1.5">
+              {activePlatformSlots.map((slot) => {
+                const isSelectedSlot = slot.accountId === activeAccountId
+                const isPrimarySlot = slot.accountId === DEFAULT_ACCOUNT_SLOT_ID
+                const st = slotStatusMap[slot.slotKey] ?? slot.status
+                const displayName = resolveSlotDisplayName(slot, st)
+                const locked = isSlotLocked(st)
+                const isRiskPaused = st.state === 'intervention_required'
+                const isVerifiedOnline =
+                  st.state === 'human_gui' &&
+                  (Boolean(st.accountName?.trim()) ||
+                    Boolean(st.accountId?.trim()) ||
+                    st.protocolAllowed === true)
+                const isProvisioningThis = provisioningSlotKeys.has(slot.slotKey)
+                const provisionErr = provisionErrorBySlot[slot.slotKey]
+                const boundBot =
+                  slot.bot?.status === 'bound'
+                    ? slot.bot
+                    : isPrimarySlot
+                      ? {
+                          botId: '',
+                          handle: PLATFORM_TO_BOT_HANDLE[activePlatform],
+                          name: `${activeDescriptor.label}专员`,
+                          status: 'bound' as const,
+                          customNameLocked: false,
+                          scopeMode: 'primary_compat' as const
+                        }
+                      : null
+                const isRenaming = renamingSlotKey === slot.slotKey
 
-            return (
-              <div
-                key={slot.slotKey}
-                className={`inline-flex h-[24px] items-center rounded-md border transition-colors ${
-                  isSelectedSlot
-                    ? 'border-accent-ai-border bg-accent-ai-soft/70 text-text-primary font-medium'
-                    : 'border-border-subtle bg-bg-subtle text-text-secondary hover:bg-bg-hover hover:text-text-primary'
-                }`}
-              >
-                <button
-                  type="button"
-                  data-testid={`channel-account-pill-${slot.slotKey}`}
-                  onClick={() => handleSelectAccountSlot(activePlatform, slot.accountId)}
-                  title={`${activeDescriptor.label} · ${displayName}${
-                    st.accountName && st.accountName !== displayName ? `（实名：${st.accountName}）` : ''
-                  } · ${controlStateLabel(st.state)}`}
-                  className="inline-flex h-full items-center gap-1.5 px-2 text-[11px] whitespace-nowrap"
-                >
-                  <span className={`h-1.5 w-1.5 shrink-0 rounded-full ${dotClass}`} />
-                  <span className="max-w-[120px] truncate">{displayName}</span>
-                  {slot.isDefault && hasMultipleSlotsOnActivePlatform && (
-                    <span className="rounded bg-bg-canvas/80 px-1 text-[9.5px] text-text-muted">
-                      默认
-                    </span>
-                  )}
-                </button>
-                {isSelectedSlot && canManageAccounts && (
-                  <span className="inline-flex items-center gap-0.5 pr-1">
+                if (isRenaming) {
+                  return (
+                    <div
+                      key={slot.slotKey}
+                      className="inline-flex h-[24px] items-center gap-1 rounded-md border border-accent-ai bg-bg-subtle px-1.5"
+                    >
+                      <input
+                        type="text"
+                        autoFocus
+                        maxLength={40}
+                        value={renameDraft}
+                        onChange={(e) => setRenameDraft(e.target.value)}
+                        onKeyDown={(e) => {
+                          if (e.key === 'Enter') void handleRenameSlot(slot)
+                          if (e.key === 'Escape') setRenamingSlotKey(null)
+                        }}
+                        placeholder="账号备注名"
+                        data-testid={`rename-account-input-${slot.slotKey}`}
+                        className="w-[104px] bg-transparent text-[11px] text-text-primary focus:outline-none"
+                      />
+                      <button
+                        type="button"
+                        disabled={slotMutating}
+                        onClick={() => void handleRenameSlot(slot)}
+                        title="保存备注名"
+                        className="text-status-success hover:opacity-80"
+                      >
+                        <Check className="h-3 w-3" />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setRenamingSlotKey(null)}
+                        title="取消"
+                        className="text-text-muted hover:text-text-primary"
+                      >
+                        <X className="h-3 w-3" />
+                      </button>
+                    </div>
+                  )
+                }
+
+                const pillBorderStyle = isRiskPaused
+                  ? {
+                      borderStyle: 'solid' as const,
+                      borderColor: 'var(--status-warning-border)',
+                      backgroundColor: 'var(--status-warning-bg)'
+                    }
+                  : provisionErr
+                    ? {
+                        borderStyle: 'dashed' as const,
+                        borderColor: 'var(--status-danger-border)',
+                        backgroundColor: 'var(--status-danger-bg)'
+                      }
+                    : isSelectedSlot
+                      ? undefined
+                      : hasMultipleSlotsOnActivePlatform
+                        ? isPrimarySlot
+                          ? {
+                              borderStyle: 'solid' as const,
+                              borderColor: platformTone.border,
+                              backgroundColor: platformTone.bg
+                            }
+                          : {
+                              borderStyle: 'dashed' as const,
+                              borderColor: platformTone.border
+                            }
+                        : undefined
+
+                return (
+                  <div
+                    key={slot.slotKey}
+                    data-slot-role={isPrimarySlot ? 'primary' : 'secondary'}
+                    style={pillBorderStyle}
+                    className={`inline-flex h-[24px] items-center rounded-md border transition-colors ${
+                      isSelectedSlot && !isRiskPaused && !provisionErr
+                        ? 'border-accent-ai-border bg-accent-ai-soft/75 text-text-primary font-medium'
+                        : 'border-border-default bg-bg-subtle text-text-secondary hover:bg-bg-hover hover:text-text-primary'
+                    }`}
+                  >
                     <button
                       type="button"
-                      data-testid={`rename-account-btn-${slot.slotKey}`}
-                      disabled={slotMutating}
-                      onClick={(e) => {
-                        e.stopPropagation()
-                        setRenamingSlotKey(slot.slotKey)
-                        setRenameDraft(slot.label)
-                      }}
-                      title="重命名账号备注"
-                      className="rounded p-0.5 text-text-muted hover:bg-bg-canvas hover:text-text-primary disabled:opacity-40"
+                      data-testid={`channel-account-pill-${slot.slotKey}`}
+                      onClick={() => handleSelectAccountSlot(activePlatform, slot.accountId)}
+                      title={`${activeDescriptor.label} · ${displayName}${
+                        st.accountName && st.accountName !== displayName
+                          ? `（实名：${st.accountName}）`
+                          : ''
+                      } · ${controlStateLabel(st.state)}`}
+                      className="inline-flex h-full items-center gap-1.5 px-2 text-[11px] whitespace-nowrap"
                     >
-                      <Edit3 className="h-2.5 w-2.5" />
+                      {hasMultipleSlotsOnActivePlatform ? (
+                        isRiskPaused ? (
+                          <span className="h-1.5 w-1.5 shrink-0 animate-pulse rounded-full bg-status-warning" />
+                        ) : isPrimarySlot ? (
+                          <span
+                            aria-hidden="true"
+                            style={{ backgroundColor: platformTone.fg }}
+                            className={`h-1.5 w-1.5 shrink-0 rounded-full ${locked ? 'animate-pulse' : ''}`}
+                          />
+                        ) : (
+                          <span
+                            aria-hidden="true"
+                            style={{
+                              borderColor: provisionErr ? 'var(--status-danger)' : platformTone.fg
+                            }}
+                            className={`h-1.5 w-1.5 shrink-0 rounded-full border-[1.5px] bg-transparent ${locked ? 'animate-pulse' : ''}`}
+                          />
+                        )
+                      ) : (
+                        <span
+                          className={`h-1.5 w-1.5 shrink-0 rounded-full ${
+                            locked
+                              ? 'animate-pulse bg-accent-ai'
+                              : isRiskPaused
+                                ? 'bg-status-warning'
+                                : isVerifiedOnline
+                                  ? 'bg-status-success'
+                                  : 'bg-text-muted/60'
+                          }`}
+                        />
+                      )}
+                      <span className="max-w-[96px] truncate">{displayName}</span>
+                      {isRiskPaused && (
+                        <span className="text-[9.5px] font-semibold text-status-warning">
+                          ⚠ 风控暂停
+                        </span>
+                      )}
                     </button>
-                    {!slot.isDefault && hasMultipleSlotsOnActivePlatform && (
-                      <button
-                        type="button"
-                        data-testid={`set-default-account-btn-${slot.slotKey}`}
-                        disabled={slotMutating}
-                        onClick={(e) => {
-                          e.stopPropagation()
-                          void handleSetDefaultSlot(slot)
-                        }}
-                        title="设为该平台默认账号"
-                        className="rounded p-0.5 text-text-muted hover:bg-bg-canvas hover:text-accent-ai disabled:opacity-40"
-                      >
-                        <Star className="h-2.5 w-2.5" />
-                      </button>
-                    )}
-                    {slot.accountId !== DEFAULT_ACCOUNT_SLOT_ID && (
-                      <button
-                        type="button"
-                        data-testid={`remove-account-btn-${slot.slotKey}`}
-                        disabled={slotMutating || locked}
-                        onClick={(e) => {
-                          e.stopPropagation()
-                          if (locked) return
-                          setConfirmRemoveSlot(slot)
-                        }}
-                        title={locked ? 'AI 运行中，暂停后可移除' : '移除该副号槽位'}
-                        className="rounded p-0.5 text-text-muted hover:bg-status-danger-bg hover:text-status-danger disabled:cursor-not-allowed disabled:opacity-40"
-                      >
-                        <Trash2 className="h-2.5 w-2.5" />
-                      </button>
-                    )}
-                  </span>
-                )}
-              </div>
-            )
-          })}
 
-          {canManageAccounts &&
-            (addingAccount ? (
-              <div className="inline-flex h-[24px] items-center gap-1 rounded-md border border-accent-ai bg-bg-subtle px-1.5">
-                <input
-                  type="text"
-                  autoFocus
-                  maxLength={40}
-                  value={newAccountLabel}
-                  onChange={(e) => setNewAccountLabel(e.target.value)}
-                  onKeyDown={(e) => {
-                    if (e.key === 'Enter') void handleCreateAccountSlot()
-                    if (e.key === 'Escape') {
-                      setAddingAccount(false)
+                    {/* Dedicated Bot Jump Chip OR Inline + 一键创建 Bot CTA */}
+                    {(boundBot || (!isPrimarySlot && canProvisionBots)) && (
+                      <>
+                        <span
+                          aria-hidden="true"
+                          className="h-3 w-px shrink-0 bg-border-default"
+                        />
+                        {boundBot ? (
+                          <button
+                            type="button"
+                            data-testid={`channel-account-bot-jump-${slot.slotKey}`}
+                            onClick={(e) => {
+                              e.stopPropagation()
+                              onOpenBotChat?.(boundBot.handle)
+                            }}
+                            title={`已绑定专属 Bot：${boundBot.name} (@${boundBot.handle}) · 代码级硬锁死 ${slot.slotKey} · 点击直达对话`}
+                            className="mx-1 inline-flex h-[18px] items-center gap-0.5 rounded border border-border-default bg-bg-elevated px-1.5 font-mono text-[10px] font-semibold text-text-secondary transition-colors hover:border-accent-ai-border hover:bg-accent-ai-soft hover:text-accent-ai"
+                          >
+                            <Lock className="h-2.5 w-2.5 shrink-0 opacity-75" />
+                            <span>@{boundBot.handle}</span>
+                          </button>
+                        ) : (
+                          <button
+                            type="button"
+                            data-testid={`channel-account-create-bot-btn-${slot.slotKey}`}
+                            disabled={isProvisioningThis || batchProvisioning}
+                            onClick={(e) => {
+                              e.stopPropagation()
+                              void handleProvisionSingleBot(slot)
+                            }}
+                            title={
+                              provisionErr
+                                ? `创建失败：${provisionErr}（点击重试）`
+                                : `为「${displayName}」一键创建专属 Bot（继承主 Bot 模型与技能、代码级硬锁 ${slot.slotKey}）`
+                            }
+                            className={`mx-1 inline-flex h-[18px] items-center gap-1 rounded border px-1.5 text-[10px] font-semibold whitespace-nowrap transition-colors disabled:cursor-wait disabled:opacity-65 ${
+                              provisionErr
+                                ? 'border-status-danger-border bg-status-danger-bg text-status-danger hover:bg-status-danger hover:text-white'
+                                : 'border-accent-ai-border bg-accent-ai-soft text-accent-ai hover:bg-accent-ai hover:text-white'
+                            }`}
+                          >
+                            {isProvisioningThis ? (
+                              <>
+                                <RefreshCw className="h-2.5 w-2.5 animate-spin" />
+                                <span>创建中…</span>
+                              </>
+                            ) : provisionErr ? (
+                              <span>创建失败 · 重试</span>
+                            ) : (
+                              <>
+                                <Bot className="h-2.5 w-2.5 shrink-0" />
+                                <span>+ 一键创建 Bot</span>
+                              </>
+                            )}
+                          </button>
+                        )}
+                      </>
+                    )}
+
+                    {isSelectedSlot && canManageAccounts && (
+                      <span className="inline-flex items-center gap-0.5 pr-1">
+                        <button
+                          type="button"
+                          data-testid={`rename-account-btn-${slot.slotKey}`}
+                          disabled={slotMutating}
+                          onClick={(e) => {
+                            e.stopPropagation()
+                            setRenamingSlotKey(slot.slotKey)
+                            setRenameDraft(slot.label)
+                          }}
+                          title="重命名账号备注"
+                          className="rounded p-0.5 text-text-muted hover:bg-bg-canvas hover:text-text-primary disabled:opacity-40"
+                        >
+                          <Edit3 className="h-2.5 w-2.5" />
+                        </button>
+                        {!slot.isDefault && hasMultipleSlotsOnActivePlatform && (
+                          <button
+                            type="button"
+                            data-testid={`set-default-account-btn-${slot.slotKey}`}
+                            disabled={slotMutating}
+                            onClick={(e) => {
+                              e.stopPropagation()
+                              void handleSetDefaultSlot(slot)
+                            }}
+                            title="设为该平台默认账号"
+                            className="rounded p-0.5 text-text-muted hover:bg-bg-canvas hover:text-accent-ai disabled:opacity-40"
+                          >
+                            <Star className="h-2.5 w-2.5" />
+                          </button>
+                        )}
+                        {slot.accountId !== DEFAULT_ACCOUNT_SLOT_ID && (
+                          <button
+                            type="button"
+                            data-testid={`remove-account-btn-${slot.slotKey}`}
+                            disabled={slotMutating || locked}
+                            onClick={(e) => {
+                              e.stopPropagation()
+                              if (locked) return
+                              setHardDeleteBotOnRemove(false)
+                              setConfirmRemoveSlot(slot)
+                            }}
+                            title={locked ? 'AI 运行中，暂停后可移除' : '移除该副号槽位'}
+                            className="rounded p-0.5 text-text-muted hover:bg-status-danger-bg hover:text-status-danger disabled:cursor-not-allowed disabled:opacity-40"
+                          >
+                            <Trash2 className="h-2.5 w-2.5" />
+                          </button>
+                        )}
+                      </span>
+                    )}
+                  </div>
+                )
+              })}
+
+              {/* + 添加账号 Trigger & Anchored Floating Popover (0px WebView push!) */}
+              {canManageAccounts && (
+                <div ref={addPopoverRef} className="relative inline-flex">
+                  <button
+                    type="button"
+                    data-testid={`${activePlatform}-add-account-btn`}
+                    disabled={slotMutating || isAtSlotLimit}
+                    onClick={() => {
+                      setActionError(null)
+                      setAddingAccount((prev) => !prev)
                       setNewAccountLabel('')
+                      setAutoCreateBotOnAdd(true)
+                    }}
+                    title={
+                      isAtSlotLimit
+                        ? `单平台最多支持 ${MAX_CHANNEL_ACCOUNT_SLOTS} 个独立账号槽位`
+                        : `为${activeDescriptor.label}添加独立账号（独立浏览器 Cookie 分区与专属 Bot）`
                     }
-                  }}
-                  placeholder="备注名（可选）"
-                  data-testid={`${activePlatform}-new-account-input`}
-                  className="w-[104px] bg-transparent text-[11px] text-text-primary focus:outline-none"
-                />
-                <button
-                  type="button"
-                  disabled={slotMutating}
-                  data-testid={`${activePlatform}-confirm-add-account-btn`}
-                  onClick={() => void handleCreateAccountSlot()}
-                  className="rounded bg-accent-ai px-1.5 py-0.5 text-[10px] font-medium text-white hover:opacity-90 disabled:opacity-50"
+                    className="inline-flex h-[24px] items-center gap-1 rounded-md border border-dashed border-border-strong bg-bg-subtle px-2 text-[11px] text-text-secondary hover:border-accent-ai-border hover:bg-bg-hover hover:text-text-primary disabled:cursor-not-allowed disabled:opacity-45"
+                  >
+                    <Plus className="h-3 w-3" />
+                    <span>添加账号</span>
+                  </button>
+
+                  {addingAccount && (
+                    <div
+                      data-testid={`${activePlatform}-add-account-popover`}
+                      role="dialog"
+                      aria-label={`为 ${activeDescriptor.label} 添加独立账号`}
+                      style={{
+                        position: 'absolute',
+                        top: 'calc(100% + 6px)',
+                        left: 0,
+                        width: 296,
+                        zIndex: 40
+                      }}
+                      className="flex flex-col gap-2.5 rounded-[10px] border border-border-strong bg-bg-elevated p-3 shadow-xl"
+                    >
+                      <div className="flex items-center justify-between text-[12px] font-semibold text-text-primary">
+                        <span>为 {activeDescriptor.label} 添加独立账号</span>
+                        <button
+                          type="button"
+                          aria-label="关闭添加账号浮层"
+                          onClick={() => {
+                            setAddingAccount(false)
+                            setNewAccountLabel('')
+                          }}
+                          className="rounded p-0.5 text-text-muted hover:bg-bg-hover hover:text-text-primary"
+                        >
+                          <X className="h-3.5 w-3.5" />
+                        </button>
+                      </div>
+
+                      <input
+                        type="text"
+                        autoFocus
+                        maxLength={40}
+                        value={newAccountLabel}
+                        onChange={(e) => setNewAccountLabel(e.target.value)}
+                        onKeyDown={(e) => {
+                          if (e.key === 'Enter') void handleCreateAccountSlot()
+                          if (e.key === 'Escape') {
+                            setAddingAccount(false)
+                            setNewAccountLabel('')
+                          }
+                        }}
+                        placeholder="账号备注名（可选，如：李敏）"
+                        data-testid={`${activePlatform}-new-account-input`}
+                        className="h-[30px] w-full rounded-md border border-border-default bg-bg-canvas px-2.5 text-[12px] text-text-primary focus:border-accent-ai focus:outline-none"
+                      />
+
+                      <div className="flex flex-col gap-1 rounded-lg border border-accent-ai-border bg-accent-ai-soft p-2">
+                        <label className="flex cursor-pointer items-center gap-2 text-[11.5px] font-semibold text-text-primary">
+                          <input
+                            type="checkbox"
+                            checked={autoCreateBotOnAdd}
+                            onChange={(e) => setAutoCreateBotOnAdd(e.target.checked)}
+                            data-testid="add-account-auto-create-bot-checkbox"
+                            className="h-3.5 w-3.5 accent-[var(--accent-ai)]"
+                          />
+                          <span>同时一键创建专属 Bot</span>
+                        </label>
+                        <p className="pl-5 text-[10.5px] leading-snug text-text-secondary">
+                          自动沿用当前平台技能与主 Bot 模型、代码级硬锁本账号，扫码后自动同步实名
+                        </p>
+                        {autoCreateBotOnAdd && (
+                          <div
+                            data-testid="add-account-bot-preview"
+                            className="mt-0.5 ml-5 inline-flex items-center gap-1 rounded bg-bg-canvas/80 px-1.5 py-0.5 font-mono text-[10px] text-accent-ai"
+                          >
+                            <span>
+                              将同步创建：{nextAddPreview.name} (@{nextAddPreview.handle})
+                            </span>
+                          </div>
+                        )}
+                      </div>
+
+                      <div className="flex items-center justify-end gap-1.5 pt-0.5">
+                        <button
+                          type="button"
+                          disabled={slotMutating}
+                          onClick={() => {
+                            setAddingAccount(false)
+                            setNewAccountLabel('')
+                          }}
+                          className="h-[26px] rounded-md border border-border-default bg-bg-canvas px-2.5 text-[11px] text-text-secondary hover:bg-bg-hover hover:text-text-primary"
+                        >
+                          取消
+                        </button>
+                        <button
+                          type="button"
+                          disabled={slotMutating}
+                          data-testid={`${activePlatform}-confirm-add-account-btn`}
+                          onClick={() => void handleCreateAccountSlot()}
+                          className="h-[26px] rounded-md bg-action-primary-bg px-3 text-[11px] font-semibold text-action-primary-text hover:bg-action-primary-hover disabled:opacity-50"
+                        >
+                          {slotMutating
+                            ? '创建中…'
+                            : autoCreateBotOnAdd
+                              ? '创建账号并生成 Bot'
+                              : '仅创建账号'}
+                        </button>
+                      </div>
+                    </div>
+                  )}
+                </div>
+              )}
+            </div>
+
+            {/* Right Conditional Zone: strictly empty in single-account mode (zero noise!) */}
+            {hasMultipleSlotsOnActivePlatform && (
+              <div className="flex shrink-0 items-center gap-2">
+                {unboundSecondarySlots.length >= 1 && canProvisionBots && (
+                  <button
+                    type="button"
+                    data-testid="provision-all-secondary-bots-btn"
+                    disabled={batchProvisioning}
+                    onClick={() => void handleProvisionAllSecondaryBots()}
+                    className="inline-flex h-[24px] items-center gap-1 rounded-md border border-accent-ai-border bg-accent-ai-soft px-2 text-[11px] font-semibold text-accent-ai transition-colors hover:bg-accent-ai hover:text-white disabled:cursor-wait disabled:opacity-60"
+                  >
+                    {batchProvisioning ? (
+                      <>
+                        <RefreshCw className="h-3 w-3 animate-spin" />
+                        <span>补建中…</span>
+                      </>
+                    ) : (
+                      <>
+                        <Sparkles className="h-3 w-3" />
+                        <span>一键补建全部副号 Bot ({unboundSecondarySlots.length})</span>
+                      </>
+                    )}
+                  </button>
+                )}
+                <span
+                  data-testid={`${activePlatform}-account-count-meta`}
+                  className="text-[10.5px] text-text-muted tabular-nums"
                 >
-                  创建
-                </button>
-                <button
-                  type="button"
-                  onClick={() => {
-                    setAddingAccount(false)
-                    setNewAccountLabel('')
-                  }}
-                  className="text-text-muted hover:text-text-primary"
-                >
-                  <X className="h-3 w-3" />
-                </button>
+                  {isAtSlotLimit
+                    ? `${MAX_CHANNEL_ACCOUNT_SLOTS}/${MAX_CHANNEL_ACCOUNT_SLOTS} 账号（已达上限）`
+                    : `${activePlatformSlots.length}/${MAX_CHANNEL_ACCOUNT_SLOTS} 账号 · 代码级硬隔离`}
+                </span>
               </div>
-            ) : (
+            )}
+          </div>
+        )
+      })()}
+
+      {/* Provisioning Failure Recovery Banner (never corrupts account login state) */}
+      {provisionErrorBanner && (
+        <div
+          data-testid="bot-provision-error-banner"
+          className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-status-danger-border bg-status-danger-bg px-3 py-1.5 text-[11.5px] text-status-danger"
+        >
+          <div className="flex min-w-0 items-center gap-1.5">
+            <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
+            <span>
+              创建{provisionErrorBanner.displayName ? ` ${provisionErrorBanner.displayName} ` : ' '}专属 Bot 失败：{provisionErrorBanner.message}（已有账号登录态不受影响）
+            </span>
+          </div>
+          <div className="flex shrink-0 items-center gap-1.5">
+            {provisionErrorBanner.accountId && (
               <button
                 type="button"
-                data-testid={`${activePlatform}-add-account-btn`}
-                disabled={slotMutating || activePlatformSlots.length >= MAX_CHANNEL_ACCOUNT_SLOTS}
+                data-testid="bot-provision-error-retry-btn"
                 onClick={() => {
-                  setActionError(null)
-                  setAddingAccount(true)
-                  setNewAccountLabel('')
+                  const target = activePlatformSlots.find(
+                    (s) => s.accountId === provisionErrorBanner.accountId
+                  )
+                  if (target) void handleProvisionSingleBot(target)
                 }}
-                title={
-                  activePlatformSlots.length >= MAX_CHANNEL_ACCOUNT_SLOTS
-                    ? `单平台最多支持 ${MAX_CHANNEL_ACCOUNT_SLOTS} 个独立账号`
-                    : `为${activeDescriptor.label}添加独立账号（独立浏览器 Cookie 分区与状态锁）`
-                }
-                className="inline-flex h-[24px] items-center gap-1 rounded-md border border-dashed border-border-default bg-bg-subtle px-2 text-[11px] text-text-secondary hover:border-accent-ai-border hover:bg-bg-hover hover:text-text-primary disabled:cursor-not-allowed disabled:opacity-45"
+                className="rounded border border-status-danger-border bg-bg-canvas px-2 py-0.5 text-[10.5px] font-semibold text-status-danger hover:bg-status-danger hover:text-white"
               >
-                <Plus className="h-3 w-3" />
-                <span>添加账号</span>
+                重试
               </button>
-            ))}
+            )}
+            <button
+              type="button"
+              onClick={() => setProvisionErrorBanner(null)}
+              className="rounded px-1.5 py-0.5 text-[10.5px] text-status-danger/80 hover:text-status-danger"
+            >
+              关闭
+            </button>
+          </div>
         </div>
+      )}
 
-        {hasMultipleSlotsOnActivePlatform && (
-          <span className="text-[10.5px] text-text-muted">
-            {activePlatformSlots.length}/{MAX_CHANNEL_ACCOUNT_SLOTS} 个账号 · 独立分区互不干扰
-          </span>
-        )}
-      </div>
-
-      {/* Confirm Remove Secondary Account Modal */}
+      {/* Confirm Remove Secondary Account Banner (Default Soft-Park; Explicit Hard-Delete Checkbox) */}
       {confirmRemoveSlot && (
         <div
           data-testid="remove-account-confirm-modal"
           className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-status-danger-border bg-status-danger-bg px-3 py-2 text-[11.5px] text-status-danger"
         >
-          <div className="flex min-w-0 items-center gap-1.5">
-            <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
-            <span>
-              确认移除账号「{resolveSlotDisplayName(confirmRemoveSlot, slotStatusMap[confirmRemoveSlot.slotKey])}」？将清理该账号的浏览器登录态；历史留痕人才库与审阅记录会完整保留。
-            </span>
+          <div className="flex min-w-0 flex-1 flex-col gap-1">
+            <div className="flex items-start gap-1.5">
+              <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+              <span>
+                确认移除账号「
+                {resolveSlotDisplayName(confirmRemoveSlot, slotStatusMap[confirmRemoveSlot.slotKey])}
+                」？将清理该账号浏览器登录态；
+                {confirmRemoveSlot.bot?.handle
+                  ? `对应专属 Bot「${confirmRemoveSlot.bot.name} (@${confirmRemoveSlot.bot.handle})」将默认归档停放（左侧 Bots 栏隐藏并停止派单，历史聊天与校准台人才档案完整保留）。`
+                  : '历史留痕人才库与审阅记录会完整保留。'}
+              </span>
+            </div>
+            {confirmRemoveSlot.bot?.handle && (
+              <label className="ml-5 inline-flex cursor-pointer items-center gap-1.5 text-[11px] text-text-primary">
+                <input
+                  type="checkbox"
+                  checked={hardDeleteBotOnRemove}
+                  onChange={(e) => setHardDeleteBotOnRemove(e.target.checked)}
+                  data-testid="remove-account-hard-delete-bot-checkbox"
+                  className="h-3.5 w-3.5 accent-[var(--status-danger)]"
+                />
+                <span>
+                  连同彻底删除该专属 Bot 定义（从 bots.json 永久移除，仍保留校准台历史简历）
+                </span>
+                {hardDeleteBotOnRemove && (
+                  <span className="rounded bg-status-danger/15 px-1.5 py-0.5 text-[10px] font-semibold text-status-danger">
+                    ⚠ 不可撤销 Bot 定义
+                  </span>
+                )}
+              </label>
+            )}
           </div>
           <div className="flex shrink-0 items-center gap-1.5">
             <button
@@ -2184,14 +2651,21 @@ export function ChannelBrowserTab({
               disabled={slotMutating}
               data-testid="confirm-remove-account-btn"
               onClick={() => void handleConfirmRemoveSlot()}
-              className="rounded-md bg-status-danger px-2.5 py-1 text-[11px] font-medium text-white hover:opacity-90 disabled:opacity-50"
+              className="rounded-md bg-status-danger px-2.5 py-1 text-[11px] font-semibold text-white hover:opacity-90 disabled:opacity-50"
             >
-              确认移除
+              {confirmRemoveSlot.bot?.handle
+                ? hardDeleteBotOnRemove
+                  ? '⚠ 确认移除并彻底删除 Bot'
+                  : '确认移除并软停放 Bot'
+                : '确认移除'}
             </button>
             <button
               type="button"
               disabled={slotMutating}
-              onClick={() => setConfirmRemoveSlot(null)}
+              onClick={() => {
+                setConfirmRemoveSlot(null)
+                setHardDeleteBotOnRemove(false)
+              }}
               className="rounded-md border border-border-default bg-bg-canvas px-2 py-1 text-[11px] text-text-primary hover:bg-bg-hover"
             >
               取消
@@ -2226,9 +2700,13 @@ export function ChannelBrowserTab({
               <ShieldAlert className="mt-0.5 h-4 w-4 shrink-0" />
               <div className="min-w-0">
                 <div className="font-semibold">
-                  AI 协议工具已自动暂停并解锁{activeDescriptor.label}
-                  {hasMultipleSlotsOnActivePlatform ? ` · ${activeSlotDisplayName}` : ''}页 · 请人工完成验证或重登
-                  {hasMultipleSlotsOnActivePlatform ? '（不影响同平台其他账号运行）' : ''}
+                  {hasMultipleSlotsOnActivePlatform
+                    ? `仅暂停 ${activeSlotDisplayName}${
+                        activePlatformSlots.find((s) => s.accountId === activeAccountId)?.bot?.handle
+                          ? ` (@${activePlatformSlots.find((s) => s.accountId === activeAccountId)?.bot?.handle})`
+                          : ''
+                      } 工具调用 · 请人工完成验证或重登（同平台兄弟专属 Bot 保持独立并行运行、不受连坐）`
+                    : `AI 协议工具已自动暂停并解锁${activeDescriptor.label}页 · 请人工完成验证或重登`}
                 </div>
                 <div className="mt-0.5 opacity-95">
                   {activeStatus.interventionReason ||
