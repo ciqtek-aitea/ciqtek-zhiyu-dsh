@@ -2325,7 +2325,7 @@ export function ChannelBrowserTab({
                             }
                             className={`mx-1 inline-flex h-[18px] items-center gap-1 rounded border px-1.5 text-[10px] font-semibold whitespace-nowrap transition-colors disabled:cursor-wait disabled:opacity-65 ${
                               provisionErr
-                                ? 'border-status-danger-border bg-status-danger-bg text-status-danger hover:bg-status-danger hover:text-white'
+                                ? 'border-status-danger-border bg-status-danger-bg text-status-danger hover:border-[#dc2626] hover:bg-[#dc2626] hover:text-white'
                                 : 'border-accent-ai-border bg-accent-ai-soft text-accent-ai hover:bg-accent-ai hover:text-white'
                             }`}
                           >
@@ -2556,7 +2556,7 @@ export function ChannelBrowserTab({
                 )}
                 <span
                   data-testid={`${activePlatform}-account-count-meta`}
-                  className="text-[10.5px] text-text-muted tabular-nums"
+                  className="text-[10.5px] text-text-secondary tabular-nums"
                 >
                   {isAtSlotLimit
                     ? `${MAX_CHANNEL_ACCOUNT_SLOTS}/${MAX_CHANNEL_ACCOUNT_SLOTS} 账号（已达上限）`
@@ -2577,7 +2577,11 @@ export function ChannelBrowserTab({
           <div className="flex min-w-0 items-center gap-1.5">
             <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
             <span>
-              创建{provisionErrorBanner.displayName ? ` ${provisionErrorBanner.displayName} ` : ' '}专属 Bot 失败：{provisionErrorBanner.message}（已有账号登录态不受影响）
+              创建{provisionErrorBanner.displayName ? ` ${provisionErrorBanner.displayName} ` : ' '}专属 Bot 失败：
+              {provisionErrorBanner.message}
+              {/登录态未受影响|登录态.*不受影响/.test(provisionErrorBanner.message)
+                ? ''
+                : '（已有账号登录态不受影响）'}
             </span>
           </div>
           <div className="flex shrink-0 items-center gap-1.5">
@@ -2591,7 +2595,7 @@ export function ChannelBrowserTab({
                   )
                   if (target) void handleProvisionSingleBot(target)
                 }}
-                className="rounded border border-status-danger-border bg-bg-canvas px-2 py-0.5 text-[10.5px] font-semibold text-status-danger hover:bg-status-danger hover:text-white"
+                className="rounded border border-status-danger-border bg-bg-canvas px-2 py-0.5 text-[10.5px] font-semibold text-status-danger hover:border-[#dc2626] hover:bg-[#dc2626] hover:text-white"
               >
                 重试
               </button>
@@ -2599,7 +2603,7 @@ export function ChannelBrowserTab({
             <button
               type="button"
               onClick={() => setProvisionErrorBanner(null)}
-              className="rounded px-1.5 py-0.5 text-[10.5px] text-status-danger/80 hover:text-status-danger"
+              className="rounded px-1.5 py-0.5 text-[10.5px] font-medium text-status-danger hover:bg-status-danger/10"
             >
               关闭
             </button>
@@ -2621,7 +2625,9 @@ export function ChannelBrowserTab({
                 {resolveSlotDisplayName(confirmRemoveSlot, slotStatusMap[confirmRemoveSlot.slotKey])}
                 」？将清理该账号浏览器登录态；
                 {confirmRemoveSlot.bot?.handle
-                  ? `对应专属 Bot「${confirmRemoveSlot.bot.name} (@${confirmRemoveSlot.bot.handle})」将默认归档停放（左侧 Bots 栏隐藏并停止派单，历史聊天与校准台人才档案完整保留）。`
+                  ? hardDeleteBotOnRemove
+                    ? `对应专属 Bot「${confirmRemoveSlot.bot.name} (@${confirmRemoveSlot.bot.handle})」将被永久删除 Bot 定义（从 bots.json 移除且句柄不复用，仍保留校准台历史简历）。`
+                    : `对应专属 Bot「${confirmRemoveSlot.bot.name} (@${confirmRemoveSlot.bot.handle})」将默认归档停放（左侧 Bots 栏隐藏并停止派单，历史聊天与校准台人才档案完整保留）。`
                   : '历史留痕人才库与审阅记录会完整保留。'}
               </span>
             </div>
@@ -2632,7 +2638,19 @@ export function ChannelBrowserTab({
                   checked={hardDeleteBotOnRemove}
                   onChange={(e) => setHardDeleteBotOnRemove(e.target.checked)}
                   data-testid="remove-account-hard-delete-bot-checkbox"
-                  className="h-3.5 w-3.5 accent-[var(--status-danger)]"
+                  className="h-3.5 w-3.5 shrink-0 cursor-pointer appearance-none rounded-[3px] border border-border-strong bg-bg-elevated transition-colors"
+                  style={
+                    hardDeleteBotOnRemove
+                      ? {
+                          backgroundColor: '#dc2626',
+                          borderColor: '#dc2626',
+                          backgroundImage:
+                            "url(\"data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 12 12' fill='none' stroke='white' stroke-width='2.2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M2.5 6.2L5 8.7L9.5 3.5'/%3E%3C/svg%3E\")",
+                          backgroundPosition: 'center',
+                          backgroundRepeat: 'no-repeat'
+                        }
+                      : undefined
+                  }
                 />
                 <span>
                   连同彻底删除该专属 Bot 定义（从 bots.json 永久移除，仍保留校准台历史简历）
@@ -2651,7 +2669,7 @@ export function ChannelBrowserTab({
               disabled={slotMutating}
               data-testid="confirm-remove-account-btn"
               onClick={() => void handleConfirmRemoveSlot()}
-              className="rounded-md bg-status-danger px-2.5 py-1 text-[11px] font-semibold text-white hover:opacity-90 disabled:opacity-50"
+              className="rounded-md bg-[#dc2626] px-2.5 py-1 text-[11px] font-semibold text-white transition-colors hover:bg-[#b91c1c] disabled:opacity-50"
             >
               {confirmRemoveSlot.bot?.handle
                 ? hardDeleteBotOnRemove

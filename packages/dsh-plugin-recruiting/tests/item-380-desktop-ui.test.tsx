@@ -992,13 +992,19 @@ describe('Item #380 M2 Desktop UI (1:1 Gemini Spec + Zero-Patch Click-to-Chat)',
       botAction: 'park'
     })
 
-    // 2. Hard-delete flow on slot-2 (non-default checkbox upgrades CTA + sends botAction=delete)
+    // 2. Hard-delete flow on slot-2 (non-default checkbox upgrades CTA, switches line 1 copy, uses high-contrast #dc2626 & sends botAction=delete)
     await clickEl(mustTestId('channel-account-pill-boss:slot-2'))
     await clickEl(mustTestId('remove-account-btn-boss:slot-2'))
+    const confirmBtn = mustTestId('confirm-remove-account-btn')
+    expect(confirmBtn.className).toContain('bg-[#dc2626]')
+    expect(confirmBtn.className).toContain('hover:bg-[#b91c1c]')
     const hardDeleteBox = mustTestId('remove-account-hard-delete-bot-checkbox')
     expect(hardDeleteBox.checked).toBe(false)
     await clickEl(hardDeleteBox)
     expect(hardDeleteBox.checked).toBe(true)
+    const modal2Text = mustTestId('remove-account-confirm-modal').textContent
+    expect(modal2Text).toContain('将被永久删除 Bot 定义（从 bots.json 移除且句柄不复用，仍保留校准台历史简历）')
+    expect(modal2Text).not.toContain('将默认归档停放')
     expect(mustTestId('confirm-remove-account-btn').textContent).toContain('确认移除并彻底删除 Bot')
 
     await clickEl(mustTestId('confirm-remove-account-btn'))
@@ -1037,7 +1043,7 @@ describe('Item #380 M2 Desktop UI (1:1 Gemini Spec + Zero-Patch Click-to-Chat)',
       provisionChannelAccountBot: vi.fn(async (_platform: PlatformId, accountId: string) => {
         attempt += 1
         if (attempt === 1) {
-          throw new Error('Loopback 保存超时')
+          throw new Error('Loopback 保存超时（账号登录态未受影响，请重试）')
         }
         const bot = {
           botId: `bot-${accountId}`,
@@ -1062,10 +1068,15 @@ describe('Item #380 M2 Desktop UI (1:1 Gemini Spec + Zero-Patch Click-to-Chat)',
     // Risk intervention banner on boss:default explicitly states sibling bots are unaffected
     expect(win.document.body.textContent).toContain('同平台兄弟专属 Bot 保持独立并行运行、不受连坐')
 
-    // First click fails -> shows error banner & retry button; second click succeeds!
+    // First click fails -> shows error banner & retry button (deduplicating login-state suffix + high-contrast hover); second click succeeds!
     await clickEl(mustTestId('channel-account-create-bot-btn-boss:slot-2'))
     await flushUi()
-    expect(mustTestId('bot-provision-error-banner').textContent).toContain('Loopback 保存超时')
+    const errorBannerText = mustTestId('bot-provision-error-banner').textContent
+    expect(errorBannerText).toContain('Loopback 保存超时')
+    expect(errorBannerText).not.toContain('已有账号登录态不受影响')
+    expect(mustTestId('channel-account-create-bot-btn-boss:slot-2').className).toContain(
+      'hover:bg-[#dc2626]'
+    )
 
     await clickEl(mustTestId('bot-provision-error-retry-btn'))
     await flushUi()
