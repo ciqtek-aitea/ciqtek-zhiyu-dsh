@@ -12,6 +12,7 @@ import {
   beisenPhonePreviewBodySchema,
   beisenPhoneReadbackBodySchema,
   beisenWebSyncRequestSchema,
+  bindFromHistoryInputSchema,
   browserSessionSnapshotSchema,
   calibrateJobPromptInputSchema,
   generateJobPromptInputSchema,
@@ -20,7 +21,8 @@ import {
   platformIdSchema,
   rollbackJobPromptInputSchema,
   upsertJobPromptInputSchema,
-  zhiyuReviewerProfileSnapshotSchema
+  zhiyuReviewerProfileSnapshotSchema,
+  zhiyuSyncResultsInputSchema
 } from '../shared/schemas.js'
 import {
   PLATFORM_DISABLED_ON_DEVICE_CODE,
@@ -48,7 +50,8 @@ import {
   type PlatformId,
   type ResolvedChannelAccountSlot,
   type ReviewCandidate,
-  type SourcingChannel
+  type SourcingChannel,
+  type ZhiyuScreeningStatus
 } from '../shared/types.js'
 import { executeWithPreExecuteGuard } from './guard-policy.js'
 import { extractLocalAttachmentText } from './services/attachment-text-extractor.js'
@@ -98,6 +101,7 @@ import {
   type PushBatchResult,
   type ZhiyuClient
 } from './services/zhiyu-client.js'
+import { ZhiyuFeedbackSyncService } from './services/zhiyu-feedback-sync-service.js'
 import { ZhiyuPushService } from './services/zhiyu-push-service.js'
 
 export const MAX_MOBILE_ATTACHMENT_BYTES = 30 * 1024 * 1024
@@ -127,6 +131,7 @@ export interface RecruitingHttpRouterDependencies {
   coordinator: ChannelSessionCoordinator
   zhiyuClient: ZhiyuClient
   zhiyuPushService?: ZhiyuPushService
+  zhiyuFeedbackSyncService?: ZhiyuFeedbackSyncService
   cliRunner?: NodeCliRunner
   cliRuntimeManager?: CliRuntimeManager
   commissionRuntimeManager?: CommissionRuntimeManager
@@ -422,7 +427,8 @@ export function mapErrorToResponse(err: unknown): HttpResponseLike {
     code === 'ZHILIAN_COOKIES_INCOMPLETE' ||
     code === '51JOB_COOKIES_INCOMPLETE' ||
     code === 'FIFTYONEJOB_LOGIN_REQUIRED' ||
-    code === 'FIFTYONEJOB_LOGIN_IDENTITY_UNVERIFIED'
+    code === 'FIFTYONEJOB_LOGIN_IDENTITY_UNVERIFIED' ||
+    code === 'TARGET_PROMPT_EXISTS_CONFIRM_REQUIRED'
   ) {
     return jsonError(
       409,
@@ -773,6 +779,15 @@ export function filterAndProjectCaptureBatches(
   const calibrationFilter =
     calibrationRaw && calibrationRaw !== 'all' ? calibrationRaw : null
 
+  const zhiyuStatusRaw = (query.zhiyuStatus ?? '').trim().toLowerCase()
+  const zhiyuStatusFilter: ZhiyuScreeningStatus | null =
+    zhiyuStatusRaw === 'interview' ||
+    zhiyuStatusRaw === 'reject' ||
+    zhiyuStatusRaw === 'hold' ||
+    zhiyuStatusRaw === 'pending'
+      ? zhiyuStatusRaw
+      : null
+
   const searchQ = (query.q ?? '').trim().toLowerCase()
 
   const limitNum = query.limit ? Number(query.limit) : NaN
@@ -786,6 +801,7 @@ export function filterAndProjectCaptureBatches(
       hasOriginalFilter !== null ||
       humanFilter ||
       calibrationFilter ||
+      zhiyuStatusFilter ||
       searchQ
   )
 
@@ -847,6 +863,13 @@ export function filterAndProjectCaptureBatches(
         }
       }
 
+      if (zhiyuStatusFilter) {
+        const effectiveZhiyuStatus: ZhiyuScreeningStatus | null =
+          c.zhiyuScreening?.aggregatedStatus ??
+          (c.pushState?.status === 'succeeded' ? 'pending' : null)
+        if (effectiveZhiyuStatus !== zhiyuStatusFilter) continue
+      }
+
       if (searchQ) {
         const haystack = [
           c.name,
@@ -898,7 +921,9 @@ export function filterAndProjectCaptureBatches(
     totalBatchEntries,
     unreviewedCount,
     humanCounts,
-    jobs
+    jobs,
+    ...(list.zhiyuLastSyncAt !== undefined ? { zhiyuLastSyncAt: list.zhiyuLastSyncAt } : {}),
+    ...(list.zhiyuDegradedError !== undefined ? { zhiyuDegradedError: list.zhiyuDegradedError } : {})
   }
 }
 
@@ -955,6 +980,13 @@ export function createRecruitingHttpRouter(
       captureBatchStore,
       zhiyuClient,
       coordinator
+    })
+  const zhiyuFeedbackSyncService =
+    deps.zhiyuFeedbackSyncService ??
+    new ZhiyuFeedbackSyncService({
+      configStore,
+      talentPoolStore,
+      zhiyuClient
     })
 
   return {
@@ -1487,7 +1519,10 @@ export function createRecruitingHttpRouter(
         if (method === 'GET' && cleanPath === '/api/recruiting/batches') {
           const includeAllArchived =
             query.includeArchived === '1' || query.includeArchived === 'true'
-          const batches = await captureBatchStore.listCaptureBatches({ includeAllArchived })
+          const rawBatches = await captureBatchStore.listCaptureBatches({ includeAllArchived })
+          const batches = await zhiyuFeedbackSyncService
+            .enrichCaptureBatches(rawBatches)
+            .catch(() => rawBatches)
           const projected = filterAndProjectCaptureBatches(batches, query, {
             stripRawResumeText: true,
             includeAllArchived
@@ -1502,7 +1537,13 @@ export function createRecruitingHttpRouter(
                 batches: projected.batches,
                 totalUniqueCandidates: projected.totalUniqueCandidates,
                 totalBatchEntries: projected.totalBatchEntries,
-                humanCounts: projected.humanCounts
+                humanCounts: projected.humanCounts,
+                ...(projected.zhiyuLastSyncAt !== undefined
+                  ? { zhiyuLastSyncAt: projected.zhiyuLastSyncAt }
+                  : {}),
+                ...(projected.zhiyuDegradedError !== undefined
+                  ? { zhiyuDegradedError: projected.zhiyuDegradedError }
+                  : {})
               }
             })
           }
@@ -1538,7 +1579,7 @@ export function createRecruitingHttpRouter(
               : 'all'
           const includeArchived =
             query.includeArchived === '1' || query.includeArchived === 'true'
-          const list = await talentPoolStore.listTalentPool({
+          const rawList = await talentPoolStore.listTalentPool({
             q: query.q,
             decision,
             humanFilter,
@@ -1551,6 +1592,9 @@ export function createRecruitingHttpRouter(
             onlyWithAttachment:
               query.onlyWithAttachment === '1' || query.onlyWithAttachment === 'true'
           })
+          const list = await zhiyuFeedbackSyncService
+            .enrichTalentPoolList(rawList)
+            .catch(() => rawList)
           return jsonOk({ ok: true, data: list })
         }
 
@@ -2037,7 +2081,10 @@ export function createRecruitingHttpRouter(
               }
             }
           }
-          return jsonOk({ ok: true, data: responseDetail })
+          const enrichedDetail = await zhiyuFeedbackSyncService
+            .enrichTalentPoolDetail(responseDetail)
+            .catch(() => responseDetail)
+          return jsonOk({ ok: true, data: enrichedDetail })
         }
 
         // 17. POST /api/recruiting/zhiyu/push
@@ -2061,6 +2108,31 @@ export function createRecruitingHttpRouter(
             captureBatchStore.notifyExternalChange(result.transaction.platform)
           }
           return jsonOk({ ok: true, data: result })
+        }
+
+        // 18b. POST /api/recruiting/zhiyu/sync-results (Item #358 read-only Zhiyu screening feedback pull)
+        if (method === 'POST' && cleanPath === '/api/recruiting/zhiyu/sync-results') {
+          const parsed = zhiyuSyncResultsInputSchema.parse(req.body ?? {})
+          const result = await zhiyuFeedbackSyncService.syncResults(parsed)
+          return jsonOk({ ok: true, data: result, ...result })
+        }
+
+        // 18c. GET /api/recruiting/zhiyu/results-summary (Item #358 cached job-level Zhiyu conversion summary)
+        if (method === 'GET' && cleanPath === '/api/recruiting/zhiyu/results-summary') {
+          const platformParam = query.platform?.trim()
+          const platformFilter: PlatformId | undefined =
+            platformParam === 'liepin' ||
+            platformParam === 'boss' ||
+            platformParam === 'zhilian' ||
+            platformParam === '51job'
+              ? platformParam
+              : undefined
+          const summary = await zhiyuFeedbackSyncService.getResultsSummary({
+            jobTitle: query.jobTitle?.trim() || undefined,
+            platform: platformFilter,
+            accountId: query.accountId?.trim() || undefined
+          })
+          return jsonOk({ ok: true, data: summary, ...summary })
         }
 
         const ALL_SYNC_PLATFORMS: readonly PlatformId[] = ['liepin', 'boss', 'zhilian', '51job']
@@ -2097,14 +2169,17 @@ export function createRecruitingHttpRouter(
               coordinator,
               () =>
                 cliRunner.runWithAccountSlot(slot, () =>
-                  syncPlatform === 'liepin'
-                    ? cliRunner.jobs()
-                    : cliRunner.channelJobs(syncPlatform, { workspaceDir: slot.workspaceDir })
+                  cliRunner.channelJobsAllOnline(syncPlatform, { workspaceDir: slot.workspaceDir })
                 ),
               { accountId: slot.accountId }
             )
             if (result.ok) {
               const rawDiscovered = extractLivePlatformJobs(syncPlatform, result.data)
+              const truncated = Boolean(
+                result.data &&
+                  typeof result.data === 'object' &&
+                  (result.data as Record<string, unknown>).truncated === true
+              )
               const discovered: LiveJobDiscoveryItem[] = rawDiscovered.map((job) => ({
                 ...job,
                 accountId: slot.accountId,
@@ -2114,7 +2189,8 @@ export function createRecruitingHttpRouter(
               await jobPromptStore.reconcileLiveJobs(syncPlatform, discovered, {
                 accountId: slot.accountId,
                 accountLabel: slot.label,
-                accountName: slotStatus.accountName
+                accountName: slotStatus.accountName,
+                skipOfflineReconcile: truncated
               })
               return { jobs: discovered, error: null }
             }
@@ -2146,8 +2222,13 @@ export function createRecruitingHttpRouter(
           syncResults: JobPromptPlatformSyncItem[]
         }> => {
           const allConfiguredSlots = await configStore.listAllAccountSlots()
+          const enabledPlatforms = configStore.getEnabledPlatformsSync()
           const targetPlatforms: readonly PlatformId[] =
-            target === 'all' ? ALL_SYNC_PLATFORMS : [target]
+            target === 'all'
+              ? ALL_SYNC_PLATFORMS.filter((p) => enabledPlatforms.includes(p))
+              : enabledPlatforms.includes(target)
+                ? [target]
+                : []
           if (
             target !== 'all' &&
             ((accountIdFilter && accountIdFilter.trim().length > 0) ||
@@ -2342,13 +2423,33 @@ export function createRecruitingHttpRouter(
             syncResults = syncOut.syncResults
           }
 
-          const items = await jobPromptStore.list(platform, accountId)
+          const disabledPlatforms = configStore.getDisabledPlatformsSync()
+          const includeUnconfiguredOffline =
+            query.includeUnconfiguredOffline === '1' || query.includeUnconfiguredOffline === 'true'
+          const items = (await jobPromptStore.list(platform, accountId)).filter(
+            (i) => i.platform === 'all' || !disabledPlatforms.includes(i.platform)
+          )
           const availableJobs = await jobPromptStore.listAvailableJobs({
             talentPoolStore,
             liveJobs,
             platform,
-            accountId
+            accountId,
+            includeUnconfiguredOffline,
+            disabledPlatforms
           })
+          const zhiyuStatsByJob = await zhiyuFeedbackSyncService
+            .buildJobZhiyuStatsMap()
+            .catch(() => undefined)
+          const historicalStandards = await jobPromptStore.listHistoricalStandards({
+            platform,
+            accountId,
+            disabledPlatforms,
+            zhiyuStatsByJob
+          })
+          const archivedJobs = (await jobPromptStore.listArchivedJobs(platform)).filter(
+            (a) => a.platform === 'all' || !disabledPlatforms.includes(a.platform)
+          )
+          const activeJobCount = availableJobs.filter((j) => j.jobStatus !== 'offline').length
 
           const resolved =
             jobId || jobTitle
@@ -2358,6 +2459,10 @@ export function createRecruitingHttpRouter(
           const payload: JobPromptListResponse = {
             items,
             availableJobs,
+            historicalStandards,
+            archivedJobs,
+            activeJobCount,
+            historicalStandardCount: historicalStandards.length,
             matched: resolved.matched,
             hasPrompt: resolved.hasPrompt,
             ...(liveSyncError !== undefined ? { liveSyncError } : {}),
@@ -2383,16 +2488,38 @@ export function createRecruitingHttpRouter(
 
           const syncOut = await runLiveJobsSync(syncTarget, accountId)
           const listScope = syncTarget === 'all' ? undefined : syncTarget
-          const items = await jobPromptStore.list(listScope, accountId)
+          const disabledPlatforms = configStore.getDisabledPlatformsSync()
+          const items = (await jobPromptStore.list(listScope, accountId)).filter(
+            (i) => i.platform === 'all' || !disabledPlatforms.includes(i.platform)
+          )
           const availableJobs = await jobPromptStore.listAvailableJobs({
             talentPoolStore,
             liveJobs: syncOut.liveJobs,
             platform: listScope,
-            accountId
+            accountId,
+            includeUnconfiguredOffline: false,
+            disabledPlatforms
           })
+          const zhiyuStatsByJob = await zhiyuFeedbackSyncService
+            .buildJobZhiyuStatsMap()
+            .catch(() => undefined)
+          const historicalStandards = await jobPromptStore.listHistoricalStandards({
+            platform: listScope,
+            accountId,
+            disabledPlatforms,
+            zhiyuStatsByJob
+          })
+          const archivedJobs = (await jobPromptStore.listArchivedJobs(listScope)).filter(
+            (a) => a.platform === 'all' || !disabledPlatforms.includes(a.platform)
+          )
+          const activeJobCount = availableJobs.filter((j) => j.jobStatus !== 'offline').length
           const payload: JobPromptListResponse = {
             items,
             availableJobs,
+            historicalStandards,
+            archivedJobs,
+            activeJobCount,
+            historicalStandardCount: historicalStandards.length,
             matched: null,
             hasPrompt: false,
             liveSyncError: syncOut.liveSyncError,
@@ -2400,6 +2527,13 @@ export function createRecruitingHttpRouter(
             syncResults: syncOut.syncResults
           }
           return jsonOk({ ok: true, data: payload, ...payload })
+        }
+
+        // 19c. POST /api/recruiting/job-prompts/bind-from-history (Item #358 deep-clone reuse from Historical Standard Library)
+        if (method === 'POST' && cleanPath === '/api/recruiting/job-prompts/bind-from-history') {
+          const parsed = bindFromHistoryInputSchema.parse(req.body ?? {})
+          const result = await jobPromptStore.bindFromHistory(parsed)
+          return jsonOk({ ok: true, data: result, ...result })
         }
 
         // 20. POST /api/recruiting/job-prompts/generate

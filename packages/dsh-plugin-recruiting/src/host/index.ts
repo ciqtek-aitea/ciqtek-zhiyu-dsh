@@ -73,6 +73,7 @@ import {
 import { SecretStore, type SecretStoreOptions } from './services/secret-store.js'
 import { TalentPoolStore } from './services/talent-pool-store.js'
 import { ZhiyuClient } from './services/zhiyu-client.js'
+import { ZhiyuFeedbackSyncService } from './services/zhiyu-feedback-sync-service.js'
 import { ZhiyuPushService } from './services/zhiyu-push-service.js'
 import { createRecruitingToolRegistry, type RecruitingToolRegistry } from './tools.js'
 
@@ -86,6 +87,7 @@ export * from './services/safe-temp-dir.js'
 export * from './services/config-store.js'
 export * from './services/job-prompt-store.js'
 export * from './services/job-prompt-generator.js'
+export * from './services/zhiyu-feedback-sync-service.js'
 export * from './services/talent-pool-store.js'
 export * from './services/capture-batch-store.js'
 export * from './services/shell-resume-ingestor.js'
@@ -217,6 +219,7 @@ export interface RecruitingHostPlugin {
   readonly coordinator: ChannelSessionCoordinator
   readonly zhiyuClient: ZhiyuClient
   readonly zhiyuPushService: ZhiyuPushService
+  readonly zhiyuFeedbackSyncService: ZhiyuFeedbackSyncService
   readonly autoZhiyuPushService: AutoZhiyuPushService
   readonly localLedgerAggregator: LocalLedgerAggregator
   readonly calibrationManageService: CalibrationManageService
@@ -485,6 +488,11 @@ export function createRecruitingHostPlugin(
   const zhiyuQueryService = new ZhiyuQueryService({
     zhiyuClient
   })
+  const zhiyuFeedbackSyncService = new ZhiyuFeedbackSyncService({
+    configStore,
+    talentPoolStore,
+    zhiyuClient
+  })
 
   const toolRegistry = createRecruitingToolRegistry({
     cliRunner,
@@ -515,6 +523,7 @@ export function createRecruitingHostPlugin(
     coordinator,
     zhiyuClient,
     zhiyuPushService,
+    zhiyuFeedbackSyncService,
     cliRunner,
     cliRuntimeManager,
     commissionRuntimeManager,
@@ -572,6 +581,7 @@ export function createRecruitingHostPlugin(
     coordinator,
     zhiyuClient,
     zhiyuPushService,
+    zhiyuFeedbackSyncService,
     autoZhiyuPushService,
     localLedgerAggregator,
     calibrationManageService,

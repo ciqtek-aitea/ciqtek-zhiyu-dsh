@@ -1,14 +1,24 @@
 import { createHash, randomUUID } from 'node:crypto'
 import fs from 'node:fs/promises'
 import path from 'node:path'
-import { DEFAULT_ACCOUNT_SLOT_ID } from '../../shared/channels.js'
-import { jobPromptFileSchema, upsertJobPromptInputSchema } from '../../shared/schemas.js'
+import { DEFAULT_ACCOUNT_SLOT_ID, normalizeDisabledPlatforms } from '../../shared/channels.js'
+import {
+  bindFromHistoryInputSchema,
+  jobPromptFileSchema,
+  upsertJobPromptInputSchema
+} from '../../shared/schemas.js'
 import type {
   ArchivedJobSnapshot,
   AvailableJobOption,
+  BindFromHistoryInput,
+  BindFromHistoryOverwritePreview,
+  BindFromHistoryResult,
+  HistoricalStandardEntry,
+  HistoricalStandardZhiyuStats,
   JobAutoPushConfig,
   JobAutoPushReviewerSnapshot,
   JobCalibrationStatus,
+  JobPromptBoundFrom,
   JobPromptLifecycleStatus,
   JobPromptPlatform,
   JobPromptRecord,
@@ -146,6 +156,8 @@ export interface ReconcileLiveJobsOptions {
   accountId?: string | null
   accountLabel?: string | null
   accountName?: string | null
+  /** When true (e.g. Zhilian pagination hit maxPages cap), only mark discovered jobs active and skip marking missing jobs offline. */
+  skipOfflineReconcile?: boolean
 }
 
 export function normalizeJobAccountScope(accountId?: string | null): string {
@@ -375,18 +387,199 @@ export function extractLiveJobMetadata(
   }
 }
 
+const GENERIC_NON_ONLINE_STATUS_RE =
+  /^(?:closed|unpublished|paused|offline|ended|draft|waiting|rejected|reviewing|withdrawn|unreleased|expired|deleted|inactive|stopped|已关闭|待开放|审核未通过|审核不通过|审核中|已下线|已下架|已暂停|暂停|草稿|未发布|已撤回|已结束|已删除|已过期|待发布|待审核)$/i
+
+const GENERIC_ONLINE_STATUS_RE =
+  /^(?:online|published|released|active|open|开放中|在招|招聘中|已发布|发布中|上线中)$/i
+
+function collectJobStatusSources(rawObj: Record<string, unknown>): Record<string, unknown>[] {
+  const sources: Record<string, unknown>[] = [rawObj]
+  for (const nestedKey of ['job', 'position', 'jobInfo', 'raw'] as const) {
+    const nested = asRecord(rawObj[nestedKey])
+    if (nested) sources.push(nested)
+  }
+  return sources
+}
+
+function readFirstScalarAcross(
+  sources: readonly Record<string, unknown>[],
+  keys: readonly string[]
+): string | number | boolean | null {
+  for (const src of sources) {
+    for (const key of keys) {
+      const val = src[key]
+      if (typeof val === 'boolean') return val
+      if (typeof val === 'number' && Number.isFinite(val)) return val
+      if (typeof val === 'string' && val.trim().length > 0) return val.trim()
+    }
+  }
+  return null
+}
+
 /**
- * Extracts live active job entries from arbitrary `recruit-{liepin,boss,zhilian,51job} jobs` CLI payloads.
+ * Second-layer Fail-Closed online-only status predicate across all 4 platforms.
+ * - Rejects ANY explicit non-online status signal (paused/closed/ended/unpublished/draft/waiting/rejected/reviewing/withdrawn/offline).
+ * - When an item carries zero status fields (legacy minimal fixtures), returns true unless the top-level request explicitly queried non-RELEASED states.
+ */
+export function isLiveOnlinePlatformJob(
+  platform: JobPromptPlatform,
+  rawObj: Record<string, unknown>
+): boolean {
+  const sources = collectJobStatusSources(rawObj)
+
+  if (platform === 'boss') {
+    const normalizedStatus = readFirstScalarAcross(sources, ['normalizedStatus'])
+    const jobAuditStatus = readFirstScalarAcross(sources, ['jobAuditStatus'])
+    const numericJobStatus = readFirstScalarAcross(sources, ['jobStatus', 'jobWebStatus'])
+    const nativeCode = readFirstScalarAcross(sources, ['nativeStatusCode', 'status'])
+    const nativeLabel = readFirstScalarAcross(sources, ['nativeStatusLabel', 'jobStatusName', 'statusName'])
+    const activeFlag = readFirstScalarAcross(sources, ['active'])
+
+    if (jobAuditStatus !== null) {
+      const auditStr = String(jobAuditStatus).trim()
+      if (['2', '5', '6', '7', '8', '9'].includes(auditStr)) return false
+    }
+    if (activeFlag === false) return false
+
+    if (normalizedStatus !== null) {
+      return String(normalizedStatus).trim().toUpperCase() === 'ONLINE'
+    }
+
+    let sawStatusSignal = false
+    if (numericJobStatus !== null) {
+      sawStatusSignal = true
+      const str = String(numericJobStatus).trim()
+      if (str === '0' || GENERIC_ONLINE_STATUS_RE.test(str)) {
+        // Online unless overridden by negative label below
+      } else {
+        return false
+      }
+    }
+    if (nativeCode !== null) {
+      sawStatusSignal = true
+      const str = String(nativeCode).trim()
+      if (GENERIC_NON_ONLINE_STATUS_RE.test(str) || ['1', '3', '4'].includes(str)) {
+        return false
+      }
+      if (str !== '0' && !GENERIC_ONLINE_STATUS_RE.test(str)) {
+        return false
+      }
+    }
+    if (nativeLabel !== null) {
+      sawStatusSignal = true
+      const str = String(nativeLabel).trim()
+      if (GENERIC_NON_ONLINE_STATUS_RE.test(str)) return false
+      if (!GENERIC_ONLINE_STATUS_RE.test(str)) return false
+    }
+    return sawStatusSignal ? true : true
+  }
+
+  if (platform === 'liepin') {
+    const auditCode = readFirstScalarAcross(sources, ['ejobAuditCode'])
+    if (auditCode !== null && String(auditCode).trim() === '12') {
+      return false
+    }
+    const statusCode = readFirstScalarAcross(sources, ['ejobStatusCode', 'statusCode'])
+    const status = readFirstScalarAcross(sources, ['status', 'ejobStatus', 'lifecycleStatus'])
+    const activeFlag = readFirstScalarAcross(sources, ['active'])
+
+    if (activeFlag === false) return false
+
+    if (statusCode !== null) {
+      const codeStr = String(statusCode).trim()
+      if (codeStr !== '11') return false
+    }
+    if (status !== null) {
+      const statusStr = String(status).trim().toLowerCase()
+      if (statusStr === 'published' || statusStr === 'online' || statusStr === '在招' || statusStr === '招聘中') {
+        return true
+      }
+      // Strictly exclude draft(10), paused(12), ended(13), waiting(14), rejected, offline, closed, unknown
+      return false
+    }
+    if (statusCode !== null) {
+      return String(statusCode).trim() === '11'
+    }
+    return true
+  }
+
+  if (platform === 'zhilian') {
+    const stateVal = readFirstScalarAcross(sources, [
+      'state',
+      'jobState',
+      'publishState',
+      'publishStatus',
+      'status',
+      'normalizedStatus'
+    ])
+    const activeFlag = readFirstScalarAcross(sources, ['active'])
+    if (activeFlag === false) return false
+    if (stateVal !== null) {
+      const str = String(stateVal).trim()
+      if (GENERIC_NON_ONLINE_STATUS_RE.test(str)) return false
+      return GENERIC_ONLINE_STATUS_RE.test(str)
+    }
+    return true
+  }
+
+  if (platform === '51job') {
+    const sourceCollection = readFirstScalarAcross(sources, ['sourceCollection'])
+    const status = readFirstScalarAcross(sources, ['status', 'normalizedStatus'])
+    const activeFlag = readFirstScalarAcross(sources, ['active'])
+    const rawCodes = asRecord(rawObj.rawCodes)
+    const icons = asRecord(rawObj.icons)
+    const auditVal = rawCodes?.audit ?? icons?.isAudit ?? icons?.is_audit
+
+    if (activeFlag === false) return false
+    if (auditVal === 2 || auditVal === '2') return false
+    if (sourceCollection !== null) {
+      if (String(sourceCollection).trim().toLowerCase() !== 'published') return false
+    }
+    if (status !== null) {
+      const str = String(status).trim()
+      if (GENERIC_NON_ONLINE_STATUS_RE.test(str)) return false
+      return GENERIC_ONLINE_STATUS_RE.test(str)
+    }
+    return true
+  }
+
+  // Generic ('all') fallback: reject explicit non-online status signals
+  const genericStatus = readFirstScalarAcross(sources, ['normalizedStatus', 'status', 'state'])
+  const activeFlag = readFirstScalarAcross(sources, ['active'])
+  if (activeFlag === false) return false
+  if (genericStatus !== null && GENERIC_NON_ONLINE_STATUS_RE.test(String(genericStatus).trim())) {
+    return false
+  }
+  return true
+}
+
+/**
+ * Extracts live active job entries from arbitrary `recruit-{liepin,boss,zhilian,51job} jobs` CLI payloads,
+ * enforcing two-layer Fail-Closed online-only filtering across all 4 platforms.
  */
 export function extractLivePlatformJobs(
   platform: JobPromptPlatform,
   payload: unknown
 ): LiveJobDiscoveryItem[] {
+  // Top-level Zhilian request.states guard: if a non-RELEASED query was explicitly executed, never treat its rows as live online jobs!
+  const rootObj = asRecord(payload)
+  if (platform === 'zhilian' && rootObj) {
+    const reqObj = asRecord(rootObj.request) ?? asRecord(asRecord(rootObj.data)?.request)
+    const reqStates = reqObj?.states
+    if (Array.isArray(reqStates) && reqStates.length > 0) {
+      const normalizedStates = reqStates.map((s) => String(s ?? '').trim().toUpperCase()).filter(Boolean)
+      if (normalizedStates.length > 0 && !normalizedStates.includes('RELEASED')) {
+        return []
+      }
+    }
+  }
+
   const candidates: unknown[] = []
   if (Array.isArray(payload)) {
     candidates.push(...payload)
   } else {
-    const root = asRecord(payload)
+    const root = rootObj
     if (root) {
       const nestedData = asRecord(root.data)
       const nestedResponse = asRecord(root.response)
@@ -422,6 +615,7 @@ export function extractLivePlatformJobs(
   for (const raw of candidates) {
     const obj = asRecord(raw)
     if (!obj) continue
+    if (!isLiveOnlinePlatformJob(platform, obj)) continue
     const jobId = pickNonEmptyString(obj, [
       'jobId',
       'encryptJobId',
@@ -856,6 +1050,7 @@ export class JobPromptStore {
         calibratedAt: nextCalibratedAt,
         ...(nextHandedOverAt !== null ? { handedOverAt: nextHandedOverAt } : {}),
         ...(nextAutoPushConfig !== undefined ? { autoPushConfig: nextAutoPushConfig } : {}),
+        ...(existingItem?.boundFrom !== undefined ? { boundFrom: existingItem.boundFrom } : {}),
         ...(resolvedAccountId ? { accountId: resolvedAccountId } : {}),
         ...(resolvedAccountLabel ? { accountLabel: resolvedAccountLabel } : {}),
         ...(resolvedAccountName ? { accountName: resolvedAccountName } : {})
@@ -1123,38 +1318,40 @@ export class JobPromptStore {
         }
 
         // 2. Mark archivedJobs of THIS (platform, accScope) missing from liveJobs as 'offline' (NEVER touch other accounts!)
-        for (let i = 0; i < nextArchived.length; i += 1) {
-          const entry = nextArchived[i]
-          if (entry.platform !== platform) continue
-          if (normalizeJobAccountScope(entry.accountId) !== accScope) continue
-          const stillLive = entry.jobId
-            ? bucket.liveIds.has(entry.jobId)
-            : bucket.liveNormTitles.has(normalizeJobTitleForMatch(entry.jobTitle))
-          if (!stillLive) {
-            nextArchived[i] = {
-              ...entry,
-              jobStatus: 'offline'
-            }
-          }
-        }
-
-        // 3. Mark saved items of THIS (platform, accScope) missing from liveJobs as 'offline' (NEVER touch other accounts!)
-        for (let i = 0; i < nextItems.length; i += 1) {
-          const item = nextItems[i]
-          if (item.platform !== platform) continue
-          if (normalizeJobAccountScope(item.accountId) !== accScope) continue
-          if (item.jobId) {
-            if (!bucket.liveIds.has(item.jobId)) {
-              nextItems[i] = {
-                ...item,
+        if (!options.skipOfflineReconcile) {
+          for (let i = 0; i < nextArchived.length; i += 1) {
+            const entry = nextArchived[i]
+            if (entry.platform !== platform) continue
+            if (normalizeJobAccountScope(entry.accountId) !== accScope) continue
+            const stillLive = entry.jobId
+              ? bucket.liveIds.has(entry.jobId)
+              : bucket.liveNormTitles.has(normalizeJobTitleForMatch(entry.jobTitle))
+            if (!stillLive) {
+              nextArchived[i] = {
+                ...entry,
                 jobStatus: 'offline'
               }
             }
-          } else if (item.jobStatus === 'active') {
-            if (!bucket.liveNormTitles.has(normalizeJobTitleForMatch(item.jobTitle))) {
-              nextItems[i] = {
-                ...item,
-                jobStatus: 'offline'
+          }
+
+          // 3. Mark saved items of THIS (platform, accScope) missing from liveJobs as 'offline' (NEVER touch other accounts!)
+          for (let i = 0; i < nextItems.length; i += 1) {
+            const item = nextItems[i]
+            if (item.platform !== platform) continue
+            if (normalizeJobAccountScope(item.accountId) !== accScope) continue
+            if (item.jobId) {
+              if (!bucket.liveIds.has(item.jobId)) {
+                nextItems[i] = {
+                  ...item,
+                  jobStatus: 'offline'
+                }
+              }
+            } else if (item.jobStatus === 'active') {
+              if (!bucket.liveNormTitles.has(normalizeJobTitleForMatch(item.jobTitle))) {
+                nextItems[i] = {
+                  ...item,
+                  jobStatus: 'offline'
+                }
               }
             }
           }
@@ -1303,8 +1500,272 @@ export class JobPromptStore {
   }
 
   /**
+   * Lists configured offline historical standards (`jobStatus === 'offline' && prompt.trim().length > 0`)
+   * with honest Zhiyu stats (`null` when no real Zhiyu outcomes exist) and `disabledPlatforms` filtering.
+   */
+  async listHistoricalStandards(
+    options: {
+      platform?: JobPromptPlatform
+      accountId?: string
+      disabledPlatforms?: readonly PlatformId[]
+      zhiyuStatsByJob?: ReadonlyMap<string, HistoricalStandardZhiyuStats>
+    } = {}
+  ): Promise<HistoricalStandardEntry[]> {
+    const file = await this.readFile()
+    const disabledSet = new Set<PlatformId>(normalizeDisabledPlatforms(options.disabledPlatforms))
+    const filterAccountScope =
+      options.accountId && options.accountId.trim()
+        ? normalizeJobAccountScope(options.accountId)
+        : null
+
+    const entries: HistoricalStandardEntry[] = []
+    for (const item of file.items) {
+      if (item.jobStatus !== 'offline') continue
+      if (!item.prompt || item.prompt.trim().length === 0) continue
+      if (item.platform !== 'all' && disabledSet.has(item.platform)) continue
+      if (options.platform && !platformMatches(item.platform, options.platform)) continue
+      if (filterAccountScope && item.platform !== 'all') {
+        if (normalizeJobAccountScope(item.accountId) !== filterAccountScope) continue
+      }
+
+      const normTitle = normalizeJobTitleForMatch(item.jobTitle)
+      const statsCandidate =
+        options.zhiyuStatsByJob?.get(item.jobKey) ??
+        options.zhiyuStatsByJob?.get(normTitle) ??
+        null
+      const honestStats =
+        statsCandidate && statsCandidate.pushedCount > 0 ? statsCandidate : null
+
+      entries.push({
+        jobKey: item.jobKey,
+        platform: item.platform,
+        jobId: item.jobId,
+        jobTitle: item.jobTitle,
+        prompt: item.prompt,
+        ...(item.platformKeywords ? { platformKeywords: structuredClone(item.platformKeywords) } : {}),
+        calibrationStatus: item.calibrationStatus ?? 'calibrating',
+        version: item.version ?? 1,
+        updatedAt: item.updatedAt,
+        lastSeenOnlineAt: item.lastSeenOnlineAt ?? null,
+        ...(item.accountId ? { accountId: item.accountId } : {}),
+        ...(item.accountLabel ? { accountLabel: item.accountLabel } : {}),
+        ...(item.accountName ? { accountName: item.accountName } : {}),
+        zhiyuStats: honestStats
+      })
+    }
+
+    return entries.sort((a, b) => Date.parse(b.updatedAt) - Date.parse(a.updatedAt))
+  }
+
+  /**
+   * Deep-clones a historical standard (`prompt` + `platformKeywords`) onto a target live job:
+   * - Supports cross-platform reuse (e.g. BOSS -> Zhilian) without mutating the source standard.
+   * - Strict `(targetPlatform, targetAccountId)` isolation.
+   * - Double-confirm overwrite guard (`confirmOverwrite !== true` throws 409 preview when target already has prompt).
+   * - Preserves pre-overwrite snapshot in `revisions` for 1-click rollback.
+   * - Safety valve: forces `calibrationStatus: 'calibrating'` and NEVER auto-enables `autoPushConfig.enabled`.
+   */
+  async bindFromHistory(rawInput: BindFromHistoryInput): Promise<BindFromHistoryResult> {
+    const validated = bindFromHistoryInputSchema.parse(rawInput)
+    const cleanSourceKey = sanitizeExplicitJobKey(validated.sourceJobKey)
+    const effectiveAccountId =
+      validated.targetPlatform === 'all' ? null : (validated.targetAccountId ?? null)
+    const effectiveAccountScope = normalizeJobAccountScope(effectiveAccountId)
+    const targetJobKey = validated.targetJobKey
+      ? sanitizeExplicitJobKey(validated.targetJobKey)
+      : buildJobPromptKey(
+          validated.targetPlatform,
+          validated.targetJobId ?? null,
+          validated.targetJobTitle,
+          effectiveAccountId
+        )
+
+    return this.runSerialized(async () => {
+      const file = await this.readFile()
+      const source = file.items.find((item) => item.jobKey === cleanSourceKey)
+      if (!source || source.prompt.trim().length === 0) {
+        const err = new Error(
+          `HISTORICAL_STANDARD_NOT_FOUND: 未找到可用的过往标准（${cleanSourceKey}）`
+        ) as Error & { code?: string }
+        err.code = 'HISTORICAL_STANDARD_NOT_FOUND'
+        throw err
+      }
+
+      const existingTarget = file.items.find((item) => item.jobKey === targetJobKey)
+      const hasExistingPrompt = Boolean(existingTarget && existingTarget.prompt.trim().length > 0)
+
+      if (hasExistingPrompt && validated.confirmOverwrite !== true) {
+        const preview: BindFromHistoryOverwritePreview = {
+          requiresOverwriteConfirm: true,
+          targetJobKey,
+          existingVersion: existingTarget!.version ?? 1,
+          existingUpdatedAt: existingTarget!.updatedAt,
+          existingPromptPreview: existingTarget!.prompt.slice(0, 260),
+          sourceJobKey: source.jobKey,
+          sourceJobTitle: source.jobTitle,
+          sourcePlatform: source.platform,
+          sourceVersion: source.version ?? 1
+        }
+        const err = new Error(
+          `目标在招岗位已有筛选条件（v${preview.existingVersion}），请二次确认覆盖；覆盖前将自动保存原版本快照以支持一键回滚。`
+        ) as Error & { code?: string; details?: Record<string, unknown> }
+        err.code = 'TARGET_PROMPT_EXISTS_CONFIRM_REQUIRED'
+        err.details = preview as unknown as Record<string, unknown>
+        throw err
+      }
+
+      const nowIso = new Date().toISOString()
+      const normTitle = normalizeJobTitleForMatch(validated.targetJobTitle)
+      const matchingArchived = file.archivedJobs.find(
+        (arch) =>
+          arch.jobKey === targetJobKey ||
+          (arch.platform === validated.targetPlatform &&
+            normalizeJobAccountScope(arch.accountId) === effectiveAccountScope &&
+            ((validated.targetJobId && arch.jobId === validated.targetJobId) ||
+              (!validated.targetJobId && normalizeJobTitleForMatch(arch.jobTitle) === normTitle)))
+      )
+
+      const inheritedStatus: JobPromptLifecycleStatus =
+        existingTarget?.jobStatus && existingTarget.jobStatus !== 'unknown'
+          ? existingTarget.jobStatus
+          : matchingArchived?.jobStatus ?? 'active'
+      const inheritedLastSeen =
+        existingTarget?.lastSeenOnlineAt ?? matchingArchived?.lastSeenOnlineAt ?? nowIso
+
+      // Deep clone prompt & platformKeywords so subsequent edits NEVER pollute source standard
+      const copiedPrompt = String(source.prompt)
+      const copiedKeywords = source.platformKeywords
+        ? normalizePlatformKeywords(structuredClone(source.platformKeywords))
+        : undefined
+
+      const prevVersion = existingTarget?.version ?? (existingTarget ? 1 : 0)
+      const nextVersion = existingTarget ? Math.max(1, prevVersion) + 1 : 1
+
+      // Ensure pre-overwrite revision snapshot is preserved for 1-click rollback
+      const baseRevisions: JobPromptRevision[] = existingTarget?.revisions
+        ? existingTarget.revisions.map((r) => ({
+            ...r,
+            ...(r.platformKeywords ? { platformKeywords: structuredClone(r.platformKeywords) } : {})
+          }))
+        : []
+
+      let previousRevisionVersion: number | null = null
+      if (hasExistingPrompt && existingTarget) {
+        const existingVer = Math.max(1, existingTarget.version ?? 1)
+        previousRevisionVersion = existingVer
+        const alreadySnapshotted = baseRevisions.some((r) => r.version === existingVer)
+        if (!alreadySnapshotted) {
+          baseRevisions.unshift({
+            version: existingVer,
+            prompt: existingTarget.prompt,
+            ...(existingTarget.platformKeywords
+              ? { platformKeywords: structuredClone(existingTarget.platformKeywords) }
+              : {}),
+            summary: `覆盖前自动留存快照 v${existingVer}`,
+            feedbackCount: 0,
+            createdAt: existingTarget.updatedAt
+          })
+        }
+      }
+
+      const sourceVersion = source.version ?? 1
+      const boundFrom: JobPromptBoundFrom = {
+        jobKey: source.jobKey,
+        jobTitle: source.jobTitle,
+        platform: source.platform,
+        accountId: source.accountId ?? null,
+        version: sourceVersion,
+        boundAt: nowIso
+      }
+
+      const newRevSnapshot: JobPromptRevision = {
+        version: nextVersion,
+        prompt: copiedPrompt,
+        ...(copiedKeywords ? { platformKeywords: structuredClone(copiedKeywords) } : {}),
+        summary: `从过往标准库复用：《${source.jobTitle}》(v${sourceVersion})`,
+        feedbackCount: 0,
+        createdAt: nowIso
+      }
+      const nextRevisions = [
+        newRevSnapshot,
+        ...baseRevisions.filter((r) => r.version !== nextVersion)
+      ].slice(0, MAX_REVISIONS_PER_JOB)
+
+      // Auto-push hard safety valve: NEVER auto-enable autoPushConfig on bound job!
+      const nextAutoPushConfig: JobAutoPushConfig | null = existingTarget?.autoPushConfig
+        ? {
+            ...existingTarget.autoPushConfig,
+            reviewerIds: [...existingTarget.autoPushConfig.reviewerIds],
+            reviewerProfiles: existingTarget.autoPushConfig.reviewerProfiles.map((p) => ({ ...p })),
+            enabled: false,
+            enabledAt: null,
+            updatedAt: nowIso
+          }
+        : null
+
+      const resolvedAccountId =
+        validated.targetPlatform === 'all'
+          ? null
+          : (effectiveAccountId ?? existingTarget?.accountId ?? matchingArchived?.accountId ?? null)
+      const resolvedAccountLabel =
+        validated.targetPlatform === 'all'
+          ? null
+          : (validated.targetAccountLabel ??
+            existingTarget?.accountLabel ??
+            matchingArchived?.accountLabel ??
+            null)
+      const resolvedAccountName =
+        validated.targetPlatform === 'all'
+          ? null
+          : (validated.targetAccountName ??
+            existingTarget?.accountName ??
+            matchingArchived?.accountName ??
+            null)
+
+      const record: JobPromptRecord = {
+        jobKey: targetJobKey,
+        platform: validated.targetPlatform,
+        jobId: validated.targetJobId ?? existingTarget?.jobId ?? matchingArchived?.jobId ?? null,
+        jobTitle: validated.targetJobTitle,
+        prompt: copiedPrompt,
+        updatedAt: nowIso,
+        jobStatus: inheritedStatus,
+        lastSeenOnlineAt: inheritedLastSeen,
+        ...(copiedKeywords ? { platformKeywords: copiedKeywords } : {}),
+        calibrationStatus: 'calibrating',
+        version: nextVersion,
+        revisions: nextRevisions,
+        calibratedAt: existingTarget?.calibratedAt ?? null,
+        ...(existingTarget?.handedOverAt ? { handedOverAt: existingTarget.handedOverAt } : {}),
+        autoPushConfig: nextAutoPushConfig,
+        boundFrom,
+        ...(resolvedAccountId ? { accountId: resolvedAccountId } : {}),
+        ...(resolvedAccountLabel ? { accountLabel: resolvedAccountLabel } : {}),
+        ...(resolvedAccountName ? { accountName: resolvedAccountName } : {})
+      }
+
+      const nextItems = file.items.filter((item) => item.jobKey !== targetJobKey)
+      nextItems.unshift(record)
+      await this.writeFile({
+        version: 1,
+        updatedAt: nowIso,
+        items: nextItems,
+        archivedJobs: file.archivedJobs
+      })
+
+      return {
+        item: record,
+        overwroteExisting: hasExistingPrompt,
+        previousRevisionVersion,
+        boundFrom
+      }
+    })
+  }
+
+  /**
    * Aggregates unique discoverable jobs across saved prompts, live platform jobs, archived jobs,
    * and local TalentPoolStore jobs — preserving strict per-account separation (Plan A).
+   * Pass `includeUnconfiguredOffline: false` to hide unconfigured offline shells and orphan talent-pool jobs.
    */
   async listAvailableJobs(
     options: {
@@ -1312,14 +1773,19 @@ export class JobPromptStore {
       liveJobs?: readonly LiveJobDiscoveryItem[]
       platform?: JobPromptPlatform
       accountId?: string
+      includeUnconfiguredOffline?: boolean
+      disabledPlatforms?: readonly PlatformId[]
     } = {}
   ): Promise<AvailableJobOption[]> {
     const file = await this.readFile()
+    const includeUnconfiguredOffline = options.includeUnconfiguredOffline ?? true
+    const disabledSet = new Set<PlatformId>(normalizeDisabledPlatforms(options.disabledPlatforms))
     const filterAccountScope =
       options.accountId && options.accountId.trim()
         ? normalizeJobAccountScope(options.accountId)
         : null
     const savedItems = file.items.filter((item) => {
+      if (item.platform !== 'all' && disabledSet.has(item.platform)) return false
       if (options.platform && !platformMatches(item.platform, options.platform)) return false
       if (filterAccountScope && item.platform !== 'all') {
         return normalizeJobAccountScope(item.accountId) === filterAccountScope
@@ -1327,6 +1793,7 @@ export class JobPromptStore {
       return true
     })
     const archivedItems = file.archivedJobs.filter((item) => {
+      if (item.platform !== 'all' && disabledSet.has(item.platform)) return false
       if (options.platform && !platformMatches(item.platform, options.platform)) return false
       if (filterAccountScope && item.platform !== 'all') {
         return normalizeJobAccountScope(item.accountId) === filterAccountScope
@@ -1402,6 +1869,7 @@ export class JobPromptStore {
         item.autoPushConfig.reviewerIds.length > 0
           ? { autoPushEnabled: true }
           : {}),
+        ...(item.boundFrom ? { boundFrom: item.boundFrom } : {}),
         ...(item.accountId ? { accountId: item.accountId } : {}),
         ...(item.accountLabel ? { accountLabel: item.accountLabel } : {}),
         ...(item.accountName ? { accountName: item.accountName } : {})
@@ -1492,6 +1960,9 @@ export class JobPromptStore {
         }
         continue
       }
+      if (!includeUnconfiguredOffline && arch.jobStatus === 'offline') {
+        continue
+      }
       const opt: AvailableJobOption = {
         jobKey: arch.jobKey,
         platform: arch.platform,
@@ -1513,12 +1984,13 @@ export class JobPromptStore {
       registerKeys(opt)
     }
 
-    // 4. Local TalentPoolStore jobs
-    if (options.talentPoolStore) {
+    // 4. Local TalentPoolStore jobs (excluded when `includeUnconfiguredOffline === false` so orphan pool jobs don't pollute drawer)
+    if (options.talentPoolStore && includeUnconfiguredOffline) {
       const pool = await options.talentPoolStore.listTalentPool().catch(() => null)
       if (pool?.items.length) {
         for (const entry of pool.items) {
           const platform: JobPromptPlatform = entry.platform
+          if (disabledSet.has(platform)) continue
           if (!platformMatches(platform, options.platform)) continue
           const cleanTitle = entry.latestJobTitle?.trim() || ''
           const cleanId =
@@ -1561,7 +2033,11 @@ export class JobPromptStore {
     const sourceRank = (s: AvailableJobOption['source']): number =>
       s === 'saved' ? 0 : s === 'live_liepin' || s === 'live_platform' ? 1 : s === 'archived' ? 2 : 3
 
-    return result.sort((a, b) => {
+    const filteredResult = includeUnconfiguredOffline
+      ? result
+      : result.filter((opt) => !(opt.jobStatus === 'offline' && !opt.hasPrompt))
+
+    return filteredResult.sort((a, b) => {
       const srDiff = statusRank(a.jobStatus) - statusRank(b.jobStatus)
       if (srDiff !== 0) return srDiff
       if (a.hasPrompt !== b.hasPrompt) return a.hasPrompt ? -1 : 1

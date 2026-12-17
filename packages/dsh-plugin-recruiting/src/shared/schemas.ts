@@ -547,6 +547,15 @@ export const jobAutoPushConfigInputSchema = jobAutoPushConfigSchema.refine(
   }
 )
 
+export const jobPromptBoundFromSchema = z.object({
+  jobKey: z.string().min(1).max(200),
+  jobTitle: z.string().min(1).max(200),
+  platform: jobPromptPlatformSchema,
+  accountId: z.string().max(40).nullable().optional(),
+  version: z.number().int().min(1),
+  boundAt: z.string().min(1)
+})
+
 export const jobPromptRecordSchema = z.object({
   jobKey: z.string().min(1).max(200),
   platform: jobPromptPlatformSchema,
@@ -569,9 +578,60 @@ export const jobPromptRecordSchema = z.object({
     }))
     .nullable()
     .optional(),
+  boundFrom: jobPromptBoundFromSchema.nullable().optional(),
   accountId: z.string().max(40).nullable().optional(),
   accountLabel: z.string().max(80).nullable().optional(),
   accountName: z.string().max(120).nullable().optional()
+})
+
+export const bindFromHistoryInputSchema = z.object({
+  sourceJobKey: z
+    .string()
+    .trim()
+    .min(1, '源历史标准 jobKey 不能为空')
+    .max(200)
+    .refine(
+      (v) => !v.includes('\0') && !v.includes('..') && !v.includes('/') && !v.includes('\\'),
+      { message: 'sourceJobKey 包含非法字符' }
+    ),
+  targetJobKey: z
+    .union([z.string().trim().min(1).max(200), z.literal(''), z.null()])
+    .optional()
+    .refine(
+      (v) =>
+        !v ||
+        (!v.includes('\0') && !v.includes('..') && !v.includes('/') && !v.includes('\\')),
+      { message: 'targetJobKey 包含非法字符' }
+    )
+    .transform((v) => (typeof v === 'string' && v.trim() ? v.trim() : null)),
+  targetPlatform: jobPromptPlatformSchema.default('liepin'),
+  targetJobId: z
+    .union([z.string().trim().min(1).max(120), z.literal(''), z.null()])
+    .optional()
+    .transform((v) => (typeof v === 'string' && v.trim() ? v.trim() : null)),
+  targetJobTitle: z.string().trim().min(1, '目标岗位名称不能为空').max(200),
+  targetAccountId: z
+    .union([z.string().trim().min(1).max(40), z.literal(''), z.null()])
+    .optional()
+    .transform((v) => (typeof v === 'string' && v.trim() ? v.trim() : null)),
+  targetAccountLabel: z
+    .union([z.string().trim().min(1).max(80), z.literal(''), z.null()])
+    .optional()
+    .transform((v) => (typeof v === 'string' && v.trim() ? v.trim() : null)),
+  targetAccountName: z
+    .union([z.string().trim().min(1).max(120), z.literal(''), z.null()])
+    .optional()
+    .transform((v) => (typeof v === 'string' && v.trim() ? v.trim() : null)),
+  confirmOverwrite: z.boolean().optional().default(false)
+})
+
+export const zhiyuScreeningStatusSchema = z.enum(['interview', 'hold', 'reject', 'pending'])
+
+export const zhiyuSyncResultsInputSchema = z.object({
+  force: z.boolean().optional().default(false),
+  jobTitle: z.string().trim().max(200).optional(),
+  batchIds: z.array(z.string().trim().min(1).max(160)).max(50).optional(),
+  maxBatches: z.number().int().min(1).max(50).optional()
 })
 
 export const jobPromptFileSchema = z.object({
@@ -622,7 +682,10 @@ export const calibrationFeedbackItemSchema = z.object({
   aiDecision: z.enum(['recommend', 'review', 'reject']),
   humanVerdict: z.enum(['aligned', 'false_positive', 'false_negative']),
   calibrationNote: z.string().max(600).default(''),
-  summarySnippet: z.string().max(400).optional()
+  summarySnippet: z.string().max(400).optional(),
+  source: z.enum(['hr_calibration', 'zhiyu_business_reject']).optional(),
+  reviewerName: z.string().max(80).optional(),
+  zhiyuBatchId: z.string().max(160).optional()
 })
 
 export const calibrateJobPromptInputSchema = z.object({

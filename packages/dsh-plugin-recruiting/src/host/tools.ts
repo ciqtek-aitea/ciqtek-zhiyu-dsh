@@ -3135,6 +3135,12 @@ export function createRecruitingToolRegistry(
         account: input.account,
         isWriteAction: false
       })
+      const effectiveZhilianStates =
+        input.platform === 'zhilian' ? (input.states?.trim() || 'RELEASED') : input.states
+      const isZhilianNonReleasedOrPaged =
+        input.platform === 'zhilian' &&
+        (effectiveZhilianStates?.trim().toUpperCase() !== 'RELEASED' ||
+          (input.page !== undefined && input.page > 1))
       const { result } = await runForResolvedAccount(
         'recruit_channel_jobs',
         input as unknown as Record<string, unknown>,
@@ -3142,12 +3148,12 @@ export function createRecruitingToolRegistry(
         () =>
           cliRunner.channelJobs(input.platform, {
             page: input.page,
-            states: input.states
+            states: effectiveZhilianStates
           })
       )
       if (result.ok && result.data) {
         const liveJobs = extractLivePlatformJobs(input.platform, result.data)
-        if (liveJobs.length > 0) {
+        if (liveJobs.length > 0 && !isZhilianNonReleasedOrPaged) {
           if (captureBatchStore) {
             for (const j of liveJobs) {
               captureBatchStore.rememberJobTitle(input.platform, j.jobId, j.jobTitle)
@@ -3157,7 +3163,8 @@ export function createRecruitingToolRegistry(
             .reconcileLiveJobs(input.platform, liveJobs, {
               accountId: resolved.accountId,
               accountLabel: resolved.label,
-              accountName: resolved.accountName
+              accountName: resolved.accountName,
+              skipOfflineReconcile: input.platform === 'zhilian' && liveJobs.length >= 20
             })
             .catch(() => undefined)
         }

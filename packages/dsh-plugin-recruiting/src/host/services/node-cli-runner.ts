@@ -7774,6 +7774,130 @@ export class NodeCliRunner {
     })
   }
 
+  /**
+   * Fetches all currently published/online jobs for a platform:
+   * - Zhilian: explicitly passes `--states RELEASED` and paginates `page = 1..maxPages` (default 10, pageSize=20),
+   *   stopping on `<20` items or 0 new job IDs, and marking `truncated: true` if maxPages is exhausted on a full page.
+   * - Liepin / BOSS / 51job: delegates to their native multi-page `jobs` commands (filtered Fail-Closed by `extractLivePlatformJobs`).
+   */
+  async channelJobsAllOnline(
+    platform: PlatformId,
+    options: { workspaceDir?: string; maxPages?: number } = {}
+  ): Promise<CliExecutionResult<LiepinJobsData & { pagesRead?: number; truncated?: boolean }>> {
+    if (platform === 'liepin') {
+      return this.runChannelCommand<LiepinJobsData>('liepin', ['jobs'], {
+        workspaceDir: options.workspaceDir
+      })
+    }
+    if (platform !== 'zhilian') {
+      return this.channelJobs(platform, { workspaceDir: options.workspaceDir })
+    }
+
+    const maxPages = Math.max(1, Math.min(25, Math.trunc(options.maxPages ?? 10)))
+    const pageSize = 20
+    const mergedItems: Array<Record<string, unknown>> = []
+    const seenIds = new Set<string>()
+    let firstResult: CliExecutionResult<LiepinJobsData> | null = null
+    let lastResult: CliExecutionResult<LiepinJobsData> | null = null
+    let pagesRead = 0
+    let truncated = false
+
+    const extractPageRows = (data: unknown): Array<Record<string, unknown>> => {
+      if (Array.isArray(data)) {
+        return data.filter((item): item is Record<string, unknown> => isPlainRecord(item))
+      }
+      if (!isPlainRecord(data)) return []
+      const nestedData = isPlainRecord(data.data) ? data.data : null
+      const nestedResp = isPlainRecord(data.response) ? data.response : null
+      const nestedDataResp = nestedData && isPlainRecord(nestedData.response) ? nestedData.response : null
+      const candidates = [
+        data.items,
+        data.jobs,
+        data.list,
+        data.data,
+        nestedData?.items,
+        nestedData?.jobs,
+        nestedData?.list,
+        nestedResp?.data,
+        nestedResp?.items,
+        nestedDataResp?.data,
+        nestedDataResp?.items
+      ]
+      for (const src of candidates) {
+        if (Array.isArray(src)) {
+          return src.filter((item): item is Record<string, unknown> => isPlainRecord(item))
+        }
+      }
+      return []
+    }
+
+    const rowStableId = (row: Record<string, unknown>, idx: number, page: number): string => {
+      for (const key of ['jobNumber', 'jobId', 'id', 'positionId', 'job_id'] as const) {
+        const val = row[key]
+        if (typeof val === 'string' && val.trim()) return val.trim()
+        if (typeof val === 'number' && Number.isFinite(val)) return String(val)
+      }
+      const title =
+        typeof row.jobTitle === 'string'
+          ? row.jobTitle
+          : typeof row.jobName === 'string'
+            ? row.jobName
+            : typeof row.title === 'string'
+              ? row.title
+              : ''
+      return title.trim() ? `title:${title.trim().toLowerCase()}` : `page:${page}:idx:${idx}`
+    }
+
+    for (let page = 1; page <= maxPages; page += 1) {
+      const res = await this.channelJobs('zhilian', {
+        page,
+        states: 'RELEASED',
+        workspaceDir: options.workspaceDir
+      })
+      if (!firstResult) firstResult = res
+      lastResult = res
+      if (!res.ok) {
+        if (page === 1) {
+          return res
+        }
+        // Page 2+ failed transiently: preserve page 1..N-1 jobs and mark truncated so we NEVER falsely offline remaining jobs
+        truncated = true
+        break
+      }
+      pagesRead += 1
+      const rows = extractPageRows(res.data)
+      let added = 0
+      for (let i = 0; i < rows.length; i += 1) {
+        const row = rows[i]!
+        const id = rowStableId(row, i, page)
+        if (seenIds.has(id)) continue
+        seenIds.add(id)
+        mergedItems.push(row)
+        added += 1
+      }
+      if (rows.length < pageSize || added === 0) {
+        break
+      }
+      if (page === maxPages) {
+        truncated = true
+      }
+    }
+
+    const base = firstResult ?? lastResult!
+    return {
+      ...base,
+      ok: true,
+      data: {
+        ...(isPlainRecord(base.data) ? base.data : {}),
+        items: mergedItems,
+        jobs: mergedItems,
+        pagesRead,
+        truncated,
+        request: { states: ['RELEASED'] }
+      }
+    }
+  }
+
   async channelDoctor(
     platform: PlatformId,
     workspaceDir?: string

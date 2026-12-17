@@ -574,6 +574,7 @@ export interface ReviewCandidate {
   occurrenceIndex?: number
   priorBatchNumbers?: number[]
   crossPlatformDuplicates?: CrossPlatformDuplicateMatch[]
+  zhiyuScreening?: CandidateZhiyuScreeningSnapshot | null
 }
 
 export type CaptureBatchSource = 'ai_turn' | 'review_round' | 'legacy_inferred'
@@ -677,6 +678,8 @@ export interface CaptureBatchListResponse {
   }
   jobs?: string[]
   recommendedJobOptions?: RecommendedJobOption[]
+  zhiyuLastSyncAt?: string | null
+  zhiyuDegradedError?: ZhiyuSyncDegradedError | null
 }
 
 export interface JobContext {
@@ -1197,6 +1200,7 @@ export interface TalentPoolCandidateProfile {
   greetedAccountLabel?: string | null
   contactMeta?: CandidateFollowUpHandle | null
   latestPushState: CandidatePushState | null
+  zhiyuScreening?: CandidateZhiyuScreeningSnapshot | null
   evaluationCount: number
   evaluations: TalentPoolEvaluationRecord[]
   hasOriginalResume: boolean
@@ -1253,6 +1257,7 @@ export interface TalentPoolIndexEntry {
   greetedAccountLabel?: string | null
   contactMeta?: CandidateFollowUpHandle | null
   latestPushState?: CandidatePushState | null
+  zhiyuScreening?: CandidateZhiyuScreeningSnapshot | null
   evaluationCount: number
   hasOriginalResume: boolean
   originalResumeSha256: string | null
@@ -1308,6 +1313,7 @@ export interface TalentPoolListResponse {
 export interface TalentPoolCandidateDetail {
   profile: TalentPoolCandidateProfile
   originalResume: ArchivedOriginalResume | null
+  zhiyuScreening?: CandidateZhiyuScreeningSnapshot | null
   /**
    * Transient, strictly local authenticated HR desktop-only allowlisted zhaopin contact/action URLs
    * extracted on demand from an archived Zhilian official PDF. NEVER persisted to disk or exposed to Bot tools.
@@ -1414,6 +1420,194 @@ export interface AutoPushAttemptResult {
   doNotCallZhiyuPushAgain: boolean
 }
 
+export interface JobPromptBoundFrom {
+  jobKey: string
+  jobTitle: string
+  platform: JobPromptPlatform
+  accountId?: string | null
+  version: number
+  boundAt: string
+}
+
+export interface HistoricalStandardZhiyuStats {
+  pushedCount: number
+  interviewCount: number
+  rejectCount: number
+  holdCount: number
+  pendingCount: number
+  /** Integer 0..100 computed as Math.round(interviewCount / pushedCount * 100). */
+  interviewRate: number
+}
+
+export interface HistoricalStandardEntry {
+  jobKey: string
+  platform: JobPromptPlatform
+  jobId: string | null
+  jobTitle: string
+  prompt: string
+  platformKeywords?: PlatformKeywordsMap
+  calibrationStatus: JobCalibrationStatus
+  version: number
+  updatedAt: string
+  lastSeenOnlineAt: string | null
+  accountId?: string | null
+  accountLabel?: string | null
+  accountName?: string | null
+  /** Strictly null when no real Zhiyu pushed outcomes exist for this historical job. */
+  zhiyuStats: HistoricalStandardZhiyuStats | null
+}
+
+export interface HistoricalStandardRecommendation {
+  entry: HistoricalStandardEntry
+  /** Deterministic 0..100 integer similarity score (0 Token, local algorithm). */
+  similarity: number
+  matchedTokens: string[]
+  reason: string
+}
+
+export interface BindFromHistoryInput {
+  sourceJobKey: string
+  targetJobKey?: string | null
+  targetPlatform: JobPromptPlatform
+  targetJobId?: string | null
+  targetJobTitle: string
+  targetAccountId?: string | null
+  targetAccountLabel?: string | null
+  targetAccountName?: string | null
+  confirmOverwrite?: boolean
+}
+
+export interface BindFromHistoryOverwritePreview {
+  requiresOverwriteConfirm: true
+  targetJobKey: string
+  existingVersion: number
+  existingUpdatedAt: string
+  existingPromptPreview: string
+  sourceJobKey: string
+  sourceJobTitle: string
+  sourcePlatform: JobPromptPlatform
+  sourceVersion: number
+}
+
+export interface BindFromHistoryResult {
+  item: JobPromptRecord
+  overwroteExisting: boolean
+  previousRevisionVersion: number | null
+  boundFrom: JobPromptBoundFrom
+}
+
+export type ZhiyuScreeningStatus = 'interview' | 'hold' | 'reject' | 'pending'
+
+export type ZhiyuCandidateMatchMethod =
+  | 'uid_exact'
+  | 'material_id'
+  | 'batch_unique_name'
+  | 'singleton_batch'
+
+export interface ZhiyuReviewerFeedbackItem {
+  reviewId?: string | null
+  reviewerId?: string | null
+  reviewerName: string
+  status: ZhiyuScreeningStatus
+  role?: string | null
+  /** PII-sanitized (phone/email redacted), clipped to 500 chars. */
+  note: string | null
+  updatedAt: string | null
+}
+
+export interface CandidateZhiyuScreeningSnapshot {
+  batchId: string
+  batchTitle?: string | null
+  batchUrl: string | null
+  aggregatedStatus: ZhiyuScreeningStatus
+  reviewerCount: number
+  primaryReviewerName: string | null
+  primaryNote: string | null
+  latestUpdatedAt: string | null
+  reviewers: ZhiyuReviewerFeedbackItem[]
+  syncedAt: string
+  matchMethod: ZhiyuCandidateMatchMethod
+}
+
+export type ZhiyuSyncDegradedErrorCode =
+  | 'ZHIYU_AUTH_REQUIRED'
+  | 'ZHIYU_PERMISSION_DENIED'
+  | 'ZHIYU_NETWORK_ERROR'
+  | 'ZHIYU_SYNC_FAILED'
+
+export interface ZhiyuSyncDegradedError {
+  code: ZhiyuSyncDegradedErrorCode
+  status: number | null
+  message: string
+  remediation: string
+  at: string
+}
+
+export interface ZhiyuRejectFeedbackSample {
+  uid: string
+  platform: PlatformId
+  name: string
+  currentTitle?: string
+  company?: string
+  experienceYears?: string
+  aiDecision: CandidateDecision
+  reviewerName: string
+  note: string
+  batchId: string
+  updatedAt: string | null
+  summarySnippet?: string
+}
+
+export interface JobZhiyuConversionSummary {
+  jobTitle: string
+  normJobTitle: string
+  pushedCount: number
+  interviewCount: number
+  rejectCount: number
+  holdCount: number
+  pendingCount: number
+  /** Integer 0..100 when pushedCount > 0, else null. */
+  interviewRate: number | null
+  topRejectReasons: Array<{ reason: string; count: number }>
+  rejectFeedbackSamples: ZhiyuRejectFeedbackSample[]
+}
+
+export interface ZhiyuSyncResultsRequest {
+  force?: boolean
+  jobTitle?: string
+  batchIds?: string[]
+  maxBatches?: number
+}
+
+export interface ZhiyuSyncResultsResponse {
+  synced: boolean
+  skippedByTtl: boolean
+  degraded: boolean
+  degradedError: ZhiyuSyncDegradedError | null
+  cachedSnapshotAvailable: boolean
+  lastSyncAt: string | null
+  fetchedBatches: number
+  updatedCandidates: number
+  totalTrackedBatches: number
+  forbiddenBatchIds?: string[]
+  ambiguousSkippedCount?: number
+  summariesByJob: JobZhiyuConversionSummary[]
+}
+
+export interface ZhiyuResultsSummaryResponse {
+  lastSyncAt: string | null
+  degradedError: ZhiyuSyncDegradedError | null
+  totals: {
+    pushed: number
+    interview: number
+    reject: number
+    hold: number
+    pending: number
+    interviewRate: number | null
+  }
+  jobs: JobZhiyuConversionSummary[]
+}
+
 export interface JobPromptRecord {
   jobKey: string
   platform: JobPromptPlatform
@@ -1430,6 +1624,7 @@ export interface JobPromptRecord {
   calibratedAt?: string | null
   handedOverAt?: string | null
   autoPushConfig?: JobAutoPushConfig | null
+  boundFrom?: JobPromptBoundFrom | null
   accountId?: string | null
   accountLabel?: string | null
   accountName?: string | null
@@ -1454,6 +1649,7 @@ export interface AvailableJobOption {
   calibrationStatus?: JobCalibrationStatus
   version?: number
   autoPushEnabled?: boolean
+  boundFrom?: JobPromptBoundFrom | null
   accountId?: string | null
   accountLabel?: string | null
   accountName?: string | null
@@ -1480,6 +1676,10 @@ export interface JobPromptPlatformSyncItem {
 export interface JobPromptListResponse {
   items: JobPromptRecord[]
   availableJobs: AvailableJobOption[]
+  historicalStandards?: HistoricalStandardEntry[]
+  archivedJobs?: ArchivedJobSnapshot[]
+  activeJobCount?: number
+  historicalStandardCount?: number
   matched: JobPromptRecord | null
   hasPrompt: boolean
   liveSyncError?: string | null
@@ -1513,6 +1713,9 @@ export interface CalibrationFeedbackItem {
   humanVerdict: Exclude<HumanCalibrationVerdict, 'unreviewed'>
   calibrationNote: string
   summarySnippet?: string
+  source?: 'hr_calibration' | 'zhiyu_business_reject'
+  reviewerName?: string
+  zhiyuBatchId?: string
 }
 
 export interface JobPromptCalibrateRequest {

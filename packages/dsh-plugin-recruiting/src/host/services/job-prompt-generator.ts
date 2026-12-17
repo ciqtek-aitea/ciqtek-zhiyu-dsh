@@ -742,10 +742,15 @@ export class JobPromptGenerator {
         .join(' · ')
       const note = sanitizePii(item.calibrationNote || '').slice(0, 200)
       const snippet = item.summarySnippet ? sanitizePii(item.summarySnippet).slice(0, 180) : ''
+      const isZhiyuBusinessReject = item.source === 'zhiyu_business_reject'
+      const tag = isZhiyuBusinessReject
+        ? `[知遇业务不合适·面试官:${sanitizePii(item.reviewerName || '业务面试官').slice(0, 30)} | AI原判:${item.aiDecision}]`
+        : `[${verdictLabel(item.humanVerdict)} | AI原判:${item.aiDecision}]`
+      const notePrefix = isZhiyuBusinessReject ? '业务面试官评语' : 'HR纠偏理由'
       return [
-        `${idx + 1}. [${verdictLabel(item.humanVerdict)} | AI原判:${item.aiDecision}]`,
+        `${idx + 1}. ${tag}`,
         roleInfo ? `背景：${roleInfo}` : '',
-        note ? `HR纠偏理由：${note}` : '',
+        note ? `${notePrefix}：${note}` : '',
         snippet ? `简历摘要：${snippet}` : ''
       ]
         .filter(Boolean)
