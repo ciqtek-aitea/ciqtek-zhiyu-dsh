@@ -1,0 +1,2068 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="dark">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>知遇 DSH · 一账号一专属 Bot — 高保真交互原型（Item #380 · Gemini 主笔）</title>
+<style>
+/* ==========================================================================
+   Design Tokens — 1:1 aligned with packages/dsh-plugin-recruiting tokens.css
+   & Item #369 Multi-Account Semantic System
+   ========================================================================== */
+:root,
+[data-theme="light"] {
+  --bg-rail: #f5f6f8;
+  --bg-canvas: #ffffff;
+  --bg-subtle: #f8f9fb;
+  --bg-elevated: #ffffff;
+  --bg-hover: #eef0f4;
+  --bg-active: #e6e9f0;
+  --bg-inset: #f1f3f6;
+  --bg-row-selected: #f2f5ff;
+  --bg-scrim: rgba(15, 18, 26, 0.36);
+
+  --border-subtle: #eceef2;
+  --border-default: #e1e4ea;
+  --border-strong: #cdd2dc;
+
+  --text-primary: #111318;
+  --text-secondary: #4e5564;
+  --text-muted: #5f6675;
+  --text-inverse: #ffffff;
+
+  --action-primary-bg: #15181f;
+  --action-primary-hover: #282d39;
+  --action-primary-text: #ffffff;
+  --accent-ai: #3b5bdb;
+  --accent-ai-soft: rgba(59, 91, 219, 0.09);
+  --accent-ai-border: rgba(59, 91, 219, 0.28);
+
+  --status-success: #15803d;
+  --status-success-bg: rgba(21, 128, 61, 0.09);
+  --status-success-border: rgba(21, 128, 61, 0.24);
+  --status-warning: #b45309;
+  --status-warning-bg: rgba(180, 83, 9, 0.10);
+  --status-warning-border: rgba(180, 83, 9, 0.28);
+  --status-danger: #c81e1e;
+  --status-danger-bg: rgba(200, 30, 30, 0.09);
+  --status-danger-border: rgba(200, 30, 30, 0.26);
+
+  --plat-liepin-fg: #c2410c;
+  --plat-liepin-bg: rgba(234, 88, 12, 0.10);
+  --plat-liepin-border: rgba(194, 65, 12, 0.30);
+  --plat-boss-fg: #0f766e;
+  --plat-boss-bg: rgba(13, 148, 136, 0.10);
+  --plat-boss-border: rgba(15, 118, 110, 0.30);
+  --plat-zhilian-fg: #1d4ed8;
+  --plat-zhilian-bg: rgba(37, 99, 235, 0.10);
+  --plat-zhilian-border: rgba(29, 78, 216, 0.30);
+  --plat-51job-fg: #7e22ce;
+  --plat-51job-bg: rgba(147, 51, 234, 0.10);
+  --plat-51job-border: rgba(126, 34, 206, 0.30);
+
+  --font-sans: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Inter", "PingFang SC", "Hiragino Sans GB", sans-serif;
+  --font-mono: "SF Mono", "JetBrains Mono", ui-monospace, Menlo, Consolas, monospace;
+  color-scheme: light;
+}
+
+[data-theme="dark"] {
+  --bg-rail: #0f1115;
+  --bg-canvas: #14171d;
+  --bg-subtle: #181c24;
+  --bg-elevated: #1c202a;
+  --bg-hover: #222733;
+  --bg-active: #293040;
+  --bg-inset: #101318;
+  --bg-row-selected: rgba(109, 141, 255, 0.13);
+  --bg-scrim: rgba(0, 0, 0, 0.62);
+
+  --border-subtle: #1f242f;
+  --border-default: #282e3b;
+  --border-strong: #394152;
+
+  --text-primary: #eceff4;
+  --text-secondary: #a1a9b8;
+  --text-muted: #9098a8;
+  --text-inverse: #111318;
+
+  --action-primary-bg: #eef1f6;
+  --action-primary-hover: #ffffff;
+  --action-primary-text: #111318;
+  --accent-ai: #7494ff;
+  --accent-ai-soft: rgba(116, 148, 255, 0.14);
+  --accent-ai-border: rgba(116, 148, 255, 0.34);
+
+  --status-success: #34d399;
+  --status-success-bg: rgba(52, 211, 153, 0.13);
+  --status-success-border: rgba(52, 211, 153, 0.28);
+  --status-warning: #fbbf24;
+  --status-warning-bg: rgba(251, 191, 36, 0.13);
+  --status-warning-border: rgba(251, 191, 36, 0.32);
+  --status-danger: #f87171;
+  --status-danger-bg: rgba(248, 113, 113, 0.14);
+  --status-danger-border: rgba(248, 113, 113, 0.32);
+
+  --plat-liepin-fg: #fb923c;
+  --plat-liepin-bg: rgba(249, 115, 22, 0.15);
+  --plat-liepin-border: rgba(251, 146, 60, 0.38);
+  --plat-boss-fg: #2dd4bf;
+  --plat-boss-bg: rgba(20, 184, 166, 0.15);
+  --plat-boss-border: rgba(45, 212, 191, 0.38);
+  --plat-zhilian-fg: #60a5fa;
+  --plat-zhilian-bg: rgba(59, 130, 246, 0.15);
+  --plat-zhilian-border: rgba(96, 165, 250, 0.38);
+  --plat-51job-fg: #c084fc;
+  --plat-51job-bg: rgba(168, 85, 247, 0.15);
+  --plat-51job-border: rgba(192, 132, 252, 0.38);
+
+  color-scheme: dark;
+}
+
+* { box-sizing: border-box; margin: 0; padding: 0; }
+html, body {
+  height: 100%;
+  font-family: var(--font-sans);
+  background: var(--bg-rail);
+  color: var(--text-primary);
+  font-size: 13px;
+  line-height: 1.45;
+  -webkit-font-smoothing: antialiased;
+  overflow: hidden;
+}
+button, input { font-family: inherit; color: inherit; }
+button { cursor: pointer; }
+.tabular-nums { font-variant-numeric: tabular-nums; }
+.hidden { display: none !important; }
+
+::-webkit-scrollbar { width: 6px; height: 6px; }
+::-webkit-scrollbar-track { background: transparent; }
+::-webkit-scrollbar-thumb { background: var(--border-strong); border-radius: 999px; }
+
+/* ==========================================================================
+   Prototype Switcher Bar (Collapsible)
+   ========================================================================== */
+.proto-bar {
+  height: 40px;
+  background: #0b0d12;
+  color: #e4e8f0;
+  border-bottom: 1px solid #232836;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 0 12px;
+  gap: 10px;
+  font-size: 11.5px;
+  position: relative;
+  z-index: 500;
+}
+.proto-bar.is-collapsed { height: 28px; }
+.proto-bar.is-collapsed .proto-controls { display: none; }
+.proto-brand {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  font-weight: 600;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+.proto-tag {
+  background: rgba(116, 148, 255, 0.18);
+  color: #9bb3ff;
+  border: 1px solid rgba(116, 148, 255, 0.34);
+  border-radius: 4px;
+  padding: 1px 6px;
+  font-size: 10px;
+  font-weight: 600;
+}
+.proto-controls {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  overflow-x: auto;
+  flex: 1;
+  justify-content: center;
+  scrollbar-width: none;
+}
+.proto-controls::-webkit-scrollbar { display: none; }
+.proto-group {
+  display: inline-flex;
+  align-items: center;
+  background: #151923;
+  border: 1px solid #262c3c;
+  border-radius: 6px;
+  padding: 2px;
+  gap: 2px;
+  flex-shrink: 0;
+}
+.proto-btn {
+  border: none;
+  background: transparent;
+  color: #9aa3b5;
+  padding: 3px 8px;
+  border-radius: 4px;
+  font-size: 11px;
+  font-weight: 500;
+  white-space: nowrap;
+  transition: all 0.13s ease;
+}
+.proto-btn:hover { color: #eef1f6; background: rgba(255,255,255,0.06); }
+.proto-btn.is-active { background: #4D6BFE; color: #fff; font-weight: 600; }
+.proto-btn.is-warn.is-active { background: #d97706; color: #fff; }
+.proto-btn.is-danger.is-active { background: #dc2626; color: #fff; }
+.proto-collapse {
+  border: 1px solid #2b3244;
+  background: #151923;
+  color: #a6b0c3;
+  border-radius: 5px;
+  padding: 2px 7px;
+  font-size: 10.5px;
+  flex-shrink: 0;
+}
+.proto-collapse:hover { color: #fff; }
+
+/* ==========================================================================
+   Main DSH Desktop Shell (Left Bots Sidebar + Right ChannelBrowserTab)
+   ========================================================================== */
+.dsh-shell {
+  height: calc(100vh - 40px);
+  width: 100%;
+  display: flex;
+  overflow: hidden;
+  background: var(--bg-canvas);
+}
+.proto-bar.is-collapsed + .dsh-shell { height: calc(100vh - 28px); }
+
+/* Left DSH Bots Sidebar (Live Sync Reference) */
+.dsh-bots-rail {
+  width: 248px;
+  flex-shrink: 0;
+  background: var(--bg-rail);
+  border-right: 1px solid var(--border-subtle);
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+}
+.bots-rail-head {
+  height: 44px;
+  flex-shrink: 0;
+  padding: 0 12px;
+  border-bottom: 1px solid var(--border-subtle);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+.bots-rail-title {
+  font-size: 12px;
+  font-weight: 700;
+  color: var(--text-primary);
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.bots-rail-sub {
+  font-size: 10px;
+  color: var(--text-muted);
+  background: var(--bg-inset);
+  border: 1px solid var(--border-subtle);
+  padding: 1px 5px;
+  border-radius: 4px;
+}
+.bots-rail-list {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.bots-group-label {
+  font-size: 10px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--text-muted);
+  padding: 6px 6px 2px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+.bot-row {
+  padding: 7px 8px;
+  border-radius: 8px;
+  border: 1px solid transparent;
+  background: transparent;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  cursor: pointer;
+  transition: all 0.14s ease;
+}
+.bot-row:hover { background: var(--bg-hover); }
+.bot-row.is-focused {
+  background: var(--bg-row-selected);
+  border-color: var(--accent-ai-border);
+  box-shadow: inset 2.5px 0 0 var(--accent-ai);
+}
+.bot-row.is-flash {
+  animation: botPulse 0.9s ease;
+}
+@keyframes botPulse {
+  0% { background: rgba(77, 107, 254, 0.28); }
+  100% { background: var(--bg-row-selected); }
+}
+.bot-row-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+.bot-row-ident {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+.bot-avatar {
+  width: 20px;
+  height: 20px;
+  border-radius: 6px;
+  font-size: 10.5px;
+  font-weight: 700;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+.bot-avatar.plat-zp { background: linear-gradient(135deg, #4D6BFE, #3b5bdb); color: #fff; }
+.bot-avatar.plat-boss { background: var(--plat-boss-bg); color: var(--plat-boss-fg); border: 1px solid var(--plat-boss-border); }
+.bot-avatar.plat-zhilian { background: var(--plat-zhilian-bg); color: var(--plat-zhilian-fg); border: 1px solid var(--plat-zhilian-border); }
+.bot-avatar.plat-liepin { background: var(--plat-liepin-bg); color: var(--plat-liepin-fg); border: 1px solid var(--plat-liepin-border); }
+.bot-avatar.is-secondary { border-style: dashed; }
+.bot-name {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-primary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.bot-row-bottom {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding-left: 26px;
+}
+.bot-handle {
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  color: var(--text-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.bot-state-tag {
+  font-size: 9.5px;
+  padding: 0.5px 5px;
+  border-radius: 4px;
+  font-weight: 600;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+.bot-state-tag.is-ok { background: var(--status-success-bg); color: var(--status-success); }
+.bot-state-tag.is-risk { background: var(--status-warning-bg); color: var(--status-warning); }
+.bot-state-tag.is-wait { background: var(--bg-inset); color: var(--text-muted); }
+.bot-rename-trigger {
+  opacity: 0;
+  border: none;
+  background: var(--bg-elevated);
+  border: 1px solid var(--border-default);
+  color: var(--text-secondary);
+  border-radius: 4px;
+  padding: 0 4px;
+  font-size: 9.5px;
+  height: 17px;
+  transition: opacity 0.12s;
+}
+.bot-row:hover .bot-rename-trigger { opacity: 1; }
+.bot-rename-trigger:hover { color: var(--text-primary); border-color: var(--border-strong); }
+
+/* Parked Bots Footer Drawer */
+.parked-bots-box {
+  border-top: 1px solid var(--border-subtle);
+  background: var(--bg-subtle);
+  padding: 8px 10px;
+  flex-shrink: 0;
+}
+.parked-toggle {
+  width: 100%;
+  border: none;
+  background: transparent;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--text-muted);
+  padding: 2px 0;
+}
+.parked-toggle:hover { color: var(--text-primary); }
+.parked-list {
+  margin-top: 6px;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  max-height: 120px;
+  overflow-y: auto;
+}
+.parked-item {
+  padding: 5px 7px;
+  border-radius: 6px;
+  border: 1px dashed var(--border-default);
+  background: var(--bg-canvas);
+  font-size: 10.5px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  color: var(--text-muted);
+}
+
+/* ==========================================================================
+   Right Pane: ChannelBrowserTab
+   ========================================================================== */
+.channel-pane {
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  background: var(--bg-canvas);
+  position: relative;
+}
+
+/* Top Platform Header (44px) */
+.ch-topbar {
+  height: 44px;
+  flex-shrink: 0;
+  background: var(--bg-rail);
+  border-bottom: 1px solid var(--border-subtle);
+  padding: 0 12px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+.ch-plat-tabs {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+.ch-plat-tab {
+  height: 28px;
+  padding: 0 10px;
+  border-radius: 6px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: 12px;
+  font-weight: 500;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+.ch-plat-tab:hover { background: var(--bg-hover); color: var(--text-primary); }
+.ch-plat-tab.is-active {
+  background: var(--bg-elevated);
+  border-color: var(--border-default);
+  color: var(--text-primary);
+  font-weight: 600;
+  box-shadow: 0 1px 2px rgba(0,0,0,0.08);
+}
+.ch-plat-cnt {
+  font-size: 10px;
+  padding: 0 4px;
+  border-radius: 4px;
+  background: var(--bg-inset);
+  color: var(--text-muted);
+}
+.ch-topbar-right {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+/* Buttons */
+.btn {
+  height: 26px;
+  padding: 0 9px;
+  border-radius: 6px;
+  font-size: 11.5px;
+  font-weight: 500;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  white-space: nowrap;
+  border: 1px solid transparent;
+  transition: all 0.13s ease;
+}
+.btn-outline {
+  background: var(--bg-elevated);
+  border-color: var(--border-default);
+  color: var(--text-secondary);
+}
+.btn-outline:hover { background: var(--bg-hover); color: var(--text-primary); border-color: var(--border-strong); }
+.btn-ai {
+  background: var(--accent-ai-soft);
+  border-color: var(--accent-ai-border);
+  color: var(--accent-ai);
+  font-weight: 600;
+}
+.btn-ai:hover { background: color-mix(in srgb, var(--accent-ai) 20%, transparent); }
+.btn-primary {
+  background: var(--action-primary-bg);
+  color: var(--action-primary-text);
+  font-weight: 600;
+}
+.btn-primary:hover { background: var(--action-primary-hover); }
+.btn-danger {
+  background: var(--status-danger);
+  color: #fff;
+  font-weight: 600;
+}
+.btn-danger:hover { opacity: 0.92; }
+.btn-xs { height: 24px; padding: 0 8px; font-size: 11px; }
+.btn:disabled { opacity: 0.45; cursor: not-allowed; }
+
+/* ==========================================================================
+   CORE TOUCHPOINT 1: 34px Multi-Account Switcher Strip
+   ========================================================================== */
+.acc-switcher-strip {
+  min-height: 36px;
+  flex-shrink: 0;
+  background: var(--bg-canvas);
+  border-bottom: 1px solid var(--border-default);
+  padding: 5px 12px;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  position: relative;
+  z-index: 40;
+}
+.acc-slots-flow {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+.acc-right-meta {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+/* Slot Pill (Primary Solid ● vs Secondary Dashed ○) */
+.slot-pill {
+  height: 26px;
+  border-radius: 6px;
+  border: 1px solid var(--border-default);
+  background: var(--bg-subtle);
+  display: inline-flex;
+  align-items: center;
+  transition: all 0.13s ease;
+  position: relative;
+}
+.slot-pill:hover { border-color: var(--border-strong); background: var(--bg-hover); }
+.slot-pill.is-primary.is-multi {
+  border-color: var(--plat-boss-border);
+  background: color-mix(in srgb, var(--plat-boss-bg) 55%, var(--bg-subtle));
+}
+.slot-pill.plat-zhilian.is-primary.is-multi {
+  border-color: var(--plat-zhilian-border);
+  background: color-mix(in srgb, var(--plat-zhilian-bg) 55%, var(--bg-subtle));
+}
+.slot-pill.is-secondary {
+  border-style: dashed;
+  border-color: var(--plat-boss-border);
+  background: var(--bg-subtle);
+}
+.slot-pill.plat-zhilian.is-secondary { border-color: var(--plat-zhilian-border); }
+.slot-pill.is-selected {
+  border-style: solid !important;
+  border-color: var(--accent-ai-border) !important;
+  background: var(--accent-ai-soft) !important;
+  box-shadow: 0 0 0 1px var(--accent-ai-border);
+}
+.slot-pill.is-risk {
+  border-color: var(--status-warning-border) !important;
+  background: var(--status-warning-bg) !important;
+}
+.slot-pill.is-failed {
+  border-style: dashed !important;
+  border-color: var(--status-danger-border) !important;
+  background: var(--status-danger-bg) !important;
+}
+
+.slot-main-btn {
+  height: 100%;
+  border: none;
+  background: transparent;
+  padding: 0 7px 0 8px;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 11.5px;
+  font-weight: 500;
+  color: var(--text-primary);
+  white-space: nowrap;
+}
+.slot-role-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  flex-shrink: 0;
+}
+.slot-role-dot.is-primary.plat-boss { background: var(--plat-boss-fg); }
+.slot-role-dot.is-primary.plat-zhilian { background: var(--plat-zhilian-fg); }
+.slot-role-dot.is-primary.plat-liepin { background: var(--plat-liepin-fg); }
+.slot-role-dot.is-secondary.plat-boss { border: 1.5px solid var(--plat-boss-fg); background: transparent; }
+.slot-role-dot.is-secondary.plat-zhilian { border: 1.5px solid var(--plat-zhilian-fg); background: transparent; }
+.slot-role-dot.is-risk { background: var(--status-warning); box-shadow: 0 0 0 2px var(--status-warning-bg); }
+.slot-role-dot.is-single { background: var(--status-success); }
+.slot-role-dot.is-unlogged { border: 1.5px solid var(--text-muted); background: transparent; }
+
+.slot-divider {
+  width: 1px;
+  height: 12px;
+  background: var(--border-default);
+  flex-shrink: 0;
+}
+
+/* Inline Dedicated Bot Jump Chip (@handle) */
+.slot-bot-jump {
+  height: 19px;
+  margin: 0 4px;
+  padding: 0 6px;
+  border-radius: 4px;
+  border: 1px solid var(--border-default);
+  background: var(--bg-elevated);
+  color: var(--text-secondary);
+  font-family: var(--font-mono);
+  font-size: 10px;
+  font-weight: 600;
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  white-space: nowrap;
+  transition: all 0.12s ease;
+}
+.slot-bot-jump:hover {
+  border-color: var(--accent-ai-border);
+  background: var(--accent-ai-soft);
+  color: var(--accent-ai);
+}
+.slot-bot-jump .lock-ico { font-size: 9px; opacity: 0.72; }
+
+/* Inline + 一键创建 Bot CTA (Unbound Secondary Slot) */
+.slot-bot-create {
+  height: 19px;
+  margin: 0 4px;
+  padding: 0 6px;
+  border-radius: 4px;
+  border: 1px solid var(--accent-ai-border);
+  background: var(--accent-ai-soft);
+  color: var(--accent-ai);
+  font-size: 10px;
+  font-weight: 600;
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  white-space: nowrap;
+  transition: all 0.12s ease;
+}
+.slot-bot-create:hover {
+  background: var(--accent-ai);
+  color: #fff;
+}
+.slot-bot-create.is-loading {
+  opacity: 0.75;
+  cursor: wait;
+}
+.slot-bot-create.is-error {
+  border-color: var(--status-danger-border);
+  background: var(--status-danger-bg);
+  color: var(--status-danger);
+}
+.slot-bot-create.is-error:hover {
+  background: var(--status-danger);
+  color: #fff;
+}
+
+.slot-risk-mini {
+  font-size: 9.5px;
+  font-weight: 600;
+  color: var(--status-warning);
+  margin-right: 4px;
+}
+
+/* Micro Actions (Rename / Remove) */
+.slot-micro-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding-right: 4px;
+}
+.slot-micro-btn {
+  width: 18px;
+  height: 18px;
+  border: none;
+  background: transparent;
+  color: var(--text-muted);
+  border-radius: 4px;
+  font-size: 10.5px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+.slot-micro-btn:hover { background: var(--bg-canvas); color: var(--text-primary); }
+.slot-micro-btn.is-del:hover { background: var(--status-danger-bg); color: var(--status-danger); }
+
+/* Add Account Trigger + Anchored Popover (0px WebView Push!) */
+.add-account-anchor { position: relative; display: inline-flex; }
+.add-account-btn {
+  height: 26px;
+  padding: 0 8px;
+  border-radius: 6px;
+  border: 1px dashed var(--border-strong);
+  background: var(--bg-subtle);
+  color: var(--text-secondary);
+  font-size: 11px;
+  font-weight: 500;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+.add-account-btn:hover:not(:disabled) {
+  border-color: var(--accent-ai-border);
+  color: var(--text-primary);
+  background: var(--bg-hover);
+}
+.add-account-btn:disabled { opacity: 0.45; cursor: not-allowed; }
+
+.add-popover {
+  position: absolute;
+  top: calc(100% + 7px);
+  left: 0;
+  width: 304px;
+  background: var(--bg-elevated);
+  border: 1px solid var(--border-strong);
+  border-radius: 10px;
+  padding: 12px 13px;
+  box-shadow: 0 16px 40px rgba(0, 0, 0, 0.36);
+  z-index: 120;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.add-pop-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 12px;
+  font-weight: 700;
+  color: var(--text-primary);
+}
+.add-pop-input {
+  width: 100%;
+  height: 30px;
+  border-radius: 6px;
+  border: 1px solid var(--border-default);
+  background: var(--bg-canvas);
+  padding: 0 9px;
+  font-size: 12px;
+  outline: none;
+}
+.add-pop-input:focus { border-color: var(--accent-ai); }
+.add-pop-check-box {
+  border-radius: 8px;
+  border: 1px solid var(--accent-ai-border);
+  background: var(--accent-ai-soft);
+  padding: 8px 9px;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+.add-pop-check-label {
+  display: flex;
+  align-items: flex-start;
+  gap: 7px;
+  cursor: pointer;
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+.add-pop-check-label input { margin-top: 2px; accent-color: #4D6BFE; }
+.add-pop-helper {
+  font-size: 10.5px;
+  line-height: 1.45;
+  color: var(--text-secondary);
+  padding-left: 20px;
+}
+.add-pop-preview {
+  margin-left: 20px;
+  padding: 3px 7px;
+  border-radius: 5px;
+  background: var(--bg-elevated);
+  border: 1px solid var(--border-default);
+  font-size: 10.5px;
+  color: var(--text-primary);
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  align-self: flex-start;
+}
+.add-pop-preview code { font-family: var(--font-mono); color: var(--accent-ai); font-size: 10px; }
+.add-pop-foot {
+  display: flex;
+  justify-content: flex-end;
+  gap: 6px;
+  padding-top: 2px;
+}
+
+/* ==========================================================================
+   CORE TOUCHPOINT 3: Remove Confirmation & Error / Risk Banners
+   ========================================================================== */
+.banner-danger {
+  flex-shrink: 0;
+  border-bottom: 1px solid var(--status-danger-border);
+  background: var(--status-danger-bg);
+  color: var(--status-danger);
+  padding: 9px 14px;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  font-size: 11.5px;
+}
+.banner-danger-body {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+  flex: 1;
+}
+.hard-delete-opt {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11px;
+  color: var(--text-primary);
+  background: color-mix(in srgb, var(--bg-canvas) 70%, transparent);
+  border: 1px solid var(--status-danger-border);
+  border-radius: 6px;
+  padding: 4px 8px;
+  align-self: flex-start;
+  cursor: pointer;
+}
+.hard-delete-opt input { accent-color: var(--status-danger); }
+
+.banner-warn {
+  flex-shrink: 0;
+  border-bottom: 1px solid var(--status-warning-border);
+  background: var(--status-warning-bg);
+  color: var(--status-warning);
+  padding: 8px 14px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  font-size: 11.5px;
+}
+
+/* ==========================================================================
+   Embedded Official Browser Webview Stage (>= 90% viewport height!)
+   ========================================================================== */
+.webview-stage {
+  flex: 1;
+  min-height: 0;
+  background: var(--bg-inset);
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  padding: 14px 18px;
+  gap: 12px;
+}
+.wv-address-bar {
+  height: 30px;
+  flex-shrink: 0;
+  background: var(--bg-elevated);
+  border: 1px solid var(--border-default);
+  border-radius: 7px;
+  padding: 0 10px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 11px;
+  color: var(--text-muted);
+}
+.wv-url {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--text-secondary);
+}
+.wv-partition-pill {
+  font-family: var(--font-mono);
+  font-size: 10px;
+  padding: 1px 6px;
+  border-radius: 4px;
+  background: var(--bg-inset);
+  border: 1px solid var(--border-subtle);
+  color: var(--text-secondary);
+}
+.wv-canvas {
+  flex: 1;
+  min-height: 0;
+  background: var(--bg-canvas);
+  border: 1px solid var(--border-default);
+  border-radius: 10px;
+  padding: 20px 24px;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+.wv-hero-card {
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-subtle);
+  border-radius: 10px;
+  padding: 16px 18px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+  flex-wrap: wrap;
+}
+.wv-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+}
+.wv-card {
+  border: 1px solid var(--border-default);
+  background: var(--bg-elevated);
+  border-radius: 9px;
+  padding: 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+.wv-card-title { font-size: 12.5px; font-weight: 700; color: var(--text-primary); display: flex; align-items: center; justify-content: space-between; }
+.wv-card-desc { font-size: 11.5px; color: var(--text-secondary); line-height: 1.55; }
+
+/* Toast */
+.toast {
+  position: fixed;
+  bottom: 18px;
+  left: 50%;
+  transform: translateX(-50%);
+  background: #151822;
+  color: #f3f5f9;
+  border: 1px solid #30384b;
+  border-radius: 8px;
+  padding: 8px 14px;
+  font-size: 12px;
+  font-weight: 500;
+  box-shadow: 0 12px 32px rgba(0,0,0,0.42);
+  z-index: 999;
+  display: none;
+  align-items: center;
+  gap: 8px;
+}
+.toast.is-show { display: inline-flex; }
+.toast.is-warn { background: #2c1f0a; border-color: rgba(251, 191, 36, 0.45); color: #fde68a; }
+.toast.is-danger { background: #2b1215; border-color: rgba(248, 113, 113, 0.45); color: #fecaca; }
+
+@keyframes spin { to { transform: rotate(360deg); } }
+.spin { display: inline-block; animation: spin 0.8s linear infinite; }
+</style>
+</head>
+<body>
+
+<!-- ======================================================================
+     PROTOTYPE STATE SWITCHER BAR
+     ====================================================================== -->
+<div class="proto-bar" id="protoBar">
+  <div class="proto-brand">
+    <span>知遇 DSH · 一账号一专属 Bot 原型</span>
+    <span class="proto-tag">Item #380 · Gemini 主笔</span>
+  </div>
+
+  <div class="proto-controls">
+    <!-- Scenario Presets -->
+    <div class="proto-group" role="group" aria-label="业务场景预设">
+      <button class="proto-btn is-active" data-preset="multi">多账号·存量未绑副号</button>
+      <button class="proto-btn" data-preset="single">单账号·零噪点对照</button>
+      <button class="proto-btn is-warn" data-preset="risk">风控暂停·兄弟号隔离</button>
+      <button class="proto-btn" data-preset="cap5">达 5 槽上限</button>
+      <button class="proto-btn is-danger" data-preset="fail">建 Bot 失败重试</button>
+    </div>
+
+    <!-- Real-name Sync Simulation -->
+    <div class="proto-group" role="group" aria-label="实名同步演练">
+      <button class="proto-btn" id="simQrSyncBtn">模拟扫码同步实名</button>
+      <button class="proto-btn" id="simDupNameBtn">模拟重名消歧 (#2)</button>
+    </div>
+
+    <!-- Theme Switcher -->
+    <div class="proto-group" role="group" aria-label="主题切换">
+      <button class="proto-btn is-active" data-theme-set="dark">暗色</button>
+      <button class="proto-btn" data-theme-set="light">浅色</button>
+    </div>
+  </div>
+
+  <button class="proto-collapse" id="protoCollapseBtn">收起演示条</button>
+</div>
+
+<!-- ======================================================================
+     MAIN DSH SHELL: Left Bots Sidebar + Right ChannelBrowserTab
+     ====================================================================== -->
+<div class="dsh-shell">
+  <!-- Left DSH Bots Sidebar (Live-Synced Reference) -->
+  <aside class="dsh-bots-rail" aria-label="DSH 左侧 Bots 栏实时对照">
+    <div class="bots-rail-head">
+      <div class="bots-rail-title">
+        <span>DSH Bots</span>
+        <span class="bots-rail-sub tabular-nums" id="activeBotCountBadge">3 在线</span>
+      </div>
+      <span style="font-size:10px;color:var(--text-muted);">零重启热同步</span>
+    </div>
+
+    <div class="bots-rail-list" id="botsRailList"></div>
+
+    <div class="parked-bots-box">
+      <button type="button" class="parked-toggle" id="parkedToggleBtn">
+        <span id="parkedToggleLabel">已归档停放 Bot (0)</span>
+        <span id="parkedArrow">▸</span>
+      </button>
+      <div class="parked-list hidden" id="parkedListEl"></div>
+    </div>
+  </aside>
+
+  <!-- Right ChannelBrowserTab -->
+  <main class="channel-pane" id="channelPane">
+    <!-- Top Platform Header (44px) -->
+    <header class="ch-topbar">
+      <div class="ch-plat-tabs" id="platTabs"></div>
+      <div class="ch-topbar-right">
+        <span style="font-size:11px;color:var(--text-muted);" id="activePlatformHint">独立常驻官方浏览器 · 同号串行防风控</span>
+        <button type="button" class="btn btn-outline btn-xs" id="syncCookieBtn">↻ 单向同步登录态</button>
+      </div>
+    </header>
+
+    <!-- TOUCHPOINT 1: 34px Multi-Account Switcher Strip -->
+    <div class="acc-switcher-strip" id="accSwitcherStrip" data-testid="boss-account-switcher">
+      <div class="acc-slots-flow" id="accSlotsFlow"></div>
+      <div class="acc-right-meta" id="accRightMeta"></div>
+    </div>
+
+    <!-- Error Retry Banner (when bot creation fails) -->
+    <div class="banner-danger hidden" id="provisionErrorBanner">
+      <div class="banner-danger-body">
+        <div id="provisionErrorText"></div>
+      </div>
+      <div style="display:flex;gap:6px;flex-shrink:0;">
+        <button type="button" class="btn btn-danger btn-xs" id="retryFailedProvisionBtn">立即重试</button>
+        <button type="button" class="btn btn-outline btn-xs" id="dismissErrorBtn">关闭</button>
+      </div>
+    </div>
+
+    <!-- TOUCHPOINT 3: Remove Secondary Account Confirmation Banner -->
+    <div class="banner-danger hidden" id="removeConfirmBanner" data-testid="remove-account-confirm-modal">
+      <div class="banner-danger-body">
+        <div id="removeConfirmText" style="font-weight:500;"></div>
+        <label class="hard-delete-opt">
+          <input type="checkbox" id="hardDeleteCheckbox" data-testid="remove-account-hard-delete-bot-checkbox" />
+          <span>连同彻底删除该专属 Bot 定义（从 bots.json 永久移除，仍保留校准台历史简历）</span>
+        </label>
+      </div>
+      <div style="display:flex;align-items:center;gap:6px;flex-shrink:0;">
+        <button type="button" class="btn btn-danger btn-xs" id="confirmRemoveBtn" data-testid="confirm-remove-account-btn">确认移除并软停放 Bot</button>
+        <button type="button" class="btn btn-outline btn-xs" id="cancelRemoveBtn">取消</button>
+      </div>
+    </div>
+
+    <!-- Risk Isolation Amber Banner -->
+    <div class="banner-warn hidden" id="riskBanner">
+      <div id="riskBannerText"></div>
+      <button type="button" class="btn btn-outline btn-xs" id="resolveRiskBtn">模拟完成人工验证</button>
+    </div>
+
+    <!-- Embedded Official Browser Webview Stage (>= 90% height!) -->
+    <section class="webview-stage" id="webviewStage" aria-label="招聘平台官方浏览器区域">
+      <div class="wv-address-bar">
+        <span class="wv-url" id="wvUrl">https://www.zhipin.com/web/boss/recommend</span>
+        <span class="wv-partition-pill" id="wvPartition">partition: persist:boss-default</span>
+      </div>
+      <div class="wv-canvas" id="wvCanvas"></div>
+    </section>
+  </main>
+</div>
+
+<div class="toast" id="toastEl"></div>
+
+<script>
+/* ==========================================================================
+   STATE & REALISTIC MULTI-ACCOUNT DATA
+   ========================================================================== */
+const PLATFORMS = {
+  boss: { id: 'boss', label: 'BOSS直聘', short: 'BOSS', baseHandle: 'boss', url: 'https://www.zhipin.com/web/boss/recommend' },
+  zhilian: { id: 'zhilian', label: '智联招聘', short: '智联', baseHandle: 'zhilian', url: 'https://rd6.zhaopin.com/candidate/recommend' },
+  liepin: { id: 'liepin', label: '猎聘', short: '猎聘', baseHandle: 'liepin', url: 'https://lpt.liepin.com/resume/recommend' }
+};
+
+const MAX_SLOTS = 5;
+
+const PINYIN_MAP = {
+  '陈帆': 'chenfan',
+  '李敏': 'limin',
+  '王强': 'wangqiang',
+  '张敏': 'zhangmin',
+  '孙雨若': 'sunyuruo',
+  '宋雨扬': 'songyuyang',
+  '赵雪': 'zhaoxue',
+  '周杰': 'zhoujie'
+};
+
+function makeSlug(label, fallbackNum) {
+  const clean = (label || '').trim();
+  if (PINYIN_MAP[clean]) return PINYIN_MAP[clean];
+  const ascii = clean.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '');
+  if (ascii) return ascii.slice(0, 18);
+  return String(fallbackNum);
+}
+
+let state = {};
+
+function loadPreset(preset) {
+  const baseZhilian = [
+    {
+      platform: 'zhilian',
+      accountId: 'default',
+      isDefault: true,
+      label: '主账号',
+      accountName: '宋雨扬',
+      status: 'online',
+      bot: { botId: 'bot-zhilian-default', handle: 'zhilian', name: '智联专员', customNameLocked: false, runningTask: '空闲' }
+    }
+  ];
+
+  const baseLiepin = [
+    {
+      platform: 'liepin',
+      accountId: 'default',
+      isDefault: true,
+      label: '主账号',
+      accountName: '李婷',
+      status: 'online',
+      bot: { botId: 'bot-liepin-default', handle: 'liepin', name: '猎聘专员', customNameLocked: false, runningTask: '空闲' }
+    }
+  ];
+
+  let bossSlots = [];
+  if (preset === 'single') {
+    bossSlots = [
+      {
+        platform: 'boss',
+        accountId: 'default',
+        isDefault: true,
+        label: '主账号',
+        accountName: '陈帆',
+        status: 'online',
+        bot: { botId: 'bot-boss-default', handle: 'boss', name: 'BOSS专员', customNameLocked: false, runningTask: '空闲' }
+      }
+    ];
+  } else if (preset === 'risk') {
+    bossSlots = [
+      {
+        platform: 'boss',
+        accountId: 'default',
+        isDefault: true,
+        label: '主账号',
+        accountName: '陈帆',
+        status: 'paused_risk',
+        bot: { botId: 'bot-boss-default', handle: 'boss', name: 'BOSS·陈帆', customNameLocked: false, runningTask: '风控暂停' }
+      },
+      {
+        platform: 'boss',
+        accountId: 'slot-2',
+        isDefault: false,
+        label: '李敏',
+        accountName: '李敏',
+        status: 'online',
+        bot: { botId: 'bot-boss-slot-2', handle: 'boss-limin', name: 'BOSS·李敏', customNameLocked: false, runningTask: '并行推进工艺岗' }
+      },
+      {
+        platform: 'boss',
+        accountId: 'slot-3',
+        isDefault: false,
+        label: '王强',
+        accountName: '王强',
+        status: 'online',
+        bot: { botId: 'bot-boss-slot-3', handle: 'boss-wangqiang', name: 'BOSS·王强', customNameLocked: false, runningTask: '并行推进硬件岗' }
+      }
+    ];
+  } else if (preset === 'cap5') {
+    bossSlots = [
+      { platform: 'boss', accountId: 'default', isDefault: true, label: '主账号', accountName: '陈帆', status: 'online', bot: { botId: 'bot-boss-default', handle: 'boss', name: 'BOSS·陈帆', customNameLocked: false, runningTask: '推进硬件岗' } },
+      { platform: 'boss', accountId: 'slot-2', isDefault: false, label: '李敏', accountName: '李敏', status: 'online', bot: { botId: 'bot-boss-slot-2', handle: 'boss-limin', name: 'BOSS·李敏', customNameLocked: false, runningTask: '推进工艺岗' } },
+      { platform: 'boss', accountId: 'slot-3', isDefault: false, label: '王强', accountName: '王强', status: 'online', bot: { botId: 'bot-boss-slot-3', handle: 'boss-wangqiang', name: 'BOSS·王强', customNameLocked: false, runningTask: '空闲' } },
+      { platform: 'boss', accountId: 'slot-4', isDefault: false, label: '赵雪', accountName: '赵雪', status: 'online', bot: { botId: 'bot-boss-slot-4', handle: 'boss-zhaoxue', name: 'BOSS·赵雪', customNameLocked: false, runningTask: '空闲' } },
+      { platform: 'boss', accountId: 'slot-5', isDefault: false, label: '周杰', accountName: '周杰', status: 'online', bot: { botId: 'bot-boss-slot-5', handle: 'boss-zhoujie', name: 'BOSS·周杰', customNameLocked: false, runningTask: '空闲' } }
+    ];
+  } else if (preset === 'fail') {
+    bossSlots = [
+      { platform: 'boss', accountId: 'default', isDefault: true, label: '主账号', accountName: '陈帆', status: 'online', bot: { botId: 'bot-boss-default', handle: 'boss', name: 'BOSS·陈帆', customNameLocked: false, runningTask: '推进硬件岗' } },
+      { platform: 'boss', accountId: 'slot-2', isDefault: false, label: '副号2', accountName: '', status: 'online', bot: null, provisionFailed: true }
+    ];
+  } else {
+    // Default hero preset: 'multi' (1 bound primary + 2 legacy unbound secondary slots!)
+    bossSlots = [
+      {
+        platform: 'boss',
+        accountId: 'default',
+        isDefault: true,
+        label: '主账号',
+        accountName: '陈帆',
+        status: 'online',
+        bot: { botId: 'bot-boss-default', handle: 'boss', name: 'BOSS·陈帆', customNameLocked: false, runningTask: '并行推进硬件岗' }
+      },
+      {
+        platform: 'boss',
+        accountId: 'slot-2',
+        isDefault: false,
+        label: '副号2',
+        accountName: '',
+        status: 'unlogged',
+        bot: null
+      },
+      {
+        platform: 'boss',
+        accountId: 'slot-3',
+        isDefault: false,
+        label: '王强',
+        accountName: '王强',
+        status: 'online',
+        bot: null
+      }
+    ];
+  }
+
+  state = {
+    preset,
+    theme: document.documentElement.getAttribute('data-theme') || 'dark',
+    activePlatform: 'boss',
+    activeAccountId: preset === 'fail' ? 'slot-2' : 'default',
+    focusedBotHandle: 'boss',
+    flashBotHandle: null,
+    slotsByPlatform: {
+      boss: bossSlots,
+      zhilian: baseZhilian,
+      liepin: baseLiepin
+    },
+    parkedBots: [],
+    parkedOpen: false,
+    addPopoverOpen: false,
+    addDraftLabel: '',
+    addAutoCreateBot: true,
+    confirmRemoveSlotId: null,
+    hardDeleteChecked: false,
+    provisionError: preset === 'fail' ? { platform: 'boss', accountId: 'slot-2', message: '创建 BOSS·副号2 专属 Bot 失败：/__dsh_bots/save Loopback 超时（已有浏览器登录态未受影响）' } : null,
+    provisioningSlots: new Set(),
+    nextSlotSeq: 6
+  };
+}
+
+let toastTimer = null;
+function showToast(msg, tone = '') {
+  const el = document.getElementById('toastEl');
+  el.textContent = msg;
+  el.className = 'toast is-show' + (tone ? ` is-${tone}` : '');
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => { el.className = 'toast'; }, 3600);
+}
+
+function getSlotDisplayName(slot) {
+  if (slot.accountName && slot.accountName.trim()) return slot.accountName.trim();
+  if (slot.label && slot.label.trim()) return slot.label.trim();
+  return slot.isDefault ? '主账号' : slot.accountId;
+}
+
+function computeDisambiguatedBotName(platform, targetSlot, candidateBaseName) {
+  const slots = state.slotsByPlatform[platform];
+  const pShort = PLATFORMS[platform].short;
+  if (slots.length === 1 && targetSlot.isDefault) {
+    return `${pShort}专员`;
+  }
+  const sameNames = slots.filter(s => getSlotDisplayName(s) === candidateBaseName);
+  if (sameNames.length > 1) {
+    const idx = sameNames.findIndex(s => s.accountId === targetSlot.accountId);
+    if (idx > 0) return `${pShort}·${candidateBaseName} #${idx + 1}`;
+  }
+  return `${pShort}·${candidateBaseName}`;
+}
+
+function reconcilePrimaryDisplayName(platform) {
+  const slots = state.slotsByPlatform[platform];
+  const primary = slots.find(s => s.isDefault);
+  if (primary && primary.bot && !primary.bot.customNameLocked) {
+    primary.bot.name = computeDisambiguatedBotName(platform, primary, getSlotDisplayName(primary));
+  }
+}
+
+function generateUniqueHandle(platform, displayName, slotIndex) {
+  const base = `${PLATFORMS[platform].baseHandle}-${makeSlug(displayName, slotIndex)}`;
+  const used = new Set();
+  Object.values(state.slotsByPlatform).flat().forEach(s => { if (s.bot) used.add(s.bot.handle); });
+  state.parkedBots.forEach(b => used.add(b.handle));
+  if (!used.has(base)) return base;
+  let n = 2;
+  while (used.has(`${base}-${n}`)) n++;
+  return `${base}-${n}`;
+}
+
+function provisionBotForSlot(slot, silent = false) {
+  if (slot.bot) return slot.bot;
+  const slots = state.slotsByPlatform[slot.platform];
+  const slotIdx = slots.findIndex(s => s.accountId === slot.accountId) + 1;
+  const disp = getSlotDisplayName(slot);
+  const handle = generateUniqueHandle(slot.platform, disp, slotIdx);
+  const name = computeDisambiguatedBotName(slot.platform, slot, disp);
+  slot.provisionFailed = false;
+  slot.bot = {
+    botId: `bot-${slot.platform}-${slot.accountId}`,
+    handle,
+    name,
+    customNameLocked: false,
+    runningTask: slot.status === 'unlogged' ? '待扫码登录' : '已就绪 · 硬锁本号'
+  };
+  reconcilePrimaryDisplayName(slot.platform);
+  state.focusedBotHandle = handle;
+  state.flashBotHandle = handle;
+  if (!silent) {
+    showToast(`已热创建专属 Bot「${name} (@${handle})」，硬锁 ${slot.platform}:${slot.accountId}，左侧 Bots 栏即时生效`);
+  }
+  return slot.bot;
+}
+
+/* ==========================================================================
+   RENDER FUNCTIONS
+   ========================================================================== */
+function renderLeftBotsSidebar() {
+  const listEl = document.getElementById('botsRailList');
+  const allBound = [];
+  Object.values(state.slotsByPlatform).forEach(slots => {
+    slots.forEach(s => {
+      if (s.bot) allBound.push(s);
+    });
+  });
+
+  document.getElementById('activeBotCountBadge').textContent = `${allBound.length + 1} 在线`;
+
+  let html = `
+    <div class="bots-group-label"><span>总控编排</span></div>
+    <div class="bot-row ${state.focusedBotHandle === 'zp' ? 'is-focused' : ''}" data-focus-bot="zp">
+      <div class="bot-row-top">
+        <div class="bot-row-ident">
+          <span class="bot-avatar plat-zp">招</span>
+          <span class="bot-name">招聘总控</span>
+        </div>
+        <span class="bot-state-tag is-ok">并行派单</span>
+      </div>
+      <div class="bot-row-bottom">
+        <span class="bot-handle">@zp</span>
+        <span style="font-size:9.5px;color:var(--text-muted);">读花名册分派</span>
+      </div>
+    </div>
+    <div class="bots-group-label">
+      <span>平台专属 Bot（1 账号 = 1 Bot）</span>
+    </div>
+  `;
+
+  allBound.forEach(slot => {
+    const b = slot.bot;
+    const isFocused = state.focusedBotHandle === b.handle;
+    const isFlash = state.flashBotHandle === b.handle;
+    const isRisk = slot.status === 'paused_risk';
+    const tagCls = isRisk ? 'is-risk' : (slot.status === 'unlogged' ? 'is-wait' : 'is-ok');
+    const tagTxt = isRisk ? '风控暂停' : b.runningTask;
+    const lockBadge = b.customNameLocked ? ' 🔒' : '';
+
+    html += `
+      <div class="bot-row ${isFocused ? 'is-focused' : ''} ${isFlash ? 'is-flash' : ''}" data-focus-bot="${b.handle}" data-bot-plat="${slot.platform}" data-bot-acc="${slot.accountId}">
+        <div class="bot-row-top">
+          <div class="bot-row-ident">
+            <span class="bot-avatar plat-${slot.platform} ${!slot.isDefault ? 'is-secondary' : ''}">${PLATFORMS[slot.platform].short.slice(0, 1)}</span>
+            <span class="bot-name" title="${b.name}${b.customNameLocked ? '（已锁定手改名，扫码不再覆盖）' : ''}">${b.name}${lockBadge}</span>
+          </div>
+          <button type="button" class="bot-rename-trigger" data-lock-rename="${slot.platform}:${slot.accountId}" title="模拟 HR 手改 Bot 名称并锁定防自动覆盖">
+            ${b.customNameLocked ? '已锁名' : '手改名'}
+          </button>
+        </div>
+        <div class="bot-row-bottom">
+          <span class="bot-handle">@${b.handle}</span>
+          <span class="bot-state-tag ${tagCls}">${tagTxt}</span>
+        </div>
+      </div>
+    `;
+  });
+
+  listEl.innerHTML = html;
+  state.flashBotHandle = null;
+
+  // Parked Bots Drawer
+  document.getElementById('parkedToggleLabel').textContent = `已归档停放 Bot (${state.parkedBots.length})`;
+  document.getElementById('parkedArrow').textContent = state.parkedOpen ? '▾' : '▸';
+  const pList = document.getElementById('parkedListEl');
+  pList.classList.toggle('hidden', !state.parkedOpen);
+  if (state.parkedBots.length === 0) {
+    pList.innerHTML = `<div style="font-size:10.5px;color:var(--text-muted);padding:3px 2px;">暂无停放 Bot。移除副账号时默认归档于此，保留聊天记录与校准台档案。</div>`;
+  } else {
+    pList.innerHTML = state.parkedBots.map(pb => `
+      <div class="parked-item">
+        <div style="min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">
+          <strong style="color:var(--text-secondary);">${pb.name}</strong>
+          <span style="font-family:var(--font-mono);margin-left:4px;">@${pb.handle}</span>
+        </div>
+        <span style="font-size:9.5px;flex-shrink:0;">保留历史</span>
+      </div>
+    `).join('');
+  }
+}
+
+function renderPlatformHeader() {
+  const tabsEl = document.getElementById('platTabs');
+  tabsEl.innerHTML = Object.values(PLATFORMS).map(p => {
+    const slots = state.slotsByPlatform[p.id];
+    const active = state.activePlatform === p.id;
+    return `
+      <button type="button" class="ch-plat-tab ${active ? 'is-active' : ''}" data-switch-plat="${p.id}">
+        <span>${p.label}</span>
+        ${slots.length >= 2 ? `<span class="ch-plat-cnt tabular-nums">${slots.length}号</span>` : ''}
+      </button>
+    `;
+  }).join('');
+}
+
+function renderAccountSwitcherStrip() {
+  const plat = state.activePlatform;
+  const slots = state.slotsByPlatform[plat];
+  const isMulti = slots.length >= 2;
+  const flowEl = document.getElementById('accSlotsFlow');
+  const metaEl = document.getElementById('accRightMeta');
+
+  let html = '';
+  slots.forEach(slot => {
+    const selected = slot.accountId === state.activeAccountId;
+    const disp = getSlotDisplayName(slot);
+    const isRisk = slot.status === 'paused_risk';
+    const isUnlogged = slot.status === 'unlogged';
+    const isProvisioning = state.provisioningSlots.has(`${slot.platform}:${slot.accountId}`);
+
+    const pillClasses = [
+      'slot-pill',
+      `plat-${plat}`,
+      slot.isDefault ? 'is-primary' : 'is-secondary',
+      isMulti ? 'is-multi' : '',
+      selected ? 'is-selected' : '',
+      isRisk ? 'is-risk' : '',
+      slot.provisionFailed ? 'is-failed' : ''
+    ].filter(Boolean).join(' ');
+
+    const dotCls = isRisk
+      ? 'is-risk'
+      : !isMulti
+        ? 'is-single'
+        : isUnlogged
+          ? 'is-unlogged'
+          : `${slot.isDefault ? 'is-primary' : 'is-secondary'} plat-${plat}`;
+
+    let botChipHtml = '';
+    if (slot.bot) {
+      botChipHtml = `
+        <span class="slot-divider"></span>
+        <button type="button" class="slot-bot-jump" data-jump-bot="${slot.bot.handle}" title="已绑定专属 Bot：${slot.bot.name} (@${slot.bot.handle}) · 代码级硬锁死 ${slot.platform}:${slot.accountId} · 点击直达对话">
+          <span class="lock-ico">🔒</span><span>@${slot.bot.handle}</span>
+        </button>
+      `;
+    } else if (isProvisioning) {
+      botChipHtml = `
+        <span class="slot-divider"></span>
+        <button type="button" class="slot-bot-create is-loading" disabled>
+          <span class="spin">◌</span><span>创建中…</span>
+        </button>
+      `;
+    } else if (slot.provisionFailed) {
+      botChipHtml = `
+        <span class="slot-divider"></span>
+        <button type="button" class="slot-bot-create is-error" data-provision-slot="${slot.accountId}" title="点击重试创建专属 Bot（不影响已有浏览器登录态）">
+          <span>创建失败 · 重试</span>
+        </button>
+      `;
+    } else {
+      botChipHtml = `
+        <span class="slot-divider"></span>
+        <button type="button" class="slot-bot-create" data-provision-slot="${slot.accountId}" title="1 秒内为「${disp}」一键创建并硬锁专属 Bot">
+          <span>+ 一键创建 Bot</span>
+        </button>
+      `;
+    }
+
+    const microHtml = selected && !slot.isDefault ? `
+      <span class="slot-micro-actions">
+        <button type="button" class="slot-micro-btn is-del" data-ask-remove="${slot.accountId}" title="移除该副账号（专属 Bot 默认软停放）">🗑</button>
+      </span>
+    ` : '';
+
+    html += `
+      <div class="${pillClasses}">
+        <button type="button" class="slot-main-btn" data-select-slot="${slot.accountId}" title="${PLATFORMS[plat].label} · ${disp}${isRisk ? '（风控暂停）' : isUnlogged ? '（待扫码）' : '（在线）'}">
+          <span class="slot-role-dot ${dotCls}"></span>
+          <span>${disp}</span>
+        </button>
+        ${isRisk ? '<span class="slot-risk-mini">⚠ 风控</span>' : ''}
+        ${botChipHtml}
+        ${microHtml}
+      </div>
+    `;
+  });
+
+  // + 添加账号 trigger + Anchored Popover (0px WebView Push!)
+  const atCap = slots.length >= MAX_SLOTS;
+  const previewLabel = state.addDraftLabel.trim() || `副号${slots.length + 1}`;
+  const previewHandle = generateUniqueHandle(plat, previewLabel, slots.length + 1);
+
+  html += `
+    <div class="add-account-anchor">
+      <button type="button" class="add-account-btn" id="openAddPopoverBtn" ${atCap ? 'disabled' : ''} title="${atCap ? `单平台最多支持 ${MAX_SLOTS} 个独立账号（已达上限 ${MAX_SLOTS}/${MAX_SLOTS}）` : `为${PLATFORMS[plat].label}添加独立账号（独立浏览器分区 + 可一键创建专属 Bot）`}">
+        <span>+ 添加账号</span>
+      </button>
+      <div class="add-popover ${state.addPopoverOpen ? '' : 'hidden'}" id="addAccountPopover" role="dialog" aria-label="添加独立账号">
+        <div class="add-pop-head">
+          <span>为 ${PLATFORMS[plat].label} 添加独立账号</span>
+          <button type="button" class="slot-micro-btn" id="closeAddPopoverBtn">✕</button>
+        </div>
+        <input type="text" class="add-pop-input" id="addAccountInput" maxlength="40" value="${state.addDraftLabel}" placeholder="账号备注名（可选，如：李敏；扫码后自动同步实名）" />
+        <div class="add-pop-check-box">
+          <label class="add-pop-check-label">
+            <input type="checkbox" id="addAutoBotCheckbox" data-testid="add-account-auto-create-bot-checkbox" ${state.addAutoCreateBot ? 'checked' : ''} />
+            <span>同时一键创建专属 Bot</span>
+          </label>
+          <div class="add-pop-helper">自动沿用当前平台技能与主 Bot 模型、代码级硬锁本账号，扫码后自动同步实名</div>
+          ${state.addAutoCreateBot ? `
+            <div class="add-pop-preview">
+              <span>将生成：<strong>${PLATFORMS[plat].short}·${previewLabel}</strong></span>
+              <code>@${previewHandle}</code>
+            </div>
+          ` : ''}
+        </div>
+        <div class="add-pop-foot">
+          <button type="button" class="btn btn-outline btn-xs" id="cancelAddPopoverBtn">取消</button>
+          <button type="button" class="btn btn-primary btn-xs" id="confirmAddAccountBtn">${state.addAutoCreateBot ? '创建账号并生成 Bot' : '仅创建账号'}</button>
+        </div>
+      </div>
+    </div>
+  `;
+
+  flowEl.innerHTML = html;
+
+  // Right conditional actions (ZERO noise in single-account mode!)
+  const unboundSecondary = slots.filter(s => !s.isDefault && !s.bot);
+  let metaHtml = '';
+  if (isMulti && unboundSecondary.length > 0) {
+    metaHtml += `
+      <button type="button" class="btn btn-ai btn-xs" id="provisionAllBtn" data-testid="provision-all-secondary-bots-btn">
+        <span>✦ 一键补建全部副号 Bot (${unboundSecondary.length})</span>
+      </button>
+    `;
+  }
+  if (isMulti) {
+    metaHtml += `<span class="tabular-nums" style="font-size:10.5px;color:var(--text-muted);">${slots.length}/${MAX_SLOTS} 账号${atCap ? '（已达上限）' : ' · 硬锁隔离'}</span>`;
+  }
+  metaEl.innerHTML = metaHtml;
+}
+
+function renderBanners() {
+  const plat = state.activePlatform;
+  const slots = state.slotsByPlatform[plat];
+  const activeSlot = slots.find(s => s.accountId === state.activeAccountId) || slots[0];
+
+  // Provision error banner
+  const errEl = document.getElementById('provisionErrorBanner');
+  if (state.provisionError && state.provisionError.platform === plat) {
+    errEl.classList.remove('hidden');
+    document.getElementById('provisionErrorText').textContent = `⚠ ${state.provisionError.message}`;
+  } else {
+    errEl.classList.add('hidden');
+  }
+
+  // Remove confirmation banner
+  const rmEl = document.getElementById('removeConfirmBanner');
+  const targetRm = state.confirmRemoveSlotId ? slots.find(s => s.accountId === state.confirmRemoveSlotId) : null;
+  if (targetRm) {
+    rmEl.classList.remove('hidden');
+    const disp = getSlotDisplayName(targetRm);
+    const botDesc = targetRm.bot ? `「${targetRm.bot.name} (@${targetRm.bot.handle})」` : '（未绑定专属 Bot）';
+    document.getElementById('removeConfirmText').innerHTML = targetRm.bot
+      ? `⚠ 确认移除账号「<strong>${disp}</strong>」？将清理该账号浏览器登录态；专属 Bot <strong>${botDesc}</strong> 将默认<strong>归档软停放</strong>（左侧 Bots 栏隐藏并停止派单，历史聊天与校准台人才档案完整保留）。`
+      : `⚠ 确认移除账号「<strong>${disp}</strong>」？将清理该账号浏览器登录态，历史留痕人才库与审阅记录会完整保留。`;
+    const chk = document.getElementById('hardDeleteCheckbox');
+    chk.checked = state.hardDeleteChecked;
+    chk.parentElement.classList.toggle('hidden', !targetRm.bot);
+    const btn = document.getElementById('confirmRemoveBtn');
+    btn.textContent = !targetRm.bot
+      ? '确认移除账号'
+      : state.hardDeleteChecked
+        ? '⚠ 确认移除并彻底删除 Bot'
+        : '确认移除并软停放 Bot';
+  } else {
+    rmEl.classList.add('hidden');
+  }
+
+  // Risk isolation banner
+  const riskEl = document.getElementById('riskBanner');
+  if (activeSlot && activeSlot.status === 'paused_risk') {
+    const healthySiblings = slots.filter(s => s.accountId !== activeSlot.accountId && s.status === 'online' && s.bot);
+    const siblingText = healthySiblings.length > 0
+      ? `同平台兄弟专属 Bot（${healthySiblings.map(s => `${s.bot.name} @${s.bot.handle}`).join('、')}）继续独立并行运行、零连坐。`
+      : '';
+    riskEl.classList.remove('hidden');
+    document.getElementById('riskBannerText').innerHTML = `⚠ <strong>${activeSlot.bot ? `${activeSlot.bot.name} (@${activeSlot.bot.handle})` : getSlotDisplayName(activeSlot)}</strong> 触发平台人机验证，已仅锁定当前槽位工具调用。${siblingText}`;
+  } else {
+    riskEl.classList.add('hidden');
+  }
+}
+
+function renderWebviewStage() {
+  const plat = state.activePlatform;
+  const slots = state.slotsByPlatform[plat];
+  const slot = slots.find(s => s.accountId === state.activeAccountId) || slots[0];
+  const disp = getSlotDisplayName(slot);
+
+  document.getElementById('wvUrl').textContent = PLATFORMS[plat].url;
+  document.getElementById('wvPartition').textContent = `partition: persist:${plat}-${slot.accountId} · stateRoot: ${plat}/${slot.accountId}`;
+
+  const canvas = document.getElementById('wvCanvas');
+  const isUnlogged = slot.status === 'unlogged';
+  const isRisk = slot.status === 'paused_risk';
+
+  canvas.innerHTML = `
+    <div class="wv-hero-card">
+      <div style="display:flex;flex-direction:column;gap:4px;">
+        <div style="display:flex;align-items:center;gap:8px;">
+          <strong style="font-size:15px;">${PLATFORMS[plat].label} 官方常驻浏览器 · ${disp}</strong>
+          <span class="bot-state-tag ${isRisk ? 'is-risk' : isUnlogged ? 'is-wait' : 'is-ok'}">
+            ${isRisk ? '风控暂停（仅本槽）' : isUnlogged ? '待扫码登录' : '已登录 · 在线运行'}
+          </span>
+        </div>
+        <div style="font-size:12px;color:var(--text-secondary);">
+          ${slot.bot
+            ? `专属 Bot 已代码级硬锁：<strong style="color:var(--text-primary);">${slot.bot.name}</strong> (<code style="font-family:var(--font-mono);color:var(--accent-ai);">@${slot.bot.handle}</code>) → 仅允许访问 <code style="font-family:var(--font-mono);">${plat}:${slot.accountId}</code>，跨号调用直接返回 <code style="font-family:var(--font-mono);">BOT_ACCOUNT_SCOPE_VIOLATION</code>。`
+            : `当前副号尚未创建专属 Bot。点击上方胶囊内「+ 一键创建 Bot」或右上角「一键补建全部副号 Bot」，1 秒内自动克隆技能/模型并热注册。`}
+        </div>
+      </div>
+      <div style="display:flex;gap:8px;flex-shrink:0;">
+        ${isUnlogged ? `<button type="button" class="btn btn-primary btn-xs" id="wvSimQrBtn">📱 模拟扫码登录并同步实名「李敏」</button>` : ''}
+        ${slot.bot ? `<button type="button" class="btn btn-ai btn-xs" data-jump-bot="${slot.bot.handle}">打开 @${slot.bot.handle} 对话 ↗</button>` : `<button type="button" class="btn btn-ai btn-xs" data-provision-slot="${slot.accountId}">+ 一键创建专属 Bot</button>`}
+      </div>
+    </div>
+
+    <div class="wv-grid">
+      <div class="wv-card">
+        <div class="wv-card-title">
+          <span>同平台多专属 Bot 并行状态</span>
+          <span class="tabular-nums" style="font-size:11px;color:var(--text-muted);">${slots.filter(s => s.bot).length}/${slots.length} 已绑定</span>
+        </div>
+        <div class="wv-card-desc">
+          ${slots.map(s => {
+            const name = getSlotDisplayName(s);
+            const st = s.status === 'paused_risk' ? '⚠ 风控暂停' : s.status === 'unlogged' ? '◌ 待扫码' : '● 并行正常';
+            const bStr = s.bot ? `<code>@${s.bot.handle}</code> (${s.bot.name})` : '<span style="color:var(--accent-ai);">未建 Bot</span>';
+            return `<div style="display:flex;justify-content:space-between;padding:4px 0;border-bottom:1px solid var(--border-subtle);"><span>${s.isDefault ? '●' : '○'} ${name} · ${bStr}</span><span>${st}</span></div>`;
+          }).join('')}
+        </div>
+      </div>
+
+      <div class="wv-card">
+        <div class="wv-card-title">
+          <span>代码级硬隔离护栏（Item #380）</span>
+          <span class="bot-state-tag is-ok">0 串号</span>
+        </div>
+        <div class="wv-card-desc">
+          • <strong>零挤占浏览空间</strong>：34px 顶栏槽位条 + 锚定添加浮层，官方网页视口稳定保持 ≥90%。<br/>
+          • <strong>幂等防僵尸 Bot</strong>：重复点击一键创建或批量补建均按 <code>(platform, accountId)</code> 幂等去重。<br/>
+          • <strong>默认软停放保护</strong>：移除副号归档至 <code>parked-bots.json</code>，聊天记录与校准台档案零丢失。
+        </div>
+      </div>
+    </div>
+  `;
+}
+
+function renderAll() {
+  document.documentElement.setAttribute('data-theme', state.theme);
+  document.querySelectorAll('.proto-btn[data-preset]').forEach(b => b.classList.toggle('is-active', b.dataset.preset === state.preset));
+  document.querySelectorAll('.proto-btn[data-theme-set]').forEach(b => b.classList.toggle('is-active', b.dataset.themeSet === state.theme));
+
+  renderLeftBotsSidebar();
+  renderPlatformHeader();
+  renderAccountSwitcherStrip();
+  renderBanners();
+  renderWebviewStage();
+}
+
+/* ==========================================================================
+   EVENT DELEGATION
+   ========================================================================== */
+document.addEventListener('click', (e) => {
+  const t = e.target;
+
+  // Prototype bar presets & theme
+  const presetBtn = t.closest('[data-preset]');
+  if (presetBtn) {
+    loadPreset(presetBtn.dataset.preset);
+    renderAll();
+    return;
+  }
+  const themeBtn = t.closest('[data-theme-set]');
+  if (themeBtn) {
+    state.theme = themeBtn.dataset.themeSet;
+    renderAll();
+    return;
+  }
+  if (t.id === 'protoCollapseBtn') {
+    const bar = document.getElementById('protoBar');
+    const c = bar.classList.toggle('is-collapsed');
+    t.textContent = c ? '展开演示条' : '收起演示条';
+    return;
+  }
+
+  // Simulate QR real-name sync
+  if (t.id === 'simQrSyncBtn' || t.id === 'wvSimQrBtn') {
+    const slots = state.slotsByPlatform.boss;
+    const target = slots.find(s => !s.isDefault && (!s.accountName || s.status === 'unlogged')) || slots.find(s => !s.isDefault);
+    if (!target) {
+      showToast('当前为单账号模式，请先添加副账号或切至多账号预设体验扫码实名同步', 'warn');
+      return;
+    }
+    const oldName = target.bot ? target.bot.name : `BOSS·${getSlotDisplayName(target)}`;
+    target.accountName = '李敏';
+    target.label = '李敏';
+    target.status = 'online';
+    if (target.bot) {
+      if (target.bot.customNameLocked) {
+        showToast(`已拿到扫码实名「李敏」，但 ${target.bot.name} 已锁定手改名称，尊重手改不覆盖`);
+      } else {
+        target.bot.name = computeDisambiguatedBotName('boss', target, '李敏');
+        target.bot.runningTask = '已就绪 · 硬锁本号';
+        state.flashBotHandle = target.bot.handle;
+        showToast(`扫码登录成功：已自动同步实名 ${oldName} → ${target.bot.name}（@${target.bot.handle} 保持稳定）`);
+      }
+    } else {
+      showToast('扫码登录成功：已同步账号实名「李敏」，可点击「+ 一键创建 Bot」生成 @boss-limin');
+    }
+    renderAll();
+    return;
+  }
+
+  // Simulate duplicate real name (#2 disambiguation)
+  if (t.id === 'simDupNameBtn') {
+    const slots = state.slotsByPlatform.boss;
+    if (slots.length < 2) loadPreset('multi');
+    const sec = state.slotsByPlatform.boss.find(s => !s.isDefault);
+    if (sec) {
+      sec.accountName = '陈帆';
+      sec.label = '陈帆';
+      sec.status = 'online';
+      if (!sec.bot) provisionBotForSlot(sec, true);
+      if (!sec.bot.customNameLocked) {
+        sec.bot.name = computeDisambiguatedBotName('boss', sec, '陈帆');
+      }
+      reconcilePrimaryDisplayName('boss');
+      state.flashBotHandle = sec.bot.handle;
+      showToast(`同平台重名自动消歧：主号「BOSS·陈帆」vs 副号「${sec.bot.name} (@${sec.bot.handle})」`);
+    }
+    renderAll();
+    return;
+  }
+
+  // Platform tab switch
+  const platBtn = t.closest('[data-switch-plat]');
+  if (platBtn) {
+    state.activePlatform = platBtn.dataset.switchPlat;
+    state.activeAccountId = state.slotsByPlatform[state.activePlatform][0].accountId;
+    state.addPopoverOpen = false;
+    state.confirmRemoveSlotId = null;
+    renderAll();
+    return;
+  }
+
+  // Select account slot
+  const selSlotBtn = t.closest('[data-select-slot]');
+  if (selSlotBtn) {
+    state.activeAccountId = selSlotBtn.dataset.selectSlot;
+    state.confirmRemoveSlotId = null;
+    const slot = state.slotsByPlatform[state.activePlatform].find(s => s.accountId === state.activeAccountId);
+    if (slot?.bot) state.focusedBotHandle = slot.bot.handle;
+    renderAll();
+    return;
+  }
+
+  // Jump to dedicated Bot (@handle pill)
+  const jumpBtn = t.closest('[data-jump-bot]');
+  if (jumpBtn) {
+    e.stopPropagation();
+    const handle = jumpBtn.dataset.jumpBot;
+    state.focusedBotHandle = handle;
+    state.flashBotHandle = handle;
+    showToast(`已直达专属 Bot 对话：@${handle}（左侧 Bots 栏已聚焦）`);
+    renderAll();
+    return;
+  }
+
+  // Single-slot + 一键创建 Bot (with loading & idempotency)
+  const provBtn = t.closest('[data-provision-slot]');
+  if (provBtn) {
+    e.stopPropagation();
+    const aid = provBtn.dataset.provisionSlot;
+    const plat = state.activePlatform;
+    const key = `${plat}:${aid}`;
+    if (state.provisioningSlots.has(key)) return;
+    const slot = state.slotsByPlatform[plat].find(s => s.accountId === aid);
+    if (!slot || slot.bot) return;
+    state.provisioningSlots.add(key);
+    state.provisionError = null;
+    renderAll();
+    setTimeout(() => {
+      state.provisioningSlots.delete(key);
+      provisionBotForSlot(slot);
+      renderAll();
+    }, 320);
+    return;
+  }
+
+  // Batch provision all unbound secondary bots
+  if (t.closest('#provisionAllBtn')) {
+    const plat = state.activePlatform;
+    const unbound = state.slotsByPlatform[plat].filter(s => !s.isDefault && !s.bot);
+    if (unbound.length === 0) return;
+    unbound.forEach(s => state.provisioningSlots.add(`${plat}:${s.accountId}`));
+    state.provisionError = null;
+    renderAll();
+    setTimeout(() => {
+      const createdHandles = [];
+      unbound.forEach(s => {
+        state.provisioningSlots.delete(`${plat}:${s.accountId}`);
+        const b = provisionBotForSlot(s, true);
+        createdHandles.push(`@${b.handle}`);
+      });
+      showToast(`已一键批量补建 ${createdHandles.length} 个专属 Bot（${createdHandles.join('、')}），批量按钮已自动隐去`);
+      renderAll();
+    }, 380);
+    return;
+  }
+
+  // Retry failed provision from error banner
+  if (t.id === 'retryFailedProvisionBtn' && state.provisionError) {
+    const { platform, accountId } = state.provisionError;
+    const slot = state.slotsByPlatform[platform].find(s => s.accountId === accountId);
+    state.provisionError = null;
+    if (slot) {
+      provisionBotForSlot(slot);
+    }
+    renderAll();
+    return;
+  }
+  if (t.id === 'dismissErrorBtn') { state.provisionError = null; renderAll(); return; }
+
+  // Open / close Add Account Popover
+  if (t.closest('#openAddPopoverBtn')) {
+    state.addPopoverOpen = !state.addPopoverOpen;
+    state.addDraftLabel = '';
+    state.addAutoCreateBot = true;
+    renderAll();
+    setTimeout(() => document.getElementById('addAccountInput')?.focus(), 20);
+    return;
+  }
+  if (t.id === 'closeAddPopoverBtn' || t.id === 'cancelAddPopoverBtn') {
+    state.addPopoverOpen = false;
+    renderAll();
+    return;
+  }
+  if (t.id === 'confirmAddAccountBtn') {
+    const plat = state.activePlatform;
+    const slots = state.slotsByPlatform[plat];
+    if (slots.length >= MAX_SLOTS) return;
+    const rawLabel = (document.getElementById('addAccountInput')?.value || '').trim();
+    const aid = `slot-${state.nextSlotSeq++}`;
+    const label = rawLabel || `副号${slots.length + 1}`;
+    const newSlot = {
+      platform: plat,
+      accountId: aid,
+      isDefault: false,
+      label,
+      accountName: rawLabel || '',
+      status: 'unlogged',
+      bot: null
+    };
+    slots.push(newSlot);
+    state.activeAccountId = aid;
+    state.addPopoverOpen = false;
+    reconcilePrimaryDisplayName(plat);
+    if (state.addAutoCreateBot) {
+      const b = provisionBotForSlot(newSlot, true);
+      showToast(`一步到位：已创建账号「${label}」并热注册专属 Bot「${b.name} (@${b.handle})」`);
+    } else {
+      showToast(`已创建独立账号槽位「${label}」（未建 Bot，可随时点胶囊内「+ 一键创建 Bot」补建）`);
+    }
+    renderAll();
+    return;
+  }
+
+  // Ask remove secondary slot
+  const rmAskBtn = t.closest('[data-ask-remove]');
+  if (rmAskBtn) {
+    e.stopPropagation();
+    state.confirmRemoveSlotId = rmAskBtn.dataset.askRemove;
+    state.hardDeleteChecked = false;
+    renderAll();
+    return;
+  }
+  if (t.id === 'cancelRemoveBtn') { state.confirmRemoveSlotId = null; renderAll(); return; }
+  if (t.id === 'confirmRemoveBtn') {
+    const plat = state.activePlatform;
+    const slots = state.slotsByPlatform[plat];
+    const idx = slots.findIndex(s => s.accountId === state.confirmRemoveSlotId);
+    if (idx > 0) {
+      const [removed] = slots.splice(idx, 1);
+      if (removed.bot) {
+        if (state.hardDeleteChecked) {
+          showToast(`已移除账号「${getSlotDisplayName(removed)}」并彻底删除 Bot「${removed.bot.name}」（校准台历史简历仍保留）`, 'danger');
+        } else {
+          state.parkedBots.unshift({ ...removed.bot, parkedAt: '刚刚' });
+          state.parkedOpen = true;
+          showToast(`已移除账号「${getSlotDisplayName(removed)}」，专属 Bot「${removed.bot.name}」已默认归档软停放（保留历史记录）`);
+        }
+      }
+      state.activeAccountId = slots[0].accountId;
+      reconcilePrimaryDisplayName(plat);
+    }
+    state.confirmRemoveSlotId = null;
+    state.hardDeleteChecked = false;
+    renderAll();
+    return;
+  }
+
+  // Resolve risk simulation
+  if (t.id === 'resolveRiskBtn') {
+    const slot = state.slotsByPlatform[state.activePlatform].find(s => s.accountId === state.activeAccountId);
+    if (slot) {
+      slot.status = 'online';
+      if (slot.bot) slot.bot.runningTask = '已恢复 · 并行运行';
+      showToast(`已完成人工验证：${getSlotDisplayName(slot)} 专属 Bot 已恢复运行`);
+      renderAll();
+    }
+    return;
+  }
+
+  // Left Bots Sidebar interactions
+  const lockBtn = t.closest('[data-lock-rename]');
+  if (lockBtn) {
+    e.stopPropagation();
+    const [p, a] = lockBtn.dataset.lockRename.split(':');
+    const slot = state.slotsByPlatform[p]?.find(s => s.accountId === a);
+    if (slot?.bot) {
+      slot.bot.customNameLocked = !slot.bot.customNameLocked;
+      if (slot.bot.customNameLocked) {
+        slot.bot.name = `${PLATFORMS[p].short}·华东硬件专线`;
+        showToast(`已手动改名为「${slot.bot.name}」并锁定 customNameLocked=true，后续扫码绝不覆盖`);
+      } else {
+        slot.bot.name = computeDisambiguatedBotName(p, slot, getSlotDisplayName(slot));
+        showToast(`已解除手改锁，恢复实名自动同步：「${slot.bot.name}」`);
+      }
+      renderAll();
+    }
+    return;
+  }
+
+  const botRow = t.closest('[data-focus-bot]');
+  if (botRow) {
+    state.focusedBotHandle = botRow.dataset.focusBot;
+    if (botRow.dataset.botPlat && botRow.dataset.botAcc) {
+      state.activePlatform = botRow.dataset.botPlat;
+      state.activeAccountId = botRow.dataset.botAcc;
+    }
+    renderAll();
+    return;
+  }
+
+  if (t.closest('#parkedToggleBtn')) {
+    state.parkedOpen = !state.parkedOpen;
+    renderLeftBotsSidebar();
+    return;
+  }
+
+  if (t.id === 'syncCookieBtn') {
+    showToast('已单向同步当前选中账号的登录态（不影响其他账号分区）');
+    return;
+  }
+});
+
+// Input & checkbox listeners
+document.addEventListener('input', (e) => {
+  if (e.target.id === 'addAccountInput') {
+    state.addDraftLabel = e.target.value;
+    const preview = document.querySelector('.add-pop-preview');
+    if (preview) {
+      const plat = state.activePlatform;
+      const slots = state.slotsByPlatform[plat];
+      const lbl = state.addDraftLabel.trim() || `副号${slots.length + 1}`;
+      const h = generateUniqueHandle(plat, lbl, slots.length + 1);
+      preview.innerHTML = `<span>将生成：<strong>${PLATFORMS[plat].short}·${lbl}</strong></span><code>@${h}</code>`;
+    }
+  }
+});
+
+document.addEventListener('change', (e) => {
+  if (e.target.id === 'addAutoBotCheckbox') {
+    state.addAutoCreateBot = e.target.checked;
+    renderAccountSwitcherStrip();
+  }
+  if (e.target.id === 'hardDeleteCheckbox') {
+    state.hardDeleteChecked = e.target.checked;
+    renderBanners();
+  }
+});
+
+document.addEventListener('keydown', (e) => {
+  if (e.key === 'Escape') {
+    if (state.addPopoverOpen || state.confirmRemoveSlotId) {
+      state.addPopoverOpen = false;
+      state.confirmRemoveSlotId = null;
+      renderAll();
+    }
+  }
+  if (e.key === 'Enter' && e.target.id === 'addAccountInput') {
+    document.getElementById('confirmAddAccountBtn')?.click();
+  }
+});
+
+// Boot default multi-account preset
+loadPreset('multi');
+renderAll();
+</script>
+</body>
+</html>
