@@ -745,7 +745,7 @@ describe('ReviewWorkbench Editorial Reading Desk pure helpers', () => {
         activeCandidateBatchId: 'b-2'
       })
     )
-    expect(htmlBatch2).toContain('全部抓取批次 (3 批 · 2 人)')
+    expect(htmlBatch2).toContain('全部批次 (3批·2人)')
     expect(htmlBatch2).toContain('data-testid="batch-group-3"')
     expect(htmlBatch2).toContain('data-testid="batch-group-2"')
     expect(htmlBatch2).toContain('data-testid="batch-group-1"')
