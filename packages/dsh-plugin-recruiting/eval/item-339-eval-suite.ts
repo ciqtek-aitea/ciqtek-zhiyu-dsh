@@ -188,8 +188,8 @@ export async function runItem339GoldenEvalSuite(): Promise<Item339EvalReport> {
             isPidAlive: () => false
           })
 
-          assert(registeredTools.size === 58, `expected 58 registered tools, got ${registeredTools.size}`)
-          assert(ALL_RECRUITING_TOOL_NAMES.length === 58, `expected 58 ALL_RECRUITING_TOOL_NAMES`)
+          assert(registeredTools.size === 59, `expected 59 registered tools, got ${registeredTools.size}`)
+          assert(ALL_RECRUITING_TOOL_NAMES.length === 59, `expected 59 ALL_RECRUITING_TOOL_NAMES`)
           assert(ALL_RECRUITING_TOOL_NAMES.includes(CLEAR_DEAD_LOCK_TOOL_NAME), 'missing clear_dead_lock in deny list')
 
           const validArgs = {

@@ -2687,6 +2687,34 @@ export class TalentPoolStore {
     )
   }
 
+  async getLedgerFilePathForSlot(
+    platform: PlatformId = 'liepin',
+    accountId?: string | null
+  ): Promise<string> {
+    const cleanAcc = typeof accountId === 'string' && accountId.trim() ? accountId.trim() : null
+    if (!cleanAcc || cleanAcc === 'default') {
+      return this.getLedgerFilePath(platform)
+    }
+    try {
+      const slots = await this.configStore.listPlatformAccountSlots(platform)
+      const matched = slots.find((s) => s.accountId === cleanAcc)
+      if (matched) {
+        return path.join(matched.workspaceDir, '招聘档案', platform, `${platform}-ledger.sqlite`)
+      }
+    } catch {
+      // Fallback to conventional slot workspace path
+    }
+    return path.join(
+      this.configStore.getHrWorkspace(),
+      'accounts',
+      platform,
+      cleanAcc,
+      '招聘档案',
+      platform,
+      `${platform}-ledger.sqlite`
+    )
+  }
+
   private runSerialized<T>(task: () => Promise<T>): Promise<T> {
     const next = this.writeQueue.then(task, task)
     this.writeQueue = next.then(
@@ -5761,17 +5789,25 @@ export class TalentPoolStore {
   private async findVerifiedFullResumeInIndex(
     index: TalentPoolIndexFile,
     target: string,
-    platform?: PlatformId
+    platform?: PlatformId,
+    accountId?: string | null
   ): Promise<TalentPoolIndexEntry | null> {
+    const cleanAccId = typeof accountId === 'string' && accountId.trim() ? accountId.trim() : null
+    const matchesAccount = (entry: TalentPoolIndexEntry): boolean => {
+      if (!cleanAccId) return true
+      const entryAcc = entry.accountId?.trim() || 'default'
+      return entryAcc === cleanAccId
+    }
     const isVerified = (entry: TalentPoolIndexEntry | undefined): entry is TalentPoolIndexEntry =>
       Boolean(
         entry &&
           (!platform || entry.platform === platform) &&
+          matchesAccount(entry) &&
           entry.hasOriginalResume === true &&
           (entry.originalResumeCharCount ?? 0) > 0
       )
 
-    const direct = this.resolveIndexEntry(index, target, platform)
+    const direct = this.resolveIndexEntry(index, target, platform, cleanAccId)
     if (isVerified(direct ?? undefined)) return direct
 
     const split = splitPlatformPrefixedKey(target)
@@ -5830,9 +5866,10 @@ export class TalentPoolStore {
 
   private async resolveLedgerUidForRef(
     target: string,
-    platform: PlatformId = 'liepin'
+    platform: PlatformId = 'liepin',
+    accountId?: string | null
   ): Promise<string | null> {
-    const ledgerPath = this.getLedgerFilePath(platform)
+    const ledgerPath = await this.getLedgerFilePathForSlot(platform, accountId)
     try {
       await fs.access(ledgerPath)
     } catch {
@@ -5863,10 +5900,11 @@ export class TalentPoolStore {
 
   private async checkPlatformLedgerFullResume(
     platform: PlatformId,
-    target: string
+    target: string,
+    accountId?: string | null
   ): Promise<VerifiedFullResumeCheckResult | null> {
     if (platform === 'liepin') return null
-    const ledgerPath = this.getLedgerFilePath(platform)
+    const ledgerPath = await this.getLedgerFilePathForSlot(platform, accountId)
     try {
       await fs.access(ledgerPath)
     } catch {
@@ -5927,7 +5965,8 @@ export class TalentPoolStore {
    */
   async hasVerifiedFullOnlineResume(
     platformOrRef: PlatformId | string,
-    maybeCandidateRefOrUid?: string
+    maybeCandidateRefOrUid?: string,
+    accountId?: string | null
   ): Promise<VerifiedFullResumeCheckResult> {
     let platform: PlatformId = 'liepin'
     let target: string
@@ -5947,9 +5986,16 @@ export class TalentPoolStore {
       return { hasFullResume: false, charCount: 0, source: 'none' }
     }
 
-    // 1. Check already-archived TalentPoolStore index/profiles scoped to this platform
+    const cleanAccId = typeof accountId === 'string' && accountId.trim() ? accountId.trim() : null
+
+    // 1. Check already-archived TalentPoolStore index/profiles scoped to this platform & accountId
     const initialIndex = await this.readIndex()
-    const directHit = await this.findVerifiedFullResumeInIndex(initialIndex, target, platform)
+    const directHit = await this.findVerifiedFullResumeInIndex(
+      initialIndex,
+      target,
+      platform,
+      cleanAccId
+    )
     if (directHit) {
       return {
         hasFullResume: true,
@@ -5962,7 +6008,12 @@ export class TalentPoolStore {
       // 2. Real-time read-only sync from liepin-ledger.sqlite (archives resumeDetailVo / completeness.text snapshots)
       await this.hydrateFromLiepinLedgerAndRounds().catch(() => undefined)
       const refreshedIndex = await this.readIndex()
-      const hydratedHit = await this.findVerifiedFullResumeInIndex(refreshedIndex, target, 'liepin')
+      const hydratedHit = await this.findVerifiedFullResumeInIndex(
+        refreshedIndex,
+        target,
+        'liepin',
+        cleanAccId
+      )
       if (hydratedHit) {
         return {
           hasFullResume: true,
@@ -5971,13 +6022,14 @@ export class TalentPoolStore {
         }
       }
 
-      // 3. Resolve alternate candidateRef -> canonical uid via liepin-ledger.sqlite candidate_sources
-      const mappedUid = await this.resolveLedgerUidForRef(target, 'liepin')
+      // 3. Resolve alternate candidateRef -> canonical uid via slot-scoped liepin-ledger.sqlite candidate_sources
+      const mappedUid = await this.resolveLedgerUidForRef(target, 'liepin', cleanAccId)
       if (mappedUid && mappedUid !== target) {
         const mappedHit = await this.findVerifiedFullResumeInIndex(
           refreshedIndex,
           mappedUid,
-          'liepin'
+          'liepin',
+          cleanAccId
         )
         if (mappedHit) {
           return {
@@ -5988,15 +6040,16 @@ export class TalentPoolStore {
         }
       }
     } else {
-      const ledgerHit = await this.checkPlatformLedgerFullResume(platform, target)
+      const ledgerHit = await this.checkPlatformLedgerFullResume(platform, target, cleanAccId)
       if (ledgerHit) return ledgerHit
 
-      const mappedUid = await this.resolveLedgerUidForRef(target, platform)
+      const mappedUid = await this.resolveLedgerUidForRef(target, platform, cleanAccId)
       if (mappedUid && mappedUid !== target) {
         const mappedHit = await this.findVerifiedFullResumeInIndex(
           initialIndex,
           mappedUid,
-          platform
+          platform,
+          cleanAccId
         )
         if (mappedHit) {
           return {

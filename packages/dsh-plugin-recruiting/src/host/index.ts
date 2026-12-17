@@ -28,6 +28,10 @@ import {
   BotVisibilityReconciler,
   type BotVisibilityReconcilerOptions
 } from './services/bot-visibility-reconciler.js'
+import {
+  AccountBotService,
+  type AccountBotServiceOptions
+} from './services/account-bot-service.js'
 import { DingTalkHmService } from './services/dingtalk-hm-service.js'
 import {
   ChannelSessionCoordinator,
@@ -173,6 +177,10 @@ export interface CreateRecruitingHostPluginOptions {
   blockerWatcherOptions?: Partial<Omit<SpecialistBlockerWatcherOptions, 'configStore'>>
   /** Optional overrides for `BotVisibilityReconciler` (e.g. custom botsJsonPath in tests). */
   botVisibilityOptions?: Partial<Omit<BotVisibilityReconcilerOptions, 'configStore'>>
+  /** Optional overrides for `AccountBotService` (e.g. custom botsJsonPath/bindingsPath/fetchImpl in tests). */
+  accountBotOptions?: Partial<
+    Omit<AccountBotServiceOptions, 'configStore' | 'coordinator' | 'domainResolver'>
+  >
   /** Optional overrides for `RoundProgressTracker`. */
   roundProgressOptions?: Partial<Omit<RoundProgressTrackerOptions, 'workbenchDir'>>
   /** Optional overrides for `RoundHygieneSupervisor` (e.g. custom botsCacheDir/fetchImpl in tests). */
@@ -213,6 +221,7 @@ export interface RecruitingHostPlugin {
   readonly incidentReporter: IncidentReporter
   readonly blockerWatcher: SpecialistBlockerWatcher
   readonly botVisibilityReconciler: BotVisibilityReconciler
+  readonly accountBotService: AccountBotService
   readonly roundProgressTracker: RoundProgressTracker
   readonly roundHygieneSupervisor: RoundHygieneSupervisor
   readonly mobileBridge: RecruitingMobileBridge
@@ -390,6 +399,53 @@ export function createRecruitingHostPlugin(
     ...(options.botVisibilityOptions ?? {})
   })
 
+  const accountBotService = new AccountBotService({
+    configStore,
+    coordinator,
+    domainResolver: commissionRuntimeManager.getDomainResolver(),
+    fetchImpl: options.fetchImpl,
+    ...(options.botVisibilityOptions?.botsJsonPath
+      ? { botsJsonPath: options.botVisibilityOptions.botsJsonPath }
+      : {}),
+    ...(options.botVisibilityOptions?.parkedBotsPath
+      ? { parkedBotsPath: options.botVisibilityOptions.parkedBotsPath }
+      : {}),
+    ...(options.botVisibilityOptions?.dshHome
+      ? { dshHome: options.botVisibilityOptions.dshHome }
+      : {}),
+    ...(options.commissionOptions?.dshHome
+      ? { dshHome: options.commissionOptions.dshHome }
+      : {}),
+    ...(options.accountBotOptions ?? {})
+  })
+
+  // Wire dedicated account bot registry into domain resolver & blocker watcher
+  commissionRuntimeManager
+    .getDomainResolver()
+    .setDedicatedBotMatcher((bot) => accountBotService.isKnownDedicatedRecruitingBotSync(bot))
+  blockerWatcher.setAccountBotResolvers({
+    resolveAccountBot: (bot) => {
+      const binding = accountBotService.getBindingByBotSync(bot)
+      if (!binding) return null
+      const slot =
+        coordinator
+          .getPlatformAccountSlots(binding.platform)
+          .find((s) => s.accountId === binding.accountId) ??
+        configStore.listAllAccountSlotsSync()[binding.platform]?.find(
+          (s) => s.accountId === binding.accountId
+        )
+      const st = coordinator.getStatus(binding.platform, binding.accountId)
+      return {
+        platform: binding.platform,
+        accountId: binding.accountId,
+        handle: binding.handle,
+        label: st.accountName?.trim() || slot?.label || binding.lastKnownAccountName || null
+      }
+    },
+    resolveBotHandleForSlot: (platform, accountId) =>
+      accountBotService.getBindingBySlotSync(platform, accountId)?.handle ?? null
+  })
+
   cliRunner.setExecutionObserver(({ platform, subcommand, result, isAutoMarkRead }) => {
     if (result.ok) return
     const parsedEnvelope =
@@ -470,6 +526,15 @@ export function createRecruitingHostPlugin(
     fetchImpl: options.fetchImpl,
     getLastCliActivityAt: (p) => cliRunner.getLastCliActivityAt(p),
     getActiveCliCount: (p) => cliRunner.getActiveCliCount(p),
+    resolveAccountBot: (bot) => {
+      const binding = accountBotService.getBindingByBotSync(bot)
+      if (!binding) return null
+      return {
+        platform: binding.platform,
+        accountId: binding.accountId,
+        handle: binding.handle
+      }
+    },
     ...(options.roundHygieneOptions ?? {})
   })
 
@@ -508,6 +573,7 @@ export function createRecruitingHostPlugin(
     roundProgressTracker,
     roundHygieneSupervisor,
     blockerWatcher,
+    accountBotService,
     localLedgerAggregator,
     calibrationManageService,
     zhiyuQueryService,
@@ -536,6 +602,7 @@ export function createRecruitingHostPlugin(
     incidentReporter,
     blockerWatcher,
     botVisibilityReconciler,
+    accountBotService,
     roundProgressTracker,
     roundHygieneSupervisor,
     diagnosticsExecutor: options.cliExecutor
@@ -577,6 +644,7 @@ export function createRecruitingHostPlugin(
     incidentReporter,
     blockerWatcher,
     botVisibilityReconciler,
+    accountBotService,
     roundProgressTracker,
     roundHygieneSupervisor,
     mobileBridge,
@@ -602,6 +670,7 @@ export function createRecruitingHostPlugin(
         roundProgressTracker
       }),
     dispose: () => {
+      accountBotService.dispose()
       beisenPhonePoller.dispose()
       roundHygieneSupervisor.dispose()
       blockerWatcher.dispose()

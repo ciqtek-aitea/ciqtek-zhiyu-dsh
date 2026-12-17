@@ -36,6 +36,7 @@ import {
 } from '../shared/types.js'
 import { enforceRoundGrounding } from './grounding.js'
 import {
+  ACCOUNT_BOT_PROVISION_TOOL_NAME,
   BEISEN_PHONE_CALL_TOOL_NAME,
   BEISEN_PHONE_READBACK_TOOL_NAME,
   BEISEN_PHONE_STATUS_TOOL_NAME,
@@ -46,7 +47,9 @@ import {
   LOCAL_LEDGER_SUMMARY_TOOL_NAME,
   OPS_CONTROL_TOOL_NAME,
   ZHIYU_QUERY_TOOL_NAME,
+  evaluateAccountBotProvisionGuard,
   evaluateBeisenPhoneToolGuard,
+  evaluateBotAccountScopeGuard,
   evaluateChiefOfStaffToolGuard,
   evaluateClearDeadLockAccessGuard,
   evaluatePreExecuteGuard,
@@ -57,6 +60,7 @@ import {
   runWithPreExecuteGuardOptions,
   type EvaluatePreExecuteGuardOptions
 } from './guard-policy.js'
+import type { AccountBotService } from './services/account-bot-service.js'
 import type { BotsDomainResolver } from './services/commission-isolation.js'
 import { CalibrationManageService } from './services/calibration-manage-service.js'
 import { BeisenMavensPhoneService } from './services/beisen-mavens-phone-service.js'
@@ -202,6 +206,7 @@ export interface RecruitingToolsDependencies {
   roundProgressTracker?: RoundProgressTracker
   roundHygieneSupervisor?: RoundHygieneSupervisor
   blockerWatcher?: SpecialistBlockerWatcher
+  accountBotService?: AccountBotService
   localLedgerAggregator?: LocalLedgerAggregator
   calibrationManageService?: CalibrationManageService
   zhiyuQueryService?: ZhiyuQueryService
@@ -1890,6 +1895,7 @@ export function createRecruitingToolRegistry(
     captureBatchStore,
     zhiyuClient,
     blockerWatcher,
+    accountBotService,
     localLedgerAggregator,
     calibrationManageService,
     zhiyuQueryService
@@ -2290,6 +2296,10 @@ export function createRecruitingToolRegistry(
     return [...owners]
   }
 
+  type ResolvedAccountWithHint = ResolvedAccountInfo & {
+    otherOnlineAccounts?: AccountResolverCandidateSummary[]
+  }
+
   const resolveToolAccount = async (opts: {
     platform: PlatformId
     account?: string | null
@@ -2297,7 +2307,8 @@ export function createRecruitingToolRegistry(
     jobTitle?: string | null
     candidateHints?: ReadonlyArray<string | null | undefined>
     isWriteAction: boolean
-  }): Promise<ResolvedAccountInfo> => {
+    toolName?: string
+  }): Promise<ResolvedAccountWithHint> => {
     if (configStore.isPlatformDisabledSync(opts.platform)) {
       const reason = formatPlatformDisabledMessage(
         opts.platform,
@@ -2313,18 +2324,75 @@ export function createRecruitingToolRegistry(
       })
     }
     const { slots, views } = await buildPlatformSlotViews(opts.platform)
+
+    const ambient = ambientInvokeToolOptions.getStore()
+    const ambientSessionId = ambient?.sessionId ?? null
+    const callerBot = ambientSessionId
+      ? domainResolver?.resolveBotForSession(ambientSessionId) ?? null
+      : ambient?.callerBotHandle
+        ? { id: '', handle: ambient.callerBotHandle }
+        : null
+    const activeBinding = callerBot ? accountBotService?.getBindingByBotSync(callerBot) ?? null : null
+
+    if (activeBinding) {
+      const boundStatus = coordinator.getStatus(activeBinding.platform, activeBinding.accountId)
+      const boundSlot = slots.find((s) => s.accountId === activeBinding.accountId)
+      const scopeDecision = evaluateBotAccountScopeGuard({
+        toolName: opts.toolName || 'recruit_channel_tool',
+        args: {
+          platform: opts.platform,
+          ...(opts.account ? { account: opts.account } : {})
+        },
+        binding: {
+          platform: activeBinding.platform,
+          accountId: activeBinding.accountId,
+          handle: activeBinding.handle,
+          scopeMode: activeBinding.scopeMode,
+          accountDisplayName: boundStatus.accountName?.trim() || boundSlot?.label || null
+        },
+        resolveExplicitAccountId: (plat, rawAcc) => {
+          const check = resolveChannelAccount({
+            platform: plat,
+            account: rawAcc,
+            isWriteAction: false,
+            slots,
+            statuses: views
+          })
+          return check.ok ? check.resolved.accountId : null
+        },
+        hasActiveDedicatedBotForSlot: (plat, accId) =>
+          accountBotService?.hasActiveDedicatedBotForSlotSync(plat, accId) ?? false,
+        getDedicatedBotHandleForSlot: (plat, accId) =>
+          accountBotService?.getBindingBySlotSync(plat, accId)?.handle ?? null
+      })
+      if (!scopeDecision.allowed) {
+        throw new PreExecuteGuardBlockedError({
+          allowed: false,
+          code: scopeDecision.code,
+          reason: scopeDecision.reason,
+          remediation: scopeDecision.reason,
+          acquiredLock: false,
+          platform: opts.platform
+        })
+      }
+    }
+
+    const boundAccountId =
+      activeBinding && activeBinding.platform === opts.platform ? activeBinding.accountId : null
+
     const syncedJobs =
       opts.jobId || opts.jobTitle
         ? await jobPromptStore.listArchivedJobs(opts.platform).catch(() => [])
         : undefined
     const candidateOwnerAccountIds =
-      !opts.account && slots.length > 1 && opts.candidateHints?.length
+      !opts.account && !boundAccountId && slots.length > 1 && opts.candidateHints?.length
         ? await findCandidateOwnerAccountIds(opts.platform, opts.candidateHints)
         : undefined
 
     const resolution = resolveChannelAccount({
       platform: opts.platform,
       account: opts.account,
+      boundAccountId,
       jobId: opts.jobId,
       jobTitle: opts.jobTitle,
       candidateOwnerAccountIds,
@@ -2350,7 +2418,12 @@ export function createRecruitingToolRegistry(
       throw err
     }
     cliRunner.registerAccountSlot(resolution.resolved.slot)
-    return resolution.resolved
+    return {
+      ...resolution.resolved,
+      ...(resolution.otherOnlineAccounts && resolution.otherOnlineAccounts.length > 0
+        ? { otherOnlineAccounts: resolution.otherOnlineAccounts }
+        : {})
+    }
   }
 
   const runForResolvedAccount = async <T>(
@@ -2385,10 +2458,14 @@ export function createRecruitingToolRegistry(
 
   const formatAccountCliToolResult = <T>(
     result: CliExecutionResult<T>,
-    resolved: ResolvedAccountInfo
+    resolved: ResolvedAccountWithHint
   ): Record<string, unknown> => {
     const formatted = formatCliToolResult(result) as Record<string, unknown>
+    const hasOthers = Boolean(resolved.otherOnlineAccounts && resolved.otherOnlineAccounts.length > 0)
     if (
+      hasOthers ||
+      resolved.resolvedBy === 'bot_binding' ||
+      resolved.resolvedBy === 'default_fallback' ||
       resolved.resolvedBy === 'job_owner' ||
       resolved.resolvedBy === 'candidate_owner' ||
       resolved.accountId !== 'default' ||
@@ -2404,6 +2481,24 @@ export function createRecruitingToolRegistry(
         accountName: resolved.accountName,
         resolvedBy: resolved.resolvedBy
       }
+    }
+    if (resolved.resolvedBy === 'default_fallback' && hasOthers && resolved.otherOnlineAccounts) {
+      const enrichedOthers = resolved.otherOnlineAccounts.map((acc) => {
+        const botHandle = accountBotService?.getBindingBySlotSync(resolved.platform, acc.accountId)?.handle
+        return {
+          ...acc,
+          ...(botHandle ? { botHandle } : {})
+        }
+      })
+      formatted.otherOnlineAccounts = enrichedOthers
+      const otherNames = enrichedOthers
+        .map((acc) => {
+          const name = acc.accountName || acc.label || acc.accountId
+          return acc.botHandle ? `${name} (@${acc.botHandle})` : `${name} (${acc.accountId})`
+        })
+        .join('、')
+      const curName = resolved.accountName || resolved.label || resolved.accountId
+      formatted.multiAccountWarning = `⚠️ 当前平台另有 ${enrichedOthers.length} 个在线账号未扫描（${otherNames}）；本次仅查询了「${curName} (${resolved.accountId})」，如需全量覆盖请分别传入 account 或派单对应专属 Bot。`
     }
     return formatted
   }
@@ -2434,10 +2529,17 @@ export function createRecruitingToolRegistry(
         : ALL_PLATFORMS_ORDER.filter((p) => !configStore.isPlatformDisabledSync(p))
       const byPlatform: Partial<Record<PlatformId, ChannelAccountSlotStatusView[]>> = {}
       const slots: ChannelAccountSlotStatusView[] = []
+      const botSummaries = accountBotService
+        ? await accountBotService.listSlotBotSummaries(input.platform).catch(() => new Map())
+        : new Map()
       for (const plat of targetPlatforms) {
         const { views } = await buildPlatformSlotViews(plat)
-        byPlatform[plat] = views
-        slots.push(...views)
+        const enrichedViews = views.map((v) => ({
+          ...v,
+          bot: botSummaries.get(v.slotKey) ?? null
+        }))
+        byPlatform[plat] = enrichedViews
+        slots.push(...enrichedViews)
       }
       const activeSchedules = roundHygieneSupervisor
         ? (await roundHygieneSupervisor.listActiveRecruitingSchedules().catch(() => [])).filter(
@@ -2472,11 +2574,132 @@ export function createRecruitingToolRegistry(
             blockedByHuman: s.blockedByHuman ?? readiness.blockedByHuman,
             blockedReason: s.blockedReason !== undefined ? s.blockedReason : readiness.blockedReason,
             stateMeaning: s.stateMeaning ?? readiness.stateMeaning,
-            syncedJobCount: s.syncedJobCount ?? 0
+            syncedJobCount: s.syncedJobCount ?? 0,
+            bot: s.bot ?? null
           }
         }),
         count: slots.length,
         activeSchedules
+      }
+    }
+  }
+
+  const accountBotProvisionInputSchema = z.object({
+    platform: z.enum(['liepin', 'boss', 'zhilian', '51job']).optional(),
+    account: optionalAccountField,
+    mode: z.enum(['single', 'all_unbound']).optional()
+  })
+
+  const accountBotProvisionTool: RecruitingToolDefinition<
+    z.infer<typeof accountBotProvisionInputSchema>
+  > = {
+    name: ACCOUNT_BOT_PROVISION_TOOL_NAME,
+    description:
+      '仅限招聘总控 @zp 直接对话使用：为已配置的多账号槽位一键热创建或恢复「一账号一专属 Bot」（自动克隆平台技能、继承主 Bot 模型并代码级硬锁唯一槽位；严格幂等防重，严禁 @xs、子专员、外部钉钉与定时自动回合调用）。',
+    readOnly: false,
+    inputSchema: accountBotProvisionInputSchema,
+    execute: async (input) => {
+      const ambient = ambientInvokeToolOptions.getStore()
+      const sessionId = ambient?.sessionId ?? null
+      const resolvedBot = sessionId ? domainResolver?.resolveBotForSession(sessionId) ?? null : null
+      const ticketOrigin = sessionId
+        ? domainResolver?.inspectSessionTicketOrigin(sessionId) ?? null
+        : null
+      const callerDomain = sessionId
+        ? domainResolver?.resolveSessionDomain(sessionId) ?? 'unknown'
+        : 'unknown'
+      const effectiveHandle =
+        ambient?.callerBotHandle ??
+        (resolvedBot?.handle ? String(resolvedBot.handle).replace(/^@+/, '').toLowerCase() : null) ??
+        ticketOrigin?.botHandle ??
+        null
+      const guard = evaluateAccountBotProvisionGuard({
+        toolName: ACCOUNT_BOT_PROVISION_TOOL_NAME,
+        args: input as unknown as Record<string, unknown>,
+        callerBotHandle: effectiveHandle,
+        callerDomain,
+        isDispatcherSession: Boolean(sessionId && domainResolver?.isDispatcherSession(sessionId)),
+        isDingTalkHmSession: ambient?.isDingTalkHmSession === true,
+        isAutomatedTurn: ambient?.isAutomatedTurn === true,
+        automatedTurnSource:
+          ambient?.automatedTurnSource ??
+          (ticketOrigin?.isScheduleOriginated
+            ? `ticket:${ticketOrigin.via ?? ticketOrigin.requesterKind ?? 'schedule'}`
+            : null),
+        isTicketSession: ticketOrigin?.isTicketSession === true,
+        isScheduleOriginatedTicket: ticketOrigin?.isScheduleOriginated === true
+      })
+      if (!guard.allowed) {
+        const err = new Error(guard.reason) as Error & { code?: string }
+        err.code = guard.code
+        throw err
+      }
+      if (!accountBotService) {
+        const err = new Error('ACCOUNT_BOT_SERVICE_UNAVAILABLE: 账号专属 Bot 服务未就绪') as Error & {
+          code?: string
+        }
+        err.code = 'ACCOUNT_BOT_SERVICE_UNAVAILABLE'
+        throw err
+      }
+      if (input.platform && configStore.isPlatformDisabledSync(input.platform)) {
+        const reason = formatPlatformDisabledMessage(
+          input.platform,
+          configStore.getDisabledPlatformsSync()
+        )
+        throw new PreExecuteGuardBlockedError({
+          allowed: false,
+          code: PLATFORM_DISABLED_ON_DEVICE_CODE,
+          reason,
+          remediation: reason,
+          acquiredLock: false,
+          platform: input.platform
+        })
+      }
+
+      const effectiveMode = input.mode ?? (input.account ? 'single' : 'all_unbound')
+      if (effectiveMode === 'single') {
+        if (!input.platform) {
+          const err = new Error('SINGLE_PROVISION_REQUIRES_PLATFORM: 单槽位创建必须指定 platform') as Error & {
+            code?: string
+          }
+          err.code = 'SINGLE_PROVISION_REQUIRES_PLATFORM'
+          throw err
+        }
+        const resolved = await resolveToolAccount({
+          platform: input.platform,
+          account: input.account,
+          isWriteAction: false,
+          toolName: ACCOUNT_BOT_PROVISION_TOOL_NAME
+        })
+        const res = await accountBotService.provisionBotForAccount({
+          platform: input.platform,
+          accountId: resolved.accountId
+        })
+        return {
+          ok: true,
+          mode: 'single',
+          created: res.action === 'created' ? [res] : [],
+          restored: res.action === 'restored' ? [res] : [],
+          existing: res.action === 'existing' ? [res] : [],
+          failed: [],
+          summary:
+            res.action === 'created'
+              ? `已为 ${res.slotKey} 创建专属 Bot「${res.bot.name} (@${res.bot.handle})」。`
+              : res.action === 'restored'
+                ? `已为 ${res.slotKey} 无损恢复专属 Bot「${res.bot.name} (@${res.bot.handle})」。`
+                : `${res.slotKey} 已绑定专属 Bot「${res.bot.name} (@${res.bot.handle})」（幂等未重复创建）。`
+        }
+      }
+
+      const batch = await accountBotService.provisionAllUnboundSecondaryBots(input.platform)
+      return {
+        ok: batch.ok,
+        mode: 'all_unbound',
+        created: batch.created,
+        restored: batch.restored,
+        existing: batch.existing,
+        failed: batch.failed,
+        summary: `批量补建完成：新创建 ${batch.created.length} 个、恢复 ${batch.restored.length} 个、已有 ${batch.existing.length} 个、失败 ${batch.failed.length} 个。`
       }
     }
   }
@@ -6393,6 +6616,7 @@ export function createRecruitingToolRegistry(
     jobPromptGetTool,
     liepinCursorsTool,
     channelAccountsTool,
+    accountBotProvisionTool,
     channelWhoamiTool,
     channelJobsTool,
     channelQuotaTool,

@@ -50,6 +50,7 @@ export interface ActiveScheduleSummary {
   botId: string | null
   botHandle: string | null
   platform: PlatformId | null
+  accountId?: string | null
   sessionId: string | null
   nextScheduledAt?: string | null
   lastDeliveredAt: string | null
@@ -61,6 +62,7 @@ export interface OpsOpenTicketSummary {
   botId: string | null
   botHandle: string | null
   platform: PlatformId | null
+  accountId?: string | null
   title: string
   createdAt: string | null
   updatedAt: string | null
@@ -128,6 +130,12 @@ export interface RoundHygieneSupervisorOptions {
   getLastCliActivityAt?: (platform: PlatformId | null) => number | null
   /** Optional callback returning active CLI execution count for a platform. */
   getActiveCliCount?: (platform: PlatformId) => number
+  /** Optional registry lookup mapping any dedicated account bot (`@boss-limin`) to `(platform, accountId)`. */
+  resolveAccountBot?: (bot: { id: string; handle: string }) => {
+    platform: PlatformId
+    accountId: string
+    handle: string
+  } | null
 }
 
 interface StoredBot {
@@ -215,6 +223,11 @@ export class RoundHygieneSupervisor {
   private readonly zombieCliIdleHours: number
   private readonly getLastCliActivityAt?: (platform: PlatformId | null) => number | null
   private readonly getActiveCliCount?: (platform: PlatformId) => number
+  private resolveAccountBot?: (bot: { id: string; handle: string }) => {
+    platform: PlatformId
+    accountId: string
+    handle: string
+  } | null
 
   private rotationTimer: ReturnType<typeof setInterval> | null = null
   private zombieTimer: ReturnType<typeof setInterval> | null = null
@@ -258,6 +271,51 @@ export class RoundHygieneSupervisor {
     this.zombieCliIdleHours = Math.max(1, options.zombieCliIdleHours ?? DEFAULT_ZOMBIE_CLI_IDLE_HOURS)
     this.getLastCliActivityAt = options.getLastCliActivityAt
     this.getActiveCliCount = options.getActiveCliCount
+    this.resolveAccountBot = options.resolveAccountBot
+  }
+
+  setAccountBotResolver(
+    resolver?: (bot: { id: string; handle: string }) => {
+      platform: PlatformId
+      accountId: string
+      handle: string
+    } | null
+  ): void {
+    this.resolveAccountBot = resolver
+  }
+
+  private resolveRecruitingBotTarget(bot: StoredBot | null | undefined): {
+    isOpsBot: boolean
+    isTicketBot: boolean
+    platform: PlatformId | null
+    accountId: string | null
+    handle: string | null
+  } {
+    if (!bot) {
+      return { isOpsBot: false, isTicketBot: false, platform: null, accountId: null, handle: null }
+    }
+    const handle = bot.handle?.toLowerCase() ?? null
+    const bound = this.resolveAccountBot?.({ id: bot.id, handle: handle ?? '' }) ?? null
+    if (bound) {
+      return {
+        isOpsBot: true,
+        isTicketBot: true,
+        platform: bound.platform,
+        accountId: bound.accountId,
+        handle: handle || bound.handle
+      }
+    }
+    if (!handle) {
+      return { isOpsBot: false, isTicketBot: false, platform: null, accountId: null, handle: null }
+    }
+    const platform = SCHEDULED_SPECIALIST_HANDLE_TO_PLATFORM[handle] ?? null
+    return {
+      isOpsBot: RECRUITING_OPS_HANDLES.has(handle),
+      isTicketBot: RECRUITING_TICKET_HANDLES.has(handle),
+      platform,
+      accountId: platform ? 'default' : null,
+      handle
+    }
   }
 
   start(): void {
@@ -380,8 +438,9 @@ export class RoundHygieneSupervisor {
       const target = asRecord(entry.target)
       const sessionId = typeof target?.sessionId === 'string' ? target.sessionId : null
       const bot = sessionId ? botBySession.get(sessionId) ?? null : null
-      const handle = bot?.handle?.toLowerCase() ?? null
-      const platform = handle ? SCHEDULED_SPECIALIST_HANDLE_TO_PLATFORM[handle] ?? null : null
+      const resolved = this.resolveRecruitingBotTarget(bot)
+      const handle = resolved.handle
+      const platform = resolved.platform
       const lastDelivery = asRecord(entry.lastDelivery)
       out.push({
         scheduleId,
@@ -391,6 +450,7 @@ export class RoundHygieneSupervisor {
         botId: bot?.id ?? null,
         botHandle: handle,
         platform,
+        ...(resolved.accountId ? { accountId: resolved.accountId } : {}),
         sessionId,
         lastDeliveredAt:
           typeof lastDelivery?.deliveredAt === 'string'
@@ -443,20 +503,22 @@ export class RoundHygieneSupervisor {
 
     for (const bot of bots) {
       if (!scheduledBotIds.has(bot.id)) continue
-      const handle = bot.handle?.toLowerCase() ?? ''
-      const platform = SCHEDULED_SPECIALIST_HANDLE_TO_PLATFORM[handle]
+      const resolved = this.resolveRecruitingBotTarget(bot)
+      const handle = resolved.handle ?? ''
+      const platform = resolved.platform
       if (!platform) continue
 
       // Precondition 1: bot must be idle (not running)
       if (activityBots[bot.id]?.status === 'running') continue
 
-      // Precondition 2: platform must not be locked in ai_running or running any CLI process
+      // Precondition 2: target account slot must not be locked in ai_running or running any CLI process
       if (this.coordinator) {
-        const status = this.coordinator.getStatus(platform)
+        const slotTarget = resolved.accountId ? (`${platform}:${resolved.accountId}` as const) : platform
+        const status = this.coordinator.getStatus(platform, resolved.accountId ?? undefined)
         if (
           status.state === 'ai_running' ||
           status.state === 'syncing_to_ai' ||
-          this.coordinator.isSlotActivelyLockedOrExecuting(platform)
+          this.coordinator.isSlotActivelyLockedOrExecuting(slotTarget)
         ) {
           continue
         }
@@ -537,9 +599,10 @@ export class RoundHygieneSupervisor {
     for (const ticket of ticketsDoc.tickets) {
       if (!ticket?.id || ticket.ended || ticket.archivedAt) continue
       const bot = ticket.botId ? botById.get(ticket.botId) : undefined
-      const handle = bot?.handle?.toLowerCase() ?? ''
-      if (!RECRUITING_TICKET_HANDLES.has(handle)) continue
-      const platform = SCHEDULED_SPECIALIST_HANDLE_TO_PLATFORM[handle] ?? null
+      const resolved = this.resolveRecruitingBotTarget(bot)
+      const handle = resolved.handle ?? ''
+      if (!resolved.isTicketBot) continue
+      const platform = resolved.platform
 
       // Active-CLI safety guard: never kill a ticket while its platform is actively executing CLI work
       if (platform && this.getActiveCliCount && this.getActiveCliCount(platform) > 0) continue
@@ -664,9 +727,10 @@ export class RoundHygieneSupervisor {
       const target = asRecord(entry.target)
       const sessionId = typeof target?.sessionId === 'string' ? target.sessionId : null
       const bot = sessionId ? botBySession.get(sessionId) ?? null : null
-      const handle = bot?.handle?.toLowerCase() ?? null
-      if (!handle || !RECRUITING_OPS_HANDLES.has(handle)) continue
-      const platform = SCHEDULED_SPECIALIST_HANDLE_TO_PLATFORM[handle] ?? null
+      const resolved = this.resolveRecruitingBotTarget(bot)
+      const handle = resolved.handle
+      if (!handle || !resolved.isOpsBot) continue
+      const platform = resolved.platform
       if (options?.platform) {
         if (options.platform === 'beisen') {
           if (handle !== 'beisen') continue
@@ -684,6 +748,7 @@ export class RoundHygieneSupervisor {
         botId: bot?.id ?? null,
         botHandle: handle,
         platform,
+        ...(resolved.accountId ? { accountId: resolved.accountId } : {}),
         sessionId,
         nextScheduledAt: typeof record?.scheduledAt === 'string' ? record.scheduledAt : null,
         lastDeliveredAt:
@@ -736,9 +801,10 @@ export class RoundHygieneSupervisor {
     for (const ticket of ticketsDoc?.tickets ?? []) {
       if (!ticket?.id || ticket.ended || ticket.archivedAt) continue
       const bot = ticket.botId ? botById.get(ticket.botId) : undefined
-      const handle = bot?.handle?.toLowerCase() ?? null
-      if (!handle || !RECRUITING_TICKET_HANDLES.has(handle)) continue
-      const platform = SCHEDULED_SPECIALIST_HANDLE_TO_PLATFORM[handle] ?? null
+      const resolved = this.resolveRecruitingBotTarget(bot)
+      const handle = resolved.handle
+      if (!handle || !resolved.isTicketBot) continue
+      const platform = resolved.platform
       if (options?.platform) {
         if (options.platform === 'beisen') {
           if (handle !== 'beisen') continue
@@ -763,6 +829,7 @@ export class RoundHygieneSupervisor {
         botId: bot?.id ?? null,
         botHandle: handle,
         platform,
+        ...(resolved.accountId ? { accountId: resolved.accountId } : {}),
         title: titleRaw.length > 100 ? `${titleRaw.slice(0, 100)}…` : titleRaw,
         createdAt: ticket.createdAt ? new Date(ticket.createdAt).toISOString() : null,
         updatedAt: ticket.updatedAt ? new Date(ticket.updatedAt).toISOString() : null,
@@ -986,8 +1053,8 @@ export class RoundHygieneSupervisor {
         }
         const raw = rawById.get(rawId)
         if (raw) {
-          const handle = raw.botId ? botById.get(raw.botId)?.handle?.toLowerCase() ?? '' : ''
-          if (!RECRUITING_TICKET_HANDLES.has(handle)) {
+          const targetBot = raw.botId ? botById.get(raw.botId) : undefined
+          if (!this.resolveRecruitingBotTarget(targetBot).isTicketBot) {
             return {
               ok: false,
               mode: 'preview',

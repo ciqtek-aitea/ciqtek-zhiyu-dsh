@@ -527,8 +527,8 @@ describe('Item #332: Zhilian P0+P1 Anti-Ban Hardening, Solicitation Guard, Hando
     const registeredToolNames = buildRecruitingDshToolSpecs({} as never, {} as never, {} as never).map(
       (t) => t.name
     )
-    expect(registeredToolNames).toHaveLength(58)
-    expect(ALL_RECRUITING_TOOL_NAMES).toHaveLength(58)
+    expect(registeredToolNames).toHaveLength(59)
+    expect(ALL_RECRUITING_TOOL_NAMES).toHaveLength(59)
     expect(new Set(ALL_RECRUITING_TOOL_NAMES)).toEqual(new Set(registeredToolNames))
   })
 

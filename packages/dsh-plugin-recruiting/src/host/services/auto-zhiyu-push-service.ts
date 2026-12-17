@@ -107,7 +107,7 @@ export class AutoZhiyuPushService {
     }
 
     const detail = await this.talentPoolStore
-      .getTalentPoolCandidate(input.uid, input.platform)
+      .getTalentPoolCandidate(input.uid, input.platform, input.accountId)
       .catch(() => null)
     const profile = detail?.profile ?? null
     if (!profile) {
@@ -263,8 +263,8 @@ export class AutoZhiyuPushService {
       })
     }
 
-    // G6: Idempotency & single-flight lock check
-    if (this.zhiyuPushService.isUidPushInFlight(input.platform, canonicalUid)) {
+    // G6: Idempotency & single-flight lock check (account-scoped)
+    if (this.zhiyuPushService.isUidPushInFlight(input.platform, canonicalUid, effectiveAccountId)) {
       return buildSkippedResult(input, 'PUSH_IN_PROGRESS', {
         uid: canonicalUid,
         jobKey: matchedJob.jobKey,

@@ -986,13 +986,13 @@ export async function runItem340GoldenEvalSuite(): Promise<Item340EvalReport> {
             defineTool: (d) => d as unknown as DshToolDefinition,
             ToolArgsError: Error as never
           })
-          assert(specs.length === 58, `expected 58 specs, got ${specs.length}`)
-          assert(compiled.length === 58, `expected 58 compiled tools, got ${compiled.length}`)
-          assert(ALL_RECRUITING_TOOL_NAMES.length === 58, `expected 58 ALL_RECRUITING_TOOL_NAMES, got ${ALL_RECRUITING_TOOL_NAMES.length}`)
-          assert(cordis.registeredTools.size === 58, `expected 58 registered tools, got ${cordis.registeredTools.size}`)
+          assert(specs.length === 59, `expected 59 specs, got ${specs.length}`)
+          assert(compiled.length === 59, `expected 59 compiled tools, got ${compiled.length}`)
+          assert(ALL_RECRUITING_TOOL_NAMES.length === 59, `expected 59 ALL_RECRUITING_TOOL_NAMES, got ${ALL_RECRUITING_TOOL_NAMES.length}`)
+          assert(cordis.registeredTools.size === 59, `expected 59 registered tools, got ${cordis.registeredTools.size}`)
 
           const ensuredXs = await host.commissionRuntimeManager.ensureCommissionBot()
-          assert(ensuredXs.deniedToolCount === 58, `expected @xs deniedToolCount=58, got ${ensuredXs.deniedToolCount}`)
+          assert(ensuredXs.deniedToolCount === 59, `expected @xs deniedToolCount=59, got ${ensuredXs.deniedToolCount}`)
 
           // 2. Every one of the 6 Chief-of-Staff tools hard-blocked in [DINGTALK_HM_SESSION], @xs, 4 specialists & @beisen
           const sampleArgsByTool: Record<string, Record<string, unknown>> = {

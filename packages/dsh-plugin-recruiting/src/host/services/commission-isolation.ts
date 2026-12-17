@@ -21,8 +21,10 @@ export const RECRUITING_BOT_HANDLES = new Set([
   'beisen'
 ])
 
+export const DEDICATED_RECRUITING_HANDLE_RE = /^(?:boss|zhilian|liepin|job51)-[a-z0-9][a-z0-9-]{0,30}$/
+
 /**
- * Exhaustive list of all 58 `recruit_*` tools exposed by `@ciqtek/dsh-plugin-recruiting`.
+ * Exhaustive list of all 59 `recruit_*` tools exposed by `@ciqtek/dsh-plugin-recruiting`.
  * Used to populate `bot.tools.deny` on Commission Bot(s) so `@kadaliao/dsh-bots` natively
  * enforces tool isolation per session via `actx.tools.restrict({ deny })`.
  */
@@ -39,6 +41,7 @@ export const ALL_RECRUITING_TOOL_NAMES: readonly string[] = [
   'recruit_job_prompt_get',
   'recruit_workbench_import_resumes',
   'recruit_channel_accounts',
+  'recruit_account_bot_provision',
   'recruit_channel_whoami',
   'recruit_channel_jobs',
   'recruit_channel_quota',
@@ -147,13 +150,17 @@ export function isCommissionBotRecord(bot: DshBotStoreRecord | null | undefined)
   return false
 }
 
-export function isRecruitingBotRecord(bot: DshBotStoreRecord | null | undefined): boolean {
+export function isRecruitingBotRecord(
+  bot: DshBotStoreRecord | null | undefined,
+  isKnownDedicatedBot?: (b: Pick<DshBotStoreRecord, 'id' | 'handle'>) => boolean
+): boolean {
   if (!bot || isCommissionBotRecord(bot)) return false
   const handle = String(bot.handle ?? '')
     .trim()
     .replace(/^@+/, '')
     .toLowerCase()
-  if (RECRUITING_BOT_HANDLES.has(handle)) return true
+  if (RECRUITING_BOT_HANDLES.has(handle) || DEDICATED_RECRUITING_HANDLE_RE.test(handle)) return true
+  if (isKnownDedicatedBot?.(bot)) return true
   if (bot.role === 'primary') return true
   const name = String(bot.name ?? '')
   if (/招聘|猎聘|智联|BOSS|前程无忧|51job|北森|知遇/i.test(name)) return true
@@ -171,10 +178,13 @@ export function isDispatcherBotRecord(bot: DshBotStoreRecord | null | undefined)
   return false
 }
 
-export function classifyBotDomain(bot: DshBotStoreRecord | null | undefined): BotBusinessDomain {
+export function classifyBotDomain(
+  bot: DshBotStoreRecord | null | undefined,
+  isKnownDedicatedBot?: (b: Pick<DshBotStoreRecord, 'id' | 'handle'>) => boolean
+): BotBusinessDomain {
   if (!bot) return 'unknown'
   if (isCommissionBotRecord(bot)) return 'commission'
-  if (isRecruitingBotRecord(bot)) return 'recruiting'
+  if (isRecruitingBotRecord(bot, isKnownDedicatedBot)) return 'recruiting'
   return 'unknown'
 }
 
@@ -193,10 +203,17 @@ interface CachedJsonFile<T> {
 export class BotsDomainResolver {
   private readonly botsCacheDir: string
   private readonly fileCache = new Map<string, CachedJsonFile<unknown>>()
+  private dedicatedBotMatcher?: (bot: Pick<DshBotStoreRecord, 'id' | 'handle'>) => boolean
 
   constructor(options: { dshHome?: string; botsCacheDir?: string } = {}) {
     const dshHome = options.dshHome ?? path.join(os.homedir(), '.dsh')
     this.botsCacheDir = options.botsCacheDir ?? path.join(dshHome, 'cache', 'bots')
+  }
+
+  setDedicatedBotMatcher(
+    matcher?: (bot: Pick<DshBotStoreRecord, 'id' | 'handle'>) => boolean
+  ): void {
+    this.dedicatedBotMatcher = matcher
   }
 
   getBotsCacheDir(): string {
@@ -335,7 +352,7 @@ export class BotsDomainResolver {
 
   resolveSessionDomain(sessionId: string | null | undefined): BotBusinessDomain {
     const bot = this.resolveBotForSession(sessionId)
-    return classifyBotDomain(bot)
+    return classifyBotDomain(bot, this.dedicatedBotMatcher)
   }
 
   isCommissionSession(sessionId: string | null | undefined): boolean {
@@ -408,11 +425,15 @@ export class BotsDomainResolver {
     if (COMMISSION_BOT_HANDLES.has(handle) || clean.includes('销售提成')) {
       return 'commission'
     }
-    if (RECRUITING_BOT_HANDLES.has(handle) || clean === '招聘总控') {
+    if (
+      RECRUITING_BOT_HANDLES.has(handle) ||
+      DEDICATED_RECRUITING_HANDLE_RE.test(handle) ||
+      clean === '招聘总控'
+    ) {
       return 'recruiting'
     }
     const bot = this.findBotByTarget(clean)
-    return classifyBotDomain(bot)
+    return classifyBotDomain(bot, this.dedicatedBotMatcher)
   }
 }
 

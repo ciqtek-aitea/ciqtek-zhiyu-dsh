@@ -258,7 +258,7 @@ describe('Sales Commission Specialist: 4-Layer Isolation, Dedicated File Workspa
       .map((s) => s.name)
       .sort()
     expect([...ALL_RECRUITING_TOOL_NAMES].sort()).toEqual(registeredNames)
-    expect(ALL_RECRUITING_TOOL_NAMES.length).toBe(58)
+    expect(ALL_RECRUITING_TOOL_NAMES.length).toBe(59)
     host.dispose()
   })
 
@@ -734,7 +734,7 @@ describe('Sales Commission Specialist: 4-Layer Isolation, Dedicated File Workspa
     expect(upgraded.action).toBe('upgraded')
     expect(upgraded.botId).toBe('bot-stage1-xs')
     expect(upgraded.handle).toBe('xs')
-    expect(upgraded.deniedToolCount).toBe(58)
+    expect(upgraded.deniedToolCount).toBe(59)
     expect(upgraded.cordisWorkdirUpdated).toBe(true)
 
     // Verify dedicated persistent workspace directory & AGENTS.md created
@@ -756,7 +756,7 @@ describe('Sales Commission Specialist: 4-Layer Isolation, Dedicated File Workspa
     const xs = savedBots.bots.find((b) => b.id === 'bot-stage1-xs')
     expect(xs?.sessionId).toBe('sess-old-xs')
     expect(xs?.avatar).toEqual({ kind: 'initials', color: '#10b981', text: 'TC' })
-    expect(xs?.tools.deny).toHaveLength(58)
+    expect(xs?.tools.deny).toHaveLength(59)
     expect(xs?.skills.some((s) => s.name === DEFAULT_COMMISSION_SKILL_NAME && s.source === 'dsh')).toBe(
       true
     )
@@ -773,7 +773,7 @@ describe('Sales Commission Specialist: 4-Layer Isolation, Dedicated File Workspa
     const created = await mgr2.ensureCommissionBot()
     expect(created.action).toBe('created')
     expect(created.handle).toBe('commission')
-    expect(created.deniedToolCount).toBe(58)
+    expect(created.deniedToolCount).toBe(59)
   })
 
   it('exposes /api/recruiting/commission/* HTTP routes, identifies Commission Bot headers strictly, and renders CommissionConnectionsPanel cleanly', async () => {
@@ -805,7 +805,7 @@ describe('Sales Commission Specialist: 4-Layer Isolation, Dedicated File Workspa
     expect(ensureBody.ok).toBe(true)
     expect(ensureBody.action).toBe('created')
     expect(ensureBody.handle).toBe('commission')
-    expect(ensureBody.deniedToolCount).toBe(58)
+    expect(ensureBody.deniedToolCount).toBe(59)
 
     // 2. Fetch unified status via HTTP API
     const statusRes = await host.httpRouter.handleRequest({

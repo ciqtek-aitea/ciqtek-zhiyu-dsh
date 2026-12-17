@@ -719,7 +719,7 @@ describe('Item #369 Desktop Multi-Account Calibration Studio UI (E-369-04 & E-36
     expect(css).toContain('.er-acc-empty-card')
   })
 
-  it('Redline guard: keeps @xs Bot tool registry strictly at 58 tools (zero new Bot tools added)', () => {
-    expect(ALL_RECRUITING_TOOL_NAMES).toHaveLength(58)
+  it('Redline guard: keeps @xs Bot tool registry strictly at 59 tools (58 + recruit_account_bot_provision)', () => {
+    expect(ALL_RECRUITING_TOOL_NAMES).toHaveLength(59)
   })
 })

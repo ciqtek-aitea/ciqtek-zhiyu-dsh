@@ -753,8 +753,8 @@ export async function runItem347GoldenEvalSuite(): Promise<Item347EvalReport> {
   cases.push(
     await runCase('E-347-07', 'guard_non_triggering_and_xs_parity', async () => {
       assert(
-        ALL_RECRUITING_TOOL_NAMES.length === 58,
-        `expected 58 recruiting tools (@xs parity), got ${ALL_RECRUITING_TOOL_NAMES.length}`
+        ALL_RECRUITING_TOOL_NAMES.length === 59,
+        `expected 59 recruiting tools (@xs parity), got ${ALL_RECRUITING_TOOL_NAMES.length}`
       )
       const notifyLog = [
         { type: 'turn/start', seq: 1, data: { turn: 1 } },
@@ -814,7 +814,7 @@ export async function runItem347GoldenEvalSuite(): Promise<Item347EvalReport> {
         hasAuthoritativeHumanCurrentTurnInExec({ session: { log: nextHumanLog } }) === true,
         'next human turn must remain cleanly authoritative (no sticky contamination)'
       )
-      return 'automated readback turn blocked from mutations + next human turn uncontaminated + 58/58 @xs parity intact'
+      return 'automated readback turn blocked from mutations + next human turn uncontaminated + 59/59 @xs parity intact'
     })
   )
 

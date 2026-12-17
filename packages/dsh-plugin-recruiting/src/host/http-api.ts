@@ -70,6 +70,7 @@ import type { BeisenMavensPhoneService } from './services/beisen-mavens-phone-se
 import type { BeisenPhoneAutoPoller } from './services/beisen-phone-poller.js'
 import type { BeisenPhonePreflightService } from './services/beisen-phone-preflight-service.js'
 import type { BotVisibilityReconciler } from './services/bot-visibility-reconciler.js'
+import type { AccountBotService } from './services/account-bot-service.js'
 import { BeisenWebProtocolError } from './services/beisen-web-quark.js'
 import type { DingTalkHmService } from './services/dingtalk-hm-service.js'
 import {
@@ -153,6 +154,7 @@ export interface RecruitingHttpRouterDependencies {
   incidentReporter?: IncidentReporter
   blockerWatcher?: SpecialistBlockerWatcher
   botVisibilityReconciler?: BotVisibilityReconciler
+  accountBotService?: AccountBotService
   roundProgressTracker?: RoundProgressTracker
   roundHygieneSupervisor?: RoundHygieneSupervisor
   diagnosticsExecutor?: CommandExecutor
@@ -209,7 +211,20 @@ const channelDisconnectWebviewBodySchema = z
 const createAccountSlotBodySchema = z
   .object({
     label: z.string().min(1).max(40).optional(),
-    accountId: z.string().min(1).max(32).optional()
+    accountId: z.string().min(1).max(32).optional(),
+    autoCreateBot: z.boolean().optional()
+  })
+  .default({})
+
+const removeAccountSlotBodySchema = z
+  .object({
+    botAction: z.enum(['park', 'delete']).optional()
+  })
+  .default({})
+
+const provisionAccountBotBodySchema = z
+  .object({
+    forceRestore: z.boolean().optional()
   })
   .default({})
 
@@ -1053,7 +1068,8 @@ export function createRecruitingHttpRouter(
         const buildSlotStatusView = (
           slot: ResolvedChannelAccountSlot,
           status: ChannelSessionStatus,
-          syncedJobCount?: number
+          syncedJobCount?: number,
+          bot?: ChannelAccountSlotStatusView['bot']
         ): ChannelAccountSlotStatusView => {
           const hasHold =
             status.state === 'intervention_required' ||
@@ -1092,6 +1108,7 @@ export function createRecruitingHttpRouter(
             blockedReason: readiness.blockedReason,
             stateMeaning: readiness.stateMeaning,
             ...(syncedJobCount !== undefined ? { syncedJobCount } : {}),
+            ...(bot !== undefined ? { bot } : {}),
             status
           }
         }
@@ -1114,6 +1131,9 @@ export function createRecruitingHttpRouter(
           const availableJobs = await jobPromptStore
             .listAvailableJobs({ talentPoolStore })
             .catch(() => [])
+          const botSummaries = deps.accountBotService
+            ? await deps.accountBotService.listSlotBotSummaries().catch(() => new Map())
+            : new Map()
           const byPlatform = {} as Record<PlatformId, ChannelAccountSlotStatusView[]>
           const flatSlots: ChannelAccountSlotStatusView[] = []
           const enabledPlatforms = configStore.getEnabledPlatformsSync()
@@ -1127,7 +1147,12 @@ export function createRecruitingHttpRouter(
                   (j.accountId ?? DEFAULT_ACCOUNT_SLOT_ID) === slot.accountId &&
                   j.jobStatus !== 'offline'
               ).length
-              return buildSlotStatusView(slot, st, syncedJobCount)
+              return buildSlotStatusView(
+                slot,
+                st,
+                syncedJobCount,
+                botSummaries.get(slot.slotKey) ?? null
+              )
             })
             byPlatform[platform] = views
             flatSlots.push(...views)
@@ -1165,7 +1190,10 @@ export function createRecruitingHttpRouter(
           const disabledRes = rejectIfPlatformDisabled(platform)
           if (disabledRes) return disabledRes
           const parsed = createAccountSlotBodySchema.parse(req.body ?? {})
-          const created = await configStore.addChannelAccountSlot(platform, parsed)
+          const created = await configStore.addChannelAccountSlot(platform, {
+            label: parsed.label,
+            accountId: parsed.accountId
+          })
           if (cliRunner) {
             cliRunner.registerAccountSlot(created)
           }
@@ -1173,8 +1201,130 @@ export function createRecruitingHttpRouter(
             created,
             cliRunner ? createPlatformProtocolClient(cliRunner, platform, created) : undefined
           )
-          const view = buildSlotStatusView(created, status, 0)
-          return jsonOk({ ok: true, data: view, slot: view }, 201)
+          let botSummary: ChannelAccountSlotStatusView['bot'] = null
+          let botProvision:
+            | {
+                attempted: boolean
+                ok: boolean
+                action?: 'created' | 'restored' | 'existing'
+                bot?: ChannelAccountSlotStatusView['bot']
+                errorCode?: string
+                errorMessage?: string
+              }
+            | undefined
+          if (parsed.autoCreateBot === true && deps.accountBotService) {
+            try {
+              const prov = await deps.accountBotService.provisionBotForAccount({
+                platform,
+                accountId: created.accountId
+              })
+              botSummary = prov.bot
+              botProvision = {
+                attempted: true,
+                ok: true,
+                action: prov.action,
+                bot: prov.bot
+              }
+            } catch (err) {
+              // Never roll back the created account slot if bot provisioning fails
+              const errObj = err as Error & { code?: string }
+              botProvision = {
+                attempted: true,
+                ok: false,
+                errorCode: errObj.code || 'BOT_PROVISION_FAILED',
+                errorMessage: errObj.message || '创建专属 Bot 失败'
+              }
+            }
+          }
+          const view = buildSlotStatusView(created, status, 0, botSummary)
+          return jsonOk(
+            {
+              ok: true,
+              data: view,
+              slot: view,
+              ...(botProvision ? { botProvision } : {})
+            },
+            201
+          )
+        }
+
+        // 2c-1. POST /api/recruiting/channels/:platform/accounts/provision-bots
+        const batchProvisionMatch =
+          /^\/api\/recruiting\/channels\/([^/]+)\/accounts\/provision-bots$/.exec(cleanPath)
+        if (method === 'POST' && batchProvisionMatch) {
+          const platform = parsePlatformParam(batchProvisionMatch[1])
+          const disabledRes = rejectIfPlatformDisabled(platform)
+          if (disabledRes) return disabledRes
+          if (!deps.accountBotService) {
+            return jsonError(503, 'ACCOUNT_BOT_SERVICE_UNAVAILABLE', '账号专属 Bot 服务未就绪。')
+          }
+          const result = await deps.accountBotService.provisionAllUnboundSecondaryBots(platform)
+          const slots = await configStore.listPlatformAccountSlots(platform)
+          const summaries = await deps.accountBotService
+            .listSlotBotSummaries(platform)
+            .catch(() => new Map())
+          const views = slots.map((slot) =>
+            buildSlotStatusView(
+              slot,
+              coordinator.getStatus(platform, slot.accountId),
+              undefined,
+              summaries.get(slot.slotKey) ?? null
+            )
+          )
+          return jsonOk({
+            ...result,
+            platform,
+            slots: views,
+            data: { platform, ...result, slots: views }
+          })
+        }
+
+        // 2c-2. POST /api/recruiting/channels/:platform/accounts/:accountId/bot
+        const singleProvisionMatch =
+          /^\/api\/recruiting\/channels\/([^/]+)\/accounts\/([^/]+)\/bot$/.exec(cleanPath)
+        if (method === 'POST' && singleProvisionMatch) {
+          const platform = parsePlatformParam(singleProvisionMatch[1])
+          const disabledRes = rejectIfPlatformDisabled(platform)
+          if (disabledRes) return disabledRes
+          if (!deps.accountBotService) {
+            return jsonError(503, 'ACCOUNT_BOT_SERVICE_UNAVAILABLE', '账号专属 Bot 服务未就绪。')
+          }
+          const accountId = decodeURIComponent(singleProvisionMatch[2])
+          const parsed = provisionAccountBotBodySchema.parse(req.body ?? {})
+          try {
+            const prov = await deps.accountBotService.provisionBotForAccount({
+              platform,
+              accountId,
+              forceRestore: parsed.forceRestore
+            })
+            const slots = await configStore.listPlatformAccountSlots(platform)
+            const matchedSlot = slots.find((s) => s.accountId === accountId)
+            const view = matchedSlot
+              ? buildSlotStatusView(
+                  matchedSlot,
+                  coordinator.getStatus(platform, accountId),
+                  undefined,
+                  prov.bot
+                )
+              : undefined
+            return jsonOk({
+              ok: true,
+              action: prov.action,
+              bot: prov.bot,
+              liveRefreshed: prov.liveRefreshed,
+              ...(view ? { slot: view, data: { ...prov, slot: view } } : { data: prov })
+            })
+          } catch (err) {
+            const errObj = err as Error & { code?: string }
+            if (errObj.code === 'ACCOUNT_NOT_FOUND') {
+              return jsonError(404, 'ACCOUNT_NOT_FOUND', errObj.message)
+            }
+            return jsonError(
+              502,
+              errObj.code || 'BOT_PROVISION_FAILED',
+              errObj.message || '创建专属 Bot 失败'
+            )
+          }
         }
 
         // 2d. PATCH /api/recruiting/channels/:platform/accounts/:accountId
@@ -1199,7 +1349,23 @@ export function createRecruitingHttpRouter(
             }
           }
           const status = coordinator.getStatus(platform, updated.accountId)
-          const view = buildSlotStatusView(updated, status)
+          // If label updated before QR login reveals real name, sync dedicated bot display name smoothly
+          if (parsed.label && deps.accountBotService && !status.accountName?.trim()) {
+            await deps.accountBotService
+              .syncAccountRealName(platform, updated.accountId, null, {
+                labelOverride: updated.label
+              })
+              .catch(() => undefined)
+          }
+          const summaries = deps.accountBotService
+            ? await deps.accountBotService.listSlotBotSummaries(platform).catch(() => new Map())
+            : new Map()
+          const view = buildSlotStatusView(
+            updated,
+            status,
+            undefined,
+            summaries.get(updated.slotKey) ?? null
+          )
           return jsonOk({ ok: true, data: view, slot: view })
         }
 
@@ -1232,6 +1398,9 @@ export function createRecruitingHttpRouter(
               `账号「${currentStatus.accountLabel ?? accountId}」正在执行 AI 任务，请先暂停后再移除。`
             )
           }
+          const bodyParsed = removeAccountSlotBodySchema.safeParse(req.body ?? {})
+          const rawAction = query.botAction ?? (bodyParsed.success ? bodyParsed.data.botAction : undefined)
+          const botAction: 'park' | 'delete' = rawAction === 'delete' ? 'delete' : 'park'
           const { removed, remaining } = await configStore.removeChannelAccountSlot(
             platform,
             accountId
@@ -1243,13 +1412,20 @@ export function createRecruitingHttpRouter(
             coordinator.registerAccountSlot(slot)
             cliRunner?.registerAccountSlot(slot)
           }
+          const botCleanup = deps.accountBotService
+            ? await deps.accountBotService
+                .handleAccountRemoved(platform, accountId, botAction)
+                .catch(() => ({ action: 'none' as const }))
+            : { action: 'none' as const }
           return jsonOk({
             ok: true,
             data: {
               removed,
               partition: removed.partition,
-              remainingCount: remaining.length
-            }
+              remainingCount: remaining.length,
+              botCleanup
+            },
+            botCleanup
           })
         }
 

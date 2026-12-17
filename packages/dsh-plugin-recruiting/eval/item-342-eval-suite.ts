@@ -252,11 +252,11 @@ export async function runItem342GoldenEvalSuite(): Promise<Item342EvalReport> {
     )
   )
 
-  // E-342-02: @xs 58/58 3-way parity + strict schema + presets/manuals parity
+  // E-342-02: @xs 59/59 3-way parity + strict schema + presets/manuals parity
   cases.push(
     await runCase(
       'E-342-02',
-      '@xs 58/58 三路清单与运行时硬隔离 + strict output.schema + 预设手册同步',
+      '@xs 59/59 三路清单与运行时硬隔离 + strict output.schema + 预设手册同步',
       async () =>
         withTempDir(async (dir) => {
           const skillsDir = await createFakeSkillsDir(dir)
@@ -283,13 +283,13 @@ export async function runItem342GoldenEvalSuite(): Promise<Item342EvalReport> {
             defineTool: (d) => d as unknown as DshToolDefinition,
             ToolArgsError: Error as never
           })
-          assert(specs.length === 58, `expected 58 specs, got ${specs.length}`)
-          assert(compiled.length === 58, `expected 58 compiled tools, got ${compiled.length}`)
-          assert(ALL_RECRUITING_TOOL_NAMES.length === 58, `expected 58 ALL_RECRUITING_TOOL_NAMES, got ${ALL_RECRUITING_TOOL_NAMES.length}`)
-          assert(cordis.registeredTools.size === 58, `expected 58 registered tools, got ${cordis.registeredTools.size}`)
+          assert(specs.length === 59, `expected 59 specs, got ${specs.length}`)
+          assert(compiled.length === 59, `expected 59 compiled tools, got ${compiled.length}`)
+          assert(ALL_RECRUITING_TOOL_NAMES.length === 59, `expected 59 ALL_RECRUITING_TOOL_NAMES, got ${ALL_RECRUITING_TOOL_NAMES.length}`)
+          assert(cordis.registeredTools.size === 59, `expected 59 registered tools, got ${cordis.registeredTools.size}`)
 
           const ensuredXs = await host.commissionRuntimeManager.ensureCommissionBot()
-          assert(ensuredXs.deniedToolCount === 58, `expected @xs deniedToolCount=58, got ${ensuredXs.deniedToolCount}`)
+          assert(ensuredXs.deniedToolCount === 59, `expected @xs deniedToolCount=59, got ${ensuredXs.deniedToolCount}`)
 
           for (const toolName of BEISEN_PHONE_TOOL_NAMES) {
             assert(ALL_RECRUITING_TOOL_NAMES.includes(toolName), `missing ${toolName} in ALL_RECRUITING_TOOL_NAMES`)
@@ -311,11 +311,11 @@ export async function runItem342GoldenEvalSuite(): Promise<Item342EvalReport> {
             assert(botsTeam.includes(toolName), `bots-team.json missing ${toolName}`)
             assert(agentsMd.includes(toolName), `AGENTS.md missing ${toolName}`)
           }
-          assert(RECRUITING_SYSTEM_PROMPT.includes('共 58 个工具'), 'RECRUITING_SYSTEM_PROMPT missing 共 58 个工具')
+          assert(RECRUITING_SYSTEM_PROMPT.includes('共 59 个工具'), 'RECRUITING_SYSTEM_PROMPT missing 共 59 个工具')
 
           cordis.dispose()
           host.dispose()
-          return '58/58 工具注册、strict schema、@xs 三路 deny 清单及运行时拦截 100% 同步'
+          return '59/59 工具注册、strict schema、@xs 三路 deny 清单及运行时拦截 100% 同步'
         })
     )
   )

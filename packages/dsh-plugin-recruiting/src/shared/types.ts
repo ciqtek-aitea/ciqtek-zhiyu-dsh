@@ -339,6 +339,53 @@ export interface SlotAiReadiness {
   stateMeaning: string
 }
 
+export type AccountBotBindingState = 'active' | 'parked' | 'deleted'
+
+export type AccountBotScopeMode = 'strict' | 'primary_compat'
+
+export type RemoveAccountBotAction = 'park' | 'delete'
+
+export interface AccountBotBindingRecord {
+  slotKey: ChannelSlotKey
+  platform: PlatformId
+  accountId: string
+  botId: string
+  handle: string
+  lastSyncedBotName: string | null
+  lastKnownAccountName: string | null
+  customNameLocked: boolean
+  scopeMode: AccountBotScopeMode
+  state: AccountBotBindingState
+  boundAt: string
+  updatedAt: string
+  parkedAt?: string | null
+  deletedAt?: string | null
+}
+
+export interface RetiredBotHandleEntry {
+  slotKey: ChannelSlotKey
+  platform: PlatformId
+  accountId: string
+  botId: string
+  retiredAt: string
+}
+
+export interface AccountBotBindingsFile {
+  schemaVersion: 1
+  updatedAt: string
+  bindings: Record<string, AccountBotBindingRecord>
+  retiredHandles: Record<string, RetiredBotHandleEntry>
+}
+
+export interface AccountSlotBotSummary {
+  botId: string
+  handle: string
+  name: string
+  status: 'bound' | 'parked' | 'unbound'
+  customNameLocked: boolean
+  scopeMode: AccountBotScopeMode
+}
+
 export interface ChannelAccountSlotStatusView {
   platform: PlatformId
   accountId: string
@@ -360,6 +407,7 @@ export interface ChannelAccountSlotStatusView {
   blockedReason?: string | null
   stateMeaning?: string
   syncedJobCount?: number
+  bot?: AccountSlotBotSummary | null
   status: ChannelSessionStatus
 }
 

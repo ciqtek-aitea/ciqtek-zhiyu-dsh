@@ -5,6 +5,7 @@ import path from 'node:path'
 import {
   DEFAULT_ACCOUNT_SLOT_ID,
   PLATFORM_DISABLED_ON_DEVICE_CODE,
+  PLATFORM_DISPLAY_LABELS,
   formatPlatformDisabledMessage,
   isKnownPlatformId,
   normalizeDisabledPlatforms,
@@ -43,6 +44,8 @@ export const LOCAL_LEDGER_SUMMARY_TOOL_NAME = 'recruit_local_ledger_summary' as 
 export const LOCAL_CANDIDATE_LOOKUP_TOOL_NAME = 'recruit_local_candidate_lookup' as const
 export const CALIBRATION_MANAGE_TOOL_NAME = 'recruit_calibration_manage' as const
 export const ZHIYU_QUERY_TOOL_NAME = 'recruit_zhiyu_query' as const
+export const ACCOUNT_BOT_PROVISION_TOOL_NAME = 'recruit_account_bot_provision' as const
+export const BOT_ACCOUNT_SCOPE_VIOLATION_CODE = 'BOT_ACCOUNT_SCOPE_VIOLATION' as const
 
 export const CHIEF_OF_STAFF_TOOL_NAMES = new Set<string>([
   CHANNEL_HANDOVER_CONTROL_TOOL_NAME,
@@ -83,7 +86,8 @@ export const LOCAL_OFFLINE_CONTROLLED_TOOLS = new Set<string>([
   CLEAR_DEAD_LOCK_TOOL_NAME,
   CHANNEL_HANDOVER_CONTROL_TOOL_NAME,
   OPS_CONTROL_TOOL_NAME,
-  CALIBRATION_MANAGE_TOOL_NAME
+  CALIBRATION_MANAGE_TOOL_NAME,
+  ACCOUNT_BOT_PROVISION_TOOL_NAME
 ])
 
 const AUTOMATED_TURN_TEXT_MARKERS: readonly RegExp[] = [
@@ -727,6 +731,187 @@ export function evaluateChiefOfStaffToolGuard(
         code: 'SCHEDULED_TURN_MUTATION_FORBIDDEN',
         reason: `安全红线：定时任务或后台巡检回合严禁自动执行托管/定时/工单/校准台写操作${srcLabel}；仅允许 HR 在主对话中直接回复指令后由 @zp 执行。`
       }
+    }
+  }
+  return { allowed: true }
+}
+
+const CHANNEL_SCOPED_TOOL_EXEMPTIONS = new Set<string>([
+  'recruit_channel_accounts',
+  CLEAR_DEAD_LOCK_TOOL_NAME,
+  CHANNEL_HANDOVER_CONTROL_TOOL_NAME
+])
+
+export function extractScopedChannelPlatformFromTool(
+  toolName: string,
+  args?: Record<string, unknown> | null
+): PlatformId | null {
+  const clean = toolName.trim()
+  if (CHANNEL_SCOPED_TOOL_EXEMPTIONS.has(clean)) return null
+  if (clean.startsWith('recruit_liepin_')) return 'liepin'
+  if (clean.startsWith('recruit_channel_')) {
+    const rawPlat = typeof args?.platform === 'string' ? args.platform.trim().toLowerCase() : ''
+    if (rawPlat === 'liepin' || rawPlat === 'boss' || rawPlat === 'zhilian' || rawPlat === '51job') {
+      return rawPlat
+    }
+  }
+  return null
+}
+
+export interface BotAccountScopeGuardInput {
+  toolName: string
+  args?: Record<string, unknown> | null
+  binding: {
+    platform: PlatformId
+    accountId: string
+    handle: string
+    scopeMode: 'strict' | 'primary_compat'
+    accountDisplayName?: string | null
+  } | null
+  /** Optional resolver translating an explicit `account` string on `binding.platform` into a concrete `accountId`. */
+  resolveExplicitAccountId?: (platform: PlatformId, rawAccount: string) => string | null
+  /** Returns whether `targetAccountId` already owns an active dedicated Bot (blocks primary bot cross-access). */
+  hasActiveDedicatedBotForSlot?: (platform: PlatformId, targetAccountId: string) => boolean
+  /** Optional handle of the target slot's dedicated bot for actionable denial messaging. */
+  getDedicatedBotHandleForSlot?: (platform: PlatformId, targetAccountId: string) => string | null
+}
+
+/**
+ * Code-level Bot-Account hard scope isolation guard (`BOT_ACCOUNT_SCOPE_VIOLATION`):
+ * - Dedicated secondary Bot (`scopeMode === 'strict'`): hard-locked exclusively to `(platform, accountId)`.
+ *   Any cross-platform call or explicit `account` pointing elsewhere is rejected with 0 network calls.
+ * - Primary canonical Bot (`scopeMode === 'primary_compat'`): hard-locked to `platform`;
+ *   cross-account access to any secondary slot that ALREADY has its own dedicated Bot is rejected,
+ *   while legacy unbound secondary slots remain accessible during smooth rollout.
+ */
+export function evaluateBotAccountScopeGuard(
+  input: BotAccountScopeGuardInput
+): { allowed: true } | { allowed: false; code: string; reason: string } {
+  const { binding } = input
+  if (!binding) return { allowed: true }
+
+  const requestedPlatform = extractScopedChannelPlatformFromTool(input.toolName, input.args)
+  if (!requestedPlatform) return { allowed: true }
+
+  const boundPlatLabel = PLATFORM_DISPLAY_LABELS[binding.platform]
+  const boundNamePart = binding.accountDisplayName
+    ? `${boundPlatLabel} · ${binding.accountDisplayName} (${binding.platform}:${binding.accountId})`
+    : `${boundPlatLabel} (${binding.platform}:${binding.accountId})`
+
+  // 1. Cross-platform hard deny
+  if (requestedPlatform !== binding.platform) {
+    const reqPlatLabel = PLATFORM_DISPLAY_LABELS[requestedPlatform]
+    return {
+      allowed: false,
+      code: BOT_ACCOUNT_SCOPE_VIOLATION_CODE,
+      reason: `账号隔离红线：当前专属 Bot @${binding.handle} 已代码级硬绑定到「${boundNamePart}」，严禁跨平台调用「${reqPlatLabel}」工具（${input.toolName}）。请切换到对应平台专属 Bot 或由 @zp 派单。`
+    }
+  }
+
+  // 2. Same-platform explicit `account` / `accountId` check
+  const rawAccount =
+    typeof input.args?.account === 'string' && input.args.account.trim()
+      ? input.args.account.trim()
+      : typeof input.args?.accountId === 'string' && input.args.accountId.trim()
+        ? input.args.accountId.trim()
+        : ''
+
+  if (!rawAccount) {
+    return { allowed: true }
+  }
+
+  const resolvedTargetAccountId =
+    input.resolveExplicitAccountId?.(binding.platform, rawAccount) ??
+    (rawAccount === binding.accountId || rawAccount === `${binding.platform}:${binding.accountId}`
+      ? binding.accountId
+      : null)
+
+  if (resolvedTargetAccountId === binding.accountId) {
+    return { allowed: true }
+  }
+
+  if (binding.scopeMode === 'strict') {
+    const targetDesc = resolvedTargetAccountId
+      ? `${binding.platform}:${resolvedTargetAccountId}`
+      : rawAccount
+    const targetHandle = resolvedTargetAccountId
+      ? input.getDedicatedBotHandleForSlot?.(binding.platform, resolvedTargetAccountId)
+      : null
+    const hint = targetHandle ? `请切换到 @${targetHandle} 或由 @zp 派单。` : '请切换到目标账号对应的专属 Bot 或由 @zp 派单。'
+    return {
+      allowed: false,
+      code: BOT_ACCOUNT_SCOPE_VIOLATION_CODE,
+      reason: `账号隔离红线：当前专属 Bot @${binding.handle} 已代码级硬绑定到「${boundNamePart}」，严禁跨账号操作「${targetDesc}」。${hint}`
+    }
+  }
+
+  // primary_compat: block if the target secondary slot already has its own dedicated Bot
+  if (
+    resolvedTargetAccountId &&
+    resolvedTargetAccountId !== binding.accountId &&
+    input.hasActiveDedicatedBotForSlot?.(binding.platform, resolvedTargetAccountId)
+  ) {
+    const targetHandle = input.getDedicatedBotHandleForSlot?.(
+      binding.platform,
+      resolvedTargetAccountId
+    )
+    return {
+      allowed: false,
+      code: BOT_ACCOUNT_SCOPE_VIOLATION_CODE,
+      reason: `账号隔离红线：${binding.platform}:${resolvedTargetAccountId} 已拥有独立专属 Bot${targetHandle ? ` @${targetHandle}` : ''}，主号专员 @${binding.handle} 禁止跨号代操作该槽位；请改派${targetHandle ? ` @${targetHandle}` : '对应专属 Bot'} 并行处理。`
+    }
+  }
+
+  return { allowed: true }
+}
+
+/**
+ * Fail-closed access guard for `recruit_account_bot_provision` (Item #380):
+ * `@zp` direct HR turn ONLY; strictly denies `@xs`, `[DINGTALK_HM_SESSION]`,
+ * platform specialists, ticket sessions, and automated/scheduled turns.
+ */
+export function evaluateAccountBotProvisionGuard(
+  input: ChiefOfStaffAccessGuardInput
+): { allowed: true } | { allowed: false; code: string; reason: string } {
+  if (input.toolName.trim() !== ACCOUNT_BOT_PROVISION_TOOL_NAME) {
+    return { allowed: true }
+  }
+  if (input.isDingTalkHmSession === true) {
+    return {
+      allowed: false,
+      code: 'DINGTALK_HM_CHIEF_OF_STAFF_FORBIDDEN',
+      reason: '安全隔离红线：外部钉钉用人部门会话（[DINGTALK_HM_SESSION]）禁止创建或管理招聘账号专属 Bot。'
+    }
+  }
+  const cleanHandle = (input.callerBotHandle ?? '').trim().replace(/^@+/, '').toLowerCase()
+  if (input.callerDomain === 'commission' || cleanHandle === 'xs' || cleanHandle === 'commission') {
+    return {
+      allowed: false,
+      code: 'COMMISSION_RECRUITING_TOOL_FORBIDDEN',
+      reason: '安全隔离红线：销售提成专员（@xs）禁止调用招聘账号专属 Bot 创建工具。'
+    }
+  }
+  if (input.isTicketSession === true) {
+    return {
+      allowed: false,
+      code: 'ZP_ONLY_TOOL_FORBIDDEN',
+      reason: '安全红线：账号专属 Bot 一键补建仅限招聘总控 @zp 主会话调用，严禁在子专员工单会话中调用。'
+    }
+  }
+  const isZp = input.isDispatcherSession === true || cleanHandle === 'zp'
+  if (!isZp) {
+    const who = cleanHandle ? `@${cleanHandle}` : '非招聘总控会话'
+    return {
+      allowed: false,
+      code: 'ZP_ONLY_TOOL_FORBIDDEN',
+      reason: `安全红线：工具「${ACCOUNT_BOT_PROVISION_TOOL_NAME}」仅开放给招聘总控 @zp（当前调用方：${who}），各平台子专员与 @beisen 禁止调用。`
+    }
+  }
+  if (input.isAutomatedTurn === true || input.isScheduleOriginatedTicket === true) {
+    return {
+      allowed: false,
+      code: 'SCHEDULED_TURN_MUTATION_FORBIDDEN',
+      reason: '安全红线：定时任务或后台巡检回合严禁自动创建专属 Bot；仅允许 HR 在主对话直接指令后由 @zp 执行。'
     }
   }
   return { allowed: true }

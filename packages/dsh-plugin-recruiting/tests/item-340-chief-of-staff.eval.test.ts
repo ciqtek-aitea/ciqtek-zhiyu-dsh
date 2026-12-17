@@ -284,8 +284,8 @@ describe('Item #340: @zp Chief-of-Staff Capability Expansion (Pillars 1-4 + Secu
   })
 
   it('maintains 58/58 tool count parity across system prompt, presets, playbook, and ALL_RECRUITING_TOOL_NAMES', async () => {
-    expect(ALL_RECRUITING_TOOL_NAMES).toHaveLength(58)
-    expect(RECRUITING_SYSTEM_PROMPT).toContain('共 58 个工具')
+    expect(ALL_RECRUITING_TOOL_NAMES).toHaveLength(59)
+    expect(RECRUITING_SYSTEM_PROMPT).toContain('共 59 个工具')
 
     const botsTeam = await fs.readFile(path.join(REPO_ROOT, 'presets', 'bots-team.json'), 'utf8')
     const agentsMd = await fs.readFile(
@@ -296,8 +296,8 @@ describe('Item #340: @zp Chief-of-Staff Capability Expansion (Pillars 1-4 + Secu
       path.join(REPO_ROOT, 'presets', 'skills', 'zp-dispatch-playbook', 'SKILL.md'),
       'utf8'
     )
-    expect(botsTeam).toContain('共 58 个')
-    expect(agentsMd).toContain('共 58 个')
+    expect(botsTeam).toContain('共 59 个')
+    expect(agentsMd).toContain('共 59 个')
     for (const toolName of CHIEF_OF_STAFF_TOOL_NAMES) {
       expect(ALL_RECRUITING_TOOL_NAMES).toContain(toolName)
       expect(RECRUITING_SYSTEM_PROMPT).toContain(toolName)

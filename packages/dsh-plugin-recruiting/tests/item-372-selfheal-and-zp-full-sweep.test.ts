@@ -890,13 +890,13 @@ describe('Item #372 — Layer 1 Silent Self-Heal + Layer 2 @zp One-Shot Full Swe
       commissionOptions: { dshHome }
     })
     const specs = buildRecruitingDshToolSpecs(host, Error as never)
-    expect(specs).toHaveLength(58)
-    expect(ALL_RECRUITING_TOOL_NAMES).toHaveLength(58)
+    expect(specs).toHaveLength(59)
+    expect(ALL_RECRUITING_TOOL_NAMES).toHaveLength(59)
     const compiled = createRecruitingDshTools(host, {
       defineTool: (d) => d as unknown as DshToolDefinition,
       ToolArgsError: Error as never
     })
-    expect(compiled).toHaveLength(58)
+    expect(compiled).toHaveLength(59)
     host.dispose()
 
     // Prompt / presets / playbook parity

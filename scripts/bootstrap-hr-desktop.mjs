@@ -282,6 +282,7 @@ const FALLBACK_ALL_RECRUITING_TOOL_NAMES = [
   'recruit_job_prompt_get',
   'recruit_workbench_import_resumes',
   'recruit_channel_accounts',
+  'recruit_account_bot_provision',
   'recruit_channel_whoami',
   'recruit_channel_jobs',
   'recruit_channel_quota',

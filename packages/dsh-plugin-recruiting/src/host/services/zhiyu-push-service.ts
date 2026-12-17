@@ -110,6 +110,7 @@ export interface HttpPushBatchInput {
 
 export interface BotPushBatchInput {
   platform: PlatformId
+  accountId?: string | null
   candidateUids: string[]
   reviewerIds: string[]
   roundId?: string
@@ -434,24 +435,42 @@ export class ZhiyuPushService {
 
   private async resolveLockKeys(
     platform: PlatformId,
-    rawUids: readonly string[]
+    rawUids: readonly string[],
+    accountId?: string | null
   ): Promise<string[]> {
+    const cleanAccountId = typeof accountId === 'string' && accountId.trim() ? accountId.trim() : null
     const keys = new Set<string>()
     for (const rawUid of rawUids) {
       const trimmed = rawUid.trim()
       if (!trimmed) continue
       const bareUid = stripPlatformPrefix(trimmed, platform)
       const detail = await this.talentPoolStore
-        .getTalentPoolCandidate(bareUid, platform)
+        .getTalentPoolCandidate(bareUid, platform, cleanAccountId)
         .catch(() => null)
       const canonicalUid = detail?.profile.uid?.trim() || bareUid
-      keys.add(`${platform}:${canonicalUid}`)
+      const scopedAccount = cleanAccountId || detail?.profile.accountId?.trim() || 'default'
+      keys.add(`${platform}:${scopedAccount}:${canonicalUid}`)
     }
     return [...keys].sort()
   }
 
-  isUidPushInFlight(platform: PlatformId, canonicalUid: string): boolean {
-    return this.activeUidLocks.has(`${platform}:${canonicalUid.trim()}`)
+  isUidPushInFlight(
+    platform: PlatformId,
+    canonicalUid: string,
+    accountId?: string | null
+  ): boolean {
+    const cleanUid = canonicalUid.trim()
+    const cleanAcc = typeof accountId === 'string' && accountId.trim() ? accountId.trim() : null
+    if (cleanAcc) {
+      return this.activeUidLocks.has(`${platform}:${cleanAcc}:${cleanUid}`)
+    }
+    if (this.activeUidLocks.has(`${platform}:default:${cleanUid}`)) return true
+    const suffix = `:${cleanUid}`
+    const prefix = `${platform}:`
+    for (const key of this.activeUidLocks) {
+      if (key.startsWith(prefix) && key.endsWith(suffix)) return true
+    }
+    return false
   }
 
   private async withUidLocks<T>(lockKeys: readonly string[], task: () => Promise<T>): Promise<T> {
@@ -1382,7 +1401,7 @@ export class ZhiyuPushService {
    * direct-push round materialization, dynamic platform account resolution, and post-push store sync.
    */
   async executePushForHttp(input: HttpPushBatchInput): Promise<PushBatchResult> {
-    const lockKeys = await this.resolveLockKeys(input.platform, input.candidateUids)
+    const lockKeys = await this.resolveLockKeys(input.platform, input.candidateUids, input.accountId)
     return this.withUidLocks(lockKeys, () => this.executePushForHttpUnlocked(input))
   }
 
@@ -1533,7 +1552,7 @@ export class ZhiyuPushService {
     roundId: string
     account: string
   }> {
-    const lockKeys = await this.resolveLockKeys(input.platform, [input.candidateUid])
+    const lockKeys = await this.resolveLockKeys(input.platform, [input.candidateUid], input.accountId)
     if (lockKeys.some((k) => this.activeUidLocks.has(k))) {
       throw new ZhiyuClientError(
         'PUSH_IN_PROGRESS',
@@ -1558,7 +1577,7 @@ export class ZhiyuPushService {
         input.platform,
         [input.candidateUid],
         existingExplicitRound,
-        { allowZhilianOfficialExport: false }
+        { allowZhilianOfficialExport: false, accountId: input.accountId }
       )
       const firstInsp = initialInspections[0]
       if (!firstInsp) {
@@ -1619,7 +1638,8 @@ export class ZhiyuPushService {
         resolvedRoundId === explicitRoundId
           ? initialInspections
           : await this.inspectCandidates(input.platform, [firstInsp.canonicalUid], existingRound, {
-              allowZhilianOfficialExport: false
+              allowZhilianOfficialExport: false,
+              accountId: input.accountId
             })
 
       await this.materializeRoundForPush({
@@ -1704,7 +1724,11 @@ export class ZhiyuPushService {
    */
   async previewOrExecuteBotPush(input: BotPushBatchInput): Promise<BotPushBatchResult> {
     if (input.execute === true) {
-      const lockKeys = await this.resolveLockKeys(input.platform, input.candidateUids)
+      const lockKeys = await this.resolveLockKeys(
+        input.platform,
+        input.candidateUids,
+        input.accountId ?? input.account
+      )
       return this.withUidLocks(lockKeys, () => this.previewOrExecuteBotPushUnlocked(input))
     }
     return this.previewOrExecuteBotPushUnlocked(input)
@@ -1722,11 +1746,12 @@ export class ZhiyuPushService {
       : null
 
     const allowZhilianOfficialExport = input.platform === 'zhilian'
+    const scopedBotAccountId = input.accountId?.trim() || undefined
     const initialInspections = await this.inspectCandidates(
       input.platform,
       input.candidateUids,
       existingExplicitRound,
-      { allowZhilianOfficialExport }
+      { allowZhilianOfficialExport, accountId: scopedBotAccountId }
     )
 
     const inferredJobTitle =
@@ -1745,7 +1770,8 @@ export class ZhiyuPushService {
     const inspections =
       existingRound && !existingExplicitRound
         ? await this.inspectCandidates(input.platform, input.candidateUids, existingRound, {
-            allowZhilianOfficialExport
+            allowZhilianOfficialExport,
+            accountId: scopedBotAccountId
           })
         : initialInspections
 

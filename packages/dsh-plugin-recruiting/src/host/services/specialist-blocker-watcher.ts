@@ -126,6 +126,13 @@ export interface DispatcherDeliveryInput {
 
 export type BlockerEventListener = (event: BlockerSseEvent) => void
 
+export interface SpecialistAccountBotBindingInfo {
+  platform: PlatformId
+  accountId: string
+  handle: string
+  label?: string | null
+}
+
 export interface SpecialistBlockerWatcherOptions {
   configStore: ConfigStore
   platformStateRoot?: string
@@ -134,6 +141,8 @@ export interface SpecialistBlockerWatcherOptions {
   getSessionController?: () => DshSessionControllerLike | null | undefined
   isCommissionSession?: (sessionId: string) => boolean
   isDingTalkHmSession?: (sessionId: string) => boolean
+  resolveAccountBot?: (bot: { id: string; handle: string }) => SpecialistAccountBotBindingInfo | null
+  resolveBotHandleForSlot?: (platform: PlatformId, accountId: string) => string | null
   deliverToDispatcher?: (input: DispatcherDeliveryInput) => Promise<boolean>
   now?: () => number
   isPidAlive?: (pid: number) => boolean
@@ -484,6 +493,8 @@ export class SpecialistBlockerWatcher {
   private readonly getSessionController?: () => DshSessionControllerLike | null | undefined
   private readonly isCommissionSession?: (sessionId: string) => boolean
   private readonly isDingTalkHmSession?: (sessionId: string) => boolean
+  private resolveAccountBot?: (bot: { id: string; handle: string }) => SpecialistAccountBotBindingInfo | null
+  private resolveBotHandleForSlot?: (platform: PlatformId, accountId: string) => string | null
   private readonly customDeliver?: (input: DispatcherDeliveryInput) => Promise<boolean>
   private readonly now: () => number
   private readonly isPidAlive: (pid: number) => boolean
@@ -528,6 +539,8 @@ export class SpecialistBlockerWatcher {
     this.getSessionController = options.getSessionController
     this.isCommissionSession = options.isCommissionSession
     this.isDingTalkHmSession = options.isDingTalkHmSession
+    this.resolveAccountBot = options.resolveAccountBot
+    this.resolveBotHandleForSlot = options.resolveBotHandleForSlot
     this.customDeliver = options.deliverToDispatcher
     this.now = options.now ?? Date.now
     this.isPidAlive = options.isPidAlive ?? defaultIsPidAlive
@@ -584,9 +597,48 @@ export class SpecialistBlockerWatcher {
     return bots.find((b) => b.id === botId) ?? null
   }
 
+  setAccountBotResolvers(resolvers: {
+    resolveAccountBot?: (bot: { id: string; handle: string }) => SpecialistAccountBotBindingInfo | null
+    resolveBotHandleForSlot?: (platform: PlatformId, accountId: string) => string | null
+  }): void {
+    this.resolveAccountBot = resolvers.resolveAccountBot
+    this.resolveBotHandleForSlot = resolvers.resolveBotHandleForSlot
+  }
+
+  private resolveSpecialistBinding(bot: RawBotRecord | null): {
+    platform: PlatformId | 'beisen' | null
+    accountSlotId: string | null
+    accountLabel: string | null
+    specialistHandle: string | null
+  } {
+    if (!bot) {
+      return { platform: null, accountSlotId: null, accountLabel: null, specialistHandle: null }
+    }
+    const bound = this.resolveAccountBot?.({ id: bot.id, handle: bot.handle }) ?? null
+    if (bound) {
+      return {
+        platform: bound.platform,
+        accountSlotId: bound.accountId,
+        accountLabel: bound.label ?? null,
+        specialistHandle: bot.handle || bound.handle
+      }
+    }
+    const plat = handleToPlatform(bot.handle)
+    return {
+      platform: plat,
+      accountSlotId: null,
+      accountLabel: null,
+      specialistHandle: bot.handle || null
+    }
+  }
+
   private isRecruitingSpecialistBot(bot: RawBotRecord | null): boolean {
     if (!bot) return false
     if (COMMISSION_HANDLE_RE.test(`${bot.handle} ${bot.name}`)) return false
+    const bound = this.resolveAccountBot?.({ id: bot.id, handle: bot.handle }) ?? null
+    if (bound) {
+      return !this.configStore.isPlatformDisabledSync(bound.platform)
+    }
     if (!RECRUITING_SPECIALIST_HANDLES.has(bot.handle)) return false
     const platform = handleToPlatform(bot.handle)
     if (platform && isKnownPlatformId(platform) && this.configStore.isPlatformDisabledSync(platform)) {
@@ -1106,7 +1158,17 @@ export class SpecialistBlockerWatcher {
       if (!this.isRecruitingSpecialistBot(worker)) continue
       if (t.sessionId && this.isCommissionSession?.(t.sessionId)) continue
 
-      const plat = handleToPlatform(worker?.handle)
+      const binding = this.resolveSpecialistBinding(worker)
+      const plat = binding.platform
+      const boundAccountSlotId = binding.accountSlotId
+      const boundAccountLabel = binding.accountLabel
+      const boundHandle = binding.specialistHandle ?? worker?.handle ?? null
+      const boundAccountSuffix =
+        boundAccountLabel && boundAccountSlotId && boundAccountSlotId !== 'default'
+          ? `（${boundAccountLabel}）`
+          : boundAccountLabel
+            ? `（${boundAccountLabel}）`
+            : ''
       const last = t.reports.at(-1)
       const answeredAt = Math.max(t.lastHumanAt, t.lastRequesterAt)
       const lastUnanswered = Boolean(last && answeredAt <= last.at)
@@ -1143,14 +1205,14 @@ export class SpecialistBlockerWatcher {
             source: isQuestion ? 'ticket_question' : 'ticket_blocked',
             severity: isQuestion ? 'action_required' : 'urgent',
             platform: plat,
-            accountSlotId: null,
-            accountLabel: null,
-            specialistHandle: worker?.handle ?? null,
+            accountSlotId: boundAccountSlotId,
+            accountLabel: boundAccountLabel,
+            specialistHandle: boundHandle,
             ticketId: t.id,
             errorCode: isQuestion ? 'SPECIALIST_QUESTION' : 'SPECIALIST_BLOCKED',
             title: isQuestion
-              ? `${platformLabel(plat)}需要您确认后继续`
-              : `${platformLabel(plat)}遇到卡点已暂停`,
+              ? `${platformLabel(plat)}${boundAccountSuffix}需要您确认后继续`
+              : `${platformLabel(plat)}${boundAccountSuffix}遇到卡点已暂停`,
             summary: clipText(last.text || t.title || '专员上报需人工处理', 240),
             recommendedAction: isQuestion
               ? '请切回 @zp 对话确认决策，确认后专员将立即继续。'
@@ -1189,12 +1251,12 @@ export class SpecialistBlockerWatcher {
             source: 'ticket_failed',
             severity: 'urgent',
             platform: plat,
-            accountSlotId: null,
-            accountLabel: null,
-            specialistHandle: worker?.handle ?? null,
+            accountSlotId: boundAccountSlotId,
+            accountLabel: boundAccountLabel,
+            specialistHandle: boundHandle,
             ticketId: t.id,
             errorCode: 'TICKET_FAILED',
-            title: `${platformLabel(plat)}任务异常中断`,
+            title: `${platformLabel(plat)}${boundAccountSuffix}任务异常中断`,
             summary: clipText(`${platformLabel(plat)}任务执行失败：${detail}`, 240),
             recommendedAction: '请切回 @zp 查看异常详情并决定重试或稍后继续。',
             targetView: platformToTargetView(plat),
@@ -1226,12 +1288,12 @@ export class SpecialistBlockerWatcher {
             source: 'ticket_retry_warning',
             severity: 'urgent',
             platform: plat,
-            accountSlotId: null,
-            accountLabel: null,
-            specialistHandle: worker?.handle ?? null,
+            accountSlotId: boundAccountSlotId,
+            accountLabel: boundAccountLabel,
+            specialistHandle: boundHandle,
             ticketId: t.id,
             errorCode: 'TRANSIENT_RETRY_FAILED_TWICE',
-            title: `${platformLabel(plat)}网络连续重试失败`,
+            title: `${platformLabel(plat)}${boundAccountSuffix}网络连续重试失败`,
             summary: clipText(
               `${platformLabel(plat)}专员因网络/模型通道异常已连续重试 2 次失败（约 45 秒）：${t.error}`,
               240
@@ -1262,12 +1324,12 @@ export class SpecialistBlockerWatcher {
             source: 'ticket_stalled',
             severity: 'action_required',
             platform: plat,
-            accountSlotId: null,
-            accountLabel: null,
-            specialistHandle: worker?.handle ?? null,
+            accountSlotId: boundAccountSlotId,
+            accountLabel: boundAccountLabel,
+            specialistHandle: boundHandle,
             ticketId: t.id,
             errorCode: 'TICKET_STALLED',
-            title: `${platformLabel(plat)}任务长时间无响应`,
+            title: `${platformLabel(plat)}${boundAccountSuffix}任务长时间无响应`,
             summary: clipText(`${platformLabel(plat)}任务长时间未回传进展，可能已卡住。`, 240),
             recommendedAction: '请切回 @zp 确认是否重试或停止该任务。',
             targetView: platformToTargetView(plat),
@@ -1315,7 +1377,9 @@ export class SpecialistBlockerWatcher {
           platform: slot.platform,
           accountSlotId: slot.accountId,
           accountLabel: slot.label || null,
-          specialistHandle: slot.platform === '51job' ? 'job51' : slot.platform,
+          specialistHandle:
+            this.resolveBotHandleForSlot?.(slot.platform, slot.accountId) ??
+            (slot.platform === '51job' ? 'job51' : slot.platform),
           ticketId: null,
           errorCode: classified.code,
           title: `${platformLabel(slot.platform)}${classified.title}`,
@@ -1375,7 +1439,9 @@ export class SpecialistBlockerWatcher {
           platform: slot.platform,
           accountSlotId: slot.accountId,
           accountLabel: slot.label || null,
-          specialistHandle: slot.platform === '51job' ? 'job51' : slot.platform,
+          specialistHandle:
+            this.resolveBotHandleForSlot?.(slot.platform, slot.accountId) ??
+            (slot.platform === '51job' ? 'job51' : slot.platform),
           ticketId: null,
           errorCode: lock.deadPid ? 'STALE_WRITE_LOCK_DEAD_PID' : 'ACCOUNT_LOCK_PRESENT',
           title: `${platformLabel(slot.platform)}出现残留写锁`,

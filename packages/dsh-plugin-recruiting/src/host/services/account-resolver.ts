@@ -11,6 +11,7 @@ import type {
 } from '../../shared/types.js'
 
 export type AccountResolvedBy =
+  | 'bot_binding'
   | 'explicit_id'
   | 'explicit_label'
   | 'explicit_fuzzy'
@@ -63,6 +64,8 @@ export type AccountResolutionResult =
 export interface ResolveAccountInput {
   platform: PlatformId
   account?: string | null
+  /** Optional accountId bound to the calling dedicated specialist Bot (Tier 0 priority when `account` omitted). */
+  boundAccountId?: string | null
   jobId?: string | null
   jobTitle?: string | null
   /** Optional unique accountIds that own the targeted candidate (from TalentPoolStore / CaptureBatchStore). */
@@ -206,8 +209,17 @@ export function resolveChannelAccount(input: ResolveAccountInput): AccountResolu
     }
   }
 
-  // Tier 1: Explicit `account` provided
+  // Tier 0: Bound dedicated specialist Bot session omitting `account` -> deterministic lock to bound slot
   const rawQuery = typeof input.account === 'string' ? input.account.trim() : ''
+  const cleanBoundAccountId = typeof input.boundAccountId === 'string' ? input.boundAccountId.trim() : ''
+  if (!rawQuery && cleanBoundAccountId) {
+    const boundView = orderedViews.find((v) => v.accountId === cleanBoundAccountId)
+    if (boundView) {
+      return buildSuccess(boundView, 'bot_binding')
+    }
+  }
+
+  // Tier 1: Explicit `account` provided
   if (rawQuery) {
     const q = rawQuery.toLowerCase()
     // 1a. Exact slot accountId or full slotKey match

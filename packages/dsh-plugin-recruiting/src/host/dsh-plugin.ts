@@ -21,6 +21,7 @@ import {
   type PlatformId
 } from '../shared/types.js'
 import {
+  ACCOUNT_BOT_PROVISION_TOOL_NAME,
   BEISEN_PHONE_CALL_TOOL_NAME,
   BEISEN_PHONE_READBACK_TOOL_NAME,
   BEISEN_PHONE_STATUS_TOOL_NAME,
@@ -36,7 +37,9 @@ import {
   detectAutomatedTurnSource,
   detectChannelMutexPlatform,
   detectShellPlatformCliInvocation,
+  evaluateAccountBotProvisionGuard,
   evaluateBeisenPhoneToolGuard,
+  evaluateBotAccountScopeGuard,
   evaluateChiefOfStaffToolGuard,
   evaluateClearDeadLockAccessGuard,
   evaluateDisabledPlatformGuard,
@@ -46,6 +49,8 @@ import {
   fullResumeRequiredErrorCode,
   hasAuthoritativeHumanCurrentTurnInExec
 } from './guard-policy.js'
+import { isWriteChannelTool, resolveChannelAccount } from './services/account-resolver.js'
+import { buildAccountScopePersonaBlock } from './services/account-bot-service.js'
 import {
   createRecruitingHostPlugin,
   type CreateRecruitingHostPluginOptions,
@@ -316,7 +321,7 @@ export interface DshToolsModuleLike {
  */
 const RECRUITING_SYSTEM_PROMPT_BASE = [
   '## 知遇 · AI 招聘工作台操作规范（四平台统一完整读写 + 附件原件自动入库 + 岗位提示词优先 + 先读全文再打招呼 + 分批增量落盘 + 审阅台强制关联 + 抗上下文膨胀 + 模式 B 受控直推知遇）',
-  '1. 四平台（猎聘 `liepin` / BOSS直聘 `boss` / 智联招聘 `zhilian` / 前程无忧 `51job`）与知遇/北森/钉钉已启用持久化内置浏览器与完整原生工具集（共 58 个工具，跨平台统一传 `platform: "liepin" | "boss" | "zhilian" | "51job"`，支持同平台多账号槽位并可通过可选参数 `account` 指定槽位 ID、备注名或登录人姓名）：只读与下载工具包括 `recruit_channel_accounts`、`recruit_channel_whoami`、`recruit_channel_jobs`、`recruit_channel_quota`、`recruit_channel_recommend`、`recruit_channel_search`、`recruit_channel_inbox`、`recruit_channel_conversations`、`recruit_channel_history`、`recruit_channel_resume`、`recruit_channel_attachments`、`recruit_channel_download`、`recruit_channel_cursors`；受控沟通写工具包括 `recruit_channel_request_attachment`、`recruit_channel_accept_attachment`（BOSS直聘专用：自动接受候选人主动发来的附件简历邀请）、`recruit_channel_send`、`recruit_channel_greet`、`recruit_channel_mark_read`（均默认 `execute: false` 预览，仅按用户明确指令传 `execute: true`；同平台多账号且无唯一岗位/候选人归属时写操作会返回 `ACCOUNT_DISAMBIGUATION_REQUIRED`，必须向 HR 明确确认目标账号后再重试）；`@zp` 专属大管家治理与秒查工具（7 个，均硬禁止子专员/`@xs`/外部钉钉调用）包括：`recruit_channel_clear_dead_lock`（四重硬门禁离线清死进程写锁）、`recruit_channel_handover_control`（托管/人工接管安全切换，严禁解风控锁）、`recruit_ops_control`（定时任务与滞留工单统一大盘及安全治理）、`recruit_local_ledger_summary`（100% 离线 <100ms 四平台本地总账与收班日报）、`recruit_local_candidate_lookup`（100% 离线跨平台历史触达秒查）、`recruit_calibration_manage`（对话式校准台标记/定稿自动推知遇开关/失败重试/草稿清理）、`recruit_zhiyu_query`（本人 OneID 严格只读直查知遇筛选进展与面试官待筛统计）；审阅台与知遇工具包括 `recruit_calibration_list`、`recruit_calibration_get`、`recruit_round_save_review`、`recruit_job_prompt_get`、`recruit_job_prompt_save`、`recruit_workbench_import_resumes`、`recruit_zhiyu_reviewers`、`recruit_zhiyu_push`；北森双引擎与 Mavens+ AI 电话外呼工具包括官方 OpenAPI（`recruit_beisen_list_actions`、`recruit_beisen_describe`、`recruit_beisen_call`，已代码级硬封禁全部 Offer 写/发动作）+ 个人北森私有通道（`recruit_beisen_web_status`、`recruit_beisen_web_search_screener`、`recruit_beisen_web_screen_candidate`、`recruit_beisen_offer_meta`、`recruit_beisen_offer_list`、`recruit_beisen_offer_draft`、`recruit_beisen_offer_preview`、`recruit_beisen_offer_action`）+ 面试结果评价回读与巡检（`recruit_beisen_interview_summary`）+ 北森 Mavens+ AI 电话外呼（`recruit_beisen_phone_status`、`recruit_beisen_phone_readback`、`recruit_beisen_phone_call`，仅限 `@beisen`/`@zp`，两段式 HITL 确认 + 09:00–21:00 时段门禁 + 稳定 `operationId` 0 重试防重 + 严禁裸手机号与批量外呼），以及钉钉/CLI 与原 8 个 `recruit_liepin_*` 兼容工具。',
+  '1. 四平台（猎聘 `liepin` / BOSS直聘 `boss` / 智联招聘 `zhilian` / 前程无忧 `51job`）与知遇/北森/钉钉已启用持久化内置浏览器与完整原生工具集（共 59 个工具，跨平台统一传 `platform: "liepin" | "boss" | "zhilian" | "51job"`，支持同平台多账号槽位并可通过可选参数 `account` 指定槽位 ID、备注名或登录人姓名，支持 `@zp` 调 `recruit_account_bot_provision` 为多账号一键热建一账号一专属 Bot）：只读与下载工具包括 `recruit_channel_accounts`、`recruit_channel_whoami`、`recruit_channel_jobs`、`recruit_channel_quota`、`recruit_channel_recommend`、`recruit_channel_search`、`recruit_channel_inbox`、`recruit_channel_conversations`、`recruit_channel_history`、`recruit_channel_resume`、`recruit_channel_attachments`、`recruit_channel_download`、`recruit_channel_cursors`；受控沟通写工具包括 `recruit_channel_request_attachment`、`recruit_channel_accept_attachment`（BOSS直聘专用：自动接受候选人主动发来的附件简历邀请）、`recruit_channel_send`、`recruit_channel_greet`、`recruit_channel_mark_read`（均默认 `execute: false` 预览，仅按用户明确指令传 `execute: true`；同平台多账号且无唯一岗位/候选人归属时写操作会返回 `ACCOUNT_DISAMBIGUATION_REQUIRED`，必须向 HR 明确确认目标账号后再重试）；`@zp` 专属大管家治理与秒查工具（8 个，均硬禁止子专员/`@xs`/外部钉钉调用）包括：`recruit_account_bot_provision`（一键热建/恢复多账号专属 Bot）、`recruit_channel_clear_dead_lock`（四重硬门禁离线清死进程写锁）、`recruit_channel_handover_control`（托管/人工接管安全切换，严禁解风控锁）、`recruit_ops_control`（定时任务与滞留工单统一大盘及安全治理）、`recruit_local_ledger_summary`（100% 离线 <100ms 四平台本地总账与收班日报）、`recruit_local_candidate_lookup`（100% 离线跨平台历史触达秒查）、`recruit_calibration_manage`（对话式校准台标记/定稿自动推知遇开关/失败重试/草稿清理）、`recruit_zhiyu_query`（本人 OneID 严格只读直查知遇筛选进展与面试官待筛统计）；审阅台与知遇工具包括 `recruit_calibration_list`、`recruit_calibration_get`、`recruit_round_save_review`、`recruit_job_prompt_get`、`recruit_job_prompt_save`、`recruit_workbench_import_resumes`、`recruit_zhiyu_reviewers`、`recruit_zhiyu_push`；北森双引擎与 Mavens+ AI 电话外呼工具包括官方 OpenAPI（`recruit_beisen_list_actions`、`recruit_beisen_describe`、`recruit_beisen_call`，已代码级硬封禁全部 Offer 写/发动作）+ 个人北森私有通道（`recruit_beisen_web_status`、`recruit_beisen_web_search_screener`、`recruit_beisen_web_screen_candidate`、`recruit_beisen_offer_meta`、`recruit_beisen_offer_list`、`recruit_beisen_offer_draft`、`recruit_beisen_offer_preview`、`recruit_beisen_offer_action`）+ 面试结果评价回读与巡检（`recruit_beisen_interview_summary`）+ 北森 Mavens+ AI 电话外呼（`recruit_beisen_phone_status`、`recruit_beisen_phone_readback`、`recruit_beisen_phone_call`，仅限 `@beisen`/`@zp`，两段式 HITL 确认 + 09:00–21:00 时段门禁 + 稳定 `operationId` 0 重试防重 + 严禁裸手机号与批量外呼），以及钉钉/CLI 与原 8 个 `recruit_liepin_*` 兼容工具。',
   '2. 遵循用户明确指令（附件简历 vs 在线简历）与会话默认自动标已读：严格按用户任务目标执行——若用户明确要求收集/导入「附件简历原件」（PDF/Word），先调用 `recruit_channel_attachments` / `recruit_channel_history` 核查已收附件或待接受邀请；BOSS直聘如发现候选人主动发来待接受的附件简历请求，直接调用 `recruit_channel_accept_attachment({ platform: "boss", uid, securityId, friendSource: 0, execute: true })` 接受后，立即调用 `recruit_channel_download` 下载原件（自动校验 SHA-256 并无损入库到「招聘审阅台」解锁 PDF 原件视图，完成评分入台后按规则 `recruit_zhiyu_push`），若用户要求向候选人索要附件则调用 `recruit_channel_request_attachment`；若用户要求抓取/审阅「在线简历」，则调用 `recruit_channel_resume`；绝不擅自拦截或替代用户指定的抓取类型。另：CLI 封装层已默认开启「处理聊天即自动标已读」——只要成功调用单会话聊天工具（`recruit_channel_history` / `recruit_channel_attachments` / `recruit_channel_download` / `recruit_channel_request_attachment` / `recruit_channel_accept_attachment` / `recruit_channel_send`），宿主机即像真人点进聊天窗口一样默认自动把该会话未读消息置为已读（猎聘/BOSS/智联自动生效并回传 `autoMarkRead`；前程无忧因上游 CLI 暂未暴露 `mark-read` 自动跳过不报错），无需用户提示也无需重复手动调用 `recruit_channel_mark_read`。',
   '3. 审阅台强制关联红线（严禁绕开原生工具）：无论从推荐、搜索还是未读沟通/会话列表（`recruit_channel_inbox` / `recruit_channel_conversations` / `recruit_channel_history`）抓简历或下载附件，1~20 人小批量严禁手写 bash/node 脚本绕开原生工具，必须直接调用 `recruit_channel_resume` / `recruit_channel_download`（可配 `recruit_round_save_review`），让右侧「招聘审阅台」实时展示转动圆圈「正在抓取简历 / 正在下载附件简历原件」并逐人入库；若超大批量确实通过脚本调用 `recruit-<platform>.mjs resume/download --out <dir>`，完成后必须调用 `recruit_workbench_import_resumes` 导入审阅台，绝不可仅输出 `.md`/`.csv` 文件。',
   '4. 抗上下文膨胀硬规范（严禁源码翻找）：所有推荐/搜索/未读沟通/会话/聊天记录/简历/附件工具返回均已显式标准化并精简上下文；查询搜索筛选项请直接调用 `recruit_channel_search({ platform, schemaOnly: true })`；`recruit_channel_conversations` 支持 `action: "schema" | "filters" | "count" | "search" | "quick-greetings"` 及智联聊天筛选参数（`tab`、`tag`、`unread`、`jobId`、`keyword`、`messageType`、`contact`、`messageTime`、`chatStatus`），查聊天筛选项直接调 `action: "schema"`（离线零网络）。严禁调用 Shell/bash/grep/cat/read 去翻阅或检索 `recruiting-skills` 仓库源码（如 `store.mjs`、`cli/*.mjs`、`operations.mjs`）来猜测 `candidateRef` 或内部字段！',
@@ -335,6 +340,8 @@ export interface RecruitingSystemPromptOptions {
   readonly isDingTalkHmSession?: boolean
   /** Platforms temporarily disabled/hidden on this device (`[]` = all 4 open). */
   readonly disabledPlatforms?: readonly PlatformId[]
+  /** Optional authoritative dedicated account-scope block injected for account-bound bots. */
+  readonly boundAccountScopePrompt?: string | null
 }
 
 /**
@@ -388,6 +395,9 @@ export function buildRecruitingSystemPrompt(
     sections.push(
       `13. 本机招聘平台与专员开放范围（实时设备策略 —— 最高优先级，覆盖人设与手册中“四平台”静态表述）：本机当前仅开放 ${enabledDesc}；${disabledDesc} 暂未开放并已在本机隐藏。① 收到“全平台寻聘/收件/查岗”等未指定平台的任务时，**只派单给当前已开放专员（${enabledDesc}）**，绝不尝试向 ${disabledDesc} 派单（\`bot_send_message\` / \`bot_schedule\`）或调用其工具，也绝不引导 HR 去扫未开放平台二维码；② 若 HR 明确点名要求操作暂未开放的平台，请用 1~2 句礼貌、简洁的业务大白话告知「本机当前仅开放 ${enabledPlatforms.map((p) => PLATFORM_DISPLAY_LABELS[p]).join('与')}，${disabledPlatforms.map((p) => PLATFORM_DISPLAY_LABELS[p]).join('和')}暂未开放」，切勿吐出底层错误码或配置字段名。`
     )
+  }
+  if (options?.boundAccountScopePrompt?.trim()) {
+    sections.push(options.boundAccountScopePrompt.trim())
   }
   const includeZpProductGuide =
     options?.isDispatcher === true &&
@@ -610,7 +620,10 @@ export const CLI_RESULT_OUTPUT_SCHEMA: DshValueSchemaSpec = {
     },
     signal: { type: 'json', required: true },
     durationMs: { type: 'integer', required: true },
-    errorMeta: { type: 'json' }
+    errorMeta: { type: 'json' },
+    resolvedAccount: { type: 'json' },
+    otherOnlineAccounts: { type: 'json' },
+    multiAccountWarning: { type: 'string' }
   }
 }
 
@@ -1217,6 +1230,7 @@ function formatLosslessCliResult(res: CliExecutionResult<unknown>): DshJsonValue
     typeof res.durationMs === 'number' && Number.isFinite(res.durationMs)
       ? Math.max(0, Math.round(res.durationMs))
       : 0
+  const resObj = res as unknown as Record<string, unknown>
   return {
     ok,
     exitCode,
@@ -1226,7 +1240,16 @@ function formatLosslessCliResult(res: CliExecutionResult<unknown>): DshJsonValue
     errorMessage: res.errorMessage ?? null,
     signal: toLosslessJson(res.signal ?? null),
     durationMs,
-    ...(!ok && res.errorMeta ? { errorMeta: toLosslessJson(res.errorMeta) } : {})
+    ...(!ok && res.errorMeta ? { errorMeta: toLosslessJson(res.errorMeta) } : {}),
+    ...(resObj.resolvedAccount !== undefined
+      ? { resolvedAccount: toLosslessJson(resObj.resolvedAccount) }
+      : {}),
+    ...(Array.isArray(resObj.otherOnlineAccounts) && resObj.otherOnlineAccounts.length > 0
+      ? { otherOnlineAccounts: toLosslessJson(resObj.otherOnlineAccounts) }
+      : {}),
+    ...(typeof resObj.multiAccountWarning === 'string' && resObj.multiAccountWarning.trim()
+      ? { multiAccountWarning: resObj.multiAccountWarning }
+      : {})
   }
 }
 
@@ -3908,47 +3931,108 @@ export function buildRecruitingDshToolSpecs(
       }
       blocks.push(lines.join('\n'))
     }
-    blocks.push(JSON.stringify(projected))
+    const { value: projectedWithMeta, warningBanner } = attachMultiAccountMeta(value, projected)
+    if (warningBanner) {
+      blocks.unshift(warningBanner)
+    }
+    blocks.push(JSON.stringify(projectedWithMeta))
     return [{ type: 'text', text: blocks.join('\n\n') }]
+  }
+
+  const attachMultiAccountMeta = (
+    rawValue: DshJsonValue,
+    projected: DshJsonValue
+  ): { value: DshJsonValue; warningBanner: string | null } => {
+    const rawObj = asObj(rawValue)
+    if (!rawObj) return { value: projected, warningBanner: null }
+    const warning =
+      typeof rawObj.multiAccountWarning === 'string' && rawObj.multiAccountWarning.trim()
+        ? rawObj.multiAccountWarning.trim()
+        : null
+    const hasMeta =
+      rawObj.resolvedAccount !== undefined ||
+      Array.isArray(rawObj.otherOnlineAccounts) ||
+      Boolean(warning)
+    if (!hasMeta) return { value: projected, warningBanner: null }
+    const projObj = asObj(projected)
+    if (!projObj) return { value: projected, warningBanner: warning }
+    const next: Record<string, DshJsonValue> = { ...(projObj as Record<string, DshJsonValue>) }
+    if (rawObj.resolvedAccount !== undefined && next.resolvedAccount === undefined) {
+      next.resolvedAccount = rawObj.resolvedAccount as DshJsonValue
+    }
+    if (Array.isArray(rawObj.otherOnlineAccounts) && next.otherOnlineAccounts === undefined) {
+      next.otherOnlineAccounts = rawObj.otherOnlineAccounts as DshJsonValue
+    }
+    if (warning && next.multiAccountWarning === undefined) {
+      next.multiAccountWarning = warning
+    }
+    return { value: next, warningBanner: warning }
   }
 
   const renderChannelQuotaCompact = (
     args: Record<string, unknown>,
     value: DshJsonValue
   ): DshContentBlock[] => {
-    const projected = projectRecruitingQuotaOutput(value, args)
-    return [{ type: 'text', text: JSON.stringify(projected) }]
+    const { value: projected, warningBanner } = attachMultiAccountMeta(
+      value,
+      projectRecruitingQuotaOutput(value, args)
+    )
+    const text = warningBanner
+      ? `${warningBanner}\n\n${JSON.stringify(projected)}`
+      : JSON.stringify(projected)
+    return [{ type: 'text', text }]
   }
 
   const renderChannelInboxCompact = (
     args: Record<string, unknown>,
     value: DshJsonValue
   ): DshContentBlock[] => {
-    const projected = projectRecruitingInboxOutput(value, args)
-    return [{ type: 'text', text: JSON.stringify(projected) }]
+    const { value: projected, warningBanner } = attachMultiAccountMeta(
+      value,
+      projectRecruitingInboxOutput(value, args)
+    )
+    const text = warningBanner
+      ? `${warningBanner}\n\n${JSON.stringify(projected)}`
+      : JSON.stringify(projected)
+    return [{ type: 'text', text }]
   }
 
   const renderChannelConversationsCompact = (
     args: Record<string, unknown>,
     value: DshJsonValue
   ): DshContentBlock[] => {
-    const projected = projectRecruitingConversationsOutput(value, args)
-    return [{ type: 'text', text: JSON.stringify(projected) }]
+    const { value: projected, warningBanner } = attachMultiAccountMeta(
+      value,
+      projectRecruitingConversationsOutput(value, args)
+    )
+    const text = warningBanner
+      ? `${warningBanner}\n\n${JSON.stringify(projected)}`
+      : JSON.stringify(projected)
+    return [{ type: 'text', text }]
   }
 
   const renderChannelHistoryCompact = (
     args: Record<string, unknown>,
     value: DshJsonValue
   ): DshContentBlock[] => {
-    const projected = projectRecruitingHistoryOutput(value, args)
-    return [{ type: 'text', text: JSON.stringify(projected) }]
+    const { value: projected, warningBanner } = attachMultiAccountMeta(
+      value,
+      projectRecruitingHistoryOutput(value, args)
+    )
+    const text = warningBanner
+      ? `${warningBanner}\n\n${JSON.stringify(projected)}`
+      : JSON.stringify(projected)
+    return [{ type: 'text', text }]
   }
 
   const renderChannelSourcingCompact = (
     args: Record<string, unknown>,
     value: DshJsonValue
   ): DshContentBlock[] => {
-    const projected = projectRecruitingSourcingOutput(value, args)
+    const { value: projected, warningBanner } = attachMultiAccountMeta(
+      value,
+      projectRecruitingSourcingOutput(value, args)
+    )
     const obj = asObj(projected)
     const dataObj = asObj(obj?.data)
     const jp = asObj(dataObj?.jobPrompt)
@@ -3956,6 +4040,9 @@ export function buildRecruitingDshToolSpecs(
     const itemsArr = Array.isArray(dataObj?.items) ? dataObj.items : null
 
     const blocks: string[] = []
+    if (warningBanner) {
+      blocks.push(warningBanner)
+    }
     if (dataObj) {
       const exhausted = Boolean(dataObj.exhausted === true || cursorObj?.exhausted === true)
       const hasContinuation =
@@ -4209,6 +4296,75 @@ export function buildRecruitingDshToolSpecs(
         title: args.platform
           ? `查询${platformNameZh(args.platform)}已配置账号槽位`
           : '查询四平台全部账号槽位与登录状态',
+        kind: 'other',
+        rawInput: args
+      })
+    },
+    {
+      name: ACCOUNT_BOT_PROVISION_TOOL_NAME,
+      description:
+        '仅限招聘总控 @zp 直接对话使用：为四平台多账号一键热创建或恢复「一账号一专属 Bot」（自动克隆平台精准技能、继承主 Bot 模型并代码级硬锁唯一槽位；严格幂等防重，严禁 @xs、子专员、外部钉钉与定时自动回合调用）。',
+      environment: 'independent',
+      timeoutMs: 30_000,
+      isConcurrencySafe: () => false,
+      parameters: {
+        platform: {
+          type: 'string',
+          enum: ['liepin', 'boss', 'zhilian', '51job'],
+          description: '可选：限定指定平台；在 mode="all_unbound" 下省略时覆盖全部已启用平台。'
+        },
+        account: {
+          type: 'string',
+          description: '可选：指定单个账号槽位 ID、备注名或实名（传此参数默认单槽位补建）。'
+        },
+        mode: {
+          type: 'string',
+          enum: ['single', 'all_unbound'],
+          description: '可选：single（单槽位）或 all_unbound（批量补建全部未绑副号）。'
+        }
+      },
+      output: {
+        schema: {
+          type: 'object',
+          additionalProperties: false,
+          properties: {
+            ok: { type: 'boolean', required: true },
+            mode: { type: 'string', required: true },
+            created: { type: 'json', required: true },
+            restored: { type: 'json', required: true },
+            existing: { type: 'json', required: true },
+            failed: { type: 'json', required: true },
+            summary: { type: 'string', required: true }
+          }
+        },
+        render: renderJsonText
+      },
+      execute: async (args, exec) => {
+        exec.signal.throwIfAborted()
+        const execSessionId = extractSessionIdFromExec(exec)
+        const res = (await host.toolRegistry.invokeTool(
+          ACCOUNT_BOT_PROVISION_TOOL_NAME,
+          args,
+          {
+            ...(execSessionId ? { sessionId: execSessionId } : {}),
+            signal: exec.signal
+          }
+        )) as Record<string, unknown>
+        return {
+          ok: Boolean(res.ok),
+          mode: String(res.mode ?? 'all_unbound'),
+          created: toLosslessJson(res.created ?? []),
+          restored: toLosslessJson(res.restored ?? []),
+          existing: toLosslessJson(res.existing ?? []),
+          failed: toLosslessJson(res.failed ?? []),
+          summary: String(res.summary ?? '')
+        }
+      },
+      presentCall: (args) => ({
+        card: 'generic',
+        title: args.platform
+          ? `一键补建${platformNameZh(args.platform)}账号专属 Bot`
+          : '一键补建多账号专属 Bot',
         kind: 'other',
         rawInput: args
       })
@@ -9598,6 +9754,95 @@ export function createRecruitingDshTools(
             throw err
           }
         }
+        if (spec.name === ACCOUNT_BOT_PROVISION_TOOL_NAME) {
+          const domainResolver = host.commissionRuntimeManager.getDomainResolver()
+          const resolvedBot = sessionId ? domainResolver.resolveBotForSession(sessionId) : null
+          const ticketOrigin = domainResolver.inspectSessionTicketOrigin(sessionId)
+          const callerDomain = domainResolver.resolveSessionDomain(sessionId)
+          const callerBotHandle =
+            extractCallerBotHandleFromExec(exec) ??
+            (resolvedBot?.handle
+              ? String(resolvedBot.handle).replace(/^@+/, '').toLowerCase()
+              : null) ??
+            ticketOrigin.botHandle
+          const autoSrc =
+            sessionFlags?.automatedTurnSource ??
+            detectAutomatedTurnSource(exec) ??
+            (ticketOrigin.isScheduleOriginated
+              ? `ticket:${ticketOrigin.via ?? ticketOrigin.requesterKind ?? 'schedule'}`
+              : null)
+          const provDecision = evaluateAccountBotProvisionGuard({
+            toolName: spec.name,
+            args,
+            callerBotHandle,
+            callerDomain,
+            isDispatcherSession: domainResolver.isDispatcherSession(sessionId),
+            isDingTalkHmSession: isHm,
+            isAutomatedTurn: sessionFlags?.isAutomatedTurn === true || autoSrc !== null,
+            automatedTurnSource: autoSrc,
+            isTicketSession: ticketOrigin.isTicketSession,
+            isScheduleOriginatedTicket: ticketOrigin.isScheduleOriginated
+          })
+          if (!provDecision.allowed) {
+            const err = new Error(provDecision.reason) as Error & { code?: string }
+            err.code = provDecision.code
+            throw err
+          }
+        }
+        // Code-level Bot-Account hard scope isolation in compile wrapper
+        {
+          const domainResolver = host.commissionRuntimeManager.getDomainResolver()
+          const resolvedBot = sessionId ? domainResolver.resolveBotForSession(sessionId) : null
+          const callerHandle =
+            extractCallerBotHandleFromExec(exec) ??
+            (resolvedBot?.handle ? String(resolvedBot.handle).replace(/^@+/, '').toLowerCase() : null)
+          const binding =
+            host.accountBotService.getBindingByBotSync(
+              resolvedBot ?? (callerHandle ? { id: '', handle: callerHandle } : null)
+            )
+          if (binding) {
+            const boundStatus = host.coordinator.getStatus(binding.platform, binding.accountId)
+            const slots = host.coordinator.getPlatformAccountSlots(binding.platform)
+            const statuses = host.coordinator.getPlatformSlotStatuses(binding.platform)
+            const scopeDecision = evaluateBotAccountScopeGuard({
+              toolName: spec.name,
+              args,
+              binding: {
+                platform: binding.platform,
+                accountId: binding.accountId,
+                handle: binding.handle,
+                scopeMode: binding.scopeMode,
+                accountDisplayName:
+                  boundStatus.accountName?.trim() ||
+                  slots.find((s) => s.accountId === binding.accountId)?.label ||
+                  null
+              },
+              resolveExplicitAccountId: (plat, rawAcc) => {
+                const slotList = host.coordinator.getPlatformAccountSlots(plat)
+                const lower = rawAcc.trim().toLowerCase()
+                const byId = slotList.find(
+                  (s) => s.accountId.toLowerCase() === lower || s.slotKey.toLowerCase() === lower
+                )
+                if (byId) return byId.accountId
+                const byLabel = slotList.find((s) => s.label.trim().toLowerCase() === lower)
+                if (byLabel) return byLabel.accountId
+                const byName = statuses.find(
+                  (st) => st.accountName && st.accountName.trim().toLowerCase() === lower
+                )
+                return byName?.slotId ?? null
+              },
+              hasActiveDedicatedBotForSlot: (plat, accId) =>
+                host.accountBotService.hasActiveDedicatedBotForSlotSync(plat, accId),
+              getDedicatedBotHandleForSlot: (plat, accId) =>
+                host.accountBotService.getBindingBySlotSync(plat, accId)?.handle ?? null
+            })
+            if (!scopeDecision.allowed) {
+              const err = new Error(scopeDecision.reason) as Error & { code?: string }
+              err.code = scopeDecision.code
+              throw err
+            }
+          }
+        }
         const argPlat =
           typeof args.platform === 'string' &&
           (args.platform === 'liepin' ||
@@ -10001,6 +10246,91 @@ export async function apply(
     })
   }
 
+  const evaluateAccountBotProvisionGuardForExec = (
+    exec: DshToolExecution,
+    argObj: Record<string, unknown> | undefined,
+    sessionId: string | null
+  ) => {
+    if (exec.name.trim() !== ACCOUNT_BOT_PROVISION_TOOL_NAME) {
+      return { allowed: true as const }
+    }
+    const resolvedBot = sessionId ? domainResolver.resolveBotForSession(sessionId) : null
+    const ticketOrigin = domainResolver.inspectSessionTicketOrigin(sessionId)
+    const callerDomain = domainResolver.resolveSessionDomain(sessionId)
+    const callerBotHandle =
+      extractCallerBotHandleFromExec(exec) ??
+      (resolvedBot?.handle ? String(resolvedBot.handle).replace(/^@+/, '').toLowerCase() : null) ??
+      ticketOrigin.botHandle
+    const automatedTurnSource = resolveAutomatedTurnSourceForExec(exec, sessionId)
+    return evaluateAccountBotProvisionGuard({
+      toolName: exec.name,
+      args: argObj,
+      callerBotHandle,
+      callerDomain,
+      isDispatcherSession: domainResolver.isDispatcherSession(sessionId),
+      isDingTalkHmSession: isActiveDingTalkHmExec(exec, sessionId),
+      isAutomatedTurn: automatedTurnSource !== null,
+      automatedTurnSource:
+        automatedTurnSource ??
+        (ticketOrigin.isScheduleOriginated
+          ? `ticket:${ticketOrigin.via ?? ticketOrigin.requesterKind ?? 'schedule'}`
+          : null),
+      isTicketSession: ticketOrigin.isTicketSession,
+      isScheduleOriginatedTicket: ticketOrigin.isScheduleOriginated
+    })
+  }
+
+  const evaluateBotAccountScopeForExec = (
+    exec: DshToolExecution,
+    argObj: Record<string, unknown> | undefined,
+    sessionId: string | null
+  ) => {
+    const resolvedBot = sessionId ? domainResolver.resolveBotForSession(sessionId) : null
+    const callerHandle =
+      extractCallerBotHandleFromExec(exec) ??
+      (resolvedBot?.handle ? String(resolvedBot.handle).replace(/^@+/, '').toLowerCase() : null)
+    const binding = host.accountBotService.getBindingByBotSync(
+      resolvedBot ?? (callerHandle ? { id: '', handle: callerHandle } : null)
+    )
+    if (!binding) return { allowed: true as const, binding: null }
+    const boundStatus = host.coordinator.getStatus(binding.platform, binding.accountId)
+    const slots = host.coordinator.getPlatformAccountSlots(binding.platform)
+    const statuses = host.coordinator.getPlatformSlotStatuses(binding.platform)
+    const decision = evaluateBotAccountScopeGuard({
+      toolName: exec.name,
+      args: argObj,
+      binding: {
+        platform: binding.platform,
+        accountId: binding.accountId,
+        handle: binding.handle,
+        scopeMode: binding.scopeMode,
+        accountDisplayName:
+          boundStatus.accountName?.trim() ||
+          slots.find((s) => s.accountId === binding.accountId)?.label ||
+          null
+      },
+      resolveExplicitAccountId: (plat, rawAcc) => {
+        const slotList = host.coordinator.getPlatformAccountSlots(plat)
+        const lower = rawAcc.trim().toLowerCase()
+        const byId = slotList.find(
+          (s) => s.accountId.toLowerCase() === lower || s.slotKey.toLowerCase() === lower
+        )
+        if (byId) return byId.accountId
+        const byLabel = slotList.find((s) => s.label.trim().toLowerCase() === lower)
+        if (byLabel) return byLabel.accountId
+        const byName = statuses.find(
+          (st) => st.accountName && st.accountName.trim().toLowerCase() === lower
+        )
+        return byName?.slotId ?? null
+      },
+      hasActiveDedicatedBotForSlot: (plat, accId) =>
+        host.accountBotService.hasActiveDedicatedBotForSlotSync(plat, accId),
+      getDedicatedBotHandleForSlot: (plat, accId) =>
+        host.accountBotService.getBindingBySlotSync(plat, accId)?.handle ?? null
+    })
+    return decision.allowed ? { allowed: true as const, binding } : { ...decision, binding }
+  }
+
   ctx.effect(
     () =>
       ctx.tools.guard((exec) => {
@@ -10080,6 +10410,32 @@ export async function apply(
               name: 'RecruitingPolicyError',
               code: phoneGuardDecision.code,
               reason: phoneGuardDecision.reason
+            }
+          }
+        }
+
+        // Item #380 monotonic hard gate: `recruit_account_bot_provision` (`@zp` direct HR turn only)
+        const provGuardDecision = evaluateAccountBotProvisionGuardForExec(exec, argObj, execSessionId)
+        if (!provGuardDecision.allowed) {
+          return {
+            reason: provGuardDecision.reason,
+            info: {
+              name: 'RecruitingPolicyError',
+              code: provGuardDecision.code,
+              reason: provGuardDecision.reason
+            }
+          }
+        }
+
+        // Item #380 code-level Bot-Account hard scope isolation (`BOT_ACCOUNT_SCOPE_VIOLATION`)
+        const scopeGuardDecision = evaluateBotAccountScopeForExec(exec, argObj, execSessionId)
+        if (!scopeGuardDecision.allowed) {
+          return {
+            reason: scopeGuardDecision.reason,
+            info: {
+              name: 'RecruitingPolicyError',
+              code: scopeGuardDecision.code,
+              reason: scopeGuardDecision.reason
             }
           }
         }
@@ -10173,33 +10529,128 @@ export async function apply(
   let activeTurnSessionId: string | null = null
   let turnFallbackTimer: ReturnType<typeof setTimeout> | null = null
 
-  const resolveTargetSlotForCall = (
+  const resolveTargetSlotForCall = async (
     platform: PlatformId,
-    args?: Record<string, unknown> | null
-  ): { accountId: string; slotKey: ChannelSlotKey } => {
+    toolName: string,
+    args?: Record<string, unknown> | null,
+    sessionId?: string | null,
+    boundAccountId?: string | null
+  ): Promise<{ accountId: string; slotKey: ChannelSlotKey }> => {
     const rawHint =
       typeof args?.account === 'string' && args.account.trim()
         ? args.account.trim()
         : typeof args?.accountId === 'string' && args.accountId.trim()
           ? args.accountId.trim()
           : ''
-    const slots = host.coordinator.getPlatformAccountSlots(platform)
-    if (rawHint) {
-      const lower = rawHint.toLowerCase()
-      const byId = slots.find((s) => s.accountId === rawHint)
-      if (byId) return { accountId: byId.accountId, slotKey: byId.slotKey }
-      const byLabel = slots.find((s) => s.label.trim().toLowerCase() === lower)
-      if (byLabel) return { accountId: byLabel.accountId, slotKey: byLabel.slotKey }
-      const statuses = host.coordinator.getPlatformSlotStatuses(platform)
-      const byName = statuses.find(
-        (st) => st.accountName && st.accountName.trim().toLowerCase() === lower
-      )
-      if (byName?.slotId) {
-        return {
-          accountId: byName.slotId,
-          slotKey: makeChannelSlotKey(platform, byName.slotId)
+
+    // Tier 0: Bound dedicated bot omitting `account` -> deterministic lock to bound slot
+    if (!rawHint && boundAccountId) {
+      return {
+        accountId: boundAccountId,
+        slotKey: makeChannelSlotKey(platform, boundAccountId)
+      }
+    }
+
+    const slots = await host.configStore.listPlatformAccountSlots(platform).catch(() =>
+      host.coordinator.getPlatformAccountSlots(platform)
+    )
+    const statusViews = slots.map((slot) => {
+      const st = host.coordinator.getStatus(platform, slot.accountId)
+      return {
+        platform,
+        accountId: slot.accountId,
+        slotKey: slot.slotKey,
+        label: slot.label,
+        labelCustomized: slot.labelCustomized,
+        isDefault: slot.isDefault,
+        createdAt: slot.createdAt,
+        partition: slot.partition,
+        state: st.state,
+        accountName: st.accountName,
+        remoteAccountId: st.accountId,
+        companyName: st.companyName,
+        isAiRunning: st.state === 'ai_running',
+        hasHold: st.state === 'intervention_required',
+        status: st
+      }
+    })
+
+    // Extract candidate & job hints for unified Gap 1 slot resolution
+    const jobIdHint =
+      typeof args?.jobId === 'string' && args.jobId.trim() ? args.jobId.trim() : null
+    const jobTitleHint =
+      typeof args?.jobTitle === 'string' && args.jobTitle.trim()
+        ? args.jobTitle.trim()
+        : typeof args?.jobName === 'string' && args.jobName.trim()
+          ? args.jobName.trim()
+          : null
+    const candidateHints: string[] = []
+    for (const k of ['uid', 'candidateRef', 'candidateId', 'userId', 'securityId']) {
+      if (typeof args?.[k] === 'string' && (args[k] as string).trim()) {
+        candidateHints.push((args[k] as string).trim())
+      }
+    }
+    const candObj =
+      args?.candidate && typeof args.candidate === 'object' && !Array.isArray(args.candidate)
+        ? (args.candidate as Record<string, unknown>)
+        : null
+    if (candObj) {
+      for (const k of ['uid', 'candidateRef', 'securityId', 'userId']) {
+        if (typeof candObj[k] === 'string' && (candObj[k] as string).trim()) {
+          candidateHints.push((candObj[k] as string).trim())
         }
       }
+    }
+
+    let candidateOwnerAccountIds: string[] | undefined
+    if (!rawHint && !boundAccountId && slots.length > 1 && candidateHints.length > 0) {
+      const owners = new Set<string>()
+      try {
+        const pool = await host.talentPoolStore.listTalentPool({ platform })
+        for (const entry of pool.items) {
+          const hit = candidateHints.some(
+            (id) =>
+              entry.uid === id ||
+              entry.candidateRef === id ||
+              entry.candidateId === id ||
+              entry.resumeId === id
+          )
+          if (hit) {
+            owners.add(entry.accountId?.trim() || DEFAULT_ACCOUNT_SLOT_ID)
+          }
+        }
+      } catch {
+        // Non-fatal fallback
+      }
+      if (owners.size > 0) {
+        candidateOwnerAccountIds = [...owners]
+      }
+    }
+
+    const syncedJobs =
+      !rawHint && !boundAccountId && (jobIdHint || jobTitleHint)
+        ? await host.jobPromptStore.listArchivedJobs(platform).catch(() => [])
+        : undefined
+
+    const resolution = resolveChannelAccount({
+      platform,
+      account: rawHint || undefined,
+      boundAccountId: boundAccountId || undefined,
+      jobId: jobIdHint,
+      jobTitle: jobTitleHint,
+      candidateOwnerAccountIds,
+      isWriteAction: isWriteChannelTool(toolName, args),
+      slots,
+      statuses: statusViews,
+      syncedJobs
+    })
+    if (resolution.ok) {
+      return {
+        accountId: resolution.resolved.accountId,
+        slotKey: resolution.resolved.slotKey
+      }
+    }
+    if (rawHint) {
       return {
         accountId: rawHint,
         slotKey: makeChannelSlotKey(platform, rawHint)
@@ -10398,6 +10849,42 @@ export async function apply(
             }
           }
 
+          // Item #380 Cordis pre-execute hard gate for `recruit_account_bot_provision`
+          const provPreDecision = evaluateAccountBotProvisionGuardForExec(
+            exec,
+            argObj,
+            execSessionIdForGuard
+          )
+          if (!provPreDecision.allowed) {
+            return {
+              kind: 'deny',
+              reason: provPreDecision.reason,
+              info: {
+                name: 'RecruitingPolicyError',
+                code: provPreDecision.code,
+                reason: provPreDecision.reason
+              }
+            }
+          }
+
+          // Item #380 Cordis pre-execute hard gate for Bot-Account scope isolation
+          const scopePreDecision = evaluateBotAccountScopeForExec(
+            exec,
+            argObj,
+            execSessionIdForGuard
+          )
+          if (!scopePreDecision.allowed) {
+            return {
+              kind: 'deny',
+              reason: scopePreDecision.reason,
+              info: {
+                name: 'RecruitingPolicyError',
+                code: scopePreDecision.code,
+                reason: scopePreDecision.reason
+              }
+            }
+          }
+
           // Hard cross-domain boundary between Recruiting Team and Sales Commission Specialist
           const crossDomainDecision = evaluateCrossDomainBotMessageGuard(
             exec.name,
@@ -10485,8 +10972,20 @@ export async function apply(
           }
 
           const preMutexPlatform = detectChannelMutexPlatform(exec.name, rawArgsForGuard)
+          const preBoundAccountId =
+            preMutexPlatform &&
+            scopePreDecision.binding &&
+            scopePreDecision.binding.platform === preMutexPlatform
+              ? scopePreDecision.binding.accountId
+              : null
           const preTargetSlot = preMutexPlatform
-            ? resolveTargetSlotForCall(preMutexPlatform, rawArgsForGuard)
+            ? await resolveTargetSlotForCall(
+                preMutexPlatform,
+                exec.name,
+                rawArgsForGuard,
+                execSessionIdForGuard,
+                preBoundAccountId
+              )
             : null
           const isShellCliPreExec =
             preMutexPlatform !== null &&
@@ -10617,7 +11116,8 @@ export async function apply(
               for (const ref of group) {
                 const resumeCheck = await host.talentPoolStore.hasVerifiedFullOnlineResume(
                   targetPlat,
-                  ref
+                  ref,
+                  preTargetSlot?.accountId
                 )
                 if (resumeCheck.hasFullResume) {
                   matchedAnyAlias = true
@@ -10647,7 +11147,14 @@ export async function apply(
 
           const mutexPlatform = detectChannelMutexPlatform(exec.name, argObj)
           const targetSlot = mutexPlatform
-            ? (preTargetSlot ?? resolveTargetSlotForCall(mutexPlatform, argObj))
+            ? (preTargetSlot ??
+              (await resolveTargetSlotForCall(
+                mutexPlatform,
+                exec.name,
+                argObj,
+                execSessionId,
+                preBoundAccountId
+              )))
             : null
           if (mutexPlatform && targetSlot) {
             clearTurnFallbackTimer()
@@ -10800,16 +11307,34 @@ export async function apply(
         const inferredPlatform =
           trackedPlatform ??
           (exec?.name ? detectChannelMutexPlatform(exec.name, exec.arguments) : null)
-        const inferredSlotKey: ChannelSlotKey | null =
-          trackedSlotKey ??
-          (inferredPlatform
-            ? resolveTargetSlotForCall(
-                inferredPlatform,
-                exec?.arguments && typeof exec.arguments === 'object'
-                  ? (exec.arguments as Record<string, unknown>)
-                  : undefined
-              ).slotKey
-            : null)
+        const inferredSlotKey: ChannelSlotKey | null = (() => {
+          if (trackedSlotKey) return trackedSlotKey
+          if (!inferredPlatform) return null
+          const resultSessId = exec ? extractSessionIdFromExec(exec) : null
+          const resultBot = resultSessId ? domainResolver.resolveBotForSession(resultSessId) : null
+          const resultBinding = host.accountBotService.getBindingByBotSync(resultBot)
+          if (resultBinding && resultBinding.platform === inferredPlatform) {
+            return makeChannelSlotKey(inferredPlatform, resultBinding.accountId)
+          }
+          const rawAcc =
+            exec?.arguments &&
+            typeof exec.arguments === 'object' &&
+            typeof (exec.arguments as Record<string, unknown>).account === 'string'
+              ? String((exec.arguments as Record<string, unknown>).account).trim()
+              : ''
+          const slots = host.coordinator.getPlatformAccountSlots(inferredPlatform)
+          if (rawAcc) {
+            const match = slots.find(
+              (s) =>
+                s.accountId === rawAcc ||
+                s.slotKey === rawAcc ||
+                s.label.trim().toLowerCase() === rawAcc.toLowerCase()
+            )
+            if (match) return match.slotKey
+          }
+          const defSlot = slots.find((s) => s.isDefault) ?? slots[0]
+          return makeChannelSlotKey(inferredPlatform, defSlot?.accountId ?? DEFAULT_ACCOUNT_SLOT_ID)
+        })()
 
         if (callId && trackedPlatform && trackedSlotKey) {
           activeChannelCalls.delete(callId)
@@ -11418,11 +11943,27 @@ export async function apply(
         const isDispatcher = domainResolver.isDispatcherSession(sessionId)
         const isDingTalkHmSession =
           activeDingTalkHmSessions.has(sessionId) || hasDingTalkHmSessionMarker(agent)
+        const resolvedBot = domainResolver.resolveBotForSession(sessionId)
+        const binding = host.accountBotService.getBindingByBotSync(resolvedBot)
+        let boundAccountScopePrompt: string | null = null
+        if (binding && binding.accountId !== DEFAULT_ACCOUNT_SLOT_ID) {
+          const st = host.coordinator.getStatus(binding.platform, binding.accountId)
+          const slot = host.coordinator
+            .getPlatformAccountSlots(binding.platform)
+            .find((s) => s.accountId === binding.accountId)
+          boundAccountScopePrompt = buildAccountScopePersonaBlock({
+            platform: binding.platform,
+            accountId: binding.accountId,
+            displayName: st.accountName?.trim() || slot?.label || binding.accountId,
+            handle: binding.handle
+          })
+        }
         return buildRecruitingSystemPrompt(currentMode, {
           isDispatcher,
           isCommissionSession: false,
           isDingTalkHmSession,
-          disabledPlatforms: host.configStore.getDisabledPlatformsSync()
+          disabledPlatforms: host.configStore.getDisabledPlatformsSync(),
+          boundAccountScopePrompt
         })
       }
       let currentText = resolveAgentPromptText()
