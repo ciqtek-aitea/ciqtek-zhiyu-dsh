@@ -2921,7 +2921,12 @@ export function installBotsPanelCalibrationBridge(
       disabledPlatforms: [...disabledPlatformsList]
     }
     const isOpen = nextView !== 'none'
-    if (nextView === 'none' || nextView === 'calibration' || nextView === 'guide') {
+    if (nextView === 'none' || nextView === 'calibration') {
+      if (getEmbeddedFullWidth()) {
+        setEmbeddedFullWidth(false)
+      }
+      applyEmbeddedFullWidthToPanel(mountedPanel, mountedRail, false)
+    } else if (nextView === 'guide') {
       if (getEmbeddedFullWidth()) {
         setEmbeddedFullWidth(false)
       }

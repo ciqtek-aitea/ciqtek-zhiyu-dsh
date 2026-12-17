@@ -1,0 +1,1792 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="dark">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>知遇 DSH · 内置「使用指南」高保真交互原型（Item #387 · Gemini 主笔）</title>
+<style>
+/* ==========================================================================
+   Design Tokens — 1:1 aligned with packages/dsh-plugin-recruiting tokens.css
+   ========================================================================== */
+:root,
+[data-theme="light"] {
+  --bg-rail: #f5f6f8;
+  --bg-canvas: #ffffff;
+  --bg-subtle: #f8f9fb;
+  --bg-elevated: #ffffff;
+  --bg-hover: #eef0f4;
+  --bg-active: #e6e9f0;
+  --bg-inset: #f1f3f6;
+  --bg-row-selected: #f2f5ff;
+  --bg-scrim: rgba(15, 18, 26, 0.38);
+
+  --border-subtle: #eceef2;
+  --border-default: #e1e4ea;
+  --border-strong: #cdd2dc;
+
+  --text-primary: #111318;
+  --text-secondary: #4e5564;
+  --text-muted: #5f6675;
+  --text-inverse: #ffffff;
+
+  --action-primary-bg: #15181f;
+  --action-primary-hover: #282d39;
+  --action-primary-text: #ffffff;
+  --accent-ai: #3b5bdb;
+  --accent-ai-soft: rgba(59, 91, 219, 0.09);
+  --accent-ai-border: rgba(59, 91, 219, 0.28);
+
+  --status-success: #15803d;
+  --status-success-bg: rgba(21, 128, 61, 0.09);
+  --status-success-border: rgba(21, 128, 61, 0.24);
+  --status-warning: #b45309;
+  --status-warning-bg: rgba(180, 83, 9, 0.10);
+  --status-warning-border: rgba(180, 83, 9, 0.28);
+  --status-danger: #c81e1e;
+  --status-danger-bg: rgba(200, 30, 30, 0.09);
+  --status-danger-border: rgba(200, 30, 30, 0.24);
+
+  --font-sans: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Inter", "PingFang SC", "Hiragino Sans GB", sans-serif;
+  --font-mono: "SF Mono", "JetBrains Mono", ui-monospace, Menlo, Consolas, monospace;
+  color-scheme: light;
+}
+
+[data-theme="dark"] {
+  --bg-rail: #0f1115;
+  --bg-canvas: #14171d;
+  --bg-subtle: #181c24;
+  --bg-elevated: #1c202a;
+  --bg-hover: #222733;
+  --bg-active: #293040;
+  --bg-inset: #101318;
+  --bg-row-selected: rgba(109, 141, 255, 0.13);
+  --bg-scrim: rgba(0, 0, 0, 0.62);
+
+  --border-subtle: #1f242f;
+  --border-default: #282e3b;
+  --border-strong: #394152;
+
+  --text-primary: #eceff4;
+  --text-secondary: #a1a9b8;
+  --text-muted: #9098a8;
+  --text-inverse: #111318;
+
+  --action-primary-bg: #eef1f6;
+  --action-primary-hover: #ffffff;
+  --action-primary-text: #111318;
+  --accent-ai: #7494ff;
+  --accent-ai-soft: rgba(116, 148, 255, 0.14);
+  --accent-ai-border: rgba(116, 148, 255, 0.34);
+
+  --status-success: #34d399;
+  --status-success-bg: rgba(52, 211, 153, 0.13);
+  --status-success-border: rgba(52, 211, 153, 0.28);
+  --status-warning: #fbbf24;
+  --status-warning-bg: rgba(251, 191, 36, 0.13);
+  --status-warning-border: rgba(251, 191, 36, 0.32);
+  --status-danger: #f87171;
+  --status-danger-bg: rgba(248, 113, 113, 0.14);
+  --status-danger-border: rgba(248, 113, 113, 0.30);
+
+  color-scheme: dark;
+}
+
+* { box-sizing: border-box; margin: 0; padding: 0; }
+html, body {
+  height: 100%;
+  font-family: var(--font-sans);
+  background: var(--bg-rail);
+  color: var(--text-primary);
+  font-size: 13px;
+  line-height: 1.5;
+  -webkit-font-smoothing: antialiased;
+  overflow: hidden;
+}
+button, input { font-family: inherit; color: inherit; }
+button { cursor: pointer; }
+.tabular-nums { font-variant-numeric: tabular-nums; }
+.hidden { display: none !important; }
+
+::-webkit-scrollbar { width: 6px; height: 6px; }
+::-webkit-scrollbar-track { background: transparent; }
+::-webkit-scrollbar-thumb { background: var(--border-strong); border-radius: 999px; }
+
+/* ==========================================================================
+   Prototype Switcher Bar (Collapsible)
+   ========================================================================== */
+.proto-bar {
+  height: 40px;
+  background: #0b0d12;
+  color: #e4e8f0;
+  border-bottom: 1px solid #232836;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 0 12px;
+  gap: 10px;
+  font-size: 11.5px;
+  position: relative;
+  z-index: 600;
+}
+.proto-bar.is-collapsed { height: 28px; }
+.proto-bar.is-collapsed .proto-controls { display: none; }
+.proto-brand {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  font-weight: 600;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+.proto-badge {
+  background: rgba(116, 148, 255, 0.18);
+  color: #9bb3ff;
+  border: 1px solid rgba(116, 148, 255, 0.34);
+  border-radius: 4px;
+  padding: 1px 6px;
+  font-size: 10px;
+  font-weight: 600;
+}
+.proto-controls {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  overflow-x: auto;
+  flex: 1;
+  justify-content: center;
+  scrollbar-width: none;
+}
+.proto-controls::-webkit-scrollbar { display: none; }
+.proto-group {
+  display: inline-flex;
+  align-items: center;
+  background: #151923;
+  border: 1px solid #262c3c;
+  border-radius: 6px;
+  padding: 2px;
+  gap: 2px;
+  flex-shrink: 0;
+}
+.proto-btn {
+  border: none;
+  background: transparent;
+  color: #9aa3b5;
+  padding: 3px 8px;
+  border-radius: 4px;
+  font-size: 11px;
+  font-weight: 500;
+  white-space: nowrap;
+  transition: all 0.13s ease;
+}
+.proto-btn:hover { color: #eef1f6; background: rgba(255,255,255,0.06); }
+.proto-btn.is-active { background: #4D6BFE; color: #fff; font-weight: 600; }
+.proto-btn.is-warn.is-active { background: #d97706; color: #fff; }
+.proto-collapse {
+  border: 1px solid #2b3244;
+  background: #151923;
+  color: #a6b0c3;
+  border-radius: 5px;
+  padding: 2px 7px;
+  font-size: 10.5px;
+  flex-shrink: 0;
+}
+
+/* ==========================================================================
+   DSH Desktop Layout (Left Rail 248px + Main Stage)
+   ========================================================================== */
+.dsh-shell {
+  height: calc(100vh - 40px);
+  width: 100%;
+  display: flex;
+  overflow: hidden;
+  background: var(--bg-canvas);
+}
+.proto-bar.is-collapsed + .dsh-shell { height: calc(100vh - 28px); }
+
+/* Left Rail */
+.dsh-rail {
+  width: 248px;
+  flex-shrink: 0;
+  background: var(--bg-rail);
+  border-right: 1px solid var(--border-subtle);
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+}
+.rail-head {
+  height: 44px;
+  flex-shrink: 0;
+  padding: 0 12px;
+  border-bottom: 1px solid var(--border-subtle);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+.rail-logo {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  font-weight: 700;
+  font-size: 12.5px;
+}
+.rail-logo-mark {
+  width: 22px;
+  height: 22px;
+  border-radius: 6px;
+  background: linear-gradient(135deg, #4D6BFE, #3b5bdb);
+  color: #fff;
+  font-size: 11.5px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+.rail-bots-scroll {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+.rail-section-kicker {
+  font-size: 10px;
+  font-weight: 600;
+  color: var(--text-muted);
+  padding: 4px 6px 2px;
+}
+.rail-bot-item {
+  width: 100%;
+  border: 1px solid transparent;
+  background: transparent;
+  border-radius: 7px;
+  padding: 6px 8px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  text-align: left;
+  font-size: 12px;
+  color: var(--text-secondary);
+}
+.rail-bot-item:hover { background: var(--bg-hover); color: var(--text-primary); }
+.rail-bot-item.is-active {
+  background: var(--bg-row-selected);
+  border-color: var(--accent-ai-border);
+  color: var(--text-primary);
+  font-weight: 600;
+}
+.rail-bot-handle {
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  color: var(--text-muted);
+}
+
+/* Bottom Suite Nav Grid (Matches real bots-panel-bridge.ts) */
+.rail-nav-grid {
+  flex-shrink: 0;
+  border-top: 1px solid var(--border-subtle);
+  padding: 8px;
+  display: grid;
+  grid-template-columns: repeat(2, 1fr);
+  gap: 5px;
+}
+.rail-tile {
+  height: 28px;
+  border-radius: 6px;
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-subtle);
+  color: var(--text-secondary);
+  font-size: 11px;
+  font-weight: 500;
+  padding: 0 8px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 4px;
+}
+.rail-tile:hover { background: var(--bg-hover); color: var(--text-primary); }
+.rail-tile.is-active {
+  background: var(--accent-ai-soft);
+  border-color: var(--accent-ai-border);
+  color: var(--accent-ai);
+  font-weight: 600;
+}
+.tile-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 99px;
+  flex-shrink: 0;
+}
+.tile-dot.is-on { background: var(--status-success); }
+.tile-dot.is-off { background: var(--border-strong); }
+
+/* ZERO-HEIGHT-INCREASE BOTTOM SPLIT ENTRY (order: 18, height: 26px) */
+.rail-footer-split {
+  grid-column: 1 / -1;
+  height: 26px;
+  margin-top: 2px;
+  border-radius: 6px;
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-subtle);
+  display: grid;
+  grid-template-columns: 1fr 1px 1fr;
+  align-items: center;
+  overflow: hidden;
+}
+.rail-footer-div {
+  width: 1px;
+  height: 12px;
+  background: var(--border-default);
+}
+.rail-footer-btn {
+  height: 100%;
+  border: none;
+  background: transparent;
+  color: var(--text-muted);
+  font-size: 11px;
+  font-weight: 500;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  padding: 0 6px;
+  transition: all 0.13s ease;
+  position: relative;
+}
+.rail-footer-btn:hover { background: var(--bg-hover); color: var(--text-primary); }
+.rail-footer-btn.is-active {
+  background: var(--accent-ai-soft);
+  color: var(--accent-ai);
+  font-weight: 600;
+}
+.guide-ico-wrap {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+}
+.guide-unread-dot {
+  position: absolute;
+  top: -2px;
+  right: -3px;
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  background: var(--accent-ai);
+  box-shadow: 0 0 0 1.5px var(--bg-subtle);
+}
+
+/* ==========================================================================
+   MAIN STAGE: RecruitingUserGuideView (Editorial Quiet Handbook)
+   ========================================================================== */
+.main-stage {
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  background: var(--bg-canvas);
+  position: relative;
+}
+
+/* Top Compact Header (52px) */
+.guide-header {
+  height: 52px;
+  flex-shrink: 0;
+  background: var(--bg-canvas);
+  border-bottom: 1px solid var(--border-subtle);
+  padding: 0 20px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  position: relative;
+  z-index: 40;
+}
+.guide-header-left {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+}
+.guide-title {
+  font-size: 15px;
+  font-weight: 700;
+  color: var(--text-primary);
+  white-space: nowrap;
+}
+.guide-scope-pill {
+  font-size: 11px;
+  color: var(--text-secondary);
+  background: var(--bg-subtle);
+  border: 1px solid var(--border-default);
+  border-radius: 999px;
+  padding: 2px 9px;
+  white-space: nowrap;
+}
+.guide-header-right {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+.guide-search-wrap {
+  position: relative;
+  width: 248px;
+}
+.guide-search-input {
+  width: 100%;
+  height: 30px;
+  border-radius: 7px;
+  border: 1px solid var(--border-default);
+  background: var(--bg-subtle);
+  padding: 0 26px 0 28px;
+  font-size: 12px;
+  outline: none;
+  transition: border-color 0.13s;
+}
+.guide-search-input:focus { border-color: var(--accent-ai); background: var(--bg-elevated); }
+.guide-search-ico {
+  position: absolute;
+  left: 9px;
+  top: 50%;
+  transform: translateY(-50%);
+  color: var(--text-muted);
+  font-size: 12px;
+  pointer-events: none;
+}
+.guide-search-clear {
+  position: absolute;
+  right: 6px;
+  top: 50%;
+  transform: translateY(-50%);
+  border: none;
+  background: transparent;
+  color: var(--text-muted);
+  font-size: 12px;
+  padding: 2px 4px;
+}
+.guide-search-clear:hover { color: var(--text-primary); }
+
+/* Buttons */
+.btn {
+  height: 30px;
+  padding: 0 11px;
+  border-radius: 7px;
+  font-size: 12px;
+  font-weight: 500;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  white-space: nowrap;
+  border: 1px solid transparent;
+  transition: all 0.13s ease;
+}
+.btn-outline {
+  background: var(--bg-elevated);
+  border-color: var(--border-default);
+  color: var(--text-secondary);
+}
+.btn-outline:hover { background: var(--bg-hover); color: var(--text-primary); border-color: var(--border-strong); }
+.btn-ai {
+  background: var(--accent-ai-soft);
+  border-color: var(--accent-ai-border);
+  color: var(--accent-ai);
+  font-weight: 600;
+}
+.btn-ai:hover { background: color-mix(in srgb, var(--accent-ai) 20%, transparent); }
+.btn-primary {
+  background: var(--action-primary-bg);
+  color: var(--action-primary-text);
+  font-weight: 600;
+}
+.btn-primary:hover { background: var(--action-primary-hover); }
+.btn-sm { height: 26px; padding: 0 9px; font-size: 11.5px; }
+
+/* DingTalk Export Popover */
+.dingtalk-anchor { position: relative; }
+.dingtalk-popover {
+  position: absolute;
+  top: calc(100% + 7px);
+  right: 0;
+  width: 340px;
+  background: var(--bg-elevated);
+  border: 1px solid var(--border-strong);
+  border-radius: 10px;
+  padding: 13px;
+  box-shadow: 0 16px 40px rgba(0, 0, 0, 0.36);
+  z-index: 120;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.dt-option {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 8px 9px;
+  border-radius: 8px;
+  border: 1px solid var(--border-default);
+  background: var(--bg-subtle);
+  cursor: pointer;
+}
+.dt-option.is-active {
+  border-color: var(--accent-ai-border);
+  background: var(--accent-ai-soft);
+}
+.dt-preview {
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  line-height: 1.5;
+  color: var(--text-secondary);
+  background: var(--bg-inset);
+  border: 1px solid var(--border-subtle);
+  border-radius: 7px;
+  padding: 8px 10px;
+  max-height: 110px;
+  overflow-y: auto;
+  white-space: pre-wrap;
+}
+
+/* 5-Chapter Horizontal Nav Bar */
+.guide-tabs-bar {
+  flex-shrink: 0;
+  border-bottom: 1px solid var(--border-subtle);
+  background: var(--bg-subtle);
+  padding: 0 20px;
+  display: flex;
+  justify-content: center;
+}
+.guide-tabs-inner {
+  width: 100%;
+  max-width: 860px;
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+.guide-tabs-inner::-webkit-scrollbar { display: none; }
+.guide-tab-btn {
+  height: 40px;
+  padding: 0 12px;
+  border: none;
+  border-bottom: 2px solid transparent;
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: 12.5px;
+  font-weight: 500;
+  white-space: nowrap;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  transition: color 0.13s, border-color 0.13s;
+}
+.guide-tab-btn:hover { color: var(--text-primary); }
+.guide-tab-btn.is-active {
+  color: var(--text-primary);
+  font-weight: 600;
+  border-bottom-color: var(--accent-ai);
+}
+.tab-pill {
+  font-size: 10px;
+  padding: 0.5px 6px;
+  border-radius: 999px;
+  font-weight: 600;
+}
+.tab-pill.is-warn { background: var(--status-warning-bg); color: var(--status-warning); }
+.tab-pill.is-ok { background: var(--status-success-bg); color: var(--status-success); }
+
+/* Centered Reading Body (max-w-860px with Editorial Breathing Room) */
+.guide-scroll {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 24px 24px 44px;
+  display: flex;
+  justify-content: center;
+}
+.guide-container {
+  width: 100%;
+  max-width: 860px;
+  display: flex;
+  flex-direction: column;
+  gap: 20px;
+}
+
+/* Chapter Intro Row */
+.chap-intro {
+  display: flex;
+  align-items: flex-end;
+  justify-content: space-between;
+  gap: 14px;
+  flex-wrap: wrap;
+}
+.chap-h2 {
+  font-size: 19px;
+  font-weight: 700;
+  letter-spacing: -0.015em;
+  color: var(--text-primary);
+}
+.chap-sub {
+  font-size: 12.5px;
+  color: var(--text-secondary);
+  margin-top: 4px;
+}
+.readiness-progress {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 5px 11px;
+  border-radius: 999px;
+  font-size: 11.5px;
+  font-weight: 600;
+  border: 1px solid var(--border-default);
+  background: var(--bg-subtle);
+}
+.readiness-progress.is-done {
+  background: var(--status-success-bg);
+  border-color: var(--status-success-border);
+  color: var(--status-success);
+}
+.readiness-progress.is-pending {
+  background: var(--status-warning-bg);
+  border-color: var(--status-warning-border);
+  color: var(--status-warning);
+}
+
+/* 2x2 Readiness Cards Grid (Chapter 1) */
+.ready-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 14px;
+}
+.ready-card {
+  background: var(--bg-elevated);
+  border: 1px solid var(--border-default);
+  border-radius: 11px;
+  padding: 16px 18px;
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  gap: 12px;
+  transition: border-color 0.14s ease;
+}
+.ready-card:hover { border-color: var(--border-strong); }
+.ready-card-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.ready-card-title {
+  font-size: 14px;
+  font-weight: 700;
+  color: var(--text-primary);
+  display: flex;
+  align-items: center;
+  gap: 7px;
+}
+.ready-badge {
+  font-size: 11px;
+  font-weight: 600;
+  padding: 2px 8px;
+  border-radius: 999px;
+  white-space: nowrap;
+}
+.ready-badge.is-ok { background: var(--status-success-bg); color: var(--status-success); border: 1px solid var(--status-success-border); }
+.ready-badge.is-warn { background: var(--status-warning-bg); color: var(--status-warning); border: 1px solid var(--status-warning-border); }
+.ready-card-desc {
+  font-size: 12.5px;
+  color: var(--text-secondary);
+  line-height: 1.6;
+}
+.ready-card-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding-top: 6px;
+  border-top: 1px solid var(--border-subtle);
+}
+
+/* Step Cards (Chapters 2-5, strictly <= 3 main cards!) */
+.step-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+.step-card {
+  background: var(--bg-elevated);
+  border: 1px solid var(--border-default);
+  border-radius: 11px;
+  padding: 16px 18px;
+  display: flex;
+  gap: 14px;
+  align-items: flex-start;
+}
+.step-card.is-commission {
+  border-color: var(--status-success-border);
+  background: color-mix(in srgb, var(--status-success-bg) 45%, var(--bg-elevated));
+}
+.step-num {
+  width: 24px;
+  height: 24px;
+  border-radius: 7px;
+  background: var(--accent-ai-soft);
+  border: 1px solid var(--accent-ai-border);
+  color: var(--accent-ai);
+  font-size: 12px;
+  font-weight: 700;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  margin-top: 1px;
+}
+.step-body {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.step-title {
+  font-size: 14px;
+  font-weight: 700;
+  color: var(--text-primary);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.step-desc {
+  font-size: 12.5px;
+  color: var(--text-secondary);
+  line-height: 1.68;
+}
+.step-desc strong { color: var(--text-primary); font-weight: 600; }
+
+/* High-frequency @zp Prompt Capsules Section */
+.prompts-block {
+  border-top: 1px solid var(--border-subtle);
+  padding-top: 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.prompts-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+.prompts-title {
+  font-size: 12.5px;
+  font-weight: 700;
+  color: var(--text-primary);
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.prompts-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 9px;
+}
+.prompt-chip {
+  text-align: left;
+  background: var(--bg-subtle);
+  border: 1px solid var(--border-default);
+  border-radius: 9px;
+  padding: 10px 12px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  transition: all 0.13s ease;
+}
+.prompt-chip:hover {
+  background: var(--accent-ai-soft);
+  border-color: var(--accent-ai-border);
+}
+.prompt-chip.is-copied {
+  background: var(--status-success-bg);
+  border-color: var(--status-success-border);
+}
+.prompt-text {
+  font-size: 12px;
+  color: var(--text-primary);
+  line-height: 1.5;
+}
+.prompt-copy-tag {
+  font-size: 10.5px;
+  font-weight: 600;
+  color: var(--accent-ai);
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+.prompt-chip.is-copied .prompt-copy-tag { color: var(--status-success); }
+
+/* Incident Escalation Strip (Chapter 5 footer) */
+.incident-cta-bar {
+  background: var(--bg-subtle);
+  border: 1px solid var(--border-default);
+  border-radius: 10px;
+  padding: 12px 16px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+/* Search Empty State */
+.search-empty {
+  border: 1px dashed var(--border-strong);
+  background: var(--bg-subtle);
+  border-radius: 12px;
+  padding: 36px 24px;
+  text-align: center;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 10px;
+}
+
+/* Fallback Chat View when Guide is closed */
+.chat-fallback {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 12px;
+  padding: 32px;
+  text-align: center;
+  color: var(--text-secondary);
+}
+
+/* Incident Modal Preview */
+.modal-scrim {
+  position: fixed;
+  inset: 0;
+  background: var(--bg-scrim);
+  z-index: 700;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 20px;
+}
+.modal-card {
+  width: 440px;
+  max-width: 94vw;
+  background: var(--bg-elevated);
+  border: 1px solid var(--border-strong);
+  border-radius: 12px;
+  padding: 18px 20px;
+  box-shadow: 0 20px 56px rgba(0, 0, 0, 0.42);
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+/* Toast */
+.toast {
+  position: fixed;
+  bottom: 20px;
+  left: 50%;
+  transform: translateX(-50%);
+  background: #151822;
+  color: #f3f5f9;
+  border: 1px solid #30384b;
+  border-radius: 8px;
+  padding: 8px 14px;
+  font-size: 12px;
+  font-weight: 500;
+  box-shadow: 0 12px 32px rgba(0,0,0,0.42);
+  z-index: 999;
+  display: none;
+  align-items: center;
+  gap: 8px;
+}
+.toast.is-show { display: inline-flex; }
+</style>
+</head>
+<body>
+
+<!-- ======================================================================
+     PROTOTYPE STATE SWITCHER BAR
+     ====================================================================== -->
+<div class="proto-bar" id="protoBar">
+  <div class="proto-brand">
+    <span>知遇 DSH · 内置「使用指南」原型</span>
+    <span class="proto-badge">Item #387 · Gemini 主笔</span>
+  </div>
+  <div class="proto-controls">
+    <!-- Group A vs Group B -->
+    <div class="proto-group" role="group" aria-label="设备开放范围">
+      <button class="proto-btn is-active" data-group="A">Group A (4平台 + 提成中台)</button>
+      <button class="proto-btn" data-group="B">Group B (仅 BOSS·智联 · 无提成)</button>
+    </div>
+    <!-- New Device vs Ready Device -->
+    <div class="proto-group" role="group" aria-label="设备就绪态">
+      <button class="proto-btn is-warn is-active" data-device="new">新设备未登录 (带蓝点)</button>
+      <button class="proto-btn" data-device="ready">老设备已就绪 (4/4)</button>
+    </div>
+    <!-- Theme -->
+    <div class="proto-group" role="group" aria-label="主题切换">
+      <button class="proto-btn is-active" data-theme-set="dark">暗色 (dark-warm)</button>
+      <button class="proto-btn" data-theme-set="light">浅色 (light)</button>
+    </div>
+    <!-- Reset Unread Blue Dot -->
+    <div class="proto-group">
+      <button class="proto-btn" id="resetUnreadDotBtn">模拟首次打开前（复位蓝点）</button>
+    </div>
+  </div>
+  <button class="proto-collapse" id="protoCollapseBtn">收起演示条</button>
+</div>
+
+<!-- ======================================================================
+     DSH DESKTOP SHELL
+     ====================================================================== -->
+<div class="dsh-shell">
+  <!-- Left Bots Sidebar -->
+  <aside class="dsh-rail" aria-label="DSH 左侧导航栏">
+    <div class="rail-head">
+      <div class="rail-logo">
+        <span class="rail-logo-mark">知</span>
+        <span>知遇 AI 招聘</span>
+      </div>
+      <span style="font-size:10px;color:var(--text-muted);" id="railGroupTag">Group A</span>
+    </div>
+
+    <div class="rail-bots-scroll" id="railBotsList"></div>
+
+    <!-- Bottom Suite Grid + Zero-Height-Increase Split Footer -->
+    <div class="rail-nav-grid" id="railNavGrid"></div>
+  </aside>
+
+  <!-- Main Stage -->
+  <main class="main-stage" id="mainStage"></main>
+</div>
+
+<!-- Incident Report Modal Preview -->
+<div class="modal-scrim hidden" id="incidentModal">
+  <div class="modal-card" role="dialog" aria-modal="true" aria-label="报障反馈">
+    <div style="display:flex;align-items:center;justify-content:space-between;">
+      <strong style="font-size:14px;">🐞 报障反馈（已从指南直达）</strong>
+      <button type="button" class="btn btn-outline btn-sm" id="closeIncidentBtn">✕</button>
+    </div>
+    <p style="font-size:12px;color:var(--text-secondary);line-height:1.6;">
+      系统将自动打包本机运行状态与脱敏诊断信息（不含候选人隐私与密码），只需补充一句话描述刚才遇到的现象即可上报研发支持。
+    </p>
+    <input type="text" class="guide-search-input" style="padding:0 10px;" placeholder="例如：BOSS 扫码后提示需要滑块验证…" />
+    <div style="display:flex;justify-content:flex-end;gap:8px;margin-top:4px;">
+      <button type="button" class="btn btn-outline btn-sm" id="cancelIncidentBtn">取消</button>
+      <button type="button" class="btn btn-primary btn-sm" id="submitIncidentBtn">一键提交报障</button>
+    </div>
+  </div>
+</div>
+
+<div class="toast" id="toastEl"></div>
+
+<script>
+/* ==========================================================================
+   STATE & DYNAMIC GROUP A/B + NEW/READY CONTENT ENGINE
+   (Strictly 0 engineering jargon in HR-facing copy!)
+   ========================================================================== */
+const state = {
+  group: 'A',        // 'A' (4 platforms + commission) | 'B' (BOSS + 智联 only, no commission)
+  device: 'new',     // 'new' (0 logged in, pending cards) | 'ready' (all 4 ready)
+  theme: 'dark',     // 'dark' | 'light'
+  guideOpen: true,   // true = RecruitingUserGuideView, false = @zp chat placeholder
+  guideSeen: false,  // controls unread blue dot (when device==='new' && !guideSeen && !guideOpen)
+  activeChapter: 1,  // 1..5
+  searchQuery: '',
+  dingtalkOpen: false,
+  dingtalkMode: 'local', // 'local' (本机精简版) | 'full' (四平台完整版)
+  copiedPromptId: null,
+  activeRailTarget: 'guide'
+};
+
+let toastTimer = null;
+function showToast(msg) {
+  const el = document.getElementById('toastEl');
+  el.textContent = msg;
+  el.className = 'toast is-show';
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => { el.className = 'toast'; }, 3000);
+}
+
+function getEnabledPlatforms() {
+  return state.group === 'A'
+    ? ['BOSS', '智联', '猎聘', '51job']
+    : ['BOSS', '智联'];
+}
+
+function isCommissionVisible() {
+  return state.group === 'A';
+}
+
+function getReadinessCards() {
+  const plats = getEnabledPlatforms();
+  const isReady = state.device === 'ready';
+  const platNames = plats.join('、');
+  return [
+    {
+      id: 'ready-platforms',
+      icon: '🌐',
+      title: '招聘平台扫码登录',
+      done: isReady,
+      statusText: isReady ? `已就绪 · 已登录 ${plats.length}/${plats.length} 个平台` : `待完成 · 0/${plats.length} 个平台已登录`,
+      desc: isReady
+        ? `当前已开放并登录：${platNames}。左侧绿点代表登录有效，可随时让 @zp 开始寻聘。`
+        : `点击左下角「${plats[0]}」等已开放平台图标（${platNames}），扫码登录你的招聘账号即可开跑。`,
+      ctaLabel: isReady ? `查看 ${plats[0]} 页签 →` : `去登录 ${plats[0]} →`,
+      target: plats[0]
+    },
+    {
+      id: 'ready-zhiyu',
+      icon: '🎯',
+      title: '知遇平台一键授权',
+      done: isReady,
+      statusText: isReady ? '已就绪 · 已连接知遇筛选' : '待完成 · 尚未完成授权',
+      desc: isReady
+        ? '已开通简历一键推送与面试官筛选结论自动回流，校准台可直接查看约面与不合适反馈。'
+        : '点左下角「知遇」完成一次扫码授权，之后即可一键推送候选人并自动收回面试官意见。',
+      ctaLabel: isReady ? '打开知遇 →' : '去授权知遇 →',
+      target: '知遇'
+    },
+    {
+      id: 'ready-beisen',
+      icon: '📞',
+      title: '北森工作台登录',
+      done: isReady,
+      statusText: isReady ? '已就绪 · 支持流程与 AI 电话' : '待完成 · 未登录北森',
+      desc: isReady
+        ? '已就绪。可在「北森」顶栏切换 AI 电话外呼，或在对话中请 @beisen 协助查流程与起草 Offer。'
+        : '点左下角「北森」扫码登录个人工作台，解锁候选人进度查询、Offer 预览与 AI 电话外呼。',
+      ctaLabel: isReady ? '打开北森 →' : '去登录北森 →',
+      target: '北森'
+    },
+    {
+      id: 'ready-mobile',
+      icon: '📱',
+      title: '手机端扫码配对',
+      done: isReady,
+      statusText: isReady ? '已就绪 · 已连接 1 台手机' : '待完成 · 暂未配对手机',
+      desc: isReady
+        ? '外出通勤也能在手机上浏览校准台、查知遇进度与收异常提醒，电脑离线时照常查看历史缓存。'
+        : '用手机打开 DSH Bots 扫一扫电脑配对码，外出也能随时看简历、推知遇、听 AI 电话结果。',
+      ctaLabel: isReady ? '查看已连手机 →' : '打开手机配对 →',
+      target: '手机配对'
+    }
+  ];
+}
+
+function getChaptersData() {
+  const isGroupA = state.group === 'A';
+  const platExample = isGroupA ? 'BOSS、智联、猎聘、51job' : 'BOSS、智联';
+
+  return [
+    {
+      id: 1,
+      short: '① 3 分钟上手',
+      title: '3 分钟自助上手',
+      sub: `已自动按本机开放范围（${platExample}）生成开箱清单，纯读取本机状态、不打扰招聘网站。`,
+      steps: [], // Rendered as 2x2 readiness cards
+      prompts: isGroupA
+        ? [
+            { id: 'p1-1', text: '帮我看看当前 BOSS、智联、猎聘、51job 哪些账号已经登录好了' },
+            { id: 'p1-2', text: '帮我同步一下所有在线平台的在招岗位，准备开始校准' },
+            { id: 'p1-3', text: '我刚领到新电脑，下一步应该先做哪一步？' }
+          ]
+        : [
+            { id: 'p1-1b', text: '帮我看看当前 BOSS 和智联哪些账号已经登录好了' },
+            { id: 'p1-2b', text: '帮我同步一下 BOSS 和智联的在招岗位，准备开始校准' },
+            { id: 'p1-3b', text: '我刚领到新电脑，下一步应该先做哪一步？' }
+          ]
+    },
+    {
+      id: 2,
+      short: '② 寻聘与校准闭环',
+      title: '寻聘与校准闭环（从招岗到定时自动跑）',
+      sub: '先让 AI 对齐你的用人标准，再开启定时自动巡检与自动推知遇，越用越准。',
+      steps: [
+        {
+          num: '1',
+          title: '同步在招岗，新岗位一键借用「过往标准库」',
+          desc: `点左下角 <strong>「校准台」→「岗位校准与标准库」→「同步在招岗」</strong>，系统会自动拉回你当前在线（${platExample}）的全部在招职位。新岗位还没写条件？直接点右侧推荐的 <strong>「一键绑定副本」</strong>，复用以前约面率高的过往标准——系统会独立复制一份、默认关闭自动推知遇，绝不会改坏老标准。`
+        },
+        {
+          num: '2',
+          title: '小批量试抓，点「认同 / 不合适」3 分钟校出准画像',
+          desc: '让 <strong>@zp</strong> 先试抓 5~10 位候选人，在校准台大屏纸面上快速翻阅简历。觉得不匹配时点 <strong>「不合适」</strong> 选一句原因，系统会自动给出用人条件的修改对比，等你点确认才生效。满意后点 <strong>「定稿并移交 @zp」</strong>，可按需开启自动推知遇。'
+        },
+        {
+          num: '3',
+          title: '回收知遇面试官反馈，再开启定时自动寻聘',
+          desc: '面试官在知遇标了 <strong>「约面 / 不合适 / 待定」</strong> 后会自动回到校准台；点顶部 <strong>「将业务不合适反馈带入优化画像」</strong>，一键把业务拒因沉淀进筛人标准。标准稳了以后，一句话就能让 <strong>@zp</strong> 按天/按小时自动巡检。'
+        }
+      ],
+      prompts: [
+        { id: 'p2-1', text: '帮我用 BOSS 试抓 8 位硬件工程师候选人，先放校准台给我看' },
+        { id: 'p2-2', text: '这个岗位已经定稿，帮我开启每天上午 10 点和下午 4 点自动巡检' },
+        { id: 'p2-3', text: '帮我汇总一下本周推到知遇的约面率，看看业务主要因为什么不合适' }
+      ]
+    },
+    {
+      id: 3,
+      short: '③ 一账号一专属 Bot',
+      title: '一账号一专属 Bot（多账号并行不串号）',
+      sub: '同平台有主号和多个副号？每个账号配一位专属助手，独立并行干活、绝不串岗位。',
+      steps: [
+        {
+          num: '1',
+          title: '新加副账号：1 步同时建好专属 Bot，扫码自动同步实名',
+          desc: `在 ${isGroupA ? 'BOSS / 智联 / 猎聘' : 'BOSS / 智联'} 页签顶栏点 <strong>「+ 添加账号」</strong>，保持默认勾选 <strong>「同时一键创建专属 Bot」</strong>，1 秒内左侧 Bots 栏就会多出对应小助手。扫码登录后会自动把名字同步成你的真实姓名（如 <strong>BOSS·李敏</strong>）；如果你手动改过名字，系统会锁定你的手改名不再覆盖。`
+        },
+        {
+          num: '2',
+          title: '存量老副号：点 1 下「一键补建」，点 @名字 直达对话',
+          desc: '之前已经登录过的副账号，直接在顶栏胶囊里点 <strong>「+ 一键创建 Bot」</strong>，或点右上角 <strong>「一键补建全部副号 Bot」</strong> 一次补齐。之后点胶囊上的 <strong>🔒 @boss-limin</strong> 就能直达该账号专属对话，系统严格锁死只操作这一个号，绝不会串号。'
+        },
+        {
+          num: '3',
+          title: '多号真正并行、风控零连坐、删号默认留历史',
+          desc: '给 <strong>@zp</strong> 交代不同账号分别跑什么岗位，多个专属 Bot 会同时独立推进。就算某个号临时遇到滑块验证码暂停，同平台其他副号照常运行不受连坐。移除副账号时，对应专属 Bot 默认 <strong>「归档停放」</strong>（从左侧栏隐藏并停止派单），聊天记录和校准台历史简历全部完整保留。'
+        }
+      ],
+      prompts: [
+        { id: 'p3-1', text: '帮我把 BOSS 上还没建助手的副账号一次性补建好专属 Bot' },
+        { id: 'p3-2', text: '硬件岗用陈帆的 BOSS 号跑，工艺岗用李敏的 BOSS 号跑，两个号同时推进' },
+        { id: 'p3-3', text: '帮我查一下当前所有招聘账号和各自专属助手的在线状态' }
+      ]
+    },
+    {
+      id: 4,
+      short: '④ 北森与 AI 电话',
+      title: '北森双引擎与 AI 电话外呼',
+      sub: '从自动初筛外呼到面试推进与 Offer 预览，全程确认把关、结果自动回读。',
+      steps: [
+        {
+          num: '1',
+          title: '北森顶栏一键切「AI 电话」，两段确认才外呼',
+          desc: '点左下角 <strong>「北森」</strong> 页签，在顶栏切到 <strong>「AI 电话」</strong> 即可发起意向沟通或约面外呼。发起前会先弹出确认卡片让你核对候选人、手机号与可选时段，<strong>你亲自点确认后系统才会拨打</strong>，绝不私自给候选人打电话。'
+        },
+        {
+          num: '2',
+          title: '挂机约 5 分钟自动回读纪要，顺手推流程与 Offer',
+          desc: '外呼结束后约 5 分钟，通话纪要、候选人意向和确认时段会自动回填进列表与候选人详情；你可以直接找 <strong>@beisen</strong> 推进招聘阶段、核对审批进度或起草预览 Offer 函件。'
+        },
+        {
+          num: '3',
+          title: '电脑离开工位？手机端同样可切「AI 电话」与「知遇」',
+          desc: '手机端 DSH Bots 顶栏支持一键切换 <strong>「校准台 | 知遇 | AI 电话」</strong>，外出路上也能随时看最新外呼结果与面试官筛选进展。'
+        }
+      ],
+      commissionCard: isCommissionVisible()
+        ? {
+            title: '提成中台速查（仅本机已开放）',
+            desc: '点击左下角 <strong>「提成中台」</strong> 可进入独立隔离的薪酬核算工作区；提成核算与查询请直接在左侧找 <strong>@xs（销售提成专员）</strong>，与招聘数据完全物理隔离、互不可见。'
+          }
+        : null,
+      prompts: [
+        { id: 'p4-1', text: '帮我看看今天通过北森 AI 电话外呼回读的候选人里，有哪些约好了面试时间' },
+        { id: 'p4-2', text: '帮我查一下硬件工程师岗位最近一周的北森招聘进展和待处理简历' },
+        { id: 'p4-3', text: '帮我准备一份候选人 Offer 草稿先给我预览核对，暂不发送' }
+      ]
+    },
+    {
+      id: 5,
+      short: '⑤ 常见排障 & 手机端',
+      title: '常见排障 & 手机端安装更新',
+      sub: '遇到验证弹窗、任务卡住或手机安装拦截，按下面 3 条 10 秒就能自助搞定。',
+      steps: [
+        {
+          num: '1',
+          title: '遇到验证码、登录过期或任务疑似卡住怎么办？',
+          desc: '偶发网络中断留下的卡死状态，系统会自动静默恢复；如果页面顶部出现 <strong>黄色提示条</strong>，按指引完成滑块验证或重新扫码再点解除即可。若感觉某个任务一直不动，直接对 <strong>@zp</strong> 说一句 <strong>「帮我安全清一下死锁」</strong> 即可安全重置。'
+        },
+        {
+          num: '2',
+          title: '手机端 DSH Bots 配对与自动升级',
+          desc: '电脑端打开手机配对二维码，用手机端 <strong>DSH Bots</strong> 扫码即可绑定当前工位电脑。平时看到新版本通知时，在手机 App 里点 <strong>「我的 → 设置 → 检查更新」</strong> 就能自动下载安装最新版本。'
+        },
+        {
+          num: '3',
+          title: '华为 / 鸿蒙手机提示「拦截安装」怎么办？',
+          desc: '华为手机默认开启的纯净模式会误拦企业内部安装包：打开手机 <strong>「设置 → 系统和更新 → 纯净模式 → 关闭增强防护」</strong>，即可顺利安装 DSH Bots；装好后可根据个人习惯重新开启。'
+        }
+      ],
+      prompts: [
+        { id: 'p5-1', text: '帮我安全清一下死锁，再检查一遍当前各平台登录状态' },
+        { id: 'p5-2', text: '华为手机安装 DSH Bots 提示风险被拦截怎么处理？' }
+      ]
+    }
+  ];
+}
+
+function buildDingTalkMarkdown(mode) {
+  const isFull = mode === 'full';
+  const plats = isFull ? 'BOSS直聘、智联招聘、猎聘、前程无忧（四平台完整版）' : `${getEnabledPlatforms().join('、')}（本机精简版）`;
+  const lines = [
+    `# 知遇 AI 招聘桌面端 · HR 上手指南`,
+    `> 适用范围：${plats}`,
+    ``,
+    `## 一、3 分钟开箱准备`,
+    `1. 点左下角已开放招聘平台图标完成扫码登录；`,
+    `2. 点左下角「知遇」与「北森」分别完成一次扫码授权；`,
+    `3. 用手机端 DSH Bots 扫码配对，外出也能随时看校准台、知遇与 AI 电话。`,
+    ``,
+    `## 二、日常寻聘与校准闭环`,
+    `- 同步在招岗：点「校准台 → 岗位校准与标准库 → 同步在招岗」，新岗可一键复用「过往标准库」；`,
+    `- 校画像开自动跑：试抓 5~10 人点「认同 / 不合适」修订标准，定稿移交 @zp 开启定时轮；`,
+    `- 知遇反馈反修：面试官标「约面 / 不合适」自动回流，可一键把业务拒因带入优化画像。`,
+    ``,
+    `## 三、多账号一账号一专属 Bot`,
+    `- 平台顶栏点「+ 添加账号」（默认勾选同时一键创建专属 Bot），扫码自动同步实名；`,
+    `- 已有副号点「一键补建全部副号 Bot」，点击 @名字 直达专属助手，多号并行零串号、风控零连坐。`,
+    ``,
+    `## 四、常见排障与华为手机安装`,
+    `- 任务疑似卡住：直接告诉 @zp「帮我安全清一下死锁」；`,
+    `- 手机端升级：打开 App「我的 → 设置 → 检查更新」；`,
+    `- 华为/鸿蒙装不上：手机「设置 → 系统和更新 → 纯净模式 → 关闭增强防护」后即可安装；`,
+    `- 仍未解决：点电脑左下角「🐞 报障反馈」一键上报。`
+  ];
+  return lines.join('\n');
+}
+
+/* ==========================================================================
+   RENDER FUNCTIONS
+   ========================================================================== */
+function renderLeftRail() {
+  document.getElementById('railGroupTag').textContent = state.group === 'A' ? 'Group A · 4平台' : 'Group B · 2平台';
+
+  const botsList = document.getElementById('railBotsList');
+  const bots = [
+    { handle: 'zp', name: '招聘总控' },
+    { handle: 'boss', name: state.device === 'ready' ? 'BOSS·陈帆' : 'BOSS专员' },
+    { handle: 'zhilian', name: state.device === 'ready' ? '智联·孙雨若' : '智联专员' },
+    ...(state.group === 'A' ? [{ handle: 'liepin', name: '猎聘专员' }, { handle: 'job51', name: '51job专员' }] : []),
+    { handle: 'beisen', name: '北森流程专员' },
+    ...(isCommissionVisible() ? [{ handle: 'xs', name: '销售提成专员' }] : [])
+  ];
+
+  botsList.innerHTML = `<div class="rail-section-kicker">专属招聘助手</div>` + bots.map(b => `
+    <button type="button" class="rail-bot-item ${!state.guideOpen && state.activeRailTarget === b.handle ? 'is-active' : ''}" data-open-bot="${b.handle}">
+      <span>${b.name}</span>
+      <span class="rail-bot-handle">@${b.handle}</span>
+    </button>
+  `).join('');
+
+  const navGrid = document.getElementById('railNavGrid');
+  const isOn = state.device === 'ready';
+  const tiles = [
+    { id: '校准台', label: '校准台', dot: true },
+    { id: '知遇', label: '知遇', dot: isOn },
+    ...(state.group === 'A' ? [{ id: '猎聘', label: '猎聘', dot: isOn }] : []),
+    { id: 'BOSS', label: 'BOSS', dot: isOn },
+    { id: '智联', label: '智联', dot: isOn },
+    ...(state.group === 'A' ? [{ id: '51job', label: '51job', dot: isOn }] : []),
+    { id: '北森', label: '北森', dot: isOn },
+    ...(isCommissionVisible() ? [{ id: '提成中台', label: '提成中台', dot: true }] : [])
+  ];
+
+  const showBlueDot = state.device === 'new' && !state.guideSeen;
+
+  navGrid.innerHTML = tiles.map(t => `
+    <button type="button" class="rail-tile ${!state.guideOpen && state.activeRailTarget === t.id ? 'is-active' : ''}" data-open-tile="${t.id}">
+      <span>${t.label}</span>
+      <span class="tile-dot ${t.dot ? 'is-on' : 'is-off'}"></span>
+    </button>
+  `).join('') + `
+    <div class="rail-footer-split" data-testid="rail-footer-split">
+      <button type="button" class="rail-footer-btn ${state.guideOpen ? 'is-active' : ''}" id="toggleGuideBtn" data-dsh-bots-recruiting-user-guide="true" title="打开或返回内置 HR 使用指南">
+        <span class="guide-ico-wrap">
+          <span>📖</span>
+          ${showBlueDot ? '<span class="guide-unread-dot" id="guideUnreadDot" title="新设备开箱指引"></span>' : ''}
+        </span>
+        <span>使用指南</span>
+      </button>
+      <span class="rail-footer-div" aria-hidden="true"></span>
+      <button type="button" class="rail-footer-btn" id="openIncidentBtn" data-dsh-bots-recruiting-incident-report="true" title="一键提交报障反馈">
+        <span>🐞</span>
+        <span>报障反馈</span>
+      </button>
+    </div>
+  `;
+}
+
+function renderPromptChip(p) {
+  const copied = state.copiedPromptId === p.id;
+  return `
+    <button type="button" class="prompt-chip ${copied ? 'is-copied' : ''}" data-copy-prompt-id="${p.id}" data-copy-prompt-text="${p.text.replace(/"/g, '&quot;')}">
+      <span class="prompt-text">「${p.text}」</span>
+      <span class="prompt-copy-tag">${copied ? '✓ 已复制' : '复制'}</span>
+    </button>
+  `;
+}
+
+function renderMainStage() {
+  const stage = document.getElementById('mainStage');
+  if (!state.guideOpen) {
+    stage.innerHTML = `
+      <div class="chat-fallback">
+        <div style="font-size:26px;">💬</div>
+        <strong style="font-size:15px;color:var(--text-primary);">当前位于：${state.activeRailTarget === 'zp' ? '招聘总控 (@zp) 对话页' : state.activeRailTarget}</strong>
+        <p style="font-size:12.5px;max-width:420px;line-height:1.6;">
+          随时点击左下角 <strong>「📖 使用指南」</strong> 即可秒开内置上手指引、高频话术与排障速查（与「🐞 报障反馈」并排零增高）。
+          ${state.device === 'new' && !state.guideSeen ? '<br/><span style="color:var(--accent-ai);font-weight:600;">留意左下角「📖 使用指南」上的温和蓝点，点开一次即永久消失。</span>' : ''}
+        </p>
+        <button type="button" class="btn btn-ai" id="reopenGuideFromChatBtn">📖 打开使用指南</button>
+      </div>
+    `;
+    return;
+  }
+
+  const plats = getEnabledPlatforms();
+  const chapters = getChaptersData();
+  const readiness = getReadinessCards();
+  const doneCount = readiness.filter(r => r.done).length;
+  const pendingCount = readiness.length - doneCount;
+  const scopeText = state.group === 'A'
+    ? '已按本机自动适配：4 平台全开放'
+    : `已按本机自动适配：${plats.join(' · ')}`;
+
+  const dtPreview = buildDingTalkMarkdown(state.dingtalkMode);
+
+  let bodyHtml = '';
+  const q = state.searchQuery.trim().toLowerCase();
+
+  if (q) {
+    // Live cross-chapter instant search
+    const matchedCards = [];
+    const matchedPrompts = [];
+
+    readiness.forEach(r => {
+      if (`${r.title} ${r.statusText} ${r.desc}`.toLowerCase().includes(q)) {
+        matchedCards.push({ chapter: '① 3 分钟上手', title: r.title, desc: r.desc, ctaLabel: r.ctaLabel, target: r.target });
+      }
+    });
+    chapters.forEach(c => {
+      c.steps.forEach(s => {
+        if (`${s.title} ${s.desc}`.toLowerCase().includes(q)) {
+          matchedCards.push({ chapter: c.short, title: s.title, desc: s.desc });
+        }
+      });
+      if (c.commissionCard && `${c.commissionCard.title} ${c.commissionCard.desc}`.toLowerCase().includes(q)) {
+        matchedCards.push({ chapter: c.short, title: c.commissionCard.title, desc: c.commissionCard.desc });
+      }
+      c.prompts.forEach(p => {
+        if (p.text.toLowerCase().includes(q)) matchedPrompts.push(p);
+      });
+    });
+
+    const totalHits = matchedCards.length + matchedPrompts.length;
+    if (totalHits === 0) {
+      bodyHtml = `
+        <div class="search-empty" data-testid="guide-search-empty">
+          <div style="font-size:22px;">🔎</div>
+          <strong style="font-size:14px;color:var(--text-primary);">没有找到与「${state.searchQuery.trim()}」相关的指南内容</strong>
+          <p style="font-size:12px;color:var(--text-secondary);max-width:400px;">
+            可以换个关键词（如：副号、华为、死锁、电话、标准库），或者直接去问 <strong>@zp</strong>，它会用大白话直接解答。
+          </p>
+          <div style="display:flex;gap:8px;margin-top:4px;">
+            <button type="button" class="btn btn-ai btn-sm" id="emptyAskZpBtn">💬 直接去问 @zp</button>
+            <button type="button" class="btn btn-outline btn-sm" id="emptyClearSearchBtn">清空搜索</button>
+          </div>
+        </div>
+      `;
+    } else {
+      bodyHtml = `
+        <div class="chap-intro">
+          <div>
+            <h2 class="chap-h2">搜索「${state.searchQuery.trim()}」</h2>
+            <p class="chap-sub">跨全部章节找到 <strong class="tabular-nums">${totalHits}</strong> 条匹配结果（已自动过滤本机未开放平台）</p>
+          </div>
+          <button type="button" class="btn btn-outline btn-sm" id="emptyClearSearchBtn">清空搜索</button>
+        </div>
+        ${matchedCards.length > 0 ? `
+          <div class="step-stack">
+            ${matchedCards.map((m, i) => `
+              <div class="step-card">
+                <span class="step-num">${i + 1}</span>
+                <div class="step-body">
+                  <div class="step-title">
+                    <span>${m.title}</span>
+                    <span class="guide-scope-pill" style="font-size:10px;">${m.chapter}</span>
+                  </div>
+                  <div class="step-desc">${m.desc}</div>
+                  ${m.ctaLabel ? `<div style="margin-top:4px;"><button type="button" class="btn btn-outline btn-sm" data-jump-target="${m.target}">${m.ctaLabel}</button></div>` : ''}
+                </div>
+              </div>
+            `).join('')}
+          </div>
+        ` : ''}
+        ${matchedPrompts.length > 0 ? `
+          <div class="prompts-block">
+            <div class="prompts-head"><span class="prompts-title">💬 匹配的高频 @zp 话术（点一下即复制）</span></div>
+            <div class="prompts-grid">${matchedPrompts.map(renderPromptChip).join('')}</div>
+          </div>
+        ` : ''}
+      `;
+    }
+  } else {
+    const ch = chapters.find(c => c.id === state.activeChapter) || chapters[0];
+    let cardsHtml = '';
+
+    if (ch.id === 1) {
+      cardsHtml = `
+        <div class="ready-grid">
+          ${readiness.map(r => `
+            <div class="ready-card">
+              <div>
+                <div class="ready-card-top">
+                  <span class="ready-card-title"><span>${r.icon}</span><span>${r.title}</span></span>
+                  <span class="ready-badge ${r.done ? 'is-ok' : 'is-warn'}">${r.done ? '已就绪' : '待完成'}</span>
+                </div>
+                <div style="font-size:11.5px;font-weight:600;color:${r.done ? 'var(--status-success)' : 'var(--status-warning)'};margin:6px 0 5px;">
+                  ${r.statusText}
+                </div>
+                <p class="ready-card-desc">${r.desc}</p>
+              </div>
+              <div class="ready-card-foot">
+                <span style="font-size:11px;color:var(--text-muted);">实时本机状态 · 零外网打扰</span>
+                <button type="button" class="btn ${r.done ? 'btn-outline' : 'btn-ai'} btn-sm" data-jump-target="${r.target}">${r.ctaLabel}</button>
+              </div>
+            </div>
+          `).join('')}
+        </div>
+      `;
+    } else {
+      cardsHtml = `
+        <div class="step-stack">
+          ${ch.steps.map(s => `
+            <div class="step-card">
+              <span class="step-num">${s.num}</span>
+              <div class="step-body">
+                <div class="step-title"><span>${s.title}</span></div>
+                <div class="step-desc">${s.desc}</div>
+              </div>
+            </div>
+          `).join('')}
+          ${ch.commissionCard ? `
+            <div class="step-card is-commission" data-testid="commission-quick-card">
+              <span class="step-num" style="background:var(--status-success-bg);border-color:var(--status-success-border);color:var(--status-success);">提</span>
+              <div class="step-body">
+                <div class="step-title">
+                  <span>${ch.commissionCard.title}</span>
+                  <button type="button" class="btn btn-outline btn-sm" data-jump-target="提成中台">进入提成中台 →</button>
+                </div>
+                <div class="step-desc">${ch.commissionCard.desc}</div>
+              </div>
+            </div>
+          ` : ''}
+        </div>
+      `;
+    }
+
+    const incidentFooter = ch.id === 5 ? `
+      <div class="incident-cta-bar">
+        <div>
+          <strong style="font-size:13px;color:var(--text-primary);">按上面排查完还没解决？</strong>
+          <div style="font-size:11.5px;color:var(--text-secondary);margin-top:2px;">点右侧按钮一键附带本机脱敏诊断信息上报，研发同学最快定位处理。</div>
+        </div>
+        <button type="button" class="btn btn-primary btn-sm" id="guideOpenIncidentBtn">🐞 打开报障反馈 →</button>
+      </div>
+    ` : '';
+
+    bodyHtml = `
+      <div class="chap-intro">
+        <div>
+          <h2 class="chap-h2">${ch.title}</h2>
+          <p class="chap-sub">${ch.sub}</p>
+        </div>
+        ${ch.id === 1 ? `
+          <span class="readiness-progress tabular-nums ${pendingCount === 0 ? 'is-done' : 'is-pending'}">
+            ${pendingCount === 0 ? '✓ 4/4 项全部就绪，可以直接开跑' : `开箱进度 ${doneCount}/4 · 还有 ${pendingCount} 项待完成`}
+          </span>
+        ` : ''}
+      </div>
+      ${cardsHtml}
+      ${incidentFooter}
+      <div class="prompts-block">
+        <div class="prompts-head">
+          <span class="prompts-title">💬 本章高频话术（点一下直接复制，粘贴发给 @zp）</span>
+          <button type="button" class="btn btn-outline btn-sm" id="promptsAskZpBtn">去 @zp 对话框 →</button>
+        </div>
+        <div class="prompts-grid">
+          ${ch.prompts.map(renderPromptChip).join('')}
+        </div>
+      </div>
+    `;
+  }
+
+  stage.innerHTML = `
+    <header class="guide-header">
+      <div class="guide-header-left">
+        <span style="font-size:16px;">📖</span>
+        <span class="guide-title">HR 使用指南</span>
+        <span class="guide-scope-pill" data-testid="guide-scope-pill">${scopeText}</span>
+      </div>
+      <div class="guide-header-right">
+        <div class="guide-search-wrap">
+          <span class="guide-search-ico">⌕</span>
+          <input type="text" class="guide-search-input" id="guideSearchInput" value="${state.searchQuery.replace(/"/g, '&quot;')}" placeholder="搜功能、话术或排障，如：副号 / 华为 / 死锁…" />
+          ${state.searchQuery ? '<button type="button" class="guide-search-clear" id="clearSearchXBtn" title="清空">✕</button>' : ''}
+        </div>
+
+        <div class="dingtalk-anchor">
+          <button type="button" class="btn btn-outline" id="toggleDingTalkBtn" data-testid="copy-dingtalk-btn">📋 复制发钉钉 ▾</button>
+          <div class="dingtalk-popover ${state.dingtalkOpen ? '' : 'hidden'}" id="dingtalkPopover" role="dialog" aria-label="复制钉钉图文版指南">
+            <div style="display:flex;align-items:center;justify-content:space-between;">
+              <strong style="font-size:12.5px;">导出钉钉图文版指南</strong>
+              <button type="button" class="btn btn-outline btn-sm" style="height:22px;padding:0 6px;" id="closeDingTalkBtn">✕</button>
+            </div>
+            <label class="dt-option ${state.dingtalkMode === 'local' ? 'is-active' : ''}">
+              <input type="radio" name="dtMode" value="local" ${state.dingtalkMode === 'local' ? 'checked' : ''} />
+              <div>
+                <div style="font-size:12px;font-weight:600;">本机精简版（推荐）</div>
+                <div style="font-size:11px;color:var(--text-secondary);">仅含本机已开放平台（${plats.join('、')}），发给同组新同事零困惑</div>
+              </div>
+            </label>
+            <label class="dt-option ${state.dingtalkMode === 'full' ? 'is-active' : ''}">
+              <input type="radio" name="dtMode" value="full" ${state.dingtalkMode === 'full' ? 'checked' : ''} />
+              <div>
+                <div style="font-size:12px;font-weight:600;">四平台完整版</div>
+                <div style="font-size:11px;color:var(--text-secondary);">包含全部四平台上手说明，适合全员通发</div>
+              </div>
+            </label>
+            <div class="dt-preview" data-testid="dingtalk-preview">${dtPreview}</div>
+            <div style="display:flex;justify-content:flex-end;gap:6px;">
+              <button type="button" class="btn btn-primary btn-sm" id="confirmCopyDingTalkBtn">一键复制到剪贴板</button>
+            </div>
+          </div>
+        </div>
+
+        <button type="button" class="btn btn-ai" id="headerAskZpBtn">💬 去问 @zp</button>
+        <button type="button" class="btn btn-outline" style="padding:0 8px;" id="closeGuideBtn" title="关闭指南返回原页面">✕</button>
+      </div>
+    </header>
+
+    <nav class="guide-tabs-bar" aria-label="使用指南章节导航">
+      <div class="guide-tabs-inner">
+        ${chapters.map(c => {
+          const badge = c.id === 1
+            ? (pendingCount > 0 ? `<span class="tab-pill is-warn tabular-nums">待完成 ${pendingCount}</span>` : `<span class="tab-pill is-ok">✓</span>`)
+            : '';
+          return `<button type="button" class="guide-tab-btn ${!q && state.activeChapter === c.id ? 'is-active' : ''}" data-chapter="${c.id}"><span>${c.short}</span>${badge}</button>`;
+        }).join('')}
+      </div>
+    </nav>
+
+    <div class="guide-scroll">
+      <div class="guide-container">${bodyHtml}</div>
+    </div>
+  `;
+}
+
+function renderAll() {
+  document.documentElement.setAttribute('data-theme', state.theme);
+  document.querySelectorAll('.proto-btn[data-group]').forEach(b => b.classList.toggle('is-active', b.dataset.group === state.group));
+  document.querySelectorAll('.proto-btn[data-device]').forEach(b => b.classList.toggle('is-active', b.dataset.device === state.device));
+  document.querySelectorAll('.proto-btn[data-theme-set]').forEach(b => b.classList.toggle('is-active', b.dataset.themeSet === state.theme));
+  renderLeftRail();
+  renderMainStage();
+}
+
+/* ==========================================================================
+   EVENT DELEGATION
+   ========================================================================== */
+document.addEventListener('click', (e) => {
+  const t = e.target;
+
+  const grpBtn = t.closest('[data-group]');
+  if (grpBtn) {
+    state.group = grpBtn.dataset.group;
+    showToast(state.group === 'B' ? '已切换至 Group B：猎聘 / 51job 与提成中台已全链路静默裁剪' : '已切换至 Group A：展示完整 4 平台与提成中台速查');
+    renderAll();
+    return;
+  }
+  const devBtn = t.closest('[data-device]');
+  if (devBtn) {
+    state.device = devBtn.dataset.device;
+    if (state.device === 'new') state.guideSeen = false;
+    renderAll();
+    return;
+  }
+  const themeBtn = t.closest('[data-theme-set]');
+  if (themeBtn) { state.theme = themeBtn.dataset.themeSet; renderAll(); return; }
+
+  if (t.id === 'resetUnreadDotBtn') {
+    state.device = 'new';
+    state.guideSeen = false;
+    state.guideOpen = false;
+    state.activeRailTarget = 'zp';
+    showToast('已复位新设备未读态：左下角「📖 使用指南」出现温和蓝点，点开一次即永久消失');
+    renderAll();
+    return;
+  }
+  if (t.id === 'protoCollapseBtn') {
+    const bar = document.getElementById('protoBar');
+    const c = bar.classList.toggle('is-collapsed');
+    t.textContent = c ? '展开演示条' : '收起演示条';
+    return;
+  }
+
+  // Toggle Guide from Left Footer or Chat
+  if (t.closest('#toggleGuideBtn')) {
+    state.guideOpen = !state.guideOpen;
+    if (state.guideOpen) {
+      state.guideSeen = true;
+      state.activeRailTarget = 'guide';
+    } else {
+      state.activeRailTarget = 'zp';
+    }
+    renderAll();
+    return;
+  }
+  if (t.id === 'reopenGuideFromChatBtn') {
+    state.guideOpen = true;
+    state.guideSeen = true;
+    state.activeRailTarget = 'guide';
+    renderAll();
+    return;
+  }
+  if (t.id === 'closeGuideBtn') {
+    state.guideOpen = false;
+    state.activeRailTarget = 'zp';
+    renderAll();
+    return;
+  }
+
+  // Open Incident Modal
+  if (t.closest('#openIncidentBtn') || t.id === 'guideOpenIncidentBtn') {
+    document.getElementById('incidentModal').classList.remove('hidden');
+    return;
+  }
+  if (t.id === 'closeIncidentBtn' || t.id === 'cancelIncidentBtn' || t.id === 'incidentModal') {
+    document.getElementById('incidentModal').classList.add('hidden');
+    return;
+  }
+  if (t.id === 'submitIncidentBtn') {
+    document.getElementById('incidentModal').classList.add('hidden');
+    showToast('已提交脱敏报障反馈，研发同学将尽快跟进');
+    return;
+  }
+
+  // Chapter switch
+  const chBtn = t.closest('[data-chapter]');
+  if (chBtn) {
+    state.activeChapter = Number(chBtn.dataset.chapter);
+    state.searchQuery = '';
+    state.dingtalkOpen = false;
+    renderAll();
+    return;
+  }
+
+  // Copy prompt capsule
+  const pBtn = t.closest('[data-copy-prompt-id]');
+  if (pBtn) {
+    const id = pBtn.dataset.copyPromptId;
+    const txt = pBtn.dataset.copyPromptText;
+    state.copiedPromptId = id;
+    if (navigator.clipboard?.writeText) navigator.clipboard.writeText(txt).catch(() => {});
+    showToast('已复制话术，可直接粘贴发给 @zp');
+    renderMainStage();
+    setTimeout(() => {
+      if (state.copiedPromptId === id) {
+        state.copiedPromptId = null;
+        renderMainStage();
+      }
+    }, 1800);
+    return;
+  }
+
+  // DingTalk copy popover
+  if (t.closest('#toggleDingTalkBtn')) {
+    state.dingtalkOpen = !state.dingtalkOpen;
+    renderMainStage();
+    return;
+  }
+  if (t.id === 'closeDingTalkBtn') { state.dingtalkOpen = false; renderMainStage(); return; }
+  if (t.id === 'confirmCopyDingTalkBtn') {
+    const md = buildDingTalkMarkdown(state.dingtalkMode);
+    if (navigator.clipboard?.writeText) navigator.clipboard.writeText(md).catch(() => {});
+    state.dingtalkOpen = false;
+    showToast(`已复制《知遇 AI 招聘 HR 上手指南》（${state.dingtalkMode === 'local' ? '本机精简版' : '四平台完整版'}），可直接粘贴发钉钉`);
+    renderMainStage();
+    return;
+  }
+
+  // Jump to @zp or target tab
+  if (t.id === 'headerAskZpBtn' || t.id === 'promptsAskZpBtn' || t.id === 'emptyAskZpBtn') {
+    state.guideOpen = false;
+    state.activeRailTarget = 'zp';
+    showToast('已直达 @zp 招聘总控对话框');
+    renderAll();
+    return;
+  }
+  const jumpBtn = t.closest('[data-jump-target]');
+  if (jumpBtn) {
+    const target = jumpBtn.dataset.jumpTarget;
+    state.guideOpen = false;
+    state.activeRailTarget = target;
+    showToast(`已直达「${target}」工作区`);
+    renderAll();
+    return;
+  }
+
+  const openBotBtn = t.closest('[data-open-bot]');
+  if (openBotBtn) {
+    state.guideOpen = false;
+    state.activeRailTarget = openBotBtn.dataset.openBot;
+    renderAll();
+    return;
+  }
+  const openTileBtn = t.closest('[data-open-tile]');
+  if (openTileBtn) {
+    state.guideOpen = false;
+    state.activeRailTarget = openTileBtn.dataset.openTile;
+    renderAll();
+    return;
+  }
+
+  if (t.id === 'clearSearchXBtn' || t.id === 'emptyClearSearchBtn') {
+    state.searchQuery = '';
+    renderMainStage();
+    return;
+  }
+});
+
+document.addEventListener('change', (e) => {
+  if (e.target.name === 'dtMode') {
+    state.dingtalkMode = e.target.value;
+    renderMainStage();
+  }
+});
+
+document.addEventListener('input', (e) => {
+  if (e.target.id === 'guideSearchInput') {
+    const pos = e.target.selectionStart;
+    state.searchQuery = e.target.value;
+    renderMainStage();
+    const inp = document.getElementById('guideSearchInput');
+    if (inp) {
+      inp.focus();
+      inp.setSelectionRange(pos, pos);
+    }
+  }
+});
+
+document.addEventListener('keydown', (e) => {
+  if (e.key === 'Escape') {
+    state.dingtalkOpen = false;
+    document.getElementById('incidentModal').classList.add('hidden');
+    renderMainStage();
+  }
+});
+
+renderAll();
+</script>
+</body>
+</html>
