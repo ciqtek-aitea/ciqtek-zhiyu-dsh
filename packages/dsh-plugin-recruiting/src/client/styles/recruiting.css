@@ -347,8 +347,8 @@
   transition: border-color 120ms ease, background-color 120ms ease;
 }
 .dsh-recruiting-root .er-select-pill-compact {
-  flex: 0 1 136px;
-  max-width: 136px;
+  flex: 0 1 158px;
+  max-width: 158px;
 }
 .dsh-recruiting-root .er-select-pill:hover,
 .dsh-recruiting-root .er-select-pill:focus {
@@ -540,7 +540,7 @@
 .dsh-recruiting-root .er-search-input {
   width: 100%;
   height: 30px;
-  padding: 0 28px 0 29px;
+  padding: 0 34px 0 29px;
   border-radius: var(--radius-sm);
   border: 1px solid var(--border-default);
   background: var(--bg-inset);
@@ -899,6 +899,7 @@
   flex-shrink: 0;
 }
 .dsh-recruiting-root .er-batch-job {
+  flex: 1 1 48px;
   min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -911,24 +912,43 @@
   flex-shrink: 0;
 }
 .dsh-recruiting-root .er-batch-scope-btn {
-  position: relative;
-  z-index: 1;
-  border: none;
-  background: transparent;
+  position: absolute;
+  right: 4px;
+  top: 50%;
+  transform: translateY(-50%);
+  z-index: 2;
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-elevated);
+  box-shadow: -10px 0 12px 2px var(--bg-elevated);
   font-size: 10.5px;
-  color: var(--text-muted);
+  color: var(--text-secondary);
   padding: 2px 6px;
   border-radius: 4px;
   white-space: nowrap;
   flex-shrink: 0;
-  opacity: 0.78;
-  transition: opacity 110ms ease, background-color 110ms ease, color 110ms ease;
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 110ms ease, background-color 110ms ease, color 110ms ease, border-color 110ms ease;
 }
 .dsh-recruiting-root .er-batch-group-header:hover .er-batch-scope-btn,
+.dsh-recruiting-root .er-batch-group-header:focus-within .er-batch-scope-btn,
+.dsh-recruiting-root .er-batch-scope-btn.is-scoped,
 .dsh-recruiting-root .er-batch-scope-btn:focus-visible {
   opacity: 1;
+  pointer-events: auto;
+}
+.dsh-recruiting-root .er-batch-scope-btn.is-scoped {
+  position: relative;
+  right: auto;
+  top: auto;
+  transform: none;
+  box-shadow: none;
+  border-color: var(--accent-ai-border);
+  background: var(--accent-ai-soft);
+  color: var(--accent-ai);
 }
 .dsh-recruiting-root .er-batch-scope-btn:hover {
+  border-color: var(--accent-ai-border);
   background: var(--accent-ai-soft);
   color: var(--accent-ai);
 }
@@ -2823,16 +2843,11 @@
 
 .dsh-recruiting-root .er-account-filter-row {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 4px;
-  overflow-x: auto;
   min-height: 26px;
   padding: 1px 0 2px;
-  scrollbar-width: none;
-}
-
-.dsh-recruiting-root .er-account-filter-row::-webkit-scrollbar {
-  display: none;
 }
 
 .dsh-recruiting-root .er-acc-pill {

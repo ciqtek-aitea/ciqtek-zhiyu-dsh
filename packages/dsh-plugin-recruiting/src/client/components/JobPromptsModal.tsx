@@ -271,6 +271,11 @@ export function JobPromptsModal({
     )
   }, [historicalStandardsProp, items, disabledPlatformSet])
 
+  const activeJobsSectionCount = useMemo(
+    () => mergedJobs.filter((opt) => opt.jobStatus !== 'offline').length,
+    [mergedJobs]
+  )
+
   const activePlatformObservedAccountIds = useMemo(() => {
     const ids = new Set<string>()
     for (const j of mergedJobs) {
@@ -718,7 +723,7 @@ export function JobPromptsModal({
                     : 'text-text-secondary hover:text-text-primary'
                 }`}
               >
-                在招岗位
+                在招岗位 ({activeJobsSectionCount})
               </button>
               <button
                 type="button"

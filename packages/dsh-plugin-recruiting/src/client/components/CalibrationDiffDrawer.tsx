@@ -39,7 +39,9 @@ import type {
   PlatformKeywordsMap
 } from '../../shared/types.js'
 import {
-  isMultiAccountPlatform
+  formatPlatformAccountCompact,
+  isMultiAccountPlatform,
+  resolveEffectiveAccountDisplayName
 } from '../../shared/account-display.js'
 import {
   CALIBRATION_PLATFORMS,
@@ -1596,12 +1598,38 @@ export function CalibrationDiffDrawer({
                               onChange={(e) => setHistoryTargetJobKey(e.target.value)}
                               className="er-select-pill text-[11.5px]"
                             >
-                              {unifiedJobs.map((u) => (
-                                <option key={u.entryKey} value={u.entryKey}>
-                                  {u.jobTitle}
-                                  {u.hasPrompt ? '（已有条件）' : '（待配置）'}
-                                </option>
-                              ))}
+                              {unifiedJobs.map((u) => {
+                                const targetPlatform =
+                                  u.scopedPlatform ??
+                                  (u.platforms.length === 1 ? u.platforms[0] : null)
+                                const isTargetMulti = Boolean(
+                                  targetPlatform &&
+                                    (u.scopedPlatform ||
+                                      isMultiAccountPlatform(targetPlatform, configuredAccounts, [
+                                        u.accountId
+                                      ]))
+                                )
+                                const targetPrefix =
+                                  isTargetMulti && targetPlatform
+                                    ? `[${formatPlatformAccountCompact(
+                                        targetPlatform,
+                                        resolveEffectiveAccountDisplayName({
+                                          platform: targetPlatform,
+                                          accountId: u.accountId,
+                                          accountName: u.accountName,
+                                          accountLabel: u.accountLabel,
+                                          configuredAccounts
+                                        })
+                                      )}] `
+                                    : ''
+                                return (
+                                  <option key={u.entryKey} value={u.entryKey}>
+                                    {targetPrefix}
+                                    {u.jobTitle}
+                                    {u.hasPrompt ? '（已有条件）' : '（待配置）'}
+                                  </option>
+                                )
+                              })}
                             </select>
                             <button
                               type="button"

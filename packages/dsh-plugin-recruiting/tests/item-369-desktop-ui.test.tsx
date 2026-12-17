@@ -549,6 +549,9 @@ describe('Item #369 Desktop Multi-Account Calibration Studio UI (E-369-04 & E-36
     )
     expect(historicalDrawerHtml).toContain('data-testid="drawer-history-header-account-badge"')
     expect(historicalDrawerHtml).toContain('BOSS·副号2')
+    // P1-1: Historical bind-target dropdown disambiguates same-name active target jobs by platform·account
+    expect(historicalDrawerHtml).toContain('[BOSS·陈帆] 硬件工程师（已有条件）')
+    expect(historicalDrawerHtml).toContain('[BOSS·副号2] 硬件工程师（已有条件）')
 
     // Single-account mode hides account filter strip completely (0px)
     const singleDrawerHtml = renderToStaticMarkup(
@@ -673,6 +676,8 @@ describe('Item #369 Desktop Multi-Account Calibration Studio UI (E-369-04 & E-36
       'data-testid="modal-job-card-account-badge-boss:slot2:title:硬件工程师"'
     )
     expect(multiModalHtml).toContain('data-testid="modal-header-account-badge"')
+    // P2-2: Active section tab renders symmetric count badge
+    expect(multiModalHtml).toContain('在招岗位 (2)')
 
     const singleModalHtml = renderToStaticMarkup(
       createElement(JobPromptsModal, {
@@ -707,6 +712,10 @@ describe('Item #369 Desktop Multi-Account Calibration Studio UI (E-369-04 & E-36
     expect(css).toContain('var(--plat-liepin-fg)')
     expect(css).toContain('var(--plat-51job-fg)')
     expect(css).toContain('.er-account-filter-row')
+    // P1-2: Left-rail account filter uses clean flex-wrap instead of hidden horizontal clip
+    expect(css).toMatch(/\.er-account-filter-row\s*\{[^}]*flex-wrap:\s*wrap/)
+    // P0-1: Batch scope button reveals cleanly on hover/focus-within so 320px rail header never truncates (N)
+    expect(css).toContain('.er-batch-group-header:focus-within .er-batch-scope-btn')
     expect(css).toContain('.er-acc-empty-card')
   })
 

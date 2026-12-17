@@ -1659,7 +1659,7 @@ export function ReviewWorkbench({
                   className="er-select-pill er-select-pill-compact"
                 >
                   <option value="all">
-                    全部抓取批次 ({effectiveBatches.length} 批 · {totalUniqueCandidateCount} 人)
+                    全部批次 ({effectiveBatches.length}批·{totalUniqueCandidateCount}人)
                   </option>
                   {(() => {
                     const seenBatchOptionKeys = new Set<string>()
@@ -2470,6 +2470,9 @@ export function ReviewWorkbench({
                       const batchTimeLabel = formatBatchRelativeTime(
                         batch.updatedAt || batch.createdAt
                       )
+                      const compactBatchTimeLabel = batchTimeLabel.startsWith('今天 ')
+                        ? batchTimeLabel.slice(3)
+                        : batchTimeLabel
                       const batchJobLabel = batch.jobTitle?.trim() || '在线简历抓取'
                       const isScopedToThisBatch = effectiveBatchScope === batch.batchId
 
@@ -2481,7 +2484,7 @@ export function ReviewWorkbench({
                         data-batch-status={isRunning ? 'running' : 'completed'}
                         data-testid={`batch-group-${batch.batchNumber}`}
                       >
-                        <div className={`er-batch-group-header ${isRunning ? 'is-running' : ''}`}>
+                        <div className={`er-batch-group-header ${isRunning ? 'is-running' : ''} ${isScopedToThisBatch ? 'is-scoped' : ''}`}>
                           <button
                             type="button"
                             className="er-batch-header-toggle"
@@ -2514,9 +2517,9 @@ export function ReviewWorkbench({
                             ) : (
                               <>
                                 {batch.isLatest && <span className="er-batch-latest">最新</span>}
-                                {batchTimeLabel && (
+                                {compactBatchTimeLabel && (
                                   <span className="er-batch-time tabular-nums">
-                                    {batchTimeLabel}
+                                    {compactBatchTimeLabel}
                                   </span>
                                 )}
                               </>
@@ -2550,7 +2553,7 @@ export function ReviewWorkbench({
 
                           <button
                             type="button"
-                            className="er-batch-scope-btn shrink-0 whitespace-nowrap"
+                            className={`er-batch-scope-btn shrink-0 whitespace-nowrap ${isScopedToThisBatch ? 'is-scoped' : ''}`}
                             onClick={(e) => {
                               e.stopPropagation()
                               handleBatchScopeChange(isScopedToThisBatch ? 'all' : batch.batchId)
