@@ -351,7 +351,7 @@ function ManagedWebviewLayer({
           }
           const targetUrl = tab.isPrimary ? resolveInitialUrlRef.current() : tab.initialUrl
           if (targetUrl && webview.loadURL) {
-            void webview.loadURL(targetUrl)
+            void Promise.resolve(webview.loadURL(targetUrl)).catch(() => undefined)
           }
         }
 
@@ -690,7 +690,7 @@ export function MultiPageWebviewStack({
       const fallbackRt = runtimesRef.current.get('primary')
       const targetWebview = activeRt?.webview ?? fallbackRt?.webview
       if (targetWebview?.loadURL) {
-        void targetWebview.loadURL(url)
+        void Promise.resolve(targetWebview.loadURL(url)).catch(() => undefined)
       }
       return
     }
@@ -873,7 +873,7 @@ export function MultiPageWebviewStack({
         }
         const primaryRt = runtimesRef.current.get('primary')
         if (primaryRt?.ready && primaryRt.webview?.loadURL) {
-          void primaryRt.webview.loadURL(url)
+          void Promise.resolve(primaryRt.webview.loadURL(url)).catch(() => undefined)
         }
       },
       getPrimaryWebview: () => runtimesRef.current.get('primary')?.webview ?? null,

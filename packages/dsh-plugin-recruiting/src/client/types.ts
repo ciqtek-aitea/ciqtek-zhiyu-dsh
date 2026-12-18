@@ -663,15 +663,18 @@ export function parseBeisenPhoneUpdateSsePayload(
   }
 }
 
+export const DEFAULT_API_FETCH_TIMEOUT_MS = 25_000
+export const LONG_API_FETCH_TIMEOUT_MS = 120_000
 export const LIVE_JOBS_SYNC_FETCH_TIMEOUT_MS = 180_000
 
 async function fetchJsonEnvelope<T>(
   fetchImpl: typeof globalThis.fetch,
   url: string,
   init?: RequestInit,
-  options?: { timeoutMs?: number; timeoutMessage?: string }
+  options?: { timeoutMs?: number; timeoutMessage?: string; timeoutCode?: string }
 ): Promise<T> {
-  const timeoutMs = options?.timeoutMs
+  const timeoutMs =
+    options?.timeoutMs !== undefined ? options.timeoutMs : DEFAULT_API_FETCH_TIMEOUT_MS
   let timeoutId: ReturnType<typeof setTimeout> | null = null
   let timedOut = false
   let controller: AbortController | null = null
@@ -697,6 +700,17 @@ async function fetchJsonEnvelope<T>(
   }
 
   let res: Response
+  let payload: {
+    ok?: boolean
+    data?: T
+    error?: {
+      code?: string
+      message?: string
+      exitCode?: number
+      remediation?: string | null
+      details?: Record<string, unknown>
+    }
+  }
   try {
     res = await fetchImpl(url, {
       ...init,
@@ -707,12 +721,14 @@ async function fetchJsonEnvelope<T>(
         ...(init?.headers ?? {})
       }
     })
+    payload = (await res.json()) as typeof payload
   } catch (err) {
     if (timedOut) {
       const timeoutErr = new Error(
-        options?.timeoutMessage || '同步在招职位请求超时，已自动刷新本地已同步的岗位列表。'
+        options?.timeoutMessage ||
+          '请求本地招聘服务超时（可能正在处理耗时任务或服务无响应），请点击重试。'
       ) as Error & { code?: string }
-      timeoutErr.code = 'LIVE_SYNC_TIMEOUT'
+      timeoutErr.code = options?.timeoutCode || 'REQUEST_TIMEOUT'
       throw timeoutErr
     }
     throw err
@@ -722,18 +738,6 @@ async function fetchJsonEnvelope<T>(
       externalSignal.removeEventListener('abort', onExternalAbort)
     }
     externalSignal = null
-  }
-
-  const payload = (await res.json()) as {
-    ok?: boolean
-    data?: T
-    error?: {
-      code?: string
-      message?: string
-      exitCode?: number
-      remediation?: string | null
-      details?: Record<string, unknown>
-    }
   }
   if (!res.ok || payload.ok === false) {
     const err = new Error(payload.error?.message || `HTTP ${res.status}`) as Error & {
@@ -756,20 +760,27 @@ async function fetchJsonEnvelope<T>(
 export function createFetchRecruitingApiClient(
   baseUrl = '',
   fetchImpl: typeof globalThis.fetch = globalThis.fetch.bind(globalThis),
-  options: { liveSyncTimeoutMs?: number } = {}
+  options: { liveSyncTimeoutMs?: number; defaultTimeoutMs?: number } = {}
 ): RecruitingApiClient {
   const prefix = baseUrl.replace(/\/+$/, '')
   const liveSyncTimeoutMs = options.liveSyncTimeoutMs ?? LIVE_JOBS_SYNC_FETCH_TIMEOUT_MS
+  const defaultTimeoutMs = options.defaultTimeoutMs ?? DEFAULT_API_FETCH_TIMEOUT_MS
+  const longTimeoutMs = Math.max(defaultTimeoutMs, LONG_API_FETCH_TIMEOUT_MS)
+  const callApi = <T>(
+    url: string,
+    init?: RequestInit,
+    reqOptions?: { timeoutMs?: number; timeoutMessage?: string; timeoutCode?: string }
+  ) =>
+    fetchJsonEnvelope<T>(fetchImpl, url, init, {
+      timeoutMs: defaultTimeoutMs,
+      ...reqOptions
+    })
 
   return {
-    getHealth: () => fetchJsonEnvelope<DiagnosticReport>(fetchImpl, `${prefix}/api/recruiting/health`),
-    getChannels: () =>
-      fetchJsonEnvelope<RecruitingChannelsResponse>(fetchImpl, `${prefix}/api/recruiting/channels`),
+    getHealth: () => callApi<DiagnosticReport>(`${prefix}/api/recruiting/health`),
+    getChannels: () => callApi<RecruitingChannelsResponse>(`${prefix}/api/recruiting/channels`),
     listChannelAccounts: () =>
-      fetchJsonEnvelope<ChannelAccountsListResponse>(
-        fetchImpl,
-        `${prefix}/api/recruiting/channels/accounts`
-      ),
+      callApi<ChannelAccountsListResponse>(`${prefix}/api/recruiting/channels/accounts`),
     createChannelAccount: async (platform, payload = {}) => {
       const res = await fetchImpl(
         `${prefix}/api/recruiting/channels/${encodeURIComponent(platform)}/accounts`,
@@ -976,19 +987,12 @@ export function createFetchRecruitingApiClient(
       return data.reviewers
     },
     listRounds: async () => {
-      const data = await fetchJsonEnvelope<{ rounds: RoundSummary[] }>(
-        fetchImpl,
-        `${prefix}/api/recruiting/rounds`
-      )
+      const data = await callApi<{ rounds: RoundSummary[] }>(`${prefix}/api/recruiting/rounds`)
       return data.rounds
     },
-    listBatches: () =>
-      fetchJsonEnvelope<CaptureBatchListResponse>(fetchImpl, `${prefix}/api/recruiting/batches`),
+    listBatches: () => callApi<CaptureBatchListResponse>(`${prefix}/api/recruiting/batches`),
     getRound: (roundId) =>
-      fetchJsonEnvelope<ReviewRoundFile>(
-        fetchImpl,
-        `${prefix}/api/recruiting/rounds/${encodeURIComponent(roundId)}`
-      ),
+      callApi<ReviewRoundFile>(`${prefix}/api/recruiting/rounds/${encodeURIComponent(roundId)}`),
     updateCandidate: (roundId, uid, patch) =>
       fetchJsonEnvelope<ReviewRoundFile>(
         fetchImpl,
@@ -1008,23 +1012,27 @@ export function createFetchRecruitingApiClient(
         }
       ),
     pushZhiyuBatch: (params) =>
-      fetchJsonEnvelope<PushBatchResponse>(fetchImpl, `${prefix}/api/recruiting/zhiyu/push`, {
-        method: 'POST',
-        body: JSON.stringify(params)
-      }),
+      callApi<PushBatchResponse>(
+        `${prefix}/api/recruiting/zhiyu/push`,
+        {
+          method: 'POST',
+          body: JSON.stringify(params)
+        },
+        { timeoutMs: longTimeoutMs }
+      ),
     reconcileZhiyuTransaction: (requestId) =>
-      fetchJsonEnvelope<ReconcileResponse>(fetchImpl, `${prefix}/api/recruiting/zhiyu/reconcile`, {
+      callApi<ReconcileResponse>(`${prefix}/api/recruiting/zhiyu/reconcile`, {
         method: 'POST',
         body: JSON.stringify({ requestId })
       }),
     syncZhiyuResults: (payload = {}) =>
-      fetchJsonEnvelope<ZhiyuSyncResultsResponse>(
-        fetchImpl,
+      callApi<ZhiyuSyncResultsResponse>(
         `${prefix}/api/recruiting/zhiyu/sync-results`,
         {
           method: 'POST',
           body: JSON.stringify(payload)
-        }
+        },
+        { timeoutMs: longTimeoutMs }
       ),
     getZhiyuResultsSummary: (params = {}) => {
       const qs = new URLSearchParams()
@@ -1051,16 +1059,19 @@ export function createFetchRecruitingApiClient(
       }
       if (params.sync) qs.set('sync', '1')
       const suffix = qs.toString() ? `?${qs.toString()}` : ''
-      return fetchJsonEnvelope<TalentPoolListResponse>(
-        fetchImpl,
-        `${prefix}/api/recruiting/talent-pool${suffix}`
-      )
+      return callApi<TalentPoolListResponse>(`${prefix}/api/recruiting/talent-pool${suffix}`, undefined, {
+        timeoutMs: params.sync ? longTimeoutMs : defaultTimeoutMs
+      })
     },
     syncTalentPool: () =>
-      fetchJsonEnvelope<TalentPoolSyncResult>(fetchImpl, `${prefix}/api/recruiting/talent-pool/sync`, {
-        method: 'POST',
-        body: '{}'
-      }),
+      callApi<TalentPoolSyncResult>(
+        `${prefix}/api/recruiting/talent-pool/sync`,
+        {
+          method: 'POST',
+          body: '{}'
+        },
+        { timeoutMs: longTimeoutMs }
+      ),
     getTalentPoolCandidate: (uid, options) => {
       const qs = new URLSearchParams()
       if (options?.platform) qs.set('platform', options.platform)
@@ -1068,8 +1079,7 @@ export function createFetchRecruitingApiClient(
         qs.set('accountId', options.accountId.trim())
       }
       const suffix = qs.toString() ? `?${qs.toString()}` : ''
-      return fetchJsonEnvelope<TalentPoolCandidateDetail>(
-        fetchImpl,
+      return callApi<TalentPoolCandidateDetail>(
         `${prefix}/api/recruiting/talent-pool/${encodeURIComponent(uid)}${suffix}`
       )
     },
@@ -1092,17 +1102,17 @@ export function createFetchRecruitingApiClient(
       return `${prefix}/api/recruiting/talent-pool/${encodeURIComponent(uid)}/online-export${suffix}`
     },
     exportTalentPoolOnlineResume: (uid, options = {}) =>
-      fetchJsonEnvelope<{
+      callApi<{
         uid: string
         onlineResumeExport: TalentPoolOnlineResumeExport
         onlineExportContactUrls?: string[]
       }>(
-        fetchImpl,
         `${prefix}/api/recruiting/talent-pool/${encodeURIComponent(uid)}/export-online-resume`,
         {
           method: 'POST',
           body: JSON.stringify(options.format ? { format: options.format } : {})
-        }
+        },
+        { timeoutMs: longTimeoutMs }
       ),
     listJobPrompts: (params = {}) => {
       const qs = new URLSearchParams()
@@ -1112,21 +1122,20 @@ export function createFetchRecruitingApiClient(
       if (params.jobTitle && params.jobTitle.trim()) qs.set('jobTitle', params.jobTitle.trim())
       if (params.syncLive) qs.set('syncLive', '1')
       const suffix = qs.toString() ? `?${qs.toString()}` : ''
-      return fetchJsonEnvelope<JobPromptListResponse>(
-        fetchImpl,
+      return callApi<JobPromptListResponse>(
         `${prefix}/api/recruiting/job-prompts${suffix}`,
         undefined,
         params.syncLive
           ? {
               timeoutMs: liveSyncTimeoutMs,
+              timeoutCode: 'LIVE_SYNC_TIMEOUT',
               timeoutMessage: '同步在招职位请求超时，已自动刷新本地已同步的岗位列表。'
             }
           : undefined
       )
     },
     syncJobPromptJobs: (platform = 'all', accountId) =>
-      fetchJsonEnvelope<JobPromptListResponse>(
-        fetchImpl,
+      callApi<JobPromptListResponse>(
         `${prefix}/api/recruiting/job-prompts/sync-jobs`,
         {
           method: 'POST',
@@ -1137,6 +1146,7 @@ export function createFetchRecruitingApiClient(
         },
         {
           timeoutMs: liveSyncTimeoutMs,
+          timeoutCode: 'LIVE_SYNC_TIMEOUT',
           timeoutMessage: '同步在招职位请求超时，已自动刷新本地已同步的岗位列表。'
         }
       ),
@@ -1167,22 +1177,22 @@ export function createFetchRecruitingApiClient(
         }
       ),
     generateJobPrompt: (payload) =>
-      fetchJsonEnvelope<JobPromptGenerateResponse>(
-        fetchImpl,
+      callApi<JobPromptGenerateResponse>(
         `${prefix}/api/recruiting/job-prompts/generate`,
         {
           method: 'POST',
           body: JSON.stringify(payload)
-        }
+        },
+        { timeoutMs: longTimeoutMs }
       ),
     calibrateJobPrompt: (payload) =>
-      fetchJsonEnvelope<JobPromptCalibrateResponse>(
-        fetchImpl,
+      callApi<JobPromptCalibrateResponse>(
         `${prefix}/api/recruiting/job-prompts/calibrate`,
         {
           method: 'POST',
           body: JSON.stringify(payload)
-        }
+        },
+        { timeoutMs: longTimeoutMs }
       ),
     rollbackJobPrompt: (jobKey, version) =>
       fetchJsonEnvelope<{ item: JobPromptRecord }>(
@@ -1196,10 +1206,14 @@ export function createFetchRecruitingApiClient(
     getCliStatus: () =>
       fetchJsonEnvelope<CliStatusView>(fetchImpl, `${prefix}/api/recruiting/cli/status`),
     updateCli: (payload = {}) =>
-      fetchJsonEnvelope<CliUpdateResultView>(fetchImpl, `${prefix}/api/recruiting/cli/update`, {
-        method: 'POST',
-        body: JSON.stringify(payload)
-      }),
+      callApi<CliUpdateResultView>(
+        `${prefix}/api/recruiting/cli/update`,
+        {
+          method: 'POST',
+          body: JSON.stringify(payload)
+        },
+        { timeoutMs: liveSyncTimeoutMs }
+      ),
     getPreferences: () =>
       fetchJsonEnvelope<RecruitingPreferencesView>(
         fetchImpl,
@@ -1220,8 +1234,7 @@ export function createFetchRecruitingApiClient(
         }
       ),
     getCommissionStatus: (verify = true, options?: { force?: boolean }) =>
-      fetchJsonEnvelope<CommissionStatusResponse>(
-        fetchImpl,
+      callApi<CommissionStatusResponse>(
         `${prefix}/api/recruiting/commission/status?verify=${verify ? '1' : '0'}${options?.force ? '&force=1' : ''}`
       ),
     startCommissionAuth: (opts = {}) =>
@@ -1264,10 +1277,10 @@ export function createFetchRecruitingApiClient(
         { method: 'POST', body: JSON.stringify({}) }
       ),
     updateCommissionSkill: () =>
-      fetchJsonEnvelope<CommissionSkillUpdateResult>(
-        fetchImpl,
+      callApi<CommissionSkillUpdateResult>(
         `${prefix}/api/recruiting/commission/skill/update`,
-        { method: 'POST', body: JSON.stringify({}) }
+        { method: 'POST', body: JSON.stringify({}) },
+        { timeoutMs: longTimeoutMs }
       ),
     ensureCommissionBot: (opts = {}) =>
       fetchJsonEnvelope<CommissionBotEnsureResult>(
@@ -1442,13 +1455,13 @@ export function createFetchRecruitingApiClient(
         }
       ),
     reportIncident: (payload = {}) =>
-      fetchJsonEnvelope<IncidentReportResponse>(
-        fetchImpl,
+      callApi<IncidentReportResponse>(
         `${prefix}/api/recruiting/incidents/report`,
         {
           method: 'POST',
           body: JSON.stringify(payload)
-        }
+        },
+        { timeoutMs: longTimeoutMs }
       ),
     getActiveBlockers: () =>
       fetchJsonEnvelope<{ items: BlockerAlertItem[] }>(

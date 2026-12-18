@@ -128,6 +128,7 @@ export function CommissionPlatformTab({
     sharedCommissionAuth.latestStatus ?? initialStatus
   )
   const [loadingStatus, setLoadingStatus] = useState(false)
+  const [statusError, setStatusError] = useState<string | null>(null)
   const [deviceState, setDeviceState] = useState<SharedCommissionAuthState>(sharedCommissionAuth)
 
   const stackHandleRef = useRef<MultiPageWebviewHandle | null>(null)
@@ -164,9 +165,14 @@ export function CommissionPlatformTab({
           force ? { force: true } : undefined
         )
         setStatus(next)
+        setStatusError(null)
         onStatusChangedRef.current?.(next)
-      } catch {
-        // Non-fatal in preview or offline mode
+      } catch (err) {
+        setStatusError(
+          err instanceof Error && err.message.trim()
+            ? err.message.trim()
+            : '检测销售提成中台状态失败，请点击刷新重试'
+        )
       } finally {
         setLoadingStatus(false)
       }
@@ -419,7 +425,7 @@ export function CommissionPlatformTab({
                 <span className="hidden opacity-85 lg:inline">· 长期有效</span>
               ) : null}
             </span>
-          ) : status?.keychainGuard?.blocked || platform?.state === 'error' ? (
+          ) : status?.keychainGuard?.blocked || platform?.state === 'error' || Boolean(statusError) ? (
             <button
               type="button"
               data-testid="commission-auth-badge"
@@ -427,6 +433,7 @@ export function CommissionPlatformTab({
               disabled={loadingStatus}
               className="inline-flex items-center gap-1 rounded bg-status-warning-bg px-1.5 py-0.5 text-[10.5px] font-medium whitespace-nowrap text-status-warning hover:opacity-90 disabled:opacity-60"
               title={
+                statusError ??
                 platform?.message ??
                 '系统钥匙串未解锁或已拒绝读取，点击重新检测'
               }

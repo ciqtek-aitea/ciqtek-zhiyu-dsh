@@ -193,10 +193,14 @@ export function RecruitingReviewTab({
   const [demoRound, setDemoRound] = useState<ReviewRoundFile | null>(null)
   const [demoBatches, setDemoBatches] = useState<CaptureBatchView[] | null>(null)
   const [loading, setLoading] = useState(false)
+  const [loadError, setLoadError] = useState<string | null>(null)
   const [syncing, setSyncing] = useState(false)
   const [syncMessage, setSyncMessage] = useState<string | null>(null)
   const [selectedUids, setSelectedUids] = useState<Set<string>>(new Set())
   const lastRefreshAtRef = useRef<number>(0)
+  const refreshSeqRef = useRef<number>(0)
+  const hasLoadedCandidatesRef = useRef<boolean>(false)
+  hasLoadedCandidatesRef.current = candidates.length > 0
 
   // Full-text backend search match augmentation (hits deep keywords in 100% original-resume.json)
   const [searchQuery, setSearchQuery] = useState('')
@@ -292,19 +296,25 @@ export function RecruitingReviewTab({
   const refreshUnifiedCandidates = useCallback(
     async (options?: { silent?: boolean }) => {
       const silent = options?.silent === true
-      if (!silent) setLoading(true)
+      const seq = refreshSeqRef.current + 1
+      refreshSeqRef.current = seq
+      if (!silent) {
+        setLoading(true)
+        setLoadError(null)
+      }
       lastRefreshAtRef.current = Date.now()
       try {
-        const roundsPromise = apiClient.listRounds().catch(() => [] as RoundSummary[])
         const batchesPromise = apiClient.listBatches
           ? apiClient.listBatches().catch(() => null)
           : Promise.resolve(null)
         if (apiClient.listTalentPool) {
+          const roundsPromise = apiClient.listRounds().catch(() => [] as RoundSummary[])
           const [poolRes, roundList, batchRes] = await Promise.all([
             apiClient.listTalentPool(),
             roundsPromise,
             batchesPromise
           ])
+          if (seq !== refreshSeqRef.current) return
           const mapped = poolRes.items.map(mapTalentEntryToUnifiedCandidate)
           setCandidates(mapped)
           setRounds(roundList)
@@ -316,19 +326,23 @@ export function RecruitingReviewTab({
           if (batchRes?.zhiyuDegradedError !== undefined) {
             setZhiyuDegradedError(batchRes.zhiyuDegradedError ?? null)
           }
+          setLoadError(null)
           return
         }
         // Graceful fallback for legacy mock clients without listTalentPool
-        const [roundList, batchRes] = await Promise.all([roundsPromise, batchesPromise])
+        const [roundList, batchRes] = await Promise.all([apiClient.listRounds(), batchesPromise])
+        if (seq !== refreshSeqRef.current) return
         setRounds(roundList)
         if (roundList.length === 0) {
           setCandidates([])
           setBatches(batchRes ? batchRes.batches : [])
+          setLoadError(null)
           return
         }
         const loadedRounds = await Promise.all(
           roundList.map((r) => apiClient.getRound(r.roundId).catch(() => null))
         )
+        if (seq !== refreshSeqRef.current) return
         const merged = new Map<string, ReviewCandidate>()
         for (const r of loadedRounds) {
           if (!r) continue
@@ -341,10 +355,20 @@ export function RecruitingReviewTab({
         const mergedList = [...merged.values()]
         setCandidates(mergedList)
         setBatches(batchRes ? batchRes.batches : buildFallbackCaptureBatches(mergedList))
-      } catch {
-        // Non-fatal if host is offline during preview
+        setLoadError(null)
+      } catch (err) {
+        if (seq !== refreshSeqRef.current) return
+        const message =
+          err instanceof Error && err.message.trim()
+            ? err.message.trim()
+            : '加载招聘审阅台数据失败，请检查本地服务状态后重试。'
+        if (!silent || !hasLoadedCandidatesRef.current) {
+          setLoadError(message)
+        }
       } finally {
-        if (!silent) setLoading(false)
+        if (seq === refreshSeqRef.current) {
+          setLoading(false)
+        }
       }
     },
     [apiClient]
@@ -1723,6 +1747,8 @@ export function RecruitingReviewTab({
           onSelectCandidateEntry={handleSelectCandidateEntry}
           isDemoMode={Boolean(demoRound)}
           loading={loading}
+          loadError={demoRound ? null : loadError}
+          onRetryLoad={() => void refreshUnifiedCandidates()}
           fullTextMatchedUids={fullTextMatchedUids}
           onSearchQueryChange={setSearchQuery}
           selectedUids={selectedUids}

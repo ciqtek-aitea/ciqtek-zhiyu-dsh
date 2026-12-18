@@ -134,6 +134,8 @@ export interface ReviewWorkbenchProps {
   onFocusChannelSlot?: (platform: PlatformId, accountId?: string) => void
   isDemoMode?: boolean
   loading?: boolean
+  loadError?: string | null
+  onRetryLoad?: () => void
   fullTextMatchedUids?: ReadonlySet<string> | null
   onSearchQueryChange?: (query: string) => void
   selectedUids: Set<string>
@@ -335,6 +337,8 @@ export function ReviewWorkbench({
   onFocusChannelSlot,
   isDemoMode,
   loading = false,
+  loadError = null,
+  onRetryLoad,
   fullTextMatchedUids = null,
   onSearchQueryChange,
   selectedUids,
@@ -1964,83 +1968,165 @@ export function ReviewWorkbench({
           </div>
         )}
 
+        {/* Non-blocking refresh failure banner when existing candidates are already loaded */}
+        {effectiveBatches.length > 0 && loadError && !loading && (
+          <div
+            role="alert"
+            data-testid="workbench-refresh-error-banner"
+            className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-status-danger-border bg-status-danger-bg px-4 py-2 text-[12px] text-status-danger"
+          >
+            <span className="inline-flex min-w-0 items-center gap-1.5">
+              <AlertCircle className="h-3.5 w-3.5 shrink-0" />
+              <span className="truncate">刷新审阅台数据失败：{loadError}</span>
+            </span>
+            {onRetryLoad && (
+              <button
+                type="button"
+                data-testid="workbench-retry-refresh-btn"
+                onClick={onRetryLoad}
+                className="er-btn er-btn-sm er-btn-outline shrink-0"
+              >
+                <RefreshCw className="h-3 w-3" />
+                <span>重新加载</span>
+              </button>
+            )}
+          </div>
+        )}
+
         {/* =================================================================
-            2. Empty State OR Master-Detail Editorial Reading Desk
+            2. Empty State / Load Error State OR Master-Detail Editorial Reading Desk
             ================================================================= */}
         {effectiveBatches.length === 0 ? (
           <div className="er-empty-stage">
-            <div className="er-empty-card">
-              <div className="er-empty-icon">
-                {loading ? (
-                  <Loader2 className="h-5 w-5 animate-spin" />
-                ) : (
-                  <Sparkles className="h-5 w-5" />
-                )}
-              </div>
-              <h2 className="mb-2 text-[16px] font-semibold text-text-primary">
-                {loading ? '正在加载招聘审阅台数据…' : '当前私有工作区暂无已评审候选人'}
-              </h2>
-              <p className="text-[12.5px] leading-relaxed text-text-secondary">
-                AI 寻聘助手在 DeepSeek Harness 主对话区完成跨平台读简历与初筛后，
-                所有候选人及 100% 原始简历留痕将汇聚于此，点击即可直接进入纸面阅卷。
-              </p>
-              <div className="er-starter-grid">
-                <button
-                  type="button"
-                  onClick={onStartQuickSourcing}
-                  className="er-starter-btn"
+            {!loading && loadError ? (
+              <div className="er-empty-card" role="alert" data-testid="workbench-load-error">
+                <div
+                  className="er-empty-icon"
+                  style={{
+                    color: 'var(--status-danger, #ef4444)',
+                    borderColor: 'var(--status-danger-border, rgba(239, 68, 68, 0.35))',
+                    background: 'var(--status-danger-bg, rgba(239, 68, 68, 0.1))'
+                  }}
                 >
-                  <strong className="mb-0.5 block text-[12.5px] font-semibold text-text-primary">
-                    前往 AI 对话区发起寻聘
-                  </strong>
-                  <span className="block text-[11.5px] leading-snug text-text-muted">
-                    在主对话中指定岗位与平台，自动读简历全文并初筛打分
-                  </span>
-                </button>
-                {(onOpenJobPrompts || onOpenJobPromptForJob) && (
-                  <button
-                    type="button"
-                    onClick={() => openJobPromptsForTarget(null, fallbackPlatform)}
-                    className="er-starter-btn"
-                  >
-                    <strong className="mb-0.5 block text-[12.5px] font-semibold text-text-primary">
-                      先配置岗位筛选提示词
-                    </strong>
-                    <span className="block text-[11.5px] leading-snug text-text-muted">
-                      同步四平台在招职位，用 AI 帮写或润色精准评分口径
-                    </span>
-                  </button>
-                )}
-                {onSyncTalentPool && (
-                  <button
-                    type="button"
-                    onClick={onSyncTalentPool}
-                    className="er-starter-btn"
-                  >
-                    <strong className="mb-0.5 block text-[12.5px] font-semibold text-text-primary">
-                      同步本地账本原始简历
-                    </strong>
-                    <span className="block text-[11.5px] leading-snug text-text-muted">
-                      零网络扫描本地留痕目录，立即汇总已有历史候选人
-                    </span>
-                  </button>
-                )}
-                {onLoadDemoRound && (
-                  <button
-                    type="button"
-                    onClick={onLoadDemoRound}
-                    className="er-starter-btn"
-                  >
-                    <strong className="mb-0.5 block text-[12.5px] font-semibold text-text-primary">
-                      加载本地演示轮次（演练）
-                    </strong>
-                    <span className="block text-[11.5px] leading-snug text-text-muted">
-                      预览 PDF 原件、在线简历纸面排版与策略 2 门禁交互
-                    </span>
-                  </button>
-                )}
+                  <AlertCircle className="h-5 w-5" />
+                </div>
+                <h2 className="mb-2 text-[16px] font-semibold text-text-primary">
+                  加载招聘审阅台数据失败
+                </h2>
+                <p
+                  className="mb-4 text-[12.5px] leading-relaxed text-text-secondary"
+                  data-testid="workbench-load-error-message"
+                >
+                  {loadError}
+                </p>
+                <div className="flex flex-wrap items-center justify-center gap-2">
+                  {onRetryLoad && (
+                    <button
+                      type="button"
+                      data-testid="workbench-retry-load-btn"
+                      onClick={onRetryLoad}
+                      className="er-btn er-btn-primary"
+                    >
+                      <RefreshCw className="h-3.5 w-3.5" />
+                      <span>重新加载数据</span>
+                    </button>
+                  )}
+                  {onToggleDiag && (
+                    <button
+                      type="button"
+                      data-testid="workbench-error-diag-btn"
+                      onClick={onToggleDiag}
+                      className="er-btn er-btn-outline"
+                    >
+                      <Activity className="h-3.5 w-3.5" />
+                      <span>查看系统诊断</span>
+                    </button>
+                  )}
+                  {onLoadDemoRound && (
+                    <button
+                      type="button"
+                      onClick={onLoadDemoRound}
+                      className="er-btn er-btn-outline"
+                    >
+                      <span>加载本地演示轮次</span>
+                    </button>
+                  )}
+                </div>
               </div>
-            </div>
+            ) : (
+              <div className="er-empty-card">
+                <div className="er-empty-icon">
+                  {loading ? (
+                    <Loader2 className="h-5 w-5 animate-spin" />
+                  ) : (
+                    <Sparkles className="h-5 w-5" />
+                  )}
+                </div>
+                <h2 className="mb-2 text-[16px] font-semibold text-text-primary">
+                  {loading ? '正在加载招聘审阅台数据…' : '当前私有工作区暂无已评审候选人'}
+                </h2>
+                <p className="text-[12.5px] leading-relaxed text-text-secondary">
+                  AI 寻聘助手在 DeepSeek Harness 主对话区完成跨平台读简历与初筛后，
+                  所有候选人及 100% 原始简历留痕将汇聚于此，点击即可直接进入纸面阅卷。
+                </p>
+                <div className="er-starter-grid">
+                  <button
+                    type="button"
+                    onClick={onStartQuickSourcing}
+                    className="er-starter-btn"
+                  >
+                    <strong className="mb-0.5 block text-[12.5px] font-semibold text-text-primary">
+                      前往 AI 对话区发起寻聘
+                    </strong>
+                    <span className="block text-[11.5px] leading-snug text-text-muted">
+                      在主对话中指定岗位与平台，自动读简历全文并初筛打分
+                    </span>
+                  </button>
+                  {(onOpenJobPrompts || onOpenJobPromptForJob) && (
+                    <button
+                      type="button"
+                      onClick={() => openJobPromptsForTarget(null, fallbackPlatform)}
+                      className="er-starter-btn"
+                    >
+                      <strong className="mb-0.5 block text-[12.5px] font-semibold text-text-primary">
+                        先配置岗位筛选提示词
+                      </strong>
+                      <span className="block text-[11.5px] leading-snug text-text-muted">
+                        同步四平台在招职位，用 AI 帮写或润色精准评分口径
+                      </span>
+                    </button>
+                  )}
+                  {onSyncTalentPool && (
+                    <button
+                      type="button"
+                      onClick={onSyncTalentPool}
+                      className="er-starter-btn"
+                    >
+                      <strong className="mb-0.5 block text-[12.5px] font-semibold text-text-primary">
+                        同步本地账本原始简历
+                      </strong>
+                      <span className="block text-[11.5px] leading-snug text-text-muted">
+                        零网络扫描本地留痕目录，立即汇总已有历史候选人
+                      </span>
+                    </button>
+                  )}
+                  {onLoadDemoRound && (
+                    <button
+                      type="button"
+                      onClick={onLoadDemoRound}
+                      className="er-starter-btn"
+                    >
+                      <strong className="mb-0.5 block text-[12.5px] font-semibold text-text-primary">
+                        加载本地演示轮次（演练）
+                      </strong>
+                      <span className="block text-[11.5px] leading-snug text-text-muted">
+                        预览 PDF 原件、在线简历纸面排版与策略 2 门禁交互
+                      </span>
+                    </button>
+                  )}
+                </div>
+              </div>
+            )}
           </div>
         ) : (
           <div className="er-workspace">

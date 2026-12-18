@@ -20,6 +20,20 @@ export interface ExtractedAttachmentTextResult {
 const MAX_READ_BYTES = 16 * 1024 * 1024
 const SUBPROCESS_TIMEOUT_MS = 5_000
 const SUBPROCESS_MAX_BUFFER = 4 * 1024 * 1024
+const MAX_DOCX_CD_ENTRIES = 4_096
+const MAX_DOCX_XML_INFLATED_BYTES = 16 * 1024 * 1024
+const MAX_PDF_STREAMS = 96
+const MAX_PDF_STREAM_RAW_BYTES = 2 * 1024 * 1024
+const MAX_PDF_STREAM_INFLATED_BYTES = 2 * 1024 * 1024
+const MAX_PDF_TOTAL_INFLATED_BYTES = 8 * 1024 * 1024
+const MAX_PDF_DIRECT_SCAN_BYTES = 2 * 1024 * 1024
+const MAX_PDF_LITERAL_CHARS = 16 * 1024
+const MAX_PDF_ARRAY_BYTES = 64 * 1024
+const MAX_PDF_EXTRACTED_CHARS = 256 * 1024
+const PDF_STREAM_TOKEN = Buffer.from('stream')
+const PDF_ENDSTREAM_TOKEN = Buffer.from('endstream')
+const PDF_TJ_LOWER_TOKEN = Buffer.from('Tj')
+const PDF_TJ_UPPER_TOKEN = Buffer.from('TJ')
 
 export function detectLocalAttachmentKind(
   filename?: string | null,
@@ -57,6 +71,15 @@ function normalizeExtractedText(raw: string): string {
     .trim()
 }
 
+function safeFromCodePoint(cp: number, fallback: string): string {
+  if (!Number.isInteger(cp) || cp < 0 || cp > 0x10ffff) return fallback
+  try {
+    return String.fromCodePoint(cp)
+  } catch {
+    return fallback
+  }
+}
+
 function decodeXmlEntities(xml: string): string {
   return xml
     .replace(/&amp;/g, '&')
@@ -64,10 +87,70 @@ function decodeXmlEntities(xml: string): string {
     .replace(/&gt;/g, '>')
     .replace(/&quot;/g, '"')
     .replace(/&apos;/g, "'")
-    .replace(/&#x([0-9a-fA-F]+);/g, (_, hex: string) =>
-      String.fromCodePoint(parseInt(hex, 16))
+    .replace(/&#x([0-9a-fA-F]{1,8});/g, (full, hex: string) =>
+      safeFromCodePoint(parseInt(hex, 16), full)
     )
-    .replace(/&#(\d+);/g, (_, dec: string) => String.fromCodePoint(Number(dec)))
+    .replace(/&#(\d{1,8});/g, (full, dec: string) => safeFromCodePoint(Number(dec), full))
+}
+
+/**
+ * Strictly O(N) linear tag stripper immune to O(N^2) regex backtracking on malformed `<` runs.
+ */
+function stripTagsLinear(input: string, replacement: string): string {
+  const firstOpen = input.indexOf('<')
+  if (firstOpen < 0) return input
+  const chunks: string[] = []
+  let cursor = 0
+  let i = firstOpen
+  let close = -1
+  while (i >= 0 && i < input.length) {
+    if (close <= i) {
+      close = input.indexOf('>', i + 1)
+      if (close < 0) break
+    }
+    // If another `<` appears before `>`, skip past the unclosed literal `<` without rescanning
+    const nextOpen = input.indexOf('<', i + 1)
+    if (nextOpen >= 0 && nextOpen < close) {
+      i = nextOpen
+      continue
+    }
+    if (i > cursor) chunks.push(input.slice(cursor, i))
+    if (replacement) chunks.push(replacement)
+    cursor = close + 1
+    i = input.indexOf('<', cursor)
+  }
+  if (cursor < input.length) chunks.push(input.slice(cursor))
+  return chunks.join('')
+}
+
+function isPdfDelimiterOrWs(code: number): boolean {
+  return (
+    code === 0x00 ||
+    code === 0x09 ||
+    code === 0x0a ||
+    code === 0x0c ||
+    code === 0x0d ||
+    code === 0x20 ||
+    code === 0x28 || // (
+    code === 0x29 || // )
+    code === 0x3c || // <
+    code === 0x3e || // >
+    code === 0x5b || // [
+    code === 0x5d || // ]
+    code === 0x7b || // {
+    code === 0x7d || // }
+    code === 0x2f || // /
+    code === 0x25 // %
+  )
+}
+
+function isPdfNumberByte(code: number): boolean {
+  return (
+    (code >= 0x30 && code <= 0x39) || // 0-9
+    code === 0x2d || // -
+    code === 0x2b || // +
+    code === 0x2e // .
+  )
 }
 
 /**
@@ -90,7 +173,7 @@ export function extractDocxXmlTextFromBuffer(buf: Buffer): string | null {
   }
   if (eocdOffset < 0) return null
 
-  const cdEntries = buf.readUInt16LE(eocdOffset + 10)
+  const cdEntries = Math.min(buf.readUInt16LE(eocdOffset + 10), MAX_DOCX_CD_ENTRIES)
   let offset = buf.readUInt32LE(eocdOffset + 16)
   for (let idx = 0; idx < cdEntries && offset + 46 <= buf.length; idx += 1) {
     if (
@@ -120,77 +203,368 @@ export function extractDocxXmlTextFromBuffer(buf: Buffer): string | null {
     const rawSlice = buf.subarray(dataStart, dataEnd)
     let xmlBuf: Buffer
     if (method === 0) {
+      if (rawSlice.length > MAX_DOCX_XML_INFLATED_BYTES) return null
       xmlBuf = rawSlice
     } else if (method === 8) {
-      xmlBuf = inflateRawSync(rawSlice)
+      xmlBuf = inflateRawSync(rawSlice, { maxOutputLength: MAX_DOCX_XML_INFLATED_BYTES })
     } else {
       return null
     }
     const xml = xmlBuf.toString('utf8')
-    const withBreaks = xml
-      .replace(/<w:tab\b[^>]*\/>/g, '\t')
-      .replace(/<w:br\b[^>]*\/>/g, '\n')
-      .replace(/<\/w:p>/g, '\n')
-      .replace(/<\/w:tr>/g, '\n')
-      .replace(/<\/w:tc>/g, ' | ')
-      .replace(/<[^>]+>/g, '')
+    const withBreaks = stripTagsLinear(
+      xml
+        .replace(/<w:tab\b[^>]*\/>/g, '\t')
+        .replace(/<w:br\b[^>]*\/>/g, '\n')
+        .replace(/<\/w:p>/g, '\n')
+        .replace(/<\/w:tr>/g, '\n')
+        .replace(/<\/w:tc>/g, ' | '),
+      ''
+    )
     const cleaned = normalizeExtractedText(decodeXmlEntities(withBreaks))
     return cleaned.length > 0 ? cleaned : null
   }
   return null
 }
 
-function extractPdfOperatorsText(content: string): string {
-  const parts: string[] = []
-  const literalRegex = /\(((?:\\.|[^\\()])*)\)\s*Tj|\[((?:\\.|[^\]])*)\]\s*TJ/g
-  let m: RegExpExecArray | null
-  while ((m = literalRegex.exec(content)) !== null) {
-    if (m[1] !== undefined) {
-      parts.push(unescapePdfString(m[1]))
-    } else if (m[2] !== undefined) {
-      const innerRe = /\(((?:\\.|[^\\()])*)\)/g
-      let im: RegExpExecArray | null
-      let seg = ''
-      while ((im = innerRe.exec(m[2])) !== null) {
-        seg += unescapePdfString(im[1])
+/**
+ * Reads a PDF literal string starting at `(` in strictly O(L) linear time with hard length cap.
+ * Advances cursor monotonically so malformed/binary streams can never trigger quadratic rescanning.
+ */
+function readPdfLiteralStringLinear(
+  content: string,
+  startIdx: number
+): { value: string | null; nextIdx: number } {
+  const len = content.length
+  const maxEnd = Math.min(len, startIdx + 1 + MAX_PDF_LITERAL_CHARS)
+  let i = startIdx + 1
+  let depth = 1
+  let out = ''
+  while (i < maxEnd) {
+    const code = content.charCodeAt(i)
+    if (code === 0x5c) {
+      // Backslash escape
+      i += 1
+      if (i >= maxEnd) return { value: null, nextIdx: i }
+      const esc = content.charCodeAt(i)
+      if (esc === 0x6e) {
+        out += '\n'
+        i += 1
+      } else if (esc === 0x72) {
+        out += '\r'
+        i += 1
+      } else if (esc === 0x74) {
+        out += '\t'
+        i += 1
+      } else if (esc === 0x62) {
+        out += '\b'
+        i += 1
+      } else if (esc === 0x66) {
+        out += '\f'
+        i += 1
+      } else if (esc === 0x0d) {
+        // Line continuation: `\` + CR or CRLF
+        i += i + 1 < maxEnd && content.charCodeAt(i + 1) === 0x0a ? 2 : 1
+      } else if (esc === 0x0a) {
+        i += 1
+      } else if (esc >= 0x30 && esc <= 0x37) {
+        // Octal escape \ddd (1-3 octal digits)
+        let octal = esc - 0x30
+        let digits = 1
+        while (digits < 3 && i + digits < maxEnd) {
+          const d = content.charCodeAt(i + digits)
+          if (d < 0x30 || d > 0x37) break
+          octal = octal * 8 + (d - 0x30)
+          digits += 1
+        }
+        out += String.fromCharCode(octal & 0xff)
+        i += digits
+      } else {
+        out += content[i]
+        i += 1
       }
-      if (seg) parts.push(seg)
+      continue
+    }
+    if (code === 0x28) {
+      // Balanced nested `(`
+      depth += 1
+      out += '('
+      i += 1
+      continue
+    }
+    if (code === 0x29) {
+      depth -= 1
+      i += 1
+      if (depth === 0) {
+        return { value: out, nextIdx: i }
+      }
+      out += ')'
+      continue
+    }
+    out += content[i]
+    i += 1
+  }
+  return { value: null, nextIdx: i }
+}
+
+/**
+ * Strictly O(N) single-pass PDF `Tj` / `TJ` operator text extractor.
+ * Replaces backtracking regexes so binary/image/malformed streams can NEVER freeze the event loop.
+ */
+export function extractPdfOperatorsText(
+  content: string,
+  maxOutputChars: number = MAX_PDF_EXTRACTED_CHARS
+): string {
+  if (!content || maxOutputChars <= 0) return ''
+  // Fast native C++ pre-check: streams without any Tj/TJ operator cannot yield text
+  if (!content.includes('Tj') && !content.includes('TJ')) return ''
+
+  const len = content.length
+  const parts: string[] = []
+  let collectedChars = 0
+
+  let inArray = false
+  let arrayStart = 0
+  let arrayParts: string[] = []
+  let lastLiteral: string | null = null
+  let lastArrayText: string | null = null
+
+  let i = 0
+  while (i < len && collectedChars < maxOutputChars) {
+    const code = content.charCodeAt(i)
+
+    // Skip whitespace
+    if (
+      code === 0x20 ||
+      code === 0x09 ||
+      code === 0x0a ||
+      code === 0x0d ||
+      code === 0x0c ||
+      code === 0x00
+    ) {
+      i += 1
+      continue
+    }
+
+    // PDF comment `% ... \n`
+    if (code === 0x25) {
+      while (i < len && content.charCodeAt(i) !== 0x0a && content.charCodeAt(i) !== 0x0d) {
+        i += 1
+      }
+      continue
+    }
+
+    if (inArray && i - arrayStart > MAX_PDF_ARRAY_BYTES) {
+      inArray = false
+      arrayParts = []
+    }
+
+    if (code === 0x28) {
+      // Literal string `(...)`
+      const parsed = readPdfLiteralStringLinear(content, i)
+      i = parsed.nextIdx
+      if (parsed.value !== null) {
+        if (inArray) {
+          arrayParts.push(parsed.value)
+        } else {
+          lastLiteral = parsed.value
+          lastArrayText = null
+        }
+      } else {
+        inArray = false
+        arrayParts = []
+        lastLiteral = null
+        lastArrayText = null
+      }
+      continue
+    }
+
+    if (code === 0x5b) {
+      // Array start `[` (restarts cleanly on unclosed `[` without rewinding)
+      inArray = true
+      arrayStart = i
+      arrayParts = []
+      lastLiteral = null
+      lastArrayText = null
+      i += 1
+      continue
+    }
+
+    if (code === 0x5d) {
+      // Array end `]`
+      if (inArray) {
+        lastArrayText = arrayParts.join('')
+        inArray = false
+        arrayParts = []
+      } else {
+        lastArrayText = null
+      }
+      lastLiteral = null
+      i += 1
+      continue
+    }
+
+    if (inArray) {
+      // Inside `[...]`: allow kerning numbers and hex tokens `<...>`; anything else aborts broken array
+      if (isPdfNumberByte(code)) {
+        i += 1
+        while (i < len && isPdfNumberByte(content.charCodeAt(i))) {
+          i += 1
+        }
+        continue
+      }
+      if (code === 0x3c) {
+        // Hex string `<...>` inside TJ array — skip cleanly in linear time
+        const closeHex = content.indexOf('>', i + 1)
+        if (closeHex >= 0 && closeHex - i <= MAX_PDF_LITERAL_CHARS) {
+          i = closeHex + 1
+          continue
+        }
+      }
+      inArray = false
+      arrayParts = []
+      i += 1
+      continue
+    }
+
+    // Check `Tj` / `TJ` operator boundary
+    if (
+      code === 0x54 &&
+      i + 1 < len &&
+      (content.charCodeAt(i + 1) === 0x6a || content.charCodeAt(i + 1) === 0x4a)
+    ) {
+      const after = i + 2 < len ? content.charCodeAt(i + 2) : 0x20
+      if (isPdfDelimiterOrWs(after)) {
+        const isArrayOp = content.charCodeAt(i + 1) === 0x4a
+        const emitted = isArrayOp ? lastArrayText : lastLiteral
+        if (emitted && emitted.length > 0) {
+          parts.push(emitted)
+          collectedChars += emitted.length + 1
+        }
+        lastLiteral = null
+        lastArrayText = null
+        i += 2
+        continue
+      }
+    }
+
+    // Any other token resets pending Tj/TJ operand and advances monotonically
+    lastLiteral = null
+    lastArrayText = null
+    if (isPdfDelimiterOrWs(code)) {
+      i += 1
+    } else {
+      i += 1
+      while (i < len && !isPdfDelimiterOrWs(content.charCodeAt(i))) {
+        i += 1
+      }
     }
   }
+
   return parts.join('\n')
 }
 
-function unescapePdfString(raw: string): string {
-  return raw
-    .replace(/\\n/g, '\n')
-    .replace(/\\r/g, '\r')
-    .replace(/\\t/g, '\t')
-    .replace(/\\([()\\])/g, '$1')
+function bufferContainsPdfTextOperator(buf: Buffer): boolean {
+  return buf.includes(PDF_TJ_LOWER_TOKEN) || buf.includes(PDF_TJ_UPPER_TOKEN)
 }
 
 /**
  * Lightweight pure-Node PDF literal text fallback (handles uncompressed & FlateDecode text streams).
+ * Strictly linear-time & memory-bounded against ReDoS and decompression bombs.
  */
 export function extractSimplePdfTextFromBuffer(buf: Buffer): string | null {
-  const latin1 = buf.toString('latin1')
   const collected: string[] = []
+  let collectedChars = 0
+  let directScannedBytes = 0
+  let streamsScanned = 0
+  let totalInflatedBytes = 0
+  let pos = 0
 
-  const direct = extractPdfOperatorsText(latin1)
-  if (direct.trim()) collected.push(direct)
+  const appendText = (raw: string) => {
+    const trimmed = raw.trim()
+    if (!trimmed) return
+    collected.push(trimmed)
+    collectedChars += trimmed.length + 1
+  }
 
-  const streamRe = /stream\r?\n([\s\S]*?)\r?\nendstream/g
-  let match: RegExpExecArray | null
-  while ((match = streamRe.exec(latin1)) !== null) {
-    const startIdx = match.index + match[0].indexOf('\n') + 1
-    const endIdx = match.index + match[0].lastIndexOf('endstream')
-    if (endIdx <= startIdx) continue
-    const slice = buf.subarray(startIdx, endIdx)
-    try {
-      const inflated = inflateSync(slice)
-      const txt = extractPdfOperatorsText(inflated.toString('utf8'))
-      if (txt.trim()) collected.push(txt)
-    } catch {
-      // Not a FlateDecode stream or non-text object; ignore
+  const scanUncompressedSlice = (slice: Buffer) => {
+    if (slice.length === 0 || collectedChars >= MAX_PDF_EXTRACTED_CHARS) return
+    if (!bufferContainsPdfTextOperator(slice)) return
+    const txt = extractPdfOperatorsText(
+      slice.toString('latin1'),
+      MAX_PDF_EXTRACTED_CHARS - collectedChars
+    )
+    if (txt) appendText(txt)
+  }
+
+  while (pos < buf.length && streamsScanned < MAX_PDF_STREAMS && collectedChars < MAX_PDF_EXTRACTED_CHARS) {
+    const sIdx = buf.indexOf(PDF_STREAM_TOKEN, pos)
+    if (sIdx === -1) {
+      // Scan trailing non-stream region (capped)
+      if (directScannedBytes < MAX_PDF_DIRECT_SCAN_BYTES) {
+        const remainingBudget = MAX_PDF_DIRECT_SCAN_BYTES - directScannedBytes
+        const tail = buf.subarray(pos, Math.min(buf.length, pos + remainingBudget))
+        directScannedBytes += tail.length
+        scanUncompressedSlice(tail)
+      }
+      break
+    }
+
+    // Scan gap before `stream` for bare top-level text operators (capped)
+    if (sIdx > pos && directScannedBytes < MAX_PDF_DIRECT_SCAN_BYTES) {
+      const remainingBudget = MAX_PDF_DIRECT_SCAN_BYTES - directScannedBytes
+      const gap = buf.subarray(pos, Math.min(sIdx, pos + remainingBudget))
+      directScannedBytes += gap.length
+      scanUncompressedSlice(gap)
+    }
+
+    let dataStart = sIdx + PDF_STREAM_TOKEN.length
+    if (buf[dataStart] === 0x0d && buf[dataStart + 1] === 0x0a) {
+      dataStart += 2
+    } else if (buf[dataStart] === 0x0a) {
+      dataStart += 1
+    } else {
+      pos = dataStart
+      continue
+    }
+
+    const eIdx = buf.indexOf(PDF_ENDSTREAM_TOKEN, dataStart)
+    if (eIdx === -1) break
+
+    let slice = buf.subarray(dataStart, eIdx)
+    while (slice.length > 0 && (slice[slice.length - 1] === 0x0a || slice[slice.length - 1] === 0x0d)) {
+      slice = slice.subarray(0, slice.length - 1)
+    }
+
+    streamsScanned += 1
+    pos = eIdx + PDF_ENDSTREAM_TOKEN.length
+
+    if (slice.length === 0 || slice.length > MAX_PDF_STREAM_RAW_BYTES) continue
+
+    let inflated: Buffer | null = null
+    if (totalInflatedBytes < MAX_PDF_TOTAL_INFLATED_BYTES) {
+      try {
+        const remainingInflate = Math.min(
+          MAX_PDF_STREAM_INFLATED_BYTES,
+          MAX_PDF_TOTAL_INFLATED_BYTES - totalInflatedBytes
+        )
+        inflated = inflateSync(slice, { maxOutputLength: remainingInflate })
+        totalInflatedBytes += inflated.length
+      } catch {
+        // Not a FlateDecode stream or exceeds decompression cap; fall back to uncompressed check below
+      }
+    }
+
+    if (inflated) {
+      if (bufferContainsPdfTextOperator(inflated)) {
+        const txt = extractPdfOperatorsText(
+          inflated.toString('utf8'),
+          MAX_PDF_EXTRACTED_CHARS - collectedChars
+        )
+        if (txt) appendText(txt)
+      }
+    } else if (slice.length <= MAX_PDF_STREAM_INFLATED_BYTES) {
+      // Uncompressed PDF content stream
+      scanUncompressedSlice(slice)
     }
   }
 
@@ -262,7 +636,7 @@ export async function extractLocalAttachmentText(options: {
     try {
       const raw = await fs.readFile(filePath, 'utf8')
       const ext = path.extname(options.filename ?? filePath).toLowerCase()
-      const stripped = ext === '.html' || ext === '.htm' ? raw.replace(/<[^>]+>/g, ' ') : raw
+      const stripped = ext === '.html' || ext === '.htm' ? stripTagsLinear(raw, ' ') : raw
       const cleaned = normalizeExtractedText(stripped)
       extracted = cleaned.length > 0 ? cleaned : null
     } catch {
