@@ -39,14 +39,14 @@
 
 ### 2.1 Target Fleet Inventory（6/6 CIQTEK HR Macs）
 
-| # | Host Alias / Operator | Direct LAN Address | Host-Specific Redlines |
-| :---: | :--- | :--- | :--- |
-| 1 | Local Owner Mac（Canary / 灰度首机） | Local workstation | 优先升级并完成全项只读验收 + `@xs` `bash` 实测 |
-| 2 | 陈锦 Neo | `172.16.198.214` | 保留既有 4 账号绑定、`disabledPlatforms`、CAS 项目 Key、手机端配对、招聘模型路由与 `sessionId` |
-| 3 | 传感 Neo（Group B） | `172.16.196.226` | **传感红线**：严保 Group B `disabledPlatforms`（`["liepin","51job"]`）、`schedule.json`、`liepin-ledger.sqlite`、`platform-stop.json` 完整无损；验证指南无 `@xs`/提成泄漏 |
-| 4 | 韦笑兰 Neo-2 | `172.16.197.208` | 保留既有账号绑定、CAS 项目 Key、手机端配对、招聘模型路由与 `sessionId` |
-| 5 | 宗莹 Neo | `172.16.197.111` | 保留既有账号绑定、CAS 项目 Key、手机端配对、招聘模型路由与 `sessionId` |
-| 6 | 蔡梦晴·供应链 Neo | `172.16.196.74` | 保留既有账号绑定、CAS 项目 Key、手机端配对、招聘模型路由与 `sessionId` |
+| # | Host Alias / Operator | Group & `disabledPlatforms` | Direct LAN Address | Host-Specific Redlines |
+| :---: | :--- | :--- | :--- | :--- |
+| 1 | Local Owner Mac（`hr-zhupeng-mac`，Canary / 灰度首机） | **Group A**（`[]`） | Local workstation | 优先升级并完成全项只读验收 + `@xs` `bash` 实测 |
+| 2 | 陈锦 Neo | **Group B**（`["liepin","51job"]`） | `ai001@172.16.198.214` | 严保 Group B `disabledPlatforms`、CAS 项目 Key、手机端配对、招聘模型路由与 `sessionId` |
+| 3 | 宗莹 Neo | **Group B**（`["liepin","51job"]`） | `ciqtek-002@172.16.197.111` | 严保 Group B `disabledPlatforms`、CAS 项目 Key、手机端配对、招聘模型路由与 `sessionId` |
+| 4 | 韦笑兰 Neo-2 | **Group B**（`["liepin","51job"]`） | `weixiaolan@172.16.197.208` | 严保 Group B `disabledPlatforms`、CAS 项目 Key、手机端配对、招聘模型路由与 `sessionId` |
+| 5 | 传感 Neo | **Group A**（`[]`） | `chuangan@172.16.196.226` | **传感红线**：严保 **Group A** `disabledPlatforms: []`（绝不改动）、`schedule.json`、`liepin-ledger.sqlite`、`platform-stop.json` 与 `com.ciqtek.ac-keepawake` 完整无损 |
+| 6 | 蔡梦晴·供应链 Neo | **Group B**（`["liepin","51job"]`） | `weixiaolan@172.16.196.74` | **供应链红线**：严保 Group B `disabledPlatforms`、4 个专属账号 Bot（`@boss`、`@boss-mengqing`、`@zhilian`、`@zhilian-mengqing`）与 `account-bot-bindings.json` 完整无损 |
 
 ### 2.2 Rollout Options（供 Gate 3 审批拍板）
 
@@ -55,7 +55,7 @@
   2. 先在 **Local Owner Mac（1/6）** 执行纯热挂、`@xs` 模型升级至 `cas/glm-5.3` 与可选固定 `venv` 预热，验证通过后再推进其余 5 台。
 - **Option 2（推荐）— 全车队 6/6 顺序直连热挂上线**：
   1. Fast-forward 合并到 `main`（`--ff-only`，无 `--force`）并双推 `origin/main` + `team/main`；
-  2. 按顺序逐台直连内网纯热挂全部 **6/6 国仪 HR Mac**（Owner Mac → `172.16.198.214` → `172.16.196.226` → `172.16.197.208` → `172.16.197.111` → `172.16.196.74`），每台均在全部只读健康探针通过后再推进下一台；对开通 `@xs` 的主机同步执行一次固定 `venv` 预热。
+  2. 按顺序逐台直连内网纯热挂全部 **6/6 国仪 HR Mac**（Owner Mac → 陈锦 `172.16.198.214` → 宗莹 `172.16.197.111` → 韦笑兰 `172.16.197.208` → 传感 `172.16.196.226` → 供应链 `172.16.196.74`），每台均在全部只读健康探针通过后再推进下一台；对启用/可用 `@xs` 的主机同步执行固定 `venv` 预热。
 
 ### 2.3 Per-Host Pure Hot-Mount, `@xs` Model Sync & Optional Venv Warmup Runbook
 
@@ -96,9 +96,9 @@
 | 4 | `@xs` Model & Session Parity | 若本机存在 `@xs`：`bots.json` 中 `model` 为 `cas/glm-5.3`（`reasoningEffort: "high"`）、原 `sessionId` 不变；`@zp` 维持 `cas/glm-5.3`；所有招聘专员维持 `cas/glm-5.3-flash` |
 | 5 | `@xs` 59/59 Isolation Parity | `bots.json` 中 `@xs` `tools.deny` 严格维持 **59 / 59** 招聘工具且无 `team` 字段 |
 | 6 | `@xs` Runtime `PATH` & Fixed `venv` Check | 对启用 `@xs` 主机执行 `node scripts/warmup-commission-venv.mjs --check --json` 返回 `ok: true`（Python `>=3.12` + `keyring` + `openpyxl`）；`@xs` `bash` 下 `command -v uv`、`command -v python3`、`command -v node` 全部命中且可执行 |
-| 7 | User Guide Ch.4 & Group B Zero-Leak | 开通 `@xs` 主机在指南第 4 章可见 3 步纯业务上手指引（无技术黑话）；传感 Group B（`172.16.196.226`）`commissionVisible=false` 且零猎聘/51job/提成泄漏 |
-| 8 | CAS Key, `cordis.patch.yml` & 4-Account Bindings Untouched | 主机现有 CAS Key、`cordis.patch.yml`、`account-bot-bindings.json` 完整无损 |
-| 9 | Chuangan Redlines & Mobile Relay | 传感机 `disabledPlatforms`、`schedule.json`、`liepin-ledger.sqlite`、`platform-stop.json` 完整无损；移动端 `relay-agent` 存活且原配对有效 |
+| 7 | User Guide Ch.4 & Group A/B Zero-Leak | 开通 `@xs` 主机在指南第 4 章可见 3 步纯业务上手指引（无技术黑话）；4 台 Group B 主机（`172.16.198.214` / `172.16.197.111` / `172.16.197.208` / `172.16.196.74`）`disabledPlatforms=["liepin","51job"]` 且未开通 `@xs` 时零提成泄漏；Owner Mac 与传感 Neo（`172.16.196.226`）严格维持 Group A `disabledPlatforms=[]` |
+| 8 | CAS Key, `cordis.patch.yml` & 4-Account Bindings Untouched | 主机现有 CAS Key、`cordis.patch.yml`（0 个 `false:` 键）、供应链 4 账号专属 Bot 及 `account-bot-bindings.json` 完整无损 |
+| 9 | Chuangan Redlines & Mobile Relay | 传感机（Group A `[]`）`disabledPlatforms`、`schedule.json`、`liepin-ledger.sqlite`、`platform-stop.json`、`com.ciqtek.ac-keepawake` 完整无损；移动端 `relay-agent` 存活且原配对有效 |
 
 ---
 
