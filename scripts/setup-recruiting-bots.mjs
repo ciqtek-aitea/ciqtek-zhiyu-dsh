@@ -242,6 +242,57 @@ const FALLBACK_ALL_RECRUITING_TOOL_NAMES = [
   'recruit_calibration_get',
 ];
 
+const DEFAULT_COMMISSION_BOT_MODEL = {
+  provider: 'cas',
+  model: 'glm-5.3',
+  reasoningEffort: 'high',
+};
+
+function loadDefaultCommissionBotModel() {
+  const presetPath = join(repoRoot, 'presets', 'commission-bot.json');
+  if (existsSync(presetPath)) {
+    try {
+      const parsed = JSON.parse(readFileSync(presetPath, 'utf8'));
+      const m = parsed?.template?.model;
+      if (m && typeof m === 'object' && typeof m.provider === 'string' && typeof m.model === 'string') {
+        return {
+          provider: m.provider,
+          model: m.model,
+          reasoningEffort: typeof m.reasoningEffort === 'string' ? m.reasoningEffort : 'high',
+        };
+      }
+    } catch {
+      // Fallback to default
+    }
+  }
+  return { ...DEFAULT_COMMISSION_BOT_MODEL };
+}
+
+function resolveCommissionBotModel(existingModel, defaultModel) {
+  if (existingModel === null || existingModel === undefined) {
+    return { ...defaultModel };
+  }
+  if (typeof existingModel === 'object' && !Array.isArray(existingModel)) {
+    const provider = typeof existingModel.provider === 'string' ? existingModel.provider.trim() : '';
+    const model = typeof existingModel.model === 'string' ? existingModel.model.trim() : '';
+    if (!provider || !model) {
+      return { ...defaultModel };
+    }
+    if (provider === 'cas' && model === 'glm-5.3-flash') {
+      return {
+        ...existingModel,
+        provider: defaultModel.provider,
+        model: defaultModel.model,
+        reasoningEffort:
+          typeof existingModel.reasoningEffort === 'string' && existingModel.reasoningEffort.trim()
+            ? existingModel.reasoningEffort.trim()
+            : defaultModel.reasoningEffort,
+      };
+    }
+  }
+  return existingModel;
+}
+
 function isCommissionBotRecord(bot) {
   if (!bot || typeof bot !== 'object') return false;
   const handle = String(bot.handle ?? '').trim().replace(/^@+/, '').toLowerCase();
@@ -356,6 +407,8 @@ if (dryRun) {
     console.log(`[dry-run] specialist @${sp.handle} (role=bot, defaultTeam=${DEFAULT_RECRUITING_TEAM_ID})${stateTag}: persona=${persona.length} chars, skills=${sks.map((s) => `${s.name}(${s.content.length}c)`).join(', ')}`);
   }
   console.log(`[dry-run] settings.json: dispatcher=router, teams.${DEFAULT_RECRUITING_TEAM_ID}="${teamName}" (${teamColor}, custom=true)`);
+  const commissionModel = loadDefaultCommissionBotModel();
+  console.log(`[dry-run] commission @xs/@commission default model: ${commissionModel.provider}/${commissionModel.model} (reasoningEffort=${commissionModel.reasoningEffort})`);
   process.exit(0);
 }
 
@@ -548,9 +601,11 @@ if (!existingTeam) {
   console.log(`[ok] team updated: ${updated.team?.id ?? existingTeam.id} (${memberIds.length} recruiting specialists)`);
 }
 
-// Losslessly align any existing Sales Commission Bot's `tools.deny` with all current recruiting tools
+// Losslessly align any existing Sales Commission Bot's `tools.deny` (59/59) and upgrade legacy
+// default model (`null` / `cas/glm-5.3-flash` -> `cas/glm-5.3`, reasoningEffort='high')
 // without touching its sessionId, chat history, skills, persona, or dedicated `sales-commission` workdir.
 const allRecruitingTools = await resolveAllRecruitingToolNames();
+const defaultCommissionModel = loadDefaultCommissionBotModel();
 for (const bot of afterBots.bots ?? []) {
   if (!isCommissionBotRecord(bot)) continue;
   const existingDeny = Array.isArray(bot.tools)
@@ -563,9 +618,12 @@ for (const bot of afterBots.bots ?? []) {
       ? bot.tools.routerAllow.map(String)
       : [];
   const mergedDeny = [...new Set([...existingDeny, ...allRecruitingTools])];
-  const needsSync = mergedDeny.length !== existingDeny.length || Boolean(bot.team);
+  const nextModel = resolveCommissionBotModel(bot.model, defaultCommissionModel);
+  const modelChanged = JSON.stringify(bot.model ?? null) !== JSON.stringify(nextModel);
+  const needsSync = mergedDeny.length !== existingDeny.length || Boolean(bot.team) || modelChanged;
   if (!needsSync) {
-    console.log(`[ok] commission isolation: @${bot.handle} already denies all ${mergedDeny.length} recruiting tools`);
+    const modelTag = nextModel?.provider && nextModel?.model ? `${nextModel.provider}/${nextModel.model}` : 'custom';
+    console.log(`[ok] commission isolation: @${bot.handle} already denies all ${mergedDeny.length} recruiting tools (model=${modelTag})`);
     continue;
   }
   await api('save', {
@@ -581,7 +639,7 @@ for (const bot of afterBots.bots ?? []) {
       ...(Array.isArray(bot.skills) ? { skills: bot.skills } : {}),
       ...(Array.isArray(bot.connections) ? { connections: bot.connections } : {}),
       ...(Array.isArray(bot.apps) ? { apps: bot.apps } : {}),
-      ...(bot.model !== undefined ? { model: bot.model } : {}),
+      model: nextModel,
       ...(typeof bot.autoApprove === 'boolean' ? { autoApprove: bot.autoApprove } : {}),
       tools: {
         deny: mergedDeny,
@@ -589,7 +647,10 @@ for (const bot of afterBots.bots ?? []) {
       },
     },
   });
-  console.log(`[ok] commission isolation: @${bot.handle} tools.deny synced (${existingDeny.length} -> ${mergedDeny.length})`);
+  const modelNote = modelChanged
+    ? `, model=${bot.model?.provider ?? 'unset'}/${bot.model?.model ?? 'unset'} -> ${nextModel.provider}/${nextModel.model}`
+    : '';
+  console.log(`[ok] commission isolation: @${bot.handle} synced (tools.deny ${existingDeny.length} -> ${mergedDeny.length}${modelNote})`);
 }
 
 // Re-assert lossless settings.json invariants after live API updates

@@ -595,17 +595,23 @@ export function buildGuideViewModel(readiness: RecruitingGuideReadinessResponse)
         ? {
             id: 's4-commission',
             num: '提',
-            title: '提成中台速查（仅本机已开放）',
+            title: '提成中台与 @xs 首次上手（仅本机已开放）',
             segments: [
               { text: '点击左下角 ' },
               { text: '「提成中台」', strong: true },
-              { text: ' 可进入独立隔离的薪酬核算工作区；提成核算与查询请直接在左侧找 ' },
+              { text: ' 或在左侧找 ' },
               { text: '@xs（销售提成专员）', strong: true },
-              { text: '，与招聘数据完全物理隔离、互不可见。' }
+              {
+                text: '，薪酬与招聘数据完全物理隔离。① 首次必做：进 @xs →「连接」页依次登录「提成中台」与「Horizon」，并一键拉取/更新最新提成规则包；② 传表方法：发 .xlsx / .csv 提成表须点聊天输入框的 '
+              },
+              { text: '「文件引用按钮」或直接拖进输入框', strong: true },
+              {
+                text: '（不要点图片按钮，顶部「资料」页签是设置页不能传文件；旧版 .xls 请先另存为 .xlsx）；③ 审批放行：首次核算如弹出确认框点「允许」即可（高频使用可在「资料 → 审批」开启自动批准）。'
+              }
             ],
             action: { label: '进入提成中台 →', target: { kind: 'commission' } },
             variant: 'commission',
-            tags: ['提成', '提成中台', '薪酬', '隔离', '@xs']
+            tags: ['提成', '提成中台', '薪酬', '隔离', '@xs', '传表', 'Horizon', '连接', '审批', '自动批准']
           }
         : null,
       prompts: [
@@ -830,7 +836,9 @@ export function buildDingTalkGuideMarkdown(options: {
   ]
 
   if (!isFull && options.commissionVisible) {
-    lines.push('- 提成中台（仅本机已开放）：薪酬核算请点左下角「提成中台」或找 @xs，与招聘数据完全物理隔离。')
+    lines.push(
+      '- 提成中台（仅本机已开放）：薪酬核算请点左下角「提成中台」或找 @xs（与招聘数据完全物理隔离）；首次先在 @xs「连接」页依次登录提成中台与 Horizon 并一键更新提成规则包，传 .xlsx / .csv 表格请点输入框「文件引用按钮」或直接拖入（勿点图片按钮或顶部「资料」页签，旧版 .xls 先另存为 .xlsx），首次核算弹窗点「允许」即可。'
+    )
   }
 
   return lines.join('\n')

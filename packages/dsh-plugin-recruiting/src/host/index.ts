@@ -355,6 +355,7 @@ export function createRecruitingHostPlugin(
 
   const commissionRuntimeManager = new CommissionRuntimeManager({
     fetchImpl: options.fetchImpl,
+    nodeBinaryPath: options.nodeBinaryPath ?? (defaults.nodeBinaryPath || undefined),
     ...(options.commissionOptions ?? {})
   })
 

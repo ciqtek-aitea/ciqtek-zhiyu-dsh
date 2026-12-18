@@ -363,6 +363,37 @@ async function resolveRecruitingToolDenyList(installedPluginDir) {
   return FALLBACK_ALL_RECRUITING_TOOL_NAMES
 }
 
+const DEFAULT_COMMISSION_BOT_MODEL = {
+  provider: 'cas',
+  model: 'glm-5.3',
+  reasoningEffort: 'high'
+}
+
+function resolveCommissionBotModel(existingModel) {
+  if (existingModel === null || existingModel === undefined) {
+    return { ...DEFAULT_COMMISSION_BOT_MODEL }
+  }
+  if (typeof existingModel === 'object' && !Array.isArray(existingModel)) {
+    const provider = typeof existingModel.provider === 'string' ? existingModel.provider.trim() : ''
+    const model = typeof existingModel.model === 'string' ? existingModel.model.trim() : ''
+    if (!provider || !model) {
+      return { ...DEFAULT_COMMISSION_BOT_MODEL }
+    }
+    if (provider === 'cas' && model === 'glm-5.3-flash') {
+      return {
+        ...existingModel,
+        provider: DEFAULT_COMMISSION_BOT_MODEL.provider,
+        model: DEFAULT_COMMISSION_BOT_MODEL.model,
+        reasoningEffort:
+          typeof existingModel.reasoningEffort === 'string' && existingModel.reasoningEffort.trim()
+            ? existingModel.reasoningEffort.trim()
+            : DEFAULT_COMMISSION_BOT_MODEL.reasoningEffort
+      }
+    }
+  }
+  return existingModel
+}
+
 function mergeCommissionToolDeny(bot, allRecruitingTools, now) {
   const existingDeny = Array.isArray(bot.tools)
     ? []
@@ -378,13 +409,16 @@ function mergeCommissionToolDeny(bot, allRecruitingTools, now) {
     }
   }
   const hasTeam = 'team' in bot && bot.team !== undefined && bot.team !== null
-  if (!missing && !hasTeam) return { bot, changed: false }
+  const nextModel = resolveCommissionBotModel(bot.model)
+  const modelChanged = JSON.stringify(bot.model ?? null) !== JSON.stringify(nextModel)
+  if (!missing && !hasTeam && !modelChanged) return { bot, changed: false }
   const existingRouterAllow =
     !Array.isArray(bot.tools) && Array.isArray(bot.tools?.routerAllow)
       ? bot.tools.routerAllow.map(String)
       : []
   const copy = {
     ...bot,
+    model: nextModel,
     tools: {
       deny: [...denySet],
       ...(existingRouterAllow.length > 0 ? { routerAllow: existingRouterAllow } : {})

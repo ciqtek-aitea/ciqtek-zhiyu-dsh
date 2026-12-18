@@ -505,7 +505,9 @@ export function buildCommissionIsolationSystemPrompt(workspaceDir: string): stri
     '## 销售提成专属工作区与高敏薪酬隔离守则',
     `1. 你的专属持久化文件工作区为 \`${workspaceDir}\`（与 AI 寻聘目录 \`zhiyu-recruiting\` 完全物理隔离）；所有 Horizon 导出、核算草稿、校验 JSON 与对账报告请保存在本目录内。`,
     '2. 严禁读写 `zhiyu-recruiting` 目录，严禁向招聘团队任何 Bot（含 `@zp`）发送消息或把合同金额、回款与个人提成写入跨 Bot 共享的团队公共记忆（team memory）。',
-    '3. 中台（`https://commission.ciqtek.com`）与 Horizon 凭据仅存本机系统钥匙串；需要重新授权或热更新 `sales-commission-ai-rules` 技能时，可提醒 HR 直接在本 Bot 的「连接」标签页一键操作。'
+    '3. 中台（`https://commission.ciqtek.com`）与 Horizon 凭据仅存本机系统钥匙串；首次使用或凭据过期时，引导 HR 在本 Bot「连接」标签页依次完成「销售提成中台」与「Horizon」登录，并一键拉取/更新 `sales-commission-ai-rules`（v1.3.0）技能包。',
+    '4. 传表与审批自助引导：HR 需发送 `.xlsx` / `.csv` 提成表时，明确提示点击聊天输入框的「文件引用按钮」或直接拖进输入框（不要点图片按钮，顶部「资料」页签是 Bot 设置页不能传文件；旧版 `.xls` 须先另存为 `.xlsx`）；首次运行核算命令如弹出终端命令确认框，提示点击「允许」即可（高频使用可在「资料 → 审批」开启自动批准工具调用）。',
+    '5. 运行环境已自动注入 `PATH`（优先 `~/.local/share/zhiyu-commission/venv/bin`、`~/.local/share/zhiyu-commission/bin` 中的 `uv` 以及 DSH 内置独立 `node`）；执行技能脚本时直接调用即可，无需让 HR 手动安装 Node.js 或 Python。'
   ].join('\n')
 }
 

@@ -53,6 +53,52 @@ const KEYCHAIN_BLOCKED_UI_HINT =
 
 const WORKSPACE_SUBDIRS = ['exports', 'drafts', 'reports', 'ledgers'] as const
 
+export const DEFAULT_COMMISSION_BOT_MODEL = Object.freeze({
+  provider: 'cas',
+  model: 'glm-5.3',
+  reasoningEffort: 'high'
+})
+
+export const DEFAULT_COMMISSION_VENV_PACKAGES = Object.freeze([
+  'keyring>=25',
+  'openpyxl'
+] as const)
+
+export interface CommissionBotModelConfig {
+  provider: string
+  model: string
+  reasoningEffort?: string
+}
+
+export function resolveCommissionBotModel(
+  existingModel: unknown,
+  defaultModel: CommissionBotModelConfig = DEFAULT_COMMISSION_BOT_MODEL
+): unknown {
+  if (existingModel === null || existingModel === undefined) {
+    return { ...defaultModel }
+  }
+  if (typeof existingModel === 'object' && !Array.isArray(existingModel)) {
+    const rec = existingModel as Record<string, unknown>
+    const provider = typeof rec.provider === 'string' ? rec.provider.trim() : ''
+    const model = typeof rec.model === 'string' ? rec.model.trim() : ''
+    if (!provider || !model) {
+      return { ...defaultModel }
+    }
+    if (provider === 'cas' && model === 'glm-5.3-flash') {
+      return {
+        ...rec,
+        provider: defaultModel.provider,
+        model: defaultModel.model,
+        reasoningEffort:
+          typeof rec.reasoningEffort === 'string' && rec.reasoningEffort.trim()
+            ? rec.reasoningEffort.trim()
+            : defaultModel.reasoningEffort
+      }
+    }
+  }
+  return existingModel
+}
+
 const FALLBACK_COMMISSION_TEMPLATE = {
   name: '销售提成专员',
   handle: 'commission',
@@ -60,6 +106,11 @@ const FALLBACK_COMMISSION_TEMPLATE = {
     kind: 'initials',
     color: '#10b981',
     text: 'TC'
+  },
+  model: {
+    provider: DEFAULT_COMMISSION_BOT_MODEL.provider,
+    model: DEFAULT_COMMISSION_BOT_MODEL.model,
+    reasoningEffort: DEFAULT_COMMISSION_BOT_MODEL.reasoningEffort
   },
   bio: '专职负责销售提成政策核算、Horizon 合同取数校验，以及与销售提成中台（commission.ciqtek.com）的历期查询、提交与异议重算。',
   persona:
@@ -69,6 +120,10 @@ const FALLBACK_COMMISSION_TEMPLATE = {
     '2. 核算前优先通过中台脚本拉取历期实发与跨月台账（payout-history / ledger）及已开通人员列表（people），并按部门使用 Horizon 只读取数脚本核对合同与回款依据。\n' +
     '3. 所有金额按人民币精确计算（团队提成为回款阶段未税人民币，合同额与回款为含税人民币）；上传前必须先执行本地强契约预校验（validate），确保守恒关系、14 项合同基数一致性、宽表字段和人员映射无误。\n' +
     '4. 未选定个人分配比例（仅算团队提成）时走合同预复核通道，分配齐备时走正式提成批次；收到销售异议时通过中台拉取反馈与重算基线（feedback），复核后生成新版本回传。\n\n' +
+    '新 HR 首次上手与传表指引（遇新手或传错入口时第一时间用大白话提示）：\n' +
+    '1. 首次必做：请先进入本 Bot 顶部「连接」页，依次完成「销售提成中台」与「Horizon」登录授权，并点击一键拉取/更新 sales-commission-ai-rules（v1.3.0）技能包。\n' +
+    '2. 传表方法：发送 .xlsx / .csv 提成表须点击聊天输入框的「文件引用按钮」或直接将表格拖进输入框（不要点图片按钮，顶部「资料」页签是 Bot 设置页不能传文件；旧版 .xls 请先另存为 .xlsx 再上传）。\n' +
+    '3. 审批放行：首次运行核算命令时如界面弹出终端命令确认框，点击「允许」即可继续（高频使用可在 @xs →「资料 → 审批」开启自动批准工具调用）。\n\n' +
     '独立文件工作区与高敏薪酬隔离红线：\n' +
     '- 所有 Horizon 合同导出、核算草稿、校验 JSON、复核台账统一保存在你的专属持久化工作目录（sales-commission，含 exports/、drafts/、reports/、ledgers/），严禁读写招聘工作目录（zhiyu-recruiting）；\n' +
     '- 严禁向招聘团队任何 Bot（含 @zp）、无关群组或外部通道发送合同金额、回款与个人提成明细，严禁将高敏薪酬数据写入跨 Bot 共享的团队公共记忆（team memory）；\n' +
@@ -85,6 +140,12 @@ const FALLBACK_COMMISSION_AGENTS_MD = `# 销售提成专属持续工作区（Sal
 - \`drafts/\`：月度核算草稿与测算表
 - \`reports/\`：中台上传前 \`validate\` 强校验 JSON 与复核报告
 - \`ledgers/\`：历期实发与跨月台账快照
+
+## 新 HR 首次上手 3 步指引
+
+1. **首次必做**：进入 \`@xs\` →「连接」页，依次完成「销售提成中台」与「Horizon」登录，并点击一键拉取/更新 \`sales-commission-ai-rules\`（v1.3.0）技能包。
+2. **传表方法**：发 \`.xlsx\` / \`.csv\` 提成表须点聊天输入框的「文件引用按钮」或直接拖进输入框（不要点图片按钮，顶部「资料」页签是 Bot 设置页不能传文件；旧版 \`.xls\` 请先另存为 \`.xlsx\`）。
+3. **审批放行**：首次运行核算命令时如弹出终端命令确认框，点「允许」即可（高频使用可在 \`@xs\` →「资料 → 审批」开启自动批准工具调用）。
 
 严禁读写招聘工作目录，严禁向招聘团队 Bot 或团队公共记忆写入薪酬/合同明细，严禁在文件或聊天记录中保存明文 Token。
 `
@@ -366,6 +427,9 @@ export interface CommissionRuntimeManagerOptions {
   workspaceDir?: string
   recruitingWorkspaceDir?: string
   presetsDir?: string
+  nodeBinaryPath?: string
+  primaryRuntimeDir?: string
+  execPath?: string
   fetchImpl?: typeof globalThis.fetch
   commandExecutor?: CommissionCommandExecutor
   openExternalUrl?: (url: string) => Promise<void>
@@ -374,6 +438,27 @@ export interface CommissionRuntimeManagerOptions {
   keychainCooldownMs?: number
   passiveKeyringTimeoutMs?: number
   now?: () => number
+}
+
+export interface ResolveCommissionRuntimePathOptions {
+  readonly dshHome?: string
+  readonly nodeBinaryPath?: string
+  readonly primaryRuntimeDir?: string
+  readonly platform?: NodeJS.Platform
+  readonly checkExists?: (candidatePath: string) => boolean
+  readonly env?: Readonly<Record<string, string | undefined>>
+}
+
+export interface CommissionVenvWarmupResult {
+  readonly ok: boolean
+  readonly status: 'already_ready' | 'warmed' | 'dry_run' | 'missing' | 'error'
+  readonly venvDir: string
+  readonly pythonBin: string
+  readonly uvBin: string | null
+  readonly pythonVersion: string | null
+  readonly packages: readonly string[]
+  readonly plannedCommands: readonly string[]
+  readonly detail: string
 }
 
 export function normalizeCommissionOrigin(raw?: string | null): string {
@@ -551,18 +636,219 @@ function resolveDefaultPresetsDir(): string | null {
   return null
 }
 
-function buildPythonPathEnv(homeDir: string): Record<string, string | undefined> {
-  const extraDirs = [
-    path.join(homeDir, '.local', 'share', 'zhiyu-commission', 'bin'),
-    path.join(homeDir, '.local', 'bin'),
-    '/opt/homebrew/bin',
-    '/usr/local/bin',
-    path.dirname(process.execPath)
-  ]
-  const existing = process.env.PATH || ''
-  const merged = [...new Set([...extraDirs, ...existing.split(path.delimiter).filter(Boolean)])]
+export function getDefaultCommissionVenvDir(
+  homeDir = os.homedir(),
+  platform: NodeJS.Platform = process.platform
+): string {
+  const pathMod = platform === 'win32' ? path.win32 : path.posix
+  return pathMod.join(pathMod.resolve(homeDir), '.local', 'share', 'zhiyu-commission', 'venv')
+}
+
+export function getDefaultCommissionVenvBinDir(
+  homeDir = os.homedir(),
+  platform: NodeJS.Platform = process.platform
+): string {
+  const pathMod = platform === 'win32' ? path.win32 : path.posix
+  return pathMod.join(
+    getDefaultCommissionVenvDir(homeDir, platform),
+    platform === 'win32' ? 'Scripts' : 'bin'
+  )
+}
+
+export function getDefaultCommissionVenvPythonPath(
+  homeDir = os.homedir(),
+  platform: NodeJS.Platform = process.platform
+): string {
+  const pathMod = platform === 'win32' ? path.win32 : path.posix
+  return pathMod.join(
+    getDefaultCommissionVenvBinDir(homeDir, platform),
+    platform === 'win32' ? 'python.exe' : 'python'
+  )
+}
+
+/**
+ * Dynamically resolves ordered, deduplicated runtime `PATH` directories for `@xs` (Sales Commission)
+ * without hardcoding any user-specific path:
+ *  1. Fixed commission venv bin (`~/.local/share/zhiyu-commission/venv/bin` or `Scripts` on Windows)
+ *  2. Dedicated commission `uv` bin (`~/.local/share/zhiyu-commission/bin`)
+ *  3. User local bin (`~/.local/bin`)
+ *  4. Dynamically resolved standalone DSH / Node binary directory (`node` executable for
+ *     `export_commission_sources.py` & `discover_commission_contracts.py` validators — avoiding
+ *     Electron's `runtime/bin/node` wrapper that depends on `DSH_DESKTOP_NODE_EXECUTABLE`, which
+ *     `dsh-subprocess`'s `scrubbedParentEnv()` strips)
+ *  5. Standard POSIX system fallbacks (`/opt/homebrew/bin`, `/usr/local/bin`)
+ */
+export function resolveCommissionRuntimePathEntries(
+  homeDir = os.homedir(),
+  execPath = process.execPath,
+  options: ResolveCommissionRuntimePathOptions = {}
+): string[] {
+  const platform = options.platform ?? process.platform
+  const pathMod = platform === 'win32' ? path.win32 : path.posix
+  const resolvedHome = pathMod.resolve(homeDir)
+  const resolvedDshHome = options.dshHome
+    ? pathMod.resolve(options.dshHome)
+    : pathMod.join(resolvedHome, '.dsh')
+  const env = options.env ?? process.env
+  const checkExists = options.checkExists ?? ((p: string) => fsSync.existsSync(p))
+  const nodeExeName = platform === 'win32' ? 'node.exe' : 'node'
+
+  const entries: string[] = []
+  const pushDir = (dir?: string | null) => {
+    const trimmed = typeof dir === 'string' ? dir.trim() : ''
+    if (!trimmed || entries.includes(trimmed)) return
+    entries.push(trimmed)
+  }
+
+  const pushNodeDirIfRunnable = (binDir?: string | null) => {
+    const trimmed = typeof binDir === 'string' ? binDir.trim() : ''
+    if (!trimmed) return
+    const nodePath = pathMod.join(trimmed, nodeExeName)
+    if (checkExists(nodePath)) {
+      pushDir(trimmed)
+    }
+  }
+
+  // 1. Dedicated fixed Python venv (highest priority so `python3` / `python` resolves to venv when present)
+  const envPyBin = env.DSH_COMMISSION_PYTHON_BIN?.trim()
+  if (envPyBin && pathMod.isAbsolute(envPyBin)) {
+    pushDir(pathMod.dirname(envPyBin))
+  }
+  pushDir(getDefaultCommissionVenvBinDir(resolvedHome, platform))
+
+  // 2. Dedicated commission `uv` bin directory
+  const envUvBin = env.DSH_COMMISSION_UV_BIN?.trim()
+  if (envUvBin && pathMod.isAbsolute(envUvBin)) {
+    pushDir(pathMod.dirname(envUvBin))
+  }
+  pushDir(pathMod.join(resolvedHome, '.local', 'share', 'zhiyu-commission', 'bin'))
+  pushDir(pathMod.join(resolvedHome, '.local', 'bin'))
+
+  // 3. Dynamically resolved standalone Node binary directory
+  const configuredNode = options.nodeBinaryPath?.trim()
+  if (configuredNode && configuredNode !== 'node' && pathMod.isAbsolute(configuredNode)) {
+    if (checkExists(configuredNode)) {
+      pushDir(pathMod.dirname(configuredNode))
+    }
+  }
+
+  const primaryRuntimeDir = (options.primaryRuntimeDir ?? env.DSH_PRIMARY_RUNTIME ?? '').trim()
+  if (primaryRuntimeDir) {
+    pushNodeDirIfRunnable(pathMod.join(primaryRuntimeDir, 'dependencies', 'node', 'bin'))
+  }
+
+  const cleanedExec = typeof execPath === 'string' ? execPath.trim() : ''
+  if (cleanedExec) {
+    const execDir = pathMod.dirname(cleanedExec)
+    const execBase = pathMod.basename(cleanedExec).toLowerCase()
+    const isElectronBundleExec =
+      execBase.includes('electron') ||
+      execBase.includes('deepseek harness') ||
+      execDir.endsWith('/Contents/MacOS') ||
+      execDir.endsWith('\\Contents\\MacOS')
+    if (isElectronBundleExec) {
+      // Derive embedded standalone Node 24 from `<App>.app/Contents/MacOS/<Binary>` dynamically
+      const bundleNodeBin = pathMod.resolve(
+        execDir,
+        '..',
+        'Resources',
+        'runtime',
+        'primary-runtime',
+        'dependencies',
+        'node',
+        'bin'
+      )
+      pushNodeDirIfRunnable(bundleNodeBin)
+    } else if (/^node(?:\.exe)?$/i.test(execBase)) {
+      pushDir(execDir)
+    } else {
+      pushNodeDirIfRunnable(execDir)
+    }
+  }
+
+  pushNodeDirIfRunnable(
+    pathMod.join(resolvedDshHome, 'dsh-runtimes', 'dsh-primary-runtime', 'dependencies', 'node', 'bin')
+  )
+
+  if (platform === 'darwin') {
+    pushNodeDirIfRunnable(
+      '/Applications/DeepSeek Harness.app/Contents/Resources/runtime/primary-runtime/dependencies/node/bin'
+    )
+  }
+
+  if (platform !== 'win32') {
+    pushDir('/opt/homebrew/bin')
+    pushDir('/usr/local/bin')
+  }
+
+  return entries
+}
+
+export function mergeCommissionRuntimePath(
+  existingPath: string | undefined,
+  priorityEntries: readonly string[],
+  delimiter = path.delimiter
+): string {
+  const merged: string[] = []
+  const pushUnique = (seg: string) => {
+    const trimmed = seg.trim()
+    if (!trimmed || merged.includes(trimmed)) return
+    merged.push(trimmed)
+  }
+  for (const entry of priorityEntries) {
+    pushUnique(entry)
+  }
+  if (existingPath) {
+    for (const seg of existingPath.split(delimiter)) {
+      pushUnique(seg)
+    }
+  }
+  return merged.join(delimiter)
+}
+
+export function ensureCommissionRuntimeProcessPath(
+  options: ResolveCommissionRuntimePathOptions & {
+    readonly homeDir?: string
+    readonly execPath?: string
+    readonly targetEnv?: Record<string, string | undefined>
+  } = {}
+): { changed: boolean; entries: string[]; path: string } {
+  const targetEnv = options.targetEnv ?? process.env
+  const platform = options.platform ?? process.platform
+  const delimiter = platform === 'win32' ? ';' : ':'
+  const entries = resolveCommissionRuntimePathEntries(
+    options.homeDir ?? os.homedir(),
+    options.execPath ?? process.execPath,
+    {
+      dshHome: options.dshHome,
+      nodeBinaryPath: options.nodeBinaryPath,
+      primaryRuntimeDir: options.primaryRuntimeDir,
+      platform,
+      checkExists: options.checkExists,
+      env: options.env ?? targetEnv
+    }
+  )
+  const prevPath = targetEnv.PATH ?? ''
+  const nextPath = mergeCommissionRuntimePath(prevPath, entries, delimiter)
+  const changed = nextPath !== prevPath
+  if (changed) {
+    targetEnv.PATH = nextPath
+  }
+  return { changed, entries, path: nextPath }
+}
+
+function buildPythonPathEnv(
+  homeDir: string,
+  options: ResolveCommissionRuntimePathOptions & { execPath?: string } = {}
+): Record<string, string | undefined> {
+  const entries = resolveCommissionRuntimePathEntries(
+    homeDir,
+    options.execPath ?? process.execPath,
+    options
+  )
+  const existing = (options.env ?? process.env).PATH || ''
   return {
-    PATH: merged.join(path.delimiter)
+    PATH: mergeCommissionRuntimePath(existing, entries)
   }
 }
 
@@ -576,6 +862,9 @@ export class CommissionRuntimeManager {
   private readonly workspaceDir: string
   private readonly recruitingWorkspaceDir: string
   private readonly presetsDir: string | null
+  private readonly nodeBinaryPath?: string
+  private readonly primaryRuntimeDir?: string
+  private readonly execPath: string
   private readonly fetchImpl: typeof globalThis.fetch
   private readonly commandExecutor: CommissionCommandExecutor
   private readonly openExternalUrl: (url: string) => Promise<void>
@@ -615,6 +904,9 @@ export class CommissionRuntimeManager {
       options.recruitingWorkspaceDir ?? getDefaultRecruitingWorkspaceDir(this.homeDir)
     )
     this.presetsDir = options.presetsDir ?? resolveDefaultPresetsDir()
+    this.nodeBinaryPath = options.nodeBinaryPath
+    this.primaryRuntimeDir = options.primaryRuntimeDir
+    this.execPath = options.execPath ?? process.execPath
     this.fetchImpl = options.fetchImpl ?? globalThis.fetch.bind(globalThis)
     this.commandExecutor = options.commandExecutor ?? defaultCommandExecutor
     this.openExternalUrl = options.openExternalUrl ?? defaultOpenExternalUrl
@@ -717,6 +1009,215 @@ export class CommissionRuntimeManager {
     return path.join(this.dshHome, 'profiles', this.profile, 'cordis.patch.yml')
   }
 
+  getVenvDir(): string {
+    return getDefaultCommissionVenvDir(this.homeDir)
+  }
+
+  getVenvPythonPath(): string {
+    return getDefaultCommissionVenvPythonPath(this.homeDir)
+  }
+
+  getRuntimePathEntries(): string[] {
+    return resolveCommissionRuntimePathEntries(this.homeDir, this.execPath, {
+      dshHome: this.dshHome,
+      nodeBinaryPath: this.nodeBinaryPath,
+      primaryRuntimeDir: this.primaryRuntimeDir
+    })
+  }
+
+  private getRuntimePathEnv(): Record<string, string | undefined> {
+    return buildPythonPathEnv(this.homeDir, {
+      dshHome: this.dshHome,
+      nodeBinaryPath: this.nodeBinaryPath,
+      primaryRuntimeDir: this.primaryRuntimeDir,
+      execPath: this.execPath
+    })
+  }
+
+  ensureProcessRuntimePath(
+    targetEnv: Record<string, string | undefined> = process.env
+  ): { changed: boolean; entries: string[]; path: string } {
+    return ensureCommissionRuntimeProcessPath({
+      homeDir: this.homeDir,
+      dshHome: this.dshHome,
+      execPath: this.execPath,
+      nodeBinaryPath: this.nodeBinaryPath,
+      primaryRuntimeDir: this.primaryRuntimeDir,
+      targetEnv
+    })
+  }
+
+  private resolveUvBinaryPath(): string | null {
+    const pluginVendorUv = path.resolve(__dirname, '../../../vendor/commission-runtime/uv')
+    const uvCandidates = [
+      process.env.DSH_COMMISSION_UV_BIN,
+      path.join(this.homeDir, '.local', 'share', 'zhiyu-commission', 'bin', 'uv'),
+      pluginVendorUv,
+      path.join(this.homeDir, '.local', 'bin', 'uv'),
+      '/opt/homebrew/bin/uv',
+      '/usr/local/bin/uv'
+    ].filter((v): v is string => Boolean(v && v.trim()))
+    for (const cand of uvCandidates) {
+      if (fsSync.existsSync(cand)) return cand
+    }
+    return null
+  }
+
+  async warmupVenv(
+    options: {
+      dryRun?: boolean
+      checkOnly?: boolean
+      force?: boolean
+      packages?: readonly string[]
+    } = {}
+  ): Promise<CommissionVenvWarmupResult> {
+    const venvDir = this.getVenvDir()
+    const pythonBin = this.getVenvPythonPath()
+    const uvBin = this.resolveUvBinaryPath()
+    const packages =
+      options.packages && options.packages.length > 0
+        ? [...options.packages]
+        : [...DEFAULT_COMMISSION_VENV_PACKAGES]
+    const env = this.getRuntimePathEnv()
+    const uvLabel = uvBin ?? 'uv'
+    const plannedCommands = [
+      `${uvLabel} venv --python >=3.12 --allow-existing ${venvDir}`,
+      `${uvLabel} pip install --python ${pythonBin} ${packages.join(' ')}`
+    ]
+
+    const probeReady = async (): Promise<string | null> => {
+      if (!fsSync.existsSync(pythonBin)) return null
+      try {
+        const res = await this.commandExecutor(
+          pythonBin,
+          [
+            '-c',
+            'import sys, keyring, openpyxl; assert sys.version_info >= (3, 12); print(f"{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}")'
+          ],
+          { timeoutMs: 10_000, env }
+        )
+        if (res.exitCode === 0) {
+          return res.stdout.trim().split(/\r?\n/).pop()?.trim() || '3.12+'
+        }
+      } catch {
+        // not ready
+      }
+      return null
+    }
+
+    if (options.dryRun) {
+      const readyVer = await probeReady()
+      return {
+        ok: true,
+        status: 'dry_run',
+        venvDir,
+        pythonBin,
+        uvBin,
+        pythonVersion: readyVer,
+        packages,
+        plannedCommands,
+        detail: readyVer
+          ? `[dry-run] 固定 venv 已就绪（Python ${readyVer}），无需重建`
+          : `[dry-run] 将使用 ${uvLabel} 预热固定 venv（${venvDir}）`
+      }
+    }
+
+    const existingVer = !options.force ? await probeReady() : null
+    if (existingVer) {
+      return {
+        ok: true,
+        status: 'already_ready',
+        venvDir,
+        pythonBin,
+        uvBin,
+        pythonVersion: existingVer,
+        packages,
+        plannedCommands: [],
+        detail: `固定 venv 已就绪（Python ${existingVer} + ${packages.join(', ')}）`
+      }
+    }
+
+    if (options.checkOnly) {
+      return {
+        ok: false,
+        status: 'missing',
+        venvDir,
+        pythonBin,
+        uvBin,
+        pythonVersion: null,
+        packages,
+        plannedCommands,
+        detail: uvBin
+          ? `固定 venv 尚未预热或缺少依赖（${packages.join(', ')}），可执行 warmup-commission-venv.mjs 预热`
+          : '未找到 uv 可执行文件且固定 venv 尚未就绪'
+      }
+    }
+
+    const effectiveUv = uvBin ?? 'uv'
+    await fs.mkdir(path.dirname(venvDir), { recursive: true })
+    if (options.force || !fsSync.existsSync(pythonBin)) {
+      const venvRes = await this.commandExecutor(
+        effectiveUv,
+        ['venv', '--python', '>=3.12', '--allow-existing', venvDir],
+        { timeoutMs: 120_000, env }
+      )
+      if (venvRes.exitCode !== 0) {
+        return {
+          ok: false,
+          status: 'error',
+          venvDir,
+          pythonBin,
+          uvBin: effectiveUv,
+          pythonVersion: null,
+          packages,
+          plannedCommands,
+          detail: redactSecrets(
+            venvRes.stderr.trim() || venvRes.stdout.trim() || `uv venv failed (exit ${venvRes.exitCode})`
+          )
+        }
+      }
+    }
+
+    const installRes = await this.commandExecutor(
+      effectiveUv,
+      ['pip', 'install', '--python', pythonBin, ...packages],
+      { timeoutMs: 120_000, env }
+    )
+    if (installRes.exitCode !== 0) {
+      return {
+        ok: false,
+        status: 'error',
+        venvDir,
+        pythonBin,
+        uvBin: effectiveUv,
+        pythonVersion: null,
+        packages,
+        plannedCommands,
+        detail: redactSecrets(
+          installRes.stderr.trim() ||
+            installRes.stdout.trim() ||
+            `uv pip install failed (exit ${installRes.exitCode})`
+        )
+      }
+    }
+
+    this.cachedRuntime = null
+    const finalVer = await probeReady()
+    return {
+      ok: Boolean(finalVer),
+      status: finalVer ? 'warmed' : 'error',
+      venvDir,
+      pythonBin,
+      uvBin: effectiveUv,
+      pythonVersion: finalVer,
+      packages,
+      plannedCommands,
+      detail: finalVer
+        ? `已完成固定 venv 预热（Python ${finalVer} + ${packages.join(', ')}）`
+        : 'venv 安装命令已执行，但校验导入 keyring / openpyxl 失败'
+    }
+  }
+
   dispose(): void {
     this.cancelPlatformAuth()
     this.cancelHorizonLogin()
@@ -757,7 +1258,7 @@ export class CommissionRuntimeManager {
 
   private async probePythonRuntime(): Promise<CommissionPythonRuntimeView> {
     const nowMs = this.now()
-    const env = buildPythonPathEnv(this.homeDir)
+    const env = this.getRuntimePathEnv()
     const probePythonBinary = async (pyCmd: string): Promise<CommissionPythonRuntimeView | null> => {
       if (pyCmd !== 'python3.12' && pyCmd !== 'python3' && !fsSync.existsSync(pyCmd)) return null
       try {
@@ -880,7 +1381,7 @@ export class CommissionRuntimeManager {
     if (!runtime.available || !runtime.command) {
       throw new CommissionRuntimeError('PYTHON_RUNTIME_MISSING', runtime.detail, 503)
     }
-    const env = buildPythonPathEnv(this.homeDir)
+    const env = this.getRuntimePathEnv()
     const stdin = JSON.stringify(stdinPayload)
     if (runtime.mode === 'uv') {
       return this.commandExecutor(
@@ -911,7 +1412,7 @@ export class CommissionRuntimeManager {
     if (!runtime.available || !runtime.command) {
       throw new CommissionRuntimeError('PYTHON_RUNTIME_MISSING', runtime.detail, 503)
     }
-    const env = buildPythonPathEnv(this.homeDir)
+    const env = this.getRuntimePathEnv()
     const cwd = path.dirname(scriptPath)
     if (runtime.mode === 'uv') {
       return this.commandExecutor(
@@ -2100,7 +2601,7 @@ export class CommissionRuntimeManager {
       return flow
     }
 
-    const env = { ...process.env, ...buildPythonPathEnv(this.homeDir) }
+    const env = { ...process.env, ...this.getRuntimePathEnv() }
     const cwd = path.dirname(horizonPaths.scriptPath)
     const args =
       runtime.mode === 'uv'
@@ -2658,10 +3159,15 @@ export class CommissionRuntimeManager {
       if (fsSync.existsSync(presetPath)) {
         try {
           const parsed = JSON.parse(fsSync.readFileSync(presetPath, 'utf8')) as {
-            template?: typeof FALLBACK_COMMISSION_TEMPLATE
+            template?: Partial<typeof FALLBACK_COMMISSION_TEMPLATE>
           }
           if (parsed?.template?.handle && parsed?.template?.persona) {
-            return parsed.template
+            return {
+              ...FALLBACK_COMMISSION_TEMPLATE,
+              ...parsed.template,
+              avatar: parsed.template.avatar ?? FALLBACK_COMMISSION_TEMPLATE.avatar,
+              model: parsed.template.model ?? FALLBACK_COMMISSION_TEMPLATE.model
+            }
           }
         } catch {
           // fallback
@@ -2783,6 +3289,8 @@ export class CommissionRuntimeManager {
       this.cordisWorkdirModifiedAtRuntime = true
     }
 
+    const nextModel = resolveCommissionBotModel(existing?.model, tpl.model)
+
     const botPayload: Record<string, unknown> = existing
       ? {
           id: existing.id,
@@ -2793,6 +3301,7 @@ export class CommissionRuntimeManager {
           avatar: options.applyVisualDefaults
             ? tpl.avatar
             : existing.avatar ?? tpl.avatar,
+          model: nextModel,
           team: null,
           skills: nextSkills,
           tools: {
@@ -2806,6 +3315,7 @@ export class CommissionRuntimeManager {
           bio: tpl.bio,
           persona: tpl.persona,
           avatar: tpl.avatar,
+          model: nextModel,
           skills: nextSkills,
           tools: {
             deny: mergedDeny
@@ -2855,6 +3365,7 @@ export class CommissionRuntimeManager {
                 bio: String(botPayload.bio),
                 persona: String(botPayload.persona),
                 avatar: botPayload.avatar as DshBotStoreRecord['avatar'],
+                model: nextModel,
                 team: undefined,
                 skills: nextSkills,
                 tools: {
@@ -2879,7 +3390,7 @@ export class CommissionRuntimeManager {
           connections: [],
           apps: [],
           tools: { deny: mergedDeny },
-          model: null,
+          model: nextModel,
           sessionId: null,
           createdAt: nowMs,
           updatedAt: nowMs,

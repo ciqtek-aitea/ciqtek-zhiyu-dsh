@@ -10087,6 +10087,11 @@ export async function apply(
     ctx.logger?.warn?.(event.message)
   })
 
+  // Item #418: Ensure DSH Host process PATH includes fixed commission venv, uv, and standalone DSH node
+  // so `dsh-bash-local` (`bash -c` via `scrubbedParentEnv()`) resolves `uv`/`python3`/`node` even on
+  // blank macOS Finder-launched GUI sessions (`PATH=/usr/bin:/bin:/usr/sbin:/sbin`).
+  host.commissionRuntimeManager.ensureProcessRuntimePath()
+
   // Optional native DSH services (`llm`, `settings`, `agents`) for AI job-prompt drafting/polishing
   ctx.inject(['llm'], (llmCtx) => {
     const llm = llmCtx.llm
@@ -11017,6 +11022,15 @@ export async function apply(
                 reason: scopePreDecision.reason
               }
             }
+          }
+
+          // Item #418: Self-heal DSH Host process PATH right before `@xs` invokes native `bash`
+          // so `uv`, fixed `venv` Python, and standalone `node` stay resolvable even if PATH changed.
+          if (
+            callerDomain === 'commission' &&
+            (exec.name === 'bash' || exec.name === 'bash_persistent')
+          ) {
+            host.commissionRuntimeManager.ensureProcessRuntimePath()
           }
 
           // Hard cross-domain boundary between Recruiting Team and Sales Commission Specialist
