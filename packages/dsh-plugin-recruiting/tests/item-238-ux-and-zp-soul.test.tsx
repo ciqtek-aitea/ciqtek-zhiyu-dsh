@@ -648,7 +648,11 @@ describe('Item #238-4: @zp product-capability runtime prompt & soul isolation', 
       }
       return {
         svc,
-        latestActive: () => [...active].reverse().find((s) => !s.disposed)
+        latestActive: (name?: string) =>
+          [...active]
+            .reverse()
+            .find((s) => !s.disposed && (name === undefined || s.name === name)),
+        activeNames: () => active.filter((s) => !s.disposed).map((s) => s.name)
       }
     }
 
@@ -702,20 +706,29 @@ describe('Item #238-4: @zp product-capability runtime prompt & soul isolation', 
         commissionOptions: { homeDir: tmpRoot, dshHome }
       })
 
-      // 1. @zp gets product-capability guide
-      expect(zpPromptStore.latestActive()?.name).toBe('recruiting:policy')
-      expect(zpPromptStore.latestActive()?.text).toContain(ZP_PRODUCT_CAPABILITY_GUIDE)
+      // 1. @zp gets product-capability guide + dynamic scheduled SOP V3 section
+      expect(zpPromptStore.latestActive('recruiting:policy')?.name).toBe('recruiting:policy')
+      expect(zpPromptStore.latestActive('recruiting:policy')?.text).toContain(
+        ZP_PRODUCT_CAPABILITY_GUIDE
+      )
+      expect(zpPromptStore.latestActive('recruiting:scheduled-sop-v3')?.order).toBe(110)
 
-      // 2. @boss specialist does NOT get @zp product-capability guide
-      expect(bossPromptStore.latestActive()?.name).toBe('recruiting:policy')
-      expect(bossPromptStore.latestActive()?.text).not.toContain(ZP_PRODUCT_CAPABILITY_GUIDE)
+      // 2. @boss specialist does NOT get @zp product-capability guide, DOES get dynamic scheduled SOP V3
+      expect(bossPromptStore.latestActive('recruiting:policy')?.name).toBe('recruiting:policy')
+      expect(bossPromptStore.latestActive('recruiting:policy')?.text).not.toContain(
+        ZP_PRODUCT_CAPABILITY_GUIDE
+      )
+      expect(bossPromptStore.latestActive('recruiting:scheduled-sop-v3')?.order).toBe(110)
 
-      // 3. @xs commission bot gets commission:isolation ONLY (never recruiting prompt or @zp guide)
-      expect(xsPromptStore.latestActive()?.name).toBe('commission:isolation')
-      expect(xsPromptStore.latestActive()?.text).not.toContain(ZP_PRODUCT_CAPABILITY_GUIDE)
-      expect(xsPromptStore.latestActive()?.text).not.toContain('审阅台准入铁律')
+      // 3. @xs commission bot gets commission:isolation ONLY (never recruiting prompt, @zp guide, or SOP V3)
+      expect(xsPromptStore.activeNames()).toEqual(['commission:isolation'])
+      expect(xsPromptStore.latestActive('commission:isolation')?.text).not.toContain(
+        ZP_PRODUCT_CAPABILITY_GUIDE
+      )
+      expect(xsPromptStore.latestActive('commission:isolation')?.text).not.toContain('审阅台准入铁律')
+      expect(xsPromptStore.latestActive('commission:isolation')?.text).not.toContain('SOP V3')
 
-      // 4. External [DINGTALK_HM_SESSION] event on @zp immediately strips ZP_PRODUCT_CAPABILITY_GUIDE
+      // 4. External [DINGTALK_HM_SESSION] event on @zp immediately strips BOTH ZP_PRODUCT_CAPABILITY_GUIDE and scheduled SOP V3
       for (const fn of eventHandlers.get('session/event') ?? []) {
         fn('sess-zp', {
           type: 'turn/start',
@@ -723,13 +736,19 @@ describe('Item #238-4: @zp product-capability runtime prompt & soul isolation', 
           text: `${DINGTALK_HM_SESSION_MARKER} 帮我确认一下高级算法岗位需求`
         })
       }
-      expect(zpPromptStore.latestActive()?.text).not.toContain(ZP_PRODUCT_CAPABILITY_GUIDE)
+      expect(zpPromptStore.latestActive('recruiting:policy')?.text).not.toContain(
+        ZP_PRODUCT_CAPABILITY_GUIDE
+      )
+      expect(zpPromptStore.latestActive('recruiting:scheduled-sop-v3')).toBeUndefined()
 
-      // 5. Once HM turn ends, @zp restores normal HR product-capability guide
+      // 5. Once HM turn ends, @zp restores normal HR product-capability guide and scheduled SOP V3
       for (const fn of eventHandlers.get('session/event') ?? []) {
         fn('sess-zp', { type: 'turn/end', sessionId: 'sess-zp' })
       }
-      expect(zpPromptStore.latestActive()?.text).toContain(ZP_PRODUCT_CAPABILITY_GUIDE)
+      expect(zpPromptStore.latestActive('recruiting:policy')?.text).toContain(
+        ZP_PRODUCT_CAPABILITY_GUIDE
+      )
+      expect(zpPromptStore.latestActive('recruiting:scheduled-sop-v3')?.order).toBe(110)
     } finally {
       for (const d of disposers) d()
       await fs.rm(tmpRoot, { recursive: true, force: true })

@@ -334,14 +334,58 @@ const RECRUITING_SYSTEM_PROMPT_BASE = [
 export interface RecruitingSystemPromptOptions {
   /** True ONLY for the `@zp` recruiting dispatcher session; false for specialists. */
   readonly isDispatcher?: boolean
-  /** True for `@xs` / sales commission sessions; strictly suppresses `@zp` product guide. */
+  /** True for `@xs` / sales commission sessions; strictly suppresses `@zp` product guide & scheduled SOP V3. */
   readonly isCommissionSession?: boolean
-  /** True for external `[DINGTALK_HM_SESSION]` sessions; strictly suppresses `@zp` product guide. */
+  /** True for external `[DINGTALK_HM_SESSION]` sessions; strictly suppresses `@zp` product guide & scheduled SOP V3. */
   readonly isDingTalkHmSession?: boolean
   /** Platforms temporarily disabled/hidden on this device (`[]` = all 4 open). */
   readonly disabledPlatforms?: readonly PlatformId[]
   /** Optional authoritative dedicated account-scope block injected for account-bound bots. */
   readonly boundAccountScopePrompt?: string | null
+  /**
+   * Whether to inline `RECRUITING_SCHEDULED_ROUND_SOP_V3` inside `buildRecruitingSystemPrompt`
+   * (default `true`; set to `false` when attached via dedicated `recruiting:scheduled-sop-v3`
+   * section at order 110 so agents never receive duplicate tokens).
+   */
+  readonly includeScheduledRoundSop?: boolean
+}
+
+export const RECRUITING_SCHEDULED_SOP_SECTION_NAME = 'recruiting:scheduled-sop-v3' as const
+export const RECRUITING_SCHEDULED_SOP_SECTION_ORDER = 110 as const
+
+/**
+ * Authoritative runtime Scheduled-Round SOP V3 dynamically injected into recruiting agents
+ * (`@zp` / `@boss*` / `@zhilian*`, strictly NEVER `@xs` commission or `[DINGTALK_HM_SESSION]`).
+ * Automatically overrides legacy/omitted wording in existing scheduled task prompts on every
+ * plugin upgrade while preserving each task's HR-defined job title, greet target, screening
+ * criteria, interviewer routing, and account binding, and strictly honoring the Liepin freeze.
+ */
+export const RECRUITING_SCHEDULED_ROUND_SOP_V3 = [
+  '## 引擎动态定时寻聘规范（SOP V3 · 实时覆盖旧版定时任务提示词）',
+  '触发与边界：仅当本轮由**招聘定时任务**触发（`[SCHEDULE REMINDER BATCH]` / 定时寻聘轮 / 定时进展汇报）时生效；**明确排除非招聘定时任务（如科技早报、销售提成等）**，且严格遵守猎聘冻结与本机 `disabledPlatforms` 策略（仅覆盖已开放的 BOSS直聘 / 智联招聘）。本动态规范**自动覆盖存量旧版定时任务提示词中的过时或遗漏步骤**，同时 100% 保留任务中 HR 原定的岗位名称、打招呼目标数、初筛标准、面试官路由与账号绑定：',
+  '1. **先清存量与跨岗附件**：每轮首步先调 `recruit_channel_inbox({ platform, mode: "reconcile" })` 清点全账号待收附件（含跨岗与 72h 兜底）及候选人回复，优先下载附件原件入校准台（BOSS 待接受先 `accept_attachment` 再 `download`），只读 `history` 绝不提前清红点；',
+  '2. **站内沟通补证必带原话落盘**：在站内沟通或读取聊天记录中确认到简历未体现的关键实操经历、核心技能/设备工艺、资格证书（如叉车证）、期望薪资、到岗时间、意向城市或在职状态时，调 `recruit_round_save_review` 同步写入 `communicationConfirmations`（必填 `topic`/`label`/`conclusion`/`candidateQuote` 候选人原话摘录，严禁脑补、严禁写手机号/邮箱/微信/身份证）与 `handoffProfile`，推知遇时自动随 `profile + reason` 呈现给面试官；',
+  '3. **BOSS 搜索畅聊卡真实查余量 + 零空转请示**：BOSS 搜索池未授权时绝不空翻，调 `recruit_channel_quota({ platform: "boss" })` 查真实 `search-chat` 余量——`0` 张直接走免费推荐池，`>0` 张一次性报出真实余量请示 HR 对话同意（严禁提不存在的「BOSS 页签预算开关」），由 `@zp` 获批后一键解锁不限单轮上限；',
+  '4. **跨岗积压主动诉说 & 停招老岗一次性归档**：收到 `crossJobBacklogNotice` / `crossJobBacklogNotices`（含定时进展汇报调用 `recruit_local_ledger_summary`）时，在汇报末尾用 1–2 行业务人话主动告知其他在招岗真实积压，并对未询问过的已下线停招老岗一次性问 HR 是否归档静音。'
+].join('\n')
+
+export function buildRecruitingScheduledRoundSopV3(options?: {
+  readonly disabledPlatforms?: readonly PlatformId[]
+}): string {
+  const disabledPlatforms = normalizeDisabledPlatforms(options?.disabledPlatforms)
+  if (disabledPlatforms.length === 0) {
+    return RECRUITING_SCHEDULED_ROUND_SOP_V3
+  }
+  const enabledPlatforms = getEnabledPlatforms(disabledPlatforms)
+  const enabledDesc =
+    enabledPlatforms.length > 0
+      ? enabledPlatforms.map((p) => PLATFORM_DISPLAY_LABELS[p]).join('、')
+      : '无'
+  const disabledDesc = disabledPlatforms.map((p) => PLATFORM_DISPLAY_LABELS[p]).join('、')
+  return [
+    RECRUITING_SCHEDULED_ROUND_SOP_V3,
+    `- 本机平台定时范围硬约束：${disabledDesc} 已在本机停用/隐藏，定时轮严格仅执行 ${enabledDesc}，严禁触碰或派单给 ${disabledDesc}。`
+  ].join('\n')
 }
 
 /**
@@ -406,6 +450,13 @@ export function buildRecruitingSystemPrompt(
     options?.isDingTalkHmSession !== true
   if (includeZpProductGuide) {
     sections.push(ZP_PRODUCT_CAPABILITY_GUIDE)
+  }
+  const includeScheduledRoundSop =
+    options?.includeScheduledRoundSop !== false &&
+    options?.isCommissionSession !== true &&
+    options?.isDingTalkHmSession !== true
+  if (includeScheduledRoundSop) {
+    sections.push(buildRecruitingScheduledRoundSopV3({ disabledPlatforms }))
   }
   return sections.join('\n')
 }
@@ -4149,9 +4200,22 @@ export function buildRecruitingDshToolSpecs(
       value,
       projectRecruitingInboxOutput(value, args)
     )
-    const text = warningBanner
-      ? `${warningBanner}\n\n${JSON.stringify(projected)}`
-      : JSON.stringify(projected)
+    const obj = asObj(projected)
+    const dataObj = asObj(obj?.data)
+    const noticeObj = asObj(dataObj?.crossJobBacklogNotice)
+    const proactiveReminder =
+      noticeObj?.hasNotice === true &&
+      typeof noticeObj.proactiveReminderZh === 'string' &&
+      noticeObj.proactiveReminderZh.trim().length > 0
+        ? noticeObj.proactiveReminderZh.trim()
+        : null
+    const banners: string[] = []
+    if (warningBanner) banners.push(warningBanner)
+    if (proactiveReminder) banners.push(proactiveReminder)
+    const text =
+      banners.length > 0
+        ? `${banners.join('\n\n')}\n\n${JSON.stringify(projected)}`
+        : JSON.stringify(projected)
     return [{ type: 'text', text }]
   }
 
@@ -9449,7 +9513,32 @@ export function buildRecruitingDshToolSpecs(
       },
       output: {
         schema: LOCAL_LEDGER_SUMMARY_OUTPUT_SCHEMA,
-        render: renderJsonText
+        render: (args, value) => {
+          const obj = asObj(value)
+          const notices = Array.isArray(obj?.crossJobBacklogNotices)
+            ? (obj.crossJobBacklogNotices as unknown[])
+            : []
+          const reminders: string[] = []
+          for (const item of notices) {
+            const rec = asObj(item)
+            if (
+              rec?.hasNotice === true &&
+              typeof rec.proactiveReminderZh === 'string' &&
+              rec.proactiveReminderZh.trim().length > 0
+            ) {
+              reminders.push(rec.proactiveReminderZh.trim())
+            }
+          }
+          if (reminders.length === 0) {
+            return renderJsonText(args, value)
+          }
+          return [
+            {
+              type: 'text',
+              text: `${reminders.join('\n')}\n\n${JSON.stringify(value, null, 2)}`
+            }
+          ]
+        }
       },
       execute: async (args, exec) => {
         const parsed = localLedgerSummaryInputSchema.safeParse(args)
@@ -12248,12 +12337,23 @@ export async function apply(
 
       let currentMode = host.configStore.getDispatcherSummaryOnlySync()
       let currentDisabledKey = host.configStore.getDisabledPlatformsSync().join(',')
-      const resolveAgentPromptText = (): string => {
+      const resolveAgentPromptState = (): {
+        policyText: string
+        scheduledSopText: string | null
+      } => {
         const isDispatcher = domainResolver.isDispatcherSession(sessionId)
         const isDingTalkHmSession =
           activeDingTalkHmSessions.has(sessionId) || hasDingTalkHmSessionMarker(agent)
         const resolvedBot = domainResolver.resolveBotForSession(sessionId)
         const binding = host.accountBotService.getBindingByBotSync(resolvedBot)
+        const botHandle =
+          typeof resolvedBot?.handle === 'string' ? resolvedBot.handle.trim().toLowerCase() : ''
+        const isLiepinSpecialist =
+          !isDispatcher &&
+          (binding?.platform === 'liepin' ||
+            botHandle === 'liepin' ||
+            botHandle.startsWith('liepin-'))
+        const disabledPlatforms = host.configStore.getDisabledPlatformsSync()
         let boundAccountScopePrompt: string | null = null
         if (binding && binding.accountId !== DEFAULT_ACCOUNT_SLOT_ID) {
           const st = host.coordinator.getStatus(binding.platform, binding.accountId)
@@ -12267,32 +12367,63 @@ export async function apply(
             handle: binding.handle
           })
         }
-        return buildRecruitingSystemPrompt(currentMode, {
+        const policyText = buildRecruitingSystemPrompt(currentMode, {
           isDispatcher,
           isCommissionSession: false,
           isDingTalkHmSession,
-          disabledPlatforms: host.configStore.getDisabledPlatformsSync(),
-          boundAccountScopePrompt
+          disabledPlatforms,
+          boundAccountScopePrompt,
+          includeScheduledRoundSop: false
         })
+        const scheduledSopText =
+          !isDingTalkHmSession && !isLiepinSpecialist
+            ? buildRecruitingScheduledRoundSopV3({ disabledPlatforms })
+            : null
+        return { policyText, scheduledSopText }
       }
-      let currentText = resolveAgentPromptText()
-      let disposeSection = promptSvc.section({
+      const initialState = resolveAgentPromptState()
+      let currentPolicyText = initialState.policyText
+      let currentScheduledSopText = initialState.scheduledSopText
+      let disposePolicySection = promptSvc.section({
         name: 'recruiting:policy',
         order: 100,
-        text: currentText,
+        text: currentPolicyText,
         interpolate: false
       })
+      let disposeScheduledSopSection: (() => void) | null =
+        currentScheduledSopText !== null
+          ? promptSvc.section({
+              name: RECRUITING_SCHEDULED_SOP_SECTION_NAME,
+              order: RECRUITING_SCHEDULED_SOP_SECTION_ORDER,
+              text: currentScheduledSopText,
+              interpolate: false
+            })
+          : null
       const refreshSection = () => {
-        const nextText = resolveAgentPromptText()
-        if (nextText === currentText) return
-        currentText = nextText
-        disposeSection()
-        disposeSection = promptSvc.section({
-          name: 'recruiting:policy',
-          order: 100,
-          text: currentText,
-          interpolate: false
-        })
+        const nextState = resolveAgentPromptState()
+        if (nextState.policyText !== currentPolicyText) {
+          currentPolicyText = nextState.policyText
+          disposePolicySection()
+          disposePolicySection = promptSvc.section({
+            name: 'recruiting:policy',
+            order: 100,
+            text: currentPolicyText,
+            interpolate: false
+          })
+        }
+        if (nextState.scheduledSopText !== currentScheduledSopText) {
+          currentScheduledSopText = nextState.scheduledSopText
+          disposeScheduledSopSection?.()
+          disposeScheduledSopSection =
+            currentScheduledSopText !== null
+              ? promptSvc.section({
+                  name: RECRUITING_SCHEDULED_SOP_SECTION_NAME,
+                  order: RECRUITING_SCHEDULED_SOP_SECTION_ORDER,
+                  text: currentScheduledSopText,
+                  interpolate: false
+                })
+              : null
+        }
       }
       const unsubConfig = host.configStore.onConfigChange((nextCfg) => {
         const nextDisabledKey = normalizeDisabledPlatforms(nextCfg.disabledPlatforms).join(',')
@@ -12310,7 +12441,8 @@ export async function apply(
       perAgentDisposers.set(sessionId, () => {
         scopedPromptRefreshers.delete(sessionId)
         unsubConfig()
-        disposeSection()
+        disposeScheduledSopSection?.()
+        disposePolicySection()
       })
     }
 

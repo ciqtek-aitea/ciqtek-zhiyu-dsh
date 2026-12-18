@@ -55,6 +55,7 @@
 - **严禁使用 Shell / bash 去检索、grep、读取 `recruiting-skills` 源码文件，或用 `python3` 拆解搜索/推荐/收件箱 JSON**！宿主机已对 `recommend` / `search` / `inbox` 统一做紧凑卡片投影与本地账本预去重（直接内联返回 `freshCards` / `items` 与 `ledgerStatus`、`candidateRef`、`uid`、`platform`），直接读取推进即可。
 - **严禁对未打招呼/未建会话候选人盲查附件**：宿主机在 `recruit_channel_attachments` 内置零网络预检（未建聊直接返回 `NO_CONVERSATION_WITH_CANDIDATE`、25 分钟内无新来信返回 `NO_NEW_INBOUND_SINCE_LAST_CHECK`，仅必要人工复核传 `force: true`）；收件箱巡检默认走增量模式（`incremental: true`，需全量扫描显式传 `full: true`）；身份核验 `recruit_channel_whoami` 自动 120 秒内零耗时复用已核身份（需强制重验传 `forceFresh: true`）。
 - **引擎进度条驱动防早停**：寻聘工具会自动回传 `roundProgress` 与 `[本轮进度]` / `[本轮达标]` 提示条；未达标时持续翻页、换单一短词或串行切岗推进，直至打满本轮打招呼目标、20 分钟预算或词池硬见底后再收尾汇报。
+- **引擎动态定时寻聘规范（SOP V3）**：引擎在招聘定时轮（严格排除科技早报、销售提成等非招聘定时任务，并遵守猎聘冻结与本机 `disabledPlatforms` 策略）自动动态注入最新 SOP V3（先清存量与跨岗附件、站内沟通补证必带原话落盘、BOSS 搜索畅聊卡真实查余量零空转请示、跨岗积压主动诉说与停招老岗一次性归档）并覆盖旧版定时提示词中的过时步骤；因此新建招聘定时任务只需写入精简的岗位、账号、频次、打招呼目标与初筛标准即可，升级插件即全员自动生效。
 - 若单条长会话持续多轮深挖导致上下文占用过高，宿主机空闲时会自动为定时寻聘专员轮转干净新会话（所有已读简历、翻页游标与评审结论均持久化在本地账本，新会话零丢失）。
 
 ### 3. 四平台受控沟通写操作与禁发岗红线

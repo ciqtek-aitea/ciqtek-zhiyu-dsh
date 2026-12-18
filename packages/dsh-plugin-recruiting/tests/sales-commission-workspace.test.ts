@@ -438,12 +438,16 @@ describe('Sales Commission Specialist: 4-Layer Isolation, Dedicated File Workspa
       commissionOptions: { homeDir: tmpHome, dshHome }
     })
 
-    // Wall 1: Recruiting bot got recruiting:policy; Commission Bot got ONLY commission:isolation (ZERO recruiting prompt!)
+    // Wall 1: Recruiting bot got recruiting:policy + recruiting:scheduled-sop-v3; Commission Bot got ONLY commission:isolation (ZERO recruiting prompt!)
     expect(rootSections.length).toBe(0)
-    expect(agentSections.get('sess-zp')?.map((s) => s.name)).toEqual(['recruiting:policy'])
+    expect(agentSections.get('sess-zp')?.map((s) => s.name)).toEqual([
+      'recruiting:policy',
+      'recruiting:scheduled-sop-v3'
+    ])
     expect(agentSections.get('sess-comm')?.map((s) => s.name)).toEqual(['commission:isolation'])
     expect(agentSections.get('sess-comm')?.[0].text).toContain('sales-commission')
     expect(agentSections.get('sess-comm')?.[0].text).not.toContain('recruit_channel_greet')
+    expect(agentSections.get('sess-comm')?.[0].text).not.toContain('SOP V3')
 
     // Wall 3: Cross-domain guard blocks @zp -> @commission AND @commission -> @zp
     const guardBlock = guardFn?.({
