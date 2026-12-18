@@ -517,6 +517,7 @@ export interface CandidatePushState {
   status: CandidatePushStatus
   requestId: string | null
   batchId: string | null
+  pushedAt?: string | null
   reconciledAt?: string | null
   lastError?: string | null
   pushMode?: CandidatePushMode | null
@@ -817,6 +818,7 @@ export interface PushTransaction {
   locked: boolean
   createdAt: string
   updatedAt: string
+  pushedAt?: string | null
   reconciledAt: string | null
   lastError: string | null
 }

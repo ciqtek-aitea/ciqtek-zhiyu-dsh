@@ -49,6 +49,15 @@ import {
   sameNamespaceExplicitUidsConflict
 } from '../../shared/dedup-semantics.js'
 import {
+  buildSucceededPushTransactionIndex,
+  extractGenuinePushStateTimestamp,
+  isValidIsoTimestamp,
+  matchSucceededPushTransaction,
+  mergeSameRankPushStates,
+  pickEarlierValidIso,
+  pickLaterValidIso
+} from '../../shared/push-timestamp.js'
+import {
   extractSourcingChannelFromResumePayload,
   inferSourcingChannelFromIdentifier,
   normalizeSourcingChannel
@@ -940,7 +949,11 @@ function mergeUnlockedContact(
         ? { mobileType: existing.mobileType }
         : {}),
     source: 'platform_online_resume',
-    capturedAt: incoming?.capturedAt ?? existing?.capturedAt ?? new Date().toISOString()
+    capturedAt:
+      pickEarlierValidIso(existing?.capturedAt, incoming?.capturedAt) ??
+      incoming?.capturedAt ??
+      existing?.capturedAt ??
+      new Date().toISOString()
   }
 }
 
@@ -1692,6 +1705,40 @@ function mergeContactMeta(
   }
 }
 
+function deepEqualJson(a: unknown, b: unknown): boolean {
+  if (a === b) return true
+  if (a === null || b === null || typeof a !== 'object' || typeof b !== 'object') {
+    return false
+  }
+  if (Array.isArray(a) !== Array.isArray(b)) return false
+  if (Array.isArray(a) && Array.isArray(b)) {
+    if (a.length !== b.length) return false
+    for (let i = 0; i < a.length; i += 1) {
+      if (!deepEqualJson(a[i], b[i])) return false
+    }
+    return true
+  }
+  const objA = a as Record<string, unknown>
+  const objB = b as Record<string, unknown>
+  const keysA = Object.keys(objA).filter((k) => objA[k] !== undefined)
+  const keysB = Object.keys(objB).filter((k) => objB[k] !== undefined)
+  if (keysA.length !== keysB.length) return false
+  for (const k of keysA) {
+    if (!Object.prototype.hasOwnProperty.call(objB, k)) return false
+    if (!deepEqualJson(objA[k], objB[k])) return false
+  }
+  return true
+}
+
+function areProfilesSubstantivelyEqual(
+  a: TalentPoolCandidateProfile,
+  b: TalentPoolCandidateProfile
+): boolean {
+  const { updatedAt: _ua, ...restA } = a
+  const { updatedAt: _ub, ...restB } = b
+  return deepEqualJson(restA, restB)
+}
+
 function mergeProfilePushState(
   a: CandidatePushState | null | undefined,
   b: CandidatePushState | null | undefined
@@ -1709,12 +1756,7 @@ function mergeProfilePushState(
   const rankB = rank(b.status)
   if (rankB > rankA) return { ...b }
   if (rankA > rankB) return { ...a }
-  const score = (st: CandidatePushState): number =>
-    (st.batchId ? 8 : 0) +
-    (st.requestId ? 4 : 0) +
-    (st.pushMode ? 2 : 0) +
-    (st.autoPushedAt || st.autoPushAttemptedAt || st.reconciledAt ? 1 : 0)
-  return score(b) > score(a) ? { ...b } : { ...a }
+  return mergeSameRankPushStates(a, b)
 }
 
 function buildIndexEntryFromProfile(
@@ -3226,7 +3268,7 @@ export class TalentPoolStore {
         existingProfile?.aliases,
         rawUid !== canonicalUid ? rawUid : null
       ).filter((a) => a !== canonicalUid)
-      const profile: TalentPoolCandidateProfile = existingProfile
+      const candidateProfile: TalentPoolCandidateProfile = existingProfile
         ? {
             ...existingProfile,
             platform,
@@ -3246,7 +3288,7 @@ export class TalentPoolStore {
             latestRoundId: existingProfile.latestRoundId ?? incomingRoundId,
             sourcingChannel: existingProfile.sourcingChannel ?? incomingSourcingChannel ?? null,
             attachment: archivedAttachment,
-            updatedAt: nowIso
+            updatedAt: existingProfile.updatedAt
           }
         : {
             schemaVersion: 1,
@@ -3288,9 +3330,23 @@ export class TalentPoolStore {
             updatedAt: nowIso
           }
 
-      await atomicWriteJson0600(path.join(candidateDir, 'profile.json'), profile)
-      index.entries[entryKey] = buildIndexEntryFromProfile(profile, dirName)
-      await this.writeIndex(index)
+      const profileUnchanged = Boolean(
+        existingProfile && areProfilesSubstantivelyEqual(existingProfile, candidateProfile)
+      )
+      const profile: TalentPoolCandidateProfile = profileUnchanged
+        ? existingProfile!
+        : existingProfile
+          ? { ...candidateProfile, updatedAt: nowIso }
+          : candidateProfile
+
+      if (!profileUnchanged) {
+        await atomicWriteJson0600(path.join(candidateDir, 'profile.json'), profile)
+      }
+      const nextEntry = buildIndexEntryFromProfile(profile, dirName)
+      if (!profileUnchanged || !index.entries[entryKey] || !deepEqualJson(index.entries[entryKey], nextEntry)) {
+        index.entries[entryKey] = nextEntry
+        await this.writeIndex(index)
+      }
 
       return {
         uid: canonicalUid,
@@ -3341,7 +3397,11 @@ export class TalentPoolStore {
         return existingProfile
       }
 
-      const nextPushState: CandidatePushState = { ...params.pushState }
+      const incomingPushState: CandidatePushState = { ...params.pushState }
+      const nextPushState: CandidatePushState =
+        existingState && existingState.status === incomingPushState.status
+          ? (mergeProfilePushState(existingState, incomingPushState) ?? incomingPushState)
+          : incomingPushState
       const nextEvaluations = existingProfile.evaluations.map((ev, idx) =>
         idx === 0
           ? {
@@ -3350,11 +3410,18 @@ export class TalentPoolStore {
             }
           : ev
       )
-      const nowIso = new Date().toISOString()
-      const updatedProfile: TalentPoolCandidateProfile = {
+      const candidateProfile: TalentPoolCandidateProfile = {
         ...existingProfile,
         latestPushState: nextPushState,
         evaluations: nextEvaluations,
+        updatedAt: existingProfile.updatedAt
+      }
+      if (areProfilesSubstantivelyEqual(existingProfile, candidateProfile)) {
+        return existingProfile
+      }
+      const nowIso = new Date().toISOString()
+      const updatedProfile: TalentPoolCandidateProfile = {
+        ...candidateProfile,
         updatedAt: nowIso
       }
       const candidateDir = path.join(this.getRootDir(), 'candidates', entry.dirName)
@@ -3386,7 +3453,8 @@ export class TalentPoolStore {
   private async archiveOriginalResumeUnlocked(
     index: TalentPoolIndexFile,
     rawPayload: Record<string, unknown>,
-    meta: ArchiveOriginalResumeMeta = {}
+    meta: ArchiveOriginalResumeMeta = {},
+    options: { preserveTimestampsDuringHydration?: boolean } = {}
   ): Promise<ArchivedOriginalResume | null> {
     const innerData = asRecord(rawPayload.data) ?? rawPayload
     const detail = asRecord(innerData.detail)
@@ -3549,6 +3617,19 @@ export class TalentPoolStore {
     const candidateDir = path.join(this.getRootDir(), 'candidates', dirName)
     await ensureDir0700(candidateDir)
 
+    const existingProfile = await this.readProfileByDir(dirName)
+    const stubProfile =
+      stubEntry && stubEntry.dirName !== dirName
+        ? await this.readProfileByDir(stubEntry.dirName)
+        : null
+    const effectiveArchivedAt =
+      existingProfile?.hasOriginalResume &&
+      existingProfile.originalResumeSha256 === responseSha256 &&
+      isValidIsoTimestamp(existingProfile.originalResumeArchivedAt)
+        ? (pickEarlierValidIso(existingProfile.originalResumeArchivedAt, archivedAt) ??
+          existingProfile.originalResumeArchivedAt)
+        : archivedAt
+
     const completenessSections = extractSectionsFromCompleteness(completeness)
     const sections =
       completenessSections.length > 0
@@ -3564,7 +3645,7 @@ export class TalentPoolStore {
       resumeId,
       jobId,
       requestId,
-      archivedAt,
+      archivedAt: effectiveArchivedAt,
       source:
         asNonEmptyString(innerData.source) ??
         genericExtracted?.sourceLabel ??
@@ -3588,14 +3669,29 @@ export class TalentPoolStore {
         : null
     }
 
-    await atomicWriteJson0600(path.join(candidateDir, 'original-resume.json'), archived)
+    const originalResumePath = path.join(candidateDir, 'original-resume.json')
+    let originalResumeAlreadyUnchanged = false
+    if (
+      existingProfile?.hasOriginalResume &&
+      existingProfile.originalResumeSha256 === responseSha256 &&
+      existingProfile.originalResumeArchivedAt === effectiveArchivedAt
+    ) {
+      try {
+        await fs.access(originalResumePath)
+        originalResumeAlreadyUnchanged = true
+      } catch {
+        originalResumeAlreadyUnchanged = false
+      }
+    }
+    if (!originalResumeAlreadyUnchanged) {
+      await atomicWriteJson0600(originalResumePath, archived)
+    }
 
-    const existingProfile = await this.readProfileByDir(dirName)
-    const stubProfile =
-      stubEntry && stubEntry.dirName !== dirName
-        ? await this.readProfileByDir(stubEntry.dirName)
-        : null
     const nowIso = new Date().toISOString()
+    const effectiveDerivedUnlockedContact = deriveUnlockedContactFromBaseInfo(
+      structured.baseInfo,
+      effectiveArchivedAt
+    )
     const eduSummary = summarizeEducationFromStructured(structured)
     const resolvedSourcingChannel =
       normalizeSourcingChannel(meta.sourcingChannel) ??
@@ -3634,7 +3730,7 @@ export class TalentPoolStore {
     const metaJobTitle = asNonEmptyString(meta.jobTitle)
     const mergedUnlockedContact = mergeUnlockedContact(
       mergeUnlockedContact(stubProfile?.unlockedContact, existingProfile?.unlockedContact),
-      derivedUnlockedContact
+      effectiveDerivedUnlockedContact
     )
     const profileAliases = mergeAliasLists(
       existingProfile?.aliases,
@@ -3689,8 +3785,8 @@ export class TalentPoolStore {
           hasOriginalResume: true,
           originalResumeSha256: responseSha256,
           originalResumeCharCount: fullText.length,
-          originalResumeArchivedAt: archivedAt,
-          updatedAt: nowIso
+          originalResumeArchivedAt: effectiveArchivedAt,
+          updatedAt: existingProfile.updatedAt
         }
       : {
           schemaVersion: 1,
@@ -3728,13 +3824,16 @@ export class TalentPoolStore {
           hasOriginalResume: true,
           originalResumeSha256: responseSha256,
           originalResumeCharCount: fullText.length,
-          originalResumeArchivedAt: archivedAt,
+          originalResumeArchivedAt: effectiveArchivedAt,
           attachment: emptyArchivedAttachment(),
-          firstSeenAt: archivedAt,
-          lastEvaluatedAt: archivedAt,
-          updatedAt: nowIso
+          firstSeenAt: effectiveArchivedAt,
+          lastEvaluatedAt: effectiveArchivedAt,
+          updatedAt: options.preserveTimestampsDuringHydration ? effectiveArchivedAt : nowIso
         }
 
+    const profileUnchanged = Boolean(
+      !stubProfile && existingProfile && areProfilesSubstantivelyEqual(existingProfile, profile)
+    )
     if (stubProfile) {
       profile = await this.mergeStubProfileIntoCanonicalUnlocked(
         dirName,
@@ -3742,10 +3841,23 @@ export class TalentPoolStore {
         stubProfile,
         stubEntry?.dirName
       )
+    } else if (existingProfile && !profileUnchanged) {
+      profile = {
+        ...profile,
+        updatedAt: options.preserveTimestampsDuringHydration
+          ? (pickLaterValidIso(existingProfile.updatedAt, effectiveArchivedAt) ??
+            existingProfile.updatedAt)
+          : nowIso
+      }
     }
 
-    await atomicWriteJson0600(path.join(candidateDir, 'profile.json'), profile)
-    index.entries[entryKey] = buildIndexEntryFromProfile(profile, dirName)
+    if (!profileUnchanged) {
+      await atomicWriteJson0600(path.join(candidateDir, 'profile.json'), profile)
+    }
+    const nextEntry = buildIndexEntryFromProfile(profile, dirName)
+    if (!profileUnchanged || !index.entries[entryKey] || !deepEqualJson(index.entries[entryKey], nextEntry)) {
+      index.entries[entryKey] = nextEntry
+    }
     if (matchedKey && matchedKey !== entryKey && stubEntry && !isCanonicalUserUid(stubEntry.uid)) {
       delete index.entries[matchedKey]
     }
@@ -3895,7 +4007,11 @@ export class TalentPoolStore {
         if (s === 'failed') return 2
         return 1
       }
-      return rank(b.status) > rank(a.status) ? { ...b } : { ...a }
+      const rankA = rank(a.status)
+      const rankB = rank(b.status)
+      if (rankB > rankA) return { ...b }
+      if (rankA > rankB) return { ...a }
+      return mergeSameRankPushStates(a, b)
     }
 
     const pickSourcingChannel = (
@@ -4014,7 +4130,8 @@ export class TalentPoolStore {
           ? new Date(firstSeenMs).toISOString()
           : canonical.firstSeenAt,
       lastEvaluatedAt: lastEvalMs > 0 ? new Date(lastEvalMs).toISOString() : canonical.lastEvaluatedAt,
-      updatedAt: new Date().toISOString()
+      updatedAt:
+        pickLaterValidIso(canonical.updatedAt, stub.updatedAt) ?? canonical.updatedAt
     }
   }
 
@@ -4184,7 +4301,7 @@ export class TalentPoolStore {
         ...(nextAliases.length > 0 ? { aliases: nextAliases } : {}),
         ...(nextPhoneHash ? { phoneHash: nextPhoneHash } : {}),
         ...(nextEmailHash ? { emailHash: nextEmailHash } : {}),
-        updatedAt: new Date().toISOString()
+        updatedAt: profile.updatedAt
       }
 
       if (promotedUid !== profile.uid) {
@@ -4456,7 +4573,8 @@ export class TalentPoolStore {
 
   private async recordRoundEvaluationsUnlocked(
     index: TalentPoolIndexFile,
-    round: ReviewRoundFile
+    round: ReviewRoundFile,
+    options: { preserveTimestampsDuringHydration?: boolean } = {}
   ): Promise<ReviewCandidate[]> {
     const nowIso = new Date().toISOString()
     const evaluatedAt = round.updatedAt || nowIso
@@ -4508,6 +4626,13 @@ export class TalentPoolStore {
         inferSourcingChannelFromIdentifier(round.roundId) ??
         null
 
+      const prevEvaluations = existingProfile?.evaluations ?? []
+      const prevEvalForRound = prevEvaluations.find((ev) => ev.roundId === round.roundId)
+      const mergedEvalPushState =
+        mergeProfilePushState(prevEvalForRound?.pushState, candidate.pushState) ?? {
+          ...candidate.pushState
+        }
+
       const evaluation: TalentPoolEvaluationRecord = {
         roundId: round.roundId,
         platform: round.platform,
@@ -4526,11 +4651,10 @@ export class TalentPoolStore {
           ? { calibrationNote: candidate.calibrationNote }
           : {}),
         ...(resolvedSourcingChannel ? { sourcingChannel: resolvedSourcingChannel } : {}),
-        pushState: { ...candidate.pushState },
+        pushState: mergedEvalPushState,
         evaluatedAt
       }
 
-      const prevEvaluations = existingProfile?.evaluations ?? []
       const mergedEvaluations = [
         ...prevEvaluations.filter((ev) => ev.roundId !== round.roundId),
         evaluation
@@ -4636,11 +4760,35 @@ export class TalentPoolStore {
         attachment: archivedAttachment,
         firstSeenAt: existingProfile?.firstSeenAt ?? evaluatedAt,
         lastEvaluatedAt: latestEval.evaluatedAt,
-        updatedAt: nowIso
+        updatedAt: existingProfile
+          ? existingProfile.updatedAt
+          : options.preserveTimestampsDuringHydration
+            ? evaluatedAt
+            : nowIso
       }
 
-      await atomicWriteJson0600(path.join(candidateDir, 'profile.json'), profile)
-      index.entries[entryKey] = buildIndexEntryFromProfile(profile, dirName)
+      const profileUnchanged = Boolean(
+        existingProfile && areProfilesSubstantivelyEqual(existingProfile, profile)
+      )
+      const finalProfile: TalentPoolCandidateProfile = profileUnchanged
+        ? existingProfile!
+        : existingProfile
+          ? {
+              ...profile,
+              updatedAt: options.preserveTimestampsDuringHydration
+                ? (pickLaterValidIso(existingProfile.updatedAt, evaluatedAt) ??
+                  existingProfile.updatedAt)
+                : nowIso
+            }
+          : profile
+
+      if (!profileUnchanged) {
+        await atomicWriteJson0600(path.join(candidateDir, 'profile.json'), finalProfile)
+      }
+      const nextEntry = buildIndexEntryFromProfile(finalProfile, dirName)
+      if (!profileUnchanged || !index.entries[entryKey] || !deepEqualJson(index.entries[entryKey], nextEntry)) {
+        index.entries[entryKey] = nextEntry
+      }
 
       const hydratedAttachment: CandidateAttachment =
         archivedAttachment.kind === 'original_attachment' && archivedAttachment.verified
@@ -4665,7 +4813,7 @@ export class TalentPoolStore {
         platform: candidatePlatform,
         ...(resolvedSourcingChannel ? { sourcingChannel: resolvedSourcingChannel } : {}),
         attachment: hydratedAttachment,
-        pushState: profile.latestPushState ?? candidate.pushState,
+        pushState: finalProfile.latestPushState ?? candidate.pushState,
         hasArchivedOriginalResume: hasOriginalResume,
         originalResumeSha256,
         originalResumeCharCount,
@@ -4758,13 +4906,22 @@ export class TalentPoolStore {
             ? patch.calibrationNote
             : existingProfile.latestCalibrationNote ?? null,
         evaluations: nextEvaluations,
-        updatedAt: nowIso
+        updatedAt: existingProfile.updatedAt
       }
 
-      await atomicWriteJson0600(path.join(candidateDir, 'profile.json'), nextProfile)
-      const nextEntry = buildIndexEntryFromProfile(nextProfile, dirName)
-      index.entries[matchedKey] = nextEntry
-      await this.writeIndex(index)
+      const profileUnchanged = areProfilesSubstantivelyEqual(existingProfile, nextProfile)
+      const finalProfile: TalentPoolCandidateProfile = profileUnchanged
+        ? existingProfile
+        : { ...nextProfile, updatedAt: nowIso }
+
+      if (!profileUnchanged) {
+        await atomicWriteJson0600(path.join(candidateDir, 'profile.json'), finalProfile)
+      }
+      const nextEntry = buildIndexEntryFromProfile(finalProfile, dirName)
+      if (!profileUnchanged || !deepEqualJson(index.entries[matchedKey], nextEntry)) {
+        index.entries[matchedKey] = nextEntry
+        await this.writeIndex(index)
+      }
       return nextEntry
     })
   }
@@ -4838,14 +4995,22 @@ export class TalentPoolStore {
             greetedAccountId: accountId ?? existingProfile.greetedAccountId ?? existingProfile.accountId ?? 'default',
             greetedAccountLabel: accountLabel ?? existingProfile.greetedAccountLabel ?? existingProfile.accountLabel ?? null,
             ...(mergedMeta ? { contactMeta: mergedMeta } : {}),
-            updatedAt: nowIso
+            updatedAt: existingProfile.updatedAt
           }
+          const profileUnchanged = areProfilesSubstantivelyEqual(existingProfile, nextProfile)
+          const finalProfile: TalentPoolCandidateProfile = profileUnchanged
+            ? existingProfile
+            : { ...nextProfile, updatedAt: nowIso }
           const candidateDir = path.join(this.getRootDir(), 'candidates', existingEntry.dirName)
-          await ensureDir0700(candidateDir)
-          await atomicWriteJson0600(path.join(candidateDir, 'profile.json'), nextProfile)
-          const nextEntry = buildIndexEntryFromProfile(nextProfile, existingEntry.dirName)
-          index.entries[matchedKey] = nextEntry
-          await this.writeIndex(index)
+          if (!profileUnchanged) {
+            await ensureDir0700(candidateDir)
+            await atomicWriteJson0600(path.join(candidateDir, 'profile.json'), finalProfile)
+          }
+          const nextEntry = buildIndexEntryFromProfile(finalProfile, existingEntry.dirName)
+          if (!profileUnchanged || !deepEqualJson(index.entries[matchedKey], nextEntry)) {
+            index.entries[matchedKey] = nextEntry
+            await this.writeIndex(index)
+          }
           return nextEntry
         }
       }
@@ -5252,17 +5417,22 @@ export class TalentPoolStore {
                 (resumeId ? liepinSourceById.get(resumeId) : undefined) ??
                 null
 
-              const archived = await this.archiveOriginalResumeUnlocked(index, resultObj, {
-                uid: resolvedUid,
-                platform: 'liepin',
-                accountId: target.accountId,
-                accountLabel: target.accountLabel,
-                candidateRef,
-                requestId: row.request_id,
-                jobId: asNonEmptyString(inputObj?.jobId) ?? asNonEmptyString(resultData.jobId),
-                sourcingChannel: actionSourcingChannel,
-                archivedAt: row.updated_at || row.created_at
-              })
+              const archived = await this.archiveOriginalResumeUnlocked(
+                index,
+                resultObj,
+                {
+                  uid: resolvedUid,
+                  platform: 'liepin',
+                  accountId: target.accountId,
+                  accountLabel: target.accountLabel,
+                  candidateRef,
+                  requestId: row.request_id,
+                  jobId: asNonEmptyString(inputObj?.jobId) ?? asNonEmptyString(resultData.jobId),
+                  sourcingChannel: actionSourcingChannel,
+                  archivedAt: row.updated_at || row.created_at
+                },
+                { preserveTimestampsDuringHydration: true }
+              )
               if (archived) {
                 ledgerResumesArchived += 1
               }
@@ -5335,7 +5505,9 @@ export class TalentPoolStore {
         const round = await this.configStore.readRoundIfExists(summary.roundId)
         if (!round) continue
         roundsScanned += 1
-        const recorded = await this.recordRoundEvaluationsUnlocked(index, round)
+        const recorded = await this.recordRoundEvaluationsUnlocked(index, round, {
+          preserveTimestampsDuringHydration: true
+        })
         candidatesUpdated += recorded.length
       }
 
@@ -5388,6 +5560,61 @@ export class TalentPoolStore {
         const updatedProfile: TalentPoolCandidateProfile = {
           ...profile,
           attachment: repairedAtt
+        }
+        const candidateDir = path.join(this.getRootDir(), 'candidates', entry.dirName)
+        await atomicWriteJson0600(path.join(candidateDir, 'profile.json'), updatedProfile)
+        index.entries[entryKey] = buildIndexEntryFromProfile(updatedProfile, entry.dirName)
+      }
+
+      // 3c. Zero-network backfill of genuine `pushedAt` from local `.workbench/push-transactions/*.json`
+      //     (or existing `autoPushedAt`/`reconciledAt`). NEVER fabricates `now` or falls back to
+      //     `profile.updatedAt`, and ALWAYS preserves `profile.updatedAt`.
+      const pushTransactions = await this.configStore.listPushTransactions().catch(() => [])
+      const succeededTxIndex = buildSucceededPushTransactionIndex(pushTransactions)
+      for (const [entryKey, entry] of Object.entries(index.entries)) {
+        const pushStatus = entry.latestPushState?.status ?? entry.latestPushStatus ?? null
+        if (pushStatus !== 'succeeded') continue
+        if (isValidIsoTimestamp(entry.latestPushState?.pushedAt)) continue
+
+        const matchedTx = matchSucceededPushTransaction(entry, succeededTxIndex)
+        const genuinePushedAt =
+          matchedTx?.pushedAt ?? extractGenuinePushStateTimestamp(entry.latestPushState)
+        if (!genuinePushedAt) continue
+
+        const profile = await this.readProfileByDir(entry.dirName)
+        if (!profile) continue
+        const existingPushState: CandidatePushState = profile.latestPushState ?? {
+          status: 'succeeded',
+          requestId: matchedTx?.transaction.requestId ?? null,
+          batchId: matchedTx?.transaction.batchId ?? null
+        }
+        if (isValidIsoTimestamp(existingPushState.pushedAt)) {
+          index.entries[entryKey] = buildIndexEntryFromProfile(profile, entry.dirName)
+          continue
+        }
+        const backfilledPushState: CandidatePushState = {
+          ...existingPushState,
+          status: 'succeeded',
+          requestId: existingPushState.requestId ?? matchedTx?.transaction.requestId ?? null,
+          batchId: existingPushState.batchId ?? matchedTx?.transaction.batchId ?? null,
+          pushedAt: genuinePushedAt,
+          ...(existingPushState.pushMode || matchedTx?.transaction.pushMode
+            ? { pushMode: existingPushState.pushMode ?? matchedTx?.transaction.pushMode }
+            : {})
+        }
+        const backfilledEvaluations = profile.evaluations.map((ev) => {
+          if (ev.pushState.status !== 'succeeded' || isValidIsoTimestamp(ev.pushState.pushedAt)) {
+            return ev
+          }
+          return {
+            ...ev,
+            pushState: mergeSameRankPushStates(ev.pushState, backfilledPushState)
+          }
+        })
+        const updatedProfile: TalentPoolCandidateProfile = {
+          ...profile,
+          latestPushState: backfilledPushState,
+          evaluations: backfilledEvaluations
         }
         const candidateDir = path.join(this.getRootDir(), 'candidates', entry.dirName)
         await atomicWriteJson0600(path.join(candidateDir, 'profile.json'), updatedProfile)
@@ -6257,6 +6484,15 @@ export class TalentPoolStore {
       const resolvedSource: OnlineResumeExportSource =
         input.source ??
         (platform === 'zhilian' ? 'zhilian_official_save_local' : 'liepin_sphinx_generate_doc')
+      const existingExport = existingProfile?.onlineResumeExport
+      const isSameVerifiedExport = Boolean(
+        existingExport?.kind === 'platform_online_export' &&
+          existingExport.verified &&
+          existingExport.sha256 === sha256 &&
+          existingExport.format === input.format &&
+          isValidIsoTimestamp(existingExport.archivedAt)
+      )
+      const exportArchivedAt = isSameVerifiedExport ? existingExport!.archivedAt! : nowIso
       const onlineResumeExport: TalentPoolOnlineResumeExport = {
         kind: 'platform_online_export',
         format: input.format,
@@ -6268,7 +6504,7 @@ export class TalentPoolStore {
         sizeBytes: bytes.byteLength,
         mimeType,
         source: resolvedSource,
-        archivedAt: nowIso,
+        archivedAt: exportArchivedAt,
         sourceResumeSha256:
           asNonEmptyString(input.sourceResumeSha256) ??
           existingProfile?.originalResumeSha256 ??
@@ -6278,11 +6514,11 @@ export class TalentPoolStore {
           : {})
       }
 
-      const profile: TalentPoolCandidateProfile = existingProfile
+      const candidateProfile: TalentPoolCandidateProfile = existingProfile
         ? {
             ...existingProfile,
             onlineResumeExport,
-            updatedAt: nowIso
+            updatedAt: existingProfile.updatedAt
           }
         : {
             schemaVersion: 1,
@@ -6326,9 +6562,23 @@ export class TalentPoolStore {
             updatedAt: nowIso
           }
 
-      await atomicWriteJson0600(path.join(candidateDir, 'profile.json'), profile)
-      index.entries[entryKey] = buildIndexEntryFromProfile(profile, dirName)
-      await this.writeIndex(index)
+      const profileUnchanged = Boolean(
+        existingProfile && areProfilesSubstantivelyEqual(existingProfile, candidateProfile)
+      )
+      const profile: TalentPoolCandidateProfile = profileUnchanged
+        ? existingProfile!
+        : existingProfile
+          ? { ...candidateProfile, updatedAt: nowIso }
+          : candidateProfile
+
+      if (!profileUnchanged) {
+        await atomicWriteJson0600(path.join(candidateDir, 'profile.json'), profile)
+      }
+      const nextEntry = buildIndexEntryFromProfile(profile, dirName)
+      if (!profileUnchanged || !index.entries[entryKey] || !deepEqualJson(index.entries[entryKey], nextEntry)) {
+        index.entries[entryKey] = nextEntry
+        await this.writeIndex(index)
+      }
 
       return {
         uid: canonicalUid,

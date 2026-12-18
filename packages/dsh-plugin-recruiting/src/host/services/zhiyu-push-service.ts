@@ -19,6 +19,10 @@ import {
   evaluateCrossPlatformPair,
   formatCrossPlatformMatchByLabels
 } from '../../shared/dedup-semantics.js'
+import {
+  extractGenuineTransactionPushTimestamp,
+  mergeSameRankPushStates
+} from '../../shared/push-timestamp.js'
 import type { CaptureBatchStore } from './capture-batch-store.js'
 import type { ChannelSessionCoordinator } from './channel-coordinator.js'
 import type { ConfigStore } from './config-store.js'
@@ -346,19 +350,7 @@ function mergePushStates(states: ReadonlyArray<CandidatePushState | null | undef
       continue
     }
     if (incRank === curRank) {
-      const curScore =
-        (best.batchId ? 8 : 0) +
-        (best.requestId ? 4 : 0) +
-        (best.pushMode ? 2 : 0) +
-        (best.reconciledAt || best.autoPushedAt || best.autoPushAttemptedAt ? 1 : 0)
-      const incScore =
-        (state.batchId ? 8 : 0) +
-        (state.requestId ? 4 : 0) +
-        (state.pushMode ? 2 : 0) +
-        (state.reconciledAt || state.autoPushedAt || state.autoPushAttemptedAt ? 1 : 0)
-      if (incScore > curScore) {
-        best = { ...state }
-      }
+      best = mergeSameRankPushStates(best, state)
     }
   }
   return best
@@ -719,15 +711,17 @@ export class ZhiyuPushService {
         if (tx.platform !== platform) continue
         if (!tx.candidateUids.some((u) => aliasSet.has(u))) continue
         const txStatus: CandidatePushStatus = tx.status === 'pending' ? 'pushing' : tx.status
+        const txPushedAt = extractGenuineTransactionPushTimestamp(tx)
         txPushStates.push({
           status: txStatus,
           requestId: tx.requestId,
           batchId: tx.batchId,
+          ...(txPushedAt ? { pushedAt: txPushedAt } : {}),
           reconciledAt: tx.reconciledAt,
           lastError: tx.lastError,
           ...(tx.pushMode ? { pushMode: tx.pushMode } : {}),
           ...(tx.pushMode === 'auto' && txStatus === 'succeeded'
-            ? { autoPushedAt: tx.updatedAt }
+            ? { autoPushedAt: txPushedAt ?? tx.updatedAt }
             : {}),
           ...(tx.pushMode === 'auto' && txStatus === 'failed'
             ? { autoPushAttemptedAt: tx.updatedAt, autoPushError: tx.lastError }

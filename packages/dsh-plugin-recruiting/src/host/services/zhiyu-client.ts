@@ -15,6 +15,7 @@ import type {
   ZhiyuDeviceAuthStartResult,
   ZhiyuReviewer
 } from '../../shared/types.js'
+import { isValidIsoTimestamp } from '../../shared/push-timestamp.js'
 import type { ConfigStore } from './config-store.js'
 import { maskSecret, type SecretStore } from './secret-store.js'
 
@@ -1086,6 +1087,7 @@ export class ZhiyuClient {
       locked: true,
       createdAt: existingTx?.createdAt ?? now,
       updatedAt: now,
+      ...(existingTx?.pushedAt ? { pushedAt: existingTx.pushedAt } : {}),
       reconciledAt: null,
       lastError: null
     }
@@ -1252,9 +1254,11 @@ export class ZhiyuClient {
       }
 
       const completedAt = new Date().toISOString()
+      const effectivePushedAt = isValidIsoTimestamp(tx.pushedAt) ? tx.pushedAt.trim() : completedAt
       tx.status = 'succeeded'
       tx.batchId = batchId
       tx.locked = false
+      tx.pushedAt = effectivePushedAt
       tx.updatedAt = completedAt
       tx.lastError = null
       await this.configStore.savePushTransaction(tx)
@@ -1266,12 +1270,13 @@ export class ZhiyuClient {
             status: 'succeeded',
             requestId,
             batchId,
+            pushedAt: effectivePushedAt,
             reconciledAt: null,
             lastError: null,
             pushMode: effectivePushMode,
             fileSourceKind,
-            autoPushedAt: isAutoPush ? completedAt : null,
-            autoPushAttemptedAt: isAutoPush ? completedAt : null,
+            autoPushedAt: isAutoPush ? effectivePushedAt : null,
+            autoPushAttemptedAt: isAutoPush ? effectivePushedAt : null,
             autoPushError: null,
             autoPushErrorCode: null
           }
@@ -1422,9 +1427,15 @@ export class ZhiyuClient {
       }
     }
 
+    const effectivePushedAt =
+      (isValidIsoTimestamp(tx.pushedAt) ? tx.pushedAt.trim() : null) ??
+      (isValidIsoTimestamp(matchedBatch.createdAt) ? matchedBatch.createdAt.trim() : null) ??
+      (isValidIsoTimestamp(tx.createdAt) ? tx.createdAt.trim() : null) ??
+      reconciledAt
     tx.status = 'succeeded'
     tx.batchId = matchedBatch.batchId
     tx.locked = false
+    tx.pushedAt = effectivePushedAt
     tx.reconciledAt = reconciledAt
     tx.updatedAt = reconciledAt
     tx.lastError = null
@@ -1437,10 +1448,11 @@ export class ZhiyuClient {
             status: 'succeeded',
             requestId: tx.requestId,
             batchId: matchedBatch.batchId,
+            pushedAt: effectivePushedAt,
             reconciledAt,
             lastError: null,
             ...(tx.pushMode ? { pushMode: tx.pushMode } : {}),
-            ...(tx.pushMode === 'auto' ? { autoPushedAt: reconciledAt } : {}),
+            ...(tx.pushMode === 'auto' ? { autoPushedAt: effectivePushedAt } : {}),
             autoPushError: null,
             autoPushErrorCode: null
           }

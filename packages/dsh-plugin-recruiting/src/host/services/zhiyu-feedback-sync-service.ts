@@ -413,7 +413,7 @@ export class ZhiyuFeedbackSyncService {
     for (const tx of transactions) {
       if (tx.status !== 'succeeded' || !tx.batchId?.trim()) continue
       const batchId = tx.batchId.trim()
-      const pushedMs = parseIsoMs(tx.updatedAt || tx.createdAt)
+      const pushedMs = parseIsoMs(tx.pushedAt || tx.updatedAt || tx.createdAt)
       const batch = ensureBatch(batchId, tx.platform, pushedMs)
       if (tx.sourceJobTitle?.trim()) batch.jobTitles.add(tx.sourceJobTitle.trim())
       if (tx.recommendedJobTitle?.trim()) batch.jobTitles.add(tx.recommendedJobTitle.trim())
@@ -447,7 +447,7 @@ export class ZhiyuFeedbackSyncService {
       const ps = item.latestPushState
       if (!ps || ps.status !== 'succeeded' || !ps.batchId?.trim()) continue
       const batchId = ps.batchId.trim()
-      const pushedMs = parseIsoMs(ps.autoPushedAt || ps.reconciledAt || item.updatedAt)
+      const pushedMs = parseIsoMs(ps.pushedAt || ps.autoPushedAt || ps.reconciledAt || item.updatedAt)
       const batch = ensureBatch(batchId, item.platform, pushedMs)
       const cand = buildLocalCandidate(item.platform, item.uid, item, {
         jobTitle: item.latestJobTitle ?? null

@@ -388,6 +388,7 @@ describe('Bot controlled direct push to Zhiyu (Mode B, Item #117)', () => {
       const poolAfter = await plugin.talentPoolStore.getTalentPoolCandidate('lp_alias_999', 'liepin')
       expect(poolAfter?.profile.latestPushState?.status).toBe('succeeded')
       expect(poolAfter?.profile.latestPushState?.batchId).toBe('ZY-BOT-1')
+      expect(poolAfter?.profile.latestPushState?.pushedAt).toBeTruthy()
 
       const batchesAfter = await plugin.captureBatchStore.listCaptureBatches()
       const candInBatch = batchesAfter.batches
@@ -395,6 +396,7 @@ describe('Bot controlled direct push to Zhiyu (Mode B, Item #117)', () => {
         .find((c) => c.uid === 'user:enc999888777')
       expect(candInBatch?.pushState.status).toBe('succeeded')
       expect(candInBatch?.pushState.batchId).toBe('ZY-BOT-1')
+      expect(candInBatch?.pushState.pushedAt).toBeTruthy()
 
       // Scenario B: Zhilian candidate without explicit account -> MUST NOT fall back to `'liepin-account'`!
       // Seed workspace config account name for zhilian -> prefers channel config account name

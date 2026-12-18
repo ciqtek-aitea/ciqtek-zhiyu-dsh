@@ -395,7 +395,8 @@ function normalizeReviewPushStateInput(raw: unknown): Record<string, unknown> {
     ...obj,
     status,
     requestId: cleanOptionalReviewString(obj.requestId),
-    batchId: cleanOptionalReviewString(obj.batchId)
+    batchId: cleanOptionalReviewString(obj.batchId),
+    ...(obj.pushedAt !== undefined ? { pushedAt: cleanOptionalReviewString(obj.pushedAt) } : {})
   }
 }
 

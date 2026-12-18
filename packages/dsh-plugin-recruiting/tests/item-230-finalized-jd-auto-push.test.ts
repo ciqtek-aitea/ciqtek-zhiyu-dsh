@@ -515,6 +515,7 @@ describe('Item #230: Finalized-JD Automatic Push to Zhiyu Screening', () => {
     expect(candInBatch).toBeDefined()
     expect(candInBatch?.pushState.status).toBe('succeeded')
     expect(candInBatch?.pushState.pushMode).toBe('auto')
+    expect(candInBatch?.pushState.pushedAt).toBeTruthy()
     expect(candInBatch?.pushState.autoPushedAt).toBeTruthy()
 
     // Verify recruit_calibration_list & recruit_calibration_get expose pushMode/autoPushedAt & pass strict DSH schemas

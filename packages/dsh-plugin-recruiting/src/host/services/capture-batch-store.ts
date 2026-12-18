@@ -9,6 +9,10 @@ import {
 } from '../../shared/calibration-semantics.js'
 import { evaluateCrossPlatformPair } from '../../shared/dedup-semantics.js'
 import {
+  extractGenuineTransactionPushTimestamp,
+  mergeSameRankPushStates
+} from '../../shared/push-timestamp.js'
+import {
   inferSourcingChannelFromIdentifier,
   normalizeSourcingChannel
 } from '../../shared/schemas.js'
@@ -242,18 +246,7 @@ function mergeCanonicalPushState(
   if (incRank < curRank) {
     return current
   }
-  // Same rank: prefer state with batchId, requestId, pushMode, or timestamps
-  const curScore =
-    (current.batchId ? 8 : 0) +
-    (current.requestId ? 4 : 0) +
-    (current.pushMode ? 2 : 0) +
-    (current.reconciledAt || current.autoPushedAt || current.autoPushAttemptedAt ? 1 : 0)
-  const incScore =
-    (incoming.batchId ? 8 : 0) +
-    (incoming.requestId ? 4 : 0) +
-    (incoming.pushMode ? 2 : 0) +
-    (incoming.reconciledAt || incoming.autoPushedAt || incoming.autoPushAttemptedAt ? 1 : 0)
-  return incScore > curScore ? { ...incoming } : current
+  return mergeSameRankPushStates(current, incoming)
 }
 
 function buildCanonicalOnlineResumeExportFromPool(
@@ -1927,15 +1920,17 @@ export class CaptureBatchStore {
     for (const tx of pushTransactions) {
       const txStatus: CandidatePushStatus =
         tx.status === 'pending' ? 'pushing' : tx.status
+      const txPushedAt = extractGenuineTransactionPushTimestamp(tx)
       const txPushState: CandidatePushState = {
         status: txStatus,
         requestId: tx.requestId,
         batchId: tx.batchId,
+        ...(txPushedAt ? { pushedAt: txPushedAt } : {}),
         reconciledAt: tx.reconciledAt,
         lastError: tx.lastError,
         ...(tx.pushMode ? { pushMode: tx.pushMode } : {}),
         ...(tx.pushMode === 'auto' && txStatus === 'succeeded'
-          ? { autoPushedAt: tx.updatedAt }
+          ? { autoPushedAt: txPushedAt ?? tx.updatedAt }
           : {}),
         ...(tx.pushMode === 'auto' && txStatus === 'failed'
           ? {

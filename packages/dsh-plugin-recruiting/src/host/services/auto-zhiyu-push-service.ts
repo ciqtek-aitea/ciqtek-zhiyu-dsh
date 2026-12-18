@@ -402,7 +402,8 @@ export class AutoZhiyuPushService {
       })
       const batchId = executed.result.transaction.batchId
       const batchUrl = executed.result.batchUrl
-      const autoPushedAt = executed.result.transaction.updatedAt
+      const autoPushedAt =
+        executed.result.transaction.pushedAt ?? executed.result.transaction.updatedAt
       return {
         attempted: true,
         status: 'succeeded',

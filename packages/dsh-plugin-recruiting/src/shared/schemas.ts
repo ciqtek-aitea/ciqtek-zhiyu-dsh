@@ -139,6 +139,7 @@ export const candidatePushStateSchema = z.object({
   status: z.enum(['not_pushed', 'pushing', 'succeeded', 'unknown', 'failed']),
   requestId: z.string().min(1).nullable(),
   batchId: z.string().min(1).nullable(),
+  pushedAt: z.string().nullable().optional(),
   reconciledAt: z.string().nullable().optional(),
   lastError: z.string().nullable().optional(),
   pushMode: candidatePushModeSchema.nullable().optional(),
@@ -372,6 +373,7 @@ export const pushTransactionSchema = z.object({
   locked: z.boolean(),
   createdAt: z.string().min(1),
   updatedAt: z.string().min(1),
+  pushedAt: z.string().nullable().optional(),
   reconciledAt: z.string().nullable(),
   lastError: z.string().nullable()
 })

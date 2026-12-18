@@ -7,6 +7,12 @@ import {
 } from '../../shared/calibration-semantics.js'
 import { evaluateCrossPlatformPair } from '../../shared/dedup-semantics.js'
 import { makeChannelSlotKey } from '../../shared/channels.js'
+import {
+  buildSucceededPushTransactionIndex,
+  extractGenuinePushStateTimestamp,
+  isValidIsoTimestamp,
+  matchSucceededPushTransaction
+} from '../../shared/push-timestamp.js'
 import { DEFAULT_ACCOUNT_SLOT_ID, type PlatformId } from '../../shared/types.js'
 import { computeSlotAiReadiness, type ChannelSessionCoordinator } from './channel-coordinator.js'
 import type { ConfigStore } from './config-store.js'
@@ -55,6 +61,7 @@ export interface PlatformAccountLedgerStats {
   zhiyuPushedTotal: number
   zhiyuPushedAuto: number
   zhiyuPushedManual: number
+  zhiyuPushedCumulative?: number
   zhiyuPushFailed: number
   zhiyuPushUnknown: number
   pendingAttachmentFollowups: number
@@ -100,6 +107,7 @@ export interface LocalLedgerSummaryResult {
     zhiyuPushedTotal: number
     zhiyuPushedAuto: number
     zhiyuPushedManual: number
+    zhiyuPushedCumulative?: number
     zhiyuPushFailed: number
     zhiyuPushUnknown: number
     pendingAttachmentFollowups: number
@@ -700,8 +708,13 @@ function buildDeterministicShiftReportMarkdown(result: Omit<LocalLedgerSummaryRe
         : `${period.fromDate} ~ ${period.toDate}`
 
   const lines: string[] = []
+  const cumulativePushSuffix =
+    typeof totals.zhiyuPushedCumulative === 'number' &&
+    totals.zhiyuPushedCumulative > totals.zhiyuPushedTotal
+      ? `；历史累计 ${totals.zhiyuPushedCumulative} 人`
+      : ''
   lines.push(
-    `**${rangeLabel}招聘总账**：已确认打招呼 **${totals.greetsConfirmed}** 次 · 读简历 **${totals.resumesRead}** 份 · 审阅台新增 **${totals.calibrationNewEntries}** 人 · 收到本人原件 **${totals.verifiedOriginalsReceived}** 份 · 推知遇 **${totals.zhiyuPushedTotal}** 人（自动 ${totals.zhiyuPushedAuto} / 手动 ${totals.zhiyuPushedManual}）。`
+    `**${rangeLabel}招聘总账**：已确认打招呼 **${totals.greetsConfirmed}** 次 · 读简历 **${totals.resumesRead}** 份 · 审阅台新增 **${totals.calibrationNewEntries}** 人 · 收到本人原件 **${totals.verifiedOriginalsReceived}** 份 · 推知遇 **${totals.zhiyuPushedTotal}** 人（自动 ${totals.zhiyuPushedAuto} / 手动 ${totals.zhiyuPushedManual}${cumulativePushSuffix}）。`
   )
 
   const activeSlots = byPlatformAccount.filter(
@@ -785,10 +798,14 @@ export class LocalLedgerAggregator {
     const accountNeedle = (input.account ?? '').trim().toLowerCase()
     const jobNeedle = (input.jobTitle ?? '').trim().toLowerCase()
 
-    const [poolRes, jobPrompts] = await Promise.all([
+    const [poolRes, jobPrompts, pushTransactions] = await Promise.all([
       this.talentPoolStore.listTalentPool({ foregroundOnly: false }).catch(() => ({ items: [] })),
-      this.jobPromptStore.list().catch(() => [])
+      this.jobPromptStore.list().catch(() => []),
+      typeof this.configStore.listPushTransactions === 'function'
+        ? this.configStore.listPushTransactions().catch(() => [])
+        : Promise.resolve([])
     ])
+    const succeededPushTxIndex = buildSucceededPushTransactionIndex(pushTransactions)
 
     const byPlatformAccount: PlatformAccountLedgerStats[] = []
     const jobAgg = new Map<string, JobLedgerStats>()
@@ -869,6 +886,7 @@ export class LocalLedgerAggregator {
         let verifiedOriginalsReceived = 0
         let zhiyuPushedAuto = 0
         let zhiyuPushedManual = 0
+        let zhiyuPushedCumulative = 0
         let zhiyuPushFailed = 0
         let zhiyuPushUnknown = 0
         let pendingAttachmentFollowups = 0
@@ -882,17 +900,15 @@ export class LocalLedgerAggregator {
               jobEntry.greetsConfirmed += 1
             }
           }
-          if (
-            isTimestampInRange(item.originalResumeArchivedAt, period.startMs, period.endMs) ||
-            isTimestampInRange(item.updatedAt, period.startMs, period.endMs)
-          ) {
+          if (isTimestampInRange(item.originalResumeArchivedAt, period.startMs, period.endMs)) {
             poolResumesInRange += 1
           }
+          const calibrationEntryTs = isValidIsoTimestamp(item.firstSeenAt)
+            ? item.firstSeenAt
+            : (item.originalResumeArchivedAt ?? item.greetedAt ?? null)
           if (
             isVisibleInCalibrationWorkbench(item) &&
-            (greetedInRange ||
-              isTimestampInRange(item.updatedAt, period.startMs, period.endMs) ||
-              isTimestampInRange(item.attachmentArchivedAt, period.startMs, period.endMs))
+            isTimestampInRange(calibrationEntryTs, period.startMs, period.endMs)
           ) {
             calibrationNewEntries += 1
             if (jobEntry) jobEntry.calibrationNewEntries += 1
@@ -912,9 +928,15 @@ export class LocalLedgerAggregator {
           const pushState = item.latestPushState
           const pushStatus = pushState?.status ?? item.latestPushStatus ?? 'not_pushed'
           if (pushStatus === 'succeeded') {
-            const pushTs = pushState?.autoPushedAt ?? pushState?.reconciledAt ?? item.updatedAt
+            zhiyuPushedCumulative += 1
+            const directPushTs = extractGenuinePushStateTimestamp(pushState)
+            const matchedTx = directPushTs
+              ? null
+              : matchSucceededPushTransaction(item, succeededPushTxIndex)
+            const pushTs = directPushTs ?? matchedTx?.pushedAt ?? null
             if (isTimestampInRange(pushTs, period.startMs, period.endMs)) {
-              if (pushState?.pushMode === 'auto') zhiyuPushedAuto += 1
+              const effectivePushMode = pushState?.pushMode ?? matchedTx?.transaction.pushMode ?? null
+              if (effectivePushMode === 'auto') zhiyuPushedAuto += 1
               else zhiyuPushedManual += 1
               if (jobEntry) jobEntry.zhiyuPushedTotal += 1
             }
@@ -992,6 +1014,7 @@ export class LocalLedgerAggregator {
           zhiyuPushedTotal,
           zhiyuPushedAuto,
           zhiyuPushedManual,
+          zhiyuPushedCumulative,
           zhiyuPushFailed,
           zhiyuPushUnknown,
           pendingAttachmentFollowups,
@@ -1017,6 +1040,7 @@ export class LocalLedgerAggregator {
       zhiyuPushedTotal: 0,
       zhiyuPushedAuto: 0,
       zhiyuPushedManual: 0,
+      zhiyuPushedCumulative: 0,
       zhiyuPushFailed: 0,
       zhiyuPushUnknown: 0,
       pendingAttachmentFollowups: 0
@@ -1031,6 +1055,7 @@ export class LocalLedgerAggregator {
       totals.zhiyuPushedTotal += s.zhiyuPushedTotal
       totals.zhiyuPushedAuto += s.zhiyuPushedAuto
       totals.zhiyuPushedManual += s.zhiyuPushedManual
+      totals.zhiyuPushedCumulative += s.zhiyuPushedCumulative ?? 0
       totals.zhiyuPushFailed += s.zhiyuPushFailed
       totals.zhiyuPushUnknown += s.zhiyuPushUnknown
       totals.pendingAttachmentFollowups += s.pendingAttachmentFollowups
