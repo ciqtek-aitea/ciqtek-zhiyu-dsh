@@ -4,7 +4,13 @@ import {
   isVisibleInCalibrationWorkbench,
   type HumanJudgmentCandidateLike
 } from '../../shared/calibration-semantics.js'
+import {
+  sanitizeCandidateHandoffProfile,
+  sanitizeCommunicationConfirmations
+} from '../../shared/communication-confirmations.js'
 import type {
+  CandidateHandoffProfile,
+  CommunicationConfirmation,
   HumanCalibrationVerdict,
   JobAutoPushReviewerSnapshot,
   JobCalibrationStatus,
@@ -23,18 +29,25 @@ export interface SetVerdictItemInput {
   uid?: string
   name?: string
   platform?: PlatformId
-  verdict: HrSimpleVerdict
+  verdict?: HrSimpleVerdict
   note?: string
+  communicationConfirmations?: CommunicationConfirmation[]
+  handoffProfile?: CandidateHandoffProfile
 }
 
 export interface CalibrationManageInput {
   action:
     | 'set_verdict'
+    | 'record_communication_confirmations'
     | 'configure_job_auto_push'
     | 'list_failed_pushes'
     | 'retry_failed_push'
     | 'cleanup_job_drafts'
+  uid?: string
+  name?: string
   items?: SetVerdictItemInput[]
+  communicationConfirmations?: CommunicationConfirmation[]
+  handoffProfile?: CandidateHandoffProfile
   jobKey?: string
   jobTitle?: string
   platform?: JobPromptPlatform
@@ -106,6 +119,8 @@ export class CalibrationManageService {
     switch (input.action) {
       case 'set_verdict':
         return this.handleSetVerdict(input)
+      case 'record_communication_confirmations':
+        return this.handleRecordCommunicationConfirmations(input)
       case 'configure_job_auto_push':
         return this.handleConfigureJobAutoPush(input)
       case 'list_failed_pushes':
@@ -139,6 +154,14 @@ export class CalibrationManageService {
     }> = []
 
     for (const item of items) {
+      if (!item.verdict) {
+        return {
+          ok: false,
+          action: 'set_verdict',
+          code: 'VERDICT_REQUIRED',
+          message: 'set_verdict 每条判定必须指定 verdict（approved / rejected / pending）。'
+        }
+      }
       const cleanUid = (item.uid ?? '').trim()
       const cleanName = (item.name ?? '').trim()
       if (!cleanUid && !cleanName) {
@@ -211,7 +234,7 @@ export class CalibrationManageService {
         poolItem.platform
       )
       const latestEval = detail?.profile.evaluations[0] ?? null
-      const canonicalVerdict = mapHrVerdictToCanonical(reqItem.verdict, {
+      const canonicalVerdict = mapHrVerdictToCanonical(reqItem.verdict!, {
         aiDecision: latestEval?.aiDecision ?? poolItem.latestAiDecision,
         decision: latestEval?.decision ?? poolItem.latestDecision,
         score: latestEval?.score ?? poolItem.latestScore,
@@ -219,17 +242,35 @@ export class CalibrationManageService {
       })
       const cleanNote =
         reqItem.note !== undefined ? reqItem.note.trim().slice(0, 1000) : undefined
+      const rawConfirmations =
+        reqItem.communicationConfirmations ??
+        (resolvedTargets.length === 1 ? input.communicationConfirmations : undefined)
+      const rawHandoff =
+        reqItem.handoffProfile ??
+        (resolvedTargets.length === 1 ? input.handoffProfile : undefined)
+      const cleanConfirmations = rawConfirmations
+        ? sanitizeCommunicationConfirmations(rawConfirmations, {
+            defaultPlatform: poolItem.platform
+          })
+        : []
+      const cleanHandoff = sanitizeCandidateHandoffProfile(rawHandoff)
 
       const saved = await this.talentPoolStore.updateCandidateCalibration(poolItem.uid, {
         platform: poolItem.platform,
+        accountId: poolItem.accountId ?? undefined,
         humanVerdict: canonicalVerdict,
-        ...(cleanNote !== undefined ? { calibrationNote: cleanNote } : {})
+        ...(cleanNote !== undefined ? { calibrationNote: cleanNote } : {}),
+        ...(cleanConfirmations.length > 0
+          ? { communicationConfirmations: cleanConfirmations }
+          : {}),
+        ...(cleanHandoff ? { handoffProfile: cleanHandoff } : {})
       })
       if (!saved) continue
 
       await this.captureBatchStore
         .updateMemberReview({
           platform: saved.platform,
+          accountId: saved.accountId ?? undefined,
           roundId: saved.latestRoundId ?? null,
           uid: saved.uid,
           aliasUids: [
@@ -239,7 +280,11 @@ export class CalibrationManageService {
             saved.resumeId ?? ''
           ].filter((v) => v.length > 0),
           humanVerdict: canonicalVerdict,
-          ...(cleanNote !== undefined ? { calibrationNote: cleanNote } : {})
+          ...(cleanNote !== undefined ? { calibrationNote: cleanNote } : {}),
+          ...(saved.communicationConfirmations?.length
+            ? { communicationConfirmations: saved.communicationConfirmations }
+            : {}),
+          ...(saved.handoffProfile ? { handoffProfile: saved.handoffProfile } : {})
         })
         .catch(() => undefined)
 
@@ -258,7 +303,14 @@ export class CalibrationManageService {
           score: latestEval?.score ?? saved.latestScore,
           evidence: latestEval?.evidence ?? []
         }),
-        calibrationNote: saved.latestCalibrationNote ?? cleanNote ?? null
+        calibrationNote: saved.latestCalibrationNote ?? cleanNote ?? null,
+        ...(saved.communicationConfirmations?.length
+          ? {
+              communicationConfirmationCount: saved.communicationConfirmations.length,
+              communicationConfirmations: saved.communicationConfirmations
+            }
+          : {}),
+        ...(saved.handoffProfile ? { handoffProfile: saved.handoffProfile } : {})
       })
     }
 
@@ -272,6 +324,201 @@ export class CalibrationManageService {
       updatedCount: updated.length,
       items: updated,
       message: `已完成 ${updated.length} 位候选人的人工校准标记，校准台桌面端与手机端已同步刷新。`
+    }
+  }
+
+  private async handleRecordCommunicationConfirmations(
+    input: CalibrationManageInput
+  ): Promise<Record<string, unknown>> {
+    const fallbackPlatform: PlatformId | undefined =
+      input.platform && input.platform !== 'all' ? input.platform : undefined
+    const rawItems: SetVerdictItemInput[] =
+      input.items && input.items.length > 0
+        ? input.items.slice(0, 20)
+        : input.uid || input.name
+          ? [
+              {
+                uid: input.uid,
+                name: input.name,
+                platform: fallbackPlatform,
+                communicationConfirmations: input.communicationConfirmations,
+                handoffProfile: input.handoffProfile
+              }
+            ]
+          : []
+
+    if (rawItems.length === 0) {
+      return {
+        ok: false,
+        action: 'record_communication_confirmations',
+        code: 'ITEMS_REQUIRED',
+        message: '请至少指定 1 位要记录站内沟通补充确认信息的候选人（提供 uid 或姓名）。'
+      }
+    }
+
+    const poolRes = await this.talentPoolStore.listTalentPool({ foregroundOnly: false })
+    const allPool = poolRes.items ?? []
+    const visiblePool = allPool.filter((c) => isVisibleInCalibrationWorkbench(c))
+
+    const resolvedTargets: Array<{
+      poolItem: (typeof allPool)[number]
+      confirmations: CommunicationConfirmation[]
+      handoffProfile: CandidateHandoffProfile | undefined
+    }> = []
+
+    for (const reqItem of rawItems) {
+      const cleanUid = (reqItem.uid ?? '').trim()
+      const cleanName = (reqItem.name ?? '').trim()
+      const targetPlatform = reqItem.platform ?? fallbackPlatform
+      if (!cleanUid && !cleanName) {
+        return {
+          ok: false,
+          action: 'record_communication_confirmations',
+          code: 'CANDIDATE_IDENTIFIER_REQUIRED',
+          message: '每条站内沟通补证记录必须提供候选人 uid 或姓名。'
+        }
+      }
+
+      let poolItem: (typeof allPool)[number] | undefined
+      if (cleanUid) {
+        poolItem = allPool.find(
+          (c) =>
+            (c.uid === cleanUid ||
+              c.candidateRef === cleanUid ||
+              (c.aliases ?? []).includes(cleanUid)) &&
+            (!targetPlatform || c.platform === targetPlatform)
+        )
+        if (!poolItem) {
+          return {
+            ok: false,
+            action: 'record_communication_confirmations',
+            code: 'TALENT_NOT_FOUND',
+            message: `校准台与留痕人才库中未找到候选人（UID：${cleanUid}）。`
+          }
+        }
+      } else {
+        const nameLower = cleanName.toLowerCase()
+        const visibleMatches = visiblePool.filter(
+          (c) =>
+            c.name.trim().toLowerCase() === nameLower &&
+            (!targetPlatform || c.platform === targetPlatform)
+        )
+        const matches =
+          visibleMatches.length > 0
+            ? visibleMatches
+            : allPool.filter(
+                (c) =>
+                  c.name.trim().toLowerCase() === nameLower &&
+                  (!targetPlatform || c.platform === targetPlatform)
+              )
+        if (matches.length === 0) {
+          return {
+            ok: false,
+            action: 'record_communication_confirmations',
+            code: 'TALENT_NOT_FOUND',
+            message: `校准台与留痕人才库中未找到名为「${cleanName}」的候选人。`
+          }
+        }
+        if (matches.length > 1) {
+          return {
+            ok: false,
+            action: 'record_communication_confirmations',
+            code: 'CANDIDATE_DISAMBIGUATION_REQUIRED',
+            message: `存在 ${matches.length} 位同名候选人「${cleanName}」，请指定具体平台或 UID 后再记录沟通补证。`,
+            candidates: matches.map((m) => ({
+              uid: m.uid,
+              name: m.name,
+              company: m.company ?? null,
+              platform: m.platform,
+              accountId: m.accountId ?? 'default',
+              accountLabel: m.accountLabel ?? null,
+              jobTitle: m.latestJobTitle ?? null
+            }))
+          }
+        }
+        poolItem = matches[0]!
+      }
+
+      const rawConfirmations =
+        reqItem.communicationConfirmations ??
+        (rawItems.length === 1 ? input.communicationConfirmations : undefined)
+      const rawHandoff =
+        reqItem.handoffProfile ?? (rawItems.length === 1 ? input.handoffProfile : undefined)
+      const cleanConfirmations = sanitizeCommunicationConfirmations(rawConfirmations, {
+        defaultPlatform: poolItem.platform
+      })
+      const cleanHandoff = sanitizeCandidateHandoffProfile(rawHandoff)
+
+      if (cleanConfirmations.length === 0 && !cleanHandoff) {
+        return {
+          ok: false,
+          action: 'record_communication_confirmations',
+          code: 'VALID_CONFIRMATION_REQUIRED',
+          message:
+            '请至少提供 1 条包含候选人原话摘录的有效沟通补证（脱敏后结论与原话均须不少于 2 字）或有效交接画像字段。'
+        }
+      }
+
+      resolvedTargets.push({
+        poolItem,
+        confirmations: cleanConfirmations,
+        handoffProfile: cleanHandoff
+      })
+    }
+
+    const updated: Array<Record<string, unknown>> = []
+    const touchedPlatforms = new Set<PlatformId>()
+
+    for (const { poolItem, confirmations, handoffProfile } of resolvedTargets) {
+      const saved = await this.talentPoolStore.updateCandidateCalibration(poolItem.uid, {
+        platform: poolItem.platform,
+        accountId: poolItem.accountId ?? undefined,
+        ...(confirmations.length > 0 ? { communicationConfirmations: confirmations } : {}),
+        ...(handoffProfile ? { handoffProfile } : {})
+      })
+      if (!saved) continue
+
+      await this.captureBatchStore
+        .updateMemberReview({
+          platform: saved.platform,
+          accountId: saved.accountId ?? undefined,
+          roundId: saved.latestRoundId ?? null,
+          uid: saved.uid,
+          aliasUids: [
+            saved.uid,
+            saved.candidateRef ?? '',
+            saved.candidateId ?? '',
+            saved.resumeId ?? ''
+          ].filter((v) => v.length > 0),
+          ...(saved.communicationConfirmations?.length
+            ? { communicationConfirmations: saved.communicationConfirmations }
+            : {}),
+          ...(saved.handoffProfile ? { handoffProfile: saved.handoffProfile } : {})
+        })
+        .catch(() => undefined)
+
+      touchedPlatforms.add(saved.platform)
+      updated.push({
+        uid: saved.uid,
+        name: saved.name,
+        platform: saved.platform,
+        jobTitle: saved.latestJobTitle ?? null,
+        communicationConfirmationCount: saved.communicationConfirmations?.length ?? 0,
+        communicationConfirmations: saved.communicationConfirmations ?? [],
+        handoffProfile: saved.handoffProfile ?? null
+      })
+    }
+
+    for (const plat of touchedPlatforms) {
+      this.captureBatchStore.notifyExternalChange(plat)
+    }
+
+    return {
+      ok: true,
+      action: 'record_communication_confirmations',
+      updatedCount: updated.length,
+      items: updated,
+      message: `已为 ${updated.length} 位候选人单调合并落盘站内沟通补充确认信息，校准台与后续知遇推送将自动携带。`
     }
   }
 

@@ -1,3 +1,17 @@
+import type {
+  CandidateHandoffProfile,
+  CommunicationConfirmation,
+  CommunicationConfirmationPlatform,
+  CommunicationConfirmationTopic
+} from './communication-confirmations.js'
+
+export type {
+  CandidateHandoffProfile,
+  CommunicationConfirmation,
+  CommunicationConfirmationPlatform,
+  CommunicationConfirmationTopic
+}
+
 export type PlatformId = 'liepin' | 'boss' | 'zhilian' | '51job'
 
 export const DEFAULT_ACCOUNT_SLOT_ID = 'default' as const
@@ -700,6 +714,8 @@ export interface ReviewCandidate {
   city?: string
   rawResumeText?: string
   resumeBlocks?: CandidateResumeBlock[]
+  communicationConfirmations?: CommunicationConfirmation[]
+  handoffProfile?: CandidateHandoffProfile
   hasArchivedOriginalResume?: boolean
   originalResumeSha256?: string | null
   originalResumeCharCount?: number | null
@@ -766,6 +782,8 @@ export interface CaptureBatchMember {
   aiDecision?: CandidateDecision | null
   humanVerdict?: HumanCalibrationVerdict | null
   calibrationNote?: string | null
+  communicationConfirmations?: CommunicationConfirmation[]
+  handoffProfile?: CandidateHandoffProfile
   sourcingChannel?: SourcingChannel | null
   greeted?: boolean
   greetedAt?: string | null
@@ -1139,6 +1157,7 @@ export interface TalentPoolEvaluationRecord {
   aiDecision?: CandidateDecision
   humanVerdict?: HumanCalibrationVerdict
   calibrationNote?: string
+  communicationConfirmations?: CommunicationConfirmation[]
   sourcingChannel?: SourcingChannel | null
   pushState: CandidatePushState
   evaluatedAt: string
@@ -1349,6 +1368,8 @@ export interface TalentPoolCandidateProfile {
   latestAiDecision?: CandidateDecision | null
   latestHumanVerdict?: HumanCalibrationVerdict | null
   latestCalibrationNote?: string | null
+  communicationConfirmations?: CommunicationConfirmation[]
+  handoffProfile?: CandidateHandoffProfile
   sourcingChannel?: SourcingChannel | null
   greeted?: boolean
   greetedAt?: string | null
@@ -1405,6 +1426,9 @@ export interface TalentPoolIndexEntry {
   latestAiDecision?: CandidateDecision | null
   latestHumanVerdict?: HumanCalibrationVerdict | null
   latestCalibrationNote?: string | null
+  communicationConfirmationCount?: number
+  communicationConfirmations?: CommunicationConfirmation[]
+  handoffProfile?: CandidateHandoffProfile
   humanJudgment?: 'suitable' | 'unsuitable' | 'unreviewed'
   sourcingChannel?: SourcingChannel | null
   greeted?: boolean

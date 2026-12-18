@@ -1707,6 +1707,88 @@
   padding-left: 8px;
   border-left: 2px solid var(--accent-ai-border);
 }
+.dsh-recruiting-root .er-comm-section {
+  margin-bottom: 12px;
+  padding: 9px 10px;
+  border-radius: var(--radius-sm);
+  background: var(--status-info-bg);
+  border: 1px solid var(--status-info-border);
+}
+.dsh-recruiting-root .er-comm-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 7px;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--status-info);
+}
+.dsh-recruiting-root .er-comm-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 6px;
+  border-radius: 999px;
+  font-size: 10px;
+  font-weight: 600;
+  color: var(--status-info);
+  background: var(--bg-canvas);
+  border: 1px solid var(--status-info-border);
+  white-space: nowrap;
+}
+.dsh-recruiting-root .er-comm-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.dsh-recruiting-root .er-comm-card {
+  padding: 7px 9px;
+  border-radius: var(--radius-sm);
+  background: var(--bg-canvas);
+  border: 1px solid var(--status-info-border);
+  font-size: 12px;
+  line-height: 1.5;
+}
+.dsh-recruiting-root .er-comm-card-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  margin-bottom: 3px;
+}
+.dsh-recruiting-root .er-comm-topic {
+  display: inline-flex;
+  align-items: center;
+  padding: 0 5px;
+  height: 17px;
+  border-radius: 4px;
+  font-size: 10px;
+  font-weight: 600;
+  color: var(--status-info);
+  background: var(--status-info-bg);
+  border: 1px solid var(--status-info-border);
+  flex-shrink: 0;
+}
+.dsh-recruiting-root .er-comm-label {
+  font-weight: 600;
+  color: var(--text-primary);
+}
+.dsh-recruiting-root .er-comm-meta {
+  font-size: 10.5px;
+  color: var(--text-muted);
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+.dsh-recruiting-root .er-comm-conclusion {
+  color: var(--text-primary);
+  margin-bottom: 3px;
+}
+.dsh-recruiting-root .er-comm-quote {
+  font-size: 11.5px;
+  color: var(--text-secondary);
+  padding-left: 8px;
+  border-left: 2px solid var(--status-info-border);
+}
 
 .dsh-recruiting-root .er-trace-capsule {
   margin-top: 9px;

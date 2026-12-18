@@ -43,6 +43,12 @@ import {
   XCircle
 } from 'lucide-react'
 import {
+  formatCommunicationPlatformLabel,
+  formatCommunicationTopicLabel,
+  formatShortVerifiedAt,
+  mergeCommunicationConfirmations
+} from '../../shared/communication-confirmations.js'
+import {
   formatCrossPlatformMatchByLabels
 } from '../../shared/dedup-semantics.js'
 import { normalizeDisabledPlatforms } from '../../shared/channels.js'
@@ -4219,13 +4225,58 @@ function AiCompanionStrip({
 }: AiCompanionStripProps) {
   const evaluationHistory = talentDetail?.profile.evaluations ?? []
   const originalResume = talentDetail?.originalResume ?? null
+  const communicationConfirmations = mergeCommunicationConfirmations(
+    talentDetail?.profile.communicationConfirmations,
+    c.communicationConfirmations,
+    { defaultPlatform: platform }
+  )
 
   return (
     <section className="er-ai-strip" aria-label="AI 原文依据与改判详情">
       <div className="er-ai-drawer" data-testid="ai-evidence-drawer">
           <div className="er-ai-drawer-grid">
-            {/* Left Column: Verbatim Citations + Trace/History Capsule */}
+            {/* Left Column: Chat-Confirmed Evidence (info blue) + Verbatim Citations + Trace/History Capsule */}
             <div>
+              {communicationConfirmations.length > 0 && (
+                <div
+                  className="er-comm-section"
+                  data-testid="ai-communication-confirmations"
+                  aria-label="站内沟通补充确认（非简历原文）"
+                >
+                  <div className="er-comm-header">
+                    <span>站内沟通补充确认（非简历原文）</span>
+                    <span className="er-comm-pill">
+                      共 {communicationConfirmations.length} 项 · 建议面试核实
+                    </span>
+                  </div>
+                  <div className="er-comm-list">
+                    {communicationConfirmations.map((item, idx) => {
+                      const platLabel = formatCommunicationPlatformLabel(item.platform)
+                      const dateLabel = formatShortVerifiedAt(item.verifiedAt)
+                      const metaText = [platLabel, dateLabel].filter(Boolean).join(' · ')
+                      return (
+                        <div
+                          key={`${c.uid}-comm-${item.topic}-${item.label}-${idx}`}
+                          className="er-comm-card"
+                        >
+                          <div className="er-comm-card-head">
+                            <div className="flex min-w-0 items-center gap-1.5">
+                              <span className="er-comm-topic">
+                                {formatCommunicationTopicLabel(item.topic)}
+                              </span>
+                              <span className="er-comm-label truncate">{item.label}</span>
+                            </div>
+                            {metaText && <span className="er-comm-meta">{metaText}</span>}
+                          </div>
+                          <div className="er-comm-conclusion">{item.conclusion}</div>
+                          <div className="er-comm-quote">“{item.candidateQuote}”</div>
+                        </div>
+                      )
+                    })}
+                  </div>
+                </div>
+              )}
+
               <div className="er-ai-col-title">
                 <span>AI 逐字原文溯源（点击编号跳转高亮下方在线简历）</span>
               </div>

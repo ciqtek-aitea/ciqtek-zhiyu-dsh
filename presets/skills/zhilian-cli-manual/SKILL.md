@@ -164,6 +164,7 @@ description: 智联招聘（zhilian）27 原生工具与 recruit-zhilian CLI 精
 - **查并下载本人附件原件**：
   1. 先从 `history` 中的 `type 177` 附件消息拿到 **`attachmentIdText`**（务必用字符串 `attachmentIdText`，不要用丢失精度的 64 位数字 `attachmentId`！）、消息内自带的 `resumeNumber` 与 `language`（通常 `1`），再调 `recruit_channel_attachments({ platform: "zhilian", jobId: "<jobNumber>", candidateRef: "<消息内 resumeNumber>", input: { language: 1, attachmentIdText: "<attachmentIdText>" } })`（插件会自动落盘未脱敏 `sourceEvidence` 证据文件）。
   2. 接着调用 `recruit_channel_download({ platform: "zhilian", uid: "<userId>", input: { attachmentIdText: "<attachmentIdText>", sourceEvidence: "<上步返回的 sourceEvidence>" } })` → 自动下载校验 SHA-256 并归档至校准台，解锁知遇推送门禁。
+- **站内沟通补充确认结构化留痕**：在 `recruit_channel_history` 聊天记录中确认了简历未体现的关键实操经历、设备/工艺技能、资格证书、期望薪资、到岗周期、意向城市或在职状态后，调用 `recruit_round_save_review` 时同步写入 `communicationConfirmations`（必填 `topic`/`label`/`conclusion`/`candidateQuote` 候选人站内原话摘录，严禁脑补、严禁塞入 `evidence` 伪装简历原文、严禁写手机号/邮箱/微信号/身份证号；未证实项放 `gaps`）与 `handoffProfile`（推送知遇时自动携带给面试官，重同步简历或二次评审绝不覆写）。
 - **安全自动标已读护栏**：只读 `history` / `attachments` 永不提前清未读红点；仅在 `download` 成功校验 SHA-256 归档且会话无其他未下载附件或未答复提问、纯文本 `send` 无未下载 `type 177` 附件、或专员终态结单显式调用 `recruit_channel_mark_read` 时才清平台红点。
 - **外发预留水位线（`OUTBOUND_RESERVE_BUDGET_REACHED`）**：1 小时达 `130/150` 或 10 分钟达 `32/40` 时自动暂停新寻源/打招呼（非风控、本轮体面收尾），预留最后 `20 req/h` 给收件对账与附件下载。
 

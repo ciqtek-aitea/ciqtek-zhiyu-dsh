@@ -26,7 +26,7 @@
     - `recruit_channel_handover_control`：查看四平台托管/人工接管状态，或切换 `manual_human_takeover` ↔ AI 就绪态（绝不解除 `platform-stop.json` 风控锁）。
     - `recruit_ops_control`：1 次零外网调用查看全部招聘定时任务、滞留 `blocked` 工单、活跃 CLI、BOSS 搜索畅聊卡授权态与跨岗积压（`overview`），并安全暂停/恢复/触发定时任务、清理滞留废单（绝不强杀活跃 CLI 进程）、按账号开启/关闭 BOSS 搜索畅聊卡对话授权（`configure_boss_paid_search`，不设单轮卡数上限、零现金充值、严禁引导点击不存在的「BOSS 页签预算开关」）以及归档静音 BOSS/智联已下线老岗位（`set_offline_job_archive_state`）。
     - `recruit_local_ledger_summary` / `recruit_local_candidate_lookup`：100% 离线 `<100ms` 聚合四平台本地 SQLite 账本、校准台档案、BOSS/智联跨岗存量积压提醒（`crossJobBacklogNotices` / `neverReconciledSlots`）与智联日配额（35 招呼 / 15 导出），秒出收班日报与跨平台候选人历史（同名歧义保护、零路径泄露）。
-    - `recruit_calibration_manage`：对话式标记校准台候选人人工判定与备注、定稿岗位并开关自动推知遇（严守水位线绝不补推历史旧附件）、检查与确认重试失败推送（硬拒退出码 4 未知态与人工不合适）、清理草稿岗位。
+    - `recruit_calibration_manage`：对话式标记校准台候选人人工判定与备注（`set_verdict`，可选附带 `communicationConfirmations` / `handoffProfile`）、单调追加站内沟通补充确认与交接画像（`record_communication_confirmations`，无需改判，每条必填候选人站内原话摘录 `candidateQuote`，严禁脑补、严禁含手机号/邮箱/微信号/身份证号）、定稿岗位并开关自动推知遇（严守水位线绝不补推历史旧附件）、检查与确认重试失败推送（硬拒退出码 4 未知态与人工不合适）、清理草稿岗位。
     - `recruit_zhiyu_query`：复用当前 HR 本人 OneID 设备码凭据严格只读直查知遇筛选进展、面试官待筛积压与部门统计（非管理员自动优雅降级为本人可见批次，绝不分发 `sk_analytics_ro_*` 全局令牌）。
 - **北森 Mavens+ AI 电话外呼工具（3 个，仅限 `@beisen` 与 `@zp`，其他寻聘专员/`@xs`/外部钉钉 `[DINGTALK_HM_SESSION]` 硬禁）**：
   - `recruit_beisen_phone_status`：100% 只读校验个人登录态、`AIIntelligent` Quark 签名与 `AIRecruiter` 权限，并列出近期外呼任务状态与当前是否处于 `09:00–21:00` 拨打时段。
@@ -35,7 +35,7 @@
 - **猎聘兼容工具（8 个）**：`recruit_liepin_whoami` / `jobs` / `quota` / `recommend` / `search` / `resume` / `attachments` / `cursors` 与跨平台工具保持完全兼容。
 - **跨平台共享审阅、知遇推送与导入工具（5 个）**：
   - `recruit_job_prompt_get`：**岗位提示词优先**——对任意平台任意岗位做推荐、搜索、简历评审或落盘前，优先读取 HR 在「招聘审阅台」保存的该岗位专属「岗位提示词」（或核对 `jobs` / `recommend` / `search` 自动挂载的 `jobPrompt`），严格以此为准。
-  - `recruit_round_save_review`：**默认按 `uid` 增量合并分批落盘（防超输出 token 上限）**——同轮次多次调用不会覆盖之前已保存的候选人；**每次工具调用最多落盘 5 位候选人（建议 3–5 人/批）**，严禁一次性塞入 10–20 人导致输出截断（这仅用于防单次 JSON 输出截断，绝非一轮读取在线简历总数的上限），优先只落盘已读取完整在线简历全文或已下载本人附件原件的候选人。最小入参只需 `{ platform, roundId, mergeMode: "merge", jobContext: { key, title, requirements }, candidates: [{ uid, name, decision, score, summary, evidence: [{ claim, sourceQuote }], gaps, draftReason }] }`，**`attachment` 与 `pushState` 均省略，由宿主机自动从留痕人才库回填，切勿手写占位值**。
+  - `recruit_round_save_review`：**默认按 `uid` 增量合并分批落盘（防超输出 token 上限）**——同轮次多次调用不会覆盖之前已保存的候选人；**每次工具调用最多落盘 5 位候选人（建议 3–5 人/批）**，严禁一次性塞入 10–20 人导致输出截断（这仅用于防单次 JSON 输出截断，绝非一轮读取在线简历总数的上限），优先只落盘已读取完整在线简历全文或已下载本人附件原件的候选人。最小入参只需 `{ platform, roundId, mergeMode: "merge", jobContext: { key, title, requirements }, candidates: [{ uid, name, decision, score, summary, evidence: [{ claim, sourceQuote }], gaps, draftReason }] }`，**`attachment` 与 `pushState` 均省略，由宿主机自动从留痕人才库回填，切勿手写占位值**。若在站内聊天中确认了简历未写明的关键事实（实操经历、设备/工艺、证书、期望薪资、到岗周期、意向城市、在职状态），同步写入可选字段 `communicationConfirmations`（最多 12 条，每条必填 `topic`/`label`/`conclusion`/`candidateQuote` 候选人站内原话摘录，严禁脑补或混入 `evidence`，严禁包含手机号/邮箱/微信号/身份证号；未证实项放 `gaps`）与 `handoffProfile`（`employment`/`salary`/`availability`/`location`/`contactStatus`/`tags`），宿主机自动单调合并并在推送知遇时完整带给面试官。
   - `recruit_workbench_import_resumes`：**外部抓取目录离线入库**——支持导入在线简历 JSON 及已下载的 PDF/Word 附件原件与下载回执，无损归档入「招聘审阅台」归批留痕。
   - `recruit_zhiyu_reviewers`：**只读检索知遇业务面试官**——复用本机知遇 OneID 设备码 Token 检索真实面试官 ID、部门、职级与工号，明确返回 `uniqueMatch` / `ambiguous`（未授权返回 `ZHIYU_AUTH_REQUIRED`）。
   - `recruit_zhiyu_push`：**受控推送知遇发起业务筛选（模式 B）**——默认 `execute: false` 仅做策略 2 原件核验预览（0 网络写入）；仅在 HR 明确指令上传知遇、点名面试官唯一命中且全员具备已核本人原件时传 `execute: true` 与 `confirmedByUser: true` 执行直推，自动同步校准台状态并广播 SSE。

@@ -24,6 +24,45 @@ export {
 } from './channels.js'
 
 import { isValidAccountSlotId, MAX_CHANNEL_ACCOUNT_SLOTS } from './channels.js'
+import {
+  COMMUNICATION_PLATFORMS,
+  COMMUNICATION_TOPICS,
+  MAX_COMMUNICATION_CONFIRMATIONS
+} from './communication-confirmations.js'
+
+export {
+  COMMUNICATION_PLATFORMS,
+  COMMUNICATION_PLATFORM_LABELS,
+  COMMUNICATION_TOPICS,
+  COMMUNICATION_TOPIC_LABELS,
+  MAX_COMMUNICATION_CONFIRMATIONS
+} from './communication-confirmations.js'
+
+export const communicationConfirmationTopicSchema = z.enum(COMMUNICATION_TOPICS)
+
+export const communicationConfirmationPlatformSchema = z.enum(COMMUNICATION_PLATFORMS)
+
+export const communicationConfirmationSchema = z.object({
+  topic: communicationConfirmationTopicSchema,
+  label: z.string().trim().min(1, '站内沟通补证 label 不能为空').max(40),
+  conclusion: z.string().trim().min(1, '站内沟通补证 conclusion 不能为空').max(200),
+  candidateQuote: z
+    .string()
+    .trim()
+    .min(2, '站内沟通补证必须提供候选人站内原话摘录 candidateQuote（至少 2 字，严禁脑补或留空）')
+    .max(300),
+  verifiedAt: z.string().trim().max(40).optional(),
+  platform: communicationConfirmationPlatformSchema.optional()
+})
+
+export const candidateHandoffProfileSchema = z.object({
+  employment: z.string().trim().max(120).optional(),
+  salary: z.string().trim().max(120).optional(),
+  availability: z.string().trim().max(120).optional(),
+  location: z.string().trim().max(80).optional(),
+  contactStatus: z.string().trim().max(160).optional(),
+  tags: z.array(z.string().trim().min(1).max(40)).max(12).optional()
+})
 
 export const platformIdSchema = z.enum(['liepin', 'boss', 'zhilian', '51job'])
 
@@ -326,6 +365,11 @@ export const reviewCandidateSchema = z.object({
   city: z.string().optional(),
   rawResumeText: z.string().optional(),
   resumeBlocks: z.array(candidateResumeBlockSchema).optional(),
+  communicationConfirmations: z
+    .array(communicationConfirmationSchema)
+    .max(MAX_COMMUNICATION_CONFIRMATIONS)
+    .optional(),
+  handoffProfile: candidateHandoffProfileSchema.optional(),
   hasArchivedOriginalResume: z.boolean().optional(),
   originalResumeSha256: z.string().nullable().optional(),
   originalResumeCharCount: z.number().int().nonnegative().nullable().optional(),

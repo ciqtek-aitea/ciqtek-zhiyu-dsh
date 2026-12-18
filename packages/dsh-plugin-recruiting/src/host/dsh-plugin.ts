@@ -326,7 +326,7 @@ const RECRUITING_SYSTEM_PROMPT_BASE = [
   '3. 审阅台强制关联红线（严禁绕开原生工具）：无论从推荐、搜索还是未读沟通/会话列表（`recruit_channel_inbox` / `recruit_channel_conversations` / `recruit_channel_history`）抓简历或下载附件，1~20 人小批量严禁手写 bash/node 脚本绕开原生工具，必须直接调用 `recruit_channel_resume` / `recruit_channel_download`（可配 `recruit_round_save_review`），让右侧「招聘审阅台」实时展示转动圆圈「正在抓取简历 / 正在下载附件简历原件」并逐人入库；若超大批量确实通过脚本调用 `recruit-<platform>.mjs resume/download --out <dir>`，完成后必须调用 `recruit_workbench_import_resumes` 导入审阅台，绝不可仅输出 `.md`/`.csv` 文件。',
   '4. 抗上下文膨胀硬规范（严禁源码翻找）：所有推荐/搜索/未读沟通/会话/聊天记录/简历/附件工具返回均已显式标准化并精简上下文；查询搜索筛选项请直接调用 `recruit_channel_search({ platform, schemaOnly: true })`；`recruit_channel_conversations` 支持 `action: "schema" | "filters" | "count" | "search" | "quick-greetings"` 及智联聊天筛选参数（`tab`、`tag`、`unread`、`jobId`、`keyword`、`messageType`、`contact`、`messageTime`、`chatStatus`），查聊天筛选项直接调 `action: "schema"`（离线零网络）。严禁调用 Shell/bash/grep/cat/read 去翻阅或检索 `recruiting-skills` 仓库源码（如 `store.mjs`、`cli/*.mjs`、`operations.mjs`）来猜测 `candidateRef` 或内部字段！',
   '5. 标准寻聘与逐页续翻节奏：先读审阅台岗位提示词（`recruit_job_prompt_get`，或核对 `recruit_channel_jobs` / `recruit_channel_recommend` / `recruit_channel_search` 自动附带的 `jobPrompt` / `configuredJobPrompts`）→ 严格遵循提示词中的业务侧重、关键词、加分项与淘汰项 → 每次先翻 1 页 → 列表卡片摘要（`cardSummary` / `summary`）仅用于定位、去重与宽召回初滤，严禁仅凭卡片摘要下推荐结论或打招呼；所有拟打招呼人选一律必须先调用单人 `recruit_channel_resume`（猎聘与 51job 传 `execute: true`；严禁批量查看）读取在线简历全部内容（自动 100% 无损归档至 `platform:uid` 人才库），对照「岗位提示词」审完完整正文确认合适后，再调用 `recruit_channel_greet({ execute: true, ... })`（未读全文会被插件跨四平台硬拦截；**防引流铁律**：四平台所有自动打招呼与发消息严禁包含加微信/微信号/vx/wx、留电话/手机号/电话联系、用 WPS/转成 Word 等站外引流词，违者 0 网络硬拒 `OFF_PLATFORM_SOLICITATION_BLOCKED`；首聊打招呼语严格控制在 **35–60 字（代码硬上限 75 字）**，超限返回 `GREETING_TOO_LONG`；沟通跟进 `recruit_channel_send` 推荐 **80 字以内（代码硬上限 140 字）**，超限返回 `MESSAGE_TOO_LONG`，均须精简重写为完整站内口语，严禁生硬截断）→ 若本页合适人选不足，传 `resume: true` 逐页续翻下一页直至满足目标或 `exhausted: true`；随时可用 `recruit_channel_cursors` / `recruit_liepin_cursors` 离线核对或重置游标。',
-  '6. 审阅台分批增量落盘规范：`recruit_round_save_review` 默认按 `uid` 增量合并落盘（`mergeMode: "merge"`，传对应 `platform`），绝不覆盖同轮已保存候选人；每次工具调用最多落盘 5 位候选人（建议 3–5 人/批分批保存），严禁一次性塞入 10–20 人导致模型输出 token 截断（这仅用于防单次 JSON 输出截断，绝非一轮读取在线简历总数的上限）！',
+  '6. 审阅台分批增量落盘与站内沟通补证规范：`recruit_round_save_review` 默认按 `uid` 增量合并落盘（`mergeMode: "merge"`，传对应 `platform`），绝不覆盖同轮已保存候选人；每次工具调用最多落盘 5 位候选人（建议 3–5 人/批分批保存），严禁一次性塞入 10–20 人导致模型输出 token 截断（这仅用于防单次 JSON 输出截断，绝非一轮读取在线简历总数的上限）！在站内沟通确认到简历未体现的关键实操经历、设备/工艺技能、资格证书（如叉车证）、期望薪资、到岗时间、意向地点或在职状态时，调用 `recruit_round_save_review` 时同步写入 `communicationConfirmations`（必填 `topic`/`label`/`conclusion`/`candidateQuote` 候选人站内原话摘录）与 `handoffProfile`（`employment`/`salary`/`availability`/`location`/`tags`），严禁脑补原话、严禁混入 `evidence` 伪装简历原文、严禁写入手机号/微信号/邮箱/身份证号；未证实项放入 `gaps` 待核实；HR 口头向 `@zp` 补充候选人沟通确认事实时，由 `@zp` 直接调用 `recruit_calibration_manage({ action: "record_communication_confirmations", ... })` 单调合并落盘（推送知遇时自动携带给面试官）。',
   '7. 严守 4 条全平台底层红线：① 严禁通过任何工具或代码反向写入浏览器 Cookie（`cookies.set` / `setCookies`）；② 严禁仅凭卡片摘要打招呼，四平台所有 `recruit_channel_greet` / `greet --execute` / `contact-batch --execute` / `round contacts --execute` 必须先读取并归档对应平台候选人完整在线简历全文（否则插件硬拦截 `LIEPIN_FULL_RESUME_REQUIRED_BEFORE_GREET` / `BOSS_FULL_RESUME_REQUIRED_BEFORE_GREET` / `ZHILIAN_FULL_RESUME_REQUIRED_BEFORE_GREET` / `51JOB_FULL_RESUME_REQUIRED_BEFORE_GREET`）；③ 审阅台落盘每条 `sourceQuote` 必须逐字摘自简历原文，未体现的学历/院校/年限写入 `gaps` 标明「简历未体现/待核实」，绝不编造；④ 知遇推送受控模式 B（严禁无指令静默推知遇）：禁止未经 HR 明确指令擅自推知遇，也严禁绕过原生工具调用 `screening_upload_batch` / `screening_upload_material`；当 HR 明确要求上传知遇发起业务筛选并点名具体面试官时，先调 `recruit_zhiyu_reviewers` 核验唯一面试官、核验全员具备已通过 SHA-256 核验的本人附件原件，全部满足即可直接调用 `recruit_zhiyu_push({ execute: true, confirmedByUser: true, ... })` 推送并返回知遇批次链接；一旦遇到重名面试官、未点名面试官、任一人缺少已核原件、或电脑端知遇 OneID 未授权（`ZHIYU_AUTH_REQUIRED`），必须停下并向 HR 清晰列出卡点（就绪 vs 缺原件人选 / 重名面试官的部门与工号 / 引导去左侧「知遇」页完成一次设备码授权）请示确认后再继续。外部钉钉用人部门会话（`[DINGTALK_HM_SESSION]`）硬禁止调用知遇面试官检索与推送工具。',
   '8. 对 HR 的极简业务汇报铁律：① 结论先行，默认 ≤ 5 行说清结果与卡点，不写长篇工程流水账；② 只说业务人话，正文严禁吐出 `requestId`、`jobId`、`execute: true`、接口分页限制、本地预算公式、元数据、UUID 等底层细节；③ 登录正常与额度无变化时不报平安，严禁附带「另外说明：本次未评分/未打招呼/未落盘」类免责声明；④ 全量明细与原文依据沉淀在「校准台」，聊天里只提 Top 3~5 或关键名单，HR 追问再展开；⑤ 结尾给 1 句顺手的下一步主动建议；⑥ **BOSS 搜索畅聊卡主动查余量、零空转与对话授权（不限单轮上限）**：BOSS 账号默认锁死搜索畅聊卡绝不私自扣卡；查余量调 `recruit_channel_quota({ platform: "boss" })` 读取真实 `search-chat` 余量（绝不编造数字），未授权或余量为 `0` 时禁止空翻搜索池，先挖免费推荐池（`recruit_channel_recommend`）并清存量回件，余量 `>0` 时一次性用业务人话向 HR 请示授权（**严禁引导 HR 去点根本不存在的「BOSS 页签预算开关」**）；获 HR 在主对话明确同意后，由 `@zp` 直接调用 `recruit_ops_control({ action: "configure_boss_paid_search", platform: "boss", account, enabled: true, confirmedByUser: true, userApprovalQuote })` 按账号独立解锁 `user-target-unlimited`（**不设单轮卡数上限**，仅受本轮打招呼目标、防封节拍与真实余额 > 0 约束，绝不触发任何现金充值/购买，随时可 `enabled: false` 关闭锁回 `0`）；⑦ **跨岗存量积压主动诉说 & 停招老岗一次性归档（仅 BOSS/智联）**：每次收件对账（`recruit_channel_inbox(mode: "reconcile")`）或查看总账（`recruit_local_ledger_summary`）时，若 `crossJobBacklogNotice` / `crossJobBacklogNotices` 存在其他在招岗真实附件/待回复，必须在本次回复末尾用 1~2 行大白话主动告知 HR 并询问是否顺手清理；若查到已确认下线的停招老岗（`offlineJobsBacklog.topUnaskedJobs`）有历史积压，一次性询问 HR 是否全部忽略归档，获确认后由 `@zp` 调用 `recruit_ops_control({ action: "set_offline_job_archive_state", platform, account, jobIds, archiveState: "archived_muted", confirmedByUser: true })` 永久静音不干扰。'
 ] as const
@@ -663,6 +663,7 @@ export const SAVE_REVIEW_OUTPUT_SCHEMA: DshValueSchemaSpec = {
         totalQuotesChecked: { type: 'integer', required: true },
         totalQuotesMatched: { type: 'integer', required: true },
         totalStrippedQuotes: { type: 'integer', required: true },
+        totalStrippedCommunicationConfirmations: { type: 'integer' },
         downgradedUids: {
           type: 'array',
           required: true,
@@ -1284,6 +1285,13 @@ function formatLosslessSaveReviewResult(res: SaveReviewToolResult): DshJsonValue
       totalQuotesChecked: Math.trunc(res.grounding.totalQuotesChecked),
       totalQuotesMatched: Math.trunc(res.grounding.totalQuotesMatched),
       totalStrippedQuotes: Math.trunc(res.grounding.totalStrippedQuotes),
+      ...(res.grounding.totalStrippedCommunicationConfirmations !== undefined
+        ? {
+            totalStrippedCommunicationConfirmations: Math.trunc(
+              res.grounding.totalStrippedCommunicationConfirmations
+            )
+          }
+        : {}),
       downgradedUids: [...res.grounding.downgradedUids]
     },
     ...(res.autoPushResults && res.autoPushResults.length > 0
@@ -4917,6 +4925,74 @@ export function buildRecruitingDshToolSpecs(
               experienceYears: { type: 'string', description: '可选：工作年限。' },
               education: { type: 'string', description: '可选：学历/毕业院校。' },
               city: { type: 'string', description: '可选：所在城市。' },
+              communicationConfirmations: {
+                type: 'array',
+                description:
+                  '可选（最多 12 条）：站内沟通中候选人本人回复且简历未体现的关键补证（实操经历/技能/证书/薪资/到岗/地点/在职状态）。每条必填 topic/label/conclusion/candidateQuote（候选人原话摘录 2–300 字，严禁脑补或留空），严禁包含手机号/微信号/邮箱/身份证号；未证实项放 gaps。',
+                items: {
+                  type: 'object',
+                  additionalProperties: true,
+                  properties: {
+                    topic: {
+                      type: 'string',
+                      required: true,
+                      enum: [
+                        'experience',
+                        'skill',
+                        'certificate',
+                        'salary',
+                        'availability',
+                        'location',
+                        'employment',
+                        'other'
+                      ],
+                      description: '补证主题分类。'
+                    },
+                    label: {
+                      type: 'string',
+                      required: true,
+                      description: '1–40 字短标签（如「叉车操作证」「五轴立加编程」）。'
+                    },
+                    conclusion: {
+                      type: 'string',
+                      required: true,
+                      description: '1–200 字客观核实结论（脱敏后不少于 2 字）。'
+                    },
+                    candidateQuote: {
+                      type: 'string',
+                      required: true,
+                      description: '2–300 字候选人站内聊天原话逐字摘录（必填，严禁编造或留空，禁含联系方式）。'
+                    },
+                    verifiedAt: {
+                      type: 'string',
+                      description: '可选：核实时间（ISO-8601 或 YYYY-MM-DD）。'
+                    },
+                    platform: {
+                      type: 'string',
+                      enum: ['boss', 'zhilian', 'liepin', '51job', 'hr'],
+                      description: '可选：来源平台标识。'
+                    }
+                  }
+                }
+              },
+              handoffProfile: {
+                type: 'object',
+                additionalProperties: true,
+                description:
+                  '可选：结构化交接画像（employment/salary/availability/location/contactStatus/tags），严禁包含明文手机号/邮箱/微信号。',
+                properties: {
+                  employment: { type: 'string', description: '可选：在职状态（如在职-考虑机会）。' },
+                  salary: { type: 'string', description: '可选：期望薪资。' },
+                  availability: { type: 'string', description: '可选：最快到岗时间。' },
+                  location: { type: 'string', description: '可选：意向工作城市/出差意愿。' },
+                  contactStatus: { type: 'string', description: '可选：附件/联系状态说明（禁含明文手机号/邮箱）。' },
+                  tags: {
+                    type: 'array',
+                    items: { type: 'string' },
+                    description: '可选：最多 12 个短标签。'
+                  }
+                }
+              },
               attachment: {
                 type: 'object',
                 additionalProperties: true,
@@ -9044,7 +9120,7 @@ export function buildRecruitingDshToolSpecs(
     {
       name: 'recruit_calibration_get',
       description:
-        '本地零网络只读读取校准台单个或最多 5 位候选人的完整分析档案（结构化摘要、完整在线简历全文、结构化分段、已核验 PDF/DOCX 附件正文、AI 评语/证据、HR 判定与纠偏备注、原始归属账号槽位与跟进句柄），用于深度分析、生成面试题或横向对比；纯只读分析免二次确认。外部钉钉会话与销售提成 Bot 禁止调用。',
+        '本地零网络只读读取校准台单个或最多 5 位候选人的完整分析档案（结构化摘要、完整在线简历全文、结构化分段、已核验 PDF/DOCX 附件正文、AI 评语/证据、已沉淀的站内沟通补充确认 communicationConfirmations 与交接画像 handoffProfile、HR 判定与纠偏备注、原始归属账号槽位与跟进句柄），用于深度分析、生成面试题、横向对比或避免重复追问已确认事实；纯只读分析免二次确认。外部钉钉会话与销售提成 Bot 禁止调用。',
       environment: 'independent',
       timeoutMs: 15_000,
       isConcurrencySafe: () => true,
@@ -9465,7 +9541,7 @@ export function buildRecruitingDshToolSpecs(
     {
       name: CALIBRATION_MANAGE_TOOL_NAME,
       description:
-        '【@zp 专属】对话式校准台与自动推知遇治理：标记候选人人工判定与备注（set_verdict）、岗位定稿并绑定知遇推荐岗/面试官及开关自动推知遇（configure_job_auto_push，严守水位线绝不补推历史旧附件）、查看与确认重试失败推送（list_failed_pushes / retry_failed_push，硬拒退出码 4 未知态与人工不合适）、清理草稿岗位（cleanup_job_drafts）。写操作仅限 HR 本轮直接对话。',
+        '【@zp 专属】对话式校准台与自动推知遇治理：标记候选人人工判定与备注（set_verdict，可选附带站内沟通补证）、单调追加站内沟通补充确认与交接画像（record_communication_confirmations，无需改判，必填候选人原话摘录、禁含手机号/邮箱/微信号）、岗位定稿并绑定知遇推荐岗/面试官及开关自动推知遇（configure_job_auto_push，严守水位线绝不补推历史旧附件）、查看与确认重试失败推送（list_failed_pushes / retry_failed_push，硬拒退出码 4 未知态与人工不合适）、清理草稿岗位（cleanup_job_drafts）。写操作仅限 HR 本轮直接对话。',
       environment: 'independent',
       timeoutMs: 30_000,
       isConcurrencySafe: () => false,
@@ -9474,6 +9550,7 @@ export function buildRecruitingDshToolSpecs(
           type: 'string',
           enum: [
             'set_verdict',
+            'record_communication_confirmations',
             'configure_job_auto_push',
             'list_failed_pushes',
             'retry_failed_push',
@@ -9482,10 +9559,31 @@ export function buildRecruitingDshToolSpecs(
           required: true,
           description: '校准台治理动作。'
         },
+        uid: {
+          type: 'string',
+          description: 'record_communication_confirmations 单人快捷可选：目标候选人 UID。'
+        },
+        name: {
+          type: 'string',
+          description: 'record_communication_confirmations 单人快捷可选：目标候选人姓名。'
+        },
         items: {
           type: 'array',
           items: { type: 'json' },
-          description: 'set_verdict 必填：[{ uid?, name?, platform?, verdict: "approved"|"rejected"|"pending", note? }]（最多 20 人）。'
+          description:
+            'set_verdict / record_communication_confirmations 列表：[{ uid?, name?, platform?, verdict?: "approved"|"rejected"|"pending", note?, communicationConfirmations?, handoffProfile? }]（最多 20 人）。'
+        },
+        communicationConfirmations: {
+          type: 'array',
+          items: { type: 'json' },
+          description:
+            'record_communication_confirmations（或单人 set_verdict）可选：站内沟通补充确认数组（每条必填 topic/label/conclusion/candidateQuote 候选人原话摘录，严禁含手机号/邮箱/微信号）。'
+        },
+        handoffProfile: {
+          type: 'object',
+          additionalProperties: true,
+          description:
+            'record_communication_confirmations（或单人 set_verdict）可选：结构化交接画像（employment/salary/availability/location/contactStatus/tags，严禁含联系方式 PII）。'
         },
         jobKey: {
           type: 'string',

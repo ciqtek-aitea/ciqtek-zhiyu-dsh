@@ -116,6 +116,19 @@ function mapTalentEntryToUnifiedCandidate(entry: TalentPoolIndexEntry): ReviewCa
     ...(entry.latestCalibrationNote != null
       ? { calibrationNote: entry.latestCalibrationNote }
       : {}),
+    ...(entry.communicationConfirmations?.length
+      ? {
+          communicationConfirmations: entry.communicationConfirmations.map((item) => ({ ...item }))
+        }
+      : {}),
+    ...(entry.handoffProfile
+      ? {
+          handoffProfile: {
+            ...entry.handoffProfile,
+            ...(entry.handoffProfile.tags ? { tags: [...entry.handoffProfile.tags] } : {})
+          }
+        }
+      : {}),
     attachment: {
       kind: entry.attachmentVerified ? 'original_attachment' : 'none',
       verified: entry.attachmentVerified,

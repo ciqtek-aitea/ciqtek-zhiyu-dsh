@@ -10,9 +10,16 @@ import {
   PLATFORM_DISABLED_ON_DEVICE_CODE,
   formatPlatformDisabledMessage
 } from '../shared/channels.js'
+import {
+  MAX_COMMUNICATION_CONFIRMATIONS,
+  sanitizeCandidateHandoffProfile,
+  sanitizeCommunicationConfirmations
+} from '../shared/communication-confirmations.js'
 import { validateChannelOutboundMessagePolicy } from '../shared/greeting-policy.js'
 import {
+  candidateHandoffProfileSchema,
   channelAcceptAttachmentInputSchema,
+  communicationConfirmationSchema,
   inferSourcingChannelFromIdentifier,
   jobContextSchema,
   jobPromptPlatformSchema,
@@ -476,6 +483,57 @@ function normalizeReviewCandidateInput(raw: unknown): unknown {
       ? obj.sourcingChannel
       : normalizeSourcingChannel(obj.sourcingChannel) ?? undefined
 
+  // Normalize optional communicationConfirmations (unwrap JSON string, preserve empty quotes so Zod hard-rejects)
+  const rawConfirmations = parseJsonStringIfWrapped(obj.communicationConfirmations)
+  const communicationConfirmations =
+    rawConfirmations === undefined || rawConfirmations === null
+      ? undefined
+      : Array.isArray(rawConfirmations)
+        ? rawConfirmations.map((item) => {
+            const parsedItem = parseJsonStringIfWrapped(item)
+            if (!parsedItem || typeof parsedItem !== 'object' || Array.isArray(parsedItem)) {
+              return parsedItem
+            }
+            const cObj = parsedItem as Record<string, unknown>
+            const topic =
+              typeof cObj.topic === 'string' ? cObj.topic.trim().toLowerCase() : cObj.topic
+            const platformVal =
+              typeof cObj.platform === 'string'
+                ? cObj.platform.trim().toLowerCase()
+                : cObj.platform
+            const candidateQuote =
+              typeof cObj.candidateQuote === 'string'
+                ? cObj.candidateQuote
+                : typeof cObj.quote === 'string'
+                  ? cObj.quote
+                  : cObj.candidateQuote
+            return {
+              ...cObj,
+              topic,
+              candidateQuote,
+              ...(platformVal !== undefined && platformVal !== ''
+                ? { platform: platformVal }
+                : {})
+            }
+          })
+        : rawConfirmations
+
+  // Normalize optional handoffProfile (unwrap JSON string wrapper)
+  const rawHandoffProfile = parseJsonStringIfWrapped(obj.handoffProfile)
+  const handoffProfile =
+    rawHandoffProfile === undefined || rawHandoffProfile === null
+      ? undefined
+      : rawHandoffProfile && typeof rawHandoffProfile === 'object' && !Array.isArray(rawHandoffProfile)
+        ? (() => {
+            const hObj = rawHandoffProfile as Record<string, unknown>
+            const rawTags = parseJsonStringIfWrapped(hObj.tags)
+            return {
+              ...hObj,
+              ...(rawTags !== undefined ? { tags: rawTags } : {})
+            }
+          })()
+        : rawHandoffProfile
+
   return {
     ...obj,
     uid:
@@ -491,6 +549,8 @@ function normalizeReviewCandidateInput(raw: unknown): unknown {
     evidence,
     gaps,
     ...(normalizedChannel !== undefined ? { sourcingChannel: normalizedChannel } : {}),
+    ...(communicationConfirmations !== undefined ? { communicationConfirmations } : {}),
+    ...(handoffProfile !== undefined ? { handoffProfile } : {}),
     ...(obj.experienceYears !== undefined
       ? { experienceYears: coerceOptionalString(obj.experienceYears) }
       : {}),
@@ -951,6 +1011,7 @@ export interface SaveReviewToolResult {
     totalQuotesChecked: number
     totalQuotesMatched: number
     totalStrippedQuotes: number
+    totalStrippedCommunicationConfirmations?: number
     downgradedUids: string[]
   }
   autoPushResults?: AutoPushAttemptResult[]
@@ -1029,26 +1090,46 @@ export const localCandidateLookupInputSchema = z.object({
   limit: z.number().int().min(1).max(30).optional()
 })
 
+const optionalCommunicationConfirmationsField = z.preprocess(
+  (raw) => {
+    const parsed = parseJsonStringIfWrapped(raw)
+    return parsed === null ? undefined : parsed
+  },
+  z.array(communicationConfirmationSchema).max(MAX_COMMUNICATION_CONFIRMATIONS).optional()
+)
+
+const optionalHandoffProfileField = z.preprocess((raw) => {
+  const parsed = parseJsonStringIfWrapped(raw)
+  return parsed === null ? undefined : parsed
+}, candidateHandoffProfileSchema.optional())
+
 export const calibrationManageInputSchema = z.object({
   action: z.enum([
     'set_verdict',
+    'record_communication_confirmations',
     'configure_job_auto_push',
     'list_failed_pushes',
     'retry_failed_push',
     'cleanup_job_drafts'
   ]),
+  uid: z.string().trim().min(1).max(160).optional(),
+  name: z.string().trim().min(1).max(80).optional(),
   items: z
     .array(
       z.object({
         uid: z.string().trim().min(1).max(160).optional(),
         name: z.string().trim().min(1).max(80).optional(),
         platform: platformIdSchema.optional(),
-        verdict: z.enum(['approved', 'rejected', 'pending']),
-        note: z.string().trim().max(1000).optional()
+        verdict: z.enum(['approved', 'rejected', 'pending']).optional(),
+        note: z.string().trim().max(1000).optional(),
+        communicationConfirmations: optionalCommunicationConfirmationsField,
+        handoffProfile: optionalHandoffProfileField
       })
     )
     .max(20)
     .optional(),
+  communicationConfirmations: optionalCommunicationConfirmationsField,
+  handoffProfile: optionalHandoffProfileField,
   jobKey: z.string().trim().min(1).max(200).optional(),
   jobTitle: z.string().trim().min(1).max(160).optional(),
   platform: jobPromptPlatformSchema.optional(),
@@ -3302,7 +3383,7 @@ export function createRecruitingToolRegistry(
   > = {
     name: 'recruit_round_save_review',
     description:
-      '将结构化 AI 初筛结果经 Zod Schema 校验、原文 sourceQuote 逐字溯源及缺项防幻觉校验后落盘至 .workbench/rounds/<roundId>/review-candidates.json。默认 mergeMode="merge" 按 uid 增量合并进同 roundId（不覆盖同轮已保存候选人，并保留已核原件与推送状态）；每次调用最多落盘 5 位候选人（建议 3–5 人/批分批保存），严禁一次性塞入 10–20 人导致模型输出 token 截断；优先只落盘已调用 recruit_channel_resume 读取完整在线简历全文或已下载本人附件原件的候选人。attachment 与 pushState 可省略，后端自动挂载本地已拉取的 100% 完整原始在线简历、已核本人原件与真实推送状态并永久写入留痕人才库。',
+      '将结构化 AI 初筛结果经 Zod Schema 校验、原文 sourceQuote 逐字溯源及缺项防幻觉校验后落盘至 .workbench/rounds/<roundId>/review-candidates.json。默认 mergeMode="merge" 按 uid 增量合并进同 roundId（不覆盖同轮已保存候选人，并保留已核原件、历史站内沟通补证与推送状态）；每次调用最多落盘 5 位候选人（建议 3–5 人/批分批保存），严禁一次性塞入 10–20 人导致模型输出 token 截断；优先只落盘已调用 recruit_channel_resume 读取完整在线简历全文或已下载本人附件原件的候选人。支持可选 communicationConfirmations（站内沟通补充确认，每条必填 topic/label/conclusion/candidateQuote 候选人原话摘录，严禁脑补、严禁写手机号/邮箱/微信号）与 handoffProfile（在职/薪资/到岗/意向地/标签）。attachment 与 pushState 可省略，后端自动挂载本地已拉取的 100% 完整原始在线简历、已核本人原件与真实推送状态并永久写入留痕人才库。',
     readOnly: false,
     inputSchema: saveReviewInputSchema,
     execute: async (input) => {
@@ -3439,6 +3520,12 @@ export function createRecruitingToolRegistry(
             totalQuotesChecked: grounding.totalQuotesChecked,
             totalQuotesMatched: grounding.totalQuotesMatched,
             totalStrippedQuotes: grounding.totalStrippedQuotes,
+            ...(grounding.totalStrippedCommunicationConfirmations > 0
+              ? {
+                  totalStrippedCommunicationConfirmations:
+                    grounding.totalStrippedCommunicationConfirmations
+                }
+              : {}),
             downgradedUids: grounding.downgradedUids
           },
           ...(autoPushResults.length > 0 ? { autoPushResults } : {}),
@@ -6461,6 +6548,11 @@ export function createRecruitingToolRegistry(
           humanVerdict,
           humanJudgment: judgment,
           calibrationNote: latestEval?.calibrationNote ?? profile.latestCalibrationNote ?? null,
+          communicationConfirmations: sanitizeCommunicationConfirmations(
+            profile.communicationConfirmations,
+            { defaultPlatform: profile.platform }
+          ),
+          handoffProfile: sanitizeCandidateHandoffProfile(profile.handoffProfile) ?? null,
           hasVerifiedAttachment,
           attachmentFilename: resolvedAttFilename,
           attachmentKind: attExtracted.kind,
@@ -7396,7 +7488,7 @@ export function createRecruitingToolRegistry(
   > = {
     name: CALIBRATION_MANAGE_TOOL_NAME,
     description:
-      '【@zp 专属】对话式校准台与自动推知遇治理：支持单人/批量标记候选人人工判定与备注（set_verdict，自动同步桌面与手机端）、岗位定稿与绑定知遇推荐岗/面试官及开关「收到本人原件自动推知遇」（configure_job_auto_push，严守水位线绝不补推历史旧附件）、查看与确认重试失败推送项（list_failed_pushes / retry_failed_push，硬拒退出码 4 未知态与人工不合适）、清理草稿岗位（cleanup_job_drafts）。写操作仅限 HR 本轮直接对话。',
+      '【@zp 专属】对话式校准台与自动推知遇治理：支持单人/批量标记候选人人工判定与备注（set_verdict，可选顺带写入站内沟通补证 communicationConfirmations 与 handoffProfile，自动同步桌面与手机端）、单调追加候选人站内沟通补充确认与交接画像（record_communication_confirmations，无需改判，必填候选人原话摘录、禁含手机号/邮箱/微信号）、岗位定稿与绑定知遇推荐岗/面试官及开关「收到本人原件自动推知遇」（configure_job_auto_push，严守水位线绝不补推历史旧附件）、查看与确认重试失败推送项（list_failed_pushes / retry_failed_push，硬拒退出码 4 未知态与人工不合适）、清理草稿岗位（cleanup_job_drafts）。写操作仅限 HR 本轮直接对话。',
     readOnly: false,
     inputSchema: calibrationManageInputSchema,
     execute: async (input) => {

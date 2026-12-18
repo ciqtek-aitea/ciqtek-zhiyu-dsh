@@ -7,6 +7,10 @@ import {
   classifyHumanJudgment,
   isVisibleInCalibrationWorkbench
 } from '../../shared/calibration-semantics.js'
+import {
+  mergeCandidateHandoffProfile,
+  mergeCommunicationConfirmations
+} from '../../shared/communication-confirmations.js'
 import { evaluateCrossPlatformPair } from '../../shared/dedup-semantics.js'
 import {
   extractGenuineTransactionPushTimestamp,
@@ -19,6 +23,7 @@ import {
 import type {
   CandidateAttachment,
   CandidateDecision,
+  CandidateHandoffProfile,
   CandidatePushState,
   CandidatePushStatus,
   CaptureBatchActivityStage,
@@ -28,6 +33,7 @@ import type {
   CaptureBatchRecord,
   CaptureBatchView,
   ChannelSlotKey,
+  CommunicationConfirmation,
   CrossPlatformDuplicateMatch,
   HumanCalibrationVerdict,
   PlatformId,
@@ -111,6 +117,8 @@ export interface UpdateBatchMemberReviewInput {
   aiDecision?: CandidateDecision
   humanVerdict?: HumanCalibrationVerdict
   calibrationNote?: string
+  communicationConfirmations?: CommunicationConfirmation[]
+  handoffProfile?: CandidateHandoffProfile
 }
 
 export interface BeginSourcingActivityInput {
@@ -354,7 +362,20 @@ function cloneMember(member: CaptureBatchMember): CaptureBatchMember {
   return {
     ...member,
     evidence: member.evidence.map((e) => ({ ...e })),
-    gaps: [...member.gaps]
+    gaps: [...member.gaps],
+    ...(member.communicationConfirmations?.length
+      ? {
+          communicationConfirmations: member.communicationConfirmations.map((item) => ({ ...item }))
+        }
+      : {}),
+    ...(member.handoffProfile
+      ? {
+          handoffProfile: {
+            ...member.handoffProfile,
+            ...(member.handoffProfile.tags ? { tags: [...member.handoffProfile.tags] } : {})
+          }
+        }
+      : {})
   }
 }
 
@@ -473,6 +494,8 @@ interface CanonicalCandidateData {
   latestAiDecision?: CandidateDecision | null
   latestHumanVerdict?: HumanCalibrationVerdict | null
   latestCalibrationNote?: string | null
+  communicationConfirmations?: CommunicationConfirmation[]
+  handoffProfile?: CandidateHandoffProfile
   sourcingChannel?: SourcingChannel | null
   greeted?: boolean
   greetedAt?: string | null
@@ -1544,6 +1567,16 @@ export class CaptureBatchStore {
           inferSourcingChannelFromIdentifier(candRoundId) ??
           null
 
+        const mergedMemberConfirmations = mergeCommunicationConfirmations(
+          existingMember?.communicationConfirmations,
+          cand.communicationConfirmations,
+          { defaultPlatform: platform }
+        )
+        const mergedMemberHandoff = mergeCandidateHandoffProfile(
+          existingMember?.handoffProfile,
+          cand.handoffProfile
+        )
+
         const nextMember: CaptureBatchMember = {
           uid,
           capturedAt: existingMember ? existingMember.capturedAt : capturedAt,
@@ -1559,6 +1592,10 @@ export class CaptureBatchStore {
           ...(cand.aiDecision ? { aiDecision: cand.aiDecision } : {}),
           ...(cand.humanVerdict ? { humanVerdict: cand.humanVerdict } : {}),
           ...(cand.calibrationNote !== undefined ? { calibrationNote: cand.calibrationNote } : {}),
+          ...(mergedMemberConfirmations.length > 0
+            ? { communicationConfirmations: mergedMemberConfirmations }
+            : {}),
+          ...(mergedMemberHandoff ? { handoffProfile: mergedMemberHandoff } : {}),
           ...(resolvedChannel ? { sourcingChannel: resolvedChannel } : {}),
           hasArchivedOriginalResume: existingMember
             ? existingMember.hasArchivedOriginalResume || hasResume
@@ -1671,6 +1708,25 @@ export class CaptureBatchStore {
       }
       if (input.calibrationNote !== undefined) {
         member.calibrationNote = input.calibrationNote
+      }
+      if (input.communicationConfirmations !== undefined) {
+        const mergedConfirmations = mergeCommunicationConfirmations(
+          member.communicationConfirmations,
+          input.communicationConfirmations,
+          { defaultPlatform: targetBatch.platform }
+        )
+        if (mergedConfirmations.length > 0) {
+          member.communicationConfirmations = mergedConfirmations
+        }
+      }
+      if (input.handoffProfile !== undefined) {
+        const mergedHandoff = mergeCandidateHandoffProfile(
+          member.handoffProfile,
+          input.handoffProfile
+        )
+        if (mergedHandoff) {
+          member.handoffProfile = mergedHandoff
+        }
       }
 
       await this.writeIndex(index)
@@ -1803,6 +1859,12 @@ export class CaptureBatchStore {
         latestAiDecision: entry.latestAiDecision ?? null,
         latestHumanVerdict: entry.latestHumanVerdict ?? null,
         latestCalibrationNote: entry.latestCalibrationNote ?? null,
+        ...(entry.communicationConfirmations?.length
+          ? {
+              communicationConfirmations: entry.communicationConfirmations.map((c) => ({ ...c }))
+            }
+          : {}),
+        ...(entry.handoffProfile ? { handoffProfile: { ...entry.handoffProfile } } : {}),
         sourcingChannel:
           normalizeSourcingChannel(entry.sourcingChannel) ??
           inferSourcingChannelFromIdentifier(entry.latestRoundId) ??
@@ -1867,6 +1929,21 @@ export class CaptureBatchStore {
           if (cand.aiDecision) existing.latestAiDecision = cand.aiDecision
           if (cand.humanVerdict) existing.latestHumanVerdict = cand.humanVerdict
           if (cand.calibrationNote !== undefined) existing.latestCalibrationNote = cand.calibrationNote
+          if (cand.communicationConfirmations?.length) {
+            const merged = mergeCommunicationConfirmations(
+              existing.communicationConfirmations,
+              cand.communicationConfirmations,
+              { defaultPlatform: platform }
+            )
+            if (merged.length > 0) existing.communicationConfirmations = merged
+          }
+          if (cand.handoffProfile) {
+            const mergedHandoff = mergeCandidateHandoffProfile(
+              existing.handoffProfile,
+              cand.handoffProfile
+            )
+            if (mergedHandoff) existing.handoffProfile = mergedHandoff
+          }
           if (!existing.sourcingChannel) {
             existing.sourcingChannel =
               normalizeSourcingChannel(cand.sourcingChannel) ??
@@ -1906,6 +1983,18 @@ export class CaptureBatchStore {
             latestAiDecision: cand.aiDecision ?? null,
             latestHumanVerdict: cand.humanVerdict ?? null,
             latestCalibrationNote: cand.calibrationNote ?? null,
+            ...(cand.communicationConfirmations?.length
+              ? {
+                  communicationConfirmations: mergeCommunicationConfirmations(
+                    undefined,
+                    cand.communicationConfirmations,
+                    { defaultPlatform: platform }
+                  )
+                }
+              : {}),
+            ...(cand.handoffProfile
+              ? { handoffProfile: mergeCandidateHandoffProfile(undefined, cand.handoffProfile) }
+              : {}),
             sourcingChannel:
               normalizeSourcingChannel(cand.sourcingChannel) ??
               inferSourcingChannelFromIdentifier(round.roundId) ??
@@ -2140,6 +2229,12 @@ export class CaptureBatchStore {
           ...(item.latestCalibrationNote != null
             ? { calibrationNote: item.latestCalibrationNote }
             : {}),
+          ...(item.communicationConfirmations?.length
+            ? {
+                communicationConfirmations: item.communicationConfirmations.map((c) => ({ ...c }))
+              }
+            : {}),
+          ...(item.handoffProfile ? { handoffProfile: { ...item.handoffProfile } } : {}),
           ...(item.sourcingChannel ? { sourcingChannel: item.sourcingChannel } : {}),
           ...(item.greeted ? { greeted: true } : {}),
           ...(item.greetedAt ? { greetedAt: item.greetedAt } : {}),
@@ -2202,6 +2297,8 @@ export class CaptureBatchStore {
         sourcingChannel: SourcingChannel | null
         humanVerdict: HumanCalibrationVerdict | undefined
         calibrationNote: string | null | undefined
+        communicationConfirmations?: CommunicationConfirmation[]
+        handoffProfile?: CandidateHandoffProfile
       }
     >()
 
@@ -2224,6 +2321,15 @@ export class CaptureBatchStore {
           const curRated = member.score !== null || member.evidence.length > 0
           const primary = curRated && !prevRated ? member : prev
           const secondary = primary === member ? prev : member
+          const mergedDupConfirmations = mergeCommunicationConfirmations(
+            secondary.communicationConfirmations,
+            primary.communicationConfirmations,
+            { defaultPlatform: batch.platform }
+          )
+          const mergedDupHandoff = mergeCandidateHandoffProfile(
+            secondary.handoffProfile,
+            primary.handoffProfile
+          )
           mergedMembersByKey.set(key, {
             ...secondary,
             ...primary,
@@ -2236,6 +2342,10 @@ export class CaptureBatchStore {
             jobTitle: primary.jobTitle ?? secondary.jobTitle,
             evidence: primary.evidence.length > 0 ? primary.evidence : secondary.evidence,
             gaps: primary.gaps.length > 0 ? primary.gaps : secondary.gaps,
+            ...(mergedDupConfirmations.length > 0
+              ? { communicationConfirmations: mergedDupConfirmations }
+              : {}),
+            ...(mergedDupHandoff ? { handoffProfile: mergedDupHandoff } : {}),
             sourcingChannel: primary.sourcingChannel ?? secondary.sourcingChannel,
             ...(prev.greeted || member.greeted ? { greeted: true } : {}),
             ...(prev.greetedAt ?? member.greetedAt
@@ -2269,7 +2379,15 @@ export class CaptureBatchStore {
             attachmentVerified: Boolean(member.attachmentVerified),
             sourcingChannel: memberChannel,
             humanVerdict: memberVerdict,
-            calibrationNote: member.calibrationNote
+            calibrationNote: member.calibrationNote,
+            ...(member.communicationConfirmations?.length
+              ? {
+                  communicationConfirmations: member.communicationConfirmations.map((c) => ({
+                    ...c
+                  }))
+                }
+              : {}),
+            ...(member.handoffProfile ? { handoffProfile: { ...member.handoffProfile } } : {})
           })
         } else {
           prevProv.greeted = prevProv.greeted || Boolean(member.greeted || member.greetedAt)
@@ -2283,6 +2401,19 @@ export class CaptureBatchStore {
           }
           if (memberVerdict) prevProv.humanVerdict = memberVerdict
           if (member.calibrationNote !== undefined) prevProv.calibrationNote = member.calibrationNote
+          if (member.communicationConfirmations?.length) {
+            prevProv.communicationConfirmations = mergeCommunicationConfirmations(
+              prevProv.communicationConfirmations,
+              member.communicationConfirmations,
+              { defaultPlatform: batch.platform }
+            )
+          }
+          if (member.handoffProfile) {
+            prevProv.handoffProfile = mergeCandidateHandoffProfile(
+              prevProv.handoffProfile,
+              member.handoffProfile
+            )
+          }
         }
       }
 
@@ -2402,6 +2533,19 @@ export class CaptureBatchStore {
           member.greetedAt ?? prov?.greetedAt ?? canonical?.greetedAt ?? null
         const resolvedCalibrationNote =
           member.calibrationNote ?? prov?.calibrationNote ?? canonical?.latestCalibrationNote
+        const resolvedConfirmations = mergeCommunicationConfirmations(
+          mergeCommunicationConfirmations(
+            canonical?.communicationConfirmations,
+            prov?.communicationConfirmations,
+            { defaultPlatform: batch.platform }
+          ),
+          member.communicationConfirmations,
+          { defaultPlatform: batch.platform }
+        )
+        const resolvedHandoffProfile = mergeCandidateHandoffProfile(
+          mergeCandidateHandoffProfile(canonical?.handoffProfile, prov?.handoffProfile),
+          member.handoffProfile
+        )
 
         return {
           uid: member.uid === '0' && resolvedUid !== '0' ? resolvedUid : member.uid,
@@ -2424,6 +2568,10 @@ export class CaptureBatchStore {
           ...(resolvedCalibrationNote != null
             ? { calibrationNote: resolvedCalibrationNote ?? '' }
             : {}),
+          ...(resolvedConfirmations.length > 0
+            ? { communicationConfirmations: resolvedConfirmations }
+            : {}),
+          ...(resolvedHandoffProfile ? { handoffProfile: resolvedHandoffProfile } : {}),
           sourcingChannel:
             normalizeSourcingChannel(member.sourcingChannel) ??
             prov?.sourcingChannel ??

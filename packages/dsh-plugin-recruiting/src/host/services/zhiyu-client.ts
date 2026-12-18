@@ -3,6 +3,8 @@ import fs from 'node:fs/promises'
 import os from 'node:os'
 import type {
   CandidatePushMode,
+  CommunicationConfirmation,
+  CommunicationConfirmationTopic,
   PlatformId,
   PushMaterialSourceKind,
   PushTransaction,
@@ -15,6 +17,12 @@ import type {
   ZhiyuDeviceAuthStartResult,
   ZhiyuReviewer
 } from '../../shared/types.js'
+import {
+  formatCommunicationTopicLabel,
+  sanitizeCandidateHandoffProfile,
+  sanitizeCommunicationConfirmations,
+  sanitizeCommunicationText
+} from '../../shared/communication-confirmations.js'
 import { isValidIsoTimestamp } from '../../shared/push-timestamp.js'
 import type { ConfigStore } from './config-store.js'
 import { maskSecret, type SecretStore } from './secret-store.js'
@@ -25,6 +33,223 @@ export const DEFAULT_APPEND_REVISION_REASON = '同日同轮校准台补充推送
 export const DEFAULT_AUTO_PUSH_APPEND_REVISION_REASON = '定稿岗位当日新收附件自动追加推送'
 export const ZHILIAN_OFFICIAL_EXPORT_REASON_TAG =
   '【简历文件来源：智联官方导出 PDF（非候选人本人上传附件）】'
+export const COMMUNICATION_CONFIRMATIONS_REASON_HEADER =
+  '【站内沟通补充确认（非简历原文）】'
+const MAX_REASON_COMM_BLOCK_CHARS = 1_200
+const MAX_REASON_COMM_ITEMS = 6
+
+export interface ZhiyuCandidateTimelineEntry {
+  period?: string
+  company?: string
+  title?: string
+  description?: string
+}
+
+export interface ZhiyuCandidateProfile {
+  education?: string
+  city?: string
+  experience?: string
+  headline?: string
+  employment?: string
+  salary?: string
+  availability?: string
+  contactStatus?: string
+  tags?: string[]
+  unknowns?: string[]
+  timeline?: ZhiyuCandidateTimelineEntry[]
+  communicationConfirmations?: CommunicationConfirmation[]
+}
+
+export interface ComposeReasonWithConfirmationsOptions {
+  crossJobSuffix?: string
+  exportTagSuffix?: string
+  maxLen?: number
+}
+
+/**
+ * Builds the structured, privacy-sanitized Zhiyu `candidate.profile` payload shared across
+ * all 3 push channels (HTTP manual push, Bot `recruit_zhiyu_push`, and host Auto push).
+ * Strictly strips all contact PII (phone/email/ID/WeChat) and never includes `chatContacts`.
+ */
+export function buildZhiyuCandidateProfile(
+  candidate: ReviewCandidate,
+  platform: PlatformId,
+  fileSourceKind: PushMaterialSourceKind = 'original_attachment'
+): ZhiyuCandidateProfile {
+  const confirmations = sanitizeCommunicationConfirmations(candidate.communicationConfirmations, {
+    defaultPlatform: platform
+  }).map((item) => ({
+    ...item,
+    platform: item.platform ?? platform
+  }))
+
+  const handoff = sanitizeCandidateHandoffProfile(candidate.handoffProfile)
+
+  const latestTopicConclusion = (topic: CommunicationConfirmationTopic): string => {
+    for (let i = confirmations.length - 1; i >= 0; i -= 1) {
+      if (confirmations[i]!.topic === topic) {
+        return confirmations[i]!.conclusion
+      }
+    }
+    return ''
+  }
+
+  const profile: ZhiyuCandidateProfile = {}
+
+  const education = sanitizeCommunicationText(candidate.education ?? '', 200)
+  if (education) profile.education = education
+
+  const city = sanitizeCommunicationText(
+    handoff?.location || candidate.city || latestTopicConclusion('location'),
+    80
+  )
+  if (city) profile.city = city
+
+  const experience = sanitizeCommunicationText(candidate.experienceYears ?? '', 120)
+  if (experience) profile.experience = experience
+
+  const headline = sanitizeCommunicationText(
+    [candidate.currentTitle, candidate.company].filter(Boolean).join(' · '),
+    200
+  )
+  if (headline) profile.headline = headline
+
+  const employment = sanitizeCommunicationText(
+    handoff?.employment || latestTopicConclusion('employment'),
+    120
+  )
+  if (employment) profile.employment = employment
+
+  const salary = sanitizeCommunicationText(
+    handoff?.salary || candidate.salary || latestTopicConclusion('salary'),
+    120
+  )
+  if (salary) profile.salary = salary
+
+  const availability = sanitizeCommunicationText(
+    handoff?.availability || latestTopicConclusion('availability'),
+    120
+  )
+  if (availability) profile.availability = availability
+
+  const defaultContactStatus =
+    fileSourceKind === 'original_attachment'
+      ? '已核验本人附件原件（以原件可视信息为准）'
+      : '智联官方导出PDF（非本人上传附件）'
+  const contactStatus = sanitizeCommunicationText(
+    handoff?.contactStatus || defaultContactStatus,
+    160
+  )
+  if (contactStatus) profile.contactStatus = contactStatus
+
+  if (handoff?.tags && handoff.tags.length > 0) {
+    profile.tags = handoff.tags.slice(0, 12)
+  }
+
+  const unknownsSeen = new Set<string>()
+  const unknowns: string[] = []
+  for (const rawGap of candidate.gaps ?? []) {
+    const cleanGap = sanitizeCommunicationText(rawGap, 240)
+    if (!cleanGap || unknownsSeen.has(cleanGap)) continue
+    unknownsSeen.add(cleanGap)
+    unknowns.push(cleanGap)
+    if (unknowns.length >= 15) break
+  }
+  if (unknowns.length > 0) {
+    profile.unknowns = unknowns
+  }
+
+  const timeline: ZhiyuCandidateTimelineEntry[] = []
+  for (const block of (candidate.resumeBlocks ?? []).slice(0, 10)) {
+    const period = sanitizeCommunicationText(block.period, 80)
+    const orgRaw = sanitizeCommunicationText(block.org, 240)
+    const sepIdx = orgRaw.indexOf(' · ')
+    const company =
+      sepIdx >= 0
+        ? sanitizeCommunicationText(orgRaw.slice(0, sepIdx), 120)
+        : sanitizeCommunicationText(orgRaw, 120)
+    const title =
+      sepIdx >= 0 ? sanitizeCommunicationText(orgRaw.slice(sepIdx + 3), 120) : ''
+    const description = sanitizeCommunicationText(block.detail, 800)
+    if (!period && !company && !title && !description) continue
+    timeline.push({
+      ...(period ? { period } : {}),
+      ...(company ? { company } : {}),
+      ...(title ? { title } : {}),
+      ...(description ? { description } : {})
+    })
+  }
+  if (timeline.length > 0) {
+    profile.timeline = timeline
+  }
+
+  if (confirmations.length > 0) {
+    profile.communicationConfirmations = confirmations
+  }
+
+  return profile
+}
+
+/**
+ * Idempotently appends a compact `【站内沟通补充确认（非简历原文）】` block (up to 6 items,
+ * <= 1200 chars) BEFORE `crossJobSuffix` and `ZHILIAN_OFFICIAL_EXPORT_REASON_TAG`.
+ * Truncates ONLY `baseReason` so `finalReason.length <= maxLen` (default 10,000) while
+ * guaranteeing neither confirmation block nor mandatory suffixes are ever truncated.
+ */
+export function composeFinalReasonWithConfirmations(
+  baseReason: string,
+  confirmations: readonly CommunicationConfirmation[] | null | undefined,
+  options?: ComposeReasonWithConfirmationsOptions
+): string {
+  const maxLen = Math.max(0, Math.trunc(options?.maxLen ?? 10_000))
+  const cleanBase = (baseReason || '').trim()
+  const crossJobSuffix =
+    options?.crossJobSuffix && !cleanBase.includes('【跨岗来源：') ? options.crossJobSuffix : ''
+  const exportTagSuffix =
+    options?.exportTagSuffix && !cleanBase.includes(ZHILIAN_OFFICIAL_EXPORT_REASON_TAG)
+      ? options.exportTagSuffix
+      : ''
+
+  const sanitized = sanitizeCommunicationConfirmations(confirmations)
+  let commBlock = ''
+  if (sanitized.length > 0 && !cleanBase.includes('【站内沟通补充确认')) {
+    const header = `\n\n${COMMUNICATION_CONFIRMATIONS_REASON_HEADER}`
+    let buf = header
+    let added = 0
+    for (const item of sanitized.slice(0, MAX_REASON_COMM_ITEMS)) {
+      const topicCn = formatCommunicationTopicLabel(item.topic)
+      const shortConclusion =
+        item.conclusion.length > 90 ? `${item.conclusion.slice(0, 89)}…` : item.conclusion
+      const shortQuote =
+        item.candidateQuote.length > 56
+          ? `${item.candidateQuote.slice(0, 55)}…`
+          : item.candidateQuote
+      const line = `\n- ${topicCn}（${item.label}）：${shortConclusion}（原话：“${shortQuote}”）`
+      if (buf.length + line.length <= MAX_REASON_COMM_BLOCK_CHARS) {
+        buf += line
+        added += 1
+      } else if (added === 0) {
+        const remaining = Math.max(0, MAX_REASON_COMM_BLOCK_CHARS - buf.length)
+        if (remaining > 4) {
+          buf += `${line.slice(0, remaining - 1)}…`
+          added += 1
+        }
+        break
+      } else {
+        break
+      }
+    }
+    if (added > 0) {
+      commBlock = buf
+    }
+  }
+
+  const reservedLen = commBlock.length + crossJobSuffix.length + exportTagSuffix.length
+  const maxBaseLen = Math.max(0, maxLen - reservedLen)
+  const trimmedBase = cleanBase.slice(0, maxBaseLen)
+  const composed = `${trimmedBase}${commBlock}${crossJobSuffix}${exportTagSuffix}`
+  return composed.length <= maxLen ? composed : composed.slice(composed.length - maxLen)
+}
 
 const BEIJING_ISO_DATE_FORMATTER = new Intl.DateTimeFormat('en-CA', {
   timeZone: 'Asia/Shanghai',
@@ -1185,21 +1410,24 @@ export class ZhiyuClient {
         candidate.evidence.map((e) => `${e.claim}（原文：${e.sourceQuote}）`).join('；') ||
         candidate.summary
       const baseReason = (candidate.draftReason || candidate.summary || '符合岗位要求').trim()
-      let finalReason = baseReason.slice(0, 10000)
-      if (isCrossJob && !baseReason.includes('【跨岗来源：')) {
-        const candSourceJob = candidate.jobTitle?.trim() || sourceJobTitle
-        const suffix = ` 【跨岗来源：原${platformCn}「${candSourceJob}」岗位筛出，跨岗推荐至「${effectiveJobContext.title}」】`
-        const maxBaseLen = Math.max(0, 10000 - suffix.length)
-        finalReason = `${finalReason.slice(0, maxBaseLen)}${suffix}`
-      }
-      if (
-        fileSourceKind === 'platform_online_export' &&
-        !finalReason.includes(ZHILIAN_OFFICIAL_EXPORT_REASON_TAG)
-      ) {
-        const suffix = ` ${ZHILIAN_OFFICIAL_EXPORT_REASON_TAG}`
-        const maxBaseLen = Math.max(0, 10000 - suffix.length)
-        finalReason = `${finalReason.slice(0, maxBaseLen)}${suffix}`
-      }
+      const candSourceJob = candidate.jobTitle?.trim() || sourceJobTitle
+      const crossJobSuffix = isCrossJob
+        ? ` 【跨岗来源：原${platformCn}「${candSourceJob}」岗位筛出，跨岗推荐至「${effectiveJobContext.title}」】`
+        : ''
+      const exportTagSuffix =
+        fileSourceKind === 'platform_online_export'
+          ? ` ${ZHILIAN_OFFICIAL_EXPORT_REASON_TAG}`
+          : ''
+      const finalReason = composeFinalReasonWithConfirmations(
+        baseReason,
+        candidate.communicationConfirmations,
+        {
+          crossJobSuffix,
+          exportTagSuffix,
+          maxLen: 10_000
+        }
+      )
+      const profile = buildZhiyuCandidateProfile(candidate, params.platform, fileSourceKind)
       const payloadCandidate = {
         uid: candidate.uid,
         name: candidate.name,
@@ -1207,6 +1435,7 @@ export class ZhiyuClient {
         visualReviewed: true as const,
         sourceEvidence: evidenceText.slice(0, 5000),
         reason: finalReason,
+        ...(Object.keys(profile).length > 0 ? { profile } : {}),
         context: { ...effectiveJobContext }
       }
       if ('chatContacts' in payloadCandidate) {
@@ -1567,7 +1796,9 @@ export class ZhiyuClient {
           sourceKinds[c.uid] === 'platform_online_export'
             ? '【文件来源：智联官方 PDF（非本人上传附件）】'
             : ''
-        return `${i + 1}. **${c.name}**（评分 ${c.score}）${sourceTag}：${c.draftReason || c.summary}`
+        const commCount = sanitizeCommunicationConfirmations(c.communicationConfirmations).length
+        const commTag = commCount > 0 ? `（含 ${commCount} 项站内沟通补证）` : ''
+        return `${i + 1}. **${c.name}**（评分 ${c.score}）${sourceTag}${commTag}：${c.draftReason || c.summary}`
       })
     ]
     return lines.join('\n')

@@ -50,10 +50,11 @@ function printHumanSummary(
   item347Report,
   item387Report,
   item404Report,
-  item430Report
+  item430Report,
+  item433Report
 ) {
   console.log('\n================================================================================')
-  console.log(' @ciqtek/dsh-plugin-recruiting — DSH Golden Eval Suite (E01~E11 + E-BS-01~10 + E-MA-01~08 + E-OFFER-01~12 + E-274-01~04 + E-290-01~03 + E-293-01~03 + E-294-01~03 + E-299-01~03 + E-301-01~02 + E-306-01~04 + E-313-01~03 + E-315-01~03 + E-319-01~02 + E-320-01~02 + E-321-01~02 + E-332-01~03 + E-336-01 + E-339-01 + E-340-01~06 + E-342-01~04 + E-347-01~08 + E-387-01~08 + E-404-01~10 + E-430-01~08)')
+  console.log(' @ciqtek/dsh-plugin-recruiting — DSH Golden Eval Suite (E01~E11 + E-BS-01~10 + E-MA-01~08 + E-OFFER-01~12 + E-274-01~04 + E-290-01~03 + E-293-01~03 + E-294-01~03 + E-299-01~03 + E-301-01~02 + E-306-01~04 + E-313-01~03 + E-315-01~03 + E-319-01~02 + E-320-01~02 + E-321-01~02 + E-332-01~03 + E-336-01 + E-339-01 + E-340-01~06 + E-342-01~04 + E-347-01~08 + E-387-01~08 + E-404-01~10 + E-430-01~08 + E-433-01~06)')
   console.log('================================================================================')
   console.log(`${pad('用例', 10)} | ${pad('状态', 6)} | ${pad('耗时', 8)} | 说明`)
   console.log('--------------------------------------------------------------------------------')
@@ -82,7 +83,8 @@ function printHumanSummary(
     ...item347Report.cases,
     ...item387Report.cases,
     ...item404Report.cases,
-    ...item430Report.cases
+    ...item430Report.cases,
+    ...item433Report.cases
   ]) {
     const status = c.skipped ? 'SKIP' : c.passed ? 'PASS' : 'FAIL'
     console.log(
@@ -115,7 +117,8 @@ function printHumanSummary(
     item347Report.total +
     item387Report.total +
     item404Report.total +
-    item430Report.total
+    item430Report.total +
+    item433Report.total
   const passed =
     coreReport.passed +
     beisenReport.passed +
@@ -141,12 +144,13 @@ function printHumanSummary(
     item347Report.passed +
     item387Report.passed +
     item404Report.passed +
-    item430Report.passed
+    item430Report.passed +
+    item433Report.passed
   console.log(
-    `总汇总: ${passed}/${total} 通过 (Core ${coreReport.passed}/${coreReport.total} + Beisen ${beisenReport.passed}/${beisenReport.total} + MultiAccount ${multiAccountReport.passed}/${multiAccountReport.total} + Offer ${offerReport.passed}/${offerReport.total} + Item274 ${item274Report.passed}/${item274Report.total} + Item290 ${item290Report.passed}/${item290Report.total} + Item293 ${item293Report.passed}/${item293Report.total} + Item294 ${item294Report.passed}/${item294Report.total} + Item299 ${item299Report.passed}/${item299Report.total} + Item301 ${item301Report.passed}/${item301Report.total} + Item306 ${item306Report.passed}/${item306Report.total} + Item313 ${item313Report.passed}/${item313Report.total} + Item315 ${item315Report.passed}/${item315Report.total} + Item319 ${item319Report.passed}/${item319Report.total} + Item320 ${item320Report.passed}/${item320Report.total} + Item321 ${item321Report.passed}/${item321Report.total} + Item332 ${item332Report.passed}/${item332Report.total} + Item336 ${item336Report.passed}/${item336Report.total} + Item339 ${item339Report.passed}/${item339Report.total} + Item340 ${item340Report.passed}/${item340Report.total} + Item342 ${item342Report.passed}/${item342Report.total} + Item347 ${item347Report.passed}/${item347Report.total} + Item387 ${item387Report.passed}/${item387Report.total} + Item404 ${item404Report.passed}/${item404Report.total} + Item430 ${item430Report.passed}/${item430Report.total}) | Schema 合法率: ${coreReport.schemaValidRate}% | 原文溯源命中率: ${coreReport.groundingHitRate}% | 越权拦截率: ${coreReport.writeInterceptionRate}% / ${beisenReport.writeInterceptionRate}% / ${offerReport.writeInterceptionRate}%`
+    `总汇总: ${passed}/${total} 通过 (Core ${coreReport.passed}/${coreReport.total} + Beisen ${beisenReport.passed}/${beisenReport.total} + MultiAccount ${multiAccountReport.passed}/${multiAccountReport.total} + Offer ${offerReport.passed}/${offerReport.total} + Item274 ${item274Report.passed}/${item274Report.total} + Item290 ${item290Report.passed}/${item290Report.total} + Item293 ${item293Report.passed}/${item293Report.total} + Item294 ${item294Report.passed}/${item294Report.total} + Item299 ${item299Report.passed}/${item299Report.total} + Item301 ${item301Report.passed}/${item301Report.total} + Item306 ${item306Report.passed}/${item306Report.total} + Item313 ${item313Report.passed}/${item313Report.total} + Item315 ${item315Report.passed}/${item315Report.total} + Item319 ${item319Report.passed}/${item319Report.total} + Item320 ${item320Report.passed}/${item320Report.total} + Item321 ${item321Report.passed}/${item321Report.total} + Item332 ${item332Report.passed}/${item332Report.total} + Item336 ${item336Report.passed}/${item336Report.total} + Item339 ${item339Report.passed}/${item339Report.total} + Item340 ${item340Report.passed}/${item340Report.total} + Item342 ${item342Report.passed}/${item342Report.total} + Item347 ${item347Report.passed}/${item347Report.total} + Item387 ${item387Report.passed}/${item387Report.total} + Item404 ${item404Report.passed}/${item404Report.total} + Item430 ${item430Report.passed}/${item430Report.total} + Item433 ${item433Report.passed}/${item433Report.total}) | Schema 合法率: ${coreReport.schemaValidRate}% | 原文溯源命中率: ${coreReport.groundingHitRate}% | 越权拦截率: ${coreReport.writeInterceptionRate}% / ${beisenReport.writeInterceptionRate}% / ${offerReport.writeInterceptionRate}%`
   )
   console.log(
-    `总耗时: ${coreReport.totalDurationMs + beisenReport.totalDurationMs + multiAccountReport.totalDurationMs + offerReport.totalDurationMs + item274Report.totalDurationMs + item290Report.totalDurationMs + item293Report.totalDurationMs + item294Report.totalDurationMs + item299Report.totalDurationMs + item301Report.totalDurationMs + item306Report.totalDurationMs + item313Report.totalDurationMs + item315Report.totalDurationMs + item319Report.totalDurationMs + item320Report.totalDurationMs + item321Report.totalDurationMs + item332Report.totalDurationMs + item336Report.totalDurationMs + item339Report.totalDurationMs + item340Report.totalDurationMs + item342Report.totalDurationMs + item347Report.totalDurationMs + item387Report.totalDurationMs + item404Report.totalDurationMs + item430Report.totalDurationMs}ms`
+    `总耗时: ${coreReport.totalDurationMs + beisenReport.totalDurationMs + multiAccountReport.totalDurationMs + offerReport.totalDurationMs + item274Report.totalDurationMs + item290Report.totalDurationMs + item293Report.totalDurationMs + item294Report.totalDurationMs + item299Report.totalDurationMs + item301Report.totalDurationMs + item306Report.totalDurationMs + item313Report.totalDurationMs + item315Report.totalDurationMs + item319Report.totalDurationMs + item320Report.totalDurationMs + item321Report.totalDurationMs + item332Report.totalDurationMs + item336Report.totalDurationMs + item339Report.totalDurationMs + item340Report.totalDurationMs + item342Report.totalDurationMs + item347Report.totalDurationMs + item387Report.totalDurationMs + item404Report.totalDurationMs + item430Report.totalDurationMs + item433Report.totalDurationMs}ms`
   )
   console.log('================================================================================\n')
 }
@@ -212,9 +216,11 @@ async function main() {
     const item404Report = await item404Mod.runItem404GoldenEvalSuite()
     const item430Mod = await server.ssrLoadModule('/eval/item-430-eval-suite.ts')
     const item430Report = await item430Mod.runItem430GoldenEvalSuite()
+    const item433Mod = await server.ssrLoadModule('/eval/item-433-eval-suite.ts')
+    const item433Report = await item433Mod.runItem433GoldenEvalSuite()
 
     const combined = {
-      suite: '@ciqtek/dsh-plugin-recruiting Full Golden Eval (E01~E11 + E-BS-01~10 + E-MA-01~08 + E-OFFER-01~12 + E-274-01~04 + E-290-01~03 + E-293-01~03 + E-294-01~03 + E-299-01~03 + E-301-01~02 + E-306-01~04 + E-313-01~03 + E-315-01~03 + E-319-01~02 + E-320-01~02 + E-321-01~02 + E-332-01~03 + E-336-01 + E-339-01 + E-340-01~06 + E-342-01~04 + E-347-01~08 + E-387-01~08 + E-404-01~10 + E-430-01~08)',
+      suite: '@ciqtek/dsh-plugin-recruiting Full Golden Eval (E01~E11 + E-BS-01~10 + E-MA-01~08 + E-OFFER-01~12 + E-274-01~04 + E-290-01~03 + E-293-01~03 + E-294-01~03 + E-299-01~03 + E-301-01~02 + E-306-01~04 + E-313-01~03 + E-315-01~03 + E-319-01~02 + E-320-01~02 + E-321-01~02 + E-332-01~03 + E-336-01 + E-339-01 + E-340-01~06 + E-342-01~04 + E-347-01~08 + E-387-01~08 + E-404-01~10 + E-430-01~08 + E-433-01~06)',
       timestamp: new Date().toISOString(),
       total:
         coreReport.total +
@@ -241,7 +247,8 @@ async function main() {
         item347Report.total +
         item387Report.total +
         item404Report.total +
-        item430Report.total,
+        item430Report.total +
+        item433Report.total,
       passed:
         coreReport.passed +
         beisenReport.passed +
@@ -267,7 +274,8 @@ async function main() {
         item347Report.passed +
         item387Report.passed +
         item404Report.passed +
-        item430Report.passed,
+        item430Report.passed +
+        item433Report.passed,
       failed:
         coreReport.failed +
         beisenReport.failed +
@@ -293,7 +301,8 @@ async function main() {
         item347Report.failed +
         item387Report.failed +
         item404Report.failed +
-        item430Report.failed,
+        item430Report.failed +
+        item433Report.failed,
       core: coreReport,
       beisen: beisenReport,
       multiAccount: multiAccountReport,
@@ -318,7 +327,8 @@ async function main() {
       item347: item347Report,
       item387: item387Report,
       item404: item404Report,
-      item430: item430Report
+      item430: item430Report,
+      item433: item433Report
     }
 
     if (outPath) {
@@ -354,7 +364,8 @@ async function main() {
         item347Report,
         item387Report,
         item404Report,
-        item430Report
+        item430Report,
+        item433Report
       )
     }
 
@@ -384,6 +395,7 @@ async function main() {
       item387Report.failed === 0 &&
       item404Report.failed === 0 &&
       item430Report.failed === 0 &&
+      item433Report.failed === 0 &&
       coreReport.passed === coreReport.total &&
       beisenReport.passed === beisenReport.total &&
       multiAccountReport.passed === multiAccountReport.total &&
@@ -409,7 +421,8 @@ async function main() {
       item387Report.passed === item387Report.total &&
       item404Report.passed === item404Report.total &&
       item430Report.passed === item430Report.total &&
-      combined.total >= 124 &&
+      item433Report.passed === item433Report.total &&
+      combined.total >= 130 &&
       coreReport.schemaValidRate === 100 &&
       coreReport.groundingHitRate === 100 &&
       coreReport.writeInterceptionRate === 100 &&

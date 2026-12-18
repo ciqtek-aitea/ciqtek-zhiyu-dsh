@@ -1,3 +1,8 @@
+import {
+  mergeCandidateHandoffProfile,
+  mergeCommunicationConfirmations,
+  sanitizeCommunicationConfirmationsDetailed
+} from '../shared/communication-confirmations.js'
 import type {
   CandidateAttachment,
   CandidateDecision,
@@ -39,6 +44,7 @@ function hasExperienceYearsMention(text: string): boolean {
 export interface GroundingCandidateResult {
   candidate: ReviewCandidate
   strippedQuotes: number
+  strippedCommunicationConfirmations: number
   missingHardRequirements: string[]
   downgradedFromRecommend: boolean
 }
@@ -48,6 +54,7 @@ export interface GroundingRoundResult {
   totalQuotesChecked: number
   totalQuotesMatched: number
   totalStrippedQuotes: number
+  totalStrippedCommunicationConfirmations: number
   downgradedUids: string[]
 }
 
@@ -173,6 +180,29 @@ export function enforceCandidateGrounding(
     )
   }
 
+  // Independent channel for chat-confirmed facts: NEVER inject into resume corpus,
+  // sanitize & strip missing-quote/PII-only fabrications, and monotonically merge existing.
+  const sanitizedIncomingConfirmations = sanitizeCommunicationConfirmationsDetailed(
+    incoming.communicationConfirmations,
+    { defaultPlatform: incoming.platform ?? existing?.platform }
+  )
+  const strippedCommunicationConfirmations = sanitizedIncomingConfirmations.strippedCount
+  if (strippedCommunicationConfirmations > 0) {
+    addGapIfMissing(
+      /站内沟通补证|候选人原话/,
+      '部分站内沟通补证缺少候选人原话摘录或仅含敏感联系方式，已自动剔除待人工核实'
+    )
+  }
+  const mergedConfirmations = mergeCommunicationConfirmations(
+    existing?.communicationConfirmations,
+    sanitizedIncomingConfirmations.items,
+    { defaultPlatform: incoming.platform ?? existing?.platform }
+  )
+  const mergedHandoffProfile = mergeCandidateHandoffProfile(
+    existing?.handoffProfile,
+    incoming.handoffProfile
+  )
+
   const missingHardRequirements: string[] = []
   const jdRequiresSchool = /(?:211|985|本科院校|双一流|学历)/.test(jobRequirements)
   const jdRequiresYears = /(?:\d+\s*年(?:以上)?(?:工作|研发|开发)?经验|工作年限)/.test(
@@ -201,8 +231,14 @@ export function enforceCandidateGrounding(
     downgradedFromRecommend = true
   }
 
+  const {
+    communicationConfirmations: _incomingConfirmations,
+    handoffProfile: _incomingHandoffProfile,
+    ...incomingRest
+  } = incoming
+
   const candidate: ReviewCandidate = {
-    ...incoming,
+    ...incomingRest,
     decision,
     score,
     evidence: validEvidence,
@@ -216,12 +252,15 @@ export function enforceCandidateGrounding(
     ...(mergedEducation !== undefined ? { education: mergedEducation } : {}),
     ...(mergedCity !== undefined ? { city: mergedCity } : {}),
     ...(mergedResumeText !== undefined ? { rawResumeText: mergedResumeText } : {}),
-    ...(mergedResumeBlocks !== undefined ? { resumeBlocks: mergedResumeBlocks } : {})
+    ...(mergedResumeBlocks !== undefined ? { resumeBlocks: mergedResumeBlocks } : {}),
+    ...(mergedConfirmations.length > 0 ? { communicationConfirmations: mergedConfirmations } : {}),
+    ...(mergedHandoffProfile ? { handoffProfile: mergedHandoffProfile } : {})
   }
 
   return {
     candidate,
     strippedQuotes,
+    strippedCommunicationConfirmations,
     missingHardRequirements,
     downgradedFromRecommend
   }
@@ -243,6 +282,7 @@ export function enforceRoundGrounding(
   let totalQuotesChecked = 0
   let totalQuotesMatched = 0
   let totalStrippedQuotes = 0
+  let totalStrippedCommunicationConfirmations = 0
   const downgradedUids: string[] = []
 
   for (const incoming of incomingCandidates) {
@@ -251,6 +291,7 @@ export function enforceRoundGrounding(
     totalQuotesChecked += incoming.evidence.length
     totalQuotesMatched += checked.candidate.evidence.length
     totalStrippedQuotes += checked.strippedQuotes
+    totalStrippedCommunicationConfirmations += checked.strippedCommunicationConfirmations
     if (checked.downgradedFromRecommend) {
       downgradedUids.push(checked.candidate.uid)
     }
@@ -262,6 +303,7 @@ export function enforceRoundGrounding(
     totalQuotesChecked,
     totalQuotesMatched,
     totalStrippedQuotes,
+    totalStrippedCommunicationConfirmations,
     downgradedUids
   }
 }

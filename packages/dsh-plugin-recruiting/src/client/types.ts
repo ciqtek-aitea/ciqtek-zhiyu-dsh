@@ -24,6 +24,7 @@ import type {
   BlockerAlertItem,
   BrowserSessionSnapshot,
   CandidateDecision,
+  CandidateHandoffProfile,
   CaptureBatchListResponse,
   ChannelAccountSlotStatusView,
   ChannelAccountsListResponse,
@@ -36,6 +37,7 @@ import type {
   CommissionHorizonLoginFlowView,
   CommissionSkillUpdateResult,
   CommissionStatusResponse,
+  CommunicationConfirmation,
   DiagnosticReport,
   HumanCalibrationVerdict,
   JobAutoPushReviewerSnapshot,
@@ -74,6 +76,8 @@ import type {
   ZhiyuSyncResultsRequest,
   ZhiyuSyncResultsResponse
 } from '../shared/types.js'
+
+export type { CandidateHandoffProfile, CommunicationConfirmation }
 
 export type DesktopBrowserLeaseId = string
 

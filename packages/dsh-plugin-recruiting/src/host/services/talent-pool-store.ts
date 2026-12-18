@@ -8,9 +8,11 @@ import type {
   CandidateAttachment,
   CandidateDecision,
   CandidateFollowUpHandle,
+  CandidateHandoffProfile,
   CandidatePushState,
   CandidateResumeBlock,
   CandidateUnlockedContact,
+  CommunicationConfirmation,
   HumanCalibrationVerdict,
   LiepinOnlineExportFormat,
   OnlineResumeExportSource,
@@ -36,6 +38,12 @@ import type {
   TalentPoolStats,
   TalentPoolSyncResult
 } from '../../shared/types.js'
+import {
+  mergeCandidateHandoffProfile,
+  mergeCommunicationConfirmations,
+  sanitizeCandidateHandoffProfile,
+  sanitizeCommunicationConfirmations
+} from '../../shared/communication-confirmations.js'
 import {
   classifyHumanJudgment,
   isUnratedCandidateLike,
@@ -1784,6 +1792,10 @@ function buildIndexEntryFromProfile(
     profile.phoneHash ?? computePhoneHash(profile.unlockedContact?.phone)
   const resolvedEmailHash =
     profile.emailHash ?? computeEmailHash(profile.unlockedContact?.email)
+  const safeConfirmations = sanitizeCommunicationConfirmations(profile.communicationConfirmations, {
+    defaultPlatform: profile.platform
+  })
+  const safeHandoffProfile = sanitizeCandidateHandoffProfile(profile.handoffProfile)
   return {
     uid: profile.uid,
     dirName,
@@ -1815,6 +1827,13 @@ function buildIndexEntryFromProfile(
     latestAiDecision,
     latestHumanVerdict,
     latestCalibrationNote: latestEval?.calibrationNote ?? profile.latestCalibrationNote ?? null,
+    ...(safeConfirmations.length > 0
+      ? {
+          communicationConfirmationCount: safeConfirmations.length,
+          communicationConfirmations: safeConfirmations
+        }
+      : {}),
+    ...(safeHandoffProfile ? { handoffProfile: safeHandoffProfile } : {}),
     humanJudgment,
     sourcingChannel:
       profile.sourcingChannel ??
@@ -4060,6 +4079,21 @@ export class TalentPoolStore {
       stub.emailHash ??
       computeEmailHash(mergedUnlockedContact?.email) ??
       null
+    const canonicalNewer = (Date.parse(canonical.updatedAt) || 0) >= (Date.parse(stub.updatedAt) || 0)
+    const mergedConfirmations = canonicalNewer
+      ? mergeCommunicationConfirmations(
+          stub.communicationConfirmations,
+          canonical.communicationConfirmations,
+          { defaultPlatform: canonical.platform }
+        )
+      : mergeCommunicationConfirmations(
+          canonical.communicationConfirmations,
+          stub.communicationConfirmations,
+          { defaultPlatform: canonical.platform }
+        )
+    const mergedHandoffProfile = canonicalNewer
+      ? mergeCandidateHandoffProfile(stub.handoffProfile, canonical.handoffProfile)
+      : mergeCandidateHandoffProfile(canonical.handoffProfile, stub.handoffProfile)
 
     return {
       ...canonical,
@@ -4098,6 +4132,10 @@ export class TalentPoolStore {
         canonical.latestCalibrationNote ??
         stub.latestCalibrationNote ??
         null,
+      ...(mergedConfirmations.length > 0
+        ? { communicationConfirmations: mergedConfirmations }
+        : {}),
+      ...(mergedHandoffProfile ? { handoffProfile: mergedHandoffProfile } : {}),
       sourcingChannel: pickSourcingChannel(canonical.sourcingChannel, stub.sourcingChannel),
       ...(canonical.greeted || stub.greeted ? { greeted: true } : {}),
       ...(canonical.greetedAt || stub.greetedAt
@@ -4632,6 +4670,24 @@ export class TalentPoolStore {
         mergeProfilePushState(prevEvalForRound?.pushState, candidate.pushState) ?? {
           ...candidate.pushState
         }
+      const incomingConfirmations = sanitizeCommunicationConfirmations(
+        candidate.communicationConfirmations,
+        { defaultPlatform: candidatePlatform }
+      )
+      const mergedEvalConfirmations = mergeCommunicationConfirmations(
+        prevEvalForRound?.communicationConfirmations,
+        incomingConfirmations,
+        { defaultPlatform: candidatePlatform }
+      )
+      const mergedProfileConfirmations = mergeCommunicationConfirmations(
+        existingProfile?.communicationConfirmations,
+        mergedEvalConfirmations,
+        { defaultPlatform: candidatePlatform }
+      )
+      const mergedHandoffProfile = mergeCandidateHandoffProfile(
+        existingProfile?.handoffProfile,
+        candidate.handoffProfile
+      )
 
       const evaluation: TalentPoolEvaluationRecord = {
         roundId: round.roundId,
@@ -4649,6 +4705,9 @@ export class TalentPoolStore {
         ...(candidate.humanVerdict ? { humanVerdict: candidate.humanVerdict } : {}),
         ...(candidate.calibrationNote !== undefined
           ? { calibrationNote: candidate.calibrationNote }
+          : {}),
+        ...(mergedEvalConfirmations.length > 0
+          ? { communicationConfirmations: mergedEvalConfirmations }
           : {}),
         ...(resolvedSourcingChannel ? { sourcingChannel: resolvedSourcingChannel } : {}),
         pushState: mergedEvalPushState,
@@ -4731,6 +4790,10 @@ export class TalentPoolStore {
           latestEval.calibrationNote !== undefined
             ? latestEval.calibrationNote
             : existingProfile?.latestCalibrationNote ?? null,
+        ...(mergedProfileConfirmations.length > 0
+          ? { communicationConfirmations: mergedProfileConfirmations }
+          : {}),
+        ...(mergedHandoffProfile ? { handoffProfile: mergedHandoffProfile } : {}),
         sourcingChannel: resolvedSourcingChannel,
         ...(existingProfile?.greeted ? { greeted: true } : {}),
         ...(existingProfile?.greetedAt ? { greetedAt: existingProfile.greetedAt } : {}),
@@ -4808,10 +4871,19 @@ export class TalentPoolStore {
             }
           : candidate.attachment
 
+      const {
+        communicationConfirmations: _rawCandidateConfirmations,
+        handoffProfile: _rawCandidateHandoff,
+        ...candidateRest
+      } = candidate
       enrichedCandidates.push({
-        ...candidate,
+        ...candidateRest,
         platform: candidatePlatform,
         ...(resolvedSourcingChannel ? { sourcingChannel: resolvedSourcingChannel } : {}),
+        ...(mergedProfileConfirmations.length > 0
+          ? { communicationConfirmations: mergedProfileConfirmations }
+          : {}),
+        ...(mergedHandoffProfile ? { handoffProfile: mergedHandoffProfile } : {}),
         attachment: hydratedAttachment,
         pushState: finalProfile.latestPushState ?? candidate.pushState,
         hasArchivedOriginalResume: hasOriginalResume,
@@ -4838,6 +4910,8 @@ export class TalentPoolStore {
       aiDecision?: CandidateDecision
       humanVerdict?: HumanCalibrationVerdict
       calibrationNote?: string
+      communicationConfirmations?: CommunicationConfirmation[]
+      handoffProfile?: CandidateHandoffProfile
     }
   ): Promise<TalentPoolIndexEntry | null> {
     return this.runSerialized(async () => {
@@ -4869,15 +4943,38 @@ export class TalentPoolStore {
       if (!existingProfile) return null
 
       const nowIso = new Date().toISOString()
+      const incomingConfirmations = patch.communicationConfirmations
+        ? sanitizeCommunicationConfirmations(patch.communicationConfirmations, {
+            defaultPlatform: existingProfile.platform
+          })
+        : []
+      const mergedConfirmations = mergeCommunicationConfirmations(
+        existingProfile.communicationConfirmations,
+        incomingConfirmations,
+        { defaultPlatform: existingProfile.platform }
+      )
+      const mergedHandoffProfile = mergeCandidateHandoffProfile(
+        existingProfile.handoffProfile,
+        patch.handoffProfile
+      )
       const nextEvaluations = existingProfile.evaluations.map((ev, idx) => {
         if (idx !== 0) return ev
+        const mergedEvConfirmations =
+          incomingConfirmations.length > 0
+            ? mergeCommunicationConfirmations(ev.communicationConfirmations, incomingConfirmations, {
+                defaultPlatform: existingProfile.platform
+              })
+            : ev.communicationConfirmations
         return {
           ...ev,
           ...(patch.aiDecision && !ev.aiDecision ? { aiDecision: patch.aiDecision } : {}),
           ...(patch.decision !== undefined ? { decision: patch.decision } : {}),
           ...(patch.draftReason !== undefined ? { draftReason: patch.draftReason } : {}),
           ...(patch.humanVerdict !== undefined ? { humanVerdict: patch.humanVerdict } : {}),
-          ...(patch.calibrationNote !== undefined ? { calibrationNote: patch.calibrationNote } : {})
+          ...(patch.calibrationNote !== undefined ? { calibrationNote: patch.calibrationNote } : {}),
+          ...(mergedEvConfirmations && mergedEvConfirmations.length > 0
+            ? { communicationConfirmations: mergedEvConfirmations }
+            : {})
         }
       })
 
@@ -4891,8 +4988,13 @@ export class TalentPoolStore {
           ? 'review'
           : (patch.aiDecision ?? existingProfile.latestAiDecision ?? 'review')
         : (patch.aiDecision ?? existingProfile.latestAiDecision ?? prevDecision)
+      const {
+        communicationConfirmations: _existingConfirmations,
+        handoffProfile: _existingHandoff,
+        ...existingProfileRest
+      } = existingProfile
       const nextProfile: TalentPoolCandidateProfile = {
-        ...existingProfile,
+        ...existingProfileRest,
         latestDecision: patch.decision ?? existingProfile.latestDecision,
         latestDraftReason:
           patch.draftReason !== undefined ? patch.draftReason : existingProfile.latestDraftReason,
@@ -4905,6 +5007,10 @@ export class TalentPoolStore {
           patch.calibrationNote !== undefined
             ? patch.calibrationNote
             : existingProfile.latestCalibrationNote ?? null,
+        ...(mergedConfirmations.length > 0
+          ? { communicationConfirmations: mergedConfirmations }
+          : {}),
+        ...(mergedHandoffProfile ? { handoffProfile: mergedHandoffProfile } : {}),
         evaluations: nextEvaluations,
         updatedAt: existingProfile.updatedAt
       }
@@ -5121,6 +5227,19 @@ export class TalentPoolStore {
           : candidate.attachment
       const hydratedPushState: CandidatePushState =
         mergeProfilePushState(entry?.latestPushState, candidate.pushState) ?? candidate.pushState
+      const preloadedConfirmations =
+        entry?.communicationConfirmations && entry.communicationConfirmations.length > 0
+          ? candidate.communicationConfirmations && candidate.communicationConfirmations.length > 0
+            ? [
+                ...entry.communicationConfirmations.map((c) => ({ ...c })),
+                ...candidate.communicationConfirmations
+              ]
+            : entry.communicationConfirmations.map((c) => ({ ...c }))
+          : candidate.communicationConfirmations
+      const preloadedHandoffProfile = mergeCandidateHandoffProfile(
+        entry?.handoffProfile,
+        candidate.handoffProfile
+      )
       if (!entry || !entry.hasOriginalResume) {
         out.push({
           ...candidate,
@@ -5128,6 +5247,10 @@ export class TalentPoolStore {
           attachment: hydratedAttachment,
           pushState: hydratedPushState,
           ...(resolvedSourcingChannel ? { sourcingChannel: resolvedSourcingChannel } : {}),
+          ...(preloadedConfirmations !== undefined
+            ? { communicationConfirmations: preloadedConfirmations }
+            : {}),
+          ...(preloadedHandoffProfile ? { handoffProfile: preloadedHandoffProfile } : {}),
           hasArchivedOriginalResume: Boolean(candidate.hasArchivedOriginalResume),
           originalResumeSha256: candidate.originalResumeSha256 ?? null,
           originalResumeCharCount: candidate.originalResumeCharCount ?? null,
@@ -5160,6 +5283,10 @@ export class TalentPoolStore {
         attachment: hydratedAttachment,
         pushState: hydratedPushState,
         ...(resolvedSourcingChannel ? { sourcingChannel: resolvedSourcingChannel } : {}),
+        ...(preloadedConfirmations !== undefined
+          ? { communicationConfirmations: preloadedConfirmations }
+          : {}),
+        ...(preloadedHandoffProfile ? { handoffProfile: preloadedHandoffProfile } : {}),
         ...(rawResumeText !== undefined ? { rawResumeText } : {}),
         ...(resumeBlocks !== undefined ? { resumeBlocks } : {}),
         hasArchivedOriginalResume: true,

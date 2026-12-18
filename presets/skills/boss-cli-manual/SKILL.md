@@ -131,6 +131,7 @@ description: BOSS直聘（boss）27 原生工具与 recruit-boss CLI 精确参�
   1. `recruit_channel_attachments({ platform: "boss", uid: "<纯数字 uid>" })`（或 `recruit_channel_history` 核查消息与待接受附件请求）；
   2. 若存在待接受的候选人附件简历请求，直接调用 `recruit_channel_accept_attachment({ platform: "boss", execute: true, requestId: "...", uid: "<纯数字 uid>", securityId: "<可选 securityId>", friendSource: 0 })` 自动接受（宿主机自动补全 `securityId`/`friendSource` 并保护幂等与退出码 4）；
   3. 接受后立即调用 `recruit_channel_download({ platform: "boss", uid: "<纯数字 uid>" })` → 自动校验 SHA-256 与 MIME 并入库「校准台」→ 研读评分落盘 `recruit_round_save_review` → 符合条件按规则 `recruit_zhiyu_push`（已开启定稿自动推则由宿主机自动推送，勿重复调 `recruit_zhiyu_push`）。
+- **站内沟通补充确认结构化留痕**：在 `recruit_channel_history` 聊天记录中确认了简历未体现的关键实操经历、设备/工艺技能、资格证书（如叉车证）、期望薪资、到岗周期、意向城市或在职状态后，调用 `recruit_round_save_review` 时同步写入 `communicationConfirmations`（必填 `topic`/`label`/`conclusion`/`candidateQuote` 候选人站内原话摘录，严禁脑补、严禁塞入 `evidence` 伪装简历原文、严禁写手机号/邮箱/微信号/身份证号；未证实项放 `gaps`）与 `handoffProfile`（推送知遇时自动携带给面试官，重同步简历或二次评审绝不覆写）。
 - **安全自动标已读护栏**：只读 `history` / `attachments` 与中间步骤 `accept_attachment` **永不提前清未读红点**；仅在 `download` 成功校验 SHA-256 归档且无其他待处理附件/提问、或专员终态结单显式调 `recruit_channel_mark_read` 时才清平台红点。
 
 ### 5. 沟通写入（直接 1 次原生工具带 `execute: true` 执行，严禁退回 bash 子代理手拼 JSON！）

@@ -4,10 +4,12 @@ import path from 'node:path'
 import type {
   CandidatePushState,
   CandidatePushStatus,
+  CandidateResumeBlock,
   CrossPlatformAlreadyPushedWarning,
   CrossPlatformPushDuplicateSummary,
   InBatchDuplicateWarning,
   JobAutoPushReviewerSnapshot,
+  OriginalResumeWorkItem,
   PlatformId,
   PushMaterialSourceKind,
   ReviewCandidate,
@@ -15,6 +17,12 @@ import type {
   ReviewRoundFile,
   ZhiyuReviewer
 } from '../../shared/types.js'
+import {
+  mergeCandidateHandoffProfile,
+  mergeCommunicationConfirmations,
+  sanitizeCandidateHandoffProfile,
+  sanitizeCommunicationConfirmations
+} from '../../shared/communication-confirmations.js'
 import {
   evaluateCrossPlatformPair,
   formatCrossPlatformMatchByLabels
@@ -934,8 +942,45 @@ export class ZhiyuPushService {
     let mutatedExisting = false
     const materializedNewCandidates: ReviewRoundFile['candidates'] = []
 
+    const mapWorkExperiencesToResumeBlocks = (
+      workExperiences: readonly OriginalResumeWorkItem[] | undefined
+    ): CandidateResumeBlock[] => {
+      if (!workExperiences || workExperiences.length === 0) return []
+      const blocks: CandidateResumeBlock[] = []
+      for (const w of workExperiences) {
+        const period = w.period || w.duration || ''
+        const org = [w.company, w.title].filter(Boolean).join(' · ')
+        const detail = w.duty || [w.industry, w.companyScale].filter(Boolean).join(' · ')
+        if (!period && !org && !detail) continue
+        blocks.push({ period, org, detail })
+      }
+      return blocks
+    }
+
+    const mergeUniqueStrings = (
+      base: readonly string[],
+      extra: readonly string[] | undefined
+    ): string[] => {
+      if (!extra || extra.length === 0) return [...base]
+      const seen = new Set(base.map((s) => s.trim()).filter(Boolean))
+      const out = [...base]
+      for (const raw of extra) {
+        const clean = raw.trim()
+        if (!clean || seen.has(clean)) continue
+        seen.add(clean)
+        out.push(raw)
+      }
+      return out
+    }
+
     for (const item of inspections) {
       const existingIdx = updatedExistingCandidates.findIndex((c) => c.uid === item.canonicalUid)
+      const detailProfile = item.profileDetail?.profile
+      const detailLatestEval = detailProfile?.evaluations[0] ?? null
+      const detailResumeBlocks = mapWorkExperiencesToResumeBlocks(
+        item.profileDetail?.originalResume?.structured?.workExperiences
+      )
+
       if (existingIdx >= 0) {
         const current = updatedExistingCandidates[existingIdx]!
         let nextCandidate = current
@@ -957,7 +1002,7 @@ export class ZhiyuPushService {
           mutatedExisting = true
         }
         // Refresh isolated onlineResumeExport mirror without EVER mutating `attachment`
-        const profileExp = item.profileDetail?.profile.onlineResumeExport
+        const profileExp = detailProfile?.onlineResumeExport
         if (
           item.resolvedOnlineExport &&
           profileExp?.kind === 'platform_online_export' &&
@@ -994,11 +1039,65 @@ export class ZhiyuPushService {
           }
           mutatedExisting = true
         }
+        // Merge TalentPool communicationConfirmations, handoffProfile, metadata, gaps, evidence & resumeBlocks
+        if (detailProfile) {
+          const mergedConfirmations = mergeCommunicationConfirmations(
+            nextCandidate.communicationConfirmations,
+            detailProfile.communicationConfirmations,
+            { defaultPlatform: platform }
+          )
+          const mergedHandoff = mergeCandidateHandoffProfile(
+            nextCandidate.handoffProfile,
+            detailProfile.handoffProfile
+          )
+          const mergedGaps = mergeUniqueStrings(nextCandidate.gaps, detailLatestEval?.gaps)
+          const mergedEvidence =
+            nextCandidate.evidence.length > 0
+              ? nextCandidate.evidence
+              : (detailLatestEval?.evidence ?? []).map((e) => ({ ...e }))
+          const mergedResumeBlocks =
+            nextCandidate.resumeBlocks && nextCandidate.resumeBlocks.length > 0
+              ? nextCandidate.resumeBlocks
+              : detailResumeBlocks.length > 0
+                ? detailResumeBlocks
+                : undefined
+          const nextSalary = nextCandidate.salary ?? detailProfile.salary ?? undefined
+          const nextEducation = nextCandidate.education ?? detailProfile.education ?? undefined
+          const nextCity = nextCandidate.city ?? detailProfile.city ?? undefined
+          const nextExperienceYears =
+            nextCandidate.experienceYears ?? detailProfile.experienceYears ?? undefined
+          const nextCurrentTitle =
+            nextCandidate.currentTitle ?? detailProfile.currentTitle ?? undefined
+          const nextCompany = nextCandidate.company ?? detailProfile.company ?? undefined
+
+          const enrichedCandidate: ReviewCandidate = {
+            ...nextCandidate,
+            evidence: mergedEvidence,
+            gaps: mergedGaps,
+            ...(nextSalary !== undefined ? { salary: nextSalary } : {}),
+            ...(nextEducation !== undefined ? { education: nextEducation } : {}),
+            ...(nextCity !== undefined ? { city: nextCity } : {}),
+            ...(nextExperienceYears !== undefined
+              ? { experienceYears: nextExperienceYears }
+              : {}),
+            ...(nextCurrentTitle !== undefined ? { currentTitle: nextCurrentTitle } : {}),
+            ...(nextCompany !== undefined ? { company: nextCompany } : {}),
+            ...(mergedResumeBlocks ? { resumeBlocks: mergedResumeBlocks } : {}),
+            ...(mergedConfirmations.length > 0
+              ? { communicationConfirmations: mergedConfirmations }
+              : {}),
+            ...(mergedHandoff ? { handoffProfile: mergedHandoff } : {})
+          }
+          if (JSON.stringify(enrichedCandidate) !== JSON.stringify(nextCandidate)) {
+            nextCandidate = enrichedCandidate
+            mutatedExisting = true
+          }
+        }
         updatedExistingCandidates[existingIdx] = nextCandidate
         continue
       }
 
-      const profile = item.profileDetail?.profile
+      const profile = detailProfile
       if (!profile) continue
 
       const attachment = item.resolvedAttachment
@@ -1048,6 +1147,12 @@ export class ZhiyuPushService {
         materializedOnlineExport?.format === 'pdf' &&
         materializedOnlineExport.source === 'zhilian_official_save_local'
 
+      const materializedConfirmations = sanitizeCommunicationConfirmations(
+        profile.communicationConfirmations,
+        { defaultPlatform: platform }
+      )
+      const materializedHandoff = sanitizeCandidateHandoffProfile(profile.handoffProfile)
+
       materializedNewCandidates.push({
         uid: item.canonicalUid,
         name: profile.name || item.canonicalUid,
@@ -1059,8 +1164,8 @@ export class ZhiyuPushService {
           (isZhilianOfficialExportOnly
             ? '已归档智联官方导出 PDF（HR 审阅后手动直推知遇，非候选人本人上传附件）'
             : '已归档本人附件原件（HR 审阅原件确认直推知遇）'),
-        evidence: [],
-        gaps: [],
+        evidence: detailLatestEval?.evidence ? detailLatestEval.evidence.map((e) => ({ ...e })) : [],
+        gaps: detailLatestEval?.gaps ? [...detailLatestEval.gaps] : [],
         draftReason:
           profile.latestCalibrationNote ||
           profile.latestDraftReason ||
@@ -1072,6 +1177,10 @@ export class ZhiyuPushService {
         ...(profile.latestCalibrationNote != null
           ? { calibrationNote: profile.latestCalibrationNote }
           : {}),
+        ...(materializedConfirmations.length > 0
+          ? { communicationConfirmations: materializedConfirmations }
+          : {}),
+        ...(materializedHandoff ? { handoffProfile: materializedHandoff } : {}),
         sourcingChannel: profile.sourcingChannel ?? 'im',
         attachment,
         ...(materializedOnlineExport ? { onlineResumeExport: materializedOnlineExport } : {}),
@@ -1082,6 +1191,7 @@ export class ZhiyuPushService {
         ...(profile.experienceYears ? { experienceYears: profile.experienceYears } : {}),
         ...(profile.education ? { education: profile.education } : {}),
         ...(profile.city ? { city: profile.city } : {}),
+        ...(detailResumeBlocks.length > 0 ? { resumeBlocks: detailResumeBlocks } : {}),
         hasArchivedOriginalResume: profile.hasOriginalResume,
         originalResumeSha256: profile.originalResumeSha256,
         originalResumeCharCount: profile.originalResumeCharCount,
