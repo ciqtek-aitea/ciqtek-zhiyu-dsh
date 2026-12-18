@@ -991,6 +991,32 @@ export function applyOverlayHostVisibility(overlay: HTMLElement, isOpen: boolean
   }
 }
 
+/**
+ * Keeps the IncidentReportModal portal host strictly out of `[data-dsh-bots-panel]`'s
+ * horizontal flex flow.
+ *
+ * CRITICAL: `.dsh-recruiting-root` applies `width: 100%; height: 100%; display: flex` and
+ * `background-color: var(--bg-canvas)`. Mounting `modalHost` in normal flex flow inside
+ * `[data-dsh-bots-panel]` collapses `contentPane` (`flex: 1; min-width: 0`) to `0px` width,
+ * squishing native views (`任务`, `需求`, `动态`, etc.) to 1-character vertical columns even
+ * after the modal closes.
+ */
+export function applyIncidentModalHostVisibility(modalHost: HTMLElement, isOpen: boolean): void {
+  modalHost.style.position = 'fixed'
+  modalHost.style.inset = '0'
+  modalHost.style.zIndex = '60'
+  modalHost.style.backgroundColor = 'transparent'
+  modalHost.style.display = isOpen ? 'flex' : 'none'
+  modalHost.style.pointerEvents = isOpen ? 'auto' : 'none'
+  modalHost.setAttribute('aria-hidden', isOpen ? 'false' : 'true')
+  modalHost.setAttribute('data-modal-open', isOpen ? 'true' : 'false')
+  if (isOpen) {
+    modalHost.removeAttribute('inert')
+  } else {
+    modalHost.setAttribute('inert', '')
+  }
+}
+
 export function EmbeddedRecruitingSuiteOverlay({
   apiClient,
   browserBridge,
@@ -3344,11 +3370,13 @@ export function installBotsPanelCalibrationBridge(
         const modalHost = document.createElement('div')
         modalHost.setAttribute(BOTS_INCIDENT_MODAL_ATTR, 'true')
         modalHost.className = 'dsh-recruiting-root'
+        applyIncidentModalHostVisibility(modalHost, open)
         syncIncidentModalTheme(modalHost)
         panel.append(modalHost)
         incidentModalHost = modalHost
         incidentModalRoot = createRoot(modalHost)
       } else {
+        applyIncidentModalHostVisibility(incidentModalHost, open)
         syncIncidentModalTheme(incidentModalHost)
       }
       incidentModalRoot?.render(

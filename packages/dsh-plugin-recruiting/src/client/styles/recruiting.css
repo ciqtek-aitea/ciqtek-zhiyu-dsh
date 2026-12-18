@@ -13,6 +13,23 @@
   overflow: hidden;
 }
 
+/* Modal portal host mounted inside [data-dsh-bots-panel]: MUST stay out of BotsPanel's flex flow */
+.dsh-recruiting-root[data-dsh-bots-recruiting-incident-modal="true"] {
+  position: fixed;
+  inset: 0;
+  z-index: 60;
+  background-color: transparent;
+  pointer-events: none;
+}
+
+.dsh-recruiting-root[data-dsh-bots-recruiting-incident-modal="true"][data-modal-open="true"] {
+  pointer-events: auto;
+}
+
+.dsh-recruiting-root[data-dsh-bots-recruiting-incident-modal="true"]:not([data-modal-open="true"]) {
+  display: none;
+}
+
 /* Default Dark Shell + Warm Eye-Comfort Alabaster Paper (#faf9f5) */
 .dsh-recruiting-root .er-theme-scope,
 .dsh-recruiting-root .er-theme-scope[data-er-theme="dark"] {
