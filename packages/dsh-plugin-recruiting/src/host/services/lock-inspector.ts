@@ -2982,6 +2982,12 @@ const ZHILIAN_COMMUNICATION_SCENE_SET: ReadonlySet<string> = new Set(ZHILIAN_COM
 export const ZHILIAN_FREE_GREET_FALSE_ALARM_SOURCE = 'communication-budget-reconciliation' as const
 export const ZHILIAN_FREE_GREET_FALSE_ALARM_CODE =
   'COMMUNICATION_CONSUMPTION_REQUIRES_REVIEW' as const
+export const ZHILIAN_SEARCH_CARD_FALSE_ALARM_CODE =
+  'SEARCH_CARD_CONSUMPTION_REQUIRES_REVIEW' as const
+export const ZHILIAN_FREE_GREET_FALSE_ALARM_CODES: ReadonlySet<string> = new Set([
+  ZHILIAN_FREE_GREET_FALSE_ALARM_CODE,
+  ZHILIAN_SEARCH_CARD_FALSE_ALARM_CODE
+])
 
 const SAFE_ZHILIAN_REQUEST_ID_SEGMENT_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/
 const MAX_STOP_OR_INTENT_JSON_BYTES = 512 * 1024
@@ -3147,7 +3153,7 @@ function extractZhilianCoinBalance(rawAssets: unknown): number | null {
 /**
  * Item #397 Track 2 — Layer-1 Zero-Side-Effect Silent Auto-Heal for Proven Zhilian Official
  * Free-Greet False-Alarm `platform-stop.json` (`source: "communication-budget-reconciliation"`,
- * `code: "COMMUNICATION_CONSUMPTION_REQUIRES_REVIEW"`).
+ * `code: "COMMUNICATION_CONSUMPTION_REQUIRES_REVIEW"` or `"SEARCH_CARD_CONSUMPTION_REQUIRES_REVIEW"`).
  *
  * Strictly 0 network calls, purely local disk proof verification. Fail-closed on ANY missing,
  * malformed, symlink, path-traversal, non-free, coin-drop, quota-delta, or mismatched artifact.
@@ -3218,9 +3224,10 @@ export async function autoHealZhilianFreeGreetFalseAlarmStop(
     return fail('STOP_FILE_MALFORMED')
   }
 
+  const stopCode = typeof stopObj.code === 'string' ? stopObj.code : ''
   if (
     stopObj.source !== ZHILIAN_FREE_GREET_FALSE_ALARM_SOURCE ||
-    stopObj.code !== ZHILIAN_FREE_GREET_FALSE_ALARM_CODE
+    !ZHILIAN_FREE_GREET_FALSE_ALARM_CODES.has(stopCode)
   ) {
     return fail('STOP_SIGNATURE_MISMATCH')
   }
@@ -3377,8 +3384,9 @@ export async function autoHealZhilianFreeGreetFalseAlarmStop(
     return fail('RECEIPT_PROOF_E_COIN_MISMATCH', stopRequestId, stopAccountId)
   }
 
-  // Proof (f): receipt budgetStop matches COMMUNICATION_CONSUMPTION_REQUIRES_REVIEW
-  if (receiptObj.budgetStop !== ZHILIAN_FREE_GREET_FALSE_ALARM_CODE) {
+  // Proof (f): receipt budgetStop strictly matches stop.code
+  // (`COMMUNICATION_CONSUMPTION_REQUIRES_REVIEW` or `SEARCH_CARD_CONSUMPTION_REQUIRES_REVIEW`)
+  if (receiptObj.budgetStop !== stopCode) {
     return fail('RECEIPT_PROOF_F_FAILED', stopRequestId, stopAccountId)
   }
 
@@ -3390,7 +3398,7 @@ export async function autoHealZhilianFreeGreetFalseAlarmStop(
   if (
     !recheckedStop ||
     recheckedStop.source !== ZHILIAN_FREE_GREET_FALSE_ALARM_SOURCE ||
-    recheckedStop.code !== ZHILIAN_FREE_GREET_FALSE_ALARM_CODE ||
+    recheckedStop.code !== stopCode ||
     recheckedStop.requestId !== stopRequestId ||
     normalizeExpectedUserId(recheckedStop.accountId) !== stopAccountId
   ) {
@@ -3423,6 +3431,7 @@ export async function autoHealZhilianFreeGreetFalseAlarmStop(
     archiveReason:
       'Layer-1 silent auto-heal: verified Zhilian official free greet (paymentInfo.free=true, quota delta=0, coin delta=0) against local intent and receipt',
     autoHealProof: {
+      stopCode,
       requestId: stopRequestId,
       accountId: stopAccountId,
       receiptFileName: path.basename(safeReceiptPath),

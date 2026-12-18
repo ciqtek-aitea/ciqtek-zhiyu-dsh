@@ -6,6 +6,7 @@ import {
   ZHILIAN_COMMUNICATION_SCENES,
   ZHILIAN_FREE_GREET_FALSE_ALARM_CODE,
   ZHILIAN_FREE_GREET_FALSE_ALARM_SOURCE,
+  ZHILIAN_SEARCH_CARD_FALSE_ALARM_CODE,
   autoHealZhilianFreeGreetFalseAlarmStop,
   computeSlotAiReadiness,
   createRecruitingHostPlugin,
@@ -244,6 +245,52 @@ describe('Item #397 Track 2 — Layer-1 Silent Auto-Heal for Proven Zhilian Offi
     expect(hold.hasActiveRiskHold).toBe(false)
     expect(hold.stopFilePresent).toBe(false)
     expect(hold.stopCode).toBeNull()
+
+    // Parity with Track 1: SEARCH_CARD_CONSUMPTION_REQUIRES_REVIEW with matching receipt.budgetStop
+    // and all 6 zero-cost proofs ALSO auto-heals silently, while cross-mismatched codes fail closed.
+    const scRoot = await makeTempDir('dsh-397-search-card-')
+    const scFx = await seedProvenFreeGreetFixture({
+      root: scRoot,
+      requestId: 'dsh-20261217-free-search-card-002',
+      stopOverride: { code: ZHILIAN_SEARCH_CARD_FALSE_ALARM_CODE },
+      receiptOverride: { source: 'search', budgetStop: ZHILIAN_SEARCH_CARD_FALSE_ALARM_CODE }
+    })
+    const scHeal = await autoHealZhilianFreeGreetFalseAlarmStop(scFx.opDir, {
+      platform: 'zhilian',
+      workspaceDir: scFx.wsDir,
+      now: fixedNow
+    })
+    expect(scHeal.healed).toBe(true)
+    await expect(fs.lstat(scFx.stopPath)).rejects.toThrow()
+    const scArchived = JSON.parse(await fs.readFile(scHeal.archivedPath!, 'utf8')) as Record<
+      string,
+      unknown
+    >
+    expect(scArchived.code).toBe(ZHILIAN_SEARCH_CARD_FALSE_ALARM_CODE)
+    expect(scArchived.autoHealProof).toMatchObject({
+      stopCode: ZHILIAN_SEARCH_CARD_FALSE_ALARM_CODE,
+      coinBefore: 0,
+      coinAfter: 0,
+      totalCommunicationSpent: 0,
+      paymentFree: true
+    })
+
+    // Cross-mismatch (stop=SEARCH_CARD_CONSUMPTION_REQUIRES_REVIEW vs receipt=COMMUNICATION_CONSUMPTION_REQUIRES_REVIEW) MUST fail closed!
+    const mismatchRoot = await makeTempDir('dsh-397-code-mismatch-')
+    const mismatchFx = await seedProvenFreeGreetFixture({
+      root: mismatchRoot,
+      requestId: 'dsh-20261217-code-mismatch-003',
+      stopOverride: { code: ZHILIAN_SEARCH_CARD_FALSE_ALARM_CODE },
+      receiptOverride: { budgetStop: ZHILIAN_FREE_GREET_FALSE_ALARM_CODE }
+    })
+    const mismatchRes = await autoHealZhilianFreeGreetFalseAlarmStop(mismatchFx.opDir, {
+      platform: 'zhilian',
+      workspaceDir: mismatchFx.wsDir,
+      now: fixedNow
+    })
+    expect(mismatchRes.healed).toBe(false)
+    expect(mismatchRes.reason).toBe('RECEIPT_PROOF_F_FAILED')
+    expect((await fs.lstat(mismatchFx.stopPath)).isFile()).toBe(true)
   })
 
   it('Positive integration: ChannelSessionCoordinator refresh, NodeCliRunner pre-execute, IncidentReporter, and SpecialistBlockerWatcher silently auto-heal with 0 alerts and 0 network calls', async () => {
