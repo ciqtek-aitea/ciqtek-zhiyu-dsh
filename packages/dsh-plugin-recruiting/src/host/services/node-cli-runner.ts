@@ -9358,11 +9358,32 @@ export class NodeCliRunner {
             timeoutMs: this.resolvePlatformTimeoutMs('boss', 300_000)
           })
         }
-        if (res.ok) {
+        const isPartialBossInbox =
+          (res.exitCode === 2 || res.errorCode === 'INBOX_INCOMPLETE') &&
+          Boolean(res.data && typeof res.data === 'object')
+        if (res.ok || isPartialBossInbox) {
           this.lastInboxBaselineAt.set(
             this.scopedCacheKey('boss', params.workspaceDir ?? this.hrWorkspace),
             Date.now()
           )
+          const normalizedRes: CliExecutionResult<Record<string, unknown>> = !res.ok && isPartialBossInbox
+            ? {
+                ...res,
+                ok: true,
+                category: 'success',
+                errorCode: null,
+                errorMessage: null,
+                signal: {
+                  exitCode: 2,
+                  category: 'success',
+                  kind: 'none',
+                  isRiskBlocked: false,
+                  isAuthLost: false,
+                  code: 'PARTIAL_OK',
+                  chineseReason: '已返回部分收件快照（存在未核验未读计数会话）'
+                }
+              }
+            : res
           try {
             const rawSnapshot = await fs.readFile(outFile, 'utf8')
             const snapshot = JSON.parse(rawSnapshot) as Record<string, unknown>
@@ -9374,10 +9395,11 @@ export class NodeCliRunner {
                     ? res.data.incremental
                     : usedIncremental
               return {
-                ...res,
+                ...normalizedRes,
                 data: {
                   ...(res.data ?? {}),
                   ...snapshot,
+                  ...(isPartialBossInbox ? { partialInbox: true, complete: false } : {}),
                   incremental: effectiveIncremental
                 }
               }
@@ -9387,9 +9409,10 @@ export class NodeCliRunner {
           }
           if (res.data && typeof res.data === 'object') {
             return {
-              ...res,
+              ...normalizedRes,
               data: {
                 ...res.data,
+                ...(isPartialBossInbox ? { partialInbox: true, complete: false } : {}),
                 incremental:
                   typeof res.data.incremental === 'boolean' ? res.data.incremental : usedIncremental
               }
@@ -9448,18 +9471,58 @@ export class NodeCliRunner {
         timeoutMs: this.resolvePlatformTimeoutMs('zhilian', 180_000)
       })
     }
-    if (platform === 'zhilian' && res.ok) {
+    const isPartialZhilianInbox =
+      platform === 'zhilian' &&
+      (res.exitCode === 2 || res.errorCode === 'INBOX_INCOMPLETE') &&
+      Boolean(res.data && typeof res.data === 'object')
+    if (platform === 'zhilian' && (res.ok || isPartialZhilianInbox)) {
       this.lastInboxBaselineAt.set(
         this.scopedCacheKey('zhilian', params.workspaceDir ?? this.hrWorkspace),
         Date.now()
       )
+      const normalizedRes: CliExecutionResult<Record<string, unknown>> = !res.ok && isPartialZhilianInbox
+        ? {
+            ...res,
+            ok: true,
+            category: 'success',
+            errorCode: null,
+            errorMessage: null,
+            signal: {
+              exitCode: 2,
+              category: 'success',
+              kind: 'none',
+              isRiskBlocked: false,
+              isAuthLost: false,
+              code: 'PARTIAL_OK',
+              chineseReason: '已返回部分收件快照（达到分页上限，可按游标续翻）'
+            }
+          }
+        : res
       if (res.data && typeof res.data === 'object') {
+        let mergedData: Record<string, unknown> = { ...res.data }
+        const savedPath = typeof res.data.saved === 'string' ? res.data.saved.trim() : ''
+        if (savedPath && !Array.isArray(res.data.items)) {
+          try {
+            const rawSnapshot = await fs.readFile(savedPath, 'utf8')
+            const snapshot = JSON.parse(rawSnapshot) as Record<string, unknown>
+            if (snapshot && typeof snapshot === 'object') {
+              mergedData = {
+                ...res.data,
+                ...snapshot,
+                saved: savedPath
+              }
+            }
+          } catch {
+            // Keep stdout summary if saved snapshot file isn't readable (e.g. mocked executor in tests)
+          }
+        }
         return {
-          ...res,
+          ...normalizedRes,
           data: {
-            ...res.data,
+            ...mergedData,
+            ...(isPartialZhilianInbox ? { partialInbox: true, complete: false } : {}),
             incremental:
-              typeof res.data.incremental === 'boolean' ? res.data.incremental : usedIncremental
+              typeof mergedData.incremental === 'boolean' ? mergedData.incremental : usedIncremental
           }
         }
       }

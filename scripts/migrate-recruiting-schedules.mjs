@@ -38,6 +38,8 @@ const NON_RECRUITING_EXCLUSION_RE =
 
 export function isRecruitingSourcingTask(entry) {
   if (!entry || typeof entry !== 'object' || Array.isArray(entry)) return false
+  const status = typeof entry.status === 'string' ? entry.status.trim().toLowerCase() : ''
+  if (status === 'ended' || status === 'completed' || status === 'cancelled') return false
   const record = entry.record
   if (!record || typeof record !== 'object' || Array.isArray(record)) return false
   const prompt = typeof record.prompt === 'string' ? record.prompt : ''

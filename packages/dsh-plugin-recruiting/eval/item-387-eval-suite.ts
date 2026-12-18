@@ -223,7 +223,8 @@ export async function runItem387GoldenEvalSuite(): Promise<Item387EvalReport> {
         const mobileRelayService = new MobileRelayService({
           configStore,
           workbenchDir,
-          fetchImpl: forbiddenFetch
+          fetchImpl: forbiddenFetch,
+          computerNameResolver: () => 'Eval-MacBook'
         })
         const domainResolver = new BotsDomainResolver({ botsCacheDir })
 

@@ -60,14 +60,16 @@ function readStr(obj: Record<string, unknown> | null | undefined, keys: readonly
 
 function parseTimeMs(raw: unknown): number | null {
   if (raw === undefined || raw === null || raw === '') return null
-  if (typeof raw === 'number' && Number.isFinite(raw) && raw > 0) {
+  if (typeof raw === 'number') {
+    if (!Number.isFinite(raw) || raw <= 0) return null
     return raw < 1e11 ? Math.trunc(raw * 1000) : Math.trunc(raw)
   }
   const s = String(raw).trim()
   if (!s) return null
-  if (/^\d{10,13}$/.test(s)) {
+  if (/^-?\d+(?:\.\d+)?$/.test(s)) {
     const n = Number(s)
-    if (Number.isFinite(n) && n > 0) return n < 1e11 ? Math.trunc(n * 1000) : Math.trunc(n)
+    if (!Number.isFinite(n) || n <= 0) return null
+    return n < 1e11 ? Math.trunc(n * 1000) : Math.trunc(n)
   }
   const parsed = Date.parse(s.includes(' ') && !s.includes('T') ? s.replace(' ', 'T') : s)
   return Number.isFinite(parsed) && parsed > 0 ? parsed : null

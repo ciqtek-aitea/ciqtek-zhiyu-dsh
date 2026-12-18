@@ -1450,6 +1450,8 @@ export function projectRecruitingInboxOutput(
     const jobId = readStr(rec, ['jobId'])
     const oppositeImId = readStr(rec, ['oppositeImId'])
     const resumeLanguage = readStr(rec, ['resumeLanguage'])
+    const candidateState = readStr(rec, ['candidateState'])
+    const latestMessageId = readStr(rec, ['latestMessageId'])
 
     const item: Record<string, DshJsonValue> = { platform }
     if (uid) item.uid = uid
@@ -1470,6 +1472,8 @@ export function projectRecruitingInboxOutput(
     if (lastMessage) item.lastMessage = lastMessage.slice(0, 120)
     if (lastSenderType) item.lastSenderType = lastSenderType
     if (conversationId) item.conversationId = conversationId
+    if (candidateState) item.candidateState = candidateState
+    if (latestMessageId) item.latestMessageId = latestMessageId
     if (hasAttachmentHint !== null) item.hasAttachmentHint = hasAttachmentHint
     if (pendingResumeAccept !== null) item.pendingResumeAccept = pendingResumeAccept
     if (isNewOrChanged !== null) item.isNewOrChanged = isNewOrChanged
@@ -1505,6 +1509,8 @@ export function projectRecruitingInboxOutput(
     'roundProgress',
     'progressBanner',
     'hasMore',
+    'nextPageByOrigin',
+    'newOrChangedSessionIds',
     'continuation',
     'exhausted',
     'cursor',

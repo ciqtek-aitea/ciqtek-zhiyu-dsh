@@ -169,6 +169,8 @@ export interface CompactInboxItem {
   lastMsgTime?: string
   origin?: string
   conversationId?: string
+  candidateState?: string
+  latestMessageId?: string
   isNewOrChanged?: boolean
   inTargetJobScope?: boolean
   attachmentState?: InboxAttachmentState
@@ -207,6 +209,8 @@ export interface CompactInboxProjectionResult {
   fallbackReason?: string
   complete?: boolean
   hasMore?: boolean
+  nextPageByOrigin?: Record<string, number>
+  newOrChangedSessionIds?: string[]
   resolvedFilters?: unknown
   compactProjected: true
 }
@@ -555,14 +559,16 @@ function buildCompactCard(
 
 function parseTimestampMs(raw: unknown): number | null {
   if (raw === undefined || raw === null || raw === '') return null
-  if (typeof raw === 'number' && Number.isFinite(raw) && raw > 0) {
+  if (typeof raw === 'number') {
+    if (!Number.isFinite(raw) || raw <= 0) return null
     return raw < 1e11 ? Math.trunc(raw * 1000) : Math.trunc(raw)
   }
   const s = String(raw).trim()
   if (!s) return null
-  if (/^\d{10,13}$/.test(s)) {
+  if (/^-?\d+(?:\.\d+)?$/.test(s)) {
     const n = Number(s)
-    if (Number.isFinite(n) && n > 0) return n < 1e11 ? Math.trunc(n * 1000) : Math.trunc(n)
+    if (!Number.isFinite(n) || n <= 0) return null
+    return n < 1e11 ? Math.trunc(n * 1000) : Math.trunc(n)
   }
   const parsed = Date.parse(s.includes(' ') && !s.includes('T') ? s.replace(' ', 'T') : s)
   return Number.isFinite(parsed) && parsed > 0 ? parsed : null
@@ -1483,6 +1489,8 @@ export async function projectCompactInboxOutputDetailed(
       null
     const origin = pickStr(rec, ['origin', 'conversationOrigin', 'source', 'channel'])
     const conversationId = pickStr(rec, ['conversationId', 'sessionId', 'chatId'])
+    const candidateState = pickStr(rec, ['candidateState'])
+    const latestMessageId = pickStr(rec, ['latestMessageId', 'latestMsgId']) ?? pickStr(convSummary, ['latestMsgId'])
     const lastTextRaw =
       pickStr(rec, ['lastMessage', 'latestMsgText', 'lastText', 'lastMsg']) ??
       pickStr(convSummary, ['latestMsgText', 'lastMessage']) ??
@@ -1562,6 +1570,15 @@ export async function projectCompactInboxOutputDetailed(
         : itemJobKeys.length > 0 && itemJobKeys.some((k) => targetJobSet.has(k))
 
     const { status: ledgerStatus, skipReason } = ledgerIndex.resolveStatus(uid, candidateRef)
+    // 0ms local SQLite/TalentPool origin enrichment: when platform list omits `origin` (e.g. Zhilian conversations),
+    // any candidate already recorded as greeted by us is deterministically `recruiterInitiated`.
+    const resolvedOrigin =
+      origin ??
+      (ledgerStatus === 'already_greeted' ||
+      Boolean(canonicalUid && ledgerIndex.greetedUids.has(canonicalUid)) ||
+      Boolean(uid && ledgerIndex.greetedUids.has(uid))
+        ? 'recruiterInitiated'
+        : null)
     const item: CompactInboxItem = {
       platform,
       uid,
@@ -1587,8 +1604,10 @@ export async function projectCompactInboxOutputDetailed(
     if (lastMessage) item.lastMessage = lastMessage
     if (lastSenderType) item.lastSenderType = lastSenderType
     if (lastMsgTime) item.lastMsgTime = lastMsgTime
-    if (origin) item.origin = origin
+    if (resolvedOrigin) item.origin = resolvedOrigin
     if (conversationId) item.conversationId = conversationId
+    if (candidateState) item.candidateState = candidateState
+    if (latestMessageId) item.latestMessageId = latestMessageId
     if (isNewOrChanged) item.isNewOrChanged = true
     if (targetJobSet !== null) item.inTargetJobScope = inTargetJobScope
     if (attachmentState) item.attachmentState = attachmentState
@@ -1755,6 +1774,17 @@ export async function projectCompactInboxOutputDetailed(
       : {}),
     ...(rawData.complete !== undefined ? { complete: Boolean(rawData.complete) } : {}),
     ...(rawData.hasMore !== undefined ? { hasMore: Boolean(rawData.hasMore) } : {}),
+    ...(asRecord(rawData.nextPageByOrigin) && Object.keys(asRecord(rawData.nextPageByOrigin)!).length > 0
+      ? { nextPageByOrigin: asRecord(rawData.nextPageByOrigin) as Record<string, number> }
+      : {}),
+    ...(Array.isArray(rawData.newOrChangedSessionIds)
+      ? {
+          newOrChangedSessionIds: rawData.newOrChangedSessionIds
+            .map((v) => String(v ?? '').trim())
+            .filter(Boolean)
+            .slice(0, 200)
+        }
+      : {}),
     ...(rawData.resolvedFilters !== undefined ? { resolvedFilters: rawData.resolvedFilters } : {}),
     compactProjected: true
   }

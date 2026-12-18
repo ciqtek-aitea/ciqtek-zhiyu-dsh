@@ -758,4 +758,197 @@ describe('Item #404 Track 2: 4-Platform Inbox & Attachment Zero-Miss Engine', ()
     const pureRes = migrateScheduleDocument(migrated)
     expect(pureRes.changed).toBe(false)
   })
+
+  it('Wave 2 Cross-Repo Parity: preserves Track 1 nextPageByOrigin / newOrChangedSessionIds / candidateState / latestMessageId, guards Date.parse("0"), and treats blocked exitCode=3 OUTBOUND_RESERVE_BUDGET_REACHED as non-risk', async () => {
+    const dir = await makeTempDir('dsh-404-parity-')
+    const ledger = await inspectLocalCandidateLedger('zhilian', dir)
+    const { projected } = await projectCompactInboxOutputDetailed({
+      platform: 'zhilian',
+      workspaceDir: dir,
+      ledgerIndex: ledger,
+      rawData: {
+        complete: false,
+        hasMore: true,
+        nextPageByOrigin: { candidateInitiated: 3 },
+        newOrChangedSessionIds: ['sess_zl_p1'],
+        items: [
+          {
+            sessionId: 'sess_zl_p1',
+            uid: 'u_zl_p1',
+            jobId: 'CC_J1',
+            origin: 'recruiterInitiated',
+            unreadCount: 1,
+            name: 'Parity Cand',
+            jobTitle: '光学工程师',
+            resumeNumber: 'RN_P1',
+            resumeLanguage: '1',
+            lastSendTime: 0,
+            lastSenderType: 'CANDIDATE',
+            lastMessage: '已发送附件简历',
+            hasAttachmentCard: true,
+            candidateState: 'COMMUNICATING',
+            latestMessageId: 'msg_9001',
+            isNewOrChanged: true
+          }
+        ]
+      }
+    })
+    expect(projected.hasMore).toBe(true)
+    expect(projected.nextPageByOrigin).toEqual({ candidateInitiated: 3 })
+    expect(projected.newOrChangedSessionIds).toEqual(['sess_zl_p1'])
+    expect(projected.items[0]).toMatchObject({
+      uid: 'u_zl_p1',
+      candidateState: 'COMMUNICATING',
+      latestMessageId: 'msg_9001',
+      attachmentState: 'pending_download'
+    })
+    // Verify dsh-plugin projection retains all Track 1 parity metadata and item fields
+    const dshOut = projectRecruitingInboxOutput(
+      { ok: true, data: projected as unknown as Record<string, unknown> },
+      { platform: 'zhilian' }
+    ) as { data: Record<string, unknown> }
+    expect(dshOut.data.hasMore).toBe(true)
+    expect(dshOut.data.nextPageByOrigin).toEqual({ candidateInitiated: 3 })
+    expect(dshOut.data.newOrChangedSessionIds).toEqual(['sess_zl_p1'])
+    const first = (dshOut.data.items as Array<Record<string, unknown>>)[0]!
+    expect(first.candidateState).toBe('COMMUNICATING')
+    expect(first.latestMessageId).toBe('msg_9001')
+
+    // Track 1 CLI emits status='blocked' + exitCode=3 for OUTBOUND_RESERVE_BUDGET_REACHED -> must stay non-risk protective_cooldown
+    const blockedReserveSig = classifyPlatformSignal('liepin', 'OUTBOUND_RESERVE_BUDGET_REACHED', 3, {
+      ok: false,
+      status: 'blocked',
+      retryPolicy: 'retry-later',
+      error: {
+        code: 'OUTBOUND_RESERVE_BUDGET_REACHED',
+        message: '已达猎聘外发预留水位线（68/80）',
+        details: {
+          reason: 'outbound_reserve_1h',
+          platform: 'LIEPIN',
+          window: '1h',
+          reserveThreshold: 68,
+          hardLimit: 80,
+          reservedForInbox: 12,
+          isOutboundReserve: true,
+          notRiskBlocked: true
+        }
+      }
+    })
+    expect(blockedReserveSig.code).toBe('OUTBOUND_RESERVE_BUDGET_REACHED')
+    expect(blockedReserveSig.kind).toBe('business_error')
+    expect(blockedReserveSig.category).toBe('business_error')
+    expect(blockedReserveSig.isRiskBlocked).toBe(false)
+    expect(blockedReserveSig.isAuthLost).toBe(false)
+    expect(blockedReserveSig.chineseReason).toContain('非风控')
+
+    // Partial INBOX_INCOMPLETE (exitCode=2, status='partial') on BOSS & Zhilian MUST load saved items & succeed with complete:false!
+    const zlSavedFile = path.join(dir, 'zl-partial.json')
+    await fs.writeFile(
+      zlSavedFile,
+      JSON.stringify({
+        complete: false,
+        hasMore: true,
+        nextPageByOrigin: { candidateInitiated: 3 },
+        items: [{ sessionId: 's_zl_part', uid: 'u_zl_part', unreadCount: 1, origin: 'recruiterInitiated' }]
+      }),
+      'utf8'
+    )
+    const partialRunner = new NodeCliRunner({
+      recruitingSkillsPath: '/tmp/mock-skills',
+      hrWorkspace: dir,
+      executor: async ({ args }) => {
+        if (args[0]?.includes('recruit-boss')) {
+          const outIdx = args.indexOf('--out')
+          if (outIdx >= 0 && args[outIdx + 1]) {
+            await fs.mkdir(path.dirname(args[outIdx + 1]!), { recursive: true })
+            await fs.writeFile(
+              args[outIdx + 1]!,
+              JSON.stringify({
+                complete: false,
+                source: 'contact-origin-index',
+                unknownUnreadSessions: 12,
+                nativeUnreadFallbackReason: 'UNREAD_JOB_SCOPE_MISMATCH',
+                items: [{ sessionId: '777:0', uid: '777', friendSource: 0, origin: 'recruiterInitiated', unreadCount: null, lastMessage: '发送了附件简历' }]
+              }),
+              'utf8'
+            )
+          }
+          return {
+            exitCode: 2,
+            stdout: JSON.stringify({
+              ok: false,
+              status: 'partial',
+              data: { complete: false, unknownUnreadSessions: 12 },
+              error: { code: 'INBOX_INCOMPLETE', message: 'unknownUnreadSessions' }
+            }),
+            stderr: ''
+          }
+        }
+        return {
+          exitCode: 2,
+          stdout: JSON.stringify({
+            ok: false,
+            status: 'partial',
+            data: { saved: zlSavedFile, complete: false, hasMore: true, nextPageByOrigin: { candidateInitiated: 3 } },
+            error: { code: 'INBOX_INCOMPLETE', message: 'partial page cap' }
+          }),
+          stderr: ''
+        }
+      }
+    })
+    const bossPartRes = await partialRunner.channelInbox('boss', { incremental: true, workspaceDir: dir })
+    expect(bossPartRes.ok).toBe(true)
+    expect(bossPartRes.data?.partialInbox).toBe(true)
+    expect(bossPartRes.data?.complete).toBe(false)
+    expect(bossPartRes.data?.unknownUnreadSessions).toBe(12)
+    expect(Array.isArray(bossPartRes.data?.items) && bossPartRes.data.items.length).toBe(1)
+
+    const zlPartRes = await partialRunner.channelInbox('zhilian', { incremental: true, workspaceDir: dir })
+    expect(zlPartRes.ok).toBe(true)
+    expect(zlPartRes.data?.partialInbox).toBe(true)
+    expect(zlPartRes.data?.hasMore).toBe(true)
+    expect(zlPartRes.data?.nextPageByOrigin).toEqual({ candidateInitiated: 3 })
+    expect(Array.isArray(zlPartRes.data?.items) && zlPartRes.data.items.length).toBe(1)
+
+    // Schedule migration skips ended historical tasks while migrating active & paused recruiting tasks
+    const endedDoc = {
+      unit: 'global',
+      global: {},
+      tables: {
+        tasks: {
+          ended1: { status: 'ended', record: { id: 'ended1', title: '智联历史一次性任务', prompt: '@zhilian 补录' } },
+          active1: { status: 'active', record: { id: 'active1', title: '智联日间寻聘', prompt: '@zhilian 寻源' } }
+        }
+      }
+    }
+    const endedPlan = migrateScheduleDocument(endedDoc)
+    expect(endedPlan.migratedTaskIds).toEqual(['active1'])
+    expect(endedPlan.skippedTaskIds).toEqual(['ended1'])
+
+    // 0ms origin inference: when Zhilian conversations omit `origin`, greeted candidates in local SQLite become recruiterInitiated
+    const zlDir2 = path.join(dir, '招聘档案', 'zhilian')
+    await fs.mkdir(zlDir2, { recursive: true })
+    const db2 = new DatabaseSync(path.join(zlDir2, 'zhilian-ledger.sqlite'))
+    try {
+      db2.exec(`CREATE TABLE action_events (uid TEXT, action TEXT, status TEXT, recorded_at TEXT);`)
+      db2.prepare(`INSERT INTO action_events VALUES (?, ?, ?, ?)`).run('u_greeted_zl', 'greet', 'confirmed', '2026-12-17T10:00:00Z')
+    } finally {
+      db2.close()
+    }
+    const ledger2 = await inspectLocalCandidateLedger('zhilian', dir)
+    const { projected: inferredProj } = await projectCompactInboxOutputDetailed({
+      platform: 'zhilian',
+      workspaceDir: dir,
+      ledgerIndex: ledger2,
+      rawData: {
+        items: [
+          { uid: 'u_cold_zl', unreadCount: 1, lastMessage: '您好' },
+          { uid: 'u_greeted_zl', unreadCount: 1, lastMessage: '请问岗位薪资范围？' }
+        ]
+      }
+    })
+    expect(inferredProj.byOriginCounts).toEqual({ recruiterInitiated: 1, candidateInitiated: 0, unknown: 1 })
+    expect(inferredProj.items[0]?.uid).toBe('u_greeted_zl')
+    expect(inferredProj.items[0]?.origin).toBe('recruiterInitiated')
+  })
 })

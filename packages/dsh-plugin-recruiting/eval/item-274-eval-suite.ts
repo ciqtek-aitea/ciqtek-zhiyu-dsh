@@ -207,6 +207,12 @@ export async function runItem274GoldenEvalSuite(): Promise<Item274EvalSuiteRepor
           requestId: 'req_eval_accept',
           operation: 'accept-attachment'
         })
+        await writeJson(path.join(bossHexDir, 'req_eval_accept.receipt.json'), {
+          requestId: 'req_eval_accept',
+          operation: 'accept-attachment',
+          ok: false,
+          outcome: 'unknown'
+        })
         await watcher.scanPlatformFilesOnce()
         await new Promise((r) => setTimeout(r, 30))
         assert(alerts.length === 1, `expected 1 alert, got ${alerts.length}`)
