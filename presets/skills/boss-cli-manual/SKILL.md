@@ -17,9 +17,9 @@ description: BOSS直聘（boss）27 原生工具与 recruit-boss CLI 精确参�
 2. **定位职位与主画像**：
    - `recruit_channel_jobs({ platform: "boss" })` → 获取真实 `jobId`（`encryptJobId`）与 `jobPrompt`。
    - `recruit_job_prompt_get({ jobTitle: "<岗位名>", platform: "boss" })` → 获取统一主画像 + BOSS 极简检索词。
-3. **寻访与未读收件（严格单线先后推进，严禁并发）**：
-   - 主动寻访：先 `recruit_channel_recommend` 扫推荐牛人，按需 `recruit_channel_search` 关键词检索；续翻用 `resume: true` 或 `startPage`（从 `1` 起）。
-   - 收件跟进（每轮必做首步）：先调 `recruit_channel_inbox({ platform: "boss", mode: "reconcile" })` 清点全账号待收附件、待接受附件邀请（`pendingResumeAccept: true`）、其他在招岗待收附件（`otherJobPendingAttachments`：下载入台并 1 行告知 HR，不自动推知遇）与 72h 兜底名单，优先 `accept_attachment` → `download` 归档入校准台，再串行推进主动寻访（严禁与主动搜索并发调用）。
+3. **查真实搜索畅聊卡余量、寻访与未读收件（严格单线先后推进，严禁并发）**：
+   - **收件跟进（每轮必做首步）**：先调 `recruit_channel_inbox({ platform: "boss", mode: "reconcile" })` 全账号跨岗扫收件，清点待收附件、待接受附件邀请（`pendingResumeAccept: true`）、其他在招岗待收附件与 72h 兜底名单，优先 `accept_attachment` → `download` 归档入校准台；若返回 `crossJobBacklogNotice`（其他在招岗真实积压或已确认下线老岗 `offlineJobsBacklog.topUnaskedJobs`），必须在汇报末尾如实上呈 `@zp` 主动告知 HR 或一次性询问归档静音。
+   - **免费推荐优先 & 搜索畅聊卡零空转铁律**：优先调用 `recruit_channel_recommend` 挖免费推荐池；涉及搜索池前调 `recruit_channel_quota({ platform: "boss" })` 读取真实 `search-chat` 余量与 `bossSearchChatSummary`（绝不编造数字）。未获 HR 对话授权或余量为 `0` 时，调用 `recruit_channel_search` 会在 0 搜索页立即拦截（`BOSS_SEARCH_CHAT_CARDS_EMPTY` / `BOSS_PAID_SEARCH_APPROVAL_REQUIRED`）——0 张立即切免费推荐池；>0 张先挖免费推荐池并一次性如实汇报真实余额向 `@zp`/HR 请示授权（**严禁引导 HR 去点根本不存在的「BOSS 页签预算开关」**）。获 `@zp` 通过 `recruit_ops_control(configure_boss_paid_search)` 解锁后，进入 `user-target-unlimited` 模式（不设单轮卡数上限，仅受本轮打招呼目标、防封节拍与真实余量 > 0 硬约束，绝不触发现金充值）。
 4. **读完整在线简历全文 → 合适即打招呼再入「校准台」（不打招呼不进前台）**：
    - 列表卡片仅用于初筛与去重；初筛与打招呼前必须调 `recruit_channel_resume` 读取完整 `resumeText`（静默归档至人才库）。
    - 对照岗位 JD 确认合适后，当场调 `recruit_channel_greet(execute: true)` 打招呼（自动晋升进入前台校准台），并每 **3~5 位** 调用 `recruit_round_save_review`（仅防单次 JSON 输出截断，不限制本轮读取在线简历总数；逐字 `sourceQuote` + 缺失项进 `gaps`；**`attachment` 与 `pushState` 均省略，由宿主机自动从本地留痕库回填，切勿手写占位值**）；不合适的不打招呼、不进前台校准台。新岗未定稿时提醒首轮小批量（先打 5~10 个招呼）进台校准，不堆未打招呼噪声。
@@ -155,7 +155,7 @@ description: BOSS直聘（boss）27 原生工具与 recruit-boss CLI 精确参�
     ```
     - 简写同样支持：`recruit_channel_greet({ platform: "boss", execute: true, requestId: "...", securityId: "<securityId>", uid: "<纯数字 uid>", message: "<开场白>" })` 或 `input: { securityId, uid, message }`——宿主机自动与推荐/搜索持久化缓存合并补全 `candidate`（含数字 `uid`/`geekId`、`expectId`、`encryptJobId`、`geekSource`）、`source`、`jobName` 与 `template`；如需先只读在线预检可传 `preflight: true, execute: false`。
   - **搜索页打招呼（`source: "search"`，无 `template`！）**：
-    - `recruit_channel_greet({ platform: "boss", execute: true, requestId: "...", source: "search", candidate: { uid, securityId, encryptJobId, searchChatCardCostCount }, searchChatBudgetRemaining: 5 })`（搜索聊由平台处理，宿主机自动剥离 `template`/`message`）。
+    - `recruit_channel_greet({ platform: "boss", execute: true, requestId: "...", source: "search", candidate: { uid, securityId, encryptJobId, searchChatCardCostCount }, searchChatBudgetRemaining: "unlimited" })`（已获 HR 对话授权 `user-target-unlimited` 时可省略 `searchChatBudgetRemaining` 或传 `"unlimited"`，宿主机自动按账号策略注入且不设 10 张截断上限；搜索聊由平台处理，宿主机自动剥离 `template`/`message`，实时余量不足即 fail-closed 绝不现金充值）。
 - **标已读**（走官方合规 `handledEvidence` 路径，宿主机自动查询最新候选人来信 `mid` 并生成记录文件）：
   - `recruit_channel_mark_read({ platform: "boss", execute: true, uid: "<纯数字 uid>", reason: "已审阅候选人来信" })`。
 - **发消息 / 索要附件 / 接受附件邀请**（直接 1 次原生调用即可，`input` 必须是 JSON 对象或直接用顶层字段）：

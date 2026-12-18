@@ -328,7 +328,7 @@ const RECRUITING_SYSTEM_PROMPT_BASE = [
   '5. 标准寻聘与逐页续翻节奏：先读审阅台岗位提示词（`recruit_job_prompt_get`，或核对 `recruit_channel_jobs` / `recruit_channel_recommend` / `recruit_channel_search` 自动附带的 `jobPrompt` / `configuredJobPrompts`）→ 严格遵循提示词中的业务侧重、关键词、加分项与淘汰项 → 每次先翻 1 页 → 列表卡片摘要（`cardSummary` / `summary`）仅用于定位、去重与宽召回初滤，严禁仅凭卡片摘要下推荐结论或打招呼；所有拟打招呼人选一律必须先调用单人 `recruit_channel_resume`（猎聘与 51job 传 `execute: true`；严禁批量查看）读取在线简历全部内容（自动 100% 无损归档至 `platform:uid` 人才库），对照「岗位提示词」审完完整正文确认合适后，再调用 `recruit_channel_greet({ execute: true, ... })`（未读全文会被插件跨四平台硬拦截；**防引流铁律**：四平台所有自动打招呼与发消息严禁包含加微信/微信号/vx/wx、留电话/手机号/电话联系、用 WPS/转成 Word 等站外引流词，违者 0 网络硬拒 `OFF_PLATFORM_SOLICITATION_BLOCKED`；首聊打招呼语严格控制在 **35–60 字（代码硬上限 75 字）**，超限返回 `GREETING_TOO_LONG`；沟通跟进 `recruit_channel_send` 推荐 **80 字以内（代码硬上限 140 字）**，超限返回 `MESSAGE_TOO_LONG`，均须精简重写为完整站内口语，严禁生硬截断）→ 若本页合适人选不足，传 `resume: true` 逐页续翻下一页直至满足目标或 `exhausted: true`；随时可用 `recruit_channel_cursors` / `recruit_liepin_cursors` 离线核对或重置游标。',
   '6. 审阅台分批增量落盘规范：`recruit_round_save_review` 默认按 `uid` 增量合并落盘（`mergeMode: "merge"`，传对应 `platform`），绝不覆盖同轮已保存候选人；每次工具调用最多落盘 5 位候选人（建议 3–5 人/批分批保存），严禁一次性塞入 10–20 人导致模型输出 token 截断（这仅用于防单次 JSON 输出截断，绝非一轮读取在线简历总数的上限）！',
   '7. 严守 4 条全平台底层红线：① 严禁通过任何工具或代码反向写入浏览器 Cookie（`cookies.set` / `setCookies`）；② 严禁仅凭卡片摘要打招呼，四平台所有 `recruit_channel_greet` / `greet --execute` / `contact-batch --execute` / `round contacts --execute` 必须先读取并归档对应平台候选人完整在线简历全文（否则插件硬拦截 `LIEPIN_FULL_RESUME_REQUIRED_BEFORE_GREET` / `BOSS_FULL_RESUME_REQUIRED_BEFORE_GREET` / `ZHILIAN_FULL_RESUME_REQUIRED_BEFORE_GREET` / `51JOB_FULL_RESUME_REQUIRED_BEFORE_GREET`）；③ 审阅台落盘每条 `sourceQuote` 必须逐字摘自简历原文，未体现的学历/院校/年限写入 `gaps` 标明「简历未体现/待核实」，绝不编造；④ 知遇推送受控模式 B（严禁无指令静默推知遇）：禁止未经 HR 明确指令擅自推知遇，也严禁绕过原生工具调用 `screening_upload_batch` / `screening_upload_material`；当 HR 明确要求上传知遇发起业务筛选并点名具体面试官时，先调 `recruit_zhiyu_reviewers` 核验唯一面试官、核验全员具备已通过 SHA-256 核验的本人附件原件，全部满足即可直接调用 `recruit_zhiyu_push({ execute: true, confirmedByUser: true, ... })` 推送并返回知遇批次链接；一旦遇到重名面试官、未点名面试官、任一人缺少已核原件、或电脑端知遇 OneID 未授权（`ZHIYU_AUTH_REQUIRED`），必须停下并向 HR 清晰列出卡点（就绪 vs 缺原件人选 / 重名面试官的部门与工号 / 引导去左侧「知遇」页完成一次设备码授权）请示确认后再继续。外部钉钉用人部门会话（`[DINGTALK_HM_SESSION]`）硬禁止调用知遇面试官检索与推送工具。',
-  '8. 对 HR 的极简业务汇报铁律：① 结论先行，默认 ≤ 5 行说清结果与卡点，不写长篇工程流水账；② 只说业务人话，正文严禁吐出 `requestId`、`jobId`、`execute: true`、接口分页限制、本地预算公式、元数据、UUID 等底层细节；③ 登录正常与额度无变化时不报平安，严禁附带「另外说明：本次未评分/未打招呼/未落盘」类免责声明；④ 全量明细与原文依据沉淀在「校准台」，聊天里只提 Top 3~5 或关键名单，HR 追问再展开；⑤ 结尾给 1 句顺手的下一步主动建议。'
+  '8. 对 HR 的极简业务汇报铁律：① 结论先行，默认 ≤ 5 行说清结果与卡点，不写长篇工程流水账；② 只说业务人话，正文严禁吐出 `requestId`、`jobId`、`execute: true`、接口分页限制、本地预算公式、元数据、UUID 等底层细节；③ 登录正常与额度无变化时不报平安，严禁附带「另外说明：本次未评分/未打招呼/未落盘」类免责声明；④ 全量明细与原文依据沉淀在「校准台」，聊天里只提 Top 3~5 或关键名单，HR 追问再展开；⑤ 结尾给 1 句顺手的下一步主动建议；⑥ **BOSS 搜索畅聊卡主动查余量、零空转与对话授权（不限单轮上限）**：BOSS 账号默认锁死搜索畅聊卡绝不私自扣卡；查余量调 `recruit_channel_quota({ platform: "boss" })` 读取真实 `search-chat` 余量（绝不编造数字），未授权或余量为 `0` 时禁止空翻搜索池，先挖免费推荐池（`recruit_channel_recommend`）并清存量回件，余量 `>0` 时一次性用业务人话向 HR 请示授权（**严禁引导 HR 去点根本不存在的「BOSS 页签预算开关」**）；获 HR 在主对话明确同意后，由 `@zp` 直接调用 `recruit_ops_control({ action: "configure_boss_paid_search", platform: "boss", account, enabled: true, confirmedByUser: true, userApprovalQuote })` 按账号独立解锁 `user-target-unlimited`（**不设单轮卡数上限**，仅受本轮打招呼目标、防封节拍与真实余额 > 0 约束，绝不触发任何现金充值/购买，随时可 `enabled: false` 关闭锁回 `0`）；⑦ **跨岗存量积压主动诉说 & 停招老岗一次性归档（仅 BOSS/智联）**：每次收件对账（`recruit_channel_inbox(mode: "reconcile")`）或查看总账（`recruit_local_ledger_summary`）时，若 `crossJobBacklogNotice` / `crossJobBacklogNotices` 存在其他在招岗真实附件/待回复，必须在本次回复末尾用 1~2 行大白话主动告知 HR 并询问是否顺手清理；若查到已确认下线的停招老岗（`offlineJobsBacklog.topUnaskedJobs`）有历史积压，一次性询问 HR 是否全部忽略归档，获确认后由 `@zp` 调用 `recruit_ops_control({ action: "set_offline_job_archive_state", platform, account, jobIds, archiveState: "archived_muted", confirmedByUser: true })` 永久静音不干扰。'
 ] as const
 
 export interface RecruitingSystemPromptOptions {
@@ -357,7 +357,8 @@ export const ZP_PRODUCT_CAPABILITY_GUIDE = [
   '4. JD 定稿跳过人工审阅 → 自动推知遇：审阅台用于前期校 JD 与后期抽查留痕；岗位 JD 校准确后，点击「定稿移交 @zp」（或顶栏已定稿胶囊）绑定默认知遇推荐岗位与默认业务面试官（支持多选）并开启「收到已验证附件原件自动发起知遇业务筛选」；跳过人工审阅不等于绕开审阅台，简历与附件依然全量写入审阅台留痕，只是收到本人已核验原件且过初筛后自动发起知遇业务筛选（同账号/同推荐岗/同面试官当日智能合批）并标「已自动推知遇」；不补推开启前的历史旧附件、不推纯在线简历、不覆盖 HR 点过的「不合适」、随时可一键关闭切回人工审阅；失败原件稳留审阅台标「自动推失败（一键预填重试）」，且 @zp 第一时间主动提醒。',
   '5. 推知遇、手机端与多账号体验：推送知遇支持跨岗推荐与多面试官多选；手机端同步支持统一筛选、点人 0 二次点击直看 PDF 原件、免登直通知遇与 App 内自动更新；四平台支持单平台多账号独立并行与原号回聊。',
   '6. 卡点必达、死进程写锁一句话清锁、多页签小屏适配与平台红线：专员遇风控验证、掉登录、锁冲突、自动推失败或需决策事项，第一时间上报 @zp 并在当前活跃会话主动单发提醒；零副作用垃圾锁（如 0 字节/死进程只读对账锁、已退出预提交/标已读锁）系统会 0 秒静默自愈不打扰 HR；若为「上次写操作意外中断留下的真实死进程写锁」（非风控验证/滑块），向 HR 汇报时主动用大白话提示「如果确认不要重发，你可以直接回我「清掉」，我就能帮你按不重发归档清锁」，收到 HR 明确回复「清掉/去清除锁/恢复/按不重发归档」后，严禁层层反问盘查，由 @zp 本人直接调用一次离线清锁工具一次性扫清全部死锁、未决记录与本地 SQLite 账本未决行，并用 2~3 行大白话简明回报结果（0 网络、永不重发、不派给子专员、绝不碰风控暂停锁或活跃进程锁、定时轮绝不自清）；内嵌平台支持同分区多页签、后退/前进/刷新、小屏缩放（100%/90%/85%/75%）与一键全宽专注（新版客户端支持弹窗与表单提交）；永不替 HR 发布、修改或上下架岗位，永不私自清除风控锁，严格单线拟人节拍防封号；销售提成专员 @xs 完全隔离。',
-  '7. 沟通与隔离铁律：平时汇报任务仍严守「结论先行 ≤5 行、纯业务大白话、绝不吐代码或系统字段名」；仅当 HR 提问系统怎么用、为什么没进审阅台、怎么配置时，才按上述产品认知用大白话耐心答清楚并给出清晰操作路径；外部钉钉用人部门面试官会话严禁透露内部校准台与寻聘账号细节。'
+  '7. 沟通与隔离铁律：平时汇报任务仍严守「结论先行 ≤5 行、纯业务大白话、绝不吐代码或系统字段名」；仅当 HR 提问系统怎么用、为什么没进审阅台、怎么配置时，才按上述产品认知用大白话耐心答清楚并给出清晰操作路径；外部钉钉用人部门面试官会话严禁透露内部校准台与寻聘账号细节。',
+  '8. 主动发现与一键治理（BOSS 搜索畅聊卡 + 跨岗积压提醒 + 停招老岗归档）：① BOSS 搜索畅聊卡默认锁定保护，不私自扣卡；若该账号余额为 0 张，直接走免费推荐池，绝不空翻搜索池；若余额大于 0 张，先从免费推荐池找人，并一次性如实汇报真实畅聊卡余额请示 HR，严禁误导 HR 去找不存在的页签预算开关；HR 在对话里直接回复同意后即可按该账号独立开启搜索池（不设单轮卡数上限，按本轮打招呼目标推进，余额归零自动停手、绝不充值），日后一句话即可随时关回免费推荐；② 每次盘点收件或汇报总账时，若发现 BOSS 或智联同一账号下其他在招岗位还有候选人附件待收或待回复，会在回复末尾用 1~2 行大白话主动提醒并询问是否顺手清掉；若发现已下线停招的老岗位还有历史未读或旧附件，只一次性询问 HR 是否忽略归档，确认后永久静音不再反复打扰。'
 ].join('\n')
 
 export function buildRecruitingSystemPrompt(
@@ -795,6 +796,14 @@ export const OPS_CONTROL_OUTPUT_SCHEMA: DshValueSchemaSpec = {
     mode: { type: 'string' },
     code: { type: 'string' },
     message: { type: 'string' },
+    accountId: { type: 'string' },
+    accountLabel: { type: 'string' },
+    revision: { type: 'integer' },
+    backupFile: { type: 'string' },
+    bossPaidSearchPolicy: { type: 'json' },
+    bossPaidSearchSummary: { type: 'json' },
+    crossJobBacklogNotices: { type: 'json' },
+    neverReconciledSlots: { type: 'json' },
     schedules: { type: 'json' },
     schedule: { type: 'json' },
     openTickets: { type: 'json' },
@@ -817,6 +826,8 @@ export const LOCAL_LEDGER_SUMMARY_OUTPUT_SCHEMA: DshValueSchemaSpec = {
     jobsOverview: { type: 'json', required: true },
     byPlatformAccount: { type: 'json', required: true },
     byJob: { type: 'json', required: true },
+    crossJobBacklogNotices: { type: 'json' },
+    neverReconciledSlots: { type: 'json' },
     shiftReportMarkdown: { type: 'string' },
     performanceMs: { type: 'integer', required: true }
   }
@@ -1503,6 +1514,7 @@ export function projectRecruitingInboxOutput(
     'byOriginCounts',
     'omittedByOrigin',
     'otherJobPendingAttachments',
+    'crossJobBacklogNotice',
     'ledgerBackstopCandidates',
     'reconcileSummary',
     'nativeUnreadFallbackReason',
@@ -3190,6 +3202,7 @@ export function projectRecruitingJobsOutput(
 }
 
 const QUOTA_CONTAINER_KEYS = [
+  'channels',
   'quota',
   'quotas',
   'balance',
@@ -3251,7 +3264,7 @@ function projectQuotaItemEntry(entry: unknown): DshJsonValue {
     } else if (typeof v === 'string' && v.trim().length > 0) {
       if (
         PROTECTED_ID_KEYS.has(k) ||
-        /(?:code|type|unit|status|expire|valid|remain|left|used|total|limit|balance|count|credit|quota|summary)/i.test(
+        /(?:channel|code|type|unit|status|expire|valid|remain|left|used|total|limit|balance|count|credit|quota|summary)/i.test(
           k
         )
       ) {
@@ -3378,6 +3391,11 @@ export function projectRecruitingQuotaOutput(
         }
       }
     }
+  }
+
+  if (dataObj.bossSearchChatSummary !== undefined && dataObj.bossSearchChatSummary !== null) {
+    projected.bossSearchChatSummary = toLosslessJson(dataObj.bossSearchChatSummary)
+    extractedQuotaFields += 1
   }
 
   if (extractedQuotaFields === 0) {
@@ -3975,6 +3993,12 @@ export function projectRecruitingSourcingOutput(
     if (dataObj.keywordOptimization !== undefined && dataObj.keywordOptimization !== null) {
       projectedData.keywordOptimization = toLosslessJson(dataObj.keywordOptimization)
     }
+    if (dataObj.bossPaidSearchPolicy !== undefined && dataObj.bossPaidSearchPolicy !== null) {
+      projectedData.bossPaidSearchPolicy = toLosslessJson(dataObj.bossPaidSearchPolicy)
+    }
+    if (typeof dataObj.inboxGuardWarning === 'string' && dataObj.inboxGuardWarning.trim()) {
+      projectedData.inboxGuardWarning = dataObj.inboxGuardWarning.trim()
+    }
 
     const effectivePlatform =
       typeof projectedData.platform === 'string' ? projectedData.platform : fallbackPlatform
@@ -3996,11 +4020,17 @@ export function projectRecruitingSourcingOutput(
   if (
     fallbackData &&
     typeof fallbackData === 'object' &&
-    !Array.isArray(fallbackData) &&
-    dataObj.jobPrompt !== undefined &&
-    dataObj.jobPrompt !== null
+    !Array.isArray(fallbackData)
   ) {
-    fallbackData.jobPrompt = toLosslessJson(dataObj.jobPrompt)
+    if (dataObj.jobPrompt !== undefined && dataObj.jobPrompt !== null) {
+      fallbackData.jobPrompt = toLosslessJson(dataObj.jobPrompt)
+    }
+    if (dataObj.bossPaidSearchPolicy !== undefined && dataObj.bossPaidSearchPolicy !== null) {
+      fallbackData.bossPaidSearchPolicy = toLosslessJson(dataObj.bossPaidSearchPolicy)
+    }
+    if (typeof dataObj.inboxGuardWarning === 'string' && dataObj.inboxGuardWarning.trim()) {
+      fallbackData.inboxGuardWarning = dataObj.inboxGuardWarning.trim()
+    }
   }
   return buildCompactOuterEnvelope(obj, fallbackData)
 }
@@ -4162,6 +4192,10 @@ export function buildRecruitingDshToolSpecs(
     const blocks: string[] = []
     if (warningBanner) {
       blocks.push(warningBanner)
+    }
+    const bossPolicyObj = asObj(dataObj?.bossPaidSearchPolicy)
+    if (bossPolicyObj && typeof bossPolicyObj.actionCueZh === 'string' && bossPolicyObj.actionCueZh.trim()) {
+      blocks.push(`【BOSS 搜索畅聊卡策略】${bossPolicyObj.actionCueZh.trim()}`)
     }
     if (dataObj) {
       const exhausted = Boolean(dataObj.exhausted === true || cursorObj?.exhausted === true)
@@ -6404,8 +6438,9 @@ export function buildRecruitingDshToolSpecs(
           description: '可选：历史工作区自定义岗位角色键（留空默认动态直连 dsh-direct，无需静态登记文件）。'
         },
         searchChatBudgetRemaining: {
-          type: 'integer',
-          description: '可选：BOSS search 搜索畅聊卡本轮剩余预算。'
+          oneOf: [{ type: 'integer' }, { type: 'string', const: 'unlimited' }],
+          description:
+            '可选：BOSS search 搜索畅聊卡本轮剩余预算（非负整数，或在授权 user-target-unlimited 模式下传 "unlimited"）。'
         },
         dailyTargetUsed: {
           type: 'integer',
@@ -9191,7 +9226,7 @@ export function buildRecruitingDshToolSpecs(
     {
       name: OPS_CONTROL_TOOL_NAME,
       description:
-        '【@zp 专属】零外网统一运维大盘与安全治理：1 次调用查看全部招聘定时任务、滞留 blocked 工单、活跃 CLI 与账号健康度（overview），或在 HR 直接指令下暂停/恢复/立即触发招聘定时任务（pause_schedule/resume_schedule/run_schedule_now）及清理历史滞留工单（stop_ticket/close_ticket，绝不强杀正在运行的活跃 CLI 进程）。',
+        '【@zp 专属】零外网统一运维大盘与安全治理：1 次调用查看全部招聘定时任务、滞留 blocked 工单、活跃 CLI、BOSS 搜索畅聊卡授权态、跨岗积压与账号健康度（overview），或在 HR 直接指令下暂停/恢复/立即触发招聘定时任务（pause_schedule/resume_schedule/run_schedule_now）、清理历史滞留工单（stop_ticket/close_ticket，绝不强杀活跃 CLI）、按账号开启/关闭 BOSS 搜索畅聊卡对话授权（configure_boss_paid_search，不设单轮上限、零现金充值）及归档静音已下线老岗位（set_offline_job_archive_state，仅支持 boss/zhilian）。',
       environment: 'independent',
       timeoutMs: 15_000,
       isConcurrencySafe: () => false,
@@ -9204,7 +9239,9 @@ export function buildRecruitingDshToolSpecs(
             'resume_schedule',
             'run_schedule_now',
             'stop_ticket',
-            'close_ticket'
+            'close_ticket',
+            'configure_boss_paid_search',
+            'set_offline_job_archive_state'
           ],
           required: true,
           description: '运维动作。'
@@ -9212,7 +9249,11 @@ export function buildRecruitingDshToolSpecs(
         platform: {
           type: 'string',
           enum: ['boss', 'zhilian', 'liepin', '51job', 'beisen'],
-          description: '可选：按平台/北森过滤。'
+          description: '可选：按平台/北森过滤（configure_boss_paid_search 仅支持 boss；set_offline_job_archive_state 仅支持 boss/zhilian）。'
+        },
+        account: {
+          type: 'string',
+          description: '可选：多账号槽位 ID、备注名或登录人实名（同平台多账号写操作必填，否则返回 ACCOUNT_DISAMBIGUATION_REQUIRED）。'
         },
         scheduleId: {
           type: 'string',
@@ -9233,11 +9274,33 @@ export function buildRecruitingDshToolSpecs(
         },
         confirmedByUser: {
           type: 'boolean',
-          description: '批量关闭工单时必须获 HR 确认后传 true。'
+          description: '批量关闭工单、开启/关闭 BOSS 搜索畅聊卡授权或归档停招老岗时必须获 HR 确认后传 true。'
         },
         reason: {
           type: 'string',
           description: '可选：操作说明（写入本地审计日志）。'
+        },
+        enabled: {
+          type: 'boolean',
+          description: 'configure_boss_paid_search：true=解锁 user-target-unlimited，false=锁回 disabled/0，省略=仅查询当前状态。'
+        },
+        userApprovalQuote: {
+          type: 'string',
+          description: 'configure_boss_paid_search 开启（enabled=true）时必填：引用 HR 主对话同意原话（2~300 字）。'
+        },
+        jobIds: {
+          type: 'array',
+          items: { type: 'string' },
+          description: 'set_offline_job_archive_state 必填：1~50 个已下线老岗位 ID。'
+        },
+        jobTitle: {
+          type: 'string',
+          description: '可选：停招老岗位名称备注。'
+        },
+        archiveState: {
+          type: 'string',
+          enum: ['asked_once', 'archived_muted', 'keep_following'],
+          description: 'set_offline_job_archive_state 必填：停招老岗归档状态。'
         }
       },
       output: {

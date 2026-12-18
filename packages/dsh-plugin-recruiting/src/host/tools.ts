@@ -1,4 +1,5 @@
 import { AsyncLocalStorage } from 'node:async_hooks'
+import fs from 'node:fs/promises'
 import path from 'node:path'
 import { z } from 'zod'
 import {
@@ -24,11 +25,15 @@ export { channelAcceptAttachmentInputSchema } from '../shared/schemas.js'
 import {
   DEFAULT_LIEPIN_ONLINE_EXPORT_FORMAT,
   type AutoPushAttemptResult,
+  type BossPaidSearchPolicyInfo,
+  type BossSearchChatSummary,
   type CandidateDecision,
   type CandidateFollowUpHandle,
   type ChannelAccountSlotStatusView,
+  type CrossJobBacklogNotice,
   type JobPromptRecord,
   type LiepinOnlineExportFormat,
+  type NeverReconciledSlotSummary,
   type PlatformId,
   type ReviewCandidate,
   type ReviewRoundFile,
@@ -86,6 +91,8 @@ import { AutoZhiyuPushService } from './services/auto-zhiyu-push-service.js'
 import { CaptureBatchStore } from './services/capture-batch-store.js'
 import {
   computeSlotAiReadiness,
+  extractBossQuotaChannels,
+  type BossWorkspacePaidSearchInspection,
   type ChannelSessionCoordinator
 } from './services/channel-coordinator.js'
 import {
@@ -96,6 +103,7 @@ import {
 import { InboxReconcileStore } from './services/inbox-reconcile-store.js'
 import {
   analyzeHistoryMessagesForReconcile,
+  computeCrossJobBacklogNotice,
   runUnifiedInboxReconcile
 } from './services/inbox-reconciler.js'
 import type { ConfigStore } from './services/config-store.js'
@@ -828,7 +836,9 @@ export const channelControlledChatWriteInputSchema = z.object({
       '可选：首聊打招呼话术（严格控制在 35–60 字、代码硬上限 75 字，1~2 句自然口语点出 1 个最核心匹配亮点 + 礼貌邀聊/索要简历附件；超限返回 GREETING_TOO_LONG 需精简重写为完整句子，严禁生硬截断）。'
     ),
   text: z.string().trim().min(1).optional(),
-  searchChatBudgetRemaining: z.number().int().min(0).max(100000).optional(),
+  searchChatBudgetRemaining: z
+    .union([z.number().int().min(0).max(100000), z.literal('unlimited')])
+    .optional(),
   dailyTargetUsed: z.number().int().min(1).max(100000).optional(),
   messageIds: z.array(z.union([z.string(), z.number()]).transform((v) => String(v).trim())).optional(),
   reason: z.string().trim().min(1).optional(),
@@ -974,15 +984,23 @@ export const opsControlInputSchema = z.object({
     'resume_schedule',
     'run_schedule_now',
     'stop_ticket',
-    'close_ticket'
+    'close_ticket',
+    'configure_boss_paid_search',
+    'set_offline_job_archive_state'
   ]),
   platform: z.enum(['boss', 'zhilian', 'liepin', '51job', 'beisen']).optional(),
+  account: optionalAccountField,
   scheduleId: z.string().trim().min(1).max(160).optional(),
   ticketIds: z.array(z.string().trim().min(1).max(120)).max(20).optional(),
   staleBlockedOnly: z.boolean().optional(),
   minAgeMinutes: z.number().int().min(1).max(10_080).optional(),
   confirmedByUser: z.boolean().optional(),
-  reason: z.string().trim().max(200).optional()
+  reason: z.string().trim().max(200).optional(),
+  enabled: z.boolean().optional(),
+  userApprovalQuote: z.string().trim().min(2).max(300).optional(),
+  jobIds: z.array(z.string().trim().min(1).max(160)).min(1).max(50).optional(),
+  jobTitle: z.string().trim().min(1).max(120).optional(),
+  archiveState: z.enum(['asked_once', 'archived_muted', 'keep_following']).optional()
 })
 
 export const localLedgerSummaryInputSchema = z.object({
@@ -2212,14 +2230,109 @@ export function createRecruitingToolRegistry(
   >()
   const lastAttachmentCheckedBySlot = new Map<string, Map<string, number>>()
 
-  const evaluateInboxBeforeSourcingGuard = (
+  const BOSS_QUOTA_CACHE_FRESH_MS = 10 * 60_000
+  const FORBIDDEN_BOSS_UI_MYTH = 'BOSS 页签预算开关不存在，严禁引导 HR 去点击'
+
+  const buildBossPaidSearchPolicyInfo = (params: {
+    accountId: string
+    accountLabel: string
+    inspection: BossWorkspacePaidSearchInspection
+    searchChatCardsRemaining: number | null
+    communicationRemaining: number | null
+    balanceStatus: 'verified' | 'unavailable'
+    balanceVerifiedAt: string | null
+    errorCodeHint?: string | null
+  }): BossPaidSearchPolicyInfo => {
+    const {
+      accountId,
+      accountLabel,
+      inspection,
+      searchChatCardsRemaining,
+      communicationRemaining,
+      balanceStatus,
+      balanceVerifiedAt,
+      errorCodeHint
+    } = params
+    const isZeroCards =
+      errorCodeHint === 'QUOTA_EXHAUSTED' ||
+      errorCodeHint === 'BOSS_SEARCH_CHAT_CARDS_EMPTY' ||
+      (balanceStatus === 'verified' && searchChatCardsRemaining === 0)
+    const isInsufficient = errorCodeHint === 'QUOTA_INSUFFICIENT_FOR_CANDIDATE'
+
+    let actionCueZh: string
+    if (isZeroCards) {
+      actionCueZh =
+        '当前 BOSS 账号搜索畅聊卡余额为 0 张，搜索池无法打招呼，禁止继续翻搜索页。请立即改挖免费推荐池（recruit_channel_recommend）并清理存量回件，严禁引导 HR 去点不存在的「BOSS 页签预算开关」。'
+    } else if (isInsufficient) {
+      actionCueZh =
+        balanceStatus === 'verified' && searchChatCardsRemaining !== null
+          ? `当前 BOSS 账号搜索畅聊卡余量不足以支付该候选人单次报价（剩余 ${searchChatCardsRemaining} 张，绝不触发现金充值）。请跳过该候选人或改挖免费推荐池（recruit_channel_recommend），严禁引导 HR 去点不存在的「BOSS 页签预算开关」。`
+          : '当前 BOSS 账号搜索畅聊卡余量不足以支付该候选人单次报价（绝不触发现金充值）。请跳过该候选人或改挖免费推荐池（recruit_channel_recommend），严禁引导 HR 去点不存在的「BOSS 页签预算开关」。'
+    } else if (!inspection.authorized) {
+      actionCueZh =
+        balanceStatus === 'verified' && searchChatCardsRemaining !== null
+          ? `当前 BOSS 账号尚未授权消耗搜索畅聊卡（实查剩余 ${searchChatCardsRemaining} 张）。未获授权前禁止继续翻搜索池或读搜索简历，请立即先挖免费推荐池（recruit_channel_recommend）并清理存量回件，并在汇报中向 HR 一次性请示授权（严禁引导 HR 去点不存在的「BOSS 页签预算开关」）。`
+          : '当前 BOSS 账号尚未授权消耗搜索畅聊卡（畅聊卡实时余量暂未查到，严禁编造余额数字）。未获授权前禁止继续翻搜索池或读搜索简历，请立即先挖免费推荐池（recruit_channel_recommend）并清理存量回件，并在汇报中向 HR 一次性请示授权（严禁引导 HR 去点不存在的「BOSS 页签预算开关」）。'
+    } else {
+      actionCueZh =
+        balanceStatus === 'verified' && searchChatCardsRemaining !== null
+          ? `当前 BOSS 账号已开启搜索畅聊卡对话授权（不设单轮卡数上限，实查剩余 ${searchChatCardsRemaining} 张，仅受本轮打招呼目标与真实余量 > 0 约束，绝不触发现金充值）。`
+          : '当前 BOSS 账号已开启搜索畅聊卡对话授权（不设单轮卡数上限，仅受本轮打招呼目标与真实余量 > 0 约束，绝不触发现金充值）。'
+    }
+
+    return {
+      authorized: inspection.authorized,
+      policyMode: inspection.policyMode,
+      accountId,
+      accountLabel,
+      searchChatCardsRemaining: balanceStatus === 'verified' ? searchChatCardsRemaining : null,
+      communicationRemaining,
+      balanceStatus,
+      balanceVerifiedAt: balanceStatus === 'verified' ? balanceVerifiedAt : null,
+      recommendedFallbackTool: 'recruit_channel_recommend',
+      forbiddenUiMyth: FORBIDDEN_BOSS_UI_MYTH,
+      unlockInstruction: `获 HR 主对话明确同意后，由 @zp 调用 recruit_ops_control(action: 'configure_boss_paid_search', platform: 'boss', account: '${accountId}', enabled: true, confirmedByUser: true, userApprovalQuote: '<HR原话>')`,
+      actionCueZh
+    }
+  }
+
+  const recordGovernanceAuditSafe = async (entry: {
+    action: 'boss_paid_search_configured' | 'offline_job_archive_updated'
+    targetId: string
+    platform: PlatformId | null
+    reason: string
+    ok: boolean
+    error?: string
+  }): Promise<void> => {
+    if (roundHygieneSupervisor) {
+      await roundHygieneSupervisor.recordGovernanceAudit({
+        ...entry,
+        botHandle: 'zp'
+      })
+      return
+    }
+    const auditPath = path.join(configStore.getWorkbenchDir(), 'rounds', 'hygiene-audit.jsonl')
+    try {
+      await fs.mkdir(path.dirname(auditPath), { recursive: true, mode: 0o700 })
+      const line = `${JSON.stringify({
+        at: new Date().toISOString(),
+        botHandle: 'zp',
+        ...entry
+      })}\n`
+      await fs.appendFile(auditPath, line, { encoding: 'utf8', mode: 0o600 })
+    } catch {
+      // Non-fatal local audit failure
+    }
+  }
+
+  const evaluateInboxBeforeSourcingGuard = async (
     platform: PlatformId,
     accountId: string
-  ): {
+  ): Promise<{
     blocked: boolean
     blockedResult?: CliExecutionResult<Record<string, unknown>>
     warning?: string
-  } => {
+  }> => {
     const ambient = ambientInvokeToolOptions.getStore()
     const sessionId = ambient?.sessionId ?? 'default'
     if (roundProgressTracker.isInboxReconcileFresh(platform, accountId, sessionId)) {
@@ -2260,6 +2373,16 @@ export function createRecruitingToolRegistry(
             chineseReason: msg
           },
           durationMs: 0
+        }
+      }
+    }
+    if (platform === 'boss' || platform === 'zhilian') {
+      const slotMeta = await inboxReconcileStore.getSlotMeta(platform, accountId).catch(() => null)
+      if (!slotMeta || slotMeta.lastReconcileAtMs === null) {
+        return {
+          blocked: false,
+          warning:
+            '提示：该账号从未执行过收件与附件对账（存在漏看跨岗候选人附件/回复风险），强烈建议先调用 recruit_channel_inbox({ platform, mode: "reconcile" }) 再推进新寻源。'
         }
       }
     }
@@ -3540,6 +3663,37 @@ export function createRecruitingToolRegistry(
       )
       if (result.ok) {
         coordinator.recordQuotaSummary(resolved.slotKey, result)
+        if (input.platform === 'boss' && result.data) {
+          const updatedSummary = coordinator.getStatus(resolved.slotKey).quotaSummary
+          const channels = extractBossQuotaChannels(result.data)
+          const commRem = updatedSummary?.communicationRemaining ?? channels.communicationRemaining
+          const searchRem = updatedSummary?.searchChatRemaining ?? channels.searchChatRemaining
+          const policyCheck = await coordinator.inspectBossSlotPaidSearchPolicy(resolved.slotKey)
+          const accountLabel = resolved.accountName || resolved.label
+          const bossSearchChatSummary: BossSearchChatSummary = {
+            accountId: resolved.accountId,
+            accountLabel,
+            communicationRemaining: commRem,
+            searchChatCardsRemaining: searchRem,
+            authorized: policyCheck.authorized,
+            policyMode: policyCheck.policyMode,
+            summaryZh:
+              typeof searchRem === 'number'
+                ? `沟通余 ${commRem ?? '-'} / 搜索畅聊卡 ${searchRem} 张（搜索池付费授权：${policyCheck.authorized ? (policyCheck.policyMode === 'user-target-unlimited' ? '已授权不限单轮上限' : `已授权单轮上限 ${policyCheck.paidSearchMaxCardsPerRound} 张`) : '默认锁定'}）`
+                : `沟通余 ${commRem ?? '-'} / 搜索畅聊卡余量暂不可读（搜索池付费授权：${policyCheck.authorized ? '已授权' : '默认锁定'}）`
+          }
+          const baseObj = asPlainObject(result.data) ?? {}
+          return formatAccountCliToolResult(
+            {
+              ...result,
+              data: {
+                ...baseObj,
+                bossSearchChatSummary
+              }
+            },
+            resolved
+          )
+        }
       }
       return formatAccountCliToolResult(result, resolved)
     }
@@ -3561,7 +3715,7 @@ export function createRecruitingToolRegistry(
         jobTitle: extractJobTitleHint(input.extraInput),
         isWriteAction: false
       })
-      const inboxGuard = evaluateInboxBeforeSourcingGuard(input.platform, resolved.accountId)
+      const inboxGuard = await evaluateInboxBeforeSourcingGuard(input.platform, resolved.accountId)
       if (inboxGuard.blocked && inboxGuard.blockedResult) {
         return formatAccountCliToolResult(inboxGuard.blockedResult, resolved)
       }
@@ -3683,11 +3837,156 @@ export function createRecruitingToolRegistry(
       const inboxGuard =
         input.schemaOnly === true
           ? { blocked: false }
-          : evaluateInboxBeforeSourcingGuard(input.platform, resolved.accountId)
+          : await evaluateInboxBeforeSourcingGuard(input.platform, resolved.accountId)
       if (inboxGuard.blocked && inboxGuard.blockedResult) {
         return formatAccountCliToolResult(inboxGuard.blockedResult, resolved)
       }
       const displayLabel = resolved.accountName || resolved.label
+
+      // Item #430 Pillar 1: Zero-waste BOSS search guard (0 search pages when unauthorized or 0 cards)
+      if (input.platform === 'boss' && input.schemaOnly !== true) {
+        const policyCheck = await coordinator.inspectBossSlotPaidSearchPolicy(
+          resolved.slotKey,
+          undefined,
+          input.jobId
+        )
+        const cachedQuota = coordinator.getStatus(resolved.slotKey).quotaSummary
+        const checkedMs = cachedQuota?.checkedAt ? Date.parse(cachedQuota.checkedAt) : Number.NaN
+        const hasFreshVerifiedBalance = Boolean(
+          cachedQuota &&
+            Number.isFinite(checkedMs) &&
+            Date.now() - checkedMs <= BOSS_QUOTA_CACHE_FRESH_MS &&
+            typeof cachedQuota.searchChatRemaining === 'number'
+        )
+
+        if (policyCheck.authorized) {
+          if (hasFreshVerifiedBalance && cachedQuota!.searchChatRemaining === 0) {
+            const bossPaidSearchPolicy = buildBossPaidSearchPolicyInfo({
+              accountId: resolved.accountId,
+              accountLabel: displayLabel,
+              inspection: policyCheck,
+              searchChatCardsRemaining: 0,
+              communicationRemaining: cachedQuota?.communicationRemaining ?? null,
+              balanceStatus: 'verified',
+              balanceVerifiedAt: cachedQuota!.checkedAt,
+              errorCodeHint: 'BOSS_SEARCH_CHAT_CARDS_EMPTY'
+            })
+            const blockedResult: CliExecutionResult<Record<string, unknown>> = {
+              ok: false,
+              exitCode: 1,
+              category: 'business_error',
+              data: {
+                platform: 'boss',
+                accountId: resolved.accountId,
+                code: 'BOSS_SEARCH_CHAT_CARDS_EMPTY',
+                recommendedFallbackTool: 'recruit_channel_recommend',
+                bossPaidSearchPolicy,
+                actionCueZh: bossPaidSearchPolicy.actionCueZh
+              },
+              errorCode: 'BOSS_SEARCH_CHAT_CARDS_EMPTY',
+              errorMessage: bossPaidSearchPolicy.actionCueZh,
+              rawStdout: '',
+              rawStderr: bossPaidSearchPolicy.actionCueZh,
+              signal: {
+                exitCode: 1,
+                category: 'business_error',
+                kind: 'business_error',
+                isRiskBlocked: false,
+                isAuthLost: false,
+                retryable: false,
+                code: 'BOSS_SEARCH_CHAT_CARDS_EMPTY',
+                chineseReason: bossPaidSearchPolicy.actionCueZh
+              },
+              durationMs: 0
+            }
+            return formatAccountCliToolResult(blockedResult, resolved)
+          }
+        } else {
+          let searchChatCardsRemaining: number | null = null
+          let communicationRemaining: number | null = cachedQuota?.communicationRemaining ?? null
+          let balanceStatus: 'verified' | 'unavailable' = 'unavailable'
+          let balanceVerifiedAt: string | null = null
+
+          if (hasFreshVerifiedBalance) {
+            searchChatCardsRemaining = cachedQuota!.searchChatRemaining ?? null
+            communicationRemaining = cachedQuota!.communicationRemaining ?? null
+            balanceStatus = 'verified'
+            balanceVerifiedAt = cachedQuota!.checkedAt
+          } else {
+            try {
+              const { result: quotaRes } = await runForResolvedAccount(
+                'recruit_channel_quota',
+                { platform: 'boss', account: resolved.accountId },
+                resolved,
+                () => cliRunner.channelQuota('boss', {})
+              )
+              if (quotaRes.ok && quotaRes.data) {
+                coordinator.recordQuotaSummary(resolved.slotKey, quotaRes)
+                const refreshed = coordinator.getStatus(resolved.slotKey).quotaSummary
+                const extracted = extractBossQuotaChannels(quotaRes.data)
+                const resolvedSearch =
+                  refreshed?.searchChatRemaining ?? extracted.searchChatRemaining
+                const resolvedComm =
+                  refreshed?.communicationRemaining ?? extracted.communicationRemaining
+                communicationRemaining = resolvedComm
+                if (typeof resolvedSearch === 'number') {
+                  searchChatCardsRemaining = resolvedSearch
+                  balanceStatus = 'verified'
+                  balanceVerifiedAt = refreshed?.checkedAt ?? new Date().toISOString()
+                }
+              }
+            } catch {
+              // Fail-closed without fabricating balance numbers
+              balanceStatus = 'unavailable'
+              searchChatCardsRemaining = null
+            }
+          }
+
+          const isZeroCards = balanceStatus === 'verified' && searchChatCardsRemaining === 0
+          const errorCode = isZeroCards
+            ? 'BOSS_SEARCH_CHAT_CARDS_EMPTY'
+            : 'BOSS_PAID_SEARCH_APPROVAL_REQUIRED'
+          const bossPaidSearchPolicy = buildBossPaidSearchPolicyInfo({
+            accountId: resolved.accountId,
+            accountLabel: displayLabel,
+            inspection: policyCheck,
+            searchChatCardsRemaining,
+            communicationRemaining,
+            balanceStatus,
+            balanceVerifiedAt,
+            errorCodeHint: errorCode
+          })
+          const blockedResult: CliExecutionResult<Record<string, unknown>> = {
+            ok: false,
+            exitCode: 1,
+            category: 'business_error',
+            data: {
+              platform: 'boss',
+              accountId: resolved.accountId,
+              code: errorCode,
+              recommendedFallbackTool: 'recruit_channel_recommend',
+              bossPaidSearchPolicy,
+              actionCueZh: bossPaidSearchPolicy.actionCueZh
+            },
+            errorCode,
+            errorMessage: bossPaidSearchPolicy.actionCueZh,
+            rawStdout: '',
+            rawStderr: bossPaidSearchPolicy.actionCueZh,
+            signal: {
+              exitCode: 1,
+              category: 'business_error',
+              kind: 'business_error',
+              isRiskBlocked: false,
+              isAuthLost: false,
+              retryable: false,
+              code: errorCode,
+              chineseReason: bossPaidSearchPolicy.actionCueZh
+            },
+            durationMs: 0
+          }
+          return formatAccountCliToolResult(blockedResult, resolved)
+        }
+      }
       const activity =
         input.schemaOnly === true
           ? undefined
@@ -4271,11 +4570,13 @@ export function createRecruitingToolRegistry(
             runUnifiedInboxReconcile({
               platform: input.platform,
               accountId: resolved.accountId,
+              accountLabel: displayLabel,
               workspaceDir: resolved.slot.workspaceDir,
               stateDir,
               cliRunner,
               talentPoolStore: effectiveTalentPoolStore,
               reconcileStore: inboxReconcileStore,
+              jobPromptStore,
               mode: input.mode,
               tab: input.tab,
               tag: input.tag,
@@ -5364,7 +5665,7 @@ export function createRecruitingToolRegistry(
       // Guardrail C hard gate: when execute === true, EVERY target candidate MUST have a verified full online resume archived!
       const greetInboxGuard =
         input.execute === true
-          ? evaluateInboxBeforeSourcingGuard(input.platform, resolved.accountId)
+          ? await evaluateInboxBeforeSourcingGuard(input.platform, resolved.accountId)
           : { blocked: false }
       if (greetInboxGuard.blocked && greetInboxGuard.blockedResult) {
         return formatAccountCliToolResult(greetInboxGuard.blockedResult, resolved)
@@ -5621,10 +5922,54 @@ export function createRecruitingToolRegistry(
               }
         return formatAccountCliToolResult({ ...result, data: enrichedGreetData }, resolved)
       }
-      return formatAccountCliToolResult(
-        enrichOutboundReserveIfTriggered(input.platform, resolved.accountId, result),
-        resolved
+      let finalGreetErrResult = enrichOutboundReserveIfTriggered(
+        input.platform,
+        resolved.accountId,
+        result
       )
+      if (
+        !finalGreetErrResult.ok &&
+        input.platform === 'boss' &&
+        (finalGreetErrResult.errorCode === 'WORKSPACE_SEARCH_BUDGET_OR_ROLE_DISABLED' ||
+          finalGreetErrResult.errorCode === 'QUOTA_EXHAUSTED' ||
+          finalGreetErrResult.errorCode === 'QUOTA_INSUFFICIENT_FOR_CANDIDATE')
+      ) {
+        const policyCheck = await coordinator.inspectBossSlotPaidSearchPolicy(
+          resolved.slotKey,
+          undefined,
+          greetJobKeyHint
+        )
+        const cachedQuota = coordinator.getStatus(resolved.slotKey).quotaSummary
+        const isExhausted = finalGreetErrResult.errorCode === 'QUOTA_EXHAUSTED'
+        const hasVerifiedCached = typeof cachedQuota?.searchChatRemaining === 'number'
+        const bossPaidSearchPolicy = buildBossPaidSearchPolicyInfo({
+          accountId: resolved.accountId,
+          accountLabel: displayLabel,
+          inspection: policyCheck,
+          searchChatCardsRemaining: isExhausted
+            ? 0
+            : hasVerifiedCached
+              ? cachedQuota!.searchChatRemaining!
+              : null,
+          communicationRemaining: cachedQuota?.communicationRemaining ?? null,
+          balanceStatus: isExhausted || hasVerifiedCached ? 'verified' : 'unavailable',
+          balanceVerifiedAt: isExhausted
+            ? new Date().toISOString()
+            : hasVerifiedCached
+              ? cachedQuota!.checkedAt
+              : null,
+          errorCodeHint: finalGreetErrResult.errorCode
+        })
+        finalGreetErrResult = {
+          ...finalGreetErrResult,
+          data: {
+            ...(asPlainObject(finalGreetErrResult.data) ?? {}),
+            bossPaidSearchPolicy,
+            actionCueZh: bossPaidSearchPolicy.actionCueZh
+          }
+        }
+      }
+      return formatAccountCliToolResult(finalGreetErrResult, resolved)
       } finally {
         activity?.finishIfEphemeral()
       }
@@ -6544,6 +6889,269 @@ export function createRecruitingToolRegistry(
     inputSchema: opsControlInputSchema,
     execute: async (input) => {
       assertChiefOfStaffAccess(OPS_CONTROL_TOOL_NAME, input as unknown as Record<string, unknown>)
+
+      if (input.action === 'configure_boss_paid_search') {
+        const targetPlatform = input.platform ?? 'boss'
+        if (targetPlatform !== 'boss') {
+          return {
+            ok: false,
+            action: input.action,
+            code: 'INVALID_ARGUMENT',
+            message: 'configure_boss_paid_search 仅支持 BOSS直聘（platform: "boss"）。'
+          }
+        }
+        const { slots, views } = await buildPlatformSlotViews('boss')
+        if (slots.length > 1 && !input.account?.trim()) {
+          const targets = await Promise.all(
+            slots.map(async (slot) => {
+              const status = coordinator.getStatus(slot.slotKey)
+              const insp = await coordinator.inspectBossSlotPaidSearchPolicy(slot.slotKey)
+              return {
+                platform: 'boss',
+                accountId: slot.accountId,
+                accountLabel: status.accountName?.trim() || slot.label,
+                authorized: insp.authorized,
+                policyMode: insp.policyMode,
+                searchChatCardsRemaining: status.quotaSummary?.searchChatRemaining ?? null,
+                communicationRemaining: status.quotaSummary?.communicationRemaining ?? null
+              }
+            })
+          )
+          return {
+            ok: false,
+            action: input.action,
+            code: 'ACCOUNT_DISAMBIGUATION_REQUIRED',
+            message:
+              '本机配置了多个 BOSS直聘账号，请明确指定目标 account（槽位 ID、备注名或实名），绝不跨账号猜写搜索畅聊卡策略。',
+            targets
+          }
+        }
+        const resolution = resolveChannelAccount({
+          platform: 'boss',
+          account: input.account,
+          isWriteAction: input.enabled !== undefined,
+          slots,
+          statuses: views
+        })
+        if (!resolution.ok) {
+          return {
+            ok: false,
+            action: input.action,
+            code: resolution.code,
+            message: resolution.message,
+            targets: resolution.allAccounts ?? resolution.onlineAccounts
+          }
+        }
+        const targetSlot = resolution.resolved
+        const targetLabel = targetSlot.accountName || targetSlot.label
+        const currentInspection = await coordinator.inspectBossSlotPaidSearchPolicy(targetSlot.slotKey)
+        const currentQuota = coordinator.getStatus(targetSlot.slotKey).quotaSummary
+        const hasVerifiedQuota = typeof currentQuota?.searchChatRemaining === 'number'
+        const currentPolicyInfo = buildBossPaidSearchPolicyInfo({
+          accountId: targetSlot.accountId,
+          accountLabel: targetLabel,
+          inspection: currentInspection,
+          searchChatCardsRemaining: hasVerifiedQuota ? currentQuota!.searchChatRemaining! : null,
+          communicationRemaining: currentQuota?.communicationRemaining ?? null,
+          balanceStatus: hasVerifiedQuota ? 'verified' : 'unavailable',
+          balanceVerifiedAt: hasVerifiedQuota ? currentQuota!.checkedAt : null
+        })
+
+        if (input.enabled === undefined) {
+          return {
+            ok: true,
+            action: input.action,
+            mode: 'status',
+            accountId: targetSlot.accountId,
+            accountLabel: targetLabel,
+            message: currentPolicyInfo.actionCueZh,
+            bossPaidSearchPolicy: currentPolicyInfo
+          }
+        }
+
+        if (input.enabled === true) {
+          const quote = input.userApprovalQuote?.trim() ?? ''
+          if (input.confirmedByUser !== true || quote.length < 2) {
+            return {
+              ok: false,
+              action: input.action,
+              mode: 'preview',
+              code: 'USER_CONFIRMATION_REQUIRED',
+              accountId: targetSlot.accountId,
+              accountLabel: targetLabel,
+              message:
+                '开启 BOSS 搜索畅聊卡授权必须获得 HR 主对话明确同意，并同时传入 confirmedByUser: true 与 userApprovalQuote（引用 HR 原话，至少 2 个字符）。',
+              bossPaidSearchPolicy: currentPolicyInfo
+            }
+          }
+        } else if (input.confirmedByUser !== true) {
+          return {
+            ok: false,
+            action: input.action,
+            mode: 'preview',
+            code: 'USER_CONFIRMATION_REQUIRED',
+            accountId: targetSlot.accountId,
+            accountLabel: targetLabel,
+            message: '关闭 BOSS 搜索畅聊卡授权需传入 confirmedByUser: true 确认。',
+            bossPaidSearchPolicy: currentPolicyInfo
+          }
+        }
+
+        const updateRes = await coordinator.configureBossSlotPaidSearchPolicy(targetSlot.slotKey, {
+          enabled: input.enabled,
+          userApprovalQuote: input.userApprovalQuote,
+          reason: input.reason
+        })
+        await recordGovernanceAuditSafe({
+          action: 'boss_paid_search_configured',
+          targetId: targetSlot.slotKey,
+          platform: 'boss',
+          reason: input.enabled
+            ? `enabled=user-target-unlimited${input.reason ? ` (${input.reason})` : ''}`
+            : `disabled${input.reason ? ` (${input.reason})` : ''}`,
+          ok: updateRes.ok,
+          ...(!updateRes.ok && updateRes.code ? { error: updateRes.code } : {})
+        })
+        if (!updateRes.ok) {
+          return {
+            ok: false,
+            action: input.action,
+            code: updateRes.code ?? 'BOSS_PAID_SEARCH_CONFIG_FAILED',
+            accountId: targetSlot.accountId,
+            accountLabel: targetLabel,
+            message: updateRes.message
+          }
+        }
+        const refreshedInspection = await coordinator.inspectBossSlotPaidSearchPolicy(targetSlot.slotKey)
+        const updatedPolicyInfo = buildBossPaidSearchPolicyInfo({
+          accountId: targetSlot.accountId,
+          accountLabel: targetLabel,
+          inspection: refreshedInspection,
+          searchChatCardsRemaining: hasVerifiedQuota ? currentQuota!.searchChatRemaining! : null,
+          communicationRemaining: currentQuota?.communicationRemaining ?? null,
+          balanceStatus: hasVerifiedQuota ? 'verified' : 'unavailable',
+          balanceVerifiedAt: hasVerifiedQuota ? currentQuota!.checkedAt : null
+        })
+        return {
+          ok: true,
+          action: input.action,
+          mode: 'executed',
+          accountId: targetSlot.accountId,
+          accountLabel: targetLabel,
+          ...(typeof updateRes.revision === 'number' ? { revision: updateRes.revision } : {}),
+          ...(updateRes.backupFile ? { backupFile: updateRes.backupFile } : {}),
+          message: updateRes.message,
+          bossPaidSearchPolicy: updatedPolicyInfo
+        }
+      }
+
+      if (input.action === 'set_offline_job_archive_state') {
+        if (input.platform !== 'boss' && input.platform !== 'zhilian') {
+          return {
+            ok: false,
+            action: input.action,
+            code: 'INVALID_ARGUMENT',
+            message:
+              'set_offline_job_archive_state 仅支持 boss 或 zhilian 平台（严格不触碰猎聘与 51job）。'
+          }
+        }
+        if (!input.jobIds || input.jobIds.length === 0 || !input.archiveState) {
+          return {
+            ok: false,
+            action: input.action,
+            code: 'INVALID_ARGUMENT',
+            message: '必须同时提供 jobIds（1~50 个岗位 ID）与 archiveState（asked_once / archived_muted / keep_following）。'
+          }
+        }
+        const { slots, views } = await buildPlatformSlotViews(input.platform)
+        if (slots.length > 1 && !input.account?.trim()) {
+          return {
+            ok: false,
+            action: input.action,
+            code: 'ACCOUNT_DISAMBIGUATION_REQUIRED',
+            message: `本机配置了多个 ${input.platform} 账号，请明确指定目标 account 后再更新停招老岗归档状态。`,
+            targets: views.map((v) => ({
+              platform: v.platform,
+              accountId: v.accountId,
+              label: v.accountName || v.label
+            }))
+          }
+        }
+        const resolution = resolveChannelAccount({
+          platform: input.platform,
+          account: input.account,
+          isWriteAction: true,
+          slots,
+          statuses: views
+        })
+        if (!resolution.ok) {
+          return {
+            ok: false,
+            action: input.action,
+            code: resolution.code,
+            message: resolution.message,
+            targets: resolution.allAccounts ?? resolution.onlineAccounts
+          }
+        }
+        const targetSlot = resolution.resolved
+        const targetLabel = targetSlot.accountName || targetSlot.label
+        if (
+          (input.archiveState === 'archived_muted' || input.archiveState === 'keep_following') &&
+          input.confirmedByUser !== true
+        ) {
+          return {
+            ok: false,
+            action: input.action,
+            mode: 'preview',
+            code: 'USER_CONFIRMATION_REQUIRED',
+            accountId: targetSlot.accountId,
+            accountLabel: targetLabel,
+            message: `将 ${input.jobIds.length} 个已下线老岗位设为「${input.archiveState === 'archived_muted' ? '忽略归档静音' : '保留继续跟进'}」前必须获得 HR 明确确认（confirmedByUser: true）。`,
+            targets: input.jobIds.map((jobId) => ({
+              platform: input.platform,
+              accountId: targetSlot.accountId,
+              jobId,
+              ...(input.jobTitle ? { jobTitle: input.jobTitle } : {}),
+              archiveState: input.archiveState
+            }))
+          }
+        }
+
+        const updated = await inboxReconcileStore.setOfflineJobArchiveStates(
+          input.platform,
+          targetSlot.accountId,
+          input.jobIds.map((jobId) => ({
+            jobId,
+            jobTitle: input.jobTitle,
+            archiveState: input.archiveState!,
+            confirmedByUser: input.confirmedByUser === true,
+            reason: input.reason
+          }))
+        )
+        await recordGovernanceAuditSafe({
+          action: 'offline_job_archive_updated',
+          targetId: `${input.platform}:${targetSlot.accountId}:${input.jobIds.slice(0, 3).join(',')}`,
+          platform: input.platform,
+          reason: `archiveState=${input.archiveState} count=${updated.length}${input.reason ? ` (${input.reason})` : ''}`,
+          ok: true
+        })
+        return {
+          ok: true,
+          action: input.action,
+          mode: 'executed',
+          accountId: targetSlot.accountId,
+          accountLabel: targetLabel,
+          message:
+            input.archiveState === 'archived_muted'
+              ? `已将 ${updated.length} 个已下线老岗位归档静音，后续提醒与未决待办计数不再包含这些岗位。`
+              : input.archiveState === 'keep_following'
+                ? `已将 ${updated.length} 个已下线老岗位标记为继续跟进。`
+                : `已记录 ${updated.length} 个已下线老岗位为已询问一次（asked_once）。`,
+          processed: updated,
+          counts: { updated: updated.length }
+        }
+      }
+
       if (!roundHygieneSupervisor) {
         return {
           ok: false,
@@ -6561,8 +7169,12 @@ export function createRecruitingToolRegistry(
           (p) => !configStore.isPlatformDisabledSync(p) && (!input.platform || input.platform === p)
         )
         const channelSummary: Array<Record<string, unknown>> = []
+        const bossPaidSearchSummary: Array<Record<string, unknown>> = []
+        const crossJobBacklogNotices: CrossJobBacklogNotice[] = []
+        const neverReconciledSlots: NeverReconciledSlotSummary[] = []
         let slotsWithHold = 0
         let slotsWithStaleLock = 0
+        const nowMs = Date.now()
         for (const plat of enabledPlatforms) {
           const { views } = await buildPlatformSlotViews(plat)
           for (const s of views) {
@@ -6586,6 +7198,56 @@ export function createRecruitingToolRegistry(
             const staleLockCount = lockInfo.staleLocks.length
             if (hasHold) slotsWithHold += 1
             if (staleLockCount > 0) slotsWithStaleLock += 1
+
+            let bossPolicyRow: Record<string, unknown> | undefined
+            if (plat === 'boss') {
+              const insp = await coordinator
+                .inspectBossSlotPaidSearchPolicy(s.slotKey)
+                .catch(() => null)
+              const st = coordinator.getStatus(s.slotKey)
+              bossPolicyRow = {
+                accountId: s.accountId,
+                label: s.accountName || s.label,
+                authorized: insp?.authorized ?? false,
+                policyMode: insp?.policyMode ?? 'disabled',
+                searchChatCardsRemaining: st.quotaSummary?.searchChatRemaining ?? null,
+                communicationRemaining: st.quotaSummary?.communicationRemaining ?? null
+              }
+              bossPaidSearchSummary.push(bossPolicyRow)
+            }
+
+            if (plat === 'boss' || plat === 'zhilian') {
+              const [slotMeta, slotThreads, offlineStates, onlineSnapshot] = await Promise.all([
+                inboxReconcileStore.getSlotMeta(plat, s.accountId).catch(() => null),
+                inboxReconcileStore.listThreadsForSlot(plat, s.accountId).catch(() => []),
+                inboxReconcileStore
+                  .listOfflineJobStatesForSlot(plat, s.accountId)
+                  .catch(() => new Map()),
+                jobPromptStore
+                  .getSlotOnlineJobsSnapshot(plat, s.accountId, undefined, nowMs)
+                  .catch(() => null)
+              ])
+              if (!slotMeta || slotMeta.lastReconcileAtMs === null) {
+                neverReconciledSlots.push({
+                  platform: plat,
+                  accountId: s.accountId,
+                  accountLabel: s.accountName || s.label
+                })
+              }
+              const notice = computeCrossJobBacklogNotice({
+                platform: plat,
+                accountId: s.accountId,
+                accountLabel: s.accountName || s.label,
+                threads: slotThreads,
+                onlineSnapshot,
+                offlineJobStates: offlineStates,
+                nowMs
+              })
+              if (notice?.hasNotice) {
+                crossJobBacklogNotices.push(notice)
+              }
+            }
+
             channelSummary.push({
               platform: s.platform,
               accountId: s.accountId,
@@ -6593,7 +7255,8 @@ export function createRecruitingToolRegistry(
               aiCanExecute: s.aiCanExecute,
               blockedByHuman: s.blockedByHuman,
               hasHold,
-              staleLockCount
+              staleLockCount,
+              ...(bossPolicyRow ? { bossPaidSearchPolicy: bossPolicyRow } : {})
             })
           }
         }
@@ -6602,6 +7265,9 @@ export function createRecruitingToolRegistry(
           action: 'overview',
           ...overview,
           channelSummary,
+          bossPaidSearchSummary,
+          crossJobBacklogNotices,
+          neverReconciledSlots,
           counts: {
             ...overview.counts,
             slotsWithHold,
@@ -6666,6 +7332,7 @@ export function createRecruitingToolRegistry(
       coordinator,
       talentPoolStore: talentPoolStore ?? new TalentPoolStore({ configStore }),
       jobPromptStore,
+      inboxReconcileStore,
       zhilianExportQuotaStore
     })
 

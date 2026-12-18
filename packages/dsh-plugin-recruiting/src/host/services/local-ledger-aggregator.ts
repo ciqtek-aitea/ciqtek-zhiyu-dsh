@@ -13,9 +13,16 @@ import {
   isValidIsoTimestamp,
   matchSucceededPushTransaction
 } from '../../shared/push-timestamp.js'
-import { DEFAULT_ACCOUNT_SLOT_ID, type PlatformId } from '../../shared/types.js'
+import {
+  DEFAULT_ACCOUNT_SLOT_ID,
+  type CrossJobBacklogNotice,
+  type NeverReconciledSlotSummary,
+  type PlatformId
+} from '../../shared/types.js'
 import { computeSlotAiReadiness, type ChannelSessionCoordinator } from './channel-coordinator.js'
 import type { ConfigStore } from './config-store.js'
+import type { InboxReconcileStore } from './inbox-reconcile-store.js'
+import { computeCrossJobBacklogNotice } from './inbox-reconciler.js'
 import type { JobPromptStore } from './job-prompt-store.js'
 import type { TalentPoolStore } from './talent-pool-store.js'
 import {
@@ -119,6 +126,8 @@ export interface LocalLedgerSummaryResult {
   }
   byPlatformAccount: PlatformAccountLedgerStats[]
   byJob: JobLedgerStats[]
+  crossJobBacklogNotices?: CrossJobBacklogNotice[]
+  neverReconciledSlots?: NeverReconciledSlotSummary[]
   shiftReportMarkdown?: string
   performanceMs: number
 }
@@ -170,6 +179,7 @@ export interface LocalLedgerAggregatorOptions {
   coordinator: ChannelSessionCoordinator
   talentPoolStore: TalentPoolStore
   jobPromptStore: JobPromptStore
+  inboxReconcileStore?: InboxReconcileStore
   zhilianExportQuotaStore?: ZhilianExportQuotaStore
   now?: () => number
 }
@@ -755,6 +765,36 @@ function buildDeterministicShiftReportMarkdown(result: Omit<LocalLedgerSummaryRe
   if (totals.zhiyuPushUnknown > 0) {
     alerts.push(`推知遇未知态待对账 ${totals.zhiyuPushUnknown} 人`)
   }
+  const backlogNotices = result.crossJobBacklogNotices ?? []
+  if (backlogNotices.length > 0) {
+    const activeAtt = backlogNotices.reduce(
+      (sum, n) => sum + n.activeLiveJobsBacklog.pendingDownloadCount + n.activeLiveJobsBacklog.pendingAcceptCount,
+      0
+    )
+    const activeRep = backlogNotices.reduce(
+      (sum, n) => sum + n.activeLiveJobsBacklog.pendingReplyCount,
+      0
+    )
+    const unaskedOffline = backlogNotices.reduce(
+      (sum, n) => sum + n.offlineJobsBacklog.totalUnaskedJobs,
+      0
+    )
+    const parts: string[] = []
+    if (activeAtt > 0) parts.push(`跨岗在招待收附件 ${activeAtt} 份`)
+    if (activeRep > 0) parts.push(`跨岗在招待回复 ${activeRep} 条`)
+    if (unaskedOffline > 0) parts.push(`已下线老岗待确认归档 ${unaskedOffline} 个`)
+    if (parts.length > 0) {
+      alerts.push(parts.join('、'))
+    }
+  }
+  const neverReconciled = result.neverReconciledSlots ?? []
+  if (neverReconciled.length > 0) {
+    const labels = neverReconciled
+      .slice(0, 4)
+      .map((s) => `${PLATFORM_CN_LABEL[s.platform]}(${s.accountLabel})`)
+      .join('、')
+    alerts.push(`尚未对账收件箱：${labels}`)
+  }
   if (alerts.length > 0) {
     lines.push(`**待办提醒**：${alerts.join('；')}。`)
   }
@@ -766,6 +806,7 @@ export class LocalLedgerAggregator {
   private readonly coordinator: ChannelSessionCoordinator
   private readonly talentPoolStore: TalentPoolStore
   private readonly jobPromptStore: JobPromptStore
+  private readonly inboxReconcileStore?: InboxReconcileStore
   private readonly zhilianExportQuotaStore: ZhilianExportQuotaStore
   private readonly now: () => number
 
@@ -774,6 +815,7 @@ export class LocalLedgerAggregator {
     this.coordinator = options.coordinator
     this.talentPoolStore = options.talentPoolStore
     this.jobPromptStore = options.jobPromptStore
+    this.inboxReconcileStore = options.inboxReconcileStore
     this.zhilianExportQuotaStore =
       options.zhilianExportQuotaStore ??
       new ZhilianExportQuotaStore({ workbenchDir: options.configStore.getWorkbenchDir() })
@@ -1077,6 +1119,45 @@ export class LocalLedgerAggregator {
       (j) => j.calibrationStatus === 'calibrated' && j.autoPushConfig?.enabled === true
     ).length
 
+    const crossJobBacklogNotices: CrossJobBacklogNotice[] = []
+    const neverReconciledSlots: NeverReconciledSlotSummary[] = []
+    if (this.inboxReconcileStore) {
+      for (const slotRow of byPlatformAccount) {
+        if (slotRow.platform !== 'boss' && slotRow.platform !== 'zhilian') continue
+        const [slotMeta, slotThreads, offlineJobStates, onlineSnapshot] = await Promise.all([
+          this.inboxReconcileStore.getSlotMeta(slotRow.platform, slotRow.accountId).catch(() => null),
+          this.inboxReconcileStore
+            .listThreadsForSlot(slotRow.platform, slotRow.accountId)
+            .catch(() => []),
+          this.inboxReconcileStore
+            .listOfflineJobStatesForSlot(slotRow.platform, slotRow.accountId)
+            .catch(() => new Map()),
+          this.jobPromptStore
+            .getSlotOnlineJobsSnapshot(slotRow.platform, slotRow.accountId, undefined, nowMs)
+            .catch(() => null)
+        ])
+        if (!slotMeta || slotMeta.lastReconcileAtMs === null) {
+          neverReconciledSlots.push({
+            platform: slotRow.platform,
+            accountId: slotRow.accountId,
+            accountLabel: slotRow.accountLabel
+          })
+        }
+        const notice = computeCrossJobBacklogNotice({
+          platform: slotRow.platform,
+          accountId: slotRow.accountId,
+          accountLabel: slotRow.accountLabel,
+          threads: slotThreads,
+          onlineSnapshot,
+          offlineJobStates,
+          nowMs
+        })
+        if (notice?.hasNotice) {
+          crossJobBacklogNotices.push(notice)
+        }
+      }
+    }
+
     const baseResult: Omit<LocalLedgerSummaryResult, 'shiftReportMarkdown'> = {
       ok: true,
       period: {
@@ -1094,6 +1175,8 @@ export class LocalLedgerAggregator {
       },
       byPlatformAccount,
       byJob,
+      crossJobBacklogNotices,
+      neverReconciledSlots,
       performanceMs: Math.max(0, Date.now() - startedAt)
     }
 

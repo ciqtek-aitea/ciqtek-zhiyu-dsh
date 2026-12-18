@@ -579,7 +579,8 @@ export function createRecruitingHostPlugin(
     configStore,
     coordinator,
     talentPoolStore,
-    jobPromptStore
+    jobPromptStore,
+    inboxReconcileStore
   })
   const calibrationManageService = new CalibrationManageService({
     talentPoolStore,

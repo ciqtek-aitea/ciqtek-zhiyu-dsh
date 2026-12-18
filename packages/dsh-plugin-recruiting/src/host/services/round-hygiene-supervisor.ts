@@ -100,6 +100,8 @@ export interface HygieneAuditEntry {
     | 'schedule_run_now'
     | 'ticket_stopped_by_hr'
     | 'ticket_closed_by_hr'
+    | 'boss_paid_search_configured'
+    | 'offline_job_archive_updated'
   targetId: string
   botHandle: string | null
   platform: PlatformId | null

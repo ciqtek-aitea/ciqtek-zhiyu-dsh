@@ -1,7 +1,11 @@
 import fs from 'node:fs/promises'
 import path from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
-import type { PlatformId } from '../../shared/types.js'
+import type {
+  BossPaidSearchPolicyInfo,
+  CrossJobBacklogNotice,
+  PlatformId
+} from '../../shared/types.js'
 import type {
   InboxAttachmentState,
   InboxReplyTriageState,
@@ -109,6 +113,7 @@ export interface CompactSourcingProjectionResult {
   pageNo?: number
   pageSize?: number
   continuation?: string | null
+  bossPaidSearchPolicy?: BossPaidSearchPolicyInfo
   compactProjected: true
 }
 
@@ -163,6 +168,7 @@ export interface CompactInboxItem {
   hasChatSession?: boolean
   unreadCount: number | null
   hasAttachmentHint: boolean
+  hasExplicitAttachmentCard?: boolean
   pendingResumeAccept?: boolean
   lastMessage?: string
   lastSenderType?: 'CANDIDATE' | 'STAFF' | 'SYSTEM' | null
@@ -193,6 +199,7 @@ export interface CompactInboxProjectionResult {
   omittedByOrigin: InboxOriginCounts
   items: CompactInboxItem[]
   otherJobPendingAttachments?: CompactInboxItem[]
+  crossJobBacklogNotice?: CrossJobBacklogNotice
   ledgerBackstopCandidates?: LedgerBackstopCandidate[]
   reconcileSummary?: InboxReconcileSummary
   nativeUnreadFallbackReason?: string
@@ -1287,9 +1294,19 @@ function classifyInboxOrigin(origin?: string | null): keyof InboxOriginCounts {
   return 'unknown'
 }
 
+const STAFF_OR_SYSTEM_ATTACHMENT_REQUEST_RE =
+  /(?:已向对方|向对方|已向候选人|向候选人).{0,8}(?:索要|要|请求|申请).{0,6}(?:附件|简历)|(?:能否|可以|方便|麻烦|可否).{0,6}(?:发|发份|发一份|发一下|投|传|提供).{0,8}(?:附件|简历)|请(?:发|发份|发一份|发一下|传|提供)(?:您的?|一份)?(?:附件|简历)|求简历|索要(?:附件)?简历|等待对方(?:同意|回复|发送)(?:附件)?简历|对方尚未同意|已发送(?:索要|请求)(?:附件)?简历/i
+
+const CANDIDATE_ATTACHMENT_TEXT_HINT_RE = /附件|简历|pdf|docx|177|resume/i
+
 function isPendingInboxAttachment(item: CompactInboxItem): boolean {
   if (item.attachmentState === 'downloaded_verified') return false
-  return Boolean(item.hasAttachmentHint || item.pendingResumeAccept)
+  return Boolean(
+    item.hasAttachmentHint ||
+      item.pendingResumeAccept ||
+      item.attachmentState === 'pending_download' ||
+      item.attachmentState === 'pending_accept'
+  )
 }
 
 function parseZhilianLastSentencePreview(
@@ -1300,6 +1317,7 @@ function parseZhilianLastSentencePreview(
   sendTime: string | null
   senderType: 'CANDIDATE' | 'STAFF' | 'SYSTEM' | null
   hasAttachmentCard: boolean
+  hasExplicitAttachmentCard: boolean
 } {
   let obj: Record<string, unknown> | null = null
   if (typeof raw === 'string' && raw.trim().startsWith('{')) {
@@ -1316,11 +1334,13 @@ function parseZhilianLastSentencePreview(
   }
   if (!obj) {
     const plain = typeof raw === 'string' ? raw.trim() : ''
+    const isStaffOrSysRequest = STAFF_OR_SYSTEM_ATTACHMENT_REQUEST_RE.test(plain)
     return {
       text: plain || null,
       sendTime: null,
       senderType: null,
-      hasAttachmentCard: /附件简历|177/.test(plain)
+      hasAttachmentCard: !isStaffOrSysRequest && /附件简历|177/.test(plain),
+      hasExplicitAttachmentCard: false
     }
   }
   const text = pickStr(obj, ['text', 'content', 'message']) ?? ''
@@ -1338,12 +1358,17 @@ function parseZhilianLastSentencePreview(
   } else if (ownAccountId && senderId) {
     senderType = senderId === ownAccountId ? 'STAFF' : 'CANDIDATE'
   }
-  const hasAttachmentCard = rawType === 177 || /附件简历/.test(text)
+  const isStaffOrSystem = senderType === 'STAFF' || senderType === 'SYSTEM'
+  const isStaffOrSysRequest = STAFF_OR_SYSTEM_ATTACHMENT_REQUEST_RE.test(text)
+  const hasExplicitAttachmentCard = !isStaffOrSystem && rawType === 177
+  const hasAttachmentCard =
+    hasExplicitAttachmentCard || (!isStaffOrSystem && !isStaffOrSysRequest && /附件简历/.test(text))
   return {
     text: text || null,
     sendTime,
     senderType,
-    hasAttachmentCard
+    hasAttachmentCard,
+    hasExplicitAttachmentCard
   }
 }
 
@@ -1506,28 +1531,45 @@ export async function projectCompactInboxOutputDetailed(
       parsedSentence?.senderType ?? null
     if (rawSenderType === 'STAFF' || rawSenderType === 'HR' || rawSenderType === 'RECRUITER' || rawSenderType === 'OUTBOUND') {
       lastSenderType = 'STAFF'
-    } else if (rawSenderType === 'CANDIDATE' || rawSenderType === 'TALENT' || rawSenderType === 'INBOUND') {
+    } else if (
+      rawSenderType === 'CANDIDATE' ||
+      rawSenderType === 'TALENT' ||
+      rawSenderType === 'USER' ||
+      rawSenderType === 'INBOUND'
+    ) {
       lastSenderType = 'CANDIDATE'
-    } else if (rawSenderType === 'SYSTEM') {
+    } else if (rawSenderType === 'SYSTEM' || rawSenderType === 'SYS') {
       lastSenderType = 'SYSTEM'
     } else if (accountId && pickStr(rec, ['lastSenderId'])) {
       lastSenderType = pickStr(rec, ['lastSenderId']) === accountId ? 'STAFF' : 'CANDIDATE'
     }
 
+    const isStaffOrSystem = lastSenderType === 'STAFF' || lastSenderType === 'SYSTEM'
     const pendingResumeAccept = Boolean(
       rec.pendingResumeAccept === true ||
         rec.pendingResumeAcceptHint === true ||
         (platform === 'boss' &&
+          !isStaffOrSystem &&
           /发送了.*附件简历|请求发送.*简历|附件简历.*接收|向您发送了简历/.test(lastTextRaw))
     )
+    const hasExplicitAttachmentCard = Boolean(
+      pendingResumeAccept ||
+        (!isStaffOrSystem &&
+          (rec.hasAttachment === true ||
+            rec.hasAttachmentCard === true ||
+            convSummary?.hasAttachmentCard === true ||
+            parsedSentence?.hasExplicitAttachmentCard === true))
+    )
+    const hasCandidateTextAttachmentHint = Boolean(
+      !isStaffOrSystem &&
+        !STAFF_OR_SYSTEM_ATTACHMENT_REQUEST_RE.test(lastTextRaw) &&
+        (parsedSentence?.hasAttachmentCard === true ||
+          CANDIDATE_ATTACHMENT_TEXT_HINT_RE.test(lastTextRaw))
+    )
     const hasAttachmentHint = Boolean(
-      rec.hasAttachment === true ||
-        rec.hasAttachmentHint === true ||
-        rec.hasAttachmentCard === true ||
-        pendingResumeAccept ||
-        convSummary?.hasAttachmentCard === true ||
-        parsedSentence?.hasAttachmentCard === true ||
-        /附件|简历|pdf|docx|177|resume/i.test(lastTextRaw)
+      hasExplicitAttachmentCard ||
+        (!isStaffOrSystem && rec.hasAttachmentHint === true) ||
+        hasCandidateTextAttachmentHint
     )
 
     const canonicalUid = ledgerIndex.resolveCanonicalUid(uid, candidateRef)
@@ -1541,13 +1583,25 @@ export async function projectCompactInboxOutputDetailed(
         (uid && ledgerIndex.verifiedAttachmentUids.has(uid)) ||
         threadState?.attachmentState === 'downloaded_verified'
     )
+    const shouldHealLegacyStaffPending = Boolean(
+      threadState?.attachmentState === 'pending_download' &&
+        lastSenderType === 'STAFF' &&
+        !hasAttachmentHint &&
+        !pendingResumeAccept &&
+        !hasExplicitAttachmentCard &&
+        threadState.attachmentEvidence !== 'card' &&
+        threadState.attachmentEvidence !== 'history' &&
+        threadState.attachmentEvidence !== 'accept'
+    )
     const attachmentState: InboxAttachmentState | undefined = isVerifiedInLedger
       ? 'downloaded_verified'
       : pendingResumeAccept
         ? 'pending_accept'
         : hasAttachmentHint
           ? 'pending_download'
-          : threadState?.attachmentState
+          : shouldHealLegacyStaffPending
+            ? 'none'
+            : threadState?.attachmentState
 
     const msgTimeMs = parseTimestampMs(lastMsgTime)
     const hasNewerThanHandled = Boolean(
@@ -1600,6 +1654,7 @@ export async function projectCompactInboxOutputDetailed(
     if (oppositeImId) item.oppositeImId = oppositeImId
     if (sessionType) item.sessionType = sessionType
     if (hasChatSession !== undefined) item.hasChatSession = hasChatSession
+    if (hasExplicitAttachmentCard) item.hasExplicitAttachmentCard = true
     if (pendingResumeAccept) item.pendingResumeAccept = true
     if (lastMessage) item.lastMessage = lastMessage
     if (lastSenderType) item.lastSenderType = lastSenderType
@@ -1611,7 +1666,11 @@ export async function projectCompactInboxOutputDetailed(
     if (isNewOrChanged) item.isNewOrChanged = true
     if (targetJobSet !== null) item.inTargetJobScope = inTargetJobScope
     if (attachmentState) item.attachmentState = attachmentState
-    if (threadState?.replyTriageState) item.replyTriageState = threadState.replyTriageState
+    const effectiveReplyTriageState =
+      shouldHealLegacyStaffPending && threadState?.replyTriageState === 'needs_download'
+        ? 'none'
+        : threadState?.replyTriageState
+    if (effectiveReplyTriageState) item.replyTriageState = effectiveReplyTriageState
     if (skipReason) item.skipReason = skipReason
     allItems.push(item)
   }

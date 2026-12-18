@@ -16,6 +16,8 @@ import {
 import { resolveSafeTempDir } from './safe-temp-dir.js'
 import { DEFAULT_CHANNEL_REGISTRY, getChannelDescriptor } from '../../shared/schemas.js'
 import type {
+  BossPaidSearchApprovalMeta,
+  BossPaidSearchPolicyMode,
   BrowserSessionSnapshot,
   ChannelClearDeadLockResult,
   ChannelControlState,
@@ -1527,25 +1529,297 @@ function createInitialStatus(
   }
 }
 
-function buildQuotaSummary(
+export interface BossQuotaChannelsExtraction {
+  hasChannels: boolean
+  communicationRemaining: number | null
+  searchChatRemaining: number | null
+}
+
+export function extractBossQuotaChannels(data: unknown): BossQuotaChannelsExtraction {
+  if (!data || typeof data !== 'object' || Array.isArray(data)) {
+    return { hasChannels: false, communicationRemaining: null, searchChatRemaining: null }
+  }
+  const obj = data as Record<string, unknown>
+  const nestedData =
+    obj.data && typeof obj.data === 'object' && !Array.isArray(obj.data)
+      ? (obj.data as Record<string, unknown>)
+      : null
+  const nestedResponse =
+    obj.response && typeof obj.response === 'object' && !Array.isArray(obj.response)
+      ? (obj.response as Record<string, unknown>)
+      : null
+  const nestedRespData =
+    nestedResponse?.data &&
+    typeof nestedResponse.data === 'object' &&
+    !Array.isArray(nestedResponse.data)
+      ? (nestedResponse.data as Record<string, unknown>)
+      : null
+  const rawChannels =
+    (Array.isArray(obj.channels) && obj.channels) ||
+    (Array.isArray(nestedData?.channels) && nestedData.channels) ||
+    (Array.isArray(nestedRespData?.channels) && nestedRespData.channels) ||
+    null
+
+  if (!rawChannels) {
+    const directComm =
+      typeof obj.communicationRemaining === 'number' && Number.isFinite(obj.communicationRemaining)
+        ? Math.max(0, Math.trunc(obj.communicationRemaining))
+        : null
+    const directSearch =
+      typeof obj.searchChatRemaining === 'number' && Number.isFinite(obj.searchChatRemaining)
+        ? Math.max(0, Math.trunc(obj.searchChatRemaining))
+        : null
+    return {
+      hasChannels: directComm !== null || directSearch !== null,
+      communicationRemaining: directComm,
+      searchChatRemaining: directSearch
+    }
+  }
+
+  let communicationRemaining: number | null = null
+  let searchChatRemaining: number | null = null
+  for (const item of rawChannels) {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) continue
+    const rec = item as Record<string, unknown>
+    if (rec.available === false) continue
+    const channelId = typeof rec.channel === 'string' ? rec.channel.trim().toLowerCase() : ''
+    const rawRem = rec.remaining
+    const parsedRem =
+      typeof rawRem === 'number' && Number.isFinite(rawRem)
+        ? Math.max(0, Math.trunc(rawRem))
+        : typeof rawRem === 'string' && rawRem.trim() !== '' && Number.isFinite(Number(rawRem))
+          ? Math.max(0, Math.trunc(Number(rawRem)))
+          : null
+    if (parsedRem === null) continue
+    if (channelId === 'communication') {
+      communicationRemaining = parsedRem
+    } else if (channelId === 'search-chat' || channelId === 'search_chat') {
+      searchChatRemaining = parsedRem
+    }
+  }
+  return {
+    hasChannels: true,
+    communicationRemaining,
+    searchChatRemaining
+  }
+}
+
+export interface BossWorkspacePaidSearchInspection {
+  configExists: boolean
+  unsafePath: boolean
+  workspaceDir: string | null
+  configPath: string | null
+  expectedUserId: string | null
+  revision: number | null
+  authorized: boolean
+  policyMode: BossPaidSearchPolicyMode
+  paidSearchMaxCardsPerRound: number | 'unlimited'
+  liveJobsPaidSearchAllowed: boolean
+  paidSearchApproval: BossPaidSearchApprovalMeta | null
+}
+
+async function assertNoSymlinkPathChain(pathsToCheck: readonly string[], fileLeaf?: string): Promise<boolean> {
+  for (const dir of pathsToCheck) {
+    try {
+      const st = await fs.lstat(dir)
+      if (st.isSymbolicLink() || !st.isDirectory()) return false
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException)?.code === 'ENOENT') continue
+      return false
+    }
+  }
+  if (fileLeaf) {
+    try {
+      const st = await fs.lstat(fileLeaf)
+      if (st.isSymbolicLink() || !st.isFile()) return false
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException)?.code !== 'ENOENT') return false
+    }
+  }
+  return true
+}
+
+export async function inspectBossWorkspacePaidSearchPolicy(
+  workspaceDir: string | null | undefined,
+  jobId?: string | null
+): Promise<BossWorkspacePaidSearchInspection> {
+  const trimmedWs = typeof workspaceDir === 'string' ? workspaceDir.trim() : ''
+  const defaultRes: BossWorkspacePaidSearchInspection = {
+    configExists: false,
+    unsafePath: false,
+    workspaceDir: trimmedWs || null,
+    configPath: null,
+    expectedUserId: null,
+    revision: null,
+    authorized: false,
+    policyMode: 'disabled',
+    paidSearchMaxCardsPerRound: 0,
+    liveJobsPaidSearchAllowed: false,
+    paidSearchApproval: null
+  }
+  if (!trimmedWs) return defaultRes
+
+  const resolvedWs = path.resolve(trimmedWs)
+  const cfgRoot = path.join(resolvedWs, '招聘配置')
+  const bossCfgDir = path.join(cfgRoot, 'boss')
+  const configPath = path.join(bossCfgDir, '当前配置.json')
+
+  const safe = await assertNoSymlinkPathChain([resolvedWs, cfgRoot, bossCfgDir], configPath)
+  if (!safe) {
+    return {
+      ...defaultRes,
+      unsafePath: true,
+      workspaceDir: resolvedWs,
+      configPath
+    }
+  }
+
+  const config = await readJsonObjectOrNull(configPath)
+  if (!config) {
+    return {
+      ...defaultRes,
+      workspaceDir: resolvedWs,
+      configPath
+    }
+  }
+
+  const accountObj =
+    config.account && typeof config.account === 'object' && !Array.isArray(config.account)
+      ? (config.account as Record<string, unknown>)
+      : null
+  const expectedUserId = pickNonEmptyString(accountObj?.expectedUserId)
+  const revision =
+    typeof config.revision === 'number' && Number.isInteger(config.revision) && config.revision >= 0
+      ? config.revision
+      : null
+
+  const policy =
+    config.policy && typeof config.policy === 'object' && !Array.isArray(config.policy)
+      ? (config.policy as Record<string, unknown>)
+      : {}
+  const rawMode =
+    typeof policy.paidSearchCardPolicy === 'string' ? policy.paidSearchCardPolicy.trim() : ''
+  const rawCap = policy.paidSearchMaxCardsPerRound
+  const isDisabled = rawMode === 'disabled'
+  const isUnlimited = !isDisabled && (rawMode === 'user-target-unlimited' || rawCap === 'unlimited')
+  const numericCap =
+    !isDisabled && typeof rawCap === 'number' && Number.isInteger(rawCap) && rawCap > 0
+      ? rawCap
+      : 0
+  const liveJobsPaidSearchAllowed = policy.liveJobsPaidSearchAllowed === true
+
+  const roles = Array.isArray(config.roles) ? (config.roles as Array<Record<string, unknown>>) : []
+  const cleanJobId = typeof jobId === 'string' ? jobId.trim() : ''
+  const matchedRole = cleanJobId
+    ? roles.find(
+        (r) =>
+          r &&
+          typeof r === 'object' &&
+          (String(r.bossJobId ?? '').trim() === cleanJobId ||
+            String(r.jobId ?? '').trim() === cleanJobId ||
+            String(r.key ?? '').trim() === cleanJobId)
+      )
+    : undefined
+  const roleAllowed = matchedRole
+    ? matchedRole.paidSearchAllowed === true
+    : liveJobsPaidSearchAllowed ||
+      roles.some((r) => r && typeof r === 'object' && r.enabled !== false && r.paidSearchAllowed === true)
+
+  const authorized = !isDisabled && (isUnlimited || numericCap > 0) && roleAllowed
+  const policyMode: BossPaidSearchPolicyMode = !authorized
+    ? 'disabled'
+    : isUnlimited
+      ? 'user-target-unlimited'
+      : 'fixed-cap'
+
+  const rawApproval =
+    policy.paidSearchApproval &&
+    typeof policy.paidSearchApproval === 'object' &&
+    !Array.isArray(policy.paidSearchApproval)
+      ? (policy.paidSearchApproval as Record<string, unknown>)
+      : null
+  const paidSearchApproval: BossPaidSearchApprovalMeta | null = rawApproval
+    ? {
+        authorized: rawApproval.authorized === true,
+        authorizedAt: pickNonEmptyString(rawApproval.authorizedAt),
+        authorizedBy: pickNonEmptyString(rawApproval.authorizedBy),
+        userApprovalQuote: pickNonEmptyString(rawApproval.userApprovalQuote),
+        revokedAt: pickNonEmptyString(rawApproval.revokedAt),
+        revokeReason: pickNonEmptyString(rawApproval.revokeReason)
+      }
+    : null
+
+  return {
+    configExists: true,
+    unsafePath: false,
+    workspaceDir: resolvedWs,
+    configPath,
+    expectedUserId,
+    revision,
+    authorized,
+    policyMode,
+    paidSearchMaxCardsPerRound: isUnlimited && authorized ? 'unlimited' : authorized ? numericCap : 0,
+    liveJobsPaidSearchAllowed,
+    paidSearchApproval
+  }
+}
+
+export interface ConfigureBossSlotPaidSearchParams {
+  enabled: boolean
+  userApprovalQuote?: string
+  reason?: string
+  authorizedBy?: string
+  expectedUserId?: string
+}
+
+export interface ConfigureBossSlotPaidSearchResult {
+  ok: boolean
+  code?: string
+  message: string
+  slotKey: ChannelSlotKey
+  accountId: string
+  accountLabel: string
+  revision?: number
+  backupFile?: string
+  backupPath?: string
+  authorized?: boolean
+  policyMode?: BossPaidSearchPolicyMode
+  paidSearchMaxCardsPerRound?: number | 'unlimited'
+  liveJobsPaidSearchAllowed?: boolean
+  paidSearchApproval?: BossPaidSearchApprovalMeta
+}
+
+export function buildQuotaSummary(
   quotaRes: CliExecutionResult<LiepinQuotaData> | null
 ): ChannelQuotaSummary | null {
   if (!quotaRes?.ok || !quotaRes.data) return null
   const data = quotaRes.data
-  const chatCredits = typeof data.chatCredits === 'number' ? data.chatCredits : null
+  const bossChannels = extractBossQuotaChannels(data)
+  const chatCredits =
+    typeof data.chatCredits === 'number'
+      ? data.chatCredits
+      : bossChannels.communicationRemaining
   const resumeViewCredits =
     typeof data.resumeViewCredits === 'number' ? data.resumeViewCredits : null
   const activeJobCount = typeof data.activeJobCount === 'number' ? data.activeJobCount : null
   const rawSummary =
     typeof data.summary === 'string' && data.summary.trim()
       ? data.summary.trim()
-      : chatCredits !== null || resumeViewCredits !== null
-        ? `开聊点 ${chatCredits ?? '-'} / 简历查看 ${resumeViewCredits ?? '-'}`
-        : null
+      : bossChannels.hasChannels
+        ? `沟通余 ${bossChannels.communicationRemaining ?? '-'} / 搜索畅聊卡 ${bossChannels.searchChatRemaining ?? '-'} 张`
+        : chatCredits !== null || resumeViewCredits !== null
+          ? `开聊点 ${chatCredits ?? '-'} / 简历查看 ${resumeViewCredits ?? '-'}`
+          : null
   return {
     chatCredits,
     resumeViewCredits,
     activeJobCount,
+    ...(bossChannels.hasChannels
+      ? {
+          communicationRemaining: bossChannels.communicationRemaining,
+          searchChatRemaining: bossChannels.searchChatRemaining
+        }
+      : {}),
     rawSummary,
     checkedAt: new Date().toISOString()
   }
@@ -2301,6 +2575,220 @@ export class ChannelSessionCoordinator {
     const summary = buildQuotaSummary(quotaRes)
     if (!summary) return
     this.transition(slotKey, { quotaSummary: summary })
+  }
+
+  /** Inspects a BOSS slot's workspace `当前配置.json` paid-search authorization state (read-only, anti-symlink). */
+  async inspectBossSlotPaidSearchPolicy(
+    target: ChannelTarget,
+    accountId?: string,
+    jobId?: string | null
+  ): Promise<BossWorkspacePaidSearchInspection> {
+    const { platform, slotKey } = this.resolveSlotTarget(target, accountId)
+    if (platform !== 'boss') {
+      return inspectBossWorkspacePaidSearchPolicy(null)
+    }
+    const ws = this.getSlotWorkspaceDir(slotKey)
+    return inspectBossWorkspacePaidSearchPolicy(ws, jobId)
+  }
+
+  /**
+   * Atomically updates a single BOSS slot's `招聘配置/boss/当前配置.json` between
+   * `user-target-unlimited` (chat-authorized, no artificial per-round cap) and `disabled` (locked to 0).
+   * Strictly fail-closed on missing workspace, symlink paths, or cross-account `expectedUserId` mismatch.
+   */
+  async configureBossSlotPaidSearchPolicy(
+    slotKey: ChannelSlotKey,
+    params: ConfigureBossSlotPaidSearchParams
+  ): Promise<ConfigureBossSlotPaidSearchResult> {
+    const resolved = this.resolveSlotTarget(slotKey)
+    const slot = this.slots.get(resolved.slotKey)
+    const status = this.getStatus(resolved.slotKey)
+    const accountLabel = status.accountName?.trim() || slot?.label || resolved.slotId
+
+    if (resolved.platform !== 'boss' || !slot) {
+      return {
+        ok: false,
+        code: 'BOSS_SLOT_NOT_FOUND',
+        message: `未找到目标 BOSS 账号槽位：${slotKey}`,
+        slotKey: resolved.slotKey,
+        accountId: resolved.slotId,
+        accountLabel
+      }
+    }
+
+    const wsDir = this.getSlotWorkspaceDir(resolved.slotKey)
+    if (!wsDir) {
+      return {
+        ok: false,
+        code: 'BOSS_WORKSPACE_MISSING',
+        message: `BOSS 槽位（${accountLabel}）尚未配置独立工作区目录，已拒绝写入。`,
+        slotKey: resolved.slotKey,
+        accountId: slot.accountId,
+        accountLabel
+      }
+    }
+
+    const resolvedWs = path.resolve(wsDir)
+    const cfgRoot = path.join(resolvedWs, '招聘配置')
+    const bossCfgDir = path.join(cfgRoot, 'boss')
+    const versionsDir = path.join(bossCfgDir, '版本')
+    const configPath = path.join(bossCfgDir, '当前配置.json')
+
+    const safe = await assertNoSymlinkPathChain(
+      [resolvedWs, cfgRoot, bossCfgDir, versionsDir],
+      configPath
+    )
+    if (!safe) {
+      return {
+        ok: false,
+        code: 'BOSS_CONFIG_UNSAFE_PATH',
+        message: `BOSS 槽位（${accountLabel}）配置路径检测到符号链接或非预期文件类型，已拒绝写入。`,
+        slotKey: resolved.slotKey,
+        accountId: slot.accountId,
+        accountLabel
+      }
+    }
+
+    const existing = await readJsonObjectOrNull(configPath)
+    if (!existing) {
+      return {
+        ok: false,
+        code: 'BOSS_WORKSPACE_CONFIG_MISSING',
+        message: `BOSS 槽位（${accountLabel}）缺少当前配置文件（招聘配置/boss/当前配置.json），请先完成账号初始化后再配置搜索畅聊卡策略。`,
+        slotKey: resolved.slotKey,
+        accountId: slot.accountId,
+        accountLabel
+      }
+    }
+
+    const accountObj =
+      existing.account && typeof existing.account === 'object' && !Array.isArray(existing.account)
+        ? (existing.account as Record<string, unknown>)
+        : null
+    const configExpectedUserId = pickNonEmptyString(accountObj?.expectedUserId)
+    const runtimeAccountId = pickNonEmptyString(status.accountId)
+    const paramExpectedUserId = pickNonEmptyString(params.expectedUserId)
+
+    if (
+      configExpectedUserId &&
+      runtimeAccountId &&
+      configExpectedUserId !== runtimeAccountId
+    ) {
+      return {
+        ok: false,
+        code: 'LOGIN_IDENTITY_MISMATCH',
+        message: `BOSS 槽位（${accountLabel}）运行态登录账号（${runtimeAccountId}）与工作区绑定账号（${configExpectedUserId}）不一致，已拒绝修改配置。`,
+        slotKey: resolved.slotKey,
+        accountId: slot.accountId,
+        accountLabel
+      }
+    }
+    if (
+      configExpectedUserId &&
+      paramExpectedUserId &&
+      configExpectedUserId !== paramExpectedUserId
+    ) {
+      return {
+        ok: false,
+        code: 'LOGIN_IDENTITY_MISMATCH',
+        message: `指定账号校验（${paramExpectedUserId}）与该 BOSS 槽位绑定账号（${configExpectedUserId}）不一致，已拒绝跨账号修改。`,
+        slotKey: resolved.slotKey,
+        accountId: slot.accountId,
+        accountLabel
+      }
+    }
+
+    const nowMs = this.now()
+    const nowIso = new Date(nowMs).toISOString()
+    const tsSlug = nowIso.replace(/[:.]/g, '-')
+    const prevRevision =
+      typeof existing.revision === 'number' &&
+      Number.isInteger(existing.revision) &&
+      existing.revision >= 0
+        ? existing.revision
+        : 0
+    const nextRevision = prevRevision + 1
+
+    const backupFile = `rev-${prevRevision}-${tsSlug}.json`
+    const backupPath = path.join(versionsDir, backupFile)
+    const prevPolicy =
+      existing.policy && typeof existing.policy === 'object' && !Array.isArray(existing.policy)
+        ? { ...(existing.policy as Record<string, unknown>) }
+        : {}
+    const prevApproval =
+      prevPolicy.paidSearchApproval &&
+      typeof prevPolicy.paidSearchApproval === 'object' &&
+      !Array.isArray(prevPolicy.paidSearchApproval)
+        ? { ...(prevPolicy.paidSearchApproval as Record<string, unknown>) }
+        : {}
+
+    const nextApproval: BossPaidSearchApprovalMeta = params.enabled
+      ? {
+          authorized: true,
+          authorizedAt: nowIso,
+          authorizedBy: params.authorizedBy?.trim() || 'hr-chat-via-zp',
+          userApprovalQuote: (params.userApprovalQuote ?? '').trim().slice(0, 300),
+          revokedAt: null
+        }
+      : {
+          authorized: false,
+          authorizedAt: pickNonEmptyString(prevApproval.authorizedAt),
+          authorizedBy: pickNonEmptyString(prevApproval.authorizedBy),
+          userApprovalQuote: pickNonEmptyString(prevApproval.userApprovalQuote),
+          revokedAt: nowIso,
+          ...(params.reason?.trim() ? { revokeReason: params.reason.trim().slice(0, 200) } : {})
+        }
+
+    const nextPolicy: Record<string, unknown> = {
+      ...prevPolicy,
+      paidSearchCardPolicy: params.enabled ? 'user-target-unlimited' : 'disabled',
+      paidSearchMaxCardsPerRound: params.enabled ? 'unlimited' : 0,
+      liveJobsPaidSearchAllowed: params.enabled,
+      paidSearchApproval: nextApproval
+    }
+    const nextConfig: Record<string, unknown> = {
+      ...existing,
+      revision: nextRevision,
+      updatedAt: nowIso,
+      policy: nextPolicy
+    }
+
+    // Re-verify symlink safety immediately prior to atomic 0600 backup & config write
+    const safeBeforeWrite = await assertNoSymlinkPathChain(
+      [resolvedWs, cfgRoot, bossCfgDir, versionsDir],
+      configPath
+    )
+    if (!safeBeforeWrite) {
+      return {
+        ok: false,
+        code: 'BOSS_CONFIG_UNSAFE_PATH',
+        message: `BOSS 槽位（${accountLabel}）配置写入前路径安全复检失败，已中止。`,
+        slotKey: resolved.slotKey,
+        accountId: slot.accountId,
+        accountLabel
+      }
+    }
+
+    await writeJsonFileAtomically0600(backupPath, existing)
+    await writeJsonFileAtomically0600(configPath, nextConfig)
+
+    return {
+      ok: true,
+      message: params.enabled
+        ? `已为 BOSS（${accountLabel}）开启搜索畅聊卡对话授权（不设单轮卡数上限，按本轮打招呼目标与真实余量 > 0 约束，绝不触发现金充值）。`
+        : `已关闭 BOSS（${accountLabel}）的搜索畅聊卡授权并锁回 0，后续仅使用免费推荐池。`,
+      slotKey: resolved.slotKey,
+      accountId: slot.accountId,
+      accountLabel,
+      revision: nextRevision,
+      backupFile,
+      backupPath,
+      authorized: params.enabled,
+      policyMode: params.enabled ? 'user-target-unlimited' : 'disabled',
+      paidSearchMaxCardsPerRound: params.enabled ? 'unlimited' : 0,
+      liveJobsPaidSearchAllowed: params.enabled,
+      paidSearchApproval: nextApproval
+    }
   }
 
   private armHandoverCooldown(slotKey: ChannelSlotKey): string | null {

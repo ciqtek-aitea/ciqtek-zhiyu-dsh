@@ -97,8 +97,88 @@ export interface ChannelQuotaSummary {
   chatCredits: number | null
   resumeViewCredits: number | null
   activeJobCount: number | null
+  communicationRemaining?: number | null
+  searchChatRemaining?: number | null
   rawSummary: string | null
   checkedAt: string
+}
+
+export type BossPaidSearchPolicyMode = 'disabled' | 'fixed-cap' | 'user-target-unlimited'
+
+export interface BossPaidSearchApprovalMeta {
+  authorized: boolean
+  authorizedAt?: string | null
+  authorizedBy?: string | null
+  userApprovalQuote?: string | null
+  revokedAt?: string | null
+  revokeReason?: string | null
+}
+
+export interface BossPaidSearchPolicyInfo {
+  authorized: boolean
+  policyMode: BossPaidSearchPolicyMode
+  accountId: string
+  accountLabel: string
+  searchChatCardsRemaining: number | null
+  communicationRemaining: number | null
+  balanceStatus: 'verified' | 'unavailable'
+  balanceVerifiedAt: string | null
+  recommendedFallbackTool: 'recruit_channel_recommend'
+  forbiddenUiMyth: string
+  unlockInstruction: string
+  actionCueZh: string
+}
+
+export interface BossSearchChatSummary {
+  accountId: string
+  accountLabel: string
+  communicationRemaining: number | null
+  searchChatCardsRemaining: number | null
+  authorized: boolean
+  policyMode: BossPaidSearchPolicyMode
+  summaryZh: string
+}
+
+export type OfflineJobArchiveState = 'unasked' | 'asked_once' | 'archived_muted' | 'keep_following'
+
+export interface CrossJobBacklogJobItem {
+  jobId: string
+  jobTitle: string
+  pendingDownloadCount: number
+  pendingAcceptCount: number
+  pendingReplyCount: number
+  totalUnresolved: number
+  jobStatusUnknown?: boolean
+  archiveState?: OfflineJobArchiveState
+}
+
+export interface CrossJobBacklogNotice {
+  platform: 'boss' | 'zhilian'
+  accountId: string
+  accountLabel: string
+  hasNotice: boolean
+  activeLiveJobsBacklog: {
+    totalJobs: number
+    pendingDownloadCount: number
+    pendingAcceptCount: number
+    pendingReplyCount: number
+    topJobs: CrossJobBacklogJobItem[]
+  }
+  offlineJobsBacklog: {
+    totalUnaskedJobs: number
+    pendingDownloadCount: number
+    pendingAcceptCount: number
+    pendingReplyCount: number
+    topUnaskedJobs: CrossJobBacklogJobItem[]
+  }
+  mutedOfflineJobCount: number
+  proactiveReminderZh: string | null
+}
+
+export interface NeverReconciledSlotSummary {
+  platform: 'boss' | 'zhilian'
+  accountId: string
+  accountLabel: string
 }
 
 export type ChannelInterventionKind = 'risk_or_auth' | 'workspace_or_config'

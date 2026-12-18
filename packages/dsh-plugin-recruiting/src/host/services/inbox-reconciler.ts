@@ -1,6 +1,10 @@
 import fs from 'node:fs/promises'
 import path from 'node:path'
-import type { PlatformId } from '../../shared/types.js'
+import type {
+  CrossJobBacklogJobItem,
+  CrossJobBacklogNotice,
+  PlatformId
+} from '../../shared/types.js'
 import {
   inspectLocalCandidateLedger,
   projectCompactInboxOutputDetailed,
@@ -14,8 +18,10 @@ import type {
   HistoryInspectionSummary,
   InboxReconcileStore,
   InboxThreadReconcileRecord,
-  ObservedInboxThreadInput
+  ObservedInboxThreadInput,
+  OfflineJobArchiveRecord
 } from './inbox-reconcile-store.js'
+import type { JobPromptStore, SlotOnlineJobsSnapshot } from './job-prompt-store.js'
 import type { CliExecutionResult, NodeCliRunner } from './node-cli-runner.js'
 import type { TalentPoolStore } from './talent-pool-store.js'
 
@@ -147,9 +153,10 @@ export function select72hBackstopCandidates(params: {
   threadStates: ReadonlyMap<string, InboxThreadReconcileRecord>
   coveredKeys: ReadonlySet<string>
   headroom: SafetyBudgetHeadroom
+  mutedJobIds?: ReadonlySet<string>
   nowMs?: number
 }): { candidates: LedgerBackstopCandidate[]; skippedReason: string | null } {
-  const { platform, ledgerIndex, threadStates, coveredKeys, headroom } = params
+  const { platform, ledgerIndex, threadStates, coveredKeys, headroom, mutedJobIds } = params
   const nowMs = params.nowMs ?? Date.now()
   if (!headroom.backstopAllowed) {
     return { candidates: [], skippedReason: headroom.skipReason ?? 'budget_headroom_low' }
@@ -177,6 +184,7 @@ export function select72hBackstopCandidates(params: {
     const thread = threadStates.get(uid)
     if (thread?.attachmentState === 'downloaded_verified') continue
     if (thread?.replyTriageState === 'declined') continue
+    if (thread?.jobId && mutedJobIds?.has(thread.jobId)) continue
 
     // Check if already covered in current fast sweep (by uid or any known alias)
     let isCovered = coveredKeys.has(uid)
@@ -427,14 +435,286 @@ function mergeZhilianConversationRows(unreadRows: unknown[], allRows: unknown[])
   return orderedKeys.map((k) => byKey.get(k)!).filter(Boolean)
 }
 
+const RECENT_REPLY_THRESHOLD_MS = 48 * 60 * 60_000
+const UNASSIGNED_JOB_BUCKET_ID = '__unassigned__'
+
+export interface ComputeCrossJobBacklogNoticeParams {
+  platform: PlatformId
+  accountId: string
+  accountLabel?: string | null
+  threads: readonly InboxThreadReconcileRecord[]
+  onlineSnapshot?: SlotOnlineJobsSnapshot | null
+  offlineJobStates?: ReadonlyMap<string, OfflineJobArchiveRecord>
+  excludeJobIds?: ReadonlySet<string>
+  verifiedAttachmentUids?: ReadonlySet<string>
+  nowMs?: number
+}
+
+/**
+ * Deterministic engine-level cross-job backlog & closed/offline job notice builder.
+ * Strictly scoped to `'boss'` and `'zhilian'` (100% zero-touch on `'liepin'` and `'51job'`).
+ * Never classifies a job as offline unless `onlineSnapshot` confirms it is offline or provides a
+ * fresh complete online jobs snapshot that omits it.
+ */
+export function computeCrossJobBacklogNotice(
+  params: ComputeCrossJobBacklogNoticeParams
+): CrossJobBacklogNotice | null {
+  if (params.platform !== 'boss' && params.platform !== 'zhilian') {
+    return null
+  }
+  const nowMs = params.nowMs ?? Date.now()
+  const accountId = (params.accountId ?? '').trim() || 'default'
+  const accountLabel = (params.accountLabel ?? '').trim() || (accountId === 'default' ? '主账号' : accountId)
+  const onlineSnapshot = params.onlineSnapshot ?? null
+  const offlineJobStates = params.offlineJobStates
+  const excludeJobIds = params.excludeJobIds
+  const verifiedAttachmentUids = params.verifiedAttachmentUids
+
+  let mutedOfflineJobCount = 0
+  if (offlineJobStates) {
+    for (const rec of offlineJobStates.values()) {
+      if (rec.archiveState === 'archived_muted') {
+        mutedOfflineJobCount += 1
+      }
+    }
+  }
+
+  interface JobBucket {
+    jobId: string
+    jobTitle: string
+    pendingDownloadCount: number
+    pendingAcceptCount: number
+    pendingReplyCount: number
+    hasRecentReplyWithin48h: boolean
+    isConfirmedOffline: boolean
+    jobStatusUnknown: boolean
+  }
+
+  const buckets = new Map<string, JobBucket>()
+
+  for (const t of params.threads) {
+    const isVerifiedInLedger = Boolean(verifiedAttachmentUids?.has(t.uid))
+    const isPendingAccept = !isVerifiedInLedger && t.attachmentState === 'pending_accept'
+    const isPendingDownload = !isVerifiedInLedger && t.attachmentState === 'pending_download'
+    const isPendingReply =
+      (t.replyTriageState === 'needs_reply' || t.replyTriageState === 'needs_hr_decision') &&
+      t.lastSenderType !== 'STAFF' &&
+      t.lastSenderType !== 'SYSTEM'
+
+    if (!isPendingAccept && !isPendingDownload && !isPendingReply) continue
+
+    const rawJobId = (t.jobId ?? '').trim() || UNASSIGNED_JOB_BUCKET_ID
+    const archiveRecord =
+      rawJobId !== UNASSIGNED_JOB_BUCKET_ID ? offlineJobStates?.get(rawJobId) : undefined
+    if (archiveRecord?.archiveState === 'archived_muted') continue
+
+    const isInActiveSet =
+      rawJobId !== UNASSIGNED_JOB_BUCKET_ID && Boolean(onlineSnapshot?.activeJobIds.has(rawJobId))
+    const isExplicitOffline =
+      rawJobId !== UNASSIGNED_JOB_BUCKET_ID && Boolean(onlineSnapshot?.offlineJobIds.has(rawJobId))
+    const isConfirmedOffline =
+      !isInActiveSet &&
+      (isExplicitOffline ||
+        Boolean(rawJobId !== UNASSIGNED_JOB_BUCKET_ID && onlineSnapshot?.hasFreshCompleteSnapshot === true))
+    const jobStatusUnknown = !isInActiveSet && !isConfirmedOffline
+
+    const resolvedTitle =
+      (rawJobId !== UNASSIGNED_JOB_BUCKET_ID ? onlineSnapshot?.jobTitlesById.get(rawJobId) : undefined) ??
+      archiveRecord?.jobTitle ??
+      t.jobTitle ??
+      (rawJobId === UNASSIGNED_JOB_BUCKET_ID ? '未归类岗位' : rawJobId)
+
+    let bucket = buckets.get(rawJobId)
+    if (!bucket) {
+      bucket = {
+        jobId: rawJobId,
+        jobTitle: resolvedTitle,
+        pendingDownloadCount: 0,
+        pendingAcceptCount: 0,
+        pendingReplyCount: 0,
+        hasRecentReplyWithin48h: false,
+        isConfirmedOffline,
+        jobStatusUnknown
+      }
+      buckets.set(rawJobId, bucket)
+    } else if (bucket.jobTitle === rawJobId && resolvedTitle !== rawJobId) {
+      bucket.jobTitle = resolvedTitle
+    }
+
+    if (isPendingDownload) bucket.pendingDownloadCount += 1
+    if (isPendingAccept) bucket.pendingAcceptCount += 1
+    if (isPendingReply) {
+      bucket.pendingReplyCount += 1
+      if (
+        typeof t.lastSeenMsgTimeMs === 'number' &&
+        Number.isFinite(t.lastSeenMsgTimeMs) &&
+        nowMs - t.lastSeenMsgTimeMs <= RECENT_REPLY_THRESHOLD_MS
+      ) {
+        bucket.hasRecentReplyWithin48h = true
+      }
+    }
+  }
+
+  const activeItems: CrossJobBacklogJobItem[] = []
+  const offlineUnaskedItems: CrossJobBacklogJobItem[] = []
+
+  for (const b of buckets.values()) {
+    const totalUnresolved = b.pendingDownloadCount + b.pendingAcceptCount + b.pendingReplyCount
+    if (totalUnresolved <= 0) continue
+
+    const archiveState =
+      b.jobId !== UNASSIGNED_JOB_BUCKET_ID
+        ? (offlineJobStates?.get(b.jobId)?.archiveState ?? 'unasked')
+        : 'unasked'
+
+    if (b.isConfirmedOffline) {
+      if (archiveState === 'archived_muted' || archiveState === 'asked_once') {
+        continue
+      }
+      if (archiveState === 'keep_following') {
+        if (excludeJobIds?.has(b.jobId)) continue
+        const qualifiesActive =
+          b.pendingDownloadCount >= 1 ||
+          b.pendingAcceptCount >= 1 ||
+          b.pendingReplyCount >= 3 ||
+          (b.pendingReplyCount >= 1 && b.hasRecentReplyWithin48h)
+        if (qualifiesActive) {
+          activeItems.push({
+            jobId: b.jobId,
+            jobTitle: b.jobTitle,
+            pendingDownloadCount: b.pendingDownloadCount,
+            pendingAcceptCount: b.pendingAcceptCount,
+            pendingReplyCount: b.pendingReplyCount,
+            totalUnresolved,
+            archiveState: 'keep_following'
+          })
+        }
+        continue
+      }
+      // archiveState === 'unasked'
+      offlineUnaskedItems.push({
+        jobId: b.jobId,
+        jobTitle: b.jobTitle,
+        pendingDownloadCount: b.pendingDownloadCount,
+        pendingAcceptCount: b.pendingAcceptCount,
+        pendingReplyCount: b.pendingReplyCount,
+        totalUnresolved,
+        archiveState: 'unasked'
+      })
+      continue
+    }
+
+    if (excludeJobIds?.has(b.jobId)) continue
+    const qualifiesActive =
+      b.pendingDownloadCount >= 1 ||
+      b.pendingAcceptCount >= 1 ||
+      b.pendingReplyCount >= 3 ||
+      (b.pendingReplyCount >= 1 && b.hasRecentReplyWithin48h)
+    if (qualifiesActive) {
+      activeItems.push({
+        jobId: b.jobId,
+        jobTitle: b.jobTitle,
+        pendingDownloadCount: b.pendingDownloadCount,
+        pendingAcceptCount: b.pendingAcceptCount,
+        pendingReplyCount: b.pendingReplyCount,
+        totalUnresolved,
+        ...(b.jobStatusUnknown ? { jobStatusUnknown: true } : {})
+      })
+    }
+  }
+
+  const sortJobItems = (a: CrossJobBacklogJobItem, b: CrossJobBacklogJobItem): number => {
+    const scoreA = (a.pendingDownloadCount + a.pendingAcceptCount) * 3 + a.pendingReplyCount
+    const scoreB = (b.pendingDownloadCount + b.pendingAcceptCount) * 3 + b.pendingReplyCount
+    if (scoreB !== scoreA) return scoreB - scoreA
+    return a.jobTitle.localeCompare(b.jobTitle, 'zh-CN')
+  }
+  activeItems.sort(sortJobItems)
+  offlineUnaskedItems.sort(sortJobItems)
+
+  const activeLiveJobsBacklog = {
+    totalJobs: activeItems.length,
+    pendingDownloadCount: activeItems.reduce((sum, x) => sum + x.pendingDownloadCount, 0),
+    pendingAcceptCount: activeItems.reduce((sum, x) => sum + x.pendingAcceptCount, 0),
+    pendingReplyCount: activeItems.reduce((sum, x) => sum + x.pendingReplyCount, 0),
+    topJobs: activeItems.slice(0, 5)
+  }
+  const offlineJobsBacklog = {
+    totalUnaskedJobs: offlineUnaskedItems.length,
+    pendingDownloadCount: offlineUnaskedItems.reduce((sum, x) => sum + x.pendingDownloadCount, 0),
+    pendingAcceptCount: offlineUnaskedItems.reduce((sum, x) => sum + x.pendingAcceptCount, 0),
+    pendingReplyCount: offlineUnaskedItems.reduce((sum, x) => sum + x.pendingReplyCount, 0),
+    topUnaskedJobs: offlineUnaskedItems.slice(0, 5)
+  }
+
+  const hasNotice = activeLiveJobsBacklog.totalJobs > 0 || offlineJobsBacklog.totalUnaskedJobs > 0
+
+  const formatCounts = (dl: number, acc: number, rep: number): string => {
+    const segs: string[] = []
+    if (dl > 0) segs.push(`${dl} 份候选人附件待下载`)
+    if (acc > 0) segs.push(`${acc} 份附件邀请待接收`)
+    if (rep > 0) segs.push(`${rep} 条待回复`)
+    return segs.join('、')
+  }
+
+  let proactiveReminderZh: string | null = null
+  if (hasNotice) {
+    const parts: string[] = []
+    if (activeLiveJobsBacklog.totalJobs > 0) {
+      const firstTitle = activeLiveJobsBacklog.topJobs[0]?.jobTitle ?? '相关岗位'
+      const scopeDesc =
+        activeLiveJobsBacklog.totalJobs > 1
+          ? `『${firstTitle}』等 ${activeLiveJobsBacklog.totalJobs} 个岗位`
+          : `『${firstTitle}』`
+      const countsDesc = formatCounts(
+        activeLiveJobsBacklog.pendingDownloadCount,
+        activeLiveJobsBacklog.pendingAcceptCount,
+        activeLiveJobsBacklog.pendingReplyCount
+      )
+      parts.push(
+        `其他在招岗（${scopeDesc}）还有 ${countsDesc}，请在本次回复末尾主动告知 HR 并询问是否顺手清理`
+      )
+    }
+    if (offlineJobsBacklog.totalUnaskedJobs > 0) {
+      const firstOfflineTitle = offlineJobsBacklog.topUnaskedJobs[0]?.jobTitle ?? '历史岗位'
+      const offlineDesc =
+        offlineJobsBacklog.totalUnaskedJobs > 1
+          ? `『${firstOfflineTitle}』等 ${offlineJobsBacklog.totalUnaskedJobs} 个已下线老岗位`
+          : `『${firstOfflineTitle}』`
+      const offlineCounts = formatCounts(
+        offlineJobsBacklog.pendingDownloadCount,
+        offlineJobsBacklog.pendingAcceptCount,
+        offlineJobsBacklog.pendingReplyCount
+      )
+      parts.push(
+        `另查到已下线老岗位${offlineDesc}下还有 ${offlineCounts}，请一次性询问 HR 是否全部忽略归档（以后不再重复提醒）`
+      )
+    }
+    proactiveReminderZh = `【跨岗存量提醒】${parts.join('；')}。`
+  }
+
+  return {
+    platform: params.platform,
+    accountId,
+    accountLabel,
+    hasNotice,
+    activeLiveJobsBacklog,
+    offlineJobsBacklog,
+    mutedOfflineJobCount,
+    proactiveReminderZh
+  }
+}
+
 export interface RunUnifiedInboxReconcileParams {
   platform: PlatformId
   accountId: string
+  accountLabel?: string | null
   workspaceDir: string
   stateDir?: string
   cliRunner: NodeCliRunner
   talentPoolStore?: TalentPoolStore
   reconcileStore: InboxReconcileStore
+  jobPromptStore?: JobPromptStore
   mode?: InboxReconcileMode
   tab?: string
   tag?: string
@@ -554,8 +834,8 @@ export async function runUnifiedInboxReconcile(
         }
       }
     } else if (platform === 'boss') {
+      // Omit `jobId` in `reconcile` mode (aligned with Zhilian) so cross-job candidate replies/attachments are never hidden
       primaryResult = await cliRunner.channelInbox('boss', {
-        jobId: params.jobId,
         before: params.before,
         incremental: true,
         maxHydrate: params.maxHydrate,
@@ -698,10 +978,12 @@ export async function runUnifiedInboxReconcile(
     resumeNumber: item.resumeNumber,
     sessionId: item.conversationId,
     jobId: item.jobNumber ?? item.jobId ?? item.encryptJobId,
+    jobTitle: item.jobTitle,
     origin: item.origin,
     lastMsgTimeMs: parseTimeMs(item.lastMsgTime),
     unreadCount: item.unreadCount,
     hasAttachmentHint: item.hasAttachmentHint,
+    hasExplicitAttachmentCard: item.hasExplicitAttachmentCard,
     pendingResumeAccept: item.pendingResumeAccept,
     lastSenderType: item.lastSenderType
   }))
@@ -712,6 +994,18 @@ export async function runUnifiedInboxReconcile(
     nowMs
   )
   await reconcileStore.recordReconcileRun(platform, accountId, { didAllTabSweep, nowMs })
+
+  // Load muted offline jobs (ONLY for 'boss' and 'zhilian' — zero-touch on Liepin & 51job)
+  const offlineJobStates =
+    platform === 'boss' || platform === 'zhilian'
+      ? await reconcileStore.listOfflineJobStatesForSlot(platform, accountId)
+      : new Map<string, OfflineJobArchiveRecord>()
+  const mutedOfflineJobIds = new Set<string>()
+  for (const rec of offlineJobStates.values()) {
+    if (rec.archiveState === 'archived_muted') {
+      mutedOfflineJobIds.add(rec.jobId)
+    }
+  }
 
   // Merge updated thread states for final projection
   const mergedThreadStates = new Map<string, InboxThreadReconcileRecord>(existingThreadMap)
@@ -730,19 +1024,23 @@ export async function runUnifiedInboxReconcile(
   const missingStorePendingRows: Record<string, unknown>[] = []
   for (const t of existingThreadsList) {
     if (coveredKeys.has(t.uid) || (t.candidateRef && coveredKeys.has(t.candidateRef))) continue
+    if (t.jobId && mutedOfflineJobIds.has(t.jobId)) continue
     const isPendingAtt =
       t.attachmentState === 'pending_accept' || t.attachmentState === 'pending_download'
     const isPendingReply =
-      t.replyTriageState === 'needs_download' ||
-      t.replyTriageState === 'needs_reply' ||
-      t.replyTriageState === 'needs_hr_decision'
+      (t.replyTriageState === 'needs_download' ||
+        t.replyTriageState === 'needs_reply' ||
+        t.replyTriageState === 'needs_hr_decision') &&
+      !(t.replyTriageState !== 'needs_download' && t.lastSenderType === 'STAFF')
     if (isPendingAtt || isPendingReply) {
       missingStorePendingRows.push({
         uid: t.uid,
         candidateRef: t.candidateRef ?? t.uid,
         sessionId: t.sessionId ?? undefined,
         jobId: t.jobId ?? undefined,
+        ...(t.jobTitle ? { jobTitle: t.jobTitle } : {}),
         origin: t.origin ?? 'unknown',
+        ...(t.lastSenderType ? { lastSenderType: t.lastSenderType } : {}),
         unreadCount: 0,
         hasAttachmentHint: isPendingAtt,
         pendingResumeAccept: t.attachmentState === 'pending_accept',
@@ -781,6 +1079,7 @@ export async function runUnifiedInboxReconcile(
         threadStates: mergedThreadStates,
         coveredKeys,
         headroom,
+        mutedJobIds: mutedOfflineJobIds.size > 0 ? mutedOfflineJobIds : undefined,
         nowMs
       })
     : { candidates: [], skippedReason: 'disabled_by_caller' }
@@ -825,40 +1124,90 @@ export async function runUnifiedInboxReconcile(
     recommendedHistoryChecks = queue
   }
 
+  const isItemMutedOfflineJob = (item: CompactInboxItem): boolean => {
+    if (mutedOfflineJobIds.size === 0) return false
+    const jKey = item.jobNumber ?? item.jobId ?? item.encryptJobId
+    return Boolean(jKey && mutedOfflineJobIds.has(jKey))
+  }
+
+  const unmutedOtherJobPendingAttachments = finalPass.projected.otherJobPendingAttachments?.filter(
+    (item) => !isItemMutedOfflineJob(item)
+  )
+
   const pendingAttachmentsCount = finalPass.allItems.filter(
     (item) =>
-      (item.hasAttachmentHint || item.pendingResumeAccept) &&
+      !isItemMutedOfflineJob(item) &&
+      (item.hasAttachmentHint ||
+        item.pendingResumeAccept ||
+        item.attachmentState === 'pending_download' ||
+        item.attachmentState === 'pending_accept') &&
       item.attachmentState !== 'downloaded_verified'
   ).length
   const pendingRepliesCount = finalPass.allItems.filter(
     (item) =>
-      ((item.unreadCount ?? 0) > 0 || item.replyTriageState === 'needs_reply' || item.replyTriageState === 'needs_hr_decision') &&
+      !isItemMutedOfflineJob(item) &&
+      ((item.unreadCount ?? 0) > 0 ||
+        item.replyTriageState === 'needs_reply' ||
+        item.replyTriageState === 'needs_hr_decision') &&
       item.lastSenderType !== 'STAFF' &&
+      item.lastSenderType !== 'SYSTEM' &&
       item.replyTriageState !== 'handled' &&
       item.replyTriageState !== 'declined'
   ).length
 
+  let crossJobBacklogNotice: CrossJobBacklogNotice | null = null
+  if (platform === 'boss' || platform === 'zhilian') {
+    const [slotThreadsAfterSave, onlineSnapshot] = await Promise.all([
+      reconcileStore.listThreadsForSlot(platform, accountId),
+      params.jobPromptStore
+        ? params.jobPromptStore.getSlotOnlineJobsSnapshot(platform, accountId, undefined, nowMs)
+        : Promise.resolve(null)
+    ])
+    const excludeSet =
+      effectiveTargetJobIds && effectiveTargetJobIds.length > 0
+        ? new Set(effectiveTargetJobIds.map((id) => id.trim()).filter(Boolean))
+        : undefined
+    crossJobBacklogNotice = computeCrossJobBacklogNotice({
+      platform,
+      accountId,
+      accountLabel: params.accountLabel,
+      threads: slotThreadsAfterSave,
+      onlineSnapshot,
+      offlineJobStates,
+      excludeJobIds: excludeSet,
+      verifiedAttachmentUids: ledgerIndex.verifiedAttachmentUids,
+      nowMs
+    })
+  }
+
   const reconcileSummary: InboxReconcileSummary = {
     pendingAttachmentCount: pendingAttachmentsCount,
     pendingReplyCount: pendingRepliesCount,
-    otherJobPendingAttachmentCount: finalPass.projected.otherJobPendingAttachments?.length ?? 0,
+    otherJobPendingAttachmentCount: unmutedOtherJobPendingAttachments?.length ?? 0,
     backstopCount: backstopResult.candidates.length,
     ...(backstopResult.skippedReason ? { backstopSkippedReason: backstopResult.skippedReason } : {}),
     ...(didAllTabSweep ? { didAllTabSweep: true } : {}),
     ...(recommendedHistoryChecks ? { recommendedHistoryChecks } : {})
   }
 
-  const projected: CompactInboxProjectionResult = {
+  const projectedBase: CompactInboxProjectionResult = {
     ...finalPass.projected,
+    ...(unmutedOtherJobPendingAttachments && unmutedOtherJobPendingAttachments.length > 0
+      ? { otherJobPendingAttachments: unmutedOtherJobPendingAttachments }
+      : {}),
+    ...(crossJobBacklogNotice ? { crossJobBacklogNotice } : {}),
     ...(backstopResult.candidates.length > 0
       ? { ledgerBackstopCandidates: backstopResult.candidates }
       : {}),
     reconcileSummary
   }
+  if (!unmutedOtherJobPendingAttachments || unmutedOtherJobPendingAttachments.length === 0) {
+    delete projectedBase.otherJobPendingAttachments
+  }
 
   return {
     cliResult: primaryResult,
-    projected,
+    projected: projectedBase,
     allItems: finalPass.allItems,
     pendingAttachmentsCount,
     pendingRepliesCount

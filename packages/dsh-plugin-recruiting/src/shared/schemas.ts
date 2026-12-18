@@ -636,11 +636,18 @@ export const zhiyuSyncResultsInputSchema = z.object({
   maxBatches: z.number().int().min(1).max(50).optional()
 })
 
+export const slotOnlineJobsSyncMetaSchema = z.object({
+  syncedAt: z.string().min(1),
+  complete: z.boolean(),
+  activeJobCount: z.number().int().nonnegative()
+})
+
 export const jobPromptFileSchema = z.object({
   version: z.literal(1),
   updatedAt: z.string().min(1),
   items: z.array(jobPromptRecordSchema),
-  archivedJobs: z.array(archivedJobSnapshotSchema).optional().default([])
+  archivedJobs: z.array(archivedJobSnapshotSchema).optional().default([]),
+  slotSyncMeta: z.record(z.string(), slotOnlineJobsSyncMetaSchema).optional().default({})
 })
 
 export const upsertJobPromptInputSchema = z.object({

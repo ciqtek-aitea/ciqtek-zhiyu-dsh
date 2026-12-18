@@ -24,8 +24,8 @@
   - `recruit_channel_clear_dead_lock`：**仅限招聘总控 `@zp` · 离线零网络一键彻底清除死进程写锁（含 SQLite `actions` 同步结案）**（四重代码硬门禁：① 仅 `@zp` 主对话可用，子专员/`@xs`/外部钉钉会话硬拒；② 定时任务/后台巡检/自动唤醒回合硬拒；③ 仅清死进程锁、未决意图与 SQLite 未决行，活跃 PID 硬拒且绝不触碰 `platform-stop.json`/`state.hold` 风控锁；④ 强制 `chmod 700` / `0600` 备份与 SQLite 完整性校验、0 网络永不重发）。当 HR 在主对话明确要求清锁/恢复时，由 `@zp` 直接一次调用扫清全槽位并用 2~3 行中文大白话汇报恢复结果（不反复盘问 HR）。
   - **`@zp` 专属大管家 6 工具（子专员/`@beisen`/`@xs`/外部钉钉会话代码级硬禁止，写操作仅限 HR 主对话直接指令）**：
     - `recruit_channel_handover_control`：查看四平台托管/人工接管状态，或切换 `manual_human_takeover` ↔ AI 就绪态（绝不解除 `platform-stop.json` 风控锁）。
-    - `recruit_ops_control`：1 次零外网调用查看全部招聘定时任务、滞留 `blocked` 工单与活跃 CLI 状态，并安全暂停/恢复/触发定时任务或清理滞留废单（绝不强杀活跃 CLI 进程）。
-    - `recruit_local_ledger_summary` / `recruit_local_candidate_lookup`：100% 离线 `<100ms` 聚合四平台本地 SQLite 账本、校准台档案与智联日配额（35 招呼 / 15 导出），秒出收班日报与跨平台候选人历史（同名歧义保护、零路径泄露）。
+    - `recruit_ops_control`：1 次零外网调用查看全部招聘定时任务、滞留 `blocked` 工单、活跃 CLI、BOSS 搜索畅聊卡授权态与跨岗积压（`overview`），并安全暂停/恢复/触发定时任务、清理滞留废单（绝不强杀活跃 CLI 进程）、按账号开启/关闭 BOSS 搜索畅聊卡对话授权（`configure_boss_paid_search`，不设单轮卡数上限、零现金充值、严禁引导点击不存在的「BOSS 页签预算开关」）以及归档静音 BOSS/智联已下线老岗位（`set_offline_job_archive_state`）。
+    - `recruit_local_ledger_summary` / `recruit_local_candidate_lookup`：100% 离线 `<100ms` 聚合四平台本地 SQLite 账本、校准台档案、BOSS/智联跨岗存量积压提醒（`crossJobBacklogNotices` / `neverReconciledSlots`）与智联日配额（35 招呼 / 15 导出），秒出收班日报与跨平台候选人历史（同名歧义保护、零路径泄露）。
     - `recruit_calibration_manage`：对话式标记校准台候选人人工判定与备注、定稿岗位并开关自动推知遇（严守水位线绝不补推历史旧附件）、检查与确认重试失败推送（硬拒退出码 4 未知态与人工不合适）、清理草稿岗位。
     - `recruit_zhiyu_query`：复用当前 HR 本人 OneID 设备码凭据严格只读直查知遇筛选进展、面试官待筛积压与部门统计（非管理员自动优雅降级为本人可见批次，绝不分发 `sk_analytics_ro_*` 全局令牌）。
 - **北森 Mavens+ AI 电话外呼工具（3 个，仅限 `@beisen` 与 `@zp`，其他寻聘专员/`@xs`/外部钉钉 `[DINGTALK_HM_SESSION]` 硬禁）**：

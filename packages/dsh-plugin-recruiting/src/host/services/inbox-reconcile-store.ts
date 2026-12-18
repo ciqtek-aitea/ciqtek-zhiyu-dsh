@@ -2,7 +2,11 @@ import { randomUUID } from 'node:crypto'
 import fs from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
-import type { PlatformId } from '../../shared/types.js'
+import type { OfflineJobArchiveState, PlatformId } from '../../shared/types.js'
+
+export type { OfflineJobArchiveState }
+
+export type InboxAttachmentEvidence = 'card' | 'accept' | 'history' | 'text_hint'
 
 export type InboxAttachmentState =
   | 'none'
@@ -25,16 +29,30 @@ export interface InboxThreadReconcileRecord {
   candidateRef?: string | null
   sessionId?: string | null
   jobId?: string | null
+  jobTitle?: string | null
   origin?: 'recruiterInitiated' | 'candidateInitiated' | 'unknown'
+  lastSenderType?: 'CANDIDATE' | 'STAFF' | 'SYSTEM' | null
   lastSeenMsgTimeMs: number | null
   lastSeenMsgId: string | null
   lastHandledMsgTimeMs: number | null
   lastHandledMsgId: string | null
   attachmentState: InboxAttachmentState
+  attachmentEvidence?: InboxAttachmentEvidence | null
   verifiedAttachmentSha256?: string | null
   replyTriageState: InboxReplyTriageState
   lastCheckedAtMs: number
   updatedAtMs: number
+}
+
+export interface OfflineJobArchiveRecord {
+  platform: PlatformId
+  accountId: string
+  jobId: string
+  jobTitle?: string | null
+  archiveState: OfflineJobArchiveState
+  updatedAtMs: number
+  confirmedByUser?: boolean
+  reason?: string | null
 }
 
 export interface InboxSlotMetaRecord {
@@ -55,6 +73,7 @@ export interface InboxReconcileStateFile {
   slots: Record<string, InboxSlotMetaRecord>
   threads: Record<string, InboxThreadReconcileRecord>
   aliases: Record<string, InboxAliasRecord>
+  offlineJobs?: Record<string, OfflineJobArchiveRecord>
 }
 
 export interface ObservedInboxThreadInput {
@@ -63,11 +82,13 @@ export interface ObservedInboxThreadInput {
   resumeNumber?: string | null
   sessionId?: string | null
   jobId?: string | null
+  jobTitle?: string | null
   origin?: string | null
   lastMsgTimeMs?: number | null
   lastMsgId?: string | null
   unreadCount?: number | null
   hasAttachmentHint?: boolean
+  hasExplicitAttachmentCard?: boolean
   pendingResumeAccept?: boolean
   lastSenderType?: 'CANDIDATE' | 'STAFF' | 'SYSTEM' | null
   needsHrDecision?: boolean
@@ -78,6 +99,7 @@ export interface HistoryInspectionSummary {
   resumeNumber?: string | null
   sessionId?: string | null
   jobId?: string | null
+  jobTitle?: string | null
   latestMsgTimeMs?: number | null
   latestMsgId?: string | null
   hasPendingAttachment?: boolean
@@ -121,6 +143,45 @@ const VALID_TRIAGE_STATES = new Set<InboxReplyTriageState>([
   'handled',
   'declined'
 ])
+const VALID_ATTACHMENT_EVIDENCES = new Set<InboxAttachmentEvidence>([
+  'card',
+  'accept',
+  'history',
+  'text_hint'
+])
+const VALID_SENDER_TYPES = new Set<'CANDIDATE' | 'STAFF' | 'SYSTEM'>([
+  'CANDIDATE',
+  'STAFF',
+  'SYSTEM'
+])
+const VALID_OFFLINE_JOB_STATES = new Set<OfflineJobArchiveState>([
+  'unasked',
+  'asked_once',
+  'archived_muted',
+  'keep_following'
+])
+
+function normalizeJobTitleToken(value?: string | null): string | null {
+  if (typeof value !== 'string') return null
+  const clean = value.replace(/[\r\n\0]+/g, ' ').replace(/\s+/g, ' ').trim()
+  if (!clean) return null
+  return clean.length <= 60 ? clean : clean.slice(0, 60)
+}
+
+function normalizeShortReason(value?: string | null): string | null {
+  if (typeof value !== 'string') return null
+  const clean = value.replace(/[\r\n\0]+/g, ' ').replace(/\s+/g, ' ').trim()
+  if (!clean) return null
+  return clean.length <= 120 ? clean : clean.slice(0, 120)
+}
+
+export function buildOfflineJobKey(
+  platform: PlatformId,
+  accountId: string | null | undefined,
+  jobId: string
+): string {
+  return `${platform}:${normalizeAccountId(accountId)}:${jobId.trim()}`
+}
 
 function normalizeAccountId(accountId?: string | null): string {
   const clean = typeof accountId === 'string' ? accountId.trim() : ''
@@ -335,6 +396,17 @@ export class InboxReconcileStore {
         ? (rec.replyTriageState as InboxReplyTriageState)
         : 'none'
       const key = buildInboxThreadKey(platform, accountId, uid)
+      const jobTitle = normalizeJobTitleToken(rec.jobTitle as string | undefined)
+      const lastSenderType = VALID_SENDER_TYPES.has(
+        rec.lastSenderType as 'CANDIDATE' | 'STAFF' | 'SYSTEM'
+      )
+        ? (rec.lastSenderType as 'CANDIDATE' | 'STAFF' | 'SYSTEM')
+        : null
+      const attachmentEvidence = VALID_ATTACHMENT_EVIDENCES.has(
+        rec.attachmentEvidence as InboxAttachmentEvidence
+      )
+        ? (rec.attachmentEvidence as InboxAttachmentEvidence)
+        : null
       base.threads[key] = {
         platform,
         accountId,
@@ -348,7 +420,9 @@ export class InboxReconcileStore {
         ...(normalizeIdToken(rec.jobId as string | undefined)
           ? { jobId: normalizeIdToken(rec.jobId as string | undefined) }
           : {}),
+        ...(jobTitle ? { jobTitle } : {}),
         origin: normalizeOrigin(rec.origin as string | undefined),
+        ...(lastSenderType ? { lastSenderType } : {}),
         lastSeenMsgTimeMs:
           typeof rec.lastSeenMsgTimeMs === 'number' && Number.isFinite(rec.lastSeenMsgTimeMs)
             ? rec.lastSeenMsgTimeMs
@@ -360,6 +434,7 @@ export class InboxReconcileStore {
             : null,
         lastHandledMsgId: normalizeIdToken(rec.lastHandledMsgId as string | undefined),
         attachmentState,
+        ...(attachmentEvidence ? { attachmentEvidence } : {}),
         ...(isValidSha256(rec.verifiedAttachmentSha256 as string | undefined)
           ? { verifiedAttachmentSha256: isValidSha256(rec.verifiedAttachmentSha256 as string | undefined) }
           : {}),
@@ -390,6 +465,40 @@ export class InboxReconcileStore {
             ? rec.updatedAtMs
             : 0
       }
+    }
+    const rawOfflineJobs =
+      obj.offlineJobs && typeof obj.offlineJobs === 'object' && !Array.isArray(obj.offlineJobs)
+        ? (obj.offlineJobs as Record<string, unknown>)
+        : {}
+    const sanitizedOfflineJobs: Record<string, OfflineJobArchiveRecord> = {}
+    for (const v of Object.values(rawOfflineJobs)) {
+      if (!v || typeof v !== 'object' || Array.isArray(v)) continue
+      const rec = v as Record<string, unknown>
+      const platform = rec.platform as PlatformId
+      const jobId = normalizeIdToken(rec.jobId as string | undefined)
+      const archiveState = rec.archiveState as OfflineJobArchiveState
+      if (!VALID_PLATFORMS.has(platform) || !jobId || !VALID_OFFLINE_JOB_STATES.has(archiveState)) {
+        continue
+      }
+      const accountId = normalizeAccountId(rec.accountId as string | undefined)
+      const jobTitle = normalizeJobTitleToken(rec.jobTitle as string | undefined)
+      const reason = normalizeShortReason(rec.reason as string | undefined)
+      sanitizedOfflineJobs[buildOfflineJobKey(platform, accountId, jobId)] = {
+        platform,
+        accountId,
+        jobId,
+        ...(jobTitle ? { jobTitle } : {}),
+        archiveState,
+        updatedAtMs:
+          typeof rec.updatedAtMs === 'number' && Number.isFinite(rec.updatedAtMs)
+            ? rec.updatedAtMs
+            : 0,
+        ...(typeof rec.confirmedByUser === 'boolean' ? { confirmedByUser: rec.confirmedByUser } : {}),
+        ...(reason ? { reason } : {})
+      }
+    }
+    if (Object.keys(sanitizedOfflineJobs).length > 0) {
+      base.offlineJobs = sanitizedOfflineJobs
     }
     return base
   }
@@ -680,11 +789,44 @@ export class InboxReconcileStore {
         const nextSeenMsgId = normalizeIdToken(item.lastMsgId) ?? prev?.lastSeenMsgId ?? null
 
         let attachmentState: InboxAttachmentState = prev?.attachmentState ?? 'none'
+        let attachmentEvidence: InboxAttachmentEvidence | null = prev?.attachmentEvidence ?? null
+        let healedStaffFalsePositive = false
+
         if (attachmentState !== 'downloaded_verified') {
           if (item.pendingResumeAccept === true) {
             attachmentState = 'pending_accept'
-          } else if (item.hasAttachmentHint === true) {
-            attachmentState = attachmentState === 'pending_accept' ? 'pending_accept' : 'pending_download'
+            attachmentEvidence = 'accept'
+          } else if (item.hasExplicitAttachmentCard === true) {
+            attachmentState =
+              attachmentState === 'pending_accept' ? 'pending_accept' : 'pending_download'
+            attachmentEvidence = attachmentEvidence === 'history' ? 'history' : 'card'
+          } else if (
+            item.hasAttachmentHint === true &&
+            item.lastSenderType !== 'STAFF' &&
+            item.lastSenderType !== 'SYSTEM'
+          ) {
+            attachmentState =
+              attachmentState === 'pending_accept' ? 'pending_accept' : 'pending_download'
+            if (
+              attachmentEvidence !== 'card' &&
+              attachmentEvidence !== 'history' &&
+              attachmentEvidence !== 'accept'
+            ) {
+              attachmentEvidence = 'text_hint'
+            }
+          } else if (
+            attachmentState === 'pending_download' &&
+            item.lastSenderType === 'STAFF' &&
+            !item.hasAttachmentHint &&
+            !item.pendingResumeAccept &&
+            !item.hasExplicitAttachmentCard &&
+            attachmentEvidence !== 'card' &&
+            attachmentEvidence !== 'history' &&
+            attachmentEvidence !== 'accept'
+          ) {
+            attachmentState = 'none'
+            attachmentEvidence = null
+            healedStaffFalsePositive = true
           }
         }
 
@@ -695,9 +837,12 @@ export class InboxReconcileStore {
           (nextSeenMsgId !== null && lastHandledId !== null && nextSeenMsgId !== lastHandledId)
         )
         const hasUnread = typeof item.unreadCount === 'number' && item.unreadCount > 0
-        const fromCandidate = item.lastSenderType !== 'STAFF'
+        const fromCandidate = item.lastSenderType !== 'STAFF' && item.lastSenderType !== 'SYSTEM'
 
         let replyTriageState: InboxReplyTriageState = prev?.replyTriageState ?? 'none'
+        if (healedStaffFalsePositive && replyTriageState === 'needs_download') {
+          replyTriageState = 'none'
+        }
         if (attachmentState === 'pending_accept' || attachmentState === 'pending_download') {
           replyTriageState = 'needs_download'
         } else if (item.needsHrDecision === true) {
@@ -711,6 +856,9 @@ export class InboxReconcileStore {
           replyTriageState = 'needs_reply'
         }
 
+        const nextJobTitle = normalizeJobTitleToken(item.jobTitle) ?? prev?.jobTitle ?? null
+        const nextSenderType = item.lastSenderType ?? prev?.lastSenderType ?? null
+
         const nextRec: InboxThreadReconcileRecord = {
           platform,
           accountId: cleanAccount,
@@ -720,12 +868,15 @@ export class InboxReconcileStore {
           ...(normalizeIdToken(item.jobId) || prev?.jobId
             ? { jobId: normalizeIdToken(item.jobId) ?? prev?.jobId ?? null }
             : {}),
+          ...(nextJobTitle ? { jobTitle: nextJobTitle } : {}),
           origin: item.origin ? normalizeOrigin(item.origin) : (prev?.origin ?? 'unknown'),
+          ...(nextSenderType ? { lastSenderType: nextSenderType } : {}),
           lastSeenMsgTimeMs: nextSeenTime,
           lastSeenMsgId: nextSeenMsgId,
           lastHandledMsgTimeMs: lastHandledTime,
           lastHandledMsgId: lastHandledId,
           attachmentState,
+          ...(attachmentEvidence ? { attachmentEvidence } : {}),
           ...(prev?.verifiedAttachmentSha256
             ? { verifiedAttachmentSha256: prev.verifiedAttachmentSha256 }
             : {}),
@@ -780,15 +931,26 @@ export class InboxReconcileStore {
       const nextSeenId = normalizeIdToken(summary.latestMsgId) ?? prev?.lastSeenMsgId ?? null
 
       let attachmentState: InboxAttachmentState = prev?.attachmentState ?? 'none'
+      let attachmentEvidence: InboxAttachmentEvidence | null = prev?.attachmentEvidence ?? null
+      let healedFromHistory = false
       if (attachmentState !== 'downloaded_verified') {
         if (summary.pendingResumeAccept === true) {
           attachmentState = 'pending_accept'
+          attachmentEvidence = 'accept'
         } else if (summary.hasPendingAttachment === true) {
           attachmentState = 'pending_download'
+          attachmentEvidence = 'history'
+        } else if (summary.hasPendingAttachment === false && attachmentState === 'pending_download') {
+          attachmentState = 'none'
+          attachmentEvidence = null
+          healedFromHistory = true
         }
       }
 
       let replyTriageState: InboxReplyTriageState = prev?.replyTriageState ?? 'none'
+      if (healedFromHistory && replyTriageState === 'needs_download') {
+        replyTriageState = 'none'
+      }
       if (summary.candidateDeclined === true) {
         replyTriageState = 'declined'
       } else if (attachmentState === 'pending_accept' || attachmentState === 'pending_download') {
@@ -798,6 +960,8 @@ export class InboxReconcileStore {
       } else if (summary.hasUnansweredQuestion === true) {
         replyTriageState = 'needs_reply'
       }
+
+      const nextJobTitle = normalizeJobTitleToken(summary.jobTitle) ?? prev?.jobTitle ?? null
 
       const nextRec: InboxThreadReconcileRecord = {
         platform,
@@ -812,12 +976,15 @@ export class InboxReconcileStore {
         ...(normalizeIdToken(summary.jobId) || prev?.jobId
           ? { jobId: normalizeIdToken(summary.jobId) ?? prev?.jobId ?? null }
           : {}),
+        ...(nextJobTitle ? { jobTitle: nextJobTitle } : {}),
         origin: prev?.origin ?? 'unknown',
+        ...(prev?.lastSenderType ? { lastSenderType: prev.lastSenderType } : {}),
         lastSeenMsgTimeMs: nextSeenTime,
         lastSeenMsgId: nextSeenId,
         lastHandledMsgTimeMs: prev?.lastHandledMsgTimeMs ?? null,
         lastHandledMsgId: prev?.lastHandledMsgId ?? null,
         attachmentState,
+        ...(attachmentEvidence ? { attachmentEvidence } : {}),
         ...(prev?.verifiedAttachmentSha256
           ? { verifiedAttachmentSha256: prev.verifiedAttachmentSha256 }
           : {}),
@@ -852,12 +1019,15 @@ export class InboxReconcileStore {
         ...(prev?.candidateRef ? { candidateRef: prev.candidateRef } : {}),
         ...(prev?.sessionId ? { sessionId: prev.sessionId } : {}),
         ...(prev?.jobId ? { jobId: prev.jobId } : {}),
+        ...(prev?.jobTitle ? { jobTitle: prev.jobTitle } : {}),
         origin: prev?.origin ?? 'unknown',
+        ...(prev?.lastSenderType ? { lastSenderType: prev.lastSenderType } : {}),
         lastSeenMsgTimeMs: prev?.lastSeenMsgTimeMs ?? null,
         lastSeenMsgId: prev?.lastSeenMsgId ?? null,
         lastHandledMsgTimeMs: prev?.lastHandledMsgTimeMs ?? null,
         lastHandledMsgId: prev?.lastHandledMsgId ?? null,
         attachmentState: 'pending_download',
+        attachmentEvidence: prev?.attachmentEvidence ?? 'accept',
         ...(prev?.verifiedAttachmentSha256
           ? { verifiedAttachmentSha256: prev.verifiedAttachmentSha256 }
           : {}),
@@ -896,7 +1066,9 @@ export class InboxReconcileStore {
         ...(prev?.candidateRef ? { candidateRef: prev.candidateRef } : {}),
         ...(prev?.sessionId ? { sessionId: prev.sessionId } : {}),
         ...(prev?.jobId ? { jobId: prev.jobId } : {}),
+        ...(prev?.jobTitle ? { jobTitle: prev.jobTitle } : {}),
         origin: prev?.origin ?? 'unknown',
+        ...(prev?.lastSenderType ? { lastSenderType: prev.lastSenderType } : {}),
         lastSeenMsgTimeMs: prev?.lastSeenMsgTimeMs ?? null,
         lastSeenMsgId: prev?.lastSeenMsgId ?? null,
         lastHandledMsgTimeMs: stillNeedsReply
@@ -906,6 +1078,7 @@ export class InboxReconcileStore {
           ? (prev?.lastHandledMsgId ?? null)
           : (prev?.lastSeenMsgId ?? prev?.lastHandledMsgId ?? null),
         attachmentState: 'downloaded_verified',
+        ...(prev?.attachmentEvidence ? { attachmentEvidence: prev.attachmentEvidence } : {}),
         ...(validSha ? { verifiedAttachmentSha256: validSha } : {}),
         replyTriageState: stillNeedsReply ? prev!.replyTriageState : 'handled',
         lastCheckedAtMs: ts,
@@ -948,12 +1121,15 @@ export class InboxReconcileStore {
         ...(prev?.candidateRef ? { candidateRef: prev.candidateRef } : {}),
         ...(prev?.sessionId ? { sessionId: prev.sessionId } : {}),
         ...(prev?.jobId ? { jobId: prev.jobId } : {}),
+        ...(prev?.jobTitle ? { jobTitle: prev.jobTitle } : {}),
         origin: prev?.origin ?? 'unknown',
+        ...(prev?.lastSenderType ? { lastSenderType: prev.lastSenderType } : {}),
         lastSeenMsgTimeMs: prev?.lastSeenMsgTimeMs ?? throughTime,
         lastSeenMsgId: prev?.lastSeenMsgId ?? throughId,
         lastHandledMsgTimeMs: Math.max(prev?.lastHandledMsgTimeMs ?? 0, throughTime),
         lastHandledMsgId: throughId,
         attachmentState: prev?.attachmentState ?? 'none',
+        ...(prev?.attachmentEvidence ? { attachmentEvidence: prev.attachmentEvidence } : {}),
         ...(prev?.verifiedAttachmentSha256
           ? { verifiedAttachmentSha256: prev.verifiedAttachmentSha256 }
           : {}),
@@ -986,5 +1162,79 @@ export class InboxReconcileStore {
       return { unresolved: true, reason: 'needs_reply' }
     }
     return { unresolved: false }
+  }
+
+  async getOfflineJobState(
+    platform: PlatformId,
+    accountId: string | null | undefined,
+    jobId: string
+  ): Promise<OfflineJobArchiveRecord | null> {
+    const cleanJobId = normalizeIdToken(jobId)
+    if (!cleanJobId) return null
+    const state = await this.load()
+    const key = buildOfflineJobKey(platform, accountId, cleanJobId)
+    return state.offlineJobs?.[key] ?? null
+  }
+
+  async listOfflineJobStatesForSlot(
+    platform: PlatformId,
+    accountId?: string | null
+  ): Promise<Map<string, OfflineJobArchiveRecord>> {
+    const state = await this.load()
+    const cleanAccount = normalizeAccountId(accountId)
+    const prefix = `${platform}:${cleanAccount}:`
+    const out = new Map<string, OfflineJobArchiveRecord>()
+    if (!state.offlineJobs) return out
+    for (const [key, rec] of Object.entries(state.offlineJobs)) {
+      if (key.startsWith(prefix)) {
+        out.set(rec.jobId, rec)
+      }
+    }
+    return out
+  }
+
+  async setOfflineJobArchiveStates(
+    platform: PlatformId,
+    accountId: string | null | undefined,
+    entries: ReadonlyArray<{
+      jobId: string
+      jobTitle?: string | null
+      archiveState: OfflineJobArchiveState
+      confirmedByUser?: boolean
+      reason?: string | null
+    }>,
+    nowMs?: number
+  ): Promise<OfflineJobArchiveRecord[]> {
+    return this.runSerializedMutation((state, defaultNowMs) => {
+      const ts = nowMs ?? defaultNowMs
+      const cleanAccount = normalizeAccountId(accountId)
+      if (!state.offlineJobs) state.offlineJobs = {}
+      const updated: OfflineJobArchiveRecord[] = []
+      for (const entry of entries) {
+        const cleanJobId = normalizeIdToken(entry.jobId)
+        if (!cleanJobId || !VALID_OFFLINE_JOB_STATES.has(entry.archiveState)) continue
+        const key = buildOfflineJobKey(platform, cleanAccount, cleanJobId)
+        const prev = state.offlineJobs[key]
+        const nextTitle = normalizeJobTitleToken(entry.jobTitle) ?? prev?.jobTitle ?? null
+        const nextReason = normalizeShortReason(entry.reason) ?? prev?.reason ?? null
+        const rec: OfflineJobArchiveRecord = {
+          platform,
+          accountId: cleanAccount,
+          jobId: cleanJobId,
+          ...(nextTitle ? { jobTitle: nextTitle } : {}),
+          archiveState: entry.archiveState,
+          updatedAtMs: ts,
+          ...(entry.confirmedByUser !== undefined
+            ? { confirmedByUser: entry.confirmedByUser }
+            : prev?.confirmedByUser !== undefined
+              ? { confirmedByUser: prev.confirmedByUser }
+              : {}),
+          ...(nextReason ? { reason: nextReason } : {})
+        }
+        state.offlineJobs[key] = rec
+        updated.push(rec)
+      }
+      return updated
+    })
   }
 }

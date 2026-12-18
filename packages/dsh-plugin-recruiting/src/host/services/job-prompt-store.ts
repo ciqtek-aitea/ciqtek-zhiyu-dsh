@@ -656,11 +656,26 @@ export function extractLiveLiepinJobs(payload: unknown): LiveJobDiscoveryItem[] 
   return extractLivePlatformJobs('liepin', payload)
 }
 
+export interface SlotOnlineJobsSyncMeta {
+  syncedAt: string
+  complete: boolean
+  activeJobCount: number
+}
+
+export interface SlotOnlineJobsSnapshot {
+  hasFreshCompleteSnapshot: boolean
+  activeJobIds: Set<string>
+  offlineJobIds: Set<string>
+  jobTitlesById: Map<string, string>
+  syncedAt: string | null
+}
+
 interface JobPromptFileData {
   version: 1
   updatedAt: string
   items: JobPromptRecord[]
   archivedJobs: ArchivedJobSnapshot[]
+  slotSyncMeta?: Record<string, SlotOnlineJobsSyncMeta>
 }
 
 export interface ReconcileLiveJobsResult {
@@ -776,7 +791,8 @@ export class JobPromptStore {
       version: 1,
       updatedAt: new Date().toISOString(),
       items: [],
-      archivedJobs: []
+      archivedJobs: [],
+      slotSyncMeta: {}
     }
   }
 
@@ -787,7 +803,10 @@ export class JobPromptStore {
       items: [...data.items].sort((a, b) => Date.parse(b.updatedAt) - Date.parse(a.updatedAt)),
       archivedJobs: [...data.archivedJobs].sort(
         (a, b) => Date.parse(b.lastSeenOnlineAt) - Date.parse(a.lastSeenOnlineAt)
-      )
+      ),
+      ...(data.slotSyncMeta && Object.keys(data.slotSyncMeta).length > 0
+        ? { slotSyncMeta: data.slotSyncMeta }
+        : {})
     }
     await atomicWriteJson0600(this.getFilePath(), payload)
   }
@@ -1062,7 +1081,8 @@ export class JobPromptStore {
         version: 1,
         updatedAt: nowIso,
         items: nextItems,
-        archivedJobs: file.archivedJobs
+        archivedJobs: file.archivedJobs,
+        slotSyncMeta: file.slotSyncMeta
       })
       return record
     })
@@ -1108,7 +1128,8 @@ export class JobPromptStore {
         version: 1,
         updatedAt: nowIso,
         items: nextItems,
-        archivedJobs: file.archivedJobs
+        archivedJobs: file.archivedJobs,
+        slotSyncMeta: file.slotSyncMeta
       })
       return updated
     })
@@ -1127,7 +1148,8 @@ export class JobPromptStore {
         version: 1,
         updatedAt: new Date().toISOString(),
         items: nextItems,
-        archivedJobs: file.archivedJobs
+        archivedJobs: file.archivedJobs,
+        slotSyncMeta: file.slotSyncMeta
       })
       return { deleted: true }
     })
@@ -1358,11 +1380,26 @@ export class JobPromptStore {
         }
       }
 
+      const nextSlotSyncMeta: Record<string, SlotOnlineJobsSyncMeta> = {
+        ...(file.slotSyncMeta ?? {})
+      }
+      if (platform !== 'all') {
+        for (const bucket of buckets.values()) {
+          const metaKey = `${platform}:${bucket.accountScope}`
+          nextSlotSyncMeta[metaKey] = {
+            syncedAt: nowIso,
+            complete: !options.skipOfflineReconcile,
+            activeJobCount: bucket.jobs.length
+          }
+        }
+      }
+
       await this.writeFile({
         version: 1,
         updatedAt: nowIso,
         items: nextItems,
-        archivedJobs: nextArchived
+        archivedJobs: nextArchived,
+        slotSyncMeta: nextSlotSyncMeta
       })
 
       const reconciledScopes = new Set(buckets.keys())
@@ -1750,7 +1787,8 @@ export class JobPromptStore {
         version: 1,
         updatedAt: nowIso,
         items: nextItems,
-        archivedJobs: file.archivedJobs
+        archivedJobs: file.archivedJobs,
+        slotSyncMeta: file.slotSyncMeta
       })
 
       return {
@@ -1760,6 +1798,74 @@ export class JobPromptStore {
         boundFrom
       }
     })
+  }
+
+  /**
+   * Read-only slot-scoped snapshot of active vs offline platform jobs.
+   * `hasFreshCompleteSnapshot` is true ONLY when `reconcileLiveJobs` completed a full online sync
+   * (`skipOfflineReconcile !== true`) for this `(platform, accountId)` within `maxAgeMs` (default 7 days).
+   */
+  async getSlotOnlineJobsSnapshot(
+    platform: PlatformId,
+    accountId?: string | null,
+    maxAgeMs = 7 * 86_400_000,
+    nowMs = Date.now()
+  ): Promise<SlotOnlineJobsSnapshot> {
+    const file = await this.readFile()
+    const accScope = normalizeJobAccountScope(accountId)
+    const metaKey = `${platform}:${accScope}`
+    const meta = file.slotSyncMeta?.[metaKey] ?? null
+    const syncedAtMs = meta?.syncedAt ? Date.parse(meta.syncedAt) : Number.NaN
+    const hasFreshCompleteSnapshot = Boolean(
+      meta &&
+        meta.complete === true &&
+        Number.isFinite(syncedAtMs) &&
+        nowMs - syncedAtMs <= maxAgeMs
+    )
+
+    const activeJobIds = new Set<string>()
+    const offlineJobIds = new Set<string>()
+    const jobTitlesById = new Map<string, string>()
+
+    for (const entry of file.archivedJobs) {
+      if (entry.platform !== platform) continue
+      if (normalizeJobAccountScope(entry.accountId) !== accScope) continue
+      const cleanId = (entry.jobId ?? '').trim()
+      if (!cleanId) continue
+      if (entry.jobTitle?.trim()) {
+        jobTitlesById.set(cleanId, entry.jobTitle.trim())
+      }
+      if (entry.jobStatus === 'active') {
+        activeJobIds.add(cleanId)
+        offlineJobIds.delete(cleanId)
+      } else if (entry.jobStatus === 'offline' && !activeJobIds.has(cleanId)) {
+        offlineJobIds.add(cleanId)
+      }
+    }
+
+    for (const item of file.items) {
+      if (item.platform !== platform) continue
+      if (normalizeJobAccountScope(item.accountId) !== accScope) continue
+      const cleanId = (item.jobId ?? '').trim()
+      if (!cleanId) continue
+      if (item.jobTitle?.trim() && !jobTitlesById.has(cleanId)) {
+        jobTitlesById.set(cleanId, item.jobTitle.trim())
+      }
+      if (item.jobStatus === 'active') {
+        activeJobIds.add(cleanId)
+        offlineJobIds.delete(cleanId)
+      } else if (item.jobStatus === 'offline' && !activeJobIds.has(cleanId)) {
+        offlineJobIds.add(cleanId)
+      }
+    }
+
+    return {
+      hasFreshCompleteSnapshot,
+      activeJobIds,
+      offlineJobIds,
+      jobTitlesById,
+      syncedAt: meta?.syncedAt ?? null
+    }
   }
 
   /**

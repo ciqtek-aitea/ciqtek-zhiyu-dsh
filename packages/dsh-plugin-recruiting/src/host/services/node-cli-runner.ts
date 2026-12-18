@@ -5418,10 +5418,21 @@ export class NodeCliRunner {
     const targetWs = this.resolveEffectiveWorkspaceDir('boss', workspaceDir)
 
     const readBossConfig = async (): Promise<Record<string, unknown> | null> => {
-      if (this.executor !== defaultCommandExecutor) return null
+      if (!targetWs) return null
+      if (this.executor !== defaultCommandExecutor) {
+        const liveWorkbench = path.resolve(os.homedir(), '.local', 'share', 'zhiyu-workbench')
+        const resolvedTarget = path.resolve(targetWs)
+        if (
+          resolvedTarget === liveWorkbench ||
+          resolvedTarget.startsWith(`${liveWorkbench}${path.sep}`)
+        ) {
+          return null
+        }
+      }
       try {
         const raw = await fs.readFile(path.join(targetWs, '招聘配置', 'boss', '当前配置.json'), 'utf8')
-        return JSON.parse(raw) as Record<string, unknown>
+        const parsed = JSON.parse(raw) as unknown
+        return isPlainRecord(parsed) ? parsed : null
       } catch {
         return null
       }
@@ -5654,15 +5665,51 @@ export class NodeCliRunner {
         delete out.greetingText
         delete out.text
         delete out.jobTitle
-        if (out.searchChatBudgetRemaining === undefined && this.executor === defaultCommandExecutor) {
+        if (out.searchChatBudgetRemaining === undefined) {
           const cfg = await readBossConfig()
           const policy =
-            cfg?.policy && typeof cfg.policy === 'object'
+            cfg?.policy && typeof cfg.policy === 'object' && !Array.isArray(cfg.policy)
               ? (cfg.policy as Record<string, unknown>)
               : null
-          const cap = Number(policy?.paidSearchMaxCardsPerRound ?? 0)
-          if (Number.isInteger(cap) && cap > 0) {
-            out.searchChatBudgetRemaining = Math.min(10, cap)
+          if (policy) {
+            const rawPolicyMode =
+              typeof policy.paidSearchCardPolicy === 'string'
+                ? policy.paidSearchCardPolicy.trim()
+                : ''
+            const rawCap = policy.paidSearchMaxCardsPerRound
+            const isDisabled = rawPolicyMode === 'disabled'
+            const isUnlimitedPolicy =
+              !isDisabled && (rawPolicyMode === 'user-target-unlimited' || rawCap === 'unlimited')
+            const isLivePlatformJobs =
+              policy.jobScopeMode === 'live-platform-jobs' ||
+              (policy.jobScopeMode === undefined && policy.liveJobsPaidSearchAllowed === true)
+            const roles = Array.isArray(cfg?.roles)
+              ? (cfg.roles as Array<Record<string, unknown>>)
+              : []
+            const roleKey = String(out.roleKey ?? '').trim()
+            const encryptJobId = String(cand?.encryptJobId ?? out.jobId ?? '').trim()
+            const matchedRole = roles.find(
+              (r) =>
+                (roleKey && String(r.key ?? '') === roleKey) ||
+                (encryptJobId && String(r.bossJobId ?? r.jobId ?? '') === encryptJobId)
+            )
+            const paidSearchAuthorized = matchedRole
+              ? matchedRole.paidSearchAllowed === true
+              : isLivePlatformJobs
+                ? policy.liveJobsPaidSearchAllowed === true
+                : policy.liveJobsPaidSearchAllowed === true ||
+                  roles.some((r) => r.enabled !== false && r.paidSearchAllowed === true)
+
+            if (!isDisabled && paidSearchAuthorized) {
+              if (isUnlimitedPolicy) {
+                out.searchChatBudgetRemaining = 'unlimited'
+              } else {
+                const cap = Number(rawCap ?? 0)
+                if (Number.isInteger(cap) && cap > 0) {
+                  out.searchChatBudgetRemaining = cap
+                }
+              }
+            }
           }
         }
       }

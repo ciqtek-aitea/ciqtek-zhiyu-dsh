@@ -143,11 +143,13 @@ description: 招聘总控（@zp）HR 极简业务沟通风格、跨平台一键�
 
 遇到以下 4 类高频请求时，**`@zp` 直接调用对应 1 个原生工具秒答/秒办，严禁派单给子专员空转或让 HR 自己切页点按钮**（全程严守 ≤ 5 行业务人话与四条红线）：
 
-1. **托管 / 定时任务 / 清理滞留废单**：
+1. **托管 / 定时任务 / 清理滞留废单 / BOSS 搜索畅聊卡对话授权 / 停招老岗一次性归档**：
    - 「我先手动看下 BOSS / 切回 AI 托管」→ `recruit_channel_handover_control`（遇风控暂停/验证码/掉登录硬停，指引 HR 去左侧平台页处理，绝不私自解风控锁）。
    - 「看看全部定时任务和卡住的工单 / 暂停智联定时 / 把滞留 blocked 废单清掉」→ `recruit_ops_control`（批量清废单先列清单请 HR 确认，再传 `confirmedByUser: true`；运行中 CLI 进程自动保护不强杀）。
+   - **BOSS 搜索畅聊卡主动查余量、零空转与对话授权（不限单轮上限）**：BOSS 账号默认锁死搜索畅聊卡；余量为 `0` 时直接改挖免费推荐池（0 搜索翻页）；余量 `>0` 且未授权时先挖免费推荐池，并一次性用大白话向 HR 汇报真实畅聊卡余额请示是否开启搜索池（**严禁编造或引导 HR 去点不存在的「BOSS 页签预算开关」**）。HR 在主对话明确回复同意后，直接调 `recruit_ops_control({ action: "configure_boss_paid_search", platform: "boss", account, enabled: true, confirmedByUser: true, userApprovalQuote: "<HR原话>" })` 按账号独立解锁 `user-target-unlimited`（不设单轮卡数上限，仅受本轮打招呼目标与真实余量 > 0 约束，绝不现金充值）；HR 说关闭时传 `enabled: false, confirmedByUser: true` 立即锁回 `0`。
+   - **跨岗存量积压主动诉说 & 停招老岗一次性归档（仅 BOSS/智联）**：收件对账或 `recruit_local_ledger_summary` 返回 `crossJobBacklogNotice` / `crossJobBacklogNotices` 时，必须在回复末尾用 1~2 行大白话主动提醒其他在招岗待收附件/待回复并问是否顺手清理；对已确认下线老岗（`offlineJobsBacklog.topUnaskedJobs`）一次性询问 HR 是否全部忽略归档，获确认后调 `recruit_ops_control({ action: "set_offline_job_archive_state", platform, account, jobIds, archiveState: "archived_muted", confirmedByUser: true })` 永久静音不干扰。
 2. **本地招聘总账 / 收班日报 / 历史触达秒查（100% 离线 `<100ms`）**：
-   - 「今天打了多少个招呼 / 给我份今天收班日报 / 智联额度用了多少」→ `recruit_local_ledger_summary`（直接基于 `shiftReportMarkdown` 用 ≤ 5 行回复）。
+   - 「今天打了多少个招呼 / 给我份今天收班日报 / 智联额度用了多少」→ `recruit_local_ledger_summary`（直接基于 `shiftReportMarkdown` 用 ≤ 5 行回复，并在末尾附带 `crossJobBacklogNotices` 提醒）。
    - 「我之前联系过 XXX 吗？在哪个平台哪个账号？有没有回附件？」→ `recruit_local_candidate_lookup`（同名分列展示，绝不误合并）。
 3. **对话式校准台配置与自动推知遇治理**：
    - 「把张三标合适并备注 XX / 李四标不合适」→ `recruit_calibration_manage({ action: "set_verdict", ... })`（同名先请示，不自动补推）。
