@@ -37,6 +37,8 @@ async function createZhilianStubCli(
   rootDir: string,
   options?: {
     greetMode?: 'ok' | 'invalid_argument_exit1' | 'invalid_argument_exit2'
+    quotaFetchedAt?: unknown
+    quotaPartialScenes?: boolean
   }
 ): Promise<{
   skillsPath: string
@@ -49,6 +51,9 @@ async function createZhilianStubCli(
   await fs.mkdir(path.dirname(cliPath), { recursive: true })
 
   const greetMode = options?.greetMode ?? 'ok'
+  const hasExplicitFetchedAt = Boolean(options && 'quotaFetchedAt' in options)
+  const quotaFetchedAtValue = options?.quotaFetchedAt
+  const quotaPartialScenes = options?.quotaPartialScenes === true
 
   const stubCode = `#!/usr/bin/env node
 import fs from 'node:fs'
@@ -58,6 +63,9 @@ const args = process.argv.slice(2)
 const sub = args[0] || ''
 const logPath = ${JSON.stringify(callsLogPath)}
 const greetMode = ${JSON.stringify(greetMode)}
+const hasExplicitFetchedAt = ${JSON.stringify(hasExplicitFetchedAt)}
+const quotaFetchedAtValue = ${JSON.stringify(quotaFetchedAtValue === undefined ? null : quotaFetchedAtValue)}
+const quotaPartialScenes = ${JSON.stringify(quotaPartialScenes)}
 
 function readFlag(flag) {
   const idx = args.indexOf(flag)
@@ -94,10 +102,9 @@ if (sub === 'whoami') {
 }
 
 if (sub === 'quota') {
-  console.log(JSON.stringify({
-    ok: true,
-    data: {
-      scenes: [
+  const scenes = quotaPartialScenes
+    ? [{ scene: 'talent', total: 100, used: 10, unused: 90 }]
+    : [
         { scene: 'talent', total: 100, used: 10, unused: 90 },
         { scene: 'searchChat', total: 80, used: 5, unused: 75 },
         { scene: 'chat', total: 50, used: 0, unused: 50 },
@@ -106,8 +113,8 @@ if (sub === 'quota') {
         { scene: 'freelyChat', total: 0, used: 0, unused: 0 },
         { scene: 'aiProxyChat', total: 0, used: 0, unused: 0 }
       ]
-    }
-  }))
+  const data = hasExplicitFetchedAt ? { fetchedAt: quotaFetchedAtValue, scenes } : { scenes }
+  console.log(JSON.stringify({ ok: true, data }))
   process.exit(0)
 }
 
@@ -866,5 +873,111 @@ describe('Zhilian greet sourcing cache persistence, disk recovery, and contract 
     expect(res.ok).toBe(false)
     expect(res.errorCode).toBe('ZHILIAN_GREET_CONTEXT_MISSING')
     expect(await readCalls()).toHaveLength(0)
+  })
+
+  it('9. Item #419 Track B: sets budget.baselineAt exactly to quotaRes.data.fetchedAt (page-channel-v2 and partial-scenes fallback)', async () => {
+    for (const { label, fetchedAt, partialScenes } of [
+      {
+        label: 'page-channel-v2',
+        fetchedAt: '2026-12-18T06:37:24.867Z',
+        partialScenes: false
+      },
+      {
+        label: 'partial-scenes',
+        fetchedAt: '2026-12-18T06:40:00.123Z',
+        partialScenes: true
+      }
+    ]) {
+      const dir = await makeTempDir(`dsh-zl-419b-${label}-`)
+      const ws = path.join(dir, 'workspace')
+      await seedZhilianWorkspaceConfig(ws, 'acc_419b_01')
+      const { skillsPath, readCalls } = await createZhilianStubCli(dir, {
+        quotaFetchedAt: fetchedAt,
+        quotaPartialScenes: partialScenes
+      })
+
+      const runner = new NodeCliRunner({
+        nodeBinaryPath: process.execPath,
+        recruitingSkillsPath: skillsPath,
+        hrWorkspace: ws
+      })
+
+      const recRes = await runner.channelRecommend('zhilian', { jobId: 'CC1001', limit: 20 })
+      expect(recRes.ok).toBe(true)
+
+      const greetRes = await runner.channelGreet('zhilian', {
+        execute: true,
+        requestId: `req_419b_${label}`,
+        input: {
+          source: 'recommend',
+          uid: '1149148699',
+          candidateRef: 'zl_res_1001',
+          jobId: 'CC1001',
+          greetingText: '您好，看到您的传感研发经历非常契合我们在招岗位，方便进一步沟通吗？'
+        }
+      })
+      expect(greetRes.ok).toBe(true)
+
+      const calls = await readCalls()
+      const planCall = calls.find((c) => c.subcommand === 'greet' && c.outPath)
+      expect(planCall).toBeTruthy()
+      const roundBudgetRel = String(planCall!.inputPayload?.roundBudgetFile ?? '')
+      expect(roundBudgetRel).toBeTruthy()
+      const budgetJson = JSON.parse(
+        await fs.readFile(path.join(ws, roundBudgetRel), 'utf8')
+      ) as { baselineAt?: string; accountingMode?: string }
+      expect(budgetJson.baselineAt).toBe(fetchedAt)
+      if (!partialScenes) {
+        expect(budgetJson.accountingMode).toBe('page-channel-v2')
+      }
+    }
+  })
+
+  it('10. Item #419 Track B: falls back to current ISO timestamp when quotaRes.data.fetchedAt is absent or invalid', async () => {
+    for (const scenario of [
+      { name: 'absent', options: {} },
+      { name: 'invalid', options: { quotaFetchedAt: 'not-a-valid-timestamp' } },
+      { name: 'empty', options: { quotaFetchedAt: '   ' } }
+    ]) {
+      const dir = await makeTempDir(`dsh-zl-419b-fb-${scenario.name}-`)
+      const ws = path.join(dir, 'workspace')
+      await seedZhilianWorkspaceConfig(ws, 'acc_419b_fb')
+      const { skillsPath, readCalls } = await createZhilianStubCli(dir, scenario.options)
+
+      const runner = new NodeCliRunner({
+        nodeBinaryPath: process.execPath,
+        recruitingSkillsPath: skillsPath,
+        hrWorkspace: ws
+      })
+
+      await runner.channelRecommend('zhilian', { jobId: 'CC1001', limit: 20 })
+      const beforeMs = Date.now()
+      const greetRes = await runner.channelGreet('zhilian', {
+        execute: true,
+        requestId: `req_419b_fb_${scenario.name}`,
+        input: {
+          source: 'recommend',
+          uid: '1149148699',
+          candidateRef: 'zl_res_1001',
+          jobId: 'CC1001',
+          greetingText: '您好，看到您的传感研发经历非常契合我们在招岗位，方便进一步沟通吗？'
+        }
+      })
+      const afterMs = Date.now()
+      expect(greetRes.ok).toBe(true)
+
+      const calls = await readCalls()
+      const planCall = calls.find((c) => c.subcommand === 'greet' && c.outPath)
+      const roundBudgetRel = String(planCall!.inputPayload?.roundBudgetFile ?? '')
+      const budgetJson = JSON.parse(
+        await fs.readFile(path.join(ws, roundBudgetRel), 'utf8')
+      ) as { baselineAt?: string }
+      expect(typeof budgetJson.baselineAt).toBe('string')
+      expect(budgetJson.baselineAt).not.toBe('not-a-valid-timestamp')
+      const parsedMs = Date.parse(budgetJson.baselineAt!)
+      expect(Number.isFinite(parsedMs)).toBe(true)
+      expect(parsedMs).toBeGreaterThanOrEqual(beforeMs - 1000)
+      expect(parsedMs).toBeLessThanOrEqual(afterMs + 1000)
+    }
   })
 })

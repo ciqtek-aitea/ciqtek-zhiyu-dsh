@@ -3914,7 +3914,14 @@ export class NodeCliRunner {
   private readonly zhilianDiskCacheLoadedWorkspaces = new Set<string>()
   private readonly zhilianConversationCache = new Map<
     string,
-    { sourceFile: string; sourceIndex: number; jobNumber: string; sessionId: string }
+    {
+      sourceFile: string
+      sourceIndex: number
+      jobNumber: string
+      sessionId: string
+      resumeNumber?: string
+      resumeLanguage?: string
+    }
   >()
   private readonly zhilianSearchCursors = new Map<
     string,
@@ -4678,6 +4685,231 @@ export class NodeCliRunner {
     return indexedCount
   }
 
+  private extractZhilianConversationSessions(
+    data: Record<string, unknown>
+  ): Array<Record<string, unknown>> {
+    const resp =
+      data.response && typeof data.response === 'object' && !Array.isArray(data.response)
+        ? (data.response as Record<string, unknown>)
+        : null
+    const respData = resp?.data
+    const candidates = Array.isArray(respData)
+      ? respData
+      : isPlainRecord(respData) && Array.isArray(respData.list)
+        ? respData.list
+        : Array.isArray(data.items)
+          ? data.items
+          : Array.isArray(data.conversations)
+            ? data.conversations
+            : []
+    return candidates.filter((item): item is Record<string, unknown> => isPlainRecord(item))
+  }
+
+  private indexZhilianConversations(data: Record<string, unknown>, sourceFile: string): number {
+    const sessions = this.extractZhilianConversationSessions(data)
+    let indexed = 0
+    for (let i = 0; i < sessions.length; i += 1) {
+      const sess = sessions[i]
+      const uidRaw = sess.userId ?? sess.uid ?? sess.userMasterId
+      const uid = uidRaw !== undefined && uidRaw !== null ? String(uidRaw).trim() : ''
+      const sessionId = typeof sess.sessionId === 'string' ? sess.sessionId.trim() : ''
+      const jobNumber = typeof sess.jobNumber === 'string' ? sess.jobNumber.trim() : ''
+      const resumeNumberRaw = sess.resumeNumber ?? sess.resumeId
+      const resumeNumber = typeof resumeNumberRaw === 'string' ? resumeNumberRaw.trim() : ''
+      const resumeLangRaw = sess.resumeLanguage ?? sess.language
+      const resumeLanguage =
+        resumeLangRaw !== undefined && resumeLangRaw !== null && String(resumeLangRaw).trim()
+          ? String(resumeLangRaw).trim()
+          : ''
+      if (uid && (sessionId || resumeNumber)) {
+        const entry = {
+          sourceFile,
+          sourceIndex: i,
+          jobNumber,
+          sessionId,
+          ...(resumeNumber ? { resumeNumber } : {}),
+          ...(resumeLanguage ? { resumeLanguage } : {})
+        }
+        this.zhilianConversationCache.set(this.scopedCacheKey('zhilian', uid), entry)
+        if (sessionId) {
+          this.zhilianConversationCache.set(this.scopedCacheKey('zhilian', sessionId), entry)
+          this.zhilianResumeToUidCache.set(this.scopedCacheKey('zhilian', sessionId), uid)
+        }
+        if (resumeNumber) {
+          this.zhilianConversationCache.set(this.scopedCacheKey('zhilian', resumeNumber), entry)
+          this.zhilianResumeToUidCache.set(this.scopedCacheKey('zhilian', resumeNumber), uid)
+        }
+        indexed += 1
+      }
+    }
+    return indexed
+  }
+
+  private async recoverZhilianConversationContextFromDisk(
+    targetWs: string,
+    lookupKeys: ReadonlySet<string>,
+    options?: { preferredJobNumber?: string }
+  ): Promise<{
+    sourceFile: string
+    sourceIndex: number
+    jobNumber: string
+    sessionId: string
+    resumeNumber: string
+    resumeLanguage: string
+  } | null> {
+    if (lookupKeys.size === 0) return null
+    const artifactRelDir = this.zhilianArtifactRelDir(targetWs)
+    const artifactAbsDir = path.join(targetWs, artifactRelDir)
+    let entries: string[]
+    try {
+      entries = await fs.readdir(artifactAbsDir)
+    } catch {
+      return null
+    }
+
+    const discoveredFiles: Array<{ absPath: string; relPath: string; mtimeMs: number }> = []
+    for (const name of entries) {
+      const lower = name.toLowerCase()
+      if (!lower.endsWith('.json')) continue
+      if (lower.startsWith('_dsh-') || lower.endsWith('.plan.json')) continue
+      const isConversations =
+        lower.startsWith('conversations-') ||
+        lower === 'conversations.json' ||
+        lower.startsWith('conversations_')
+      if (!isConversations) continue
+      const absPath = path.join(artifactAbsDir, name)
+      try {
+        const stat = await fs.stat(absPath)
+        if (!stat.isFile() || stat.size <= 0 || stat.size > ZHILIAN_ARTIFACT_RECOVERY_MAX_BYTES) {
+          continue
+        }
+        discoveredFiles.push({
+          absPath,
+          relPath: path.relative(targetWs, absPath),
+          mtimeMs: stat.mtimeMs
+        })
+      } catch {
+        // Skip transient/unreadable files
+      }
+    }
+
+    if (discoveredFiles.length === 0) return null
+    discoveredFiles.sort((a, b) => b.mtimeMs - a.mtimeMs)
+    const boundedFiles = discoveredFiles.slice(0, ZHILIAN_ARTIFACT_RECOVERY_MAX_FILES)
+    const preferredJob = options?.preferredJobNumber?.trim() || ''
+
+    let fallbackMatch: {
+      uid: string
+      sourceFile: string
+      sourceIndex: number
+      jobNumber: string
+      sessionId: string
+      resumeNumber: string
+      resumeLanguage: string
+    } | null = null
+
+    for (const file of boundedFiles) {
+      let parsed: unknown
+      try {
+        parsed = JSON.parse(await fs.readFile(file.absPath, 'utf8'))
+      } catch {
+        continue
+      }
+      if (!isPlainRecord(parsed)) continue
+      const sessions = this.extractZhilianConversationSessions(parsed)
+      for (let i = 0; i < sessions.length; i += 1) {
+        const sess = sessions[i]
+        const uidRaw = sess.userId ?? sess.uid ?? sess.userMasterId
+        const uid = uidRaw !== undefined && uidRaw !== null ? String(uidRaw).trim() : ''
+        const sessionId = typeof sess.sessionId === 'string' ? sess.sessionId.trim() : ''
+        const jobNumber = typeof sess.jobNumber === 'string' ? sess.jobNumber.trim() : ''
+        const resumeNumberRaw = sess.resumeNumber ?? sess.resumeId
+        const resumeNumber = typeof resumeNumberRaw === 'string' ? resumeNumberRaw.trim() : ''
+        const resumeLangRaw = sess.resumeLanguage ?? sess.language
+        const resumeLanguage =
+          resumeLangRaw !== undefined && resumeLangRaw !== null && String(resumeLangRaw).trim()
+            ? String(resumeLangRaw).trim()
+            : ''
+        if (!resumeNumber || /^\d+$/.test(resumeNumber)) continue
+
+        const sessionKeys = [uid, sessionId, resumeNumber].filter(Boolean)
+        if (!sessionKeys.some((k) => lookupKeys.has(k))) continue
+
+        const match = {
+          uid,
+          sourceFile: file.relPath,
+          sourceIndex: i,
+          jobNumber,
+          sessionId,
+          resumeNumber,
+          resumeLanguage
+        }
+        const jobMatches = !preferredJob || !jobNumber || jobNumber === preferredJob
+        if (jobMatches) {
+          fallbackMatch = match
+          break
+        }
+        if (!fallbackMatch) {
+          fallbackMatch = match
+        }
+      }
+      if (
+        fallbackMatch &&
+        (!preferredJob || !fallbackMatch.jobNumber || fallbackMatch.jobNumber === preferredJob)
+      ) {
+        break
+      }
+    }
+
+    if (!fallbackMatch) return null
+
+    const cacheEntry = {
+      sourceFile: fallbackMatch.sourceFile,
+      sourceIndex: fallbackMatch.sourceIndex,
+      jobNumber: fallbackMatch.jobNumber,
+      sessionId: fallbackMatch.sessionId,
+      resumeNumber: fallbackMatch.resumeNumber,
+      ...(fallbackMatch.resumeLanguage ? { resumeLanguage: fallbackMatch.resumeLanguage } : {})
+    }
+    if (fallbackMatch.uid) {
+      this.zhilianConversationCache.set(
+        this.scopedCacheKey('zhilian', fallbackMatch.uid),
+        cacheEntry
+      )
+    }
+    if (fallbackMatch.sessionId) {
+      this.zhilianConversationCache.set(
+        this.scopedCacheKey('zhilian', fallbackMatch.sessionId),
+        cacheEntry
+      )
+      if (fallbackMatch.uid) {
+        this.zhilianResumeToUidCache.set(
+          this.scopedCacheKey('zhilian', fallbackMatch.sessionId),
+          fallbackMatch.uid
+        )
+      }
+    }
+    this.zhilianConversationCache.set(
+      this.scopedCacheKey('zhilian', fallbackMatch.resumeNumber),
+      cacheEntry
+    )
+    if (fallbackMatch.uid) {
+      this.zhilianResumeToUidCache.set(
+        this.scopedCacheKey('zhilian', fallbackMatch.resumeNumber),
+        fallbackMatch.uid
+      )
+    }
+
+    return {
+      sourceFile: fallbackMatch.sourceFile,
+      sourceIndex: fallbackMatch.sourceIndex,
+      jobNumber: fallbackMatch.jobNumber,
+      sessionId: fallbackMatch.sessionId,
+      resumeNumber: fallbackMatch.resumeNumber,
+      resumeLanguage: fallbackMatch.resumeLanguage
+    }
+  }
+
   private async persistZhilianArtifact(
     workspaceDir: string | undefined,
     kind: 'recommend' | 'search' | 'conversations' | 'resume' | 'history',
@@ -4691,6 +4923,8 @@ export class NodeCliRunner {
           jobNumber: meta?.jobNumber,
           workspaceDir
         })
+      } else if (kind === 'conversations') {
+        this.indexZhilianConversations(data, '')
       }
       return null
     }
@@ -4725,27 +4959,8 @@ export class NodeCliRunner {
       if (indexedCount > 0) {
         await this.persistZhilianSourcingDiskCache(workspaceDir)
       }
-    } else if (kind === 'conversations' && Array.isArray(respData)) {
-      for (let i = 0; i < respData.length; i += 1) {
-        const sess = respData[i] as Record<string, unknown>
-        if (!sess || typeof sess !== 'object') continue
-        const uid = sess.userId !== undefined && sess.userId !== null ? String(sess.userId).trim() : ''
-        const sessionId =
-          typeof sess.sessionId === 'string' ? sess.sessionId.trim() : ''
-        const jobNumber =
-          typeof sess.jobNumber === 'string' ? sess.jobNumber.trim() : ''
-        const resumeNumber =
-          typeof sess.resumeNumber === 'string' ? sess.resumeNumber.trim() : ''
-        if (uid && sessionId) {
-          const entry = { sourceFile: relFile, sourceIndex: i, jobNumber, sessionId }
-          this.zhilianConversationCache.set(this.scopedCacheKey('zhilian', uid), entry)
-          this.zhilianConversationCache.set(this.scopedCacheKey('zhilian', sessionId), entry)
-          this.zhilianResumeToUidCache.set(this.scopedCacheKey('zhilian', sessionId), uid)
-        }
-        if (uid && resumeNumber) {
-          this.zhilianResumeToUidCache.set(this.scopedCacheKey('zhilian', resumeNumber), uid)
-        }
-      }
+    } else if (kind === 'conversations') {
+      this.indexZhilianConversations(data, relFile)
     } else if (kind === 'resume') {
       const userObj =
         respData && typeof respData === 'object' && !Array.isArray(respData)
@@ -6301,6 +6516,13 @@ export class NodeCliRunner {
       typeof rawInput.roundBudgetFile === 'string' ? rawInput.roundBudgetFile.trim() : undefined
     if (subcommand === 'greet' && !roundBudgetRel) {
       const quotaRes = await this.channelQuota('zhilian', { workspaceDir })
+      const rawFetchedAt = (quotaRes.data as Record<string, unknown> | null | undefined)?.fetchedAt
+      const trimmedFetchedAt = typeof rawFetchedAt === 'string' ? rawFetchedAt.trim() : ''
+      const parsedFetchedAtMs = trimmedFetchedAt ? Date.parse(trimmedFetchedAt) : Number.NaN
+      const baselineAt =
+        trimmedFetchedAt && Number.isFinite(parsedFetchedAtMs) && parsedFetchedAtMs > 0
+          ? trimmedFetchedAt
+          : new Date().toISOString()
       const scenes = (
         Array.isArray(quotaRes.data?.scenes)
           ? quotaRes.data.scenes
@@ -6367,7 +6589,7 @@ export class NodeCliRunner {
             platform: 'zhilian',
             accountId,
             runId,
-            baselineAt: new Date().toISOString(),
+            baselineAt,
             fraction,
             baseline: scenes,
             accountingMode: 'page-channel-v2',
@@ -6383,7 +6605,7 @@ export class NodeCliRunner {
             runId,
             fraction,
             baseline: scenes,
-            baselineAt: new Date().toISOString()
+            baselineAt
           }
       await fs.writeFile(
         path.join(targetWs, roundBudgetRel),
@@ -8930,6 +9152,77 @@ export class NodeCliRunner {
           }
           if (isBlank(explicitContext) && hydrated.api) {
             zhilianInput.context = hydrated.api
+          }
+        }
+      }
+
+      const currentImResumeNumber =
+        typeof zhilianInput.resumeNumber === 'string'
+          ? zhilianInput.resumeNumber.trim()
+          : zhilianInput.resumeNumber !== undefined && zhilianInput.resumeNumber !== null
+            ? String(zhilianInput.resumeNumber).trim()
+            : ''
+      const isNumericImResumeNumber =
+        currentImResumeNumber !== '' && /^\d+$/.test(currentImResumeNumber)
+      const needsZhilianImHydration =
+        explicitContext === 'im' && (isBlank(currentImResumeNumber) || isNumericImResumeNumber)
+
+      if (needsZhilianImHydration) {
+        const imLookupKeys = new Set<string>()
+        for (const rawKey of [
+          currentImResumeNumber,
+          params.candidateRef,
+          raw.candidateRef,
+          raw.uid,
+          raw.userId,
+          raw.userMasterId,
+          raw.sessionId,
+          raw.conversationId
+        ]) {
+          if (rawKey !== undefined && rawKey !== null && String(rawKey).trim()) {
+            const cleaned = String(rawKey).trim()
+            imLookupKeys.add(cleaned)
+            const mappedUid = this.zhilianResumeToUidCache.get(
+              this.scopedCacheKey('zhilian', cleaned)
+            )
+            if (mappedUid) imLookupKeys.add(mappedUid)
+          }
+        }
+
+        let convHydrated: {
+          jobNumber: string
+          resumeNumber?: string
+          resumeLanguage?: string
+        } | null = null
+
+        for (const key of imLookupKeys) {
+          const hit = this.zhilianConversationCache.get(this.scopedCacheKey('zhilian', key))
+          if (hit?.resumeNumber && !/^\d+$/.test(hit.resumeNumber)) {
+            convHydrated = hit
+            break
+          }
+        }
+
+        if (!convHydrated && imLookupKeys.size > 0) {
+          const targetWs = this.resolveEffectiveWorkspaceDir('zhilian', params.workspaceDir)
+          const preferredJobNumber =
+            typeof zhilianInput.jobNumber === 'string' && zhilianInput.jobNumber.trim()
+              ? zhilianInput.jobNumber.trim()
+              : undefined
+          convHydrated = await this.recoverZhilianConversationContextFromDisk(
+            targetWs,
+            imLookupKeys,
+            { preferredJobNumber }
+          )
+        }
+
+        if (convHydrated?.resumeNumber && !/^\d+$/.test(convHydrated.resumeNumber)) {
+          zhilianInput.resumeNumber = convHydrated.resumeNumber
+          if (isBlank(zhilianInput.resumeLanguage) && convHydrated.resumeLanguage) {
+            zhilianInput.resumeLanguage = convHydrated.resumeLanguage
+          }
+          if (isBlank(zhilianInput.jobNumber) && convHydrated.jobNumber) {
+            zhilianInput.jobNumber = convHydrated.jobNumber
           }
         }
       }

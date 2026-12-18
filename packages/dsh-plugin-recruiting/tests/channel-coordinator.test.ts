@@ -1199,3 +1199,420 @@ describe('Item #215: ChannelSessionCoordinator whoami single-flight, transport c
     expect(afterUnauth.lastSyncedAt).toBeNull()
   })
 })
+
+describe('Item #419 Track A: BOSS live-platform-jobs workspace policy & multi-slot self-healing', () => {
+  const VALID_BOSS_SNAPSHOT: BrowserSessionSnapshot = {
+    url: 'https://www.zhipin.com/web/geek/recommend',
+    userAgent: 'Mozilla/5.0 Chrome/134.0.0.0 Safari/537.36',
+    cookies: [{ name: 'wt2', value: 'wt2_item419_boss', domain: '.zhipin.com', secure: true }]
+  }
+
+  it('sets policy.jobScopeMode=live-platform-jobs, organization.name, runtime paths, and initializes ledger on both boss:default and boss:slot-2', async () => {
+    const dir = await makeTempDir()
+    const hrWorkspace = path.join(dir, 'ws')
+    const slot2Workspace = path.join(hrWorkspace, 'accounts', 'boss', 'slot-2')
+    const fakeSkillsDir = path.join(dir, 'skills')
+    const bossProtocolDir = path.join(fakeSkillsDir, 'packages', 'boss', 'protocol')
+    await fs.mkdir(bossProtocolDir, { recursive: true })
+    const defaultSession = path.join(dir, 'state', 'boss-default.json')
+    const slot2Session = path.join(dir, 'state', 'slots', 'slot-2', 'session.json')
+
+    const makeBossTemplate = (workspaceId: string) => ({
+      schemaVersion: 1,
+      workspaceId,
+      organization: { name: null },
+      account: { label: null, expectedUserId: null },
+      runtime: { sourceRoot: null, credentialSource: 'session-cache', sessionCache: null },
+      paths: { dataRoot: '招聘档案/boss', routingFile: '招聘配置/boss/面试分流.json' },
+      policy: {
+        paidSearchMaxCardsPerRound: 0,
+        contactCollection: 'visible-contact-required',
+        defaultExternalPush: false
+      },
+      roles: []
+    })
+
+    const defaultInitLedgerSpy = vi.fn(async (wsDir?: string) => {
+      const dbPath = path.join(wsDir ?? hrWorkspace, '招聘档案', 'boss', 'boss-ledger.sqlite')
+      await fs.mkdir(path.dirname(dbPath), { recursive: true })
+      await fs.writeFile(dbPath, '', 'utf8')
+      return okResult({ ledgerReady: true })
+    })
+    const slot2InitLedgerSpy = vi.fn(async (wsDir?: string) => {
+      const dbPath = path.join(wsDir ?? slot2Workspace, '招聘档案', 'boss', 'boss-ledger.sqlite')
+      await fs.mkdir(path.dirname(dbPath), { recursive: true })
+      await fs.writeFile(dbPath, '', 'utf8')
+      return okResult({ ledgerReady: true })
+    })
+
+    const coord = new ChannelSessionCoordinator({
+      liepinSessionPath: path.join(dir, 'state', 'liepin.json'),
+      platformSessionPaths: { boss: defaultSession },
+      hrWorkspace,
+      recruitingSkillsPath: fakeSkillsDir,
+      sleep: async () => undefined,
+      protocolClients: {
+        boss: {
+          doctor: async (wsDir) => {
+            const cfgPath = path.join(wsDir ?? hrWorkspace, '招聘配置', 'boss', '当前配置.json')
+            const exists = await fs
+              .access(cfgPath)
+              .then(() => true)
+              .catch(() => false)
+            return okResult({
+              configured: exists,
+              workspaceId: exists ? 'ws-default' : null,
+              configFile: exists ? cfgPath : null,
+              sessionFile: exists ? defaultSession : null,
+              sessionPresent: exists,
+              accountBound: false,
+              expectedUserId: null,
+              companyId: null,
+              ready: exists,
+              issues: [],
+              raw: null
+            })
+          },
+          workspaceInit: async (wsDir) => {
+            const targetWs = wsDir ?? hrWorkspace
+            const cfgPath = path.join(targetWs, '招聘配置', 'boss', '当前配置.json')
+            await fs.mkdir(path.dirname(cfgPath), { recursive: true })
+            await fs.writeFile(cfgPath, `${JSON.stringify(makeBossTemplate('ws-default'), null, 2)}\n`, 'utf8')
+            return okResult({
+              workspace: targetWs,
+              configFile: cfgPath,
+              existingConfigPreserved: false,
+              configured: true,
+              network: false
+            })
+          },
+          workspaceInitLedger: defaultInitLedgerSpy,
+          whoami: async () =>
+            okResult({
+              identity: {
+                userId: '768215852',
+                userName: 'HR-主号',
+                companyName: '国仪量子'
+              }
+            }),
+          quota: async () => okResult({ chatCredits: 40 }),
+          abortActive: vi.fn()
+        }
+      }
+    })
+
+    coord.registerAccountSlot(
+      {
+        platform: 'boss',
+        accountId: 'slot-2',
+        slotKey: 'boss:slot-2',
+        label: 'BOSS副号',
+        isDefault: false,
+        createdAt: new Date().toISOString(),
+        partition: 'persist:dsh-recruit-boss-slot-2',
+        workspaceDir: slot2Workspace,
+        sessionPath: slot2Session,
+        stateRoot: path.join(dir, 'state', 'slots', 'slot-2')
+      },
+      {
+        doctor: async (wsDir) => {
+          const cfgPath = path.join(wsDir ?? slot2Workspace, '招聘配置', 'boss', '当前配置.json')
+          const exists = await fs
+            .access(cfgPath)
+            .then(() => true)
+            .catch(() => false)
+          return okResult({
+            configured: exists,
+            workspaceId: exists ? 'ws-slot-2' : null,
+            configFile: exists ? cfgPath : null,
+            sessionFile: exists ? slot2Session : null,
+            sessionPresent: exists,
+            accountBound: false,
+            expectedUserId: null,
+            companyId: null,
+            ready: exists,
+            issues: [],
+            raw: null
+          })
+        },
+        workspaceInit: async (wsDir) => {
+          const targetWs = wsDir ?? slot2Workspace
+          const cfgPath = path.join(targetWs, '招聘配置', 'boss', '当前配置.json')
+          await fs.mkdir(path.dirname(cfgPath), { recursive: true })
+          await fs.writeFile(cfgPath, `${JSON.stringify(makeBossTemplate('ws-slot-2'), null, 2)}\n`, 'utf8')
+          return okResult({
+            workspace: targetWs,
+            configFile: cfgPath,
+            existingConfigPreserved: false,
+            configured: true,
+            network: false
+          })
+        },
+        workspaceInitLedger: slot2InitLedgerSpy,
+        whoami: async () =>
+          okResult({
+            identity: {
+              userId: '560059728',
+              userName: 'HR-副号',
+              companyName: '国仪量子供应链'
+            }
+          }),
+        quota: async () => okResult({ chatCredits: 25 }),
+        abortActive: vi.fn()
+      }
+    )
+
+    const defaultStatus = await coord.syncFromBrowserSnapshot('boss', VALID_BOSS_SNAPSHOT)
+    const slot2Status = await coord.syncFromBrowserSnapshot('boss', VALID_BOSS_SNAPSHOT, 'slot-2')
+    expect(defaultStatus.state).toBe('human_gui')
+    expect(slot2Status.state).toBe('human_gui')
+    expect(defaultInitLedgerSpy).toHaveBeenCalledTimes(1)
+    expect(slot2InitLedgerSpy).toHaveBeenCalledTimes(1)
+    expect(slot2InitLedgerSpy).toHaveBeenCalledWith(slot2Workspace)
+
+    const defaultCfg = JSON.parse(
+      await fs.readFile(path.join(hrWorkspace, '招聘配置', 'boss', '当前配置.json'), 'utf8')
+    ) as Record<string, unknown>
+    expect(defaultCfg.policy).toMatchObject({
+      jobScopeMode: 'live-platform-jobs',
+      paidSearchMaxCardsPerRound: 0,
+      defaultExternalPush: false
+    })
+    expect(defaultCfg.organization).toMatchObject({ name: '国仪量子' })
+    expect(defaultCfg.account).toMatchObject({ expectedUserId: '768215852', label: 'HR-主号' })
+    expect(defaultCfg.runtime).toMatchObject({
+      sessionCache: defaultSession,
+      sourceRoot: bossProtocolDir
+    })
+    expect(defaultCfg.roles).toEqual([])
+
+    const slot2Cfg = JSON.parse(
+      await fs.readFile(path.join(slot2Workspace, '招聘配置', 'boss', '当前配置.json'), 'utf8')
+    ) as Record<string, unknown>
+    expect(slot2Cfg.policy).toMatchObject({
+      jobScopeMode: 'live-platform-jobs',
+      paidSearchMaxCardsPerRound: 0,
+      defaultExternalPush: false
+    })
+    expect(slot2Cfg.organization).toMatchObject({ name: '国仪量子供应链' })
+    expect(slot2Cfg.account).toMatchObject({ expectedUserId: '560059728', label: 'HR-副号' })
+    expect(slot2Cfg.runtime).toMatchObject({
+      sessionCache: slot2Session,
+      sourceRoot: bossProtocolDir
+    })
+    expect(slot2Cfg.roles).toEqual([])
+  })
+
+  it('ensurePlatformWorkspaceReady self-heals a pre-bound secondary slot workspace (sets jobScopeMode, runtime paths, initializes boss-ledger.sqlite, preserves existing roles)', async () => {
+    const dir = await makeTempDir()
+    const hrWorkspace = path.join(dir, 'ws')
+    const slot2Workspace = path.join(hrWorkspace, 'accounts', 'boss', 'slot-2')
+    const fakeSkillsDir = path.join(dir, 'skills')
+    const bossProtocolDir = path.join(fakeSkillsDir, 'packages', 'boss', 'protocol')
+    await fs.mkdir(bossProtocolDir, { recursive: true })
+    const slot2Session = path.join(dir, 'state', 'slots', 'slot-2', 'session.json')
+    const slot2ConfigPath = path.join(slot2Workspace, '招聘配置', 'boss', '当前配置.json')
+    await fs.mkdir(path.dirname(slot2ConfigPath), { recursive: true })
+
+    const existingRoles = [{ key: 'prod_test', name: '生产测试工程师', bossJobId: 'job-enc-001' }]
+    await fs.writeFile(
+      slot2ConfigPath,
+      `${JSON.stringify(
+        {
+          schemaVersion: 1,
+          workspaceId: 'ws-slot2-existing',
+          organization: { name: null },
+          account: { label: '已绑定副号', expectedUserId: '560059728' },
+          runtime: { sourceRoot: null, credentialSource: 'session-cache', sessionCache: null },
+          paths: { dataRoot: '招聘档案/boss' },
+          policy: { paidSearchMaxCardsPerRound: 0, defaultExternalPush: false },
+          roles: existingRoles
+        },
+        null,
+        2
+      )}\n`,
+      'utf8'
+    )
+
+    const initLedgerSpy = vi.fn(async (wsDir?: string) => {
+      const dbPath = path.join(wsDir ?? slot2Workspace, '招聘档案', 'boss', 'boss-ledger.sqlite')
+      await fs.mkdir(path.dirname(dbPath), { recursive: true })
+      await fs.writeFile(dbPath, '', 'utf8')
+      return okResult({ ledgerReady: true })
+    })
+    const doctorSpy = vi.fn(async () =>
+      okResult({
+        configured: true,
+        workspaceId: 'ws-slot2-existing',
+        configFile: slot2ConfigPath,
+        sessionFile: slot2Session,
+        sessionPresent: true,
+        accountBound: true,
+        expectedUserId: '560059728',
+        companyId: null,
+        ready: true,
+        issues: [],
+        raw: null
+      })
+    )
+
+    const coord = new ChannelSessionCoordinator({
+      liepinSessionPath: path.join(dir, 'state', 'liepin.json'),
+      hrWorkspace,
+      recruitingSkillsPath: fakeSkillsDir,
+      sleep: async () => undefined
+    })
+    coord.registerAccountSlot(
+      {
+        platform: 'boss',
+        accountId: 'slot-2',
+        slotKey: 'boss:slot-2',
+        label: 'BOSS副号',
+        isDefault: false,
+        createdAt: new Date().toISOString(),
+        partition: 'persist:dsh-recruit-boss-slot-2',
+        workspaceDir: slot2Workspace,
+        sessionPath: slot2Session,
+        stateRoot: path.join(dir, 'state', 'slots', 'slot-2')
+      },
+      {
+        doctor: doctorSpy,
+        workspaceInitLedger: initLedgerSpy,
+        whoami: async () => okResult({ identity: { userId: '560059728' } }),
+        quota: async () => okResult({}),
+        abortActive: vi.fn()
+      }
+    )
+
+    const readyRes = await coord.ensurePlatformWorkspaceReady('boss', undefined, {
+      accountId: 'slot-2'
+    })
+    expect(readyRes.configured).toBe(true)
+    expect(readyRes.ledgerMigrated).toBe(true)
+    expect(initLedgerSpy).toHaveBeenCalledTimes(1)
+    expect(initLedgerSpy).toHaveBeenCalledWith(slot2Workspace)
+
+    const healedCfg = JSON.parse(await fs.readFile(slot2ConfigPath, 'utf8')) as Record<
+      string,
+      unknown
+    >
+    expect(healedCfg.policy).toEqual({
+      jobScopeMode: 'live-platform-jobs',
+      paidSearchMaxCardsPerRound: 0,
+      defaultExternalPush: false
+    })
+    expect(healedCfg.runtime).toMatchObject({
+      sessionCache: slot2Session,
+      sourceRoot: bossProtocolDir
+    })
+    expect(healedCfg.roles).toEqual(existingRoles)
+    await expect(
+      fs.access(path.join(slot2Workspace, '招聘档案', 'boss', 'boss-ledger.sqlite'))
+    ).resolves.toBeUndefined()
+
+    // Idempotent second call does NOT re-run workspaceInitLedger
+    await coord.ensurePlatformWorkspaceReady('boss', undefined, { accountId: 'slot-2' })
+    expect(initLedgerSpy).toHaveBeenCalledTimes(1)
+  })
+
+  it('never overwrites custom policy.jobScopeMode, custom organization.name, paidSearchMaxCardsPerRound, or existing roles, and blocks LOGIN_IDENTITY_MISMATCH without writing config', async () => {
+    const dir = await makeTempDir()
+    const hrWorkspace = path.join(dir, 'ws')
+    const fakeSkillsDir = path.join(dir, 'skills')
+    const bossProtocolDir = path.join(fakeSkillsDir, 'packages', 'boss', 'protocol')
+    await fs.mkdir(bossProtocolDir, { recursive: true })
+    const bossSession = path.join(dir, 'state', 'boss.json')
+    const bossConfigPath = path.join(hrWorkspace, '招聘配置', 'boss', '当前配置.json')
+    const bossLedgerPath = path.join(hrWorkspace, '招聘档案', 'boss', 'boss-ledger.sqlite')
+    await fs.mkdir(path.dirname(bossConfigPath), { recursive: true })
+    await fs.mkdir(path.dirname(bossLedgerPath), { recursive: true })
+    await fs.writeFile(bossLedgerPath, '', 'utf8')
+
+    const customRoles = [{ key: 'hw_eng', name: '硬件工程师', bossJobId: 'job-custom-99' }]
+    await fs.writeFile(
+      bossConfigPath,
+      `${JSON.stringify(
+        {
+          schemaVersion: 1,
+          workspaceId: 'ws-custom-static',
+          organization: { name: '原有招聘团队', team: '核心研发' },
+          account: { label: '原BOSS账号', expectedUserId: '768215852' },
+          runtime: {
+            sourceRoot: bossProtocolDir,
+            credentialSource: 'session-cache',
+            sessionCache: bossSession
+          },
+          paths: { dataRoot: '招聘档案/boss' },
+          policy: {
+            jobScopeMode: 'static-roles',
+            paidSearchMaxCardsPerRound: 3,
+            defaultExternalPush: false
+          },
+          roles: customRoles
+        },
+        null,
+        2
+      )}\n`,
+      'utf8'
+    )
+
+    const beforeRaw = await fs.readFile(bossConfigPath, 'utf8')
+    const initLedgerSpy = vi.fn(async () => okResult({ ledgerReady: true }))
+    let currentWhoamiUserId = '768215852'
+    let currentWhoamiCompany = '另一个新公司名'
+
+    const coord = new ChannelSessionCoordinator({
+      liepinSessionPath: path.join(dir, 'state', 'liepin.json'),
+      platformSessionPaths: { boss: bossSession },
+      hrWorkspace,
+      recruitingSkillsPath: fakeSkillsDir,
+      sleep: async () => undefined,
+      protocolClients: {
+        boss: {
+          doctor: async () =>
+            okResult({
+              configured: true,
+              workspaceId: 'ws-custom-static',
+              configFile: bossConfigPath,
+              sessionFile: bossSession,
+              sessionPresent: true,
+              accountBound: true,
+              expectedUserId: '768215852',
+              companyId: null,
+              ready: true,
+              issues: [],
+              raw: null
+            }),
+          workspaceInitLedger: initLedgerSpy,
+          whoami: async () =>
+            okResult({
+              identity: {
+                userId: currentWhoamiUserId,
+                userName: '测试用户',
+                companyName: currentWhoamiCompany
+              }
+            }),
+          quota: async () => okResult({ chatCredits: 10 }),
+          abortActive: vi.fn()
+        }
+      }
+    })
+
+    // 1. Matching user sync preserves explicit static-roles, organization.name, paidSearchMaxCardsPerRound, and roles
+    const sameUserStatus = await coord.syncFromBrowserSnapshot('boss', VALID_BOSS_SNAPSHOT)
+    expect(sameUserStatus.state).toBe('human_gui')
+    expect(initLedgerSpy).not.toHaveBeenCalled()
+    expect(await fs.readFile(bossConfigPath, 'utf8')).toBe(beforeRaw)
+
+    // 2. Cross-account login MUST reject with LOGIN_IDENTITY_MISMATCH and leave 当前配置.json completely untouched
+    currentWhoamiUserId = '999000111'
+    currentWhoamiCompany = '陌生公司'
+    await expect(coord.syncFromBrowserSnapshot('boss', VALID_BOSS_SNAPSHOT)).rejects.toThrow(
+      /与工作区已绑定账号（768215852）不一致/
+    )
+    expect(coord.getStatus('boss').state).toBe('logged_out')
+    expect(coord.getStatus('boss').workspaceWarning?.code).toBe('LOGIN_IDENTITY_MISMATCH')
+    expect(initLedgerSpy).not.toHaveBeenCalled()
+    expect(await fs.readFile(bossConfigPath, 'utf8')).toBe(beforeRaw)
+  })
+})

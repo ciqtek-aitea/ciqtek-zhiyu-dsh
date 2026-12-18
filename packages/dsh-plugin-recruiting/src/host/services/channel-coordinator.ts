@@ -1557,6 +1557,7 @@ export class ChannelSessionCoordinator {
   private readonly browserSources = new Map<ChannelSlotKey, ReadOnlyBrowserSessionSource>()
   private readonly lastSnapshots = new Map<ChannelSlotKey, BrowserSessionSnapshot>()
   private readonly hydratedDiskSessions = new Set<ChannelSlotKey>()
+  private readonly initializedBossLedgerKeys = new Set<string>()
   private readonly protocolClients = new Map<ChannelSlotKey, ChannelProtocolClient>()
   private protocolClientFactory?: (slot: ResolvedChannelAccountSlot) => ChannelProtocolClient
   private readonly listeners = new Set<ChannelStatusListener>()
@@ -2640,9 +2641,25 @@ export class ChannelSessionCoordinator {
       this.updatePlatformSessionPath(slotKey, finalSessionPath)
     }
 
+    // BOSS: self-heal DSH-managed workspaces into live-platform-jobs mode, ensure runtime paths
+    // (default + secondary slots), and initialize SQLite primary ledger when expectedUserId is bound.
+    let ledgerMigrated = false
+    if (platform === 'boss' && targetDir && configExists) {
+      const bossPolicyRes = await this.ensureBossLiveJobWorkspacePolicy(targetDir, undefined, {
+        sessionPath: finalSessionPath,
+        client,
+        throwOnLedgerFailure: false
+      })
+      if (bossPolicyRes.ledgerInitialized) {
+        ledgerMigrated = true
+      }
+      if ((bossPolicyRes.configChanged || bossPolicyRes.ledgerInitialized) && client?.doctor) {
+        doctorRes = await client.doctor(targetDir ?? undefined)
+      }
+    }
+
     // Zhilian: if workspace config already has a bound accountId but SQLite main ledger is not yet initialized,
     // idempotently run `recruit-zhilian ledger migrate` so recommend/search/resume work immediately.
-    let ledgerMigrated = false
     if (platform === 'zhilian' && targetDir && configExists && client?.ledgerMigrate) {
       const zlConfig = await readJsonObjectOrNull(configPath!)
       const zlAccountObj =
@@ -2757,6 +2774,131 @@ export class ChannelSessionCoordinator {
     }
   }
 
+  private async ensureBossLiveJobWorkspacePolicy(
+    workspaceDir: string,
+    identity?: Partial<ExtractedWhoamiIdentity> | null,
+    options: {
+      sessionPath?: string | null
+      client?: ChannelProtocolClient
+      throwOnLedgerFailure?: boolean
+      forceLedgerInit?: boolean
+    } = {}
+  ): Promise<{ configChanged: boolean; ledgerInitialized: boolean }> {
+    const configPath = path.join(workspaceDir, '招聘配置', 'boss', '当前配置.json')
+    const config = await readJsonObjectOrNull(configPath)
+    if (!config) return { configChanged: false, ledgerInitialized: false }
+
+    let changed = false
+
+    const policyObj =
+      config.policy && typeof config.policy === 'object' && !Array.isArray(config.policy)
+        ? { ...(config.policy as Record<string, unknown>) }
+        : {}
+    if (!pickNonEmptyString(policyObj.jobScopeMode)) {
+      policyObj.jobScopeMode = 'live-platform-jobs'
+      if (policyObj.paidSearchMaxCardsPerRound === undefined) {
+        policyObj.paidSearchMaxCardsPerRound = 0
+      }
+      if (policyObj.defaultExternalPush === undefined) {
+        policyObj.defaultExternalPush = false
+      }
+      config.policy = policyObj
+      changed = true
+    }
+
+    const companyName = pickNonEmptyString(identity?.companyName)
+    if (companyName) {
+      const orgObj =
+        config.organization &&
+        typeof config.organization === 'object' &&
+        !Array.isArray(config.organization)
+          ? { ...(config.organization as Record<string, unknown>) }
+          : {}
+      if (!pickNonEmptyString(orgObj.name)) {
+        orgObj.name = companyName
+        config.organization = orgObj
+        changed = true
+      }
+    }
+
+    const runtimeObj =
+      config.runtime && typeof config.runtime === 'object' && !Array.isArray(config.runtime)
+        ? { ...(config.runtime as Record<string, unknown>) }
+        : {}
+    let runtimeChanged = false
+    const resolvedSessionPath = pickNonEmptyString(options.sessionPath)
+    if (!pickNonEmptyString(runtimeObj.sessionCache) && resolvedSessionPath) {
+      runtimeObj.sessionCache = resolvedSessionPath
+      runtimeChanged = true
+    }
+    if (!pickNonEmptyString(runtimeObj.sourceRoot) && this.recruitingSkillsPath) {
+      const candidateProtocolDir = path.join(
+        this.recruitingSkillsPath,
+        'packages',
+        'boss',
+        'protocol'
+      )
+      try {
+        await fs.access(candidateProtocolDir)
+        runtimeObj.sourceRoot = candidateProtocolDir
+        runtimeChanged = true
+      } catch {
+        // Protocol directory not present at configured recruitingSkillsPath
+      }
+    }
+    if (runtimeChanged) {
+      config.runtime = runtimeObj
+      changed = true
+    }
+
+    if (changed) {
+      await writeJsonFileAtomically0600(configPath, config)
+    }
+
+    let ledgerInitialized = false
+    const accountObj =
+      config.account && typeof config.account === 'object' && !Array.isArray(config.account)
+        ? (config.account as Record<string, unknown>)
+        : null
+    const boundExpectedUserId = pickNonEmptyString(accountObj?.expectedUserId)
+    const client = options.client
+    if (boundExpectedUserId && client?.workspaceInitLedger) {
+      const ledgerKey = `${path.resolve(workspaceDir)}::${boundExpectedUserId}`
+      let shouldInitLedger = options.forceLedgerInit === true
+      if (!shouldInitLedger && !this.initializedBossLedgerKeys.has(ledgerKey)) {
+        const pathsObj =
+          config.paths && typeof config.paths === 'object' && !Array.isArray(config.paths)
+            ? (config.paths as Record<string, unknown>)
+            : null
+        const dataRootRel = pickNonEmptyString(pathsObj?.dataRoot) ?? path.join('招聘档案', 'boss')
+        const dbFile = path.resolve(workspaceDir, dataRootRel, 'boss-ledger.sqlite')
+        try {
+          await fs.access(dbFile)
+          this.initializedBossLedgerKeys.add(ledgerKey)
+        } catch {
+          shouldInitLedger = true
+        }
+      }
+
+      if (shouldInitLedger) {
+        const ledgerRes = await client.workspaceInitLedger(workspaceDir)
+        if (ledgerRes.ok) {
+          this.initializedBossLedgerKeys.add(ledgerKey)
+          ledgerInitialized = true
+        } else if (options.throwOnLedgerFailure) {
+          throw createCodedError(
+            ledgerRes.errorCode || 'WORKSPACE_INIT_LEDGER_FAILED',
+            ledgerRes.errorMessage ||
+              ledgerRes.signal.chineseReason ||
+              'BOSS直聘自动初始化本地 SQLite 账本失败。'
+          )
+        }
+      }
+    }
+
+    return { configChanged: changed, ledgerInitialized }
+  }
+
   private async autoBindBossWorkspaceAfterWhoami(
     workspaceDir: string,
     identity: ExtractedWhoamiIdentity,
@@ -2784,48 +2926,20 @@ export class ChannelSessionCoordinator {
     }
 
     const sessionPath = sessionPathOverride ?? this.getPlatformSessionPath('boss')
-    const runtimeObj =
-      config.runtime && typeof config.runtime === 'object' && !Array.isArray(config.runtime)
-        ? { ...(config.runtime as Record<string, unknown>) }
-        : {}
-
-    let shouldInitLedger = false
     if (!existingExpected) {
       accountObj.expectedUserId = verifiedUserId
       accountObj.label =
         identity.accountName || pickNonEmptyString(accountObj.label) || 'BOSS账号'
       config.account = accountObj
-      if (!pickNonEmptyString(runtimeObj.sessionCache)) {
-        runtimeObj.sessionCache = sessionPath
-        config.runtime = runtimeObj
-      }
       await writeJsonFileAtomically0600(configPath, config)
-      shouldInitLedger = true
-    } else if (client.workspaceInitLedger) {
-      const pathsObj =
-        config.paths && typeof config.paths === 'object' && !Array.isArray(config.paths)
-          ? (config.paths as Record<string, unknown>)
-          : null
-      const dataRootRel = pickNonEmptyString(pathsObj?.dataRoot) ?? path.join('招聘档案', 'boss')
-      const dbFile = path.resolve(workspaceDir, dataRootRel, 'boss-ledger.sqlite')
-      try {
-        await fs.access(dbFile)
-      } catch {
-        shouldInitLedger = true
-      }
     }
 
-    if (shouldInitLedger && client.workspaceInitLedger) {
-      const ledgerRes = await client.workspaceInitLedger(workspaceDir)
-      if (!ledgerRes.ok) {
-        throw createCodedError(
-          ledgerRes.errorCode || 'WORKSPACE_INIT_LEDGER_FAILED',
-          ledgerRes.errorMessage ||
-            ledgerRes.signal.chineseReason ||
-            'BOSS直聘自动初始化本地 SQLite 账本失败。'
-        )
-      }
-    }
+    await this.ensureBossLiveJobWorkspacePolicy(workspaceDir, identity, {
+      sessionPath,
+      client,
+      throwOnLedgerFailure: true,
+      forceLedgerInit: !existingExpected
+    })
   }
 
   private async ensureZhilianLedgerMigrated(

@@ -9,7 +9,11 @@ import { ChannelSessionCoordinator } from '../src/host/services/channel-coordina
 import { ALL_RECRUITING_TOOL_NAMES } from '../src/host/services/commission-isolation.js'
 import { ConfigStore } from '../src/host/services/config-store.js'
 import { JobPromptStore } from '../src/host/services/job-prompt-store.js'
-import type { CliExecutionResult, NodeCliRunner } from '../src/host/services/node-cli-runner.js'
+import {
+  NodeCliRunner,
+  type CliExecutionResult,
+  type CommandExecutor
+} from '../src/host/services/node-cli-runner.js'
 import {
   extractUnlockedContactFieldsFromResumeDetail,
   needsUnlockedOnlineResumeRefresh,
@@ -813,5 +817,278 @@ describe('Item #244 — Four-Platform Post-Download Hydration & Unlocked Contact
     expect(rawIndexText).not.toContain('13766667777')
     expect(rawIndexText).not.toContain('qc.hydrated@example.com')
     expect(rawIndexText).not.toContain('13688889999')
+  })
+})
+
+describe('Item #419 Track C — Zhilian IM numeric-uid resumeNumber hydration & non-IM isolation', () => {
+  let tmpDir: string
+
+  beforeEach(async () => {
+    tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'item419-trackc-'))
+  })
+
+  afterEach(async () => {
+    await fs.rm(tmpDir, { recursive: true, force: true })
+  })
+
+  it('caches resumeNumber & resumeLanguage from channelConversations(zhilian) and hydrates numeric-uid IM channelResume calls', async () => {
+    const ws = path.join(tmpDir, 'ws-mem')
+    await fs.mkdir(ws, { recursive: true })
+    const capturedResumeInputs: Array<Record<string, unknown>> = []
+
+    const cliExecutor: CommandExecutor = async ({ args }) => {
+      const subArgs = args.slice(1)
+      const sub = subArgs[0]
+      if (sub === 'conversations') {
+        return {
+          exitCode: 0,
+          stdout: JSON.stringify({
+            ok: true,
+            data: {
+              response: {
+                code: 200,
+                data: [
+                  {
+                    userId: '1228726535',
+                    sessionId: 'sess_im_1228726535',
+                    jobNumber: 'CC836842350J40906785110',
+                    resumeNumber: 'kxvQ7IuDBSmI1234567890abcdefghij',
+                    resumeLanguage: '2'
+                  }
+                ]
+              }
+            }
+          }),
+          stderr: ''
+        }
+      }
+      if (sub === 'resume') {
+        const inputIdx = subArgs.indexOf('--input')
+        const inputFile = inputIdx >= 0 ? subArgs[inputIdx + 1] : ''
+        const payload = JSON.parse(await fs.readFile(inputFile, 'utf8')) as Record<string, unknown>
+        capturedResumeInputs.push(payload)
+        return {
+          exitCode: 0,
+          stdout: JSON.stringify({ ok: true, data: { response: { code: 200, data: { user: { id: '1228726535' } } } } }),
+          stderr: ''
+        }
+      }
+      return { exitCode: 0, stdout: JSON.stringify({ ok: true, data: {} }), stderr: '' }
+    }
+
+    const runner = new NodeCliRunner({
+      recruitingSkillsPath: ws,
+      hrWorkspace: ws,
+      executor: cliExecutor
+    })
+
+    const convRes = await runner.channelConversations('zhilian', {
+      action: 'list',
+      tab: '全部',
+      workspaceDir: ws
+    })
+    expect(convRes.ok).toBe(true)
+
+    // 1. Numeric-uid passed as resumeNumber under context: 'im' -> hydrates real 32-char resumeNumber, resumeLanguage, jobNumber
+    const res1 = await runner.channelResume('zhilian', {
+      candidateRef: '1228726535',
+      workspaceDir: ws,
+      input: { context: 'im', resumeNumber: '1228726535' }
+    })
+    expect(res1.ok).toBe(true)
+    expect(capturedResumeInputs[0]).toMatchObject({
+      context: 'im',
+      resumeNumber: 'kxvQ7IuDBSmI1234567890abcdefghij',
+      resumeLanguage: '2',
+      jobNumber: 'CC836842350J40906785110'
+    })
+
+    // 2. Missing resumeNumber with explicit jobNumber & uid under context: 'im' -> hydrates resumeNumber & resumeLanguage while preserving explicit jobNumber
+    const res2 = await runner.channelResume('zhilian', {
+      workspaceDir: ws,
+      input: { context: 'im', uid: '1228726535', jobNumber: 'CC_CALLER_EXPLICIT_JOB' }
+    })
+    expect(res2.ok).toBe(true)
+    expect(capturedResumeInputs[1]).toMatchObject({
+      context: 'im',
+      resumeNumber: 'kxvQ7IuDBSmI1234567890abcdefghij',
+      resumeLanguage: '2',
+      jobNumber: 'CC_CALLER_EXPLICIT_JOB'
+    })
+
+    // 3. Negative: real non-numeric resumeNumber token MUST be preserved untouched!
+    const res3 = await runner.channelResume('zhilian', {
+      candidateRef: '1228726535',
+      workspaceDir: ws,
+      input: {
+        context: 'im',
+        resumeNumber: 'JG553605363R90123456789',
+        jobNumber: 'CC_REAL_TOKEN_JOB'
+      }
+    })
+    expect(res3.ok).toBe(true)
+    expect(capturedResumeInputs[2]).toMatchObject({
+      context: 'im',
+      resumeNumber: 'JG553605363R90123456789',
+      resumeLanguage: '1',
+      jobNumber: 'CC_REAL_TOKEN_JOB'
+    })
+  })
+
+  it('falls back to scanning recent _dsh-artifacts/conversations-*.json on disk when in-memory conversation cache is cold', async () => {
+    const ws = path.join(tmpDir, 'ws-cold-disk')
+    const artifactsDir = path.join(ws, '招聘档案', 'zhilian', 'runs', '_dsh-artifacts')
+    await fs.mkdir(artifactsDir, { recursive: true })
+    await fs.writeFile(
+      path.join(artifactsDir, 'conversations-cold-001.json'),
+      `${JSON.stringify(
+        {
+          response: {
+            code: 200,
+            data: [
+              {
+                userId: '1154563153',
+                sessionId: 'sess_disk_1154563153',
+                jobNumber: 'CC836842350J40907066710',
+                resumeNumber: 'mNpQ8JvECUnJ9876543210zyxwvutsrq',
+                resumeLanguage: 1
+              }
+            ]
+          }
+        },
+        null,
+        2
+      )}\n`,
+      'utf8'
+    )
+
+    const capturedResumeInputs: Array<Record<string, unknown>> = []
+    const cliExecutor: CommandExecutor = async ({ args }) => {
+      const subArgs = args.slice(1)
+      if (subArgs[0] === 'resume') {
+        const inputIdx = subArgs.indexOf('--input')
+        const inputFile = inputIdx >= 0 ? subArgs[inputIdx + 1] : ''
+        capturedResumeInputs.push(
+          JSON.parse(await fs.readFile(inputFile, 'utf8')) as Record<string, unknown>
+        )
+        return { exitCode: 0, stdout: JSON.stringify({ ok: true, data: {} }), stderr: '' }
+      }
+      return { exitCode: 0, stdout: JSON.stringify({ ok: true, data: {} }), stderr: '' }
+    }
+
+    const coldRunner = new NodeCliRunner({
+      recruitingSkillsPath: ws,
+      hrWorkspace: ws,
+      executor: cliExecutor
+    })
+
+    const res = await coldRunner.channelResume('zhilian', {
+      candidateRef: '1154563153',
+      workspaceDir: ws,
+      input: { context: 'im', resumeNumber: '1154563153' }
+    })
+    expect(res.ok).toBe(true)
+    expect(capturedResumeInputs).toHaveLength(1)
+    expect(capturedResumeInputs[0]).toMatchObject({
+      context: 'im',
+      resumeNumber: 'mNpQ8JvECUnJ9876543210zyxwvutsrq',
+      resumeLanguage: '1',
+      jobNumber: 'CC836842350J40907066710'
+    })
+  })
+
+  it('leaves non-IM sourcing hydration behavior completely unchanged even when IM conversation cache contains the same uid', async () => {
+    const ws = path.join(tmpDir, 'ws-non-im')
+    await fs.mkdir(ws, { recursive: true })
+    const capturedResumeInputs: Array<Record<string, unknown>> = []
+
+    const cliExecutor: CommandExecutor = async ({ args }) => {
+      const subArgs = args.slice(1)
+      const sub = subArgs[0]
+      if (sub === 'recommend') {
+        return {
+          exitCode: 0,
+          stdout: JSON.stringify({
+            ok: true,
+            data: {
+              request: { scope: { jobNumber: 'CC_REC_JOB_01' } },
+              response: {
+                code: 200,
+                data: {
+                  list: [
+                    {
+                      userMasterId: '1228726535',
+                      resumeNumber: 'SOURCING_RN_TOKEN_99',
+                      resumeLanguage: '1',
+                      resumeK: 'K_TOKEN_99',
+                      resumeT: '1797500000000',
+                      jobNumber: 'CC_REC_JOB_01'
+                    }
+                  ]
+                }
+              }
+            }
+          }),
+          stderr: ''
+        }
+      }
+      if (sub === 'conversations') {
+        return {
+          exitCode: 0,
+          stdout: JSON.stringify({
+            ok: true,
+            data: {
+              response: {
+                code: 200,
+                data: [
+                  {
+                    userId: '1228726535',
+                    sessionId: 'sess_im_should_not_override',
+                    jobNumber: 'CC_IM_JOB_OTHER',
+                    resumeNumber: 'IM_RN_TOKEN_SHOULD_NOT_WIN',
+                    resumeLanguage: '2'
+                  }
+                ]
+              }
+            }
+          }),
+          stderr: ''
+        }
+      }
+      if (sub === 'resume') {
+        const inputIdx = subArgs.indexOf('--input')
+        const inputFile = inputIdx >= 0 ? subArgs[inputIdx + 1] : ''
+        capturedResumeInputs.push(
+          JSON.parse(await fs.readFile(inputFile, 'utf8')) as Record<string, unknown>
+        )
+        return { exitCode: 0, stdout: JSON.stringify({ ok: true, data: {} }), stderr: '' }
+      }
+      return { exitCode: 0, stdout: JSON.stringify({ ok: true, data: {} }), stderr: '' }
+    }
+
+    const runner = new NodeCliRunner({
+      recruitingSkillsPath: ws,
+      hrWorkspace: ws,
+      executor: cliExecutor
+    })
+
+    await runner.channelRecommend('zhilian', { jobId: 'CC_REC_JOB_01', workspaceDir: ws })
+    await runner.channelConversations('zhilian', { action: 'list', tab: '全部', workspaceDir: ws })
+
+    const res = await runner.channelResume('zhilian', {
+      candidateRef: '1228726535',
+      workspaceDir: ws,
+      input: { context: 'recommend', resumeNumber: '1228726535' }
+    })
+    expect(res.ok).toBe(true)
+    expect(capturedResumeInputs).toHaveLength(1)
+    expect(capturedResumeInputs[0]).toMatchObject({
+      context: 'recommend',
+      resumeNumber: 'SOURCING_RN_TOKEN_99',
+      resumeK: 'K_TOKEN_99',
+      resumeT: '1797500000000',
+      resumeLanguage: '1',
+      jobNumber: 'CC_REC_JOB_01'
+    })
   })
 })
