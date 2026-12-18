@@ -2746,11 +2746,22 @@ export class ChannelSessionCoordinator {
       liveJobsPaidSearchAllowed: params.enabled,
       paidSearchApproval: nextApproval
     }
+    const nextRoles = Array.isArray(existing.roles)
+      ? existing.roles.map((r) =>
+          r &&
+          typeof r === 'object' &&
+          !Array.isArray(r) &&
+          (r as Record<string, unknown>).enabled !== false
+            ? { ...(r as Record<string, unknown>), paidSearchAllowed: params.enabled }
+            : r
+        )
+      : undefined
     const nextConfig: Record<string, unknown> = {
       ...existing,
       revision: nextRevision,
       updatedAt: nowIso,
-      policy: nextPolicy
+      policy: nextPolicy,
+      ...(nextRoles !== undefined ? { roles: nextRoles } : {})
     }
 
     // Re-verify symlink safety immediately prior to atomic 0600 backup & config write

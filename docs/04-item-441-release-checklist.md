@@ -22,7 +22,7 @@
   - 线性基于 `main`（`5bbf6d29559f88663f884cf0137d27a63cf995f6`），无冲突、无 `vendor/` 变更；
   - `npm run build`（`0 errors`，`dist/client.js` `1108.7 kB` + `dist/recruiting.css` `149.9 kB`）；
   - `npm run lint`（`0 warnings`、`0 errors`）；
-  - Vitest `113/113` 文件 / `728/728` 用例全绿 + 独立 `cli-timeout-termination.test.ts` `9/9`；
+  - Vitest `113/113` 文件 / `729/729` 用例全绿（含 BOSS 老岗 `roles[].paidSearchAllowed` 解锁/撤销同步用例）+ 独立 `cli-timeout-termination.test.ts` `9/9`；
   - Golden Eval **`136/136`**（含 `E-441-01..06` `6/6`、`E-433-01..06` `6/6`、`E-430-01..08` `8/8`、`E-404` `10/10`、`E-387` `8/8`）；
   - `beisen-offer` `7/7` · `bash scripts/security-audit.sh` `0 findings`。
 - [ ] **零触碰守卫**：工具数严格 **`59/59`** & `@xs tools.deny = 59/59`；全部 `15` 处禁止触碰路径 `0 bytes` diff；`presets/bots-team.json` 仅变动 `@zp` / `@zhilian` / `@boss`；零个人主目录路径、零密钥、零真实候选人 PII。

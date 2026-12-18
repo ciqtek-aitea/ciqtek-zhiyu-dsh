@@ -630,3 +630,126 @@ describe('Item #441 Part 2 — Idempotent Schedule V3 Migration with Strict Liep
     )
   })
 })
+
+describe('Item #441 Option 1 — BOSS Legacy roles[].paidSearchAllowed Sync Fix', () => {
+  it('syncs paidSearchAllowed on enabled legacy roles when unlocking & revoking while preserving disabled roles and all custom fields, and never invents roles[] when absent', async () => {
+    const ws = await makeTempDir('item-441-boss-roles-')
+    const bossCfgDir = path.join(ws, '招聘配置', 'boss')
+    await fs.mkdir(bossCfgDir, { recursive: true })
+    const cfgPath = path.join(bossCfgDir, '当前配置.json')
+
+    const initialConfig = {
+      schemaVersion: 1,
+      revision: 2,
+      updatedAt: '2026-12-17T08:00:00.000Z',
+      policy: {
+        paidSearchCardPolicy: 'disabled',
+        paidSearchMaxCardsPerRound: 0,
+        liveJobsPaidSearchAllowed: false
+      },
+      roles: [
+        {
+          roleId: 'role-warehouse',
+          title: '仓库主管',
+          bossJobId: 'BOSS_JOB_101',
+          enabled: true,
+          paidSearchAllowed: false,
+          searchKeywords: ['仓库主管', 'WMS'],
+          aliases: ['仓储主管']
+        },
+        {
+          roleId: 'role-paused',
+          title: '历史暂停岗',
+          bossJobId: 'BOSS_JOB_OLD',
+          enabled: false,
+          paidSearchAllowed: false,
+          searchKeywords: ['旧岗位']
+        }
+      ]
+    }
+    await fs.writeFile(cfgPath, `${JSON.stringify(initialConfig, null, 2)}\n`, 'utf8')
+
+    const host = createRecruitingHostPlugin({
+      hrWorkspace: ws,
+      secretStoreOptions: { mode: 'memory' },
+      cliExecutor: vi.fn()
+    })
+    try {
+      // 1. Unlock paid search -> enabled legacy role flips to true, disabled role stays false, all custom fields intact
+      const unlockRes = await host.coordinator.configureBossSlotPaidSearchPolicy('boss:default', {
+        enabled: true,
+        userApprovalQuote: '同意开启 BOSS 搜索畅聊卡'
+      })
+      expect(unlockRes.ok).toBe(true)
+
+      const afterUnlock = JSON.parse(await fs.readFile(cfgPath, 'utf8')) as {
+        revision: number
+        policy: {
+          paidSearchCardPolicy: string
+          paidSearchMaxCardsPerRound: string | number
+          liveJobsPaidSearchAllowed: boolean
+        }
+        roles: Array<Record<string, unknown>>
+      }
+      expect(afterUnlock.revision).toBe(3)
+      expect(afterUnlock.policy.paidSearchCardPolicy).toBe('user-target-unlimited')
+      expect(afterUnlock.policy.paidSearchMaxCardsPerRound).toBe('unlimited')
+      expect(afterUnlock.policy.liveJobsPaidSearchAllowed).toBe(true)
+      expect(afterUnlock.roles[0]).toEqual({
+        roleId: 'role-warehouse',
+        title: '仓库主管',
+        bossJobId: 'BOSS_JOB_101',
+        enabled: true,
+        paidSearchAllowed: true,
+        searchKeywords: ['仓库主管', 'WMS'],
+        aliases: ['仓储主管']
+      })
+      expect(afterUnlock.roles[1]).toEqual(initialConfig.roles[1])
+
+      // 2. Revoke paid search -> enabled role flips back to false, disabled role stays false
+      const revokeRes = await host.coordinator.configureBossSlotPaidSearchPolicy('boss:default', {
+        enabled: false,
+        reason: 'HR 切换回免费推荐池'
+      })
+      expect(revokeRes.ok).toBe(true)
+
+      const afterRevoke = JSON.parse(await fs.readFile(cfgPath, 'utf8')) as {
+        revision: number
+        policy: {
+          paidSearchCardPolicy: string
+          paidSearchMaxCardsPerRound: string | number
+          liveJobsPaidSearchAllowed: boolean
+        }
+        roles: Array<Record<string, unknown>>
+      }
+      expect(afterRevoke.revision).toBe(4)
+      expect(afterRevoke.policy.paidSearchCardPolicy).toBe('disabled')
+      expect(afterRevoke.policy.paidSearchMaxCardsPerRound).toBe(0)
+      expect(afterRevoke.policy.liveJobsPaidSearchAllowed).toBe(false)
+      expect(afterRevoke.roles[0]?.paidSearchAllowed).toBe(false)
+      expect(afterRevoke.roles[0]?.bossJobId).toBe('BOSS_JOB_101')
+      expect(afterRevoke.roles[0]?.searchKeywords).toEqual(['仓库主管', 'WMS'])
+      expect(afterRevoke.roles[1]?.paidSearchAllowed).toBe(false)
+
+      // 3. Workspace without roles[] does NOT invent an empty roles[] array
+      const noRolesConfig = {
+        schemaVersion: 1,
+        revision: 1,
+        policy: { paidSearchCardPolicy: 'disabled', paidSearchMaxCardsPerRound: 0 }
+      }
+      await fs.writeFile(cfgPath, `${JSON.stringify(noRolesConfig, null, 2)}\n`, 'utf8')
+      const unlockNoRoles = await host.coordinator.configureBossSlotPaidSearchPolicy(
+        'boss:default',
+        {
+          enabled: true,
+          userApprovalQuote: '开搜'
+        }
+      )
+      expect(unlockNoRoles.ok).toBe(true)
+      const afterNoRoles = JSON.parse(await fs.readFile(cfgPath, 'utf8')) as Record<string, unknown>
+      expect('roles' in afterNoRoles).toBe(false)
+    } finally {
+      host.dispose()
+    }
+  })
+})
