@@ -1438,6 +1438,18 @@ export function projectRecruitingInboxOutput(
     const ledgerStatus = readStr(rec, ['ledgerStatus'])
     const skipReason = readStr(rec, ['skipReason'])
     const hasAttachmentHint = typeof rec.hasAttachmentHint === 'boolean' ? rec.hasAttachmentHint : null
+    const pendingResumeAccept = rec.pendingResumeAccept === true ? true : null
+    const lastMessage = readStr(rec, ['lastMessage', 'latestMsgText', 'lastText'])
+    const lastSenderType = readStr(rec, ['lastSenderType'])
+    const isNewOrChanged = typeof rec.isNewOrChanged === 'boolean' ? rec.isNewOrChanged : null
+    const inTargetJobScope = typeof rec.inTargetJobScope === 'boolean' ? rec.inTargetJobScope : null
+    const attachmentState = readStr(rec, ['attachmentState'])
+    const replyTriageState = readStr(rec, ['replyTriageState'])
+    const friendSource = readNum(rec, ['friendSource'])
+    const encryptJobId = readStr(rec, ['encryptJobId'])
+    const jobId = readStr(rec, ['jobId'])
+    const oppositeImId = readStr(rec, ['oppositeImId'])
+    const resumeLanguage = readStr(rec, ['resumeLanguage'])
 
     const item: Record<string, DshJsonValue> = { platform }
     if (uid) item.uid = uid
@@ -1445,12 +1457,25 @@ export function projectRecruitingInboxOutput(
     if (name) item.name = name
     if (jobTitle) item.jobTitle = jobTitle
     if (jobNumber) item.jobNumber = jobNumber
+    if (jobId) item.jobId = jobId
+    if (encryptJobId) item.encryptJobId = encryptJobId
     if (resumeNumber) item.resumeNumber = resumeNumber
+    if (resumeLanguage) item.resumeLanguage = resumeLanguage
+    if (friendSource !== null) item.friendSource = friendSource
+    if (oppositeImId) item.oppositeImId = oppositeImId
     if (unreadCount !== null) item.unreadCount = unreadCount
+    else if (rec.unreadCount === null) item.unreadCount = null
     if (origin) item.origin = origin
     if (lastSendTime) item.lastSendTime = lastSendTime
+    if (lastMessage) item.lastMessage = lastMessage.slice(0, 120)
+    if (lastSenderType) item.lastSenderType = lastSenderType
     if (conversationId) item.conversationId = conversationId
     if (hasAttachmentHint !== null) item.hasAttachmentHint = hasAttachmentHint
+    if (pendingResumeAccept !== null) item.pendingResumeAccept = pendingResumeAccept
+    if (isNewOrChanged !== null) item.isNewOrChanged = isNewOrChanged
+    if (inTargetJobScope !== null) item.inTargetJobScope = inTargetJobScope
+    if (attachmentState) item.attachmentState = attachmentState
+    if (replyTriageState) item.replyTriageState = replyTriageState
     if (ledgerStatus) item.ledgerStatus = ledgerStatus
     if (skipReason) item.skipReason = skipReason
     compactItems.push(item)
@@ -1462,11 +1487,23 @@ export function projectRecruitingInboxOutput(
     items: compactItems
   }
   for (const metaKey of [
+    'mode',
     'total',
     'totalCount',
     'totalReturned',
     'inlineTruncatedCount',
     'unreadTotal',
+    'unreadState',
+    'unknownUnreadSessions',
+    'unreadWarningZh',
+    'byOriginCounts',
+    'omittedByOrigin',
+    'otherJobPendingAttachments',
+    'ledgerBackstopCandidates',
+    'reconcileSummary',
+    'nativeUnreadFallbackReason',
+    'roundProgress',
+    'progressBanner',
     'hasMore',
     'continuation',
     'exhausted',
@@ -1672,6 +1709,12 @@ export function projectRecruitingConversationsOutput(
       rec.job && typeof rec.job === 'object' && !Array.isArray(rec.job)
         ? (rec.job as Record<string, unknown>)
         : null
+    const convSummary =
+      rec.conversationSummary &&
+      typeof rec.conversationSummary === 'object' &&
+      !Array.isArray(rec.conversationSummary)
+        ? (rec.conversationSummary as Record<string, unknown>)
+        : null
 
     const uid =
       readStr(rec, ['uid', 'userId', 'userMasterId', 'geekId', 'candidateId', 'id']) ??
@@ -1681,39 +1724,63 @@ export function projectRecruitingConversationsOutput(
       readStr(userObj, ['resumeNumber', 'resumeId'])
     const candidateRef =
       readStr(rec, ['candidateRef', 'securityId', 'resumeNumber']) ?? resumeNumber ?? uid
-    const sessionId = readStr(rec, ['sessionId', 'conversationId', 'chatId'])
+    const sessionId =
+      readStr(rec, ['sessionId', 'conversationId', 'chatId']) ??
+      readStr(convSummary, ['sessionId', 'conversationId'])
     const name =
       readStr(rec, ['name', 'candidateName', 'userName', 'geekName']) ??
       readStr(userObj, ['name', 'userName'])
     const jobTitle =
       readStr(rec, ['jobTitle', 'jobName', 'positionName']) ??
+      readStr(convSummary, ['jobTitle', 'jobName']) ??
       readStr(jobObj, ['jobTitle', 'title', 'name'])
     const jobNumber =
       readStr(rec, ['jobNumber', 'jobId']) ??
       readStr(jobObj, ['jobNumber', 'jobId', 'id'])
-    const unreadCount = readNum(rec, ['unreadCount', 'unread', 'unreadNum', 'unReadCount'])
-    const lastMessage = readStr(rec, [
-      'lastMessage',
-      'latestMsgText',
-      'lastMsgText',
-      'lastText',
-      'lastContent',
-      'greetingText',
-      'matchedText',
-      'highlight',
-      'content',
-      'message',
-      'summary'
-    ])
-    const lastSendTime = readStr(rec, [
-      'lastSendTime',
-      'lastMessageTime',
-      'lastChatTime',
-      'updatedAt',
-      'sendTime',
-      'createTime'
-    ])
+    const numUnread =
+      readNum(rec, ['unreadCount', 'unread', 'unreadNum', 'unReadCount']) ??
+      readNum(convSummary, ['unreadCount', 'unread', 'unreadNum'])
+    const boolUnread =
+      typeof rec.unread === 'boolean'
+        ? rec.unread
+        : typeof convSummary?.unread === 'boolean'
+          ? convSummary.unread
+          : null
+    const unreadCount = numUnread ?? (boolUnread !== null ? (boolUnread ? 1 : 0) : null)
+    const lastMessage =
+      readStr(rec, [
+        'lastMessage',
+        'latestMsgText',
+        'lastMsgText',
+        'lastText',
+        'lastContent',
+        'greetingText',
+        'matchedText',
+        'highlight',
+        'content',
+        'message',
+        'summary'
+      ]) ?? readStr(convSummary, ['latestMsgText', 'lastMessage', 'lastMsgText'])
+    const lastSendTime =
+      readStr(rec, [
+        'lastSendTime',
+        'lastMessageTime',
+        'lastChatTime',
+        'updatedAt',
+        'sendTime',
+        'createTime'
+      ]) ?? readStr(convSummary, ['latestMsgTime', 'lastSendTime', 'lastMsgTime'])
     const origin = readStr(rec, ['origin', 'source', 'sourceType', 'channel', 'fromType'])
+    const lastDirection = readStr(rec, ['lastDirection']) ?? readStr(convSummary, ['lastDirection'])
+    const latestMsgId = readStr(rec, ['latestMsgId']) ?? readStr(convSummary, ['latestMsgId'])
+    const oppositeRead =
+      typeof rec.oppositeRead === 'boolean'
+        ? rec.oppositeRead
+        : typeof convSummary?.oppositeRead === 'boolean'
+          ? convSummary.oppositeRead
+          : null
+    const hasAttachmentCard =
+      rec.hasAttachmentCard === true || convSummary?.hasAttachmentCard === true
     const candidateState = readStr(rec, ['candidateState', 'state'])
     const company =
       readStr(rec, ['company', 'companyName', 'curCompany', 'resumeCompany']) ??
@@ -1752,7 +1819,10 @@ export function projectRecruitingConversationsOutput(
     if (lastMessage) item.lastMessage = lastMessage.slice(0, 200)
     if (lastSendTime) item.lastSendTime = lastSendTime
     if (origin) item.origin = origin
-    if (rec.hasAttachmentCard === true) item.hasAttachmentCard = true
+    if (lastDirection) item.lastDirection = lastDirection
+    if (latestMsgId) item.latestMsgId = latestMsgId
+    if (oppositeRead !== null) item.oppositeRead = oppositeRead
+    if (hasAttachmentCard) item.hasAttachmentCard = true
     if (rawTags.length > 0) item.tags = rawTags
     return item
   }
@@ -1928,27 +1998,71 @@ export function projectRecruitingHistoryOutput(
     if (!rawMsg || typeof rawMsg !== 'object' || Array.isArray(rawMsg)) continue
     const rec = rawMsg as Record<string, unknown>
     const time = readStr(rec, ['time', 'sendTime', 'createTime', 'timestamp', 'sentAt'])
-    const sender = readStr(rec, ['sender', 'from', 'senderRole', 'senderName', 'direction'])
+    const fromObj =
+      rec.from && typeof rec.from === 'object' && !Array.isArray(rec.from)
+        ? (rec.from as Record<string, unknown>)
+        : null
+    const sender =
+      readStr(rec, ['sender', 'from', 'senderRole', 'senderName', 'direction']) ??
+      readStr(fromObj, ['name', 'uid'])
+    const fromUid = readStr(fromObj, ['uid'])
     const type = readStr(rec, ['type', 'msgType', 'messageType', 'contentType'])
-    const text = readStr(rec, ['text', 'content', 'body', 'message', 'msgText'])
-    const cardSummary = readStr(rec, ['cardSummary', 'cardTitle', 'title'])
+    const bodyObj =
+      rec.body && typeof rec.body === 'object' && !Array.isArray(rec.body)
+        ? (rec.body as Record<string, unknown>)
+        : null
+    const dialogObj =
+      bodyObj?.dialog && typeof bodyObj.dialog === 'object' && !Array.isArray(bodyObj.dialog)
+        ? (bodyObj.dialog as Record<string, unknown>)
+        : null
+    const hyperLinkObj =
+      bodyObj?.hyperLink &&
+      typeof bodyObj.hyperLink === 'object' &&
+      !Array.isArray(bodyObj.hyperLink)
+        ? (bodyObj.hyperLink as Record<string, unknown>)
+        : null
+    const bodyFileObj =
+      bodyObj?.file && typeof bodyObj.file === 'object' && !Array.isArray(bodyObj.file)
+        ? (bodyObj.file as Record<string, unknown>)
+        : null
+    const dialogText = readStr(dialogObj, ['text', 'title', 'desc'])
+    const text =
+      readStr(rec, ['text', 'content', 'body', 'message', 'msgText']) ??
+      readStr(bodyObj, ['text']) ??
+      dialogText ??
+      readStr(hyperLinkObj, ['text', 'title']) ??
+      readStr(bodyFileObj, ['name', 'fileName', 'filename'])
+    const cardSummary =
+      readStr(rec, ['cardSummary', 'cardTitle', 'title']) ??
+      dialogText ??
+      readStr(hyperLinkObj, ['title', 'text'])
+    const pendingResumeAccept = Boolean(
+      rec.pendingResumeAccept === true ||
+        (dialogObj &&
+          (Number(dialogObj.type) === 1 ||
+            /附件简历|发送.*简历|是否同意|接受简历/.test(dialogText ?? '')))
+    )
     const attObj =
       rec.attachment && typeof rec.attachment === 'object' && !Array.isArray(rec.attachment)
         ? (rec.attachment as Record<string, unknown>)
-        : null
+        : bodyFileObj
     const attachmentName =
       readStr(attObj, ['filename', 'fileName', 'name', 'title']) ??
+      readStr(hyperLinkObj, ['fileName', 'filename', 'title']) ??
       readStr(rec, ['attachmentName', 'fileName', 'filename'])
     const attachmentId =
-      readStr(attObj, ['id', 'attachmentMessageId', 'fileId', 'messageId']) ??
+      readStr(attObj, ['id', 'attachmentMessageId', 'fileId', 'messageId', 'key']) ??
+      readStr(hyperLinkObj, ['attachmentId', 'fileId', 'id']) ??
       readStr(rec, ['attachmentMessageId', 'fileId'])
 
     const msg: Record<string, DshJsonValue> = {}
     if (time) msg.time = time
     if (sender) msg.sender = sender
+    if (fromUid) msg.fromUid = fromUid
     if (type) msg.type = type
     if (text) msg.text = text.slice(0, 600)
     if (cardSummary) msg.cardSummary = cardSummary.slice(0, 240)
+    if (pendingResumeAccept) msg.pendingResumeAccept = true
     if (attachmentName || attachmentId) {
       msg.attachment = {
         ...(attachmentName ? { filename: attachmentName } : {}),
@@ -5571,6 +5685,20 @@ export function buildRecruitingDshToolSpecs(
         maxHydrate: {
           type: 'number',
           description: '可选：BOSS 增量收件箱模式下最多水合的联系人数（1–1000，默认 30）。'
+        },
+        mode: {
+          type: 'string',
+          enum: ['reconcile', 'incremental', 'full'],
+          description: '可选：收件对账模式（默认 reconcile：四平台统一快扫 + 本地游标 + 72h 账本兜底 + 跨岗附件零遗弃；也支持 incremental / full）。'
+        },
+        targetJobIds: {
+          type: 'array',
+          items: { type: 'string' },
+          description: '可选：当前主招岗位 ID 列表；扫描仍覆盖全账号，非目标岗待收附件自动放入 otherJobPendingAttachments[] 零遗弃。'
+        },
+        includeBackstop: {
+          type: 'boolean',
+          description: '可选：是否在 reconcile 模式附带 0ms 72h 已打招呼无原件账本兜底名单（默认 true）。'
         }
       },
       output: {

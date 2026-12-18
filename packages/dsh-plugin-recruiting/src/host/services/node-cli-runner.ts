@@ -613,6 +613,9 @@ export interface AutoMarkReadOutcome {
     | 'non_inbound_read_skipped'
     | 'no_unread_inbound_messages'
     | 'slot_busy_skipped'
+    | 'history_read_does_not_mark_read'
+    | 'accept_attachment_pending_download'
+    | 'pending_items_remain_in_thread'
   errorCode?: string | null
   errorMessage?: string | null
 }
@@ -1628,11 +1631,14 @@ export const PROTECTIVE_COOLDOWN_CODES: ReadonlySet<string> = new Set([
   'LIEPIN_TRANSPORT_COOLDOWN',
   'ZHILIAN_SAFETY_BUDGET_REACHED',
   'ZHILIAN_TRANSPORT_COOLDOWN',
-  'ZHILIAN_ERROR_CIRCUIT_OPEN'
+  'ZHILIAN_ERROR_CIRCUIT_OPEN',
+  'OUTBOUND_RESERVE_BUDGET_REACHED',
+  'ZHILIAN_OUTBOUND_RESERVE_BUDGET_REACHED',
+  'LIEPIN_OUTBOUND_RESERVE_BUDGET_REACHED'
 ])
 
 const PROTECTIVE_COOLDOWN_CODE_RE =
-  /(?:_SAFETY_BUDGET_REACHED|_TRANSPORT_COOLDOWN|_ERROR_CIRCUIT_OPEN)$/i
+  /(?:^OUTBOUND_RESERVE_BUDGET_REACHED$|_OUTBOUND_RESERVE_BUDGET_REACHED$|_SAFETY_BUDGET_REACHED$|_TRANSPORT_COOLDOWN$|_ERROR_CIRCUIT_OPEN$)/i
 
 export function isProtectiveCooldownCode(
   code?: string | null,
@@ -1997,15 +2003,16 @@ export function classifyLiepinSignal(
     }
   }
 
-  // Item #290 + Item #332: Classify protective anti-ban cooldown codes cleanly BEFORE workspace/risk patterns.
-  // Never misclassify *_SAFETY_BUDGET_REACHED / *_TRANSPORT_COOLDOWN / *_ERROR_CIRCUIT_OPEN (or isSafetyCooldown: true) as risk_blocked or workspace_or_config!
+  // Item #290 + Item #332 + Item #404: Classify protective anti-ban cooldown & outbound reserve codes cleanly BEFORE workspace/risk patterns.
+  // Never misclassify OUTBOUND_RESERVE_BUDGET_REACHED / *_SAFETY_BUDGET_REACHED / *_TRANSPORT_COOLDOWN / *_ERROR_CIRCUIT_OPEN (or isSafetyCooldown: true) as risk_blocked or workspace_or_config!
   const matchedProtectiveCooldownCode = isProtectiveCooldownCode(upperPayloadCode, errorMeta)
     ? upperPayloadCode || `${platCodePrefix}_SAFETY_BUDGET_REACHED`
-    : (/\b([A-Z0-9]+_(?:SAFETY_BUDGET_REACHED|TRANSPORT_COOLDOWN|ERROR_CIRCUIT_OPEN))\b/i
+    : (/\b((?:[A-Z0-9]+_)?OUTBOUND_RESERVE_BUDGET_REACHED|[A-Z0-9]+_(?:SAFETY_BUDGET_REACHED|TRANSPORT_COOLDOWN|ERROR_CIRCUIT_OPEN))\b/i
         .exec(inspectText)?.[1]
         ?.toUpperCase() ?? '')
   if (matchedProtectiveCooldownCode) {
     const cooldownUntilLabel = errorMeta?.cooldownUntil?.trim() || ''
+    const isOutboundReserve = /OUTBOUND_RESERVE_BUDGET_REACHED$/i.test(matchedProtectiveCooldownCode)
     const isBudget = /_SAFETY_BUDGET_REACHED$/i.test(matchedProtectiveCooldownCode)
     const isCircuit = /_ERROR_CIRCUIT_OPEN$/i.test(matchedProtectiveCooldownCode)
     const quotaTag =
@@ -2015,11 +2022,13 @@ export function classifyLiepinSignal(
       errorMeta?.limit !== null
         ? `（${errorMeta.window ? `${errorMeta.window} ` : ''}${errorMeta.observed}/${errorMeta.limit}）`
         : ''
-    const baseChinese = isBudget
-      ? `已触发防封安全限流保护${quotaTag}${cooldownUntilLabel ? `，自动暂停至 ${cooldownUntilLabel}` : '，已自动暂停本窗口访问'}（保护账号安全，非封号，到期自动恢复）。`
-      : isCircuit
-        ? `已触发连续错误保护熔断${quotaTag}${cooldownUntilLabel ? `，自动暂停至 ${cooldownUntilLabel}` : '，已自动进入冷却期'}（防止连续报错风暴触发风控，到期自动恢复）。`
-        : `已触发连续超时冷静保护${quotaTag}${cooldownUntilLabel ? `，自动暂停至 ${cooldownUntilLabel}` : '，已自动进入冷静期'}（防止网络抖动或高频脉冲撞墙，到期自动恢复）。`
+    const baseChinese = isOutboundReserve
+      ? `已达外发防封预留水位线${quotaTag}${cooldownUntilLabel ? `，暂停新寻源/打招呼至 ${cooldownUntilLabel}` : '，已暂停本窗口新寻源/打招呼'}，剩余额度专属预留给收件箱与附件简历下载（非风控，本轮可正常收尾）。`
+      : isBudget
+        ? `已触发防封安全限流保护${quotaTag}${cooldownUntilLabel ? `，自动暂停至 ${cooldownUntilLabel}` : '，已自动暂停本窗口访问'}（保护账号安全，非封号，到期自动恢复）。`
+        : isCircuit
+          ? `已触发连续错误保护熔断${quotaTag}${cooldownUntilLabel ? `，自动暂停至 ${cooldownUntilLabel}` : '，已自动进入冷却期'}（防止连续报错风暴触发风控，到期自动恢复）。`
+          : `已触发连续超时冷静保护${quotaTag}${cooldownUntilLabel ? `，自动暂停至 ${cooldownUntilLabel}` : '，已自动进入冷静期'}（防止网络抖动或高频脉冲撞墙，到期自动恢复）。`
     return {
       exitCode: exitCode === 0 ? 1 : exitCode,
       category: 'business_error',
@@ -2029,9 +2038,11 @@ export function classifyLiepinSignal(
       retryable: false,
       code: matchedProtectiveCooldownCode,
       chineseReason: baseChinese,
-      remediation: cooldownUntilLabel
-        ? `当前为防封主动限流/冷静保护，无需人工解封；请等待至 ${cooldownUntilLabel} 后再继续。`
-        : '当前为防封主动限流/冷静保护，无需人工解封；请等待冷静期结束后自动恢复。'
+      remediation: isOutboundReserve
+        ? '当前为收件预留保护（非风控），收件箱/聊天历史/附件下载仍可正常执行；新打招呼与寻源待窗口恢复后继续。'
+        : cooldownUntilLabel
+          ? `当前为防封主动限流/冷静保护，无需人工解封；请等待至 ${cooldownUntilLabel} 后再继续。`
+          : '当前为防封主动限流/冷静保护，无需人工解封；请等待冷静期结束后自动恢复。'
     }
   }
 
@@ -3956,6 +3967,51 @@ export class NodeCliRunner {
         isAutoMarkRead?: boolean
       }) => void)
     | null = null
+  private autoMarkReadThreadGuard:
+    | ((ctx: {
+        platform: PlatformId
+        accountId: string
+        targetId: string
+        action: 'download' | 'send'
+      }) => Promise<{ allowed: boolean; reason?: string }> | { allowed: boolean; reason?: string })
+    | null = null
+
+  setAutoMarkReadThreadGuard(
+    guard:
+      | ((ctx: {
+          platform: PlatformId
+          accountId: string
+          targetId: string
+          action: 'download' | 'send'
+        }) => Promise<{ allowed: boolean; reason?: string }> | { allowed: boolean; reason?: string })
+      | null
+  ): void {
+    this.autoMarkReadThreadGuard = guard
+  }
+
+  /**
+   * Read-only zero-network Zhilian `resumeNumber / sessionId -> uid` lookup scoped strictly to active account slot.
+   */
+  lookupZhilianUidAlias(aliasOrResumeNumber: string): string | null {
+    const clean = aliasOrResumeNumber.trim()
+    if (!clean) return null
+    return this.zhilianResumeToUidCache.get(this.scopedCacheKey('zhilian', clean)) ?? null
+  }
+
+  /**
+   * Exports all cached Zhilian aliases (`resumeNumber/sessionId -> uid`) for the active account slot only.
+   */
+  exportZhilianSlotAliases(): Map<string, string> {
+    const out = new Map<string, string>()
+    const prefix = `${this.resolveActiveSlotKey('zhilian')}::`
+    for (const [scopedKey, uid] of this.zhilianResumeToUidCache.entries()) {
+      if (scopedKey.startsWith(prefix)) {
+        const rawAlias = scopedKey.slice(prefix.length)
+        if (rawAlias) out.set(rawAlias, uid)
+      }
+    }
+    return out
+  }
 
   setExecutionObserver(
     observer:
@@ -7144,9 +7200,9 @@ export class NodeCliRunner {
       return { confirmed: false, skippedReason: 'no_unread_inbound_messages' }
     }
 
-    if (action === 'download' || action === 'accept-attachment') {
-      // Downloading or accepting an inbound candidate attachment confirms inbound candidate activity
-      // unless the payload explicitly reports no unread messages or empty message history.
+    if (action === 'download' || action === 'send') {
+      // Downloading an inbound candidate attachment or replying cleanly after unread inbound
+      // confirms inbound candidate activity unless the payload explicitly reports empty history.
       if (Array.isArray(data.messages) && data.messages.length === 0) {
         return { confirmed: false, skippedReason: 'no_unread_inbound_messages' }
       }
@@ -7154,6 +7210,28 @@ export class NodeCliRunner {
     }
 
     return { confirmed: false, skippedReason: 'non_inbound_read_skipped' }
+  }
+
+  /**
+   * Public helper used by host tools to run safe post-verification mark-read AFTER
+   * attachment SHA-256 verification and InboxReconcileStore update complete.
+   */
+  async maybeAutoMarkReadAfterVerifiedAction(
+    platform: PlatformId,
+    primaryResult: CliExecutionResult<Record<string, unknown>>,
+    hints: {
+      action: 'download' | 'send'
+      candidateRef?: string
+      uid?: string
+      sessionId?: string
+      jobId?: string
+      input?: Record<string, unknown>
+      workspaceDir?: string
+      skipAutoMarkRead?: boolean
+      markReadAfterCleanSend?: boolean
+    }
+  ): Promise<CliExecutionResult<Record<string, unknown>>> {
+    return this.autoMarkConversationReadAfterChatAction(platform, primaryResult, hints)
   }
 
   private async autoMarkConversationReadAfterChatAction(
@@ -7168,6 +7246,7 @@ export class NodeCliRunner {
       input?: Record<string, unknown>
       workspaceDir?: string
       skipAutoMarkRead?: boolean
+      markReadAfterCleanSend?: boolean
     }
   ): Promise<CliExecutionResult<Record<string, unknown>>> {
     if (!primaryResult.ok || hints.skipAutoMarkRead === true || !this.autoMarkReadEnabled) {
@@ -7222,8 +7301,34 @@ export class NodeCliRunner {
       })
     }
 
-    // Item #290 P0-3 Gate 2: NEVER trigger autoMarkRead automatically after outbound write commands (`request-attachment`, `send`, `greet`)!
-    if (hints.action === 'request-attachment' || hints.action === 'send') {
+    // Item #404 P0: Read-only `history` MUST NEVER prematurely clear unread badges!
+    if (hints.action === 'history') {
+      return this.attachAutoMarkReadOutcome(primaryResult, {
+        attempted: false,
+        ok: true,
+        platform,
+        ...(target ? { targetId: target.targetId } : {}),
+        skippedReason: 'history_read_does_not_mark_read'
+      })
+    }
+
+    // Item #404 P0: BOSS `accept-attachment` precedes `download` — NEVER clear unread before download & archive!
+    if (hints.action === 'accept-attachment') {
+      return this.attachAutoMarkReadOutcome(primaryResult, {
+        attempted: false,
+        ok: true,
+        platform,
+        ...(target ? { targetId: target.targetId } : {}),
+        skippedReason: 'accept_attachment_pending_download'
+      })
+    }
+
+    // Item #290 + #404 Gate 2: NEVER trigger autoMarkRead automatically after outbound write commands (`request-attachment`, `send` without clean inbound closure, `greet`)!
+    // Preserves E-290-02 (`channelSend` without verified inbound closure returns `outbound_write_skipped`).
+    if (
+      hints.action === 'request-attachment' ||
+      (hints.action === 'send' && hints.markReadAfterCleanSend !== true)
+    ) {
       return this.attachAutoMarkReadOutcome(primaryResult, {
         attempted: false,
         ok: true,
@@ -7233,11 +7338,10 @@ export class NodeCliRunner {
       })
     }
 
-    // Item #290 P0-3 Gate 3: ONLY allow autoMarkRead after inbound read commands (`history`, `download`, plus BOSS `accept-attachment`)
+    // Item #404 Gate 3: ONLY allow autoMarkRead after verified `download` (or explicitly verified clean text-only `send`)
     if (
-      hints.action !== 'history' &&
       hints.action !== 'download' &&
-      !(platform === 'boss' && hints.action === 'accept-attachment')
+      !(hints.action === 'send' && hints.markReadAfterCleanSend === true)
     ) {
       return this.attachAutoMarkReadOutcome(primaryResult, {
         attempted: false,
@@ -7255,6 +7359,26 @@ export class NodeCliRunner {
         platform,
         skippedReason: 'missing_target'
       })
+    }
+
+    // Item #404 P0: Block autoMarkRead if unresolved attachments or unanswered questions remain in this thread
+    if (this.autoMarkReadThreadGuard) {
+      const activeAccountId = this.slotContext.getStore()?.accountId ?? 'default'
+      const guardDecision = await this.autoMarkReadThreadGuard({
+        platform,
+        accountId: activeAccountId,
+        targetId: target.targetId,
+        action: hints.action
+      })
+      if (!guardDecision.allowed) {
+        return this.attachAutoMarkReadOutcome(primaryResult, {
+          attempted: false,
+          ok: true,
+          platform,
+          targetId: target.targetId,
+          skippedReason: 'pending_items_remain_in_thread'
+        })
+      }
     }
 
     // Item #290 P0-3 Gate 4: Confirm unread inbound messages from candidate before spawning mark-read!

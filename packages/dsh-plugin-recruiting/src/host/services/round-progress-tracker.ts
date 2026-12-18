@@ -11,11 +11,14 @@ export const DEFAULT_ROUND_TARGET_GREETS: Readonly<Record<PlatformId, number>> =
 
 export const DEFAULT_ROUND_TIME_BUDGET_MINUTES = 20
 
+export const DEFAULT_INBOX_RECONCILE_FRESH_MS = 20 * 60_000
+
 export type RoundExitReason =
   | 'in_progress'
   | 'target_greets_reached'
   | 'time_budget_reached'
   | 'all_streams_exhausted'
+  | 'outbound_reserve_reached'
 
 export interface RoundProgressSnapshot {
   roundId: string
@@ -36,6 +39,10 @@ export interface RoundProgressSnapshot {
   streamsExhausted: number
   totalStreamsObserved: number
   allStreamsExhausted: boolean
+  inboxReconciledAtMs: number | null
+  pendingAttachmentsRemaining: number
+  pendingRepliesRemaining: number
+  outboundReserveReached: boolean
   targetMet: boolean
   exitReason: RoundExitReason
   progressBanner: string
@@ -106,6 +113,10 @@ interface ActiveRoundState {
   zhiyuPushed: number
   invalidAttachBlocked: number
   observedStreams: Map<string, boolean>
+  inboxReconciledAtMs: number | null
+  pendingAttachmentsRemaining: number
+  pendingRepliesRemaining: number
+  outboundReserveReached: boolean
   flushedOnce: boolean
 }
 
@@ -122,6 +133,9 @@ export type RoundProgressEvent =
   | { kind: 'zhiyu_pushed'; count?: number }
   | { kind: 'invalid_attach_blocked' }
   | { kind: 'review_saved'; count?: number }
+  | { kind: 'inbox_reconciled'; pendingAttachments?: number; pendingReplies?: number }
+  | { kind: 'reply_handled' }
+  | { kind: 'outbound_reserve_reached' }
 
 const DEFAULT_ROUND_IDLE_RESET_MS = 25 * 60_000
 
@@ -145,6 +159,8 @@ function exitReasonLabelZh(reason: RoundExitReason): string {
       return '已满本轮20分钟时间预算'
     case 'all_streams_exhausted':
       return '当前寻源词池已全部翻底'
+    case 'outbound_reserve_reached':
+      return '已达外发预留水位线，剩余额度留给收件与附件收割'
     default:
       return '进行中'
   }
@@ -153,10 +169,14 @@ function exitReasonLabelZh(reason: RoundExitReason): string {
 export function formatRoundProgressBanner(snapshot: Omit<RoundProgressSnapshot, 'progressBanner'>): string {
   const elapsed = snapshot.elapsedMinutes.toFixed(1)
   const budget = snapshot.timeBudgetMinutes.toFixed(1)
+  const inboxPart =
+    snapshot.inboxReconciledAtMs !== null
+      ? `收件已清(待收附件 ${snapshot.pendingAttachmentsRemaining} / 待复 ${snapshot.pendingRepliesRemaining}) · `
+      : '收件未清(请先调 recruit_channel_inbox) · '
   if (snapshot.targetMet) {
-    return `[本轮达标: 已打招呼 ${snapshot.greetsSucceeded}/${snapshot.targetGreets} · 已读简历 ${snapshot.resumesRead} · 已耗时 ${elapsed}/${budget}m · 退出原因: ${exitReasonLabelZh(snapshot.exitReason)} · 可落盘并结束本轮向 @zp 汇报]`
+    return `[本轮达标: ${inboxPart}已打招呼 ${snapshot.greetsSucceeded}/${snapshot.targetGreets} · 已读简历 ${snapshot.resumesRead} · 已耗时 ${elapsed}/${budget}m · 退出原因: ${exitReasonLabelZh(snapshot.exitReason)} · 可落盘并结束本轮向 @zp 汇报]`
   }
-  return `[本轮进度: 已打招呼 ${snapshot.greetsSucceeded}/${snapshot.targetGreets} · 已读简历 ${snapshot.resumesRead} · 已耗时 ${elapsed}/${budget}m · 目标未达标，请继续翻页/换词/串行切岗，勿提前结束]`
+  return `[本轮进度: ${inboxPart}已打招呼 ${snapshot.greetsSucceeded}/${snapshot.targetGreets} · 已读简历 ${snapshot.resumesRead} · 已耗时 ${elapsed}/${budget}m · 目标未达标，请继续翻页/换词/串行切岗，勿提前结束]`
 }
 
 /**
@@ -218,6 +238,10 @@ export class RoundProgressTracker {
       zhiyuPushed: 0,
       invalidAttachBlocked: 0,
       observedStreams: new Map<string, boolean>(),
+      inboxReconciledAtMs: null,
+      pendingAttachmentsRemaining: 0,
+      pendingRepliesRemaining: 0,
+      outboundReserveReached: false,
       flushedOnce: false
     }
     this.activeRounds.set(key, fresh)
@@ -236,7 +260,9 @@ export class RoundProgressTracker {
       totalStreamsObserved > 0 && streamsExhausted === totalStreamsObserved
 
     let exitReason: RoundExitReason = 'in_progress'
-    if (state.greetsSucceeded >= state.targetGreets) {
+    if (state.outboundReserveReached) {
+      exitReason = 'outbound_reserve_reached'
+    } else if (state.greetsSucceeded >= state.targetGreets) {
       exitReason = 'target_greets_reached'
     } else if (elapsedMinutes >= state.timeBudgetMinutes) {
       exitReason = 'time_budget_reached'
@@ -264,6 +290,10 @@ export class RoundProgressTracker {
       streamsExhausted,
       totalStreamsObserved,
       allStreamsExhausted,
+      inboxReconciledAtMs: state.inboxReconciledAtMs,
+      pendingAttachmentsRemaining: state.pendingAttachmentsRemaining,
+      pendingRepliesRemaining: state.pendingRepliesRemaining,
+      outboundReserveReached: state.outboundReserveReached,
       targetMet,
       exitReason
     }
@@ -299,6 +329,7 @@ export class RoundProgressTracker {
         break
       case 'attachment_downloaded':
         state.attachmentsDownloaded += 1
+        state.pendingAttachmentsRemaining = Math.max(0, state.pendingAttachmentsRemaining - 1)
         break
       case 'zhiyu_pushed':
         state.zhiyuPushed += Math.max(1, Math.trunc(event.count ?? 1))
@@ -307,6 +338,17 @@ export class RoundProgressTracker {
         state.invalidAttachBlocked += 1
         break
       case 'review_saved':
+        break
+      case 'inbox_reconciled':
+        state.inboxReconciledAtMs = state.lastEventAtMs
+        state.pendingAttachmentsRemaining = Math.max(0, Math.trunc(event.pendingAttachments ?? 0))
+        state.pendingRepliesRemaining = Math.max(0, Math.trunc(event.pendingReplies ?? 0))
+        break
+      case 'reply_handled':
+        state.pendingRepliesRemaining = Math.max(0, state.pendingRepliesRemaining - 1)
+        break
+      case 'outbound_reserve_reached':
+        state.outboundReserveReached = true
         break
     }
 
@@ -326,6 +368,23 @@ export class RoundProgressTracker {
     const state = this.activeRounds.get(roundKey(platform, accountId, sessionId))
     if (!state) return null
     return this.toSnapshot(state)
+  }
+
+  /**
+   * Returns true if `(platform, accountId, sessionId)` has completed an inbox reconciliation
+   * within `freshWindowMs` (default 20 minutes). Strictly scoped by platform + accountId + sessionId.
+   */
+  isInboxReconcileFresh(
+    platform: PlatformId,
+    accountId: string,
+    sessionId: string,
+    freshWindowMs = DEFAULT_INBOX_RECONCILE_FRESH_MS
+  ): boolean {
+    const state = this.activeRounds.get(roundKey(platform, accountId, sessionId))
+    if (!state || state.inboxReconciledAtMs === null) return false
+    const nowMs = this.now()
+    if (nowMs - state.lastEventAtMs > this.roundIdleResetMs) return false
+    return nowMs - state.inboxReconciledAtMs <= freshWindowMs
   }
 
   listActiveSnapshots(): RoundProgressSnapshot[] {

@@ -215,11 +215,17 @@ describe('Item #306 Module 3: Zero-HTTP attachments pre-guard + incremental inbo
       await host.coordinator.enterAiMode('zhilian')
 
       // 1. Fresh workspace (no baseline) -> full inbox without --incremental
-      await host.toolRegistry.invokeTool('recruit_channel_inbox', { platform: 'zhilian' })
+      await host.toolRegistry.invokeTool('recruit_channel_inbox', {
+        platform: 'zhilian',
+        mode: 'incremental'
+      })
       expect(inboxArgsLog[0]).not.toContain('--incremental')
 
       // 2. Second call (<24h baseline now exists) -> automatically passes --incremental
-      await host.toolRegistry.invokeTool('recruit_channel_inbox', { platform: 'zhilian' })
+      await host.toolRegistry.invokeTool('recruit_channel_inbox', {
+        platform: 'zhilian',
+        mode: 'incremental'
+      })
       expect(inboxArgsLog[1]).toContain('--incremental')
 
       // 3. Explicit full: true -> skips --incremental

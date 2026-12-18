@@ -206,8 +206,8 @@ export async function runItem293GoldenEvalSuite(): Promise<Item293GoldenEvalRepo
         autoMarkReadDedupMs: 0,
         executor
       })
-      await runner.channelHistory('boss', { uid: 'u_eval_boss' })
-      await runner.channelHistory('zhilian', { uid: 'u_eval_zl' })
+      await runner.channelDownload('boss', { uid: 'u_eval_boss', execute: true })
+      await runner.channelDownload('zhilian', { uid: 'u_eval_zl', execute: true })
       assert(seen.length >= 2, `expected BOSS + Zhilian mark-read calls, got ${seen.length}`)
       for (const item of seen) {
         assert(

@@ -1,0 +1,864 @@
+import fs from 'node:fs/promises'
+import path from 'node:path'
+import type { PlatformId } from '../../shared/types.js'
+import {
+  inspectLocalCandidateLedger,
+  projectCompactInboxOutputDetailed,
+  type CandidateLedgerLookup,
+  type CompactInboxItem,
+  type CompactInboxProjectionResult,
+  type InboxReconcileSummary,
+  type LedgerBackstopCandidate
+} from './compact-card-projector.js'
+import type {
+  HistoryInspectionSummary,
+  InboxReconcileStore,
+  InboxThreadReconcileRecord,
+  ObservedInboxThreadInput
+} from './inbox-reconcile-store.js'
+import type { CliExecutionResult, NodeCliRunner } from './node-cli-runner.js'
+import type { TalentPoolStore } from './talent-pool-store.js'
+
+export type InboxReconcileMode = 'reconcile' | 'incremental' | 'full'
+
+export interface SafetyBudgetHeadroom {
+  http10mUsed: number
+  http10mLimit: number | null
+  http1hUsed: number
+  http1hLimit: number | null
+  backstopAllowed: boolean
+  skipReason?: string | null
+}
+
+const ONE_HOUR_MS = 60 * 60_000
+const TEN_MIN_MS = 10 * 60_000
+const BACKSTOP_WINDOW_MS = 72 * 60 * 60_000
+const BACKSTOP_RECHECK_GAP_MS = 4 * 60 * 60_000
+const ZHILIAN_ALL_TAB_INTERVAL_MS = 60 * 60_000
+const FIFTYONEJOB_MAX_HISTORY_CHECKS = 3
+
+const ZHILIAN_BACKSTOP_MAX_1H = 110
+const ZHILIAN_BACKSTOP_MAX_10M = 28
+const LIEPIN_BACKSTOP_MAX_1H = 56
+const LIEPIN_BACKSTOP_MAX_10M = 16
+
+function asRecord(value: unknown): Record<string, unknown> | null {
+  return value && typeof value === 'object' && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : null
+}
+
+function readStr(obj: Record<string, unknown> | null | undefined, keys: readonly string[]): string | null {
+  if (!obj) return null
+  for (const k of keys) {
+    const v = obj[k]
+    if (typeof v === 'string' && v.trim()) return v.trim()
+    if (typeof v === 'number' && Number.isFinite(v)) return String(v)
+  }
+  return null
+}
+
+function parseTimeMs(raw: unknown): number | null {
+  if (raw === undefined || raw === null || raw === '') return null
+  if (typeof raw === 'number' && Number.isFinite(raw) && raw > 0) {
+    return raw < 1e11 ? Math.trunc(raw * 1000) : Math.trunc(raw)
+  }
+  const s = String(raw).trim()
+  if (!s) return null
+  if (/^\d{10,13}$/.test(s)) {
+    const n = Number(s)
+    if (Number.isFinite(n) && n > 0) return n < 1e11 ? Math.trunc(n * 1000) : Math.trunc(n)
+  }
+  const parsed = Date.parse(s.includes(' ') && !s.includes('T') ? s.replace(' ', 'T') : s)
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : null
+}
+
+/**
+ * Zero-HTTP read of local platform rolling safety budget state to determine whether
+ * optional extra sweeps (Liepin page 2 / 72h ledger backstop) have safe headroom.
+ */
+export async function inspectPlatformSafetyHeadroom(
+  platform: PlatformId,
+  stateDir?: string | null,
+  nowMs = Date.now()
+): Promise<SafetyBudgetHeadroom> {
+  if (platform === 'boss' || platform === '51job' || !stateDir?.trim()) {
+    return {
+      http10mUsed: 0,
+      http10mLimit: null,
+      http1hUsed: 0,
+      http1hLimit: null,
+      backstopAllowed: true
+    }
+  }
+  const candidateFiles =
+    platform === 'zhilian'
+      ? [path.join(stateDir, 'safety-state.json'), path.join(stateDir, 'state.json')]
+      : [path.join(stateDir, 'state.json'), path.join(stateDir, 'safety-state.json')]
+
+  let timestamps: number[] = []
+  for (const file of candidateFiles) {
+    try {
+      const raw = JSON.parse(await fs.readFile(file, 'utf8')) as Record<string, unknown>
+      const sb = asRecord(raw.safetyBudget)
+      if (Array.isArray(sb?.httpTimestamps)) {
+        timestamps = sb.httpTimestamps
+          .map((t) => Number(t))
+          .filter((t) => Number.isFinite(t) && t > nowMs - ONE_HOUR_MS && t <= nowMs + 60_000)
+        break
+      }
+    } catch {
+      // ignore missing/unreadable state file
+    }
+  }
+  const http1hUsed = timestamps.length
+  const http10mUsed = timestamps.filter((t) => t > nowMs - TEN_MIN_MS).length
+  if (platform === 'zhilian') {
+    const allowed = http1hUsed < ZHILIAN_BACKSTOP_MAX_1H && http10mUsed < ZHILIAN_BACKSTOP_MAX_10M
+    return {
+      http10mUsed,
+      http10mLimit: 40,
+      http1hUsed,
+      http1hLimit: 150,
+      backstopAllowed: allowed,
+      ...(allowed ? {} : { skipReason: `budget_headroom_low(${http1hUsed}/150,10m:${http10mUsed}/40)` })
+    }
+  }
+  const allowed = http1hUsed < LIEPIN_BACKSTOP_MAX_1H && http10mUsed < LIEPIN_BACKSTOP_MAX_10M
+  return {
+    http10mUsed,
+    http10mLimit: 25,
+    http1hUsed,
+    http1hLimit: 80,
+    backstopAllowed: allowed,
+    ...(allowed ? {} : { skipReason: `budget_headroom_low(${http1hUsed}/80,10m:${http10mUsed}/25)` })
+  }
+}
+
+/**
+ * 0ms deterministic 72h greeted-without-verified-attachment ledger backstop selector.
+ * Rotates by `lastCheckedAtMs ASC` (never checked first), capped at K=3 (Zhilian/BOSS) or K=2 (Liepin/51job).
+ */
+export function select72hBackstopCandidates(params: {
+  platform: PlatformId
+  ledgerIndex: CandidateLedgerLookup
+  threadStates: ReadonlyMap<string, InboxThreadReconcileRecord>
+  coveredKeys: ReadonlySet<string>
+  headroom: SafetyBudgetHeadroom
+  nowMs?: number
+}): { candidates: LedgerBackstopCandidate[]; skippedReason: string | null } {
+  const { platform, ledgerIndex, threadStates, coveredKeys, headroom } = params
+  const nowMs = params.nowMs ?? Date.now()
+  if (!headroom.backstopAllowed) {
+    return { candidates: [], skippedReason: headroom.skipReason ?? 'budget_headroom_low' }
+  }
+
+  const maxK = platform === 'zhilian' || platform === 'boss' ? 3 : 2
+  const eligible: Array<{
+    uid: string
+    candidateRef: string | null
+    jobId: string | null
+    greetedAtMs: number
+    lastCheckedAtMs: number
+  }> = []
+
+  for (const [uid, greetedAtMs] of ledgerIndex.greetedAtMs.entries()) {
+    if (!uid || !Number.isFinite(greetedAtMs)) continue
+    const ageMs = nowMs - greetedAtMs
+    if (ageMs < 0 || ageMs > BACKSTOP_WINDOW_MS) continue
+    if (ledgerIndex.verifiedAttachmentUids.has(uid)) continue
+    if (ledgerIndex.rejectedUids.has(uid)) continue
+
+    const pool = ledgerIndex.poolUids.get(uid)
+    if (pool?.hasOriginalAttachment === true) continue
+
+    const thread = threadStates.get(uid)
+    if (thread?.attachmentState === 'downloaded_verified') continue
+    if (thread?.replyTriageState === 'declined') continue
+
+    // Check if already covered in current fast sweep (by uid or any known alias)
+    let isCovered = coveredKeys.has(uid)
+    if (!isCovered) {
+      const aliases = ledgerIndex.uidToAliases.get(uid)
+      if (aliases) {
+        for (const a of aliases) {
+          if (coveredKeys.has(a)) {
+            isCovered = true
+            break
+          }
+        }
+      }
+    }
+    if (isCovered) continue
+
+    const lastCheckedAtMs = thread?.lastCheckedAtMs ?? 0
+    if (lastCheckedAtMs > 0 && nowMs - lastCheckedAtMs <= BACKSTOP_RECHECK_GAP_MS) {
+      continue
+    }
+
+    const revAliases = ledgerIndex.uidToAliases.get(uid)
+    const candidateRef =
+      thread?.candidateRef ?? (revAliases && revAliases.size > 0 ? [...revAliases][0]! : null)
+    eligible.push({
+      uid,
+      candidateRef,
+      jobId: thread?.jobId ?? null,
+      greetedAtMs,
+      lastCheckedAtMs
+    })
+  }
+
+  eligible.sort((a, b) => {
+    if (a.lastCheckedAtMs !== b.lastCheckedAtMs) return a.lastCheckedAtMs - b.lastCheckedAtMs
+    return b.greetedAtMs - a.greetedAtMs
+  })
+
+  const candidates: LedgerBackstopCandidate[] = eligible.slice(0, maxK).map((e) => ({
+    platform,
+    uid: e.uid,
+    candidateRef: e.candidateRef,
+    ...(e.jobId ? { jobId: e.jobId } : {}),
+    greetedAt: new Date(e.greetedAtMs).toISOString(),
+    lastCheckedAt: e.lastCheckedAtMs > 0 ? new Date(e.lastCheckedAtMs).toISOString() : null,
+    reason: 'greeted_within_72h_no_verified_attachment'
+  }))
+
+  return { candidates, skippedReason: null }
+}
+
+/**
+ * Inspects a single conversation history payload across all 4 platforms to extract
+ * zero-PII reconcile signals (pending attachments, unanswered questions, decline intent, aliases).
+ */
+export function analyzeHistoryMessagesForReconcile(
+  platform: PlatformId,
+  data: Record<string, unknown> | null | undefined,
+  ownAccountId?: string | null
+): HistoryInspectionSummary {
+  if (!data) return {}
+  const respData = asRecord(asRecord(data.response)?.data)
+  const rawMessages =
+    (Array.isArray(data.messages) && data.messages) ||
+    (Array.isArray(data.items) && data.items) ||
+    (Array.isArray(respData?.messages) && respData.messages) ||
+    (Array.isArray(respData?.list) && respData.list) ||
+    []
+
+  const aliases = new Set<string>()
+  let latestMsgTimeMs: number | null = null
+  let latestMsgId: string | null = null
+  let hasPendingAttachment = false
+  let pendingResumeAccept = false
+  let hasUnansweredQuestion = false
+  let needsHrDecision = false
+  let candidateDeclined = false
+  let lastCandidateText = ''
+  let lastCandidateTimeMs = 0
+  let lastStaffTimeMs = 0
+
+  for (const rawMsg of rawMessages) {
+    const rec = asRecord(rawMsg)
+    if (!rec) continue
+    const msgId = readStr(rec, ['id', 'mid', 'msgId', 'messageId', 'idServer'])
+    const msgTs = parseTimeMs(rec.time ?? rec.sendTime ?? rec.createTime ?? rec.timestamp ?? rec.sentAt)
+    if (msgTs !== null && (latestMsgTimeMs === null || msgTs >= latestMsgTimeMs)) {
+      latestMsgTimeMs = msgTs
+      if (msgId) latestMsgId = msgId
+    }
+
+    // Determine sender direction
+    let isStaff = false
+    if (rec.isSelf === true || rec.fromSelf === true || rec.isMe === true) {
+      isStaff = true
+    } else {
+      const dir = readStr(rec, ['direction'])?.toLowerCase() ?? ''
+      const role = readStr(rec, ['senderRole', 'senderType', 'sender'])?.toLowerCase() ?? ''
+      const fromObj = asRecord(rec.from)
+      const fromUid = readStr(fromObj, ['uid']) ?? readStr(rec, ['from', 'senderId'])
+      if (
+        dir === 'outbound' ||
+        dir === 'out' ||
+        dir === 'sent' ||
+        role === 'staff' ||
+        role === 'hr' ||
+        role === 'recruiter' ||
+        role === 'self' ||
+        role === 'me'
+      ) {
+        isStaff = true
+      } else if (ownAccountId && fromUid && fromUid === ownAccountId) {
+        isStaff = true
+      }
+    }
+
+    // Extract text & structured card signals
+    const bodyObj = asRecord(rec.body)
+    const dialogObj = asRecord(bodyObj?.dialog)
+    const fileObj = asRecord(bodyObj?.file) ?? asRecord(rec.attachment)
+    const hyperObj = asRecord(bodyObj?.hyperLink)
+    let msgText =
+      readStr(rec, ['text', 'message', 'msgText']) ??
+      (typeof rec.content === 'string' && !rec.content.trim().startsWith('{') ? rec.content.trim() : null) ??
+      readStr(bodyObj, ['text']) ??
+      readStr(dialogObj, ['text']) ??
+      readStr(hyperObj, ['text', 'title']) ??
+      ''
+
+    // Zhilian JSON content (type 177 attachment card carries resumeNumber & attachmentId)
+    if (typeof rec.content === 'string' && rec.content.trim().startsWith('{')) {
+      try {
+        const parsed = JSON.parse(rec.content) as Record<string, unknown>
+        const inner = asRecord(parsed.content) ?? parsed
+        const rn = readStr(inner, ['resumeNumber']) ?? readStr(parsed, ['resumeNumber'])
+        if (rn) aliases.add(rn)
+        const attId = readStr(inner, ['attachmentIdText', 'attachmentId', 'resumeAttachmentId'])
+        if (attId && !isStaff) {
+          hasPendingAttachment = true
+        }
+        if (!msgText) {
+          msgText = readStr(inner, ['text', 'title', 'fileName', 'filename']) ?? ''
+        }
+      } catch {
+        // ignore non-JSON content
+      }
+    }
+
+    const msgTypeNum = Number(rec.type ?? rec.msgType)
+    if (!isStaff) {
+      if (msgTypeNum === 177 || fileObj || rec.hasAttachment === true) {
+        hasPendingAttachment = true
+      }
+      if (
+        dialogObj &&
+        (Number(dialogObj.type) === 1 ||
+          /附件简历|发送.*简历|是否同意|接受简历/.test(readStr(dialogObj, ['text']) ?? ''))
+      ) {
+        pendingResumeAccept = true
+        hasPendingAttachment = true
+      }
+      if (rec.pendingResumeAccept === true) {
+        pendingResumeAccept = true
+        hasPendingAttachment = true
+      }
+      if (msgText) {
+        const tsVal = msgTs ?? lastCandidateTimeMs + 1
+        if (tsVal >= lastCandidateTimeMs) {
+          lastCandidateTimeMs = tsVal
+          lastCandidateText = msgText
+        }
+      }
+    } else if (msgTs !== null) {
+      lastStaffTimeMs = Math.max(lastStaffTimeMs, msgTs)
+    }
+  }
+
+  if (lastCandidateText && lastCandidateTimeMs >= lastStaffTimeMs) {
+    if (/不考虑|不合适|不感兴趣|不再联系|不需要|不换工作|暂不考虑|不去/.test(lastCandidateText)) {
+      candidateDeclined = true
+    } else if (/微信|加个?v|vx|wx|电话联系|方便.*电话/.test(lastCandidateText.toLowerCase())) {
+      needsHrDecision = true
+    } else if (/[？?]|请问|多少|薪资|待遇|地点|位置|班次|双休|五险|职责|具体/.test(lastCandidateText)) {
+      hasUnansweredQuestion = true
+    }
+  }
+
+  const candidateRef = readStr(data, ['candidateRef', 'resumeNumber', 'securityId'])
+  const resumeNumber = readStr(data, ['resumeNumber'])
+  const sessionId = readStr(data, ['sessionId', 'conversationId'])
+  if (candidateRef) aliases.add(candidateRef)
+  if (resumeNumber) aliases.add(resumeNumber)
+
+  return {
+    ...(candidateRef ? { candidateRef } : {}),
+    ...(resumeNumber ? { resumeNumber } : {}),
+    ...(sessionId ? { sessionId } : {}),
+    latestMsgTimeMs,
+    latestMsgId,
+    hasPendingAttachment,
+    pendingResumeAccept,
+    hasUnansweredQuestion,
+    needsHrDecision,
+    candidateDeclined,
+    aliases: [...aliases]
+  }
+}
+
+function extractRawConversationArray(data: Record<string, unknown> | null | undefined): unknown[] {
+  if (!data) return []
+  const respData = asRecord(asRecord(data.response)?.data)
+  const respRaw = asRecord(data.response)?.data
+  if (Array.isArray(data.conversationSummaries)) return data.conversationSummaries
+  if (Array.isArray(data.items)) return data.items
+  if (Array.isArray(data.conversations)) return data.conversations
+  if (Array.isArray(data.list)) return data.list
+  if (Array.isArray(respData?.items)) return respData.items
+  if (Array.isArray(respData?.list)) return respData.list
+  if (Array.isArray(respData?.sessionList)) return respData.sessionList
+  if (Array.isArray(respRaw)) return respRaw
+  return []
+}
+
+function mergeZhilianConversationRows(unreadRows: unknown[], allRows: unknown[]): unknown[] {
+  const byKey = new Map<string, Record<string, unknown>>()
+  const orderedKeys: string[] = []
+  const keyOf = (r: Record<string, unknown>): string | null =>
+    readStr(r, ['sessionId', 'conversationId', 'uid', 'userId'])
+
+  for (const raw of unreadRows) {
+    const rec = asRecord(raw)
+    if (!rec) continue
+    const k = keyOf(rec)
+    if (!k) continue
+    byKey.set(k, rec)
+    orderedKeys.push(k)
+  }
+  for (const raw of allRows) {
+    const rec = asRecord(raw)
+    if (!rec) continue
+    const k = keyOf(rec)
+    if (!k) continue
+    if (!byKey.has(k)) {
+      byKey.set(k, rec)
+      orderedKeys.push(k)
+    }
+  }
+  return orderedKeys.map((k) => byKey.get(k)!).filter(Boolean)
+}
+
+export interface RunUnifiedInboxReconcileParams {
+  platform: PlatformId
+  accountId: string
+  workspaceDir: string
+  stateDir?: string
+  cliRunner: NodeCliRunner
+  talentPoolStore?: TalentPoolStore
+  reconcileStore: InboxReconcileStore
+  mode?: InboxReconcileMode
+  tab?: string
+  tag?: string
+  tags?: string[]
+  customLabel?: string
+  jobId?: string
+  targetJobIds?: string[]
+  includeBackstop?: boolean
+  contact?: string
+  contacts?: string[]
+  messageTime?: string
+  chatStatus?: string[]
+  before?: string
+  input?: Record<string, unknown>
+  resume?: boolean
+  incremental?: boolean
+  full?: boolean
+  maxHydrate?: number
+  nowMs?: number
+}
+
+export interface UnifiedInboxReconcileResult {
+  cliResult: CliExecutionResult<Record<string, unknown>>
+  projected?: CompactInboxProjectionResult
+  allItems: CompactInboxItem[]
+  pendingAttachmentsCount: number
+  pendingRepliesCount: number
+}
+
+/**
+ * Executes the unified 4-platform `recruit_channel_inbox` workflow (reconcile / incremental / full),
+ * combining fast unread/conversation sweeps, `InboxReconcileStore` cursor tracking,
+ * 0ms 72h greeted-without-verified-attachment backstop, and cross-job zero-drop reporting.
+ */
+export async function runUnifiedInboxReconcile(
+  params: RunUnifiedInboxReconcileParams
+): Promise<UnifiedInboxReconcileResult> {
+  const {
+    platform,
+    accountId,
+    workspaceDir,
+    stateDir,
+    cliRunner,
+    talentPoolStore,
+    reconcileStore
+  } = params
+  const nowMs = params.nowMs ?? Date.now()
+  const hasExplicitInboxCliFilters = Boolean(
+    params.tag ||
+      (params.tags && params.tags.length > 0) ||
+      params.customLabel ||
+      params.contact ||
+      (params.contacts && params.contacts.length > 0) ||
+      params.messageTime ||
+      (params.chatStatus && params.chatStatus.length > 0) ||
+      params.before ||
+      params.input ||
+      params.resume !== undefined
+  )
+  const effectiveMode: InboxReconcileMode =
+    params.mode ??
+    (params.full === true
+      ? 'full'
+      : params.incremental === true || hasExplicitInboxCliFilters
+        ? 'incremental'
+        : 'reconcile')
+
+  const slotMeta = await reconcileStore.getSlotMeta(platform, accountId)
+  const headroom = await inspectPlatformSafetyHeadroom(platform, stateDir, nowMs)
+
+  let primaryResult: CliExecutionResult<Record<string, unknown>>
+  let rawDataForProjection: Record<string, unknown> | null = null
+  let didAllTabSweep = false
+
+  if (effectiveMode === 'reconcile') {
+    if (platform === 'zhilian') {
+      // Primary: 1 HTTP req unified unread sweep across ALL jobs & BOTH origins
+      primaryResult = await cliRunner.channelConversations('zhilian', {
+        tab: params.tab ?? '全部',
+        tag: params.tag,
+        tags: params.tags,
+        customLabel: params.customLabel,
+        unread: true,
+        contact: params.contact,
+        contacts: params.contacts,
+        messageTime: params.messageTime,
+        chatStatus: params.chatStatus,
+        page: 1,
+        pageSize: 50,
+        workspaceDir
+      })
+      if (primaryResult.ok && primaryResult.data) {
+        const unreadRows = extractRawConversationArray(primaryResult.data)
+        let mergedRows = unreadRows
+        const shouldAllTabSweep =
+          !slotMeta.lastAllTabSweepAtMs ||
+          nowMs - slotMeta.lastAllTabSweepAtMs >= ZHILIAN_ALL_TAB_INTERVAL_MS
+        if (shouldAllTabSweep && headroom.backstopAllowed) {
+          const allTabRes = await cliRunner.channelConversations('zhilian', {
+            tab: params.tab ?? '全部',
+            page: 1,
+            pageSize: 30,
+            workspaceDir
+          })
+          if (allTabRes.ok && allTabRes.data) {
+            didAllTabSweep = true
+            mergedRows = mergeZhilianConversationRows(
+              unreadRows,
+              extractRawConversationArray(allTabRes.data)
+            )
+          }
+        }
+        rawDataForProjection = {
+          ...primaryResult.data,
+          items: mergedRows,
+          complete: true
+        }
+      }
+    } else if (platform === 'boss') {
+      primaryResult = await cliRunner.channelInbox('boss', {
+        jobId: params.jobId,
+        before: params.before,
+        incremental: true,
+        maxHydrate: params.maxHydrate,
+        workspaceDir,
+        stateDir
+      })
+      if (primaryResult.ok && primaryResult.data) {
+        rawDataForProjection = primaryResult.data
+      }
+    } else if (platform === 'liepin') {
+      primaryResult = await cliRunner.channelConversations('liepin', {
+        pageSize: 50,
+        workspaceDir
+      })
+      if (primaryResult.ok && primaryResult.data) {
+        let rows = extractRawConversationArray(primaryResult.data)
+        const sortValue = readStr(primaryResult.data, ['sortValue', 'cursor'])
+        if (rows.length >= 50 && sortValue && headroom.backstopAllowed) {
+          const lastRec = asRecord(rows[rows.length - 1])
+          const lastSummary = asRecord(lastRec?.conversationSummary)
+          const lastTs = parseTimeMs(
+            lastSummary?.latestMsgTime ?? lastRec?.latestMsgTime ?? lastRec?.lastSendTime
+          )
+          const shouldFetchPage2 =
+            !slotMeta.lastReconcileAtMs ||
+            (lastTs !== null && lastTs > slotMeta.lastReconcileAtMs)
+          if (shouldFetchPage2) {
+            const page2 = await cliRunner.channelConversations('liepin', {
+              input: { page: 2, sortValue },
+              workspaceDir
+            })
+            if (page2.ok && page2.data) {
+              rows = [...rows, ...extractRawConversationArray(page2.data)]
+            }
+          }
+        }
+        rawDataForProjection = {
+          ...primaryResult.data,
+          items: rows,
+          complete: true
+        }
+      }
+    } else {
+      // 51job: 1 HTTP req conversations(pageSize: 50) without jobId drop
+      primaryResult = await cliRunner.channelConversations('51job', {
+        pageSize: 50,
+        workspaceDir
+      })
+      if (primaryResult.ok && primaryResult.data) {
+        const rows = extractRawConversationArray(primaryResult.data)
+        rawDataForProjection = {
+          ...primaryResult.data,
+          items: rows,
+          complete: true
+        }
+      }
+    }
+  } else {
+    // Explicit incremental / full compatibility path
+    primaryResult = await cliRunner.channelInbox(platform, {
+      tab: params.tab,
+      tag: params.tag,
+      tags: params.tags,
+      customLabel: params.customLabel,
+      jobId: params.jobId,
+      contact: params.contact,
+      contacts: params.contacts,
+      messageTime: params.messageTime,
+      chatStatus: params.chatStatus,
+      before: params.before,
+      input: params.input,
+      resume: params.resume,
+      incremental: effectiveMode === 'full' ? false : params.incremental,
+      full: effectiveMode === 'full',
+      maxHydrate: params.maxHydrate,
+      workspaceDir,
+      stateDir
+    })
+    if (primaryResult.ok && primaryResult.data) {
+      rawDataForProjection = primaryResult.data
+    }
+  }
+
+  if (!primaryResult.ok || !rawDataForProjection) {
+    return {
+      cliResult: primaryResult,
+      allItems: [],
+      pendingAttachmentsCount: 0,
+      pendingRepliesCount: 0
+    }
+  }
+
+  // Build combined alias map from InboxReconcileStore + NodeCliRunner (slot-scoped)
+  const storedAliases = await reconcileStore.getAliasesForSlot(platform, accountId)
+  if (platform === 'zhilian' && typeof cliRunner.exportZhilianSlotAliases === 'function') {
+    const runtimeAliases = cliRunner.exportZhilianSlotAliases()
+    for (const [alias, uid] of runtimeAliases.entries()) {
+      if (!storedAliases.has(alias)) storedAliases.set(alias, uid)
+    }
+  }
+
+  const ledgerIndex = await inspectLocalCandidateLedger(
+    platform,
+    workspaceDir,
+    talentPoolStore,
+    accountId,
+    storedAliases
+  )
+
+  const existingThreadsList = await reconcileStore.listThreadsForSlot(platform, accountId)
+  const existingThreadMap = new Map<string, InboxThreadReconcileRecord>()
+  for (const t of existingThreadsList) {
+    existingThreadMap.set(t.uid, t)
+    if (t.candidateRef) existingThreadMap.set(t.candidateRef, t)
+  }
+
+  const effectiveTargetJobIds =
+    params.targetJobIds && params.targetJobIds.length > 0
+      ? params.targetJobIds
+      : params.jobId
+        ? [params.jobId]
+        : undefined
+
+  // First projection pass to extract normalized allItems for store observation
+  const initialPass = await projectCompactInboxOutputDetailed({
+    platform,
+    rawData: rawDataForProjection,
+    workspaceDir,
+    ledgerIndex,
+    accountId,
+    mode: effectiveMode,
+    targetJobIds: effectiveTargetJobIds,
+    threadStates: existingThreadMap
+  })
+
+  // Persist observed threads & aliases to InboxReconcileStore (zero PII, 0600 atomic)
+  const observedInputs: ObservedInboxThreadInput[] = initialPass.allItems.map((item) => ({
+    uid: item.uid,
+    candidateRef: item.candidateRef,
+    resumeNumber: item.resumeNumber,
+    sessionId: item.conversationId,
+    jobId: item.jobNumber ?? item.jobId ?? item.encryptJobId,
+    origin: item.origin,
+    lastMsgTimeMs: parseTimeMs(item.lastMsgTime),
+    unreadCount: item.unreadCount,
+    hasAttachmentHint: item.hasAttachmentHint,
+    pendingResumeAccept: item.pendingResumeAccept,
+    lastSenderType: item.lastSenderType
+  }))
+  const updatedThreadMap = await reconcileStore.recordObservedThreads(
+    platform,
+    accountId,
+    observedInputs,
+    nowMs
+  )
+  await reconcileStore.recordReconcileRun(platform, accountId, { didAllTabSweep, nowMs })
+
+  // Merge updated thread states for final projection
+  const mergedThreadStates = new Map<string, InboxThreadReconcileRecord>(existingThreadMap)
+  for (const [uid, rec] of updatedThreadMap.entries()) {
+    mergedThreadStates.set(uid, rec)
+    if (rec.candidateRef) mergedThreadStates.set(rec.candidateRef, rec)
+  }
+
+  // Re-surface any HR-read-cleared pending threads from InboxReconcileStore that weren't returned by unread-only sweep
+  const coveredKeys = new Set<string>()
+  for (const item of initialPass.allItems) {
+    if (item.uid) coveredKeys.add(item.uid)
+    if (item.candidateRef) coveredKeys.add(item.candidateRef)
+    if (item.resumeNumber) coveredKeys.add(item.resumeNumber)
+  }
+  const missingStorePendingRows: Record<string, unknown>[] = []
+  for (const t of existingThreadsList) {
+    if (coveredKeys.has(t.uid) || (t.candidateRef && coveredKeys.has(t.candidateRef))) continue
+    const isPendingAtt =
+      t.attachmentState === 'pending_accept' || t.attachmentState === 'pending_download'
+    const isPendingReply =
+      t.replyTriageState === 'needs_download' ||
+      t.replyTriageState === 'needs_reply' ||
+      t.replyTriageState === 'needs_hr_decision'
+    if (isPendingAtt || isPendingReply) {
+      missingStorePendingRows.push({
+        uid: t.uid,
+        candidateRef: t.candidateRef ?? t.uid,
+        sessionId: t.sessionId ?? undefined,
+        jobId: t.jobId ?? undefined,
+        origin: t.origin ?? 'unknown',
+        unreadCount: 0,
+        hasAttachmentHint: isPendingAtt,
+        pendingResumeAccept: t.attachmentState === 'pending_accept',
+        lastMsgTime: t.lastSeenMsgTimeMs ? new Date(t.lastSeenMsgTimeMs).toISOString() : undefined,
+        isNewOrChanged: true
+      })
+      coveredKeys.add(t.uid)
+    }
+  }
+
+  const finalRawData =
+    missingStorePendingRows.length > 0
+      ? {
+          ...rawDataForProjection,
+          items: [...extractRawConversationArray(rawDataForProjection), ...missingStorePendingRows]
+        }
+      : rawDataForProjection
+
+  const finalPass = await projectCompactInboxOutputDetailed({
+    platform,
+    rawData: finalRawData,
+    workspaceDir,
+    ledgerIndex,
+    accountId,
+    mode: effectiveMode,
+    targetJobIds: effectiveTargetJobIds,
+    threadStates: mergedThreadStates
+  })
+
+  // 0ms 72h greeted-without-verified-attachment backstop
+  const includeBackstop = params.includeBackstop !== false
+  const backstopResult = includeBackstop
+    ? select72hBackstopCandidates({
+        platform,
+        ledgerIndex,
+        threadStates: mergedThreadStates,
+        coveredKeys,
+        headroom,
+        nowMs
+      })
+    : { candidates: [], skippedReason: 'disabled_by_caller' }
+
+  // 51job strict per-round bounded history check list (max 3)
+  let recommendedHistoryChecks: InboxReconcileSummary['recommendedHistoryChecks']
+  if (platform === '51job') {
+    const queue: Array<{ uid: string; candidateRef: string | null; reason: string }> = []
+    for (const item of finalPass.allItems) {
+      if (queue.length >= FIFTYONEJOB_MAX_HISTORY_CHECKS) break
+      const uidKey = item.uid ?? item.candidateRef
+      if (!uidKey) continue
+      const th = mergedThreadStates.get(uidKey)
+      const isAlreadyHandled =
+        th?.replyTriageState === 'handled' &&
+        (item.unreadCount ?? 0) === 0 &&
+        !item.hasAttachmentHint &&
+        item.isNewOrChanged !== true
+      if (isAlreadyHandled) continue
+      if (item.hasAttachmentHint || (item.unreadCount ?? 0) > 0 || item.isNewOrChanged) {
+        queue.push({
+          uid: uidKey,
+          candidateRef: item.candidateRef,
+          reason: item.hasAttachmentHint
+            ? 'pending_attachment_hint'
+            : (item.unreadCount ?? 0) > 0
+              ? 'unread_conversation'
+              : 'cursor_changed'
+        })
+      }
+    }
+    for (const bs of backstopResult.candidates) {
+      if (queue.length >= FIFTYONEJOB_MAX_HISTORY_CHECKS) break
+      if (!queue.some((q) => q.uid === bs.uid)) {
+        queue.push({
+          uid: bs.uid,
+          candidateRef: bs.candidateRef,
+          reason: bs.reason
+        })
+      }
+    }
+    recommendedHistoryChecks = queue
+  }
+
+  const pendingAttachmentsCount = finalPass.allItems.filter(
+    (item) =>
+      (item.hasAttachmentHint || item.pendingResumeAccept) &&
+      item.attachmentState !== 'downloaded_verified'
+  ).length
+  const pendingRepliesCount = finalPass.allItems.filter(
+    (item) =>
+      ((item.unreadCount ?? 0) > 0 || item.replyTriageState === 'needs_reply' || item.replyTriageState === 'needs_hr_decision') &&
+      item.lastSenderType !== 'STAFF' &&
+      item.replyTriageState !== 'handled' &&
+      item.replyTriageState !== 'declined'
+  ).length
+
+  const reconcileSummary: InboxReconcileSummary = {
+    pendingAttachmentCount: pendingAttachmentsCount,
+    pendingReplyCount: pendingRepliesCount,
+    otherJobPendingAttachmentCount: finalPass.projected.otherJobPendingAttachments?.length ?? 0,
+    backstopCount: backstopResult.candidates.length,
+    ...(backstopResult.skippedReason ? { backstopSkippedReason: backstopResult.skippedReason } : {}),
+    ...(didAllTabSweep ? { didAllTabSweep: true } : {}),
+    ...(recommendedHistoryChecks ? { recommendedHistoryChecks } : {})
+  }
+
+  const projected: CompactInboxProjectionResult = {
+    ...finalPass.projected,
+    ...(backstopResult.candidates.length > 0
+      ? { ledgerBackstopCandidates: backstopResult.candidates }
+      : {}),
+    reconcileSummary
+  }
+
+  return {
+    cliResult: primaryResult,
+    projected,
+    allItems: finalPass.allItems,
+    pendingAttachmentsCount,
+    pendingRepliesCount
+  }
+}

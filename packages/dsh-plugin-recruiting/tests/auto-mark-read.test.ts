@@ -68,7 +68,7 @@ describe('Default Auto-Mark-Read Across 4 Platforms', () => {
     expect(disabledRunner.isAutoMarkReadEnabled()).toBe(false)
   })
 
-  it('liepin: auto-marks read ONLY after inbound history/download with confirmed unread messages, NEVER after outbound request-attachment/send or attachments', async () => {
+  it('liepin: NEVER auto-marks read on read-only history/attachments or outbound request-attachment/send; ONLY marks after download', async () => {
     const { calls, executor } = createRecordingExecutor()
     const runner = new NodeCliRunner({
       recruitingSkillsPath: '/tmp/mock-skills',
@@ -81,10 +81,11 @@ describe('Default Auto-Mark-Read Across 4 Platforms', () => {
     const hist = await runner.channelHistory('liepin', { candidateRef: 'lp_hist_1' })
     expect(hist.ok).toBe(true)
     expect(hist.data?.autoMarkRead).toEqual({
-      attempted: true,
+      attempted: false,
       ok: true,
       platform: 'liepin',
-      targetId: 'lp_hist_1'
+      targetId: 'lp_hist_1',
+      skippedReason: 'history_read_does_not_mark_read'
     })
 
     const att = await runner.channelAttachments('liepin', { candidateRef: 'lp_att_2' })
@@ -100,6 +101,7 @@ describe('Default Auto-Mark-Read Across 4 Platforms', () => {
     })
     expect(dl.ok).toBe(true)
     expect((dl.data?.autoMarkRead as AutoMarkReadOutcome)?.ok).toBe(true)
+    expect((dl.data?.autoMarkRead as AutoMarkReadOutcome)?.attempted).toBe(true)
 
     const reqAtt = await runner.channelRequestAttachment('liepin', {
       execute: true,
@@ -122,8 +124,8 @@ describe('Default Auto-Mark-Read Across 4 Platforms', () => {
     )
 
     const markCalls = calls.filter((c) => c.platform === 'liepin' && c.subcommand === 'mark-read')
-    expect(markCalls).toHaveLength(2)
-    expect(markCalls.map((c) => c.payload?.candidateRef)).toEqual(['lp_hist_1', 'lp_dl_3'])
+    expect(markCalls).toHaveLength(1)
+    expect(markCalls.map((c) => c.payload?.candidateRef)).toEqual(['lp_dl_3'])
     for (const mc of markCalls) {
       expect(mc.args).toContain('--execute')
       expect(mc.args).toContain('--request-id')
@@ -178,7 +180,7 @@ describe('Default Auto-Mark-Read Across 4 Platforms', () => {
     expect(markCalls).toHaveLength(0)
   })
 
-  it('boss: auto-marks read on inbound history/download, skips outbound request-attachment and attachments, and reuses readOk:true on send', async () => {
+  it('boss: NEVER auto-marks read on history or accept-attachment; auto-marks on download, skips outbound request-attachment/attachments, and reuses readOk:true on send', async () => {
     const { calls, executor } = createRecordingExecutor((call) => {
       if (call.platform === 'boss' && call.subcommand === 'send') {
         return {
@@ -199,10 +201,23 @@ describe('Default Auto-Mark-Read Across 4 Platforms', () => {
 
     const hist = await runner.channelHistory('boss', { uid: '528055611' })
     expect(hist.data?.autoMarkRead).toEqual({
-      attempted: true,
+      attempted: false,
       ok: true,
       platform: 'boss',
-      targetId: '528055611'
+      targetId: '528055611',
+      skippedReason: 'history_read_does_not_mark_read'
+    })
+
+    const acc = await runner.channelAcceptAttachment('boss', {
+      execute: true,
+      input: { uid: '528055616', friendSource: 0 }
+    })
+    expect(acc.data?.autoMarkRead).toEqual({
+      attempted: false,
+      ok: true,
+      platform: 'boss',
+      targetId: '528055616',
+      skippedReason: 'accept_attachment_pending_download'
     })
 
     const att = await runner.channelAttachments('boss', { uid: '528055612' })
@@ -213,6 +228,7 @@ describe('Default Auto-Mark-Read Across 4 Platforms', () => {
 
     const dl = await runner.channelDownload('boss', { uid: '528055613', execute: true })
     expect((dl.data?.autoMarkRead as AutoMarkReadOutcome)?.ok).toBe(true)
+    expect((dl.data?.autoMarkRead as AutoMarkReadOutcome)?.attempted).toBe(true)
 
     const reqAtt = await runner.channelRequestAttachment('boss', {
       execute: true,
@@ -236,13 +252,13 @@ describe('Default Auto-Mark-Read Across 4 Platforms', () => {
     })
 
     const markCalls = calls.filter((c) => c.platform === 'boss' && c.subcommand === 'mark-read')
-    expect(markCalls).toHaveLength(2)
+    expect(markCalls).toHaveLength(1)
     expect(
       markCalls.map((c) => (c.payload?.conversation as Record<string, unknown> | undefined)?.uid)
-    ).toEqual(['528055611', '528055613'])
+    ).toEqual(['528055613'])
   })
 
-  it('zhilian: auto-marks read on inbound history/download (via attachmentId->uid cache), skips outbound request-attachment, and reuses in-band markReadConfirmed on send', async () => {
+  it('zhilian: NEVER auto-marks read on history; auto-marks on download (via attachmentId->uid cache), skips outbound request-attachment, and reuses in-band markReadConfirmed on send', async () => {
     const { calls, executor } = createRecordingExecutor((call) => {
       if (
         call.platform === 'zhilian' &&
@@ -284,10 +300,11 @@ describe('Default Auto-Mark-Read Across 4 Platforms', () => {
 
     const hist = await runner.channelHistory('zhilian', { uid: '9001' })
     expect(hist.data?.autoMarkRead).toEqual({
-      attempted: true,
+      attempted: false,
       ok: true,
       platform: 'zhilian',
-      targetId: '9001'
+      targetId: '9001',
+      skippedReason: 'history_read_does_not_mark_read'
     })
 
     // attachments caches attachmentId -> uid (without spawning mark-read), so subsequent download without explicit uid auto-marks read!
@@ -341,7 +358,7 @@ describe('Default Auto-Mark-Read Across 4 Platforms', () => {
         c.subcommand === 'communication mark-read' &&
         c.args.includes('--execute')
     )
-    expect(zlMarkExecCalls).toHaveLength(2)
+    expect(zlMarkExecCalls).toHaveLength(1)
   })
 
   it('51job: gracefully skips auto-mark-read without failing primary chat tool calls', async () => {
@@ -396,8 +413,8 @@ describe('Default Auto-Mark-Read Across 4 Platforms', () => {
       executor
     })
 
-    // Same candidate lp_same across history -> download(execute) -> request-attachment -> only 1 mark-read call!
-    const r1 = await runner.channelHistory('liepin', { candidateRef: 'lp_same' })
+    // Same candidate lp_same across consecutive downloads -> request-attachment -> only 1 mark-read call!
+    const r1 = await runner.channelDownload('liepin', { candidateRef: 'lp_same', execute: true })
     const r2 = await runner.channelDownload('liepin', { candidateRef: 'lp_same', execute: true })
     const r3 = await runner.channelRequestAttachment('liepin', {
       execute: true,
@@ -411,12 +428,12 @@ describe('Default Auto-Mark-Read Across 4 Platforms', () => {
       'outbound_write_skipped'
     )
 
-    // Different candidate lp_other marks immediately
-    const rOther = await runner.channelHistory('liepin', { candidateRef: 'lp_other' })
+    // Different candidate lp_other marks immediately on download
+    const rOther = await runner.channelDownload('liepin', { candidateRef: 'lp_other', execute: true })
     expect((rOther.data?.autoMarkRead as AutoMarkReadOutcome)?.attempted).toBe(true)
 
-    // Non-fatal mark-read failure keeps primary history result ok: true
-    const rErr = await runner.channelHistory('liepin', { candidateRef: 'lp_err' })
+    // Non-fatal mark-read failure keeps primary download result ok: true
+    const rErr = await runner.channelDownload('liepin', { candidateRef: 'lp_err', execute: true })
     expect(rErr.ok).toBe(true)
     expect(rErr.data?.autoMarkRead).toEqual({
       attempted: true,

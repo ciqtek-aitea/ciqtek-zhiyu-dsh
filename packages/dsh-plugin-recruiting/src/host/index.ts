@@ -74,6 +74,10 @@ import {
   RoundProgressTracker,
   type RoundProgressTrackerOptions
 } from './services/round-progress-tracker.js'
+import {
+  InboxReconcileStore,
+  type InboxReconcileStoreOptions
+} from './services/inbox-reconcile-store.js'
 import { SecretStore, type SecretStoreOptions } from './services/secret-store.js'
 import { TalentPoolStore } from './services/talent-pool-store.js'
 import { ZhiyuClient } from './services/zhiyu-client.js'
@@ -143,6 +147,8 @@ export {
   type ZhilianMultiDeviceCollisionSignal
 } from './services/lock-inspector.js'
 export * from './services/compact-card-projector.js'
+export * from './services/inbox-reconcile-store.js'
+export * from './services/inbox-reconciler.js'
 export * from './services/round-progress-tracker.js'
 export * from './services/round-hygiene-supervisor.js'
 export * from './services/local-ledger-aggregator.js'
@@ -190,6 +196,10 @@ export interface CreateRecruitingHostPluginOptions {
   >
   /** Optional overrides for `RoundProgressTracker`. */
   roundProgressOptions?: Partial<Omit<RoundProgressTrackerOptions, 'workbenchDir'>>
+  /** Optional overrides for `InboxReconcileStore` (e.g. custom clock/limits in tests). */
+  inboxReconcileOptions?: Partial<Omit<InboxReconcileStoreOptions, 'workbenchDir'>>
+  /** Soft-block scheduled/automated sourcing turns until `recruit_channel_inbox` ran in current round (default true). */
+  enforceInboxFirstOnScheduledTurns?: boolean
   /** Optional overrides for `RoundHygieneSupervisor` (e.g. custom botsCacheDir/fetchImpl in tests). */
   roundHygieneOptions?: Partial<Omit<RoundHygieneSupervisorOptions, 'coordinator'>>
   /** Optional handover cooldown override (`[minMs, maxMs]`, defaults to `[5000, 10000]` in production). */
@@ -230,6 +240,7 @@ export interface RecruitingHostPlugin {
   readonly botVisibilityReconciler: BotVisibilityReconciler
   readonly accountBotService: AccountBotService
   readonly roundProgressTracker: RoundProgressTracker
+  readonly inboxReconcileStore: InboxReconcileStore
   readonly roundHygieneSupervisor: RoundHygieneSupervisor
   readonly mobileBridge: RecruitingMobileBridge
   readonly coordinator: ChannelSessionCoordinator
@@ -527,6 +538,24 @@ export function createRecruitingHostPlugin(
     workbenchDir: configStore.getWorkbenchDir(),
     ...(options.roundProgressOptions ?? {})
   })
+  const inboxReconcileStore = new InboxReconcileStore({
+    workbenchDir: configStore.getWorkbenchDir(),
+    ...(options.inboxReconcileOptions ?? {})
+  })
+  cliRunner.setAutoMarkReadThreadGuard(async ({ platform, accountId, targetId, action }) => {
+    const rec = await inboxReconcileStore.getThread(platform, accountId, targetId).catch(() => null)
+    if (!rec) return { allowed: true }
+    if (action === 'download') {
+      if (rec.replyTriageState === 'needs_reply' || rec.replyTriageState === 'needs_hr_decision') {
+        return { allowed: false, reason: rec.replyTriageState }
+      }
+      return { allowed: true }
+    }
+    if (rec.attachmentState === 'pending_accept' || rec.attachmentState === 'pending_download') {
+      return { allowed: false, reason: 'pending_attachment' }
+    }
+    return { allowed: true }
+  })
   const roundHygieneSupervisor = new RoundHygieneSupervisor({
     coordinator,
     workbenchDir: configStore.getWorkbenchDir(),
@@ -578,6 +607,8 @@ export function createRecruitingHostPlugin(
     zhiyuPushService,
     autoZhiyuPushService,
     roundProgressTracker,
+    inboxReconcileStore,
+    enforceInboxFirstOnScheduledTurns: options.enforceInboxFirstOnScheduledTurns,
     roundHygieneSupervisor,
     blockerWatcher,
     accountBotService,
@@ -653,6 +684,7 @@ export function createRecruitingHostPlugin(
     botVisibilityReconciler,
     accountBotService,
     roundProgressTracker,
+    inboxReconcileStore,
     roundHygieneSupervisor,
     mobileBridge,
     coordinator,

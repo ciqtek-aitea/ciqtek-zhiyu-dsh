@@ -19,7 +19,7 @@ description: BOSS直聘（boss）27 原生工具与 recruit-boss CLI 精确参�
    - `recruit_job_prompt_get({ jobTitle: "<岗位名>", platform: "boss" })` → 获取统一主画像 + BOSS 极简检索词。
 3. **寻访与未读收件（严格单线先后推进，严禁并发）**：
    - 主动寻访：先 `recruit_channel_recommend` 扫推荐牛人，按需 `recruit_channel_search` 关键词检索；续翻用 `resume: true` 或 `startPage`（从 `1` 起）。
-   - 收件跟进：调用 `recruit_channel_inbox` / `recruit_channel_conversations` 拉取未读或最新会话，优先把已发附件的牛人原件 `attachments → download` 归档入校准台（严禁与主动搜索并发调用，同号须严格串行先后执行）。
+   - 收件跟进（每轮必做首步）：先调 `recruit_channel_inbox({ platform: "boss", mode: "reconcile" })` 清点全账号待收附件、待接受附件邀请（`pendingResumeAccept: true`）、其他在招岗待收附件（`otherJobPendingAttachments`：下载入台并 1 行告知 HR，不自动推知遇）与 72h 兜底名单，优先 `accept_attachment` → `download` 归档入校准台，再串行推进主动寻访（严禁与主动搜索并发调用）。
 4. **读完整在线简历全文 → 合适即打招呼再入「校准台」（不打招呼不进前台）**：
    - 列表卡片仅用于初筛与去重；初筛与打招呼前必须调 `recruit_channel_resume` 读取完整 `resumeText`（静默归档至人才库）。
    - 对照岗位 JD 确认合适后，当场调 `recruit_channel_greet(execute: true)` 打招呼（自动晋升进入前台校准台），并每 **3~5 位** 调用 `recruit_round_save_review`（仅防单次 JSON 输出截断，不限制本轮读取在线简历总数；逐字 `sourceQuote` + 缺失项进 `gaps`；**`attachment` 与 `pushState` 均省略，由宿主机自动从本地留痕库回填，切勿手写占位值**）；不合适的不打招呼、不进前台校准台。新岗未定稿时提醒首轮小批量（先打 5~10 个招呼）进台校准，不堆未打招呼噪声。
@@ -124,14 +124,14 @@ description: BOSS直聘（boss）27 原生工具与 recruit-boss CLI 精确参�
 - 仅传 `candidateRef` 时宿主机也会自动包装为 `{ candidate: { securityId } }`，但保留列表里的完整候选人路由字段最稳。
 
 ### 4. 未读会话与本人附件原件
-- 查未读牛人：`recruit_channel_inbox({ platform: "boss", jobId })`（**强烈建议传 `jobId`**，避免不带岗位全账号遍历多岗触发 5–10 秒限速导致长时间等待）
+- 统一收件对账（每轮必做首步）：`recruit_channel_inbox({ platform: "boss", mode: "reconcile" })`（默认优先启用原生只读未读回放，失败优雅降级为 `recruiterInitiated` 优先 `50+30` 批量水合；若返回 `unreadState: "unverified_fallback"` / `unreadTotal: null` 严禁当作 0 未读，须核查顶部我发起/疑似附件会话）
 - 拉会话列表：`recruit_channel_conversations({ platform: "boss", jobId, pageSize: 20 })`
 - 查消息历史：`recruit_channel_history({ platform: "boss", uid: "<纯数字 uid>" })`
 - 查并下载附件原件（含自动接受候选人发来的待接受邀请）：
   1. `recruit_channel_attachments({ platform: "boss", uid: "<纯数字 uid>" })`（或 `recruit_channel_history` 核查消息与待接受附件请求）；
   2. 若存在待接受的候选人附件简历请求，直接调用 `recruit_channel_accept_attachment({ platform: "boss", execute: true, requestId: "...", uid: "<纯数字 uid>", securityId: "<可选 securityId>", friendSource: 0 })` 自动接受（宿主机自动补全 `securityId`/`friendSource` 并保护幂等与退出码 4）；
   3. 接受后立即调用 `recruit_channel_download({ platform: "boss", uid: "<纯数字 uid>" })` → 自动校验 SHA-256 与 MIME 并入库「校准台」→ 研读评分落盘 `recruit_round_save_review` → 符合条件按规则 `recruit_zhiyu_push`（已开启定稿自动推则由宿主机自动推送，勿重复调 `recruit_zhiyu_push`）。
-- **默认自动标已读**：只要对单人会话成功执行 `history` / `attachments` / `download` / `request_attachment` / `accept_attachment` / `send`，CLI 封装层默认自动走官方 `handledEvidence` 路径将该会话最新来信置为已读（无需用户提醒，15 秒内自动去重）。
+- **安全自动标已读护栏**：只读 `history` / `attachments` 与中间步骤 `accept_attachment` **永不提前清未读红点**；仅在 `download` 成功校验 SHA-256 归档且无其他待处理附件/提问、或专员终态结单显式调 `recruit_channel_mark_read` 时才清平台红点。
 
 ### 5. 沟通写入（直接 1 次原生工具带 `execute: true` 执行，严禁退回 bash 子代理手拼 JSON！）
 - **打招呼**（必须先读完完整在线简历全文，受 Guardrail C 硬门禁保护；`input` 传 JSON 对象，也可直接传顶层便捷字段；**防引流铁律**：严禁包含加微信/微信号/vx/wx、留电话/手机号/电话联系或用 WPS/转成 Word 等站外引流词，违者 0 网络硬拒 `OFF_PLATFORM_SOLICITATION_BLOCKED`；首聊打招呼语严格控制在 **35–60 字（代码硬上限 75 字）**，1~2 句自然口语（点出 1 个最核心匹配亮点 + 礼貌邀聊/索要简历附件），严禁堆砌公司长介绍或长段落导致候选人端截断省略号；若触发 `GREETING_TOO_LONG` 直接精简重写为完整句子，严禁生硬截断）：
@@ -174,7 +174,7 @@ description: BOSS直聘（boss）27 原生工具与 recruit-boss CLI 精确参�
 - **高效率零浪费与引擎进度条铁律**：
   - `recruit_channel_search` / `recommend` / `inbox` 已内建紧凑预去重卡片投影（直接内联 `freshCards`/`items` 与 `ledgerStatus`，严禁调用 `bash python3` 拆文件解析）；
   - **严禁对尚未打招呼/未建会话的陌生人调用 `recruit_channel_attachments`**（宿主机已内置零网络预检拦截，未建聊或 25 分钟内无新来信将自动 0ms 跳过，仅必要人工复核传 `force: true`）；
-  - `recruit_channel_inbox` 默认增量扫描（有 24 小时基线时自动传 `--incremental`，需全量扫描显式传 `full: true`）；`recruit_channel_whoami` 自动 120 秒内零耗时复用已核身份（需强制重验传 `forceFresh: true`），每轮最多调 1 次；
+  - `recruit_channel_inbox` 默认 `mode: "reconcile"` 统一对账（定时回合须先对账再寻源，否则触发 `INBOX_RECONCILE_REQUIRED_FIRST` 软门禁）；`recruit_channel_whoami` 自动 120 秒内零耗时复用已核身份（需强制重验传 `forceFresh: true`），每轮最多调 1 次；
   - 严格跟随工具返回的 `roundProgress` 与 `[本轮进度]` / `[本轮达标]` 提示条推进，未达标时继续翻页、换单一短词或串行切岗，直到达成目标打招呼数、20 分钟预算或词池硬见底后再汇报，绝不在 5 分钟/2~3 人时提前收摊。
 - **慢响应控制**：BOSS 接口耗时偏长，每次翻页保持 `maxPages: 1`，不要单次拉十页。
 - **退出码 4**：保留原 `requestId` 上报只读对账，绝不重发；严禁静默推知遇。

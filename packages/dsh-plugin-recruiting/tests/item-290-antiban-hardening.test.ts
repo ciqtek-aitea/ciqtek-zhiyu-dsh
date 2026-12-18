@@ -389,26 +389,29 @@ describe('Item #290 Phase 2B: Systemic Anti-Ban Hardening', () => {
         'replayed_or_duplicate'
       )
 
-      // 3. History with 0 messages, outbound-only, or already-read messages MUST skip
+      // 3. History reads MUST NEVER mark-read under Item #404 (prevents clearing unread badges before download/reply!)
       const emptyHist = await runner.channelHistory('liepin', { candidateRef: 'lp_empty' })
       expect((emptyHist.data?.autoMarkRead as AutoMarkReadOutcome).skippedReason).toBe(
-        'no_messages_in_history'
+        'history_read_does_not_mark_read'
       )
       const outHist = await runner.channelHistory('liepin', { candidateRef: 'lp_outbound_only' })
       expect((outHist.data?.autoMarkRead as AutoMarkReadOutcome).skippedReason).toBe(
-        'no_inbound_message_to_mark'
+        'history_read_does_not_mark_read'
       )
       const readHist = await runner.channelHistory('liepin', { candidateRef: 'lp_already_read' })
       expect((readHist.data?.autoMarkRead as AutoMarkReadOutcome).skippedReason).toBe(
-        'no_unread_inbound_messages'
+        'history_read_does_not_mark_read'
       )
 
       // Zero mark-read calls so far!
       expect(recordedCalls.filter((c) => c.subcommand === 'mark-read')).toHaveLength(0)
 
-      // 4. Genuine unread inbound history & download DO mark read, with Liepin pacing-aware ceiling (25s idle / 90s max)!
+      // 4. History still never marks read even on unread inbound; genuine download DOES mark read with Liepin pacing-aware ceiling (25s idle / 90s max)!
       const unreadHist = await runner.channelHistory('liepin', { candidateRef: 'lp_unread' })
-      expect((unreadHist.data?.autoMarkRead as AutoMarkReadOutcome).attempted).toBe(true)
+      expect((unreadHist.data?.autoMarkRead as AutoMarkReadOutcome).attempted).toBe(false)
+      expect((unreadHist.data?.autoMarkRead as AutoMarkReadOutcome).skippedReason).toBe(
+        'history_read_does_not_mark_read'
+      )
       const realDl = await runner.channelDownload('liepin', {
         candidateRef: 'lp_real_dl',
         execute: true
@@ -418,7 +421,7 @@ describe('Item #290 Phase 2B: Systemic Anti-Ban Hardening', () => {
       const lpMarks = recordedCalls.filter(
         (c) => c.platform === 'liepin' && c.subcommand === 'mark-read'
       )
-      expect(lpMarks).toHaveLength(2)
+      expect(lpMarks).toHaveLength(1)
       for (const m of lpMarks) {
         expect(m.timeoutMs).toBe(DEFAULT_AUTO_MARK_READ_TIMEOUT_MS)
         expect(m.maxTimeoutMs).toBe(LIEPIN_AUTO_MARK_READ_MAX_TIMEOUT_MS)

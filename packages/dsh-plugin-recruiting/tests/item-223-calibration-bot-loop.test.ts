@@ -197,7 +197,7 @@ describe('Item #223 North-Star Simplified Design (3 Pillars)', () => {
             stderr: ''
           }
         }
-        if (sub === 'inbox') {
+        if (sub === 'inbox' || sub === 'conversations') {
           return {
             exitCode: 0,
             stdout: JSON.stringify({

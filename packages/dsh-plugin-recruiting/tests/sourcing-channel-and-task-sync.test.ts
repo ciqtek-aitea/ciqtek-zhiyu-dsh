@@ -162,7 +162,7 @@ describe('Sourcing Channel Tagging, Unassigned Calibration & Task-Scoped Batch S
             stderr: ''
           }
         }
-        if (sub === 'inbox') {
+        if (sub === 'inbox' || sub === 'conversations') {
           return {
             exitCode: 0,
             stdout: JSON.stringify({

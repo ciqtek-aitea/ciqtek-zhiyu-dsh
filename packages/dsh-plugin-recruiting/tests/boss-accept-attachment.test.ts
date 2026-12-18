@@ -285,11 +285,16 @@ describe('Item #272: Controlled Native Tool recruit_channel_accept_attachment (B
     expect(acceptCall!.args).toContain('--request-id')
     expect(acceptCall!.args).toContain('boss-accept-991234-r1')
     expect(acceptCall!.args).not.toContain('--preflight')
-    // Auto-mark-read should follow live execute just like request-attachment
+    // Item #404 AC-04: BOSS accept-attachment MUST NOT auto-mark-read before attachment download!
     const markReadCall = invocations.find((c) => c.args.includes('mark-read'))
-    expect(markReadCall).toBeDefined()
+    expect(markReadCall).toBeUndefined()
     expect((execRes.data as Record<string, unknown>)?.autoMarkRead).toEqual(
-      expect.objectContaining({ attempted: true, ok: true, platform: 'boss', targetId: '991234' })
+      expect.objectContaining({
+        attempted: false,
+        ok: true,
+        platform: 'boss',
+        skippedReason: 'accept_attachment_pending_download'
+      })
     )
   })
 

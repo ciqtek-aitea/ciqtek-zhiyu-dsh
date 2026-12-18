@@ -273,7 +273,8 @@ describe('Item #306 Phase 2C: Sidecar cache safety audit & cross-repo CLI contra
 
       // 3. Zhilian auto-detects persistent sidecar watermark & preserves CLI's explicit incremental: false fallback verbatim!
       const zlInc = (await host.toolRegistry.invokeTool('recruit_channel_inbox', {
-        platform: 'zhilian'
+        platform: 'zhilian',
+        mode: 'incremental'
       })) as { ok: boolean; data: Record<string, unknown> }
       expect(zlInc.ok).toBe(true)
       expect(capturedArgs[2].args).toContain('--incremental')

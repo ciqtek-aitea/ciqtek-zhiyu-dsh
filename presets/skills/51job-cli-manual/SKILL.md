@@ -103,8 +103,8 @@ description: 前程无忧（51job）27 原生工具与 recruit-51job CLI 精确�
   ```
 
 ### 5. 会话跟进与本人附件原件
-- **注意**：51job CLI 的 `inbox` 命令为 `available: false`，查会话请直接用 `recruit_channel_conversations({ platform: "51job", jobId })`！
-- **查单会话原生消息历史**：`recruit_channel_history({ platform: "51job", candidateRef: "<candidateRef>" })`（注：上游 `recruit-51job` CLI 暂未暴露 `mark-read` 接口，封装层自动跳过且不报错，待上游 CLI 补齐后自动生效）。
+- **统一收件对账首选入口（每轮必做首步）**：`recruit_channel_inbox({ platform: "51job", mode: "reconcile" })`（宿主机自动调用 51job `conversations(pageSize=50)` 精准映射布尔 `unread`、叠加本地持久化游标过滤已处理会话、并严格按每轮最多 `3` 人的安全上限输出 `recommendedHistoryChecks` 与 72h 账本兜底；跨岗待收附件入 `otherJobPendingAttachments[]` 仅下载入台并 1 行提醒 HR，不自动推知遇）。
+- **查单会话原生消息历史**：`recruit_channel_history({ platform: "51job", candidateRef: "<candidateRef>" })`（只读 `history` 永不触发标已读；处理完成后由本地游标推进避免重复拉取）。
 - **查并下载签名附件原件**：
   1. `recruit_channel_attachments({ platform: "51job", candidateRef: "<candidateRef>" })`
   2. `recruit_channel_download({ platform: "51job", candidateRef: "<candidateRef>", execute: true })` → 以 SHA-256 落盘并自动入库「校准台」。

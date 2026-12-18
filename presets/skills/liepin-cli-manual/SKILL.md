@@ -106,11 +106,12 @@ description: 猎聘（liepin）27 原生工具与 recruit-liepin CLI 精确参�
 - **缺 `execute: true` 只做离线预览，不会真正读简历**；批量大量读前核对 `quota` 余额。
 
 ### 4. 会话跟进与附件原件
-- **注意**：猎聘 CLI 的 `inbox` 命令为 `available: false`，查会话请直接用 `recruit_channel_conversations({ platform: "liepin" })`！
+- **统一收件对账首选入口（每轮必做首步）**：`recruit_channel_inbox({ platform: "liepin", mode: "reconcile" })`（宿主机自动调用猎聘 `conversations(pageSize=50)` 保留 `conversationSummary` 未读/附件卡片/方向字段、叠加本地游标与 72h 账本兜底 `K=2`，并将其他在招岗待收附件单独列出在 `otherJobPendingAttachments[]`；对非目标岗附件仅下载入台并 1 行提醒 HR，不自动推知遇；独立查会话仍可用 `recruit_channel_conversations`）。
 - **查消息记录**：`recruit_channel_history({ platform: "liepin", candidateRef: "<candidateRef>" })`
 - **查附件元数据**：`recruit_channel_attachments({ platform: "liepin", candidateRef: "<candidateRef>" })`
 - **下载本人原件**：`recruit_channel_download({ platform: "liepin", candidateRef: "<candidateRef>", execute: true })` → 自动归档至校准台。
-- **默认自动标已读**：只要对单人会话成功执行 `history` / `attachments` / `download` / `request_attachment` / `send`，CLI 封装层会自动调用猎聘 `mark-read --execute` 清掉官网未读红点（零扣点、无需用户提醒、15 秒内自动去重）。
+- **安全自动标已读护栏**：只读 `history` / `attachments` 永不提前清未读红点；仅在 `download` 成功校验 SHA-256 归档且会话无其他待处理项，或专员终态结单显式调用 `recruit_channel_mark_read` 时才清官网未读红点（零扣点、15 秒内自动去重）。
+- **外发预留水位线（`OUTBOUND_RESERVE_BUDGET_REACHED`）**：1 小时达 `68/80` 或 10 分钟达 `20/25` 时自动暂停新寻源/打招呼（非风控、本轮体面收尾），预留最后 `12 req/h` 给收件对账与附件下载。
 
 ### 5. 沟通写入（仅当明确授权触达时执行）
 - 必须先已读完并归档完整在线简历全文；**防引流铁律**：自动打招呼与发消息严禁包含加微信/微信号/vx/wx、留电话/手机号/电话联系或用 WPS/转成 Word 等站外引流词（违者 0 网络硬拒 `OFF_PLATFORM_SOLICITATION_BLOCKED`）；首聊打招呼语严格控制在 **35–60 字（代码硬上限 75 字）**，1~2 句自然口语（点出 1 个最核心匹配亮点 + 礼貌邀聊/索要简历附件），严禁堆砌公司长介绍或长段落导致候选人端截断省略号；若触发 `GREETING_TOO_LONG` 直接精简重写为完整句子，严禁生硬截断；

@@ -2,6 +2,11 @@ import fs from 'node:fs/promises'
 import path from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import type { PlatformId } from '../../shared/types.js'
+import type {
+  InboxAttachmentState,
+  InboxReplyTriageState,
+  InboxThreadReconcileRecord
+} from './inbox-reconcile-store.js'
 import type { TalentPoolStore } from './talent-pool-store.js'
 
 export type CandidateLedgerStatus =
@@ -21,10 +26,13 @@ export interface CandidateLedgerPoolEntry {
 export interface CandidateLedgerLookup {
   readonly platform: PlatformId
   readonly greetedUids: ReadonlyMap<string, string>
+  readonly greetedAtMs: ReadonlyMap<string, number>
+  readonly verifiedAttachmentUids: ReadonlySet<string>
   readonly inboundUids: ReadonlySet<string>
   readonly rejectedUids: ReadonlyMap<string, string>
   readonly poolUids: ReadonlyMap<string, CandidateLedgerPoolEntry>
   readonly aliasToUid: ReadonlyMap<string, string>
+  readonly uidToAliases: ReadonlyMap<string, ReadonlySet<string>>
   resolveCanonicalUid: (uid?: string | null, candidateRef?: string | null) => string | null
   resolveStatus: (
     uid?: string | null,
@@ -104,6 +112,38 @@ export interface CompactSourcingProjectionResult {
   compactProjected: true
 }
 
+export type InboxUnreadState = 'verified' | 'unverified_fallback'
+
+export interface InboxOriginCounts {
+  recruiterInitiated: number
+  candidateInitiated: number
+  unknown: number
+}
+
+export interface LedgerBackstopCandidate {
+  platform: PlatformId
+  uid: string
+  candidateRef: string | null
+  jobId?: string | null
+  greetedAt: string
+  lastCheckedAt: string | null
+  reason: 'greeted_within_72h_no_verified_attachment'
+}
+
+export interface InboxReconcileSummary {
+  pendingAttachmentCount: number
+  pendingReplyCount: number
+  otherJobPendingAttachmentCount: number
+  backstopCount: number
+  backstopSkippedReason?: string | null
+  didAllTabSweep?: boolean
+  recommendedHistoryChecks?: Array<{
+    uid: string
+    candidateRef: string | null
+    reason: string
+  }>
+}
+
 export interface CompactInboxItem {
   platform: PlatformId
   uid: string | null
@@ -123,20 +163,37 @@ export interface CompactInboxItem {
   hasChatSession?: boolean
   unreadCount: number | null
   hasAttachmentHint: boolean
+  pendingResumeAccept?: boolean
+  lastMessage?: string
+  lastSenderType?: 'CANDIDATE' | 'STAFF' | 'SYSTEM' | null
   lastMsgTime?: string
   origin?: string
   conversationId?: string
+  isNewOrChanged?: boolean
+  inTargetJobScope?: boolean
+  attachmentState?: InboxAttachmentState
+  replyTriageState?: InboxReplyTriageState
   ledgerStatus: CandidateLedgerStatus
   skipReason?: string
 }
 
 export interface CompactInboxProjectionResult {
   platform: PlatformId
+  mode?: 'reconcile' | 'incremental' | 'full'
   totalReturned: number
-  unreadTotal: number
+  unreadTotal: number | null
+  unreadState: InboxUnreadState
+  unknownUnreadSessions: number
+  unreadWarningZh?: string
   count: number
   inlineTruncatedCount: number
+  byOriginCounts: InboxOriginCounts
+  omittedByOrigin: InboxOriginCounts
   items: CompactInboxItem[]
+  otherJobPendingAttachments?: CompactInboxItem[]
+  ledgerBackstopCandidates?: LedgerBackstopCandidate[]
+  reconcileSummary?: InboxReconcileSummary
+  nativeUnreadFallbackReason?: string
   artifactPath?: string
   incremental?: boolean
   watermarkUsed?: boolean
@@ -496,13 +553,69 @@ function buildCompactCard(
   return card
 }
 
+function parseTimestampMs(raw: unknown): number | null {
+  if (raw === undefined || raw === null || raw === '') return null
+  if (typeof raw === 'number' && Number.isFinite(raw) && raw > 0) {
+    return raw < 1e11 ? Math.trunc(raw * 1000) : Math.trunc(raw)
+  }
+  const s = String(raw).trim()
+  if (!s) return null
+  if (/^\d{10,13}$/.test(s)) {
+    const n = Number(s)
+    if (Number.isFinite(n) && n > 0) return n < 1e11 ? Math.trunc(n * 1000) : Math.trunc(n)
+  }
+  const parsed = Date.parse(s.includes(' ') && !s.includes('T') ? s.replace(' ', 'T') : s)
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : null
+}
+
+function registerAliasPair(
+  aliasToUid: Map<string, string>,
+  uidToAliases: Map<string, Set<string>>,
+  alias: string | null | undefined,
+  uid: string | null | undefined
+): void {
+  const cleanAlias = typeof alias === 'string' ? alias.trim() : ''
+  const cleanUid = typeof uid === 'string' ? uid.trim() : ''
+  if (!cleanAlias || !cleanUid || cleanAlias === cleanUid) return
+  aliasToUid.set(cleanAlias, cleanUid)
+  let set = uidToAliases.get(cleanUid)
+  if (!set) {
+    set = new Set<string>()
+    uidToAliases.set(cleanUid, set)
+  }
+  set.add(cleanAlias)
+}
+
+function recordGreetedAtMs(map: Map<string, number>, uid: string, tsMs: number | null): void {
+  if (!uid || tsMs === null) return
+  const prev = map.get(uid)
+  if (prev === undefined || tsMs > prev) {
+    map.set(uid, tsMs)
+  }
+}
+
+function getSqliteTableColumns(db: DatabaseSync, tableName: string): Set<string> {
+  const cols = new Set<string>()
+  try {
+    const rows = db.prepare(`PRAGMA table_info("${tableName}")`).all() as Array<{ name?: string }>
+    for (const r of rows) {
+      if (typeof r.name === 'string' && r.name) cols.add(r.name)
+    }
+  } catch {
+    // ignore pragma errors
+  }
+  return cols
+}
+
 function readSqliteLedgerSync(
   platform: PlatformId,
   ledgerPath: string,
   greetedUids: Map<string, string>,
+  greetedAtMs: Map<string, number>,
   inboundUids: Set<string>,
   rejectedUids: Map<string, string>,
-  aliasToUid: Map<string, string>
+  aliasToUid: Map<string, string>,
+  uidToAliases: Map<string, Set<string>>
 ): void {
   let db: DatabaseSync | null = null
   try {
@@ -519,7 +632,7 @@ function readSqliteLedgerSync(
           uid?: string
         }>
         for (const r of rows) {
-          if (r.encrypted_id && r.uid) aliasToUid.set(String(r.encrypted_id), String(r.uid))
+          registerAliasPair(aliasToUid, uidToAliases, r.encrypted_id, r.uid)
         }
       }
       if (tables.has('greetings')) {
@@ -531,15 +644,19 @@ function readSqliteLedgerSync(
           if (!r.uid) continue
           const uid = String(r.uid)
           let at = ''
+          let tsMs: number | null = null
           if (r.payload_json) {
             try {
               const parsed = JSON.parse(r.payload_json) as Record<string, unknown>
-              at = shortDate(pickStr(parsed, ['at', 'recordedAt', 'createdAt', 'fetchedAt']))
+              const rawAt = pickStr(parsed, ['at', 'recordedAt', 'createdAt', 'fetchedAt'])
+              at = shortDate(rawAt)
+              tsMs = parseTimestampMs(rawAt)
             } catch {
               // ignore malformed payload
             }
           }
           greetedUids.set(uid, at ? `已于${at}打招呼` : '账本已打招呼')
+          recordGreetedAtMs(greetedAtMs, uid, tsMs)
         }
       }
       if (tables.has('candidates')) {
@@ -589,6 +706,7 @@ function readSqliteLedgerSync(
           ) {
             const d = shortDate(r.recorded_at)
             greetedUids.set(uid, d ? `已于${d}打招呼` : '账本已打招呼')
+            recordGreetedAtMs(greetedAtMs, uid, parseTimestampMs(r.recorded_at))
           }
         }
       }
@@ -605,38 +723,156 @@ function readSqliteLedgerSync(
           } else if (kind.includes('screen') && r.payload && /"decision"\s*:\s*"reject"/.test(r.payload)) {
             rejectedUids.set(uid, '往期初筛不合适')
           }
+          if (r.payload && r.payload.trim().startsWith('{')) {
+            try {
+              const parsed = JSON.parse(r.payload) as Record<string, unknown>
+              const candidateObj = asRecord(parsed.candidate)
+              const sessionObj = asRecord(parsed.session)
+              const rn =
+                pickStr(parsed, ['resumeNumber', 'resumeId']) ??
+                pickStr(candidateObj, ['resumeNumber', 'resumeId'])
+              const sid =
+                pickStr(parsed, ['sessionId']) ?? pickStr(sessionObj, ['sessionId'])
+              registerAliasPair(aliasToUid, uidToAliases, rn, uid)
+              registerAliasPair(aliasToUid, uidToAliases, sid, uid)
+              const atTs = parseTimestampMs(
+                pickStr(parsed, ['at', 'recordedAt', 'createdAt', 'greetedAt'])
+              )
+              if (kind.includes('contact')) {
+                recordGreetedAtMs(greetedAtMs, uid, atTs)
+              }
+            } catch {
+              // ignore non-JSON payload
+            }
+          }
         }
       }
     } else {
-      // liepin / 51job generic ledger table scan
+      // liepin / 51job real RecruitingStore schema (plus legacy test-fixture column fallback)
       if (tables.has('candidate_sources')) {
-        const rows = db
-          .prepare('SELECT candidate_ref, uid FROM candidate_sources')
-          .all() as Array<{ candidate_ref?: string; uid?: string }>
-        for (const r of rows) {
-          if (r.candidate_ref && r.uid) aliasToUid.set(String(r.candidate_ref), String(r.uid))
+        const cols = getSqliteTableColumns(db, 'candidate_sources')
+        if (cols.has('ref')) {
+          const selectCols = cols.has('record') ? 'ref, uid, record' : 'ref, uid'
+          const rows = db.prepare(`SELECT ${selectCols} FROM candidate_sources`).all() as Array<{
+            ref?: string
+            uid?: string
+            record?: string
+          }>
+          for (const r of rows) {
+            const uid = r.uid ? String(r.uid).trim() : ''
+            const ref = r.ref ? String(r.ref).trim() : ''
+            if (ref && uid) {
+              registerAliasPair(aliasToUid, uidToAliases, ref, uid)
+            }
+            if (r.record && r.record.trim().startsWith('{')) {
+              try {
+                const parsed = JSON.parse(r.record) as Record<string, unknown>
+                const resolvedUid =
+                  uid ||
+                  pickStr(parsed, ['uid', 'candidateId', 'resumeId', 'id']) ||
+                  ref
+                if (resolvedUid) {
+                  for (const aliasKey of [
+                    ref,
+                    pickStr(parsed, ['resumeId', 'resumeNumber', 'candidateId', 'oppositeImId', 'id'])
+                  ]) {
+                    registerAliasPair(aliasToUid, uidToAliases, aliasKey, resolvedUid)
+                  }
+                  if (parsed.hasChatSession === true || parsed.source === 'conversations') {
+                    inboundUids.add(resolvedUid)
+                  }
+                }
+              } catch {
+                // ignore malformed record JSON
+              }
+            }
+          }
+        } else if (cols.has('candidate_ref')) {
+          const rows = db
+            .prepare('SELECT candidate_ref, uid FROM candidate_sources')
+            .all() as Array<{ candidate_ref?: string; uid?: string }>
+          for (const r of rows) {
+            registerAliasPair(aliasToUid, uidToAliases, r.candidate_ref, r.uid)
+          }
         }
       }
       if (tables.has('actions')) {
-        const rows = db
-          .prepare('SELECT uid, action, status, recorded_at FROM actions')
-          .all() as Array<{
-          uid?: string
-          action?: string
-          status?: string
-          recorded_at?: string
-        }>
-        for (const r of rows) {
-          if (!r.uid) continue
-          const uid = String(r.uid)
-          const act = String(r.action ?? '').toLowerCase()
-          const st = String(r.status ?? '').toLowerCase()
-          if (
-            (act === 'greet' || act === 'send' || act === 'request-attachment') &&
-            (st === 'confirmed' || st === 'succeeded' || st === 'success')
-          ) {
-            const d = shortDate(r.recorded_at)
-            greetedUids.set(uid, d ? `已于${d}打招呼` : '账本已打招呼')
+        const cols = getSqliteTableColumns(db, 'actions')
+        if (cols.has('input') && cols.has('status')) {
+          const timeCol = cols.has('created_at')
+            ? 'created_at'
+            : cols.has('updated_at')
+              ? 'updated_at'
+              : cols.has('recorded_at')
+                ? 'recorded_at'
+                : null
+          const reqCol = cols.has('request_id') ? 'request_id, ' : ''
+          const sql = `SELECT ${reqCol}input, status${timeCol ? `, ${timeCol} AS action_time` : ''} FROM actions`
+          const rows = db.prepare(sql).all() as Array<{
+            request_id?: string
+            input?: string
+            status?: string
+            action_time?: string
+          }>
+          for (const r of rows) {
+            const st = String(r.status ?? '').toLowerCase()
+            if (st !== 'confirmed' && st !== 'succeeded' && st !== 'success') continue
+            let parsed: Record<string, unknown> | null = null
+            if (typeof r.input === 'string' && r.input.trim().startsWith('{')) {
+              try {
+                parsed = JSON.parse(r.input) as Record<string, unknown>
+              } catch {
+                parsed = null
+              }
+            }
+            if (!parsed) continue
+            const actRaw =
+              pickStr(parsed, ['action', 'kind', 'operation', 'command'])?.toLowerCase() ?? ''
+            const reqLower = String(r.request_id ?? '').toLowerCase()
+            const looksLikeOutreach =
+              actRaw === 'greet' ||
+              actRaw === 'send' ||
+              actRaw === 'send-message' ||
+              actRaw === 'request-attachment' ||
+              (!actRaw &&
+                (typeof parsed.greetingText === 'string' ||
+                  typeof parsed.message === 'string' ||
+                  /greet|send|req/.test(reqLower)))
+            if (!looksLikeOutreach) continue
+            const rawUid = pickStr(parsed, ['uid', 'candidateId', 'userId'])
+            const rawRef = pickStr(parsed, ['candidateRef', 'ref', 'resumeId'])
+            const canonical =
+              (rawUid && (aliasToUid.get(rawUid) ?? rawUid)) ||
+              (rawRef && (aliasToUid.get(rawRef) ?? rawRef)) ||
+              null
+            if (!canonical) continue
+            if (rawRef) registerAliasPair(aliasToUid, uidToAliases, rawRef, canonical)
+            const d = shortDate(r.action_time)
+            greetedUids.set(canonical, d ? `已于${d}打招呼` : '账本已打招呼')
+            recordGreetedAtMs(greetedAtMs, canonical, parseTimestampMs(r.action_time))
+          }
+        } else if (cols.has('uid') && cols.has('action')) {
+          const rows = db
+            .prepare('SELECT uid, action, status, recorded_at FROM actions')
+            .all() as Array<{
+            uid?: string
+            action?: string
+            status?: string
+            recorded_at?: string
+          }>
+          for (const r of rows) {
+            if (!r.uid) continue
+            const uid = String(r.uid)
+            const act = String(r.action ?? '').toLowerCase()
+            const st = String(r.status ?? '').toLowerCase()
+            if (
+              (act === 'greet' || act === 'send' || act === 'request-attachment') &&
+              (st === 'confirmed' || st === 'succeeded' || st === 'success')
+            ) {
+              const d = shortDate(r.recorded_at)
+              greetedUids.set(uid, d ? `已于${d}打招呼` : '账本已打招呼')
+              recordGreetedAtMs(greetedAtMs, uid, parseTimestampMs(r.recorded_at))
+            }
           }
         }
       }
@@ -660,13 +896,23 @@ export async function inspectLocalCandidateLedger(
   platform: PlatformId,
   workspaceDir: string,
   talentPoolStore?: TalentPoolStore,
-  accountId?: string | null
+  accountId?: string | null,
+  extraAliases?: ReadonlyMap<string, string>
 ): Promise<CandidateLedgerLookup> {
   const greetedUids = new Map<string, string>()
+  const greetedAtMs = new Map<string, number>()
+  const verifiedAttachmentUids = new Set<string>()
   const inboundUids = new Set<string>()
   const rejectedUids = new Map<string, string>()
   const poolUids = new Map<string, CandidateLedgerPoolEntry>()
   const aliasToUid = new Map<string, string>()
+  const uidToAliases = new Map<string, Set<string>>()
+
+  if (extraAliases) {
+    for (const [alias, uid] of extraAliases.entries()) {
+      registerAliasPair(aliasToUid, uidToAliases, alias, uid)
+    }
+  }
 
   if (talentPoolStore) {
     try {
@@ -679,8 +925,11 @@ export async function inspectLocalCandidateLedger(
         if (!uid) continue
         const rec = item as unknown as Record<string, unknown>
         const candidateRef = pickStr(rec, ['candidateRef', 'securityId', 'resumeNumber'])
-        if (candidateRef && candidateRef !== uid) {
-          aliasToUid.set(candidateRef, uid)
+        registerAliasPair(aliasToUid, uidToAliases, candidateRef, uid)
+        if (Array.isArray(rec.aliases)) {
+          for (const a of rec.aliases) {
+            if (typeof a === 'string') registerAliasPair(aliasToUid, uidToAliases, a, uid)
+          }
         }
         const decision =
           typeof rec.latestDecision === 'string'
@@ -696,9 +945,11 @@ export async function inspectLocalCandidateLedger(
           (decision === 'recommend' && sourcingChannel !== 'im')
         const hasOriginalAttachment = Boolean(
           rec.hasOriginalAttachment === true ||
+            rec.attachmentVerified === true ||
             (asRecord(rec.attachment)?.verified === true)
         )
         const updatedAt = typeof item.updatedAt === 'string' ? item.updatedAt : undefined
+        const greetedAtRaw = typeof rec.greetedAt === 'string' ? rec.greetedAt : updatedAt
         poolUids.set(uid, {
           decision,
           hasGreeted,
@@ -706,12 +957,16 @@ export async function inspectLocalCandidateLedger(
           hasOriginalAttachment,
           updatedAt
         })
+        if (hasOriginalAttachment) {
+          verifiedAttachmentUids.add(uid)
+        }
         if (sourcingChannel === 'im' || rec.inbound === true) {
           inboundUids.add(uid)
         }
         if (hasGreeted) {
-          const d = shortDate(updatedAt)
+          const d = shortDate(greetedAtRaw)
           greetedUids.set(uid, d ? `已于${d}打招呼` : '审阅台已打招呼')
+          recordGreetedAtMs(greetedAtMs, uid, parseTimestampMs(greetedAtRaw))
         } else if (decision === 'reject') {
           const d = shortDate(updatedAt)
           rejectedUids.set(uid, d ? `${d}初筛不合适` : '初筛不合适')
@@ -725,7 +980,16 @@ export async function inspectLocalCandidateLedger(
   const ledgerPath = path.join(workspaceDir, '招聘档案', platform, `${platform}-ledger.sqlite`)
   try {
     await fs.access(ledgerPath)
-    readSqliteLedgerSync(platform, ledgerPath, greetedUids, inboundUids, rejectedUids, aliasToUid)
+    readSqliteLedgerSync(
+      platform,
+      ledgerPath,
+      greetedUids,
+      greetedAtMs,
+      inboundUids,
+      rejectedUids,
+      aliasToUid,
+      uidToAliases
+    )
   } catch {
     // Ledger sqlite does not exist in this workspace yet
   }
@@ -750,6 +1014,13 @@ export async function inspectLocalCandidateLedger(
       if (!out.includes(s)) out.push(s)
       const mapped = aliasToUid.get(s)
       if (mapped && !out.includes(mapped)) out.push(mapped)
+      const canonical = mapped ?? s
+      const revAliases = uidToAliases.get(canonical)
+      if (revAliases) {
+        for (const a of revAliases) {
+          if (!out.includes(a)) out.push(a)
+        }
+      }
     }
     add(uid)
     add(candidateRef)
@@ -797,10 +1068,13 @@ export async function inspectLocalCandidateLedger(
   return {
     platform,
     greetedUids,
+    greetedAtMs,
+    verifiedAttachmentUids,
     inboundUids,
     rejectedUids,
     poolUids,
     aliasToUid,
+    uidToAliases,
     resolveCanonicalUid,
     resolveStatus,
     hasConversationOrInbound
@@ -1001,26 +1275,122 @@ export async function projectCompactSourcingOutput(params: {
  * Projects `recruit_channel_inbox` payloads into compact inline unread conversation summaries
  * (automatically reading saved snapshot files when CLIs emit bare `{ saved }` summaries).
  */
-export async function projectCompactInboxOutput(params: {
+function classifyInboxOrigin(origin?: string | null): keyof InboxOriginCounts {
+  if (origin === 'recruiterInitiated') return 'recruiterInitiated'
+  if (origin === 'candidateInitiated') return 'candidateInitiated'
+  return 'unknown'
+}
+
+function isPendingInboxAttachment(item: CompactInboxItem): boolean {
+  if (item.attachmentState === 'downloaded_verified') return false
+  return Boolean(item.hasAttachmentHint || item.pendingResumeAccept)
+}
+
+function parseZhilianLastSentencePreview(
+  raw: unknown,
+  ownAccountId?: string | null
+): {
+  text: string | null
+  sendTime: string | null
+  senderType: 'CANDIDATE' | 'STAFF' | 'SYSTEM' | null
+  hasAttachmentCard: boolean
+} {
+  let obj: Record<string, unknown> | null = null
+  if (typeof raw === 'string' && raw.trim().startsWith('{')) {
+    try {
+      const parsed = JSON.parse(raw) as unknown
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        obj = parsed as Record<string, unknown>
+      }
+    } catch {
+      obj = null
+    }
+  } else if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
+    obj = raw as Record<string, unknown>
+  }
+  if (!obj) {
+    const plain = typeof raw === 'string' ? raw.trim() : ''
+    return {
+      text: plain || null,
+      sendTime: null,
+      senderType: null,
+      hasAttachmentCard: /附件简历|177/.test(plain)
+    }
+  }
+  const text = pickStr(obj, ['text', 'content', 'message']) ?? ''
+  const sendTime = pickStr(obj, ['sendTime', 'time', 'msgTime'])
+  const rawType = Number(obj.type)
+  const rawSenderType = pickStr(obj, ['senderType', 'lastSenderType', 'fromRole'])?.toUpperCase()
+  const senderId = pickStr(obj, ['senderId', 'from'])
+  let senderType: 'CANDIDATE' | 'STAFF' | 'SYSTEM' | null = null
+  if (rawSenderType === 'STAFF' || rawSenderType === 'HR' || rawSenderType === 'RECRUITER') {
+    senderType = 'STAFF'
+  } else if (rawSenderType === 'CANDIDATE' || rawSenderType === 'TALENT' || rawSenderType === 'USER') {
+    senderType = 'CANDIDATE'
+  } else if (rawSenderType === 'SYSTEM' || rawSenderType === 'SYS') {
+    senderType = 'SYSTEM'
+  } else if (ownAccountId && senderId) {
+    senderType = senderId === ownAccountId ? 'STAFF' : 'CANDIDATE'
+  }
+  const hasAttachmentCard = rawType === 177 || /附件简历/.test(text)
+  return {
+    text: text || null,
+    sendTime,
+    senderType,
+    hasAttachmentCard
+  }
+}
+
+export interface ProjectCompactInboxParams {
   platform: PlatformId
   rawData: Record<string, unknown>
   workspaceDir?: string
   ledgerIndex: CandidateLedgerLookup
   maxInlineBytes?: number
-}): Promise<CompactInboxProjectionResult> {
-  const { platform, rawData, workspaceDir, ledgerIndex } = params
+  accountId?: string | null
+  mode?: 'reconcile' | 'incremental' | 'full'
+  targetJobIds?: readonly string[]
+  threadStates?: ReadonlyMap<string, InboxThreadReconcileRecord>
+}
+
+export interface CompactInboxDetailedProjectionResult {
+  projected: CompactInboxProjectionResult
+  allItems: CompactInboxItem[]
+}
+
+/**
+ * Projects `recruit_channel_inbox` payloads into compact inline unread conversation summaries
+ * AND returns the full un-truncated `allItems` list for host-side caches (`recentInboxActivityBySlot`
+ * and `InboxReconcileStore`), preventing silent starvation of `recruiterInitiated` / pending attachments
+ * and never coercing unknown `null` unread counts to `unreadTotal: 0`.
+ */
+export async function projectCompactInboxOutputDetailed(
+  params: ProjectCompactInboxParams
+): Promise<CompactInboxDetailedProjectionResult> {
+  const { platform, rawData, workspaceDir, ledgerIndex, accountId, mode, threadStates } = params
   const maxInlineBytes = params.maxInlineBytes ?? DEFAULT_MAX_INLINE_BYTES
+  const targetJobSet =
+    params.targetJobIds && params.targetJobIds.length > 0
+      ? new Set(params.targetJobIds.map((id) => id.trim()).filter(Boolean))
+      : null
 
   const { list, artifactPath } = await loadSavedArtifactListIfNeeded(rawData, workspaceDir)
-  // Also check `conversations` or `rows` directly if loadSavedArtifactListIfNeeded only checked cards/items
   const rawEntries =
     list ??
+    (Array.isArray(rawData.conversationSummaries) ? rawData.conversationSummaries : null) ??
     (Array.isArray(rawData.conversations) ? rawData.conversations : null) ??
     (Array.isArray(rawData.rows) ? rawData.rows : null) ??
     []
 
+  const newOrChangedSet = new Set<string>(
+    Array.isArray(rawData.newOrChangedSessionIds)
+      ? rawData.newOrChangedSessionIds.map((s) => String(s).trim()).filter(Boolean)
+      : []
+  )
+
   const allItems: CompactInboxItem[] = []
-  let unreadTotal = 0
+  let observedUnreadTotal = 0
+  let nullUnreadItemsCount = 0
 
   for (const rawEntry of rawEntries) {
     const rec = asRecord(rawEntry)
@@ -1087,27 +1457,109 @@ export async function projectCompactInboxOutput(params: {
           ? convSummary.unread
           : null
     const unreadCount = rawUnreadCount ?? (unreadBool !== null ? (unreadBool ? 1 : 0) : null)
-    if (unreadCount && unreadCount > 0) unreadTotal += unreadCount
-    const lastMsgTime = pickStr(rec, [
-      'lastMsgTime',
-      'lastSendTime',
-      'lastMessageTime',
-      'lastChatTime',
-      'updatedAt',
-      'sendTime'
-    ])
+    if (unreadCount === null) {
+      nullUnreadItemsCount += 1
+    } else if (unreadCount > 0) {
+      observedUnreadTotal += unreadCount
+    }
+
+    const parsedSentence = rec.lastSentence
+      ? parseZhilianLastSentencePreview(rec.lastSentence, accountId)
+      : null
+    const lastMsgTime =
+      pickStr(rec, [
+        'lastMsgTime',
+        'lastSendTime',
+        'communicateTime',
+        'sortTime',
+        'lastMessageTime',
+        'lastChatTime',
+        'updatedAt',
+        'modifiedTime',
+        'sendTime'
+      ]) ??
+      pickStr(convSummary, ['latestMsgTime', 'lastSendTime', 'lastMsgTime']) ??
+      parsedSentence?.sendTime ??
+      null
     const origin = pickStr(rec, ['origin', 'conversationOrigin', 'source', 'channel'])
     const conversationId = pickStr(rec, ['conversationId', 'sessionId', 'chatId'])
-    const lastText =
-      pickStr(rec, ['lastMessage', 'lastSentence', 'lastText']) ??
+    const lastTextRaw =
+      pickStr(rec, ['lastMessage', 'latestMsgText', 'lastText', 'lastMsg']) ??
       pickStr(convSummary, ['latestMsgText', 'lastMessage']) ??
+      parsedSentence?.text ??
       ''
-    const hasAttachmentHint =
-      rec.hasAttachment === true ||
-      rec.hasAttachmentHint === true ||
+    const lastMessage = clampText(lastTextRaw, 120)
+
+    const rawSenderType =
+      pickStr(rec, ['lastSenderType'])?.toUpperCase() ??
+      pickStr(convSummary, ['lastDirection'])?.toUpperCase() ??
+      null
+    let lastSenderType: 'CANDIDATE' | 'STAFF' | 'SYSTEM' | null =
+      parsedSentence?.senderType ?? null
+    if (rawSenderType === 'STAFF' || rawSenderType === 'HR' || rawSenderType === 'RECRUITER' || rawSenderType === 'OUTBOUND') {
+      lastSenderType = 'STAFF'
+    } else if (rawSenderType === 'CANDIDATE' || rawSenderType === 'TALENT' || rawSenderType === 'INBOUND') {
+      lastSenderType = 'CANDIDATE'
+    } else if (rawSenderType === 'SYSTEM') {
+      lastSenderType = 'SYSTEM'
+    } else if (accountId && pickStr(rec, ['lastSenderId'])) {
+      lastSenderType = pickStr(rec, ['lastSenderId']) === accountId ? 'STAFF' : 'CANDIDATE'
+    }
+
+    const pendingResumeAccept = Boolean(
       rec.pendingResumeAccept === true ||
-      convSummary?.hasAttachmentCard === true ||
-      /附件|简历|pdf|docx|177|resume/i.test(lastText)
+        rec.pendingResumeAcceptHint === true ||
+        (platform === 'boss' &&
+          /发送了.*附件简历|请求发送.*简历|附件简历.*接收|向您发送了简历/.test(lastTextRaw))
+    )
+    const hasAttachmentHint = Boolean(
+      rec.hasAttachment === true ||
+        rec.hasAttachmentHint === true ||
+        rec.hasAttachmentCard === true ||
+        pendingResumeAccept ||
+        convSummary?.hasAttachmentCard === true ||
+        parsedSentence?.hasAttachmentCard === true ||
+        /附件|简历|pdf|docx|177|resume/i.test(lastTextRaw)
+    )
+
+    const canonicalUid = ledgerIndex.resolveCanonicalUid(uid, candidateRef)
+    const threadState =
+      (canonicalUid ? threadStates?.get(canonicalUid) : undefined) ??
+      (uid ? threadStates?.get(uid) : undefined) ??
+      (candidateRef ? threadStates?.get(candidateRef) : undefined)
+
+    const isVerifiedInLedger = Boolean(
+      (canonicalUid && ledgerIndex.verifiedAttachmentUids.has(canonicalUid)) ||
+        (uid && ledgerIndex.verifiedAttachmentUids.has(uid)) ||
+        threadState?.attachmentState === 'downloaded_verified'
+    )
+    const attachmentState: InboxAttachmentState | undefined = isVerifiedInLedger
+      ? 'downloaded_verified'
+      : pendingResumeAccept
+        ? 'pending_accept'
+        : hasAttachmentHint
+          ? 'pending_download'
+          : threadState?.attachmentState
+
+    const msgTimeMs = parseTimestampMs(lastMsgTime)
+    const hasNewerThanHandled = Boolean(
+      threadState &&
+        threadState.lastHandledMsgTimeMs !== null &&
+        msgTimeMs !== null &&
+        msgTimeMs > threadState.lastHandledMsgTimeMs
+    )
+    const isNewOrChanged = Boolean(
+      rec.isNewOrChanged === true ||
+        (conversationId && newOrChangedSet.has(conversationId)) ||
+        hasNewerThanHandled ||
+        (attachmentState === 'pending_accept' || attachmentState === 'pending_download')
+    )
+
+    const itemJobKeys = [jobNumber, jobId, encryptJobId].filter((v): v is string => Boolean(v))
+    const inTargetJobScope =
+      targetJobSet === null
+        ? true
+        : itemJobKeys.length > 0 && itemJobKeys.some((k) => targetJobSet.has(k))
 
     const { status: ledgerStatus, skipReason } = ledgerIndex.resolveStatus(uid, candidateRef)
     const item: CompactInboxItem = {
@@ -1131,41 +1583,153 @@ export async function projectCompactInboxOutput(params: {
     if (oppositeImId) item.oppositeImId = oppositeImId
     if (sessionType) item.sessionType = sessionType
     if (hasChatSession !== undefined) item.hasChatSession = hasChatSession
+    if (pendingResumeAccept) item.pendingResumeAccept = true
+    if (lastMessage) item.lastMessage = lastMessage
+    if (lastSenderType) item.lastSenderType = lastSenderType
     if (lastMsgTime) item.lastMsgTime = lastMsgTime
     if (origin) item.origin = origin
     if (conversationId) item.conversationId = conversationId
+    if (isNewOrChanged) item.isNewOrChanged = true
+    if (targetJobSet !== null) item.inTargetJobScope = inTargetJobScope
+    if (attachmentState) item.attachmentState = attachmentState
+    if (threadState?.replyTriageState) item.replyTriageState = threadState.replyTriageState
     if (skipReason) item.skipReason = skipReason
     allItems.push(item)
   }
 
-  // Prioritize actionable items (attachment hint first, then unread vs read) while preserving platform chronological order
+  // Deterministic 4-tier priority sort:
+  // (1) pendingAttachments -> (2) isNewOrChanged -> (3) recruiterInitiated (candidate replied) & unread -> (4) lastMsgTime DESC
   allItems.sort((a, b) => {
-    const attDelta = Number(b.hasAttachmentHint) - Number(a.hasAttachmentHint)
+    const attDelta = Number(isPendingInboxAttachment(b)) - Number(isPendingInboxAttachment(a))
     if (attDelta !== 0) return attDelta
+    const changedDelta = Number(b.isNewOrChanged === true) - Number(a.isNewOrChanged === true)
+    if (changedDelta !== 0) return changedDelta
+    const aRecReply = a.origin === 'recruiterInitiated' && a.lastSenderType !== 'STAFF' ? 1 : 0
+    const bRecReply = b.origin === 'recruiterInitiated' && b.lastSenderType !== 'STAFF' ? 1 : 0
+    if (bRecReply !== aRecReply) return bRecReply - aRecReply
     const aHasUnread = (a.unreadCount ?? 0) > 0 ? 1 : 0
     const bHasUnread = (b.unreadCount ?? 0) > 0 ? 1 : 0
-    return bHasUnread - aHasUnread
+    if (bHasUnread !== aHasUnread) return bHasUnread - aHasUnread
+    const aTs = parseTimestampMs(a.lastMsgTime) ?? 0
+    const bTs = parseTimestampMs(b.lastMsgTime) ?? 0
+    return bTs - aTs
   })
 
-  const inlineItems: CompactInboxItem[] = []
-  let byteBudget = Math.max(2_000, maxInlineBytes - 1_200)
+  const byOriginCounts: InboxOriginCounts = {
+    recruiterInitiated: 0,
+    candidateInitiated: 0,
+    unknown: 0
+  }
   for (const item of allItems) {
-    const serializedLen = Buffer.byteLength(JSON.stringify(item), 'utf8') + 2
-    if (inlineItems.length > 0 && byteBudget - serializedLen < 0) break
-    inlineItems.push(item)
-    byteBudget -= serializedLen
+    byOriginCounts[classifyInboxOrigin(item.origin)] += 1
   }
 
-  const reportedUnreadTotal =
-    pickNum(rawData, ['unreadTotal', 'unreadConversationCount', 'totalUnread']) ?? unreadTotal
+  // Inline budget allocation with guaranteed >= 50% quota for pendingAttachments + recruiterInitiated
+  const totalBudget = Math.max(2_400, maxInlineBytes - 1_200)
+  const pendingItems: CompactInboxItem[] = []
+  const recruiterItems: CompactInboxItem[] = []
+  const otherItems: CompactInboxItem[] = []
+  for (const item of allItems) {
+    if (isPendingInboxAttachment(item)) {
+      pendingItems.push(item)
+    } else if (item.origin === 'recruiterInitiated') {
+      recruiterItems.push(item)
+    } else {
+      otherItems.push(item)
+    }
+  }
 
-  return {
+  const inlineItems: CompactInboxItem[] = []
+  const includedSet = new Set<CompactInboxItem>()
+  let remainingBudget = totalBudget
+
+  const tryPush = (item: CompactInboxItem, capRemaining: number): boolean => {
+    const serializedLen = Buffer.byteLength(JSON.stringify(item), 'utf8') + 2
+    if (inlineItems.length > 0 && serializedLen > capRemaining) return false
+    inlineItems.push(item)
+    includedSet.add(item)
+    remainingBudget -= serializedLen
+    return true
+  }
+
+  // Phase 1: Always admit pending undownloaded attachments first (never squeezed out by old backlog)
+  for (const item of pendingItems) {
+    if (!tryPush(item, Math.max(0, remainingBudget))) break
+  }
+
+  // Phase 2: Reserve at least 50% of total budget (minus pending attachments) for recruiterInitiated
+  const priorityMinBytes = Math.floor(totalBudget * 0.5)
+  const usedSoFar = totalBudget - remainingBudget
+  let recruiterTargetFloor = Math.max(0, priorityMinBytes - usedSoFar)
+  const deferredRecruiter: CompactInboxItem[] = []
+  for (const item of recruiterItems) {
+    const serializedLen = Buffer.byteLength(JSON.stringify(item), 'utf8') + 2
+    if (
+      (recruiterTargetFloor > 0 || otherItems.length === 0) &&
+      tryPush(item, Math.max(0, remainingBudget))
+    ) {
+      recruiterTargetFloor = Math.max(0, recruiterTargetFloor - serializedLen)
+    } else {
+      deferredRecruiter.push(item)
+    }
+  }
+
+  // Phase 3: Fill remaining budget interleaved/ordered by remaining recruiterInitiated then otherItems
+  for (const item of [...deferredRecruiter, ...otherItems]) {
+    if (remainingBudget <= 0) break
+    if (!tryPush(item, remainingBudget)) continue
+  }
+
+  const omittedByOrigin: InboxOriginCounts = {
+    recruiterInitiated: 0,
+    candidateInitiated: 0,
+    unknown: 0
+  }
+  for (const item of allItems) {
+    if (!includedSet.has(item)) {
+      omittedByOrigin[classifyInboxOrigin(item.origin)] += 1
+    }
+  }
+
+  const otherJobPendingAttachments =
+    targetJobSet !== null
+      ? allItems.filter((item) => item.inTargetJobScope === false && isPendingInboxAttachment(item))
+      : []
+
+  const rawUnknownSessions = pickNum(rawData, ['unknownUnreadSessions']) ?? 0
+  const unknownUnreadSessions = Math.max(rawUnknownSessions, nullUnreadItemsCount)
+  const unreadState: InboxUnreadState =
+    unknownUnreadSessions > 0 ? 'unverified_fallback' : 'verified'
+  const rawExplicitUnread = pickNum(rawData, ['unreadTotal', 'unreadConversationCount', 'totalUnread'])
+  const reportedUnreadTotal: number | null =
+    unknownUnreadSessions > 0
+      ? observedUnreadTotal > 0
+        ? observedUnreadTotal
+        : null
+      : (rawExplicitUnread ?? observedUnreadTotal)
+
+  const unreadWarningZh =
+    unknownUnreadSessions > 0
+      ? `当前为联系人降级回退快照，存在 ${unknownUnreadSessions} 条未核验未读计数会话，严禁误判为 0 未读；请优先核查顶部我发起/疑似附件会话。`
+      : undefined
+
+  const projected: CompactInboxProjectionResult = {
     platform,
+    ...(mode ? { mode } : {}),
     totalReturned: allItems.length,
     unreadTotal: reportedUnreadTotal,
+    unreadState,
+    unknownUnreadSessions,
+    ...(unreadWarningZh ? { unreadWarningZh } : {}),
     count: inlineItems.length,
     inlineTruncatedCount: Math.max(0, allItems.length - inlineItems.length),
+    byOriginCounts,
+    omittedByOrigin,
     items: inlineItems,
+    ...(otherJobPendingAttachments.length > 0 ? { otherJobPendingAttachments } : {}),
+    ...(typeof rawData.nativeUnreadFallbackReason === 'string' && rawData.nativeUnreadFallbackReason
+      ? { nativeUnreadFallbackReason: rawData.nativeUnreadFallbackReason }
+      : {}),
     ...(artifactPath ? { artifactPath } : {}),
     ...(rawData.incremental !== undefined ? { incremental: Boolean(rawData.incremental) } : {}),
     ...(rawData.watermarkUsed !== undefined ? { watermarkUsed: Boolean(rawData.watermarkUsed) } : {}),
@@ -1194,6 +1758,15 @@ export async function projectCompactInboxOutput(params: {
     ...(rawData.resolvedFilters !== undefined ? { resolvedFilters: rawData.resolvedFilters } : {}),
     compactProjected: true
   }
+
+  return { projected, allItems }
+}
+
+export async function projectCompactInboxOutput(
+  params: ProjectCompactInboxParams
+): Promise<CompactInboxProjectionResult> {
+  const { projected } = await projectCompactInboxOutputDetailed(params)
+  return projected
 }
 
 /**
@@ -1217,9 +1790,18 @@ export function evaluateAttachmentsPreGuard(params: {
   const now = params.nowMs ?? Date.now()
   const recheckWindowMs = params.recheckWindowMs ?? DEFAULT_ATTACHMENTS_RECHECK_WINDOW_MS
   const canonicalUid = params.ledgerIndex.resolveCanonicalUid(params.uid, params.candidateRef)
-  const lookupKeys = [canonicalUid, params.uid?.trim(), params.candidateRef?.trim()].filter(
-    (v): v is string => Boolean(v)
-  )
+  const lookupKeysSet = new Set<string>()
+  for (const rawKey of [canonicalUid, params.uid?.trim(), params.candidateRef?.trim()]) {
+    if (!rawKey) continue
+    lookupKeysSet.add(rawKey)
+    const mapped = params.ledgerIndex.aliasToUid.get(rawKey)
+    if (mapped) lookupKeysSet.add(mapped)
+    const rev = params.ledgerIndex.uidToAliases.get(mapped ?? rawKey)
+    if (rev) {
+      for (const a of rev) lookupKeysSet.add(a)
+    }
+  }
+  const lookupKeys = [...lookupKeysSet]
 
   let inboxHit: { unreadCount: number; lastMsgTime?: string; observedAt: number } | undefined
   if (params.recentInboxActivity) {

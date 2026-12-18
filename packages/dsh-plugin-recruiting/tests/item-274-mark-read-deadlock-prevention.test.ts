@@ -129,13 +129,10 @@ describe('Item #274 Phase 2B: autoMarkRead hardening, lock telemetry, watcher & 
         })
       })
 
-      // 1st, 2nd, 3rd consecutive failures on BOSS (history + accept-attachment)
-      const r1 = await runner.channelHistory('boss', { uid: 'u1' })
-      const r2 = await runner.channelAcceptAttachment('boss', {
-        execute: true,
-        input: { uid: 'u2', messageId: 'mid_2' }
-      })
-      const r3 = await runner.channelHistory('boss', { uid: 'u3' })
+      // 1st, 2nd, 3rd consecutive failures on BOSS (verified downloads trigger autoMarkRead under Item #404)
+      const r1 = await runner.channelDownload('boss', { uid: 'u1', execute: true })
+      const r2 = await runner.channelDownload('boss', { uid: 'u2', execute: true })
+      const r3 = await runner.channelDownload('boss', { uid: 'u3', execute: true })
 
       expect(r1.ok).toBe(true)
       expect(r2.ok).toBe(true)
@@ -157,9 +154,9 @@ describe('Item #274 Phase 2B: autoMarkRead hardening, lock telemetry, watcher & 
       expect(observerEvents.filter((e) => e.platform === 'boss').every((e) => e.isAutoMarkRead === true)).toBe(true)
       expect(watcher.listActiveAlerts()).toHaveLength(0)
 
-      // 4th call on BOSS is paused by 10-min backoff (zero mark-read CLI spawned, primary read still succeeds!)
+      // 4th call on BOSS is paused by 10-min backoff (zero mark-read CLI spawned, primary action still succeeds!)
       expect(runner.getAutoMarkReadBackoffState('boss').isPaused).toBe(true)
-      const r4 = await runner.channelHistory('boss', { uid: 'u4' })
+      const r4 = await runner.channelDownload('boss', { uid: 'u4', execute: true })
       expect(r4.ok).toBe(true)
       expect(r4.data?.autoMarkRead).toEqual({
         attempted: false,
@@ -171,8 +168,8 @@ describe('Item #274 Phase 2B: autoMarkRead hardening, lock telemetry, watcher & 
       expect(recordedCalls.filter((c) => c.platform === 'boss' && c.subcommand === 'mark-read')).toHaveLength(3)
 
       // Liepin & Zhilian slots are unaffected by BOSS backoff AND also cap timeout to 25s!
-      const lpRes = await runner.channelHistory('liepin', { candidateRef: 'lp_1' })
-      const zlRes = await runner.channelHistory('zhilian', { uid: 'zl_1' })
+      const lpRes = await runner.channelDownload('liepin', { candidateRef: 'lp_1', execute: true })
+      const zlRes = await runner.channelDownload('zhilian', { uid: 'zl_1', execute: true })
       expect(lpRes.ok).toBe(true)
       expect(zlRes.ok).toBe(true)
       const lpMark = recordedCalls.find((c) => c.platform === 'liepin' && c.subcommand === 'mark-read')
@@ -187,7 +184,7 @@ describe('Item #274 Phase 2B: autoMarkRead hardening, lock telemetry, watcher & 
       // Advance clock past 10 min (600_000ms) & recover mark-read -> auto-resets backoff and succeeds!
       clockMs += 10 * 60_000 + 1
       failMarkRead = false
-      const r5 = await runner.channelHistory('boss', { uid: 'u5' })
+      const r5 = await runner.channelDownload('boss', { uid: 'u5', execute: true })
       expect(r5.ok).toBe(true)
       expect(r5.data?.autoMarkRead).toEqual({
         attempted: true,

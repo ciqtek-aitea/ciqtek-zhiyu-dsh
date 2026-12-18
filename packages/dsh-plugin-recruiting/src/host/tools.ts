@@ -91,9 +91,13 @@ import {
 import {
   evaluateAttachmentsPreGuard,
   inspectLocalCandidateLedger,
-  projectCompactInboxOutput,
   projectCompactSourcingOutput
 } from './services/compact-card-projector.js'
+import { InboxReconcileStore } from './services/inbox-reconcile-store.js'
+import {
+  analyzeHistoryMessagesForReconcile,
+  runUnifiedInboxReconcile
+} from './services/inbox-reconciler.js'
 import type { ConfigStore } from './services/config-store.js'
 import type { RoundHygieneSupervisor } from './services/round-hygiene-supervisor.js'
 import {
@@ -208,6 +212,8 @@ export interface RecruitingToolsDependencies {
   zhiyuPushService?: ZhiyuPushService
   autoZhiyuPushService?: AutoZhiyuPushService
   roundProgressTracker?: RoundProgressTracker
+  inboxReconcileStore?: InboxReconcileStore
+  enforceInboxFirstOnScheduledTurns?: boolean
   roundHygieneSupervisor?: RoundHygieneSupervisor
   blockerWatcher?: SpecialistBlockerWatcher
   accountBotService?: AccountBotService
@@ -722,7 +728,10 @@ export const channelInboxInputSchema = z.object({
   resume: z.boolean().optional(),
   incremental: z.boolean().optional(),
   full: z.boolean().optional(),
-  maxHydrate: z.number().int().min(1).max(1000).optional()
+  maxHydrate: z.number().int().min(1).max(1000).optional(),
+  mode: z.enum(['reconcile', 'incremental', 'full']).optional(),
+  targetJobIds: z.array(z.string().trim().min(1)).min(1).optional(),
+  includeBackstop: z.boolean().optional()
 })
 
 export const channelConversationsInputSchema = z.object({
@@ -2191,12 +2200,104 @@ export function createRecruitingToolRegistry(
   const roundProgressTracker =
     deps.roundProgressTracker ??
     new RoundProgressTracker({ workbenchDir: configStore.getWorkbenchDir() })
+  const inboxReconcileStore =
+    deps.inboxReconcileStore ??
+    new InboxReconcileStore({ workbenchDir: configStore.getWorkbenchDir() })
+  const enforceInboxFirstOnScheduledTurns = deps.enforceInboxFirstOnScheduledTurns !== false
   const roundHygieneSupervisor = deps.roundHygieneSupervisor
   const recentInboxActivityBySlot = new Map<
     string,
     Map<string, { unreadCount: number; lastMsgTime?: string; observedAt: number }>
   >()
   const lastAttachmentCheckedBySlot = new Map<string, Map<string, number>>()
+
+  const evaluateInboxBeforeSourcingGuard = (
+    platform: PlatformId,
+    accountId: string
+  ): {
+    blocked: boolean
+    blockedResult?: CliExecutionResult<Record<string, unknown>>
+    warning?: string
+  } => {
+    const ambient = ambientInvokeToolOptions.getStore()
+    const sessionId = ambient?.sessionId ?? 'default'
+    if (roundProgressTracker.isInboxReconcileFresh(platform, accountId, sessionId)) {
+      return { blocked: false }
+    }
+    const ticketOrigin = ambient?.sessionId
+      ? (domainResolver?.inspectSessionTicketOrigin(ambient.sessionId) ?? null)
+      : null
+    const isScheduledTurn =
+      ambient?.isAutomatedTurn === true || ticketOrigin?.isScheduleOriginated === true
+    if (isScheduledTurn && enforceInboxFirstOnScheduledTurns) {
+      const msg =
+        '定时寻聘回合必须先完成收件与附件对账再进行新寻源或打招呼：请先调用一次 recruit_channel_inbox({ platform, mode: "reconcile" }) 清点待收附件与候选人回复。'
+      return {
+        blocked: true,
+        blockedResult: {
+          ok: false,
+          exitCode: 1,
+          category: 'business_error',
+          data: {
+            platform,
+            accountId,
+            code: 'INBOX_RECONCILE_REQUIRED_FIRST',
+            nextAction: `recruit_channel_inbox({ platform: "${platform}", mode: "reconcile" })`
+          },
+          errorCode: 'INBOX_RECONCILE_REQUIRED_FIRST',
+          errorMessage: msg,
+          rawStdout: '',
+          rawStderr: msg,
+          signal: {
+            exitCode: 1,
+            category: 'business_error',
+            kind: 'business_error',
+            isRiskBlocked: false,
+            isAuthLost: false,
+            retryable: true,
+            code: 'INBOX_RECONCILE_REQUIRED_FIRST',
+            chineseReason: msg
+          },
+          durationMs: 0
+        }
+      }
+    }
+    return {
+      blocked: false,
+      warning:
+        '提示：本轮尚未执行收件与附件对账，建议先调用 recruit_channel_inbox({ platform, mode: "reconcile" }) 避免漏看候选人回复。'
+    }
+  }
+
+  const enrichOutboundReserveIfTriggered = (
+    platform: PlatformId,
+    accountId: string,
+    result: CliExecutionResult<Record<string, unknown>>
+  ): CliExecutionResult<Record<string, unknown>> => {
+    if (
+      !result.ok &&
+      typeof result.errorCode === 'string' &&
+      /OUTBOUND_RESERVE_BUDGET_REACHED$/i.test(result.errorCode)
+    ) {
+      const invokeOpts = ambientInvokeToolOptions.getStore()
+      const roundProgress = roundProgressTracker.recordEvent(
+        platform,
+        accountId,
+        invokeOpts?.sessionId ?? 'default',
+        { kind: 'outbound_reserve_reached' }
+      )
+      return {
+        ...result,
+        data: {
+          ...(asPlainObject(result.data) ?? {}),
+          isBenignReservePause: true,
+          roundProgress,
+          progressBanner: roundProgress.progressBanner
+        }
+      }
+    }
+    return result
+  }
 
   const ALL_PLATFORMS_ORDER: readonly PlatformId[] = ['liepin', 'boss', 'zhilian', '51job']
 
@@ -3459,6 +3560,10 @@ export function createRecruitingToolRegistry(
         jobTitle: extractJobTitleHint(input.extraInput),
         isWriteAction: false
       })
+      const inboxGuard = evaluateInboxBeforeSourcingGuard(input.platform, resolved.accountId)
+      if (inboxGuard.blocked && inboxGuard.blockedResult) {
+        return formatAccountCliToolResult(inboxGuard.blockedResult, resolved)
+      }
       const displayLabel = resolved.accountName || resolved.label
       const activity = captureBatchStore?.beginSourcingActivity({
         platform: input.platform,
@@ -3543,13 +3648,17 @@ export function createRecruitingToolRegistry(
               data: {
                 ...compact,
                 roundProgress,
-                progressBanner: roundProgress.progressBanner
+                progressBanner: roundProgress.progressBanner,
+                ...(inboxGuard.warning ? { inboxGuardWarning: inboxGuard.warning } : {})
               }
             },
             resolved
           )
         }
-        return formatAccountCliToolResult(result, resolved)
+        return formatAccountCliToolResult(
+          enrichOutboundReserveIfTriggered(input.platform, resolved.accountId, result),
+          resolved
+        )
       } finally {
         activity?.finishIfEphemeral()
       }
@@ -3570,6 +3679,13 @@ export function createRecruitingToolRegistry(
         jobTitle: extractJobTitleHint(input.input),
         isWriteAction: false
       })
+      const inboxGuard =
+        input.schemaOnly === true
+          ? { blocked: false }
+          : evaluateInboxBeforeSourcingGuard(input.platform, resolved.accountId)
+      if (inboxGuard.blocked && inboxGuard.blockedResult) {
+        return formatAccountCliToolResult(inboxGuard.blockedResult, resolved)
+      }
       const displayLabel = resolved.accountName || resolved.label
       const activity =
         input.schemaOnly === true
@@ -3658,13 +3774,17 @@ export function createRecruitingToolRegistry(
               data: {
                 ...compact,
                 roundProgress,
-                progressBanner: roundProgress.progressBanner
+                progressBanner: roundProgress.progressBanner,
+                ...(inboxGuard.warning ? { inboxGuardWarning: inboxGuard.warning } : {})
               }
             },
             resolved
           )
         }
-        return formatAccountCliToolResult(result, resolved)
+        return formatAccountCliToolResult(
+          enrichOutboundReserveIfTriggered(input.platform, resolved.accountId, result),
+          resolved
+        )
       } finally {
         activity?.finishIfEphemeral()
       }
@@ -3946,13 +4066,31 @@ export function createRecruitingToolRegistry(
         readFirstNonEmptyString(input.input, ['candidateRef', 'securityId', 'resumeNumber']) ??
         null
 
-      // Item #306: Zero-HTTP pre-guard for attachments mode (blocks blind polling on un-greeted or unchanged chats)
+      // Item #306 + #404: Zero-HTTP pre-guard for attachments mode (with slot-scoped persisted + runtime Zhilian alias resolution)
       if (input.mode !== 'conversations' && input.force !== true) {
+        const extraAliases = await inboxReconcileStore
+          .getAliasesForSlot(input.platform, resolved.accountId)
+          .catch(() => new Map<string, string>())
+        if (
+          input.platform === 'zhilian' &&
+          typeof cliRunner.exportZhilianSlotAliases === 'function'
+        ) {
+          const slotRuntimeAliases =
+            typeof cliRunner.runWithAccountSlot === 'function'
+              ? await cliRunner.runWithAccountSlot(resolved.slot, async () =>
+                  cliRunner.exportZhilianSlotAliases()
+                )
+              : cliRunner.exportZhilianSlotAliases()
+          for (const [alias, uid] of slotRuntimeAliases.entries()) {
+            if (!extraAliases.has(alias)) extraAliases.set(alias, uid)
+          }
+        }
         const ledgerIndex = await inspectLocalCandidateLedger(
           input.platform,
           resolved.slot.workspaceDir,
           effectiveTalentPoolStore,
-          resolved.accountId
+          resolved.accountId,
+          extraAliases
         )
         const slotInbox = recentInboxActivityBySlot.get(resolved.slotKey)
         const slotChecked = lastAttachmentCheckedBySlot.get(resolved.slotKey)
@@ -4121,17 +4259,30 @@ export function createRecruitingToolRegistry(
         jobTitle: extractJobTitleHint(input.input)
       })
       try {
-        const { result } = await runForResolvedAccount(
+        const stateDir =
+          resolved.slot.stateRoot ??
+          (resolved.slot.sessionPath ? path.dirname(resolved.slot.sessionPath) : undefined)
+        const { result: reconcileOutcome } = await runForResolvedAccount(
           'recruit_channel_inbox',
           input as unknown as Record<string, unknown>,
           resolved,
           () =>
-            cliRunner.channelInbox(input.platform, {
+            runUnifiedInboxReconcile({
+              platform: input.platform,
+              accountId: resolved.accountId,
+              workspaceDir: resolved.slot.workspaceDir,
+              stateDir,
+              cliRunner,
+              talentPoolStore: effectiveTalentPoolStore,
+              reconcileStore: inboxReconcileStore,
+              mode: input.mode,
               tab: input.tab,
               tag: input.tag,
               tags: input.tags,
               customLabel: input.customLabel,
               jobId: input.jobId,
+              targetJobIds: input.targetJobIds,
+              includeBackstop: input.includeBackstop,
               contact: input.contact,
               contacts: input.contacts,
               messageTime: input.messageTime,
@@ -4141,14 +4292,15 @@ export function createRecruitingToolRegistry(
               resume: input.resume,
               incremental: input.incremental,
               full: input.full,
-              maxHydrate: input.maxHydrate,
-              stateDir:
-                resolved.slot.stateRoot ??
-                (resolved.slot.sessionPath ? path.dirname(resolved.slot.sessionPath) : undefined)
+              maxHydrate: input.maxHydrate
             })
         )
-        if (result.ok && result.data) {
-          const normalizedData = normalizePlatformCandidatePayload(input.platform, result.data)
+        const result = reconcileOutcome.cliResult
+        if (result.ok && reconcileOutcome.projected) {
+          const normalizedData = normalizePlatformCandidatePayload(
+            input.platform,
+            reconcileOutcome.projected
+          )
           captureBatchStore?.rememberSourcingChannelsFromPayload(
             input.platform,
             normalizedData,
@@ -4159,26 +4311,14 @@ export function createRecruitingToolRegistry(
               jobTitle: extractJobTitleHint(input.input)
             }
           )
-          const rawObj = asPlainObject(normalizedData) ?? {}
-          const ledgerIndex = await inspectLocalCandidateLedger(
-            input.platform,
-            resolved.slot.workspaceDir,
-            effectiveTalentPoolStore,
-            resolved.accountId
-          )
-          const compactInbox = await projectCompactInboxOutput({
-            platform: input.platform,
-            rawData: rawObj,
-            workspaceDir: resolved.slot.workspaceDir,
-            ledgerIndex
-          })
+          // Feed FULL un-truncated allItems into recentInboxActivityBySlot (Item #404 zero false NO_CONVERSATION_WITH_CANDIDATE)
           let slotInbox = recentInboxActivityBySlot.get(resolved.slotKey)
           if (!slotInbox) {
             slotInbox = new Map()
             recentInboxActivityBySlot.set(resolved.slotKey, slotInbox)
           }
           const observedAt = Date.now()
-          for (const item of compactInbox.items) {
+          for (const item of reconcileOutcome.allItems) {
             const meta = {
               unreadCount: item.unreadCount ?? 0,
               lastMsgTime: item.lastMsgTime,
@@ -4186,8 +4326,31 @@ export function createRecruitingToolRegistry(
             }
             if (item.uid) slotInbox.set(item.uid, meta)
             if (item.candidateRef) slotInbox.set(item.candidateRef, meta)
+            if (item.resumeNumber) slotInbox.set(item.resumeNumber, meta)
+            if (item.conversationId) slotInbox.set(item.conversationId, meta)
           }
-          return formatAccountCliToolResult({ ...result, data: compactInbox }, resolved)
+          const invokeOpts = ambientInvokeToolOptions.getStore()
+          const roundProgress = roundProgressTracker.recordEvent(
+            input.platform,
+            resolved.accountId,
+            invokeOpts?.sessionId ?? 'default',
+            {
+              kind: 'inbox_reconciled',
+              pendingAttachments: reconcileOutcome.pendingAttachmentsCount,
+              pendingReplies: reconcileOutcome.pendingRepliesCount
+            }
+          )
+          return formatAccountCliToolResult(
+            {
+              ...result,
+              data: {
+                ...reconcileOutcome.projected,
+                roundProgress,
+                progressBanner: roundProgress.progressBanner
+              }
+            },
+            resolved
+          )
         }
         return formatAccountCliToolResult(result, resolved)
       } finally {
@@ -4348,6 +4511,27 @@ export function createRecruitingToolRegistry(
             sessionId: input.sessionId
           })
       )
+      if (result.ok && result.data) {
+        const histTarget =
+          input.uid ??
+          readFirstNonEmptyString(input.input, ['uid', 'userId']) ??
+          input.candidateRef ??
+          readFirstNonEmptyString(input.input, ['candidateRef', 'resumeNumber'])
+        if (histTarget) {
+          const histSummary = analyzeHistoryMessagesForReconcile(
+            input.platform,
+            result.data,
+            resolved.accountId
+          )
+          await inboxReconcileStore
+            .recordHistoryInspection(input.platform, resolved.accountId, histTarget, {
+              ...histSummary,
+              candidateRef: histSummary.candidateRef ?? input.candidateRef,
+              sessionId: histSummary.sessionId ?? input.sessionId
+            })
+            .catch(() => undefined)
+        }
+      }
       return formatAccountCliToolResult(result, resolved)
     }
   }
@@ -4458,7 +4642,9 @@ export function createRecruitingToolRegistry(
               candidateRef: input.candidateRef,
               uid: input.uid,
               out: input.out,
-              execute: input.execute
+              execute: input.execute,
+              // Defer autoMarkRead until AFTER SHA-256 verification & InboxReconcileStore check
+              skipAutoMarkRead: true
             })
         )
 
@@ -4562,6 +4748,23 @@ export function createRecruitingToolRegistry(
                 filename: archivedRes.attachment.filename,
                 sha256: archivedRes.attachment.sha256,
                 verified: archivedRes.attachment.verified
+              }
+              if (archivedRes.attachment.verified) {
+                await inboxReconcileStore
+                  .markAttachmentVerified(
+                    input.platform,
+                    resolved.accountId,
+                    archivedRes.uid,
+                    archivedRes.attachment.sha256
+                  )
+                  .catch(() => undefined)
+                const dlInvokeOpts = ambientInvokeToolOptions.getStore()
+                roundProgressTracker.recordEvent(
+                  input.platform,
+                  resolved.accountId,
+                  dlInvokeOpts?.sessionId ?? 'default',
+                  { kind: 'attachment_downloaded' }
+                )
               }
 
               // Item #244 (All 4 platforms): Best-effort unlocked online-resume hydration after attachment archive;
@@ -4848,23 +5051,50 @@ export function createRecruitingToolRegistry(
             }
           }
 
+          let finalDownloadResult: CliExecutionResult<Record<string, unknown>> = result
+          const isRealExecute = input.execute !== false
+          if (
+            isRealExecute &&
+            workbenchArchived.archived &&
+            workbenchArchived.verified &&
+            typeof cliRunner.maybeAutoMarkReadAfterVerifiedAction === 'function'
+          ) {
+            const { result: marked } = await runForResolvedAccount(
+              'recruit_channel_download',
+              input as unknown as Record<string, unknown>,
+              resolved,
+              () =>
+                cliRunner.maybeAutoMarkReadAfterVerifiedAction(input.platform, result, {
+                  action: 'download',
+                  candidateRef: input.candidateRef,
+                  uid: workbenchArchived.uid ?? input.uid,
+                  input: rawInp,
+                  workspaceDir: resolved.slot.workspaceDir
+                })
+            )
+            finalDownloadResult = marked
+          }
+          const finalDataObj = asPlainObject(finalDownloadResult.data) ?? dataObj
           const enrichedData =
-            dataObj !== null
+            finalDataObj !== null
               ? {
-                  ...dataObj,
+                  ...finalDataObj,
                   workbenchArchived,
                   ...(onlineResumeHydration ? { onlineResumeHydration } : {}),
                   ...(onlineResumeExportHydration ? { onlineResumeExportHydration } : {}),
                   ...(autoPushResult ? { autoPushResult } : {})
                 }
               : {
-                  result: result.data,
+                  result: finalDownloadResult.data,
                   workbenchArchived,
                   ...(onlineResumeHydration ? { onlineResumeHydration } : {}),
                   ...(onlineResumeExportHydration ? { onlineResumeExportHydration } : {}),
                   ...(autoPushResult ? { autoPushResult } : {})
                 }
-          return formatAccountCliToolResult({ ...result, data: enrichedData }, resolved)
+          return formatAccountCliToolResult(
+            { ...finalDownloadResult, data: enrichedData },
+            resolved
+          )
         }
         return formatAccountCliToolResult(result, resolved)
       } finally {
@@ -5006,6 +5236,14 @@ export function createRecruitingToolRegistry(
             requestId: input.requestId
           })
       )
+      if (result.ok && input.execute === true) {
+        const accTarget = extractWriteCandidateHints(effectiveInput)[0]
+        if (accTarget) {
+          await inboxReconcileStore
+            .markAttachmentPendingDownload('boss', resolved.accountId, accTarget)
+            .catch(() => undefined)
+        }
+      }
       return formatAccountCliToolResult(result, resolved)
     }
   }
@@ -5053,6 +5291,30 @@ export function createRecruitingToolRegistry(
             requestId: input.requestId
           })
       )
+      if (result.ok && input.execute === true) {
+        const invokeOpts = ambientInvokeToolOptions.getStore()
+        roundProgressTracker.recordEvent(
+          input.platform,
+          resolved.accountId,
+          invokeOpts?.sessionId ?? 'default',
+          { kind: 'reply_handled' }
+        )
+        const sendTarget = extractWriteCandidateHints(effectiveInput)[0]
+        if (sendTarget) {
+          const existing = await inboxReconcileStore
+            .getThread(input.platform, resolved.accountId, sendTarget)
+            .catch(() => null)
+          if (
+            !existing ||
+            (existing.attachmentState !== 'pending_accept' &&
+              existing.attachmentState !== 'pending_download')
+          ) {
+            await inboxReconcileStore
+              .markHandled(input.platform, resolved.accountId, sendTarget)
+              .catch(() => undefined)
+          }
+        }
+      }
       return formatAccountCliToolResult(result, resolved)
     }
   }
@@ -5099,6 +5361,13 @@ export function createRecruitingToolRegistry(
       })
 
       // Guardrail C hard gate: when execute === true, EVERY target candidate MUST have a verified full online resume archived!
+      const greetInboxGuard =
+        input.execute === true
+          ? evaluateInboxBeforeSourcingGuard(input.platform, resolved.accountId)
+          : { blocked: false }
+      if (greetInboxGuard.blocked && greetInboxGuard.blockedResult) {
+        return formatAccountCliToolResult(greetInboxGuard.blockedResult, resolved)
+      }
       if (input.execute === true) {
         const errorCode = fullResumeRequiredErrorCode(input.platform)
         const greetTarget = extractPlatformGreetExecuteTarget('recruit_channel_greet', effectiveArgs)
@@ -5339,17 +5608,22 @@ export function createRecruitingToolRegistry(
                 ...baseObj,
                 ...(includeGreetAutoPush ? { autoPushResult: greetAutoPushResult } : {}),
                 roundProgress,
-                progressBanner: roundProgress.progressBanner
+                progressBanner: roundProgress.progressBanner,
+                ...(greetInboxGuard.warning ? { inboxGuardWarning: greetInboxGuard.warning } : {})
               }
             : {
                 result: result.data,
                 ...(includeGreetAutoPush ? { autoPushResult: greetAutoPushResult } : {}),
                 roundProgress,
-                progressBanner: roundProgress.progressBanner
+                progressBanner: roundProgress.progressBanner,
+                ...(greetInboxGuard.warning ? { inboxGuardWarning: greetInboxGuard.warning } : {})
               }
         return formatAccountCliToolResult({ ...result, data: enrichedGreetData }, resolved)
       }
-      return formatAccountCliToolResult(result, resolved)
+      return formatAccountCliToolResult(
+        enrichOutboundReserveIfTriggered(input.platform, resolved.accountId, result),
+        resolved
+      )
       } finally {
         activity?.finishIfEphemeral()
       }
@@ -5386,6 +5660,14 @@ export function createRecruitingToolRegistry(
             requestId: input.requestId
           })
       )
+      if (result.ok && input.execute === true) {
+        const mrTarget = extractWriteCandidateHints(effectiveInput)[0]
+        if (mrTarget) {
+          await inboxReconcileStore
+            .markHandled(input.platform, resolved.accountId, mrTarget)
+            .catch(() => undefined)
+        }
+      }
       return formatAccountCliToolResult(result, resolved)
     }
   }

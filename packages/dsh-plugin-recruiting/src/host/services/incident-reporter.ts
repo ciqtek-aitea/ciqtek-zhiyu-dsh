@@ -242,10 +242,14 @@ export const EXPECTED_BUSINESS_SKIP_CODES: ReadonlySet<string> = new Set([
   'CANDIDATE_RESUME_OFFER_REQUIRES_ACCEPT',
   'BOSS_ONLY_OPERATION',
 
-  // --- Zhilian protective cooldowns (Item #332) ---
+  // --- Zhilian protective cooldowns (Item #332) & Outbound Reserve (Item #404) ---
   'ZHILIAN_SAFETY_BUDGET_REACHED',
   'ZHILIAN_TRANSPORT_COOLDOWN',
   'ZHILIAN_ERROR_CIRCUIT_OPEN',
+  'OUTBOUND_RESERVE_BUDGET_REACHED',
+  'ZHILIAN_OUTBOUND_RESERVE_BUDGET_REACHED',
+  'LIEPIN_OUTBOUND_RESERVE_BUDGET_REACHED',
+  'INBOX_RECONCILE_REQUIRED_FIRST',
 
   // --- Liepin (packages/liepin) ---
   'LIEPIN_PAID_GATE',
@@ -836,7 +840,18 @@ export function isBenignNonFaultError(
     return true
   }
   if (normCode === 'STALE_PACING_LOCK_AUTO_RECLAIMABLE') return true
-  if (normCode && /(?:_SAFETY_BUDGET_REACHED|_TRANSPORT_COOLDOWN|_ERROR_CIRCUIT_OPEN)$/i.test(normCode)) {
+  if (
+    normCode === 'OUTBOUND_RESERVE_BUDGET_REACHED' ||
+    normCode === 'INBOX_RECONCILE_REQUIRED_FIRST'
+  ) {
+    return true
+  }
+  if (
+    normCode &&
+    /(?:_SAFETY_BUDGET_REACHED|_OUTBOUND_RESERVE_BUDGET_REACHED|_TRANSPORT_COOLDOWN|_ERROR_CIRCUIT_OPEN)$/i.test(
+      normCode
+    )
+  ) {
     return true
   }
 

@@ -159,12 +159,13 @@ description: 智联招聘（zhilian）27 原生工具与 recruit-zhilian CLI 精
   - 常用 `tab`：`"全部"` | `"新招呼"` | `"我发起对方未回复"` | `"沟通中"`
   - 跨维度聊天检索：`action: "search"`, `keyword: "..."`, `dimension: "ALL" | "MESSAGE" | "USER_NAME" | "JOB" | "RESUME_COMPANY"`
   - 新招呼快筛：`action: "quick-greetings"`, `jobId`, `days: 7`
-  - 未读快捷入口：`recruit_channel_inbox({ platform: "zhilian", jobId })`
+  - 统一收件对账首选入口（每轮必做首步）：`recruit_channel_inbox({ platform: "zhilian", mode: "reconcile" })`（1 次全账号未读混排快扫 + 每小时 1 次全量页1防清红点 + 72h 账本兜底 + 跨岗附件放入 `otherJobPendingAttachments[]`；对非目标在招岗待收附件优先下载入校准台并 1 行告知 HR，严禁自动推知遇）
 - **读聊天记录**：`recruit_channel_history({ platform: "zhilian", uid: "<userId>" })`
 - **查并下载本人附件原件**：
   1. 先从 `history` 中的 `type 177` 附件消息拿到 **`attachmentIdText`**（务必用字符串 `attachmentIdText`，不要用丢失精度的 64 位数字 `attachmentId`！）、消息内自带的 `resumeNumber` 与 `language`（通常 `1`），再调 `recruit_channel_attachments({ platform: "zhilian", jobId: "<jobNumber>", candidateRef: "<消息内 resumeNumber>", input: { language: 1, attachmentIdText: "<attachmentIdText>" } })`（插件会自动落盘未脱敏 `sourceEvidence` 证据文件）。
   2. 接着调用 `recruit_channel_download({ platform: "zhilian", uid: "<userId>", input: { attachmentIdText: "<attachmentIdText>", sourceEvidence: "<上步返回的 sourceEvidence>" } })` → 自动下载校验 SHA-256 并归档至校准台，解锁知遇推送门禁。
-- **默认自动标已读**：只要对单人会话成功执行 `history` / `attachments` / `download` / `request_attachment` / `send`，CLI 封装层默认自动调用 `communication mark-read --execute` 置为已读（若 `send`/`request-attachment` 已内置确认 `markReadConfirmed: true` 则直接复用不重复发请求；无需用户提醒）。
+- **安全自动标已读护栏**：只读 `history` / `attachments` 永不提前清未读红点；仅在 `download` 成功校验 SHA-256 归档且会话无其他未下载附件或未答复提问、纯文本 `send` 无未下载 `type 177` 附件、或专员终态结单显式调用 `recruit_channel_mark_read` 时才清平台红点。
+- **外发预留水位线（`OUTBOUND_RESERVE_BUDGET_REACHED`）**：1 小时达 `130/150` 或 10 分钟达 `32/40` 时自动暂停新寻源/打招呼（非风控、本轮体面收尾），预留最后 `20 req/h` 给收件对账与附件下载。
 
 ### 5. 沟通写入（仅当明确授权触达时执行）
 - **前置硬门禁 & 防引流铁律**：必须已读完并归档该候选人的完整在线简历全文，否则禁止 `recruit_channel_greet`；**严禁在任何自动打招呼或发消息中引导候选人加微信/留微信号/vx/wx、留电话/手机号/电话联系、或用 WPS/转成 Word**（违者 0 网络硬拒 `OFF_PLATFORM_SOLICITATION_BLOCKED`，仅允许纯站内合规话术及原生「索要附件简历」）；首聊打招呼语严格控制在 **35–60 字（代码硬上限 75 字）**，1~2 句自然口语（点出 1 个最核心匹配亮点 + 礼貌邀聊/索要简历附件），严禁堆砌公司长介绍或长段落导致候选人端截断省略号；若触发 `GREETING_TOO_LONG` 直接精简重写为完整句子，严禁生硬截断；沟通跟进 `recruit_channel_send` 推荐 **80 字以内（代码硬上限 140 字）**，超限 0 网络返回 `MESSAGE_TOO_LONG`，必须精简重写为 1~2 句自然站内口语。
@@ -182,7 +183,7 @@ description: 智联招聘（zhilian）27 原生工具与 recruit-zhilian CLI 精
 - **高效率零浪费与引擎进度条铁律**：
   - `recruit_channel_search` / `recommend` / `inbox` 已内建紧凑预去重卡片投影（直接内联 `freshCards`/`items` 与 `ledgerStatus`，严禁调用 `bash python3` 拆文件解析）；
   - **严禁对尚未打招呼/未建会话的陌生人调用 `recruit_channel_attachments`**（宿主机已内置零网络预检拦截，未建聊或 25 分钟内无新来信将自动 0ms 跳过，仅必要人工复核传 `force: true`）；
-  - `recruit_channel_inbox` 默认增量扫描（有 24 小时基线时自动传 `--incremental`，需全量扫描显式传 `full: true`）；`recruit_channel_whoami` 自动 120 秒内零耗时复用已核身份（需强制重验传 `forceFresh: true`），每轮最多调 1 次；
+  - `recruit_channel_inbox` 默认 `mode: "reconcile"` 统一对账（定时回合须先对账再寻源，否则触发 `INBOX_RECONCILE_REQUIRED_FIRST` 软门禁；需传统全量扫描显式传 `mode: "full"`）；`recruit_channel_whoami` 自动 120 秒内零耗时复用已核身份（需强制重验传 `forceFresh: true`），每轮最多调 1 次；
   - 严格跟随工具返回的 `roundProgress` 与 `[本轮进度]` / `[本轮达标]` 提示条推进，未达标时继续翻页、换单一短词或串行切岗（保持全国不限 + 三通道互补，严禁在单城高重叠切片空转），直到达成目标打招呼数、20 分钟预算或词池硬见底后再汇报。
 - **`UNKNOWN_INPUT_FIELD` / `UNSUPPORTED_FILTER_FIELD`**：立刻调用 `recruit_channel_search({ platform: "zhilian", schemaOnly: true })` 对照白名单修正，严禁继续盲试。
 - **退出码 4（写入结果未知）**：绝不换 `requestId` 重发，立刻上报总控待只读对账。

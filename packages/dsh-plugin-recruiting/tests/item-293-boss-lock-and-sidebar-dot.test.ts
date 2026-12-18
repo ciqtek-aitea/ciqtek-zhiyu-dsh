@@ -374,9 +374,9 @@ describe('Item #293 P1: BOSS & Zhilian autoMarkRead pacing-progress timeout ceil
       executor
     })
 
-    await runner.channelHistory('boss', { uid: 'boss_u1' })
-    await runner.channelHistory('zhilian', { uid: 'zl_u1' })
-    await runner.channelHistory('liepin', { candidateRef: 'lp_u1' })
+    await runner.channelDownload('boss', { uid: 'boss_u1', execute: true })
+    await runner.channelDownload('zhilian', { uid: 'zl_u1', execute: true })
+    await runner.channelDownload('liepin', { candidateRef: 'lp_u1', execute: true })
     await runner.runChannelCommand('boss', ['mark-read', '--execute'], {
       timeoutMs: DEFAULT_AUTO_MARK_READ_TIMEOUT_MS,
       isAutoMarkRead: true,

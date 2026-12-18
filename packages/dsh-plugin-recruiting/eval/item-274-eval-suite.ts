@@ -134,16 +134,16 @@ export async function runItem274GoldenEvalSuite(): Promise<Item274EvalSuiteRepor
           })
         })
         for (const uid of ['e1', 'e2', 'e3']) {
-          const res = await runner.channelHistory('boss', { uid })
-          assert(res.ok === true, 'primary history must succeed despite mark-read failure')
+          const res = await runner.channelDownload('boss', { uid, execute: true })
+          assert(res.ok === true, 'primary download must succeed despite mark-read failure')
         }
         assert(timeouts.length === 3, `expected 3 mark-read attempts, got ${timeouts.length}`)
         assert(
           timeouts.every((t) => t === DEFAULT_AUTO_MARK_READ_TIMEOUT_MS),
           `expected 25000ms timeout cap, got ${timeouts.join(',')}`
         )
-        const pausedRes = await runner.channelHistory('boss', { uid: 'e4' })
-        assert(pausedRes.ok === true, '4th primary history must succeed under backoff')
+        const pausedRes = await runner.channelDownload('boss', { uid: 'e4', execute: true })
+        assert(pausedRes.ok === true, '4th primary download must succeed under backoff')
         assert(
           (pausedRes.data?.autoMarkRead as AutoMarkReadOutcome).skippedReason === 'backoff_paused',
           '4th autoMarkRead must be backoff_paused'
