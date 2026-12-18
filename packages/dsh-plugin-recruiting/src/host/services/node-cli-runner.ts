@@ -36,6 +36,7 @@ import { sniffAttachmentFormatFromFile } from './talent-pool-store.js'
 import {
   archiveLockFileToResolved,
   autoHealZeroSideEffectSlotLocks,
+  autoHealZhilianFreeGreetFalseAlarmStop,
   defaultIsPidAlive,
   inspectSlotLocksAndIntents,
   isWriteLockErrorCode,
@@ -10899,6 +10900,14 @@ export class NodeCliRunner {
         await this.beforeExecuteSlotHook(platform, slotKey, cliSubcommand)
       }
       const targetWorkspace = this.resolveEffectiveWorkspaceDir(platform, options.workspaceDir)
+      if (platform === 'zhilian' && !isClearHoldCommand) {
+        const platformStateDir = this.resolvePlatformStateDir('zhilian')
+        await autoHealZhilianFreeGreetFalseAlarmStop(platformStateDir, {
+          platform: 'zhilian',
+          workspaceDir: targetWorkspace,
+          now: this.now
+        }).catch(() => undefined)
+      }
       await this.ensureHumanLikeActionPacing(platform, targetWorkspace)
       const cliEntry = await this.resolveCliEntryPath(platform)
 

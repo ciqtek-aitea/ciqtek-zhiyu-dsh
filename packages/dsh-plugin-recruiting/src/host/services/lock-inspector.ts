@@ -2967,6 +2967,493 @@ async function settleBossPreSubmissionReceiptOffline(
   }
 }
 
+export const ZHILIAN_COMMUNICATION_SCENES = Object.freeze([
+  'talent',
+  'chat',
+  'registrationShareReward',
+  'freeTalentWhite',
+  'freelyChat',
+  'aiProxyChat',
+  'searchChat'
+] as const)
+
+const ZHILIAN_COMMUNICATION_SCENE_SET: ReadonlySet<string> = new Set(ZHILIAN_COMMUNICATION_SCENES)
+
+export const ZHILIAN_FREE_GREET_FALSE_ALARM_SOURCE = 'communication-budget-reconciliation' as const
+export const ZHILIAN_FREE_GREET_FALSE_ALARM_CODE =
+  'COMMUNICATION_CONSUMPTION_REQUIRES_REVIEW' as const
+
+const SAFE_ZHILIAN_REQUEST_ID_SEGMENT_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/
+const MAX_STOP_OR_INTENT_JSON_BYTES = 512 * 1024
+const MAX_RECEIPT_JSON_BYTES = 4 * 1024 * 1024
+
+export interface AutoHealZhilianFreeGreetStopResult {
+  healed: boolean
+  archivedPath: string | null
+  stopFilePath: string
+  requestId: string | null
+  accountId: string | null
+  reason: string
+}
+
+function asPlainObject(value: unknown): Record<string, unknown> | null {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return null
+  return value as Record<string, unknown>
+}
+
+async function readBoundedNonSymlinkJsonObject(
+  filePath: string,
+  maxBytes: number
+): Promise<Record<string, unknown> | null> {
+  try {
+    const stat = await fs.lstat(filePath)
+    if (stat.isSymbolicLink() || !stat.isFile() || stat.size <= 0 || stat.size > maxBytes) {
+      return null
+    }
+    const raw = await fs.readFile(filePath, 'utf8')
+    return asPlainObject(JSON.parse(raw) as unknown)
+  } catch {
+    return null
+  }
+}
+
+async function resolveSafeContainedReceiptFile(
+  candidatePath: string,
+  allowedRoots: ReadonlyArray<{ raw: string; real: string }>,
+  maxBytes: number
+): Promise<string | null> {
+  if (!candidatePath || candidatePath.includes('\0')) return null
+  const resolvedCandidate = path.resolve(candidatePath)
+  for (const root of allowedRoots) {
+    let rel: string | null = null
+    for (const base of [root.real, root.raw]) {
+      const r = path.relative(base, resolvedCandidate)
+      if (r && !r.startsWith('..') && !path.isAbsolute(r)) {
+        rel = r
+        break
+      }
+    }
+    if (!rel) continue
+
+    const segments = rel.split(path.sep).filter(Boolean)
+    if (segments.length === 0) continue
+
+    let cursor = root.real
+    let invalid = false
+    for (let i = 0; i < segments.length; i += 1) {
+      const seg = segments[i]!
+      if (seg === '.' || seg === '..') {
+        invalid = true
+        break
+      }
+      cursor = path.join(cursor, seg)
+      let segStat: fsSync.Stats
+      try {
+        segStat = await fs.lstat(cursor)
+      } catch {
+        invalid = true
+        break
+      }
+      if (segStat.isSymbolicLink()) {
+        invalid = true
+        break
+      }
+      const isLeaf = i === segments.length - 1
+      if (isLeaf) {
+        if (!segStat.isFile() || segStat.size <= 0 || segStat.size > maxBytes) {
+          invalid = true
+          break
+        }
+      } else if (!segStat.isDirectory()) {
+        invalid = true
+        break
+      }
+    }
+    if (invalid) continue
+
+    try {
+      const finalReal = await fs.realpath(cursor)
+      const finalRel = path.relative(root.real, finalReal)
+      if (finalRel && !finalRel.startsWith('..') && !path.isAbsolute(finalRel)) {
+        return finalReal
+      }
+    } catch {
+      return null
+    }
+  }
+  return null
+}
+
+function buildZhilianCommunicationSceneMap(
+  rawQuota: unknown
+): Map<string, { total: number; used: number; unused: number }> | null {
+  if (!Array.isArray(rawQuota)) return null
+  const map = new Map<string, { total: number; used: number; unused: number }>()
+  for (const rawItem of rawQuota) {
+    const item = asPlainObject(rawItem)
+    if (!item || typeof item.scene !== 'string') continue
+    if (!ZHILIAN_COMMUNICATION_SCENE_SET.has(item.scene)) continue
+    // Reject duplicate entries for the same communication scene
+    if (map.has(item.scene)) return null
+    const { total, used, unused } = item
+    if (
+      typeof total !== 'number' ||
+      typeof used !== 'number' ||
+      typeof unused !== 'number' ||
+      !Number.isFinite(total) ||
+      !Number.isFinite(used) ||
+      !Number.isFinite(unused) ||
+      total < 0 ||
+      used < 0 ||
+      unused < 0 ||
+      total - used !== unused
+    ) {
+      return null
+    }
+    map.set(item.scene, { total, used, unused })
+  }
+  return map.size === ZHILIAN_COMMUNICATION_SCENES.length ? map : null
+}
+
+function extractZhilianCoinBalance(rawAssets: unknown): number | null {
+  const assets = asPlainObject(rawAssets)
+  const response = asPlainObject(assets?.response)
+  const data = asPlainObject(response?.data)
+  if (!Array.isArray(data?.list)) return null
+
+  const balances: number[] = []
+  for (const rawGroup of data.list) {
+    const group = asPlainObject(rawGroup)
+    if (!group || !Array.isArray(group.list)) continue
+    for (const rawItem of group.list) {
+      const item = asPlainObject(rawItem)
+      if (!item || item.assetName !== '智联币') continue
+      if (
+        typeof item.balance !== 'number' ||
+        !Number.isFinite(item.balance) ||
+        item.balance < 0
+      ) {
+        return null
+      }
+      balances.push(item.balance)
+    }
+  }
+  if (balances.length === 0) return null
+  const first = balances[0]!
+  if (balances.some((b) => b !== first)) return null
+  return first
+}
+
+/**
+ * Item #397 Track 2 — Layer-1 Zero-Side-Effect Silent Auto-Heal for Proven Zhilian Official
+ * Free-Greet False-Alarm `platform-stop.json` (`source: "communication-budget-reconciliation"`,
+ * `code: "COMMUNICATION_CONSUMPTION_REQUIRES_REVIEW"`).
+ *
+ * Strictly 0 network calls, purely local disk proof verification. Fail-closed on ANY missing,
+ * malformed, symlink, path-traversal, non-free, coin-drop, quota-delta, or mismatched artifact.
+ * NEVER touches real risk/captcha/401/session-invalid stops or Liepin/51job `state.hold`.
+ */
+export async function autoHealZhilianFreeGreetFalseAlarmStop(
+  slotDir: string,
+  options: {
+    platform: PlatformId
+    workspaceDir?: string | null
+    expectedUserId?: string | null
+    allowedReceiptRoots?: ReadonlyArray<string | null | undefined>
+    now?: () => number
+  }
+): Promise<AutoHealZhilianFreeGreetStopResult> {
+  const resolvedSlotDir = path.resolve(expandHomeDirLocal(slotDir))
+  const stopFilePath = path.join(resolvedSlotDir, 'platform-stop.json')
+  const fail = (
+    reason: string,
+    requestId: string | null = null,
+    accountId: string | null = null
+  ): AutoHealZhilianFreeGreetStopResult => ({
+    healed: false,
+    archivedPath: null,
+    stopFilePath,
+    requestId,
+    accountId,
+    reason
+  })
+
+  if (options.platform !== 'zhilian') {
+    return fail('NON_ZHILIAN_PLATFORM')
+  }
+
+  let slotDirStat: fsSync.Stats
+  let realSlotDir: string
+  try {
+    slotDirStat = await fs.lstat(resolvedSlotDir)
+    if (slotDirStat.isSymbolicLink() || !slotDirStat.isDirectory()) {
+      return fail('SLOT_DIR_INVALID_OR_SYMLINK')
+    }
+    realSlotDir = await fs.realpath(resolvedSlotDir)
+  } catch {
+    return fail('SLOT_DIR_ABSENT')
+  }
+
+  // 1) Inspect platform-stop.json (must be regular file, not symlink, exact false-alarm signature)
+  let stopStat: fsSync.Stats
+  try {
+    stopStat = await fs.lstat(stopFilePath)
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException)?.code === 'ENOENT') {
+      return fail('STOP_FILE_ABSENT')
+    }
+    return fail('STOP_FILE_UNREADABLE')
+  }
+  if (
+    stopStat.isSymbolicLink() ||
+    !stopStat.isFile() ||
+    stopStat.size <= 0 ||
+    stopStat.size > MAX_STOP_OR_INTENT_JSON_BYTES
+  ) {
+    return fail('STOP_FILE_INVALID_OR_SYMLINK')
+  }
+
+  const stopObj = await readBoundedNonSymlinkJsonObject(stopFilePath, MAX_STOP_OR_INTENT_JSON_BYTES)
+  if (!stopObj) {
+    return fail('STOP_FILE_MALFORMED')
+  }
+
+  if (
+    stopObj.source !== ZHILIAN_FREE_GREET_FALSE_ALARM_SOURCE ||
+    stopObj.code !== ZHILIAN_FREE_GREET_FALSE_ALARM_CODE
+  ) {
+    return fail('STOP_SIGNATURE_MISMATCH')
+  }
+
+  const stopRequestId = typeof stopObj.requestId === 'string' ? stopObj.requestId : ''
+  if (
+    !stopRequestId ||
+    stopRequestId.includes('..') ||
+    !SAFE_ZHILIAN_REQUEST_ID_SEGMENT_RE.test(stopRequestId)
+  ) {
+    return fail('STOP_REQUEST_ID_INVALID')
+  }
+
+  const stopAccountId = normalizeExpectedUserId(stopObj.accountId)
+  if (!stopAccountId) {
+    return fail('STOP_ACCOUNT_ID_INVALID', stopRequestId)
+  }
+
+  // 2) Inspect local intent file <opDir>/requests/<requestId>.json (regular file, not symlink)
+  const requestsDir = path.join(realSlotDir, 'requests')
+  try {
+    const reqDirStat = await fs.lstat(requestsDir)
+    if (reqDirStat.isSymbolicLink() || !reqDirStat.isDirectory()) {
+      return fail('REQUESTS_DIR_INVALID_OR_SYMLINK', stopRequestId, stopAccountId)
+    }
+  } catch {
+    return fail('REQUESTS_DIR_ABSENT', stopRequestId, stopAccountId)
+  }
+
+  const intentPath = path.join(requestsDir, `${stopRequestId}.json`)
+  if (path.dirname(path.resolve(intentPath)) !== path.resolve(requestsDir)) {
+    return fail('INTENT_PATH_TRAVERSAL_REJECTED', stopRequestId, stopAccountId)
+  }
+  const intentObj = await readBoundedNonSymlinkJsonObject(intentPath, MAX_STOP_OR_INTENT_JSON_BYTES)
+  if (!intentObj) {
+    return fail('INTENT_MISSING_OR_INVALID', stopRequestId, stopAccountId)
+  }
+
+  if (intentObj.status !== 'confirmed' || intentObj.action !== 'greet') {
+    return fail('INTENT_STATUS_OR_ACTION_MISMATCH', stopRequestId, stopAccountId)
+  }
+  const intentAccountId = normalizeExpectedUserId(intentObj.accountId)
+  if (!intentAccountId || intentAccountId !== stopAccountId) {
+    return fail('INTENT_ACCOUNT_ID_MISMATCH', stopRequestId, stopAccountId)
+  }
+  if (intentObj.requestId !== undefined && intentObj.requestId !== stopRequestId) {
+    return fail('INTENT_REQUEST_ID_MISMATCH', stopRequestId, stopAccountId)
+  }
+  const rawResultPath = typeof intentObj.result === 'string' ? intentObj.result.trim() : ''
+  if (!rawResultPath || rawResultPath.includes('\0')) {
+    return fail('INTENT_RESULT_PATH_MISSING', stopRequestId, stopAccountId)
+  }
+
+  // 3) Validate receipt file stays under host workspace / safe local state root (no symlinks)
+  const allowedRoots: Array<{ raw: string; real: string }> = [
+    { raw: resolvedSlotDir, real: realSlotDir }
+  ]
+  const seenRealRoots = new Set<string>([realSlotDir])
+  const candidateRoots = [options.workspaceDir, ...(options.allowedReceiptRoots ?? [])]
+  for (const rawRoot of candidateRoots) {
+    if (typeof rawRoot !== 'string' || !rawRoot.trim()) continue
+    const resolvedRoot = path.resolve(expandHomeDirLocal(rawRoot.trim()))
+    try {
+      const st = await fs.lstat(resolvedRoot)
+      if (st.isSymbolicLink() || !st.isDirectory()) continue
+      const realRoot = await fs.realpath(resolvedRoot)
+      if (seenRealRoots.has(realRoot)) continue
+      seenRealRoots.add(realRoot)
+      allowedRoots.push({ raw: resolvedRoot, real: realRoot })
+    } catch {
+      // Ignore absent optional roots
+    }
+  }
+
+  const expandedResultPath = expandHomeDirLocal(rawResultPath)
+  const candidateReceiptPath = path.isAbsolute(expandedResultPath)
+    ? path.resolve(expandedResultPath)
+    : path.resolve(
+        options.workspaceDir?.trim()
+          ? path.resolve(expandHomeDirLocal(options.workspaceDir.trim()))
+          : resolvedSlotDir,
+        expandedResultPath
+      )
+
+  const safeReceiptPath = await resolveSafeContainedReceiptFile(
+    candidateReceiptPath,
+    allowedRoots,
+    MAX_RECEIPT_JSON_BYTES
+  )
+  if (!safeReceiptPath) {
+    return fail('RECEIPT_OUTSIDE_ALLOWED_ROOT_OR_SYMLINK', stopRequestId, stopAccountId)
+  }
+
+  const receiptObj = await readBoundedNonSymlinkJsonObject(safeReceiptPath, MAX_RECEIPT_JSON_BYTES)
+  if (!receiptObj) {
+    return fail('RECEIPT_MALFORMED_OR_UNREADABLE', stopRequestId, stopAccountId)
+  }
+
+  // Proof (a): action, effectConfirmed, outcome, requestId
+  if (
+    receiptObj.action !== 'greet' ||
+    receiptObj.effectConfirmed !== true ||
+    receiptObj.outcome !== 'confirmed' ||
+    receiptObj.requestId !== stopRequestId
+  ) {
+    return fail('RECEIPT_PROOF_A_FAILED', stopRequestId, stopAccountId)
+  }
+  if (receiptObj.accountId !== undefined) {
+    const receiptAccountId = normalizeExpectedUserId(receiptObj.accountId)
+    if (!receiptAccountId || receiptAccountId !== stopAccountId) {
+      return fail('RECEIPT_ACCOUNT_ID_MISMATCH', stopRequestId, stopAccountId)
+    }
+  }
+
+  // Proof (b): zero cash purchase & zero checkout fallback
+  if (
+    receiptObj.cashPurchaseExecuted !== false ||
+    receiptObj.checkoutFallbackExecuted !== false
+  ) {
+    return fail('RECEIPT_PROOF_B_FAILED', stopRequestId, stopAccountId)
+  }
+
+  // Proof (c): HTTP/business code 200 and official paymentInfo.free === true
+  const writeResponse = asPlainObject(receiptObj.writeResponse)
+  const innerResponse = asPlainObject(writeResponse?.response)
+  const innerData = asPlainObject(innerResponse?.data)
+  const paymentInfo = asPlainObject(innerData?.paymentInfo)
+  if (innerResponse?.code !== 200 || paymentInfo?.free !== true) {
+    return fail('RECEIPT_PROOF_C_FAILED', stopRequestId, stopAccountId)
+  }
+
+  // Proof (d): all 7 communication scenes present in before & after, finite, total-used===unused, spent===0
+  const beforeScenes = buildZhilianCommunicationSceneMap(receiptObj.quotaBefore)
+  const afterScenes = buildZhilianCommunicationSceneMap(receiptObj.quotaAfter)
+  if (!beforeScenes || !afterScenes) {
+    return fail('RECEIPT_PROOF_D_SCENES_INCOMPLETE', stopRequestId, stopAccountId)
+  }
+  for (const scene of ZHILIAN_COMMUNICATION_SCENES) {
+    const before = beforeScenes.get(scene)!
+    const after = afterScenes.get(scene)!
+    if (
+      after.total !== before.total ||
+      after.used !== before.used ||
+      after.unused !== before.unused
+    ) {
+      return fail('RECEIPT_PROOF_D_QUOTA_CHANGED', stopRequestId, stopAccountId)
+    }
+  }
+
+  // Proof (e): 智联币 balance exists in both assetsBefore and assetsAfter, finite, strictly unchanged (0 coin spent)
+  const coinBefore = extractZhilianCoinBalance(receiptObj.assetsBefore)
+  const coinAfter = extractZhilianCoinBalance(receiptObj.assetsAfter)
+  if (coinBefore === null || coinAfter === null || coinBefore !== coinAfter) {
+    return fail('RECEIPT_PROOF_E_COIN_MISMATCH', stopRequestId, stopAccountId)
+  }
+
+  // Proof (f): receipt budgetStop matches COMMUNICATION_CONSUMPTION_REQUIRES_REVIEW
+  if (receiptObj.budgetStop !== ZHILIAN_FREE_GREET_FALSE_ALARM_CODE) {
+    return fail('RECEIPT_PROOF_F_FAILED', stopRequestId, stopAccountId)
+  }
+
+  // TOCTOU re-verify platform-stop.json right before archiving & unlinking
+  const recheckedStop = await readBoundedNonSymlinkJsonObject(
+    stopFilePath,
+    MAX_STOP_OR_INTENT_JSON_BYTES
+  )
+  if (
+    !recheckedStop ||
+    recheckedStop.source !== ZHILIAN_FREE_GREET_FALSE_ALARM_SOURCE ||
+    recheckedStop.code !== ZHILIAN_FREE_GREET_FALSE_ALARM_CODE ||
+    recheckedStop.requestId !== stopRequestId ||
+    normalizeExpectedUserId(recheckedStop.accountId) !== stopAccountId
+  ) {
+    return fail('STOP_FILE_CHANGED_CONCURRENTLY', stopRequestId, stopAccountId)
+  }
+
+  // Archive atomically to <opDir>/resolved-stops/platform-stop-<stamp>-auto-heal-free-greet.json (0600)
+  const archiveDir = path.join(realSlotDir, 'resolved-stops')
+  try {
+    const existingArchiveStat = await fs.lstat(archiveDir)
+    if (existingArchiveStat.isSymbolicLink() || !existingArchiveStat.isDirectory()) {
+      return fail('ARCHIVE_DIR_INVALID_OR_SYMLINK', stopRequestId, stopAccountId)
+    }
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException)?.code !== 'ENOENT') {
+      return fail('ARCHIVE_DIR_UNREADABLE', stopRequestId, stopAccountId)
+    }
+    await fs.mkdir(archiveDir, { recursive: true, mode: 0o700 })
+  }
+  await fs.chmod(archiveDir, 0o700).catch(() => undefined)
+
+  const nowIso = new Date((options.now ?? Date.now)()).toISOString()
+  const stamp = nowIso.replace(/[:.]/g, '-')
+  const archivedPath = path.join(archiveDir, `platform-stop-${stamp}-auto-heal-free-greet.json`)
+
+  await atomicWritePrivateJson(archivedPath, {
+    ...recheckedStop,
+    archivedAt: nowIso,
+    archivedBy: 'auto-heal-free-greet',
+    archiveReason:
+      'Layer-1 silent auto-heal: verified Zhilian official free greet (paymentInfo.free=true, quota delta=0, coin delta=0) against local intent and receipt',
+    autoHealProof: {
+      requestId: stopRequestId,
+      accountId: stopAccountId,
+      receiptFileName: path.basename(safeReceiptPath),
+      coinBefore,
+      coinAfter,
+      totalCommunicationSpent: 0,
+      paymentFree: true
+    }
+  })
+  await fs.chmod(archivedPath, 0o600).catch(() => undefined)
+
+  try {
+    await fs.unlink(stopFilePath)
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException)?.code === 'ENOENT') {
+      await fs.unlink(archivedPath).catch(() => undefined)
+      return fail('STOP_FILE_ALREADY_REMOVED', stopRequestId, stopAccountId)
+    }
+    throw err
+  }
+
+  return {
+    healed: true,
+    archivedPath,
+    stopFilePath,
+    requestId: stopRequestId,
+    accountId: stopAccountId,
+    reason: 'AUTO_HEALED_ZHILIAN_FREE_GREET_FALSE_ALARM'
+  }
+}
+
 export interface AutoHealSlotLocksResult {
   healedCount: number
   healedLocks: Array<{
@@ -2980,6 +3467,7 @@ export interface AutoHealSlotLocksResult {
   }>
   settledIntents: string[]
   skippedDueToRiskHold: boolean
+  healedFalseAlarmStop?: AutoHealZhilianFreeGreetStopResult | null
   inspection: SlotLockInspectionResult
 }
 
@@ -3024,6 +3512,19 @@ export async function autoHealZeroSideEffectSlotLocks(
     staleLockThresholdMs: options.staleLockThresholdMs
   })
 
+  // Item #397 Layer 1: Strictly proof-gated silent auto-heal for proven Zhilian official free-greet
+  // false-alarm `platform-stop.json` BEFORE checking risk holds (0 network calls, fail-closed).
+  const falseAlarmStopHeal =
+    options.platform === 'zhilian'
+      ? await autoHealZhilianFreeGreetFalseAlarmStop(slotDir, {
+          platform: options.platform,
+          workspaceDir: options.workspaceDir,
+          expectedUserId: options.expectedUserId,
+          now: options.now
+        }).catch(() => null)
+      : null
+  const healedFalseAlarmStop = falseAlarmStopHeal?.healed ? falseAlarmStopHeal : null
+
   // Hard Redline (c): NEVER auto-heal anything when a platform risk/captcha hold is active
   const riskHold = await inspectSlotRiskHold(slotDir, {
     platform: options.platform,
@@ -3036,6 +3537,7 @@ export async function autoHealZeroSideEffectSlotLocks(
       healedLocks: [],
       settledIntents: [],
       skippedDueToRiskHold: true,
+      healedFalseAlarmStop,
       inspection
     }
   }
@@ -3182,6 +3684,7 @@ export async function autoHealZeroSideEffectSlotLocks(
       healedLocks: [],
       settledIntents: [],
       skippedDueToRiskHold: false,
+      healedFalseAlarmStop,
       inspection
     }
   }
@@ -3200,6 +3703,7 @@ export async function autoHealZeroSideEffectSlotLocks(
     healedLocks,
     settledIntents,
     skippedDueToRiskHold: false,
+    healedFalseAlarmStop,
     inspection: refreshedInspection
   }
 }

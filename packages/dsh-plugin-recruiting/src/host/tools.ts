@@ -65,7 +65,11 @@ import type { BotsDomainResolver } from './services/commission-isolation.js'
 import { CalibrationManageService } from './services/calibration-manage-service.js'
 import { BeisenMavensPhoneService } from './services/beisen-mavens-phone-service.js'
 import { LocalLedgerAggregator } from './services/local-ledger-aggregator.js'
-import { inspectSlotLocksAndIntents, inspectSlotRiskHold } from './services/lock-inspector.js'
+import {
+  autoHealZhilianFreeGreetFalseAlarmStop,
+  inspectSlotLocksAndIntents,
+  inspectSlotRiskHold
+} from './services/lock-inspector.js'
 import type { SpecialistBlockerWatcher } from './services/specialist-blocker-watcher.js'
 import { ZhiyuQueryService } from './services/zhiyu-query-service.js'
 import {
@@ -6066,6 +6070,12 @@ export function createRecruitingToolRegistry(
             }
             const slotDir = coordinator.getSlotStateDir(s.slotKey)
             const slotWs = coordinator.getSlotWorkspaceDir(s.slotKey) ?? configStore.getHrWorkspace()
+            if (plat === 'zhilian') {
+              await autoHealZhilianFreeGreetFalseAlarmStop(slotDir, {
+                platform: 'zhilian',
+                workspaceDir: slotWs
+              }).catch(() => undefined)
+            }
             const [riskHold, lockInfo] = await Promise.all([
               inspectSlotRiskHold(slotDir, { platform: plat, workspaceDir: slotWs }).catch(() => ({
                 hasActiveRiskHold: false,
@@ -6275,6 +6285,12 @@ export function createRecruitingToolRegistry(
           for (const s of views) {
             const slotDir = coordinator.getSlotStateDir(s.slotKey)
             const slotWs = coordinator.getSlotWorkspaceDir(s.slotKey) ?? configStore.getHrWorkspace()
+            if (plat === 'zhilian') {
+              await autoHealZhilianFreeGreetFalseAlarmStop(slotDir, {
+                platform: 'zhilian',
+                workspaceDir: slotWs
+              }).catch(() => undefined)
+            }
             const [riskHold, lockInfo] = await Promise.all([
               inspectSlotRiskHold(slotDir, { platform: plat, workspaceDir: slotWs }).catch(() => ({
                 hasActiveRiskHold: false

@@ -8,6 +8,7 @@ import type { ConfigStore } from './config-store.js'
 import {
   MULTI_ACCOUNT_STATE_DIR_COLLISION_CODE,
   MULTI_DEVICE_COLLISION_SUSPECTED_CODE,
+  autoHealZhilianFreeGreetFalseAlarmStop,
   computeBossAccountJournalHash,
   computePlatformAccountSessionHash,
   inspectZhilianHealthSignals,
@@ -1278,6 +1279,27 @@ export class IncidentReporter {
     severity: IncidentSeverity
   }> {
     const stopPath = this.getPlatformStopPath(platform)
+    if (platform === 'zhilian') {
+      const hrWorkspace =
+        typeof this.configStore.getHrWorkspace === 'function'
+          ? this.configStore.getHrWorkspace()
+          : null
+      const slotWorkspaces: string[] = []
+      try {
+        const allSlots = this.configStore.listAllAccountSlotsSync()
+        for (const slot of allSlots.zhilian ?? []) {
+          if (slot.workspaceDir) slotWorkspaces.push(slot.workspaceDir)
+        }
+      } catch {
+        // Non-fatal
+      }
+      await autoHealZhilianFreeGreetFalseAlarmStop(path.dirname(stopPath), {
+        platform: 'zhilian',
+        workspaceDir: hrWorkspace,
+        allowedReceiptRoots: slotWorkspaces,
+        now: this.now
+      }).catch(() => undefined)
+    }
     try {
       const raw = await fs.readFile(stopPath, 'utf8')
       let parsed: Record<string, unknown> | null = null

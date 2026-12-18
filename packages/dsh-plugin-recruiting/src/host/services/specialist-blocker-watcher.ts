@@ -18,6 +18,7 @@ import type { ConfigStore } from './config-store.js'
 import type { DshAgentsServiceLike } from './job-prompt-generator.js'
 import {
   autoHealZeroSideEffectSlotLocks,
+  autoHealZhilianFreeGreetFalseAlarmStop,
   formatLockTelemetrySummary,
   inspectSlotLocksAndIntents,
   isIdempotentReadStateOperation,
@@ -1110,6 +1111,13 @@ export class SpecialistBlockerWatcher {
     await Promise.all(
       slots.map(async (slot) => {
         const key = `${slot.platform}:${slot.accountId}`
+        if (slot.platform === 'zhilian') {
+          await autoHealZhilianFreeGreetFalseAlarmStop(slot.dir, {
+            platform: 'zhilian',
+            workspaceDir: slot.workspaceDir,
+            now: this.now
+          }).catch(() => undefined)
+        }
         const stop = await this.inspectStopFile(path.join(slot.dir, 'platform-stop.json'))
         this.platformStopPresent.set(key, stop.present)
         const lock = await this.inspectStaleLock(slot.dir, slot.platform, slot.workspaceDir)
@@ -1362,6 +1370,13 @@ export class SpecialistBlockerWatcher {
       const slotKey = `${slot.platform}:${slot.accountId}`
 
       // 1. platform-stop.json transition
+      if (slot.platform === 'zhilian') {
+        await autoHealZhilianFreeGreetFalseAlarmStop(slot.dir, {
+          platform: 'zhilian',
+          workspaceDir: slot.workspaceDir,
+          now: this.now
+        }).catch(() => undefined)
+      }
       const stop = await this.inspectStopFile(path.join(slot.dir, 'platform-stop.json'))
       const wasStopPresent = this.platformStopPresent.get(slotKey) ?? false
       this.platformStopPresent.set(slotKey, stop.present)

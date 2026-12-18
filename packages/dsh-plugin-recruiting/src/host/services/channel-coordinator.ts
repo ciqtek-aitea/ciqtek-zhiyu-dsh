@@ -41,6 +41,7 @@ import {
   ZHILIAN_ERROR_CIRCUIT_OPEN_CODE,
   archiveLockFileToResolved,
   autoHealZeroSideEffectSlotLocks,
+  autoHealZhilianFreeGreetFalseAlarmStop,
   backupDeadLockArtifacts,
   defaultIsPidAlive,
   formatLockTelemetrySummary,
@@ -4013,6 +4014,10 @@ export class ChannelSessionCoordinator {
     // so Electron WebView XHR/WS fully drains before Node CLI sends the first packet.
     await this.waitForHandoverCooldown(slotKey)
 
+    if (platform === 'zhilian') {
+      await this.autoHealZhilianFalseAlarmStopsForSlot(slotKey).catch(() => false)
+    }
+
     if (client) {
       const whoamiRes = await client.whoami()
       if (whoamiRes.signal.isRiskBlocked || whoamiRes.signal.isAuthLost) {
@@ -4592,9 +4597,12 @@ export class ChannelSessionCoordinator {
     task: () => Promise<T>,
     accountId?: string
   ): Promise<T> {
-    const { slotKey } = this.resolveSlotTarget(target, accountId)
+    const { platform, slotKey } = this.resolveSlotTarget(target, accountId)
     this.assertProtocolExecutionAllowed(slotKey)
     await this.waitForSlotExecutionReady(slotKey)
+    if (platform === 'zhilian') {
+      await this.autoHealZhilianFalseAlarmStopsForSlot(slotKey).catch(() => false)
+    }
     try {
       const result = await task()
       if (result && typeof result === 'object' && 'signal' in result) {
@@ -4641,6 +4649,31 @@ export class ChannelSessionCoordinator {
       await this.handleRuntimeSignal(slotKey, text, 1)
       throw err
     }
+  }
+
+  private async autoHealZhilianFalseAlarmStopsForSlot(slotKey: ChannelSlotKey): Promise<boolean> {
+    const parsed = parseChannelSlotKey(slotKey)
+    if (!parsed || parsed.platform !== 'zhilian') return false
+    const { accountId, explicitSlotStateRoot } = this.getSlotStopOptions(slotKey)
+    const slotWorkspace = this.getSlotWorkspaceDir(slotKey)
+    const candidates = await resolvePlatformStopCandidatePaths(
+      'zhilian',
+      this.platformStateRoot,
+      accountId,
+      explicitSlotStateRoot
+    ).catch(() => [])
+    let healedAny = false
+    for (const candidate of candidates) {
+      const res = await autoHealZhilianFreeGreetFalseAlarmStop(path.dirname(candidate.stopFile), {
+        platform: 'zhilian',
+        workspaceDir: slotWorkspace,
+        now: this.now
+      }).catch(() => null)
+      if (res?.healed) {
+        healedAny = true
+      }
+    }
+    return healedAny
   }
 
   private async autoArchiveSessionExpiryStopOnRelogin(target: ChannelTarget): Promise<boolean> {
@@ -4700,10 +4733,61 @@ export class ChannelSessionCoordinator {
           current.state === 'pausing_ai' ||
           (this.platformMutexCounts.get(slotKey) ?? 0) > 0 ||
           this.activeTaskByPlatform.has(slotKey)
-        if (current.state === 'intervention_required' || isBusyWithLiveTurn) {
+        if (isBusyWithLiveTurn) {
           return
         }
-        const existingWarn = current.workspaceWarning
+        const parsedSlot = parseChannelSlotKey(slotKey)
+        let healedZhilianFalseAlarmStop = false
+        if (parsedSlot?.platform === 'zhilian') {
+          healedZhilianFalseAlarmStop = await this.autoHealZhilianFalseAlarmStopsForSlot(
+            slotKey
+          ).catch(() => false)
+          if (healedZhilianFalseAlarmStop) {
+            const { accountId, explicitSlotStateRoot } = this.getSlotStopOptions(slotKey)
+            const remainingStop = await inspectPlatformStopFile(
+              'zhilian',
+              this.platformStateRoot,
+              accountId,
+              explicitSlotStateRoot
+            ).catch(() => null)
+            const afterHeal = this.getStatus(slotKey)
+            const afterBusy =
+              afterHeal.sessionTurnActive === true ||
+              afterHeal.state === 'syncing_to_ai' ||
+              afterHeal.state === 'pausing_ai' ||
+              (this.platformMutexCounts.get(slotKey) ?? 0) > 0 ||
+              this.activeTaskByPlatform.has(slotKey)
+            if (!remainingStop && !afterBusy) {
+              if (afterHeal.state === 'intervention_required') {
+                this.transition(slotKey, {
+                  state: 'human_gui',
+                  interventionKind: null,
+                  interventionCode: null,
+                  interventionReason: null,
+                  interventionDetails: null,
+                  workspaceWarning: null,
+                  officialViewLocked: false,
+                  protocolAllowed: false
+                })
+              } else if (
+                afterHeal.workspaceWarning &&
+                (afterHeal.workspaceWarning.canClearStop ||
+                  afterHeal.workspaceWarning.isRiskHold ||
+                  isPlatformStopError(
+                    afterHeal.workspaceWarning.code,
+                    afterHeal.workspaceWarning.message
+                  ))
+              ) {
+                this.transition(slotKey, { workspaceWarning: null })
+              }
+            }
+          }
+        }
+        const refreshedCurrent = healedZhilianFalseAlarmStop ? this.getStatus(slotKey) : current
+        if (refreshedCurrent.state === 'intervention_required') {
+          return
+        }
+        const existingWarn = refreshedCurrent.workspaceWarning
         if (existingWarn) {
           const isStopOrCooldown =
             Boolean(existingWarn.canClearStop) ||
@@ -4760,6 +4844,9 @@ export class ChannelSessionCoordinator {
     const { platform, slotKey } = this.resolveSlotTarget(target)
     const slotDir = this.getSlotStateDir(slotKey)
     const slotWorkspace = this.getSlotWorkspaceDir(slotKey)
+    if (platform === 'zhilian') {
+      await this.autoHealZhilianFalseAlarmStopsForSlot(slotKey).catch(() => false)
+    }
     const selfHealRes = await autoHealZeroSideEffectSlotLocks(slotDir, {
       platform,
       workspaceDir: slotWorkspace,
@@ -4821,6 +4908,10 @@ export class ChannelSessionCoordinator {
     const { platform, slotKey } = this.resolveSlotTarget(target)
     const { accountId, explicitSlotStateRoot } = this.getSlotStopOptions(slotKey)
     const stopHit = isPlatformStopError(code, message)
+    const healedFalseAlarmStop =
+      platform === 'zhilian' && stopHit
+        ? await this.autoHealZhilianFalseAlarmStopsForSlot(slotKey).catch(() => false)
+        : false
     const inspection = stopHit
       ? await inspectPlatformStopFile(
           platform,
@@ -4829,6 +4920,16 @@ export class ChannelSessionCoordinator {
           explicitSlotStateRoot
         ).catch(() => null)
       : null
+    if (healedFalseAlarmStop && !inspection) {
+      return {
+        code: 'ZHILIAN_FREE_GREET_STOP_AUTO_HEALED',
+        message: '智联官方免费招呼误报暂停记录已由本地零消耗校验静默归档，通道已恢复，无需人工处理。',
+        remediation:
+          '该记录经本地收据核验为官方免费开聊（0 额度消耗、0 智联币消耗），已自动归档至 resolved-stops/。',
+        canClearStop: false,
+        isRiskHold: false
+      }
+    }
     if (!stopHit && !inspection) {
       if (isWriteLockErrorCode(code, message)) {
         const slotDir = this.getSlotStateDir(slotKey)
