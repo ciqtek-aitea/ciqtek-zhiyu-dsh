@@ -3251,7 +3251,7 @@ export class ChannelSessionCoordinator {
       runtimeObj.sessionCache = sessionPath
       changed = true
     }
-    if (!pickNonEmptyString(runtimeObj.sourceRoot) && this.recruitingSkillsPath) {
+    if (this.recruitingSkillsPath) {
       const candidateProtocolDir = path.join(
         this.recruitingSkillsPath,
         'packages',
@@ -3260,8 +3260,27 @@ export class ChannelSessionCoordinator {
       )
       try {
         await fs.access(candidateProtocolDir)
-        runtimeObj.sourceRoot = candidateProtocolDir
-        changed = true
+        const existingSourceRoot = pickNonEmptyString(runtimeObj.sourceRoot)
+        let shouldRefreshSourceRoot = !existingSourceRoot
+        if (existingSourceRoot) {
+          try {
+            await fs.access(existingSourceRoot)
+            const [existingReal, candidateReal] = await Promise.all([
+              fs.realpath(existingSourceRoot).catch(() => path.resolve(existingSourceRoot)),
+              fs.realpath(candidateProtocolDir).catch(() => path.resolve(candidateProtocolDir))
+            ])
+            if (existingReal !== candidateReal) {
+              shouldRefreshSourceRoot = true
+            }
+          } catch {
+            // Existing sourceRoot is missing or inaccessible (e.g. DMG upgrade / moved bundle)
+            shouldRefreshSourceRoot = true
+          }
+        }
+        if (shouldRefreshSourceRoot) {
+          runtimeObj.sourceRoot = candidateProtocolDir
+          changed = true
+        }
       } catch {
         // Protocol directory not present at configured recruitingSkillsPath
       }
@@ -3330,7 +3349,7 @@ export class ChannelSessionCoordinator {
       runtimeObj.sessionCache = resolvedSessionPath
       runtimeChanged = true
     }
-    if (!pickNonEmptyString(runtimeObj.sourceRoot) && this.recruitingSkillsPath) {
+    if (this.recruitingSkillsPath) {
       const candidateProtocolDir = path.join(
         this.recruitingSkillsPath,
         'packages',
@@ -3339,8 +3358,27 @@ export class ChannelSessionCoordinator {
       )
       try {
         await fs.access(candidateProtocolDir)
-        runtimeObj.sourceRoot = candidateProtocolDir
-        runtimeChanged = true
+        const existingSourceRoot = pickNonEmptyString(runtimeObj.sourceRoot)
+        let shouldRefreshSourceRoot = !existingSourceRoot
+        if (existingSourceRoot) {
+          try {
+            await fs.access(existingSourceRoot)
+            const [existingReal, candidateReal] = await Promise.all([
+              fs.realpath(existingSourceRoot).catch(() => path.resolve(existingSourceRoot)),
+              fs.realpath(candidateProtocolDir).catch(() => path.resolve(candidateProtocolDir))
+            ])
+            if (existingReal !== candidateReal) {
+              shouldRefreshSourceRoot = true
+            }
+          } catch {
+            // Existing sourceRoot is missing or inaccessible (e.g. DMG upgrade / moved bundle)
+            shouldRefreshSourceRoot = true
+          }
+        }
+        if (shouldRefreshSourceRoot) {
+          runtimeObj.sourceRoot = candidateProtocolDir
+          runtimeChanged = true
+        }
       } catch {
         // Protocol directory not present at configured recruitingSkillsPath
       }

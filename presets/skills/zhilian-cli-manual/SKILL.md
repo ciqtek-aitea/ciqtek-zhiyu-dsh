@@ -159,7 +159,7 @@ description: 智联招聘（zhilian）27 原生工具与 recruit-zhilian CLI 精
   - 常用 `tab`：`"全部"` | `"新招呼"` | `"我发起对方未回复"` | `"沟通中"`
   - 跨维度聊天检索：`action: "search"`, `keyword: "..."`, `dimension: "ALL" | "MESSAGE" | "USER_NAME" | "JOB" | "RESUME_COMPANY"`
   - 新招呼快筛：`action: "quick-greetings"`, `jobId`, `days: 7`
-  - 统一收件对账首选入口（每轮必做首步）：`recruit_channel_inbox({ platform: "zhilian", mode: "reconcile" })`（1 次全账号未读混排快扫 + 每小时 1 次全量页1防清红点 + 72h 账本兜底 + 自动过滤我方 `STAFF` 索件假附件并自愈历史误标 + 引擎产出 `crossJobBacklogNotice`）；若 `crossJobBacklogNotice` 存在其他在招岗真实附件/待回复或已确认下线老岗（`offlineJobsBacklog.topUnaskedJobs`），必须在汇报末尾如实上呈 `@zp` 主动告知 HR 并询问是否顺手清理或对停招老岗一次性归档静音（严禁自动推知遇）
+  - 统一收件对账首选入口（每轮必做首步）：`recruit_channel_inbox({ platform: "zhilian", mode: "reconcile" })`（1 次全账号未读混排快扫 + 每小时 1 次全量页1防清红点 + 72h 账本兜底 + 自动过滤我方 `STAFF` 索件与系统「当前沟通职位」卡片假附件，并在 `recruit_channel_history` 核实无附件后自动自愈历史误标 + 引擎产出 `crossJobBacklogNotice`）；若 `crossJobBacklogNotice` 存在其他在招岗真实附件/待回复或已确认下线老岗（`offlineJobsBacklog.topUnaskedJobs`），必须在汇报末尾如实上呈 `@zp` 主动告知 HR 并询问是否顺手清理或对停招老岗一次性归档静音（严禁自动推知遇）
 - **读聊天记录**：`recruit_channel_history({ platform: "zhilian", uid: "<userId>" })`
 - **查并下载本人附件原件**：
   1. 先从 `history` 中的 `type 177` 附件消息拿到 **`attachmentIdText`**（务必用字符串 `attachmentIdText`，不要用丢失精度的 64 位数字 `attachmentId`！）、消息内自带的 `resumeNumber` 与 `language`（通常 `1`），再调 `recruit_channel_attachments({ platform: "zhilian", jobId: "<jobNumber>", candidateRef: "<消息内 resumeNumber>", input: { language: 1, attachmentIdText: "<attachmentIdText>" } })`（插件会自动落盘未脱敏 `sourceEvidence` 证据文件）。

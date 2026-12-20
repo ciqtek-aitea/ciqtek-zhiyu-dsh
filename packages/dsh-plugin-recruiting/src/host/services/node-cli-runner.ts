@@ -9595,10 +9595,10 @@ export class NodeCliRunner {
   ): Promise<boolean> {
     const DAY_MS = 24 * 60 * 60_000
     const now = Date.now()
-    const scopeKey = this.scopedCacheKey(platform, workspaceDir ?? this.hrWorkspace)
+    const targetWs = this.resolveEffectiveWorkspaceDir(platform, workspaceDir)
+    const scopeKey = this.scopedCacheKey(platform, targetWs)
     const memAt = this.lastInboxBaselineAt.get(scopeKey)
     if (memAt !== undefined && now - memAt < DAY_MS) return true
-    const targetWs = workspaceDir ? path.resolve(expandHomeDir(workspaceDir)) : this.hrWorkspace
     const inboxDir = path.join(targetWs, '招聘档案', platform, 'inbox')
     try {
       const entries = await fs.readdir(inboxDir)
@@ -9651,9 +9651,7 @@ export class NodeCliRunner {
   ): Promise<CliExecutionResult<Record<string, unknown>>> {
     if (platform === 'boss') {
       // `recruit-boss inbox` strictly requires `--out <newFile>` inside BOSS `dataRoot` (`招聘档案/boss/...`)
-      const targetWs = params.workspaceDir
-        ? path.resolve(expandHomeDir(params.workspaceDir))
-        : this.hrWorkspace
+      const targetWs = this.resolveEffectiveWorkspaceDir('boss', params.workspaceDir)
       const outDir = path.join(targetWs, '招聘档案', 'boss', 'runs', '_dsh-inbox')
       await fs.mkdir(outDir, { recursive: true, mode: 0o700 }).catch(() => undefined)
       const outFile = path.join(outDir, `inbox-${randomUUID()}.json`)
@@ -9702,10 +9700,7 @@ export class NodeCliRunner {
           (res.exitCode === 2 || res.errorCode === 'INBOX_INCOMPLETE') &&
           Boolean(res.data && typeof res.data === 'object')
         if (res.ok || isPartialBossInbox) {
-          this.lastInboxBaselineAt.set(
-            this.scopedCacheKey('boss', params.workspaceDir ?? this.hrWorkspace),
-            Date.now()
-          )
+          this.lastInboxBaselineAt.set(this.scopedCacheKey('boss', targetWs), Date.now())
           const normalizedRes: CliExecutionResult<Record<string, unknown>> = !res.ok && isPartialBossInbox
             ? {
                 ...res,
@@ -9817,7 +9812,10 @@ export class NodeCliRunner {
       Boolean(res.data && typeof res.data === 'object')
     if (platform === 'zhilian' && (res.ok || isPartialZhilianInbox)) {
       this.lastInboxBaselineAt.set(
-        this.scopedCacheKey('zhilian', params.workspaceDir ?? this.hrWorkspace),
+        this.scopedCacheKey(
+          'zhilian',
+          this.resolveEffectiveWorkspaceDir('zhilian', params.workspaceDir)
+        ),
         Date.now()
       )
       const normalizedRes: CliExecutionResult<Record<string, unknown>> = !res.ok && isPartialZhilianInbox
@@ -10153,9 +10151,7 @@ export class NodeCliRunner {
     } = {}
   ): Promise<CliExecutionResult<Record<string, unknown>>> {
     const raw = params.input ?? {}
-    const targetWs = params.workspaceDir
-      ? path.resolve(expandHomeDir(params.workspaceDir))
-      : this.hrWorkspace
+    const targetWs = this.resolveEffectiveWorkspaceDir(platform, params.workspaceDir)
 
     // BOSS `download`: `--uid VALUE [--src N] [--max-pages N] [--attachment-index N] --download-out FILE` (NO `--input`, NO `--execute`)
     if (platform === 'boss') {

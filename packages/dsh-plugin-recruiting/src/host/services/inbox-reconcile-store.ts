@@ -41,6 +41,8 @@ export interface InboxThreadReconcileRecord {
   verifiedAttachmentSha256?: string | null
   replyTriageState: InboxReplyTriageState
   lastCheckedAtMs: number
+  lastCheckedMsgTimeMs?: number | null
+  historyVerifiedNoAttachmentMsgTimeMs?: number | null
   updatedAtMs: number
 }
 
@@ -107,6 +109,8 @@ export interface HistoryInspectionSummary {
   hasUnansweredQuestion?: boolean
   needsHrDecision?: boolean
   candidateDeclined?: boolean
+  historyInspectedMessagesCount?: number
+  lastMessageSenderType?: 'CANDIDATE' | 'STAFF' | 'SYSTEM' | null
   aliases?: readonly string[]
 }
 
@@ -443,6 +447,16 @@ export class InboxReconcileStore {
           typeof rec.lastCheckedAtMs === 'number' && Number.isFinite(rec.lastCheckedAtMs)
             ? rec.lastCheckedAtMs
             : 0,
+        ...(typeof rec.lastCheckedMsgTimeMs === 'number' &&
+        Number.isFinite(rec.lastCheckedMsgTimeMs) &&
+        rec.lastCheckedMsgTimeMs > 0
+          ? { lastCheckedMsgTimeMs: rec.lastCheckedMsgTimeMs }
+          : {}),
+        ...(typeof rec.historyVerifiedNoAttachmentMsgTimeMs === 'number' &&
+        Number.isFinite(rec.historyVerifiedNoAttachmentMsgTimeMs) &&
+        rec.historyVerifiedNoAttachmentMsgTimeMs > 0
+          ? { historyVerifiedNoAttachmentMsgTimeMs: rec.historyVerifiedNoAttachmentMsgTimeMs }
+          : {}),
         updatedAtMs:
           typeof rec.updatedAtMs === 'number' && Number.isFinite(rec.updatedAtMs)
             ? rec.updatedAtMs
@@ -790,20 +804,30 @@ export class InboxReconcileStore {
 
         let attachmentState: InboxAttachmentState = prev?.attachmentState ?? 'none'
         let attachmentEvidence: InboxAttachmentEvidence | null = prev?.attachmentEvidence ?? null
-        let healedStaffFalsePositive = false
+        let historyVerifiedNoAttachmentMsgTimeMs: number | null =
+          prev?.historyVerifiedNoAttachmentMsgTimeMs ?? null
+        let healedFalsePositive = false
+
+        const isAlreadyVerifiedNoAttachment = Boolean(
+          historyVerifiedNoAttachmentMsgTimeMs !== null &&
+            (nextSeenTime === null || nextSeenTime <= historyVerifiedNoAttachmentMsgTimeMs)
+        )
 
         if (attachmentState !== 'downloaded_verified') {
-          if (item.pendingResumeAccept === true) {
+          if (item.pendingResumeAccept === true && !isAlreadyVerifiedNoAttachment) {
             attachmentState = 'pending_accept'
             attachmentEvidence = 'accept'
-          } else if (item.hasExplicitAttachmentCard === true) {
+            historyVerifiedNoAttachmentMsgTimeMs = null
+          } else if (item.hasExplicitAttachmentCard === true && !isAlreadyVerifiedNoAttachment) {
             attachmentState =
               attachmentState === 'pending_accept' ? 'pending_accept' : 'pending_download'
             attachmentEvidence = attachmentEvidence === 'history' ? 'history' : 'card'
+            historyVerifiedNoAttachmentMsgTimeMs = null
           } else if (
             item.hasAttachmentHint === true &&
             item.lastSenderType !== 'STAFF' &&
-            item.lastSenderType !== 'SYSTEM'
+            item.lastSenderType !== 'SYSTEM' &&
+            !isAlreadyVerifiedNoAttachment
           ) {
             attachmentState =
               attachmentState === 'pending_accept' ? 'pending_accept' : 'pending_download'
@@ -814,9 +838,10 @@ export class InboxReconcileStore {
             ) {
               attachmentEvidence = 'text_hint'
             }
+            historyVerifiedNoAttachmentMsgTimeMs = null
           } else if (
             attachmentState === 'pending_download' &&
-            item.lastSenderType === 'STAFF' &&
+            (item.lastSenderType === 'STAFF' || item.lastSenderType === 'SYSTEM') &&
             !item.hasAttachmentHint &&
             !item.pendingResumeAccept &&
             !item.hasExplicitAttachmentCard &&
@@ -826,7 +851,11 @@ export class InboxReconcileStore {
           ) {
             attachmentState = 'none'
             attachmentEvidence = null
-            healedStaffFalsePositive = true
+            healedFalsePositive = true
+          } else if (attachmentState === 'pending_download' && isAlreadyVerifiedNoAttachment) {
+            attachmentState = 'none'
+            attachmentEvidence = null
+            healedFalsePositive = true
           }
         }
 
@@ -840,7 +869,7 @@ export class InboxReconcileStore {
         const fromCandidate = item.lastSenderType !== 'STAFF' && item.lastSenderType !== 'SYSTEM'
 
         let replyTriageState: InboxReplyTriageState = prev?.replyTriageState ?? 'none'
-        if (healedStaffFalsePositive && replyTriageState === 'needs_download') {
+        if (healedFalsePositive && replyTriageState === 'needs_download') {
           replyTriageState = 'none'
         }
         if (attachmentState === 'pending_accept' || attachmentState === 'pending_download') {
@@ -882,6 +911,12 @@ export class InboxReconcileStore {
             : {}),
           replyTriageState,
           lastCheckedAtMs: prev?.lastCheckedAtMs ?? 0,
+          ...(prev?.lastCheckedMsgTimeMs != null
+            ? { lastCheckedMsgTimeMs: prev.lastCheckedMsgTimeMs }
+            : {}),
+          ...(historyVerifiedNoAttachmentMsgTimeMs != null
+            ? { historyVerifiedNoAttachmentMsgTimeMs }
+            : {}),
           updatedAtMs: ts
         }
         state.threads[key] = nextRec
@@ -930,20 +965,34 @@ export class InboxReconcileStore {
           : (prev?.lastSeenMsgTimeMs ?? null)
       const nextSeenId = normalizeIdToken(summary.latestMsgId) ?? prev?.lastSeenMsgId ?? null
 
+      const hasVerifiedHistoryMessages =
+        summary.historyInspectedMessagesCount === undefined ||
+        summary.historyInspectedMessagesCount > 0
+
       let attachmentState: InboxAttachmentState = prev?.attachmentState ?? 'none'
       let attachmentEvidence: InboxAttachmentEvidence | null = prev?.attachmentEvidence ?? null
+      let historyVerifiedNoAttachmentMsgTimeMs: number | null =
+        prev?.historyVerifiedNoAttachmentMsgTimeMs ?? null
       let healedFromHistory = false
       if (attachmentState !== 'downloaded_verified') {
         if (summary.pendingResumeAccept === true) {
           attachmentState = 'pending_accept'
           attachmentEvidence = 'accept'
+          historyVerifiedNoAttachmentMsgTimeMs = null
         } else if (summary.hasPendingAttachment === true) {
           attachmentState = 'pending_download'
           attachmentEvidence = 'history'
-        } else if (summary.hasPendingAttachment === false && attachmentState === 'pending_download') {
-          attachmentState = 'none'
-          attachmentEvidence = null
-          healedFromHistory = true
+          historyVerifiedNoAttachmentMsgTimeMs = null
+        } else if (summary.hasPendingAttachment === false && hasVerifiedHistoryMessages) {
+          if (attachmentState === 'pending_download') {
+            attachmentState = 'none'
+            attachmentEvidence = null
+            healedFromHistory = true
+          }
+          historyVerifiedNoAttachmentMsgTimeMs = Math.max(
+            historyVerifiedNoAttachmentMsgTimeMs ?? 0,
+            nextSeenTime ?? ts
+          )
         }
       }
 
@@ -959,9 +1008,17 @@ export class InboxReconcileStore {
         replyTriageState = 'needs_hr_decision'
       } else if (summary.hasUnansweredQuestion === true) {
         replyTriageState = 'needs_reply'
+      } else if (
+        hasVerifiedHistoryMessages &&
+        replyTriageState === 'needs_reply' &&
+        (summary.lastMessageSenderType === 'STAFF' || summary.lastMessageSenderType === 'SYSTEM')
+      ) {
+        replyTriageState = 'none'
       }
 
       const nextJobTitle = normalizeJobTitleToken(summary.jobTitle) ?? prev?.jobTitle ?? null
+      const nextSenderType = summary.lastMessageSenderType ?? prev?.lastSenderType ?? null
+      const nextCheckedMsgTimeMs = nextSeenTime ?? prev?.lastCheckedMsgTimeMs ?? null
 
       const nextRec: InboxThreadReconcileRecord = {
         platform,
@@ -978,7 +1035,7 @@ export class InboxReconcileStore {
           : {}),
         ...(nextJobTitle ? { jobTitle: nextJobTitle } : {}),
         origin: prev?.origin ?? 'unknown',
-        ...(prev?.lastSenderType ? { lastSenderType: prev.lastSenderType } : {}),
+        ...(nextSenderType ? { lastSenderType: nextSenderType } : {}),
         lastSeenMsgTimeMs: nextSeenTime,
         lastSeenMsgId: nextSeenId,
         lastHandledMsgTimeMs: prev?.lastHandledMsgTimeMs ?? null,
@@ -990,6 +1047,10 @@ export class InboxReconcileStore {
           : {}),
         replyTriageState,
         lastCheckedAtMs: ts,
+        ...(nextCheckedMsgTimeMs != null ? { lastCheckedMsgTimeMs: nextCheckedMsgTimeMs } : {}),
+        ...(historyVerifiedNoAttachmentMsgTimeMs != null
+          ? { historyVerifiedNoAttachmentMsgTimeMs }
+          : {}),
         updatedAtMs: ts
       }
       state.threads[key] = nextRec
@@ -1033,6 +1094,9 @@ export class InboxReconcileStore {
           : {}),
         replyTriageState: 'needs_download',
         lastCheckedAtMs: ts,
+        ...(prev?.lastCheckedMsgTimeMs != null
+          ? { lastCheckedMsgTimeMs: prev.lastCheckedMsgTimeMs }
+          : {}),
         updatedAtMs: ts
       }
       state.threads[key] = nextRec
@@ -1082,6 +1146,12 @@ export class InboxReconcileStore {
         ...(validSha ? { verifiedAttachmentSha256: validSha } : {}),
         replyTriageState: stillNeedsReply ? prev!.replyTriageState : 'handled',
         lastCheckedAtMs: ts,
+        ...(prev?.lastCheckedMsgTimeMs != null
+          ? { lastCheckedMsgTimeMs: prev.lastCheckedMsgTimeMs }
+          : {}),
+        ...(prev?.historyVerifiedNoAttachmentMsgTimeMs != null
+          ? { historyVerifiedNoAttachmentMsgTimeMs: prev.historyVerifiedNoAttachmentMsgTimeMs }
+          : {}),
         updatedAtMs: ts
       }
       state.threads[key] = nextRec
@@ -1135,6 +1205,12 @@ export class InboxReconcileStore {
           : {}),
         replyTriageState: opts.replyTriageState ?? 'handled',
         lastCheckedAtMs: ts,
+        ...(prev?.lastCheckedMsgTimeMs != null
+          ? { lastCheckedMsgTimeMs: prev.lastCheckedMsgTimeMs }
+          : {}),
+        ...(prev?.historyVerifiedNoAttachmentMsgTimeMs != null
+          ? { historyVerifiedNoAttachmentMsgTimeMs: prev.historyVerifiedNoAttachmentMsgTimeMs }
+          : {}),
         updatedAtMs: ts
       }
       state.threads[key] = nextRec

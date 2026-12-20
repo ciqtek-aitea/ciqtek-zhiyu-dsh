@@ -6,6 +6,7 @@ import type {
   PlatformId
 } from '../../shared/types.js'
 import {
+  classifyZhilianCardPayload,
   inspectLocalCandidateLedger,
   projectCompactInboxOutputDetailed,
   type CandidateLedgerLookup,
@@ -42,6 +43,8 @@ const BACKSTOP_WINDOW_MS = 72 * 60 * 60_000
 const BACKSTOP_RECHECK_GAP_MS = 4 * 60 * 60_000
 const ZHILIAN_ALL_TAB_INTERVAL_MS = 60 * 60_000
 const FIFTYONEJOB_MAX_HISTORY_CHECKS = 3
+const BOSS_MAX_HISTORY_CHECKS = 5
+const BOSS_FALLBACK_NO_TS_COOLDOWN_MS = 4 * 60 * 60_000
 
 const ZHILIAN_BACKSTOP_MAX_1H = 110
 const ZHILIAN_BACKSTOP_MAX_10M = 28
@@ -237,6 +240,31 @@ export function select72hBackstopCandidates(params: {
 }
 
 /**
+ * Extracts the real numeric platform userId (e.g. Zhilian/BOSS staff UID) from CLI payloads so
+ * sender comparison never compares numeric platform UIDs against DSH slot IDs like `"default"` or `"slot-2"`.
+ */
+export function extractPlatformOwnUserId(
+  data: Record<string, unknown> | null | undefined
+): string | null {
+  if (!data) return null
+  const idObj = asRecord(data.identity)
+  const nestedIdObj = asRecord(idObj?.identity)
+  const respObj = asRecord(data.response)
+  const respIdObj = asRecord(respObj?.identity)
+  const candidates = [
+    readStr(idObj, ['userId', 'uid', 'staffId']),
+    readStr(nestedIdObj, ['userId', 'uid', 'staffId']),
+    readStr(respIdObj, ['userId', 'uid', 'staffId']),
+    readStr(data, ['expectedUserId', 'staffId', 'ownUid']),
+    readStr(data, ['accountId'])
+  ]
+  for (const cand of candidates) {
+    if (cand && /^\d+$/.test(cand)) return cand
+  }
+  return null
+}
+
+/**
  * Inspects a single conversation history payload across all 4 platforms to extract
  * zero-PII reconcile signals (pending attachments, unanswered questions, decline intent, aliases).
  */
@@ -254,9 +282,20 @@ export function analyzeHistoryMessagesForReconcile(
     (Array.isArray(respData?.list) && respData.list) ||
     []
 
+  const explicitNumericOwn =
+    ownAccountId && /^\d+$/.test(ownAccountId.trim()) ? ownAccountId.trim() : null
+  const effectiveOwnUid =
+    explicitNumericOwn ??
+    extractPlatformOwnUserId(data) ??
+    (ownAccountId && ownAccountId.trim() !== 'default' && !/^slot-\d+$/i.test(ownAccountId.trim())
+      ? ownAccountId.trim()
+      : null)
+
   const aliases = new Set<string>()
   let latestMsgTimeMs: number | null = null
   let latestMsgId: string | null = null
+  let lastMessageSenderType: 'CANDIDATE' | 'STAFF' | 'SYSTEM' | null = null
+  let lastMsgSenderRankTs = -1
   let hasPendingAttachment = false
   let pendingResumeAccept = false
   let hasUnansweredQuestion = false
@@ -278,13 +317,14 @@ export function analyzeHistoryMessagesForReconcile(
 
     // Determine sender direction
     let isStaff = false
+    let isSystem = false
     if (rec.isSelf === true || rec.fromSelf === true || rec.isMe === true) {
       isStaff = true
     } else {
       const dir = readStr(rec, ['direction'])?.toLowerCase() ?? ''
       const role = readStr(rec, ['senderRole', 'senderType', 'sender'])?.toLowerCase() ?? ''
       const fromObj = asRecord(rec.from)
-      const fromUid = readStr(fromObj, ['uid']) ?? readStr(rec, ['from', 'senderId'])
+      const fromUid = readStr(fromObj, ['uid']) ?? readStr(rec, ['from', 'senderId', 'sender'])
       if (
         dir === 'outbound' ||
         dir === 'out' ||
@@ -296,7 +336,9 @@ export function analyzeHistoryMessagesForReconcile(
         role === 'me'
       ) {
         isStaff = true
-      } else if (ownAccountId && fromUid && fromUid === ownAccountId) {
+      } else if (role === 'system' || role === 'sys' || fromUid === '0' || fromUid?.toLowerCase() === 'system') {
+        isSystem = true
+      } else if (effectiveOwnUid && fromUid && fromUid === effectiveOwnUid) {
         isStaff = true
       }
     }
@@ -314,18 +356,39 @@ export function analyzeHistoryMessagesForReconcile(
       readStr(hyperObj, ['text', 'title']) ??
       ''
 
-    // Zhilian JSON content (type 177 attachment card carries resumeNumber & attachmentId)
+    let isNonAttachmentCustomCard = false
+    // Zhilian JSON content (distinguish system/request/job/online cards from real type 177 attachments)
     if (typeof rec.content === 'string' && rec.content.trim().startsWith('{')) {
       try {
         const parsed = JSON.parse(rec.content) as Record<string, unknown>
         const inner = asRecord(parsed.content) ?? parsed
         const rn = readStr(inner, ['resumeNumber']) ?? readStr(parsed, ['resumeNumber'])
         if (rn) aliases.add(rn)
+
+        const zlCard =
+          platform === 'zhilian' ? classifyZhilianCardPayload(rec) : null
+        if (zlCard?.isSystemCard) {
+          isSystem = true
+          isNonAttachmentCustomCard = true
+        } else if (zlCard?.isStaffRequestCard) {
+          isStaff = true
+          isNonAttachmentCustomCard = true
+        } else if (zlCard?.isNonAttachmentCard) {
+          isNonAttachmentCustomCard = true
+        }
+
+        const parsedTypeNum = Number(parsed.type)
         const attId = readStr(inner, ['attachmentIdText', 'attachmentId', 'resumeAttachmentId'])
-        if (attId && !isStaff) {
+        const isRealAttachmentCard =
+          Boolean(attId) &&
+          !isStaff &&
+          !isSystem &&
+          !isNonAttachmentCustomCard &&
+          (platform !== 'zhilian' || !Number.isFinite(parsedTypeNum) || parsedTypeNum === 177)
+        if (isRealAttachmentCard) {
           hasPendingAttachment = true
         }
-        if (!msgText) {
+        if (!msgText && !isSystem) {
           msgText = readStr(inner, ['text', 'title', 'fileName', 'filename']) ?? ''
         }
       } catch {
@@ -333,15 +396,41 @@ export function analyzeHistoryMessagesForReconcile(
       }
     }
 
+    if (platform === 'zhilian' && /^当前沟通职位[：:]/.test(msgText.trim())) {
+      isSystem = true
+      isNonAttachmentCustomCard = true
+    }
+
+    const msgSenderType: 'CANDIDATE' | 'STAFF' | 'SYSTEM' = isSystem
+      ? 'SYSTEM'
+      : isStaff
+        ? 'STAFF'
+        : 'CANDIDATE'
+    const senderRankTs = msgTs ?? lastMsgSenderRankTs + 1
+    if (senderRankTs >= lastMsgSenderRankTs) {
+      lastMsgSenderRankTs = senderRankTs
+      lastMessageSenderType = msgSenderType
+    }
+
     const msgTypeNum = Number(rec.type ?? rec.msgType)
-    if (!isStaff) {
-      if (msgTypeNum === 177 || fileObj || rec.hasAttachment === true) {
+    if (!isStaff && !isSystem) {
+      if (
+        !isNonAttachmentCustomCard &&
+        (msgTypeNum === 177 || fileObj || rec.hasAttachment === true)
+      ) {
         hasPendingAttachment = true
       }
       if (
         dialogObj &&
         (Number(dialogObj.type) === 1 ||
-          /附件简历|发送.*简历|是否同意|接受简历/.test(readStr(dialogObj, ['text']) ?? ''))
+          /附件简历|发送.*简历|是否同意|接受简历/.test(readStr(dialogObj, ['text']) ?? '') ||
+          (Number(dialogObj.type) === 2 &&
+            Array.isArray(dialogObj.buttons) &&
+            dialogObj.buttons.some((b) => {
+              const bRec = asRecord(b)
+              const url = readStr(bRec, ['url']) ?? ''
+              return url.includes('aid=41') && (readStr(bRec, ['text']) ?? '').includes('同意')
+            })))
       ) {
         pendingResumeAccept = true
         hasPendingAttachment = true
@@ -350,14 +439,14 @@ export function analyzeHistoryMessagesForReconcile(
         pendingResumeAccept = true
         hasPendingAttachment = true
       }
-      if (msgText) {
+      if (msgText && !isNonAttachmentCustomCard) {
         const tsVal = msgTs ?? lastCandidateTimeMs + 1
         if (tsVal >= lastCandidateTimeMs) {
           lastCandidateTimeMs = tsVal
           lastCandidateText = msgText
         }
       }
-    } else if (msgTs !== null) {
+    } else if (isStaff && msgTs !== null) {
       lastStaffTimeMs = Math.max(lastStaffTimeMs, msgTs)
     }
   }
@@ -389,6 +478,8 @@ export function analyzeHistoryMessagesForReconcile(
     hasUnansweredQuestion,
     needsHrDecision,
     candidateDeclined,
+    historyInspectedMessagesCount: rawMessages.length,
+    lastMessageSenderType,
     aliases: [...aliases]
   }
 }
@@ -959,13 +1050,17 @@ export async function runUnifiedInboxReconcile(
         ? [params.jobId]
         : undefined
 
+  // Extract real platform numeric userId (e.g. Zhilian/BOSS staff UID) for accurate STAFF vs CANDIDATE classification,
+  // while keeping InboxReconcileStore keys strictly isolated by slot `accountId`.
+  const ownPlatformUserId = extractPlatformOwnUserId(rawDataForProjection)
+
   // First projection pass to extract normalized allItems for store observation
   const initialPass = await projectCompactInboxOutputDetailed({
     platform,
     rawData: rawDataForProjection,
     workspaceDir,
     ledgerIndex,
-    accountId,
+    accountId: ownPlatformUserId ?? accountId,
     mode: effectiveMode,
     targetJobIds: effectiveTargetJobIds,
     threadStates: existingThreadMap
@@ -1064,7 +1159,7 @@ export async function runUnifiedInboxReconcile(
     rawData: finalRawData,
     workspaceDir,
     ledgerIndex,
-    accountId,
+    accountId: ownPlatformUserId ?? accountId,
     mode: effectiveMode,
     targetJobIds: effectiveTargetJobIds,
     threadStates: mergedThreadStates
@@ -1084,7 +1179,13 @@ export async function runUnifiedInboxReconcile(
       })
     : { candidates: [], skippedReason: 'disabled_by_caller' }
 
-  // 51job strict per-round bounded history check list (max 3)
+  const isItemMutedOfflineJob = (item: CompactInboxItem): boolean => {
+    if (mutedOfflineJobIds.size === 0) return false
+    const jKey = item.jobNumber ?? item.jobId ?? item.encryptJobId
+    return Boolean(jKey && mutedOfflineJobIds.has(jKey))
+  }
+
+  // Bounded recommendedHistoryChecks: 51job (max 3) + BOSS degraded/partial/backstop (max 5 with cooldown)
   let recommendedHistoryChecks: InboxReconcileSummary['recommendedHistoryChecks']
   if (platform === '51job') {
     const queue: Array<{ uid: string; candidateRef: string | null; reason: string }> = []
@@ -1122,12 +1223,160 @@ export async function runUnifiedInboxReconcile(
       }
     }
     recommendedHistoryChecks = queue
-  }
+  } else if (
+    platform === 'boss' &&
+    (finalPass.projected.unreadState === 'unverified_fallback' ||
+      finalPass.projected.unreadState === 'partial_unread' ||
+      backstopResult.candidates.length > 0)
+  ) {
+    const isBossThreadCooledDown = (
+      item: CompactInboxItem,
+      th?: InboxThreadReconcileRecord
+    ): boolean => {
+      if (
+        item.hasAttachmentHint ||
+        item.pendingResumeAccept ||
+        item.attachmentState === 'pending_accept' ||
+        item.attachmentState === 'pending_download' ||
+        (item.unreadCount ?? 0) > 0 ||
+        item.tsChanged === true
+      ) {
+        return false
+      }
+      if (!th || th.lastCheckedAtMs <= 0) return false
+      if (
+        th.attachmentState === 'pending_accept' ||
+        th.attachmentState === 'pending_download' ||
+        th.replyTriageState === 'needs_reply' ||
+        th.replyTriageState === 'needs_hr_decision'
+      ) {
+        return false
+      }
+      const itemTs = parseTimeMs(item.lastMsgTime)
+      if (itemTs !== null && th.lastCheckedMsgTimeMs != null) {
+        return itemTs <= th.lastCheckedMsgTimeMs
+      }
+      if (itemTs === null) {
+        return nowMs - th.lastCheckedAtMs < BOSS_FALLBACK_NO_TS_COOLDOWN_MS
+      }
+      return false
+    }
 
-  const isItemMutedOfflineJob = (item: CompactInboxItem): boolean => {
-    if (mutedOfflineJobIds.size === 0) return false
-    const jKey = item.jobNumber ?? item.jobId ?? item.encryptJobId
-    return Boolean(jKey && mutedOfflineJobIds.has(jKey))
+    const compareBossCheckPriority = (a: CompactInboxItem, b: CompactInboxItem): number => {
+      const aChanged = a.tsChanged === true ? 1 : 0
+      const bChanged = b.tsChanged === true ? 1 : 0
+      if (bChanged !== aChanged) return bChanged - aChanged
+      const aUnread = (a.unreadCount ?? 0) > 0 ? 1 : 0
+      const bUnread = (b.unreadCount ?? 0) > 0 ? 1 : 0
+      if (bUnread !== aUnread) return bUnread - aUnread
+      const aKey = a.uid ?? a.candidateRef ?? ''
+      const bKey = b.uid ?? b.candidateRef ?? ''
+      const aChecked = mergedThreadStates.get(aKey)?.lastCheckedAtMs ?? 0
+      const bChecked = mergedThreadStates.get(bKey)?.lastCheckedAtMs ?? 0
+      if ((aChecked === 0) !== (bChecked === 0)) return aChecked === 0 ? -1 : 1
+      const aTs = parseTimeMs(a.lastMsgTime) ?? 0
+      const bTs = parseTimeMs(b.lastMsgTime) ?? 0
+      return bTs - aTs
+    }
+
+    const bossReasonOf = (item: CompactInboxItem): string => {
+      if (item.pendingResumeAccept || item.attachmentState === 'pending_accept') {
+        return 'pending_resume_accept'
+      }
+      if (item.hasAttachmentHint || item.attachmentState === 'pending_download') {
+        return 'pending_attachment_hint'
+      }
+      if ((item.unreadCount ?? 0) > 0) return 'verified_unread_in_partial_replay'
+      if (item.tsChanged === true) {
+        return item.origin === 'candidateInitiated'
+          ? 'candidate_initiated_ts_changed'
+          : 'recruiter_initiated_ts_changed'
+      }
+      return item.origin === 'candidateInitiated'
+        ? 'unverified_candidate_initiated'
+        : 'unverified_recruiter_initiated'
+    }
+
+    const candPool: CompactInboxItem[] = []
+    const recPool: CompactInboxItem[] = []
+    for (const item of finalPass.allItems) {
+      if (isItemMutedOfflineJob(item)) continue
+      const uidKey = item.uid ?? item.candidateRef
+      if (!uidKey) continue
+      const th = mergedThreadStates.get(uidKey)
+      if (isBossThreadCooledDown(item, th)) continue
+      if (item.origin === 'candidateInitiated') candPool.push(item)
+      else if (item.origin === 'recruiterInitiated') recPool.push(item)
+    }
+    candPool.sort(compareBossCheckPriority)
+    recPool.sort(compareBossCheckPriority)
+
+    const queue: Array<{
+      uid: string
+      candidateRef: string | null
+      origin?: string
+      reason: string
+    }> = []
+    const queuedUids = new Set<string>()
+    const tryAddItem = (item: CompactInboxItem): boolean => {
+      if (queue.length >= BOSS_MAX_HISTORY_CHECKS) return false
+      const uidKey = item.uid ?? item.candidateRef
+      if (!uidKey || queuedUids.has(uidKey)) return false
+      queuedUids.add(uidKey)
+      queue.push({
+        uid: uidKey,
+        candidateRef: item.candidateRef,
+        ...(item.origin ? { origin: item.origin } : {}),
+        reason: bossReasonOf(item)
+      })
+      return true
+    }
+    const tryAddBackstop = (bs: LedgerBackstopCandidate): boolean => {
+      if (queue.length >= BOSS_MAX_HISTORY_CHECKS) return false
+      if (!bs.uid || queuedUids.has(bs.uid)) return false
+      queuedUids.add(bs.uid)
+      queue.push({
+        uid: bs.uid,
+        candidateRef: bs.candidateRef,
+        origin: 'recruiterInitiated',
+        reason: bs.reason
+      })
+      return true
+    }
+
+    // Reserved fair quota: 2 candidateInitiated + 2 recruiterInitiated + 1 ledgerBackstop, then rollover up to 5
+    let candPicked = 0
+    for (const item of candPool) {
+      if (candPicked >= 2) break
+      if (tryAddItem(item)) candPicked += 1
+    }
+    let recPicked = 0
+    for (const item of recPool) {
+      if (recPicked >= 2) break
+      if (tryAddItem(item)) recPicked += 1
+    }
+    let bsPicked = 0
+    for (const bs of backstopResult.candidates) {
+      if (bsPicked >= 1) break
+      if (tryAddBackstop(bs)) bsPicked += 1
+    }
+    // Rollover remaining capacity up to BOSS_MAX_HISTORY_CHECKS
+    let ci = 0
+    let ri = 0
+    let bi = 0
+    while (
+      queue.length < BOSS_MAX_HISTORY_CHECKS &&
+      (ci < candPool.length || ri < recPool.length || bi < backstopResult.candidates.length)
+    ) {
+      if (ci < candPool.length) tryAddItem(candPool[ci++]!)
+      if (queue.length < BOSS_MAX_HISTORY_CHECKS && ri < recPool.length) tryAddItem(recPool[ri++]!)
+      if (queue.length < BOSS_MAX_HISTORY_CHECKS && bi < backstopResult.candidates.length) {
+        tryAddBackstop(backstopResult.candidates[bi++]!)
+      }
+    }
+    if (queue.length > 0) {
+      recommendedHistoryChecks = queue
+    }
   }
 
   const unmutedOtherJobPendingAttachments = finalPass.projected.otherJobPendingAttachments?.filter(

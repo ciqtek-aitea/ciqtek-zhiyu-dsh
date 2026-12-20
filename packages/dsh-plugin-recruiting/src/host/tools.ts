@@ -111,6 +111,7 @@ import { InboxReconcileStore } from './services/inbox-reconcile-store.js'
 import {
   analyzeHistoryMessagesForReconcile,
   computeCrossJobBacklogNotice,
+  extractPlatformOwnUserId,
   runUnifiedInboxReconcile
 } from './services/inbox-reconciler.js'
 import type { ConfigStore } from './services/config-store.js'
@@ -4726,7 +4727,12 @@ export function createRecruitingToolRegistry(
             {
               kind: 'inbox_reconciled',
               pendingAttachments: reconcileOutcome.pendingAttachmentsCount,
-              pendingReplies: reconcileOutcome.pendingRepliesCount
+              pendingReplies: reconcileOutcome.pendingRepliesCount,
+              unreadState: reconcileOutcome.projected.unreadState,
+              unknownUnreadSessions: reconcileOutcome.projected.unknownUnreadSessions,
+              pendingHistoryChecks:
+                reconcileOutcome.projected.reconcileSummary?.recommendedHistoryChecks?.length ?? 0,
+              backstopCount: reconcileOutcome.projected.reconcileSummary?.backstopCount ?? 0
             }
           )
           return formatAccountCliToolResult(
@@ -4907,10 +4913,11 @@ export function createRecruitingToolRegistry(
           input.candidateRef ??
           readFirstNonEmptyString(input.input, ['candidateRef', 'resumeNumber'])
         if (histTarget) {
+          const histOwnUid = extractPlatformOwnUserId(result.data) ?? resolved.accountId
           const histSummary = analyzeHistoryMessagesForReconcile(
             input.platform,
             result.data,
-            resolved.accountId
+            histOwnUid
           )
           await inboxReconcileStore
             .recordHistoryInspection(input.platform, resolved.accountId, histTarget, {
@@ -4919,6 +4926,13 @@ export function createRecruitingToolRegistry(
               sessionId: histSummary.sessionId ?? input.sessionId
             })
             .catch(() => undefined)
+        }
+        const invokeOpts = ambientInvokeToolOptions.getStore()
+        const activeSessionId = invokeOpts?.sessionId ?? 'default'
+        if (roundProgressTracker.getSnapshot(input.platform, resolved.accountId, activeSessionId)) {
+          roundProgressTracker.recordEvent(input.platform, resolved.accountId, activeSessionId, {
+            kind: 'history_checked'
+          })
         }
       }
       return formatAccountCliToolResult(result, resolved)
@@ -5032,6 +5046,7 @@ export function createRecruitingToolRegistry(
               uid: input.uid,
               out: input.out,
               execute: input.execute,
+              workspaceDir: resolved.slot.workspaceDir,
               // Defer autoMarkRead until AFTER SHA-256 verification & InboxReconcileStore check
               skipAutoMarkRead: true
             })

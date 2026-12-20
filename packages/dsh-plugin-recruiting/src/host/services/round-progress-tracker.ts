@@ -1,6 +1,7 @@
 import fs from 'node:fs/promises'
 import path from 'node:path'
 import type { PlatformId } from '../../shared/types.js'
+import type { InboxUnreadState } from './compact-card-projector.js'
 
 export const DEFAULT_ROUND_TARGET_GREETS: Readonly<Record<PlatformId, number>> = Object.freeze({
   boss: 10,
@@ -42,6 +43,10 @@ export interface RoundProgressSnapshot {
   inboxReconciledAtMs: number | null
   pendingAttachmentsRemaining: number
   pendingRepliesRemaining: number
+  inboxUnreadState: InboxUnreadState | null
+  unknownUnreadSessions: number | null
+  pendingHistoryChecksRemaining: number
+  backstopCount: number
   outboundReserveReached: boolean
   targetMet: boolean
   exitReason: RoundExitReason
@@ -116,6 +121,10 @@ interface ActiveRoundState {
   inboxReconciledAtMs: number | null
   pendingAttachmentsRemaining: number
   pendingRepliesRemaining: number
+  inboxUnreadState: InboxUnreadState | null
+  unknownUnreadSessions: number | null
+  pendingHistoryChecksRemaining: number
+  backstopCount: number
   outboundReserveReached: boolean
   flushedOnce: boolean
 }
@@ -133,7 +142,16 @@ export type RoundProgressEvent =
   | { kind: 'zhiyu_pushed'; count?: number }
   | { kind: 'invalid_attach_blocked' }
   | { kind: 'review_saved'; count?: number }
-  | { kind: 'inbox_reconciled'; pendingAttachments?: number; pendingReplies?: number }
+  | {
+      kind: 'inbox_reconciled'
+      pendingAttachments?: number
+      pendingReplies?: number
+      unreadState?: InboxUnreadState
+      unknownUnreadSessions?: number | null
+      pendingHistoryChecks?: number
+      backstopCount?: number
+    }
+  | { kind: 'history_checked' }
   | { kind: 'reply_handled' }
   | { kind: 'outbound_reserve_reached' }
 
@@ -169,14 +187,41 @@ function exitReasonLabelZh(reason: RoundExitReason): string {
 export function formatRoundProgressBanner(snapshot: Omit<RoundProgressSnapshot, 'progressBanner'>): string {
   const elapsed = snapshot.elapsedMinutes.toFixed(1)
   const budget = snapshot.timeBudgetMinutes.toFixed(1)
-  const inboxPart =
-    snapshot.inboxReconciledAtMs !== null
-      ? `收件已清(待收附件 ${snapshot.pendingAttachmentsRemaining} / 待复 ${snapshot.pendingRepliesRemaining}) · `
-      : '收件未清(请先调 recruit_channel_inbox) · '
+  const unreadState: InboxUnreadState = snapshot.inboxUnreadState ?? 'verified'
+  const isDegradedInbox =
+    unreadState === 'unverified_fallback' || unreadState === 'partial_unread'
+  const pendingChecks = Math.max(0, snapshot.pendingHistoryChecksRemaining ?? 0)
+  const backstop = Math.max(0, snapshot.backstopCount ?? 0)
+  let inboxPart: string
+  if (snapshot.inboxReconciledAtMs === null) {
+    inboxPart = '收件未清(请先调 recruit_channel_inbox) · '
+  } else if (unreadState === 'unverified_fallback') {
+    const unknownLabel =
+      typeof snapshot.unknownUnreadSessions === 'number'
+        ? String(snapshot.unknownUnreadSessions)
+        : '?'
+    inboxPart = `收件降级待核(未核验 ${unknownLabel} 人 · 推荐核查 ${pendingChecks} 人 · 待收附件 ${snapshot.pendingAttachmentsRemaining} / 待复 ${snapshot.pendingRepliesRemaining}) · `
+  } else if (unreadState === 'partial_unread') {
+    const unknownLabel =
+      typeof snapshot.unknownUnreadSessions === 'number'
+        ? String(snapshot.unknownUnreadSessions)
+        : '?'
+    inboxPart = `收件部分核验(未核验 ${unknownLabel} 人 · 推荐核查 ${pendingChecks} 人 · 待收附件 ${snapshot.pendingAttachmentsRemaining} / 待复 ${snapshot.pendingRepliesRemaining}) · `
+  } else if (pendingChecks > 0) {
+    inboxPart = `收件待核(推荐核查 ${pendingChecks} 人 · 待收附件 ${snapshot.pendingAttachmentsRemaining} / 待复 ${snapshot.pendingRepliesRemaining}) · `
+  } else if (backstop > 0) {
+    inboxPart = `收件已核(待收附件 ${snapshot.pendingAttachmentsRemaining} / 待复 ${snapshot.pendingRepliesRemaining} · 72h兜底 ${backstop} 人待抽查) · `
+  } else {
+    inboxPart = `收件已清(待收附件 ${snapshot.pendingAttachmentsRemaining} / 待复 ${snapshot.pendingRepliesRemaining}) · `
+  }
   if (snapshot.targetMet) {
     return `[本轮达标: ${inboxPart}已打招呼 ${snapshot.greetsSucceeded}/${snapshot.targetGreets} · 已读简历 ${snapshot.resumesRead} · 已耗时 ${elapsed}/${budget}m · 退出原因: ${exitReasonLabelZh(snapshot.exitReason)} · 可落盘并结束本轮向 @zp 汇报]`
   }
-  return `[本轮进度: ${inboxPart}已打招呼 ${snapshot.greetsSucceeded}/${snapshot.targetGreets} · 已读简历 ${snapshot.resumesRead} · 已耗时 ${elapsed}/${budget}m · 目标未达标，请继续翻页/换词/串行切岗，勿提前结束]`
+  const trailingGuidance =
+    snapshot.inboxReconciledAtMs !== null && isDegradedInbox && pendingChecks > 0
+      ? '请先对 recommendedHistoryChecks 与置顶候选人逐个调 recruit_channel_history 排查附件与回复，严禁跳过直接打招呼'
+      : '目标未达标，请继续翻页/换词/串行切岗，勿提前结束'
+  return `[本轮进度: ${inboxPart}已打招呼 ${snapshot.greetsSucceeded}/${snapshot.targetGreets} · 已读简历 ${snapshot.resumesRead} · 已耗时 ${elapsed}/${budget}m · ${trailingGuidance}]`
 }
 
 /**
@@ -241,6 +286,10 @@ export class RoundProgressTracker {
       inboxReconciledAtMs: null,
       pendingAttachmentsRemaining: 0,
       pendingRepliesRemaining: 0,
+      inboxUnreadState: null,
+      unknownUnreadSessions: null,
+      pendingHistoryChecksRemaining: 0,
+      backstopCount: 0,
       outboundReserveReached: false,
       flushedOnce: false
     }
@@ -293,6 +342,10 @@ export class RoundProgressTracker {
       inboxReconciledAtMs: state.inboxReconciledAtMs,
       pendingAttachmentsRemaining: state.pendingAttachmentsRemaining,
       pendingRepliesRemaining: state.pendingRepliesRemaining,
+      inboxUnreadState: state.inboxUnreadState,
+      unknownUnreadSessions: state.unknownUnreadSessions,
+      pendingHistoryChecksRemaining: state.pendingHistoryChecksRemaining,
+      backstopCount: state.backstopCount,
       outboundReserveReached: state.outboundReserveReached,
       targetMet,
       exitReason
@@ -343,6 +396,20 @@ export class RoundProgressTracker {
         state.inboxReconciledAtMs = state.lastEventAtMs
         state.pendingAttachmentsRemaining = Math.max(0, Math.trunc(event.pendingAttachments ?? 0))
         state.pendingRepliesRemaining = Math.max(0, Math.trunc(event.pendingReplies ?? 0))
+        state.inboxUnreadState = event.unreadState ?? 'verified'
+        state.unknownUnreadSessions =
+          typeof event.unknownUnreadSessions === 'number' &&
+          Number.isFinite(event.unknownUnreadSessions)
+            ? Math.max(0, Math.trunc(event.unknownUnreadSessions))
+            : null
+        state.pendingHistoryChecksRemaining = Math.max(
+          0,
+          Math.trunc(event.pendingHistoryChecks ?? 0)
+        )
+        state.backstopCount = Math.max(0, Math.trunc(event.backstopCount ?? 0))
+        break
+      case 'history_checked':
+        state.pendingHistoryChecksRemaining = Math.max(0, state.pendingHistoryChecksRemaining - 1)
         break
       case 'reply_handled':
         state.pendingRepliesRemaining = Math.max(0, state.pendingRepliesRemaining - 1)

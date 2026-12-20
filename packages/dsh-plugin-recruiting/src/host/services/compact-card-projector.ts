@@ -117,7 +117,7 @@ export interface CompactSourcingProjectionResult {
   compactProjected: true
 }
 
-export type InboxUnreadState = 'verified' | 'unverified_fallback'
+export type InboxUnreadState = 'verified' | 'partial_unread' | 'unverified_fallback'
 
 export interface InboxOriginCounts {
   recruiterInitiated: number
@@ -145,6 +145,7 @@ export interface InboxReconcileSummary {
   recommendedHistoryChecks?: Array<{
     uid: string
     candidateRef: string | null
+    origin?: string
     reason: string
   }>
 }
@@ -178,6 +179,7 @@ export interface CompactInboxItem {
   candidateState?: string
   latestMessageId?: string
   isNewOrChanged?: boolean
+  tsChanged?: boolean
   inTargetJobScope?: boolean
   attachmentState?: InboxAttachmentState
   replyTriageState?: InboxReplyTriageState
@@ -202,6 +204,7 @@ export interface CompactInboxProjectionResult {
   crossJobBacklogNotice?: CrossJobBacklogNotice
   ledgerBackstopCandidates?: LedgerBackstopCandidate[]
   reconcileSummary?: InboxReconcileSummary
+  partialUnread?: boolean
   nativeUnreadFallbackReason?: string
   artifactPath?: string
   incremental?: boolean
@@ -1297,7 +1300,108 @@ function classifyInboxOrigin(origin?: string | null): keyof InboxOriginCounts {
 const STAFF_OR_SYSTEM_ATTACHMENT_REQUEST_RE =
   /(?:已向对方|向对方|已向候选人|向候选人).{0,8}(?:索要|要|请求|申请).{0,6}(?:附件|简历)|(?:能否|可以|方便|麻烦|可否).{0,6}(?:发|发份|发一份|发一下|投|传|提供).{0,8}(?:附件|简历)|请(?:发|发份|发一份|发一下|传|提供)(?:您的?|一份)?(?:附件|简历)|求简历|索要(?:附件)?简历|等待对方(?:同意|回复|发送)(?:附件)?简历|对方尚未同意|已发送(?:索要|请求)(?:附件)?简历/i
 
-const CANDIDATE_ATTACHMENT_TEXT_HINT_RE = /附件|简历|pdf|docx|177|resume/i
+const CANDIDATE_ATTACHMENT_TEXT_HINT_RE = /附件|简历|pdf|docx|resume/i
+
+const ZHILIAN_SYSTEM_CARD_TYPES = new Set([100, 169, 343])
+const ZHILIAN_NON_ATTACHMENT_CARD_TYPES = new Set([11, 104, 313])
+const ZHILIAN_CURRENT_JOB_PREFIX_RE = /^当前沟通职位[：:]/
+const ZHILIAN_UNSUPPORTED_FALLBACK_TEXT = '当前版本不支持显示该内容'
+
+function isRealPlatformAccountId(accountId?: string | null): boolean {
+  if (!accountId) return false
+  const clean = accountId.trim()
+  if (!clean) return false
+  if (clean === 'default' || /^slot-\d+$/i.test(clean)) return false
+  return true
+}
+
+function tryParseJsonRecord(value: unknown): Record<string, unknown> | null {
+  if (value && typeof value === 'object' && !Array.isArray(value)) {
+    return value as Record<string, unknown>
+  }
+  if (typeof value === 'string') {
+    const trimmed = value.trim()
+    if (trimmed.startsWith('{')) {
+      try {
+        const parsed = JSON.parse(trimmed) as unknown
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+          return parsed as Record<string, unknown>
+        }
+      } catch {
+        return null
+      }
+    }
+  }
+  return null
+}
+
+/**
+ * Classifies Zhilian custom/system cards (e.g. type 169 / "当前沟通职位" / 100 / 343 / type 11 request /
+ * 104 job card / 313 online resume card) so they NEVER masquerade as candidate attachment resumes,
+ * while 100% preserving real candidate type 177 attachment cards and genuine candidate text replies.
+ */
+export function classifyZhilianCardPayload(rawObj: Record<string, unknown> | null): {
+  isSystemCard: boolean
+  isStaffRequestCard: boolean
+  isNonAttachmentCard: boolean
+  isExplicitType177Attachment: boolean
+  visibleText: string
+} {
+  if (!rawObj) {
+    return {
+      isSystemCard: false,
+      isStaffRequestCard: false,
+      isNonAttachmentCard: false,
+      isExplicitType177Attachment: false,
+      visibleText: ''
+    }
+  }
+  const nestedFromContent = tryParseJsonRecord(rawObj.content)
+  const effectiveObj =
+    rawObj.type === 'custom' && nestedFromContent ? nestedFromContent : rawObj
+  const innerContent =
+    tryParseJsonRecord(effectiveObj.content) ??
+    (nestedFromContent && nestedFromContent !== effectiveObj ? nestedFromContent : null)
+  const fallbackObj =
+    tryParseJsonRecord(effectiveObj.fallbackText) ?? tryParseJsonRecord(rawObj.fallbackText)
+
+  const numericType = Number(effectiveObj.type ?? rawObj.type)
+  const hasNumericType = Number.isFinite(numericType)
+  const title = pickStr(innerContent, ['title']) ?? pickStr(effectiveObj, ['title']) ?? ''
+  const receiverText = pickStr(fallbackObj, ['receiverText', 'senderText']) ?? ''
+  const plainText =
+    pickStr(rawObj, ['text', 'message']) ??
+    pickStr(effectiveObj, ['text', 'message']) ??
+    pickStr(innerContent, ['text', 'tips']) ??
+    ''
+  const visibleText = (plainText || receiverText || title).trim()
+
+  const isCurrentJobSeparator =
+    title === '当前沟通' ||
+    ZHILIAN_CURRENT_JOB_PREFIX_RE.test(receiverText) ||
+    ZHILIAN_CURRENT_JOB_PREFIX_RE.test(plainText)
+  const isUnsupportedPlaceholder =
+    visibleText.includes(ZHILIAN_UNSUPPORTED_FALLBACK_TEXT) ||
+    receiverText.includes(ZHILIAN_UNSUPPORTED_FALLBACK_TEXT)
+  const isSystemCard =
+    (hasNumericType && ZHILIAN_SYSTEM_CARD_TYPES.has(numericType)) ||
+    isCurrentJobSeparator ||
+    isUnsupportedPlaceholder
+  const isStaffRequestCard = hasNumericType && numericType === 11
+  const isNonAttachmentCard =
+    isSystemCard ||
+    isStaffRequestCard ||
+    (hasNumericType && ZHILIAN_NON_ATTACHMENT_CARD_TYPES.has(numericType))
+  const isExplicitType177Attachment = !isNonAttachmentCard && hasNumericType && numericType === 177
+
+  return {
+    isSystemCard,
+    isStaffRequestCard,
+    isNonAttachmentCard,
+    isExplicitType177Attachment,
+    visibleText
+  }
+}
 
 function isPendingInboxAttachment(item: CompactInboxItem): boolean {
   if (item.attachmentState === 'downloaded_verified') return false
@@ -1318,57 +1422,88 @@ function parseZhilianLastSentencePreview(
   senderType: 'CANDIDATE' | 'STAFF' | 'SYSTEM' | null
   hasAttachmentCard: boolean
   hasExplicitAttachmentCard: boolean
+  isNonAttachmentCard: boolean
 } {
-  let obj: Record<string, unknown> | null = null
-  if (typeof raw === 'string' && raw.trim().startsWith('{')) {
-    try {
-      const parsed = JSON.parse(raw) as unknown
-      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-        obj = parsed as Record<string, unknown>
-      }
-    } catch {
-      obj = null
-    }
-  } else if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
-    obj = raw as Record<string, unknown>
-  }
+  const obj = tryParseJsonRecord(raw)
   if (!obj) {
     const plain = typeof raw === 'string' ? raw.trim() : ''
+    if (!plain || plain.startsWith('{')) {
+      return {
+        text: null,
+        sendTime: null,
+        senderType: null,
+        hasAttachmentCard: false,
+        hasExplicitAttachmentCard: false,
+        isNonAttachmentCard: false
+      }
+    }
+    if (
+      ZHILIAN_CURRENT_JOB_PREFIX_RE.test(plain) ||
+      plain.includes(ZHILIAN_UNSUPPORTED_FALLBACK_TEXT)
+    ) {
+      return {
+        text: plain,
+        sendTime: null,
+        senderType: 'SYSTEM',
+        hasAttachmentCard: false,
+        hasExplicitAttachmentCard: false,
+        isNonAttachmentCard: true
+      }
+    }
     const isStaffOrSysRequest = STAFF_OR_SYSTEM_ATTACHMENT_REQUEST_RE.test(plain)
     return {
-      text: plain || null,
+      text: plain,
       sendTime: null,
       senderType: null,
-      hasAttachmentCard: !isStaffOrSysRequest && /附件简历|177/.test(plain),
-      hasExplicitAttachmentCard: false
+      hasAttachmentCard: !isStaffOrSysRequest && /附件简历/.test(plain),
+      hasExplicitAttachmentCard: false,
+      isNonAttachmentCard: false
     }
   }
-  const text = pickStr(obj, ['text', 'content', 'message']) ?? ''
+
+  const card = classifyZhilianCardPayload(obj)
+  const rawContentStr =
+    typeof obj.content === 'string' && !obj.content.trim().startsWith('{') ? obj.content.trim() : ''
+  const text = card.visibleText || pickStr(obj, ['text', 'message']) || rawContentStr
   const sendTime = pickStr(obj, ['sendTime', 'time', 'msgTime'])
-  const rawType = Number(obj.type)
   const rawSenderType = pickStr(obj, ['senderType', 'lastSenderType', 'fromRole'])?.toUpperCase()
   const senderId = pickStr(obj, ['senderId', 'from'])
+
   let senderType: 'CANDIDATE' | 'STAFF' | 'SYSTEM' | null = null
-  if (rawSenderType === 'STAFF' || rawSenderType === 'HR' || rawSenderType === 'RECRUITER') {
+  // System/HR structural cards ALWAYS take precedence over raw senderId (Zhilian sets senderId=candidate_uid on type 169!)
+  if (card.isSystemCard) {
+    senderType = 'SYSTEM'
+  } else if (card.isStaffRequestCard) {
+    senderType = 'STAFF'
+  } else if (rawSenderType === 'STAFF' || rawSenderType === 'HR' || rawSenderType === 'RECRUITER') {
     senderType = 'STAFF'
   } else if (rawSenderType === 'CANDIDATE' || rawSenderType === 'TALENT' || rawSenderType === 'USER') {
     senderType = 'CANDIDATE'
   } else if (rawSenderType === 'SYSTEM' || rawSenderType === 'SYS') {
     senderType = 'SYSTEM'
-  } else if (ownAccountId && senderId) {
-    senderType = senderId === ownAccountId ? 'STAFF' : 'CANDIDATE'
+  } else if (senderId === '0' || senderId?.toLowerCase() === 'system') {
+    senderType = 'SYSTEM'
+  } else if (isRealPlatformAccountId(ownAccountId) && senderId) {
+    senderType = senderId === ownAccountId!.trim() ? 'STAFF' : 'CANDIDATE'
   }
+
   const isStaffOrSystem = senderType === 'STAFF' || senderType === 'SYSTEM'
   const isStaffOrSysRequest = STAFF_OR_SYSTEM_ATTACHMENT_REQUEST_RE.test(text)
-  const hasExplicitAttachmentCard = !isStaffOrSystem && rawType === 177
+  const hasExplicitAttachmentCard = !isStaffOrSystem && card.isExplicitType177Attachment
   const hasAttachmentCard =
-    hasExplicitAttachmentCard || (!isStaffOrSystem && !isStaffOrSysRequest && /附件简历/.test(text))
+    hasExplicitAttachmentCard ||
+    (!isStaffOrSystem &&
+      !card.isNonAttachmentCard &&
+      !isStaffOrSysRequest &&
+      !text.trim().startsWith('{') &&
+      /附件简历/.test(text))
   return {
     text: text || null,
     sendTime,
     senderType,
     hasAttachmentCard,
-    hasExplicitAttachmentCard
+    hasExplicitAttachmentCard,
+    isNonAttachmentCard: card.isNonAttachmentCard
   }
 }
 
@@ -1497,6 +1632,10 @@ export async function projectCompactInboxOutputDetailed(
     const parsedSentence = rec.lastSentence
       ? parseZhilianLastSentencePreview(rec.lastSentence, accountId)
       : null
+    const directCard =
+      platform === 'zhilian' && (rec.type === 'custom' || typeof rec.content === 'string')
+        ? classifyZhilianCardPayload(rec)
+        : null
     const lastMsgTime =
       pickStr(rec, [
         'lastMsgTime',
@@ -1520,8 +1659,21 @@ export async function projectCompactInboxOutputDetailed(
       pickStr(rec, ['lastMessage', 'latestMsgText', 'lastText', 'lastMsg']) ??
       pickStr(convSummary, ['latestMsgText', 'lastMessage']) ??
       parsedSentence?.text ??
+      directCard?.visibleText ??
       ''
     const lastMessage = clampText(lastTextRaw, 120)
+
+    const isZhilianSystemText =
+      platform === 'zhilian' &&
+      (ZHILIAN_CURRENT_JOB_PREFIX_RE.test(lastTextRaw.trim()) ||
+        lastTextRaw.includes(ZHILIAN_UNSUPPORTED_FALLBACK_TEXT) ||
+        directCard?.isSystemCard === true ||
+        parsedSentence?.senderType === 'SYSTEM')
+    const isZhilianNonAttachmentCard =
+      platform === 'zhilian' &&
+      (isZhilianSystemText ||
+        directCard?.isNonAttachmentCard === true ||
+        parsedSentence?.isNonAttachmentCard === true)
 
     const rawSenderType =
       pickStr(rec, ['lastSenderType'])?.toUpperCase() ??
@@ -1529,7 +1681,11 @@ export async function projectCompactInboxOutputDetailed(
       null
     let lastSenderType: 'CANDIDATE' | 'STAFF' | 'SYSTEM' | null =
       parsedSentence?.senderType ?? null
-    if (rawSenderType === 'STAFF' || rawSenderType === 'HR' || rawSenderType === 'RECRUITER' || rawSenderType === 'OUTBOUND') {
+    if (isZhilianSystemText) {
+      lastSenderType = 'SYSTEM'
+    } else if (directCard?.isStaffRequestCard) {
+      lastSenderType = 'STAFF'
+    } else if (rawSenderType === 'STAFF' || rawSenderType === 'HR' || rawSenderType === 'RECRUITER' || rawSenderType === 'OUTBOUND') {
       lastSenderType = 'STAFF'
     } else if (
       rawSenderType === 'CANDIDATE' ||
@@ -1540,8 +1696,8 @@ export async function projectCompactInboxOutputDetailed(
       lastSenderType = 'CANDIDATE'
     } else if (rawSenderType === 'SYSTEM' || rawSenderType === 'SYS') {
       lastSenderType = 'SYSTEM'
-    } else if (accountId && pickStr(rec, ['lastSenderId'])) {
-      lastSenderType = pickStr(rec, ['lastSenderId']) === accountId ? 'STAFF' : 'CANDIDATE'
+    } else if (isRealPlatformAccountId(accountId) && pickStr(rec, ['lastSenderId'])) {
+      lastSenderType = pickStr(rec, ['lastSenderId']) === accountId!.trim() ? 'STAFF' : 'CANDIDATE'
     }
 
     const isStaffOrSystem = lastSenderType === 'STAFF' || lastSenderType === 'SYSTEM'
@@ -1555,20 +1711,26 @@ export async function projectCompactInboxOutputDetailed(
     const hasExplicitAttachmentCard = Boolean(
       pendingResumeAccept ||
         (!isStaffOrSystem &&
-          (rec.hasAttachment === true ||
-            rec.hasAttachmentCard === true ||
+          !isZhilianNonAttachmentCard &&
+          (rec.hasExplicitAttachmentCard === true ||
+            rec.hasAttachment === true ||
+            (rec.hasAttachmentCard === true &&
+              !STAFF_OR_SYSTEM_ATTACHMENT_REQUEST_RE.test(lastTextRaw)) ||
             convSummary?.hasAttachmentCard === true ||
-            parsedSentence?.hasExplicitAttachmentCard === true))
+            parsedSentence?.hasExplicitAttachmentCard === true ||
+            directCard?.isExplicitType177Attachment === true))
     )
     const hasCandidateTextAttachmentHint = Boolean(
       !isStaffOrSystem &&
+        !isZhilianNonAttachmentCard &&
+        !lastTextRaw.trim().startsWith('{') &&
         !STAFF_OR_SYSTEM_ATTACHMENT_REQUEST_RE.test(lastTextRaw) &&
         (parsedSentence?.hasAttachmentCard === true ||
           CANDIDATE_ATTACHMENT_TEXT_HINT_RE.test(lastTextRaw))
     )
     const hasAttachmentHint = Boolean(
       hasExplicitAttachmentCard ||
-        (!isStaffOrSystem && rec.hasAttachmentHint === true) ||
+        (!isStaffOrSystem && !isZhilianNonAttachmentCard && rec.hasAttachmentHint === true) ||
         hasCandidateTextAttachmentHint
     )
 
@@ -1578,40 +1740,55 @@ export async function projectCompactInboxOutputDetailed(
       (uid ? threadStates?.get(uid) : undefined) ??
       (candidateRef ? threadStates?.get(candidateRef) : undefined)
 
+    const msgTimeMs = parseTimestampMs(lastMsgTime)
+    const isHistoryVerifiedNoAttachment = Boolean(
+      threadState?.historyVerifiedNoAttachmentMsgTimeMs != null &&
+        (msgTimeMs === null || msgTimeMs <= threadState.historyVerifiedNoAttachmentMsgTimeMs)
+    )
+
     const isVerifiedInLedger = Boolean(
       (canonicalUid && ledgerIndex.verifiedAttachmentUids.has(canonicalUid)) ||
         (uid && ledgerIndex.verifiedAttachmentUids.has(uid)) ||
         threadState?.attachmentState === 'downloaded_verified'
     )
-    const shouldHealLegacyStaffPending = Boolean(
+    const shouldHealLegacyFalsePending = Boolean(
       threadState?.attachmentState === 'pending_download' &&
-        lastSenderType === 'STAFF' &&
-        !hasAttachmentHint &&
-        !pendingResumeAccept &&
-        !hasExplicitAttachmentCard &&
-        threadState.attachmentEvidence !== 'card' &&
-        threadState.attachmentEvidence !== 'history' &&
-        threadState.attachmentEvidence !== 'accept'
+        (isHistoryVerifiedNoAttachment ||
+          ((lastSenderType === 'STAFF' || lastSenderType === 'SYSTEM') &&
+            !hasAttachmentHint &&
+            !pendingResumeAccept &&
+            !hasExplicitAttachmentCard &&
+            threadState.attachmentEvidence !== 'card' &&
+            threadState.attachmentEvidence !== 'history' &&
+            threadState.attachmentEvidence !== 'accept'))
     )
+    const effectiveHasAttachmentHint = isHistoryVerifiedNoAttachment ? false : hasAttachmentHint
+    const effectiveHasExplicitAttachmentCard = isHistoryVerifiedNoAttachment
+      ? false
+      : hasExplicitAttachmentCard
+    const effectivePendingResumeAccept = isHistoryVerifiedNoAttachment
+      ? false
+      : pendingResumeAccept
     const attachmentState: InboxAttachmentState | undefined = isVerifiedInLedger
       ? 'downloaded_verified'
-      : pendingResumeAccept
+      : effectivePendingResumeAccept
         ? 'pending_accept'
-        : hasAttachmentHint
+        : effectiveHasAttachmentHint
           ? 'pending_download'
-          : shouldHealLegacyStaffPending
+          : shouldHealLegacyFalsePending
             ? 'none'
             : threadState?.attachmentState
 
-    const msgTimeMs = parseTimestampMs(lastMsgTime)
     const hasNewerThanHandled = Boolean(
       threadState &&
         threadState.lastHandledMsgTimeMs !== null &&
         msgTimeMs !== null &&
         msgTimeMs > threadState.lastHandledMsgTimeMs
     )
+    const tsChanged = rec.tsChanged === true
     const isNewOrChanged = Boolean(
       rec.isNewOrChanged === true ||
+        tsChanged ||
         (conversationId && newOrChangedSet.has(conversationId)) ||
         hasNewerThanHandled ||
         (attachmentState === 'pending_accept' || attachmentState === 'pending_download')
@@ -1638,7 +1815,7 @@ export async function projectCompactInboxOutputDetailed(
       uid,
       candidateRef,
       unreadCount,
-      hasAttachmentHint,
+      hasAttachmentHint: effectiveHasAttachmentHint,
       ledgerStatus
     }
     if (name) item.name = name
@@ -1654,8 +1831,8 @@ export async function projectCompactInboxOutputDetailed(
     if (oppositeImId) item.oppositeImId = oppositeImId
     if (sessionType) item.sessionType = sessionType
     if (hasChatSession !== undefined) item.hasChatSession = hasChatSession
-    if (hasExplicitAttachmentCard) item.hasExplicitAttachmentCard = true
-    if (pendingResumeAccept) item.pendingResumeAccept = true
+    if (effectiveHasExplicitAttachmentCard) item.hasExplicitAttachmentCard = true
+    if (effectivePendingResumeAccept) item.pendingResumeAccept = true
     if (lastMessage) item.lastMessage = lastMessage
     if (lastSenderType) item.lastSenderType = lastSenderType
     if (lastMsgTime) item.lastMsgTime = lastMsgTime
@@ -1664,10 +1841,11 @@ export async function projectCompactInboxOutputDetailed(
     if (candidateState) item.candidateState = candidateState
     if (latestMessageId) item.latestMessageId = latestMessageId
     if (isNewOrChanged) item.isNewOrChanged = true
+    if (tsChanged) item.tsChanged = true
     if (targetJobSet !== null) item.inTargetJobScope = inTargetJobScope
     if (attachmentState) item.attachmentState = attachmentState
     const effectiveReplyTriageState =
-      shouldHealLegacyStaffPending && threadState?.replyTriageState === 'needs_download'
+      shouldHealLegacyFalsePending && threadState?.replyTriageState === 'needs_download'
         ? 'none'
         : threadState?.replyTriageState
     if (effectiveReplyTriageState) item.replyTriageState = effectiveReplyTriageState
@@ -1676,18 +1854,20 @@ export async function projectCompactInboxOutputDetailed(
   }
 
   // Deterministic 4-tier priority sort:
-  // (1) pendingAttachments -> (2) isNewOrChanged -> (3) recruiterInitiated (candidate replied) & unread -> (4) lastMsgTime DESC
+  // (1) pendingAttachments -> (2) verified unread -> (3) isNewOrChanged / tsChanged -> (4) recruiterInitiated (candidate replied) -> (5) lastMsgTime DESC
   allItems.sort((a, b) => {
     const attDelta = Number(isPendingInboxAttachment(b)) - Number(isPendingInboxAttachment(a))
     if (attDelta !== 0) return attDelta
-    const changedDelta = Number(b.isNewOrChanged === true) - Number(a.isNewOrChanged === true)
+    const aHasUnread = (a.unreadCount ?? 0) > 0 ? 1 : 0
+    const bHasUnread = (b.unreadCount ?? 0) > 0 ? 1 : 0
+    if (bHasUnread !== aHasUnread) return bHasUnread - aHasUnread
+    const changedDelta =
+      Number(b.isNewOrChanged === true || b.tsChanged === true) -
+      Number(a.isNewOrChanged === true || a.tsChanged === true)
     if (changedDelta !== 0) return changedDelta
     const aRecReply = a.origin === 'recruiterInitiated' && a.lastSenderType !== 'STAFF' ? 1 : 0
     const bRecReply = b.origin === 'recruiterInitiated' && b.lastSenderType !== 'STAFF' ? 1 : 0
     if (bRecReply !== aRecReply) return bRecReply - aRecReply
-    const aHasUnread = (a.unreadCount ?? 0) > 0 ? 1 : 0
-    const bHasUnread = (b.unreadCount ?? 0) > 0 ? 1 : 0
-    if (bHasUnread !== aHasUnread) return bHasUnread - aHasUnread
     const aTs = parseTimestampMs(a.lastMsgTime) ?? 0
     const bTs = parseTimestampMs(b.lastMsgTime) ?? 0
     return bTs - aTs
@@ -1702,27 +1882,45 @@ export async function projectCompactInboxOutputDetailed(
     byOriginCounts[classifyInboxOrigin(item.origin)] += 1
   }
 
-  // Inline budget allocation with guaranteed >= 50% quota for pendingAttachments + recruiterInitiated
+  // 4-phase deterministic inline budget allocation (Item #501):
+  // Phase 1: Always admit pending undownloaded attachments first (never squeezed out by old backlog)
+  // Phase 2: Interleave verified-unread / tsChanged / isNewOrChanged items 1:1 across recruiter & candidate origins
+  // Phase 3: Guarantee floors: >=50% remaining budget for recruiterInitiated AND >=30% (and >=3 items) for candidateInitiated
+  // Phase 4: Fill leftover budget 1:1 interleaved across deferredRecruiter & deferredCandidate, then unknown
   const totalBudget = Math.max(2_400, maxInlineBytes - 1_200)
   const pendingItems: CompactInboxItem[] = []
-  const recruiterItems: CompactInboxItem[] = []
-  const otherItems: CompactInboxItem[] = []
+  const priorityRecruiter: CompactInboxItem[] = []
+  const priorityCandidate: CompactInboxItem[] = []
+  const regularRecruiter: CompactInboxItem[] = []
+  const regularCandidate: CompactInboxItem[] = []
+  const unknownItems: CompactInboxItem[] = []
+
+  const isPrioritySignal = (item: CompactInboxItem): boolean =>
+    (item.unreadCount ?? 0) > 0 || item.tsChanged === true || item.isNewOrChanged === true
+
   for (const item of allItems) {
     if (isPendingInboxAttachment(item)) {
       pendingItems.push(item)
     } else if (item.origin === 'recruiterInitiated') {
-      recruiterItems.push(item)
+      if (isPrioritySignal(item)) priorityRecruiter.push(item)
+      else regularRecruiter.push(item)
+    } else if (item.origin === 'candidateInitiated') {
+      if (isPrioritySignal(item)) priorityCandidate.push(item)
+      else regularCandidate.push(item)
     } else {
-      otherItems.push(item)
+      unknownItems.push(item)
     }
   }
 
   const inlineItems: CompactInboxItem[] = []
   const includedSet = new Set<CompactInboxItem>()
   let remainingBudget = totalBudget
+  const byteSizeOf = (item: CompactInboxItem): number =>
+    Buffer.byteLength(JSON.stringify(item), 'utf8') + 2
 
   const tryPush = (item: CompactInboxItem, capRemaining: number): boolean => {
-    const serializedLen = Buffer.byteLength(JSON.stringify(item), 'utf8') + 2
+    if (includedSet.has(item)) return false
+    const serializedLen = byteSizeOf(item)
     if (inlineItems.length > 0 && serializedLen > capRemaining) return false
     inlineItems.push(item)
     includedSet.add(item)
@@ -1730,30 +1928,132 @@ export async function projectCompactInboxOutputDetailed(
     return true
   }
 
-  // Phase 1: Always admit pending undownloaded attachments first (never squeezed out by old backlog)
+  // Phase 1: Pending attachments always win top slots
   for (const item of pendingItems) {
     if (!tryPush(item, Math.max(0, remainingBudget))) break
   }
 
-  // Phase 2: Reserve at least 50% of total budget (minus pending attachments) for recruiterInitiated
-  const priorityMinBytes = Math.floor(totalBudget * 0.5)
-  const usedSoFar = totalBudget - remainingBudget
-  let recruiterTargetFloor = Math.max(0, priorityMinBytes - usedSoFar)
-  const deferredRecruiter: CompactInboxItem[] = []
-  for (const item of recruiterItems) {
-    const serializedLen = Buffer.byteLength(JSON.stringify(item), 'utf8') + 2
-    if (
-      (recruiterTargetFloor > 0 || otherItems.length === 0) &&
-      tryPush(item, Math.max(0, remainingBudget))
-    ) {
-      recruiterTargetFloor = Math.max(0, recruiterTargetFloor - serializedLen)
+  const budgetAfterPending = Math.max(0, remainingBudget)
+  const allCandidatePool = [...priorityCandidate, ...regularCandidate]
+  const allRecruiterPool = [...priorityRecruiter, ...regularRecruiter]
+  const candidateFloorMinItems = Math.min(3, allCandidatePool.length)
+  const candidateFloorTargetBytes =
+    allCandidatePool.length > 0 ? Math.floor(budgetAfterPending * 0.3) : 0
+  const recruiterFloorTargetBytes =
+    allRecruiterPool.length > 0 ? Math.floor(budgetAfterPending * 0.5) : 0
+
+  let candidateBytesAdmitted = 0
+  let candidateCountAdmitted = 0
+  let recruiterBytesAdmitted = 0
+
+  const estimateCandidateReserveBytes = (): number => {
+    if (allCandidatePool.length === 0) return 0
+    const remainingMinItems = Math.max(0, candidateFloorMinItems - candidateCountAdmitted)
+    let minItemBytes = 0
+    if (remainingMinItems > 0) {
+      let counted = 0
+      for (const c of allCandidatePool) {
+        if (includedSet.has(c)) continue
+        minItemBytes += byteSizeOf(c)
+        counted += 1
+        if (counted >= remainingMinItems) break
+      }
+    }
+    const floorBytesLeft = Math.max(0, candidateFloorTargetBytes - candidateBytesAdmitted)
+    return Math.max(minItemBytes, floorBytesLeft)
+  }
+
+  // Phase 2: Interleave priority items (verified unread / tsChanged / isNewOrChanged) 1:1 across origins
+  let pRecIdx = 0
+  let pCandIdx = 0
+  while (
+    remainingBudget > 0 &&
+    (pRecIdx < priorityRecruiter.length || pCandIdx < priorityCandidate.length)
+  ) {
+    let pushedAny = false
+    if (pRecIdx < priorityRecruiter.length) {
+      const item = priorityRecruiter[pRecIdx++]!
+      const len = byteSizeOf(item)
+      const candReserve = estimateCandidateReserveBytes()
+      const capForRec = Math.max(0, remainingBudget - candReserve)
+      if (tryPush(item, capForRec)) {
+        recruiterBytesAdmitted += len
+        pushedAny = true
+      }
+    }
+    if (pCandIdx < priorityCandidate.length && remainingBudget > 0) {
+      const item = priorityCandidate[pCandIdx++]!
+      const len = byteSizeOf(item)
+      const recReserve =
+        allRecruiterPool.length > 0
+          ? Math.max(0, recruiterFloorTargetBytes - recruiterBytesAdmitted)
+          : 0
+      const needCandFloor =
+        candidateCountAdmitted < candidateFloorMinItems ||
+        candidateBytesAdmitted < candidateFloorTargetBytes
+      const capForCand = needCandFloor
+        ? Math.max(0, remainingBudget)
+        : Math.max(0, remainingBudget - recReserve)
+      if (tryPush(item, capForCand)) {
+        candidateBytesAdmitted += len
+        candidateCountAdmitted += 1
+        pushedAny = true
+      }
+    }
+    if (!pushedAny) break
+  }
+
+  // Phase 3a: Satisfy guaranteed recruiterInitiated floor (>= 50% of post-pending budget) while preserving candidate floor
+  for (const item of allRecruiterPool) {
+    if (includedSet.has(item)) continue
+    if (recruiterBytesAdmitted >= recruiterFloorTargetBytes && allCandidatePool.length > 0) break
+    const len = byteSizeOf(item)
+    const candReserve = estimateCandidateReserveBytes()
+    const capForRec = Math.max(0, remainingBudget - candReserve)
+    if (tryPush(item, capForRec)) {
+      recruiterBytesAdmitted += len
     } else {
-      deferredRecruiter.push(item)
+      break
     }
   }
 
-  // Phase 3: Fill remaining budget interleaved/ordered by remaining recruiterInitiated then otherItems
-  for (const item of [...deferredRecruiter, ...otherItems]) {
+  // Phase 3b: Satisfy guaranteed candidateInitiated floor (>= 30% of post-pending budget AND >= 3 items when available)
+  for (const item of allCandidatePool) {
+    if (includedSet.has(item)) continue
+    if (
+      candidateCountAdmitted >= candidateFloorMinItems &&
+      candidateBytesAdmitted >= candidateFloorTargetBytes
+    ) {
+      break
+    }
+    const len = byteSizeOf(item)
+    if (tryPush(item, Math.max(0, remainingBudget))) {
+      candidateBytesAdmitted += len
+      candidateCountAdmitted += 1
+    } else {
+      break
+    }
+  }
+
+  // Phase 4: Fill leftover budget interleaved 1:1 across remaining recruiterInitiated & candidateInitiated, then unknown
+  const deferredRecruiter = allRecruiterPool.filter((item) => !includedSet.has(item))
+  const deferredCandidate = allCandidatePool.filter((item) => !includedSet.has(item))
+  let dRecIdx = 0
+  let dCandIdx = 0
+  while (
+    remainingBudget > 0 &&
+    (dRecIdx < deferredRecruiter.length || dCandIdx < deferredCandidate.length)
+  ) {
+    let pushed = false
+    if (dRecIdx < deferredRecruiter.length) {
+      if (tryPush(deferredRecruiter[dRecIdx++]!, remainingBudget)) pushed = true
+    }
+    if (dCandIdx < deferredCandidate.length && remainingBudget > 0) {
+      if (tryPush(deferredCandidate[dCandIdx++]!, remainingBudget)) pushed = true
+    }
+    if (!pushed) break
+  }
+  for (const item of unknownItems) {
     if (remainingBudget <= 0) break
     if (!tryPush(item, remainingBudget)) continue
   }
@@ -1776,20 +2076,33 @@ export async function projectCompactInboxOutputDetailed(
 
   const rawUnknownSessions = pickNum(rawData, ['unknownUnreadSessions']) ?? 0
   const unknownUnreadSessions = Math.max(rawUnknownSessions, nullUnreadItemsCount)
+  const rawObservedUnread = pickNum(rawData, ['observedUnreadSessions']) ?? 0
+  const isPartialUnread =
+    rawData.partialUnread === true ||
+    (unknownUnreadSessions > 0 && (observedUnreadTotal > 0 || rawObservedUnread > 0))
   const unreadState: InboxUnreadState =
-    unknownUnreadSessions > 0 ? 'unverified_fallback' : 'verified'
+    unknownUnreadSessions > 0
+      ? isPartialUnread
+        ? 'partial_unread'
+        : 'unverified_fallback'
+      : rawData.partialUnread === true
+        ? 'partial_unread'
+        : 'verified'
   const rawExplicitUnread = pickNum(rawData, ['unreadTotal', 'unreadConversationCount', 'totalUnread'])
   const reportedUnreadTotal: number | null =
-    unknownUnreadSessions > 0
-      ? observedUnreadTotal > 0
-        ? observedUnreadTotal
-        : null
-      : (rawExplicitUnread ?? observedUnreadTotal)
+    unknownUnreadSessions > 0 ? null : (rawExplicitUnread ?? observedUnreadTotal)
 
+  const fallbackReason =
+    typeof rawData.nativeUnreadFallbackReason === 'string' &&
+    rawData.nativeUnreadFallbackReason.trim()
+      ? rawData.nativeUnreadFallbackReason.trim()
+      : null
   const unreadWarningZh =
-    unknownUnreadSessions > 0
-      ? `当前为联系人降级回退快照，存在 ${unknownUnreadSessions} 条未核验未读计数会话，严禁误判为 0 未读；请优先核查顶部我发起/疑似附件会话。`
-      : undefined
+    unreadState === 'partial_unread'
+      ? `当前为部分未读核验快照（已确认 ${observedUnreadTotal} 条未读，仍有 ${unknownUnreadSessions} 条未核验未读计数会话${fallbackReason ? `；原因：${fallbackReason}` : ''}），严禁误判为 0 未读或收件已清；请优先核查已确认未读与 recommendedHistoryChecks 置顶候选人。`
+      : unreadState === 'unverified_fallback'
+        ? `当前为联系人降级回退快照，存在 ${unknownUnreadSessions} 条未核验未读计数会话${fallbackReason ? `（原因：${fallbackReason}）` : ''}，严禁误判为 0 未读或收件已清；请优先对 recommendedHistoryChecks 及顶部我发起/候选人主动会话逐个调用 recruit_channel_history 核查。`
+        : undefined
 
   const projected: CompactInboxProjectionResult = {
     platform,
@@ -1798,6 +2111,7 @@ export async function projectCompactInboxOutputDetailed(
     unreadTotal: reportedUnreadTotal,
     unreadState,
     unknownUnreadSessions,
+    ...(isPartialUnread ? { partialUnread: true } : {}),
     ...(unreadWarningZh ? { unreadWarningZh } : {}),
     count: inlineItems.length,
     inlineTruncatedCount: Math.max(0, allItems.length - inlineItems.length),

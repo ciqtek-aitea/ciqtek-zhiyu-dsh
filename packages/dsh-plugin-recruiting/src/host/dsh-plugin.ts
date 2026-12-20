@@ -363,7 +363,7 @@ export const RECRUITING_SCHEDULED_SOP_SECTION_ORDER = 110 as const
 export const RECRUITING_SCHEDULED_ROUND_SOP_V3 = [
   '## 引擎动态定时寻聘规范（SOP V3 · 实时覆盖旧版定时任务提示词）',
   '触发与边界：仅当本轮由**招聘定时任务**触发（`[SCHEDULE REMINDER BATCH]` / 定时寻聘轮 / 定时进展汇报）时生效；**明确排除非招聘定时任务（如科技早报、销售提成等）**，且严格遵守猎聘冻结与本机 `disabledPlatforms` 策略（仅覆盖已开放的 BOSS直聘 / 智联招聘）。本动态规范**自动覆盖存量旧版定时任务提示词中的过时或遗漏步骤**，同时 100% 保留任务中 HR 原定的岗位名称、打招呼目标数、初筛标准、面试官路由与账号绑定：',
-  '1. **先清存量与跨岗附件**：每轮首步先调 `recruit_channel_inbox({ platform, mode: "reconcile" })` 清点全账号待收附件（含跨岗与 72h 兜底）及候选人回复，优先下载附件原件入校准台（BOSS 待接受先 `accept_attachment` 再 `download`），只读 `history` 绝不提前清红点；',
+  '1. **先清存量与跨岗附件**：每轮首步先调 `recruit_channel_inbox({ platform, mode: "reconcile" })` 清点全账号待收附件（含跨岗与 72h 兜底）及候选人回复，BOSS 遇降级或部分核验须先按 `recommendedHistoryChecks` 逐人调 `recruit_channel_history` 核查、绝不跳过直接打招呼；优先下载附件原件入校准台（BOSS 待接受先 `accept_attachment` 再 `download`），只读 `history` 绝不提前清红点；',
   '2. **站内沟通补证必带原话落盘**：在站内沟通或读取聊天记录中确认到简历未体现的关键实操经历、核心技能/设备工艺、资格证书（如叉车证）、期望薪资、到岗时间、意向城市或在职状态时，调 `recruit_round_save_review` 同步写入 `communicationConfirmations`（必填 `topic`/`label`/`conclusion`/`candidateQuote` 候选人原话摘录，严禁脑补、严禁写手机号/邮箱/微信/身份证）与 `handoffProfile`，推知遇时自动随 `profile + reason` 呈现给面试官；',
   '3. **BOSS 搜索畅聊卡真实查余量 + 零空转请示**：BOSS 搜索池未授权时绝不空翻，调 `recruit_channel_quota({ platform: "boss" })` 查真实 `search-chat` 余量——`0` 张直接走免费推荐池，`>0` 张一次性报出真实余量请示 HR 对话同意（严禁提不存在的「BOSS 页签预算开关」），由 `@zp` 获批后一键解锁不限单轮上限；',
   '4. **跨岗积压主动诉说 & 停招老岗一次性归档**：收到 `crossJobBacklogNotice` / `crossJobBacklogNotices`（含定时进展汇报调用 `recruit_local_ledger_summary`）时，在汇报末尾用 1–2 行业务人话主动告知其他在招岗真实积压，并对未询问过的已下线停招老岗一次性问 HR 是否归档静音。'
@@ -1512,6 +1512,7 @@ export function projectRecruitingInboxOutput(
     const lastMessage = readStr(rec, ['lastMessage', 'latestMsgText', 'lastText'])
     const lastSenderType = readStr(rec, ['lastSenderType'])
     const isNewOrChanged = typeof rec.isNewOrChanged === 'boolean' ? rec.isNewOrChanged : null
+    const tsChanged = typeof rec.tsChanged === 'boolean' ? rec.tsChanged : null
     const inTargetJobScope = typeof rec.inTargetJobScope === 'boolean' ? rec.inTargetJobScope : null
     const attachmentState = readStr(rec, ['attachmentState'])
     const replyTriageState = readStr(rec, ['replyTriageState'])
@@ -1547,6 +1548,7 @@ export function projectRecruitingInboxOutput(
     if (hasAttachmentHint !== null) item.hasAttachmentHint = hasAttachmentHint
     if (pendingResumeAccept !== null) item.pendingResumeAccept = pendingResumeAccept
     if (isNewOrChanged !== null) item.isNewOrChanged = isNewOrChanged
+    if (tsChanged !== null) item.tsChanged = tsChanged
     if (inTargetJobScope !== null) item.inTargetJobScope = inTargetJobScope
     if (attachmentState) item.attachmentState = attachmentState
     if (replyTriageState) item.replyTriageState = replyTriageState
@@ -1568,6 +1570,8 @@ export function projectRecruitingInboxOutput(
     'inlineTruncatedCount',
     'unreadTotal',
     'unreadState',
+    'partialUnread',
+    'observedUnreadSessions',
     'unknownUnreadSessions',
     'unreadWarningZh',
     'byOriginCounts',
@@ -1610,6 +1614,62 @@ export function projectRecruitingInboxOutput(
     ...root,
     data: compactData
   }
+}
+
+export function formatInboxDegradedWarningBanner(
+  dataObj: Record<string, unknown> | null | undefined
+): string | null {
+  if (!dataObj) return null
+  const unreadState = typeof dataObj.unreadState === 'string' ? dataObj.unreadState : null
+  if (unreadState !== 'unverified_fallback' && unreadState !== 'partial_unread') {
+    return null
+  }
+  const warningZh =
+    typeof dataObj.unreadWarningZh === 'string' && dataObj.unreadWarningZh.trim().length > 0
+      ? dataObj.unreadWarningZh.trim()
+      : unreadState === 'partial_unread'
+        ? '本次收件仅部分会话核验了未读红点，严禁把未核验会话当作 0 未读。'
+        : '本次收件处于降级回退态，未读红点未核验，严禁当作 0 未读。'
+  const fallbackReason =
+    typeof dataObj.nativeUnreadFallbackReason === 'string' &&
+    dataObj.nativeUnreadFallbackReason.trim().length > 0
+      ? dataObj.nativeUnreadFallbackReason.trim()
+      : null
+  const reconcileObj =
+    dataObj.reconcileSummary &&
+    typeof dataObj.reconcileSummary === 'object' &&
+    !Array.isArray(dataObj.reconcileSummary)
+      ? (dataObj.reconcileSummary as Record<string, DshJsonValue>)
+      : null
+  const recommendedChecks = Array.isArray(reconcileObj?.recommendedHistoryChecks)
+    ? (reconcileObj.recommendedHistoryChecks as unknown[])
+        .map((entry) => {
+          if (typeof entry === 'string') return entry.trim()
+          if (entry && typeof entry === 'object' && !Array.isArray(entry)) {
+            const rec = entry as Record<string, unknown>
+            const uid = typeof rec.uid === 'string' ? rec.uid.trim() : ''
+            const origin = typeof rec.origin === 'string' ? rec.origin.trim() : ''
+            const reason = typeof rec.reason === 'string' ? rec.reason.trim() : ''
+            if (!uid) return ''
+            const tag = [origin, reason].filter(Boolean).join('/')
+            return tag ? `${uid}(${tag})` : uid
+          }
+          return ''
+        })
+        .filter((s) => s.length > 0)
+    : []
+  const parts: string[] = [`【收件降级警示】${warningZh}`]
+  if (fallbackReason && !warningZh.includes(fallbackReason)) {
+    parts.push(`降级原因：${fallbackReason}`)
+  }
+  if (recommendedChecks.length > 0) {
+    parts.push(
+      `请先逐个调 recruit_channel_history 核查以下 recommendedHistoryChecks（${recommendedChecks.length} 人）：${recommendedChecks.join('、')}；核查前严禁跳过直接打招呼。`
+    )
+  } else {
+    parts.push('请先核查置顶的候选人发起与时间变动会话，核查前严禁当作「收件已清」直接跳过。')
+  }
+  return parts.join(' ')
 }
 
 /**
@@ -4209,7 +4269,9 @@ export function buildRecruitingDshToolSpecs(
       noticeObj.proactiveReminderZh.trim().length > 0
         ? noticeObj.proactiveReminderZh.trim()
         : null
+    const degradedBanner = formatInboxDegradedWarningBanner(dataObj)
     const banners: string[] = []
+    if (degradedBanner) banners.push(degradedBanner)
     if (warningBanner) banners.push(warningBanner)
     if (proactiveReminder) banners.push(proactiveReminder)
     const text =
