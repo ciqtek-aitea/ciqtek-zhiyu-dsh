@@ -323,13 +323,115 @@ describe('Item #530 Round 7 Final A07 Closure Regressions (Real Bundled CLI + In
       expect(res.status).toBe(409)
       expect((res.body as { error?: { code?: string } }).error?.code).toBe('NEW_RISK_STOP_DETECTED')
       expect(coordinator.getStatus('zhilian').state).toBe('intervention_required')
+
+      // Also verify conflicting observedStopHash vs stopFileFingerprint (even when observedStopHash matches preflight) rejects with 409!
+      const dir2 = await makeTempDir('dsh-r7-p0-fpconflict-')
+      const stateRoot2 = path.join(dir2, 'state')
+      const configStore2 = new ConfigStore({ hrWorkspace: dir2, platformStateRoot: stateRoot2 })
+      const zlPaths2 = resolvePlatformStopPaths('zhilian', stateRoot2)
+      const seeded2 = await writeOrEscalatePlatformStop({
+        root: path.dirname(zlPaths2.stopFile),
+        record: {
+          observedAt: '2026-12-21T14:12:00.000Z',
+          code: 100715,
+          stopCategory: 'risk_or_blocked',
+          message: '预检 100715（自洽校验）'
+        }
+      })
+      const coord2 = new ChannelSessionCoordinator({
+        liepinSessionPath: path.join(dir2, 'lp.json'),
+        platformSessionPaths: { zhilian: path.join(dir2, 'zl.json') },
+        platformStateRoot: stateRoot2,
+        whoamiRetryDelayMs: 0,
+        sleep: async () => undefined,
+        protocolClients: {
+          zhilian: {
+            whoami: async () => ({
+              ok: true,
+              exitCode: 0,
+              category: 'success',
+              data: { accountId: 'zl-fp2' },
+              errorCode: null,
+              errorMessage: null,
+              rawStdout: '{}',
+              rawStderr: '',
+              signal: okSig,
+              durationMs: 1
+            }),
+            quota: async () => ({
+              ok: true,
+              exitCode: 0,
+              category: 'success',
+              data: {},
+              errorCode: null,
+              errorMessage: null,
+              rawStdout: '{}',
+              rawStderr: '',
+              signal: okSig,
+              durationMs: 1
+            }),
+            workspaceClearHold: async () => ({
+              ok: true,
+              exitCode: 0,
+              category: 'success',
+              data: {
+                cleared: true,
+                archived: [
+                  {
+                    originalFile: zlPaths2.stopFile,
+                    path: zlPaths2.stopFile,
+                    code: 100715,
+                    stopCategory: 'risk_or_blocked',
+                    observedStopHash: seeded2.stopHash,
+                    stopFileFingerprint: `sha256:${'b'.repeat(64)}`,
+                    isRiskHold: true
+                  }
+                ]
+              },
+              errorCode: null,
+              errorMessage: null,
+              rawStdout: '{}',
+              rawStderr: '',
+              signal: okSig,
+              durationMs: 1
+            }),
+            abortActive: () => undefined
+          }
+        }
+      })
+      const router2 = createRecruitingHttpRouter({
+        configStore: configStore2,
+        talentPoolStore: new TalentPoolStore({ configStore: configStore2 }),
+        captureBatchStore: new CaptureBatchStore({
+          configStore: configStore2,
+          talentPoolStore: new TalentPoolStore({ configStore: configStore2 })
+        }),
+        coordinator: coord2,
+        zhiyuClient: new ZhiyuClient({
+          origin: 'https://zhiyu.ciqtek.com',
+          secretStore: {} as never,
+          configStore: configStore2
+        })
+      })
+      const res2 = await router2.handleRequest({
+        method: 'POST',
+        path: '/api/recruiting/channels/zhilian/clear-stop',
+        body: { note: '核验主摘要与指纹冲突拒清' }
+      })
+      expect(res2.status).toBe(409)
+      expect((res2.body as { error?: { code?: string } }).error?.code).toBe('NEW_RISK_STOP_DETECTED')
+      expect(coord2.getStatus('zhilian').state).toBe('intervention_required')
     }
   })
 
-  it('R7-P1-A07: in dual-instance A->B replacement, independent CAPTCHA_REQUIRED tool blocker reported EITHER before HTTP clear-stop returns (in grace window) OR after HTTP clear-stop returns survives cleanly as 1 active alert while A->B file chain clears', async () => {
+  it('R7-P1-A07: in dual-instance A->B replacement, independent CAPTCHA_REQUIRED tool blocker reported AFTER ZHILIAN_PLATFORM_PAUSED (before clear, during cooldown persist before return, or after clear return) keeps separate grace key (3->1->0) and survives cleanly as 1 CAPTCHA_REQUIRED alert while A->B file chain clears', async () => {
     const writeOrEscalatePlatformStop = await loadBundledWriteOrEscalate()
 
-    for (const order of ['before-clear-return', 'after-clear-return'] as const) {
+    for (const order of [
+      'paused-then-captcha-before-clear',
+      'paused-then-captcha-after-cooldown-persist',
+      'after-clear-return'
+    ] as const) {
       const dir = await makeTempDir(`dsh-r7-p1-${order}-`)
       const stateRoot = path.join(dir, 'state')
       const configStore = new ConfigStore({ hrWorkspace: dir, platformStateRoot: stateRoot })
@@ -349,7 +451,8 @@ describe('Item #530 Round 7 Final A07 Closure Regressions (Real Bundled CLI + In
         platformSessionPaths: { zhilian: path.join(dir, 'zl1.json') },
         platformStateRoot: stateRoot,
         whoamiRetryDelayMs: 0,
-        postClearCooldownRangeMs: [0, 0],
+        postClearCooldownRangeMs:
+          order === 'paused-then-captcha-after-cooldown-persist' ? [20_000, 20_000] : [0, 0],
         sleep: async () => undefined
       })
       const coord2 = new ChannelSessionCoordinator({
@@ -410,14 +513,50 @@ describe('Item #530 Round 7 Final A07 Closure Regressions (Real Bundled CLI + In
         expect(watcher1.listActiveAlerts()).toHaveLength(1)
         expect(watcher1.getDiagnosticsSummary().pendingGraceTimersCount).toBe(1)
 
-        if (order === 'before-clear-return') {
-          // Independent CAPTCHA_REQUIRED reported during B's grace window BEFORE clear-stop returns
+        if (order === 'paused-then-captcha-before-clear') {
+          // First report file-derived ZHILIAN_PLATFORM_PAUSED (timer 1 -> 2), then independent CAPTCHA_REQUIRED (timer 2 -> 3)!
+          watcher1.observeToolOrCliBlocker({
+            platform: 'zhilian',
+            errorCode: 'ZHILIAN_PLATFORM_PAUSED',
+            errorMessage: '平台暂停提示（先到）'
+          })
+          expect(watcher1.getDiagnosticsSummary().pendingGraceTimersCount).toBe(2)
           watcher1.observeToolOrCliBlocker({
             platform: 'zhilian',
             errorCode: 'CAPTCHA_REQUIRED',
-            errorMessage: '解除乙前报入独立验证码拦截'
+            errorMessage: '解除乙前报入独立验证码拦截（后到）'
+          })
+          expect(watcher1.getDiagnosticsSummary().pendingGraceTimersCount).toBe(3)
+        } else if (order === 'paused-then-captcha-after-cooldown-persist') {
+          // First report ZHILIAN_PLATFORM_PAUSED before clear (timer 1 -> 2), then inject CAPTCHA_REQUIRED
+          // right AFTER persistPostClearCooldownToDisk completes and BEFORE HTTP returns (timer 2 -> 3)!
+          watcher1.observeToolOrCliBlocker({
+            platform: 'zhilian',
+            errorCode: 'ZHILIAN_PLATFORM_PAUSED',
+            errorMessage: '平台暂停提示（先到）'
           })
           expect(watcher1.getDiagnosticsSummary().pendingGraceTimersCount).toBe(2)
+          const coordPriv = coord1 as unknown as {
+            persistPostClearCooldownToDisk: (
+              slotKey: string,
+              untilMs: number,
+              ownerToken?: string
+            ) => Promise<void>
+          }
+          const origPersist = coordPriv.persistPostClearCooldownToDisk.bind(coord1)
+          let injectedCaptcha = false
+          coordPriv.persistPostClearCooldownToDisk = async (slotKey, untilMs, ownerToken) => {
+            await origPersist(slotKey, untilMs, ownerToken)
+            if (!injectedCaptcha && untilMs > Date.now()) {
+              injectedCaptcha = true
+              watcher1.observeToolOrCliBlocker({
+                platform: 'zhilian',
+                errorCode: 'CAPTCHA_REQUIRED',
+                errorMessage: '冷静期落盘后返回前报入独立验证码拦截'
+              })
+              expect(watcher1.getDiagnosticsSummary().pendingGraceTimersCount).toBe(3)
+            }
+          }
         }
 
         // 3. HTTP clears B inside B's grace window
@@ -429,21 +568,21 @@ describe('Item #530 Round 7 Final A07 Closure Regressions (Real Bundled CLI + In
         expect(httpRes.status).toBe(200)
         expect(await fs.lstat(zlPaths.stopFile).then(() => true, () => false)).toBe(false)
 
-        if (order === 'before-clear-return') {
-          // A->B stop chain cleared; independent CAPTCHA_REQUIRED timer MUST still be pending (1)!
-          expect(watcher1.listActiveAlerts()).toHaveLength(0)
-          expect(watcher1.getDiagnosticsSummary().pendingGraceTimersCount).toBe(1)
-        } else {
-          // Order 2: report independent CAPTCHA_REQUIRED immediately AFTER clear-stop returns
+        if (order === 'after-clear-return') {
           watcher1.observeToolOrCliBlocker({
             platform: 'zhilian',
             errorCode: 'CAPTCHA_REQUIRED',
             errorMessage: '解除乙后报入独立验证码拦截'
           })
           expect(watcher1.getDiagnosticsSummary().pendingGraceTimersCount).toBe(1)
+        } else {
+          // Both file B timer and file-derived ZHILIAN_PLATFORM_PAUSED timer cancelled (3 -> 1);
+          // independent CAPTCHA_REQUIRED timer MUST survive!
+          expect(watcher1.listActiveAlerts()).toHaveLength(0)
+          expect(watcher1.getDiagnosticsSummary().pendingGraceTimersCount).toBe(1)
         }
 
-        // 4. Advance past 200ms grace window and rescan TWICE -> strictly 1 CAPTCHA_REQUIRED tool alert!
+        // 4. Advance past 200ms grace window and rescan TWICE -> strictly 1 CAPTCHA_REQUIRED alert & 0 timers (3 -> 1 -> 0)!
         await new Promise((r) => setTimeout(r, 260))
         await watcher1.scanPlatformFilesOnce()
         await watcher1.scanPlatformFilesOnce()

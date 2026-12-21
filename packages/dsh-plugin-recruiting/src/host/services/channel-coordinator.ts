@@ -9783,11 +9783,14 @@ export class ChannelSessionCoordinator {
                 // as `NEW_RISK_STOP_DETECTED` and is NEVER folded into watcher clear scope!
                 const recEventId =
                   typeof rec.eventId === 'string' && rec.eventId.trim() ? rec.eventId.trim() : null
-                const recHash =
-                  normalizeCliStopHash(rec.observedStopHash) ??
-                  normalizeCliStopHash(rec.stopHash) ??
-                  normalizeCliStopHash(rec.rawSha256) ??
-                  normalizeCliStopHash(rec.stopFileFingerprint)
+                const recObservedHash = normalizeCliStopHash(rec.observedStopHash)
+                const recFallbackHash =
+                  normalizeCliStopHash(rec.stopHash) ?? normalizeCliStopHash(rec.rawSha256)
+                const recFingerprintHash = normalizeCliStopHash(rec.stopFileFingerprint)
+                const recHash = recObservedHash ?? recFallbackHash ?? recFingerprintHash
+                const internalHashConflict = Boolean(
+                  recObservedHash && recFingerprintHash && recObservedHash !== recFingerprintHash
+                )
                 const recPathRaw =
                   typeof rec.originalFile === 'string' && rec.originalFile.trim()
                     ? rec.originalFile.trim()
@@ -9819,7 +9822,13 @@ export class ChannelSessionCoordinator {
                 const eventConflict = Boolean(recEventId && !matchesPreflightEvent)
                 const hashConflict = Boolean(recHash && !matchesPreflightHash)
                 const unverifiedVersion = !matchesPreflightEvent && !matchesPreflightHash
-                if (pathConflict || eventConflict || hashConflict || unverifiedVersion) {
+                if (
+                  pathConflict ||
+                  eventConflict ||
+                  hashConflict ||
+                  internalHashConflict ||
+                  unverifiedVersion
+                ) {
                   const recCode =
                     typeof rec.code === 'string' || typeof rec.code === 'number'
                       ? String(rec.code).trim()

@@ -2111,8 +2111,14 @@ export class SpecialistBlockerWatcher {
         (codeGroup === 'auth' || codeGroup === 'risk') &&
         observedForSlot.category === codeGroup
     )
+    // A07 (P1): Separate timer keys between file-derived stop prompts (`grace:tool:...`) and
+    // independent tool/CLI blockers (`grace:tool-independent:...`) so an earlier `PLATFORM_PAUSED`
+    // prompt can NEVER occupy/deduplicate away a subsequent independent `CAPTCHA_REQUIRED` timer!
+    const toolGraceKey = isIndependentToolBlocker
+      ? `grace:tool-independent:${slotKey}:${codeGroup}`
+      : `grace:tool:${slotKey}:${codeGroup}`
     this.scheduleGraceEscalation(
-      `grace:tool:${slotKey}:${codeGroup}`,
+      toolGraceKey,
       inferredPlatform,
       () => ({
         alertId: `blk_${randomUUID().replace(/-/g, '').slice(0, 12)}`,
@@ -2666,8 +2672,10 @@ export class SpecialistBlockerWatcher {
     if (scope === 'lock_only') {
       this.staleLockPresent.set(slotKey, false)
       this.bumpIncidentEpoch(slotKey, 'lock')
+      this.bumpIncidentEpoch(slotKey, 'tool:lock')
       cancelTimer(`grace:lock:${slotKey}`)
       cancelTimer(`grace:tool:${slotKey}:lock`)
+      cancelTimer(`grace:tool-independent:${slotKey}:lock`)
       this.resolveAlertsMatching(
         (a) =>
           a.platform === platform &&
@@ -2873,13 +2881,22 @@ export class SpecialistBlockerWatcher {
     this.bumpIncidentEpoch(slotKey, 'tool:auth')
     this.bumpIncidentEpoch(slotKey, 'tool:risk')
     this.bumpIncidentEpoch(slotKey, 'tool:lock')
+    this.bumpIncidentEpoch(slotKey, 'tool:quota')
+    this.bumpIncidentEpoch(slotKey, 'tool:disambiguation')
     for (const key of [
       `grace:stop:${slotKey}:auth`,
       `grace:stop:${slotKey}:risk`,
       `grace:tool:${slotKey}:auth`,
       `grace:tool:${slotKey}:risk`,
       `grace:lock:${slotKey}`,
-      `grace:tool:${slotKey}:lock`
+      `grace:tool:${slotKey}:lock`,
+      `grace:tool:${slotKey}:quota`,
+      `grace:tool:${slotKey}:disambiguation`,
+      `grace:tool-independent:${slotKey}:auth`,
+      `grace:tool-independent:${slotKey}:risk`,
+      `grace:tool-independent:${slotKey}:lock`,
+      `grace:tool-independent:${slotKey}:quota`,
+      `grace:tool-independent:${slotKey}:disambiguation`
     ]) {
       cancelTimer(key)
     }
