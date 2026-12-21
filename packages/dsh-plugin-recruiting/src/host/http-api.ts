@@ -477,6 +477,7 @@ export function mapErrorToResponse(err: unknown): HttpResponseLike {
     code === 'COLLISION_DIAGNOSTICS_LOCK_BUSY' ||
     code === 'COLLISION_DIAGNOSTICS_AMBIGUOUS_STATE_DIR' ||
     code === 'INVALID_ACCOUNT_STATE_BINDING' ||
+    code === 'AMBIGUOUS_ACCOUNT_STATE_BINDING' ||
     code === 'TARGET_PROMPT_EXISTS_CONFIRM_REQUIRED'
   ) {
     return jsonError(

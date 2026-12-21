@@ -1265,7 +1265,7 @@ describe('Item #540: Eval HOME sandbox, Zhilian 401 collision dedup & 0-network 
   })
 
   // -------------------------------------------------------------------------
-  // T-540-08: Dual-repo E2E interop with bundled vendor/recruiting-skills (22ae8356) & DSH Node v24.22.3 smoke
+  // T-540-08: Dual-repo E2E interop with bundled vendor/recruiting-skills (aa1bbfa) & DSH Node v24.22.3 smoke
   // -------------------------------------------------------------------------
   it('T-540-08: bundled vendor/recruiting-skills account-state.mjs + doctor.mjs interoperate 1:1 with lock-inspector & coordinator (incl. DSH embedded Node smoke)', async () => {
     const vendorRoot = path.join(PKG_ROOT, 'vendor', 'recruiting-skills')
@@ -1348,7 +1348,8 @@ describe('Item #540: Eval HOME sandbox, Zhilian 401 collision dedup & 0-network 
         expect(
           accountState.resolveZhilianAccountIdFallback({
             root: slotDir,
-            sessionFileSha256: sha1
+            sessionFileSha256: sha1,
+            nowMs: clockMs
           })
         ).toBe('99887766')
 
@@ -1419,7 +1420,8 @@ describe('Item #540: Eval HOME sandbox, Zhilian 401 collision dedup & 0-network 
         ).toBe(false)
         expect(rsDiagAfterDshAck.collisionAcknowledgedAt).toBe(dshAck.collisionAcknowledgedAt)
 
-        // Re-hitting an ALREADY-acknowledged session hash keeps `at <= ackMs` -> BOTH repos stay count=0
+        // P1-5 contract (aa1bbfa): Re-hitting an old session hash AFTER collisionAcknowledgedAt MUST NOT
+        // silently fold into pre-ack entries -> counts as a fresh post-ack kick (1 in BOTH repos)!
         clockMs += 15_000
         const repeatOld = await accountState.recordZhilian401Kick({
           root: slotDir,
@@ -1428,19 +1430,25 @@ describe('Item #540: Eval HOME sandbox, Zhilian 401 collision dedup & 0-network 
           deviceId,
           nowMs: clockMs
         })
-        expect(repeatOld.deduplicated).toBe(true)
-        expect(repeatOld.count24h).toBe(0)
+        expect(repeatOld.deduplicated).toBe(false)
+        expect(repeatOld.count24h).toBe(1)
         await accountState.recordZhilianAccountDeviceHistory({
           root: slotDir,
           accountId: '99887766',
           deviceId,
+          verifiedOnline: false,
           nowMs: clockMs
         })
         const dshAfterRepeatOld = await inspectZhilianHealthSignals(slotDir, {
           now: () => clockMs
         })
-        expect(dshAfterRepeatOld.collision401Count24h).toBe(0)
+        expect(dshAfterRepeatOld.collision401Count24h).toBe(1)
         expect(dshAfterRepeatOld.multiDeviceCollision).toBeNull()
+
+        // Re-acknowledge after the post-ack test kick so doctor surfaces 0 active kicks + collisionAcknowledgedAt
+        clockMs += 5_000
+        const dshAck2 = await host.coordinator.acknowledgeCollisionWarning('zhilian')
+        expect(dshAck2.acknowledged).toBe(true)
 
         // Track B `doctor` CLI surfaces data.diagnostics.collisionAcknowledgedAt
         await fs.mkdir(workspaceDir, { recursive: true })
@@ -1458,7 +1466,7 @@ describe('Item #540: Eval HOME sandbox, Zhilian 401 collision dedup & 0-network 
         }
         expect(doctorOut.data?.diagnostics?.kicks401In24h).toBe(0)
         expect(doctorOut.data?.diagnostics?.collisionAcknowledgedAt).toBe(
-          dshAck.collisionAcknowledgedAt
+          dshAck2.collisionAcknowledgedAt
         )
 
         // 4. Bidirectional ack Direction B: 3 fresh distinct hashes -> re-alert -> Track B ack clears DSH
@@ -2866,6 +2874,358 @@ describe('Item #540: Eval HOME sandbox, Zhilian 401 collision dedup & 0-network 
       })
       expect(exitCode).toBe(143)
       expect(fsSync.existsSync(childSandboxRoot)).toBe(false)
+    })
+  })
+
+  // -------------------------------------------------------------------------
+  // T-540-17 (Round 2 Phase 2 Real Dual-Repo E2E with vendor/recruiting-skills@aa1bbfadddef):
+  //   - P0-1: writeZhilianSessionAtomically x3 (same cookies, changing updatedAt) + vendor guardedRequest 401 x3 -> 1 in BOTH repos
+  //   - P0-2: vendor guardedRequest 401 + main archivePlatformStopFile (archive 2, keep 3rd) -> 1 in BOTH repos; complementary A,B + C -> 3
+  //   - P1-5: same credentialFingerprint with interleaved recordZhilianOnlineSuccess 200 -> 3 in BOTH; post-ack reuse of old A/B/C -> 3 in BOTH
+  //   - P1-6: real cross-process concurrent vendor recordZhilian401Kick + main acknowledgeCollisionWarning on same account-diagnostics.lock -> 0 lost data
+  // -------------------------------------------------------------------------
+  it('T-540-17: real dual-repo E2E with bundled vendor/recruiting-skills@aa1bbfa verifies P0-1, P0-2, P1-5, and P1-6 cross-process lock interop (0 external network)', async () => {
+    const vendorRoot = path.join(PKG_ROOT, 'vendor', 'recruiting-skills')
+    const manifestPath = path.join(vendorRoot, 'cli-bundle-manifest.json')
+    const accountStatePath = path.join(
+      vendorRoot,
+      'packages',
+      'zhilian',
+      'scripts',
+      'account-state.mjs'
+    )
+    const zhilianModPath = path.join(vendorRoot, 'packages', 'zhilian', 'scripts', 'zhilian.mjs')
+
+    const manifest = JSON.parse(await fs.readFile(manifestPath, 'utf8')) as {
+      commitSha?: string
+      lockHash?: string
+    }
+    expect(manifest.commitSha).toBe('aa1bbfadddef')
+
+    const accountState = (await import(pathToFileURL(accountStatePath).href)) as {
+      computeZhilianCredentialFingerprint: (input: unknown) => string | null
+      recordZhilian401Kick: (opts: Record<string, unknown>) => Promise<{
+        count24h: number
+        deduplicated: boolean
+        eventId: string | null
+        observedAt: string | null
+        credentialFingerprint: string | null
+        warning: { code: string; count24h: number } | null
+        record: { repeatCount: number; eventId: string } | null
+      }>
+      recordZhilianOnlineSuccess: (opts: Record<string, unknown>) => Promise<{
+        recorded: boolean
+        lastVerifiedOnlineAt: string | null
+      }>
+      inspectZhilianCollisionDiagnostics: (opts: Record<string, unknown>) => {
+        kicks401In24h: number
+        warnings: Array<{ code: string }>
+        collisionAcknowledgedAt?: string
+        lastVerifiedOnlineAt?: string
+      }
+    }
+    const zhilianMod = (await import(pathToFileURL(zhilianModPath).href)) as {
+      guardedRequest: (opts: Record<string, unknown>) => Promise<unknown>
+    }
+
+    await withTempDir(async (dir) => {
+      const stateRoot = path.join(dir, 'state')
+      const workspaceDir = path.join(dir, 'wb')
+      const slotDir = path.join(stateRoot, 'zhilian-operations')
+      const sessionFile = path.join(slotDir, 'session.json')
+      let clockMs = Date.parse('2026-12-21T16:00:00.000Z')
+
+      const mock401Fetch = async () =>
+        new Response(JSON.stringify({ code: 401, message: 'unauthorized' }), {
+          status: 401,
+          headers: { 'content-type': 'application/json' }
+        })
+
+      // ---------------------------------------------------------------------
+      // 1. P0-1 + P0-2 Combined Real Cross-Repo Proof:
+      //    Write the SAME cookies 3x via writeZhilianSessionAtomically (only updatedAt changes ->
+      //    3 distinct sessionFileSha256s), invoke real bundled `guardedRequest` with mocked 401,
+      //    and archive first 2 `platform-stop.json` via main repo's `archivePlatformStopFile`!
+      // ---------------------------------------------------------------------
+      const sameCookies = [
+        { name: 'at', value: 'real-same-at-aa1bbfa', domain: '.zhaopin.com', path: '/' },
+        { name: 'rt', value: 'real-same-rt-aa1bbfa', domain: '.zhaopin.com', path: '/' },
+        { name: 'x-zp-device-id', value: 'mac-hr-device-01', domain: '.zhaopin.com', path: '/' }
+      ]
+      const writtenShas = new Set<string>()
+      const observedEventIds = new Set<string>()
+      let expectedCredFp: string | null = null
+
+      for (let i = 0; i < 3; i += 1) {
+        clockMs += 10_000
+        const writeRes = await writeZhilianSessionAtomically({
+          filePath: sessionFile,
+          cookies: sameCookies,
+          userAgent: 'Chrome/134',
+          nowMs: clockMs
+        })
+        writtenShas.add(writeRes.sha256)
+        const credFp = accountState.computeZhilianCredentialFingerprint(sessionFile)
+        expect(credFp).toMatch(/^[0-9a-f]{64}$/)
+        if (!expectedCredFp) expectedCredFp = credFp
+        expect(credFp).toBe(expectedCredFp)
+
+        let caught: { eventId?: string; collisionWarning?: unknown } | null = null
+        try {
+          await zhilianMod.guardedRequest({
+            client: {
+              cookie: `at=real-same-at-aa1bbfa; rt=real-same-rt-aa1bbfa`,
+              deviceId: 'mac-hr-device-01',
+              userAgent: 'Chrome/134',
+              credentialFingerprint: credFp
+            },
+            spec: { method: 'GET', pathname: 'session', pageCode: '4206' },
+            buildHeaders: () => ({ 'user-agent': 'Chrome/134' }),
+            root: slotDir,
+            fetchImpl: mock401Fetch,
+            minInterval: 0,
+            sleepFn: async () => undefined,
+            nowFn: () => clockMs,
+            sessionFile,
+            sessionFileSha256: writeRes.sha256,
+            credentialFingerprint: credFp,
+            deviceId: 'mac-hr-device-01'
+          })
+        } catch (err) {
+          caught = err as { eventId?: string; collisionWarning?: unknown }
+        }
+        expect(caught).not.toBeNull()
+        expect(caught?.eventId).toMatch(/^zh401_/)
+        expect(caught?.collisionWarning).toBeUndefined()
+        observedEventIds.add(caught!.eventId!)
+
+        // Archive first 2 platform-stop.json via main repo archivePlatformStopFile; keep 3rd active on disk
+        if (i < 2) {
+          const archived = await archivePlatformStopFile('zhilian', {
+            archivedBy: 'auto-relogin-sync',
+            reason: `e2e-p02-archive-${i}`,
+            stateRootOverride: stateRoot
+          })
+          expect(archived.archived).toBe(true)
+          const archDoc = JSON.parse(await fs.readFile(archived.archivedPath!, 'utf8')) as Record<
+            string,
+            unknown
+          >
+          expect(archDoc.eventId).toBe(caught!.eventId)
+          expect(archDoc.credentialFingerprint).toBe(expectedCredFp)
+          expect(typeof archDoc.observedAt).toBe('string')
+        }
+      }
+
+      // 3 distinct file sha256s from updatedAt churn, yet ONE single eventId & count=1 in BOTH repos!
+      expect(writtenShas.size).toBe(3)
+      expect(observedEventIds.size).toBe(1)
+      const rsAfterP01P02 = accountState.inspectZhilianCollisionDiagnostics({
+        root: slotDir,
+        nowMs: clockMs
+      })
+      const dshAfterP01P02 = await inspectZhilianHealthSignals(slotDir, { now: () => clockMs })
+      expect(rsAfterP01P02.kicks401In24h).toBe(1)
+      expect(rsAfterP01P02.warnings.some((w) => w.code === MULTI_DEVICE_COLLISION_SUSPECTED_CODE)).toBe(
+        false
+      )
+      expect(dshAfterP01P02.collision401Count24h).toBe(1)
+      expect(dshAfterP01P02.multiDeviceCollision).toBeNull()
+
+      // Complementary evidence union-merge: keep diag A,B + archived stop C (absent from diag) -> count=3!
+      await fs.rm(slotDir, { recursive: true, force: true })
+      const compA = await accountState.recordZhilian401Kick({
+        root: slotDir,
+        credentialFingerprint: 'a1'.repeat(32),
+        nowMs: clockMs + 1_000
+      })
+      const compB = await accountState.recordZhilian401Kick({
+        root: slotDir,
+        credentialFingerprint: 'b2'.repeat(32),
+        nowMs: clockMs + 2_000
+      })
+      expect(compA.eventId).toBeTruthy()
+      expect(compB.eventId).toBeTruthy()
+      await writeJson(path.join(slotDir, 'resolved-stops', 'stop-complementary-c.json'), {
+        code: 'ZHILIAN_SESSION_INVALID',
+        httpStatus: 401,
+        observedAt: new Date(clockMs + 3_000).toISOString(),
+        eventId: `zh401_${clockMs + 3_000}_${'c3'.repeat(6)}`,
+        credentialFingerprint: 'c3'.repeat(32)
+      })
+      const compHealth = await inspectZhilianHealthSignals(slotDir, { now: () => clockMs + 5_000 })
+      expect(compHealth.collision401Count24h).toBe(3)
+      expect(compHealth.multiDeviceCollision?.code).toBe(MULTI_DEVICE_COLLISION_SUSPECTED_CODE)
+
+      // ---------------------------------------------------------------------
+      // 2. P1-5 Real Cross-Repo Proof:
+      //    (a) Same credentialFingerprint with real online 200 (`recordZhilianOnlineSuccess`) between kicks -> count=3 in BOTH repos
+      //    (b) After main-repo ack, reusing the exact old fingerprints A/B/C once each -> count=3 in BOTH repos
+      // ---------------------------------------------------------------------
+      await fs.rm(slotDir, { recursive: true, force: true })
+      const reuseFp = 'd4'.repeat(32)
+      for (let i = 0; i < 3; i += 1) {
+        clockMs += 10_000
+        const k = await accountState.recordZhilian401Kick({
+          root: slotDir,
+          credentialFingerprint: reuseFp,
+          nowMs: clockMs
+        })
+        expect(k.count24h).toBe(i + 1)
+        if (i < 2) {
+          clockMs += 5_000
+          const ok200 = await accountState.recordZhilianOnlineSuccess({
+            root: slotDir,
+            accountId: '99887766',
+            nowMs: clockMs
+          })
+          expect(ok200.recorded).toBe(true)
+        }
+      }
+      expect(
+        accountState.inspectZhilianCollisionDiagnostics({ root: slotDir, nowMs: clockMs }).kicks401In24h
+      ).toBe(3)
+      expect((await inspectZhilianHealthSignals(slotDir, { now: () => clockMs })).collision401Count24h).toBe(
+        3
+      )
+
+      // Seed 3 fingerprints A/B/C, ack via main repo coordinator, then reuse A/B/C once each -> BOTH count=3!
+      await fs.rm(slotDir, { recursive: true, force: true })
+      const oldFps = ['1a'.repeat(32), '2b'.repeat(32), '3c'.repeat(32)]
+      for (const fp of oldFps) {
+        clockMs += 5_000
+        await accountState.recordZhilian401Kick({
+          root: slotDir,
+          credentialFingerprint: fp,
+          nowMs: clockMs
+        })
+      }
+      const host = createRecruitingHostPlugin({
+        hrWorkspace: workspaceDir,
+        platformStateRoot: stateRoot,
+        now: () => clockMs,
+        sleep: async () => undefined,
+        cliExecutor: async () => ({ exitCode: 0, stdout: '{}', stderr: '' })
+      })
+      try {
+        clockMs += 10_000
+        const acked = await host.coordinator.acknowledgeCollisionWarning('zhilian')
+        expect(acked.acknowledged).toBe(true)
+        expect(
+          accountState.inspectZhilianCollisionDiagnostics({ root: slotDir, nowMs: clockMs })
+            .kicks401In24h
+        ).toBe(0)
+        expect(
+          (await inspectZhilianHealthSignals(slotDir, { now: () => clockMs })).collision401Count24h
+        ).toBe(0)
+
+        for (const fp of oldFps) {
+          clockMs += 5_000
+          await accountState.recordZhilian401Kick({
+            root: slotDir,
+            credentialFingerprint: fp,
+            nowMs: clockMs
+          })
+        }
+        const rsAfterReuse = accountState.inspectZhilianCollisionDiagnostics({
+          root: slotDir,
+          nowMs: clockMs
+        })
+        const dshAfterReuse = await inspectZhilianHealthSignals(slotDir, { now: () => clockMs })
+        expect(rsAfterReuse.kicks401In24h).toBe(3)
+        expect(
+          rsAfterReuse.warnings.some((w) => w.code === MULTI_DEVICE_COLLISION_SUSPECTED_CODE)
+        ).toBe(true)
+        expect(dshAfterReuse.collision401Count24h).toBe(3)
+        expect(dshAfterReuse.multiDeviceCollision?.code).toBe(
+          MULTI_DEVICE_COLLISION_SUSPECTED_CODE
+        )
+
+        // -------------------------------------------------------------------
+        // 3. P1-6 Real Cross-Process Lock Interop:
+        //    Spawn a separate Node child process running bundled vendor `recordZhilian401Kick`
+        //    5 times back-to-back CONCURRENTLY with main-repo `acknowledgeCollisionWarning`
+        //    and `recordZhilianOnlineSuccess` on the exact same `account-diagnostics.lock`!
+        // -------------------------------------------------------------------
+        const childFps = ['71'.repeat(32), '72'.repeat(32), '73'.repeat(32), '74'.repeat(32), '75'.repeat(32)]
+        const lockRaceStartMs = clockMs + 20_000
+        clockMs = lockRaceStartMs + 5_000
+
+        const childProc = spawn(
+          process.execPath,
+          [
+            '--input-type=module',
+            '-e',
+            `import { pathToFileURL } from 'node:url';
+             const m = await import(pathToFileURL(process.env.ACCT_STATE_MOD).href);
+             const fps = JSON.parse(process.env.CHILD_FPS);
+             const baseMs = Number(process.env.BASE_MS);
+             for (let i = 0; i < fps.length; i += 1) {
+               await m.recordZhilian401Kick({
+                 root: process.env.SLOT_DIR,
+                 credentialFingerprint: fps[i],
+                 endpoint: 'child-race-' + i,
+                 nowMs: baseMs + i * 100
+               });
+             }`
+          ],
+          {
+            env: {
+              ...process.env,
+              ACCT_STATE_MOD: accountStatePath,
+              SLOT_DIR: slotDir,
+              CHILD_FPS: JSON.stringify(childFps),
+              BASE_MS: String(lockRaceStartMs)
+            },
+            stdio: ['ignore', 'pipe', 'pipe']
+          }
+        )
+
+        const childDone = new Promise<{ code: number | null; stderr: string }>((resolve) => {
+          let stderr = ''
+          childProc.stderr.on('data', (c) => {
+            stderr += String(c)
+          })
+          childProc.once('exit', (code) => resolve({ code, stderr }))
+        })
+
+        // Concurrently fire main-repo acknowledgeCollisionWarning + online success while child process writes kicks!
+        const [childRes, ack1, online1] = await Promise.all([
+          childDone,
+          host.coordinator.acknowledgeCollisionWarning('zhilian'),
+          accountState.recordZhilianOnlineSuccess({
+            root: slotDir,
+            accountId: '99887766',
+            nowMs: lockRaceStartMs + 2_000
+          })
+        ])
+        expect(childRes.code, `child stderr: ${childRes.stderr}`).toBe(0)
+        expect(ack1.acknowledged).toBe(true)
+        expect(online1.recorded).toBe(true)
+
+        // Verify valid JSON, 0600 permissions, NO leftover lock files, 0 lost kicks, preserved ack & online timestamps!
+        const diagFile = path.join(slotDir, 'account-diagnostics.json')
+        const diagStat = await fs.stat(diagFile)
+        expect(diagStat.mode & 0o777).toBe(0o600)
+        expect(fsSync.existsSync(path.join(slotDir, 'account-diagnostics.lock'))).toBe(false)
+        expect(fsSync.existsSync(path.join(slotDir, 'account-diagnostics.lock.reclaim.lock'))).toBe(
+          false
+        )
+
+        const finalDoc = JSON.parse(await fs.readFile(diagFile, 'utf8')) as {
+          collisionAcknowledgedAt?: string
+          lastVerifiedOnlineAt?: string
+          kicks401?: Array<{ credentialFingerprint?: string }>
+        }
+        expect(finalDoc.collisionAcknowledgedAt).toBe(ack1.collisionAcknowledgedAt)
+        expect(finalDoc.lastVerifiedOnlineAt).toBeTruthy()
+        const presentFps = new Set((finalDoc.kicks401 ?? []).map((k) => k.credentialFingerprint))
+        for (const fp of childFps) {
+          expect(presentFps.has(fp), `child kick ${fp.slice(0, 8)} must never be clobbered`).toBe(true)
+        }
+      } finally {
+        host.dispose()
+      }
     })
   })
 })

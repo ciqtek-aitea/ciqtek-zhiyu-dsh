@@ -1,5 +1,5 @@
 import { AsyncLocalStorage } from 'node:async_hooks'
-import { randomUUID } from 'node:crypto'
+import { randomInt, randomUUID } from 'node:crypto'
 import fsSync from 'node:fs'
 import fs from 'node:fs/promises'
 import os from 'node:os'
@@ -1553,7 +1553,7 @@ async function readJsonObjectOrNull(filePath: string): Promise<Record<string, un
 
 const POST_CLEAR_COOLDOWN_FILENAME = 'post-clear-cooldown.json'
 const ACCOUNT_DIAGNOSTICS_LOCK_FILENAME = 'account-diagnostics.lock'
-const DIAGNOSTICS_LOCK_STALE_MS = 30_000
+const DIAGNOSTICS_LOCK_STALE_MS = 15_000
 const DIAGNOSTICS_LOCK_TIMEOUT_MS = 5_000
 const MAX_COLLISION_CLOCK_SKEW_MS = 5 * 60_000
 const MAX_PERSISTED_POST_CLEAR_COOLDOWN_MS = 24 * 60 * 60 * 1000
@@ -5999,6 +5999,15 @@ export class ChannelSessionCoordinator {
       : []
 
     if (registered.length === 0) {
+      if (!slotWorkspace && !rawId && accounts.length > 0) {
+        if (options.strict) {
+          throw createCodedError(
+            'AMBIGUOUS_ACCOUNT_STATE_BINDING',
+            '存在 account-state-bindings.json 账号绑定，缺少 accountId 或 workspaceRoot，无法确定唯一智联状态目录。'
+          )
+        }
+        return commonDir
+      }
       if (realWorkspaceRoot && accounts.length > 0) {
         const matchedByWorkspace = accounts.filter((b) => {
           if (!b || typeof b !== 'object' || typeof b.workspaceRoot !== 'string') return false
@@ -6077,9 +6086,10 @@ export class ChannelSessionCoordinator {
   }
 
   /**
-   * Item #540 P1-6: Cross-process per-slot lock (`<slotDir>/account-diagnostics.lock`) shared with
-   * upstream `account-state.mjs` so concurrent CLI writes and DSH collision acknowledgments NEVER
-   * clobber each other.
+   * Item #540 P1-6: Cross-process per-slot lock (`<slotDir>/account-diagnostics.lock`) aligned 1:1
+   * with upstream `recruiting-skills` `withZhilianDiagnosticsLock` (`wx` 0600, `hostname`/`pid`/
+   * `token`/`createdAtMs` fields, `.reclaim.lock` dev+ino verified stale/dead-PID reclamation at
+   * 15s, jittered 10..30ms backoff, and dev+ino / token verified unlock).
    */
   private async withAccountDiagnosticsLock<T>(slotDir: string, fn: () => Promise<T>): Promise<T> {
     try {
@@ -6106,76 +6116,131 @@ export class ChannelSessionCoordinator {
     }
 
     const token = randomUUID()
-    const lockPayload = `${JSON.stringify({
-      pid: process.pid,
-      host: os.hostname(),
-      createdAt: new Date(this.now()).toISOString(),
-      token
-    })}\n`
     const deadlineMs = Date.now() + DIAGNOSTICS_LOCK_TIMEOUT_MS
-    let acquired = false
+    let ownedStat: fsSync.Stats | null = null
 
-    while (!acquired) {
+    const inspectLockStaleness = async (stat: fsSync.Stats): Promise<boolean> => {
+      let owner: Record<string, unknown> | null = null
       try {
-        const fh = await fs.open(lockPath, 'wx', 0o600)
-        try {
-          await fh.writeFile(lockPayload, 'utf8')
-        } finally {
-          await fh.close()
+        const parsed = JSON.parse(await fs.readFile(lockPath, 'utf8')) as unknown
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+          owner = parsed as Record<string, unknown>
         }
+      } catch {
+        owner = null
+      }
+      const nowWall = Date.now()
+      const lockHost =
+        typeof owner?.hostname === 'string'
+          ? owner.hostname
+          : typeof owner?.host === 'string'
+            ? owner.host
+            : null
+      const sameHost = lockHost !== null && lockHost === os.hostname()
+      const lockPid = typeof owner?.pid === 'number' ? owner.pid : null
+      const validPid = lockPid !== null && Number.isSafeInteger(lockPid) && lockPid > 0
+      const deadLocalPid = Boolean(
+        sameHost && validPid && lockPid !== process.pid && !this.isPidAlive(lockPid)
+      )
+      const parsedCreated = parseSafeTimestampMs(owner?.createdAtMs ?? owner?.createdAt)
+      const boundedCreated =
+        parsedCreated !== null && parsedCreated <= nowWall + MAX_COLLISION_CLOCK_SKEW_MS
+          ? parsedCreated
+          : null
+      const refMs = boundedCreated !== null ? Math.min(boundedCreated, stat.mtimeMs) : stat.mtimeMs
+      const effectiveStaleMs = owner ? DIAGNOSTICS_LOCK_STALE_MS : Math.min(DIAGNOSTICS_LOCK_STALE_MS, 5_000)
+      const expired = Number.isFinite(refMs) && nowWall - refMs >= effectiveStaleMs
+      return deadLocalPid || expired
+    }
+
+    const tryReclaimStaleLock = async (staleStat: fsSync.Stats): Promise<boolean> => {
+      const reclaimPath = `${lockPath}.reclaim.lock`
+      let reclaimHandle: fs.FileHandle
+      try {
+        reclaimHandle = await fs.open(reclaimPath, 'wx', 0o600)
+      } catch {
+        return false
+      }
+      try {
+        await reclaimHandle.writeFile(
+          JSON.stringify({
+            pid: process.pid,
+            hostname: os.hostname(),
+            at: new Date().toISOString()
+          }),
+          'utf8'
+        )
+        let freshStat: fsSync.Stats
+        try {
+          freshStat = await fs.lstat(lockPath)
+        } catch (err) {
+          if ((err as NodeJS.ErrnoException)?.code === 'ENOENT') return true
+          return false
+        }
+        if (freshStat.isSymbolicLink() || !freshStat.isFile()) {
+          throw createCodedError(
+            'COLLISION_DIAGNOSTICS_UNSAFE_PATH',
+            '碰撞诊断锁文件为符号链接或非普通文件，已拒绝操作。'
+          )
+        }
+        if (freshStat.dev !== staleStat.dev || freshStat.ino !== staleStat.ino) {
+          return false
+        }
+        if (!(await inspectLockStaleness(freshStat))) {
+          return false
+        }
+        await fs.unlink(lockPath).catch((err) => {
+          if ((err as NodeJS.ErrnoException)?.code !== 'ENOENT') throw err
+        })
+        return true
+      } finally {
+        await reclaimHandle.close().catch(() => undefined)
+        await fs.unlink(reclaimPath).catch(() => undefined)
+      }
+    }
+
+    while (true) {
+      let fh: fs.FileHandle | null = null
+      try {
+        fh = await fs.open(lockPath, 'wx', 0o600)
+        ownedStat = await fh.stat()
+        const nowWall = Date.now()
+        const lockPayload = `${JSON.stringify({
+          token,
+          pid: process.pid,
+          hostname: os.hostname(),
+          createdAt: new Date(nowWall).toISOString(),
+          createdAtMs: nowWall
+        })}\n`
+        await fh.writeFile(lockPayload, 'utf8')
+        await fh.close()
+        fh = null
         await fs.chmod(lockPath, 0o600).catch(() => undefined)
-        acquired = true
         break
       } catch (err) {
+        if (fh) {
+          await fh.close().catch(() => undefined)
+          await fs.unlink(lockPath).catch(() => undefined)
+        }
         if ((err as NodeJS.ErrnoException)?.code !== 'EEXIST') {
           throw err
         }
+        let existingStat: fsSync.Stats
         try {
-          const st = await fs.lstat(lockPath)
-          if (st.isSymbolicLink() || !st.isFile()) {
-            throw createCodedError(
-              'COLLISION_DIAGNOSTICS_UNSAFE_PATH',
-              '碰撞诊断锁文件为符号链接或非普通文件，已拒绝操作。'
-            )
-          }
-          let isStale = Date.now() - st.mtimeMs > DIAGNOSTICS_LOCK_STALE_MS
-          if (!isStale) {
-            try {
-              const raw = JSON.parse(await fs.readFile(lockPath, 'utf8')) as Record<string, unknown>
-              const lockPid = typeof raw.pid === 'number' ? raw.pid : null
-              const lockHost = typeof raw.host === 'string' ? raw.host : null
-              if (
-                lockPid !== null &&
-                Number.isInteger(lockPid) &&
-                lockPid > 0 &&
-                (!lockHost || lockHost === os.hostname()) &&
-                !this.isPidAlive(lockPid)
-              ) {
-                isStale = true
-              }
-            } catch {
-              // Lock file may be mid-write by another process; rely on age timeout
-            }
-          }
-          if (isStale) {
-            const reclaimPath = `${lockPath}.reclaim-${process.pid}-${randomUUID()}`
-            try {
-              await fs.rename(lockPath, reclaimPath)
-              await fs.unlink(reclaimPath).catch(() => undefined)
-              continue
-            } catch {
-              // Another process reclaimed or released it first
-            }
-          }
-        } catch (inspectErr) {
-          if (
-            inspectErr &&
-            typeof inspectErr === 'object' &&
-            'code' in inspectErr &&
-            (inspectErr as { code?: string }).code === 'COLLISION_DIAGNOSTICS_UNSAFE_PATH'
-          ) {
-            throw inspectErr
-          }
+          existingStat = await fs.lstat(lockPath)
+        } catch (statErr) {
+          if ((statErr as NodeJS.ErrnoException)?.code === 'ENOENT') continue
+          throw statErr
+        }
+        if (existingStat.isSymbolicLink() || !existingStat.isFile()) {
+          throw createCodedError(
+            'COLLISION_DIAGNOSTICS_UNSAFE_PATH',
+            '碰撞诊断锁文件为符号链接或非普通文件，已拒绝操作。'
+          )
+        }
+        if (await inspectLockStaleness(existingStat)) {
+          const reclaimed = await tryReclaimStaleLock(existingStat)
+          if (reclaimed) continue
         }
         if (Date.now() >= deadlineMs) {
           throw createCodedError(
@@ -6183,7 +6248,7 @@ export class ChannelSessionCoordinator {
             '碰撞诊断文件正在被另一进程写入，等待锁超时，请稍后重试。'
           )
         }
-        await sleep(20)
+        await sleep(10 + randomInt(0, 21))
       }
     }
 
@@ -6191,9 +6256,28 @@ export class ChannelSessionCoordinator {
       return await fn()
     } finally {
       try {
-        const currentText = await fs.readFile(lockPath, 'utf8')
-        if (currentText.includes(token)) {
-          await fs.unlink(lockPath).catch(() => undefined)
+        const cur = await fs.lstat(lockPath)
+        if (!cur.isSymbolicLink() && cur.isFile()) {
+          const inodeMatches = Boolean(
+            ownedStat && cur.dev === ownedStat.dev && cur.ino === ownedStat.ino
+          )
+          let tokenMatches = false
+          if (!inodeMatches) {
+            try {
+              const parsed = JSON.parse(await fs.readFile(lockPath, 'utf8')) as Record<
+                string,
+                unknown
+              >
+              tokenMatches = parsed?.token === token
+            } catch {
+              tokenMatches = false
+            }
+          }
+          if (inodeMatches || tokenMatches) {
+            await fs.unlink(lockPath).catch((err) => {
+              if ((err as NodeJS.ErrnoException)?.code !== 'ENOENT') throw err
+            })
+          }
         }
       } catch {
         // Already removed or unreadable
