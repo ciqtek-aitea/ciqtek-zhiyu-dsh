@@ -22,6 +22,7 @@ import {
   type NodeCliRunner
 } from './node-cli-runner.js'
 import type { RoundProgressTracker } from './round-progress-tracker.js'
+import type { SpecialistBlockerWatcher } from './specialist-blocker-watcher.js'
 import type { ZhiyuClient } from './zhiyu-client.js'
 
 const PLATFORM_DIAG_LABELS: Record<PlatformId, string> = {
@@ -40,6 +41,7 @@ export interface DiagnosticsDependencies {
   cliRunner?: NodeCliRunner
   executor?: CommandExecutor
   roundProgressTracker?: RoundProgressTracker
+  blockerWatcher?: SpecialistBlockerWatcher
 }
 
 async function detectRecruitingCli(
@@ -374,6 +376,22 @@ export async function runRecruitingDiagnostics(
         label: '寻聘轮次效率遥测',
         status: 'pass',
         summary: `近 ${telem.summary.totalRounds} 轮平均打招呼 ${telem.summary.avgGreetsPerRound} 人/轮 · 命中率 ${Math.round(telem.summary.avgHitRate * 100)}% · 平均耗时 ${telem.summary.avgWallSec}s · 零网络拦截无效查附件 ${telem.summary.totalInvalidAttachBlocked} 次`
+      })
+    }
+  }
+
+  if (deps.blockerWatcher) {
+    const watcherDiag = deps.blockerWatcher.getDiagnosticsSummary()
+    if (
+      watcherDiag.suppressedStaleGraceCount > 0 ||
+      watcherDiag.activeAlertsCount > 0 ||
+      watcherDiag.pendingGraceTimersCount > 0
+    ) {
+      items.push({
+        id: 'blocker_watcher_epoch_hygiene',
+        label: '告警代次防抖观测',
+        status: 'pass',
+        summary: `活跃卡点 ${watcherDiag.activeAlertsCount} 条 · 待触发宽限计时器 ${watcherDiag.pendingGraceTimersCount} 个 · 已抑制过期恢复幽灵告警 ${watcherDiag.suppressedStaleGraceCount} 次`
       })
     }
   }

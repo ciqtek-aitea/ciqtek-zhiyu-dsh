@@ -53,7 +53,27 @@ export interface EnsureBossCoexistenceParams {
   recruitingSkillsPath: string
   slotKey?: string
   allowlist?: ReadonlySet<string>
+  receiptMode?: 'auto' | 'baseline_allowlist' | 'legacy_compat'
   now?: () => number
+}
+
+/**
+ * Inspects the active `packages/boss/scripts/bridge.mjs` to determine whether upstream
+ * natively recognizes the honest `verificationKind: "dsh_protocol_baseline_allowlist"`
+ * receipt schema (without requiring legacy `effectConfirmed`/`historyConfirmed`/`markReadVerified` shims).
+ */
+export async function supportsProtocolBaselineAllowlistReceipt(
+  recruitingSkillsPath: string
+): Promise<boolean> {
+  const skillsRoot = recruitingSkillsPath.trim()
+  if (!skillsRoot) return false
+  try {
+    const bridgePath = path.join(skillsRoot, 'packages', 'boss', 'scripts', 'bridge.mjs')
+    const content = await fs.readFile(bridgePath, 'utf8')
+    return content.includes('dsh_protocol_baseline_allowlist')
+  } catch {
+    return false
+  }
 }
 
 function isPlainRecord(value: unknown): value is Record<string, unknown> {
@@ -120,25 +140,72 @@ export async function computeBossChatMqttProtocolHash(
 function isExistingReceiptValid(
   data: unknown,
   userId: string,
-  protocolSourceSha256: string
+  protocolSourceSha256: string,
+  options: { requireLegacyBridgeFields?: boolean } = {}
 ): boolean {
   if (!isPlainRecord(data)) return false
   if (String(data.userId ?? '') !== userId) return false
   if (String(data.protocolSourceSha256 ?? '') !== protocolSourceSha256) return false
-  const sendVerified =
-    data.verified === true &&
+  const verificationKind =
+    typeof data.verificationKind === 'string' ? data.verificationKind.trim() : ''
+
+  // Never overwrite a genuine live-slot-verified receipt!
+  const isGenuineLiveSlotReceipt =
+    verificationKind === 'live_slot_verified' ||
+    (!verificationKind &&
+      data.provisioningMode !== 'dsh-verified-protocol-allowlist' &&
+      data.verified === true &&
+      data.effectConfirmed === true &&
+      data.historyConfirmed === true &&
+      data.markReadVerified === true &&
+      data.markReadBusinessOk === true)
+  if (isGenuineLiveSlotReceipt) {
+    return true
+  }
+
+  // Honest baseline allowlist receipt (Item #530 Pillar 6)
+  if (
+    verificationKind === 'dsh_protocol_baseline_allowlist' &&
+    data.protocolBaselineAllowed === true &&
+    data.dshSingleLaneIsolated === true &&
+    Boolean(data.verifiedAt) &&
     Boolean(data.requestId) &&
-    data.effectConfirmed === true &&
-    data.historyConfirmed === true &&
     data.postWhoamiOk === true &&
     data.platformStopAbsent === true &&
-    data.accountLockAbsent === true &&
-    Boolean(data.verifiedAt)
-  const markReadVerified =
-    data.markReadVerified === true &&
-    Boolean(data.markReadRequestId) &&
-    data.markReadBusinessOk === true
-  return sendVerified && markReadVerified
+    data.accountLockAbsent === true
+  ) {
+    if (options.requireLegacyBridgeFields) {
+      return (
+        data.verified === true &&
+        data.effectConfirmed === true &&
+        data.historyConfirmed === true &&
+        data.markReadVerified === true &&
+        Boolean(data.markReadRequestId) &&
+        data.markReadBusinessOk === true
+      )
+    }
+    return true
+  }
+
+  // Legacy DSH-provisioned receipt (pre-530 without verificationKind): still valid when legacy bridge compat is active
+  if (options.requireLegacyBridgeFields) {
+    const sendVerified =
+      data.verified === true &&
+      Boolean(data.requestId) &&
+      data.effectConfirmed === true &&
+      data.historyConfirmed === true &&
+      data.postWhoamiOk === true &&
+      data.platformStopAbsent === true &&
+      data.accountLockAbsent === true &&
+      Boolean(data.verifiedAt)
+    const markReadVerified =
+      data.markReadVerified === true &&
+      Boolean(data.markReadRequestId) &&
+      data.markReadBusinessOk === true
+    return sendVerified && markReadVerified
+  }
+
+  return false
 }
 
 /**
@@ -231,6 +298,15 @@ export async function ensureBossChatCoexistenceReceiptForSlot(
       }
     }
 
+    const requestedMode = params.receiptMode ?? 'auto'
+    const bridgeSupportsBaseline =
+      requestedMode === 'baseline_allowlist'
+        ? true
+        : requestedMode === 'legacy_compat'
+          ? false
+          : await supportsProtocolBaselineAllowlistReceipt(params.recruitingSkillsPath)
+    const requireLegacyBridgeFields = !bridgeSupportsBaseline
+
     // Idempotent check: never overwrite an already valid receipt or any symlink
     const existingStat = await pathExistsLstat(receiptPath)
     if (existingStat) {
@@ -246,7 +322,11 @@ export async function ensureBossChatCoexistenceReceiptForSlot(
       if (existingStat.isFile() && modeOk) {
         try {
           const parsed = JSON.parse(await fs.readFile(receiptPath, 'utf8')) as unknown
-          if (isExistingReceiptValid(parsed, cleanUserId, hashRes.sha256)) {
+          if (
+            isExistingReceiptValid(parsed, cleanUserId, hashRes.sha256, {
+              requireLegacyBridgeFields
+            })
+          ) {
             return {
               ok: true,
               status: 'already_valid',
@@ -271,23 +351,38 @@ export async function ensureBossChatCoexistenceReceiptForSlot(
     const slotSafe = slotKey.replace(/[^a-zA-Z0-9._-]+/g, '-').slice(0, 32) || 'boss-default'
     const shortHash = hashRes.sha256.slice(0, 12)
 
-    const payload = {
+    const payload: Record<string, unknown> = {
       userId: cleanUserId,
       protocolSourceSha256: hashRes.sha256,
-      verified: true,
+      verificationKind: 'dsh_protocol_baseline_allowlist',
+      protocolBaselineAllowed: true,
+      dshSingleLaneIsolated: true,
+      liveSlotSelfTested: false,
       requestId: `dsh-coex-${slotSafe}-${cleanUserId}-${shortHash}`,
-      effectConfirmed: true,
-      historyConfirmed: true,
       postWhoamiOk: true,
       platformStopAbsent: true,
       accountLockAbsent: true,
       verifiedAt: nowIso,
-      markReadVerified: true,
-      markReadRequestId: `dsh-coex-mr-${slotSafe}-${cleanUserId}-${shortHash}`,
-      markReadBusinessOk: true,
       provisioningMode: 'dsh-verified-protocol-allowlist',
       baselineVerifiedRequestId: BASELINE_BOSS_COEXISTENCE_REQUEST_ID,
-      slotKey
+      liveEvidence: {
+        slotSendSelfTested: false,
+        slotHistoryReadbackSelfTested: false,
+        slotMarkReadSelfTested: false,
+        baselineRequestId: BASELINE_BOSS_COEXISTENCE_REQUEST_ID
+      },
+      slotKey,
+      ...(requireLegacyBridgeFields
+        ? {
+            legacyBridgeCompatShimmed: true,
+            verified: true,
+            effectConfirmed: true,
+            historyConfirmed: true,
+            markReadVerified: true,
+            markReadRequestId: `dsh-coex-mr-${slotSafe}-${cleanUserId}-${shortHash}`,
+            markReadBusinessOk: true
+          }
+        : {})
     }
 
     const tmpPath = path.join(

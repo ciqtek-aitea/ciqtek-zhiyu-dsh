@@ -1048,6 +1048,7 @@ export function createRecruitingHttpRouter(
             channelCoordinator: coordinator,
             cliRunner,
             roundProgressTracker: deps.roundProgressTracker,
+            blockerWatcher: deps.blockerWatcher,
             executor: diagnosticsExecutor
           })
           return jsonOk({ ok: true, data: report })
@@ -1471,6 +1472,16 @@ export function createRecruitingHttpRouter(
           const status = await coordinator.syncFromBrowserSnapshot(platform, snapshot, accountId, {
             background: isBackgroundAutoSync
           })
+          if (
+            status.state === 'human_gui' &&
+            !status.interventionKind &&
+            !status.workspaceWarning &&
+            (Boolean(status.accountId) || Boolean(status.accountName))
+          ) {
+            deps.blockerWatcher?.markPlatformRecovered(platform, accountId, {
+              scope: 'session_stop'
+            })
+          }
           return jsonOk({ ok: true, data: status })
         }
 

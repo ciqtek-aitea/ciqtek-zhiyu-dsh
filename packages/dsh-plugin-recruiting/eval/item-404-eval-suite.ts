@@ -309,7 +309,18 @@ export async function runItem404GoldenEvalSuite(): Promise<Item404GoldenEvalRepo
                     time: '2026-12-18 10:00',
                     type: 7,
                     from: { uid: '9901', name: 'GeekA' },
-                    body: { dialog: { type: 1, text: '是否同意接收附件简历？' } }
+                    body: {
+                      dialog: {
+                        type: 2,
+                        text: '是否同意接收附件简历？',
+                        buttons: [
+                          {
+                            text: '同意',
+                            url: 'zp://action?type=sendaction&uid=9901&aid=41&extends=%7B%22resumeId%22%3A%22res_9901%22%7D'
+                          }
+                        ]
+                      }
+                    }
                   }
                 ]
               }

@@ -21,8 +21,15 @@ export type RoundExitReason =
   | 'all_streams_exhausted'
   | 'outbound_reserve_reached'
 
+export interface RoundDeliveryContext {
+  deliveryId?: string | null
+  deliveryStartedAtMs?: number | null
+}
+
 export interface RoundProgressSnapshot {
   roundId: string
+  deliveryId: string | null
+  deliveryStartedAt?: string
   platform: PlatformId
   accountId: string
   sessionId: string
@@ -32,6 +39,8 @@ export interface RoundProgressSnapshot {
   timeBudgetMinutes: number
   pagesScanned: number
   freshCards: number
+  visibleCards: number
+  unshownFreshCards: number
   resumesRead: number
   greetsSucceeded: number
   attachmentsDownloaded: number
@@ -56,12 +65,15 @@ export interface RoundProgressSnapshot {
 export interface RoundTelemetryRecord {
   at: string
   roundId: string
+  deliveryId?: string | null
   platform: PlatformId
   accountId: string
   exitReason: RoundExitReason
   wallSec: number
   pagesScanned: number
   freshCards: number
+  visibleCards?: number
+  unshownFreshCards?: number
   resumesRead: number
   greetsSucceeded: number
   hitRate: number
@@ -103,6 +115,7 @@ export interface RoundProgressTrackerOptions {
 
 interface ActiveRoundState {
   roundId: string
+  deliveryId: string | null
   platform: PlatformId
   accountId: string
   sessionId: string
@@ -112,6 +125,8 @@ interface ActiveRoundState {
   timeBudgetMinutes: number
   pagesScanned: number
   freshCards: number
+  visibleCards: number
+  unshownFreshCards: number
   resumesRead: number
   greetsSucceeded: number
   attachmentsDownloaded: number
@@ -134,6 +149,8 @@ export type RoundProgressEvent =
       kind: 'sourcing_page'
       streamKey?: string
       freshCards?: number
+      visibleCards?: number
+      unshownFreshCards?: number
       exhausted?: boolean
     }
   | { kind: 'resume_read' }
@@ -214,14 +231,22 @@ export function formatRoundProgressBanner(snapshot: Omit<RoundProgressSnapshot, 
   } else {
     inboxPart = `收件已清(待收附件 ${snapshot.pendingAttachmentsRemaining} / 待复 ${snapshot.pendingRepliesRemaining}) · `
   }
+  const unshownPart =
+    snapshot.unshownFreshCards > 0
+      ? ` · 待评估未展示新卡 ${snapshot.unshownFreshCards}`
+      : ''
   if (snapshot.targetMet) {
-    return `[本轮达标: ${inboxPart}已打招呼 ${snapshot.greetsSucceeded}/${snapshot.targetGreets} · 已读简历 ${snapshot.resumesRead} · 已耗时 ${elapsed}/${budget}m · 退出原因: ${exitReasonLabelZh(snapshot.exitReason)} · 可落盘并结束本轮向 @zp 汇报]`
+    return `[本轮达标: ${inboxPart}已打招呼 ${snapshot.greetsSucceeded}/${snapshot.targetGreets} · 已读简历 ${snapshot.resumesRead}${unshownPart} · 已耗时 ${elapsed}/${budget}m · 退出原因: ${exitReasonLabelZh(snapshot.exitReason)} · 可落盘并结束本轮向 @zp 汇报]`
   }
+  const highStepCheckpointHint =
+    snapshot.pagesScanned >= 12 && snapshot.resumesRead >= 5
+      ? ' · 建议先分批调 recruit_round_save_review 落盘当前阶段成果，避免单轮上下文过长'
+      : ''
   const trailingGuidance =
     snapshot.inboxReconciledAtMs !== null && isDegradedInbox && pendingChecks > 0
       ? '请先对 recommendedHistoryChecks 与置顶候选人逐个调 recruit_channel_history 排查附件与回复，严禁跳过直接打招呼'
-      : '目标未达标，请继续翻页/换词/串行切岗，勿提前结束'
-  return `[本轮进度: ${inboxPart}已打招呼 ${snapshot.greetsSucceeded}/${snapshot.targetGreets} · 已读简历 ${snapshot.resumesRead} · 已耗时 ${elapsed}/${budget}m · ${trailingGuidance}]`
+      : `目标未达标，请继续翻页/换词/串行切岗，勿提前结束${highStepCheckpointHint}`
+  return `[本轮进度: ${inboxPart}已打招呼 ${snapshot.greetsSucceeded}/${snapshot.targetGreets} · 已读简历 ${snapshot.resumesRead}${unshownPart} · 已耗时 ${elapsed}/${budget}m · ${trailingGuidance}]`
 }
 
 /**
@@ -236,6 +261,10 @@ export class RoundProgressTracker {
   private readonly timeBudgetMinutes: number
   private readonly roundIdleResetMs: number
   private readonly activeRounds = new Map<string, ActiveRoundState>()
+  private readonly sessionDeliveries = new Map<
+    string,
+    { deliveryId: string; startedAtMs: number }
+  >()
 
   constructor(options: RoundProgressTrackerOptions) {
     this.workbenchDir = options.workbenchDir
@@ -252,31 +281,125 @@ export class RoundProgressTracker {
     return path.join(this.workbenchDir, 'rounds', 'efficiency-telemetry.jsonl')
   }
 
+  /**
+   * Registers the start of a discrete scheduled or interactive turn delivery for `sessionId`.
+   * Any prior active round in the same session with a different `deliveryId` is settled immediately,
+   * eliminating the 25-minute idle heuristic bug on 30-minute recurring schedules.
+   */
+  beginTurnDelivery(
+    sessionId: string,
+    deliveryId: string,
+    startedAtMs?: number
+  ): void {
+    const cleanSession = (sessionId || 'default').trim() || 'default'
+    const cleanDelivery = deliveryId.trim()
+    if (!cleanDelivery) return
+    const effectiveStartedAtMs =
+      typeof startedAtMs === 'number' && Number.isFinite(startedAtMs) && startedAtMs > 0
+        ? startedAtMs
+        : this.now()
+    this.sessionDeliveries.set(cleanSession, {
+      deliveryId: cleanDelivery,
+      startedAtMs: effectiveStartedAtMs
+    })
+    for (const [key, state] of [...this.activeRounds.entries()]) {
+      if (state.sessionId === cleanSession && state.deliveryId !== cleanDelivery) {
+        if (!state.flushedOnce) {
+          state.flushedOnce = true
+          void this.persistTelemetryRecord(this.toSnapshot(state)).catch(() => undefined)
+        }
+        this.activeRounds.delete(key)
+      }
+    }
+  }
+
+  /**
+   * Settles and flushes all active rounds associated with `sessionId` when a turn ends, aborts, or errors.
+   */
+  async endTurnDelivery(
+    sessionId: string,
+    deliveryId?: string | null
+  ): Promise<RoundTelemetryRecord[]> {
+    const cleanSession = (sessionId || 'default').trim() || 'default'
+    const cleanDelivery = typeof deliveryId === 'string' && deliveryId.trim() ? deliveryId.trim() : null
+    const current = this.sessionDeliveries.get(cleanSession)
+    if (!cleanDelivery || !current || current.deliveryId === cleanDelivery) {
+      this.sessionDeliveries.delete(cleanSession)
+    }
+    const flushed: RoundTelemetryRecord[] = []
+    for (const [key, state] of [...this.activeRounds.entries()]) {
+      if (state.sessionId !== cleanSession) continue
+      if (cleanDelivery && state.deliveryId && state.deliveryId !== cleanDelivery) continue
+      const snapshot = this.toSnapshot(state)
+      if (!state.flushedOnce) {
+        state.flushedOnce = true
+        const rec = await this.persistTelemetryRecord(snapshot).catch(() => null)
+        if (rec) flushed.push(rec)
+      }
+      this.activeRounds.delete(key)
+    }
+    return flushed
+  }
+
+  getActiveDeliveryForSession(
+    sessionId: string
+  ): { deliveryId: string; startedAtMs: number } | null {
+    const cleanSession = (sessionId || 'default').trim() || 'default'
+    return this.sessionDeliveries.get(cleanSession) ?? null
+  }
+
   private getOrCreateRound(
     platform: PlatformId,
     accountId: string,
-    sessionId: string
+    sessionId: string,
+    deliveryCtx?: RoundDeliveryContext
   ): ActiveRoundState {
-    const key = roundKey(platform, accountId, sessionId)
+    const cleanSession = sessionId || 'default'
+    const key = roundKey(platform, accountId, cleanSession)
     const nowMs = this.now()
+    const registeredDelivery = this.sessionDeliveries.get(cleanSession)
+    const effectiveDeliveryId =
+      (typeof deliveryCtx?.deliveryId === 'string' && deliveryCtx.deliveryId.trim()
+        ? deliveryCtx.deliveryId.trim()
+        : null) ??
+      registeredDelivery?.deliveryId ??
+      null
+    const effectiveStartedAtMs =
+      (typeof deliveryCtx?.deliveryStartedAtMs === 'number' &&
+      Number.isFinite(deliveryCtx.deliveryStartedAtMs) &&
+      deliveryCtx.deliveryStartedAtMs > 0
+        ? deliveryCtx.deliveryStartedAtMs
+        : null) ??
+      registeredDelivery?.startedAtMs ??
+      nowMs
+
     const existing = this.activeRounds.get(key)
-    if (existing && nowMs - existing.lastEventAtMs <= this.roundIdleResetMs) {
+    if (effectiveDeliveryId) {
+      if (existing && existing.deliveryId === effectiveDeliveryId) {
+        return existing
+      }
+    } else if (existing && nowMs - existing.lastEventAtMs <= this.roundIdleResetMs) {
       return existing
     }
     if (existing && !existing.flushedOnce) {
+      existing.flushedOnce = true
       void this.persistTelemetryRecord(this.toSnapshot(existing)).catch(() => undefined)
     }
+    const startMs = effectiveDeliveryId ? effectiveStartedAtMs : nowMs
     const fresh: ActiveRoundState = {
-      roundId: makeRoundId(platform, nowMs),
+      roundId: makeRoundId(platform, startMs),
+      deliveryId: effectiveDeliveryId,
       platform,
       accountId: accountId || 'default',
-      sessionId: sessionId || 'default',
-      startedAtMs: nowMs,
+      sessionId: cleanSession,
+      startedAtMs: startMs,
       lastEventAtMs: nowMs,
       targetGreets: this.targetGreetsByPlatform[platform] ?? 10,
       timeBudgetMinutes: this.timeBudgetMinutes,
       pagesScanned: 0,
       freshCards: 0,
+      visibleCards: 0,
+      unshownFreshCards: 0,
       resumesRead: 0,
       greetsSucceeded: 0,
       attachmentsDownloaded: 0,
@@ -322,6 +445,8 @@ export class RoundProgressTracker {
     const targetMet = exitReason !== 'in_progress'
     const base: Omit<RoundProgressSnapshot, 'progressBanner'> = {
       roundId: state.roundId,
+      deliveryId: state.deliveryId,
+      ...(state.deliveryId ? { deliveryStartedAt: new Date(state.startedAtMs).toISOString() } : {}),
       platform: state.platform,
       accountId: state.accountId,
       sessionId: state.sessionId,
@@ -331,6 +456,8 @@ export class RoundProgressTracker {
       timeBudgetMinutes: state.timeBudgetMinutes,
       pagesScanned: state.pagesScanned,
       freshCards: state.freshCards,
+      visibleCards: state.visibleCards,
+      unshownFreshCards: state.unshownFreshCards,
       resumesRead: state.resumesRead,
       greetsSucceeded: state.greetsSucceeded,
       attachmentsDownloaded: state.attachmentsDownloaded,
@@ -360,15 +487,27 @@ export class RoundProgressTracker {
     platform: PlatformId,
     accountId: string,
     sessionId: string,
-    event: RoundProgressEvent
+    event: RoundProgressEvent,
+    deliveryCtx?: RoundDeliveryContext
   ): RoundProgressSnapshot {
-    const state = this.getOrCreateRound(platform, accountId, sessionId)
+    const state = this.getOrCreateRound(platform, accountId, sessionId, deliveryCtx)
     state.lastEventAtMs = this.now()
 
     switch (event.kind) {
       case 'sourcing_page': {
         state.pagesScanned += 1
-        state.freshCards += Math.max(0, Math.trunc(event.freshCards ?? 0))
+        const pageFresh = Math.max(0, Math.trunc(event.freshCards ?? 0))
+        const pageVisible =
+          typeof event.visibleCards === 'number' && Number.isFinite(event.visibleCards)
+            ? Math.max(0, Math.min(pageFresh, Math.trunc(event.visibleCards)))
+            : pageFresh
+        const pageUnshown =
+          typeof event.unshownFreshCards === 'number' && Number.isFinite(event.unshownFreshCards)
+            ? Math.max(0, Math.trunc(event.unshownFreshCards))
+            : Math.max(0, pageFresh - pageVisible)
+        state.freshCards += pageFresh
+        state.visibleCards += pageVisible
+        state.unshownFreshCards += pageUnshown
         if (event.streamKey) {
           state.observedStreams.set(event.streamKey, event.exhausted === true)
         }
@@ -485,12 +624,15 @@ export class RoundProgressTracker {
     const record: RoundTelemetryRecord = {
       at: new Date(this.now()).toISOString(),
       roundId: snapshot.roundId,
+      ...(snapshot.deliveryId ? { deliveryId: snapshot.deliveryId } : {}),
       platform: snapshot.platform,
       accountId: snapshot.accountId,
       exitReason: snapshot.exitReason,
       wallSec,
       pagesScanned: snapshot.pagesScanned,
       freshCards: snapshot.freshCards,
+      visibleCards: snapshot.visibleCards,
+      unshownFreshCards: snapshot.unshownFreshCards,
       resumesRead: snapshot.resumesRead,
       greetsSucceeded: snapshot.greetsSucceeded,
       hitRate,

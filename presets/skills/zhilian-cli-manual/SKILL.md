@@ -47,8 +47,8 @@ description: 智联招聘（zhilian）27 原生工具与 recruit-zhilian CLI 精
 ## 二、精确工具参数契约（严格对齐 `recruit-zhilian`）
 
 ### 1. 推荐人才：`recruit_channel_recommend`
-- **页码从 `0` 开始**（`pageNo: 0, 1, 2...`，`limit` 范围 `1~50`，默认 `20`）。
-- 筛选条件放在 `input.filters` 内（宿主机也会自动把平铺字段归入 `filters`，但请主动按标准格式传入）：
+- **页码从 `0` 开始**（`pageNo: 0, 1, 2...`，`limit` 范围 `1~50`，默认 `20`；若误把 `limit` 写在 `extraInput`/`input` 内，宿主机也会自动提升为顶层 `pageSize`）。
+- 筛选条件放在 `extraInput.filters` 或 `input.filters` 内（两者均支持，宿主机也会自动把平铺字段归入 `filters`，但请主动按标准格式传入）：
 
 ```json
 {
@@ -140,6 +140,7 @@ description: 智联招聘（zhilian）27 原生工具与 recruit-zhilian CLI 精
 }
 ```
 - `context` 按真实来源传 `"recommend"` / `"search"` / `"im"`（切勿混传）。
+- **三栏身份隔离与防空正文误判**：严格区分 9 位纯数字聊天 `uid`（用于 `history` / `mark_read`）、32 位加密 `resumeNumber`（用于 `resume` / `attachments` / 官方 PDF 导出，严禁传入纯数字 `uid` 冒充 `resumeNumber`）与本地人才库档案主键；若 `recruit_channel_resume` 返回空正文或 `RESUME_READ_INCOMPLETE`，严禁按已读取继续研判。
 
 ### 4. 会话筛选、未读跟进与附件原件
 - **离线查会话筛选字典**：`recruit_channel_conversations({ platform: "zhilian", action: "schema" })`
@@ -162,7 +163,7 @@ description: 智联招聘（zhilian）27 原生工具与 recruit-zhilian CLI 精
   - 统一收件对账首选入口（每轮必做首步）：`recruit_channel_inbox({ platform: "zhilian", mode: "reconcile" })`（1 次全账号未读混排快扫 + 每小时 1 次全量页1防清红点 + 72h 账本兜底 + 自动过滤我方 `STAFF` 索件与系统「当前沟通职位」卡片假附件，并在 `recruit_channel_history` 核实无附件后自动自愈历史误标 + 引擎产出 `crossJobBacklogNotice`）；若 `crossJobBacklogNotice` 存在其他在招岗真实附件/待回复或已确认下线老岗（`offlineJobsBacklog.topUnaskedJobs`），必须在汇报末尾如实上呈 `@zp` 主动告知 HR 并询问是否顺手清理或对停招老岗一次性归档静音（严禁自动推知遇）
 - **读聊天记录**：`recruit_channel_history({ platform: "zhilian", uid: "<userId>" })`
 - **查并下载本人附件原件**：
-  1. 先从 `history` 中的 `type 177` 附件消息拿到 **`attachmentIdText`**（务必用字符串 `attachmentIdText`，不要用丢失精度的 64 位数字 `attachmentId`！）、消息内自带的 `resumeNumber` 与 `language`（通常 `1`），再调 `recruit_channel_attachments({ platform: "zhilian", jobId: "<jobNumber>", candidateRef: "<消息内 resumeNumber>", input: { language: 1, attachmentIdText: "<attachmentIdText>" } })`（插件会自动落盘未脱敏 `sourceEvidence` 证据文件）。
+  1. 先从 `history` 中的 `type 177` 附件消息拿到 **`attachmentIdText`**（务必用字符串 `attachmentIdText`，不要用丢失精度的 64 位数字 `attachmentId`！）、消息内自带的非纯数字 `resumeNumber` 与 `language`（通常 `1`），再调 `recruit_channel_attachments({ platform: "zhilian", jobId: "<jobNumber>", candidateRef: "<消息内 resumeNumber>", input: { language: 1, attachmentIdText: "<attachmentIdText>" } })`（插件会自动落盘未脱敏 `sourceEvidence` 证据文件；若缺参将一次性返回全部 `missingFields`）。
   2. 接着调用 `recruit_channel_download({ platform: "zhilian", uid: "<userId>", input: { attachmentIdText: "<attachmentIdText>", sourceEvidence: "<上步返回的 sourceEvidence>" } })` → 自动下载校验 SHA-256 并归档至校准台，解锁知遇推送门禁。
 - **站内沟通补充确认结构化留痕**：在 `recruit_channel_history` 聊天记录中确认了简历未体现的关键实操经历、设备/工艺技能、资格证书、期望薪资、到岗周期、意向城市或在职状态后，调用 `recruit_round_save_review` 时同步写入 `communicationConfirmations`（必填 `topic`/`label`/`conclusion`/`candidateQuote` 候选人站内原话摘录，严禁脑补、严禁塞入 `evidence` 伪装简历原文、严禁写手机号/邮箱/微信号/身份证号；未证实项放 `gaps`）与 `handoffProfile`（推送知遇时自动携带给面试官，重同步简历或二次评审绝不覆写）。
 - **安全自动标已读护栏**：只读 `history` / `attachments` 永不提前清未读红点；仅在 `download` 成功校验 SHA-256 归档且会话无其他未下载附件或未答复提问、纯文本 `send` 无未下载 `type 177` 附件、或专员终态结单显式调用 `recruit_channel_mark_read` 时才清平台红点。
@@ -179,15 +180,15 @@ description: 智联招聘（zhilian）27 原生工具与 recruit-zhilian CLI 精
 - **铁律 a（同一账号单线串行、同轮可串行推进多岗位、同平台不同账号完全独立可并行）**：智联招聘**同一个账号**任意时刻仅允许 1 个请求/动作在途（**严禁一轮内对同一账号并行调用多个工具**，严禁同时跑搜索+聊天或多岗并发，严禁使用 `&`/`xargs -P`/`parallel`/后台进程并发跑同一账号 CLI），但**同一轮任务内同一个账号完全可以按顺序串行推进多个不同岗位**（如先串行做完 A 岗搜索→读简历→打招呼，再串行切 B 岗或做收件箱跟进）。同平台不同账号拥有独立会话与锁，可安全并行调度，单号掉线/风控绝不拖垮其他在线账号。
 - **铁律 b（全面禁止岗位发布/上线/下架/修改/删除）**：当前已代码级硬禁用四平台一切岗位创建/建草稿、发布、上线、下架、修改、复制、重开与删除操作（仅保留只读查岗 `recruit_channel_jobs`）。用户提出此类请求时，必须直接明确拒绝并引导用户自行在智联招聘官网或左侧内嵌「智联」页签手动发布/管理。
 - **铁律 c（在线简历读取无固定份数人为上限，智联分层防封节拍、拟人休息与日安全预算）**：智联招聘在线简历免费读取，**不设单轮读取份数人为上限**（持续串行读简历直至打满本轮打招呼/触达目标或候选人池见底），但严格执行全新防封节奏：**动作分层降速**（搜索/推荐/读简历 `6~15s`；打招呼/发消息/索要附件 `15~30s`；内部子请求 `1.5~4s`）+ **拟人休息**（每 `6~8` 次操作自动休息 `90~180s`）+ **持久化安全预算**（日打招呼安全上限 **`35` 次/天**，低于平台 50 上限，严禁撞日上限；取消打招呼自动导出 PDF，按需导出日上限 **`15` 次/天** 持久化落盘跨重启不重置；账号经历 `100715`/认证解封后必须执行 **`48~72h` 低频冷却期**，日打招呼 ≤10~15 次且暂停自动 `send-message`）。面对多岗位或高配额需求，在同账号内按顺序串行推进多个岗位并按安全预算逐轮拆分，每轮完成后先向 HR 汇报再推进下一轮（智联“零遗漏硬见底”指跨轮断点续翻，单轮仍严守串行与安全预算；`recruit_round_save_review` 每次 3–5 人分批落盘仅防 JSON 输出截断，并非读简历总数上限）。
-- **铁律 d（风控/安全验证/熔断/多设备碰撞预警 0 重试硬停、严禁自解）**：遇 `ACCOUNT_ON_HOLD` / `ZHILIAN_PLATFORM_PAUSED` / `ZHILIAN_RISK_BLOCKED` / `ZHILIAN_RATE_LIMITED` / `*_RISK_BLOCKED` / `PLATFORM_STOPPED` / 掉线 / 需扫码 / 风控验证，立即 **0 重试硬停**，**严禁尝试 `clear-hold` / `clear-stop`、删改 `platform-stop.json`、`account-sessions/*.state.json`、`last-request.json` 或操作 SQLite `holds` 表等任何自解命令**，回复引导 HR 点击 **Bots 左下角「智联」** 处理后再继续；遇 **`ZHILIAN_ERROR_CIRCUIT_OPEN`**（连续错误自动触发保护性熔断冷却）须静候冷却窗口结束，切勿反复重试；遇 **`MULTI_DEVICE_COLLISION_SUSPECTED`**（24 小时内检测到 `>=3` 次 `code=401` 强制踢线）立即向 `@zp`/HR 发出多设备同号登录碰撞预警，要求确认是否在其他电脑/手机/脚本登录同一智联账号。
+- **铁律 d（风控/安全验证/登录失效/熔断/多设备碰撞预警 0 重试硬停、严禁自解）**：遇 `ACCOUNT_ON_HOLD` / `ZHILIAN_PLATFORM_PAUSED` / `ZHILIAN_RISK_BLOCKED` / `ZHILIAN_RATE_LIMITED` / `ZHILIAN_SESSION_EXPIRED` / `*_RISK_BLOCKED` / `PLATFORM_STOPPED` / 掉线 / 需扫码 / 风控验证，立即 **0 重试硬停**（其中 `ZHILIAN_SESSION_EXPIRED` 为会话 401 过期，重登同步验活后可自动自愈；风控暂停必须人工核验），**严禁尝试 `clear-hold` / `clear-stop`、删改 `platform-stop.json`、`account-sessions/*.state.json`、`last-request.json` 或操作 SQLite `holds` 表等任何自解命令**，回复引导 HR 点击 **Bots 左下角「智联」** 处理后再继续；遇 **`ZHILIAN_ERROR_CIRCUIT_OPEN`**（连续错误自动触发保护性熔断冷却）须静候冷却窗口结束，切勿反复重试；遇 **`MULTI_DEVICE_COLLISION_SUSPECTED`**（24 小时内检测到 `>=3` 次 `code=401` 强制踢线）立即向 `@zp`/HR 发出多设备同号登录碰撞预警，要求确认是否在其他电脑/手机/脚本登录同一智联账号。
 - **铁律 e（严禁绕过工具节拍器）**：严禁写 bash `sleep` / `for` 循环脚本绕过原生工具节拍器。
 - **高效率零浪费与引擎进度条铁律**：
   - `recruit_channel_search` / `recommend` / `inbox` 已内建紧凑预去重卡片投影（直接内联 `freshCards`/`items` 与 `ledgerStatus`，严禁调用 `bash python3` 拆文件解析）；
   - **严禁对尚未打招呼/未建会话的陌生人调用 `recruit_channel_attachments`**（宿主机已内置零网络预检拦截，未建聊或 25 分钟内无新来信将自动 0ms 跳过，仅必要人工复核传 `force: true`）；
   - `recruit_channel_inbox` 默认 `mode: "reconcile"` 统一对账（定时回合须先对账再寻源，否则触发 `INBOX_RECONCILE_REQUIRED_FIRST` 软门禁；需传统全量扫描显式传 `mode: "full"`）；`recruit_channel_whoami` 自动 120 秒内零耗时复用已核身份（需强制重验传 `forceFresh: true`），每轮最多调 1 次；
   - 严格跟随工具返回的 `roundProgress` 与 `[本轮进度]` / `[本轮达标]` 提示条推进，未达标时继续翻页、换单一短词或串行切岗（保持全国不限 + 三通道互补，严禁在单城高重叠切片空转），直到达成目标打招呼数、20 分钟预算或词池硬见底后再汇报。
-- **`UNKNOWN_INPUT_FIELD` / `UNSUPPORTED_FILTER_FIELD`**：立刻调用 `recruit_channel_search({ platform: "zhilian", schemaOnly: true })` 对照白名单修正，严禁继续盲试。
+- **`UNKNOWN_INPUT_FIELD` / `UNSUPPORTED_FILTER_FIELD`**：CLI 会直接回显非法字段名（`unsupportedFields`），立刻调用 `recruit_channel_search({ platform: "zhilian", schemaOnly: true })` 对照白名单修正，严禁继续盲试。
 - **退出码 4（写入结果未知）**：绝不换 `requestId` 重发，立刻上报总控待只读对账。
 - **知遇推送**：严禁静默调用任何知遇上传接口；所有候选人统一落盘「校准台」，由 HR 核验本人原件后一键推送。
-- **卡点即时上报铁律（绝不静默停摆、绝不把回执标成 blocked）**：凡遇风控/安全验证、频控限流、登录态失效、残留写锁 `account.lock`/未决写入、额度耗尽、网络/工具报错或多账号归属歧义等需用户处理/决策的真实业务卡点，**立即 0 重试停手并第一时间调用 `bot_send_message`（省略 `to`，必传 `status: "blocked"` 或 `status: "question"`）向 `@zp` 汇报**（写清：哪账号卡在哪 / 已完成进度保底 / 需 HR 做什么）；工单会话纯文本任何人都看不到，严禁只吐普通文本结束回合！若收到总控的「继续等待/维持暂停/已知悉/批复确认」类通知且无新卡点，**必须使用 `status: "done"` 正常结单退出**，严禁以 `status: "blocked"` 结单制造任务页红色假警报（代码级硬拒 `SPECIALIST_RECEIPT_MUST_USE_DONE`）。
+- **卡点即时上报铁律与定时简报通道分离（绝不静默停摆、绝不把回执标成 blocked）**：在**工单会话**中遇风控/安全验证、频控限流、登录态失效、残留写锁 `account.lock`/未决写入、额度耗尽、网络/工具报错或多账号归属歧义等真实业务卡点，**立即 0 重试停手并第一时间调用 `bot_send_message`（省略 `to`，必传 `status: "blocked"` 或 `status: "question"`）向 `@zp` 汇报**（写清：哪账号卡在哪 / 已完成进度保底 / 需 HR 做什么）；工单会话纯文本任何人都看不到，严禁只吐普通文本结束回合！在**普通定时轮（非工单会话）**中，常规完成简报请直接输出正文结束回合（严禁调用无 `to` 或带 `status` 的 `bot_send_message`），仅遇真实阻断卡点需向总控上报时才显式传 `to: "zp"` 且省略 `status`。若收到总控的「继续等待/维持暂停/已知悉/批复确认」类通知且无新卡点，**必须使用 `status: "done"` 正常结单退出**，严禁以 `status: "blocked"` 结单制造任务页红色假警报（代码级硬拒 `SPECIALIST_RECEIPT_MUST_USE_DONE`）。
 - **严禁「待命续命」空转烧 Token**：完成本轮任务或遇到需 HR 确认/放行事项（如企业主体切换、风控验证、人工决策、额度耗尽）时，**必须立即用 `status: "done"` 或 `status: "blocked"` 结单退出**，绝对禁止保持工单打开反复发 `progress` 说「待命中 / 继续待命 / 等您放行」触发 25 分钟空转唤醒。

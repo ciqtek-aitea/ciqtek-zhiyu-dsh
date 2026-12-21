@@ -480,7 +480,21 @@ export class AccountBotService {
       if (!isKnownPlatformId(platKey) || !Array.isArray(slots)) continue
       const platform = platKey
       for (const slot of slots) {
+        const liveStatus = this.coordinator.getStatus(platform, slot.accountId)
         const explicit = doc.bindings[slot.slotKey]
+        const activeAccountName =
+          liveStatus.accountName?.trim() || explicit?.lastKnownAccountName?.trim() || null
+        const activeAccountId = liveStatus.accountId?.trim() || null
+        const buildAccountSeparation = (botDisplayName: string) => ({
+          botDisplayName,
+          activeAccountName,
+          activeAccountId,
+          displayNameMatchesActiveAccount:
+            activeAccountName && botDisplayName
+              ? botDisplayName.includes(activeAccountName) ||
+                activeAccountName.includes(botDisplayName)
+              : null
+        })
         if (explicit && explicit.state === 'active') {
           const live = liveById.get(explicit.botId) ?? liveByHandle.get(normalizeHandle(explicit.handle))
           if (live) {
@@ -488,37 +502,48 @@ export class AccountBotService {
               explicit.lastSyncedBotName !== null &&
               Boolean(live.name?.trim()) &&
               live.name!.trim() !== explicit.lastSyncedBotName.trim()
+            const botDisplayName =
+              live.name?.trim() || explicit.lastSyncedBotName || `@${explicit.handle}`
             result.set(slot.slotKey, {
               botId: live.id,
               handle: normalizeHandle(live.handle) || explicit.handle,
-              name: live.name?.trim() || explicit.lastSyncedBotName || `@${explicit.handle}`,
+              name: botDisplayName,
               status: 'bound',
               customNameLocked: explicit.customNameLocked || drifted,
-              scopeMode: explicit.scopeMode
+              scopeMode: explicit.scopeMode,
+              ...buildAccountSeparation(botDisplayName)
             })
             continue
           }
           const parked = parkedDoc.bots[normalizeHandle(explicit.handle)]
           if (parked) {
+            const botDisplayName = String(
+              parked.record.name ?? explicit.lastSyncedBotName ?? `@${explicit.handle}`
+            )
             result.set(slot.slotKey, {
               botId: explicit.botId,
               handle: explicit.handle,
-              name: String(parked.record.name ?? explicit.lastSyncedBotName ?? `@${explicit.handle}`),
+              name: botDisplayName,
               status: 'parked',
               customNameLocked: explicit.customNameLocked,
-              scopeMode: explicit.scopeMode
+              scopeMode: explicit.scopeMode,
+              ...buildAccountSeparation(botDisplayName)
             })
             continue
           }
         } else if (explicit && explicit.state === 'parked') {
           const parked = parkedDoc.bots[normalizeHandle(explicit.handle)]
+          const botDisplayName = String(
+            parked?.record.name ?? explicit.lastSyncedBotName ?? `@${explicit.handle}`
+          )
           result.set(slot.slotKey, {
             botId: explicit.botId,
             handle: explicit.handle,
-            name: String(parked?.record.name ?? explicit.lastSyncedBotName ?? `@${explicit.handle}`),
+            name: botDisplayName,
             status: 'parked',
             customNameLocked: explicit.customNameLocked,
-            scopeMode: explicit.scopeMode
+            scopeMode: explicit.scopeMode,
+            ...buildAccountSeparation(botDisplayName)
           })
           continue
         }
@@ -528,25 +553,32 @@ export class AccountBotService {
           const canonicalHandle = PLATFORM_TO_BOT_HANDLE[platform]
           const live = liveByHandle.get(canonicalHandle)
           if (live) {
+            const botDisplayName =
+              live.name?.trim() || `${PLATFORM_DISPLAY_LABELS[platform]}寻聘专员`
             result.set(slot.slotKey, {
               botId: live.id,
               handle: canonicalHandle,
-              name: live.name?.trim() || `${PLATFORM_DISPLAY_LABELS[platform]}寻聘专员`,
+              name: botDisplayName,
               status: 'bound',
               customNameLocked: false,
-              scopeMode: 'primary_compat'
+              scopeMode: 'primary_compat',
+              ...buildAccountSeparation(botDisplayName)
             })
             continue
           }
           const parked = parkedDoc.bots[canonicalHandle]
           if (parked) {
+            const botDisplayName = String(
+              parked.record.name ?? `${PLATFORM_DISPLAY_LABELS[platform]}寻聘专员`
+            )
             result.set(slot.slotKey, {
               botId: String(parked.record.id ?? `parked-${canonicalHandle}`),
               handle: canonicalHandle,
-              name: String(parked.record.name ?? `${PLATFORM_DISPLAY_LABELS[platform]}寻聘专员`),
+              name: botDisplayName,
               status: 'parked',
               customNameLocked: false,
-              scopeMode: 'primary_compat'
+              scopeMode: 'primary_compat',
+              ...buildAccountSeparation(botDisplayName)
             })
             continue
           }

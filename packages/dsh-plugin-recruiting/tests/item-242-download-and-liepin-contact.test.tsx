@@ -447,9 +447,9 @@ describe('Item #242 — Unlocked Contact Extraction, Post-Download Liepin Hydrat
     const calRes = (await registry.invokeTool('recruit_calibration_get', {
       uid: 'user:lp-dl-1',
       platform: 'liepin'
-    })) as Record<string, unknown>
+    })) as { ok: boolean; items: Array<{ candidate: Record<string, unknown> }> }
     expect(calRes.ok).toBe(true)
-    const cand = calRes.candidate as Record<string, unknown>
+    const cand = calRes.items[0]!.candidate
     expect(cand.unlockedContact).toMatchObject({
       phone: '13612345678',
       email: 'zhang.demo@example.com',

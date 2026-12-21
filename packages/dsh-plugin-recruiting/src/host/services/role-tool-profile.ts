@@ -1,0 +1,204 @@
+import type { PlatformId } from '../../shared/types.js'
+import { ALL_RECRUITING_TOOL_NAMES } from './commission-isolation.js'
+
+export type RecruitingToolRole =
+  | 'zp'
+  | 'boss'
+  | 'zhilian'
+  | 'liepin'
+  | '51job'
+  | 'beisen'
+  | 'commission'
+  | 'unknown'
+
+const SHARED_SPECIALIST_CHANNEL_TOOLS: readonly string[] = [
+  'recruit_channel_accounts',
+  'recruit_channel_whoami',
+  'recruit_channel_jobs',
+  'recruit_channel_quota',
+  'recruit_channel_recommend',
+  'recruit_channel_search',
+  'recruit_channel_inbox',
+  'recruit_channel_conversations',
+  'recruit_channel_history',
+  'recruit_channel_resume',
+  'recruit_channel_attachments',
+  'recruit_channel_download',
+  'recruit_channel_cursors',
+  'recruit_channel_request_attachment',
+  'recruit_channel_send',
+  'recruit_channel_greet',
+  'recruit_job_prompt_get',
+  'recruit_round_save_review',
+  'recruit_workbench_import_resumes',
+  'recruit_calibration_list',
+  'recruit_calibration_get'
+]
+
+const LEGACY_LIEPIN_COMPAT_TOOLS: readonly string[] = [
+  'recruit_liepin_whoami',
+  'recruit_liepin_jobs',
+  'recruit_liepin_quota',
+  'recruit_liepin_recommend',
+  'recruit_liepin_search',
+  'recruit_liepin_resume',
+  'recruit_liepin_attachments',
+  'recruit_liepin_cursors'
+]
+
+const BEISEN_SPECIALIST_TOOLS: readonly string[] = [
+  'recruit_beisen_list_actions',
+  'recruit_beisen_describe',
+  'recruit_beisen_call',
+  'recruit_beisen_web_status',
+  'recruit_beisen_web_search_screener',
+  'recruit_beisen_web_screen_candidate',
+  'recruit_beisen_offer_meta',
+  'recruit_beisen_offer_list',
+  'recruit_beisen_offer_draft',
+  'recruit_beisen_offer_preview',
+  'recruit_beisen_offer_action',
+  'recruit_beisen_interview_summary',
+  'recruit_beisen_phone_status',
+  'recruit_beisen_phone_readback',
+  'recruit_beisen_phone_call',
+  'recruit_job_prompt_get',
+  'recruit_calibration_list',
+  'recruit_calibration_get'
+]
+
+/**
+ * Optional coding/IDE write tools that recruiting platform specialists never need.
+ * Never applied to `@xs` (commission bot) or `@zp` (dispatcher) so scripts & orchestration remain unaffected.
+ */
+export const NON_RECRUITING_DEV_WRITE_TOOLS: readonly string[] = [
+  'edit',
+  'write',
+  'apply_patch',
+  'notebook_edit'
+]
+
+const ALL_SET = new Set<string>(ALL_RECRUITING_TOOL_NAMES)
+const LEGACY_LIEPIN_SET = new Set<string>(LEGACY_LIEPIN_COMPAT_TOOLS)
+
+export function resolveRecruitingToolRole(params: {
+  botHandle?: string | null
+  boundPlatform?: PlatformId | null
+  isDispatcher?: boolean
+  isCommission?: boolean
+}): RecruitingToolRole {
+  if (params.isCommission) return 'commission'
+  if (params.isDispatcher) return 'zp'
+  const clean = (params.botHandle ?? '').trim().replace(/^@+/, '').toLowerCase()
+  if (clean === 'xs' || clean === 'commission') return 'commission'
+  if (clean === 'zp') return 'zp'
+  if (clean === 'beisen') return 'beisen'
+  if (params.boundPlatform) return params.boundPlatform
+  if (clean === 'boss' || clean.startsWith('boss-')) return 'boss'
+  if (clean === 'zhilian' || clean.startsWith('zhilian-')) return 'zhilian'
+  if (clean === 'liepin' || clean.startsWith('liepin-')) return 'liepin'
+  if (clean === 'job51' || clean === '51job' || clean.startsWith('job51-')) return '51job'
+  return 'unknown'
+}
+
+export interface RoleToolProfileResult {
+  readonly role: RecruitingToolRole
+  readonly allowedRecruitingTools: readonly string[]
+  readonly deniedRecruitingTools: readonly string[]
+  readonly deniedNativeDevTools: readonly string[]
+  readonly denyList: readonly string[]
+}
+
+/**
+ * Computes the minimal necessary `recruit_*` allowlist & complementary `deny` list for each recruiting role.
+ *
+ * Security invariants:
+ * - `commission` (`@xs`): ALWAYS denies 59/59 `ALL_RECRUITING_TOOL_NAMES` (strictly equivalent to `commission-isolation.ts`).
+ * - `liepin` (`@liepin*`): retains all 8 legacy `recruit_liepin_*` compatibility tools so existing Liepin schedules keep 100% parity.
+ * - `unknown`: returns empty `denyList` (never over-restricts user custom bots).
+ */
+export function resolveRoleToolProfile(params: {
+  botHandle?: string | null
+  boundPlatform?: PlatformId | null
+  isDispatcher?: boolean
+  isCommission?: boolean
+  disabledPlatforms?: readonly PlatformId[]
+  pruneNonRecruitingDevTools?: boolean
+}): RoleToolProfileResult {
+  const role = resolveRecruitingToolRole(params)
+  if (role === 'commission') {
+    return {
+      role,
+      allowedRecruitingTools: [],
+      deniedRecruitingTools: [...ALL_RECRUITING_TOOL_NAMES],
+      deniedNativeDevTools: [],
+      denyList: [...ALL_RECRUITING_TOOL_NAMES]
+    }
+  }
+  if (role === 'unknown') {
+    return {
+      role,
+      allowedRecruitingTools: [...ALL_RECRUITING_TOOL_NAMES],
+      deniedRecruitingTools: [],
+      deniedNativeDevTools: [],
+      denyList: []
+    }
+  }
+
+  let allowedSet: Set<string>
+  if (role === 'boss') {
+    allowedSet = new Set<string>([
+      ...SHARED_SPECIALIST_CHANNEL_TOOLS,
+      'recruit_channel_accept_attachment',
+      'recruit_channel_mark_read'
+    ])
+  } else if (role === 'zhilian') {
+    allowedSet = new Set<string>([
+      ...SHARED_SPECIALIST_CHANNEL_TOOLS,
+      'recruit_channel_mark_read'
+    ])
+  } else if (role === '51job') {
+    allowedSet = new Set<string>(SHARED_SPECIALIST_CHANNEL_TOOLS)
+  } else if (role === 'liepin') {
+    allowedSet = new Set<string>([
+      ...SHARED_SPECIALIST_CHANNEL_TOOLS,
+      'recruit_channel_mark_read',
+      ...LEGACY_LIEPIN_COMPAT_TOOLS
+    ])
+  } else if (role === 'beisen') {
+    allowedSet = new Set<string>(BEISEN_SPECIALIST_TOOLS)
+  } else {
+    // `@zp` dispatcher: keeps all non-legacy tools (prunes only the 8 legacy `recruit_liepin_*` wrappers)
+    allowedSet = new Set<string>(
+      ALL_RECRUITING_TOOL_NAMES.filter((name) => !LEGACY_LIEPIN_SET.has(name))
+    )
+    const disabled = new Set(params.disabledPlatforms ?? [])
+    if (disabled.has('boss')) {
+      allowedSet.delete('recruit_channel_accept_attachment')
+    }
+  }
+
+  const allowedRecruitingTools = ALL_RECRUITING_TOOL_NAMES.filter((n) => allowedSet.has(n))
+  const deniedRecruitingTools = ALL_RECRUITING_TOOL_NAMES.filter((n) => !allowedSet.has(n))
+  const isSpecialist =
+    role === 'boss' || role === 'zhilian' || role === 'liepin' || role === '51job' || role === 'beisen'
+  const deniedNativeDevTools =
+    isSpecialist && params.pruneNonRecruitingDevTools === true
+      ? [...NON_RECRUITING_DEV_WRITE_TOOLS]
+      : []
+
+  // Sanity guard: every allowed tool belongs to ALL_RECRUITING_TOOL_NAMES
+  for (const t of allowedRecruitingTools) {
+    if (!ALL_SET.has(t)) {
+      throw new Error(`Unknown recruiting tool in role profile: ${t}`)
+    }
+  }
+
+  return {
+    role,
+    allowedRecruitingTools,
+    deniedRecruitingTools,
+    deniedNativeDevTools,
+    denyList: [...deniedRecruitingTools, ...deniedNativeDevTools]
+  }
+}

@@ -463,19 +463,22 @@ describe('Item #433 TalentPoolStore, CalibrationManageService, CaptureBatchStore
         platform: 'boss'
       })) as {
         ok: boolean
-        candidate: {
-          communicationConfirmations: CommunicationConfirmation[]
-          handoffProfile: Record<string, unknown>
-        }
+        items: Array<{
+          candidate: {
+            communicationConfirmations: CommunicationConfirmation[]
+            handoffProfile: Record<string, unknown>
+          }
+        }>
       }
       expect(calGet.ok).toBe(true)
-      expect(calGet.candidate.communicationConfirmations).toHaveLength(3)
-      expect(calGet.candidate.communicationConfirmations.map((c) => c.label)).toEqual([
+      const calCand = calGet.items[0]!.candidate
+      expect(calCand.communicationConfirmations).toHaveLength(3)
+      expect(calCand.communicationConfirmations.map((c) => c.label)).toEqual([
         '叉车操作证',
         '五轴立加编程',
         '合肥意向'
       ])
-      expect(calGet.candidate.handoffProfile).toMatchObject({
+      expect(calCand.handoffProfile).toMatchObject({
         employment: '在职-考虑机会',
         salary: '12-14K',
         availability: '两周内',

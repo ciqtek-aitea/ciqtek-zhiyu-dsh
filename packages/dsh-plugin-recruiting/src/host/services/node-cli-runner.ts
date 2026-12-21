@@ -953,6 +953,7 @@ const AUTH_LOST_PATTERNS = [
   /\bLIEPIN_SESSION_EXPIRED\b/i,
   /\bBOSS_SESSION_INVALID\b/i,
   /\bZHILIAN_AUTH_EXPIRED\b/i,
+  /\bZHILIAN_SESSION_EXPIRED\b/i,
   /\bZHILIAN_SESSION_INVALID\b/i,
   /\bSESSION_ROTATED_REIMPORT_REQUIRED\b/i,
   /\bFIFTYONEJOB_LOGIN_REQUIRED\b/i,
@@ -1935,11 +1936,21 @@ export function extractErrorFields(payload: Record<string, unknown> | null): {
   }
 }
 
+const PAGINATED_PARTIAL_OK_SUBCOMMANDS = new Set([
+  'conversations',
+  'recommend',
+  'search',
+  'jobs',
+  'inbox',
+  'history'
+])
+
 export function classifyLiepinSignal(
   combinedText: string,
   exitCode: number,
   payload: Record<string, unknown> | null = null,
-  platform?: PlatformId
+  platform?: PlatformId,
+  subcommand?: string
 ): LiepinSignalClassification {
   const {
     code: payloadCode,
@@ -2184,9 +2195,70 @@ export function classifyLiepinSignal(
 
   // Paginated reads (e.g. `recruit-boss conversations --limit N`) return exitCode=2 with
   // `status: "partial"` / `RESULT_INCOMPLETE` alongside full valid `data` when more pages remain.
-  // Never misclassify a partial paginated read as `auth_required`!
+  // Single-entity `resume` reads MUST NEVER be folded into `ok: true` when exitCode=2, `data.ok === false`,
+  // `status === "partial"`, or the resume body is empty/incomplete!
+  const normSubcommand = (subcommand ?? '').trim().toLowerCase().split(/\s+/)[0] || ''
+  const isSingleResumeSubcommand = normSubcommand === 'resume'
+  const payloadDataObj =
+    payload?.data && typeof payload.data === 'object' && !Array.isArray(payload.data)
+      ? (payload.data as Record<string, unknown>)
+      : null
+  const isPayloadDataFailed =
+    payloadDataObj?.ok === false ||
+    payloadCode === 'READ_INCOMPLETE' ||
+    payloadCode === 'RESUME_READ_INCOMPLETE' ||
+    payloadCode === 'BOSS_RESUME_EMPTY'
+  const isEmptySingleResume =
+    isSingleResumeSubcommand &&
+    Boolean(
+      payloadDataObj &&
+        (payloadDataObj.ok === false ||
+          Boolean(payloadDataObj.decryptError) ||
+          ('resume' in payloadDataObj &&
+            !payloadDataObj.resume &&
+            !payloadDataObj.resumeText &&
+            !payloadDataObj.fullText &&
+            !payloadDataObj.text &&
+            !payloadDataObj.resumeDetailVo &&
+            !payloadDataObj.detail))
+    )
+  const hasExplicitAuthPattern = AUTH_LOST_PATTERNS.some((re) => re.test(inspectText))
+  if (
+    isSingleResumeSubcommand &&
+    !hasExplicitAuthPattern &&
+    (isEmptySingleResume ||
+      payloadDataObj?.ok === false ||
+      (exitCode === 2 &&
+        (payload?.status === 'partial' ||
+          payloadCode === 'RESULT_INCOMPLETE' ||
+          payloadCode === 'READ_INCOMPLETE' ||
+          payloadCode === 'RESUME_READ_INCOMPLETE')) ||
+      ((payload?.status === 'partial' || payloadCode === 'READ_INCOMPLETE') &&
+        payload?.ok !== true))
+  ) {
+    const resolvedResumeErrCode =
+      payloadCode && payloadCode !== 'RESULT_INCOMPLETE' ? payloadCode : 'RESUME_READ_INCOMPLETE'
+    return {
+      exitCode: exitCode === 0 ? 2 : exitCode,
+      category: 'business_error',
+      kind: 'business_error',
+      isRiskBlocked: false,
+      isAuthLost: false,
+      retryable: false,
+      code: resolvedResumeErrCode,
+      chineseReason:
+        payloadMessage?.trim() ||
+        '在线简历正文读取不完整或为空（未获取有效简历字段），已阻止按成功归档，请核对候选人凭证或刷新列表后重试。',
+      remediation:
+        '请勿基于空正文继续研判或沉淀经验记忆；请核对候选人最新 uid / securityId / resumeNumber 或重新翻页刷新上下文后重试读取。'
+    }
+  }
+
   const isPartialReadSuccess =
     exitCode === 2 &&
+    !isSingleResumeSubcommand &&
+    (!normSubcommand || PAGINATED_PARTIAL_OK_SUBCOMMANDS.has(normSubcommand)) &&
+    !isPayloadDataFailed &&
     (payload?.status === 'partial' || payloadCode === 'RESULT_INCOMPLETE') &&
     payload?.data !== null &&
     payload?.data !== undefined
@@ -2770,6 +2842,7 @@ const ZHILIAN_SEARCH_SCOPE_STRIP_KEYS = new Set([
   'jobNumbers',
   'pageNo',
   'pageSize',
+  'limit',
   'extraSearchFields',
   'saveCondition',
   'keyword',
@@ -2782,6 +2855,7 @@ const ZHILIAN_RECOMMEND_SCOPE_STRIP_KEYS = new Set([
   'jobNumbers',
   'pageNo',
   'pageSize',
+  'limit',
   'saveCondition'
 ])
 
@@ -3193,6 +3267,21 @@ export function normalizeZhilianChannelInput(
     }
   }
 
+  // 2.5 Promote legacy/nested `limit` to top-level `pageSize` before stripping from filters
+  if (inputObj.pageSize === undefined) {
+    const rawLimitCandidate =
+      inputObj.limit !== undefined ? inputObj.limit : mergedFilters.limit
+    const parsedLimit =
+      typeof rawLimitCandidate === 'number'
+        ? rawLimitCandidate
+        : typeof rawLimitCandidate === 'string' && /^\d+$/.test(rawLimitCandidate.trim())
+          ? Number(rawLimitCandidate.trim())
+          : NaN
+    if (Number.isFinite(parsedLimit) && parsedLimit >= 1) {
+      top.pageSize = Math.min(50, Math.max(1, Math.trunc(parsedLimit)))
+    }
+  }
+
   // 3. Enforce canonical top-level identifiers
   if (defaults.jobNumber) {
     top.jobNumber = defaults.jobNumber
@@ -3564,9 +3653,10 @@ export function classifyPlatformSignal(
   platform: PlatformId,
   combinedText: string,
   exitCode: number,
-  payload: Record<string, unknown> | null = null
+  payload: Record<string, unknown> | null = null,
+  subcommand?: string
 ): LiepinSignalClassification {
-  const base = classifyLiepinSignal(combinedText, exitCode, payload, platform)
+  const base = classifyLiepinSignal(combinedText, exitCode, payload, platform, subcommand)
   if (platform === 'liepin') return base
   const label =
     platform === 'boss' ? 'BOSS直聘' : platform === 'zhilian' ? '智联招聘' : '前程无忧'
@@ -4035,6 +4125,7 @@ export class NodeCliRunner {
         subcommand?: string
         result: CliExecutionResult<unknown>
         isAutoMarkRead?: boolean
+        isInternalRecoveryProbe?: boolean
       }) => void)
     | null = null
   private autoMarkReadThreadGuard:
@@ -4090,6 +4181,7 @@ export class NodeCliRunner {
           subcommand?: string
           result: CliExecutionResult<unknown>
           isAutoMarkRead?: boolean
+          isInternalRecoveryProbe?: boolean
         }) => void)
       | null
   ): void {
@@ -4099,7 +4191,7 @@ export class NodeCliRunner {
   private notifyExecutionObserver(
     platform: PlatformId,
     result: CliExecutionResult<unknown>,
-    options: { isAutoMarkRead?: boolean } = {}
+    options: { isAutoMarkRead?: boolean; isInternalRecoveryProbe?: boolean } = {}
   ): void {
     if (!this.executionObserver) return
     try {
@@ -4107,7 +4199,8 @@ export class NodeCliRunner {
         platform,
         subcommand: result.subcommand,
         result,
-        ...(options.isAutoMarkRead ? { isAutoMarkRead: true } : {})
+        ...(options.isAutoMarkRead ? { isAutoMarkRead: true } : {}),
+        ...(options.isInternalRecoveryProbe ? { isInternalRecoveryProbe: true } : {})
       })
     } catch {
       // Telemetry observer must never disrupt CLI execution
@@ -5748,6 +5841,231 @@ export class NodeCliRunner {
     }).catch(() => undefined)
   }
 
+  /**
+   * Authoritative BOSS opaque `securityId` resolver & tamper guard.
+   * Ensures bare numeric UIDs NEVER masquerade as `securityId`, and LLM-mutated/truncated
+   * non-empty `securityId` values NEVER overwrite the active slot's cached token or escape to outbound writes.
+   */
+  private resolveAuthoritativeBossSecurityId(params: {
+    numericUid?: string | null
+    callerSecurityId?: string | null
+    callerCandidateRef?: string | null
+    mode: 'read' | 'write'
+    preferConversationCache?: boolean
+  }):
+    | {
+        ok: true
+        securityId: string | null
+        source:
+          | 'host_cache_hydrated'
+          | 'caller_verified'
+          | 'host_cache_corrected'
+          | 'caller_unverified'
+          | 'none'
+        cachedRecord?: Record<string, unknown>
+        callerLen?: number
+        authoritativeLen?: number
+        numericUid?: string | null
+      }
+    | {
+        ok: false
+        errorCode: 'BOSS_SECURITY_ID_CONFLICT' | 'BOSS_SECURITY_ID_MISSING'
+        errorMessage: string
+        callerLen?: number
+        authoritativeLen?: number
+      } {
+    const rawSec = typeof params.callerSecurityId === 'string' ? params.callerSecurityId.trim() : ''
+    const rawRef =
+      typeof params.callerCandidateRef === 'string' ? params.callerCandidateRef.trim() : ''
+    const rawSecIsNumeric = Boolean(rawSec && /^\d+$/.test(rawSec))
+    const rawRefIsNumeric = Boolean(rawRef && /^\d+$/.test(rawRef))
+    const callerToken = !rawSecIsNumeric && rawSec ? rawSec : !rawRefIsNumeric && rawRef ? rawRef : ''
+    const numericUid =
+      (typeof params.numericUid === 'string' && /^\d+$/.test(params.numericUid.trim())
+        ? params.numericUid.trim()
+        : null) ??
+      (rawSecIsNumeric ? rawSec : null) ??
+      (rawRefIsNumeric ? rawRef : null)
+
+    const readCachedSec = (rec: Record<string, unknown> | undefined): string => {
+      if (!rec) return ''
+      const val = typeof rec.securityId === 'string' ? rec.securityId.trim() : ''
+      return val && !/^\d+$/.test(val) ? val : ''
+    }
+
+    let cachedRecord: Record<string, unknown> | undefined
+    let authoritativeSec = ''
+
+    const lookupByKey = (key: string): void => {
+      if (!key || authoritativeSec) return
+      const scoped = this.scopedCacheKey('boss', key)
+      const first = params.preferConversationCache
+        ? this.bossConversationCache.get(scoped)
+        : this.bossCandidateCache.get(scoped)?.candidate
+      const second = params.preferConversationCache
+        ? this.bossCandidateCache.get(scoped)?.candidate
+        : this.bossConversationCache.get(scoped)
+      for (const hit of [first, second]) {
+        const sec = readCachedSec(hit)
+        if (sec) {
+          cachedRecord = hit
+          authoritativeSec = sec
+          return
+        }
+        if (hit && !cachedRecord) cachedRecord = hit
+      }
+    }
+
+    if (numericUid) lookupByKey(numericUid)
+    if (!authoritativeSec && callerToken) lookupByKey(callerToken)
+
+    // Prefix-match recovery within the active slot ONLY (>=32 char shared prefix catches tail truncation/concatenation)
+    if (!authoritativeSec && callerToken.length >= 32) {
+      const prefix = callerToken.slice(0, 32)
+      const slotPrefix = `${this.resolveActiveSlotKey('boss')}::`
+      const prefixMatches = new Map<string, Record<string, unknown>>()
+      const inspectMap = (entries: Iterable<[string, Record<string, unknown>]>) => {
+        for (const [k, rec] of entries) {
+          if (!k.startsWith(slotPrefix)) continue
+          const sec = readCachedSec(rec)
+          if (sec && sec.length >= 32 && sec.startsWith(prefix)) {
+            if (!prefixMatches.has(sec)) prefixMatches.set(sec, rec)
+          }
+        }
+      }
+      if (params.preferConversationCache) {
+        inspectMap(this.bossConversationCache.entries())
+        inspectMap(
+          Array.from(this.bossCandidateCache.entries(), ([k, v]) => [k, v.candidate] as [string, Record<string, unknown>])
+        )
+      } else {
+        inspectMap(
+          Array.from(this.bossCandidateCache.entries(), ([k, v]) => [k, v.candidate] as [string, Record<string, unknown>])
+        )
+        inspectMap(this.bossConversationCache.entries())
+      }
+      if (prefixMatches.size === 1) {
+        const [sec, rec] = [...prefixMatches.entries()][0]!
+        authoritativeSec = sec
+        cachedRecord = rec
+      } else if (prefixMatches.size > 1) {
+        return {
+          ok: false,
+          errorCode: 'BOSS_SECURITY_ID_CONFLICT',
+          errorMessage: `传入的 BOSS securityId（长度 ${callerToken.length}）前缀与本账号缓存中多条候选人令牌冲突，已拒绝模糊匹配；请仅传候选人数字 uid 或刷新列表。`,
+          callerLen: callerToken.length
+        }
+      }
+    }
+
+    // Reject uncached hallucinated repeated-tail super-long tokens (e.g. 748 -> 1533 chars)
+    if (!authoritativeSec && callerToken.length > 900) {
+      const sample = callerToken.slice(32, 72)
+      const secondIdx = sample.length === 40 ? callerToken.indexOf(sample, 100) : -1
+      if (secondIdx > 0) {
+        return {
+          ok: false,
+          errorCode: 'BOSS_SECURITY_ID_CONFLICT',
+          errorMessage: `传入的 BOSS securityId 异常超长（长度 ${callerToken.length} 且含重复片段），疑似被改写/拼接，已阻止外发；请重新从推荐/搜索/会话列表刷新候选人上下文。`,
+          callerLen: callerToken.length
+        }
+      }
+    }
+
+    if (authoritativeSec) {
+      if (!callerToken) {
+        return {
+          ok: true,
+          securityId: authoritativeSec,
+          source: 'host_cache_hydrated',
+          cachedRecord,
+          authoritativeLen: authoritativeSec.length,
+          numericUid
+        }
+      }
+      if (callerToken === authoritativeSec) {
+        return {
+          ok: true,
+          securityId: authoritativeSec,
+          source: 'caller_verified',
+          cachedRecord,
+          callerLen: callerToken.length,
+          authoritativeLen: authoritativeSec.length,
+          numericUid
+        }
+      }
+      // Distinguish genuine LLM corruption/mutation of opaque BOSS tokens (real tokens >= 64 chars,
+      // shared >= 24-char prefix, or truncation/superstring) from distinct short rotated tokens.
+      const commonPrefixLen = (() => {
+        const minLen = Math.min(callerToken.length, authoritativeSec.length)
+        let i = 0
+        while (i < minLen && callerToken[i] === authoritativeSec[i]) i += 1
+        return i
+      })()
+      const isOpaqueTokenCorruption =
+        authoritativeSec.length >= 64 ||
+        callerToken.length >= 64 ||
+        commonPrefixLen >= 24 ||
+        (Math.min(callerToken.length, authoritativeSec.length) >= 16 &&
+          (callerToken.includes(authoritativeSec) || authoritativeSec.includes(callerToken)))
+      if (!isOpaqueTokenCorruption) {
+        return {
+          ok: true,
+          securityId: callerToken,
+          source: 'caller_unverified',
+          cachedRecord,
+          callerLen: callerToken.length,
+          authoritativeLen: authoritativeSec.length,
+          numericUid
+        }
+      }
+      if (params.mode === 'read') {
+        return {
+          ok: true,
+          securityId: authoritativeSec,
+          source: 'host_cache_corrected',
+          cachedRecord,
+          callerLen: callerToken.length,
+          authoritativeLen: authoritativeSec.length,
+          numericUid
+        }
+      }
+      return {
+        ok: false,
+        errorCode: 'BOSS_SECURITY_ID_CONFLICT',
+        errorMessage: `传入的 BOSS securityId（长度 ${callerToken.length}）与本账号同候选人权威缓存（长度 ${authoritativeSec.length}）不一致，已拦截外发写入；请勿手工修改不透明 securityId，改用 uid 由宿主自动托管。`,
+        callerLen: callerToken.length,
+        authoritativeLen: authoritativeSec.length
+      }
+    }
+
+    if (!callerToken && (rawSecIsNumeric || rawRefIsNumeric)) {
+      if (params.mode === 'read') {
+        return {
+          ok: false,
+          errorCode: 'BOSS_SECURITY_ID_MISSING',
+          errorMessage: `BOSS 在线简历读取不能用纯数字 uid（${numericUid ?? ''}）冒充 securityId，且本账号缓存未命中权威 securityId；请先翻页 recommend/search/conversations 刷新该候选人上下文。`
+        }
+      }
+      return {
+        ok: true,
+        securityId: null,
+        source: 'none',
+        cachedRecord,
+        numericUid
+      }
+    }
+
+    return {
+      ok: true,
+      securityId: callerToken || null,
+      source: callerToken ? 'caller_unverified' : 'none',
+      cachedRecord,
+      ...(callerToken ? { callerLen: callerToken.length } : {}),
+      numericUid
+    }
+  }
+
   private async hydrateBossWriteInput(
     subcommand: 'request-attachment' | 'accept-attachment' | 'send' | 'greet' | 'mark-read',
     rawInput: Record<string, unknown>,
@@ -5845,10 +6163,15 @@ export class NodeCliRunner {
           ...(cachedCand ?? {}),
           ...(existingCand ?? {})
         }
-        const securityId =
-          pickNonEmptyStr([existingCand?.securityId, out.securityId, cachedCand?.securityId]) ??
-          pickSecurityIdToken([existingCand?.candidateRef, out.candidateRef])
+        const securityId = pickSecurityIdToken([
+          existingCand?.securityId,
+          out.securityId,
+          cachedCand?.securityId,
+          existingCand?.candidateRef,
+          out.candidateRef
+        ])
         if (securityId) mergedCand.securityId = securityId
+        else delete mergedCand.securityId
 
         const rawCachedSub = isPlainRecord(cachedCand?.raw) ? cachedCand.raw : null
         const rawCachedGeekCard = isPlainRecord(rawCachedSub?.geekCard)
@@ -6128,13 +6451,14 @@ export class NodeCliRunner {
         found?.geekId
       ])
       const existingHasNumericUid = Boolean(existingNumericUid)
-      let hydratedSecurityId =
-        pickNonEmptyStr([
-          existingCand?.securityId,
-          out.securityId,
-          convObj?.securityId,
-          found?.securityId
-        ]) ?? pickSecurityIdToken([existingCand?.candidateRef, out.candidateRef])
+      let hydratedSecurityId = pickSecurityIdToken([
+        existingCand?.securityId,
+        out.securityId,
+        convObj?.securityId,
+        found?.securityId,
+        existingCand?.candidateRef,
+        out.candidateRef
+      ])
 
       // Tier 1 (0 network): check already-loaded bossHistoryCache for this candidate's invite/chat messages
       if (!hydratedSecurityId && existingNumericUid) {
@@ -6259,16 +6583,19 @@ export class NodeCliRunner {
         if (numericUid) {
           mergedCand.uid = numericUid
         }
-        const securityId =
-          pickNonEmptyStr([
-            existingCand?.securityId,
-            out.securityId,
-            convObj?.securityId,
-            found?.securityId,
-            hydratedSecurityId
-          ]) ?? pickSecurityIdToken([existingCand?.candidateRef, out.candidateRef])
+        const securityId = pickSecurityIdToken([
+          existingCand?.securityId,
+          out.securityId,
+          convObj?.securityId,
+          found?.securityId,
+          hydratedSecurityId,
+          existingCand?.candidateRef,
+          out.candidateRef
+        ])
         if (securityId) {
           mergedCand.securityId = securityId
+        } else {
+          delete mergedCand.securityId
         }
         const rawFriendSource =
           existingCand?.friendSource ??
@@ -7781,6 +8108,13 @@ export class NodeCliRunner {
     }
 
     if (platform === 'zhilian') {
+      const firstNumeric = (values: readonly unknown[]): string => {
+        for (const v of values) {
+          if (typeof v === 'string' && /^\d+$/.test(v.trim())) return v.trim()
+          if (typeof v === 'number' && Number.isSafeInteger(v) && v > 0) return String(v)
+        }
+        return ''
+      }
       const attachmentId = firstNonEmpty([
         inp.attachmentIdText,
         inp.attachmentId,
@@ -7794,6 +8128,15 @@ export class NodeCliRunner {
         inp.candidateRef
       ])
       const sessionId = firstNonEmpty([hints.sessionId, inp.sessionId, data?.sessionId])
+      const numericDirectUid = firstNumeric([
+        hints.uid,
+        inp.userId,
+        inp.uid,
+        inpCand?.userId,
+        inpCand?.userMasterId,
+        data?.uid,
+        data?.userId
+      ])
       const directUid = firstNonEmpty([
         hints.uid,
         inp.userId,
@@ -7804,16 +8147,20 @@ export class NodeCliRunner {
         data?.userId
       ])
       const resolvedUid =
-        directUid ||
+        numericDirectUid ||
         (attachmentId
           ? this.zhilianAttachmentUidMap.get(this.scopedCacheKey('zhilian', attachmentId)) ?? ''
           : '') ||
         (resumeRef
           ? this.zhilianResumeToUidCache.get(this.scopedCacheKey('zhilian', resumeRef)) ?? ''
           : '') ||
+        (hints.uid
+          ? this.zhilianResumeToUidCache.get(this.scopedCacheKey('zhilian', hints.uid)) ?? ''
+          : '') ||
         (sessionId
           ? this.zhilianResumeToUidCache.get(this.scopedCacheKey('zhilian', sessionId)) ?? ''
           : '') ||
+        directUid ||
         (/^\d+$/.test(resumeRef) ? resumeRef : '')
       if (!resolvedUid) return null
       const jobNumber = firstNonEmpty([
@@ -8598,12 +8945,33 @@ export class NodeCliRunner {
 
   async channelWhoami(
     platform: PlatformId,
-    workspaceDir?: string
+    workspaceDir?: string,
+    options: { internalRecoveryProbe?: boolean; probeSessionStop?: boolean } = {}
   ): Promise<CliExecutionResult<LiepinWhoamiData>> {
-    return this.runChannelCommand<LiepinWhoamiData>(platform, ['whoami'], {
+    const args =
+      platform === 'zhilian' && options.probeSessionStop === true
+        ? ['whoami', '--probe-session-stop']
+        : ['whoami']
+    const res = await this.runChannelCommand<LiepinWhoamiData>(platform, args, {
       workspaceDir,
-      timeoutMs: this.resolveWhoamiTimeoutMs()
+      timeoutMs: this.resolveWhoamiTimeoutMs(),
+      internalRecoveryProbe: options.internalRecoveryProbe
     })
+    if (
+      platform === 'zhilian' &&
+      options.probeSessionStop === true &&
+      !res.ok &&
+      /UNKNOWN_OPTION|unknown option|unrecognized option|unknown flag/i.test(
+        `${res.errorCode ?? ''} ${res.errorMessage ?? ''} ${res.rawStderr ?? ''}`
+      )
+    ) {
+      return this.runChannelCommand<LiepinWhoamiData>(platform, ['whoami'], {
+        workspaceDir,
+        timeoutMs: this.resolveWhoamiTimeoutMs(),
+        internalRecoveryProbe: options.internalRecoveryProbe
+      })
+    }
+    return res
   }
 
   private resolvePlatformTimeoutMs(platform: PlatformId, bossFloorMs: number): number | undefined {
@@ -8899,10 +9267,12 @@ export class NodeCliRunner {
 
   async channelDoctor(
     platform: PlatformId,
-    workspaceDir?: string
+    workspaceDir?: string,
+    options: { internalRecoveryProbe?: boolean } = {}
   ): Promise<CliExecutionResult<LiepinDoctorData>> {
     const res = await this.runChannelCommand<Record<string, unknown>>(platform, ['doctor'], {
-      workspaceDir
+      workspaceDir,
+      internalRecoveryProbe: options.internalRecoveryProbe
     })
     const payload = parseLastJsonObject(res.rawStdout) ?? parseLastJsonObject(res.rawStderr)
     const parsed = parseLiepinDoctorData(payload ?? res.data)
@@ -9273,7 +9643,9 @@ export class NodeCliRunner {
       const zhilianInput: Record<string, unknown> = {
         ...baseNormalized,
         pageNo: effectivePageNo,
-        pageSize: effectivePageSize
+        pageSize:
+          params.limit ??
+          (typeof baseNormalized.pageSize === 'number' ? baseNormalized.pageSize : effectivePageSize)
       }
       const res = await withTempJsonInputFile('dsh-zl-search', zhilianInput, (filePath) =>
         this.runChannelCommand<Record<string, unknown>>(
@@ -9451,44 +9823,111 @@ export class NodeCliRunner {
       }
       const isBlank = (v: unknown): boolean =>
         v === undefined || v === null || (typeof v === 'string' && v.trim() === '')
-      const needsBossHydration =
-        isBlank(candidateObj.securityId) ||
-        (isBlank(candidateObj.encryptGeekId) && isBlank(candidateObj.encryptUid)) ||
-        isBlank(candidateObj.encryptJobId) ||
-        isBlank(candidateObj.lid) ||
-        isBlank(candidateObj.suid)
-      if (needsBossHydration) {
-        const lookupKeys = [
-          params.candidateRef,
-          candidateObj.securityId,
-          candidateObj.encryptGeekId,
-          candidateObj.encryptUid,
-          candidateObj.uid,
-          candidateObj.geekId,
-          rawInput.securityId,
-          rawInput.encryptGeekId,
-          rawInput.uid
-        ]
-          .map((v) => (v !== undefined && v !== null ? String(v).trim() : ''))
-          .filter(Boolean)
-        let cached: Record<string, unknown> | undefined
-        for (const key of lookupKeys) {
-          const hit =
-            this.bossCandidateCache.get(this.scopedCacheKey('boss', key))?.candidate ??
-            this.bossConversationCache.get(this.scopedCacheKey('boss', key))
-          if (hit) {
-            cached = hit
-            break
-          }
-        }
-        if (cached) {
-          const nonEmptyCaller: Record<string, unknown> = {}
-          for (const [k, v] of Object.entries(candidateObj)) {
-            if (!isBlank(v)) nonEmptyCaller[k] = v
-          }
-          candidateObj = { ...cached, ...nonEmptyCaller }
+      const callerNumericUid = this.extractNumericBossUidFromValues([
+        candidateObj.uid,
+        candidateObj.geekId,
+        candidateObj.userId,
+        candidateObj.rawUid,
+        rawInput.uid,
+        rawInput.geekId,
+        rawInput.userId,
+        candidateObj.securityId,
+        params.candidateRef
+      ])
+      const tokenCheck = this.resolveAuthoritativeBossSecurityId({
+        numericUid: callerNumericUid,
+        callerSecurityId:
+          typeof candidateObj.securityId === 'string'
+            ? candidateObj.securityId
+            : typeof rawInput.securityId === 'string'
+              ? rawInput.securityId
+              : null,
+        callerCandidateRef: params.candidateRef ?? null,
+        mode: 'read',
+        preferConversationCache: false
+      })
+      if (!tokenCheck.ok) {
+        const signal = classifyPlatformSignal(
+          'boss',
+          `${tokenCheck.errorCode}: ${tokenCheck.errorMessage}`,
+          1,
+          {
+            ok: false,
+            error: {
+              code: tokenCheck.errorCode,
+              message: tokenCheck.errorMessage
+            }
+          },
+          'resume'
+        )
+        return {
+          ok: false,
+          exitCode: 1,
+          category: 'business_error',
+          data: {
+            retryable: false,
+            errorCode: tokenCheck.errorCode,
+            ...(tokenCheck.callerLen !== undefined ? { callerLen: tokenCheck.callerLen } : {}),
+            ...(tokenCheck.authoritativeLen !== undefined
+              ? { authoritativeLen: tokenCheck.authoritativeLen }
+              : {})
+          },
+          errorCode: tokenCheck.errorCode,
+          errorMessage: tokenCheck.errorMessage,
+          rawStdout: '',
+          rawStderr: tokenCheck.errorMessage,
+          signal,
+          durationMs: 0,
+          subcommand: 'resume'
         }
       }
+
+      const cached =
+        tokenCheck.cachedRecord ??
+        (() => {
+          const lookupKeys = [
+            tokenCheck.securityId,
+            callerNumericUid,
+            params.candidateRef,
+            candidateObj.securityId,
+            candidateObj.encryptGeekId,
+            candidateObj.encryptUid,
+            candidateObj.uid,
+            candidateObj.geekId,
+            rawInput.securityId,
+            rawInput.encryptGeekId,
+            rawInput.uid
+          ]
+            .map((v) => (v !== undefined && v !== null ? String(v).trim() : ''))
+            .filter(Boolean)
+          for (const key of lookupKeys) {
+            const hit =
+              this.bossCandidateCache.get(this.scopedCacheKey('boss', key))?.candidate ??
+              this.bossConversationCache.get(this.scopedCacheKey('boss', key))
+            if (hit) return hit
+          }
+          return undefined
+        })()
+      if (cached) {
+        const nonEmptyCaller: Record<string, unknown> = {}
+        for (const [k, v] of Object.entries(candidateObj)) {
+          if (k === 'securityId') continue
+          if (!isBlank(v)) nonEmptyCaller[k] = v
+        }
+        candidateObj = { ...cached, ...nonEmptyCaller }
+      }
+      if (tokenCheck.securityId) {
+        candidateObj.securityId = tokenCheck.securityId
+      } else if (
+        typeof candidateObj.securityId === 'string' &&
+        /^\d+$/.test(candidateObj.securityId.trim())
+      ) {
+        delete candidateObj.securityId
+      }
+      if (callerNumericUid && isBlank(candidateObj.uid)) {
+        candidateObj.uid = callerNumericUid
+      }
+
       const bossInput = { candidate: candidateObj }
       const res = await withTempJsonInputFile('dsh-boss-resume', bossInput, (filePath) =>
         this.runChannelCommand<Record<string, unknown>>('boss', ['resume', '--input', filePath], {
@@ -9496,6 +9935,13 @@ export class NodeCliRunner {
           timeoutMs: this.resolvePlatformTimeoutMs('boss', 180_000)
         })
       )
+      if (tokenCheck.source === 'host_cache_corrected' && isPlainRecord(res.data)) {
+        ;(res.data as Record<string, unknown>).tokenResolution = {
+          source: 'host_cache_corrected',
+          callerLen: tokenCheck.callerLen,
+          authoritativeLen: tokenCheck.authoritativeLen
+        }
+      }
       if (res.ok) {
         this.indexBossResumeResult(
           [
@@ -9780,6 +10226,18 @@ export class NodeCliRunner {
           candidateRef: String(zhilianInput.resumeNumber ?? params.candidateRef ?? ''),
           jobNumber: String(zhilianInput.jobNumber ?? params.jobId ?? '')
         })
+        const resolvedRN =
+          typeof zhilianInput.resumeNumber === 'string' ? zhilianInput.resumeNumber.trim() : ''
+        if (isPlainRecord(res.data) && resolvedRN && !/^\d+$/.test(resolvedRN)) {
+          ;(res.data as Record<string, unknown>).resolvedResumeRoute = {
+            resumeNumber: resolvedRN,
+            jobNumber: String(zhilianInput.jobNumber ?? ''),
+            resumeLanguage: String(zhilianInput.resumeLanguage ?? '1'),
+            ...(typeof zhilianInput.context === 'string' && zhilianInput.context
+              ? { context: zhilianInput.context }
+              : {})
+          }
+        }
       }
       return res
     }
@@ -9955,26 +10413,92 @@ export class NodeCliRunner {
       // AND persist unredacted `--out` evidence file so subsequent `zhilian download` can verify signed URL.
       const raw = params.input ?? {}
       const payload: Record<string, unknown> = {}
-      const jobNumber =
+      let jobNumber =
         (typeof raw.jobNumber === 'string' && raw.jobNumber.trim()) ||
         params.jobId?.trim() ||
         (typeof raw.jobId === 'string' && raw.jobId.trim()) ||
         ''
-      const resumeNumber =
+      let resumeNumber =
         (typeof raw.resumeNumber === 'string' && raw.resumeNumber.trim()) ||
         params.candidateRef?.trim() ||
         (typeof raw.candidateRef === 'string' && raw.candidateRef.trim()) ||
         ''
-      const language = raw.language ?? raw.resumeLanguage
+      let language = raw.language ?? raw.resumeLanguage
       const attachmentId =
         raw.attachmentIdText ??
         raw.attachmentId ??
         params.attachmentMessageId ??
         (typeof raw.attachmentMessageId === 'string' ? raw.attachmentMessageId : undefined)
+
+      // Auto-hydrate missing or bare-numeric Zhilian attachment route from same-account conversation cache
+      if (!jobNumber || !resumeNumber || /^\d+$/.test(resumeNumber) || language === undefined) {
+        const lookupKeys = [
+          params.uid,
+          typeof raw.uid === 'string' ? raw.uid : undefined,
+          typeof raw.userId === 'string' ? raw.userId : undefined,
+          resumeNumber,
+          params.candidateRef
+        ]
+          .map((v) => (typeof v === 'string' ? v.trim() : ''))
+          .filter(Boolean)
+        for (const k of lookupKeys) {
+          const hit = this.zhilianConversationCache.get(this.scopedCacheKey('zhilian', k))
+          if (hit) {
+            if (!jobNumber && hit.jobNumber) jobNumber = hit.jobNumber
+            if ((!resumeNumber || /^\d+$/.test(resumeNumber)) && hit.resumeNumber && !/^\d+$/.test(hit.resumeNumber)) {
+              resumeNumber = hit.resumeNumber
+            }
+            if (language === undefined && hit.resumeLanguage) language = hit.resumeLanguage
+            break
+          }
+        }
+      }
       if (jobNumber) payload.jobNumber = jobNumber
       if (resumeNumber) payload.resumeNumber = resumeNumber
       if (language !== undefined) payload.language = language
       if (attachmentId !== undefined) payload.attachmentId = String(attachmentId)
+
+      const missingAttachmentFields: string[] = []
+      if (!jobNumber) missingAttachmentFields.push('jobNumber')
+      if (!resumeNumber || /^\d+$/.test(resumeNumber)) missingAttachmentFields.push('resumeNumber')
+      if (language === undefined) missingAttachmentFields.push('language')
+      if (attachmentId === undefined || String(attachmentId).trim() === '') {
+        missingAttachmentFields.push('attachmentId')
+      }
+      if (missingAttachmentFields.length > 0) {
+        const msg = `智联附件信息查询缺少必需字段（一次列出全部缺项）：${missingAttachmentFields.join(', ')}。请从 recruit_channel_history 附件卡片提取 attachmentIdText/jobNumber/resumeNumber（非纯数字加密简历号）/language 后一次补齐。`
+        const signal = classifyPlatformSignal(
+          'zhilian',
+          `INVALID_ARGUMENT: ${msg}`,
+          1,
+          {
+            ok: false,
+            error: {
+              code: 'INVALID_ARGUMENT',
+              message: msg,
+              details: { missingFields: missingAttachmentFields }
+            }
+          },
+          'attachments'
+        )
+        return {
+          ok: false,
+          exitCode: 1,
+          category: 'business_error',
+          data: {
+            retryable: false,
+            errorCode: 'INVALID_ARGUMENT',
+            details: { missingFields: missingAttachmentFields }
+          },
+          errorCode: 'INVALID_ARGUMENT',
+          errorMessage: msg,
+          rawStdout: '',
+          rawStderr: msg,
+          signal,
+          durationMs: 0,
+          subcommand: 'attachments'
+        }
+      }
 
       const targetWs = this.resolveEffectiveWorkspaceDir('zhilian', params.workspaceDir)
       const evidenceDir = path.join(targetWs, '招聘档案', 'zhilian', 'runs', '_dsh-evidence')
@@ -10392,7 +10916,10 @@ export class NodeCliRunner {
     const action: ChannelConversationsAction = params.action ?? 'list'
     if (platform !== 'zhilian' && action !== 'list') {
       const label = platform === 'boss' ? 'BOSS直聘' : platform === 'liepin' ? '猎聘' : '前程无忧'
-      const msg = `${label} CLI 仅支持 conversations 列表查询（action="list"），不支持 "${action}" 子命令。`
+      const msg =
+        platform === 'boss'
+          ? `BOSS直聘 CLI 仅支持 conversations 列表查询（action="list"），不支持 "${action}"；查找单人聊天请先用 action="list" 或直接用 recruit_channel_history。`
+          : `${label} CLI 仅支持 conversations 列表查询（action="list"），不支持 "${action}" 子命令。`
       const signal = classifyPlatformSignal(platform, `CAPABILITY_UNAVAILABLE: ${msg}`, 3, {
         ok: false,
         error: { code: 'CAPABILITY_UNAVAILABLE', message: msg }
@@ -11382,6 +11909,84 @@ export class NodeCliRunner {
         normalizedWriteInput.requestId = effectiveRequestId
       }
     } else if (platform === 'boss') {
+      if (subcommand !== 'mark-read') {
+        await this.ensureBossDiskCacheLoaded(params.workspaceDir)
+        const existingCand = isPlainRecord(normalizedWriteInput.candidate)
+          ? normalizedWriteInput.candidate
+          : null
+        const existingConv = isPlainRecord(normalizedWriteInput.conversation)
+          ? normalizedWriteInput.conversation
+          : null
+        const rawWriteSec =
+          (typeof existingCand?.securityId === 'string' && existingCand.securityId.trim()) ||
+          (typeof normalizedWriteInput.securityId === 'string' &&
+            normalizedWriteInput.securityId.trim()) ||
+          (typeof existingConv?.securityId === 'string' && existingConv.securityId.trim()) ||
+          ''
+        const rawWriteRef =
+          (typeof existingCand?.candidateRef === 'string' && existingCand.candidateRef.trim()) ||
+          (typeof normalizedWriteInput.candidateRef === 'string' &&
+            normalizedWriteInput.candidateRef.trim()) ||
+          ''
+        const writeNumericUid = this.extractNumericBossUidFromValues([
+          existingCand?.uid,
+          existingCand?.friendId,
+          existingCand?.geekId,
+          existingCand?.userId,
+          existingConv?.uid,
+          normalizedWriteInput.uid,
+          normalizedWriteInput.geekId,
+          normalizedWriteInput.userId,
+          rawWriteSec,
+          rawWriteRef
+        ])
+        if (rawWriteSec || rawWriteRef) {
+          const writeTokenCheck = this.resolveAuthoritativeBossSecurityId({
+            numericUid: writeNumericUid,
+            callerSecurityId: rawWriteSec || null,
+            callerCandidateRef: rawWriteRef || null,
+            mode: 'write',
+            preferConversationCache: subcommand !== 'greet'
+          })
+          if (!writeTokenCheck.ok) {
+            const signal = classifyPlatformSignal(
+              'boss',
+              `${writeTokenCheck.errorCode}: ${writeTokenCheck.errorMessage}`,
+              1,
+              {
+                ok: false,
+                error: {
+                  code: writeTokenCheck.errorCode,
+                  message: writeTokenCheck.errorMessage
+                }
+              },
+              subcommand
+            )
+            return {
+              ok: false,
+              exitCode: 1,
+              category: 'business_error',
+              data: {
+                retryable: false,
+                errorCode: writeTokenCheck.errorCode,
+                ...(writeTokenCheck.callerLen !== undefined
+                  ? { callerLen: writeTokenCheck.callerLen }
+                  : {}),
+                ...(writeTokenCheck.authoritativeLen !== undefined
+                  ? { authoritativeLen: writeTokenCheck.authoritativeLen }
+                  : {})
+              },
+              errorCode: writeTokenCheck.errorCode,
+              errorMessage: writeTokenCheck.errorMessage,
+              rawStdout: '',
+              rawStderr: writeTokenCheck.errorMessage,
+              signal,
+              durationMs: 0,
+              subcommand
+            }
+          }
+        }
+      }
       const hydratedBoss = await this.hydrateBossWriteInput(
         subcommand,
         normalizedWriteInput,
@@ -11858,6 +12463,7 @@ export class NodeCliRunner {
       humanVerifiedClearHold?: boolean
       strictTimeoutCap?: boolean
       isAutoMarkRead?: boolean
+      internalRecoveryProbe?: boolean
     } = {}
   ): Promise<CliExecutionResult<T>> {
     const first = (subArgs[0] ?? '').trim().toLowerCase()
@@ -11982,7 +12588,8 @@ export class NodeCliRunner {
             subcommand: cliSubcommand
           }
           this.notifyExecutionObserver(platform, notFoundResult, {
-            isAutoMarkRead: options.isAutoMarkRead
+            isAutoMarkRead: options.isAutoMarkRead,
+            isInternalRecoveryProbe: options.internalRecoveryProbe
           })
           return notFoundResult
         }
@@ -12088,7 +12695,13 @@ export class NodeCliRunner {
           parseLastJsonObject(res.stdout) ??
           parseLastJsonObject(res.stderr, { ignoreProgressEvents: true })
         const combined = `${res.stdout}\n${res.stderr}`
-        const signal = classifyPlatformSignal(platform, combined, res.exitCode, payload)
+        const signal = classifyPlatformSignal(
+          platform,
+          combined,
+          res.exitCode,
+          payload,
+          cliSubcommand
+        )
         const { code, message, details, errorMeta, lockDetails } = extractErrorFields(payload)
         const ok = signal.category === 'success'
         const resolvedErrorCode = ok ? null : code || signal.code
@@ -12128,7 +12741,8 @@ export class NodeCliRunner {
         }
         if (!execResult.ok) {
           this.notifyExecutionObserver(platform, execResult, {
-            isAutoMarkRead: options.isAutoMarkRead
+            isAutoMarkRead: options.isAutoMarkRead,
+            isInternalRecoveryProbe: options.internalRecoveryProbe
           })
         }
         return execResult
@@ -12175,7 +12789,8 @@ export class NodeCliRunner {
           ...(catchErrorMeta ? { errorMeta: catchErrorMeta } : {})
         }
         this.notifyExecutionObserver(platform, errResult, {
-          isAutoMarkRead: options.isAutoMarkRead
+          isAutoMarkRead: options.isAutoMarkRead,
+          isInternalRecoveryProbe: options.internalRecoveryProbe
         })
         return errResult
       } finally {

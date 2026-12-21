@@ -42,8 +42,8 @@ description: BOSS直聘（boss）27 原生工具与 recruit-boss CLI 精确参�
 ## 二、精确工具参数契约（**核心坑点：推荐池与搜索页字段不同，严禁混用！**）
 
 ### 1. 推荐牛人：`recruit_channel_recommend`
-- 分页参数：`startPage`（默认 `1`，范围 `1~1000`）、`maxPages`（每次建议 `1~2` 页，避免长耗时或触发风控）、`limit`（默认 `20`）、`resume: true`（按工作区游标断点续翻）。
-- 筛选条件**必须放在 `input.filters` 内**（严禁在 `filters` 里写 `jobId`/`encryptJobId`）：
+- 分页参数：`startPage`（默认 `1`，范围 `1~1000`）、`maxPages`（每次建议 `1~2` 页，避免长耗时或触发风控）、`limit`（默认 `20`）、`resume: true`（按工作区游标断点续翻，且返回三账守恒字段 `totalReturned` / `freshCount` / `visibleCount` / `unshownFreshCount` 与 `pendingEvaluationSummary`）。
+- 筛选条件放在 `extraInput.filters` 或 `input.filters` 内（两者均支持，严禁在 `filters` 里写 `jobId`/`encryptJobId`）：
 
 ```json
 {
@@ -121,12 +121,12 @@ description: BOSS直聘（boss）27 原生工具与 recruit-boss CLI 精确参�
   }
 }
 ```
-- 仅传 `candidateRef` 时宿主机也会自动包装为 `{ candidate: { securityId } }`，但保留列表里的完整候选人路由字段最稳。
+- **不透明 `securityId` 宿主托管与禁空正文误判铁律**：严禁手工删改/截断/拼接列表返回的长 `securityId`，也严禁把纯数字 `uid` 冒充为 `securityId` 传入（优先传数字 `uid` 与未改动的 `candidateRef`，宿主机自动按本账号权威缓存校验/托管，冲突拦截 `BOSS_SECURITY_ID_CONFLICT` / `BOSS_SECURITY_ID_MISSING`）；若读取返回空正文或 `RESUME_READ_INCOMPLETE`，严禁按已读取继续研判或将猜测写入经验记忆。
 
 ### 4. 未读会话与本人附件原件
 - 统一收件对账（每轮必做首步）：`recruit_channel_inbox({ platform: "boss", mode: "reconcile" })`（默认优先启用原生只读未读回放，失败优雅降级为 `recruiterInitiated` 优先 `50+30` 批量水合且保底保留候选人主动投递会话；若返回 `unreadState: "unverified_fallback"` 或 `"partial_unread"` / `unreadTotal: null` 严禁当作 0 未读或「收件已清」，须先对 `recommendedHistoryChecks` 与顶部 `candidateInitiated`/`tsChanged` 会话调 `recruit_channel_history` 核查，绝不跳过直接打招呼）
-- 拉会话列表：`recruit_channel_conversations({ platform: "boss", jobId, pageSize: 20 })`
-- 查消息历史：`recruit_channel_history({ platform: "boss", uid: "<纯数字 uid>" })`
+- 拉会话列表：`recruit_channel_conversations({ platform: "boss", action: "list", jobId, pageSize: 20 })`（**注意：BOSS 仅支持 `action: "list"`，不支持 `action: "search"`**；查找单人聊天请直接调 `recruit_channel_history`）
+- 查消息历史：`recruit_channel_history({ platform: "boss", uid: "<纯数字 uid>" })`（**待接受附件简历唯一判定口径**：仅当历史消息中存在未结案的结构化 `dialog.type === 2` 且同意按钮含 `aid=41` 与 `extends.resumeId` 时才属于 `pendingResumeAccept`；「交换微信 / 交换联系方式」弹窗绝非待接受简历卡，请勿对其调用 `accept_attachment`）
 - 查并下载附件原件（含自动接受候选人发来的待接受邀请）：
   1. `recruit_channel_attachments({ platform: "boss", uid: "<纯数字 uid>" })`（或 `recruit_channel_history` 核查消息与待接受附件请求）；
   2. 若存在待接受的候选人附件简历请求，直接调用 `recruit_channel_accept_attachment({ platform: "boss", execute: true, requestId: "...", uid: "<纯数字 uid>", securityId: "<可选 securityId>", friendSource: 0 })` 自动接受（宿主机自动补全 `securityId`/`friendSource` 并保护幂等与退出码 4）；
@@ -179,5 +179,5 @@ description: BOSS直聘（boss）27 原生工具与 recruit-boss CLI 精确参�
   - 严格跟随工具返回的 `roundProgress` 与 `[本轮进度]` / `[本轮达标]` 提示条推进，未达标时继续翻页、换单一短词或串行切岗，直到达成目标打招呼数、20 分钟预算或词池硬见底后再汇报，绝不在 5 分钟/2~3 人时提前收摊。
 - **慢响应控制**：BOSS 接口耗时偏长，每次翻页保持 `maxPages: 1`，不要单次拉十页。
 - **退出码 4**：保留原 `requestId` 上报只读对账，绝不重发；严禁静默推知遇。
-- **卡点即时上报铁律（绝不静默停摆、绝不把回执标成 blocked）**：凡遇安全验证墙、滑块/验证码、风控暂停、登录态失效、残留写锁 `account.lock`/未决写入、额度耗尽、网络/工具报错或多账号归属歧义等需用户处理/决策的真实业务卡点，**立即 0 重试停手并第一时间调用 `bot_send_message`（省略 `to`，必传 `status: "blocked"` 或 `status: "question"`）向 `@zp` 汇报**（写清：哪账号卡在哪 / 已完成进度保底 / 需 HR 做什么）；工单会话纯文本任何人都看不到，严禁只吐普通文本结束回合！若收到总控的「继续等待/维持暂停/已知悉/批复确认」类通知且无新卡点，**必须使用 `status: "done"` 正常结单退出**，严禁以 `status: "blocked"` 结单制造任务页红色假警报（代码级硬拒 `SPECIALIST_RECEIPT_MUST_USE_DONE`）。
+- **卡点即时上报铁律与定时简报通道分离（绝不静默停摆、绝不把回执标成 blocked）**：在**工单会话**中遇安全验证墙、滑块/验证码、风控暂停、登录态失效、残留写锁 `account.lock`/未决写入、额度耗尽、网络/工具报错或多账号归属歧义等真实业务卡点，**立即 0 重试停手并第一时间调用 `bot_send_message`（省略 `to`，必传 `status: "blocked"` 或 `status: "question"`）向 `@zp` 汇报**（写清：哪账号卡在哪 / 已完成进度保底 / 需 HR 做什么）；工单会话纯文本任何人都看不到，严禁只吐普通文本结束回合！在**普通定时轮（非工单会话）**中，常规完成简报请直接输出正文结束回合（严禁调用无 `to` 或带 `status` 的 `bot_send_message`），仅遇真实阻断卡点需向总控上报时才显式传 `to: "zp"` 且省略 `status`。若收到总控的「继续等待/维持暂停/已知悉/批复确认」类通知且无新卡点，**必须使用 `status: "done"` 正常结单退出**，严禁以 `status: "blocked"` 结单制造任务页红色假警报（代码级硬拒 `SPECIALIST_RECEIPT_MUST_USE_DONE`）。
 - **严禁「待命续命」空转烧 Token**：完成本轮任务或遇到需 HR 确认/放行事项（如企业主体切换、风控验证、人工决策、额度耗尽）时，**必须立即用 `status: "done"` 或 `status: "blocked"` 结单退出**，绝对禁止保持工单打开反复发 `progress` 说「待命中 / 继续待命 / 等您放行」触发 25 分钟空转唤醒。

@@ -228,18 +228,21 @@ export async function runItem433GoldenEvalSuite(): Promise<Item433GoldenEvalRepo
               platform: 'boss'
             })) as {
               ok: boolean
-              candidate: {
-                communicationConfirmations: CommunicationConfirmation[]
-                handoffProfile: { salary?: string; availability?: string } | null
-              }
+              items: Array<{
+                candidate: {
+                  communicationConfirmations: CommunicationConfirmation[]
+                  handoffProfile: { salary?: string; availability?: string } | null
+                }
+              }>
             }
             assert(calGet.ok, 'recruit_calibration_get must succeed')
+            const calCand = calGet.items[0]!.candidate
             assert(
-              calGet.candidate.communicationConfirmations.length === 2,
+              calCand.communicationConfirmations.length === 2,
               'recruit_calibration_get must surface both preserved confirmations'
             )
             assert(
-              calGet.candidate.handoffProfile?.salary === '12-14K',
+              calCand.handoffProfile?.salary === '12-14K',
               'handoffProfile must be preserved across re-eval'
             )
             return '重同步简历+隔天附件归档+无补证二次评审后 2 条补证与交接画像 100% 保留且零混入 evidence'

@@ -106,7 +106,7 @@ const SILENT_TEXT_BLOCKER_RE =
 const PLATFORM_STOP_RISK_RE =
   /RISK|CAPTCHA|VERIFY|SECURITY|BLOCK|403|429|HOLD|RATE_LIMIT|ABNORMAL|LIMIT|风控|验证|滑块|封禁/i
 const PLATFORM_STOP_SESSION_EXPIRY_RE =
-  /SESSION|LOGIN|AUTH|EXPIRED|UNAUTHENTICATED|COOKIE|TOKEN|LOGGED_OUT|掉线|登录|失效|扫码/i
+  /\b401\b|\bZHILIAN_SESSION_EXPIRED\b|SESSION|LOGIN|AUTH|EXPIRED|UNAUTHENTICATED|COOKIE|TOKEN|LOGGED_OUT|掉线|登录|失效|扫码/i
 
 export interface DshWakeableAgentLike {
   readonly status?: string
@@ -464,12 +464,21 @@ function classifyStopReason(parsed: Record<string, unknown> | null): {
       : null
   const rawCode =
     (typeof parsed?.code === 'string' && parsed.code.trim()) ||
+    (typeof parsed?.code === 'number' && Number.isFinite(parsed.code) ? String(parsed.code) : '') ||
     (typeof parsed?.signal === 'string' && parsed.signal.trim()) ||
     (typeof errObj?.code === 'string' && errObj.code.trim()) ||
+    (typeof errObj?.code === 'number' && Number.isFinite(errObj.code) ? String(errObj.code) : '') ||
     'PLATFORM_STOPPED'
-  const reasonText = `${rawCode} ${String(parsed?.reason ?? '')} ${String(parsed?.message ?? '')}`
-  const hasRisk = PLATFORM_STOP_RISK_RE.test(reasonText)
-  const hasExpiry = PLATFORM_STOP_SESSION_EXPIRY_RE.test(reasonText)
+  const endpointRaw = String(parsed?.endpoint ?? errObj?.endpoint ?? '').trim().toLowerCase()
+  const httpStatusNum = Number(parsed?.httpStatus ?? errObj?.httpStatus)
+  const stopCategoryRaw = String(parsed?.stopCategory ?? '').trim().toLowerCase()
+  const reasonText = `${rawCode} ${endpointRaw} ${String(parsed?.reason ?? '')} ${String(parsed?.message ?? '')}`
+  const isExplicitSession401 =
+    stopCategoryRaw === 'session_expired' ||
+    rawCode.toUpperCase() === 'ZHILIAN_SESSION_EXPIRED' ||
+    (endpointRaw === 'session' && (rawCode === '401' || httpStatusNum === 401))
+  const hasRisk = !isExplicitSession401 && PLATFORM_STOP_RISK_RE.test(reasonText)
+  const hasExpiry = isExplicitSession401 || PLATFORM_STOP_SESSION_EXPIRY_RE.test(reasonText)
   const isSessionExpiryOnly = !hasRisk && hasExpiry
   return {
     code: rawCode.slice(0, 64),
@@ -514,7 +523,17 @@ export class SpecialistBlockerWatcher {
   private readonly listeners = new Set<BlockerEventListener>()
   private readonly activeAlerts = new Map<string, BlockerAlertItem>()
   private readonly cooldownMap = new Map<string, number>()
-  private readonly graceTimers = new Map<string, ReturnType<typeof setTimeout>>()
+  private readonly graceTimers = new Map<
+    string,
+    {
+      timer: ReturnType<typeof setTimeout>
+      slotKey: string
+      category: string
+      capturedEpoch: number
+    }
+  >()
+  private readonly slotCategoryEpoch = new Map<string, number>()
+  private suppressedStaleGraceCount = 0
   private readonly healthyWatches = new Map<string, PendingHealthyWatch>()
   private readonly seenTicketEventKeys = new Set<string>()
   private readonly platformStopPresent = new Map<string, boolean>()
@@ -860,11 +879,50 @@ export class SpecialistBlockerWatcher {
     }
   }
 
+  private getIncidentEpoch(slotKey: string, category: string): number {
+    return this.slotCategoryEpoch.get(`${slotKey}:${category}`) ?? 0
+  }
+
+  private bumpIncidentEpoch(slotKey: string, category: string): number {
+    const key = `${slotKey}:${category}`
+    const next = (this.slotCategoryEpoch.get(key) ?? 0) + 1
+    this.slotCategoryEpoch.set(key, next)
+    return next
+  }
+
+  getDiagnosticsSummary(): {
+    activeAlertsCount: number
+    pendingGraceTimersCount: number
+    suppressedStaleGraceCount: number
+  } {
+    let activeAlertsCount = 0
+    for (const item of this.activeAlerts.values()) {
+      if (!item.resolvedAt) activeAlertsCount += 1
+    }
+    return {
+      activeAlertsCount,
+      pendingGraceTimersCount: this.graceTimers.size,
+      suppressedStaleGraceCount: this.suppressedStaleGraceCount
+    }
+  }
+
   private async escalateAlert(
     alert: BlockerAlertItem,
-    options: { healthyNativeRoute?: boolean; extraNote?: string } = {}
+    options: {
+      healthyNativeRoute?: boolean
+      extraNote?: string
+      epochGuard?: { slotKey: string; category: string; capturedEpoch: number }
+    } = {}
   ): Promise<void> {
     if (this.disposed) return
+    if (
+      options.epochGuard &&
+      this.getIncidentEpoch(options.epochGuard.slotKey, options.epochGuard.category) !==
+        options.epochGuard.capturedEpoch
+    ) {
+      this.suppressedStaleGraceCount += 1
+      return
+    }
     if (this.isInCooldown(alert.fingerprint)) {
       return
     }
@@ -893,7 +951,23 @@ export class SpecialistBlockerWatcher {
       return
     }
 
+    if (
+      options.epochGuard &&
+      this.getIncidentEpoch(options.epochGuard.slotKey, options.epochGuard.category) !==
+        options.epochGuard.capturedEpoch
+    ) {
+      this.suppressedStaleGraceCount += 1
+      return
+    }
     const delivered = await this.deliverToDispatcherActiveSession(alert, escalationText)
+    if (
+      options.epochGuard &&
+      this.getIncidentEpoch(options.epochGuard.slotKey, options.epochGuard.category) !==
+        options.epochGuard.capturedEpoch
+    ) {
+      this.suppressedStaleGraceCount += 1
+      return
+    }
     alert.zpDeliveryMode = delivered ? 'watcher_injected' : 'ui_fallback_only'
     if (delivered) {
       alert.zpNotifiedAt = new Date(this.now()).toISOString()
@@ -925,15 +999,39 @@ export class SpecialistBlockerWatcher {
   private scheduleGraceEscalation(
     graceKey: string,
     platformKey: string | null,
-    buildAlert: () => BlockerAlertItem
+    buildAlert: () => BlockerAlertItem,
+    meta?: {
+      slotKey: string
+      category: string
+      stopVerifySync?: () => boolean
+    }
   ): void {
     if (this.disposed) return
     const existing = this.graceTimers.get(graceKey)
     if (existing) return
     const scheduledAt = this.now()
+    const slotKey = meta?.slotKey ?? `${platformKey ?? 'general'}:default`
+    const category = meta?.category ?? 'general'
+    const capturedEpoch = this.getIncidentEpoch(slotKey, category)
     const timer = setTimeout(() => {
       this.graceTimers.delete(graceKey)
       if (this.disposed) return
+      if (this.getIncidentEpoch(slotKey, category) !== capturedEpoch) {
+        this.suppressedStaleGraceCount += 1
+        return
+      }
+      if (meta?.stopVerifySync) {
+        let stillPresent = false
+        try {
+          stillPresent = meta.stopVerifySync()
+        } catch {
+          stillPresent = false
+        }
+        if (!stillPresent || this.getIncidentEpoch(slotKey, category) !== capturedEpoch) {
+          this.suppressedStaleGraceCount += 1
+          return
+        }
+      }
       // Coalesce: if a specialist already submitted a blocked/question report for this platform
       // during the 3s grace window, let the richer specialist report win.
       if (platformKey) {
@@ -943,10 +1041,13 @@ export class SpecialistBlockerWatcher {
         }
       }
       const alert = buildAlert()
-      void this.escalateAlert(alert, { healthyNativeRoute: false })
+      void this.escalateAlert(alert, {
+        healthyNativeRoute: false,
+        epochGuard: { slotKey, category, capturedEpoch }
+      })
     }, this.graceWindowMs)
     timer.unref?.()
-    this.graceTimers.set(graceKey, timer)
+    this.graceTimers.set(graceKey, { timer, slotKey, category, capturedEpoch })
   }
 
   private listMonitoredSlotDirs(): Array<{
@@ -1404,43 +1505,66 @@ export class SpecialistBlockerWatcher {
 
       if (!wasStopPresent && stop.present) {
         const classified = classifyStopReason(stop.parsed)
-        const fingerprint = `platform:${slotKey}:stop:${classified.isSessionExpiryOnly ? 'session' : 'risk'}`
-        this.scheduleGraceEscalation(`grace:stop:${slotKey}`, slot.platform, () => ({
-          alertId: `blk_${randomUUID().replace(/-/g, '').slice(0, 12)}`,
-          fingerprint,
-          source: 'platform_stop',
-          severity: 'urgent',
-          platform: slot.platform,
-          accountSlotId: slot.accountId,
-          accountLabel: slot.label || null,
-          specialistHandle:
-            this.resolveBotHandleForSlot?.(slot.platform, slot.accountId) ??
-            (slot.platform === '51job' ? 'job51' : slot.platform),
-          ticketId: null,
-          errorCode: classified.code,
-          title: `${platformLabel(slot.platform)}${classified.title}`,
-          summary: `${platformLabel(slot.platform)}${slot.label ? `（${slot.label}）` : ''}已自动暂停 AI 操作（${classified.title}），待人工确认恢复。`,
-          recommendedAction: classified.recommendedAction,
-          targetView: slot.platform,
-          occurredAt: new Date(nowMs).toISOString(),
-          acknowledgedAt: null,
-          resolvedAt: null,
-          zpNotifiedAt: null,
-          zpDeliveryMode: 'pending'
-        }))
+        const stopCategory = classified.isSessionExpiryOnly ? 'auth' : 'risk'
+        const fingerprint = `platform:${slotKey}:incident:${stopCategory}`
+        this.scheduleGraceEscalation(
+          `grace:stop:${slotKey}`,
+          slot.platform,
+          () => ({
+            alertId: `blk_${randomUUID().replace(/-/g, '').slice(0, 12)}`,
+            fingerprint,
+            source: 'platform_stop',
+            severity: 'urgent',
+            platform: slot.platform,
+            accountSlotId: slot.accountId,
+            accountLabel: slot.label || null,
+            specialistHandle:
+              this.resolveBotHandleForSlot?.(slot.platform, slot.accountId) ??
+              (slot.platform === '51job' ? 'job51' : slot.platform),
+            ticketId: null,
+            errorCode: classified.code,
+            title: `${platformLabel(slot.platform)}${classified.title}`,
+            summary: `${platformLabel(slot.platform)}${slot.label ? `（${slot.label}）` : ''}已自动暂停 AI 操作（${classified.title}），待人工确认恢复。`,
+            recommendedAction: classified.recommendedAction,
+            targetView: slot.platform,
+            occurredAt: new Date(nowMs).toISOString(),
+            acknowledgedAt: null,
+            resolvedAt: null,
+            zpNotifiedAt: null,
+            zpDeliveryMode: 'pending'
+          }),
+          {
+            slotKey,
+            category: stopCategory,
+            stopVerifySync: () => fsSync.existsSync(path.join(slot.dir, 'platform-stop.json'))
+          }
+        )
       } else if (wasStopPresent && !stop.present) {
-        // User cleared platform-stop.json -> auto-resolve & reset cooldown immediately!
-        const timer = this.graceTimers.get(`grace:stop:${slotKey}`)
-        if (timer) {
-          clearTimeout(timer)
-          this.graceTimers.delete(`grace:stop:${slotKey}`)
+        // User or relogin sync cleared platform-stop.json -> bump epoch & cancel BOTH grace:stop:* and matching grace:tool:* timers!
+        this.bumpIncidentEpoch(slotKey, 'auth')
+        this.bumpIncidentEpoch(slotKey, 'risk')
+        for (const key of [
+          `grace:stop:${slotKey}`,
+          `grace:tool:${slotKey}:auth`,
+          `grace:tool:${slotKey}:risk`
+        ]) {
+          const entry = this.graceTimers.get(key)
+          if (entry) {
+            clearTimeout(entry.timer)
+            this.graceTimers.delete(key)
+            this.suppressedStaleGraceCount += 1
+          }
         }
         this.resolveAlertsMatching(
           (a) =>
             a.platform === slot.platform &&
-            (a.source === 'platform_stop' || a.source === 'tool_blocker') &&
+            (a.source === 'platform_stop' ||
+              (a.source === 'tool_blocker' &&
+                (a.fingerprint.endsWith(':auth') || a.fingerprint.endsWith(':risk')))) &&
             (a.accountSlotId == null || a.accountSlotId === slot.accountId)
         )
+        this.cooldownMap.delete(`platform:${slotKey}:incident:risk`)
+        this.cooldownMap.delete(`platform:${slotKey}:incident:auth`)
         this.cooldownMap.delete(`platform:${slotKey}:stop:risk`)
         this.cooldownMap.delete(`platform:${slotKey}:stop:session`)
       }
@@ -1467,33 +1591,39 @@ export class SpecialistBlockerWatcher {
         const recommendedAction = canSafeOfflineSettle
           ? `如果确认不要重发，可直接回复 @zp「清掉」由 @zp 离线归档清锁（不重发）；也可前往左侧「${platformLabel(slot.platform)}」页点击「核对并安全清理残留锁」。`
           : `如果确认不要重发，可直接回复 @zp「清掉」由 @zp 按不重发离线归档清锁；或前往左侧「${platformLabel(slot.platform)}」页点击「核对并安全清理残留锁」核实后处理，切勿换号重发。`
-        this.scheduleGraceEscalation(`grace:lock:${slotKey}`, slot.platform, () => ({
-          alertId: `blk_${randomUUID().replace(/-/g, '').slice(0, 12)}`,
-          fingerprint,
-          source: 'write_lock_stuck',
-          severity: 'urgent',
-          platform: slot.platform,
-          accountSlotId: slot.accountId,
-          accountLabel: slot.label || null,
-          specialistHandle:
-            this.resolveBotHandleForSlot?.(slot.platform, slot.accountId) ??
-            (slot.platform === '51job' ? 'job51' : slot.platform),
-          ticketId: null,
-          errorCode: lock.deadPid ? 'STALE_WRITE_LOCK_DEAD_PID' : 'ACCOUNT_LOCK_PRESENT',
-          title: `${platformLabel(slot.platform)}出现残留写锁`,
-          summary: `${platformLabel(slot.platform)}${slot.label ? `（${slot.label}）` : ''}检测到未释放写锁（${telemetryText}），后续写入操作已被暂停以防重复操作。`,
-          recommendedAction,
-          targetView: slot.platform,
-          occurredAt: new Date(nowMs).toISOString(),
-          acknowledgedAt: null,
-          resolvedAt: null,
-          zpNotifiedAt: null,
-          zpDeliveryMode: 'pending'
-        }))
+        this.scheduleGraceEscalation(
+          `grace:lock:${slotKey}`,
+          slot.platform,
+          () => ({
+            alertId: `blk_${randomUUID().replace(/-/g, '').slice(0, 12)}`,
+            fingerprint,
+            source: 'write_lock_stuck',
+            severity: 'urgent',
+            platform: slot.platform,
+            accountSlotId: slot.accountId,
+            accountLabel: slot.label || null,
+            specialistHandle:
+              this.resolveBotHandleForSlot?.(slot.platform, slot.accountId) ??
+              (slot.platform === '51job' ? 'job51' : slot.platform),
+            ticketId: null,
+            errorCode: lock.deadPid ? 'STALE_WRITE_LOCK_DEAD_PID' : 'ACCOUNT_LOCK_PRESENT',
+            title: `${platformLabel(slot.platform)}出现残留写锁`,
+            summary: `${platformLabel(slot.platform)}${slot.label ? `（${slot.label}）` : ''}检测到未释放写锁（${telemetryText}），后续写入操作已被暂停以防重复操作。`,
+            recommendedAction,
+            targetView: slot.platform,
+            occurredAt: new Date(nowMs).toISOString(),
+            acknowledgedAt: null,
+            resolvedAt: null,
+            zpNotifiedAt: null,
+            zpDeliveryMode: 'pending'
+          }),
+          { slotKey, category: 'lock' }
+        )
       } else if (wasLockStuck && !lock.stuck) {
-        const timer = this.graceTimers.get(`grace:lock:${slotKey}`)
-        if (timer) {
-          clearTimeout(timer)
+        this.bumpIncidentEpoch(slotKey, 'lock')
+        const entry = this.graceTimers.get(`grace:lock:${slotKey}`)
+        if (entry) {
+          clearTimeout(entry.timer)
           this.graceTimers.delete(`grace:lock:${slotKey}`)
         }
         this.resolveAlertsMatching(
@@ -1579,8 +1709,11 @@ export class SpecialistBlockerWatcher {
 
     const slotKey = `${inferredPlatform ?? 'general'}:${params.accountSlotId ?? 'default'}`
     const isDecisionNeeded = /DISAMBIGUATION/i.test(detectedCode)
-    const isAuthIssue = /LOGIN|AUTH|SESSION_EXPIRED|SESSION_INVALID|ZHIYU_AUTH/i.test(detectedCode)
-    const isLockIssue = /LOCK|UNRESOLVED|EXTERNAL_ACTION_UNKNOWN|WRITE_UNKNOWN/i.test(detectedCode)
+    const isAuthIssue =
+      /LOGIN|AUTH|SESSION_EXPIRED|SESSION_INVALID|ZHIYU_AUTH/i.test(detectedCode) ||
+      (/\b401\b/.test(combined) && /session|登录|失效/i.test(combined))
+    const isLockIssue =
+      /(?:^|_)LOCK(?:$|_)|UNRESOLVED|EXTERNAL_ACTION_UNKNOWN|WRITE_UNKNOWN/i.test(detectedCode)
     const isQuotaIssue = /QUOTA|PAID_REQUIRED/i.test(detectedCode)
 
     const codeGroup = isDecisionNeeded
@@ -1593,7 +1726,7 @@ export class SpecialistBlockerWatcher {
             ? 'quota'
             : 'risk'
 
-    const fingerprint = `platform:${slotKey}:tool:${codeGroup}`
+    const fingerprint = `platform:${slotKey}:incident:${codeGroup}`
     const platName = platformLabel(inferredPlatform)
     const title = isDecisionNeeded
       ? `${platName}多账号需您指定`
@@ -1628,32 +1761,37 @@ export class SpecialistBlockerWatcher {
 
     const ticketIdMatch = params.sessionId ? /^ticket-(t[a-z0-9]{8})$/.exec(params.sessionId) : null
 
-    this.scheduleGraceEscalation(`grace:tool:${slotKey}:${codeGroup}`, inferredPlatform, () => ({
-      alertId: `blk_${randomUUID().replace(/-/g, '').slice(0, 12)}`,
-      fingerprint,
-      source: 'tool_blocker',
-      severity: isDecisionNeeded ? 'action_required' : 'urgent',
-      platform: inferredPlatform,
-      accountSlotId: params.accountSlotId ?? null,
-      accountLabel: null,
-      specialistHandle:
-        inferredPlatform === '51job'
-          ? 'job51'
-          : inferredPlatform && inferredPlatform !== 'zhiyu'
-            ? inferredPlatform
-            : null,
-      ticketId: ticketIdMatch?.[1] ?? null,
-      errorCode: detectedCode,
-      title,
-      summary: clipText(summaryText, 240),
-      recommendedAction,
-      targetView: platformToTargetView(inferredPlatform),
-      occurredAt: new Date(nowMs).toISOString(),
-      acknowledgedAt: null,
-      resolvedAt: null,
-      zpNotifiedAt: null,
-      zpDeliveryMode: 'pending'
-    }))
+    this.scheduleGraceEscalation(
+      `grace:tool:${slotKey}:${codeGroup}`,
+      inferredPlatform,
+      () => ({
+        alertId: `blk_${randomUUID().replace(/-/g, '').slice(0, 12)}`,
+        fingerprint,
+        source: 'tool_blocker',
+        severity: isDecisionNeeded ? 'action_required' : 'urgent',
+        platform: inferredPlatform,
+        accountSlotId: params.accountSlotId ?? null,
+        accountLabel: null,
+        specialistHandle:
+          inferredPlatform === '51job'
+            ? 'job51'
+            : inferredPlatform && inferredPlatform !== 'zhiyu'
+              ? inferredPlatform
+              : null,
+        ticketId: ticketIdMatch?.[1] ?? null,
+        errorCode: detectedCode,
+        title,
+        summary: clipText(summaryText, 240),
+        recommendedAction,
+        targetView: platformToTargetView(inferredPlatform),
+        occurredAt: new Date(nowMs).toISOString(),
+        acknowledgedAt: null,
+        resolvedAt: null,
+        zpNotifiedAt: null,
+        zpDeliveryMode: 'pending'
+      }),
+      { slotKey, category: codeGroup }
+    )
   }
 
   /**
@@ -2036,28 +2174,61 @@ export class SpecialistBlockerWatcher {
   }
 
   /**
-   * Notifies the watcher that a platform stop or lock was manually cleared by HR (e.g. via HTTP clear-stop).
+   * Notifies the watcher that a platform stop or lock was cleared by HR or self-healed on relogin.
+   * When `scope === 'session_stop'`, revokes pending `grace:stop:*` and `grace:tool:*:(auth|risk)` timers
+   * for the prior epoch WITHOUT clearing concurrent unrelated write-lock / quota / disambiguation / ticket alerts.
    */
-  markPlatformRecovered(platform: PlatformId, accountSlotId?: string | null): void {
+  markPlatformRecovered(
+    platform: PlatformId,
+    accountSlotId?: string | null,
+    options: { scope?: 'session_stop' | 'manual_clear' | 'all' } = {}
+  ): void {
     const slotId = accountSlotId || 'default'
     const slotKey = `${platform}:${slotId}`
+    const scope = options.scope ?? 'all'
     this.platformStopPresent.set(slotKey, false)
-    this.staleLockPresent.set(slotKey, false)
-    for (const prefix of [`grace:stop:${slotKey}`, `grace:lock:${slotKey}`]) {
-      const timer = this.graceTimers.get(prefix)
-      if (timer) {
-        clearTimeout(timer)
-        this.graceTimers.delete(prefix)
+    this.bumpIncidentEpoch(slotKey, 'auth')
+    this.bumpIncidentEpoch(slotKey, 'risk')
+    const cancelKeys = [
+      `grace:stop:${slotKey}`,
+      `grace:tool:${slotKey}:auth`,
+      `grace:tool:${slotKey}:risk`
+    ]
+    if (scope !== 'session_stop') {
+      this.staleLockPresent.set(slotKey, false)
+      this.bumpIncidentEpoch(slotKey, 'lock')
+      cancelKeys.push(`grace:lock:${slotKey}`, `grace:tool:${slotKey}:lock`)
+    }
+    for (const key of cancelKeys) {
+      const entry = this.graceTimers.get(key)
+      if (entry) {
+        clearTimeout(entry.timer)
+        this.graceTimers.delete(key)
+        this.suppressedStaleGraceCount += 1
       }
     }
-    this.resolveAlertsMatching(
-      (a) =>
-        a.platform === platform &&
-        (a.accountSlotId == null || a.accountSlotId === slotId)
-    )
+    if (scope === 'session_stop') {
+      this.resolveAlertsMatching(
+        (a) =>
+          a.platform === platform &&
+          (a.accountSlotId == null || a.accountSlotId === slotId) &&
+          (a.source === 'platform_stop' ||
+            (a.source === 'tool_blocker' &&
+              (a.fingerprint.endsWith(':auth') || a.fingerprint.endsWith(':risk'))))
+      )
+    } else {
+      this.resolveAlertsMatching(
+        (a) =>
+          a.platform === platform &&
+          (a.accountSlotId == null || a.accountSlotId === slotId)
+      )
+      this.cooldownMap.delete(`platform:${slotKey}:write_lock`)
+      this.cooldownMap.delete(`platform:${slotKey}:incident:lock`)
+    }
+    this.cooldownMap.delete(`platform:${slotKey}:incident:risk`)
+    this.cooldownMap.delete(`platform:${slotKey}:incident:auth`)
     this.cooldownMap.delete(`platform:${slotKey}:stop:risk`)
     this.cooldownMap.delete(`platform:${slotKey}:stop:session`)
-    this.cooldownMap.delete(`platform:${slotKey}:write_lock`)
   }
 
   async scanOnce(): Promise<void> {
@@ -2069,10 +2240,10 @@ export class SpecialistBlockerWatcher {
   private resolveDisabledPlatformAlerts(disabledPlatforms: readonly PlatformId[]): void {
     if (disabledPlatforms.length === 0) return
     const disabledSet = new Set<PlatformId>(disabledPlatforms)
-    for (const [graceKey, timer] of [...this.graceTimers.entries()]) {
+    for (const [graceKey, entry] of [...this.graceTimers.entries()]) {
       for (const plat of disabledSet) {
         if (graceKey.includes(`:${plat}:`)) {
-          clearTimeout(timer)
+          clearTimeout(entry.timer)
           this.graceTimers.delete(graceKey)
         }
       }
@@ -2128,8 +2299,8 @@ export class SpecialistBlockerWatcher {
       clearInterval(this.platformPollTimer)
       this.platformPollTimer = null
     }
-    for (const timer of this.graceTimers.values()) {
-      clearTimeout(timer)
+    for (const entry of this.graceTimers.values()) {
+      clearTimeout(entry.timer)
     }
     this.graceTimers.clear()
     for (const watch of this.healthyWatches.values()) {

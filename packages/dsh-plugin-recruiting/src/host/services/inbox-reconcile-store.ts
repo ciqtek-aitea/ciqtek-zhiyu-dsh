@@ -106,6 +106,8 @@ export interface HistoryInspectionSummary {
   latestMsgId?: string | null
   hasPendingAttachment?: boolean
   pendingResumeAccept?: boolean
+  pendingResumeAcceptState?: 'valid' | 'invalid' | 'insufficient_evidence'
+  historyComplete?: boolean
   hasUnansweredQuestion?: boolean
   needsHrDecision?: boolean
   candidateDeclined?: boolean
@@ -852,7 +854,10 @@ export class InboxReconcileStore {
             attachmentState = 'none'
             attachmentEvidence = null
             healedFalsePositive = true
-          } else if (attachmentState === 'pending_download' && isAlreadyVerifiedNoAttachment) {
+          } else if (
+            (attachmentState === 'pending_download' || attachmentState === 'pending_accept') &&
+            isAlreadyVerifiedNoAttachment
+          ) {
             attachmentState = 'none'
             attachmentEvidence = null
             healedFalsePositive = true
@@ -968,6 +973,8 @@ export class InboxReconcileStore {
       const hasVerifiedHistoryMessages =
         summary.historyInspectedMessagesCount === undefined ||
         summary.historyInspectedMessagesCount > 0
+      const isCompleteVerifiedHistory =
+        summary.historyComplete !== false && hasVerifiedHistoryMessages
 
       let attachmentState: InboxAttachmentState = prev?.attachmentState ?? 'none'
       let attachmentEvidence: InboxAttachmentEvidence | null = prev?.attachmentEvidence ?? null
@@ -975,7 +982,10 @@ export class InboxReconcileStore {
         prev?.historyVerifiedNoAttachmentMsgTimeMs ?? null
       let healedFromHistory = false
       if (attachmentState !== 'downloaded_verified') {
-        if (summary.pendingResumeAccept === true) {
+        if (
+          summary.pendingResumeAccept === true ||
+          summary.pendingResumeAcceptState === 'valid'
+        ) {
           attachmentState = 'pending_accept'
           attachmentEvidence = 'accept'
           historyVerifiedNoAttachmentMsgTimeMs = null
@@ -983,16 +993,27 @@ export class InboxReconcileStore {
           attachmentState = 'pending_download'
           attachmentEvidence = 'history'
           historyVerifiedNoAttachmentMsgTimeMs = null
-        } else if (summary.hasPendingAttachment === false && hasVerifiedHistoryMessages) {
+        } else if (summary.hasPendingAttachment === false && isCompleteVerifiedHistory) {
           if (attachmentState === 'pending_download') {
             attachmentState = 'none'
             attachmentEvidence = null
             healedFromHistory = true
+          } else if (
+            attachmentState === 'pending_accept' &&
+            summary.pendingResumeAcceptState === 'invalid'
+          ) {
+            // Auto-heal stale legacy `pending_accept` once fresh complete history disproves any valid
+            // `type=2 && aid=41 && resumeId` resume offer (never clears on `insufficient_evidence`).
+            attachmentState = 'none'
+            attachmentEvidence = null
+            healedFromHistory = true
           }
-          historyVerifiedNoAttachmentMsgTimeMs = Math.max(
-            historyVerifiedNoAttachmentMsgTimeMs ?? 0,
-            nextSeenTime ?? ts
-          )
+          if (attachmentState === 'none') {
+            historyVerifiedNoAttachmentMsgTimeMs = Math.max(
+              historyVerifiedNoAttachmentMsgTimeMs ?? 0,
+              nextSeenTime ?? ts
+            )
+          }
         }
       }
 

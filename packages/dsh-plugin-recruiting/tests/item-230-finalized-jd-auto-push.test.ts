@@ -537,9 +537,9 @@ describe('Item #230: Finalized-JD Automatic Push to Zhiyu Screening', () => {
     const calGetOut = (await host.toolRegistry.invokeTool('recruit_calibration_get', {
       uid: 'cand-t0',
       platform: 'boss'
-    })) as { ok: boolean; candidate: Record<string, unknown> }
+    })) as { ok: boolean; items: Array<{ candidate: Record<string, unknown> }> }
     expect(calGetOut.ok).toBe(true)
-    expect(calGetOut.candidate).toMatchObject({
+    expect(calGetOut.items[0]?.candidate).toMatchObject({
       uid: 'cand-t0',
       pushStatus: 'succeeded',
       pushMode: 'auto',

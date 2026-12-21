@@ -246,7 +246,17 @@ describe('Item #404 Track 2: 4-Platform Inbox & Attachment Zero-Miss Engine', ()
               type: 7,
               from: { uid: '5001', name: 'Candidate Boss' },
               body: {
-                dialog: { type: 1, text: '对方请求向您发送附件简历，是否同意接收？' }
+                dialog: {
+                  type: 2,
+                  text: '对方请求向您发送附件简历，是否同意接收？',
+                  buttons: [
+                    {
+                      text: '同意',
+                      url: 'zp://action?type=sendaction&uid=5001&aid=41&extends=%7B%22resumeId%22%3A%22res_boss_5001%22%7D'
+                    },
+                    { text: '拒绝', url: 'zp://action?type=reject' }
+                  ]
+                }
               }
             },
             {

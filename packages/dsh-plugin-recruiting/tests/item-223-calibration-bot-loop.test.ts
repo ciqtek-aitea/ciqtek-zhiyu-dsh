@@ -488,25 +488,30 @@ describe('Item #223 North-Star Simplified Design (3 Pillars)', () => {
       expect(listRes.items[0]!.rawResumeText).toBeUndefined()
       expect((listRes.items[0]!.followUpHandle as Record<string, unknown>).candidateRef).toBe('lp_suit01')
 
-      // 4. Pillar 3: recruit_calibration_get returns full online resume + extracted DOCX attachment text + AI review + HR calibrationNote
+      // 4. Pillar 3: recruit_calibration_get returns full online resume + extracted DOCX attachment text + AI review + HR calibrationNote (in items[0], zero top-level duplication)
       const getSingle = (await plugin.toolRegistry.invokeTool('recruit_calibration_get', {
         uid: 'user:suit01',
         platform: 'liepin'
       })) as {
         ok: boolean
-        candidate: Record<string, unknown>
-        resumeText: string
-        structuredSections: Array<{ title: string; text: string }>
-        attachmentText: string | null
+        items: Array<{
+          candidate: Record<string, unknown>
+          resumeText: string
+          structuredSections: Array<{ title: string; text: string }>
+          attachmentText: string | null
+          attachmentTextStatus: string
+        }>
         attachmentTextStatus: string
       }
       expect(getSingle.ok).toBe(true)
-      expect(getSingle.resumeText).toContain('主导 532nm 脉冲激光器研发 5 年')
-      expect(getSingle.structuredSections.length).toBeGreaterThanOrEqual(2)
+      const singleItem = getSingle.items[0]!
+      expect(singleItem.resumeText).toContain('主导 532nm 脉冲激光器研发 5 年')
+      expect(singleItem.structuredSections.length).toBeGreaterThanOrEqual(2)
       expect(getSingle.attachmentTextStatus).toBe('extracted')
-      expect(getSingle.attachmentText).toContain('自主研制 532nm 锁模光纤激光器')
-      expect(getSingle.candidate.calibrationNote).toBe('激光器背景非常匹配，安排面试')
-      expect((getSingle.candidate.aiReview as Record<string, unknown>).score).toBe(92)
+      expect(singleItem.attachmentTextStatus).toBe('extracted')
+      expect(singleItem.attachmentText).toContain('自主研制 532nm 锁模光纤激光器')
+      expect(singleItem.candidate.calibrationNote).toBe('激光器背景非常匹配，安排面试')
+      expect((singleItem.candidate.aiReview as Record<string, unknown>).score).toBe(92)
 
       // 5. Multi-candidate side-by-side comparison via `uids` (up to 5)
       const getBatch = (await plugin.toolRegistry.invokeTool('recruit_calibration_get', {

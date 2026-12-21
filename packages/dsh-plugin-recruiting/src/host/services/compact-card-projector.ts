@@ -87,6 +87,15 @@ export interface CompactCandidateCard {
   skipReason?: string
 }
 
+export interface SourcingPendingEvaluationSummary {
+  fetchedTotal: number
+  freshTotal: number
+  visibleCount: number
+  unshownFreshCount: number
+  alreadyProcessedCount: number
+  unshownUidsSample?: string[]
+}
+
 export interface CompactSourcingProjectionResult {
   platform: PlatformId
   mode: 'search' | 'recommend'
@@ -94,7 +103,10 @@ export interface CompactSourcingProjectionResult {
   freshCount: number
   alreadyContactedOrReviewedCount: number
   inlineCount: number
+  visibleCount: number
   inlineTruncatedCount: number
+  unshownFreshCount: number
+  pendingEvaluationSummary?: SourcingPendingEvaluationSummary
   freshCards: CompactCandidateCard[]
   items: CompactCandidateCard[]
   pagination: Record<string, unknown>
@@ -1216,9 +1228,10 @@ export async function projectCompactSourcingOutput(params: {
   }
 
   // Fit fresh cards strictly inside byte budget so DSH never spills to /tmp/oacp
-  // Both `freshCards` and backward-compatible alias `items` are serialized, so charge 2x per card.
+  // Both `freshCards` and backward-compatible alias `items` are serialized on the internal result,
+  // so reserve envelope + pendingEvaluationSummary overhead before packing cards.
   const inlineFresh: CompactCandidateCard[] = []
-  let byteBudget = Math.max(2_000, maxInlineBytes - 1_500)
+  let byteBudget = Math.max(2_000, maxInlineBytes - 1_750)
   for (const card of freshAll) {
     const serializedLen = (Buffer.byteLength(JSON.stringify(card), 'utf8') + 2) * 2
     if (inlineFresh.length > 0 && byteBudget - serializedLen < 0) {
@@ -1229,6 +1242,21 @@ export async function projectCompactSourcingOutput(params: {
   }
 
   const inlineTruncatedCount = Math.max(0, freshAll.length - inlineFresh.length)
+  const unshownSample =
+    inlineTruncatedCount > 0
+      ? freshAll
+          .slice(inlineFresh.length, inlineFresh.length + 12)
+          .map((c) => c.uid ?? c.candidateRef ?? '')
+          .filter(Boolean)
+      : []
+  const pendingEvaluationSummary: SourcingPendingEvaluationSummary = {
+    fetchedTotal: allCompact.length,
+    freshTotal: freshAll.length,
+    visibleCount: inlineFresh.length,
+    unshownFreshCount: inlineTruncatedCount,
+    alreadyProcessedCount: alreadyCount,
+    ...(unshownSample.length > 0 ? { unshownUidsSample: unshownSample } : {})
+  }
 
   const paginationRaw = asRecord(rawData.pagination) ?? {}
   const pageNo = pickNum(rawData, ['pageNo', 'page']) ?? pickNum(paginationRaw, ['endPage', 'startPage', 'pageNo']) ?? undefined
@@ -1265,7 +1293,10 @@ export async function projectCompactSourcingOutput(params: {
     freshCount: freshAll.length,
     alreadyContactedOrReviewedCount: alreadyCount,
     inlineCount: inlineFresh.length,
+    visibleCount: inlineFresh.length,
     inlineTruncatedCount,
+    unshownFreshCount: inlineTruncatedCount,
+    pendingEvaluationSummary,
     freshCards: inlineFresh,
     // Keep `items` aligned with compact cards (fresh first; if all deduped, include up to 5 compact skipped cards for visibility)
     items: inlineFresh.length > 0 ? inlineFresh : allCompact.slice(0, 5),
@@ -1718,12 +1749,17 @@ export async function projectCompactInboxOutputDetailed(
     }
 
     const isStaffOrSystem = lastSenderType === 'STAFF' || lastSenderType === 'SYSTEM'
+    const isBossExchangeWechatOrContactText =
+      platform === 'boss' &&
+      /交换微信|交换联系方式|加微信|换微信/.test(lastTextRaw) &&
+      !/附件简历|发送.*简历|简历附件/.test(lastTextRaw)
     const pendingResumeAccept = Boolean(
-      rec.pendingResumeAccept === true ||
-        rec.pendingResumeAcceptHint === true ||
-        (platform === 'boss' &&
-          !isStaffOrSystem &&
-          /发送了.*附件简历|请求发送.*简历|附件简历.*接收|向您发送了简历/.test(lastTextRaw))
+      !isBossExchangeWechatOrContactText &&
+        (rec.pendingResumeAccept === true ||
+          rec.pendingResumeAcceptHint === true ||
+          (platform === 'boss' &&
+            !isStaffOrSystem &&
+            /发送了.*附件简历|请求发送.*简历|附件简历.*接收|向您发送了简历/.test(lastTextRaw)))
     )
     const hasExplicitAttachmentCard = Boolean(
       pendingResumeAccept ||
@@ -1769,7 +1805,7 @@ export async function projectCompactInboxOutputDetailed(
         threadState?.attachmentState === 'downloaded_verified'
     )
     const shouldHealLegacyFalsePending = Boolean(
-      threadState?.attachmentState === 'pending_download' &&
+      (threadState?.attachmentState === 'pending_download' &&
         (isHistoryVerifiedNoAttachment ||
           ((lastSenderType === 'STAFF' || lastSenderType === 'SYSTEM') &&
             !hasAttachmentHint &&
@@ -1777,7 +1813,8 @@ export async function projectCompactInboxOutputDetailed(
             !hasExplicitAttachmentCard &&
             threadState.attachmentEvidence !== 'card' &&
             threadState.attachmentEvidence !== 'history' &&
-            threadState.attachmentEvidence !== 'accept'))
+            threadState.attachmentEvidence !== 'accept'))) ||
+        (threadState?.attachmentState === 'pending_accept' && isHistoryVerifiedNoAttachment)
     )
     const effectiveHasAttachmentHint = isHistoryVerifiedNoAttachment ? false : hasAttachmentHint
     const effectiveHasExplicitAttachmentCard = isHistoryVerifiedNoAttachment

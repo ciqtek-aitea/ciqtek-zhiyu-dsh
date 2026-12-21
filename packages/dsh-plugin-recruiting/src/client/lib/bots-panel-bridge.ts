@@ -58,6 +58,28 @@ export const BOTS_PANEL_SELECTOR = '[data-dsh-bots-panel]'
 export const BOTS_RAIL_SELECTOR = '[data-dsh-bots-rail]'
 export const BOTS_NAV_SELECTOR = '[data-dsh-bots-nav]'
 export const BOTS_CALIBRATION_TILE_ATTR = 'data-dsh-bots-recruiting-calibration-entry'
+
+/**
+ * Monotonic version guard preventing stale out-of-order HTTP poll responses
+ * from overwriting a newer SSE / recovery channel status (e.g. overwriting green back to red).
+ */
+export function shouldAcceptSlotStatus(
+  prev: ChannelSessionStatus | undefined,
+  incoming: ChannelSessionStatus
+): boolean {
+  if (!prev) return true
+  if (typeof prev.statusVersion === 'number' && typeof incoming.statusVersion === 'number') {
+    return incoming.statusVersion >= prev.statusVersion
+  }
+  if (prev.updatedAt && incoming.updatedAt) {
+    const prevMs = Date.parse(prev.updatedAt)
+    const incomingMs = Date.parse(incoming.updatedAt)
+    if (Number.isFinite(prevMs) && Number.isFinite(incomingMs)) {
+      return incomingMs >= prevMs
+    }
+  }
+  return true
+}
 export const BOTS_CALIBRATION_PANE_ATTR = 'data-dsh-bots-recruiting-calibration-pane'
 export const BOTS_SUITE_TILE_ATTR = 'data-dsh-bots-recruiting-entry'
 export const BOTS_MORE_TOGGLE_ATTR = 'data-dsh-bots-recruiting-more-toggle'
@@ -2806,10 +2828,15 @@ export function installBotsPanelCalibrationBridge(
             for (const st of list) {
               let perPlat = grouped.get(st.platform)
               if (!perPlat) {
-                perPlat = new Map<string, ChannelSessionStatus>()
+                const existingPlat = channelSlotStatuses.get(st.platform)
+                perPlat = existingPlat ? new Map<string, ChannelSessionStatus>(existingPlat) : new Map<string, ChannelSessionStatus>()
                 grouped.set(st.platform, perPlat)
               }
-              perPlat.set(st.slotId ?? 'default', st)
+              const slotId = st.slotId ?? 'default'
+              const prevSt = perPlat.get(slotId)
+              if (shouldAcceptSlotStatus(prevSt, st)) {
+                perPlat.set(slotId, st)
+              }
             }
             const unresolvedBlockers = [...activeBlockers.values()].filter((b) => !b.resolvedAt)
             for (const [plat, perPlat] of grouped.entries()) {
@@ -3608,8 +3635,19 @@ export function installBotsPanelCalibrationBridge(
             perPlat = new Map<string, ChannelSessionStatus>()
             channelSlotStatuses.set(st.platform, perPlat)
           }
-          perPlat.set(st.slotId ?? 'default', st)
-          channelTones.set(st.platform, resolveAggregatedPlatformDotTone([...perPlat.values()]))
+          const slotId = st.slotId ?? 'default'
+          const prevSt = perPlat.get(slotId)
+          if (!shouldAcceptSlotStatus(prevSt, st)) {
+            return
+          }
+          perPlat.set(slotId, st)
+          const unresolvedForPlatform = [...activeBlockers.values()].filter(
+            (b) => !b.resolvedAt && b.platform === st.platform
+          )
+          channelTones.set(
+            st.platform,
+            resolveAggregatedPlatformDotTone([...perPlat.values()], unresolvedForPlatform)
+          )
           guideLoggedInPlatformCount = computeLoggedInPlatformCountFromCache()
           guideReadinessLoaded = true
           renderBadgeAndDots()

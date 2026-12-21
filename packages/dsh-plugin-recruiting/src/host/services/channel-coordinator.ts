@@ -829,10 +829,16 @@ function inspectDoctorHoldAndStop(data: LiepinDoctorData | null | undefined): Do
 }
 
 export interface ChannelProtocolClient {
-  whoami: () => Promise<CliExecutionResult<LiepinWhoamiData>>
+  whoami: (options?: {
+    internalRecoveryProbe?: boolean
+    probeSessionStop?: boolean
+  }) => Promise<CliExecutionResult<LiepinWhoamiData>>
   quota: () => Promise<CliExecutionResult<LiepinQuotaData>>
   jobs?: () => Promise<CliExecutionResult<LiepinJobsData>>
-  doctor?: (workspaceDir?: string) => Promise<CliExecutionResult<LiepinDoctorData>>
+  doctor?: (
+    workspaceDir?: string,
+    options?: { internalRecoveryProbe?: boolean }
+  ) => Promise<CliExecutionResult<LiepinDoctorData>>
   workspaceInit?: (workspaceDir?: string) => Promise<CliExecutionResult<LiepinWorkspaceInitData>>
   workspaceInitLedger?: (
     workspaceDir?: string
@@ -924,6 +930,12 @@ export interface ChannelCoordinatorOptions {
     accountId?: string
   ) => void
   onPlatformMutexQueued?: (event: PlatformMutexQueuedEvent) => void
+  onPlatformRecovered?: (event: {
+    platform: PlatformId
+    accountId: string
+    slotKey: ChannelSlotKey
+    scope: 'session_stop' | 'manual_clear'
+  }) => void
   isPlatformDisabled?: (platform: PlatformId) => boolean
   getDisabledPlatforms?: () => readonly PlatformId[]
 }
@@ -1094,10 +1106,20 @@ export function createPlatformProtocolClient(
   const ws = slot?.workspaceDir
   if (platform === 'liepin') {
     return {
-      whoami: () => wrap(() => runner.whoami()),
+      whoami: (options) =>
+        wrap(() =>
+          options?.internalRecoveryProbe || options?.probeSessionStop
+            ? runner.channelWhoami('liepin', ws, options)
+            : runner.whoami()
+        ),
       quota: () => wrap(() => runner.quota()),
       jobs: () => wrap(() => runner.jobs()),
-      doctor: (workspaceDir?: string) => wrap(() => runner.doctor(workspaceDir ?? ws)),
+      doctor: (workspaceDir?: string, options?: { internalRecoveryProbe?: boolean }) =>
+        wrap(() =>
+          options?.internalRecoveryProbe
+            ? runner.channelDoctor('liepin', workspaceDir ?? ws, options)
+            : runner.doctor(workspaceDir ?? ws)
+        ),
       workspaceInit: (workspaceDir?: string) => wrap(() => runner.workspaceInit(workspaceDir ?? ws)),
       workspaceBind: (inputFilePath: string, workspaceDir?: string) =>
         wrap(() => runner.workspaceBind(inputFilePath, workspaceDir ?? ws)),
@@ -1117,10 +1139,11 @@ export function createPlatformProtocolClient(
     }
   }
   return {
-    whoami: () => wrap(() => runner.channelWhoami(platform, ws)),
+    whoami: (options) => wrap(() => runner.channelWhoami(platform, ws, options)),
     quota: () => wrap(() => runner.channelQuota(platform, { workspaceDir: ws })),
     jobs: () => wrap(() => runner.channelJobs(platform, { workspaceDir: ws })),
-    doctor: (workspaceDir?: string) => wrap(() => runner.channelDoctor(platform, workspaceDir ?? ws)),
+    doctor: (workspaceDir?: string, options?: { internalRecoveryProbe?: boolean }) =>
+      wrap(() => runner.channelDoctor(platform, workspaceDir ?? ws, options)),
     workspaceInit: (workspaceDir?: string) =>
       wrap(() => runner.channelWorkspaceInit(platform, workspaceDir ?? ws)),
     ...(platform === 'boss'
@@ -1883,6 +1906,13 @@ export class ChannelSessionCoordinator {
     accountId?: string
   ) => void
   private onPlatformMutexQueued?: (event: PlatformMutexQueuedEvent) => void
+  private onPlatformRecovered?: (event: {
+    platform: PlatformId
+    accountId: string
+    slotKey: ChannelSlotKey
+    scope: 'session_stop' | 'manual_clear'
+  }) => void
+  private readonly slotStatusVersions = new Map<ChannelSlotKey, number>()
   private readonly platformMutexTails = new Map<ChannelSlotKey, Promise<void>>()
   private readonly platformMutexCounts = new Map<ChannelSlotKey, number>()
   private readonly platformMutexQueuedWaits = new Map<ChannelSlotKey, number>()
@@ -1953,6 +1983,7 @@ export class ChannelSessionCoordinator {
     this.isPidAlive = options.isPidAlive ?? defaultIsPidAlive
     this.onPlatformSessionPathUpdated = options.onPlatformSessionPathUpdated
     this.onPlatformMutexQueued = options.onPlatformMutexQueued
+    this.onPlatformRecovered = options.onPlatformRecovered
     this.protocolClientFactory = options.protocolClientFactory
     this.isPlatformDisabledFn = options.isPlatformDisabled
     this.getDisabledPlatformsFn = options.getDisabledPlatforms
@@ -2874,19 +2905,34 @@ export class ChannelSessionCoordinator {
     return this.getStatus(slotKey)
   }
 
+  setOnPlatformRecovered(
+    handler:
+      | ((event: {
+          platform: PlatformId
+          accountId: string
+          slotKey: ChannelSlotKey
+          scope: 'session_stop' | 'manual_clear'
+        }) => void)
+      | undefined
+  ): void {
+    this.onPlatformRecovered = handler
+  }
+
   private runCoalescedWhoamiProbe(
     slotKey: ChannelSlotKey,
     platform: PlatformId,
-    client: ChannelProtocolClient
+    client: ChannelProtocolClient,
+    probeOptions?: { internalRecoveryProbe?: boolean; probeSessionStop?: boolean }
   ): Promise<CliExecutionResult<LiepinWhoamiData>> {
     const existing = this.inFlightWhoamiProbe.get(slotKey)
     if (existing) return existing
 
+    const invokeWhoami = () => (probeOptions ? client.whoami(probeOptions) : client.whoami())
     const probePromise = (async (): Promise<CliExecutionResult<LiepinWhoamiData>> => {
-      let whoamiRes = await client.whoami()
+      let whoamiRes = await invokeWhoami()
       if (!whoamiRes.ok && isTransientWhoamiFailure(whoamiRes)) {
         await this.sleepFn(this.whoamiRetryDelayMs)
-        whoamiRes = await client.whoami()
+        whoamiRes = await invokeWhoami()
       }
       if (whoamiRes.ok) {
         this.lastWhoamiTransportFailureAt.delete(slotKey)
@@ -3050,7 +3096,11 @@ export class ChannelSessionCoordinator {
   async ensurePlatformWorkspaceReady(
     platform: PlatformId,
     workspaceDir?: string,
-    options: { autoBindIfSessionPresent?: boolean; accountId?: string } = {}
+    options: {
+      autoBindIfSessionPresent?: boolean
+      accountId?: string
+      internalRecoveryProbe?: boolean
+    } = {}
   ): Promise<EnsureLiepinWorkspaceResult> {
     if (platform === 'liepin') {
       return this.ensureLiepinWorkspaceReady(workspaceDir, options)
@@ -3077,8 +3127,11 @@ export class ChannelSessionCoordinator {
       }
     }
 
+    const doctorOpts = options.internalRecoveryProbe ? { internalRecoveryProbe: true } : undefined
     if (client?.doctor) {
-      doctorRes = await client.doctor(targetDir ?? undefined)
+      doctorRes = doctorOpts
+        ? await client.doctor(targetDir ?? undefined, doctorOpts)
+        : await client.doctor(targetDir ?? undefined)
       if (doctorRes.errorCode === 'CLI_NOT_FOUND' || doctorRes.errorCode === 'NODE_NOT_FOUND') {
         return {
           workspaceDir: targetDir,
@@ -3118,7 +3171,9 @@ export class ChannelSessionCoordinator {
           }
         }
         if (client.doctor) {
-          doctorRes = await client.doctor(targetDir ?? undefined)
+          doctorRes = doctorOpts
+            ? await client.doctor(targetDir ?? undefined, doctorOpts)
+            : await client.doctor(targetDir ?? undefined)
         }
       }
     }
@@ -3693,7 +3748,11 @@ export class ChannelSessionCoordinator {
    */
   async ensureLiepinWorkspaceReady(
     workspaceDir?: string,
-    options: { autoBindIfSessionPresent?: boolean; accountId?: string } = {}
+    options: {
+      autoBindIfSessionPresent?: boolean
+      accountId?: string
+      internalRecoveryProbe?: boolean
+    } = {}
   ): Promise<EnsureLiepinWorkspaceResult> {
     const { slotKey, slotId } = this.resolveSlotTarget('liepin', options.accountId)
     const targetDir = workspaceDir
@@ -3707,7 +3766,9 @@ export class ChannelSessionCoordinator {
     let doctorRes: CliExecutionResult<LiepinDoctorData> | null = null
 
     if (client?.doctor) {
-      doctorRes = await client.doctor(targetDir ?? undefined)
+      doctorRes = options.internalRecoveryProbe
+        ? await client.doctor(targetDir ?? undefined, { internalRecoveryProbe: true })
+        : await client.doctor(targetDir ?? undefined)
 
       if (doctorRes.errorCode === 'CLI_NOT_FOUND' || doctorRes.errorCode === 'NODE_NOT_FOUND') {
         return {
@@ -4114,16 +4175,27 @@ export class ChannelSessionCoordinator {
     this.assertNotLockedByAiSession(slotKey)
     const slotWorkspace = this.getSlotWorkspaceDir(slotKey)
 
+    const { accountId: stopAccountId, explicitSlotStateRoot } = this.getSlotStopOptions(slotKey)
+    const preSyncStopInspection = await inspectPlatformStopFile(
+      platform,
+      this.platformStateRoot,
+      stopAccountId,
+      explicitSlotStateRoot
+    ).catch(() => null)
+    const hadSessionExpiryStop = Boolean(preSyncStopInspection?.isSessionExpiryOnly)
+
     let wsReady: EnsureLiepinWorkspaceResult | null = null
     if (platform === 'liepin') {
       wsReady = await this.ensureLiepinWorkspaceReady(slotWorkspace ?? undefined, {
         autoBindIfSessionPresent: false,
-        accountId: slotId
+        accountId: slotId,
+        internalRecoveryProbe: true
       })
     } else {
       wsReady = await this.ensurePlatformWorkspaceReady(platform, slotWorkspace ?? undefined, {
         autoBindIfSessionPresent: false,
-        accountId: slotId
+        accountId: slotId,
+        internalRecoveryProbe: true
       })
     }
 
@@ -4141,9 +4213,6 @@ export class ChannelSessionCoordinator {
         protocolAllowed: false
       })
     }
-
-    // HR zero-terminal self-healing: only archives session-expiry-only stop files for THIS slot.
-    await this.autoArchiveSessionExpiryStopOnRelogin(slotKey).catch(() => undefined)
 
     if (wsReady?.errorCode) {
       const warning = await this.buildEnrichedWorkspaceWarning(
@@ -4172,7 +4241,9 @@ export class ChannelSessionCoordinator {
 
     // Post-sync read-only doctor check: strictly whitelist-clear ONLY stale `LIEPIN_LOGIN_REQUIRED`
     if (platform === 'liepin' && client.doctor) {
-      const postSyncDoctor = await client.doctor(slotWorkspace ?? undefined)
+      const postSyncDoctor = await client.doctor(slotWorkspace ?? undefined, {
+        internalRecoveryProbe: true
+      })
       const holdCheck = inspectDoctorHoldAndStop(postSyncDoctor.data)
       if (holdCheck.platformStopPresent) {
         return this.enterInterventionRequired(
@@ -4269,7 +4340,65 @@ export class ChannelSessionCoordinator {
       })
     }
 
-    const whoamiRes = await this.runCoalescedWhoamiProbe(slotKey, platform, client)
+    // Atomic serial recovery order:
+    // 1. One-way session snapshot sync already written above.
+    // 2. Run controlled internal whoami probe (never feeds external blockerWatcher) BEFORE archiving platform-stop.json.
+    // 3. Only if whoami succeeds do we archive the session-expiry stop file and notify recovery; if a legacy/BOSS CLI
+    //    refuses whoami purely due to the on-disk session-expiry stop file, temporarily stage it aside for the probe
+    //    and atomically restore it on disk if whoami still fails!
+    const recoveryProbeOptions: { internalRecoveryProbe: boolean; probeSessionStop?: boolean } = {
+      internalRecoveryProbe: true,
+      ...(platform === 'zhilian' && hadSessionExpiryStop ? { probeSessionStop: true } : {})
+    }
+    let whoamiRes = await this.runCoalescedWhoamiProbe(
+      slotKey,
+      platform,
+      client,
+      recoveryProbeOptions
+    )
+    const isStopBlockedWhoami =
+      !whoamiRes.ok &&
+      hadSessionExpiryStop &&
+      /PLATFORM_PAUSED|PLATFORM_STOPPED/i.test(
+        `${whoamiRes.errorCode ?? ''} ${whoamiRes.signal.code ?? ''}`
+      )
+    let stagedStopRestoredOnFailure = false
+    let stagedStopRawBytes: Buffer | null = null
+    let stagedStopFilePath: string | null = null
+    if (isStopBlockedWhoami && preSyncStopInspection?.filePath) {
+      try {
+        stagedStopRawBytes = await fs.readFile(preSyncStopInspection.filePath)
+        stagedStopFilePath = preSyncStopInspection.filePath
+        await fs.unlink(preSyncStopInspection.filePath)
+        whoamiRes = await this.runCoalescedWhoamiProbe(slotKey, platform, client, {
+          internalRecoveryProbe: true
+        })
+        if (!whoamiRes.ok) {
+          await fs.writeFile(preSyncStopInspection.filePath, stagedStopRawBytes, { mode: 0o600 })
+          stagedStopRestoredOnFailure = true
+        }
+      } catch {
+        // If staging failed, keep original whoamiRes untouched
+      }
+    }
+    if (whoamiRes.ok) {
+      if (stagedStopRawBytes && stagedStopFilePath && !stagedStopRestoredOnFailure) {
+        try {
+          await fs.writeFile(stagedStopFilePath, stagedStopRawBytes, { mode: 0o600 })
+          await this.autoArchiveSessionExpiryStopOnRelogin(slotKey).catch(() => undefined)
+        } catch {
+          // Non-fatal archive write failure after live verification
+        }
+      } else if (hadSessionExpiryStop) {
+        await this.autoArchiveSessionExpiryStopOnRelogin(slotKey).catch(() => undefined)
+      }
+      this.onPlatformRecovered?.({
+        platform,
+        accountId: slotId,
+        slotKey,
+        scope: 'session_stop'
+      })
+    }
     if (whoamiRes.signal.isRiskBlocked || whoamiRes.signal.isAuthLost) {
       return this.enterInterventionRequired(
         slotKey,
@@ -8118,6 +8247,8 @@ export class ChannelSessionCoordinator {
     const { platform, slotId, slotKey } = this.resolveSlotTarget(target)
     const prev = this.getStatus(slotKey)
     const slot = this.slots.get(slotKey)
+    const nextVersion = (this.slotStatusVersions.get(slotKey) ?? 0) + 1
+    this.slotStatusVersions.set(slotKey, nextVersion)
     const next: ChannelSessionStatus = {
       ...prev,
       ...patch,
@@ -8127,6 +8258,7 @@ export class ChannelSessionCoordinator {
       accountLabel: slot?.label ?? prev.accountLabel ?? (slotId === DEFAULT_ACCOUNT_SLOT_ID ? '主账号' : slotId),
       partition: slot?.partition ?? prev.partition ?? buildChannelSlotPartition(platform, slotId),
       isDefault: slot?.isDefault ?? prev.isDefault ?? slotId === DEFAULT_ACCOUNT_SLOT_ID,
+      statusVersion: nextVersion,
       updatedAt: new Date().toISOString()
     }
     this.statuses.set(slotKey, next)

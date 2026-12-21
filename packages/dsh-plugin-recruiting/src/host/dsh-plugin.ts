@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto'
 import fs from 'node:fs/promises'
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import { createRequire } from 'node:module'
@@ -14,6 +15,7 @@ import {
   GREETING_TOO_LONG_ERROR_CODE,
   validateChannelOutboundMessagePolicy
 } from '../shared/greeting-policy.js'
+import { evaluateBossPendingResumeAccept } from '../shared/boss-pending-resume-accept.js'
 import {
   DEFAULT_ACCOUNT_SLOT_ID,
   type ChannelClearDeadLockResult,
@@ -82,6 +84,7 @@ import {
   buildCommissionIsolationSystemPrompt,
   evaluateCrossDomainBotMessageGuard
 } from './services/commission-isolation.js'
+import { resolveRoleToolProfile } from './services/role-tool-profile.js'
 import { createPlatformProtocolClient } from './services/channel-coordinator.js'
 import {
   buildOutboundMessagePolicyBlockedCliResult,
@@ -373,7 +376,8 @@ export const RECRUITING_SCHEDULED_ROUND_SOP_V3 = [
   '1. **先清存量与跨岗附件**：每轮首步先调 `recruit_channel_inbox({ platform, mode: "reconcile" })` 清点全账号待收附件（含跨岗与 72h 兜底）及候选人回复，BOSS 遇降级或部分核验须先按 `recommendedHistoryChecks` 逐人调 `recruit_channel_history` 核查、绝不跳过直接打招呼；优先下载附件原件入校准台（BOSS 待接受先 `accept_attachment` 再 `download`），只读 `history` 绝不提前清红点；',
   '2. **站内沟通补证必带原话落盘**：在站内沟通或读取聊天记录中确认到简历未体现的关键实操经历、核心技能/设备工艺、资格证书（如叉车证）、期望薪资、到岗时间、意向城市或在职状态时，调 `recruit_round_save_review` 同步写入 `communicationConfirmations`（必填 `topic`/`label`/`conclusion`/`candidateQuote` 候选人原话摘录，严禁脑补、严禁写手机号/邮箱/微信/身份证）与 `handoffProfile`，推知遇时自动随 `profile + reason` 呈现给面试官；',
   '3. **BOSS 搜索畅聊卡真实查余量 + 零空转请示**：BOSS 搜索池未授权时绝不空翻，调 `recruit_channel_quota({ platform: "boss" })` 查真实 `search-chat` 余量——`0` 张直接走免费推荐池，`>0` 张一次性报出真实余量请示 HR 对话同意（严禁提不存在的「BOSS 页签预算开关」），由 `@zp` 获批后一键解锁不限单轮上限；',
-  '4. **跨岗积压主动诉说 & 停招老岗一次性归档**：收到 `crossJobBacklogNotice` / `crossJobBacklogNotices`（含定时进展汇报调用 `recruit_local_ledger_summary`）时，在汇报末尾用 1–2 行业务人话主动告知其他在招岗真实积压，并对未询问过的已下线停招老岗一次性问 HR 是否归档静音。'
+  '4. **跨岗积压主动诉说 & 停招老岗一次性归档**：收到 `crossJobBacklogNotice` / `crossJobBacklogNotices`（含定时进展汇报调用 `recruit_local_ledger_summary`）时，在汇报末尾用 1–2 行业务人话主动告知其他在招岗真实积压，并对未询问过的已下线停招老岗一次性问 HR 是否归档静音；',
+  '5. **定时轮简报与工单汇报通道分离**：普通定时寻聘轮（非工单会话）完成后直接在本回合输出精简中文业务简报即可结束，**严禁调用省略 `to` 或携带 `status` 的 `bot_send_message`**；仅当遇到真实阻断卡点（风控验证/登录失效/残留写锁/配额耗尽）确需通知总控介入时，才显式传 `to: "zp"` 且省略 `status` 上报。'
 ].join('\n')
 
 export const RECRUITING_CALIBRATION_TRUTH_SECTION_NAME = 'recruiting:calibration-truth' as const
@@ -590,7 +594,7 @@ export function buildRecruitingSystemPrompt(
   const antiRiskLine =
     '10. 仿人类单账号单线串行寻聘防风控与禁发岗铁律（代码级与手册双硬约束）：(a) 同一账号单线串行（严禁并发，但同轮可串行推进多岗位）、同平台不同账号完全独立可并行：同一个招聘账号（`platform:accountId`）任意时刻仅允许 1 个请求/动作在途（严禁对同一账号并行调用多个工具、严禁同时跑搜索+聊天或多岗并发，严禁使用 `&`/`xargs -P`/`parallel`/后台进程并发跑同一账号 CLI），但**同一轮任务内同一个账号完全可以按顺序串行推进多个不同岗位**（如依次推进 A 岗 → B 岗 → C 岗，或串行衔接收件跟进与多岗寻聘）；而同一平台的不同账号拥有完全独立的会话/锁/工作区，互不阻塞且可并行调度；(b) 在线简历读取无固定份数人为上限，受限维度是打招呼/触达次数、平台真实额度与仿人类请求节拍：防风控依靠单账号严格串行、仿人类分层节拍（BOSS 8~15s；智联分层降速读 6~15s / 写 15~30s + 每 6~8 次拟人休息 90~180s + 日打招呼安全上限 35 次 + 取消打招呼自动导出 PDF + 持久化按需导出 15 次/日 + 解封后 48~72h 低频冷却；猎聘 20~45s+拟人休息；51job 15~30s+拟人休息）与合理的单轮打招呼/触达批次控制，绝不人为限制单轮在线简历读取次数；面对多岗位或高配额需求，可在同账号内按顺序串行推进多个岗位并按安全预算逐轮拆分，每轮完成后先向 HR 汇报再推进下一轮；(c) 全面禁止四平台岗位写操作（e1992）：严禁 AI Bot 在猎聘、BOSS直聘、智联招聘、前程无忧执行任何岗位创建/建草稿、发布、上线、下架、修改、复制、重开或删除操作（仅允许只读查岗），若用户提出发岗/改岗/上下架请求必须明确拒绝并引导用户自行在对应招聘平台或左侧内嵌平台页签手动操作；(d) 触发任何风控/安全验证（`ACCOUNT_ON_HOLD` / `*_RISK_BLOCKED` / `*_PLATFORM_PAUSED` / `PLATFORM_STOPPED` / `MULTI_DEVICE_COLLISION_SUSPECTED` / `ZHILIAN_ERROR_CIRCUIT_OPEN`）立即 0 重试硬停或尊重冷却窗口（不影响同平台其他正常账号），严禁尝试任何 `clear-hold` / `clear-stop` / 删改 `platform-stop.json`、`account-sessions/*.state.json`、`last-request.json` 或操作 SQLite `holds` 等自解绕过命令，严禁写 bash `sleep` / `for` 循环脚本绕过原生工具节拍器；(e) 死进程残留写锁受控离线清锁（仅限 `@zp` 本人，四重代码硬门禁）：0 字节/死进程只读对账锁与零副作用预提交/标已读锁会由宿主机静默自愈不弹窗打扰 HR；遇真实外发中断的 `WRITE_LOCK_PRESENT` / `UNRESOLVED_REQUESTS`（非风控锁）时，向 HR 汇报清晰说明「如果确认不要重发，你可以直接回我「清掉」，我就能帮你按不重发归档清锁」；当 HR 在主对话直接明确回复清锁/恢复指令（如「清掉」「去清除锁」「恢复」「按不重发归档」）后，严禁层层反问盘查，由 `@zp` 直接一次调用 `recruit_channel_clear_dead_lock({ platform, account?, confirmedByUser: true, reason })` 一次性彻底扫清该槽位全部死锁、未决意图与 SQLite `actions` 未决行，并用 2~3 行纯中文业务人话汇报恢复结果（不派工单给子专员、0 网络不重发、绝不碰风控锁或活跃进程锁、定时轮/自动唤醒硬禁）。'
   const specialistBlockerLine =
-    '11. 子专员卡点即时上报铁律（绝不静默停摆、绝不只吐普通文本、绝不把回执标成 blocked）：各平台子专员（`@boss` / `@zhilian` / `@liepin` / `@job51` / `@beisen`）在工单会话中执行任务时，凡遇任何真实业务卡点（安全验证墙/滑块/验证码/限流/暂停锁、登录态失效/残留写锁 `account.lock`/未决写操作/额度耗尽/工具报错/网络失败、或需用户拍板的多账号歧义/重名面试官/缺附件原件是否先推/北森 HITL-2 确认），一律立即 0 重试停手并第一时间调用 `bot_send_message`（省略 `to`，必传 `status: "blocked"` 或 `status: "question"`）向 `@zp` 汇报（3 要素：哪平台哪账号卡在哪 / 已完成进度保底 / 需要 HR 做什么）；工单会话纯文本任何人都看不到，严禁只输出纯文本结束回合！**【严格区分 `blocked` 与 `done`】**：`status: "blocked"` 仅用于真实业务任务本身被未解决卡点阻断且确需 HR 介入；若收到总控的「继续等待/维持暂停/已知悉/批复确认」类通知且无新卡点，必须使用 `status: "done"` 正常结单退出，严禁以 `status: "blocked"` 结单制造任务页红色「失败」假警报！'
+    '11. 子专员卡点即时上报铁律与定时简报通道分离（绝不静默停摆、绝不只吐普通文本、绝不把回执标成 blocked）：各平台子专员（`@boss` / `@zhilian` / `@liepin` / `@job51` / `@beisen`）在**工单会话**中执行任务时，凡遇任何真实业务卡点（安全验证墙/滑块/验证码/限流/暂停锁、登录态失效/残留写锁 `account.lock`/未决写操作/额度耗尽/工具报错/网络失败、或需用户拍板的多账号歧义/重名面试官/缺附件原件是否先推/北森 HITL-2 确认），一律立即 0 重试停手并第一时间调用 `bot_send_message`（省略 `to`，必传 `status: "blocked"` 或 `status: "question"`）向 `@zp` 汇报（3 要素：哪平台哪账号卡在哪 / 已完成进度保底 / 需要 HR 做什么）；工单会话纯文本任何人都看不到，严禁只输出纯文本结束回合！而在**普通定时寻聘轮/独立非工单会话**中，常规完成简报请直接输出正文结束回合（严禁调用无 `to` 或带 `status` 的 `bot_send_message`），仅遇真实阻断卡点需通知总控时才显式传 `to: "zp"` 且省略 `status`。**【严格区分 `blocked` 与 `done`】**：`status: "blocked"` 仅用于真实业务任务本身被未解决卡点阻断且确需 HR 介入；若收到总控的「继续等待/维持暂停/已知悉/批复确认」类通知且无新卡点，必须使用 `status: "done"` 正常结单退出，严禁以 `status: "blocked"` 结单制造任务页红色「失败」假警报！'
   const northStarCalibrationLine =
     '12. 审阅台准入、冷投递必评与定稿自动推知遇铁律（北极星极简闭环）：(a) **合适即打招呼再入审阅台，不打招呼的不进（主动寻聘推荐/搜索池）**：读完整在线简历（静默归档）→ 对照岗位 JD 初筛 → 合适则当场调用 `recruit_channel_greet(execute: true)` 打招呼并通过 `recruit_round_save_review` 保存 AI 评语自动进入前台审阅台；不合适则不打招呼、不进前台审阅台。新岗首次未定稿（`calibrationStatus !== "calibrated"`）时，仅提醒 HR 控制**首轮小批量（如先打 5~10 个招呼）**真刀真枪进审阅台校准 JD，严禁提供「只抓不打招呼堆满审阅台」的口子；(b) **主动沟通/冷投递 IM 附件必须全量评分入校准台**：所有主动沟通/冷投递发来附件原件的候选人，下载后 100% 自动入前台审阅台；若 `recruit_channel_download` 返回 `autoPushResult.skippedReason === "UNRATED_INBOUND_NEEDS_AI_SCREEN"`，必须调用 `recruit_calibration_get` 研读附件正文并对照岗位 JD 评分，调用 `recruit_round_save_review` 落盘（**无论高分低分都必须写入校准台留痕**；若该岗位已定稿并开启自动推知遇，判 `recommend` 时宿主机将自动发起知遇业务筛选，低分/`reject` 则留在审阅台供 HR 审阅，不打扰业务面试官）；(c) **定稿岗位宿主机自动推知遇防重推铁律**：当 `recruit_channel_download` / `recruit_round_save_review` / `recruit_channel_greet` 返回 `autoPushResult.doNotCallZhiyuPushAgain === true`（如 `status: "succeeded"`）时，**严禁再重复调用 `recruit_zhiyu_push`**，直接用极简 HR 人话汇报宿主机已自动发起知遇筛选（附面试官姓名与批次链接）；若返回 `status: "failed"`，清晰汇报失败原因并指引 HR 在校准台一键重试；(d) **审阅台简历深度分析/对比/出面试题（纯只读分析无需等待方案 B 二次确认）**：直接调用零网络只读工具 `recruit_calibration_list` + `recruit_calibration_get`（支持单人 `uid` 或最多 5 人 `uids`，自动返回完整在线简历全文、结构化分段、已核验 PDF/DOCX 附件正文与 AI/HR 评语）；(e) **校准台对外跟进方案 B 保守确认**：仅当 HR 要求对审阅台候选人执行外发平台写操作（如打招呼/索要附件简历/发消息）时，先调 `recruit_calibration_list` 查清原归属账号槽位、原件态与会话态，**先列简洁确认清单等 HR 明确回复「确认」后**再按原 `accountId` 槽位串行执行 `execute: true`！外部钉钉用人部门会话（`[DINGTALK_HM_SESSION]`）与销售提成 Bot（`@xs`）严禁调用 `recruit_calibration_list` / `recruit_calibration_get`。'
   const sections = [
@@ -785,6 +789,49 @@ export function evaluateSpecialistReceiptBlockedGuard(
       code: 'SPECIALIST_RECEIPT_MUST_USE_DONE',
       reason:
         '严禁将纯「收到批复/已知悉/维持暂停」类回执消息标为 status: "blocked"（会在任务页制造红色「失败」假警报）。请立即改用 status: "done" 正常结单，仅当真实业务任务被新的未决卡点阻断且确需 HR 介入时才使用 status: "blocked"。'
+    }
+  }
+  return { allowed: true }
+}
+
+/**
+ * Separates non-ticket scheduled round briefings from ticket `bot_send_message` reports.
+ * In non-ticket sessions, DSH native `bot_send_message` rejects omitted `to` and rejects `status`;
+ * intercepting cleanly prevents repeated native rejections while NEVER auto-rerouting ambiguous
+ * recipients and ALWAYS allowing explicit `to: "zp"` (without `status`) real blocker reports.
+ */
+export function evaluateScheduledBriefingMessageGuard(
+  toolName: string,
+  args: Record<string, unknown> | undefined,
+  options: {
+    isDispatcherSession: boolean
+    isTicketSession: boolean
+  }
+): { allowed: true } | { allowed: false; code: string; reason: string } {
+  if (
+    toolName !== 'bot_send_message' ||
+    !args ||
+    options.isDispatcherSession ||
+    options.isTicketSession
+  ) {
+    return { allowed: true }
+  }
+  const to = typeof args.to === 'string' ? args.to.trim() : ''
+  const status = typeof args.status === 'string' ? args.status.trim().toLowerCase() : ''
+  if (!to) {
+    return {
+      allowed: false,
+      code: 'NON_TICKET_BRIEFING_DIRECT_OUTPUT',
+      reason:
+        '当前为非工单会话（普通定时寻聘轮/独立对话），常规完成简报请直接输出精简中文正文结束回合，无需调用 bot_send_message；仅当遇到真实阻断卡点确需上报总控时，才显式传入 to: "zp" 并省略 status。'
+    }
+  }
+  if (status) {
+    return {
+      allowed: false,
+      code: 'NON_TICKET_STATUS_FIELD_FORBIDDEN',
+      reason:
+        '当前为非工单会话，bot_send_message 不支持 status 字段；普通定时轮简报请直接输出正文结束，若需向 @zp 上报真实阻断卡点请传 to: "zp" 并省略 status 字段。'
     }
   }
   return { allowed: true }
@@ -1117,7 +1164,21 @@ export const JOB_PROMPT_GET_OUTPUT_SCHEMA: DshValueSchemaSpec = {
       required: true,
       items: JOB_PROMPT_RECORD_SCHEMA
     },
-    count: { type: 'integer', required: true }
+    count: { type: 'integer', required: true },
+    totalConfiguredCount: { type: 'integer' },
+    availableJobs: {
+      type: 'array',
+      items: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          jobId: { type: 'string', required: true },
+          jobTitle: { type: 'string', required: true },
+          platform: { type: 'string', required: true },
+          accountId: { type: 'string' }
+        }
+      }
+    }
   }
 }
 
@@ -1587,6 +1648,9 @@ export const CALIBRATION_GET_OUTPUT_SCHEMA: DshValueSchemaSpec = {
     returnedCount: { type: 'integer' },
     missingUids: { type: 'array', items: { type: 'string' } },
     items: { type: 'json' },
+    uid: { type: 'string' },
+    platform: { type: 'string' },
+    candidateName: { type: 'string' },
     candidate: { type: 'json' },
     resumeText: { type: 'string' },
     resumeTruncated: { type: 'boolean' },
@@ -1741,7 +1805,20 @@ function formatLosslessJobPromptGetResult(res: JobPromptGetToolResult): DshJsonV
     hasPrompt: Boolean(res.hasPrompt),
     matched: res.matched ? mapRecord(res.matched) : null,
     items: res.items.map(mapRecord),
-    count: Math.trunc(res.count)
+    count: Math.trunc(res.count),
+    ...(typeof res.totalConfiguredCount === 'number' && Number.isFinite(res.totalConfiguredCount)
+      ? { totalConfiguredCount: Math.trunc(res.totalConfiguredCount) }
+      : {}),
+    ...(Array.isArray(res.availableJobs)
+      ? {
+          availableJobs: res.availableJobs.map((j) => ({
+            jobId: String(j.jobId ?? ''),
+            jobTitle: String(j.jobTitle ?? ''),
+            platform: String(j.platform ?? 'all'),
+            ...(j.accountId ? { accountId: String(j.accountId) } : {})
+          }))
+        }
+      : {})
   }
 }
 
@@ -2484,9 +2561,21 @@ export function projectRecruitingHistoryOutput(
   if (!rawMessages) return value
 
   const platform = readStr(dataObj, ['platform']) ?? readStr(args, ['platform']) ?? 'liepin'
+  const bossPendingEval =
+    platform === 'boss'
+      ? evaluateBossPendingResumeAccept(rawMessages, {
+          candidateUid: readStr(dataObj, ['uid']) ?? readStr(args, ['uid']),
+          historyComplete:
+            dataObj.complete === false || dataObj.partial === true || dataObj.truncated === true
+              ? false
+              : true,
+          rawPayload: dataObj
+        })
+      : null
   const compactMessages: DshJsonValue[] = []
 
-  for (const rawMsg of rawMessages) {
+  for (let msgIdx = 0; msgIdx < rawMessages.length; msgIdx += 1) {
+    const rawMsg = rawMessages[msgIdx]
     if (!rawMsg || typeof rawMsg !== 'object' || Array.isArray(rawMsg)) continue
     const rec = rawMsg as Record<string, unknown>
     const time = readStr(rec, ['time', 'sendTime', 'createTime', 'timestamp', 'sentAt'])
@@ -2528,12 +2617,14 @@ export function projectRecruitingHistoryOutput(
       readStr(rec, ['cardSummary', 'cardTitle', 'title']) ??
       dialogText ??
       readStr(hyperLinkObj, ['title', 'text'])
-    const pendingResumeAccept = Boolean(
-      rec.pendingResumeAccept === true ||
-        (dialogObj &&
-          (Number(dialogObj.type) === 1 ||
-            /附件简历|发送.*简历|是否同意|接受简历/.test(dialogText ?? '')))
-    )
+    const pendingResumeAccept =
+      platform === 'boss'
+        ? Boolean(
+            bossPendingEval?.status === 'valid' &&
+              (bossPendingEval.matchedMessageIndex === null ||
+                bossPendingEval.matchedMessageIndex === msgIdx)
+          )
+        : rec.pendingResumeAccept === true
     const attObj =
       rec.attachment && typeof rec.attachment === 'object' && !Array.isArray(rec.attachment)
         ? (rec.attachment as Record<string, unknown>)
@@ -2567,7 +2658,24 @@ export function projectRecruitingHistoryOutput(
   const compactData: Record<string, DshJsonValue> = {
     platform,
     count: compactMessages.length,
-    messages: compactMessages
+    messages: compactMessages,
+    ...(bossPendingEval
+      ? {
+          pendingResumeAcceptState: {
+            status: bossPendingEval.status,
+            reason: bossPendingEval.reason,
+            ...(bossPendingEval.nonResumeExchangeKind
+              ? { nonResumeExchangeKind: bossPendingEval.nonResumeExchangeKind }
+              : {}),
+            ...(bossPendingEval.offer
+              ? {
+                  resumeId: bossPendingEval.offer.resumeId,
+                  aid: bossPendingEval.offer.aid
+                }
+              : {})
+          }
+        }
+      : {})
   }
   for (const metaKey of ['uid', 'candidateRef', 'sessionId', 'hasMore', 'nextEndTime', 'autoMarkRead']) {
     if (dataObj[metaKey] !== undefined) {
@@ -4523,6 +4631,29 @@ export function projectRecruitingSourcingOutput(
     if (typeof dataObj.inboxGuardWarning === 'string' && dataObj.inboxGuardWarning.trim()) {
       projectedData.inboxGuardWarning = dataObj.inboxGuardWarning.trim()
     }
+    for (const ledgerKey of [
+      'compactProjected',
+      'totalReturned',
+      'freshCount',
+      'visibleCount',
+      'unshownFreshCount',
+      'inlineCount',
+      'inlineTruncatedCount',
+      'pendingEvaluationSummary',
+      'alreadyHandledCount',
+      'alreadyGreetedCount',
+      'alreadyArchivedCount',
+      'hardExhausted',
+      'roundProgress',
+      'progressBanner',
+      'sourcingProgress',
+      'sortMode',
+      'complementarySort'
+    ] as const) {
+      if (dataObj[ledgerKey] !== undefined && projectedData[ledgerKey] === undefined) {
+        projectedData[ledgerKey] = toLosslessJson(dataObj[ledgerKey])
+      }
+    }
 
     const effectivePlatform =
       typeof projectedData.platform === 'string' ? projectedData.platform : fallbackPlatform
@@ -4531,6 +4662,20 @@ export function projectRecruitingSourcingOutput(
     )
     projectedData.count = items.length
     projectedData.items = items
+    // Never duplicate `freshCards` alongside `items` on LLM wire when compactProjected is active;
+    // keep exact triple-ledger conservation: freshCount === visibleCount + unshownFreshCount.
+    if (dataObj.compactProjected === true) {
+      const preservedFreshCount =
+        typeof dataObj.freshCount === 'number' && Number.isFinite(dataObj.freshCount)
+          ? Math.max(items.length, Math.trunc(dataObj.freshCount))
+          : items.length
+      projectedData.freshCount = preservedFreshCount
+      projectedData.visibleCount = items.length
+      projectedData.unshownFreshCount = Math.max(0, preservedFreshCount - items.length)
+      projectedData.inlineCount = items.length
+      projectedData.inlineTruncatedCount = Math.max(0, preservedFreshCount - items.length)
+      delete projectedData.freshCards
+    }
     return buildCompactOuterEnvelope(obj, projectedData)
   }
 
@@ -4567,8 +4712,74 @@ export function projectRecruitingSourcingOutput(
  */
 export function buildRecruitingDshToolSpecs(
   host: RecruitingHostPlugin,
-  ToolArgsErrorCtor: DshToolsModuleLike['ToolArgsError']
+  ToolArgsErrorCtor: DshToolsModuleLike['ToolArgsError'],
+  specOptions?: {
+    sessionJobPromptDigestCache?: Map<string, string>
+  }
 ): DshDefineToolOptions[] {
+  const sessionJobPromptDigestCache =
+    specOptions?.sessionJobPromptDigestCache ?? new Map<string, string>()
+
+  const dedupeSessionJobPromptOnSourcingResult = (
+    sessionId: string | null,
+    formatted: DshJsonValue
+  ): DshJsonValue => {
+    if (!sessionId) return formatted
+    const rootObj = asObj(formatted)
+    if (!rootObj || rootObj.ok === false) return formatted
+    const dataObj = asObj(rootObj.data)
+    if (!dataObj) return formatted
+    const jp = asObj(dataObj.jobPrompt)
+    if (!jp || jp.hasPrompt !== true || typeof jp.prompt !== 'string' || !jp.prompt.trim()) {
+      return formatted
+    }
+    const plat = typeof dataObj.platform === 'string' ? dataObj.platform.trim() : 'all'
+    const jobKey = String(jp.jobKey ?? jp.jobId ?? dataObj.jobId ?? dataObj.jobNumber ?? '').trim()
+    if (!jobKey) return formatted
+    const ver =
+      typeof jp.version === 'number' && Number.isFinite(jp.version)
+        ? String(Math.trunc(jp.version))
+        : '0'
+    const digest = createHash('sha256')
+      .update(
+        JSON.stringify([
+          ver,
+          jp.calibrationStatus ?? '',
+          jp.prompt,
+          jp.platformKeywords ?? null,
+          jp.zhilianSearchKeywords ?? null
+        ])
+      )
+      .digest('hex')
+      .slice(0, 12)
+    const cacheKey = `${sessionId}::${plat}::${jobKey}`
+    const prevDigest = sessionJobPromptDigestCache.get(cacheKey)
+    if (prevDigest === digest) {
+      const compactJobPrompt: Record<string, DshJsonValue> = {
+        hasPrompt: true,
+        jobKey,
+        ...(jp.jobId !== undefined ? { jobId: jp.jobId as DshJsonValue } : {}),
+        ...(jp.jobTitle !== undefined ? { jobTitle: jp.jobTitle as DshJsonValue } : {}),
+        ...(jp.version !== undefined ? { version: jp.version as DshJsonValue } : {}),
+        ...(jp.calibrationStatus !== undefined
+          ? { calibrationStatus: jp.calibrationStatus as DshJsonValue }
+          : {}),
+        promptDigest: digest,
+        unchanged: true,
+        promptOmittedReason: 'already_sent_in_session'
+      }
+      return {
+        ...rootObj,
+        data: {
+          ...dataObj,
+          jobPrompt: compactJobPrompt
+        }
+      }
+    }
+    sessionJobPromptDigestCache.set(cacheKey, digest)
+    return formatted
+  }
+
   const renderJsonText = (_args: Record<string, unknown>, value: DshJsonValue): DshContentBlock[] => [
     {
       type: 'text',
@@ -4768,6 +4979,27 @@ export function buildRecruitingDshToolSpecs(
           `【翻页游标进度】累计已翻 ${pagesScanned} 页（累计见 ${totalItemsSeen} 人），hasMore=${String(hasMore)}；若本页初筛后合适人选不足，可直接传 resume: true 逐页续翻下一页。`
         )
       }
+      const unshownFreshCount =
+        typeof dataObj.unshownFreshCount === 'number' && Number.isFinite(dataObj.unshownFreshCount)
+          ? Math.max(0, Math.trunc(dataObj.unshownFreshCount))
+          : 0
+      if (unshownFreshCount > 0) {
+        const totalRet =
+          typeof dataObj.totalReturned === 'number' && Number.isFinite(dataObj.totalReturned)
+            ? Math.trunc(dataObj.totalReturned)
+            : (itemsArr?.length ?? 0) + unshownFreshCount
+        const freshCnt =
+          typeof dataObj.freshCount === 'number' && Number.isFinite(dataObj.freshCount)
+            ? Math.trunc(dataObj.freshCount)
+            : (itemsArr?.length ?? 0) + unshownFreshCount
+        const visCnt =
+          typeof dataObj.visibleCount === 'number' && Number.isFinite(dataObj.visibleCount)
+            ? Math.trunc(dataObj.visibleCount)
+            : (itemsArr?.length ?? 0)
+        blocks.push(
+          `【本页三账核对】取回 ${totalRet} 人 / 净新增 ${freshCnt} 人 / 当前展示 ${visCnt} 人 / 待评估未展示新卡 ${unshownFreshCount} 人（摘要见 data.pendingEvaluationSummary，严禁误判本页只有 ${visCnt} 位新候选人）。`
+        )
+      }
       if (typeof dataObj.searchTip === 'string' && dataObj.searchTip.trim()) {
         blocks.push(`【搜索优化提示】${dataObj.searchTip.trim()}`)
       }
@@ -4778,22 +5010,23 @@ export function buildRecruitingDshToolSpecs(
     }
 
     if (jp) {
-      if (jp.hasPrompt && typeof jp.prompt === 'string' && jp.prompt.trim().length > 0) {
-        const title = jp.jobTitle ? String(jp.jobTitle) : String(jp.jobId ?? '')
-        const verPart =
-          typeof jp.version === 'number' && Number.isFinite(jp.version)
-            ? ` · v${Math.trunc(jp.version)}`
-            : ''
-        const statusPart =
-          typeof jp.calibrationStatus === 'string' && jp.calibrationStatus.trim()
-            ? ` · ${calibrationStatusCn(jp.calibrationStatus)}`
-            : ''
+      const title = jp.jobTitle ? String(jp.jobTitle) : String(jp.jobId ?? '')
+      const verPart =
+        typeof jp.version === 'number' && Number.isFinite(jp.version)
+          ? ` · v${Math.trunc(jp.version)}`
+          : ''
+      const statusPart =
+        typeof jp.calibrationStatus === 'string' && jp.calibrationStatus.trim()
+          ? ` · ${calibrationStatusCn(jp.calibrationStatus)}`
+          : ''
+      if (jp.unchanged === true) {
         blocks.push(
-          [
-            `【当前岗位提示词 · ${title}${verPart}${statusPart}】`,
-            jp.prompt,
-            '（请在本次寻人与初筛中优先遵循上述岗位提示词，同时严守不编造证据、不静默推知遇、不反向写 Cookie 红线。）'
-          ].join('\n')
+          `【当前岗位提示词 · ${title}${verPart}${statusPart}】本会话已下发完整岗位要求（unchanged=true），请继续沿用。`
+        )
+      } else if (jp.hasPrompt && typeof jp.prompt === 'string' && jp.prompt.trim().length > 0) {
+        // Never duplicate full `jp.prompt` in both prose banner and JSON wire payload!
+        blocks.push(
+          `【当前岗位提示词 · ${title}${verPart}${statusPart}】（完整岗位要求见下方 JSON 的 data.jobPrompt.prompt，请优先遵循并严守不编造证据、不静默推知遇、不反向写 Cookie 红线。）`
         )
       } else {
         blocks.push(
@@ -4873,6 +5106,40 @@ export function buildRecruitingDshToolSpecs(
       (typeof dataObj.text === 'string' && dataObj.text.trim()) ||
       null
 
+    const isEmptyOrIncompleteBody =
+      dataObj.ok === false ||
+      Boolean(dataObj.decryptError) ||
+      (args.execute !== false && !fullText && !archivedObj)
+    if (isEmptyOrIncompleteBody) {
+      const tokenResObj = asObj(dataObj.tokenResolution)
+      const diagErrorCode = String(
+        obj.errorCode ?? dataObj.errorCode ?? (dataObj.decryptError ? 'RESUME_DECRYPT_FAILED' : 'RESUME_BODY_EMPTY')
+      )
+      const failLines = [
+        `【在线简历读取未获取正文（严禁按成功研判） · platform=${platform}${candidateName ? ` · ${candidateName}` : ''}】`,
+        `标识：uid=${uid ?? '-'} | candidateRef=${candidateRef ?? '-'}${encryptGeekId ? ` | encryptGeekId=${encryptGeekId}` : ''}${resumeId ? ` | resumeId=${resumeId}` : ''}`,
+        `诊断：errorCode=${diagErrorCode}${dataObj.decryptError ? ` | decryptError=${String(dataObj.decryptError)}` : ''}${tokenResObj ? ` | tokenResolution=${String(tokenResObj.source ?? '')}` : ''}`,
+        '硬约束：未取得有效在线简历正文，严禁基于空正文或推测对候选人下结论，更严禁将无证据推测写入经验记忆；请核对候选人最新 uid/securityId/resumeNumber 或重新翻页刷新上下文后重试。'
+      ]
+      const failData: Record<string, unknown> = {
+        platform,
+        uid,
+        candidateRef,
+        resumeId,
+        emptyResumeBody: true,
+        errorCode: diagErrorCode,
+        ...(dataObj.decryptError ? { decryptError: dataObj.decryptError } : {}),
+        ...(tokenResObj ? { tokenResolution: tokenResObj } : {}),
+        ...(dataObj.status ? { status: dataObj.status } : {})
+      }
+      return [
+        {
+          type: 'text',
+          text: `${failLines.join('\n')}\n\n${JSON.stringify({ ok: false, exitCode: obj.exitCode, category: 'business_error', errorCode: diagErrorCode, data: failData }, null, 2)}`
+        }
+      ]
+    }
+
     const headerLines = [
       `【在线简历已读取 · platform=${platform}${candidateName ? ` · ${candidateName}` : ''}】`,
       `标识：uid=${uid ?? '-'} | candidateRef=${candidateRef ?? '-'}${encryptGeekId ? ` | encryptGeekId=${encryptGeekId}` : ''}${resumeId ? ` | resumeId=${resumeId}` : ''}`,
@@ -4931,11 +5198,29 @@ export function buildRecruitingDshToolSpecs(
   ): Promise<DshJsonValue> => {
     exec.signal.throwIfAborted()
     const execSessionId = extractSessionIdFromExec(exec)
+    const activeDelivery = host.roundProgressTracker.getActiveDeliveryForSession(
+      execSessionId ?? '__default__'
+    )
     const result = (await host.toolRegistry.invokeTool(toolName, rawArgs, {
       ...(execSessionId ? { sessionId: execSessionId } : {}),
+      ...(activeDelivery
+        ? {
+            deliveryId: activeDelivery.deliveryId,
+            deliveryStartedAtMs: activeDelivery.startedAtMs
+          }
+        : {}),
       signal: exec.signal
     })) as CliExecutionResult<unknown>
-    return formatLosslessCliResult(result)
+    const formatted = formatLosslessCliResult(result)
+    if (
+      toolName === 'recruit_channel_recommend' ||
+      toolName === 'recruit_channel_search' ||
+      toolName === 'recruit_liepin_recommend' ||
+      toolName === 'recruit_liepin_search'
+    ) {
+      return dedupeSessionJobPromptOnSourcingResult(execSessionId, formatted)
+    }
+    return formatted
   }
 
   const ACCOUNT_PARAM_SPEC: DshParameterPropertySpec = {
@@ -5594,11 +5879,20 @@ export function buildRecruitingDshToolSpecs(
           throw new ToolArgsErrorCtor(parsed.error.issues.map((i) => `${i.path.join('.')}: ${i.message}`))
         }
         const execSessionId = extractSessionIdFromExec(exec)
+        const activeDelivery = host.roundProgressTracker.getActiveDeliveryForSession(
+          execSessionId ?? '__default__'
+        )
         const saved = (await host.toolRegistry.invokeTool(
           'recruit_round_save_review',
           parsed.data as Record<string, unknown>,
           {
             ...(execSessionId ? { sessionId: execSessionId } : {}),
+            ...(activeDelivery
+              ? {
+                  deliveryId: activeDelivery.deliveryId,
+                  deliveryStartedAtMs: activeDelivery.startedAtMs
+                }
+              : {}),
             signal: exec.signal
           }
         )) as SaveReviewToolResult
@@ -5632,6 +5926,10 @@ export function buildRecruitingDshToolSpecs(
         jobTitle: {
           type: 'string',
           description: '可选：岗位名称（当未命中 jobId 或仅按岗位名配置时回退匹配）。'
+        },
+        includeAll: {
+          type: 'boolean',
+          description: '可选：传 jobId/jobTitle 单岗查询时默认仅返回命中岗位（不附带全量列表）；仅显式传 true 时附带全量配置。'
         }
       },
       output: {
@@ -5678,14 +5976,22 @@ export function buildRecruitingDshToolSpecs(
           }
 
           const lines: string[] = []
+          const availableJobs = Array.isArray(obj.availableJobs)
+            ? (obj.availableJobs as Array<Record<string, unknown>>)
+            : []
           if (matched) {
             const idPart = matched.jobId ? ` (jobId: ${String(matched.jobId)})` : ''
             lines.push(
-              `【命中岗位提示词 · ${String(matched.jobTitle ?? '')}${idPart}${formatMetaSuffix(matched)}】`
+              `【命中岗位提示词 · ${String(matched.jobTitle ?? '')}${idPart}${formatMetaSuffix(matched)}】（完整内容见下方 JSON）`
             )
             const kwLine = formatRecordKeywordsLine(matched)
             if (kwLine) lines.push(kwLine)
-            lines.push(String(matched.prompt ?? ''))
+          } else if (availableJobs.length > 0 && !obj.hasPrompt) {
+            lines.push('当前查询岗位尚未配置「岗位提示词」，已配置的其他岗位索引如下：')
+            for (const item of availableJobs) {
+              const idPart = item.jobId ? ` (jobId: ${String(item.jobId)})` : ''
+              lines.push(`- ${String(item.jobTitle ?? '')}${idPart}`)
+            }
           } else if (items.length > 0 && !obj.hasPrompt) {
             lines.push('当前查询岗位尚未配置「岗位提示词」，已配置的其他岗位提示词如下：')
             for (const item of items) {
@@ -5693,12 +5999,12 @@ export function buildRecruitingDshToolSpecs(
               lines.push(`- ${String(item.jobTitle ?? '')}${idPart}${formatMetaSuffix(item)}`)
             }
           } else if (items.length > 0) {
-            lines.push(`【已配置岗位提示词（共 ${items.length} 个岗位）】`)
+            lines.push(`【已配置岗位提示词（共 ${items.length} 个岗位，详见下方 JSON）】`)
             for (const item of items) {
               const idPart = item.jobId ? ` (jobId: ${String(item.jobId)})` : ''
               const kwLine = formatRecordKeywordsLine(item)
               lines.push(
-                `- ${String(item.jobTitle ?? '')}${idPart}${formatMetaSuffix(item)}：\n${kwLine ? `${kwLine}\n` : ''}${String(item.prompt ?? '')}`
+                `- ${String(item.jobTitle ?? '')}${idPart}${formatMetaSuffix(item)}${kwLine ? ` · ${kwLine}` : ''}`
               )
             }
           } else {
@@ -5708,7 +6014,7 @@ export function buildRecruitingDshToolSpecs(
           return [
             {
               type: 'text',
-              text: `${lines.join('\n')}\n\n${JSON.stringify(value, null, 2)}`
+              text: `${lines.join('\n')}\n\n${JSON.stringify(value)}`
             }
           ]
         }
@@ -5978,6 +6284,11 @@ export function buildRecruitingDshToolSpecs(
         resume: {
           type: 'boolean',
           description: '传 true 时沿本地已保存游标自动续翻下一页。'
+        },
+        input: {
+          type: 'object',
+          additionalProperties: true,
+          description: '可选：附加平台过滤条件 JSON 对象（与 extraInput 等效，支持 filters）。'
         },
         extraInput: {
           type: 'object',
@@ -6494,7 +6805,7 @@ export function buildRecruitingDshToolSpecs(
     {
       name: 'recruit_channel_conversations',
       description:
-        '跨平台只读拉取沟通会话列表及智联配套聊天筛选能力（支持 liepin / boss / zhilian / 51job；支持 action: "list" | "schema" | "filters" | "count" | "search" | "quick-greetings"，其中 schema 为离线零网络查询；支持 tab/tag/tags/customLabel/unread/jobId/keyword/dimension/messageType/contact/contacts/messageTime/chatStatus/days/page/pageSize 与兼容 input 载荷）。',
+        '跨平台只读拉取沟通会话列表及智联配套聊天筛选能力（BOSS/猎聘/51job 仅支持 action: "list"，不支持 "search"；智联支持 action: "list" | "schema" | "filters" | "count" | "search" | "quick-greetings"，其中 schema 为离线零网络查询；支持 tab/tag/tags/customLabel/unread/jobId/keyword/dimension/messageType/contact/contacts/messageTime/chatStatus/days/page/pageSize 与兼容 input 载荷）。',
       environment: 'independent',
       timeoutMs: 750_000,
       isConcurrencySafe: () => false,
@@ -6509,7 +6820,7 @@ export function buildRecruitingDshToolSpecs(
         action: {
           type: 'string',
           enum: ['list', 'schema', 'filters', 'count', 'search', 'quick-greetings'],
-          description: '可选：操作子命令，默认 list；schema 离线零网络返回聊天筛选字典；filters 查询当前账号自定义标签；count 统计服务端会话数；search 跨维度聊天搜索；quick-greetings 读取快速处理新招呼队列。'
+          description: '可选：操作子命令，默认 list（BOSS/猎聘/51job 仅支持 list）；以下子命令仅智联可用：schema 离线零网络返回聊天筛选字典、filters 查询账号自定义标签、count 统计服务端会话数、search 跨维度聊天搜索、quick-greetings 读取快速处理新招呼队列。'
         },
         tab: {
           type: 'string',
@@ -9729,6 +10040,10 @@ export function buildRecruitingDshToolSpecs(
         maxTextChars: {
           type: 'integer',
           description: '单人简历/附件正文最大字符数（默认 12000，范围 500~24000）。'
+        },
+        includeLegacyTopLevel: {
+          type: 'boolean',
+          description: '可选：默认 false（完整简历与附件正文仅放 items[0] 防重复翻倍）；仅旧兼容场景传 true 时同步平铺至顶层。'
         }
       },
       output: {
@@ -10529,6 +10844,7 @@ export function createRecruitingDshTools(
   host: RecruitingHostPlugin,
   dshTools: DshToolsModuleLike,
   options?: {
+    sessionJobPromptDigestCache?: Map<string, string>
     resolveSessionGuardFlags?: (
       sessionId: string | null,
       exec: unknown
@@ -10539,7 +10855,9 @@ export function createRecruitingDshTools(
     }
   }
 ): DshToolDefinition[] {
-  const specs = buildRecruitingDshToolSpecs(host, dshTools.ToolArgsError)
+  const specs = buildRecruitingDshToolSpecs(host, dshTools.ToolArgsError, {
+    sessionJobPromptDigestCache: options?.sessionJobPromptDigestCache
+  })
   return specs.map((spec) => {
     assertExplicitAdditionalProperties(spec.output.schema, `${spec.name}.output.schema`)
     const originalExecute = spec.execute
@@ -11014,7 +11332,17 @@ export async function apply(
     ? { module: config.dshToolsModule, source: 'dsh-tools' as const }
     : await resolveDshToolsModule()
 
+  const sessionJobPromptDigestCache = new Map<string, string>()
+  ctx.effect(
+    () =>
+      host.jobPromptStore.onChange(() => {
+        sessionJobPromptDigestCache.clear()
+      }),
+    'recruiting.job-prompt-digest-cache.sync'
+  )
+
   const dshTools = createRecruitingDshTools(host, resolvedTools.module, {
+    sessionJobPromptDigestCache,
     resolveSessionGuardFlags: (sessionId, exec) => {
       const isDingTalkHmSession =
         (sessionId ? activeDingTalkHmSessions.has(sessionId) : activeDingTalkHmSessions.has('__default__')) ||
@@ -11440,6 +11768,31 @@ export async function apply(
                 name: 'RecruitingPolicyError',
                 code: specialistReceiptDecision.code,
                 reason: specialistReceiptDecision.reason
+              }
+            }
+          }
+          const briefingTicketOrigin = execSessionId
+            ? domainResolver.inspectSessionTicketOrigin(execSessionId)
+            : null
+          const isTicketSessionForBriefing = Boolean(
+            briefingTicketOrigin?.isTicketSession ||
+              (execSessionId && /^ticket-/.test(execSessionId))
+          )
+          const scheduledBriefingDecision = evaluateScheduledBriefingMessageGuard(
+            exec.name,
+            argObj,
+            {
+              isDispatcherSession: isDispatcherForReceiptGuard,
+              isTicketSession: isTicketSessionForBriefing
+            }
+          )
+          if (!scheduledBriefingDecision.allowed) {
+            return {
+              reason: scheduledBriefingDecision.reason,
+              info: {
+                name: 'RecruitingPolicyError',
+                code: scheduledBriefingDecision.code,
+                reason: scheduledBriefingDecision.reason
               }
             }
           }
@@ -12518,6 +12871,9 @@ export async function apply(
             // Item #510: refresh pre-search Calibration Studio truth section on turn/start (no-op if unchanged)
             scopedPromptRefreshers.get(sessionId)?.()
           }
+          const deliveryId =
+            turnId?.trim() || `turn-${turnKey}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`
+          host.roundProgressTracker.beginTurnDelivery(turnKey, deliveryId, Date.now())
           host.captureBatchStore.beginTurn(turnKey, turnId)
           clearTurnFallbackTimer()
           // Multi-account surgical locking: NEVER blind-lock all 4 platforms on turn/start.
@@ -12550,12 +12906,14 @@ export async function apply(
             }
             releaseSessionLockedSlotsForTurn(sessionId)
             host.captureBatchStore.endTurn(sessionId)
+            host.roundProgressTracker.endTurnDelivery(sessionId)
           } else {
             activeDingTalkHmSessions.clear()
             activeAutomatedTurnsBySession.clear()
             activeSessionTurns.clear()
             host.coordinator.clearAllPlatformTasks()
             host.captureBatchStore.clearAllTurns()
+            host.roundProgressTracker.endTurnDelivery('__default__')
           }
 
           if (
@@ -12592,12 +12950,18 @@ export async function apply(
       }
       releaseSessionLockedSlotsForTurn(sessionId)
       host.captureBatchStore.endTurn(sessionId)
+      host.roundProgressTracker.endTurnDelivery(sessionId)
+      const sessionDigestPrefix = `${sessionId}::`
+      for (const k of [...sessionJobPromptDigestCache.keys()]) {
+        if (k.startsWith(sessionDigestPrefix)) sessionJobPromptDigestCache.delete(k)
+      }
     } else {
       activeDingTalkHmSessions.clear()
       activeAutomatedTurnsBySession.clear()
       activeSessionTurns.clear()
       host.coordinator.clearAllPlatformTasks()
       host.captureBatchStore.clearAllTurns()
+      host.roundProgressTracker.endTurnDelivery('__default__')
     }
     if (activeSessionTurns.size === 0) {
       host.captureBatchStore.clearAllTurns()
@@ -12630,6 +12994,7 @@ export async function apply(
         activeSessionTurns.delete(sessionId)
         host.coordinator.releaseAllPlatformTasksForSession(sessionId)
         host.captureBatchStore.endTurn(sessionId)
+        host.roundProgressTracker.endTurnDelivery(sessionId)
         if (activeSessionTurns.size === 0) {
           releaseAllSessionTurnLocks()
         }
@@ -12905,6 +13270,9 @@ export async function apply(
       session?: { id?: string; header?: { id?: string } }
       ctx?: {
         systemPrompt?: DshSystemPromptServiceLike
+        tools?: {
+          restrict?: (spec: { allow?: readonly string[]; deny?: readonly string[] }) => (() => void) | void
+        }
         get?: (key: string) => unknown
       }
     }
@@ -12979,6 +13347,10 @@ export async function apply(
         const disabledPlatforms = host.configStore.getDisabledPlatformsSync()
         let boundAccountScopePrompt: string | null = null
         let boundAccountDisplayName: string | null = null
+        const liveBotDisplayName =
+          typeof resolvedBot?.name === 'string' && resolvedBot.name.trim()
+            ? resolvedBot.name.trim()
+            : ''
         if (binding) {
           const st = host.coordinator.getStatus(binding.platform, binding.accountId)
           const slot = host.coordinator
@@ -12992,6 +13364,41 @@ export async function apply(
               displayName: boundAccountDisplayName,
               handle: binding.handle
             })
+          }
+          const liveAccountName = st.accountName?.trim() || ''
+          if (
+            liveBotDisplayName &&
+            liveAccountName &&
+            !liveBotDisplayName.includes(liveAccountName) &&
+            !liveAccountName.includes(liveBotDisplayName)
+          ) {
+            const disambigNote = `【Bot 显示名与当前真实执行账号区分】：当前 Bot 显示名为「${liveBotDisplayName}」（人工自定义名称已保留），但当前真实在线执行账号为「${liveAccountName}」（platform=${binding.platform}, accountId=${binding.accountId}）；向 HR 或总控汇报归属账号时一律以真实执行账号「${liveAccountName}」为准，严禁把 Bot 显示名误报为登录人。`
+            boundAccountScopePrompt = boundAccountScopePrompt
+              ? `${boundAccountScopePrompt}\n${disambigNote}`
+              : disambigNote
+          }
+        } else if (!isDispatcher && !isBeisenSpecialist && !isDingTalkHmSession) {
+          const primaryPlat: PlatformId | null =
+            botHandle === 'boss'
+              ? 'boss'
+              : botHandle === 'zhilian'
+                ? 'zhilian'
+                : botHandle === 'liepin'
+                  ? 'liepin'
+                  : botHandle === 'job51' || botHandle === '51job'
+                    ? '51job'
+                    : null
+          if (primaryPlat) {
+            const st = host.coordinator.getStatus(primaryPlat, DEFAULT_ACCOUNT_SLOT_ID)
+            const liveAccountName = st.accountName?.trim() || ''
+            if (
+              liveBotDisplayName &&
+              liveAccountName &&
+              !liveBotDisplayName.includes(liveAccountName) &&
+              !liveAccountName.includes(liveBotDisplayName)
+            ) {
+              boundAccountScopePrompt = `【Bot 显示名与当前真实执行账号区分】：当前 Bot 显示名为「${liveBotDisplayName}」（人工自定义名称已保留），但当前真实在线执行账号为「${liveAccountName}」（platform=${primaryPlat}, accountId=${DEFAULT_ACCOUNT_SLOT_ID}）；向 HR 或总控汇报归属账号时一律以真实执行账号「${liveAccountName}」为准，严禁把 Bot 显示名误报为登录人。`
+            }
           }
         }
         const policyText = buildRecruitingSystemPrompt(currentMode, {
@@ -13139,9 +13546,48 @@ export async function apply(
       const unsubJobPrompts = host.jobPromptStore.onChange(() => {
         refreshSection()
       })
+      // Pillar 5: Role-based session tool pruning (strictly skips @xs which returned early above;
+      // keeps @liepin compat tools & @zp dispatcher capabilities 100% intact; graceful no-op if tools.restrict absent).
+      let disposeRoleToolRestrict: (() => void) | null = null
+      try {
+        const resolvedBotForTools = domainResolver.resolveBotForSession(sessionId)
+        const bindingForTools = host.accountBotService.getBindingByBotSync(resolvedBotForTools)
+        const isDispForTools = domainResolver.isDispatcherSession(sessionId)
+        const isHmForTools =
+          activeDingTalkHmSessions.has(sessionId) || hasDingTalkHmSessionMarker(agent)
+        const roleProfile = resolveRoleToolProfile({
+          botHandle: resolvedBotForTools?.handle ?? null,
+          boundPlatform: bindingForTools?.platform ?? null,
+          isDispatcher: isDispForTools,
+          isCommission: false,
+          disabledPlatforms: host.configStore.getDisabledPlatformsSync(),
+          pruneNonRecruitingDevTools: !isHmForTools
+        })
+        const actx = agent.ctx
+        const toolsSvc = (
+          (typeof actx?.get === 'function' ? actx.get('tools') : undefined) ?? actx?.tools
+        ) as
+          | {
+              restrict?: (spec: {
+                allow?: readonly string[]
+                deny?: readonly string[]
+              }) => (() => void) | void
+            }
+          | undefined
+        if (roleProfile.denyList.length > 0 && toolsSvc && typeof toolsSvc.restrict === 'function') {
+          const ret = toolsSvc.restrict({ deny: roleProfile.denyList })
+          if (typeof ret === 'function') {
+            disposeRoleToolRestrict = ret
+          }
+        }
+      } catch {
+        // Non-fatal: runtime without session-scoped tools.restrict keeps full backward compatibility
+      }
+
       scopedPromptRefreshers.set(sessionId, refreshSection)
       perAgentDisposers.set(sessionId, () => {
         scopedPromptRefreshers.delete(sessionId)
+        disposeRoleToolRestrict?.()
         unsubJobPrompts()
         unsubConfig()
         disposeCalibrationTruthSection?.()

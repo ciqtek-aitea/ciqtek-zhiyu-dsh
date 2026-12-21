@@ -8,6 +8,8 @@ export const DEFAULT_ROTATION_SWEEP_MS = 60_000
 export const DEFAULT_ZOMBIE_SWEEP_MS = 5 * 60_000
 export const DEFAULT_ROTATE_MIN_TASKS = 2
 export const DEFAULT_ROTATE_MIN_PROMPT_TOKENS = 80_000
+export const DEFAULT_SCHEDULED_ROTATE_MIN_TASKS = 1
+export const DEFAULT_SCHEDULED_ROTATE_MIN_PROMPT_TOKENS = 65_000
 export const DEFAULT_ROTATE_SETTLE_GRACE_MS = 60_000
 export const DEFAULT_ZOMBIE_QUIET_HOURS = 2
 export const DEFAULT_ZOMBIE_MIN_PROGRESS_REPORTS = 4
@@ -121,6 +123,8 @@ export interface RoundHygieneSupervisorOptions {
   zombieSweepMs?: number
   rotateMinTasks?: number
   rotateMinPromptTokens?: number
+  scheduledRotateMinTasks?: number
+  scheduledRotateMinPromptTokens?: number
   rotateSettleGraceMs?: number
   zombieQuietHours?: number
   zombieMinProgressReports?: number
@@ -216,6 +220,8 @@ export class RoundHygieneSupervisor {
   private readonly zombieSweepMs: number
   private readonly rotateMinTasks: number
   private readonly rotateMinPromptTokens: number
+  private readonly scheduledRotateMinTasks: number
+  private readonly scheduledRotateMinPromptTokens: number
   private readonly rotateSettleGraceMs: number
   private readonly zombieQuietHours: number
   private readonly zombieMinProgressReports: number
@@ -251,6 +257,20 @@ export class RoundHygieneSupervisor {
     this.rotateMinPromptTokens = Math.max(
       10_000,
       options.rotateMinPromptTokens ?? DEFAULT_ROTATE_MIN_PROMPT_TOKENS
+    )
+    this.scheduledRotateMinTasks = Math.max(
+      1,
+      options.scheduledRotateMinTasks ??
+        (options.rotateMinTasks !== undefined
+          ? options.rotateMinTasks
+          : DEFAULT_SCHEDULED_ROTATE_MIN_TASKS)
+    )
+    this.scheduledRotateMinPromptTokens = Math.max(
+      10_000,
+      options.scheduledRotateMinPromptTokens ??
+        (options.rotateMinPromptTokens !== undefined
+          ? options.rotateMinPromptTokens
+          : DEFAULT_SCHEDULED_ROTATE_MIN_PROMPT_TOKENS)
     )
     this.rotateSettleGraceMs = Math.max(
       0,
@@ -527,17 +547,19 @@ export class RoundHygieneSupervisor {
       }
       if (this.getActiveCliCount && this.getActiveCliCount(platform) > 0) continue
 
-      // Precondition 3: topic exceeds tasks or prompt threshold AND settle grace elapsed
+      // Precondition 3: scheduled specialist topic exceeds single-round/prompt threshold AND settle grace elapsed
       const currentTopic = topicsDoc.bots[bot.id]?.current
       if (!currentTopic) continue
       const tasks = Number(currentTopic.tasks ?? 0)
       const lastPrompt = Number(currentTopic.lastPrompt ?? 0)
       const lastActiveAt = Number(currentTopic.lastActiveAt ?? 0)
-      if (tasks < this.rotateMinTasks && lastPrompt < this.rotateMinPromptTokens) continue
+      const effectiveMinTasks = this.scheduledRotateMinTasks
+      const effectiveMinPromptTokens = this.scheduledRotateMinPromptTokens
+      if (tasks < effectiveMinTasks && lastPrompt < effectiveMinPromptTokens) continue
       if (lastActiveAt > 0 && nowMs - lastActiveAt < this.rotateSettleGraceMs) continue
 
       const reason =
-        lastPrompt >= this.rotateMinPromptTokens
+        lastPrompt >= effectiveMinPromptTokens
           ? `context_threshold(lastPrompt=${lastPrompt},tasks=${tasks})`
           : `task_threshold(tasks=${tasks},lastPrompt=${lastPrompt})`
 

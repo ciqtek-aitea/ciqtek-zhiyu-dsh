@@ -5,6 +5,7 @@ import type {
   CrossJobBacklogNotice,
   PlatformId
 } from '../../shared/types.js'
+import { evaluateBossPendingResumeAccept } from '../../shared/boss-pending-resume-accept.js'
 import {
   classifyZhilianCardPayload,
   inspectLocalCandidateLedger,
@@ -291,6 +292,14 @@ export function analyzeHistoryMessagesForReconcile(
       ? ownAccountId.trim()
       : null)
 
+  const historyComplete =
+    data.complete === false || data.partial === true || data.truncated === true
+      ? false
+      : data.complete === true
+        ? true
+        : rawMessages.length > 0
+  let pendingResumeAcceptState: 'valid' | 'invalid' | 'insufficient_evidence' | undefined
+
   const aliases = new Set<string>()
   let latestMsgTimeMs: number | null = null
   let latestMsgId: string | null = null
@@ -420,22 +429,7 @@ export function analyzeHistoryMessagesForReconcile(
       ) {
         hasPendingAttachment = true
       }
-      if (
-        dialogObj &&
-        (Number(dialogObj.type) === 1 ||
-          /附件简历|发送.*简历|是否同意|接受简历/.test(readStr(dialogObj, ['text']) ?? '') ||
-          (Number(dialogObj.type) === 2 &&
-            Array.isArray(dialogObj.buttons) &&
-            dialogObj.buttons.some((b) => {
-              const bRec = asRecord(b)
-              const url = readStr(bRec, ['url']) ?? ''
-              return url.includes('aid=41') && (readStr(bRec, ['text']) ?? '').includes('同意')
-            })))
-      ) {
-        pendingResumeAccept = true
-        hasPendingAttachment = true
-      }
-      if (rec.pendingResumeAccept === true) {
+      if (platform !== 'boss' && rec.pendingResumeAccept === true) {
         pendingResumeAccept = true
         hasPendingAttachment = true
       }
@@ -451,10 +445,28 @@ export function analyzeHistoryMessagesForReconcile(
     }
   }
 
+  if (platform === 'boss') {
+    const bossPendingEval = evaluateBossPendingResumeAccept(rawMessages, {
+      ownUid: effectiveOwnUid,
+      historyComplete,
+      rawPayload: data
+    })
+    pendingResumeAcceptState = bossPendingEval.status
+    if (bossPendingEval.status === 'valid') {
+      pendingResumeAccept = true
+      hasPendingAttachment = true
+    } else {
+      pendingResumeAccept = false
+      if (bossPendingEval.nonResumeExchangeKind && lastCandidateTimeMs >= lastStaffTimeMs) {
+        needsHrDecision = true
+      }
+    }
+  }
+
   if (lastCandidateText && lastCandidateTimeMs >= lastStaffTimeMs) {
     if (/不考虑|不合适|不感兴趣|不再联系|不需要|不换工作|暂不考虑|不去/.test(lastCandidateText)) {
       candidateDeclined = true
-    } else if (/微信|加个?v|vx|wx|电话联系|方便.*电话/.test(lastCandidateText.toLowerCase())) {
+    } else if (/微信|加个?v|vx|wx|电话联系|方便.*电话|交换联系方式|联系方式/.test(lastCandidateText.toLowerCase())) {
       needsHrDecision = true
     } else if (/[？?]|请问|多少|薪资|待遇|地点|位置|班次|双休|五险|职责|具体/.test(lastCandidateText)) {
       hasUnansweredQuestion = true
@@ -475,6 +487,8 @@ export function analyzeHistoryMessagesForReconcile(
     latestMsgId,
     hasPendingAttachment,
     pendingResumeAccept,
+    ...(pendingResumeAcceptState ? { pendingResumeAcceptState } : {}),
+    historyComplete,
     hasUnansweredQuestion,
     needsHrDecision,
     candidateDeclined,

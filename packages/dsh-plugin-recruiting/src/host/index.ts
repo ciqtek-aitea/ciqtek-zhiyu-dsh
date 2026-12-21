@@ -155,6 +155,7 @@ export * from './services/local-ledger-aggregator.js'
 export * from './services/calibration-manage-service.js'
 export * from './services/zhiyu-query-service.js'
 export * from './services/boss-coexistence-receipt.js'
+export * from './services/role-tool-profile.js'
 
 export interface CreateRecruitingHostPluginOptions {
   hrWorkspace?: string
@@ -174,6 +175,8 @@ export interface CreateRecruitingHostPluginOptions {
   fetchImpl?: typeof globalThis.fetch
   skip51jobTokenExchange?: boolean
   cliExecutor?: CommandExecutor
+  /** Optional override for post-action autoMarkRead (defaults to true for real CLI, false for injected cliExecutor). */
+  autoMarkRead?: boolean
   getLlm?: () => DshLlmServiceLike | null | undefined
   getSettings?: () => DshSettingsServiceLike | null | undefined
   getAgents?: () => DshAgentsServiceLike | null | undefined
@@ -306,6 +309,7 @@ export function createRecruitingHostPlugin(
     minReadIntervalMs: options.minReadIntervalMs ?? 0,
     isPlatformDisabled: (platform) => configStore.isPlatformDisabledSync(platform),
     getDisabledPlatforms: () => configStore.getDisabledPlatformsSync(),
+    autoMarkRead: options.autoMarkRead,
     executor: options.cliExecutor
   })
 
@@ -466,39 +470,45 @@ export function createRecruitingHostPlugin(
       accountBotService.getBindingBySlotSync(platform, accountId)?.handle ?? null
   })
 
-  cliRunner.setExecutionObserver(({ platform, subcommand, result, isAutoMarkRead }) => {
-    if (result.ok) return
-    const parsedEnvelope =
-      parseLastJsonObject(result.rawStdout) ?? parseLastJsonObject(result.rawStderr)
-    const failureDetails =
-      parsedEnvelope || result.data
-        ? {
-            ...(parsedEnvelope?.error && typeof parsedEnvelope.error === 'object'
-              ? { error: parsedEnvelope.error }
-              : {}),
-            ...(result.data && typeof result.data === 'object' ? { data: result.data } : {})
-          }
-        : undefined
-    if (isAutoMarkRead) {
-      // Best-effort autoMarkRead failure must NEVER trigger channel-wide blocker alerts
-      return
-    }
-    incidentReporter.reportToolOrCliFailure({
-      platform,
-      subcommand: subcommand ?? result.subcommand,
-      errorCode: result.errorCode,
-      errorMessage: result.errorMessage,
-      exitCode: result.exitCode,
-      details: failureDetails,
-      errorMeta: result.errorMeta
-    })
-    blockerWatcher.observeToolOrCliBlocker({
-      platform,
-      errorCode: result.errorCode,
-      errorMessage: result.errorMessage,
-      lockDetails: result.signal.lockDetails
-    })
+  coordinator.setOnPlatformRecovered(({ platform, accountId, scope }) => {
+    blockerWatcher.markPlatformRecovered(platform, accountId, { scope })
   })
+
+  cliRunner.setExecutionObserver(
+    ({ platform, subcommand, result, isAutoMarkRead, isInternalRecoveryProbe }) => {
+      if (result.ok) return
+      const parsedEnvelope =
+        parseLastJsonObject(result.rawStdout) ?? parseLastJsonObject(result.rawStderr)
+      const failureDetails =
+        parsedEnvelope || result.data
+          ? {
+              ...(parsedEnvelope?.error && typeof parsedEnvelope.error === 'object'
+                ? { error: parsedEnvelope.error }
+                : {}),
+              ...(result.data && typeof result.data === 'object' ? { data: result.data } : {})
+            }
+          : undefined
+      if (isAutoMarkRead || isInternalRecoveryProbe) {
+        // Best-effort autoMarkRead & internal relogin recovery probes must NEVER trigger channel-wide blocker alerts
+        return
+      }
+      incidentReporter.reportToolOrCliFailure({
+        platform,
+        subcommand: subcommand ?? result.subcommand,
+        errorCode: result.errorCode,
+        errorMessage: result.errorMessage,
+        exitCode: result.exitCode,
+        details: failureDetails,
+        errorMeta: result.errorMeta
+      })
+      blockerWatcher.observeToolOrCliBlocker({
+        platform,
+        errorCode: result.errorCode,
+        errorMessage: result.errorMessage,
+        lockDetails: result.signal.lockDetails
+      })
+    }
+  )
 
   const zhiyuClient = new ZhiyuClient({
     origin: options.zhiyuOrigin ?? defaults.zhiyuOrigin,
@@ -709,7 +719,8 @@ export function createRecruitingHostPlugin(
         channelCoordinator: coordinator,
         cliRunner,
         executor: options.cliExecutor,
-        roundProgressTracker
+        roundProgressTracker,
+        blockerWatcher
       }),
     dispose: () => {
       accountBotService.dispose()

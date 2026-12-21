@@ -422,6 +422,8 @@ export interface ChannelSessionStatus {
   activeActionLabel?: string | null
   activeToolName?: string | null
   lockMode?: ChannelLockMode
+  /** Monotonically increasing per-slot snapshot version to prevent out-of-order UI rollbacks. */
+  statusVersion?: number
   updatedAt: string
 }
 
@@ -478,6 +480,11 @@ export interface AccountSlotBotSummary {
   status: 'bound' | 'parked' | 'unbound'
   customNameLocked: boolean
   scopeMode: AccountBotScopeMode
+  /** Explicitly separated custom Bot display name vs live executing platform account identity. */
+  botDisplayName?: string | null
+  activeAccountName?: string | null
+  activeAccountId?: string | null
+  displayNameMatchesActiveAccount?: boolean | null
 }
 
 export interface ChannelAccountSlotStatusView {
@@ -1019,6 +1026,7 @@ export type DiagnosticCheckId =
   | 'zhilian'
   | '51job'
   | 'round_efficiency_telemetry'
+  | 'blocker_watcher_epoch_hygiene'
 
 export interface DiagnosticItem {
   id: DiagnosticCheckId

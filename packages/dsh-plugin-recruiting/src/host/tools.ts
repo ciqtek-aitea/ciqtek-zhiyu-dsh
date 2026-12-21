@@ -656,7 +656,8 @@ export const jobPromptGetInputSchema = z
     platform: jobPromptPlatformSchema.optional(),
     account: optionalAccountField,
     jobId: z.string().trim().min(1).optional(),
-    jobTitle: z.string().trim().min(1).optional()
+    jobTitle: z.string().trim().min(1).optional(),
+    includeAll: z.boolean().optional()
   })
   .default({})
 
@@ -698,6 +699,7 @@ export const channelRecommendInputSchema = z.object({
   startPage: z.number().int().min(1).max(1000).optional(),
   pageNo: z.number().int().min(0).max(1000).optional(),
   resume: z.boolean().optional(),
+  input: optionalJsonObjectField,
   extraInput: optionalJsonObjectField
 })
 
@@ -989,7 +991,8 @@ export const calibrationGetInputSchema = z
     uid: z.string().trim().min(1).optional(),
     uids: z.array(z.string().trim().min(1)).min(1).max(5).optional(),
     platform: platformIdSchema.optional(),
-    maxTextChars: z.number().int().min(500).max(24000).optional().default(12000)
+    maxTextChars: z.number().int().min(500).max(24000).optional().default(12000),
+    includeLegacyTopLevel: z.boolean().optional().default(false)
   })
   .refine((val) => Boolean(val.uid) || (Array.isArray(val.uids) && val.uids.length > 0), {
     message: '必须提供 uid 或 uids（最多 5 人横向对比）'
@@ -1010,6 +1013,13 @@ export interface JobPromptGetToolResult {
   matched: JobPromptRecord | null
   items: JobPromptRecord[]
   count: number
+  totalConfiguredCount?: number
+  availableJobs?: Array<{
+    jobId: string
+    jobTitle: string
+    platform: JobPromptPlatform
+    accountId?: string
+  }>
   effectivePlatform?: JobPromptPlatform
   resolvedAccountId?: string
 }
@@ -1229,6 +1239,10 @@ export interface InvokeToolOptions extends EvaluatePreExecuteGuardOptions {
   isAutomatedTurn?: boolean
   /** Optional description of the automated turn trigger source. */
   automatedTurnSource?: string | null
+  /** Per-turn delivery ID for isolated round timing (replaces 25-minute idle guess). */
+  deliveryId?: string | null
+  /** Turn start timestamp (ms) paired with `deliveryId`. */
+  deliveryStartedAtMs?: number | null
 }
 
 const ambientInvokeToolOptions = new AsyncLocalStorage<InvokeToolOptions>()
@@ -2160,7 +2174,45 @@ export function createRecruitingToolRegistry(
 
   // Item #251 + Item #332: Zhilian official PDF export state (strictly on-demand / candidate-replied / download;
   // NEVER auto-triggered on cold greet; daily cap lowered to 15/day and persisted to disk so DSH restarts never reset it)
+  const ZHILIAN_EXPORT_PENDING_TTL_MS = 5 * 60 * 1000
   const zhilianInFlightExports = new Map<string, Promise<void>>()
+  const zhilianExportPendingByKey = new Map<
+    string,
+    {
+      state: 'in_flight' | 'accepted_pending_fetch'
+      updatedAtMs: number
+      jobNumber: string
+      resumeNumber: string
+    }
+  >()
+  const isValidZhilianResumeNumber = (value: unknown): string | undefined => {
+    if (typeof value !== 'string') return undefined
+    const trimmed = value.trim()
+    if (!trimmed || /^\d+$/.test(trimmed)) return undefined
+    return trimmed
+  }
+  const recordRoundEvent = (
+    platform: PlatformId,
+    accountId: string,
+    event: Parameters<RoundProgressTracker['recordEvent']>[3],
+    invokeOptsOverride?: InvokeToolOptions
+  ) => {
+    const opts = invokeOptsOverride ?? ambientInvokeToolOptions.getStore()
+    return roundProgressTracker.recordEvent(
+      platform,
+      accountId,
+      opts?.sessionId ?? 'default',
+      event,
+      opts?.deliveryId
+        ? {
+            deliveryId: opts.deliveryId,
+            ...(typeof opts.deliveryStartedAtMs === 'number'
+              ? { deliveryStartedAtMs: opts.deliveryStartedAtMs }
+              : {})
+          }
+        : undefined
+    )
+  }
   const zhilianExportQuotaStore = new ZhilianExportQuotaStore({
     workbenchDir: configStore.getWorkbenchDir()
   })
@@ -2249,12 +2301,19 @@ export function createRecruitingToolRegistry(
     }
 
     const flightKey = `${accountScope}::${canonicalUid}`
-    if (zhilianInFlightExports.has(flightKey)) {
+    const existingPending = zhilianExportPendingByKey.get(flightKey)
+    if (
+      zhilianInFlightExports.has(flightKey) ||
+      (existingPending && Date.now() - existingPending.updatedAtMs < ZHILIAN_EXPORT_PENDING_TTL_MS)
+    ) {
       return {
         attempted: false,
-        ok: true,
+        ok: existingPending?.state === 'accepted_pending_fetch' ? false : true,
         format: 'pdf',
-        skippedReason: 'already_in_flight'
+        skippedReason:
+          existingPending?.state === 'accepted_pending_fetch'
+            ? 'accepted_pending_fetch'
+            : 'already_in_flight'
       }
     }
 
@@ -2283,15 +2342,15 @@ export function createRecruitingToolRegistry(
         currentDetail?.profile.latestJobKey
       ) ?? undefined
     let resumeNumber =
-      params.resumeNumberHint?.trim() ||
-      readFirstNonEmptyString(rawInp, ['resumeNumber']) ||
-      readFirstNonEmptyString(candObj, ['resumeNumber']) ||
-      readFirstNonEmptyString(origReqBody, ['resumeNumber']) ||
-      readFirstNonEmptyString(origRespResume, ['resumeNumber', 'number']) ||
-      zlMeta?.resumeNumber?.trim() ||
-      currentDetail?.originalResume?.resumeId?.trim() ||
-      currentDetail?.profile.resumeId?.trim() ||
-      currentDetail?.profile.candidateRef?.trim() ||
+      isValidZhilianResumeNumber(readFirstNonEmptyString(origReqBody, ['resumeNumber'])) ||
+      isValidZhilianResumeNumber(readFirstNonEmptyString(origRespResume, ['resumeNumber', 'number'])) ||
+      isValidZhilianResumeNumber(params.resumeNumberHint) ||
+      isValidZhilianResumeNumber(readFirstNonEmptyString(rawInp, ['resumeNumber'])) ||
+      isValidZhilianResumeNumber(readFirstNonEmptyString(candObj, ['resumeNumber'])) ||
+      isValidZhilianResumeNumber(zlMeta?.resumeNumber) ||
+      isValidZhilianResumeNumber(currentDetail?.originalResume?.resumeId) ||
+      isValidZhilianResumeNumber(currentDetail?.profile.resumeId) ||
+      isValidZhilianResumeNumber(currentDetail?.profile.candidateRef) ||
       undefined
     const rawLang =
       params.resumeLanguageHint ??
@@ -2320,7 +2379,10 @@ export function createRecruitingToolRegistry(
         })
         .catch(() => null)
       if (!jobNumber && cached?.jobNumber) jobNumber = cached.jobNumber
-      if (!resumeNumber && cached?.resumeNumber) resumeNumber = cached.resumeNumber
+      if (!resumeNumber) {
+        const cachedValidRn = isValidZhilianResumeNumber(cached?.resumeNumber)
+        if (cachedValidRn) resumeNumber = cachedValidRn
+      }
       if (cached?.resumeLanguage) resumeLanguage = cached.resumeLanguage
     }
 
@@ -2338,6 +2400,13 @@ export function createRecruitingToolRegistry(
       releaseFlight = resolve
     })
     zhilianInFlightExports.set(flightKey, flightPromise)
+    zhilianExportPendingByKey.set(flightKey, {
+      state: 'in_flight',
+      updatedAtMs: Date.now(),
+      jobNumber,
+      resumeNumber
+    })
+    let timedOutPending = false
     try {
       const runExport = () =>
         cliRunner.exportZhilianOnlineResume({
@@ -2348,10 +2417,12 @@ export function createRecruitingToolRegistry(
           format: 'pdf',
           workspaceDir: candidateWorkspaceDir
         })
-      const exportRes = await withSoftTimeout(
+      const rawExportPromise =
         typeof cliRunner.runWithAccountSlot === 'function'
           ? cliRunner.runWithAccountSlot(resolved.slot, runExport)
-          : runExport(),
+          : runExport()
+      const exportRes = await withSoftTimeout(
+        rawExportPromise,
         POST_DOWNLOAD_HYDRATION_TIMEOUT_MS,
         'ZHILIAN_ONLINE_EXPORT'
       )
@@ -2404,14 +2475,27 @@ export function createRecruitingToolRegistry(
         exportErr && typeof exportErr === 'object' && 'code' in exportErr
           ? String((exportErr as { code?: unknown }).code || 'ONLINE_EXPORT_ERROR')
           : 'ONLINE_EXPORT_ERROR'
+      if (errCode === 'ZHILIAN_ONLINE_EXPORT_TIMEOUT') {
+        timedOutPending = true
+        zhilianExportPendingByKey.set(flightKey, {
+          state: 'accepted_pending_fetch',
+          updatedAtMs: Date.now(),
+          jobNumber,
+          resumeNumber
+        })
+      }
       return {
         attempted: true,
         ok: false,
         format: 'pdf',
-        errorCode: errCode
+        errorCode: errCode,
+        ...(timedOutPending ? { skippedReason: 'accepted_pending_fetch' } : {})
       }
     } finally {
       zhilianInFlightExports.delete(flightKey)
+      if (!timedOutPending) {
+        zhilianExportPendingByKey.delete(flightKey)
+      }
       releaseFlight()
     }
   }
@@ -2628,13 +2712,9 @@ export function createRecruitingToolRegistry(
       typeof result.errorCode === 'string' &&
       /OUTBOUND_RESERVE_BUDGET_REACHED$/i.test(result.errorCode)
     ) {
-      const invokeOpts = ambientInvokeToolOptions.getStore()
-      const roundProgress = roundProgressTracker.recordEvent(
-        platform,
-        accountId,
-        invokeOpts?.sessionId ?? 'default',
-        { kind: 'outbound_reserve_reached' }
-      )
+      const roundProgress = recordRoundEvent(platform, accountId, {
+        kind: 'outbound_reserve_reached'
+      })
       return {
         ...result,
         data: {
@@ -3747,11 +3827,9 @@ export function createRecruitingToolRegistry(
           },
           ...(autoPushResults.length > 0 ? { autoPushResults } : {}),
           ...(() => {
-            const invokeOpts = ambientInvokeToolOptions.getStore()
-            const prog = roundProgressTracker.recordEvent(
+            const prog = recordRoundEvent(
               input.platform,
               resolvedReviewAccountId ?? 'default',
-              invokeOpts?.sessionId ?? 'default',
               { kind: 'review_saved', count: input.candidates.length }
             )
             return { roundProgress: prog, progressBanner: prog.progressBanner }
@@ -3818,12 +3896,24 @@ export function createRecruitingToolRegistry(
           jobTitle: input.jobTitle,
           accountId: resolvedAccountId
         })
+        const singleItems = input.includeAll === true ? configuredItems : []
         return {
           ok: true,
           hasPrompt: resolved.hasPrompt,
           matched: resolved.matched,
-          items: configuredItems,
-          count: configuredItems.length,
+          items: singleItems,
+          count: input.includeAll === true ? singleItems.length : resolved.matched ? 1 : 0,
+          totalConfiguredCount: configuredItems.length,
+          ...(!resolved.matched && input.includeAll !== true && configuredItems.length > 0
+            ? {
+                availableJobs: configuredItems.map((j) => ({
+                  jobId: j.jobId ?? '',
+                  jobTitle: j.jobTitle,
+                  platform: j.platform,
+                  ...(j.accountId ? { accountId: j.accountId } : {})
+                }))
+              }
+            : {}),
           ...(effectivePlatform ? { effectivePlatform } : {}),
           ...(resolvedAccountId ? { resolvedAccountId } : {})
         }
@@ -3834,6 +3924,7 @@ export function createRecruitingToolRegistry(
         matched: null,
         items: configuredItems,
         count: configuredItems.length,
+        totalConfiguredCount: configuredItems.length,
         ...(effectivePlatform ? { effectivePlatform } : {}),
         ...(resolvedAccountId ? { resolvedAccountId } : {})
       }
@@ -4049,6 +4140,10 @@ export function createRecruitingToolRegistry(
         return formatAccountCliToolResult(inboxGuard.blockedResult, resolved)
       }
       const displayLabel = resolved.accountName || resolved.label
+      const mergedRecommendInput =
+        input.input || input.extraInput
+          ? { ...(input.input ?? {}), ...(input.extraInput ?? {}) }
+          : undefined
       const activity = captureBatchStore?.beginSourcingActivity({
         platform: input.platform,
         accountId: resolved.accountId,
@@ -4056,7 +4151,7 @@ export function createRecruitingToolRegistry(
         stage: 'browsing',
         label: '正在翻阅推荐名单',
         jobKey: input.jobId,
-        jobTitle: extractJobTitleHint(input.extraInput),
+        jobTitle: extractJobTitleHint(mergedRecommendInput),
         sourcingChannel: 'recommend'
       })
       try {
@@ -4067,7 +4162,7 @@ export function createRecruitingToolRegistry(
           () =>
             cliRunner.channelRecommend(input.platform, {
               jobId: input.jobId,
-              input: input.extraInput,
+              input: mergedRecommendInput,
               continuation: input.continuation,
               limit: input.limit,
               maxPages: input.maxPages,
@@ -4082,7 +4177,7 @@ export function createRecruitingToolRegistry(
             result.data,
             jobPromptStore,
             input.jobId,
-            input.extraInput,
+            mergedRecommendInput,
             resolved.accountId
           ).catch(() => result.data)
           const discoveredTitle = extractJobTitleHint(enrichedData) ?? extractJobTitleHint(result.data)
@@ -4114,18 +4209,14 @@ export function createRecruitingToolRegistry(
             ledgerIndex,
             jobId: input.jobId
           })
-          const invokeOpts = ambientInvokeToolOptions.getStore()
-          const roundProgress = roundProgressTracker.recordEvent(
-            input.platform,
-            resolved.accountId,
-            invokeOpts?.sessionId ?? 'default',
-            {
-              kind: 'sourcing_page',
-              streamKey: `recommend:${input.jobId}`,
-              freshCards: compact.freshCount,
-              exhausted: compact.hardExhausted === true
-            }
-          )
+          const roundProgress = recordRoundEvent(input.platform, resolved.accountId, {
+            kind: 'sourcing_page',
+            streamKey: `recommend:${input.jobId}`,
+            freshCards: compact.freshCount,
+            visibleCards: compact.visibleCount,
+            unshownFreshCards: compact.unshownFreshCount,
+            exhausted: compact.hardExhausted === true
+          })
           return formatAccountCliToolResult(
             {
               ...result,
@@ -4405,18 +4496,24 @@ export function createRecruitingToolRegistry(
             ledgerIndex,
             jobId: effectiveSearchJobId || undefined
           })
-          const invokeOpts = ambientInvokeToolOptions.getStore()
-          const roundProgress = roundProgressTracker.recordEvent(
-            input.platform,
-            resolved.accountId,
-            invokeOpts?.sessionId ?? 'default',
-            {
-              kind: 'sourcing_page',
-              streamKey: `search:${effectiveSearchJobId}:${effectiveSearchKeyword}`,
-              freshCards: compact.freshCount,
-              exhausted: compact.hardExhausted === true
-            }
-          )
+          const inputFiltersObj = asPlainObject(input.input?.filters)
+          const rawSortVal =
+            input.input?.sort ??
+            inputFiltersObj?.sort ??
+            rawObj.sortMode ??
+            ''
+          const effectiveSearchSort =
+            typeof rawSortVal === 'object' && rawSortVal !== null
+              ? String((rawSortVal as Record<string, unknown>).type ?? '').trim()
+              : String(rawSortVal ?? '').trim()
+          const roundProgress = recordRoundEvent(input.platform, resolved.accountId, {
+            kind: 'sourcing_page',
+            streamKey: `search:${effectiveSearchJobId}:${effectiveSearchKeyword}:${effectiveSearchSort || 'default'}`,
+            freshCards: compact.freshCount,
+            visibleCards: compact.visibleCount,
+            unshownFreshCards: compact.unshownFreshCount,
+            exhausted: compact.hardExhausted === true
+          })
           return formatAccountCliToolResult(
             {
               ...result,
@@ -4545,7 +4642,13 @@ export function createRecruitingToolRegistry(
               ? {
                   zhilian: {
                     userId: uidHint ?? null,
-                    resumeNumber: candidateRef ?? null,
+                    resumeNumber:
+                      isValidZhilianResumeNumber(
+                        asPlainObject(asPlainObject(result.data)?.resolvedResumeRoute)?.resumeNumber
+                      ) ??
+                      isValidZhilianResumeNumber(candidateRef) ??
+                      isValidZhilianResumeNumber(readFirstNonEmptyString(rawInp, ['resumeNumber'])) ??
+                      null,
                     jobNumber: resolvedJobKey ?? null
                   }
                 }
@@ -4612,14 +4715,20 @@ export function createRecruitingToolRegistry(
                 .catch(() => undefined)
               // Item #251 Hook 2 (Workbench-Entry-Only): active IM Zhilian candidate enters foreground Workbench -> 1-time official PDF export
               if (input.platform === 'zhilian') {
+                const resolvedZlRoute = asPlainObject(asPlainObject(result.data)?.resolvedResumeRoute)
+                const validResumeNumberHint =
+                  isValidZhilianResumeNumber(resolvedZlRoute?.resumeNumber) ??
+                  isValidZhilianResumeNumber(candidateRef) ??
+                  isValidZhilianResumeNumber(archived.candidateRef) ??
+                  null
                 await maybeAutoExportZhilianOfficialPdf({
                   uid: archived.uid,
                   resolved,
                   displayLabel,
                   rawInput: rawInp,
                   jobKeyHint: finalJobKey,
-                  resumeNumberHint: candidateRef ?? archived.candidateRef ?? null,
-                  enterScene: 'RECOMMEND_TAB'
+                  resumeNumberHint: validResumeNumberHint,
+                  enterScene: finalChannel === 'im' ? 'IM_SESSION' : 'RECOMMEND_TAB'
                 }).catch(() => undefined)
               }
             }
@@ -4661,13 +4770,9 @@ export function createRecruitingToolRegistry(
                     : {})
                 }
               : normalizedData
-          const invokeOpts = ambientInvokeToolOptions.getStore()
-          const roundProgress = roundProgressTracker.recordEvent(
-            input.platform,
-            resolved.accountId,
-            invokeOpts?.sessionId ?? 'default',
-            { kind: 'resume_read' }
-          )
+          const roundProgress = recordRoundEvent(input.platform, resolved.accountId, {
+            kind: 'resume_read'
+          })
           const enrichedWithProgress =
             enriched && typeof enriched === 'object' && !Array.isArray(enriched)
               ? {
@@ -4759,13 +4864,9 @@ export function createRecruitingToolRegistry(
           force: input.force
         })
         if (!guard.allowed) {
-          const invokeOpts = ambientInvokeToolOptions.getStore()
-          const roundProgress = roundProgressTracker.recordEvent(
-            input.platform,
-            resolved.accountId,
-            invokeOpts?.sessionId ?? 'default',
-            { kind: 'invalid_attach_blocked' }
-          )
+          const roundProgress = recordRoundEvent(input.platform, resolved.accountId, {
+            kind: 'invalid_attach_blocked'
+          })
           return formatAccountCliToolResult(
             {
               ok: true,
@@ -4980,22 +5081,16 @@ export function createRecruitingToolRegistry(
             if (item.resumeNumber) slotInbox.set(item.resumeNumber, meta)
             if (item.conversationId) slotInbox.set(item.conversationId, meta)
           }
-          const invokeOpts = ambientInvokeToolOptions.getStore()
-          const roundProgress = roundProgressTracker.recordEvent(
-            input.platform,
-            resolved.accountId,
-            invokeOpts?.sessionId ?? 'default',
-            {
-              kind: 'inbox_reconciled',
-              pendingAttachments: reconcileOutcome.pendingAttachmentsCount,
-              pendingReplies: reconcileOutcome.pendingRepliesCount,
-              unreadState: reconcileOutcome.projected.unreadState,
-              unknownUnreadSessions: reconcileOutcome.projected.unknownUnreadSessions,
-              pendingHistoryChecks:
-                reconcileOutcome.projected.reconcileSummary?.recommendedHistoryChecks?.length ?? 0,
-              backstopCount: reconcileOutcome.projected.reconcileSummary?.backstopCount ?? 0
-            }
-          )
+          const roundProgress = recordRoundEvent(input.platform, resolved.accountId, {
+            kind: 'inbox_reconciled',
+            pendingAttachments: reconcileOutcome.pendingAttachmentsCount,
+            pendingReplies: reconcileOutcome.pendingRepliesCount,
+            unreadState: reconcileOutcome.projected.unreadState,
+            unknownUnreadSessions: reconcileOutcome.projected.unknownUnreadSessions,
+            pendingHistoryChecks:
+              reconcileOutcome.projected.reconcileSummary?.recommendedHistoryChecks?.length ?? 0,
+            backstopCount: reconcileOutcome.projected.reconcileSummary?.backstopCount ?? 0
+          })
           return formatAccountCliToolResult(
             {
               ...result,
@@ -5190,10 +5285,16 @@ export function createRecruitingToolRegistry(
         }
         const invokeOpts = ambientInvokeToolOptions.getStore()
         const activeSessionId = invokeOpts?.sessionId ?? 'default'
-        if (roundProgressTracker.getSnapshot(input.platform, resolved.accountId, activeSessionId)) {
-          roundProgressTracker.recordEvent(input.platform, resolved.accountId, activeSessionId, {
-            kind: 'history_checked'
-          })
+        if (
+          roundProgressTracker.getSnapshot(input.platform, resolved.accountId, activeSessionId) ||
+          invokeOpts?.deliveryId
+        ) {
+          recordRoundEvent(
+            input.platform,
+            resolved.accountId,
+            { kind: 'history_checked' },
+            invokeOpts
+          )
         }
       }
       return formatAccountCliToolResult(result, resolved)
@@ -5423,13 +5524,9 @@ export function createRecruitingToolRegistry(
                     archivedRes.attachment.sha256
                   )
                   .catch(() => undefined)
-                const dlInvokeOpts = ambientInvokeToolOptions.getStore()
-                roundProgressTracker.recordEvent(
-                  input.platform,
-                  resolved.accountId,
-                  dlInvokeOpts?.sessionId ?? 'default',
-                  { kind: 'attachment_downloaded' }
-                )
+                recordRoundEvent(input.platform, resolved.accountId, {
+                  kind: 'attachment_downloaded'
+                })
               }
 
               // Item #244 (All 4 platforms): Best-effort unlocked online-resume hydration after attachment archive;
@@ -5724,6 +5821,27 @@ export function createRecruitingToolRegistry(
             workbenchArchived.verified &&
             typeof cliRunner.maybeAutoMarkReadAfterVerifiedAction === 'function'
           ) {
+            const pickNumericChatUid = (values: readonly unknown[]): string | undefined => {
+              for (const v of values) {
+                if (typeof v === 'string' && /^\d+$/.test(v.trim())) return v.trim()
+                if (typeof v === 'number' && Number.isSafeInteger(v) && v > 0) return String(v)
+              }
+              return undefined
+            }
+            const autoMarkReadUid =
+              input.platform === 'zhilian' || input.platform === 'boss'
+                ? pickNumericChatUid([
+                    input.uid,
+                    rawInp.userId,
+                    rawInp.uid,
+                    dataObj?.uid,
+                    dataObj?.userId,
+                    workbenchArchived.uid
+                  ]) ??
+                  input.uid ??
+                  workbenchArchived.uid ??
+                  undefined
+                : workbenchArchived.uid ?? input.uid
             const { result: marked } = await runForResolvedAccount(
               'recruit_channel_download',
               input as unknown as Record<string, unknown>,
@@ -5732,7 +5850,7 @@ export function createRecruitingToolRegistry(
                 cliRunner.maybeAutoMarkReadAfterVerifiedAction(input.platform, result, {
                   action: 'download',
                   candidateRef: input.candidateRef,
-                  uid: workbenchArchived.uid ?? input.uid,
+                  uid: autoMarkReadUid,
                   input: rawInp,
                   workspaceDir: resolved.slot.workspaceDir
                 })
@@ -5957,13 +6075,7 @@ export function createRecruitingToolRegistry(
           })
       )
       if (result.ok && input.execute === true) {
-        const invokeOpts = ambientInvokeToolOptions.getStore()
-        roundProgressTracker.recordEvent(
-          input.platform,
-          resolved.accountId,
-          invokeOpts?.sessionId ?? 'default',
-          { kind: 'reply_handled' }
-        )
+        recordRoundEvent(input.platform, resolved.accountId, { kind: 'reply_handled' })
         const sendTarget = extractWriteCandidateHints(effectiveInput)[0]
         if (sendTarget) {
           const existing = await inboxReconcileStore
@@ -6260,11 +6372,11 @@ export function createRecruitingToolRegistry(
           greetAutoPushResult &&
             (greetAutoPushResult.attempted || greetAutoPushResult.doNotCallZhiyuPushAgain)
         )
-        const roundProgress = roundProgressTracker.recordEvent(
+        const roundProgress = recordRoundEvent(
           input.platform,
           resolved.accountId,
-          greetInvokeOpts?.sessionId ?? 'default',
-          { kind: 'greet_succeeded' }
+          { kind: 'greet_succeeded' },
+          greetInvokeOpts
         )
         const baseObj = asPlainObject(result.data)
         const enrichedGreetData =
@@ -6898,23 +7010,45 @@ export function createRecruitingToolRegistry(
       }
 
       const first = items[0]!
+      const firstCand =
+        first.candidate && typeof first.candidate === 'object' && !Array.isArray(first.candidate)
+          ? (first.candidate as Record<string, unknown>)
+          : {}
+      const firstUid = typeof firstCand.uid === 'string' ? firstCand.uid : ''
+      const firstPlatform = typeof firstCand.platform === 'string' ? firstCand.platform : ''
+      const firstName = typeof firstCand.name === 'string' ? firstCand.name : ''
+      const includeLegacyTopLevel = input.includeLegacyTopLevel === true
       return {
         ok: true,
         returnedCount: items.length,
         missingUids,
         items,
         ...(items.length === 1
-          ? {
-              candidate: first.candidate,
-              resumeText: first.resumeText,
-              resumeTruncated: first.resumeTruncated,
-              resumeTotalChars: first.resumeTotalChars,
-              structuredSections: first.structuredSections,
-              attachmentText: first.attachmentText,
-              attachmentTextTruncated: first.attachmentTextTruncated,
-              attachmentTextTotalChars: first.attachmentTextTotalChars,
-              attachmentTextStatus: first.attachmentTextStatus
-            }
+          ? includeLegacyTopLevel
+            ? {
+                uid: firstUid,
+                platform: firstPlatform,
+                candidateName: firstName,
+                candidate: first.candidate,
+                resumeText: first.resumeText,
+                resumeTruncated: first.resumeTruncated,
+                resumeTotalChars: first.resumeTotalChars,
+                structuredSections: first.structuredSections,
+                attachmentText: first.attachmentText,
+                attachmentTextTruncated: first.attachmentTextTruncated,
+                attachmentTextTotalChars: first.attachmentTextTotalChars,
+                attachmentTextStatus: first.attachmentTextStatus
+              }
+            : {
+                uid: firstUid,
+                platform: firstPlatform,
+                candidateName: firstName,
+                resumeTruncated: first.resumeTruncated,
+                resumeTotalChars: first.resumeTotalChars,
+                attachmentTextTruncated: first.attachmentTextTruncated,
+                attachmentTextTotalChars: first.attachmentTextTotalChars,
+                attachmentTextStatus: first.attachmentTextStatus
+              }
           : {})
       }
     }
